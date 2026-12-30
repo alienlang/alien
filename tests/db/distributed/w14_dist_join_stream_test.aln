@@ -525,13 +525,13 @@
 ;; questions and their answers, has to be over at end, by the monotonic clock.
 (def- ms-until ((end i64)) -> i64 !io (fx/ (fx- end (net/acr-monotonic-ns)) 1000000))
 (def- intents-gone ((port i64) (end i64)) -> bool (!io !actors)
-  (let* ((ms (ms-until end)) (n (if (fx<= ms 0) -1 (open-intents port ms))))
+  (let* ((ms (ms-until end)) (n (if (fx<= ms 0) -1 (open-intents port end))))
     (cond ((fx<= (ms-until end) 0) nil) ((fx= n 0) t) (t (recv-match ((:after 10) (intents-gone port end)))))))
-;; Prepares that the node at port has open, by its HEALTH; -1 without an answer in ms.
-(def- open-intents ((port i64) (ms i64)) -> i64 !io
-  (let* ((end (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))) (fd (net/acr-tcp-connect-opt "127.0.0.1" port ms)))
+;; Prepares that the node at port has open, by its HEALTH; -1 without an answer by end.
+(def- open-intents ((port i64) (end i64)) -> i64 !io
+  (let* ((ms (ms-until end)) (fd (if (fx<= ms 0) nil (net/acr-tcp-connect-opt "127.0.0.1" port ms))))
     (if (null fd) -1
-      (let* ((w (net/acr-tcp-write-opt fd (rpc/alnr-frame 56 1 "") ms)) (r (if (null w) nil (rpc/alnr-read-frame fd (ms-until end)))) (_c (net/acr-tcp-close fd)))
+      (let* ((left (ms-until end)) (w (if (fx<= left 0) nil (net/acr-tcp-write-opt fd (rpc/alnr-frame 56 1 "") left))) (r (if (null w) nil (rpc/alnr-read-frame fd (ms-until end)))) (_c (net/acr-tcp-close fd)))
         (if (or (null r) (not (fx= (len r) 87)) (not (fx= (byte r 13) 0))) -1 (dn/dan-rd-i61 r 71))))))
 (def- piped-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !actors !exec !try)
   (let* ((a (da/dist-alnr-put s 11 1000))

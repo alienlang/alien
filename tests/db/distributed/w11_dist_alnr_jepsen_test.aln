@@ -1432,39 +1432,72 @@
             (and ok1 ok2a ok2u ok2b ok3a ok3b ok4a ok4b ok4c ok5 okb (car okcl) ok7s ok7n okr ok6a ok6b ok6c ok7))
           (or (cdr okcl) is-root))))
 
-;; Run every phase; returns (ok . skipped), propagating skips from dir-mode-phase and the four strace phases.
+;; Run every phase; returns (ok . skipped), propagating skips from no-proc-phase, sigchld-phase, dir-mode-phase and the four strace phases.
 ;; A process with the arguments xs that ends when its stdin does.
 (def- idle ((xs (list str))) -> i64 !exec (proc-spawn (append (list "/bin/sh" "-c" "echo up; read x; exit 0" "sh") xs)))
-;; dist-alnr-lingering takes a path literally, and finds it as a whole or as the beginning of a longer one. One process has two such paths and
-;; one a path in the middle of an argument; both count once each, and are gone after their end. A "/" at the end of the path changes nothing.
-;; left: a path that is only the end of a longer one is another path.
-(def- lingering-phase ((base str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((p (cat base "/a.b+c [x]"))
-         (h (idle (list (cat p "/g0r10") (cat p "/g0r2/wal")))) (h2 (idle (list (cat "--dirs=" p "/g0r35," p "/g0r3") "x"))) (_u (list (proc-read-line h) (proc-read-line h2)))
-         (ns (list (da/dist-alnr-lingering p) (da/dist-alnr-lingering (cat p "/g0r10")) (da/dist-alnr-lingering (cat p "/g0r1")) (da/dist-alnr-lingering (cat p "/g0r2")) (da/dist-alnr-lingering (cat p "/g0r3")) (da/dist-alnr-lingering (cat base "/a.b+c [x")) (da/dist-alnr-lingering (cat base "/aXb+c [x]")) (da/dist-alnr-lingering (cat base "/a.b"))
-                (da/dist-alnr-lingering (cat p "/")) (da/dist-alnr-lingering (cat p "//")) (da/dist-alnr-lingering (cat p "/g0r2/")) (da/dist-alnr-lingering (cat p "/g0r1/")) (da/dist-alnr-lingering ""))) (tail (sub p (string-find p "/" 1) (len p)))
-         (h3 (idle (list (cat "-I" p "/i") (cat "a:" p "/j") (cat "/other" p "/k") (cat "x=" p "/l:" p "/m,v") "/o/zq77x/zq77" "kzq78/d" "zq79/d/w"))) (_u3 (proc-read-line h3)) (left (list (da/dist-alnr-lingering (cat p "/i")) (da/dist-alnr-lingering (cat p "/j")) (da/dist-alnr-lingering (cat p "/k")) (da/dist-alnr-lingering (cat "/other" p)) (da/dist-alnr-lingering tail) (da/dist-alnr-lingering (cat p "/l")) (da/dist-alnr-lingering (cat p "/m")) (da/dist-alnr-lingering (sub p 1 (len p))) (da/dist-alnr-lingering "/zq77") (da/dist-alnr-lingering "zq78/d") (da/dist-alnr-lingering "zq79/d"))) (_w3 (proc-wait h3))
-         (root (da/dist-alnr-lingering "/"))
-         (_w (list (proc-wait h) (proc-wait h2))) (after (da/dist-alnr-lingering p)))
-    (check (cat "lingering processes are found by their path, taken literally: " (str ns) " " (str left) ", then " (str after)) (and (equal ns (list 2 1 0 1 1 0 0 0 2 2 1 0 -1)) (equal left (list 1 1 0 1 0 1 1 0 0 0 1)) (fx>= root 2) (fx= after 0)))))
+;; dist-alnr-lingering of each path.
+(def- lingering-each ((qs (list str))) -> (list i64) (!fs-ro !try)
+  (if (null qs) nil (let ((n (da/dist-alnr-lingering (car qs)))) (cons n (lingering-each (cdr qs))))))
 
-;; What /proc can show, in a namespace where a folder of our own covers it: nothing (-1); then three processes, one with /x/y/z, one with other
-;; arguments and one that ended after it was listed (1); then also one whose command line can't be read (-1, not 1).
-(def- no-proc-phase ((exe str)) -> bool (!io !exec !try)
+;; dist-alnr-lingering takes a path literally and counts a process that has it, or a path below it, as an argument. h has two such arguments
+;; and counts once; h3 has the path only inside arguments, and one argument below it (/g0r6x). A "/" at the end of the path changes nothing.
+;; Every name is below base, which is this run's own: several runs can be going at once.
+(def- lingering-phase ((base str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((p (cat base "/a.b+c [x]")) (rel (sub p 1 (len p)))
+         (h (idle (list (cat p "/g0r10") (cat p "/g0r2/wal")))) (h2 (idle (list (cat p "/g0r3") "x"))) (_u (list (proc-read-line h) (proc-read-line h2)))
+         (h3 (idle (list (cat "--dir=" p "/g0r4") (cat "x" p "/g0r5") (cat p "/g0r6x") (cat "-I" p "/g0r7") (cat "/other" p "/g0r8") (cat rel "/g0r9/w")))) (_u3 (proc-read-line h3))
+         (ns (lingering-each
+               (list p (cat p "/g0r10") (cat p "/g0r1") (cat p "/g0r2") (cat p "/g0r2/wal") (cat p "/g0r3") (cat p "/g0r4") (cat p "/g0r5") (cat p "/g0r6") (cat p "/g0r7") (cat p "/g0r8")
+                 (cat rel "/g0r9") (cat p "/") (cat p "//") (cat p "/g0r2/") (cat p "/g0r1/") "")))
+         (root (da/dist-alnr-lingering "/"))
+         (_w (list (proc-wait h) (proc-wait h2))) (after (da/dist-alnr-lingering p)) (_w3 (proc-wait h3)) (none (da/dist-alnr-lingering p)))
+    (check (cat "lingering processes are found by their path, taken literally: " (str ns) ", then " (str after) " and " (str none))
+      (and (equal ns (list 3 1 0 1 1 1 0 0 0 0 0 1 3 3 1 0 -1)) (fx>= root 3) (fx= after 1) (fx= none 0)))))
+
+;; dist-alnr-kill9 returns only when nothing holds the node's stdout any more: a node holds it until it has ended, while the wrapper is gone
+;; earlier. The node here leaves a process that has left its group (timeout makes its own), holds stdout and writes a mark 2 s later.
+(def- gone-phase ((base str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((exe (cat base "/held-node")) (mark (cat base "/held-mark"))
+         (_w (write-file exe (cat "#!/bin/sh\ntimeout 30 sh -c ': > \"$1.up\"; sleep 2; : > \"$1\"' sh \"" mark "\" &\nwhile [ ! -e \"" mark ".up\" ]; do sleep 0.05; done\necho READY 2 40000\nread x\n")))
+         (_c (sh-run (list "chmod" "700" exe)))
+         (cl (must (da/dist-alnr-launch exe (cat base "/held") 1 0 1 1 nil 1024))) (before (null (sys-lstat mark)))
+         (k (da/dist-alnr-kill9 cl 0 0)) (after (null (sys-lstat mark))))
+    (check (cat "kill -9 returns when the node's stdout is closed: " (str (list (cdr k) before after))) (and (fx= (cdr k) 137) before (not after)))))
+
+;; No node is started by a process that ignores SIGCHLD: env starts the helper so.
+(def- sigchld-phase ((exe str) (base str)) -> (pair bool bool) (!io !exec !try)
+  (let ((r (sh-run (list "env" "--ignore-signal=CHLD" exe "--call" "main" "--" "--launch" (cat base "/ign")))))
+    (if (fx= (car r) 125)
+      (progn (print "[SKIP] w11_dist_alnr_jepsen_test, ignored SIGCHLD: env --ignore-signal not found") (cons t t))
+      (cons (check (cat "no node is started when SIGCHLD is ignored: " (cdr r)) (and (fx>= (string-find (cdr r) "launch: " 0) 0) (fx>= (string-find (cdr r) "SIGCHLD is ignored" 0) 0))) nil))))
+
+;; Returns (ok . skipped). What /proc can show, in a namespace where a folder of our own covers it: nothing (-1); then three processes, one
+;; with /x/y/z, one with other arguments and one that ended after it was listed, but no process 1, as when some are hidden (-1); with
+;; process 1 (1); then also one whose command line can't be read (-1), without it again (1), and one that can't even be looked at (-1).
+(def- no-proc-phase ((exe str)) -> (pair bool bool) (!io !exec !try)
   (let ((r (res/from-try (xa-try (lambda () -> (pair i64 str)
-             (sh-run (list "unshare" "-rm" "/bin/sh" "-c" "ask() { \"$1\" --call main -- --lingering /x/y; }; mount -t tmpfs none /proc && echo MOUNTED && ask \"$1\" && mkdir /proc/self /proc/7 /proc/8 /proc/9 && printf 'a\\0/x/y/z\\0' > /proc/7/cmdline && printf 'a\\0/x/yy\\0' > /proc/8/cmdline && ask \"$1\" && mkdir -p /proc/6/cmdline && ask \"$1\"" "sh" exe)))))))
+             (sh-run (list "unshare" "-rm" "/bin/sh" "-c" "ask() { \"$1\" --call main -- --lingering /x/y; }; mount -t tmpfs none /proc && echo MOUNTED && ask \"$1\" && mkdir /proc/7 /proc/8 /proc/9 && printf 'a\\0/x/y/z\\0' > /proc/7/cmdline && printf 'a\\0/x/yy\\0' > /proc/8/cmdline && ask \"$1\" && mkdir /proc/1 && ask \"$1\" && mkdir -p /proc/6/cmdline && ask \"$1\" && rm -r /proc/6 && ask \"$1\" && ln -s 5 /proc/5 && ask \"$1\"" "sh" exe)))))))
     (match r
-      ((res/Ok p) (if (fx>= (string-find (cdr p) "MOUNTED" 0) 0) (check (cat "processes that /proc doesn't show are not 0: " (cdr p)) (equal (cdr p) "MOUNTED\nlingering -1\n0\nlingering 1\n0\nlingering -1\n0\n")) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: no user namespace") t)))
-      ((res/Err _) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: unshare not found") t)))))
+      ((res/Ok p) (if (fx>= (string-find (cdr p) "MOUNTED" 0) 0) (cons (check (cat "processes that /proc doesn't show are not 0: " (cdr p)) (equal (cdr p) "MOUNTED\nlingering -1\n0\nlingering -1\n0\nlingering 1\n0\nlingering -1\n0\nlingering 1\n0\nlingering -1\n0\n")) nil) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: no user namespace") (cons t t))))
+      ((res/Err _) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: unshare not found") (cons t t))))))
 ;; A node that has ended by itself: its wrapper still gives the status. An old view of the cluster can't kill the next node of a replica.
 (def- kill9-phase ((exe str) (base str)) -> bool (!io !fs-ro !exec !try !actors)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/k9") 2 0 1 0 nil 1048575))) (old (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0)) (c2 (must (da/dist-alnr-restart (car k) old))) (new (da/danproc-pid (must-proc (da/dist-alnr-proc c2 0 0))))
          (k2 (da/dist-alnr-kill9 cl 0 0)) (up (pid-alive-p new)) (k3 (da/dist-alnr-kill9 c2 0 0)) (_s (sh-run (list "/bin/kill" "-9" (da/danproc-pid (must-proc (da/dist-alnr-proc cl 1 0)))))) (k4 (da/dist-alnr-kill9 (car k3) 1 0)) (k5 (da/dist-alnr-kill9 (car k4) 1 0)) (out (list (cdr k) (cdr k2) up (cdr k3) (cdr k4) (cdr k5))))
     (check (cat "kill -9 of a node, by an old view, of the next node, of one that has ended, of none: " (str out)) (equal out (list 137 -1 t 137 137 -1)))))
 
+;; A node that reports the pid of another process as its own: dist-alnr-kill9 ends the node (137), and the other process lives.
+(def- false-pid-phase ((base str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((h (proc-spawn (list "/bin/sh" "-c" "echo $$; read x; exit 0"))) (other (let ((l (proc-read-line h))) (if (null l) "" l))) (exe (cat base "/false-node"))
+         (_w (write-file exe (cat "#!/bin/sh\necho READY " other " 40000\nread x\nexit 0\n"))) (_c (sh-run (list "chmod" "700" exe)))
+         (cl (must (da/dist-alnr-launch exe (cat base "/fp") 1 0 1 1 nil 1024))) (told (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 0)))) (k (da/dist-alnr-kill9 cl 0 0)) (lives (pid-alive-p other)) (rc (proc-wait h)))
+    (check (cat "kill -9 does not trust the pid that a node reports: " (str (list (equal told other) (cdr k) lives rc))) (and (equal told other) (fx= (cdr k) 137) lives (fx= rc 0)))))
+
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
-         (lp (and (lingering-phase base) (no-proc-phase exe) (kill9-phase exe base)))
+         (np (no-proc-phase exe))
+         (ig (sigchld-phase exe base))
+         (lp (and (car np) (car ig) (lingering-phase base) (kill9-phase exe base) (false-pid-phase base) (gone-phase base)))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1478,7 +1511,7 @@
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
     (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw fr (car fp) (car fd))
-          (or (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
+          (or (cdr np) (cdr ig) (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 ;; The final pkill sweep matches by command line on the unique mktemp path (regex-escaped via re-esc-from).
@@ -1529,5 +1562,7 @@
            (chattr-dash-child (sys-readlink "/proc/self/exe")))
           ((and (fx= (len args) 3) (equal (car args) "--hg-launch"))
            (hg-launch-child (nth 1 args) (nth 2 args)))
+          ((and (fx= (len args) 2) (equal (car args) "--launch"))
+           (progn (print (cat "launch: " (match (da/dist-alnr-launch "/bin/false" (nth 1 args) 1 0 1 1 nil 1024) ((res/Err e) e) ((res/Ok _) "started")))) 0))
           ((and (fx= (len args) 2) (equal (car args) "--lingering")) (progn (print (cat "lingering " (str (da/dist-alnr-lingering (nth 1 args))))) 0))
           (t (run-suite)))))

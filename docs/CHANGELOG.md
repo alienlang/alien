@@ -138,9 +138,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   interning, and pin cross-unit symbol identity under the deduping interner.
 - **Touch layout ABI:** Native packages include the compiler-emitted Typed Alien-S layout header. The layout audit compares emitted record sizes, field offsets and widths against the C hosts, and the compatibility header retains the narrow C ABI and the Wasm build pins.
 
-- `dist-alnr-lingering` reads `/proc`, takes its path literally, and answers `-1` when it can't tell. It used `pgrep -f`, which
-  read the path as a pattern and counted a missing `pgrep` as no process. `dist-alnr-kill9` kills the process group of the child
-  that it started, not a process number that another process can have by then.
+- `dist-alnr-lingering` reads `/proc`, counts processes with its path, or a path below it, as an argument, and answers `-1` when it
+  can't tell. It used `pgrep -f`, which read the path as a pattern and counted a missing `pgrep` as no process.
+- `dist-alnr-kill9` kills the process group of the child that it started, not a process number that another process can have by then,
+  and returns when the node has ended. No `ALNR` node is started while SIGCHLD is ignored.
 - Fixed shard moves of the `ALNR` cluster that lost acknowledged writes or left two owners. A coordinator that got no reply to
   `MIG_COMMIT` took the move for failed and undid it, although the destination already served the interval; after a coordinator
   died there, the next move thawed the old source. A move is now a transaction decided by its destination, with durable records

@@ -204,22 +204,27 @@ mk \"$2\" 1")
                              (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" "--" cd) "")))))
                         (res/Ok t))))))))))
 
-  ;; Kill the process group of a spawned handle (covering its timeout wrapper and node) and reap the wrapper; see dist-alnr-kill9 for the node.
+  ;; Kill the process group of a spawned handle (the timeout wrapper and the node) and wait for both; see dist-alnr-kill9.
   (def- kill-and-reap-handle ((h i64)) -> bool (!exec !try)
     (let* ((_k (xa-try (lambda () (proc-kill-pgrp h))))
-           (_w (xa-try (lambda () -> i64 (proc-wait h)))))
+           (_w (xa-try (lambda () -> i64 (wait-killed h)))))
       t))
 
-  ;; Kill the process group of every started handle (covering each timeout wrapper and node).
+  ;; Exit status of a handle whose group has been killed. proc-wait alone returns as soon as the wrapper has ended, while the node may
+  ;; still be on its way out, its ports and files open. The node holds the wrapper's stdout until it is through, so that is read to its end first.
+  (def- wait-killed ((h i64)) -> i64 (!exec !try)
+    (let ((_ (read-to-end h))) (proc-wait h)))
+  (def- read-to-end ((h i64)) -> bool !exec (if (null (proc-read-line h)) t (read-to-end h)))
+
   (def- kill-all-handles ((ps (list DanProc))) -> bool (!exec !try)
     (if (null ps) t
       (let ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle (car ps)))))))
         (kill-all-handles (cdr ps)))))
 
-  ;; Reap the wrapper of every started handle in ps.
+  ;; Wait for every process in ps, after kill-all-handles.
   (def- wait-all-handles ((ps (list DanProc))) -> bool (!exec !try)
     (if (null ps) t
-      (let ((_w (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps)))))))
+      (let ((_w (xa-try (lambda () -> i64 (wait-killed (danproc-handle (car ps)))))))
         (wait-all-handles (cdr ps)))))
 
   ;; End and reap every process in ps by its process-group handle (never by matching command lines).
@@ -238,11 +243,16 @@ mk \"$2\" 1")
           nil))
       nil))
 
+  ;; Whether a child of this process can't be waited for: SIGCHLD ignored, as inherited from a parent. The kernel then reaps a wrapper by
+  ;; itself, and the number of its process group, which dist-alnr-kill9 signals, is free for others.
+  (def- children-reaped-by-kernel () -> bool (!exec !try)
+    (match (res/from-try (xa-try (lambda () -> i64 (proc-wait (proc-spawn (list "true")))))) ((res/Ok _) nil) ((res/Err _) t)))
+
   ;; Spawn one node in its own process group under a hard 900 s kill timeout and parse its "READY <pid> <port>" banner.
   ;; One xa-try guards read-line, line-length cap (256 B), words, parse-ready, and make-danproc, killing and reaping h on
   ;; any failure or exception. proc-read-line has no deadline without adding !actors, so a silent child waits for 900 s.
   (def- spawn-node ((exe str) (gid i64) (rep i64) (args (list str)) (primary bool)) -> (res/Result DanProc str) (!exec !try)
-    (match (prep-dir (nth 2 args))
+    (match (if (children-reaped-by-kernel) (res/Err "SIGCHLD is ignored (a child can't be waited for): a node could not be ended safely") (prep-dir (nth 2 args)))
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (match (res/from-try (xa-try (lambda () -> i64
@@ -376,15 +386,16 @@ mk \"$2\" 1")
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
   ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
-  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. The node that the group kill
-  ;; leaves without a parent is reaped by the first process of the system or container, or by a subreaper. After the wait the handle
-  ;; is dead: a second call with an old cluster kills nothing and returns -1.
+  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. (No node is started when
+  ;; SIGCHLD is ignored.) On return the node has ended: its ports, locks and files are free. It is not our child: the first process of the
+  ;; system or container, or a subreaper, reaps it, and it shows as a zombie until that has done so. An exe that moves to a process group of
+  ;; its own and keeps stdout makes this wait for it. After the wait the handle is dead: a second call with an old cluster returns -1.
   ;; The kill is there at once: what a session has sent without waiting for the answer can be lost with the node.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
       (if (null p) (cons cl -1)
         (let* ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle p)))))
-               (rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle p)))))))
+               (rc (res/from-try (xa-try (lambda () -> i64 (wait-killed (danproc-handle p)))))))
           (cons (dancluster-with-procs cl (drop-proc (dancluster-procs cl) gid rep nil))
             (match rc ((res/Ok n) n) ((res/Err _) -1)))))))
 
@@ -404,35 +415,34 @@ mk \"$2\" 1")
       (let ((rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps))))))))
         (reap (cdr ps) (match rc ((res/Ok 0) (fx+ ok 1)) (_ ok))))))
 
-  ;; Number of processes with the path base, or one below it, in their command line (0 after a clean shutdown). base is taken literally:
-  ;; /a/g0r1 is not in /a/g0r10, nor /tmp/x in /var/tmp/x. A "/" at its end doesn't matter. -1 when that isn't known: the system doesn't
-  ;; show its processes in /proc, one of them doesn't show its command line, or base is empty.
+  ;; Number of processes with an argument that is the path base or one below it (0 after a clean shutdown: a node has its directory as an
+  ;; argument). base is taken literally and an argument only counts from its start: /a/g0r1 is not in /a/g0r10, in --dir=/a/g0r1 or in
+  ;; /b/a/g0r1. A "/" at the end of base doesn't matter. -1 when that isn't known: /proc doesn't show the processes (it can't be listed or
+  ;; doesn't show process 1, as with hidepid), a command line can't be read, or base is empty.
   (def dist-alnr-lingering ((base str)) -> i64 (!fs-ro !try)
-    (let ((x (sys-readdir-result "/proc"))) (if (or (fixnump x) (null (sys-lstat "/proc/self")) (equal base "")) -1 (count-in x (sub base 0 (path-end base (len base))) 0))))
+    (let ((x (sys-readdir-result "/proc")))
+      (if (or (fixnump x) (not (eq (there "/proc/1") 'yes)) (equal base "")) -1 (count-in x (sub base 0 (path-end base (len base))) 0))))
   ;; End of path without the "/" behind it; 0 for the root.
   (def- path-end ((path str) (n i64)) -> i64 (if (and (fx> n 0) (fx= (byte path (fx- n 1)) 47)) (path-end path (fx- n 1)) n))
-  (def- count-in ((names (list str)) (base str) (n i64)) -> i64 (!fs-ro !try)
+  (def- count-in ((names (list str)) (path str) (n i64)) -> i64 (!fs-ro !try)
     (if (null names) n
       (let ((c (if (digit? (byte (car names) 0)) (command-line (cat "/proc/" (car names) "/cmdline")) "")))
-        (if (null c) -1 (count-in (cdr names) base (if (has-path? c base 0 nil) (fx+ n 1) n))))))
+        (if (null c) -1 (count-in (cdr names) path (if (has-arg? c path 0) (fx+ n 1) n))))))
   (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   ;; Arguments of a process, each with a zero byte behind it: "" when it has ended meanwhile, nil when they can't be read.
   (def- command-line ((file str)) -> (? str) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> str (read-file file)))) ((res/Ok c) c) ((res/Err _) (if (null (sys-lstat file)) "" nil))))
-  ;; True when s has path from i on, and not only as a part of a longer path or name. Both edges follow one rule: a sign that separates (blank,
-  ;; zero byte, quotes, "," ":" ";" "="), an end of s, or behind path a "/". Before a path that begins with "/" other signs are fine
-  ;; too, as in -I/tmp/x, but no "/" since the last separator (deep). path "" is the root: any "/" will do.
-  (def- has-path? ((s str) (path str) (i i64) (deep bool)) -> bool
-    (let* ((j (string-find s (if (equal path "") "/" path) i)) (e (fx+ j (len path))))
-      (and (fx>= j 0)
-        (or (equal path "")
-          (let ((d (deep-at s i j deep)))
-            (or (and (not d) (or (fx= j 0) (fx= (byte path 0) 47) (separates? (byte s (fx- j 1)))) (or (fx= e (len s)) (fx= (byte s e) 47) (separates? (byte s e))))
-                (has-path? s path (fx+ j 1) (deep-at s j (fx+ j 1) d))))))))
-  (def- separates? ((c i64)) -> bool (or (fx<= c 32) (fx= c 34) (fx= c 39) (fx= c 44) (fx= c 58) (fx= c 59) (fx= c 61)))
-  ;; Whether a "/" came since the last separator before e, when deep says so for i.
-  (def- deep-at ((s str) (i i64) (e i64) (deep bool)) -> bool
-    (if (fx>= i e) deep (let ((c (byte s i))) (deep-at s (fx+ i 1) e (cond ((fx= c 47) t) ((separates? c) nil) (t deep))))))
+    (match (res/from-try (xa-try (lambda () -> str (read-file file)))) ((res/Ok c) c) ((res/Err _) (if (eq (there file) 'no) "" nil))))
+  ;; Whether a file is there: 'yes, 'no, or 'unknown when it can't be looked at.
+  (def- there ((file str)) -> sym (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> bool (null (sys-lstat file))))) ((res/Ok gone) (if gone 'no 'yes)) ((res/Err _) 'unknown)))
+  ;; Whether an argument of c from i on is path or begins with path and "/". For the root, path "", it has to begin with "/".
+  (def- has-arg? ((c str) (path str) (i i64)) -> bool
+    (cond ((fx>= i (len c)) nil)
+          ((and (string-eq-at c i path)
+                (let ((e (fx+ i (len path)))) (if (or (fx>= e (len c)) (fx= (byte c e) 0)) (fx> (len path) 0) (fx= (byte c e) 47)))) t)
+          (t (has-arg? c path (next-arg c i)))))
+  (def- next-arg ((c str) (i i64)) -> i64
+    (cond ((fx>= i (len c)) i) ((fx= (byte c i) 0) (fx+ i 1)) (t (next-arg c (fx+ i 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Sessions, Health & Routing
