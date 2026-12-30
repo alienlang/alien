@@ -386,16 +386,16 @@
         (and (mk-valid-p (ft/leafentry-mk (car es))) (dig-valid-p (ft/leafentry-digest (car es)))
              (preflight-leaves-ok-p (cdr es)))))
 
-  ;; Preflight SyncRowOrAbsent list charging fp/row/byte budgets (tail-rec).
-  (def- preflight-rows-for ((its (list sy/SyncRowOrAbsent)) (st i64) (fp i64)) -> i64
+  ;; Preflight SyncRowOrAbsent list charging budgets, keeping column ids ks from the last row (tail-rec).
+  (def- preflight-rows-for ((its (list sy/SyncRowOrAbsent)) (ks (list i64)) (st i64) (fp i64)) -> i64
     (cond
       ((or (fx< st 0) (null its)) st)
       ((fx= fp 0) -7)
-      (t (preflight-rows-for (cdr its)
-           (match (car its)
-             ((sy/SyncGotAbsent _) (fx+ st 9))
-             ((sy/SyncGotRow r) (preflight-syncrow r (row-keys nil r) (fx+ st 1))))
-           (fx- fp 1)))))
+      (t (bind (st1 k1)
+             (match (car its)
+               ((sy/SyncGotAbsent _) (values (fx+ st 9) ks))
+               ((sy/SyncGotRow r) (let ((k (row-keys ks r))) (values (preflight-syncrow r k (fx+ st 1)) k))))
+           (preflight-rows-for (cdr its) k1 st1 (fx- fp 1))))))
 
   ;; Preflight SyncRespItems charging exact bytes, rows and fingerprint units (fp) before any allocation (tail-rec).
   (def- preflight-resp-items ((its (list sy/SyncRespItem)) (st i64) (fp i64)) -> i64
@@ -432,7 +432,7 @@
               (values (cond
                         ((not (u32-valid-p tid)) -6)
                         ((fx> n (sy/SYNC-MAX-SLICE-KEYS)) -7)
-                        (t (preflight-rows-for rits (fx+ st 8) fp)))
+                        (t (preflight-rows-for rits nil (fx+ st 8) fp)))
                       n)))
            ((sy/AnsPushOk tid cnt)
             (values (cond
@@ -557,14 +557,16 @@
           (push-dig! (strbuf-push-u64! (push-mk! sb (ft/leafentry-mk e)) (ft/leafentry-pk e))
                      (ft/leafentry-digest e))))))
 
-  ;; Encode list of preflighted SyncRowOrAbsent items into sb (100% tail-recursive).
-  (def- push-rows-for-items! ((its (list sy/SyncRowOrAbsent)) (sb !strbuf)) -> !strbuf
+  ;; Encode preflighted SyncRowOrAbsent items into sb, keeping column ids ks from the last row.
+  (def- push-rows-for-items! ((its (list sy/SyncRowOrAbsent)) (ks (list i64)) (sb !strbuf)) -> !strbuf
     (if (null its)
       sb
-      (push-rows-for-items! (cdr its)
-        (match (car its)
-          ((sy/SyncGotAbsent pk) (strbuf-push-u64! (strbuf-push-byte! sb 0) pk))
-          ((sy/SyncGotRow r) (push-syncrow! (strbuf-push-byte! sb 1) r (row-keys nil r)))))))
+      (match (car its)
+        ((sy/SyncGotAbsent pk)
+         (push-rows-for-items! (cdr its) ks (strbuf-push-u64! (strbuf-push-byte! sb 0) pk)))
+        ((sy/SyncGotRow r)
+         (let ((k (row-keys ks r)))
+           (push-rows-for-items! (cdr its) k (push-syncrow! (strbuf-push-byte! sb 1) r k)))))))
 
   ;; Push a flag byte and a u16 count into sb.
   (def- push-flag-count! ((sb !strbuf) (flag bool) (n i64)) -> !strbuf
@@ -584,7 +586,7 @@
           ((sy/AnsRows tid pref rs more)
            (push-syncrows! rs nil (push-flag-count! (push-pref! (push-tid! sb 4 tid) pref) more (len rs))))
           ((sy/AnsRowsFor tid rits more)
-           (push-rows-for-items! rits (push-flag-count! (push-tid! sb 5 tid) more (len rits))))
+           (push-rows-for-items! rits nil (push-flag-count! (push-tid! sb 5 tid) more (len rits))))
           ((sy/AnsPushOk tid cnt) (strbuf-push-u32! (push-tid! sb 6 tid) cnt))
           ((sy/AnsRetry kind tid pref) (push-pref! (push-tid! (strbuf-push-byte! sb 7) kind tid) pref))))))
 

@@ -34,7 +34,7 @@
     sync-start-session
     sync-replica-extend
     sync-local-upsert-cell sync-local-delete-cell sync-local-upsert-row sync-local-delete-row
-    sync-replica-read-row sync-replica-root-summary sync-replica-merge-rows sync-replica-est-bytes
+    sync-replica-read-row sync-table-read-row sync-replica-root-summary sync-replica-merge-rows sync-replica-est-bytes
     SyncMsgHdr make-syncmsghdr syncmsghdr-version syncmsghdr-group-id syncmsghdr-schema-fp
     syncmsghdr-pass-id syncmsghdr-req-seq
     SyncReqItem ReqRoots ReqChildren ReqKeys ReqRows ReqRowsFor ReqPush
@@ -522,17 +522,14 @@
   (def sync-local-delete-row ((rep SyncReplica) (tid i64) (pk i64) (pt i64)) -> (res/Result SyncReplica SyncErr)
     (local-write-common rep tid pk nil t pt nil))
 
+  ;; Visible DbRow for pk in a table the caller already holds, or nil if absent or deleted.
+  (def sync-table-read-row ((st SyncTable) (pk i64)) -> (? dbt/DbRow)
+    (row-visible st (table-get-syncrow st pk)))
+
   ;; Read visible DbRow (or nil if absent/deleted) for pk in table tid.
   (def sync-replica-read-row ((rep SyncReplica) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) SyncErr)
     (let ((st (get-or (syncreplica-tables rep) tid nil)))
-      (if (null st)
-        (sync-err (SyncNotFound))
-        (let ((mt (synctable-mt st)))
-          (if (cell-gran-p mt)
-            (let ((cr (get-or (synctable-cell-rows st) pk nil)))
-              (res/Ok (if (null cr) nil (rg/cell-row-read mt (synctable-pk-idx st) cr))))
-            (let ((rr (get-or (synctable-row-rows st) pk nil)))
-              (res/Ok (if (null rr) nil (rg/row-gran-read-pk mt (synctable-pk-idx st) rr)))))))))
+      (if (null st) (sync-err (SyncNotFound)) (res/Ok (sync-table-read-row st pk)))))
 
   ;; Return root FpSummary for synced table tid.
   (def sync-replica-root-summary ((rep SyncReplica) (tid i64)) -> (res/Result ft/FpSummary SyncErr)
@@ -944,7 +941,7 @@
   (def- answer-has-more ((ans (list SyncRespItem))) -> (list SyncRespItem)
     (match (car ans) ((AnsRowsFor tid its _) (list (AnsRowsFor tid its t))) (_ ans)))
 
-  ;; Answer query items from post-merge replica state enforcing section 9.6 limits.
+  ;; Answer queries from post-merge state under section 9.6 limits; Stage 2 already validated prefixes and cursors.
   (def- respond-queries-loop ((items (list SyncReqItem)) (rep SyncReplica) (rem-r i64) (rem-b i64) (rem-fp i64)
                               (is-first bool) (acc (list SyncRespItem))) -> (list SyncRespItem)
     (if (null items)
@@ -956,8 +953,7 @@
              (if empty-lim
                (respond-queries-loop rest rep 0 0 rem-fp nil (cons (AnsRetry 4 tid pref) acc))
                (let* ((st (get tbls tid))
-                      (es (match (ft/fpt-range-after (synctable-fp-tree st) pref has-a after (fx+ (if (fx> rem-r 0) rem-r 1) 1))
-                            ((res/Ok xs) xs) ((res/Err _) nil))))
+                      (es (ft/fpt-range-valid (synctable-fp-tree st) pref has-a after (fx+ (if (fx> rem-r 0) rem-r 1) 1))))
                  (bind (rows b-more nr nb) (entries-to-syncrows-bounded es st rem-r rem-b is-first nil)
                    (let ((rty (and (not is-first) b-more (null rows))))
                      (respond-queries-loop rest rep (if rty 0 nr) (if rty 0 nb) rem-fp nil
@@ -981,12 +977,10 @@
                      ((ReqChildren tid pref)
                       (let ((n (ft/prefix-child-count pref)))
                         (cons n (if (or is-first (fx>= rem-fp n))
-                                  (AnsChildren tid pref (match (ft/fpt-children (synctable-fp-tree (get tbls tid)) pref)
-                                                          ((res/Ok xs) xs) ((res/Err _) nil)))
+                                  (AnsChildren tid pref (ft/fpt-children-valid (synctable-fp-tree (get tbls tid)) pref))
                                   (AnsRetry 2 tid pref)))))
                      ((ReqKeys tid pref)
-                      (let* ((pr (match (ft/fpt-keys (synctable-fp-tree (get tbls tid)) pref)
-                                   ((res/Ok p) p) ((res/Err _) (cons t nil))))
+                      (let* ((pr (ft/fpt-keys-valid (synctable-fp-tree (get tbls tid)) pref))
                              (n (if (car pr) 1 (len (cdr pr)))))
                         (cons n (if (or is-first (fx>= rem-fp n))
                                   (AnsKeys tid pref (car pr) (cdr pr))
@@ -1272,10 +1266,9 @@
             (build-diff-slice (cdr dpks) pm st (fx- n-left 1) nb (cons pk s-acc)
                               (if (null sr) p-acc (cons sr p-acc))))))))
 
-  ;; Summary of the local rows under frontier item fi (empty for an invalid prefix).
+  ;; Summary of the local rows under frontier item fi. A pass only ever holds prefixes it built itself.
   (def- front-local ((rep SyncReplica) (fi FrontierItem)) -> ft/FpSummary
-    (match (ft/fpt-prefix-summary (synctable-fp-tree (get (syncreplica-tables rep) (frontieritem-tid fi))) (frontieritem-pref fi))
-      ((res/Ok s) s) ((res/Err _) (ft/fpsummary-empty))))
+    (ft/fpt-summary-valid (synctable-fp-tree (get (syncreplica-tables rep) (frontieritem-tid fi))) (frontieritem-pref fi)))
 
   ;; Peek up to `cap` items at the same deepest depth from frontier `fr` for batching `ReqChildren` WITHOUT popping!
   ;; Also respects remaining fingerprint cap `<= 4,096` (each child query produces <= 16 fingerprints).
@@ -1331,8 +1324,7 @@
           (emit-pass-req p rep gid (list (ReqRows tid pref has-a after)) skew))
          ((XferPushOnly tid pref has-a after)
           (let* ((st (get (syncreplica-tables rep) tid))
-                 (es (match (ft/fpt-range-after (synctable-fp-tree st) pref has-a after (SYNC-MAX-SLICE-KEYS))
-                       ((res/Ok xs) xs) ((res/Err _) nil))))
+                 (es (ft/fpt-range-valid (synctable-fp-tree st) pref has-a after (SYNC-MAX-SLICE-KEYS))))
             (if (null es)
               (advance-pass (pass-set-fx p (syncpass-frontier p) (XferNone)) rep gid skew used)
               (bind (rows _more _nr _nb) (entries-to-syncrows-bounded es st (SYNC-MAX-SLICE-KEYS) (push-room-beside p used) t nil)
@@ -1538,10 +1530,8 @@
       ((or (null cs) (null loc) (not (summary-valid-for-depth-p (car cs) (fx+ (ft/prefix-depth pref) 1))))
        (res/Err (SyncProtocolErr)))
       ((ft/fpsummary-eq (car cs) (car loc)) (diff-children-loop tid pref (fx+ i 1) (cdr cs) (cdr loc) acc))
-      (t (match (ft/prefix-child pref i)
-           ((res/Err _) (res/Err (SyncProtocolErr)))
-           ((res/Ok cp)
-            (diff-children-loop tid pref (fx+ i 1) (cdr cs) (cdr loc) (cons (make-frontieritem tid cp (car cs) nil) acc)))))))
+      (t (diff-children-loop tid pref (fx+ i 1) (cdr cs) (cdr loc)
+                             (cons (make-frontieritem tid (ft/child-prefix pref i) (car cs) nil) acc)))))
 
   ;; Process batched AnsChildren / AnsRetry items against the leading `len(reqs)` items of `fr`:
   ;; pops each answered FrontierItem from `fr`, pushes differing children OR re-queues AnsRetry items onto `fr`!
@@ -1563,8 +1553,7 @@
                 ((AnsChildren atid apref cs)
                  (if (or (not (fx= tid atid)) (not (pref-eq-p pref apref)))
                    (res/Err (SyncProtocolErr))
-                   (match (diff-children-loop tid pref 0 cs (match (ft/fpt-children (synctable-fp-tree (get tbls tid)) pref)
-                                                              ((res/Ok xs) xs) ((res/Err _) nil)) nil)
+                   (match (diff-children-loop tid pref 0 cs (ft/fpt-children-valid (synctable-fp-tree (get tbls tid)) pref) nil)
                      ((res/Err e) (res/Err e))
                      ((res/Ok dcs)
                       (handle-children-batch (cdr reqs) (cdr anss) tbls (cdr fr) nil
@@ -1724,8 +1713,7 @@
                  (and (not too-many) (not (check-ans-keys-p es pref 0 nil (rg/make-mixedkey 0 0)))))
            (fail-proto p rep)
            (let* ((st (get (syncreplica-tables rep) tid))
-                  (lkr (match (ft/fpt-keys (synctable-fp-tree st) pref)
-                         ((res/Ok pr) pr) ((res/Err _) (cons t nil)))))
+                  (lkr (ft/fpt-keys-valid (synctable-fp-tree st) pref)))
              (if (or too-many (car lkr))
                (let* ((fr (syncpass-frontier p))
                       (fi (car fr))

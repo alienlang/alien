@@ -4,13 +4,14 @@
   (export FPT-LEAF-MAX FPT-MERGE-MAX FPT-MAX-DEPTH
     FptErr FptBadPrefix FptBadArg fpt-err-msg fpt-err-code
     Prefix make-prefix prefix-depth prefix-key prefix-root prefix-valid-p prefix-canonicalize
-    prefix-child-count prefix-child prefix-contains-p
+    prefix-child-count prefix-child child-prefix prefix-contains-p
     LeafEntry make-leafentry leafentry-mk leafentry-pk leafentry-digest
     FpSummary make-fpsummary fpsummary-count fpsummary-xor fpsummary-empty fpsummary-eq
     FpNode FpEmpty FpLeaf FpInner
     FpTree fptree-root fptree-node-count
     fpt-empty fpt-put fpt-delete fpt-root-summary fpt-prefix-summary
-    fpt-children fpt-keys fpt-range-after fpt-check-invariants)
+    fpt-children fpt-keys fpt-range-after fpt-check-invariants
+    fpt-summary-valid fpt-children-valid fpt-keys-valid fpt-range-valid)
 
   (import result :as res)
   (import db_mobile.registers :as rg)
@@ -127,7 +128,7 @@
                  (and (fx= (fxand (rg/mixedkey-lo30 mk) 1) 0) (fx= top (mask-top60 top d))))))))
 
   ;; Construct a child of a validated parent using its next four-bit digit or its final one-bit digit.
-  (def- child-prefix ((p Prefix) (digit i64)) -> Prefix
+  (def child-prefix ((p Prefix) (digit i64)) -> Prefix
     (let ((d (prefix-depth p)) (top (key-top60 (prefix-key p))))
       (bind (high low)
           (if (fx= d 15) (values top digit)
@@ -321,22 +322,26 @@
         ((FpInner p _ _ _) (if (prefix-covers-p q p) (node-summary nd1) (fpsummary-empty)))
         (_ (fpsummary-empty)))))
 
+  ;; Summary of a prefix the caller already validated, so protocol paths do not validate it again.
+  (def fpt-summary-valid ((tree FpTree) (q Prefix)) -> FpSummary (node-prefix-summary (fptree-root tree) q))
+
   ;; Exact O(depth) count and 120-bit XOR for any canonical prefix q (empty or non-empty, section 9.6).
   (def fpt-prefix-summary ((tree FpTree) (q Prefix)) -> (res/Result FpSummary FptErr)
-    (if (not (prefix-valid-p q))
-      (res/Err (FptBadPrefix))
-      (res/Ok (node-prefix-summary (fptree-root tree) q))))
+    (if (prefix-valid-p q) (res/Ok (fpt-summary-valid tree q)) (res/Err (FptBadPrefix))))
 
   ;; Summaries of the children 0..i of a prefix already validated by fpt-children, followed by acc.
   (def- children-loop ((nd FpNode) (q Prefix) (i i64) (acc (list FpSummary))) -> (list FpSummary)
     (if (fx< i 0) acc (children-loop nd q (fx- i 1) (cons (node-prefix-summary nd (child-prefix q i)) acc))))
 
+  ;; Child summaries of a validated prefix below depth 16.
+  (def fpt-children-valid ((tree FpTree) (q Prefix)) -> (list FpSummary)
+    (children-loop (node-at (fptree-root tree) q) q (fx- (prefix-child-count q) 1) nil))
+
   ;; Summarize even empty children of canonical prefixes: 16 at depths 0..14, two at 15; reject depth 16.
   (def fpt-children ((tree FpTree) (q Prefix)) -> (res/Result (list FpSummary) FptErr)
-    (let ((nc (prefix-child-count q)))
-      (if (or (not (prefix-valid-p q)) (fx= nc 0))
-        (res/Err (FptBadPrefix))
-        (res/Ok (children-loop (node-at (fptree-root tree) q) q (fx- nc 1) nil)))))
+    (if (and (prefix-valid-p q) (fx> (prefix-child-count q) 0))
+      (res/Ok (fpt-children-valid tree q))
+      (res/Err (FptBadPrefix))))
 
   ;; Collect up to rem entries inside q of one leaf from index i on, in reverse; a nil q holds the whole leaf. Keys
   ;; ascend, so the first entry outside q ends the whole walk with rem 0.
@@ -377,23 +382,28 @@
     (let ((lo (fx+ (rg/mixedkey-lo30 k) 1)))
       (rg/make-mixedkey (fx+ (rg/mixedkey-hi31 k) (fxshr lo 30)) (fxand lo 1073741823))))
 
-  ;; Flag prefixes with more than 64 entries; otherwise return all entries in strictly ascending mixed-key order. The
-  ;; summary gives the exact count n, so an empty prefix needs no second walk and the walk stops after n entries.
-  (def fpt-keys ((tree FpTree) (q Prefix)) -> (res/Result (pair bool (list LeafEntry)) FptErr)
-    (if (not (prefix-valid-p q))
-      (res/Err (FptBadPrefix))
-      (let* ((n (fpsummary-count (node-prefix-summary (fptree-root tree) q))) (big (fx> n (FPT-LEAF-MAX))))
-        (res/Ok (cons big (take tree (prefix-key q) q (if big 0 n)))))))
+  ;; Flag a validated prefix over 64 entries, or return its entries in ascending mixed-key order.
+  (def fpt-keys-valid ((tree FpTree) (q Prefix)) -> (pair bool (list LeafEntry))
+    (let* ((n (fpsummary-count (node-prefix-summary (fptree-root tree) q))) (big (fx> n (FPT-LEAF-MAX))))
+      (cons big (take tree (prefix-key q) q (if big 0 n)))))
 
-  ;; ADMC `rows(table, prefix, after)`: up to `limit` entries strictly ascending by mixed key inside `q` (and strictly
-  ;; above `after` when `has-after` is true). Rejects invalid `q`, `limit < 1`, or out-of-range `after`.
+  ;; Entries of a canonical prefix, or FptBadPrefix.
+  (def fpt-keys ((tree FpTree) (q Prefix)) -> (res/Result (pair bool (list LeafEntry)) FptErr)
+    (if (prefix-valid-p q) (res/Ok (fpt-keys-valid tree q)) (res/Err (FptBadPrefix))))
+
+  ;; Validated ADMC rows range: up to limit ascending entries inside q, above after when has-after.
+  (def fpt-range-valid ((tree FpTree) (q Prefix) (has-after bool) (after rg/MixedKey) (limit i64))
+      -> (list LeafEntry)
+    (let* ((qk (prefix-key q)) (k (if has-after (next-key after) qk)))
+      (take tree (if (fx< (mk-cmp k qk) 0) qk k) q limit)))
+
+  ;; Range of a canonical prefix, or the error its arguments deserve.
   (def fpt-range-after ((tree FpTree) (q Prefix) (has-after bool) (after rg/MixedKey) (limit i64))
       -> (res/Result (list LeafEntry) FptErr)
     (cond
       ((not (prefix-valid-p q)) (res/Err (FptBadPrefix)))
       ((or (fx< limit 1) (and has-after (not (mk-valid-p after)))) (res/Err (FptBadArg)))
-      (t (let* ((qk (prefix-key q)) (k (if has-after (next-key after) qk)))
-           (res/Ok (take tree (if (fx< (mk-cmp k qk) 0) qk k) q limit))))))
+      (t (res/Ok (fpt-range-valid tree q has-after after limit)))))
 
   ;; Verify strictly ascending mk, membership inside p, and exact XOR on a leaf's entries from i on (tail-rec).
   (def- check-leaf-entries ((es (vec LeafEntry)) (p Prefix) (i i64) (hi i64) (lo i64)) -> bool
