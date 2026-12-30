@@ -1,0 +1,50 @@
+(module observe
+  (export flag hex-u32 fnv1a32-range djb2-range crc32-range line-count)
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Render one hex nibble 0..15 in lowercase.
+  (def- hex-digit ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Render an unsigned 32-bit value as 8 lowercase hex digits.
+  (def- hex-u32-loop ((v i64) (digits i64) (acc str)) -> str
+    (if (fx= digits 0) acc
+      (hex-u32-loop (fx/ v 16) (fx- digits 1) (cat (hex-digit (fxand v 15)) acc))))
+
+  ;; Render the low 32 bits of v as 8 lowercase hex digits.
+  (def hex-u32 ((v i64)) -> str (hex-u32-loop (fxand v 4294967295) 8 ""))
+
+  ;; Accumulate 32-bit FNV-1a over bytes [lo, hi) of text.
+  (def fnv1a32-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (let ((x (fxxor h (byte text lo))))
+        (fnv1a32-range text (fx+ lo 1) hi (fxand (fx* x 16777619) 4294967295)))))
+
+  ;; Accumulate 32-bit djb2 over bytes [lo, hi) of text.
+  (def djb2-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (djb2-range text (fx+ lo 1) hi (fxand (fx+ (fx* h 33) (byte text lo)) 4294967295))))
+
+  ;; Apply 8 bitwise IEEE 802.3 CRC-32 steps (polynomial 0xEDB88320).
+  (def- crc32-byte-steps ((crc i64) (bits i64)) -> i64
+    (if (fx= bits 0) crc
+      (let ((next (if (fx= (fxand crc 1) 1)
+                      (fxxor (fx/ crc 2) 3988292384)
+                      (fx/ crc 2))))
+        (crc32-byte-steps next (fx- bits 1)))))
+
+  ;; Accumulate raw (unfinalized) IEEE 802.3 CRC-32 state over bytes [lo, hi) of text.
+  (def crc32-range ((text str) (lo i64) (hi i64) (crc i64)) -> i64
+    (if (fx>= lo hi) crc
+      (crc32-range text (fx+ lo 1) hi (crc32-byte-steps (fxxor crc (byte text lo)) 8))))
+
+  ;; Count newline bytes in text.
+  (def- line-count-loop ((text str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (line-count-loop text (fx+ i 1) n (if (fx= (byte text i) 10) (fx+ acc 1) acc))))
+
+  ;; Return the number of newline bytes in text.
+  (def line-count ((text str)) -> i64
+    (line-count-loop text 0 (len text) 0)))

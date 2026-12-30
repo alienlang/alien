@@ -1,0 +1,314 @@
+;;; Row emitter exercising pure codec_emit bounds, plan checking, LZ4 wire emission, and Zstd repeat offsets.
+(import codec_emit :as ce)
+(import observe :as obs)
+(import result :as res)
+
+;; Convert an Alien string to a u8-vec copy.
+(def- str-to-u8 ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Build a repeated pattern u8-vec of length n using bytes 65 + ((i * step) mod period).
+(def- fill-pat ((v !u8-vec) (i i64) (n i64) (period i64) (base i64)) -> u8-vec
+  (if (fx>= i n) v
+    (fill-pat (u8-vec-set v i (fx+ base (mod i period))) (fx+ i 1) n period base)))
+
+;; Build a pattern u8-vec of length n with cycle length period.
+(def- make-pat ((n i64) (period i64) (base i64)) -> u8-vec
+  (fill-pat (u8-vec-make n 0) 0 n period base))
+
+;; Build a literal-prefix + repeated-tail u8-vec for exact LZ4 backreference testing.
+(def- fill-lz4-src ((v !u8-vec) (i i64) (n i64) (head i64) (dist i64) (ml i64)) -> u8-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx< i head) (fill-lz4-src (u8-vec-set v i (fx+ 65 (mod i 23))) (fx+ i 1) n head dist ml))
+    ((fx< i (fx+ head ml))
+     (let ((prev (u8-vec-ref v (fx- i dist))))
+       (fill-lz4-src (u8-vec-set v i prev) (fx+ i 1) n head dist ml)))
+    (t (fill-lz4-src (u8-vec-set v i (fx+ 97 (mod i 19))) (fx+ i 1) n head dist ml))))
+
+;; Construct a synthetic LZ4 source with `head` prefix bytes, match `(dist, ml)` at `head`, and `tail` literals.
+(def- make-lz4-src ((head i64) (dist i64) (ml i64) (tail i64)) -> u8-vec
+  (let ((n (fx+ head (fx+ ml tail))))
+    (fill-lz4-src (u8-vec-make n 0) 0 n head dist ml)))
+
+;; Copy an i64 list into an i32-vec starting at index i.
+(def- fill-i32-list ((v !i32-vec) (i i64) (xs (list i64))) -> i32-vec
+  (if (null xs) v
+    (fill-i32-list (i32-vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Convert a list of integers to an i32-vec.
+(def- make-i32 ((xs (list i64))) -> i32-vec
+  (fill-i32-list (i32-vec-make (len xs) 0) 0 xs))
+
+;; Digest a byte string as len + FNV-1a + djb2 + raw CRC-32 hex.
+(def- digest-bytes ((b str)) -> str
+  (let ((n (len b)))
+    (cat (str n) ":"
+         (obs/hex-u32 (obs/fnv1a32-range b 0 n 2166136261)) ":"
+         (obs/hex-u32 (obs/djb2-range b 0 n 5381)) ":"
+         (obs/hex-u32 (obs/crc32-range b 0 n 4294967295)))))
+
+;; Format a u8-vec as digest of its byte content.
+(def- digest-u8 ((v u8-vec)) -> str
+  (digest-bytes (bytes-from-tvec v 0 (u8-vec-len v))))
+
+;; Emit one valid-bounds? test row.
+(def- emit-vb ((id str) (mw i64) (mnm i64) (mxm i64) (mo i64)) -> str !io
+  (print (cat "vb=" id "," (obs/flag (ce/valid-bounds? mw mnm mxm mo)))))
+
+;; Emit all valid-bounds? boundary rows (keeping other bounds valid).
+(def- run-vb () -> i64 !io
+  (emit-vb "base" 65535 4 1024 4096)
+  (emit-vb "mw_0" 0 4 1024 4096)
+  (emit-vb "mw_1" 1 4 1024 4096)
+  (emit-vb "mw_max" 1073741824 4 1024 4096)
+  (emit-vb "mw_over" 1073741825 4 1024 4096)
+  (emit-vb "mn_0" 65535 0 1024 4096)
+  (emit-vb "mn_1" 65535 1 1024 4096)
+  (emit-vb "mn_eq_mx" 65535 1024 1024 4096)
+  (emit-vb "mn_gt_mx" 65535 1025 1024 4096)
+  (emit-vb "mx_1" 65535 1 1 4096)
+  (emit-vb "mx_max" 65535 4 1073741824 4096)
+  (emit-vb "mx_over" 65535 4 1073741825 4096)
+  (emit-vb "mo_neg" 65535 4 1024 -1)
+  (emit-vb "mo_0" 65535 4 1024 0)
+  (emit-vb "mo_max" 65535 4 1024 1073741824)
+  (emit-vb "mo_over" 65535 4 1024 1073741825)
+  0)
+
+;; Emit one check-lit-span test row.
+(def- emit-ls ((id str) (n i64) (pos i64) (ll i64)) -> str !io
+  (print (cat "ls=" id "," (obs/flag (ce/check-lit-span n pos ll)))))
+
+;; Emit all check-lit-span boundary rows.
+(def- run-ls () -> i64 !io
+  (emit-ls "base" 10 4 3)
+  (emit-ls "n_neg" -1 0 0)
+  (emit-ls "n_0" 0 0 0)
+  (emit-ls "pos_neg" 10 -1 3)
+  (emit-ls "pos_0" 10 0 3)
+  (emit-ls "pos_n" 10 10 0)
+  (emit-ls "pos_over" 10 11 0)
+  (emit-ls "ll_neg" 10 4 -1)
+  (emit-ls "ll_0" 10 4 0)
+  (emit-ls "ll_fit" 10 4 6)
+  (emit-ls "ll_over" 10 4 7)
+  0)
+
+;; Emit one check-match-meta test row.
+(def- emit-mm ((id str) (n i64) (pos i64) (dist i64) (ml i64) (mw i64) (mnm i64) (mxm i64)) -> str !io
+  (print (cat "mm=" id "," (obs/flag (ce/check-match-meta n pos dist ml mw mnm mxm)))))
+
+;; Emit all check-match-meta boundary rows.
+(def- run-mm () -> i64 !io
+  (emit-mm "base" 20 8 4 5 16 3 10)
+  (emit-mm "n_neg" -1 0 1 1 16 1 10)
+  (emit-mm "n_0" 0 0 0 0 16 0 10)
+  (emit-mm "pos_neg" 20 -1 4 5 16 3 10)
+  (emit-mm "pos_0" 20 0 1 5 16 3 10)
+  (emit-mm "pos_n" 20 20 4 0 16 0 10)
+  (emit-mm "pos_over" 20 21 4 0 16 0 10)
+  (emit-mm "d_0" 20 8 0 5 16 3 10)
+  (emit-mm "d_1" 20 8 1 5 16 3 10)
+  (emit-mm "d_pos" 20 8 8 5 16 3 10)
+  (emit-mm "d_gt_pos" 20 8 9 5 16 3 10)
+  (emit-mm "d_mw" 20 18 16 2 16 2 10)
+  (emit-mm "d_gt_mw" 20 18 17 2 16 2 10)
+  (emit-mm "ml_lt_mn" 20 8 4 2 16 3 10)
+  (emit-mm "ml_eq_mn" 20 8 4 3 16 3 10)
+  (emit-mm "ml_eq_mx" 20 8 4 10 16 3 10)
+  (emit-mm "ml_gt_mx" 20 8 4 11 16 3 10)
+  (emit-mm "ml_mx_1" 20 8 4 1 16 1 1)
+  (emit-mm "ml_fit" 20 15 4 5 16 3 10)
+  (emit-mm "ml_over" 20 15 4 6 16 3 10)
+  0)
+
+;; Emit one bytes-match-at? + check-seq-token row.
+(def- emit-bm ((id str) (src u8-vec) (pos i64) (dist i64) (rem i64)) -> str !io
+  (print (cat "bm=" id "," (obs/flag (ce/bytes-match-at? src pos dist rem)))))
+
+;; Emit one check-seq-token row.
+(def- emit-st ((id str) (src u8-vec) (pos i64) (ll i64) (dist i64) (ml i64)) -> str !io
+  (print (cat "st=" id "," (str (ce/check-seq-token src pos ll dist ml 65535 4 100)))))
+
+;; Emit byte-match and single sequence token rows.
+(def- run-bm-st () -> i64 !io
+  (let ((rle (str-to-u8 "AAAAAAAAA"))
+        (ab (str-to-u8 "ABABABX"))
+        (mis (str-to-u8 "ABCDABCE")))
+    (emit-bm "rem0" rle 0 1 0)
+    (emit-bm "rle_ok" rle 1 1 8)
+    (emit-bm "rle_oob" rle 1 1 9)
+    (emit-bm "ab_ok" ab 2 2 4)
+    (emit-bm "ab_mis" ab 2 2 5)
+    (emit-bm "mis_start" mis 4 4 1)
+    (emit-bm "mis_end" mis 4 4 4)
+    (emit-bm "prev_neg" ab 1 2 1)
+    (emit-st "lit_ok" mis 0 3 0 0)
+    (emit-st "lit_bad_d" mis 0 3 1 0)
+    (emit-st "match_ok" ab 2 0 2 4)
+    (emit-st "match_mis" ab 2 0 2 5)
+    (emit-st "ll_bad" ab 2 6 0 0)
+    (emit-st "mm_bad" ab 2 0 2 3)
+    0))
+
+;; Emit one checked-plan-valid? row.
+(def- emit-cp ((id str) (src u8-vec) (plan (list i64)) (nt i64) (mw i64) (mnm i64) (mxm i64) (mo i64)) -> str !io
+  (print (cat "cp=" id "," (obs/flag (ce/checked-plan-valid? src (make-i32 plan) nt mw mnm mxm mo)))))
+
+;; Emit generic checked-plan-valid? rows.
+(def- run-cp () -> i64 !io
+  (let ((empty (str-to-u8 ""))
+        (ab (str-to-u8 "ABABAB")))
+    (emit-cp "empty_0" empty (list) 0 16 1 16 16)
+    (emit-cp "empty_pad" empty (list 0) 0 16 1 16 16)
+    (emit-cp "empty_1" empty (list 0 0 0) 1 16 1 16 16)
+    (emit-cp "bad_out" ab (list 6 0 0) 1 16 1 16 5)
+    (emit-cp "eq_out" ab (list 6 0 0) 1 16 1 16 6)
+    (emit-cp "short_toks" ab (list 2 0 0 0 2 4) 1 16 2 16 16)
+    (emit-cp "mid_noop" ab (list 0 0 0 6 0 0) 2 16 2 16 16)
+    (emit-cp "mid_lit_ok" ab (list 2 0 0 0 2 4) 2 16 2 16 16)
+    (emit-cp "short_end" ab (list 2 0 0 0 2 3) 2 16 2 16 16)
+    0))
+
+;; Emit one lz4-plan-valid? + checked-emit-lz4-block row.
+(def- emit-lz4 ((id str) (src u8-vec) (plan (list i64)) (nt i64)) -> str !io
+  (let* ((pv (make-i32 plan))
+         (ok (ce/lz4-plan-valid? src pv nt))
+         (em (match (ce/checked-emit-lz4-block src pv nt)
+               ((res/Ok w) (digest-u8 w))
+               ((res/Err e) (cat "ERR:" e)))))
+    (print (cat "lz4=" id "," (obs/flag ok) "," em))))
+
+;; Emit one checked-emit-lz4-str row.
+(def- emit-lz4-str ((id str) (s str) (plan (list i64)) (nt i64)) -> str !io
+  (let ((em (match (ce/checked-emit-lz4-str s (make-i32 plan) nt)
+              ((res/Ok w) (digest-bytes w))
+              ((res/Err e) (cat "ERR:" e)))))
+    (print (cat "lzs=" id "," em))))
+
+;; Emit one plan-lz4-greedy + checked-emit-lz4-block row.
+(def- emit-lz4-greedy ((id str) (src u8-vec)) -> str !io
+  (match (ce/plan-lz4-greedy src)
+    ((ce/Lz4Plan pv nt)
+     (let* ((ok (ce/lz4-plan-valid? src pv nt))
+            (em (match (ce/checked-emit-lz4-block src pv nt)
+                  ((res/Ok w) (digest-u8 w))
+                  ((res/Err e) (cat "ERR:" e)))))
+       (print (cat "lzg=" id "," (str nt) "," (obs/flag ok) "," em))))))
+
+;; Emit LZ4 validity, wire encoding, fallback, string wrapper, and greedy planner rows.
+(def- run-lz4 () -> i64 !io
+  (emit-lz4 "empty" (str-to-u8 "") (list 0 0 0) 1)
+  (emit-lz4 "nt0" (str-to-u8 "ABCDE") (list) 0)
+  (emit-lz4 "pad" (str-to-u8 "ABCDE") (list 5 0 0 0) 1)
+  (emit-lz4 "lit5" (str-to-u8 "ABCDE") (list 5 0 0) 1)
+  (emit-lz4 "lit14" (make-pat 14 7 65) (list 14 0 0) 1)
+  (emit-lz4 "lit15" (make-pat 15 7 65) (list 15 0 0) 1)
+  (emit-lz4 "lit16" (make-pat 16 7 65) (list 16 0 0) 1)
+  (emit-lz4 "lit269" (make-pat 269 13 65) (list 269 0 0) 1)
+  (emit-lz4 "lit270" (make-pat 270 13 65) (list 270 0 0) 1)
+  (emit-lz4 "lit271" (make-pat 271 13 65) (list 271 0 0) 1)
+  (emit-lz4 "last_dist1" (str-to-u8 "ABCDE") (list 5 1 0) 1)
+  (emit-lz4 "last_ml1" (str-to-u8 "ABCDE") (list 5 0 1) 1)
+  (emit-lz4 "1t_ll_ne_n" (str-to-u8 "ABCDE") (list 4 0 0) 1)
+  (emit-lz4 "2t_ok_5_7" (make-lz4-src 8 4 7 5) (list 8 4 7 5 0 0) 2)
+  (emit-lz4 "2t_bad_ll4" (make-lz4-src 8 4 8 4) (list 8 4 8 4 0 0) 2)
+  (emit-lz4 "2t_ok_8_4" (make-lz4-src 8 4 4 8) (list 8 4 4 8 0 0) 2)
+  (emit-lz4 "2t_bad_ml3" (make-lz4-src 8 4 3 9) (list 8 4 3 9 0 0) 2)
+  (emit-lz4 "2t_bad_sum5_6" (make-lz4-src 8 4 6 5) (list 8 4 6 5 0 0) 2)
+  (emit-lz4 "2t_bad_sum7_4" (make-lz4-src 8 4 4 7) (list 8 4 4 7 0 0) 2)
+  (emit-lz4 "2t_mid_ml0" (make-lz4-src 8 4 4 8) (list 8 0 0 12 0 0) 2)
+  (emit-lz4 "2t_last_d1" (make-lz4-src 8 4 7 5) (list 8 4 7 5 1 0) 2)
+  (emit-lz4 "2t_last_m1" (make-lz4-src 8 4 7 5) (list 8 4 7 5 0 1) 2)
+  (emit-lz4 "2t_d1" (make-lz4-src 8 1 7 5) (list 8 1 7 5 0 0) 2)
+  (emit-lz4 "2t_d255" (make-lz4-src 255 255 7 5) (list 255 255 7 5 0 0) 2)
+  (emit-lz4 "2t_d256" (make-lz4-src 256 256 7 5) (list 256 256 7 5 0 0) 2)
+  (emit-lz4 "2t_d257" (make-lz4-src 257 257 7 5) (list 257 257 7 5 0 0) 2)
+  (emit-lz4 "2t_ml18" (make-lz4-src 8 4 18 5) (list 8 4 18 5 0 0) 2)
+  (emit-lz4 "2t_ml19" (make-lz4-src 8 4 19 5) (list 8 4 19 5 0 0) 2)
+  (emit-lz4 "2t_ml20" (make-lz4-src 8 4 20 5) (list 8 4 20 5 0 0) 2)
+  (emit-lz4 "2t_ml273" (make-lz4-src 8 4 273 5) (list 8 4 273 5 0 0) 2)
+  (emit-lz4 "2t_ml274" (make-lz4-src 8 4 274 5) (list 8 4 274 5 0 0) 2)
+  (emit-lz4 "2t_ml275" (make-lz4-src 8 4 275 5) (list 8 4 275 5 0 0) 2)
+  (emit-lz4 "2t_d_max" (make-lz4-src 65535 65535 7 5) (list 65535 65535 7 5 0 0) 2)
+  (emit-lz4 "2t_d_over" (make-lz4-src 65536 65536 7 5) (list 65536 65536 7 5 0 0) 2)
+  (emit-lz4-str "str_lit" "HELLO_LZ4" (list 9 0 0) 1)
+  (emit-lz4-str "str_fb" "HELLO_LZ4" (list 3 0 0) 1)
+  (emit-lz4-greedy "g_12" (make-pat 12 4 65))
+  (emit-lz4-greedy "g_13" (make-pat 13 4 65))
+  (emit-lz4-greedy "g_40" (make-pat 40 6 65))
+  (emit-lz4-greedy "g_300" (make-pat 300 8 65))
+  0)
+
+;; Emit one Zstd repeat-offset helper row.
+(def- emit-zr ((ll i64) (ov i64)) -> str !io
+  (let ((r1 10) (r2 20) (r3 30))
+    (print (cat "zr=" (str ll) "," (str ov) ","
+                (str (ce/zstd-resolve-dist ll ov r1 r2 r3)) ","
+                (str (ce/zstd-next-r1 ll ov r1 r2 r3)) ","
+                (str (ce/zstd-next-r2 ll ov r1 r2)) ","
+                (str (ce/zstd-next-r3 ll ov r2 r3))))))
+
+;; Emit one zstd-check-and-step-repeat row.
+(def- emit-zs ((id str) (src u8-vec) (pos i64) (ll i64) (ov i64) (ml i64)
+               (r1 i64) (r2 i64) (r3 i64) (win i64) (rb i64) (rl i64)) -> str !io
+  (match (ce/zstd-check-and-step-repeat src pos ll ov ml r1 r2 r3 win rb rl)
+    ((ce/ZstdSeqStep p nr1 nr2 nr3)
+     (print (cat "zs=" id "," (str p) "," (str nr1) "," (str nr2) "," (str nr3))))))
+
+;; Emit all Zstd repeat-offset resolution and atomic transition rows.
+(def- run-zstd () -> i64 !io
+  (emit-zr 0 -1) (emit-zr 0 0) (emit-zr 0 1) (emit-zr 0 2) (emit-zr 0 3) (emit-zr 0 4) (emit-zr 0 10)
+  (emit-zr 1 -1) (emit-zr 1 0) (emit-zr 1 1) (emit-zr 1 2) (emit-zr 1 3) (emit-zr 1 4) (emit-zr 1 10)
+  (emit-zr 5 1) (emit-zr 5 2) (emit-zr 5 3) (emit-zr 5 4)
+  (let ((rle (make-pat 200 1 65))
+        (big (make-pat 131080 1 65))
+        (mis (str-to-u8 "ABCDEXXXXABCDFX")))
+    (emit-zs "ok_ll0_ov1" rle 20 0 1 5 4 8 12 64 32 10)
+    (emit-zs "ok_ll0_ov2" rle 20 0 2 5 4 8 12 64 32 10)
+    (emit-zs "ok_ll0_ov3" rle 20 0 3 5 4 8 12 64 32 10)
+    (emit-zs "ok_ll2_ov1" rle 20 2 1 5 4 8 12 64 32 10)
+    (emit-zs "ok_ll2_ov2" rle 20 2 2 5 4 8 12 64 32 10)
+    (emit-zs "ok_ll2_ov3" rle 20 2 3 5 4 8 12 64 32 10)
+    (emit-zs "ok_lit_ov4" rle 20 2 4 5 4 8 12 64 32 10)
+    (emit-zs "ok_lit_ov7" rle 20 2 7 5 4 8 12 64 32 10)
+    (emit-zs "win_0" rle 20 2 4 5 4 8 12 0 1 0)
+    (emit-zs "win_max_ok" rle 20 2 4 5 4 8 12 1073741824 32 10)
+    (emit-zs "win_over" rle 20 2 4 5 4 8 12 1073741825 32 10)
+    (emit-zs "win_cap_ok" big 131072 0 4 3 1 2 3 131073 131072 0)
+    (emit-zs "win_cap_bad" big 131072 0 4 3 1 2 3 131073 131073 0)
+    (emit-zs "win_lt_cap_ok" rle 20 0 4 3 1 2 3 64 64 0)
+    (emit-zs "win_lt_cap_bad" rle 20 0 4 3 1 2 3 64 65 0)
+    (emit-zs "rb_0" rle 20 0 4 3 1 2 3 64 0 0)
+    (emit-zs "rl_neg" rle 20 0 4 3 1 2 3 64 32 -1)
+    (emit-zs "rl_eq_rb" rle 20 5 4 0 1 2 3 64 32 32)
+    (emit-zs "rl_gt_rb" rle 20 5 4 0 1 2 3 64 32 33)
+    (emit-zs "r1_0" rle 20 2 4 5 0 8 12 64 32 10)
+    (emit-zs "r1_1_ok" rle 20 2 4 5 1 8 12 64 32 10)
+    (emit-zs "r2_0" rle 20 2 4 5 4 0 12 64 32 10)
+    (emit-zs "r2_1_ok" rle 20 2 4 5 4 1 12 64 32 10)
+    (emit-zs "r3_0" rle 20 2 4 5 4 8 0 64 32 10)
+    (emit-zs "r3_1_ok" rle 20 2 4 5 4 8 1 64 32 10)
+    (emit-zs "ov_0" rle 20 2 0 5 4 8 12 64 32 10)
+    (emit-zs "ov_max_bad" rle 20 2 1073741828 5 4 8 12 1073741824 32 10)
+    (emit-zs "ll_gt_rl" rle 20 11 4 5 4 8 12 64 32 10)
+    (emit-zs "ll_eq_rl" rle 20 10 4 5 4 8 12 64 32 10)
+    (emit-zs "ml_2" rle 20 2 4 2 4 8 12 64 32 10)
+    (emit-zs "ml_3" rle 20 2 4 3 4 8 12 64 32 10)
+    (emit-zs "ml_rem_ok" rle 20 2 4 22 4 8 12 64 32 10)
+    (emit-zs "ml_rem_bad" rle 20 2 4 23 4 8 12 64 32 10)
+    (emit-zs "mis_atomic" mis 9 0 12 5 9 8 7 64 32 10)
+    0))
+
+;; Run every codec_emit row group and close with complete.
+(def xa-cli-main () -> i64 !io
+  (run-vb)
+  (run-ls)
+  (run-mm)
+  (run-bm-st)
+  (run-cp)
+  (run-lz4)
+  (run-zstd)
+  (print "complete")
+  0)
