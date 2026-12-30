@@ -277,6 +277,6 @@
          ((equal (nth 1 a) "locked") (locked-child (nth 2 a))) ((equal (nth 1 a) "full") (full-child (nth 2 a))) ((equal (nth 1 a) "again") (again-child (nth 2 a)))
          ((s/starts-with (nth 1 a) "fresh") (fresh-child (nth 1 a) (nth 2 a)))
          (t (child (nth 1 a) (nth 2 a)))))
-      ((and (fx= (len a) 2) (equal (car a) "healthy")) (if (sh/with-temp-dir-in (quick-dir 512) "alien_heap_first" (lambda ((root str)) -> bool (healthy root 0 (s/parse-int-strict (nth 1 a)) 0))) 0 1))
+      ((and (fx= (len a) 2) (equal (car a) "healthy")) (if (sh/with-temp-dir-in (quick-dir 48) "alien_heap_first" (lambda ((root str)) -> bool (healthy root 0 (s/parse-int-strict (nth 1 a)) 0))) 0 1))
       ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] heap_first_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
-      (t (if (sh/with-temp-dir-in (quick-dir 512) "alien_heap_first" (lambda ((root str)) -> bool (run-all (if (fx= (len a) 0) (append (CASES) (FRESH)) a) root (if (fx= (len a) 0) (let* ((l (locked-case root)) (m (missing-case root)) (f (full-case root)) (k (and (marker-case root) (again-case root))) (h (healthy root 0 60 0))) (and l (and m (and f (and k h))))) t)))) 0 1)))))
+      (t (if (sh/with-temp-dir-in (quick-dir 48) "alien_heap_first" (lambda ((root str)) -> bool (run-all (if (fx= (len a) 0) (append (CASES) (FRESH)) a) root (if (fx= (len a) 0) (let* ((l (locked-case root)) (m (missing-case root)) (f (full-case root)) (k (and (marker-case root) (again-case root))) (h (healthy root 0 60 0))) (and l (and m (and f (and k h))))) t)))) 0 1)))))

@@ -30,7 +30,7 @@
 (import db.pager_vacuum :as pv)
 (import db.pager_schema :as ps)
 (import db.types :as dbt)
-(import pager_helpers :only (say chk scratch quick-dir file-size file-peek file-poke file-truncate set-gen))
+(import pager_helpers :only (say chk scratch quick-dir quiet-syncs file-size file-peek file-poke file-truncate set-gen))
 
 ;; Put keys i..n-1 with the value 7 i + d, committing every 500.
 (def- puts ((s !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -57,6 +57,10 @@
 
 (def- db ((dir str)) -> str (cat dir "/pager.db"))
 (def- wal ((dir str)) -> str (cat dir "/pager.wal"))
+;; A new file at path with data, in the place of the one there; the bytes written, or -1. btrfs and ext4 send a file that was
+;; cut to nothing and written again to the disk when it is closed, which takes some 20 ms each time on a slow one.
+(def- anew ((path str) (data str)) -> i64 (!fs)
+  (let* ((_u (fd-unlinkat -100 path 0)) (fd (fd-open path 14 420)) (n (if (fx< fd 0) -1 (fd-pwrite fd data 0))) (_c (if (fx< fd 0) 0 (fd-close fd)))) n))
 (def- content ((path str)) -> str (!fs !fs-ro) (let ((n (file-size path))) (if (fx<= n 0) "" (file-peek path 0 n))))
 
 ;; The meta page (0 or 1) with the higher sequence number.
@@ -209,7 +213,7 @@
 ;; The files of dir as they were (image before), except for page p, which is already the one of image after, and the log.
 ;; The older meta page is damaged. 1 when all of that was written.
 (def- one-page ((dir str) (before str) (after str) (p i64) (log str)) -> i64 (!fs !fs-ro)
-  (let* ((cut (fx+ (file-truncate (db dir) 0) (file-truncate (wal dir) 0))) (w (file-poke (db dir) 0 before))
+  (let* ((cut (anew (wal dir) "")) (w (anew (db dir) before))
          (one (file-poke (db dir) (fx* p 4096) (page after p))) (l (file-poke (wal dir) 0 log)) (h (hurt dir (fx- 1 (newer dir)))))
     (if (and (fx= cut 0) (fx= w (len before)) (fx= one 4096) (fx= l (len log)) (fx= h 6)) 1 0)))
 
@@ -318,7 +322,7 @@
          (ck (bytes-i64-at m 16)) (gen (bytes-u32-at m 80)) (hi (car (last-page file 2 (cons -1 0)))) (n (len log)) (crc (pg/PG-ERR-CRC)) (wal-e (pg/PG-ERR-WAL))
          (reseal (lambda ((b str)) -> str (patch b 24 (bytes-u32 (crc32c-str (crc32c-str 0 b 0 24) b 32 (fx- n 32))))))
          (with (lambda ((name str) (l str) (e i64)) -> bool
-                 (let* ((_c (file-truncate (wal dir) 0)) (_w (file-poke (wal dir) 0 l))) (shut name dir e (if (fx= e crc) (fx+ slot 1) 0)))))
+                 (let* ((_w (anew (wal dir) l))) (shut name dir e (if (fx= e crc) (fx+ slot 1) 0)))))
          (bad-meta (list 1540 ck 0 1 0 1)) (rec (lambda ((w (list i64))) -> str (block (bytes-u32-at log 0) gen w))))
     (and (chk (cat "log cases: setup " (str (list ck hi n)))
               (and (fx= c 0) (fx> ck 1) (fx> hi (fx+ ck 9)) (fx= n (fx+ 32 (fx* 8 (bytes-i64-at log 16)))) (equal log (reseal log))))
@@ -331,7 +335,7 @@
          (with "record longer than the block" (rec (append (list 262151 (fx+ ck 1) 0) (plus-one (fx+ ck 2) hi))) wal-e)
          (with "log ends one record before the pages, torn end" (cat (rec (plus-one (fx+ ck 1) (fx- hi 1))) "torn") crc)
          (with "log starts one record too late" (rec (plus-one (fx+ ck 2) (fx+ ck 3))) (pg/PG-ERR-WAL))
-         (let* ((_c (file-truncate (wal dir) 0)) (w (file-poke (wal dir) 0 (cat (rec bad-meta) log))))
+         (let* ((w (anew (wal dir) (cat (rec bad-meta) log))))
            (and (fx= w (fx+ n 80)) (reads "bad meta record from before the checkpoint, then the log" dir 490 0)))
          (let ((_w (file-poke (db dir) 0 (patch file (fx* slot 4096) sound))))
            (with "log from another file, both meta pages good" (reseal (patch log 4 (bytes-u32 (fxxor gen 1)))) (pg/PG-ERR-WAL))))))
@@ -659,7 +663,7 @@
 ;; is in the table, too.
 (def- strays ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((c (pg/pager-close (pg/pager-put (puts (pg/pager-open dir 64 1) 0 900 0) 1152921504606846975 7))) (root (meta dir 24)) (np (meta dir 32)) (hi (fx+ (meta dir 16) 9)) (slot (fx- 1 (newer dir))) (_h (hurt dir slot)) (img (content (db dir)))
-         (put-page (lambda ((b str)) -> i64 (fx+ (file-truncate (db dir) 0) (file-poke (db dir) 0 (cat img b))))) (n (fx+ (len img) 4096)) (bad (inner np hi root nil))
+         (put-page (lambda ((b str)) -> i64 (anew (db dir) (cat img b)))) (n (fx+ (len img) 4096)) (bad (inner np hi root nil))
          (w0 (put-page (inner np 0 root (list 5000 3)))) (a (opened dir 900 0)) (w1 (put-page (cat (sub bad 0 2000) "damage" (sub bad 2006 4096)))) (b (opened dir 900 0)) (w2 (put-page bad)))
     (and (chk "newer parent of the root: setup" (and (fx= c 0) (fx= w0 n) (fx= w1 n) (fx= w2 n)))
          (chk (cat "parent of the root with LSN 0, or damaged: opens: " (str (list a b))) (and (fx= (nth 0 a) 0) (fx= (nth 3 a) 901) (fx= (nth 2 a) 900) (fx= (nth 0 b) 0) (fx= (nth 3 b) 901)))
@@ -682,7 +686,7 @@
       (small-recs file (fx+ pid 1) (if use (fx+ lsn 1) lsn) (if use (fx- n 1) n) kind (if use (cons (if (fx= kind 0) (list 1294 lsn pid right 0) (list 1026 lsn pid key)) acc) acc)))))
 (def- flat ((xs (list (list i64))) (acc (list i64))) -> (list i64) (if (null xs) acc (flat (cdr xs) (append (car xs) acc))))
 (def- small-records ((dir str) (n i64) (kind i64)) -> bool (!io !fs !fs-ro !try)
-  (let* ((c (two-checkpoints dir 75000 1 75000 0)) (ws (small-recs (content (db dir)) 2 (fx+ (meta dir 16) 1) n kind nil)) (k (fx/ (len ws) (if (fx= kind 0) 5 4))) (_w (bytes-write-file (block 827806785 (bytes-u32-at (page (content (db dir)) (newer dir)) 80) ws) (wal dir) 420)) (_h (hurt dir (fx- 1 (newer dir)))) (a (opened dir 75000 0)) (left (if (fx= kind 0) 75000 (fx- 75000 n))))
+  (let* ((c (two-checkpoints dir 75000 1 75000 0)) (ws (small-recs (content (db dir)) 2 (fx+ (meta dir 16) 1) n kind nil)) (k (fx/ (len ws) (if (fx= kind 0) 5 4))) (_w (anew (wal dir) (block 827806785 (bytes-u32-at (page (content (db dir)) (newer dir)) 80) ws))) (_h (hurt dir (fx- 1 (newer dir)))) (a (opened dir 75000 0)) (left (if (fx= kind 0) 75000 (fx- 75000 n))))
     (chk (cat "log of " (str k) " small records, " (str kind) ": opens: " (str a)) (and (fx= c 0) (fx= k n) (fx= (nth 0 a) 0) (fx= (nth 2 a) left) (fx= (nth 3 a) left)))))
 
 ;; Buffered puts are in the log, but not in its pages: 300 keys all over a tree of more than 64 leaves (key 0 keeps 0).
@@ -755,7 +759,7 @@
          (image (lambda ((g i64) (lsn i64)) -> str (block 827806785 g (append (list (fx+ 3 (fx* 515 256)) lsn first) (words fp 0)))))
          (one (block 827806785 gen (plus-one (fx+ ck 1) (fx+ ck 1)))) (_h (hurt (d "old") (fx- 1 (newer (d "old"))))) (w (file-poke (db (d "old")) (fx+ (fx* first 4096) 2000) "damage"))
          (try (lambda ((name str) (l str) (e i64)) -> bool
-                (let* ((_c (file-truncate (wal (d "old")) 0)) (_w (file-poke (wal (d "old")) 0 l))) (shut (cat "damaged leaf, image " name) (d "old") e (if (fx= e (pg/PG-ERR-CRC)) (fx- 2 (newer (d "old"))) 0))))))
+                (let* ((_w (anew (wal (d "old")) l))) (shut (cat "damaged leaf, image " name) (d "old") e (if (fx= e (pg/PG-ERR-CRC)) (fx- 2 (newer (d "old"))) 0))))))
     (and (chk (cat "log cases: setup " (str made)) (and (equal made (list 0 0 0 0 0)) (fx= w 6)))
          (try "from before the checkpoint" (cat (image gen ck) "torn") (pg/PG-ERR-CRC)) (try "after a gap in the log" (cat one (image gen (fx+ ck 5))) (pg/PG-ERR-WAL)) (try "from another file" (cat one (image (fxxor gen 1) (fx+ ck 1))) (pg/PG-ERR-WAL))
          (last-kid-damaged (d "last")) (in-second-block (d "second")) (log-behind (d "behind")) (lsn-damaged (d "lsn")))))
@@ -779,7 +783,7 @@
 ;; log holds an older image of that leaf, which doesn't help: other pages are newer. The file is refused.
 (def- log-behind ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((log (content (wal dir))) (before (content (db dir))) (_o (opened dir 10 0)) (after (content (db dir))) (n1 (fx+ 32 (fx* 8 (bytes-i64-at log 16)))) (end (last-leaf before (meta dir 24)))
-         (_c (file-truncate (db dir) 0)) (_w (file-poke (db dir) 0 (cat (sub before 0 8192) (sub after 8192 (len after))))) (_t (file-truncate (wal dir) 0)) (l (file-poke (wal dir) 0 (cat (sub log 0 n1) "torn")))
+         (_w (anew (db dir) (cat (sub before 0 8192) (sub after 8192 (len after))))) (l (anew (wal dir) (cat (sub log 0 n1) "torn")))
          (_h (hurt dir (fx- 1 (newer dir)))) (bad (fx- 2 (newer dir))) (w (file-poke (db dir) (fx+ (fx* end 4096) 2000) "damage")) (a (shut "log behind the pages, last leaf damaged" dir (pg/PG-ERR-CRC) bad))
          (r (file-poke (db dir) (fx* end 4096) (page after end))) (f (forge dir end 24 (bytes-u64 (fx+ (bytes-i64-at (page after end) 24) 1)))) (b (shut "log behind the pages, key count of the last leaf wrong" dir (pg/PG-ERR-CRC) bad)))
     (and (chk (cat "log behind the pages: setup, page " (str end)) (and (fx< n1 (len log)) (fx= l (fx+ n1 4)) (fx= w 6) (fx= r 4096) (fx= f 4096) (fx= (bytes-i64-at log 48) end))) a b)))
@@ -820,7 +824,7 @@
          ((s1 !i64-vec) (pg/pager-get s k)) (f (i64-vec-ref s1 (pg/pager-ix-found))) (v (i64-vec-ref s1 (pg/pager-ix-val))) (_c (pg/pager-crash-close s1)))
     (list e f (if (fx= f 1) v 0) n)))
 (def- put-files ((dir str) (d str) (w str)) -> bool (!fs !fs-ro !try)
-  (and (bytes-write-file d (db dir) 420) (bytes-write-file w (wal dir) 420)))
+  (and (fx= (anew (db dir) d) (len d)) (fx= (anew (wal dir) w) (len w))))
 
 ;; The open of dir runs in a child whose n-th call of name fails (how; "+" also from there on), n = 1, 2.. until there is no
 ;; such call. Number of the stops, or -1 - n when the open after stop n has another error than e, or doesn't find k rows of
@@ -884,29 +888,39 @@
     (chk (cat "generation " (str g) ": in the log " (str lg) ", kept " (str g1) ", after a vacuum " (str g2)) (and (fx= c 0) set (fx= c1 0) ok (fx= lg g) (fx= g1 g) (fx= f 1) (fx= c2 0) (fx= g2 next) ok2))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((a (cli-args)))
-    (if (and (fx>= (len a) 2) (equal (nth (fx- (len a) 2) a) "--open")) (let ((_c (pg/pager-crash-close (pg/pager-open (nth (fx- (len a) 1) a) 64 1)))) 0) (all))))
+  (let* ((a (cli-args)) (n (len a)) (what (if (fx>= n 2) (nth (fx- n 2) a) "")))
+    (cond ((equal what "--open") (let ((_c (pg/pager-crash-close (pg/pager-open (nth (fx- n 1) a) 64 1)))) 0))
+      ((equal what "--cases") (if (cases (nth (fx- n 1) a)) 0 1))
+      (t (all)))))
+;; Every case but the stops in the repair, which need strace themselves, in the directory work.
+(def- cases ((work str)) -> bool (!io !fs !fs-ro !exec !try)
+  (and (newer-damaged work) (other-pages work)
+       (torn "torn meta page" (cat work "/t1") (pg/pager-open (cat work "/t1") 512 1))
+       (torn "torn meta page, small pool" (cat work "/t2") (pg/pager-open (cat work "/t2") 16 1))
+       (torn "torn meta page, log not synced" (cat work "/t3") (pg/pager-open (cat work "/t3") 16 0))
+       (torn "torn meta page, write buffer" (cat work "/t4") (pg/pager-open-wb (cat work "/t4") 64 1 400))
+       (one-page-written (cat work "/one")) (one-page-newer (cat work "/two") 200 400)
+       (one-page-newer (cat work "/three") 900 1200) (short-log (cat work "/short") 200)
+       (short-log (cat work "/short2") 1000) (commits-after work)
+       (height-changed (cat work "/h12") 0 1 5000 2) (height-changed (cat work "/h23") 900 2 57361 3)
+       (height-changed (cat work "/h32") 60000 3 5000 2) (height-changed (cat work "/h21") 900 2 50 1)
+       (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
+       (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (two-damaged work) (no-wal (cat work "/nowal"))
+       (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1) (low-count (cat work "/low"))
+       (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (recounted (cat work "/again64") 64) (recounted (cat work "/again8") 8) (recount-deep (cat work "/deep")) (counts (cat work "/counts")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
+       (buffered (cat work "/buffered")) (taken-over (cat work "/taken") 0) (taken-over (cat work "/taken1") 1) (high-lsn (cat work "/high")) (gap-in-file (cat work "/gap"))
+       (walk-cases (cat work "/walk")) (log-cases work)
+       (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
+       (last-lsn (cat work "/limit")) (table-rescue (cat work "/table"))
+       (old-puts (cat work "/puts0") 0) (old-puts (cat work "/puts1") 1) (old-puts (cat work "/puts2") 2) (other-log work) (keeps-gen (cat work "/gen0") 0 1) (keeps-gen (cat work "/gen1") 134217728 134217729) (keeps-gen (cat work "/gen2") 268435455 1)))
+;; The cases ask for about 83,000 syncs, which take most of an hour on a slow disk. So on a disk they run without syncs.
+(def- run-cases ((work str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((r (if (fx= (string-find work "/dev/shm/" 0) 0) (cons -1 "") (quiet-syncs (list "--cases" work)))))
+    (if (fx< (car r) 0) (cases work)
+      (let ((_ (write-stdout (cdr r)))) (fx= (car r) 0)))))
 (def- all () -> i64 (!io !fs !fs-ro !exec !try)
-  ;; In memory where that is possible: the cases ask for about 83,000 syncs, which take minutes on a slow disk.
-  (let* ((work (scratch (cat (quick-dir 512) "/alien-pager-meta.XXXXXXXX")))
-         (ok (and (not (equal work "")) (newer-damaged work) (other-pages work)
-                  (torn "torn meta page" (cat work "/t1") (pg/pager-open (cat work "/t1") 512 1))
-                  (torn "torn meta page, small pool" (cat work "/t2") (pg/pager-open (cat work "/t2") 16 1))
-                  (torn "torn meta page, log not synced" (cat work "/t3") (pg/pager-open (cat work "/t3") 16 0))
-                  (torn "torn meta page, write buffer" (cat work "/t4") (pg/pager-open-wb (cat work "/t4") 64 1 400))
-                  (one-page-written (cat work "/one")) (one-page-newer (cat work "/two") 200 400)
-                  (one-page-newer (cat work "/three") 900 1200) (short-log (cat work "/short") 200)
-                  (short-log (cat work "/short2") 1000) (commits-after work)
-                  (height-changed (cat work "/h12") 0 1 5000 2) (height-changed (cat work "/h23") 900 2 57361 3)
-                  (height-changed (cat work "/h32") 60000 3 5000 2) (height-changed (cat work "/h21") 900 2 50 1)
-                  (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
-                  (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (two-damaged work) (no-wal (cat work "/nowal"))
-                  (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1) (low-count (cat work "/low"))
-                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (recounted (cat work "/again64") 64) (recounted (cat work "/again8") 8) (recount-deep (cat work "/deep")) (counts (cat work "/counts")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
-                  (buffered (cat work "/buffered")) (taken-over (cat work "/taken") 0) (taken-over (cat work "/taken1") 1) (high-lsn (cat work "/high")) (gap-in-file (cat work "/gap"))
-                  (walk-cases (cat work "/walk")) (log-cases work)
-                  (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
-                  (last-lsn (cat work "/limit")) (table-rescue (cat work "/table"))
-                  (old-puts (cat work "/puts0") 0) (old-puts (cat work "/puts1") 1) (old-puts (cat work "/puts2") 2) (other-log work) (keeps-gen (cat work "/gen0") 0 1) (keeps-gen (cat work "/gen1") 134217728 134217729) (keeps-gen (cat work "/gen2") 268435455 1) (repair-stops work)))
+  ;; In memory where that is possible.
+  (let* ((work (scratch (cat (quick-dir 32) "/alien-pager-meta.XXXXXXXX")))
+         (ok (and (not (equal work "")) (run-cases work) (repair-stops work)))
          (_r (if (equal work "") nil (sys-exec (list "rm" "-rf" "--" work) ""))))
     (if ok (let ((_ (say "[PASS] pager_meta_test"))) 0) (error "pager_meta_test failed"))))

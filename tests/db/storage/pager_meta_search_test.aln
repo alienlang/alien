@@ -15,7 +15,7 @@
 (import db.pager :as pg)
 (import db.pager_wb :as wb)
 (import db.pager_vacuum :as pv)
-(import pager_helpers :only (chk scratch quick-dir))
+(import pager_helpers :only (chk scratch quick-dir quiet-syncs))
 
 
 ;; The n integers from a on.
@@ -176,7 +176,7 @@
 (def- all ((dir str) (k i64) (n i64) (l i64) (c Sum)) -> Sum (!io !fs !fs-ro !try)
   (if (fx>= k n) c (all dir (fx+ k 1) n l (history dir k l 1 (history dir k l 0 c)))))
 
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def- search () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (scratch (cat (quick-dir 8) "/alien-pager-search.XXXXXXXX"))) (mem (fx= (string-find dir "/dev/shm/" 0) 0)) (l (if mem 3 2)) (n (if mem 1000 100))
          (c (if (equal dir "") (error "no scratch directory") (all dir 0 n l (make-sum 0 0 0 0 0)))) (_r (sys-exec (list "rm" "-rf" "--" dir) "")) (h (fx* 2 n)))
     (if (and (chk (cat (str (sum-files c)) " files, " (str h) " histories: every one refused unchanged or right, also after the repair; wrong: " (str (sum-bad c))) (and (fx= (sum-bad c) 0) (fx> (sum-files c) (fx* 8 h))))
@@ -184,3 +184,8 @@
              (chk (cat "only the newer meta page damaged: " (str (sum-newer c)) " open, the others have a new root") (fx>= (sum-newer c) (if (fx= l 3) 1935 199)))
              (chk (cat "an old page and the newer meta page damaged, looks like an honest file: " (str (sum-blind c))) (fx<= (sum-blind c) (if (fx= l 3) 1081 92))))
       (let ((_ (print "[PASS] pager_meta_search_test"))) 0) (error "pager_meta_search_test failed"))))
+;; Every open syncs, so on a disk the search runs without syncs: it took minutes.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((r (if (or (member "--here" (cli-args)) (fx= (string-find (quick-dir 8) "/dev/shm" 0) 0)) (cons -1 "") (quiet-syncs (list "--here")))))
+    (if (fx< (car r) 0) (search)
+      (let ((_ (write-stdout (cdr r)))) (car r)))))
