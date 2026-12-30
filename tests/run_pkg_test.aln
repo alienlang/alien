@@ -572,6 +572,12 @@
 ;;;   json_checked json_checked RFC 8259 strict JSON wire validator and canonical checked string emitter
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
+;;;   cors_checked WHATWG Fetch CORS headers zero-GC validator, policy checker, list iterator,
+;;;         membership checks and canonical emitters (lib/checked_http_mods/cors_checked.aln):
+;;;         -O2 --fail-on-opt-fallback (check-only, x86-64 and AArch64 objects), -O1/-O2/GC64K,
+;;;         --check-contracts, AArch64 -O2 under qemu-aarch64, Wasm32 compact with
+;;;         node --stack-size=200, exact 0 B gc-probe with planted control for all 50 probes at
+;;;         -O1/-O2/-Os, and timed 1 MiB O(1) early refusals.
 ;;;   ini_checked  ini_checked strict INI / .env config text validator (strict RFC 3629 UTF-8, bare-CR
 ;;;         and control-char rejection, DoS budgets, absolute error offsets) and canonical unquoted
 ;;;         section / key-value emitters (--strict-types --caps none, -O2 --fail-on-opt-fallback,
@@ -2254,6 +2260,7 @@
     ;; run-cache-control-alloc measures both pairs at -O1/-O2/-Os with an exact 0 B growth limit.
     ((equal name "cache_control_checked") '(("47" "gc-probe-0") ("47" "gc-probe-10000") ("47" "gc-probe-valid-0") ("47" "gc-probe-valid-10000")))
     ((equal name "hsts_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(2000)")))
+    ((equal name "cors_checked") '(("0" "gc-probe" "--args" "(0 0000 0)") ("0" "gc-probe" "--args" "(0 2000 0)")))
     ((equal name "server_timing_checked") '(("0" "gc-probe" "--args" "(0000)") ("0" "gc-probe" "--args" "(2000)")))
     ((equal name "x_forwarded_for_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(2000)")))
     ((equal name "link_header_checked") '(("0" "core-gc-probe" "--args" "(1)") ("0" "core-gc-probe" "--args" "(9999)") ("0" "gc-probe")))
@@ -2854,6 +2861,74 @@
       (run-socks5-oracle repo alien tmp file)
       (run-socks5-timing repo alien tmp file)
       (run-socks5-wasm repo alien tmp file))))
+
+;; ALLOC_BYTES of one cors_checked gc-probe call under GC64K, or -1 on failure.
+(def- cors-probe-alloc ((bin str) (args str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" args) "")))
+    (if (fx= (at r 0) 0) (stat-figure (cat (at r 1) (at r 2)) "ALLOC_BYTES=") -1)))
+
+;; Count cors_checked probes k..49 with exact 0 B delta across 2000 calls and visible planted control.
+(def- cors-probe-count ((bin str) (k i64) (n i64)) -> i64 (!io !exec)
+  (if (fx= k 50) n
+    (let ((a0 (cors-probe-alloc bin (cat "(" (str k) " 0000 0)")))
+          (a (cors-probe-alloc bin (cat "(" (str k) " 2000 0)")))
+          (ap (cors-probe-alloc bin (cat "(" (str k) " 2000 1)"))))
+      (cors-probe-count bin (fx+ k 1)
+        (if (and (fx> a0 0) (fx= a a0) (fx>= ap (fx+ a 192000))) (fx+ n 1) n)))))
+
+;; Per-export allocation probes for cors_checked at each optimization level in modes.
+(def- run-cors-alloc ((repo-dir str) (alien str) (tmp-dir str) (file str) (modes (list str))
+                      (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null modes) tally
+    (let* ((bin (sh/path-join tmp-dir (cat "cors_checked" (car modes))))
+           (t1 (run-marker-check repo-dir (cat "cors_checked allocation probe build " (car modes))
+                 (list alien (car modes) "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+                 nil nil tally))
+           (n (if (sh/file-p bin) (cors-probe-count bin 0 0) -1))
+           (ok (fx= n 50)))
+      (progn
+        (print (cat (if ok "[PASS] " "[FAIL] ") "cors_checked " (car modes) " GC64K 0 B delta and planted control: " (str n) "/50 probes"))
+        (run-cors-alloc repo-dir alien tmp-dir file (cdr modes)
+          (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1))))))))
+
+;; Fastest wall time in ns of n runs of 10000 1 MiB O(1) refusals, or -1 on failure.
+(def- cors-early-ns ((bin str) (n i64) (best i64)) -> i64 (!io !exec)
+  (if (fx= n 0) best
+    (let* ((t0 (sys-time-ns))
+           (r (sh/exec-timeout 60 nil (list bin "--call" "early-refusals") ""))
+           (ns (fx- (sys-time-ns) t0)))
+      (if (not (and (fx= (at r 0) 0) (s/contains (at r 1) "CORS_EARLY_REFUSALS_OK"))) -1
+        (cors-early-ns bin (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
+
+;; Section cors_checked: strict core, dual-target 0 fallback, contracts, all modes, AArch64, small-stack Wasm, alloc and O(1) refusals.
+(def- run-cors-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((lib-file "lib/checked_http_mods/cors_checked.aln")
+         (file "tests/stdlib/checked/http/cors_checked_test.aln")
+         (t1 (->> tally
+               (run-opt-fallback-check repo-dir alien "cors_checked -O2 --check-only --fail-on-opt-fallback" lib-file nil)
+               (run-marker-check repo-dir "cors_checked x86-64 -O2 --out-obj --fail-on-opt-fallback"
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" lib-file
+                       "--out-obj" (sh/path-join tmp-dir "cors_checked_x64.o")) nil " 0 fallback(s)")
+               (run-marker-check repo-dir "cors_checked aarch64 -O2 --out-obj --fail-on-opt-fallback"
+                 (list alien "-O2" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" lib-file
+                       "--out-obj" (sh/path-join tmp-dir "cors_checked_a64.o")) nil " 0 fallback(s)")
+               (run-modes repo-dir alien "cors_checked --strict-types --caps none" file (list "--strict-types" "--caps" "none")
+                 "CORS_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+               (run-modes repo-dir alien "cors_checked --strict-types --caps none --check-contracts" file
+                 (list "--strict-types" "--caps" "none" "--check-contracts") "CORS_CHECKED_OK ALL_TESTS_PASSED" (opt-modes))
+               (run-pure-a64 repo-dir alien tmp-dir "cors_checked" file)
+               (run-pure-wasm32-compact repo-dir alien tmp-dir "cors_checked" file)))
+         (node (sh/sys-which "node"))
+         (t2 (if (or (null node) (pkg-fast-p)) t1
+               (run-marker-check repo-dir "cors_checked 5000 items, compact/no-tail-call -O2 (node --stack-size=200)"
+                 (list node "--stack-size=200" (sh/path-join tmp-dir "run_wasi.cjs") (sh/path-join tmp-dir "cors_checked_cmp_w2.wasm"))
+                 nil "CORS_CHECKED_OK ALL_TESTS_PASSED" t1)))
+         (t3 (run-cors-alloc repo-dir alien tmp-dir file (list "-O1" "-O2" "-Os") t2))
+         (ns (cors-early-ns (sh/path-join tmp-dir "cors_checked-O2") 5 0))
+         (ok (and (fx> ns 0) (fx< ns 25000000))))
+    (progn
+      (print (cat (if ok "[PASS] " "[FAIL] ") "cors_checked 10000 O(1) refusals of 1 MiB spaces with process start, best of 5: " (str (fx/ ns 1000)) " us (< 25000)"))
+      (if ok (cons (fx+ (car t3) 1) (cdr t3)) (cons (car t3) (fx+ (cdr t3) 1))))))
 
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
 (def- checked-codec-specs () -> (list (list str))
@@ -9593,6 +9668,8 @@
     (sec "graphql_checked" '((rat run-checked-codec "graphql_checked" "tests/stdlib/checked/graphql_checked_test.aln" "GRAPHQL_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section json_checked: RFC 8259 strict validator and canonical emitter conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "json_checked" '((rat run-checked-codec "json_checked" "tests/stdlib/checked/json_checked_test.aln" "JSON_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section cors_checked: WHATWG Fetch CORS headers validator, policy checker, list iterator and canonical emitters.
+    (sec "cors_checked" '((rat run-cors-checked)))
     ;; Section ini_checked: strict INI / .env conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ini_checked" '((rat run-checked-codec "ini_checked" "tests/stdlib/checked/ini_checked_test.aln" "INI_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section bech32_checked: BIP-173 and BIP-350 conformance on x86-64, AArch64, and Wasm32 compact, contract-checked runs,
@@ -10398,7 +10475,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -10509,7 +10586,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
