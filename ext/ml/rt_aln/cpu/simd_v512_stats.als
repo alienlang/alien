@@ -2,9 +2,27 @@
 ;;; Lengths are implicit in the dimensions; callers supply live spans of that size. Nulls,
 ;;; invalid dimensions or parameters, wrapped addresses and forbidden overlap return -1
 ;;; without writes. Valid empty work returns 0. Only EMA and L2 permit exact in-place use.
-;;; Linux dispatch reads ALIEN_NO_AVX512 at the first probe; bare metal has no environment.
-;;; Wide EMA splits beta into two nonnegative f32 weights; 1-beta is formed in f64.
-;;; A zero low EMA weight is skipped to avoid an extra 0*Inf.
+;;; beta must be in [0, 1] (with -0.0 allowed) and eps must be positive (infinity allowed).
+;;; Both checks compare f64 bits, so a NaN parameter, even a signaling one, is refused without
+;;; raising a floating-point flag or taking a trap.
+;;; Linux dispatch reads ALIEN_NO_AVX512 at the first probe, and only the exact value 1 forces
+;;; scalar code; bare metal has no environment. Wide EMA splits beta into two nonnegative f32
+;;; weights, forms 1-beta in f64, and skips a zero low weight to avoid an extra 0*Inf.
+;;;
+;;; Column tiles are masked one lane at a time, which is where this kernel differs from a
+;;; whole-tile fallback. A tile can therefore hold wide lanes, exact constants (including the
+;;; canonical +0 for an all -0.0 column) and repair lanes at once, and none of those writes is
+;;; dead. The masks are disjoint, so an out-of-range or badly cancelling column is scanned by
+;;; the classifier and then computed once with scalar code, never twice. Row range scans use a
+;;; masked tail load, so they see every one of the last d mod 16 elements too.
+;;;
+;;; Fallbacks are not free, and some of them cost more than the scalar arm alone. On an AVX-512
+;;; host at -O2, columns that all need repair took 1.05x the scalar time, or 1.11x when severe
+;;; mean cancellation is found only after the wide sum. Pearson rows outside the f32 range took
+;;; 1.03x, and rows whose wide moments cancel too much took 1.12x because they're computed
+;;; again in f64. L2 rows that end up fully scalar took 1.04x, although a row with one huge
+;;; element usually still scales wide and stays well ahead. A subnormal EMA beta goes straight
+;;; to scalar code with no scan, so it costs the same as the scalar arm.
 
 ;; Tests the inclusive last byte, allowing a range that ends exactly at UINT64_MAX.
 (def- stats-wraps ((base u64) (bytes u64)) -> i64
@@ -176,7 +194,8 @@
   (attrs avx512)
   ;; Base (reused for square blocks), variation and exponent bits at 0/64/128.
   ;; Work vectors at 192/256: sum/error, then center hi/lo, then output variance
-  ;; at 192. The 16 f64 totals at 320/384 are reused for each pass.
+  ;; at 192. The 16 f64 totals at 320/384 are reused for each pass. A local-buf
+  ;; counts bytes, not elements, so lane k of an f32 vector sits at (* k 4).
   (local-buf tile 448)
   (let ((count f64 (i64->f64 n)) (df f64 (i64->f64 (- n ddof))) (j i64 0))
     (while (< j d)
@@ -242,8 +261,10 @@
                   (v512-storeu-f32! tile 0 ss))
                 (call-leaf stats-col-fold-squares tile width)))
             (call-leaf stats-col-variances tile width df)
-            (v512-mask-storeu-f32! tail var j (v512-loadu-f32 tile 192)))
-          (v512-mask-storeu-f32! tail var j (v512-setzero-f32)))
+            ;; Repair lanes get their variance from the scalar loop below, so leave
+            ;; them out here instead of writing a zero that it would just replace.
+            (v512-mask-storeu-f32! (bit-xor tail repair) var j (v512-loadu-f32 tile 192)))
+          (v512-mask-storeu-f32! (bit-xor tail repair) var j (v512-setzero-f32)))
         (set! k 0)
         (while (!= repair 0)
           (let ((bit i64 (shl 1 k)))
@@ -310,7 +331,10 @@
 
 ;; Applies dst = beta*dst + (1-beta)*src independently at each element.
 (def v512_ema_update_f32 ((dst (ptr f32 mut)) (src (ptr f32)) (n i64) (beta f64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? src) (u> n 1073741824) (!= (f64-ge beta 0.0) 1) (!= (f64-le beta 1.0) 1))
+  ;; Unsigned bits put every valid beta at or below 1.0, apart from -0.0. A floating-point
+  ;; comparison would raise INVALID on a signaling NaN, and trap if the caller armed it.
+  (if (or (ptr-null? dst) (ptr-null? src) (u> n 1073741824)
+          (and (u> (f64->bits beta) 0x3ff0000000000000) (!= (f64->bits beta) 0x8000000000000000)))
     (return -1))
   (let ((d i64 (ptr-addr dst)) (s i64 (ptr-addr src)) (bytes i64 (* n 4)))
     (if (or (= (call-leaf stats-wraps d bytes) 1)
@@ -332,7 +356,8 @@
     (return (f64-sqrt ss))))
 
 ;; Returns the largest binary exponent as a power of two, or +Inf for any nonfinite
-;; input. Clearing fraction bits before FP operations also handles signaling NaNs.
+;; input. Clearing fraction bits before FP operations also handles signaling NaNs, and a
+;; masked load covers the last d mod 16 elements, so no tail value can hide from the scan.
 (def- stats-row-max-exp ((x (ptr f32)) (off i64) (d i64)) -> f64
   (attrs avx512)
   (let ((exp i32x16 (v512-set1-i32 0x7f800000)) (hi f32x16 (v512-setzero-f32))
@@ -401,7 +426,10 @@
 
 ;; Normalizes each row by max(norm,eps). A zero row keeps its signed zeros.
 (def v512_row_l2_normalize_f32 ((dst (ptr f32 mut)) (x (ptr f32)) (rows i64) (d i64) (eps f64)) -> i64
-  (if (or (ptr-null? dst) (ptr-null? x) (u> rows 1073741824) (u> d 1073741824) (!= (f64-gt eps 0.0) 1))
+  ;; Subtracting one from the bits leaves every positive eps through infinity in range,
+  ;; while zero wraps and negatives and NaNs land above it. No FP comparison, so no flag.
+  (if (or (ptr-null? dst) (ptr-null? x) (u> rows 1073741824) (u> d 1073741824)
+          (u> (- (f64->bits eps) 1) 0x7fefffffffffffff))
     (return -1))
   (let ((a i64 (ptr-addr dst)) (b i64 (ptr-addr x)) (bytes i64 (* (* rows d) 4)))
     (if (or (= (call-leaf stats-wraps a bytes) 1)

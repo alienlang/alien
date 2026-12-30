@@ -1,6 +1,10 @@
 ;;; Numerical parity, argument contracts and guarded tails for cpu/simd_v512_stats.als.
 ;;; Re-exec for each feature setting: the leaf caches its probe for the life of the image.
 ;;; The parent never mutates ALIEN_NO_AVX512, including when it is empty or already set.
+;;; The suite builds -O1, -O2 and -Os for Linux and bare metal and runs both arms of each.
+;;; Boundary rows put one huge value at every index of 41 and 73 elements, and live traps
+;;; start with a positive control, so a quiet run can't just mean nothing was armed. Planted
+;;; faults then have to change the object and fail the check that each one names.
 ;;; Opt-in: ALIEN_V512_STATS_BENCH=1 (all) or columns (column sweep only).
 ;;; Run the suite's -O2 executable from the repo root.
 
@@ -27,6 +31,11 @@
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
 (extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
 (extern-c c-log "log" ((x f64)) -> f64)
 (extern-c c-cos "cos" ((x f64)) -> f64)
 
@@ -584,6 +593,259 @@
     (close! (row-gap x y 0 o 0 1 65 0.125 0.0) "wide ill-conditioned Pearson f64 reference")
     (free-all (list x y o))))
 
+;; One huge value at index k of a row, for L2 and for both sides of Pearson. Walking every
+;; index means no lane of a range scan, and no element of its masked tail, can be skipped.
+(def- huge-lanes! ((api Api) (d i64) (k i64)) -> i64 !ffi
+  (if (fx= k d) 0
+    (let ((x (buf (fx* d 4))) (y (buf (fx* d 4))) (o (buf (fx* d 4)))
+          (at-k (cat " d=" (str d) " with a huge value at " (str k))))
+      (fill x 0 d 31 0.0) (fill y 0 d 67 0.0) (put32 x k -1.0e30)
+      (clear!) (no-fault! (l2 api o x 1 d 0.125) (cat "L2" at-k))
+      (close! (row-gap x y o 0 0 1 d 0.125 0.0) (cat "L2 oracle" at-k))
+      (clear!) (no-fault! (corr api o x y 1 d) (cat "Pearson x" at-k))
+      (close! (row-gap x y 0 o 0 1 d 0.125 0.0) (cat "Pearson x oracle" at-k))
+      (clear!) (no-fault! (corr api o y x 1 d) (cat "Pearson y" at-k))
+      (close! (row-gap y x 0 o 0 1 d 0.125 0.0) (cat "Pearson y oracle" at-k))
+      (free-all (list x y o))
+      (huge-lanes! api d (fx+ k 1)))))
+
+;; Multiplies a fixture in place, which is how the tail case reaches the top of the f32 range.
+(def- scale-buf! ((x i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i end) 0 (progn (put32 x i (f64* (at32 x i) scale)) (scale-buf! x (fx+ i 1) end scale))))
+
+;; A 2^40 value in the last element makes the row too large for f32 moments, so Pearson has to
+;; answer with the exact f64 result. The wide moments would miss it by about 4e-8, which puts
+;; this well inside a fault that drops the masked tail load from the range scan.
+(def- tail-prescan! ((api Api)) -> i64 !ffi
+  (let ((x (buf 292)) (y (buf 292)) (o (buf 4)))
+    (fill x 0 73 31 0.0) (fill y 0 73 67 0.0)
+    (scale-buf! x 0 73 183251937962.66666) (scale-buf! y 0 73 109951162777.6)
+    (put32 y 72 1099511627776.0)
+    (clear!) (no-fault! (corr api o x y 1 73) "Pearson 2^40 tail")
+    (must! (f64< (absf (f64- (at32 o 0) (corr-ref x y 0 73))) 1.0e-8)
+      (cat "Pearson 2^40 tail prescan got " (str (at32 o 0)) " want " (str (corr-ref x y 0 73))))
+    (clear!) (no-fault! (corr api o y x 1 73) "Pearson 2^40 tail in x")
+    (must! (f64< (absf (f64- (at32 o 0) (corr-ref y x 0 73))) 1.0e-8)
+      (cat "Pearson 2^40 tail prescan in x got " (str (at32 o 0))))
+    (free-all (list x y o))))
+
+;; A value in every step-th place from i on.
+(def- fill-step! ((x i64) (i i64) (end i64) (step i64) (v f64)) -> i64 !ffi
+  (if (fx>= i end) 0 (progn (put32 x i v) (fill-step! x (fx+ i step) end step v))))
+
+;; Each guard of a wide path, just where the wide arithmetic would leave the f32 range.
+;; The shapes clear this kernel's own thresholds: 32 columns, and 32 elements for a row.
+(def- wide-limits! ((api Api)) -> i64 !ffi
+  (let ((x (buf 4096)) (o (buf 1024)) (m (buf 128)) (v (buf 128)) (inf (bits->f64 9218868437227405312)))
+    ;; Column 3 is 24 times 4e18 and 8 times -4e18, so its squares sum to more than FLT_MAX.
+    ;; It has to land in the repair mask while its neighbors stay wide, and the sentinels
+    ;; mean a repair loop that never runs can't hide behind a stale answer.
+    (fill x 0 1024 5 0.0) (fill-step! x 3 1024 32 4.0e18) (fill-step! x 3 256 32 -4.0e18)
+    (fill-value! m 0 32 123.0) (fill-value! v 0 32 456.0)
+    (clear!) (no-fault! (col api x m v 32 32 0) "column above 2^61")
+    (close! (col-gap x m v 32 32 0 0 0.0) "column above 2^61 oracle")
+    ;; A norm below 1e-38 has no finite f32 reciprocal, so the scaling has to stay in f64.
+    (fill-value! x 0 32 1.0e-40) (fill-value! o 0 32 -7.0)
+    (clear!) (no-fault! (l2 api o x 1 32 1.0e-300) "L2 subnormal norm")
+    (close! (l2-gap x o 0 32 (f64* 5.656854249492381 (at32 x 0)) 0.0) "L2 norm below 1e-38")
+    ;; A subnormal beta would narrow to zero and turn beta*Inf into NaN.
+    (fill-value! o 0 32 inf) (fill-value! x 0 32 1.0)
+    (must! (= (ema api o x 32 1.0e-310) 0) "EMA subnormal beta status")
+    (must! (and (f64= (at32 o 0) inf) (f64= (at32 o 31) inf)) "EMA subnormal beta keeps an infinity")
+    ;; No span is touched, because the limit of d refuses first. The row kernels get no rows,
+    ;; so a missing limit would answer 0 rather than walk off into unmapped memory.
+    (must! (= (col api 1099511627776 2199023255552 3298534883328 2 1073741825 0) -1) "column count above 2^30")
+    (must! (= (l2 api 1099511627776 2199023255552 0 1073741825 1.0) -1) "L2 row length above 2^30")
+    (must! (= (corr api 1099511627776 2199023255552 3298534883328 0 1073741825) -1) "Pearson row length above 2^30")
+    (free-all (list x o m v))))
+
+;; Largest unit-floored relative error against one expected value.
+(def- const-gap ((o i64) (i i64) (end i64) (want f64) (gap f64)) -> f64 !ffi
+  (if (fx>= i end) gap (const-gap o (fx+ i 1) end want (worst-gap gap (at32 o i) want))))
+
+;; x is i mod 7 and y is a plain multiple of it, so the correlation is exactly one in sign.
+(def- clamp-fill! ((x i64) (y i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (progn (put32 x i (f64 (fxmod i 7))) (put32 y i (f64* (f64 (fxmod i 7)) scale))
+           (clamp-fill! x y (fx+ i 1) end scale))))
+
+;; y is x shifted by one, element for element.
+(def- shift-fill! ((x i64) (y i64) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end) 0 (progn (put32 y i (f64+ (at32 x i) 1.0)) (shift-fill! x y (fx+ i 1) end))))
+
+;; Every mean and variance lane has to be exactly +0, down to the bits.
+(def- zero-lanes! ((m i64) (v i64) (j i64) (d i64)) -> i64 !ffi
+  (if (fx= j d) 0
+    (progn (must! (and (= (f64->bits (at32 m j)) 0) (= (f64->bits (at32 v j)) 0))
+             (cat "negative zero column " (str j) " mean=" (str (at32 m j)) " var=" (str (at32 v j))))
+           (zero-lanes! m v (fx+ j 1) d))))
+
+;; One exact EMA weight against the top of the f32 range, where a difference form would overflow.
+(def- ema-extreme! ((api Api) (beta f64)) -> i64 !ffi
+  (let ((x (buf 256)) (o (buf 256)) (top 3.4028234663852886e38))
+    (fill-value! o 0 64 top) (fill-value! x 0 64 -1.5e38)
+    (clear!) (no-fault! (ema api o x 64 beta) "EMA FLT_MAX against -1.5e38")
+    (close! (const-gap o 0 64 (f64+ (f64* beta top) (f64* (f64- 1.0 beta) (at32 x 0))) 0.0)
+      (cat "EMA FLT_MAX against -1.5e38 oracle beta=" (str beta)))
+    (free-all (list x o))))
+
+;; Boundary rows and columns from independent review. Each one checks values against f64 or
+;; against exact bits, because a status on its own wouldn't notice a wrong answer here.
+(def- extra-cases! ((api Api)) -> i64 !ffi
+  ;; 524288 squares of 2^55 add up far past f32, so this row can't use a single f32 total.
+  (let ((x (buf 2097152)) (o (buf 2097152)))
+    (fill-value! x 0 524288 36028797018963968.0) (fill-value! o 0 524288 -7.0)
+    (clear!) (no-fault! (l2 api o x 1 524288 1.0e-300) "L2 524288 at 2^55")
+    (close! (l2-gap x o 0 524288 (f64* 724.0771698202926 (at32 x 0)) 0.0) "L2 524288 at 2^55 oracle")
+    (free-all (list x o)))
+  (let ((x (buf 320)) (y (buf 320)) (o (buf 320)))
+    ;; The wide f32 moments put these at 1.00000012 and -1.00000012, and only the clamp
+    ;; brings them back. Exact bits are the point, so a loose oracle wouldn't do.
+    (clamp-fill! x y 0 80 0.8) (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o x y 1 80) "Pearson clamp")
+    (must! (and (f64= (at32 o 0) 1.0) (not (f64> (absf (at32 o 0)) 1.0)))
+      (cat "Pearson exact clamp to 1 got " (str (at32 o 0))))
+    (clamp-fill! x y 0 80 -0.8) (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o x y 1 80) "Pearson negative clamp")
+    (must! (f64= (at32 o 0) -1.0) (cat "Pearson exact clamp to -1 got " (str (at32 o 0))))
+    (fill x 0 73 31 0.0) (shift-fill! x y 0 73) (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o x y 1 73) "Pearson y=x+1")
+    (must! (f64= (at32 o 0) 1.0) (cat "Pearson y=x+1 got " (str (at32 o 0))))
+    ;; The inputs may also overlap in part, which is a different sense of y = x + 1.
+    (fill x 0 74 97 0.0) (put32 o 0 -7.0)
+    (must! (= (corr api o x (ffi-ptr-add x 4) 1 73) 0) "Pearson refused overlapping inputs")
+    (close! (row-gap x (ffi-ptr-add x 4) 0 o 0 1 73 0.125 0.0) "Pearson overlapping inputs oracle")
+    (free-all (list x y o)))
+  (let ((x (buf 256)) (o (buf 256)) (top 3.4028234663852886e38))
+    (ema-extreme! api 0.75) (ema-extreme! api 0.7) (ema-extreme! api 0.2)
+    ;; Both operands at FLT_MAX stay there, even though the f32 weights don't quite sum to one.
+    (fill-value! o 0 64 top) (fill-value! x 0 64 top)
+    (clear!) (no-fault! (ema api o x 64 0.7) "EMA FLT_MAX against FLT_MAX")
+    (must! (and (f64= (at32 o 0) top) (f64= (at32 o 63) top)) "EMA FLT_MAX against FLT_MAX result")
+    ;; A beta of -0.0 is a valid zero, so the answer is the source to the bit.
+    (fill-value! o 0 64 1.0) (fill x 0 64 19 0.0)
+    (clear!) (no-fault! (ema api o x 64 -0.0) "EMA beta -0.0")
+    (must! (f64= (l2-gap x o 0 64 1.0 0.0) 0.0) "EMA beta -0.0 keeps the source")
+    (must! (f64= (at32 o 17) (at32 x 17)) "EMA beta -0.0 lane 17")
+    (free-all (list x o)))
+  (let ((x (buf 256)) (o (buf 256)))
+    ;; eps is the denominator outright at each end of the wide reciprocal range.
+    (ffi-memset x 0 256) (put32 x 0 5.0e-39) (fill-value! o 0 64 -7.0)
+    (clear!) (no-fault! (l2 api o x 1 64 1.0e-38) "L2 denominator 1e-38")
+    (close! (l2-gap x o 0 64 1.0e-38 0.0) "L2 denominator 1e-38 oracle")
+    (ffi-memset x 0 256) (put32 x 0 2.0e37) (fill-value! o 0 64 -7.0)
+    (clear!) (no-fault! (l2 api o x 1 64 8.0e37) "L2 denominator 8e37")
+    (close! (l2-gap x o 0 64 8.0e37 0.0) "L2 denominator 8e37 oracle")
+    ;; Past that range the scaling stays in f64, right up to an infinite eps.
+    (clear!) (no-fault! (l2 api o x 1 64 1.0e45) "L2 eps 1e45")
+    (close! (l2-gap x o 0 64 1.0e45 0.0) "L2 eps 1e45 oracle")
+    (must! (= (l2 api o x 1 64 (bits->f64 9218868437227405312)) 0) "L2 infinite eps status")
+    (must! (and (f64= (at32 o 0) 0.0) (f64= (at32 o 63) 0.0)) "L2 infinite eps result")
+    (free-all (list x o)))
+  (let ((x (buf 256)) (y (buf 256)) (o (buf 4)))
+    ;; Squares of 2^62 are finite on their own and hopeless in an f32 sum, on either side.
+    (fill-value! x 0 32 -4611686018427387904.0) (fill-value! x 32 64 4611686018427387904.0)
+    (fill-value! y 0 32 1.0) (fill-value! y 32 64 2.0) (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o x y 1 64) "Pearson 2^62 in x")
+    (must! (f64= (at32 o 0) 1.0) (cat "Pearson 2^62 in x got " (str (at32 o 0))))
+    (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o y x 1 64) "Pearson 2^62 in y")
+    (must! (f64= (at32 o 0) 1.0) (cat "Pearson 2^62 in y got " (str (at32 o 0))))
+    (fill-value! y 0 32 2.0) (fill-value! y 32 64 1.0) (put32 o 0 -7.0)
+    (clear!) (no-fault! (corr api o x y 1 64) "Pearson opposing 2^62")
+    (must! (f64= (at32 o 0) -1.0) (cat "Pearson opposing 2^62 got " (str (at32 o 0))))
+    (free-all (list x y o)))
+  ;; Sentinels first, since a tile of constants is exactly where a missing masked write
+  ;; would otherwise pass by leaving an earlier call's answer in place.
+  (let ((x (buf 2112)) (m (buf 132)) (v (buf 132)))
+    (fill-value! x 0 528 -0.0) (fill-value! m 0 33 123.0) (fill-value! v 0 33 456.0)
+    (clear!) (no-fault! (col api x m v 16 33 0) "all negative zero columns")
+    (zero-lanes! m v 0 33)
+    (fill-value! x 0 528 9.0) (fill-value! m 0 33 123.0) (fill-value! v 0 33 456.0)
+    (clear!) (no-fault! (col api x m v 16 33 0) "all constant columns")
+    (must! (f64= (const-gap m 0 33 9.0 0.0) 0.0) "constant column means")
+    (must! (and (f64= (at32 m 32) 9.0) (= (f64->bits (at32 v 32)) 0)) "constant column tail lane")
+    (free-all (list x m v)))
+  0)
+
+;; True when this process runs under Valgrind, which doesn't deliver the signal probes faithfully.
+(def- under-valgrind? () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/maps")))))
+    (and (eq (at r 0) 'ok) (s/contains (at r 1) "/valgrind/"))))
+
+;; Runs f in a child without core dumps and returns its raw wait status.
+(def- (forked !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let* ((st (c-malloc 16)) (pid (c-fork)))
+    (must! (not (= pid -1)) "fork failed")
+    (if (= pid 0)
+      (progn (c-prctl 4 0 0 0 0) (c-prctl 1 9 0 0 0) (c-alarm 60) (c-exit (funcall f)) 0)
+      (progn (must! (= (c-waitpid pid st 0) pid) "waitpid failed")
+             (let ((r (ffi-read-i32 st 0))) (c-free st) r)))))
+
+;; Arms INVALID, DIVBYZERO and OVERFLOW (glibc mask 13) through a runtime lookup of
+;; feenableexcept, so the suite needs no compile-time guess about what libm offers.
+(def- enable-traps! () -> bool !ffi
+  (let* ((h (c-dlopen "libm.so.6" 2)) (f (if (= h 0) 0 (c-dlsym h "feenableexcept"))))
+    (and (not (= f 0))
+         (progn (c-feclear 61) (not (= (call-c-fn (c-fn (i32) -> i32) f 13) -1))))))
+
+;; Status of f in a child with live traps, or exit code 92 when there are none to arm.
+(def- (trapped !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (forked (lambda () -> i64 (if (enable-traps!) (funcall f) 92))))
+
+;; Raises INVALID (kind 0), DIVBYZERO (1) or OVERFLOW (2) from operands that only memory
+;; holds, and stores the result there too, so nothing can be folded away before the run.
+(def- raise! ((p i64) (kind i64)) -> i64 !ffi
+  (let ((a (ffi-read-f64 p (fx* 16 kind))) (b (ffi-read-f64 p (fx+ 8 (fx* 16 kind)))))
+    (ffi-write-f64 p 48 (if (fx= kind 2) (f64* a b) (f64/ a b)))
+    0))
+
+;; One positive control: the same arithmetic must exit normally with traps off and die of
+;; SIGFPE with them on. Without this, a quiet run could just mean the traps never armed.
+(def- trap-control! ((p i64) (kind i64)) -> i64 !ffi
+  (let ((off (forked (lambda () -> i64 (raise! p kind)))) (on (trapped (lambda () -> i64 (raise! p kind)))))
+    (must! (and (= off 0) (= (fxand on 127) 8))
+      (cat "trap control " (str kind) " gave status " (str off) " without traps and " (str on) " with them"))))
+
+;; Finite calls that shouldn't trap, plus the signaling NaN parameters that have to be
+;; refused outright. Returns 0 only when every status is the one it should be.
+(def- trapped-calls ((api Api)) -> i64 !ffi
+  (let* ((x (buf 8192)) (y (buf 8192)) (o (buf 8192)) (m (buf 512)) (v (buf 512)) (c (buf 512))
+         (top 3.4028234663852886e38) (snan (bits->f64 9218868437227405313)))
+    (fill x 0 1024 13 0.0) (fill y 0 1024 51 10000000.0)
+    (let ((a (col api x m v 16 33 1)) (b (l2 api o x 16 33 100.0)) (d (corr api c x y 16 33)))
+      (put32 x 72 -1.0e30)
+      (let ((e (l2 api o x 1 73 0.125)) (g (corr api c x y 1 73)) (h (corr api c y x 1 73)))
+        (fill-value! o 0 64 top) (fill-value! x 0 64 -1.5e38)
+        (let ((i (ema api o x 64 0.7)))
+          (fill-value! x 0 64 top)
+          (let ((j (ema api o x 64 0.7)) (k (ema api o x 64 snan)) (l (l2 api o x 1 64 snan)))
+            (free-all (list x y o m v c))
+            (if (and (= a 0) (= b 0) (= d 0) (= e 0) (= g 0) (= h 0) (= i 0) (= j 0) (= k -1) (= l -1)) 0 41)))))))
+
+;; Live floating-point traps, positive control first. Finite data and refused numbers mustn't
+;; trap, while a variance that really does overflow f32 has to.
+(def- traps! ((api Api)) -> i64 (!io !ffi !fs-ro !try)
+  (cond
+    ((under-valgrind?) (print "[SKIP] forked signal probes under Valgrind") 0)
+    ((= (trapped (lambda () -> i64 0)) 23552)
+     (print "[SKIP] live floating-point traps: libm can't arm feenableexcept here") 0)
+    (t
+     (let ((p (c-malloc 56)) (x (buf 2112)) (m (buf 132)) (v (buf 132)))
+       (ffi-write-f64 p 0 0.0) (ffi-write-f64 p 8 0.0) (ffi-write-f64 p 16 1.0) (ffi-write-f64 p 24 0.0)
+       (ffi-write-f64 p 32 1.0e300) (ffi-write-f64 p 40 1.0e300)
+       (trap-control! p 0) (trap-control! p 1) (trap-control! p 2)
+       (c-free p)
+       (let ((st (trapped (lambda () -> i64 (trapped-calls api)))))
+         (must! (= st 0) (cat "finite and refused calls under live traps gave status " (str st))))
+       ;; One -FLT_MAX among FLT_MAX makes a variance no f32 can hold, so OVERFLOW is real here.
+       (fill-value! x 0 528 3.4028234663852886e38) (put32 x 0 -3.4028234663852886e38)
+       (let ((st (trapped (lambda () -> i64 (col api x m v 16 33 0)))))
+         (must! (= (fxand st 127) 8) (cat "active column overflow gave status " (str st) " rather than SIGFPE")))
+       (free-all (list x m v))
+       (print "[PASS] live traps: three controls and an active overflow end in SIGFPE, finite data and refused numbers don't")
+       0))))
+
 ;; Copies the exact environment value, preserving unset vs empty and whitespace.
 (def- override-value () -> (? str) !ffi
   (let ((p (c-getenv "ALIEN_NO_AVX512")))
@@ -604,7 +866,7 @@
     (free-all (list x o))))
 
 ;; Runs one library in a fresh process and checks its cached dispatch decision.
-(def- child! ((path str) (arm str)) -> i64 (!io !ffi)
+(def- child! ((path str) (arm str)) -> i64 (!io !ffi !fs-ro !try)
   (let ((h (c-dlopen path 2)))
     (must! (not (= h 0)) (cat "dlopen failed: " path))
     (let* ((api (load-api h))
@@ -615,9 +877,17 @@
                (and (null (override-value)) (or (= has 0) (= has 1)))) "unexpected env or dispatch arm")
       (must! (= has (call-c-fn (c-fn () -> i64) (api-has api))) "feature probe changed")
       (must! (>= pg 4096) "sysconf(_SC_PAGESIZE) failed")
+      (dispatch! api has)
+      ;; 41 elements is the sibling shape and clears the L2 threshold. Pearson only goes wide
+      ;; from 64, so 73 covers its range scan as well, tail included.
+      (huge-lanes! api 41 0)
+      (huge-lanes! api 73 0)
+      (tail-prescan! api)
+      (wide-limits! api)
+      (extra-cases! api)
+      (traps! api)
       (poison! api)
       (guards! api pg 1)
-      (dispatch! api has)
       (overlap! api)
       (args! api)
       (end-overlaps! api pg)
@@ -647,11 +917,18 @@
   (must! (= (at result 0) 0) (cat label ": " (at result 1) (at result 2)))
   (at result 1))
 
-;; Compiles and verifies both ELF targets. Only the Linux object is loaded at runtime.
-(def- verified-object! ((alien str) (opt str) (target str) (obj str)) -> str !exec
-  (step! (cat target " " opt " IR verify")
-    (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_stats.als" "--target" target opt
-                        "--allow-fp-simd" "--verify-ir" "--out-obj" obj) "")))
+;; Compiles one ELF target, then binds the independent strict verifier to its emitted MIR
+;; when that tool is built. Only the Linux object is loaded at runtime.
+(def- verified-object! ((alien str) (opt str) (target str) (obj str)) -> str (!io !exec !fs-ro)
+  (let ((out (step! (cat target " " opt " IR verify")
+               (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_stats.als" "--target" target opt
+                                   "--allow-fp-simd" "--verify-ir" "--out-obj" obj "--emit-mir" (cat obj ".mir")) ""))))
+    (if (sh/exec-p "build/alien-ir-verify")
+      (step! (cat target " " opt " strict-unpriv")
+        (sh/exec-cmd (list "build/alien-ir-verify" "--air-file" (cat obj ".mir") "--obj-file" obj
+                            "--target" target "--strict-unpriv" "--allow-fp-simd") ""))
+      (print "[SKIP] alien-ir-verify --strict-unpriv: build/alien-ir-verify not found"))
+    out))
 
 ;; Runs both dispatched paths under an exact child-only environment overlay.
 (def- run-arm! ((self str) (so str) (forced bool)) -> i64 (!io !exec)
@@ -951,12 +1228,15 @@
     (must! (= (c-dlclose h) 0) "benchmark native dlclose failed")))
 
 ;; Checks one optimization level, including that bare-metal code has no undefined symbols.
-(def- profile! ((self str) (alien str) (cc (list str)) (nm str) (dir str) (opt str)) -> i64 (!io !exec)
+(def- profile! ((self str) (alien str) (cc (list str)) (nm str) (dir str) (opt str)) -> i64 (!io !exec !fs-ro)
   (let ((obj (cat dir "/stats" opt ".o")) (bare (cat dir "/bare" opt ".o")) (so (cat dir "/stats" opt ".so"))
         (mode (sh/getenv-or "ALIEN_V512_STATS_BENCH" "")))
     (verified-object! alien opt "x86-64-linux" obj)
     (verified-object! alien opt "x86-64-none" bare)
-    (must! (equal (s/trim (step! "nm -u" (sh/exec-cmd (list nm "-u" bare) ""))) "") "bare ELF has undefined symbols")
+    (must! (equal (s/trim (step! "nm -u bare" (sh/exec-cmd (list nm "-u" bare) ""))) "") "bare ELF has undefined symbols")
+    ;; The Linux probe reads the environment, so weak environ is the one symbol it may want.
+    (let ((undef (s/trim (step! "nm -u linux" (sh/exec-cmd (list nm "-u" obj) "")))))
+      (must! (or (equal undef "") (equal undef "w environ")) (cat "Linux ELF has unexpected undefined symbols: " undef)))
     (step! "shared link" (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)) ""))
     (run-arm! self so nil)
     (run-arm! self so t)
@@ -968,8 +1248,105 @@
                                      (list self "--bench" so forced mode) ""))))) 0)
     0))
 
+;; Replaces the one occurrence of old with new. A missing or repeated anchor fails here, so a
+;; fault can't quietly turn into a different edit when the kernel moves around it.
+(def- mutate ((src str) (old str) (new str)) -> str
+  (must! (= (len (s/split-str src old)) 2) (cat "fault anchor isn't unique: " old))
+  (let ((i (string-find src old 0)))
+    (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))))
+
+;; Compiles one mutated kernel copy and links it as a shared object.
+(def- compile-mutant! ((alien str) (cc (list str)) (dir str) (name str) (src str)) -> str (!exec !fs)
+  (let* ((path (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (so (cat dir "/" name ".so")))
+    (write-file path src)
+    (step! (cat name " IR verify")
+      (sh/exec-cmd (list alien "--file" path "--target" "x86-64-linux" "-O2"
+                          "--allow-fp-simd" "--verify-ir" "--out-obj" obj) ""))
+    (step! (cat name " shared link") (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)) ""))
+    so))
+
+;; One planted fault. It has to change the object, and then fail the check it names rather
+;; than merely failing somewhere, which is what makes the check itself worth trusting.
+(def- fault! ((self str) (alien str) (cc (list str)) (dir str) (src str) (name str)
+              (old str) (new str) (want str) (forced bool)) -> i64 (!io !exec !fs)
+  (let* ((so (compile-mutant! alien cc dir name (mutate src old new)))
+         (diff (at (sh/exec-cmd (list "cmp" "-s" (cat dir "/stats-O2.o") (cat dir "/" name ".o")) "") 0))
+         (r (sh/exec-env (list (cons "ALIEN_NO_AVX512" (if forced "1" nil)))
+              (list self "--child" so (if forced "fallback" "native")) "")))
+    (must! (= diff 1) (cat "planted fault didn't change the object: " name))
+    (must! (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) (cat "simd_v512_stats: " want)))
+      (cat "uncaught planted fault: " name " rc=" (str (at r 0)) " err=" (cat (at r 1) (at r 2))))
+    (print (cat "[KILLED] " name ": " want))
+    0))
+
+;; The faults behind this audit, each on the arm that runs it. Wide faults need real AVX-512
+;; and the trap faults need traps that actually arm, so both groups skip cleanly without them.
+(def- faults! ((self str) (alien str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !fs !fs-ro !try)
+  (let* ((src (read-file "ext/ml/rt_aln/cpu/simd_v512_stats.als"))
+         (has (s/trim (step! "dispatch probe"
+                (sh/exec-env (list (cons "ALIEN_NO_AVX512" nil)) (list self "--probe" (cat dir "/stats-O2.so")) ""))))
+         (live (and (not (under-valgrind?)) (= (trapped (lambda () -> i64 0)) 0))))
+    (if (equal has "1")
+      (progn
+        (fault! self alien cc dir src "fault-local-buf-offset"
+          "((f i64 (* k 4)) (bit i64 (shl 1 k)) (exp i64 (load-u32 tile (+ 128 f))))"
+          "((f i64 (* k 8)) (bit i64 (shl 1 k)) (exp i64 (load-u32 tile (+ 128 f))))"
+          "column above 2^61" nil)
+        (fault! self alien cc dir src "fault-tail-prescan"
+          "(if (< i end)\n      (let* ((mask i64 (- (shl 1 (- end i)) 1)) (v i32x16"
+          "(if (< i i)\n      (let* ((mask i64 (- (shl 1 (- end i)) 1)) (v i32x16"
+          "Pearson 2^40 tail prescan" nil)
+        (fault! self alien cc dir src "fault-repair-cleared"
+          "(set! k 0)\n        (while (!= repair 0)" "(set! k 0) (set! repair 0)\n        (while (!= repair 0)"
+          "column above 2^61 oracle" nil)
+        (fault! self alien cc dir src "fault-negative-zero"
+          "(if (!= negative-zero 0) (v512-mask-storeu-f32! negative-zero mean j (v512-setzero-f32)))"
+          "(if (= negative-zero -1) (v512-mask-storeu-f32! negative-zero mean j (v512-setzero-f32)))"
+          "negative zero column 0" nil)
+        (fault! self alien cc dir src "fault-constant"
+          "(if (!= constants 0) (v512-mask-storeu-f32! constants mean j (v512-loadu-f32 tile 0))))"
+          "(if (= constants -1) (v512-mask-storeu-f32! constants mean j (v512-loadu-f32 tile 0))))"
+          "constant column means" nil)
+        (fault! self alien cc dir src "fault-column-range" "0x2d000000" "0x2e000000" "column above 2^61" nil)
+        (fault! self alien cc dir src "fault-l2-denom-lower" "(f64-ge denom 1e-38)" "(f64-ge denom 0.0)"
+          "L2 subnormal norm" nil)
+        (fault! self alien cc dir src "fault-ema-subnormal-beta"
+          "(f64-ge beta 1.1754943508222875e-38)" "(f64-ge beta 0.0)"
+          "EMA subnormal beta keeps an infinity" nil)
+        (fault! self alien cc dir src "fault-pearson-clamp"
+          "(if (= (f64-gt r 1.0) 1) (return 1.0))\n    (if (= (f64-lt r -1.0) 1) (return -1.0))" ""
+          "Pearson exact clamp to 1" nil)
+        (fault! self alien cc dir src "fault-ema-wide"
+          "(v512-storeu-f32! dst i (v512-fmadd-f32 h a b))" "(v512-storeu-f32! dst i b)"
+          "wrong wide EMA dispatch path" nil)
+        (print "[PASS] 10/10 wide planted faults changed the object and failed their own checks"))
+      (print "[SKIP] wide planted faults: CPU or OS doesn't expose AVX-512"))
+    (if live
+      (progn
+        (fault! self alien cc dir src "fault-beta-snan"
+          "(and (u> (f64->bits beta) 0x3ff0000000000000) (!= (f64->bits beta) 0x8000000000000000))"
+          "(!= (f64-ge beta 0.0) 1)" "finite and refused calls under live traps" t)
+        (fault! self alien cc dir src "fault-eps-snan"
+          "(u> (- (f64->bits eps) 1) 0x7fefffffffffffff)" "(!= (f64-gt eps 0.0) 1)"
+          "finite and refused calls under live traps" t)
+        (print "[PASS] 2/2 trap planted faults changed the object and failed their own checks"))
+      (print "[SKIP] trap planted faults: live traps aren't available here"))
+    (fault! self alien cc dir src "fault-scalar-ema"
+      "(put-f32! dst i (f64->f32 (f64+ (f64* beta a) (f64* gamma b))))"
+      "(put-f32! dst i (f64->f32 (f64+ (f64* gamma a) (f64* gamma b))))"
+      "narrow EMA did not dispatch to scalar" t)
+    (fault! self alien cc dir src "fault-l2-d-limit"
+      "(u> d 1073741824)\n          (u> (- (f64->bits eps)" "(u> d 1073741825)\n          (u> (- (f64->bits eps)"
+      "L2 row length above 2^30" t)
+    (print "[PASS] 2/2 scalar planted faults changed the object and failed their own checks")
+    (let ((so (compile-mutant! alien cc dir "noop" (cat src "\n;;; noop fault control\n"))))
+      (run-arm! self so nil)
+      (run-arm! self so t))
+    (print "[PASS] noop mutant survives both arms")
+    0))
+
 ;; Builds and tests in isolated scratch; verifies the original override is exactly unchanged.
-(def- parent! ((self str)) -> i64 (!io !exec !ffi !fs-ro !try)
+(def- parent! ((self str)) -> i64 (!io !exec !ffi !fs !fs-ro !try)
   (let* ((host (s/trim (step! "uname" (sh/exec-cmd '("uname" "-sm") ""))))
          (alien (sh/getenv-or "ALIEN" "build/alien")) (nm (sh/which "nm")) (cc (ch/cc-command)))
     (cond
@@ -982,16 +1359,27 @@
          (sh/with-temp-dir "simd_v512_stats"
            (lambda ((dir str)) -> i64
              (profile! self alien cc nm dir "-O1")
-             (profile! self alien cc nm dir "-O2")))
+             (profile! self alien cc nm dir "-O2")
+             (profile! self alien cc nm dir "-Os")
+             (faults! self alien cc dir)))
          (must! (equal (override-value) before) "ALIEN_NO_AVX512 changed in the parent")
          (print "[PASS] exact ALIEN_NO_AVX512 preservation")
          0)))))
 
+;; Prints the cached dispatch decision of one library, which tells the parent whether the
+;; wide planted faults have any wide code to break on this host.
+(def- probe! ((path str)) -> i64 (!io !ffi)
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) (cat "dlopen failed: " path))
+    (print (str (call-c-fn (c-fn () -> i64) (api-has (load-api h)))))
+    (must! (= (c-dlclose h) 0) "dlclose failed")))
+
 ;; Entry point used by the runtime test runner and by its two isolated child arms.
-(def main () -> i64 (!io !exec !ffi !fs-ro !try !actors !dyn)
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
   (let ((argv (sys-argv)))
     (match (cdr argv)
       ((list "--child" path arm) (child! path arm))
+      ((list "--probe" path) (probe! path))
       ((list "--bench" path forced mode) (bench-child! path forced mode))
       (nil (parent! (car argv)))
       (_ (error "usage: test_simd_v512_stats [--child LIB {native|fallback} | --bench NATIVE_LIB FALLBACK_LIB {1|columns}]")))))
