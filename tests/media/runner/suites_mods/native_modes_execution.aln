@@ -16,10 +16,10 @@
   (def- vmem-kib () -> str "4194304")
 
   ;; Runs entry of bin (optionally through a runner such as qemu) under the per-process caps with a timeout of secs
-  ;; seconds; returns its record or "".
-  (def- run-capped ((label str) (prefix (list str)) (bin str) (entry str) (marker str) (full bool) (secs str)) -> str (!io !fs-ro !exec)
+  ;; seconds; returns its record or "". The runtime flags opts follow the entry.
+  (def- run-capped ((label str) (prefix (list str)) (bin str) (entry str) (opts (list str)) (marker str) (full bool) (secs str)) -> str (!io !fs-ro !exec)
     (let* ((argv (append (list (timeout-path) secs "sh" "-c" (cat "ulimit -v " (vmem-kib) " || exit 125; exec \"$@\"") "_")
-                         (append prefix (list bin "--call" entry))))
+                         (append prefix (append (list bin "--call" entry) opts))))
            (r (sh/exec-cmd argv ""))
            (rec (terminal-record (at r 1)))
            (why (schema-bad rec marker full (read-file "tests/data/media/golden.manifest"))))
@@ -34,18 +34,36 @@
           ((fx<= deadline (sys-time-ns)) "0")
           (t (str (fx+ 1 (fx/ (fx- deadline (sys-time-ns)) 1000000000))))))
 
+  ;; The binary whose build a mode shares, or "" when it builds its own. A build with --gc-size differs from one without
+  ;; only in the nursery size that the binary starts with, and --gc-size at run time sets the same size. So a GC64K mode
+  ;; runs the binary of its level, which ran just before it. A suite with an xa-cli-main of its own gets all arguments
+  ;; itself, so there the flag would do nothing, and the mode keeps its build.
+  (def- shared-bin ((tmp str) (file str) (m (list str)) (flags (list str))) -> str !fs-ro
+    (let ((id (nth 0 m)))
+      (if (and (member "--gc-size" flags) (fx> (len id) 2) (equal (sub id (fx- (len id) 2) (len id)) "gc")
+               (fx< (string-find (read-file file) "xa-cli-main" 0) 0))
+        (sh/path-join tmp (cat (stem file) "_" (sub id 0 (fx- (len id) 2))))
+        "")))
+
+  ;; Builds the binary of a mode, or takes the shared one, which a failed build leaves missing; returns 0 or 1.
+  (def- mode-build ((alien str) (label str) (flags (list str)) (file str) (bin str) (shared str) (secs str)) -> i64 (!io !exec !fs-ro !fs)
+    (cond ((equal shared "") (build alien label flags file bin secs))
+          ((sh/file-p shared) 0)
+          (t (progn (print (cat "[FAIL] " label ": the binary it shares is missing")) 1))))
+
   ;; Runs one mode of a suite: the build and the run each get the tier's timeout, or under a presubmit deadline only the
   ;; time left before it; returns (failures transcript mutant-set ok outcomes).
   (def run-mode ((alien str) (tmp str) (file str) (marker str) (entry str) (m (list str)) (prefix (list str))
                   (flags (list str)) (tier-full bool) (deadline i64)) -> (list str) (!io !fs !fs-ro !exec)
     (let* ((label (cat (stem file) " " (nth 1 m)))
            (_ (media-step! (stem file) (cat "media suite " label)))
-           (bin (sh/path-join tmp (cat (stem file) "_" (nth 0 m))))
+           (shared (shared-bin tmp file m flags))
+           (bin (if (equal shared "") (sh/path-join tmp (cat (stem file) "_" (nth 0 m))) shared))
            (bs (step-secs tier-full deadline)))
       (cond ((equal bs "0") (progn (print (cat "[FAIL] " label ": the " (presubmit-s) " s presubmit budget of its codec ran out before this mode")) (list "1" "" "" "" "")))
-            ((not (= (build alien label flags file bin bs) 0)) (list "1" "" "" "" ""))
+            ((not (= (mode-build alien label flags file bin shared bs) 0)) (list "1" "" "" "" ""))
             (t (let* ((rs (step-secs tier-full deadline))
-                      (rec (if (equal rs "0") "" (run-capped label prefix bin entry marker (equal entry "main-full") rs))))
+                      (rec (if (equal rs "0") "" (run-capped label prefix bin entry (if (equal shared "") nil (list "--gc-size" "65536")) marker (equal entry "main-full") rs))))
                  (cond ((equal rs "0") (progn (print (cat "[FAIL] " label ": the " (presubmit-s) " s presubmit budget of its codec ran out before the run")) (list "1" "" "" "" "")))
                        ((fx= (len rec) 0) (list "1" "" "" "" ""))
                        (t (list "0" (field rec "transcript") (field rec "set") (field rec "ok") (field rec "outcomes")))))))))
