@@ -65,6 +65,60 @@
                             (cat "errs=" err-py err-js err-ts err-go err-er))))
                   (fx+ f1 f2))))))))))
 
+;; Verify Swift/Kotlin render `and`/`or` deciding values (never Bool coercions), single-evaluation
+;; `or` over calls, and t/nil-safe `null`/`eq`-nil checks over boolean operands.
+(def ws5a-test-render-sk-bool ((td str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat "(def get-maybe ((x i64)) (if (fx> x 0) x nil))\n"
+                   "(def m-or-dflt () (or nil \"dflt\"))\n"
+                   "(def m-and-val () (and 0 \"x\"))\n"
+                   "(def m-null-not () (null (not 0)))\n"
+                   "(def m-null-null () (null (null t)))\n"
+                   "(def m-null-cmp () (null (= 1 2)))\n"
+                   "(def m-eq-not-nil () (eq (not 0) nil))\n"
+                   "(def m-null-str () (null \"s\"))\n"
+                   "(def m-allbool ((x i64) (y i64)) (and (fx> x 0) (fx< y 10)))\n"
+                   "(def m-allbool-or ((x i64) (y i64)) (or (fx> x 0) (fx< y 10)))\n"
+                   "(def m-or-call ((x i64)) (or (get-maybe x) \"dflt\"))\n"
+                   "(def m-ifnot () (if (not 0) 1 2))\n"
+                   "(def main () (m-or-dflt))\n"))
+         (p (cat td "/render_sk_bool.aln")))
+    (bytes-write-file src p 420)
+    (bind (rc-sw out-sw err-sw) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
+      (bind (rc-kt out-kt err-kt) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" p))
+        (let ((f1 (chk-indented "alien-render swift and/or deciding values and null/eq-nil of Bool"
+                    (and (fx= rc-sw 0)
+                         (has-substr-p out-sw "((nil) != nil ? (nil) : \"dflt\")")
+                         (has-substr-p out-sw "(0 != nil ? \"x\" : nil)")
+                         (has-substr-p out-sw "(!(0 != nil)) != true")
+                         (has-substr-p out-sw "(true != true) != true")
+                         (has-substr-p out-sw "(1 == 2) != true")
+                         (has-substr-p out-sw "{ let __al_or = getMaybe(x); return (__al_or != nil ? __al_or : \"dflt\") }()")
+                         (has-substr-p out-sw "(x > 0 && y < 10)")
+                         (has-substr-p out-sw "(x > 0 || y < 10)")
+                         (has-substr-p out-sw "\"s\" == nil")
+                         (has-substr-p out-sw "if !(0 != nil) {")
+                         (not (has-substr-p out-sw "|| \"dflt\" != nil"))
+                         (not (has-substr-p out-sw "&& \"x\" != nil"))
+                         (not (has-substr-p out-sw "(!(0 != nil)) == nil")))
+                    (cat "rc=" (str rc-sw) " err=" err-sw)))
+              (f2 (chk-indented "alien-render kotlin and/or deciding values and null/eq-nil of Bool"
+                    (and (fx= rc-kt 0)
+                         (has-substr-p out-kt "(if (null != null) null else \"dflt\")")
+                         (has-substr-p out-kt "(if (0L != null) \"x\" else null)")
+                         (has-substr-p out-kt "(!(0L != null)) != true")
+                         (has-substr-p out-kt "(true != true) != true")
+                         (has-substr-p out-kt "(1L == 2L) != true")
+                         (has-substr-p out-kt "(getMaybe(x)).let { __al_or -> if (__al_or != null) __al_or else \"dflt\" }")
+                         (has-substr-p out-kt "(x > 0L && y < 10L)")
+                         (has-substr-p out-kt "(x > 0L || y < 10L)")
+                         (has-substr-p out-kt "\"s\" == null")
+                         (has-substr-p out-kt "if (!(0L != null)) {")
+                         (not (has-substr-p out-kt "|| \"dflt\" != null"))
+                         (not (has-substr-p out-kt "&& \"x\" != null"))
+                         (not (has-substr-p out-kt "(!(0L != null)) == null")))
+                    (cat "rc=" (str rc-kt) " err=" err-kt))))
+          (fx+ f1 f2))))))
+
 ;; Verify alien-lean and alien-verify preserve pure export-c proofs and reject pure calls to extern-c / ffi-*.
 (def ws5a-test-lean-verify ((td str)) -> i64 (!io !fs !exec)
   (let* ((good-src (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
@@ -221,9 +275,10 @@
     (print "=== WS-5A Tools Parity E2E Test ===")
     (let ((fails (fx+ (ws5a-test-fmt td)
                       (fx+ (ws5a-test-render td)
-                           (fx+ (ws5a-test-lean-verify td)
-                                (fx+ (ws5a-test-eval td)
-                                     (ws5a-test-air td)))))))
+                           (fx+ (ws5a-test-render-sk-bool td)
+                                (fx+ (ws5a-test-lean-verify td)
+                                     (fx+ (ws5a-test-eval td)
+                                          (ws5a-test-air td))))))))
       (if (fx= fails 0)
         (progn
           (print "=== WS-5A Tools Parity: ALL PASSED ===")
