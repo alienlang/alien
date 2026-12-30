@@ -5,15 +5,24 @@
 ;;; transform slots: ox, oy, oz, x, y, z, row-major matrix[16]; mode 0 affine, 1 divide.
 ;;; quaternion slots: ox, oy, oz, x, y, z, qx, qy, qz, qw; zero quaternion is identity.
 ;;; ray slots: dst, ox, oy, oz, dx, dy, dz, lx, ly, lz, hx, hy, hz.
-;;; Ray mode 0: n rays, one box. Mode 1: one ray, n boxes. Hits start at t>=0, misses=-1.
+;;; Ray mode 0: n rays, one box. Mode 1: one ray, n boxes. Hits start at t>=0 (in default
+;;; round-to-nearest-even mode, a hit at the origin is +0 in both arms), misses=-1. Any other
+;;; transform or ray mode returns -1.
 ;;; Inputs must be finite. Results outside f32 range become infinity via bits, without overflow.
 ;;; Perspective w=0 produces (0,0,0). All declared spans, including empty work, are validated.
 ;;; Outputs must be disjoint from inputs, other outputs and the entire declared frame.
 ;;; Counts are capped at 2^28; descriptor byte lengths fit signed i64 and endpoints cannot wrap.
 ;;; Counts below 16 on the vectorized axis use scalar directly; tails never load inactive lanes.
+;;; Screens run before the arithmetic they protect, so finite data raises no invalid, division or
+;;; overflow flag. A quaternion block leaves for f64 scalar code when a nonzero point's largest
+;;; coordinate falls outside [2^-50, 2^50]; inside it, each quaternion gets its own exact
+;;; power-of-two rescale before any product, so quaternion length alone never underflows or
+;;; overflows a rotation. Distances lift differences by 2^24, which keeps even subnormal
+;;; differences normal until the final rounding.
 ;;; Wide distances have small relative rounding error (plus subnormal rounding); near-tied
 ;;; distances can round to the same value or swap order. Quaternion error is relative to point size.
-;;; cpu-has-avx512 performs runtime CPUID/XGETBV and honors ALIEN_NO_AVX512=1 on Linux.
+;;; cpu-has-avx512 performs runtime CPUID/XGETBV and honors ALIEN_NO_AVX512=1 on Linux, where
+;;; only the exact value "1" selects scalar code.
 
 ;; Recover a read-only f32 pointer from a checked descriptor address.
 (def- g3-read-ptr ((p i64)) -> (values (ptr f32) i64)
@@ -423,10 +432,15 @@
 (def- g3-ray-range ((out (ptr f32 mut)) (x0 (ptr f32)) (y0 (ptr f32)) (z0 (ptr f32))
     (x1 (ptr f32)) (y1 (ptr f32)) (z1 (ptr f32)) (bx i64) (by i64) (bz i64) (i i64) (end i64) (mode i64)) -> i64
   (while (< i end)
-    (let-mv ((xl f64) (xh f64)) (call-leaf g3-ray-slab x0 x1 bx i mode)
-      (let-mv ((yl f64) (yh f64)) (call-leaf g3-ray-slab y0 y1 by i mode)
-        (let-mv ((zl f64) (zh f64)) (call-leaf g3-ray-slab z0 z1 bz i mode)
-          (let ((enter f64 (f64-max (f64-max (f64-max 0.0 xl) yl) zl))
+    (let-mv ((xl f64) (xh f64))
+      (call-leaf g3-ray-slab x0 x1 bx i mode)
+      (let-mv ((yl f64) (yh f64))
+        (call-leaf g3-ray-slab y0 y1 by i mode)
+        (let-mv ((zl f64) (zh f64))
+          (call-leaf g3-ray-slab z0 z1 bz i mode)
+          ;; A face hit can reduce to -0 here, while the wide arm stores +0. Adding
+          ;; +0 keeps the bit pattern independent of call size and of which arm ran.
+          (let ((enter f64 (f64+ (f64-max (f64-max (f64-max 0.0 xl) yl) zl) 0.0))
                 (leave f64 (f64-min (f64-min xh yh) zh)))
             (ptr-put-f32! out i (call-leaf g3-round (if (= (f64-lt leave enter) 1) -1.0 enter)))))))
     (set! i (+ i 1)))

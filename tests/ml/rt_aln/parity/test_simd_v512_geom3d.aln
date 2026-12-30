@@ -1,5 +1,10 @@
 ;;; Pure-Alien geometry parity, span rejection, FP flags, dispatch, mutations and benchmarks.
-;;; run_ml_tests.aln rt_aln auto-discovers this compiled suite. No generated C source is used.
+;;; Small-value sweeps cross 11 quaternion scales with 13 point scales and seven shapes, so a
+;;; short quaternion, a small or subnormal point, and both at once all face a tight f64 oracle
+;;; (the general tolerance is absolute below one and would hide a result that underflowed to 0).
+;;; Live traps come from a runtime dlsym of feenableexcept, with a deliberate SIGFPE as the
+;;; positive control. run_ml_tests.aln rt_aln auto-discovers this compiled suite. No generated
+;;; C source is used.
 ;;; Standalone: build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file <this>
 ;;;   --link-exe <test> --link-lib dl --link-lib pthread --link-lib m
 ;;; ALIEN_V512_GEOM3D_BENCH=1 enables checked 1T/8T narrow, cache and DRAM timing.
@@ -22,6 +27,11 @@
 (extern-c get-affinity "sched_getaffinity" ((pid i32) (bytes u64) (mask c-ptr)) -> i32)
 (extern-c set-affinity "sched_setaffinity" ((pid i32) (bytes u64) (mask c-ptr)) -> i32)
 (extern-c compare-bytes "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
 
 ;; x86 Linux fenv.h: FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW.
 (def- checked-flags () -> i64 13)
@@ -651,6 +661,239 @@
     (let* ((rc (run a 0 1 4096 x)) (ok (and (fx= rc (fx* has 256)) (distance-interval? x 0))))
       (release x) ok)))
 
+;; 2^e exactly for -149 <= e <= 127, subnormal powers included.
+(def- pow2 ((e i64)) -> f64
+  (f32-bits->f64 (if (fx< e -126) (fxshl 1 (fx+ e 149)) (fxshl (fx+ e 127) 23))))
+
+;; 32 mixed bits of an index and a seed, so scale data isn't a short repeating pattern.
+(def- scale-hash ((i i64) (seed i64)) -> i64
+  (let* ((a (fxand (fx* (fx+ i (fx+ 1 (fx* seed 7919))) 165901211) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 15)) 141650963) 4294967295)))
+    (fxxor b (fxshr b 13))))
+
+;; Deterministic value with a full mantissa in (-2, 2).
+(def- scale-sample ((i i64) (seed i64)) -> f64
+  (f32-bits->f64 (f64->f32-bits (f64/ (f64 (fx- (scale-hash i seed) 2147483648)) 1073741827.0))))
+
+;; One quaternion input cell. Shapes 0 to 2 are half turns of a point on one axis, 3 to 5 are
+;; general turns of such a point, and 6 turns general points with general quaternions.
+(def- quat-scale-cell ((shape i64) (qe i64) (pe i64) (j i64) (i i64)) -> f64
+  (let ((half (fx< shape 3)) (axis (if (fx= shape 6) -1 (fx+ 3 (fxmod shape 3)))))
+    (cond
+      ((and (fx< j 6) (fx>= axis 0) (not (fx= j axis))) 0.0)
+      ((fx< j 6) (if half (pow2 pe) (f64* (scale-sample i (fx+ 31 j)) (pow2 pe))))
+      (half (if (fx= j (fx+ 6 (fxmod (fx+ shape 1) 3))) (pow2 qe) 0.0))
+      (t (f64* (scale-sample i (fx+ 31 j)) (pow2 qe))))))
+
+;; Fill the point and quaternion slots of one scale case.
+(def- quat-scale-fill! ((x Fixture) (shape i64) (qe i64) (pe i64) (j i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= j 10) 0)
+    ((fx>= i (nth j (fixture-counts x))) (quat-scale-fill! x shape qe pe (fx+ j 1) 0))
+    (t (fput (buf x j) i (quat-scale-cell shape qe pe j i))
+       (quat-scale-fill! x shape qe pe j (fx+ i 1)))))
+
+;; Half turns are bit exact at every scale. A point the screen sends to f64 must match the
+;; rounded matrix oracle to the last subnormal, and a wide point keeps the normwise bound.
+(def- quat-scale-ok? ((x Fixture) (shape i64) (pe i64) (n i64) (i i64) (r i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx>= r 3) (quat-scale-ok? x shape pe n (fx+ i 1) 0))
+    (t (let* ((size (f64-max (f64-abs (atf x 3 i))
+                             (f64-max (f64-abs (atf x 4 i)) (f64-abs (atf x 5 i)))))
+              (want (f32-bits->f64 (f64->f32-bits (quat-ref x i r))))
+              (ok (if (fx< shape 3)
+                    (fx= (ffi-read-u32 (buf x r) (fx* i 4))
+                         (if (fx= r shape) (f64->f32-bits (f64- 0.0 (pow2 pe))) 0))
+                    (f64<= (f64-abs (f64- (atf x r i) want))
+                           (if (fx<= pe -61) (pow2 -149)
+                             (f64+ (f64* 1.0e-6 size) (pow2 -149)))))))
+         (and ok (quat-scale-ok? x shape pe n i (fx+ r 1)))))))
+
+;; One quaternion scale, one point scale, one shape. The checked flags are invalid, division
+;; by zero and overflow; an inexact subnormal result isn't a spurious flag, it's the answer.
+(def- quat-scale-case ((a Api) (has i64) (shape i64) (qe i64) (pe i64)) -> bool !ffi
+  (let* ((half (fx< shape 3)) (n (if half 16 39)) (x (prepare 2 n 0)))
+    (quat-scale-fill! x shape qe pe 3 0)
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 2 n 0 x)) (flags (test-except (checked-flags)))
+           (path (cond
+                   ;; Every point is below 2^-60, so no block may stay wide.
+                   ((fx<= pe -61) (fx= rc 0))
+                   ;; A half turn in range must stay wide, however long the quaternion is.
+                   ((and half (fx>= pe -50) (fx<= pe 50)) (fx= rc has))
+                   (t (fx>= rc 0))))
+           (ok (and path (fx= flags 0) (quat-scale-ok? x shape pe n 0 0))))
+      (release x) ok)))
+
+;; All seven shapes at one pair of scales.
+(def- quat-scale-shapes ((a Api) (has i64) (qe i64) (pe i64) (shape i64)) -> bool !ffi
+  (or (fx>= shape 7)
+      (and (quat-scale-case a has shape qe pe) (quat-scale-shapes a has qe pe (fx+ shape 1)))))
+
+;; All 13 point scales for one quaternion scale, subnormals and both screen sides included.
+(def- quat-scale-points ((a Api) (has i64) (qe i64) (pes (list i64))) -> bool !ffi
+  (or (null pes)
+      (and (quat-scale-shapes a has qe (car pes) 0) (quat-scale-points a has qe (cdr pes)))))
+
+;; Neither length may change a rotation. The explicit cases add the pairs a grid can step over:
+;; equal small scales, a unit quaternion on a subnormal point, and both screen endpoints.
+(def- quat-scales ((a Api) (has i64)) -> bool !ffi
+  (and (quat-scales-loop a has '(-120 -60 -31 -30 -29 -20 -1 0 1 20 39))
+       (quat-scale-shapes a has -65 -65 0)
+       (quat-scale-shapes a has 0 -130 0)
+       (quat-scale-case a has 0 -149 -50)
+       (quat-scale-case a has 1 -149 50)
+       (quat-scale-case a has 2 127 -50)
+       (quat-scale-case a has 6 -30 -90)))
+
+;; All 11 quaternion scales against the point grid.
+(def- quat-scales-loop ((a Api) (has i64) (qes (list i64))) -> bool !ffi
+  (or (null qes)
+      (and (quat-scale-points a has (car qes) '(-149 -140 -126 -100 -90 -80 -64 -63 -62 -61 -30 0 38))
+           (quat-scales-loop a has (cdr qes)))))
+
+;; Fill both distance operand sets at one coordinate scale.
+(def- cdist-scale-fill! ((x Fixture) (e i64) (j i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= j 7) 0)
+    ((fx>= i (nth j (fixture-counts x))) (cdist-scale-fill! x e (fx+ j 1) 0))
+    (t (fput (buf x j) i (f64* (scale-sample i (fx* 17 j)) (pow2 e)))
+       (cdist-scale-fill! x e j (fx+ i 1)))))
+
+;; Relative error even far below one, with one subnormal allowed for the final rounding.
+(def- cdist-scale-ok? ((x Fixture) (i i64) (j i64)) -> bool !ffi
+  (cond
+    ((fx>= i 3) t)
+    ((fx>= j 39) (cdist-scale-ok? x (fx+ i 1) 0))
+    (t (let ((want (distance-ref x i j)))
+         (and (f64<= (f64-abs (f64- (atf x 0 (fx+ (fx* i 39) j)) want))
+                     (f64+ (f64* 1.0e-6 want) (pow2 -149)))
+              (cdist-scale-ok? x i (fx+ j 1)))))))
+
+;; Tiny coordinates keep every wide block, because the 2^24 lift runs before any square.
+(def- cdist-scale-case ((a Api) (has i64) (e i64)) -> bool !ffi
+  (let ((x (prepare 0 3 39)))
+    (cdist-scale-fill! x e 1 0)
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 0 3 39 x)) (flags (test-except (checked-flags)))
+           (ok (and (fx= rc (fx* has 6)) (fx= flags 0) (cdist-scale-ok? x 0 0))))
+      (release x) ok)))
+
+;; Exact subnormal distances in units of 2^-149, equal points included.
+(def- cdist-subnormal ((a Api) (has i64)) -> bool !ffi
+  (let ((x (prepare 0 1 32)))
+    (fill-edges x 0.0 1 0)
+    (fput (buf x 4) 0 (pow2 -149)) (fput (buf x 5) 0 (f64* 2.0 (pow2 -149)))
+    (fput (buf x 6) 0 (f64* 2.0 (pow2 -149)))
+    (fput (buf x 4) 1 (f64* 3.0 (pow2 -149))) (fput (buf x 5) 1 (f64* 4.0 (pow2 -149)))
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 0 1 32 x)) (flags (test-except (checked-flags)))
+           (ok (and (fx= rc (fx* has 2)) (fx= flags 0)
+                    (fx= (ffi-read-u32 (buf x 0) 0) 3)
+                    (fx= (ffi-read-u32 (buf x 0) 4) 5)
+                    (fx= (ffi-read-u32 (buf x 0) 8) 0))))
+      (release x) ok)))
+
+;; Distance scales from subnormal coordinates through the ordinary range.
+(def- cdist-scales ((a Api) (has i64)) -> bool !ffi
+  (and (cdist-scales-loop a has '(-149 -140 -126 -120 -100 -90 -80 -70 -61 -60 -59 -50 -40 0))
+       (cdist-subnormal a has)))
+
+;; Walk the distance scale list without hiding a failing scale behind a later one.
+(def- cdist-scales-loop ((a Api) (has i64) (es (list i64))) -> bool !ffi
+  (or (null es) (and (cdist-scale-case a has (car es)) (cdist-scales-loop a has (cdr es)))))
+
+;; A face hit is +0 whether a wide block, a tail or a short scalar call computed it.
+(def- ray-zero-case ((a Api) (has i64) (mode i64) (n i64)) -> bool !ffi
+  (let* ((x (prepare 3 n mode)) (rays (nth 1 (fixture-counts x))) (boxes (nth 7 (fixture-counts x))))
+    (fill-edges x 0.0 1 0)
+    (fill-constant (buf x 4) rays -1.0 0)
+    (fill-constant (buf x 7) boxes -1.0 0) (fill-constant (buf x 8) boxes -1.0 0)
+    (fill-constant (buf x 9) boxes -1.0 0) (fill-constant (buf x 11) boxes 1.0 0)
+    (fill-constant (buf x 12) boxes 1.0 0)
+    (poison x 0)
+    (clear-except (checked-flags))
+    (let* ((rc (run a 3 n mode x)) (flags (test-except (checked-flags)))
+           (ok (and (fx= rc (if (fx>= n 16) (fx* has (fx/ n 16)) 0)) (fx= flags 0)
+                    (zero-outputs? x 0 0))))
+      (release x) ok)))
+
+;; Both broadcast modes, a short call, full blocks and a scalar tail behind them.
+(def- ray-zero ((a Api) (has i64)) -> bool !ffi
+  (and (ray-zero-case a has 0 15) (ray-zero-case a has 0 32) (ray-zero-case a has 0 33)
+       (ray-zero-case a has 1 15) (ray-zero-case a has 1 32) (ray-zero-case a has 1 33)))
+
+;; Any mode outside 0 and 1 returns -1 before a write, at both sizes and in all 64 bits.
+(def- bad-mode-case ((a Api) (kind i64) (n i64) (mode i64)) -> bool !ffi
+  (let ((x (prepare kind 32 0)))
+    (poison x 0)
+    (let* ((rc (invoke a kind n mode (fixture-frame x) (fx* (length (fixture-counts x)) 16)))
+           (ok (and (fx= rc -1) (poisoned? x 0 0))))
+      (release x) ok)))
+
+;; Mode values a 32-bit truncation or a sign slip would quietly accept.
+(def- bad-modes-loop ((a Api) (kind i64) (modes (list i64))) -> bool !ffi
+  (or (null modes)
+      (and (bad-mode-case a kind 32 (car modes)) (bad-mode-case a kind 0 (car modes))
+           (bad-modes-loop a kind (cdr modes)))))
+
+;; Transforms and rays share the mode rule, and empty work doesn't waive it.
+(def- bad-modes ((a Api)) -> bool !ffi
+  (let ((modes '(-2 -1 2 3 16 4294967296 4294967297 -4294967296)))
+    (and (bad-modes-loop a 1 modes) (bad-modes-loop a 3 modes))))
+
+;; One synthetic frame whose spans sit 1 TiB apart, so only the check under test can reject it.
+(def- synthetic-fill! ((frame i64) (counts (list i64)) (j i64)) -> i64 !ffi
+  (if (null counts) 0
+    (progn (descriptor! frame j (fx* 1099511627776 (fx+ j 1)) (car counts))
+           (synthetic-fill! frame (cdr counts) (fx+ j 1)))))
+
+;; Run one synthetic-span call inside an isolated child so an accidental access (e.g. from a raised cap)
+;; faults the child instead of crashing the parent and returns a non-matching wait status.
+(def- synthetic-ok? ((a Api) (kind i64) (n i64) (mode i64) (counts (list i64)) (want i64)) -> bool !ffi
+  (let* ((bytes (fx* (length counts) 16)) (frame (alloc bytes)))
+    (synthetic-fill! frame counts 0)
+    (let ((st (child (lambda () -> i64 (if (fx= (invoke a kind n mode frame bytes) want) 0 1)))))
+      (free frame)
+      (fx= st 0))))
+
+;; The 2^28 cap on every count, with full valid descriptor frames (7/7/10/13) isolated in children so
+;; raising any kernel's upper cap faults the child and fails count-caps immediately.
+(def- count-caps ((a Api)) -> bool !ffi
+  (let ((cap 268435456) (over 268435457))
+    (and (synthetic-ok? a 0 cap 0 (list 0 cap cap cap 0 0 0) 0)
+         (synthetic-ok? a 0 over 0 (list 0 over over over 0 0 0) -1)
+         (synthetic-ok? a 0 0 cap (list 0 0 0 0 cap cap cap) 0)
+         (synthetic-ok? a 0 0 over (list 0 0 0 0 over over over) -1)
+         (synthetic-ok? a 1 over 0 (list over over over over over over 16) -1)
+         (synthetic-ok? a 2 over 0 (list over over over over over over over over over over) -1)
+         (synthetic-ok? a 3 over 0 (list over over over over over over over 1 1 1 1 1 1) -1)
+         (synthetic-ok? a 3 over 1 (list over 1 1 1 1 1 1 over over over over over over) -1))))
+
+;; The whole declared frame counts, past its last slot, and so does every declared tail.
+;; Inputs may still alias one another freely, since no kernel writes through an input.
+(def- frame-overlaps ((a Api)) -> bool !ffi
+  (let* ((x (prepare 2 32 0)) (f (fixture-frame x)) (big (alloc 512)))
+    (ffi-memcpy big f 160)
+    (descriptor! big 0 (fx+ big 160) 32)
+    (let ((extra (invoke a 2 32 0 big 320)) (past (invoke a 2 32 0 big 160)))
+      (descriptor! f 0 (buf x 0) 64)
+      (descriptor! f 3 (fx+ (buf x 0) 128) 32)
+      (let ((tail (run a 2 32 0 x)))
+        (descriptor! f 0 (buf x 0) 32)
+        (frame-alias! f (buf x 3) 3)
+        (let* ((aliased (run a 2 32 0 x)) (ok (and (fx= extra -1) (fx>= past 0)
+                                                   (fx= tail -1) (fx>= aliased 0))))
+          (free big) (release x) ok)))))
+
+;; Point every input slot at one buffer.
+(def- frame-alias! ((f i64) (p i64) (j i64)) -> i64 !ffi
+  (if (fx>= j 10) 0 (progn (descriptor! f j p 32) (frame-alias! f p (fx+ j 1)))))
+
 ;; Exercise a short, otherwise valid descriptor at every slot in a nonempty call.
 (def- short-buffers ((a Api) (kind i64) (mode i64) (slot i64)) -> bool !ffi
   (or (fx>= slot (length (counts kind 1 mode)))
@@ -733,10 +976,7 @@
                           (matrix-edge a 0 t has) (matrix-edge a 1 t has) (weight-edge a)
                           (parallel-rays a 0 has) (parallel-rays a 1 has)) "finite extremes, exact zero or cancellation")
                (must (distance-interval a has) "cdist normalized interval error")
-               (guard-checks a has '("short-buffer" "output-2/3" "output/frame" "output/matrix" "output/box"
-                                      "short-frame" "bad-n" "bad-mode" "bad-m" "grazing" "tiny-ray" "inverted"
-                                      "compensation" "tiny-distance" "quat-scale" "perspective-zero-weight"
-                                      "ray-size-limit" "affine-point-limit"))
+               (guard-checks a has (guard-labels))
                (if (fx= has 1)
                  (progn (live-modes a)
                         (print "[PASS] quaternion scale=1,10,1000,1e5,1e6: 2/2 SIMD blocks each; normwise error <= 1e-6")))
@@ -761,16 +1001,19 @@
       (restore saved)
       (restore-failure (cdr states)))))
 
-;; One target/optimization row, including the no-undefined-symbol freestanding gate.
+;; One target/optimization row, including the no-undefined-symbol freestanding gate. Linux may
+;; keep the one weak environ reference that the dispatch probe reads, and nothing else.
 (def- matrix-build ((dir str) (targets (list str)) (opts (list str))) -> i64 (!io !exec)
   (cond
     ((null targets) 0)
-    ((null opts) (matrix-build dir (cdr targets) '("-O1" "-O2")))
+    ((null opts) (matrix-build dir (cdr targets) '("-O1" "-O2" "-Os")))
     (t (let ((out (cat dir "/" (car targets) (car opts) ".o")))
          (compile (source) (car targets) (car opts) out)
-         (if (equal (car targets) "x86-64-none")
-           (let ((r (sh/exec-cmd (list "nm" "-u" out) "")))
-             (must (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) "undefined symbols")))
+         (let* ((r (sh/exec-cmd (list "nm" "-u" out) "")) (undefined (s/trim (at r 1))))
+           (must (and (fx= (at r 0) 0)
+                      (if (equal (car targets) "x86-64-none") (equal undefined "")
+                        (or (equal undefined "") (equal undefined "w environ"))))
+             (cat "undefined symbols in " out ": " undefined)))
          (print (cat "[PASS] strict-unpriv " (car targets) " " (car opts)))
          (matrix-build dir targets (cdr opts))))))
 
@@ -868,7 +1111,22 @@
                 (return 0))" "")
     '("ray-size-limit" "(if (> (f32->bits (v512-reduce-max-f32 largest)) 0x58800000) (return 0))
         (if (< (bit-and" "(if (< (bit-and")
-    '("affine-point-limit" "(if (> (f32->bits (v512-reduce-max-f32 bound)) 0x53800000) (return 0))" "")))
+    '("affine-point-limit" "(if (> (f32->bits (v512-reduce-max-f32 bound)) 0x53800000) (return 0))" "")
+    '("quat-scales" "(inv f32x16 (v512-cast-i512->f32 (v512-sub-i32 (v512-set1-i32 0x7f000000) exp)))"
+      "(inv f32x16 (v512-cast-i512->f32 (v512-set1-i32 0x3f800000)))")
+    '("quat-scales" "(= (f32-gt (v512-reduce-max-f32 (v512-cast-i512->f32
+                       (v512-or-i512 (v512-xor-i512 tiny sign) (v512-set1-i32 0x3f800000)))) 0.0) 1)" "(= 0 1)")
+    '("cdist-scales" "(lift i64 (shl 24 23))" "(lift i64 0)")
+    '("ray-zero" "(f64+ (f64-max (f64-max (f64-max 0.0 xl) yl) zl) 0.0)"
+      "(f64-max (f64-max (f64-max 0.0 xl) yl) zl)")
+    '("frame-overlaps" "(call-leaf g3-overlap a al fa flen)" "(call-leaf g3-overlap a al fa (* slots 16))")))
+
+;; Every named guard an ordinary run checks, in one place for the no-op control too.
+(def- guard-labels () -> (list str)
+  '("short-buffer" "output-2/3" "output/frame" "output/matrix" "output/box" "short-frame" "bad-n"
+    "bad-mode" "bad-m" "grazing" "tiny-ray" "inverted" "compensation" "tiny-distance" "quat-scale"
+    "perspective-zero-weight" "ray-size-limit" "affine-point-limit" "quat-scales" "cdist-scales"
+    "ray-zero" "bad-modes" "count-caps" "frame-overlaps"))
 
 ;; A rejected safety case or a numerical error must identify its specific witness.
 (def- guard-ok? ((a Api) (has i64) (label str)) -> bool !ffi
@@ -887,6 +1145,12 @@
     ((equal label "ray-size-limit") (ray-size-limit a))
     ((equal label "affine-point-limit") (affine-point-limit a))
     ((equal label "bad-m") (safety-case a "bad-mode" 0 16 0))
+    ((equal label "quat-scales") (quat-scales a has))
+    ((equal label "cdist-scales") (cdist-scales a has))
+    ((equal label "ray-zero") (ray-zero a has))
+    ((equal label "bad-modes") (bad-modes a))
+    ((equal label "count-caps") (count-caps a))
+    ((equal label "frame-overlaps") (frame-overlaps a))
     (t (safety-checks a label))))
 
 ;; Fail with the witness label during ordinary parity runs as well as mutation runs.
@@ -940,6 +1204,25 @@
             ")")))
       (mutation-loop dir original (cdr xs) (fx+ i 1)))))
 
+;; A fault gate that also rejects an unchanged copy would prove nothing, so check that first.
+(def- noop-labels ((so str) (labels (list str))) -> i64 (!ffi !try)
+  (if (null labels) 0
+    (progn (must (and (mutation-survives? so nil (car labels))
+                      (mutation-survives? so "1" (car labels)))
+             (cat "no-op control failed " (car labels)))
+           (noop-labels so (cdr labels)))))
+
+;; Build the source with only a comment appended and require every witness to accept it.
+(def- noop-gate ((dir str) (original str)) -> i64 (!io !exec !ffi !fs-ro !fs !try)
+  (let* ((stem (cat dir "/noop")) (src (cat stem ".als")) (obj (cat stem ".o")) (so (cat stem ".so")))
+    (write-file src (cat original "\n;; Disposable no-op control.\n"))
+    (command (list "build/alien" "--file" src "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" obj))
+    (link obj so)
+    (noop-labels so (append (list "arithmetic/interval")
+                            (append (guard-labels)
+                                    '("cdist-repair" "cdist-row-limit" "quat-upper-limit" "quat-lower-limit"))))
+    (print "[PASS] no-op control survives every witness in both dispatch states") 0))
+
 ;; A fault gate cannot certify SIMD faults on a scalar-only machine.
 (def- mutation-gate ((dir str) (so str)) -> i64 (!io !exec !ffi !fs-ro !fs !try)
   (let ((saved (env)))
@@ -951,6 +1234,7 @@
                (must (fx= (call-c-fn (c-fn () -> i64) (api-probe a)) 1) "fault gate needs runtime AVX-512")
                (must (checks a) "mutation base parity")
                (live-modes a))
+             (noop-gate dir (read-file (source)))
              (let* ((all-faults (append (label-faults (faults)) (guard-faults)))
                     (count (mutation-loop dir (read-file (source)) all-faults 0)))
                (must (fx= count (length all-faults)) "fault count")
@@ -960,6 +1244,104 @@
       (restore saved)
       (must (eq (at result 0) 'ok) (format-sexp result))
       (at result 1))))
+
+;; Valgrind maps its own tool image into the process, and it doesn't model these traps.
+(def- valgrind? () -> bool !fs-ro (s/contains (read-file "/proc/self/maps") "/valgrind/"))
+
+;; Enable traps for invalid, division by zero and overflow. feenableexcept isn't in every
+;; libm, so resolve it and feclearexcept through dlsym at runtime and report a clean absence.
+(def- traps! () -> bool !ffi
+  (let* ((h (dlopen "libm.so.6" 2)) (f (if (= h 0) 0 (dlsym h "feenableexcept")))
+         (c (if (= h 0) 0 (dlsym h "feclearexcept"))))
+    (and (not (= f 0)) (not (= c 0))
+         (progn (call-c-fn (c-fn (i32) -> i32) c 61)
+                (not (fx= (call-c-fn (c-fn (i32) -> i32) f (checked-flags)) -1))))))
+
+;; Run f in a child without core dumps and return its raw wait status.
+(def- (child !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let* ((st (alloc 16)) (pid (c-fork)))
+    (must (not (fx= pid -1)) "fork")
+    (if (fx= pid 0)
+      (progn (c-prctl 4 0 0 0 0) (c-prctl 1 9 0 0 0) (c-alarm 120) (c-exit (funcall f)) 0)
+      (progn (must (fx= (c-waitpid pid st 0) pid) "waitpid")
+             (let ((r (ffi-read-i32 st 0))) (free st) r)))))
+
+;; Status of f in a child with live traps, or exit code 92 when libm offers none.
+(def- (trapped !e) ((f (fn () i64 !e))) -> i64 (!ffi !e)
+  (child (lambda () -> i64 (if (traps!) (funcall f) 92))))
+
+;; Finite extremes must stay quiet under live traps, in whichever arm the state selected.
+;; The workloads are the scale sweeps and the cancellation cases, not ordinary data alone.
+(def- trap-finite ((a Api) (has i64)) -> i64 !ffi
+  (if (and (quat-scales a has) (cdist-scales a has) (ray-zero a has) (tiny-distance a has)
+           (weight-edge a) (perspective-zero-weight a) (parallel-rays a 0 has)
+           (parallel-rays a 1 has) (mixed-quat a has) (zeros a 0 33 has))
+    0 3))
+
+;; The deliberate fault: infinities aren't finite input, and inf - inf must take SIGFPE.
+;; Without this control, a quiet finite run could just mean the traps never went live.
+(def- trap-check ((a Api) (has i64)) -> i64 (!io !ffi)
+  (let ((x (prepare 0 2 64)))
+    (fill-edges x (f32-bits->f64 2139095040) 1 0)
+    (let ((st (trapped (lambda () -> i64 (run a 0 2 64 x)))))
+      (release x)
+      (if (fx= st 23552)
+        (progn (print "[SKIP] live floating-point traps are not available here") 0)
+        (progn (must (fx= st 8) (cat "deliberate invalid operation gave wait status " (str st)))
+               (must (fx= (trapped (lambda () -> i64 (trap-finite a has))) 0)
+                 "finite extremes trapped")
+               (print "[PASS] live traps: finite extremes are quiet, inf - inf takes SIGFPE") 0)))))
+
+;; Load one dispatch state and run its trap probe, restoring the environment either way.
+(def- trap-state ((so str) (state (? str))) -> i64 (!io !ffi !try)
+  (let ((saved (env)))
+    (restore state)
+    (let* ((h (dlopen so 2))
+           (result (xa-try (lambda () -> i64
+             (must (not (= h 0)) "trap dlopen")
+             (let ((a (api h))) (trap-check a (call-c-fn (c-fn () -> i64) (api-probe a))))))))
+      (if (not (= h 0)) (dlclose h))
+      (restore saved)
+      (must (eq (at result 0) 'ok) (format-sexp result))
+      0)))
+
+;; Both arms face the traps. Under Valgrind the signal probes skip by name, never silently.
+(def- trap-gate ((so str)) -> i64 (!io !ffi !fs-ro !try)
+  (if (valgrind?)
+    (progn (print "[SKIP] forked signal probes under Valgrind") 0)
+    (progn (trap-state so nil) (trap-state so "1"))))
+
+;; One ALIEN_NO_AVX512 value against the unset baseline. The probe and a live block count
+;; must agree, so a token can't pass by changing only what the probe reports.
+(def- token-case ((so str) (state (? str)) (want i64)) -> i64 (!ffi !try)
+  (let ((saved (env)))
+    (restore state)
+    (let* ((h (dlopen so 2))
+           (result (xa-try (lambda () -> i64
+             (must (not (= h 0)) "token dlopen")
+             (let* ((a (api h)) (has (call-c-fn (c-fn () -> i64) (api-probe a)))
+                    (x (prepare 2 32 0)) (rc (run a 2 32 0 x)))
+               (release x)
+               (must (and (fx= has want) (fx= rc (fx* want 2)))
+                 (cat "dispatch token " (if (null state) "unset" (cat "\"" state "\""))
+                      " probe=" (str has) " blocks=" (str rc))))))))
+      (if (not (= h 0)) (dlclose h))
+      (restore saved)
+      (must (equal (env) saved) "token environment restore")
+      (must (eq (at result 0) 'ok) (format-sexp result))
+      0)))
+
+;; Only the exact value "1" selects scalar code. Near misses keep the unset dispatch.
+(def- token-loop ((so str) (baseline i64) (states (list str))) -> i64 (!ffi !try)
+  (if (null states) 0
+    (progn (token-case so (car states) (if (equal (car states) "1") 0 baseline))
+           (token-loop so baseline (cdr states)))))
+
+;; Check every near-miss token, plus the unset state itself.
+(def- token-gate ((so str) (baseline i64)) -> i64 (!io !ffi !try)
+  (token-case so nil baseline)
+  (token-loop so baseline '("" "0" "1" "2" "10" "01" "1 " " 1" "true" "-1"))
+  (print "[PASS] ALIEN_NO_AVX512: only the exact value 1 selects scalar code") 0)
 
 ;; Repeat a prebuilt descriptor call to amortize dispatch and clock overhead on short rows.
 (def- bench-invoke ((fn i64) (kind i64) (n i64) (mode i64) (frame i64) (bytes i64) (reps i64)) -> i64 !ffi
@@ -1199,15 +1581,20 @@
 
 ;; Suite boundary performs resource cleanup and leaves the caller's environment untouched.
 (def- suite ((dir str)) -> i64 (!io !exec !ffi !fs-ro !fs !try !actors !dyn)
-  (matrix-build dir '("x86-64-linux" "x86-64-none") '("-O1" "-O2"))
-  (let ((so (cat dir "/geom.so")) (o1 (cat dir "/geom-o1.so")))
+  (matrix-build dir '("x86-64-linux" "x86-64-none") '("-O1" "-O2" "-Os"))
+  (let ((so (cat dir "/geom.so")) (o1 (cat dir "/geom-o1.so")) (os (cat dir "/geom-os.so")))
     (link (cat dir "/x86-64-linux-O1.o") o1)
     (link (cat dir "/x86-64-linux-O2.o") so)
+    (link (cat dir "/x86-64-linux-Os.o") os)
     (restore-failure (list nil "" "0" "1"))
-    (if (fx= (env-check so nil) 0) (print "[SKIP] AVX-512 unavailable: runtime CPUID/XGETBV"))
+    (let ((baseline (env-check so nil)))
+      (if (fx= baseline 0) (print "[SKIP] AVX-512 unavailable: runtime CPUID/XGETBV"))
+      (token-gate so baseline))
     (env-check so "") (env-check so "0") (env-check so "1")
     (env-check o1 nil) (env-check o1 "1")
-    (print "[PASS] Linux -O1 and -O2 live parity, split and fenv checks")
+    (env-check os nil) (env-check os "1")
+    (trap-gate so)
+    (print "[PASS] Linux -O1, -O2 and -Os live parity, split and fenv checks")
     (if (equal (ffi-read-cstr (getenv "ALIEN_GEOM3D_FAULTS") 16) "1") (mutation-gate dir so))
     (if (equal (ffi-read-cstr (getenv "ALIEN_V512_GEOM3D_BENCH") 16) "1") (benchmark-gate dir so))
     (print "[PASS] simd_v512_geom3d")
