@@ -1,0 +1,135 @@
+;;; tests/os/kvm_hosts/k4_host_exit.aln -- Runs the K4 entry points in child processes under a scripted KVM.
+;;; k4_trap.als carries the seccomp filter and handler, so no /dev/kvm is needed: every ioctl traps into a
+;;; scripted KVM whose KVM_RUN returns a prepared exit record, one system call can be denied with EPERM, and
+;;; exit_group traps to report the exit code, the timed_out flag and the descriptors still open. A child that
+;;; dies of a signal takes this driver with it, so a callee-saved guard trap inside a child cannot be swallowed.
+;;; Arena sizes and the timeout offset are literals here; the suite pins them against the generated header and
+;;; kvm_abi.opts before running this, so drift fails there rather than passing quietly here.
+
+(extern-c k-init "guard_k4h_init" ((io i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c k-arg "guard_k4h_arg" ((io i64) (n i64) (i i64) (s i64) (sn i64) (addr i64)) -> i64)
+(extern-c k-main "guard_k4h_main" ((io i64) (a i64) (ram i64) (b i64) (run i64) (c i64) (elf i64) (d i64) (e i64)
+                                   (f i64) (g i64) (h i64) (t i64)) -> i64)
+(extern-c k-watchdog "guard_k4h_watchdog" ((io i64) (n i64) (run i64) (rn i64)) -> i64)
+(extern-c t-handlers "k4t_handlers" ((io i64) (run i64)) -> i64)
+(extern-c t-filter "k4t_filter" ((deny i64)) -> i64)
+(extern-c t-set "k4t_set" ((map-size i64) (status i64)) -> void)
+(extern-c t-io "k4t_io" ((size i64) (count i64) (off i64)) -> void)
+(extern-c c-mmap "mmap" ((a i64) (n u64) (p i32) (f i32) (fd i32) (o i64)) -> i64)
+(extern-c c-pipe "pipe" ((p i64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-dup2 "dup2" ((a i32) (b i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (b i64) (n u64)) -> i64)
+(extern-c c-waitpid "waitpid" ((pid i32) (st i64) (o i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+(extern-c c-setitimer "setitimer" ((which i32) (v i64) (old i64)) -> i32)
+
+;; One zeroed, page-aligned arena of n bytes, or 0.
+(def- arena ((n i64)) -> int !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (if (fx= p -1) 0 p)))
+
+;; A NUL-terminated copy of s that the leaves can read by address.
+(def- cstr ((s str)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; Feeds arguments i.. to the host, each as its own buffer.
+(def- args ((ctx int) (i i64) (xs (list str))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((p (cstr (car xs))))
+      (k-arg (ffi-read-i64-fx ctx 0) 200704 i p (len (car xs)) p)
+      (args ctx (fx+ i 1) (cdr xs)))))
+
+;; The child: handlers, the host's own initialization and arguments, the filter, then either the whole VMM or
+;; the watchdog alone under a 10 ms timer. It should never come back, because exit_group traps.
+(def- child ((ctx int) (kernel str) (deny i64)) -> i64 !ffi
+  (let* ((io (ffi-read-i64-fx ctx 0)) (ram (ffi-read-i64-fx ctx 8)) (run (ffi-read-i64-fx ctx 16))
+         (elf (ffi-read-i64-fx ctx 24)))
+    (cond
+      ((not (fx= (t-handlers io run) 0)) 9)
+      (t (k-init io 200704 io ram run elf)
+         (if (fx> (len kernel) 0) (args ctx 0 (list "t" "--kvm-dev" "/dev/null" "--kernel" kernel "witness")) 0)
+         (cond
+           ((not (fx= (t-filter deny) 0)) 9)
+           ((fx> (len kernel) 0) (k-main io 200704 ram 33554432 run 65536 elf 34603008 0 0 0 0 0) 8)
+           (t (ffi-write-u8 io 48 1)
+              (let ((v (ffi-alloc-buf 32)))
+                (ffi-write-i64 v 8 10000)
+                (ffi-write-i64 v 24 10000)
+                (c-setitimer 0 v 0))
+              (k-watchdog io 200704 run 65536)
+              8))))))
+
+;; Reads a pipe to its end into buf, answering the byte count.
+(def- drain ((fd i64) (buf int) (n i64)) -> i64 !ffi
+  (let ((r (c-read fd (ffi-ptr-add buf n) (fx- 1023 n))))
+    (if (fx<= r 0) n (drain fd buf (fx+ n r)))))
+
+;; One case: the child must end through the exit trap with exactly want on stderr. Answers 0 or 1, naming the
+;; case on a difference.
+(def- check ((ctx int) (kernel str) (deny i64) (want str)) -> i64 (!ffi !io)
+  (let* ((p (ffi-alloc-buf 8)) (buf (ffi-alloc-buf 1024)) (st (ffi-alloc-buf 8))
+         (id (fx+ (ffi-read-i64-fx ctx 32) 1)))
+    (ffi-write-i64 ctx 32 id)
+    (if (not (fx= (c-pipe p) 0)) 1
+      (let ((pid (c-fork)))
+        (if (fx= pid 0)
+          (progn (c-dup2 (ffi-read-i32 p 4) 2) (c-close (ffi-read-i32 p 0)) (c-close (ffi-read-i32 p 4))
+                 (c-exit (child ctx kernel deny)) 1)
+          (progn (c-close (ffi-read-i32 p 4))
+                 (let* ((n (drain (ffi-read-i32 p 0) buf 0)) (got (ffi-read-str buf n)))
+                   (c-close (ffi-read-i32 p 0))
+                   (c-waitpid pid st 0)
+                   (let ((sig (fxand (ffi-read-i32 st 0) 127)))
+                     (if (fx> sig 0) (c-raise sig) 0)
+                     (if (and (fx= (ffi-read-i32 st 0) 0) (equal got want)) 0
+                       (progn (print (cat "case " (str id) ": status " (str (ffi-read-i32 st 0)) ", got: " got)) 1))))))))))
+
+;; The exit line the trap writes after the host's own message.
+(def- exit-line ((code i64) (late i64)) -> str (cat "\nexit=" (str code) " timed_out=" (str late) " fds=0\n"))
+
+;; A port-exit failure in full, which is how the host spells the exit it refused.
+(def- io-fail ((why str) (z i64) (n i64)) -> str
+  (cat "kvm_host: " why " (KVM exit=2, guest error=0, detail=0, rip=0x10000, port=0xe9, direction=1, size="
+       (str z) ", count=" (str n) ")" (exit-line 1 0)))
+
+;; One port-exit case under the prepared exit record.
+(def- check-io ((ctx int) (kernel str) (size i64) (count i64) (off i64) (want str)) -> i64 (!ffi !io)
+  (progn (t-io size count off) (check ctx kernel 4294967295 want)))
+
+;; Every watchdog, descriptor and port-exit case, or a failing exit.
+(def xa-cli-main () -> i64 (!ffi !io !exec)
+  (let ((argv (sys-argv)))
+    (if (not (fx= (length argv) 2)) 2
+      (let* ((k (cadr argv)) (ctx (ffi-alloc-buf 64)) (io (arena 200704)) (ram (arena 33554432))
+             (run (arena 65536)) (elf (arena 34603008)))
+        (ffi-write-i64 ctx 0 io) (ffi-write-i64 ctx 8 ram) (ffi-write-i64 ctx 16 run) (ffi-write-i64 ctx 24 elf)
+        (if (or (= io 0) (= ram 0) (= run 0) (= elf 0)) 1
+          (let* (;; Watchdog: a clock error is a host failure, and EINTR every 10 ms neither ends nor fails the sleep.
+                 (bad (check ctx "" 228 (cat "kvm_host: watchdog clock error: clock_gettime: Operation not permitted"
+                                             (exit-line 1 0))))
+                 (b2 (fxor bad (check ctx "" 230 (cat "kvm_host: watchdog clock error: clock_nanosleep: Operation not permitted"
+                                                      (exit-line 1 0)))))
+                 (t0 (sys-time-ns))
+                 (b3 (fxor b2 (check ctx "" 4294967295 (cat "kvm_host: guest run timed out" (exit-line 124 1)))))
+                 (early (if (< (- (sys-time-ns) t0) 2000000000) (progn (print "early timeout") 1) 0))
+                 ;; Descriptors: every failure after open closes the kernel file, and a failed mmap-size query the vCPU.
+                 (elf-fail "kvm_host: cannot load ELF64 guest kernel: ")
+                 (not-file (cat elf-fail "kernel image is not a regular file of a plausible size" (exit-line 1 0)))
+                 (b4 (fxor (fxor b3 early) (check ctx "/dev/null" 4294967295 not-file)))
+                 (b5 (fxor b4 (check ctx "/proc/self/cmdline" 4294967295 not-file)))
+                 (b6 (fxor b5 (check ctx k 0 (cat elf-fail "read error on kernel ELF image" (exit-line 1 0)))))
+                 (_s1 (t-set -5 0))
+                 (b7 (fxor b6 (check ctx k 4294967295
+                                     (cat "kvm_host: KVM_GET_VCPU_MMAP_SIZE: Input/output error" (exit-line 1 0)))))
+                 ;; Port exits as KVM_RUN returns them: only one single-byte item reaches the status check.
+                 (_s2 (t-set 8192 3))
+                 (b8 (fxor b7 (check-io ctx k 1 1 4096 (io-fail "guest reported failure" 1 1))))
+                 (b9 (fxor b8 (check-io ctx k 1 2 4096 (io-fail "disallowed I/O access width or count" 1 2))))
+                 (b10 (fxor b9 (check-io ctx k 2 1 4096 (io-fail "disallowed I/O access width or count" 2 1))))
+                 (b11 (fxor b10 (check-io ctx k 1 1 8192 (io-fail "kvm_run I/O payload out of bounds" 1 1)))))
+            (if (fx= b11 0) (progn (print "K4-HOST-EXIT PASS") 0) 1)))))))

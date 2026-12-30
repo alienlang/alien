@@ -1,0 +1,199 @@
+;;; tests/os/kvm_hosts/uk_main.aln -- The uk_vmm_main leaves, host linked over their four arenas.
+;;; Errno texts against glibc, error lines, command lines as /proc/self/cmdline spells them, spawn order,
+;;; completion words, memory windows, and the exit step with one winner among racing threads. The suite passes
+;;; the configuration in. A child killed by a signal takes this driver with it, so a guard trap in a child
+;;; can't be swallowed; the exit leaf itself never returns, which is why its guard stays intact in fault runs.
+
+(extern-c g-init "guard_vmm_g_init" ((io i64) (n i64) (a i64)) -> i64)
+(extern-c g-info "guard_vmm_g_info" ((w i64)) -> i64)
+(extern-c x-strerror "guard_vmm_put_strerror" ((o i64) (n i64) (p i64) (e i64)) -> i64)
+(extern-c x-fmt-err "guard_vmm_x_fmt_err" ((b i64) (n i64) (r i64) (k i64)) -> i64)
+(extern-c x-cli "guard_vmm_x_cli" ((c i64) (n i64) (a i64)) -> i64)
+(extern-c x-next "guard_vmm_x_next_role" ((l i64) (q i64) (c i64)) -> i64)
+(extern-c x-enter "guard_vmm_x_enter" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)
+                                       (j i64) (k i64) (l i64) (m i64) (id i64) (r i64)) -> i64)
+(extern-c x-memory "guard_vmm_x_memory" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)
+                                         (j i64) (k i64) (l i64) (m i64) (id i64) (r i64)) -> i64)
+(extern-c x-exit "guard_vmm_x_exit" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)
+                                     (j i64) (k i64) (l i64) (m i64) (id i64) (r i64)) -> i64)
+(extern-c x-done "guard_vmm_x_done" ((io i64) (n i64) (a i64) (id i64)) -> i64)
+(extern-c x-join "guard_vmm_x_join" ((io i64) (n i64) (a i64) (id i64)) -> i64)
+(extern-c x-started "guard_vmm_x_all_started" ((io i64) (n i64) (a i64) (q i64) (c i64) (s i64)) -> i64)
+(extern-c x-win "guard_vmm_x_win" ((id i64) (w i64)) -> i64)
+(extern-c x-signal "guard_vmm_x_signal" ((s i64) (r i64) (n i64)) -> i64)
+(extern-c x-on-signal "guard_vmm_x_on_signal" ((s i64)) -> i64)
+(extern-c w-setup "ukw_main_setup" ((io i64)) -> void)
+(extern-c w-body "ukw_main_body" ((i i64)) -> i64)
+(extern-c w-seen "ukw_main_seen" ((x i64)) -> i64)
+(extern-c w-seen-set "ukw_main_seen_set" ((v i64)) -> void)
+(extern-c c-strerror "strerror" ((e i64)) -> i64)
+(extern-c c-strlen "strlen" ((s i64)) -> u64)
+(extern-c t-create "pthread_create" ((th i64) (a i64) (fn i64) (arg i64)) -> i32)
+(extern-c t-join "pthread_join" ((th u64) (o i64)) -> i32)
+(extern-c c-usleep "usleep" ((n i32)) -> i32)
+(extern-c c-pipe "pipe" ((p i64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-dup2 "dup2" ((a i32) (b i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (b i64) (n u64)) -> i64)
+(extern-c c-waitpid "waitpid" ((pid i32) (st i64) (o i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+(extern-c c-pause "pause" () -> i32)
+
+;; One 15-word step. Which is 0 enter, 1 exit or 2 memory.
+(def- step ((io int) (which i64) (id i64) (r i64)) -> i64 !ffi
+  (let ((b (ffi-ptr-add io 454656)) (c (ffi-ptr-add io 905216)) (d (ffi-ptr-add io 921600)))
+    (cond ((fx= which 0) (x-enter io 454656 b 450560 c 16384 d 4096 io 0 0 0 0 id r))
+          ((fx= which 1) (x-exit io 454656 b 450560 c 16384 d 4096 io 0 0 0 0 id r))
+          (t (x-memory io 454656 b 450560 c 16384 d 4096 io 0 0 0 0 id r)))))
+
+;; The bytes of v in a buffer, NULs included.
+(def- buf ((v str)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx+ (len v) 1)))) (ffi-write-bytes p (len v) v) p))
+;; The command line v makes after a fresh init.
+(def- cli ((io int) (v str)) -> i64 !ffi
+  (if (not (fx= (g-init io 454656 io) 0)) -99 (let ((p (buf v))) (x-cli p (len v) p))))
+
+;; Whether an error formats to exactly want.
+(def- line-is ((r i64) (k i64) (want str)) -> bool !ffi
+  (let* ((b (ffi-alloc-buf 256)) (n (x-fmt-err b 256 r k)))
+    (and (= n (len want)) (or (fx= n 0) (equal (ffi-read-str b n) want)))))
+
+;; Errnos e..199, gaps and values past the table included, each written at offset 3.
+(def- errnos ((b int) (e i64)) -> bool !ffi
+  (if (fx= e 200) t
+    (progn (ffi-memset b 0 256)
+           (let* ((n (x-strerror b 256 3 e)) (want (c-strerror e)) (wn (c-strlen want)))
+             (and (= n (+ 3 wn)) (equal (ffi-read-str (ffi-ptr-add b 3) (- n 3)) (ffi-read-str want wn))
+                  (fx= (ffi-read-u8 b n) 0) (errnos b (fx+ e 1)))))))
+
+;; The spawn order from last, and the first step of roles i..18.
+(def- roles ((last i64) (want (list i64))) -> bool !ffi
+  (if (null want) t (let ((n (x-next last 3 2))) (and (fx= n (car want)) (roles n (cdr want))))))
+;; The first step of roles i on, against want.
+(def- firsts ((io int) (i i64) (want (list i64))) -> bool !ffi
+  (or (null want) (and (fx= (step io 0 i 0) (car want)) (firsts io (fx+ i 1) (cdr want)))))
+
+;; Starts or joins threads i to n-1, answering whether every call worked.
+(def- threads ((th int) (body i64) (i i64) (n i64) (start bool)) -> bool !ffi
+  (or (fx= i n)
+      (and (fx= (if start (t-create (ffi-ptr-add th (fx* i 8)) 0 body 0) (t-join (ffi-read-u64 th (fx* i 8)) 0)) 0)
+           (threads th body (fx+ i 1) n start))))
+
+;; Enters every role but the i-th.
+(def- enter-others ((io int) (ids (list i64)) (i i64) (j i64)) -> i64 !ffi
+  (if (null ids) 0
+    (progn (if (not (fx= j i)) (step io 0 (car ids) 0) 0) (enter-others io (cdr ids) i (fx+ j 1)))))
+
+;; A role whose thread never ran a step ends the wait with its own error, while a late one doesn't.
+(def- started-case ((io int) (th int) (i i64) (id i64) (msg str)) -> i64 !ffi
+  (cond ((not (fx= (g-init io 454656 io) 0)) 36)
+        (t (enter-others io '(16 17 8 9 0 1) i 0)
+           (cond ((not (line-is (x-started io 454656 io 2 2 0) -1 msg)) 37)
+                 ((not (fx= (t-create th 0 (w-body 1) id) 0)) 38)
+                 ((or (not (fx= (x-started io 454656 io 2 2 60) 0)) (not (fx= (t-join (ffi-read-u64 th 0) 0) 0))) 39)
+                 (t 0)))))
+;; Every missing-role case from i on, or the first failure.
+(def- started-cases ((io int) (th int) (i i64) (xs (list (pair i64 str)))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((r (started-case io th i (car (car xs)) (cdr (car xs)))))
+      (if (fx= r 0) (started-cases io th (fx+ i 1) (cdr xs)) r))))
+
+;; Every memory window of every role must be accepted.
+(def- windows ((i i64) (w i64)) -> bool !ffi
+  (cond ((fx= i 20) t) ((fx= w 4) (windows (fx+ i 1) 0))
+        (t (and (fx= (x-win i w) 0) (windows i (fx+ w 1))))))
+
+;; Reads a pipe to its end into b, answering the byte count.
+(def- drain ((fd i64) (b int) (n i64)) -> i64 !ffi
+  (if (>= (fx+ n 1) 256) n
+    (let ((r (c-read fd (ffi-ptr-add b n) (fx- 255 n)))) (if (fx<= r 0) n (drain fd b (fx+ n r))))))
+
+;; Racers i..n-1 on the exit step.
+(def- racers ((th int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (t-create (ffi-ptr-add th (fx* i 8)) 0 (w-body 2) i) (racers th (fx+ i 1) n))))
+;; Sleeps until a racing thread ends the process.
+(def- pause-forever () -> i64 !ffi (progn (c-pause) (pause-forever)))
+
+;; Exit status of the exit step in a child, with its stderr left in msg.
+(def- exit-case ((io int) (th int) (id i64) (r i64) (n i64) (msg int)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 8)) (st (ffi-alloc-buf 8)))
+    (ffi-memset msg 0 256)
+    (if (not (fx= (c-pipe p) 0)) -1
+      (let ((pid (c-fork)))
+        (if (fx= pid 0)
+          (progn (c-dup2 (ffi-read-i32 p 4) 2) (c-close (ffi-read-i32 p 0)) (c-close (ffi-read-i32 p 4))
+                 (racers th 0 n)
+                 (if (fx> n 0) (pause-forever) (progn (step io 1 id r) 0))
+                 (c-exit 99) -1)
+          (progn (c-close (ffi-read-i32 p 4))
+                 (let ((got (drain (ffi-read-i32 p 0) msg 0)))
+                   (ffi-write-u8 msg got 0) (c-close (ffi-read-i32 p 0)) (c-waitpid pid st 0)
+                   (let ((sig (fxand (ffi-read-i32 st 0) 127)))
+                     (if (fx> sig 0) (c-raise sig) 0)
+                     (fxshr (ffi-read-i32 st 0) 8)))))))))
+
+;; The NUL-terminated text at p.
+(def- text ((p int) (n i64)) -> str !ffi
+  (if (or (fx= n 256) (fx= (ffi-read-u8 p n) 0)) (ffi-read-str p n) (text p (fx+ n 1))))
+
+;; Every main-leaf case over the configuration passed in, or the case that failed.
+(def xa-cli-main () -> i64 (!ffi !io !exec)
+  (let ((argv (sys-argv)))
+    (if (not (fx= (length argv) 2)) 2
+      (let* ((cfg (cadr argv)) (z (bytes-byte 0)) (io (ffi-alloc-buf 925696)) (b (ffi-alloc-buf 256))
+             (th (ffi-alloc-buf 32)) (run (ffi-alloc-buf 64))
+             (full (cat "vmm" z "/k" z "tap0" z cfg z)))
+        (w-setup io)
+        (cond
+          ((not (errnos b 0)) 1)
+          ((not (fx= (g-init io 454656 io) 0)) 9)
+          ((not (line-is -4098 -1 "uk_vmm: open kernel: No such file or directory\n")) 2)
+          ((not (line-is -36864 -1 "uk_vmm: KVM API version mismatch\n")) 3)
+          ((not (line-is -22 0 "uk_vmm: vmm_plan failed: Invalid argument\n")) 4)
+          ((not (line-is -2 -1 "")) 5)
+          ((not (line-is -319499 -1 "uk_vmm: pthread_create vcpu: Resource temporarily unavailable\n")) 6)
+          ((or (not (fx= (cli io "") -1)) (not (fx= (cli io (cat "vmm" z)) -1))
+               (not (fx= (cli io (cat "vmm" z "/k" z "tap0" z)) -1))) 10)
+          ((or (not (fx= (cli io full) 0)) (not (fx= (g-info 0) 2)) (not (fx= (g-info 1) 2))) 11)
+          ((or (not (fx= (cli io (cat "vmm" z "/k" z "tap0" z cfg z "x" z)) -1))
+               (not (fx= (cli io (cat "vmm" z z "tap0" z cfg z)) -1))) 12)
+          ((or (not (fx= (cli io (cat "vmm" z "/k" z z cfg z)) -1))
+               (not (fx= (cli io (cat "vmm" z "/k" z "tap0" z cfg ",0" z)) -1))) 13)
+          ((not (fx= (cli io (sub full 0 (fx- (len full) 1))) -1)) 15)
+          ((not (roles -1 '(16 17 8 9 10 -1))) 20)
+          ((or (not (fx= (x-next 0 3 2) 1)) (not (fx= (x-next 1 3 2) -2)) (not (fx= (x-next 15 8 8) -1))) 21)
+          ((not (firsts io 0 '(10 10 10 10 10 10 10 10 20 20 20 20 20 20 20 20 14 16 3))) 22)
+          ((not (fx= (g-init io 454656 io) 0)) 30)
+          ((not (threads th (w-body 0) 0 4 t)) 31)
+          ((progn (c-usleep 20000) (not (fx= (w-seen 0) 0))) 32)
+          ((progn (w-seen-set 1)
+                  (or (not (fx= (x-done io 454656 io 16) 0)) (>= (x-done io 454656 io 19) 0)
+                      (>= (x-join io 454656 io -1) 0))) 33)
+          ((not (threads th 0 0 4 nil)) 34)
+          ((or (< (w-seen 0) 2) (not (fx= (x-join io 454656 io 16) 0))) 35)
+          (t (let ((r (started-cases io th 0
+                        '((16 . "uk_vmm: TAP thread did not start\n") (17 . "uk_vmm: ELF thread did not start\n")
+                          (8 . "uk_vmm: prepare thread did not start\n") (9 . "uk_vmm: prepare thread did not start\n")
+                          (0 . "uk_vmm: vcpu thread did not start\n") (1 . "uk_vmm: vcpu thread did not start\n")))))
+               (cond
+                 ((fx> r 0) r)
+                 ((or (>= (x-started io 454656 io 0 2 0) 0) (>= (x-started io 454656 io 9 2 0) 0)
+                      (>= (x-started io 454656 io 2 9 0) 0)) 43)
+                 ((or (not (fx= (cli io full) 0))
+                      (not (line-is (step io 2 18 0) -1 "uk_vmm: vcpu thread did not start\n"))) 44)
+                 ((not (fx= (g-init io 454656 io) 0)) 45)
+                 ((not (windows 0 0)) 40)
+                 ((or (not (fx= (x-on-signal 15) 0)) (not (fx= (x-signal 10 run 64) 0)) (not (fx= (ffi-read-u8 run 1) 0))) 41)
+                 ((or (not (fx= (x-signal 2 run 64) 0)) (not (fx= (ffi-read-u8 run 1) 1))
+                      (not (fx= (ffi-read-u8 run 0) 0)) (not (fx= (ffi-read-u8 run 2) 0))) 42)
+                 ((or (not (fx= (exit-case io th 18 -4109 0 b) 1))
+                      (not (equal (text b 0) "uk_vmm: open kernel: Permission denied\n"))) 50)
+                 ((or (not (fx= (exit-case io th 18 -281474976710733 0 b) 77)) (not (fx= (ffi-read-u8 b 0) 0))) 51)
+                 ((or (not (fx= (exit-case io th 18 -281474976710656 0 b) 0)) (not (fx= (ffi-read-u8 b 0) 0))) 52)
+                 ((or (not (fx= (exit-case io th 9 -8589934614 0 b) 1))
+                      (< (string-find (text b 0) ": Invalid argument\n" 0) 0)) 53)
+                 ((or (not (fx= (exit-case io th 17 -2 0 b) 1)) (not (fx= (ffi-read-u8 b 0) 0))) 54)
+                 (t (let ((rc (exit-case io th 0 0 4 b)))
+                      (if (and (>= rc 40) (< rc 44) (fx= (ffi-read-u8 b 0) 0)) 0 55)))))))))))

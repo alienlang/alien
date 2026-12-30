@@ -1,0 +1,101 @@
+;;; tests/os/kvm_hosts/uk_halt.aln -- The fast RX and TX recheck in vmm_sys_halt_wait, without a wall clock.
+;;; Preloading the call eventfd with 1 makes the distinction exact: a fast wake leaves it undrained because poll
+;;; never ran, while a blocking case drains it. Exit codes name the case that failed.
+
+(extern-c halt "guard_vmm_sys_halt_wait" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)
+                                          (j i64) (k i64) (l i64) (m i64) (n i64)) -> i64)
+(extern-c c-eventfd "eventfd" ((n i32) (f i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (b i64) (n u64)) -> i64)
+(extern-c c-write "write" ((fd i32) (b i64) (n u64)) -> i64)
+(extern-c c-mmap "mmap" ((a i64) (n u64) (p i32) (f i32) (fd i32) (o i64)) -> i64)
+(extern-c c-munmap "munmap" ((a i64) (n u64)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> i64)
+
+;; One 32-bit word, in halves because that's what the FFI offers.
+(def- w32 ((p int) (o i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p o (fxand v 65535)) (ffi-write-u16 p (fx+ o 2) (fxand (fxshr v 16) 65535)) 0))
+
+;; Puts one count into an eventfd, which a fast wake must leave undrained.
+(def- preload ((ctx int) (fd i64)) -> bool !ffi
+  (let ((p (ffi-ptr-add ctx 64))) (ffi-write-i64 p 0 1) (fx= (c-write fd p 8) 8)))
+;; Whether fd holds exactly want, draining it.
+(def- drain-eq ((ctx int) (fd i64) (want i64)) -> bool !ffi
+  (let ((p (ffi-ptr-add ctx 64)))
+    (ffi-write-i64 p 0 0)
+    (and (fx= (c-read fd p 8) 8) (fx= (ffi-read-i64-fx p 0) want))))
+;; Whether a nonblocking fd is empty, with EAGAIN to prove it.
+(def- empty-p ((ctx int) (fd i64)) -> bool !ffi
+  (and (fx= (c-read fd (ffi-ptr-add ctx 64) 8) -1) (fx= (ffi-read-i32 (c-errno) 0) 11)))
+
+;; Context word i: mem, dm, vs, cp and scr, in that order.
+(def- w ((ctx int) (i i64)) -> int !ffi (ffi-read-i64-fx ctx (fx* i 8)))
+;; One halt wait over mem, with the context arenas behind it.
+(def- wait ((ctx int) (vi i64) (mem int) (n i64)) -> i64 !ffi
+  (halt vi 0 mem n mem (w ctx 1) 288 (w ctx 2) 96 (w ctx 3) 4 (w ctx 4) 288 (w ctx 4)))
+;; How many times the leaf said it woke.
+(def- wakes ((ctx int)) -> i64 !ffi (ffi-read-i64-fx (w ctx 2) 32))
+;; Zeroes the guest memory and the wake record for the next case.
+(def- fresh ((ctx int)) -> i64 !ffi
+  (progn (ffi-memset (w ctx 0) 0 32768) (ffi-memset (w ctx 2) 0 96) 0))
+
+;; The fast and blocking halt cases, or the case that failed.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (let* ((ctx (ffi-alloc-buf 128)) (mem (ffi-alloc-buf 32768)) (dm (ffi-alloc-buf 288)) (vs (ffi-alloc-buf 96))
+         (ec0 (c-eventfd 0 526336)) (ec1 (c-eventfd 0 526336)) (ek1 (c-eventfd 0 526336)) (vi 1099511627776))
+    (ffi-write-i64 ctx 0 mem) (ffi-write-i64 ctx 8 dm) (ffi-write-i64 ctx 16 vs)
+    (ffi-write-i64 ctx 24 (ffi-alloc-buf 8)) (ffi-write-i64 ctx 32 (ffi-alloc-buf 288))
+    (cond
+      ((or (< ec0 0) (< ec1 0) (< ek1 0)) 1)
+      (t (fresh ctx)
+         (w32 dm 256 1) (w32 dm 12 4294967295) (w32 dm 16 ek1)
+         (w32 dm 20 ec0) (w32 dm 24 ec1)
+         (ffi-write-i64 mem 720 1) (ffi-write-u16 mem 12290 1) (ffi-write-i64 mem 80 0)
+         (cond
+           ;; A: receive ready, so the deferred transmit kick is flushed and the call fd stays undrained.
+           ((not (preload ctx ec0)) 10)
+           ((let ((rc (wait ctx vi mem 32768)))
+              (not (and (fx= rc 0) (fx= (wakes ctx) 1) (fx= (ffi-read-i64-fx mem 720) 0)
+                        (drain-eq ctx ek1 1) (drain-eq ctx ec0 1)))) 2)
+           ;; B: receive idle, a transmit waiter, and transmit ready.
+           ((progn (fresh ctx) (ffi-write-u16 mem 12290 5) (ffi-write-i64 mem 80 5) (ffi-write-i64 mem 560 1)
+                   (ffi-write-u16 mem 24578 3) (ffi-write-i64 mem 104 2) (not (preload ctx ec0))) 11)
+           ((let ((rc (wait ctx vi mem 32768)))
+              (not (and (fx= rc 0) (fx= (wakes ctx) 1) (drain-eq ctx ec0 1)))) 3)
+           ;; C: transmit differs but nobody waits on it, so this must block and then drain.
+           ((progn (fresh ctx) (ffi-write-u16 mem 12290 5) (ffi-write-i64 mem 80 5)
+                   (ffi-write-u16 mem 24578 3) (ffi-write-i64 mem 104 2)
+                   (let ((rc (wait ctx vi mem 32768))) (not (and (fx= rc 0) (fx= (wakes ctx) 0))))) 4)
+           ((not (preload ctx ec0)) 12)
+           ((let ((rc (wait ctx vi mem 32768)))
+              (not (and (fx= rc 0) (fx= (wakes ctx) 1) (empty-p ctx ec0)))) 5)
+           ;; D: the zero-copy wait is armed while both rings sit idle at different indices.
+           ((progn (fresh ctx) (ffi-write-u16 mem 12290 5) (ffi-write-i64 mem 80 5) (ffi-write-i64 mem 1544 1)
+                   (ffi-write-u16 mem 24578 7) (ffi-write-i64 mem 104 7)
+                   (let ((rc (wait ctx vi mem 32768))) (not (and (fx= rc 0) (fx= (wakes ctx) 0))))) 6)
+           ((not (preload ctx ec0)) 13)
+           ((let ((rc (wait ctx vi mem 32768)))
+              (not (and (fx= rc 0) (fx= (wakes ctx) 1) (empty-p ctx ec0)))) 7)
+           ;; F: upper bits of the last indices are masked away, and 0xffff to 0 still counts as progress.
+           ((progn (fresh ctx) (ffi-write-u16 mem 12290 0) (ffi-write-i64 mem 80 65536) (ffi-write-i64 mem 560 1)
+                   (ffi-write-u16 mem 24578 5) (ffi-write-i64 mem 104 131077)
+                   (let ((rc (wait ctx vi mem 32768))) (not (and (fx= rc 0) (fx= (wakes ctx) 0))))) 8)
+           ((progn (ffi-write-i64 mem 80 65535) (ffi-write-u16 mem 12290 0) (not (preload ctx ec0))) 14)
+           ((let ((rc (wait ctx vi mem 32768)))
+              (not (and (fx= rc 0) (fx= (wakes ctx) 1) (drain-eq ctx ec0 1)))) 9)
+           ;; E: queues 2 to 5 with a hole at 3, while the unconfigured queues make noise.
+           (t (let* ((msz 41943040) (mm (c-mmap 0 msz 3 34 -1 0)) (vim 5506148073472))
+                (if (fx= mm -1) 15
+                  (progn (ffi-memset dm 0 288) (ffi-memset vs 0 96)
+                         (w32 dm 264 1) (w32 dm 84 ec0) (w32 dm 88 ec1)
+                         (w32 dm 272 1) (w32 dm 148 ec0) (w32 dm 152 ec1)
+                         (ffi-write-u16 mm 12290 9) (ffi-write-u16 (ffi-ptr-add mm 25165824) 12290 9)
+                         (cond
+                           ((let ((rc (wait ctx vim mm msz)))
+                              (not (and (fx= rc 0) (fx= (wakes ctx) 0)))) (progn (c-munmap mm msz) 16))
+                           ((progn (ffi-write-u16 (ffi-ptr-add mm 33554432) 12290 1) (not (preload ctx ec0)))
+                            (progn (c-munmap mm msz) 17))
+                           (t (let* ((rc (wait ctx vim mm msz))
+                                     (ok (and (fx= rc 0) (fx= (wakes ctx) 1) (drain-eq ctx ec0 1))))
+                                (c-munmap mm msz) (c-close ec0) (c-close ec1) (c-close ek1)
+                                (if ok 0 18)))))))))))))

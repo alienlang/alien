@@ -1,9 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/run_os_density_test.aln -- End-to-end hardening and functional test suite for AlienOS K4 density KVM.
-;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_density_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_density_test.aln [--require-kvm] [--no-skip] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches cc-or-skip check-policy-unit fault-errs field find-phdr host-cpu-flag-p ifield kvm-available-p line-with missing-protos parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
-(import ml.cabi_harness :as ch)
+(import os_kvm_test_helpers :only (apply-elf-patches cc-or-skip compiler-preflight check-policy-unit fault-errs field host-als host-aln host-guard-faults host-link skip-tool find-phdr host-cpu-flag-p ifield kvm-available-p line-with missing-protos parse-cli-args patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
 (import ml.cabi_callee_guard :as cg)
 (import sh :as sh)
 (import str :as s)
@@ -150,7 +149,7 @@
             (cat out (s/trim (at r 2))))))
 
 ;; Test the production policy leaves in the VMM object that kvm_build.aln linked.
-(def- check-policy ((work str)) -> sym (!fs-ro !exec !io !try)
+(def- check-policy ((work str)) -> sym (!fs-ro !fs !exec !io !try)
   (check-policy-unit work "4" "kvm_host.o" "kvm_host.h"
     '("k4h_io_policy(int64_t port, int64_t dir, int64_t size, int64_t count)"
       "k4h_io_payload_ok(int64_t map_size, int64_t off, int64_t size, int64_t count)"
@@ -290,7 +289,7 @@
 (def- check-guest-asm ((work str)) -> sym (!fs-ro !exec !io)
   (let ((name "K4 guest machine code (section headers, relocations, symbols and instructions of kvm_guest_asm.o)")
         (obj (cat work "/kvm_guest_asm.o")))
-    (if (not (and (sh/which "readelf") (sh/which "objdump"))) (skip name "readelf or objdump not found")
+    (if (not (and (sh/which "readelf") (sh/which "objdump"))) (skip-tool name "readelf or objdump not found")
       (let* ((re (sh/exec-timeout 30 nil (list "readelf" "-SrsW" obj) nil))
              (od (sh/exec-timeout 30 nil (list "objdump" "-dr" "--no-show-raw-insn" obj) nil))
              (got (append (elf-rows (s/split-lines (at re 1))) (decoded (s/split-lines (at od 1)))))
@@ -607,22 +606,6 @@
        "#define KVM_PRE_FAULT_MEMORY _IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)\n#endif\n"
        "#ifndef MADV_POPULATE_WRITE\n#define MADV_POPULATE_WRITE 23\n#endif\n"))
 
-;; Compile C test c with object obj of work into work/exe, run it with args, and require exactly the output want.
-;; Builds with ml.cabi_harness/cc-command (honoring CC); a missing compiler skips only this C-dependent check.
-(def- run-c-test ((work str) (name str) (exe str) (obj str) (c str) (args (list str)) (want str)) -> sym (!fs-ro !exec !io !try)
-  (let* ((bin (cat work "/" exe)) (cres (cc-or-skip)))
-    (cond
-      ((eq (at cres 0) 'skip) (skip name (at cres 1)))
-      ((eq (at cres 0) 'err) (report nil name (cat "invalid CC: " (at cres 1))))
-      (t
-       (let* ((cc (at cres 1))
-              (b (sh/exec-timeout 60 nil
-                   (append cc (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "@" work "/kvm_abi.opts") (cat "-I" work)
-                                    "-x" "c" "-" "-x" "none" (cat work "/" obj) "-o" bin)) c)))
-         (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
-           (let ((r (sh/exec-timeout 60 nil (cons bin args) nil)))
-             (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) name (s/trim (cat (at r 1) (at r 2)))))))))))
-
 ;; Leaf exports each pure-Alien driver calls through its callee-saved guard (M4).
 ;; The driver references guard_<leaf>; run-driver-quiet builds guard_<leaf> via ml.cabi_callee_guard
 ;; (rbx, rbp, r12..r15 + rsp sentinels, ud2/brk trap) and links it with the driver and the leaf object.
@@ -648,7 +631,7 @@
                                     "-x" "c" "-" "-x" "none" (cat work "/" obj) "-o" bin)) c)))
          (if (not (fx= (at b 0) 0)) (vec 'fail (cat "build failed: " (at b 2)))
            (let ((r (sh/exec-timeout 60 nil (cons bin args) nil)))
-             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (vec 'pass (s/trim (at r 1)))
+             (if (and (fx= (at r 0) 0) (equal (at r 1) (cat want "\n")) (equal (at r 2) "")) (vec 'pass want)
                (vec 'fail (s/trim (cat (at r 1) (at r 2))))))))))))
 
 ;; Quiet driver build+run via callee guards returning #(status detail) without printing (L1).
@@ -669,7 +652,7 @@
                            (append cc (list pobj gobj (cat work "/" obj) "-lpthread" "-lm" "-o" bin)) nil)))
                  (if (not (fx= (at b 0) 0)) (vec 'fail (cat "link failed: " (at b 2)))
                    (let ((r (sh/exec-timeout 240 nil (list bin) nil)))
-                     (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) (vec 'pass (s/trim (at r 1)))
+                     (if (and (fx= (at r 0) 0) (equal (at r 1) (cat want "\n")) (equal (at r 2) "")) (vec 'pass want)
                        (vec 'fail (s/trim (cat (at r 1) (at r 2))))))))))))))))
 
 ;; Minimal C asserts for the guest: only offsetof/sizeof pins of the generated header (C semantics are the point).
@@ -728,88 +711,35 @@
       ((or (eq ds 'skip) (eq as 'skip)) (skip name "cc/gcc/clang not found"))
       (t (report t name "pure-Alien model + C header asserts PASS")))))
 
-;; C test that runs the exported entry points in child processes under a seccomp filter. Every ioctl traps into a scripted
-;; KVM (no /dev/kvm needed) whose KVM_RUN returns a prepared exit record, one system call can be denied with EPERM, and
-;; exit_group traps to report the exit code, the timed_out flag and the number of descriptors still open.
-(def- host-exit-c () -> str
-  (cat "#include <linux/filter.h>\n#include <linux/seccomp.h>\n#include <sys/prctl.h>\n#include <sys/time.h>\n"
-       "#include <sys/wait.h>\n#include <ucontext.h>\n#include <unistd.h>\n"
-       ;; KA/KB (not A/B) so a quoted CC with -DA on the command line does not clash.
-       "#define KA(x) (int64_t)(uintptr_t)(x)\n#define KB(x) x, (int64_t)sizeof(x)\n"
-       "static _Alignas(K4_PAGE) uint8_t io[49 * K4_PAGE], ram[K4_RAM], run[16 * K4_PAGE], elf[K4_RAM + 0x100000];\n"
-       "static struct kvm_run next = {.exit_reason = KVM_EXIT_IO};\n"
-       "static int base, status, map_size;\n"
-       "static int fds(void) { int n = 0; for (int i = 0; i < 1024; ++i) n += fcntl(i, F_GETFD) >= 0; return n; }\n"
-       "static void on_alarm(int sig) { (void)sig; }\n"
-       "static void on_trap(int sig, siginfo_t *si, void *ctx) {\n  (void)sig;\n"
-       "  greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs; struct kvm_cpuid2 *cpuid = (void *)g[REG_RDX]; long r = 0;\n"
-       "  if (si->si_syscall == SYS_exit_group) {\n"
-       "    dprintf(2, \"exit=%d timed_out=%d fds=%d\\n\", (int)g[REG_RDI], io[k4host_OFF_timed_out], fds() - base);\n"
-       "    syscall(SYS_exit, 0); }\n"
-       "  switch ((uint64_t)g[REG_RSI]) {\n"
-       "  case KVM_GET_API_VERSION: r = KVM_API_VERSION; break;\n"
-       "  case KVM_CREATE_VM: case KVM_CREATE_VCPU: r = memfd_create(\"k4\", 0); if (ftruncate((int)r, 8192)) abort(); break;\n"
-       "  case KVM_GET_VCPU_MMAP_SIZE: r = map_size; break;\n"
-       "  case KVM_GET_SUPPORTED_CPUID: cpuid->nent = 1;\n"
-       "    cpuid->entries[0] = (struct kvm_cpuid_entry2){.function = 7, .ebx = 1u << 7 | 1u << 20}; break;\n"
-       "  case KVM_RUN: memcpy(run, &next, sizeof next); run[4096] = (uint8_t)status; break; }\n"
-       "  g[REG_RAX] = r; }\n"
-       "static void child(const char *kernel, unsigned deny) {\n"
-       "  struct sock_filter f[] = {BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),\n"
-       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),\n"
-       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 1, 0), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_exit_group, 0, 1),\n"
-       "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};\n"
-       "  const struct sock_fprog prog = {sizeof f / sizeof *f, f};\n"
-       "  const struct sigaction trap = {.sa_sigaction = on_trap, .sa_flags = SA_SIGINFO}, alarm = {.sa_handler = on_alarm};\n"
-       "  const struct itimerval tick = {{0, 10000}, {0, 10000}};\n"
-       "  const char *const args[] = {\"t\", \"--kvm-dev\", \"/dev/null\", \"--kernel\", kernel, \"witness\"};\n"
-       "  sigaction(SIGSYS, &trap, NULL); sigaction(SIGALRM, &alarm, NULL); base = fds();\n"
-       "  k4h_init(KB(io), KA(io), KA(ram), KA(run), KA(elf));\n"
-       "  for (int i = 0; kernel && i < 6; ++i) k4h_arg(KB(io), i, (const uint8_t *)args[i], (int64_t)strlen(args[i]), KA(args[i]));\n"
-       "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) _exit(9);\n"
-       "  if (kernel) k4h_main(KB(io), KB(ram), KB(run), KB(elf), NULL, 0, NULL, 0, 0);\n"
-       "  io[k4host_OFF_timeout] = 1; setitimer(ITIMER_REAL, &tick, NULL); k4h_watchdog(KB(io), KB(run)); }\n"
-       "static int check(const char *kernel, unsigned deny, const char *want) {\n"
-       "  static int id; int p[2], st = 0; char got[1024]; size_t n = 0; ssize_t r;\n"
-       "  if (pipe(p)) return 1;\n  const pid_t pid = fork();\n"
-       "  if (pid == 0) { dup2(p[1], 2); close(p[0]); close(p[1]); child(kernel, deny); _exit(8); }\n"
-       "  close(p[1]); while ((r = read(p[0], got + n, sizeof got - 1 - n)) > 0) n += (size_t)r;\n"
-       "  got[n] = 0; close(p[0]); waitpid(pid, &st, 0); ++id;\n"
-       "  if (st == 0 && strcmp(got, want) == 0) return 0;\n"
-       "  printf(\"case %d: status %#x, got: %s\", id, st, got); return 1; }\n"
-       "#define ELF_FAIL \"kvm_host: cannot load ELF64 guest kernel: \"\n"
-       "#define EXIT(code, late) \"\\nexit=\" #code \" timed_out=\" #late \" fds=0\\n\"\n"
-       "#define IO_FAIL(why, z, n) \"kvm_host: \" why \" (KVM exit=2, guest error=0, detail=0, rip=0x10000, port=0xe9, \" \\\n"
-       "  \"direction=1, size=\" #z \", count=\" #n \")\" EXIT(1, 0)\n"
-       "static int check_io(const char *kernel, uint8_t size, uint32_t count, uint64_t off, const char *want) {\n"
-       "  next.io.direction = KVM_EXIT_IO_OUT; next.io.port = K4_PORT; next.io.size = size; next.io.count = count;\n"
-       "  next.io.data_offset = off; return check(kernel, ~0u, want); }\n"
-       "int main(int argc, char **argv) {\n  if (argc != 2) return 2;\n  const char *const k = argv[1]; struct timespec a, b;\n"
-       ;; Watchdog: a clock error is a host failure (exit 1, no timeout); EINTR every 10 ms neither ends nor fails the sleep.
-       "  int bad = check(NULL, SYS_clock_gettime,\n"
-       "    \"kvm_host: watchdog clock error: clock_gettime: Operation not permitted\" EXIT(1, 0));\n"
-       "  bad |= check(NULL, SYS_clock_nanosleep,\n"
-       "    \"kvm_host: watchdog clock error: clock_nanosleep: Operation not permitted\" EXIT(1, 0));\n"
-       "  clock_gettime(CLOCK_MONOTONIC, &a); bad |= check(NULL, ~0u, \"kvm_host: guest run timed out\" EXIT(124, 1));\n"
-       "  clock_gettime(CLOCK_MONOTONIC, &b);\n"
-       "  if ((b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec < 2000000000) { puts(\"early timeout\"); bad = 1; }\n"
-       ;; Descriptors: every failure after open closes the kernel file, and a failed mmap-size query the vCPU.
-       "  bad |= check(\"/dev/null\", ~0u, ELF_FAIL \"kernel image is not a regular file of a plausible size\" EXIT(1, 0));\n"
-       "  bad |= check(\"/proc/self/cmdline\", ~0u, ELF_FAIL \"kernel image is not a regular file of a plausible size\" EXIT(1, 0));\n"
-       "  bad |= check(k, SYS_read, ELF_FAIL \"read error on kernel ELF image\" EXIT(1, 0));\n"
-       "  map_size = -EIO; bad |= check(k, ~0u, \"kvm_host: KVM_GET_VCPU_MMAP_SIZE: Input/output error\" EXIT(1, 0));\n"
-       ;; Port exits as KVM_RUN returns them: only one single-byte item reaches the status check (3 is the guest's failure).
-       "  map_size = 8192; status = K4_FAIL;\n"
-       "  bad |= check_io(k, 1, 1, 4096, IO_FAIL(\"guest reported failure\", 1, 1));\n"
-       "  bad |= check_io(k, 1, 2, 4096, IO_FAIL(\"disallowed I/O access width or count\", 1, 2));\n"
-       "  bad |= check_io(k, 2, 1, 4096, IO_FAIL(\"disallowed I/O access width or count\", 2, 1));\n"
-       "  bad |= check_io(k, 1, 1, 8192, IO_FAIL(\"kvm_run I/O payload out of bounds\", 1, 1));\n"
-       "  if (!bad) puts(\"K4-HOST-EXIT PASS\");\n  return bad;\n}\n"))
-
 ;; Check the watchdog's clock errors, descriptor cleanup and the dispatch of port exits, io_count > 1 included.
-(def- check-host-exits ((work str)) -> sym (!fs-ro !exec !io !try)
-  (run-c-test work "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1)" "host-exit"
-              "kvm_host.o" (cat (host-c-prelude) (host-exit-c)) (list (cat work "/kvm_guest.elf")) "K4-HOST-EXIT PASS"))
+;; tests/os/kvm_hosts/k4_host_exit.aln runs the entry points in children under the seccomp scripted KVM of
+;; k4_trap.als. The literals those files write by (arena sizes, record offsets, the port and the failure status)
+;; are pinned against the generated header and kvm_abi.opts first. The guard faults cover k4h_init and k4h_arg:
+;; k4h_main and k4h_watchdog ride their guards too, but neither one returns, because the exit trap ends the
+;; child, so there's no register contract left to observe after those calls.
+(def- check-host-exits ((work str)) -> sym (!fs-ro !fs !exec !io !try)
+  (let* ((name "K4 host exits under a scripted KVM (watchdog clock errors, descriptor cleanup, io_count > 1, guard traps)")
+         (cres (cc-or-skip)) (hdr (read-file (cat work "/kvm_host.h"))) (opts (read-file (cat work "/kvm_abi.opts")))
+         (pinned (and (s/contains hdr "#define k4host_OFF_timeout 48\n") (s/contains hdr "#define k4host_OFF_timed_out 200\n")
+                      (s/contains opts "-DK4_PAGE=4096\n") (s/contains opts "-DK4_RAM=33554432\n")
+                      (s/contains opts "-DK4_PORT=0xe9\n") (s/contains opts "-DK4_FAIL=3\n")))
+         (guards (list "k4h_init" "k4h_arg" "k4h_main" "k4h_watchdog"))
+         (libs (list "-lpthread" "-lm" "-ldl")) (kernel (cat work "/kvm_guest.elf")))
+    (cond
+      ((eq (at cres 0) 'skip) (skip name (at cres 1)))
+      ((eq (at cres 0) 'err) (report nil name (cat "invalid CC: " (at cres 1))))
+      ((not pinned) (report nil name "the generated header or kvm_abi.opts moved a literal the driver writes by"))
+      (t (let* ((objs (list (host-aln work "k4_host_exit") (host-als work "k4_trap") (host-als work "kit")
+                            (cat work "/kvm_host.o")))
+                (why (host-link (at cres 1) work "host-exit" objs guards libs)))
+           (if (fx> (len why) 0) (report nil name why)
+             (let* ((r (sh/exec-timeout 60 nil (list (cat work "/host-exit") kernel) nil))
+                    (faults (if (fx= (at r 0) 0)
+                              (host-guard-faults (at cres 1) work "k4-exit" objs (list "k4h_init" "k4h_arg") (list "k4h_main" "k4h_watchdog") libs
+                                                 (list "/bin/sh" "-c" "k=\"$1\"; exec \"$2\" \"$k\"" "sh" kernel))
+                              "the driver did not pass, so its guards went unchecked")))
+               (report (and (fx= (at r 0) 0) (equal (at r 1) "K4-HOST-EXIT PASS\n") (equal (at r 2) "") (equal faults ""))
+                       name (cat (s/trim (cat (at r 1) (at r 2))) " " faults)))))))))
 
 ;; Faults of the hosted entry, with the message that must end the process with exit code 1. Each one occurs before the
 ;; device is opened, and without a fault the same command line exits with 77.
@@ -825,7 +755,7 @@
 ;; A watchdog thread that cannot attach to the Alien runtime must stop the VMM, not leave it without a timeout, and a
 ;; failed mapping or symbol lookup must name what failed. A missing C compiler skips only this C-dependent check; an
 ;; invalid explicit CC is a failure (fault-errs returns "build failed: invalid CC: ...").
-(def- check-entry-faults ((work str)) -> sym (!fs-ro !exec !io !try)
+(def- check-entry-faults ((work str)) -> sym (!fs-ro !fs !exec !io !try)
   (let ((why (fault-errs work (list (cat work "/kvm-density") "--timeout" "1" "--kvm-dev" "/nonexistent/w17-no-kvm" "witness")
                          (entry-faults))) (n (str (length (entry-faults)))))
     (if (equal why "SKIP:cc-missing")
@@ -835,7 +765,7 @@
 
 ;; Emit, compile, and run the Typed Alien-S C ABI negative security test against the emitted K4 leaves.
 ;; The rebind C consumer is a minimal external C-ABI fixture (emitted kvm_rebind_test.c, not a test driver);
-;; it links with ml.cabi_harness/cc-command so CC paths are honored.
+;; it links with the resolved CC, so CC paths and flags are honored.
 (def- check-leaves-c-abi ((work str)) -> sym (!fs-ro !exec !io !try)
   (let ((cres (cc-or-skip)))
     (cond
@@ -844,13 +774,13 @@
       ((eq (at cres 0) 'err)
        (report nil "K4 Typed Alien-S leaf C ABI negative security checks" (cat "invalid CC: " (at cres 1))))
       (t
-       (let* ((gcc (at cres 1))
+       (let* ((cc (at cres 1))
               (em (sh/exec-in-dir work nil
                     (list (cat work "/kvm_emit") "--call" "xa-k4-emit-rebind-test" "--args" "()") nil)))
          (if (not (and (fx= (at em 0) 0) (equal (s/trim (at em 1)) "\"ok\"")))
            (report nil "K4 Typed Alien-S leaf C ABI negative security checks" (cat "emit failed: " (at em 2)))
            (let* ((b (sh/exec-in-dir work nil
-                       (append gcc (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
+                       (append cc (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
                              "kvm_rebind_test.c" "kvm_leaves.S" "-o" "rebind-test")) nil)))
              (if (not (fx= (at b 0) 0))
                (report nil "K4 Typed Alien-S leaf C ABI negative security checks" (cat "build failed: " (at b 2)))
@@ -1170,7 +1100,7 @@
                            (check-policy work)
                            (check-guest-asm work))
                      (if nm (list (check-host-boundary work) (check-guest-modules work) (check-guest-image work))
-                       (list (skip "K4 Typed Alien-S host and guest objects, and guest image" "nm not found")))
+                       (list (skip-tool "K4 Typed Alien-S host and guest objects, and guest image" "nm not found")))
                      (list (check-guest-unit work)
                            (check-host-unit work)
                            (check-host-exits work)
@@ -1181,7 +1111,7 @@
                      (check-no-kvm-77 work)))
              (kvm (if (kvm-available-p)
                     (append (list (check-live-io-policy work)
-                                  (if nm (check-live-bad-guests work) (skip "live KVM bad guests" "nm not found")))
+                                  (if nm (check-live-bad-guests work) (skip-tool "live KVM bad guests" "nm not found")))
                             (check-live-witnesses work)
                             (check-live-k4-parity work))
                     (list (if require-kvm
@@ -1196,10 +1126,17 @@
          (ok-cli (at parsed 0))
          (req-kvm (at parsed 1))
          (custom (at parsed 2))
-         (work (if ok-cli (if custom custom (sh/mktemp-dir "alien-os-k4-density-test")) nil)))
+         (ccres (if ok-cli (compiler-preflight) (vec 'ok nil)))
+         (work (if (and ok-cli (eq (at ccres 0) 'ok))
+                 (if custom custom (sh/mktemp-dir "alien-os-k4-density-test")) nil)))
     (cond
+      ((eq (at ccres 0) 'skip)
+       (if req-kvm
+         (progn (print-err (cat "FAIL: --require-kvm: " (at ccres 1))) 1)
+         (progn (print (cat "[SKIP] run_os_density_test: " (at ccres 1))) 0)))
+      ((eq (at ccres 0) 'err) (print-err (cat "FAIL: " (at ccres 1))) 1)
       ((or (not ok-cli) (null work))
-       (print-err "usage: run_os_density_test.aln [--require-kvm] [WORKDIR]") 2)
+       (print-err "usage: run_os_density_test.aln [--require-kvm] [--no-skip] [WORKDIR]") 2)
       ((not (and (sh/exec-p "./build/alien-compiler") (sh/exec-p "./build/alien-ir-verify")
                  (sh/exec-p "./build/alien-run")))
        (print-err "FAIL: missing required build/alien-{compiler,ir-verify,run} binaries") 1)

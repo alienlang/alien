@@ -1,0 +1,26 @@
+;;; tests/os/kvm_hosts/k3_errno.aln -- The K3 errno texts against glibc strerror, for errnos 0 to 199.
+;;; The leaf writes the text at 4096 in the arena and leaves its length in the record's pos word, or answers -1
+;;; for an errno glibc itself doesn't know. The arena size and that offset are literals; the suite pins both
+;;; against the generated headers before running this.
+
+(extern-c k-put-errno "guard_k3_put_errno" ((io i64) (n i64) (e i64)) -> i64)
+(extern-c c-strerror "strerror" ((e i64)) -> i64)
+(extern-c c-strlen "strlen" ((s i64)) -> u64)
+(extern-c c-memcmp "memcmp" ((a i64) (b i64) (n u64)) -> i32)
+(extern-c c-strncmp "strncmp" ((a i64) (b c-str) (n u64)) -> i32)
+
+;; Errnos e..199, each from a zeroed pos word.
+(def- cases ((io int) (e i64)) -> bool !ffi
+  (if (fx= e 200) t
+    (let* ((want (c-strerror e)) (n (c-strlen want)))
+      (ffi-write-i64 io 1088 0)
+      (let ((rc (k-put-errno io 405504 e)))
+        (and (if (fx= (c-strncmp want "Unknown error" 13) 0)
+               (and (fx= rc -1) (fx= (ffi-read-i64-fx io 1088) 0))
+               (and (fx= rc 0) (= (ffi-read-i64-fx io 1088) n) (fx= (c-memcmp (ffi-ptr-add io 4096) want n) 0)))
+             (cases io (fx+ e 1)))))))
+
+;; Every errno from 0 to 199 in one arena, or a failing exit.
+(def xa-cli-main () -> i64 (!ffi !io)
+  (let ((io (ffi-alloc-buf 405504)))
+    (if (and (not (= io 0)) (cases io 0)) (progn (print "K3-HOST-UNIT PASS") 0) 1)))

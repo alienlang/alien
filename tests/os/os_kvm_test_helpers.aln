@@ -4,10 +4,13 @@
   (export report skip skip-host tally line-with field ifield u16-le u32-le u64-le
           patch-bytes patch-all find-phdr kvm-available-p host-cpu-flag-p stale-files-p
           parse-cli-args apply-elf-patches check-policy-unit missing-protos word-asserts
-          compile-probe fault-errs cc-or-skip)
+          compile-probe fault-errs cc-or-skip compiler-preflight strict-p skip-tool host-als host-aln host-link host-guard-faults
+          host-link-wide host-guard-faults-wide)
   (import sh :as sh)
   (import str :as s)
   (import ml.cabi_harness :as ch)
+  (import ml.cabi_callee_guard :as cg)
+  (import kvm_hosts.wide_guard :as wg)
 
   ;; Print one test verdict line and return pass or fail.
   (def report ((ok bool) (name str) (detail str)) -> sym !io
@@ -91,16 +94,52 @@
           (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
           (find-phdr buf phoff (fx+ i 1) n tag want)))))
 
+  ;; True when an environment switch is set to a non-empty value other than "0".
+  (def- env-on-p ((name str)) -> bool !exec
+    (let ((v (sh/getenv name))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
+
+  ;; True when a missing required tool must fail rather than skip: explicit --no-skip, ALIEN_NO_SKIP, or
+  ;; ALIEN_STRICT_TESTS. Plain CI=true/CI=1 does not make missing tools strict: those checks still print
+  ;; [SKIP], and a suite that cannot build at all exits 0. An unavailable /dev/kvm or a missing CPU feature
+  ;; stays an honest skip either way, because strict mode cannot supply the hardware.
+  (def strict-p () -> bool (!io !exec)
+    (or (not (null (member "--no-skip" (sys-argv)))) (env-on-p "ALIEN_NO_SKIP") (env-on-p "ALIEN_STRICT_TESTS")))
+
+  ;; Skip a check whose required tool is missing, or fail it in strict mode.
+  (def skip-tool ((name str) (why str)) -> sym (!io !exec)
+    (if (strict-p) (report nil name (cat why " (strict mode)")) (skip name why)))
+
   ;; Resolve the host C command via ml.cabi_harness/cc-command, honoring CC="gcc -pipe",
-  ;; CC="gcc '-DA=b c'" and CC=cc on gcc-only boxes. Returns #(status payload): 'ok with
-  ;; the argv list, 'skip with a reason when no compiler is installed, or 'err with the
-  ;; reason when an explicit CC is invalid (fail closed, never silently skip).
-  (def cc-or-skip () -> (vec any) (!fs-ro !exec !try)
-    (let ((r (xa-try (lambda () -> (vec any) (let ((cc (ch/cc-command))) (if (null cc) (vec 'skip "cc/gcc/clang not found") (vec 'ok cc)))))))
-      (if (eq (at r 0) 'ok)
-        (at r 1)
-        (vec 'err (str (at r 1))))))
-  (def compile-probe ((name str) (obj str)) -> bool (!fs-ro !exec !io)
+  ;; CC="gcc '-DA=b c'" and CC=cc on gcc-only boxes. Every user or wrapper flag stays in place, and
+  ;; -Wno-unused-command-line-argument rides after all of them: a CC carrying -fuse-ld=lld, -mllvm, -Xlinker
+  ;; or -Werror then works for a compile, an assembly and a link alike, under GCC and Clang alike, instead
+  ;; of failing whichever step does not use a linker or optimizer flag. Putting the flag in the command
+  ;; itself is what covers the shared callee-guard builder too, so that module needs no copy of this rule.
+  ;; Returns #(status payload): 'ok with the argv list, 'skip with a reason when no compiler is installed,
+  ;; or 'err with the reason when an explicit CC is invalid or strict mode finds none.
+  (def cc-or-skip () -> (vec any) (!fs-ro !exec !io !try)
+    (let ((r (xa-try (lambda () -> (vec any) (let ((cc (ch/cc-command))) (if (null cc) (vec 'skip "cc/gcc/clang not found") (vec 'ok (append cc (list "-Wno-unused-command-line-argument")))))))))
+      (cond
+        ((not (eq (at r 0) 'ok)) (vec 'err (str (at r 1))))
+        ((and (eq (at (at r 1) 0) 'skip) (strict-p)) (vec 'err "cc/gcc/clang not found (strict mode)"))
+        (t (at r 1)))))
+
+  ;; Whether a suite whose VMM build script needs gcc itself can run at all: 'ok, 'skip with a reason in
+  ;; plain mode, or 'err when CC is invalid or strict mode finds a compiler missing. CC still chooses the
+  ;; host tests' compiler, so CC=clang runs those under Clang on a box that also has the gcc the build needs.
+  ;; Deciding this before the build is what makes a plain CI run without compilers print [SKIP] and exit 0,
+  ;; instead of reporting the build script's own refusal as a test failure.
+  (def compiler-preflight () -> (vec any) (!fs-ro !exec !io !try)
+    (let ((cres (cc-or-skip)))
+      (cond
+        ((not (eq (at cres 0) 'ok)) cres)
+        ((sh/which "gcc") cres)
+        ((strict-p) (vec 'err "gcc not found (strict mode; the VMM build needs gcc)"))
+        (t (vec 'skip "gcc not found (the VMM build needs gcc)")))))
+
+  ;; Compile tests/os/<name>.aln into obj, after removing any object a reused work directory still holds.
+  (def compile-probe ((name str) (obj str)) -> bool (!fs-ro !fs !exec !io)
+    (if (sys-lstat obj) (sys-unlink obj))
     (let ((r (sh/exec-timeout 90 nil (list "./build/alien" "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib"
                                          "--file" (cat "tests/os/" name ".aln") "--out-obj" obj) nil)))
       (or (fx= (at r 0) 0) (progn (print-err (cat (at r 1) (at r 2))) nil))))
@@ -117,11 +156,15 @@
       (missing-protos text (cdr protos)
         (if (s/contains text (cat "\nint64_t " (car protos) ";\n")) acc (cat acc " " (car protos))))))
 
+  ;; Leaf names of prototypes, each the text before its parenthesis.
+  (def- proto-names ((ps (list str))) -> (list str)
+    (if (null ps) nil (cons (sub (car ps) 0 (string-find (car ps) "(" 0)) (proto-names (cdr ps)))))
+
   ;; Build kvm_policy_k<n>.aln, link it with the VMM's own object obj, and require its exact success line. The generated
-  ;; header must declare every leaf that the probe calls as in protos. Links with ml.cabi_harness/cc-command so that
-  ;; CC="gcc -pipe", CC="gcc '-DA=b c'" and CC=cc on gcc-only boxes work; an invalid explicit CC fails closed and a
-  ;; missing compiler skips only this C-dependent check.
-  (def check-policy-unit ((work str) (n str) (obj str) (header str) (protos (list str))) -> sym (!fs-ro !exec !io !try)
+  ;; header must declare every leaf that the probe calls as in protos. It links with the resolved CC, so an invalid
+  ;; explicit CC fails closed and a missing compiler skips only this check outside strict mode. Every leaf call
+  ;; goes through its callee-saved guard.
+  (def check-policy-unit ((work str) (n str) (obj str) (header str) (protos (list str))) -> sym (!fs-ro !fs !exec !io !try)
     (let* ((name (cat "K" n " host policy, linked with the VMM's own leaves"))
            (cres (cc-or-skip))
            (probe (cat work "/policy.o"))
@@ -133,26 +176,99 @@
         ((not (equal bad "")) (report nil name (cat header " does not declare:" bad)))
         ((not (compile-probe (cat "kvm_policy_k" n) probe)) (report nil name "probe compilation failed"))
         (t
-         (let* ((cc (at cres 1))
-                (b (sh/exec-timeout 60 nil (append cc (list probe (cat work "/" obj) "-lm" "-ldl" "-lpthread" "-o" bin)) nil)))
-           (if (not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2)))
+         (let ((why (host-link (at cres 1) work "policy-test" (list probe (cat work "/" obj)) (proto-names protos)
+                               (list "-lm" "-ldl" "-lpthread"))))
+           (if (fx> (len why) 0) (report nil name why)
              (let ((r (sh/exec-timeout 20 nil (list bin) nil)))
-               (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "K" n "-POLICY-UNIT PASS ports=65536")))
+               (report (and (fx= (at r 0) 0) (equal (at r 1) (cat "K" n "-POLICY-UNIT PASS ports=65536\n")) (equal (at r 2) ""))
                        name (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))))))
 
-  ;; Preloaded library that makes one libc call fail. F_THREAD=1: pthread_setspecific in every thread but the main one, so
-  ;; that a started thread cannot attach to the Alien runtime. F_MMAP=n: mapping n bytes. F_SYM=name: finding that symbol.
-  (def- fault-lib-c () -> str
-    (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <errno.h>\n#include <pthread.h>\n#include <stdlib.h>\n"
-         "#include <string.h>\n#include <sys/mman.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
-         "#define NEXT(f) ((__typeof__(&f))dlvsym(RTLD_NEXT, #f, \"GLIBC_2.2.5\"))\n"
-         "void *dlsym(void *restrict h, const char *restrict name) {\n  const char *f = getenv(\"F_SYM\");\n"
-         "  return f && strcmp(f, name) == 0 ? NULL : NEXT(dlsym)(h, name); }\n"
-         "int pthread_setspecific(pthread_key_t key, const void *v) {\n"
-         "  return getenv(\"F_THREAD\") && getpid() != (pid_t)syscall(SYS_gettid) ? ENOMEM : NEXT(pthread_setspecific)(key, v); }\n"
-         "void *mmap(void *a, size_t n, int prot, int flags, int fd, off_t off) {\n  const char *f = getenv(\"F_MMAP\");\n"
-         "  if (f && strtoul(f, NULL, 10) == n) { errno = ENOMEM; return MAP_FAILED; }\n"
-         "  return NEXT(mmap)(a, n, prot, flags, fd, off); }\n"))
+  ;; Compile tests/os/kvm_hosts/<name>.als into work, with its machine code verified, always rebuilding so an
+  ;; edited .als file never reuses a stale object from a reused WORKDIR. Returns the object, or a detail
+  ;; starting "FAIL:".
+  (def host-als ((work str) (name str)) -> str (!fs-ro !fs !exec)
+    (let* ((obj (cat work "/kvm-host-" name ".o")) (_u (if (sys-lstat obj) (sys-unlink obj)))
+           (r (sh/exec-timeout 90 nil
+                (list "./build/alien" "--alien-s" "-O2" "--verify-ir" "--target" "x86-64-linux" "--trap-mode" "inline"
+                      "--allow-static-mut" "--allow-extern-c" "--allow-syscall"
+                      "--file" (cat "tests/os/kvm_hosts/" name ".als") "--out-obj" obj) nil)))
+      (if (fx= (at r 0) 0) obj (cat "FAIL:" name ".als: " (at r 1) (at r 2)))))
+
+  ;; Compile tests/os/kvm_hosts/<name>.aln into work the same way. A driver that needs a configuration takes
+  ;; it as an argument at run time, so this needs no compile-time flags of its own.
+  (def host-aln ((work str) (name str)) -> str (!fs-ro !fs !exec)
+    (let* ((obj (cat work "/kvm-host-" name ".o")) (_u (if (sys-lstat obj) (sys-unlink obj)))
+           (r (sh/exec-timeout 180 nil
+                (list "./build/alien" "-O2" "--verify-ir" "--strict-types" "--target" "x86-64-linux" "--lib-dir" "lib"
+                      "--file" (cat "tests/os/kvm_hosts/" name ".aln") "--out-obj" obj) nil)))
+      (if (fx= (at r 0) 0) obj (cat "FAIL:" name ".aln: " (at r 1) (at r 2)))))
+
+  ;; Remove a link output and its guard object, so a failed build in a reused work directory can't leave an
+  ;; earlier run's binary behind for a later check to pick up.
+  (def- clear-link ((work str) (exe str)) -> nil (!fs-ro !fs)
+    (let ((out (cat work "/" exe)) (gobj (cat work "/" exe "-guards.o")))
+      (if (sys-lstat out) (sys-unlink out))
+      (if (sys-lstat gobj) (sys-unlink gobj))
+      nil))
+
+  ;; First "FAIL:" detail among objects, or "".
+  (def- obj-fail ((objs (list str))) -> str
+    (cond ((null objs) "") ((s/starts-with (car objs) "FAIL:") (car objs)) (t (obj-fail (cdr objs)))))
+
+  ;; Link objs into work/<exe> with cc, putting a callee-saved guard from lib/ml/cabi_callee_guard.aln in
+  ;; front of every leaf in guards. Returns "" or what failed. The stock guard copies 64 bytes of stack
+  ;; arguments, so it covers every leaf with up to 64 bytes on the stack.
+  (def host-link ((cc (list str)) (work str) (exe str) (objs (list str)) (guards (list str)) (libs (list str)))
+      -> str (!fs-ro !fs !exec !io !try)
+    (clear-link work exe)
+    (let* ((bad (obj-fail objs)) (gobj (cat work "/" exe "-guards.o")))
+      (cond
+        ((fx> (len bad) 0) bad)
+        ((and (pairp guards) (not (cg/build-guards cc "x86-64-linux" (cg/plain-guards guards) gobj)))
+         "register guards do not assemble")
+        (t (let ((r (sh/exec-timeout 60 nil
+                      (append cc (append (if (pairp guards) (list gobj) nil)
+                                         (append objs (append libs (list "-o" (cat work "/" exe)))))) nil)))
+             (if (fx= (at r 0) 0) "" (cat "link failed: " (at r 1) (at r 2))))))))
+
+  ;; Same as host-link, with the 128-byte wide guards from tests/os/kvm_hosts/wide_guard.aln. The uk drivers
+  ;; use this form for every guard they link, because some of their leaves take 15 or 16 words and one form
+  ;; per binary keeps the guard set simple.
+  (def host-link-wide ((cc (list str)) (work str) (exe str) (objs (list str)) (guards (list str)) (libs (list str)))
+      -> str (!fs-ro !fs !exec !io !try)
+    (clear-link work exe)
+    (let* ((bad (obj-fail objs)) (gobj (cat work "/" exe "-guards.o")))
+      (cond
+        ((fx> (len bad) 0) bad)
+        ((and (pairp guards) (not (wg/build-guards-wide cc (cg/plain-guards guards) gobj)))
+         "register guards do not assemble")
+        (t (let ((r (sh/exec-timeout 60 nil
+                      (append cc (append (if (pairp guards) (list gobj) nil)
+                                         (append objs (append libs (list "-o" (cat work "/" exe)))))) nil)))
+             (if (fx= (at r 0) 0) "" (cat "link failed: " (at r 1) (at r 2))))))))
+
+  ;; Lose each callee-saved register and the stack pointer in turn, in the guards of a program linked from objs,
+  ;; and require every run to die in a guard. Guards in extra stay intact, which is where a leaf that never
+  ;; returns belongs. Run is a command prefix, or nil. Returns "" or what went unseen. The stock guards copy
+  ;; 64 bytes of stack arguments.
+  (def host-guard-faults ((cc (list str)) (work str) (tag str) (objs (list str)) (guards (list str)) (extra (list str))
+                          (libs (list str)) (run (list str))) -> str (!fs-ro !fs !exec !io !try)
+    (let* ((dir (cat work "/guard-faults-" tag)) (more (cat dir "/more-guards.o")))
+      (sh/mkdir-p dir)
+      (if (and (pairp extra) (not (cg/build-guards cc "x86-64-linux" (cg/plain-guards extra) more)))
+        "the intact register guards do not assemble"
+        (cg/check-guard-faults cc "x86-64-linux" (cg/plain-guards guards)
+                               (append (if (pairp extra) (list more) nil) (append objs libs)) run dir))))
+
+  ;; Same as host-guard-faults, with the 128-byte wide guards the uk drivers link.
+  (def host-guard-faults-wide ((cc (list str)) (work str) (tag str) (objs (list str)) (guards (list str)) (extra (list str))
+                               (libs (list str)) (run (list str))) -> str (!fs-ro !fs !exec !io !try)
+    (let* ((dir (cat work "/guard-faults-" tag)) (more (cat dir "/more-guards.o")))
+      (sh/mkdir-p dir)
+      (if (and (pairp extra) (not (wg/build-guards-wide cc (cg/plain-guards extra) more)))
+        "the intact register guards do not assemble"
+        (wg/check-guard-faults-wide cc (cg/plain-guards guards)
+                                    (append (if (pairp extra) (list more) nil) (append objs libs)) run dir))))
 
   ;; Run argv once per (fault . message) case and return "" or the first case that does not end within 20 seconds with exit
   ;; code 1 and exactly that message.
@@ -163,18 +279,19 @@
         (if (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) (cat (cdr c) "\n"))) (fault-run lib argv (cdr cases))
           (cat (car c) ": rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2))))))
 
-  ;; Same as fault-run, after building the library in work. Builds with ml.cabi_harness/cc-command (honoring CC);
-  ;; returns "SKIP:cc-missing" when no compiler exists so callers can skip only this C-dependent check, and a
-  ;; "build failed" string (a FAIL, never a skip) when an explicit CC is invalid or compilation fails.
-  (def fault-errs ((work str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !exec !try)
+  ;; Same as fault-run, after building tests/os/kvm_hosts/fault_lib.als in work. It links with
+  ;; ml.cabi_harness/cc-command (honoring CC); returns "SKIP:cc-missing" when no compiler exists so callers can
+  ;; skip only this check, and a "build failed" string (a FAIL, never a skip) when an explicit CC is invalid,
+  ;; when strict mode finds no compiler, or when compilation fails.
+  (def fault-errs ((work str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !fs !exec !io !try)
     (let* ((lib (cat work "/fault.so")) (cres (cc-or-skip)))
       (cond
         ((eq (at cres 0) 'skip) "SKIP:cc-missing")
         ((eq (at cres 0) 'err) (cat "build failed: invalid CC: " (at cres 1)))
         (t
-         (let ((b (sh/exec-timeout 60 nil
-                  (append (at cres 1) (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-x" "c" "-" "-ldl" "-lpthread" "-o" lib)) (fault-lib-c))))
-           (if (fx= (at b 0) 0) (fault-run lib argv cases) (cat "build failed: " (at b 2))))))))
+         (let ((why (host-link (at cres 1) work "fault.so" (list (host-als work "fault_lib") (host-als work "kit")) nil
+                               (list "-shared" "-Wl,-z,defs" "-ldl"))))
+           (if (equal why "") (fault-run lib argv cases) (cat "build failed: " why)))))))
 
   ;; Check whether /dev/kvm exists and can be opened read-write on this host.
   (def kvm-available-p () -> bool (!fs-ro !exec)
@@ -199,10 +316,11 @@
     (if (null ps) nil
       (cons (cons (patch-all raw (car (car ps))) (cdr (car ps))) (apply-elf-patches raw (cdr ps)))))
 
-  ;; Parse optional --require-kvm and optional WORKDIR, returning #(ok require-kvm custom-dir).
+  ;; Parse optional --require-kvm, --no-skip and optional WORKDIR, returning #(ok require-kvm custom-dir).
   (def parse-cli-args ((args (list str)) (req-kvm bool) (custom (? str))) -> (vec any)
     (cond
       ((null args) (vec t req-kvm custom))
+      ((equal (car args) "--no-skip") (parse-cli-args (cdr args) req-kvm custom))
       ((equal (car args) "--require-kvm")
        (if req-kvm (vec nil nil nil) (parse-cli-args (cdr args) t custom)))
       ((s/starts-with (car args) "-") (vec nil nil nil))

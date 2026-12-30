@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/run_os_kvm_md_test.aln -- End-to-end hardening and functional test suite for AlienOS K3 multi-domain KVM.
-;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_md_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_md_test.aln [--require-kvm] [--no-skip] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches cc-or-skip check-policy-unit field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
+(import os_kvm_test_helpers :only (apply-elf-patches cc-or-skip compiler-preflight check-policy-unit field host-als host-aln host-guard-faults host-link find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
 (import sh :as sh)
 (import str :as s)
 (import os_test_check :only (check-rc77-loop run-bad-cli))
@@ -592,8 +592,8 @@
 ;; Compile the headers in this order with cc, returning "" or the diagnostics.
 (def- compile-headers ((work str) (cc str) (order (list str))) -> str (!fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil
-             (list cc "-std=gnu11" "-Wall" "-Wextra" "-Werror" (cat "-I" work) "-Ibench/alien_os/kvm_md"
-                   "-fsyntax-only" "-x" "c" "-")
+             (list cc "-Wno-unused-command-line-argument" "-std=gnu11" "-Wall" "-Wextra" "-Werror" (cat "-I" work)
+                   "-Ibench/alien_os/kvm_md" "-fsyntax-only" "-x" "c" "-")
              (cat "#include \"" (string-join order "\"\n#include \"") "\"\n"))))
     (if (fx= (at r 0) 0) "" (cat cc " " (string-join order " ") ": " (s/trim (at r 2)) "\n"))))
 
@@ -613,7 +613,8 @@
 ;; Compile the C boundary with one compiler and flag set, returning "" or its diagnostics.
 (def- compile-shim ((work str) (cc str) (flags (list str)) (out str)) -> str (!fs-ro !exec)
   (let ((r (sh/exec-timeout 60 nil
-             (append (list cc "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-mgeneral-regs-only" "-fno-stack-protector"
+             (append (list cc "-Wno-unused-command-line-argument" "-std=gnu11" "-Wall" "-Wextra" "-Werror"
+                           "-mgeneral-regs-only" "-fno-stack-protector"
                            "-pthread" (cat "-I" work) "-Ibench/alien_os/kvm_md" "-c"
                            "bench/alien_os/kvm_md/kvm_md_bench.c" "-o" out)
                      flags) nil)))
@@ -631,7 +632,8 @@
              (why (cat (compile-shim work "clang" (list "-O3") o) (compile-shim work "clang" cfi o)))
              (src (or (sh/realpath-existing "bench/alien_os/kvm_md") ""))
              (l (sh/exec-in-dir work nil
-                  (list "gcc" "-std=gnu11" "-O2" "-no-pie" "-pthread" "-I" src "shim-test.o" (cat src "/kvm_md_linux.c")
+                  (list "gcc" "-Wno-unused-command-line-argument" "-std=gnu11" "-O2" "-no-pie" "-pthread" "-I" src
+                        "shim-test.o" (cat src "/kvm_md_linux.c")
                         (cat src "/kvm_md_stubs.S") "kvm_md_host.o" "kvm_md_embedded.S" "-o" exe) nil))
              (r (sh/exec-in-dir work (env-pairs (list "KMD_NO_LINUX=1" (single-var) (cat "KMD_VMM=" exe)))
                   (append (list (cat work "/kvm_md") "--no-kvm" (cat work "/aos.elf") (cat work "/offsets.txt") "1" "2000") (test-cpus))
@@ -716,9 +718,10 @@
        "#include \"kvm_md.h\"\n#include \"kvm_md_host_abi.h\"\n"
        "#include \"kvm_md_host_gen.h\"\n"))
 
-;; Layout facts used at literal offsets, the virtio registers and status bits behind the device model, then the errno
-;; texts against strerror.
-(def- host-unit-c () -> str
+;; Layout facts used at literal offsets and the virtio registers and status bits behind the device model. These
+;; stay C on purpose, because the kernel headers' own layouts are the subject; the errno loop that used to ride
+;; along here is tests/os/kvm_hosts/k3_errno.aln now.
+(def- host-asserts-c () -> str
   (cat "#define EQ(a, b) _Static_assert((uint64_t)(a) == (uint64_t)(b), #a);\n"
        "EQ(sizeof(struct kvm_msr_entry), 16) EQ(offsetof(struct kvm_msr_entry, data), 8)\n"
        "EQ(sizeof(struct kvm_xcrs), 392) EQ(offsetof(struct kvm_xcrs, xcrs[0].value), 16) EQ(offsetof(struct "
@@ -741,18 +744,10 @@
        "EQ(VIRTIO_MMIO_CONFIG, 0x100) EQ(VIRTIO_F_VERSION_1, 32) EQ(VIRTIO_CONFIG_S_ACKNOWLEDGE, 1) "
        "EQ(VIRTIO_CONFIG_S_DRIVER, 2)\n"
        "EQ(VIRTIO_CONFIG_S_DRIVER_OK, 4) EQ(VIRTIO_CONFIG_S_FEATURES_OK, 8) EQ(VIRTIO_CONFIG_S_NEEDS_RESET, 64)\n"
-       "EQ(VIRTIO_CONFIG_S_FAILED, 128) EQ(VIRTIO_BLK_T_OUT, 1) EQ(VIRTIO_BLK_S_IOERR, 1)\n"
-       "#define CHECK(c) do { if (!(c)) { printf(\"line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)\n"
-       "#define B(x) (uint8_t *)&(x), (int64_t)sizeof(x)\nstatic union { k3 k; uint8_t b[ARENA_SIZE]; } a;\n"
-       "int main(void) {\n  char want[128];\n"
-       "  for (int e = 0; e < 200; ++e) {\n    size_t n = (size_t)snprintf(want, sizeof want, \"%s\", strerror(e));\n"
-       "    a.k.pos = 0; int64_t rc = k3_put_errno(B(a), e);\n"
-       "    CHECK(strncmp(want, \"Unknown error\", 13) == 0 ? rc == -1 : (size_t)a.k.pos == n && !memcmp(a.b + 4096, "
-       "want, n)); }\n"
-       "  puts(\"K3-HOST-UNIT PASS\");\n  return 0;\n}\n"))
+       "EQ(VIRTIO_CONFIG_S_FAILED, 128) EQ(VIRTIO_BLK_T_OUT, 1) EQ(VIRTIO_BLK_S_IOERR, 1)\n"))
 
 ;; Test the production policy leaves in the VMM object that kvm_md_build.aln linked.
-(def- check-policy ((work str)) -> sym (!fs-ro !exec !io !try)
+(def- check-policy ((work str)) -> sym (!fs-ro !fs !exec !io !try)
   (check-policy-unit work "3" "kvm_md_host.o" "kvm_md_host_abi.h"
     '("k3_io_policy(int64_t port, int64_t dir, int64_t size, int64_t count)"
       "k3_io_payload_ok(int64_t map_size, int64_t off, int64_t size, int64_t count)"
@@ -761,7 +756,7 @@
       "k3_layout_ok(const uint8_t *l_base, int64_t l_len, const uint8_t *want_base, int64_t want_len)")))
 
 ;; Pin constants and layouts to the kernel headers and kvm_md.h, and compare the errno texts with strerror.
-(def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io !try)
+(def- check-host-unit ((work str)) -> sym (!fs-ro !fs !exec !io !try)
   (let* ((name "K3 host constants and layouts vs UAPI and kvm_md.h, errno texts vs strerror")
          (dir "bench/alien_os/kvm_md/kvm_md_host_") (bin (cat work "/host-unit"))
          (src (cat "\n" (read-file (cat dir "abi.aln")) "\n" (read-file (cat dir "virtio.aln"))))
@@ -769,108 +764,29 @@
          (c (cat (host-c-prelude) (bytes-concat pins) (layout-asserts (host-layouts) "")
                  (word-asserts "aoslayout" '("magic" "version" "entry" "rx_lo" "rx_filesz" "rx_pg_hi" "rw_lo" "file_size"
                                              "trap_off" "fn_count" "elf_hash" "offsets_hash") 0)
-                 (host-unit-c)))
+                 (host-asserts-c)))
          (ccres (cc-or-skip)))
     (cond
       ((eq (at ccres 0) 'skip) (skip name (at ccres 1)))
       ((eq (at ccres 0) 'err) (report nil name (cat "invalid CC: " (at ccres 1))))
+      ((not (and (s/contains (read-file (cat work "/kvm_md_host_gen.h")) "#define ARENA_SIZE (405504)\n")
+                 (s/contains (read-file (cat work "/kvm_md_host_abi.h")) "#define k3_OFF_pos 1088\n")))
+       (report nil name "the generated headers moved the arena size or pos offset the errno driver writes by"))
       (t
-       (let ((b (sh/exec-timeout 60 nil
-                  (append (at ccres 1) (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/kvm_md" (cat "-I" work)
-                                          "-x" "c" "-" "-x" "none" (cat work "/kvm_md_host.o") "-o" bin)) c)))
-         (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
-           (let ((r (sh/exec-timeout 60 nil (list bin) nil)))
-             (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K3-HOST-UNIT PASS") (fx>= (length pins) 300)) name
-                     (cat (str (length pins)) " constants pinned, " (s/trim (cat (at r 1) (at r 2))))))))))))
-
-;; Preloaded library that runs the real kvm_md_bench under a seccomp filter, without /dev/kvm. Every ioctl traps into a
-;; scripted KVM whose KVM_RUN returns a prepared OUT record or hangs until a signal, after what the guest's preflight
-;; would leave in RAM and SREGS; clock_gettime works T_CLOCK times; one system call (T_DENY) can fail with EPERM or do
-;; nothing (errno 0) and one ioctl (T_FAIL) with a given errno; T_RAISE sends SIGALRM when the device is opened (without
-;; --timeout no deadline is set then) and from inside KVM_RUN. CLOCK_MONOTONIC jumps ahead by s seconds in the k-th
-;; KVM_RUN (T_LATE="k s") or after its k-th reading (T_JUMP="k s"). T_KVM leaves the real KVM and exit_group alone.
-;; Otherwise exit_group traps to report the exit code and the descriptors that are still open. A Linux arm's process
-;; inherits the filter and needs only the handler.
-(def- trap-lib-c () -> str
-  (cat "#define _GNU_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <linux/filter.h>\n#include "
-       "<linux/kvm.h>\n"
-       "#include <linux/seccomp.h>\n#include <signal.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-       "#include <stdlib.h>\n#include <string.h>\n#include <sys/mman.h>\n#include <sys/prctl.h>\n#include "
-       "<sys/syscall.h>\n"
-       "#include <time.h>\n#include <ucontext.h>\n#include <unistd.h>\n#include \"kvm_md.h\"\n"
-       "static uint8_t *ram, idt[2][512]; static int late_at, late_s, jump_at = -1, jump_s, runs, reads, skew;\n"
-       "static struct kvm_sregs sregs; static struct kvm_msr_entry msr[16]; static int nmsr, base, hang, raises, "
-       "clocks = 1 << 30;\n"
-       "static unsigned fail_req, fail_err, dir = 1, size = 1, port = 0xf4, count = 1, off = 4096, al = 0;\n"
-       "static int fds(void) { int n = 0; for (int i = 0; i < 1024; ++i) n += fcntl(i, F_GETFD) >= 0; return n; }\n"
-       "static int page(void) { int fd = memfd_create(\"kvm\", 0); if (ftruncate(fd, 12288)) abort(); return fd; }\n"
-       "static long now(clockid_t id, struct timespec *t) {\n"
-       "  if (clocks-- <= 0) return -EPERM;\n  const long rc = clock_gettime(id, t);\n"
-       "  if (id == CLOCK_MONOTONIC) { if (reads++ == jump_at) skew += jump_s; t->tv_sec += skew; }\n  return rc; }\n"
-       "static long run(int fd) {\n  const uint64_t witness[] = {3, 32, 0}; if (++runs == late_at) skew += late_s;\n"
-       "  _Static_assert(PC_IDT_VECS == PC_CR4_FEATS + 8 && PC_PREFLIGHT_ERR == PC_CR4_FEATS + 16, \"PC\");\n"
-       "  memcpy(ram + G_IDT0, idt[0], 512); memcpy(ram + G_IDT1, idt[1], 512);\n"
-       "  sregs.idt.base = G_IDT0; sregs.idt.limit = 4095;\n"
-       "  memcpy(ram + G_PCPU0 + PC_CR4_FEATS, witness, sizeof witness);\n"
-       "  for (; raises > 0; --raises) raise(SIGALRM);\n"
-       "  if (hang) { nanosleep(&(struct timespec){20, 0}, NULL); return -EINTR; }\n"
-       "  uint8_t *p = mmap(NULL, 12288, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); struct kvm_run *r = (void *)p;\n"
-       "  r->exit_reason = KVM_EXIT_IO; r->io.direction = (uint8_t)dir; r->io.size = (uint8_t)size; r->io.port = "
-       "(uint16_t)port;\n"
-       "  r->io.count = count; r->io.data_offset = off; if (off < 12288) p[off] = (uint8_t)al;\n"
-       "  munmap(p, 12288); return 0; }\n"
-       "static long kvm(int fd, unsigned req, void *arg) {\n"
-       "  struct kvm_cpuid2 *c = arg; struct kvm_msrs *m = arg;\n  if (req == fail_req) return -(long)fail_err;\n"
-       "  switch (req) {\n  case KVM_GET_API_VERSION: if (raises > 0) raise(SIGALRM); return KVM_API_VERSION;\n  "
-       "case KVM_CHECK_EXTENSION: return 1;\n"
-       "  case KVM_SET_USER_MEMORY_REGION:\n"
-       "    ram = (uint8_t *)((struct kvm_userspace_memory_region *)arg)->userspace_addr; return 0;\n"
-       "  case KVM_CREATE_VCPU: memcpy(idt[0], ram + G_IDT0, 512); memcpy(idt[1], ram + G_IDT1, 512); return page();\n"
-       "  case KVM_CREATE_VM: return page();\n  case KVM_GET_VCPU_MMAP_SIZE: return 12288;\n"
-       "  case KVM_GET_SUPPORTED_CPUID: c->nent = 4;\n"
-       "    c->entries[0] = (struct kvm_cpuid_entry2){.function = 1, .ecx = 1u << 26 | 1u << 17};\n"
-       "    c->entries[1] = (struct kvm_cpuid_entry2){.function = 7, .ebx = 1u << 7 | 1u << 20 | 1u << 10};\n"
-       "    c->entries[2] = (struct kvm_cpuid_entry2){.function = 0xd, .eax = 7};\n"
-       "    c->entries[3] = (struct kvm_cpuid_entry2){.function = 0x80000001, .edx = 1u << 29 | 1u << 20 | 1u << "
-       "11}; return 0;\n"
-       "  case KVM_GET_SREGS: memcpy(arg, &sregs, sizeof sregs); return 0;\n"
-       "  case KVM_SET_SREGS: memcpy(&sregs, arg, sizeof sregs); return 0;\n"
-       "  case KVM_SET_MSRS: msr[nmsr++ & 15] = m->entries[0]; return 1;\n"
-       "  case KVM_GET_MSRS: for (unsigned i = 0; i < m->nmsrs; ++i) for (int j = 0; j < nmsr && j < 16; ++j)\n"
-       "      if (msr[j].index == m->entries[i].index) m->entries[i].data = msr[j].data;\n    return m->nmsrs;\n"
-       "  case KVM_GET_REGS: *(struct kvm_regs *)arg = (struct kvm_regs){.rax = SYS_EXIT}; return 0;\n"
-       "  case KVM_GET_TSC_KHZ: return 1000000;\n"
-       "  case KVM_RUN: return run(fd); }\n  return 0; }\n"
-       "static void on_trap(int sig, siginfo_t *si, void *ctx) {\n"
-       "  greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs; const int saved = errno; (void)sig;\n"
-       "  if (si->si_syscall == SYS_exit_group) {\n"
-       "    dprintf(2, \"exit=%d fds=%d\\n\", (int)g[REG_RDI], fds() - base); syscall(SYS_exit, g[REG_RDI]); }\n"
-       "  if (si->si_syscall == SYS_clock_gettime)\n"
-       "    g[REG_RAX] = now((clockid_t)g[REG_RDI], (struct timespec *)g[REG_RSI]);\n"
-       "  else g[REG_RAX] = kvm((int)g[REG_RDI], (unsigned)g[REG_RSI], (void *)g[REG_RDX]);\n  errno = saved; }\n"
-       "__attribute__((constructor)) static void start(void) {\n"
-       "  const struct sigaction trap = {.sa_sigaction = on_trap, .sa_flags = SA_SIGINFO | SA_NODEFER};\n"
-       "  sigaction(SIGSYS, &trap, NULL); base = fds();\n"
-       "  if (strcmp(program_invocation_short_name, \"kvm_md_bench\")) return;\n"
-       "  const char *v; unsigned deny = ~0u, deny_err = EPERM; const int real = getenv(\"T_KVM\") != NULL;\n"
-       "  if ((v = getenv(\"T_DENY\")) && sscanf(v, \"%u %u\", &deny, &deny_err) < 1) abort();\n"
-       "  if ((v = getenv(\"T_LATE\")) && sscanf(v, \"%d %d\", &late_at, &late_s) != 2) abort();\n"
-       "  if ((v = getenv(\"T_JUMP\")) && sscanf(v, \"%d %d\", &jump_at, &jump_s) != 2) abort();\n"
-       "  if ((v = getenv(\"T_CLOCK\"))) clocks = atoi(v);\n"
-       "  if ((v = getenv(\"T_HANG\"))) hang = 1;\n  if ((v = getenv(\"T_RAISE\"))) raises = atoi(v);\n"
-       "  if ((v = getenv(\"T_FAIL\")) && sscanf(v, \"%x %u\", &fail_req, &fail_err) != 2) abort();\n"
-       "  if ((v = getenv(\"T_IO\")) && sscanf(v, \"%u %u %x %u %u %u\", &dir, &size, &port, &count, &off, &al) != "
-       "6) abort();\n"
-       "  struct sock_filter f[] = {BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),\n"
-       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | "
-       "deny_err),\n"
-       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, real ? ~0u : SYS_ioctl, 2, 0), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, "
-       "SYS_clock_gettime, 1, 0),\n"
-       "    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, real ? ~0u : SYS_exit_group, 0, 1),\n"
-       "    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};\n"
-       "  const struct sock_fprog prog = {sizeof f / sizeof *f, f};\n"
-       "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) abort(); "
-       "}\n"))
+       (let* ((b (sh/exec-timeout 60 nil
+                   (append (at ccres 1) (list "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/kvm_md" (cat "-I" work)
+                                              "-fsyntax-only" "-x" "c" "-")) c))
+              (objs (list (host-aln work "k3_errno") (cat work "/kvm_md_host.o")))
+              (libs (list "-lpthread" "-lm" "-ldl")) (guards (list "k3_put_errno"))
+              (why (if (fx= (at b 0) 0) (host-link (at ccres 1) work "host-unit" objs guards libs)
+                     (cat "header asserts failed: " (at b 2)))))
+         (if (fx> (len why) 0) (report nil name why)
+           (let* ((r (sh/exec-timeout 60 nil (list bin) nil))
+                  (faults (if (fx= (at r 0) 0) (host-guard-faults (at ccres 1) work "k3-errno" objs guards nil libs nil)
+                            "the driver did not pass, so its guard went unchecked")))
+             (report (and (fx= (at r 0) 0) (equal (at r 1) "K3-HOST-UNIT PASS\n") (equal (at r 2) "") (fx>= (length pins) 300)
+                          (equal faults ""))
+                     name (cat (str (length pins)) " constants pinned, " (s/trim (cat (at r 1) (at r 2))) " " faults)))))))))
 
 ;; Scripted runs as (settings options exit-line message); each uses /dev/null as the KVM device. The signal handler's
 ;; own exits leave the VM's three descriptors to the kernel.
@@ -981,10 +897,12 @@
         (run-late-cases work (cdr cases))
         (cat (str c) ": rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2))))))
 
-;; Report one list of late cases. check-host-exits built the library.
+;; Report one list of late cases. check-host-exits built the library, and the suite preflight already
+;; guaranteed a compiler, so a missing library means that build failed rather than that a tool is absent.
 (def- report-late ((work str) (cases (list (list str))) (name str)) -> sym (!fs-ro !exec !io)
-  (let ((why (run-late-cases work cases)) (n (str (length cases))))
-    (report (equal why "") name (if (equal why "") (cat n "/" n " runs ended as expected") why))))
+  (if (not (sh/file-p (cat work "/trap.so"))) (report nil name "the scripted KVM library was not built")
+    (let ((why (run-late-cases work cases)) (n (str (length cases))))
+      (report (equal why "") name (if (equal why "") (cat n "/" n " runs ended as expected") why)))))
 
 (def- check-host-late ((work str)) -> sym (!fs-ro !exec !io)
   (report-late work (late-cases)
@@ -995,14 +913,24 @@
     "live KVM without SIGALRM (--timeout 1 and KMD_WATCHDOG_SECS=1, 124 without a sample)"))
 
 ;; Check watchdog errors, foreign signals, port exits and descriptor cleanup of the VMM under a scripted KVM.
-(def- check-host-exits ((work str)) -> sym (!fs-ro !exec !io)
+;; tests/os/kvm_hosts/k3_trap.als is that KVM, loaded through the linker's -init so its handler is in place
+;; before any program it rides starts. The guest addresses it writes by are pinned against kvm_md.h first.
+(def- check-host-exits ((work str)) -> sym (!fs-ro !fs !exec !io !try)
   (let* ((name "K3 host under a scripted KVM (clock errors, timeout, foreign SIGALRM, port exits, descriptor cleanup)")
-         (b (sh/exec-timeout 60 nil
-              (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/kvm_md" "-shared" "-fPIC"
-                    "-x" "c" "-" "-o" (cat work "/trap.so")) (trap-lib-c))))
-    (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
-      (let ((why (run-trap-cases work (trap-cases))) (n (str (length (trap-cases)))))
-        (report (equal why "") name (if (equal why "") (cat n "/" n " scripted runs ended as expected") why))))))
+         (cres (cc-or-skip)) (hdr (read-file "bench/alien_os/kvm_md/kvm_md.h"))
+         (pinned (and (s/contains hdr "#define G_IDT0 0x6000\n") (s/contains hdr "#define G_IDT1 0x7000\n")
+                      (s/contains hdr "#define G_PCPU0 0x9100\n") (s/contains hdr "#define PC_CR4_FEATS 0x90 ")
+                      (s/contains hdr "#define PC_IDT_VECS 0x98 ") (s/contains hdr "#define PC_PREFLIGHT_ERR 0xa0 ")
+                      (s/contains hdr "#define SYS_EXIT 0x100\n"))))
+    (cond
+      ((eq (at cres 0) 'skip) (skip name (at cres 1)))
+      ((eq (at cres 0) 'err) (report nil name (cat "invalid CC: " (at cres 1))))
+      ((not pinned) (report nil name "kvm_md.h moved a guest address the scripted KVM writes by"))
+      (t (let ((why (host-link (at cres 1) work "trap.so" (list (host-als work "k3_trap") (host-als work "kit")) nil
+                               (list "-shared" "-Wl,-z,defs" "-Wl,-init,k3t_start"))))
+           (if (fx> (len why) 0) (report nil name why)
+             (let ((bad (run-trap-cases work (trap-cases))) (n (str (length (trap-cases)))))
+               (report (equal bad "") name (if (equal bad "") (cat n "/" n " scripted runs ended as expected") bad)))))))))
 
 ;; Run a shell command for at most 60 seconds.
 (def- run-sh ((cmd str)) -> (vec any) (!fs-ro !exec) (sh/exec-timeout 60 nil (list "sh" "-c" cmd) nil))
@@ -1062,10 +990,17 @@
          (ok-cli (at parsed 0))
          (req-kvm (at parsed 1))
          (custom (at parsed 2))
-         (work (if ok-cli (if custom custom (sh/mktemp-dir "alien-os-k3-kvm-md-test")) nil)))
+         (ccres (if ok-cli (compiler-preflight) (vec 'ok nil)))
+         (work (if (and ok-cli (eq (at ccres 0) 'ok))
+                 (if custom custom (sh/mktemp-dir "alien-os-k3-kvm-md-test")) nil)))
     (cond
+      ((eq (at ccres 0) 'skip)
+       (if req-kvm
+         (progn (print-err (cat "FAIL: --require-kvm: " (at ccres 1))) 1)
+         (progn (print (cat "[SKIP] run_os_kvm_md_test: " (at ccres 1))) 0)))
+      ((eq (at ccres 0) 'err) (print-err (cat "FAIL: " (at ccres 1))) 1)
       ((or (not ok-cli) (null work))
-       (print-err "usage: run_os_kvm_md_test.aln [--require-kvm] [WORKDIR]") 2)
+       (print-err "usage: run_os_kvm_md_test.aln [--require-kvm] [--no-skip] [WORKDIR]") 2)
       ((not (and (sh/exec-p "./build/alien-compiler") (sh/exec-p "./build/alien-ir-verify")
                  (sh/exec-p "./build/alien-run")))
        (print-err "FAIL: missing required build/alien-{compiler,ir-verify,run} binaries") 1)

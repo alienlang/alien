@@ -1,0 +1,90 @@
+;;; tests/os/kvm_hosts/wide_guard.aln -- Wide callee-saved guards with a 128-byte stack window.
+;;;
+;;; The stock lib/ml/cabi_callee_guard.aln guards copy a 64-byte window and cover leaves with up to 64 bytes
+;;; of stack arguments. Some uk leaves take 15 or 16 words, which puts 9 or 10 words on the stack, so the uk
+;;; drivers link this 128-byte variant for every guard in their binaries. Callers must ensure 128 bytes above
+;;; the stack argument area are readable. It's x86-64 only, like those drivers, and takes no target argument
+;;; it would only ignore.
+
+(module kvm_hosts.wide_guard
+  (import sh :as sh)
+  (import ml.cabi_harness :only (run-step!))
+  (export build-guards-wide check-guard-faults-wide)
+
+  ;; Text of (line r) for every register number r.
+  (def- lines ((regs (list i64)) (line (fn (i64) str))) -> str
+    (if (null regs) "" (cat (line (car regs)) (lines (cdr regs) line))))
+
+  ;; Words 0 to n-1, last first.
+  (def- words ((n i64)) -> (list i64) (if (fx= n 0) nil (cons (fx- n 1) (words (fx- n 1)))))
+
+  ;; x86-64 wide guard copying 128 bytes of stack arguments. rbp holds the stack pointer during the call, so
+  ;; one comparison checks both. No argument register changes before the call and no result register after
+  ;; it. Six pushes and the padding word put the stack pointer 56 bytes below its entry value, so each push
+  ;; of 184(%rsp) copies one stack argument word, last word first: pushing lowers the stack pointer by
+  ;; exactly the word just copied.
+  (def- x64-guard ((name str) (symbol str) (fault str)) -> str
+    (let* ((saved (list 12 13 14 15))
+           (value (lambda ((r i64)) -> str (cat "$0x5a5a0001000000" (str r))))
+           (check (lambda ((v str) (reg str)) -> str (cat "  movabsq " v ", %rcx\n  cmpq %rcx, %" reg "\n  jne 1f\n"))))
+      (cat ".globl guard_" name "\nguard_" name ":\n  pushq %rbx\n  pushq %rbp\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  pushq %r" (str r) "\n")))
+           "  subq $8, %rsp\n"
+           (lines (words 16) (lambda ((_w i64)) -> str "  pushq 184(%rsp)\n"))
+           "  movabsq " (value 11) ", %rbx\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  movabsq " (value r) ", %r" (str r) "\n")))
+           "  movq %rsp, %rbp\n  call " symbol "\n" fault "  cmpq %rsp, %rbp\n  jne 1f\n"
+           (check (value 11) "rbx")
+           (lines saved (lambda ((r i64)) -> str (check (value r) (cat "r" (str r)))))
+           "  addq $136, %rsp\n"
+           (lines (list 15 14 13 12) (lambda ((r i64)) -> str (cat "  popq %r" (str r) "\n")))
+           "  popq %rbp\n  popq %rbx\n  ret\n1:\n  ud2\n")))
+
+  ;; Assembly of all guards. The code in fault runs right after the call in the guard named bad.
+  (def- guards-text ((guards (list (pair str str))) (bad str) (fault str)) -> str
+    (if (null guards) ""
+      (let* ((name (car (car guards))) (symbol (cdr (car guards))) (loss (if (equal name bad) fault "")))
+        (cat (x64-guard name symbol loss)
+             (guards-text (cdr guards) bad fault)))))
+
+  ;; Writes the guards to obj.s and assembles them into obj with the C compiler command cc.
+  (def- assemble ((cc (list str)) (guards (list (pair str str))) (bad str) (fault str) (obj str)) -> bool (!io !fs !exec !try)
+    (let ((src (cat obj ".s")))
+      (write-file src (cat ".text\n" (guards-text guards bad fault)
+                           ".section .note.GNU-stack,\"\",%progbits\n"))
+      (run-step! "assemble register guards" (append cc (list "-c" src "-o" obj)))))
+
+  ;; Builds the wide x86-64 guards into obj.
+  (def build-guards-wide ((cc (list str)) (guards (list (pair str str))) (obj str)) -> bool (!io !fs !exec !try)
+    (assemble cc guards "" "" obj))
+
+  ;; True for the raw sys-exec status of a program that a guard stopped: SIGILL from ud2. A signal is a
+  ;; negative status there, so an ordinary exit with 132 or 133 does not count.
+  (def- guard-trapped? ((status i64)) -> bool (fx= status -4))
+
+  ;; Code that loses one register, for each register that a guard watches, and for the stack pointer.
+  (def- losses () -> (list str)
+    (list "  notq %rbx\n" "  notq %rbp\n" "  notq %r12\n" "  notq %r13\n" "  notq %r14\n" "  notq %r15\n" "  subq $16, %rsp\n"))
+
+  ;; Run k loses register k in guard k, both counted modulo their number, and the program must die of that guard's trap.
+  (def- faults-from ((cc (list str)) (guards (list (pair str str))) (link (list str)) (run (list str)) (dir str)
+                     (faults (list str)) (k i64) (n i64)) -> str (!io !fs !exec !try)
+    (if (fx= k n) ""
+      (let* ((obj (sh/path-join dir "guard_fault.o")) (exe (sh/path-join dir "guard_fault"))
+             (name (car (nth (fxmod k (length guards)) guards))) (fault (nth (fxmod k (length faults)) faults)))
+        (if (not (and (assemble cc guards name fault obj)
+                      (run-step! "link register guard fault" (append cc (cons obj (append link (list "-o" exe)))))))
+          "the faulty guards do not build"
+          (let* ((r (sys-exec (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append run (list exe))) "")) (status (car r)))
+            (if (guard-trapped? status) (faults-from cc guards link run dir faults (fx+ k 1) n)
+              (cat "guard_" name " did not trap (status " (str status) ") on" fault)))))))
+
+  ;; Proves that a program calls every function in guards through its wide guard, and that the guards see the loss of each
+  ;; callee-saved register and of the stack pointer. link holds the objects and linker options of the program without its
+  ;; guards, run a command to start it with, such as an emulator, or nil. Returns "" or what went unseen.
+  (def check-guard-faults-wide ((cc (list str)) (guards (list (pair str str))) (link (list str)) (run (list str)) (dir str))
+      -> str (!io !fs !exec !try)
+    (let* ((faults (losses)) (g (length guards)) (f (length faults)))
+      (if (null guards) "there is no guard to check"
+        (faults-from cc guards link run dir faults 0 (if (fx> g f) g f)))))
+)

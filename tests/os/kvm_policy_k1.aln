@@ -1,13 +1,13 @@
 ;;; Strict native test of the K1 host policy (kvm_policy.aln): links the VMM's own Typed Alien-S object kvm_vmm.o.
 (import kvm_policy_cases :as c)
 
-(extern-c k1-classify "k1_classify" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
-(extern-c k1-reason "k1_reason" ((out c-ptr) (n i64) (pos i64) (cls i64)) -> i64)
-(extern-c k1-payload "k1_payload" ((run c-ptr) (n i64)) -> i64)
-(extern-c k1-path "k1_path_arg" ((s c-ptr) (n i64)) -> i64)
-(extern-c k1-parse "k1_parse_u64" ((s c-ptr) (n i64) (lo u64) (hi u64) (out c-ptr) (on i64) (pos i64)) -> i64)
-(extern-c page-floor "k1_page_down" ((a u64)) -> u64)
-(extern-c page-ceil "k1_page_up" ((a u64)) -> u64)
+(extern-c k1-classify "guard_k1_classify" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
+(extern-c k1-reason "guard_k1_reason" ((out c-ptr) (n i64) (pos i64) (cls i64)) -> i64)
+(extern-c k1-payload "guard_k1_payload" ((run c-ptr) (n i64)) -> i64)
+(extern-c k1-path "guard_k1_path_arg" ((s c-ptr) (n i64)) -> i64)
+(extern-c k1-parse "guard_k1_parse_u64" ((s c-ptr) (n i64) (lo u64) (hi u64) (out c-ptr) (on i64) (pos i64)) -> i64)
+(extern-c page-floor "guard_k1_page_down" ((a u64)) -> u64)
+(extern-c page-ceil "guard_k1_page_up" ((a u64)) -> u64)
 
 (def- classify ((p i64) (d i64) (sz i64) (n i64)) -> i64 !ffi (k1-classify p d sz n))
 

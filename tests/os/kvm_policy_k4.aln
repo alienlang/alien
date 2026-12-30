@@ -1,10 +1,10 @@
 ;;; Strict native test of the K4 host policy: links the VMM's own Typed Alien-S object kvm_host.o.
 (import kvm_policy_cases :as c)
 
-(extern-c io-policy "k4h_io_policy" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
-(extern-c payload-ok "k4h_io_payload_ok" ((map-size u64) (off u64) (size i64) (count i64)) -> i64)
-(extern-c path-ok "k4h_path_ok" ((s c-str) (n i64)) -> i64)
-(extern-c parse-dec "k4h_parse_dec" ((s c-str) (n i64) (lo i64) (hi i64)) -> i64)
+(extern-c io-policy "guard_k4h_io_policy" ((port i64) (dir i64) (size i64) (count i64)) -> i64)
+(extern-c payload-ok "guard_k4h_io_payload_ok" ((map-size u64) (off u64) (size i64) (count i64)) -> i64)
+(extern-c path-ok "guard_k4h_path_ok" ((s c-str) (n i64)) -> i64)
+(extern-c parse-dec "guard_k4h_parse_dec" ((s c-str) (n i64) (lo i64) (hi i64)) -> i64)
 
 ;; k4h_io_policy returns the message ids 401..403 for the three rejections.
 (def- classify ((p i64) (d i64) (sz i64) (n i64)) -> i64 !ffi

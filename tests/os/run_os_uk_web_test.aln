@@ -23,9 +23,9 @@
 ;;;      reservation) and live `uk_http_probe -- flood` runs where non-reading peers exhaust the per-vCPU credit: every
 ;;;      response must still arrive byte-exact, with zero cut, dropped or 503 responses.
 ;;;   9. Live Linux-user AArch64 AlienWeb wire parity and GC when qemu-aarch64 is available.
-;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln [--require-kvm]
+;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_uk_web_test.aln [--require-kvm] [--no-skip]
 
-(import os_kvm_test_helpers :only (fault-errs))
+(import os_kvm_test_helpers :only (cc-or-skip fault-errs host-als host-aln host-guard-faults-wide host-link-wide strict-p))
 (import sh :as sh)
 (import str :as s)
 
@@ -237,7 +237,7 @@
     `(let ((,w ,work))
        (check-unit ,label (,fn ,w ,bin-name (uk-lines ,@lines) ,(uk-m-objs w objs))))))
 
-;; Compile, optionally run, and check an embedded C unit test under `gcc -std=gnu11 -Wall -Wextra -Werror`.
+;; Compile the embedded UAPI pin probe under the resolved CC.
 (defmacro uk-c-unit (label work bin-name flags objs run-p &rest lines)
   (let ((w `w#))
     `(let ((,w ,work))
@@ -515,7 +515,7 @@
 ;; Deterministic KVM-free unit test calling the real uk_os.o TCP/OS ring leaves directly on the host:
 ;; verifies byte-for-byte two-span copies across BOTH 16 KiB TX wrap (aos_tcp_tx_write + tcp_emit + tx_consume + K-S-TXWRAP)
 ;; AND 1,728 B RX wrap (tcp_take + aos_tcp_rx_info PEERFIN ordering + aos_tcp_step_done re-arm / !want-tx) plus fail-closed commit == -1!
-(def- check-ring-unit-transitions ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-ring-unit-transitions ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w3/ring-unit-transitions" work "ring_unit" plain os
     (uk-externs calloc tx-avail tx-write step-done rdy-pop emit)
     (uk-ext-i64
@@ -636,7 +636,7 @@
 ;; pages 1 and 4 (hwm 5), a 2-page request skips the too-short hole at page 1 and straddles the high-water mark at
 ;; page 4 (only page 4 is zeroed, virgin page 5 keeps its sentinel, hwm becomes 6), and a 1-page request then fills
 ;; the hole at page 1 (zeroed) while the dirty live pages 0, 2 and 3 stay untouched.
-(def- check-pal-recycled-zero ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-pal-recycled-zero ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w4/pal-recycled-pages-zeroed" work "pal_zero_unit" plain os
     (uk-externs calloc pal-mmap pal-munmap)
     (uk-emb-helpers uk-main fill all-p)
@@ -666,30 +666,79 @@
     "    (cond ((not ok1) 10) ((not ok2) 11) ((not ok3) 12) ((not ok4) 13) ((not ok5) 14) ((not ok6) 15) ((not ok7) 16)"
     "          ((not ok8) 17) ((not ok9) 18) ((not ok10) 19) (t 0))))"))
 
-;; Compile `src` with `extra-flags`, link with `objs` via `gcc -no-pie`, and run; returns `(compile link run)`.
-(def- host-unit-opts ((work str) (name str) (src str) (timeout i64) (extra-flags (list str)) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+;; The compiler every link in this suite goes through. Main resolved it before making a temporary directory,
+;; so an invalid CC never leaks one. Main also keeps a missing compiler out of the host checks, and this
+;; fails closed if a caller reaches a link anyway, rather than handing the skip reason to exec as argv.
+(def- uk-cc () -> (list str) (!fs-ro !exec !io !try)
+  (let ((cres (cc-or-skip)))
+    (if (eq (at cres 0) 'ok) (at cres 1) (error (cat "uk-cc without a compiler: " (at cres 1))))))
+
+;; Symbols objs define, as nm spells them.
+(def- defined-syms ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((w (s/split-ws (car lines))))
+      (defined-syms (cdr lines) (if (fx= (length w) 3) (cons (nth 2 w) acc) acc)))))
+
+;; Link names an embedded driver declares with extern-c.
+(def- extern-syms ((chunks (list str))) -> (list str)
+  (if (null chunks) nil
+    (let ((q (s/split-str (car chunks) "\"")))
+      (if (fx> (length q) 1) (cons (nth 1 q) (extern-syms (cdr chunks))) (extern-syms (cdr chunks))))))
+
+;; The declared names that objs actually define, each once. Those are the Alien leaves, so they're the calls
+;; that owe a callee-saved guard; calloc and friends stay direct.
+(def- leaf-syms ((xs (list str)) (defined (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) acc)
+        ((and (member (car xs) defined) (not (member (car xs) acc)))
+         (leaf-syms (cdr xs) defined (cons (car xs) acc)))
+        (t (leaf-syms (cdr xs) defined acc))))
+
+;; Src with every leaf declaration pointed at its guard.
+(def- guarded-src ((src str) (syms (list str))) -> str
+  (if (null syms) src
+    (guarded-src (s/replace-all src (cat " \"" (car syms) "\" (") (cat " \"guard_" (car syms) "\" ("))
+                 (cdr syms))))
+
+;; Guards for the leaves src calls from objs, or one "FAIL:" detail when nm can't say what objs define. A
+;; failed nm must not read as "no leaves", because that would quietly drop every guard from the driver.
+(def- src-guards ((src str) (objs (list str))) -> (list str) (!fs-ro !exec)
+  (if (null objs) nil
+    (let ((r (sh/exec-timeout 30 nil (append (list "nm" "--defined-only") objs) nil)))
+      (if (not (fx= (at r 0) 0)) (list (cat "FAIL:nm could not list the objects: " (at r 1) (at r 2)))
+        (leaf-syms (extern-syms (cdr (s/split-str src "(extern-c ")))
+                   (defined-syms (s/split-lines (at r 1)) nil) nil)))))
+
+;; Compile `src` with `extra-flags`, link it with `objs` through the resolved CC, and run it. Every call into a
+;; leaf that objs define goes through the 128-byte wide callee-saved guard, because some VMM leaves take 16 words.
+;; Returns `(compile link run)`.
+(def- host-unit-opts ((work str) (name str) (src str) (timeout i64) (extra-flags (list str)) (objs (list str))) -> list (!fs-ro !fs !exec !io !try)
   (let* ((sf (cat work "/" name ".aln"))
          (of (cat work "/" name ".o"))
          (bf (cat work "/" name))
-         (_w (write-file sf src))
-         (c (sh/exec-timeout timeout nil
-              (append (list "build/alien" "--target" "x86-64-linux") (append extra-flags (list "--out-obj" of "--file" sf))) nil))
+         (guards (src-guards src objs))
+         (bad (if (and (pairp guards) (s/starts-with (car guards) "FAIL:")) (car guards) ""))
+         (_w (write-file sf (guarded-src src (if (equal bad "") guards nil))))
+         (_u (if (sys-lstat of) (sys-unlink of)))
+         (c (if (fx> (len bad) 0) (vec 1 "" bad)
+              (sh/exec-timeout timeout nil
+                (append (list "build/alien" "--target" "x86-64-linux") (append extra-flags (list "--out-obj" of "--file" sf))) nil)))
          (l (if (= (at c 0) 0)
-              (sh/exec-timeout 60 nil (append (list (sh/which "gcc") "-no-pie" of) (append objs (list "-lpthread" "-lm" "-o" bf))) nil)
+              (let ((why (host-link-wide (uk-cc) work name (cons of objs) guards (list "-no-pie" "-lpthread" "-lm"))))
+                (vec (if (equal why "") 0 1) "" why))
               c))
          (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
     (list c l r)))
 
 ;; Compiles `src` (x86-64-linux object), links it with `objs` and runs it; returns the (compile, link, run) results.
-(def- host-unit ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+(def- host-unit ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io !try)
   (host-unit-opts work name src 60 nil objs))
 
 ;; Compiles `src` importing the production `uk_alienweb.aln` + `lib/` modules and links it with `objs` (e.g. `uk_os.o`).
-(def- host-unit-app ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+(def- host-unit-app ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io !try)
   (host-unit-opts work name src 120 (list "--strict-types" "--lib-dir" "lib" "--lib-dir" (cat work "/app")) objs))
 
 ;; Compiles `src` importing the production `uk_alienweb.aln` + `lib/` modules at `-O2` and links it with `objs`.
-(def- host-unit-app-o2 ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+(def- host-unit-app-o2 ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io !try)
   (host-unit-opts work name src 120 (list "--strict-types" "-O2" "--lib-dir" "lib" "--lib-dir" (cat work "/app")) objs))
 
 ;; Checks a host-unit result triple under `name`.
@@ -698,13 +747,14 @@
     (check name (and (= (at c 0) 0) (= (at l 0) 0) (= (at r 0) 0))
       (cat "c=" (str (at c 0)) " l=" (str (at l 0)) " r=" (str (at r 0)) " " (at c 2) (at l 2) (at r 2)))))
 
-;; Compile C source `src` with `gcc -std=gnu11 -Wall -Wextra -Werror`, optionally execute it, and check under `label`.
-(def- run-c-unit ((label str) (work str) (name str) (src str) (flags (list str)) (objs (list str)) (run-p bool)) -> bool (!fs-ro !fs !exec !io)
+;; Compile the UAPI pin probe with the resolved CC and check it under `label`. That's the one C compilation
+;; left in this suite, because the kernel headers' own layouts are its subject.
+(def- run-c-unit ((label str) (work str) (name str) (src str) (flags (list str)) (objs (list str)) (run-p bool)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((cfile (cat work "/" name ".c"))
          (bin (cat work "/" name))
          (_w (write-file cfile src))
          (tail (if run-p (append objs (list "-o" bin)) nil))
-         (cc (sh/exec-timeout 60 nil (append (list "gcc" "-std=gnu11" "-Wall" "-Wextra" "-Werror")
+         (cc (sh/exec-timeout 60 nil (append (append (uk-cc) (list "-std=gnu11" "-Wall" "-Wextra" "-Werror"))
                                              (append flags (cons cfile tail))) nil)))
     (if (not run-p)
       (check label (= (at cc 0) 0) (cat (at cc 1) (at cc 2)))
@@ -720,7 +770,7 @@
 ;; then completes the frame (TXU.idx advances), tx_reclaim restores both descriptors, wakes the writer and the next
 ;; claim succeeds. Finally connection 1 is closed with a ZC frame in flight: its slot is quarantined (not on the free
 ;; stack) until that frame completes and tx_reclaim releases it.
-(def- check-zc-uaf-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-zc-uaf-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w4/zc-early-ack-no-uaf" work "zc_uaf_unit" plain os
     (uk-externs calloc tx-write tx-avail rdy-pop emit flush ack-in cfree out)
     (uk-ext-i64
@@ -820,7 +870,7 @@
 ;; 2^32 + 256 and 2^32 are rejected (never truncated to 256 or 0), as are a non-power-of-two size, driver features
 ;; without VIRTIO_F_VERSION_1 and a misaligned descriptor table; a rejected commit leaves the device registers
 ;; untouched (no reset: the sentinel QueueNum 77 survives). A valid commit configures both queues and returns 1.
-(def- check-bcfg-width-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-bcfg-width-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w4/bcfg-64bit-queue-count" work "bcfg_unit" plain vmm
     (uk-externs calloc)
     (uk-ext-i64 (vmm-batch "vmm_mmio_batch" 7))
@@ -850,7 +900,7 @@
 ;; virtqueue error before any buffer is completed or sent; empty, header-only, runt and oversize TX frames are dropped and
 ;; completed. An idle HLT keeps the 2 ms tick (also without a posted RX buffer while a frame is queued, on a hung-up peer
 ;; and on a dead TAP queue); QueueNotify, delivered TX completions and a pending stop request skip the sleep.
-(def- check-inline-net-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-inline-net-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/inline-net-ring-validation" work "inline_net_unit" plain vmm
     (uk-externs calloc mmap socketpair close recv write clk)
     (uk-ext-i64 (nb-start "vmm_sys_inline_start" 6) (nb-serve "vmm_sys_inline_serve" 15))
@@ -1265,12 +1315,12 @@
 ;; budgets, ENOSYS / errno and malformed-progress verdicts; MMIO routing, halt kick plan, abstract TAP claim address,
 ;; guest layout (incl. flat --entry-off rejection), vCPU registers, boot block, MMIO exit with BCFG status mirror,
 ;; bpf_attr / vhost_vring_addr records, TAP queue-count, port I/O, TSC sample brackets and PAL_META TSC verdicts.
-(def- check-vmm-leaves-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-vmm-leaves-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w5/vmm-leaves-unit" work "vmm_leaves_unit" plain vmm
     (vmm-leaves-src-p1) (vmm-leaves-src-p2) (vmm-leaves-src-p3) (vmm-leaves-src-p4)))
 
 ;; Wave 7: exercise each host planner directly, including negative paths that are hard to trigger on a live KVM host.
-(def- check-vmm-planners-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-vmm-planners-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/vmm-planners" work "vmm_planners_unit" plain vmm
     (uk-externs alloc)
     (uk-ext-i64
@@ -1364,7 +1414,7 @@
     "    (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) (t (milestones)))))"))
 
 ;; Prepare can run with an unattached TAP. Start must reject that sentinel, then snapshot the attached fd for both rings.
-(def- check-vhost-plans-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-vhost-plans-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w6/vhost-plans" work "vhost_plans_unit" plain vmm
     (uk-externs alloc)
     (uk-ext-i64 (prepare "vmm_plan_vhost_prepare" 12) (start "vmm_plan_vhost_start" 14))
@@ -1386,7 +1436,7 @@
 ;; disjointness across vCPUs, exact range counts (+ 1 + (nv - nq) SPSC ranges when nq < nv), per-vCPU heap shard GPA,
 ;; contiguous owned queue block of the configuration, SPSC control/meta + per-worker slab GPA ownership, and
 ;; out-of-range vCPU indexes (nv, -1) getting 0 ranges.
-(def- check-prefault-partition-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-prefault-partition-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w6/prefault-per-vcpu-partition" work "pf_part_unit" plain vmm
     (uk-externs calloc)
     (uk-ext-i64 (pf-list "vmm_build_prefault_list" 7))
@@ -1443,7 +1493,7 @@
 
 ;; Negative unit test for vmm_guest_layout (Item 6 / Astra M1): flat kernels MUST reject nqueues < ncpu (no helper
 ;; entry path), while accepting flat nqueues >= ncpu and ELF SPSC layouts (is_elf == 1, nqueues < ncpu).
-(def- check-flat-layout-rejects-spsc-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-flat-layout-rejects-spsc-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w6/flat-layout-rejects-spsc" work "flat_spsc_unit" plain vmm
     (uk-externs calloc)
     (uk-ext-i64 (glay "vmm_guest_layout" 6))
@@ -1464,7 +1514,7 @@
 ;;     re-arms pending RX on gen-3 so gen-3 is immediately deliverable (disabling `aos-rdy-set-if-pending` kills test).
 ;; (4) Same stale-slot sequence through REAL `uaw/finish-spsc-one` for pending FIN (RXLEN=0, K-FL-PEERFIN=4) on gen-5,
 ;;     plus negative check that a freed slot (gen=6) is NOT re-armed.
-(def- check-spsc-stale-slot-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-spsc-stale-slot-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w6/spsc-stale-slot-and-ring-full" work "spsc_stale_unit" app os
     "(import web.h1 :as h1)"
     "(import bench_web_handlers :as bwh)"
@@ -1533,7 +1583,7 @@
 ;;     quarantines `cid` (`K-H-ZCNPEND == 1`, `K-H-CFREE == 0`); `aos_spsc_direct_prep` on the closed slot unpins
 ;;     `K-CF-ZCINFL -> 0`, returns `0`, and releases `cid` back to `K-CFREES` (`K-H-CFREE == 1`, `K-H-ZCNPEND == 0`).
 ;; (4) Fallback safety: when `txlen > 0` at submit time, `aos_spsc_submit` sets `direct_dst = 0` (`K-CF-ZCINFL == 0`).
-(def- check-spsc-direct-txb-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-spsc-direct-txb-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/spsc-direct-txb-and-quarantine" work "spsc_direct_txb_unit" app os
     (uk-externs calloc cnew cfree cgen sfin spoll sack smeta)
     (uk-ext-i64 (aos-ssub "aos_spsc_submit" 12) (aos-dprep "aos_spsc_direct_prep" 8) (aos-scons "aos_spsc_cons_seq" 3))
@@ -1597,7 +1647,7 @@
 ;;     and re-enables halt once all secondary ring jobs are acknowledged.
 ;; (3) Non-orphan topologies (`3v1q` `io=0 -> {1, 2}`, `6v2q` `io=0 -> {2, 4}`, `io=1 -> {3, 5}`), non-SPSC (`4v4q -> -1`),
 ;;     and out-of-range `io` (`-1`, `nq`) behave strictly as specified.
-(def- check-spsc-secondary-rings-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-spsc-secondary-rings-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/spsc-secondary-rings-5v3q" work "spsc_sec_unit" app os+vmm
     "(import uk_alienweb :as uaw)"
     (uk-externs calloc spush sfin sack spoll fmt-stats)
@@ -1677,7 +1727,7 @@
 ;;     **CID 64** on the very next turn (raising `MAX-RDY-CHAIN` or removing `K-H-RDYCUR` kills this test).
 ;; (4) Halt-mode `K-H-RDY` non-sleep: non-zero `K-H-RDY` returns `1` from `vnet_rings_pending` and returns `0`
 ;;     immediately from `aos_idle_halt` (both `ndev=1, cap=0` fast path and `ndev=3` general path) without `x64-hlt`.
-(def- check-multidev-fairness-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-multidev-fairness-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w6/multidev-fairness-and-bounded-chain" work "multidev_fair_unit" app os
     "(import uk_alienweb :as uaw)"
     (uk-externs calloc cnew rset poll-any)
@@ -1737,7 +1787,7 @@
 ;; Host unit test: `tx_publish_early` non-blocking KICKMODE-2 early TXA.idx publish + `-1` sentinel handoff to
 ;; `ring_flush`, plus high-bit signed TSC deadline handling across all three poll functions (`aos_net_poll_dev`,
 ;; `aos_net_poll_any`, `aos_net_poll_next` including `ndev=1`).
-(def- check-tx-publish-early-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-tx-publish-early-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7g/tx-publish-early-sentinel" work "tx_pub_early_unit" app os
     (uk-externs calloc flush poll-dev poll-any poll-next)
     (uk-ext-i64 (k-pub-early "tx_publish_early" 2))
@@ -1932,7 +1982,7 @@
 ;;   D) Sibling-queue timer liveness in `aos_net_poll_any` via per-vCPU K-H-POLLSEQ (every 16 calls) under both
 ;;      busy-dev1/quiet-dev0 and all-idle conditions, plus `aos_tcp_step_done_any` `oth != 0` non-bypass (`TXBLK`).
 ;;   E) Non-TSO early TX publish threshold (`K-H-TXPUB >= 2`) in `aos_tcp_step_done_next`.
-(def- check-w7i-hardening-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7i-hardening-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7i/kick-guard-txdefer-rxpoll-timers" work "w7i_harden_unit" app os
     (w7i-harden-src-p1) (w7i-harden-src-p2) (w7i-harden-src-p3)))
 
@@ -1940,7 +1990,7 @@
 ;; `tcp_ack_in` (first sample, steady-state EWMA both directions, min/max RTO clamps, INT64_MAX wrap, backward
 ;; timestamp clamp, and RTTTS clear), and (2) `tcp_emit` inlined small-payload copy vs slow path across lengths
 ;; 0, 1, 7, 8, 31, 32, 1460, 1982 plus circular TX ring wrap-around.
-(def- check-rtt-inline-and-emit-copy-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-rtt-inline-and-emit-copy-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7g/rtt-inline-and-emit-copy" work "rtt_emit_unit" app os
     (uk-externs calloc cnew tpl emit ack-in rxos)
     (uk-emb-helpers w64s eq-bytes)
@@ -1997,7 +2047,7 @@
 ;; (2) copy_s2q (slice-memcpy!): disjoint lengths 0, 1, 31, 32, 33, 4096 with guard bytes intact.
 ;; (3) tcp_emit + tcp_emit_cold: SYN (MSS opt), FIN+ACK, RST, pure ACK, non-template SW checksum, CSUM copied TSO
 ;;     (incl. big-slot exhaustion -> -2 with tx_unalloc restore), and ZC TSO hot vs cold header parity.
-(def- check-w7l-copy-and-emit-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7l-copy-and-emit-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7l/copy-and-tcp-emit-paths" work "w7l_copy_emit_unit" app os
     (uk-externs calloc cnew tpl emit)
     (uk-ext-i64 (k-cfwd "copy_fwd" 5) (k-cs2q "copy_s2q" 6))
@@ -2164,7 +2214,7 @@
 
 ;; Exhaust all 203 (ndev, start, offset) combinations with both a ready view and clean RX (oth == 0).
 ;; Neither blocking flag on the first queue should hide a sibling view or force a busy retry with no TX completion.
-(def- check-w7o-poll-any-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7o-poll-any-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7o/poll-any-rotations-and-blocked-siblings" work "w7o_poll_any_unit" app os
     (uk-externs calloc poll-any)
     "(def- clean-rx ((q i64) (m i64) (n i64) (s i64) (p i64)) -> bool !ffi"
@@ -2198,7 +2248,7 @@
 
 ;; Exercise the single-device spin, halt/SPSC non-spin and timer paths, then isolate the RX sampling stride
 ;; and scale using a controlled start timestamp instead of comparing noisy single-frame execution times.
-(def- check-w7o-poll-next-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7o-poll-next-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7o/poll-next-spin-timer-halt-spsc" work "w7o_poll_next_unit" app os
     (uk-externs calloc cnew poll-next poll-any rxpoll)
     (uk-emb-helpers fill-ff)
@@ -2242,7 +2292,7 @@
 ;; Wave 7O host unit test linked against production `uk_os.o`:
 ;; Verifies strict 100% zero-fill across large 512 KiB poison-and-reuse cycles, partial head/middle/tail unmap
 ;; reuse, and fail-closed `pal_zero_pages(NULL, ...)` handling.
-(def- check-w7o-pal-poison-reuse-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7o-pal-poison-reuse-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7o/pal-poison-and-reuse-zero-fill" work "w7o_pal_poison_unit" plain os
     (uk-externs calloc pal-mmap pal-munmap)
     (uk-ext-i64 (pal-zero "pal_zero_pages" 3))
@@ -2474,14 +2524,14 @@
 ;; - tcp_conn_rx_os: hot pure ACK+RTT, hot 80B RX data, hot pure ACK window update, cold SYN_RCVD->ESTAB
 ;;   handshake ACK, cold peer FIN, cold RST at RCV.NXT free, cold partial ACK, cold OOO + duplicate ACK,
 ;;   cold pipelined RX (tcp_take), cold close-request + incoming data, and cold ACK past SND.MAX.
-(def- check-w7m-tcp-cold-paths-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7m-tcp-cold-paths-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7m/tcp-cold-paths" work "w7m_tcp_cold_unit" app os
     (w7m-cold-src-p1) (w7m-cold-src-p2) (w7m-cold-src-p3)))
 
 ;; Deterministic native -O2 unit test verifying `bwh/build-kv-table-pure` matches the exact naive formula
 ;; `"val-<i>-tier<i&7>"` + 1-byte length + strict zero-pad across every trailing byte of every 32-byte slot
 ;; for all digit-width boundaries and fallback sizes (-5..2097152), plus fail-closed `n = 2097153` rejection.
-(def- check-kv-table-pure-exact ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-kv-table-pure-exact ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/kv-table-pure-exact" work "kv_table_pure_unit" app-o2 none
     "(import bench_web_handlers :as bwh)"
     "(def- zeros-p ((tbl str) (off i64) (k i64)) -> bool"
@@ -2507,7 +2557,7 @@
 
 ;; Production-linked unit test (`uk_os.o`) verifying ready-view RX wrap FIN suppression and K-P-HOST rebinding,
 ;; circular TX ring claim wrap via `aos_tcp_tx_claim_cur`, and partial ZC backpressure + reclaim wake (`zc_busy`/`tx_reclaim`).
-(def- check-ready-claim-wrap-partial-zc ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-ready-claim-wrap-partial-zc ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/ready-claim-wrap-partial-zc" work "ready_claim_wrap_zc_unit" app os
     (uk-externs calloc cnew rset rpop)
     (uk-ext-i64 (aos-claim "aos_tcp_tx_claim_cur" 3))
@@ -2537,7 +2587,7 @@
 ;; Production-linked unit test (`uk_os.o`) verifying 1-frame and 2-frame 16-bit RX used/avail wrap across
 ;; 65535 -> 0 in `rx_poll_os` (including reposted avail entries and published `K-RXA+2`), RX circular wrap
 ;; exposing PEERFIN on tail, and SWS window-reopen pure TCP ACK wire bytes (`flags=0x10`, BE `wnd=1628`).
-(def- check-rx-wrap-and-window-reopen-ack ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-rx-wrap-and-window-reopen-ack ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/rx-wrap-and-window-reopen-ack" work "rx_wrap_window_ack_unit" app os
     (uk-externs calloc cnew rset rxpoll rpop step-done)
     (uk-ext-i64 (aos-rcons "aos_tcp_rx_consume" 4))
@@ -2576,7 +2626,7 @@
 ;; (a) valid owned RX descriptor ("ok") exits cleanly with WIFEXITED && WEXITSTATUS == 0,
 ;; (b) unowned (avail=1) and duplicate (avail=2) RX descriptors die strictly by SIGILL (WIFSIGNALED && WTERMSIG == 4),
 ;; (c) a child calling _exit(132) does NOT satisfy WIFSIGNALED (eliminating exit-code spoofing).
-(def- check-rx-duplicate-and-unowned-trap ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-rx-duplicate-and-unowned-trap ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/rx-duplicate-and-unowned-trap" work "rx_trap_unit" app os
     (uk-externs calloc fork waitpid exit rxpoll)
     "(def- sig-p ((w i64)) -> bool (let ((s (fxand w 127))) (and (fx> s 0) (fx< s 127))))"
@@ -2606,7 +2656,7 @@
 ;; (`virtio_net_hdr` including gso_type=1 / gso_size=mss, Eth, IPv4, TCP, pseudo-csum), TX descriptor chaining,
 ;; and TSO/offload stats counters (`K-S-TSO`, `K-S-TSOB`, `K-S-TXOFF`, `K-S-ZCTX`, `K-S-TX`, `K-S-TXB`) between
 ;; the `K-CONN-TPL` ZC TSO fast path and the generic slow path across mss (1460), mss+1 (1461), 14070, and 16384.
-(def- check-zc-tso-template-parity ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-zc-tso-template-parity ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/zc-tso-template-parity" work "zc_tso_tpl_unit" app os
     (uk-externs calloc cnew tpl emit)
     (uk-emb-helpers eq-bytes)
@@ -2639,7 +2689,7 @@
 ;; jumbo_tx only, never in tso_segs or tso_bytes. A SYN records min(peer MSS, link MTU - 40) while the MSS proper keeps its
 ;; 1460-byte cap; link MTUs below 128 count as 1500. A retransmission timeout lowers the unsegmented limit to the MSS for
 ;; the rest of the connection, but never marks an invalid template (limit 0) valid.
-(def- check-w7r-one-frame-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7r-one-frame-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7r/one-frame-and-link-mtu" work "w7r_one_frame_unit" app os
     (uk-externs calloc free cnew tpl emit)
     (uk-ext-i64 (k-syn "tcp_listen_syn" 5) (k-rto "tcp_rto_fire" 3))
@@ -2700,7 +2750,7 @@
 ;; fixnum) to rt_ffi_write_bytes_slow, which copies with `rep movsq`, and production must reach it: every function of
 ;; uk_alienweb.o that passes 2^28 + 1 (0x80000008) to rt_ffi_write_bytes is a `write-shared` copy, and all six long-body
 ;; writes of uk_alienweb.aln must call one of them.
-(def- check-w7r-write-shared ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7r-write-shared ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((od (sh/exec-timeout 60 nil (list "objdump" "-d" "--no-show-raw-insn" (cat work "/uk_alienweb.o")) nil))
          (dis (if (= (at od 0) 0) (s/split-lines (at od 1)) nil))
          (fns (fns-passing dis "$0x80000008," "" nil nil))
@@ -2763,7 +2813,7 @@
 ;; so guest and host XCR0 match on hosts with nothing else and KVM skips XSETBV around each entry and exit (MPX and AMX
 ;; stay off, narrower modes are unchanged);
 ;; RTM_GETLINK replies yield the TAP's MTU. With /dev/kvm, a pinned vCPU's TSC_AUX must equal the host CPU's value.
-(def- check-w7r-vmm-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-w7r-vmm-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7r/xcr0-tsc-aux-and-tap-mtu" work "w7r_vmm_unit" plain vmm
     (uk-externs alloc open close ioctl pin)
     "(extern-c c-sched-cpu \"sched_getcpu\" () -> i32)"
@@ -2813,7 +2863,7 @@
 ;; (3) exact-fit rejection (14000 B free, response > 14000 B) returns `status == 0` and writes 0 TX bytes,
 ;; (4) full-fit returns `status == 1`, writes exact `head0 + body` to TXB, and returns the committed H1Conn directly
 ;;     with `handled` incremented 1 -> 2 (Opus L-A).
-(def- check-local-w4-fallback-guards ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-local-w4-fallback-guards ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-unit-test "w7/local-w4-fallback-guards" work "local_w4_fb_unit" app os
     "(import web.types :as wt)"
     "(import web.h1 :as h1)"
@@ -2894,7 +2944,7 @@
 
 ;; The hosted entry calls every step through one untyped address table, so the signatures are compared here, and its
 ;; requests, windows, threads, signals and error routing run against scripted steps.
-(def- check-vmm-entry ((work str)) -> bool (!fs-ro !exec !io !try)
+(def- check-vmm-entry ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((hdr (read-file (cat work "/uk_vmm_leaves.h"))) (i (string-find hdr "\nint64_t vmm_x_enter(" 0))
          (params (if (fx< i 0) "?" (sub hdr (fx+ i 20) (fx+ (string-find hdr ";" i) 1))))
          (src (read-file "bench/alien_os/uk_web/uk_vmm_entry.aln")) (a (string-find src "'(\"enter\"" 0))
@@ -2903,15 +2953,15 @@
          (c (sh/exec-timeout 60 nil (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-syscall"
                                           "--allow-static-mut" "-O2" "--verify-ir" "--file" "tests/os/uk_vmm_entry_stub.als"
                                           "--out-obj" stub) nil))
-         (l (sh/exec-timeout 60 nil (list "gcc" "-pthread" "-rdynamic" "-Wl,--defsym=main=uk_vmm_main"
-                                          (cat work "/uk_vmm_entry.o") stub "-ldl" "-o" bin) nil))
+         (l (sh/exec-timeout 60 nil (append (uk-cc) (list "-pthread" "-rdynamic" "-Wl,--defsym=main=uk_vmm_main"
+                                          (cat work "/uk_vmm_entry.o") stub "-ldl" "-o" bin)) nil))
          (r (sh/exec-timeout 20 nil (list bin) nil))
          (faults (fault-errs work (list (cat work "/uk_vmm"))
                    '(("F_MMAP=4096" . "uk_vmm: cannot map the step table (errno 12)")
                      ("F_MMAP=925696" . "uk_vmm: cannot map the VMM arenas (errno 12)")
                      ("F_SYM=vmm_x_prepare" . "uk_vmm: cannot find symbol vmm_x_prepare (errno 0)")))))
     (and (check "w7n/vmm-entry-signatures" (and (= (length names) 20) (equal odd "")) (cat "steps with another signature:" odd))
-         (check "w7n/vmm-entry-unit" (and (= (at r 0) 0) (equal (at r 1) "UK-ENTRY PASS\n"))
+         (check "w7n/vmm-entry-unit" (and (= (at c 0) 0) (= (at l 0) 0) (= (at r 0) 0) (equal (at r 1) "UK-ENTRY PASS\n") (equal (at r 2) ""))
                 (cat (at c 2) (at l 2) "rc=" (str (at r 0)) " " (at r 1) (at r 2)))
          (check "w7n/vmm-entry-faults" (equal faults "") faults))))
 
@@ -2948,7 +2998,7 @@
 
 ;; Wave 7H: Compile-time Linux UAPI struct layout, syscall, ioctl, futex, and errno _Static_assert pin gate
 ;; (the production VMM has no C to carry it).
-(def- check-vmm-uapi-static-asserts ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-vmm-uapi-static-asserts ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (uk-c-unit "w7h/vmm-uapi-static-asserts" work "w7h_uapi_pins" '("-fsyntax-only") none nil
                (cat "#define _GNU_SOURCE\n"
                     "#include <errno.h>\n#include <linux/bpf.h>\n#include <linux/futex.h>\n#include <linux/if.h>\n"
@@ -3027,327 +3077,51 @@
                     "_Static_assert(KVM_PRE_FAULT_MEMORY == 0xc040aed5 && KVM_CAP_PRE_FAULT_MEMORY == 236, \"KVM_PRE_FAULT_MEMORY\");\n"
                     "#endif\n")))
 
+;; Build one tests/os/kvm_hosts driver against the VMM leaves, run it with args, and then lose each
+;; callee-saved register in its wide guards. Guards in extra stay intact, for a leaf that never returns.
+(def- uk-driver ((label str) (work str) (name str) (objs (list str)) (guards (list str)) (extra (list str))
+                  (args (list str))) -> bool (!fs-ro !fs !exec !io !try)
+  (let* ((cc (uk-cc)) (libs (list "-no-pie" "-lpthread" "-lm" "-ldl"))
+         (why (host-link-wide cc work name objs (append guards extra) libs))
+         (r (if (equal why "") (sh/exec-timeout 60 nil (cons (cat work "/" name) args) nil) (vec 1 "" why)))
+         (run (if (null args) nil (list "/bin/sh" "-c" "k=\"$1\"; exec \"$2\" \"$k\"" "sh" (car args))))
+         (faults (if (= (at r 0) 0) (host-guard-faults-wide cc work name objs guards extra libs run)
+                   "the driver did not pass, so its guards went unchecked")))
+    ;; These drivers say everything through their exit code, so any output at all is a surprise.
+    (check label (and (= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "") (equal faults ""))
+           (cat "rc=" (str (at r 0)) " " (at r 1) (at r 2) " " faults))))
+
 ;; Wave 7H: Unit + 4-thread concurrency stress tests for stateful --allow-static-mut VMM leaves and Linux futex
 ;; mutex / reusable generation barrier / mem_ready broadcast / CLI / cal formatter / anon mmap / error paths.
-(def- check-vmm-stateful-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
-  (uk-c-unit "w7h/vmm-stateful-and-futex-unit" work "w7h_state_test" (list "-O2" "-pthread" "-I" work) vmm t
-               (cat "#define _GNU_SOURCE\n"
-                    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include \"uk_vmm_leaves.h\"\n"
-                    "static uint8_t io0[454656], io1[450560];\n"
-                    "#define IO0 io0, (int64_t)sizeof(io0), (int64_t)(uintptr_t)io0\n"
-                    "static volatile int64_t g_cnt = 0;\n"
-                    "static volatile int g_phase[4] = {0, 0, 0, 0}, g_bar_bad = 0;\n"
-                    "static void *mt_worker(void *arg) {\n"
-                    "  int id = (int)(intptr_t)arg;\n"
-                    "  for (int i = 0; i < 20000; i++) {\n"
-                    "    if (vmm_g_lock(IO0, 1) != 0) g_bar_bad = 1;\n"
-                    "    g_cnt++;\n"
-                    "    if (vmm_g_unlock(IO0, 1) != 0) g_bar_bad = 1;\n"
-                    "  }\n"
-                    "  for (int r = 1; r <= 300; r++) {\n"
-                    "    g_phase[id] = r;\n"
-                    "    if (vmm_g_barrier(IO0, 1, 4) != 0) g_bar_bad = 1;\n"
-                    "    for (int t = 0; t < 4; t++) if (g_phase[t] != r) g_bar_bad = 1;\n"
-                    "    if (vmm_g_barrier(IO0, 1, 4) != 0) g_bar_bad = 1;\n"
-                    "  }\n"
-                    "  return NULL;\n"
-                    "}\n"
-                    "#define CFG \"" (cfg-2v2q) "\"\n"
-                    "#define ARG(w, s) vmm_g_arg(w, (const uint8_t *)(s), (int64_t)strlen(s), (int64_t)(uintptr_t)(s))\n"
-                    "/* Applies CFG with slot `slot` replaced by v (0: unchanged). */\n"
-                    "static int64_t cfg_with(int slot, const char *v) {\n"
-                    "  char t[1200], *p = t;\n"
-                    "  for (const char *b = CFG; *b; b += strspn(b, \",\")) {\n"
-                    "    int n = (int)strcspn(b, \",\"), hit = --slot == 0;\n"
-                    "    p += sprintf(p, \"%s%.*s\", p > t ? \",\" : \"\", hit ? 99 : n, hit ? v : b);\n"
-                    "    b += n;\n"
-                    "  }\n"
-                    "  return ARG(3, t);\n"
-                    "}\n"
-                    "int main(void) {\n"
-                    "  /* 1) Bounds/null rejection on vmm_g_init, vmm_g_lock, vmm_g_barrier, vmm_g_info */\n"
-                    "  if (vmm_g_init(io0, 100, (int64_t)(uintptr_t)io0) >= 0) return 1;\n"
-                    "  if (vmm_g_init(io0, (int64_t)sizeof(io0), 0) >= 0) return 2;\n"
-                    "  if (vmm_g_init(IO0) != 0) return 3;\n"
-                    "  if (vmm_g_lock(IO0, 0) >= 0 || vmm_g_lock(IO0, 12) >= 0) return 4;\n"
-                    "  if (vmm_g_barrier(IO0, -1, 2) >= 0 || vmm_g_barrier(IO0, 4, 2) >= 0 || vmm_g_barrier(IO0, 0, 0) >= 0) return 5;\n"
-                    "  if (vmm_g_info(99) != -22 || vmm_g_info(9) != -22) return 6;\n"
-                    "  /* 3) vmm_g_fmt_cal exact half-up 0.1 ns rounding */\n"
-                    "  char cb[64];\n"
-                    "  int64_t n0 = vmm_g_fmt_cal((uint8_t *)cb, 64, 0);\n"
-                    "  if (n0 != 23 || memcmp(cb, \"UK_HOST syscall_ns=0.0\\n\", 23) != 0) return 11;\n"
-                    "  int64_t n1 = vmm_g_fmt_cal((uint8_t *)cb, 64, 11480000);\n"
-                    "  if (n1 != 24 || memcmp(cb, \"UK_HOST syscall_ns=57.4\\n\", 24) != 0) return 12;\n"
-                    "  int64_t n2 = vmm_g_fmt_cal((uint8_t *)cb, 64, 11490000);\n"
-                    "  if (n2 != 24 || memcmp(cb, \"UK_HOST syscall_ns=57.5\\n\", 24) != 0) return 13;\n"
-                    "  int64_t n3 = vmm_g_fmt_cal((uint8_t *)cb, 64, -50);\n"
-                    "  if (n3 != 23 || memcmp(cb, \"UK_HOST syscall_ns=0.0\\n\", 23) != 0) return 14;\n"
-                    "  /* 4) arguments: overlong TAP name, null or surplus argument, malformed or out-of-range configuration slots */\n"
-                    "  char longtap[130]; memset(longtap, 'a', 129); longtap[129] = 0;\n"
-                    "  if (ARG(2, longtap) >= 0 || ARG(1, \"\") >= 0 || ARG(4, \"x\") >= 0 || vmm_g_arg(1, (const uint8_t *)\"/k\", 2, 0) >= 0) return 15;\n"
-                    "  static const struct { int slot; const char *v; } bad[] = {{1, \"x\"}, {1, \"\"}, {75, \"\"}, {75, \"0,0\"}, {5, \"4294967300\"},\n"
-                    "    {3, \"0\"}, {3, \"9\"}, {4, \"0\"}, {4, \"9\"}, {20, \"1024\"}, {28, \"1024\"}, {36, \"2\"}, {44, \"3\"}, {52, \"2\"}, {60, \"4\"},\n"
-                    "    {60, \"1\"}, {61, \"3\"}, {5, \"4294967296\"}, {37, \"0\"}, {36, \"1\"}, {44, \"0\"}, {44, \"2\"}, {45, \"1\"}, {45, \"0\"}, {46, \"2\"}, {52, \"1\"}, {53, \"0\"}};\n"
-                    "  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) if (cfg_with(bad[i].slot, bad[i].v) >= 0) return 16;\n"
-                    "  if (vmm_g_init(IO0) != 0) return 17;\n"
-                    "  if (ARG(1, \"/nonexistent_w7h_kern\") != 0) return 18;\n"
-                    "  if (ARG(2, \"tap0\") != 0) return 19;\n"
-                    "  if (cfg_with(0, \"\") != 0 || vmm_g_calibrate(IO0) != 0) return 22;\n"
-                    "  if (vmm_g_info(0) != 2 || vmm_g_info(1) != 2) return 23;\n"
-                    "  /* 5) Error paths: elf_open bad path returns encoded open error (id=1), restore_link no-op, plan_err -1 */\n"
-                    "  uint8_t hdr[4096];\n"
-                    "  int64_t er = vmm_g_elf_open(IO0, io1, (int64_t)sizeof(io1), (int64_t)(uintptr_t)io1, hdr, 4096, (int64_t)(uintptr_t)hdr);\n"
-                    "  if (er >= 0 || (((uint64_t)-er) >> 12) != 1) return 24;\n"
-                    "  if (vmm_g_restore_link(IO0) != 0) return 25;\n"
-                    "  /* vmm_g_restore_link must hold link_lock (slot 3 @ 452800) through _exit() to prevent tap_th race */\n"
-                    "  if (*(uint32_t *)(io0 + 452800) == 0) return 39;\n"
-                    "  if (vmm_g_init(IO0) != 0) return 40;\n"
-                    "  if (vmm_g_plan_err_msg(-1, (uint8_t *)cb, 64) != -1 || vmm_g_plan_err_msg(8, (uint8_t *)cb, 64) != -1) return 26;\n"
-                    "  if (vmm_g_request_stop() != 0 || vmm_g_mem_ready_broadcast(IO0) != 0) return 27;\n"
-                    "  /* 5b) Signal mask control + error decoding (incl. plan -ENOENT, uninit err_op=-1, short buffer truncation) */\n"
-                    "  if (vmm_g_sigctl(IO0, 99) >= 0 || vmm_g_sigctl(IO0, 0) != 0 || vmm_g_sigctl(IO0, 1) != 0 || vmm_g_sigctl(IO0, 10) != 0) return 35;\n"
-                    "  if (vmm_g_err_decode(-2, -1, (uint8_t *)cb, 64) != -1) return 36;\n"
-                    "  if (vmm_g_err_decode(-((1LL << 12) | 2), -1, (uint8_t *)cb, 64) != 2 || strcmp(cb, \"open kernel\") != 0) return 37;\n"
-                    "  if (vmm_g_err_decode(-22, 0, (uint8_t *)cb, 64) != 22 || strcmp(cb, \"vmm_plan failed\") != 0) return 38;\n"
-                    "  if (vmm_g_err_decode(-2, 0, (uint8_t *)cb, 64) != 2 || strcmp(cb, \"vmm_plan failed\") != 0) return 41;\n"
-                    "  char tiny[8];\n"
-                    "  if (vmm_g_err_decode(-22, 99, (uint8_t *)tiny, 8) != 22 || strcmp(tiny, \"vmm_pla\") != 0) return 42;\n"
-                    "  if (vmm_g_err_decode(-22, 0, (uint8_t *)tiny, 1) != -1) return 43;\n"
-                    "  /* 6) 4-thread futex mutex + 300-round reusable 2-phase futex barrier stress test */\n"
-                    "  if (vmm_g_init(IO0) != 0) return 28;\n"
-                    "  pthread_t th[4];\n"
-                    "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, mt_worker, (void *)(intptr_t)i) != 0) return 29;\n"
-                    "  for (int i = 0; i < 4; i++) if (pthread_join(th[i], NULL) != 0) return 30;\n"
-                    "  if (g_cnt != 80000 || g_bar_bad != 0) return 31;\n"
-                    "  /* 7) Atomic claim_exit first call succeeds */\n"
-                    "  if (vmm_g_claim_exit() != 0) return 32;\n"
-                    "  return 0;\n"
-                    "}\n")))
+(def- check-vmm-stateful-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
+  (uk-driver "w7h/vmm-stateful-and-futex-unit" work "w7h_state_test"
+             (list (host-aln work "uk_state") (host-als work "uk_state_workers") (host-als work "kit")
+                   (cat work "/uk_vmm_leaves.o"))
+             (list "vmm_g_init" "vmm_g_lock" "vmm_g_unlock" "vmm_g_barrier" "vmm_g_info" "vmm_g_fmt_cal" "vmm_g_arg"
+                   "vmm_g_calibrate" "vmm_g_elf_open" "vmm_g_restore_link" "vmm_g_plan_err_msg" "vmm_g_request_stop"
+                   "vmm_g_mem_ready_broadcast" "vmm_g_sigctl" "vmm_g_err_decode" "vmm_g_claim_exit")
+             nil (list (cfg-2v2q))))
 
-;; Wave 7N: host-linked unit test of the uk_vmm_main.aln leaves: errno texts against glibc strerror, error lines,
-;; /proc/self/cmdline argument parsing, spawn order, completion words, memory windows, and the exit step (message, exit
-;; code, single winner among racing threads).
-(def- check-vmm-main-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
-  (uk-c-unit "w7n/vmm-main-unit" work "w7n_main_test" (list "-O2" "-pthread" "-I" work) vmm t
-               (cat "#define _GNU_SOURCE\n"
-                    "#include <pthread.h>\n#include <stdint.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
-                    "#include \"uk_vmm_leaves.h\"\n"
-                    "static struct { _Alignas(64) uint8_t a[454656], b[450560], c[16384], d[4096]; } io;\n"
-                    "#define A0 (int64_t)(uintptr_t)&io\n"
-                    "#define IO0 io.a, (int64_t)sizeof(io.a), A0\n"
-                    "static int64_t step(__typeof__(vmm_x_enter) *f, int64_t id, int64_t r) {\n"
-                    "  return f(io.a, sizeof(io.a), io.b, sizeof(io.b), io.c, sizeof(io.c), io.d, sizeof(io.d), A0, 0, 0, 0, 0, id, r);\n"
-                    "}\n"
-                    "static int64_t cli(const char *s, int64_t n) {\n"
-                    "  if (vmm_g_init(IO0) != 0) return -99;\n"
-                    "  return vmm_x_cli((const uint8_t *)s, n, (int64_t)(uintptr_t)s);\n"
-                    "}\n"
-                    "#define CLI(s) cli(s, (int64_t)sizeof(s))\n#define CFG \"" (cfg-2v2q) "\"\n"
-                    "static int line_is(int64_t r, int64_t k, const char *want) {\n"
-                    "  char b[256] = {0};\n"
-                    "  int64_t n = vmm_x_fmt_err((uint8_t *)b, 256, r, k);\n"
-                    "  return n == (int64_t)strlen(want) && memcmp(b, want, (size_t)n) == 0;\n"
-                    "}\n"
-                    "static volatile int g_seen;\n"
-                    "static void *waiter(void *arg) {\n"
-                    "  (void)arg;\n"
-                    "  if (vmm_x_join(IO0, 16) == 0 && g_seen == 1) __atomic_fetch_add(&g_seen, 1, __ATOMIC_SEQ_CST);\n"
-                    "  return NULL;\n"
-                    "}\n"
-                    "static void *starter(void *arg) { usleep(20000); (void)step(vmm_x_enter, (intptr_t)arg, 0); return NULL; }\n"
-                    "static void *quitter(void *arg) { (void)step(vmm_x_exit, (intptr_t)arg, -281474976710656 - 40 - (intptr_t)arg); return NULL; }\n"
-                    "/* Exit status and stderr text of step 2 in a child. */\n"
-                    "static int exit_case(int64_t id, int64_t r, int racers, char *msg, size_t cap) {\n"
-                    "  int p[2], st = 0;\n"
-                    "  if (pipe(p) != 0) return -1;\n"
-                    "  pid_t c = fork();\n"
-                    "  if (c == 0) {\n"
-                    "    dup2(p[1], 2); close(p[0]); close(p[1]);\n"
-                    "    pthread_t th[4];\n"
-                    "    for (int i = 0; i < racers; i++) pthread_create(&th[i], NULL, quitter, (void *)(intptr_t)i);\n"
-                    "    if (racers) for (;;) pause();\n"
-                    "    (void)step(vmm_x_exit, id, r);\n"
-                    "    _exit(99);\n"
-                    "  }\n"
-                    "  close(p[1]);\n"
-                    "  size_t n = 0; ssize_t g;\n"
-                    "  while (n + 1 < cap && (g = read(p[0], msg + n, cap - 1 - n)) > 0) n += (size_t)g;\n"
-                    "  msg[n] = 0; close(p[0]);\n"
-                    "  waitpid(c, &st, 0);\n"
-                    "  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;\n"
-                    "}\n"
-                    "int main(void) {\n"
-                    "  char b[256];\n"
-                    "  /* 1) errno texts equal strerror, including the gaps and values past the table */\n"
-                    "  for (int e = 0; e < 200; e++) {\n"
-                    "    memset(b, 0, sizeof(b));\n"
-                    "    int64_t n = vmm_put_strerror((uint8_t *)b, 256, 3, e);\n"
-                    "    if (n != 3 + (int64_t)strlen(strerror(e)) || strcmp(b + 3, strerror(e)) != 0) return 1;\n"
-                    "  }\n"
-                    "  /* 2) error lines: with errno, without, vhost plan error, already reported */\n"
-                    "  if (vmm_g_init(IO0) != 0) return 9;\n"
-                    "  if (!line_is(-((1LL << 12) | 2), -1, \"uk_vmm: open kernel: No such file or directory\\n\")) return 2;\n"
-                    "  if (!line_is(-(9LL << 12), -1, \"uk_vmm: KVM API version mismatch\\n\")) return 3;\n"
-                    "  if (!line_is(-22, 0, \"uk_vmm: vmm_plan failed: Invalid argument\\n\")) return 4;\n"
-                    "  if (!line_is(-2, -1, \"\")) return 5;\n"
-                    "  if (!line_is(-((78LL << 12) | 11), -1, \"uk_vmm: pthread_create vcpu: Resource temporarily unavailable\\n\")) return 6;\n"
-                    "  /* 3) command lines (sizeof includes the final NUL, as in /proc/self/cmdline) */\n"
-                    "  if (cli(\"\", 0) != -1 || CLI(\"vmm\") != -1 || CLI(\"vmm\\0/k\\0tap0\") != -1) return 10;\n"
-                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG) != 0 || vmm_g_info(0) != 2 || vmm_g_info(1) != 2) return 11;\n"
-                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG \"\\0x\") != -1 || CLI(\"vmm\\0\\0tap0\\0\" CFG) != -1) return 12;\n"
-                    "  if (CLI(\"vmm\\0/k\\0\\0\" CFG) != -1 || CLI(\"vmm\\0/k\\0tap0\\0\" CFG \",0\") != -1) return 13;\n"
-                    "  static const char s[] = \"vmm\\0/k\\0tap0\\0\" CFG;\n"
-                    "  if (cli(s, sizeof(s) - 1) != -1) return 15;\n"
-                    "  /* 4) spawn order */\n"
-                    "  static const int8_t want[] = {16, 17, 8, 9, 10, -1};\n"
-                    "  int64_t last = -1;\n"
-                    "  for (int i = 0; i < 6; i++) if ((last = vmm_x_next_role(last, 3, 2)) != want[i]) return 20;\n"
-                    "  if (vmm_x_next_role(0, 3, 2) != 1 || vmm_x_next_role(1, 3, 2) != -2 || vmm_x_next_role(15, 8, 8) != -1) return 21;\n"
-                    "  static const int8_t first[] = {10, 10, 10, 10, 10, 10, 10, 10, 20, 20, 20, 20, 20, 20, 20, 20, 14, 16, 3};\n"
-                    "  for (int i = 0; i < 19; i++) if (step(vmm_x_enter, i, 0) != first[i]) return 22;\n"
-                    "  /* 5) completion words: join blocks until done, then any number of joins return */\n"
-                    "  if (vmm_g_init(IO0) != 0) return 30;\n"
-                    "  pthread_t th[4];\n"
-                    "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, waiter, NULL) != 0) return 31;\n"
-                    "  usleep(20000);\n"
-                    "  if (g_seen != 0) return 32;\n"
-                    "  g_seen = 1;\n"
-                    "  if (vmm_x_done(IO0, 16) != 0 || vmm_x_done(IO0, 19) >= 0 || vmm_x_join(IO0, -1) >= 0) return 33;\n"
-                    "  for (int i = 0; i < 4; i++) if (pthread_join(th[i], NULL) != 0) return 34;\n"
-                    "  if (g_seen < 2 || vmm_x_join(IO0, 16) != 0) return 35;\n"
-                    "  /* 5b) a role whose thread never ran a step ends the wait with its own error, a late one does not */\n"
-                    "  static const struct { int8_t id; const char *msg; } role[] = {{16, \"uk_vmm: TAP thread did not start\\n\"},\n"
-                    "    {17, \"uk_vmm: ELF thread did not start\\n\"}, {8, \"uk_vmm: prepare thread did not start\\n\"},\n"
-                    "    {9, \"uk_vmm: prepare thread did not start\\n\"}, {0, \"uk_vmm: vcpu thread did not start\\n\"},\n"
-                    "    {1, \"uk_vmm: vcpu thread did not start\\n\"}};\n"
-                    "  for (int i = 0; i < 6; i++) {\n"
-                    "    if (vmm_g_init(IO0) != 0) return 36;\n"
-                    "    for (int j = 0; j < 6; j++) if (j != i) (void)step(vmm_x_enter, role[j].id, 0);\n"
-                    "    if (!line_is(vmm_x_all_started(IO0, 2, 2, 0), -1, role[i].msg)) return 37;\n"
-                    "    if (pthread_create(&th[0], NULL, starter, (void *)(intptr_t)role[i].id) != 0) return 38;\n"
-                    "    if (vmm_x_all_started(IO0, 2, 2, 60) != 0 || pthread_join(th[0], NULL) != 0) return 39;\n"
-                    "  }\n"
-                    "  if (vmm_x_all_started(IO0, 0, 2, 0) >= 0 || vmm_x_all_started(IO0, 9, 2, 0) >= 0 || vmm_x_all_started(IO0, 2, 9, 0) >= 0) return 43;\n"
-                    "  /* step 5 makes that check before it waits for any role */\n"
-                    "  if (CLI(\"vmm\\0/k\\0tap0\\0\" CFG) != 0 || !line_is(step(vmm_x_memory, 18, 0), -1, role[4].msg)) return 44;\n"
-                    "  if (vmm_g_init(IO0) != 0) return 45;\n"
-                    "  /* 6) windows are empty until their owner published them; the signal handler tolerates that */\n"
-                    "  for (int i = 0; i < 20; i++) for (int w = 0; w < 4; w++) if (vmm_x_win(i, w) != 0) return 40;\n"
-                    "  uint8_t run[64] = {0};\n"
-                    "  if (vmm_x_on_signal(15) != 0 || vmm_x_signal(10, (int64_t)run, 64) != 0 || run[1] != 0) return 41;\n"
-                    "  if (vmm_x_signal(2, (int64_t)run, 64) != 0 || run[1] != 1 || run[0] != 0 || run[2] != 0) return 42;\n"
-                    "  /* 7) exit step: message and code, silent exits, plan errors of a queue, one winner among threads */\n"
-                    "  if (exit_case(18, -((1LL << 12) | 13), 0, b, 256) != 1 || strcmp(b, \"uk_vmm: open kernel: Permission denied\\n\") != 0) return 50;\n"
-                    "  if (exit_case(18, -281474976710656 - 77, 0, b, 256) != 77 || b[0] != 0) return 51;\n"
-                    "  if (exit_case(18, -281474976710656, 0, b, 256) != 0 || b[0] != 0) return 52;\n"
-                    "  if (exit_case(9, -22 - (2LL << 32), 0, b, 256) != 1 || strstr(b, \": Invalid argument\\n\") == NULL) return 53;\n"
-                    "  if (exit_case(17, -2, 0, b, 256) != 1 || b[0] != 0) return 54;\n"
-                    "  int rc = exit_case(0, 0, 4, b, 256);\n"
-                    "  return rc >= 40 && rc < 44 && b[0] == 0 ? 0 : 55;\n"
-                    "}\n")))
 
-;; Wave 7L: Deterministic, wall-clock-free host-linked unit test of vmm_sys_halt_wait fast-RX/TX recheck
-;; against uk_vmm_leaves.o. Preloads c0 with 1 on fast-wake cases and verifies c0 stays UNDRAINED (== 1)
-;; to prove poll() was skipped deterministically, and verifies c0 IS drained / wakes==0 on blocking cases:
-;; (A) RX used idx != K-H-RXLAST wakes immediately (c0 undrained) AFTER flushing deferred TX kick;
-;; (B) RX idle + txwait set (K-H-TXBLK) + TX used idx != K-H-TXLAST wakes immediately (c0 undrained);
-;; (C) RX idle + txwait NOT set + TX used idx != K-H-TXLAST does NOT falsely short-circuit (blocks/drains c0);
-;; (D) RX idle + txwait set (K-H-ZCWAIT) + TX idle (TXU == TXLAST != RXLAST) does NOT short-circuit (blocks/drains c0);
-;; (E) Multi-queue lo=2, hi=5 with unconfigured hole k=3 and noisy unconfigured k=0,3, ready RX on k=4;
-;; (F) 16-bit wraparound & upper-bit masking: RXLAST=0x10000/TXLAST=0x20005 idle blocks, RXLAST=0xFFFF->RXU=0 fast-wakes.
-(def- check-w7l-halt-fast-recheck-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
-  (uk-c-unit "w7l/vmm-halt-fast-recheck" work "w7l_halt_recheck" '("-O2") vmm t
-                   (cat "#define _GNU_SOURCE\n"
-                   "#include <errno.h>\n"
-                   "#include <stdint.h>\n"
-                   "#include <string.h>\n"
-                   "#include <sys/eventfd.h>\n"
-                   "#include <sys/mman.h>\n"
-                   "#include <unistd.h>\n"
-                   "extern int64_t vmm_sys_halt_wait(int64_t, int64_t, uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,\n"
-                   "                                 uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);\n"
-                   "static void w32(uint8_t *p, int o, uint32_t v) { memcpy(p + o, &v, 4); }\n"
-                   "static void w16(uint8_t *p, int o, uint16_t v) { memcpy(p + o, &v, 2); }\n"
-                   "static void w64(uint8_t *p, int o, uint64_t v) { memcpy(p + o, &v, 8); }\n"
-                   "static uint64_t r64(const uint8_t *p, int o) { uint64_t v; memcpy(&v, p + o, 8); return v; }\n"
-                   "static int preload(int fd) { uint64_t one = 1; return write(fd, &one, 8) == 8 ? 0 : -1; }\n"
-                   "static int drain_eq(int fd, uint64_t want) { uint64_t v = 0; return read(fd, &v, 8) == 8 && v == want; }\n"
-                   "static int is_empty(int fd) { uint64_t v = 0; return read(fd, &v, 8) == -1 && errno == EAGAIN; }\n"
-                   "int main(void) {\n"
-                   "  static uint8_t mem[32768], dm[288], vs[96], cp[8], scr[288];\n"
-                   "  int ec0 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), ec1 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);\n"
-                   "  int ek1 = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);\n"
-                   "  if (ec0 < 0 || ec1 < 0 || ek1 < 0) return 1;\n"
-                   "  int64_t vi = (1LL << 40);\n"
-                   "  /* Case A: RX ready + deferred TX kick flushed, preloaded ec0 stays UNDRAINED (==1) */\n"
-                   "  memset(mem, 0, sizeof(mem)); memset(dm, 0, sizeof(dm)); memset(vs, 0, sizeof(vs));\n"
-                   "  w32(dm, 256, 1); w32(dm, 12, 0xffffffffu); w32(dm, 16, (uint32_t)ek1);\n"
-                   "  w32(dm, 20, (uint32_t)ec0); w32(dm, 24, (uint32_t)ec1);\n"
-                   "  w64(mem, 720, 1); w16(mem, 12290, 1); w64(mem, 80, 0);\n"
-                   "  if (preload(ec0) != 0) return 10;\n"
-                   "  int64_t rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                                 dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 1 || r64(mem, 720) != 0 || !drain_eq(ek1, 1) || !drain_eq(ec0, 1)) return 2;\n"
-                   "  /* Case B: RX idle (5==5), txwait set (K-H-TXBLK=1), TX ready (3!=2), preloaded ec0 stays UNDRAINED */\n"
-                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
-                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w64(mem, 560, 1); w16(mem, 24578, 3); w64(mem, 104, 2);\n"
-                   "  if (preload(ec0) != 0) return 11;\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 1 || !drain_eq(ec0, 1)) return 3;\n"
-                   "  /* Case C: RX idle (5==5), txwait NOT set, TX differs (3!=2) -> NO false short-circuit */\n"
-                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
-                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w16(mem, 24578, 3); w64(mem, 104, 2);\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 0) return 4;\n"
-                   "  if (preload(ec0) != 0) return 12;\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 1 || !is_empty(ec0)) return 5;\n"
-                   "  /* Case D: txwait armed (K-H-ZCWAIT=1), RX idle (5==5), TX idle (7==7, != RXLAST) -> MUST block & drain */\n"
-                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
-                   "  w16(mem, 12290, 5); w64(mem, 80, 5); w64(mem, 1544, 1); w16(mem, 24578, 7); w64(mem, 104, 7);\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 0) return 6;\n"
-                   "  if (preload(ec0) != 0) return 13;\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 1 || !is_empty(ec0)) return 7;\n"
-                   "  /* Case F: upper bits in RXLAST/TXLAST masked to u16 (idle blocks), 0xFFFF->0 wrap fast-wakes */\n"
-                   "  memset(mem, 0, sizeof(mem)); memset(vs, 0, sizeof(vs));\n"
-                   "  w16(mem, 12290, 0); w64(mem, 80, 0x10000ULL); w64(mem, 560, 1); w16(mem, 24578, 5); w64(mem, 104, 0x20005ULL);\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 0) return 8;\n"
-                   "  w64(mem, 80, 0xffffULL); w16(mem, 12290, 0);\n"
-                   "  if (preload(ec0) != 0) return 14;\n"
-                   "  rc = vmm_sys_halt_wait(vi, 0, mem, sizeof(mem), (int64_t)(uintptr_t)mem,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 1 || !drain_eq(ec0, 1)) return 9;\n"
-                   "  /* Case E: multi-queue lo=2, hi=5, configured[2]=1, hole configured[3]=0, configured[4]=1, noisy k=0,3 */\n"
-                   "  size_t msz = 5ULL << 23;\n"
-                   "  uint8_t *mm = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-                   "  if (mm == MAP_FAILED) return 15;\n"
-                   "  memset(dm, 0, sizeof(dm)); memset(vs, 0, sizeof(vs));\n"
-                   "  w32(dm, 256 + 2 * 4, 1); w32(dm, 2 * 32 + 20, (uint32_t)ec0); w32(dm, 2 * 32 + 24, (uint32_t)ec1);\n"
-                   "  w32(dm, 256 + 4 * 4, 1); w32(dm, 4 * 32 + 20, (uint32_t)ec0); w32(dm, 4 * 32 + 24, (uint32_t)ec1);\n"
-                   "  w16(mm + (0ULL << 23), 12290, 9); w16(mm + (3ULL << 23), 12290, 9);\n"
-                   "  int64_t vim = (2LL << 32) | (5LL << 40);\n"
-                   "  rc = vmm_sys_halt_wait(vim, 0, mm, (int64_t)msz, (int64_t)(uintptr_t)mm,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  if (rc != 0 || r64(vs, 32) != 0) { munmap(mm, msz); return 16; }\n"
-                   "  w16(mm + (4ULL << 23), 12290, 1);\n"
-                   "  if (preload(ec0) != 0) { munmap(mm, msz); return 17; }\n"
-                   "  rc = vmm_sys_halt_wait(vim, 0, mm, (int64_t)msz, (int64_t)(uintptr_t)mm,\n"
-                   "                         dm, sizeof(dm), vs, sizeof(vs), cp, 4, scr, sizeof(scr), (int64_t)(uintptr_t)scr);\n"
-                   "  int ok_e = (rc == 0 && r64(vs, 32) == 1 && drain_eq(ec0, 1));\n"
-                   "  munmap(mm, msz); close(ec0); close(ec1); close(ek1);\n"
-                   "  return ok_e ? 0 : 18;\n"
-                   "}\n")))
+;; Wave 7N: the uk_vmm_main.aln leaves in uk_main.aln, from errno texts and command lines through spawn order,
+;; completion words and windows to the exit step's message, code and single winner among racing threads.
+(def- check-vmm-main-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
+  (uk-driver "w7n/vmm-main-unit" work "w7n_main_test"
+             (list (host-aln work "uk_main") (host-als work "uk_main_workers") (host-als work "kit")
+                   (cat work "/uk_vmm_leaves.o"))
+             (list "vmm_g_init" "vmm_g_info" "vmm_put_strerror" "vmm_x_fmt_err" "vmm_x_cli" "vmm_x_next_role"
+                   "vmm_x_enter" "vmm_x_memory" "vmm_x_done" "vmm_x_join" "vmm_x_all_started" "vmm_x_win"
+                   "vmm_x_signal" "vmm_x_on_signal")
+             (list "vmm_x_exit") (list (cfg-2v2q))))
 
-;; Source fragment 1 for `w7e/vmm-sys-unit`: externs, `SysCtx` struct, and shared helpers.
+
+;; Wave 7L: vmm_sys_halt_wait's fast receive and transmit recheck in uk_halt.aln. A preloaded call fd stays
+;; undrained on a fast wake, which proves poll never ran, and drains on the cases that must block.
+(def- check-w7l-halt-fast-recheck-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
+  (uk-driver "w7l/vmm-halt-fast-recheck" work "w7l_halt_recheck"
+             (list (host-aln work "uk_halt") (cat work "/uk_vmm_leaves.o"))
+             (list "vmm_sys_halt_wait") nil nil))
+
 (def- vmm-sys-src-p1 () -> str
   (uk-lines
     (uk-externs calloc mmap munmap open close read fcntl eventfd pipe getpid clk ioctl pin)
@@ -3378,6 +3152,11 @@
     "  (if (fx>= b 8) -1 (if (not (fx= (fxand v (fxshl 1 b)) 0)) (fx+ base b) (find-bit v base (fx+ b 1)))))"
     "(def first-cpu ((mask i64) (i i64)) -> i64 !ffi"
     "  (if (fx>= i 128) -1 (let ((v (ffi-read-u8 mask i))) (if (fx= v 0) (first-cpu mask (fx+ i 1)) (find-bit v (fxshl i 3) 0)))))"
+    "(def set-single ((m i64) (cpu i64)) -> i64 !ffi"
+    "  (let ((z (fill m 0 128 0)) (b (fxshr cpu 3)) (v (fxshl 1 (fxand cpu 7)))) (ffi-write-u8 m b v) 0))"
+    "(def host-pin-honored ((sav i64) (want i64) (scr i64) (cpu i64)) -> i64 !ffi"
+    "  (let* ((_s (set-single want cpu)) (_p (c-setaff 0 128 want)) (_g (c-getaff 0 128 scr))"
+    "         (h (if (eq-bytes scr want 0 128) 1 0)) (_r (c-setaff 0 128 sav))) h))"
     "(def probe-fd ((dnp i64)) -> i64 !ffi (let ((f (c-open dnp 0 0))) (if (>= f 0) (c-close f) 0) f))"
     "(def err-is ((scr i64) (id i64) (cap i64) (want str)) -> bool !ffi"
     "  (let ((n (s-errmsg id scr cap))) (and (fx= n (len want)) (equal (ffi-read-str scr n) want))))"))
@@ -3425,14 +3204,27 @@
     "  (let* ((ts (sysctx-ts ctx)) (scr (sysctx-scr ctx)) (dnp (sysctx-dnp ctx)) (msg (sysctx-msg ctx))"
     "         (orig (sysctx-orig ctx)) (sav (sysctx-sav ctx)) (pfds (sysctx-pfds ctx)) (want (c-calloc 1 128))"
     "         ;; 6. pin_cpu: invalid CPUs return -EINVAL (-22), 0xa5-filled orig returns 0 when pinned."
+    "         ;; Probe sched_setaffinity directly via libc BEFORE any leaf call, then restore the mask."
+    "         ;; The post-leaf getaffinity is never read as proof the host honors pins: the leaf itself pins."
     "         (ga0 (c-getaff 0 128 sav)) (c0 (first-cpu sav 0))"
+    "         (pre-honored (if (>= c0 0) (host-pin-honored sav want scr c0) 0))"
+    "         ;; want still holds the single-CPU mask the probe restored sav from, so this says exactly"
+    "         ;; whether the leaf below has a repin to do. It has to be read before the leaf overwrites want."
+    "         (masks-differ (not (eq-bytes sav want 0 128)))"
     "         (_ff (fill orig 0 128 255)) (p-ok (if (>= c0 0) (s-pin c0 orig 128 orig want 128 want) -99))"
-    "         (eq-sav (eq-bytes sav orig 0 128))"
+    "         (eq-sav (eq-bytes sav orig 0 128)) (_ga1 (c-getaff 0 128 scr)) (honored (eq-bytes scr want 0 128))"
     "         (_fa (fill orig 0 128 165)) (p-alr (if (>= c0 0) (s-pin c0 orig 128 orig want 128 want) -99))"
     "         (eq-wnt (eq-bytes want orig 0 128)) (_rst (c-setaff 0 128 sav))"
     "         (ok6 (and (fx= (s-pin -1 orig 128 orig want 128 want) -22) (fx= (s-pin 1024 orig 128 orig want 128 want) -22)"
     "                   (fx= (s-pin 9999 orig 128 orig want 128 want) -22) (fx= (s-pin 0 orig 64 orig want 128 want) -22)"
-    "                   (fx= ga0 0) (>= c0 0) (or (fx= p-ok 0) (fx= p-ok 1)) eq-sav (fx= p-alr 0) eq-wnt (fx= _rst 0)))"
+    "                   (fx= ga0 0) (>= c0 0) eq-sav (fx= _rst 0)"
+    "                   ;; The return value is fully determined: differing masks mean the leaf repinned,"
+    "                   ;; which is exactly 1, and an already pinned thread is exactly 0. Accepting either"
+    "                   ;; value here would let a leaf that never repins pass on every multi-CPU host."
+    "                   (fx= p-ok (if masks-differ 1 0))"
+    "                   ;; When the pre-leaf host probe honors sched_setaffinity, enforce the strict rule."
+    "                   (if (fx= pre-honored 1) (and (fx= p-alr 0) eq-wnt honored)"
+    "                       (or (and (fx= p-alr 0) eq-wnt honored) (fx= p-alr 1)))))"
     "         ;; 7. poll_until + real SIGALRM -EINTR retry with verified sig_atomic_t counter."
     "         (_pp (c-pipe pfds)) (pr (ffi-read-u32 pfds 0)) (pw (ffi-read-u32 pfds 4))"
     "         (pl-bad (s-poll -1 1 999999999999999 scr 64 scr)) (pl-exp (s-poll pr 1 1 scr 64 scr))"
@@ -3569,25 +3361,14 @@
 ;; with sig_atomic_t hit counter), run_plan + plan_ok error name, prefault_range, abstract TAP claim + EADDRINUSE,
 ;; drain_queue EOF/data + O_NONBLOCK restore, load_image_body bounds + fd-close + >16 KiB ELF tail,
 ;; error-path FD leak checks (tap_open_and_attach, vhost_open_prep, vcpu_create_early), and halt_wait eventfd drain.
-(def- check-vmm-sys-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-vmm-sys-unit ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((tmpf (cat work "/w7e_io_probe.bin"))
          (bigf (cat work "/w7e_bigtail.elf"))
-         (sigc (cat work "/w7e_sig.c"))
-         (sigo (cat work "/w7e_sig.o"))
+         (sigo (host-als work "uk_sig"))
          (eb (read-file (cat work "/uk_alienweb.elf")))
          (bigsz (+ (len eb) 20480))
-         (_wb (write-file bigf (cat eb (s/repeat "0" 20480))))
-         (_ws (write-file sigc
-                (uk-lines
-                  "#include <signal.h>"
-                  "#include <stdint.h>"
-                  "static volatile sig_atomic_t sigalrm_hits;"
-                  "static void on_sigalrm(int s) { (void)s; sigalrm_hits++; }"
-                  "int64_t w7e_sigalrm_handler(void) { return (int64_t)(uintptr_t)on_sigalrm; }"
-                  "int64_t w7e_sigalrm_hits(void) { return (int64_t)sigalrm_hits; }")))
-         (cs (sh/exec-timeout 30 nil (list (sh/which "gcc") "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                           "-c" sigc "-o" sigo) nil)))
-    (and (check "w7e/vmm-sys-unit-sighelper" (= (at cs 0) 0) (cat (at cs 1) (at cs 2)))
+         (_wb (write-file bigf (cat eb (s/repeat "0" 20480)))))
+    (and (check "w7e/vmm-sys-unit-sighelper" (not (s/starts-with sigo "FAIL:")) sigo)
          (uk-unit-test "w7e/vmm-sys-unit" work "vmm_sys_unit" plain (list (cat work "/uk_vmm_leaves.o") sigo)
            (vmm-sys-src-p1) (vmm-sys-src-p2) (vmm-sys-src-p3) (vmm-sys-src-p4 bigf bigsz) (vmm-sys-src-p5 tmpf)))))
 
@@ -3746,21 +3527,21 @@
           (write-file path (bytes-from-tvec v1 0 n))
           (write-bad-elfs-loop base n ph work (fx+ id 1)))))))
 
-;; Compile Alien source `src` to a host x86-64-linux executable `work/name` via `--out-obj` + `gcc`.
-(def- build-host-bin ((work str) (name str) (src str)) -> bool (!fs-ro !fs !exec)
+;; Compile Alien source `src` to a host x86-64-linux executable `work/name` via `--out-obj` and the resolved CC.
+(def- build-host-bin ((work str) (name str) (src str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((sf (cat work "/" name ".aln"))
          (of (cat work "/" name ".o"))
          (bf (cat work "/" name))
          (_w (write-file sf src))
          (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj" of "--file" sf) nil))
          (l (if (= (at c 0) 0)
-              (sh/exec-timeout 60 nil (list (sh/which "gcc") of "-lpthread" "-lm" "-o" bf) nil)
+              (sh/exec-timeout 60 nil (append (uk-cc) (list of "-lpthread" "-lm" "-o" bf)) nil)
               c)))
     (and (= (at c 0) 0) (= (at l 0) 0))))
 
 ;; Build the 4 tiny 1-instruction hardware triple-fault ELF64 test guests, 16 Pure-Alien malformed ELF64 fixtures,
 ;; and a Pure-Alien TAP queue holder binary inside `work` (zero embedded C anywhere in this test suite).
-(def- prep-security-fixtures ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- prep-security-fixtures ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((f-ro "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -655360 1) (return 0))\n")
          (f-tx "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -1048576 1) (return 0))\n")
          (f-gd "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -1310720 1) (return 0))\n")
@@ -3912,7 +3693,7 @@
        "exit $R"))
 
 ;; Pure-Alien UDP flood sender (`udp_burst N SIZE`: N non-blocking SIZE-byte datagrams to 10.0.0.22:9).
-(def- prep-udp-burst ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- prep-udp-burst ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (build-host-bin work "udp_burst"
     (uk-lines
       (uk-externs socket)
@@ -3929,7 +3710,7 @@
 ;; 10.0.0.22:18080, sends 3 pipelined GET /table/1..3 requests without draining, pauses 30 ms, drains in 2 KiB chunks
 ;; spaced by 2 ms, unconditionally validates all 3 "HTTP/1.1 200 OK" status lines, Content-Length headers, exact body
 ;; concatenation (41808 bytes), and 0 trailing stream bytes, then writes the concatenated bodies to OUT.
-(def- prep-pipe-slow ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- prep-pipe-slow ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (build-host-bin work "pipe_slow"
     (uk-lines
       (uk-externs socket recv close)
@@ -4620,14 +4401,14 @@
            (and (= (at r 0) rc) (equal (s/trim (at r 2)) (cat "uk_wire_probe: " msg)))
            (cat "rc=" (str (at r 0)) " " (at r 2)))))
 
-(def- check-wire-probe ((work str)) -> bool (!fs-ro !exec !io)
+(def- check-wire-probe ((work str)) -> bool (!fs-ro !exec !io !try)
   (let* ((bin (cat work "/uk_wire_probe"))
          (obj (cat bin ".o"))
          (po (sh/exec-timeout 600 nil (list "build/alien" "--strict-types" "--target" "x86-64-linux" "-O2" "--verify-ir"
                                             "--lib-dir" "lib" "--file" "bench/alien_os/uk_web/uk_wire_probe.aln"
                                             "--out-obj" obj) nil))
          (p (if (= (at po 0) 0)
-              (sh/exec-timeout 60 nil (list (sh/which "gcc") obj "-lpthread" "-lm" "-o" bin) nil) po))
+              (sh/exec-timeout 60 nil (append (uk-cc) (list obj "-lpthread" "-lm" "-o" bin)) nil) po))
          (huge (s/repeat "9" 20)))
     (and (check "build/wire-probe" (= (at p 0) 0) (at p 2))
          (uk-all-with (check-wire-arg bin)
@@ -4858,19 +4639,27 @@
     (and alienweb linux)))
 
 ;; Entry: run AArch64 parity and KVM-free checks; require KVM prerequisites only for the live KVM suites.
-;; --require-kvm makes absence of those prerequisites a failure.
+;; --require-kvm makes absence of those prerequisites a failure. Strict mode (--no-skip, ALIEN_NO_SKIP or
+;; ALIEN_STRICT_TESTS) fails on a missing compiler or binutils, while an unavailable KVM stays a skip. Plain
+;; CI=true/CI=1 does not fail on the missing compiler: the suite prints [SKIP] and exits 0. The
+;; compiler is resolved first, so an invalid CC makes no temporary directory at all.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (require (and (pairp args) (equal (car args) "--require-kvm")))
-         (have-host (and (sh/which "gcc") (sh/which "readelf") (sh/which "nm") (sh/which "objdump")))
+         (require (not (null (member "--require-kvm" args))))
+         (cres (cc-or-skip))
+         ;; The VMM build script needs gcc itself, while CC chooses the host tests' compiler.
+         (have-host (and (eq (at cres 0) 'ok) (sh/which "gcc") (sh/which "readelf") (sh/which "nm") (sh/which "objdump")))
          (have-kvm (and have-host (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")
                         (sh/which "go") (sh/which "unshare") (sh/which "nsenter") (sh/which "ip") (sh/which "tc")
                         (sh/which "curl"))))
     (cond
+      ((eq (at cres 0) 'err) (print-err (cat "FAIL: invalid CC: " (at cres 1))) 1)
+      ((and (strict-p) (not have-host))
+       (print-err "FAIL: a C compiler, gcc, readelf, nm and objdump are required in strict mode") 1)
       ((not (or (equal (sh/getenv "UK_WEB_IN_NS") "1") (run-a64-alienweb))) 1)
       ((not have-kvm)
        (let ((kf-ok (if have-host (sh/with-temp-dir "uk-web-unit" run-kvm-free-only)
-                      (progn (print "[SKIP] uk_web KVM-free unit suite: gcc/binutils unavailable") t))))
+                      (progn (print "[SKIP] uk_web KVM-free unit suite: compiler, gcc or binutils unavailable") t))))
          (print "[SKIP] uk_web live KVM suites: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, unshare, nsenter, ip, tc, or curl unavailable")
          (if (or require (not kf-ok)) 1 0)))
       ((equal (sh/getenv "UK_WEB_IN_NS") "1") (verdict (sh/with-temp-dir "uk-web-test" run-all)))

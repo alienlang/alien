@@ -1,0 +1,143 @@
+;;; tests/os/kvm_hosts/uk_state.aln -- Stateful VMM leaves and their futex synchronization, host linked.
+;;; The suite passes the 2v2q configuration in, so this file can't drift from the one its other cases use. Exit
+;;; codes name the check that failed, exactly as they did before. Every leaf call goes through its guard, the
+;;; ones in uk_state_workers.als included.
+
+(extern-c g-init "guard_vmm_g_init" ((io i64) (n i64) (a i64)) -> i64)
+(extern-c g-lock "guard_vmm_g_lock" ((io i64) (n i64) (a i64) (slot i64)) -> i64)
+(extern-c g-barrier "guard_vmm_g_barrier" ((io i64) (n i64) (a i64) (id i64) (c i64)) -> i64)
+(extern-c g-info "guard_vmm_g_info" ((w i64)) -> i64)
+(extern-c g-fmt-cal "guard_vmm_g_fmt_cal" ((o i64) (n i64) (e i64)) -> i64)
+(extern-c g-arg "guard_vmm_g_arg" ((w i64) (v i64) (n i64) (a i64)) -> i64)
+(extern-c g-calibrate "guard_vmm_g_calibrate" ((io i64) (n i64) (a i64)) -> i64)
+(extern-c g-elf-open "guard_vmm_g_elf_open" ((io i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+(extern-c g-restore "guard_vmm_g_restore_link" ((io i64) (n i64) (a i64)) -> i64)
+(extern-c g-plan-err "guard_vmm_g_plan_err_msg" ((k i64) (o i64) (n i64)) -> i64)
+(extern-c g-stop "guard_vmm_g_request_stop" () -> i64)
+(extern-c g-broadcast "guard_vmm_g_mem_ready_broadcast" ((io i64) (n i64) (a i64)) -> i64)
+(extern-c g-sigctl "guard_vmm_g_sigctl" ((io i64) (n i64) (a i64) (m i64)) -> i64)
+(extern-c g-err-decode "guard_vmm_g_err_decode" ((r i64) (k i64) (o i64) (n i64)) -> i64)
+(extern-c g-claim "guard_vmm_g_claim_exit" () -> i64)
+(extern-c w-setup "ukw_state_setup" ((io i64)) -> i64)
+(extern-c w-count "ukw_state_count" ((x i64)) -> i64)
+(extern-c w-bad "ukw_state_bad" ((x i64)) -> i64)
+(extern-c t-create "pthread_create" ((th i64) (a i64) (fn i64) (arg i64)) -> i32)
+(extern-c t-join "pthread_join" ((th u64) (o i64)) -> i32)
+
+;; The first slot at or after i. Leading commas are swallowed as in the C cfg_with loop
+;; (for (b = CFG; *b; b += strspn(b, ","))), so consecutive or trailing commas carry no empty slot.
+(def- skip-commas ((v str) (i i64)) -> i64
+  (let ((n (len v)))
+    (if (or (fx>= i n) (not (fx= (byte v i) 44))) i (skip-commas v (fx+ i 1)))))
+
+;; The comma-separated slots from i on.
+(def- split ((v str) (i i64)) -> (list str)
+  (let* ((at (skip-commas v i)) (n (len v)))
+    (if (fx>= at n) nil
+      (let ((j (string-find v "," at)))
+        (if (fx< j 0) (list (sub v at n)) (cons (sub v at j) (split v (fx+ j 1))))))))
+
+;; n copies of "a" as a list, so joining them stays linear instead of recopying a growing string.
+(def- repeat-a ((n i64)) -> str (string-join (repeat-a-list n nil) ""))
+;; n more copies of "a" in front of acc.
+(def- repeat-a-list ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-a-list (fx- n 1) (cons "a" acc))))
+
+;; A NUL-terminated copy the leaves can read by address.
+(def- cstr ((v str)) -> int !ffi
+  (let ((p (ffi-alloc-buf (fx+ (len v) 1)))) (ffi-write-bytes p (len v) v) (ffi-write-u8 p (len v) 0) p))
+
+;; Feeds v to configuration word w.
+(def- arg ((w i64) (v str)) -> i64 !ffi
+  (let ((p (cstr v))) (g-arg w p (len v) p)))
+
+;; The slots from i on, with the one-based slot replaced.
+(def- replace-slot ((xs (list str)) (i i64) (slot i64) (v str)) -> (list str)
+  (cond ((null xs) nil)
+        ((fx= i slot) (cons v (replace-slot (cdr xs) (fx+ i 1) slot v)))
+        (t (cons (car xs) (replace-slot (cdr xs) (fx+ i 1) slot v)))))
+
+;; Applies the configuration with one-based slot replaced by v, or unchanged for slot 0.
+(def- cfg-with ((cfg str) (slot i64) (v str)) -> i64 !ffi
+  (arg 3 (if (fx= slot 0) cfg (string-join (replace-slot (split cfg 0) 1 slot v) ","))))
+
+;; Every malformed or out-of-range configuration must be refused.
+(def- bad-cfgs ((cfg str) (xs (list (pair i64 str)))) -> bool !ffi
+  (or (null xs) (and (< (cfg-with cfg (car (car xs)) (cdr (car xs))) 0) (bad-cfgs cfg (cdr xs)))))
+
+;; The first n comma-separated slots of v, in order. With n below the slot count this is the short
+;; configuration with one slot too few (strspn would stop the same way at the shorter text).
+(def- take-slots ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-slots (cdr xs) (fx- n 1)))))
+
+;; A configuration with one slot too few (74 for a 75-slot block) must be refused, like the C check.
+(def- short-cfg-refused ((cfg str)) -> bool !ffi
+  (let ((short (string-join (take-slots (split cfg 0) 74) ",")))
+    (and (fx= (length (split short 0)) 74) (< (arg 3 short) 0))))
+
+;; The NUL-terminated text at p, which is how the error decoder leaves its message.
+(def- text ((p int) (n i64)) -> str !ffi
+  (if (or (fx= n 64) (fx= (ffi-read-u8 p n) 0)) (ffi-read-str p n) (text p (fx+ n 1))))
+
+;; Starts or joins threads i..3, answering whether every call worked.
+(def- threads ((th int) (body int) (i i64) (start bool)) -> bool !ffi
+  (or (fx= i 4)
+      (and (fx= (if start (t-create (ffi-ptr-add th (fx* i 8)) 0 body i) (t-join (ffi-read-u64 th (fx* i 8)) 0)) 0)
+           (threads th body (fx+ i 1) start))))
+
+;; Every stateful and futex case over the configuration passed in, or the case that failed.
+(def xa-cli-main () -> i64 (!ffi !io !exec)
+  (let ((argv (sys-argv)))
+    (if (not (fx= (length argv) 2)) 2
+      (let* ((cfg (cadr argv)) (io (ffi-alloc-buf 454656)) (io1 (ffi-alloc-buf 450560)) (cb (ffi-alloc-buf 64))
+             (hdr (ffi-alloc-buf 4096)) (tiny (ffi-alloc-buf 8)) (th (ffi-alloc-buf 32)))
+        (cond
+          ((>= (g-init io 100 io) 0) 1)
+          ((>= (g-init io 454656 0) 0) 2)
+          ((not (fx= (g-init io 454656 io) 0)) 3)
+          ((or (>= (g-lock io 454656 io 0) 0) (>= (g-lock io 454656 io 12) 0)) 4)
+          ((or (>= (g-barrier io 454656 io -1 2) 0) (>= (g-barrier io 454656 io 4 2) 0)
+               (>= (g-barrier io 454656 io 0 0) 0)) 5)
+          ((or (not (fx= (g-info 99) -22)) (not (fx= (g-info 9) -22))) 6)
+          ;; Calibration formatting rounds half up at a tenth of a nanosecond.
+          ((let ((n (g-fmt-cal cb 64 0))) (not (and (fx= n 23) (equal (ffi-read-str cb 23) "UK_HOST syscall_ns=0.0\n")))) 11)
+          ((let ((n (g-fmt-cal cb 64 11480000)))
+             (not (and (fx= n 24) (equal (ffi-read-str cb 24) "UK_HOST syscall_ns=57.4\n")))) 12)
+          ((let ((n (g-fmt-cal cb 64 11490000)))
+             (not (and (fx= n 24) (equal (ffi-read-str cb 24) "UK_HOST syscall_ns=57.5\n")))) 13)
+          ((let ((n (g-fmt-cal cb 64 -50))) (not (and (fx= n 23) (equal (ffi-read-str cb 23) "UK_HOST syscall_ns=0.0\n")))) 14)
+          ((or (>= (arg 2 (repeat-a 129)) 0) (>= (arg 1 "") 0) (>= (arg 4 "x") 0)
+               (>= (g-arg 1 (cstr "/k") 2 0) 0)) 15)
+          ((not (and (bad-cfgs cfg '((1 . "x") (1 . "") (75 . "") (75 . "0,0") (5 . "4294967300") (3 . "0") (3 . "9")
+                                (4 . "0") (4 . "9") (20 . "1024") (28 . "1024") (36 . "2") (44 . "3") (52 . "2")
+                                (60 . "4") (60 . "1") (61 . "3") (5 . "4294967296") (37 . "0") (36 . "1")
+                                (44 . "0") (44 . "2") (45 . "1") (45 . "0") (46 . "2") (52 . "1") (53 . "0")))
+                              (short-cfg-refused cfg))) 16)
+          ((not (fx= (g-init io 454656 io) 0)) 17)
+          ((not (fx= (arg 1 "/nonexistent_w7h_kern") 0)) 18)
+          ((not (fx= (arg 2 "tap0") 0)) 19)
+          ((or (not (fx= (cfg-with cfg 0 "") 0)) (not (fx= (g-calibrate io 454656 io) 0))) 22)
+          ((or (not (fx= (g-info 0) 2)) (not (fx= (g-info 1) 2))) 23)
+          ((let ((er (g-elf-open io 454656 io io1 450560 io1 hdr 4096 hdr)))
+             (or (>= er 0) (not (= (fxshr (fx- 0 er) 12) 1)))) 24)
+          ((not (fx= (g-restore io 454656 io) 0)) 25)
+          ;; Restoring the link holds link_lock through the exit, so the TAP thread can't race it.
+          ((fx= (ffi-read-u32 io 452800) 0) 39)
+          ((not (fx= (g-init io 454656 io) 0)) 40)
+          ((or (not (fx= (g-plan-err -1 cb 64) -1)) (not (fx= (g-plan-err 8 cb 64) -1))) 26)
+          ((or (not (fx= (g-stop) 0)) (not (fx= (g-broadcast io 454656 io) 0))) 27)
+          ((or (>= (g-sigctl io 454656 io 99) 0) (not (fx= (g-sigctl io 454656 io 0) 0))
+               (not (fx= (g-sigctl io 454656 io 1) 0)) (not (fx= (g-sigctl io 454656 io 10) 0))) 35)
+          ((not (fx= (g-err-decode -2 -1 cb 64) -1)) 36)
+          ((or (not (fx= (g-err-decode -4098 -1 cb 64) 2)) (not (equal (text cb 0) "open kernel"))) 37)
+          ((or (not (fx= (g-err-decode -22 0 cb 64) 22)) (not (equal (text cb 0) "vmm_plan failed"))) 38)
+          ((or (not (fx= (g-err-decode -2 0 cb 64) 2)) (not (equal (text cb 0) "vmm_plan failed"))) 41)
+          ((or (not (fx= (g-err-decode -22 99 tiny 8) 22)) (not (equal (ffi-read-str tiny 7) "vmm_pla"))
+               (not (fx= (ffi-read-u8 tiny 7) 0))) 42)
+          ((not (fx= (g-err-decode -22 0 tiny 1) -1)) 43)
+          ((not (fx= (g-init io 454656 io) 0)) 28)
+          ((not (threads th (w-setup io) 0 t)) 29)
+          ((not (threads th 0 0 nil)) 30)
+          ((or (not (fx= (w-count 0) 80000)) (not (fx= (w-bad 0) 0))) 31)
+          ((not (fx= (g-claim) 0)) 32)
+          (t 0))))))
