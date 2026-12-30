@@ -1,0 +1,238 @@
+;;; Probe semver_range_checked range parsing, satisfies, and comparator emitter.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import semver_range_checked :as sr)
+(import str :as s)
+
+;; Largest fixnum for limits that do not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Build bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Copy n bytes from src at soff to dst at doff.
+(def- copy-u8 ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-u8 (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Buffer with 0x5a sentinels around txt.
+(def- wrapped ((txt str) (pre i64) (suf i64)) -> !u8-vec
+  (let* ((d (u8 txt))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (u8-vec-make (fx+ (fx+ pre n) suf) 90)))
+    (copy-u8 v pre d 0 0 n)))
+
+;; True iff all bytes in v[i..end) equal val.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Accumulate slice bytes into a string buffer.
+(def- slice-loop ((v &u8-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i end) sb (slice-loop v (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Byte slice starting at off with length n.
+(def- bytes-slice ((v &u8-vec) (off i64) (n i64)) -> str
+  (strbuf-to-str (slice-loop v off (fx+ off n) (strbuf-new n))))
+
+;; Join slot values of a 10-slot meta with colons.
+(def- slots10 ((m &i64-vec)) -> str
+  (cat (str (i64-vec-ref m 0)) ":" (str (i64-vec-ref m 1)) ":" (str (i64-vec-ref m 2)) ":"
+       (str (i64-vec-ref m 3)) ":" (str (i64-vec-ref m 4)) ":" (str (i64-vec-ref m 5)) ":"
+       (str (i64-vec-ref m 6)) ":" (str (i64-vec-ref m 7)) ":" (str (i64-vec-ref m 8)) ":"
+       (str (i64-vec-ref m 9))))
+
+;; Accumulate slot values from i to mlen for short metas.
+(def- slot-loop ((m &i64-vec) (i i64) (mlen i64) (acc str)) -> str
+  (if (fx>= i mlen) acc
+    (slot-loop m (fx+ i 1) mlen (cat acc (if (fx= i 0) "" ":") (str (i64-vec-ref m i))))))
+
+;; Validate txt at 0 with flags and caps, printing slots and verdicts.
+(def- val-case ((txt str) (flags i64) (ml i64) (mcl i64) (mco i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sr/srange-validate-into b 0 (u8-vec-len b) flags ml mcl mco m)))
+    (cat (slots10 m2) ":" (str (sr/srange-validate b 0 (u8-vec-len b) flags ml mcl mco)) ":"
+         (if (sr/srange-valid? b 0 (u8-vec-len b) flags ml mcl mco) "1" "0") ":"
+         (str (sr/srange-meta-rc m2)))))
+
+;; Validate txt wrapped at nonzero start, printing slots and verdicts.
+(def- val-case-sp ((txt str) (flags i64) (pre i64)) -> str
+  (let* ((b (wrapped txt pre 4))
+         (n (len txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sr/srange-validate-into b pre (fx+ pre n) flags (top) (top) (top) m)))
+    (cat (slots10 m2) ":" (str (sr/srange-meta-rc m2)))))
+
+;; Validate with explicit start and end, printing slots.
+(def- val-bounds ((txt str) (st i64) (en i64) (flags i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sr/srange-validate-into b st en flags (top) (top) (top) m)))
+    (cat (slots10 m2) ":" (str (sr/srange-meta-rc m2)))))
+
+;; Satisfies ver txt against candidate ver, printing slots and predicate.
+(def- sat-ver ((txt str) (cand str) (flags i64)) -> str
+  (let* ((b (u8 txt))
+         (v (u8 cand))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sr/srange-satisfies-ver-into b 0 (u8-vec-len b) flags (top) (top) (top) v 0 (u8-vec-len v) m)))
+    (cat (slots10 m2) ":" (if (sr/srange-satisfies-ver? b 0 (u8-vec-len b) flags (top) (top) (top) v 0 (u8-vec-len v)) "1" "0"))))
+
+;; Satisfies tuple range against major/minor/patch, printing slots and predicate.
+(def- sat-tuple ((txt str) (flags i64) (maj i64) (min i64) (pat i64) (haspre bool)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sr/srange-satisfies-into b 0 (u8-vec-len b) flags (top) (top) (top) maj min pat haspre m)))
+    (cat (slots10 m2) ":" (if (sr/srange-satisfies? b 0 (u8-vec-len b) flags (top) (top) (top) maj min pat haspre) "1" "0"))))
+
+;; Short meta validate case, printing length and slots.
+(def- val-short ((txt str) (flags i64) (mlen i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make mlen 777))
+         ((m2 !i64-vec) (sr/srange-validate-into b 0 (u8-vec-len b) flags (top) (top) (top) m)))
+    (cat (str (i64-vec-len m2)) ":" (slot-loop m2 0 mlen "") ":" (str (sr/srange-meta-rc m2)))))
+
+;; Read slot 8 of a 10-slot meta after setting it to rc.
+(def- meta-rc-case ((rc i64)) -> str
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make 10 777) 8 rc)))
+    (str (sr/srange-meta-rc m))))
+
+;; Emit comp at wp with spare extra, returning size, hex, and guard verdict.
+(def- emit-wp ((op i64) (maj i64) (min i64) (pat i64) (wp i64) (spare i64)) -> str
+  (let ((sz (sr/srange-comp-wire-size op maj min pat)))
+    (cond
+      ((fx< sz 0) (cat (str sz) ":neg"))
+      ((fx< spare 0)
+       (let* ((tot (fx+ wp (fx+ sz spare)))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (sr/srange-emit-comp-into dst wp op maj min pat))
+              (unt (all-u8-eq? d2 0 tot 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      (t
+       (let* ((cap (fx+ sz spare))
+              (tot (fx+ wp cap))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (sr/srange-emit-comp-into dst wp op maj min pat))
+              (pre-ok (all-u8-eq? d2 0 wp 90))
+              (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+              (body (bytes-slice d2 wp sz)))
+         (cat (str sz) ":" (s/bytes-to-hex body) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad")))))))
+
+;; Emit comp with a destination of length total at wp.
+(def- emit-len ((op i64) (maj i64) (min i64) (pat i64) (wp i64) (total i64)) -> str
+  (let* ((sz (sr/srange-comp-wire-size op maj min pat))
+         ((dst !u8-vec) (u8-vec-make total 90))
+         ((d2 !u8-vec) (sr/srange-emit-comp-into dst wp op maj min pat))
+         (unt (all-u8-eq? d2 0 total 90)))
+    (cat (str sz) ":" (if unt "untouched" (s/bytes-to-hex (bytes-slice d2 wp sz))))))
+
+;; Print one row.
+(def- row ((label str) (val str)) -> nil !io
+  (print (cat label "=" val)))
+
+;; Main probe printing every row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (row "flag-or" (str (sr/FLAG_ALLOW_OR)))
+    (row "flag-caret" (str (sr/FLAG_ALLOW_CARET_TILDE)))
+    (row "flag-wild" (str (sr/FLAG_ALLOW_WILDCARD)))
+    (row "flag-hyphen" (str (sr/FLAG_ALLOW_HYPHEN)))
+    (row "op-eq" (str (sr/OP_EQ)))
+    (row "op-gt" (str (sr/OP_GT)))
+    (row "op-ge" (str (sr/OP_GE)))
+    (row "op-lt" (str (sr/OP_LT)))
+    (row "op-le" (str (sr/OP_LE)))
+    (row "op-caret" (str (sr/OP_CARET)))
+    (row "op-tilde" (str (sr/OP_TILDE)))
+    (row "meta-len" (str (i64-vec-len (sr/srange-meta-new))))
+    (row "meta-rc-new" (str (sr/srange-meta-rc (sr/srange-meta-new))))
+    (row "meta-rc-n11" (meta-rc-case -11))
+    (row "meta-rc-n12" (meta-rc-case -12))
+    (row "meta-rc-1" (meta-rc-case 1))
+    (row "flags0" (if (sr/srange-flags-valid? 0) "1" "0"))
+    (row "flags15" (if (sr/srange-flags-valid? 15) "1" "0"))
+    (row "flags16" (if (sr/srange-flags-valid? 16) "1" "0"))
+    (row "flags-neg" (if (sr/srange-flags-valid? -1) "1" "0"))
+    (row "err-0" (sr/srange-err-msg 0))
+    (row "err-n1" (sr/srange-err-msg -1))
+    (row "err-n2" (sr/srange-err-msg -2))
+    (row "err-n3" (sr/srange-err-msg -3))
+    (row "err-n4" (sr/srange-err-msg -4))
+    (row "err-n5" (sr/srange-err-msg -5))
+    (row "err-n6" (sr/srange-err-msg -6))
+    (row "err-n7" (sr/srange-err-msg -7))
+    (row "err-n8" (sr/srange-err-msg -8))
+    (row "err-n9" (sr/srange-err-msg -9))
+    (row "err-n10" (sr/srange-err-msg -10))
+    (row "err-n11" (sr/srange-err-msg -11))
+    (row "err-unknown" (sr/srange-err-msg -12))
+    (row "val-bare" (val-case "1.2.3" 0 (top) (top) (top)))
+    (row "val-eq" (val-case "=1.2.3" 0 (top) (top) (top)))
+    (row "val-gt" (val-case ">1.2.3" 0 (top) (top) (top)))
+    (row "val-ge" (val-case ">=1.2.3" 0 (top) (top) (top)))
+    (row "val-lt" (val-case "<1.2.3" 0 (top) (top) (top)))
+    (row "val-le" (val-case "<=1.2.3" 0 (top) (top) (top)))
+    (row "val-caret-ok" (val-case "^1.2.3" 2 (top) (top) (top)))
+    (row "val-caret-ref" (val-case "^1.2.3" 0 (top) (top) (top)))
+    (row "val-tilde-ok" (val-case "~1.2.3" 2 (top) (top) (top)))
+    (row "val-tilde-ref" (val-case "~1.2.3" 0 (top) (top) (top)))
+    (row "val-star-ok" (val-case "*" 4 (top) (top) (top)))
+    (row "val-star-ref" (val-case "*" 0 (top) (top) (top)))
+    (row "val-partial" (val-case "1" 4 (top) (top) (top)))
+    (row "val-partial2" (val-case "1.2" 4 (top) (top) (top)))
+    (row "val-x" (val-case "1.x" 4 (top) (top) (top)))
+    (row "val-or-ok" (val-case "1.2.3 || 2.0.0" 1 (top) (top) (top)))
+    (row "val-or-ref" (val-case "1.2.3 || 2.0.0" 0 (top) (top) (top)))
+    (row "val-hyphen-ok" (val-case "1.2.3 - 2.0.0" 8 (top) (top) (top)))
+    (row "val-hyphen-ref" (val-case "1.2.3 - 2.0.0" 0 (top) (top) (top)))
+    (row "val-pre" (val-case "1.2.3-alpha" 0 (top) (top) (top)))
+    (row "val-build" (val-case "1.2.3+build" 0 (top) (top) (top)))
+    (row "val-pre-build" (val-case "1.2.3-alpha+001" 0 (top) (top) (top)))
+    (row "val-comma" (val-case ">=1.0.0, <2.0.0" 0 (top) (top) (top)))
+    (row "val-space" (val-case "  1.2.3  " 0 (top) (top) (top)))
+    (row "val-leadzero" (val-case "01.2.3" 0 (top) (top) (top)))
+    (row "val-pre-leadzero" (val-case "1.2.3-01" 0 (top) (top) (top)))
+    (row "val-empty" (val-case "" 0 (top) (top) (top)))
+    (row "val-empty-or" (val-case "1.2.3 ||" 1 (top) (top) (top)))
+    (row "val-dbl-eq" (val-case "==1.2.3" 0 (top) (top) (top)))
+    (row "val-v-prefix" (val-case "v1.2.3" 0 (top) (top) (top)))
+    (row "val-non-trailing" (val-case "1.x.3" 4 (top) (top) (top)))
+    (row "val-len-ok" (val-case "1.2.3" 0 5 (top) (top)))
+    (row "val-len-over" (val-case "1.2.30" 0 5 (top) (top)))
+    (row "val-clauses-ok" (val-case "1.0.0 || 2.0.0" 1 (top) 2 (top)))
+    (row "val-clauses-over" (val-case "1.0.0 || 2.0.0 || 3.0.0" 1 (top) 2 (top)))
+    (row "val-comps-ok" (val-case ">=1.0.0 <2.0.0" 0 (top) (top) 2))
+    (row "val-comps-over" (val-case ">=1.0.0 <2.0.0 <3.0.0" 0 (top) (top) 2))
+    (row "val-bounds-oob" (val-bounds "1.2.3" 0 6 0))
+    (row "val-bounds-neg" (val-bounds "1.2.3" -1 4 0))
+    (row "val-bounds-rev" (val-bounds "1.2.3" 3 1 0))
+    (row "val-flags16" (val-case "1.2.3" 16 (top) (top) (top)))
+    (row "val-nonfirst" (val-case-sp "1.2.3" 0 5))
+    (row "val-nonfirst-err" (val-case-sp "01.2.3" 0 5))
+    (row "val-short9" (val-short "1.2.3" 0 9))
+    (row "sat-ver-eq" (sat-ver "1.2.3" "1.2.3" 0))
+    (row "sat-ver-miss" (sat-ver "1.2.3" "1.2.4" 0))
+    (row "sat-ver-caret" (sat-ver "^1.2.3" "1.5.0" 2))
+    (row "sat-ver-pre" (sat-ver ">=1.2.3-alpha" "1.2.3" 0))
+    (row "sat-ver-bad-cand" (sat-ver "1.2.3" "01.2.3" 0))
+    (row "sat-tuple-eq" (sat-tuple "1.2.3" 0 1 2 3 nil))
+    (row "sat-tuple-miss" (sat-tuple "1.2.3" 0 1 2 4 nil))
+    (row "sat-tuple-caret" (sat-tuple "^1.2.3" 2 1 5 0 nil))
+    (row "sat-tuple-premiss" (sat-tuple "1.2.3-alpha" 0 1 2 3 nil))
+    (row "emit-eq" (emit-wp 0 1 2 3 0 0))
+    (row "emit-caret" (emit-wp 5 1 2 3 0 0))
+    (row "emit-exact" (emit-wp 2 10 20 30 0 0))
+    (row "emit-spare" (emit-wp 2 10 20 30 0 4))
+    (row "emit-short" (emit-wp 2 10 20 30 0 -1))
+    (row "emit-wp5" (emit-wp 2 10 20 30 5 0))
+    (row "emit-wp5-short" (emit-wp 2 10 20 30 5 -1))
+    (row "emit-wp-neg" (emit-len 2 10 20 30 -1 32))
+    (row "emit-wp-oob" (emit-len 2 10 20 30 32 32))
+    (row "emit-bad-op" (emit-len 7 10 20 30 0 32))
+    (print "complete")
+    0))

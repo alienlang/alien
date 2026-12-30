@@ -1,0 +1,204 @@
+;;; Probe logfmt_checked line validation, pair scanning, and pair emitter.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import logfmt_checked :as lf)
+(import str :as s)
+
+;; Largest fixnum for limits that do not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Build bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Copy n bytes from src at soff to dst at doff.
+(def- copy-u8 ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-u8 (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Buffer with 0x5a sentinels around txt.
+(def- wrapped ((txt str) (pre i64) (suf i64)) -> !u8-vec
+  (let* ((d (u8 txt))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (u8-vec-make (fx+ (fx+ pre n) suf) 90)))
+    (copy-u8 v pre d 0 0 n)))
+
+;; True iff all bytes in v[i..end) equal val.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Accumulate slice bytes into a string buffer.
+(def- slice-loop ((v &u8-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i end) sb (slice-loop v (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Byte slice starting at off with length n.
+(def- bytes-slice ((v &u8-vec) (off i64) (n i64)) -> str
+  (strbuf-to-str (slice-loop v off (fx+ off n) (strbuf-new n))))
+
+;; Join slot values of a 10-slot meta with colons.
+(def- slots10 ((m &i64-vec)) -> str
+  (cat (str (i64-vec-ref m 0)) ":" (str (i64-vec-ref m 1)) ":" (str (i64-vec-ref m 2)) ":"
+       (str (i64-vec-ref m 3)) ":" (str (i64-vec-ref m 4)) ":" (str (i64-vec-ref m 5)) ":"
+       (str (i64-vec-ref m 6)) ":" (str (i64-vec-ref m 7)) ":" (str (i64-vec-ref m 8)) ":"
+       (str (i64-vec-ref m 9))))
+
+;; Join slot values of a 6-slot pair with colons.
+(def- pair6 ((m &i64-vec)) -> str
+  (cat (str (i64-vec-ref m 0)) ":" (str (i64-vec-ref m 1)) ":" (str (i64-vec-ref m 2)) ":"
+       (str (i64-vec-ref m 3)) ":" (str (i64-vec-ref m 4)) ":" (str (i64-vec-ref m 5))))
+
+;; Accumulate slot values from i to mlen for short metas.
+(def- slot-loop ((m &i64-vec) (i i64) (mlen i64) (acc str)) -> str
+  (if (fx>= i mlen) acc
+    (slot-loop m (fx+ i 1) mlen (cat acc (if (fx= i 0) "" ":") (str (i64-vec-ref m i))))))
+
+;; Validate txt at 0 with budgets and flags, printing slots and verdicts.
+(def- val-case ((txt str) (ml i64) (mp i64) (mkl i64) (mvl i64) (flags i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (lf/logfmt-validate-into b 0 (u8-vec-len b) ml mp mkl mvl flags m)))
+    (cat (slots10 m2) ":" (str (lf/logfmt-validate b 0 (u8-vec-len b) ml mp mkl mvl flags)) ":"
+         (if (lf/logfmt-valid? b 0 (u8-vec-len b) ml mp mkl mvl flags) "1" "0") ":"
+         (str (lf/logfmt-meta-rc m2)) ":" (str (lf/logfmt-meta-err-offset m2)))))
+
+;; Validate txt wrapped at nonzero start, printing slots and verdicts.
+(def- val-case-sp ((txt str) (flags i64) (pre i64)) -> str
+  (let* ((b (wrapped txt pre 4))
+         (n (len txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (lf/logfmt-validate-into b pre (fx+ pre n) (top) (top) (top) (top) flags m)))
+    (cat (slots10 m2) ":" (str (lf/logfmt-meta-rc m2)) ":" (str (lf/logfmt-meta-err-offset m2)))))
+
+;; Validate with explicit start and end, printing slots.
+(def- val-bounds ((txt str) (st i64) (en i64) (flags i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (lf/logfmt-validate-into b st en (top) (top) (top) (top) flags m)))
+    (cat (slots10 m2) ":" (str (lf/logfmt-meta-rc m2)) ":" (str (lf/logfmt-meta-err-offset m2)))))
+
+;; Next pair at pos, printing pair slots.
+(def- pair-case ((txt str) (pos i64) (flags i64)) -> str
+  (let* ((b (u8 txt))
+         ((out !i64-vec) (i64-vec-make 6 777))
+         ((out2 !i64-vec) (lf/logfmt-next-pair-into b pos (u8-vec-len b) flags out)))
+    (pair6 out2)))
+
+;; Short meta validate case, printing length and slots.
+(def- val-short ((txt str) (flags i64) (mlen i64)) -> str
+  (let* ((b (u8 txt))
+         ((m !i64-vec) (i64-vec-make mlen 777))
+         ((m2 !i64-vec) (lf/logfmt-validate-into b 0 (u8-vec-len b) (top) (top) (top) (top) flags m)))
+    (cat (str (i64-vec-len m2)) ":" (slot-loop m2 0 mlen "") ":" (str (lf/logfmt-meta-rc m2)))))
+
+;; Emit key/value at wp with spare extra, returning size, hex, and guard verdict.
+(def- emit-wp ((key str) (val str) (flags i64) (wp i64) (spare i64)) -> str
+  (let* ((k (u8 key))
+         (v (u8 val))
+         (sz (lf/logfmt-pair-wire-size k 0 (u8-vec-len k) v 0 (u8-vec-len v) flags)))
+    (cond
+      ((fx< sz 0) (cat (str sz) ":neg"))
+      ((fx< spare 0)
+       (let* ((tot (fx+ wp (fx+ sz spare)))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (lf/logfmt-emit-pair-into dst wp k 0 (u8-vec-len k) v 0 (u8-vec-len v) flags))
+              (unt (all-u8-eq? d2 0 tot 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      (t
+       (let* ((cap (fx+ sz spare))
+              (tot (fx+ wp cap))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (lf/logfmt-emit-pair-into dst wp k 0 (u8-vec-len k) v 0 (u8-vec-len v) flags))
+              (pre-ok (all-u8-eq? d2 0 wp 90))
+              (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+              (body (bytes-slice d2 wp sz)))
+         (cat (str sz) ":" (s/bytes-to-hex body) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad")))))))
+
+;; Emit with a destination of length total at wp.
+(def- emit-len ((key str) (val str) (flags i64) (wp i64) (total i64)) -> str
+  (let* ((k (u8 key))
+         (v (u8 val))
+         (sz (lf/logfmt-pair-wire-size k 0 (u8-vec-len k) v 0 (u8-vec-len v) flags))
+         ((dst !u8-vec) (u8-vec-make total 90))
+         ((d2 !u8-vec) (lf/logfmt-emit-pair-into dst wp k 0 (u8-vec-len k) v 0 (u8-vec-len v) flags))
+         (unt (all-u8-eq? d2 0 total 90)))
+    (cat (str sz) ":" (if unt "untouched" (s/bytes-to-hex (bytes-slice d2 wp sz))))))
+
+;; Print one row.
+(def- row ((label str) (val str)) -> nil !io
+  (print (cat label "=" val)))
+
+;; Main probe printing every row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (row "flag-bare" (str (lf/LOGFMT_FLAG_ALLOW_BARE_KEYS)))
+    (row "flag-multiline" (str (lf/LOGFMT_FLAG_ALLOW_MULTILINE)))
+    (row "flag-forbid-dup" (str (lf/LOGFMT_FLAG_FORBID_DUPLICATE_KEYS)))
+    (row "flag-strict" (str (lf/LOGFMT_FLAG_STRICT_ASCII_KEYS)))
+    (row "meta-len" (str (lf/LOGFMT_META_LEN)))
+    (row "meta-rc-new" (str (lf/logfmt-meta-rc (lf/logfmt-meta-new))))
+    (row "meta-err-new" (str (lf/logfmt-meta-err-offset (lf/logfmt-meta-new))))
+    (row "err-0" (lf/logfmt-err-msg 0))
+    (row "err-n1" (lf/logfmt-err-msg -1))
+    (row "err-n2" (lf/logfmt-err-msg -2))
+    (row "err-n3" (lf/logfmt-err-msg -3))
+    (row "err-n4" (lf/logfmt-err-msg -4))
+    (row "err-n5" (lf/logfmt-err-msg -5))
+    (row "err-n6" (lf/logfmt-err-msg -6))
+    (row "err-n7" (lf/logfmt-err-msg -7))
+    (row "err-n8" (lf/logfmt-err-msg -8))
+    (row "err-n9" (lf/logfmt-err-msg -9))
+    (row "err-n10" (lf/logfmt-err-msg -10))
+    (row "err-n11" (lf/logfmt-err-msg -11))
+    (row "err-n12" (lf/logfmt-err-msg -12))
+    (row "err-unknown" (lf/logfmt-err-msg -13))
+    (row "val-basic" (val-case "k=v" (top) (top) (top) (top) 0))
+    (row "val-two" (val-case "k=v x=y" (top) (top) (top) (top) 0))
+    (row "val-bare-ok" (val-case "k" (top) (top) (top) (top) 1))
+    (row "val-bare-ref" (val-case "k" (top) (top) (top) (top) 0))
+    (row "val-quoted" (val-case "k=\"v\"" (top) (top) (top) (top) 0))
+    (row "val-quoted-esc" (val-case "k=\"a\\nb\"" (top) (top) (top) (top) 0))
+    (row "val-empty-val" (val-case "k=" (top) (top) (top) (top) 0))
+    (row "val-multiline-ok" (val-case "k=v\nx=y" (top) (top) (top) (top) 2))
+    (row "val-multiline-ref" (val-case "k=v\nx=y" (top) (top) (top) (top) 0))
+    (row "val-dup-ok" (val-case "k=v k=w" (top) (top) (top) (top) 0))
+    (row "val-dup-ref" (val-case "k=v k=w" (top) (top) (top) (top) 4))
+    (row "val-strict-ok" (val-case "k=v" (top) (top) (top) (top) 8))
+    (row "val-strict-flag0" (val-case "k!=v" (top) (top) (top) (top) 0))
+    (row "val-strict-ref" (val-case "k!=v" (top) (top) (top) (top) 8))
+    (row "val-len-ok" (val-case "k=v" 3 (top) (top) (top) 0))
+    (row "val-len-over" (val-case "k=vv" 3 (top) (top) (top) 0))
+    (row "val-pairs-ok" (val-case "k=v x=y" (top) 2 (top) (top) 0))
+    (row "val-pairs-over" (val-case "k=v x=y z=w" (top) 2 (top) (top) 0))
+    (row "val-key-len-ok" (val-case "k=v" (top) (top) 1 (top) 0))
+    (row "val-key-len-over" (val-case "kk=v" (top) (top) 1 (top) 0))
+    (row "val-val-len-ok" (val-case "k=v" (top) (top) (top) 1 0))
+    (row "val-val-len-over" (val-case "k=vv" (top) (top) (top) 1 0))
+    (row "val-bounds-oob" (val-bounds "k=v" 0 4 0))
+    (row "val-bounds-neg" (val-bounds "k=v" -1 2 0))
+    (row "val-bounds-rev" (val-bounds "k=v" 2 1 0))
+    (row "val-flags16" (val-case "k=v" (top) (top) (top) (top) 16))
+    (row "val-nonfirst" (val-case-sp "k=v" 0 5))
+    (row "val-nonfirst-err" (val-case-sp "k!=v" 8 5))
+    (row "val-short9" (val-short "k=v" 0 9))
+    (row "pair-first" (pair-case "k=v x=y" 0 0))
+    (row "pair-second" (pair-case "k=v x=y" 4 0))
+    (row "pair-eof" (pair-case "k=v" 3 0))
+    (row "pair-bare" (pair-case "k" 0 1))
+    (row "pair-quoted" (pair-case "k=\"v\"" 0 0))
+    (row "emit-basic" (emit-wp "k" "v" 0 0 0))
+    (row "emit-quoted" (emit-wp "k" "a b" 0 0 0))
+    (row "emit-esc" (emit-wp "k" "a\"b" 0 0 0))
+    (row "emit-exact" (emit-wp "key" "value" 0 0 0))
+    (row "emit-spare" (emit-wp "key" "value" 0 0 4))
+    (row "emit-short" (emit-wp "key" "value" 0 0 -1))
+    (row "emit-wp5" (emit-wp "key" "value" 0 5 0))
+    (row "emit-wp5-short" (emit-wp "key" "value" 0 5 -1))
+    (row "emit-wp-neg" (emit-len "key" "value" 0 -1 32))
+    (row "emit-wp-oob" (emit-len "key" "value" 0 32 32))
+    (row "emit-bad-key" (emit-len "" "v" 0 0 32))
+    (print "complete")
+    0))

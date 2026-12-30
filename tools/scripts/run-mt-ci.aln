@@ -337,7 +337,8 @@
     "win64_data_uri_server_timing_parity_test.aln"
     "win64_toml_deflate_huff_parity_test.aln"
     "win64_varint_ulid_parity_test.aln"
-    "win64_triton_pat_hstu_ptx_parity_test.aln"))
+    "win64_triton_pat_hstu_ptx_parity_test.aln"
+    "win64_logfmt_semver_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.
