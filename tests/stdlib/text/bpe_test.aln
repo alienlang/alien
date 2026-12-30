@@ -4,6 +4,7 @@
 (import bpe_hf_guard :as bhg)
 (import bpe_model :as m)
 (import bpe_pretok :as pre)
+(import bpe_rank :as rk)
 (import bpe_short :as sh)
 (import text.wordpiece :as wp)
 (import crypto :as crypto)
@@ -1026,6 +1027,24 @@
              (cat "newline, a letter after byte " (str b)))
            (newline-tests (fx+ b 1))))))
 
+;; Rank lookups return -1 or nil on out-of-bounds spans instead of trapping.
+(def- rank-oob-tests ((l b/BpeLimits)) -> bool
+  (let* ((long-tok "abcdefghij")
+         (entries (byte-ranks 0 (list (cons "abc" 256) (cons "ab" 257) (cons long-tok 258))))
+         (mod (ok (m/build-model entries nil nil (pre/Raw) 0 l)))
+         (tab (sh/short35-index (list (cons "abc" 256))))
+         (mask (fx- (i64-vec-len tab) 1))
+         (stab (sh/short-index (list (cons "ab" 257) (cons "abc" 256))))
+         (smask (fx- (fxshr (i64-vec-len stab) 1) 1)))
+    (check (and (fx= (m/rank-at mod "abc" 3 4) -1)
+                (fx= (m/rank-at-fast mod "abc" 3 2 4) -1)
+                (fx= (m/rank-at mod "abc" (fx- 0 1) 2) -1)
+                (fx= (m/rank-at mod long-tok 5 13) -1)
+                (fx= (sh/short35-rank-fast tab mask "abc" 3 0 4) -1)
+                (fx= (sh/short-rank-fast stab smask "abc" 3 0 4) -1)
+                (null (rk/same-bytes? "abc" 0 "abc" 0 10)))
+         "rank out-of-bounds returns miss")))
+
 ;; Runs all cases under the same no-capabilities compile and execution path. The oversized-piece tests nearly fill
 ;; the 256 MiB wasm32 heap, so the small fixtures run first.
 (def main () -> str
@@ -1039,5 +1058,5 @@
              (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw)
              (four-byte-cache-tests l) (training-count-tests l) (id-conflict-tests l) (short-rank-boundary l)
              (split-choice-tests l) (no-special-policy-tests raw) (space-run-tests l) (punct-run-tests l)
-             (naive-train-tests 0 280) (lone-pair-tests l 49 0) (newline-tests 0))
+             (naive-train-tests 0 280) (lone-pair-tests l 49 0) (newline-tests 0) (rank-oob-tests l))
       "ALL_TESTS_PASSED" (error "failed BPE tests"))))

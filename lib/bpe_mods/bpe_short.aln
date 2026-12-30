@@ -101,8 +101,11 @@
               (t (probe35 v k42 (fxand (fx+ i 1) mask) mask (fx- left 1)))))))
 
   ;; Fast 1-word lookup for 3 <= j - i <= 5: peels slots 0 and 1 inline; 1 cache line confirms BOTH hits and misses.
+  ;; Returns -1 on an out-of-bounds span instead of trapping.
   (def short35-rank-fast ((v i64-vec) (mask i64) (s str) (slen i64) (i i64) (j i64)) -> i64
-    (let* ((k42 (key35 s slen i j)) (s0 (slot k42 mask)) (e0 (i64-vec-ref v s0)))
+    (if (or (fx< slen 0) (fx< i 0) (fx< j i) (fx> j slen) (fx> j (len s)))
+      -1
+      (let* ((k42 (key35 s slen i j)) (s0 (slot k42 mask)) (e0 (i64-vec-ref v s0)))
       (cond
         ((fx= e0 0) -1)
         ((fx= (fxand e0 4398046511103) k42)
@@ -112,7 +115,7 @@
                ((fx= e1 0) -1)
                ((fx= (fxand e1 4398046511103) k42)
                 (let ((hi (fxshr e1 42))) (if (fx= hi 262143) -2 (fx- hi 1))))
-               (t (probe35 v k42 (fxand (fx+ s1 1) mask) mask 10))))))))
+               (t (probe35 v k42 (fxand (fx+ s1 1) mask) mask 10)))))))))
 
   ;; Returns -1 on a confirmed miss and -2 when the caller must consult the primary dictionary.
   (def- probe ((v i64-vec) (key i64) (i i64) (mask i64) (left i64)) -> i64
@@ -122,8 +125,11 @@
               (t (probe v key (fxand (fx+ i 1) mask) mask (fx- left 1)))))))
 
   ;; Fast lookup with precomputed mask and slen, peeling slots 0 and 1 inline before the collision probe loop.
+  ;; Returns -1 on an out-of-bounds span instead of trapping.
   (def short-rank-fast ((v i64-vec) (mask i64) (s str) (slen i64) (i i64) (j i64)) -> i64
-    (let* ((key (short-key s slen i j))
+    (if (or (fx< slen 0) (fx< i 0) (fx< j i) (fx> j slen) (fx> j (len s)))
+      -1
+      (let* ((key (short-key s slen i j))
            (s0 (slot key mask))
            (lane (fxshl s0 1))
            (k (i64-vec-ref v lane)))
@@ -134,7 +140,7 @@
                       (k1 (i64-vec-ref v l1)))
                  (cond ((fx= k1 key) (i64-vec-ref v (fx+ l1 1)))
                        ((fx= k1 0) -1)
-                       (t (probe v key (fxand (fx+ s1 1) mask) mask 10))))))))
+                       (t (probe v key (fxand (fx+ s1 1) mask) mask 10)))))))))
 
   ;; Looks up exactly the nominated short byte range, even when following source bytes are present.
   (def short-rank ((v i64-vec) (s str) (i i64) (j i64)) -> i64

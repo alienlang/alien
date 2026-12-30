@@ -38,13 +38,17 @@
       (load xs (fx- n 1) (i64-vec-make n -1))))
 
   ;; Confirms an exact byte match without materializing either span (7-byte words first since long keys have len >= 8).
+  ;; Returns nil on an out-of-bounds span instead of trapping.
   (def same-bytes? ((a str) (i i64) (b str) (j i64) (n i64)) -> bool
-    (cond ((fx>= n 7)
-           (and (fx= (bytes-u56-at a i) (bytes-u56-at b j)) (same-bytes? a (fx+ i 7) b (fx+ j 7) (fx- n 7))))
-          ((fx>= n 4)
-           (and (fx= (bytes-u32-at a i) (bytes-u32-at b j)) (same-bytes? a (fx+ i 4) b (fx+ j 4) (fx- n 4))))
-          ((fx= n 0) t)
-          (t (and (fx= (byte a i) (byte b j)) (same-bytes? a (fx+ i 1) b (fx+ j 1) (fx- n 1))))))
+    (cond
+      ((or (fx< n 0) (fx< i 0) (fx< j 0) (fx> n (fx- (len a) i)) (fx> n (fx- (len b) j)))
+       nil)
+      ((fx>= n 7)
+     (and (fx= (bytes-u56-at a i) (bytes-u56-at b j)) (same-bytes? a (fx+ i 7) b (fx+ j 7) (fx- n 7))))
+      ((fx>= n 4)
+       (and (fx= (bytes-u32-at a i) (bytes-u32-at b j)) (same-bytes? a (fx+ i 4) b (fx+ j 4) (fx- n 4))))
+      ((fx= n 0) t)
+      (t (and (fx= (byte a i) (byte b j)) (same-bytes? a (fx+ i 1) b (fx+ j 1) (fx- n 1))))))
 
   ;; A hash is only a filter. On a collision, check length and bytes before using the ID.
   (def- match-id? ((id i64) (bytes str) (spans i32-vec) (s str) (i i64) (n i64)) -> bool
@@ -67,11 +71,14 @@
                        (fxor (fxshl hash 24) (fxor (fxshl (fx- left 1) 18) nk))))))))))
 
   ;; Matches the exact input span using inline 3-word hash with zero xxh32 calls or substring allocations.
+  ;; Returns -1 on an out-of-bounds span instead of trapping.
   (def long-rank ((slots i64-vec) (bytes str) (spans i32-vec) (s str) (i i64) (j i64)) -> i64
-    (let* ((mask (fx- (i64-vec-len slots) 1)) (h (long-hash s i j)) (k0 (fxand h mask))
+    (if (or (fx< i 0) (fx< j i) (fx> j (len s)) (fx< (fx- j i) 8))
+      -1
+      (let* ((mask (fx- (i64-vec-len slots) 1)) (h (long-hash s i j)) (k0 (fxand h mask))
            (s0 (i64-vec-ref slots k0)) (n (fx- j i)))
       (cond
         ((fx< s0 0) -1)
         ((and (fx= (fxshr s0 20) h) (match-id? (fxand s0 1048575) bytes spans s i n)) (fxand s0 1048575))
         (t (probe slots bytes spans s (fxor (fxshl n 24) i)
-             (fxor (fxshl h 24) (fxor (fxshl 11 18) (fxand (fx+ k0 1) mask)))))))))
+             (fxor (fxshl h 24) (fxor (fxshl 11 18) (fxand (fx+ k0 1) mask))))))))))
