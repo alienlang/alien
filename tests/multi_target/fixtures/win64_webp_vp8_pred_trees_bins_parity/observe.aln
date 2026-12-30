@@ -1,0 +1,47 @@
+(module observe
+  (import str :as s)
+  (export row step noise swept delta bytes digest)
+
+  ;; Print one named row.
+  (def row ((name str) (value str)) -> nil !io (print (cat name "=" value)))
+
+  ;; Next state of a Lehmer generator.
+  (def step ((state i64)) -> i64 (fxmod (fx* 48271 state) 2147483647))
+
+  ;; Fill bytes i to n with noise from low to low plus span minus 1.
+  (def noise ((v !u8-vec) (i i64) (n i64) (state i64) (low i64) (span i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (let ((next (step state)))
+        (noise (u8-vec-set v i (fx+ low (fxmod (fxshr next 8) span))) (fx+ i 1) n next low span))))
+
+  ;; Join f(i) for each integer from i to n.
+  (def swept ((f (fn (i64) i64)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx> i n) (s/join-nonempty (reverse acc) ",") (swept f (fx+ i 1) n (cons (str (f i)) acc))))
+
+  ;; Collect the bytes from i to n.
+  (def- hex-loop ((v &u8-vec) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (s/bytes-to-hex (strbuf-to-str out)) (hex-loop v (fx+ i 1) n (strbuf-push-byte! out (u8-vec-ref v i)))))
+
+  ;; Show the bytes from i to n as hex text.
+  (def bytes ((v &u8-vec) (i i64) (n i64)) -> str (hex-loop v i n (strbuf-new 256)))
+
+  ;; Find the end of a run of changed bytes; a run stops at the end of its line.
+  (def- run-end ((a &u8-vec) (b &u8-vec) (i i64) (stop i64)) -> i64
+    (cond ((fx>= i stop) i)
+          ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) i)
+          (t (run-end a b (fx+ i 1) stop))))
+
+  ;; List runs of changed bytes as line.column:hex.
+  (def- delta-loop ((a &u8-vec) (b &u8-vec) (w i64) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i (u8-vec-len a)) (if (null acc) "same" (s/join-nonempty (reverse acc) ",")))
+      ((fx= (u8-vec-ref a i) (u8-vec-ref b i)) (delta-loop a b w (fx+ i 1) acc))
+      (t (let* ((y (fx/ i w)) (e (run-end a b i (fx* (fx+ y 1) w))))
+           (delta-loop a b w e (cons (cat (str y) "." (str (fxmod i w)) ":" (bytes b i e)) acc))))))
+
+  ;; Show what changed between two planes of the same size and width.
+  (def delta ((before &u8-vec) (after &u8-vec) (w i64)) -> str (delta-loop before after w 0 nil))
+
+  ;; Fold bytes into a number below 2147483647 that depends on their order.
+  (def digest ((v &u8-vec) (i i64) (h i64)) -> i64
+    (if (fx>= i (u8-vec-len v)) h (digest v (fx+ i 1) (fxmod (fx+ (fx* h 48271) (fx+ (u8-vec-ref v i) 1)) 2147483647)))))
