@@ -1,0 +1,188 @@
+;;; Parity fixture for ml.cuda_bfm_tc. Prints one LABEL=VALUE row per case, then `complete`. Numeric rows (dt, arch, splits, elig, grids, names, catalog len/names/threads) come from formulas; ptx and cat_ptx rows snapshot emitted PTX text.
+(import ml.cuda_bfm_tc :as bfm)
+(import observe :as o)
+
+;; Print one boolean row.
+(def- brow ((name str) (ok bool)) -> any !io
+  (o/row name (o/flag ok)))
+
+;; Print one integer row.
+(def- irow ((name str) (v i64)) -> any !io
+  (o/row name (str v)))
+
+;; Print one string row.
+(def- srow ((name str) (v str)) -> any !io
+  (o/row name v))
+
+;; Print one PTX digest row.
+(def- drow ((name str) (text str)) -> any !io
+  (o/row name (o/digest text)))
+
+;; Print one grid row.
+(def- grow ((name str) (g (list i64))) -> any !io
+  (o/row name (cat (str (at g 0)) "," (str (at g 1)) "," (str (at g 2)))))
+
+;; Join catalog names with commas.
+(def- join-names ((ks (list (list any))) (acc str)) -> str
+  (if (null ks) acc
+    (join-names (cdr ks) (if (equal acc "") (car (car ks)) (cat acc "," (car (car ks)))))))
+
+;; Join catalog thread counts with commas.
+(def- join-threads ((ks (list (list any))) (acc str)) -> str
+  (if (null ks) acc
+    (join-threads (cdr ks) (if (equal acc "") (str (car (cdr (cdr (car ks))))) (cat acc "," (str (car (cdr (cdr (car ks))))))))))
+
+;; Join catalog PTX payloads with newlines.
+(def- join-ptx ((ks (list (list any))) (acc str)) -> str
+  (if (null ks) acc
+    (join-ptx (cdr ks) (if (equal acc "") (car (cdr (car ks))) (cat acc "\n" (car (cdr (car ks))))))))
+
+;; Print dtype and arch guard rows.
+(def- run-guards () -> any !io
+  (progn
+    (brow "dt_bf16" (bfm/bfm-tc-dt-ok-p 'bf16))
+    (brow "dt_f16" (bfm/bfm-tc-dt-ok-p 'f16))
+    (brow "dt_f32" (bfm/bfm-tc-dt-ok-p 'f32))
+    (brow "dt_i32" (bfm/bfm-tc-dt-ok-p 'i32))
+    (brow "dt_u8" (bfm/bfm-tc-dt-ok-p 'u8))
+    (brow "arch_sm80" (bfm/bfm-tc-arch-ok-p "sm_80"))
+    (brow "arch_sm90" (bfm/bfm-tc-arch-ok-p "sm_90"))
+    (brow "arch_sm86" (bfm/bfm-tc-arch-ok-p "sm_86"))
+    (brow "arch_up" (bfm/bfm-tc-arch-ok-p "SM_80"))
+    (brow "arch_empty" (bfm/bfm-tc-arch-ok-p ""))))
+
+;; Print split-K rows across branches and borders.
+(def- run-splits () -> any !io
+  (progn
+    (irow "sp_b0" (bfm/bfm-tc-dv-splits 0 16 16))
+    (irow "sp_b255" (bfm/bfm-tc-dv-splits 255 16 16))
+    (irow "sp_b256" (bfm/bfm-tc-dv-splits 256 16 16))
+    (irow "sp_b384" (bfm/bfm-tc-dv-splits 384 16 16))
+    (irow "sp_b4096" (bfm/bfm-tc-dv-splits 4096 16 16))
+    (irow "sp_b4095" (bfm/bfm-tc-dv-splits 4095 16 16))
+    (irow "sp_b5120" (bfm/bfm-tc-dv-splits 5120 16 16))
+    (irow "sp_b8192" (bfm/bfm-tc-dv-splits 8192 16 16))
+    (irow "sp_xor" (bfm/bfm-tc-dv-splits 4096 134217729 16))
+    (irow "sp_guard" (bfm/bfm-tc-dv-splits 4096 0 16))
+    (irow "sp_overlap" (bfm/bfm-tc-dv-splits 4096 0 0))
+    (irow "sp_ctas512" (bfm/bfm-tc-dv-splits 4096 512 2048))
+    (irow "sp_ctas496" (bfm/bfm-tc-dv-splits 4096 512 1984))
+    (irow "sp_ctas16" (bfm/bfm-tc-dv-splits 4096 512 64))
+    (irow "sp_ctas17" (bfm/bfm-tc-dv-splits 4096 544 64))
+    (irow "sp_tgt" (bfm/bfm-tc-dv-splits 2048 544 64))))
+
+;; Print eligibility rows with each axis at its borders alone.
+(def- run-elig () -> any !io
+  (progn
+    (brow "el_ok" (bfm/bfm-tc-eligible-p 'bf16 32 16 16))
+    (brow "el_b0" (bfm/bfm-tc-eligible-p 'bf16 0 16 16))
+    (brow "el_b1" (bfm/bfm-tc-eligible-p 'bf16 1 16 16))
+    (brow "el_bmax" (bfm/bfm-tc-eligible-p 'bf16 2097120 16 16))
+    (brow "el_bmax1" (bfm/bfm-tc-eligible-p 'bf16 2097121 16 16))
+    (brow "el_d0" (bfm/bfm-tc-eligible-p 'bf16 32 0 16))
+    (brow "el_d15" (bfm/bfm-tc-eligible-p 'bf16 32 15 16))
+    (brow "el_d17" (bfm/bfm-tc-eligible-p 'bf16 32 17 16))
+    (brow "el_d32" (bfm/bfm-tc-eligible-p 'bf16 32 32 16))
+    (brow "el_dmax" (bfm/bfm-tc-eligible-p 'bf16 1 2097120 16))
+    (brow "el_dmax1" (bfm/bfm-tc-eligible-p 'bf16 1 2097136 16))
+    (brow "el_r0" (bfm/bfm-tc-eligible-p 'bf16 32 16 0))
+    (brow "el_r15" (bfm/bfm-tc-eligible-p 'bf16 32 16 15))
+    (brow "el_r17" (bfm/bfm-tc-eligible-p 'bf16 32 16 17))
+    (brow "el_rmax" (bfm/bfm-tc-eligible-p 'bf16 1 16 4194240))
+    (brow "el_rmax1" (bfm/bfm-tc-eligible-p 'bf16 1 16 4194256))
+    (brow "el_prod_bd" (bfm/bfm-tc-eligible-p 'bf16 65536 65536 16))
+    (brow "el_prod_br" (bfm/bfm-tc-eligible-p 'bf16 65536 16 65536))
+    (brow "el_prod_dr" (bfm/bfm-tc-eligible-p 'bf16 1 65536 65536))
+    (brow "el_bf16_f16" (bfm/bfm-tc-eligible-p 'f16 32 16 16))
+    (brow "el_dt_f32" (bfm/bfm-tc-eligible-p 'f32 32 16 16))))
+
+;; Print grid rows.
+(def- run-grids () -> any !io
+  (progn
+    (grow "gr_fwd_small" (bfm/bfm-tc-fwd-grid 1 16))
+    (grow "gr_fwd_32" (bfm/bfm-tc-fwd-grid 32 64))
+    (grow "gr_fwd_33" (bfm/bfm-tc-fwd-grid 33 65))
+    (grow "gr_fwd_asym" (bfm/bfm-tc-fwd-grid 128 32))
+    (grow "gr_dx_small" (bfm/bfm-tc-bwd-dx-grid 1 16))
+    (grow "gr_dx_33" (bfm/bfm-tc-bwd-dx-grid 33 65))
+    (grow "gr_dx_asym" (bfm/bfm-tc-bwd-dx-grid 128 32))
+    (grow "gr_s1_small" (bfm/bfm-tc-bwd-dv-s1-grid 1 16 16))
+    (grow "gr_s1_big" (bfm/bfm-tc-bwd-dv-s1-grid 4096 512 2048))
+    (grow "gr_s1_split" (bfm/bfm-tc-bwd-dv-s1-grid 4096 16 16))
+    (grow "gr_s2_small" (bfm/bfm-tc-bwd-dv-s2-grid 16 16))
+    (grow "gr_s2_big" (bfm/bfm-tc-bwd-dv-s2-grid 512 2048))
+    (grow "gr_s2_round" (bfm/bfm-tc-bwd-dv-s2-grid 16 17))))
+
+;; Print entry name rows.
+(def- run-names () -> any !io
+  (progn
+    (srow "nm_fwd_bf16_infer" (bfm/bfm-tc-fwd-name 'bf16 nil))
+    (srow "nm_fwd_bf16_train" (bfm/bfm-tc-fwd-name 'bf16 t))
+    (srow "nm_fwd_f16_infer" (bfm/bfm-tc-fwd-name 'f16 nil))
+    (srow "nm_fwd_f16_train" (bfm/bfm-tc-fwd-name 'f16 t))
+    (srow "nm_dx_bf16" (bfm/bfm-tc-bwd-dx-name 'bf16))
+    (srow "nm_dx_f16" (bfm/bfm-tc-bwd-dx-name 'f16))
+    (srow "nm_s1_bf16" (bfm/bfm-tc-bwd-dv-s1-name 'bf16))
+    (srow "nm_s1_f16" (bfm/bfm-tc-bwd-dv-s1-name 'f16))
+    (srow "nm_s2_bf16" (bfm/bfm-tc-bwd-dv-s2-name 'bf16))
+    (srow "nm_s2_f16" (bfm/bfm-tc-bwd-dv-s2-name 'f16))))
+
+;; Print catalog meta rows.
+(def- run-catalog () -> any !io
+  (let ((ks (bfm/bfm-tc-all-kernels-for "sm_80")))
+    (progn
+      (irow "cat_len" (len ks))
+      (srow "cat_names" (join-names ks ""))
+      (srow "cat_threads" (join-threads ks ""))
+      (drow "cat_ptx" (join-ptx ks "")))))
+
+;; Print PTX digest and count rows.
+(def- run-ptx () -> any !io
+  (let ((fwd (bfm/bfm-tc-fwd-ptx-for "sm_80" 'bf16 nil))
+        (fwdtr (bfm/bfm-tc-fwd-ptx-for "sm_80" 'bf16 t))
+        (fwd90 (bfm/bfm-tc-fwd-ptx-for "sm_90" 'bf16 nil))
+        (ff16 (bfm/bfm-tc-fwd-ptx-for "sm_80" 'f16 nil))
+        (dx (bfm/bfm-tc-bwd-dx-ptx-for "sm_80" 'bf16))
+        (dx90 (bfm/bfm-tc-bwd-dx-ptx-for "sm_90" 'bf16))
+        (dxf16 (bfm/bfm-tc-bwd-dx-ptx-for "sm_80" 'f16))
+        (s1 (bfm/bfm-tc-bwd-dv-s1-ptx-for "sm_80" 'bf16))
+        (s1f16 (bfm/bfm-tc-bwd-dv-s1-ptx-for "sm_80" 'f16))
+        (s2 (bfm/bfm-tc-bwd-dv-s2-ptx-for "sm_80" 'bf16))
+        (s2f16 (bfm/bfm-tc-bwd-dv-s2-ptx-for "sm_80" 'f16))
+        (s290 (bfm/bfm-tc-bwd-dv-s2-ptx-for "sm_90" 'bf16)))
+    (progn
+      (drow "ptx_fwd_bf16_sm80" fwd)
+      (drow "ptx_fwd_train_bf16_sm80" fwdtr)
+      (drow "ptx_fwd_bf16_sm90" fwd90)
+      (drow "ptx_fwd_f16_sm80" ff16)
+      (drow "ptx_dx_bf16_sm80" dx)
+      (drow "ptx_dx_f16_sm80" dxf16)
+      (drow "ptx_dx_bf16_sm90" dx90)
+      (drow "ptx_s1_bf16_sm80" s1)
+      (drow "ptx_s1_f16_sm80" s1f16)
+      (drow "ptx_s2_bf16_sm80" s2)
+      (drow "ptx_s2_f16_sm80" s2f16)
+      (drow "ptx_s2_bf16_sm90" s290)
+      (irow "cnt_mma_fwd" (o/count-sub fwd "mma.sync.aligned"))
+      (irow "cnt_ldm_fwd" (o/count-sub fwd "ldmatrix.sync"))
+      (irow "cnt_trap_fwd" (o/count-sub fwd "@%p0 trap"))
+      (irow "cnt_cp_fwd" (o/count-sub fwd "cp.async.cg"))
+      (irow "cnt_mma_dx" (o/count-sub dx "mma.sync.aligned"))
+      (irow "cnt_mma_s1" (o/count-sub s1 "mma.sync.aligned"))
+      (irow "cnt_trap_s2" (o/count-sub s2 "@%p0 trap"))
+      (irow "cnt_entry" (o/count-sub fwd ".visible .entry"))
+      (irow "cnt_version" (o/count-sub fwd ".version 8.0"))
+      (irow "cnt_target" (o/count-sub fwd ".target sm_80")))))
+
+;; Run all BFM rows and terminate with complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (run-guards)
+    (run-splits)
+    (run-elig)
+    (run-grids)
+    (run-names)
+    (run-catalog)
+    (run-ptx)
+    (print "complete")
+    0))
