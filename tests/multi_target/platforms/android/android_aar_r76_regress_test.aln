@@ -275,6 +275,56 @@
       (and (fx= (at r1 0) 2) (has-substr-p (at r1 2) "--android-api must be an integer in 26..36")
            (fx= (at r2 0) 2) (has-substr-p (at r2 2) "--android-api must be an integer in 26..36")))))
 
+;; Run build-android-aar with real build/alien and stub clang/llvm-readelf reporting p_align = align-hex.
+(def- r76-align-run ((tmp str) (plain str) (alien str) (ndk str) (ndk-bin str) (tag str) (align-hex str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((rd (cat ndk-bin "/llvm-readelf"))
+         (_w (write-file rd
+               (cat "#!/bin/sh\n"
+                    "cat <<'EOF'\n"
+                    "Program Headers:\n"
+                    "  Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align\n"
+                    "  LOAD 0x000000 0x0000000000000000 0x0000000000000000 0x001000 0x001000 R E " align-hex "\n"
+                    "EOF\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" rd) "")))
+    (r76-pack (list "--file" plain "--name" "AlignDemo" "--package" "com.example.align"
+                    "--out" (cat tmp "/align_" tag ".aar") "--alien" alien "--ndk" ndk
+                    "--abis" "arm64-v8a" "--no-classes-jar"))))
+
+;; Verify verify-16k-align rejects overflowing (>61-bit), non-power-of-two, and <0x4000 p_align values with accurate errors.
+(def- r76-load-align-overflow ((st (list i64)) (tmp str) (plain str)) -> (list i64) (!io !fs !exec)
+  (let* ((ndk (cat tmp "/fake_ndk"))
+         (ndk-bin (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
+         (_m (sh/mkdir-p ndk-bin))
+         (alien (sh/abs-path "build/alien"))
+         (fake-clang (cat ndk-bin "/clang"))
+         (fake-cc (cat ndk-bin "/aarch64-linux-android26-clang"))
+         (_w2 (write-file fake-cc
+                (cat "#!/bin/sh\n"
+                     "out=''\n"
+                     "while [ $# -gt 0 ]; do\n"
+                     "  case \"$1\" in -o) out=\"$2\"; shift 2 ;; *) shift ;; esac\n"
+                     "done\n"
+                     "[ -n \"$out\" ] && : > \"$out\"\n"
+                     "exit 0\n")))
+         (_w3 (write-file fake-clang "#!/bin/sh\nexit 0\n"))
+         (_c (sh/exec-cmd (list "chmod" "+x" fake-clang fake-cc) ""))
+         (r-wrap1 (r76-align-run tmp plain alien ndk ndk-bin "wrap1" "0x2000000000004000"))
+         (r-wrap2 (r76-align-run tmp plain alien ndk ndk-bin "wrap2" "0x10000000000004000"))
+         (r-npot (r76-align-run tmp plain alien ndk ndk-bin "npot" "0x4001"))
+         (r-low (r76-align-run tmp plain alien ndk ndk-bin "low" "0x2000"))
+         (r-ok (r76-align-run tmp plain alien ndk ndk-bin "ok" "0x4000"))
+         (r-lz (r76-align-run tmp plain alien ndk ndk-bin "lz" "0x0000000000004000"))
+         (inv-p (lambda ((r (tuple i64 str str))) -> bool
+                  (and (fx= (at r 0) 1) (has-substr-p (at r 2) "ELF PT_LOAD invalid p_align (must be power of two >= 0x4000)"))))
+         (low-p (lambda ((r (tuple i64 str str))) -> bool
+                  (and (fx= (at r 0) 1) (has-substr-p (at r 2) "ELF PT_LOAD p_align < 0x4000"))))
+         (ok-p (lambda ((r (tuple i64 str str))) -> bool
+                 (and (has-substr-p (at r 1) "[OK] arm64-v8a:")
+                      (not (has-substr-p (at r 2) "ELF PT_LOAD"))))))
+    (tally3-check st "ELF alignment: rejects 61-bit/64-bit hex wraparound, non-power-of-two, and <0x4000 p_align; accepts 0x4000"
+      (and (funcall inv-p r-wrap1) (funcall inv-p r-wrap2) (funcall inv-p r-npot)
+           (funcall low-p r-low) (funcall ok-p r-ok) (funcall ok-p r-lz)))))
+
 ;; Entry point: run every R76 regression in a private temp directory and fail on FAIL (or SKIP
 ;; under explicit --no-skip / ALIEN_NO_SKIP; plain CI never fails a skip). with-temp-dir cleans up on errors too.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -287,7 +337,8 @@
              (_h (print "=== build-android-aar.aln R76 regression suite ==="))
              (s1 (r76-opt-level (list 0 0 0) tmp plain))
              (s1b (r76-api-bigint s1 tmp plain))
-             (s2 (r76-class-names s1b tmp plain (list "String" "System" "Long" "AutoCloseable" "StandardCharsets") t))
+             (s1c (r76-load-align-overflow s1b tmp plain))
+             (s2 (r76-class-names s1c tmp plain (list "String" "System" "Long" "AutoCloseable" "StandardCharsets") t))
              (s3 (tally3-check s2 "Codegen: public-method/native clashes fail closed (native_abi_version, native_foo + foo)"
                    (r76-xns-loop tmp (r76-xns-srcs) 0 t)))
              (s4 (r76-dedupe s3 tmp))

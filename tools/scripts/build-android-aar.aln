@@ -1004,12 +1004,13 @@
          (b4 (if acr (append b3 (list "--acr")) b3)))
     (append b4 (reverse (get opts "lib-dir")) (list "--file" (get opts "file")))))
 
-;; Parse a hexadecimal string (with optional "0x" prefix) into an i64, or -1 on error.
+;; Parse a hexadecimal string (with optional "0x" prefix) into a non-negative 61-bit fixnum, or -1 on error/overflow.
 (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let ((b (byte s i)))
       (cond
+        ((fx> acc 72057594037927935) -1)
         ((and (fx>= b 48) (fx<= b 57)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48))))
         ((and (fx>= b 65) (fx<= b 70)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 55))))
         ((and (fx>= b 97) (fx<= b 102)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 87))))
@@ -1020,22 +1021,30 @@
   (let ((body (if (or (s/starts-with s "0x") (s/starts-with s "0X")) (sub s 2 (len s)) s)))
     (if (fx= (len body) 0) -1 (parse-hex-loop body 0 (len body) 0))))
 
-;; Verify every PT_LOAD segment in llvm-readelf -l output has p_align >= 16384 (0x4000).
-(def- check-load-align-loop ((lines (list str)) (found i64)) -> bool
+;; Verify every PT_LOAD segment in llvm-readelf -l output has power-of-two p_align >= 16384 (0x4000).
+;; Returns "" when valid, "low" for alignment below 0x4000, or "invalid" for overflow/non-power-of-two/missing LOAD.
+(def- check-load-align-loop ((lines (list str)) (found i64)) -> str
   (if (null lines)
-    (fx> found 0)
+    (if (fx> found 0) "" "invalid")
     (let ((toks (s/split-ws (car lines))))
       (if (and (not (null toks)) (equal (car toks) "LOAD"))
         (let ((al (parse-hex (car (reverse toks)))))
-          (if (fx>= al 16384)
-            (check-load-align-loop (cdr lines) (fx+ found 1))
-            nil))
+          (cond
+            ((or (fx< al 0) (not (fx= (fxand al (fx- al 1)) 0))) "invalid")
+            ((fx< al 16384) "low")
+            (t (check-load-align-loop (cdr lines) (fx+ found 1)))))
         (check-load-align-loop (cdr lines) found)))))
 
-;; Verify 16 KiB ELF LOAD segment alignment on a linked .so using NDK llvm-readelf.
-(def- verify-16k-align ((ndk-bin str) (so-path str)) -> bool !exec
+;; Verify 16 KiB ELF LOAD segment alignment on a linked .so using NDK llvm-readelf; returns nil or error message.
+(def- verify-16k-align ((ndk-bin str) (so-path str)) -> (? str) !exec
   (let ((r (sh/exec-cmd (list (cat ndk-bin "/llvm-readelf") "-l" so-path) "")))
-    (and (fx= (at r 0) 0) (check-load-align-loop (s/split-lines (at r 1)) 0))))
+    (if (not (fx= (at r 0) 0))
+      (cat "llvm-readelf failed for " so-path)
+      (let ((res (check-load-align-loop (s/split-lines (at r 1)) 0)))
+        (cond
+          ((equal res "") nil)
+          ((equal res "low") (cat "ELF PT_LOAD p_align < 0x4000 (16 KiB) in " so-path))
+          (t (cat "ELF PT_LOAD invalid p_align (must be power of two >= 0x4000) in " so-path)))))))
 
 ;; Compile the Alien object (reusing stock arm64 probe obj when present) and link lib<lower>.so for one ABI.
 (def- build-one-abi ((alien str) (ndk-bin str) (opts (map str any)) (abi str) (api i64)
@@ -1059,12 +1068,12 @@
                          "-Wl,-z,defs" "-Wl,--no-undefined" (cat "-Wl,-soname,lib" lower ".so")
                          "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections"
                          "-iquote" work jni-c obj "-llog" "-o" so))
-             (rl (sh/exec-cmd lcmd "")))
+             (rl (sh/exec-cmd lcmd ""))
+             (aerr (if (fx= (at rl 0) 0) (verify-16k-align ndk-bin so) nil)))
         (cond
           ((not (fx= (at rl 0) 0))
            (cat "NDK link failed for " abi ": " (s/trim (cat (at rl 1) (at rl 2)))))
-          ((not (verify-16k-align ndk-bin so))
-           (cat "ELF PT_LOAD p_align < 0x4000 (16 KiB) in " so))
+          ((not (null aerr)) aerr)
           (t (progn (print (cat "[OK] " abi ": jni/" abi "/lib" lower ".so (16 KiB aligned)")) nil)))))))
 
 ;; Build and link every requested ABI sequentially; returns nil on success or first error string.
