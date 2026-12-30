@@ -350,6 +350,115 @@
            (match (b/hybrid (bytes-byte 16) 0 1 0 0 8)
              ((r/Ok out) (fx= (i64-vec-sum out) 0)) (_ nil)))))
 
+  ;; A bound strictly below the width's mask, so the zero-allocation scan cannot take its trivial shortcut.
+  (def- hybrid-mx ((wd i64)) -> i64
+    (if (fx= wd 1) 0 (fx- (fx- (fxshl 1 wd) 1) (fxshl 1 (fx- wd 2)))))
+
+  ;; Deterministic in-range values; the first lane is exactly mx, which pins the scan's strict comparison.
+  (def- hybrid-val ((i i64) (mx i64)) -> i64
+    (if (fx= i 0) mx (fxmod (fxand (fx* (fx+ i 3) 2654435761) 2147483647) (fx+ mx 1))))
+
+  ;; One lane of a case, replaced by mx + 1 at bad (bad below zero means every lane is legal).
+  (def- hybrid-lane ((i i64) (mx i64) (bad i64)) -> i64
+    (if (fx= i bad) (fx+ mx 1) (hybrid-val i mx)))
+
+  ;; Packs eight hybrid lanes with exact arithmetic, zero-padding only past n.
+  (def- hybrid-group ((i i64) (n i64) (wd i64) (mx i64) (bad i64) (j i64) (acc int) (out !strbuf)) -> !strbuf
+    (if (fx= j 8) (emit acc wd out)
+      (hybrid-group i n wd mx bad (fx+ j 1)
+        (+ acc (* (if (fx< (fx+ i j) n) (hybrid-lane (fx+ i j) mx bad) 0) (pow2 (fx* j wd)))) out)))
+
+  ;; Appends the bit-packed groups of lanes [i, n) to out.
+  (def- hybrid-groups ((i i64) (n i64) (wd i64) (mx i64) (bad i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) out (hybrid-groups (fx+ i 8) n wd mx bad (hybrid-group i n wd mx bad 0 0 out))))
+
+  ;; One bit-packed run holding n lanes and nothing else, so its last group can sit at the exact end of s.
+  (def- hybrid-literal ((n i64) (wd i64) (mx i64) (bad i64)) -> str
+    (strbuf-to-str (hybrid-groups 0 n wd mx bad
+      (strbuf-push-str! (strbuf-new 512) (w/uvar (fx+ (fx* 2 (fx/ (fx+ n 7) 8)) 1))))))
+
+  ;; Every lane in [0, n) of out (based at two) equals the independent reference.
+  (def- hybrid-parity ((out i64-vec) (i i64) (n i64) (mx i64)) -> bool
+    (or (fx= i n) (and (fx= (i64-vec-ref out (fx+ i 2)) (hybrid-val i mx))
+                       (hybrid-parity out (fx+ i 1) n mx))))
+
+  ;; A bad lane fails the scan and marks the first slot, leaving the legal prefix before it exactly as decoded.
+  (def- hybrid-bad-ok? ((n i64) (wd i64) (mx i64) (bad i64)) -> bool
+    (let* ((s (hybrid-literal n wd mx bad))
+           (out (b/hybrid-into s 0 (len s) wd mx n (i64-vec-make (fx+ n 4) 777) 2)))
+      (and (not (b/hybrid-scan-ok? s 0 (len s) wd mx n))
+           (fx= (i64-vec-ref out 2) -1)
+           ;; Lane zero holds the failure mark, so the surviving prefix starts at lane one.
+           (or (fx<= bad 1)
+               (and (fx= (i64-vec-ref out 3) (hybrid-val 1 mx))
+                    (fx= (i64-vec-ref out (fx+ bad 1)) (hybrid-val (fx- bad 1) mx))))
+           (fx= (i64-vec-ref out 0) 777) (fx= (i64-vec-ref out 1) 777))))
+
+  ;; One width and count at the exact end of s and again behind a prefix with trailing bytes, plus bad lanes
+  ;; in the middle and in the very last lane. Exact ends force the accumulator's single-byte refills and the
+  ;; group loops' end-of-buffer fallback; widths 17..32 run the accumulator for every lane.
+  (def- hybrid-case ((n i64) (wd i64)) -> bool
+    (let* ((mx (hybrid-mx wd)) (s (hybrid-literal n wd mx -1)) (padded (cat "abc" s "trailing!"))
+           (out (b/hybrid-into s 0 (len s) wd mx n (i64-vec-make (fx+ n 4) 777) 2))
+           (out2 (b/hybrid-into padded 3 (fx+ 3 (len s)) wd mx n (i64-vec-make (fx+ n 4) 777) 2)))
+      (and (b/hybrid-scan-ok? s 0 (len s) wd mx n)
+           (b/hybrid-scan-ok? padded 3 (fx+ 3 (len s)) wd mx n)
+           (hybrid-parity out 0 n mx) (hybrid-parity out2 0 n mx)
+           (fx= (i64-vec-ref out 0) 777) (fx= (i64-vec-ref out (fx+ n 3)) 777)
+           (hybrid-bad-ok? n wd mx (fx- n 1))
+           (or (fx< n 9) (hybrid-bad-ok? n wd mx (fx/ n 2))))))
+
+  ;; Counts cross every group, tail and refill residue the accumulator and the group loops can meet.
+  (def- hybrid-counts ((wd i64) (ns (list i64))) -> bool
+    (or (null ns) (and (hybrid-case (car ns) wd) (hybrid-counts wd (cdr ns)))))
+
+  ;; Every width 1..32, so narrow, aligned, 12-bit, odd, wide and accumulator-only dispatch all run.
+  (def- hybrid-widths ((wd i64)) -> bool
+    (or (fx> wd 32)
+        (and (hybrid-counts wd (list 1 7 8 9 15 16 17 25 64 65 130)) (hybrid-widths (fx+ wd 1)))))
+
+  ;; Mixed runs: a literal run, an RLE run of mx, then a truncated literal run whose padding lanes hold a
+  ;; value above mx that neither the scan nor the decoder may look at.
+  (def- hybrid-mixed ((wd i64)) -> bool
+    (let* ((mx (hybrid-mx wd)) (z (fx/ (fx+ wd 7) 8))
+           (lit (hybrid-literal 16 wd mx -1))
+           (rle (cat (w/uvar 26) (strbuf-to-str (emit mx z (strbuf-new 8)))))
+           ;; Nine used lanes of a two-group literal run; lane nine is padding and deliberately illegal.
+           (tail (hybrid-literal 10 wd mx 9))
+           (s (cat lit rle tail)) (n 38)
+           (out (b/hybrid-into s 0 (len s) wd mx n (i64-vec-make (fx+ n 4) 777) 2)))
+      (and (b/hybrid-scan-ok? s 0 (len s) wd mx n)
+           (hybrid-parity out 0 16 mx)
+           (fx= (i64-vec-ref out 18) mx) (fx= (i64-vec-ref out 30) mx)
+           (fx= (i64-vec-ref out 31) (hybrid-val 0 mx))
+           (fx= (i64-vec-ref out 39) (hybrid-val 8 mx))
+           ;; Counting the padding lane as a value must fail in both passes.
+           (not (b/hybrid-scan-ok? s 0 (len s) wd mx 39))
+           (fx= (i64-vec-ref (b/hybrid-into s 0 (len s) wd mx 39 (i64-vec-make 43 777) 2) 2) -1))))
+
+  ;; Width is a count-leading-zeros formula now, so pin its boundaries including the fixnum ceiling.
+  (def- width-cases () -> bool
+    (and (fx= (b/width -5) 0)
+      (fx= (b/width 0) 0)
+      (fx= (b/width 1) 1)
+      (fx= (b/width 2) 2)
+      (fx= (b/width 3) 2)
+      (fx= (b/width 4) 3)
+      (fx= (b/width 255) 8)
+      (fx= (b/width 256) 9)
+      (fx= (b/width 4294967295) 32)
+      (fx= (b/width 1152921504606846975) 60)
+      (hybrid-mixed 1)
+      (hybrid-mixed 4)
+      (hybrid-mixed 7)
+      (hybrid-mixed 9)
+      (hybrid-mixed 12)
+      (hybrid-mixed 14)
+      (hybrid-mixed 16)
+      (hybrid-mixed 17)
+      (hybrid-mixed 25)
+      (hybrid-mixed 32)))
+
   ;; Returns a diagnostic for the first broken family; the hostile runner requires the success marker exactly.
   (def check () -> str
     (cond ((not (plain-hostile)) "FAIL: PLAIN extent or count guards")
@@ -370,4 +479,6 @@
           ((not (and (split-case 9 4 nil) (split-case 37 4 t))) "FAIL: INT32 split signed parity")
           ((not (byte-lengths)) "FAIL: delta byte lengths")
           ((not (hybrid-hostile)) "FAIL: hybrid hostile boundaries")
+          ((not (hybrid-widths 1)) "FAIL: hybrid accumulator and group parity")
+          ((not (width-cases)) "FAIL: hybrid mixed runs or width boundaries")
           (t "PARQUET_DECODERS_OK"))))

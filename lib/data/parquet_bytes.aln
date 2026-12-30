@@ -160,10 +160,6 @@
         (if (or (not (fixnump x)) (fx< x 0) (fx> x lim) (fx> acc (fxshl lim 4))) -1
           (length-sum-loop v (fx+ i 1) n lim (fx+ acc x))))))
 
-  ;; Checks decoded lengths: each in [0, 64 MiB]; returns their sum or -1.
-  (def- length-sum ((v i64-vec) (i i64) (acc i64)) -> i64
-    (length-sum-loop v i (len v) (w/string-limit) acc))
-
   ;; Spaced offsets from dense lengths.
   (def- length-offsets ((lens i64-vec) (defs i64-vec) (mx i64) (dense bool) (base i64) (i i64) (n i64) (k i64)
                         (acc i64) (out !i64-vec)) -> !i64-vec
@@ -187,7 +183,7 @@
     (match (lengths s p end k)
       ((r/Err e) (r/Err e))
       ((r/Ok lv)
-       (let* ((q (car lv)) (lens (cdr lv)) (total (length-sum lens 0 0)))
+       (let* ((q (car lv)) (lens (cdr lv)) (total (length-sum-loop lens 0 (len lens) (w/string-limit) 0)))
          (if (or (fx< total 0) (fx> total (fx- end q))) (r/Err "parquet: invalid delta byte-array lengths")
            (r/Ok (make-seg base n s (length-offsets lens defs mx dense base 0 n 0 q
                                                     (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 q)) nil)))))))
