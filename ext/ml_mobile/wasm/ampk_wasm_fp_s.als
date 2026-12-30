@@ -1,5 +1,5 @@
 ;;; SIMD128 kernels for the AMPK Wasm tiers: A8 quantization, the f32 dot product, the Q8_0 row/4-row/L1/L2 dots,
-;;; and the Q4_0, Q4_K and Q6_K dots (include/ampk_kernels.h). Bit-exact with the scalar tier.
+;;; and the Q4_0, Q4_K and Q6_K dots (the tier record of ../ampk_abi_s.als). Bit-exact with the scalar tier.
 ;;;
 ;;; V8 rebuilds a vector literal at each use when a loop has more than one exit, and the pointer check of a group is an
 ;;; exit. A vector loaded before the loop stays in its register, so the loops take their constants from this table. Rows

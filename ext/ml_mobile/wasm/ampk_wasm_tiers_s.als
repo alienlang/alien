@@ -3,7 +3,7 @@
 ;;; as well, and both tables: the relaxed tier borrows its A8 quantization, Q8_0 dots and f32 dot from SIMD128, while
 ;;; its Q4_0, Q4_K and Q6_K dots use the relaxed dot on unsigned 4-bit and 6-bit weights. The SIMD128 object holds no
 ;;; relaxed instruction, since only leaves that name one contain it. Keep the slot order in sync with ampk_tier in
-;;; include/ampk_kernels.h. build_wasm.aln appends the first table alone for SIMD128, since a table can't name a leaf
+;;; ../ampk_abi_s.als. build_wasm.aln appends the first table alone for SIMD128, since a table can't name a leaf
 ;;; that isn't in its unit.
 
 (const-table wasm_name (array u8 13) (119 97 115 109 95 115 105 109 100 49 50 56 0)) ; "wasm_simd128\0"

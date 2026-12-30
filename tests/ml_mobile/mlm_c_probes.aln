@@ -36,17 +36,14 @@
       (list "    return (int)f(x, k, out);"
             "}")))
 
-  ;; One dot call per signature, through the tier slot that carries it. A float crosses as its binary32 word. hx_dot has
-  ;; two signatures: op 0 is the f32 dot, any other op a quantized one. The batched slot alone keeps the C spelling of
-  ;; its activation array, because UBSan checks the callee against the type of the call and Typed Alien-S has no double
-  ;; pointer; mlm_abi_pins.aln pins that same signature against ampk_kernels.h. The bit cast is the Alien-S leaf of
-  ;; rt_numerics_scalar.als, which every link of this probe carries, so no test includes ampk_numerics.h again.
+  ;; One dot call per signature, through the tier slot that carries it, the batched one included, so that
+  ;; mlm_abi_pins.aln pins the exact type of every call against ampk_abi_s.als. A float crosses as its binary32
+  ;; word. hx_dot has two signatures: op 0 is the f32 dot, any other op a quantized one. The bit cast is the
+  ;; Alien-S leaf of rt_numerics_scalar.als, which every link of this probe carries.
   (def- dots-lines ((abi str)) -> (list str)
     (list (cat "#include \"" abi "\"")
           "uint32_t hx_f32_bits(float);"
           "#define SLOT(F) __typeof__(((ampk_tier *)0)->F)"
-          "typedef size_t (*hx_dot_mt_fn)(const uint8_t *, const uint8_t *,"
-          "                               const uint8_t *const *, size_t, size_t, float *);"
           "uint32_t hx_dot(void *f, void *a, void *b, uint32_t n, uint32_t op) {"
           "    if (op)"
           "        return hx_f32_bits(((SLOT(dot_q8_0))f)(a, b, n));"
@@ -58,7 +55,8 @@
           "void hx_dot_l1(SLOT(dot_q8_0_l1) f, void *q, void *s, void *a, uint32_t nb, void *out) {"
           "    f(q, s, a, nb, out);"
           "}"
-          "void hx_dot_mt(hx_dot_mt_fn f, void *q, void *s, void *a, uint32_t m, uint32_t nb, void *out) {"
+          "void hx_dot_mt(SLOT(dot_q8_0_l1_mt) f, void *q, void *s, void *a,"
+          "               uint32_t m, uint32_t nb, void *out) {"
           "    f(q, s, a, m, nb, out);"
           "}"))
 

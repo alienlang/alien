@@ -97,7 +97,7 @@
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"
-                   " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c"))
+                   " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
           (wt-rule (cat "\tfor src in $(MLM_WT_SRCS); do \\\n"
                          "\t\tu=$${src##*/ampk_}; u=$${u%_s.als}; \\\n"
                          "\t\tbuild/alien --alien-s --target $(MLM_WT_TARGET) --hidden -Os --verify-ir \\\n"

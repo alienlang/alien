@@ -4,20 +4,16 @@
 ;;; and pool C probes, the Metal bridge and the native bounds caller all get them from
 ;;; build/alien --emit-header --emit-struct-defs, because the runtime keeps no private C header any longer.
 ;;; mlm_abi_pins.aln holds the numbers: its ampk.h probes judge every shared layout row against this file beside
-;;; the public header under each compiler, its kernels probes judge the tier and the CPU features where
-;;; the remaining C tiers declare them, and the abi jobs read this file's header on its own on each target. A
-;;; layout can't move on either side without failing the shared numbers.
+;;; the public header under each compiler, and the abi jobs read this file's header on its own on each target.
 ;;;
-;;; A few ampk_kernels.h spellings have no Typed Alien-S form. These records match that header in layout and
-;;; calling convention, not in every C type, so the pins state each side's exact spelling where they differ. A
-;;; batched kernel takes its activation array as (ptr ampk_activation) rather than a double pointer, the tier
-;;; name is a const uint8_t * where C has a const char *, and the feature words are uint32_t where C says
-;;; unsigned int. The runtime records answer to their own definitions alone: the Metal strings are int8_t[32],
-;;; idx, has_nots, valid and the callbacks say int32_t or 32-bit results, and record_sp carries its address as
-;;; a usize, which the compiler writes as size_t. The pins require size_t and uintptr_t to share a size and an
-;;; alignment, since callers still pass an address there. Enum constants, macros and the prototypes of
-;;; functions that other units define aren't records; the public ones stay in ampk.h, the tier ones in
-;;; ampk_kernels.h, and the internal definitions carry their own compiler-written declarations.
+;;; Typed Alien-S has no double pointer, so a batched kernel takes its activation array as
+;;; (ptr ampk_activation). The tier name is a const uint8_t *, and the feature words are uint32_t. The runtime
+;;; records answer to their own definitions alone: the Metal strings are int8_t[32], idx, has_nots, valid and
+;;; the callbacks say int32_t or 32-bit results, and record_sp carries its address as a usize, which the
+;;; compiler writes as size_t. The pins require size_t and uintptr_t to share a size and an alignment, since
+;;; callers still pass an address there. Enum constants, macros and the prototypes of functions that other
+;;; units define aren't records; the public ones stay in ampk.h, while the tier slots below and the internal
+;;; definitions carry their own compiler-written declarations.
 ;;; The quantized blocks below are records, so their sizes don't need a C macro either, and
 ;;; the abi suite builds known-answer blocks from these records and executes the shipping kernels over them.
 

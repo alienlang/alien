@@ -1,5 +1,5 @@
 ;;; Dispatch tables of the NEON and DotProd tiers, appended to their leaves in the same object by build_scalar.aln.
-;;; Keep the slot order and null entries in sync with ampk_tier in include/ampk_kernels.h.
+;;; Keep the slot order and null entries in sync with ampk_tier in ../ampk_abi_s.als.
 (const-table neon_name (array u8 5) (110 101 111 110 0)) ; "neon\0"
 
 (const-ptr-table ampk_tier_neon

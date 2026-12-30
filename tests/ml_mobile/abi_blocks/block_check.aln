@@ -7,8 +7,8 @@
 ;;; abi_blocks/block_data.aln built from the records. A wrong offset anywhere in a kernel, or in a record,
 ;;; changes the bytes a call leaves behind.
 ;;; Each target is its own job and says only what it ran: the scalar tier on this host, scalar, NEON and
-;;; DotProd under qemu-aarch64, and the two Wasm32 tiers under Node. The I8MM tier is C and isn't covered
-;;; here; the bit-exact kernel records keep covering it.
+;;; DotProd under qemu-aarch64, and the two Wasm32 tiers under Node. The I8MM tier isn't covered here;
+;;; the bit-exact kernel records keep covering it.
 
 (module abi_blocks.block_check
   (import abi_blocks.block_data :as bd)

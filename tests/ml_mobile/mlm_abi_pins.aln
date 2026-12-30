@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/mlm_abi_pins.aln -- The constants, struct layouts and function signatures that Alien
 ;;; spells as literals, in the ml_mobile harnesses under tests/ml_mobile/ and in the timing adapter under
 ;;; bench/ml_mobile/, one table for every host. Rows are data; render-row turns each into facts of mlm_abi_facts.aln, and
-;;; mlm_abi_check.aln has compilers judge them against ampk_abi_s.als, ampk.h and ampk_kernels.h. A constants row is
+;;; mlm_abi_check.aln has compilers judge them against ampk_abi_s.als and ampk.h. A constants row is
 ;;; "NAME value ..." and a struct row is (type . "size field offset width ...").
 
 (module mlm_abi_pins
@@ -13,10 +13,8 @@
           cpu-caller-error)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The order
-  ;; "ampk.h" states the public rows with the records of ampk_abi_s.als, in C and in C++. The records and
-  ;; ampk_kernels.h spell the tier and the CPU features in types that can't share one translation unit, so a C
-  ;; "kernels" probe states that header's layouts, constants and prototypes against the same numbers,
-  ;; reaching ampk_numerics.h through it exactly as the C units do. The order "os" states the values and functions
+  ;; "ampk.h" states the public rows with the records of ampk_abi_s.als, the tier, CPU features and quantized
+  ;; blocks included, in C and in C++. The order "os" states the values and functions
   ;; of the operating system that target names, "Linux", "Darwin" or "iOS", and "sdk" those of Metal and the
   ;; Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
@@ -137,17 +135,6 @@
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
           "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))
 
-  ;; Kernel block sizes that a C unit still spells, so only the C kernels probe states them: it reaches them
-  ;; through ampk_kernels.h, while a C++ probe sees no internal header. The Q8_0 block is Alien-S alone now,
-  ;; and the bit-exact kernel records hold its 34 bytes.
-  ;; The abi jobs judge the same layout, Q8_0 included, against the block records of ampk_abi_s.als, and
-  ;; the known-answer block jobs execute the shipping kernels over it, so deleting the C macros loses
-  ;; no size.
-  (def- format-consts () -> (list str)
-    (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q4_0_BYTES 18"
-          "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
-          "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192"))
-
   ;; Constants of the public header, which a C++ app sees too.
   (def- runtime-consts () -> (list str)
     (list "AMPK_TOK_PARSE_SPECIAL 1 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1 AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1"
@@ -155,12 +142,6 @@
           "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1 AMPK_MTL_PROF_FTZ_V1 2"
           "AMPK_WASM_MAX_READS 128 AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"))
-
-  ;; The AArch64 hardware capability bits that only ampk_kernels.h declares. A macro has no record to move into,
-  ;; so the kernels probe keeps pinning these where the C tiers read them.
-  ;; cpu-caller-error reads both bits, with their shifts, from the shipping CPU policy itself.
-  (def- hwcap-consts () -> (list str)
-    (list "AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
@@ -298,38 +279,34 @@
     (list (cons "struct JNINativeInterface_"
                 "1856 NewStringUTF 1336 8 ExceptionCheck 1824 8 GetDirectBufferAddress 1840 8 GetDirectBufferCapacity 1848 8")))
 
-  ;; Exact types of the tier slots Alien reads or calls itself. A typedef name would not do here, because the
-  ;; typedef could change under a call that still spells the old signature. A batched kernel's activation array
-  ;; differs between the two sides, since Typed Alien-S has no double pointer; kernel-rows adds that header's other C-only
-  ;; spellings, and abi-type-rows has their Alien-S counterparts.
-  (def- tier-type-rows ((act str)) -> (list Row)
-    (list (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
-                      "size_t (*)(const float *, size_t, uint8_t *)")
-          (FieldTypes "ampk_tier" (list "dot_f32") "float (*)(const float *, const float *, size_t)")
-          (FieldTypes "ampk_tier" (list "dot_q8_0" "dot_q4_0" "dot_q4_k" "dot_q6_k")
-                      "float (*)(const uint8_t *, const uint8_t *, size_t)")
-          (FieldTypes "ampk_tier" (list "dot_q4_k_l3" "dot_q6_k_l3")
-                      "float (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t)")
-          (FieldTypes "ampk_tier" (list "dot_q8_0_l1" "dot_q4_0_l1")
-                      "size_t (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
-          (FieldTypes "ampk_tier" (list "dot_q8_0_l1_mt" "dot_q4_0_l1_mt" "dot_q8_0_l2" "dot_q4_0_l2")
-                      (cat "size_t (*)(const uint8_t *, const uint8_t *, " act ", size_t, size_t, float *)"))
-          (FieldTypes "ampk_tier" (list "dot_q8_0_4r")
-                      "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, float *)")
-          (FieldTypes "ampk_tier" (list "dot_q8_0_l2_rg")
-                      (cat "void (*)(const uint8_t *, const uint8_t *, size_t, size_t, size_t, "
-                           act ", size_t, size_t, float *)"))
-          (FieldTypes "ampk_tier" (list "dot_q4_k_mt" "dot_q6_k_mt")
-                      (cat "size_t (*)(const uint8_t *, size_t, const uint8_t *, size_t, " act ", "
-                           "size_t, size_t, float *)"))
-          (FieldTypes "ampk_tier" (list "dot_q4_k_4r" "dot_q6_k_4r")
-                      (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
-                           act ", size_t, size_t, float *)"))))
-
-  ;; The tier slots as ampk_abi_s.als spells them, for the runtime probes and the records on their own. The
-  ;; kernels probe states the C slots against ampk_kernels.h, so neither side can move a slot on its own.
+  ;; Exact types of the tier slots Alien reads or calls itself, as ampk_abi_s.als spells them. A typedef
+  ;; name would not do here, because the typedef could change under a call that still spells the old
+  ;; signature. Typed Alien-S has no double pointer, so a batched kernel's activation array is an
+  ;; ampk_activation pointer, and abi-type-rows states the tier name beside these slots.
   (def- type-rows () -> (list Row)
-    (tier-type-rows "const struct ampk_activation *"))
+    (let ((act "const struct ampk_activation *"))
+      (list (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
+                        "size_t (*)(const float *, size_t, uint8_t *)")
+            (FieldTypes "ampk_tier" (list "dot_f32") "float (*)(const float *, const float *, size_t)")
+            (FieldTypes "ampk_tier" (list "dot_q8_0" "dot_q4_0" "dot_q4_k" "dot_q6_k")
+                        "float (*)(const uint8_t *, const uint8_t *, size_t)")
+            (FieldTypes "ampk_tier" (list "dot_q4_k_l3" "dot_q6_k_l3")
+                        "float (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t)")
+            (FieldTypes "ampk_tier" (list "dot_q8_0_l1" "dot_q4_0_l1")
+                        "size_t (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
+            (FieldTypes "ampk_tier" (list "dot_q8_0_l1_mt" "dot_q4_0_l1_mt" "dot_q8_0_l2" "dot_q4_0_l2")
+                        (cat "size_t (*)(const uint8_t *, const uint8_t *, " act ", size_t, size_t, float *)"))
+            (FieldTypes "ampk_tier" (list "dot_q8_0_4r")
+                        "void (*)(const uint8_t *, size_t, const uint8_t *, size_t, float *)")
+            (FieldTypes "ampk_tier" (list "dot_q8_0_l2_rg")
+                        (cat "void (*)(const uint8_t *, const uint8_t *, size_t, size_t, size_t, "
+                             act ", size_t, size_t, float *)"))
+            (FieldTypes "ampk_tier" (list "dot_q4_k_mt" "dot_q6_k_mt")
+                        (cat "size_t (*)(const uint8_t *, size_t, const uint8_t *, size_t, " act ", "
+                             "size_t, size_t, float *)"))
+            (FieldTypes "ampk_tier" (list "dot_q4_k_4r" "dot_q6_k_4r")
+                        (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
+                             act ", size_t, size_t, float *)")))))
 
   ;; Exact signatures of the public entry points the timing adapter declares as extern-c. The adapter
   ;; passes every struct by pointer, so a changed parameter or return type would otherwise link cleanly
@@ -354,7 +331,7 @@
           (FnTypes (list "ampk_open_ledger_set") "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t)")
           (FnTypes (list "ampk_open_parse_u64") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t)")))
 
-  ;; The leaf of ampk_scalar_s.als that C calls outside the tier tables. A narrower count would still link on every target.
+  ;; The leaf of ampk_scalar_s.als that a harness calls outside the tier tables. A narrower count would still link.
   (def- leaf-rows () -> (list Row)
     (list (FnTypes (list "ampk_zero_f32") "void (*)(float *, size_t)")))
 
@@ -544,14 +521,6 @@
                (Field "struct stat" "st_size" 48 8) (Const "(sizeof(struct stat) == 144 || sizeof(struct stat) == 128)" 1)
                (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16))))))
 
-  ;; CPU selection and tier lookup, declared by ampk_kernels.h alone.
-  (def- kernel-fn-rows () -> (list Row)
-    (list (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
-          (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
-          (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
-          (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
-          (FnTypes (list "ampk_find_tier") "const ampk_tier *(*)(const char *)")))
-
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
     (list (MaxAlign "ampk_fenv_saved" 8) (MaxAlign "ampk_model" 8) (LittleEndian)
@@ -588,24 +557,11 @@
       (cons (Size "ampk_tier" (fx* i w)) acc)
       (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
 
-  ;; Every row ampk_kernels.h owns, with w-byte pointers: the tier table's layout and exact slot types, the
-  ;; feature words, the block sizes, CPU selection and the zero-fill leaf. The layout rows also stay in the
-  ;; runtime probe against ampk_abi_s.als, whose model record reaches the tier, so neither side can move the table on its own.
-  (def- kernel-rows ((w i64)) -> (list Row)
-    (const-rows (s/split-ws (string-join (append (format-consts) (hwcap-consts)) " "))
-      (tier-rows (s/split-ws (tier-slots)) 0 w
-        (struct-rows (named-structs (fixed-structs) (list "ampk_cpu_features"))
-          (append (tier-type-rows "const uint8_t *const *")
-                  (list (FieldTypes "ampk_tier" (list "name") "const char *")
-                        (FieldTypes "ampk_cpu_features" (list "dotprod" "i8mm") "unsigned int"))
-                  (kernel-fn-rows) (leaf-rows))))))
-
   ;; Every row of a probe. "armv7" and "wasm32" are ILP32 and every other target is LP64.
   (def- rows ((p Probe)) -> (list Row) !fs-ro
     (let* ((wasm (equal (probe-target p) "wasm32")) (w (if (or wasm (equal (probe-target p) "armv7")) 4 8))
            (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond
-        ((equal (probe-order p) "kernels") (kernel-rows w))
         ((equal (probe-order p) "os") (os-rows (probe-target p)))
         ((equal (probe-order p) "sdk") (sdk-rows))
         (t
@@ -613,7 +569,7 @@
                          (append (if (equal (probe-target p) "host") (posix-rows) nil) (type-rows)
                                  (open-rows) (abi-type-rows) (api-rows) (adapter-rows)
                                  (bound-rows) (if wasm (wasm-rows) nil) status)))
-               (common (struct-rows (fixed-structs)
+               (common (struct-rows (append (fixed-structs) (kernel-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 w
                                                (cons (PointerBits (fx* 8 w)) (cons (Size "uintptr_t" w) consts)))))
                (wide (if (fx= w 4) (struct-rows (append (if wasm (wasm-structs) nil) (ilp32-structs)) common)
@@ -643,7 +599,9 @@
           (Const "(sizeof(size_t) == sizeof(uintptr_t) && alignof(size_t) == alignof(uintptr_t))" 1)))
 
   ;; Quantized block records of ampk_abi_s.als, header and payload apart in every one. A grouped kernel
-  ;; strides the two halves separately, so a right total with a wrong split would still read garbage.
+  ;; strides the two halves separately, so a right total with a wrong split would still read garbage. The
+  ;; ampk.h probes state these in every run, gcc, armv7 and C++ included, while the
+  ;; known-answer jobs execute the shipping kernels over blocks built from the same records.
   (def- kernel-structs () -> (list (pair str str))
     (list (cons "ampk_a8_32_block" "36 header 0 4 quants 4 32")
           (cons "ampk_a8_256_block" "276 header 0 20 quants 20 256")
@@ -653,11 +611,10 @@
           (cons "ampk_q6_k_block" "210 quants 0 192 header 192 18")))
 
   ;; Every record row of ampk_abi_s.als for target. The shared tables name every direct member of the model and
-  ;; the Metal stats at both pointer widths. The ampk.h probes judge the same tables beside the public header
-  ;; under each compiler, and the kernels probes judge the tier and CPU features where the C tiers
-  ;; declare them, so a layout that moves on either side fails numbers both sides answer to.
-  ;; The activation, XXH64 and block records have no C record to compare with, so their rows pin the
-  ;; Alien-S records here while the known-answer block jobs hold it against the kernels that stride it.
+  ;; the Metal stats at both pointer widths. The ampk.h probes judge the blocks, tier and shared runtime
+  ;; tables beside the public header under each compiler, while these jobs read the records on their own.
+  ;; The activation and XXH64 records appear only here, and the known-answer block jobs hold the block
+  ;; records against the kernels that stride them.
   (def abi-facts ((target str)) -> (list str)
     (let* ((w (if (equal target "wasm32") 4 8))
            (structs (append (kernel-structs) (named-structs (fixed-structs)
@@ -1075,7 +1032,6 @@
                (cond ((equal (probe-target p) "iOS") (list "os/proc.h"))
                      ((equal (probe-target p) "Darwin") (list "sys/resource.h" "libproc.h"))
                      (t nil))))
-      ((equal (probe-order p) "kernels") (list "ampk_kernels.h"))
       ((equal (probe-lang p) "c++") nil)
       (t (list "ampk.h"))))
 

@@ -1781,13 +1781,11 @@
         (eh-ok "S5 the real JNI bridge compiles against the emitted header"
           (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-Itests/ml_mobile/mock_jni"
                 "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" (cat dir "/jni.o")))
-        ;; ampk_numerics.h reaches ../ampk.h by relative path, so -I alone can't redirect it. Including the
-        ;; emitted header first defines AMPK_H, which leaves the handwritten one with nothing to declare.
-        (eh-ok "S5 the checked-in kernel header compiles for freestanding Wasm32 against the emitted header"
-          (list clang "--target=wasm32" "-ffreestanding" "-std=c11" "-Oz" "-ffp-contract=off"
-                "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                "-include" h "-I" dir "-Iext/ml_mobile/include" "-x" "c" "-c"
-                "ext/ml_mobile/include/ampk_kernels.h" "-o" (cat dir "/run.o")))
+        ;; One portable header has to serve targets whose pointers are half as wide, and nothing beside it
+        ;; may be what makes it parse.
+        (eh-ok "S5 the emitted header compiles on its own for freestanding Wasm32, pedantically"
+          (list clang "--target=wasm32" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                "-Wpedantic" "-fsyntax-only" "-x" "c" h))
         (write-file (cat dir "/mod.m") (src-ampk-mod))
         (eh-ok "S5 clang imports the emitted modulemap as a module"
           (list clang "-fmodules" (cat "-fmodules-cache-path=" dir "/modcache")
@@ -1799,10 +1797,6 @@
                          (list clangpp "-std=c++17" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c++" h))
                        skips)
                      (eh-skip skips "S5 AMPK C++17 check" "clang++ not found"))))
-          ;; One portable header has to serve targets whose pointers are half as wide.
-          (eh-ok "S5 the same header compiles for wasm32"
-            (list clang "--target=wasm32" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                  "-fsyntax-only" "-x" "c" h))
           (eh-ok "S5 the same header compiles for aarch64 and armv7"
             (list clang "--target=aarch64-none-elf" "-ffreestanding" "-std=c11" "-Wall" "-Wextra"
                   "-Werror" "-fsyntax-only" "-x" "c" h))

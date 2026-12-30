@@ -1,6 +1,6 @@
-;;; Portable AMPK quantization and packed dot products (Sections 5.1, 5.4 and 5.5) with their C entry points from
-;;; include/ampk_kernels.h. A size_t is usize. Offsets are bytes unless noted, and a packed address is an i64 because
-;;; the same block holds 16-bit scales and unaligned 64-bit payloads.
+;;; Portable AMPK quantization and packed dot products (Sections 5.1, 5.4 and 5.5), with the C entry points
+;;; that the tier record of ampk_abi_s.als names. A size_t is usize. Offsets are bytes unless noted, and a
+;;; packed address is an i64 because the same block holds 16-bit scales and unaligned 64-bit payloads.
 
 ;; Quantize complete blocks only. Preserve the error order and leave the failing block untouched.
 

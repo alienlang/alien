@@ -77,8 +77,9 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** Typed Alien-S leaves in `ext/ml_mobile/`, which holds no C file, with the kernel headers in
-  `ext/ml_mobile/include/` and the runtime records in `ext/ml_mobile/ampk_abi_s.als`.
+- **Sources:** Typed Alien-S leaves in `ext/ml_mobile/`, which holds no C file and only the public `ampk.h`,
+  with the kernel and runtime records in `ext/ml_mobile/ampk_abi_s.als`. Its counted non-Alien source is 239
+  lines: that 76-line header and the 163-line JavaScript Wasm loader.
   - The SIMD128 and Relaxed-SIMD tiers are Typed Alien-S leaves in `ext/ml_mobile/wasm/`, and `wasm/build_wasm.aln`
     builds one object per tier with the `:u32` dispatch tables of `wasm/ampk_wasm_tiers_s.als` in it. A pointer table
     names only leaves of its own compilation unit, so the relaxed object also holds the SIMD128 leaves its tier borrows

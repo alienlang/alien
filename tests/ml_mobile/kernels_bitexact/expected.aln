@@ -61,8 +61,7 @@
     (let* ((apple (lambda ((os str) (order str)) -> str (cat "[SKIP] abi pins " os " clang, " order " first: compiler not found")))
            (runs (abi/layout-runs dir "")) (judged (car runs)) (all (cdr runs)))
       (append (if (not (null (tc/find-clang))) nil
-                (list (apple "ios" "ampk.h") (apple "ios" "kernels")
-                      (apple "macos" "ampk.h") (apple "macos" "kernels")))
+                (list (apple "ios" "ampk.h") (apple "macos" "ampk.h")))
               (list (cond
                       ((fx= judged 0) "[SKIP] kernel harness layouts: no compiler (clang, gcc) found")
                       ((fx= judged all) (pass "kernel harness layouts: every literal matches the headers"))

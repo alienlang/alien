@@ -307,19 +307,16 @@
        (let ((w (sh/which ev))) (if (not (null w)) w (sh/which bin-name))))
       (t (sh/which bin-name)))))
 
-;; Where the AMPK headers live, which every compile and header check below takes from here alone.
+;; Where the public AMPK header lives, which every compile and header check below takes from here alone.
 (def- mlm-include-dir () -> str "ext/ml_mobile")
 
 ;; The include flag for that directory.
 (def- mlm-include-flag () -> str (cat "-I" (mlm-include-dir)))
 
-;; The include flag for the runtime's internal headers, which only the runtime's own sources need.
-(def- mlm-internal-flag () -> str (cat "-I" (mlm-include-dir) "/include"))
-
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)
   (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"
-        (mlm-include-flag) (mlm-internal-flag)))
+        (mlm-include-flag)))
 
 ;; Freestanding AArch64 component specs (hosted open and pool paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
@@ -1426,7 +1423,7 @@
 ;; The compiler's AST for args, or nil where it refuses. Colour is off so FunctionDecl tokens stay clean.
 (def- gate-ast ((cl str) (args (list str))) -> (? str) !exec
   (let ((r (sh/exec-cmd (cons cl (append (list "-fsyntax-only" "-Xclang" "-ast-dump" "-fno-color-diagnostics"
-                                               "-std=c11" (mlm-include-flag) (mlm-internal-flag)) args)) "")))
+                                               "-std=c11" (mlm-include-flag)) args)) "")))
     (if (fx= (at r 0) 0) (at r 1) nil)))
 
 ;; Cover clang AST declaration names, storage classes, redeclarations, and non-declaration nodes.

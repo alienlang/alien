@@ -24,8 +24,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   target-specific layout numbers out, `--header-guard` picks the guard, and `--emit-modulemap --module-name`
   now works for Typed Alien-S too. The AMPK runtime API in
   [`ampk_public_abi_s.als`](../ext/ml_mobile/ampk_public_abi_s.als) is the first user. Clang reads the emitted
-  `ampk.h` as the same declarations as the handwritten one. The JNI bridge compiles against it, as do the module import and
-  the checked-in [`ampk_kernels.h`](../ext/ml_mobile/include/ampk_kernels.h) for freestanding Wasm32. The handwritten header stays until the builds that name its directory move together.
+  `ampk.h` as the same declarations as the handwritten one. The JNI bridge compiles against it, as does the module import,
+  and the emitted header parses on its own for freestanding Wasm32. The handwritten header stays until the builds that name its directory move together.
 - **The Wasm32 mobile tiers have no C file either:** `ext/ml_mobile/wasm/build_wasm.aln` builds one object per tier,
   with the kernels and their 4-byte dispatch table together, so the 31 lines of `ampk_tier_wasm.c` are gone and no
   compiler change was needed. The relaxed object carries both tables because its tier borrows SIMD128 kernels, while
@@ -42,6 +42,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   while Q6_K takes 0.95x, 1.10x and 1.13x on the same models. On Cortex-A510 the Q4_K and Q6_K cases take
   1.84x to 2.00x. [The full comparison](designs/ml/alien-ml-mobile-design.md#7-the-executor) uses `llvm-mca` on
   QEMU instruction traces, not hardware timings.
+- **The mobile kernel headers are gone:** `ext/ml_mobile/` loses 33% of its counted non-Alien source (356 to
+  239 lines), because deleting `ampk_kernels.h` and `ampk_numerics.h` takes 117 lines and the whole
+  `include/` directory with them. The 76-line public `ampk.h` is the only header left, beside the 163-line
+  JavaScript Wasm loader. No layout coverage goes with the headers: the ABI probes now state all six block
+  records in every probe run, the known-answer jobs execute the shipping kernels over blocks
+  built from those records, and the CPU jobs pin the prototypes at their definitions and callers.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
   now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
   `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved
@@ -163,8 +169,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   with addresses. Every Wasm32 profile shrinks, by 107 to 250 bytes, and the AArch64 profiles don't move.
 - **AMPK has no private runtime C header:** `ext/ml_mobile/ampk_abi_s.als` now spells the model and the rest of
   the runtime records on its own, so the private header and its 89 lines are gone. The ABI checks judge those
-  records beside `ampk.h` under each compiler, and a separate probe keeps the tier, CPU features and prototypes
-  of `ampk_kernels.h` answering to the same numbers, because the C tiers still compile against that header.
+  records beside `ampk.h` under each compiler, and the same checks cover the tier, CPU features and block
+  records from the Alien-S definitions and their callers.
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
   `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
   decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add

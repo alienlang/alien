@@ -1,4 +1,4 @@
-;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the ext/ml_mobile headers, with
+;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the public and Alien-S headers, with
 ;;; every compiler and target the harnesses are built for. The abi suite calls check-specs and dispatches run-check.
 ;;; Scripts that build harnesses call layouts-ok-p first to catch stale literals.
 ;;; The ios and macos rows are cross-compiled probes: they check the Apple arm64 ABI on any host, without an SDK or a device.
@@ -29,13 +29,13 @@
            (cc (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/" arch "-linux-android29-clang")))
       (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
 
-  ;; Every compiler run. Each C target compiles the public and ampk_abi_s.als rows with ampk.h first, then the tier
-  ;; and CPU rows with ampk_kernels.h alone, because the two spellings can't share a translation unit. The kernels
-  ;; probe reaches ampk_numerics.h through that header, exactly as the C units do, so it also states the block sizes.
-  ;; Apps include the public header from C++ too, so with cxx both C++ compilers state the host rows against it and
-  ;; the records of ampk_abi_s.als.
-  ;; Other jobs cover what no probe can see: the block layout, by executing the shipping kernels over
-  ;; known-answer blocks built from the records, and the CPU prototypes where the harnesses call them.
+  ;; Every compiler run. Each C target compiles the public and ampk_abi_s.als rows with ampk.h first, the tier,
+  ;; CPU features and block records included, since the runtime keeps no kernel header. Apps include the public
+  ;; header from C++ too, so with cxx both C++ compilers state the host rows against it and the records of
+  ;; ampk_abi_s.als.
+  ;; Other jobs cover what no probe can see: the block layout inside a kernel, by executing the shipping
+  ;; kernels over known-answer blocks built from the records, and the CPU prototypes at their definitions and
+  ;; callers.
   (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
@@ -45,11 +45,7 @@
               (c "clang" cl (car (tc/host-os-arch)) "os" nil) (c "gcc" gc (car (tc/host-os-arch)) "os" nil)
               (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "ios" "ampk.h" nil)
               (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "armv7" "ampk.h" nil)
-              (c "clang" wcl "wasm32" "ampk.h" nil)
-              (c "clang" cl "host" "kernels" nil) (c "gcc" gc "host" "kernels" nil)
-              (c "clang" cl "a64" "kernels" nil) (c "clang" cl "ios" "kernels" nil)
-              (c "clang" cl "macos" "kernels" nil) (c "clang" cl "armv7" "kernels" nil)
-              (c "clang" wcl "wasm32" "kernels" nil))
+              (c "clang" wcl "wasm32" "ampk.h" nil))
         (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)
               (c "clang-android-a64" (android-clang "aarch64") "Android" "os" nil)
               (c "clang-android-x64" (android-clang "x86_64") "Android" "os" nil))
