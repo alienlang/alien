@@ -1,0 +1,973 @@
+;;; Tests for lib/checked_http_mods/accept_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - every validator code with its exact absolute offset at zero and nonzero `start`, in a span cut out of a longer
+;;;   buffer whose neighbors could go on with the text, through every entry point
+;;; - all 1,001 weights, the examples of RFC 9110 section 12.5.1, and the precedence rules one by one
+;;; - bad caller arguments up to the integer limits, short, reused and foreign buffers, budgets one short
+;;; - the emitter at zero and nonzero write offsets: exact fit, one byte short, canaries
+;;; - repeated parameter names and the limit of 16 parameters, and iterator positions that are not its own
+;;; - the matcher over a reused, a short and a foreign buffer, and each of 16 parameters of a media type
+;;; - every short name over a few letters against media types whose parameter names begin alike, in many orders
+;;; - 5,000 media ranges, extensions and empty elements, which a compact Wasm32 build must take on a constant stack
+;;; - a second parser that works on strings and builds lists, against all slots, codes, offsets, the iterator, the
+;;;   matcher and the canonical text for enumerated texts, random lists, one-byte edits and every byte value
+;;; - an allocation probe that calls every public function that must not allocate
+;;; Texts are written with `'` for `"`.
+(import accept_checked :as a)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; `eq!` under the name `name` and `what`, which are only joined for a failure, since most of the run would go there.
+(def- eq-at! ((name str) (what str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (eq! (cat name what) got want)))
+
+;; `str!` in the same way.
+(def- str-at! ((name str) (what str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (str! (cat name what) got want)))
+
+;; `s[i..)` appended to `sb` with every `'` turned into `"`.
+(def- quote-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (quote-loop s (fx+ i 1) (strbuf-push-byte! sb (if (fx= (byte s i) 39) 34 (byte s i))))))
+
+;; `s` with every `'` turned into `"`.
+(def- tx ((s str)) -> str
+  (quote-loop s 0 (strbuf-new (len s))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of `s` appended to `sb`.
+(def- rep-loop ((n i64) (s str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (fx- n 1) s (strbuf-push-str! sb s))))
+
+;; `n` copies of `s`.
+(def- rep ((n i64) (s str)) -> str
+  (rep-loop n s (strbuf-new (fx+ 1 (fx* n (len s))))))
+
+;; One-byte string.
+(def- chr ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (rep n (chr 170)))
+
+;; Neighbor byte `i` as a string: each one could start, go on with or end a piece of the text beside it.
+(def- neighbor ((i i64)) -> str
+  (let ((j (mod i 10))) (sub ",;/*=\"q0a " j (fx+ j 1))))
+
+;; Meta buffer with three spare slots, full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 15 7777))
+
+;; Check slots `i..` of `w` against `want`.
+(def- slots! ((name str) (w &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want) 0
+    (let ((x (i64-vec-ref w i))) (progn (if (= x (car want)) 0 (eq! (cat name " slot " (str i)) x (car want))) (slots! name w (fx+ i 1) (cdr want))))))
+
+;; Check that the twelve accessors return the slots of `w`.
+(def- readers! ((name str) (w &i64-vec)) -> i64
+  (progn
+    (eq-at! name " rc" (a/accept-meta-rc w) (i64-vec-ref w 0))
+    (eq-at! name " err-off" (a/accept-meta-err-off w) (i64-vec-ref w 1))
+    (eq-at! name " range-count" (a/accept-meta-range-count w) (i64-vec-ref w 2))
+    (eq-at! name " exact-count" (a/accept-meta-exact-count w) (i64-vec-ref w 3))
+    (eq-at! name " type-wild-count" (a/accept-meta-type-wild-count w) (i64-vec-ref w 4))
+    (eq-at! name " any-wild-count" (a/accept-meta-any-wild-count w) (i64-vec-ref w 5))
+    (eq-at! name " param-count" (a/accept-meta-param-count w) (i64-vec-ref w 6))
+    (eq-at! name " ext-count" (a/accept-meta-ext-count w) (i64-vec-ref w 7))
+    (eq-at! name " max-q" (a/accept-meta-max-q w) (i64-vec-ref w 8))
+    (eq-at! name " min-q" (a/accept-meta-min-q w) (i64-vec-ref w 9))
+    (eq-at! name " canon-len" (a/accept-meta-canon-len w) (i64-vec-ref w 10))
+    (eq-at! name " flags-seen" (a/accept-meta-flags-seen w) (i64-vec-ref w 11))))
+
+;; Check that `w` reports error `rc` at `off`, nothing else, and still has its junk in the spare slots.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (slots! name w 0 (list rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 7777 7777 7777)) (readers! name w)))
+
+;; Check that `w` reports success with `want` in slots 2..11 and still has its junk in the spare slots.
+(def- filled! ((name str) (w &i64-vec) (want (list i64))) -> i64
+  (progn (slots! name w 0 (append (list 0 -1) (append want (list 7777 7777 7777)))) (readers! name w)))
+
+;; ============================================================================
+;; Expectations through every entry point
+;; ============================================================================
+
+;; Call the iterator from `pos` on until it reports something else than a media range.
+(def- run-out ((v &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (out !i64-vec)) -> !i64-vec
+  (let* (((o1 !i64-vec) (a/accept-next-range-into v start end pos flags out)) (rc (a/accept-range-rc o1)) (next (i64-vec-ref o1 8)))
+    (if (fx= rc 0) (run-out v start end next flags o1) o1)))
+
+;; Expect the iterator buffer `out` to hold no media range, the code `rc` and `next`.
+(def- stopped! ((name str) (out &i64-vec) (rc i64) (next i64)) -> i64
+  (progn (slots! (cat name " iterator") out 0 (list -1 -1 -1 -1 -1 -1 -1 -1 next rc 7777 7777 7777)) (eq-at! name " range-rc" (a/accept-range-rc out) rc)))
+
+;; Expect the emitter to report `rc` and to leave a buffer of `n` canaries as it is, writing at `wp`.
+(def- unwritten! ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (ranges i64) (flags i64) (n i64) (wp i64) (rc i64)) -> i64
+  (progn
+    (eq-at! name " emit-check" (a/accept-emit-check v start end max-len ranges flags n wp) rc)
+    (str-at! name " emit" (str-of (a/accept-emit-canonical-into v start end max-len ranges flags (vec-of (pad n)) wp)) (pad n))))
+
+;; Expect error `rc` at absolute offset `off` from everything that takes budgets.
+(def- refused! ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (ranges i64) (flags i64) (rc i64) (off i64)) -> i64
+  (progn
+    (failed! name (a/accept-validate-into v start end max-len ranges flags (dirty)) rc off)
+    (eq-at! name " validate" (a/accept-validate v start end max-len ranges flags) rc)
+    (ok! (cat name " valid?") (not (a/accept-valid? v start end max-len ranges flags)))
+    (eq-at! name " canonical-size" (a/accept-canonical-size v start end max-len ranges flags) rc)
+    (unwritten! name v start end max-len ranges flags 40 2 rc)))
+
+;; Expect error `rc` at text offset `off` with `pre` before the text and `post` after it; the iterator and the matcher
+;; must refuse the text too, even though its first media range may match.
+(def- bad-at ((name str) (pre str) (text str) (post str) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (end (fx+ start (len text))))
+    (progn
+      (refused! name v start end 99 9 flags rc (fx+ start off))
+      (stopped! name (run-out v start end start flags (i64-vec-make 13 7777)) rc (fx+ start off))
+      (eq-at! name " match" (a/accept-match-qval v start end flags (vec-of "a/b") 0 3) -1))))
+
+;; `bad-at` at starts 0, 1 and 6 beside each neighbor from `i` on.
+(def- bad-with ((name str) (text str) (flags i64) (rc i64) (off i64) (i i64)) -> i64
+  (if (fx>= i 10) 0
+    (let* ((c (neighbor i)) (nm (cat name " beside " c)))
+      (progn (bad-at nm "" text (rep 3 c) flags rc off) (bad-at (cat nm " +1") c text c flags rc off)
+             (bad-at (cat nm " +6") (rep 6 c) text (rep 2 c) flags rc off) (bad-with name text flags rc off (fx+ i 1))))))
+
+;; `bad-with` for a text written with `'`.
+(def- bad! ((s str) (flags i64) (rc i64) (off i64)) -> i64
+  (bad-with (cat "[" s "] flags " (str flags)) (tx s) flags rc off 0))
+
+;; Expect the canonical text `want` at `wp`: exact fit, roomy, and one byte short.
+(def- emit-at ((name str) (v &u8-vec) (start i64) (end i64) (flags i64) (want str) (wp i64)) -> i64
+  (let* ((k (len want)) (exact (fx+ wp k)) (nm (cat name " wp " (str wp))))
+    (progn
+      (eq-at! nm " canonical-size" (a/accept-canonical-size v start end 999999 99999 flags) k)
+      (eq-at! nm " emit-check" (a/accept-emit-check v start end 999999 99999 flags exact wp) k)
+      (str-at! nm " exact" (str-of (a/accept-emit-canonical-into v start end 999999 99999 flags (vec-of (pad exact)) wp)) (cat (pad wp) want))
+      (str-at! nm " roomy" (str-of (a/accept-emit-canonical-into v start end 999999 99999 flags (vec-of (pad (fx+ exact 4))) wp)) (cat (pad wp) want (pad 4)))
+      (if (fx= k 0) 0 (unwritten! (cat nm " short") v start end 999999 99999 flags (fx- exact 1) wp -17)))))
+
+;; Expect `text` between `pre` and `post` to be valid with exactly the budgets it needs. `want` is slots 2..9 and 11.
+(def- good-at ((name str) (pre str) (text str) (post str) (flags i64) (want (list i64)) (canon str)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (n (len text)) (end (fx+ start n)) (ranges (car want))
+         (all (append (list (nth 0 want) (nth 1 want) (nth 2 want) (nth 3 want) (nth 4 want) (nth 5 want) (nth 6 want) (nth 7 want)) (list (len canon) (nth 8 want)))))
+    (progn
+      (filled! name (a/accept-validate-into v start end n ranges flags (dirty)) all)
+      (eq-at! name " validate" (a/accept-validate v start end n ranges flags) 0)
+      (ok! (cat name " valid?") (a/accept-valid? v start end n ranges flags))
+      (stopped! name (run-out v start end start flags (i64-vec-make 13 7777)) 1 end)
+      (emit-at name v start end flags canon 0)
+      (emit-at name v start end flags canon 5)
+      (if (fx= n 0) 0 (refused! (cat name " max-len-1") v start end (fx- n 1) ranges flags -2 (fx- end 1)))
+      (if (fx= ranges 0) 0 (eq-at! name " ranges-1" (a/accept-validate v start end n (fx- ranges 1) flags) -14)))))
+
+;; `good-at` at starts 0 and 3 beside each neighbor from `i` on.
+(def- good-with ((name str) (text str) (flags i64) (want (list i64)) (canon str) (i i64)) -> i64
+  (if (fx>= i 10) 0
+    (let ((c (neighbor i)))
+      (progn (good-at name "" text (rep 2 c) flags want canon) (good-at (cat name " +3") (rep 3 c) text c flags want canon)
+             (good-with name text flags want canon (fx+ i 1))))))
+
+;; Expect `s` to be valid. `want`: ranges, `type/subtype`, `type/*`, `*/*`, parameters, extensions, highest and lowest
+;; weight, bits seen.
+(def- good! ((s str) (flags i64) (want (list i64)) (canon str)) -> i64
+  (good-with (cat "[" s "] flags " (str flags)) (tx s) flags want (tx canon) 0))
+
+;; Expect the weight `want` for the media type `target` in the text `s`, both cut out of longer buffers.
+(def- match! ((s str) (target str) (flags i64) (want i64)) -> i64
+  (let* ((x (tx s)) (y (tx target)) (name (cat "match " target " in [" s "]")) (n (len x)) (k (len y)))
+    (progn
+      (eq! name (a/accept-match-qval (vec-of x) 0 n flags (vec-of y) 0 k) want)
+      (let (((w !i64-vec) (a/accept-match-into (vec-of (cat ",a" x ";q")) 2 (fx+ n 2) flags (vec-of (cat "*/a" y "b=;")) 3 (fx+ k 3) (i64-vec-make 52 7777))))
+        (progn (eq-at! name " cut" (a/accept-match-q w) want) (slots! (cat name " slot 0") w 0 (list want)) (slots! (cat name " spare") w 49 (list 7777 7777 7777)))))))
+
+;; ============================================================================
+;; Fixed cases
+;; ============================================================================
+
+;; Parameters `;pa=1`, `;pb=1` and so on for the letters `i..n-1`.
+(def- params ((i i64) (n i64)) -> str
+  (if (fx>= i n) "" (cat ";p" (chr (fx+ 97 i)) "=1" (params (fx+ i 1) n))))
+
+;; Valid texts: counters, bits seen and canonical text.
+(def test-valid () -> i64
+  (progn
+    (good! "text/html, application/xml;q=0.9, image/*;q=0.8, */*;q=0.1" 0 (list 4 2 1 1 0 0 1000 100 4) "text/html, application/xml;q=0.9, image/*;q=0.8, */*;q=0.1")
+    (good! "a/b" 0 (list 1 1 0 0 0 0 1000 1000 0) "a/b") (good! "a/b" 15 (list 1 1 0 0 0 0 1000 1000 0) "a/b") (good! " \ta/b\t " 0 (list 1 1 0 0 0 0 1000 1000 0) "a/b")
+    (good! "A/B,C/D" 0 (list 2 2 0 0 0 0 1000 1000 0) "a/b, c/d") (good! "a/b \t,\t c/d" 0 (list 2 2 0 0 0 0 1000 1000 0) "a/b, c/d")
+    (good! "*/*" 0 (list 1 0 0 1 0 0 1000 1000 4) "*/*") (good! "Text/*" 11 (list 1 0 1 0 0 0 1000 1000 4) "text/*")
+    ;; Only a lone `*` is a wildcard; it is a token byte otherwise.
+    (good! "*a/b, a*/*b, a/**, **/c" 4 (list 4 4 0 0 0 0 1000 1000 0) "*a/b, a*/*b, a/**, **/c")
+    (good-with "every token byte" "!#$%&'*+-.^_`|~09azAZ/~|`_^.-+*'&%$#!" 0 (list 1 1 0 0 0 0 1000 1000 0) "!#$%&'*+-.^_`|~09azaz/~|`_^.-+*'&%$#!" 0)
+    (good! "a/b ; X=Yz\t;\tV='P,;=\\'\\\\/ ' ; Q=0.50 ; EXT=Zz;e='';E=1" 0 (list 1 1 0 0 2 3 500 500 8) "a/b;x=Yz;v='P,;=\\'\\\\/ ';q=0.5;ext=Zz;e='';e=1")
+    (good! (cat "a/b;x='\t !" (chr 128) (chr 255) "~\\\t\\ \\~\\" (chr 200) "'") 0 (list 1 1 0 0 1 0 1000 1000 0) (cat "a/b;x='\t !" (chr 128) (chr 255) "~\\\t\\ \\~\\" (chr 200) "'"))
+    (good! "a/*;x=1;q=0;qq=2,*/*;y=q;q=1.;z=3" 0 (list 2 0 1 1 2 2 1000 0 12) "a/*;x=1;q=0;qq=2, */*;y=q;q=1;z=3")
+    (good! "a/b;q=0.3,c/d;q=0.2,e/f;q=0.4" 0 (list 3 3 0 0 0 0 400 200 0) "a/b;q=0.3, c/d;q=0.2, e/f;q=0.4") (good! "a/b;q=0,c/d;q=0" 8 (list 2 2 0 0 0 0 0 0 0) "a/b;q=0, c/d;q=0")
+    (good! "a/b;aq=1;q1=1;q=0.25" 8 (list 1 1 0 0 2 0 250 250 0) "a/b;aq=1;q1=1;q=0.25") (good! "a/b;q=1;q~=2" 0 (list 1 1 0 0 0 1 1000 1000 8) "a/b;q=1;q~=2")
+    ;; Names differ within a media range and before its weight; the same name may stand anywhere else.
+    (good! "a/b;x=1;xx=1;y='x=1;y=2';z=x,a/b;x=1;q=1;x=2;X=3;x=2" 0 (list 2 2 0 0 5 3 1000 1000 8) "a/b;x=1;xx=1;y='x=1;y=2';z=x, a/b;x=1;q=1;x=2;x=3;x=2")
+    (good! (cat "a/b" (params 0 16) ";q=0.5;x=1,*/*" (params 0 16)) 0 (list 2 1 0 1 32 1 1000 500 12) (cat "a/b" (params 0 16) ";q=0.5;x=1, */*" (params 0 16)))
+    ;; No media range means `*/*`; empty elements do not count.
+    (good! "" 1 (list 0 0 0 0 0 0 1000 1000 1) "") (good! " \t " 1 (list 0 0 0 0 0 0 1000 1000 1) "") (good! " , ,\t" 3 (list 0 0 0 0 0 0 1000 1000 3) "") (good! "," 15 (list 0 0 0 0 0 0 1000 1000 3) "")
+    (good! ",a/b" 2 (list 1 1 0 0 0 0 1000 1000 2) "a/b") (good! "a/b," 2 (list 1 1 0 0 0 0 1000 1000 2) "a/b") (good! "a/b , " 3 (list 1 1 0 0 0 0 1000 1000 2) "a/b")
+    (good! ", ,A/b;q=1 ,, \t,c/D;x=1,," 14 (list 2 2 0 0 1 0 1000 1000 2) "a/b;q=1, c/d;x=1") (good! "a/b,c/d" 2 (list 2 2 0 0 0 0 1000 1000 0) "a/b, c/d")
+    (good! ",*/*;q=0.123;e=1" 3 (list 1 0 0 1 0 1 123 123 14) "*/*;q=0.123;e=1")))
+
+;; Every code of the scan.
+(def test-errors () -> i64
+  (progn
+    (bad! "" 0 -3 0) (bad! "" 14 -3 0) (bad! " \t" 0 -3 2) (bad! "," 0 -3 0) (bad! "," 1 -3 0) (bad! "," 2 -3 1) (bad! ", ,\t" 14 -3 4) (bad! " ,a/b" 13 -3 1) (bad! "a/b," 0 -3 4) (bad! "a/b, " 13 -3 5)
+    (bad! "a/b,,c/d" 1 -3 4) (bad! "a/b, \t,c/d" 0 -3 6) (bad! "a/b,c/d , " 0 -3 10)
+    (bad! "/" 0 -4 0) (bad! "/b" 15 -4 0) (bad! "a" 0 -4 1) (bad! "abc " 0 -4 3) (bad! "a b/c" 0 -4 1) (bad! "a;q=1" 0 -4 1) (bad! "a,b/c" 0 -4 1) (bad! ";q=1" 0 -4 0) (bad! "'a'/b" 0 -4 0) (bad! "a=b" 0 -4 1)
+    (bad! "a /b" 0 -4 1) (bad! "\ra/b" 0 -4 0) (bad! "\n" 1 -4 0) (bad! (cat "a" (chr 0) "/b") 0 -4 1) (bad! (cat (chr 200) "/b") 0 -4 0) (bad! (cat "a" (chr 127)) 0 -4 1) (bad! "*" 0 -4 1) (bad! "a/b, c" 0 -4 6) (bad! "a/b,@/c" 0 -4 4)
+    (bad! "a/" 0 -5 2) (bad! "a/ b" 0 -5 2) (bad! "a//b" 0 -5 2) (bad! "a/;q=1" 0 -5 2) (bad! "a/,b/c" 0 -5 2) (bad! "*/" 4 -5 2) (bad! "a/'b'" 0 -5 2) (bad! "a/b,c/" 0 -5 6)
+    (bad! "*/html" 0 -6 2) (bad! "*/html" 15 -6 2) (bad! "*/**" 0 -6 2) (bad! "*/a*" 4 -6 2) (bad! "a/b, */c;q=1" 0 -6 7) (bad! "*/b@" 0 -6 2)
+    (bad! "*/*" 4 -7 0) (bad! " a/*;q=1" 4 -7 1) (bad! "a/b, */*" 12 -7 5) (bad! "a/*@" 4 -7 0) (bad! "a/b,c/*" 7 -7 4)
+    (bad! "a/b/c" 0 -8 3) (bad! "a/b c/d" 0 -8 4) (bad! "a/b@" 0 -8 3) (bad! "a/b=1" 0 -8 3) (bad! "a/b;x=1 y=2" 0 -8 8) (bad! "a/b;x='1'y" 0 -8 9) (bad! "a/b;x='1''2'" 0 -8 9) (bad! "a/b;q=1 1" 0 -8 8) (bad! "a/b;q=0.5'" 0 -8 9)
+    (bad! "a/b\r\n" 0 -8 3) (bad! "a/b\n,c/d" 2 -8 3) (bad! (cat "a/b" (chr 0)) 0 -8 3) (bad! (cat "a/b" (chr 128)) 0 -8 3) (bad! "*/*/" 0 -8 3) (bad! "a/b;x=y=z" 0 -8 7) (bad! "a/b;q=1/2" 0 -8 7) (bad! "a/b 'c'" 0 -8 4)
+    (bad! "a/b;" 0 -9 4) (bad! "a/b; " 0 -9 5) (bad! "a/b;;x=1" 0 -9 4) (bad! "a/b;=1" 0 -9 4) (bad! "a/b;x" 0 -9 5) (bad! "a/b;x =1" 0 -9 5) (bad! "a/b;q" 0 -9 5) (bad! "a/b;q;x=1" 0 -9 5) (bad! "a/b;q=1;ext" 0 -9 11) (bad! "a/b;q=1;q" 8 -9 9)
+    (bad! "a/b;q=1;" 0 -9 8) (bad! "a/b;,c/d" 2 -9 4) (bad! "a/b;x/y=1" 0 -9 5) (bad! "a/b;'x'=1" 0 -9 4) (bad! "a/b;q=1;x" 8 -9 9)
+    (bad! "a/b;x=" 0 -10 6) (bad! "a/b;x=;y=1" 0 -10 6) (bad! "a/b;x= 1" 0 -10 6) (bad! "a/b;x=,c/d" 0 -10 6) (bad! "a/b;x==" 0 -10 6) (bad! "a/b;x=@" 0 -10 6) (bad! "a/b;x='" 0 -10 7) (bad! "a/b;x='ab" 0 -10 9) (bad! "a/b;x='a\\'" 0 -10 10)
+    (bad! "a/b;x='a\\" 0 -10 9) (bad! "a/b;x='a\n'" 0 -10 8) (bad! "a/b;x='\\\r'" 0 -10 8) (bad! (cat "a/b;x='" (chr 0) "'") 0 -10 7) (bad! (cat "a/b;x='" (chr 31) "'") 0 -10 7) (bad! (cat "a/b;x='" (chr 127) "'") 0 -10 7)
+    (bad! (cat "a/b;x='\\" (chr 127) "'") 0 -10 8) (bad! (cat "a/b;x='\\" (chr 0) "'") 0 -10 8) (bad! (cat "a/b;x=" (chr 200)) 0 -10 6) (bad! "a/b;q=1;x=" 0 -10 10) (bad! "a/b;x='a,c/d" 2 -10 12)
+    (bad! "a/b;q=" 0 -11 6) (bad! "a/b;q=2" 0 -11 6) (bad! "a/b;q=.5" 0 -11 6) (bad! "a/b;q=1.001" 0 -11 10) (bad! "a/b;q=1.01" 0 -11 9) (bad! "a/b;q=1.1" 0 -11 8) (bad! "a/b;q=0.1234" 0 -11 11) (bad! "a/b;q=1.0000" 0 -11 11)
+    (bad! "a/b;q=0.0000" 0 -11 11) (bad! "a/b;q=00" 0 -11 7) (bad! "a/b;q=10" 0 -11 7) (bad! "a/b;q=01" 0 -11 7) (bad! "a/b;q=-1" 0 -11 6) (bad! "a/b;q=+1" 0 -11 6) (bad! "a/b;q='1'" 0 -11 6) (bad! "a/b;q= 1" 0 -11 6) (bad! "a/b;q=0.5x" 0 -11 9)
+    (bad! "a/b;q=1x" 0 -11 7) (bad! "a/b;q=0.x" 0 -11 8) (bad! "a/b;q=0..5" 0 -11 8) (bad! "a/b;q=0.5.5" 0 -11 9) (bad! "a/b;Q=a" 0 -11 6) (bad! "a/b;q=,c/d" 0 -11 6) (bad! "a/b;q=1e0" 0 -11 7) (bad! "a/b;q=0.1-" 0 -11 9) (bad! "a/b;q=1.00~" 0 -11 10)
+    (bad! "a/b;q=1;q=1" 0 -12 8) (bad! "a/b;q=0.5;Q=0.5" 0 -12 10) (bad! "a/b;Q=0;x=1; q=" 0 -12 13) (bad! "a/b;q=1;q=1" 8 -12 8) (bad! "a/b,c/d;q=0;q=9" 0 -12 12)
+    (bad! "a/b;q=1;x=1" 8 -13 8) (bad! "a/b;q=1; x=" 8 -13 9) (bad! "a/b;y=1;q=0;qq=1" 15 -13 12) (bad! "a/b, c/d;q=1;x='" 8 -13 13)
+    ;; A repeated name, before its value is looked at, and a 17th parameter.
+    (bad! "a/b;a=1;a=2" 0 -15 8) (bad! "a/b;a=1;A=2" 0 -15 8) (bad! "a/b;A=1;a=1" 15 -15 8) (bad! "a/b;ab=1;c=2 ;\taB=1" 0 -15 15) (bad! "a/b;c=2;ab=1;c=" 0 -15 13) (bad! "*/*;x='1';x='1'" 0 -15 10) (bad! "a/*;x=1;y=2;z=3;y=2;q=1" 0 -15 16)
+    (bad! "a/b;charset=a;CHARSET=a" 0 -15 14) (bad! "a/b;x=';x=1,';X='" 0 -15 14) (bad! "c/d;x=1, a/b;y='\\\\';y=1" 0 -15 20) (bad! "a/b;x=1;x" 0 -9 9) (bad! "a/b;x=1;x@=1" 0 -9 9) (bad! "a/b;`=1;`=1" 0 -15 8)
+    (bad! (cat "a/b" (params 0 17)) 0 -16 84) (bad! (cat "*/*" (params 0 16) " ; x=") 0 -16 86) (bad! (cat "a/b" (params 0 16) ";PP=1") 0 -15 84) (bad! (cat "a/b" (params 0 16) ";pa=1") 0 -15 84) (bad! (cat "a/b" (params 0 16) ";x") 0 -9 85) (bad! (cat "a/b" (params 0 16) ";q=1;q=1") 0 -12 88)))
+
+;; Budgets, and which error wins when several apply. The length comes before the bytes, even for a valid text.
+(def test-budgets () -> i64
+  (let ((v (vec-of "@@a/b,c/d")))
+    (progn
+      (refused! "max-len 0" v 2 5 0 9 0 -2 2) (refused! "max-len 2" v 2 5 2 9 0 -2 4) (refused! "max-len before bytes" v 0 9 8 9 0 -2 8) (refused! "max-len before ranges" v 2 9 6 0 0 -2 8)
+      (refused! "ranges 0" v 2 5 9 0 0 -14 2) (refused! "ranges 1" v 2 9 9 1 0 -14 6) (refused! "ranges before bytes" v 0 9 9 0 0 -14 0) (refused! "blank before ranges" v 2 2 0 0 0 -3 2)
+      (refused! "empty element before ranges" v 5 9 9 0 0 -3 5) (refused! "ranges after comma" v 5 9 9 0 2 -14 6)
+      (eq! "empty with no budget" (a/accept-validate v 2 2 0 0 1) 0) (eq! "exact budgets" (a/accept-validate v 2 9 7 2 0) 0)
+      (eq! "spare budgets" (a/accept-validate v 2 9 1152921504606846975 1152921504606846975 0) 0)
+      (refused! "bad range before budget" (vec-of "a/b@,c/d") 0 8 9 1 0 -8 3))))
+
+;; Three decimals of `x`, which is 0..999.
+(def- three ((x i64)) -> str
+  (let ((s (str x))) (cat (sub "000" 0 (fx- 3 (len s))) s)))
+
+;; Expect the text `q` to stand for the weight `x` in every result, and `short` in canonical text.
+(def- weight! ((q str) (x i64) (short str)) -> i64
+  (let* ((s (cat "a/*;q=" q ", c/d;q=1")) (v (vec-of s)) (n (len s)) (name (cat "weight " q)) (w (a/accept-validate-into v 0 n n 2 0 (a/accept-meta-new)))
+         ((o !i64-vec) (a/accept-next-range-into v 0 n 0 0 (a/accept-range-new))) (want (cat "a/*;q=" short ", c/d;q=1")))
+    (progn
+      (eq! name (a/accept-meta-min-q w) x) (eq-at! name " canon-len" (a/accept-meta-canon-len w) (len want)) (slots! name o 0 (list 0 1 2 1 3 0 x 1 (fx+ 6 (len q)) 0))
+      (eq-at! name " match" (a/accept-match-qval v 0 n 0 (vec-of "a/b") 0 3) x)
+      (str-at! name " emit" (str-of (a/accept-emit-canonical-into v 0 n n 2 0 (vec-of (pad (len want))) 0)) want))))
+
+;; `s` without the zeros at its end, down to `n` bytes.
+(def- trim-zeros ((s str) (n i64)) -> str
+  (let ((k (fx- (len s) 1))) (if (and (fx>= k n) (fx= (byte s k) 48)) (trim-zeros (sub s 0 k) n) s)))
+
+;; Every weight from `x` on, with three decimals and in its shortest form.
+(def- weights ((x i64)) -> i64
+  (if (fx> x 999) 0
+    (let* ((long (cat "0." (three x))) (cut (trim-zeros long 2)) (short (if (equal cut "0.") "0" cut)))
+      (progn (weight! long x short) (weight! short x short) (if (fx= (mod x 10) 0) (weight! (sub long 0 4) x short) 0)
+        (weights (fx+ x 1))))))
+
+;; All 1,001 weights, and each way to write 1.
+(def test-weights () -> i64
+  (progn (weights 0) (weight! "1" 1000 "1") (weight! "1." 1000 "1") (weight! "1.0" 1000 "1") (weight! "1.00" 1000 "1") (weight! "1.000" 1000 "1") (weight! "0." 0 "0")))
+
+;; The iterator: every slot of each media range of one text, then the end, and positions that are not its own.
+(def test-iterator () -> i64
+  (let* ((v (vec-of (cat "xx" (tx " a/bc ; k=1; l='2,' ;q=0.5;e=1 ,te/* ; m=n,,*/*;q=0,f/g") ",z"))) (end 58) ((o !i64-vec) (i64-vec-make 13 7777))
+         ((o1 !i64-vec) (a/accept-next-range-into v 2 end 2 2 o)) (_ (slots! "range 1" o1 0 (list 3 1 5 2 10 11 500 3 33 0 7777 7777 7777)))
+         ((o2 !i64-vec) (a/accept-next-range-into v 2 end 33 2 o1)) (_ (slots! "range 2" o2 0 (list 34 2 37 1 41 3 1000 1 44 0)))
+         ((o3 !i64-vec) (a/accept-next-range-into v 2 end 44 2 o2)) (_ (slots! "range 3" o3 0 (list 46 1 48 1 49 0 0 0 53 0)))
+         ((o4 !i64-vec) (a/accept-next-range-into v 2 end 53 2 o3)) (_ (slots! "range 4" o4 0 (list 54 1 56 1 57 0 1000 2 57 0)))
+         ((o5 !i64-vec) (a/accept-next-range-into v 2 57 57 2 o4)) (_ (stopped! "end" o5 1 57))
+         ((o6 !i64-vec) (a/accept-next-range-into v 2 end 57 2 o5)) (_ (stopped! "after the last comma" o6 1 58))
+         ((o7 !i64-vec) (a/accept-next-range-into v 2 end 57 0 o6)) (_ (stopped! "last comma refused" o7 -3 58))
+         ((o8 !i64-vec) (a/accept-next-range-into v 2 end 44 0 o7)) (_ (stopped! "empty element refused" o8 -3 45))
+         ((o9 !i64-vec) (a/accept-next-range-into v 2 end 34 2 o8)) (_ (stopped! "position inside a range" o9 -1 -1))
+         ((o9b !i64-vec) (a/accept-next-range-into v 2 end 32 2 o9)) (_ (stopped! "position at a space" o9b -1 -1)) ((o9c !i64-vec) (a/accept-next-range-into v 2 end 8 2 o9b)) (_ (stopped! "position at a semicolon" o9c -1 -1))
+         ((o10 !i64-vec) (a/accept-next-range-into v 2 end 33 6 o9c)) (_ (stopped! "wildcard refused" o10 -7 34))
+         ((o11 !i64-vec) (a/accept-next-range-into v 2 end 2 10 o10)) (_ (stopped! "extension refused" o11 -13 29)))
+    ;; Without a parameter the slice is empty and stands at the end of the subtype.
+    (slots! "no parameter" (a/accept-next-range-into (vec-of "a/bcd;q=0.1;x=1") 0 15 0 0 o11) 0 (list 0 1 2 3 5 0 100 2 15 0 7777 7777 7777))))
+
+;; Expect code -1 for every `pos` from `i` to `end` that holds no comma, except `start`.
+(def- no-positions! ((v &u8-vec) (start i64) (end i64) (i i64)) -> i64
+  (if (fx>= i end) 0
+    (progn
+      (if (or (fx= i start) (fx= (u8-vec-ref v i) 44)) 0 (stopped! (cat "position " (str i)) (a/accept-next-range-into v start end i 15 (i64-vec-make 13 7777)) -1 -1))
+      (no-positions! v start end (fx+ i 1)))))
+
+;; The iterator at positions that it did not give. Only `start` and its own slot 8 are supported; the rest pins what
+;; the header says about them: other bytes than a comma are refused, a comma in quotes is not noticed, and nothing
+;; outside of the span is read.
+(def test-positions () -> i64
+  (let* ((v (vec-of (tx ",a/b;x='k,c/d,e/f' ,*/*;q=0,"))) (start 1) (end 27) ((o !i64-vec) (i64-vec-make 13 7777))
+         ((o1 !i64-vec) (a/accept-next-range-into v start end 1 0 o)) (_ (slots! "own position 1" o1 0 (list 1 1 3 1 5 13 1000 3 19 0)))
+         ((o2 !i64-vec) (a/accept-next-range-into v start end 19 0 o1)) (_ (slots! "own position 2" o2 0 (list 20 1 22 1 23 0 0 0 27 0)))
+         ((o3 !i64-vec) (a/accept-next-range-into v start end 27 0 o2)) (_ (stopped! "own position 3" o3 1 27)) ((o4 !i64-vec) (a/accept-next-range-into v start end 27 0 o3)) (_ (stopped! "after the end" o4 1 27))
+         (_ (no-positions! v start end 0)) ((o5 !i64-vec) (a/accept-next-range-into v start end 0 15 o4)) (_ (stopped! "comma before start" o5 -1 -1)) ((o6 !i64-vec) (a/accept-next-range-into v start end 28 15 o5)) (_ (stopped! "past end" o6 -1 -1))
+         ;; The value holds commas at 9 and 13. After the first one stands a range that the text does not have.
+         ((o7 !i64-vec) (a/accept-next-range-into v start end 9 0 o6)) (_ (slots! "comma in quotes" o7 0 (list 10 1 12 1 13 0 1000 2 13 0))) ((o8 !i64-vec) (a/accept-next-range-into v start end 13 0 o7)) (_ (stopped! "second comma in quotes" o8 -8 17))
+         ((o9 !i64-vec) (a/accept-next-range-into v start 12 9 0 o8)) (_ (stopped! "comma in quotes, short span" o9 -5 12)) ((o10 !i64-vec) (a/accept-next-range-into v start 10 9 0 o9)) (_ (stopped! "comma at the end of the span" o10 -3 10))
+         ;; `end` is always 1, even after a comma that `start` would refuse, but not when it is `start`.
+         ((o11 !i64-vec) (a/accept-next-range-into v start 28 28 0 o10)) (_ (stopped! "end after a comma" o11 1 28)) ((o12 !i64-vec) (a/accept-next-range-into v 28 28 28 0 o11)) (_ (stopped! "empty text" o12 -3 28))
+         ((o13 !i64-vec) (a/accept-next-range-into v 28 28 28 1 o12)) (_ (stopped! "empty text allowed" o13 1 28)) ((o14 !i64-vec) (a/accept-next-range-into v 28 28 28 1 o13)) (_ (stopped! "empty text once more" o14 1 28)))
+    ;; The texts that the header of the module names, at the first comma of the value.
+    (progn (slots! "header, two commas" (a/accept-next-range-into (vec-of (tx "a/b;x='k,c/d,e/f'")) 0 17 8 0 (i64-vec-make 13 7777)) 0 (list 9 1 11 1 12 0 1000 2 12 0))
+           (stopped! "header, one comma" (a/accept-next-range-into (vec-of (tx "a/b;x='k,c/d'")) 0 13 8 0 (i64-vec-make 13 7777)) -8 12))
+    ;; The offset of an error is no position either.
+    (progn (stopped! "error" (a/accept-next-range-into (vec-of "a/b@") 0 4 0 0 o14) -8 3) (stopped! "position of an error" (a/accept-next-range-into (vec-of "a/b@") 0 4 3 0 (i64-vec-make 13 7777)) -1 -1))))
+
+;; Media types against RFC 9110 section 12.5.1 and against each precedence rule.
+(def test-matches () -> i64
+  (let ((rfc "text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5")
+        (old "text/*;q=0.3, text/html;q=0.7, text/html;level=1, text/html;level=2;q=0.4, */*;q=0.5"))
+    (progn
+      (match! rfc "text/plain;format=flowed" 0 1000) (match! rfc "text/plain" 0 700) (match! rfc "text/html" 0 300) (match! rfc "image/jpeg" 0 500) (match! rfc "text/plain;format=fixed" 0 400) (match! rfc "text/html;level=3" 0 300)
+      (match! old "text/html;level=1" 0 1000) (match! old "text/html" 0 700) (match! old "text/plain" 0 300) (match! old "image/jpeg" 0 500) (match! old "text/html;level=2" 0 400) (match! old "text/html;level=3" 0 700)
+      ;; An explicit refusal wins over a wildcard, wherever it stands.
+      (match! "text/html;q=0, */*;q=1" "text/html" 0 0) (match! "*/*;q=1, text/html;q=0" "text/html" 0 0) (match! "*/*, text/*;q=0" "text/html" 0 0) (match! "text/*;q=0, */*" "image/png" 0 1000)
+      (match! "text/html;level=1;q=0, text/html" "text/html;level=1" 0 0) (match! "text/html, text/html;level=1;q=0" "text/html" 0 1000) (match! "*/*;q=0" "a/b" 0 0)
+      ;; Among equals the higher weight wins, and more parameters win over fewer, on wildcards too.
+      (match! "a/b;q=0.2, a/b;q=0.6, a/b;q=0.4" "a/b" 0 600) (match! "a/b;q=0, a/b;q=0.001" "a/b" 0 1) (match! "a/b;x=1;y=2;q=0.1, a/b;x=1;q=0.9, a/b;y=2" "a/b;x=1;y=2" 0 100) (match! "a/b;x=1;q=0.9, a/b;y=2;x=1;q=0.1" "a/b;x=1;y=2" 0 100)
+      (match! "a/*;x=1;q=0.1, a/*;q=0.9" "a/b;x=1" 0 100) (match! "*/*;x=1;y=2;q=0.1, a/*;q=0.2" "a/b;x=1;y=2" 0 200) (match! "a/*;x=1;y=2;q=0.1, a/b;q=0.2" "a/b;x=1;y=2" 0 200) (match! "a/*;x=1" "a/b" 0 -1) (match! "*/*;x=1;q=0.5" "a/b;x=2" 0 -1)
+      ;; Types and names ignore letter case; values do not, except those of charset; quotes and backslashes do not count.
+      (match! "TEXT/Html;LEVEL=1" "text/hTML;level=1" 0 1000) (match! "a/b;x=Y" "a/b;x=y" 0 -1) (match! "a/b;charset=UTF-8" "a/b;Charset='utf-8'" 0 1000) (match! "a/b;charset='u\\Tf-8'" "a/b;charset=\\" 0 -1) (match! "a/b;charset='U\\tf-8'" "a/b;charset=uTf-8" 0 1000) (match! "a/b;CHarsET=UTF-8;q=0.4" "a/b;chARSet=utf-8" 0 400)
+      (match! "a/b;charsets=A" "a/b;charsets=a" 0 -1) (match! "a/b;xharset=A" "a/b;xharset=a" 0 -1) (match! "a/b;charsex=A" "a/b;charsex=a" 0 -1) (match! "a/b;charse=A" "a/b;charse=a" 0 -1)
+      (match! "a/b;bharset=A" "a/b;bharset=a" 0 -1) (match! "a/b;cgarset=A" "a/b;cgarset=a" 0 -1) (match! "a/b;chzrset=A" "a/b;chzrset=a" 0 -1) (match! "a/b;chaqset=A" "a/b;chaqset=a" 0 -1) (match! "a/b;charret=A" "a/b;charret=a" 0 -1)
+      (match! "a/b;charsdt=A" "a/b;charsdt=a" 0 -1) (match! "a/b;charses=A" "a/b;charses=a" 0 -1) (match! "a/b;charset=a" "a/b;charset=b" 0 -1) (match! "a/b;charset=[" "a/b;charset={" 0 -1)
+      (match! "a/b;charset='['" "a/b;charset='{'" 0 -1) (match! "a/b;charset='@'" "a/b;charset='`'" 0 -1) (match! "a/b;charset='Z'" "a/b;charset=z" 0 1000) (match! "a/b;charset=A" "a/b;charset=a" 0 1000)
+      (match! "a/b;x='1'" "a/b;x=1" 0 1000) (match! "a/b;x=1" "a/b;x='\\1'" 0 1000) (match! "a/b;x='a\\\\b\\'c'" "a/b;x='a\\\\b\\'\\c'" 0 1000) (match! "a/b;x='\\\\'" "a/b;x='\\''" 0 -1) (match! "a/b;x='a;y=2'" "a/b;x=a;y=2" 0 -1) (match! "a/b;x=''" "a/b;x=''" 0 1000)
+      (match! "a/b;x=''" "a/b;x=1" 0 -1) (match! "a/b;x=1" "a/b;x=''" 0 -1) (match! "a/b;x=12" "a/b;x=1" 0 -1) (match! "a/b;x=1" "a/b;x=12" 0 -1) (match! "a/b;x='1 '" "a/b;x=1" 0 -1) (match! "a/b;xy=1" "a/b;x=1" 0 -1) (match! "a/b;x=1" "a/b;xy=1" 0 -1) (match! "a/b;x=1" "a/b;y=1" 0 -1)
+      (match! "a/b;x='='" "a/b;x='='" 0 1000) (match! "a/b;x=!" "a/b;x=''" 0 -1) (match! "a/b;y=1;w=2" "a/b;w=2;z=3;y=1" 0 1000) (match! "a/b;y=1;w=2" "a/b;w=2" 0 -1) (match! "a/b;y=3" "a/b;w=1 ;\tx=2 ; Y=3" 0 1000)
+      ;; A repeated parameter cannot make a range more specific: the text is refused, and so is such a media type.
+      (match! "text/html;a=1;a=2" "text/html;a=1" 0 -1) (match! "text/html;a=1;A=2" "text/html;a=1" 0 -1) (match! "text/html;a=1;a=1;q=1, text/html;a=1;q=0" "text/html;a=1" 0 -1) (match! "text/html;a=1;q=0, text/html;a=1;A='1';q=1" "text/html;a=1" 0 -1)
+      (match! "t/h;level=1;charset=utf-8;q=0, t/h;level=1;LEVEL='1';q=1" "t/h;level=1;charset=UTF-8" 0 -1) (match! "t/h;level=1;charset=utf-8;q=0, t/h;level=1;q=1" "t/h;level=1;charset=UTF-8" 0 0) (match! "c/d;a=1;a=2, text/html" "text/html" 0 -1)
+      (match! "text/html;a=1;q=0.3, text/html;q=0.9;a=1;a=2" "text/html;a=1" 0 300) (match! "*/*" "text/html;a=1;a=2" 0 -1) (match! "*/*" "text/html;a=1;A=1" 0 -1) (match! "text/html;a=1" "text/html;a=1;b=2;a=1" 0 -1)
+      (match! (cat "a/b;q=0.9,a/b" (params 0 16) ";q=0.2,a/b" (params 0 15) ";q=0.3") (cat "a/b" (params 0 16)) 0 200) (match! "*/*" (cat "a/b" (params 0 17)) 0 -1) (match! (cat "a/b" (params 0 17)) (cat "a/b" (params 0 16)) 0 -1)
+      ;; Extensions never restrict a match, and a wildcard ends at its `/`.
+      (match! "a/b;q=0.3;x=1" "a/b" 0 300) (match! "a/b;q=0.3;x=1, a/b;q=0.2" "a/b;x=1" 0 300) (match! "ab/*" "a/b" 0 -1) (match! "a/*" "ab/c" 0 -1) (match! "a/bc" "a/b" 0 -1) (match! "a/b" "a/bc" 0 -1) (match! "a/bbbbb" "a/b;x=1" 0 -1) (match! "a/bbbbbbbbbbbb" "a/b" 0 -1) (match! "aaaaaaaaaa/*" "a/b" 0 -1)
+      ;; How long a type is does not count, only how specific the media range.
+      (match! (cat (rep 2046 "a") "/b;q=0.2,*/*;q=0.9") (cat (rep 2046 "a") "/b") 0 200) (match! (cat (rep 2046 "a") "/*;q=0.2,*/*;q=0.9") (cat (rep 2046 "a") "/b") 0 200)
+      (match! "a/c" "a/b" 0 -1) (match! "c/b" "a/b" 0 -1) (match! "a/b;q=0.4, a/c" "a/b" 0 400) (match! "c/d;q=0.9, a/b;q=0.4" "a/b" 0 400)
+      ;; No media range means `*/*`.
+      (match! "" "a/b" 1 1000) (match! " , " "a/b;x=1" 3 1000) (match! "" "a/b" 0 -1) (match! ",a/b;q=0.1," "a/b" 2 100) (match! ",a/b;q=0.1," "a/b" 1 -1) (match! "a/b, " "a/b" 0 -1) (match! "a/*" "a/b" 4 -1) (match! "a/b;q=1;x=1" "a/b" 8 -1) (match! "a/b;q=0.7" "a/b" 12 700)
+      ;; An invalid text matches nothing, even after a match, and so does an unusable media type.
+      (match! "a/b, x" "a/b" 0 -1) (match! "a/b;x" "a/b" 0 -1) (match! "a/b@" "a/b" 0 -1) (match! "a/b, */c" "a/b" 0 -1) (match! "a/b;q=2" "a/b" 0 -1) (match! "" "*/*" 1 -1) (match! "" "a/*" 1 -1) (match! "" "" 1 -1) (match! "" "a" 1 -1) (match! "" "a/" 1 -1)
+      (match! "" "a/b " 1 -1) (match! "" " a/b" 1 -1) (match! "" "a/b;" 1 -1) (match! "" "a/b;x=1 " 1 -1) (match! "" "a/b;x=1;q=1" 1 -1) (match! "" "a/b,a/b" 1 -1) (match! "" "a/b;x=1,a/b" 1 -1) (match! "" "a/b;Q=x" 1 -1) (match! "" "a/b;x=1@" 1 -1) (match! "" "a/b@x=1" 1 -1) (match! "" "a/b;x=1,y=2" 1 -1) (match! "" "a/b ; x='1'" 1 1000))))
+
+;; ============================================================================
+;; Caller arguments, buffers and size
+;; ============================================================================
+
+;; Expect -1 with offset -1 from every entry point for these arguments over `,,a/b,c/d`, whose text is at 2.
+(def- args! ((name str) (start i64) (end i64) (max-len i64) (ranges i64) (flags i64)) -> i64
+  (refused! name (vec-of ",,a/b,c/d") start end max-len ranges flags -1 -1))
+
+;; Expect -1 from the functions without budgets for this span and these flags, and for the span as a media type.
+(def- span! ((name str) (start i64) (end i64) (flags i64)) -> i64
+  (let ((v (vec-of ",,a/b,c/d")) (w (vec-of "a/b")))
+    (progn
+      (args! name start end 99 9 flags)
+      (stopped! name (a/accept-next-range-into v start end start flags (i64-vec-make 13 7777)) -1 -1)
+      (eq-at! name " match" (a/accept-match-qval v start end flags w 0 3) -1)
+      (if (fx= flags 0) (eq-at! name " media type" (a/accept-match-qval w 0 3 0 v start end) -1) 0))))
+
+;; Expect `n` slots of 5 in `w`, from `i` on.
+(def- fives! ((w &i64-vec) (n i64) (i i64)) -> i64
+  (if (fx>= i n) (eq! "short length" (i64-vec-len w) n) (progn (eq! "short slot" (i64-vec-ref w i) 5) (fives! w n (fx+ i 1)))))
+
+;; Expect buffers of `n` slots, too short to use, to come back as they were and to read as errors.
+(def- short-buffers ((n i64)) -> i64
+  (if (fx>= n 12) 0
+    (let* ((v (vec-of "a/b,")) (z (i64-vec-make n 0)) ((w1 !i64-vec) (a/accept-validate-into v 0 3 9 9 0 (i64-vec-make n 5))) ((w2 !i64-vec) (a/accept-validate-into v 0 4 9 9 0 w1))
+           ((w3 !i64-vec) (a/accept-validate-into v 0 9 9 9 0 w2)) (_ (fives! w3 n 0)))
+      (progn
+        (eq! "short rc" (a/accept-meta-rc z) -1) (eq! "short canon-len" (a/accept-meta-canon-len z) -1) (eq! "short err-off" (a/accept-meta-err-off z) -1) (eq! "short flags-seen" (a/accept-meta-flags-seen z) -1)
+        (if (fx>= n 10) 0
+          (let* (((r1 !i64-vec) (a/accept-next-range-into v 0 3 0 0 (i64-vec-make n 5))) ((r2 !i64-vec) (a/accept-next-range-into v 0 4 3 0 r1)) ((r3 !i64-vec) (a/accept-next-range-into v 0 9 0 0 r2)))
+            (progn (fives! r3 n 0) (eq! "short range-rc" (a/accept-range-rc z) -1))))
+        (short-buffers (fx+ n 1))))))
+
+;; `w` with `v`, which may exceed 61 bits, in the slots from `i` on.
+(def- flood ((w !i64-vec) (i i64) (v int)) -> !i64-vec
+  (if (fx>= i (i64-vec-len w)) w (flood (i64-vec-set w i v) (fx+ i 1) v)))
+
+;; Expect every accessor to read `want` from a buffer that holds `v`, which may exceed 61 bits, in all slots.
+(def- foreign! ((v int) (rc i64) (range-rc i64) (want i64)) -> i64
+  (let ((w (flood (i64-vec-make 49 0) 0 v)) (name (cat "foreign " (str v))))
+    (progn
+      (eq-at! name " rc" (a/accept-meta-rc w) rc) (eq-at! name " range-rc" (a/accept-range-rc w) range-rc) (eq-at! name " match-q" (a/accept-match-q w) (if (fx> want 1000) -1 want)) (eq-at! name " err-off" (a/accept-meta-err-off w) want)
+      (eq-at! name " range-count" (a/accept-meta-range-count w) want) (eq-at! name " exact-count" (a/accept-meta-exact-count w) want) (eq-at! name " type-wild-count" (a/accept-meta-type-wild-count w) want)
+      (eq-at! name " any-wild-count" (a/accept-meta-any-wild-count w) want) (eq-at! name " param-count" (a/accept-meta-param-count w) want) (eq-at! name " ext-count" (a/accept-meta-ext-count w) want)
+      (eq-at! name " max-q" (a/accept-meta-max-q w) want) (eq-at! name " min-q" (a/accept-meta-min-q w) want) (eq-at! name " canon-len" (a/accept-meta-canon-len w) want) (eq-at! name " flags-seen" (a/accept-meta-flags-seen w) want))))
+
+;; Fresh, short and foreign buffers.
+(def test-buffers () -> i64
+  (progn
+    (foreign! 0 0 0 0) (foreign! 1 -1 1 1) (foreign! 2 -1 -1 2) (foreign! -1 -1 -1 -1) (foreign! -13 -13 -13 -1) (foreign! -16 -16 -16 -1) (foreign! -17 -1 -1 -1) (foreign! -2 -2 -1 -1) (foreign! -3 -3 -3 -1) (foreign! -14 -14 -1 -1) (foreign! -15 -15 -15 -1) (foreign! 1000 -1 -1 1000) (foreign! 1001 -1 -1 1001) (foreign! 1125899906842624 -1 -1 1125899906842624)
+    (foreign! 9223372036854775807 -1 -1 -1) (foreign! -9223372036854775808 -1 -1 -1) (foreign! 1152921504606846976 -1 -1 -1) (foreign! -1152921504606846977 -1 -1 -1) (foreign! -1152921504606846976 -1 -1 -1)
+    (let ((m (a/accept-meta-new)) (r (a/accept-range-new)))
+      (progn (eq! "new meta" (i64-vec-len m) 12) (slots! "new meta" m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)) (readers! "new meta" m)
+             (eq! "new range" (i64-vec-len r) 10) (slots! "new range" r 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)) (eq! "new range-rc" (a/accept-range-rc r) -1)))
+    (foreign! 1152921504606846973 -1 -1 1152921504606846973) (foreign! 1152921504606846974 -1 -1 -1)
+    (short-buffers 0)
+    ;; Exactly twelve and ten slots do.
+    (eq! "twelve slots" (a/accept-meta-canon-len (a/accept-validate-into (vec-of "a/b") 0 3 3 1 0 (i64-vec-make 12 9))) 3)
+    (slots! "ten slots" (a/accept-next-range-into (vec-of "a/b") 0 3 0 0 (i64-vec-make 10 9)) 0 (list 0 1 2 1 3 0 1000 2 3 0))))
+
+;; Expect the media range `s` alone to give the media type `u` the weight `want`, matched in the buffer `w`.
+(def- again! ((s str) (u str) (want i64) (w !i64-vec)) -> !i64-vec
+  (let* ((x (tx s)) (y (tx u)) ((w1 !i64-vec) (a/accept-match-into (vec-of x) 0 (len x) 0 (vec-of y) 0 (len y) w)))
+    (progn (eq! (cat "reused buffer, " u " in [" s "]") (a/accept-match-q w1) want) w1)))
+
+;; Expect each parameter `i` and later ones of a media type with 16 to match alone, but not with another value, not when
+;; its name is longer or shorter, and not once it is missing there.
+(def- each-param ((i i64) (w !i64-vec)) -> !i64-vec
+  (if (fx>= i 16) w
+    (let* ((c (chr (fx+ 97 i))) (all (cat "a/b" (params 0 16))) ((w1 !i64-vec) (again! (cat "a/b;p" c "=1;q=0.3") all 300 w)) ((w2 !i64-vec) (again! (cat "a/b;p" c "=2") all -1 w1))
+           ((w3 !i64-vec) (again! (cat "a/b;p" c c "=1") all -1 w2)) ((w4 !i64-vec) (again! (cat "a/b;" c "=1") all -1 w3)) ((w5 !i64-vec) (again! (cat "a/b;P" (chr (fx+ 65 i)) "='1'") all 1000 w4)))
+      (each-param (fx+ i 1) (again! (cat "a/b;p" c "=1") (cat "a/b" (params 0 i) (params (fx+ i 1) 16)) -1 w5)))))
+
+;; Expect buffers of `n` to 48 slots, too short for the matcher, to come back as they were and to read as -1.
+(def- short-match ((n i64)) -> i64
+  (if (fx>= n 49) 0
+    (let* ((v (vec-of "a/b;x=1")) ((w1 !i64-vec) (a/accept-match-into v 0 7 0 v 0 7 (i64-vec-make n 5))) ((w2 !i64-vec) (a/accept-match-into v 0 9 0 v 0 7 w1)) ((w3 !i64-vec) (a/accept-match-into v 0 7 0 v 0 2 w2)))
+      (progn (fives! w3 n 0) (eq! "short match-q" (a/accept-match-q w3) -1) (short-match (fx+ n 1))))))
+
+;; Expect -1 in every slot of `w` from `i` on.
+(def- minus-ones! ((w &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len w)) 0 (progn (eq! "new match slot" (i64-vec-ref w i) -1) (minus-ones! w (fx+ i 1)))))
+
+;; The matcher's buffer: fresh, short, full of foreign words, and reused, so that no parameter of an earlier media type
+;; stays in it.
+(def test-match-buffers () -> i64
+  (let* ((m (a/accept-match-new)) (_ (eq! "new match" (i64-vec-len m) 49)) (_ (minus-ones! m 0)) (_ (eq! "new match-q" (a/accept-match-q m) -1)) (_ (short-match 0)) (_ (eq! "49 slots" (a/accept-match-q (a/accept-match-into (vec-of "a/b;x=1") 0 7 0 (vec-of "a/b;x=1") 0 7 (i64-vec-make 49 5))) 1000))
+         ((w1 !i64-vec) (again! "a/b;x=1" "a/b" -1 (flood (i64-vec-make 49 0) 0 9223372036854775807))) ((w2 !i64-vec) (again! "a/b;x=1;q=0.2" "a/b;y=2;x=1" 200 (flood w1 0 -9223372036854775808)))
+         ((w3 !i64-vec) (again! "a/b;x=1" "a/b" -1 w2)) ((w4 !i64-vec) (again! "a/b;x=1" "a/b;y=2" -1 w3)) ((w5 !i64-vec) (again! "a/b;y=2" "a/b;y=2;" -1 w4)) ((w6 !i64-vec) (again! "a/b;y=2" "a/b;y=2" 1000 w5))
+         ((w7 !i64-vec) (again! "a/b;y=2" "a/b;y=2;q=1" -1 w6)) ((w8 !i64-vec) (again! "a/b;y=2;q=0" "a/b;y=2;z='y=3'" 0 w7)) ((w9 !i64-vec) (again! "a/b;y=2" "*/*;y=2" -1 w8)) ((w10 !i64-vec) (again! "a/b;y=2@" "a/b;y=2" -1 w9))
+         ((w11 !i64-vec) (again! "a/b;y=2" "a/b;y=2" 1000 w10)) (v (vec-of "a/b")) ((w12 !i64-vec) (a/accept-match-into v 0 4 0 v 0 3 w11)) (_ (slots! "reused buffer, bad span" w12 0 (list -1 4 5 7))) ((w13 !i64-vec) (each-param 0 w12))
+         ;; Where the parameters are: name, `=` and end of each value, behind their number, which the weight replaces.
+         ((w14 !i64-vec) (again! "a/b;q=0.5" "a/b ; xy='1;' ;\tz=3" 500 (i64-vec-make 49 7777))))
+    (slots! "places" w14 0 (list 500 6 8 13 16 17 19 7777 7777 7777))))
+
+;; Name `i`, from 1 on, over the letters `set`: the shorter ones first, then those of one length in the order of `set`.
+(def- name-of ((i i64) (set str)) -> str
+  (if (fx<= i 0) ""
+    (let ((c (mod (fx- i 1) (len set)))) (cat (name-of (/ (fx- i 1) (len set)) set) (sub set c (fx+ c 1))))))
+
+;; Parameters `i` to `n-1` of a media type: number `i` has the value `i` and the name `1 + (at + i * step) mod size`, every
+;; other one spelled with the letters `up`. With `step` and `size` coprime, all names differ and stand in no order.
+(def- mixed ((i i64) (n i64) (at i64) (step i64) (size i64) (set str) (up str)) -> str
+  (if (fx>= i n) ""
+    (cat ";" (name-of (fx+ 1 (mod (fx+ at (fx* i step)) size)) (if (fx= (mod i 2) 0) set up)) "=" (str i) (mixed (fx+ i 1) n at step size set up))))
+
+;; Number from `i` on of the parameter of `mixed` that has the name `c`, or -1.
+(def- place-of ((c i64) (i i64) (n i64) (at i64) (step i64) (size i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (fx+ 1 (mod (fx+ at (fx* i step)) size)) c) i) (t (place-of c (fx+ i 1) n at step size))))
+
+;; Expect each name from `c` to `size` to match with the value that the media type `u` of `mixed` gives it, and no other.
+(def- each-name ((c i64) (n i64) (at i64) (step i64) (size i64) (set str) (up str) (u str) (w !i64-vec)) -> !i64-vec
+  (if (fx> c size) w
+    (let* ((i (place-of c 0 n at step size)) (name (name-of c (if (fx= (mod c 3) 0) up set))) (s (cat "a/b;" name "=" (str i) ";q=0.3"))
+           ((w1 !i64-vec) (again! s u (if (fx< i 0) -1 300) w)))
+      (each-name (fx+ c 1) n at step size set up u (if (fx< i 0) w1 (again! (cat "a/b;" name "=x") u -1 w1))))))
+
+;; `each-name` for `k` media types with 1 to 16 parameters.
+(def- name-sets ((k i64) (step i64) (size i64) (set str) (up str) (w !i64-vec)) -> !i64-vec
+  (if (fx<= k 0) w
+    (let* ((n (fx+ 1 (mod (fx* k 11) 16))) (at (fx* k 17)))
+      (name-sets (fx- k 1) (mod (fx* step 5) size) size set up (each-name 1 n at step size set up (cat "a/b" (mixed 0 n at step size set up)) w)))))
+
+;; Names that begin alike, over letters that sort before and after the `=` that ends each name.
+(def test-names () -> i64
+  (let* (((w1 !i64-vec) (name-sets 16 5 39 "-a|" "-A|" (a/accept-match-new))) ((w2 !i64-vec) (name-sets 16 23 62 "a!" "A!" w1)) ((w3 !i64-vec) (name-sets 16 1 62 "ab" "AB" w2)))
+    (eq! "names" (i64-vec-len w3) 49)))
+
+;; One buffer through success and failure: every call rewrites all twelve slots.
+(def test-reuse () -> i64
+  (let* ((v (vec-of "a/b;x=1;q=0.5;e=1,*/*,c/*,,@")) ((w1 !i64-vec) (a/accept-validate-into v 0 25 99 9 0 (dirty))) (_ (filled! "reuse 1" w1 (list 3 1 1 1 1 1 1000 500 27 12)))
+         ((w2 !i64-vec) (a/accept-validate-into v 0 28 99 9 2 w1)) (_ (failed! "reuse 2" w2 -4 27)) ((w3 !i64-vec) (a/accept-validate-into v 0 3 9 9 0 w2)) (_ (filled! "reuse 3" w3 (list 1 1 0 0 0 0 1000 1000 3 0)))
+         ((w4 !i64-vec) (a/accept-validate-into v 0 3 2 9 0 w3)) (_ (failed! "reuse 4" w4 -2 2)) ((w5 !i64-vec) (a/accept-validate-into v 0 0 9 9 1 w4)) (_ (filled! "reuse 5" w5 (list 0 0 0 0 0 0 1000 1000 0 1)))
+         ((w6 !i64-vec) (a/accept-validate-into v 1 0 9 9 1 w5)) (_ (failed! "reuse 6" w6 -1 -1)))
+    (filled! "reuse 7" (a/accept-validate-into v 18 21 9 9 0 w6) (list 1 0 0 1 0 0 1000 1000 3 4))))
+
+;; Bad spans, budgets, flags and positions, up to the limits of a fixnum.
+(def test-arguments () -> i64
+  (let ((imax 1152921504606846975) (imin -1152921504606846976) (v (vec-of ",,a/b,c/d")))
+    (progn
+      (span! "start -1" -1 5 0) (span! "start imin" imin 5 0) (span! "end 10" 2 10 0) (span! "end imax" 2 imax 0) (span! "start > end" 5 2 0) (span! "start = end + 1" 3 2 0) (span! "start > len" 10 10 0) (span! "start imax" imax 5 0)
+      (span! "end -1" 0 -1 0) (span! "imin..imax" imin imax 0) (span! "imax..imin" imax imin 0) (span! "both -1" -1 -1 0) (span! "flags -1" 2 5 -1) (span! "flags 16" 2 5 16) (span! "flags 17 blank" 2 2 17) (span! "flags 32" 2 5 32)
+      (span! "flags imax" 2 5 imax) (span! "flags imin" 2 5 imin)
+      (args! "max-len -1" 2 5 -1 9 0) (args! "max-len -1 blank" 2 2 -1 9 1) (args! "max-len imin" 2 5 imin 9 0) (args! "ranges -1" 2 5 9 -1 0) (args! "ranges -1 blank" 2 2 9 -1 1) (args! "ranges imin" 2 5 9 imin 0)
+      (args! "arguments before max-len" 2 5 0 9 16) (args! "arguments before max-len, ranges" 2 5 0 -1 0)
+      (stopped! "position before start" (a/accept-next-range-into v 2 9 1 0 (i64-vec-make 13 7777)) -1 -1) (stopped! "position after end" (a/accept-next-range-into v 2 5 6 0 (i64-vec-make 13 7777)) -1 -1)
+      (stopped! "position imin" (a/accept-next-range-into v 2 5 imin 0 (i64-vec-make 13 7777)) -1 -1) (stopped! "position imax" (a/accept-next-range-into v 2 5 imax 0 (i64-vec-make 13 7777)) -1 -1)
+      ;; A position that would do does not excuse a bad start, and a media type must end inside its buffer.
+      (stopped! "start -1, position 0" (a/accept-next-range-into v -1 9 0 0 (i64-vec-make 13 7777)) -1 -1) (stopped! "start -1, position 1" (a/accept-next-range-into v -1 9 1 0 (i64-vec-make 13 7777)) -1 -1)
+      (eq! "media type past its buffer" (a/accept-match-qval (vec-of "a/b") 0 3 0 (vec-of "a/b") 0 4) -1)
+      (eq! "no flag" (a/FLAG-NONE) 0) (eq! "flag 1" (a/FLAG-ALLOW-EMPTY) 1) (eq! "flag 2" (a/FLAG-ALLOW-EMPTY-ELEMENTS) 2) (eq! "flag 4" (a/FLAG-FORBID-WILDCARD) 4) (eq! "flag 8" (a/FLAG-FORBID-ACCEPT-EXT) 8)
+      ;; A bad write offset is reported before the text is read, and a full buffer only after it.
+      (unwritten! "wp -1" v 2 5 9 9 0 9 -1 -1) (unwritten! "wp -1, bad text" v 0 9 9 9 0 9 -1 -1) (unwritten! "wp imin" v 2 5 9 9 0 9 imin -1) (unwritten! "wp 10" v 2 5 9 9 0 9 10 -1) (unwritten! "wp 10, bad text" v 0 9 9 9 0 9 10 -1)
+      (unwritten! "wp imax" v 2 5 9 9 0 9 imax -1) (unwritten! "wp 9" v 2 5 9 9 0 9 9 -17) (unwritten! "wp 7" v 2 5 9 9 0 9 7 -17) (unwritten! "wp 9, bad text" v 0 9 9 9 0 9 9 -3) (unwritten! "no room" v 2 5 9 9 0 0 0 -17)
+      (eq! "negative output" (a/accept-emit-check v 2 5 9 9 0 -5 0) -1) (eq! "blank at the end" (a/accept-emit-check v 2 2 9 9 1 9 9) 0))))
+
+;; Count the media ranges that the iterator gives from `pos` on.
+(def- count-ranges ((v &u8-vec) (end i64) (pos i64) (flags i64) (n i64) (out !i64-vec)) -> i64
+  (let* (((o1 !i64-vec) (a/accept-next-range-into v 0 end pos flags out)) (rc (a/accept-range-rc o1)) (next (i64-vec-ref o1 8)))
+    (cond ((fx= rc 0) (count-ranges v end next flags (fx+ n 1) o1)) ((fx= rc 1) n) (t -1))))
+
+;; Expect a text of many pieces to pass every entry point, with exact budgets. `want` is slots 2..11; the canonical text
+;; is `canon`, and the media type `target` weighs `q`.
+(def- large! ((name str) (s str) (flags i64) (want (list i64)) (canon str) (target str) (q i64)) -> i64
+  (let ((v (vec-of s)) (n (len s)) (ranges (car want)))
+    (progn
+      (filled! name (a/accept-validate-into v 0 n n ranges flags (dirty)) want)
+      (if (fx= ranges 0) 0 (eq-at! name " ranges-1" (a/accept-canonical-size v 0 n n (fx- ranges 1) flags) -14))
+      (eq-at! name " iterator" (count-ranges v n 0 flags 0 (a/accept-range-new)) ranges)
+      (eq-at! name " match" (a/accept-match-qval v 0 n flags (vec-of target) 0 (len target)) q)
+      (str-at! name " canonical text" (str-of (a/accept-emit-canonical-into v 0 n n ranges flags (vec-of (pad (len canon))) 0)) canon))))
+
+;; 5,000 media ranges, extensions, empty elements and parameters, 16 to a range, and 20,000-byte pieces.
+(def test-large () -> i64
+  (let ((n 5000) (k 20000) (p15 (params 0 15)) (p16 (params 0 16)))
+    (progn
+      (large! "5000 ranges" (cat (rep n "a/b;q=0.5,") "c/*;x=1") 0 (list (fx+ n 1) n 1 0 1 0 1000 500 (fx+ (fx* n 11) 7) 4) (cat (rep n "a/b;q=0.5, ") "c/*;x=1") "c/d;x=1" 1000)
+      (large! "5008 parameters" (cat (rep 312 (cat "a/b" p16 ";q=0.5,")) "a/b" p16) 0 (list 313 313 0 0 5008 0 1000 500 (fx+ (fx* 312 91) 83) 0) (cat (rep 312 (cat "a/b" p16 ";q=0.5, ")) "a/b" p16) (cat "a/b" p16) 1000)
+      (large! "5000 extensions" (cat "*/*;q=0" (rep n " ; x=1")) 0 (list 1 0 0 1 0 n 0 0 (fx+ (fx* n 4) 7) 12) (cat "*/*;q=0" (rep n ";x=1")) "a/b" 0)
+      (large! "5008 parameters on wildcards" (cat (rep 313 (cat "*/*" p16 ",")) "a/*;q=0.2,a/b;q=0.3") 0 (list 315 1 1 313 5008 0 1000 200 (fx+ (fx* 313 85) 20) 4) (cat (rep 313 (cat "*/*" p16 ", ")) "a/*;q=0.2, a/b;q=0.3") (cat "a/b" p16) 300)
+      (large! "5000 empty elements" (cat (rep n " ,") "a/b" (rep n ", ")) 2 (list 1 1 0 0 0 0 1000 1000 3 2) "a/b" "a/b" 1000)
+      (large! "only empty elements" (rep n ", ") 3 (list 0 0 0 0 0 0 1000 1000 0 3) "" "a/b" 1000)
+      (large! "long values before each name" (cat "a/b;x=\"" (rep k ";") "\"" p15) 0 (list 1 1 0 0 16 0 1000 1000 (fx+ (fx+ 8 k) 75) 0) (cat "a/b;x=\"" (rep k ";") "\"" p15) (cat "a/b" p15 ";x=\"" (rep k ";") "\"") 1000)
+      (large! "long type and subtype" (cat (rep k "a") "/" (rep k "B")) 0 (list 1 1 0 0 0 0 1000 1000 (fx+ 1 (fx* 2 k)) 0) (cat (rep k "a") "/" (rep k "b")) (cat (rep k "A") "/" (rep k "b")) 1000)
+      (large! "long value" (cat "a/b;x=\"" (rep k "\\,") "\"") 0 (list 1 1 0 0 1 0 1000 1000 (fx+ 8 (fx* 2 k)) 0) (cat "a/b;x=\"" (rep k "\\,") "\"") (cat "a/b;x=\"" (rep k ",") "\"") 1000)
+      (large! "long white space" (cat (rep k " ") "a/b" (rep k "\t") ";" (rep k " ") "x=1" (rep k " ")) 0 (list 1 1 0 0 1 0 1000 1000 7 0) "a/b;x=1" (cat "a/b" (rep k " ") ";" (rep k "\t") "x=1") 1000))))
+
+;; Expect `accept-err-msg` to give `want` for the codes `-i`, `-i-1` and so on, and one common text past the last code.
+(def- messages! ((i i64) (want (list str))) -> i64
+  (if (null want)
+    (progn (str! "message past the end" (a/accept-err-msg (fx- i)) "unknown accept_checked error") (str! "message 1" (a/accept-err-msg 1) "unknown accept_checked error"))
+    (progn (str! (cat "message " (str i)) (a/accept-err-msg (fx- i)) (car want)) (messages! (fx+ i 1) (cdr want)))))
+
+;; Text of every result code.
+(def test-messages () -> i64
+  (messages! 0
+    (list "ok" "bad bounds, budgets, flags, position, write offset or short buffer" "longer than max-len" "no media range where one is due" "bad type or no slash" "no subtype" "subtype after a wildcard type"
+          "wildcard refused by flags" "unexpected byte after a media range" "parameter without a name or =" "bad parameter value" "bad qvalue" "second weight" "parameter after the weight refused by flags"
+          "more than max-ranges media ranges" "repeated parameter name" "more than 16 parameters in a media range" "canonical text does not fit")))
+
+;; ============================================================================
+;; Reference: works on strings, builds the list of all media ranges and compares lists. It shares no code or method
+;; with the scanner.
+;; ============================================================================
+
+;; A parameter as written: its name, its value, where it starts and stops, and its weight or -1 when it is no weight.
+(struct Item (name str) (value str) (off i64) (stop i64) (q i64))
+
+;; A media range: type, subtype, offset, the offset after the subtype, parameters, the offset after the last piece, and
+;; the offset of what follows.
+(struct Rng (ty str) (sub str) (off i64) (soff i64) (items (list Item)) (stop i64) (next i64))
+
+;; One media range or an error.
+(data One
+  (Good (rng Rng))
+  (Bad (code i64) (off i64)))
+
+;; All media ranges and whether empty elements were skipped, or an error.
+(data Many
+  (Ranges (rngs (list Rng)) (skipped bool))
+  (Wrong (code i64) (off i64)))
+
+;; True iff the flag word `flags`, 0..15, holds the flag that is worth `bit`.
+(def- has? ((flags i64) (bit i64)) -> bool
+  (fx= (mod (/ flags bit) 2) 1))
+
+;; `s[i]` as a string, or "" past the end.
+(def- ch ((s str) (i i64)) -> str
+  (if (fx>= i (len s)) "" (sub s i (fx+ i 1))))
+
+;; First index from `i` on whose byte is not in `set`.
+(def- run-end ((s str) (i i64) (set str)) -> i64
+  (if (and (fx< i (len s)) (fx>= (string-find set (ch s i) 0) 0)) (run-end s (fx+ i 1) set) i))
+
+;; First index from `i` on that is no white space.
+(def- blank-end ((s str) (i i64)) -> i64
+  (run-end s i " \t"))
+
+;; End of the token at `i`. Every token byte is spelled out.
+(def- token-end ((s str) (i i64)) -> i64
+  (run-end s i "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
+
+;; First index in which the qvalue `s` leaves the pattern, or -1. "1." and "0." are complete.
+(def- weight-fault ((s str) (i i64)) -> i64
+  (if (fx>= i (len s)) -1
+    (let ((c (ch s i)) (one (equal (ch s 0) "1")))
+      (if (cond ((fx= i 0) (or one (equal c "0"))) ((fx= i 1) (equal c ".")) ((fx> i 4) nil) (one (equal c "0")) (t (fx>= (string-find "0123456789" c 0) 0)))
+        (weight-fault s (fx+ i 1))
+        i))))
+
+;; Number of backslashes right before `i`, down to `from`.
+(def- slashes ((s str) (from i64) (i i64)) -> i64
+  (if (and (fx> i from) (equal (ch s (fx- i 1)) "\\")) (fx+ 1 (slashes s from (fx- i 1))) 0))
+
+;; Index of the closing quote for the quoted text that starts at `from`, searching from `i` on, or -1.
+(def- close-quote ((s str) (from i64) (i i64)) -> i64
+  (let ((q (string-find s "\"" i)))
+    (cond ((fx< q 0) -1) ((fx= (mod (slashes s from q) 2) 0) q) (t (close-quote s from (fx+ q 1))))))
+
+;; First index in `i..stop` of a control byte other than a tab, or -1.
+(def- control-at ((s str) (i i64) (stop i64)) -> i64
+  (cond ((fx>= i stop) -1) ((and (not (equal (ch s i) "\t")) (or (fx< (byte s i) 32) (fx= (byte s i) 127))) i) (t (control-at s (fx+ i 1) stop))))
+
+;; End of the parameter value at `i`, or the error offset as `-1 - offset`.
+(def- value-end ((s str) (i i64)) -> i64
+  (if (equal (ch s i) "\"")
+    (let* ((from (fx+ i 1)) (q (close-quote s from from)) (stop (if (fx< q 0) (len s) q)) (flaw (control-at s from stop)))
+      (cond ((fx>= flaw 0) (fx- -1 flaw)) ((fx< q 0) (fx- -1 (len s))) (t (fx+ q 1))))
+    (let ((e (token-end s i))) (if (fx= e i) (fx- -1 i) e))))
+
+;; `s` in lower case.
+(def- low ((s str)) -> str
+  (string-downcase s))
+
+;; True iff some parameter of `xs` is a weight.
+(def- weighed? ((xs (list Item))) -> bool
+  (and (not (null xs)) (or (fx>= (item-q (car xs)) 0) (weighed? (cdr xs)))))
+
+;; True iff some parameter of `xs` has the name `name`, letter case aside.
+(def- named? ((xs (list Item)) (name str)) -> bool
+  (and (not (null xs)) (or (equal (low (item-name (car xs))) (low name)) (named? (cdr xs) name))))
+
+;; Finish the media range `g` with the parameters after `i`; `xs` are those so far, the last one first.
+(def- ref-params ((s str) (i i64) (flags i64) (g Rng) (xs (list Item))) -> One
+  (let* ((r (blank-end s i)) (c (ch s r)) (m (blank-end s (fx+ r 1))) (e (token-end s m)) (name (sub s (if (fx> m e) e m) e)) (v (fx+ e 1)))
+    (cond
+      ((or (equal c "") (equal c ",")) (Good (make-rng (rng-ty g) (rng-sub g) (rng-off g) (rng-soff g) (reverse xs) i r)))
+      ((not (equal c ";")) (Bad -8 r))
+      ((or (equal name "") (not (equal (ch s e) "="))) (Bad -9 e))
+      ((equal (low name) "q")
+       (let* ((x (token-end s v)) (txt (sub s (if (fx< x v) x v) x)) (flaw (weight-fault txt 0)))
+         (cond
+           ((weighed? xs) (Bad -12 m))
+           ((equal txt "") (Bad -11 v))
+           ((fx>= flaw 0) (Bad -11 (fx+ v flaw)))
+           (t (ref-params s x flags g (cons (make-item name txt m x (ref-weight txt)) xs))))))
+      ((and (weighed? xs) (has? flags 8)) (Bad -13 m))
+      ((and (not (weighed? xs)) (named? xs name)) (Bad -15 m))
+      ((and (not (weighed? xs)) (fx= (len xs) 16)) (Bad -16 m))
+      (t (let ((x (value-end s v)))
+           (if (fx< x 0) (Bad -10 (fx- -1 x)) (ref-params s x flags g (cons (make-item name (sub s v x) m x -1) xs))))))))
+
+;; Weight times 1000 of the valid qvalue `s`.
+(def- ref-weight ((s str)) -> i64
+  (let ((d (cat (if (fx> (len s) 2) (sub s 2 (len s)) "") "000")))
+    (fx+ (fx* 1000 (digit s 0)) (fx+ (fx* 100 (digit d 0)) (fx+ (fx* 10 (digit d 1)) (digit d 2))))))
+
+;; Value of the digit `s[i]`.
+(def- digit ((s str) (i i64)) -> i64
+  (string-find "0123456789" (ch s i) 0))
+
+;; The media range at `i`.
+(def- ref-range ((s str) (i i64) (flags i64)) -> One
+  (let* ((x (token-end s i)) (o (fx+ x 1)) (y (token-end s o)) (ty (sub s i x)))
+    (cond
+      ((or (fx= x i) (not (equal (ch s x) "/"))) (Bad -4 x))
+      ((fx= y o) (Bad -5 o))
+      ((and (equal ty "*") (not (equal (sub s o y) "*"))) (Bad -6 o))
+      ((and (equal (sub s o y) "*") (has? flags 4)) (Bad -7 i))
+      (t (ref-params s y flags (make-rng ty (sub s o y) i y nil y y) nil)))))
+
+;; The list from `i` on, where a media range is due; `gs` are those so far, the last one first.
+(def- ref-list ((s str) (i i64) (flags i64) (max-ranges i64) (gs (list Rng)) (skipped bool)) -> Many
+  (let* ((o (blank-end s i)) (c (ch s o)))
+    (cond
+      ((equal c "") (if (has? flags (if (null gs) 1 2)) (Ranges (reverse gs) (or skipped (not (null gs)))) (Wrong -3 o)))
+      ((equal c ",") (if (has? flags 2) (ref-list s (fx+ o 1) flags max-ranges gs t) (Wrong -3 o)))
+      ((fx>= (len gs) max-ranges) (Wrong -14 o))
+      (t (match (ref-range s o flags)
+           ((Bad code off) (Wrong code off))
+           ((Good g) (if (equal (ch s (rng-next g)) "") (Ranges (reverse (cons g gs)) skipped) (ref-list s (fx+ (rng-next g) 1) flags max-ranges (cons g gs) skipped))))))))
+
+;; Weight of a media range with the parameters `xs`.
+(def- ref-q ((xs (list Item))) -> i64
+  (cond ((null xs) 1000) ((fx>= (item-q (car xs)) 0) (item-q (car xs))) (t (ref-q (cdr xs)))))
+
+;; The parameters of `xs` before the weight.
+(def- before-q ((xs (list Item))) -> (list Item)
+  (if (or (null xs) (fx>= (item-q (car xs)) 0)) nil (cons (car xs) (before-q (cdr xs)))))
+
+;; Parameters after the weight of `xs`.
+(def- after-q ((xs (list Item))) -> i64
+  (if (weighed? xs) (fx- (len xs) (fx+ 1 (len (before-q xs)))) 0))
+
+;; Kind of a media range: 2 for `type/subtype`, 1 for `type/*`, 0 for `*/*`.
+(def- ref-kind ((g Rng)) -> i64
+  (cond ((equal (rng-ty g) "*") 0) ((equal (rng-sub g) "*") 1) (t 2)))
+
+;; Canonical text of the parameters `xs`.
+(def- ref-items ((xs (list Item))) -> str
+  (if (null xs) ""
+    (let* ((x (car xs)) (v (item-value x)) (z (trim-zeros v 2)))
+      (cat ";" (low (item-name x)) "=" (cond ((fx< (item-q x) 0) v) ((fx< (len z) 3) (sub z 0 1)) (t z)) (ref-items (cdr xs))))))
+
+;; Canonical text of `gs`.
+(def- ref-canon ((gs (list Rng))) -> str
+  (if (null gs) ""
+    (let ((g (car gs))) (cat (low (rng-ty g)) "/" (low (rng-sub g)) (ref-items (rng-items g)) (if (null (cdr gs)) "" ", ") (ref-canon (cdr gs))))))
+
+;; Media ranges of kind `k` in `gs`.
+(def- count-kind ((gs (list Rng)) (k i64)) -> i64
+  (if (null gs) 0 (fx+ (if (fx= (ref-kind (car gs)) k) 1 0) (count-kind (cdr gs) k))))
+
+;; Parameters before the weights of `gs`, or after them when `after`.
+(def- count-params ((gs (list Rng)) (after bool)) -> i64
+  (if (null gs) 0 (let ((xs (rng-items (car gs)))) (fx+ (if after (after-q xs) (len (before-q xs))) (count-params (cdr gs) after)))))
+
+;; Highest weight of `gs`, or the lowest when `low?`, starting from `q`.
+(def- ref-extreme ((gs (list Rng)) (low? bool) (q i64)) -> i64
+  (if (null gs) q (let ((x (ref-q (rng-items (car gs))))) (ref-extreme (cdr gs) low? (if (if low? (fx< x q) (fx> x q)) x q)))))
+
+;; Slots 2..11 for the valid list `gs`.
+(def- ref-slots ((gs (list Rng)) (skipped bool)) -> (list i64)
+  (let ((exact (count-kind gs 2)) (types (count-kind gs 1)) (all (count-kind gs 0)) (exts (count-params gs t)) (none (null gs)))
+    (list (len gs) exact types all (count-params gs nil) exts (if none 1000 (ref-extreme gs nil 0)) (ref-extreme gs t 1000) (len (ref-canon gs))
+          (fx+ (fx+ (if none 1 0) (if skipped 2 0)) (fx+ (if (fx> (fx+ types all) 0) 4 0) (if (fx> exts 0) 8 0))))))
+
+;; `s` without its quotes and without the backslashes that mark the next byte.
+(def- plain ((s str)) -> str
+  (if (equal (ch s 0) "\"") (unmark s 1 (fx- (len s) 1) "") s))
+
+;; `acc` and then `s[i..stop)` without marking backslashes.
+(def- unmark ((s str) (i i64) (stop i64) (acc str)) -> str
+  (cond ((fx>= i stop) acc) ((equal (ch s i) "\\") (unmark s (fx+ i 2) stop (cat acc (ch s (fx+ i 1))))) (t (unmark s (fx+ i 1) stop (cat acc (ch s i))))))
+
+;; Comparable form of a parameter.
+(def- ref-key ((x Item)) -> str
+  (let ((name (low (item-name x))) (v (plain (item-value x)))) (cat name "=" (if (equal name "charset") (low v) v))))
+
+;; True iff each parameter of `xs` is in `ys` too.
+(def- all-in? ((xs (list Item)) (ys (list str))) -> bool
+  (or (null xs) (and (not (null (member (ref-key (car xs)) ys))) (all-in? (cdr xs) ys))))
+
+;; Keys of the parameters `xs`.
+(def- keys-of ((xs (list Item))) -> (list str)
+  (if (null xs) nil (cons (ref-key (car xs)) (keys-of (cdr xs)))))
+
+;; True iff the media range `g` covers the media type `m`, whose parameters have the keys `ys`.
+(def- covers? ((g Rng) (m Rng) (ys (list str))) -> bool
+  (and (or (equal (rng-ty g) "*") (equal (low (rng-ty g)) (low (rng-ty m)))) (or (equal (rng-sub g) "*") (equal (low (rng-sub g)) (low (rng-sub m)))) (all-in? (before-q (rng-items g)) ys)))
+
+;; True iff `x` decides over `y`: by kind, then by the number of parameters, then by weight.
+(def- decides? ((x Rng) (y Rng)) -> bool
+  (let ((k (fx- (ref-kind x) (ref-kind y))) (n (fx- (len (before-q (rng-items x))) (len (before-q (rng-items y))))) (q (fx- (ref-q (rng-items x)) (ref-q (rng-items y)))))
+    (cond ((not (fx= k 0)) (fx> k 0)) ((not (fx= n 0)) (fx> n 0)) (t (fx> q 0)))))
+
+;; The media range of `gs` that decides for `m`, or `best`.
+(def- ref-best ((gs (list Rng)) (m Rng) (ys (list str)) (best (? Rng))) -> (? Rng)
+  (if (null gs) best
+    (let ((g (car gs))) (ref-best (cdr gs) m ys (if (and (covers? g m ys) (or (null best) (decides? g best))) g best)))))
+
+;; Weight of the media type `u` in the list `m`.
+(def- ref-match ((m Many) (u str)) -> i64
+  (match (ref-range u 0 4)
+    ((Bad _ _) -1)
+    ((Good g)
+     (if (or (weighed? (rng-items g)) (not (fx= (rng-stop g) (len u)))) -1
+       (match m
+         ((Wrong _ _) -1)
+         ((Ranges gs _) (if (null gs) 1000 (let ((b (ref-best gs g (keys-of (rng-items g)) nil))) (if (null b) -1 (ref-q (rng-items b)))))))))))
+
+;; Expect the iterator to give exactly `gs`, placed at `start`, and then to stop at `end`.
+(def- ranges! ((name str) (v &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (gs (list Rng)) (out !i64-vec)) -> i64
+  (let (((o1 !i64-vec) (a/accept-next-range-into v start end pos flags out)))
+    (if (null gs) (stopped! name o1 1 end)
+      (let* ((g (car gs)) (xs (before-q (rng-items g))) (o (fx+ start (rng-off g))) (so (fx+ (fx+ o (len (rng-ty g))) 1)) (next (fx+ start (rng-next g))) (kind (ref-kind g))
+             (po (if (null xs) (rng-soff g) (item-off (car xs)))) (n (if (null xs) 0 (fx- (item-stop (nth (fx- (len xs) 1) xs)) po))))
+        (progn
+          (slots! (cat name " range") o1 0 (list o (len (rng-ty g)) so (len (rng-sub g)) (fx+ start po) n (ref-q (rng-items g)) (if (and (fx= kind 2) (not (null xs))) 3 kind) next 0 7777 7777 7777))
+          (ranges! name v start end next flags (cdr gs) o1))))))
+
+;; Media type `i`. Some have parameters, letter case, quotes or white space, and some are not usable.
+(def- target ((i i64)) -> str
+  (tx (nth (mod i 19) (list "a/b" "a/b;x=1" "A/B ; X='1' ;y='a,b'" "a/c" "b/b;x=1;w=2" "a/b;charset='utf-8'" "b/c;y='\\''" "a/b;x='';y=2" "a/*" "a/b;q=1" "a/b " "*/*" "a" "c/a;x=A" "a/bc;x=12" "a/b;y=2;x=1" "a/b;x=2," "a/b;x=1;z=1;y=2" "a/b;x=1;X=2"))))
+
+;; Compare every entry point with the reference for `s`, placed beside neighbors that depend on `i`, with a media type,
+;; budgets and a write offset that depend on `i` too.
+(def- compare! ((s str) (flags i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (let* ((c (neighbor i)) (start (mod i 4)) (n (len s)) (end (fx+ start n)) (cut (and (fx> n 0) (fx= (mod i 23) 7))) (max-len (if cut (fx- n 1) (fx+ n (mod i 3)))) (ranges (if (fx= (mod i 5) 3) (mod (/ i 5) 4) 99)) (u (target (/ i 3)))
+         (v (vec-of (cat (rep start c) s (neighbor (/ i 7)) c))) (tv (vec-of (cat (neighbor (/ i 11)) u c))) (name (cat "reference [" s "] flags " (str flags) " media type " u)) (free (ref-list s 0 flags 999999 nil nil))
+         (many (cond (cut (Wrong -2 max-len)) ((fx= ranges 99) free) (t (ref-list s 0 flags ranges nil nil)))) ((w1 !i64-vec) (a/accept-validate-into v start end max-len ranges flags w)) (size (a/accept-canonical-size v start end max-len ranges flags)))
+    (progn
+      (match many
+        ((Wrong code off) (progn (failed! name w1 code (fx+ start off)) (eq-at! name " size" size code) (unwritten! name v start end max-len ranges flags (fx+ n 9) (mod i 6) code)))
+        ((Ranges gs skipped)
+         (let* ((canon (ref-canon gs)) (k (len canon)) (wp (mod i 3)))
+           (progn
+             (filled! name w1 (ref-slots gs skipped)) (eq-at! name " size" size k)
+             (str-at! name " emit" (str-of (a/accept-emit-canonical-into v start end max-len ranges flags (vec-of (pad (fx+ (fx+ wp k) wp))) wp)) (cat (pad wp) canon (pad wp)))
+             (if (fx= k 0) 0 (unwritten! name v start end max-len ranges flags (fx- (fx+ wp k) 1) wp -17))
+             ;; Canonical text is valid, and its own canonical text.
+             (str-at! name " again" (str-of (a/accept-emit-canonical-into (vec-of canon) 0 k k ranges flags (vec-of (pad k)) 0)) canon)))))
+      (match free
+        ((Wrong code off) (stopped! name (run-out v start end start flags (i64-vec-make 13 7777)) code (fx+ start off)))
+        ((Ranges gs _) (ranges! name v start end start flags gs (i64-vec-make 13 7777))))
+      (eq-at! name " match" (a/accept-match-qval v start end flags tv 1 (fx+ 1 (len u))) (ref-match free u))
+      w1)))
+
+;; Compare every text of up to `depth` more pieces after `s`.
+(def- every-text ((s str) (pieces (list str)) (all (list str)) (depth i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (if (or (null pieces) (fx= depth 0)) w
+    (let* ((y (cat s (car pieces))) ((w1 !i64-vec) (compare! y (mod (/ i 2) 16) i w))
+           ((w2 !i64-vec) (every-text y all all (fx- depth 1) (mod (fx+ (fx* i 37) 11) 1000003) w1)))
+      (every-text s (cdr pieces) all depth (fx+ i 1) w2))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Number in `0..n-1` from the high bits of state `x`.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Member of `xs` chosen by state `x`.
+(def- choose ((x i64) (xs (list str))) -> str
+  (nth (pick x (len xs)) xs))
+
+;; `s` with up to `n` random parameters after it.
+(def- random-params ((s str) (x i64) (n i64)) -> str
+  (if (fx<= n 0) s
+    (let* ((y (next x)) (z (next (fx+ y 977))))
+      (random-params (cat s (choose x (list ";" ";" " ;" "; " "\t;\t")) (choose y (list "x=1" "x=2" "X='1'" "y='a,b'" "y=2" "y='\\''" "x=''" "charset=UTF-8" "Charset='utf-\\8'" "x=A" "q=0.5" "q=0" "Q=1.0" "q=0.25" "q=1" "q=0.007" "xx=12" "x='a;b'" "z=1" "Z='1'" "w=2" "z=1"))) (next z) (fx- n 1)))))
+
+;; Random list of up to `n` further media ranges after `s`.
+(def- random-list ((s str) (x i64) (n i64)) -> str
+  (let* ((y (next x)) (z (next (fx+ y 977)))
+         (g (choose x (list "a/b" "a/b" "A/B" "a/*" "*/*" "a/c" "b/b" "b/c" "c/a" "a/bc" "a/B" "*/*" "b/*" "" "*/b")))
+         (s1 (random-params (cat s g) z (pick (next z) 4))))
+    (if (fx<= n 0) s1 (random-list (cat s1 (choose y (list "," ", " " , " "," ", " "\t,\t" ",," ", "))) (next (fx+ z 31)) (fx- n 1)))))
+
+;; `s` with `x` in place of byte `i`.
+(def- replace ((s str) (i i64) (x str)) -> str
+  (cat (sub s 0 i) x (sub s (fx+ i 1) (len s))))
+
+;; `n` random lists under random flags, each also with one byte replaced and with one removed.
+(def- random-loop ((n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((y (next (fx+ x n))) (z (next y)) (s (tx (random-list (choose z (list "" "" "" " ")) x (pick z 4)))) (flags (choose-flags (next z))) (k (len s))
+           (c (if (fx= (mod n 2) 0) (choose y (list "\"" "," ";" "=" "*" "/" "q" "\\" "1" "." " " "@")) (chr (pick z 256))))
+           ((w1 !i64-vec) (compare! s flags (fx+ n x) w)) ((w2 !i64-vec) (compare! (replace (cat s "x") (pick (fx+ y 13) (fx+ k 1)) c) flags (fx+ n y) w1)))
+      (random-loop (fx- n 1) (next z) (compare! (if (fx= k 0) s (replace s (pick (next (fx+ y 5)) k) "")) flags (fx+ n z) w2)))))
+
+;; Flags chosen by state `x`, mostly lenient ones.
+(def- choose-flags ((x i64)) -> i64
+  (nth (pick x 6) (list 0 3 2 3 (pick (next x) 16) (pick (next x) 16))))
+
+;; `f` with byte `b` at the place marked `_`.
+(def- fill ((f str) (b i64)) -> str
+  (let ((i (string-find f "_" 0))) (cat (tx (sub f 0 i)) (chr b) (tx (sub f (fx+ i 1) (len f))))))
+
+;; Every byte value from `b` on in each frame of `fs`, under two flag words.
+(def- every-byte ((fs (list str)) (b i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((null fs) w)
+    ((fx>= b 256) (every-byte (cdr fs) 0 w))
+    (t (let ((s (fill (car fs) b))) (every-byte fs (fx+ b 1) (compare! s 0 (fx+ 12 (fx* 5 b)) (compare! s 3 (fx+ 9 (fx* 7 b)) w)))))))
+
+;; All reference comparisons, through one reused meta buffer.
+(def test-reference () -> i64
+  (let* ((all (list "a" "/" "*" ";" "," " " "q=" "0" "=" "." (chr 34) "\\")) (few (list ";" "," "q=1" "x=1" "y=2" " " "/" "a/b" "X=2")) (more (list ";x=1" ";y=2" ";X=3" ";q=1" "," ",a/b" " " ";" ";x"))
+         ((w1 !i64-vec) (every-text "" all all 4 0 (compare! "" 0 0 (dirty))))
+         ((w2 !i64-vec) (every-text "a/b;" all all 4 5 w1)) ((w3 !i64-vec) (every-text "a/*;q=" all all 3 1 w2)) ((w4 !i64-vec) (every-text (tx "a/b;x='") all all 4 7 w3)) ((w5 !i64-vec) (every-text (cat "a/b" (params 0 15)) more more 3 9 (every-text "a/b" few few 5 3 w4)))
+         ((w6 !i64-vec) (every-byte (list "_/b" "a_/b" "a/_" "a/b_" "a/b_c/d" "a/b;_=1" "a/b;x_=1" "a/b;x=_" "a/b;x=1_" "a/b;x='_'" "a/b;x='\\_'" "a/b;x='1'_" "a/b;q=_" "a/b;q=0_" "a/b;q=0._" "a/b;q=0.12_" "a/b;q=1.0_" "a/b;q=0.123_" "a/b;_" "a/b, _" "_") 0 w5))
+         ((w7 !i64-vec) (random-loop 20000 20240507 w6)))
+    (eq! "reference" (i64-vec-ref w7 12) 7777)))
+
+;; ============================================================================
+;; Allocation probe and entry point
+;; ============================================================================
+
+;; Sum of the twelve accessors over `w`.
+(def- sum-meta ((w &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (a/accept-meta-rc w) (a/accept-meta-err-off w)) (fx+ (a/accept-meta-range-count w) (a/accept-meta-exact-count w)))
+       (fx+ (fx+ (fx+ (a/accept-meta-type-wild-count w) (a/accept-meta-any-wild-count w)) (fx+ (a/accept-meta-param-count w) (a/accept-meta-ext-count w)))
+            (fx+ (fx+ (a/accept-meta-max-q w) (a/accept-meta-min-q w)) (fx+ (a/accept-meta-canon-len w) (a/accept-meta-flags-seen w))))))
+
+;; One round over every public function that must not allocate, `n` times. Returns `acc` plus a sum over the results of
+;; each round, or -1 when a round went wrong. `f1`, `f2` and `f3` hold words of more than 61 bits in every slot. `v` is
+;; one byte, the text of `end - 1` bytes, and `@`.
+(def- spin ((n i64) (v &u8-vec) (end i64) (tv &u8-vec) (te i64) (dst !u8-vec) (w !i64-vec) (out !i64-vec) (mw !i64-vec) (f1 &i64-vec) (f2 &i64-vec) (f3 &i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((flags (fx+ (a/FLAG-NONE) (fx+ (a/FLAG-ALLOW-EMPTY) (a/FLAG-ALLOW-EMPTY-ELEMENTS)))) (strict (fx+ (a/FLAG-FORBID-WILDCARD) (a/FLAG-FORBID-ACCEPT-EXT))) (imin -1152921504606846976) (imax 1152921504606846975)
+           ((w1 !i64-vec) (a/accept-validate-into v 1 end 99 9 flags w)) (s1 (sum-meta w1)) ((w2 !i64-vec) (a/accept-validate-into v 1 (fx+ end 1) 99 9 flags w1)) (r2 (a/accept-meta-rc w2))
+           ((w3 !i64-vec) (a/accept-validate-into v imin end 99 9 flags w2)) (r3 (a/accept-meta-rc w3)) ((w4 !i64-vec) (a/accept-validate-into v 1 end 5 9 strict w3)) (r4 (a/accept-meta-rc w4))
+           ((w5 !i64-vec) (a/accept-validate-into v imax imin imax imax imax w4)) (r5 (a/accept-meta-rc w5))
+           ((o1 !i64-vec) (a/accept-next-range-into v 1 end 1 flags out)) (n1 (a/accept-range-rc o1)) (p1 (i64-vec-ref o1 8)) ((o2 !i64-vec) (a/accept-next-range-into v 1 end p1 flags o1)) (n2 (a/accept-range-rc o2))
+           ((o3 !i64-vec) (a/accept-next-range-into v 1 end end flags o2)) (n3 (a/accept-range-rc o3)) ((o4 !i64-vec) (a/accept-next-range-into v imin end imin flags o3)) (n4 (a/accept-range-rc o4))
+           ((o5 !i64-vec) (a/accept-next-range-into v 1 end 1 strict o4)) (n5 (a/accept-range-rc o5))
+           ((q1 !i64-vec) (a/accept-match-into v 1 end flags tv 0 te mw)) (m1 (a/accept-match-q q1)) ((q2 !i64-vec) (a/accept-match-into v 1 (fx+ end 1) flags tv 0 te q1)) (m2 (a/accept-match-q q2))
+           ((q3 !i64-vec) (a/accept-match-into v imin end flags tv imin imax q2)) (m3 (a/accept-match-q q3)) ((q4 !i64-vec) (a/accept-match-into v 1 end flags v 0 end q3)) (m4 (a/accept-match-q q4))
+           (size (a/accept-canonical-size v 1 end 99 9 flags)) (z2 (a/accept-canonical-size v imin end 99 9 flags)) (c1 (a/accept-emit-check v 1 end 99 9 flags 99 3)) (c2 (a/accept-emit-check v 1 end 99 9 flags 99 imin))
+           ((d1 !u8-vec) (a/accept-emit-canonical-into v 1 end 99 9 flags dst 3)) ((d2 !u8-vec) (a/accept-emit-canonical-into v 1 end 99 9 flags d1 90)) ((d3 !u8-vec) (a/accept-emit-canonical-into v 1 end 99 9 flags d2 imin)) (msg (a/accept-err-msg r2))
+           (ok (and (fx= s1 (fx+ 522 size)) (fx= r2 -8) (fx= r3 -1) (fx= r4 -2) (fx= r5 -1) (fx= n1 0) (fx= n2 0) (fx= n3 1) (fx= n4 -1) (fx= n5 -3) (fx= m1 125) (fx= m2 -1) (fx= m3 -1) (fx= m4 -1) (fx= size 57) (fx= z2 -1) (fx= c1 57) (fx= c2 -1)
+                    (fx= (u8-vec-ref d3 3) 97) (fx= (byte msg 0) 117) (fx= (sum-meta f1) -12) (fx= (sum-meta f2) -12) (fx= (sum-meta f3) -12) (fx= (a/accept-range-rc f1) -1) (fx= (a/accept-range-rc f2) -1) (fx= (a/accept-range-rc f3) -1) (fx= (a/accept-match-q f1) -1) (fx= (a/accept-match-q f2) -1) (fx= (a/accept-match-q f3) -1)))
+           (sum (fx+ (fx+ (fx+ s1 (fx+ r2 r3)) (fx+ (fx+ r4 r5) (fx+ n1 n2))) (fx+ (fx+ (fx+ n3 n4) (fx+ n5 p1)) (fx+ (fx+ (fx+ m1 m2) (fx+ m3 size)) (fx+ (fx+ z2 c1) (fx+ c2 (u8-vec-ref d3 5))))))))
+      (if ok (spin (fx- n 1) v end tv te d3 w5 o5 q4 f1 f2 f3 (fx+ acc sum)) -1))))
+
+;; `n` rounds over a text that uses every kind of piece. The sum starts at 10^12, so that its digits, and with them the
+;; text that `alloc-line` makes, take the same space for any `n`.
+(def- probe-rounds ((n i64)) -> i64
+  (let ((s (tx "@,A/b ;charset=UTF-8 ; x='a\\,' ;q=0.125;e=1, a/*;q=0.50,,*/*;q=0@")) (u (tx "a/b; x='a,'; charset='utf-8'")))
+    (spin n (vec-of s) (fx- (len s) 1) (vec-of u) (len u) (vec-of (pad 99)) (a/accept-meta-new) (a/accept-range-new) (a/accept-match-new) (flood (i64-vec-make 49 0) 0 9223372036854775807) (flood (i64-vec-make 49 0) 0 -9223372036854775808) (flood (i64-vec-make 49 0) 0 1152921504606846976) 1000000000000)))
+
+;; Result line of a probe with its checksum, which depends on each of the `n` rounds.
+(def- alloc-line ((n i64)) -> str
+  (let ((sum (probe-rounds n))) (cat (if (fx< sum 0) "ACCEPT_CHECKED_ALLOC_BAD " "ACCEPT_CHECKED_ALLOC_OK ") (str sum))))
+
+;; Setup alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (alloc-line 0))
+
+;; The same setup plus 10,000 rounds; the runner requires exactly the same allocation and the right checksum.
+(def gc-probe-10000 () -> str
+  (alloc-line 10000))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-valid) (test-errors) (test-budgets) (test-weights) (test-iterator) (test-positions) (test-matches) (test-buffers) (test-match-buffers) (test-names) (test-reuse) (test-arguments) (test-large) (test-messages) (test-reference)
+    (eq! "reuse probe" (probe-rounds 100) 1000000094000)
+    "ACCEPT_CHECKED_OK ALL_TESTS_PASSED"))
