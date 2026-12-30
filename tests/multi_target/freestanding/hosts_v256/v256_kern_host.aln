@@ -1,0 +1,529 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_kern_host.aln
+;;; Pure-Alien host for the kernel module of alien_s_v256_simd_test.
+;;; Checks dot/scale and bit-exact half conversions, many/rot/calls via f32 models, live vectors, in-bounds and
+;;; traps (one trap case per process selected by V256_BOUND_CASE, so a trap kills only that child).
+
+(import ml.bin_codec :as bc)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c guard-k-init "guard_k_init" ((off i64)) -> i64)
+(extern-c guard-k-has "guard_k_has" () -> i64)
+(extern-c guard-k-dot "guard_k_dot" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+(extern-c guard-k-scale "guard_k_scale" ((a c-ptr) (a-len i64) (k f32)) -> i64)
+(extern-c guard-k-to-bf "guard_k_to_bf" ((s c-ptr) (s-len i64) (d c-ptr) (d-len i64) (n i64)) -> i64)
+(extern-c guard-k-from-bf "guard_k_from_bf" ((s c-ptr) (s-len i64) (d c-ptr) (d-len i64) (n i64)) -> i64)
+(extern-c guard-k-to-f16 "guard_k_to_f16" ((s c-ptr) (s-len i64) (d c-ptr) (d-len i64) (n i64)) -> i64)
+(extern-c guard-k-from-f16 "guard_k_from_f16" ((s c-ptr) (s-len i64) (d c-ptr) (d-len i64) (n i64)) -> i64)
+(extern-c guard-k-many "guard_k_many" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+(extern-c guard-k-rot "guard_k_rot" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+(extern-c guard-k-calls "guard_k_calls" ((a c-ptr) (n i64) (k f32)) -> f32)
+(extern-c guard-k-live "guard_k_live" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-x-lds "guard_x_lds" ((s c-ptr) (s-len i64) (d c-ptr) (i i64)) -> i64)
+(extern-c guard-x-sts "guard_x_sts" ((s c-ptr) (s-len i64) (d c-ptr) (i i64)) -> i64)
+(extern-c guard-x-ldb "guard_x_ldb" ((s c-ptr) (s-len i64) (d c-ptr) (i i64)) -> i64)
+(extern-c guard-x-ldp "guard_x_ldp" ((s c-ptr) (d c-ptr) (i i64)) -> i64)
+(extern-c guard-x-stp "guard_x_stp" ((s c-ptr) (d c-ptr) (i i64)) -> i64)
+(extern-c guard-x-ldh "guard_x_ldh" ((s c-ptr) (d c-ptr) (i i64)) -> i64)
+
+;; getenv helper.
+(def- v256-env-str ((name str)) -> (? str) !ffi
+  (let* ((buf (c-malloc 32))
+         (_w (ffi-write-bytes buf 32 name))
+         (_z (ffi-write-u8 buf (len name) 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 4096))))
+    (progn (c-free buf) r)))
+
+;; True when ALIEN_NO_AVX2 is set.
+(def- v256-off-p () -> bool !ffi (not (null (v256-env-str "ALIEN_NO_AVX2"))))
+
+;; Parsed V256_BOUND_CASE value, or -1 when unset.
+(def- v256-parse-bound ((v str)) -> i64 !ffi
+  (if (fx= (len v) 0) -1 (v256-parse-bound-loop v 0 0)))
+
+(def- v256-parse-bound-loop ((v str) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i (len v))
+    acc
+    (let ((c (byte v i)))
+      (if (or (fx< c 48) (fx> c 57)) -1 (v256-parse-bound-loop v (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))))))
+
+(def- v256-bound-case () -> i64 !ffi
+  (let ((v (v256-env-str "V256_BOUND_CASE")))
+    (if (null v) -1 (v256-parse-bound v))))
+
+;; f32 helpers.
+(def- v256-rnd ((x f64)) -> f64 (f32-round x))
+(def- v256-rd ((p int) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+(def- v256-wr ((p int) (off i64) (x f64)) -> bool !ffi (progn (ffi-write-f32 p off (v256-rnd x)) t))
+(def- v256-bits ((p int) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+(def- v256-wr-bits ((p int) (off i64) (v i64)) -> bool !ffi
+  (progn (ffi-write-u16 p off (fxand v 65535)) (ffi-write-u16 p (fx+ off 2) (fxand (fxshr v 16) 65535)) t))
+
+;; xorshift64.
+(def- v256-rnd64 ((st int)) -> int !ffi
+  (let* ((a (u64-xor st (u64-shl st 13)))
+         (b (u64-xor a (u64-shr a 7)))
+         (c (u64-xor b (u64-shl b 17))))
+    c))
+
+;; gen0: 4 u64s from rnd.
+(def- v256-gen0 ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 4) st (let* ((r (v256-rnd64 st))) (progn (ffi-write-u64 v (fx* i 8) r) (v256-gen0 v r (fx+ i 1))))))
+
+;; Mode 1 of the original generator: four u64 lanes, then eight f32 lanes in [-125, 125] over them.
+(def- v256-gen1 ((v int) (st int) (i i64)) -> int !ffi (v256-gen1-f32 v (v256-gen0 v st 0) 0))
+
+;; Eight f32 lanes in [-125, 125].
+(def- v256-gen1-f32 ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 8) st
+    (let ((r (v256-rnd64 st)))
+      (v256-wr v (fx* i 4) (f64* (f64 (- (u64-rem r 2001) 1000)) 0.125))
+      (v256-gen1-f32 v r (fx+ i 1)))))
+
+;; mix accumulator.
+(def- v256-mix ((x i64) (y int) (i i64) (acc int)) -> int
+  (if (fx>= i x) acc (v256-mix x y (fx+ i 1) (u64-xor (u64+ (u64* acc 31) (u64-and i 18446744073709551615)) (u64-and y 18446744073709551615)))))
+
+;; Dot reference: each product rounds to f32 before the f32 sum, since the original check fused nothing.
+(def- v256-ref-dot ((a int) (b int) (n i64) (i i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n)
+    s
+    (v256-ref-dot a b n (fx+ i 1) (v256-rnd (f64+ s (v256-rnd (f64* (v256-rd a (fx* i 4)) (v256-rd b (fx* i 4)))))))))
+
+;; Balanced hsum.
+(def- v256-hsum ((p int) (off i64)) -> f64 !ffi
+  (let* ((v0 (v256-rd p (fx+ off 0))) (v1 (v256-rd p (fx+ off 4))) (v2 (v256-rd p (fx+ off 8))) (v3 (v256-rd p (fx+ off 12)))
+         (v4 (v256-rd p (fx+ off 16))) (v5 (v256-rd p (fx+ off 20))) (v6 (v256-rd p (fx+ off 24))) (v7 (v256-rd p (fx+ off 28))))
+    (v256-rnd (f64+ (v256-rnd (f64+ (v256-rnd (f64+ v0 v4)) (v256-rnd (f64+ v1 v5))))
+                     (v256-rnd (f64+ (v256-rnd (f64+ v2 v6)) (v256-rnd (f64+ v3 v7))))))))
+
+;; Half references on raw bits, following the original driver's formulas. A codec that collapses every NaN to a
+;; canonical quiet one would hide the sign and payload these conversions have to keep, so nothing here goes
+;; through a float value except an already finite magnitude.
+(def- v256-ref-from16 ((h i64)) -> i64
+  (let ((s (fxshl (fxand h 32768) 16)) (m (fxand h 1023)) (x (fxand (fxshr h 10) 31)))
+    (cond ((fx= x 31) (fxor s (fxor 2139095040 (if (fx= m 0) 0 (fxor 4194304 (fxshl m 13))))))
+          ((fx> x 0) (fxor s (fxor (fxshl (fx+ x 112) 23) (fxshl m 13))))
+          ((fx= m 0) s)
+          (t (v256-from16-sub s m -14)))))
+
+;; Normalize a binary16 subnormal: shift its mantissa up to the implicit bit, dropping the exponent with it.
+(def- v256-from16-sub ((s i64) (m i64) (e i64)) -> i64
+  (if (fx= (fxand m 1024) 1024)
+    (fxor s (fxor (fxshl (fx+ e 127) 23) (fxshl (fxand m 1023) 13)))
+    (v256-from16-sub s (fxshl m 1) (fx- e 1))))
+
+;; Scale a finite magnitude by 2^k exactly, one factor of two at a time.
+(def- v256-scale-pow2 ((v f64) (k i64)) -> f64
+  (cond ((fx= k 0) v)
+        ((fx> k 0) (v256-scale-pow2 (f64* v 2.0) (fx- k 1)))
+        (t (v256-scale-pow2 (f64/ v 2.0) (fx+ k 1)))))
+
+;; Round a nonnegative exact value to an integer, ties to even, as the original reference's rint did.
+(def- v256-rint ((y f64)) -> i64
+  (let* ((f (f64-floor y)) (d (f64- y f)) (n (f64->int f)))
+    (if (or (f64> d 0.5) (and (f64= d 0.5) (fx= (fxand n 1) 1))) (fx+ n 1) n)))
+
+;; binary32 to binary16: NaNs keep their sign and their top payload bits, magnitudes from 65520 up become
+;; infinity, and the rest round to nearest even at the exponent frexp would report, clipped for subnormals.
+(def- v256-ref-to16 ((u i64)) -> i64
+  (let ((s (fxand (fxshr u 16) 32768)) (a (fxand u 2147483647)))
+    (if (fx> a 2139095040)
+      (fxor s (fxor 32256 (fxand (fxshr a 13) 1023)))
+      (let ((v (f32-bits->f64 a)))
+        (if (not (f64< v 65520.0))
+          (fxor s 31744)
+          (let* ((x0 (fx- (fxshr a 23) 126))
+                 (x (if (or (f64= v 0.0) (fx< x0 -13)) -13 x0))
+                 (q (v256-rint (v256-scale-pow2 v (fx- 11 x)))))
+            (fxor s (fx+ q (fxshl (fx+ x 13) 10)))))))))
+
+;; binary32 to bf16: NaNs keep every high bit and turn quiet, the rest round to nearest even on the low half.
+(def- v256-ref-tobf ((u i64)) -> i64
+  (let ((a (fxand u 2147483647)) (r (fxand u 65535)) (h (fxshr u 16)))
+    (if (fx> a 2139095040)
+      (fxor h 64)
+      (fx+ h (if (or (fx> r 32768) (and (fx= r 32768) (fx= (fxand h 1) 1))) 1 0)))))
+
+;; ---- Bounds ----
+
+;; The nine bad indexes, exactly: -1, both i64 ends, 2^60, 2^61, 2^62, the low end plus eight, -(2^61), -(2^62).
+(def- v256-bi ((k i64)) -> int
+  (cond ((fx= k 0) -1)
+        ((fx= k 1) -9223372036854775808)
+        ((fx= k 2) 9223372036854775807)
+        ((fx= k 3) 1152921504606846976)
+        ((fx= k 4) 2305843009213693952)
+        ((fx= k 5) 4611686018427387904)
+        ((fx= k 6) -9223372036854775800)
+        ((fx= k 7) -2305843009213693952)
+        (t -4611686018427387904)))
+
+;; In-bounds checked addresses in the original order: slice load, store and byte load, then the three pointers.
+;; Each leaf must answer 1. The normal run checks this under the guards, and every trap child repeats it first,
+;; so a trap case can never pass because the leaves refuse even a good address.
+(def- v256-in-bounds ((f int) (g int) (o int)) -> bool !ffi
+  (and (fx= (guard-x-lds f 16 o 8) 1)
+       (fx= (guard-x-sts g 8 o 4) 1)
+       (fx= (guard-x-ldb f 40 o 8) 1)
+       (fx= (guard-x-ldp f o 3) 1)
+       (fx= (guard-x-stp g o 3) 1)
+       (fx= (guard-x-ldh f o 5) 1)))
+
+;; Zero the bounds buffers and draw the shared 32-byte operand from state st, as the original bounds check did
+;; after the live-vector inputs.
+(def- v256-bounds-setup ((f int) (g int) (o int) (st int)) -> bool !ffi
+  (progn (ffi-memset f 0 256) (ffi-memset g 0 512) (v256-gen1 o st 0) t))
+
+;; One trap case in its own process. The child initializes the feature flag and insists the CPU really has the
+;; features, redraws the live inputs only to advance the generator to the bounds operand, and proves the
+;; in-bounds calls before it takes the bad address. Anything wrong before the trap exits 2 rather than trapping.
+(def- v256-run-bound ((cs i64)) -> i64 !ffi
+  (let* ((f (c-malloc 256))
+         (g (c-malloc 512))
+         (o (c-malloc 32))
+         (in (c-malloc 64)))
+    (if (or (= f 0) (= g 0) (= o 0) (= in 0)) (error "malloc failed")
+      (let* ((_init (guard-k-init 0))
+             (has (guard-k-has))
+             (st1 (v256-gen0 in 88172645463325252 0))
+             (st2 (v256-gen1 (ffi-ptr-add in 32) st1 0)))
+        (v256-bounds-setup f g o st2)
+        (if (or (not (fx= has 1)) (not (v256-in-bounds f g o)))
+          2
+          (let ((r (v256-bound-dispatch cs f g o)))
+            (progn (c-free f) (c-free g) (c-free o) (c-free in) r)))))))
+
+(def- v256-bound-dispatch ((cs i64) (f int) (g int) (o int)) -> i64 !ffi
+  (cond
+    ((fx= cs 0) (guard-x-lds f 16 o 9) 0)
+    ((fx= cs 1) (guard-x-sts g 8 o 5) 0)
+    ((fx= cs 2) (guard-x-ldb f 40 o 9) 0)
+    ((fx= cs 3) (guard-x-lds f 7 o 0) 0)
+    ((fx< cs 13) (guard-x-ldb f 40 o (v256-bi (fx- cs 4))) 0)
+    ((fx< cs 22) (guard-x-lds f 16 o (v256-bi (fx- cs 13))) 0)
+    ((fx< cs 31) (guard-x-sts g 8 o (v256-bi (fx- cs 22))) 0)
+    ((fx< cs 38) (v256-bound-ptr 0 cs f g o) 0)
+    ((fx< cs 45) (v256-bound-ptr 1 cs f g o) 0)
+    ((fx< cs 52) (v256-bound-ptr 2 cs f g o) 0)
+    ((fx= cs 52) (guard-x-ldp f o 2305843009213693945) 0)
+    ((fx= cs 53) (guard-x-stp g o 1152921504606846973) 0)
+    ((fx= cs 54) (guard-x-ldh f o 4611686018427387889) 0)
+    (t 2)))
+
+(def- v256-bound-ptr ((which i64) (cs i64) (f int) (g int) (o int)) -> i64 !ffi
+  (let* ((base (cond ((fx= which 0) 31) ((fx= which 1) 38) (t 45)))
+         (j (fx- cs base))
+         (k (if (fx< j 3) j (fx+ j 2))))
+    (cond
+      ((fx= which 0) (guard-x-ldp f o (v256-bi k)))
+      ((fx= which 1) (guard-x-stp g o (v256-bi k)))
+      (t (guard-x-ldh f o (v256-bi k))))))
+
+;; ---- Normal checks ----
+
+(def- v256-fill-ab ((a int) (b int) (i i64)) -> bool !ffi
+  (if (fx>= i 2048)
+    t
+    (progn (v256-wr a (fx* i 4) (f64* (f64 (fx- (mod (fx* i 7919) 201) 100)) 0.25))
+           (v256-wr b (fx* i 4) (f64* (f64 (fx- (mod (fx* i 7907) 101) 50)) 0.5))
+           (v256-fill-ab a b (fx+ i 1)))))
+
+(def- v256-check-dot ((a int) (b int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= n 300)
+    (v256-check-scale-dot a b bad)
+    (let* ((g (guard-k-dot a b n))
+           (r (v256-ref-dot a b n 0 0.0)))
+      (v256-check-dot a b (fx+ n 1) (if (fx= (bc/f32-to-bits g) (bc/f32-to-bits r)) bad (fx+ bad 1))))))
+
+(def- v256-check-scale-dot ((a int) (b int) (bad i64)) -> i64 (!io !ffi)
+  (let* ((x (c-malloc 148))
+         (y (c-malloc 148)))
+    (if (or (= x 0) (= y 0)) (error "malloc failed")
+      (progn (v256-fill-scale x y 0)
+             (guard-k-scale x 37 1.7)
+             (let ((b1 (v256-eq32 x y 37 0 bad)))
+               (progn (c-free x) (c-free y) b1))))))
+
+(def- v256-fill-scale ((x int) (y int) (i i64)) -> bool !ffi
+  (if (fx>= i 37)
+    t
+    (progn (v256-wr x (fx* i 4) (f64* (f64 i) (f32-bits->f64 1052602532))) (v256-wr y (fx* i 4) (f64* (f64 i) (f32-bits->f64 1052602532))) (v256-fill-scale x y (fx+ i 1)))))
+
+(def- v256-eq32 ((x int) (y int) (k i64) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i k)
+    bad
+    (v256-eq32 x y k (fx+ i 1) (if (fx= (v256-bits x (fx* i 4)) (bc/f32-to-bits (v256-rnd (f64* (v256-rd y (fx* i 4)) (f32-bits->f64 1071225242))))) bad (fx+ bad 1)))))
+
+;; Half checks: from-f16/from-bf16 for n = 65536,65529,... plus scalar singles.
+(def- v256-check-halves ((h int) (o int) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-fill-h h 0)
+         (let ((b1 (v256-check-from h o bad 0)))
+           (v256-check-singles h o b1 0))))
+
+(def- v256-fill-h ((h int) (i i64)) -> bool !ffi
+  (if (fx>= i 65536)
+    t
+    (progn (ffi-write-u16 h (fx* i 2) i) (v256-fill-h h (fx+ i 1)))))
+
+(def- v256-check-from ((h int) (o int) (bad i64) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 7)
+    bad
+    (let* ((v (fx- 65536 (fx* k 7)))
+           (_r1 (guard-k-from-f16 h 131072 o 65536 v))
+           (b1 (v256-check-from16 o v 0 bad))
+           (_r2 (guard-k-from-bf h 131072 o 65536 v))
+           (b2 (v256-check-frombf o v 0 b1)))
+      (v256-check-from h o b2 (fx+ k 1)))))
+
+(def- v256-check-from16 ((o int) (n i64) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i n)
+    bad
+    (v256-check-from16 o n (fx+ i 1) (if (fx= (v256-bits o (fx* i 4)) (v256-ref-from16 i)) bad (fx+ bad 1)))))
+
+(def- v256-check-frombf ((o int) (n i64) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i n)
+    bad
+    (v256-check-frombf o n (fx+ i 1) (if (fx= (v256-bits o (fx* i 4)) (fxshl i 16)) bad (fx+ bad 1)))))
+
+(def- v256-check-singles ((h int) (o int) (bad i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 65536)
+    (v256-check-sweeps bad)
+    (progn (guard-k-from-f16 (ffi-ptr-add h (fx* i 2)) 2 (ffi-ptr-add o (fx* i 4)) 1 1)
+           (v256-check-singles h o (if (fx= (v256-bits o (fx* i 4)) (v256-ref-from16 i)) bad (fx+ bad 1)) (fx+ i 1)))))
+
+;; Sweeps: exhaustive half candidates + strided u32 sweep.
+(def- v256-check-sweeps ((bad i64)) -> i64 (!io !ffi)
+  (let* ((u (c-malloc 16384))
+         (z (c-malloc 8192)))
+    (if (or (= u 0) (= z 0))
+      (error "malloc failed")
+      (progn
+        (let* ((b (v256-sweep-exhaust u z bad 0 0))
+               (b2 (v256-sweep-stride u z b 0 0)))
+          (progn (c-free u) (c-free z) b2))))))
+
+;; Sweep u[0..n) through the leaf converters and check each lane (called when the batch is full).
+(def- v256-sweep-batch ((u int) (z int) (bad i64) (n i64) (i i64)) -> i64 (!io !ffi)
+  (progn (guard-k-to-bf u n z (fx* n 2) n)
+         (let ((b1 (v256-sweep-check u z n "bf16" 0 0 bad)))
+           (progn (guard-k-to-f16 u n z (fx* n 2) n)
+                  (let ((b2 (v256-sweep-check u z n "f16" 1 0 b1)))
+                    (v256-sweep-singles u z n 0 b2))))))
+
+(def- v256-sweep-check ((u int) (z int) (n i64) (w str) (which i64) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i n)
+    bad
+    (let* ((x (ffi-read-u32 u (fx* i 4)))
+           (got (ffi-read-u16 z (fx* i 2)))
+           (want (if (fx= which 1) (v256-ref-to16 x) (v256-ref-tobf x))))
+      (v256-sweep-check u z n w which (fx+ i 1) (if (fx= got want) bad (fx+ bad 1))))))
+
+(def- v256-sweep-singles ((u int) (z int) (n i64) (i i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    bad
+    (let* ((y (ffi-ptr-add z 0))
+           (x (ffi-read-u32 u (fx* i 4)))
+           (d1 (guard-k-to-f16 (ffi-ptr-add u (fx* i 4)) 1 y 2 1))
+           (b1 (if (fx= (ffi-read-u16 y 0) (v256-ref-to16 x)) bad (fx+ bad 1)))
+           (d2 (guard-k-to-bf (ffi-ptr-add u (fx* i 4)) 1 y 2 1))
+           (b2 (if (fx= (ffi-read-u16 y 0) (v256-ref-tobf x)) b1 (fx+ b1 1))))
+      (v256-sweep-singles u z n (fx+ i 1) b2))))
+
+;; Exhaustive candidates: for x in 0..65535 push 8 candidates, sweeping full batches of 4096.
+(def- v256-sweep-exhaust ((u int) (z int) (bad i64) (x i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= x 65536)
+    (if (fx= n 0) (v256-sweep-stride u z bad 0 0) (v256-sweep-stride u z (v256-sweep-batch u z bad n 0) 0 0))
+    (let* ((c (v256-ref-from16 x))
+           (k (fxshl x 16))
+           (n1 (v256-push-u u n c))
+           (n2 (v256-push-u u n1 (fx+ c 1)))
+           (n3 (v256-push-u u n2 (fx- c 1)))
+           (n4 (v256-push-u u n3 (fx+ c 4096)))
+           (n5 (v256-push-u u n4 (fx+ c 4095)))
+           (n6 (v256-push-u u n5 (fx+ c 4097)))
+           (n7 (v256-push-u u n6 (fx+ k 32768)))
+           (n8 (v256-push-u u n7 (fx+ k 32767)))
+           (b (if (fx= n8 4096) (v256-sweep-batch u z bad 4096 0) bad))
+           (n9 (if (fx= n8 4096) 0 n8)))
+      (v256-sweep-exhaust u z b (fx+ x 1) n9))))
+
+;; Store one candidate's raw bits, wrapped to 32 bits as the original unsigned arithmetic wrapped them, so a
+;; signaling or negative NaN reaches the leaves unchanged.
+(def- v256-push-u ((u int) (n i64) (v i64)) -> i64 !ffi
+  (progn (v256-wr-bits u (fx* n 4) (fxand v 4294967295)) (fx+ n 1)))
+
+;; Strided sweep over all u32 with step 6151.
+(def- v256-sweep-stride ((u int) (z int) (bad i64) (x i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx> x 4294967295)
+    (if (fx= n 0) bad (v256-sweep-batch u z bad n 0))
+    (let* ((n1 (v256-push-u u n x))
+           (b (if (fx= n1 4096) (v256-sweep-batch u z bad 4096 0) bad))
+           (n2 (if (fx= n1 4096) 0 n1)))
+      (v256-sweep-stride u z b (fx+ x 6151) n2))))
+
+;; Live vectors and the in-bounds addresses, in the original order. The two input vectors come from one
+;; generator run and stay fixed across every n, and the bounds operand is the next draw after them.
+(def- v256-check-live ((bad i64) (has i64)) -> i64 (!io !ffi)
+  (if (= has 0) bad
+    (let* ((in (c-malloc 64)) (w (c-malloc 64)) (f (c-malloc 256)) (g (c-malloc 512)) (o (c-malloc 32)))
+      (if (or (= in 0) (= w 0) (= f 0) (= g 0) (= o 0)) (error "malloc failed")
+        (let* ((st1 (v256-gen0 in 88172645463325252 0))
+               (st2 (v256-gen1 (ffi-ptr-add in 32) st1 0))
+               (b1 (v256-check-live-loop in w bad 0)))
+          (v256-bounds-setup f g o st2)
+          (let ((b2 (if (v256-in-bounds f g o) b1 (fx+ b1 1))))
+            (c-free in) (c-free w) (c-free f) (c-free g) (c-free o) b2))))))
+
+;; Every n: the mix result, the untouched second vector, and all eight lanes of the first vector, each lane the
+;; input lane plus the first mix value wrapped to 32 bits.
+(def- v256-check-live-loop ((in int) (w int) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= n 40)
+    bad
+    (let* ((r (v256-mix n 5 0 0))
+           (q (guard-k-live in w n))
+           (want (v256-mix (fx+ n 3) r 0 0))
+           (ok (and (u64= (u64+ q 0) want)
+                    (= (v256-memcmp32 (ffi-ptr-add w 32) (ffi-ptr-add in 32)) 0)
+                    (v256-live-lanes in w (u64-and r 4294967295) 0))))
+      (v256-check-live-loop in w (if ok bad (fx+ bad 1)) (fx+ n 1)))))
+
+;; True when each of the eight u32 lanes of w is the input lane plus r, wrapped to 32 bits.
+(def- v256-live-lanes ((in int) (w int) (r int) (i i64)) -> bool !ffi
+  (or (fx>= i 8)
+      (and (u64= (ffi-read-u32 w (fx* i 4)) (u64-and (u64+ (ffi-read-u32 in (fx* i 4)) r) 4294967295))
+           (v256-live-lanes in w r (fx+ i 1)))))
+
+(def- v256-memcmp32 ((x int) (y int)) -> i64 !ffi
+  (v256-memcmp32-loop x y 0))
+
+(def- v256-memcmp32-loop ((x int) (y int) (i i64)) -> i64 !ffi
+  (if (fx>= i 32)
+    0
+    (let* ((a (ffi-read-u8 x i)) (b (ffi-read-u8 y i)))
+      (if (fx= a b) (v256-memcmp32-loop x y (fx+ i 1)) (fx- a b)))))
+
+;; Many/rot/calls models.
+(def- v256-check-many ((a int) (b int) (has i64) (bad i64)) -> i64 (!io !ffi)
+  (if (= has 0) bad (v256-check-many-loop a b bad 0)))
+
+;; Each n runs many, calls, rot and calls again, the original driver's order, so the calls leaf is checked
+;; twice per size with the rotated accumulators in between.
+(def- v256-check-many-loop ((a int) (b int) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= n 96)
+    bad
+    (let* ((g1 (guard-k-many a b n))
+           (b1 (if (fx= (bc/f32-to-bits g1) (bc/f32-to-bits (v256-model-many a b n nil))) bad (fx+ bad 1)))
+           (b2 (v256-check-calls-one a b1 n))
+           (g2 (guard-k-rot a b n))
+           (b3 (if (fx= (bc/f32-to-bits g2) (bc/f32-to-bits (v256-model-rot a b n 0))) b2 (fx+ b2 1)))
+           (b4 (v256-check-calls-one a b3 n)))
+      (v256-check-many-loop a b b4 (fx+ n 8)))))
+
+;; One calls check at size n.
+(def- v256-check-calls-one ((a int) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx= (bc/f32-to-bits (guard-k-calls a n 1.5)) (bc/f32-to-bits (v256-model-calls a n))) bad (fx+ bad 1)))
+
+;; Slot accessors for acc[20][8] buffers (640 bytes).
+(def- v256-acc-rd ((acc int) (k i64) (i i64)) -> f64 !ffi (v256-rd acc (fx* (fx+ (fx* k 8) i) 4)))
+(def- v256-acc-wr ((acc int) (k i64) (i i64) (x f64)) -> bool !ffi (v256-wr acc (fx* (fx+ (fx* k 8) i) 4) x))
+
+;; Accumulate one k over j steps: acc[k][i] += fmaf(a[j+8k+i], b[j+i], acc[k][i]).
+(def- v256-acc-step ((a int) (b int) (acc int) (n i64) (k i64) (j i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-acc-wr acc k i (bc/f32-fma (v256-rd a (fx* (fx+ (fx+ j (fx* 8 k)) i) 4)) (v256-rd b (fx* (fx+ j i) 4)) (v256-acc-rd acc k i)))
+           (v256-acc-step a b acc n k j (fx+ i 1)))))
+
+(def- v256-acc-j ((a int) (b int) (acc int) (n i64) (k i64) (j i64)) -> bool !ffi
+  (if (fx>= k 20)
+    t
+    (progn (v256-acc-step a b acc n k j 0) (v256-acc-j a b acc n (fx+ k 1) j))))
+
+;; Build acc for n and reduce.
+(def- v256-model-many ((a int) (b int) (n i64) (rot bool)) -> f64 (!io !ffi)
+  (let* ((acc (c-malloc 672)))
+    (if (= acc 0) (error "malloc failed")
+      (progn (v256-acc-zero acc 0)
+             (v256-acc-loop a b acc n 0 rot)
+             (let ((r (v256-acc-reduce acc 0 0.0)))
+               (progn (c-free acc) r))))))
+
+(def- v256-model-rot ((a int) (b int) (n i64) (j i64)) -> f64 (!io !ffi) (v256-model-many a b n t))
+
+(def- v256-acc-zero ((acc int) (i i64)) -> bool !ffi
+  (if (fx>= i 160) t (progn (v256-wr acc (fx* i 4) 0.0) (v256-acc-zero acc (fx+ i 1)))))
+
+(def- v256-acc-loop ((a int) (b int) (acc int) (n i64) (j i64) (rot bool)) -> bool !ffi
+  (if (fx>= j n)
+    t
+    (progn (v256-acc-j a b acc n 0 j)
+           (if rot (v256-acc-rot acc) nil)
+           (v256-acc-loop a b acc n (fx+ j 8) rot))))
+
+(def- v256-acc-rot ((acc int)) -> bool !ffi
+  (let* ((tmp (ffi-ptr-add acc 640)))
+    (progn (ffi-memmove tmp acc 32)
+           (ffi-memmove acc (ffi-ptr-add acc 32) (fx* 19 32))
+           (ffi-memmove (ffi-ptr-add acc (fx* 19 32)) tmp 32)
+           t)))
+
+(def- v256-acc-reduce ((acc int) (k i64) (x f64)) -> f64 !ffi
+  (if (fx>= k 20)
+    x
+    (v256-acc-reduce acc (fx+ k 1) (v256-rnd (f64+ (f64* x 0.5) (v256-hsum acc (fx* k 32)))))))
+
+;; Calls model: s[8]=0,q=0; for j+=8: q+=1.5; s[i]=fmaf(a[j+i],1.5,s[i]).
+(def- v256-sbuf-zero ((acc int) (i i64)) -> bool !ffi
+  (if (fx>= i 8) t (progn (v256-wr acc (fx* i 4) 0.0) (v256-sbuf-zero acc (fx+ i 1)))))
+
+(def- v256-model-calls ((a int) (n i64)) -> f64 (!io !ffi)
+  (let* ((sbuf (c-malloc 32)))
+    (if (= sbuf 0) (error "malloc failed")
+      (progn (v256-sbuf-zero sbuf 0)
+             (let* ((q (v256-calls-q a sbuf n 0 0.0))
+                    (r (f64+ q (v256-hsum sbuf 0))))
+               (progn (c-free sbuf) r))))))
+
+(def- v256-calls-q ((a int) (sbuf int) (n i64) (j i64) (q f64)) -> f64 !ffi
+  (if (fx>= j n)
+    q
+    (progn (v256-calls-step a sbuf j 0)
+           (v256-calls-q a sbuf n (fx+ j 8) (f64+ q 1.5)))))
+
+(def- v256-calls-step ((a int) (sbuf int) (j i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr sbuf (fx* i 4) (bc/f32-fma (v256-rd a (fx* (fx+ j i) 4)) 1.5 (v256-rd sbuf (fx* i 4))))
+           (v256-calls-step a sbuf j (fx+ i 1)))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((cs (v256-bound-case)))
+    (if (fx>= cs 0)
+      (v256-run-bound cs)
+      (v256-run-normal))))
+
+(def- v256-run-normal () -> i64 (!io !ffi)
+  (let* ((a (c-malloc 8192))
+         (b (c-malloc 8192))
+         (h (c-malloc 262144))
+         (o (c-malloc 262144)))
+    (if (or (= a 0) (= b 0) (= h 0) (= o 0))
+      (error "malloc failed")
+      (progn
+        (v256-fill-ab a b 0)
+        (let* ((off (if (v256-off-p) 1 0))
+               (before (guard-k-has))
+               (probe (guard-k-init off))
+               (has (guard-k-has))
+               (bad0 (if (and (fx= before 0) (fx= has (if (fx= off 1) 0 probe))) 0 1))
+               (bad1 (v256-check-dot a b 0 bad0))
+               (bad2 (v256-check-halves h o bad1))
+               (bad3 (v256-check-many a b has bad2))
+               (bad4 (v256-check-live bad3 has)))
+          (progn (print (cat "path=" (if (fx= has 1) "avx2" "scalar") " bad=" (str bad4)))
+                 (c-free a) (c-free b) (c-free h) (c-free o)
+                 (if (fx= bad4 0) 0 1)))))))

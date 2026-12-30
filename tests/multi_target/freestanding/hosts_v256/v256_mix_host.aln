@@ -1,0 +1,60 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_mix_host.aln
+;;; Pure-Alien host for the dual-width mix module of alien_s_v256_simd_test.
+;;; Fills a[i]=i%13, b[i]=i%7, passes ALIEN_NO_AVX2 to m_init, checks m_dot against the scalar sum and m_two
+;;; against the supported widths, and prints "path=... bad=... width=...".
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c guard-m-init "guard_m_init" ((off i64)) -> i64)
+(extern-c guard-m-dot "guard_m_dot" ((a c-ptr) (b c-ptr) (n i64) (w c-ptr)) -> f32)
+(extern-c guard-m-two "guard_m_two" ((a c-ptr) (b c-ptr) (n i64)) -> f32)
+
+;; True when ALIEN_NO_AVX2 is set (getenv non-NULL), allocating and NUL-terminating the name first.
+(def- v256-off-p ((name int)) -> bool !ffi
+  (let* ((buf (c-malloc 20))
+         (_w (ffi-write-bytes buf 20 "ALIEN_NO_AVX2"))
+         (_z (ffi-write-u8 buf 13 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 1024))))
+    (c-free buf)
+    (not (null r))))
+
+;; Fill a[i]=i%13, b[i]=i%7 as f32 (f64 with f32 rounding) for i in 0..255.
+(def- v256-fill ((a int) (b int) (i i64)) -> bool !ffi
+  (if (fx>= i 256)
+    t
+    (progn (ffi-write-f32 a (fx* i 4) (f64 (mod i 13)))
+           (ffi-write-f32 b (fx* i 4) (f64 (mod i 7)))
+           (v256-fill a b (fx+ i 1)))))
+
+;; Scalar dot sum over [0, n) in f64 (exact for these small integer inputs).
+(def- v256-ref-dot ((a int) (b int) (n i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (v256-ref-dot a b n (fx+ i 1) (f64+ acc (f64* (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4)))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((a (c-malloc 1024))
+         (b (c-malloc 1024))
+         (w (c-malloc 8)))
+    (if (or (= a 0) (= b 0) (= w 0))
+      (error "malloc failed")
+      (progn
+        (v256-fill a b 0)
+        (ffi-write-i64 w 0 -1)
+        (let* ((off (if (v256-off-p 0) 1 0))
+               (_init (guard-m-init off))
+               (r (v256-ref-dot a b 128 0 0.0))
+               (q (v256-ref-dot a b 16 0 0.0))
+               (g (guard-m-dot a b 128 w))
+               (t (guard-m-two a b 128))
+               (wv (ffi-read-i64 w 0))
+               (has2 (or (f64= t r) (f64= t (f64+ r q))))
+               (bad (or (not (f64= g r))
+                        (and (fx= off 1) (or has2 (fx= wv 2)))
+                        (not (or has2 (f64= t -1.0) (f64= t (f64- q 1.0)))))))
+          (print (cat "path=" (if has2 "avx2" "scalar") " bad=" (str (if bad 1 0)) " width=" (str wv)))
+          (c-free a) (c-free b) (c-free w)
+          (if bad 1 0))))))

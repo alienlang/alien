@@ -1,0 +1,399 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_press_host.aln
+;;; Pure-Alien host for the register-pressure module of alien_s_v256_simd_test.
+;;; Compares each pressure leaf against a scalar model with f32 rounding. Prints "path=... bad=...".
+
+(import ml.bin_codec :as bc)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c guard-p-init "guard_p_init" ((off i64)) -> i64)
+(extern-c guard-c-swap "guard_c_swap" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-keep "guard_c_keep" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-rot "guard_c_rot" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-mix "guard_c_mix" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-cvt "guard_c_cvt" ((p c-ptr) (o c-ptr)) -> i64)
+(extern-c guard-c-live "guard_c_live" ((p c-ptr) (o c-ptr) (x f32)) -> f32)
+(extern-c guard-c-wide "guard_c_wide" ((p c-ptr) (d c-ptr) (n i64) (x f32)) -> f32)
+(extern-c guard-c-grd "guard_c_grd" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-home "guard_c_home" ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+(extern-c guard-c-rec "guard_c_rec" ((n i64)) -> i64)
+(extern-c guard-c-recv "guard_c_recv" ((d c-ptr) (n i64)) -> i64)
+
+;; True when ALIEN_NO_AVX2 is set.
+(def- v256-off-p () -> bool !ffi
+  (let* ((buf (c-malloc 20))
+         (_w (ffi-write-bytes buf 20 "ALIEN_NO_AVX2"))
+         (_z (ffi-write-u8 buf 13 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 1024))))
+    (c-free buf)
+    (not (null r))))
+
+;; f32 helpers.
+(def- v256-rnd ((x f64)) -> f64 (f32-round x))
+(def- v256-rd ((p int) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+(def- v256-wr ((p int) (off i64) (x f64)) -> bool !ffi (progn (ffi-write-f32 p off (v256-rnd x)) t))
+(def- v256-eq1 ((a f64) (b f64)) -> bool (fx= (bc/f32-to-bits a) (bc/f32-to-bits b)))
+
+;; p[i] = ((i*37)%61-30)*0.25.
+(def- v256-fill-p ((p int) (i i64)) -> bool !ffi
+  (if (fx>= i 256)
+    t
+    (progn (v256-wr p (fx* i 4) (f64* (f64 (fx- (mod (fx* i 37) 61) 30)) 0.25))
+           (v256-fill-p p (fx+ i 1)))))
+
+;; Compare k 32-bit words bit for bit, counting mismatches. Raw bits, so a NaN lane cannot hide behind a float
+;; conversion and the untouched lanes inside k count as much as the written ones.
+(def- v256-eq ((d int) (e int) (k i64) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i k)
+    bad
+    (v256-eq d e k (fx+ i 1) (if (fx= (ffi-read-u32 d (fx* i 4)) (ffi-read-u32 e (fx* i 4))) bad (fx+ bad 1)))))
+
+;; Zero k floats (bytes 4*k).
+(def- v256-zero ((p int) (k i64) (i i64)) -> bool !ffi
+  (if (fx>= i k) t (progn (v256-wr p (fx* i 4) 0.0) (v256-zero p k (fx+ i 1)))))
+
+;; Copy k floats.
+(def- v256-copy ((dst int) (src int) (k i64) (i i64)) -> bool !ffi
+  (if (fx>= i k) t (progn (ffi-write-f32 dst (fx* i 4) (v256-rd src (fx* i 4))) (v256-copy dst src k (fx+ i 1)))))
+
+;; One rotation of k vectors (each 32 bytes) in buf via tmp (32 bytes).
+(def- v256-rot1 ((buf int) (k i64) (tmp int)) -> bool !ffi
+  (progn (ffi-memmove tmp buf 32)
+         (ffi-memmove buf (ffi-ptr-add buf 32) (fx* (fx- k 1) 32))
+         (ffi-memmove (ffi-ptr-add buf (fx* (fx- k 1) 32)) tmp 32)
+         t))
+
+;; Rotate k vectors n times.
+(def- v256-rot-n ((buf int) (k i64) (tmp int) (n i64) (j i64)) -> bool !ffi
+  (if (fx>= j n) t (progn (v256-rot1 buf k tmp) (v256-rot-n buf k tmp n (fx+ j 1)))))
+
+;; Mix model on page (a[16][4] = 64 floats at page[0..63]).
+(def- v256-mix-round ((page int) (n i64) (j i64)) -> bool !ffi
+  (if (fx>= j n) t (progn (v256-mix-step page j) (v256-mix-round page n (fx+ j 1)))))
+
+(def- v256-mix-step ((page int) (j i64)) -> bool !ffi
+  (v256-mix-step-inner page j 0))
+
+(def- v256-mix-step-inner ((page int) (j i64) (v i64)) -> bool !ffi
+  (if (fx>= v 16)
+    t
+    (progn (v256-mix-lanes page v (mod (fx+ v 1) 16) 0)
+           (v256-mix-step-inner page j (fx+ v 1)))))
+
+(def- v256-mix-lanes ((page int) (dst i64) (src i64) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr page (fx* (fx+ (fx* dst 4) i) 4)
+                   (f64+ (v256-rd page (fx* (fx+ (fx* dst 4) i) 4)) (v256-rd page (fx* (fx+ (fx* src 4) i) 4))))
+           (v256-mix-lanes page dst src (fx+ i 1)))))
+
+;; Column hsums for mix: e[8..15] from page.
+(def- v256-mix-expect ((p int) (page int) (e int) (h i64) (i i64)) -> bool !ffi
+  (if (fx>= h 2)
+    t
+    (progn (v256-mix-expect-col page e h 0) (v256-mix-expect p page e (fx+ h 1) 0))))
+
+(def- v256-mix-expect-col ((page int) (e int) (h i64) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr e (fx* (fx+ 8 (fx+ (fx* h 4) i)) 4)
+                   (v256-hsum-col page h i))
+           (v256-mix-expect-col page e h (fx+ i 1)))))
+
+(def- v256-hsum-col ((page int) (h i64) (i i64)) -> f64 !ffi
+  (let* ((v0 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 0) 4) i) 4)))
+         (v1 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 1) 4) i) 4)))
+         (v2 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 2) 4) i) 4)))
+         (v3 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 3) 4) i) 4)))
+         (v4 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 4) 4) i) 4)))
+         (v5 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 5) 4) i) 4)))
+         (v6 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 6) 4) i) 4)))
+         (v7 (v256-rd page (fx* (fx+ (fx* (fx+ (fx* h 8) 7) 4) i) 4))))
+    (v256-rnd (f64+ (v256-rnd (f64+ (v256-rnd (f64+ v0 v1)) (v256-rnd (f64+ v2 v3))))
+                     (v256-rnd (f64+ (v256-rnd (f64+ v4 v5)) (v256-rnd (f64+ v6 v7))))))))
+
+;; Wide model: w[18][8] (144 floats) + s0/s1/e64. Matches C: s0=p0, s1=p1, e64=1.5; each step rotates w and adds 1.5 to w[0..16].
+(def- v256-wide-model ((p int) (e int) (tmp int) (n i64) (j i64) (s0 f64) (s1 f64)) -> bool !ffi
+  (if (fx>= j n)
+    t
+    (progn (v256-wide-step p e tmp j s1)
+           (v256-wide-model p e tmp n (fx+ j 1) (f64+ s1 1.5) s0))))
+
+(def- v256-wide-step ((p int) (e int) (tmp int) (j i64) (s1 f64)) -> bool !ffi
+  (progn (ffi-memmove tmp e 32)
+         (v256-wide-add p e tmp 0)
+         (ffi-memmove (ffi-ptr-add e (fx* 17 32)) tmp 32)
+         t))
+
+(def- v256-wide-add ((p int) (e int) (tmp int) (v i64)) -> bool !ffi
+  (if (fx>= v 17)
+    t
+    (progn (v256-wide-add-vec p e v 0) (v256-wide-add p e tmp (fx+ v 1)))))
+
+(def- v256-wide-add-vec ((p int) (e int) (v i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr e (fx* (fx+ (fx* v 8) i) 4)
+                   (f64+ (v256-rd e (fx* (fx+ (fx* (fx+ v 1) 8) i) 4)) 1.5))
+           (v256-wide-add-vec p e v (fx+ i 1)))))
+
+(def- v256-wide-rot ((e int) (tmp int) (v i64)) -> bool !ffi
+  (if (fx>= v 17)
+    (progn (ffi-memmove (ffi-ptr-add e (fx* 17 32)) tmp 32) t)
+    (progn (ffi-memmove (ffi-ptr-add e (fx* v 32)) (ffi-ptr-add e (fx* (fx+ v 1) 32)) 32)
+           (v256-wide-rot e tmp (fx+ v 1)))))
+
+(def- v256-wide-final ((p int) (n i64) (j i64) (s0 f64) (s1 f64)) -> (pair f64 f64) !ffi
+  (if (fx>= j n)
+    (cons s0 s1)
+    (v256-wide-final p n (fx+ j 1) (f64+ s1 1.5) s0)))
+
+;; AVX block.
+(def- v256-avx ((p int) (d int) (e int) (tmp int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (let* ((b1 (v256-avx-swap p d e tmp n bad))
+         (b2 (v256-avx-rot p d e tmp n b1))
+         (b3 (v256-avx-mix p d e tmp n b2))
+         (b4 (v256-avx-wide p d e tmp n b3))
+         (b5 (v256-avx-recv p d e n b4)))
+    b5))
+
+(def- v256-avx-swap ((p int) (d int) (e int) (tmp int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (v256-copy e p 16 0)
+         (if (fx= (fxand n 1) 1) (v256-rot1 e 2 tmp) nil)
+         (guard-c-swap p d n)
+         (let ((b (v256-eq d e 16 0 bad)))
+           (v256-zero d 256 0) (v256-zero e 256 0)
+           (v256-copy e p 16 0)
+           (if (fx= (fxand n 1) 1) (v256-rot1 e 2 tmp) nil)
+           (let* ((r (guard-c-keep p d n))
+                  (b2 (if (fx= r 0) b (fx+ b 1))))
+             (v256-eq d e 16 0 b2)))))
+
+(def- v256-avx-rot ((p int) (d int) (e int) (tmp int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (v256-copy e p 32 0)
+         (v256-rot-n e 3 tmp n 0)
+         (guard-c-rot p d n)
+         (v256-eq d e 32 0 bad)))
+
+(def- v256-avx-mix ((p int) (d int) (e int) (tmp int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (ffi-memcpy e p 256)
+         (v256-mix-round e n 0)
+         (v256-mix-expect-col e e 0 0)
+         (v256-mix-expect-col e e 1 0)
+         (v256-mix-expect2 p e 0)
+         (guard-c-mix p d n)
+         (v256-eq d e 16 0 bad)))
+
+(def- v256-mix-expect2 ((p int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr e (fx* i 4)
+                   (f64+ (v256-rd p (fx* (fx+ 64 i) 4)) (v256-rd p (fx* (fx+ 72 i) 4))))
+           (v256-mix-expect2 p e (fx+ i 1)))))
+
+;; 18 vectors beside two scalars. The return value lands at lane 200 of both buffers and the comparison covers
+;; all 201 lanes, so the zero lanes between the vectors and the return have to stay untouched too.
+(def- v256-avx-wide ((p int) (d int) (e int) (tmp int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (progn
+    (v256-zero d 256 0)
+    (v256-zero e 256 0)
+    (ffi-memcpy e p 576)
+    (v256-wide-model p e tmp n 0 (v256-rd p 0) (v256-rd p 4))
+    (let* ((se (v256-wide-final p n 0 (v256-rd p 0) (v256-rd p 4)))
+           (s0f (car se))
+           (s1f (cdr se))
+           (g (guard-c-wide p d n 1.5))
+           (want (v256-rnd (f64+ (v256-rnd (f64* s0f s1f)) (f64+ 1.5 (f64 n))))))
+      (v256-wr d (fx* 200 4) g)
+      (v256-wr e (fx* 200 4) want)
+      (v256-eq d e 201 0 bad))))
+
+(def- v256-avx-recv ((p int) (d int) (e int) (n i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= n 8)
+    bad
+    (progn (v256-zero d 256 0) (v256-zero e 256 0)
+           (let ((b1 (if (fx= (guard-c-recv d n) 0) bad (fx+ bad 1))))
+             (v256-recv-expect e n 0)
+             (v256-eq d e 64 0 b1)))))
+
+(def- v256-recv-expect ((e int) (n i64) (j i64)) -> bool !ffi
+  (if (fx>= j n)
+    t
+    (progn (v256-recv-vec e j 0) (v256-recv-expect e n (fx+ j 1)))))
+
+(def- v256-recv-vec ((e int) (j i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr e (fx* (fx+ (fx* j 8) i) 4) (f64 (fx+ j 1))) (v256-recv-vec e j (fx+ i 1)))))
+
+;; Once (cvt + live).
+(def- v256-once ((p int) (d int) (e int) (in int) (o int) (r int) (bad i64)) -> i64 (!io !ffi)
+  (let* ((b1 (v256-once-cvt p d e in o r bad))
+         (b2 (v256-once-live p d e in o r b1)))
+    b2))
+
+(def- v256-once-cvt ((p int) (d int) (e int) (in int) (o int) (r int) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (ffi-memcpy in p 512)
+         (let ((b1 (if (fx= (guard-c-cvt in o) 1) bad (fx+ bad 1))))
+           (ffi-memcpy d o 256)
+           (v256-cvt-expect p e 0)
+           (v256-eq d e 64 0 b1))))
+
+(def- v256-cvt-expect ((p int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 128)
+    t
+    (progn (ffi-write-u16 e (fx* i 2) (bc/f16-to-bits (v256-rd p (fx* i 4))))
+           (v256-cvt-expect p e (fx+ i 1)))))
+
+(def- v256-once-live ((p int) (d int) (e int) (in int) (o int) (r int) (bad i64)) -> i64 (!io !ffi)
+  (progn (v256-fill-in in 0)
+         (ffi-memcpy (ffi-ptr-add r 1) (ffi-ptr-add in 1) 64)
+         (v256-bump r 0)
+         (ffi-memcpy (ffi-ptr-add r 96) in 16)
+         (ffi-memset o 0 512)
+         (let* ((g (guard-c-live in o 2.5))
+                (ok (and (v256-eq1 g 3.5) (fx= (v256-memcmp (ffi-ptr-add o 1) (ffi-ptr-add r 1) 64) 0) (fx= (v256-memcmp (ffi-ptr-add o 96) (ffi-ptr-add r 96) 16) 0))))
+           (if ok bad (fx+ bad 1)))))
+
+(def- v256-fill-in ((in int) (i i64)) -> bool !ffi
+  (if (fx>= i 512) t (progn (ffi-write-u8 in i (mod (fx+ (fx* i 7) 3) 256)) (v256-fill-in in (fx+ i 1)))))
+
+;; Add three to each unaligned u32 lane of the expected live buffer, on raw bits.
+(def- v256-bump ((r int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((off (fx+ 1 (fx* i 4)))
+           (n (fxand (fx+ (ffi-read-u32 r off) 3) 4294967295)))
+      (ffi-write-u16 r off (fxand n 65535))
+      (ffi-write-u16 r (fx+ off 2) (fxand (fxshr n 16) 65535))
+      (v256-bump r (fx+ i 1)))))
+
+(def- v256-memcmp ((a int) (b int) (n i64)) -> i64 !ffi
+  (v256-memcmp-loop a b n 0))
+
+(def- v256-memcmp-loop ((a int) (b int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((x (ffi-read-u8 a i)) (y (ffi-read-u8 b i)))
+      (if (fx= x y) (v256-memcmp-loop a b n (fx+ i 1)) (fx- x y)))))
+
+;; Guarded, home, rec.
+(def- v256-grd-one ((p int) (d int) (e int) (tmp int) (has bool) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (ffi-memcpy (ffi-ptr-add e (fx* 24 4)) p 272)
+         (v256-grd-model p e tmp n has 0)
+         (let* ((r (guard-c-grd p d n))
+                (b (v256-eq d e 94 0 bad)))
+           (if (fx= r 0) b (fx+ b 1)))))
+
+(def- v256-grd-model ((p int) (e int) (tmp int) (n i64) (has bool) (j i64)) -> bool !ffi
+  (if (fx>= j n)
+    (v256-grd-tail p e has n)
+    (progn (if (fx= j 0) (ffi-memcpy (ffi-ptr-add e (fx* 24 4)) p 272) nil) (v256-grd-round e j) (v256-grd-model p e tmp n has (fx+ j 1)))))
+
+(def- v256-grd-round ((e int) (j i64)) -> bool !ffi
+  (v256-grd-round-v e j 0))
+
+(def- v256-grd-round-v ((e int) (j i64) (v i64)) -> bool !ffi
+  (if (fx>= v 17)
+    t
+    (progn (v256-grd-lanes e v 0) (v256-grd-round-v e j (fx+ v 1)))))
+
+(def- v256-grd-lanes ((e int) (v i64) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (let* ((dst (fx* (fx+ 24 (fx* 4 v)) 4))
+           (src0 (fx* (fx+ 24 (fx* 4 v)) 4))
+           (src1 (fx* (fx+ 24 (fx* 4 (mod (fx+ v 1) 17))) 4)))
+      (v256-wr e (fx+ dst (fx* i 4))
+               (f64+ (v256-rd e (fx+ src0 (fx* i 4))) (v256-rd e (fx+ src1 (fx* i 4)))))
+      (v256-grd-lanes e v (fx+ i 1)))))
+
+(def- v256-grd-tail ((p int) (e int) (has bool) (n i64)) -> bool !ffi
+  (progn (v256-grd-head p e has n 0)
+         (v256-wr e (fx* 92 4) (if (fx= (fxand n 1) 1) (v256-rd p 4) (v256-rd p 0)))
+         (v256-wr e (fx* 93 4) (if (fx= (fxand n 1) 1) (v256-rd p 0) (v256-rd p 4)))
+         t))
+
+(def- v256-grd-head ((p int) (e int) (has bool) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i 24)
+    t
+    (progn
+      (v256-wr e
+        (fx* i 4)
+        (if (and has (fx> n 0))
+          (cond
+            ((fx< i 8) (v256-rd p (fx* (fx+ (fx- n 1) i) 4)))
+            ((fx< i 16) (v256-rd p (fx* (fx+ 8 (fx- i 8)) 4)))
+            (t
+             (f64+ (v256-rd p (fx* (fx+ (fx- n 1) (fx- i 16)) 4)) (v256-rd p (fx* (fx+ 8 (fx- i 16)) 4)))))
+          0.0))
+      (v256-grd-head p e has n (fx+ i 1)))))
+
+(def- v256-home-one ((p int) (d int) (e int) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (progn (v256-zero d 256 0) (v256-zero e 256 0)
+         (v256-home-model p e n)
+         (guard-c-home p d n)
+         (v256-eq d e 7 0 bad)))
+
+(def- v256-home-model ((p int) (e int) (n i64)) -> bool !ffi
+  (let* ((s4 (if (fx= (fxand n 1) 1) (v256-rd p (fx* 77 4)) (v256-rd p (fx* 74 4))))
+         (s5 (if (fx= (fxand n 1) 1) (v256-rd p (fx* 74 4)) (v256-rd p (fx* 77 4)))))
+    (progn (v256-wr e 0 (v256-rd p (fx* 74 4)))
+           (v256-home-v4 p e n 0)
+           (v256-wr e (fx* 5 4) s4)
+           (v256-wr e (fx* 6 4) s5)
+           t)))
+
+(def- v256-home-v4 ((p int) (e int) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr e (fx* (fx+ 1 i) 4)
+                   (if (fx= n 0) (v256-rd p (fx* (fx+ 64 i) 4))
+                       (v256-rnd (f64+ (v256-rd p (fx* (fx+ 60 i) 4)) (v256-rd p (fx* (fx+ 60 i) 4))))))
+           (v256-home-v4 p e n (fx+ i 1)))))
+
+;; The AVX2 blocks for every n first, then the guarded, home and recursion checks for every n, in the original
+;; driver's order. The second loop runs on the scalar path too.
+(def- v256-loop ((p int) (d int) (e int) (tmp int) (has bool) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (v256-loop-rest p d e tmp has (if has (v256-loop-avx p d e tmp bad 0) bad) 0))
+
+;; AVX2 pressure blocks, n in 0..6.
+(def- v256-loop-avx ((p int) (d int) (e int) (tmp int) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= n 7) bad (v256-loop-avx p d e tmp (v256-avx p d e tmp n bad) (fx+ n 1))))
+
+;; Guarded loop, stack-home and bounded recursion, n in 0..6.
+(def- v256-loop-rest ((p int) (d int) (e int) (tmp int) (has bool) (bad i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= n 7)
+    bad
+    (let* ((b1 (v256-grd-one p d e tmp has bad n))
+           (b2 (v256-home-one p d e b1 n))
+           (b3 (if (fx= (guard-c-rec n) n) b2 (fx+ b2 1))))
+      (v256-loop-rest p d e tmp has b3 (fx+ n 1)))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((p (c-malloc 1024))
+         (d (c-malloc 1024))
+         (e (c-malloc 1024))
+         (tmp (c-malloc 64))
+         (in (c-malloc 512))
+         (o (c-malloc 512))
+         (r (c-malloc 512)))
+    (if (or (= p 0) (= d 0) (= e 0) (= tmp 0) (= in 0) (= o 0) (= r 0))
+      (error "malloc failed")
+      (progn
+        (v256-fill-p p 0)
+        (let* ((off (if (v256-off-p) 1 0))
+               (has (and (fx= (guard-p-init off) 1) (fx= off 0)))
+               (bad0 (if has (v256-once p d e in o r 0) 0))
+               (bad (v256-loop p d e tmp has bad0 0)))
+          (print (cat "path=" (if has "avx2" "scalar") " bad=" (str bad)))
+          (c-free p) (c-free d) (c-free e) (c-free tmp) (c-free in) (c-free o) (c-free r)
+          (if (fx= bad 0) 0 1))))))

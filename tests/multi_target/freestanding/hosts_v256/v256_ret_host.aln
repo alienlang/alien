@@ -1,0 +1,155 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_ret_host.aln
+;;; Pure-Alien host for the return-shape leaves of alien_s_v256_simd_test.
+;;; For each (n,k) shape and iteration, builds the scalar model in f64 with f32 rounding and compares the
+;;; guarded leaf's words and return value (first f32 or f64 follow-up).
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c guard-t-init "guard_t_init" ((off i64)) -> i64)
+(extern-c guard-r24-8 "guard_r24_8" ((p c-ptr) (d c-ptr) (n i64)) -> f32)
+(extern-c guard-d24-8 "guard_d24_8" ((p c-ptr) (d c-ptr) (n i64)) -> f64)
+(extern-c guard-r21-8 "guard_r21_8" ((p c-ptr) (d c-ptr) (n i64)) -> f32)
+(extern-c guard-d21-8 "guard_d21_8" ((p c-ptr) (d c-ptr) (n i64)) -> f64)
+(extern-c guard-r24-2 "guard_r24_2" ((p c-ptr) (d c-ptr) (n i64)) -> f32)
+(extern-c guard-d24-2 "guard_d24_2" ((p c-ptr) (d c-ptr) (n i64)) -> f64)
+
+;; True when ALIEN_NO_AVX2 is set.
+(def- v256-off-p () -> bool !ffi
+  (let* ((buf (c-malloc 20))
+         (_w (ffi-write-bytes buf 20 "ALIEN_NO_AVX2"))
+         (_z (ffi-write-u8 buf 13 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 1024))))
+    (c-free buf)
+    (not (null r))))
+
+;; p[i] = ((i*37)%61-30)*0.25 as f32, for i in 0..255.
+(def- v256-fill-p ((p int) (i i64)) -> bool !ffi
+  (if (fx>= i 256)
+    t
+    (progn (ffi-write-f32 p (fx* i 4) (f64* (f64 (fx- (mod (fx* i 37) 61) 30)) 0.25))
+           (v256-fill-p p (fx+ i 1)))))
+
+;; f32 rounding of an f64 value.
+(def- v256-rnd ((x f64)) -> f64 (f32-round x))
+
+;; Read f32 at byte offset off as f64.
+(def- v256-rd ((p int) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+
+;; Write f64 value as f32 at byte offset off.
+(def- v256-wr ((p int) (off i64) (x f64)) -> bool !ffi
+  (progn (ffi-write-f32 p off (v256-rnd x)) t))
+
+;; Copy [0, n) bytes.
+(def- v256-copy ((dst int) (src int) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (v256-copy dst src n (fx+ i 1)))))
+
+;; Zero [0, n) bytes.
+(def- v256-zero ((p int) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (ffi-write-u8 p i 0) (v256-zero p n (fx+ i 1)))))
+
+;; Model one inner step for j-th vector (8 lanes), updating e in place (read all first).
+(def- v256-model-j ((e int) (n i64) (j i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((cur (v256-rd e (fx* (fx+ (fx* 8 j) i) 4)))
+           (nxt (v256-rd e (fx* (fx+ (fx* 8 (mod (fx+ j 1) n)) i) 4)))
+           (s1 (v256-rnd (f64+ cur nxt)))
+           (s2 (v256-rnd (f64+ s1 s1))))
+      (v256-wr e (fx* (fx+ (fx* 8 j) i) 4) s2)
+      (v256-model-j e n j (fx+ i 1)))))
+
+;; Model inner loop for j in 0..n-1.
+(def- v256-model-inner ((e int) (n i64) (j i64)) -> bool !ffi
+  (if (fx>= j n) t (progn (v256-model-j e n j 0) (v256-model-inner e n (fx+ j 1)))))
+
+;; Model iterations it times (recursive mu).
+(def- v256-model-it ((e int) (n i64) (it i64)) -> bool !ffi
+  (if (fx<= it 0) t (progn (v256-model-inner e n 0) (v256-model-it e n (fx- it 1)))))
+
+;; Build model e for shape (n,k) and iteration it; also set e[201..201+k) = p[201..] and e[201..]+=up.
+(def- v256-model ((p int) (e int) (n i64) (k i64) (it i64) (up f64)) -> bool !ffi
+  (progn (v256-zero e 1024 0)
+         (v256-copy e p (fx* (fx* n 8) 4) 0)
+         (v256-model-it e n it)
+         (v256-copy-s e p k 0)
+         (v256-add-up e k up 0)
+         t))
+
+;; Copy floats p[201+i] to e[201+i] for i in 0..k-1 (k-1 lanes in the C model; here k-1).
+(def- v256-copy-s ((e int) (p int) (k i64) (i i64)) -> bool !ffi
+  (if (fx>= i (fx- k 1))
+    t
+    (progn (v256-wr e (fx* (fx+ 201 i) 4) (v256-rd p (fx* (fx+ 201 i) 4)))
+           (v256-copy-s e p k (fx+ i 1)))))
+
+;; Add up to e[201+i] for i in 0..k-1.
+(def- v256-add-up ((e int) (k i64) (up f64) (i i64)) -> bool !ffi
+  (if (fx>= i (fx- k 1))
+    t
+    (let* ((off (fx* (fx+ 201 i) 4))
+           (v (v256-rd e off)))
+      (v256-wr e off (f64+ v up))
+      (v256-add-up e k up (fx+ i 1)))))
+
+;; Compare 1024 bytes bit-exact.
+(def- v256-same ((d int) (e int) (n i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 d i) (ffi-read-u8 e i)) (v256-same d e n (fx+ i 1)))
+    (t nil)))
+
+;; Call the f32-returning leaf for the shape via its guard (n is the iteration count).
+(def- v256-call-r ((p int) (d int) (n i64) (k i64) (it i64)) -> f64 !ffi
+  (if (fx= n 24)
+    (if (fx= k 8) (guard-r24-8 p d it) (guard-r24-2 p d it))
+    (guard-r21-8 p d it)))
+
+;; Call the f64-returning leaf for the shape via its guard.
+(def- v256-call-d ((p int) (d int) (n i64) (k i64) (it i64)) -> f64 !ffi
+  (if (fx= n 24)
+    (if (fx= k 8) (guard-d24-8 p d it) (guard-d24-2 p d it))
+    (guard-d21-8 p d it)))
+
+;; Run one shape (n,k,flip) and return bad count.
+(def- v256-run-shape ((p int) (d int) (e int) (n i64) (k i64) (flip bool) (it i64) (up f64)) -> i64 (!io !ffi)
+  (let* ((_m (v256-model p e n k it up))
+         (_z (v256-zero d 1024 0))
+         (g (if flip (v256-call-d p d n k it) (v256-call-r p d n k it)))
+         (want (f64+ (v256-rd p (fx* (if flip 220 200) 4)) up)))
+    (if (or (not (f64= g want)) (not (v256-same d e 1024 0))) 1 0)))
+
+;; One iteration across all shapes; returns bad count.
+(def- v256-run-it ((p int) (d int) (e int) (it i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= it 7)
+    bad
+    (let* ((up (if (fx> it 2) 1.0 0.0))
+           (b0 (v256-run-shape p d e 24 8 nil it up))
+           (b1 (v256-run-shape p d e 24 8 t it up))
+           (b2 (v256-run-shape p d e 21 8 nil it up))
+           (b3 (v256-run-shape p d e 21 8 t it up))
+           (b4 (v256-run-shape p d e 24 2 nil it up))
+           (b5 (v256-run-shape p d e 24 2 t it up)))
+      (v256-run-it p d e (fx+ it 1) (fx+ bad (fx+ (fx+ (fx+ b0 b1) (fx+ b2 b3)) (fx+ b4 b5)))))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((p (c-malloc 1024))
+         (d (c-malloc 1024))
+         (e (c-malloc 1024)))
+    (if (or (= p 0) (= d 0) (= e 0))
+      (error "malloc failed")
+      (progn
+        (v256-fill-p p 0)
+        (let* ((off (v256-off-p))
+               (probe (guard-t-init (if off 1 0)))
+               (has (and (fx= probe 1) (not off)))
+               (bad (if has (v256-run-it p d e 0 0) 0)))
+          (print (cat "path=" (if has "avx2" "scalar") " bad=" (str bad)))
+          (c-free p) (c-free d) (c-free e)
+          (if (fx= bad 0) 0 1))))))

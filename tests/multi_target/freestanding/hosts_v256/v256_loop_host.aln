@@ -1,0 +1,45 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_loop_host.aln
+;;; Pure-Alien host for the inlined-loop variants of alien_s_v256_simd_test.
+;;; Calls p_init and f through the stock callee-saved guards, fills x[i] = 10 + 10*i, runs f(d, x, 64) and prints
+;;; the nonzero lanes 16 to a row. "skip" answers only a missing AVX2 probe; a zero first lane prints as the
+;;; wrong lanes it is, since the suite proves the feature before it runs this host.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c guard-p-init "guard_p_init" ((off i64)) -> i64)
+(extern-c guard-f "guard_f" ((d c-ptr) (x c-ptr) (n i64)) -> i64)
+
+;; One lane as text: " N" for nonzero, "" for zero, plus a newline after every 16th lane.
+(def- v256-lane-text ((d int) (i i64)) -> str !ffi
+  (let* ((v (ffi-read-i32 d (fx* i 4)))
+         (s (if (fx= v 0) "" (cat " " (str v)))))
+    (if (fx= (fxmod i 16) 15) (cat s "\n") s)))
+
+;; Lanes [i, 32) as one string (newlines included; the caller drops the final newline before print).
+(def- v256-lanes-from ((d int) (i i64)) -> str !ffi
+  (if (fx>= i 32) "" (cat (v256-lane-text d i) (v256-lanes-from d (fx+ i 1)))))
+
+;; Fill x[i] = 10 + 10*i for i in 0..127.
+(def- v256-fill-x ((x int) (i i64)) -> bool !ffi
+  (if (fx>= i 128)
+    t
+    (progn (ffi-write-i32 x (fx* i 4) (fx+ 10 (fx* 10 i)))
+           (v256-fill-x x (fx+ i 1)))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((x (c-malloc 512))
+         (d (c-malloc 1024)))
+    (if (or (= x 0) (= d 0))
+      (error "malloc failed")
+      (progn
+        (ffi-memset d 0 1024)
+        (v256-fill-x x 0)
+        (let* ((avx2 (guard-p-init 0))
+               (_r (if (fx= avx2 0) 0 (guard-f d x 64))))
+          (if (fx= avx2 0)
+            (print "skip")
+            (let* ((s (v256-lanes-from d 0))
+                   (n (len s)))
+              (print (if (fx> n 0) (sub s 0 (fx- n 1)) s))))
+          (c-free x) (c-free d) 0)))))

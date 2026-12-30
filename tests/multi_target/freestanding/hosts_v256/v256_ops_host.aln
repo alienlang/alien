@@ -1,0 +1,606 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_ops_host.aln
+;;; Pure-Alien host for the operator-table module of alien_s_v256_simd_test.
+;;; Implements the scalar reference of every v256 operator row in pure Alien and compares it bit-exact (NaN-tolerant)
+;;; against the guarded leaves over 2000 pseudo-random inputs plus the eight special float bit patterns.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c guard-ops-init "guard_ops_init" ((off i64)) -> i64)
+(extern-c guard-op0 "guard_op0" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op1 "guard_op1" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op2 "guard_op2" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op3 "guard_op3" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op4 "guard_op4" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op5 "guard_op5" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op6 "guard_op6" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op7 "guard_op7" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op8 "guard_op8" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op9 "guard_op9" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op10 "guard_op10" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op11 "guard_op11" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op12 "guard_op12" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op13 "guard_op13" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op14 "guard_op14" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op15 "guard_op15" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op16 "guard_op16" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op17 "guard_op17" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op18 "guard_op18" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op19 "guard_op19" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op20 "guard_op20" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op21 "guard_op21" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op22 "guard_op22" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op23 "guard_op23" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op24 "guard_op24" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op25 "guard_op25" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op26 "guard_op26" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op27 "guard_op27" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op28 "guard_op28" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op29 "guard_op29" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op30 "guard_op30" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op31 "guard_op31" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op32 "guard_op32" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op33 "guard_op33" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op34 "guard_op34" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op35 "guard_op35" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op36 "guard_op36" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op37 "guard_op37" ((a c-ptr) (b c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-op38 "guard_op38" ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i64)
+(extern-c guard-un0 "guard_un0" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un1 "guard_un1" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un2 "guard_un2" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un3 "guard_un3" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un4 "guard_un4" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un5 "guard_un5" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un6 "guard_un6" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un7 "guard_un7" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un8 "guard_un8" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un9 "guard_un9" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un10 "guard_un10" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un11 "guard_un11" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un12 "guard_un12" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un13 "guard_un13" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un14 "guard_un14" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un15 "guard_un15" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un16 "guard_un16" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un17 "guard_un17" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un18 "guard_un18" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un19 "guard_un19" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un20 "guard_un20" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un21 "guard_un21" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un22 "guard_un22" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un23 "guard_un23" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un24 "guard_un24" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un25 "guard_un25" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un26 "guard_un26" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un27 "guard_un27" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un28 "guard_un28" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+(extern-c guard-un29 "guard_un29" ((x c-ptr) (x-len i64) (d c-ptr) (d-len i64)) -> i64)
+
+;; True when ALIEN_NO_AVX2 is set.
+(def- v256-off-p () -> bool !ffi
+  (let* ((buf (c-malloc 20))
+         (_w (ffi-write-bytes buf 20 "ALIEN_NO_AVX2"))
+         (_z (ffi-write-u8 buf 13 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 1024))))
+    (c-free buf)
+    (not (null r))))
+
+;; xorshift64 state kept as int bit patterns.
+(def- v256-rnd ((st int)) -> int !ffi
+  (let* ((a (u64-xor st (u64-shl st 13)))
+         (b (u64-xor a (u64-shr a 7)))
+         (c (u64-xor b (u64-shl b 17))))
+    c))
+
+;; Lane readers/writers (little-endian).
+(def- v256-rd-u32 ((p int) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+(def- v256-wr-u32 ((p int) (off i64) (v i64)) -> bool !ffi
+  (progn (ffi-write-u16 p off (fxand v 65535)) (ffi-write-u16 p (fx+ off 2) (fxand (fxshr v 16) 65535)) t))
+(def- v256-rd-u64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))
+(def- v256-wr-u64 ((p int) (off i64) (v int)) -> bool !ffi (progn (ffi-write-u64 p off v) t))
+(def- v256-rd-u16 ((p int) (off i64)) -> i64 !ffi (ffi-read-u16 p off))
+(def- v256-wr-u16 ((p int) (off i64) (v i64)) -> bool !ffi (progn (ffi-write-u16 p off (fxand v 65535)) t))
+(def- v256-rd-u8 ((p int) (off i64)) -> i64 !ffi (ffi-read-u8 p off))
+(def- v256-wr-u8 ((p int) (off i64) (v i64)) -> bool !ffi (progn (ffi-write-u8 p off (fxand v 255)) t))
+(def- v256-rd-f32 ((p int) (off i64)) -> f64 !ffi (f32-bits->f64 (v256-rd-u32 p off)))
+(def- v256-wr-f32 ((p int) (off i64) (x f64)) -> bool !ffi (v256-wr-u32 p off (f64->f32-bits x)))
+(def- v256-rd-f64 ((p int) (off i64)) -> f64 !ffi (bits->f64 (v256-rd-u64 p off)))
+(def- v256-wr-f64 ((p int) (off i64) (x f64)) -> bool !ffi (v256-wr-u64 p off (f64->bits x)))
+(def- v256-rnd-f32 ((x f64)) -> f64 (f32-round x))
+
+;; Signed views.
+(def- v256-s32 ((u i64)) -> i64 (if (fx>= u 2147483648) (fx- u 4294967296) u))
+(def- v256-s16 ((u i64)) -> i64 (if (fx>= u 32768) (fx- u 65536) u))
+(def- v256-s8 ((u i64)) -> i64 (if (fx>= u 128) (fx- u 256) u))
+(def- v256-s64-neg ((u int)) -> bool (u64= (u64-shr u 63) 1))
+
+;; Signed 64-bit less-than on u64 bit patterns.
+(def- v256-s64-lt ((a int) (b int)) -> bool
+  (let* ((sa (v256-s64-neg a)) (sb (v256-s64-neg b)))
+    (if (eq sa sb) (u64< a b) sa)))
+
+;; Saturate an int to int16.
+(def- v256-sat16 ((x i64)) -> i64
+  (cond
+    ((fx> x 32767) 32767)
+    ((fx< x -32768) -32768)
+    (t x)))
+
+;; Zero 32 bytes.
+(def- v256-zero32 ((p int) (i i64)) -> bool !ffi
+  (if (fx>= i 32) t (progn (ffi-write-u8 p i 0) (v256-zero32 p (fx+ i 1)))))
+
+;; NaN checks on bit patterns; the exponent mask drops the sign, so negative NaNs count too.
+(def- v256-nan32 ((u i64)) -> bool (and (fx= (fxshr (fxand u 2139095040) 23) 255) (not (fx= (fxand u 8388607) 0))))
+(def- v256-nan64 ((u int)) -> bool (and (u64= (u64-shr (u64-and u 9218868437227405312) 52) 2047) (not (u64= (u64-and u 4503599627370495) 0))))
+
+;; NaN-tolerant 32-byte compare for kind (f/d/i).
+(def- v256-same ((x int) (y int) (kind i64) (i i64)) -> bool !ffi
+  (if (fx>= i 32)
+    t
+    (let* ((a (ffi-read-u8 x i)) (b (ffi-read-u8 y i)))
+      (if (fx= a b)
+        (v256-same x y kind (fx+ i 1))
+        (v256-same-nan x y kind i)))))
+
+;; Byte differs: accept only when both are NaN in float kinds.
+(def- v256-same-nan ((x int) (y int) (kind i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 32) t)
+    ((or (and (fx= kind 102) (v256-nan32 (v256-rd-u32 x (fx* (fx/ i 4) 4))) (v256-nan32 (v256-rd-u32 y (fx* (fx/ i 4) 4))))
+         (and (fx= kind 100) (v256-nan64 (v256-rd-u64 x (fx* (fx/ i 8) 8))) (v256-nan64 (v256-rd-u64 y (fx* (fx/ i 8) 8)))))
+     (v256-same x y kind (fx+ i 1)))
+    (t nil)))
+
+;; Print a failed op name (first 9 only, like the C driver).
+(def- v256-note-bad ((bad i64) (name str)) -> i64 !io
+  (if (fx< bad 9) (print name) nil)
+  (fx+ bad 1))
+
+;; Special float bit patterns for gen mode 3.
+(def- v256-sp ((idx int)) -> i64
+  (cond ((= idx 0) 0)
+        ((= idx 1) 2147483648)
+        ((= idx 2) 2139095040)
+        ((= idx 3) 4286578688)
+        ((= idx 4) 1)
+        ((= idx 5) 2139095039)
+        ((= idx 6) 1065353216)
+        (t 2143289344)))
+
+;; Generate one 32-byte buffer for mode m (0 random, 1 f32, 2 f64, 3 specials), threading the rnd state. Every
+;; mode draws four u64 lanes first and the other modes then overwrite them, so the state advances exactly as the
+;; original driver advanced it and the inputs stay the same ones.
+(def- v256-gen ((v int) (m i64) (st int)) -> int !ffi
+  (let ((st1 (v256-gen-base v st 0)))
+    (cond ((fx= m 1) (v256-gen-f32 v st1 0))
+          ((fx= m 2) (v256-gen-f64 v st1 0))
+          ((fx= m 3) (v256-gen-sp v st1 0))
+          (t st1))))
+
+;; Four random u64 lanes, the base every mode starts from.
+(def- v256-gen-base ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 4) st (let ((r (v256-rnd st))) (v256-wr-u64 v (fx* i 8) r) (v256-gen-base v r (fx+ i 1)))))
+
+;; Eight f32 lanes in [-125, 125].
+(def- v256-gen-f32 ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 8) st
+    (let ((r (v256-rnd st)))
+      (v256-wr-f32 v (fx* i 4) (f64* (f64 (- (u64-rem r 2001) 1000)) 0.125))
+      (v256-gen-f32 v r (fx+ i 1)))))
+
+;; Four f64 lanes in [-125, 125].
+(def- v256-gen-f64 ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 4) st
+    (let ((r (v256-rnd st)))
+      (v256-wr-f64 v (fx* i 8) (f64* (f64 (- (u64-rem r 2001) 1000)) 0.125))
+      (v256-gen-f64 v r (fx+ i 1)))))
+
+;; Eight lanes drawn from the specials: both zeros, both infinities, a subnormal, the largest f32, one and a NaN.
+(def- v256-gen-sp ((v int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 8) st (let ((r (v256-rnd st))) (v256-wr-u32 v (fx* i 4) (v256-sp (u64-rem r 8))) (v256-gen-sp v r (fx+ i 1)))))
+
+;; ---- Scalar references for the binary rows ----
+;; Each ref writes e from a,b(,c) for the given op index.
+
+(def- v256-ref-f32-2 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((x (v256-rd-f32 a (fx* i 4))) (y (v256-rd-f32 b (fx* i 4)))
+           (r (cond ((fx= op 0) (v256-rnd-f32 (f64+ x y)))
+                    ((fx= op 1) (v256-rnd-f32 (f64- x y)))
+                    ((fx= op 2) (v256-rnd-f32 (f64* x y)))
+                    ((fx= op 3) (v256-rnd-f32 (if (f64> x y) x y)))
+                    (t (v256-rnd-f32 (if (f64< x y) x y))))))
+      (v256-wr-f32 e (fx* i 4) r)
+      (v256-ref-f32-2 op a b e (fx+ i 1)))))
+
+(def- v256-ref-f64-2 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (let* ((x (v256-rd-f64 a (fx* i 8))) (y (v256-rd-f64 b (fx* i 8)))
+           (r (cond ((fx= op 6) (f64+ x y))
+                    ((fx= op 7) (f64- x y))
+                    ((fx= op 8) (f64* x y))
+                    ((fx= op 9) (if (f64> x y) x y))
+                    (t (if (f64< x y) x y)))))
+      (v256-wr-f64 e (fx* i 8) r)
+      (v256-ref-f64-2 op a b e (fx+ i 1)))))
+
+(def- v256-ref-bits-32 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((x (v256-rd-u32 a (fx* i 4))) (y (v256-rd-u32 b (fx* i 4)))
+           (r (cond ((fx= op 12) (fxand x y))
+                    ((fx= op 13) (fxor x y))
+                    ((fx= op 14) (fxxor x y))
+                    (t (fxand (fx- 4294967295 x) y)))))
+      (v256-wr-u32 e (fx* i 4) r)
+      (v256-ref-bits-32 op a b e (fx+ i 1)))))
+
+(def- v256-ref-bits-64 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (let* ((x (v256-rd-u64 a (fx* i 8))) (y (v256-rd-u64 b (fx* i 8)))
+           (r (cond ((or (fx= op 16) (fx= op 20)) (u64-and x y))
+                    ((or (fx= op 17) (fx= op 21)) (u64-or x y))
+                    ((or (fx= op 18) (fx= op 22)) (u64-xor x y))
+                    (t (u64-and (u64-not x) y)))))
+      (v256-wr-u64 e (fx* i 8) r)
+      (v256-ref-bits-64 op a b e (fx+ i 1)))))
+
+(def- v256-ref-i32 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((x (v256-rd-u32 a (fx* i 4))) (y (v256-rd-u32 b (fx* i 4)))
+           (xs (v256-s32 x)) (ys (v256-s32 y))
+           (r (cond ((fx= op 24) (fxand (fx+ x y) 4294967295))
+                    ((fx= op 25) (fxand (fx- x y) 4294967295))
+                    ((fx= op 26) (fxand (fx* x y) 4294967295))
+                    ((fx= op 27) (v256-s32 (if (fx> xs ys) x y)))
+                    ((fx= op 28) (v256-s32 (if (fx< xs ys) x y)))
+                    (t (if (fx> xs ys) 4294967295 0)))))
+      (v256-wr-u32 e (fx* i 4) r)
+      (v256-ref-i32 op a b e (fx+ i 1)))))
+
+(def- v256-ref-i64 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (let* ((x (v256-rd-u64 a (fx* i 8))) (y (v256-rd-u64 b (fx* i 8)))
+           (r (cond ((fx= op 30) (u64+ x y))
+                    ((fx= op 31) (u64- x y))
+                    (t (if (v256-s64-lt y x) 18446744073709551615 0)))))
+      (v256-wr-u64 e (fx* i 8) r)
+      (v256-ref-i64 op a b e (fx+ i 1)))))
+
+(def- v256-ref-i16 ((op i64) (a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 16)
+    t
+    (let* ((x (v256-s16 (v256-rd-u16 a (fx* i 2)))) (y (v256-s16 (v256-rd-u16 b (fx* i 2))))
+           (r (cond ((fx= op 33) (if (fx> x y) 65535 0))
+                    ((fx= op 34) (if (fx> x y) x y))
+                    (t (if (fx< x y) x y)))))
+      (v256-wr-u16 e (fx* i 2) r)
+      (v256-ref-i16 op a b e (fx+ i 1)))))
+
+;; Dispatch one binary row reference.
+(def- v256-ref-op ((op i64) (a int) (b int) (c int) (e int)) -> bool !ffi
+  (cond
+    ((fx<= op 4) (v256-ref-f32-2 op a b e 0))
+    ((fx= op 5) (v256-ref-fmadd32 a b c e 0))
+    ((fx<= op 10) (v256-ref-f64-2 op a b e 0))
+    ((fx= op 11) (v256-ref-fmadd64 a b c e 0))
+    ((fx<= op 15) (v256-ref-bits-32 op a b e 0))
+    ((fx<= op 19) (v256-ref-bits-64 op a b e 0))
+    ((fx<= op 23) (v256-ref-bits-64 op a b e 0))
+    ((fx<= op 29) (v256-ref-i32 op a b e 0))
+    ((fx<= op 32) (v256-ref-i64 op a b e 0))
+    ((fx<= op 35) (v256-ref-i16 op a b e 0))
+    ((fx= op 36) (v256-ref-madd a b e 0))
+    ((fx= op 37) (v256-ref-maddubs a b e 0))
+    (t (v256-ref-blend a b c e 0))))
+
+(def- v256-ref-fmadd32 ((a int) (b int) (c int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr-f32 e (fx* i 4) (f32-fma (v256-rd-f32 a (fx* i 4)) (v256-rd-f32 b (fx* i 4)) (v256-rd-f32 c (fx* i 4))))
+           (v256-ref-fmadd32 a b c e (fx+ i 1)))))
+
+(def- v256-ref-fmadd64 ((a int) (b int) (c int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr-f64 e (fx* i 8) (f64-fma (v256-rd-f64 a (fx* i 8)) (v256-rd-f64 b (fx* i 8)) (v256-rd-f64 c (fx* i 8))))
+           (v256-ref-fmadd64 a b c e (fx+ i 1)))))
+
+(def- v256-ref-madd ((a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((x0 (v256-s16 (v256-rd-u16 a (fx* (fx+ (fx* 2 i) 0) 2))))
+           (x1 (v256-s16 (v256-rd-u16 a (fx* (fx+ (fx* 2 i) 1) 2))))
+           (y0 (v256-s16 (v256-rd-u16 b (fx* (fx+ (fx* 2 i) 0) 2))))
+           (y1 (v256-s16 (v256-rd-u16 b (fx* (fx+ (fx* 2 i) 1) 2))))
+           (r (fxand (fx+ (fx* x0 y0) (fx* x1 y1)) 4294967295)))
+      (v256-wr-u32 e (fx* i 4) r)
+      (v256-ref-madd a b e (fx+ i 1)))))
+
+(def- v256-ref-maddubs ((a int) (b int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 16)
+    t
+    (let* ((x0 (v256-rd-u8 a (fx+ (fx* 2 i) 0))) (x1 (v256-rd-u8 a (fx+ (fx* 2 i) 1)))
+           (y0 (v256-s8 (v256-rd-u8 b (fx+ (fx* 2 i) 0)))) (y1 (v256-s8 (v256-rd-u8 b (fx+ (fx* 2 i) 1))))
+           (r (v256-sat16 (fx+ (fx* x0 y0) (fx* x1 y1)))))
+      (v256-wr-u16 e (fx* i 2) r)
+      (v256-ref-maddubs a b e (fx+ i 1)))))
+
+(def- v256-ref-blend ((a int) (b int) (c int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 32)
+    t
+    (progn (v256-wr-u8 e i (if (fx= (fxand (v256-rd-u8 c i) 128) 128) (v256-rd-u8 b i) (v256-rd-u8 a i)))
+           (v256-ref-blend a b c e (fx+ i 1)))))
+
+;; ---- Scalar references for the unary rows ----
+
+(def- v256-ref-un ((u i64) (a int) (e int)) -> bool !ffi
+  (cond
+    ((fx= u 0) (v256-un-shift32 a e 0 7 0))
+    ((fx= u 1) (v256-un-shift32 a e 1 31 0))
+    ((fx= u 2) (v256-un-shift64 a e 0 33 0))
+    ((fx= u 3) (v256-un-shift64 a e 1 63 0))
+    ((fx<= u 7) (v256-un-extract a e 0 (if (fx= u 4) 0 1) 16 0))
+    ((fx= u 8) (v256-un-mask8 a e 0 0))
+    ((fx= u 9) (v256-un-mask32 a e 0 0))
+    ((fx= u 10) (v256-un-mask64 a e 0 0))
+    ((fx= u 11) (v256-un-hsum32 a e 0 0))
+    ((fx= u 12) (v256-un-hsumf32 a e))
+    ((fx= u 13) (v256-un-hsumf64 a e))
+    ((fx<= u 17) (v256-un-set1-int a e u 0))
+    ((fx= u 18) (v256-un-set1-const a e 0 0))
+    ((fx= u 19) (v256-un-set1-const a e 1 0))
+    ((fx= u 20) (v256-un-set1f a e 0))
+    ((fx= u 21) (v256-un-set1f-const a e 0))
+    ((fx= u 22) (v256-un-set1d a e 0))
+    ((fx= u 23) (v256-un-set1d-const a e 0))
+    ((fx<= u 26) (v256-zero32 e 0) t)
+    ((fx<= u 28) (v256-copy32 a e 0) t)
+    (t (v256-un-add-zero a e 0))))
+
+(def- v256-un-add-zero ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr-u64 e (fx* i 8) (u64+ (v256-rd-u64 a (fx* i 8)) (v256-rd-u64 a (fx* i 8)))) (v256-un-add-zero a e (fx+ i 1)))))
+
+(def- v256-copy32 ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 32) t (progn (ffi-write-u8 e i (ffi-read-u8 a i)) (v256-copy32 a e (fx+ i 1)))))
+
+(def- v256-un-shift32 ((a int) (e int) (left i64) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let* ((x (v256-rd-u32 a (fx* i 4)))
+           (r (if (fx= left 1) (fxand (fxshl x n) 4294967295) (fxshr x n))))
+      (v256-wr-u32 e (fx* i 4) r) (v256-un-shift32 a e left n (fx+ i 1)))))
+
+(def- v256-un-shift64 ((a int) (e int) (left i64) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (let* ((x (v256-rd-u64 a (fx* i 8)))
+           (r (if (fx= left 1) (u64-shl x n) (u64-shr x n))))
+      (v256-wr-u64 e (fx* i 8) r) (v256-un-shift64 a e left n (fx+ i 1)))))
+
+(def- v256-un-extract ((a int) (e int) (off i64) (idx i64) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (ffi-write-u8 e i (ffi-read-u8 a (fx+ (fx* idx 16) i))) (v256-un-extract a e off idx n (fx+ i 1)))))
+
+(def- v256-un-mask8 ((a int) (e int) (i i64) (acc i64)) -> bool !ffi
+  (if (fx>= i 32)
+    (progn (ffi-write-u64 e 0 acc) t)
+    (v256-un-mask8 a e (fx+ i 1) (fxor acc (fxshl (fxshr (v256-rd-u8 a i) 7) i)))))
+
+(def- v256-un-mask32 ((a int) (e int) (i i64) (acc i64)) -> bool !ffi
+  (if (fx>= i 8)
+    (progn (ffi-write-u64 e 0 acc) t)
+    (v256-un-mask32 a e (fx+ i 1) (fxor acc (fxshl (fxshr (v256-rd-u32 a (fx* i 4)) 31) i)))))
+
+(def- v256-un-mask64 ((a int) (e int) (i i64) (acc i64)) -> bool !ffi
+  (if (fx>= i 4)
+    (progn (ffi-write-u64 e 0 acc) t)
+    (v256-un-mask64 a e (fx+ i 1) (fxor acc (fxshl (let ((b (u64-shr (v256-rd-u64 a (fx* i 8)) 63))) (if (fixnump b) b 0)) i)))))
+
+(def- v256-un-hsum32 ((a int) (e int) (i i64) (acc i64)) -> bool !ffi
+  (if (fx>= i 8)
+    (progn (v256-wr-u32 e 0 (fxand acc 4294967295)) t)
+    (v256-un-hsum32 a e (fx+ i 1) (fx+ acc (v256-rd-u32 a (fx* i 4))))))
+
+(def- v256-un-hsumf32 ((a int) (e int)) -> bool !ffi
+  (let* ((v0 (v256-rd-f32 a 0)) (v1 (v256-rd-f32 a 4)) (v2 (v256-rd-f32 a 8)) (v3 (v256-rd-f32 a 12))
+         (v4 (v256-rd-f32 a 16)) (v5 (v256-rd-f32 a 20)) (v6 (v256-rd-f32 a 24)) (v7 (v256-rd-f32 a 28))
+         (r (v256-rnd-f32 (f64+ (v256-rnd-f32 (f64+ (v256-rnd-f32 (f64+ v0 v4)) (v256-rnd-f32 (f64+ v1 v5))))
+                             (v256-rnd-f32 (f64+ (v256-rnd-f32 (f64+ v2 v6)) (v256-rnd-f32 (f64+ v3 v7))))))))
+    (v256-wr-f32 e 0 r) t))
+
+(def- v256-un-hsumf64 ((a int) (e int)) -> bool !ffi
+  (let ((r (f64+ (f64+ (v256-rd-f64 a 0) (v256-rd-f64 a 16)) (f64+ (v256-rd-f64 a 8) (v256-rd-f64 a 24)))))
+    (v256-wr-f64 e 0 r) t))
+
+(def- v256-un-set1-int ((a int) (e int) (u i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 4) t)
+    ((fx= u 14) (progn (v256-wr-u64 e (fx* i 8) (v256-rd-u64 a (fx* 0 8))) (v256-un-set1-int a e u (fx+ i 1))))
+    ((fx= u 15) (progn (v256-un-set1-32 a e i) (v256-un-set1-int a e u (fx+ i 1))))
+    ((fx= u 16) (progn (v256-un-set1-16 a e i) (v256-un-set1-int a e u (fx+ i 1))))
+    ((fx= u 17) (progn (v256-un-set1-8 a e i) (v256-un-set1-int a e u (fx+ i 1))))
+    (t t)))
+
+(def- v256-un-set1-32 ((a int) (e int) (i i64)) -> bool !ffi
+  (let ((v (v256-rd-u32 a 0))) (v256-wr-u32 e (fx* i 8) v) (v256-wr-u32 e (fx+ (fx* i 8) 4) v) t))
+(def- v256-un-set1-16 ((a int) (e int) (i i64)) -> bool !ffi
+  (let ((v (v256-rd-u16 a 0))) (progn (v256-wr-u16 e (fx* i 8) v) (v256-wr-u16 e (fx+ (fx* i 8) 2) v) (v256-wr-u16 e (fx+ (fx* i 8) 4) v) (v256-wr-u16 e (fx+ (fx* i 8) 6) v) t)))
+(def- v256-un-set1-8 ((a int) (e int) (i i64)) -> bool !ffi
+  (let ((v (v256-rd-u8 a 0))) (progn (v256-wr-u8 e (fx+ (fx* i 8) 0) v) (v256-wr-u8 e (fx+ (fx* i 8) 1) v) (v256-wr-u8 e (fx+ (fx* i 8) 2) v) (v256-wr-u8 e (fx+ (fx* i 8) 3) v) (v256-wr-u8 e (fx+ (fx* i 8) 4) v) (v256-wr-u8 e (fx+ (fx* i 8) 5) v) (v256-wr-u8 e (fx+ (fx* i 8) 6) v) (v256-wr-u8 e (fx+ (fx* i 8) 7) v) t)))
+
+(def- v256-un-set1-const ((a int) (e int) (which i64) (i i64)) -> bool !ffi
+  (if (fx>= i 16)
+    t
+    (progn (if (fx= which 0) (v256-wr-u16 e (fx* i 2) 65236) (v256-wr-u16 e (fx* i 2) 64507)) (v256-un-set1-const a e which (fx+ i 1)))))
+
+(def- v256-un-set1f ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr-u32 e (fx* i 4) (v256-rd-u32 a 0)) (v256-un-set1f a e (fx+ i 1)))))
+
+(def- v256-un-set1f-const ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (v256-wr-f32 e (fx* i 4) 1.7) (v256-un-set1f-const a e (fx+ i 1)))))
+
+(def- v256-un-set1d ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr-u64 e (fx* i 8) (v256-rd-u64 a 0)) (v256-un-set1d a e (fx+ i 1)))))
+
+(def- v256-un-set1d-const ((a int) (e int) (i i64)) -> bool !ffi
+  (if (fx>= i 4)
+    t
+    (progn (v256-wr-f64 e (fx* i 8) -2.25) (v256-un-set1d-const a e (fx+ i 1)))))
+
+;; ---- Drivers ----
+
+(def- v256-call-op ((op i64) (a int) (b int) (c int) (d int)) -> i64 !ffi
+  (cond
+    ((fx= op 0) (guard-op0 a b d))
+    ((fx= op 1) (guard-op1 a b d))
+    ((fx= op 2) (guard-op2 a b d))
+    ((fx= op 3) (guard-op3 a b d))
+    ((fx= op 4) (guard-op4 a b d))
+    ((fx= op 5) (guard-op5 a b c d))
+    ((fx= op 6) (guard-op6 a b d))
+    ((fx= op 7) (guard-op7 a b d))
+    ((fx= op 8) (guard-op8 a b d))
+    ((fx= op 9) (guard-op9 a b d))
+    ((fx= op 10) (guard-op10 a b d))
+    ((fx= op 11) (guard-op11 a b c d))
+    ((fx= op 12) (guard-op12 a b d))
+    ((fx= op 13) (guard-op13 a b d))
+    ((fx= op 14) (guard-op14 a b d))
+    ((fx= op 15) (guard-op15 a b d))
+    ((fx= op 16) (guard-op16 a b d))
+    ((fx= op 17) (guard-op17 a b d))
+    ((fx= op 18) (guard-op18 a b d))
+    ((fx= op 19) (guard-op19 a b d))
+    ((fx= op 20) (guard-op20 a b d))
+    ((fx= op 21) (guard-op21 a b d))
+    ((fx= op 22) (guard-op22 a b d))
+    ((fx= op 23) (guard-op23 a b d))
+    ((fx= op 24) (guard-op24 a b d))
+    ((fx= op 25) (guard-op25 a b d))
+    ((fx= op 26) (guard-op26 a b d))
+    ((fx= op 27) (guard-op27 a b d))
+    ((fx= op 28) (guard-op28 a b d))
+    ((fx= op 29) (guard-op29 a b d))
+    ((fx= op 30) (guard-op30 a b d))
+    ((fx= op 31) (guard-op31 a b d))
+    ((fx= op 32) (guard-op32 a b d))
+    ((fx= op 33) (guard-op33 a b d))
+    ((fx= op 34) (guard-op34 a b d))
+    ((fx= op 35) (guard-op35 a b d))
+    ((fx= op 36) (guard-op36 a b d))
+    ((fx= op 37) (guard-op37 a b d))
+    (t (guard-op38 a b c d))))
+
+(def- v256-call-un ((u i64) (a int) (d int)) -> i64 !ffi
+  (cond
+    ((fx= u 0) (guard-un0 a 32 d 32))
+    ((fx= u 1) (guard-un1 a 32 d 32))
+    ((fx= u 2) (guard-un2 a 32 d 32))
+    ((fx= u 3) (guard-un3 a 32 d 32))
+    ((fx= u 4) (guard-un4 a 32 d 32))
+    ((fx= u 5) (guard-un5 a 32 d 32))
+    ((fx= u 6) (guard-un6 a 32 d 32))
+    ((fx= u 7) (guard-un7 a 32 d 32))
+    ((fx= u 8) (guard-un8 a 32 d 32))
+    ((fx= u 9) (guard-un9 a 32 d 32))
+    ((fx= u 10) (guard-un10 a 32 d 32))
+    ((fx= u 11) (guard-un11 a 32 d 32))
+    ((fx= u 12) (guard-un12 a 32 d 32))
+    ((fx= u 13) (guard-un13 a 32 d 32))
+    ((fx= u 14) (guard-un14 a 32 d 32))
+    ((fx= u 15) (guard-un15 a 32 d 32))
+    ((fx= u 16) (guard-un16 a 32 d 32))
+    ((fx= u 17) (guard-un17 a 32 d 32))
+    ((fx= u 18) (guard-un18 a 32 d 32))
+    ((fx= u 19) (guard-un19 a 32 d 32))
+    ((fx= u 20) (guard-un20 a 32 d 32))
+    ((fx= u 21) (guard-un21 a 32 d 32))
+    ((fx= u 22) (guard-un22 a 32 d 32))
+    ((fx= u 23) (guard-un23 a 32 d 32))
+    ((fx= u 24) (guard-un24 a 32 d 32))
+    ((fx= u 25) (guard-un25 a 32 d 32))
+    ((fx= u 26) (guard-un26 a 32 d 32))
+    ((fx= u 27) (guard-un27 a 32 d 32))
+    ((fx= u 28) (guard-un28 a 32 d 32))
+    (t (guard-un29 a 32 d 32))))
+
+(def- v256-op-kind ((op i64)) -> i64
+  (cond ((fx<= op 5) 102)
+        ((fx<= op 11) 100)
+        (t 105)))
+
+(def- v256-un-kind ((u i64)) -> i64
+  (cond ((fx= u 12) 102)
+        ((fx= u 13) 100)
+        (t 105)))
+
+;; Every binary row against one generated input. Without AVX2 the expected buffer stays zero and the comparison
+;; still runs, so a scalar leaf that stores anything, or answers with the wrong dispatch value, fails here.
+(def- v256-run-ops ((a int) (b int) (c int) (d int) (e int) (avx i64) (op i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= op 39)
+    bad
+    (let* ((_z1 (v256-zero32 d 0)) (_z2 (v256-zero32 e 0)))
+      (if (fx= avx 1) (v256-ref-op op a b c e) nil)
+      (let* ((got (v256-call-op op a b c d))
+             (ok (and (fx= got avx) (v256-same d e (v256-op-kind op) 0))))
+        (progn (if ok nil (v256-note-bad bad (cat "op" (str op))))
+               (v256-run-ops a b c d e avx (fx+ op 1) (if ok bad (fx+ bad 1))))))))
+;; Every unary row against one generated input; returns (bad . unary), where unary sums the values the leaves
+;; returned. The caller runs this only on the AVX2 path, since these are contract leaves with no scalar arm.
+(def- v256-run-uns ((a int) (d int) (e int) (u i64) (bad i64) (unary i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= u 30)
+    (cons bad unary)
+    (let* ((_z1 (v256-zero32 d 0)) (_z2 (v256-zero32 e 0)))
+      (progn (v256-ref-un u a e)
+             (let* ((got (v256-call-un u a d))
+                    (ok (and (fx= got 1) (v256-same d e (v256-un-kind u) 0))))
+               (progn (if ok nil (v256-note-bad bad (cat "un" (str u))))
+                      (v256-run-uns a d e (fx+ u 1) (if ok bad (fx+ bad 1)) (fx+ unary got))))))))
+;; The full table against each of 2000 generated inputs, four generator modes in turn. Running the rows inside
+;; the loop matters: generating every input first would check only the last one.
+(def- v256-run-main ((a int) (b int) (c int) (d int) (e int) (avx i64) (it i64) (st int) (bad i64) (unary i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= it 2000)
+    (cons bad unary)
+    (let* ((m (mod it 4))
+           (st1 (v256-gen a m st))
+           (st2 (v256-gen b m st1))
+           (st3 (v256-gen c m st2))
+           (bad1 (v256-run-ops a b c d e avx 0 bad))
+           (r (if (fx= avx 1) (v256-run-uns a d e 0 bad1 unary) (cons bad1 unary))))
+      (v256-run-main a b c d e avx (fx+ it 1) st3 (car r) (cdr r)))))
+
+;; Entry point; the exit status carries the verdict as well as the printed line.
+(def main () -> i64 (!io !ffi)
+  (let* ((a (c-malloc 32))
+         (b (c-malloc 32))
+         (c (c-malloc 32))
+         (d (c-malloc 32))
+         (e (c-malloc 32)))
+    (if (or (= a 0) (= b 0) (= c 0) (= d 0) (= e 0))
+      (error "malloc failed")
+      (progn (v256-zero32 a 0) (v256-zero32 b 0) (v256-zero32 d 0)
+             (let* ((off (if (v256-off-p) 1 0))
+                    (_i (guard-ops-init off))
+                    (avx (guard-op0 a b d))
+                    (r (v256-run-main a b c d e avx 0 88172645463325252 0 0)))
+               (print (cat "path=" (if (fx= avx 1) "avx2" "scalar") " bad=" (str (car r)) " unary=" (str (cdr r))))
+               (c-free a) (c-free b) (c-free c) (c-free d) (c-free e)
+               (if (fx= (car r) 0) 0 1))))))

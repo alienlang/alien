@@ -1,0 +1,83 @@
+;;; tests/multi_target/freestanding/hosts_v256/v256_ffi_host.aln
+;;; Pure-Alien host for the live-across-foreign-call module of alien_s_v256_simd_test.
+;;; f_c runs through the guard against the fixed assembly h_c; f_cb/f_loc use the assembly h_cb callback whose
+;;; address comes from h_cb_addr. Both assembly functions fill every YMM register before returning.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-ptr)) -> c-ptr)
+(extern-c h-cb-addr "h_cb_addr" () -> c-ptr)
+(extern-c guard-t-init "guard_t_init" ((off i64)) -> i64)
+(extern-c guard-f-c "guard_f_c" ((a c-ptr) (n i64)) -> i64)
+(extern-c guard-f-cb "guard_f_cb" ((g c-ptr) (a c-ptr) (n i64)) -> i64)
+(extern-c guard-f-loc "guard_f_loc" ((a c-ptr) (n i64)) -> i64)
+
+;; True when ALIEN_NO_AVX2 is set.
+(def- v256-off-p () -> bool !ffi
+  (let* ((buf (c-malloc 20))
+         (_w (ffi-write-bytes buf 20 "ALIEN_NO_AVX2"))
+         (_z (ffi-write-u8 buf 13 0))
+         (v (c-getenv buf))
+         (r (if (= v 0) nil (ffi-read-cstr v 1024))))
+    (c-free buf)
+    (not (null r))))
+
+;; Fill a[i] = i+1 as f32 for i in 0..7.
+(def- v256-fill-a ((a int) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (progn (ffi-write-f32 a (fx* i 4) (f64 (fx+ i 1)))
+           (v256-fill-a a (fx+ i 1)))))
+
+;; Scalar model sum m = 2504 (v[i]=i, four rounds of v[i] += v[(i+1)%18] in lane order, then summed).
+(def- v256-m () -> f64 2504.0)
+
+;; Count f_c lanes where a[i] != 2*(i+1)^2 (or i+1 without AVX2), bit-exact via f32 bits.
+(def- v256-count-bad-fc ((a int) (has bool) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i 8)
+    bad
+    (let* ((got (f64->f32-bits (ffi-read-f32 a (fx* i 4))))
+           (want-val (if has (f64* 2.0 (f64* (f64 (fx+ i 1)) (f64 (fx+ i 1)))) (f64 (fx+ i 1))))
+           (want (f64->f32-bits want-val)))
+      (v256-count-bad-fc a has (fx+ i 1) (if (fx= got want) bad (fx+ bad 1))))))
+
+;; Count f_cb lanes where a[i] != m*(i+1) (or i+1 without AVX2).
+(def- v256-count-bad-cb ((a int) (m f64) (has bool) (i i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i 8)
+    bad
+    (let* ((got (f64->f32-bits (ffi-read-f32 a (fx* i 4))))
+           (want-val (if has (f64* m (f64 (fx+ i 1))) (f64 (fx+ i 1))))
+           (want (f64->f32-bits want-val)))
+      (v256-count-bad-cb a m has (fx+ i 1) (if (fx= got want) bad (fx+ bad 1))))))
+
+;; Run one f_cb/f_loc variant (k=0 assembly callback, k=1 local leaf) and return its bad count.
+(def- v256-run-cb ((a int) (k i64) (m f64) (has bool)) -> i64 !ffi
+  (let* ((_f (v256-fill-a a 0))
+         (q (if (fx= k 0) (guard-f-cb (h-cb-addr) a 4) (guard-f-loc a 4)))
+         (want-q
+           (cond
+             ((not has) -1)
+             ((fx= k 0) 18)
+             (t 50))))
+    (fx+ (if (fx= q want-q) 0 1) (v256-count-bad-cb a m has 0 0))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((a (c-malloc 32)))
+    (if (= a 0)
+      (error "malloc failed")
+      (progn
+        (v256-fill-a a 0)
+        (let* ((off (if (v256-off-p) 1 0))
+               (_init (guard-t-init off))
+               (r (guard-f-c a 7))
+               (has (not (fx= r -1)))
+               (bad1 (v256-count-bad-fc a has 0 0))
+               (bad2 (if (and has (not (fx= r 26))) 1 0))
+               (bad (fx+ bad1 bad2))
+               (bad3 (v256-run-cb a 0 (v256-m) has))
+               (bad4 (v256-run-cb a 1 (v256-m) has))
+               (tot (fx+ bad (fx+ bad3 bad4))))
+          (print (cat "path=" (if has "avx2" "scalar") " bad=" (str tot)))
+          (c-free a)
+          (if (fx= tot 0) 0 1))))))
