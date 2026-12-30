@@ -264,16 +264,40 @@
   (def- upper-alpha? ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
   ;; ASCII lowercase mapping for a byte.
   (def- lower ((b i64)) -> i64 (if (upper-alpha? b) (fx+ b 32) b))
-  ;; RFC 9110 tchar as two 47-bit masks over 33..79 and 80..126.
-  (def- tchar? ((b i64)) -> bool
-    (cond ((fx< b 33) nil) ((fx< b 80) (fx= (fxand (fxshr 140733226923645 (fx- b 33)) 1) 1))
-      ((fx< b 127) (fx= (fxand (fxshr 96757023229951 (fx- b 80)) 1) 1)) (t nil)))
+  ;; RFC 9110 tchar as a static table over ASCII, position for position.
+  ;; The suite pins every byte value against this table, so it cannot drift.
+  (def- tchar? ((b i64)) -> bool (and (fx< b 128) (fx= (byte "00000000000000000000000000000000010111110011011011111111110000000111111111111111111111111110001111111111111111111111111111101010" b) 49)))
   ;; Request method tchar: RFC 9110 tchar excluding '*' (42).
   (def- method-tchar? ((b i64)) -> bool (and (tchar? b) (not (fx= b 42))))
-  ;; Lowercase RFC 3986 scheme continuation byte: [a-z0-9+.-].
-  (def- scheme-char? ((b i64)) -> bool (or (lower-alpha? b) (digit? b) (fx= b 43) (fx= b 45) (fx= b 46)))
+  ;; Lowercase RFC 3986 scheme continuation byte [a-z0-9+.-], as the same
+  ;; kind of static ASCII table. A scan of a few bytes can't pay for ranges.
+  (def- scheme-char? ((b i64)) -> bool (and (fx< b 128) (fx= (byte "00000000000000000000000000000000000000000001011011111111110000000000000000000000000000000000000001111111111111111111111111100000" b) 49)))
+  ;; Host label byte apart from its edge rule: letters, digits and '-', in one
+  ;; table load. The caller still owns where a hyphen may sit.
+  (def- ldh? ((b i64)) -> bool (and (fx< b 128) (fx= (byte "00000000000000000000000000000000000000000000010011111111110000000111111111111111111111111110000001111111111111111111111111100000" b) 49)))
   ;; True at end of input or at comma ','.
   (def- done? ((buf &u8-vec) (i i64) (end i64)) -> bool (or (fx>= i end) (fx= (u8-vec-ref buf i) 44)))
+  ;; Hex nibble or -1, from a static ASCII table storing the nibble plus 49
+  ;; and '0' elsewhere. One load replaces folding and both range tests.
+  (def- hex ((b i64)) -> i64 (if (fx< b 128) (fx- (byte "000000000000000000000000000000000000000000000000123456789:0000000;<=>?@00000000000000000000000000;<=>?@0000000000000000000000000" b) 49) -1))
+  ;; Byte masks over seven bytes in a fixnum word, one lane each. A mask sets
+  ;; bit 7+8k for lane k, so the host scan may jump to the first interesting
+  ;; byte and let its scalar code judge that byte. Constants repeat one byte
+  ;; per lane: 36170086419038336 is 128 in each lane, and a splat is the byte
+  ;; times 282578800148737. Setting each lane's top bit first keeps this
+  ;; subtraction inside its own lane for every splat used here.
+  (def- ge7 ((w i64) (n i64)) -> i64 (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; ASCII lanes in [a, b). A byte above 127 may also light its lane, so a
+  ;; caller that needs the exact set clears or restores those lanes itself.
+  (def- rng7 ((w i64) (a i64) (b i64)) -> i64 (fxand (ge7 w a) (fxxor (ge7 w b) -1)))
+  ;; Exactly the lanes in [a, b): rng7 with every lane above 127 cleared.
+  (def- in7 ((w i64) (a i64) (b i64)) -> i64
+    (fxand (rng7 w a b) (fxxor (fxand w 36170086419038336) -1)))
+  ;; Lanes that are not ASCII letters, bytes above 127 included. Setting bit
+  ;; 5 lands a lane in a-z for exactly the two letter ranges.
+  (def- alpha7 ((w i64)) -> i64
+    (fxor (fxand w 36170086419038336)
+      (fxxor 36170086419038336 (rng7 (fxor w 9042521604759584) 27410143614427489 34757192418294651))))
   ;; First byte at or after i that is not OWS.
   (def- skip ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
     (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (skip buf (fx+ i 1) end) i))
@@ -292,35 +316,38 @@
       (let ((x (fx+ (fx* v 10) (fx- b 48)))) (if (or (fx> x 255) (and (fx> n 0) (fx= v 0))) 256 x))))
   ;; Pack DNS quad count (-1..4, clamped at 4) and uppercase flag (bit 0).
   (def- pack-qu ((quads i64) (up i64)) -> i64 (fxor (fxshl (fx+ (if (fx> quads 4) 4 quads) 1) 1) up))
-  ;; True if byte is an ASCII hex digit [0-9a-fA-F].
-  (def- hex-digit? ((b i64)) -> bool (or (digit? b) (and (fx>= (lower b) 97) (fx<= (lower b) 102))))
   ;; True if buf[i..end) consists solely of ASCII hex digits.
   (def- all-hex? ((buf &u8-vec) (i i64) (end i64)) -> bool (requires (fx<= i end)) (decreases (fx- end i))
-    (cond ((fx= i end) t) ((hex-digit? (u8-vec-ref buf i)) (all-hex? buf (fx+ i 1) end)) (t nil)))
-  ;; Start of the last dot-separated label in buf[e..i).
-  (def- last-label-start ((buf &u8-vec) (i i64) (e i64)) -> i64 (requires (fx>= i 0)) (decreases i)
-    (cond ((fx<= i e) e) ((fx= (u8-vec-ref buf (fx- i 1)) 46) i) (t (last-label-start buf (fx- i 1) e))))
-  ;; True if the last label of DNS host buf[hs..he) is a "0x"/"0X" hex numeric label.
-  (def- hex-last-label? ((buf &u8-vec) (hs i64) (he i64)) -> bool
-    (let ((ls (last-label-start buf he hs)))
-      (and (fx<= (fx+ ls 2) he) (fx= (u8-vec-ref buf ls) 48) (fx= (lower (u8-vec-ref buf (fx+ ls 1))) 120)
-        (all-hex? buf (fx+ ls 2) he))))
+    (cond ((fx= i end) t) ((fx>= (hex (u8-vec-ref buf i)) 0) (all-hex? buf (fx+ i 1) end)) (t nil)))
+  ;; True if the label at buf[ls..he) is a "0x"/"0X" hex numeric label. The
+  ;; host loop knows its current label length, so nobody walks backwards.
+  (def- hex-last-label? ((buf &u8-vec) (ls i64) (he i64)) -> bool
+    (and (fx<= (fx+ ls 2) he) (fx= (u8-vec-ref buf ls) 48) (fx= (lower (u8-vec-ref buf (fx+ ls 1))) 120)
+      (all-hex? buf (fx+ ls 2) he)))
   ;; Scan a DNS/IPv4 host starting at s, stopping at ':', '/', OWS, or end. Returns end position, status (0 ok, -6
   ;; invalid host), and 1 if uppercase seen.
-  (def- host-name-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (n i64) (v i64) (qu i64)) -> (values i64 i64 i64)
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (let ((b (if (fx< i end) (u8-vec-ref buf i) 0)))
-      (cond ((or (fx>= i end) (fx= b 58) (fx= b 47) (fx= b 63) (fx= b 35) (ows? b))
+  (def- host-name-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (n i64) (v i64) (qu i64) (wide i64))
+    -> (values i64 i64 i64) (requires (fx<= i end)) (decreases (fx+ (fx* (fx- end i) 2) wide))
+    (if (and (fx= wide 1) (fx< v 0) (fx<= (fx+ i 7) end) (fx<= n 56) (fx<= (fx- i s) 246))
+      ;; The label already holds a letter or hyphen, so its value stays -1 and
+      ;; the caps cannot bite inside this word. Uppercase in the claimed lanes
+      ;; sets the same flag the scalar step would set.
+      (let* ((w (u8-vec-u56-at buf i)) (msk (alpha7 w)) (k (if (fx= msk 0) 7 (fxshr (i64-ctz msk) 3)))
+          (up (in7 w 18367622009667905 25714670813535067)))
+        (host-name-loop buf (fx+ i k) end s (fx+ n k) v
+          (if (and (fx> up 0) (fx< (fxshr (i64-ctz up) 3) k)) (fxor qu 1) qu) (if (fx= msk 0) 1 0)))
+      (let ((b (if (fx< i end) (u8-vec-ref buf i) 0)))
+        (cond ((or (fx>= i end) (fx= b 58) (fx= b 47) (fx= b 63) (fx= b 35) (ows? b))
           (if (or (fx= i s) (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45)
-              (and (fx>= v 0) (or (fx> v 255) (not (fx= (fx- (fxshr qu 1) 1) 3)))) (hex-last-label? buf s i))
+              (and (fx>= v 0) (or (fx> v 255) (not (fx= (fx- (fxshr qu 1) 1) 3)))) (hex-last-label? buf (fx- i n) i))
             (values i -6 (fxand qu 1)) (values i 0 (fxand qu 1)))) ((fx>= (fx- i s) 253) (values i -6 (fxand qu 1)))
         ((fx= b 46) (if (or (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45)) (values i -6 (fxand qu 1))
             (let ((quads (fx- (fxshr qu 1) 1)))
               (host-name-loop buf (fx+ i 1) end s 0 0
-                (pack-qu (if (and (fx>= quads 0) (fx>= v 0) (fx<= v 255)) (fx+ quads 1) -1) (fxand qu 1))))))
-        ((or (fx>= n 63) (not (or (digit? b) (lower-alpha? b) (upper-alpha? b) (and (fx= b 45) (fx> n 0)))))
+                (pack-qu (if (and (fx>= quads 0) (fx>= v 0) (fx<= v 255)) (fx+ quads 1) -1) (fxand qu 1)) 1))))
+        ((or (fx>= n 63) (not (ldh? b)) (and (fx= b 45) (fx= n 0)))
           (values i -6 (fxand qu 1)))
-        (t (host-name-loop buf (fx+ i 1) end s (fx+ n 1) (octet v n b) (if (upper-alpha? b) (fxor qu 1) qu))))))
+        (t (host-name-loop buf (fx+ i 1) end s (fx+ n 1) (octet v n b) (if (upper-alpha? b) (fxor qu 1) qu) 1))))))
   ;; Scan the IPv4 tail of a bracketed IPv6 address after its first dot.
   (def- ip4-loop ((buf &u8-vec) (i i64) (end i64) (oct i64) (n i64) (v i64)) -> (values i64 i64)
     (requires (fx<= i end)) (decreases (fx- end i))
@@ -335,9 +362,9 @@
   ;; Scan a bracketed RFC 4291 IPv6 address after '['. Returns position after ']' and rc (0 or -7).
   (def- ip6-loop ((buf &u8-vec) (i i64) (end i64) (k i64) (w i64)) -> (values i64 i64) (requires (fx<= i end))
     (decreases (fx- end i))
-    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (c (lower b)))
-      (cond ((and (or (digit? b) (and (fx>= c 97) (fx<= c 102))) (fx< w 65536) (fx< k 30) (not (fx= k 1)))
-          (ip6-loop buf (fx+ i 1) end (fxand k 30) (fx+ (fx* w 16) (fx- c (if (digit? b) 48 87)))))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (h (hex b)))
+      (cond ((and (fx>= h 0) (fx< w 65536) (fx< k 30) (not (fx= k 1)))
+          (ip6-loop buf (fx+ i 1) end (fxand k 30) (fx+ (fx* w 16) h)))
         ((and (fx= b 58) (if (fx> w 1) (fx< k 26) (fx= (fxand k 2) 0)))
           (ip6-loop buf (fx+ i 1) end (fx+ k (if (fx> w 1) 5 1)) 1))
         ((and (fx= b 93) (if (fx= w 1) (fx= (fxand k 3) 2) (or (fx= k 28) (fx= (fxand k 2) 2)))) (values (fx+ i 1) 0))
@@ -378,7 +405,7 @@
     (decreases (fx- end i))
     (if (fx= i end) (values cur i 0) (let ((b (u8-vec-ref buf i)))
         (if (or (fx= b 58) (fx= b 46)) (values cur i b)
-          (let ((c (lower b))) (ip6-read-grp buf (fx+ i 1) end (fx+ (fx* cur 16) (fx- c (if (digit? b) 48 87)))))))))
+          (ip6-read-grp buf (fx+ i 1) end (fx+ (fx* cur 16) (hex b)))))))
   ;; Parse one side (before or after "::") of a validated IPv6 body in buf[i..end). Returns (p0, p1, p2, count,
   ;; next-pos). next-pos < end means "::" starts there.
   (def- ip6-parse-side ((buf &u8-vec) (i i64) (end i64) (cnt i64) (p0 i64) (p1 i64) (p2 i64))
@@ -451,8 +478,8 @@
             93)))))
   ;; Compute canonical byte length and changed flag (0/1) for validated IPv6 buf[hs..he).
   (def- ip6-canon-info ((buf &u8-vec) (hs i64) (he i64)) -> (values i64 i64)
-    (bind (p0 p1 p2) (ip6-parse buf hs he) (bind (bs bl) (ip6-best-run p0 p1 p2 0 8 0 8 1) (let
-          ((clen (ip6-clen-loop p0 p1 p2 0 bs bl 2)) (same (and (fx= (fx- he hs) (ip6-clen-loop p0 p1 p2 0 bs bl 2))
+    (bind (p0 p1 p2) (ip6-parse buf hs he) (bind (bs bl) (ip6-best-run p0 p1 p2 0 8 0 8 1) (let*
+          ((clen (ip6-clen-loop p0 p1 p2 0 bs bl 2)) (same (and (fx= (fx- he hs) clen)
                 (ip6-same-loop buf (fx+ hs 1) he p0 p1 p2 0 bs bl))))
           (values clen (if same 0 1))))))
   ;; First offset in [s..s+3) where buf does not match "://", or -1 if it matches.
@@ -502,7 +529,7 @@
                   ((fx>= (match-sep-off buf se end) 0) (values -4 (match-sep-off buf se end) 0 0 -1 0 0 s))
                   (t (let* ((hs (fx+ se 3)) (ipv6 (and (fx< hs end) (fx= (u8-vec-ref buf hs) 91))))
                       (bind (he hrc hup) (if ipv6 (bind (qe qrc) (ip6-loop buf (fx+ hs 1) end 0 1) (values qe qrc 0))
-                          (host-name-loop buf hs end hs 0 0 2)) (if (fx< hrc 0) (values hrc he 0 0 -1 0 0 s)
+                          (host-name-loop buf hs end hs 0 0 2 1)) (if (fx< hrc 0) (values hrc he 0 0 -1 0 0 s)
                           (let ((has-port (and (fx< he end) (fx= (u8-vec-ref buf he) 58))))
                             (bind (pe prc) (if has-port (port-loop buf (fx+ he 1) end (fx+ he 1) 0) (values he -1))
                               (if (and has-port (fx< prc 0)) (values prc pe 0 0 -1 0 0 s) (let ((q (skip buf pe end)))
@@ -773,14 +800,21 @@
     (let ((adm (admit-flags acao-buf acao-start acao-end flags max-len)))
       (if (fx< adm 0) adm (bind (rc _o info _sl _ho _hl _cl _s) (parse-origin acao-buf acao-start acao-end flags)
           (cond ((fx< rc 0) rc) ((fx= (fxand info 3) 1) 0) (t 1))))))
-  ;; Copy buf[i..e) to dst[wp..), preserving bytes.
+  ;; Copy buf[i..e) to dst[wp..), preserving bytes. The preflight has proved
+  ;; both spans, so the loop may take four proven bytes per turn. A word load
+  ;; would go a little faster and cost far more Wasm than these spans earn.
   (def- copy-bytes ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec (requires (fx<= i e))
     (decreases (fx- e i))
-    (if (fx= i e) dst (copy-bytes (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) buf (fx+ i 1) e)))
-  ;; Copy buf[i..e) to dst[wp..), ASCII-lowercasing uppercase letters.
+    (cond ((fx<= (fx+ i 4) e) (copy-bytes (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) (u8-vec-ref buf (fx+ i 1))) (fx+ wp 2) (u8-vec-ref buf (fx+ i 2))) (fx+ wp 3) (u8-vec-ref buf (fx+ i 3))) (fx+ wp 4) buf (fx+ i 4) e))
+      ((fx= i e) dst)
+      (t (copy-bytes (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) buf (fx+ i 1) e))))
+  ;; Copy buf[i..e) to dst[wp..), ASCII-lowercasing uppercase letters, four
+  ;; proven bytes per turn as above.
   (def- copy-lower ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec (requires (fx<= i e))
     (decreases (fx- e i))
-    (if (fx= i e) dst (copy-lower (u8-vec-set dst wp (lower (u8-vec-ref buf i))) (fx+ wp 1) buf (fx+ i 1) e)))
+    (cond ((fx<= (fx+ i 4) e) (copy-lower (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp (lower (u8-vec-ref buf i))) (fx+ wp 1) (lower (u8-vec-ref buf (fx+ i 1)))) (fx+ wp 2) (lower (u8-vec-ref buf (fx+ i 2)))) (fx+ wp 3) (lower (u8-vec-ref buf (fx+ i 3)))) (fx+ wp 4) buf (fx+ i 4) e))
+      ((fx= i e) dst)
+      (t (copy-lower (u8-vec-set dst wp (lower (u8-vec-ref buf i))) (fx+ wp 1) buf (fx+ i 1) e))))
   ;; Shared emitter room and size check: O(1) bounds/window/max-len/room before match.
   (def- room-check ((adm i64) (size i64) (dlen i64) (wp i64)) -> i64
     (cond ((not (and (size? size) (size? wp) (fx<= wp dlen))) -1) ((fx< adm 0) adm) ((fx> size (fx- dlen wp)) -18)
@@ -855,14 +889,19 @@
     (let ((rc (room-check (admit-list buf start end flags max-len max-items) size dlen wp)))
       (if (fx< rc 0) rc
         (let ((n (list-size-loop buf start end flags max-items 0 0))) (cond ((fx< n 0) n) ((fx= n size) n) (t -1))))))
-  ;; Write every item of a validated #token list separated by ", ".
+  ;; End of an item the preflight already validated. Such an item holds no
+  ;; OWS or comma, so the first of those bytes ends it and no predicate runs.
+  (def- item-end ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx< i end) (let ((b (u8-vec-ref buf i))) (if (or (fx= b 44) (ows? b)) i (item-end buf (fx+ i 1) end))) i))
+  ;; Write every item of a validated #token list separated by ", ". The check
+  ;; above judged every byte, so this pass only finds the item boundaries.
   (def- emit-list-loop ((dst !u8-vec) (wp i64) (buf &u8-vec) (pos i64) (end i64) (flags i64) (first bool)) -> !u8-vec
     (requires (fx<= pos end)) (decreases (fx- end pos))
     (let ((p (elem-start buf pos end flags)))
-      (if (fx= p end) dst (bind (te q _w) (list-item buf p end flags)
-          (let* (((d0 !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+      (if (fx= p end) dst (let* ((te (item-end buf p end)) (q (skip buf te end))
+              ((d0 !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
               (w0 (if first wp (fx+ wp 2))) ((d1 !u8-vec) (copy-bytes d0 w0 buf p te)) (w1 (fx+ w0 (fx- te p))))
-            (if (fx= q end) d1 (emit-list-loop d1 w1 buf (fx+ q 1) end flags nil)))))))
+            (if (fx= q end) d1 (emit-list-loop d1 w1 buf (fx+ q 1) end flags nil))))))
   ;; Emit canonical CORS #token list at dst[wp..wp+size). dst untouched on error.
   (def cors-emit-list-into
     ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-items i64) (size i64) (dst !u8-vec) (wp i64))

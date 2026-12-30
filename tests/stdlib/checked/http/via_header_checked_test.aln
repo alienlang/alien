@@ -438,8 +438,34 @@
 (def- contains-line? ((text str) (s str) (i i64)) -> bool
   (cond ((fx> (fx+ i (len s)) (len text)) nil) ((equal (sub text i (fx+ i (len s))) s) t) (t (contains-line? text s (fx+ i 1)))))
 
+;; Boundaries of the word-wide name scan and the boundary-only emitter. A bad
+;; host keeps its first bad offset when the token scan finishes it, comments
+;; carry commas and escaped parentheses across copy turns, and tabs sit where
+;; the emitter expects its separators.
+(def- fast-paths () -> i64
+  (let* ((l56 (rep "a" 56 "")) (l63 (rep "a" 63 "")))
+    (progn
+      (host (cat l56 ".example.com:8080") 0 1)
+      (host (cat "aBCDEFGHIJ.example.com") 0 0)
+      (host "[0123:4567:89ab:cdef:ABCD:EF01::]:443" 1 1)
+      (no "1 [::g]" 0 -9 5)
+      (good (cat "1 " l63 "a!proxy, 1 b") 0 2 0 0 0 0 0 2 70 12
+        (cat "1 " l63 "a!proxy, 1 b") (cat "1 " l63 "a!proxy, 1 b"))
+      (no (cat "1 " l63 "a:80") 0 -8 65)
+      (good "HTTP/1.1\tproxy-a.example.com:8080\t(one, two \\(three\\) (four) \\\\ end),\t1.1 b (x)" 0
+        2 2 2 1 0 1 9 24 6
+        "HTTP/1.1 proxy-a.example.com:8080 (one, two \\(three\\) (four) \\\\ end), 1.1 b (x)"
+        "HTTP/1.1 proxy-a.example.com:8080, 1.1 b")
+      (good "1 abc,1 defg,1 hijkl,1 mnopqrst,1 uvwxyzabc (12345678)" 0 5 1 1 0 0 0 2 3 6
+        "1 abc, 1 defg, 1 hijkl, 1 mnopqrst, 1 uvwxyzabc (12345678)"
+        "1 abc, 1 defg, 1 hijkl, 1 mnopqrst, 1 uvwxyzabc")
+      (good "1.1 a (one \\) two), 1.1 b (three \\( four)" 0 2 2 1 0 0 0 4 1 6
+        "1.1 a (one \\) two), 1.1 b (three \\( four)" "1.1 a, 1.1 b")
+      (good ",,1.1 a (x,y), ,1.1 b,," 1 2 1 1 0 0 0 6 1 7 "1.1 a (x,y), 1.1 b" "1.1 a, 1.1 b")
+      0)))
+
 ;; Conformance suite for every optimization mode and target.
 (def main () -> str
   (progn (accepted) (refused) (arguments) (short-meta 0) (raw-slots) (reuse) (hops 0) (hops 3) (loops) (messages 0 "")
-    (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (lengths) (stress)
+    (fast-paths) (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (lengths) (stress)
     "VIA_HEADER_CHECKED_OK ALL_TESTS_PASSED"))

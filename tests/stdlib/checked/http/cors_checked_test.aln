@@ -1136,10 +1136,40 @@
     (i64-vec-make 10 1152921504606846976) (i64-vec-make 10 -1152921504606846977)
     (c/cors-meta-new) (c/cors-item-new) (u8-vec-make 40 170) 0) 7))
 
+;; Boundaries of the table predicates, the word-wide host label scan and the
+;; boundary-only list emitter. Labels sit on both sides of the word scan's
+;; entry caps, uppercase lands inside and just past a claimed word, and list
+;; items cross every copy turn with tabs and empty elements around them.
+(def- test-fast-paths () -> i64
+  (let* ((l56 (rep "a" 56 "")) (l63 (rep "a" 63 ""))
+         (h253 (cat l63 "." l63 "." l63 "." (rep "b" 61 ""))))
+    (progn
+      (orig-ok (cat "https://" l56 ".example.com") 0 3 -1 5 8 68 0 (cat "https://" l56 ".example.com"))
+      (orig-ok (cat "https://" l63 ".example.com") 0 3 -1 5 8 75 0 (cat "https://" l63 ".example.com"))
+      (orig-ok (cat "https://" h253 ":8443") 0 3 8443 5 8 253 16 (cat "https://" h253 ":8443"))
+      (orig-bad (cat "https://" l63 "a.com") 0 -6 71)
+      (orig-bad (cat "https://" h253 "b") 0 -6 261)
+      (orig-ok "https://aBCDEFGHIJ.example.com" 0 3 -1 5 8 22 32 "https://abcdefghij.example.com")
+      (orig-ok "https://abcdefghIJ.example.com" 0 3 -1 5 8 22 32 "https://abcdefghij.example.com")
+      (orig-ok "https://abcdefghij.EXAMPLE.com" 0 3 -1 5 8 22 32 "https://abcdefghij.example.com")
+      (orig-bad "https://abcdefgh.0x7f" 0 -6 21)
+      (orig-bad "https://abcdefgh.0x" 0 -6 19)
+      (orig-ok "https://abcdefgh.0xg" 0 3 -1 5 8 12 0 "https://abcdefgh.0xg")
+      (orig-ok "a+b-c.d9://host-name.example:0" 0 3 0 8 11 17 16 "a+b-c.d9://host-name.example:0")
+      (orig-bad "a_b://host.example" 0 -4 1)
+      (orig-ok "https://[0123:4567:89ab:cdef:ABCD:EF01::]" 0 3 -1 5 8 33 40
+        "https://[123:4567:89ab:cdef:abcd:ef01::]")
+      (orig-bad "https://[::g]" 0 -7 11)
+      (list-ok "abc, defg,\thijkl , mnopqrst, uvwxyzabc" 0 5 0 32 "abc, defg, hijkl, mnopqrst, uvwxyzabc")
+      (list-ok ",,abcd, ,efghi\t,," 2 2 0 33 "abcd, efghi")
+      (list-ok "a!#$%&'*+-.^_`|~9, b" 0 2 0 0 "a!#$%&'*+-.^_`|~9, b")
+      (list-bad "abcdefgh, ij@kl" 0 9 -14 12)
+      0)))
+
 ;; Conformance suite for every optimization mode and target.
 (def main () -> str
   (progn
     (test-origins) (test-creds) (test-max-age) (test-req-method)
     (test-lists) (test-security-policy) (test-slots-and-args)
-    (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (stress)
+    (test-fast-paths) (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (stress)
     "CORS_CHECKED_OK ALL_TESTS_PASSED"))

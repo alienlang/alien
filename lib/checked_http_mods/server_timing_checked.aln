@@ -112,12 +112,10 @@
   (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; Fold ASCII only; obs-text is not a token byte.
   (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-  ;; RFC 9110 tchar, shared by all three kinds of tokens.
-  (def- tchar? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122)) (fx= b 33) (fx= b 35) (fx= b 36)
-        (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45)
-        (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; RFC 9110 tchar, shared by all three kinds of tokens, as a static table
+  ;; over ASCII. These names and values run a few bytes, so one table load per
+  ;; byte beats the range and punctuation chain, and the suite pins each byte.
+  (def- tchar? ((b i64)) -> bool (and (fx< b 128) (fx= (byte "00000000000000000000000000000000010111110011011011111111110000000111111111111111111111111110001111111111111111111111111111101010" b) 49)))
   ;; qdtext plus the two structural bytes; quote/escape are processed separately.
   (def- quoted-byte? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
   ;; Each byte scanner is bounded by this slice, not the underlying vector.
@@ -126,33 +124,50 @@
   ;; Find the first non-token byte without consuming a separator.
   (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64
     (if (and (fx< p end) (tchar? (u8-vec-ref src p))) (token-end src (fx+ p 1) end) p))
-  ;; Return the first position past a closing quote, or the bad byte position.
-  (def- quoted-end ((src &u8-vec) (p i64) (end i64) (pair? bool)) -> i64
-    (cond ((fx>= p end) (fault 7 end))
+  ;; First position past a closing quote and the canonical size, counting the
+  ;; size in this same pass. A redundant quoted-pair contributes one byte and
+  ;; an escape the canonical form keeps contributes two; faults size zero.
+  (def- quoted-end ((src &u8-vec) (p i64) (end i64) (pair? bool) (size i64)) -> (values i64 i64)
+    (cond ((fx>= p end) (values (fault 7 end) 0))
           (t (let ((b (u8-vec-ref src p)))
-               (cond ((and (not pair?) (fx= b 34)) (fx+ p 1))
-                     ((quoted-byte? b) (quoted-end src (fx+ p 1) end (and (not pair?) (fx= b 92))))
-                     (t (fault 7 p)))))))
+               (cond ((and (not pair?) (fx= b 34)) (values (fx+ p 1) size))
+                     ((quoted-byte? b)
+                      (quoted-end src (fx+ p 1) end (and (not pair?) (fx= b 92))
+                        (cond (pair? (fx+ size (if (or (fx= b 34) (fx= b 92)) 2 1)))
+                              ((fx= b 92) size) (t (fx+ size 1)))))
+                     (t (values (fault 7 p) 0)))))))
+  ;; Past the closing quote of a validated quoted-string, escape state only.
+  (def- quoted-skip ((src &u8-vec) (p i64) (end i64) (pair? bool)) -> i64
+    (cond ((fx>= p end) end) (pair? (quoted-skip src (fx+ p 1) end nil))
+          ((fx= (u8-vec-ref src p) 34) (fx+ p 1))
+          (t (quoted-skip src (fx+ p 1) end (fx= (u8-vec-ref src p) 92)))))
+  ;; End of a validated value, for the walks that only need its boundary.
+  (def- bare-value-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (fx= (u8-vec-ref src p) 34)) (quoted-skip src (fx+ p 1) end nil)
+      (token-end src p end)))
   ;; OWS around '=' is permitted, but '=' itself is required.
   (def- value-start ((src &u8-vec) (p i64) (end i64)) -> i64
     (let ((q (skip-ows src p end)))
       (if (and (fx< q end) (fx= (u8-vec-ref src q) 61)) (skip-ows src (fx+ q 1) end) (fault 6 q))))
-  ;; A value is a nonempty token or a possibly empty quoted-string.
-  (def- value-end ((src &u8-vec) (p i64) (end i64)) -> i64
-    (cond ((fx>= p end) (fault 7 end))
-          ((fx= (u8-vec-ref src p) 34) (quoted-end src (fx+ p 1) end nil))
-          (t (let ((q (token-end src p end))) (if (fx= p q) (fault 7 p) q)))))
-  ;; Recognize only the exact known names, using checked spans and ASCII fold.
+  ;; A value is a nonempty token or a possibly empty quoted-string. Its exact
+  ;; canonical size comes back with its end, so sizing needs no second walk.
+  (def- value-end ((src &u8-vec) (p i64) (end i64)) -> (values i64 i64)
+    (cond ((fx>= p end) (values (fault 7 end) 0))
+          ((fx= (u8-vec-ref src p) 34) (quoted-end src (fx+ p 1) end nil 2))
+          (t (let ((q (token-end src p end)))
+               (if (fx= p q) (values (fault 7 p) 0) (values q (fx- q p)))))))
+  ;; Recognize only the exact known names in a nonempty checked span, with ASCII fold.
   (def- kind ((src &u8-vec) (p i64) (end i64)) -> i64
     (let ((n (fx- end p)))
-      (cond ((and (fx= n 3) (fx= (lower (u8-vec-ref src p)) 100)
-                  (fx= (lower (u8-vec-ref src (fx+ p 1))) 117)
-                  (fx= (lower (u8-vec-ref src (fx+ p 2))) 114)) 1)
-            ((and (fx= n 4) (fx= (lower (u8-vec-ref src p)) 100)
-                  (fx= (lower (u8-vec-ref src (fx+ p 1))) 101)
-                  (fx= (lower (u8-vec-ref src (fx+ p 2))) 115)
-                  (fx= (lower (u8-vec-ref src (fx+ p 3))) 99)) 2)
-            (t 0))))
+      ;; Both known names start with 'd', so most extension names leave here.
+      (cond
+        ((not (fx= (lower (u8-vec-ref src p)) 100)) 0)
+        ((and (fx= n 3) (fx= (lower (u8-vec-ref src (fx+ p 1))) 117)
+              (fx= (lower (u8-vec-ref src (fx+ p 2))) 114)) 1)
+        ((and (fx= n 4) (fx= (lower (u8-vec-ref src (fx+ p 1))) 101)
+              (fx= (lower (u8-vec-ref src (fx+ p 2))) 115)
+              (fx= (lower (u8-vec-ref src (fx+ p 3))) 99)) 2)
+        (t 0))))
 
   ;; A digit must follow state -2 (start) or 100 (just after the decimal dot).
   ;; -1 denotes an integer; 10/1/0 are the remaining fractional weights.
@@ -160,60 +175,75 @@
     (cond ((or (fx= weight -2) (fx= weight 100)) (fault 8 p))
           ((fx= weight -1) (fx* n 1000)) (t n)))
   ;; Mode 0 is a token, 1 a quoted string and 2 a pending quoted-pair byte.
-  ;; Decode and validate in wire order, stopping at the first strict fault.
-  (def- duration-loop ((src &u8-vec) (p i64) (end i64) (mode i64) (n i64) (weight i64)) -> i64
-    (cond ((fx>= p end) (if (fx= mode 0) (number-end n weight p) (fault 7 end)))
+  ;; Decode and validate in wire order, stopping at the first strict fault, and
+  ;; return the value's end and canonical size with the number. A valid quoted
+  ;; duration holds only digits and a dot, so each of its escapes is redundant
+  ;; and the size is the two quotes plus one byte per digit or dot.
+  (def- duration-loop ((src &u8-vec) (p i64) (end i64) (mode i64) (n i64) (weight i64) (size i64))
+    -> (values i64 i64 i64)
+    (cond ((fx>= p end) (if (fx= mode 0) (values (number-end n weight p) p size) (values (fault 7 end) 0 0)))
           (t (let ((b (u8-vec-ref src p)))
                (cond
-                 ((and (fx= mode 1) (fx= b 34)) (number-end n weight p))
-                 ((and (fx> mode 0) (not (quoted-byte? b))) (fault 7 p))
-                 ((and (fx= mode 1) (fx= b 92)) (duration-loop src (fx+ p 1) end 2 n weight))
+                 ((and (fx= mode 1) (fx= b 34)) (values (number-end n weight p) (fx+ p 1) size))
+                 ((and (fx> mode 0) (not (quoted-byte? b))) (values (fault 7 p) 0 0))
+                 ((and (fx= mode 1) (fx= b 92)) (duration-loop src (fx+ p 1) end 2 n weight size))
                  ((and (fx= mode 0) (not (tchar? b)))
-                  (if (fx= weight -2) (fault 7 p) (number-end n weight p)))
+                  (values (if (fx= weight -2) (fault 7 p) (number-end n weight p)) p size))
                  (t (let* ((digit (fx- b 48)) (after (if (fx= mode 2) 1 mode)))
                       (cond
-                        ((and (fx= b 46) (fx= weight -1)) (duration-loop src (fx+ p 1) end after (fx* n 1000) 100))
-                        ((or (fx< digit 0) (fx> digit 9)) (fault 8 p))
+                        ((and (fx= b 46) (fx= weight -1))
+                         (duration-loop src (fx+ p 1) end after (fx* n 1000) 100 (fx+ size 1)))
+                        ((or (fx< digit 0) (fx> digit 9)) (values (fault 8 p) 0 0))
                         ((fx< weight 0)
-                         (if (fx> n 99999999999999) (fault 9 p)
-                           (duration-loop src (fx+ p 1) end after (fx+ (fx* n 10) digit) -1)))
-                        ((and (fx= weight 0) (not (fx= digit 0))) (fault 8 p))
-                        (t (duration-loop src (fx+ p 1) end after (fx+ n (fx* weight digit)) (fx/ weight 10)))))))))))
+                         (if (fx> n 99999999999999) (values (fault 9 p) 0 0)
+                           (duration-loop src (fx+ p 1) end after (fx+ (fx* n 10) digit) -1 (fx+ size 1))))
+                        ((and (fx= weight 0) (not (fx= digit 0))) (values (fault 8 p) 0 0))
+                        (t (duration-loop src (fx+ p 1) end after (fx+ n (fx* weight digit))
+                             (cond ((fx= weight 100) 10) ((fx= weight 10) 1) (t 0)) (fx+ size 1)))))))))))
   ;; Select the quoted or token numeric grammar without reading past end.
-  (def- duration ((src &u8-vec) (p i64) (end i64)) -> i64
-    (cond ((fx>= p end) (fault 7 end))
-          ((fx= (u8-vec-ref src p) 34) (duration-loop src (fx+ p 1) end 1 0 -2))
-          (t (duration-loop src p end 0 0 -2))))
+  (def- duration ((src &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
+    (cond ((fx>= p end) (values (fault 7 end) 0 0))
+          ((fx= (u8-vec-ref src p) 34) (duration-loop src (fx+ p 1) end 1 0 -2 2))
+          (t (duration-loop src p end 0 0 -2 0))))
 
   ;; Compare equal-length names with just one moving cursor.
   (def- same-name? ((src &u8-vec) (p i64) (end i64) (delta i64)) -> bool
     (if (fx= p end) t
       (let* ((a (u8-vec-ref src p)) (b (u8-vec-ref src (fx+ p delta))))
         (if (fx= (lower a) (lower b)) (same-name? src (fx+ p 1) end delta) nil))))
-  ;; Rewalk only already validated parameters, at most MAX-PARAMS - 1 of them.
+  ;; Rewalk only already validated parameters, at most MAX-PARAMS - 1 of
+  ;; them, finding boundaries without judging their bytes a second time.
   (def- duplicate? ((src &u8-vec) (p i64) (stop i64) (ns i64) (ne i64)) -> bool
     (let ((semi (skip-ows src p stop)))
       (if (fx= semi stop) nil
         (let* ((a (skip-ows src (fx+ semi 1) stop)) (b (token-end src a stop)) (n (fx- b a)))
           (or (and (fx= n (fx- ne ns)) (same-name? src a b (fx- ns a)))
-              (duplicate? src (value-end src (value-start src b stop) stop) stop ns ne))))))
-  ;; Finish a single parameter. Strict dur faults precede later wire faults.
-  (def- param-end ((src &u8-vec) (vs i64) (end i64) (k i64) (flags i64)) -> i64
-    (cond ((fx< vs 0) vs)
+              (duplicate? src (bare-value-end src (value-start src b stop) stop) stop ns ne))))))
+  ;; Finish a single parameter, with its value size. Strict dur faults precede
+  ;; later wire faults, and the duration scan itself supplies the boundary, so
+  ;; a valid duration is never scanned again as an ordinary value.
+  (def- param-end ((src &u8-vec) (vs i64) (end i64) (k i64) (flags i64)) -> (values i64 i64)
+    (cond ((fx< vs 0) (values vs 0))
           ((and (fx= k 1) (flagged? flags 2))
-           (let ((d (duration src vs end))) (if (fx< d 0) d (value-end src vs end))))
+           (bind (d ve vsize) (duration src vs end) (if (fx< d 0) (values d 0) (values ve vsize))))
           (t (value-end src vs end))))
-  ;; Scan a metric's tail. Success packs its syntax end and observed-name mask.
-  (def- params ((src &u8-vec) (base i64) (p i64) (end i64) (flags i64) (left i64) (seen i64)) -> i64
+  ;; Scan a metric's tail once. Success packs its syntax end and observed-name
+  ;; mask, and carries the canonical size of the parameters it just judged, so
+  ;; the wire-size and emit preflights never walk the tail again.
+  (def- params ((src &u8-vec) (base i64) (p i64) (end i64) (flags i64) (left i64) (seen i64) (size i64))
+    -> (values i64 i64)
     (let ((s (skip-ows src p end)))
-      (cond ((or (fx= s end) (fx= (u8-vec-ref src s) 44)) (fx+ (fx* p 4) seen))
-            ((not (fx= (u8-vec-ref src s) 59)) (fault 6 s))
-            ((fx= left 0) (fault 4 s))
+      (cond ((or (fx= s end) (fx= (u8-vec-ref src s) 44)) (values (fx+ (fx* p 4) seen) size))
+            ((not (fx= (u8-vec-ref src s) 59)) (values (fault 6 s) 0))
+            ((fx= left 0) (values (fault 4 s) 0))
             (t (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end)))
-                 (cond ((fx= ns ne) (fault 6 ns))
-                       ((and (flagged? flags 4) (duplicate? src base s ns ne)) (fault 10 ns))
-                       (t (let* ((k (kind src ns ne)) (ve (param-end src (value-start src ne end) end k flags)))
-                            (if (fx< ve 0) ve (params src base ve end flags (fx- left 1) (fxor seen k)))))))))))
+                 (cond ((fx= ns ne) (values (fault 6 ns) 0))
+                       ((and (flagged? flags 4) (duplicate? src base s ns ne)) (values (fault 10 ns) 0))
+                       (t (let ((k (kind src ns ne)))
+                            (bind (ve vsize) (param-end src (value-start src ne end) end k flags)
+                            (if (fx< ve 0) (values ve 0)
+                              (params src base ve end flags (fx- left 1) (fxor seen k)
+                                (fx+ size (fx+ 2 (fx+ (fx- ne ns) vsize))))))))))))))
 
   ;; Lenient list recipients ignore empty elements; strict readers stop on ',' .
   (def- list-head ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
@@ -239,12 +269,13 @@
              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
                (i64-vec-set out 0 0) 1 count) 2 fs) 3 fe) 4 end) 5 seen))
             ((fx= count mm) (validation-fault out -3 s))
-            (t (let* ((ne (token-end src s end)) (r (if (fx= ne s) (fault 6 s) (params src ne ne end flags mp 0))))
-                 (if (fx< r 0) (validation-fault out (status r) (offset r))
-                   (let* ((e (fx/ r 4)) (next (list-next src e end flags)))
+            (t (let ((ne (token-end src s end)))
+                 (bind (r _size) (if (fx= ne s) (values (fault 6 s) 0) (params src ne ne end flags mp 0 0))
+                   (if (fx< r 0) (validation-fault out (status r) (offset r))
+                     (let* ((e (fxshr r 2)) (next (list-next src e end flags)))
                      (if (fx< next 0) (validation-fault out (status next) (offset next))
                        (validate-loop src next end flags mm mp (fx+ count 1)
-                         (if (fx= count 0) s fs) (if (fx= count 0) e fe) (fxor seen (fxand r 3)) out)))))))))
+                         (if (fx= count 0) s fs) (if (fx= count 0) e fe) (fxor seen (fxand r 3)) out))))))))))
   ;; Validate one complete header slice before exposing any successful metadata.
   (def server-timing-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64)
                                   (ml i64) (mm i64) (mp i64) (out !i64-vec)) -> !i64-vec
@@ -267,10 +298,10 @@
         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 6 (if desc 1 0)) 7 ds) 8 de)
           9 (if (and desc (fx= (u8-vec-ref src ds) 34)) 1 0)))
       (let* ((ns (skip-ows src (fx+ (skip-ows src p end) 1) end)) (ne (token-end src ns end))
-             (k (kind src ns ne)) (vs (value-start src ne end)) (ve (value-end src vs end))
+             (k (kind src ns ne)) (vs (value-start src ne end)) (ve (bare-value-end src vs end))
              (first-desc (and (fx= k 2) (fx< ds 0))))
         (extract src ve end (if (and (fx= k 1) (fx= dur -2))
-                             (let ((d (duration src vs ve))) (if (fx< d 0) -1 d)) dur)
+                             (bind (d _ve _vsize) (duration src vs ve) (if (fx< d 0) -1 d)) dur)
           (if first-desc vs ds) (if first-desc ve de) out))))
   ;; Iterate validated metrics, also refusing malformed local syntax independently.
   (def server-timing-next-metric-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (mp i64) (out !i64-vec)) -> !i64-vec
@@ -280,13 +311,14 @@
           (let ((s (list-head src pos end flags)))
             (cond ((fx< s 0) (iter-status m 12 (status s) (offset s)))
                   ((fx= s end) (iter-status m 12 0 end))
-                  (t (let* ((ne (token-end src s end)) (r (if (fx= ne s) (fault 6 s) (params src ne ne end flags mp 0))))
-                       (if (fx< r 0) (iter-status m 12 (status r) (offset r))
-                         (let* ((e (fx/ r 4)) (next (list-next src e end flags)))
+                  (t (let ((ne (token-end src s end)))
+                       (bind (r _size) (if (fx= ne s) (values (fault 6 s) 0) (params src ne ne end flags mp 0 0))
+                         (if (fx< r 0) (iter-status m 12 (status r) (offset r))
+                           (let* ((e (fxshr r 2)) (next (list-next src e end flags)))
                            (if (fx< next 0) (iter-status m 12 (status next) (offset next))
                              (extract src ne e -2 -1 -1
                                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 12 1 next)
-                                 1 s) 2 ne) 10 ne) 11 e)))))))))))))
+                                 1 s) 2 ne) 10 ne) 11 e))))))))))))))
   ;; Iterate a metric's raw parameters without allocating or decoding to a new buffer.
   (def server-timing-next-param-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len out) 7) out
@@ -296,13 +328,13 @@
             (cond ((fx= s end) (iter-status m 6 0 end))
                   ((not (fx= (u8-vec-ref src s) 59)) (iter-status m 6 -6 s))
                   (t (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end))
-                            (vs (if (fx= ns ne) (fault 6 ns) (value-start src ne end)))
-                            (ve (param-end src vs end (kind src ns ne) flags)))
+                            (vs (if (fx= ns ne) (fault 6 ns) (value-start src ne end))))
+                       (bind (ve _vsize) (if (fx< vs 0) (values vs 0) (param-end src vs end (kind src ns ne) flags))
                        (if (fx< ve 0) (iter-status m 6 (status ve) (offset ve))
                          (let ((after (skip-ows src ve end)))
                            (if (and (fx< after end) (not (fx= (u8-vec-ref src after) 59))) (iter-status m 6 -6 after)
                              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 6 1 ve)
-                               1 ns) 2 ne) 3 vs) 4 ve) 5 (if (fx= (u8-vec-ref src vs) 34) 1 0)))))))))))))
+                               1 ns) 2 ne) 3 vs) 4 ve) 5 (if (fx= (u8-vec-ref src vs) 34) 1 0))))))))))))))
 
   ;; Redundant quoted-pairs lose one byte; every other wire byte is retained.
   (def- quoted-size ((src &u8-vec) (p i64) (end i64) (size i64)) -> i64
@@ -314,21 +346,15 @@
   ;; Exact byte count of a previously validated value.
   (def- value-size ((src &u8-vec) (vs i64) (ve i64)) -> i64
     (if (fx= (u8-vec-ref src vs) 34) (quoted-size src (fx+ vs 1) (fx- ve 1) 2) (fx- ve vs)))
-  ;; Exact size of a previously validated metric tail.
-  (def- params-size ((src &u8-vec) (p i64) (end i64) (n i64)) -> i64
-    (if (fx= p end) n
-      (let* ((ns (skip-ows src (fx+ (skip-ows src p end) 1) end)) (ne (token-end src ns end))
-             (vs (value-start src ne end)) (ve (value-end src vs end)))
-        (params-size src ve end (fx+ n (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))))
   ;; Refuse lists and give the exact canonical size of one metric.
   (def server-timing-metric-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)) -> i64
     (if (not (and (span? src start end) (policy? flags mp))) -1
       (let* ((ns (skip-ows src start end)) (ne (token-end src ns end)))
         (if (fx= ns ne) -6
-          (let ((r (params src ne ne end flags mp 0)))
+          (bind (r size) (params src ne ne end flags mp 0 (fx- ne ns))
             (cond ((fx< r 0) (status r))
-                  ((not (fx= (skip-ows src (fx/ r 4) end) end)) -6)
-                  (t (params-size src ne (fx/ r 4) (fx- ne ns)))))))))
+                  ((not (fx= (skip-ows src (fxshr r 2) end) end)) -6)
+                  (t size)))))))
   ;; Refuse a missing parameter or extra syntax after its value.
   (def server-timing-param-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
     (if (not (and (span? src start end) (policy? flags 0))) -1
@@ -336,10 +362,10 @@
         (if (or (fx= s end) (not (fx= (u8-vec-ref src s) 59))) -6
           (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end)))
             (if (fx= ns ne) -6
-              (let* ((vs (value-start src ne end)) (ve (param-end src vs end (kind src ns ne) flags)))
+              (bind (ve vsize) (param-end src (value-start src ne end) end (kind src ns ne) flags)
                 (cond ((fx< ve 0) (status ve))
                       ((not (fx= (skip-ows src ve end) end)) -6)
-                      (t (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))))))))
+                      (t (fx+ 2 (fx+ (fx- ne ns) vsize)))))))))))
   ;; Check all destination arithmetic before measuring or writing.
   (def- window? ((wp i64) (dlen i64)) -> bool (and (fx>= wp 0) (fx>= dlen wp)))
   ;; Consistent error precedence: bad args, then wire syntax, then capacity.
@@ -350,20 +376,28 @@
   ;; Check a standalone parameter against a logical destination length.
   (def server-timing-emit-param-check ((src &u8-vec) (start i64) (end i64) (flags i64) (wp i64) (dlen i64)) -> i64
     (if (window? wp dlen) (room (server-timing-param-wire-size src start end flags) wp dlen) -1))
-  ;; Copy one previously checked token, optionally folding its ASCII letters.
+  ;; Copy a previously checked span, optionally folding its ASCII letters.
+  ;; Plain spans take four proven bytes per turn, while folded names run a few
+  ;; bytes and keep the scalar shape.
   (def- copy-token ((src &u8-vec) (p i64) (end i64) (fold bool) (dst !u8-vec) (w i64)) -> !u8-vec
-    (if (fx= p end) dst
-      (let ((b (u8-vec-ref src p)))
-        (copy-token src (fx+ p 1) end fold (u8-vec-set dst w (if fold (lower b) b)) (fx+ w 1)))))
-  ;; Interpret quoted-pairs and only escape bytes that need it in canonical form.
+    (cond ((and (not fold) (fx<= (fx+ p 4) end))
+           (copy-token src (fx+ p 4) end fold (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst w (u8-vec-ref src p)) (fx+ w 1) (u8-vec-ref src (fx+ p 1))) (fx+ w 2) (u8-vec-ref src (fx+ p 2))) (fx+ w 3) (u8-vec-ref src (fx+ p 3))) (fx+ w 4)))
+          ((fx= p end) dst)
+          (t (let ((b (u8-vec-ref src p)))
+               (copy-token src (fx+ p 1) end fold (u8-vec-set dst w (if fold (lower b) b)) (fx+ w 1))))))
+  ;; First backslash in a validated quoted body, or its end. Everything before
+  ;; it is canonical as it stands, which makes it one plain copy.
+  (def- escape-at ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (not (fx= (u8-vec-ref src p) 92))) (escape-at src (fx+ p 1) end) p))
+  ;; Copy each unescaped run whole, then interpret the quoted-pair that ended
+  ;; it and keep only the escapes canonical form needs.
   (def- write-quoted ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
-    (cond ((fx= p end) (u8-vec-set dst w 34))
-          ((fx= (u8-vec-ref src p) 92)
-           (let ((b (u8-vec-ref src (fx+ p 1))))
-             (if (or (fx= b 34) (fx= b 92))
-               (write-quoted src (fx+ p 2) end (u8-vec-set (u8-vec-set dst w 92) (fx+ w 1) b) (fx+ w 2))
-               (write-quoted src (fx+ p 2) end (u8-vec-set dst w b) (fx+ w 1)))))
-          (t (write-quoted src (fx+ p 1) end (u8-vec-set dst w (u8-vec-ref src p)) (fx+ w 1)))))
+    (let* ((q (escape-at src p end)) ((d !u8-vec) (copy-token src p q nil dst w)) (at (fx+ w (fx- q p))))
+      (if (fx= q end) (u8-vec-set d at 34)
+        (let ((b (u8-vec-ref src (fx+ q 1))))
+          (if (or (fx= b 34) (fx= b 92))
+            (write-quoted src (fx+ q 2) end (u8-vec-set (u8-vec-set d at 92) (fx+ at 1) b) (fx+ at 2))
+            (write-quoted src (fx+ q 2) end (u8-vec-set d at b) (fx+ at 1)))))))
   ;; Serialize one validated parameter without touching the rest of the window.
   (def- write-param ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (dst !u8-vec) (w i64)) -> !u8-vec
     (let* ((at (fx+ (fx+ w 1) (fx- ne ns)))
@@ -372,12 +406,13 @@
       (if (fx= (u8-vec-ref src vs) 34)
         (write-quoted src (fx+ vs 1) (fx- ve 1) (u8-vec-set d v 34) (fx+ v 1))
         (copy-token src vs ve nil d v))))
-  ;; Serialize a validated parameter sequence; the preflight bounds all writes.
+  ;; Serialize a validated parameter sequence; the preflight bounds all writes
+  ;; and judged every byte, so this pass only finds the boundaries it needs.
   (def- write-params ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
     (let ((s (skip-ows src p end)))
       (if (fx= s end) dst
         (let* ((ns (skip-ows src (fx+ s 1) end)) (ne (token-end src ns end))
-               (vs (value-start src ne end)) (ve (value-end src vs end))
+               (vs (value-start src ne end)) (ve (bare-value-end src vs end))
                (next (fx+ w (fx+ 2 (fx+ (fx- ne ns) (value-size src vs ve))))))
           (write-params src ve end (write-param src ns ne vs ve dst w) next)))))
   ;; Emit atomically into a caller-owned destination or return it untouched.

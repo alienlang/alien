@@ -244,11 +244,36 @@
 (def early-refusals () -> i64
   (refuse (u8-vec-make 1048578 64) 10000 (i64-vec-make 6 0)))
 
+;; The size counted during validation must equal the bytes the boundary-only
+;; writer emits, for quoted durations, redundant escapes and runs on both
+;; sides of a copy turn. Duplicates are still found past a quoted separator.
+(def- fast-emit? ((s str) (want str)) -> bool
+  (let* ((b (wire s 3)) (e (fx+ 3 (len s))) (n (len want))
+         (out (st/server-timing-emit-metric-into b 3 e 7 16 (u8-vec-make (fx+ n 4) 165) 2 (fx+ n 2))))
+    (and (fx= (st/server-timing-metric-wire-size b 3 e 7 16) n)
+         (matches? out 2 want 0) (fx= (u8-vec-ref out 1) 165) (fx= (u8-vec-ref out (fx+ n 2)) 165))))
+;; Fast-path boundaries across sizing, extraction, duplicates and emission.
+(def- fast-paths? () -> bool
+  (let* ((s "a;desc=\"x;y,z\";DESC=q") (b (wire s 2)) (e (fx+ 2 (len s)))
+         (m (st/server-timing-validate-into b 2 e 4 100 5 16 (i64-vec-make 6 88)))
+         (t "render;desc=\"a;b,c\";dur=12.8") (tb (wire t 0))
+         (it (st/server-timing-next-metric-into tb 0 (len t) 7 16 (i64-vec-make 13 88))))
+    (and (fast-emit? "m;DuR=\"1\\.2500\";desc=\"\\a\\b\"" "m;dur=\"1.2500\";desc=\"ab\"")
+         (fast-emit? "m;desc=\"abc\\qdefgh\\\"ijk\\\\lmnopq\"" "m;desc=\"abcqdefgh\\\"ijk\\\\lmnopq\"")
+         (fast-emit? "abcd;efghi=jklmnopqrst;desc=\"12345678\"" "abcd;efghi=jklmnopqrst;desc=\"12345678\"")
+         (fast-emit? "m ; d = 1 ; du = 2 ; descx = 3 ; dur = 4 " "m;d=1;du=2;descx=3;dur=4")
+         (fast-emit? "m;dur=0.001000;desc=\"\"" "m;dur=0.001000;desc=\"\"")
+         (fx= (st/server-timing-meta-ref m 0) -10) (fx= (st/server-timing-meta-ref m 4) 17)
+         (fx= (st/server-timing-metric-ref it 0) 1) (fx= (st/server-timing-metric-ref it 4) 12)
+         (fx= (st/server-timing-metric-ref it 5) 800) (fx= (st/server-timing-metric-ref it 7) 12)
+         (fx= (st/server-timing-metric-ref it 8) 19)
+         (fx= (st/server-timing-param-wire-size (wire ";dur=\"\\1\\.\\5\"" 0) 0 13 2) 10))))
+
 ;; Pure conformance entrypoint shared by native, AArch64 and compact Wasm.
 (def main () -> str
   (cond ((not (and (faults? 0) (faults? 3))) "FAIL diagnostics")
         ((not (iterators?)) "FAIL iterators") ((not (policies?)) "FAIL policies")
-        ((not (emitters?)) "FAIL emitters") ((not (bytes? 0)) "FAIL byte classes")
+        ((not (emitters?)) "FAIL emitters") ((not (fast-paths?)) "FAIL fast paths") ((not (bytes? 0)) "FAIL byte classes")
         ((not (fx= (gc-probe 2) 0)) "FAIL workspace")
         ((not (fx= (scale-shape 0 5000) 5000)) "FAIL distinct metric stress")
         (t "SERVER_TIMING_CHECKED_OK ALL_TESTS_PASSED")))

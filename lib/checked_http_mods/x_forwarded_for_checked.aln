@@ -129,13 +129,16 @@
   (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   ;; ASCII-only lowercase, used for hex and unknown.
   (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-  ;; Hex nibble or -1 for a non-hex byte.
+  ;; Hex nibble or -1 for a non-hex byte. Setting bit 5 folds the two letter
+  ;; ranges together, so two unsigned range tests replace folding by hand.
   (def- hex ((c i64)) -> i64
-    (let ((l (lower c)))
-      (cond ((digit? c) (fx- c 48)) ((and (fx>= l 97) (fx<= l 102)) (fx- l 87)) (t -1))))
+    (cond ((u64< (fx- c 48) 10) (fx- c 48))
+      ((u64< (fx- (fxor c 32) 97) 6) (fx+ (fx- (fxor c 32) 97) 10)) (t -1)))
   ;; Address terminator (not a colon, which belongs to IPv6).
   (def- stop? ((c i64)) -> bool (or (ws? c) (fx= c 44) (fx= c 93)))
   ;; Read the current byte or a synthetic comma at end, never reading outside span.
+  ;; The IPv6 loop spells this load out, since its cursor is already known
+  ;; to sit inside the admitted span and the call cost real time there.
   (def- current ((b &u8-vec) (p i64) (e i64)) -> i64
     (if (and (fx>= p 0) (fx< p e) (fx< p (u8-vec-len b))) (u8-vec-ref b p) 44))
 
@@ -200,32 +203,36 @@
     (or (fx= (fxand ab 65280) 32512) (fx= (fxand ab 65280) 2560)
         (and (fx>= ab 44048) (fx<= ab 44063)) (fx= ab 49320) (fx= ab 43518)
         (fx= (fxor ab cd) 0)))
-  ;; Exactly the specified IPv4 private ranges, not Python's broader is_private.
-  (def- private4? ((a i64) (b i64) (c i64) (d i64)) -> bool
-    (private-pair? (fx+ (fx* a 256) b) (fx+ (fx* c 256) d)))
-
-  ;; IPv4 dotted quad (also IPv6 dotted tail). acc is checked before multiplying;
-  ;; leading zero detection is local, with exact first offending digit offsets.
-  (def- v4-loop ((b &u8-vec) (s i64) (p i64) (e i64) (f i64) (br bool) (kind i64) (policy i64)
-                 (a i64) (bb i64) (cc i64) (groups i64) (v i64) (n i64) (m !i64-vec)) -> !i64-vec
+  ;; IPv4 dotted quad (also IPv6 dotted tail). Finished octets pack into acc
+  ;; one byte each, which is exactly the two halves private-pair? wants, and
+  ;; g packs the flags, policy, kind, bracket state and finished groups. The current octet
+  ;; starts at 1 and grows by a digit at a time, so its magnitude carries the
+  ;; digit count: 1 is empty, 10 is a lone zero, and 1255 is the largest
+  ;; legal octet. That keeps the loop's live values inside the optimizer's
+  ;; register budget while every fault keeps its exact first offset.
+  (def- v4-loop ((b &u8-vec) (s i64) (p i64) (e i64) (g i64)
+                 (acc i64) (v i64) (m !i64-vec)) -> !i64-vec
     (decreases (fx- e p))
-    (let ((c (current b p e)))
+    (let ((c (if (fx< p e) (u8-vec-ref b p) 44)))
       (cond ((digit? c)
-             (cond ((and (fx> n 0) (fx= v 0)) (bad m -7 p))
-                   ((or (fx>= n 3) (fx> (fx+ (fx* v 10) (fx- c 48)) 255)) (bad m -6 p))
-                   (t (v4-loop b s (fx+ p 1) e f br kind policy a bb cc groups
-                               (fx+ (fx* v 10) (fx- c 48)) (fx+ n 1) m))))
+             (let ((w (fx+ (fx* v 10) (fx- c 48))))
+               (cond ((fx= v 10) (bad m -7 p))
+                     ((fx> w 1255) (bad m -6 p))
+                     (t (v4-loop b s (fx+ p 1) e g acc w m)))))
             ((fx= c 46)
-             (if (or (fx= n 0) (fx>= groups 3)) (bad m -6 p)
-               (v4-loop b s (fx+ p 1) e f br kind policy
-                        (if (fx= groups 0) v a) (if (fx= groups 1) v bb)
-                        (if (fx= groups 2) v cc) (fx+ groups 1) 0 0 m)))
-            ((or (stop? c) (and (fx= kind 1) (fx= c 58)))
-             (if (or (not (fx= groups 3)) (fx= n 0)) (bad m -6 p)
-               (address-end b s p e f br kind
-                 (if (or (fx= policy 3) (and (fx= policy 1) (private4? a bb cc v))
-                         (and (fx= policy 2) (fx= (fxor a (fxor bb cc)) 0) (fx<= v 1))) 1 0) m)))
+             (if (or (fx= v 1) (fx>= g 1536)) (bad m -6 p)
+               (v4-loop b s (fx+ p 1) e (fx+ g 512) (fx+ (fx* acc 256) (octet-of v)) 1 m)))
+            ((or (stop? c) (and (fx= (fxand g 192) 64) (fx= c 58)))
+             (if (or (fx< g 1536) (fx= v 1)) (bad m -6 p)
+               (let ((policy (fxand (fxshr g 4) 3)) (last (octet-of v)))
+                 (address-end b s p e (fxand g 15) (fx> (fxand g 256) 0) (fxand (fxshr g 6) 3)
+                   (if (or (fx= policy 3)
+                           (and (fx= policy 1) (private-pair? (fxshr acc 8) (fx+ (fx* (fxand acc 255) 256) last)))
+                           (and (fx= policy 2) (fx= acc 0) (fx<= last 1))) 1 0) m))))
             (t (bad m -5 p)))))
+  ;; The octet inside v4-loop's magnitude encoding, for a nonempty octet.
+  (def- octet-of ((v i64)) -> i64
+    (cond ((fx>= v 1000) (fx- v 1000)) ((fx>= v 100) (fx- v 100)) (t (fx- v 10))))
 
   ;; IPv6 native private prefix, shared by hex and mixed dotted-tail forms.
   (def- private-head? ((head i64)) -> bool
@@ -238,16 +245,17 @@
   ;; Store explicit hextets in three <=48-bit fixnums (three groups per word).
   ;; Slot writes are disjoint; absent groups stay zero, with no heap allocation.
   (def- pack-group ((word i64) (slot i64) (n i64) (v i64)) -> i64
-    (if (fx= (fx/ n 3) slot)
-      (fxor word (fxshl v (fx* (fxmod n 3) 16))) word))
+    ;; n runs 0..7 here, so comparisons place it without dividing per group.
+    (if (fx= (cond ((fx< n 3) 0) ((fx< n 6) 1) (t 2)) slot)
+      (fxor word (fxshl v (fx* (fx- n (fx* slot 3)) 16))) word))
 
   ;; Read an exact expanded hextet, inserting 8-n zeros at the compression index.
   (def- hextet ((i i64) (n i64) (comp i64) (a i64) (bb i64) (cc i64)) -> i64
     (let* ((gap (fx- 8 n))
            (j (if (or (fx< comp 0) (fx< i comp)) i (fx- i gap))))
       (if (and (fx>= comp 0) (fx>= i comp) (fx< i (fx+ comp gap))) 0
-        (fxand (fxshr (case (fx/ j 3) (0 a) (1 bb) (else cc))
-                      (fx* (fxmod j 3) 16)) 65535))))
+        (let ((slot (cond ((fx< j 3) 0) ((fx< j 6) 1) (t 2))))
+          (fxand (fxshr (case slot (0 a) (1 bb) (else cc)) (fx* (fx- j (fx* slot 3)) 16)) 65535)))))
 
   ;; Expanded /96 policy: native private=3, mapped=1, all-zero prefix=2, public=0.
   ;; The same six value hextets classify hex and dotted IPv4 tails identically.
@@ -267,15 +275,16 @@
                  (n i64) (comp i64) (v i64) (digits i64) (gs i64)
                  (a i64) (bb i64) (cc i64) (m !i64-vec)) -> !i64-vec
     (decreases (fx- e p))
-    (let* ((c (current b p e)) (h (hex c)))
+    (let* ((c (if (fx< p e) (u8-vec-ref b p) 44)) (h (hex c)))
       (cond ((fx>= h 0)
              (if (or (fx>= digits 4) (fx>= n 8)) (bad m -8 p)
                (v6-loop b s (fx+ p 1) e f br n comp (fx+ (fx* v 16) h)
                         (fx+ digits 1) gs a bb cc m)))
             ((fx= c 46)
              (cond ((or (fx= digits 0) (if (fx< comp 0) (not (fx= n 6)) (fx>= n 6))) (bad m -8 p))
-                   (t (v4-loop b s gs e f br 2
-                        (v6-policy (fx+ n 2) comp a bb cc) 0 0 0 0 0 0 m))))
+                   (t (v4-loop b s gs e
+                        (fx+ f (fx+ (fx* (v6-policy (fx+ n 2) comp a bb cc) 16) (fx+ 128 (if br 256 0))))
+                        0 1 m))))
             ((fx= c 58)
              (let* ((nn (if (fx> digits 0) (fx+ n 1) n))
                     (aa (pack-group a 0 n v)) (bbb (pack-group bb 1 n v))
@@ -328,7 +337,7 @@
              (if (fx= (fxand f 1) 0) (bad m -10 s)
                (v6-loop b (fx+ s 1) (fx+ s 1) e f t 0 -1 0 0 (fx+ s 1) 0 0 0 m)))
             ((fx= (family b s e 5) 2) (v6-loop b s s e f nil 0 -1 0 0 s 0 0 0 m))
-            (t (v4-loop b s s e f nil 1 1 0 0 0 0 0 0 m)))))
+            (t (v4-loop b s s e (fx+ f 80) 0 1 m)))))
 
   ;; Find next nonempty entry, skipping empty elements only under flag 4.
   (def- next-loop ((b &u8-vec) (p i64) (e i64) (f i64) (m !i64-vec)) -> !i64-vec
@@ -434,33 +443,33 @@
                           (selected out (i64-vec-ref v 0) (i64-vec-ref v 1)
                                         (i64-vec-ref v 2) (i64-vec-ref v 3)))))))))
 
-  ;; Copy/lowercase a validated span to disjoint output; self-tail loop only.
+  ;; Copy and lowercase a validated span to disjoint output. Addresses run
+  ;; short, and unrolling this loop only grows the -O2 Wasm module.
   (def- copy-loop ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (n i64)) -> !u8-vec
     (decreases n)
     (if (fx= n 0) dst
       (copy-loop (u8-vec-set dst wp (lower (u8-vec-ref b p))) (fx+ wp 1) b (fx+ p 1) (fx- n 1))))
-  ;; Copy the validated original port digits (already canonical decimal).
-  (def- emit-one ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (n i64) (port i64) (kind i64)) -> !u8-vec
-    (let* ((br (and (fx= kind 2) (fx> port 0)))
-           ((d !u8-vec) (if br (u8-vec-set dst wp 91) dst))
-           (ipwp (if br (fx+ wp 1) wp))
-           ((d2 !u8-vec) (copy-loop d ipwp b p n)) (after (fx+ ipwp n)))
-      (if (fx= port 0) d2
-        (let* (((d3 !u8-vec) (if br (u8-vec-set d2 after 93) d2))
-               (colon (if br (fx+ after 1) after))
-               ((d4 !u8-vec) (u8-vec-set d3 colon 58)))
-          (copy-loop d4 (fx+ colon 1) b (fx+ (fx+ p n) (if br 2 1)) (port-width port))))))
-  ;; Canonical write pass, reached only after complete validation and capacity.
-  (def- emit-loop ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (f i64) (first bool) (m !i64-vec)) -> !u8-vec
+  ;; End of an entry the validation already accepted, which OWS or a comma
+  ;; ends. An address, its brackets and port, or "unknown" holds neither.
+  (def- bare-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (decreases (fx- e p))
+    (if (fx< p e)
+      (let ((c (u8-vec-ref b p))) (if (or (ws? c) (fx= c 44)) p (bare-end b (fx+ p 1) e)))
+      p))
+  ;; Canonical write pass, reached only after complete validation and
+  ;; capacity. A validated entry is already canonical apart from letter case,
+  ;; brackets and port included, so this pass trims OWS, drops the empty
+  ;; elements validation allowed, and copies each entry whole. It never parses
+  ;; an address the validator has just judged.
+  (def- emit-loop ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (first bool)) -> !u8-vec
     (decreases (fx- (fx+ e 1) p))
-    (let (((r !i64-vec) (next-loop b p e f m)))
-      (if (fx= (i64-vec-ref r 6) 1) dst
-        (let* ((off (i64-vec-ref r 0)) (n (i64-vec-ref r 1)) (port (i64-vec-ref r 2))
-               (kind (i64-vec-ref r 3)) (next (i64-vec-ref r 5))
-               ((d !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
-               (w (if first wp (fx+ wp 2)))
-               ((d2 !u8-vec) (emit-one d w b off n port kind)))
-          (emit-loop d2 (fx+ w (wire-size n port kind)) b next e f nil r)))))
+    (let ((q (skip b p e)))
+      (cond ((fx= q e) dst)
+        ((fx= (u8-vec-ref b q) 44) (emit-loop dst wp b (fx+ q 1) e first))
+        (t (let* ((te (bare-end b q e))
+                  ((d !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+                  (w (if first wp (fx+ wp 2))))
+             (emit-loop (copy-loop d w b q (fx- te q)) (fx+ w (fx- te q)) b te e nil))))))
   ;; Atomic canonical emitter. room must be in [0,dlen-wp] BEFORE any scan;
   ;; pass exact canonical size, or a safe upper bound. dst untouched on errors.
   (def xff-emit-canonical-into ((dst !u8-vec) (wp i64) (room i64) (b &u8-vec) (s i64) (e i64)
@@ -469,4 +478,4 @@
                (fx> room (fx- (u8-vec-len dst) wp))) dst)
           (t (let (((r !i64-vec) (xff-validate-into b s e f ml me m)))
                (if (or (fx< (xff-meta-rc r) 0) (fx> (xff-meta-canon-len r) room)) dst
-                 (emit-loop dst wp b s e f t r)))))))
+                 (emit-loop dst wp b s e t)))))))

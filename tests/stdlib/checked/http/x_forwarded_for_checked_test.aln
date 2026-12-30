@@ -472,9 +472,30 @@
 ;; Check metadata, iterator and forbid policy for every boundary spelling.
 (def oracle-spellings ((s str)) -> i64 (spelling-loop s 0 0))
 
+;; One canonical emission from the boundary-only write pass, canaries included.
+(def- emit-ok ((s str) (f i64) (want str)) -> i64
+  (let* ((b (bytes s)) (n (x/xff-canonical-size b 0 (len s) f 1000 10 (x/xff-meta-new)))
+         ((d !u8-vec) (x/xff-emit-canonical-into (u8-vec-make (fx+ n 2) 170) 1 n b 0 (len s) f 1000 10 (x/xff-meta-new))))
+    (progn (eqn n (len want)) (output-eq d 1 want 0) (eqn (u8-vec-ref d 0) 170)
+           (eqn (u8-vec-ref d (fx+ n 1)) 170))))
+;; Fast-path boundaries: entries are copied whole after validation, hex letters
+;; stop at f in either case, and private policy reads groups from every slot.
+(def test-fast-paths () -> i64
+  (progn
+    (emit-ok " 203.0.113.195\t,\t[2001:DB8:85A3::8A2E:370:7334]:443 , UNKNOWN " 3
+      "203.0.113.195, [2001:db8:85a3::8a2e:370:7334]:443, unknown")
+    (emit-ok ",,1.2.3.4, ,::ffff:192.0.2.128,," 4 "1.2.3.4, ::ffff:192.0.2.128")
+    (emit-ok "1:2:3:4:5:6:7:8" 0 "1:2:3:4:5:6:7:8")
+    (emit-ok "ABCD:EF01:2345:6789:ABCD:EF01:2345:6789" 0 "abcd:ef01:2345:6789:abcd:ef01:2345:6789")
+    (err "::g" 0 1000 10 -5 2) (err "::G" 0 1000 10 -5 2)
+    (eqn (rc "fc00::1" 8) -14) (eqn (rc "fe80::1" 8) -14) (eqn (rc "::ffff:a00:1" 8) -14)
+    (eqn (rc "::ffff:10.0.0.1" 8) -14) (eqn (rc "::10.0.0.1" 8) 0)
+    (eqn (rc "1:2:3:4:5:6:7:8" 8) 0) (eqn (rc "::1" 8) -14) (eqn (rc "::2" 8) 0)
+    (eqn (rc "203.0.113.195" 0) 0) (eqn (rc "203.0.113.195x" 0) -5) 0))
+
 ;; Run the whole conformance family, including low-stack target stress.
 (def main () -> str
   (progn (test-errors) (test-v4) (test-v6) (test-private) (test-spellings) (test-meta)
          (test-private-counts) (test-resolver) (test-iterator) (test-empty-iterator)
-         (test-emitter) (test-stress) (gc-probe 2))
+         (test-emitter) (test-fast-paths) (test-stress) (gc-probe 2))
   "X_FORWARDED_FOR_CHECKED_OK ALL_TESTS_PASSED")
