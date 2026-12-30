@@ -1,0 +1,435 @@
+;;; tests/tooling/stack_depth_fixtures/fixtures.aln -- Assembly objects for the stack-depth verifier.
+;;;
+;;; These fixtures carry the instruction idioms the verifier has to accept or reject in objects that a
+;;; real assembler wrote, with real sections, symbols and relocations rather than the synthetic tables
+;;; the suite builds byte by byte. The idioms are the ones that found bugs: unoptimized %rbp frames
+;;; that spill arguments and address-taken locals, red-zone leaves, a %rsp-derived buffer base, and
+;;; the CET and stack-protector forms. put-src and vol-src answer the driver's flags through __CET__
+;;; and __SSP_STRONG__, so assembling them with -fcf-protection=full really does add endbr64, and
+;;; -fstack-protector-strong really does add the canary.
+;;;
+;;; What they can't do is notice a compiler changing its code generation, since no compiler chooses
+;;; these instructions. The suite says so where it uses them, and keeps the named GCC and Clang rows
+;;; because the two drivers still have to accept the flags and write objects the verifier can read.
+
+(module stack_depth_fixtures.fixtures
+  (export put-src vol-src nest-src abort-src redzone-leaf-src redzone-buf-src redzone-alias-src
+          loc-src spilled-src array-src)
+
+  ;; A caller that passes the address of its own local, in unoptimized %rbp-frame shape. The fixture
+  ;; answers the driver's own flags: __CET__ adds endbr64 at each entry, and __SSP_STRONG__ adds the
+  ;; %fs:40 canary, its check, and the __stack_chk_fail call, so one text serves the plain, CET and
+  ;; stack-protector rows of the matrix.
+  (def put-src () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.globl put"
+        "\t.type put,@function"
+        "put:"
+        "#ifdef __CET__"
+        "\tendbr64"
+        "#endif"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tmov %rdi,-8(%rbp)"
+        "\tmov %rsi,-16(%rbp)"
+        "\tmov -8(%rbp),%rax"
+        "\tmov -16(%rbp),%rdx"
+        "\tmov %rdx,(%rax)"
+        "\tnop"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size put,.-put"
+        "\t.globl f"
+        "\t.type f,@function"
+        "f:"
+        "#ifdef __CET__"
+        "\tendbr64"
+        "#endif"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "#ifdef __SSP_STRONG__"
+        "\tsub $32,%rsp"
+        "\tmov %rdi,-24(%rbp)"
+        "\tmov %fs:40,%rax"
+        "\tmov %rax,-8(%rbp)"
+        "\txor %eax,%eax"
+        "\tmov -24(%rbp),%rdx"
+        "\tlea -16(%rbp),%rax"
+        "\tmov %rdx,%rsi"
+        "\tmov %rax,%rdi"
+        "\tcall put"
+        "\tmov -16(%rbp),%rax"
+        "\tadd $1,%rax"
+        "\tmov -8(%rbp),%rdx"
+        "\tsub %fs:40,%rdx"
+        "\tje .Lput_ok"
+        "\tcall __stack_chk_fail@PLT"
+        ".Lput_ok:"
+        "\tleave"
+        "\tret"
+        "#else"
+        "\tsub $16,%rsp"
+        "\tmov %rdi,-24(%rbp)"
+        "\tlea -8(%rbp),%rax"
+        "\tmov -24(%rbp),%rdx"
+        "\tmov %rdx,%rsi"
+        "\tmov %rax,%rdi"
+        "\tcall put"
+        "\tmov -8(%rbp),%rax"
+        "\tadd $1,%rax"
+        "\tleave"
+        "\tret"
+        "#endif"
+        "\t.size f,.-f"
+        "")
+      "\n"))
+
+  ;; A call chain whose middle frame holds a volatile local that it passes by address, with the same
+  ;; CET and stack-protector responses as put-src. Only the middle frame carries a canary, so the
+  ;; protected form reaches an external call from exactly two functions.
+  (def vol-src () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.globl c"
+        "\t.type c,@function"
+        "c:"
+        "#ifdef __CET__"
+        "\tendbr64"
+        "#endif"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tmov %rdi,-8(%rbp)"
+        "\tmov -8(%rbp),%rax"
+        "\tmov (%rax),%eax"
+        "\tadd $1,%eax"
+        "\tmov -8(%rbp),%rdx"
+        "\tmov %eax,(%rdx)"
+        "\tmov -8(%rbp),%rax"
+        "\tmov (%rax),%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size c,.-c"
+        "\t.globl b"
+        "\t.type b,@function"
+        "b:"
+        "#ifdef __CET__"
+        "\tendbr64"
+        "#endif"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "#ifdef __SSP_STRONG__"
+        "\tsub $32,%rsp"
+        "\tmov %edi,-20(%rbp)"
+        "\tmov %fs:40,%rax"
+        "\tmov %rax,-8(%rbp)"
+        "\txor %eax,%eax"
+        "\tmov -20(%rbp),%eax"
+        "\tmov %eax,-12(%rbp)"
+        "\tlea -12(%rbp),%rax"
+        "\tmov %rax,%rdi"
+        "\tcall c"
+        "\tmov -8(%rbp),%rdx"
+        "\tsub %fs:40,%rdx"
+        "\tje .Lvol_ok"
+        "\tcall __stack_chk_fail@PLT"
+        ".Lvol_ok:"
+        "\tleave"
+        "\tret"
+        "#else"
+        "\tsub $16,%rsp"
+        "\tmov %edi,-20(%rbp)"
+        "\tmov -20(%rbp),%eax"
+        "\tmov %eax,-4(%rbp)"
+        "\tlea -4(%rbp),%rax"
+        "\tmov %rax,%rdi"
+        "\tcall c"
+        "\tleave"
+        "\tret"
+        "#endif"
+        "\t.size b,.-b"
+        "\t.globl a"
+        "\t.type a,@function"
+        "a:"
+        "#ifdef __CET__"
+        "\tendbr64"
+        "#endif"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tsub $16,%rsp"
+        "\tmov %edi,-4(%rbp)"
+        "\tmov -4(%rbp),%eax"
+        "\tmov %eax,%edi"
+        "\tcall b"
+        "\tadd $1,%eax"
+        "\tleave"
+        "\tret"
+        "\t.size a,.-a"
+        "")
+      "\n"))
+
+  ;; Three unoptimized %rbp frames in a call chain, each spilling its argument below %rbp.
+  (def nest-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl c"
+        ".type c,@function"
+        "c:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " mov %edi,-4(%rbp)"
+        " mov -4(%rbp),%eax"
+        " add $1,%eax"
+        " pop %rbp"
+        " ret"
+        ".size c,.-c"
+        ".globl b"
+        ".type b,@function"
+        "b:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " sub $16,%rsp"
+        " mov %edi,-4(%rbp)"
+        " mov -4(%rbp),%eax"
+        " mov %eax,%edi"
+        " call c"
+        " add $1,%eax"
+        " leave"
+        " ret"
+        ".size b,.-b"
+        ".globl a"
+        ".type a,@function"
+        "a:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " sub $16,%rsp"
+        " mov %edi,-4(%rbp)"
+        " mov -4(%rbp),%eax"
+        " mov %eax,%edi"
+        " call b"
+        " add $1,%eax"
+        " leave"
+        " ret"
+        ".size a,.-a"
+        "")
+      "\n"))
+
+  ;; A framed function whose only call is the external abort, reached through the PLT.
+  (def abort-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl a"
+        ".type a,@function"
+        "a:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " call abort@PLT"
+        ".size a,.-a"
+        "")
+      "\n"))
+
+  ;; An optimized leaf that keeps a 15-word volatile array in the red zone and touches both ends, so
+  ;; the verifier has to count all 120 bytes it never allocated.
+  (def redzone-leaf-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl rz"
+        ".type rz,@function"
+        "rz:"
+        " mov %rdi,-120(%rsp)"
+        " lea 1(%rdi),%rax"
+        " mov %rax,-8(%rsp)"
+        " mov -120(%rsp),%rax"
+        " add -8(%rsp),%rax"
+        " ret"
+        ".size rz,.-rz"
+        "")
+      "\n"))
+
+  ;; A leaf that takes the address of a 100-byte red-zone buffer and walks it with an index. The base
+  ;; comes from %rsp at run time, which is exactly the access the verifier must fail closed on.
+  (def redzone-buf-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl g"
+        ".type g,@function"
+        "g:"
+        " lea -112(%rsp),%rdx"
+        " xor %eax,%eax"
+        ".L1: mov %dil,(%rdx,%rax)"
+        " add $1,%rax"
+        " cmp $100,%rax"
+        " jne .L1"
+        " movsbl 50(%rdx),%eax"
+        " ret"
+        ".size g,.-g"
+        "")
+      "\n"))
+
+  ;; The same %rsp-derived base without the loop: one store and one load through the alias.
+  (def redzone-alias-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl redzone_alias"
+        ".type redzone_alias,@function"
+        "redzone_alias:"
+        " lea -112(%rsp),%rax"
+        " mov %rdi,(%rax)"
+        " mov (%rax),%rax"
+        " ret"
+        ".size redzone_alias,.-redzone_alias"
+        "")
+      "\n"))
+
+  ;; Unoptimized address-taken locals: a spilled &y written through and then passed on, plus a
+  ;; three-word struct local whose fields go through a spilled pointer before the struct itself is
+  ;; passed by address.
+  (def loc-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl put"
+        ".type put,@function"
+        "put:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " mov %rdi,-8(%rbp)"
+        " mov %rsi,-16(%rbp)"
+        " mov -8(%rbp),%rax"
+        " mov -16(%rbp),%rdx"
+        " mov %rdx,(%rax)"
+        " nop"
+        " pop %rbp"
+        " ret"
+        ".size put,.-put"
+        ".globl use_s"
+        ".type use_s,@function"
+        "use_s:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " mov %rdi,-8(%rbp)"
+        " mov -8(%rbp),%rax"
+        " mov (%rax),%rdx"
+        " add $1,%rdx"
+        " mov -8(%rbp),%rax"
+        " mov %rdx,8(%rax)"
+        " mov -8(%rbp),%rax"
+        " mov 8(%rax),%rax"
+        " pop %rbp"
+        " ret"
+        ".size use_s,.-use_s"
+        ".globl f_loc"
+        ".type f_loc,@function"
+        "f_loc:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " sub $32,%rsp"
+        " mov %rdi,-40(%rbp)"
+        " movq $0,-8(%rbp)"
+        " lea -8(%rbp),%rax"
+        " mov %rax,-16(%rbp)"
+        " mov -16(%rbp),%rax"
+        " mov -40(%rbp),%rdx"
+        " mov %rdx,(%rax)"
+        " mov -40(%rbp),%rax"
+        " add $1,%rax"
+        " mov %rax,%rsi"
+        " lea -8(%rbp),%rax"
+        " mov %rax,%rdi"
+        " call put"
+        " mov -8(%rbp),%rax"
+        " leave"
+        " ret"
+        ".size f_loc,.-f_loc"
+        ".globl f_st"
+        ".type f_st,@function"
+        "f_st:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " sub $48,%rsp"
+        " mov %rdi,-56(%rbp)"
+        " lea -32(%rbp),%rax"
+        " mov %rax,-40(%rbp)"
+        " mov -40(%rbp),%rax"
+        " mov -56(%rbp),%rdx"
+        " mov %rdx,(%rax)"
+        " mov -40(%rbp),%rax"
+        " mov -56(%rbp),%rdx"
+        " add $1,%rdx"
+        " mov %rdx,8(%rax)"
+        " mov -40(%rbp),%rax"
+        " mov -56(%rbp),%rdx"
+        " add $2,%rdx"
+        " mov %rdx,16(%rax)"
+        " lea -32(%rbp),%rax"
+        " mov %rax,%rdi"
+        " call use_s"
+        " add -16(%rbp),%rax"
+        " leave"
+        " ret"
+        ".size f_st,.-f_st"
+        "")
+      "\n"))
+
+  ;; One int local, its address spilled to the frame, and a store through that spilled pointer.
+  (def spilled-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl f_sp"
+        ".type f_sp,@function"
+        "f_sp:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " movl $0,-4(%rbp)"
+        " lea -4(%rbp),%rax"
+        " mov %rax,-16(%rbp)"
+        " mov -16(%rbp),%rax"
+        " movl $1,(%rax)"
+        " mov -4(%rbp),%eax"
+        " pop %rbp"
+        " ret"
+        ".size f_sp,.-f_sp"
+        "")
+      "\n"))
+
+  ;; A four-int local array indexed by masked arguments, so both accesses are disp(%rbp,%rax,4)
+  ;; with a negative displacement.
+  (def array-src () -> str
+    (string-join
+      (list
+        ".text"
+        ".globl f_arr"
+        ".type f_arr,@function"
+        "f_arr:"
+        " push %rbp"
+        " mov %rsp,%rbp"
+        " sub $32,%rsp"
+        " mov %edi,-36(%rbp)"
+        " mov %esi,-40(%rbp)"
+        " movl $0,-16(%rbp)"
+        " movl $1,-12(%rbp)"
+        " movl $2,-8(%rbp)"
+        " movl $3,-4(%rbp)"
+        " mov -36(%rbp),%eax"
+        " and $3,%eax"
+        " cltq"
+        " movl $42,-16(%rbp,%rax,4)"
+        " mov -40(%rbp),%eax"
+        " and $3,%eax"
+        " cltq"
+        " mov -16(%rbp,%rax,4),%eax"
+        " leave"
+        " ret"
+        ".size f_arr,.-f_arr"
+        "")
+      "\n"))
+
+)

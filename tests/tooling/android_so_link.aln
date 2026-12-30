@@ -1,7 +1,7 @@
 ;;; tests/tooling/android_so_link.aln -- Runs a link command that a stand-in linker recorded with the real clang and ld.lld.
 ;;;
 ;;; The packager tests run without an NDK, so they record the link command instead of running it. linker_args judges the
-;;; arguments; link-check asks what a linker makes of them. It gives the recorded options and one stub source to the clang
+;;; arguments; link-check asks what a linker makes of them. It gives the recorded options and one assembly stub to the clang
 ;;; driver, then reads the library with the packagers' own check (lib/binary_mods/android_so.aln), and also looks for what
 ;;; crash reports need: a build id, a symbol table and the right soname. The stub exports a JNI name and a name that isn't
 ;;; one, so only the recorded version script can hide the second. The libraries of the recorded link go, so --as-needed
@@ -52,9 +52,19 @@
   (def- unscripted ((opts (list str)) (map-p str)) -> (list str)
     (cond ((null opts) nil) ((s/contains (car opts) map-p) (unscripted (cdr opts) map-p)) (t (cons (car opts) (unscripted (cdr opts) map-p)))))
 
-  ;; A stub that defines names, all with default visibility.
+  ;; One AArch64 function with default visibility, in the shape a compiler would leave behind: a global
+  ;; STT_FUNC symbol with a size, returning at once. Assembly needs no headers, so recorded include and
+  ;; define options stay on the command line without anything for them to change.
+  (def- stub-one ((name str)) -> str
+    (cat "\t.globl " name "\n\t.type " name ",@function\n" name ":\n\tret\n\t.size " name ",.-" name "\n"))
+
+  ;; A stub that defines names, all with default visibility. The empty GNU-stack note matters as much as
+  ;; the functions: without it the linker would mark the stack executable itself, and the checks below
+  ;; couldn't tell a recorded -z execstack from a stub that simply never said.
   (def- stub ((names (list str))) -> str
-    (if (null names) "" (cat "__attribute__((visibility(\"default\"))) void " (car names) "(void) {}\n" (stub (cdr names)))))
+    (if (null names)
+      "\t.section .note.GNU-stack,\"\",@progbits\n"
+      (cat (stub-one (car names)) (stub (cdr names)))))
 
   ;; What the packagers' check doesn't read but crash reports need: a SHA-1 build id, a symbol table, and soname when it
   ;; isn't "". Returns "" or what is wrong.
@@ -67,10 +77,14 @@
                ((and (not (equal soname "")) (not (equal name soname))) (cat "has the soname '" name "'")) (t ""))))))
 
   ;; Link the stub with opts and extra, and return what the packagers' check and report-error say: "" when both pass.
+  ;; The recorded options go through verbatim. -Wno-unused-command-line-argument comes after them, because a
+  ;; recorded compile flag such as -D or -I has no work to do on assembly and a recorded -Werror would
+  ;; otherwise fail the link for a reason that says nothing about the library.
   (def- link-stub ((tools (pair str str)) (wd str) (opts (list str)) (extra (list str)) (jni str) (also (list str)) (soname str)) -> str (!fs-ro !exec)
     (let* ((so (sh/path-join wd "link-check.so"))
            (r (sh/exec-cmd (append (list (car tools) "--target=aarch64-linux-gnu" "-nostdlib" (cat "--ld-path=" (cdr tools)))
-                                   (append opts (append extra (list (sh/path-join wd "link-check.c") "-o" so)))) "")))
+                                   (append opts (append extra (list (sh/path-join wd "link-check.s") "-o" so
+                                                                     "-Wno-unused-command-line-argument")))) "")))
       (if (not (= (at r 0) 0)) (cat "link failed: " (at r 1) (at r 2))
         (let ((b (read-file so))) (or (aso/android-so-error b jni also) (report-error b soname))))))
 
@@ -88,7 +102,7 @@
   ;; failed. soname is the name that the link gives the library, or "" when it gives none.
   (def link-check ((tools (pair str str)) (wd str) (args (list str)) (map-p str) (jni str) (also (list str)) (soname str)) -> str (!fs !fs-ro !exec)
     (let* ((opts (options (cdr args) (la/version-scripts (la/linker-view (la/expand args))) map-p))
-           (_ (write-file (sh/path-join wd "link-check.c") (stub (cons (cat jni "Stub_call") (cons "am_not_a_jni_name" also)))))
+           (_ (write-file (sh/path-join wd "link-check.s") (cat "\t.text\n" (stub (cons (cat jni "Stub_call") (cons "am_not_a_jni_name" also))))))
            (good (link-stub tools wd opts nil jni also soname)) (page "16 KiB pages cannot map")
            (open (link-stub tools wd (unscripted opts map-p) nil jni also soname)))
       (cond

@@ -6,6 +6,50 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
+
+;; True only for an explicit no-skip request: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to a
+;; non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP] for a missing tool.
+(def strict? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; A missing optional tool is a [SKIP], or one failure under the explicit rule above. A host that
+;; won't let gdb trace or perf record is a different thing, and those checks keep their own skip.
+(def skip-or-fail ((msg str)) -> i64 (!io !exec)
+  (if (strict?)
+    (progn (print (cat "[FAIL] " msg " (strict no-skip mode)")) 1)
+    (progn (print (cat "[SKIP] " msg)) 0)))
+
+;; True when CC is unset, empty, or bare "cc", which Make passes when nobody chose a compiler.
+(def cc-default-p () -> bool !exec
+  (let ((raw (sh/getenv "CC")))
+    (or (null raw) (not (stringp raw)) (equal (s/trim raw) "") (equal (s/trim raw) "cc"))))
+
+;; The host link driver, resolved and run before the work directory exists. Wrapper flags stay
+;; verbatim, with -Wno-unused-command-line-argument behind them so a flag meant for another step
+;; can't fail the assembly link under -Werror, and a named compiler that doesn't run is an error.
+(def host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (if (cc-default-p) (ch/optional-cc-command) (ch/cc-command))))
+    (if (null cc) nil
+      (let* ((cmd (append cc (list "-Wno-unused-command-line-argument")))
+             (r (sh/exec-cmd (append cmd (list "--version")) "")))
+        (if (fx= (at r 0) 0) cmd
+          (error (cat "CC doesn't run (rc=" (str (at r 0)) "): " (string-join cc " "))))))))
+
+;; Host architecture for the assembly FFI host, or "" when there's no fixture for it.
+(def host-arch () -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C" "uname" "-m") "")))
+    (if (not (fx= (at r 0) 0)) ""
+      (let ((m (s/trim (at r 1))))
+        (cond ((equal m "x86_64") "x86-64") ((or (equal m "aarch64") (equal m "arm64")) "aarch64") (t ""))))))
+
+;; Arguments without --no-skip, so the flag can't be mistaken for a work directory.
+(def positional-args ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--no-skip") (positional-args (cdr xs)))
+        (t (cons (car xs) (positional-args (cdr xs))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Test program
@@ -335,17 +379,25 @@
            (and sy (fx> (cdr sy) 0) row (equal got (cat "prog.aln:" (str want))))
            (if (null sy) "no symbol" got))))
 
-;; Run `argv` and return `(rc . stdout+stderr)`.
+;; Run `argv` in the C locale and return `(rc . stdout+stderr)`. Much of what this suite runs is
+;; readelf, addr2line, gdb, perf or llvm-dwarfdump output that the checks parse, and a translated
+;; tool would rename the words they look for.
 (def run ((argv any)) -> any !exec
-  (let ((r (sh/exec-cmd argv "")))
+  (let ((r (sh/exec-cmd (append (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C") argv) "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Run a built binary under a timeout in the C locale, so a hang fails its own check rather than
+;; wedging the suite. Only execution is gated this way; the builds around it still get judged.
+(def run-bin ((argv any)) -> any (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 120 nil (append (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C") argv) "")))
     (cons (at r 0) (cat (at r 1) (at r 2)))))
 
 ;; Cross-check with readelf: the debug dump decodes with no warning and shows the subprograms.
 (def check-readelf ((dbg str)) -> i64 (!io !fs-ro !exec)
-  (let ((re (sh/sys-which "readelf")))
+  (let ((re (sh/which "readelf")))
     (if (null re)
-      (progn (print "[SKIP] readelf cross-check: readelf not found") 0)
-      (let* ((r (sh/exec-cmd (list re "--debug-dump=info,line,frames,aranges" dbg) ""))
+      (skip-or-fail "readelf cross-check: readelf not found")
+      (let* ((r (sh/exec-cmd (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C" re "--debug-dump=info,line,frames,aranges" dbg) ""))
              (out (at r 1)))
         (check "readelf decodes .debug_info/.debug_line/.debug_frame/.debug_aranges without warnings"
                (and (fx= (at r 0) 0) (fx= (len (at r 2)) 0)
@@ -356,10 +408,10 @@
 
 ;; Cross-check with addr2line: the address of `c-level` maps to its name and definition line.
 (def check-addr2line ((dbg str) (syms any) (want i64)) -> i64 (!io !fs-ro !exec)
-  (let ((a2l (sh/sys-which "addr2line"))
+  (let ((a2l (sh/which "addr2line"))
         (sy (get syms "c-level")))
     (if (null a2l)
-      (progn (print "[SKIP] addr2line cross-check: addr2line not found") 0)
+      (skip-or-fail "addr2line cross-check: addr2line not found")
       (let ((r (run (list a2l "-f" "-e" dbg (cat "0x" (hex-of (if sy (car sy) 0)))))))
         (check "addr2line -f maps c-level to prog.aln:<line>"
                (and (fx= (car r) 0) (fx>= (string-find (cdr r) "c-level\n" 0) 0)
@@ -369,10 +421,10 @@
 ;; Cross-check with gdb: a breakpoint on c-level's `def` line stops there and the backtrace unwinds through the
 ;; three levels and main. A gdb that cannot trace processes here (ptrace denied) is reported as [SKIP].
 (def check-gdb ((dbg str) (want i64)) -> i64 (!io !fs-ro !exec)
-  (let ((gdb (sh/sys-which "gdb"))
-        (to (sh/sys-which "timeout")))
+  (let ((gdb (sh/which "gdb"))
+        (to (sh/which "timeout")))
     (if (or (null gdb) (null to))
-      (progn (print (cat "[SKIP] gdb backtrace: " (if (null gdb) "gdb" "timeout") " not found")) 0)
+      (skip-or-fail (cat "gdb backtrace: " (if (null gdb) "gdb" "timeout") " not found"))
       (let* ((r (run (list to "60" gdb "-batch" "-nx" "-ex" (cat "break prog.aln:" (str want)) "-ex" "run" "-ex" "bt" dbg)))
              (out (cdr r))
              (c (string-find out "#0  c-level" 0))
@@ -455,7 +507,8 @@
     (fx+ (check "-g --target aarch64-linux-android --out-obj produces a verified ELF64 object"
                 (and (fx= (car r1) 0) (sh/file-p a64and) (or (null v1) (fx= (car v1) 0)))
                 (if (null v1) (cdr r1) (cdr v1)))
-      (fx+ (check "-g --target x86-64-linux-android --out-obj produces a verified ELF64 object"
+      (fx+ (if (null dd) (skip-or-fail "Android --out-obj llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+        (fx+ (check "-g --target x86-64-linux-android --out-obj produces a verified ELF64 object"
                   (and (fx= (car r2) 0) (sh/file-p x64and) (or (null v2) (fx= (car v2) 0)))
                   (if (null v2) (cdr r2) (cdr v2)))
         (fx+ (check "-g --target x86-64-pc-windows-msvc --out-obj produces a valid COFF64 object"
@@ -463,7 +516,7 @@
                     (cdr r3))
              (check "-g --target x86-64-pc-windows-msvc --link-exe fails closed with actionable lld-link diagnostic"
                     (and (not (fx= (car r4) 0)) (fx>= (string-find (cdr r4) "lld-link /debug:dwarf" 0) 0))
-                    (cdr r4)))))))
+                    (cdr r4))))))))
 
 ;; `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with their
 ;; relocations and source-named function symbols.
@@ -493,11 +546,11 @@
                          (has syms "c-level") (has syms "a-level.lambda0") (has syms "geo/area"))
                     (str (map-keys gs))))))))
 
-;; `--link-exe -g` through the host C toolchain: the linker relocates the debug sections, so the linked executable's
+;; `--link-exe -g` through the host toolchain: the linker relocates the debug sections, so the linked executable's
 ;; line table must name prog.aln at each function's definition line ([SKIP] without cc).
 (def check-link ((cli str) (src-path str) (work str) (src str)) -> i64 (!io !fs !exec)
-  (if (null (sh/sys-which "cc"))
-    (progn (print "[SKIP] --link-exe -g: cc not found") 0)
+  (if (null (sh/which "cc"))
+    (skip-or-fail "--link-exe -g: cc not found")
     (let* ((exe (sh/path-join work "linked"))
            (plain (sh/path-join work "linked-plain"))
            (r (run (list cli "--file" src-path "--link-exe" exe "-g")))
@@ -508,16 +561,19 @@
                (secs (sections b))
                (syms (symbols b secs))
                (rows (line-rows (sec-bytes b secs ".debug_line")))
-               (o1 (run (list exe)))
-               (o0 (run (list plain))))
+               (o1 (run-bin (list exe)))
+               (o0 (run-bin (list plain))))
           (fx+ (check "--link-exe -g output runs like the plain link, and names no temporary build directory"
                       (and (equal o1 o0) (fx> (len (cdr o1)) 0) (fx< (string-find b ".alien-build" 0) 0)) (cdr o1))
                (fx+ (check-fn syms rows "c-level" (line-of src "(def c-level"))
                     (check-fn syms rows "geo/area" (line-of src "(def area")))))))))
 
-;; Program and C host for the FFI unwinding check: an `export-c` entry that calls C, which calls back into Alien
-;; through an `ffi-callback` that raises; `(alien-src . c-src)`.
-(def ffi-sources () -> any
+;; Program and assembly host for the FFI unwinding check: an `export-c` entry that calls the host,
+;; which calls back into Alien through an `ffi-callback` that raises; `(alien-src . asm-src)`. Each
+;; host frame carries its own .cfi directives and none of them tail-calls, because the backtrace has
+;; to show c_apply, mid and main as separate frames between the Alien ones. The header the build
+;; emits stays part of the build, but nothing reads it now.
+(def ffi-sources ((arch str)) -> any
   (cons (join-lines
           (list "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64)) -> i64)) (x i64)) -> i64)"
                 "(def cb-body ((a i64)) -> i64"
@@ -526,37 +582,162 @@
                 "  (c-apply (ffi-callback cb-body ((a i64)) -> i64) x))"
                 "(export-c \"alien_run_cb\" run-cb ((x i64)) -> i64)")
           nil)
-        (join-lines
-          (list "#include <stdint.h>"
-                "#include \"cb.h\""
-                "int64_t c_apply(int64_t (*f)(int64_t), int64_t x) { return f(x) + 1000; }"
-                "static int64_t mid(int64_t v) { return alien_run_cb(v); }"
-                "int main(void) { alien_lib_init(); return (int)(mid(0) == 1000 ? 0 : 1); }")
-          nil)))
+        (if (equal arch "aarch64") (ffi-host-a64) (ffi-host-x64))))
 
-;; gdb, stopped inside the error handler of an `ffi-callback` raised under C code called from an `export-c` entry
-;; of a `--link-shared -g` library, unwinds through every Alien and C frame up to the C `main`. [SKIP] without cc
-;; or gdb, or when gdb cannot trace processes.
-(def check-ffi-gdb ((cli str) (work str)) -> i64 (!io !fs !exec)
-  (let ((cc (sh/sys-which "cc"))
-        (gdb (sh/sys-which "gdb"))
-        (to (sh/sys-which "timeout")))
-    (if (or (null cc) (null gdb) (null to))
-      (progn (print (cat "[SKIP] ffi gdb backtrace: " (cond ((null cc) "cc") ((null gdb) "gdb") (t "timeout")) " not found")) 0)
+;; The x86-64 FFI host: c_apply calls the callback and adds 1000, mid calls the export, and main
+;; turns anything but 1000 into a failing status.
+(def ffi-host-x64 () -> str
+  (join-lines
+    (list
+                "\t.text"
+                "\t.globl c_apply"
+                "\t.type c_apply,@function"
+                "c_apply:"
+                "\t.cfi_startproc"
+                "\tpush %rbp"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 6,-16"
+                "\tmov %rsp,%rbp"
+                "\t.cfi_def_cfa_register 6"
+                "\tmov %rdi,%rax"
+                "\tmov %rsi,%rdi"
+                "\tcall *%rax"
+                "\tadd $1000,%rax"
+                "\tpop %rbp"
+                "\t.cfi_restore 6"
+                "\t.cfi_def_cfa 7,8"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size c_apply,.-c_apply"
+                "\t.type mid,@function"
+                "mid:"
+                "\t.cfi_startproc"
+                "\tpush %rbp"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 6,-16"
+                "\tmov %rsp,%rbp"
+                "\t.cfi_def_cfa_register 6"
+                "\tcall alien_run_cb@PLT"
+                "\tpop %rbp"
+                "\t.cfi_restore 6"
+                "\t.cfi_def_cfa 7,8"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size mid,.-mid"
+                "\t.globl main"
+                "\t.type main,@function"
+                "main:"
+                "\t.cfi_startproc"
+                "\tpush %rbp"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 6,-16"
+                "\tmov %rsp,%rbp"
+                "\t.cfi_def_cfa_register 6"
+                "\tcall alien_lib_init@PLT"
+                "\txor %edi,%edi"
+                "\tcall mid"
+                "\tcmp $1000,%rax"
+                "\tsetne %al"
+                "\tmovzbl %al,%eax"
+                "\tpop %rbp"
+                "\t.cfi_restore 6"
+                "\t.cfi_def_cfa 7,8"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size main,.-main"
+                "\t.section .note.GNU-stack,\"\",@progbits")
+    nil))
+
+;; The AArch64 FFI host, with the same three frames and the same status rule.
+(def ffi-host-a64 () -> str
+  (join-lines
+    (list
+                "\t.text"
+                "\t.globl c_apply"
+                "\t.type c_apply,@function"
+                "c_apply:"
+                "\t.cfi_startproc"
+                "\tstp x29,x30,[sp,-16]!"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 29,-16"
+                "\t.cfi_offset 30,-8"
+                "\tmov x29,sp"
+                "\tmov x2,x0"
+                "\tmov x0,x1"
+                "\tblr x2"
+                "\tadd x0,x0,#1000"
+                "\tldp x29,x30,[sp],#16"
+                "\t.cfi_restore 29"
+                "\t.cfi_restore 30"
+                "\t.cfi_def_cfa_offset 0"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size c_apply,.-c_apply"
+                "\t.type mid,@function"
+                "mid:"
+                "\t.cfi_startproc"
+                "\tstp x29,x30,[sp,-16]!"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 29,-16"
+                "\t.cfi_offset 30,-8"
+                "\tmov x29,sp"
+                "\tbl alien_run_cb"
+                "\tldp x29,x30,[sp],#16"
+                "\t.cfi_restore 29"
+                "\t.cfi_restore 30"
+                "\t.cfi_def_cfa_offset 0"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size mid,.-mid"
+                "\t.globl main"
+                "\t.type main,@function"
+                "main:"
+                "\t.cfi_startproc"
+                "\tstp x29,x30,[sp,-16]!"
+                "\t.cfi_def_cfa_offset 16"
+                "\t.cfi_offset 29,-16"
+                "\t.cfi_offset 30,-8"
+                "\tmov x29,sp"
+                "\tbl alien_lib_init"
+                "\tmov x0,#0"
+                "\tbl mid"
+                "\tcmp x0,#1000"
+                "\tcset w0,ne"
+                "\tldp x29,x30,[sp],#16"
+                "\t.cfi_restore 29"
+                "\t.cfi_restore 30"
+                "\t.cfi_def_cfa_offset 0"
+                "\tret"
+                "\t.cfi_endproc"
+                "\t.size main,.-main"
+                "\t.section .note.GNU-stack,\"\",@progbits")
+    nil))
+
+;; gdb, stopped inside the error handler of an `ffi-callback` raised under host code called from an `export-c` entry
+;; of a `--link-shared -g` library, unwinds through every Alien and assembly frame up to `main`. [SKIP] without a
+;; compiler or gdb, or when gdb cannot trace processes. The CLI drives --link-shared with the host cc itself, so
+;; that name has to exist too, whatever CC says.
+(def check-ffi-gdb ((cli str) (work str) (cc (list str))) -> i64 (!io !fs !exec !try)
+  (let ((gdb (sh/which "gdb"))
+        (to (sh/which "timeout"))
+        (arch (host-arch))
+        (cli-cc (sh/which "cc")))
+    (if (or (null cc) (null cli-cc) (null gdb) (null to) (equal arch ""))
+      (skip-or-fail (cat "ffi gdb backtrace: " (cond ((or (null cc) (null cli-cc)) "cc") ((null gdb) "gdb") ((null to) "timeout") (t "an assembly fixture for this host architecture")) " not found"))
       (let* ((dir (sh/path-join work "ffi"))
              (_m (sh/mkdir-p dir))
-             (srcs (ffi-sources))
+             (srcs (ffi-sources arch))
              (_w1 (write-file (sh/path-join dir "cb.aln") (car srcs)))
-             (_w2 (write-file (sh/path-join dir "host.c") (cdr srcs)))
+             (_w2 (write-file (sh/path-join dir "host.s") (cdr srcs)))
              (lib (sh/path-join dir "libcb.so"))
              (host (sh/path-join dir "host"))
              (r1 (run (list cli "--file" (sh/path-join dir "cb.aln") "-g" "--lib" "--link-shared" lib
                             "--emit-header" (sh/path-join dir "cb.h"))))
              (r2 (if (fx= (car r1) 0)
-                   (run (list cc "-g" "-O0" "-I" dir (sh/path-join dir "host.c") "-L" dir "-lcb" (cat "-Wl,-rpath," dir) "-o" host))
+                   (run (append cc (list "-g" "-O0" (sh/path-join dir "host.s") "-L" dir "-lcb" (cat "-Wl,-rpath," dir) "-o" host "-pthread")))
                    r1)))
         (if (not (fx= (car r2) 0))
-          (check "ffi gdb backtrace: build the -g library and its C host" nil (cdr r2))
+          (check "ffi gdb backtrace: build the -g library and its assembly host" nil (cdr r2))
           (check-ffi-bt to gdb host))))))
 
 ;; Run gdb on the FFI host and check the backtrace frame order.
@@ -572,7 +753,7 @@
          (p6 (string-find out "in main" 0)))
     (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0))
       (progn (print "[SKIP] ffi gdb backtrace: gdb cannot trace processes here") 0)
-      (check "gdb unwinds an ffi-callback error handler through C and export-c frames to the C main"
+      (check "gdb unwinds an ffi-callback error handler through assembly and export-c frames to main"
              (and (fx>= p1 0) (fx> p2 p1) (fx> p3 p2) (fx> p4 p3) (fx> p5 p4) (fx> p6 p5))
              (sub out 0 (s/min-i64 (list 900 (len out))))))))
 
@@ -627,10 +808,10 @@
 
 ;; `llvm-dwarfdump --verify` accepts the `-g` binary and object ([SKIP] when it is not installed).
 (def check-dwarfdump ((work str)) -> i64 (!io !fs-ro !exec)
-  (let ((dd (or (sh/sys-which "llvm-dwarfdump")
+  (let ((dd (or (sh/which "llvm-dwarfdump")
                 (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil))))
     (if (null dd)
-      (progn (print "[SKIP] llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+      (skip-or-fail "llvm-dwarfdump --verify: llvm-dwarfdump not found")
       (let ((r1 (run (list dd "--verify" (sh/path-join work "dbg"))))
             (r2 (run (list dd "--verify" (sh/path-join work "dbg.o")))))
         (check "llvm-dwarfdump --verify: no errors in the -g binary and object"
@@ -726,10 +907,10 @@
 ;; gdb on the M1 program: `info args` shows triangle's untagged parameters at its entry, and `next` steps through
 ;; its def, if and let lines in order. [SKIP] without gdb or when it cannot trace processes.
 (def check-gdb-m1 ((dbg str) (src str)) -> i64 (!io !fs-ro !exec)
-  (let ((gdb (sh/sys-which "gdb"))
-        (to (sh/sys-which "timeout")))
+  (let ((gdb (sh/which "gdb"))
+        (to (sh/which "timeout")))
     (if (or (null gdb) (null to))
-      (progn (print "[SKIP] gdb next / info args: gdb or timeout not found") 0)
+      (skip-or-fail "gdb next / info args: gdb or timeout not found")
       (let* ((r (run (list to "60" gdb "-batch" "-nx" "-ex" "break triangle" "-ex" "run" "-ex" "info args" "-ex" "print acc"
                            "-ex" "next" "-ex" "next" "-ex" "next" dbg)))
              (out (cdr r))
@@ -750,11 +931,11 @@
 ;; perf: `perf report --sort srcline` attributes the hot loop to triangle's body lines. [SKIP] without perf or when
 ;; it cannot record here.
 (def check-perf ((dbg str) (work str) (src str)) -> i64 (!io !fs-ro !exec)
-  (let ((perf (sh/sys-which "perf"))
+  (let ((perf (sh/which "perf"))
         (data (sh/path-join work "perf.data")))
     (if (null perf)
-      (progn (print "[SKIP] perf srcline: perf not found") 0)
-      (let ((r1 (run (list perf "record" "-q" "-o" data dbg))))
+      (skip-or-fail "perf srcline: perf not found")
+      (let ((r1 (run-bin (list perf "record" "-q" "-o" data dbg))))
         (if (not (fx= (car r1) 0))
           (progn (print "[SKIP] perf srcline: perf record is not permitted here") 0)
           (let* ((r2 (run (list perf "report" "-i" data "--stdio" "--sort" "srcline" "-q")))
@@ -767,9 +948,9 @@
 
 ;; Callee-saved registers: `spin` keeps values in rbx/r14 across calls, so its FDE saves rbx at a CFA offset.
 (def check-cs-cfi ((dbg str)) -> i64 (!io !fs-ro !exec)
-  (let ((re (sh/sys-which "readelf")))
+  (let ((re (sh/which "readelf")))
     (if (null re)
-      (progn (print "[SKIP] callee-saved CFI: readelf not found") 0)
+      (skip-or-fail "callee-saved CFI: readelf not found")
       (let ((r (run (list re "--debug-dump=frames" dbg))))
         (check ".debug_frame saves the callee-saved rbx (DW_CFA_offset r3) in framed functions"
                (and (fx= (car r) 0) (fx>= (string-find (cdr r) "DW_CFA_offset: r3 (rbx) at cfa-" 0) 0)) "")))))
@@ -787,7 +968,7 @@
 
 ;; A runnable `qemu-aarch64`, or nil.
 (def find-qemu () -> any (!io !fs-ro !exec)
-  (let ((q (sh/sys-which "qemu-aarch64"))
+  (let ((q (sh/which "qemu-aarch64"))
         (home (sh/getenv "HOME")))
     (cond
       ((not (null q)) q)
@@ -797,7 +978,7 @@
 
 ;; An `llvm-dwarfdump`, or nil.
 (def find-dwarfdump () -> any (!io !fs-ro !exec)
-  (or (sh/sys-which "llvm-dwarfdump") (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil)))
+  (or (sh/which "llvm-dwarfdump") (if (sh/exec-p "/opt/llvm/bin/llvm-dwarfdump") "/opt/llvm/bin/llvm-dwarfdump" nil)))
 
 ;; AArch64 `-g`: the image is byte-identical to the plain AArch64 build and carries the DWARF sections; the
 ;; checks with optional tools follow in `check-a64-tools`.
@@ -823,25 +1004,25 @@
 (def check-a64-tools ((p str) (g str) (b str) (secs any) (src str)) -> i64 (!io !fs-ro !exec)
   (let* ((dd (find-dwarfdump))
          (q (find-qemu))
-         (a2l (sh/sys-which "addr2line"))
+         (a2l (sh/which "addr2line"))
          (sy (get (symbols b secs) "triangle"))
          (f1 (if (null dd)
-               (progn (print "[SKIP] AArch64 llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+               (skip-or-fail "AArch64 llvm-dwarfdump --verify: llvm-dwarfdump not found")
                (let ((r1 (run (list dd "--verify" g)))
                      (r2 (run (list dd "--debug-frame" g))))
                  (check "AArch64: llvm-dwarfdump --verify passes, CIE return address column 30"
                         (and (fx= (car r1) 0) (fx>= (string-find (cdr r2) "Return address column: 30" 0) 0)) (cdr r1)))))
          (f2 (if (or (null a2l) (null sy))
-               (progn (print "[SKIP] AArch64 addr2line: addr2line not found") 0)
+               (skip-or-fail "AArch64 addr2line: addr2line not found")
                (let ((r (run (list a2l "-f" "-e" g (cat "0x" (hex-of (car sy)))))))
                  (check "AArch64: addr2line -f maps triangle to m1.aln:<def line>"
                         (and (fx>= (string-find (cdr r) "triangle\n" 0) 0)
                              (fx>= (string-find (cdr r) (cat "m1.aln:" (str (line-of src "(def triangle"))) 0) 0))
                         (cdr r)))))
          (f3 (if (null q)
-               (progn (print "[SKIP] AArch64 qemu parity: qemu-aarch64 not found") 0)
-               (let ((o1 (run (list q p)))
-                     (o2 (run (list q g))))
+               (skip-or-fail "AArch64 qemu parity: qemu-aarch64 not found")
+               (let ((o1 (run-bin (list q p)))
+                     (o2 (run-bin (list q g))))
                  (check "AArch64: qemu-aarch64 runs the -g binary with the plain binary's output"
                         (and (fx= (car o1) 0) (equal (cdr o1) (cdr o2)) (ends-with-p (cdr o1) "\n20\n"))
                         (cat (cdr o1) " / " (cdr o2)))))))
@@ -871,14 +1052,15 @@
              (ar (sec-bytes a sa ".rodata"))
              (dd (find-dwarfdump))
              (vr (if (null dd) nil (run (list dd "--verify" g)))))
-        (check "AArch64 --out-obj -g: same .text/.rodata/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
+        (fx+ (if (null dd) (skip-or-fail "AArch64 --out-obj llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+             (check "AArch64 --out-obj -g: same .text/.rodata/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
                (and (fx> (len ar) 0)
                     (equal (sec-bytes a sa ".text") (sec-bytes b sb ".text"))
                     (equal ar (sec-bytes b sb ".rodata"))
                     (equal (sec-bytes a sa ".data") (sec-bytes b sb ".data"))
                     (has sb ".debug_info") (has sb ".debug_line") (has sb ".debug_frame") (fx>= (len ri) 48)
                     (rela-has-type ri 0 258) (rela-has-type ri 0 257) (or (null vr) (fx= (car vr) 0)))
-               (if (null vr) "" (cdr vr)))))))
+               (if (null vr) "" (cdr vr))))))))
 
 ;; Every M1 check on the M1 program (written next to the M0 program).
 (def check-m1 ((cli str) (work str)) -> i64 (!io !fs !exec)
@@ -912,14 +1094,22 @@
          (r (run (append (list cli "--file" path "--bin" bin "-g") flags))))
     (if (fx= (car r) 0) bin nil)))
 
-;; Output of gdb running `cmds` on `bin` in batch mode: a string, `skip` when gdb, timeout or ptrace is unavailable.
+;; Output of gdb running `cmds` on `bin` in batch mode: a string, `missing` when gdb or timeout isn't
+;; installed, and `skip` when the host won't let gdb trace. Only the first is a strict-mode failure.
 (def gdb-batch ((bin str) (cmds any)) -> any (!io !fs-ro !exec)
-  (let ((gdb (sh/sys-which "gdb"))
-        (to (sh/sys-which "timeout")))
+  (let ((gdb (sh/which "gdb"))
+        (to (sh/which "timeout")))
     (if (or (null gdb) (null to))
-      'skip
+      'missing
       (let ((out (cdr (run (append (list to "60" gdb "-batch" "-nx") (append (gdb-ex-args cmds nil) (list bin)))))))
         (if (or (fx>= (string-find out "ptrace" 0) 0) (fx>= (string-find out "Operation not permitted" 0) 0)) 'skip out)))))
+
+;; Report a gdb-batch that produced no output: a missing tool under the explicit rule, or a host
+;; that won't trace, which stays a skip either way.
+(def gdb-skip ((out any) (what str)) -> i64 (!io !exec)
+  (if (eq out 'missing)
+    (skip-or-fail (cat what ": gdb or timeout not found"))
+    (progn (print (cat "[SKIP] " what ": gdb cannot trace processes here")) 0)))
 
 ;; `-ex <cmd>` arguments for gdb commands, in order.
 (def gdb-ex-args ((cmds any) (acc any)) -> any
@@ -935,7 +1125,7 @@
         (dd (find-dwarfdump)))
     (cond
       ((null bin) (check "C1: AArch64 -g build of a non-tail recursive fib" nil ""))
-      ((null dd) (progn (print "[SKIP] C1 AArch64 recursive CFI: llvm-dwarfdump not found") 0))
+      ((null dd) (skip-or-fail "C1 AArch64 recursive CFI: llvm-dwarfdump not found"))
       (t
        (let* ((b (read-file bin))
               (sy (get (symbols b (sections b)) "fib"))
@@ -965,7 +1155,7 @@
   (let* ((src (deep-source 540))
          (x (build-prog cli work "r_c2" src nil))
          (a (build-prog cli work "r_c2_a64" src (list "--target" "aarch64-linux")))
-         (o (if (null x) nil (run (list x)))))
+         (o (if (null x) nil (run-bin (list x)))))
     (check "C2: -g compiles a 540-deep nested fx+ on x86-64 and AArch64, and the x86-64 binary prints 146070"
            (and x a o (equal (cdr o) "146070\n")) (if (null o) "build failed" (cdr o)))))
 
@@ -987,8 +1177,8 @@
     (if (null bin)
       (check "H1: -g build of f64-parameter functions" nil "")
       (let ((out (gdb-batch bin (list "tbreak f64-alias-add" "tbreak f-refined" "run" "info args" "continue" "info args"))))
-        (if (eq out 'skip)
-          (progn (print "[SKIP] H1 f64 parameters: gdb unavailable") 0)
+        (if (not (stringp out))
+          (gdb-skip out "H1 f64 parameters")
           (check "H1: gdb shows no general-register values for f64 parameters (alias and refinement): No arguments."
                  (and (fx>= (string-find out "f64-alias-add () at" 0) 0) (fx>= (string-find out "f-refined () at" 0) 0)
                       (fx< (string-find out "a = " 0) 0) (fx< (string-find out "x = " 0) 0))
@@ -1008,8 +1198,8 @@
     (if (null bin)
       (check "H2: -g build of caller-pass-both" nil "")
       (let ((out (gdb-batch bin (list "break callee2 if $rdi == 0" "run" "bt"))))
-        (if (eq out 'skip)
-          (progn (print "[SKIP] H2 parameters across calls: gdb unavailable") 0)
+        (if (not (stringp out))
+          (gdb-skip out "H2 parameters across calls")
           (check "H2: bt from a deep callee shows caller-pass-both (a=<optimized out>, b=555)"
                  (fx>= (string-find out "caller-pass-both (a=<optimized out>, b=555)" 0) 0)
                  (sub out 0 (s/min-i64 (list 900 (len out))))))))))
@@ -1040,8 +1230,8 @@
     (if (null bin)
       (check "H3: -g build of dispatch2" nil "")
       (let ((out (gdb-batch bin (list "break dispatch2" "run" "break work" "continue" "up" "info frame"))))
-        (if (eq out 'skip)
-          (progn (print "[SKIP] H3 callee-saved CFI in jump-table arms: gdb unavailable") 0)
+        (if (not (stringp out))
+          (gdb-skip out "H3 callee-saved CFI in jump-table arms")
           (check "H3: gdb info frame in a case arm of dispatch2 lists the saved rbx, r14 and r15"
                  (and (fx>= (string-find out "Saved registers:" 0) 0) (fx>= (string-find out "rbx at " 0) 0)
                       (fx>= (string-find out "r14 at " 0) 0))
@@ -1154,8 +1344,8 @@
          (r0 (run (list cli "--file" sp "--bin" pp))))
     (if (not (and (fx= (car r1) 0) (fx= (car r0) 0)))
       (check "-g builds a program whose last function a macro writes" nil (cat (cdr r1) (cdr r0)))
-      (let* ((o1 (run (list gp)))
-             (o0 (run (list pp)))
+      (let* ((o1 (run-bin (list gp)))
+             (o0 (run-bin (list pp)))
              (b (read-file gp))
              (secs (sections b))
              (syms (symbols b secs))
@@ -1250,7 +1440,7 @@
              (fx+ (fx+ (check-row syms rows "a.b.c.lambda1" "lam.aln" (line-of src "(def a.b.c (x)"))
                        (check-row syms rows "a.b.c.lambda7" "lam.aln" (line-of src "(def a.b.c.lambda7")))
                   (if (null dd)
-                    (progn (print "[SKIP] llvm-dwarfdump --verify (lambda-name program): llvm-dwarfdump not found") 0)
+                    (skip-or-fail "llvm-dwarfdump --verify (lambda-name program): llvm-dwarfdump not found")
                     (check "llvm-dwarfdump --verify: no errors in the lambda-name program" (fx= (car vr) 0) (cdr vr)))))))))
 
 ;; Verify `xa-dwc-step-frame` keeps unknown `sp = -1` unknown across signed `add rsp, -16` (`48 83 c4 f0`).
@@ -1274,7 +1464,7 @@
          (cr (run (list cli "--file" src-p "--bin" bin-p))))
     (if (not (fx= (car cr) 0))
       (check "CFI unit: compile xa_dwarf_cfi add-rsp-neg test" nil (cdr cr))
-      (let ((rr (run (list bin-p))))
+      (let ((rr (run-bin (list bin-p))))
         (check "CFI unit: add rsp, -16 preserves unknown sp=-1 and advances known sp=16 to 32"
                (and (fx= (car rr) 0) (equal (cdr rr) "(4 -16 -1 32)\n"))
                (cdr rr))))))
@@ -1321,7 +1511,7 @@
          (cr (run (list cli "--file" src-p "--bin" bin-p))))
     (if (not (fx= (car cr) 0))
       (check "CFI unit: compile xa_dwarf_cfi raw-frame-saves test" nil (cdr cr))
-      (let ((rr (run (list bin-p))))
+      (let ((rr (run-bin (list bin-p))))
         (check "CFI unit: raw-frame saves reject clobbered tmp0/header slots and survive loop-header targets"
                (and (fx= (car rr) 0) (equal (cdr rr) "(t t t t t t t t t)\n"))
                (cdr rr))))))
@@ -1389,21 +1579,21 @@
          (cr (run (list cli "--file" src-p "--bin" bin-p))))
     (if (not (fx= (car cr) 0))
       (check "CFI unit: compile xa_dwarf_cfi AArch64 SP-leaf bail-outs test" nil (cdr cr))
-      (let ((rr (run (list bin-p))))
+      (let ((rr (run-bin (list bin-p))))
         (check "CFI unit: AArch64 SP-leaf CFI emits x19..x20/d8..d9 and bails out on fmul/add-sp-reg/x29/stnp/sttr/[sp,xN]/mov-sp/paciasp"
                (and (fx= (car rr) 0) (equal (cdr rr) "(t t t t t t t t t t t t)\n"))
                (cdr rr))))))
 
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
-(def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
+(def run-checks ((cli str) (work str) (src-path str) (src str) (cc (list str))) -> i64 (!io !fs !exec !try)
   (let* ((plain-p (sh/path-join work "plain"))
          (dbg-p (sh/path-join work "dbg"))
          (c1 (run (list cli "--file" src-path "--bin" plain-p)))
          (c2 (run (list cli "--file" src-path "--bin" dbg-p "-g"))))
     (if (not (and (fx= (car c1) 0) (fx= (car c2) 0)))
       (check "compile with and without -g" nil (cat (cdr c1) (cdr c2)))
-      (let* ((o1 (run (list plain-p)))
-             (o2 (run (list dbg-p)))
+      (let* ((o1 (run-bin (list plain-p)))
+             (o2 (run-bin (list dbg-p)))
              (f0 (check "-g binary runs and prints what the plain one does"
                         (and (fx= (car o1) 0) (equal (cdr o1) (cdr o2)) (equal (cdr o1) "14\n112\n"))
                         (cat (cdr o1) " / " (cdr o2))))
@@ -1415,7 +1605,7 @@
              (fx+ (fx+ (check-readelf dbg-p) (check-addr2line dbg-p syms want))
                   (fx+ (fx+ (check-gdb dbg-p want) (check-unsupported cli src-path work))
                        (fx+ (fx+ (check-obj cli src-path work) (check-link cli src-path work src))
-                            (fx+ (fx+ (check-ffi-gdb cli work) (check-repro cli work src))
+                            (fx+ (fx+ (check-ffi-gdb cli work cc) (check-repro cli work src))
                                  (fx+ (fx+ (check-modes cli src-path) (check-dwarfdump work))
                                       (fx+ (fx+ (check-m1 cli work) (check-review cli work))
                                            (fx+ (check-tail cli work)
@@ -1426,8 +1616,9 @@
                                                                     (check-cfi-a64-sp-leaf-bails cli work)))))))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((args (cdr (sys-argv)))
+(def xa-cli-main () (!io !fs !fs-ro !exec !try)
+  (let* ((cc (host-cc))
+         (args (positional-args (cdr (sys-argv))))
          (work (if (pairp args) (car args) "build/dwarf_debuginfo_test"))
          (cli0 (sh/getenv "CLI"))
          (cli (if (and (stringp cli0) (fx> (len cli0) 0)) cli0 "build/alien")))
@@ -1436,7 +1627,7 @@
       (let* ((src-path (sh/path-join work "prog.aln"))
              (src (prog-source))
              (_w (write-file src-path src))
-             (fails (run-checks cli work src-path src)))
+             (fails (run-checks cli work src-path src cc)))
         (progn
           (print (if (fx= fails 0) "dwarf-debuginfo: all checks passed" (cat "dwarf-debuginfo: " (str fails) " check(s) failed")))
           (if (fx= fails 0) 0 1))))))

@@ -1,0 +1,679 @@
+;;; tests/tooling/valgrind_fixtures/fixtures.aln -- Assembly programs for the Valgrind loader-suppression controls.
+;;;
+;;; The probe and its two libraries live here so the suite itself stays about the controls. Each fixture
+;;; comes in x86-64 and AArch64 forms with the same frames and modes, because the stacks Memcheck reads
+;;; are the whole point: a loader-named frame has to be a real call with nothing in between, and one
+;;; constructor has to be handle_preload_list itself in .init_array.
+
+(module valgrind_fixtures.fixtures
+  (export probe-src lib-src)
+
+  ;; Part 1 of the probe-x64 assembly fixture.
+  (def- probe-x64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.globl strcmp"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\ttest %rsi,%rsi"
+        "\tjne .Lvg_cmp"
+        "\tmov (%rdi),%rax"
+        "\tmov %rax,sink(%rip)"
+        "\txor %eax,%eax"
+        "\tpop %rbp"
+        "\tret"
+        ".Lvg_cmp:"
+        "\tmovzbl (%rdi),%eax"
+        "\tcmp %al,(%rsi)"
+        "\tjne .Lvg_ne"
+        "\txor %eax,%eax"
+        "\tpop %rbp"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmovl $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.globl _dl_name_match_p"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall strcmp"
+        "\tadd $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.globl handle_preload_list"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall _dl_name_match_p"
+        "\tadd $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.globl dl_main"
+        "\t.type dl_main,@function"
+        "dl_main:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall handle_preload_list"
+        "\tadd $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size dl_main,.-dl_main"
+        "")
+      "\n"))
+
+  ;; Part 2 of the probe-x64 assembly fixture.
+  (def- probe-x64-2 () -> str
+    (string-join
+      (list
+        "\t.globl main"
+        "\t.type main,@function"
+        "main:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tpush %rbx"
+        "\tpush %r12"
+        "\tpush %r13"
+        "\tsub $8,%rsp"
+        "\tmov %edi,%r13d"
+        "\tmov %rsi,%r12"
+        "\tmovl $8,%edi"
+        "\tcall malloc@PLT"
+        "\tmov %rax,%rbx"
+        "\tcmp $2,%r13d"
+        "\tjl .Lvg_bad"
+        "\ttest %rax,%rax"
+        "\tje .Lvg_bad"
+        "\tmov 8(%r12),%rax"
+        "\tmovzbl (%rax),%eax"
+        "\tcmp $99,%eax"
+        "\tje .Lvg_done"
+        "\tcmp $114,%eax"
+        "\tje .Lvg_read"
+        "\tcmp $119,%eax"
+        "\tje .Lvg_write"
+        "\tcmp $117,%eax"
+        "\tje .Lvg_uninit"
+        "\tcmp $110,%eax"
+        "\tje .Lvg_named"
+        "\tcmp $100,%eax"
+        "\tje .Lvg_dl"
+        "\tcmp $111,%eax"
+        "\tje .Lvg_oob"
+        "\tjmp .Lvg_bad"
+        ".Lvg_read:"
+        "\tmov 8(%rbx),%rax"
+        "\tmov %rax,sink(%rip)"
+        "\tjmp .Lvg_done"
+        ".Lvg_write:"
+        "\tmovq $1,8(%rbx)"
+        "\tjmp .Lvg_done"
+        ".Lvg_uninit:"
+        "\tcmpb $0,(%rbx)"
+        "\tje .Lvg_done"
+        "\tmovq $1,sink(%rip)"
+        "\tjmp .Lvg_done"
+        ".Lvg_named:"
+        "\tmov %rbx,%rdi"
+        "\tlea .Lvg_x(%rip),%rsi"
+        "\tcall handle_preload_list"
+        "\tmov %rax,sink(%rip)"
+        "\tjmp .Lvg_done"
+        ".Lvg_dl:"
+        "\tmov %rbx,%rdi"
+        "")
+      "\n"))
+
+  ;; Part 3 of the probe-x64 assembly fixture.
+  (def- probe-x64-3 () -> str
+    (string-join
+      (list
+        "\tlea .Lvg_x(%rip),%rsi"
+        "\tcall dl_main"
+        "\tmov %rax,sink(%rip)"
+        "\tjmp .Lvg_done"
+        ".Lvg_oob:"
+        "\tlea 8(%rbx),%rdi"
+        "\txor %esi,%esi"
+        "\tcall handle_preload_list"
+        "\tmov %rax,sink(%rip)"
+        "\tjmp .Lvg_done"
+        ".Lvg_bad:"
+        "\tmovl $2,%eax"
+        "\tjmp .Lvg_out"
+        ".Lvg_done:"
+        "\tmov %rbx,%rdi"
+        "\tcall free@PLT"
+        "\txor %eax,%eax"
+        ".Lvg_out:"
+        "\tadd $8,%rsp"
+        "\tpop %r13"
+        "\tpop %r12"
+        "\tpop %rbx"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size main,.-main"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 8"
+        "sink: .zero 8"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The x86-64 probe, assembled from its parts in order.
+  (def- probe-x64 () -> str
+    (cat (probe-x64-1) (probe-x64-2) (probe-x64-3)))
+
+  ;; Part 1 of the probe-a64 assembly fixture.
+  (def- probe-a64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.globl strcmp"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tcbnz x1,.Lvg_cmp"
+        "\tldr x0,[x0]"
+        "\tadrp x1,sink"
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tmov w0,#0"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        ".Lvg_cmp:"
+        "\tldrb w0,[x0]"
+        "\tldrb w1,[x1]"
+        "\tcmp w0,w1"
+        "\tb.ne .Lvg_ne"
+        "\tmov w0,#0"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmov w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.globl _dl_name_match_p"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl strcmp"
+        "\tadd w0,w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.globl handle_preload_list"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl _dl_name_match_p"
+        "\tadd w0,w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.globl dl_main"
+        "\t.type dl_main,@function"
+        "dl_main:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl handle_preload_list"
+        "\tadd w0,w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "")
+      "\n"))
+
+  ;; Part 2 of the probe-a64 assembly fixture.
+  (def- probe-a64-2 () -> str
+    (string-join
+      (list
+        "\t.size dl_main,.-dl_main"
+        "\t.globl main"
+        "\t.type main,@function"
+        "main:"
+        "\tstp x29,x30,[sp,-48]!"
+        "\tmov x29,sp"
+        "\tstp x19,x20,[sp,#16]"
+        "\tstr x21,[sp,#32]"
+        "\tmov w21,w0"
+        "\tmov x20,x1"
+        "\tmov x0,#8"
+        "\tbl malloc"
+        "\tmov x19,x0"
+        "\tcmp w21,#2"
+        "\tb.lt .Lvg_bad"
+        "\tcbz x19,.Lvg_bad"
+        "\tldr x0,[x20,#8]"
+        "\tldrb w0,[x0]"
+        "\tcmp w0,#99"
+        "\tb.eq .Lvg_done"
+        "\tcmp w0,#114"
+        "\tb.eq .Lvg_read"
+        "\tcmp w0,#119"
+        "\tb.eq .Lvg_write"
+        "\tcmp w0,#117"
+        "\tb.eq .Lvg_uninit"
+        "\tcmp w0,#110"
+        "\tb.eq .Lvg_named"
+        "\tcmp w0,#100"
+        "\tb.eq .Lvg_dl"
+        "\tcmp w0,#111"
+        "\tb.eq .Lvg_oob"
+        "\tb .Lvg_bad"
+        ".Lvg_read:"
+        "\tldr x0,[x19,#8]"
+        "\tadrp x1,sink"
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tb .Lvg_done"
+        ".Lvg_write:"
+        "\tmov x0,#1"
+        "\tstr x0,[x19,#8]"
+        "\tb .Lvg_done"
+        ".Lvg_uninit:"
+        "\tldrb w0,[x19]"
+        "\tcbz w0,.Lvg_done"
+        "\tmov x0,#1"
+        "\tadrp x1,sink"
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tb .Lvg_done"
+        ".Lvg_named:"
+        "\tmov x0,x19"
+        "\tadrp x1,.Lvg_x"
+        "\tadd x1,x1,:lo12:.Lvg_x"
+        "\tbl handle_preload_list"
+        "\tadrp x1,sink"
+        "")
+      "\n"))
+
+  ;; Part 3 of the probe-a64 assembly fixture.
+  (def- probe-a64-3 () -> str
+    (string-join
+      (list
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tb .Lvg_done"
+        ".Lvg_dl:"
+        "\tmov x0,x19"
+        "\tadrp x1,.Lvg_x"
+        "\tadd x1,x1,:lo12:.Lvg_x"
+        "\tbl dl_main"
+        "\tadrp x1,sink"
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tb .Lvg_done"
+        ".Lvg_oob:"
+        "\tadd x0,x19,#8"
+        "\tmov x1,#0"
+        "\tbl handle_preload_list"
+        "\tadrp x1,sink"
+        "\tstr x0,[x1,:lo12:sink]"
+        "\tb .Lvg_done"
+        ".Lvg_bad:"
+        "\tmov w0,#2"
+        "\tb .Lvg_out"
+        ".Lvg_done:"
+        "\tmov x0,x19"
+        "\tbl free"
+        "\tmov w0,#0"
+        ".Lvg_out:"
+        "\tldp x19,x20,[sp,#16]"
+        "\tldr x21,[sp,#32]"
+        "\tldp x29,x30,[sp],#48"
+        "\tret"
+        "\t.size main,.-main"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 3"
+        "sink: .zero 8"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The AArch64 probe, with the same frames and modes as the x86-64 one.
+  (def- probe-a64 () -> str
+    (cat (probe-a64-1) (probe-a64-2) (probe-a64-3)))
+
+  ;; Assembly program with one planted bug per mode; argv[2] is padding. The mode's first letter picks the
+  ;; bug, and every loader-named frame is a real call, so Memcheck sees the same stacks a compiled program
+  ;; would leave.
+  (def probe-src ((arch str)) -> str
+    (if (equal arch "aarch64") (probe-a64) (probe-x64)))
+
+  ;; Part 1 of the lib-init-x64 assembly fixture.
+  (def- lib-init-x64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tmovzbl (%rdi),%eax"
+        "\tcmp %al,(%rsi)"
+        "\tjne .Lvg_ne"
+        "\txor %eax,%eax"
+        "\tpop %rbp"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmovl $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall strcmp"
+        "\tadd $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tpush %rbx"
+        "\tsub $8,%rsp"
+        "\tmovl $8,%edi"
+        "\tcall malloc@PLT"
+        "\tmov %rax,%rbx"
+        "\ttest %rax,%rax"
+        "\tje .Lvg_lib_done"
+        "\tmov %rbx,%rdi"
+        "\tlea .Lvg_x(%rip),%rsi"
+        "\tcall _dl_name_match_p"
+        "\tmov %eax,sink(%rip)"
+        "\tmov %rbx,%rdi"
+        "\tcall free@PLT"
+        ".Lvg_lib_done:"
+        "\tadd $8,%rsp"
+        "\tpop %rbx"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.type probe_init,@function"
+        "probe_init:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall handle_preload_list"
+        "\tmovl $1,sink(%rip)"
+        "\tpop %rbp"
+        "")
+      "\n"))
+
+  ;; Part 2 of the lib-init-x64 assembly fixture.
+  (def- lib-init-x64-2 () -> str
+    (string-join
+      (list
+        "\tret"
+        "\t.size probe_init,.-probe_init"
+        "\t.section .init_array,\"aw\""
+        "\t.align 8"
+        "\t.quad probe_init"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 4"
+        "sink: .zero 4"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The x86-64 library whose probe_init constructor reaches the uninitialised branch.
+  (def- lib-init-x64 () -> str
+    (cat (lib-init-x64-1) (lib-init-x64-2)))
+
+  ;; Part 1 of the lib-init-a64 assembly fixture.
+  (def- lib-init-a64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tldrb w0,[x0]"
+        "\tldrb w1,[x1]"
+        "\tcmp w0,w1"
+        "\tb.ne .Lvg_ne"
+        "\tmov w0,#0"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmov w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl strcmp"
+        "\tadd w0,w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tstp x29,x30,[sp,-32]!"
+        "\tmov x29,sp"
+        "\tstr x19,[sp,#16]"
+        "\tmov x0,#8"
+        "\tbl malloc"
+        "\tmov x19,x0"
+        "\tcbz x19,.Lvg_lib_done"
+        "\tmov x0,x19"
+        "\tadrp x1,.Lvg_x"
+        "\tadd x1,x1,:lo12:.Lvg_x"
+        "\tbl _dl_name_match_p"
+        "\tadrp x1,sink"
+        "\tstr w0,[x1,:lo12:sink]"
+        "\tmov x0,x19"
+        "\tbl free"
+        ".Lvg_lib_done:"
+        "\tldr x19,[sp,#16]"
+        "\tldp x29,x30,[sp],#32"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.type probe_init,@function"
+        "probe_init:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl handle_preload_list"
+        "\tmov w0,#1"
+        "\tadrp x1,sink"
+        "")
+      "\n"))
+
+  ;; Part 2 of the lib-init-a64 assembly fixture.
+  (def- lib-init-a64-2 () -> str
+    (string-join
+      (list
+        "\tstr w0,[x1,:lo12:sink]"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size probe_init,.-probe_init"
+        "\t.section .init_array,\"aw\""
+        "\t.align 3"
+        "\t.quad probe_init"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 2"
+        "sink: .zero 4"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The AArch64 form of that library.
+  (def- lib-init-a64 () -> str
+    (cat (lib-init-a64-1) (lib-init-a64-2)))
+
+  ;; Part 1 of the lib-direct-x64 assembly fixture.
+  (def- lib-direct-x64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tmovzbl (%rdi),%eax"
+        "\tcmp %al,(%rsi)"
+        "\tjne .Lvg_ne"
+        "\txor %eax,%eax"
+        "\tpop %rbp"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmovl $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tcall strcmp"
+        "\tadd $1,%eax"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tpush %rbp"
+        "\tmov %rsp,%rbp"
+        "\tpush %rbx"
+        "\tsub $8,%rsp"
+        "\tmovl $8,%edi"
+        "\tcall malloc@PLT"
+        "\tmov %rax,%rbx"
+        "\ttest %rax,%rax"
+        "\tje .Lvg_lib_done"
+        "\tmov %rbx,%rdi"
+        "\tlea .Lvg_x(%rip),%rsi"
+        "\tcall _dl_name_match_p"
+        "\tmov %eax,sink(%rip)"
+        "\tmov %rbx,%rdi"
+        "\tcall free@PLT"
+        ".Lvg_lib_done:"
+        "\tadd $8,%rsp"
+        "\tpop %rbx"
+        "\tpop %rbp"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.section .init_array,\"aw\""
+        "\t.align 8"
+        "\t.quad handle_preload_list"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 4"
+        "")
+      "\n"))
+
+  ;; Part 2 of the lib-direct-x64 assembly fixture.
+  (def- lib-direct-x64-2 () -> str
+    (string-join
+      (list
+        "sink: .zero 4"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The x86-64 library with handle_preload_list itself in .init_array, so the real loader calls it.
+  (def- lib-direct-x64 () -> str
+    (cat (lib-direct-x64-1) (lib-direct-x64-2)))
+
+  ;; Part 1 of the lib-direct-a64 assembly fixture.
+  (def- lib-direct-a64-1 () -> str
+    (string-join
+      (list
+        "\t.text"
+        "\t.type strcmp,@function"
+        "strcmp:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tldrb w0,[x0]"
+        "\tldrb w1,[x1]"
+        "\tcmp w0,w1"
+        "\tb.ne .Lvg_ne"
+        "\tmov w0,#0"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        ".Lvg_ne:"
+        "\tmov w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size strcmp,.-strcmp"
+        "\t.type _dl_name_match_p,@function"
+        "_dl_name_match_p:"
+        "\tstp x29,x30,[sp,-16]!"
+        "\tmov x29,sp"
+        "\tbl strcmp"
+        "\tadd w0,w0,#1"
+        "\tldp x29,x30,[sp],#16"
+        "\tret"
+        "\t.size _dl_name_match_p,.-_dl_name_match_p"
+        "\t.type handle_preload_list,@function"
+        "handle_preload_list:"
+        "\tstp x29,x30,[sp,-32]!"
+        "\tmov x29,sp"
+        "\tstr x19,[sp,#16]"
+        "\tmov x0,#8"
+        "\tbl malloc"
+        "\tmov x19,x0"
+        "\tcbz x19,.Lvg_lib_done"
+        "\tmov x0,x19"
+        "\tadrp x1,.Lvg_x"
+        "\tadd x1,x1,:lo12:.Lvg_x"
+        "\tbl _dl_name_match_p"
+        "\tadrp x1,sink"
+        "\tstr w0,[x1,:lo12:sink]"
+        "\tmov x0,x19"
+        "\tbl free"
+        ".Lvg_lib_done:"
+        "\tldr x19,[sp,#16]"
+        "\tldp x29,x30,[sp],#32"
+        "\tret"
+        "\t.size handle_preload_list,.-handle_preload_list"
+        "\t.section .init_array,\"aw\""
+        "\t.align 3"
+        "\t.quad handle_preload_list"
+        "\t.section .rodata"
+        ".Lvg_x: .asciz \"x\""
+        "\t.bss"
+        "\t.align 2"
+        "")
+      "\n"))
+
+  ;; Part 2 of the lib-direct-a64 assembly fixture.
+  (def- lib-direct-a64-2 () -> str
+    (string-join
+      (list
+        "sink: .zero 4"
+        "\t.section .note.GNU-stack,\"\",@progbits"
+        "")
+      "\n"))
+
+  ;; The AArch64 form of the direct-constructor library.
+  (def- lib-direct-a64 () -> str
+    (cat (lib-direct-a64-1) (lib-direct-a64-2)))
+
+  ;; Library source for arch, with the constructor direct when asked.
+  (def lib-src ((arch str) (direct bool)) -> str
+    (cond ((and direct (equal arch "aarch64")) (lib-direct-a64))
+          (direct (lib-direct-x64))
+          ((equal arch "aarch64") (lib-init-a64))
+          (t (lib-init-x64)))))

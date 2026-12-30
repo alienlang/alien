@@ -7,7 +7,7 @@
 (import sh :as sh)
 (import str :as s)
 (import compiler_test_util :only (join-lines))
-(import compiler_test_io :only (skip-chk))
+(import ml.cabi_harness :as ch)
 (import binary_size.native_driver :as nd)
 
 ;; Print one PASS/FAIL line and return updated failure count.
@@ -15,6 +15,47 @@
   (if ok
     (progn (print (cat "  [PASS] " name)) fail)
     (progn (print-err (cat "  [FAIL] " name (if (equal detail "") "" (cat ": " (s/trunc detail 300 "..."))))) (fx+ fail 1))))
+
+
+;; True only for an explicit no-skip request: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to a
+;; non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP] for a missing tool.
+(def- strict? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; A missing optional tool is a [SKIP] that leaves the failure count alone, or one failure under the
+;; explicit rule above. Nothing here treats CI itself as a request for tools a host may not carry.
+(def- skip-chk ((lbl str) (tool str) (fail i64)) -> i64 (!io !exec)
+  (if (strict?)
+    (chk nil lbl (cat tool " not found (strict no-skip mode)") fail)
+    (progn (print (cat "  [SKIP] " lbl ": " tool " not found")) fail)))
+
+;; True when CC is unset, empty, or bare "cc", which Make passes when nobody chose a compiler.
+(def- cc-default-p () -> bool !exec
+  (let ((raw (sh/getenv "CC")))
+    (or (null raw) (not (stringp raw)) (equal (s/trim raw) "") (equal (s/trim raw) "cc"))))
+
+;; The host link driver, resolved and run before any temporary directory exists. Wrapper flags stay
+;; verbatim, with -Wno-unused-command-line-argument behind them so a flag meant for another step can't
+;; fail a link under -Werror, and a named compiler that doesn't run is an error rather than a skip.
+(def- host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (if (cc-default-p) (ch/optional-cc-command) (ch/cc-command))))
+    (if (null cc) nil
+      (let* ((cmd (append cc (list "-Wno-unused-command-line-argument")))
+             (r (sh/exec-cmd (append cmd (list "--version")) "")))
+        (if (fx= (at r 0) 0) cmd
+          (error (cat "CC doesn't run (rc=" (str (at r 0)) "): " (string-join cc " "))))))))
+
+;; Run a binutils or LLVM tool whose output this suite parses, in the C locale. A translated objdump
+;; would rename the very flag words the checks look for, so the locale can't come from the caller.
+(def- tool-run ((argv (list str)) (stdin str)) -> any !exec
+  (sh/exec-cmd (append (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C") argv) stdin))
+
+;; Run a built binary under a timeout, so a hang fails its own check instead of wedging the suite.
+(def- run-bin ((argv (list str))) -> any (!fs-ro !exec)
+  (sh/exec-timeout 120 nil argv ""))
 
 ;; Unsigned little-endian integer of `n` bytes at `off` in `b`.
 (def- rd-u ((b str) (off i64) (n i64)) -> i64
@@ -33,9 +74,11 @@
 (def- pfx-p ((x str) (p str)) -> bool
   (and (fx>= (len x) (len p)) (equal (sub x 0 (len p)) p)))
 
-;; Find an optional tool on PATH or `/opt/llvm/bin`.
+;; Find an optional tool through the vetted resolver, which searches the caller's absolute PATH
+;; entries, and only then `/opt/llvm/bin`. Strict mode fails a missing tool, so an LLVM the caller
+;; put on PATH has to count as installed.
 (def- find-tool ((name str)) -> any (!fs-ro !exec !try)
-  (or (sh/sys-which name)
+  (or (ch/resolve-exe-path name)
       (let ((p (cat "/opt/llvm/bin/" name))) (if (sh/exec-p p) p nil))))
 
 ;; Build a rich --lib Alien source exercising xstr_*, xsymn_*, xbign_*, xen_*, CRC32C/SHA256/Ryu LUTs,
@@ -220,7 +263,7 @@
              (dd (find-tool "llvm-dwarfdump"))
              (f4 (if (null dd)
                    (skip-chk (cat tag ": llvm-dwarfdump --verify") "llvm-dwarfdump" f3)
-                   (let ((vr (sh/exec-cmd (list dd "--verify" go) "")))
+                   (let ((vr (tool-run (list dd "--verify" go) "")))
                      (chk (fx= (at vr 0) 0) (cat tag ": -g passes llvm-dwarfdump --verify") (cat (at vr 1) (at vr 2)) f3)))))
         f4))))
 
@@ -278,7 +321,7 @@
                (bad-this (or (not sz-ok) (and ov-pg (or (not full) cov)))))
           (elf-phdr-ro-loop b phoff phent n (fx+ i 1) ra re ro-foff pgsz (or cov full) (or bad-ov bad-this)))))))
 
-;; True when running on a Linux x86_64 host where the native x86-64 C host binary can be linked and executed.
+;; True when running on a Linux x86_64 host where the native x86-64 Alien host binary can be linked and executed.
 (def- host-linux-x64-p () -> bool (!exec !try)
   (let ((us (sh/exec-cmd '("uname" "-s") ""))
         (um (sh/exec-cmd '("uname" "-m") "")))
@@ -287,10 +330,10 @@
 
 ;; Link the x86-64 ELF64 `--lib` `.o` into a native Linux x86-64 binary, verify `.rodata` sits strictly in a PF_R
 ;; (non-writable) PT_LOAD segment, and execute live across init/GC/trim/detach+reattach/shutdown.
-(def- check-live-x64-prot-read ((work str) (fail i64)) -> i64 (!io !fs !exec !try)
+(def- check-live-x64-prot-read ((work str) (cc (list str)) (fail i64)) -> i64 (!io !fs !exec !try)
   (if (not (host-linux-x64-p))
-    (skip-chk "x86-64 live PROT_READ .rodata execution" "Linux x86_64 host" fail)
-    (let ((cc (nd/compiler)))
+    (progn (print "  [SKIP] x86-64 live PROT_READ .rodata execution: not a Linux x86_64 host") fail)
+    (let ((cc cc))
       (if (null cc)
         (skip-chk "x86-64 live PROT_READ .rodata execution" "cc" fail)
         (let* ((obj (sh/path-join work "x64_elf.o"))
@@ -313,19 +356,27 @@
                    (neg-fo-ok (not (elf-phdr-ro-loop (funcall mk-ph 4096 4096 4096 4096) 0 56 1 0 4100 4200 4200 4096 nil nil)))
                    (f2 (chk (and (elf-exec-rodata-prot-read-p bin-b pgsz) neg-ov-ok neg-zf-ok neg-fm-ok neg-pc-ok neg-fo-ok)
                          (cat "x86-64 linked binary maps exact .rodata file bytes in unique well-formed PF_R PT_LOAD (zero " (str pgsz) "B-page conflict; all 5 negative PT_LOAD fixtures rejected)") "" f1))
-                   (rr (sh/exec-cmd (list bin) "")))
+                   (rr (run-bin (list bin))))
               (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "RO_LIVE_OK"))
                 (cat "x86-64 live PROT_READ execution (init/GC/trim/detach+reattach/shutdown): " (s/trim (at rr 1)))
                 (cat "rc=" (str (at rr 0)) " err=" (at rr 2)) f2))))))))
 
-;; Probe only external cross-gcc, static libc and qemu; Alien failures belong to the real test.
-(def- a64-libc-cc ((work str) (qemu (? str))) -> (? str) !exec
+;; Probe only external cross-gcc, static libc and qemu; Alien failures belong to the real test. The
+;; probe is AArch64 assembly that calls puts and turns a negative answer into status 1, because a
+;; Pure Alien object would mix compiler failures into a check that's only about the external tools.
+(def- a64-libc-cc ((work str) (qemu (? str))) -> (? str) (!fs-ro !exec)
   (let ((acc (nd/find-tool "aarch64-linux-gnu-gcc")))
     (if (or (null acc) (null qemu)) nil
       (let* ((bin (sh/path-join work "cc_probe"))
-             (cr (sh/exec-cmd (list acc "-x" "c" "-" "-static" "-o" bin "-lm" "-pthread")
-                   "#include <stdio.h>\nint main(void) { return puts(\"A64_LIBC_OK\") < 0; }\n"))
-             (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list qemu bin) "") cr)))
+             (cr (sh/exec-cmd (list acc "-x" "assembler" "-" "-static" "-o" bin "-lm" "-pthread"
+                                    "-Wno-unused-command-line-argument")
+                   (cat "\t.text\n\t.globl main\n\t.type main,@function\nmain:\n"
+                        "\tstp x29,x30,[sp,-16]!\n\tmov x29,sp\n"
+                        "\tadrp x0,.Lmsg\n\tadd x0,x0,:lo12:.Lmsg\n\tbl puts\n"
+                        "\tcmp w0,#0\n\tcset w0,lt\n\tldp x29,x30,[sp],#16\n\tret\n"
+                        "\t.size main,.-main\n\t.section .rodata\n.Lmsg: .asciz \"A64_LIBC_OK\"\n"
+                        "\t.section .note.GNU-stack,\"\",@progbits\n")))
+             (rr (if (fx= (at cr 0) 0) (run-bin (list qemu bin)) cr)))
         (if (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "A64_LIBC_OK")) acc nil)))))
 
 ;; Optional AArch64 cross-link + qemu-aarch64 live PROT_READ execution (`[SKIP]` when cross-CC/qemu absent).
@@ -336,13 +387,13 @@
       (skip-chk "aarch64 live PROT_READ .rodata link+run" "aarch64-linux-gnu-gcc with a target libc/qemu-aarch64" fail)
       (let* ((obj (sh/path-join work "a64_elf.o"))
              (bin (sh/path-join work "host_a64_bin"))
-             (lr (nd/build "./build/alien" (list acc) "tests/compiler/binary_size/rodata_live_driver.aln"
+             (lr (nd/build "./build/alien" (list acc "-Wno-unused-command-line-argument") "tests/compiler/binary_size/rodata_live_driver.aln"
                            obj bin "aarch64-linux" (list "-static")))
              (f1 (chk (fx= (at lr 0) 0) "aarch64 Alien host links cleanly against .rodata --lib .o" (at lr 2) fail)))
         (if (not (fx= (at lr 0) 0)) f1
           (let* ((f2 (chk (elf-exec-rodata-prot-read-p (read-file bin) 65536)
                        "aarch64 linked binary maps exact .rodata file bytes in non-writable PF_R PT_LOAD (zero 64KiB-page PF_W overlap)" "" f1))
-                 (rr (sh/exec-cmd (list qemu bin) "")))
+                 (rr (run-bin (list qemu bin))))
             (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "RO_LIVE_OK"))
               (cat "aarch64 live PROT_READ execution under qemu-aarch64: " (s/trim (at rr 1)))
               (cat "rc=" (str (at rr 0)) " err=" (at rr 2)) f2)))))))
@@ -584,8 +635,8 @@
              (dd (find-tool "llvm-dwarfdump"))
              (f3 (if (null dd)
                    (skip-chk (cat tag ": llvm-dwarfdump --verify + DIE low_pc identity") "llvm-dwarfdump" f2b)
-                   (let* ((vr (sh/exec-cmd (list dd "--verify" go) ""))
-                          (ir (sh/exec-cmd (list dd "--debug-info" go) ""))
+                   (let* ((vr (tool-run (list dd "--verify" go) ""))
+                          (ir (tool-run (list dd "--debug-info" go) ""))
                           (pcs (if (fx= (at ir 0) 0) (dwarf-subprog-pcs (s/split-lines (at ir 1)) nil nil nil (map)) (map)))
                           (pw (get pcs "ro-work-impl")) (pc (get pcs "ro-crc-impl")) (pg (get pcs "gc-loop"))
                           (id-ok (and btbl-ok (numberp pw) (numberp pc) (numberp pg)
@@ -713,12 +764,12 @@
              (dd (find-tool "llvm-dwarfdump"))
              (f3 (if (null dd)
                    (skip-chk "win64 COFF: -g llvm-dwarfdump --verify" "llvm-dwarfdump" f2)
-                   (let ((vr (sh/exec-cmd (list dd "--verify" go) "")))
+                   (let ((vr (tool-run (list dd "--verify" go) "")))
                      (chk (fx= (at vr 0) 0) "win64 COFF: -g passes llvm-dwarfdump --verify" (cat (at vr 1) (at vr 2)) f2))))
-             (od (sh/sys-which "objdump"))
+             (od (find-tool "objdump"))
              (f4 (if (null od)
                    (skip-chk "win64 COFF: objdump -h validates .rdata" "objdump" f3)
-                   (let ((hr (sh/exec-cmd (list od "-h" po) "")))
+                   (let ((hr (tool-run (list od "-h" po) "")))
                      (chk (and (fx= (at hr 0) 0) (coff-objdump-rdata-ro-p (s/split-lines (at hr 1))))
                        "win64 COFF: objdump -h confirms .rdata READONLY DATA (no RELOC)" (at hr 1) f3)))))
         f4))))
@@ -883,15 +934,19 @@
                  (vec 1 "" "macho-emit failed")))
          (m19-gb (if (fx= (at r19g 0) 0) (read-file m19-o) ""))
          (dd19 (find-tool "llvm-dwarfdump"))
-         (v19 (if (or (null dd19) (not (fx= (at r19g 0) 0))) (vec 0 "" "") (sh/exec-cmd (list dd19 "--verify" m19-o) "")))
-         (i19 (if (or (null dd19) (not (fx= (at r19g 0) 0))) (vec 0 "" "") (sh/exec-cmd (list dd19 "--debug-info" m19-o) "")))
+         (v19 (if (or (null dd19) (not (fx= (at r19g 0) 0))) (vec 0 "" "") (tool-run (list dd19 "--verify" m19-o) "")))
+         (i19 (if (or (null dd19) (not (fx= (at r19g 0) 0))) (vec 0 "" "") (tool-run (list dd19 "--debug-info" m19-o) "")))
          (pcs19 (if (and (not (null dd19)) (fx= (at i19 0) 0)) (dwarf-subprog-pcs (s/split-lines (at i19 1)) nil nil nil (map)) (map)))
-         (dd19-ok (or (null dd19) (and (fx= (at v19 0) 0) (equal (get pcs19 "glob_src_fn") 0))))
-         (f19 (chk (and (fx= (at r19m 0) 0) (fx= (at r19g 0) 0)
-                        (not (s/contains m19-bin "_glob_src_fn"))
-                        (s/contains m19-gb "__const") (s/contains m19-gb "_glob_src_fn") dd19-ok)
-                "Mach-O DWARF unit: pair-form (locals . globals) recovers global-only xen_0 -> _glob_src_fn & DIE low_pc=0 alongside split __TEXT,__const"
-                (cat "rc=" (str (at r19g 0)) " err=" (at r19g 2) " v=" (at v19 1) (at v19 2)) f18))
+         (f19a (chk (and (fx= (at r19m 0) 0) (fx= (at r19g 0) 0)
+                         (not (s/contains m19-bin "_glob_src_fn"))
+                         (s/contains m19-gb "__const") (s/contains m19-gb "_glob_src_fn"))
+                 "Mach-O DWARF unit: pair-form (locals . globals) recovers global-only xen_0 -> _glob_src_fn alongside split __TEXT,__const"
+                 (cat "rc=" (str (at r19g 0)) " err=" (at r19g 2)) f18))
+         (f19 (if (null dd19)
+                (skip-chk "Mach-O DWARF unit: llvm-dwarfdump --verify + glob_src_fn DIE low_pc=0" "llvm-dwarfdump" f19a)
+                (chk (and (fx= (at r19g 0) 0) (fx= (at v19 0) 0) (equal (get pcs19 "glob_src_fn") 0))
+                  "Mach-O DWARF unit: llvm-dwarfdump --verify passes and glob_src_fn DIE low_pc=0"
+                  (cat "v=" (at v19 1) (at v19 2) " pc=" (str (get pcs19 "glob_src_fn"))) f19a)))
          ;; 20. Packed symbol-name table (`xsymp_*` + `xsymn_*`): moves atomically with byte 0 length prefix intact,
          ;; and pins entire hull in .data if any interior `xsymn_*` shares a non-RO alias while moving outside `xstr_ok`.
          (r20a (run-split-probe comp "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 \"\" \"MMMMMMMM#aaa\\0$bbbb\\0%ccccc\\0\" 0 nil nil ((\"mut_0\" data 0 8 obj) (\"xsymp_1\" data 8 1 obj) (\"xsymn_1\" data 9 5 obj) (\"xsymn_2\" data 14 6 obj) (\"xsymn_3\" data 20 6 obj)) nil nil)"))
@@ -923,9 +978,9 @@
             (if (pfx-p nm "xsymp_") val xp)
             (if (and (pfx-p nm "xsymn_") (or (fx< xn 0) (fx< val xn))) val xn)))))))
 
-;; Live `--lib` + C-host real JPEG encode -> decode -> `mi/image-to-frame` (`'rgb8` != `'rgba8-premul`) under PROT_READ `.rodata`.
-(def- check-live-jpeg-rodata ((cli str) (work str) (fail i64)) -> i64 (!io !fs !exec !try)
-  (let ((cc (nd/compiler)))
+;; Live `--lib` + Alien-host real JPEG encode -> decode -> `mi/image-to-frame` (`'rgb8` != `'rgba8-premul`) under PROT_READ `.rodata`.
+(def- check-live-jpeg-rodata ((cli str) (work str) (cc (list str)) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let ((cc cc))
     (if (null cc)
       (skip-chk "x86-64 live JPEG --lib PROT_READ .rodata roundtrip" "gcc/clang" fail)
       (let* ((jsrc (sh/path-join work "ro_jpeg.aln"))
@@ -990,7 +1045,7 @@
                                    (fx> (len jro-bytes) 0)
                                    (s/contains jbin-ro-bytes jro-bytes))
                            "x86-64 live JPEG binary maps exact .o .rodata bytes (incl. xsymp_/xsymn_) inside linked .rodata in unique PF_R PT_LOAD" "" f2))
-                     (rr (sh/exec-cmd (list jbin) "")))
+                     (rr (run-bin (list jbin))))
                 (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "JPEG_RO_OK"))
                   (cat "x86-64 live JPEG encode/decode/image-to-frame PROT_READ execution: " (s/trim (at rr 1)))
                   (cat "rc=" (str (at rr 0)) " err=" (at rr 2)) f3)))))))))
@@ -998,7 +1053,9 @@
 ;; Entry point: run Wave S5a splitter unit cases, ELF64, live PROT_READ x86-64/AArch64, Mach-O64, Win64 COFF, and live JPEG checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((cli "./build/alien")
-        (comp "./build/alien-compiler"))
+        (comp "./build/alien-compiler")
+        ;; Before the temporary directory, so a broken named CC fails and leaves nothing behind.
+        (cc (host-cc)))
     (print "=== Wave S5a Read-Only Const Section Regression Suite ===")
     (sh/with-temp-dir "rodata_s5a"
       (lambda ((work str))
@@ -1007,11 +1064,11 @@
                (f0 (check-splitter-unit-cases comp work 0))
                (f1 (check-elf-target cli src work "x86-64-linux" "x64_elf" f0))
                (f2 (check-elf-target cli src work "aarch64-linux" "a64_elf" f1))
-               (f3 (check-live-x64-prot-read work f2))
+               (f3 (check-live-x64-prot-read work cc f2))
                (f3b (check-live-a64-prot-read work f3))
                (f4 (check-macho-target cli src work "aarch64-apple-darwin" "darwin_m64" f3b))
                (f5 (check-macho-target cli src work "aarch64-apple-ios" "ios_m64" f4))
                (f6 (check-coff-target cli src work f5))
-               (f7 (check-live-jpeg-rodata cli work f6)))
+               (f7 (check-live-jpeg-rodata cli work cc f6)))
           (print (cat "=== rodata_const_section_test: FAIL=" (str f7) " ==="))
           (if (fx= f7 0) 0 1))))))

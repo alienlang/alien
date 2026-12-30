@@ -5,7 +5,8 @@
 ;;; 1. A twin no root can reach leaves the AIR-L module, while its public original stays.
 ;;; 2. A twin with live direct and tail callers stays, and the program answers the same at every tier.
 ;;; 3. Closure-captured, first-class, `apply` and spawned originals keep working at `-O1`, `-O2` and `-Os`
-;;;    under `--verify-ir`, and an `export-c` entry still links and answers from C when a compiler is present.
+;;;    under `--verify-ir`, and an `export-c` entry still links and answers a Pure Alien C-ABI host when a
+;;;    compiler is present to drive the link.
 ;;;    A twin whose sole caller lives inside an escaping closure also survives, with no direct call in `main`.
 ;;; 4. A cross-unit caller through `alien-link` and through `--xao-cache` still resolves the exported
 ;;;    original, because a clone name is fresh in its own unit and never enters an interface.
@@ -18,6 +19,46 @@
 (import compiler_test_io :only (env-or))
 (import compiler_test_check :only (ck))
 (import binary_size.native_driver :as nd)
+(import ml.cabi_harness :as ch)
+
+;; True only for an explicit no-skip request: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to a
+;; non-empty value other than "0". Plain CI=true or CI=1 still prints [SKIP] for a missing compiler.
+(def- strict? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; A missing optional compiler is a [SKIP], or one failure under the explicit rule above.
+(def- skip-cc () -> i64 (!io !exec)
+  (if (strict?)
+    (ck nil "export-c C-ABI call" "cc not found (strict no-skip mode)")
+    (progn (print "[SKIP] export-c C-ABI call: cc not found") 0)))
+
+;; True when CC is unset, empty, or bare "cc", which Make passes when nobody chose a compiler.
+(def- cc-default-p () -> bool !exec
+  (let ((raw (sh/getenv "CC")))
+    (or (null raw) (not (stringp raw)) (equal (s/trim raw) "") (equal (s/trim raw) "cc"))))
+
+;; The host link driver, resolved and run before any work directory exists. Every wrapper flag the caller
+;; supplied stays verbatim, with -Wno-unused-command-line-argument behind them so a flag meant for another
+;; step can't fail a link under -Werror. A named compiler that doesn't run is an error, never a skip.
+(def- host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (if (cc-default-p) (ch/optional-cc-command) (ch/cc-command))))
+    (if (null cc) nil
+      (let* ((cmd (append cc (list "-Wno-unused-command-line-argument")))
+             (r (sh/exec-cmd (append cmd (list "--version")) "")))
+        (if (fx= (at r 0) 0) cmd
+          (error (cat "CC doesn't run (rc=" (str (at r 0)) "): " (string-join cc " "))))))))
+
+;; Arguments without --no-skip, so the flag can't be mistaken for a work directory.
+(def- positional-args ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--no-skip") (positional-args (cdr xs)))
+        (t (cons (car xs) (positional-args (cdr xs))))))
+
+;; Run a built binary under a timeout, so a hang fails its own check instead of wedging the suite.
+(def- run-bin ((argv (list str))) -> any (!fs-ro !exec)
+  (sh/exec-timeout 60 nil argv ""))
 
 ;; Small fixnum loop whose only twin call site the inliners splice into `main`, orphaning the twin.
 (def- fixture-dead-twin () -> str
@@ -78,16 +119,16 @@
 
 ;; Compile `src` with `flags` to `out`, run `main`, and check the exact printed answer.
 (def- build-run-check ((alien str) (flags (list str)) (src str) (out str) (want str) (label str))
-    -> i64 (!io !exec)
+    -> i64 (!io !fs-ro !exec)
   (let ((c (sh/exec-cmd (append (list alien) (append flags (list "--verify-ir" "--file" src "--bin" out))) "")))
     (if (not (fx= (at c 0) 0))
       (ck nil label (cat (at c 1) (at c 2)))
-      (let ((r (sh/exec-cmd (list out "--call" "main") "")))
+      (let ((r (run-bin (list out "--call" "main"))))
         (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want)) label
             (cat (at r 1) (at r 2)))))))
 
 ;; Run one fixture at `-O1`, `-O2` and `-Os`, each under `--verify-ir`.
-(def- check-tiers ((alien str) (wd str) (tag str) (want str)) -> i64 (!io !exec)
+(def- check-tiers ((alien str) (wd str) (tag str) (want str)) -> i64 (!io !fs-ro !exec)
   (let ((src (cat wd "/" tag ".aln")))
     (+ (build-run-check alien (list "-O1") src (cat wd "/" tag "_o1") want (cat tag " -O1 --verify-ir"))
        (build-run-check alien (list "-O2") src (cat wd "/" tag "_o2") want (cat tag " -O2 --verify-ir"))
@@ -121,34 +162,28 @@
        "(def calc ((n i64)) -> i64 (lp (i32-vec-make 64 3) n 0 0))\n"
        "(export-c \"dtw_calc\" calc ((n i64)) -> i64)\n"))
 
-;; The exported symbol survives pruning under `--verify-ir`, and C still gets the exact answer.
-(def- check-lib ((alien str) (wd str)) -> i64 (!io !fs !exec)
+;; The exported symbol survives pruning under `--verify-ir`, and a Pure Alien C-ABI host still gets the
+;; exact answer. The host names only the external export, through the same native driver the read-only
+;; data suite uses, so no C text enters the check and the compiler only drives the link.
+(def- check-lib ((alien str) (wd str) (cc (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (cat wd "/lib.aln")) (obj (cat wd "/lib.o"))
          (_w (write-file src (fixture-lib)))
          (c (sh/exec-cmd (list alien "-O2" "--verify-ir" "--lib" "--file" src "--target" (nd/target) "--out-obj" obj) ""))
          (f0 (ck (and (fx= (at c 0) 0) (s/contains (read-file obj) "dtw_calc"))
-                 "export-c symbol survives --lib pruning" (cat (at c 1) (at c 2))))
-         (cc (nd/compiler)))
+                 "export-c symbol survives --lib pruning" (cat (at c 1) (at c 2)))))
     (cond
       ((fx> f0 0) f0)
-      ((null cc) (progn (print "[SKIP] export-c C call: cc not found") 0))
-      (t (let* ((csrc (cat wd "/lib.c")) (bin (cat wd "/lib_bin"))
-                (_c (write-file csrc
-                      ;; Deliberate minimal C-ABI consumer: only the external export, not test logic.
-                      (cat "#include <stdio.h>\n"
-                           "#include <stdint.h>\n"
-                           "int64_t dtw_calc(int64_t);\n"
-                           "int main(void) {\n"
-                           "  int64_t answer = dtw_calc(10);\n"
-                           "  printf(\"%lld\\n\", (long long)answer);\n"
-                           "  return 0;\n"
-                           "}\n")))
-                (l (sh/exec-cmd (append cc (list csrc obj "-o" bin "-pthread" "-lm")) "")))
+      ((null cc) (skip-cc))
+      (t (let* ((hsrc (cat wd "/lib_host.aln")) (bin (cat wd "/lib_bin"))
+                (_h (write-file hsrc
+                      (cat "(extern-c dtw-calc \"dtw_calc\" ((n i64)) -> i64)\n"
+                           "(def main () -> i64 (!ffi !io) (print (dtw-calc 10)) 0)\n")))
+                (l (nd/build alien cc hsrc obj bin (nd/target) nil)))
            (if (not (fx= (at l 0) 0))
-             (ck nil "export-c C link" (cat (at l 1) (at l 2)))
-             (let ((r (sh/exec-cmd (list bin) "")))
+             (ck nil "export-c C-ABI link" (cat (at l 1) (at l 2)))
+             (let ((r (run-bin (list bin))))
                (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "60"))
-                   "export-c C call answers 60" (cat (at r 1) (at r 2))))))))))
+                   "export-c C-ABI call answers 60" (cat (at r 1) (at r 2))))))))))
 
 ;; Two units where the caller names both exported functions of the callee unit.
 (def- write-xao ((dir str)) -> str !fs
@@ -170,12 +205,12 @@
     man))
 
 ;; Run a linked multi-unit binary and check the exact cross-unit answer.
-(def- check-xao-run ((bin str) (label str)) -> i64 (!io !exec)
-  (let ((r (sh/exec-cmd (list bin "--call" "main") "")))
+(def- check-xao-run ((bin str) (label str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (run-bin (list bin "--call" "main"))))
     (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "(258 172)")) label (cat (at r 1) (at r 2)))))
 
 ;; Cross-unit callers through `alien-link` (cold and warm) and through `--xao-cache` never lose a symbol.
-(def- check-xao ((alien str) (wd str)) -> i64 (!io !fs !exec)
+(def- check-xao ((alien str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((dir (cat wd "/xao")) (cache (cat wd "/xao_cache")) (cache2 (cat wd "/xao_cache2"))
          (_m (progn (sh/mkdir-p dir) (sys-exec (list "/bin/mkdir" "-m" "700" "-p" cache cache2) "")))
          (man (write-xao dir)) (app (cat dir "/app")) (app2 (cat dir "/app2"))
@@ -197,9 +232,11 @@
              (check-xao-run app2 "--xao-cache cross-unit answer")
              (ck nil "--xao-cache cross-unit build" (cat (at r3 1) (at r3 2)))))))))
 
-;; Entrypoint: AIR-L evidence, every tier, the C export, and both multi-unit routes.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((argv (cdr (sys-argv)))
+;; Entrypoint: AIR-L evidence, every tier, the C-ABI export, and both multi-unit routes. Resolving CC
+;; comes before the work directory, so a broken named compiler fails without leaving anything behind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (host-cc))
+         (argv (positional-args (cdr (sys-argv))))
          (alien (env-or "ALIEN" "./build/alien"))
          (custom (and (pairp argv) (stringp (car argv)) (fx> (len (car argv)) 0)))
          (wd (if custom (car argv) (sh/mktemp-dir "dead-twin-prune")))
@@ -213,7 +250,7 @@
                    (check-tiers alien wd "live" "70044")
                    (check-tiers alien wd "esc" "(35 31 32 122 60 60)")
                    (check-tiers alien wd "esct" "15704")
-                   (check-lib alien wd)
+                   (check-lib alien wd cc)
                    (check-xao alien wd))))
     (if custom nil (sh/rm-rf wd))
     (print (if (fx= fails 0) "dead_twin_prune_test: PASS" (cat "dead_twin_prune_test: FAIL (" (cat (str fails) ")"))))

@@ -1,11 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
 ;; Regression test for Phase 6 Track 3 DWARF maturation:
 ;; 1) Multi-block formal parameter home tracking across loops, branches, joins, and struct pointer untagging
-;; 2) C callee-saved CFI in export-c & ffi-callback wrappers (x86-64 RBX/RBP/R12..R15, AArch64 X19..X30/D8..D15) + live gdb
+;; 2) Callee-saved CFI in export-c & ffi-callback wrappers (x86-64 RBX/RBP/R12..R15, AArch64 X19..X30/D8..D15) + live gdb
 ;; 3) Wasm32 shadowed & PC-scoped DW_TAG_lexical_block + DW_TAG_variable DIEs with 0-byte Code-section drift
 ;; 4) Android aarch64-linux-android & x86-64-linux-android .eh_frame + .rela.eh_frame parity with 0-byte .text/.data/.bss drift
 
 (import sh)
+(import str :as s)
 (import ml.cabi_harness :as ch)
 (import compiler_test_util :only (count-str rd-u-loop))
 
@@ -16,6 +17,33 @@
          (out (nth 1 r))
          (err (nth 2 r)))
     (cons rc (if (fx= (len err) 0) out (cat out "\n" err)))))
+
+;; Run a tool whose output this suite parses in the C locale, because a translated llvm-dwarfdump
+;; or llvm-readobj would rename the words the checks look for.
+(def- tool-cmd ((argv (list str))) -> any (!exec !try)
+  (run-cmd (append (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C") argv)))
+
+;; Run a built binary, or gdb driving one, in the C locale under a timeout. A hang then fails its
+;; own check instead of wedging the suite, and the builds around it still get judged.
+(def- run-bin ((argv (list str))) -> any (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 120 nil (append (list "/usr/bin/env" "-u" "LANGUAGE" "LC_ALL=C") argv) "")))
+    (cons (at r 0) (if (fx= (len (at r 2)) 0) (at r 1) (cat (at r 1) "\n" (at r 2))))))
+
+;; True when CC is unset, empty, or bare "cc", which Make passes when nobody chose a compiler.
+(def- cc-default-p () -> bool !exec
+  (let ((raw (sh/getenv "CC")))
+    (or (null raw) (not (stringp raw)) (equal (s/trim raw) "") (equal (s/trim raw) "cc"))))
+
+;; The host link driver, resolved and run before any temporary directory exists. Wrapper flags stay
+;; verbatim, with -Wno-unused-command-line-argument behind them so a flag meant for another step
+;; can't fail the assembly link under -Werror. A named compiler that doesn't run is an error.
+(def- host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (if (cc-default-p) (ch/optional-cc-command) (ch/cc-command))))
+    (if (null cc) nil
+      (let* ((cmd (append cc (list "-Wno-unused-command-line-argument")))
+             (r (sh/exec-cmd (append cmd (list "--version")) "")))
+        (if (fx= (at r 0) 0) cmd
+          (error (cat "CC doesn't run (rc=" (str (at r 0)) "): " (string-join cc " "))))))))
 
 ;; First candidate path of an optional external binary that passes sh/safe-exe-p, or nil.
 (def- find-tool ((cands (list str))) -> any (!fs-ro !exec !try)
@@ -225,7 +253,7 @@
     "    0))\n"
     "(main)\n"))
 
-;; Sample Alien library with export-c (framed + leaf fast-path) and ffi-callback for C callee-saved CFI and Android .eh_frame.
+;; Sample Alien library with export-c (framed + leaf fast-path) and ffi-callback for callee-saved CFI and Android .eh_frame.
 (def- ffi-program () -> str
   (cat
     "(def inner-work ((x i64) (y i64)) -> i64\n"
@@ -245,27 +273,135 @@
     "(export-c \"alien_leaf_add\" leaf-add ((a i64) (b i64)) -> i64)\n"
     "(export-c \"alien_get_cb\" get-cb () -> i64)\n"))
 
-;; Sample C host exercising C callee-saved registers across an Alien export-c call.
-;; The one C caller in this suite, at 15 lines: gdb needs an independently compiled
-;; frame that holds callee-saved c1..c4 across alien_exported_entry.
-(def- c-host-source () -> str
+;; Assembly host that holds four values in callee-saved registers across an Alien export-c call.
+;; gdb needs a frame the Alien compiler didn't write, because the point is whether the wrapper's
+;; CFI restores somebody else's registers. So c_caller keeps c1..c4 in RBX and R12..R14 across the
+;; call, and a small hand-written DWARF unit names those registers (DW_OP_reg3, then reg12..reg14)
+;; as the parameters. An Alien host couldn't do this job: its own DWARF calls the parameters
+;; optimized out at the call, which would prove nothing about the restore.
+(def- asm-host-source () -> str
   (string-join
     (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "extern int64_t alien_lib_init(void);"
-      "extern int64_t alien_exported_entry(int64_t a, int64_t b);"
-      "__attribute__((noinline))"
-      "static int64_t c_caller(int64_t a, int64_t b, int64_t c1, int64_t c2, int64_t c3, int64_t c4) {"
-      "  int64_t r = alien_exported_entry(a, b);"
-      "  return r + c1 + c2 + c3 + c4;"
-      "}"
-      "int main(void) {"
-      "  alien_lib_init();"
-      "  int64_t res = c_caller(10, 20, 1111, 2222, 3333, 4444);"
-      "  printf(\"res=%lld\\n\", (long long)res);"
-      "  return 0;"
-      "}")
+      "\t.text"
+      "\t.globl c_caller"
+      "\t.type c_caller,@function"
+      "c_caller:"
+      ".Lcaller_start:"
+      "\t.cfi_startproc"
+      "\tpushq %rbp"
+      "\t.cfi_def_cfa_offset 16"
+      "\t.cfi_offset 6,-16"
+      "\tmovq %rsp,%rbp"
+      "\t.cfi_def_cfa_register 6"
+      "\tpushq %rbx"
+      "\t.cfi_offset 3,-24"
+      "\tpushq %r12"
+      "\t.cfi_offset 12,-32"
+      "\tpushq %r13"
+      "\t.cfi_offset 13,-40"
+      "\tpushq %r14"
+      "\t.cfi_offset 14,-48"
+      "\tmovq %rdx,%rbx"
+      "\tmovq %rcx,%r12"
+      "\tmovq %r8,%r13"
+      "\tmovq %r9,%r14"
+      "\tcall alien_exported_entry@PLT"
+      "\taddq %rbx,%rax"
+      "\taddq %r12,%rax"
+      "\taddq %r13,%rax"
+      "\taddq %r14,%rax"
+      "\tpopq %r14"
+      "\t.cfi_restore 14"
+      "\tpopq %r13"
+      "\t.cfi_restore 13"
+      "\tpopq %r12"
+      "\t.cfi_restore 12"
+      "\tpopq %rbx"
+      "\t.cfi_restore 3"
+      "\tpopq %rbp"
+      "\t.cfi_restore 6"
+      "\t.cfi_def_cfa 7,8"
+      "\tret"
+      "\t.cfi_endproc"
+      ".Lcaller_end:"
+      "\t.size c_caller,.-c_caller"
+      "\t.globl main"
+      "\t.type main,@function"
+      "main:"
+      "\t.cfi_startproc"
+      "\tpushq %rbp"
+      "\t.cfi_def_cfa_offset 16"
+      "\t.cfi_offset 6,-16"
+      "\tmovq %rsp,%rbp"
+      "\t.cfi_def_cfa_register 6"
+      "\tcall alien_lib_init@PLT"
+      "\tmovl $10,%edi"
+      "\tmovl $20,%esi"
+      "\tmovl $1111,%edx"
+      "\tmovl $2222,%ecx"
+      "\tmovl $3333,%r8d"
+      "\tmovl $4444,%r9d"
+      "\tcall c_caller"
+      "\tmovq %rax,%rsi"
+      "\tleaq .Lfmt(%rip),%rdi"
+      "\txorl %eax,%eax"
+      "\tcall printf@PLT"
+      "\txorl %eax,%eax"
+      "\tpopq %rbp"
+      "\t.cfi_restore 6"
+      "\t.cfi_def_cfa 7,8"
+      "\tret"
+      "\t.cfi_endproc"
+      "\t.size main,.-main"
+      "\t.section .rodata"
+      ".Lfmt: .asciz \"res=%lld\\n\""
+      "\t.section .debug_abbrev,\"\",@progbits"
+      ".Labbrev:"
+      "\t.byte 1,0x11,1, 0x03,0x08, 0x11,0x01, 0x12,0x01, 0,0"
+      "\t.byte 2,0x2e,1, 0x03,0x08, 0x11,0x01, 0x12,0x01, 0x40,0x18, 0,0"
+      "\t.byte 3,0x05,0, 0x03,0x08, 0x49,0x13, 0x02,0x18, 0,0"
+      "\t.byte 4,0x24,0, 0x03,0x08, 0x3e,0x0b, 0x0b,0x0b, 0,0"
+      "\t.byte 0"
+      "\t.section .debug_info,\"\",@progbits"
+      ".Lcu:"
+      "\t.long .Lcu_end-.Lcu-4"
+      "\t.word 4"
+      "\t.long .Labbrev"
+      "\t.byte 8"
+      "\t.byte 1"
+      "\t.asciz \"ffi_host.s\""
+      "\t.quad .Lcaller_start"
+      "\t.quad .Lcaller_end"
+      "\t.byte 2"
+      "\t.asciz \"c_caller\""
+      "\t.quad .Lcaller_start"
+      "\t.quad .Lcaller_end"
+      "\t.byte 1,0x9c"
+      "\t.byte 3"
+      "\t.asciz \"c1\""
+      "\t.long .Li64-.Lcu"
+      "\t.byte 1,0x53"
+      "\t.byte 3"
+      "\t.asciz \"c2\""
+      "\t.long .Li64-.Lcu"
+      "\t.byte 1,0x5c"
+      "\t.byte 3"
+      "\t.asciz \"c3\""
+      "\t.long .Li64-.Lcu"
+      "\t.byte 1,0x5d"
+      "\t.byte 3"
+      "\t.asciz \"c4\""
+      "\t.long .Li64-.Lcu"
+      "\t.byte 1,0x5e"
+      "\t.byte 0"
+      ".Li64:"
+      "\t.byte 4"
+      "\t.asciz \"long long\""
+      "\t.byte 5,8"
+      "\t.byte 0"
+      ".Lcu_end:"
+      "\t.section .note.GNU-stack,\"\",@progbits"
+      "")
     "\n"))
 
 ;; Sample Wasm32 program with tail-position AND non-tail sibling shadowed inner let bindings in live Wasm locals.
@@ -295,7 +431,7 @@
 
 ;; Verify that loop-varying `l1` drops entry-value `.debug_loc` ranges before the loop/return tail on `obj`.
 (def- check-l1-no-stale-loc ((dd str) (obj str) (label str)) -> i64 (!io !exec !try)
-  (let* ((di (run-cmd (list dd "--debug-info" "--show-children" "--name" "l1" obj)))
+  (let* ((di (tool-cmd (list dd "--debug-info" "--show-children" "--name" "l1" obj)))
          (s (cdr di))
          (lo (find-hex-after s "DW_AT_low_pc" 0))
          (hi (if (null lo) nil (find-hex-after s "DW_AT_high_pc" (cdr lo))))
@@ -343,11 +479,11 @@
                   ""))
          (f2 (if (null dd)
                (skip-or-fail "multi-block param llvm-dwarfdump --verify: llvm-dwarfdump not found")
-               (let* ((v1 (run-cmd (list dd "--verify" b1)))
-                      (v2 (run-cmd (list dd "--verify" b2)))
-                      (va (run-cmd (list dd "--verify" a64b)))
-                      (vm (run-cmd (list dd "--verify" maco)))
-                      (vw (run-cmd (list dd "--verify" wino))))
+               (let* ((v1 (tool-cmd (list dd "--verify" b1)))
+                      (v2 (tool-cmd (list dd "--verify" b2)))
+                      (va (tool-cmd (list dd "--verify" a64b)))
+                      (vm (tool-cmd (list dd "--verify" maco)))
+                      (vw (tool-cmd (list dd "--verify" wino))))
                  (fx+
                    (chk "llvm-dwarfdump --verify passes on x64 -O1/-O2, AArch64, Mach-O 64, Win64 COFF"
                         (and (fx= (car v1) 0) (fx= (car v2) 0) (fx= (car va) 0) (fx= (car vm) 0) (fx= (car vw) 0))
@@ -358,18 +494,18 @@
                                   (check-l1-no-stale-loc dd a64b "AArch64"))))))))
          (f3 (if (null gdb)
                (skip-or-fail "live gdb multi-block param test: gdb not found")
-               (let* ((g1 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:13" "-ex" "break p1.aln:7" "-ex" "run"
+               (let* ((g1 (run-bin (list gdb "-batch" "-ex" "break p1.aln:13" "-ex" "break p1.aln:7" "-ex" "run"
                                          "-ex" "p *p" "-ex" "p scale" "-ex" "p flag"
                                          "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc"
                                          "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc" b1)))
-                      (g2 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:7" "-ex" "run"
+                      (g2 (run-bin (list gdb "-batch" "-ex" "break p1.aln:7" "-ex" "run"
                                          "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc"
                                          "-ex" "continue" "-ex" "p *p" "-ex" "p scale" "-ex" "p i" "-ex" "p acc" b2)))
-                      (g3 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
+                      (g3 (run-bin (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
                                          "-ex" "p a" "-ex" "p n"
                                          "-ex" "continue" "-ex" "p a" "-ex" "p n"
                                          "-ex" "continue" "-ex" "p a" "-ex" "p n" b1)))
-                      (g4 (run-cmd (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
+                      (g4 (run-bin (list gdb "-batch" "-ex" "break p1.aln:18" "-ex" "run"
                                          "-ex" "p a" "-ex" "p n"
                                          "-ex" "continue" "-ex" "p a" "-ex" "p n" b2))))
                  (fx+
@@ -610,9 +746,9 @@
 ;; The two sections get separate llvm-dwarfdump invocations and separate slicing,
 ;; while llvm-readobj supplies the symbol PC ranges that key each record to its wrapper.
 (def- object-frames-ok ((dd str) (ro str) (obj str) (specs (list any)) (offsets (list str)) (restores (list str)) (off-n i64) (a64 bool)) -> bool (!io !exec !try)
-  (let* ((df (run-cmd (list dd "--debug-frame" obj)))
-         (eh (run-cmd (list dd "--eh-frame" obj)))
-         (sy (run-cmd (list ro "--symbols" obj)))
+  (let* ((df (tool-cmd (list dd "--debug-frame" obj)))
+         (eh (tool-cmd (list dd "--eh-frame" obj)))
+         (sy (tool-cmd (list ro "--symbols" obj)))
          (df-sec (frame-section (cdr df) ".debug_frame"))
          (eh-sec (frame-section (cdr eh) ".eh_frame")))
     (and (fx= (car df) 0) (fx= (car eh) 0) (fx= (car sy) 0)
@@ -708,7 +844,7 @@
         "DW_CFA_restore: R12\n" "DW_CFA_restore: R13\n"
         "DW_CFA_restore: R14\n" "DW_CFA_restore: R15\n"))
 
-;; Verify Features 2 & 4: C callee-saved CFI in export-c wrappers + Android .eh_frame parity + live gdb C->Alien unwind.
+;; Verify Features 2 & 4: callee-saved CFI in export-c wrappers + Android .eh_frame parity + live gdb assembly->Alien unwind.
 (def- test-ffi-cfi-and-android-eh ((alien str) (tmp str) (dd any) (ro any) (gdb any) (cc any)) -> i64 (!io !fs !exec !try)
   (let* ((src (cat tmp "/ffi_mod.aln"))
          (_ (write-file src (ffi-program)))
@@ -748,8 +884,8 @@
                   ""))
          (f2 (if (null ro)
                (skip-or-fail "Android .eh_frame section check: llvm-readobj not found")
-               (let* ((sa (run-cmd (list ro "--sections" aa64)))
-                      (sx (run-cmd (list ro "--sections" ax64))))
+               (let* ((sa (tool-cmd (list ro "--sections" aa64)))
+                      (sx (tool-cmd (list ro "--sections" ax64))))
                  (chk "Android aarch64 & x86-64 emit .eh_frame (SHF_ALLOC) and .rela.eh_frame"
                       (and (fx= (car sa) 0) (has-str (cdr sa) "Name: .eh_frame") (has-str (cdr sa) "Name: .rela.eh_frame")
                            (fx= (car sx) 0) (has-str (cdr sx) "Name: .eh_frame") (has-str (cdr sx) "Name: .rela.eh_frame")
@@ -760,8 +896,8 @@
          ;; .eh_frame stripped or one wrapper's frame size wrong.
          (f3 (if (or (null dd) (null ro))
                (skip-or-fail "FFI CFI & Android frame check: llvm-dwarfdump or llvm-readobj not found")
-               (let* ((vaa (run-cmd (list dd "--verify" aa64)))
-                      (vax (run-cmd (list dd "--verify" ax64))))
+               (let* ((vaa (tool-cmd (list dd "--verify" aa64)))
+                      (vax (tool-cmd (list dd "--verify" ax64))))
                  (fx+
                    (chk "x86-64 each wrapper's own FDE in .debug_frame AND .eh_frame: CFA+216, RBX/RBP/R12..R15 exact offsets+restores, dispatch+fast frameless"
                         (object-frames-ok dd ro x64o (x64-wrapper-specs) (x64-cfa-offsets) (x64-cfa-restores) 2 nil)
@@ -776,17 +912,17 @@
                                (object-frames-ok dd ro ax64 (x64-android-wrapper-specs) (x64-cfa-offsets) (x64-cfa-restores) 2 nil))
                           (cat "per-wrapper FDE mismatch or --verify failure: " (cdr vaa) "\n" (cdr vax))))))))
          (f4 (if (or (null gdb) (null cc))
-               (skip-or-fail "live gdb C->Alien FFI callee-saved unwind: gdb or cc not found")
-               (let* ((csrc (cat tmp "/c_host.c"))
-                      (_ (write-file csrc (c-host-source)))
+               (skip-or-fail "live gdb assembly->Alien FFI callee-saved unwind: gdb or cc not found")
+               (let* ((csrc (cat tmp "/ffi_host.s"))
+                      (_ (write-file csrc (asm-host-source)))
                       (cexe (cat tmp "/c_host"))
-                      (rc (run-cmd (append cc (list "-O2" "-g" csrc x64o "-o" cexe "-lpthread" "-lm"))))
-                      (rr (if (fx= (car rc) 0) (run-cmd (list cexe)) (cons 1 "cc failed")))
+                      (rc (run-cmd (append cc (list "-O2" "-g" csrc x64o "-o" cexe "-pthread" "-lm"))))
+                      (rr (if (fx= (car rc) 0) (run-bin (list cexe)) (cons 1 "cc failed")))
                       (rg (if (fx= (car rc) 0)
-                            (run-cmd (list gdb "-batch" "-nx" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
+                            (run-bin (list gdb "-batch" "-nx" "-ex" "break inner-work" "-ex" "run" "-ex" "bt 5"
                                            "-ex" "frame 3" "-ex" "p c1" "-ex" "p c2" "-ex" "p c3" "-ex" "p c4" cexe))
                             (cons 1 "cc failed"))))
-                 (chk "Live gdb C->Alien export-c unwind restores exact C callee-saved c1=1111..c4=4444 in frame 3"
+                 (chk "Live gdb assembly->Alien export-c unwind restores exact callee-saved c1=1111..c4=4444 in frame 3"
                       (and (fx= (car rc) 0) (fx= (car rr) 0) (has-str (cdr rr) "res=11180")
                            (fx= (car rg) 0) (has-str (cdr rg) "alien_exported_entry")
                            (has-str (cdr rg) "= 1111") (has-str (cdr rg) "= 2222")
@@ -814,10 +950,10 @@
                   ""))
          (f2 (if (null dd)
                (skip-or-fail "Wasm32 shadowed locals llvm-dwarfdump check: llvm-dwarfdump not found")
-               (let* ((vd (run-cmd (list dd "--verify" wd)))
-                      (vw (run-cmd (list dd "--verify" ww)))
-                      (di (run-cmd (list dd "--debug-info" wd)))
-                      (dn (run-cmd (list dd "--debug-info" "--show-children" "--name" "shadow-nontail" wd)))
+               (let* ((vd (tool-cmd (list dd "--verify" wd)))
+                      (vw (tool-cmd (list dd "--verify" ww)))
+                      (di (tool-cmd (list dd "--debug-info" wd)))
+                      (dn (tool-cmd (list dd "--debug-info" "--show-children" "--name" "shadow-nontail" wd)))
                       (sub-lo (find-hex-after (cdr dn) "DW_AT_low_pc" 0))
                       (sub-hi (if (null sub-lo) nil (find-hex-after (cdr dn) "DW_AT_high_pc" (cdr sub-lo))))
                       (blks (collect-lex-blocks (cdr dn) 0 nil))
@@ -873,7 +1009,7 @@
          (ro (find-readobj))
          (gdb (find-gdb))
          ;; Resolving CC first means an invalid explicit CC fails before any temp dir exists.
-         (cc (ch/cc-command))
+         (cc (host-cc))
          (fails (sh/with-temp-dir "p6-dwarf-param-cfi"
                   (lambda ((tmp str)) -> i64
                     (fx+ (test-multiblock-params alien tmp dd gdb)
