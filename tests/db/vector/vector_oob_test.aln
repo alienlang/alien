@@ -3,6 +3,9 @@
 ;;; Every malformed call (bad id, range, stride, type or beam header) must trap; well-formed calls must not.
 ;;; main returns 0 when every case behaves, else the 1-based index of the first misbehaving case.
 
+(import db.vector :as vec)
+(import result :as res)
+
 ;; Zeroed unique f64-vec of n lanes.
 (def- zeros ((n i64)) -> !f64-vec
   (f64-vec-scale (bytes-to-f64-vec (bytes-from-tvec (i64-vec-make n 0) 0 n) 0 n) 1.0))
@@ -146,6 +149,173 @@
         ((not (eq (traps (cdr (car cs))) (car (car cs)))) i)
         (t (run-cases (cdr cs) (+ i 1)))))
 
+;; ---------------------------------------------------------------------------
+;; AVEC id-range checks: out-of-i61 ids fail at encoding, in-range ends pass.
+;; ---------------------------------------------------------------------------
+
+;; Signed 61-bit id domain bounds (the AVEC reader accepts exactly this range).
+(def- i61-min () -> i64 -1152921504606846976)
+(def- i61-max () -> i64 1152921504606846975)
+
+;; One past each end of the i61 range (int, since i64 would reject them at the call).
+(def- i61-max-1+ () -> int 1152921504606846976)
+(def- i61-min-1- () -> int -1152921504606846977)
+
+;; The i64 annotation's range error, pinned verbatim.
+(def- i61-range-msg () -> str
+  "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+
+;; Five 2-dim data rows shared by the id-range cases.
+(def- idr-data () -> (vec f32-vec)
+  (vec (f32-vec-from-list (list 1.0 0.0)) (f32-vec-from-list (list 0.0 1.0))
+       (f32-vec-from-list (list 1.0 1.0)) (f32-vec-from-list (list 2.0 0.0))
+       (f32-vec-from-list (list 0.0 2.0))))
+
+;; First three rows of idr-data.
+(def- idr-data3 () -> (vec f32-vec)
+  (vec (f32-vec-from-list (list 1.0 0.0)) (f32-vec-from-list (list 0.0 1.0))
+       (f32-vec-from-list (list 1.0 1.0))))
+
+;; "E" when the flat L2 index over idr-data with ids encodes and a decode round trip re-encodes
+;; byte-identically (which pins the stored ids), else "N". Traps on out-of-range ids.
+(def- idr-roundtrip ((ids i64-vec)) -> str
+  (let* ((idx (vec/flat-vec-build (vec/VecDistL2) 2 ids (idr-data)))
+         (e (vec/vec-index-encode idx)))
+    (match (vec/vec-index-decode e)
+      ((res/Ok d) (if (and (equal (vec/vec-index-encode d) e) (fx= (vec/flat-vec-count d) 5)) "E" "N"))
+      ((res/Err _) "N"))))
+
+;; Ids 1..4 with a 64-bit hash id assembled from words (lo=5, hi=305419896) last, via bytes-to-i64-vec.
+(def- idr-hash-last () -> i64-vec
+  (bytes-to-i64-vec
+    (bytes-concat (list (bytes-u32 1) (bytes-u32 0) (bytes-u32 2) (bytes-u32 0)
+                        (bytes-u32 3) (bytes-u32 0) (bytes-u32 4) (bytes-u32 0)
+                        (bytes-u32 5) (bytes-u32 305419896)))
+    0 5))
+
+;; "E:<count>" when ids past slot n are ignored (encoding equals the truncated-ids build), else "N:<count>".
+(def- idr-beyond-n () -> str
+  (let* ((idx (vec/flat-vec-build (vec/VecDistL2) 2
+                (i64-vec-from-list (list 10 20 30 (i61-max-1+) (i61-min-1-))) (idr-data3)))
+         (e (vec/vec-index-encode idx))
+         (exp (vec/vec-index-encode
+                (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 10 20 30)) (idr-data3)))))
+    (cat (if (equal e exp) "E" "N") ":" (str (vec/flat-vec-count idx)))))
+
+;; Four 2-dim IVF rows.
+(def- idr-ivf-data () -> (vec f32-vec)
+  (vec (f32-vec-from-list (list 1.0 0.0)) (f32-vec-from-list (list 0.0 1.0))
+       (f32-vec-from-list (list 1.0 1.0)) (f32-vec-from-list (list 2.0 2.0))))
+
+;; IVF build with an out-of-range id (traps while grouping the ids).
+(def- idr-ivf-bad () -> str
+  (format-sexp (vec/ivfsq8-search
+    (vec/ivfsq8-build (vec/VecDistL2) 2 2 (i64-vec-from-list (list (i61-max-1+) 2 3 4)) (idr-ivf-data) 2)
+    (f32-vec-from-list (list 1.0 0.0)) 4 2)))
+
+;; "E" when IVF search over in-range boundary ids returns every id, else "N".
+(def- idr-ivf-good () -> str
+  (let* ((ids (list (i61-min) (i61-max) 0 7))
+         (idx (vec/ivfsq8-build (vec/VecDistL2) 2 2 (i64-vec-from-list ids) (idr-ivf-data) 2))
+         (hits (vec/ivfsq8-search idx (f32-vec-from-list (list 1.0 0.0)) 4 2)))
+    (idr-hits-ok hits ids)))
+
+;; First elements of hits, in order.
+(def- idr-cars ((hits (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+  (if (null hits) (reverse acc) (idr-cars (cdr hits) (cons (car (car hits)) acc))))
+
+;; "E" when hits carry exactly the wanted ids, else "N".
+(def- idr-hits-ok ((hits (list (pair i64 f64))) (want (list i64))) -> str
+  (if (and (fx= (length hits) (length want)) (idr-all-member (idr-cars hits nil) want)) "E" "N"))
+
+;; True when every id of want is a member of got.
+(def- idr-all-member ((got (list i64)) (want (list i64))) -> bool
+  (if (null want) t (and (not (null (member (car want) got))) (idr-all-member got (cdr want)))))
+
+;; Flat insert of an out-of-range id (ferried via i64-vec-ref so the call itself checks it).
+(def- idr-insert-bad () -> str
+  (str (vec/flat-vec-count (vec/flat-vec-insert
+    (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 1 2 3)) (idr-data3))
+    (i64-vec-ref (i64-vec-from-list (list (i61-max-1+))) 0)
+    (f32-vec-from-list (list 7.0 8.0))))))
+
+;; Count after inserting an in-range boundary id.
+(def- idr-insert-good () -> str
+  (str (vec/flat-vec-count (vec/flat-vec-insert
+    (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 1 2 3)) (idr-data3))
+    (i61-min) (f32-vec-from-list (list 7.0 8.0))))))
+
+;; Flat search over an index holding an out-of-range id (result construction rejects it).
+(def- idr-search-bad () -> str
+  (format-sexp (vec/flat-vec-search
+    (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list (list 1 (i61-max-1+) 3)) (idr-data3))
+    (f32-vec-from-list (list 1.0 0.0)) 3)))
+
+;; "E" when flat search over in-range boundary ids returns every id, else "N".
+(def- idr-search-good () -> str
+  (let* ((ids (list (i61-min) (i61-max) 0 -1 5))
+         (hits (vec/flat-vec-search
+           (vec/flat-vec-build (vec/VecDistL2) 2 (i64-vec-from-list ids) (idr-data))
+           (f32-vec-from-list (list 1.0 0.0)) 5)))
+    (idr-hits-ok hits ids)))
+
+;; Overlay insert id i of 33 (extreme in-range ids at both ends of the flushed chunk).
+(def- idr-ovl-id ((i i64)) -> i64
+  (cond ((fx= i 0) (i61-min)) ((fx= i 32) (i61-max)) (t i)))
+
+;; Index of 33 inserted rows (flushes one 32-row chunk, stages one tail row).
+(def- idr-inserts ((idx vec/FlatVecIndex) (i i64)) -> vec/FlatVecIndex
+  (if (fx>= i 33) idx
+    (idr-inserts
+      (vec/flat-vec-insert idx (idr-ovl-id i) (f32-vec-from-list (list (f64 i) (f64 (fx* i 2)))))
+      (fx+ i 1))))
+
+;; "E:33" when the overlaid index encodes and round-trips exactly, else "N:<count>".
+(def- idr-overlay-good () -> str
+  (let* ((idx (idr-inserts (vec/flat-vec-new (vec/VecDistL2) 2) 0))
+         (e (vec/vec-index-encode idx)))
+    (match (vec/vec-index-decode e)
+      ((res/Ok d) (cat (if (and (equal (vec/vec-index-encode d) e) (fx= (vec/flat-vec-count d) 33)) "E" "N")
+                       ":" (str (vec/flat-vec-count d))))
+      ((res/Err _) "N:0"))))
+
+;; Id-range cases: (must-trap, expected error text or return value, thunk).
+(def- id-range-cases () -> (list (tuple bool str (fn () str)))
+  (list
+    (vec t "Expected integer"
+      (lambda () -> str (idr-roundtrip (i64-vec-from-list (list (i61-max-1+) 1 2 3 4)))))
+    (vec t "Expected integer"
+      (lambda () -> str (idr-roundtrip (i64-vec-from-list (list 1 2 (i61-min-1-) 3 4)))))
+    (vec t "Expected integer" (lambda () -> str (idr-roundtrip (idr-hash-last))))
+    (vec t "Expected integer"
+      (lambda () -> str (idr-roundtrip (i64-vec-from-list (list (i61-min-1-) 1 2 3 (i61-max-1+))))))
+    (vec t "Expected integer"
+      (lambda () -> str (idr-roundtrip (i64-vec-from-list (list 1 (i61-max-1+) 2 3 4)))))
+    (vec nil "E"
+      (lambda () -> str (idr-roundtrip (i64-vec-from-list (list (i61-min) (i61-max) 0 -1 5)))))
+    (vec nil "E:3" (lambda () -> str (idr-beyond-n)))
+    (vec t (i61-range-msg) (lambda () -> str (idr-ivf-bad)))
+    (vec nil "E" (lambda () -> str (idr-ivf-good)))
+    (vec t (i61-range-msg) (lambda () -> str (idr-insert-bad)))
+    (vec nil "4" (lambda () -> str (idr-insert-good)))
+    (vec t (i61-range-msg) (lambda () -> str (idr-search-bad)))
+    (vec nil "E" (lambda () -> str (idr-search-good)))
+    (vec nil "E:33" (lambda () -> str (idr-overlay-good)))))
+
+;; Strip one trailing newline from an xa-try message (the runtime terminates error texts).
+(def- idr-untrail ((msg str)) -> str
+  (if (and (fx> (len msg) 0) (equal (sub msg (fx- (len msg) 1) (len msg)) "\n"))
+    (sub msg 0 (fx- (len msg) 1)) msg))
+
+;; Index (1-based from i) of the first id-range case whose trap or value differs from expectation, else 0.
+(def- run-id-cases ((cs (list (tuple bool str (fn () str)))) (i i64)) -> i64 !try
+  (cond ((null cs) 0)
+        ((let* ((c (car cs)) (r (xa-try (at c 2))))
+           (not (if (at c 0)
+                  (and (eq (at r 0) 'err) (equal (idr-untrail (at r 1)) (at c 1)))
+                  (and (eq (at r 0) 'ok) (equal (at r 1) (at c 1)))))) i)
+        (t (run-id-cases (cdr cs) (+ i 1)))))
+
 ;; run-cases for i32-vec thunks.
 (def- run-cases-i ((cs (list (pair bool (fn () i32-vec)))) (i i64)) -> i64 !try
   (cond ((null cs) 0)
@@ -159,6 +329,7 @@
          (c (run-cases-i (select-cases) 201))
          (d (run-cases (walk-cases) 301))
          (e (run-cases (code-cases) 401))
-         (r (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) (t e))))
+         (f (run-id-cases (id-range-cases) 501))
+         (r (cond ((> a 0) a) ((> b 0) b) ((> c 0) c) ((> d 0) d) ((> e 0) e) (t f))))
     (print (if (= r 0) "All vector builtin OOB checks PASSED\n" (cat "OOB check failed at case " (str r) "\n")))
     r))
