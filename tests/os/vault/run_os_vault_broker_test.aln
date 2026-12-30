@@ -397,16 +397,33 @@
          (bctx-otp (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-OTP)
                      "https://github.com" "github.com" "https://github.com" "/session"
                      t t t t nil 0 "" "" nil nil 0))
+         ;; Single-field live swaps on rp-challenge, client-data-chrome-built, uv-required, and max-redirects.
+         (bctx-chal (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
+                      "https://github.com" "github.com" "https://github.com" "/session"
+                      t t t t nil 0 "" "x" nil nil 0))
+         (bctx-cd (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
+                    "https://github.com" "github.com" "https://github.com" "/session"
+                    t t t t nil 0 "" "" t nil 0))
+         (bctx-uv (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
+                    "https://github.com" "github.com" "https://github.com" "/session"
+                    t t t t nil 0 "" "" nil t 0))
+         (bctx-rd (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
+                    "https://github.com" "github.com" "https://github.com" "/session"
+                    t t t t nil 0 "" "" nil nil 1))
          (t2 (chk t1 (and (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-if bctx-if 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-ctl bctx-ctl 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-act bctx-act 12500 12500 12500 id-b rng))
                           ;; RT-10: mutating action_path in live-ctx while preserving sink_ep/nav/doc_gen MUST fail Phase 3!
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-act 12500 12500 12500 id-b rng))
+                          (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-chal 12500 12500 12500 id-b rng))
+                          (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-cd 12500 12500 12500 id-b rng))
+                          (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-uv 12500 12500 12500 id-b rng))
+                          (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-rd 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth (car gl-totp0)
                                        (vl/vaultauthlease-lease-id (cdr gl-totp0))
                                        13 bctx-otp bctx-otp 13500 13500 13500 id-b rng))
                           (res/err-p (vbr/vlt-browser-live-v17-auth lid-pw)))
-                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path, live-target swap, totp-period=0) + live-v17 ERR_NOSYS blocked"))
+                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path, live swaps, totp-period=0) + live-v17 ERR_NOSYS blocked"))
          ;; Paused Phase-2 cancellations: policy_ep++, respawn, SAME-TAG staged-payload substitution (RT-08)!
          (br-mid-pol (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx 13000 13000 13000
                        (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker

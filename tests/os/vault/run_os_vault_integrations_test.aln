@@ -224,11 +224,46 @@
                          "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 1))
          (pk-ctx-swap (vbr/make-vaultbrowserctx 20 2 1 1 0 0 0 "https://evil.example" "evil.example"
                         "https://evil.example" "/evil" nil t t nil nil 99 "evil.example" chal t t 9))
+         ;; Single-field live snapshot swaps pin each field individually.
+         (pk-sw-tab (vbr/make-vaultbrowserctx 20 2 1 1 0 0 0 "https://bank.example" "bank.example"
+                      "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
+         (pk-sw-org (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://evil.example" "bank.example"
+                      "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
+         (pk-sw-ts (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "evil.example"
+                     "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
+         (pk-sw-ch (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                     "https://bank.example" "" nil t t t nil 77 "bank.example" "fedcba9876543210fedcba9876543210" t nil 0))
+         (pk-sw-uv (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                     "https://bank.example" "" nil t t t nil 77 "bank.example" chal t t 0))
+         (pk-sw-cd (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                     "https://bank.example" "" nil t t t nil 77 "bank.example" chal nil nil 0))
+         (pk-sw-rd (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                     "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 1))
          (pk-uv-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-uv pk-ctx-uv 21000 id-b rng))
          (pk-hid-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-hid pk-ctx-hid 21000 id-b rng))
          (pk-xsite-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-xsite pk-ctx-xsite 21000 id-b rng))
          (pk-redir-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-redir pk-ctx-redir 21000 id-b rng))
          (pk-swap-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx-swap 21000 id-b rng))
+         (pk-sw1-err (and (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-tab 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-org 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-ts 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-ch 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-uv 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-cd 21000 id-b rng))
+                          (res/err-p (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-sw-rd 21000 id-b rng))))
+         ;; Autofill must reject a Passkey lease even with a valid UTF-8 ASCII 32-byte seed.
+         (e-pk-asc (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY) 3 1 0 0 1005
+                     0 0 0 (abi/VLT-PK-ED25519) 0 0 0 0 0 "AsciiPK" "alice"
+                     "https://bank.example" "" "bank.example" "cred-ascii-123456" "uid-a"
+                     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+         (c-asc (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b4) (req-sess b4) e-pk-asc rng)))
+         (b-asc (vb/make-vaultbroker (vb/vaultbroker-kernel b4) (cdr (car c-asc)) (cdr c-asc) nil t))
+         (gl-asc (res/ok-val (grant-lease b-asc 13 103 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY)
+                                          (ui/VLT-AUTH-PASSKEY) (car (car c-asc)) 1 td-pk 20 0 78 (cr/sha256 chal)
+                                          "cred-ascii-123456" 1 120000 (ui/VLT-SCOPE-ONCE) 20200)))
+         (af-pk-err (bv17/vlt-v17-blind-form-autofill (car gl-asc) pst1
+                      (vl/vaultauthlease-lease-id (cdr gl-asc)) 13 pk-ctx pk-ctx vreq vreq
+                      21000 21000 21000 id-b rng))
          (pk-ok (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000 id-b rng))
          ;; Store turning STORE-UNCERTAIN between Phase 2 and Phase 3 blocks delivery of the signed assertion.
          (pk-unc (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000
@@ -236,11 +271,47 @@
                      (vb/make-vaultbroker (vb/vaultbroker-kernel bb) (vs/vlt-backend-mark-uncertain (vb/vaultbroker-backend bb))
                                           (vb/vaultbroker-session bb) nil t)) rng))
          (pk-out (if (res/ok-p pk-ok) (cdr (res/ok-val pk-ok)) nil))
+         ;; Dev-loopback Passkey: allowed when AOSVP1-FLAG-DEV-LOOPBACK is set, denied when cleared.
+         (b-lb0 (car (res/ok-val pk-ok)))
+         (c-lb (res/ok-val (vs/vlt-passkey-create-ed25519 (vb/vaultbroker-backend b-lb0) (req-sess b-lb0)
+                             "Local" "alice" "https://127.0.0.1:8443" "127.0.0.1" "uid-lb" t 1006 rng)))
+         (b-lb1 (vb/make-vaultbroker (vb/vaultbroker-kernel b-lb0) (cdr (car c-lb)) (cdr c-lb) nil t))
+         (lb-eid (vs/vaultwebauthncreateresult-entry-id (car (car c-lb))))
+         (lb-cid (vs/vaultwebauthncreateresult-cred-id (car (car c-lb))))
+         (td-lb (abi/vlt-target-digest 1 "https://127.0.0.1:8443" ""))
+         (gl-lb (res/ok-val (grant-lease b-lb1 13 104 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY)
+                                         (ui/VLT-AUTH-PASSKEY) lb-eid 1 td-lb 22 0 79 (cr/sha256 chal) lb-cid
+                                         1 120000 (ui/VLT-SCOPE-ONCE) 20400)))
+         (lb-ctx (vbr/make-vaultbrowserctx 21 1 1 1 0 0 0 "https://127.0.0.1:8443" "127.0.0.1"
+                   "https://127.0.0.1:8443" "" nil t t t nil 79 "127.0.0.1" chal t nil 0))
+         (lb-ok (bv17/vlt-v17-passkey-get (car gl-lb) (vl/vaultauthlease-lease-id (cdr gl-lb))
+                  13 lb-ctx lb-ctx 21200 id-b rng))
+         (pol-nolb (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13)
+                     (list (abi/make-vaultcertapprow 6 0 1 (cr/sha256 "alien-pic-cid-v1") "alien-pic")) 0))
+         (k-nolb (res/ok-val (vl/vlt-k-new 1 1 pol-nolb (mk-gens))))
+         (b-nolb0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k-nolb (vs/vlt-backend-empty))
+                                                 "V17NoLb#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (c-nolb (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b-nolb0) (req-sess b-nolb0) e-pk-asc rng)))
+         (e-nolb (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY) 3 1 0 0 1007
+                   0 0 0 (abi/VLT-PK-ED25519) 0 0 0 0 0 "LocalNoLb" "alice"
+                   "https://127.0.0.1:8443" "" "127.0.0.1" "cred-nolb-123456" "uid-n"
+                   (cr/sha256 "nolb-seed")))
+         (c-nolb2 (res/ok-val (vs/vlt-store-create-entry (cdr (car c-nolb)) (cdr c-nolb) e-nolb rng)))
+         (b-nolb1 (vb/make-vaultbroker (vb/vaultbroker-kernel b-nolb0) (cdr (car c-nolb2)) (cdr c-nolb2) nil t))
+         (gl-nolb (res/ok-val (grant-lease b-nolb1 13 105 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY)
+                                           (ui/VLT-AUTH-PASSKEY) (car (car c-nolb2)) 1 td-lb 22 0 79 (cr/sha256 chal)
+                                           "cred-nolb-123456" 1 120000 (ui/VLT-SCOPE-ONCE) 20500)))
+         (lb-nolb-err (bv17/vlt-v17-passkey-get (car gl-nolb) (vl/vaultauthlease-lease-id (cdr gl-nolb))
+                        13 lb-ctx lb-ctx 21200 id-b rng))
          (t3 (chk t2 (and (res/err-p pk-uv-err)
                           (res/err-p pk-hid-err)
                           (res/err-p pk-xsite-err)
                           (res/err-p pk-redir-err)
                           (res/err-p pk-swap-err)
+                          pk-sw1-err
+                          (res/err-p af-pk-err)
+                          (res/ok-p lb-ok)
+                          (res/err-p lb-nolb-err)
                           (res/ok-p pk-ok)
                           (res/err-p pk-unc)
                           (not (null pk-out))
@@ -248,7 +319,7 @@
                           (fx= (len (bv17/vaultv17passkeygetout-signature pk-out)) 64)
                           ;; Replay on spent SCOPE-ONCE Passkey lease fails closed!
                           (res/err-p (bv17/vlt-v17-passkey-get (car (res/ok-val pk-ok)) lid-pk 13 pk-ctx pk-ctx 21500 id-b rng)))
-                  "PREREQ-BROWSER-V17: opt-in Passkey get emits sign_count=1 Ed25519 sig, blocks UV=req, hidden/xsite/redir/swap & replay")))
+                  "PREREQ-BROWSER-V17: opt-in Passkey get emits sign_count=1 Ed25519 sig, honors DEV-LOOPBACK, blocks UV=req/hidden/xsite/redir/swaps/autofill-pk/replay")))
     t3))
 
 ;; 3. PREREQ-KS (Hardware TPM 2.0 KeystoreCap + Monotonic Anti-Rollback Anchor) tests!

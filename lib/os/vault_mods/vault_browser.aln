@@ -69,6 +69,14 @@
          (equal (vaultbrowserctx-tab-drained a) (vaultbrowserctx-tab-drained b))
          (fx= (vaultbrowserctx-ceremony-id a) (vaultbrowserctx-ceremony-id b))
          (equal (vaultbrowserctx-rp-id a) (vaultbrowserctx-rp-id b))
+         (cr/ct-eq (vaultbrowserctx-rp-challenge a) (vaultbrowserctx-rp-challenge b))
+         (if (vaultbrowserctx-client-data-chrome-built a)
+           (vaultbrowserctx-client-data-chrome-built b)
+           (not (vaultbrowserctx-client-data-chrome-built b)))
+         (if (vaultbrowserctx-uv-required a)
+           (vaultbrowserctx-uv-required b)
+           (not (vaultbrowserctx-uv-required b)))
+         (fx= (vaultbrowserctx-max-redirects a) 0)
          (fx= (vaultbrowserctx-max-redirects b) 0)))
 
   ;; Derive canonical sink_epoch hash-id for live browser state comparison.

@@ -116,6 +116,9 @@
       (cond
         ((or (null sess) (null l))
          (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "vault locked or unknown lease" nil))))
+        ((not (or (fx= (vl/vaultauthlease-auth-mode l) (ui/VLT-AUTH-BROWSER-FORM))
+                  (fx= (vl/vaultauthlease-auth-mode l) (ui/VLT-AUTH-TOTP))))
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "autofill requires browser form or TOTP lease" nil))))
         ((not v17-pre-ok)
          (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "blocked by AlienBrowser V17 Contract #78" nil))))
         (t
@@ -133,9 +136,13 @@
                   ((res/Err e) (res/Err (cons b-after (abi/make-vaultcommittederr "ERR_STATE" e nil))))
                   ((res/Ok re)
                    (let* ((ent (cdr re))
-                          (val-r (if (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-SITE-TOTP))
-                                   (vs/vlt-compute-totp-code s-after (vl/vaultauthlease-entry-id l) t-lo-ms t-hi-ms)
-                                   (res/Ok (abi/vaultplainentry-secret ent)))))
+                          (ek (abi/vaultplainentry-cred-kind ent))
+                          (val-r (cond
+                                   ((fx= ek (ui/VLT-KIND-SITE-TOTP))
+                                    (vs/vlt-compute-totp-code s-after (vl/vaultauthlease-entry-id l) t-lo-ms t-hi-ms))
+                                   ((fx= ek (ui/VLT-KIND-SITE-PASSWORD))
+                                    (res/Ok (abi/vaultplainentry-secret ent)))
+                                   (t (res/Err "ERR_PERM: entry kind ineligible for form autofill")))))
                      (match val-r
                        ((res/Err e) (res/Err (cons b-after (abi/make-vaultcommittederr "ERR_STATE" e nil))))
                        ((res/Ok val)
@@ -212,10 +219,10 @@
          (fx= (vbr/vaultbrowserctx-max-redirects a) 0)
          (fx= (vbr/vaultbrowserctx-max-redirects b) 0)))
 
-  ;; Validate strict HTTPS origin and top-site binding of Passkey context against the enrolled entry.
-  (def- pk-ctx-origin-ok-p ((ctx vbr/VaultBrowserCtx) (ent abi/VaultPlainEntry)) -> bool
-    (let ((po (abi/vlt-origin-parse (vbr/vaultbrowserctx-origin-str ctx) nil))
-          (pe (abi/vlt-origin-parse (abi/vaultplainentry-target ent) nil)))
+  ;; Validate HTTPS origin (honoring policy dev-loopback) and top-site binding against enrolled entry.
+  (def- pk-ctx-origin-ok-p ((ctx vbr/VaultBrowserCtx) (ent abi/VaultPlainEntry) (dev-lb bool)) -> bool
+    (let ((po (abi/vlt-origin-parse (vbr/vaultbrowserctx-origin-str ctx) dev-lb))
+          (pe (abi/vlt-origin-parse (abi/vaultplainentry-target ent) dev-lb)))
       (and (res/ok-p po) (res/ok-p pe)
            (abi/vlt-origin-equal-p (res/ok-val po) (res/ok-val pe))
            (cr/ct-eq (vbr/vaultbrowserctx-top-site ctx) (abi/vaultorigin-host (res/ok-val pe))))))
@@ -273,7 +280,9 @@
            ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
            ((res/Ok re)
             (let* ((rec (car re)) (ent (cdr re))
-                   (orig-ok (if (pk-ctx-origin-ok-p ctx ent) 1 0))
+                   (dev-lb (not (fx= (fxand (abi/vaultpolicy-flags (vl/vaultkernel-policy k0))
+                                            (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
+                   (orig-ok (if (pk-ctx-origin-ok-p ctx ent dev-lb) 1 0))
                    (rp-ok (if (cr/ct-eq (vbr/vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent)) 1 0))
                    (ch-ok (if (and (fx= (vbr/vaultbrowserctx-ceremony-id ctx) (vl/vaultauthlease-ceremony-id l))
                                    (cr/ct-eq (cr/sha256 (vbr/vaultbrowserctx-rp-challenge ctx))
@@ -319,8 +328,7 @@
                                                                (vb/vaultbroker-store-busy b2)
                                                                (vb/vaultbroker-last-wipe-acked b2)) (cdr ke))))
                           ((res/Ok kb)
-                           (let ((k3 (car kb))
-                                 (b3 (vb/make-vaultbroker (car kb) (vb/vaultbroker-backend b2)
+                           (let ((b3 (vb/make-vaultbroker (car kb) (vb/vaultbroker-backend b2)
                                                           (vb/vaultbroker-session b2)
                                                           (vb/vaultbroker-store-busy b2)
                                                           (vb/vaultbroker-last-wipe-acked b2))))
