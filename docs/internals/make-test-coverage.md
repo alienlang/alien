@@ -5,7 +5,7 @@ target, that runs `build/alien-run` with safe flags and the test file as its las
 adds where it finds qemu-aarch64). It follows no runner, script or compiled program, and reads no CI workflow.
 
 This page names each test file, fixture folder and library section that `tools/ci/make_test_allowlist.sexp` lists as
-`optional`: 2947 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
+`optional`: 2956 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
 listing only says that the gate cannot prove it, so it is no evidence that they run or pass. The usage line of a
 file, or the runner in its folder, says how to run it.
 
@@ -470,9 +470,14 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/db_mobile/live_test.aln`
 - `tests/db_mobile/log_test.aln`
 - `tests/db_mobile/native_aux/core_adapter_leaf_test.aln`
+- `tests/db_mobile/native_aux/core_api_leaf_test.aln`
+- `tests/db_mobile/native_aux/core_bridge_leaf_test.aln`
 - `tests/db_mobile/native_aux/core_host_leaf_test.aln`
 - `tests/db_mobile/native_aux/native_aux_effect_test.aln`
 - `tests/db_mobile/native_aux/native_aux_parity_test.aln`
+- `tests/db_mobile/native_aux/open_vec_leaf_test.aln`
+- `tests/db_mobile/native_aux/posix_abi_table_test.aln`
+- `tests/db_mobile/native_aux/posix_leaf_guard_test.aln`
 - `tests/db_mobile/native_aux/storage_audit_test.aln`
 - `tests/db_mobile/native_core_kit/native_core_kit_test.aln`
 - `tests/db_mobile/platform_qual_test.aln`
@@ -1537,12 +1542,14 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_conv.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_diffusion.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_fp8_w8a8.aln`
+- `tests/ml/rt_aln/simd_v128/test_simd_v128_kmeans.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_layout.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_lora.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_loss.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_metrics.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_ml.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_moe.aln`
+- `tests/ml/rt_aln/simd_v128/test_simd_v128_optim.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_pool.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_quant.aln`
 - `tests/ml/rt_aln/simd_v128/test_simd_v128_quant_fp4.aln`
@@ -1573,6 +1580,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_sampling.aln`
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_signal.aln`
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_sparse.aln`
+- `tests/ml/rt_aln/simd_v256/test_simd_v256_ssm.aln`
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_stats.aln`
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_tbe.aln`
 - `tests/ml/rt_aln/simd_v256/test_simd_v256_topk.aln`
@@ -2801,6 +2809,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 
 ## Files in `tests/touch/`
 
+- `tests/touch/abi_s/test_bounds_wasm.als`
 - `tests/touch/abi_s/test_modes.aln`
 - `tests/touch/abi_s/test_ports.aln`
 - `tests/touch/abi_s/test_probe_a64.als`
