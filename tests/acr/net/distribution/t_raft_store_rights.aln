@@ -133,7 +133,22 @@
          (r (sys-exec (list "/bin/sh" "-c" (cat "umask 0777; exec " pre "\"$1\" -- --new \"$2\" 2>&1") "sh" (sys-readlink "/proc/self/exe") base) ""))
          (left (shell "ls -A; [ -d . ] && stat -c %a LOCK" d)) (_n (sys-exec (list "/bin/sh" "-c" "exec \"$1\" -- --new \"$2\" 2>&1" "sh" (sys-readlink "/proc/self/exe") base) "")))
     (check (cat pre "a new node with umask 0777: rc=" (str (car r)) " " (nth 1 r) " left: " left " next start: " (nth 1 _n))
-      (and (not (fx= (car r) 0)) (or (equal left "") (equal left "LOCK\n600\n")) (fx= (car _n) 0) (equal (texts base) "0:")))))
+      (and (not (fx= (car r) 0)) (equal left "") (fx= (car _n) 0) (equal (texts base) "0:")))))
+;; What lies at LOCK is only opened: a second name of another file, a link, a FIFO, behind pre. The other file keeps its mode, and
+;; only a regular file can be locked.
+(def- test-lock-kept ((base str) (pre str) (put str) (starts bool)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (d (cat base "/node-0")) (_m (sh/mkdir-p d)) (_p (shell (cat "echo x > ../other; chmod 400 ../other; " put) d)) (was (shell "stat -c '%F %a %i' LOCK ../other" d))
+         (r (sys-exec (list "/bin/sh" "-c" (cat "exec " pre "\"$1\" -- --new \"$2\" 2>&1") "sh" (sys-readlink "/proc/self/exe") base) "")) (now (shell "stat -c '%F %a %i' LOCK ../other" d)))
+    (check (cat pre "LOCK made by " put ": rc=" (str (car r)) " " (nth 1 r) was "then " now)
+      (and (equal was now) (equal starts (fx= (car r) 0)) (or starts (equal (modes d) ""))))))
+;; What happens to LOCK (did) while a start waits a second before call number k of sc on it: it is removed before the flock,
+;; or somebody makes it before the start does.
+(def- test-lock-race ((base str) (sc str) (k str) (did str) (starts bool)) -> bool (!io !fs !actors !try !exec)
+  (let* ((_r (sh/rm-rf base)) (d (cat base "/node-0")) (_m (sh/mkdir-p d))
+         (r (sys-exec (list "/bin/sh" "-c" (cat "(sleep 0.5; " did ") & strace -f -qq -o /dev/null -P \"$1/LOCK\" -e trace=" sc " -e inject=" sc ":delay_enter=1000000:when=" k
+                                             " \"$2\" -- --new \"$3\" 2>&1; r=$?; wait; exit $r") "sh" d (sys-readlink "/proc/self/exe") base) "")))
+    (check (cat did " before " sc " " k " of LOCK: rc=" (str (car r)) " " (nth 1 r))
+      (and (equal starts (fx= (car r) 0)) (or starts (fx>= (string-find (nth 1 r) "LOCK was replaced" 0) 0))))))
 (def- FCHMOD () -> str "strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM ")
 (def- root-p () -> bool !exec (fx= (car (sys-exec (list "/bin/sh" "-c" "unshare -r true") "")) 0))
 (def- run () -> i64 (!io !fs !fs-ro !actors !try !exec)
@@ -147,8 +162,11 @@
                   (lambda ((root str)) -> bool
                     (progn (test-rights (cat root "/a")) (test-missing-log (cat root "/b")) (test-links (cat root "/c")) (test-one-open (cat root "/d"))
                       (test-made-shut (cat root "/f") t "") (test-made-shut (cat root "/f") nil "")
-                      (if (strace-p) (progn (test-made-shut (cat root "/f") t (FCHMOD)) (test-made-shut (cat root "/f") nil (FCHMOD))
-                                      (if (root-p) (progn (test-shut (cat root "/e") "unshare -r " "0777") (test-made-shut (cat root "/f") t "unshare -r "))
+                      (test-lock-kept (cat root "/h") "" "ln ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln ../other LOCK" t)
+                      (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln -s ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "mkfifo LOCK" nil)
+                      (if (strace-p) (progn (test-lock-race (cat root "/i") "flock" "1" "rm \"$1/LOCK\"" nil) (test-lock-race (cat root "/i") "openat" "2" ": > \"$1/LOCK\"" t)
+                                      (test-made-shut (cat root "/f") t (FCHMOD)) (test-made-shut (cat root "/f") nil (FCHMOD))
+                                      (if (root-p) (progn (test-shut (cat root "/e") "unshare -r " "0777") (test-lock-kept (cat root "/h") "unshare -r " "ln ../other LOCK" t) (test-made-shut (cat root "/f") t "unshare -r "))
                                         (print "[SKIP] t_raft_store_rights, as root: unshare -r doesn't work"))
                                       (test-log-shut (cat root "/g")) (test-shut (cat root "/e") "" "0777") (test-shut (cat root "/e") "" "0400") (test-shut (cat root "/e") "" "0200"))
                         (print "[SKIP] t_raft_store_rights, new files that can't be opened: strace not found or cannot trace")))))))

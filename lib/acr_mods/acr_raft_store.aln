@@ -943,19 +943,30 @@
                     (vec (at mp 0) (at mp 1) (at mp 2)) cut win)))))))))))
 
   ;; Lock node directory dir for this store until the returned descriptor is closed. A system or a file system without
-  ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries. A LOCK that
-  ;; the umask left without rights for its owner gets them, or goes again: it would keep out every later start.
+  ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries.
+  ;; A LOCK that is there is only opened, without following a link and only as a regular file. Nothing about it is changed:
+  ;; it can be a second name of another file. A new one is made exclusively.
   (def- lock-dir ((dir str)) -> (Result i64 str) !fs
-    (let* ((p (cat dir "/LOCK")) (fd (fd-open p 70 420)) (_ (if (or (fx< fd 0) (opens-p p)) 0 (fd-fchmod fd 384)))
-           (again (if (fx< fd 0) fd (fd-open p 66 0))) (rc (if (fx< again 0) again (progn (fd-close again) (fd-flock fd 6)))))
+    (let* ((p (cat dir "/LOCK")) (old (fd-open p 450 0)) (new (if (fx= old -2) (new-lock p) -17)) (fd (if (fx= old -2) (if (fx= new -17) (fd-open p 450 0) new) old))
+           (rc (if (fx< fd 0) fd (fd-flock fd 6))))
       (cond
         ((fx< fd 0) (Err (cat "LOCK can't be opened (errno=" (str (fx- 0 fd)) ")")))
-        ;; Only a LOCK that was made here can be open and not open again, so nobody else has it.
-        ((fx< again 0) (fd-unlinkat -100 p 0) (fd-close fd) (Err (cat "the new LOCK can't be opened (errno=" (str (fx- 0 again)) ")")))
-        ((fx= rc 0) (Ok fd))
+        ;; Whoever has removed LOCK since it was opened can have made and locked another one.
+        ((and (fx= rc 0) (same-file-p fd p)) (Ok fd))
         (t (fd-close fd)
-           (Err (if (fx= rc -11) "another store, in this process or in another one, has this directory open"
-                  (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory")))))))
+           (Err (cond ((fx= rc -11) "another store, in this process or in another one, has this directory open")
+                      ((fx= rc 0) "LOCK was replaced while it was locked")
+                      (t (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory"))))))))
+  ;; A new LOCK at p, or -errno, -17 when somebody else was faster. One that the umask left without rights for its owner
+  ;; goes again, under its lock: it would keep out every later start.
+  (def- new-lock ((p str)) -> i64 !fs
+    (let ((fd (fd-open p 78 420)))
+      (if (or (fx< fd 0) (opens-p p)) fd
+        (progn (if (fx= (fd-flock fd 6) 0) (fd-unlinkat -100 p 0) 0) (fd-close fd) -13))))
+  ;; True when path is still a name of the open file fd.
+  (def- same-file-p ((fd i64) (path str)) -> bool !fs
+    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 1)))
+      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
 
   ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
   ;; has the directory open or it can't be locked: then no file is changed.
