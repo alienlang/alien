@@ -20,7 +20,7 @@
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs tok-parts tok-src scanner-obj layout-obj build-whisper
           wt-obj tok-objs runtime-leaves text-native-objs nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj
-          counters-path wasm-mem-objs wasm-fp-obj wasm-kernel-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run compare-verdicts-r
+          counters-path wasm-mem-objs wasm-kernel-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run compare-verdicts-r
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
           skip-core-imm)
@@ -297,24 +297,14 @@
   (def audit-gap () -> (? str) (!io !fs-ro !exec)
     (native/audit-gap))
 
-  ;; Compile a kernel tier in isolation so the opcode audit can inspect both inputs before linking.
+  ;; Compile one tier's kernels and dispatch table, which is the single kernel object a module links. The opcode
+  ;; audit can still inspect both tiers before linking, since each object stands alone.
   (def wasm-kernel-obj ((dir str) (relaxed bool)) -> str !exec
     (let* ((unit (if relaxed "ampk_wasm_relaxed_s" "ampk_wasm_fp_s"))
-           (src (cat "ext/ml_mobile/wasm/" unit ".als"))
            (obj (cat dir "/" unit ".o"))
-           (args (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2" "--verify-ir"
-                       "--target" "wasm32-none" "--file" src "--out-obj" obj))
-           (r (sh/exec-cmd (append args (if relaxed (list "--wasm-relaxed-simd") nil)) "")))
-      (if (fx= (at r 0) 0) obj (error (cat src ": " (at r 2))))))
-
-  ;; Consumers that build both tiers can use one archive: wasm-ld only pulls the relaxed member when required.
-  ;; wasm-ld indexes Wasm members itself, so a host ar does not need a Wasm plugin.
-  (def wasm-fp-obj ((dir str)) -> str (!exec !fs-ro)
-    (let* ((fp (wasm-kernel-obj dir nil)) (rel (wasm-kernel-obj dir t))
-           (out (cat dir "/ampk_wasm_kernels.a"))
-           (ar (or (sh/which "llvm-ar") (sh/which "ar") (error "Wasm kernels: ar not found")))
-           (r (sh/exec-cmd (list ar "rcS" out fp rel) "")))
-      (if (fx= (at r 0) 0) out (error (cat "Wasm kernel archive: " (at r 2))))))
+           (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/wasm/build_wasm.aln"
+                                 (if relaxed "relaxed" "simd128") obj) "")))
+      (if (fx= (at r 0) 0) obj (error (cat unit ": " (at r 1) (at r 2))))))
 
   (def strip-index ((ls (list str)) (acc (list str))) -> (list str)
     (harness/strip-index ls acc))

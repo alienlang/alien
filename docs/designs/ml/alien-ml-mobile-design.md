@@ -79,7 +79,11 @@ included.
 
 - **Sources:** C11 units and Typed Alien-S leaves in `ext/ml_mobile/`, with the kernel headers in
   `ext/ml_mobile/include/` and the runtime records in `ext/ml_mobile/ampk_abi_s.als`.
-  - `ampk_tier_wasm.c` builds the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
+  - The SIMD128 and Relaxed-SIMD tiers are Typed Alien-S leaves in `ext/ml_mobile/wasm/`, and `wasm/build_wasm.aln`
+    builds one object per tier with the `:u32` dispatch tables of `wasm/ampk_wasm_tiers_s.als` in it. A pointer table
+    names only leaves of its own compilation unit, so the relaxed object also holds the SIMD128 leaves its tier borrows
+    and both tables. A module links exactly one of the two objects, and only leaves that name a relaxed instruction
+    contain one, which keeps relaxed SIMD out of the SIMD128 object.
   - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `neon/ampk_neon_tiers_s.als` holds both tables.
   - The Typed Alien-S protocol leaf `runtime/ampk_wasm_s.als` owns the WASI preview1 transport, including both reader
     callbacks and the `fd_filestat_get` and `fd_pread` imports. Link a browser module with `--gc-sections` and an explicit

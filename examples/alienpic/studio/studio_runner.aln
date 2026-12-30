@@ -127,20 +127,6 @@
     (append (ib/build-host "build/alien" "." (list "--target" (host-alien-target)) dir ".o" t)
             (list o co ao ro lo rec delta host auth vo codec rt runtime stream))))
 
-;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
-(def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))
-    -> (pair i64 (list str)) (!io !exec)
-  (if (null srcs)
-    (cons 0 (reverse acc))
-    (let* ((src (car srcs))
-           (obj (cat dir "/" (sh/basename src) ".o"))
-           (rc (run (cat "Compile ml_mobile wasm32 " (sh/basename src))
-                 (list clang "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-msimd128"
-                       "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-I" dir "-c" src "-o" obj))))
-      (if (not (= rc 0))
-        (cons rc nil)
-        (compile-ml-wasm-objs clang opt (cdr srcs) dir (cons obj acc))))))
-
 ;; Join AMPK leaf files into one module like the Makefile does.
 (def- join-leaves ((out str) (parts (list str))) -> str !exec
   (let ((r (sh/exec-cmd (append (list "sh" "-c" "cat \"$@\" > \"$0\"" out) parts) "")))
@@ -178,15 +164,12 @@
          (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: wasm-ld not found") 0)
          (let* ((odir (cat dir "/mlw_objs"))
                 (_ (sh/mkdir-p odir))
-                (hot (list "ext/ml_mobile/ampk_tier_wasm.c"))
                 (protocol (mwb/protocol-objs odir))
-                (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (e10w-objs (list (cat odir "/ampk_scalar_s.o") (cat odir "/e10_math_w32.o")
                                  (cat odir "/e10_sample_w32.o") (cat odir "/cpu-tiers.o") (cat odir "/ampk_wasm_fp_s.o")
                                  (cat odir "/ampk_ops_text_s.o") (cat odir "/ampk_fenv_s.o")
                                  (cat odir "/ampk_fenv_call_s.o") (cat odir "/ampk_text_call_s.o") (cat odir "/ampk_text_host_s.o")))
-                (r3 (if (= (car r1) 0)
-                      (build-mlm-e10-leaves "wasm32-none"
+                (r3 (build-mlm-e10-leaves "wasm32-none"
                         (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" (nth 0 e10w-objs))
                               (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" (nth 1 e10w-objs))
                               (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" (nth 2 e10w-objs))
@@ -196,8 +179,7 @@
                               (list "ampk_fenv_s.o" "ext/ml_mobile/runtime/ampk_fenv_wasm_s.als" "" (nth 6 e10w-objs))
                               (list "ampk_fenv_call_s.o" "ext/ml_mobile/runtime/ampk_fenv_call_s.als" "" (nth 7 e10w-objs))
                               (list "ampk_text_call_s.o" "ext/ml_mobile/text/ampk_text_call_s.als" "" (nth 8 e10w-objs))
-                              (list "ampk_text_host_s.o" "ext/ml_mobile/text/ampk_text_host_s.als" "" (nth 9 e10w-objs))))
-                      1))
+                              (list "ampk_text_host_s.o" "ext/ml_mobile/text/ampk_text_host_s.als" "" (nth 9 e10w-objs)))))
                 (out-w (cat dir "/ampk_text_simd128.wasm"))
                 (view (cat odir "/ampk_validate_plan_s.o"))
                 (vr (run "Build Wasm32 AMPK validators"
@@ -221,7 +203,7 @@
                             "--file" "ext/ml_mobile/ampk_xxh64_e11_s.als"
                             "--out-obj" xxh)))
                 (sr (build-mlm-run-core "wasm32-none" odir))
-                (lrc (if (= (+ vr lr tr ar xr sr (car r1) r3) 0)
+                (lrc (if (= (+ vr lr tr ar xr sr r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
                          (append (list wld "--no-entry" "--gc-sections" "--fatal-warnings" "--initial-memory=10485760"
                                        view layout tok api xxh
@@ -235,7 +217,7 @@
                                        "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits"
                                        "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                                        "-o" out-w)
-                                 protocol (cdr r1) e10w-objs (mlm-run-core "wasm32-none" odir)))
+                                 protocol e10w-objs (mlm-run-core "wasm32-none" odir)))
                        1))
                 (nrc (if (= lrc 0)
                        (run "AlienPic Studio v9 ml_mobile Wave 3 Wasm32 SIMD128 vs C11 parity (Pure Alien + Node)"
@@ -244,7 +226,7 @@
                                node "ext/ml_mobile/ampk_wasm_loader.js" out-w ml-golden
                                cap-ampk qwen3-ampk smol-ampk))
                        1)))
-           (+ (car r1) (+ lrc nrc))))))))
+           (+ lrc nrc)))))))
 
 ;; Compile Pure-Alien studio_a64_dsp_oracle.aln + studio_a64_fp_emit.aln, add the FPCR/FPSR wrapper object that
 ;; audio_rt.a64_fp_obj encodes, link with studio_delay_fb_a64.o, and run live on qemu-aarch64.
@@ -398,6 +380,8 @@
                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out))
                    ((equal src "ext/ml_mobile/runtime/ampk_cpu_s.als")
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln" tgt out))
+                   ((equal src "ext/ml_mobile/wasm/ampk_wasm_fp_s.als")
+                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/wasm/build_wasm.aln" "simd128" out))
                    ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als")
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt out))
                    ((or (equal src "ext/ml_mobile/text/ampk_text_call_s.als") (equal src "ext/ml_mobile/text/ampk_text_host_s.als"))
@@ -406,7 +390,7 @@
                                     (if (equal src "ext/ml_mobile/runtime/ampk_fenv_call_s.als") "--allow-extern-c"
                                       "--allow-fp-simd")
                                     "--target" tgt "--hidden"
-                                    (if (equal src "ext/ml_mobile/wasm/ampk_wasm_fp_s.als") "-O2" "-Os")
+                                    "-Os"
                                  "--verify-ir" "--file" src "--out-obj" out)
                            (if (equal qdef "") nil (list "--quoted-def" qdef))))))
            (rc (run (cat "Build ml_mobile " (nth 0 s))

@@ -1,6 +1,6 @@
 ;;; Shared unit inventory, production flags and build helpers.
 (module kernel_builds.common
-  (export units wasm-units unit-name base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
+  (export units unit-name base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
 
   (import sh :as sh)
   (import test_kernel_asm :as ka)
@@ -8,20 +8,13 @@
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
 
-  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
+  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none). A
+  ;; Wasm32 module links these same units, since its kernels and dispatch tables come from one Typed Alien-S object.
   (def units () -> (list (pair str str))
-    (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
-          (cons "ext/ml_mobile/ampk_tier_wasm.c" "")))
+    (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")))
 
-  ;; The units of a wasm32 module. A relaxed one adds the second object of the wasm source, with -mrelaxed-simd.
-  (def wasm-units ((relaxed bool)) -> (list (pair str str))
-    (if relaxed (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed") (units)) (units)))
-
-  ;; The name of a unit's object without its suffix. A source that builds two units has one name per tier.
-  (def unit-name ((u (pair str str))) -> str
-    (let ((base (sh/basename (car u))))
-      (cond ((equal (cdr u) "relaxed") "ampk_tier_wasm_relaxed.c")
-            (t base))))
+  ;; The name of a unit's object without its suffix.
+  (def unit-name ((u (pair str str))) -> str (sh/basename (car u)))
 
   ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include paths.
   (def base-flags () -> (list str) !fs-ro (tc/prod-flags))
@@ -84,29 +77,22 @@
   ;; Return sorted list of all ext/ml_mobile/*.c source file paths.
   (def- ext-c-files () -> (list str) !fs-ro (s/sort-strings (c-only (sys-readdir "ext/ml_mobile"))))
 
-  ;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (MLM_UNITS, the cold
+  ;; Every ext/ml_mobile/*.c must be an audited unit here and a unit the Makefile builds (the cold
   ;; MLM_COLD_UNITS, or the I8MM unit), so no new unit escapes the audits. Returns the failure count.
   (def check-unit-lists () -> i64 (!io !fs-ro)
     (let* ((audited (unit-paths (units)))
-           (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags ""
-               "MLM_COLD_UNITS")))
+           (built (append (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS"))
                           (list "ext/ml_mobile/ampk_tier_i8mm.c")))
            (fails (fx+ (missing-units (ext-c-files) audited built) (check-cold-units))))
       (if (fx= fails 0) (print
           "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the cold units at -Oz") nil)
       fails))
 
-  ;; True when two word lists share any element.
-  (def- lists-overlap-p ((a (list str)) (b (list str))) -> bool
-    (cond ((null a) nil) ((ka/has-word b (car a)) t) (t (lists-overlap-p (cdr a) b))))
-
-  ;; The cold units must be exactly the Makefile's cold units, disjoint from hot MLM_UNITS, built by
-  ;; the audited cold rule, and the I8MM unit must use MLM_ISA_I8MM (Section 7.1). The scalar object must keep the
+  ;; The cold units must be exactly the Makefile's cold units, built by the audited cold rule, and the I8MM unit must use MLM_ISA_I8MM (Section 7.1). The scalar object must keep the
   ;; 768-byte stack limit that the I8MM tier counts for a DotProd leaf it calls, and the runtime core the one that its
   ;; workers report to the pool.
   (def- check-cold-units () -> i64 (!io !fs-ro)
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
-          (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
           (want nil)
           (rule
@@ -144,14 +130,13 @@
          (print-err "[FAIL] unit lists: build_scalar.aln does not limit its call chains to 768 stack bytes") 1)
         ((not (s/contains (read-file "ext/ml_mobile/runtime/build_run.aln") "\"--max-stack-bytes\" \"11264\""))
          (print-err "[FAIL] unit lists: build_run.aln does not limit its call chains to 11264 stack bytes") 1)
-        ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
         (t 0))))
 
   ;; Extract source file paths from the audited units table.
   (def- unit-paths ((us (list (pair str str)))) -> (list str)
     (if (null us) nil (cons (car (car us)) (unit-paths (cdr us)))))
 
-  ;; Expand Makefile MLM_UNITS stem names to ext/ml_mobile/<stem>.c paths.
+  ;; Expand Makefile unit stem names to ext/ml_mobile/<stem>.c paths.
   (def- mk-unit-paths ((stems (list str))) -> (list str)
     (if (null stems) nil (cons (cat "ext/ml_mobile/" (cat (car stems) ".c")) (mk-unit-paths (cdr stems)))))
 

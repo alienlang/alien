@@ -1170,25 +1170,6 @@
     (fx+ (check-field (cat "a64 vision " (car tiers)) (list qemu "-cpu" "max" bin pkg (car tiers)) "sig=" want)
         (a64-tiers qemu bin pkg (cdr tiers) want))))
 
-;; Compile wasm32 units (src . flags) into objects with prefix: (objs . error result or nil). The relaxed tier is a
-;; second object of the SIMD128 tier's source, so each name also has the number of units left.
-(def- wasm-objs ((cl str) (us (list (pair str (list str)))) (dir str) (pfx str) (acc (list str))) -> (pair (list str) (?
-    (vec any))) (!io !fs-ro !exec)
-  (if (null us)
-    (cons (reverse acc) nil)
-    (let* ((src (car (car us))) (o (cat dir "/" pfx (str (len us)) "_" (sh/basename src) ".o"))
-           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown"
-               "-ffreestanding"
-                                  "-ffunction-sections" "-fdata-sections" "-msimd128")
-                                  (append (cdr (car us)) (list "-I" dir "-c" src "-o" o))))) "")))
-      (if (fx= (at c 0) 0)
-        (wasm-objs cl (cdr us) dir pfx (cons o acc))
-        (progn (print-err (cat "[FAIL] Wasm compile " src ": " (at c 2))) (cons nil c))))))
-
-;; C units shared by the Wasm text, vision and full profiles.
-(def- wasm-text-units () -> (list (pair str (list str)))
-  (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))))
-
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
 ;; when vision is.
 (def- wasm-exports ((speech bool) (vision bool)) -> (list str)
@@ -1213,37 +1194,18 @@
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) (progn (print-err (cat "[FAIL] vision wasm link "
         (cat out (cat ": " (at l 2))))) -1))))
 
-;; Compile the wasm objects (wasm-objs results): text units, then those of the relaxed tier; nil when one fails.
-(def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
-  (let ((rs (list (wasm-objs cl (wasm-text-units) dir "wt_" nil)
-                  (wasm-objs cl (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os" "-mrelaxed-simd"))
-                                      (wasm-text-units)) dir "wr_" nil))))
-    (if (all-objs-p rs) (car-objs rs nil) nil)))
-
-;; Every wasm-objs result compiled.
-(def- all-objs-p ((rs (list (pair (list str) (? (vec any)))))) -> bool (cond ((null rs) t) ((null (cdr (car rs)))
-    (all-objs-p (cdr rs))) (t nil)))
-
-;; The object lists of wasm-objs results.
-(def- car-objs ((rs (list (pair (list str) (? (vec any))))) (acc (list (list str)))) -> (list (list str))
-  (if (null rs) (reverse acc) (car-objs (cdr rs) (cons (car (car rs)) acc))))
-
 ;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
 ;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
-(def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs !fs-ro !exec)
+(def- build-wasm ((wld str) (dir str)) -> (pair (list str) i64) (!io !fs !fs-ro !exec)
   (let* ((protocol (mwb/protocol-objs dir))
-         (os (wasm-obj-sets cl dir))
-         (e10r (if (null os)
-                 (cons (vec 1 "" "compile") nil)
-                 (tc/build-e10-leaves-pfx "wasm32-none" "shipping" dir "viw32_"))))
-    (if (or (null os) (not (fx= (at (car e10r) 0) 0)))
+         (e10r (tc/build-e10-leaves-pfx "wasm32-none" "shipping" dir "viw32_")))
+    (if (not (fx= (at (car e10r) 0) 0))
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
       (let* ((e10 (cdr e10r))
              (leaves
-               (append (list (tc/wasm-fp-obj dir))
-                       protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
+               (append protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
              (e-t (tc/e10-prof-objs e10 "text"))
-             (bu (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
+             (bu (cons (tc/wasm-kernel-obj dir nil) (append leaves e-t))) (ro (cons (tc/wasm-kernel-obj dir t) (append leaves e-t)))
              (bo (append bu (tc/run-objs "text" "wasm32-none" dir)))
              (run-f (tc/run-objs "full" "wasm32-none" dir)) (run-v (tc/run-objs "vision" "wasm32-none" dir))
              (ao (list (nth 7 e10)))
@@ -1311,9 +1273,6 @@
             (wasm-link wld (append objs (list path)) speech vision nil out)
             (progn (print-err (cat "[FAIL] vision lazy archive: " (at r 2))) -1)))))))
 
-;; Element i of a list of string lists.
-(def- at-l ((xs (list (list str))) (i i64)) -> (list str) (if (fx<= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))
-
 ;; Static Section 7.5 audit: each shipped module decodes (MVP, bulk-memory, SIMD128 and relaxed-SIMD encodings) to
 ;; exactly one memory.grow instruction, with a decoder canary (two grows counted, a truncated body refused).
 (def- check-wasm-grow ((ps0 (list str))) -> i64 (!io !fs-ro)
@@ -1351,11 +1310,10 @@
 
 ;; Build the wasm modules and run the driver under Node and Bun: failures plus skip marks.
 (def- run-wasm ((dir str) (fixtures str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+  (let ((wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (tc/skip "vision wasm32 E2E: no clang with wasm32 target (set WASM_CC)"))
       ((null wld) (tc/skip "vision wasm32 E2E: wasm-ld not found (set WASM_LD)"))
-      (t (let* ((bw (build-wasm cl wld dir)) (ps0 (car bw)))
+      (t (let* ((bw (build-wasm wld dir)) (ps0 (car bw)))
            (if (null ps0)
              (cdr bw)
              (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (vd/driver-js)))
@@ -1667,11 +1625,9 @@
   (let* ((rsf (ref-sigs (pkg-of pk "sig_f16")))
          (rcq (ref-sigs (pkg-of pk "clip_q8l0")))
          (fa64 (if (or (null rsf) (null rcq)) 1 (run-a64 dir dir (car rsf) (car rcq))))
-         (wcl (tc/find-wasm-clang dir))
          (wld (tc/find-wasm-ld))
-         (fw (cond ((null wcl) (tc/skip "vision wasm32 E2E: no clang with wasm32 target"))
-                   ((null wld) (tc/skip "vision wasm32 E2E: wasm-ld not found"))
-                   (t (let ((bw (build-wasm wcl wld dir)))
+         (fw (cond ((null wld) (tc/skip "vision wasm32 E2E: wasm-ld not found"))
+                   (t (let ((bw (build-wasm wld dir)))
                         (fx+ (cdr bw) (fx+ (if (null (car bw)) 0 (check-wasm-grow (car bw)))
                                   (tc/skip
                                       "vision wasm32 E2E: unsupported host target for Alien native object link")))))))

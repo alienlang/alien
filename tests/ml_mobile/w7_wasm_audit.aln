@@ -451,8 +451,8 @@
                    (if (fx= b 4) (fx+ vn sz) vn) (if (fx= b 5) (fx+ ip sz) ip)
                    (if (fx= b 6) (fx+ ot sz) ot)))))
 
-  ;; Verify optional compiler-gap and C11 Wasm32 SIMD128 modules (both must contain a valid Code section).
-  (def- audit-aux-wasms ((gap-path str) (c11-path str)) -> i64 (!io !fs-ro)
+  ;; Verify optional compiler-gap and shipped-tier Wasm32 SIMD128 modules (both must contain a valid Code section).
+  (def- audit-aux-wasms ((gap-path str) (tier-path str)) -> i64 (!io !fs-ro)
     (let* ((f-gap
             (if (or (equal gap-path "") (equal gap-path "-"))
               0
@@ -463,27 +463,27 @@
                     (print (cat "[INFO] w7 wasm32 compiler-gap status: total_simd="
                                 (str (at ga 3)) " relaxed=" (str (at ga 4))))
                     0)))))
-           (f-c11
-            (if (or (equal c11-path "") (equal c11-path "-"))
+           (f-tier
+            (if (or (equal tier-path "") (equal tier-path "-"))
               0
-              (let* ((cb (read-file c11-path))
+              (let* ((cb (read-file tier-path))
                      (ca (audit-wasm-bytes cb)))
                 (cond
                   ((or (fx> (len (at ca 0)) 0) (not (at ca 10)))
-                   (print-err (cat "[FAIL] c11 wasm32 decode/missing Code: " (at ca 0))) 1)
+                   (print-err (cat "[FAIL] tier wasm32 decode/missing Code: " (at ca 0))) 1)
                   ((not (fx= (at ca 1) 0))
-                   (print-err (cat "[FAIL] c11 wasm32 module must have 0 imports, got " (str (at ca 1)))) 1)
+                   (print-err (cat "[FAIL] tier wasm32 module must have 0 imports, got " (str (at ca 1)))) 1)
                   (t
                    (let ((cc (at ca 5)))
-                     (print (cat "[INFO] c11 wasm32 SIMD128 module (" (str (len cb))
+                     (print (cat "[INFO] tier wasm32 SIMD128 module (" (str (len cb))
                                  " B): total_simd=" (str (at ca 3))
                                  " extmul_lo=" (str (get-or cc "i16x8.extmul_low_i8x16_s" 0))
                                  " extadd=" (str (get-or cc "i32x4.extadd_pairwise_i16x8_s" 0))))
                      0)))))))
-      (fx+ f-gap f-c11)))
+      (fx+ f-gap f-tier)))
 
   ;; Run full pure-Alien Wasm32 binary SIMD128, zero-import, Code-section parity, and bloat audits.
-  (def run-wasm-binary-audits ((al-path str) (named-path str) (c11-path str) (gap-path str)) -> i64 (!io !fs-ro)
+  (def run-wasm-binary-audits ((al-path str) (named-path str) (tier-path str) (gap-path str)) -> i64 (!io !fs-ro)
     (let* ((ab (read-file al-path))
            (nb (read-file named-path))
            (sa (audit-wasm-bytes ab))
@@ -532,7 +532,7 @@
                             "B gc=" (str (at bs 2)) "B arena=" (str (at bs 3))
                             "B poly_err_str=" (str (at bs 4)) "B vec_num=" (str (at bs 5))
                             "B ipa=" (str (at bs 6)) "B other=" (str (at bs 7)) "B"))
-                (audit-aux-wasms gap-path c11-path)))))))))
+                (audit-aux-wasms gap-path tier-path)))))))))
 
   ;; Wrap a list of raw Wasm bytes with the 8-byte Wasm 1.0 magic/version header.
   (def- mk-wasm ((secs (list i64))) -> str

@@ -139,19 +139,6 @@
           (car tiers)) "sig=" want)
               (check-a64-tiers qemu bin mode pkg (cdr tiers) want)))))
 
-  ;; Compile one list of wasm32 C units with -msimd128; returns (objs . err-res-or-nil).
-  (def- wasm-speech-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
-    -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-    (if (null us)
-      (cons (reverse acc) nil)
-      (let* ((src (car (car us))) (opt (cdr (car us)))
-             (o (cat dir (cat "/wsp_" (cat (sh/basename src) ".o"))))
-             (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                              (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                    "-ffunction-sections" "-fdata-sections" opt "-msimd128"
-                                                    "-I" dir "-c" src "-o" o))) "")))
-        (if (fx= (at c 0) 0) (wasm-speech-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
-
   ;; Emit matching [SKIP] lines for both manifest-required wasm speech checks when wasm32 tools are absent.
   (def- skip-wasm-speech ((why str)) -> i64 !io
     (fx+ (tc/skip (cat "speech wasm32 E2E: " why))
@@ -160,21 +147,17 @@
   ;; Build ampk_speech_simd128.wasm and run Whisper + Silero VAD E2E in Node & Bun (verifying 0 memory.grow after open).
   (def run-wasm-speech ((inputs (list (pair str (list str)))) (dir str) (fixtures str) (en-fnv str) (en-dec str) (mu-fnv str) (mu-dec str) (vad-fnv str))
     -> i64 (!io !fs !fs-ro !exec)
-    (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+    (let ((wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
       (cond
-        ((null cl) (skip-wasm-speech "no clang with wasm32 target (set WASM_CC)"))
         ((null wld) (skip-wasm-speech "wasm-ld not found (set WASM_LD)"))
         ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
-        (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")))
-                  (protocol (mwb/protocol-objs dir))
-                  (co (wasm-speech-objs cl us dir nil))
-                  (cerr (cdr co))
+        (t (let* ((protocol (mwb/protocol-objs dir))
                   (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
                   (core (tc/run-objs "speech" "wasm32-none" dir))
                   (exps (append (tc/tok-objs "wasm32-none" dir)
                                 (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2"
                                       (car core) (cadr core)) protocol
-                                (list (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
+                                (list (tc/validators-obj "wasm32-none" dir)
                               (tc/layout-obj (tc/input-from "open-native" inputs) "wasm32-none" dir)
                               (tc/wt-obj "whisper" "wasm32-none" dir)
                               (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)
@@ -189,23 +172,19 @@
                               "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash"
                               "--export=ampk_metal_active_profile"
                               "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset")))
-                  (r-us (cons (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os -mrelaxed-simd") us))
-                  (rco (if (null cerr) (wasm-speech-rel-objs cl r-us dir nil) co))
-                  (rerr (cdr rco))
                   (wasm-r (cat dir "/ampk_speech_relaxed.wasm"))
                   (wasm-w (cat dir "/ampk_speech_wasi.wasm"))
-                  (e10wr (if (null rerr)
-                           (tc/build-e10-leaves-pfx "wasm32-none" "speech" dir "spw32_") (cons rerr nil)))
+                  (e10wr (tc/build-e10-leaves-pfx "wasm32-none" "speech" dir "spw32_"))
                   (e10w (cdr e10wr))
                   (lk (if (fx= (at (car e10wr) 0) 0)
-                        (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (append (car co) e10w)))) "")
+                        (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-p) (cons (tc/wasm-kernel-obj dir nil) e10w)))) "")
                         (car e10wr)))
                   (lkr (if (fx= (at lk 0) 0)
-                         (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (append (car rco) e10w)))) "")
+                         (sh/exec-cmd (cons wld (append exps (append (list "-o" wasm-r) (cons (tc/wasm-kernel-obj dir t) e10w)))) "")
                          lk))
                   (wexps (append exps (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
                   (lkw (if (fx= (at lkr 0) 0)
-                         (sh/exec-cmd (cons wld (append wexps (append (list "-o" wasm-w) (append (car co) e10w)))) "")
+                         (sh/exec-cmd (cons wld (append wexps (append (list "-o" wasm-w) (cons (tc/wasm-kernel-obj dir nil) e10w)))) "")
                          lkr)))
              (if (not (fx= (at lkw 0) 0))
                (progn (print-err (cat "[FAIL] speech wasm32 link: " (at lkw 2))) 1)
@@ -217,21 +196,6 @@
                  (fx+ (fx+ (check-speech-wasm-grow wasm-p) (fx+ (check-speech-wasm-grow wasm-r) (check-speech-wasm-grow
                      wasm-w)))
                       (fx+ (run-wasm-js "node" nd args) (run-wasm-js "bun" bn args))))))))))
-
-  ;; Compile speech Relaxed-SIMD objects in exact size_report.aln order (-mrelaxed-simd on the relaxed tier only).
-  ;; The tier source gives two objects, so each name starts with its unit number.
-  (def- wasm-speech-rel-objs ((cl str) (us (list (pair str str))) (dir str) (acc (list str)))
-    -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-    (if (null us)
-      (cons (reverse acc) nil)
-      (let* ((src (car (car us))) (opt (cdr (car us)))
-             (o (cat dir "/wspr" (str (len us)) "_" (sh/basename src) ".o"))
-             (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                              (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                            "-ffunction-sections" "-fdata-sections" "-msimd128")
-                                                      (s/split-ws opt)
-                                                      (list "-I" dir "-c" src "-o" o)))) "")))
-        (if (fx= (at c 0) 0) (wasm-speech-rel-objs cl (cdr us) dir (cons o acc)) (cons nil c)))))
 
   ;; Report JS driver lines, forwarding [SKIP] lines as speech skips and printing [PASS] under engine name.
   (def- report-sp-js-lines ((name str) (ls (list str)) (acc i64)) -> i64 !io

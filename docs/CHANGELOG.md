@@ -25,6 +25,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [`ampk_public_abi_s.als`](../ext/ml_mobile/ampk_public_abi_s.als) is the first user. Clang reads the emitted
   `ampk.h` as the same declarations as the handwritten one. The JNI bridge compiles against it, as do the module import and
   the checked-in [`ampk_kernels.h`](../ext/ml_mobile/include/ampk_kernels.h) for freestanding Wasm32. The handwritten header stays until the builds that name its directory move together.
+- **The Wasm32 mobile tiers have no C file either:** `ext/ml_mobile/wasm/build_wasm.aln` builds one object per tier,
+  with the kernels and their 4-byte dispatch table together, so the 31 lines of `ampk_tier_wasm.c` are gone and no
+  compiler change was needed. The relaxed object carries both tables because its tier borrows SIMD128 kernels, while
+  the SIMD128 object holds no relaxed instruction. The probe audit pins every slot of both tables and refuses a
+  planted swap.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
   now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
   `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved

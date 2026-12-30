@@ -1,14 +1,14 @@
 ;;; tests/ml_mobile/harness/w7_wasm_timers.als -- The timing loops of the Wave 7 Wasm32 benchmark.
 ;;;
 ;;; w7_wasm_shim.mjs reads its clock, calls the leaf named after the operation once, and reads the
-;;; clock again. The kernels are imports: w7 is the C ABI of w7_lib_entry.aln and c11 is
-;;; ampk_tier_wasm.c. Both modules stay as they are, and the same bare loop times every kernel. An
+;;; clock again. The kernels are imports: w7 is the C ABI of w7_lib_entry.aln and tier is
+;;; the shipped SIMD128 tier. Both modules stay as they are, and the same bare loop times every kernel. An
 ;;; iteration costs one call from this module into the kernel's module, which noop measures. The
 ;;; native loops of rt_w7_harness.aln work the same way. A loop walks m rows that are already in linear
 ;;; memory, so its time includes no copy made by the host.
 ;;;
 ;;; The host passes every leaf the same arguments: n iterations, m rows of nb blocks, the resident mode,
-;;; the library's operands w and a, its output, and the C11 operands cw and ca. A leaf declares only those
+;;; the library's operands w and a, its output, and the tier operands cw and ca. A leaf declares only those
 ;;; up to the last one that it uses. The addresses belong to the kernel's memory, which this module cannot
 ;;; access.
 ;;;
@@ -26,7 +26,7 @@
 (extern-leaf k_resident "bench_resident" ((w c-ptr) (a c-ptr) (m i64) (nb i64) (n i64) (mode i64)) -> f64 :module "w7")
 (extern-leaf k_gemv_resident "bench_gemv_resident"
   ((w c-ptr) (a c-ptr) (m i64) (nb i64) (n i64) (out c-ptr)) -> i64 :module "w7")
-(extern-leaf c_dot "dot" ((w c-ptr) (a c-ptr) (nb u32)) -> f32 :module "c11")
+(extern-leaf c_dot "dot" ((w c-ptr) (a c-ptr) (nb u32)) -> f32 :module "tier")
 
 ;; The sum of n calls of the empty function.
 (def noop ((n u32)) -> f64
@@ -84,7 +84,7 @@
 (def bench_gemv_resident ((n u32) (m u32) (nb u32) (mode u32) (w u32) (a u32) (out u32)) -> f64
   (return (i64->f64 (call-leaf k_gemv_resident w a m nb n out))))
 
-;; The sum of n C11 row products.
+;; The sum of n tier row products.
 (def c_dot_row ((n u32) (m u32) (nb u32) (mode u32) (w u32) (a u32) (out u32) (cw u32) (ca u32)) -> f64
   (let* ((step i64 (* nb 34)) (end i64 (* m step)) (r i64 0) (i i64 0) (acc f64 0.0))
     (while (< i n)
@@ -95,6 +95,6 @@
       (set! i (+ i 1)))
     (return acc)))
 
-;; The sum of the rows of n C11 matrix products.
+;; The sum of the rows of n tier matrix products.
 (def c_gemv ((n u32) (m u32) (nb u32) (mode u32) (w u32) (a u32) (out u32) (cw u32) (ca u32)) -> f64
   (return (call-leaf c_dot_row (* n m) m nb mode w a out cw ca)))

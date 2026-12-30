@@ -332,11 +332,11 @@
     (cons "sampler-tok-decode" nil)))
 
 ;; Freestanding wasm32 browser/WASI component specs (Section 7.11: SIMD128 & Relaxed-SIMD modules + WASI glue).
-;; SIMD kernel tiers use -Os; all other Wasm32 units (scalar, ops, validators, speech, vision) use -Oz.
+;; The SIMD128 kernels and their table are one Typed Alien-S object, added to the text kernels below. No C unit
+;; remains here, since the core entry is the runtime build script.
 (def- wasm-components () -> (list (pair str (list (pair str str))))
   (list
-    (cons "text-kernels"
-          (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")))
+    (cons "text-kernels" nil)
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
           (list (cons (run-core) "")))
@@ -793,11 +793,10 @@
                  (list "--optimize-size"))
                 (t nil))))
 
-;; Keep full attention within its stack budget and compile the hot Wasm kernels for speed.
+;; Keep full attention within its stack budget.
 (def- e10-opt-flags ((src str)) -> (list str)
   (cond ((s/ends-with src "/ampk_ops_full_attn_s.als")
          (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768"))
-        ((s/starts-with src "ext/ml_mobile/wasm/") (list "-O2"))
         (t (list "-Os"))))
 
 ;; The script that joins the files of a unit for its target, or an empty string for a unit of one file.
@@ -1055,23 +1054,20 @@
                                      "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
          (proto-job (make-job "w32_proto" (mwb/protocol-cmd (mwb/protocol-source) proto-out)))
          (mem-job (make-job "w32_mem" (mwb/memory-cmd mem-out)))
-         (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
-         (rel-job (make-job "w32_rel" (list "build/alien" "--alien-s" "--allow-fp-simd" "--wasm-relaxed-simd"
-                                            "--hidden" "-O2" "--verify-ir" "--target" "wasm32-none"
-                                            "--file" "ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als" "--out-obj" rel-out)))
+         (fp-job (make-job "w32_fp" (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/wasm/build_wasm.aln" "simd128" fp-out)))
+         (rel-job (make-job "w32_rel" (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/wasm/build_wasm.aln" "relaxed" rel-out)))
          (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (tok-src wdir) (wt-names) nil nil nil))
          (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
          (cp-pair (plan-wasm-comp-jobs cl wdir all-comps 0 nil nil))
          (base-us (flatten-wasm (wasm-components)))
-         ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
-         (rel (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os -mrelaxed-simd"))
+         ;; Both tiers share these units. They differ only in their one kernel object, chosen at link time below.
          (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
                          (make-wasmprofile "speech" base-us (wasm-speech-exports) 400)
                          (make-wasmprofile "vision" base-us (wasm-vision-exports) 500)
                          (make-wasmprofile "full" base-us (wasm-full-exports) 600)))
-         (all-specs (append (wasm-target-specs profiles "simd128" rel)
-                            (wasm-target-specs profiles "relaxed" rel)
-                            (wasm-target-specs profiles "wasi" rel)))
+         (all-specs (append (wasm-target-specs profiles "simd128")
+                            (wasm-target-specs profiles "relaxed")
+                            (wasm-target-specs profiles "wasi")))
          (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
          (plan (make-wasmplan wdir (at e10 1) (at e10 2)
                               "w32_view" view-out "w32_layout" layout-out
@@ -1126,7 +1122,7 @@
            (nacc (if ok
                    (let* ((nm (profplan-name pp))
                           (speech (or (s/contains nm "speech") (s/contains nm "full")))
-                          (fpk (if (s/ends-with nm "_relaxed") (list fp rel) (list fp)))
+                          (fpk (list (if (s/ends-with nm "_relaxed") rel fp)))
                           (leaves (append (append fpk wleaves) (if speech wt (runtime-int wt))))
                           (all-o (append (reverse leaves) (unit-outs (profplan-units pp) nil)
                                          (e10-prof-objs e10 (profplan-prof pp)))))
@@ -1260,11 +1256,11 @@
 ;; One wasm32 profile module: units, exports, name, object index, and E10 profile.
 (struct WSpec (us (list (pair str str))) (exps (list str)) (name str) (idx i64) (prof str))
 
-;; One profile before adding the relaxed tier and the WASI exports.
+;; One profile before naming its tier and adding the WASI exports.
 (struct WasmProfile (name str) (units (list (pair str str))) (exports (list str)) (idx i64))
 
 ;; Preserve the original object indices, link order and per-target export lists.
-(def- wasm-target-specs ((profiles (list WasmProfile)) (target str) (rel (pair str str)))
+(def- wasm-target-specs ((profiles (list WasmProfile)) (target str))
   -> (list WSpec)
   (if (null profiles) nil
     (let* ((p (car profiles)) (name (wasmprofile-name p)) (us (wasmprofile-units p))
@@ -1272,9 +1268,9 @@
            (sp (cond
                  ((equal target "wasi")
                   (make-wspec us (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80) name))
-                 ((equal target "relaxed") (make-wspec (cons rel us) exports (cat name "_relaxed") (fx+ idx 40) name))
+                 ((equal target "relaxed") (make-wspec us exports (cat name "_relaxed") (fx+ idx 40) name))
                  (t (make-wspec us exports (cat name "_simd128") idx name)))))
-      (cons sp (wasm-target-specs (cdr profiles) target rel)))))
+      (cons sp (wasm-target-specs (cdr profiles) target)))))
 
 ;; Element i of a fixnum list.
 (def- at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1))))

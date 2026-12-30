@@ -414,7 +414,7 @@
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) (!io !fs !exec)
-    (append (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c")
+    (append (list "ext/ml_mobile/ampk_tier_i8mm.c")
             (cp/typed-probes (list "quant" "dots") dir "wasm32-none") (cp/probes (list "math" "words") dir)))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
@@ -439,16 +439,9 @@
                       (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir)))
            ;; C units without SIMD128 come with the scalar binary16 kernels.
            (leaves (if (null extra) "wasm32-scalar" "wasm32-none"))
-           ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
-           (tier (if relaxed
-                   (wasm-objs-ext cl opt (cat tag "-tier") (append extra (list "-mrelaxed-simd"))
-                                  (list "ext/ml_mobile/ampk_tier_wasm.c") dir nil)
-                   (cons nil nil)))
-           (objs (if (null (cdr tier))
-                   (wasm-objs-ext cl opt tag extra (wasm-srcs dir) dir (append (car tier) mem))
-                   tier))
+           (objs (wasm-objs-ext cl opt tag extra (wasm-srcs dir) dir mem))
            (err (cdr objs))
-           (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))
+           (wasm-fp (if (pairp extra) (list (tc/wasm-kernel-obj dir relaxed)) nil))
            (e10r (if (null err) (tc/build-e10-leaves-pfx leaves "rows" dir "khw32_") (cons err nil)))
            (lexp
              (s/split-ws

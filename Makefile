@@ -3038,8 +3038,9 @@ MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wext
 # One Typed Alien-S module: structural and META leaves, PLAN operation leaves, then the C ABI over both.
 MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
-MLM_UNITS := ampk_tier_wasm
-# No cold C units remain, so the audited archive rule below builds none (Section 7.1).
+# No cold C units remain, so the audited archive rule below builds none (Section 7.1). The Wasm32 tiers need
+# no unit either, since a native archive links neither and a Wasm32 module gets its kernels and table from
+# wasm/build_wasm.aln.
 MLM_COLD_UNITS :=
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
@@ -3133,7 +3134,7 @@ $(MLM_BUILD)/ampk_scalar_s.o: $(if $(MLM_HOST_ERR),check-ampk-host) \
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $@ \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 
-$(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
+$(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_i8mm.c $(MLM_FENV_SRC) $(MLM_FENV_CALL_SRC) \
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
@@ -3148,7 +3149,6 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
-	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
@@ -3204,7 +3204,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_run.aln $(MLM_WT_TARGET) full $(MLM_BUILD) \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	rm -f $@
-	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
+	$(AR) rcs $@ $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv_s.o $(MLM_BUILD)/ampk_fenv_call_s.o \
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \

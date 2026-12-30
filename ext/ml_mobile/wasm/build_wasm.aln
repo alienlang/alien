@@ -1,0 +1,30 @@
+#!/usr/bin/env alien-run
+;;; Build the Wasm32 kernels and dispatch table of one tier into one object: simd128|relaxed OUT.o [flags].
+;;; A pointer table names only leaves of its own compilation unit, so the relaxed object joins the SIMD128 leaves
+;;; that its tier borrows and carries both tables. A module therefore links exactly one of these objects, and the
+;;; CPU object's weak references tell it which. Only leaves that name a relaxed instruction contain one, so joining
+;;; the files can't put relaxed SIMD in the SIMD128 object, which never gets the flag either.
+
+(import sh :as sh)
+
+;; The forms of a table file as text, for the first n of them or for all of them.
+(def- forms-text ((forms (list any)) (n i64)) -> str
+  (if (or (null forms) (fx= n 0)) "" (cat (format-sexp (car forms)) "\n" (forms-text (cdr forms) (fx- n 1)))))
+
+;; Compile the tier's leaves and tables for speed, as every shipping link did before the tables moved here.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (tier (car args)) (out (cadr args)) (flags (cddr args))
+         (relaxed (equal tier "relaxed"))
+         (tables (parse-lisp (read-file "ext/ml_mobile/wasm/ampk_wasm_tiers_s.als"))))
+    (if (not (or relaxed (equal tier "simd128"))) (error (cat "build_wasm: unsupported tier " tier)))
+    (sh/with-temp-dir "ampk-wasm"
+      (lambda ((dir str))
+        (let* ((src (sh/path-join dir "wasm.als"))
+               (_ (write-file src (cat (read-file "ext/ml_mobile/wasm/ampk_wasm_fp_s.als")
+                                       (if relaxed (read-file "ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als") "")
+                                       (forms-text tables (if relaxed (len tables) 2)))))
+               (r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-O2"
+                                             "--verify-ir" "--target" "wasm32-none" "--file" src "--out-obj" out)
+                                       (if relaxed (list "--wasm-relaxed-simd") nil) flags) "")))
+          (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+          (at r 0))))))

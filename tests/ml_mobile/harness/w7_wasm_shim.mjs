@@ -24,7 +24,7 @@ if (c) {
   try {
     cw = c.memory.grow(pages) * 65536;
   } catch {
-    throw new Error('C11 Wasm allocation failed');
+    throw new Error('tier Wasm allocation failed');
   }
   ca = cw + capacity[0] + 64;
 }
@@ -57,8 +57,8 @@ function copy(n, m, nb) {
   }
   return n;
 }
-// Every other timer is the leaf of w7_wasm_timers.als with the name of the operation.
-const kernels = { w7: Object.fromEntries(w7), c11: { dot: cDot ?? (() => NaN) } };
+// Every other timer is a w7_wasm_timers.als leaf.
+const kernels = { w7: Object.fromEntries(w7), tier: { dot: cDot ?? (() => NaN) } };
 const leaves = timersPath === '-' ? {} : instantiate(timersPath, kernels);
 const timers = new Map(Object.entries({ ...leaves, copy }));
 const rowless = ['noop', 'gemv', 'bench_gemv_resident', 'c_gemv'];

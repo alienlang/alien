@@ -1,6 +1,6 @@
 ;;; CPU probe and tier table audits of the Typed Alien-S dispatch (runtime/ampk_cpu_s.als and the tier table files):
 ;;; the Linux and Apple feature queries against a scripted operating system on any host, the imports of every target
-;;; (the optional Wasm32 tiers weak, the rest strong), and each slot of each native tier table. Planted source mutants
+;;; (the optional Wasm32 tiers weak, the rest strong), and each slot of each native and Wasm32 tier table. Planted source mutants
 ;;; prove that both checks fail closed.
 (module kernel_builds.cpu_probe
   (export run-cpu-probe)
@@ -288,6 +288,89 @@
           (print-err (cat "[FAIL] cpu probe planted " label " on " tgt ": " (str bad) " mismatches, want " (str want))))
         (fx+ (if (fx= bad want) 0 1) (refused label want root lib (cdr tgts) dir od)))))
 
+  ;; The DATA relocations of a Wasm32 object as (offset type target), in the order llvm-objdump prints them. The
+  ;; kernel objects have no other DATA relocations, so this list is exactly their dispatch tables.
+  (def- wasm-data-relocs ((lines (list str)) (inside bool) (acc (list (vec any)))) -> (list (vec any))
+    (if (null lines) (reverse acc)
+      (let* ((ln (s/trim (car lines))) (ws (s/split-ws ln)))
+        (cond
+          ((s/starts-with ln "RELOCATION RECORDS")
+           (wasm-data-relocs (cdr lines) (equal ln "RELOCATION RECORDS FOR [DATA]:") acc))
+          ((and inside (fx= (len ws) 3) (not (equal (car ws) "OFFSET")))
+           (wasm-data-relocs (cdr lines) inside (cons (vec (hex-at (car ws) 0 0) (cadr ws) (nth 2 ws)) acc)))
+          (t (wasm-data-relocs (cdr lines) inside acc))))))
+
+  ;; Count the wrong kernel slots from k on in one Wasm32 table whose name sits at base, consuming its relocations.
+  ;; A code is w for the SIMD128 kernel and r for the relaxed one. The result pairs the count with what is left.
+  (def- check-wasm-slots ((tier str) (codes str) (bases (list str)) (k i64) (base i64) (rels (list (vec any)))
+                          (loud bool)) -> (pair i64 (list (vec any))) !io
+    (if (null bases) (cons 0 rels)
+      (let* ((want (cat "ampk_" (car bases) (if (equal (sub codes k (fx+ k 1)) "r") "_wasm_relaxed+0" "_wasm+0")))
+             (r (if (pairp rels) (car rels) (vec -1 "" "")))
+             (ok (and (fx= (at r 0) (fx+ base (fx* 4 (fx+ k 1))))
+                      (equal (at r 1) "R_WASM_TABLE_INDEX_I32") (equal (at r 2) want)))
+             (rest (check-wasm-slots tier codes (cdr bases) (fx+ k 1) base (if (pairp rels) (cdr rels) nil) loud)))
+        (if (and loud (not ok))
+          (print-err (cat "[FAIL] tier table " tier " slot " (car bases) ": '" (at r 2) "', want '" want "'\n")))
+        (cons (fx+ (if ok 0 1) (car rest)) (cdr rest)))))
+
+  ;; One Wasm32 table: a name relocation, then its 21 kernel slots at four bytes each.
+  (def- check-wasm-table ((tier str) (codes str) (rels (list (vec any))) (loud bool))
+    -> (pair i64 (list (vec any))) !io
+    (let* ((r (if (pairp rels) (car rels) (vec -1 "" "")))
+           (named (and (fx>= (at r 0) 0) (equal (at r 1) "R_WASM_MEMORY_ADDR_I32")
+                       (s/ends-with (at r 2) "+0") (not (s/starts-with (at r 2) "ampk_"))))
+           (slots (check-wasm-slots tier codes (slot-bases) 0 (at r 0) (if (pairp rels) (cdr rels) nil) loud)))
+      (if (and loud (not named)) (print-err (cat "[FAIL] tier table " tier ": no name relocation\n")))
+      (cons (fx+ (if named 0 1) (car slots)) (cdr slots))))
+
+  ;; Build one Wasm32 tier object in the tree at root and count its wrong table entries; -1 when a tool fails. The
+  ;; SIMD128 object holds its own 88-byte table alone, while the relaxed one holds both, since its tier borrows the
+  ;; SIMD128 A8 quantization, Q8_0 dots and f32 dot. Extra DATA relocations count as wrong too.
+  (def- audit-wasm-tables ((root str) (lib str) (tier str) (obj str) (od str) (loud bool)) -> i64 (!io !exec)
+    (let* ((relaxed (equal tier "relaxed"))
+           (b (sh/exec-cmd (list "env" "-C" root "build/alien-run" "--lib-dir" lib
+                                 "ext/ml_mobile/wasm/build_wasm.aln" tier obj) ""))
+           (t (sh/exec-cmd (list od "-t" obj) ""))
+           (r (sh/exec-cmd (list od "-r" obj) "")))
+      (if (not (and (fx= (at b 0) 0) (fx= (at t 0) 0) (fx= (at r 0) 0)))
+        (progn (print-err (cat "[FAIL] tier table build " tier ": " (at b 1) (at b 2) (at r 2))) -1)
+        (let* ((syms (at t 1))
+               (tables (and (s/contains syms "00000058 .hidden ampk_tier_wasm\n")
+                            (if relaxed (s/contains syms "00000058 .hidden ampk_tier_wasm_relaxed") (not (s/contains syms "ampk_tier_wasm_relaxed")))))
+               (simd (check-wasm-table "wasm_simd128" "wwwwwwwwwwwwwwwwwwwww"
+                                       (wasm-data-relocs (s/split-lines (at r 1)) nil nil) loud))
+               (rest (if relaxed
+                       (check-wasm-table "wasm_relaxed" "wwwwrwwrrwwrrrrrrrrrw" (cdr simd) loud)
+                       (cons 0 (cdr simd)))))
+          (if (and loud (not tables)) (print-err (cat "[FAIL] tier table " tier ": wrong table symbols\n")))
+          (fx+ (fx+ (if tables 0 1) (car simd)) (fx+ (car rest) (len (cdr rest))))))))
+
+  ;; The shipped Wasm32 tables, and a planted swap of two relaxed slots that the audit must refuse with exactly the
+  ;; two mismatches the swap makes. Its SIMD128 object stays clean, which proves the objects are separate.
+  (def- check-wasm-tables ((dir str) (od str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((lib (sh/path-join (here) "lib")) (root (cat dir "/tree-wasm"))
+           (simd (audit-wasm-tables (here) lib "simd128" (cat dir "/tables-simd128.o") od t))
+           (rel (audit-wasm-tables (here) lib "relaxed" (cat dir "/tables-relaxed.o") od t))
+           (copied (and (sh/mkdir-p (cat root "/ext"))
+                        (fx= (at (sh/exec-cmd (list "cp" "-R" "ext/ml_mobile" (cat root "/ext/ml_mobile")) "") 0) 0)
+                        (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join (here) "build") (cat root "/build")) "") 0) 0)))
+           (path (cat root "/ext/ml_mobile/wasm/ampk_wasm_tiers_s.als"))
+           (_ (if copied
+                (write-file path (mutate (read-file path)
+                                         (list (cons "(leaf-addr ampk_dot_q4_k_a8_256_wasm_relaxed)" "(leaf-addr swap)")
+                                               (cons "(leaf-addr ampk_dot_q6_k_a8_256_wasm_relaxed)"
+                                                     "(leaf-addr ampk_dot_q4_k_a8_256_wasm_relaxed)")
+                                               (cons "(leaf-addr swap)" "(leaf-addr ampk_dot_q6_k_a8_256_wasm_relaxed)"))))
+                (error "cpu probe: cannot copy sources")))
+           (bad (audit-wasm-tables root lib "relaxed" (cat dir "/mutant-relaxed.o") od nil))
+           (clean (audit-wasm-tables root lib "simd128" (cat dir "/mutant-simd128.o") od nil)))
+      (if (and (fx= bad 2) (fx= clean 0))
+        (print "[PASS] cpu probe planted swapped relaxed slots refused, and its SIMD128 object stays clean")
+        (print-err (cat "[FAIL] cpu probe planted swapped relaxed slots: " (str bad)
+                        " mismatches and " (str clean) " in SIMD128, want 2 and 0")))
+      (fx+ (if (and (fx= simd 0) (fx= rel 0)) 0 1) (if (and (fx= bad 2) (fx= clean 0)) 0 1))))
+
   ;; The object audits, which need llvm-nm and llvm-objdump.
   (def- run-objects ((dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")))
@@ -304,10 +387,12 @@
           (tables (check-tables (list "x86-64-none" "aarch64-none" "aarch64-linux-android" "aarch64-apple-darwin"
                                       "aarch64-apple-ios")
                                 dir od))
+          (wasm (check-wasm-tables dir od))
           (mutants (check-table-mutants (table-mutants) 0 dir od)))
       (if (fx= imports 0) (print "[PASS] cpu probe imports: each target asks its own operating system only"))
       (if (fx= tables 0) (print "[PASS] cpu probe tier tables: every slot of every native ELF and Mach-O table"))
-      (fx+ (fx+ imports tables) mutants)))
+      (if (fx= wasm 0) (print "[PASS] cpu probe Wasm32 tier tables: every 4-byte slot, one table in SIMD128 and both in relaxed"))
+      (fx+ (fx+ imports tables) (fx+ wasm mutants))))
 
   ;; All probe and table checks in a fresh directory under dir. Returns the failure and skip tally.
   (def run-cpu-probe ((dir str) (driver-src str) (os-src str)) -> i64 (!io !fs !fs-ro !exec)

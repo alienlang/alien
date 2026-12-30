@@ -34,10 +34,6 @@
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; Shipping wasm32 text units in exact size_report.aln link order: (src . opt).
-(def- wasm-text-spec () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")))
-
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
 (def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
   (if (null (member kind (list "valid" "stdout-fail" "stderr-fail" "midline-fail" "missing" "extra" "exit-mismatch")))
@@ -133,25 +129,6 @@
 ;; Convert one original check group's packed tally to the canonical worker counters.
 (def- check-counts ((tally i64)) -> (pair i64 i64)
   (cons (tc/fails-of tally) (tc/skips-of tally)))
-
-;; Preserve the per-source ISA flags and link order of the shipping tiers.
-(def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (out str))
-  -> (list str) !fs-ro
-  (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                   extra (list "-c" src "-o" out))))
-
-;; Submit one compiler job per source. Keep each basename for the mutation relinker.
-(def- compile-specs ((cl str) (units (list (pair str str))) (flags (list str)) (dir str) (tag str))
-  -> (list (vec any)) (!fs !fs-ro !exec)
-  (if (null units) nil
-    (let* ((unit (car units))
-           (src (car unit))
-           (name (cat tag "_" (sh/basename src) ".o"))
-           (out-dir (cat dir "/" name ".build"))
-           (_ (sh/mkdir-p out-dir))
-           (out (cat out-dir "/" name)))
-      (cons (vec out (compile-argv cl src (cdr unit) flags out) (list (cons "TMPDIR" out-dir)) nil 900)
-            (compile-specs cl (cdr units) flags dir tag)))))
 
 ;; Bind every compiler result to its submitted object, rejecting missing, extra or failed jobs.
 (def- compiled-objects ((specs (list (vec any))) (results (list (vec any))) (acc (list str)))
@@ -689,7 +666,7 @@
 ;; Other module inputs stay immutable; XXH64 builds already write only in their worker directory.
 (def- replay-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((tally (cond
-                 ((and (equal id "xxh64") (fx= (len args) 2)) (xh/wasm dir (car args) (cadr args)))
+                 ((and (equal id "xxh64") (fx= (len args) 1)) (xh/wasm dir (car args)))
                  ((and (member id (list "node" "bun")) (fx= (len args) 7))
                   (let ((ws (cat dir "/ampk_text_simd128.wasm")))
                     (write-file ws (read-file (nth 0 args)))
@@ -843,25 +820,17 @@
 
 ;; One setup slot compiles the original shipping matrix and checks every link and output.
 ;; It overlaps the oracle and preflight slots, never nesting a wider compiler pool.
-(def- build-shipping ((dir str) (cl str) (ld str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- build-shipping ((dir str) (ld str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((protocol (mwb/protocol-objs dir))
-         (flags (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
-         (simd (wasm-text-spec))
-         (ss (compile-specs cl simd flags dir "s"))
-         (rs (append (compile-specs cl (list (car simd)) (append flags (list "-mrelaxed-simd")) dir "rt")
-                     (compile-specs cl simd flags dir "r")))
-         (ready (split-results (sh/run-parallel 1 (append ss rs)) (len ss) nil))
-         (cs (compiled-objects ss (car ready) nil)) (cr (compiled-objects rs (cdr ready) nil))
          (ws (cat dir "/ampk_text_simd128.wasm")) (wf (cat dir "/ampk_protocol_test.wasm"))
          (wr (cat dir "/ampk_text_relaxed.wasm")) (ww (cat dir "/ampk_wasi_text.wasm"))
          (wg (cat dir "/ampk_wasi_shipping.wasm"))
          (base (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2")
-                       (cons (tc/wasm-fp-obj dir) (append (tc/run-objs "text" "wasm32-none" dir)
-                                                       (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))))
-         (e10 (let ((ce (or (cdr cs) (cdr cr))))
-                (if ce (cons ce nil) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_"))))
-         (so (append (car cs) protocol (cdr e10)))
-         (ro (append (car cr) protocol (cdr e10)))
+                       (append (tc/run-objs "text" "wasm32-none" dir)
+                                                       (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
+         (e10 (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_"))
+         (so (cons (tc/wasm-kernel-obj dir nil) (append protocol (cdr e10))))
+         (ro (cons (tc/wasm-kernel-obj dir t) (append protocol (cdr e10))))
          (ls (if (fx= (at (car e10) 0) 0)
                (sh/exec-cmd (cons ld (append base (wasm-exports) (list "-o" ws) so)) "") (car e10)))
          (lr (if (fx= (at ls 0) 0)
@@ -890,7 +859,7 @@
 ;; Completion counters are written only after all setup outputs have been validated.
 (def- setup-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((rc (cond ((and (equal id "oracle") (null args)) (build-oracle dir))
-                  ((and (equal id "build") (fx= (len args) 2)) (build-shipping dir (car args) (cadr args)))
+                  ((and (equal id "build") (fx= (len args) 1)) (build-shipping dir (car args)))
                   (t 1))))
     (h/finish-worker dir (list (cons rc 0)))))
 
@@ -947,12 +916,13 @@
   (let ((counts (h/tally-workers "wasm preflight" dir specs results (cons 0 0))))
     (h/add-counts counts (cons (missing-rejection-cases results) 0))))
 
-;; Build the three tiers and check the unmodified protocol before running caller mutations.
+;; Build the three tiers and check the unmodified protocol before running caller mutations. The shipping modules
+;; need no C compiler, since both tiers are Typed Alien-S, but the native oracle still links the I8MM unit.
 (def- suite ((dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld))
-         (builds (if (or (null cl) (null ld)) nil
+  (let* ((cc (tc/host-cc-p)) (ld (tc/find-wasm-ld))
+         (builds (if (or (not cc) (null ld)) nil
                    (list (h/worker-job (car (sys-argv)) dir "oracle" nil 1 1 nil)
-                         (h/worker-job (car (sys-argv)) dir "build" (list cl ld) 1 1 nil))))
+                         (h/worker-job (car (sys-argv)) dir "build" (list ld) 1 1 nil))))
          (specs (preflight-specs dir (preflight-names)))
          (pool (h/run-workers jobs (append builds specs)))
          (setup (split-results pool (len builds) nil))
@@ -970,12 +940,12 @@
        (if (fx> (car hosts) 0) (print-err "[FAIL] wasm: host probe checks failed") nil)
        (if (fx> (car checks) 0) (print-err "[FAIL] wasm: other preflight checks failed") nil)
        1)
-      ((or (null cl) (null ld))
-       (let* ((s0 (tc/skip "wasm import audit: wasm32 clang or wasm-ld not found"))
-              (s1 (tc/skip "wasm single memory.grow audit: wasm32 clang or wasm-ld not found"))
-              (s2 (tc/skip "wasm protocol + E2E under node: wasm32 clang or wasm-ld not found"))
-              (s3 (tc/skip "wasm protocol + E2E under bun: wasm32 clang or wasm-ld not found"))
-              (s4 (tc/skip "XXH64 leaf wasm32: wasm32 clang or wasm-ld not found"))
+      ((or (not cc) (null ld))
+       (let* ((s0 (tc/skip "wasm import audit: native C compiler or wasm-ld not found"))
+              (s1 (tc/skip "wasm single memory.grow audit: native C compiler or wasm-ld not found"))
+              (s2 (tc/skip "wasm protocol + E2E under node: native C compiler or wasm-ld not found"))
+              (s3 (tc/skip "wasm protocol + E2E under bun: native C compiler or wasm-ld not found"))
+              (s4 (tc/skip "XXH64 leaf wasm32: native C compiler or wasm-ld not found"))
               (tot (fx+ (fx+ f-art (fx+ s0 s1)) (fx+ (fx+ s2 s3) s4))))
          (if (fx> (tc/fails-of tot) 0)
            (progn (print-err "[FAIL] wasm: artifact check failed") 1)
@@ -1031,7 +1001,7 @@
                       (replay-args (list wf wr ww (cdr l-res) (cdr nh) vp ep))
                       (specs (list (h/worker-job (car (sys-argv)) dir "node" replay-args 1 1 "wasm protocol + E2E under node:")
                                    (h/worker-job (car (sys-argv)) dir "bun" replay-args 1 1 "wasm protocol + E2E under bun:")
-                                   (h/worker-job (car (sys-argv)) dir "xxh64" (list cl ld) 1 1 "XXH64 leaf")))
+                                   (h/worker-job (car (sys-argv)) dir "xxh64" (list ld) 1 1 "XXH64 leaf")))
                       (base (append lbase (protocol-exports)))
                       (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
                       (speculate (and (fx> jobs 1) (not (null nd))))

@@ -7,7 +7,7 @@
 ;;;   Q4_0/Q4_K nibble shifts, smmla, Wasm relaxed SIMD, runtime CPU dispatch).
 ;;; - Live ULP=0 bit-exact differential tests (memcmp on binary32 bits) + hostile FP env + benchmarks
 ;;;   against Typed Alien-S scalar (x86-64), scalar/neon/dotprod (AArch64 via qemu-aarch64),
-;;;   and ampk_tier_wasm.c (Wasm32 SIMD128 via node and bun).
+;;;   and the shipped SIMD128 tier (Wasm32 via node and bun).
 ;;; Usage: test_w7_kernels.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]
 
 (import common.mlm_harness :as h)
@@ -506,36 +506,28 @@
                    (progn (print-err (cat "[FAIL] w7 aarch64 qemu run (rc=" (str (at r1 0)) "," (str (at r2 0)) "," (str (at r3 0)) "): " (cat (at r1 2) (cat (at r2 2) (at r3 2)))))
                        1)))))))))))
 
-;; Link C11 ampk_tier_wasm.c with its Alien-S kernels, the Q8_0 row dot among them, as a standalone wasm32 module.
-;; Returns (path . status): SKIP only when clang/wasm-ld is missing; hard FAIL (status=1) on compile/link error.
-(def- build-c11-wasm ((dir str)) -> (pair str i64) (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang dir))
-        (ld (tc/find-wasm-ld)))
-    (cond
-      ((null cl) (cons "-" (tc/skip "w7 wasm32 c11 parity: wasm32-capable clang not found (set WASM_CC)")))
-      ((null ld) (cons "-" (tc/skip "w7 wasm32 c11 parity: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")))
-      (t
-       (let* ((obj (cat dir "/c11_wasm.o"))
-              (out (cat dir "/c11_w7.wasm"))
-              (c (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                               (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-msimd128"
-                                                     "-c" "ext/ml_mobile/ampk_tier_wasm.c" "-o" obj))) "")))
-         (if (not (fx= (at c 0) 0))
-           (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: compile failed: " (at c 2))) (cons "-" 1))
-           (let ((l (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=ampk_dot_q8_0_a8_32_wasm" "-o" out obj
-                                       (tc/wasm-fp-obj dir)) "")))
-             (if (not (fx= (at l 0) 0))
-               (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: link failed: " (at l 2))) (cons "-" 1))
-               (cons out 0)))))))))
+;; Link the shipped SIMD128 kernels, the Q8_0 row dot among them, as a standalone wasm32 module. It needs no C
+;; compiler now that the dispatch table lives in the same Typed Alien-S object.
+;; Returns (path . status): SKIP only when wasm-ld is missing; hard FAIL (status=1) on a link error.
+(def- build-tier-wasm ((dir str)) -> (pair str i64) (!io !fs !fs-ro !exec)
+  (let ((ld (tc/find-wasm-ld)))
+    (if (null ld)
+      (cons "-" (tc/skip "w7 wasm32 tier parity: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
+      (let* ((out (cat dir "/tier_w7.wasm"))
+             (l (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=ampk_dot_q8_0_a8_32_wasm" "-o" out
+                                   (tc/wasm-kernel-obj dir nil)) "")))
+        (if (not (fx= (at l 0) 0))
+          (progn (print-err (cat "[FAIL] w7 wasm32 tier parity: link failed: " (at l 2))) (cons "-" 1))
+          (cons out 0))))))
 
 ;; The kernels that the timing loops call, with their Wasm signatures, for the verifier.
 (def- timer-imports () -> str
   (string-join (list "w7.noop:i64->i64" "w7.copy_only:i32,i32,i64->i64" "w7.dot_row:i32,i32,i64->f32"
                      "w7.dot_row_nocopy:i32,i32,i64->f32" "w7.gemv:i32,i32,i64,i64,i32->i64"
                      "w7.bench_resident:i32,i32,i64,i64,i64,i64->f64" "w7.bench_gemv_resident:i32,i32,i64,i64,i64,i32->i64"
-                     "c11.dot:i32,i32,i32->f32") ","))
+                     "tier.dot:i32,i32,i32->f32") ","))
 
-;; Link the Alien-S timing loops into a Wasm module. Returns (path . status) like build-c11-wasm. Without wasm-ld
+;; Link the Alien-S timing loops into a Wasm module. Returns (path . status) like build-tier-wasm. Without wasm-ld
 ;; only the benchmark is skipped.
 (def- build-wasm-timers ((dir str)) -> (pair str i64) (!io !fs-ro !exec)
   (let ((ld (tc/find-wasm-ld)) (obj (cat dir "/w7_timers.o")) (out (cat dir "/w7_timers.wasm")))
@@ -555,11 +547,11 @@
           (progn (print-err (cat "[FAIL] w7 wasm32 timing loops: " (at l 2))) (cons "-" 1)))))))
 
 ;; Run Pure-Alien w7_wasm_test.aln via thin w7_wasm_shim.mjs under one JS engine (node or bun).
-(def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str) (c11-wasm str) (vec-file str)
+(def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str) (tier-wasm str) (vec-file str)
                        (extra-file str) (bench-bin str) (timers str) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
   (if (null eng)
     (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
-    (let ((rc (wwt/run-w7-wasm eng name (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin
+    (let ((rc (wwt/run-w7-wasm eng name (input-of "wasm-driver") al-wasm tier-wasm vec-file extra-file bench-bin
                                timers no-init bad-init)))
       (if (fx= rc 0)
         (progn (print (cat "[PASS] w7 wasm32 under " name ": canonical + ref_numerics vectors bit-exact ULP=0"
@@ -607,20 +599,20 @@
       (progn (print-err (cat "[FAIL] w7 compile " out ": " (at r 1) (at r 2))) 1))))
 
 ;; Preserve the separate verdicts of both Wasm builds, the auditor and each JS engine. There are six, and a seventh
-;; when the C11 module has no engine to run it. The "wasm" worker-job below expects that range.
+;; when the tier module has no engine to run it. The "wasm" worker-job below expects that range.
 (def- check-wasm ((root str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((al-w (object-path root "w7_lib.wasm"))
-         (c11-res (build-c11-wasm dir))
-         (c11-w (car c11-res))
+         (tier-res (build-tier-wasm dir))
+         (tier-w (car tier-res))
          (timers-res (build-wasm-timers dir))
          (timers (car timers-res))
          (f-wself (wwa/self-test-wasm-audit))
          (f-waud (wwa/run-wasm-binary-audits al-w (object-path root "w7_lib_named.wasm")
-                    c11-w (object-path root "w7_gaps.wasm")))
+                    tier-w (object-path root "w7_gaps.wasm")))
          (nd (sh/which "node"))
          (bn (sh/which "bun"))
-         (f-c11-eng (if (and (not (equal c11-w "-")) (null nd) (null bn))
-                      (tc/skip "w7 wasm32 c11 parity: neither node nor bun found")
+         (f-tier-eng (if (and (not (equal tier-w "-")) (null nd) (null bn))
+                      (tc/skip "w7 wasm32 tier parity: neither node nor bun found")
                       0))
          (no-init-w (cat dir "/w7_no_init.wasm"))
          (bad-init-w (cat dir "/w7_bad_init.wasm"))
@@ -629,10 +621,10 @@
          (vec-file (cat root "/dq8_vectors.txt"))
          (extra (cat root "/w7_wasm_extra.txt"))
          (bench (cat root "/w7_wasm_bench.bin"))
-         (f-wn (run-wasm-engine "node" nd al-w c11-w vec-file extra bench timers no-init-w bad-init-w))
-         (f-wb (run-wasm-engine "bun" bn al-w c11-w vec-file extra bench timers no-init-w bad-init-w)))
-    (append (list (cdr c11-res) (cdr timers-res) f-wself f-waud f-wn f-wb)
-            (if (fx= f-c11-eng 0) nil (list f-c11-eng)))))
+         (f-wn (run-wasm-engine "node" nd al-w tier-w vec-file extra bench timers no-init-w bad-init-w))
+         (f-wb (run-wasm-engine "bun" bn al-w tier-w vec-file extra bench timers no-init-w bad-init-w)))
+    (append (list (cdr tier-res) (cdr timers-res) f-wself f-waud f-wn f-wb)
+            (if (fx= f-tier-eng 0) nil (list f-tier-eng)))))
 
 ;; Pass the corrupt-pack inventory to each native worker without regenerating it.
 (def- pack-args ((cases (list (pair str str)))) -> (list str)

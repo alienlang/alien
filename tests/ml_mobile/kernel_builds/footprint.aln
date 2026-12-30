@@ -6,7 +6,7 @@
   (import harness.mlm_a64_audit :as a64)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (import kernel_builds.common :only (units wasm-units unit-name base-flags mk-flags skip cold-unit-p file-bytes))
+  (import kernel_builds.common :only (units unit-name base-flags mk-flags skip cold-unit-p file-bytes))
   (import kernel_builds.wasm :only (wasm-objs-tag wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
 
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
@@ -176,11 +176,11 @@
            (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag
                "-kernels-stripped.wasm"))))
            (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-           (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2" (tc/wasm-fp-obj dir)))
+           (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2" (tc/wasm-kernel-obj dir (equal tag "r"))))
            (wbase (append flags (list (cat dir "/ampk_wasm_s.o") (cat dir "/ampk_wasm_mem_s.o"))
                           (tc/runtime-leaves open-src "wasm32-none" dir nil)))
            (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
-           (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (wasm-units (equal tag "r")))
+           (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (units))
            (objs (lambda ((prof str)) -> (list str) (append (wasm-objs-tag us dir tag) (tc/run-objs prof "wasm32-none" dir))))
            (ko (wasm-objs-tag (kernel-units us) dir tag))
            (vls (tc/fp-link-wasm wbase (wasm-vision-exports) vws (objs "vision") e10 "vision"))

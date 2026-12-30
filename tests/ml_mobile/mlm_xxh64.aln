@@ -662,7 +662,7 @@
             "if(pi!==9)throw Error('pkg count '+pi);console.log(out.join('\\n'));\n")))
 
   ;; Link the shipping ampk_xxh64_e11_s.als leaf + runtime core into Wasm32 and run under Node.
-  (def- replay-wasm ((dir str) (cl str) (ld str) (node str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- replay-wasm ((dir str) (ld str) (node str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((wasm (cat dir "/xxh-leaf.wasm"))
            (c2 (sh/exec-cmd (append (list ld "--no-entry" "--gc-sections" "--export-table" "--growable-table"
                                     "--unresolved-symbols=ignore-all" "-z" "stack-size=131072"
@@ -725,12 +725,12 @@
       (fx+ fg (fx+ fa fq))))
 
   ;; Wasm entry: 260 Pure Alien golden checks + compiled shipping Wasm32 leaf under Node.
-  (def wasm ((dir str) (cl str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
+  (def wasm ((dir str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((fg (gate))
            (node (sh/which "node"))
            (fw
              (cond
                ((not (fx= fg 0)) 0)
-               (node (replay-wasm dir cl ld node))
+               (node (replay-wasm dir ld node))
                (t (tc/skip "XXH64 leaf wasm32: node unavailable")))))
       (fx+ fg fw))))
