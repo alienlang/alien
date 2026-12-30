@@ -2498,7 +2498,9 @@
 
 ;; The specification the table checks replay against, for a merge row inside the 2-6% hysteresis band.
 ;; Returns #(error current historical). A disclosed bit survives unless it clears a parents' OR, and a legacy
-;; bit loses peak_rss to the parents only when a retired entry already explains it historically alone.
+;; bit loses peak_rss to the parents only when a retired entry already explains it historically alone. With
+;; no retired metric in either parent the scopes hold identical metric sets, so a split peak_rss bit in a
+;; dual snapshot is unreachable and replay has to reject it rather than persist the invented pay-down.
 (def- ms-model ((ps MergeParents) (fm MergeForm)) -> (tuple str bool bool)
   (let* ((cur-req (ms-cur-req ps))
          (hist-req (ms-hist-req ps))
@@ -2516,6 +2518,8 @@
       ((and hist-req (not dh)) (vec e-hist nil nil))
       ((and dc (not dh))
        (vec "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket peak_rss" nil nil))
+      ((and (not (ms-present-p ps)) (not (equal dc dh)))
+       (vec "reconciled historical_pay_down_mode may differ from pay_down_mode on bucket peak_rss only when a retired metric is present" nil nil))
       (t (vec "" dc dh)))))
 
 ;; Every parent pair that differs in which side tracks the probe, which side regressed it, or which side an
@@ -2682,7 +2686,8 @@
        ",\"host_profile\":\"" (H-EPYC) "\",\"host_full\":\"" (H-EPYC)
        "\",\"workload_sha\":\"w111\",\"parent_shas\":["
        (if (fx> (len ps) 0) (cat "\"" ps "\"") "")
-       "],\"compile_insns\":{},\"compile_wall_us\":{},\"sizes\":{},\"mem\":" (mem2 ret mid)
+       "],\"compile_insns\":{},\"compile_wall_us\":{},\"sizes\":{},\"mem\":"
+       (if (fx> (len ret) 0) (mem2 ret mid) (cat "{\"" (M-MID) "\":" mid "}"))
        ",\"runtime_insns\":{},\"alloc_bytes\":{},\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}"))
 
 ;; Tests the two things the table cannot show on its own: the live ledger records row by row, and a real git
@@ -2719,7 +2724,30 @@
          (r5 (rec-v2-at repo dir bin (sh/path-join tmp "ret_g5.json") "\"workload_sha\":\"w111\""
                         (ms-report-rows "1050" "1030")))
          (chk-dir (bh-chk repo bin dir "--report-only"))
-         (peak (get-db-bucket (decode-stdout chk-dir) "peak_rss")))
+         (peak (get-db-bucket (decode-stdout chk-dir) "peak_rss"))
+         ;; 3) The same graph with identical metric sets and a supplied snapshot splitting peak_rss anyway.
+         ;;    No retired metric exists anywhere, so --record has to refuse it instead of persisting a
+         ;;    historical pay-down that a later retirement could disclose.
+         (ndir (init-pg-at repo tmp "w3_ret_git_noprobe"))
+         (_nbr (run-in repo ndir (list "git" "symbolic-ref" "HEAD" "refs/heads/main")))
+         (_nc1 (commit-pg-file repo ndir "c1.txt" "1\n" (norm-ts "2026-10" "01") "c1"))
+         (nh1 (git-head-sha repo ndir))
+         (_ns0 (run-in repo ndir (list "git" "checkout" "-q" "-b" "side")))
+         (_ns1 (commit-pg-file repo ndir "s1.txt" "2\n" (norm-ts "2026-10" "02") "s1"))
+         (nhs (git-head-sha repo ndir))
+         (_nm0 (run-in repo ndir (list "git" "checkout" "-q" "main")))
+         (_nc2 (commit-pg-file repo ndir "c2.txt" "3\n" (norm-ts "2026-10" "03") "c2"))
+         (nh2 (git-head-sha repo ndir))
+         (nmg (git-merge-ts repo ndir "side" (norm-ts "2026-10" "04") "merge side"))
+         (_nwl (write-rel ndir "bench/history/perf_guard.jsonl"
+                          (join-nl (list (ms-git-row "" "01" nh1 "" "1000")
+                                         (ms-git-row nh1 "02" nhs "" "1000")
+                                         (ms-git-row nh1 "03" nh2 "" "1000")))))
+         (nrmg (rec-v2-at repo ndir bin (sh/path-join tmp "ret_ngmg.json")
+                          (jcat "\"workload_sha\":\"w111\""
+                                (ms-snap-raw nil (ms-pd-map nil nil) (ms-hist-field (ms-pd-map t nil))))
+                          (cat "[{\"id\":\"" (M-MID) "\",\"value\":1030}]")))
+         (nledger (read-hist ndir "perf_guard.jsonl")))
     (bh-checks fails
       ("W3-81: every row of bench/history/perf_guard.jsonl records in order onto the rows before it"
        (and (fx> (length live) 300) (fx= (at replayed 0) (length live)) (fx= (len (at replayed 1)) 0)))
@@ -2730,7 +2758,13 @@
             (jtrue (j/jget-map snap "historical_pay_down_mode" (map)) "peak_rss")
             (jfalse peak "pay_down_mode")
             (jstr= peak "worst_metric" (M-MID))
-            (jnear peak "drift_pct" 3.0 1e-6))))))
+            (jnear peak "drift_pct" 3.0 1e-6)))
+      ("W3-83: --record refuses a supplied snapshot splitting peak_rss when no retired metric exists anywhere, and the ledger keeps only its three recorded rows"
+       (and (rc= nmg 0) (rc= nrmg 2)
+            (str-contains (at nrmg 2)
+                          "reconciled historical_pay_down_mode may differ from pay_down_mode on bucket peak_rss only when a retired metric is present")
+            (not (str-contains nledger "historical_pay_down_mode"))
+            (fx= (length (ms-decode-rows (split-lines nledger) nil)) 3))))))
 
 ;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
 (def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)

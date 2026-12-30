@@ -1530,8 +1530,11 @@
 
   ;; Checks the one relation the two scopes can stand in. The historical vector counts a superset of the
   ;; metrics, so it never drops a current bit, and the scopes differ only in peak_rss, so no other bucket
-  ;; may differ between them.
-  (def- merge-pd-scope-err ((bks (list str)) (cur (vec bool)) (hist (vec bool))) -> (? str)
+  ;; may differ between them. Peak_rss may differ only when a retired metric actually exists in a parent or
+  ;; the snapshot's metric maps: with identical metric sets the two scopes are the same scope, and a split
+  ;; bit would invent a historical pay-down that a later retirement could disclose and a later legacy merge
+  ;; could never clear.
+  (def- merge-pd-scope-err ((bks (list str)) (cur (vec bool)) (hist (vec bool)) (retired-seen bool)) -> (? str)
     (if (null bks)
       nil
       (let* ((k (car bks))
@@ -1539,9 +1542,11 @@
         (cond
           ((and (at cur idx) (not (at hist idx)))
            (cat "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket " k))
+          ((and (equal k "peak_rss") (not retired-seen) (not (equal (at cur idx) (at hist idx))))
+           "reconciled historical_pay_down_mode may differ from pay_down_mode on bucket peak_rss only when a retired metric is present")
           ((and (not (equal k "peak_rss")) (not (equal (at cur idx) (at hist idx))))
            (cat "reconciled historical_pay_down_mode may differ from pay_down_mode only on bucket peak_rss, not " k))
-          (t (merge-pd-scope-err (cdr bks) cur hist))))))
+          (t (merge-pd-scope-err (cdr bks) cur hist retired-seen))))))
 
   ;; Resolves a merge snapshot's two pay-down vectors from the parents' ORs (req-pd current, hist-req
   ;; historical). A parent pair stands in one of three states per bucket, because the historical scope counts
@@ -1571,7 +1576,7 @@
                                                       "historical_pay_down_mode" hist-req "historical" ci-active))
                   (serr (if (stringp (car r-hist))
                           (car r-hist)
-                          (merge-pd-scope-err (debt-bucket-names) (cdr r-cur) (cdr r-hist)))))
+                          (merge-pd-scope-err (debt-bucket-names) (cdr r-cur) (cdr r-hist) retired-seen))))
              (if (stringp serr)
                (vec serr req-pd hist-req)
                (vec nil (cdr r-cur) (cdr r-hist))))))
@@ -1861,7 +1866,8 @@
                                (j/jget-map snap "workload_shas" (map))
                                (j/jget-map snap "workload_sha" (map))))
                         ;; A retired entry in either parent or in any snapshot metric map is the only thing that
-                        ;; can make a legacy snapshot's peak_rss bit stale; resolve-merge-pay-down says when.
+                        ;; can split the two scopes or make a legacy snapshot's peak_rss bit stale;
+                        ;; resolve-merge-pay-down says when each applies.
                         (retired-seen (or (retired-key-in-keys-p (map-keys (at p1 0)))
                                           (retired-key-in-keys-p (map-keys (at p2 0)))
                                           (retired-key-in-keys-p (map-keys ebm))
