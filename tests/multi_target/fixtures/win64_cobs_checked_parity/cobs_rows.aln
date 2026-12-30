@@ -1,0 +1,726 @@
+;;; Print COBS and COBS/R validator, scanner, decoder and encoder rows.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes
+;;; and tails in observe. Those tails begin with the delimiter, data byte
+;;; or other byte that would complete a frame the span cuts short, so the
+;;; truncated and undelimited rows fail a bound that allows one byte at its
+;;; end and a look ahead that skips its end check. Every writer runs into
+;;; destinations filled with 170 and with 85, so each written byte differs
+;;; from at least one fill and a refusal has to leave both untouched.
+(import cobs_checked :as c)
+(import observe :as o)
+
+;; Show the documented constants and fresh metadata and scan records.
+(def- consts-row () -> nil !io
+  (o/row "cobs-consts"
+    (cat (o/join "," (list (str (c/COBS_FLAG_DELIMITED)) (str (c/COBS_MODE_STANDARD))
+                           (str (c/COBS_MODE_R)) (str (c/COBS_META_LEN))))
+         " meta=" (o/ints (c/cobs-meta-new)) " scan=" (o/ints (c/cobs-scan-new)))))
+
+;; Show a 12-slot meta, whose last two slots are 77 canaries, with the wrappers.
+(def- v-text ((b &u8-vec) (s i64) (e i64) (ml i64) (md i64) (mode i64) (f i64)) -> str
+  (cat (o/ints (c/cobs-validate-into b s e ml md mode f (i64-vec-make 12 77)))
+       " rc=" (str (c/cobs-validate b s e ml md mode f))
+       " ok=" (o/flag (c/cobs-valid? b s e ml md mode f))
+       " dlen=" (str (c/cobs-decoded-len b s e mode f))))
+
+;; Print one placed frame with explicit budgets and the span check.
+(def- vb ((name str) (text str) (mode i64) (f i64) (ml i64) (md i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml md mode f))))))
+
+;; Print one placed frame whose budgets do not bind.
+(def- v ((name str) (text str) (mode i64) (f i64)) -> nil !io (vb name text mode f 10000 10000))
+
+;; Show a streaming 12-slot meta with 77 canaries past slot 9.
+(def- st-text ((b &u8-vec) (s i64) (e i64) (ml i64) (md i64) (mode i64) (f i64)) -> str
+  (o/ints (c/cobs-validate-stream-into b s e ml md mode f (i64-vec-make 12 77))))
+
+;; Print one placed streaming frame with explicit budgets and the span check.
+(def- stb ((name str) (text str) (mode i64) (f i64) (ml i64) (md i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (st-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml md mode f))))))
+
+;; Print one placed streaming frame whose budgets do not bind.
+(def- st ((name str) (text str) (mode i64) (f i64)) -> nil !io (stb name text mode f 10000 10000))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- vspan ((name str) (text str) (s i64) (e i64) (ml i64) (md i64) (mode i64) (f i64)) -> nil !io
+  (let ((buf (o/unhex text)))
+    (o/row name (cat (v-text (o/vec-of buf) s e ml md mode f)
+                     " stream=" (st-text (o/vec-of buf) s e ml md mode f)
+                     " len=" (str (len buf))))))
+
+;; Print validate records of one exact length, filled with 77 first.
+(def- shortm ((name str) (text str) (n i64) (mode i64) (f i64)) -> nil !io
+  (let* ((src (o/unhex text)) (b (o/vec-of (cat "XYZ" src))) (e (fx+ 3 (len src))))
+    (o/row name
+      (cat (o/ints (c/cobs-validate-into b 3 e 10000 10000 mode f (i64-vec-make n 77)))
+           " stream=" (o/ints (c/cobs-validate-stream-into b 3 e 10000 10000 mode f
+                                                            (i64-vec-make n 77)))))))
+
+;; Print one placed block scan, whose output keeps two 77 canaries past slot 3.
+(def- nb ((name str) (text str) (pos i64) (mode i64) (f i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (o/ints (c/cobs-next-block-into (o/vec-of (cat pre src tail)) (fx+ 3 pos)
+                                                 (fx+ 3 (len src)) mode f
+                                                 (i64-vec-make 6 77))))))))
+
+;; Print one block scan on an exact buffer with a record of one length.
+(def- nbone ((name str) (text str) (pos i64) (e i64) (mode i64) (f i64) (n i64)) -> nil !io
+  (o/row name (o/ints (c/cobs-next-block-into (o/vec-of (o/unhex text)) pos e mode f
+                                              (i64-vec-make n 77)))))
+
+;; Collect block records newest first, with a step bound a stuck cursor hits.
+(def- blocks-from ((b &u8-vec) (pos i64) (e i64) (mode i64) (f i64) (left i64) (acc (list str)))
+  -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (c/cobs-next-block-into b pos e mode f (i64-vec-make 6 77)))
+           (acc2 (cons (o/ints m) acc)))
+      (if (fx= (i64-vec-ref m 3) 0) (blocks-from b (i64-vec-ref m 2) e mode f (fx- left 1) acc2)
+        acc2))))
+
+;; Print a count and each block record through exhaustion or the first error.
+(def- chain ((name str) (text str) (mode i64) (f i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let ((out (reverse (blocks-from (o/vec-of (cat pre src tail)) 3
+                                                  (fx+ 3 (len src)) mode f 12 nil))))
+                   (cat (str (length out)) ":" (o/join "|" out))))))))
+
+;; Print one zero-free encoded length.
+(def- elen ((name str) (n i64) (mode i64) (f i64)) -> nil !io
+  (o/row name (str (c/cobs-encoded-len n mode f))))
+
+;; Show an encoder check and destinations filled with 170 and with 85.
+(def- enc-text ((b &u8-vec) (s i64) (e i64) (ml i64) (mode i64) (f i64) (wp i64) (n i64) (dlen i64)) -> str
+  (cat "check=" (str (c/cobs-encode-check b s e ml mode f dlen wp))
+       " dst-a=" (o/hex (c/cobs-encode-into b s e ml mode f (u8-vec-make n 170) wp) 0 n)
+       " dst-b=" (o/hex (c/cobs-encode-into b s e ml mode f (u8-vec-make n 85) wp) 0 n)))
+
+;; Print one placed encoder case with the span check.
+(def- enc ((name str) (text str) (mode i64) (f i64) (ml i64) (wp i64) (n i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (enc-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml mode f wp n n))))))
+
+;; Print one encoder span of an exact buffer.
+(def- encspan ((name str) (text str) (s i64) (e i64) (ml i64) (mode i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (enc-text (o/vec-of (o/unhex text)) s e ml mode f wp n n)))
+
+;; Print one encoder check with a destination length no buffer here can hold.
+(def- echeck ((name str) (text str) (ml i64) (mode i64) (f i64) (dlen i64) (wp i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name (str (c/cobs-encode-check (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src))
+                                          ml mode f dlen wp)))))
+
+;; Show a decoder check and destinations filled with 170 and with 85.
+(def- dec-text ((b &u8-vec) (s i64) (e i64) (md i64) (mode i64) (f i64) (wp i64) (n i64) (dlen i64)) -> str
+  (cat "check=" (str (c/cobs-decode-check b s e md mode f dlen wp))
+       " dst-a=" (o/hex (c/cobs-decode-into b s e md mode f (u8-vec-make n 170) wp) 0 n)
+       " dst-b=" (o/hex (c/cobs-decode-into b s e md mode f (u8-vec-make n 85) wp) 0 n)))
+
+;; Print one placed decoder case with the span check.
+(def- dec ((name str) (text str) (mode i64) (f i64) (md i64) (wp i64) (n i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (dec-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) md mode f wp n n))))))
+
+;; Print one decoder span of an exact buffer.
+(def- decspan ((name str) (text str) (s i64) (e i64) (md i64) (mode i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (dec-text (o/vec-of (o/unhex text)) s e md mode f wp n n)))
+
+;; Print one decoder check with a destination length no buffer here can hold.
+(def- dcheck ((name str) (text str) (md i64) (mode i64) (f i64) (dlen i64) (wp i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name (str (c/cobs-decode-check (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src))
+                                          md mode f dlen wp)))))
+
+;; Show the streaming verdict and prefix destinations at both fills.
+(def- sdec-text ((b &u8-vec) (s i64) (e i64) (md i64) (mode i64) (f i64) (wp i64) (n i64)) -> str
+  (cat "rc=" (str (c/cobs-meta-rc (c/cobs-validate-stream-into b s e 100000 md mode f (c/cobs-meta-new))))
+       " dst-a=" (o/hex (c/cobs-decode-stream-into b s e md mode f (u8-vec-make n 170) wp) 0 n)
+       " dst-b=" (o/hex (c/cobs-decode-stream-into b s e md mode f (u8-vec-make n 85) wp) 0 n)))
+
+;; Print one placed streaming decoder case with the span check.
+(def- sdec ((name str) (text str) (mode i64) (f i64) (md i64) (wp i64) (n i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (sdec-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) md mode f wp n))))))
+
+;; Print one streaming decoder span of an exact buffer.
+(def- sdecspan ((name str) (text str) (s i64) (e i64) (md i64) (mode i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (sdec-text (o/vec-of (o/unhex text)) s e md mode f wp n)))
+
+;; Fill a vector from a list of slot values.
+(def- ivec-from ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold slot values in a vector of their count.
+(def- ivec ((xs (list i64))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Collect meta-get reads newest first.
+(def- mgets ((m &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i 10) acc (mgets m (fx+ i 1) (cons (str (c/cobs-meta-get m i)) acc))))
+
+;; Print the named accessors and meta-get for indexes -1 through 10. The
+;; vector itself never prints, because a forged slot may hold a value past
+;; the fixnum range that only the guarded accessors may look at.
+(def- arow ((name str) (m !i64-vec)) -> nil !io
+  (let ((out (reverse (mgets m -1 nil))))
+    (o/row name
+      (cat "named=" (o/join "," (list (str (c/cobs-meta-decoded-len m)) (str (c/cobs-meta-encoded-len m))
+                                       (str (c/cobs-meta-blocks m)) (str (c/cobs-meta-mode m))
+                                       (str (c/cobs-meta-flags m)) (str (c/cobs-meta-delimited m))
+                                       (str (c/cobs-meta-rc m)) (str (c/cobs-meta-err-offset m))))
+           " get=" (str (length out)) ":" (o/join "," out)))))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- errrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (c/cobs-err-msg rc))))
+
+;; Print one reusable-round probe, which adds 100 a round to 100000.
+(def- proberow ((name str) (n i64)) -> nil !io (o/row name (str (c/gc-probe n))))
+
+;; Standard frames, implicit zeros, and code edges.
+(def- validate-rows () -> nil !io
+  (consts-row)
+  (v "cobs-v-empty" "" 0 0)
+  (v "cobs-v-code0" "00" 0 0)
+  (v "cobs-v-code0-second" "0100" 0 0)
+  (v "cobs-v-one" "01" 0 0)
+  (v "cobs-v-one-one" "0101" 0 0)
+  (v "cobs-v-one3" "010101" 0 0)
+  (v "cobs-v-one5" "0101010101" 0 0)
+  (v "cobs-v-65" "0241" 0 0)
+  (v "cobs-v-65-one" "024101" 0 0)
+  (v "cobs-v-two" "034142" 0 0)
+  (v "cobs-v-two-one" "03414201" 0 0)
+  (v "cobs-v-implicit" "02410242" 0 0)
+  (v "cobs-v-implicit-one" "0241010242" 0 0)
+  (v "cobs-v-zeros-mid" "02410101024201" 0 0)
+  (v "cobs-v-code2" "0203" 0 0)
+  (v "cobs-v-code2-short1" "02" 0 0)
+  (v "cobs-v-code3" "030304" 0 0)
+  (v "cobs-v-code3-short1" "0303" 0 0)
+  (v "cobs-v-code4" "04030405" 0 0)
+  (v "cobs-v-code4-short1" "040304" 0 0)
+  (v "cobs-v-code5" "0503040506" 0 0)
+  (v "cobs-v-code5-short1" "05030405" 0 0)
+  (v "cobs-v-code17" "11030405060708090a0b0c0d0e0f101112" 0 0)
+  (v "cobs-v-code17-short1" "11030405060708090a0b0c0d0e0f1011" 0 0)
+  (v "cobs-v-code64" (cat "40030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041") 0 0)
+  (v "cobs-v-code64-short1" (cat "40030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40") 0 0)
+  (v "cobs-v-code128" (cat "80030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081") 0 0)
+  (v "cobs-v-code128-short1" (cat "80030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80") 0 0)
+  (v "cobs-v-code200" (cat "c8030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9") 0 0)
+  (v "cobs-v-code200-short1" (cat "c8030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8") 0 0)
+  (v "cobs-v-code253" (cat "fd030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0)
+  (v "cobs-v-code253-short1" (cat "fd030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0)
+  (v "cobs-v-code254" (cat "fe030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 0 0)
+  (v "cobs-v-code254-short1" (cat "fe030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0)
+  (v "cobs-v-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0))
+
+;; Standard frames, implicit zeros, and code edges.
+(def- validate-rows-2 () -> nil !io
+  (v "cobs-v-full-one" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01") 0 0)
+  (v "cobs-v-full-zero-raw" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01" "01") 0 0)
+  (v "cobs-v-full-plus1" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02" "41") 0 0)
+  (v "cobs-v-full2" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff" "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0)
+  (v "cobs-v-full2-plus" (cat "ff0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425" "262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445" "464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465" "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485" "868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5" "a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5" "c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5" "e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0102030405ff" "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526" "2728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546" "4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263646566" "6768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586" "8788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6" "a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6" "c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6" "e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01020304050341" "42") 0 0)
+  (v "cobs-v-full-short1" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0)
+  (v "cobs-v-full-short1-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0") 0 0)
+  (v "cobs-v-full-alone" "ff" 0 0)
+  (v "cobs-v-code254-alone" "fe" 0 0))
+
+;; Interior zeros and first-fault precedence.
+(def- validate-zero-rows () -> nil !io
+  (v "cobs-v-zero-first" "04004142" 0 0)
+  (v "cobs-v-zero-mid" "04410042" 0 0)
+  (v "cobs-v-zero-last" "04414200" 0 0)
+  (v "cobs-v-zero-full-last" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd00") 0 0)
+  (v "cobs-v-zero-full-first" (cat "ff0005060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2" "a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2" "c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2" "e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0102") 0 0)
+  (v "cobs-v-zero-code-after-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe00") 0 0)
+  (v "cobs-v-zero-trunc" "0a4100" 0 0)
+  (v "cobs-v-zero-trunc-at-end" "0a414200" 0 0)
+  (v "cobs-v-trunc-after-block" "02410a42" 0 0)
+  (v "cobs-v-zero-after-block" "024104420043" 0 0)
+  (v "cobs-v-code0-after-block" "0241000242" 0 0)
+  (v "cobs-v-trunc-254" (cat "fe0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829" "2a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474849" "4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263646566676869" "6a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878889" "8a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9" "aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9" "cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9" "eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01020304050607") 0 0)
+  (v "cobs-v-254-exact" (cat "fe0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272829" "2a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474849" "4a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263646566676869" "6a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80818283848586878889" "8a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9" "aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9" "cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9" "eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0102030405060708") 0 0)
+  (v "cobs-v-many-blocks" "0241034243010444454601010247" 0 0)
+  (v "cobs-v-all-codes-small" (cat "022a032b2c042c2d2e052d2e2f30062e2f303132072f30313233340830313233" "3435360931323334353637380a32333435363738393a0b333435363738393a3b" "3c") 0 0))
+
+;; Delimited framing and its missing or doubled terminator.
+(def- validate-delim-rows () -> nil !io
+  (v "cobs-d-valid" "024100" 0 1)
+  (v "cobs-d-missing" "0241" 0 1)
+  (v "cobs-d-empty" "" 0 1)
+  (v "cobs-d-empty-body" "00" 0 1)
+  (v "cobs-d-code0" "0000" 0 1)
+  (v "cobs-d-one" "0100" 0 1)
+  (v "cobs-d-one-one" "010100" 0 1)
+  (v "cobs-d-double" "02410000" 0 1)
+  (v "cobs-d-trunc" "0a4100" 0 1)
+  (v "cobs-d-trunc-zero" "0a41004200" 0 1)
+  (v "cobs-d-zero-inside" "0441004200" 0 1)
+  (v "cobs-d-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe00") 0 1)
+  (v "cobs-d-full-missing" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 1)
+  (v "cobs-d-full-short1" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd00") 0 1)
+  (v "cobs-d-full-short-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa000") 0 1)
+  (v "cobs-d-implicit" "0241024200" 0 1)
+  (v "cobs-d-body-zero-only2" "010000" 0 1))
+
+;; COBS/R final blocks at the code-versus-remaining edge.
+(def- validate-r-rows () -> nil !io
+  (v "cobs-r-single2" "02" 1 0)
+  (v "cobs-r-single255" "ff" 1 0)
+  (v "cobs-r-single1" "01" 1 0)
+  (v "cobs-r-3-65" "0341" 1 0)
+  (v "cobs-r-3-65-66-std" "034142" 1 0)
+  (v "cobs-r-4-65-66" "044142" 1 0)
+  (v "cobs-r-5-65" "0541" 1 0)
+  (v "cobs-r-after-block" "02410942" 1 0)
+  (v "cobs-r-after-ones" "0101074243" 1 0)
+  (v "cobs-r-zero-first" "090041" 1 0)
+  (v "cobs-r-zero-last" "094100" 1 0)
+  (v "cobs-r-delim" "054100" 1 1)
+  (v "cobs-r-missing-delim" "0541" 1 1)
+  (v "cobs-r-code0" "00" 1 0)
+  (v "cobs-r-254std" (cat "fe030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 1 0)
+  (v "cobs-r-255-rem254" (cat "ff030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 1 0)
+  (v "cobs-r-255-full" (cat "ff030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01") 1 0)
+  (v "cobs-r-255-rem254-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0") 1 0)
+  (v "cobs-r-rem1-eq" "01" 1 0)
+  (v "cobs-r-rem1-plus1" "02" 1 0)
+  (v "cobs-r-rem2-eq" "0214" 1 0)
+  (v "cobs-r-rem2-plus1" "0314" 1 0)
+  (v "cobs-r-rem3-eq" "031415" 1 0)
+  (v "cobs-r-rem3-plus1" "041415" 1 0)
+  (v "cobs-r-rem10-eq" "0a1415161718191a1b1c" 1 0)
+  (v "cobs-r-rem10-plus1" "0b1415161718191a1b1c" 1 0)
+  (v "cobs-r-rem100-eq" (cat "641415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132" "333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152" "535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172" "73747576") 1 0)
+  (v "cobs-r-rem100-plus1" (cat "651415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132" "333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152" "535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172" "73747576") 1 0)
+  (v "cobs-r-std-final-b-eq-k1" "034103" 1 0)
+  (v "cobs-r-full-then-r" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe08" "4142") 1 0)
+  (v "cobs-r-delim-double" "05410000" 1 1))
+
+;; Wire and decoded budgets at exact and one-past values.
+(def- validate-budget-rows () -> nil !io
+  (vb "cobs-b-ml-exact" "034142" 0 0 3 100)
+  (vb "cobs-b-ml-short" "034142" 0 0 2 100)
+  (vb "cobs-b-ml0-empty" "" 0 0 0 100)
+  (vb "cobs-b-ml0-one" "01" 0 0 0 100)
+  (vb "cobs-b-ml-beats-zero" "0000" 0 0 1 100)
+  (vb "cobs-b-ml-delim-exact" "024100" 0 1 3 100)
+  (vb "cobs-b-ml-delim-short" "024100" 0 1 2 100)
+  (vb "cobs-b-md-exact" "034142" 0 0 100 2)
+  (vb "cobs-b-md-short" "034142" 0 0 100 1)
+  (vb "cobs-b-md0-one" "01" 0 0 100 0)
+  (vb "cobs-b-md0-ones" "0101" 0 0 100 0)
+  (vb "cobs-b-md1-ones" "0101" 0 0 100 1)
+  (vb "cobs-b-md-implicit1" "02410242" 0 0 100 1)
+  (vb "cobs-b-md-implicit2" "02410242" 0 0 100 2)
+  (vb "cobs-b-md-implicit3" "02410242" 0 0 100 3)
+  (vb "cobs-b-md-trunc-fits" "0a41" 0 0 100 9)
+  (vb "cobs-b-md-trunc-over" "0a41" 0 0 100 8)
+  (vb "cobs-b-md-full-trunc-fits" "ff0102030405060708090a" 0 0 1000 254)
+  (vb "cobs-b-md-full-trunc-over" "ff0102030405060708090a" 0 0 1000 253)
+  (vb "cobs-b-md-full-exact" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0 1000 254)
+  (vb "cobs-b-md-full-short" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0 1000 253)
+  (vb "cobs-b-md-zero-beats" "0a4100" 0 0 100 1)
+  (vb "cobs-b-md-r-exact" "0541" 1 0 100 2)
+  (vb "cobs-b-md-r-short" "0541" 1 0 100 1)
+  (vb "cobs-b-md-r-zero-beats" "0900" 1 0 100 0)
+  (vb "cobs-b-md-second-block" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02" "41") 0 0 1000 254)
+  (vb "cobs-b-md-second-ok" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02" "41") 0 0 1000 255)
+  (vb "cobs-b-both-tight" "034142" 0 0 3 2))
+
+;; Streaming prefixes, pending finals, and minimum completions.
+(def- stream-rows () -> nil !io
+  (stb "cobs-s-empty-ml0" "" 0 0 0 100)
+  (stb "cobs-s-empty-ml1" "" 0 0 1 100)
+  (stb "cobs-s-empty-d-ml1" "" 0 1 1 100)
+  (stb "cobs-s-empty-d-ml2" "" 0 1 2 100)
+  (st "cobs-s-empty" "" 0 0)
+  (st "cobs-s-empty-d" "" 0 1)
+  (st "cobs-s-complete" "0241" 0 0)
+  (st "cobs-s-complete-r" "0541" 1 0)
+  (st "cobs-s-trunc" "0a41" 0 0)
+  (stb "cobs-s-trunc-ml-exact" "0a41" 0 0 10 100)
+  (stb "cobs-s-trunc-ml-short" "0a41" 0 0 9 100)
+  (stb "cobs-s-trunc-md-exact" "0a41" 0 0 100 9)
+  (stb "cobs-s-trunc-md-over" "0a41" 0 0 100 8)
+  (stb "cobs-s-trunc-both-over" "0a41" 0 0 9 8)
+  (st "cobs-s-trunc-zero" "0a4100" 0 0)
+  (st "cobs-s-trunc-after" "02410a42" 0 0)
+  (stb "cobs-s-trunc-after-ml" "02410a42" 0 0 12 100)
+  (stb "cobs-s-trunc-after-ml-short" "02410a42" 0 0 11 100)
+  (st "cobs-s-full-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0)
+  (stb "cobs-s-full-trunc-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0") 0 0 10000 253)
+  (stb "cobs-s-full-trunc-ml" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0 255 1000)
+  (stb "cobs-s-full-trunc-ml-short" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0 254 1000)
+  (st "cobs-s-code0" "00" 0 0)
+  (st "cobs-s-one" "01" 0 0)
+  (st "cobs-s-pend-std" "0241" 0 1)
+  (stb "cobs-s-pend-std-ml" "0241" 0 1 3 100)
+  (stb "cobs-s-pend-std-ml-short" "0241" 0 1 2 100)
+  (st "cobs-s-pend-one" "024101" 0 1)
+  (st "cobs-s-pend-one-only" "01" 0 1)
+  (st "cobs-s-pend-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 1)
+  (st "cobs-s-pend-r" "0541" 1 1)
+  (st "cobs-s-pend-r-after" "02410942" 1 1)
+  (stb "cobs-s-pend-r-ml-short" "0541" 1 1 2 100)
+  (stb "cobs-s-pend-trunc-ml" "0a41" 0 1 11 100)
+  (stb "cobs-s-pend-trunc-ml-short" "0a41" 0 1 10 100)
+  (st "cobs-s-pend-trunc-zero" "0a410042" 0 1))
+
+;; Streaming prefixes, pending finals, and minimum completions.
+(def- stream-rows-2 () -> nil !io
+  (st "cobs-s-pend-full-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 1)
+  (stb "cobs-s-pend-full-trunc-ml" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 1 256 1000)
+  (stb "cobs-s-pend-full-trunc-short" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 1 255 1000)
+  (st "cobs-s-terminated-trunc" "0a4100" 0 1)
+  (st "cobs-s-terminated-zero" "0441004200" 0 1)
+  (st "cobs-s-terminated-full-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122" "232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142" "434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162" "636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182" "838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa000") 0 1)
+  (st "cobs-s-empty-body" "00" 0 1)
+  (st "cobs-s-delim-valid" "024100" 0 1)
+  (st "cobs-s-pend-implicit" "02410242" 0 1)
+  (stb "cobs-s-consumed-over" "0a4142" 0 0 2 100)
+  (stb "cobs-s-md-pend-r-over" "02410942" 1 1 100 3)
+  (stb "cobs-s-md-pend-r-exact" "02410942" 1 1 100 4))
+
+;; Caller arguments, span edges, and short metadata.
+(def- span-rows () -> nil !io
+  (vspan "cobs-x-window" "0909024109" 2 4 10000 10000 0 0)
+  (vspan "cobs-x-start-neg" "0909024109" -1 4 10000 10000 0 0)
+  (vspan "cobs-x-end-neg" "0909024109" 0 -1 10000 10000 0 0)
+  (vspan "cobs-x-reversed" "0909024109" 4 2 10000 10000 0 0)
+  (vspan "cobs-x-end-past" "0909024109" 2 6 10000 10000 0 0)
+  (vspan "cobs-x-empty-at-end" "0909024109" 5 5 10000 10000 0 0)
+  (vspan "cobs-x-empty-at-0" "0909024109" 0 0 10000 10000 0 0)
+  (vspan "cobs-x-start-past" "0909024109" 6 6 10000 10000 0 0)
+  (vspan "cobs-x-ml-neg" "0909024109" 2 4 -1 10000 0 0)
+  (vspan "cobs-x-md-neg" "0909024109" 2 4 10000 -1 0 0)
+  (vspan "cobs-x-mode-neg" "0909024109" 2 4 10000 10000 -1 0)
+  (vspan "cobs-x-mode2" "0909024109" 2 4 10000 10000 2 0)
+  (vspan "cobs-x-flags-neg" "0909024109" 2 4 10000 10000 0 -1)
+  (vspan "cobs-x-flags2" "0909024109" 2 4 10000 10000 0 2)
+  (vspan "cobs-x-mode-max" "0909024109" 2 4 10000 10000 1152921504606846975 0)
+  (vspan "cobs-x-flags-min" "0909024109" 2 4 10000 10000 0 -1152921504606846976)
+  (vspan "cobs-x-ml-max" "0909024109" 2 4 1152921504606846975 1152921504606846975 0 0)
+  (vspan "cobs-x-ml-min" "0909024109" 2 4 -1152921504606846976 10000 0 0)
+  (vspan "cobs-x-start-min" "0909024109" -1152921504606846976 4 10000 10000 0 0)
+  (vspan "cobs-x-end-max" "0909024109" 2 1152921504606846975 10000 10000 0 0)
+  (vspan "cobs-x-delim-window" "0902410009" 1 4 10000 10000 0 1)
+  (shortm "cobs-x-meta0" "0241" 0 0 0)
+  (shortm "cobs-x-meta1" "0241" 1 0 0)
+  (shortm "cobs-x-meta9" "0241" 9 0 0)
+  (shortm "cobs-x-meta10" "0241" 10 0 0)
+  (shortm "cobs-x-meta11" "0241" 11 0 0)
+  (shortm "cobs-x-meta9-badflags" "0241" 9 0 2)
+  (shortm "cobs-x-meta9-trunc" "0a41" 9 0 0)
+  (shortm "cobs-x-meta10-r" "0541" 10 1 0))
+
+;; Single blocks, pending finals, and cursor chains.
+(def- block-rows () -> nil !io
+  (nb "cobs-n-std" "0341420243" 0 0 0)
+  (nb "cobs-n-std-final" "034142" 0 0 0)
+  (nb "cobs-n-one-mid" "010241" 0 0 0)
+  (nb "cobs-n-one-final" "024101" 2 0 0)
+  (nb "cobs-n-full-mid" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01") 0 0 0)
+  (nb "cobs-n-full-final" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0 0)
+  (nb "cobs-n-full-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0 0)
+  (nb "cobs-n-full-trunc-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112") 0 0 0)
+  (nb "cobs-n-trunc" "0a41" 0 0 0)
+  (nb "cobs-n-trunc-zero" "0a4100" 0 0 0)
+  (nb "cobs-n-zero" "04410042" 0 0 0)
+  (nb "cobs-n-code0" "00" 0 0 0)
+  (nb "cobs-n-r-single" "07" 0 1 0)
+  (nb "cobs-n-r-multi" "094142" 0 1 0)
+  (nb "cobs-n-r-zero" "094100" 0 1 0)
+  (nb "cobs-n-r-pend" "0941" 0 1 1)
+  (nb "cobs-n-pend-bounded" "02410242" 0 0 1)
+  (nb "cobs-n-pend-final" "02410242" 2 0 1)
+  (nb "cobs-n-pend-one" "01" 0 0 1)
+  (nb "cobs-n-pend-one-bounded" "010241" 0 0 1)
+  (nb "cobs-n-pend-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0 1)
+  (nb "cobs-n-pend-full-bounded" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01") 0 0 1)
+  (nb "cobs-n-pend-full-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 0 0 1)
+  (nb "cobs-n-pend-full-trunc-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112") 0 0 1)
+  (nb "cobs-n-pend-trunc" "0a41" 0 0 1)
+  (nb "cobs-n-term-trunc-full-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f10111200") 0 0 1)
+  (nb "cobs-n-delim-final" "024100" 0 0 1)
+  (nbone "cobs-n-pos-end" "0241" 2 2 0 0 6)
+  (nbone "cobs-n-pos-delim" "024100" 2 3 0 1 6)
+  (nbone "cobs-n-empty" "" 0 0 0 0 6)
+  (nbone "cobs-n-bad-pos" "0241" -1 2 0 0 6)
+  (nbone "cobs-n-bad-end" "0241" 0 3 0 0 6)
+  (nbone "cobs-n-bad-mode" "0241" 0 2 2 0 6)
+  (nbone "cobs-n-bad-flags" "0241" 0 2 0 2 6)
+  (nbone "cobs-n-out0" "0241" 0 2 0 0 0)
+  (nbone "cobs-n-out3" "0241" 0 2 0 0 3))
+
+;; Single blocks, pending finals, and cursor chains.
+(def- block-rows-2 () -> nil !io
+  (nbone "cobs-n-out4" "0241" 0 2 0 0 4)
+  (nbone "cobs-n-out5" "0241" 0 2 0 0 5)
+  (chain "cobs-c-std" "0241034243010244" 0 0)
+  (chain "cobs-c-delim" "024103424300" 0 1)
+  (chain "cobs-c-r" "0241094243" 1 0)
+  (chain "cobs-c-ones" "010101" 0 0)
+  (chain "cobs-c-error-mid" "0241044200430244" 0 0)
+  (chain "cobs-c-pend" "02410242" 0 1)
+  (chain "cobs-c-pend-r" "02410942" 1 1)
+  (chain "cobs-c-full-short" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02" "41") 0 0)
+  (chain "cobs-c-empty" "" 0 0)
+  (chain "cobs-c-trunc-mid" "02410a42" 0 0))
+
+;; Canonical encoding in both modes, with exact room.
+(def- encode-rows () -> nil !io
+  (elen "cobs-elen0" 0 0 0)
+  (elen "cobs-elen1" 1 0 0)
+  (elen "cobs-elen2" 2 0 0)
+  (elen "cobs-elen253" 253 0 0)
+  (elen "cobs-elen254" 254 0 0)
+  (elen "cobs-elen255" 255 0 0)
+  (elen "cobs-elen507" 507 0 0)
+  (elen "cobs-elen508" 508 0 0)
+  (elen "cobs-elen509" 509 0 0)
+  (elen "cobs-elen762" 762 0 0)
+  (elen "cobs-elen1000" 1000 0 0)
+  (elen "cobs-elen0-d" 0 0 1)
+  (elen "cobs-elen254-rd" 254 1 1)
+  (elen "cobs-elen-neg" -1 0 0)
+  (elen "cobs-elen-mode2" 10 2 0)
+  (elen "cobs-elen-flags2" 10 0 2)
+  (elen "cobs-elen-max-exact" 1148400243804467182 0 0)
+  (elen "cobs-elen-max-over" 1148400243804467183 0 0)
+  (elen "cobs-elen-maxf" 1152921504606846975 0 0)
+  (elen "cobs-elen-minf" -1152921504606846976 0 0)
+  (enc "cobs-e-empty" "" 0 0 10000 0 3)
+  (enc "cobs-e-empty-d" "" 0 1 10000 0 4)
+  (enc "cobs-e-empty-d-wp3" "" 0 1 10000 3 5)
+  (enc "cobs-e-empty-wp3" "" 0 0 10000 3 5)
+  (enc "cobs-e-empty-r" "" 1 0 10000 0 3)
+  (enc "cobs-e-zero" "00" 0 0 10000 0 4)
+  (enc "cobs-e-zero2" "0000" 0 0 10000 0 5)
+  (enc "cobs-e-zero-r" "00" 1 0 10000 0 4)
+  (enc "cobs-e-65" "41" 0 0 10000 0 4)
+  (enc "cobs-e-1-r" "01" 1 0 10000 0 4)
+  (enc "cobs-e-2-r" "02" 1 0 10000 0 3)
+  (enc "cobs-e-255-r" "ff" 1 0 10000 0 3)
+  (enc "cobs-e-65-zero" "4100" 0 0 10000 0 5)
+  (enc "cobs-e-zero-65" "0041" 0 0 10000 0 5)
+  (enc "cobs-e-two" "4142" 0 0 10000 0 5)
+  (enc "cobs-e-two-r" "4142" 1 0 10000 0 4))
+
+;; Canonical encoding in both modes, with exact room.
+(def- encode-rows-2 () -> nil !io
+  (enc "cobs-e-b-eq-k" "4102" 1 0 10000 0 5)
+  (enc "cobs-e-b-eq-k1" "4103" 1 0 10000 0 4)
+  (enc "cobs-e-trail-zero-r" "414200" 1 0 10000 0 6)
+  (enc "cobs-e-zero-then-r" "004142" 1 0 10000 0 5)
+  (enc "cobs-e-mixed" "0b00162100002c003742" 0 0 10000 0 13)
+  (enc "cobs-e-mixed-r" "0b00162100002c003742" 1 0 10000 0 12)
+  (enc "cobs-e-mixed-d" "0b00162100002c" 0 1 10000 0 11)
+  (enc "cobs-e-253" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc8") 0 0 10000 0 256)
+  (enc "cobs-e-253-r-nosave" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd") 1 0 10000 0 256)
+  (enc "cobs-e-253-r-save" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfe") 1 0 10000 0 255)
+  (enc "cobs-e-254" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdc8") 0 0 10000 0 257)
+  (enc "cobs-e-254-r-nosave" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 1 0 10000 0 257)
+  (enc "cobs-e-254-r-save" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdff") 1 0 10000 0 256)
+  (enc "cobs-e-255run" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfec8") 0 0 10000 0 259)
+  (enc "cobs-e-255-r-nosave" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01") 1 0 10000 0 259)
+  (enc "cobs-e-255-r-save" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02") 1 0 10000 0 258)
+  (enc "cobs-e-508" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01" "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc8") 0 0 10000 0 512)
+  (enc "cobs-e-508-r" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01" "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcff") 1 0 10000 0 511)
+  (enc "cobs-e-509" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff01" "02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdc8") 0 0 10000 0 514)
+  (enc "cobs-e-254-zero" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe00") 0 0 10000 0 259)
+  (enc "cobs-e-254-zero-65" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe0041") 0 0 10000 0 260)
+  (enc "cobs-e-253-zero" (cat "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20" "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40" "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60" "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80" "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0" "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0" "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0" "e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd00") 0 0 10000 0 257)
+  (enc "cobs-e-all-bytes" (cat "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 0 0 10000 0 260)
+  (enc "cobs-e-all-bytes-r" (cat "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 1 0 10000 0 259)
+  (enc "cobs-e-desc" (cat "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0" "dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0" "bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7a6a5a4a3a2a1a0" "9f9e9d9c9b9a999897969594939291908f8e8d8c8b8a89888786858483828180" "7f7e7d7c7b7a797877767574737271706f6e6d6c6b6a69686766656463626160" "5f5e5d5c5b5a595857565554535251504f4e4d4c4b4a49484746454443424140" "3f3e3d3c3b3a393837363534333231302f2e2d2c2b2a29282726252423222120" "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100") 0 0 10000 0 260)
+  (enc "cobs-e-zeros-runs" (cat "0102030405060708090a0000000708090a0b0c0d0e0f10111213141516171819" "1a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30313233343536373839" "3a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253545556575859" "5a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879" "7a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293949596979899" "9a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9" "babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9" "dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9" "fafbfcfdfeff0102030405004142") 0 0 10000 0 274)
+  (enc "cobs-e-exact-wp3" "410042" 0 0 10000 3 7)
+  (enc "cobs-e-short-wp3" "410042" 0 0 10000 3 6)
+  (enc "cobs-e-exact-wp0" "410042" 0 0 10000 0 4)
+  (enc "cobs-e-ml-exact" "410042" 0 0 4 0 10)
+  (enc "cobs-e-ml-short" "410042" 0 0 3 0 10)
+  (enc "cobs-e-ml-beats-room" "410042" 0 0 3 0 3)
+  (enc "cobs-e-ml0" "" 0 0 0 0 4)
+  (enc "cobs-e-dst0" "" 0 0 10000 0 0)
+  (enc "cobs-e-wp-end" "41" 0 0 10000 4 4)
+  (enc "cobs-e-delim-exact" "41" 0 1 10000 2 5))
+
+;; Canonical encoding in both modes, with exact room.
+(def- encode-rows-3 () -> nil !io
+  (enc "cobs-e-r-exact" "4142" 1 0 10000 1 3)
+  (encspan "cobs-e-bad-span" "4142" 0 3 10000 0 0 0 12)
+  (encspan "cobs-e-bad-wp-neg" "41" 0 1 10000 0 0 -1 12)
+  (encspan "cobs-e-bad-wp-past" "41" 0 1 10000 0 0 13 12)
+  (encspan "cobs-e-bad-mode" "41" 0 1 10000 2 0 0 12)
+  (encspan "cobs-e-bad-flags" "41" 0 1 10000 0 -1 0 12)
+  (encspan "cobs-e-ml-neg" "41" 0 1 -1 0 0 0 12)
+  (encspan "cobs-e-window" "090941004209" 2 5 10000 0 0 0 12)
+  (echeck "cobs-e-check-max-dlen" "410042" 10000 0 0 1152921504606846975 0)
+  (echeck "cobs-e-check-wp-max" "41" 10000 0 0 1152921504606846975 1152921504606846975)
+  (echeck "cobs-e-check-dlen-neg" "41" 10000 0 0 -1 0)
+  (echeck "cobs-e-check-ml-max" "410042" 1152921504606846975 0 0 100 0))
+
+;; One-shot decoding and refusals that leave room untouched.
+(def- decode-rows () -> nil !io
+  (dec "cobs-xd-one" "01" 0 0 10000 0 4)
+  (dec "cobs-xd-zero" "0101" 0 0 10000 0 4)
+  (dec "cobs-xd-zeros" "01010101" 0 0 10000 0 6)
+  (dec "cobs-xd-basic" "020b031621" 0 0 10000 0 8)
+  (dec "cobs-xd-delim" "020b03162100" 0 1 10000 0 8)
+  (dec "cobs-xd-r" "020b2116" 1 0 10000 0 8)
+  (dec "cobs-xd-r-single" "c8" 1 0 10000 0 4)
+  (dec "cobs-xd-r-ff" (cat "ff030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021" "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041" "42434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061" "62636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081" "82838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1" "a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1" "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1" "e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff") 1 0 10000 0 256)
+  (dec "cobs-xd-r-std-final" "0241034243" 1 0 10000 0 8)
+  (dec "cobs-xd-r-std-only" "034142" 1 0 10000 0 6)
+  (dec "cobs-xd-r-std-one-final" "024101" 1 0 10000 0 6)
+  (dec "cobs-xd-r-std-final-delim" "024103424300" 1 1 10000 0 8)
+  (dec "cobs-xd-r-std-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 1 0 10000 0 256)
+  (dec "cobs-xd-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 0 10000 0 256)
+  (dec "cobs-xd-full-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01" "01") 0 0 10000 0 258)
+  (dec "cobs-xd-all-bytes" (cat "01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e" "1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e" "3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e" "5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e" "7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e" "9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbe" "bfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcddde" "dfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe" "02ff") 0 0 10000 0 258)
+  (dec "cobs-xd-all-bytes-r" (cat "01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e" "1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e" "3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e" "5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e" "7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e" "9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbe" "bfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcddde" "dfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe" "ff00") 1 1 10000 0 258)
+  (dec "cobs-xd-exact-wp3" "02410242" 0 0 10000 3 6)
+  (dec "cobs-xd-short-wp3" "02410242" 0 0 10000 3 5)
+  (dec "cobs-xd-md-exact" "02410242" 0 0 3 0 8)
+  (dec "cobs-xd-md-short" "02410242" 0 0 2 0 8)
+  (dec "cobs-xd-err-empty" "" 0 0 10000 0 6)
+  (dec "cobs-xd-err-zero" "04410042" 0 0 10000 0 8)
+  (dec "cobs-xd-err-trunc" "0a41" 0 0 10000 0 16)
+  (dec "cobs-xd-err-trunc-over" "0a41" 0 0 8 0 16)
+  (dec "cobs-xd-err-missing" "0241" 0 1 10000 0 8)
+  (dec "cobs-xd-err-full-zero-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112") 0 0 10000 0 16)
+  (dec "cobs-xd-err-r-zero" "094100" 1 0 10000 0 8)
+  (dec "cobs-xd-double-delim" "02410000" 0 1 10000 0 8)
+  (decspan "cobs-xd-bad-span" "0241" 0 3 10000 0 0 0 12)
+  (decspan "cobs-xd-bad-wp" "0241" 0 2 10000 0 0 -1 12)
+  (decspan "cobs-xd-bad-mode" "0241" 0 2 10000 2 0 0 12)
+  (decspan "cobs-xd-md-neg" "0241" 0 2 -1 0 0 0 12)
+  (decspan "cobs-xd-window" "09024109" 1 3 10000 0 0 0 12)
+  (dcheck "cobs-xd-check-max" "0241" 10000 0 0 1152921504606846975 0)
+  (dcheck "cobs-xd-check-wp-max" "0241" 10000 0 0 1152921504606846975 1152921504606846975))
+
+;; One-shot decoding and refusals that leave room untouched.
+(def- decode-rows-2 () -> nil !io
+  (dcheck "cobs-xd-check-dlen-neg" "0241" 10000 0 0 -1 0))
+
+;; Streaming prefixes at the free-room edge, and full frames.
+(def- stream-decode-rows () -> nil !io
+  (sdec "cobs-sd-prefix-room-exact" "02410a42" 0 0 11 0 11)
+  (sdec "cobs-sd-prefix-room-short" "02410a42" 0 0 11 0 10)
+  (sdec "cobs-sd-prefix-room-more" "02410a42" 0 0 11 0 14)
+  (sdec "cobs-sd-prefix-wp" "02410a42" 0 0 11 3 14)
+  (sdec "cobs-sd-prefix-wp-short" "02410a42" 0 0 11 3 13)
+  (sdec "cobs-sd-pend-std" "02410242" 0 1 3 0 3)
+  (sdec "cobs-sd-pend-std-short" "02410242" 0 1 3 0 2)
+  (sdec "cobs-sd-pend-r" "02410942" 1 1 4 0 6)
+  (sdec "cobs-sd-pend-one" "024101" 0 1 5 0 5)
+  (sdec "cobs-sd-pend-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 0 1 254 0 254)
+  (sdec "cobs-sd-empty" "" 0 0 4 0 4)
+  (sdec "cobs-sd-empty-tight" "" 0 0 5 0 4)
+  (sdec "cobs-sd-complete" "02410242" 0 0 100 0 5)
+  (sdec "cobs-sd-complete-short" "02410242" 0 0 100 0 2)
+  (sdec "cobs-sd-complete-r" "02410942" 1 0 100 0 6)
+  (sdec "cobs-sd-terminated" "024100" 0 1 100 0 4)
+  (sdec "cobs-sd-err-zero" "0a4100" 0 0 100 0 8)
+  (sdec "cobs-sd-err-terminated-trunc" "0a4100" 0 1 100 0 8)
+  (sdec "cobs-sd-err-md" "0a41" 0 0 8 0 16)
+  (sdec "cobs-sd-err-full-zero" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636400090a0b0c0d0e0f101112") 0 0 1000 0 16)
+  (sdec "cobs-sd-err-zero-after" "02410a4200" 0 0 11 0 12)
+  (sdec "cobs-sd-err-terminated-after" "02410a4200" 0 1 11 0 12)
+  (sdec "cobs-sd-err-md-after" "02410a42" 0 0 10 0 12)
+  (sdec "cobs-sd-err-code0-after" "024100" 0 0 11 0 12)
+  (sdec "cobs-sd-err-r-zero-after" "0241094200" 1 0 11 0 12)
+  (sdec "cobs-sd-pend-r-std" "02410242" 1 1 3 0 6)
+  (sdec "cobs-sd-pend-r-std-only" "034142" 1 1 2 0 6)
+  (sdec "cobs-sd-pend-r-std-one" "024101" 1 1 5 0 5)
+  (sdec "cobs-sd-pend-r-std-full" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe") 1 1 254 0 254)
+  (sdec "cobs-sd-pend-r-full-one" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01") 1 1 300 0 300)
+  (sdec "cobs-sd-complete-r-std" "0241034243" 1 0 100 0 8)
+  (sdec "cobs-sd-prefix-ff-short-after" "0241ff0102030405060708090a" 0 0 256 0 256)
+  (sdec "cobs-sd-prefix-full-trunc" (cat "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f" "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f" "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f" "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f" "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf" "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe0a" "41") 0 0 263 0 263)
+  (sdec "cobs-sd-ones-prefix" "01010a41" 0 0 11 0 11)
+  (sdecspan "cobs-sd-bad-wp" "02410a42" 0 4 11 0 0 -1 14)
+  (sdecspan "cobs-sd-bad-span" "0a41" 0 3 100 0 0 0 12))
+
+;; Streaming prefixes at the free-room edge, and full frames.
+(def- stream-decode-rows-2 () -> nil !io
+  (sdecspan "cobs-sd-bad-mode" "0a41" 0 2 100 2 0 0 12))
+
+;; Guarded accessors, forged slots, messages, and the probe.
+(def- meta-rows () -> nil !io
+  (arow "cobs-a-normal" (ivec (list 4 5 2 1 1 1 0 0 0 8)))
+  (arow "cobs-a-error" (ivec (list -1 -1 -1 -1 -1 -1 -1 -1 -6 13)))
+  (arow "cobs-a-short9" (ivec (list 1 2 3 4 5 6 7 8 0)))
+  (arow "cobs-a-long12" (ivec (list 4 5 2 0 0 0 0 0 -2 9 77 77)))
+  (arow "cobs-a-rc-7" (ivec (list 0 0 0 0 0 0 0 0 -7 5)))
+  (arow "cobs-a-rc1" (ivec (list 0 0 0 0 0 0 0 0 1 5)))
+  (arow "cobs-a-rc-6" (ivec (list 0 0 0 0 0 0 0 0 -6 5)))
+  (arow "cobs-a-counter-neg2" (ivec (list -2 -1 0 1152921504606846975 0 0 0 0 0 5)))
+  (arow "cobs-a-err-neg2" (ivec (list 0 0 0 0 0 0 0 0 0 -2)))
+  (arow "cobs-a-err-max" (ivec (list 0 0 0 0 0 0 0 0 0 1152921504606846975)))
+  (arow "cobs-a-minfix" (ivec (list -1152921504606846976 0 0 0 0 0 0 0 0 -1152921504606846976)))
+  (arow "cobs-a-forged-max64" (i64-vec-make 10 9223372036854775807))
+  (arow "cobs-a-forged-rc-max64" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 8 9223372036854775807))
+  (arow "cobs-a-forged-c0-max64" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 0 9223372036854775807))
+  (arow "cobs-a-forged-min64" (i64-vec-make 10 -9223372036854775808))
+  (arow "cobs-a-forged-rc-min64" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 8 -9223372036854775808))
+  (arow "cobs-a-forged-c0-min64" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 0 -9223372036854775808))
+  (arow "cobs-a-forged-2p60" (i64-vec-make 10 1152921504606846976))
+  (arow "cobs-a-forged-rc-2p60" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 8 1152921504606846976))
+  (arow "cobs-a-forged-c0-2p60" (i64-vec-set (ivec (list 4 5 2 0 0 0 0 0 0 8)) 0 1152921504606846976))
+  (errrow "cobs-err0" 0)
+  (errrow "cobs-err-1" -1)
+  (errrow "cobs-err-2" -2)
+  (errrow "cobs-err-3" -3)
+  (errrow "cobs-err-4" -4)
+  (errrow "cobs-err-5" -5)
+  (errrow "cobs-err-6" -6)
+  (errrow "cobs-err-7" -7)
+  (errrow "cobs-err1" 1)
+  (errrow "cobs-err-max" 1152921504606846975)
+  (errrow "cobs-err-min" -1152921504606846976)
+  (proberow "cobs-probe0" 0)
+  (proberow "cobs-probe1" 1)
+  (proberow "cobs-probe5" 5))
+
+;; Entry point that prints each COBS data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (validate-rows)
+    (validate-rows-2)
+    (validate-zero-rows)
+    (validate-delim-rows)
+    (validate-r-rows)
+    (validate-budget-rows)
+    (stream-rows)
+    (stream-rows-2)
+    (span-rows)
+    (block-rows)
+    (block-rows-2)
+    (encode-rows)
+    (encode-rows-2)
+    (encode-rows-3)
+    (decode-rows)
+    (decode-rows-2)
+    (stream-decode-rows)
+    (stream-decode-rows-2)
+    (meta-rows)
+    (print "complete")
+    0))

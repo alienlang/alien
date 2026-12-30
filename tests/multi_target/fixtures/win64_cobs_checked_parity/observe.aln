@@ -1,0 +1,78 @@
+;;; Observation helpers for the COBS parity fixture.
+(module observe
+  (export row flag vec-of ints hex shex unhex variants agree join)
+
+  (import str :as s)
+
+  ;; Print one named result on its own line.
+  (def row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+  ;; Serialize a boolean result as one digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Copy the bytes of a string into out from its first byte.
+  (def- copy ((src str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len src)) out
+      (copy src (fx+ i 1) (u8-vec-set out i (byte src i)))))
+
+  ;; Hold exactly the bytes of a source string.
+  (def vec-of ((src str)) -> !u8-vec (copy src 0 (u8-vec-make (len src) 0)))
+
+  ;; Join fragments once, after callers collect them in order.
+  (def join ((sep str) (parts (list str))) -> str (string-join parts sep))
+
+  ;; Collect the numbers from index i, newest first.
+  (def- ints-from ((v &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (i64-vec-len v)) acc
+      (ints-from v (fx+ i 1) (cons (str (i64-vec-ref v i)) acc))))
+
+  ;; Show a count and each number of a vector in order.
+  (def ints ((v &i64-vec)) -> str
+    (cat (str (i64-vec-len v)) ":" (string-join (reverse (ints-from v 0 nil)) ",")))
+
+  ;; Collect the raw bytes from a into a string buffer.
+  (def- bytes-from ((b &u8-vec) (a i64) (e i64) (out !strbuf)) -> str
+    (if (fx>= a e) (strbuf-to-str out)
+      (bytes-from b (fx+ a 1) e (strbuf-push-byte! out (u8-vec-ref b a)))))
+
+  ;; Show a count and each byte from a to e as lowercase hex.
+  (def hex ((b &u8-vec) (a i64) (e i64)) -> str
+    (cat (str (fx- e a)) ":" (s/bytes-to-hex (bytes-from b a e (strbuf-new (fx- e a))))))
+
+  ;; Show a count and a string as lowercase hex.
+  (def shex ((src str)) -> str (cat (str (len src)) ":" (s/bytes-to-hex src)))
+
+  ;; Decode a hex fixture literal, refusing damaged text.
+  (def unhex ((text str)) -> str
+    (let ((v (s/hex-to-bytes text))) (if (null v) (error "damaged fixture hex") v)))
+
+  ;; Three-byte prefixes and tails placed beside a span, whose bytes must
+  ;; never change the result. The first tails carry the weight: a zero
+  ;; delimiter for a body that lacks one, and a data byte for a block one
+  ;; byte short (a 255 block at 253 bytes included), so a bound that allows
+  ;; one byte at its end answers differently beside them. Delimiters,
+  ;; spaces and hostile bytes sample the rest on both sides.
+  (def variants () -> (list (pair str str))
+    (list (cons (unhex "58595a") "")
+          (cons (unhex "000000") (unhex "0000"))
+          (cons (unhex "ffffff") (unhex "414243"))
+          (cons (unhex "3d2220") (unhex "0a"))
+          (cons (unhex "0a0d00") (unhex "22"))
+          (cons (unhex "808080") (unhex "3d76"))
+          (cons (unhex "255b5c") (unhex "808080"))
+          (cons (unhex "010203") (unhex "6622"))
+          (cons (unhex "7f1f09") (unhex "6e22"))
+          (cons (unhex "c2e0f0") (unhex "ff00"))
+          (cons (unhex "202020") (unhex "206120"))
+          (cons (unhex "5c7561") (unhex "5c6e22"))))
+
+  ;; True when f gives want for each remaining prefix and tail.
+  (def- same? ((f (fn (str str) str)) (want str) (vs (list (pair str str)))) -> bool
+    (if (null vs) t
+      (and (equal (funcall f (car (car vs)) (cdr (car vs))) want)
+           (same? f want (cdr vs)))))
+
+  ;; Show a result once, and tell whether adjacent bytes leave it unchanged.
+  (def agree ((f (fn (str str) str))) -> str
+    (let* ((vs (variants)) (first (funcall f (car (car vs)) (cdr (car vs)))))
+      (cat first (if (same? f first (cdr vs)) " span=same" " span=differ")))))

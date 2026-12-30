@@ -1,0 +1,454 @@
+cobs-consts=1,0,1,10 meta=10:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 scan=4:-1,-1,-1,-1
+cobs-v-empty=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 rc=-3 ok=0 dlen=-3 span=same
+cobs-v-code0=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-code0-second=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-one=12:0,1,1,0,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=0 span=same
+cobs-v-one-one=12:1,2,2,0,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-v-one3=12:2,3,3,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-v-one5=12:4,5,5,0,0,0,0,0,0,8,77,77 rc=0 ok=1 dlen=4 span=same
+cobs-v-65=12:1,2,1,0,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-v-65-one=12:2,3,2,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-v-two=12:2,3,1,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-v-two-one=12:3,4,2,0,0,0,0,0,0,7,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-v-implicit=12:3,4,2,0,0,0,0,0,0,7,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-v-implicit-one=12:4,5,3,0,0,0,0,0,0,8,77,77 rc=0 ok=1 dlen=4 span=same
+cobs-v-zeros-mid=12:6,7,5,0,0,0,0,0,0,10,77,77 rc=0 ok=1 dlen=6 span=same
+cobs-v-code2=12:1,2,1,0,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-v-code2-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,4,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code3=12:2,3,1,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-v-code3-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code4=12:3,4,1,0,0,0,0,0,0,7,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-v-code4-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,6,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code5=12:4,5,1,0,0,0,0,0,0,8,77,77 rc=0 ok=1 dlen=4 span=same
+cobs-v-code5-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,7,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code17=12:16,17,1,0,0,0,0,0,0,20,77,77 rc=0 ok=1 dlen=16 span=same
+cobs-v-code17-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,19,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code64=12:63,64,1,0,0,0,0,0,0,67,77,77 rc=0 ok=1 dlen=63 span=same
+cobs-v-code64-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,66,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code128=12:127,128,1,0,0,0,0,0,0,131,77,77 rc=0 ok=1 dlen=127 span=same
+cobs-v-code128-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,130,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code200=12:199,200,1,0,0,0,0,0,0,203,77,77 rc=0 ok=1 dlen=199 span=same
+cobs-v-code200-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,202,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code253=12:252,253,1,0,0,0,0,0,0,256,77,77 rc=0 ok=1 dlen=252 span=same
+cobs-v-code253-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,255,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code254=12:253,254,1,0,0,0,0,0,0,257,77,77 rc=0 ok=1 dlen=253 span=same
+cobs-v-code254-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,256,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-full=12:254,255,1,0,0,0,0,0,0,258,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-v-full-one=12:254,256,2,0,0,0,0,0,0,259,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-v-full-zero-raw=12:255,257,3,0,0,0,0,0,0,260,77,77 rc=0 ok=1 dlen=255 span=same
+cobs-v-full-plus1=12:255,257,2,0,0,0,0,0,0,260,77,77 rc=0 ok=1 dlen=255 span=same
+cobs-v-full2=12:508,510,2,0,0,0,0,0,0,513,77,77 rc=0 ok=1 dlen=508 span=same
+cobs-v-full2-plus=12:510,513,3,0,0,0,0,0,0,516,77,77 rc=0 ok=1 dlen=510 span=same
+cobs-v-full-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,257,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-full-short1-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,257,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-full-alone=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,4,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-code254-alone=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,4,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-zero-first=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-mid=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-last=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,6,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-full-last=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,257,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-full-first=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-code-after-full=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,258,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-trunc=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-zero-trunc-at-end=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,6,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-trunc-after-block=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,7,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-zero-after-block=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,7,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-code0-after-block=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-v-trunc-254=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,256,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-v-254-exact=12:253,254,1,0,0,0,0,0,0,257,77,77 rc=0 ok=1 dlen=253 span=same
+cobs-v-many-blocks=12:13,14,7,0,0,0,0,0,0,17,77,77 rc=0 ok=1 dlen=13 span=same
+cobs-v-all-codes-small=12:64,65,10,0,0,0,0,0,0,68,77,77 rc=0 ok=1 dlen=64 span=same
+cobs-d-valid=12:1,3,1,0,1,1,0,0,0,6,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-d-missing=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-d-empty=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 rc=-3 ok=0 dlen=-3 span=same
+cobs-d-empty-body=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 rc=-3 ok=0 dlen=-3 span=same
+cobs-d-code0=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-d-one=12:0,2,1,0,1,1,0,0,0,5,77,77 rc=0 ok=1 dlen=0 span=same
+cobs-d-one-one=12:1,3,2,0,1,1,0,0,0,6,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-d-double=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-d-trunc=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-d-trunc-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-d-zero-inside=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-d-full=12:254,256,1,0,1,1,0,0,0,259,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-d-full-missing=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,258,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-d-full-short1=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,257,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-d-full-short-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,257,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-d-implicit=12:3,5,2,0,1,1,0,0,0,8,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-d-body-zero-only2=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-r-single2=12:1,1,1,1,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-r-single255=12:1,1,1,1,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-r-single1=12:0,1,1,1,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=0 span=same
+cobs-r-3-65=12:2,2,1,1,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-3-65-66-std=12:2,3,1,1,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-4-65-66=12:3,3,1,1,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-r-5-65=12:2,2,1,1,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-after-block=12:4,4,2,1,0,0,0,0,0,7,77,77 rc=0 ok=1 dlen=4 span=same
+cobs-r-after-ones=12:5,5,3,1,0,0,0,0,0,8,77,77 rc=0 ok=1 dlen=5 span=same
+cobs-r-zero-first=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-r-zero-last=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-r-delim=12:2,3,1,1,1,1,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-missing-delim=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-r-code0=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-r-254std=12:253,254,1,1,0,0,0,0,0,257,77,77 rc=0 ok=1 dlen=253 span=same
+cobs-r-255-rem254=12:254,254,1,1,0,0,0,0,0,257,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-r-255-full=12:254,255,1,1,0,0,0,0,0,258,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-r-255-rem254-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,104,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-r-rem1-eq=12:0,1,1,1,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=0 span=same
+cobs-r-rem1-plus1=12:1,1,1,1,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-r-rem2-eq=12:1,2,1,1,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-r-rem2-plus1=12:2,2,1,1,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-rem3-eq=12:2,3,1,1,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-rem3-plus1=12:3,3,1,1,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-r-rem10-eq=12:9,10,1,1,0,0,0,0,0,13,77,77 rc=0 ok=1 dlen=9 span=same
+cobs-r-rem10-plus1=12:10,10,1,1,0,0,0,0,0,13,77,77 rc=0 ok=1 dlen=10 span=same
+cobs-r-rem100-eq=12:99,100,1,1,0,0,0,0,0,103,77,77 rc=0 ok=1 dlen=99 span=same
+cobs-r-rem100-plus1=12:100,100,1,1,0,0,0,0,0,103,77,77 rc=0 ok=1 dlen=100 span=same
+cobs-r-std-final-b-eq-k1=12:2,3,1,1,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-r-full-then-r=12:257,258,2,1,0,0,0,0,0,261,77,77 rc=0 ok=1 dlen=257 span=same
+cobs-r-delim-double=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-b-ml-exact=12:2,3,1,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-b-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 rc=-6 ok=0 dlen=2 span=same
+cobs-b-ml0-empty=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 rc=-3 ok=0 dlen=-3 span=same
+cobs-b-ml0-one=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=0 span=same
+cobs-b-ml-beats-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,4,77,77 rc=-6 ok=0 dlen=-4 span=same
+cobs-b-ml-delim-exact=12:1,3,1,0,1,1,0,0,0,6,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-b-ml-delim-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 rc=-6 ok=0 dlen=1 span=same
+cobs-b-md-exact=12:2,3,1,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-b-md-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=2 span=same
+cobs-b-md0-one=12:0,1,1,0,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=0 span=same
+cobs-b-md0-ones=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=1 span=same
+cobs-b-md1-ones=12:1,2,2,0,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=1 span=same
+cobs-b-md-implicit1=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=3 span=same
+cobs-b-md-implicit2=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 rc=-6 ok=0 dlen=3 span=same
+cobs-b-md-implicit3=12:3,4,2,0,0,0,0,0,0,7,77,77 rc=0 ok=1 dlen=3 span=same
+cobs-b-md-trunc-fits=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-b-md-trunc-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=-5 span=same
+cobs-b-md-full-trunc-fits=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,14,77,77 rc=-5 ok=0 dlen=-5 span=same
+cobs-b-md-full-trunc-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=-5 span=same
+cobs-b-md-full-exact=12:254,255,1,0,0,0,0,0,0,258,77,77 rc=0 ok=1 dlen=254 span=same
+cobs-b-md-full-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=254 span=same
+cobs-b-md-zero-beats=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-b-md-r-exact=12:2,2,1,1,0,0,0,0,0,5,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-b-md-r-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 dlen=2 span=same
+cobs-b-md-r-zero-beats=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 dlen=-4 span=same
+cobs-b-md-second-block=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,258,77,77 rc=-6 ok=0 dlen=255 span=same
+cobs-b-md-second-ok=12:255,257,2,0,0,0,0,0,0,260,77,77 rc=0 ok=1 dlen=255 span=same
+cobs-b-both-tight=12:2,3,1,0,0,0,0,0,0,6,77,77 rc=0 ok=1 dlen=2 span=same
+cobs-s-empty-ml0=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 span=same
+cobs-s-empty-ml1=12:0,0,0,0,0,0,0,0,-2,3,77,77 span=same
+cobs-s-empty-d-ml1=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,4,77,77 span=same
+cobs-s-empty-d-ml2=12:0,0,0,0,1,0,0,0,-2,3,77,77 span=same
+cobs-s-empty=12:0,0,0,0,0,0,0,0,-2,3,77,77 span=same
+cobs-s-empty-d=12:0,0,0,0,1,0,0,0,-2,3,77,77 span=same
+cobs-s-complete=12:1,2,1,0,0,0,0,0,0,5,77,77 span=same
+cobs-s-complete-r=12:2,2,1,1,0,0,0,0,0,5,77,77 span=same
+cobs-s-trunc=12:0,2,0,0,0,0,0,0,-2,5,77,77 span=same
+cobs-s-trunc-ml-exact=12:0,2,0,0,0,0,0,0,-2,5,77,77 span=same
+cobs-s-trunc-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,12,77,77 span=same
+cobs-s-trunc-md-exact=12:0,2,0,0,0,0,0,0,-2,5,77,77 span=same
+cobs-s-trunc-md-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 span=same
+cobs-s-trunc-both-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 span=same
+cobs-s-trunc-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 span=same
+cobs-s-trunc-after=12:2,4,1,0,0,0,0,0,-2,7,77,77 span=same
+cobs-s-trunc-after-ml=12:2,4,1,0,0,0,0,0,-2,7,77,77 span=same
+cobs-s-trunc-after-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,14,77,77 span=same
+cobs-s-full-trunc=12:0,254,0,0,0,0,0,0,-2,257,77,77 span=same
+cobs-s-full-trunc-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,104,77,77 span=same
+cobs-s-full-trunc-ml=12:0,254,0,0,0,0,0,0,-2,257,77,77 span=same
+cobs-s-full-trunc-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,257,77,77 span=same
+cobs-s-code0=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 span=same
+cobs-s-one=12:0,1,1,0,0,0,0,0,0,4,77,77 span=same
+cobs-s-pend-std=12:1,2,1,0,1,0,0,0,-2,5,77,77 span=same
+cobs-s-pend-std-ml=12:1,2,1,0,1,0,0,0,-2,5,77,77 span=same
+cobs-s-pend-std-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 span=same
+cobs-s-pend-one=12:2,3,2,0,1,0,0,0,-2,6,77,77 span=same
+cobs-s-pend-one-only=12:0,1,1,0,1,0,0,0,-2,4,77,77 span=same
+cobs-s-pend-full=12:254,255,1,0,1,0,0,0,-2,258,77,77 span=same
+cobs-s-pend-r=12:0,2,0,1,1,0,0,0,-2,5,77,77 span=same
+cobs-s-pend-r-after=12:2,4,1,1,1,0,0,0,-2,7,77,77 span=same
+cobs-s-pend-r-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 span=same
+cobs-s-pend-trunc-ml=12:0,2,0,0,1,0,0,0,-2,5,77,77 span=same
+cobs-s-pend-trunc-ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,13,77,77 span=same
+cobs-s-pend-trunc-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 span=same
+cobs-s-pend-full-trunc=12:0,254,0,0,1,0,0,0,-2,257,77,77 span=same
+cobs-s-pend-full-trunc-ml=12:0,254,0,0,1,0,0,0,-2,257,77,77 span=same
+cobs-s-pend-full-trunc-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,258,77,77 span=same
+cobs-s-terminated-trunc=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 span=same
+cobs-s-terminated-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,5,77,77 span=same
+cobs-s-terminated-full-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,257,77,77 span=same
+cobs-s-empty-body=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 span=same
+cobs-s-delim-valid=12:1,3,1,0,1,1,0,0,0,6,77,77 span=same
+cobs-s-pend-implicit=12:3,4,2,0,1,0,0,0,-2,7,77,77 span=same
+cobs-s-consumed-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 span=same
+cobs-s-md-pend-r-over=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,5,77,77 span=same
+cobs-s-md-pend-r-exact=12:2,4,1,1,1,0,0,0,-2,7,77,77 span=same
+cobs-x-window=12:1,2,1,0,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=1 stream=12:1,2,1,0,0,0,0,0,0,4,77,77 len=5
+cobs-x-start-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-end-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-reversed=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-end-past=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-empty-at-end=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,5,77,77 rc=-3 ok=0 dlen=-3 stream=12:0,0,0,0,0,0,0,0,-2,5,77,77 len=5
+cobs-x-empty-at-0=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,0,77,77 rc=-3 ok=0 dlen=-3 stream=12:0,0,0,0,0,0,0,0,-2,0,77,77 len=5
+cobs-x-start-past=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-ml-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-md-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-mode-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-mode2=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-flags-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-flags2=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-mode-max=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-flags-min=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-ml-max=12:1,2,1,0,0,0,0,0,0,4,77,77 rc=0 ok=1 dlen=1 stream=12:1,2,1,0,0,0,0,0,0,4,77,77 len=5
+cobs-x-ml-min=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-start-min=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-end-max=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 dlen=-1 stream=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 len=5
+cobs-x-delim-window=12:1,3,1,0,1,1,0,0,0,4,77,77 rc=0 ok=1 dlen=1 stream=12:1,3,1,0,1,1,0,0,0,4,77,77 len=5
+cobs-x-meta0=0: stream=0:
+cobs-x-meta1=1:77 stream=1:77
+cobs-x-meta9=9:77,77,77,77,77,77,77,77,77 stream=9:77,77,77,77,77,77,77,77,77
+cobs-x-meta10=10:1,2,1,0,0,0,0,0,0,5 stream=10:1,2,1,0,0,0,0,0,0,5
+cobs-x-meta11=11:1,2,1,0,0,0,0,0,0,5,77 stream=11:1,2,1,0,0,0,0,0,0,5,77
+cobs-x-meta9-badflags=9:77,77,77,77,77,77,77,77,77 stream=9:77,77,77,77,77,77,77,77,77
+cobs-x-meta9-trunc=9:77,77,77,77,77,77,77,77,77 stream=9:77,77,77,77,77,77,77,77,77
+cobs-x-meta10-r=10:2,2,1,1,0,0,0,0,0,5 stream=10:2,2,1,1,0,0,0,0,0,5
+cobs-n-std=6:4,2,6,0,77,77 span=same
+cobs-n-std-final=6:4,2,6,0,77,77 span=same
+cobs-n-one-mid=6:4,0,4,0,77,77 span=same
+cobs-n-one-final=6:6,0,6,0,77,77 span=same
+cobs-n-full-mid=6:4,254,258,0,77,77 span=same
+cobs-n-full-final=6:4,254,258,0,77,77 span=same
+cobs-n-full-trunc=6:-1,-1,-1,-5,77,77 span=same
+cobs-n-full-trunc-zero=6:-1,-1,-1,-5,77,77 span=same
+cobs-n-trunc=6:-1,-1,-1,-5,77,77 span=same
+cobs-n-trunc-zero=6:-1,-1,-1,-4,77,77 span=same
+cobs-n-zero=6:-1,-1,-1,-4,77,77 span=same
+cobs-n-code0=6:-1,-1,-1,-4,77,77 span=same
+cobs-n-r-single=6:3,1,4,0,77,77 span=same
+cobs-n-r-multi=6:4,2,6,0,77,77 span=same
+cobs-n-r-zero=6:-1,-1,-1,-4,77,77 span=same
+cobs-n-r-pend=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-pend-bounded=6:4,1,5,0,77,77 span=same
+cobs-n-pend-final=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-pend-one=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-pend-one-bounded=6:4,0,4,0,77,77 span=same
+cobs-n-pend-full=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-pend-full-bounded=6:4,254,258,0,77,77 span=same
+cobs-n-pend-full-trunc=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-pend-full-trunc-zero=6:-1,-1,-1,-4,77,77 span=same
+cobs-n-pend-trunc=6:-1,-1,-1,-2,77,77 span=same
+cobs-n-term-trunc-full-zero=6:-1,-1,-1,-5,77,77 span=same
+cobs-n-delim-final=6:4,1,5,0,77,77 span=same
+cobs-n-pos-end=6:-1,-1,-1,-3,77,77
+cobs-n-pos-delim=6:-1,-1,-1,-3,77,77
+cobs-n-empty=6:-1,-1,-1,-3,77,77
+cobs-n-bad-pos=6:-1,-1,-1,-1,77,77
+cobs-n-bad-end=6:-1,-1,-1,-1,77,77
+cobs-n-bad-mode=6:-1,-1,-1,-1,77,77
+cobs-n-bad-flags=6:-1,-1,-1,-1,77,77
+cobs-n-out0=0:
+cobs-n-out3=3:77,77,77
+cobs-n-out4=4:1,1,2,0
+cobs-n-out5=5:1,1,2,0,77
+cobs-c-std=5:6:4,1,5,0,77,77|6:6,2,8,0,77,77|6:9,0,9,0,77,77|6:10,1,11,0,77,77|6:-1,-1,-1,-3,77,77 span=same
+cobs-c-delim=3:6:4,1,5,0,77,77|6:6,2,8,0,77,77|6:-1,-1,-1,-3,77,77 span=same
+cobs-c-r=3:6:4,1,5,0,77,77|6:6,2,8,0,77,77|6:-1,-1,-1,-3,77,77 span=same
+cobs-c-ones=4:6:4,0,4,0,77,77|6:5,0,5,0,77,77|6:6,0,6,0,77,77|6:-1,-1,-1,-3,77,77 span=same
+cobs-c-error-mid=2:6:4,1,5,0,77,77|6:-1,-1,-1,-4,77,77 span=same
+cobs-c-pend=2:6:4,1,5,0,77,77|6:-1,-1,-1,-2,77,77 span=same
+cobs-c-pend-r=2:6:4,1,5,0,77,77|6:-1,-1,-1,-2,77,77 span=same
+cobs-c-full-short=3:6:4,254,258,0,77,77|6:259,1,260,0,77,77|6:-1,-1,-1,-3,77,77 span=same
+cobs-c-empty=1:6:-1,-1,-1,-3,77,77 span=same
+cobs-c-trunc-mid=2:6:4,1,5,0,77,77|6:-1,-1,-1,-5,77,77 span=same
+cobs-elen0=1
+cobs-elen1=2
+cobs-elen2=3
+cobs-elen253=254
+cobs-elen254=255
+cobs-elen255=257
+cobs-elen507=509
+cobs-elen508=510
+cobs-elen509=512
+cobs-elen762=765
+cobs-elen1000=1004
+cobs-elen0-d=2
+cobs-elen254-rd=256
+cobs-elen-neg=-1
+cobs-elen-mode2=-1
+cobs-elen-flags2=-1
+cobs-elen-max-exact=1152921504606846975
+cobs-elen-max-over=-1
+cobs-elen-maxf=-1
+cobs-elen-minf=-1
+cobs-e-empty=check=1 dst-a=3:01aaaa dst-b=3:015555 span=same
+cobs-e-empty-d=check=2 dst-a=4:0100aaaa dst-b=4:01005555 span=same
+cobs-e-empty-d-wp3=check=2 dst-a=5:aaaaaa0100 dst-b=5:5555550100 span=same
+cobs-e-empty-wp3=check=1 dst-a=5:aaaaaa01aa dst-b=5:5555550155 span=same
+cobs-e-empty-r=check=1 dst-a=3:01aaaa dst-b=3:015555 span=same
+cobs-e-zero=check=2 dst-a=4:0101aaaa dst-b=4:01015555 span=same
+cobs-e-zero2=check=3 dst-a=5:010101aaaa dst-b=5:0101015555 span=same
+cobs-e-zero-r=check=2 dst-a=4:0101aaaa dst-b=4:01015555 span=same
+cobs-e-65=check=2 dst-a=4:0241aaaa dst-b=4:02415555 span=same
+cobs-e-1-r=check=2 dst-a=4:0201aaaa dst-b=4:02015555 span=same
+cobs-e-2-r=check=1 dst-a=3:02aaaa dst-b=3:025555 span=same
+cobs-e-255-r=check=1 dst-a=3:ffaaaa dst-b=3:ff5555 span=same
+cobs-e-65-zero=check=3 dst-a=5:024101aaaa dst-b=5:0241015555 span=same
+cobs-e-zero-65=check=3 dst-a=5:010241aaaa dst-b=5:0102415555 span=same
+cobs-e-two=check=3 dst-a=5:034142aaaa dst-b=5:0341425555 span=same
+cobs-e-two-r=check=2 dst-a=4:4241aaaa dst-b=4:42415555 span=same
+cobs-e-b-eq-k=check=3 dst-a=5:034102aaaa dst-b=5:0341025555 span=same
+cobs-e-b-eq-k1=check=2 dst-a=4:0341aaaa dst-b=4:03415555 span=same
+cobs-e-trail-zero-r=check=4 dst-a=6:03414201aaaa dst-b=6:034142015555 span=same
+cobs-e-zero-then-r=check=3 dst-a=5:014241aaaa dst-b=5:0142415555 span=same
+cobs-e-mixed=check=11 dst-a=13:020b03162101022c033742aaaa dst-b=13:020b03162101022c0337425555 span=same
+cobs-e-mixed-r=check=10 dst-a=12:020b03162101022c4237aaaa dst-b=12:020b03162101022c42375555 span=same
+cobs-e-mixed-d=check=9 dst-a=11:020b03162101022c00aaaa dst-b=11:020b03162101022c005555 span=same
+cobs-e-253=check=254 dst-a=256:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc8aaaa dst-b=256:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc85555 span=same
+cobs-e-253-r-nosave=check=254 dst-a=256:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdaaaa dst-b=256:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd5555 span=same
+cobs-e-253-r-save=check=253 dst-a=255:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcaaaa dst-b=255:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfc5555 span=same
+cobs-e-254=check=255 dst-a=257:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdc8aaaa dst-b=257:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdc85555 span=same
+cobs-e-254-r-nosave=check=255 dst-a=257:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeaaaa dst-b=257:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe5555 span=same
+cobs-e-254-r-save=check=254 dst-a=256:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdaaaa dst-b=256:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd5555 span=same
+cobs-e-255run=check=257 dst-a=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02c8aaaa dst-b=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02c85555 span=same
+cobs-e-255-r-nosave=check=257 dst-a=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe0201aaaa dst-b=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02015555 span=same
+cobs-e-255-r-save=check=256 dst-a=258:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02aaaa dst-b=258:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe025555 span=same
+cobs-e-508=check=510 dst-a=512:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc8aaaa dst-b=512:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcc85555 span=same
+cobs-e-508-r=check=509 dst-a=511:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcaaaa dst-b=511:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfc5555 span=same
+cobs-e-509=check=512 dst-a=514:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd02c8aaaa dst-b=514:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd02c85555 span=same
+cobs-e-254-zero=check=257 dst-a=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe0101aaaa dst-b=259:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe01015555 span=same
+cobs-e-254-zero-65=check=258 dst-a=260:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe010241aaaa dst-b=260:ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe0102415555 span=same
+cobs-e-253-zero=check=255 dst-a=257:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd01aaaa dst-b=257:fe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfd015555 span=same
+cobs-e-all-bytes=check=258 dst-a=260:01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02ffaaaa dst-b=260:01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe02ff5555 span=same
+cobs-e-all-bytes-r=check=257 dst-a=259:01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffaaaa dst-b=259:01ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff5555 span=same
+cobs-e-desc=check=258 dst-a=260:fffffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7a6a5a4a3a2a1a09f9e9d9c9b9a999897969594939291908f8e8d8c8b8a898887868584838281807f7e7d7c7b7a797877767574737271706f6e6d6c6b6a696867666564636261605f5e5d5c5b5a595857565554535251504f4e4d4c4b4a494847464544434241403f3e3d3c3b3a393837363534333231302f2e2d2c2b2a292827262524232221201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070605040302020101aaaa dst-b=260:fffffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0bfbebdbcbbbab9b8b7b6b5b4b3b2b1b0afaeadacabaaa9a8a7a6a5a4a3a2a1a09f9e9d9c9b9a999897969594939291908f8e8d8c8b8a898887868584838281807f7e7d7c7b7a797877767574737271706f6e6d6c6b6a696867666564636261605f5e5d5c5b5a595857565554535251504f4e4d4c4b4a494847464544434241403f3e3d3c3b3a393837363534333231302f2e2d2c2b2a292827262524232221201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020201015555 span=same
+cobs-e-zeros-runs=check=272 dst-a=274:0b0102030405060708090a0101ff0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff010203040501034142aaaa dst-b=274:0b0102030405060708090a0101ff0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff0102030405010341425555 span=same
+cobs-e-exact-wp3=check=4 dst-a=7:aaaaaa02410242 dst-b=7:55555502410242 span=same
+cobs-e-short-wp3=check=-1 dst-a=6:aaaaaaaaaaaa dst-b=6:555555555555 span=same
+cobs-e-exact-wp0=check=4 dst-a=4:02410242 dst-b=4:02410242 span=same
+cobs-e-ml-exact=check=4 dst-a=10:02410242aaaaaaaaaaaa dst-b=10:02410242555555555555 span=same
+cobs-e-ml-short=check=-6 dst-a=10:aaaaaaaaaaaaaaaaaaaa dst-b=10:55555555555555555555 span=same
+cobs-e-ml-beats-room=check=-6 dst-a=3:aaaaaa dst-b=3:555555 span=same
+cobs-e-ml0=check=-6 dst-a=4:aaaaaaaa dst-b=4:55555555 span=same
+cobs-e-dst0=check=-1 dst-a=0: dst-b=0: span=same
+cobs-e-wp-end=check=-1 dst-a=4:aaaaaaaa dst-b=4:55555555 span=same
+cobs-e-delim-exact=check=3 dst-a=5:aaaa024100 dst-b=5:5555024100 span=same
+cobs-e-r-exact=check=2 dst-a=3:aa4241 dst-b=3:554241 span=same
+cobs-e-bad-span=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-bad-wp-neg=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-bad-wp-past=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-bad-mode=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-bad-flags=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-ml-neg=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-e-window=check=4 dst-a=12:02410242aaaaaaaaaaaaaaaa dst-b=12:024102425555555555555555
+cobs-e-check-max-dlen=4
+cobs-e-check-wp-max=-1
+cobs-e-check-dlen-neg=-1
+cobs-e-check-ml-max=4
+cobs-xd-one=check=0 dst-a=4:aaaaaaaa dst-b=4:55555555 span=same
+cobs-xd-zero=check=1 dst-a=4:00aaaaaa dst-b=4:00555555 span=same
+cobs-xd-zeros=check=3 dst-a=6:000000aaaaaa dst-b=6:000000555555 span=same
+cobs-xd-basic=check=4 dst-a=8:0b001621aaaaaaaa dst-b=8:0b00162155555555 span=same
+cobs-xd-delim=check=4 dst-a=8:0b001621aaaaaaaa dst-b=8:0b00162155555555 span=same
+cobs-xd-r=check=4 dst-a=8:0b001621aaaaaaaa dst-b=8:0b00162155555555 span=same
+cobs-xd-r-single=check=1 dst-a=4:c8aaaaaa dst-b=4:c8555555 span=same
+cobs-xd-r-ff=check=254 dst-a=256:030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffffaaaa dst-b=256:030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffff5555 span=same
+cobs-xd-r-std-final=check=4 dst-a=8:41004243aaaaaaaa dst-b=8:4100424355555555 span=same
+cobs-xd-r-std-only=check=2 dst-a=6:4142aaaaaaaa dst-b=6:414255555555 span=same
+cobs-xd-r-std-one-final=check=2 dst-a=6:4100aaaaaaaa dst-b=6:410055555555 span=same
+cobs-xd-r-std-final-delim=check=4 dst-a=8:41004243aaaaaaaa dst-b=8:4100424355555555 span=same
+cobs-xd-r-std-full=check=254 dst-a=256:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeaaaa dst-b=256:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe5555 span=same
+cobs-xd-full=check=254 dst-a=256:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeaaaa dst-b=256:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe5555 span=same
+cobs-xd-full-zero=check=255 dst-a=258:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe00aaaaaa dst-b=258:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe00555555 span=same
+cobs-xd-all-bytes=check=256 dst-a=258:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffaaaa dst-b=258:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff5555 span=same
+cobs-xd-all-bytes-r=check=256 dst-a=258:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeffaaaa dst-b=258:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff5555 span=same
+cobs-xd-exact-wp3=check=3 dst-a=6:aaaaaa410042 dst-b=6:555555410042 span=same
+cobs-xd-short-wp3=check=-1 dst-a=5:aaaaaaaaaa dst-b=5:5555555555 span=same
+cobs-xd-md-exact=check=3 dst-a=8:410042aaaaaaaaaa dst-b=8:4100425555555555 span=same
+cobs-xd-md-short=check=-6 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-xd-err-empty=check=-3 dst-a=6:aaaaaaaaaaaa dst-b=6:555555555555 span=same
+cobs-xd-err-zero=check=-4 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-xd-err-trunc=check=-5 dst-a=16:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=16:55555555555555555555555555555555 span=same
+cobs-xd-err-trunc-over=check=-6 dst-a=16:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=16:55555555555555555555555555555555 span=same
+cobs-xd-err-missing=check=-5 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-xd-err-full-zero-trunc=check=-5 dst-a=16:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=16:55555555555555555555555555555555 span=same
+cobs-xd-err-r-zero=check=-4 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-xd-double-delim=check=-4 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-xd-bad-span=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-xd-bad-wp=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-xd-bad-mode=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-xd-md-neg=check=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-xd-window=check=1 dst-a=12:41aaaaaaaaaaaaaaaaaaaaaa dst-b=12:415555555555555555555555
+cobs-xd-check-max=1
+cobs-xd-check-wp-max=-1
+cobs-xd-check-dlen-neg=-1
+cobs-sd-prefix-room-exact=rc=-2 dst-a=11:4100aaaaaaaaaaaaaaaaaa dst-b=11:4100555555555555555555 span=same
+cobs-sd-prefix-room-short=rc=-2 dst-a=10:aaaaaaaaaaaaaaaaaaaa dst-b=10:55555555555555555555 span=same
+cobs-sd-prefix-room-more=rc=-2 dst-a=14:4100aaaaaaaaaaaaaaaaaaaaaaaa dst-b=14:4100555555555555555555555555 span=same
+cobs-sd-prefix-wp=rc=-2 dst-a=14:aaaaaa4100aaaaaaaaaaaaaaaaaa dst-b=14:5555554100555555555555555555 span=same
+cobs-sd-prefix-wp-short=rc=-2 dst-a=13:aaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=13:55555555555555555555555555 span=same
+cobs-sd-pend-std=rc=-2 dst-a=3:410042 dst-b=3:410042 span=same
+cobs-sd-pend-std-short=rc=-2 dst-a=2:aaaa dst-b=2:5555 span=same
+cobs-sd-pend-r=rc=-2 dst-a=6:4100aaaaaaaa dst-b=6:410055555555 span=same
+cobs-sd-pend-one=rc=-2 dst-a=5:4100aaaaaa dst-b=5:4100555555 span=same
+cobs-sd-pend-full=rc=-2 dst-a=254:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe dst-b=254:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe span=same
+cobs-sd-empty=rc=-2 dst-a=4:aaaaaaaa dst-b=4:55555555 span=same
+cobs-sd-empty-tight=rc=-2 dst-a=4:aaaaaaaa dst-b=4:55555555 span=same
+cobs-sd-complete=rc=0 dst-a=5:410042aaaa dst-b=5:4100425555 span=same
+cobs-sd-complete-short=rc=0 dst-a=2:aaaa dst-b=2:5555 span=same
+cobs-sd-complete-r=rc=0 dst-a=6:41004209aaaa dst-b=6:410042095555 span=same
+cobs-sd-terminated=rc=0 dst-a=4:41aaaaaa dst-b=4:41555555 span=same
+cobs-sd-err-zero=rc=-4 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-sd-err-terminated-trunc=rc=-5 dst-a=8:aaaaaaaaaaaaaaaa dst-b=8:5555555555555555 span=same
+cobs-sd-err-md=rc=-6 dst-a=16:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=16:55555555555555555555555555555555 span=same
+cobs-sd-err-full-zero=rc=-4 dst-a=16:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=16:55555555555555555555555555555555 span=same
+cobs-sd-err-zero-after=rc=-4 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555 span=same
+cobs-sd-err-terminated-after=rc=-5 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555 span=same
+cobs-sd-err-md-after=rc=-6 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555 span=same
+cobs-sd-err-code0-after=rc=-4 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555 span=same
+cobs-sd-err-r-zero-after=rc=-4 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555 span=same
+cobs-sd-pend-r-std=rc=-2 dst-a=6:410042aaaaaa dst-b=6:410042555555 span=same
+cobs-sd-pend-r-std-only=rc=-2 dst-a=6:4142aaaaaaaa dst-b=6:414255555555 span=same
+cobs-sd-pend-r-std-one=rc=-2 dst-a=5:4100aaaaaa dst-b=5:4100555555 span=same
+cobs-sd-pend-r-std-full=rc=-2 dst-a=254:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe dst-b=254:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe span=same
+cobs-sd-pend-r-full-one=rc=-2 dst-a=300:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=300:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555 span=same
+cobs-sd-complete-r-std=rc=0 dst-a=8:41004243aaaaaaaa dst-b=8:4100424355555555 span=same
+cobs-sd-prefix-ff-short-after=rc=-2 dst-a=256:4100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=256:41005555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555 span=same
+cobs-sd-prefix-full-trunc=rc=-2 dst-a=263:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeaaaaaaaaaaaaaaaaaa dst-b=263:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe555555555555555555 span=same
+cobs-sd-ones-prefix=rc=-2 dst-a=11:0000aaaaaaaaaaaaaaaaaa dst-b=11:0000555555555555555555 span=same
+cobs-sd-bad-wp=rc=-2 dst-a=14:aaaaaaaaaaaaaaaaaaaaaaaaaaaa dst-b=14:5555555555555555555555555555
+cobs-sd-bad-span=rc=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-sd-bad-mode=rc=-1 dst-a=12:aaaaaaaaaaaaaaaaaaaaaaaa dst-b=12:555555555555555555555555
+cobs-a-normal=named=4,5,2,1,1,1,0,8 get=12:-1,4,5,2,1,1,1,0,0,0,8,-1
+cobs-a-error=named=-1,-1,-1,-1,-1,-1,-6,13 get=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-6,13,-1
+cobs-a-short9=named=-1,-1,-1,-1,-1,-1,-1,-1 get=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+cobs-a-long12=named=4,5,2,0,0,0,-2,9 get=12:-1,4,5,2,0,0,0,0,0,-2,9,-1
+cobs-a-rc-7=named=0,0,0,0,0,0,-1,5 get=12:-1,0,0,0,0,0,0,0,0,-1,5,-1
+cobs-a-rc1=named=0,0,0,0,0,0,-1,5 get=12:-1,0,0,0,0,0,0,0,0,-1,5,-1
+cobs-a-rc-6=named=0,0,0,0,0,0,-6,5 get=12:-1,0,0,0,0,0,0,0,0,-6,5,-1
+cobs-a-counter-neg2=named=-1,-1,0,1152921504606846975,0,0,0,5 get=12:-1,-1,-1,0,1152921504606846975,0,0,0,0,0,5,-1
+cobs-a-err-neg2=named=0,0,0,0,0,0,0,-1 get=12:-1,0,0,0,0,0,0,0,0,0,-1,-1
+cobs-a-err-max=named=0,0,0,0,0,0,0,1152921504606846975 get=12:-1,0,0,0,0,0,0,0,0,0,1152921504606846975,-1
+cobs-a-minfix=named=-1,0,0,0,0,0,0,-1 get=12:-1,-1,0,0,0,0,0,0,0,0,-1,-1
+cobs-a-forged-max64=named=-1,-1,-1,-1,-1,-1,-1,-1 get=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+cobs-a-forged-rc-max64=named=4,5,2,0,0,0,-1,8 get=12:-1,4,5,2,0,0,0,0,0,-1,8,-1
+cobs-a-forged-c0-max64=named=-1,5,2,0,0,0,0,8 get=12:-1,-1,5,2,0,0,0,0,0,0,8,-1
+cobs-a-forged-min64=named=-1,-1,-1,-1,-1,-1,-1,-1 get=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+cobs-a-forged-rc-min64=named=4,5,2,0,0,0,-1,8 get=12:-1,4,5,2,0,0,0,0,0,-1,8,-1
+cobs-a-forged-c0-min64=named=-1,5,2,0,0,0,0,8 get=12:-1,-1,5,2,0,0,0,0,0,0,8,-1
+cobs-a-forged-2p60=named=-1,-1,-1,-1,-1,-1,-1,-1 get=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+cobs-a-forged-rc-2p60=named=4,5,2,0,0,0,-1,8 get=12:-1,4,5,2,0,0,0,0,0,-1,8,-1
+cobs-a-forged-c0-2p60=named=-1,5,2,0,0,0,0,8 get=12:-1,-1,5,2,0,0,0,0,0,0,8,-1
+cobs-err0=2:6f6b
+cobs-err-1=67:62616420617267756d656e74732c20626f756e64732c20627564676574732c20666c6167732c206d6f64652c206f722073686f7274206f757470757420627566666572
+cobs-err-2=34:696e636f6d706c657465206672616d6520286e656564206d6f726520627974657329
+cobs-err-3=11:656d707479206672616d65
+cobs-err-4=33:756e6578706563746564207a65726f206279746520696e7369646520626c6f636b
+cobs-err-5=15:7472756e636174656420626c6f636b
+cobs-err-6=38:6d61782d6c656e206f72206d61782d6465636f64656420627564676574206578636565646564
+cobs-err-7=26:756e6b6e6f776e20636f62735f636865636b6564206572726f72
+cobs-err1=26:756e6b6e6f776e20636f62735f636865636b6564206572726f72
+cobs-err-max=26:756e6b6e6f776e20636f62735f636865636b6564206572726f72
+cobs-err-min=26:756e6b6e6f776e20636f62735f636865636b6564206572726f72
+cobs-probe0=100000
+cobs-probe1=100100
+cobs-probe5=100500
+complete

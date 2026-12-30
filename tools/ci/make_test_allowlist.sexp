@@ -2253,6 +2253,7 @@
       "tests/multi_target/win64_parity_ext3/win64_bm25_core_bm25_tok_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_bzip2_sort_ui_json_lite_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_cache_proxy_status_parity_test.aln"
+      "tests/multi_target/win64_parity_ext3/win64_cobs_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_codec_emit_datalog_bm_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_common_util_p1b_ptx_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_cors_checked_cache_control_checked_parity_test.aln"
