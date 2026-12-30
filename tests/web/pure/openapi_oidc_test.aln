@@ -10,7 +10,7 @@
 
 (import openapi_oidc_mods.oidc_front :only (test-discovery test-discovery-loopback test-client-cfg test-auth-url test-auth-url-query test-callback test-token-resp))
 (import openapi_oidc_mods.idtoken :only (test-id-token-sig test-id-token-claims test-id-token-time test-id-token-hook test-oidc-custom-alg-payload-precheck))
-(import openapi_oidc_mods.openapi :only (test-openapi-json test-openapi-escape test-openapi-ts test-openapi-aln test-openapi-html test-openapi-validate))
+(import openapi_oidc_mods.openapi :only (test-openapi-json test-openapi-escape test-openapi-ts test-openapi-aln test-openapi-html test-openapi-validate test-openapi-docs-scale))
 (import openapi_oidc_mods.review :only (test-review-oidc test-review-openapi-paths test-review-openapi-utf8 test-review-openapi-names))
 (import openapi_oidc_mods.jwks_a :only (test-jwks-positive test-jwks-keys-algs))
 (import openapi_oidc_mods.jwks_b :only (test-jwks-malformed test-jwks-claims test-openapi-error-sort-stack test-openapi-ident-bounded test-openapi-linear-paths-and-meta))
@@ -24,6 +24,6 @@
            (test-openapi-json) (test-openapi-escape) (test-openapi-ts) (test-openapi-aln)
            (test-openapi-html) (test-openapi-validate) (test-review-oidc) (test-review-openapi-paths)
            (test-review-openapi-utf8) (test-review-openapi-names) (test-openapi-error-sort-stack)
-           (test-openapi-ident-bounded) (test-openapi-linear-paths-and-meta))
+           (test-openapi-ident-bounded) (test-openapi-linear-paths-and-meta) (test-openapi-docs-scale))
     0
     1))

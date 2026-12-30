@@ -1,6 +1,6 @@
 ;;; tests/web/openapi_oidc_mods/openapi.aln -- OpenAPI 3.1 JSON, escape, TS, Alien and HTML checks for tests/web/pure/openapi_oidc_test.aln.
 (module openapi_oidc_mods.openapi
-  (export test-openapi-json test-openapi-escape test-openapi-ts test-openapi-aln test-openapi-html test-openapi-validate)
+  (export test-openapi-json test-openapi-escape test-openapi-ts test-openapi-aln test-openapi-html test-openapi-validate test-openapi-docs-scale)
   (import result :as res)
   (import json :as json)
   (import web.types :as wt)
@@ -215,5 +215,53 @@
         (chk "val-canonical-path" (equal (oa/openapi-canonical-path "pets/{id}/x y") "/pets/{id}/x%20y"))
         (chk "val-ident" (equal (oa/openapi-ident "9 bad-name!" "fb") "_9_bad_name_"))
         (chk "val-schema-name" (equal (oa/openapi-schema-name "Record") "Record_")))))
+
+  ;; Schemas Schema0..Schema(n-1); only the last carries the marker field.
+  (def- scale-schemas ((i i64) (n i64) (acc (list oa/OaSchema))) -> (list oa/OaSchema)
+    (if (fx>= i n) (reverse acc)
+      (scale-schemas (fx+ i 1) n
+        (cons (oa/make-oaschema (cat "Schema" (str i)) ""
+                (list (oa/make-oafield (if (fx= i (fx- n 1)) "lastmarker" "id") (oa/OaInteger) nil t ""))) acc))))
+
+  ;; POST routes /r0../r(n-1), every one taking schema last as its request body.
+  (def- scale-routes ((i i64) (n i64) (last str) (acc (list oa/OpenApiRoute))) -> (list oa/OpenApiRoute)
+    (if (fx>= i n) (reverse acc)
+      (scale-routes (fx+ i 1) n last
+        (cons (oa/make-openapiroute "POST" (cat "/r" (str i)) (cat "op" (str i)) "s" "" nil last nil nil nil) acc))))
+
+  ;; The explorer indexes schemas once instead of scanning them for every endpoint's curl
+  ;; example. 8,000 routes sharing the last of 8,000 schemas took 685 ms at -O2 before the
+  ;; fix, against 26 ms for 2,000 of each, and they still have to resolve that late schema.
+  ;; A duplicated name also keeps the first schema, as normalization decided.
+  (def test-openapi-docs-scale () -> bool
+    (let* ((n 8000)
+           (sp (oa/make-openapispec "Api" "1" "" (list "https://api.example.com")
+                 (scale-schemas 0 n nil) nil (scale-routes 0 n (cat "Schema" (str (fx- n 1))) nil)))
+           (h (html/safehtml-bytes (oa/openapi-docs-html sp "/openapi.json")))
+           (one (oa/make-oaschema "Body" "" (list (oa/make-oafield "firstmarker" (oa/OaInteger) nil t ""))))
+           (two (oa/make-oaschema "Body" "" (list (oa/make-oafield "secondmarker" (oa/OaInteger) nil t ""))))
+           (dup (oa/make-openapispec "Api" "1" "" (list "https://api.example.com") (list one two) nil
+                  (list (oa/make-openapiroute "POST" "/x" "opX" "s" "" nil "Body" nil nil nil))))
+           (dh (html/safehtml-bytes (oa/openapi-docs-html dup "/openapi.json")))
+           ;; Non-canonical schema & route body name ("9 bad-name!" -> "_9_bad_name_") distinguishes canonical
+           ;; map lookup in curl-example from schema-list normalization, and checks inside the rendered curl -d body.
+           (nc1 (oa/make-oaschema "9 bad-name!" "" (list (oa/make-oafield "normmarker" (oa/OaInteger) nil t ""))))
+           (nc2 (oa/make-oaschema "Other" "" (list (oa/make-oafield "othermarker" (oa/OaInteger) nil t ""))))
+           (nsp (oa/make-openapispec "Api" "1" "" (list "https://api.example.com") (list nc2 nc1) nil
+                  (list (oa/make-openapiroute "POST" "/nc" "opNc" "s" "" nil "9 bad-name!" nil nil nil))))
+           (nh (html/safehtml-bytes (oa/openapi-docs-html nsp "/openapi.json")))
+           (c-last "-d &#x27;{&quot;lastmarker&quot;:0}&#x27;")
+           (c-first "-d &#x27;{&quot;firstmarker&quot;:0}&#x27;")
+           (c-second "-d &#x27;{&quot;secondmarker&quot;:0}&#x27;")
+           (c-norm "-d &#x27;{&quot;normmarker&quot;:0}&#x27;")
+           (c-other "-d &#x27;{&quot;othermarker&quot;:0}&#x27;"))
+      (and (chk "openapi-docs-8000-size" (fx> (len h) 6000000))
+           (chk "openapi-docs-8000-curl-late-schema" (has-p h c-last))
+           (chk "openapi-docs-8000-first-route" (has-p h "operationId: op0."))
+           (chk "openapi-docs-8000-last-route" (has-p h "operationId: op7999."))
+           (chk "openapi-docs-dup-schema-curl-first-wins"
+             (and (has-p dh c-first) (not (has-p dh c-second)) (not (has-p dh "secondmarker"))))
+           (chk "openapi-docs-normalized-name-curl-lookup"
+             (and (has-p nh c-norm) (not (has-p nh c-other)))))))
 
 )

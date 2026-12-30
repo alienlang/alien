@@ -1330,13 +1330,17 @@
         (example-json (cdr fs) (put seen (json-key (oafield-name f)) t)
           (cons (cat (json/quote-str (oafield-name f)) ":" (if (oafield-array f) (cat "[" v "]") v)) acc))))))
 
-  ;; Schema by canonical name.
-  (def- find-schema ((xs (list OaSchema)) (c str)) -> (? OaSchema)
-    (cond ((null xs) nil) ((equal (oaschema-name (car xs)) c) (car xs)) (t (find-schema (cdr xs) c))))
+  ;; Normalized schemas by canonical name, indexed once for the whole explorer page.
+  ;; Every endpoint with a request body needs its schema for the curl example, and
+  ;; scanning the schema list for each one made a spec whose routes share a late
+  ;; schema quadratic in routes times schemas. Normalization already made the
+  ;; names unique, so no entry here can shadow another.
+  (def- schema-map ((xs (list OaSchema)) (acc (map str OaSchema))) -> (map str OaSchema)
+    (if (null xs) acc (schema-map (cdr xs) (put acc (oaschema-name (car xs)) (car xs)))))
 
   ;; Copy-paste curl example; every argument is POSIX single-quoted.
-  (def- curl-example ((ns NSpec) (nr NRoute) (effective-origin str)) -> str
-    (let* ((r (nroute-route nr)) (rq (route-body ns nr)) (sc (if (null rq) nil (find-schema (nspec-schemas ns) rq)))
+  (def- curl-example ((ns NSpec) (schemas (map str OaSchema)) (nr NRoute) (effective-origin str)) -> str
+    (let* ((r (nroute-route nr)) (rq (route-body ns nr)) (sc (if (null rq) nil (get schemas rq)))
            (au (resolve-auth ns r)) (base (base-url (nspec-spec ns)))
            (safe (safe-method-p (nroute-method nr))))
       (cat "curl -X " (method-up nr) " " (sh-quote (cat base (nroute-key nr)))
@@ -1358,7 +1362,7 @@
       (html/html-sb-close (if (null c) (html/html-sb-text b1 "none") (hb-link b1 (cat "#u-schema-" c) c)))))
 
   ;; One endpoint article.
-  (def- hb-endpoint ((b html/SafeHtmlBuilder) (ns NSpec) (nr NRoute) (origin str)) -> html/SafeHtmlBuilder
+  (def- hb-endpoint ((b html/SafeHtmlBuilder) (ns NSpec) (schemas (map str OaSchema)) (nr NRoute) (origin str)) -> html/SafeHtmlBuilder
     (let* ((r (nroute-route nr)) (au (resolve-auth ns r)) (rpc (openapiroute-rpc r))
            (b1 (html/html-sb-attr (hb-open-id b 'article (cat "op-" (nroute-op nr))) 'class "endpoint"))
            (b2 (html/html-sb-close (hb-el (html/html-sb-text (hb-el-c (html/html-sb-open b1 'h3) 'code "method"
@@ -1380,7 +1384,7 @@
                                       ((ShapeJsonArray _) (cat (route-accept m) " (array)"))
                                       (_ (route-accept m)))))))
            (b7 (html/html-sb-close (hb-el (html/html-sb-open (hb-el b-meta 'h4 "Example") 'pre) 'code
-                                     (curl-example ns nr origin))))
+                                     (curl-example ns schemas nr origin))))
            (b8 (if (and (equal (nroute-method nr) "get") (null (nroute-params nr)))
                  (html/html-sb-close (hb-link (html/html-sb-open b7 'p) (cat (base-url (nspec-spec ns)) (nroute-key nr))
                                        "Try it: open this GET request"))
@@ -1388,8 +1392,8 @@
       (html/html-sb-close b8)))
 
   ;; All endpoint articles.
-  (def- hb-endpoints ((b html/SafeHtmlBuilder) (ns NSpec) (rs (list NRoute)) (origin str)) -> html/SafeHtmlBuilder
-    (if (null rs) b (hb-endpoints (hb-endpoint b ns (car rs) origin) ns (cdr rs) origin)))
+  (def- hb-endpoints ((b html/SafeHtmlBuilder) (ns NSpec) (schemas (map str OaSchema)) (rs (list NRoute)) (origin str)) -> html/SafeHtmlBuilder
+    (if (null rs) b (hb-endpoints (hb-endpoint b ns schemas (car rs) origin) ns schemas (cdr rs) origin)))
 
   ;; Navigation list items.
   (def- hb-nav-items ((b html/SafeHtmlBuilder) (rs (list NRoute))) -> html/SafeHtmlBuilder
@@ -1433,7 +1437,7 @@
            (b3 (html/html-sb-close (html/html-sb-close (hb-link (html/html-sb-open b2 'p) spec-url "OpenAPI 3.1 JSON"))))
            (b4 (hb-nav-items (html/html-sb-open (hb-el (html/html-sb-open b3 'nav) 'h2 "Endpoints") 'ul) (nspec-routes ns)))
            (b5 (html/html-sb-open (html/html-sb-close (html/html-sb-close b4)) 'main))
-           (b6 (hb-endpoints (hb-el (hb-open-id b5 'section "endpoints") 'h2 "Endpoints") ns (nspec-routes ns) origin))
+           (b6 (hb-endpoints (hb-el (hb-open-id b5 'section "endpoints") 'h2 "Endpoints") ns (schema-map (nspec-schemas ns) (map)) (nspec-routes ns) origin))
            (b7 (hb-schemas (hb-el (hb-open-id (html/html-sb-close b6) 'section "schemas") 'h2 "Schemas") (nspec-schemas ns))))
       (html/html-sb-finish b7)))
 
