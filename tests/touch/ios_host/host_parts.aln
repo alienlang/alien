@@ -1,0 +1,156 @@
+;;; tests/touch/ios_host/host_parts.aln -- The UIKit host as one object for each file, so that a planted fault compiles only the file it changes.
+;;;
+;;; join_host.aln makes one source of all files, and an app links the object of that. To compile it takes 1.4 s, most of it for files that a fault
+;;; leaves alone. Here each file is a source of its own, with its text unchanged between two generated pieces:
+;;; - Before it: the records of all files, the C functions and texts that it names, and for each leaf of another file that it names a leaf of
+;;;   that name which calls the other object.
+;;; - Behind it: a public function for each of its leaves that another file names.
+;;; What other files see of a file is its face: all but the bodies of its leaves. A change of the face needs the joined source. So does a changed leaf that
+;;; may be in a circle through other files: the compiler refuses a circle, but sees none in a part.
+(module host_parts
+  (import str :as s)
+  (import non_aln_scope :as fold)
+  (export Part Part-name Part-before Part-after Part-face Part-calls split face circle-p host-files)
+
+  (struct Part (name str) (before str) (after str) (face str) (calls str))
+  ;; A form of a file. A leaf has its name, parameters and result, and any other form a head, a name and no result.
+  (struct Form (head str) (name str) (params str) (result str) (text str))
+
+  ;; ---- Reading ----
+
+  (def- string-end ((t str) (i i64)) -> i64
+    (let ((c (byte t i))) (cond ((fx= c 34) (fx+ i 1)) ((fx= c 92) (string-end t (fx+ i 2))) (t (string-end t (fx+ i 1))))))
+  (def- line-end ((t str) (i i64)) -> i64 (if (or (fx>= i (len t)) (fx= (byte t i) 10)) i (line-end t (fx+ i 1))))
+  ;; End of the form that opens at i, past strings and comments.
+  (def- form-end ((t str) (i i64) (depth i64)) -> i64
+    (let ((c (byte t i)))
+      (cond ((fx= c 34) (form-end t (string-end t (fx+ i 1)) depth)) ((fx= c 59) (form-end t (line-end t i) depth))
+            ((fx= c 40) (form-end t (fx+ i 1) (fx+ depth 1)))
+            ((fx= c 41) (if (fx= depth 1) (fx+ i 1) (form-end t (fx+ i 1) (fx- depth 1)))) (t (form-end t (fx+ i 1) depth)))))
+  (def- word-byte ((c i64)) -> bool (not (or (fx<= c 32) (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 59))))
+  (def- word-end ((t str) (i i64)) -> i64 (if (and (fx< i (len t)) (word-byte (byte t i))) (word-end t (fx+ i 1)) i))
+  ;; Past blanks and comments.
+  (def- gap-end ((t str) (i i64)) -> i64
+    (cond ((fx>= i (len t)) i) ((fx<= (byte t i) 32) (gap-end t (fx+ i 1))) ((fx= (byte t i) 59) (gap-end t (line-end t i))) (t i)))
+  (def- line-of ((t str) (end i64) (i i64) (n i64)) -> i64 (cond ((fx>= i end) n) ((fx= (byte t i) 10) (line-of t end (fx+ i 1) (fx+ n 1))) (t (line-of t end (fx+ i 1) n))))
+  (def- refuse ((file str) (t str) (i i64) (why str)) -> bool (error (cat "host_parts.aln can not read host_" file ".als, line " (str (line-of t i 0 1)) ": " why)))
+  ;; The text, if this reader can read it: outside of strings and comments no name between bars and no character literal, since these can hide a
+  ;; parenthesis, and as many parentheses closed as opened.
+  (def- readable ((file str) (t str)) -> str (progn (scan file t 0 0) t))
+  (def- scan ((file str) (x str) (i i64) (depth i64)) -> bool
+    (if (fx>= i (len x)) (if (fx= depth 0) t (refuse file x (fx- i 1) "a form is not closed"))
+      (let ((c (byte x i)))
+        (cond ((fx= c 34) (scan file x (closed-end file x i (fx+ i 1)) depth)) ((fx= c 59) (scan file x (line-end x i) depth))
+              ((fx= c 124) (refuse file x i "a bar")) ((and (fx= c 35) (fx< (fx+ i 1) (len x)) (fx= (byte x (fx+ i 1)) 92)) (refuse file x i "a character literal"))
+              ((fx= c 40) (scan file x (fx+ i 1) (fx+ depth 1)))
+              ((fx= c 41) (if (fx= depth 0) (refuse file x i "a parenthesis too many") (scan file x (fx+ i 1) (fx- depth 1)))) (t (scan file x (fx+ i 1) depth))))))
+  (def- closed-end ((file str) (x str) (from i64) (i i64)) -> i64
+    (cond ((fx>= i (len x)) (progn (refuse file x from "a string is not closed") 0)) ((fx= (byte x i) 34) (fx+ i 1)) ((fx= (byte x i) 92) (closed-end file x from (fx+ i 2)))
+          (t (closed-end file x from (fx+ i 1)))))
+  ;; End of the form or word at i.
+  (def- item-end ((t str) (i i64)) -> i64 (if (fx= (byte t i) 40) (form-end t i 0) (word-end t i)))
+  (def- one-form ((file str) (t str) (from i64) (x str)) -> Form
+    (let* ((h (gap-end x 1)) (he (word-end x h)) (head (sub x h he)) (n (gap-end x he)) (ne (word-end x n)) (name (sub x n ne)))
+      (if (equal head "") (refuse file t from "a form does not start with a word") nil)
+      (if (not (or (equal head "def") (equal head "def-"))) (make-form head name "" "" x)
+        (let* ((p (gap-end x ne)) (pe (item-end x p)) (a (gap-end x pe)) (r (gap-end x (fx+ a 2))) (re (item-end x r)))
+          (if (and (fx<= (fx+ a 2) (len x)) (equal (sub x a (fx+ a 2)) "->")) (make-form head name (sub x p pe) (sub x r re) x) (progn (refuse file t from (cat "no result type of " name)) (make-form head name "" "" x)))))))
+  (def- forms ((file str) (t str) (i i64) (acc (list Form))) -> (list Form)
+    (cond ((fx>= i (len t)) (reverse acc)) ((fx= (byte t i) 59) (forms file t (line-end t i) acc)) ((not (fx= (byte t i) 40)) (forms file t (fx+ i 1) acc))
+          (t (let ((e (form-end t i 0))) (forms file t e (cons (one-form file t i (sub t i e)) acc))))))
+  ;; The words of a text, without those of strings and comments.
+  (def- words ((x str) (i i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i (len x)) acc
+      (let ((c (byte x i)))
+        (cond ((fx= c 34) (words x (string-end x (fx+ i 1)) acc)) ((fx= c 59) (words x (line-end x i) acc))
+              ((word-byte c) (let ((e (word-end x i))) (words x e (put acc (sub x i e) t)))) (t (words x (fx+ i 1) acc))))))
+
+  ;; ---- Names ----
+
+  (def- leaf-p ((f Form)) -> bool (not (equal (Form-result f) "")))
+  ;; The C name of a leaf: letters and digits stay, every other byte is an underscore and its number in three digits.
+  (def- c-name ((n str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len n)) (cat "part_" (bytes-concat (reverse acc)))
+      (let ((c (byte n i)))
+        (c-name n (fx+ i 1) (cons (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))) (sub n i (fx+ i 1))
+                                    (cat "_" (s/pad-left (str c) 3 "0"))) acc)))))
+  ;; Names of the parameters in a list such as ((a i64) (b (ptr f64 mut) :borrowed)), with a space before each.
+  (def- given ((ps str) (i i64)) -> str
+    (cond ((fx>= i (len ps)) "") ((fx= (byte ps i) 59) (given ps (line-end ps i))) ((not (fx= (byte ps i) 40)) (given ps (fx+ i 1)))
+          (t (let ((a (gap-end ps (fx+ i 1)))) (cat " " (sub ps a (word-end ps a)) (given ps (form-end ps i 0)))))))
+
+  ;; ---- Parts ----
+
+  ;; Without the bodies of the leaves.
+  (def face ((file str) (text str)) -> str (bytes-concat (faces (forms file (readable file text) 0 nil))))
+  (def- faces ((fs (list Form))) -> (list str)
+    (if (null fs) nil
+      (let ((f (car fs))) (cons (if (leaf-p f) (cat (Form-head f) " " (Form-name f) " " (Form-params f) " " (Form-result f) "\n") (cat (Form-text f) "\n")) (faces (cdr fs))))))
+  ;; A leaf that calls the object of the file that has it. A C declaration has no place for :borrowed.
+  (def- link ((f Form)) -> str
+    (let ((c (c-name (Form-name f) 0 nil)))
+      (cat "(extern-c " c "_c \"" c "\" " (s/replace-all (Form-params f) " :borrowed" "") " -> " (Form-result f) ")\n(def- " (Form-name f) " " (Form-params f) " -> " (Form-result f)
+           " (return (" c "_c" (given (Form-params f) 1) ")))\n")))
+  (def- door ((f Form)) -> str
+    (cat "(def " (c-name (Form-name f) 0 nil) " " (Form-params f) " -> " (Form-result f) " (return (call-leaf " (Form-name f) (given (Form-params f) 1) ")))\n"))
+  (def- befores ((fs (list Form)) (used (map str bool))) -> (list str)
+    (if (null fs) nil
+      (let* ((f (car fs)) (rest (befores (cdr fs) used)))
+        (cond ((equal (Form-head f) "struct-layout") (cons (cat (Form-text f) "\n") rest)) ((not (has used (Form-name f))) rest)
+              ((leaf-p f) (cons (link f) rest)) ((s/starts-with (Form-head f) "static") (error (cat "a file uses the variable of another: " (Form-name f))))
+              (t (cons (cat (Form-text f) "\n") rest))))))
+  ;; The leaf is in its own file, so another one names it if two or more have the word.
+  (def- afters ((fs (list Form)) (files (map str i64))) -> (list str)
+    (cond ((null fs) nil) ((and (leaf-p (car fs)) (fx> (get files (Form-name (car fs))) 1)) (cons (door (car fs)) (afters (cdr fs) files))) (t (afters (cdr fs) files))))
+
+  (type Text (tuple str str))
+  (type Read (tuple str str (list Form) (map str bool)))
+  (def- read-texts ((xs (list Text))) -> (list Read)
+    (if (null xs) nil (let* ((x (car xs)) (t (readable (at x 0) (at x 1)))) (cons (vec (at x 0) t (forms (at x 0) t 0 nil) (words t 0 (map))) (read-texts (cdr xs))))))
+  ;; In how many files each word is.
+  (def- word-files ((rs (list Read)) (acc (map str i64))) -> (map str i64) (if (null rs) acc (word-files (cdr rs) (counted (map-keys (at (car rs) 3)) acc))))
+  (def- counted ((ks (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null ks) acc (counted (cdr ks) (put acc (car ks) (fx+ 1 (if (has acc (car ks)) (get acc (car ks)) 0))))))
+  ;; The forms of all files but one.
+  (def- others ((rs (list Read)) (n str)) -> (list Form) (cond ((null rs) nil) ((equal (at (car rs) 0) n) (others (cdr rs) n)) (t (append (at (car rs) 2) (others (cdr rs) n)))))
+  ;; Names and texts of the files, in the order of the joined source.
+  (def split ((xs (list Text))) -> (list Part) (let ((rs (read-texts xs))) (parts rs rs (word-files rs (map)) (leaf-names rs (map)))))
+  (def- parts ((xs (list Read)) (all (list Read)) (files (map str i64)) (leaves (map str bool))) -> (list Part)
+    (if (null xs) nil
+      (let* ((x (car xs)) (n (at x 0)))
+        (cons (make-part n (bytes-concat (befores (others all n) (at x 3))) (cat "\n" (bytes-concat (afters (at x 2) files))) (bytes-concat (faces (at x 2))) (bytes-concat (call-lines (at x 2) leaves))) (parts (cdr xs) all files leaves)))))
+
+  ;; ---- Calls ----
+
+  (def- leaf-names ((rs (list Read)) (acc (map str bool))) -> (map str bool) (if (null rs) acc (leaf-names (cdr rs) (names-of (at (car rs) 2) acc))))
+  (def- names-of ((fs (list Form)) (acc (map str bool))) -> (map str bool)
+    (cond ((null fs) acc) ((leaf-p (car fs)) (names-of (cdr fs) (put acc (fold/ascii-lower (Form-name (car fs))) t))) (t (names-of (cdr fs) acc))))
+  ;; A line for each leaf: its name, and the leaves that it names, all in lower case, since the compiler takes A and a for one name. A variable with the name of a leaf counts as one, which costs time and hides nothing.
+  (def- call-lines ((fs (list Form)) (leaves (map str bool))) -> (list str)
+    (cond ((null fs) nil) ((not (leaf-p (car fs))) (call-lines (cdr fs) leaves))
+          (t (let* ((f (car fs)) (n (fold/ascii-lower (Form-name f)))) (cons (cat n (named (map-keys (words (fold/ascii-lower (Form-text f)) 0 (map))) n leaves) "\n") (call-lines (cdr fs) leaves))))))
+  (def- named ((ws (list str)) (self str) (leaves (map str bool))) -> str
+    (cond ((null ws) "") ((and (has leaves (car ws)) (not (equal (car ws) self))) (cat " " (car ws) (named (cdr ws) self leaves))) (t (named (cdr ws) self leaves))))
+  (def- graph ((lines (list str)) (acc (map str (list str)))) -> (map str (list str))
+    (if (null lines) acc (let ((ws (s/split-ws (car lines)))) (graph (cdr lines) (if (null ws) acc (put acc (car ws) (cdr ws)))))))
+  ;; Whether calls can lead from a changed leaf back to it. `was` is the text of the file before, and `calls` has the lines of all files as they were.
+  (def circle-p ((file str) (was str) (text str) (calls str)) -> bool
+    (let* ((old (graph (s/split-lines calls) (map)))
+           (mine (s/split-lines (bytes-concat (call-lines (changed (forms file (readable file text) 0 nil) (forms file was 0 nil)) (all-true (map-keys old) (map)))))))
+      (circle-of mine (graph mine old))))
+  (def- changed ((fs (list Form)) (was (list Form))) -> (list Form)
+    (cond ((null fs) nil) ((same-form (Form-text (car fs)) was) (changed (cdr fs) was)) (t (cons (car fs) (changed (cdr fs) was)))))
+  (def- same-form ((x str) (fs (list Form))) -> bool (and (not (null fs)) (or (equal x (Form-text (car fs))) (same-form x (cdr fs)))))
+  (def- all-true ((ks (list str)) (acc (map str bool))) -> (map str bool) (if (null ks) acc (all-true (cdr ks) (put acc (car ks) t))))
+  (def- circle-of ((mine (list str)) (now (map str (list str)))) -> bool
+    (if (null mine) nil (let ((ws (s/split-ws (car mine)))) (or (and (not (null ws)) (has (reached (cdr ws) now (map)) (car ws))) (circle-of (cdr mine) now)))))
+  (def- calls-of ((m (map str (list str))) (n str)) -> (list str) (if (has m n) (get m n) nil))
+  ;; Every leaf that calls from `todo` can lead to, with these.
+  (def- reached ((todo (list str)) (m (map str (list str))) (seen (map str bool))) -> (map str bool)
+    (cond ((null todo) seen) ((has seen (car todo)) (reached (cdr todo) m seen)) (t (reached (append (calls-of m (car todo)) (cdr todo)) m (put seen (car todo) t)))))
+
+  ;; The files that join_host.aln joins, from its own list.
+  (def host-files ((script str)) -> (list str)
+    (let* ((i (s/index-of script "(def- files ()"))) (if (< i 0) (error "join_host.aln has no list of files") (quoted (sub script i (form-end script i 0)) 0))))
+  (def- quoted ((t str) (i i64)) -> (list str)
+    (cond ((fx>= i (len t)) nil) ((fx= (byte t i) 34) (let ((e (string-end t (fx+ i 1)))) (cons (sub t (fx+ i 1) (fx- e 1)) (quoted t e)))) (t (quoted t (fx+ i 1))))))

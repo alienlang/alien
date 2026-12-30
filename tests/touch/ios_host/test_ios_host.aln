@@ -3,7 +3,8 @@
 ;;;
 ;;; - The host is Typed Alien-S.
 ;;; - join_host.aln makes the host's source, with probe_leaves.als and other test leaves at its end. The C engine is the real one.
-;;; - Planted faults run fanout-jobs at a time, each in a process of its own that calls the prebuilt binary again as `fault DIR CC N`.
+;;; - Planted faults run fanout-jobs at a time, each in a process of its own that calls the prebuilt binary again as `fault DIR CC N`. A fault compiles only
+;;;   the file it changes, see host_parts.aln, and every probe passes with the unchanged host in parts too.
 ;;; - HOST_ONLY=anim_probe runs that probe and its faults alone, without the iOS objects.
 ;;; - Each planted fault changes one shipped file and must fail a named check, use a freed object, or end the process with a signal.
 ;;;   A compile error does not count.
@@ -23,6 +24,7 @@
 (import faults.part_b_faults :as part-b)
 (import faults.joint_faults :as joint)
 (import faults.kept_faults :as kept)
+(import host_parts :as hp)
 (import trace_text :as tt)
 (import part_d_trace :as pd)
 (import faults.part_d_faults :as pf)
@@ -109,9 +111,12 @@
 
 ;; ---- The host and its probes ----
 
+;; Leaves for the probes, at the end of the host's source.
+(def- extra-files () -> (list str)
+  (list (cat (test-dir) "/probe_leaves.als") (cat (test-dir) "/cost_ops.als") (cat (test-dir) "/shapes.als") (cat (test-dir) "/part_b_leaves.als") (cat (test-dir) "/part_d_leaves.als") (cat (test-dir) "/joint_leaves.als")))
 (def- join ((mode (list str)) (dir str)) -> str !exec
   (command (append (list "env" (cat "HOST_DIR=" dir) "timeout" "300" "build/alien-run" "--lib-dir" "lib" (cat (host-dir) "/join_host.aln"))
-             (append mode (list (cat (test-dir) "/probe_leaves.als") (cat (test-dir) "/cost_ops.als") (cat (test-dir) "/shapes.als") (cat (test-dir) "/part_b_leaves.als") (cat (test-dir) "/part_d_leaves.als") (cat (test-dir) "/joint_leaves.als"))))))
+             (append mode (extra-files)))))
 ;; The same source with the double's allocator, whose blocks end at a closed page.
 (def- guarded ((text str)) -> str
   (s/replace-all (s/replace-all (s/replace-all text "\"calloc\")" "\"guard_calloc\")") "\"realloc\")" "\"guard_realloc\")") "\"free\")" "\"guard_free\")"))
@@ -125,10 +130,14 @@
 (def- part-b-p ((probe str)) -> bool (or (s/starts-with probe "part_b") (equal probe "fault_b")))
 ;; The object of a debug build beside a host object, as an app links it.
 (def- dev-of ((host str)) -> str (cat host ".dev.o"))
-(def- dev-object ((dir str) (level str) (out str)) -> str (!exec !fs !fs-ro !try)
+(def- dev-source ((dir str) (out str)) -> str (!exec !fs !fs-ro !try)
   (let ((src (cat out ".als")))
     (command (list "env" (cat "HOST_DIR=" dir) "timeout" "60" "build/alien-run" "--lib-dir" "lib" (cat (host-dir) "/join_host.aln") "join-dev" src))
     (sh/write-atomic src (guarded (read-file src)) 420)
+    src))
+(def- dev-object ((dir str) (level str) (out str)) -> str (!exec !fs !fs-ro !try) (compiled-dev (dev-source dir out) level out))
+(def- compiled-dev ((src str) (level str) (out str)) -> str !exec
+  (progn
     (command (list "timeout" "60" "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level "--file" src "--out-obj" out))
     out))
 ;; The host's leaves from the files of dir as one object, and that of a debug build. On a compile error, names the definition that has it.
@@ -138,6 +147,56 @@
          (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level
                            "--file" (cat out ".als") "--out-obj" out) "")))
     (if (= (at r 0) 0) out (error (cat "the host does not compile: " (join (list "where" "build/alien" (cat out ".als")) dir))))))
+
+;; ---- The host in parts ----
+
+;; host_parts.aln has the idea. Text of a file as host-object compiles it. The files of this folder are one part more, "extra".
+(def- part-text ((dir str) (alone bool) (name str)) -> str !fs-ro
+  (let ((x (guarded (if (equal name "extra") (bytes-concat (read-each (extra-files))) (read-file (cat dir "/host_" name ".als")))))) (if alone (recorded x (beside)) x)))
+(def- read-each ((xs (list str))) -> (list str) !fs-ro (if (null xs) nil (cons (read-file (car xs)) (cons "\n" (read-each (cdr xs))))))
+(def- part-names () -> (list str) !fs-ro (append (hp/host-files (read-file (cat (host-dir) "/join_host.aln"))) (list "extra")))
+(def- part-texts ((alone bool) (names (list str))) -> (list (tuple str str)) !fs-ro
+  (if (null names) nil (cons (vec (car names) (part-text (host-dir) alone (car names))) (part-texts alone (cdr names)))))
+;; Where the parts of the unchanged host are, those for the probes of part B in a folder of their own. The file "calls" comes last.
+(def- parts-dir ((tmp str) (alone bool)) -> str (cat tmp (if alone "/parts-b" "/parts")))
+(def- compile-part ((src str) (out str)) -> bool !exec
+  (= (at (sh/exec-cmd (list "timeout" "120" "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" "-O2" "--file" src "--out-obj" out) "") 0) 0))
+(def- build-parts ((dir str) (alone bool) (ps (list hp/Part))) -> i64 (!exec !fs !fs-ro !try)
+  (if (null ps) 0
+    (let* ((p (car ps)) (at0 (cat dir "/" (hp/Part-name p))))
+      (sh/write-atomic (cat at0 ".before") (hp/Part-before p) 420) (sh/write-atomic (cat at0 ".after") (hp/Part-after p) 420) (sh/write-atomic (cat at0 ".face") (hp/Part-face p) 420)
+      (sh/write-atomic (cat at0 ".als") (cat (hp/Part-before p) (part-text (host-dir) alone (hp/Part-name p)) (hp/Part-after p)) 420)
+      (if (compile-part (cat at0 ".als") (cat at0 ".o")) (build-parts dir alone (cdr ps)) (error (cat "this part of the host does not compile: " at0 ".als"))))))
+;; The debug object of the unchanged host, and that of a changed one: a copy, unless its source differs.
+(def- dev-parts ((tmp str)) -> str (cat (parts-dir tmp nil) "/debug.o"))
+(def- changed-dev ((shared-dir str) (dir str) (out str)) -> str (!exec !fs !fs-ro !try)
+  (let ((old (dev-parts shared-dir)) (src (dev-source dir out)))
+    (if (equal (read-file src) (read-file (cat old ".als"))) (progn (command (list "cp" old out)) out) (compiled-dev src "-O2" out))))
+;; Builds the parts of the unchanged host, and its debug object.
+(def- parts-ready ((tmp str)) -> bool !fs-ro (sh/file-p (cat (parts-dir tmp t) "/calls")))
+(def- write-calls ((dir str) (ps (list hp/Part)) (acc (list str))) -> bool (!fs !try) (if (null ps) (sh/write-atomic (cat dir "/calls") (bytes-concat acc) 420) (write-calls dir (cdr ps) (cons (hp/Part-calls (car ps)) acc))))
+(def- parts-of ((tmp str) (alone bool)) -> bool (!exec !fs !fs-ro !try)
+  (let ((ps (hp/split (part-texts alone (part-names)))) (dir (parts-dir tmp alone))) (build-parts dir alone ps) (write-calls dir ps nil)))
+(def- all-parts ((tmp str)) -> i64 (!exec !fs !fs-ro !try)
+  (sh/mkdir-p (parts-dir tmp nil)) (sh/mkdir-p (parts-dir tmp t)) (dev-object (host-dir) "-O2" (dev-parts tmp))
+  (parts-of tmp nil) (parts-of tmp t) 0)
+(def- part-objects ((dir str) (names (list str)) (changed str) (with-o str)) -> (list str)
+  (if (null names) nil (cons (if (equal (car names) changed) with-o (cat dir "/" (car names) ".o")) (part-objects dir (cdr names) changed with-o))))
+(def- one-object ((cc str) (out str) (objects (list str))) -> str !exec (progn (command (append (list "timeout" "60" cc "-r" "-nostdlib" "-o" out) objects)) out))
+;; The unchanged host from its parts. It has to pass every probe too, or a fault could look caught because of the parts.
+(def- parts-host ((cc str) (tmp str) (alone bool)) -> str (!exec !fs !fs-ro !try)
+  (let ((out (cat tmp (if alone "/part-b" "/host") "-parts.o"))) (dev-object (host-dir) "-O2" (dev-of out)) (one-object cc out (part-objects (parts-dir tmp alone) (part-names) "" ""))))
+;; The host with the changed file of dir, from the parts in `shared-dir`: only that file is compiled. A file of an object of its own changes none. Another face,
+;; a part that does not compile because it names more than before, or a changed leaf that may be in a circle of calls, needs the joined source, which the compiler refuses
+;; if it is wrong as a whole.
+(def- changed-host ((cc str) (shared-dir str) (dir str) (file str) (out str) (alone bool)) -> str (!exec !fs !fs-ro !try)
+  (let* ((ps (parts-dir shared-dir alone)) (own (or (equal file "host_dev.als") (equal file "host_symbols.als"))) (name (if own "" (sub file 5 (- (len file) 4)))) (at0 (cat ps "/" name)) (o (cat out ".part.o")))
+    (if own (progn (changed-dev shared-dir dir (dev-of out)) (one-object cc out (part-objects ps (part-names) "" "")))
+      (let ((text (part-text dir alone name)))
+        (sh/write-atomic (cat out ".part.als") (cat (read-file (cat at0 ".before")) text (read-file (cat at0 ".after"))) 420)
+        (if (and (equal (hp/face name text) (read-file (cat at0 ".face"))) (not (hp/circle-p name (part-text (host-dir) alone name) text (read-file (cat ps "/calls")))) (compile-part (cat out ".part.als") o))
+          (progn (changed-dev shared-dir dir (dev-of out)) (one-object cc out (part-objects ps (part-names) name o)))
+          (host-object dir "-O2" out alone))))))
 
 ;; The hosted object of a probe. A planted fault only compiles the leaves again. --lib-tc=r15 leaves the processor's gs register alone,
 ;; as arm64 does.
@@ -560,7 +619,7 @@
     (let ((old (read-file file)))
       (if (s/contains old (at f 2)) nil (error (cat "fault text not found in " (at f 1) ": " (at f 2))))
       (sh/write-atomic file (s/replace-all old (at f 2) (at f 3)) 420))
-    (let ((got (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0) (limits mark))))
+    (let ((got (trace cc tmp (with-symbols dir (at f 1) shared) (changed-host cc (sh/getenv-or "HOST_AMBC" tmp) dir (at f 1) (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0) (limits mark))))
       (why-not (at f 0) mark got))))
 ;; The shared objects, with host_symbols.als of dir compiled again if that is the changed file.
 (def- with-symbols ((dir str) (file str) (shared (list str))) -> (list str) !exec
@@ -601,6 +660,7 @@
 ;; shared objects in objects.txt. Prints the faults that nothing caught, and returns their number.
 (def- run-faults ((bin str) (cc str) (tmp str) (shared (list str)) (fs (list str))) -> i64 (!exec !fs !io !try)
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
+  (if (or (null fs) (parts-ready tmp)) 0 (all-parts tmp))
   (let* ((r (again bin tmp (list "fault" tmp cc) fs))
          (got (at r 1)) (caught (count-of got "[CAUGHT]")) (missed (- (len fs) caught)))
     (if (= missed 0) nil (print (cat (s/replace-all got "[CAUGHT]\n" "") (at r 2))))
@@ -865,12 +925,13 @@
 (def- verdict-file ((tmp str) (run str)) -> str (cat tmp "/verdict" (s/replace-all run " " "-")))
 (def- not-ok ((tmp str) (runs (list str))) -> i64 (!fs-ro !try)
   (if (null runs) 0 (+ (if (equal (sh/read-file-or (verdict-file tmp (car runs)) "") "ok") 0 1) (not-ok tmp (cdr runs)))))
-;; Every probe at both levels, each in a process of its own like the planted faults: `probe DIR CC LEVEL NAME`. Returns how many failed.
+;; Every probe at both levels and with the host in parts, each in a process of its own like the planted faults: `probe DIR CC LEVEL NAME`. Returns how many failed.
 (def- run-both ((bin str) (cc str) (tmp str) (shared (list str)) (ps (list str))) -> i64 (!exec !fs !fs-ro !io !try)
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
   (map-each (lambda ((level str)) -> str
               (cat (host-object (host-dir) level (cat tmp "/host" level ".o") nil) (host-object (host-dir) level (cat tmp "/part-b" level ".o") t))) (list "-O2" "-Os"))
-  (let* ((runs (append (tagged "-O2" ps) (tagged "-Os" ps))) (r (again bin tmp (list "probe" tmp cc) runs)) (short (not-ok tmp runs)) (bad (if (and (= short 0) (not (= (at r 0) 0))) 1 short)))
+  (all-parts tmp) (parts-host cc tmp nil) (parts-host cc tmp t)
+  (let* ((runs (append (tagged "-O2" ps) (append (tagged "-Os" ps) (tagged "-parts" ps)))) (r (again bin tmp (list "probe" tmp cc) runs)) (short (not-ok tmp runs)) (bad (if (and (= short 0) (not (= (at r 0) 0))) 1 short)))
     (print (cat (at r 1) (if (= bad 0) "" (at r 2))))
     bad))
 (def- map-each ((f (fn (str) str (!exec !fs !fs-ro !try))) (xs (list str))) -> i64 (!exec !fs !fs-ro !try) (if (null xs) 0 (progn (f (car xs)) (map-each f (cdr xs)))))
@@ -915,7 +976,7 @@
          (missed (if pre-ok (run-faults bin cc tmp shared fs) (len fs))))
     (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
     (print "[SKIP] live UIKit run: needs a Mac with Xcode")
-    (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (if first (cat (str (len ps)) " probes at two levels, ") "") (str (len fs)) " planted faults caught" (if (or first (equal one "")) "" (cat " by " one)) ")")
+    (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (if first (cat (str (len ps)) " probes at two levels and in parts, ") "") (str (len fs)) " planted faults caught" (if (or first (equal one "")) "" (cat " by " one)) ")")
              (cat "[FAIL] test_ios_host: " (str bad) " checks, " (str missed) " faults not caught")))
     (if (= (+ bad missed) 0) 0 1)))
 

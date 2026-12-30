@@ -989,6 +989,7 @@
       "tests/touch/ios_sdk/uikit_double.aln"
       "tests/touch/ios_host/test_ios_host.aln"
       "tests/touch/ios_host/host_double.aln"
+      "tests/touch/ios_host/host_parts.aln"
       "tests/touch/ios_host/double_data.als"
       "tests/touch/ios_host/probe_kit.aln"
       "tests/touch/ios_host/host_api.aln"
