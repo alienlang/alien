@@ -20,7 +20,6 @@ extern "C" {
 
 typedef struct AdmShell AdmShell;
 typedef struct AdmDbHandle AdmDbHandle;
-typedef AdmDbHandle AdmDb;
 
 /* Callback invoked when flushing unconfirmed log frames fails (normal/full mode). */
 typedef void (*AdmDurabilityLostFn)(void *user_ctx, uint64_t from_lsn, uint64_t to_lsn);
@@ -109,12 +108,7 @@ typedef struct AdmOpenOptsV2 {
     int32_t seg_format_override;   /* 0=default(v1), 1=v1, 2=opt-in ADMS v2 ROWS */
 } AdmOpenOptsV2;
 
-/* Shell lifecycle and host queries. A process may create and destroy any number of shells and have several at once.
- * Destroying a direct shell gives ADM_OK even if its thread detaches only with another direct shell. The engine and seal
- * runtimes stay until unload: a symbol table that can grow and a thread-local key each, a heap per living thread that
- * called, and 512 KiB of address space for seal keys. Unload only when all shells and all other such threads are gone.
- * exit() with a live shell closes nothing, so its databases recover as after a crash. A fork() child must not unload or use
- * its parent's shells. It may create its own if no other thread was in a call. */
+/* Shell lifecycle and host queries. docs/db-mobile.md section 3.3 has the rules for several shells, unload, exit() and fork(). */
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);

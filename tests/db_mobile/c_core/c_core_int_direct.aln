@@ -33,7 +33,7 @@
           (ffi-write-u64 meta 16 1) (ffi-write-u64 meta 24 4194304) (ffi-write-i32 meta 32 1)
           (ffi-write-bytes (ffi-ptr-add meta 36) (len imp) imp)
           (h/is c (c-vreopen h-a meta mlen tok ack 256) -4 "direct-p2vec: short cap (<512) returns ADM_ABI_ERR_RANGE before take/wrap")
-          (h/is c (c-vreopen h-a meta mlen tok 0 512) -2 "direct-p2vec: null dst returns ADM_ABI_ERR_SPAN before take/wrap")
+          (h/is c (c-vreopen h-a meta mlen tok 0 512) -2 "direct-p2vec: null dst returns -2 (bad span) before take/wrap")
           (h/is c (c-vreopen h-b meta mlen tok ack 512) -1 "direct-p2vec: cross-handle owner mismatch rejected with ADM_ABI_ERR_BAD_HANDLE")
           (h/is c (c-vreopen h-a meta mlen tok ack 512) -1
                 "direct-p2vec: missing trusted pending bind on h_a rejected with ADM_ABI_ERR_BAD_HANDLE")

@@ -125,7 +125,7 @@
                   (match (mo/macho-parse (read-file obj))
                     ((res/Ok parsed)
                      (let ((counts (visibility (mo/machofile-syms parsed) 0 0 0 0 0)))
-                       (or (and (fx= (at counts 0) 29) (fx= (at counts 1) 0) (fx> (at counts 2) 20) (fx= (at counts 3) 0))
+                       (or (and (fx= (at counts 0) 30) (fx= (at counts 1) 0) (fx> (at counts 2) 20) (fx= (at counts 3) 0))
                            (progn (print-err (cat "codec_s iOS symbol counts (public, private, local helpers, external helpers): "
                                                   (format-sexp counts))) nil))))
                     ((res/Err e) (progn (print-err e) nil))))

@@ -188,15 +188,14 @@
 
   ;; Each Alien codec export adm_store_posix.c calls latches alien_last_error on return: the next export clears it, so
   ;; a trap mapped to an :on-error status would otherwise pass as an ordinary result. q_stub_encode stops destroy at
-  ;; its name encode for the C frame-budget probe, whose stack is too small for the codec. adm_crc32c is a header
-  ;; inline, so it is latched at its callers; q_crc_trap makes the export under it trap once, with the CRC unchanged.
+  ;; its name encode for the C frame-budget probe, whose stack is too small for the codec. q_crc_trap makes the
+  ;; export under adm_crc32c trap once, with the CRC unchanged.
   (def q-trap-hooks () -> str
-    (cat "#define adm_hc_crc32c_hw q_hc_crc32c_hw\n#include \"adm_store.h\"\n#include <stdio.h>\n"
-         "#undef adm_hc_crc32c_hw\n"
+    (cat "#include \"adm_store.h\"\n#include <stdio.h>\n"
          "extern uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);\n"
          "static int q_crc_trap;\n"
-         "uint32_t q_hc_crc32c_hw(const uint8_t *data, int64_t len) {\n"
-         "  uint32_t crc = adm_hc_crc32c_hw(data, len);\n"
+         "uint32_t q_crc32c(const uint8_t *data, size_t len) {\n"
+         "  uint32_t crc = adm_crc32c(data, len);\n"
          "  if (q_crc_trap) {\n"
          "    q_crc_trap = 0;\n"
          "    (void)adm_hc_crc32c_hw(data, -1); /* a real bounds trap stays pending for the latch */\n"
@@ -222,7 +221,7 @@
          "#define adm_admt_decode(...) Q_L(adm_admt_decode(__VA_ARGS__))\n"
          "#define adm_admt_encode(...) Q_L(adm_admt_encode(__VA_ARGS__))\n"
          "#define adm_durability_valid(...) Q_L(adm_durability_valid(__VA_ARGS__))\n"
-         "#define adm_crc32c(...) Q_L(adm_crc32c(__VA_ARGS__))\n"
+         "#define adm_crc32c(...) Q_L(q_crc32c(__VA_ARGS__))\n"
          "#define adm_hc_parse_mountinfo_class(...) Q_L(adm_hc_parse_mountinfo_class(__VA_ARGS__))\n"))
 
   ;; W13C whitebox part 3b, on guarded pthreads in forked children (a SIGSEGV stays observable):

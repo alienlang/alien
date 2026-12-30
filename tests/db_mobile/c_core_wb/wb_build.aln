@@ -132,7 +132,7 @@
 
   ;; Static functions that the drivers call.
   (def- statics () -> (list str)
-    (list "adm_seal_wipe_bytes" "pump_rotate_log_locked" "db_ensure_writable_materialized_locked" "verify_unsealed_ckpt_readback"
+    (list "pump_rotate_log_locked" "db_ensure_writable_materialized_locked" "verify_unsealed_ckpt_readback"
           "admit_reserve" "admit_release" "vec_reopen_try_heap_locked" "vec_classify_admr_reply" "vec_commit_locked"
           "db_record_mapped_entry"))
 

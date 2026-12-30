@@ -101,7 +101,9 @@
   ;; W12S whitebox part 1: every NUL-free table row against the retired GC host-codec adm_boot_id_valid /
   ;; adm_intent_failed_active FFI (with comparison floors so the check can never pass vacuously).
   (def- s-wb-gc () -> str
-    (cat "static int wb_w12s_gc(void) {\n"
+    (cat "extern bool adm_boot_id_valid(const char *boot_id);\n"
+         "extern bool adm_intent_failed_active(const char *fname, bool known, const char *boot_id);\n"
+         "static int wb_w12s_gc(void) {\n"
          "  int64_t nb = 0;\n"
          "  int64_t ni = 0;\n"
          "  for (size_t i = 0; i < sizeof(k_sboot) / sizeof(k_sboot[0]); i++) {\n"

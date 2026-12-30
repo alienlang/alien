@@ -443,6 +443,16 @@
 ;; Null-safe unseeded Castagnoli CRC32C C-ABI symbol (returns 0 when data == NULL or len == 0).
 (def hc-crc32c ((p int) (n int)) -> i64 !ffi (hc-crc32c-update 0 p n))
 
+;; Tail-recursive chunked zeroization of non-NULL foreign span p[0..n), because one ffi-zeroize! rejects > 256 MiB.
+(def- hc-seal-wipe-chunks ((p int) (n int)) -> i64 !ffi
+  (if (> n 268435456)
+    (progn (ffi-zeroize! p 268435456) (hc-seal-wipe-chunks (ffi-ptr-add p 268435456) (- n 268435456)))
+    (ffi-zeroize! p n)))
+
+;; Zero p[0..n) with stores that the optimizer keeps (no-op when p == NULL or n == 0).
+(def hc-seal-wipe-bytes ((p int) (n int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? p) (<= n 0)) 0 (progn (hc-seal-wipe-chunks p n) 0)))
+
 ;; ---------------------------------------------------------------------------
 ;; C-ABI Exports (Exact Prototypes Matching ext/db_mobile/core/adm_types.h)
 ;; ---------------------------------------------------------------------------
@@ -451,6 +461,7 @@
 (export-c "adm_hc_crc32c_hw" hc-crc32c-hw ((data c-ptr) (len i64)) -> u32 :on-error 0)
 (export-c "adm_crc32c_update" hc-crc32c-update ((crc u32) (data c-ptr) (len u64)) -> u32 :on-error 0)
 (export-c "adm_crc32c" hc-crc32c ((data c-ptr) (len u64)) -> u32 :on-error 0)
+(export-c "adm_seal_wipe_bytes" hc-seal-wipe-bytes ((p c-ptr) (n u64)) -> void)
 
 (export-c "adm_durability_valid" hc-durability-valid ((mode u32) (cls u32)) -> bool)
 (export-c "adm_edition_id_valid" hc-edition-id-valid ((ed-id c-ptr)) -> bool)

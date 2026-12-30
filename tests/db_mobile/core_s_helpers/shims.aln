@@ -25,8 +25,7 @@
                  (progn (write-file (cat base ".s") asm) t)
                  (try-cmd (sh/exec-cmd (list cc "-c" (cat base ".s") "-o" (cat base ".o")) "")
                           "persist wipe assemble" nil t)
-                 (try-cmd (sh/exec-cmd (list oc "--globalize-symbol=ckpt_persist_locked"
-                                             "--globalize-symbol=adm_seal_wipe_bytes" (cat base ".o")) "")
+                 (try-cmd (sh/exec-cmd (list oc "--globalize-symbol=ckpt_persist_locked" (cat base ".o")) "")
                           "persist wipe expose" nil t)
                  (try-cmd (sh/exec-cmd (append cmd (list "-g" "-c" src "-o" (cat base ".layout.o"))) "")
                           "persist wipe layout compile" nil t)

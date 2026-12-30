@@ -36,8 +36,8 @@
 
   ;; A planted fault: the codec among objs with another name for one function that adm_types.h declares.
   (def- check-renamed ((e Env) (k nb/Kit) (what str) (objs (list nb/Obj))) -> i64 (!io !fs-ro !try)
-    (let* ((tgt (nb/kit-target k)) (nm "adm_intent_failed_filename") (bytes (or (sh/read-file-or (nb/object-path k "adm_codec_s") "") "")))
-      (match (nb/read-object "adm_codec_s" tgt (s/replace-all bytes nm "adm_intent_failed_filenamX"))
+    (let* ((tgt (nb/kit-target k)) (nm "adm_encode_name") (bytes (or (sh/read-file-or (nb/object-path k "adm_codec_s") "") "")))
+      (match (nb/read-object "adm_codec_s" tgt (s/replace-all bytes nm "adm_encode_namX"))
         ((r/Err x) (verdict nil x))
         ((r/Ok o) (verdict (equal (nb/provider-errors (names-in e tgt (env-types-h e)) (env-has-core e) (with-object objs o))
                                   (list (cat nm ": defined by nothing, expected adm_codec_s")))

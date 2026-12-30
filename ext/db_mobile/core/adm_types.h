@@ -46,9 +46,6 @@ typedef enum AdmStatus {
 #define ADM_SEAL_DB_ID_BYTES        32u
 #define ADM_SEAL_SALT_BYTES         24u
 #define ADM_ADME_LOG_HEADER_BYTES   100u
-#define ADM_ADME_ROLE_SEGMENT       1u
-#define ADM_ADME_ROLE_LOG           2u
-#define ADM_ADME_ROLE_SYNC          3u
 #define ADM_ADME_SYNC_DIR_REQ       1
 #define ADM_ADME_SYNC_DIR_RESP      2
 #define ADM_ADMS_MIN_BYTES          84u
@@ -59,33 +56,18 @@ typedef enum AdmStatus {
 #define ADM_MMAP_FLAG_V2_CAP        0x0100
 #define ADM_MMAP_FLAG_RANDOM        0x0200
 #define ADM_ADME_MAX_SEG_BYTES      67371192u
-#define ADM_ADME_MAX_LOG_BYTES      28311552u
-#define ADM_ADME_MAX_SYNC_PT_BYTES  3669952u
 #define ADM_ADME_MAX_SYNC_CT_BYTES  3670016u
 #define ADM_SEG_KIND_GENESIS        1
 #define ADM_SEG_KIND_ROWS           2
 #define ADM_SEG_KIND_REGISTERS      3
-#define ADM_SEG_KIND_SEARCH         4
-#define ADM_SEG_KIND_SEARCH_DEL     5
 #define ADM_SEG_KIND_VECTOR         6
 
-/* DSE-immune volatile byte zeroization for key material and salts. */
-static inline void adm_seal_wipe_bytes(void *ptr, size_t len) {
-    if (ptr == NULL || len == 0u) {
-        return;
-    }
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    for (size_t i = 0u; i < len; i++) {
-        p[i] = 0u;
-    }
-}
+/* Volatile zeroization for key material and salts, from adm_codec_s.als. */
+void adm_seal_wipe_bytes(void *ptr, size_t len);
 
 /* Format versions and fixed limits (mirroring lib/db_mobile/{store,segment,log,proto}.aln). */
-#define ADM_REC_VERSION             1u
-#define ADM_ADMN_VERSION            1u
 #define ADM_ADMN_SLOT_BYTES         65536u
 #define ADM_ADML_HEADER_BYTES       36u
-#define ADM_ADMP_VERSION            1u
 #define ADM_ADMP_MIN_BYTES          21u
 #define ADM_ADMQ_MAX_BYTES          16777216u
 #define ADM_ADMR_MAX_BYTES          4194304u
@@ -121,19 +103,10 @@ static inline void adm_seal_wipe_bytes(void *ptr, size_t len) {
 
 /* Engine C/Wasm ABI error codes (lib/db_mobile/ffi_slot.aln, disjoint from -(len + 64) <= -65). */
 #define ADM_ABI_ERR_BAD_HANDLE      INT64_C(-1)
-#define ADM_ABI_ERR_SPAN            INT64_C(-2)
 #define ADM_ABI_ERR_RANGE           INT64_C(-4)
 #define ADM_ABI_ERR_NO_RESP         INT64_C(-5)
 #define ADM_ABI_ERR_RESP_PENDING    INT64_C(-6)
 #define ADM_ABI_ERR_POISONED        INT64_C(-7)
-#define ADM_ABI_ERR_BUSY            INT64_C(-8)
-#define ADM_ABI_ERR_FULL            INT64_C(-9)
-#define ADM_ABI_ERR_NOT_FOUND       INT64_C(-10)
-#define ADM_ABI_ERR_NOT_OPEN        INT64_C(-11)
-#define ADM_ABI_ERR_WORK_LIMIT      INT64_C(-12)
-#define ADM_ABI_ERR_TOO_LARGE       INT64_C(-13)
-#define ADM_ABI_ERR_CORRUPT         INT64_C(-14)
-#define ADM_ABI_SHORT_BUF_BIAS      INT64_C(64)
 
 /* Edition classification states in strict Storage Design section 3.2 priority order. */
 typedef enum AdmEdStateKind {
@@ -199,38 +172,15 @@ static inline uint64_t adm_get_le64(const uint8_t *p) {
     return (uint64_t)adm_get_le32(p) | ((uint64_t)adm_get_le32(p + 4) << 32);
 }
 
-static inline void adm_put_le64(uint8_t *p, uint64_t v) {
-    adm_put_le32(p, (uint32_t)(v & 0xFFFFFFFFu));
-    adm_put_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFu));
-}
+/* NULL-safe Castagnoli CRC32C (0x82F63B78) of up to 2^63 - 1 bytes, from adm_codec_s.als. */
+uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len);
+uint32_t adm_crc32c(const uint8_t *data, size_t len);
 
-/* Castagnoli CRC32C (0x82F63B78), from adm_codec_s.als. */
-uint32_t adm_hc_crc32c_update_hw(uint32_t crc, const uint8_t *data, int64_t len);
-uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);
-static inline uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
-    if (len == 0u || data == NULL) return crc;
-    while (len > 268435456u) { crc = adm_hc_crc32c_update_hw(crc, data, 268435456); data += 268435456u; len -= 268435456u; }
-    return adm_hc_crc32c_update_hw(crc, data, (int64_t)len);
-}
-static inline uint32_t adm_crc32c(const uint8_t *data, size_t len) {
-    return (len == 0u || data == NULL) ? 0u : (len <= 268435456u ? adm_hc_crc32c_hw(data, (int64_t)len) : adm_crc32c_update(0u, data, len));
-}
-
-/* Validators and name encoding (Storage Design sections 3.2, 6.4, 6.6, 10). */
+/* Validators and name encoding (Storage Design sections 3.2, 6.6, 10). */
 bool adm_durability_valid(uint8_t mode, uint8_t cls);
-bool adm_edition_id_valid(const char *ed_id);
-bool adm_edition_dir_valid(const char *dir_name);
 bool adm_raw_name_valid(const char *name);
-bool adm_enc_name_valid(const char *enc_name);
 AdmStatus adm_encode_name(const char *raw_name, char *out, size_t out_cap);
-bool adm_boot_id_valid(const char *boot_id);
 bool adm_bridge_query_tag_valid(const char *query_tag);
-bool adm_engine_file_name_valid(const char *fname);
-bool adm_post_create_engine_file(const char *fname);
-
-/* Native .intent-failed-* marker helpers (Storage Design section 6.4). */
-AdmStatus adm_intent_failed_filename(bool boot_known, const char *boot_id, char *out, size_t out_cap);
-bool adm_intent_failed_active(const char *fname, bool cur_boot_known, const char *cur_boot_id);
 
 /* Byte-identical ADMK / ADMT / ADMD / ADMF record codecs. */
 AdmStatus adm_admk_encode(const AdmCreationRec *rec, uint8_t *out, size_t out_cap, size_t *out_len);

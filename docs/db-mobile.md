@@ -428,6 +428,15 @@ Storage lives strictly inside the app's private container at `Library/Applicatio
 
 **Removed `adm_hc_*` helpers and `adm_put_le16` have no public replacement.** The six `adm_hc_*` wrappers (`adm_hc_classify_edition_state`, `adm_hc_seal_validate_key_cfg`, `adm_hc_seal_inspect`, `adm_hc_mv_skip`, `adm_hc_admr_header`, `adm_hc_admq_policy`) and the `adm_types.h` inline helper `adm_put_le16` were declared in the public header shipped by the XCFramework and have been removed with no supported public replacement for SDK users (this repository had no callers outside tests). Calling the underlying Typed Alien-S leaves directly is unsupported: in an XCFramework or SDK build their header is not shipped and their symbol names and visibility differ, even if a static link happens to resolve them.
 
+**The public headers declare only what the core, the SDKs or a host uses.** These names left `adm_types.h` and `adm_core.h` with no public replacement unless one is named here:
+
+- Validators and marker helpers without a caller: `adm_edition_id_valid`, `adm_edition_dir_valid`, `adm_enc_name_valid`, `adm_boot_id_valid`, `adm_engine_file_name_valid`, `adm_post_create_engine_file`, `adm_intent_failed_filename` and `adm_intent_failed_active`.
+- The entry points `adm_hc_crc32c_hw` and `adm_hc_crc32c_update_hw`. Call `adm_crc32c` or `adm_crc32c_update`, which accept NULL and lengths up to 2^63 - 1.
+- The inline helper `adm_put_le64` and the type alias `AdmDb` (use `AdmDbHandle`).
+- Constants with no user: `ADM_REC_VERSION`, `ADM_ADMN_VERSION`, `ADM_ADMP_VERSION`, `ADM_ADME_ROLE_*`, `ADM_ADME_MAX_LOG_BYTES`, `ADM_ADME_MAX_SYNC_PT_BYTES`, `ADM_SEG_KIND_SEARCH`, `ADM_SEG_KIND_SEARCH_DEL`, `ADM_ABI_SHORT_BUF_BIAS`, and the `ADM_ABI_ERR_*` codes `SPAN`, `BUSY`, `FULL`, `NOT_FOUND`, `NOT_OPEN`, `WORK_LIMIT`, `TOO_LARGE` and `CORRUPT`.
+
+`adm_crc32c`, `adm_crc32c_update` and `adm_seal_wipe_bytes` are now functions of the linked codec object instead of header inlines, so a C host must link the library to use them.
+
 **Not all ABI constant checks are automatic in an SDK build.** A plain SDK build does not check these ABI constants automatically. Run [`adm_abi_check.aln`](../tests/db_mobile/c_core/adm_abi_check.aln) explicitly to check the table in [`adm_abi.aln`](../tests/db_mobile/c_core/adm_abi.aln). Give it `ext/db_mobile/core`, a directory with the C headers that `build/alien --alien-s --emit-header` writes for the three leaf modules, and the compilers. The check covers the host compiler and target only, and does not verify an Apple or Android cross-target build that might carry different values.
 
 ### 3.3 Android (Kotlin + JNI)

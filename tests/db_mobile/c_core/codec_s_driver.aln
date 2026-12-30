@@ -7,6 +7,8 @@
 (extern-c c-page "getpagesize" () -> i32)
 (extern-c c-mmap "mmap" ((block c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((block c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((block c-ptr) (n u64)) -> i32)
+(extern-c o-error "adm_hc_alien_last_error" () -> c-ptr)
 
 ;; Bind the compiled reference and leaf exports with a shared native signature.
 (defmacro pair-c (o n c params ret)
@@ -17,6 +19,7 @@
 (pair-c o-crcu n-crcu "adm_hc_crc32c_update_hw" ((crc u32) (p c-ptr) (n i64)) u32)
 (pair-c o-crc n-crc "adm_crc32c" ((p c-ptr) (n u64)) u32)
 (pair-c o-crcs n-crcs "adm_crc32c_update" ((crc u32) (p c-ptr) (n u64)) u32)
+(pair-c o-wipe n-wipe "adm_seal_wipe_bytes" ((p c-ptr) (n u64)) void)
 (pair-c o-dur n-dur "adm_durability_valid" ((mode u32) (cls u32)) bool)
 (pair-c o-ed n-ed "adm_edition_id_valid" ((p c-ptr)) bool)
 (pair-c o-dir n-dir "adm_edition_dir_valid" ((p c-ptr)) bool)
@@ -508,6 +511,38 @@
           (vec (n-crc1 p -1) (n-crc1 p 268435457) (n-crcu 7 p -1) (n-crcu 7 p 268435457)) "")
     2))
 
+;; Each wipe zeroes exactly the n bytes before the guard page, keeps the 16 bytes in front of them, and ignores NULL.
+(def- wipes ((m Mem) (i i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (let ((v (vec 0 1 7 8 9 31 32 100 4096 65536)))
+    (if (fx>= i (len v))
+      (progn (o-wipe 0 0) (n-wipe 0 0) (o-wipe 0 5) (n-wipe 0 5) acc)
+      (let* ((n (at v i)) (img (fill (a5) (fx+ 16 n))) (want (cons 0 (cat (fill (a5) 16) (fill (nul) n)))))
+        (same "seal_wipe_bytes reference" want (on-image m img (lambda ((p int)) (progn (o-wipe (+ p 16) n) 0))) (str n))
+        (same "seal_wipe_bytes" want (on-image m img (lambda ((p int)) (progn (n-wipe (+ p 16) n) 0))) (str n))
+        (wipes m (fx+ i 1) (fx+ acc 2))))))
+
+;; Mark the bytes around the 256 MiB limit of one ffi-zeroize! in the mapping at p, leave an error in the reference, and
+;; run wipe f of 268435457 bytes: 1 if an error is still there, else 0, and the marked bytes. The last is past the end.
+(def- big-wipe ((p int) (f (fn (int) i64 !ffi))) -> (list i64) (!ffi !dyn)
+  (ffi-write-u8 p 0 165) (ffi-write-u8 p 268435455 165) (ffi-write-u8 p 268435456 165) (ffi-write-u8 p 268435457 165)
+  (o-crc1 p 268435457)
+  (if (ffi-ptr-null? (o-error)) (error "[FAIL] codec_s big wipe: a refused checksum left no error") nil)
+  (funcall f p)
+  (cons (if (ffi-ptr-null? (o-error)) 0 1)
+        (list (ffi-read-u8 p 0) (ffi-read-u8 p 268435455) (ffi-read-u8 p 268435456) (ffi-read-u8 p 268435457))))
+
+;; One byte over 256 MiB: both wipes clear the marks up to the last byte and not the one after it, and the reference
+;; leaves no error.
+(def- big-wipes () -> i64 (!io !ffi !dyn)
+  (let ((p (c-mmap 0 268439552 3 16418 -1 0)))
+    (if (> p 0) nil (error "[FAIL] codec_s big wipe: mmap"))
+    (same "seal_wipe_bytes reference over 256 MiB" (list 0 0 0 0 165)
+          (big-wipe p (lambda ((q int)) (progn (o-wipe q 268435457) 0))) "")
+    (same "seal_wipe_bytes over 256 MiB" (list 0 0 0 165)
+          (cdr (big-wipe p (lambda ((q int)) (progn (n-wipe q 268435457) 0)))) "")
+    (c-munmap p 268439552)
+    2))
+
 ;; 20 checksums of the 64 KiB at p with the one-shot or the continuing entry point.
 (def- crc-loop ((p int) (one bool) (i i64)) -> i64 !ffi
   (if (fx= i 0) 0 (progn (if one (n-crc1 p 65536) (n-crcu 1 p 65536)) (crc-loop p one (fx- i 1)))))
@@ -545,7 +580,7 @@
          (d (durs 0 0))
          (r (records m 0 6000 424242 0))
          (rn (fx+ (record-nulls m 0 0) (fx+ (raw-strings m 0 8080 0) (fx+ (raw-limits m 0 0 0) (fx+ (overlap m 0 -420 0) (fx+ (slot-overlap m (slot-of 5 1 2 99) 0 0) (huge-caps m 0 0)))))))
-         (s (fx+ (slots m 0 5 0) (fx+ (check-slot m nil 65536) (check-slot m (fill "x" 65535) 65535))))
+         (s (fx+ (fx+ (fx+ (wipes m 0 0) (big-wipes)) (slots m 0 5 0)) (fx+ (check-slot m nil 65536) (check-slot m (fill "x" 65535) 65535))))
          (safe (safe-tables m 0 3000 31337 0))
          (mt (fx+ (tables m 0 3000 31337 0) (fx+ (check-mounts m nil 8 1) (fx+ (check-mounts m "" 8 1) (fx+ (device-limits m) (big-spans hw)))))))
     (n-cpu 0)

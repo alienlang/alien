@@ -44,13 +44,13 @@
 ;;;   (only happy 305-byte JSON and resize -306 are pinned); alien-h-map-errors
 ;;;   individual map_len, gen_len and src_len overlong refusals beyond the one
 ;;;   combined 9999 header row, and resize refusals for map-errors output.
-;;; - db_mobile.host_codec_native (28 exports): accepted and refused rows pin
+;;; - db_mobile.host_codec_native (29 exports): accepted and refused rows pin
 ;;;   durability mask, edition id/dir, raw/enc/boot/query-tag validators,
 ;;;   engine filenames, post-create, intent markers, record encode/decode
 ;;;   happy paths, CRC hello/seeded values and mountinfo ext4 contrast.
 ;;;   Record encoder out-cap exact and 1-byte-short, NULL CRC with non-zero
 ;;;   seed, .intent-failed-unknown output and ADMF boot_known 0 are pinned.
-;;;   Simply untested: hc-admn-slot-header with a valid 64 KiB unsealed slot
+;;;   Simply untested: hc-seal-wipe-bytes; hc-admn-slot-header with a valid 64 KiB unsealed slot
 ;;;   (only a short 10-byte slot returning -2 is pinned); raw-name 120 accepted
 ;;;   and 121 refused boundary; enc-name 240 accepted and 241 refused boundary;
 ;;;   boot-id 128 accepted and 129 refused boundary; query-tag 64 accepted and

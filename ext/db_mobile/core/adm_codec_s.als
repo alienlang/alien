@@ -1,8 +1,9 @@
 ;;; AlienDB Mobile native host codec (`ext/db_mobile/core/adm_codec_s.als`), Typed Alien-S, zero GC and zero runtime.
-;;; Defines the validators, record codecs, mount parser and CRC32C that adm_types.h declares, under those public names,
-;;; so default builds carry one Alien runtime, the engine's (--with-seal adds the seal object's).
+;;; Defines the validators, record codecs, mount parser, CRC32C and key wipe that adm_types.h declares, under those public
+;;; names, so default builds carry one Alien runtime, the engine's (--with-seal adds the seal object's).
 ;;; lib/db_mobile/host_codec_native.aln has the same exports on a runtime of its own, and
 ;;; tests/db_mobile/codec_s_test.aln uses it as the reference for this file.
+;;; The validators and marker helpers that adm_types.h does not declare have no C caller; the suites use them as a reference.
 ;;; No call attaches a thread, allocates, or depends on the engine being initialized, trapped, or shut down.
 ;;; An output may overlap an input, because the input strings are staged on the stack first (their index masks prove to
 ;;; the IR verifier that the stage stays in bounds). Every reject leaves the output untouched, and an output size of 2^63
@@ -188,6 +189,11 @@
 ;; NULL-safe checksum without the 256 MiB limit; NULL or an empty span returns 0.
 (def adm_crc32c ((p (slice u8))) -> i64
   (return (call-leaf adm_crc32c_update 0 p)))
+
+;; Overwrite key material with volatile zero stores, which the optimizer must keep. NULL is a no-op at any length.
+(def adm_seal_wipe_bytes ((p (slice u8 mut))) -> void
+  (if (slice-null? p) (return))
+  (secure-wipe! p))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 2: C string and field helpers
