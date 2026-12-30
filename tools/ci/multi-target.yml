@@ -44,6 +44,7 @@
 #                             6-way sharded `test-lib`, whose five `media_*` sections partition `test-media`
 #                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #                             Shards are packed by measured duration. Fixed places: `test-db` on 1 (sql.js step),
+#                             which `test-quick-without-db` leaves the AlienDB suites to,
 #                             `test-touch-native-codegen` on 6 and `test-touch` on 7 (JDK 21 check), `test-tv*` on 12 (Lean).
 #                             Suites that run extra Lean checks when `lean` is on PATH (`test-game`, `test-quick`, `test-web`
 #                             and others) must stay off shard 12. In a shard, checks that read the state of the checkout run
@@ -2057,8 +2058,8 @@ jobs:
               echo "::group::make test-lib (shard 3/6)"
               if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 3 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-3"); fi
               echo "::endgroup::"
-              echo "::group::make test-quick"
-              if ! make test-quick QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
+              echo "::group::make test-quick-without-db"
+              if ! make test-quick-without-db QUICK_TEST_JOBS=4; then FAILED+=("test-quick"); fi
               echo "::endgroup::"
               echo "::group::make test-lib (shard 4/6)"
               if ! ALIEN_STRICT_CI=1 make test-lib PKG_TEST_JOBS=4 PKG_TEST_HAL=0 PKG_TEST_ARGS="--shard 4 6 --exclude audio_rt --exclude dw"; then FAILED+=("test-lib-4"); fi
