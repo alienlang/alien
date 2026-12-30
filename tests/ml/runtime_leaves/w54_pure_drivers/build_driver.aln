@@ -3,7 +3,7 @@
 ;;;
 ;;;   build_driver.aln DIR NAME TAG CC LIB_DIR "MAIN.aln FILE.aln ..." "LEAF.als ..." [COMPILER_FLAG | OBJECT] ...
 ;;;
-;;; Prints the path of the program.
+;;; Compiles only the part of the runtime that the driver uses (-DW54_USED_ONLY). Prints the path of the program.
 
 (import str :as s)
 (import w54_pure_drivers.driver_build :as db)
@@ -23,5 +23,5 @@
       (dwarf/self-test! cc dir (str target))
       (print (db/build! (db/make-driver (nth 1 args) dir (str target) (nth 4 args) (s/split-ws (nth 5 args))
                                         (s/split-ws (nth 6 args)) nil)
-                        cc (nth 2 args) (select rest t) (select rest nil)))
+                        cc (nth 2 args) (cons "-DW54_USED_ONLY" (select rest t)) (select rest nil)))
       0)))
