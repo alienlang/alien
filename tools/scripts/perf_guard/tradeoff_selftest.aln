@@ -1404,8 +1404,8 @@
                           "no file under ext/ or tests/ is Tier 1 by directory, name or extension" fails))
            (f2 (tier-case (list "tests/crypto/a.aln" "tests/crypto_test.aln" "tests/crypto_pqc/a.aln" "tests/cryptography.aln" "tests/crypto/README.md" "tests/security/a.aln" "tests/security_test.aln"
                                 "tests/ci/a.aln" "Tests/Crypto/a.aln" "tests/x_mods/crypto_test.aln" "ext/crypto_shim/a.c" "ext/crypto_shim/CMakeLists.txt" "ext/ml/xcrypta.c" "ext/ml/mysecurity.c"
-                                "EXT/ml/Security.c" "ext/x_mods/security.c" "ext/ml/tls.c" "ext/db_mobile/core/seal.c" (pgt/tier1-list-path)) 3
-                          "crypto, security and CI tests, ext/ paths with crypt or security and the Tier 1 list are Tier 3" f1))
+                                "EXT/ml/Security.c" "ext/x_mods/security.c" "ext/ml/tls.c" "ext/db_mobile/core/seal.c" "tools/common/xa_diag_json_escape.aln" (pgt/tier1-list-path)) 3
+                          "crypto, security and CI tests, ext/ paths with crypt or security, the shared JSON escape and the Tier 1 list are Tier 3" f1))
            (f3 (tier-case (list "tests/cidr_test.aln" "tests/cipher.aln" "tests/stdlib/crypto/a.aln" "tests/stdlib/security/a.aln" "x/tests/crypto/a.aln" "lib/ext/crypt_a.aln") 2
                           "the Tier 3 rule for tests holds only at the top of tests/" f2))
            (err (pgt/tier1-self-test "")))

@@ -1234,7 +1234,7 @@
             (list "makefile" "gnumakefile" "lib/non_aln_scope.aln" "lib/topic-folders"
                   "lib/devtools/ci_coverage.aln" "lib/devtools/os_git_audit.aln" "lib/devtools/par_check.aln" "lib/devtools/size_lint.aln"
                   "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
-                  "tools/xao_linker/xa_xao_cli.aln"
+                  "tools/xao_linker/xa_xao_cli.aln" "tools/common/xa_diag_json_escape.aln"
                   "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"
                   "tools/scripts/check-lean-extraction.aln" "tools/scripts/check-test-hygiene.aln"
                   "tools/scripts/check-ml-rt-size.aln" "tools/scripts/check-oss-hygiene.aln"
