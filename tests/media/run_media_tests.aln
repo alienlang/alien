@@ -11,6 +11,7 @@
 ;;; to canonical order, and each pool fails closed unless it submitted its inventory exactly once.
 ;;; Fast runs -O2 and -O2 GC64K with 2,000 mutants per codec. --full or MEDIA_TIER=full adds -O1,
 ;;; -O1 GC64K and AArch64 -O2 under qemu-aarch64, with 100,000 mutants per codec. --fast overrides the environment.
+;;; A GC64K mode runs the binary of its level with --gc-size at run time; a suite with its own xa-cli-main builds twice.
 ;;; A suite must exit 0, emit its exact terminal record, and match the x86-64 -O2 transcript in each mode.
 ;;; The fast mutant modes share one 60 s deadline per codec, including builds.
 ;;; The remaining checks cover wasm32 build and runtime parity, chart and extraction freshness,
