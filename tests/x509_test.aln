@@ -598,6 +598,30 @@
              "x509_crypto: unsupported ECDSA curve: secp256k1")
         "wave7: ecdsa-validate-public-key rejects unsupported curve"))))
 
+;; Reject unknown-curve ECDSA leaf keys: secp256k1 OID with garbage point must not verify.
+(def- test-unknown-curve ((fails (list str))) -> (list str)
+  (let* ((k-root (mk-ed-key "101112131415161718191a1b1c1d1e1f"))
+         (dn-root (list (cons "C" "US") (cons "O" "Alien PKI") (cons "CN" "Alien Root CA")))
+         (dn-leaf (list (cons "CN" "api.example.com")))
+         (root-r (build-parse
+                   (x509/make-certbuildspec 1 dn-root dn-root 1700000000 2600000000
+                     t t 1 (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign))
+                     nil nil nil nil nil nil nil (list "example.com") (list "bad.example.com"))
+                   (key-pub k-root) k-root))
+         (garbage (cat (bytes-byte 4) (repeat-byte 255 64 (strbuf-new 64)))))
+    (match root-r
+      ((r/Err e) (cons (cat "unknown-curve: root build failed: " e) fails))
+      ((r/Ok root)
+       (match (build-parse
+                (x509/make-certbuildspec 42 dn-leaf dn-root 1700000000 1850000000
+                  nil nil 0 (xext/ku-digital-signature) nil nil nil nil nil nil nil nil nil)
+                (xext/PkEcdsa "1.3.132.0.10" 'unknown garbage) k-root)
+         ((r/Err e) (cons (cat "unknown-curve: leaf build failed: " e) fails))
+         ((r/Ok leaf)
+          (chk (match (x509/x509-verify-chain leaf nil (list root) (x509/x509-verify-opts 1750000000))
+                 ((r/Ok _) nil) ((r/Err _) t))
+            "unknown-curve: unknown-curve garbage leaf rejected" fails)))))))
+
 ;; Entry point returning ALL_TESTS_PASSED on zero failures or the list of failures.
 (def main () -> (or str (list str))
   (let* ((fails (->> nil
@@ -606,6 +630,7 @@
                   (test-bit-len-boundaries)
                   (test-rfc6125)
                   (test-chains)
+                  (test-unknown-curve)
                   (test-x509-parse-strict)
                   (test-wave7-crypto))))
     (if (null fails) "ALL_TESTS_PASSED" (reverse fails))))

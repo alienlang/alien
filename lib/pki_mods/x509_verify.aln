@@ -388,7 +388,7 @@
          (match (xcrypto/ecdsa-validate-public-key curve pt)
            ((r/Err e) (r/Err (cat "x509: invalid leaf ECDSA public key: " e)))
            ((r/Ok _) (r/Ok t)))
-         (r/Ok t)))
+         (r/Err "x509: unsupported ECDSA curve")))
       ((xext/PkEd25519 pk)
        (cond
          ((not (fx= (len pk) 32)) (r/Err "x509: invalid leaf Ed25519 public key length"))
