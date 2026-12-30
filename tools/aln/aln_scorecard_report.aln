@@ -21,7 +21,7 @@
 ;;;            "baseline_name": "baseline", "candidate_name": "candidate",
 ;;;            "hardware": { "device": "...", "hbm_peak_gbs": 2039.0 },
 ;;;            "provenance": { "date_utc": "...", "git_commit": "...", "host": "...", "protocol": "..." },
-;;;            "gates": { ... }, "rows": [ ... ] }   ("cells" accepted if "rows" absent)
+;;;            "gates": { ... }, "rows": [ ... ] }   ("cells" accepted if "rows" absent, never both)
 ;;;     2. Single-row object: { "id": "...", "p50_ms": ..., ... }
 ;;;     3. Array of row objects: [ { "id": "...", ... }, ... ]
 ;;;   Per-row fields:
@@ -274,6 +274,16 @@
          (tol (if (f64> rel 1.0e-12) rel 1.0e-12)))
     (not (f64> diff tol))))
 
+;; Tests whether a stated value matches the one its own raw numbers imply, allowing one percent
+;; for rounded telemetry. Aliases must agree almost exactly, but a speedup a producer printed
+;; to three figures shouldn't fail a row whose latencies support it.
+(def- f64-ratio-close-p ((a f64) (b f64)) -> bool
+  (let* ((d0 (f64- a b))
+         (diff (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+         (aa (if (f64< a 0.0) (f64- 0.0 a) a))
+         (ab (if (f64< b 0.0) (f64- 0.0 b) b)))
+    (not (f64> diff (f64* (if (f64> aa ab) aa ab) 0.01)))))
+
 ;; Searches candidate (map key scale) probes in order, failing closed on bad values or conflicting aliases.
 (def- probe-f64-list ((probes (list any)) (allow-zero bool) (allow-neg bool) (best (pair sym any))) -> (pair sym any)
   (if (null probes)
@@ -513,7 +523,9 @@
          (t2 (take-opt qr (at t1 1)))
          (bs (at t1 0))
          (q-exp (at t2 0))
-         (r0 (at t2 1)))
+         (r0 (add-reason (at t2 1)
+                         (and bs (or (not (f64= bs (f64-floor bs))) (f64> bs 9007199254740992.0)))
+                         "invalid_batch_size")))
     (cond
       ((not (null q-exp)) (vec (make-throughputnorm q-exp nil bs) r0))
       ((not (null prim-ms))
@@ -560,17 +572,31 @@
          (bq (at t2 0))
          (sp-exp (at t3 0))
          (r0 (at t3 1))
-         (sp (cond
-               ((and bms prim-ms) (f64/ bms prim-ms))
-               ((and bq qps) (f64/ qps bq))
-               (sp-exp sp-exp)
-               (t nil)))
-         (r1 (add-reason r0 (and bms (null prim-ms) (null bq) (null sp-exp))
-                         "baseline_ms_without_latency"))
+         (sp-der (cond ((and bms prim-ms) (f64/ bms prim-ms)) ((and bq qps) (f64/ qps bq)) (t nil)))
+         (sp (if (null sp-der) sp-exp sp-der))
+         (r1 (add-reason (add-reason r0 (and bms (null prim-ms) (null bq) (null sp-exp))
+                                     "baseline_ms_without_latency")
+                         (and sp-exp sp-der (or (not (f64-finite-p sp-der)) (not (f64-ratio-close-p sp-exp sp-der))))
+                         "speedup_mismatch"))
          (sp-ok (and (not (null sp)) (f64-finite-p sp) (f64> sp 0.0)))
          (r2 (add-reason r1 (and (not (null sp)) (not sp-ok)) "invalid_speedup"))
          (sp-fin (if sp-ok sp nil)))
     (vec (make-baselinenorm bms bq sp-fin (classify-winner sp-fin tie-pct)) r2)))
+
+;; Bandwidth in GB/s from bytes and milliseconds, divided in an order that can't overflow or
+;; underflow on the way. The result is non-finite only when the true bandwidth is, so a huge
+;; latency can't turn 0.1 GB/s into a tidy zero through an infinite denominator.
+(def- derived-gbs ((bytes f64) (prim-ms f64)) -> f64
+  (if (or (not (f64< prim-ms 1.0)) (f64< bytes 1.0e-300))
+    (f64/ (f64/ bytes prim-ms) 1000000.0)
+    (f64/ (f64/ bytes 1000000.0) prim-ms)))
+
+;; Utilization as a percentage of peak, scaled in an order that can't overflow or underflow
+;; on the way. Small bandwidths scale first, so a real subnormal percentage doesn't vanish.
+(def- derived-pct ((gbs f64) (peak f64)) -> f64
+  (if (not (f64> gbs 1.0e305))
+    (f64/ (f64* gbs 100.0) peak)
+    (f64* (f64/ gbs peak) 100.0)))
 
 ;; Normalizes HBM bandwidth (GB/s), utilization percentage, and peak HBM capacity (GB).
 (def- norm-hbm ((row (map str any)) (hw-peak (? f64)) (prim-ms (? f64)) (reasons (list str))) -> (tuple HbmNorm (list str))
@@ -599,11 +625,9 @@
          (peak (if (null (at t3 0)) hw-peak (at t3 0)))
          (pct-exp (at t4 0))
          (cap (at t5 0))
-         (gbs (cond
-                ((not (null gbs-exp)) gbs-exp)
-                ((and bytes prim-ms) (f64/ bytes (f64* prim-ms 1000000.0)))
-                (t nil)))
-         (calc-pct (if (and gbs peak) (f64/ (f64* 100.0 gbs) peak) nil))
+         (gbs-der (if (and bytes prim-ms) (derived-gbs bytes prim-ms) nil))
+         (gbs (if (null gbs-exp) gbs-der gbs-exp))
+         (calc-pct (if (and gbs peak) (derived-pct gbs peak) nil))
          (pct (cond
                 ((not (null pct-exp)) pct-exp)
                 ((not (null calc-pct)) calc-pct)
@@ -612,10 +636,14 @@
          (diff-pct (if (and pct-exp calc-pct (f64-finite-p calc-pct))
                      (let ((d (f64- pct-exp calc-pct))) (if (f64< d 0.0) (f64- 0.0 d) d))
                      nil))
-         (pct-mis (and diff-pct (f64> diff-pct 1.0)))
+         (pct-mis (and pct-exp calc-pct (or (not (f64-finite-p calc-pct)) (and diff-pct (f64> diff-pct 1.0)))))
          (r1 (add-reason (at t5 1) (and gbs (not (f64-finite-p gbs))) "invalid_hbm_gbs"))
          (r2 (add-reason r1 pct-oob "hbm_pct_out_of_range"))
-         (r3 (add-reason r2 pct-mis "hbm_pct_mismatch")))
+         (r3 (add-reason (add-reason r2 pct-mis "hbm_pct_mismatch")
+                         (and gbs-exp gbs-der
+                              (or (not (f64-finite-p gbs-der))
+                                  (not (f64-ratio-close-p gbs-exp gbs-der))))
+                         "hbm_gbs_mismatch")))
     (vec (make-hbmnorm (if (and gbs (f64-finite-p gbs)) gbs nil)
                        peak
                        (if (and pct (not pct-oob)) pct nil)
@@ -688,17 +716,19 @@
     (add-reason r4 (and (gatecfg-require-top1 g) (not (eq (paritynorm-top1-exact par) 'true)))
                 "parity_top1_not_exact")))
 
-;; Validates explicit row status, error count, and resource handle hygiene fail-closed.
-(def- eval-row-hygiene ((row (map str any)) (g GateCfg) (reasons (list str))) -> (list str)
+;; Validates explicit row status, error count, and resource handle hygiene fail-closed. A stated
+;; win, tie or loss has to be the one the baseline implies, so a row can't claim a win it didn't get.
+(def- eval-row-hygiene ((row (map str any)) (winner (? str)) (g GateCfg) (reasons (list str))) -> (list str)
   (let* ((sr (lookup-str row "status"))
          (r1 (cond
                ((eq (car sr) 'bad) (cons (str (cdr sr)) reasons))
                ((eq (car sr) 'ok)
                 (let ((st (string-downcase (s/trim (cdr sr)))))
-                  (if (or (equal st "ok") (equal st "pass") (equal st "passed")
-                          (equal st "win") (equal st "tie") (equal st "loss") (equal st ""))
-                    reasons
-                    (cons (cat "row_status:" st) reasons))))
+                  (cond
+                    ((or (equal st "win") (equal st "tie") (equal st "loss"))
+                     (if (equal st winner) reasons (cons (cat "status_mismatch:" st) reasons)))
+                    ((or (equal st "ok") (equal st "pass") (equal st "passed") (equal st "")) reasons)
+                    (t (cons (cat "row_status:" st) reasons)))))
                (t reasons)))
          (er (lookup-nonneg-int row "errors"))
          (r2 (cond
@@ -717,7 +747,7 @@
                       (base BaselineNorm) (hbm HbmNorm) (par ParityNorm)
                       (g GateCfg) (reasons (list str))) -> (list str)
   (->> reasons
-    (eval-row-hygiene row g)
+    (eval-row-hygiene row (baselinenorm-winner base) g)
     (eval-parity-gates par g)
     (check-ceil (latencynorm-p50-ms lat) (gatecfg-max-p50-ms g) "p50_ms")
     (check-ceil (latencynorm-p95-ms lat) (gatecfg-max-p95-ms g) "p95_ms")
@@ -811,7 +841,49 @@
         nil
         "unsupported schema_version (expected 1)"))))
 
-;; Merges non-empty suite metadata strings and first hardware/provenance maps from obj into meta.
+;; True when a metadata string an input states disagrees with the one already kept. An input that
+;; says nothing, or repeats the same value, never conflicts.
+(def- meta-str-conflict-p ((kept str) (r (pair sym any))) -> bool
+  (and (fx> (len kept) 0) (eq (car r) 'ok) (fx> (len (cdr r)) 0) (not (equal kept (cdr r)))))
+
+;; True when two JSON numbers name the same value, so 100 and 100.0 don't read as two machines.
+;; Integers past the exact f64 range only match another integer, since rounding could hide a gap.
+(def- json-num-equal-p (a b) -> bool
+  (cond
+    ((and (not (f64p a)) (not (f64p b))) (= a b))
+    ((or (and (not (f64p a)) (or (< a -9007199254740992) (> a 9007199254740992)))
+         (and (not (f64p b)) (or (< b -9007199254740992) (> b 9007199254740992)))) nil)
+    (t (let ((fa (json-to-f64 a)) (fb (json-to-f64 b)))
+         (and fa fb (f64= fa fb))))))
+
+;; True when every key in ks holds an equal JSON value in both maps.
+(def- json-map-keys-equal-p ((a (map str any)) (b (map str any)) (ks (list any))) -> bool
+  (or (null ks)
+      (and (has b (car ks)) (json-value-equal-p (get a (car ks)) (get b (car ks)))
+           (json-map-keys-equal-p a b (cdr ks)))))
+
+;; True when two JSON arrays agree from index i onward.
+(def- json-vec-equal-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
+  (or (fx>= i (len a))
+      (and (json-value-equal-p (at a i) (at b i)) (json-vec-equal-p a b (fx+ i 1)))))
+
+;; Structural JSON equality with numbers compared by value rather than by spelling.
+(def- json-value-equal-p (a b) -> bool
+  (cond
+    ((and (or (numberp a) (f64p a)) (or (numberp b) (f64p b))) (json-num-equal-p a b))
+    ((and (mapp a) (mapp b)) (and (fx= (len a) (len b)) (json-map-keys-equal-p a b (map-keys a))))
+    ((and (vecp a) (vecp b)) (and (fx= (len a) (len b)) (json-vec-equal-p a b 0)))
+    (t (equal a b))))
+
+;; The same question for the hardware map, which the report prints once for every row it covers.
+(def- meta-hw-conflict-p ((kept (map str any)) (r (pair sym any))) -> bool
+  (and (fx> (len kept) 0) (eq (car r) 'ok) (fx> (len (cdr r)) 0)
+       (not (json-value-equal-p kept (cdr r)))))
+
+;; Merges suite metadata from obj into meta, refusing an input that describes another suite,
+;; baseline, candidate or machine. The report carries one set of those for all its rows, so
+;; keeping the first would label the later rows with hardware they never ran on. Titles and
+;; provenance stay first-wins, since files from one sweep can still differ there.
 (def- merge-suite-meta ((meta SuiteMeta) (obj (map str any))) -> (pair sym any)
   (let* ((su (lookup-str obj "suite"))
          (ti (lookup-str obj "title"))
@@ -826,6 +898,11 @@
       ((eq (car cn) 'bad) (cons 'err (str (cdr cn))))
       ((eq (car hw) 'bad) (cons 'err (str (cdr hw))))
       ((eq (car pr) 'bad) (cons 'err (str (cdr pr))))
+      ((or (meta-str-conflict-p (suitemeta-suite meta) su)
+           (meta-str-conflict-p (suitemeta-baseline-name meta) bn)
+           (meta-str-conflict-p (suitemeta-candidate-name meta) cn)
+           (meta-hw-conflict-p (suitemeta-hardware meta) hw))
+       (cons 'err "conflicting suite metadata across inputs"))
       (t
        (let ((nsu (if (and (equal (suitemeta-suite meta) "") (eq (car su) 'ok)) (cdr su) (suitemeta-suite meta)))
              (nti (if (and (equal (suitemeta-title meta) "") (eq (car ti) 'ok)) (cdr ti) (suitemeta-title meta)))
@@ -881,6 +958,8 @@
      (let ((ver-err (check-schema-version doc)))
        (cond
          ((not (null ver-err)) (cons 'err (cat path ": " ver-err)))
+         ((and (has doc "rows") (has doc "cells"))
+          (cons 'err (cat path ": suite object carries both rows and cells")))
          ((has doc "rows") (unpack-suite-obj doc "rows" path meta cli-gates))
          ((has doc "cells") (unpack-suite-obj doc "cells" path meta cli-gates))
          ((or (has doc "id") (has doc "name"))

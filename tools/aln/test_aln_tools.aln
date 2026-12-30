@@ -709,6 +709,7 @@
       (assert! (s/contains rm "other") "scorecard md has other"))
     (run-expect-rc 30 nil 0 (list sc ca cb (cat "--out-json=" pos)) "scorecard positional")
     (run-scorecard-gates cfg)
+    (run-scorecard-contradictions cfg)
     (print "[PASS] scorecard multi-file aggregation and failure gating")
     t))
 
@@ -772,6 +773,86 @@
       (assert! (not (or (has-unescaped-scan mt "<script>" 0) (has-unescaped-scan mt "<b>" 0))) "raw HTML in Markdown report")
       (assert! (not (has-unescaped-scan mt "](javascript" 0)) "live link in Markdown report")
       (assert! (not (s/contains mt "a` <img")) "row id escaped its code span"))))
+
+;; Contradictory scorecard inputs must fail rather than quietly keep whichever field the reader
+;; reaches first: an explicit speedup or bandwidth that its own raw numbers refute, a fractional
+;; batch, a win the baseline doesn't support, rows hidden behind cells, and inputs that don't
+;; describe the same suite or hardware.
+(def- run-scorecard-contradictions ((cfg Cfg)) -> bool (!fs !fs-ro !exec)
+  (let* ((tmp (cfg-tmp cfg))
+         (sc (cfg-score cfg))
+         (bad (sh/path-join tmp "card-contra.json"))
+         (bj (sh/path-join tmp "contra.json"))
+         (both (sh/path-join tmp "card-both.json"))
+         (both-j (sh/path-join tmp "both.json"))
+         (ma (sh/path-join tmp "card-meta-a.json"))
+         (mb (sh/path-join tmp "card-meta-b.json"))
+         (mj (sh/path-join tmp "meta.json"))
+         (ok (sh/path-join tmp "card-consistent.json"))
+         (oj (sh/path-join tmp "consistent.json"))
+         (ov (sh/path-join tmp "card-overflow.json"))
+         (ovj (sh/path-join tmp "overflow.json"))
+         (na (sh/path-join tmp "card-num-a.json"))
+         (nb (sh/path-join tmp "card-num-b.json"))
+         (nj (sh/path-join tmp "num-meta.json"))
+         (dn (sh/path-join tmp "card-denom.json"))
+         (dnj (sh/path-join tmp "denom.json")))
+    (write-file bad
+                (cat "{\"rows\":["
+                     "{\"id\":\"speed\",\"p50_ms\":2,\"baseline_ms\":4,\"speedup\":10,\"parity_ok\":true},"
+                     "{\"id\":\"hbm\",\"p50_ms\":1,\"hbm_bytes\":1000000000,\"hbm_gbs\":10,\"parity_ok\":true},"
+                     "{\"id\":\"batch\",\"p50_ms\":1,\"batch_size\":2.5,\"parity_ok\":true},"
+                     "{\"id\":\"status\",\"p50_ms\":2,\"baseline_ms\":1,\"status\":\"win\",\"parity_ok\":true},"
+                     "{\"id\":\"status-none\",\"p50_ms\":1,\"status\":\"win\",\"parity_ok\":true}]}\n"))
+    (run-expect-rc 30 nil 1 (list sc bad "--quiet" (cat "--out-json=" bj)) "scorecard contradictions")
+    (let ((t1 (read-file bj)))
+      (assert! (json-kv-p t1 "failed_rows" "5") "contradictions failed_rows=5")
+      (assert! (s/contains t1 "speedup_mismatch") "speedup_mismatch reason")
+      (assert! (s/contains t1 "hbm_gbs_mismatch") "hbm_gbs_mismatch reason")
+      (assert! (s/contains t1 "invalid_batch_size") "invalid_batch_size reason")
+      (assert! (s/contains t1 "status_mismatch:win") "status_mismatch reason"))
+    (write-file both "{\"rows\":[{\"id\":\"a\",\"p50_ms\":1,\"parity_ok\":true}],\"cells\":[{\"id\":\"hidden\",\"p50_ms\":1,\"parity_ok\":false}]}\n")
+    (let ((r1 (run-expect-rc 30 nil 2 (list sc both "--quiet" (cat "--out-json=" both-j)) "scorecard rows and cells")))
+      (assert! (s/contains (at r1 2) "both rows and cells") "rows and cells diagnostic")
+      (assert! (not (sh/exists-p both-j)) "wrote a report for rows and cells"))
+    (write-file ma "{\"suite\":\"one\",\"hardware\":{\"device\":\"x\",\"hbm_peak_gbs\":100},\"rows\":[{\"id\":\"a\",\"p50_ms\":1,\"parity_ok\":true}]}\n")
+    (write-file mb "{\"suite\":\"two\",\"hardware\":{\"device\":\"y\",\"hbm_peak_gbs\":200},\"rows\":[{\"id\":\"b\",\"p50_ms\":1,\"parity_ok\":true}]}\n")
+    (let ((r2 (run-expect-rc 30 nil 2 (list sc ma mb "--quiet" (cat "--out-json=" mj)) "scorecard metadata conflict")))
+      (assert! (s/contains (at r2 2) "conflicting suite metadata") "metadata conflict diagnostic")
+      (assert! (not (sh/exists-p mj)) "wrote a report for conflicting metadata"))
+    ;; Rounded telemetry still passes, since the cross-checks allow one percent.
+    (write-file ok "{\"rows\":[{\"id\":\"a\",\"p50_ms\":1,\"baseline_ms\":2,\"speedup\":2.005,\"hbm_bytes\":1000000000,\"hbm_gbs\":1005,\"batch_size\":8,\"status\":\"win\",\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 0 (list sc ok "--quiet" (cat "--out-json=" oj)) "scorecard consistent rounded")
+    (assert! (json-kv-p (read-file oj) "overall_status" "\"PASS\"") "consistent rounded PASS")
+    ;; An explicit bandwidth can't hide raw numbers whose implied bandwidth overflows.
+    (write-file ov "{\"rows\":[{\"id\":\"overflow\",\"p50_ms\":1e-100,\"qps\":1,\"hbm_bytes\":1e308,\"hbm_gbs\":10,\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 1 (list sc ov "--quiet" (cat "--out-json=" ovj)) "scorecard overflow bandwidth")
+    (let ((t2 (read-file ovj)))
+      (assert! (json-kv-p t2 "overall_status" "\"FAIL\"") "overflow FAIL")
+      (assert! (json-kv-p t2 "failed_rows" "1") "overflow failed_rows=1")
+      (assert! (s/contains t2 "hbm_gbs_mismatch") "overflow hbm_gbs_mismatch reason"))
+    ;; Hardware numbers compare by value, so 100 and 100.0 describe one machine.
+    (write-file na "{\"suite\":\"same\",\"hardware\":{\"device\":\"x\",\"hbm_peak_gbs\":100},\"rows\":[{\"id\":\"a\",\"p50_ms\":1,\"parity_ok\":true}]}\n")
+    (write-file nb "{\"suite\":\"same\",\"hardware\":{\"device\":\"x\",\"hbm_peak_gbs\":100.0},\"rows\":[{\"id\":\"b\",\"p50_ms\":1,\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 0 (list sc na nb "--quiet" (cat "--out-json=" nj)) "scorecard numeric hardware")
+    (assert! (json-kv-p (read-file nj) "total_rows" "2") "numeric hardware total_rows=2")
+    ;; The implied bandwidth here is 0.1 GB/s. Scaling the latency first would overflow the
+    ;; denominator to infinity and read the row as the tidy zero it claims.
+    (write-file dn "{\"rows\":[{\"id\":\"denom\",\"p50_ms\":1e303,\"hbm_bytes\":1e308,\"hbm_gbs\":0,\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 1 (list sc dn "--quiet" (cat "--out-json=" dnj)) "scorecard denominator overflow")
+    (let ((t3 (read-file dnj)))
+      (assert! (json-kv-p t3 "overall_status" "\"FAIL\"") "denominator FAIL")
+      (assert! (json-kv-p t3 "failed_rows" "1") "denominator failed_rows=1")
+      (assert! (s/contains t3 "hbm_gbs_mismatch") "denominator hbm_gbs_mismatch reason"))
+    (write-file dn "{\"rows\":[{\"id\":\"pct\",\"p50_ms\":1,\"hbm_gbs\":1e308,\"hbm_peak_gbs\":1e308,\"hbm_pct\":0,\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 1 (list sc dn "--quiet" (cat "--out-json=" dnj)) "scorecard pct overflow")
+    (assert! (s/contains (read-file dnj) "hbm_pct_mismatch") "hbm_pct_mismatch reason")
+    ;; Dividing before scaling would underflow this real subnormal percentage to zero.
+    (write-file dn "{\"rows\":[{\"id\":\"pct-underflow\",\"p50_ms\":1,\"hbm_gbs\":1e-16,\"hbm_peak_gbs\":1e308,\"gates\":{\"min_hbm_pct\":1e-323},\"parity_ok\":true}]}\n")
+    (run-expect-rc 30 nil 0 (list sc dn "--quiet" (cat "--out-json=" dnj)) "scorecard pct underflow")
+    (let ((t4 (read-file dnj)))
+      (assert! (json-kv-p t4 "overall_status" "\"PASS\"") "pct underflow PASS")
+      (assert! (s/contains t4 "e-322") "pct underflow keeps a subnormal percentage"))))
 
 ;; Section 3: Recommender runner (aln_recsys_runner)
 
