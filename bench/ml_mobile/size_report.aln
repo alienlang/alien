@@ -330,8 +330,7 @@
     (cons "attn-norms-ops"
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
     (cons "core-validators-state"
-          (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
-                (list "ext/ml_mobile/ampk_fenv.c" "-Oz" "-march=armv8-a")))
+          (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
     (cons "sampler-tok-decode"
           (list (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
 
@@ -346,8 +345,7 @@
           (list (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")))
     (cons "core-validators-state"
           (list (cons "ext/ml_mobile/ampk_run.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
-                (cons "ext/ml_mobile/ampk_fenv.c" "-Oz")))
+                (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
     (cons "sampler-tok-decode"
           (list (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))))
 
@@ -812,7 +810,9 @@
                       (if ios "ios" "macos") (if ios "15.0" "14.0") out)))
       ((not (equal (joiner src) ""))
        (append (list "build/alien-run" "--lib-dir" "lib" (joiner src) tgt out) minos))
-      (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden"
+      (t (append (list "build/alien" "--alien-s"
+                       (if (s/ends-with src "/ampk_fenv_call_s.als") "--allow-extern-c" "--allow-fp-simd")
+                       "--target" tgt "--hidden"
                        "--verify-ir" "--file" src "--out-obj" out)
                  (e10-opt-flags src)
                  (if (equal qdef "") nil (list "--quoted-def" qdef)) minos)))))
@@ -830,7 +830,8 @@
           (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ops_text")
           (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "full_attn"))
     (list (list (if wasm "ext/ml_mobile/runtime/ampk_fenv_wasm_s.als"
-                    "ext/ml_mobile/runtime/ampk_fenv_a64_s.als") "" "fenv"))))
+                    "ext/ml_mobile/runtime/ampk_fenv_a64_s.als") "" "fenv")
+          (list "ext/ml_mobile/runtime/ampk_fenv_call_s.als" "" "fenv_call"))))
 
 ;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
@@ -1267,7 +1268,6 @@
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_fenv.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")

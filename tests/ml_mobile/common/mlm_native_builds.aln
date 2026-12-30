@@ -274,7 +274,8 @@
   (def- fenv-specs ((etgt str)) -> (list (list str))
     (list (list (cond ((equal etgt "wasm32-none") "ext/ml_mobile/runtime/ampk_fenv_wasm_s.als")
                       ((s/starts-with etgt "aarch64") "ext/ml_mobile/runtime/ampk_fenv_a64_s.als")
-                      (t "ext/ml_mobile/runtime/ampk_fenv_x64_s.als")) "" "ampk_fenv_s.o")))
+                      (t "ext/ml_mobile/runtime/ampk_fenv_x64_s.als")) "" "ampk_fenv_s.o")
+          (list "ext/ml_mobile/runtime/ampk_fenv_call_s.als" "" "ampk_fenv_call_s.o")))
 
   ;; Full attention is built for speed, with leaf frames bounded to 768 bytes.
   (def- e10-opt-flags ((src str)) -> (list str)
@@ -298,9 +299,10 @@
              (minos (cond ((s/starts-with etgt "aarch64-apple-ios") (list "--minos" "15.0"))
                           ((equal etgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
              (qdef (nth 1 sp))
+             (cap-flag (if (s/ends-with (car sp) "/ampk_fenv_call_s.als") "--allow-extern-c" "--allow-fp-simd"))
              (args (if (not (equal (joiner (car sp)) ""))
                      (list "build/alien-run" "--lib-dir" "lib" (joiner (car sp)) (if (equal qdef "") etgt qdef) out)
-                     (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden"
+                     (append (list "build/alien" "--alien-s" cap-flag "--target" etgt "--hidden"
                                    "--verify-ir" "--file" (car sp) "--out-obj" out)
                              (e10-opt-flags (car sp))
                              (if (equal qdef "") nil (list "--quoted-def" qdef)))))

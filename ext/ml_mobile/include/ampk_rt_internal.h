@@ -3,7 +3,12 @@
 #ifndef AMPK_RT_INTERNAL_H
 #define AMPK_RT_INTERNAL_H
 #include "ampk.h"
-#include "ampk_fenv.h"
+/* FP-environment bracket (Section 5.1): save/set contract FPCR/MXCSR and restore. */
+typedef struct { uint64_t control, status; } ampk_fenv_saved;
+int ampk_fenv_call(int (*fn)(void *ctx), void *ctx);
+void ampk_fenv_enter(ampk_fenv_saved *saved);
+void ampk_fenv_leave(const ampk_fenv_saved *saved);
+void ampk_fenv_read(uint64_t *control, uint64_t *status);
 #include "ampk_kernels.h"
 #include "ampk_math.h"
 #define AMPK_NOINLINE static __attribute__((noinline))

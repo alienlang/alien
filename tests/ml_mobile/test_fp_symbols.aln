@@ -46,6 +46,13 @@
           ((equal kind "macho") (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar"))
           (t nil)))
 
+  ;; The Typed Alien-S callback frame imports only the register save/restore entries (plus Wasm stack/table).
+  (def- fenv-call-imports ((kind str)) -> (list str)
+    (cond ((equal kind "macho") (list "_ampk_fenv_enter" "_ampk_fenv_leave"))
+          ((equal kind "wasm")
+           (list "__indirect_function_table" "__stack_pointer" "ampk_fenv_enter" "ampk_fenv_leave"))
+          (t (list "ampk_fenv_enter" "ampk_fenv_leave"))))
+
   ;; Compare the entire symbol set, rejecting missing, extra and duplicate names.
   (def- import-set-ok ((text str) (imports (list str))) -> bool
     (equal (if (equal (s/trim text) "") nil (s/sort-strings (s/split-lines (s/trim text)))) imports))
@@ -99,9 +106,30 @@
                            (member val imports)))
                      (t nil))))))
 
+  ;; Allowlisted call relocations for ampk_fenv_call_s.o against ampk_fenv_enter/ampk_fenv_leave and indirect call table.
+  (def- fenv-call-reloc-ok ((line str) (kind str) (imports (list str))) -> bool
+    (let* ((ws (s/split-ws (s/trim line))) (ty (cadr ws)) (val (nth 2 ws)))
+      (or (reloc-line-ok line kind)
+          (and (fx= (len ws) 3) (pairp imports)
+               (cond ((equal kind "elf-x64")
+                      (and (equal ty "R_X86_64_PLT32")
+                           (or (equal val "ampk_fenv_enter-0x4") (equal val "ampk_fenv_leave-0x4"))))
+                     ((equal kind "elf-a64")
+                      (and (equal ty "R_AARCH64_CALL26") (member val imports)))
+                     ((equal kind "macho")
+                      (and (equal ty "ARM64_RELOC_BRANCH26") (member val imports)))
+                     ((equal kind "wasm")
+                      (or (equal ty "R_WASM_TYPE_INDEX_LEB")
+                          (equal ty "R_WASM_TABLE_NUMBER_LEB")
+                          (and (equal ty "R_WASM_GLOBAL_INDEX_LEB")
+                               (or (equal val "__stack_pointer") (equal val "__stack_pointer+0")))))
+                     (t nil))))))
+
   ;; Verify every relocation line in llvm-objdump -r output matches the allowlist.
-  (def- relocs-ok-loop ((lines (list str)) (kind str) (imports (list str))) -> bool
-    (or (null lines) (and (cpu-reloc-ok (car lines) kind imports) (relocs-ok-loop (cdr lines) kind imports))))
+  (def- relocs-ok-loop ((lines (list str)) (kind str) (imports (list str)) (fenv-call bool)) -> bool
+    (or (null lines)
+        (and (if fenv-call (fenv-call-reloc-ok (car lines) kind imports) (cpu-reloc-ok (car lines) kind imports))
+             (relocs-ok-loop (cdr lines) kind imports fenv-call))))
 
   ;; The scalar dispatch table occupies 22 eight-byte slots, including four null entries.
   (def- scalar-table-slots () -> (list str)
@@ -131,9 +159,10 @@
     (let* ((r (sh/exec-cmd (list od "-r" path) ""))
            (lines (s/split-lines (at r 1)))
            (scalar-elf (and (s/starts-with kind "elf-") (s/ends-with path "ampk_scalar_s.o")))
+           (fenv-call (s/ends-with path "ampk_fenv_call_s.o"))
            (ok (and (fx= (at r 0) 0)
                     (if scalar-elf (scalar-table-relocs-ok lines kind (scalar-table-slots) nil)
-                        (relocs-ok-loop lines kind imports)))))
+                        (relocs-ok-loop lines kind imports fenv-call)))))
       (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -211,7 +240,9 @@
   (def- audit-fp-objs ((nm str) (od str) (objs (list str)) (kind str)) -> bool (!io !fs-ro !exec)
     (if (null objs) t
       (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
-             (imports (if (s/ends-with p "cpu-tiers.o") (cpu-imports kind) nil))
+             (imports (cond ((s/ends-with p "cpu-tiers.o") (cpu-imports kind))
+                            ((s/ends-with p "ampk_fenv_call_s.o") (fenv-call-imports kind))
+                            (t nil)))
              (ok (and (arch-ok p kind)
                       (zero-und nm p imports)
                       (globals nm p apple nil)
