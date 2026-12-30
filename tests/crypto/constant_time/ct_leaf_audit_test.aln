@@ -1118,8 +1118,10 @@
          (f1 (if (fx< vpos 0) (cons "S11b setup failed" f0)
                (run-elf-patch ivf dir "r2_ah7" (patch-at src (fx+ (at so 1) vpos) (hex-bytes "f6c4077500909090" 0 nil))
                  "xa_lf_slow_alien_aes128_gcm_open" "conditional branch on secret verdict" "S11b test $7, %ah rejected" f0)))
-         ;; S12: 3-state GS merge-then-rdgsbase forgery rejected
-         (m12 (hex-bytes "4885c07405f3480faedaf3480faec9f3480faed931c04881c498000000415f415e415d415c5d5bc3" 0 nil))
+         ;; S12: 3-state GS merge-then-rdgsbase forgery rejected. The attach result is tested first, and only its nonzero
+         ;; edge goes on, because the zero edge is a failed attach that really did leave the caller's base in place; the
+         ;; compare after it is what merges a path still on the TCB with one that handed the base back.
+         (m12 (hex-bytes "4885c074144839c27405f3480faedaf3480faec9f3480faed931c04881c498000000415f415e415d415c5d5bc3" 0 nil))
          (f2 (if (fx< spos 0) (cons "S12 setup failed" f1)
                (let* ((b1 (patch-at src (fx+ (at sl 1) (fx+ spos 5)) m12))
                       (b2 (patch-at b1 (fx+ (at sl 0) 16) (bytes-u64 (fx+ spos (fx+ 5 (len m12)))))))
@@ -3126,6 +3128,210 @@
                  (run-elf-patch ivf dir "GZ61_stock_catch_r_plain_setter" pr "xa_lf_slow_alien_sha256"
                    "called helper __xa_a64_tramp_catch_r failed helper verification" "GZ61_stock_catch_r_plain_setter")) 3))))
 
+;; Stock slow shims (`GZ62`): every stock build the audit supports, as (tag handle-take flags...). AArch64 covers -O1 and
+;; -O2, `--otel` and `--a64-lse` in every combination; x86-64 covers both thread-context builds at -O1 and -O2, where an
+;; `--otel` stock object is refused instead (its catch handlers call `rt_otel_unwind_to_depth`, which the data-flow rules
+;; do not model) and the group below checks that refusal on its own.
+(def- stock-rows () -> (list (list str))
+  (list
+      (list "a64_o1" "" "--target" "aarch64-linux" "-O1")
+      (list "a64_o1_htake" "h" "--target" "aarch64-linux" "-O1")
+      (list "a64_o1_lse" "" "--target" "aarch64-linux" "-O1" "--a64-lse")
+      (list "a64_o1_lse_htake" "h" "--target" "aarch64-linux" "-O1" "--a64-lse")
+      (list "a64_o1_otel" "" "--target" "aarch64-linux" "-O1" "--otel")
+      (list "a64_o1_otel_htake" "h" "--target" "aarch64-linux" "-O1" "--otel")
+      (list "a64_o1_otel_lse" "" "--target" "aarch64-linux" "-O1" "--otel" "--a64-lse")
+      (list "a64_o1_otel_lse_htake" "h" "--target" "aarch64-linux" "-O1" "--otel" "--a64-lse")
+      (list "a64_o2" "" "--target" "aarch64-linux" "-O2")
+      (list "a64_o2_htake" "h" "--target" "aarch64-linux" "-O2")
+      (list "a64_o2_lse" "" "--target" "aarch64-linux" "-O2" "--a64-lse")
+      (list "a64_o2_lse_htake" "h" "--target" "aarch64-linux" "-O2" "--a64-lse")
+      (list "a64_o2_otel" "" "--target" "aarch64-linux" "-O2" "--otel")
+      (list "a64_o2_otel_htake" "h" "--target" "aarch64-linux" "-O2" "--otel")
+      (list "a64_o2_otel_lse" "" "--target" "aarch64-linux" "-O2" "--otel" "--a64-lse")
+      (list "a64_o2_otel_lse_htake" "h" "--target" "aarch64-linux" "-O2" "--otel" "--a64-lse")
+      (list "x64_gs_o1" "" "--lib-tc=gs" "-O1")
+      (list "x64_gs_o1_htake" "h" "--lib-tc=gs" "-O1")
+      (list "x64_gs_o2" "" "--lib-tc=gs" "-O2")
+      (list "x64_gs_o2_htake" "h" "--lib-tc=gs" "-O2")
+      (list "x64_r15_o1" "" "--lib-tc=r15" "-O1")
+      (list "x64_r15_o1_htake" "h" "--lib-tc=r15" "-O1")
+      (list "x64_r15_o2" "" "--lib-tc=r15" "-O2")
+      (list "x64_r15_o2_htake" "h" "--lib-tc=r15" "-O2")))
+
+;; Build and audit each stock row in `rs` whole: the object must compile and every leaf and shim in it must pass.
+(def- check-stock-rows ((alien str) (ivf str) (repo str) (dir str) (htake-src str) (rs (list (list str))) (fs (list str)) (n i64)) -> (pair (list str) i64) (!fs !exec)
+  (if (null rs) (cons fs n)
+    (let* ((r (car rs)) (tag (nth 0 r)) (obj (cat dir "/GZ62_" tag ".o"))
+           (src (if (equal (nth 1 r) "h") htake-src (cat repo "/lib/secret_mods/crypto_cabi.aln")))
+           (bo (run (append (list alien) (append (cdr (cdr r))
+                        (list "--lib" "-g" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--lib-dir" (cat repo "/lib") "--file" src "--out-obj" obj)))))
+           (ro (run (list ivf "--ct-leaf" obj))))
+      (check-stock-rows alien ivf repo dir htake-src (cdr rs)
+        (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "CT-LEAF PASS ") (str-has (car ro) "xa_lf_slow_alien_sha256") (str-has (car ro) "all pass"))
+             (cat "GZ62_" tag " stock object passes: " (car bo) (car ro)) fs)
+        (fx+ n 1)))))
+
+;; Run one planted object per `(tag offset bytes . message)` in `cs`: the stock slow shim must be refused with the message.
+(def- stock-plants ((ivf str) (dir str) (pre str) (b str) (cs (list (pair str (pair i64 (pair str str))))) (n i64) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
+  (if (null cs) (cons fs n)
+    (let* ((c (car cs)) (tag (cat pre "_" (car c))) (o (car (cdr c))) (x (car (cdr (cdr c)))))
+      (stock-plants ivf dir pre b (cdr cs) (fx+ n 1)
+        (if (fx< o 0) (cons (cat tag " setup failed") fs)
+          (run-elf-patch ivf dir tag (patch-at b o x) "xa_lf_slow_alien_sha256" (cdr (cdr (cdr c))) tag fs))))))
+
+;; File offset of the k-th x86-64 `call` in function f that reaches file offset `to`, scanning from `o`, or -1.
+(def- x64-call-to ((b str) (f (pair i64 i64)) (to i64) (k i64) (o i64)) -> i64
+  (if (or (fx< (car f) 0) (fx< to 0) (fx> (fx+ o 5) (fx+ (car f) (cdr f)))) -1
+    (let* ((u (bytes-u32-at b (fx+ o 1))) (d (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+      (cond ((not (and (fx= (at b o) 232) (fx= (fx+ (fx+ o 5) d) to))) (x64-call-to b f to k (fx+ o 1)))
+            ((fx= k 0) o)
+            (t (x64-call-to b f to (fx- k 1) (fx+ o 1)))))))
+
+;; An x86-64 `call` at file offset `o` to file offset `to`.
+(def- x64-call-bytes ((o i64) (to i64)) -> str
+  (cat (bytes-byte 232) (bytes-u32 (fxand (fx- to (fx+ o 5)) 4294967295))))
+
+;; File offset of the first bytes `hx` in function f of `b`, or -1.
+(def- fn-pattern ((b str) (f (pair i64 i64)) (hx str)) -> i64
+  (let ((p (if (fx< (car f) 0) -1 (string-find (sub b (car f) (fx+ (car f) (cdr f))) (hex-bytes hx 0 nil) 0))))
+    (if (fx< p 0) -1 (fx+ (car f) p))))
+
+;; File offset of the k-th bytes `hx` in function f of `b`, searching from relative offset `o`, or -1.
+(def- fn-pattern-k ((b str) (f (pair i64 i64)) (hx str) (k i64) (o i64)) -> i64
+  (let ((p (if (fx< (car f) 0) -1 (string-find (sub b (car f) (fx+ (car f) (cdr f))) (hex-bytes hx 0 nil) o))))
+    (cond ((fx< p 0) -1) ((fx= k 0) (fx+ (car f) p)) (t (fn-pattern-k b f hx (fx- k 1) (fx+ p 1))))))
+
+;; An x86-64 `je` at file offset `o` to file offset `to`, padded with nops to `n` bytes.
+(def- x64-je-bytes ((o i64) (to i64) (n i64)) -> str
+  (cat (hex-bytes "0f84" 0 nil) (cat (bytes-u32 (fxand (fx- to (fx+ o 6)) 4294967295)) (nops (fx- n 6) ""))))
+
+;; `b` with a second executable symbol, `rt_gc_run`, moved onto `target`, so that address resolves to two names at once.
+(def- dup-alias ((b str) (sh i64) (sn i64) (so i64) (target str)) -> str
+  (let ((r (find-elf-sym-rec b sh sn so "rt_gc_run")) (t (find-elf-sym-rec b sh sn so target)))
+    (if (or (fx< (at r 0) 0) (fx< (at t 0) 0)) ""
+      (patch-at (patch-at b (fx+ (at r 0) 8) (bytes-u64 (at t 2))) (fx+ (at r 0) 16) (bytes-u64 (at t 3))))))
+
+;; The ELF fields that the plant groups read from `b`, as (vec section-headers count section-names).
+(def- elf-fields ((b str)) -> (vec i64)
+  (let ((sh (bytes-u64-at b 40)))
+    (vec sh (bytes-u16-at b 60) (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)))))
+
+;; AArch64 stock slow shim with its exit and catch helpers dropped, replaced or swapped (`GZ62`). The dropped, replaced
+;; and swapped helpers passed the audit before the state tracking, and a duplicate symbol on the exit helper crashed it.
+(def- check-a64-stock-exit ((ivf str) (dir str) (b str) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
+  (if (fx<= (len b) 64) (cons (cons "GZ62_a64 setup failed" fs) 14)
+    (let* ((e (elf-fields b)) (sh (at e 0)) (sn (at e 1)) (so (at e 2))
+           (fn (lambda ((nm str)) -> (pair i64 i64) (find-elf-sym b sh sn so nm)))
+           (f (funcall fn "xa_lf_slow_alien_sha256"))
+           (at2 (lambda ((nm str)) -> i64 (car (funcall fn nm))))
+           (site (lambda ((nm str)) -> i64 (a64-bl-to b f (funcall at2 nm) 0)))
+           (h (lambda ((nm str)) -> str (cat "__xa_a64_tramp_" nm)))
+           (ex (funcall site (funcall h "exit"))) (cf (funcall site (funcall h "catch_f"))) (cr (funcall site (funcall h "catch_r")))
+           (nop (bytes-u32 3573751839))
+           (bl (lambda ((o i64) (nm str)) -> str (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (funcall at2 nm) o) 2) 67108863)))))
+           (ret "slow shim returned without the matching trampoline exit or catch helper")
+           (bad "trampoline exit or catch helper does not match this path")
+           (dup (dup-alias b sh sn so (funcall h "exit")))
+           (r (stock-plants ivf dir "GZ62_a64" b
+                (list (a64-row "nop_exit" ex nop ret) (a64-row "nop_catch_f" cf nop ret) (a64-row "nop_catch_r" cr nop ret)
+                      (a64-row "exit_setter_h" ex (funcall bl ex "rt_ffi_set_last_err_val_h") ret)
+                      (a64-row "catch_f_setter_h" cf (funcall bl cf "rt_ffi_set_last_err_val_h") ret)
+                      (a64-row "catch_r_setter_plain" cr (funcall bl cr "rt_ffi_set_last_err_val") "unallowlisted call target rt_ffi_set_last_err_val")
+                      (a64-row "exit_is_catch_f" ex (funcall bl ex (funcall h "catch_f")) bad)
+                      (a64-row "catch_f_is_exit" cf (funcall bl cf (funcall h "exit")) bad)
+                      (a64-row "catch_f_is_catch_r" cf (funcall bl cf (funcall h "catch_r")) bad)
+                      (a64-row "catch_r_is_catch_f" cr (funcall bl cr (funcall h "catch_f")) bad)
+                      (a64-row "entry_again" ex (funcall bl ex (funcall h "entry")) "TC attach or trampoline entry after")
+                      (a64-row "export_after_exit" (if (fx< ex 0) -1 (fx+ ex 4)) (funcall bl (fx+ ex 4) "crypto_cabi/alien-sha256")
+                               "call that can throw outside the normal path")
+                      (a64-row "branch_to_catch" ex (bytes-u32 (fx+ 335544320 (fxand (fxshr (fx- (fx- cf 16) ex) 2) 67108863))) bad))
+                0 fs)))
+      (cons (if (equal dup "") (cons "GZ62_a64_dup setup failed" (car r))
+              (run-elf-patch ivf dir "GZ62_a64_dup" dup "xa_lf_slow_alien_sha256"
+                "duplicate executable symbol definitions" "GZ62_a64_dup" (car r)))
+            14))))
+
+;; One x86-64 build of the stock slow shim with catch cleanup, TCB restores and, in the `gs` build, the caller's
+;; `%gs.base` dropped or rearranged (`GZ62`). The plain error setter is the handle-take case: the file defines the `_h`
+;; setter, so each catch handler has to call that one, and dropping the call has to fail as well. The early returns take
+;; the trim test of the fresh entry, then of the reentrant one, and point its `je` at the epilogue (the `%gs.base`
+;; restore in the `gs` build, where the short `je` and the store after it become a `je` with a 32-bit displacement and
+;; nops): the entry has already raised the depth at `TCB[70040]` and, on the reentrant path, zeroed outer slots, but no
+;; call that could throw has run, so only the stores themselves can make those returns fail. In the `gs` build the
+;; inverted attach check returns -3 on the path where `rt_lib_enter` did switch the base, and the saved host base at
+;; `TCB[70032]` is dropped from the shared exit and from the shared catch exit.
+(def- check-x64-stock-exit ((ivf str) (dir str) (mode str) (b str) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
+  (let ((gs (equal mode "gs")) (total (if (equal mode "gs") 21 14)))
+    (if (fx<= (len b) 64) (cons (cons (cat "GZ62_x64_" mode " setup failed") fs) total)
+      (let* ((e (elf-fields b)) (sh (at e 0)) (sn (at e 1)) (so (at e 2))
+             (fn (lambda ((nm str)) -> i64 (car (find-elf-sym b sh sn so nm))))
+             (f (find-elf-sym b sh sn so "xa_lf_slow_alien_sha256"))
+             (site (lambda ((nm str) (k i64)) -> i64 (x64-call-to b f (funcall fn nm) k (car f))))
+             (h "rt_ffi_set_last_err_val_h") (ar "rt_arena_unwind_to_depth") (un "rt_ffi_cleanup_unwind")
+             (s0 (funcall site h 0)) (s1 (funcall site h 1)) (a0 (funcall site ar 0)) (a1 (funcall site ar 1))
+             (u0 (funcall site un 0)) (u2 (funcall site un 2)) (u3 (funcall site un 3))
+             (nop5 (nops 5 ""))
+             (ret "slow shim catch handler returned without its error setter, arena unwind, and cleanup unwind")
+             (back "slow shim returned without putting the common TCB slots and %gs.base back")
+             (tcb (fn-pattern b f (if gs "6548c70425d000000000000000" "49c787d000000000000000")))
+             (trim (if gs "4d85db7433" "4d85db0f8431000000"))
+             (je (lambda ((k i64)) -> i64 (let ((x (fn-pattern-k b f trim k 0))) (if (fx< x 0) -1 (fx+ x 3)))))
+             (e0 (funcall je 0)) (e1 (funcall je 1))
+             (epi (fn-pattern b f (if gs "498b7270" "498b024c89d4")))
+             (cs (append
+                   (list (a64-row "setter_f_plain" s0 (x64-call-bytes s0 (funcall fn "rt_ffi_set_last_err_val")) "unallowlisted call target rt_ffi_set_last_err_val")
+                         (a64-row "setter_r_plain" s1 (x64-call-bytes s1 (funcall fn "rt_ffi_set_last_err_val")) "unallowlisted call target rt_ffi_set_last_err_val")
+                         (a64-row "nop_setter_f" s0 nop5 ret) (a64-row "nop_setter_r" s1 nop5 ret)
+                         (a64-row "nop_arena_f" a0 nop5 ret) (a64-row "nop_arena_r" a1 nop5 ret)
+                         (a64-row "nop_cleanup_f" u2 nop5 ret) (a64-row "nop_cleanup_r" u3 nop5 ret)
+                         (a64-row "nop_tcb208" tcb (nops (if gs 13 11) "") back)
+                         (a64-row "setter_normal" u0 (x64-call-bytes u0 (funcall fn h)) "error setter or arena unwind outside a catch handler")
+                         (a64-row "export_catch" s0 (x64-call-bytes s0 (funcall fn "crypto_cabi/alien-sha256")) "call that can throw inside a catch handler")
+                         (a64-row "early_fresh" e0 (x64-je-bytes e0 epi (if gs 15 6)) back)
+                         (a64-row "early_reent" e1 (x64-je-bytes e1 epi (if gs 15 6)) back))
+                   (if (not gs) nil
+                     (let* ((w (fn-pattern b f "f3480faede")) (y (fn-pattern b f "0f05")) (j (fn-pattern b f "4c39de74"))
+                            (at (fn-pattern b f "4885c00f84")) (host "49898390110100"))
+                       (list (a64-row "nop_wrgsbase" w (nops 5 "") back) (a64-row "nop_arch_prctl" y (nops 2 "") back)
+                             (a64-row "gs_jump_skip" (if (fx< j 0) -1 (fx+ j 3)) (bytes-byte 235) back)
+                             (a64-row "attach_invert" (if (fx< at 0) -1 (fx+ at 4)) (bytes-byte 133) back)
+                             (a64-row "nop_host_gs" (fn-pattern-k b f host 0 0) (nops 7 "") back)
+                             (a64-row "nop_host_gs_catch" (fn-pattern-k b f host 1 0) (nops 7 "") back))))))
+             (r (stock-plants ivf dir (cat "GZ62_x64_" mode) b cs 0 fs))
+             (order (if (or (fx< s0 0) (fx< a0 0)) ""
+                      (patch-at (patch-at b s0 (x64-call-bytes s0 (funcall fn ar))) a0 (x64-call-bytes a0 (funcall fn h)))))
+             (f1 (if (equal order "") (cons (cat "GZ62_x64_" mode "_order setup failed") (car r))
+                   (run-elf-patch ivf dir (cat "GZ62_x64_" mode "_order") order "xa_lf_slow_alien_sha256" ret (cat "GZ62_x64_" mode "_order") (car r))))
+             (dup (if gs (dup-alias b sh sn so un) "x")))
+        (cons (cond ((not gs) f1)
+                    ((equal dup "") (cons "GZ62_x64_gs_dup setup failed" f1))
+                    (t (run-elf-patch ivf dir "GZ62_x64_gs_dup" dup "xa_lf_slow_alien_sha256"
+                         "duplicate executable symbol definitions" "GZ62_x64_gs_dup" f1)))
+              total)))))
+
+;; A matrix object of the group below, or "" when its build did not leave one.
+(def- stock-read ((dir str) (tag str)) -> str (!fs-ro !fs)
+  (let ((p (cat dir "/GZ62_" tag ".o"))) (if (reg-file-p p) (read-file p) "")))
+
+;; Stock slow shims end to end (`GZ62`): every supported stock build passes whole, an x86-64 `--otel` stock object is
+;; refused for the unwind call that the rules do not model, and the plants above are refused in the -O2 handle-take
+;; objects of that same matrix.
+(def- check-stock-exit ((alien str) (ivf str) (repo str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((src (cat dir "/GZ62_htake.aln"))
+         (_w (write-file src (cat (read-file (cat repo "/lib/secret_mods/crypto_cabi.aln")) (htake))))
+         (m (check-stock-rows alien ivf repo dir src (stock-rows) nil 0))
+         (oobj (cat dir "/GZ62_x64_gs_otel.o"))
+         (bo (run (list alien "--lib-tc=gs" "-O2" "--otel" "--lib" "-g" "--strict-types" "--strict-c-abi" "--caps" "ffi"
+                        "--lib-dir" (cat repo "/lib") "--file" (cat repo "/lib/secret_mods/crypto_cabi.aln") "--out-obj" oobj)))
+         (ro (run (list ivf "--ct-leaf" oobj "--leaf" "xa_lf_slow_alien_sha256")))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 1) (str-has (car ro) "unallowlisted call target rt_otel_unwind_to_depth"))
+                  (cat "GZ62_x64_otel stock object refused: " (car bo) (car ro)) (car m)))
+         (a (check-a64-stock-exit ivf dir (stock-read dir "a64_o2_htake") f1))
+         (g (check-x64-stock-exit ivf dir "gs" (stock-read dir "x64_gs_o2_htake") (car a)))
+         (r (check-x64-stock-exit ivf dir "r15" (stock-read dir "x64_r15_o2_htake") (car g))))
+    (cons (car r) (fx+ (fx+ (fx+ (cdr m) 1) (cdr a)) (fx+ (cdr g) (cdr r))))))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir "ct_leaf.XXXXXX" "ct_leaf_audit_test: failed to create temporary directory"
@@ -3155,7 +3361,7 @@
               (check-a64-build alien ivf dir "os_otel_lse" (list "-Os" "--otel" "--a64-lse") "")
               (check-a64-build alien ivf dir "o2_htake" (list "-O2") (htake)) (check-a64-build alien ivf dir "o2_lse_htake" (list "-O2" "--a64-lse") (htake))
               (check-a64-build alien ivf dir "o1_otel_lse_htake" (list "-O1" "--otel" "--a64-lse") (htake)) (check-a64-build alien ivf dir "os_otel_htake" (list "-Os" "--otel") (htake))
-              (check-a64-stock-otel alien ivf repo dir) (check-a64-stock-htake alien ivf repo dir)
+              (check-a64-stock-otel alien ivf repo dir) (check-a64-stock-htake alien ivf repo dir) (check-stock-exit alien ivf repo dir)
               (check-outlined-swap alien ivf dir "gs" (list "--lib-tc=gs")) (check-outlined-swap alien ivf dir "r15" (list "--lib-tc=r15"))
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)

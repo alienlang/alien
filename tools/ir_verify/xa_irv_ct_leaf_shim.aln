@@ -1872,14 +1872,17 @@
        -3)
       (t -1))))
 
-;; Policy `pol` tied to the audited file, whose symbols are `syms`. A catch helper gets, as the sixth field, the one error
-;; setter that it may call: `rt_ffi_set_last_err_val_h` when the file has that symbol, for `ffi-handle-take`, and
-;; `rt_ffi_set_last_err_val` when it does not. The reviewed builds read the same fact from `syms` (`xcl-tramp-callee`), and a
-;; duplicate or invalid `_h` symbol is in `syms` too, so both paths refuse the plain setter there. The data-flow rules already
-;; require the cleanup call at every return, so allowlisting one setter is what requires a catch helper to call that one.
+;; Policy `pol` tied to the audited file, whose symbols are `syms`. A stock slow shim or a catch helper gets, as the sixth
+;; field, the one error setter that it may call: `rt_ffi_set_last_err_val_h` when the file has that symbol, for
+;; `ffi-handle-take`, and `rt_ffi_set_last_err_val` when it does not. The reviewed builds read the same fact from `syms`
+;; (`xcl-tramp-callee`), and a duplicate or invalid `_h` symbol is in `syms` too, so every path refuses the plain setter
+;; there. A catch helper must make its cleanup calls before it returns, and an x86-64 catch handler must do the same work
+;; inline, so allowlisting one setter makes the required setter call be to that one. The save-buffer size stays in field
+;; five, where an `--otel` stock shim has put it before this runs.
 (def xcl-shim-with-err-setter (pol syms)
-  (if (and (fx= (at pol 0) 8) (fx> (len pol) 2) (or (eq (at pol 2) 'catch-f) (eq (at pol 2) 'catch-r)))
-    (vec 8 (at pol 1) (at pol 2) nil 152
+  (if (or (fx= (at pol 0) 6)
+          (and (fx= (at pol 0) 8) (fx> (len pol) 2) (or (eq (at pol 2) 'catch-f) (eq (at pol 2) 'catch-r))))
+    (vec (at pol 0) (at pol 1) (at pol 2) nil (xcl-shim-sb-size pol)
       (if (not (null (get syms "rt_ffi_set_last_err_val_h"))) "rt_ffi_set_last_err_val_h" "rt_ffi_set_last_err_val"))
     pol))
 
@@ -1918,10 +1921,159 @@
       ((equal tnm "rt_ffi_val_to_i64") 'ffi-unbox)
       ((and (not (null row)) (equal tnm (nth 2 row)))
        (if (or (xav-str-ends-with-p tnm "-open") (xav-str-ends-with-p tnm "-open-noclobb")) 'export-open 'export))
-      ((or (equal tnm "rt_ffi_set_last_err_val") (equal tnm "rt_ffi_set_last_err_val_h")) 'cleanup-err)
+      ;; Only the setter of the audited file, as in a catch helper; an untied policy allows neither.
+      ((and (fx> (len pol) 5) (equal tnm (at pol 5))) 'cleanup-err)
       ((equal tnm "rt_arena_unwind_to_depth") 'cleanup-arena)
       ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
       (t nil))))
+
+;;; Where a stock slow shim is in its trampoline (`st[87]`, `pk == 6` only)
+;;; Bit 1 says the TC attach call has run. On AArch64 exactly one of 2 (no entry is open), 4 (the entry helper has run
+;;; and this is its normal path), 8 (its fast catch handler) and 16 (its reentrant catch handler) holds, with 32 or 64
+;;; saying whether the fast handler is the lower of the two handler indices in `st[86]`/`st[88]`. On x86-64 the cleanup
+;;; is inline, so 128, 256 and 512 say that no catch handler is waiting for the error setter, the arena unwind and the
+;;; cleanup unwind, and 1024 says this path is in a catch handler. Bits from 2048 say that no tracked x86-64 TCB slot is
+;;; owed a restore: storing into one, or a call that could throw, clears its bit, and the store an exit makes for it is
+;;; what sets the bit again. Bit 4194304 says `%gs.base` is back with the caller or was never switched, and 16777216 that
+;;; the shim itself uses `%gs:` or restores the base, which is how the audit tells the `gs` build from the `r15` one.
+;;; Joins intersect these bits, which is what makes a return check work where the paths meet again: a path that skipped
+;;; its helper or a cleanup call takes the bit with it,
+;;; and paths that disagree about where they are leave no state bit at all, so neither a helper nor a return accepts them.
+
+;; True when any decoded instruction of `im[0..n)` touches `%gs:` or hands `%gs.base` back. The audit is not told the
+;; thread-context build, and the `r15` shim does neither, so this one scan of the shim is what says the attach call of the
+;; `gs` build is the one that switches the base.
+(def- xcl-shim-gs-p (im (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil)
+        ((let ((ins (get im i)))
+           (and (not (null ins)) (or (fx= (at ins 1) 20)
+                                     (and (fx= (at ins 1) 21) (or (equal (at ins 6) "wrgsbase") (equal (at ins 6) "syscall")))))) t)
+        (t (xcl-shim-gs-p im (fx+ i 1) n))))
+
+;; Entry state of a stock slow shim: no AArch64 entry is open, and no x86-64 path owes cleanup, a TCB restore or
+;; `%gs.base` yet, because the shim has not attached or stored anything.
+(def xcl-shim-slow-init (st (arch str) pol im (n i64))
+  (if (not (fx= (at pol 0) 6)) st
+    (xcl-set st 87 (cond ((equal arch "aarch64") 2) ((xcl-shim-gs-p im 0 n) 33553280) (t 16776064)))))
+
+;; True when slow-shim call `ck` can throw to a catch handler.
+(def- xcl-shim-throwing-p (ck) -> bool
+  (case ck ((ffi-box ffi-unbox export export-open cleanup-err cleanup-arena cleanup-unw) t) (else nil)))
+
+;; True when AArch64 helper `ck` is the one that closes the path that progress bits `m` describe.
+(def- xcl-shim-tramp-match-p ((m i64) ck) -> bool
+  (cond
+    ((eq ck 'tramp-exit) (not (fx= (fxand m 4) 0)))
+    ((eq ck 'tramp-catch-f) (not (fx= (fxand m 8) 0)))
+    ((eq ck 'tramp-catch-r) (not (fx= (fxand m 16) 0)))
+    (t nil)))
+
+;; Why slow-shim call `ck` does not belong where `st` is in the trampoline, or nil. A call that can throw needs the catch
+;; handlers of an open trampoline, and the cleanup of a catch handler does not run on a path that never caught anything.
+(def- xcl-shim-slow-call-err (st ck (a64 bool) (pk i64))
+  (let* ((m (xcl-rv st 87)) (active (fx>= (xcl-rv st 86) 0)) (catch (not (fx= (fxand m 1024) 0)))
+         (body (case ck ((ffi-box ffi-unbox export export-open) t) (else nil))))
+    (cond
+      ((not (fx= pk 6)) nil)
+      ((and a64 (case ck ((tramp-exit tramp-catch-f tramp-catch-r) t) (else nil)) (not (xcl-shim-tramp-match-p m ck)))
+       "trampoline exit or catch helper does not match this path of the slow shim")
+      ((and a64 (or (eq ck 'tramp-entry) (eq ck 'tc-init)) (or active (fx= (fxand m 2) 0)))
+       "TC attach or trampoline entry after the trampoline of the slow shim has started")
+      ((and a64 (xcl-shim-throwing-p ck) (fx= (fxand m 4) 0))
+       "call that can throw outside the normal path that the trampoline entry helper opened")
+      (a64 nil)
+      ((and (eq ck 'tc-init) active) "TC attach after the trampoline of the slow shim has started")
+      ((and (or (eq ck 'cleanup-err) (eq ck 'cleanup-arena)) (not catch))
+       "error setter or arena unwind outside a catch handler of the slow shim")
+      ((and (xcl-shim-throwing-p ck) (not active)) "call that can throw with no catch handler installed")
+      ((and body catch) "call that can throw inside a catch handler of the slow shim")
+      (t nil))))
+
+;; State `st` as it reaches a catch handler: the handler that `low` picks on AArch64, or an x86-64 handler that owes all
+;; three cleanup calls again, however much cleanup the path that threw had already done.
+(def- xcl-shim-catch-st (st (a64 bool) (low bool))
+  (let ((m (xcl-rv st 87)))
+    (xcl-set st 87
+      (if a64
+        (fxor (xcl-bit-clr m 30)
+              (cond ((not (fx= (fxand m 32) 0)) (if low 8 16)) ((not (fx= (fxand m 64) 0)) (if low 16 8)) (t 0)))
+        (fxor (xcl-bit-clr m 896) 1024)))))
+
+;; State after AArch64 helper `ck`: a matching helper closes the entry, and any other helper leaves the path as it was,
+;; beside the error that `xcl-shim-slow-call-err` has already recorded for it.
+(def- xcl-shim-tramp-close (st ck)
+  (let ((m (xcl-rv st 87)))
+    (if (xcl-shim-tramp-match-p m ck) (xcl-set st 87 (fxor (xcl-bit-clr m 28) 2)) st)))
+
+;; State after x86-64 cleanup call `ck` of a stock slow shim. The calls earn their bits in the order the catch handler
+;; needs them, so an arena unwind before the error setter, or a cleanup unwind before the arena, does not count.
+(def- xcl-shim-slow-cleanup (st ck (pk i64))
+  (let* ((m (xcl-rv st 87))
+         (bit (cond ((eq ck 'cleanup-err) 128)
+                    ((and (eq ck 'cleanup-arena) (not (fx= (fxand m 128) 0))) 256)
+                    ((and (eq ck 'cleanup-unw) (not (fx= (fxand m 256) 0))) 512)
+                    (t 0))))
+    (if (fx= pk 6) (xcl-set st 87 (fxor m bit)) st)))
+
+;; State after a checked 8-byte TCB store at offset `d` in a stock slow shim. The slots that every x86-64 exit and catch
+;; handler puts back, the saved host `%gs.base` at 70032 among them where the bases differ, hold one bit each, and a
+;; store into one of them owes
+;; that restore until the exit store for it runs, whether or not a call that could throw ran in between. The entry is what
+;; makes the order matter: it publishes a frame pointer at 73904 and a catch record at 208, and on the reentrant path it
+;; zeroes slots and raises the entry depth before it installs the trap IP at 360, so no store counts as a restore until a
+;; catch handler is installed (`st[86]`). After that, a slot whose provenance the model keeps has to get that value back,
+;; while a scalar slot earns its bit for any unbounded public scalar, or for the zero a fresh path writes where that is
+;; listed: the model cannot tell the entry depth at 70040, decremented or not, from another scalar, and the zero is not
+;; refused on a reentrant path. Slots that only a fresh or only a reentrant handler puts back are not tracked either,
+;; because the two meet in the state before either runs.
+(def xcl-shim-slow-restore (st (d i64) (w i64) (v i64) (pk i64))
+  (let* ((bit (if (and (fx= pk 6) (fx= w 8))
+                (case d ((200) 2048) ((208) 4096) ((216) 8192) ((224) 16384) ((320) 32768) ((504) 65536)
+                  ((65496) 131072) ((70016) 262144) ((70024) 524288) ((70032) 8388608) ((70040) 1048576)
+                  ((73904) 2097152) (else 0))
+                0))
+         (back (and (fx>= (xcl-rv st 86) 0)
+                    (case d ((200 70040) (or (fx= v 1) (fx= v 9))) ((208) (or (fx= v 123) (fx= v 9)))
+                      ((216 320 65496) (fx= v 1)) ((224) (or (fx= v 267) (fx= v 9))) ((504) (fx= v 331))
+                      ((70016) (fx= v 523)) ((70024) (fx= v 587)) ((70032) (fx= v 43)) ((73904) (fx= v 395))
+                      (else nil)))))
+    (if (fx= bit 0) st (xcl-set st 87 (if back (fxor (xcl-rv st 87) bit) (xcl-bit-clr (xcl-rv st 87) bit))))))
+
+;; State on the edge where a compare of the caller's `%gs.base` (`43`) with the TCB (`11`) came out equal, so `%gs.base`
+;; already holds what the caller had and the exit may skip both the saved host base at `TCB[70032]`, which the entry did
+;; not change on that path, and its `wrgsbase` or `arch_prctl`. Any other edge is unchanged.
+(def xcl-shim-gs-eq (st ins (taken bool))
+  (let* ((cls (at ins 9)) (eq-p (if (fx= cls 5) taken (not taken)))
+         (a (xcl-rv st (xcl-rv st 81))) (b (xcl-rv st (xcl-rv st 82))))
+    (if (and eq-p (or (and (fx= a 43) (fx= b 11)) (and (fx= a 11) (fx= b 43))))
+      (xcl-set st 87 (fxor (xcl-rv st 87) 12582912))
+      st)))
+
+;; State on the edge where a stock slow shim tests the result of its attach call, register `r` holding `v`. Only the `gs`
+;; build has anything at stake here, and the call leaves `st[85]` at 4, its result unchecked, exactly until this test:
+;; `rt_lib_enter` switches `%gs.base` to the TCB itself when it finds one, so the nonzero edge owes the base back from
+;; that call even when no `%gs:` instruction has run, while the zero edge is the real failed attach, which switched
+;; nothing and may return -3. A test of anything else, or of the TCB once the result is no longer unchecked, changes
+;; nothing, so testing a copy of the TCB later cannot hand the base back.
+(def xcl-shim-attach-edge (st (r i64) (v i64) (zero bool) (pk i64))
+  (cond ((not (and (fx= pk 6) (fx= v 11) (fx= (xcl-rv st 85) 4))) st)
+        (zero (xcl-set (xcl-set (xcl-set st r (xcl-pv 0)) 85 0) 87 (fxor (xcl-rv st 87) 4194304)))
+        (t (xcl-set st 85 1))))
+
+;; Check the trampoline work of a stock slow shim at its return: the TC attach call has run, an AArch64 entry has been
+;; closed by the helper that matches each path, and an x86-64 catch handler has made its three cleanup calls and no
+;; x86-64 path still owes a tracked TCB slot or `%gs.base`.
+(def xcl-shim-slow-ret (cx (i i64) st)
+  (let ((m (xcl-rv st 87)))
+    (cond
+      ((fx= (fxand m 1) 0) (xcl-err cx i "slow shim returned without calling rt_lib_enter/rt_lib_attach_tc"))
+      ((and (equal (get cx "arch") "aarch64") (fx= (fxand m 2) 0))
+       (xcl-err cx i "slow shim returned without the matching trampoline exit or catch helper"))
+      ((and (not (equal (get cx "arch") "aarch64")) (not (fx= (fxand m 896) 896)))
+       (xcl-err cx i "slow shim catch handler returned without its error setter, arena unwind, and cleanup unwind"))
+      ((and (not (equal (get cx "arch") "aarch64")) (not (fx= (fxand m 16775168) 16775168)))
+       (xcl-err cx i "slow shim returned without putting the common TCB slots and %gs.base back"))
+      (t cx))))
 
 ;; Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch).
 (def xcl-int-in-p ((x i64) xs) -> bool
@@ -2052,8 +2204,10 @@
 ;; Clear all save-buffer cells `[lo, lo+120)` and `[lo+136, lo+size)`, then mark ONLY the 6 fast-path slots
 ;; `{16, 24, 80, 96, 136, 144}` with their exact `xcl-buf-load-val` provenance (plain scalar `1` for `buf[136]`
 ;; in `pk == 6` callers so `pk == 8`-only `REENT_FLAG (38)` cannot prune edges) and, when `size` is 168, the two
-;; OTel depths at `buf[152]` and `buf[160]` as public scalars. Reset `st[85] = 0`, monotonically union
-;; `(ci-f, ci-r)` into `(st[86], st[88])` via `xcl-join-catch`, and record the token `(lo, lo+size)` in cell `-3`.
+;; OTel depths at `buf[152]` and `buf[160]` as public scalars. Reset `st[85] = 0`, union `(ci-f, ci-r)` into
+;; `(st[86], st[88])` via `xcl-join-catch`, and record the token `(lo, lo+size)` in cell `-3`. The progress bits move
+;; to the normal path of an open entry, and they keep which of the two sorted handler indices is the fast one, because
+;; `st[86]`/`st[88]` alone no longer say.
 (def- xcl-shim-tramp-entry-st (st (lo i64) (size i64) (fpv i64) (sp i64) (ci-f i64) (ci-r i64))
   (let* ((cm0 (xcl-shim-del-cells (at st 1) (xcl-ckey lo) (xcl-ckey (fx+ lo 119))))
          (cm1 (xcl-shim-del-cells cm0 (xcl-ckey (fx+ lo 136)) (xcl-ckey (fx+ lo (fx- size 1)))))
@@ -2065,8 +2219,9 @@
                     (xcl-cstore acc (xcl-ckey a) (xcl-ckey (fx+ a 7)) a (fx+ a 8) sv t)))
                 st-clr (if (fx> size 152) '(16 24 80 96 136 144 152 160) '(16 24 80 96 136 144))))
          (st1 (xcl-cput (xcl-cput (xcl-cput st0 -1 fpv) -2 sp) -3 (xcl-spv lo (fx+ lo size))))
-         (cp (xcl-join-catch (xcl-rv st1 86) (xcl-rv st1 88) ci-f ci-r)))
-    (xcl-set (xcl-set (xcl-set st1 85 0) 86 (car cp)) 88 (cdr cp))))
+         (cp (xcl-join-catch (xcl-rv st1 86) (xcl-rv st1 88) ci-f ci-r))
+         (m (fxor (xcl-bit-clr (xcl-rv st1 87) 126) (if (fx< ci-f ci-r) 36 68))))
+    (xcl-set (xcl-set (xcl-set (xcl-set st1 85 0) 86 (car cp)) 88 (cdr cp)) 87 m)))
 
 ;; Validate all 15 `TC_SAVE_BUF` slots before a direct `pk == 6` `'tc-rest` (`buf[48]` admits only `907` saved
 ;; trap IP or `P(0)`, rejecting plain/catch `GLOBAL` tags).
@@ -2106,6 +2261,17 @@
                   t)))
          t (at st 1))))
 
+;; State after the TC attach call of a slow shim, from the state `st-k` with the frame below the call already killed.
+;; In the `gs` build the call itself switches `%gs.base` when it finds a TCB, so the base is owed from here and `st[85]`
+;; stays at 4 until the shim tests the result (`xcl-shim-attach-edge`), which is also what keeps a `%gs:` access from
+;; passing before that test. A second attach, or one on a path the joins have mixed, gets no unchecked result, because
+;; its failure would not show that the first call switched nothing.
+(def- xcl-shim-tc-init-st (st st-k (a64 bool) clob)
+  (let* ((gs-p (and (not a64) (not (fx= (fxand (xcl-rv st-k 87) 16777216) 0))))
+         (m (fxor (if gs-p (xcl-bit-clr (xcl-rv st-k 87) 4194304) (xcl-rv st-k 87)) 1))
+         (st0 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 11) 87 m)))
+    (if a64 st0 (xcl-set (xcl-set st0 2 43) 85 (if (and gs-p (fx= (xcl-rv st 85) 0)) 4 1)))))
+
 ;; Execute an allowlisted direct `call`/`bl` (`op == 18`) inside a fast or slow shim: returns `(cons st1 errs)`.
 ;; Invalidates caller stack cells below call-site SP, sets clobbered caller-saved regs to `15` (UNDEF), preserves
 ;; secret verdict taint (`30`->`22`) across `'export-open`/`'ffi-unbox`, enforces exact args & `st[87]` progress.
@@ -2125,13 +2291,19 @@
          (cs (xcl-sec-cells st))
          (vec-ks (xcl-sec-keys st (at (get cx "av") 2) nil))
          (gpr-ks (xcl-sec-keys st (xcl-range 0 (if a64 31 16) (list 80)) nil))
-         (e0 (cond
-               ((not sp-ok) (list "call with untracked, positive, or misaligned stack pointer"))
-               ((not (null cs)) (list "secret left on stack across shim call"))
-               ((not (null vec-ks)) (list "secret left in vector register across shim call"))
-               ((not (null gpr-ks)) (list "secret left in GPR/flags across shim call"))
-               (t nil)))
-         (st-k (xcl-shim-kill-below-sp st sp-ok sp-off)))
+         (pe (xcl-shim-slow-call-err st ck a64 pk))
+         (e0 (let ((e (cond
+                        ((not sp-ok) (list "call with untracked, positive, or misaligned stack pointer"))
+                        ((not (null cs)) (list "secret left on stack across shim call"))
+                        ((not (null vec-ks)) (list "secret left in vector register across shim call"))
+                        ((not (null gpr-ks)) (list "secret left in GPR/flags across shim call"))
+                        (t nil))))
+               (if (null pe) e (cons pe e))))
+         ;; A call that could throw runs on this TCB, so every tracked slot owes its restore again; the saved host base
+         ;; is one of them only in the `gs` build, whose exit is the one that stores it.
+         (st-k (let* ((s1 (xcl-shim-kill-below-sp st sp-ok sp-off)) (m (xcl-rv s1 87)))
+                 (if (and (fx= pk 6) (xcl-shim-throwing-p ck))
+                   (xcl-set s1 87 (xcl-bit-clr m (if (fx= (fxand m 16777216) 0) 4192256 12580864))) s1))))
     (cond
       ((eq ck 'rt-zc)
        (let* ((argk (if a64 0 7))
@@ -2159,10 +2331,7 @@
                                (xav-str-ends-with-p (nth 2 (at pol 2)) "-open-noclobb"))) 22 1))
               (st1 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 rv) 87 1)))
          (cons (xcl-set st1 81 -1) e1)))
-      ((eq ck 'tc-init)
-       (let* ((st0 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 11) 87 1))
-              (st1 (if a64 st0 (xcl-set (xcl-set st0 2 43) 85 1))))
-         (cons (xcl-set st1 81 -1) e0)))
+      ((eq ck 'tc-init) (cons (xcl-set (xcl-shim-tc-init-st st st-k a64 clob) 81 -1) e0))
       ((or (eq ck 'tc-save) (eq ck 'tc-rest))
        (let* ((sv (xcl-rv st 9))
               (sub (if (fx> (len pol) 2) (at pol 2) nil))
@@ -2202,7 +2371,7 @@
               (ok (and (fx= (xcl-rv st 28) 11) (fx= (xcl-k fpv) 5)
                        (fx= (xcl-k sv) 5) (fx= (xcl-splo sv) (xcl-sphi sv))
                        sp-ok (fx>= lo sp-off) (fx<= (fx+ lo size) 0) (fx= (fxand lo 7) 0)
-                       (fx>= ci-f 0) (fx>= ci-r 0)))
+                       (fx>= ci-f 0) (fx>= ci-r 0) (not (fx= ci-f ci-r))))
               (e1 (if ok e0 (cons "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry" e0)))
               (st2 (if ok (xcl-shim-tramp-entry-st st-k lo size fpv sp ci-f ci-r) st-k)))
          (cons (xcl-set (xcl-shim-clobber st2 '(9 10 11 12 16 17 30 80)) 81 -1) e1)))
@@ -2219,7 +2388,7 @@
                     (arg-bad (cons "secret verdict, clobbered, or TCB-ptr arg passed to __xa_a64_tramp_catch" e0))
                     (t e0)))
               (clob2 (if (eq ck 'tramp-exit) clob (xav-append-fast '(19 20 21 22) clob))))
-         (cons (xcl-set (xcl-shim-clobber st-k clob2) 81 -1) e1)))
+         (cons (xcl-set (xcl-shim-clobber (xcl-shim-tramp-close st-k ck) clob2) 81 -1) e1)))
       ((eq ck 'ffi-unbox)
        (let* ((argk (if a64 0 7))
               (av (xcl-rv st argk))
@@ -2249,17 +2418,17 @@
               (bit (cond ((eq ck 'cleanup-err) 16777216) ((eq ck 'cleanup-arena) 33554432)
                          ((eq ck 'cleanup-unw) 67108864) (t 0)))
               (st1 (xcl-shim-clobber st-k clob))
-              (st2 (if (and (fx= pk 8) (fx> bit 0)) (xcl-set st1 87 (fxor (xcl-rv st1 87) bit)) st1)))
+              (st2 (if (and (fx= pk 8) (fx> bit 0)) (xcl-set st1 87 (fxor (xcl-rv st1 87) bit)) (xcl-shim-slow-cleanup st1 ck pk))))
          (cons (xcl-set st2 81 -1) e1)))
       (t (cons st-k (cons "unallowlisted call target in shim" e0))))))
 
 ;; Propagate post-call throwing state to active slow-shim catch handler(s) in `st[86]`/`st[88]`, restoring trap FP/SP.
+;; Each handler gets the progress bits of its own path, so the fast handler cannot be closed by the reentrant helper and
+;; an x86-64 handler owes its cleanup calls however far the path that threw had got.
 (def xcl-shim-prop-catch (cx (i i64) ins st-post)
   (let* ((pol (get cx "pol")) (pk (at pol 0)) (ck (at ins 10)) (ci (xcl-rv st-post 86)) (ci2 (xcl-rv st-post 88)))
     (cond
-      ((not (and (fx= pk 6)
-                 (case ck ((ffi-box ffi-unbox export export-open cleanup-err cleanup-arena cleanup-unw) t) (else nil))))
-       cx)
+      ((not (and (fx= pk 6) (xcl-shim-throwing-p ck))) cx)
       ((fx= ci -2) (xcl-err cx i "throwing call with ambiguous catch handler set (>2 targets)"))
       ((fx< ci 0) cx)
       (t
@@ -2270,8 +2439,8 @@
            (xcl-err cx i "throwing call with untracked TCB_TRAP_FP/SP for catch handler")
            (let* ((st0 (xcl-set (xcl-set st-post 0 1) 81 -1))
                   (st1 (if a64 (xcl-set (xcl-set st0 29 tfp) 31 tsp) (xcl-set (xcl-set st0 5 tfp) 4 tsp)))
-                  (cx1 (xcl-prop cx ci st1)))
-             (if (and (fx>= ci2 0) (not (fx= ci2 ci))) (xcl-prop cx1 ci2 st1) cx1))))))))
+                  (cx1 (xcl-prop cx ci (xcl-shim-catch-st st1 a64 t))))
+             (if (and (fx>= ci2 0) (not (fx= ci2 ci))) (xcl-prop cx1 ci2 (xcl-shim-catch-st st1 a64 nil)) cx1))))))))
 
 ;; Verify the exact 3-instruction linear `arch_prctl(ARCH_SET_GS, old_gs)` syscall sequence at index `i`:
 ;; `mov $0x9e, %eax; mov $0x1001, %edi; syscall` with `rsi == OLD_GS (43)` and zero secrets.
@@ -2287,16 +2456,20 @@
          (cs (xcl-sec-cells st))
          (vs (xcl-sec-keys st (at (get cx "av") 2) nil))
          (gs (xcl-sec-keys st (xcl-range 0 16 (list 80)) nil))
-         (st1 (xcl-set (xcl-shim-clobber st '(0 1 11 80)) 85 (if seq-ok 0 2))))
+         (st1 (let ((s1 (xcl-set (xcl-shim-clobber st '(0 1 11 80)) 85 (if seq-ok 0 2))))
+                (if seq-ok (xcl-set s1 87 (fxor (xcl-rv s1 87) 4194304)) s1))))
     (cond
       ((not seq-ok) (cons st1 (list "syscall must be exact linear arch_prctl(ARCH_SET_GS, old_gs)")))
       ((or (not (null cs)) (not (null vs)) (not (null gs)))
        (cons st1 (list "secret live across arch_prctl syscall")))
       (t (cons (xcl-set st1 81 -1) nil)))))
 
-;; Execute a validated `%gs:[disp32]` load or store (`op == 20`) inside a slow trampoline (`pk == 6`).
-(def- xcl-shim-step-gs (st ins av)
-  (let* ((mem (at ins 4)) (dir (at mem 4)) (disp (at mem 2)) (ss (at ins 3)))
+;; Execute a validated `%gs:[disp32]` load or store (`op == 20`) inside a slow trampoline (`pk == 6`). The attach call is
+;; what first owes the caller its `%gs.base` back; using `%gs:` owes it again, so the equal edge of the entry compare,
+;; where the caller's base already was the TCB, does not carry past the shim's own accesses to its return.
+(def- xcl-shim-step-gs (st0 ins av)
+  (let* ((st (xcl-set st0 87 (xcl-bit-clr (xcl-rv st0 87) 4194304)))
+         (mem (at ins 4)) (dir (at mem 4)) (disp (at mem 2)) (ss (at ins 3)))
     (cond
       ((not (fx= (xcl-rv st 85) 1))
        (cons st (list "%gs: access when %gs.base is not proven to be TCB")))
@@ -2340,7 +2513,7 @@
           (let ((sv (xcl-rv st (car (at ins 3)))))
             (if (not (fx= sv 43))
               (cons (xcl-set st 85 2) (list "wrgsbase requires OLD_GS provenance from rt_lib_enter"))
-              (cons (xcl-set st 85 0) nil))))
+              (cons (xcl-set (xcl-set st 85 0) 87 (fxor (xcl-rv st 87) 4194304)) nil))))
          ((equal txt "rdgsbase")
           (if (not (fx= (xcl-rv st 85) 0))
             (cons st (list "rdgsbase forbidden while Alien TCB is active or mixed on %gs.base (cannot forge OLD_GS)"))

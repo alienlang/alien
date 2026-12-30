@@ -466,7 +466,7 @@
 ;; Closed-world TCB store allowlist (`TCB (11)` and `TCB_HI`) at byte offset `d` with width `w`.
 ;; Enforces exact 8-byte aligned writes and per-slot provenance on every permitted TCB slot within `[0..131072)`,
 ;; rejecting negative/OOB writes, private GC/nursery slots, catch arrays, `caps-mask`, and all unlisted offsets.
-(def- xcl-store-tcb (st (d i64) (w i64) (v i64) (vk i64) (pub-sc bool) (pk i64) sub-p)
+(def- xcl-store-tcb-impl (st (d i64) (w i64) (v i64) (vk i64) (pub-sc bool) (pk i64) sub-p)
   (cond
     ((fx< d 0) (cons st "negative offset store into TCB forbidden"))
     ((fx> (fx+ d w) 131072) (cons st "out-of-bounds store past 128 KiB TCB forbidden"))
@@ -549,6 +549,11 @@
         (if (and (fx= pk 6) (fx>= d 512) (fx< d 640) (fx= (fxand d 7) 0))
           (if pub-sc (cons st nil) (cons st "pointer/SP value stored to scalar TCB slot"))
           (cons st "store to protected or unlisted TCB offset forbidden")))))))
+
+;; A TCB store that the closed world accepts, with the slow-shim restore bit of its slot (`xcl-shim-slow-restore`).
+(def- xcl-store-tcb (st (d i64) (w i64) (v i64) (vk i64) (pub-sc bool) (pk i64) sub-p)
+  (let ((r (xcl-store-tcb-impl st d w v vk pub-sc pk sub-p)))
+    (if (null (cdr r)) (cons (xcl-shim-slow-restore (car r) d w v pk) nil) r)))
 
 ;; Policy-aware store: strict TCB/TCB_HI/CATCH_REC/GLOBAL/TC_SAVE_BUF/CALLER_FP/ChaCha20/outp separation.
 ;; Clears stale trap FP/SP and save-buffer tokens and enforces the pk == 8 buf[136]/TCB[360] pairing.
@@ -1099,22 +1104,24 @@
 
 ;; Zero/nonzero refinement of a public register on a cbz/cbnz edge (slot 9: 10..13), tbz/tbnz edge (14..15),
 ;; x86-64 `test r, r; je/jne` edge (5..6, `st[83] == -2`), or AArch64 `cmp xR, #0; b.eq/b.ne` (5..6, `st[83] == 0`)
-;; for `pk == 8`-only `REENT_FLAG (38)` (`TC_SAVE_BUF[136]`): returns nil when the edge is infeasible.
+;; for `pk == 8`-only `REENT_FLAG (38)` (`TC_SAVE_BUF[136]`); a slow shim testing its unchecked attach result takes
+;; `xcl-shim-attach-edge` on either of the last two. Returns nil when the edge is infeasible.
 (def xcl-zref (st ins (taken bool) (pk i64))
   (let ((cls (at ins 9)))
     (cond
+      ((and (fx= pk 6) (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx>= (xcl-rv st 82) 0)) (xcl-shim-gs-eq st ins taken))
       ((and (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx= (xcl-rv st 82) -1) (fx= (xcl-rv st 83) -2))
        (let* ((r (xcl-rv st 81)) (v (xcl-rv st r)) (zero (if (fx= cls 5) taken (not taken))))
          (cond
            ((fx= v 123) (xcl-set st r (if zero (xcl-pv 0) 19)))
            ((and zero (or (fx= v 6) (fx= v 14))) nil)
            ((and (not zero) (fx= (xcl-ub v) 0)) nil)
-           (t st))))
+           (t (xcl-shim-attach-edge st r v zero pk)))))
       ((and (or (fx= cls 5) (fx= cls 6)) (fx>= (xcl-rv st 81) 0) (fx= (xcl-rv st 82) -1) (fx= (xcl-rv st 83) 0))
        (let* ((r (xcl-rv st 81)) (v (xcl-rv st r)) (zero (if (fx= cls 5) taken (not taken))) (fl (xcl-rv st 85)))
          (cond
            ((fx= v 123) (xcl-set st r (if zero (xcl-pv 0) 19)))
-           ((not (and (fx= pk 8) (fx= v 38))) st)
+           ((not (and (fx= pk 8) (fx= v 38))) (xcl-shim-attach-edge st r v zero pk))
            (zero (if (fx= fl 1) nil (xcl-set (xcl-set st r (xcl-pv 0)) 85 3)))
            ((fx= fl 3) nil)
            (t (xcl-set (xcl-set st r 6) 85 1)))))
@@ -1256,8 +1263,7 @@
        (xcl-err cx1 i "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret"))
       ((and (fx= pk 5) (not (xcl-shim-guarded-p pol)) (not (fx= (xcl-rv st 87) 1)))
        (xcl-err cx1 i "fast AEAD shim returned without calling paired rt_zc_* kernel"))
-      ((and (fx= pk 6) (not (fx= (xcl-rv st 87) 1)))
-       (xcl-err cx1 i "slow shim returned without calling rt_lib_enter/rt_lib_attach_tc"))
+      ((fx= pk 6) (xcl-shim-slow-ret cx1 i st))
       ((and (fx= pk 7) (not (fx= (xcl-rv st 87) 32767)))
        (xcl-err cx1 i "TC save/restore helper did not save/restore all 15 TC slots (120 B)"))
       ((and (fx= pk 8)
@@ -1388,7 +1394,9 @@
              (xcl-resolve-ex im om n addr (fx+ i 1) lead1
                (cons (cat "+0x" (xcl-hex (at ins 11)) " " (at ins 6)
                        (if (fx< pk 4) " (leaves must not call out): forbidden or unmodeled instruction"
-                         (cat ": unallowlisted call target " (if (null tnm) (cat "0x" (xcl-hex (at ins 5))) tnm))))
+                         (cat ": unallowlisted call target "
+                              (cond ((stringp tnm) tnm) ((null tnm) (cat "0x" (xcl-hex (at ins 5))))
+                                    (t (cat "0x" (xcl-hex (at ins 5)) " (duplicate executable symbol definitions)"))))))
                  errs) arch pol asym)
              (xcl-resolve-ex (put im i (vec-set ins 10 ck)) om n addr (fx+ i 1) lead1 errs arch pol asym))))
         ((not br) (xcl-resolve-ex im om n addr (fx+ i 1) lead1 errs arch pol asym))
@@ -1574,7 +1582,7 @@
                                                         (equal sym "rt_mont_amm_ifma40_hw")))
                          (list (cons 8 2)))
                         (t nil))))
-         (st0 (xcl-init-st (at av 0) init-regs))
+         (st0 (xcl-shim-slow-init (xcl-init-st (at av 0) init-regs) arch pol (at r 0) n))
          (extra (if (and (fx< pk 4) (fx> (len pol) 2)) (at pol 2) nil))
          (unrev (if pin-p (xcl-unreviewed (sub code p (fx+ p size)) arch (xcl-pin-of (at pol 2))) nil))
          (cx0 (xcl-cx-new (list "unreviewed" unrev "wipe-gprs" (if (or pin-p rg-p) nil extra)
