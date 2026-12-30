@@ -280,8 +280,10 @@ others, at last alone with the full amount. A slice that leaves out the fuzzer o
 less than CI asks of a slice, so it prints no receipt.
 
 The other 205 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
-longer accepts the proof of the target theorem. For those 205 an error does not count when Lean ran into any limit in the
-same run (`run-strict-suite`). That shows that the proof depends on the shipped code at this place. It
+longer accepts the proof of the target theorem. In the suites of `run-mutants.aln` such an error does not count when Lean ran
+into any limit in the same run (`run-strict-suite`). The suites `gif`, `jpeg`, `xz` and `zstd` are exceptions, because six of
+their faults break the target and then reach a limit. A kill of this kind shows that the proof depends on the shipped code at
+this place. It
 does not show that the statement is false for the mutant. Neither kind of kill shows that the theorems cover every
 fault. Theorems in `*Extracted.lean` files are generated and have no mutants of their own. Five more suites (Mach-O,
 PE, Snappy, SQLite and XZ) refuse a public theorem that no fault names.

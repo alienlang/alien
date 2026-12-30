@@ -96,6 +96,11 @@
        "x509" (cons 22 "lB")
        "xz" (cons 23 "meta_fail_len")))
 
+;; Suites in which a broken proof counts also when Lean ran into a limit in the same run. Each has faults that break their target
+;; and then reach one: gif F43, jpeg J01, xz X86 and X87, zstd Z53 and Z81. A suite leaves this list when it has none left. For all
+;; other suites such a proof is no evidence.
+(def- limit-tolerant () -> (list str) (list "gif" "jpeg" "xz" "zstd"))
+
 ;; Suites whose statements are refuted for concrete inputs: the number of counterexamples, and of public theorems that
 ;; no fault can refute. A table that loses a row, or excuses one more theorem, fails the manifest check.
 (def- refuted-suites () -> (map str (pair i64 i64))
@@ -360,7 +365,7 @@
       (fx/ (fx- (sys-time-ns) t0) 1000000) t (in-order (mutant-ids kept nil) all nil) "")))
 
 ;; Faults with a counterexample are judged by it: the kernel refutes the statement of their theorem. The others only
-;; have to break the proof, and never by a limit of Lean. Both runs check the committed proofs on clean code, with the axioms of every public theorem.
+;; have to break the proof, and not in a run with a limit of Lean, except in `limit-tolerant`. Both runs check the committed proofs on clean code, with the axioms of every public theorem.
 (def- run-suite ((e Entry) (suite vm/MutantSuite) (kept (list vm/MutantSpec)) (opts vm/RunOpts)) -> vm/SuiteReport
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((t0 (sys-time-ns)) (c (or (claims-of e) (lc/make-Claims nil "" (make-map) (make-map) (make-map) (make-map))))
@@ -368,7 +373,7 @@
          (jobs (vm/RunOpts-jobs opts)) (n (if (fx< jobs 1) 1 jobs))
          (rest (vm/make-RunOpts (vm/RunOpts-lean-bin opts) n (mutant-ids others nil) (vm/RunOpts-json-out opts)
                  (vm/RunOpts-quiet opts) "" "")))
-    (if (null claimed) (if (null (claims-of e)) (vm/run-trimmed-suite suite opts) (vm/run-strict-suite suite opts))
+    (if (null claimed) (if (member (Entry-key e) (limit-tolerant)) (vm/run-trimmed-suite suite opts) (vm/run-strict-suite suite opts))
       (bind ((ok bool) (lean str) (ver str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
         (let ((r (if ok (lc/run-claims suite c claimed lean n) (cons ver nil))))
           (if (not (equal (car r) ""))
@@ -659,8 +664,25 @@
          (not (toy-counts? lean dir "sorry" f1 "2")) (not (toy-counts? lean dir "axiom" f1 "2")) (toy-counts? lean dir "changed" "toy_checked_list_typed 1" (toy-list 0 "["))
          (not (toy-counts? lean dir "equal" "toy_checked_list_typed 1" (toy-list 0 "["))) (not (toy-counts? lean dir "changed" "toy_checked_list_typed 1" (toy-list 1 "["))) (not (toy-counts? lean dir "none" f1 "2")))))
 
+;; Killed faults and infrastructure errors of a suite, run under the rule for the suite `key`.
+(def- counts-as ((key str) (suite vm/MutantSuite) (opts vm/RunOpts)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((rep (run-suite (make-Entry key "self-test-limit" 1 1 "" 'plain) suite (vm/MutantSuite-mutants suite) opts)))
+    (cons (vm/SuiteReport-killed rep) (vm/SuiteReport-infra-errors rep))))
+
+;; A fault breaks its target, and then a later theorem reports a limit of Lean. That counts for the suites in `limit-tolerant`
+;; and for no other.
+(def- limit-rule-test ((opts vm/RunOpts) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((src (sh/path-join dir "sl.aln")) (prf (sh/path-join dir "SlProof.lean"))
+         (ok (and (sh/write-atomic src "(module sl (export f)\n  (def f ((x i64)) -> i64 (+ x 1)))\n" 420)
+                  (sh/write-atomic prf (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\ntheorem f_at_1 : sl_f_typed 1 = 2 := by rfl\n"
+                                            "theorem later : sl_f_typed 1 = 2 := by first | rfl | fail \"maximum recursion depth has been reached\"\n") 420)))
+         (suite (vm/make-MutantSuite "self-test-limit" "4.36.0" "bench/verify/AlienPrelude.lean" src nil "" "" "sl/f" "SlExtracted" prf ""
+                  (list "--no-macro-cache") (list "--import-prelude") nil (list (vm/make-mutant "LIMIT" "f_at_1" "(+ x 1)" "(+ x 2)")))))
+    (and ok (equal (counts-as "bmp" suite opts) (cons 0 1)) (equal (counts-as "no-such-suite" suite opts) (cons 0 1))
+         (equal (counts-as "gif" suite opts) (cons 1 0)))))
+
 ;; Require real Lean, even when the shared engine self-test would otherwise allow a skip.
-(def- self-test ((args (list str))) -> i64 (!io !fs !exec !try)
+(def- self-test ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 4)
     (bind ((bad (? vm/MutantSuite)) (_msg str)) (load-suite (car (entries)) "(suite (name 1))")
       (cond
@@ -686,12 +708,14 @@
                                     (list "bench/verify/pdf_checked/test-pdf-mutants.aln"))))
          (fail "conflicting option checks"))
         (t (bind ((found bool) (lean str) (detail str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
-             (if (or (not found) (not (sh/with-temp-dir "witness-test" (lambda ((dir str)) -> bool (witness-test lean dir)))))
-               (fail (if found "witness check with real Lean" detail))
+             (if (or (not found) (not (sh/with-temp-dir "witness-test" (lambda ((dir str)) -> bool (witness-test lean dir))))
+                     (not (sh/with-temp-dir "limit-rule" (lambda ((dir str)) -> bool (limit-rule-test opts dir)))))
+               (fail (if found "witness or limit check with real Lean" detail))
                (progn
                  (print "[PASS] --typed and --untyped accepted; unknown and conflicting extraction flags rejected")
                  (print "[PASS] missing suite and malformed manifest rejected")
                  (print "[PASS] strict kill rules: exit status, target lines, failed lemmas, witnesses, resource failures and sorryAx")
+                 (print "[PASS] a limit of Lean behind the target: no kill, except in a suite of limit-tolerant")
                  (print "[PASS] claims.sexp without its numbers in refuted-suites rejected")
                  (print "[PASS] missing manifest and symlinked manifest, companion and ancestor rejected (exit 2)")
                  (print "[PASS] linked implicit Lean prelude and Alien import rejected (exit 2)")
