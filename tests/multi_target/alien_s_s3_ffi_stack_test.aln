@@ -1,20 +1,38 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; stack and FFI Multi-Target Test Gate:
 ;;; Stack Addresses (`alloca-fixed`, `slot-addr`, `:borrowed`), Bounded Opaque Borrow Tables
 ;;; (`alloca-ptr-table`, `ptr-table-set!`), Over-Aligned Frames (32/64B + 4 KiB probes),
 ;;; Pointer Ordering & Diff (`ptr-addr<`, `ptr-addr<=`, `ptr-addr-diff`, `ptr-diff`),
 ;;; Unified FP `call-fn-ptr`, `(leaf-addr f)`, Wasm32 `call_indirect` + 4B ptr/c-fn structs,
 ;;; and Full Compile-Time + MIR Verifier Negative Matrix.
+;;; The native modules call fixed assembly in ffi_win64_hosts.ffi_asm, and fixed assembly in
+;;; ffi_callers beside it places the arguments of every call into them, so this compiler never
+;;; sits on both sides of a convention: a register guard alone would forward whatever its own
+;;; driver placed. Their drivers are Typed Alien-S, Node itself hosts the Wasm32 modules
+;;; through imports, and the one C compiler use left is -fsyntax-only and -E -dD over a header
+;;; that --emit-header wrote, because that header is the thing under test.
 
+(import ffi_win64_hosts.ffi_asm :as host)
+(import ffi_win64_hosts.ffi_callers :as callers)
+(import ml.cabi_callee_guard :as cg)
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 
 (def s3-fail-err (msg) (error (cat "[FAIL] " msg)))
 (def s3-pass (msg) !io (print (cat "[PASS] " msg)))
 
-;; Keep missing optional tools distinct from a successful live check.
+;; True when an environment switch is set to a non-empty value other than "0".
+(def- s3-switch-on? ((v (? str))) -> bool
+  (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))
+
+;; Keep missing optional tools distinct from a successful live check. Only an explicit --no-skip,
+;; ALIEN_NO_SKIP or ALIEN_STRICT_TESTS (each non-empty and not "0") fails a skip; plain CI, even
+;; CI=true or CI=1, still prints [SKIP]. The rule lives in this suite, not in a shared helper.
 (def- s3-skip (msg) (!io !fs-ro !exec)
-  (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") (s3-fail-err msg)
+  (if (or (not (null (member "--no-skip" (sys-argv)))) (s3-switch-on? (sh/getenv "ALIEN_NO_SKIP"))
+          (s3-switch-on? (sh/getenv "ALIEN_STRICT_TESTS")))
+    (s3-fail-err msg)
     (print (cat "[SKIP] " msg))))
 
 (def s3-has-sub-p (hay needle)
@@ -45,6 +63,395 @@
       ((and (> (len sub) 0) (not (s3-has-sub-p out sub)))
        (s3-fail-err (cat label ": expected substring '" sub "' in: " out)))
       (t (s3-pass label)))))
+
+;; Assemble one fixed source with cc, which compiles no C here.
+(def- s3-assemble (label cc src obj) (!io !exec)
+  (s3-run-ok label (append cc (list "-c" src "-o" obj))))
+
+;; One compiler command serves assembling, linking and the header checks here, so a flag
+;; that belongs to one of those steps is unused in the others. Every flag the caller or a
+;; wrapper supplied stays, and this only stops that from becoming a warning, or an error
+;; where the wrapper also turns warnings into errors. GCC takes the spelling quietly too.
+(def- s3-with-unused-ok (cc)
+  (if (null cc) nil (append cc (list "-Wno-unused-command-line-argument"))))
+
+;; The AArch64 command for assembling the hosts and for the register-guard faults, which
+;; assemble and then link through the one command they are handed. The programs themselves
+;; link with the ld.lld the suite found, so the driver must use that same linker: left to
+;; itself it hunts for a GNU cross linker the suite never asked for, and a host with only
+;; ld.lld would assemble and link the program and then lose the fault proofs. The entry is
+;; named here for the same reason, beside --no-dynamic-linker, because a driver configured
+;; with a dynamic linker of its own otherwise writes that interpreter into a static
+;; AArch64 program, which qemu then refuses to start.
+(def- s3-a64-cc (clang lld)
+  (s3-with-unused-ok (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-static"
+                           (cat "-fuse-ld=" lld) "-Wl,-e,_start,--no-dynamic-linker")))
+
+;; The host objects of one native program: fixed callees and entry, the extra assembly its
+;; driver needs, the driver itself under --verify-ir, and a register guard for every module
+;; function the driver calls. Answers (objects-without-guards . guard-object), which is the
+;; shape check-guard-faults wants for proving that no lost register goes unseen.
+(def- s3-host (d alien a64 cc driver guards extra tag) (!io !fs-rw !exec !try)
+  (let* ((src (lambda (n) (cat d "/" tag "_" n ".s")))
+         (obj (lambda (n) (cat d "/" tag "_" n ".o")))
+         (arch (if a64 "aarch64" "x86-64")))
+    (write-file (src "callees") (if a64 (host/ffi-a64-callees) (host/ffi-x64-callees)))
+    (write-file (src "entry") (if a64 (host/ffi-a64-entry) (host/ffi-x64-entry)))
+    (write-file (src "extra") extra)
+    (s3-assemble (cat tag " " arch " fixed callees assemble") cc (src "callees") (obj "callees"))
+    (s3-assemble (cat tag " " arch " entry assembles") cc (src "entry") (obj "entry"))
+    (s3-assemble (cat tag " " arch " host extra assembles") cc (src "extra") (obj "extra"))
+    (s3-run-ok (cat tag " " arch " Typed Alien-S driver + --verify-ir")
+      (list alien "--alien-s" "--target" (if a64 "aarch64-none" "x86-64-none") "-O2" "--allow-extern-c"
+            "--allow-static-mut" "--allow-fp-simd" "--verify-ir"
+            "--file" (cat "tests/multi_target/ffi_win64_hosts/" driver) "--out-obj" (obj "driver")))
+    (if (cg/build-guards cc (if a64 "aarch64-linux" "x86-64-linux") (cg/plain-guards guards) (obj "guards"))
+      (cons (list (obj "driver") (obj "callees") (obj "entry") (obj "extra")) (obj "guards"))
+      (s3-fail-err (cat tag " " arch " register guards do not assemble")))))
+
+;; Module functions each driver reaches through a guard.
+(def- s3-main-guards ()
+  (list "s3_overaligned" "s3_clash_4080" "s3_ptr_table" "s3_leaf_fp_call" "s3_node_cb" "s3_param_diff"
+        "s3_let_star_order" "s3_let_par_swap" "s3_nested_let_slots" "s3_cptr_slot_out" "s3_spill_i32_chk"
+        "s3_af_dyn_put" "s3_cb_to_c_multi" "s3_call_bor_fn_ptr" "s3_call_wide20"))
+
+;; The strict flags every emitted header is compiled with. A header that does not survive these
+;; is not declarations only, and a K and R form would fail them too.
+(def- s3-header-flags ()
+  (list "-x" "c" "-std=c99" "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-fsyntax-only"))
+
+;; End of the string or character literal whose body starts at i and whose quote is q, honoring
+;; backslash escapes. An unterminated literal ends at the line feed or the end of the text, which
+;; leaves it in the normalized form for the exact comparison and the compiler to refuse.
+(def- s3-hdr-literal-end ((src str) (i i64) (q i64)) -> i64
+  (cond
+    ((fx>= i (len src)) (len src))
+    ((fx= (byte src i) 92) (s3-hdr-literal-end src (fx+ i 2) q))
+    ((fx= (byte src i) q) (fx+ i 1))
+    ((fx= (byte src i) 10) i)
+    (t (s3-hdr-literal-end src (fx+ i 1) q))))
+
+;; The separator owed before the next token after whitespace or a comment: 0 for none, 1 for one
+;; space, 2 for one line feed. A line feed is never downgraded, so preprocessor directives keep
+;; their own lines while blank lines and indentation disappear.
+(def- s3-hdr-sep ((started bool) (sep i64) (nl bool)) -> i64
+  (cond ((not started) 0) (nl 2) ((fx= sep 0) 1) (t sep)))
+
+;; Write the separator owed before a token, if the normalized text has begun.
+(def- s3-hdr-push-sep ((out !strbuf) (sep i64)) -> !strbuf
+  (cond ((fx= sep 2) (strbuf-push-byte! out 10)) ((fx= sep 1) (strbuf-push-byte! out 32)) (t out)))
+
+;; One pass over an emitted header from byte i, writing its normalized form to out, or nil when a
+;; block comment never closes. A comment becomes exactly one space, as it does in translation
+;; phase 3 of C: a block comment that spans lines does not break the line it sits on, so
+;; "#define ops_OFF_tag 8 /*" with its closing marks on the next line, before "struct ops;",
+;; normalizes to one macro line that has swallowed the declaration, and the exact comparison
+;; refuses it. The line feed that ends a line comment is outside that comment and still breaks
+;; the line. Each run of blanks becomes one space, and string and character literals copy
+;; through verbatim, blanks and comment marks inside them included. Linear time: every byte is
+;; visited once, and the two comment searches only move forward.
+(def- s3-hdr-norm-loop ((src str) (i i64) (out !strbuf) (sep i64) (started bool)) -> (? str)
+  (if (fx>= i (len src))
+    (strbuf-to-str out)
+    (let* ((n (len src)) (b (byte src i)) (b2 (if (fx< (fx+ i 1) n) (byte src (fx+ i 1)) -1)))
+      (cond
+        ((and (fx= b 47) (fx= b2 47))
+         (let ((hit (string-find src "\n" i)))
+           (s3-hdr-norm-loop src (if (fx< hit 0) n hit) out (s3-hdr-sep started sep nil) started)))
+        ((and (fx= b 47) (fx= b2 42))
+         (let ((hit (string-find src "*/" (fx+ i 2))))
+           (if (fx< hit 0) nil
+             (s3-hdr-norm-loop src (fx+ hit 2) out (s3-hdr-sep started sep nil) started))))
+        ((fx= b 10) (s3-hdr-norm-loop src (fx+ i 1) out (s3-hdr-sep started sep t) started))
+        ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))
+         (s3-hdr-norm-loop src (fx+ i 1) out (s3-hdr-sep started sep nil) started))
+        ((or (fx= b 34) (fx= b 39))
+         (let ((e (s3-hdr-literal-end src (fx+ i 1) b)))
+           (s3-hdr-norm-loop src e (strbuf-push-slice! (s3-hdr-push-sep out sep) src i e) 0 t)))
+        (t (s3-hdr-norm-loop src (fx+ i 1) (strbuf-push-byte! (s3-hdr-push-sep out sep) b) 0 t))))))
+
+;; The whole header with each comment replaced by one space and whitespace normalized, with no
+;; leading or trailing blank, or nil for an unterminated block comment. Nothing else changes,
+;; so any added, dropped or retyped declaration changes this text.
+(def- s3-hdr-normalized ((src str)) -> (? str)
+  (s3-hdr-norm-loop src 0 (strbuf-new (len src)) 0 nil))
+
+;; The exact macros and declarations of s3_nested_callback.h, written out here rather than
+;; derived from the emitter, so a changed macro or prototype has nowhere to hide.
+(def- s3-nested-header-body () -> str
+  (cat "#define ops_SIZEOF 16\n"
+    "#define ops_OFF_open 0\n"
+    "#define ops_OFF_tag 8\n"
+    "struct ops;\n"
+    "int64_t increment_leaf(int64_t x);\n"
+    "int64_t nest_apply_heap(const int64_t *p, int64_t (*f)(const int64_t *));\n"
+    "int64_t nest_bor_read(const int64_t *q);\n"
+    "int64_t nested_callback_variance(const int64_t *p);\n"
+    "double fp_v128_pointer_ops(double *p, float *q, double *bp, float *bq, int64_t i);\n"
+    "int64_t borrow_table_take_ptbl(void **tbl);\n"
+    "int64_t borrow_table_use_ptbl(int64_t x);\n"
+    "int64_t vtable_heap_ops(struct ops *o);\n"
+    "int64_t vtable_stack_ops(int64_t v);\n"
+    "int64_t vtable_cb_takes_cb(int64_t (*cb)(int64_t (*)(int64_t)));"))
+
+;; The exact normalized s3_nested_callback.h around its body: guard, includes and linkage
+;; wrapper included, so losing or retyping any of them changes this text too.
+(def- s3-nested-header-want () -> str
+  (cat "#ifndef ALIEN_S_S3_NESTED_CALLBACK_H_H\n"
+    "#define ALIEN_S_S3_NESTED_CALLBACK_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    (s3-nested-header-body)
+    "\n#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif"))
+
+;; What a C preprocessor must leave of s3_nested_callback.h itself under -dD, once the lines
+;; that came from system headers are gone: the guard macro, then the same body, since the
+;; includes have been read in and the C++ wrapper was never taken.
+(def- s3-nested-header-pp () -> str
+  (cat "#define ALIEN_S_S3_NESTED_CALLBACK_H_H\n" (s3-nested-header-body)))
+
+;; The exact declarations of s3_callback_ext.h, on the same terms as s3-nested-header-body.
+(def- s3-callback-header-body () -> str
+  (cat "int64_t h_bor(const int64_t *p);\n"
+    "int64_t inc_bor(int64_t *p);\n"
+    "int64_t safe_inner(int64_t x);\n"
+    "int64_t take_cb(int64_t (*cb)(int64_t), int64_t x);\n"
+    "int64_t joined_pointer_join_bor(int64_t b);\n"
+    "int64_t borrowed_slot_leaf(int64_t x);\n"
+    "int64_t borrowed_slot_ext(int64_t n, int64_t v);\n"
+    "double valid3_ffi_cb_fp_prefix(double (*cb)(int64_t, double, float, int64_t), int64_t a, double x, float y, int64_t b);\n"
+    "int64_t pass_leaf_addr_pass(int64_t x);\n"
+    "int64_t (*pass_leaf_addr_ret_pub(void))(int64_t);\n"
+    "int64_t (*pass_leaf_addr_ret_priv(void))(int64_t);\n"
+    "int64_t borrow_spill_spill(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h, int64_t i, int64_t j);\n"
+    "int64_t cast_borrow_u32_cast(int64_t n, int64_t v);\n"
+    "int64_t cast_borrow_dyn_bor(int64_t b);\n"
+    "int64_t narrow_callback_small_cb(int16_t (*cb)(int8_t, uint8_t, int16_t, uint16_t));\n"
+    "int64_t shadowed_slots_shadow(float a, int64_t (*cb)(int64_t));"))
+
+;; The exact normalized s3_callback_ext.h, on the same terms as s3-nested-header-want.
+(def- s3-callback-header-want () -> str
+  (cat "#ifndef ALIEN_S_S3_CALLBACK_EXT_H_H\n"
+    "#define ALIEN_S_S3_CALLBACK_EXT_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    (s3-callback-header-body)
+    "\n#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif"))
+
+;; What a C preprocessor must leave of s3_callback_ext.h itself under -dD, on the same terms
+;; as s3-nested-header-pp.
+(def- s3-callback-header-pp () -> str
+  (cat "#define ALIEN_S_S3_CALLBACK_EXT_H_H\n" (s3-callback-header-body)))
+
+;; Why the raw header may not be normalized at all, or "" when it is clean. A C compiler splices
+;; lines at a backslash (even with blanks before the line feed), reads "??" as the start of a
+;; trigraph, and treats a carriage return as a line break, so any of them could hide a directive
+;; such as a packing pragma inside what looks like a comment here while the compiler still sees
+;; it. Other control and non-ASCII bytes have no place in an emitted header either; line feed and
+;; tab are the only bytes below 32 that pass. This scan runs on the raw text, before any comment
+;; stripping, so a splice cannot launder itself through the normalizer. Linear time, one byte at
+;; a time.
+(def- s3-hdr-raw-bad ((src str) (i i64)) -> str
+  (if (fx>= i (len src))
+    ""
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 92) "a backslash")
+        ((and (fx= b 63) (fx< (fx+ i 1) (len src)) (fx= (byte src (fx+ i 1)) 63)) "a \"??\" trigraph")
+        ((fx= b 13) "a carriage return")
+        ((or (and (fx< b 32) (not (fx= b 10)) (not (fx= b 9))) (fx>= b 127))
+         (cat "control or non-ASCII byte " (str b)))
+        (t (s3-hdr-raw-bad src (fx+ i 1)))))))
+
+;; Why a raw header text is not exactly want, or "" when it is. The raw scan comes first, so a
+;; splice or a carriage return cannot launder itself through the normalizer, and an
+;; unterminated block comment is its own fault rather than a comment that runs to the end of
+;; the file: no compiler has to be present for either to fail.
+(def- s3-hdr-text-fault ((raw str) (want str)) -> str
+  (let ((bad (s3-hdr-raw-bad raw 0)))
+    (if (not (equal bad ""))
+      (cat "holds " bad ", which could splice or hide a directive from the exact comparison")
+      (let ((got (s3-hdr-normalized raw)))
+        (cond
+          ((null got) "holds an unterminated block comment, so nothing after its opening marks is a declaration at all")
+          ((equal got want) "")
+          (t (cat "differs from the exact expected normalized header\ngot:\n" got "\nwant:\n" want)))))))
+
+;; One planted-fault answer of the header checker itself: want-fault says whether raw must be
+;; refused, and a mutant whose construction changed nothing therefore fails here rather than
+;; passing for a control.
+(def- s3-hdr-plant ((label str) (raw str) (want str) (want-fault bool)) -> bool !io
+  (let ((fault (s3-hdr-text-fault raw want)))
+    (if (eq want-fault (not (equal fault "")))
+      (progn (s3-pass label) t)
+      (s3-fail-err (cat label ": fault was " (if (equal fault "") "none" fault))))))
+
+;; Planted faults on the real header checker, with no compiler anywhere near them. A comment
+;; is one space in C, so a block comment that opens on a #define line and closes lines later
+;; pulls what follows it into the macro, while the same comment standing between lines, a
+;; line comment, and comment marks inside a literal or a line comment change nothing.
+(def- s3-check-header-normalizer () -> bool !io
+  (let* ((want (s3-nested-header-want))
+         (tag "#define ops_OFF_tag 8\nstruct ops;\n")
+         (swallowed (s/replace-all want tag "#define ops_OFF_tag 8 /*\n*/ struct ops;\n"))
+         (between (s/replace-all want tag "#define ops_OFF_tag 8\n/*\n  a note that spans lines\n*/\nstruct ops;\n"))
+         (noted (s/replace-all want tag "#define ops_OFF_tag 8 /* the tag */\n// and the struct\nstruct ops;\n")))
+    (if (not (s/contains want tag)) (s3-fail-err "header checker plants no longer match the expected header") nil)
+    (s3-hdr-plant "header checker accepts the clean expected header" want want nil)
+    (s3-hdr-plant "header checker accepts comments between declarations" noted want nil)
+    (s3-hdr-plant "header checker accepts a block comment that spans lines between declarations" between want nil)
+    (s3-hdr-plant "header checker ignores comment marks in a literal and a line comment"
+      "extern \"C /* not a comment\";\n// nor is /* this\nint x;\n" "extern \"C /* not a comment\";\nint x;" nil)
+    (s3-hdr-plant "header checker refuses a declaration a spanning comment pulled into a #define" swallowed want t)
+    (s3-hdr-plant "header checker refuses an unterminated block comment" (cat want "\n/* never closed\n") want t)
+    (s3-hdr-plant "header checker refuses a backslash, space and line feed splice"
+      (s/replace-all want tag "#define ops_OFF_tag 8\n// a note \\ \n#pragma pack(1)\nstruct ops;\n") want t)
+    (s3-hdr-plant "header checker refuses a packing pragma hidden after a carriage return"
+      (s/replace-all want tag "#define ops_OFF_tag 8\n// a note\r#pragma pack(1)\nstruct ops;\n") want t)))
+
+;; The byte an octal escape of up to three digits names, from i, then the rest of the name.
+(def- s3-hdr-marker-octal ((line str) (i i64) (n i64) (v i64) (out !strbuf)) -> str
+  (if (or (fx= n 3) (fx>= i (len line)) (fx< (byte line i) 48) (fx> (byte line i) 55))
+    (s3-hdr-marker-str line i (strbuf-push-byte! out (fxand v 255)))
+    (s3-hdr-marker-octal line (fx+ i 1) (fx+ n 1) (fx+ (fx* v 8) (fx- (byte line i) 48)) out)))
+
+;; The byte a hexadecimal escape names, from i, or "" when no digit follows the x.
+(def- s3-hdr-marker-hex ((line str) (i i64) (n i64) (v i64) (out !strbuf)) -> str
+  (let* ((b (if (fx< i (len line)) (byte line i) -1))
+         (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                  ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                  ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1))))
+    (cond ((fx>= d 0) (s3-hdr-marker-hex line (fx+ i 1) (fx+ n 1) (fx+ (fx* v 16) d) out))
+          ((fx= n 0) "")
+          (t (s3-hdr-marker-str line i (strbuf-push-byte! out (fxand v 255)))))))
+
+;; One escape in a linemarker name, whose letter is at i, then the rest of the name. GNU
+;; and Clang escape a quote, a backslash and a line feed, and Clang also writes tabs and
+;; other control bytes as escapes, so the whole set comes back as the path really is.
+(def- s3-hdr-marker-esc ((line str) (i i64) (out !strbuf)) -> str
+  (let ((b (byte line i)))
+    (cond
+      ((and (fx>= b 48) (fx<= b 55)) (s3-hdr-marker-octal line i 0 0 out))
+      ((fx= b 120) (s3-hdr-marker-hex line (fx+ i 1) 0 0 out))
+      (t (s3-hdr-marker-str line (fx+ i 1)
+           (strbuf-push-byte! out (cond ((fx= b 97) 7) ((fx= b 98) 8) ((fx= b 102) 12) ((fx= b 110) 10)
+                                        ((fx= b 114) 13) ((fx= b 116) 9) ((fx= b 118) 11) (t b))))))))
+
+;; The path inside a linemarker's quoted name, whose body starts at i, or "" when it never
+;; closes. An escaped quote belongs to the path itself and only a bare quote ends it; the
+;; path comes back unescaped, because the caller holds it against the header path it
+;; handed the compiler.
+(def- s3-hdr-marker-str ((line str) (i i64) (out !strbuf)) -> str
+  (cond
+    ((fx>= i (len line)) "")
+    ((fx= (byte line i) 34) (strbuf-to-str out))
+    ((fx= (byte line i) 92)
+     (if (fx< (fx+ i 1) (len line)) (s3-hdr-marker-esc line (fx+ i 1) out) ""))
+    (t (s3-hdr-marker-str line (fx+ i 1) (strbuf-push-byte! out (byte line i))))))
+
+;; The file a preprocessor linemarker names, or nil when line is not one. GNU and Clang both
+;; write "# <line> \"<path>\" <flags>" for a linemarker and "#define" with no space for a
+;; directive they keep, so the two opening bytes and a digit tell them apart. A linemarker
+;; with no usable name answers "", which keeps the lines after it out of the header's own.
+(def- s3-hdr-marker-path ((line str)) -> (? str)
+  (if (or (fx< (len line) 4) (not (s/starts-with line "# ")) (fx< (byte line 2) 48) (fx> (byte line 2) 57))
+    nil
+    (let ((q (string-find line "\"" 0)))
+      (if (fx< q 0) "" (s3-hdr-marker-str line (fx+ q 1) (strbuf-new (len line)))))))
+
+;; Planted linemarkers for the parser above, with no compiler near them. A path that really
+;; holds a quote and a backslash must survive the round trip, or the lines of a header under
+;; such a directory would land under a truncated name and the preprocessed check would fail
+;; a sound header; a name that never closes must claim no lines at all.
+(def- s3-check-header-markers () -> bool !io
+  (let* ((hdr "/tmp/a\"b\\c.h")
+         (own (s3-hdr-own-lines (list "# 1 \"/tmp/other.h\" 1" "int other;"
+                                      "# 1 \"/tmp/a\\\"b\\\\c.h\" 2" "int mine;" "# 1 \"/usr/x.h\" 3" "int sys;")
+                hdr nil (strbuf-new 64))))
+    (cond
+      ((not (equal (s3-hdr-marker-path "# 1 \"/tmp/a\\\"b\\\\c.h\" 2") hdr))
+       (s3-fail-err (cat "linemarker parser loses an escaped quote or backslash: " (str (s3-hdr-marker-path "# 1 \"/tmp/a\\\"b\\\\c.h\" 2")))))
+      ((not (equal own "int mine;\n"))
+       (s3-fail-err (cat "linemarker parser gives the wrong lines to a header whose path holds escapes: " own)))
+      ((not (and (equal (s3-hdr-marker-path "# 1 \"/tmp/never-closed.h") "")
+                 (equal (s3-hdr-marker-path "# 1 \"/tmp/trailing\\") "")
+                 (null (s3-hdr-marker-path "#define X 1"))
+                 (equal (s3-hdr-marker-path "# 1 \"/tmp/a\\nb\\tc\\015d\\x41g.h\"") "/tmp/a\nb\tc\rdAg.h")))
+       (s3-fail-err "linemarker parser accepts a name that never closes, or reads a directive as a marker"))
+      (t (s3-pass "linemarker parser keeps escaped quotes and backslashes in a header path") t))))
+
+;; The lines of preprocessed output that came from hdr itself, in order. The linemarkers are
+;; the only provenance there is, which is why this check keeps them: -P would throw away the
+;; difference between the header under test, the built-in macros and the system headers it
+;; includes. Linear time, one line at a time.
+(def- s3-hdr-own-lines ((lines (list str)) (hdr str) (mine bool) (out !strbuf)) -> str
+  (if (null lines)
+    (strbuf-to-str out)
+    (let* ((line (car lines)) (path (s3-hdr-marker-path line)))
+      (cond
+        ((stringp path) (s3-hdr-own-lines (cdr lines) hdr (equal path hdr) out))
+        (mine (s3-hdr-own-lines (cdr lines) hdr mine (strbuf-push-str! (strbuf-push-str! out line) "\n")))
+        (t (s3-hdr-own-lines (cdr lines) hdr mine out))))))
+
+;; The host preprocessor's own reading of one header, held to pp exactly. -dD keeps the
+;; macros a file defines beside the declarations it leaves, so a comment that pulled a
+;; declaration into a macro, a conditional that took the other branch, or a declaration an
+;; include shadowed all show up here in the compiler's own words, not only in ours.
+(def- s3-check-header-pp (cc hdr hname pp) (!io !exec)
+  (let* ((r (sys-exec (append cc (list "-E" "-dD" "-std=c99" "-x" "c" hdr)) ""))
+         (own (s3-hdr-own-lines (s/split-char (at r 1) "\n") hdr nil (strbuf-new 1024)))
+         (got (s3-hdr-normalized own)))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (s3-fail-err (cat "emitted header " hname " does not preprocess (rc=" (str (at r 0)) "): " (at r 2))))
+      ((null got)
+       (s3-fail-err (cat "preprocessed " hname " holds an unterminated block comment:\n" own)))
+      ((equal got pp)
+       (s3-pass (cat "emitted header " hname " preprocesses with -E -dD to exactly its guard macro and declarations")))
+      (t (s3-fail-err (cat "preprocessed " hname " differs from the exact expected declarations\ngot:\n" got "\nwant:\n" pp))))))
+
+;; Check one emitted header three ways, writing no C of our own. Pure Alien first compares the
+;; entire comment-stripped, whitespace-normalized header against the exact expected text in
+;; want and refuses an unterminated comment outright, neither of which needs a compiler. The
+;; host C compiler (Clang or GCC, whichever is present; a host with neither skips both of its
+;; checks loudly through s3-skip, never silently) then compiles the header itself directly
+;; under strict prototypes and preprocesses it with -E -dD, whose own lines for this file
+;; must be exactly pp. Together they catch what a syntax check alone would wave through: a
+;; dropped or added prototype, a retyped or re-signed parameter, a declaration a spanning
+;; comment pulled into a macro, packing or attribute pragmas, and a lost linkage wrapper.
+(def- s3-check-header (cc hdr hname want pp) (!io !fs-ro !exec)
+  (let ((fault (s3-hdr-text-fault (read-file hdr) want)))
+    (if (not (equal fault ""))
+      (s3-fail-err (cat "emitted header " hname " " fault))
+      nil)
+    (s3-pass (cat "emitted header " hname " matches the exact expected normalized header"))
+    (if (null cc)
+      (s3-skip (cat "emitted-header compile and preprocess " hname ": neither clang nor a host cc found"))
+      (progn
+        (s3-run-ok (cat "emitted header " hname " compiles directly -x c -std=c99 -Wstrict-prototypes -Werror -fsyntax-only")
+          (append cc (append (s3-header-flags) (list hdr))))
+        (s3-check-header-pp cc hdr hname pp)))))
+
+;; Prove the register guards of one linked host program see every lost callee-saved register.
+;; It asserts and reports the label pass on success; cc, target, guards, link and run are the
+;; shape check-guard-faults wants.
+(def- s3-check-faults (label cc target guards link run d) (!io !fs-rw !exec !try)
+  (let ((why (cg/check-guard-faults cc target (cg/plain-guards guards) link run d)))
+    (if (equal why "")
+      (s3-pass (cat label " register guards see every lost callee-saved register"))
+      (s3-fail-err why))))
 
 ;;; ============================================================================
 ;;; Shared Typed Alien-S stack and FFI Module Source
@@ -252,244 +659,141 @@
     "            fv fv fv fv fv fv fv fv (f64->f32 4.5) 9.25)))\n"))
 
 ;;; ============================================================================
-;;; C11 Host Harness (x86-64 & AArch64): Tests All 4 16B Stack Residues + Live Clobbers
+;;; Wasm32 Node Host (Tests All 4 16B Shadow-Stack Residues + call_indirect)
 ;;; ============================================================================
 
-(def s3-c-host-src (is-a64)
+;; JavaScript that reads the type, import, function and export sections of a linked Wasm
+;; module and holds every function import, beside the exports it is handed, to an exact
+;; signature. A JavaScript host function carries no signature of its own, so instantiation
+;; alone would accept an f32 parameter that had drifted to f64 or i64 and would still hand
+;; the same number across; the C host this replaced caught that at link time, and reading
+;; the module is what keeps the check. Imports must match as a set, since a host nobody
+;; declared is as much a change as a retyped one.
+(def- s3-wasm-types-js () -> str
   (cat
-    "#include <stdint.h>\n"
-    "#include <stddef.h>\n"
-    (if is-a64 "" "#include <stdio.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#ifdef __linux__\n#include <sys/prctl.h>\n#endif\n")
-    "\n"
-    "typedef struct { int64_t a; int64_t b; } Pair;\n"
-    "typedef struct Node { int64_t val; struct Node *next; int64_t (*cb)(int64_t); } Node;\n"
-    "\n"
-    "extern int64_t s3_overaligned(int64_t v);\n"
-    "extern int64_t s3_clash_4080(int64_t v);\n"
-    "extern int64_t s3_ptr_table(int64_t x, double y, float z, int64_t dyn_i);\n"
-    "extern double  s3_leaf_fp_call(int64_t a, double x, float y, int64_t b);\n"
-    "extern int64_t s3_node_cb(Node *nd, int64_t v);\n"
-    "extern int64_t s3_param_diff(const int64_t *base, int64_t i, int64_t j);\n"
-    "extern int64_t s3_let_star_order(int64_t v);\n"
-    "extern int64_t s3_let_par_swap(int64_t a0, int64_t b0);\n"
-    "extern int64_t s3_nested_let_slots(void);\n"
-    "extern int64_t s3_cptr_slot_out(void *src);\n"
-    "extern int64_t s3_spill_i32_chk(int64_t v);\n"
-    "extern int64_t s3_af_dyn_put(int64_t i, int64_t v);\n"
-    "extern int64_t s3_cb_to_c_multi(int64_t a, int64_t b);\n"
-    "extern int64_t s3_call_bor_fn_ptr(int64_t v);\n"
-    "extern double  s3_call_wide20(double (*cb)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,\n"
-    "                                           double,double,double,double,double,double,double,double,float,double),\n"
-    "                              int64_t k, double fv);\n"
-    "\n"
-    "int64_t host_fill_out(void **out, void *v) { *out = v; return 41; }\n"
-    "int64_t host_invoke_cb(int64_t (*cb)(int64_t), int64_t v) { return cb(v); }\n"
-    "\n"
-    "int64_t host_check_align(uint8_t *p, int64_t n, int64_t al) {\n"
-    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -1000;\n"
-    "  for (int64_t i = 0; i < n; i++) { if (p[i] != 0) return -2000 - i; p[i] = (uint8_t)(i & 255); }\n"
-    "  return 100;\n"
-    "}\n"
-    "\n"
-    "int64_t host_check_pair(Pair *p, int64_t al) {\n"
-    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -3000;\n"
-    "  if (p->a != 0 || p->b != 0) return -4000;\n"
-    "  return 200;\n"
-    "}\n"
-    "\n"
-    "int64_t host_launch_params(void **tbl, int64_t n, int64_t cap) {\n"
-    "  if (n != 4 || cap != 8) return -1;\n"
-    "  for (int64_t i = n; i < cap; i++) { if (tbl[i] != NULL) return -10 - i; }\n"
-    "  int64_t *p0 = (int64_t *)tbl[0];\n"
-    "  double  *p1 = (double  *)tbl[1];\n"
-    "  float   *p2 = (float   *)tbl[2];\n"
-    "  Pair    *p3 = (Pair    *)tbl[3];\n"
-    "  int64_t before = *p0 + (int64_t)(*p1) + (int64_t)(*p2) + p3->a + p3->b;\n"
-    "  *p0 += 5; *p1 += 2.0; *p2 += 3.0f; p3->a += 7;\n"
-    "  return before;\n"
-    "}\n"
-    "\n"
-    "double host_clobber_fp(int64_t a, double x, float y) {\n"
-    (if is-a64
-      "  __asm__ volatile (\"fmov d0, #1.0\\n fmov d1, #2.0\\n fmov d2, #3.0\\n fmov d3, #4.0\\n fmov d16, #5.0\\n\" ::: \"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v16\",\"v17\",\"v18\",\"v19\");\n"
-      "  __asm__ volatile (\"pxor %%xmm0,%%xmm0\\n pxor %%xmm1,%%xmm1\\n pxor %%xmm2,%%xmm2\\n pxor %%xmm3,%%xmm3\\n pxor %%xmm4,%%xmm4\\n pxor %%xmm5,%%xmm5\\n\" ::: \"xmm0\",\"xmm1\",\"xmm2\",\"xmm3\",\"xmm4\",\"xmm5\",\"xmm6\",\"xmm7\",\"xmm8\",\"xmm9\",\"xmm10\",\"xmm11\",\"xmm12\",\"xmm13\",\"xmm14\",\"xmm15\");\n")
-    "  return (double)a + x + (double)y;\n"
-    "}\n"
-    "\n"
-    "static double wide20_cb(int64_t g0, int64_t g1, int64_t g2, int64_t g3, int64_t g4,\n"
-    "                        int64_t g5, int64_t g6, int64_t g7, int64_t g8, int64_t g9,\n"
-    "                        double f0, double f1, double f2, double f3, double f4,\n"
-    "                        double f5, double f6, double f7, float f8, double f9) {\n"
-    "  int64_t gs = g0+g1+g2+g3+g4+g5+g6+g7+g8+g9;\n"
-    "  double  fs = f0+f1+f2+f3+f4+f5+f6+f7+(double)f8+f9;\n"
-    "  return (double)gs + fs;\n"
-    "}\n"
-    "\n"
-    "__attribute__((noinline)) static int64_t call_at_residue(int pad_bytes, int64_t v) {\n"
-    "  volatile uint8_t *bump = (volatile uint8_t *)__builtin_alloca((size_t)pad_bytes + 1);\n"
-    "  bump[0] = (uint8_t)pad_bytes;\n"
-    "  return s3_overaligned(v) + (int64_t)(bump[0] & 0);\n"
-    "}\n"
-    "\n"
-    "__attribute__((noinline)) static int64_t call_clash_at_residue(int pad_bytes, int64_t v) {\n"
-    "  volatile uint8_t *bump = (volatile uint8_t *)__builtin_alloca((size_t)pad_bytes + 1);\n"
-    "  bump[0] = (uint8_t)pad_bytes;\n"
-    "  return s3_clash_4080(v) + (int64_t)(bump[0] & 0);\n"
-    "}\n"
-    "\n"
-    (if is-a64 "static int run_tests(void) {\n" "int main(void) {\n")
-    "  for (int r = 0; r < 4; r++) {\n"
-    "    if (call_at_residue(r * 16, 10) != 355) return 10 + r;\n"
-    "    if (call_clash_at_residue(r * 16, 42) != 142) return 20 + r;\n"
-    "  }\n"
-    "  if (s3_ptr_table(10, 20.0, 30.0f, 3) != 537) return 30;\n"
-    "  double fr = s3_leaf_fp_call(4, 2.0, 1.5f, 3);\n"
-    "  if (fr < 26.249 || fr > 26.251) return 31;\n"
-    "  Node nd = {0, NULL, NULL};\n"
-    "  if (s3_node_cb(&nd, 11) != 40) return 32;\n"
-    "  int64_t arr[8] = {0,0,0,0,0,0,0,0};\n"
-    "  if (s3_param_diff(arr, 2, 7) != 5 || s3_param_diff(arr, 7, 2) != -5 || s3_param_diff(arr, 3, 3) != 0) return 33;\n"
-    "  double wr = s3_call_wide20(wide20_cb, 1, 2.0);\n"
-    "  if (wr < 222.499 || wr > 222.501) return 34;\n"
-    "  if (s3_let_star_order(10) != 21782) return 35;\n"
-    "  if (s3_let_par_swap(10, 20) != 2011) return 36;\n"
-    "  if (s3_nested_let_slots() != 12) return 37;\n"
-    "  if (s3_cptr_slot_out(&nd) != 42) return 38;\n"
-    "  if (s3_spill_i32_chk(-123) != -123) return 39;\n"
-    "  if (s3_af_dyn_put(0, 77) != 77 || s3_af_dyn_put(1, 88) != 88) return 40;\n"
-    "  if (s3_cb_to_c_multi(2, 5) != (13 + 22 + 28)) return 41;\n"
-    "  if (s3_call_bor_fn_ptr(20) != 58) return 42;\n"
-    (if is-a64
-      (cat
-        "  return 0;\n}\n"
-        "void _start(void) {\n"
-        "  int rc = run_tests();\n"
-        "  register long x0 __asm__(\"x0\") = rc;\n"
-        "  register long x8 __asm__(\"x8\") = 93;\n"
-        "  __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n"
-        "  for (;;) {}\n}\n")
-      (cat
-        "  for (int t = 0; t < 6; t++) {\n"
-        "    pid_t pid = fork();\n"
-        "    if (pid < 0) return 60 + t;\n"
-        "    if (pid == 0) {\n"
-        "#ifdef __linux__\n"
-        "      /* The expected trap must not invoke the host core dump service. */\n"
-        "      if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) _exit(2);\n"
-        "#endif\n"
-        "      if (t == 0) (void)s3_ptr_table(1, 2.0, 3.0f, 8);\n"
-        "      else if (t == 1) (void)s3_ptr_table(1, 2.0, 3.0f, -1);\n"
-        "      else if (t == 2) (void)s3_spill_i32_chk(4294967301LL);\n"
-        "      else if (t == 3) (void)s3_af_dyn_put(2, 99);\n"
-        "      else if (t == 4) (void)s3_af_dyn_put(-1, 99);\n"
-        "      else (void)s3_af_dyn_put(15, 99);\n"
-        "      _exit(0);\n"
-        "    }\n"
-        "    int st = 0; if (waitpid(pid, &st, 0) != pid) return 70 + t;\n"
-        "    if (!WIFSIGNALED(st)) { fprintf(stderr, \"expected trap for test %d\\n\", t); return 50 + t; }\n"
-        "  }\n"
-        "  return 0;\n}\n"))))
+    "const checkWasmTypes = (b, wantImp, wantExp) => {\n"
+    "  if (b.length < 8 || b[0] || b[1] !== 97 || b[2] !== 115 || b[3] !== 109) throw new Error('not a wasm module');\n"
+    "  let i = 8;\n"
+    "  const u = () => { let r = 0, s = 0; for (;;) { const x = b[i++]; r |= (x & 127) << s; if (!(x & 128)) return r >>> 0; s += 7; } };\n"
+    "  const nm = () => { const n = u(), v = new TextDecoder().decode(b.subarray(i, i + n)); i += n; return v; };\n"
+    "  const tn = { 127: 'i32', 126: 'i64', 125: 'f32', 124: 'f64', 123: 'v128' };\n"
+    "  const lim = () => { const f = b[i++]; u(); if (f & 1) u(); };\n"
+    "  const tys = [], fns = [], imp = {}, exp = {};\n"
+    "  while (i < b.length) {\n"
+    "    const sec = b[i++], n = u(), end = i + n;\n"
+    "    if (sec === 1) for (let k = u(); k--; ) {\n"
+    "      if (b[i++] !== 96) throw new Error('wasm type section holds a form this check cannot read');\n"
+    "      const rd = () => Array.from({ length: u() }, () => tn[b[i++]] || ('t' + b[i - 1]));\n"
+    "      const p = rd(), r = rd(); tys.push('(' + p.join(',') + ')->' + r.join(',')); }\n"
+    "    else if (sec === 2) for (let k = u(); k--; ) {\n"
+    "      const m = nm(), name = nm(), kind = b[i++];\n"
+    "      if (kind === 0) { const t = u(); fns.push(t); imp[m + '.' + name] = tys[t]; }\n"
+    "      else if (kind === 1) { i++; lim(); } else if (kind === 2) lim();\n"
+    "      else if (kind === 3) i += 2; else if (kind === 4) { i++; u(); }\n"
+    "      else throw new Error('wasm import kind ' + kind); }\n"
+    "    else if (sec === 3) for (let k = u(); k--; ) fns.push(u());\n"
+    "    else if (sec === 7) for (let k = u(); k--; ) { const name = nm(), kind = b[i++], x = u(); if (!kind) exp[name] = tys[fns[x]]; }\n"
+    "    i = end; }\n"
+    "  const eq = (what, got, want, exact) => {\n"
+    "    for (const k in want) if (got[k] !== want[k]) throw new Error(what + ' ' + k + ' is ' + got[k] + ', want ' + want[k]);\n"
+    "    if (exact) for (const k in got) if (!(k in want)) throw new Error('unexpected ' + what + ' ' + k + ' ' + got[k]); };\n"
+    "  eq('import', imp, wantImp, true); eq('export', exp, wantExp, false); };\n"))
 
-;;; ============================================================================
-;;; Wasm32 C Harness + Node Runner (Tests All 4 16B Shadow-Stack Residues + call_indirect)
-;;; ============================================================================
-
-(def s3-wasm-c-src ()
+;; Node is the independent peer: the module imports its hosts from env, the callback goes
+;; through the exported indirect table, and the residues are four stack-pointer depths whose
+;; balance the script also checks. A canary past the node and the callback word at 12 pin the
+;; 16-byte Wasm32 struct, which a C sizeof used to state.
+(def s3-wasm-js (wl)
   (cat
-    "#include <stdint.h>\n"
-    "#include <stddef.h>\n"
-    "\n"
-    "typedef struct { int64_t a; int64_t b; } Pair;\n"
-    "typedef struct Node { int64_t val; struct Node *next; int64_t (*cb)(int64_t); } Node;\n"
-    "\n"
-    "extern int64_t s3_overaligned(int64_t v);\n"
-    "extern int64_t s3_ptr_table(int64_t x, double y, float z, int64_t dyn_i);\n"
-    "extern double  s3_leaf_fp_call(int64_t a, double x, float y, int64_t b);\n"
-    "extern int64_t s3_node_cb(Node *nd, int64_t v);\n"
-    "extern int64_t s3_param_diff(const int64_t *base, int64_t i, int64_t j);\n"
-    "extern int64_t s3_let_star_order(int64_t v);\n"
-    "extern int64_t s3_let_par_swap(int64_t a0, int64_t b0);\n"
-    "extern int64_t s3_nested_let_slots(void);\n"
-    "extern int64_t s3_cptr_slot_out(void *src);\n"
-    "extern int64_t s3_spill_i32_chk(int64_t v);\n"
-    "extern int64_t s3_af_dyn_put(int64_t i, int64_t v);\n"
-    "extern int64_t s3_cb_to_c_multi(int64_t a, int64_t b);\n"
-    "extern int64_t s3_call_bor_fn_ptr(int64_t v);\n"
-    "\n"
-    "int64_t host_fill_out(void **out, void *v) { *out = v; return 41; }\n"
-    "int64_t host_invoke_cb(int64_t (*cb)(int64_t), int64_t v) { return cb(v); }\n"
-    "\n"
-    "int64_t host_check_align(uint8_t *p, int64_t n, int64_t al) {\n"
-    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -1000;\n"
-    "  for (int64_t i = 0; i < n; i++) { if (p[i] != 0) return -2000; p[i] = (uint8_t)(i & 255); }\n"
-    "  return 100;\n"
-    "}\n"
-    "\n"
-    "int64_t host_check_pair(Pair *p, int64_t al) {\n"
-    "  if (((uintptr_t)p & (uintptr_t)(al - 1)) != 0) return -3000;\n"
-    "  if (p->a != 0 || p->b != 0) return -4000;\n"
-    "  return 200;\n"
-    "}\n"
-    "\n"
-    "int64_t host_launch_params(void **tbl, int64_t n, int64_t cap) {\n"
-    "  if (n != 4 || cap != 8) return -1;\n"
-    "  for (int64_t i = n; i < cap; i++) { if (tbl[i] != NULL) return -10 - i; }\n"
-    "  int64_t *p0 = (int64_t *)tbl[0];\n"
-    "  double  *p1 = (double  *)tbl[1];\n"
-    "  float   *p2 = (float   *)tbl[2];\n"
-    "  Pair    *p3 = (Pair    *)tbl[3];\n"
-    "  int64_t before = *p0 + (int64_t)(*p1) + (int64_t)(*p2) + p3->a + p3->b;\n"
-    "  *p0 += 5; *p1 += 2.0; *p2 += 3.0f; p3->a += 7;\n"
-    "  return before;\n"
-    "}\n"
-    "\n"
-    "double host_clobber_fp(int64_t a, double x, float y) { return (double)a + x + (double)y; }\n"
-    "\n"
-    "__attribute__((noinline)) static int64_t wasm_res(int pad, int64_t v) {\n"
-    "  volatile uint8_t *b = (volatile uint8_t *)__builtin_alloca((size_t)pad + 1);\n"
-    "  b[0] = (uint8_t)pad;\n"
-    "  return s3_overaligned(v) + (int64_t)(b[0] & 0);\n"
-    "}\n"
-    "\n"
-    "__attribute__((export_name(\"run_all\"))) int64_t run_all(void) {\n"
-    "  for (int r = 0; r < 4; r++) { if (wasm_res(r * 16, 10) != 355) return 10 + r; }\n"
-    "  if (s3_ptr_table(10, 20.0, 30.0f, 3) != 537) return 30;\n"
-    "  double fr = s3_leaf_fp_call(4, 2.0, 1.5f, 3);\n"
-    "  if (fr < 26.249 || fr > 26.251) return 31;\n"
-    "  Node nd = {0, NULL, NULL};\n"
-    "  if (sizeof(Node) != 16) return 32;\n"
-    "  if (s3_node_cb(&nd, 11) != 40) return 33;\n"
-    "  int64_t arr[8] = {0};\n"
-    "  if (s3_param_diff(arr, 2, 7) != 5 || s3_param_diff(arr, 7, 2) != -5) return 34;\n"
-    "  if (s3_let_star_order(10) != 21782) return 35;\n"
-    "  if (s3_let_par_swap(10, 20) != 2011) return 36;\n"
-    "  if (s3_nested_let_slots() != 12) return 37;\n"
-    "  if (s3_cptr_slot_out(&nd) != 42) return 38;\n"
-    "  if (s3_spill_i32_chk(-123) != -123) return 39;\n"
-    "  if (s3_af_dyn_put(0, 77) != 77 || s3_af_dyn_put(1, 88) != 88) return 40;\n"
-    "  if (s3_cb_to_c_multi(2, 5) != (13 + 22 + 28)) return 41;\n"
-    "  if (s3_call_bor_fn_ptr(20) != 58) return 42;\n"
+    "import fs from 'fs';\n"
+    "let mem, tbl;\n"
+    "const dv = () => new DataView(mem.buffer);\n"
+    "const u8 = () => new Uint8Array(mem.buffer);\n"
+    "const env = {\n"
+    "  host_fill_out(out, v) { dv().setUint32(out, v, true); return 41n; },\n"
+    "  host_invoke_cb(cb, v) { return tbl.get(cb)(v); },\n"
+    "  host_check_align(p, n, al) {\n"
+    "    if (BigInt(p) & (al - 1n)) return -1000n;\n"
+    "    for (let i = 0; i < Number(n); i++) { if (u8()[p+i]) return -2000n; u8()[p+i] = i & 255; }\n"
+    "    return 100n; },\n"
+    "  host_check_pair(p, al) {\n"
+    "    if (BigInt(p) & (al - 1n)) return -3000n;\n"
+    "    if (dv().getBigInt64(p,true) || dv().getBigInt64(p+8,true)) return -4000n;\n"
+    "    return 200n; },\n"
+    "  host_launch_params(t, n, cap) {\n"
+    "    if (n !== 4n || cap !== 8n) return -1n;\n"
+    "    for (let i = 4; i < 8; i++) if (dv().getUint32(t+4*i,true)) return BigInt(-10-i);\n"
+    "    const [p0,p1,p2,p3] = [0,1,2,3].map(i => dv().getUint32(t+4*i,true));\n"
+    "    const before = dv().getBigInt64(p0,true) + BigInt(Math.trunc(dv().getFloat64(p1,true)))\n"
+    "      + BigInt(Math.trunc(dv().getFloat32(p2,true))) + dv().getBigInt64(p3,true) + dv().getBigInt64(p3+8,true);\n"
+    "    dv().setBigInt64(p0, dv().getBigInt64(p0,true)+5n, true);\n"
+    "    dv().setFloat64(p1, dv().getFloat64(p1,true)+2.0, true);\n"
+    "    dv().setFloat32(p2, dv().getFloat32(p2,true)+3.0, true);\n"
+    "    dv().setBigInt64(p3, dv().getBigInt64(p3,true)+7n, true);\n"
+    "    return before; },\n"
+    "  host_clobber_fp(a, x, y) { return Number(a) + x + y; },\n"
+    "};\n"
+    (s3-wasm-types-js)
+    "const bytes = fs.readFileSync('" wl "');\n"
+    "checkWasmTypes(bytes,\n"
+    "  { 'env.host_check_align': '(i32,i64,i64)->i64', 'env.host_check_pair': '(i32,i64)->i64',\n"
+    "    'env.host_launch_params': '(i32,i64,i64)->i64', 'env.host_clobber_fp': '(i64,f64,f32)->f64',\n"
+    "    'env.host_fill_out': '(i32,i32)->i64', 'env.host_invoke_cb': '(i32,i64)->i64' },\n"
+    "  { s3_overaligned: '(i64)->i64', s3_ptr_table: '(i64,f64,f32,i64)->i64',\n"
+    "    s3_leaf_fp_call: '(i64,f64,f32,i64)->f64', s3_node_cb: '(i32,i64)->i64',\n"
+    "    s3_param_diff: '(i32,i64,i64)->i64', s3_let_star_order: '(i64)->i64',\n"
+    "    s3_let_par_swap: '(i64,i64)->i64', s3_nested_let_slots: '()->i64', s3_cptr_slot_out: '(i32)->i64',\n"
+    "    s3_spill_i32_chk: '(i64)->i64', s3_af_dyn_put: '(i64,i64)->i64',\n"
+    "    s3_cb_to_c_multi: '(i64,i64)->i64', s3_call_bor_fn_ptr: '(i64)->i64' });\n"
+    "const { instance } = await WebAssembly.instantiate(bytes, { env });\n"
+    "const e = instance.exports; mem = e.memory; tbl = e.__indirect_function_table;\n"
+    "const base = mem.buffer.byteLength; mem.grow(1);\n"
+    "const node = base, arr = base + 64;\n"
+    "function run_all() {\n"
+    "  const sp = e.__stack_pointer.value;\n"
+    "  for (let r = 0; r < 4; r++) { e.__stack_pointer.value = sp - 16*r;\n"
+    "    if (e.s3_overaligned(10n) !== 355n) return 10+r;\n"
+    "    if (e.__stack_pointer.value !== sp - 16*r) return 60+r; }\n"
+    "  e.__stack_pointer.value = sp;\n"
+    "  if (e.s3_ptr_table(10n, 20.0, 30.0, 3n) !== 537n) return 30;\n"
+    "  const fr = e.s3_leaf_fp_call(4n, 2.0, 1.5, 3n);\n"
+    "  if (!(fr >= 26.249 && fr <= 26.251)) return 31; // positive form: NaN fails it\n"
+    "  u8().fill(0, node, node+32); u8()[node+16] = 0x5a;\n"
+    "  if (e.s3_node_cb(node, 11n) !== 40n) return 33;\n"
+    "  if (dv().getBigInt64(node,true) !== 11n || !dv().getUint32(node+12,true) || u8()[node+16] !== 0x5a) return 32;\n"
+    "  if (e.s3_param_diff(arr,2n,7n) !== 5n || e.s3_param_diff(arr,7n,2n) !== -5n) return 34;\n"
+    "  if (e.s3_let_star_order(10n) !== 21782n) return 35;\n"
+    "  if (e.s3_let_par_swap(10n,20n) !== 2011n) return 36;\n"
+    "  if (e.s3_nested_let_slots() !== 12n) return 37;\n"
+    "  if (e.s3_cptr_slot_out(node) !== 42n) return 38;\n"
+    "  if (e.s3_spill_i32_chk(-123n) !== -123n) return 39;\n"
+    "  if (e.s3_af_dyn_put(0n,77n) !== 77n || e.s3_af_dyn_put(1n,88n) !== 88n) return 40;\n"
+    "  if (e.s3_cb_to_c_multi(2n,5n) !== 63n) return 41;\n"
+    "  if (e.s3_call_bor_fn_ptr(20n) !== 58n) return 42;\n"
     "  return 0;\n"
     "}\n"
-    "__attribute__((export_name(\"trap_i32\"))) int64_t trap_i32(void) { return s3_spill_i32_chk(4294967301LL); }\n"
-    "__attribute__((export_name(\"trap_af_hi\"))) int64_t trap_af_hi(void) { return s3_af_dyn_put(2, 99); }\n"
-    "__attribute__((export_name(\"trap_af_lo\"))) int64_t trap_af_lo(void) { return s3_af_dyn_put(-1, 99); }\n"))
+    "const rc = run_all();\n"
+    "if (rc) { console.error('wasm run_all rc=' + rc); process.exit(1); }\n"
+    "for (const [name, fn] of [['trap_i32', () => e.s3_spill_i32_chk(4294967301n)],\n"
+    "    ['trap_af_hi', () => e.s3_af_dyn_put(2n,99n)], ['trap_af_lo', () => e.s3_af_dyn_put(-1n,99n)]]) {\n"
+    "  let trapped = false; try { fn(); } catch (x) { trapped = true; }\n"
+    "  if (!trapped) { console.error('expected wasm trap for ' + name); process.exit(2); } }\n"
+    "console.log('WASM32_S3_1_OK');\n"))
 
 ;;; ============================================================================
 ;;; Suite 1..4 Runners
 ;;; ============================================================================
 
-(def s3-run-x64-suite (d alien clang objdump) (!io !fs-rw !exec)
+(def s3-run-x64-suite (d alien cc objdump) (!io !fs-rw !exec)
   (let ((m1 (cat d "/s3_mod.aln"))
         (m2 (cat d "/s3_wide.aln"))
-        (hc (cat d "/s3_host_x64.c")))
+        )
     (write-file m1 (s3-mod-src))
     (write-file m2 (s3-wide-fp-src))
-    (write-file hc (s3-c-host-src nil))
     (let ((opts '("-O1" "-O2" "-Os")))
-      (s3-run-x64-opt-loop opts d alien clang objdump m1 m2 hc))))
+      (s3-run-x64-opt-loop opts d alien cc objdump m1 m2))))
 
-(def s3-run-x64-opt-loop (opts d alien clang objdump m1 m2 hc) (!io !exec)
+(def s3-run-x64-opt-loop (opts d alien cc objdump m1 m2) (!io !fs-rw !exec !try)
   (if (null opts)
     t
     (let* ((opt (car opts))
@@ -508,45 +812,50 @@
             (s3-pass "x86-64 -O2 emits and rsp, -64 + clash probe leaf")
             (s3-fail-err "x86-64 -O2 missing expected $-0x40 realignment in objdump")))
         t)
-      (if (not (null clang))
-        (progn
-          (s3-run-ok (cat "Suite 1 x86-64 " opt " C11 link (-Wall -Wextra -Werror)")
-            (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" hc o1 o2 "-o" bin))
+      (if (not (null cc))
+        (let ((h (s3-host d alien nil cc "ffi_main_driver.als" (s3-main-guards) (cat (callers/ffi-x64-main-callers) (host/ffi-x64-traps)) tag)))
+          (s3-run-ok (cat "Suite 1 x86-64 " opt " host link")
+            (append cc (append (car h) (list (cdr h) o1 o2 "-o" bin))))
           (s3-run-ok (cat "Suite 1 x86-64 " opt " live native exec (4 stack residues, clash-4080, ptr-table, leaf-addr, wide20 FP, OOB traps)")
-            (list bin)))
-        (print (cat "[SKIP] Suite 1 x86-64 " opt " C11 link+exec: cc/clang not found")))
-      (s3-run-x64-opt-loop (cdr opts) d alien clang objdump m1 m2 hc))))
+            (list bin))
+          (if (equal opt "-O2")
+            (s3-check-faults "x86-64 -O2 main" cc "x86-64-linux" (s3-main-guards)
+              (append (car h) (list o1 o2)) nil d)
+            t))
+        (s3-skip (cat "Suite 1 x86-64 " opt " host link+exec: no host assembler and linker (CC, else cc, gcc or clang) found")))
+      (s3-run-x64-opt-loop (cdr opts) d alien cc objdump m1 m2))))
 
 (def s3-run-a64-suite (d alien clang lld qemu) (!io !fs-rw !exec)
   (let ((m1 (cat d "/s3_mod.aln"))
         (m2 (cat d "/s3_wide.aln"))
-        (hc (cat d "/s3_host_a64.c")))
-    (write-file hc (s3-c-host-src t))
-    (s3-run-a64-opt-loop '("-O2" "-Os") d alien clang lld qemu m1 m2 hc)))
+        )
+    (s3-run-a64-opt-loop '("-O2" "-Os") d alien clang lld qemu m1 m2)))
 
-(def s3-run-a64-opt-loop (opts d alien clang lld qemu m1 m2 hc) (!io !exec)
+(def s3-run-a64-opt-loop (opts d alien clang lld qemu m1 m2) (!io !fs-rw !exec !try)
   (if (null opts)
     t
     (let* ((opt (car opts))
            (tag (cat "a64_" (sub opt 1 (len opt))))
            (o1 (cat d "/" tag "_m1.o"))
            (o2 (cat d "/" tag "_m2.o"))
-           (ho (cat d "/" tag "_host.o"))
            (bin (cat d "/" tag "_bin")))
       (s3-run-ok (cat "aarch64-none " opt " main module + --verify-ir")
         (list alien "--file" m1 "--target" "aarch64-none" opt "--out-obj" o1 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
       (s3-run-ok (cat "aarch64-none " opt " wide20 FP call-fn-ptr + --verify-ir")
         (list alien "--file" m2 "--target" "aarch64-none" opt "--out-obj" o2 "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
       (if (and (not (null clang)) (not (null lld)) (not (null qemu)))
-        (progn
-          (s3-run-ok (cat "aarch64 " opt " freestanding clang host compile")
-            (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-std=c11" "-O2" "-c" hc "-o" ho))
+        (let ((h (s3-host d alien t (s3-a64-cc clang lld)
+                    "ffi_main_driver.als" (s3-main-guards) (cat (callers/ffi-a64-main-callers) (host/ffi-a64-traps)) tag)))
           (s3-run-ok (cat "aarch64 " opt " ld.lld static link (zero libc, zero Alien runtime)")
-            (list lld "-static" "-e" "_start" "-o" bin ho o1 o2))
+            (append (list lld "-static" "-e" "_start" "-o" bin) (append (car h) (list (cdr h) o1 o2))))
           (s3-run-ok (cat "aarch64 " opt " live qemu-aarch64 exec (4 stack residues, clash-4080, ptr-table, leaf-addr, wide20 FP)")
-            (list qemu bin)))
+            (list qemu bin))
+          (if (equal opt "-O2")
+            (s3-check-faults "aarch64 -O2 main" (s3-a64-cc clang lld)
+              "aarch64-linux" (s3-main-guards) (append (car h) (list o1 o2)) (list qemu) d)
+            t))
         (s3-skip (cat "AArch64 " opt " live link and execution: clang, ld.lld or qemu-aarch64 not found")))
-      (s3-run-a64-opt-loop (cdr opts) d alien clang lld qemu m1 m2 hc))))
+      (s3-run-a64-opt-loop (cdr opts) d alien clang lld qemu m1 m2))))
 
 (def s3-run-apple-suite (d alien objdump readobj) (!io !exec)
   (let ((m1 (cat d "/s3_mod.aln"))
@@ -573,8 +882,6 @@
 (def s3-run-wasm-suite (d alien clang wasm-ld node readobj) (!io !fs-rw !exec)
   (let ((m1 (cat d "/s3_mod.aln"))
         (wo (cat d "/s3_w32.o"))
-        (hc (cat d "/s3_wasm_host.c"))
-        (ho (cat d "/s3_wasm_host.o"))
         (wl (cat d "/s3_linked.wasm"))
         (js (cat d "/s3_run.mjs")))
     (s3-run-ok "wasm32-none -O2 stack and FFI module (.o)"
@@ -588,31 +895,21 @@
           (s3-pass "wasm32-none emits __indirect_function_table + TABLE_INDEX/TYPE_INDEX/TABLE_NUMBER relocs")
           (s3-fail-err (cat "wasm32-none missing expected Wasm32 call_indirect relocs: " ro))))
       (s3-skip "Wasm32 relocation audit: llvm-readobj not found"))
-    (if (and (not (null clang)) (not (null wasm-ld)) (not (null node)))
+    (if (and (not (null wasm-ld)) (not (null node)))
       (progn
-        (write-file hc (s3-wasm-c-src))
-        (s3-run-ok "wasm32 clang C helper .o"
-          (list clang "--target=wasm32" "-O2" "-c" hc "-o" ho))
-        (s3-run-ok "wasm-ld link Alien-S .o + Clang C .o"
-          (list wasm-ld "--no-entry" "--export=run_all" "--export=trap_i32" "--export=trap_af_hi" "--export=trap_af_lo" "-o" wl ho wo))
-        (write-file js
-          (cat "import fs from 'fs';\n"
-               "const bytes = fs.readFileSync('" wl "');\n"
-               "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
-               "const rc = instance.exports.run_all();\n"
-               "if (rc !== 0n) { console.error('wasm run_all rc=' + rc); process.exit(1); }\n"
-               "for (const fn of ['trap_i32', 'trap_af_hi', 'trap_af_lo']) {\n"
-               "  let trapped = false;\n"
-               "  try { instance.exports[fn](); } catch (e) { trapped = true; }\n"
-               "  if (!trapped) { console.error('expected wasm trap for ' + fn); process.exit(2); }\n"
-               "}\n"
-               "console.log('WASM32_S3_1_OK');\n"))
+        (s3-run-ok "wasm-ld link Alien-S .o with Node hosts imported from env"
+          (list wasm-ld "--no-entry" "--allow-undefined" "--export-memory" "--export-table" "--export=__stack_pointer"
+                "--export=s3_overaligned" "--export=s3_ptr_table" "--export=s3_leaf_fp_call" "--export=s3_node_cb"
+                "--export=s3_param_diff" "--export=s3_let_star_order" "--export=s3_let_par_swap"
+                "--export=s3_nested_let_slots" "--export=s3_cptr_slot_out" "--export=s3_spill_i32_chk"
+                "--export=s3_af_dyn_put" "--export=s3_cb_to_c_multi" "--export=s3_call_bor_fn_ptr" "-o" wl wo))
+        (write-file js (s3-wasm-js wl))
         (let ((out (s3-run-ok "live Node/V8 Wasm32 exec (4 stack residues, 4B Node, ptr-table, leaf-addr + FP call_indirect)"
                      (list node js))))
           (if (s3-has-sub-p out "WASM32_S3_1_OK")
             (s3-pass "Node/V8 Wasm32 stack and FFI verified")
             (s3-fail-err (cat "Node/V8 missing marker: " out)))))
-      (s3-skip "Wasm32 live link and execution: clang, wasm-ld or node not found"))))
+      (s3-skip "Wasm32 live link and execution: wasm-ld or node not found"))))
 
 ;;; ============================================================================
 ;;; Suite 5: Compile-Time & Forged MIR Verifier Negative Matrix
@@ -908,7 +1205,7 @@
     "         (f1 (c-fn ((x i64)) -> i64) (leaf-addr pub_cb)))\n"
     "    (return (+ (call-fn-ptr f0 v) (call-fn-ptr f1 v)))))\n"))
 
-(def s3-run-over-aligned-suite (d alien) (!io !fs-rw !exec)
+(def s3-run-over-aligned-suite (d alien clang cc) (!io !fs-rw !exec)
   (let ((m3 (cat d "/s3_over_aligned.aln"))
         (me (cat d "/s3_nested_callback.aln"))
         (m5 (cat d "/s3_leaf_addr.aln"))
@@ -928,9 +1225,10 @@
       (list alien "--file" me "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/ext_x64.o") "--emit-header" hdr "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
     (s3-run-ok "nested callbacks and borrowed tables aarch64 -O2 --verify-ir"
       (list alien "--file" me "--target" "aarch64-none" "-O2" "--out-obj" (cat d "/ext_a64.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
-    (if (s3-has-sub-p (read-file hdr) "void **tbl")
-      (s3-pass "borrow-table --emit-header emitted void ** for (ptr c-ptr mut) :borrowed")
-      (s3-fail-err (cat "borrow-table --emit-header missing void **: " (read-file hdr))))
+    ;; The emitted header itself must survive the host C compiler strictly, gcc or clang, and the
+    ;; whole normalized header must match the expected text exactly, borrow-table void ** and
+    ;; all; a broken header fails loudly here instead of passing silently on a gcc-only host.
+    (s3-check-header (if (not (null clang)) (list clang) cc) hdr "s3_nested_callback.h" (s3-nested-header-want) (s3-nested-header-pp))
     ;; Leaf addresses with --sym-prefix zz_ + def- leaf-addr on aarch64-none & aarch64-apple-none
     (s3-run-ok "leaf address aarch64-none --sym-prefix zz_ leaf-addr --verify-ir"
       (list alien "--file" m5 "--target" "aarch64-none" "-O2" "--sym-prefix" "zz_" "--out-obj" (cat d "/m5_a64_zz.o") "--allow-extern-c" "--verify-ir"))
@@ -1015,7 +1313,7 @@
       (s3-run-tgt-loop tgts (car opts) src extra d alien tag)
       (s3-run-matrix-loop (cdr opts) tgts src extra d alien tag))))
 
-(def s3-run-callback-borrow-suite (d alien clang) (!io !fs-rw !exec)
+(def s3-run-callback-borrow-suite (d alien clang cc) (!io !fs-rw !exec)
   (let ((mp (cat d "/s3_callback_plain.aln"))
         (me (cat d "/s3_callback_ext.aln"))
         (mw (cat d "/s3_callback_wasm.aln"))
@@ -1031,16 +1329,11 @@
     (s3-run-matrix-loop '("-O1" "-O2" "-Os") '("x86-64-none" "aarch64-none" "aarch64-apple-none") mp '("--allow-fp-simd") d alien "plain")
     ;; Extern-C and callback checks across x86-64, aarch64, aarch64-apple at -O1/-O2/-Os
     (s3-run-matrix-loop '("-O1" "-O2" "-Os") '("x86-64-none" "aarch64-none" "aarch64-apple-none") me '("--allow-extern-c" "--allow-fp-simd") d alien "ext")
-    ;; Narrow integer callbacks: --emit-header i8/u8/i16/u16 c-fn syntax check via clang
+    ;; Narrow integer callbacks: --emit-header i8/u8/i16/u16 c-fn syntax check with clang-or-cc, so a
+    ;; gcc-only host still compiles the header strictly instead of passing silently.
     (s3-run-ok "narrow integer callback --emit-header i8/u8/i16/u16 c-fn"
       (list alien "--file" me "--target" "x86-64-none" "-O2" "--out-obj" (cat d "/cbk_hdr.o") "--emit-header" hdr "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
-    (let ((ht (read-file hdr)))
-      (if (s3-has-sub-p ht "int16_t (*cb)(int8_t, uint8_t, int16_t, uint16_t)")
-        (s3-pass "narrow integer callback header contains exact int16_t (*cb)(int8_t, uint8_t, int16_t, uint16_t)")
-        (s3-fail-err (cat "narrow integer callback header mismatch: " ht))))
-    (if (not (null clang))
-      (s3-run-ok "narrow integer callback clang -fsyntax-only header" (list clang "-x" "c" "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" hdr))
-      t)
+    (s3-check-header (if (not (null clang)) (list clang) cc) hdr "s3_callback_ext.h" (s3-callback-header-want) (s3-callback-header-pp))
     ;; Wasm extern allowlist: wasm32-none --allow-extern-c --verify-ir (with extern-c AND with none allowlist)
     (s3-run-ok "Wasm extern allowlist wasm32-none --allow-extern-c --verify-ir (with extern-c)"
       (list alien "--file" mw "--target" "wasm32-none" "-O2" "--out-obj" (cat d "/cbk_w32_ec.o") "--allow-extern-c" "--allow-fp-simd" "--verify-ir"))
@@ -1528,12 +1821,10 @@
 
 ;;; Wasm32 Node live test for parallel `let` with spilled sibling (`usize` narrows + `i64` shadowing `usize` preserves 64b).
 (def s3-run-wasm-parallel-let-suite (d alien clang wasm-ld node) (!io !fs-rw !exec)
-  (if (or (null clang) (null wasm-ld) (null node))
-    t
+  (if (or (null wasm-ld) (null node))
+    (s3-skip "Wasm32 parallel let live link and execution: wasm-ld or node not found")
     (let ((ms (cat d "/s3_w32_par.aln"))
           (wo (cat d "/s3_w32_par.o"))
-          (hc (cat d "/s3_w32_host.c"))
-          (ho (cat d "/s3_w32_host.o"))
           (wl (cat d "/s3_w32_par.wasm"))
           (js (cat d "/s3_w32_par.mjs")))
       (write-file ms
@@ -1547,18 +1838,18 @@
              "    (let ((k i64 20) (u i64 0))\n"
              "      (set! u v)\n"
              "      (return (+ (c_bump (slot-addr k)) u)))))\n"))
-      (write-file hc
-        (cat "#include <stdint.h>\n"
-             "int64_t c_bump(int64_t *p) { *p += 1; return *p; }\n"))
       (s3-run-ok "wasm32 parallel let with spilled sibling compile (.o)"
         (list alien "--file" ms "--target" "wasm32-none" "-O2" "--allow-extern-c" "--out-obj" wo))
-      (s3-run-ok "wasm32 clang host .o (parallel let)"
-        (list clang "--target=wasm32" "-O2" "-c" hc "-o" ho))
-      (s3-run-ok "wasm-ld link (parallel let)"
-        (list wasm-ld "--no-entry" "--export=w32_par_usize" "--export=w32_par_shadow_i64" "-o" wl ho wo))
+      (s3-run-ok "wasm-ld link (parallel let, Node host imported from env)"
+        (list wasm-ld "--no-entry" "--allow-undefined" "--export-memory" "--export=w32_par_usize" "--export=w32_par_shadow_i64" "-o" wl wo))
       (write-file js
         (cat "import fs from 'fs';\n"
-             "const { instance } = await WebAssembly.instantiate(fs.readFileSync('" wl "'), {});\n"
+             "let mem; const c_bump = p => { const dv = new DataView(mem.buffer); dv.setBigInt64(p, dv.getBigInt64(p, true) + 1n, true); return dv.getBigInt64(p, true); };\n"
+             (s3-wasm-types-js)
+             "const bytes = fs.readFileSync('" wl "');\n"
+             "checkWasmTypes(bytes, { 'env.c_bump': '(i32)->i64' },\n"
+             "  { w32_par_usize: '(i64)->i64', w32_par_shadow_i64: '(i64)->i64' });\n"
+             "const { instance } = await WebAssembly.instantiate(bytes, { env: { c_bump } }); mem = instance.exports.memory;\n"
              "const v = 3n * (1n << 32n) + 7n;\n"
              "const r1 = instance.exports.w32_par_usize(v);\n"
              "const r2 = instance.exports.w32_par_shadow_i64(v);\n"
@@ -1889,6 +2180,7 @@
 
 ;; Two over-aligned buffers passed to calls in a loop that also carries `nk` sums, so with `nk = 12` the allocator spills both addresses.
 ;; `realigned_byte` reads a buffer right after its zeroing loop, and `host-realigned` takes them in registers beside stack arguments.
+;; Register-guard fault proofs run once for the first case (`first`), as driver and guards are identical across cases.
 (def- s3-realigned-src ((al-a i64) (al-b i64) (nk i64)) -> str
   (let ((k (lambda ((i i64)) -> str (cat "k" (str i)))))
     (cat "(extern-c host-realigned ((x i64) (p (ptr u8 mut)) (al-p i64) (q (ptr u8 mut)) (al-q i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 \"host_realigned\")\n"
@@ -1903,46 +2195,44 @@
          "          (set! i (+ i 1)))\n"
          "        (return " (s3-each (lambda ((j i64)) -> str (cat "(+ " (k j) " ")) 0 nk) "0" (s3-each (lambda (_j) -> str ")") 0 nk) ")))))\n")))
 
-;; Host for `s3-realigned-src`: the same arithmetic over plain arrays gives the expected result at four stack positions.
-(def- s3-realigned-host-src ((nk i64) is-a64) -> str
-  (cat "#include <stdint.h>\n#define NK " (str nk) "\ntypedef int64_t L;\nextern L s3_realigned_loop(L);\n"
-       "static L mix(L x, uint8_t *p, uint8_t *q, L a, L b, L c, L d, L e) { p[159]++; q[95] += 2; p[0] ^= 3; return x + p[159] * 3 + q[95] * 5 + a - b + (c ^ d) + e; }\n"
-       "L host_realigned(L x, uint8_t *p, L al_p, uint8_t *q, L al_q, L a, L b, L c, L d, L e) {\n"
-       "  return ((uintptr_t)p & (al_p - 1)) || ((uintptr_t)q & (al_q - 1)) ? -1000000 : mix(x, p, q, a, b, c, d, e);\n}\n"
-       "static L byte(uint8_t *p, L i) { L v = p[0]; p[0] = (uint8_t)(v + i + 1); return v; }\n"
-       "static L want(L n) {\n  static uint8_t a[160], b[96]; L k[NK], s = 0;\n  for (int j = 0; j < 160; j++) { a[j] = 0; if (j < 96) b[j] = 0; }\n"
-       "  for (int j = 0; j < NK; j++) k[j] = j + 1;\n  for (L i = 0; i < n; i++) {\n"
-       "    k[0] += byte(b, i); k[1] += byte(a, k[0]); k[0] += mix(k[1], a, b, k[0], k[1], k[2], k[3], i);\n"
-       "    for (int j = 0; j + 1 < NK; j++) k[j + 1] += 3 * k[j];\n  }\n  for (int j = 0; j < NK; j++) s += k[j];\n  return s;\n}\n"
-       "__attribute__((noinline)) static L at_residue(int pad, L n) { volatile uint8_t *v = __builtin_alloca(pad + 1); v[0] = 0; return s3_realigned_loop(n) + v[0]; }\n"
-       "static int run_tests(void) { for (int r = 0; r < 4; r++) for (L n = 0; n < 6; n++) if (at_residue(r * 16, n) != want(n)) return 1 + r; return 0; }\n"
-       (if is-a64 "void _start(void) { register long x0 __asm__(\"x0\") = run_tests(); register long x8 __asm__(\"x8\") = 93; __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"
-         "int main(void) { return run_tests(); }\n")))
+;; The one leaf that tells the realigned driver how many sums its case carries.
+(def- s3-nk-asm ((nk i64) a64) -> str
+  (if a64 (cat ".text\n.globl fwh_nk\nfwh_nk:\n  mov x0, #" (str nk) "\n  ret\n")
+    (cat ".intel_syntax noprefix\n.text\n.globl fwh_nk\nfwh_nk:\n  mov eax, " (str nk) "\n  ret\n")))
 
-(def- s3-realigned-opts (d alien cc clang lld qemu src nk lbl opts) (!io !fs-rw !exec)
+(def- s3-realigned-opts (d alien cc clang lld qemu src nk lbl opts first) (!io !fs-rw !exec)
   (if (null opts) t
-    (let* ((opt (car opts)) (o (lambda (tgt) (cat d "/realigned_" tgt ".o"))) (hc (cat d "/realigned_host.c")) (ho (cat d "/realigned_host.o")) (bin (cat d "/realigned_bin"))
+    (let* ((opt (car opts)) (o (lambda (tgt) (cat d "/realigned_" tgt ".o"))) (bin (cat d "/realigned_bin"))
            (build (lambda (tgt) (s3-run-ok (cat "realigned buffers in a loop, " lbl " " tgt " " opt " --verify-ir")
                                               (list alien "--file" src "--target" tgt opt "--out-obj" (o tgt) "--allow-extern-c" "--verify-ir")))))
       (build "aarch64-none") (build "aarch64-apple-none") (build "x86-64-none")
-      (if (null cc) (s3-skip (cat "realigned buffers in a loop, " lbl " x86-64 " opt " execution: no C compiler found"))
-        (progn (write-file hc (s3-realigned-host-src nk nil))
-          (s3-run-ok (cat "realigned loop host links x86-64 " lbl " " opt) (list cc "-O1" "-o" bin hc (o "x86-64-none")))
-          (s3-run-ok (cat "realigned loop runs x86-64 " lbl " " opt) (list bin))))
+      (if (null cc) (s3-skip (cat "realigned buffers in a loop, " lbl " x86-64 " opt " execution: no assembler found"))
+        (let ((h (s3-host d alien nil cc "ffi_realigned_driver.als" (list "s3_realigned_loop") (s3-nk-asm nk nil) "realigned_x64")))
+          (s3-run-ok (cat "realigned loop host links x86-64 " lbl " " opt) (append cc (append (list "-o" bin) (append (car h) (list (cdr h) (o "x86-64-none"))))))
+          (s3-run-ok (cat "realigned loop runs x86-64 " lbl " " opt) (list bin))
+          (if (and first (equal opt "-O2"))
+            (s3-check-faults (cat "x86-64 realigned " lbl) cc "x86-64-linux" (list "s3_realigned_loop")
+              (append (car h) (list (o "x86-64-none"))) nil d)
+            t)))
       (if (or (null clang) (null lld) (null qemu)) (s3-skip (cat "realigned buffers in a loop, " lbl " AArch64 " opt " execution: clang, ld.lld or qemu-aarch64 not found"))
-        (progn (write-file hc (s3-realigned-host-src nk t))
-          (s3-run-ok (cat "realigned loop host compiles AArch64 " lbl " " opt) (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-O1" "-c" hc "-o" ho))
-          (s3-run-ok (cat "realigned loop links AArch64 " lbl " " opt) (list lld "-static" "-e" "_start" "-o" bin ho (o "aarch64-none")))
-          (s3-run-ok (cat "realigned loop runs AArch64 " lbl " " opt) (list qemu bin))))
-      (s3-realigned-opts d alien cc clang lld qemu src nk lbl (cdr opts)))))
+        (let ((h (s3-host d alien t (s3-a64-cc clang lld)
+                    "ffi_realigned_driver.als" (list "s3_realigned_loop") (s3-nk-asm nk t) "realigned_a64")))
+          (s3-run-ok (cat "realigned loop links AArch64 " lbl " " opt)
+            (append (list lld "-static" "-e" "_start" "-o" bin) (append (car h) (list (cdr h) (o "aarch64-none")))))
+          (s3-run-ok (cat "realigned loop runs AArch64 " lbl " " opt) (list qemu bin))
+          (if (and first (equal opt "-O2"))
+            (s3-check-faults (cat "aarch64 realigned " lbl) (s3-a64-cc clang lld)
+              "aarch64-linux" (list "s3_realigned_loop") (append (car h) (list (o "aarch64-none"))) (list qemu) d)
+            t)))
+      (s3-realigned-opts d alien cc clang lld qemu src nk lbl (cdr opts) first))))
 
 ;; Cases `(align-a align-b sums)`.
-(def- s3-run-realigned-loops (d alien cc clang lld qemu cs) (!io !fs-rw !exec)
+(def- s3-run-realigned-loops (d alien cc clang lld qemu cs first) (!io !fs-rw !exec)
   (if (null cs) t
     (let* ((c (car cs)) (nk (nth 2 c)) (src (cat d "/realigned.aln")))
       (write-file src (s3-realigned-src (nth 0 c) (nth 1 c) nk))
-      (s3-realigned-opts d alien cc clang lld qemu src nk (cat "align " (str (nth 0 c)) "/" (str (nth 1 c)) ", " (str nk) " sums,") '("-O1" "-O2" "-Os"))
-      (s3-run-realigned-loops d alien cc clang lld qemu (cdr cs)))))
+      (s3-realigned-opts d alien cc clang lld qemu src nk (cat "align " (str (nth 0 c)) "/" (str (nth 1 c)) ", " (str nk) " sums,") '("-O1" "-O2" "-Os") first)
+      (s3-run-realigned-loops d alien cc clang lld qemu (cdr cs) nil))))
 
 ;; Usability regressions: callback wrappers with local-buf / ptr-table / loop on x86-64 & AArch64,
 ;; and integer-only extern-c wrappers (`c_open` -> `shut`, twice, loop) on x86-64 with and without `--allow-fp-simd`, all at -O1/-O2/-Os.
@@ -2249,15 +2539,20 @@
 (def- s3-wasm-sp-js () -> str
   (cat "import fs from 'fs';\n"
        "const dir = process.argv[2], bad = [];\n"
-       "const load = async (f, env) => (await WebAssembly.instantiate(fs.readFileSync(dir + '/' + f), { env })).instance.exports;\n"
-       "const e = await load('s3_w32_sp_mv.wasm', {}), sp0 = e.__stack_pointer.value;\n"
+       (s3-wasm-types-js)
+       "const load = async (f, env, imp, exp) => { const b = fs.readFileSync(dir + '/' + f); checkWasmTypes(b, imp, exp);\n"
+       "  return (await WebAssembly.instantiate(b, { env })).instance.exports; };\n"
+       "let mem; const c_touch = p => { if (p & 63) return -1n; const dv = new DataView(mem.buffer); dv.setBigUint64(p, dv.getBigUint64(p, true) + 5n, true); dv.setBigUint64(p + 56, 9n, true); return dv.getBigInt64(p, true) * 2n; };\n"
+       "const e = await load('s3_w32_sp_mv.wasm', { c_touch }, { 'env.c_touch': '(i32)->i64' }, { mv_sum: '(i64)->i64' });\n"
+       "const sp0 = e.__stack_pointer.value; mem = e.memory;\n"
        "for (let i = 0; i < 6; i++) {\n"
        "  if (e.mv_sum(BigInt(i)) !== BigInt(1002 * (i + 5))) bad.push('mv_sum(' + i + ')');\n"
        "  if (e.__stack_pointer.value !== sp0) bad.push('return moved SP by ' + (e.__stack_pointer.value - sp0));\n"
        "}\n"
        "let depth = 0, u;\n"
        "const js_call = () => { if (depth++ === 0) { try { u.trap_inner(0, 0n, 1n); bad.push('no inner trap'); } catch (x) {} } return 0n; };\n"
-       "u = await load('s3_w32_sp_trap.wasm', { js_call });\n"
+       "u = await load('s3_w32_sp_trap.wasm', { js_call }, { 'env.js_call': '(i32)->i64' },\n"
+       "  { trap_al: '(i32,i64,i64)->i64', trap_inner: '(i32,i64,i64)->i64' });\n"
        "for (let k = 0; k < 4; k++) {\n"
        "  const sp = 60000 - 16 * k; u.__stack_pointer.value = sp; depth = 0;\n"
        "  try { u.trap_al(0, 0n, 1n); bad.push('no trap'); } catch (x) {}\n"
@@ -2273,11 +2568,10 @@
            (ext (lambda (nm) (list alien "--alien-s" "--file" (f (cat nm ".aln")) "--target" "wasm32-none" o "--allow-extern-c" "--out-obj" (f (cat nm ".o"))))))
       (s3-run-ok (cat "wasm32 two-value return, :align 64 frame " o " --verify-ir") (append (ext "mv") '("--verify-ir")))
       (s3-run-ok (cat "wasm32 trap in :align 64 frame " o) (append (ext "trap") '("--allow-bounded-recursion")))
-      (if (or (null clang) (null wasm-ld) (null node)) (s3-skip (cat "Wasm32 stack pointer balance " o ": clang, wasm-ld or node not found"))
+      (if (or (null wasm-ld) (null node)) (s3-skip (cat "Wasm32 stack pointer balance " o ": wasm-ld or node not found"))
         (progn
-          (s3-run-ok "wasm32 clang host .o (stack pointer)" (list clang "--target=wasm32" "-O2" "-c" (f "host.c") "-o" (f "host.o")))
-          (s3-run-ok "wasm-ld link (two-value return)"
-            (list wasm-ld "--no-entry" "--export=mv_sum" "--export=__stack_pointer" "-o" (f "mv.wasm") (f "mv.o") (f "host.o")))
+          (s3-run-ok "wasm-ld link (two-value return, Node host imported from env)"
+            (list wasm-ld "--no-entry" "--allow-undefined" "--export-memory" "--export=mv_sum" "--export=__stack_pointer" "-o" (f "mv.wasm") (f "mv.o")))
           (s3-run-ok "wasm-ld link (trap)"
             (list wasm-ld "--no-entry" "--allow-undefined" "--export=trap_al" "--export=trap_inner" "--export=__stack_pointer" "-o" (f "trap.wasm") (f "trap.o")))
           (if (s3-has-sub-p (s3-run-ok (cat "live Node/V8 Wasm32 stack pointer is constant " o) (list node (f "run.mjs") d)) "WASM32_SP_OK") t
@@ -2288,9 +2582,6 @@
   (write-file (cat d "/s3_w32_sp_mv.aln") (s3-wasm-sp-ret-src))
   (write-file (cat d "/s3_w32_sp_trap.aln") (s3-wasm-sp-trap-src))
   (write-file (cat d "/s3_w32_sp_run.mjs") (s3-wasm-sp-js))
-  (write-file (cat d "/s3_w32_sp_host.c")
-    (cat "#include <stdint.h>\n"
-         "int64_t c_touch(uint64_t *p) { if ((uintptr_t)p & 63) return -1; p[0] += 5; p[7] = 9; return (int64_t)p[0] * 2; }\n"))
   (s3-run-wasm-sp-loop '("-O1" "-O2" "-Os") d alien clang wasm-ld node))
 
 ;; Buffer addresses at a constant offset stay available across C calls in a loop, with and without over-alignment and stack arguments.
@@ -2452,66 +2743,12 @@
        "  (let* ((r1 i64 (st_nine 1 2 3 4 5 6 7 8 sb_a)) (r2 i64 (call-fn-ptr f 3))) (return (+ (* r1 2) r2))))\n"
        "(def static_dropped () -> i64 (st_id sb_a) (return (call-leaf st_wrap)))\n"))
 
-;; Host for the ten modules above: the same arithmetic in C gives the expected results at four stack positions.
-(def- s3-mixed-host-src () -> str
-  (cat "#include <stdint.h>\n#include <stdarg.h>\n"
-       "typedef int64_t L; typedef uint8_t B;\n"
-       "extern L leaf_or_callback(L, L, double (*)(double), double), variadic_and_leaf(L, L), dead_signature(L (*)(B *, double, double), L (*)(B *, double), double, double);\n"
-       "extern L loop_offset(L, L, L), loop_offset_al(L, L, L), loop_many(L, L, L, L, L, L), loop_many_al(L, L, L, L, L, L), nine_nine(L, L), six_buffers(L);\n"
-       "extern L two_callbacks(L (*)(B *, double, double), L (*)(B *, double), double, double);\n"
-       "extern L padded_callbacks(L (*)(L **, L, L, L, L, L, L, L, L, L, L), L (*)(L **, double, double), L (*)(L **), L *, double);\n"
-       "static L pad1(L **t, L a, L b, L c, L d, L e, L f, L g, L h, L i, L j) { return *t[1] + a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j; }\n"
-       "static L pad2(L **t, double x, double y) { return *t[1] + (L)(x * 8 + y * 2); }\n"
-       "static L pad3(L **t) { return ++*t[1]; }\n"
-       "L use(B *p, L v) { p[0] = (B)(p[0] + v); p[7] ^= 5; return p[0] * 3 + p[7] + v; }\n"
-       "L use9(L a, B *p, L b, B *q, L c, L d, L e, L f, L g) { p[31]++; q[1] += 2; return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + (g & 1023) + p[31] * 7 + q[1] * 11; }\n"
-       "L ce(L a, L b, L c, L d, L e, L f, L g, L h, L i) { return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i; }\n"
-       "L c_clobber(L x) { return x * 3; }\n"
-       "L c_check8(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d, uint64_t *e, uint64_t *f, L g, L h) {\n"
-       "  uint64_t *v[6] = {a, b, c, d, e, f}; for (int i = 0; i < 6; i++) if (((uintptr_t)v[i] & 63) || v[i][0] != 100u + i || v[i][7]) return -100000; return g * 5 + h; }\n"
-       "static L cb2(B *p, double x, double y) { p[0] = 9; return (L)(x * 10 + y); }\n"
-       "static L cb1(B *p, double x) { return (L)(x * 100) + p[0]; }\n"
-       "static L cb0(B *p, double x) { p[0] = 1; return (L)(x * 100); }\n"
-       "static double half(double x) { return x * 0.5; }\n"
-       "static L noted; void c_note(L n) { noted += n; }\n"
-       "L vsum(L n, ...) { va_list ap; L s = 0; va_start(ap, n); for (L i = 1; i <= n; i++) s += i * va_arg(ap, L); va_end(ap); return s; }\n"
-       "static L pick(L n, L v) { L acc = 0; for (L i = 0; i < n; i++) { acc += i > v ? 21 : 3 * i + v; if (acc < 0) acc += 3 * i + v; } return acc; }\n"
-       "static L vari(L x, L y) { return x + (x + 2 * y + 3 + 8 + 15 + 24 + 35 + 48) + y + 3 * x + 45 + 56 + 77 + 78 + 85 + 76 + 23 * x; }\n"
-       "static L one(L n, L v0, L v1) { B b[64] = {0}; L acc = v1; for (L i = 0; i < n; i++) acc += use(b + 8, v0); return acc + v1; }\n"
-       "static L many(L n, L v0, L v1, L v2, L v3, L v4) {\n"
-       "  B b[64] = {0}, z[16] = {0}; L a[6], acc = v1; for (int i = 0; i < 6; i++) a[i] = use(b, i);\n"
-       "  for (L i = 0; i < n; i++) { acc += use(b + 8, v0); acc += use(b + 16, a[0] + a[1]); acc += use(b + 24, a[2] + a[3]); acc += use9(v2, b + 32, v3, z, v4, a[4], a[5], i, acc); }\n"
-       "  return acc + v1 + v2 + v3 + v4 + a[4] + a[5]; }\n"
-       "__attribute__((noinline)) static L nine(L x, L y) { L r = ce(x, y, 1, 2, 3, 4, 5, 6, 7); return r + y + 3 * x + 45 + 56 + 77 + 78 + 85 + 76 + 23 * r; }\n"
-       "static L six(L x) { return (3 * (x + 6)) * 5 + 3 * (x + 7) + 3 * (5 * x + 15); }\n"
-       "__attribute__((noinline)) static int at_residue(int pad) {\n"
-       "  volatile B *v = __builtin_alloca(pad + 1); v[0] = 0;\n"
-       "  for (L n = 0; n < 5; n++) {\n"
-       "    if (loop_offset(n, 3, 4) != one(n, 3, 4)) return 1; if (loop_offset_al(n, 5, 6) != one(n, 5, 6)) return 2;\n"
-       "    if (loop_many(n, 1, 2, 3, 4, 5) != many(n, 1, 2, 3, 4, 5)) return 3; if (loop_many_al(n, 6, 7, 8, 9, 10) != many(n, 6, 7, 8, 9, 10)) return 4;\n"
-       "    if (nine_nine(n, 9) != nine(n, 9)) return 5; if (six_buffers(n) != six(n)) return 6;\n"
-       "    if (leaf_or_callback(n, 2, half, 42.0) != pick(n, 2) || leaf_or_callback(n, -9, half, 42.0) != pick(n, -9) || leaf_or_callback(n, 9, half, 42.0) != pick(n, 9)) return 8;\n"
-       "    L w = n; if (padded_callbacks(pad1, pad2, pad3, &w, 1.25) != n + 1 + 3 * (n + 1 + 385) + 5 * (n + 1 + 11) + 7 * (n + 2)) return 11;\n"
-       "    if (variadic_and_leaf(n, 7) != vari(n, 7)) return 9; noted = 0; if (dead_signature(cb2, cb0, 2.5, 3.0) != 300 || noted != 1) return 10; }\n"
-       "  return two_callbacks(cb2, cb1, 2.5, 3.0) != 28 + 7 * 309 ? 7 : v[0]; }\n"
-       "extern L void_then_int(void (*)(B *), L (*)(B *, L), double (*)(double, double), L (*)(L, L, L, L, L, L, L, L, L)), void_int_loop(void (*)(B *), L (*)(B *, L), L, L);\n"
-       "extern L static_then_leaf(void), static_in_loop(L, L), static_over_aligned(void), static_then_callback(L (*)(L)), static_dropped(void);\n"
-       "static void bump(B *p) { p[0] += 3; }\nstatic L take(B *p, L x) { p[1]++; return p[0] * 10 + p[1] + x; }\n"
-       "static double plus(double a, double b) { return a + b; }\nstatic L triple(L x) { return 3 * x; }\n"
-       "static L sum9(L a, L b, L c, L d, L e, L f, L g, L h, L k) { return a + b + c + d + e + f + g + h + 2 * k; }\n"
-       "static B *seen;\nL st_zero(void) { return 7; }\nvoid st_void(B *p) { p[0] = 40; }\nB *st_id(B *p) { return p; }\n"
-       "L st_nine(L a, L b, L c, L d, L e, L f, L g, L h, B *p) { if (seen && seen != p) return -1000000; seen = p; return a + b + c + d + e + f + g + h; }\n"
-       "static L vi_loop(L n, L k) {\n"
-       "  B b[48] = {0}, d[16] = {0}; L acc = 0;\n"
-       "  for (L i = 0; i < n; i++) { b[i & 31] = (B)i; d[i & 7] = (B)k; bump(b); bump(d); acc += take(b, i); acc = acc * 3 + take(d, i + k); }\n"
-       "  return acc; }\n"
-       "static int address_tests(void) {\n"
-       "  if (void_then_int(bump, take, plus, sum9) != 80 + 1 + 10 + 54 + 4) return 20;\n"
-       "  for (L n = 0; n < 12; n++) if (void_int_loop(bump, take, n, 9) != vi_loop(n, 9)) return 21;\n"
-       "  if (static_then_leaf() != 36 + 7 + 40 || static_over_aligned() != 36 + 7 + 40) return 22;\n"
-       "  if (static_in_loop(5, 3) != 3 * 28 + 3 + 5 * 7) return 23;\n"
-       "  return static_then_callback(triple) != 72 + 9 || static_dropped() != 7 ? 24 : 0; }\n"
-       "static int run_tests(void) { for (int r = 0; r < 4; r++) { int e = at_residue(r * 16); if (e) return e; } return address_tests(); }\n"))
+;; Module functions the mixed driver reaches through a guard.
+(def- s3-mixed-guards ()
+  (list "loop_offset" "loop_offset_al" "loop_many" "loop_many_al" "nine_nine" "six_buffers" "two_callbacks"
+        "leaf_or_callback" "padded_callbacks" "variadic_and_leaf" "dead_signature" "void_then_int"
+        "void_int_loop" "static_then_leaf" "static_in_loop" "static_over_aligned" "static_then_callback"
+        "static_dropped"))
 
 ;; Compile each mixed-call module in `ns` for `tgt` under `--verify-ir`.
 (def- s3-build-mixed (ns tgt o d alien) (!io !exec)
@@ -2522,23 +2759,32 @@
           "--out-obj" (cat d "/mixed_" (car ns) "_" tgt ".o")))
       (s3-build-mixed (cdr ns) tgt o d alien))))
 
-;; Every module above compiles under `--verify-ir` and computes the C results.
+;; Every module above compiles under `--verify-ir` and computes the expected results.
 (def- s3-run-mixed-call-loop (opts d alien cc clang lld qemu) (!io !fs-rw !exec)
   (if (null opts) t
-    (let* ((o (car opts)) (ns '("loop" "nine" "callbacks" "six" "leafaddr" "variadic" "deadsig" "padded" "voidint" "static")) (hc (cat d "/mixed_host.c")) (ho (cat d "/mixed_host.o")) (bin (cat d "/mixed_bin"))
+    (let* ((o (car opts)) (ns '("loop" "nine" "callbacks" "six" "leafaddr" "variadic" "deadsig" "padded" "voidint" "static")) (bin (cat d "/mixed_bin"))
            (obj (lambda (n tgt) (cat d "/mixed_" n "_" tgt ".o")))
            (objs (lambda (tgt) (list (obj "loop" tgt) (obj "nine" tgt) (obj "callbacks" tgt) (obj "six" tgt)
                                  (obj "leafaddr" tgt) (obj "variadic" tgt) (obj "deadsig" tgt) (obj "padded" tgt) (obj "voidint" tgt) (obj "static" tgt)))))
       (s3-build-mixed ns "x86-64-none" o d alien) (s3-build-mixed ns "aarch64-none" o d alien) (s3-build-mixed ns "aarch64-apple-none" o d alien)
-      (if (null cc) (s3-skip (cat "mixed C and leaf calls x86-64 " o " execution: no C compiler found"))
-        (progn (write-file hc (cat (s3-mixed-host-src) "int main(void) { return run_tests(); }\n"))
-          (s3-run-ok (cat "mixed calls host links x86-64 " o) (append (list cc "-O1" "-o" bin hc) (objs "x86-64-none")))
-          (s3-run-ok (cat "mixed calls run x86-64 " o) (list bin))))
+      (if (null cc) (s3-skip (cat "mixed C and leaf calls x86-64 " o " execution: no assembler found"))
+        (let ((h (s3-host d alien nil cc "ffi_mixed_driver.als" (s3-mixed-guards) (cat (callers/ffi-x64-mixed-callers) (host/ffi-x64-mixed)) "mixed_x64")))
+          (s3-run-ok (cat "mixed calls host links x86-64 " o) (append cc (append (list "-o" bin) (append (car h) (cons (cdr h) (objs "x86-64-none"))))))
+          (s3-run-ok (cat "mixed calls run x86-64 " o) (list bin))
+          (if (equal o "-O2")
+            (s3-check-faults "x86-64 mixed" cc "x86-64-linux" (s3-mixed-guards)
+              (append (car h) (objs "x86-64-none")) nil d)
+            t)))
       (if (or (null clang) (null lld) (null qemu)) (s3-skip (cat "mixed C and leaf calls AArch64 " o " execution: clang, ld.lld or qemu-aarch64 not found"))
-        (progn (write-file hc (cat (s3-mixed-host-src) "void _start(void) { register long x0 __asm__(\"x0\") = run_tests(); register long x8 __asm__(\"x8\") = 93; __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"))
-          (s3-run-ok (cat "mixed calls host compiles AArch64 " o) (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-O1" "-fno-builtin" "-c" hc "-o" ho))
-          (s3-run-ok (cat "mixed calls link AArch64 " o) (append (list lld "-static" "-e" "_start" "-o" bin ho) (objs "aarch64-none")))
-          (s3-run-ok (cat "mixed calls run AArch64 " o) (list qemu bin))))
+        (let ((h (s3-host d alien t (s3-a64-cc clang lld)
+                    "ffi_mixed_driver.als" (s3-mixed-guards) (cat (callers/ffi-a64-mixed-callers) (host/ffi-a64-mixed)) "mixed_a64")))
+          (s3-run-ok (cat "mixed calls link AArch64 " o)
+            (append (list lld "-static" "-e" "_start" "-o" bin) (append (car h) (cons (cdr h) (objs "aarch64-none")))))
+          (s3-run-ok (cat "mixed calls run AArch64 " o) (list qemu bin))
+          (if (equal o "-O2")
+            (s3-check-faults "aarch64 mixed" (s3-a64-cc clang lld)
+              "aarch64-linux" (s3-mixed-guards) (append (car h) (objs "aarch64-none")) (list qemu) d)
+            t)))
       (s3-run-mixed-call-loop (cdr opts) d alien cc clang lld qemu))))
 
 (def- s3-run-mixed-call-suite (d alien cc clang lld qemu) (!io !fs-rw !exec)
@@ -2578,20 +2824,11 @@
        "    (let* ((x i64 (c_use b 64)) (y i64 (c_fill9 1 2 3 4 5 6 7 8 page))) (return (+ x (+ y (c_use b 64)))))))\n"
        "(def m3_no_argument_call () -> i64 (local-buf b 16) (let ((_q c-ptr (c_id b))) (return (c_zero))))\n"))
 
-;; C side: each callee checks the order of its arguments, and the values follow from the bytes it wrote.
-(def- s3-sw-host-src () -> str
-  (cat "#include <stdint.h>\ntypedef int64_t L; typedef uint8_t B;\n"
-       "static L ok8(L a, L b, L c, L d, L e, L f, L g, L h) { return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 && g == 7 && h == 8; }\n"
-       "const B *c_pick7(L a, L b, L c, L d, L e, L f, const B *p) { return p + !ok8(a, b, c, d, e, f, 7, 8); }\n"
-       "const B *c_pick9(L a, L b, L c, L d, L e, L f, L g, L h, const B *p) { return p + !ok8(a, b, c, d, e, f, g, h); }\n"
-       "L c_fill9(L a, L b, L c, L d, L e, L f, L g, L h, B *p) { for (int i = 0; i < 64; i++) p[i] = (B)i; return ok8(a, b, c, d, e, f, g, h) ? p[63] : -1000; }\n"
-       "L c_two(B *q, L b, L c, L d, L e, L f, L g, L h, B *p, L i, B *r) { q[0] = 5; p[0] = 6; r[31] = 7; return ok8(1, b, c, d, e, f, g, h) && i == 10 ? 100 : -1000; }\n"
-       "void *c_id(B *p) { return p; }\nL c_zero(void) { return 41; }\nL c_use(B *p, L n) { if (n == 64 && ((uintptr_t)p & 63)) return -1000; return ++p[0] > 5 ? p[0] : (p[0] = 1); }\n"
-       "extern L m1_rodata_7th(void), m1_rodata_9th(void), m1_rodata_9th_over_aligned(void), m2_static_9th(void), m2_static_after_local(void), m2_static_beside_local(void), m2_static_over_aligned(void), m3_no_argument_call(void);\n"
-       "static int run_tests(void) {\n"
-       "  if (m1_rodata_7th() != 'e') return 1; if (m1_rodata_9th() != 'e') return 2; if (m1_rodata_9th_over_aligned() != 1 + 'e') return 3;\n"
-       "  if (m2_static_9th() != 63) return 4; if (m2_static_after_local() != 64) return 5; if (m2_static_beside_local() != 106) return 6;\n"
-       "  if (m2_static_over_aligned() != 65) return 7; if (m3_no_argument_call() != 41) return 8; return 0; }\n"))
+;; Module functions the stack-word driver reaches through a guard. Each assembly callee
+;; behind them checks the order of its arguments, and the values follow from the bytes it wrote.
+(def- s3-sw-guards ()
+  (list "m1_rodata_7th" "m1_rodata_9th" "m1_rodata_9th_over_aligned" "m2_static_9th"
+        "m2_static_after_local" "m2_static_beside_local" "m2_static_over_aligned" "m3_no_argument_call"))
 
 ;; Programs that must be refused: `(name source message)`, where the message has one form per ISA.
 (def- s3-sw-neg-cases () -> list
@@ -2661,20 +2898,31 @@
 ;; Compile, link and run the valid programs, on AArch64 under qemu.
 (def- s3-sw-pos-loop (opts d alien cc clang lld qemu) (!io !fs-rw !exec)
   (if (null opts) t
-    (let* ((o (car opts)) (hc (cat d "/sw_host.c")) (ho (cat d "/sw_host.o")) (bin (cat d "/sw_bin")) (obj (lambda (tgt) (cat d "/sw_" tgt ".o")))
+    (let* ((o (car opts)) (bin (cat d "/sw_bin")) (obj (lambda (tgt) (cat d "/sw_" tgt ".o")))
            (build (lambda (tgt)
                     (s3-run-ok (cat "stack words: valid programs " tgt " " o " --verify-ir")
                       (list alien "--alien-s" "--file" (cat d "/sw_pos.aln") "--target" tgt o "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--out-obj" (obj tgt))))))
       (build "x86-64-none") (build "aarch64-none") (build "aarch64-apple-none")
-      (if (null cc) (s3-skip (cat "stack words x86-64 " o " execution: no C compiler found"))
-        (progn (write-file hc (cat (s3-sw-host-src) "int main(void) { return run_tests(); }\n"))
-          (s3-run-ok (cat "stack words: host links x86-64 " o) (list cc "-O1" "-o" bin hc (obj "x86-64-none")))
-          (s3-run-ok (cat "stack words: run x86-64 " o) (list bin))))
+      (if (null cc) (s3-skip (cat "stack words x86-64 " o " execution: no assembler found"))
+        (let ((h (s3-host d alien nil cc "ffi_stack_word_driver.als" (s3-sw-guards) ".text
+" "sw_x64")))
+          (s3-run-ok (cat "stack words: host links x86-64 " o) (append cc (append (list "-o" bin) (append (car h) (list (cdr h) (obj "x86-64-none"))))))
+          (s3-run-ok (cat "stack words: run x86-64 " o) (list bin))
+          (if (equal o "-O2")
+            (s3-check-faults "x86-64 stack words" cc "x86-64-linux" (s3-sw-guards)
+              (append (car h) (list (obj "x86-64-none"))) nil d)
+            t)))
       (if (or (null clang) (null lld) (null qemu)) (s3-skip (cat "stack words AArch64 " o " execution: clang, ld.lld or qemu-aarch64 not found"))
-        (progn (write-file hc (cat (s3-sw-host-src) "void _start(void) { register long x0 __asm__(\"x0\") = run_tests(); register long x8 __asm__(\"x8\") = 93; __asm__ volatile (\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"))
-          (s3-run-ok (cat "stack words: host compiles AArch64 " o) (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-nostdlib" "-O1" "-fno-builtin" "-c" hc "-o" ho))
-          (s3-run-ok (cat "stack words: link AArch64 " o) (list lld "-static" "-e" "_start" "-o" bin ho (obj "aarch64-none")))
-          (s3-run-ok (cat "stack words: run AArch64 " o) (list qemu bin))))
+        (let ((h (s3-host d alien t (s3-a64-cc clang lld)
+                    "ffi_stack_word_driver.als" (s3-sw-guards) ".text
+" "sw_a64")))
+          (s3-run-ok (cat "stack words: link AArch64 " o)
+            (append (list lld "-static" "-e" "_start" "-o" bin) (append (car h) (list (cdr h) (obj "aarch64-none")))))
+          (s3-run-ok (cat "stack words: run AArch64 " o) (list qemu bin))
+          (if (equal o "-O2")
+            (s3-check-faults "aarch64 stack words" (s3-a64-cc clang lld)
+              "aarch64-linux" (s3-sw-guards) (append (car h) (list (obj "aarch64-none"))) (list qemu) d)
+            t)))
       (s3-sw-pos-loop (cdr opts) d alien cc clang lld qemu))))
 
 ;; Valid programs, refused programs and refused dumps of this section.
@@ -2688,13 +2936,15 @@
   (let* ((alien "./build/alien")
          (irv "./build/alien-ir-verify")
          (clang (s3-find-tool "clang" '("/opt/llvm/bin/clang" "/usr/bin/clang")))
-         (cc (if (not (null clang)) clang (s3-find-tool "cc" '("/usr/bin/cc" "/usr/bin/gcc"))))
+         (cc (s3-with-unused-ok (ch/cc-command)))
          (lld (s3-find-tool "ld.lld" '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
          (wasm-ld (s3-find-tool "wasm-ld" '("/opt/llvm/bin/wasm-ld" "/usr/bin/wasm-ld")))
          (node (s3-find-tool "node" '("/usr/bin/node" "/usr/local/bin/node")))
          (qemu (s3-find-tool "qemu-aarch64" '("/usr/bin/qemu-aarch64")))
          (objdump (s3-find-tool "llvm-objdump" '("/opt/llvm/bin/llvm-objdump" "/usr/bin/objdump")))
          (readobj (s3-find-tool "llvm-readobj" '("/opt/llvm/bin/llvm-readobj"))))
+    (s3-check-header-normalizer)
+    (s3-check-header-markers)
     (sh/with-temp-dir "alien_s_s3_ffi_stack_"
       (lambda (d)
         (s3-run-x64-suite d alien cc objdump)
@@ -2702,9 +2952,9 @@
         (s3-run-apple-suite d alien objdump readobj)
         (s3-run-wasm-suite d alien clang wasm-ld node readobj)
         (s3-run-plain-strict-suite d alien)
-        (s3-run-over-aligned-suite d alien)
-        (s3-run-realigned-loops d alien cc clang lld qemu '((32 32 12) (64 64 12) (64 32 12) (32 64 4)))
-        (s3-run-callback-borrow-suite d alien cc)
+        (s3-run-over-aligned-suite d alien clang cc)
+        (s3-run-realigned-loops d alien cc clang lld qemu '((32 32 12) (64 64 12) (64 32 12) (32 64 4)) t)
+        (s3-run-callback-borrow-suite d alien clang cc)
         (s3-run-bounds-regression-suite d alien)
         (s3-run-rodata-alias-suite d alien)
         (s3-run-alias-loop-suite d alien)

@@ -2,14 +2,28 @@
 ;;; Build the stock Win64 actor fixture and run it three times per optimization level.
 ;;; WIN64_LINK may name a linker wrapper taking <obj> <exe>. Otherwise use LLD_LINK and MinGW import libraries.
 ;;; The DLL fixture always uses LLD_LINK and Win64 import libraries.
-;;; The callback stack cases also use ALIEN_WIN64_CC or a MinGW compiler on PATH.
-;;; Set WINE (and optionally WINESERVER) to select a Wine release. --no-skip requires all tools.
+;;; The callback stack cases also use ALIEN_WIN64_CC or a MinGW compiler on PATH, as an assembler
+;;; alone: their host is fixed assembly, in ffi_win64_hosts.pal_host. Linking runs even without Wine,
+;;; so a host nobody can run here still has to assemble and link.
+;;; Set WINE (and optionally WINESERVER) to select a Wine release. A runner without the
+;;; wineserver of its private prefix counts as missing before anything runs, since a
+;;; partial installation is a host that cannot run the programs rather than a failure of
+;;; them. Whether a skip fails is
+;;; win64_parity_harness's own strict?, called directly so this suite cannot drift from the
+;;; other Win64 parity suites: --no-skip, a truthy ALIEN_REQUIRE_WINE (anything but "", "0"
+;;; or "false", so "true" counts as much as "1") and CI=1 fail a skip, a truthy
+;;; ALIEN_NO_SKIP fails one unless CI is exactly "true", and plain CI=true (the hosted
+;;; Linux shard, which also sets ALIEN_NO_SKIP=1 and has no Wine) still skips with [SKIP].
 
 (import audio_rt.x64_obj_coff_dec :as cd)
 (import result :as res)
 (import sh)
 (import str :as s)
-(import mt_test_helpers :only (first-exe mingw-import-libs wine-run))
+(import ffi_win64_hosts.pal_host :as host)
+(import ffi_win64_hosts.win64_guard :as guard)
+(import ml.cabi_harness :as ch)
+(import mt_test_helpers :only (first-exe mingw-import-libs wine-run wine-server))
+(import win64_parity_harness :as h)
 
 ;; Resolve LLD and the import libraries for direct EXE and DLL linking.
 (def- link-tools () -> (pair str (list str)) (!fs-ro !exec)
@@ -200,134 +214,70 @@
                (append lld (append (list "/subsystem:console" "/entry:main" (cat "/out:" exe) obj) libs))
                (list wrapper obj exe)))))
 
-;; A native harness starts a foreign thread before Alien main and reserves room for a lower actor stack.
-(def- callback-host () -> str
-  (cat
-    "#include <windows.h>\n"
-    "\n"
-    "typedef long long (*callback_t)(long long);\n"
-    "extern long long foreign_probe_export(long long);\n"
-    "extern long long actor_probe_export(void);\n"
-    "extern int main(int, char **);\n"
-    "\n"
-    "static HANDLE foreign_thread, start, ready, stop;\n"
-    "static ULONG_PTR main_low;\n"
-    "static void *actor_stack;\n"
-    "static callback_t callback;\n"
-    "\n"
-    "static int below_main(void) {\n"
-    "    ULONG_PTR low, high;\n"
-    "    GetCurrentThreadStackLimits(&low, &high);\n"
-    "    return low != 0 && low < high && high <= main_low;\n"
-    "}\n"
-    "\n"
-    "long long call_actor_export(void) { return actor_probe_export(); }\n"
-    "int check_actor_stack(void) { return below_main(); }\n"
-    "int release_actor_stack(void) { return VirtualFree(actor_stack, 0, MEM_RELEASE); }\n"
-    "\n"
-    "static DWORD WINAPI foreign(void *unused) {\n"
-    "    if (WaitForSingleObject(start, 5000) != WAIT_OBJECT_0 || !below_main()) return 1;\n"
-    "    if (foreign_probe_export(7) != -77 || callback(7) != 0) return 2;\n"
-    "    if (!SetEvent(ready)) return 3;\n"
-    "    for (;;) {\n"
-    "        DWORD state = WaitForSingleObject(stop, 0);\n"
-    "        if (state == WAIT_OBJECT_0) return 0;\n"
-    "        if (state != WAIT_TIMEOUT || foreign_probe_export(7) != -77 || callback(7) != 0) return 4;\n"
-    "        SwitchToThread();\n"
-    "    }\n"
-    "}\n"
-    "\n"
-    "int start_foreign(callback_t fn) {\n"
-    "    ULONG_PTR high;\n"
-    "    GetCurrentThreadStackLimits(&main_low, &high);\n"
-    "    if (main_low == 0 || main_low >= high) return 0;\n"
-    "    callback = fn;\n"
-    "    if (!SetEvent(start)) return 0;\n"
-    "    HANDLE either[] = { ready, foreign_thread };\n"
-    "    return WaitForMultipleObjects(2, either, FALSE, 5000) == WAIT_OBJECT_0;\n"
-    "}\n"
-    "\n"
-    "int join_foreign(void) {\n"
-    "    DWORD rc;\n"
-    "    int ok = SetEvent(stop) && WaitForSingleObject(foreign_thread, 5000) == WAIT_OBJECT_0\n"
-    "        && GetExitCodeThread(foreign_thread, &rc) && rc == 0;\n"
-    "    CloseHandle(foreign_thread);\n"
-    "    CloseHandle(start);\n"
-    "    CloseHandle(ready);\n"
-    "    CloseHandle(stop);\n"
-    "    return ok;\n"
-    "}\n"
-    "\n"
-    "static DWORD WINAPI run_main(void *unused) {\n"
-    "    return (DWORD)main(0, NULL);\n"
-    "}\n"
-    "\n"
-    "void callback_probe_start(void) {\n"
-    "    start = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
-    "    ready = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
-    "    stop = CreateEventW(NULL, TRUE, FALSE, NULL);\n"
-    "    if (!start || !ready || !stop) ExitProcess(90);\n"
-    "    foreign_thread = CreateThread(NULL, 0, foreign, NULL, 0, NULL);\n"
-    "    if (!foreign_thread) ExitProcess(91);\n"
-    "    /* Keep room for a lower actor stack while Windows allocates the Alien main stack. */\n"
-    "    actor_stack = VirtualAlloc(NULL, 8 * 1024 * 1024, MEM_RESERVE, PAGE_NOACCESS);\n"
-    "    if (!actor_stack) ExitProcess(92);\n"
-    "    HANDLE runtime = CreateThread(NULL, 0, run_main, NULL, 0, NULL);\n"
-    "    if (!runtime || WaitForSingleObject(runtime, 30000) != WAIT_OBJECT_0) ExitProcess(93);\n"
-    "    DWORD rc = 94;\n"
-    "    GetExitCodeThread(runtime, &rc);\n"
-    "    CloseHandle(runtime);\n"
-    "    ExitProcess(rc);\n"
-    "}\n"))
+;; Assemble the fixed callback host and its register guard, then link the two stack-selection
+;; cases. The compiler named by ALIEN_WIN64_CC is an assembler here and compiles no C.
+(def- link-callback-bounds ((dir str) (lld (list str)) (libs (list str)) (cc (list str)) (opt str)) -> bool (!io !fs !exec)
+  (let ((src (cat dir "/callback-host.s")) (gsrc (cat dir "/win64-guard.s"))
+        (host (cat dir "/callback-host.obj")) (gobj (cat dir "/win64-guard.obj"))
+        (obj (cat dir "/callback-bounds.obj")) (exe (cat dir "/callback-bounds.exe")))
+    (write-file src (host/pal-host-source))
+    (write-file gsrc (guard/win64-guard-source))
+    (checked (append cc (list "-c" src "-o" host)))
+    (checked (append cc (list "-c" gsrc "-o" gobj)))
+    (checked (append lld (append (list "/subsystem:console" "/entry:callback_probe_start"
+                                    (cat "/out:" exe) obj host gobj) libs)))
+    (print (cat "[PASS] Win64 PAL " opt " callback host assembles and links"))
+    t))
 
 ;; Run the two stack-selection cases on real OS threads at this optimization level.
-(def- check-callback-bounds ((dir str) (wine str) (lld (list str)) (libs (list str))
-                            (cc str) (opt str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((src (cat dir "/callback-host.c")) (host (cat dir "/callback-host.obj"))
-        (obj (cat dir "/callback-bounds.obj")) (exe (cat dir "/callback-bounds.exe")))
-    (write-file src (callback-host))
-    (checked (list cc "-O2" "-c" src "-o" host))
-    (checked (append lld (append (list "/subsystem:console" "/entry:callback_probe_start"
-                                    (cat "/out:" exe) obj host) libs)))
-    (let ((r (wine-run wine dir exe)))
-      (require (and (fx= (at r 0) 0)
-                    (equal (at r 1) "main error and actor callback ok\nforeign thread below main refused\n"))
-               (cat "callback stack bounds, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
-      (print (cat "[PASS] Win64 PAL " opt " main error and actor callback"))
-      (print (cat "[PASS] Win64 PAL " opt " foreign thread below main refused"))
-      t)))
+(def- check-callback-bounds ((dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
+  (let ((r (wine-run wine dir (cat dir "/callback-bounds.exe"))))
+    (require (and (fx= (at r 0) 0)
+                  (equal (at r 1) "main error and actor callback ok\nforeign thread below main refused\n"))
+             (cat "callback stack bounds, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (print (cat "[PASS] Win64 PAL " opt " main error and actor callback"))
+    (print (cat "[PASS] Win64 PAL " opt " foreign thread below main refused"))
+    t))
 
-;; Link and run the native actor and returning-main checks at the requested optimization level.
-(def- check-live ((dir str) (wine str) (wrapper str) (link (pair str (list str))) (opt str)) -> bool (!io !fs-ro !exec)
+;; Link the DLL and the stock executables, whether or not this host can run them.
+(def- link-live ((dir str) (wrapper str) (link (pair str (list str))) (opt str)) -> bool (!io !exec)
   (let ((lld (list (car link) "-flavor" "link" "/nologo" "/nodefaultlib")))
     (checked (append lld (append (list "/dll" "/noentry" (cat "/out:" dir "/pal-init.dll")
                                         (cat dir "/pal-init.obj")) (cdr link))))
     (link-exe dir "pal" wrapper lld (cdr link))
     (link-exe dir "pal-return" wrapper lld (cdr link))
     (link-exe dir "pal-serial" wrapper lld (cdr link))
-    (repeat-run dir wine (cat dir "/pal.exe") opt 1)
-    (let ((r (wine-run wine dir (cat dir "/pal-serial.exe"))))
-      (require (and (fx= (at r 0) 38) (equal (at r 1) ""))
-               (cat "serial main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
-      (print (cat "[PASS] Win64 PAL " opt " pmap/future/node-listen main returns 38")))
-    (let ((r (wine-run wine dir (cat dir "/pal-return.exe"))))
-      (require (and (fx= (at r 0) 37) (equal (at r 1) ""))
-               (cat "non-actor main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
-      (print (cat "[PASS] Win64 PAL " opt " non-actor main returns 37"))
-      t)))
+    (print (cat "[PASS] Win64 PAL " opt " DLL and executables link"))
+    t))
 
-;; Compile both builds before reporting unavailable live tools.
+;; Run the linked native actor and returning-main checks at the requested optimization level.
+(def- run-live ((dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
+  (repeat-run dir wine (cat dir "/pal.exe") opt 1)
+  (let ((r (wine-run wine dir (cat dir "/pal-serial.exe"))))
+    (require (and (fx= (at r 0) 38) (equal (at r 1) ""))
+             (cat "serial main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (print (cat "[PASS] Win64 PAL " opt " pmap/future/node-listen main returns 38")))
+  (let ((r (wine-run wine dir (cat dir "/pal-return.exe"))))
+    (require (and (fx= (at r 0) 37) (equal (at r 1) ""))
+             (cat "non-actor main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (print (cat "[PASS] Win64 PAL " opt " non-actor main returns 37"))
+    t))
+
+;; Print one skip, or the failure it becomes when skips are not allowed here; answers 1 for that.
+(def- skipped ((strict bool) (why str)) -> i64 !io
+  (print (cat (if strict "[FAIL] " "[SKIP] ") why))
+  (if strict 1 0))
+
+;; Compile both builds before reporting unavailable live tools. ALIEN_WIN64_CC resolves before
+;; the temporary directory exists, so a name that means nothing fails without leaving one behind.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (strict (or (equal args (list "--no-skip")) (equal (sh/getenv "ALIEN_REQUIRE_WINE") "1")
-                     (and (equal (sh/getenv "ALIEN_NO_SKIP") "1")
-                          (not (equal (sh/getenv "CI") "true")))))
+         (strict (h/strict? args))
+         (cc (ch/compiler-command "ALIEN_WIN64_CC" (list "x86_64-w64-mingw32-clang" "x86_64-w64-mingw32-gcc")))
          (wine (first-exe (list (sh/getenv-or "WINE" "") "wine")))
          (configured (sh/getenv-or "WIN64_LINK" ""))
          (wrapper (first-exe (list configured)))
-         (link (link-tools))
-         (cc (first-exe (list (sh/getenv-or "ALIEN_WIN64_CC" "") "x86_64-w64-mingw32-clang"
-                          "x86_64-w64-mingw32-gcc"))))
+         (link (link-tools)))
     (if (not (or (null args) (equal args (list "--no-skip"))))
       (error "usage: win64_pal_threads_test.aln [--no-skip]") nil)
     (sh/with-temp-dir "alien-win64-pal"
@@ -338,19 +288,23 @@
           (compile-fixtures o2 "-O2")
           (check-objects o1 "-O1")
           (check-objects o2 "-O2")
-          (if (or (equal wine "") (equal (car link) "") (null (cdr link))
+          (if (or (equal (car link) "") (null (cdr link))
                   (and (not (equal configured "")) (equal wrapper "")))
-            (progn
-              (print (cat (if strict "[FAIL] " "[SKIP] ") "Win64 PAL live test requires Wine, LLD and Win64 import libraries"))
-              (if strict 1 0))
-            (progn
-              (check-live o1 wine wrapper link "-O1")
-              (check-live o2 wine wrapper link "-O2")
-              (if (equal cc "")
+            (skipped strict "Win64 PAL live test requires LLD and Win64 import libraries")
+            (let* ((lld (list (car link) "-flavor" "link" "/nologo" "/nodefaultlib"))
+                   (_ (link-live o1 wrapper link "-O1"))
+                   (_ (link-live o2 wrapper link "-O2"))
+                   (host-rc (if (null cc)
+                              (skipped strict "Win64 callback bounds require a Win64 assembler")
+                              (progn (link-callback-bounds o1 lld (cdr link) cc "-O1")
+                                     (link-callback-bounds o2 lld (cdr link) cc "-O2") 0))))
+              (if (or (equal wine "") (equal (wine-server wine) ""))
+                (let ((wine-rc (skipped strict (if (equal wine "") "Win64 PAL live test requires Wine"
+                                                 "Win64 PAL live test requires wineserver beside the runner or on PATH"))))
+                  (if (fx> host-rc wine-rc) host-rc wine-rc))
                 (progn
-                  (print (cat (if strict "[FAIL] " "[SKIP] ") "Win64 callback bounds require a Win64 C compiler"))
-                  (if strict 1 0))
-                (let ((lld (list (car link) "-flavor" "link" "/nologo" "/nodefaultlib")))
-                  (check-callback-bounds o1 wine lld (cdr link) cc "-O1")
-                  (check-callback-bounds o2 wine lld (cdr link) cc "-O2")
-                  0)))))))))
+                  (run-live o1 wine "-O1")
+                  (run-live o2 wine "-O2")
+                  (if (null cc) host-rc
+                    (progn (check-callback-bounds o1 wine "-O1")
+                           (check-callback-bounds o2 wine "-O2") 0)))))))))))

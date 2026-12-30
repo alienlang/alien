@@ -3,7 +3,9 @@
 ;;; (lib/touch/am_ios_leaf_s.aln, 1978 lines, 30 am_ios_s_* exports) on the landed
 ;;; win64_parity_harness. Four freestanding drivers cover 16 exports with Python-derived
 ;;; values; each driver prints LABEL=VALUE rows and the harness checks the exact ordered
-;;; table, not only that builds agree. Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; table, not only that builds agree. The hosts that call leaf_main are fixed assembly in
+;;; ffi_win64_hosts.touch_hosts, since its last two Windows arguments sit on the stack and an Alien
+;;; caller would put our compiler on both sides of that choice. Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;;   tests/multi_target/win64_parity_ext2/win64_touch_am_ios_leaf_s_parity_test.aln --no-skip
 ;;;
 ;;; Covered exports (each has real integer rows in the byte comparison):
@@ -183,6 +185,9 @@
 ;;;   ch-me-sentinel), and the wraparound lookup (ig-wrap) walks slots
 ;;;   28, 30, 0 and 2 before it hits.
 
+(import ffi_win64_hosts.touch_hosts :as host)
+(import ffi_win64_hosts.win64_guard :as guard)
+(import ml.cabi_harness :as ch)
 (import mt_test_helpers :only (tally3-check tally3-skip))
 (import sh :as sh)
 (import str :as s)
@@ -249,54 +254,45 @@
     (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))) (not (h/same? out "")) (not (h/same? out (if (fx< nl 0) "" (sub out (fx+ nl 1) (len out))))))))
 
 ;; All 16 builds (4 programs x 2 opts x 2 targets). Builds carry no extra alien flags;
-;; freestanding flags are baked into the custom compile script below.
+;; leaf-command below holds the freestanding flags each target needs.
 (def- builds ((opt str) (win bool)) -> (list h/Build)
   (h/with-more (h/builds (programs) opt win) (h/make-more "" nil nil nil 0)))
 
-(def- linux-shim () -> str
-  "#include <stdint.h>\nextern long long leaf_main(long long a0,long long a1,long long a2,long long a3,long long out,long long outcap);\nstatic char a0[65536],a1[65536],a2[65536],a3[65536],outbuf[32768];\nstatic inline unsigned long sys3(long n,long a,long b,long c){register long rax __asm__(\"rax\")=n;register long rdi __asm__(\"rdi\")=a;register long rsi __asm__(\"rsi\")=b;register long rdx __asm__(\"rdx\")=c;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi),\"r\"(rsi),\"r\"(rdx):\"rcx\",\"r11\",\"memory\");return rax;}\nvoid _start(void){long n=leaf_main((long long)(intptr_t)a0,(long long)(intptr_t)a1,(long long)(intptr_t)a2,(long long)(intptr_t)a3,(long long)(intptr_t)outbuf,32768);sys3(1,1,(long)outbuf,n);sys3(60,0,0,0);__builtin_unreachable();}\n")
-(def- win-shim () -> str
-  "#include <stdint.h>\nextern long long leaf_main(long long a0,long long a1,long long a2,long long a3,long long out,long long outcap);\nstatic char a0[65536],a1[65536],a2[65536],a3[65536],outbuf[32768];\nextern void* GetStdHandle(int id);\nextern int WriteFile(void* h, void* b, unsigned n, unsigned* w, void* o);\nint __main(void){ return 0; }\nvoid ___chkstk_ms(void){}\nint main(void){ long long n=leaf_main((long long)(intptr_t)a0,(long long)(intptr_t)a1,(long long)(intptr_t)a2,(long long)(intptr_t)a3,(long long)(intptr_t)outbuf,32768); void* h=GetStdHandle(-11); unsigned w=0; WriteFile(h,outbuf,(unsigned)n,&w,0); return 0; }\n")
+;; Scratch paths of one build: its combined leaf source and the object the leaf compiler writes.
+(def- combined-of ((env h/Env) (b h/Build)) -> str (cat (h/env-dir env) "/combined-" (h/build-name b) ".aln"))
+(def- leaf-of ((env h/Env) (b h/Build)) -> str
+  (if (h/build-win b) (cat (h/file-of env b ".leaf") ".obj") (h/file-of env b ".obj")))
 
-;; One shell script per build does the full freestanding build. Every build job owns its
-;; unique shim object so parallel jobs cannot race on one file.
-(def- build-script ((env h/Env) (b h/Build) (tools h/Tools)) -> str
-  (let* ((scratch (h/env-dir env)) (name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b))
-         (combined (cat scratch "/combined-" name "-" opt "-" (if win "win64" "linux") ".aln"))
-         (leafobj (cat scratch "/leaf-" name "-" opt "-" (if win "win64" "linux") (if win ".obj" ".o")))
-         (shimobj (cat scratch "/shim-" name "-" opt "-" (if win "win64.obj" "linux.o")))
-         (exepath (h/file-of env b ".exe"))
-         (expectedobj (h/file-of env b ".obj"))
-         (hidden (if win "" " --hidden")))
-    (if win
-      (cat "cat lib/touch/am_ios_leaf_s.aln " (cat (fixtures) "/" name ".aln") " > " combined " && build/alien --alien-s" hidden " " opt " --target win64 --file " combined " --out-obj " leafobj
-           " && x86_64-w64-mingw32-gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -c "
-           scratch "/win-shim.c -o " shimobj
-           " && x86_64-w64-mingw32-ld -r " leafobj " " shimobj " -o " expectedobj)
-      (cat "cat lib/touch/am_ios_leaf_s.aln " (cat (fixtures) "/" name ".aln") " > " combined " && build/alien --alien-s" hidden " " opt " --file " combined " --out-obj " leafobj
-           " && gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -fno-builtin -c "
-           scratch "/linux-shim.c -o " shimobj
-           " && gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -fno-builtin -static "
-           shimobj " " leafobj " -o " exepath " && cp " leafobj " " expectedobj))))
+;; Write each combined leaf source and both fixed hosts into the scratch directory.
+(def- write-sources ((env h/Env) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names)
+    (progn (write-file (cat (h/env-dir env) "/linux-host.s") (host/touch-linux-host-source))
+           (write-file (cat (h/env-dir env) "/win-host.s") (host/touch-win-host-source))
+           (write-file (cat (h/env-dir env) "/win64-guard.s") (guard/win64-guard-source)) t)
+    (progn (write-file (cat (h/env-dir env) "/combined-" (car names) ".aln")
+             (cat (read-file "lib/touch/am_ios_leaf_s.aln") (read-file (cat (fixtures) "/" (car names) ".aln"))))
+           (write-sources env (cdr names)))))
 
-;; Jobs that write the index shims (so the freestanding link can find them).
-(def- shim-jobs ((env h/Env)) -> (list h/Job)
-  (list
-    (vec nil 30 (cat (h/env-dir env) "/linux-shim-c.write") (list "sh" "-c" (cat "cat > " (h/env-dir env) "/linux-shim.c <<'EOS'\n" (linux-shim) "EOS\n")))
-    (vec nil 30 (cat (h/env-dir env) "/win-shim-c.write") (list "sh" "-c" (cat "cat > " (h/env-dir env) "/win-shim.c <<'EOS'\n" (win-shim) "EOS\n")))))
-
-;; Adapt the shell build results to the harness check-compiled shape without expecting hosted --bin output:
-;; each job's base is .cc so .cc.out/.cc.err hold the script output; leaf obj is kept for the COFF check.
-(def- check-builds ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))) -> (list i64) !io
-  (if (null bs) st
-    (let* ((b (car bs)) (r (car rs)) (label (h/label b)))
-      (check-builds (h/check-run st (cat label " compiles (freestanding script rc)") r) (cdr bs) (cdr rs)))))
-
-(def- compile-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job)
+;; One job per build under f, which gives the command for that build.
+(def- build-jobs ((env h/Env) (bs (list h/Build)) (suffix str) (f (fn (h/Build) (list str)))) -> (list h/Job)
   (if (null bs) nil
-    (let ((b (car bs)))
-      (cons (vec nil 300 (h/file-of env b ".cc") (list "sh" "-c" (build-script env b tools)))
-            (compile-jobs env tools (cdr bs))))))
+    (cons (vec nil 300 (h/file-of env (car bs) suffix) (f (car bs))) (build-jobs env (cdr bs) suffix f))))
+
+;; Tally one phase of the builds, in their order.
+(def- check-builds ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (what str)) -> (list i64) !io
+  (if (null bs) st
+    (check-builds (h/check-run st (cat (h/label (car bs)) " " what) (car rs)) (cdr bs) (cdr rs) what)))
+
+;; The leaf compiler's command for one build, with the flags its target needs.
+(def- leaf-command ((env h/Env) (b h/Build)) -> (list str)
+  (append (list "build/alien" "--alien-s")
+    (append (if (h/build-win b) (list (h/build-opt b) "--target" "win64") (list "--hidden" (h/build-opt b)))
+      (list "--file" (combined-of env b) "--out-obj" (leaf-of env b)))))
+
+;; Compile the leaves of bs beside each other and tally them in order.
+(def- compile-leaves ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (check-builds st bs (h/run-files env (h/compilers) (build-jobs env bs ".cc" (lambda ((b h/Build)) -> (list str) (leaf-command env b))))
+    "compiles (freestanding leaf)"))
 
 ;; Run each executable in a bounded job with its own stdout and stderr files.
 (def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
@@ -319,7 +315,7 @@
       (if baseline st5 (tally3-check st5 (cat label " prints the same bytes") (and table (h/same? ref got)))))))
 
 ;; The harness linker with its import libraries links the merged object (h/link-all)
-;; and checks each image, so the script above stops at the relocatable object.
+;; and checks each image, so the Windows phase stops at the relocatable object.
 
 ;; Linux plus Windows checks for a build list with a shared reference map.
 (def- check-list ((st (list i64)) (env h/Env) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)) (baseline bool)) -> (pair (list i64) (map str str)) !io
@@ -339,52 +335,115 @@
              (tail (check-list first-check env (cdr bs) rest refs nil)))
         (car tail)))))
 
-;; MinGW C compiler for the freestanding shim, or "" when PATH has none. The harness
-;; finds the import libraries from the same compiler, but a given library set would
-;; hide a missing compiler, so Windows building is gated on this check too.
-(def- mingw-gcc () -> str !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v x86_64-w64-mingw32-gcc") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-
-;; Why the Windows programs cannot be built, or "" when MinGW and a harness linker are there.
+;; Why the Windows programs cannot be built, or "" when the MinGW assembler and a harness linker are there.
 ;; A missing runner is not here: without Wine the programs are still built and linked.
-(def- win-no-tools ((tools h/Tools)) -> str !exec
-  (cond ((equal (mingw-gcc) "") "x86_64-w64-mingw32-gcc")
+(def- win-no-tools ((tools h/Tools) (mingw (list str))) -> str
+  (cond ((null mingw) "x86_64-w64-mingw32-gcc")
         ((not (equal (h/tools-no-linker tools) "")) (h/tools-no-linker tools))
         (t "")))
 
+;; One Windows skip, or the failure it becomes when skips are not allowed here.
+(def- skipped ((st (list i64)) (strict bool) (name str) (tool str)) -> (list i64) !io
+  (if strict (tally3-check st (cat name ": " tool " not found, and skips are not allowed here") nil)
+    (tally3-skip st name tool)))
+
+;; Assemble a host and, for Windows, its register guard; cc compiles no C in either place.
+(def- assemble ((st (list i64)) (env h/Env) (cc (list str)) (what str) (srcs (list str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (null srcs) st
+    (let* ((src (cat (h/env-dir env) "/" (car srcs) ".s"))
+           (obj (cat (h/env-dir env) "/" (car srcs) ".o"))
+           (rs (h/run-files env 1 (list (vec nil 300 (cat (h/env-dir env) "/" (car srcs) ".as") (append cc (list "-c" src "-o" obj)))))))
+      (assemble (h/check-run st (cat what " " (car srcs) " assembles") (car rs)) env cc what (cdr srcs)))))
+
+;; The Windows builds: hosts, leaves, the merged object the harness links, and the runs.
+(def- windows-builds ((st (list i64)) (env h/Env) (tools h/Tools) (wins (list h/Build))
+                      (mingw (list str)) (strict bool) (refs (map str str))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((hosts (assemble st env mingw "Win64 host" (list "win-host" "win64-guard"))))
+    (if (fx> (nth 1 hosts) 0) hosts
+      (let ((compiled (compile-leaves hosts env wins)))
+        (if (fx> (nth 1 compiled) 0) compiled
+          (let ((merged (check-builds compiled wins
+                          (h/run-files env (h/compilers)
+                            (build-jobs env wins ".merge"
+                              (lambda ((b h/Build)) -> (list str)
+                                (list "x86_64-w64-mingw32-ld" "-r" (leaf-of env b)
+                                  (cat (h/env-dir env) "/win-host.o") (cat (h/env-dir env) "/win64-guard.o")
+                                  "-o" (h/file-of env b ".obj")))))
+                          "merges with its host")))
+            (if (fx> (nth 1 merged) 0) merged
+              (let ((linked (h/link-all merged env wins tools)))
+                (cond
+                  ((fx> (nth 1 linked) 0) linked)
+                  ;; The harness counts a runner whose wineserver is missing as
+                  ;; missing too, so the run is skipped here rather than failing
+                  ;; once a private prefix cannot be stopped.
+                  ((not (equal (h/tools-no-runner tools) ""))
+                   (skipped linked strict "running Windows programs" (h/tools-no-runner tools)))
+                  (t (windows linked env tools wins refs)))))))))))
+
 ;; Compile the freestanding four-variant builds, run Linux references, then Windows via Wine.
 ;; Linux runs even when Windows tools are missing; then Windows is a visible skip.
-;; Without the build tools the Windows programs are skipped whole, never failed;
+;; Without the build tools the Windows programs are skipped whole, never failed here;
 ;; without the runner they are still compiled and linked, and only the run is skipped.
-(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+;; `skipped` turns either into a failure when the caller allows no skips.
+(def- suite ((env h/Env) (tools h/Tools) (cc (list str)) (mingw (list str)) (strict bool)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((l1 (builds "-O1" nil))
          (l2 (builds "-O2" nil))
          (wins (append (builds "-O1" t) (builds "-O2" t)))
-         (linux (append l1 l2)))
-    (h/run-files env (h/compilers) (shim-jobs env))
-    (let ((compiled (check-builds (list 0 0 0) linux (h/run-files env (h/compilers) (compile-jobs env tools linux)))))
-      (if (fx> (nth 1 compiled) 0)
-        compiled
-        (let* ((refs (check-list compiled env l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map) t))
-               (linux2 (check-list (car refs) env l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr refs) nil)))
-          (cond
-            ((fx> (nth 1 (car linux2)) 0) (car linux2))
-            ((not (equal (win-no-tools tools) ""))
-             (tally3-skip (car linux2) "building Windows programs" (win-no-tools tools)))
-            (t
-             (let ((wcompiled (check-builds (car linux2) wins (h/run-files env (h/compilers) (compile-jobs env tools wins)))))
-               (if (fx> (nth 1 wcompiled) 0)
-                 wcompiled
-                 (let ((linked (h/link-all wcompiled env wins tools)))
-                   (cond
-                     ((fx> (nth 1 linked) 0) linked)
-                     ((equal (h/tools-runner tools) "")
-                      (tally3-skip linked "running Windows programs" "wine"))
-                     (t (windows linked env tools wins (cdr linux2))))))))))))))
+         (linux (append l1 l2))
+         (_ (write-sources env (programs)))
+         (hosts (assemble (list 0 0 0) env cc "Linux host" (list "linux-host"))))
+    (if (fx> (nth 1 hosts) 0) hosts
+      (let ((compiled (compile-leaves hosts env linux)))
+        (if (fx> (nth 1 compiled) 0) compiled
+          (let ((linked (check-builds compiled linux
+                          (h/run-files env (h/compilers)
+                            (build-jobs env linux ".ld"
+                              (lambda ((b h/Build)) -> (list str)
+                                (append cc (list "-nostdlib" "-static" (cat (h/env-dir env) "/linux-host.o")
+                                             (leaf-of env b) "-o" (h/file-of env b ".exe"))))))
+                          "links with its host")))
+            (if (fx> (nth 1 linked) 0) linked
+              (let* ((refs (check-list linked env l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map) t))
+                     (linux2 (check-list (car refs) env l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr refs) nil)))
+                (cond
+                  ((fx> (nth 1 (car linux2)) 0) (car linux2))
+                  ((not (equal (win-no-tools tools mingw) ""))
+                   (skipped (car linux2) strict "building Windows programs" (win-no-tools tools mingw)))
+                  (t (windows-builds (car linux2) env tools wins mingw strict (cdr linux2))))))))))))
 
-;; Refuse a caller's prefix so the harness always owns teardown when Wine is used.
+;; Counts of a run that lacked a Windows tool, on the harness's own terms: the body counts the
+;; Windows skip itself, and this only adds one if it somehow returned Linux checks alone, or
+;; notes plainly that no Windows program ran.
+(def- with-win-skip ((st (list i64)) (tools h/Tools)) -> (list i64) !io
+  (let ((lacks (h/missing tools)))
+    (cond ((equal lacks "") st)
+      ((fx= (nth 2 st) 0)
+       (tally3-skip st (if (equal (h/tools-no-linker tools) "") "running under Wine" "linking and running Windows programs") lacks))
+      (t (print (cat "  [NOTE] no Windows program ran: " lacks " not found")) st))))
+
+;; Refuse a caller's prefix so the harness always owns teardown when Wine is used. CC and the
+;; MinGW assembler resolve before the harness makes any directory, so a name that means nothing
+;; fails without leaving one behind. Whether a skip fails is the harness's own strict?,
+;; called directly so this suite cannot drift from it: --no-skip, a truthy
+;; ALIEN_REQUIRE_WINE (anything but "", "0" or "false", so "true" counts as much as "1")
+;; and CI=1 fail a skip, a truthy ALIEN_NO_SKIP fails one unless CI is exactly "true", and
+;; plain CI=true still skips. The suite hands that answer to the same exported pieces
+;; (refuse, supervised, finish) and keeps their preflight, cleanup and verdict intact.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
-    (h/suite-main "win64_touch_am_ios_leaf_s_parity" (cdr (sys-argv)) 520 suite)
-    (progn (print-err "[FAIL] win64_touch_am_ios_leaf_s_parity: unset WINEPREFIX for private Wine cleanup") 1)))
+  (let* ((args (cdr (sys-argv)))
+         (cc (ch/cc-command))
+         (mingw (ch/compiler-command "" (list "x86_64-w64-mingw32-gcc")))
+         (strict (h/strict? args)))
+    (cond
+      ((not (equal (sh/getenv-or "WINEPREFIX" "") ""))
+       (print-err "[FAIL] win64_touch_am_ios_leaf_s_parity: unset WINEPREFIX for private Wine cleanup") 1)
+      ((null cc)
+       (print-err "[FAIL] win64_touch_am_ios_leaf_s_parity: cc/gcc/clang not found, and the Linux host needs an assembler and linker") 1)
+      (t (let* ((caller (h/parent-pid)) (tools (h/find-tools))
+                (code (h/refuse "win64_touch_am_ios_leaf_s_parity" args caller tools strict)))
+           (if (fx>= code 0) code
+             (h/finish "win64_touch_am_ios_leaf_s_parity" strict
+               (with-win-skip (h/supervised caller "win64_touch_am_ios_leaf_s_parity" 520 tools
+                                (lambda ((env h/Env)) -> (list i64) (suite env tools cc mingw strict)))
+                 tools))))))))

@@ -144,14 +144,15 @@
              (CcMissing (cat key " executable not found: " (car ws)))
              (CcOk (cons exe (cdr ws)))))))))
 
-  ;; Resolve a C11 compiler from <prefix>_CC, CC, or default host compilers.
+  ;; Resolve a C11 compiler from <prefix>_CC, CC, or default host compilers. An empty
+  ;; <prefix>_CC or CC value counts as unset and falls through to the defaults.
   (def resolve-cc-cmd ((prefix str)) -> CcRes (!fs-ro !exec !try)
     (let* ((key (cat prefix "_CC"))
            (pref (if (equal prefix "") nil (sh/getenv key)))
            (cc (sh/getenv "CC")))
       (cond
-        ((stringp pref) (resolve-configured-compiler key pref))
-        ((stringp cc) (resolve-configured-compiler "CC" cc))
+        ((and (stringp pref) (not (equal pref ""))) (resolve-configured-compiler key pref))
+        ((and (stringp cc) (not (equal cc ""))) (resolve-configured-compiler "CC" cc))
         (t (find-default-cc (list "cc" "gcc" "clang"))))))
 
   ;; For optional default compilers, return nil on absence. A bad override fails the test.
@@ -161,9 +162,11 @@
       ((CcMissing reason) (if configured (error reason) nil))
       ((CcErr msg) (error msg))))
 
-  ;; Resolve the normal host C command, honoring CC before cc, GCC, and Clang.
+  ;; Resolve the normal host C command, honoring CC before cc, GCC, and Clang. An empty CC
+  ;; counts as unset, since only a set, non-empty CC makes absence an error.
   (def cc-command () -> (list str) (!fs-ro !exec !try)
-    (compiler-argv (resolve-cc-cmd "") (stringp (sh/getenv "CC"))))
+    (let ((cc (sh/getenv "CC")))
+      (compiler-argv (resolve-cc-cmd "") (and (stringp cc) (not (equal cc ""))))))
 
   ;; Optional host-link tests fall back on absent CC executables, but reject malformed quoting.
   (def optional-cc-command () -> (list str) (!fs-ro !exec !try)
@@ -175,10 +178,11 @@
            (compiler-argv (find-default-cc-with (list "cc" "gcc" "clang") t) nil)
            (cons exe (cdr ws)))))))
 
-  ;; Resolve a named override or pick the first executable from an ordered default list.
+  ;; Resolve a named override or pick the first executable from an ordered default list. An
+  ;; empty override (for example ALIEN_WIN64_CC="") counts as unset and uses the defaults.
   (def compiler-command ((key str) (defaults (list str))) -> (list str) (!fs-ro !exec !try)
     (let ((raw (if (equal key "") nil (sh/getenv key))))
-      (if (stringp raw)
+      (if (and (stringp raw) (not (equal raw "")))
         (compiler-argv (resolve-configured-compiler key raw) t)
         (compiler-argv (find-default-cc defaults) nil))))
 

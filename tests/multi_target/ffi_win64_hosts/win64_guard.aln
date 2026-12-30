@@ -1,0 +1,76 @@
+;;; An independent Microsoft x64 caller for the Wave 150 Windows hosts. Nothing here is built by
+;;; the Alien compiler, so a compiler that agrees with itself about a wrong convention still fails:
+;;; the guard poisons the shadow space, puts arguments four and up on the stack past it, fills every
+;;; nonvolatile register with its own pattern, and traps unless they all come back intact.
+;;; Every function that moves RSP has unwind data and keeps RSP still between its prologue and its
+;;; epilogue, so Windows can unwind through all of this at any instruction.
+(module ffi_win64_hosts.win64_guard
+  (export win64-guard-source)
+
+  ;; The nonvolatile general registers, with a distinct pattern for each.
+  (def- gprs () -> (list (tuple str str))
+    (list (vec "rbx" "0x99663322116611aa") (vec "rbp" "0x88337744227722bb") (vec "rdi" "0x77558855338833cc")
+          (vec "rsi" "0x66449966449944dd") (vec "r12" "0x5533aa7755aa55ee") (vec "r13" "0x4422bb8866bb66ff")
+          (vec "r14" "0x3311cc9977cc7700") (vec "r15" "0x2200ddaa88dd8811")))
+
+  ;; Assembly for f over each general register, in order.
+  (def- for-gprs ((f (fn (str str) str)) (xs (list (tuple str str)))) -> str
+    (if (null xs) "" (cat (f (at (car xs) 0) (at (car xs) 1)) (for-gprs f (cdr xs)))))
+
+  ;; Assembly for f over the integers from lo to hi, inclusive.
+  (def- for-range ((f (fn (i64) str)) (lo i64) (hi i64)) -> str
+    (if (fx> lo hi) "" (cat (f lo) (for-range f (fx+ lo 1) hi))))
+
+  ;; Nonvolatile XMM register i of ten.
+  (def- xmm ((i i64)) -> str (cat "xmm" (str (fx+ 6 i))))
+
+  ;; A global function with unwind data.
+  (def- function ((name str) (body str)) -> str
+    (cat "\n.globl " name "\n.seh_proc " name "\n" name ":\n" body ".seh_endproc\n"))
+
+  ;; The direction flag in EAX. A helper moves RSP for pushfq, so the guard itself never does.
+  (def- df () -> str
+    (function "fwh_df" "  pushfq\n  .seh_stackalloc 8\n  .seh_endprologue\n  mov eax, [rsp]\n  and eax, 1024\n  add rsp, 8\n  ret\n"))
+
+  ;; fwh_guard(callee, bits, nargs) answers the callee's RAX. bits holds eight words; the first
+  ;; nargs are the arguments, in registers and then on the stack past a poisoned shadow space,
+  ;; since register arguments do not live there. It traps with ud2, which no exit status can be
+  ;; mistaken for, when the guard was entered misaligned or with the direction flag set, or when
+  ;; the callee loses a nonvolatile register (all 128 bits of XMM6 to XMM15) or sets that flag.
+  (def- guard () -> str
+    (function "fwh_guard"
+      (cat (for-gprs (lambda ((reg str) (_b str)) -> str (cat "  push " reg "\n  .seh_pushreg " reg "\n")) (gprs))
+           "  # 64 bytes of outgoing arguments, 160 host XMM saves, 160 patterns, locals, alignment.\n"
+           "  sub rsp, 424\n  .seh_stackalloc 424\n"
+           (for-range (lambda ((i i64)) -> str
+                        (cat "  movdqu [rsp+" (str (fx+ 64 (fx* 16 i))) "], " (xmm i) "\n  .seh_savexmm " (xmm i) ", " (str (fx+ 64 (fx* 16 i))) "\n")) 0 9)
+           "  .seh_endprologue\n  test spl, 15\n  jnz .Lfwh_bad\n"
+           "  mov [rsp+384], rcx\n  mov [rsp+392], rdx\n  mov [rsp+400], r8\n"
+           "  call fwh_df\n  test eax, eax\n  jnz .Lfwh_bad\n"
+           (for-range (lambda ((i i64)) -> str (cat "  mov qword ptr [rsp+" (str (fx* 8 i)) "], " (str (fx- -1000 i)) "\n")) 0 3)
+           "  mov r11, [rsp+392]\n"
+           (for-range (lambda ((i i64)) -> str (cat "  mov rax, [r11+" (str (fx* 8 i)) "]\n  mov [rsp+" (str (fx* 8 i)) "], rax\n")) 4 7)
+           ;; Both halves of a pattern differ, so a save or restore of only the low 64 bits is noticed.
+           (for-range (lambda ((i i64)) -> str
+                        (cat "  movabs rax, 0x1133557799bbdd00+" (str i) "\n  mov [rsp+" (str (fx+ 224 (fx* 16 i))) "], rax\n"
+                             "  movabs rax, 0xf0e2d4c6b8aa9c80+" (str i) "\n  mov [rsp+" (str (fx+ 232 (fx* 16 i))) "], rax\n"
+                             "  movdqu " (xmm i) ", [rsp+" (str (fx+ 224 (fx* 16 i))) "]\n")) 0 9)
+           (for-gprs (lambda ((reg str) (bits str)) -> str (cat "  movabs " reg ", " bits "\n")) (gprs))
+           "  mov ecx, -17\n  mov edx, -18\n  mov r8d, -19\n  mov r9d, -20\n"
+           "  pxor xmm0, xmm0\n  pxor xmm1, xmm1\n  pxor xmm2, xmm2\n  pxor xmm3, xmm3\n"
+           (for-range (lambda ((i i64)) -> str
+                        (cat "  cmp qword ptr [rsp+400], " (str i) "\n  jbe 1f\n  mov rax, [rsp+392]\n  mov "
+                             (nth i (list "rcx" "rdx" "r8" "r9")) ", [rax+" (str (fx* 8 i)) "]\n1:\n")) 0 3)
+           "  mov r11, [rsp+384]\n  call r11\n  mov [rsp+408], rax\n"
+           (for-gprs (lambda ((reg str) (bits str)) -> str (cat "  movabs r11, " bits "\n  cmp " reg ", r11\n  jne .Lfwh_bad\n")) (gprs))
+           (for-range (lambda ((i i64)) -> str
+                        (cat "  movdqu xmm0, [rsp+" (str (fx+ 224 (fx* 16 i))) "]\n  pcmpeqb xmm0, " (xmm i)
+                             "\n  pmovmskb eax, xmm0\n  cmp eax, 65535\n  jne .Lfwh_bad\n")) 0 9)
+           "  call fwh_df\n  test eax, eax\n  jnz .Lfwh_bad\n"
+           (for-range (lambda ((i i64)) -> str (cat "  movdqu " (xmm i) ", [rsp+" (str (fx+ 64 (fx* 16 i))) "]\n")) 0 9)
+           "  mov rax, [rsp+408]\n  add rsp, 424\n"
+           "  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rsi\n  pop rdi\n  pop rbp\n  pop rbx\n  ret\n"
+           ".Lfwh_bad:\n  ud2\n")))
+
+  ;; The whole guard, to assemble beside a host that calls fwh_guard.
+  (def win64-guard-source () -> str (cat ".intel_syntax noprefix\n.text\n" (df) (guard))))
