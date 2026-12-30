@@ -857,6 +857,77 @@
         (check-eq "a real overflow is infinity" 2139095040
                   (ffi-read-u32 (rt/tensorslot-host-ptr big) 0))))))
 
+;; Check the exact refusal, since a limit below often hands the call on to
+;; another shape check whose error carries the same code.
+(def- check-msg ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))
+                 (code str) (msg str)) -> i64 (!ffi !dyn)
+  (let ((r (call reg st verb args)))
+    (if (eq (car r) 'err)
+      (check-eq (cat verb " exact error") (cat code ": " msg)
+                (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+      (error (cat verb ": expected " code ": " msg ", got " (format-sexp r))))))
+
+;; Repeats one stop-token spelling, for loops at and past the stop-set cap.
+(def- repeat-token ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-token (fx- n 1) (cons "4" acc))))
+
+;; One sentinel byte, always nonzero and changing with its offset.
+(def- sentinel-byte ((i i64)) -> i64
+  (fx+ 1 (fxmod (fx+ (fx* i 37) 19) 255)))
+
+;; Fills every byte of a tensor with the sentinel pattern.
+(def- plant-sentinel! ((x rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-nbytes x))
+    0
+    (progn (ffi-write-u8 (rt/tensorslot-host-ptr x) i (sentinel-byte i))
+           (plant-sentinel! x (fx+ i 1)))))
+
+;; Names the first offset that no longer holds its sentinel byte, or -1
+;; when the tensor kept its pattern from the first byte to the last.
+(def- sentinel-mismatch ((x rt/TensorSlot) (i i64)) -> i64 !ffi
+  (cond
+    ((fx>= i (rt/tensorslot-nbytes x)) -1)
+    ((not (fx= (ffi-read-u8 (rt/tensorslot-host-ptr x) i) (sentinel-byte i))) i)
+    (t (sentinel-mismatch x (fx+ i 1)))))
+
+;; A pack starts with a 32-byte header, every KV dimension needs at least
+;; one lane, and a loop accepts 64 stop tokens but not 65 real ones. The
+;; accepted KV shapes each put a different dimension at one while keeping
+;; the fixture model's width of eight, so none of them can borrow another
+;; dimension's check.
+(def- test-pack-and-kv-limits ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((a (alloc st (rt/DT-F32) (list 1 8))))
+    (check-msg reg st "QGEMM" (list (handle a) (handle (alloc st (rt/DT-U8) (list 31))))
+               "ERR_SHAPE" "pack is not a quantized pack")
+    (check-msg reg st "QGEMM" (list (handle a) (handle (alloc st (rt/DT-U8) (list 32))))
+               "ERR_SHAPE" "pack has an invalid pack header or length"))
+  (let* ((emb (emb-pack reg st)) (lm (lm-pack reg st))
+         (step (lambda (kv)
+                 (call reg st "GREEDY_STEP" (list (handle emb) (handle lm) (handle kv) "2" "0"))))
+         (refuse (lambda (shape)
+                   (check-msg reg st "GREEDY_STEP"
+                              (list (handle emb) (handle lm) (handle (alloc st (rt/DT-F32) shape)) "2" "0")
+                              "ERR_SHAPE" "kv dimensions must be at least 1"))))
+    (check-eq "one head decodes" 3 (ok (step (alloc st (rt/DT-F32) (list 2 1 8 8)))))
+    (check-eq "capacity one decodes" 3 (ok (step (alloc st (rt/DT-F32) (list 2 2 1 4)))))
+    (check-eq "head dimension one decodes" 3 (ok (step (alloc st (rt/DT-F32) (list 2 8 8 1)))))
+    (refuse (list 2 0 8 8))
+    (refuse (list 2 2 0 4))
+    (refuse (list 2 8 8 0))
+    (let ((loop (lambda (n kv)
+                  (append (list (handle emb) (handle lm) (handle kv) "0" "0" "2" (str n))
+                          (repeat-token n nil)))))
+      (check-eq "64 stop tokens still decode" (list 0 2 1 2)
+                (ok (call reg st "GREEDY_LOOP" (loop 64 (fresh-kv st)))))
+      ;; The whole 512-byte cache carries a sentinel, not just its first
+      ;; lane, so a stray write at any offset shows up here.
+      (let ((kv (fresh-kv st)))
+        (plant-sentinel! kv 0)
+        (check-msg reg st "GREEDY_LOOP" (loop 65 kv)
+                   "ERR_INVALID_ARG" "n_stop must count the stop tokens that follow it, at most 64")
+        (check-eq "a refused loop leaves every KV cache byte untouched" (list 512 -1)
+                  (list (rt/tensorslot-nbytes kv) (sentinel-mismatch kv 0)))))))
+
 ;; Compile and link this entry point; any failed assertion exits nonzero.
 (def main () -> i64 (!io !ffi !dyn !fs)
   (let* ((st (rt/rt-state-new 4))
@@ -885,6 +956,7 @@
     (test-state-errors reg)
     (test-scale-rejection reg st)
     (test-large-activations reg st)
+    (test-pack-and-kv-limits reg st)
     (rt/rt-state-destroy! st)
     (print "[PASS] CPU_QDECODE_ALL_PASSED")
     0))

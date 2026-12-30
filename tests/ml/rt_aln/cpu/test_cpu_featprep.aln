@@ -682,6 +682,91 @@
     (rt/rt-state-destroy! st)
     t))
 
+;; Checks the exact protocol error, since several limits below would
+;; otherwise fall through to a later refusal with the same code.
+(def- err-msg ((label str) (code str) (msg str) (r (pair sym any))) -> bool
+  (if (eq (car r) 'err)
+    (same label (cat code ": " msg) (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+    (error (cat label ": expected " code ", got handle " (str (cdr r))))))
+
+;; Builds the hex spelling of n zero bytes by doubling, not by joining
+;; thousands of pieces one at a time.
+(def- zero-hex ((n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) "00")
+    (t (let ((half (zero-hex (fx/ n 2))))
+         (cat (cat half half) (if (fx= (fxmod n 2) 0) "" "00"))))))
+
+;; One payload byte, always nonzero and changing with its offset, so a
+;; freshly allocated zero buffer can never look like a payload that landed.
+(def- payload-byte ((i i64)) -> i64
+  (fx+ 1 (fxmod (fx+ (fx* i 37) 11) 255)))
+
+;; Spells n payload bytes in hex, collecting the pieces once and joining
+;; them once rather than copying a growing string on every byte.
+(def- payload-hex ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let* ((b (payload-byte i)) (d "0123456789abcdef") (hi (fx/ b 16)) (lo (fxmod b 16)))
+      (payload-hex (fx+ i 1) n
+                   (cons (cat (sub d hi (fx+ hi 1)) (sub d lo (fx+ lo 1))) acc)))))
+
+;; Names the first offset whose stored byte differs from the payload, or
+;; -1 when every one of the n bytes matches.
+(def- payload-mismatch ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) -1)
+    ((not (fx= (ffi-read-u8 p i) (payload-byte i))) i)
+    (t (payload-mismatch p (fx+ i 1) n))))
+
+;; Oversized decimal handles are stale rather than malformed, the signed
+;; count ends at i64, a Murmur128 row becomes a full block at sixteen
+;; bytes, and inline payloads stop at 4096 real hex bytes.
+(def- test-wire-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let ((ids (i64-tensor st (list 1))))
+    (err-msg "handle past u64" "ERR_STALE_HANDLE" "stale feature buffer"
+             (call st reg "HASH_IDS" (list "xxh64" "0" "100000000000000000000")))
+    (err-msg "slash is no handle digit" "ERR_PARSE" "invalid feature buffer reference"
+             (call st reg "HASH_IDS" (list "xxh64" "0" "/99999999999999999999")))
+    (err-msg "smallest i64 count parses" "ERR_INVALID_ARG" "invalid feature dtype, size, or parameter"
+             (call st reg "VOCAB_BUILD" (list ids "none" "-9223372036854775808")))
+    (err-msg "count below i64" "ERR_PARSE" "invalid feature preprocessing arguments"
+             (call st reg "VOCAB_BUILD" (list ids "none" "-9223372036854775809"))))
+  ;; Reference MurmurHash3 x64 values for bytes 0..14 and 0..15. The first
+  ;; row is all tail, while the second is exactly one block with no tail.
+  (same "murmur128 block boundary" (list 5125964547706398185 4920504430128807728)
+        (words-of st (ok-h "murmur128 block boundary"
+                           (call st reg "HASH_BYTES"
+                                 (list "murmur128" "0" (i64-tensor st (list 0 15 31))
+                                       (u8-tensor st (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+                                                            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))))))
+  (let* ((load (lambda (hex) (call st reg "LOAD_FEATURE" (list "u8" "1" hex))))
+        (byte-of (lambda (hex)
+                   (ffi-read-u8 (rt/tensorslot-host-ptr (slot-of st (ok-h "hex byte" (load hex)))) 0))))
+    (same "last decimal hex digit" 9 (byte-of "09"))
+    (same "first lowercase hex digit" 10 (byte-of "0a"))
+    (same "last lowercase hex digit" 15 (byte-of "0f"))
+    (same "first uppercase hex digit" 10 (byte-of "0A"))
+    (same "last uppercase hex digit" 15 (byte-of "0F"))
+    (err-msg "slash is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0/"))
+    (err-msg "colon is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0:"))
+    (err-msg "backtick is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0`"))
+    (err-msg "at-sign is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0@"))
+    (err-msg "lowercase g is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0g"))
+    (err-msg "uppercase G is no hex digit" "ERR_PARSE" "invalid batch feature payload byte" (load "0G")))
+  ;; Every byte is nonzero and offset-dependent, and every byte is read
+  ;; back, so dropping, truncating or shifting the write can't pass.
+  (let ((full (slot-of st (ok-h "full payload"
+                                (call st reg "LOAD_FEATURE"
+                                      (list "u8" "4096" (payload-hex 0 4096 (list))))))))
+    (same "4096 payload bytes load in full" (list 4096 4096 -1)
+          (list (rt/tensorslot-numel full) (rt/tensorslot-nbytes full)
+                (payload-mismatch (rt/tensorslot-host-ptr full) 0 4096))))
+  (err-msg "4097 payload bytes" "ERR_PARSE" "invalid batch feature payload header"
+           (call st reg "LOAD_FEATURE" (list "u8" "4097" (zero-hex 4097))))
+  t)
+
 ;; Runs every family against one state and registry, then releases the state.
 (def main () -> i64 (!io !ffi !dyn)
   (let* ((st (rt/rt-state-new 1))
@@ -709,6 +794,7 @@
     (test-hardening st reg)
     (test-vocab-limits st reg)
     (test-borrowed st reg)
+    (test-wire-limits st reg)
     (test-poison)
     (rt/rt-state-destroy! st)
     (print "[PASS] test_cpu_featprep")

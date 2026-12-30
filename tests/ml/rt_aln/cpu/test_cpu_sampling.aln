@@ -516,6 +516,138 @@
                       (= (ffi-read-i32 (ptr len2) (fx* 4 i)) (fx+ 75 i)))
                  (cat "refused two-beam step leaves output entry " (str i) " untouched"))))))))
 
+;; Require the exact code and message, because several limits below hand the
+;; call on to a later check whose refusal carries the same code.
+(def- expect-msg ((r (pair sym any)) (code str) (msg str) (label str)) -> i64
+  (check (eq (car r) 'err) label)
+  (check (and (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+         (cat label ": expected " code ": " msg ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)))))
+
+;; One sentinel byte, always nonzero and changing with the buffer's seed
+;; and with its offset inside that buffer.
+(def- sentinel-byte ((seed i64) (i i64)) -> i64
+  (fx+ 1 (fxmod (fx+ seed (fx* i 37)) 255)))
+
+;; Fills every byte of an output tensor with its sentinel pattern.
+(def- plant-sentinel! ((x rt/TensorSlot) (seed i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-nbytes x))
+    0
+    (progn (ffi-write-u8 (ptr x) i (sentinel-byte seed i))
+           (plant-sentinel! x seed (fx+ i 1)))))
+
+;; Shows that an output tensor kept its sentinel in every byte, from the
+;; first lane through the last, rather than in a lane or two.
+(def- sentinel-kept? ((x rt/TensorSlot) (seed i64) (i i64)) -> bool !ffi
+  (or (fx>= i (rt/tensorslot-nbytes x))
+      (and (fx= (ffi-read-u8 (ptr x) i) (sentinel-byte seed i))
+           (sentinel-kept? x seed (fx+ i 1)))))
+
+;; The uppercase exponent marker, the vocabulary ceiling and both ends of
+;; the ranked-output top_k range, each from the accepted and refused side.
+(def- test-wire-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((x (slot st (rt/DT-F32) (list 1))) (out (slot st (rt/DT-I64) (list 1))))
+    (set-f32! (ptr x) 0 (list 20.0))
+    (checked (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "1" "1E1")))
+    (check (f64= (ffi-read-f32 (ptr x) 0) 2.0) "uppercase exponent scales by ten")
+    (expect-msg (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "1" "1D1"))
+                "ERR_INVALID_ARG" "invalid decimal for temperature" "letter below E is no exponent")
+    (check (f64= (ffi-read-f32 (ptr x) 0) 2.0) "a refused temperature leaves its in-place output untouched")
+    (expect-msg (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "1" "1F1"))
+                "ERR_INVALID_ARG" "invalid decimal for temperature" "letter above E is no exponent")
+    (check (f64= (ffi-read-f32 (ptr x) 0) 2.0) "the other refused temperature also leaves it untouched")
+    ;; The largest vocabulary passes the extent check and only fails for want
+    ;; of logits, while one more token is refused as an extent itself.
+    (plant-sentinel! out 11 0)
+    (expect-msg (rt/verb-dispatch reg st "SAMPLE_GREEDY" (list (handle x) (handle out) "1" "2147483648"))
+                "ERR_SHAPE" "insufficient capacity for logits" "vocabulary of 2^31 reaches the capacity check")
+    (check (sentinel-kept? out 11 0) "a capacity refusal leaves the whole greedy output untouched")
+    (expect-msg (rt/verb-dispatch reg st "SAMPLE_GREEDY" (list (handle x) (handle out) "1" "2147483649"))
+                "ERR_SHAPE" "expected positive B, V and a representable vocabulary extent" "vocabulary past 2^31")
+    (check (sentinel-kept? out 11 0) "an extent refusal leaves the whole greedy output untouched"))
+  (let* ((x (slot st (rt/DT-F32) (list 128))) (out (slot st (rt/DT-I64) (list 1)))
+         (step (slot st (rt/DT-U64) (list 1))) (pr (slot st (rt/DT-F32) (list 128)))
+         (ids (slot st (rt/DT-I64) (list 128)))
+         (ranked (lambda (k p)
+                   (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP"
+                                     (list (handle x) (handle out) (handle step) "1" "128" k p "1" "0" "0"
+                                           (handle pr) (handle ids)))))
+         (msg "ranked outputs require 1 <= top_k <= 128 or top-p-only sampling"))
+    (checked (ranked "128" "1"))
+    (check (and (= (ffi-read-i64 (ptr ids) 0) 0) (= (ffi-read-i64 (ptr ids) 1016) 127)
+                (f64= (ffi-read-f32 (ptr pr) 508) 0.0078125))
+           "128 ranked columns hold the whole uniform vocabulary")
+    ;; Every byte of all four outputs carries a sentinel, including all
+    ;; 128 ranked lanes and the step counter.
+    (plant-sentinel! out 21 0)
+    (plant-sentinel! step 47 0)
+    (plant-sentinel! pr 73 0)
+    (plant-sentinel! ids 101 0)
+    (expect-msg (ranked "129" "1") "ERR_INVALID_ARG" msg "129 ranked columns")
+    (check (and (sentinel-kept? out 21 0) (sentinel-kept? step 47 0)
+                (sentinel-kept? pr 73 0) (sentinel-kept? ids 101 0))
+           "a refused ranked width leaves every output byte untouched")
+    (ffi-write-u64 (ptr step) 0 0)
+    (checked (ranked "1" "1"))
+    (check (and (= (ffi-read-i64 (ptr ids) 0) 0) (f64= (ffi-read-f32 (ptr pr) 0) 1.0))
+           "one ranked column keeps the tied first token")
+    (plant-sentinel! out 131 0)
+    (plant-sentinel! step 157 0)
+    (plant-sentinel! pr 181 0)
+    (plant-sentinel! ids 211 0)
+    (expect-msg (ranked "0" "1") "ERR_INVALID_ARG" msg "ranked columns without top-k or top-p")
+    (check (and (sentinel-kept? out 131 0) (sentinel-kept? step 157 0)
+                (sentinel-kept? pr 181 0) (sentinel-kept? ids 211 0))
+           "a refused zero width leaves every output byte untouched")))
+
+;; A beam needs a positive width, and its lengths stop at the fixnum ceiling
+;; in general and at INT32_MAX when the next length must fit i32.
+(def- test-beam-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((x (slot st (rt/DT-F32) (list 1 2))) (sc (slot st (rt/DT-F64) (list 1)))
+         (len0 (slot st (rt/DT-I64) (list 1))) (tokens (slot st (rt/DT-I64) (list 1)))
+         (parents (slot st (rt/DT-I64) (list 1))) (sc2 (slot st (rt/DT-F64) (list 1)))
+         (len64 (slot st (rt/DT-I64) (list 1))) (len32 (slot st (rt/DT-I32) (list 1)))
+         (beam (lambda (next width)
+                 (rt/verb-dispatch reg st "SAMPLE_BEAM_STEP"
+                                   (list (handle x) (handle sc) (handle len0) (handle tokens)
+                                         (handle parents) (handle sc2) (handle next) "1" "2" width "0")))))
+    (set-f32! (ptr x) 0 (list 0.0 -1.0))
+    (ffi-write-f64 (ptr sc) 0 -0.5)
+    ;; Each refusal below starts from sentinels in every byte of all four
+    ;; outputs it was handed, not from whatever an earlier call left there.
+    (plant-sentinel! tokens 13 0)
+    (plant-sentinel! parents 29 0)
+    (plant-sentinel! sc2 43 0)
+    (plant-sentinel! len64 59 0)
+    (expect-msg (beam len64 "0") "ERR_INVALID_ARG" "invalid beam width or length penalty" "beam width zero")
+    (check (and (sentinel-kept? tokens 13 0) (sentinel-kept? parents 29 0)
+                (sentinel-kept? sc2 43 0) (sentinel-kept? len64 59 0))
+           "a refused beam width leaves every beam output byte untouched")
+    (ffi-write-i64 (ptr len0) 0 1152921504606846974)
+    (checked (beam len64 "1"))
+    (check (and (= (ffi-read-i64 (ptr tokens) 0) 0) (= (ffi-read-i64 (ptr len64) 0) 1152921504606846975))
+           "width one carries the longest beam to the fixnum ceiling")
+    (ffi-write-i64 (ptr len0) 0 1152921504606846975)
+    (plant-sentinel! tokens 71 0)
+    (plant-sentinel! parents 83 0)
+    (plant-sentinel! sc2 97 0)
+    (plant-sentinel! len64 113 0)
+    (expect-msg (beam len64 "1") "ERR_INVALID_ARG" "invalid beam score or length" "beam length at the ceiling")
+    (check (and (sentinel-kept? tokens 71 0) (sentinel-kept? parents 83 0)
+                (sentinel-kept? sc2 97 0) (sentinel-kept? len64 113 0))
+           "a refused beam length leaves every beam output byte untouched")
+    (ffi-write-i64 (ptr len0) 0 2147483646)
+    (checked (beam len32 "1"))
+    (check (= (ffi-read-i32 (ptr len32) 0) 2147483647) "next beam length reaches INT32_MAX")
+    (ffi-write-i64 (ptr len0) 0 2147483647)
+    (plant-sentinel! tokens 127 0)
+    (plant-sentinel! parents 139 0)
+    (plant-sentinel! sc2 149 0)
+    (plant-sentinel! len32 163 0)
+    (expect-msg (beam len32 "1") "ERR_INVALID_ARG" "next beam length exceeds i32 range" "next beam length past i32")
+    (check (and (sentinel-kept? tokens 127 0) (sentinel-kept? parents 139 0)
+                (sentinel-kept? sc2 149 0) (sentinel-kept? len32 163 0))
+           "a refused next length leaves every beam output byte untouched")))
+
 ;; Run all suites against one registry and reusable runtime state.
 (def main () -> i64 (!ffi !dyn !io)
   (let ((st (rt/rt-state-new 1)) (reg (samp/register-sampling-verbs! (rt/verb-registry-new))))
@@ -536,6 +668,9 @@
     (test-gaps st reg)
     (test-scalar-and-rank-limits st reg)
     (test-beam-length-limit st reg)
+
+    (test-wire-limits st reg)
+    (test-beam-limits st reg)
     (rt/rt-state-destroy! st)
     (print "[PASS] CPU sampling: greedy, temperature, repetition, filters, seeded distribution, grammar, beam, errors")
     0))

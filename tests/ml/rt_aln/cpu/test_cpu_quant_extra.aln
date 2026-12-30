@@ -468,6 +468,25 @@
     (ffi-write-f32 (p sw) 0 -1.0)
     (refused! reg st "QUANT_W8A8_GEMM" (append args (list "131071")) (list y) "invalid W8A8 scale")))
 
+;; The smallest nonzero f32 weight needs a UE8M0 code far below zero, so the
+;; encoder must clamp its block scale to code zero rather than wrap the byte.
+;; Decoding code one at that scale then gives its exact subnormal half.
+(def- test-mx-scale-floor ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((w (slot st (rt/DT-F32) (list 1 32))) (q (slot st (rt/DT-U8) (list 1 16)))
+         (s (slot st (rt/DT-U8) (list 1 1))) (d (slot st (rt/DT-F32) (list 1 32))))
+    (ffi-write-i32 (p w) 0 1)
+    (rt/rt-memset (p q) 255 16)
+    (ffi-write-u8 (p s) 0 255)
+    (call reg st "QUANT_MXFP4_ENCODE" (list (h w) (h q) (h s) "1" "32"))
+    (check-bytes (p s) 0 (list 0) "UE8M0 scale clamps to code zero")
+    (check-bytes (p q) 0 (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "subnormal weight rounds to zero at that scale")
+    (ffi-write-u8 (p q) 0 1)
+    (rt/rt-memset (p d) 255 128)
+    (call reg st "QUANT_MXFP4_DECODE" (list (h q) (h s) (h d) "1" "32"))
+    (check-f32 (p d) 0 (f32-bits->f64 2097152) "clamped scale decodes to the exact subnormal half")
+    (check-f32 (p d) 1 0.0 "clamped decode clears the next poisoned lane")
+    (check-f32 (p d) 31 0.0 "clamped decode clears the last poisoned lane")))
+
 ;; Run all codecs through dispatch, and free every remaining host tensor before printing success.
 (def main () -> i64 (!ffi !dyn !io)
   (let* ((st (rt/rt-state-new 1)) (reg (quant/register-quant-extra-verbs! (rt/verb-registry-new))))
@@ -487,6 +506,7 @@
     (test-errors reg st)
     (test-scale-limits reg st)
     (test-shape-limits reg st)
+    (test-mx-scale-floor reg st)
     (test-poisoned reg)
     (print "[PASS] Quantization validation and error paths")
     (rt/rt-state-destroy! st)

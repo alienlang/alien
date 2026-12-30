@@ -750,6 +750,203 @@
   (if (null names) 0
     (progn (sys-unlink (cat dir "/" (car names))) (unlink-all dir (cdr names)))))
 
+
+;; An error with exactly this code and message, so a later guard cannot
+;; stand in for the one under test.
+(def- exact-err ((r any) (code str) (msg str) (what str)) -> i64
+  (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)
+              (equal (rt/rterr-msg (cdr r)) msg)) what))
+
+;; Column specifications c0..c(n-1), all reading the same one-row tensor.
+(def- col-specs ((i i64) (n i64) (h i64) (acc (list str))) -> (list str)
+  (if (fx= i n) (reverse acc)
+    (col-specs (fx+ i 1) n h (cons (cat "c" (str i) ":INT32:" (str h)) acc))))
+
+;; The writer stops at 64 columns, 8388608 rows per group, a 128-byte
+;; name, and boolean bytes above one.
+(def- writer-edges ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/writer.parquet"))
+         (h (tensor! st (rt/DT-I32) 1 (bytes32 (list 7) (list))))
+         (name (s/repeat "n" 128))
+         (msg "too many columns, rows, or rows per group"))
+    (must-ok (verb st "PARQUET_WRITE" (append (list path "1" "uncompressed" "plain") (col-specs 0 64 h (list))))
+             "64 columns write")
+    (let* ((reader (open! st path))
+           (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "64 column schema"))
+           (n1 (check (s/starts-with schema "1 64 ") "64 columns stay in the schema")))
+      (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "64 column close")
+      (let ((n2 (exact-err (verb st "PARQUET_WRITE"
+                                  (append (list path "1" "uncompressed" "plain") (col-specs 0 65 h (list))))
+                           "ERR_INVALID_ARG" msg "65 columns refuse")))
+        (must-ok (verb st "PARQUET_WRITE" (list path "8388608" "uncompressed" "plain" (cat name ":INT32:" (str h))))
+                 "largest row group and name write")
+        (let* ((r2 (open! st path))
+               (col (must-ok (verb st "PARQUET_READ_COL" (list (str r2) name)) "128-byte name reads"))
+               (n3 (check (equal (tensor-bytes st col) (bytes32 (list 7) (list)))
+                          "128-byte name keeps its value")))
+          (must-ok (verb st "PARQUET_CLOSE" (list (str r2))) "name close")
+          (let* ((n4 (exact-err (verb st "PARQUET_WRITE"
+                                      (list path "8388609" "uncompressed" "plain" (cat "id:INT32:" (str h))))
+                                "ERR_INVALID_ARG" msg "a row group past 8388608 refuses"))
+                 (n5 (exact-err (verb st "PARQUET_WRITE"
+                                      (list path "1" "uncompressed" "plain" (cat name "n:INT32:" (str h))))
+                                "ERR_INVALID_ARG" "column name is empty or too long"
+                                "a 129-byte name refuses"))
+                 (good (tensor! st (rt/DT-BOOL) 2 (bytes8 (list 1 0) (list))))
+                 (bad (tensor! st (rt/DT-BOOL) 2 (bytes8 (list 1 2) (list)))))
+            (must-ok (verb st "PARQUET_WRITE" (list path "2" "uncompressed" "plain" (cat "b:BOOLEAN:" (str good))))
+                     "boolean one writes")
+            (let* ((r3 (open! st path))
+                   (bcol (must-ok (verb st "PARQUET_READ_COL" (list (str r3) "b")) "boolean reads"))
+                   (n6 (check (equal (tensor-bytes st bcol) (bytes8 (list 1 0) (list)))
+                              "boolean one and zero keep their values")))
+              (must-ok (verb st "PARQUET_CLOSE" (list (str r3))) "boolean close")
+              (let ((n7 (exact-err (verb st "PARQUET_WRITE"
+                                         (list path "2" "uncompressed" "plain" (cat "b:BOOLEAN:" (str bad))))
+                                   "ERR_INVALID_ARG" "BOOLEAN tensor holds a value other than 0 or 1"
+                                   "boolean two refuses")))
+                (sys-unlink path)
+                (rt/rt-state-destroy! st)
+                (sum-checks (list n1 n2 n3 n4 n5 n6 n7) 0)))))))))
+
+;; Batch requests, format versions, the smallest file, and path bytes
+;; each stop exactly where their guard says.
+(def- reader-edges ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/reader.parquet"))
+         (h (tensor! st (rt/DT-I32) 2 (bytes32 (list 3 4) (list))))
+         (plain (page 0 5 (data-head 1 0) (bytes32 (list 9) (list)) 4)))
+    (must-ok (verb st "PARQUET_WRITE" (list path "2" "uncompressed" "plain" (cat "id:INT32:" (str h))))
+             "reader write")
+    (let* ((reader (open! st path))
+           (b (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "1048576" "0,raw"))
+                       "largest batch request"))
+           (n1 (check (equal (nth 0 (s/split-ws b)) "2") "the largest request returns the file"))
+           (n2 (exact-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "1048577" "0,raw"))
+                          "ERR_INVALID_ARG" "invalid columnar batch range or projection count"
+                          "one row past the batch request refuses")))
+      (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "reader close")
+      (put! path (file1 plain 0 4 0 1 1 0 (tf-i32 1 2) (list) (list)))
+      (let* ((r2 (open! st path))
+             (col (must-ok (verb st "PARQUET_READ_COL" (list (str r2) "id")) "version two reads"))
+             (n3 (check (equal (tensor-bytes st col) (bytes32 (list 9) (list))) "version two keeps its value")))
+        (must-ok (verb st "PARQUET_CLOSE" (list (str r2))) "version close")
+        (put! path (file1 plain 0 4 0 1 1 0 (tf-i32 1 3) (list) (list)))
+        (let* ((n4 (exact-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                              "Parquet format version is missing or out of range" "version three refuses"))
+               (tiny (bytes-concat (list "PAR1" (bytes-u32 0) "PAR1"))))
+          (put! path (sub tiny 0 11))
+          (let ((n5 (exact-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                               "file is too short to be Parquet" "eleven bytes are too short")))
+            (put! path tiny)
+            (let* ((n6 (exact-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                                  "Parquet footer length is truncated or too large"
+                                  "twelve bytes reach the footer check"))
+                   (spaced (cat dir "/a b.parquet")))
+              (must-ok (verb st "PARQUET_WRITE" (list spaced "2" "uncompressed" "plain" (cat "id:INT32:" (str h))))
+                       "a space in a path writes")
+              (let* ((r3 (open! st spaced))
+                     (scol (must-ok (verb st "PARQUET_READ_COL" (list (str r3) "id")) "spaced reads"))
+                     (n7 (check (equal (tensor-bytes st scol) (bytes32 (list 3 4) (list)))
+                                "a space is not a control byte and the values survive")))
+                (must-ok (verb st "PARQUET_CLOSE" (list (str r3))) "spaced close")
+                (let ((n8 (exact-err (verb st "PARQUET_OPEN" (list (cat dir "/a" (bytes-byte 31) ".parquet")))
+                                     "ERR_INVALID_ARG" "Parquet path holds a control byte"
+                                     "byte 31 is a control byte")))
+                  (sys-unlink path)
+                  (sys-unlink spaced)
+                  (rt/rt-state-destroy! st)
+                  (sum-checks (list n1 n2 n3 n4 n5 n6 n7 n8) 0))))))))))
+
+;; A data page header with each encoding field spelled out.
+(def- enc-head ((enc i64) (defenc i64) (repenc i64)) -> str
+  (st-out (list (tf-i32 1 1) (tf-i32 2 enc) (tf-i32 3 defenc) (tf-i32 4 repenc))))
+
+;; Open one hand-built chunk and return its column read, closing either way.
+(def- read-pages ((st rt/RtState) (path str) (pages str) (data-off i64) (dict-off i64))
+    -> any (!io !ffi !fs !try)
+  (put! path (file1 pages 0 data-off dict-off 1 1 0 (tf-i32 1 1) (list) (list)))
+  (let* ((reader (open! st path)) (r (verb st "PARQUET_READ_COL" (list (str reader) "id"))))
+    (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "page close")
+    r))
+
+;; One plain value under the given data header.
+(def- plain-page ((header str)) -> str
+  (page 0 5 header (bytes32 (list 9) (list)) 4))
+
+;; A dictionary page followed by that plain page, so only the dictionary
+;; header can refuse the read.
+(def- dict-pages ((n i64) (enc i64)) -> str
+  (cat (page 2 7 (st-out (list (tf-i32 1 n) (tf-i32 2 enc))) (bytes32 (list 9) (list)) 4)
+       (plain-page (data-head 1 0))))
+
+;; Page kinds and encodings stop at their enum ceilings, dictionaries
+;; stop at their value ceiling, and RLE headers keep their stated range.
+(def- page-edges ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/pages.parquet"))
+         (dict-len (len (page 2 7 (st-out (list (tf-i32 1 1) (tf-i32 2 0))) (bytes32 (list 9) (list)) 4)))
+         (checks
+           (list
+             ;; Refusing every page of kind 3 is this module's rule; C reads v2 pages and calls this one, which has a v1
+             ;; header, invalid.
+             (exact-err (read-pages st path (page 3 5 (data-head 1 0) (bytes32 (list 9) (list)) 4) 4 0)
+                        "ERR_UNSUPPORTED" "data page v2 is not supported" "page type three is v2")
+             (exact-err (read-pages st path (page 4 5 (data-head 1 0) (bytes32 (list 9) (list)) 4) 4 0)
+                        "ERR_INVALID_ARG" "page type is missing or out of range" "page type four is corrupt")
+             ;; This module checks all three page encoding fields against the enum (0..10); C reads level encodings
+             ;; only when the column has levels, and reports data or dictionary encoding 11 as unsupported.
+             (exact-err (read-pages st path (plain-page (enc-head 10 3 3)) 4 0)
+                        "ERR_UNSUPPORTED" "unsupported Parquet page encoding" "data encoding ten is an enum")
+             (exact-err (read-pages st path (plain-page (enc-head 11 3 3)) 4 0)
+                        "ERR_INVALID_ARG" "data page encoding is missing or out of range"
+                        "data encoding eleven is corrupt")
+             (check (equal (tensor-bytes st (must-ok (read-pages st path (plain-page (enc-head 0 10 3)) 4 0)
+                                                     "definition encoding ten"))
+                           (bytes32 (list 9) (list)))
+                    "definition encoding ten fits a required page and keeps its value")
+             (exact-err (read-pages st path (plain-page (enc-head 0 11 3)) 4 0)
+                        "ERR_INVALID_ARG" "definition level encoding is missing or out of range"
+                        "definition encoding eleven is corrupt")
+             (check (equal (tensor-bytes st (must-ok (read-pages st path (plain-page (enc-head 0 3 10)) 4 0)
+                                                     "repetition encoding ten"))
+                           (bytes32 (list 9) (list)))
+                    "repetition encoding ten fits and keeps its value")
+             (exact-err (read-pages st path (plain-page (enc-head 0 3 11)) 4 0)
+                        "ERR_INVALID_ARG" "repetition level encoding is missing or out of range"
+                        "repetition encoding eleven is corrupt")
+             (exact-err (read-pages st path (dict-pages 1 10) (fx+ 4 dict-len) 4)
+                        "ERR_UNSUPPORTED" "only PLAIN dictionary pages are supported"
+                        "dictionary encoding ten is an enum")
+             (exact-err (read-pages st path (dict-pages 1 11) (fx+ 4 dict-len) 4)
+                        "ERR_INVALID_ARG" "dictionary encoding is missing or out of range"
+                        "dictionary encoding eleven is corrupt")
+             (exact-err (read-pages st path (dict-pages 8388608 0)
+                                    (fx+ 4 (len (page 2 7 (st-out (list (tf-i32 1 8388608) (tf-i32 2 0)))
+                                                      (bytes32 (list 9) (list)) 4))) 4)
+                        "ERR_INVALID_ARG" "dictionary page has the wrong length"
+                        "a full dictionary reaches its length check")
+             (exact-err (read-pages st path (dict-pages 8388609 0)
+                                    (fx+ 4 (len (page 2 7 (st-out (list (tf-i32 1 8388609) (tf-i32 2 0)))
+                                                      (bytes32 (list 9) (list)) 4))) 4)
+                        "ERR_UNSUPPORTED" "dictionary values exceeds the runtime limit"
+                        "one dictionary value more is unsupported")
+             (exact-err (pq/parquet-rle-decode (varint-out 67108864) 1 1)
+                        "ERR_INVALID_ARG" "RLE run is empty, overlong or truncated"
+                        "the largest RLE header reaches its run check")
+             (exact-err (pq/parquet-rle-decode (varint-out 67108865) 1 1)
+                        "ERR_INVALID_ARG" "RLE run header is missing or out of range"
+                        "one past the RLE header ceiling is corrupt")
+             (exact-err (pq/parquet-rle-decode (varint-out 0) 1 1)
+                        "ERR_INVALID_ARG" "RLE run header is missing or out of range"
+                        "an RLE header of zero is corrupt")
+             (exact-err (pq/parquet-rle-decode (varint-out 1) 1 1)
+                        "ERR_INVALID_ARG" "bit-packed groups are empty, overlong or truncated"
+                        "an RLE header of one reaches its group check"))))
+    (sys-unlink path)
+    (rt/rt-state-destroy! st)
+    (sum-checks checks 0)))
+
+
 ;; Run every case, then print the totals.
 (def- suite ((dir str)) -> i64 (!io !ffi !fs !try !dyn)
   (let* ((n (sum-checks
@@ -767,7 +964,10 @@
                     (m4-unsupported dir)
                     (m5-wide dir)
                     (gap-checks dir)
-                    (wave3-parquet-checks dir))
+                    (wave3-parquet-checks dir)
+                    (writer-edges dir)
+                    (reader-edges dir)
+                    (page-edges dir))
               0))
          (k (sum-checks (list (plain-lengths dir) (bool-smear dir (list 2 0 1) "first") (bool-smear dir (list 0 1 2) "last")) 0)))
     (progn

@@ -373,7 +373,9 @@
       (check! (eq (car r2) 'ok) "odd and even backslash runs plus max fixnum are valid")
       (check-eq! (io/sttensor-name (car (cdr r2))) "odd\\\"quote\\" "backslash and quote decoding"))
     (check-eq! (cdr (io/parse-st-header "{}" 0)) nil "no tensors")
-    (check! (eq (car (io/parse-st-header (cat "{\"" (bytes-concat (rep "n" 4096 nil)) "\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}") 4)) 'ok) "4096-byte name accepted")))
+    (let ((x (car (cdr (io/parse-st-header (cat "{\"" (bytes-concat (rep "n" 4096 nil)) "\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}") 4)))))
+      (check-eq! (list (len (io/sttensor-name x)) (io/sttensor-shape x) (io/sttensor-nbytes x))
+                 (list 4096 (list 4) 4) "4096-byte name accepted in full"))))
 
 ;; File-only dtypes still have exact header widths even without a corresponding host slot dtype.
 (def- test-file-only-dtypes! ((ds (list (pair str i64)))) -> bool
@@ -655,9 +657,11 @@
 ;; Uncovered: rank 8 accepted; object as metadata value refused (direct parser).
 (def- test-uncovered! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro !try)
   (let ((r (io/parse-st-header "{\"w\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}" 4)))
-    (check! (eq (car r) 'ok) "rank 8 accepted"))
+    (check-eq! (list (car r) (io/sttensor-shape (car (cdr r))) (io/sttensor-numel (car (cdr r))))
+               (list 'ok (list 1 1 1 1 1 1 1 1) 1) "rank 8 accepted in full"))
   (let ((r (io/parse-st-header "{\"__metadata__\":{\"x\":{\"a\":1}},\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" 4)))
-    (check! (eq (car r) 'err) "object as metadata value refused"))
+    (check-eq! r (rt/err-val "ERR_INVALID_ARG" "__metadata__ values must be strings")
+               "object as metadata value refused"))
   t)
 
 ;; One index entry per shard, newest first for the caller to reverse.
@@ -696,7 +700,9 @@
     (check! (and (eq (car long) 'err) (equal (rt/rterr-code (cdr long)) "ERR_INVALID_ARG")
                  (equal (rt/rterr-msg (cdr long)) "unsafe or invalid shard filename in weight_map"))
             "a shard name of 256 bytes does not fit")
-    (check! (eq (car (io/parse-st-header (cat "{\"x\":" tensor "}") 4)) 'ok) "a plain tensor name fits")
+    (check-eq! (let ((x (car (cdr (io/parse-st-header (cat "{\"x\":" tensor "}") 4)))))
+                 (list (io/sttensor-name x) (io/sttensor-shape x) (io/sttensor-nbytes x)))
+               (list "x" (list 4) 4) "a plain tensor name fits with its tensor intact")
     (check! (and (eq (car nul) 'err) (equal (rt/rterr-code (cdr nul)) "ERR_INVALID_ARG")
                  (equal (rt/rterr-msg (cdr nul))
                         "tensor name is longer than 4096 bytes or holds U+0000"))
@@ -714,6 +720,72 @@
         (ok! e "ST_CLOSE" (list f)))
       (free! e h))))
 
+;; A distinct tensor name of exactly n bytes.
+(def- wide-name ((i i64) (n i64)) -> str
+  (let ((prefix (cat "t" (str i) "-")))
+    (cat prefix (s/repeat "a" (fx- n (len prefix))))))
+
+;; Header members i..15, where the last name has last bytes and the rest have 4096.
+(def- wide-members ((i i64) (last i64) (acc (list str))) -> (list str)
+  (if (fx= i 16) (reverse acc)
+    (wide-members (fx+ i 1) last
+      (cons (cat "\"" (wide-name i (if (fx= i 15) last 4096))
+                 "\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}") acc))))
+
+;; The LIST reply budget ends on a whole entry. Fifteen full names leave room
+;; for a 3866-byte last name, and one byte more moves that entry to the next page.
+(def- list-budget! ((e Env) (last i64) (want-head str) (want-len i64) (label str)) -> bool (!ffi !dyn !fs)
+  (let ((path (p e "wide.safetensors")))
+    (spit! path (stc/st-frame (cat "{" (string-join (wide-members 0 last nil) ",") "}") ""))
+    (let* ((f (head (ok! e "ST_OPEN" (list path))))
+           (reply (ok! e "ST_LIST" (list f "0" "16"))))
+      (check-eq! (list (sub reply 0 5) (len reply)) (list want-head want-len) label)
+      (ok! e "ST_CLOSE" (list f))
+      t)))
+
+;; Empty-shape prefixes, the id block ceiling, the smallest index file, plain
+;; protocol punctuation, and the exact LIST reply budget.
+(def- test-format-edges! ((e Env)) -> bool (!ffi !dyn !fs)
+  (let ((fits (io/parse-st-header
+                "{\"a\":{\"dtype\":\"U8\",\"shape\":[3,5,17,257,641,65537,6700417,0],\"data_offsets\":[0,0]}}" 0))
+        (past (io/parse-st-header
+                "{\"a\":{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296,0],\"data_offsets\":[0,0]}}" 0)))
+    (check-eq! (list (car fits) (io/sttensor-shape (car (cdr fits)))
+                     (io/sttensor-numel (car (cdr fits))) (io/sttensor-nbytes (car (cdr fits))))
+               (list 'ok (list 3 5 17 257 641 65537 6700417 0) 0 0)
+               "an empty prefix of 2^64-1 fits with its shape intact")
+    (check-eq! past (rt/err-val "ERR_INVALID_ARG" "shape product overflows")
+               "a later zero cannot hide a prefix of 2^64"))
+  (check-eq! (io/safetensors-id-block 8796093021952) 576460752286646273
+             "the last generation still owns an id block")
+  (check-eq! (io/safetensors-id-block 8796093022208) 0
+             "the next generation has no id block to wrap into")
+  (let ((path (p e "tiny.index.json")))
+    (spit! path "{")
+    (check-eq! (call! e "ST_OPEN_INDEX" (list path))
+               (rt/err-val "ERR_INVALID_ARG" "file size is outside the accepted range")
+               "a one-byte index is too small before it is JSON")
+    (spit! path "{}")
+    (check-eq! (call! e "ST_OPEN_INDEX" (list path))
+               (rt/err-val "ERR_INVALID_ARG" "index JSON must contain a weight_map")
+               "a two-byte index reaches the schema check"))
+  (let ((path (p e "plain.safetensors")))
+    (spit! path (stc/st-frame
+                  (cat "{\"a.b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},"
+                       "\"a_b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]},"
+                       "\"a/b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[2,3]},"
+                       "\"a-b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[3,4]}}")
+                  "wxyz"))
+    (let ((f (head (ok! e "ST_OPEN" (list path)))))
+      (check-eq! (ok! e "ST_LIST" (list f "0" "9"))
+                 "4 4 0:a.b:U8:1:1 1:a_b:U8:1:1 2:a/b:U8:1:1 3:a-b:U8:1:1"
+                 "dots, underscores, slashes and dashes stay plain in LIST")
+      (ok! e "ST_CLOSE" (list f))))
+  (list-budget! e 3866 "16 16" 65477 "a LIST entry that exactly fills the reply budget stays")
+  ;; This module keeps 64 bytes of the 65536-byte reply buffer in reserve; C sets aside only the header and still
+  ;; fits 3867.
+  (list-budget! e 3867 "16 15" 61600 "one byte more moves the last LIST entry to the next page (module reserve)"))
+
 ;; Run the file tests in a private directory under /tmp, which the guard allows.
 (def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
   (let* ((cr (io/register-safetensors-context! (rt/verb-registry-new)))
@@ -723,6 +795,7 @@
     (test-round-trip! e)
     (test-uncovered! e)
     (test-boundaries! e)
+    (test-format-edges! e)
     (test-save-batches! e)
     (test-slices! e)
     (test-hostile! e)

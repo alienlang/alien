@@ -575,6 +575,26 @@
     (exact-error (gg/save-verb st (list path "--meta" "nest" (cat (s/repeat "array:" 33) "u8") "0")) code
                  "invalid GGUF metadata key, type, or count" "save array depth 33")))
 
+;; A string declared at the header cap gets as far as the short-file check, while
+;; one byte more is refused as a string. Float text may start with 9 or a dot,
+;; but the byte after 9 is not a numeric start.
+(def- header-and-float-edges ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (bytes-write-file (cat (hdr 3 0 1) (kv "x" 8 (bytes-u64 67108864))) path 384)
+  (exact-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT"
+               "truncated GGUF directory or header limit exceeded"
+               "metadata string declared at the header cap")
+  (bytes-write-file (cat (hdr 3 0 1) (kv "x" 8 (bytes-u64 67108865))) path 384)
+  (exact-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "invalid GGUF string length"
+               "metadata string declared past the header cap")
+  (need (gg/save-verb st (list path "--meta" "nine" "f64" "9.5" "--meta" "dot" "f64" ".25"))
+        "save floats starting with 9 and a dot")
+  (let ((id (str (need (gg/open-verb st (list path)) "reopen float starts"))))
+    (check-meta st id "nine" 12 9.5)
+    (check-meta st id "dot" 12 0.25)
+    (need (gg/close-verb st (list id)) "close float starts"))
+  (exact-error (gg/save-verb st (list path "--meta" "x" "f64" ":.5")) "ERR_INVALID_ARG"
+               "invalid GGUF float metadata" "a colon does not start a float"))
+
 ;; Integer widths, bool spelling, scalar shape and plain u8 use independent guards.
 ;; Each pair pins its rejecting guard with the exact diagnostic.
 (def- save-scalar-int-bounds ((st rt/RtState) (path str)) -> i64 !ffi
@@ -676,6 +696,7 @@
     (test-size-limits st path)
     (read-boundaries st path)
     (save-boundaries st path)
+    (header-and-float-edges st path)
     (save-scalar-int-bounds st path)
     (save-errors st path)
     (streaming st path)

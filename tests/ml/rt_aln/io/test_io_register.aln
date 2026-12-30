@@ -331,6 +331,13 @@
                       "4096-byte root list: wrong path diagnostic"))))
       (t-unsetenv "ALIEN_ML_PATH_ROOTS"))))
 
+;; Exactly two dots name the parent. Three dots pass the lexical check,
+;; so the lexical check cannot use a prefix test without its width guard.
+(def- parent-component () -> bool
+  (check (not (pg/path-validate "..")) "a parent component is not a file name")
+  (check (pg/path-validate "...") "three dots are not a parent component")
+  (check (not (pg/path-validate "a/..")) "a trailing parent component is refused"))
+
 ;; Teardown must close handles left open through both GGUF and the ST alias.
 (def- suite ((root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
   (dolist (name (list "TMPDIR" "ALIEN_ML_PATH_ROOTS"))
@@ -355,6 +362,7 @@
         (reserved-names r st root h)
         (path-boundaries root)
         (path-suffixes root)
+        (parent-component)
         (root-list-boundary)
         (without-session r st root h)
         (shared-dirs r st root h)

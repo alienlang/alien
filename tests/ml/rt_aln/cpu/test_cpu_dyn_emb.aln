@@ -440,6 +440,46 @@
     (same "wide row update" (cdr (snapshot st h)) (repeat-lane dim 1.625 (list)))
     (same "destroy wide table" (request st "DYN_EMB_DESTROY" (list h)) 0)))
 
+;; Creates a one-row table with the given limit token and init scale, then
+;; inserts a seeded row and checks all five lanes against the independent
+;; row oracle for the expected scale. Merely creating the table wouldn't
+;; show whether the parsed scale was stored accurately.
+(def- create-ok ((st rt/RtState) (limit str) (scale str) (want f64)) -> bool !ffi
+  (let* ((h (request st "DYN_EMB_CREATE" (list limit "5" "f32" "lru" scale "7")))
+         (ids (ints st (list 42) t)) (offs (ints st (list 0 1) nil))
+         (row (ref/dyn-emb-init-row (ref/dyn-emb-config 1 5 'f32 'lru want 7) 42)))
+    (same "hex scale seeds the expected row" (pooled st (list h ids offs 0 1) (list 1 5))
+          (list (at row 0) (at row 1) (at row 2) (at row 3) (at row 4)))
+    (same "destroy boundary table" (request st "DYN_EMB_DESTROY" (list h)) 0)))
+
+;; The signed wire integer ends exactly at i64, in all three words of the
+;; check, and the hex float spelling needs a digit after its prefix and
+;; accepts only real hex letters. A limit that parses but can't name a table
+;; earns the argument error, which is how these cases tell the checks apart.
+(def- case-wire-limits ((st rt/RtState)) -> bool !ffi
+  (let ((bad "bad DYN_EMB_CREATE args") (args "invalid DYN_EMB_CREATE args")
+        (create (lambda (limit scale) (list limit "1" "f32" "lru" scale "7"))))
+    (rejects st "DYN_EMB_CREATE" (create "9223372036854775807" "0") "ERR_INVALID_ARG" args)
+    (rejects st "DYN_EMB_CREATE" (create "-9223372036854775808" "0") "ERR_INVALID_ARG" args)
+    (rejects st "DYN_EMB_CREATE" (create "9223372036854775808" "0") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "-9223372036854775809" "0") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "9223372041149743104" "0") "ERR_PARSE" bad)
+    ;; The accepted spellings cover both letter cases and the last decimal
+    ;; digit. A one-bit subnormal scale rounds to f32 zero, so its row is
+    ;; the zero row rather than a row for a scale it doesn't name.
+    (create-ok st "1" "0x3FA0000000000000" 0.03125)
+    (create-ok st "1" "0x3Fa0000000000000" 0.03125)
+    (create-ok st "1" "0x3Ff9000000000000" 1.5625)
+    (create-ok st "1" "0x1" 0.0)
+    ;; Every character sitting just outside a hex digit range is refused.
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3F/0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3F:0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3F@0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3FG0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3F`0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x3Fg0000000000000") "ERR_PARSE" bad)
+    (rejects st "DYN_EMB_CREATE" (create "1" "0x") "ERR_PARSE" bad)))
+
 ;; Run a fixture with independent slots, handles, and ownership.
 (defmacro with-state (fixture &rest args)
   `(let ((st# (rt/rt-state-new 1)))
@@ -467,6 +507,7 @@
   (case-session-churn)
   (with-state case-cuda)
   (with-state case-wide)
+  (with-state case-wire-limits)
   (with-state case-session-wrappers)
-  (print "PASS cpu.dyn_emb: 16 fixtures; 200 automatic session teardowns, 0 leaked FFI handles")
+  (print "PASS cpu.dyn_emb: 17 fixtures; 200 automatic session teardowns, 0 leaked FFI handles")
   0)
