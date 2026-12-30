@@ -34,8 +34,8 @@
   ;; Complete stored schema payload format version (ADSC v1).
   (def- ADSC-VERSION () -> i64 1)
 
-  ;; "ADSC" and version 1 as one little-endian word, so decoders test both with one load.
-  (def- ADSC-HEADER () -> i64 5424497729)
+  ;; "ADSC" and ADSC-VERSION as one little-endian word, so decoders test both with one load.
+  (def- ADSC-HEADER () -> i64 (fx+ 1129530433 (fxshl (ADSC-VERSION) 32)))
 
   ;; Write-batch frame payload format version (ADMW v1).
   (def ADMW-VERSION () -> i64 1)
@@ -46,14 +46,14 @@
   ;; Migrate frame payload format version (ADMM v1).
   (def- ADMM-VERSION () -> i64 1)
 
-  ;; "ADMM" and version 1 as one little-endian word.
-  (def- ADMM-HEADER () -> i64 5591876673)
+  ;; "ADMM" and ADMM-VERSION as one little-endian word.
+  (def- ADMM-HEADER () -> i64 (fx+ 1296909377 (fxshl (ADMM-VERSION) 32)))
 
   ;; Row-checkpoint segment payload format version (ADRS v1).
   (def- ADRS-VERSION () -> i64 1)
 
-  ;; "ADRS" and version 1 as one little-endian word.
-  (def- ADRS-HEADER () -> i64 5692867649)
+  ;; "ADRS" and ADRS-VERSION as one little-endian word.
+  (def- ADRS-HEADER () -> i64 (fx+ 1397900353 (fxshl (ADRS-VERSION) 32)))
 
   ;; Typed codec errors with constant messages and stable integer codes (1..3).
   (data CodecErr
@@ -266,13 +266,7 @@
 
   ;; Map ColDef symbol type to canonical byte tag (0..4), or -1 if unsupported.
   (def- col-type-tag ((ty sym)) -> i64
-    (cond
-      ((or (eq ty 'i64) (eq ty 'int)) 0)
-      ((or (eq ty 'f64) (eq ty 'real)) 1)
-      ((eq ty 'bool) 2)
-      ((or (eq ty 'str) (eq ty 'text)) 3)
-      ((eq ty 'bytes) 4)
-      (t -1)))
+    (fx- (val/col-type-byte ty) 1))
 
   ;; Map canonical byte tag (0..4) back to ColDef symbol type, or nil if invalid.
   (def- tag-to-col-type ((tag i64)) -> (? sym)

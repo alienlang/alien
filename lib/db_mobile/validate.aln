@@ -5,7 +5,7 @@
   (export MAX-ROW-BYTES MAX-WRITE-BATCH-ROWS MAX-TABLES
     MAX-COLS MAX-LOCAL-STRUCTS MAX-TABLE-ROWS row-base-bytes ROW-HEADER-BYTES SYNC-ROW-OVERHEAD SYNC-REG-OVERHEAD
     SyncGran SyncLocal SyncCell SyncRow
-    ColKind ColInt ColReal ColBool ColStr ColBytes col-kind-of
+    ColKind ColInt ColReal ColBool ColStr ColBytes col-type-byte col-kind-of
     ColLimit make-collimit collimit-has-max-bytes collimit-max-bytes collimit-has-int-range collimit-min-int
     collimit-max-int col-limit-none col-limit-bytes col-limit-int-range
     MobileIndex make-mobileindex mobileindex-def mobileindex-unique mobileindex-def-version
@@ -145,7 +145,7 @@
   (def col-limit-int-range ((lo i64) (hi i64)) -> ColLimit (make-collimit nil 0 t lo hi))
 
   ;; Resolve schema aliases to the canonical fingerprint tag, or 0 if unsupported.
-  (def- col-type-byte ((ty sym)) -> i64
+  (def col-type-byte ((ty sym)) -> i64
     (cond
       ((or (eq ty 'i64) (eq ty 'int)) 1)
       ((or (eq ty 'f64) (eq ty 'real)) 2)

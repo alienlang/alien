@@ -109,14 +109,27 @@
               (fx= (lg/frame-end fr) (len f))))
         (_ nil))))
 
-  ;; Group 16: a seed 0 frame must stay invalid under an empty salt, the salted one decodes.
+  ;; True iff adml-next rejects raw[off] with salt as an invalid frame header.
+  (def- next-hdr-invalid-p ((raw str) (off i64) (salt str) (exp i64)) -> bool
+    (match (lg/adml-next raw off salt exp)
+      ((lg/NextInvalid r) (equal r "frame header invalid"))
+      (_ nil)))
+
+  ;; Group 16: seed 0 and negative offsets stay invalid with valid or wrong-length salts; valid offset 0 decodes.
   (def g-gap-seed () -> bool
     (let* ((f (frame (salt-a) 1 5 "x")) (f0 (raw-seed-frame 1 1 (bytes-u64 5) "x")))
       (and (match (lg/adml-next f 0 (salt-a) 5) ((lg/NextFrame _) t) (_ nil))
-           (match (lg/adml-next f 0 "" 5) ((lg/NextInvalid r)
-                                          (equal r "frame header invalid")) (_ nil))
-           (match (lg/adml-next f0 0 "" 5) ((lg/NextInvalid r)
-                                           (equal r "frame header invalid")) (_ nil))
+           (next-hdr-invalid-p f 0 "" 5)
+           (next-hdr-invalid-p f 0 "1234567" 5)
+           (next-hdr-invalid-p f 0 "123456789" 5)
+           (next-hdr-invalid-p f -1 (salt-a) 5)
+           (next-hdr-invalid-p f -1 "" 5)
+           (next-hdr-invalid-p f -1 "1234567" 5)
+           (next-hdr-invalid-p f -1 "123456789" 5)
+           (next-hdr-invalid-p f -1152921504606846976 (salt-a) 5)
+           (next-hdr-invalid-p f -1152921504606846976 "" 5)
+           (next-hdr-invalid-p f0 0 "" 5)
+           (next-hdr-invalid-p f0 -1 "" 5)
            (match (lg/adml-next f0 0 (salt-a) 5) ((lg/NextInvalid _) t) (_ nil)))))
 
   ;; Group 17: a stored LSN above the expected one is nonconsecutive, the matching LSN must decode.
