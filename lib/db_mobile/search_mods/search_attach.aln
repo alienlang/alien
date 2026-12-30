@@ -41,7 +41,7 @@
     mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks
     mseg-take-k-pref12 mseg-take-k-exact mseg-take-k-prefix
     mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats mseg-reopen-stats-single
-    doc-stride pad4-len uvarint-hdr-len common-prefix-len)
+    doc-stride pad4-len uvarint-hdr-len)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -207,11 +207,6 @@
   (def- all-zero-p ((raw ext-bytes) (i i64) (end i64)) -> bool
     (or (fx>= i end) (and (fx= (ext-bytes-u8-at raw i) 0) (all-zero-p raw (fx+ i 1) end))))
 
-  ;; Common byte prefix length of strings a and b (100% tail-recursive).
-  (def common-prefix-len ((a str) (b str) (i i64) (lim i64)) -> i64
-    (if (or (fx>= i lim) (not (fx= (char-code-at a i) (char-code-at b i))))
-      i
-      (common-prefix-len a b (fx+ i 1) lim)))
 
   ;; ---------------------------------------------------------------------------
   ;; Document Table Rows
@@ -318,16 +313,18 @@
         (let ((gap (fxor (fxand w 127) (fxshr (fxand w 32512) 1))) (fm (fxshr (fxand w 8323072) 16)))
           (if (and (fx>= gap 128) (fx= (i64-popcnt fm) 1) (fx<= fm max-mask))
             (fxor (fxshl (fx+ pos 4) 32) gap)
-            (skip-long-post s pos end max-mask max-tf)))
+            (skip-long-post s pos end max-mask max-tf nil)))
         (let* ((fm (fxand (fxshr w 8) 127)) (k (i64-popcnt fm)))
           (if (and (fx= (fxand more (if (fx= k 1) 8421504 -1)) 0) (fx> k 0) (fx<= k 2) (fx<= fm max-mask))
             (fxor (fxshl (fx+ (fx+ pos 2) k) 32) (fxand w 127))
-            (skip-long-post s pos end max-mask max-tf))))))
+            (skip-long-post s pos end max-mask max-tf nil))))))
 
-  ;; Cold part of `skip-post` for a posting with a varint of several bytes or many TFs.
-  (def- skip-long-post ((s str) (pos i64) (end i64) (max-mask i64) (max-tf i64)) -> i64
-    (let* ((d (str-uv s pos end 0 0)) (m (if (fx< d 0) -1 (str-uv s (uv-end d) end 0 0))) (fm (uv-val m)))
-      (if (or (fx< fm 1) (fx> fm max-mask))
+  ;; Cold part of `skip-post` for a posting with a varint of several bytes or many TFs. With `any` it skips only the TFs
+  ;; of known fields, whatever their size or the rest of the mask.
+  (def- skip-long-post ((s str) (pos i64) (end i64) (max-mask i64) (max-tf i64) (any bool)) -> i64
+    (let* ((d (str-uv s pos end 0 0)) (m (if (fx< d 0) -1 (str-uv s (uv-end d) end 0 0)))
+           (fm (if any (fxand (uv-val m) max-mask) (uv-val m))))
+      (if (or (fx< m 0) (and (not any) (or (fx< fm 1) (fx> fm max-mask))))
         -1
         (let ((p (skip-tfs s (uv-end m) end fm max-tf))) (if (fx< p 0) -1 (fxor (fxshl p 32) (uv-val d)))))))
 
@@ -595,16 +592,11 @@
 
   ;; Decode entry tgt of a block of the ordinals from base on, whose entry j starts at pos behind the term prev, failing closed on
   ;; corruption (100% tail-recursive).
-  (def- scan-to-term ((v SearchSegView) (raw ext-bytes) (end i64) (base i64) (j i64) (tgt i64) (pos i64) (prev str))
-      -> (? (pair str TermInfo))
-    (bind (p h) (entry-head raw pos end j (len prev))
-      (let* ((d (if (fx< p 0) -1 (su/read-uv raw (fx+ p (head-slen h)) end 0 0))) (o (next-uv raw d end)) (n (next-uv raw o end)))
-        (cond
-          ((fx< n 0) nil)
-          ((fx< j tgt) (scan-to-term v raw end base (fx+ j 1) tgt (uv-end n) (entry-term raw p h prev)))
-          (t
-           (cons (entry-term raw p h prev)
-                 (make-terminfo (fx+ base j) (uv-val d) (uv-val o) (uv-val n) (searchsegview-crc v) raw)))))))
+  (def- scan-to-term ((v SearchSegView) (base i64) (j i64) (tgt i64) (pos i64) (prev str)) -> (? (pair str TermInfo))
+    (bind (info tm e) (decode-entry v pos j (fx+ base j) (len prev) prev)
+      (cond ((null info) nil)
+            ((fx< j tgt) (scan-to-term v base (fx+ j 1) tgt (fxshr e 21) tm))
+            (t (cons tm info)))))
 
   ;; O(1) block lookup + <= 16 bounds-safe decode returning (term . TermInfo) for term ordinal ord (nil if OOB).
   (def search-seg-view-term-at ((v SearchSegView) (ord i64)) -> (? (pair str TermInfo))
@@ -613,7 +605,7 @@
       (let ((s (blk-scan v (fxshr ord 4))) (j (fxand ord 15)))
         (if (or (fx< s 0) (fx>= j (fxand s 31)))
           nil
-          (scan-to-term v (searchsegview-raw v) (searchsegview-block-index-off v) (fx- ord j) 0 j (fxshr s 5) "")))))
+          (scan-to-term v (fx- ord j) 0 j (fxshr s 5) "")))))
 
   ;; Ordinal of the entry of block b that `scan-blk` found as r, or the end of the block if it found none.
   (def- blk-ord ((v SearchSegView) (b i64) (r i64)) -> i64
@@ -881,15 +873,22 @@
                            ((t2 !i32-vec) (check-list t1 dk (fx+ pd off) ts cnt nd w gen tcnt -1 0)))
                       (if (fx= (i32-vec-ref t2 nd) 0) nil (check-pref12 v raw dk (fx+ p 1) next end pref t2))))))))))))
 
+  ;; Why a stored segment's envelope is not one this reader opens, or nil when its length, magic, version and (when
+  ;; asked) trailing CRC are right. The order matters: callers report the first of these that is wrong.
+  (def- envelope-err ((raw ext-bytes) (n i64) (lo i64) (hi i64) (magic str) (version i64) (crc bool))
+      -> (? SearchSegErr)
+    (cond ((or (fx< n lo) (fx> n hi)) (SsegBadLength))
+          ((not (ext-bytes-eq-str-at raw 0 magic)) (SsegBadMagic))
+          ((not (fx= (ext-bytes-u32-at raw 4) version)) (SsegBadVersion))
+          ((and crc (not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4))))) (SsegBadCrc))
+          (t nil)))
+
   ;; Shared ADMF v1 header & section-bounds parser over ext-bytes (optional inner CRC check when check-crc is true).
   (def- open-admf-view-impl ((raw ext-bytes) (host-mapped bool) (check-crc bool)) -> (res/Result SearchSegView SearchSegErr)
-    (let ((n (ext-bytes-len raw)))
+    (let* ((n (ext-bytes-len raw))
+           (bad (envelope-err raw n (ADMF-MIN-BYTES) (ADMF-MAX-BYTES) "ADMF" (ADMF-VERSION) check-crc)))
       (cond
-        ((or (fx< n (ADMF-MIN-BYTES)) (fx> n (ADMF-MAX-BYTES))) (res/Err (SsegBadLength)))
-        ((not (ext-bytes-eq-str-at raw 0 "ADMF")) (res/Err (SsegBadMagic)))
-        ((not (fx= (ext-bytes-u32-at raw 4) (ADMF-VERSION))) (res/Err (SsegBadVersion)))
-        ((and check-crc (not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))))
-         (res/Err (SsegBadCrc)))
+        ((not (null bad)) (res/Err bad))
         (t
          (let* ((h (ext-bytes-to-str raw 0 (ADMF-HEADER-BYTES))) (nf (bytes-u32-at h 8)) (flags (bytes-u32-at h 12))
                 (nd (bytes-u32-at h 16)) (nt (bytes-u32-at h 20)) (nb (bytes-u32-at h 24)) (np12 (bytes-u32-at h 28))
@@ -1082,12 +1081,10 @@
 
   ;; Decode and fail-closed validate an ADMD v1 deletion segment directly from ext-bytes.
   (def search-del-decode-ext ((raw ext-bytes)) -> (res/Result SearchDelRec SearchSegErr)
-    (let ((n (ext-bytes-len raw)))
+    (let* ((n (ext-bytes-len raw))
+           (bad (envelope-err raw n (ADMD-MIN-BYTES) (ADMD-MAX-BYTES) "ADMD" (ADMD-VERSION) t)))
       (cond
-        ((or (fx< n (ADMD-MIN-BYTES)) (fx> n (ADMD-MAX-BYTES))) (res/Err (SsegBadLength)))
-        ((not (ext-bytes-eq-str-at raw 0 "ADMD")) (res/Err (SsegBadMagic)))
-        ((not (fx= (ext-bytes-u32-at raw 4) (ADMD-VERSION))) (res/Err (SsegBadVersion)))
-        ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4)))) (res/Err (SsegBadCrc)))
+        ((not (null bad)) (res/Err bad))
         (t
          (let* ((tid (seg/read-u60-ext raw 8)) (dver (seg/read-u60-ext raw 16)) (sid (seg/read-u60-ext raw 24))
                 (nd (ext-bytes-u32-at raw 32)) (dcnt (ext-bytes-u32-at raw 36)) (acnt (ext-bytes-u32-at raw 40))
@@ -1120,18 +1117,13 @@
         ((win-low pos end base lim)
          (count-dels raw (fx+ base pos) (window raw (fx+ base pos) lim) 0 lim left max-mask bm nd extra prev acc))
         (t
-         (let* ((x (skip-post s pos end max-mask 4294967296)) (r (if (fx< x 0) (skip-any-post s pos end max-mask) x))
+         (let* ((x (skip-post s pos end max-mask 4294967296)) (r (if (fx< x 0) (skip-long-post s pos end max-mask 4294967296 t) x))
                 (ord (fx+ (fx+ prev 1) (uv-val r))))
            (if (fx< r 0)
              -1
              (let ((gone (if (fx< ord nd) (del-bit-p bm nd ord) (and (not (null extra)) (has extra ord)))))
                (count-dels raw base s (uv-end r) lim (fx- left 1) max-mask bm nd extra ord (if gone (fx+ acc 1) acc)))))))))
 
-  ;; Cold variant of `skip-post` that skips only the TFs of known fields, whatever their size.
-  (def- skip-any-post ((s str) (pos i64) (end i64) (max-mask i64)) -> i64
-    (let* ((d (str-uv s pos end 0 0)) (m (if (fx< d 0) -1 (str-uv s (uv-end d) end 0 0)))
-           (p (if (fx< m 0) -1 (skip-tfs s (uv-end m) end (fxand (uv-val m) max-mask) 4294967296))))
-      (if (fx< p 0) -1 (fxor (fxshl p 32) (uv-val d)))))
 
   ;; Count each term's deleted postings and return the counts and their i64 sum, or sum -1 on damage. One term's count fits i32,
   ;; but overlapping spans can make the sum larger. Reuse the preceding count for exactly the same span and DF (tail-recursive).
@@ -1328,13 +1320,22 @@
   (def- ord-pk ((v SearchSegView) (ord i64)) -> i64
     (i61-at (searchsegview-raw v) (fx+ (searchsegview-doc-table-off v) (fx* ord (doc-stride (searchsegview-nfields v))))))
 
-  ;; Add live PKs from the checked ordinals ords into acc (100% tail-recursive).
+  ;; Live PKs of the checked ordinals: at most k of them in front of reversed `pks` when k >= 0, else all of them
+  ;; in the set `acc` (100% tail-recursive).
+  (def- mseg-ords-pks ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64)) (k i64)
+                       (pks (list i64)) (acc (map i64 bool))) -> (values (list i64) (map i64 bool))
+    (if (or (null ords) (fx= k 0))
+      (values pks acc)
+      (let ((gone (mseg-is-deleted-p att ov-del (car ords)))
+            (pk (ord-pk (searchsegattached-view att) (car ords))))
+        (mseg-ords-pks att ov-del (cdr ords) (if (or gone (fx< k 0)) k (fx- k 1))
+                       (if (or gone (fx< k 0)) pks (cons pk pks))
+                       (if (or gone (fx>= k 0)) acc (put acc pk t))))))
+
+  ;; Add live PKs from the checked ordinals ords into acc.
   (def- mseg-add-ords ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64))
                        (acc (map i64 bool))) -> (map i64 bool)
-    (if (null ords)
-      acc
-      (mseg-add-ords att ov-del (cdr ords)
-                     (if (mseg-is-deleted-p att ov-del (car ords)) acc (put acc (ord-pk (searchsegattached-view att) (car ords)) t)))))
+    (bind (_pks out) (mseg-ords-pks att ov-del ords -1 nil acc) out))
 
   ;; Collect live PKs matching exact term tm from SegMapped into acc.
   (def mseg-add-exact-pks ((att SearchSegAttached) (ov-del (map i64 bool)) (tm str)
@@ -1371,13 +1372,10 @@
       acc
       (bind (_pks out) (walk-range att ov-del ti hi -1 (fxand ti -16) 0 0 0 nil acc) out)))
 
-  ;; Take at most k live ascending PKs from the checked ordinals ords (100% tail-recursive).
+  ;; Take at most k live ascending PKs from the checked ordinals ords.
   (def- mseg-take-k-ords ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64)) (k i64)
                           (acc (list i64))) -> (list i64)
-    (cond
-      ((or (null ords) (fx<= k 0)) (reverse acc))
-      ((mseg-is-deleted-p att ov-del (car ords)) (mseg-take-k-ords att ov-del (cdr ords) k acc))
-      (t (mseg-take-k-ords att ov-del (cdr ords) (fx- k 1) (cons (ord-pk (searchsegattached-view att) (car ords)) acc)))))
+    (bind (pks _acc) (mseg-ords-pks att ov-del ords (if (fx< k 0) 0 k) acc (map)) (reverse pks)))
 
   ;; Collect up to k live ascending PKs for 1/2-cp prefix pref from SegMapped.
   (def mseg-take-k-pref12 ((att SearchSegAttached) (ov-del (map i64 bool)) (pref str) (k i64)) -> (list i64)

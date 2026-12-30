@@ -840,22 +840,14 @@
             (values t nstr nbytes)
             (values nil "" 0))))))
 
-  ;; Validate layer-0 CSR neighbors `l0-nbr[p..end)` for node `u` in O(deg) using stamp array `seen` (sentinel `seen[n]`).
-  (def- certify-l0-nbrs-fast ((l0-nbr str) (p i64) (end i64) (u i64) (n i64) (seen !i32-vec)) -> !i32-vec
-    (if (fx>= p end)
-      seen
-      (let ((v (bytes-u32-at l0-nbr p)))
-        (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx= (i32-vec-ref seen v) u))
-          (i32-vec-set seen n -2)
-          (certify-l0-nbrs-fast l0-nbr (fx+ p 4) end u n (i32-vec-set seen v u))))))
-
-  ;; Validate upper-layer CSR neighbors `up-nbr[p..end)` for node `u` at `layer` in O(deg) using stamp `tag` (tail-rec).
+  ;; Validate the CSR neighbors `up-nbr[p..end)` of node `u` at `layer` in O(deg) using stamp `tag`. A layer-0
+  ;; neighbor can sit at any level, so that layer reads no levels at all (tail-rec).
   (def- certify-up-nbrs-fast ((levels str) (up-nbr str) (p i64) (end i64) (u i64) (n i64) (layer i64)
                               (tag i64) (seen !i32-vec)) -> !i32-vec
     (if (fx>= p end)
       seen
       (let ((v (bytes-u32-at up-nbr p)))
-        (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx< (at levels v) layer) (fx= (i32-vec-ref seen v) tag))
+        (if (or (fx< v 0) (fx>= v n) (fx= v u) (and (fx> layer 0) (fx< (at levels v) layer)) (fx= (i32-vec-ref seen v) tag))
           (i32-vec-set seen n -2)
           (certify-up-nbrs-fast levels up-nbr (fx+ p 4) end u n layer tag (i32-vec-set seen v tag))))))
 
@@ -887,7 +879,7 @@
              (deg (fx- o1 o0)))
         (if (or (fx< o0 0) (fx< deg 0) (fx> o1 e0) (fx> deg (fx* 2 mp)))
           nil
-          (let (((s0 !i32-vec) (certify-l0-nbrs-fast l0-nbr (fxshl o0 2) (fxshl o1 2) u n seen)))
+          (let (((s0 !i32-vec) (certify-up-nbrs-fast levels l0-nbr (fxshl o0 2) (fxshl o1 2) u n 0 u seen)))
             (if (fx= (i32-vec-ref s0 n) -2)
               nil
               (let ((lv (at levels u)))
@@ -1002,14 +994,12 @@
   ;; True iff `(da, ua)` takes heap priority over `(db, ub)` (`is-max=nil` -> min-heap ASC, `t` -> max-heap DESC).
   ;; Defers `f64->int` and PK read strictly to exact distance ties.
   (def- heap-better-f64-p ((view VectorSegView) (is-max bool) (da f64) (ua f64) (db f64) (ub f64)) -> bool
-    (if is-max
-      (or (f64> da db)
-          (and (f64= da db)
-               (fx> (read-node-pk-unchecked view (f64->int ua)) (read-node-pk-unchecked view (f64->int ub)))))
-      (or (f64< da db)
-          (and (f64= da db)
-               (fx< (read-node-pk-unchecked view (f64->int ua)) (read-node-pk-unchecked view (f64->int ub)))))))
-
+    (cond
+      ((f64= da db)
+       (let ((pa (read-node-pk-unchecked view (f64->int ua))) (pb (read-node-pk-unchecked view (f64->int ub))))
+         (if is-max (fx> pa pb) (fx< pa pb))))
+      (is-max (f64> da db))
+      (t (f64< da db))))
   ;; Swap `(dist, ord)` slots `a` and `b` in unboxed `f64` heap `hp`.
   (def- heap-swap! ((hp !f64-vec) (a2 i64) (b2 i64) (da f64) (ua f64) (db f64) (ub f64)) -> !f64-vec
     (let (((c1 !f64-vec) (f64-vec-set (f64-vec-set hp a2 db) (fx+ a2 1) ub)))
@@ -1072,25 +1062,17 @@
        (heap-sift-down view t (f64-vec-set (f64-vec-set rvec 0 dist) 1 (f64 (fx+ u 0))) 0 rsz))
       (t rvec)))
 
-  ;; Extract `(pk . dist)` pairs from result max-heap `rvec[0..rsz)` into a list (tail-rec).
-  (def- maxheap-to-list ((view VectorSegView) (rvec f64-vec) (i i64) (rsz i64)
+  ;; Extract the result max-heap `rvec[0..rsz)` into a list of `(key . dist)` pairs, keyed by primary key when a
+  ;; view is given and by ordinal when it is not (tail-rec).
+  (def- maxheap-to-list ((view (? VectorSegView)) (rvec f64-vec) (i i64) (rsz i64)
                          (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx>= i rsz)
       acc
       (let* ((i2 (fxshl i 1))
              (d (f64-vec-ref rvec i2))
              (u (f64->int (f64-vec-ref rvec (fx+ i2 1)))))
-        (maxheap-to-list view rvec (fx+ i 1) rsz (cons (cons (read-node-pk-unchecked view u) d) acc)))))
-
-  ;; Extract `(ord . approx-dist)` pairs from `rvec[0..rsz)` into a list for approximate top-k selection (tail-rec).
-  (def- maxheap-to-ord-list ((rvec f64-vec) (i i64) (rsz i64)
-                             (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx>= i rsz)
-      acc
-      (let* ((i2 (fxshl i 1))
-             (d (f64-vec-ref rvec i2))
-             (u (f64->int (f64-vec-ref rvec (fx+ i2 1)))))
-        (maxheap-to-ord-list rvec (fx+ i 1) rsz (cons (cons u d) acc)))))
+        (maxheap-to-list view rvec (fx+ i 1) rsz
+                         (cons (cons (if (null view) u (read-node-pk-unchecked view u)) d) acc)))))
 
   ;; Find the `n`-th item's approximate distance in a sorted `(ord . approx-d)` list (for rescore margin cutoff).
   (def- nth-approx-d ((xs (list (pair i64 f64))) (n i64) (last f64)) -> f64
@@ -1121,7 +1103,7 @@
   (def- maxheap-rescore-exact ((view VectorSegView) (qv f32-vec) (rvec f64-vec) (rsz i64) (k i64))
       -> (res/Result (list (pair i64 f64)) i64)
     (let* ((mc (vsegheader-metric-code (vectorsegview-hdr view)))
-           (sorted (su/merge-sort-by (maxheap-to-ord-list rvec 0 rsz nil) cmp-hit))
+           (sorted (su/merge-sort-by (maxheap-to-list nil rvec 0 rsz nil) cmp-hit))
            (dk (nth-approx-d sorted k 0.0))
            (cutoff (cond
                      ((fx= mc (VSEG-METRIC-IP)) 1.0e308)

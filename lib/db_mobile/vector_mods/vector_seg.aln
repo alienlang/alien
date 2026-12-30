@@ -1161,64 +1161,46 @@
           (decode-levels raw off (fx+ u 1) n ml (fx+ sum lv) (imax max-seen lv)
                          (i32-vec-set lvls u lv) (i32-vec-set uoff u sum))))))
 
-  ;; Single-pass O(V+E0) layer-0 CSR validation + in-place fill (`np < end` inner loop, `gen` hoisted),
-  ;; tail-calling `fill-up-checked` on `!i32-vec` `seen`/`g`. `gen == 0` starts node `u`; `gen > 0` finishes it.
-  (def- fill-l0-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (np i64) (end i64) (dst i64) (gen i64)
-                         (n i64) (m i64) (e0 i64) (b0 i64) (up-off-pos i64) (up-nbr-pos i64) (eu i64)
-                         (up-base i64) (lvls i32-vec) (uoff i32-vec) (seen !i32-vec) (g !i32-vec))
+  ;; Single-pass O(V+E) CSR validation and in-place fill for every layer (`np < end` inner loop, `gen` hoisted, zero
+  ;; COW). Layer 0 goes first, because a damaged upper list must not mask a damaged base one, and the walk then
+  ;; starts again at layer 1 over the upper tables. `gen == 0` starts a list; `gen > 0` finishes it.
+  (def- fill-layers-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (l i64) (np i64) (end i64) (dst i64) (gen i64)
+                             (n i64) (m i64) (edges i64) (b0 i64) (up-off-pos i64) (up-nbr-pos i64) (eu i64)
+                             (up-base i64) (lvls i32-vec) (uoff i32-vec) (seen !i32-vec) (g !i32-vec))
       -> (values bool i32-vec)
     (cond
       ((fx< np end)
        (let ((v (bytes-u32-at raw np)))
-         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx= (i32-vec-ref seen v) gen))
+         (if (or (fx< v 0) (fx>= v n) (fx= v u) (and (fx> l 0) (fx< (i32-vec-ref lvls v) l))
+                 (fx= (i32-vec-ref seen v) gen))
            (values nil g)
-           (fill-l0-checked raw off-pos nbr-pos u (fx+ np 4) end (fx+ dst 1) gen
-                            n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
-                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))
+           (fill-layers-checked raw off-pos nbr-pos u l (fx+ np 4) end (fx+ dst 1) gen
+                                n m edges b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                                (i32-vec-set seen v gen) (i32-vec-set g dst v)))))
       ((fx> gen 0)
-       (fill-l0-checked raw off-pos nbr-pos (fx+ u 1) 0 0 0 0 n m e0 b0 up-off-pos up-nbr-pos eu up-base
-                        lvls uoff seen g))
+       (fill-layers-checked raw off-pos nbr-pos (if (fx= l 0) (fx+ u 1) u) (if (fx= l 0) 0 (fx+ l 1)) 0 0 0 0
+                            n m edges b0 up-off-pos up-nbr-pos eu up-base lvls uoff seen g))
       ((fx>= u n)
-       (fill-up-checked raw up-off-pos up-nbr-pos 0 1 0 0 0 0 n m eu up-base lvls uoff seen g))
+       (if (fx= l 0)
+         (fill-layers-checked raw up-off-pos up-nbr-pos 0 1 0 0 0 0 n m eu b0 up-off-pos up-nbr-pos eu up-base
+                              lvls uoff seen g)
+         (values t g)))
+      ((and (fx> l 0) (fx> l (i32-vec-ref lvls u)))
+       (fill-layers-checked raw off-pos nbr-pos (fx+ u 1) 1 0 0 0 0 n m edges b0 up-off-pos up-nbr-pos eu up-base
+                            lvls uoff seen g))
       (t
-       (let* ((lo (bytes-u32-at raw (fx+ off-pos (fxshl u 2))))
-              (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ u 1) 2))))
-              (c (fx- hi lo)))
-         (if (or (fx< lo 0) (fx< c 0) (fx> c (fx* 2 m)) (fx> hi e0))
-           (values nil g)
-           (let ((d0 (fx* u b0))
-                 (np0 (fx+ nbr-pos (fxshl lo 2))))
-             (fill-l0-checked raw off-pos nbr-pos u np0 (fx+ np0 (fxshl c 2)) (fx+ d0 1) (fx+ u 1)
-                              n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
-                              seen (i32-vec-set g d0 c))))))))
-
-  ;; Single-pass O(V+Eu) upper-layer CSR validation + in-place fill (`np < end` inner loop, `gen` hoisted, zero COW).
-  (def- fill-up-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (l i64) (np i64) (end i64) (dst i64) (gen i64)
-                         (n i64) (m i64) (eu i64) (up-base i64) (lvls i32-vec) (uoff i32-vec)
-                         (seen !i32-vec) (g !i32-vec)) -> (values bool i32-vec)
-    (cond
-      ((fx< np end)
-       (let ((v (bytes-u32-at raw np)))
-         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx< (i32-vec-ref lvls v) l) (fx= (i32-vec-ref seen v) gen))
-           (values nil g)
-           (fill-up-checked raw off-pos nbr-pos u l (fx+ np 4) end (fx+ dst 1) gen
-                            n m eu up-base lvls uoff (i32-vec-set seen v gen) (i32-vec-set g dst v)))))
-      ((fx> gen 0)
-       (fill-up-checked raw off-pos nbr-pos u (fx+ l 1) 0 0 0 0 n m eu up-base lvls uoff seen g))
-      ((fx>= u n) (values t g))
-      ((fx> l (i32-vec-ref lvls u))
-       (fill-up-checked raw off-pos nbr-pos (fx+ u 1) 1 0 0 0 0 n m eu up-base lvls uoff seen g))
-      (t
-       (let* ((blk (fx+ (i32-vec-ref uoff u) (fx- l 1)))
+       (let* ((blk (if (fx= l 0) u (fx+ (i32-vec-ref uoff u) (fx- l 1))))
               (lo (bytes-u32-at raw (fx+ off-pos (fxshl blk 2))))
               (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ blk 1) 2))))
               (c (fx- hi lo)))
-         (if (or (fx< lo 0) (fx< c 0) (fx> c m) (fx> hi eu))
+         (if (or (fx< lo 0) (fx< c 0) (fx> c (if (fx= l 0) (fx* 2 m) m)) (fx> hi edges))
            (values nil g)
-           (let ((d0 (fx+ up-base (fx* blk (fx+ m 1))))
+           (let ((d0 (if (fx= l 0) (fx* u b0) (fx+ up-base (fx* blk (fx+ m 1)))))
                  (np0 (fx+ nbr-pos (fxshl lo 2))))
-             (fill-up-checked raw off-pos nbr-pos u l np0 (fx+ np0 (fxshl c 2)) (fx+ d0 1)
-                              (fx+ (fx+ n 1) blk) n m eu up-base lvls uoff seen (i32-vec-set g d0 c))))))))
+             (fill-layers-checked raw off-pos nbr-pos u l np0 (fx+ np0 (fxshl c 2)) (fx+ d0 1)
+                                  (if (fx= l 0) (fx+ u 1) (fx+ (fx+ n 1) blk))
+                                  n m edges b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                                  seen (i32-vec-set g d0 c))))))))
 
   ;; Decode and validate CSR multi-layer adjacency lists into HNSW `(levels . (up-off . graph))` in O(V+E).
   (def- decode-graph-section ((raw str) (hdr AdmvHeader))
@@ -1260,7 +1242,7 @@
                             (not (fx= (bytes-u32-at raw up-off-pos) 0)))
                       (res/Err (vc/VecBadSegment))
                       (bind (ok g2)
-                            (fill-l0-checked raw l0-off-pos l0-nbr-pos 0 0 0 0 0 n m e0 b0
+                            (fill-layers-checked raw l0-off-pos l0-nbr-pos 0 0 0 0 0 0 n m e0 b0
                                              up-off-pos up-nbr-pos eu (fx* cap b0) lvls uoff
                                              (i32-vec-make (imax n 1) 0) (i32-vec-make (fx+ glen 520) 0))
                         (if (not ok)

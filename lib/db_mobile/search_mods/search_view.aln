@@ -154,14 +154,7 @@
            (adj (if (null adj-opt) 0 adj-opt)))
       (fx- raw-df adj)))
 
-  ;; Bump `term-del-adj` for each term in `ts` (tail-rec).
-  (def- bump-adj-list ((ts (list str)) (adj (map str i64))) -> (map str i64)
-    (if (null ts)
-      adj
-      (let* ((tm (car ts)) (c (get adj tm)))
-        (bump-adj-list (cdr ts) (put adj tm (if (null c) 1 (fx+ c 1)))))))
-
-  ;; `bump-adj-list` for the per-doc CSR slots `[i..hi)`, without a list (tail-rec).
+  ;; Bump `term-del-adj` for the per-doc CSR slots `[i..hi)`, without a list (tail-rec).
   (def- bump-adj-csr ((terms (vec str)) (dttids i32-vec) (i i64) (hi i64) (adj (map str i64))) -> (map str i64)
     (if (fx>= i hi)
       adj
@@ -188,7 +181,7 @@
                        (put (compactseg-deleted cs) ord t)
                        (let ((dttids (compactseg-doc-term-tids cs)) (dto (compactseg-doc-term-offs cs)) (adj (compactseg-term-del-adj cs)))
                          (if (fx= (i32-vec-len dttids) 0)
-                           (bump-adj-list (cseg-doc-terms-list cs ord) adj)
+                           (su/seg-bump-del-adj adj (cseg-doc-terms-list cs ord))
                            (bump-adj-csr (compactseg-terms cs) dttids (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) adj))))))
 
   ;; Static-rank columns of a segment's docs: explicit ranks (`hr`/`rv`) if `has`, else decoded field-length sums.
@@ -1129,22 +1122,14 @@
         (let ((sp (car rem)))
           (if (range-contains-ord-p (span-off sp) (span-ords sp) (span-lo sp) (span-hi sp) ord) (spans-contain-p (cdr rem) ord) nil))))
 
-  ;; Collect at most `k` live ascending PKs from ascending slice `[i..hi)` (O(k) early exit; tail-rec).
-  (def- take-k-live-slice ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (? (map i64 bool)))
-                           (k i64) (acc (list i64))) -> (list i64)
-    (if (or (fx>= i hi) (fx<= k 0))
-      (reverse acc)
-      (let ((ord (i32-vec-ref ords i)))
-        (if (and (not (null del)) (has del ord))
-          (take-k-live-slice ords (fx+ i 1) hi pks del k acc)
-          (take-k-live-slice ords (fx+ i 1) hi pks del (fx- k 1) (cons (i64-vec-ref pks ord) acc))))))
-
-  ;; `take-k-live-slice` of the docs that every span of `rem` contains too (tail-rec).
-  (def- take-k-multi ((ords i32-vec) (i i64) (hi i64) (rem (list Span)) (pks i64-vec) (del (map i64 bool))
+  ;; Collect at most `k` live ascending PKs from ascending slice `[i..hi)`, of the docs that every span of `rem`
+  ;; contains too when there are any. `del` is nil when nothing is deleted (O(k) early exit; tail-rec).
+  (def- take-k-multi ((ords i32-vec) (i i64) (hi i64) (rem (list Span)) (pks i64-vec) (del (? (map i64 bool)))
                       (k i64) (acc (list i64))) -> (list i64)
     (if (or (fx>= i hi) (fx<= k 0))
       (reverse acc)
-      (let* ((ord (i32-vec-ref ords i)) (hit (and (spans-contain-p rem ord) (not (has del ord)))))
+      (let* ((ord (i32-vec-ref ords i))
+             (hit (and (spans-contain-p rem ord) (or (null del) (not (has del ord))))))
         (take-k-multi ords (fx+ i 1) hi rem pks del (if hit (fx- k 1) k) (if hit (cons (i64-vec-ref pks ord) acc) acc)))))
 
   ;; Add the live ordinals of ascending `pords[i..hi)` to the `k` smallest in `best`, stopping at the first that is too large.
@@ -1187,8 +1172,8 @@
               (off (if p12 (compactseg-p12-post-off cs) (compactseg-post-off cs))))
           (if (fx< i 0)
             nil
-            (take-k-live-slice (if p12 (compactseg-p12-post-ords cs) (compactseg-post-ords cs)) (i32-vec-ref off i)
-                               (i32-vec-ref off (fx+ i 1)) (compactseg-doc-pks cs) (posting-deletes cs) k nil))))))
+            (take-k-multi (if p12 (compactseg-p12-post-ords cs) (compactseg-post-ords cs)) (i32-vec-ref off i) (i32-vec-ref off (fx+ i 1)) nil
+                          (compactseg-doc-pks cs) (posting-deletes cs) k nil))))))
 
   ;; Intersect two ascending `i32-vec` slices `a[i..hi-a)` and `b[lo-b..hi-b)` by galloping through both in turn (tail-rec).
   (def- isect-slices-take-k ((a i32-vec) (i i64) (hi-a i64) (b i32-vec) (lo-b i64) (hi-b i64)
@@ -1235,7 +1220,7 @@
       (if (fx< ti 0)
         nil
         (take-k-multi (compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) (spans-of cs rem nil)
-                      (compactseg-doc-pks cs) (compactseg-deleted cs) k nil))))
+                      (compactseg-doc-pks cs) (posting-deletes cs) k nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fast Static-Rank 1/2-cp & Unboxed BM25 Top-K Kernels (W2 p99 -> < 2 ms!)
@@ -1431,11 +1416,6 @@
   ;; Direct Zero-Materialization ADMF v1 Section Encoder for `CompactSeg`
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact shared-prefix byte length between strings `a` and `b` (100% tail-recursive).
-  (def- cpl-loop ((a str) (b str) (i i64) (lim i64)) -> i64
-    (cond ((fx>= i lim) i)
-          ((not (fx= (char-code-at a i) (char-code-at b i))) i)
-          (t (cpl-loop a b (fx+ i 1) lim))))
 
   ;; Push `nf` norm bytes for doc `ord` from `doc-norms` into `sb` (100% tail-recursive).
   (def- push-doc-norms! ((norms u8-vec) (base i64) (i i64) (nf i64) (sb !strbuf)) -> !strbuf
@@ -1507,7 +1487,7 @@
              (p-len (fx- (strbuf-len po1) p-start))
              ;; The first term of a 16-term block is stored in full and gets a block index entry.
              (first (fx= (fxand ti 15) 0))
-             (sh (if first 0 (cpl-loop prev tm 0 (_cu/imin (len prev) tlen))))
+             (sh (if first 0 (su/common-prefix-len prev tm 0 (_cu/imin (len prev) tlen))))
              ((bi1 !strbuf) (if first
                               (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! bi (strbuf-len tb)) tlen)
                                                 (fxor (su/uvarint-hdr-len tlen) (fxshl (_cu/imin (fx- nt ti) 16) 8)))
@@ -1517,17 +1497,13 @@
         (cseg-enc-terms! cs (fx+ ti 1) nt nf tm (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb2 df) p-start) p-len)
                          bi1 po1))))
 
-  ;; Push delta-varint slice `v[i..hi)` into `sb` (sb at param #0, inline < 128 fast path, prev=-1 removes has-p!).
+  ;; Push slice `v[i..hi)` into `sb` as varints (sb at param #0, inline < 128 fast path): gaps behind `prev`, which
+  ;; starts at -1, or the ordinals themselves when `prev` is -2.
   (def push-delta-i32! ((sb !strbuf) (v &i32-vec) (i i64) (hi i64) (prev i64)) -> !strbuf
     (if (fx>= i hi) sb
-      (let* ((o (i32-vec-ref v i)) (d (fx- (fx- o prev) 1)))
-        (push-delta-i32! (if (fx< d 128) (strbuf-push-byte! sb d) (su/push-uvarint! sb d)) v (fx+ i 1) hi o))))
-
-  ;; Push raw varint slice `v[i..hi)` into `sb` (sb at param #0, inline < 128 fast path).
-  (def- push-raw-i32! ((sb !strbuf) (v &i32-vec) (i i64) (hi i64)) -> !strbuf
-    (if (fx>= i hi) sb
-      (let ((x (i32-vec-ref v i)))
-        (push-raw-i32! (if (fx< x 128) (strbuf-push-byte! sb x) (su/push-uvarint! sb x)) v (fx+ i 1) hi))))
+      (let* ((o (i32-vec-ref v i)) (d (if (fx< prev -1) o (fx- (fx- o prev) 1))))
+        (push-delta-i32! (if (fx< d 128) (strbuf-push-byte! sb d) (su/push-uvarint! sb d)) v (fx+ i 1) hi
+                         (if (fx< prev -1) prev o)))))
 
   ;; Encode all `np12` prefix entries of `cs` into ADMF `s-pi` and `s-pd` (100% tail-recursive).
   (def- cseg-enc-p12! ((cs CompactSeg) (p i64) (np12 i64) (pi !strbuf) (pd !strbuf)) -> (values str str)
@@ -1540,7 +1516,7 @@
              (poff (strbuf-len pd))
              ((pd1 !strbuf) (push-delta-i32! pd (compactseg-p12-post-ords cs) plo phi -1))
              (toff (strbuf-len pd1))
-             ((pd2 !strbuf) (push-raw-i32! pd1 (compactseg-p12-top-ords cs) tlo thi))
+             ((pd2 !strbuf) (push-delta-i32! pd1 (compactseg-p12-top-ords cs) tlo thi -2))
              ((pi1 !strbuf) (strbuf-push-u32! pi plen))
              ((pi2 !strbuf) (su/push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
              ((pi3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi2 poff) (fx- phi plo)))

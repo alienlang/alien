@@ -19,6 +19,7 @@
     collect-stream-rows heap-top-k64! hp-unpack-ords! build-top200-32!
     merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!
     ensure-tvec-cap! ensure-i64-cap!
+    common-prefix-len rev-app-gen
     cand-pos cand-lb fill-cands tab-make ord-hash cand-tab flag-ord flag-delta flag-slice read-uv read-tfs)
 
   ;; Compare bytes over `[i..m)`, using the length difference only if all shared bytes match.
@@ -48,35 +49,28 @@
              (str-cmp-tail a b 4 m (fx- na nb)))))
         (t (str-cmp-tail a b 0 m (fx- na nb))))))
 
-  ;; True iff string s starts with byte prefix pref (100% tail-recursive).
-  (def- str-prefix-loop ((s str) (pref str) (i i64) (np i64)) -> bool
-    (cond
-      ((fx>= i np) t)
-      ((not (fx= (char-code-at s i) (char-code-at pref i))) nil)
-      (t (str-prefix-loop s pref (fx+ i 1) np))))
-
   ;; True iff string s starts with prefix pref.
   (def str-has-prefix-p ((s str) (pref str)) -> bool
     (let ((np (string-length pref)))
-      (if (fx< (string-length s) np) nil (str-prefix-loop s pref 0 np))))
+      (and (fx>= (string-length s) np) (fx= (common-prefix-len s pref 0 np) np))))
 
-  ;; Binary search lower bound: smallest idx in [lo, hi) with terms[idx] >= key (100% tail-recursive).
+  ;; Smallest index in [lo, hi) whose term is at least key, or, with `pfx`, the smallest whose term does not start
+  ;; with key. Prefix ranges need both bounds, and the walk is the same either way (100% tail-recursive).
+  (def- binsearch-terms ((terms (vec str)) (key str) (lo i64) (hi i64) (pfx bool)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (if pfx (str-has-prefix-p (vec-ref terms mid) key) (fx< (str-cmp (vec-ref terms mid) key) 0))
+          (binsearch-terms terms key (fx+ mid 1) hi pfx)
+          (binsearch-terms terms key lo mid pfx)))))
+
+  ;; Binary search lower bound: smallest idx in [lo, hi) with terms[idx] >= key.
   (def binsearch-lower ((terms (vec str)) (key str) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (if (fx< (str-cmp (vec-ref terms mid) key) 0)
-          (binsearch-lower terms key (fx+ mid 1) hi)
-          (binsearch-lower terms key lo mid)))))
+    (binsearch-terms terms key lo hi nil))
 
-  ;; Binary search prefix upper bound: smallest idx in [lo, hi) where terms[idx] does NOT start with pref (tail-rec).
+  ;; Binary search prefix upper bound: smallest idx in [lo, hi) where terms[idx] does NOT start with pref.
   (def binsearch-prefix-end ((terms (vec str)) (pref str) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
-        (if (str-has-prefix-p (vec-ref terms mid) pref)
-          (binsearch-prefix-end terms pref (fx+ mid 1) hi)
-          (binsearch-prefix-end terms pref lo mid)))))
+    (binsearch-terms terms pref lo hi t))
 
   ;; Find exact term ordinal in sorted vec `terms`, or -1 if absent.
   (def find-exact-term ((terms (vec str)) (term str)) -> i64
@@ -199,30 +193,30 @@
       (let ((nxt (rem-str (get p12 pref) tm nil)))
         (if (null nxt) (del p12 pref) (put p12 pref nxt)))))
 
-  ;; Remove delta pos from inverted lists and prune emptied terms from pref12 buckets (100% tail-recursive).
+  ;; Add delta pos to the inverted lists of ts, or remove it when `add` is nil, keeping the pref12 buckets in step: a
+  ;; term enters them when its first posting arrives and leaves them when its last one goes (100% tail-recursive).
+  (def- delta-inv ((inv (map str (list i64))) (p12 (map str (list str))) (ts (list str)) (pos i64) (add bool))
+      -> (pair (map str (list i64)) (map str (list str)))
+    (if (null ts)
+      (cons inv p12)
+      (let* ((tm (car ts)) (old (get inv tm)) (nxt (if add (cons pos old) (rem-i64 old pos nil))))
+        (delta-inv (if (null nxt) (del inv tm) (put inv tm nxt))
+                   (cond
+                     ((and add (or (not (null old)) (has inv tm))) p12)
+                     (add (delta-p12-add-one (delta-p12-add-one p12 (prefix-cps tm 1) tm) (prefix-cps tm 2) tm))
+                     ((null nxt) (delta-p12-rem-one (delta-p12-rem-one p12 (prefix-cps tm 1) tm) (prefix-cps tm 2) tm))
+                     (t p12))
+                   (cdr ts) pos add))))
+
+  ;; Remove delta pos from inverted lists and prune emptied terms from pref12 buckets.
   (def delta-inv-remove ((inv (map str (list i64))) (p12 (map str (list str))) (ts (list str)) (pos i64))
       -> (pair (map str (list i64)) (map str (list str)))
-    (if (null ts)
-      (cons inv p12)
-      (let* ((tm (car ts))
-             (nxt (rem-i64 (get inv tm) pos nil)))
-        (if (null nxt)
-          (let* ((p1 (delta-p12-rem-one p12 (prefix-cps tm 1) tm))
-                 (p2 (delta-p12-rem-one p1 (prefix-cps tm 2) tm)))
-            (delta-inv-remove (del inv tm) p2 (cdr ts) pos))
-          (delta-inv-remove (put inv tm nxt) p12 (cdr ts) pos)))))
+    (delta-inv inv p12 ts pos nil))
 
-  ;; Add delta pos to inverted lists and register newly introduced terms in pref12 buckets (100% tail-recursive).
+  ;; Add delta pos to inverted lists and register newly introduced terms in pref12 buckets.
   (def delta-inv-add ((inv (map str (list i64))) (p12 (map str (list str))) (ts (list str)) (pos i64))
       -> (pair (map str (list i64)) (map str (list str)))
-    (if (null ts)
-      (cons inv p12)
-      (let* ((tm (car ts))
-             (old (get inv tm))
-             (p12-next (if (or (not (null old)) (has inv tm))
-                         p12
-                         (delta-p12-add-one (delta-p12-add-one p12 (prefix-cps tm 1) tm) (prefix-cps tm 2) tm))))
-        (delta-inv-add (put inv tm (cons pos old)) p12-next (cdr ts) pos))))
+    (delta-inv inv p12 ts pos t))
 
   ;; Increment segment term-del-adj[t] += 1 for each term in ts (100% tail-recursive).
   (def seg-bump-del-adj ((adj (map str i64)) (ts (list str))) -> (map str i64)
@@ -381,14 +375,11 @@
         (build-qtoks (cdr toks) ends-sep all-pref
                      (cons (make-qtok (sn/searchtoken-text tk) (sn/searchtoken-cp-len tk) ip) acc)))))
 
-  ;; Prepend rev in reverse onto tail for QTok lists (100% tail-recursive).
-  (def- rev-app-qtok ((rev (list QTok)) (tail (list QTok))) -> (list QTok)
-    (if (null rev) tail (rev-app-qtok (cdr rev) (cons (car rev) tail))))
 
   ;; Split out element at index `tgt` from `qts`, returning `(picked-qtok . remaining-qtoks)` (100% tail-recursive).
   (def extract-qtok-at ((qts (list QTok)) (i i64) (tgt i64) (acc (list QTok))) -> (pair QTok (list QTok))
     (if (fx= i tgt)
-      (cons (car qts) (rev-app-qtok acc (cdr qts)))
+      (cons (car qts) (rev-app-gen acc (cdr qts)))
       (extract-qtok-at (cdr qts) (fx+ i 1) tgt (cons (car qts) acc))))
 
   ;; Split non-empty QTok list into `(init-qtoks, init-texts, last-qtok)` (100% tail-recursive).
@@ -754,7 +745,7 @@
              (build-top200-32! (hp32-unpack! tords hp1 0 tc tlo) hp1 (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r)))))))
 
   ;; Prepend rev in reverse onto tail for generic lists (100% tail-recursive).
-  (def- (rev-app-gen a) ((rev (list a)) (tail (list a))) -> (list a)
+  (def (rev-app-gen a) ((rev (list a)) (tail (list a))) -> (list a)
     (if (null rev) tail (rev-app-gen (cdr rev) (cons (car rev) tail))))
 
   ;; Merge two sorted generic lists using comparator cmp (100% tail-recursive).
@@ -958,6 +949,10 @@
   ;; Push n zero bytes into sb (100% tail-recursive).
   (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Common byte prefix length of strings a and b, from byte i on (100% tail-recursive).
+  (def common-prefix-len ((a str) (b str) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (not (fx= (char-code-at a i) (char-code-at b i)))) i (common-prefix-len a b (fx+ i 1) lim)))
 
   ;; Push unsigned LEB128 varint (v >= 0) into sb using single-write u16/u32 fast paths for 1..4-byte varints.
   (def push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf

@@ -235,8 +235,7 @@
 
   ;; Encode all validated terms into front-coded 16-term blocks (`s-tb`), block index (`s-bi`), and postings (`s-po`).
   (def- encode-terms-and-postings! ((tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64)
-                                    (nf i64) (prev-tm str) (tb-sb !strbuf) (bi-sb !strbuf) (po-sb !strbuf))
-      -> (values str str str)
+                                    (nf i64) (prev-tm str) (tb-sb !strbuf) (bi-sb !strbuf) (po-sb !strbuf)) -> (values str str str)
     (if (fx>= ti nt)
       (values (strbuf-to-str tb-sb) (strbuf-to-str bi-sb) (strbuf-to-str po-sb))
       (let* ((tm (vec-ref tvec ti))
@@ -246,32 +245,28 @@
              (in-blk (fxmod ti (ADMF-BLOCK-SIZE)))
              (post-off (strbuf-len po-sb))
              ((po-sb1 !strbuf) (encode-term-postings! pv 0 nf -1 po-sb))
-             (post-len (fx- (strbuf-len po-sb1) post-off)))
-        (if (fx= in-blk 0)
-          (let* ((blk-off (strbuf-len tb-sb))
-                 (rem (fx- nt ti))
-                 (ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE)))
-                 (hdr-d (sa/uvarint-hdr-len tlen))
-                 ((bi1 !strbuf) (su/push-zeros!
-                                  (strbuf-push-byte!
-                                    (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! bi-sb blk-off) tlen) hdr-d)
-                                    ecnt)
-                                  2))
-                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! tb-sb tlen) tm))
-                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) post-off) post-len)))
-            (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi1 po-sb1))
-          (let* ((lim (if (fx< (len prev-tm) tlen) (len prev-tm) tlen))
-                 (sh (sa/common-prefix-len prev-tm tm 0 lim))
-                 (slen (fx- tlen sh))
-                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! (su/push-uvarint! tb-sb sh) slen) (sub tm sh tlen)))
-                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) post-off) post-len)))
-            (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi-sb po-sb1))))))
+             (post-len (fx- (strbuf-len po-sb1) post-off))
+             (first (fx= in-blk 0))
+             (sh (if first 0 (su/common-prefix-len prev-tm tm 0 (if (fx< (len prev-tm) tlen) (len prev-tm) tlen))))
+             (rem (fx- nt ti))
+             ((bi1 !strbuf) (if first
+                              (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! bi-sb (strbuf-len tb-sb)) tlen)
+                                                (fxor (sa/uvarint-hdr-len tlen)
+                                                      (fxshl (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE)) 8)))
+                              bi-sb))
+             ((tb1 !strbuf) (su/push-uvarint! (if first tb-sb (su/push-uvarint! tb-sb sh)) (fx- tlen sh)))
+             ((tb2 !strbuf) (strbuf-push-str! tb1 (if first tm (sub tm sh tlen)))))
+        (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm
+                                    (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb2 df) post-off) post-len)
+                                    bi1 po-sb1))))
 
-  ;; Push validated strictly ascending ordinals as delta-varints into sb (100% tail-recursive).
+  ;; Push validated ordinals into sb as varints: gaps behind `prev`, which starts at -1, or the ordinals themselves
+  ;; when `prev` is -2 (100% tail-recursive).
   (def- push-delta-ords! ((ords (list i64)) (prev i64) (sb !strbuf)) -> !strbuf
     (if (null ords)
       sb
-      (push-delta-ords! (cdr ords) (car ords) (su/push-uvarint! sb (fx- (fx- (car ords) prev) 1)))))
+      (push-delta-ords! (cdr ords) (if (fx< prev -1) prev (car ords))
+                        (su/push-uvarint! sb (if (fx< prev -1) (car ords) (fx- (fx- (car ords) prev) 1))))))
 
   ;; One list of a segment in memory with nf fields, as `search-seg-encode` writes it: the postings of its i-th term, or
   ;; the docs of its i-th prefix when that is given as pref.
@@ -290,10 +285,6 @@
            (encode-term-postings! (vec-ref (srch/searchseg-postings sg) i) 0 nf -1 sb))
           (t (push-delta-ords! (get (srch/searchseg-pref12-postings sg) pref) -1 sb))))))
 
-  ;; Push validated raw varint ordinals into sb (100% tail-recursive).
-  (def- push-raw-ords! ((ords (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null ords) sb (push-raw-ords! (cdr ords) (su/push-uvarint! sb (car ords)))))
-
   ;; Encode validated sorted 1- and 2-cp prefix index (`s-pi`) and data (`s-pd`) (100% tail-recursive).
   (def- encode-pref12! ((ks (list str)) (pm (map str (list i64))) (tm (map str (list i64)))
                         (pi-sb !strbuf) (pd-sb !strbuf)) -> (values str str)
@@ -308,7 +299,7 @@
              (poff (strbuf-len pd-sb))
              ((pd1 !strbuf) (push-delta-ords! pords -1 pd-sb))
              (toff (strbuf-len pd1))
-             ((pd2 !strbuf) (push-raw-ords! tords pd1))
+             ((pd2 !strbuf) (push-delta-ords! tords -2 pd1))
              ((pi1 !strbuf) (strbuf-push-u32! pi-sb plen))
              ((pi2 !strbuf) (su/push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
              ((pi3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi2 poff) pcnt))
@@ -482,20 +473,17 @@
     (or (null ks)
         (and (term-ok-p (car ks)) (su/int-in-range-p (get adj-m (car ks)) 1 dcnt) (del-adjs-ok-p (cdr ks) adj-m dcnt))))
 
-  ;; Validate strictly ascending unique ordinals in pv (< nd) and count those with a bit in bm, or return -1 (tail-rec).
-  (def- count-del-pvec ((pv (vec srch/Posting)) (i i64) (nd i64) (bm str) (prev i64) (acc i64)) -> i64
-    (if (fx>= i (vec-len pv))
-      acc
-      (let ((o (srch/posting-ord (vec-ref pv i))))
-        (if (su/int-in-range-p o (fx+ prev 1) (fx- nd 1))
-          (count-del-pvec pv (fx+ i 1) nd bm (fx+ o 0) (if (sa/del-bit-p bm nd (fx+ o 0)) (fx+ acc 1) acc))
-          -1))))
-
-  ;; Count deleted ordinals in CompactSeg posting slice [i..hi) without materializing Posting vecs (tail-rec).
-  (def- count-del-cseg-slice ((pords i32-vec) (i i64) (hi i64) (nd i64) (bm str) (acc i64)) -> i64
+  ;; Count the deleted ordinals of one term, or -1 when a materialized list is not strictly ascending inside the doc
+  ;; table. A compact slice needs no such check, because the builder made it (tail-rec).
+  (def- count-del-postings ((cs (? sv/CompactSeg)) (pv (vec srch/Posting)) (i i64) (hi i64) (nd i64) (bm str) (prev i64)
+                            (acc i64)) -> i64
     (if (fx>= i hi)
       acc
-      (count-del-cseg-slice pords (fx+ i 1) hi nd bm (if (sa/del-bit-p bm nd (i32-vec-ref pords i)) (fx+ acc 1) acc))))
+      (let ((o (if (null cs) (srch/posting-ord (vec-ref pv i)) (i32-vec-ref (sv/compactseg-post-ords cs) i))))
+        (if (and (null cs) (not (su/int-in-range-p o (fx+ prev 1) (fx- nd 1))))
+          -1
+          (count-del-postings cs pv (fx+ i 1) hi nd bm (fx+ o 0)
+                              (if (sa/del-bit-p bm nd (fx+ o 0)) (fx+ acc 1) acc))))))
 
   ;; Verify for the terms ti..nt-1 of a segment in memory that adj-m has exactly their deleted postings, and nothing else if seen
   ;; terms in front of them are in it. A materialized segment, which has no cs, is also checked for ascending terms and postings
@@ -508,8 +496,8 @@
              (dc (cond
                    ((not (null cs))
                     (let ((po (sv/compactseg-post-off cs)))
-                      (count-del-cseg-slice (sv/compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) nd bm 0)))
-                   ((fx> (su/str-cmp tm prev-tm) 0) (count-del-pvec (vec-ref pvec ti) 0 nd bm -1 0))
+                      (count-del-postings cs (vec) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) nd bm -1 0)))
+                   ((fx> (su/str-cmp tm prev-tm) 0) (let ((pv (vec-ref pvec ti))) (count-del-postings nil pv 0 (vec-len pv) nd bm -1 0)))
                    (t -1)))
              (av (map-get-or adj-m tm -1)))
         (and (fx= dc (if (fx< av 0) 0 (fx+ av 0)))
