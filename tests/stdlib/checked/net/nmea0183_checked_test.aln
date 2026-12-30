@@ -1,0 +1,712 @@
+;;; NMEA 0183 / IEC 61162-1 checked codec suite: every sentence kind, checksum,
+;;; hex case, optional checksum, 82-byte cap, empty fields, terminators,
+;;; mid-buffer slices, emitters, forged slots, round trip, interleaved scaling,
+;;; and per-export zero-GC probes.
+(import nmea0183_checked :as nm)
+
+;; ============================================================================
+;; 1. Helpers
+;; ============================================================================
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+
+;; Stop unless v holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+
+;; Copy string bytes to out at p.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+
+;; Bytes of s after pre and before 3 sentinel bytes pad (pad 0 ends with text).
+(def- framed ((s str) (pre i64) (pad i64)) -> !u8-vec
+  (put-str s 0 (u8-vec-make (fx+ (len s) (fx+ pre (if (fx= pad 0) 0 3))) pad) pre))
+
+;; Bytes of s alone.
+(def- bytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+
+;; One-byte string c.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; s repeated n times by halving.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+
+;; True iff b[i..e) holds only v.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+
+;; True iff m[i..e) holds only v.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+
+;; True iff b[p..] starts with bytes of s.
+(def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1)))))
+
+;; Validate bytes [st..st+n) with flags and budgets into m.
+(def- run ((b &u8-vec) (st i64) (n i64) (f i64) (ml i64) (mf i64) (m !i64-vec)) -> !i64-vec
+  (nm/nmea-validate-into b st (fx+ st n) f ml mf m))
+
+;; Canonical sample sentences used throughout.
+(def- s-gga () -> str "$GPGGA,1,2*55\r\n")
+(def- s-rmc () -> str "$GNRMC,123519,A,4807.038,N,01131.000,E,0.0,0.0,130596,,,A*69\r\n")
+(def- s-ais () -> str "!AIVDM,1,1,,A,13G?j@@,oFPq2<N:55D,0*2C\r\n")
+(def- s-pgrme () -> str "$PGRME,15.0,M,45.0,M,30.0,M*18\r\n")
+(def- s-query () -> str "$GPGLQ,1*50\r\n")
+(def- s-tag () -> str "\\s:123*79\\$GPGGA,1,2*55\r\n")
+
+;; ============================================================================
+;; 2. Validation tables
+;; ============================================================================
+
+;; Expect rc at off (off -1 means -1 bad args), all other slots reset, tail kept.
+(def- bad-at ((s str) (f i64) (ml i64) (mf i64) (rc i64) (off i64) (st i64) (pad i64)) -> i64
+  (let* (((m !i64-vec) (run (framed s st pad) st (len s) f ml mf (i64-vec-make 12 77)))
+         (name (cat "bad '" (sub s 0 (if (fx> (len s) 12) 12 (len s))) "' rc=" (str rc))))
+    (progn
+      (ck (cat name " rc") (i64-vec-ref m 0) rc)
+      (ck (cat name " off") (i64-vec-ref m 1) (if (fx< off 0) -1 (fx+ st off)))
+      (yes (cat name " reset") (mall? m 2 10 -1))
+      (ck (cat name " tail") (i64-vec-ref m 10) 77))))
+
+;; Check one failure at start 0 and behind sentinels that could extend fields.
+(def- bad ((s str) (f i64) (ml i64) (mf i64) (rc i64) (off i64)) -> i64
+  (progn
+    (bad-at s f ml mf rc off 0 97) (bad-at s f ml mf rc off 3 48)
+    (bad-at s f ml mf rc off 5 45) (bad-at s f ml mf rc off 1 44)
+    (bad-at s f ml mf rc off 2 1) (bad-at s f ml mf rc off 4 32)
+    (bad-at s f ml mf rc off 0 0) (bad-at s f ml mf rc off 1 0)))
+
+;; Failing sentence under large budgets.
+(def- gbad ((s str) (f i64) (rc i64) (off i64)) -> i64 (bad s f 5000 100 rc off))
+
+;; One valid start checking every slot and both getters.
+(def- pok-at ((s str) (f i64) (kind i64) (al i64) (fc i64) (cs i64) (as-off i64)
+              (be-off i64) (st i64) (pad i64)) -> i64
+  (let (((m !i64-vec) (run (framed s st pad) st (len s) f 5000 100 (i64-vec-make 12 77))))
+    (progn
+      (ck (cat "ok kind" (str kind)) (nm/nmea-meta-get m 0) 0)
+      (ck "err-off" (nm/nmea-meta-get m 1) -1)
+      (ck "kind" (nm/nmea-meta-get m 2) kind)
+      (ck "addr-start" (nm/nmea-meta-get m 3) (fx+ st as-off))
+      (ck "addr-len" (nm/nmea-meta-get m 4) al)
+      (ck "field-count" (nm/nmea-meta-get m 5) fc)
+      (ck "checksum" (nm/nmea-meta-get m 6) cs)
+      (ck "body-start" (nm/nmea-meta-get m 7) (fx+ st as-off))
+      (ck "body-end" (nm/nmea-meta-get m 8) (fx+ st be-off))
+      (ck "next" (nm/nmea-meta-get m 9) (fx+ st (len s)))
+      (ck "raw rc" (i64-vec-ref m 0) 0)
+      (ck "tail" (i64-vec-ref m 10) 77))))
+
+;; Valid sentence at start 0 and 3, with and without trailing sentinels.
+(def- pok ((s str) (f i64) (kind i64) (al i64) (fc i64) (cs i64) (as-off i64) (be-off i64)) -> i64
+  (progn (pok-at s f kind al fc cs as-off be-off 0 48) (pok-at s f kind al fc cs as-off be-off 3 45)
+    (pok-at s f kind al fc cs as-off be-off 0 0)))
+
+;; Accepted sentences: every kind, empty fields, spaces, caret escapes, address-only.
+(def- accepts () -> i64
+  (progn
+    (pok (s-gga) 0 0 5 3 85 1 10)
+    (pok (s-rmc) 0 0 5 13 105 1 57)
+    (pok (s-ais) 0 1 5 8 44 1 35)
+    (pok (s-pgrme) 0 2 5 7 24 1 27)
+    (pok (s-query) 0 3 5 2 80 1 8)
+    (pok "$GPGGA,1,,2*79\r\n" 0 0 5 4 121 1 11)
+    (pok "$GPGGA,1 2,3*46\r\n" 0 0 5 3 70 1 12)
+    (pok "$GPGGA,1^2C2,3*49\r\n" 0 0 5 3 73 1 14)
+    (pok "$GPGGA*56\r\n" 0 0 5 1 86 1 6)
+    (pok "$GPGGA,*7A\r\n" 0 0 5 2 122 1 7)
+    (pok "$GPTTM,1,2,3*46\r\n" 0 0 5 4 70 1 12)
+    (pok "$PMTK001,1,1*33\r\n" 0 2 7 3 51 1 12)
+    (pok "$GPZDA,1*55\r\n" 0 0 5 2 85 1 8)
+    (pok (s-tag) 1 0 5 3 85 11 20)))
+
+;; ============================================================================
+;; 3. Refused sentences
+;; ============================================================================
+
+;; Flush every error code with exact offsets, sentinels and budgets.
+(def- errors () -> i64
+  (progn
+    (gbad "" 0 -3 0)
+    (gbad "XGPGGA,1,2*55\r\n" 0 -4 0)
+    (gbad "PGPGGA,1,2*55\r\n" 0 -4 0)
+    (gbad "$gpGGA,1,2*55\r\n" 0 -5 1)
+    (gbad "$GPGG,1,2*55\r\n" 0 -5 1)
+    (gbad "$GPGGAX,1,2*55\r\n" 0 -5 1)
+    (gbad "$P,1,2*00\r\n" 0 -5 1)
+    (gbad "!GPGDM,1,2*00\r\n" 0 -5 1)
+    (gbad "!AIVD,1*00\r\n" 0 -5 1)
+    (gbad "$GPGGA,1$2*00\r\n" 0 -6 8)
+    (gbad "$GPGGA,1!2*00\r\n" 0 -6 8)
+    (gbad "$GPGGA,1~2*00\r\n" 0 -6 8)
+    (gbad (cat "$GPGGA,1" (chr 127) "2*00\r\n") 0 -6 8)
+    (gbad "$GPGGA,1^2,2*00\r\n" 0 -6 10)
+    (gbad "$GPGGA,1^GG,2*00\r\n" 0 -6 9)
+    (gbad "$GPGGA,1\r\n" 0 -7 8)
+    (gbad "$GPGGA,1*5\r\n" 0 -8 10)
+    (gbad "$GPGGA,1*5G\r\n" 0 -8 10)
+    (gbad "$GPGGA,1*GG\r\n" 0 -8 9)
+    (gbad "$GPGGA,1*5a\r\n" 0 -9 10)
+    (gbad "$GPGGA,1*a5\r\n" 0 -9 9)
+    (gbad (cat "$GPGGA,1^2a2,3*00\r\n") 0 -9 10)
+    (gbad "$GPGGA,1,2*54\r\n" 0 -10 10)
+    (gbad "$GPGGA,1,2*FF\r\n" 0 -10 10)
+    (gbad "$GPGGA,1,2*55\n" 0 -11 13)
+    (gbad "$GPGGA,1,2*55\r" 0 -11 13)
+    (gbad "$GPGGA,1,2*55" 0 -11 13)
+    (gbad "$GPGGA,1,2*55X\r\n" 0 -11 13)
+    (gbad (s-tag) 0 -12 0)
+    (gbad "\\s:123*00\\$GPGGA,1,2*55\r\n" 1 -10 6)
+    (gbad "\\*79\\$GPGGA,1,2*55\r\n" 1 -12 1)
+    (gbad "\\s:12379\\$GPGGA,1,2*55\r\n" 1 -12 8)
+    (gbad "\\s:123*79X$GPGGA,1,2*55\r\n" 1 -12 9)
+    (bad "$GPGGA,1,2*55\r\n" 0 10 100 -2 0)
+    (bad "$GPGGA,1,2*55\r\n" 0 5000 2 -13 1)
+    (bad (cat (s-gga) "X") 0 5000 100 -14 15)
+    (bad (cat (s-gga) (s-gga)) 0 5000 100 -14 15)
+    (gbad "$GPGGA,1,2*55\r\n" 32 -1 -1)
+    (gbad "$GPGGA,1,2*55\r\n" -1 -1 -1)
+    (gbad "$GPGGA,1,2*55\r\n" 64 -1 -1)
+    (gbad "$GPGGA,1,2*55\r\n" 100 -1 -1)
+    (bad "$GPGGA,1,2*55\r\n" 0 -1 100 -1 -1)
+    (bad "$GPGGA,1,2*55\r\n" 0 5000 -1 -1 -1)
+    0))
+
+;; Uppercase hex pair for 0..255.
+(def- hex2 ((v i64)) -> str
+  (let* ((h (fxshr v 4)) (l (fxand v 15)))
+    (cat (chr (if (fx< h 10) (fx+ 48 h) (fx+ 55 h))) (chr (if (fx< l 10) (fx+ 48 l) (fx+ 55 l))))))
+
+;; Whole sentence for body without delimiter/checksum/terminator.
+(def- wire ((body str)) -> str
+  (cat "$" body "*" (hex2 (nm/nmea-checksum (bytes body) 0 (len body))) "\r\n"))
+
+;; Flags that relax exactly one rule each.
+(def- flag-accepts () -> i64
+  (progn
+    (pok "$GPGGA,1*4B\r\n" 0 0 5 2 75 1 8)
+    (pok "$GPGGA,1*4B\n" 8 0 5 2 75 1 8)
+    (pok "$GPGGA,1*4b\r\n" 2 0 5 2 75 1 8)
+    (pok "$GPGGA,1\r\n" 4 0 5 2 75 1 8)
+    (pok "\\s:123*79\\$GPGGA,1,2*55\r\n" 1 0 5 3 85 11 20)
+    (pok "$GPGGA,1^2a2,3*6B\r\n" 2 0 5 3 107 1 14)
+    (gbad "$GPGGA,1*4B\n" 0 -11 11)
+    (gbad "$GPGGA,1*4b\r\n" 0 -9 10)
+    (gbad "$GPGGA,1\r\n" 0 -7 8)
+    (gbad "$GPGGA,1^2a2,3*6B\r\n" 0 -9 10)
+    0))
+
+;; 82-byte classic cap: exactly 82 passes, 83 needs longer flag.
+(def- caps () -> i64
+  (let* ((body82 (cat "GPGGA," (rep "A" 70)))
+         (body83 (cat "GPGGA," (rep "A" 71)))
+         (s82 (wire body82)) (s83 (wire body83))
+         (cs82 (nm/nmea-checksum (bytes body82) 0 (len body82))))
+    (progn
+      (ck "len82" (len s82) 82) (ck "len83" (len s83) 83)
+      (pok s82 0 0 5 2 cs82 1 77)
+      (gbad s83 0 -2 0)
+      (pok s83 16 0 5 2 (nm/nmea-checksum (bytes body83) 0 (len body83)) 1 78)
+      (bad s82 0 81 100 -2 0)
+      (bad s82 0 5000 1 -13 1)
+      0)))
+
+;; Whole sentence with delimiter d for body.
+(def- d-wire ((d str) (body str)) -> str
+  (cat d body "*" (hex2 (nm/nmea-checksum (bytes body) 0 (len body))) "\r\n"))
+
+;; TAG block with a correct checksum over content, followed by s.
+(def- tagged ((content str) (s str)) -> str
+  (cat "\\" content "*" (hex2 (nm/nmea-checksum (bytes content) 0 (len content))) "\\" s))
+
+;; Validator rc for s under flags f and max-len ml.
+(def- vrc ((s str) (f i64) (ml i64)) -> i64 (nm/nmea-validate (bytes s) 0 (len s) f ml 100))
+
+;; Emitter size or error for s under flags f and max-len ml.
+(def- erc ((s str) (f i64) (ml i64)) -> i64 (nm/nmea-emit-size (bytes s) 0 (len s) f ml 100))
+
+;; The listed AIS and shore-station talkers.
+(def- ais-talkers () -> (vec str) (vec "AB" "AD" "AI" "AN" "AR" "AS" "AT" "AX" "BS" "SA"))
+
+;; The encapsulation-only formatters.
+(def- encap-formatters () -> (vec str) (vec "VDM" "VDO" "ABM" "BBM"))
+
+;; Every listed talker with every encapsulated formatter passes under a bang
+;; and fails under a dollar sign, in the validator and the emitter alike.
+(def- encap-matrix ((ti i64) (fi i64)) -> i64
+  (cond ((fx>= ti 10) 0)
+        ((fx>= fi 4) (encap-matrix (fx+ ti 1) 0))
+        (t (let ((addr (cat (at (ais-talkers) ti) (at (encap-formatters) fi))))
+             (progn
+               (ck (cat "encap !" addr) (vrc (d-wire "!" (cat addr ",1")) 0 5000) 0)
+               (ck (cat "encap $" addr) (vrc (d-wire "$" (cat addr ",1")) 0 5000) -5)
+               (ck (cat "encap emit !" addr) (erc (cat "!" addr ",1") 0 5000) 13)
+               (ck (cat "encap emit $" addr) (erc (cat "$" addr ",1") 0 5000) -5)
+               (encap-matrix ti (fx+ fi 1)))))))
+
+;; Encapsulation policy: real base-station traffic passes, while parametric
+;; formatters, unlisted talkers and proprietary addresses never use a bang.
+(def- encapsulation () -> i64
+  (progn
+    (pok "!ABVDM,1,1,,A,15Muq?0P00PD;88MD5MTDww@2D0S,0*24\r\n" 0 1 5 7 36 1 44)
+    (pok "!AIVDM,1,1*57\r\n" 0 1 5 3 87 1 10)
+    (pok "!AIVDO,1,1*55\r\n" 0 1 5 3 85 1 10)
+    (pok "!BSVDM,1,1*4E\r\n" 0 1 5 3 78 1 10)
+    (pok "$AISSD,1*51\r\n" 0 0 5 2 81 1 8)
+    (pok "$AIVSD,1*54\r\n" 0 0 5 2 84 1 8)
+    (gbad "!AIGGA,1,2*4A\r\n" 0 -5 1)
+    (gbad (d-wire "!" "XXFOO,1") 0 -5 1)
+    (gbad (d-wire "!" "XXVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "GPVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "ACVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "AZVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "BAVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "SBVDM,1") 0 -5 1)
+    (gbad (d-wire "!" "A1VDM,1") 0 -5 1)
+    (gbad (d-wire "!" "AISSD,1") 0 -5 1)
+    (gbad (d-wire "!" "AIVSD,1") 0 -5 1)
+    (gbad (d-wire "!" "AIRMC,1") 0 -5 1)
+    (gbad (d-wire "!" "AIVDQ,1") 0 -5 1)
+    (gbad (d-wire "!" "PGRME,1") 0 -5 1)
+    (gbad (d-wire "$" "AIVDM,1") 0 -5 1)
+    (gbad (d-wire "$" "XXBBM,1") 0 -5 1)
+    (ck "emit ABVDM" (erc "!ABVDM,1,1" 0 5000) 15)
+    (ck "emit bang GGA" (erc "!AIGGA,1,2" 0 5000) -5)
+    (ck "emit dollar VDM" (erc "$AIVDM,1" 0 5000) -5)
+    (sitem "iter ABVDM" (sstep "!ABVDM,1,1,,A,15Muq?0P00PD;88MD5MTDww@2D0S,0*24\r\n" 0 0 5000) 3 0 1 7 49)
+    (sitem "iter bang GGA" (sstep "!AIGGA,1,2*4A\r\n" 0 0 5000) 3 -5 -1 -1 0)
+    (encap-matrix 0 0)))
+
+;; Valid TAG contents, one key at a time and in combination.
+(def- tag-good () -> (vec str)
+  (vec "s:123" "s:HE0001" "d:dest" "c:1234567890" "n:123" "r:123" "g:1-2-1234"
+       "t:text" "t:a b^2C^24" "s:A-1_2.3" "t:x,s:1"
+       "g:1-2-1234,n:123,r:123,s:HE0001,d:AI0001,c:1234567890"))
+
+;; Every valid TAG content passes the validator and the emitter.
+(def- tag-good-loop ((i i64)) -> i64
+  (if (fx>= i (len (tag-good))) 0
+    (let* ((c (at (tag-good) i)) (body (tagged c "$GPGGA,1,2")))
+      (progn (ck (cat "tag good " c) (vrc (tagged c (s-gga)) 1 5000) 0)
+        (ck (cat "tag emit " c) (erc body 1 5000) (fx+ (len body) 5))
+        (tag-good-loop (fx+ i 1))))))
+
+;; Malformed TAG contents: garbage, empty parts, unknown or repeated keys,
+;; second colons, and values that don't follow their key.
+(def- tag-bad () -> (vec str)
+  (vec "garbage" ":val" "s:" "s:1," ",s:1" "s:1,,c:2" "x:1" "S:1" "ss:1" "s"
+       "s:1:2" "s:1,s:2" "c:12a" "n:-1" "r:1.5" "g:1-2" "g:1--2-3" "g:1-2-3-4"
+       "g:-1-2-3" "g:1-2-" "d:a b" "t:a:b" "t:a$b" "t:a~b" "t:a!b" "t:^GG" "t:^2"
+       "t:^" "1:2" "s:1,x:2" "c:1 2" "s:1,c:2,g:3"))
+
+;; Every malformed TAG content fails with -12, validator and emitter alike.
+(def- tag-bad-loop ((i i64)) -> i64
+  (if (fx>= i (len (tag-bad))) 0
+    (let ((c (at (tag-bad) i)))
+      (progn (ck (cat "tag bad " c) (vrc (tagged c (s-gga)) 1 5000) -12)
+        (ck (cat "tag bad emit " c) (erc (tagged c "$GPGGA,1,2") 1 5000) -12)
+        (tag-bad-loop (fx+ i 1))))))
+
+;; TAG syntax offsets, lowercase escapes, and the checksum after the syntax.
+(def- tag-syntax () -> i64
+  (progn
+    (gbad "\\garbage*75\\$GPGGA,1,2*55\r\n" 1 -12 2)
+    (gbad (tagged ":val" (s-gga)) 1 -12 1)
+    (gbad (tagged "s:" (s-gga)) 1 -12 3)
+    (gbad (tagged "s:1," (s-gga)) 1 -12 5)
+    (gbad (tagged ",s:1" (s-gga)) 1 -12 1)
+    (gbad (tagged "s:1,,c:2" (s-gga)) 1 -12 5)
+    (gbad (tagged "s:1,s:2" (s-gga)) 1 -12 5)
+    (gbad (tagged "t:^2a" (s-gga)) 1 -9 5)
+    (ck "tag lower flag" (vrc (tagged "t:^2a" (s-gga)) 3 5000) 0)
+    (sitem "iter garbage tag" (sstep "\\garbage*75\\$GPGGA,1,2*55\r\n" 0 1 5000) 3 -12 -1 -1 0)
+    (tag-good-loop 0) (tag-bad-loop 0)))
+
+;; A TAG block never spends the sentence allowance: an 82-byte sentence keeps
+;; passing behind one, the TAG keeps its own 80-byte cap, and max-len still
+;; caps the combined total in the validator, iterator and emitter.
+(def- tagged-caps () -> i64
+  (let* ((body82 (cat "GPGGA," (rep "A" 70))) (body83 (cat "GPGGA," (rep "A" 71)))
+         (s82 (wire body82)) (s83 (wire body83)) (tag "\\s:123*79\\") (wit (cat tag s82))
+         (in82 (cat tag "$GPGGA," (rep "A" 70)))
+         (tag80 (tagged (cat "s:" (rep "A" 73)) "")) (tag81 (tagged (cat "s:" (rep "A" 74)) "")))
+    (progn
+      (ck "tagged len" (len wit) 92)
+      (pok wit 1 0 5 2 122 11 87)
+      (ck "tagged 1000" (vrc wit 1 1000) 0)
+      (ck "tagged exact total" (vrc wit 1 92) 0)
+      (bad wit 1 91 100 -2 0)
+      (sitem "iter tagged 82" (sstep wit 0 1 1000) 3 0 0 2 92)
+      (sitem "iter tagged total" (sstep wit 0 1 91) 3 -2 -1 -1 0)
+      (sitem "iter tagged then" (sstep (cat wit (s-gga)) 92 1 1000) 3 0 0 3 107)
+      (emit in82 1 1000 100 100 0 92 wit)
+      (ck "emit tagged exact total" (erc in82 1 92) 92)
+      (ck "emit tagged total" (erc in82 1 91) -2)
+      (bad (cat tag s83) 1 1000 100 -2 0)
+      (sitem "iter tagged 83" (sstep (cat tag s83) 0 1 1000) 3 -2 -1 -1 0)
+      (ck "emit tagged 83" (erc (cat tag "$GPGGA," (rep "A" 71)) 1 1000) -2)
+      (ck "tagged longer" (vrc (cat tag s83) 17 1000) 0)
+      (ck "tag80 len" (len tag80) 80)
+      (ck "tag80 plus 82" (vrc (cat tag80 s82) 1 162) 0)
+      (ck "tag80 plus 82 total" (vrc (cat tag80 s82) 1 161) -2)
+      (sitem "iter 162" (sstep (cat tag80 s82) 0 1 1000) 3 0 0 2 162)
+      (ck "emit 162" (erc (cat tag80 "$GPGGA," (rep "A" 70)) 1 162) 162)
+      (ck "tag81 len" (len tag81) 81)
+      (bad (cat tag81 (s-gga)) 1 1000 100 -2 0)
+      (bad (cat tag81 (s-gga)) 17 1000 100 -2 0)
+      (sitem "iter tag81" (sstep (cat tag81 (s-gga)) 0 1 1000) 3 -2 -1 -1 0)
+      (ck "emit tag81" (erc (cat tag81 "$GPGGA,1,2") 1 1000) -2)
+      (ck "emit tag81 longer" (erc (cat tag81 "$GPGGA,1,2") 17 1000) -2)
+      (ck "untagged 83 emit" (erc (cat "$GPGGA," (rep "A" 71)) 0 1000) -2)
+      (ck "no-tag classic emit" (erc (cat "$GPGGA," (rep "A" 200)) 1 1000) -2)
+      0)))
+
+;; The first hex byte always wins, in checksums, payload escapes and TAG text,
+;; even when the second byte is missing or would fail differently.
+(def- leftmost () -> i64
+  (progn
+    (gbad "$GPGGA,1*Ga\r\n" 0 -8 9)
+    (gbad "$GPGGA,^Ga*00\r\n" 0 -6 8)
+    (gbad "$GPGGA,1*aG\r\n" 0 -9 9)
+    (gbad "$GPGGA,^aG*00\r\n" 0 -9 8)
+    (gbad "$GPGGA,1*G" 0 -8 9)
+    (gbad "$GPGGA,^G" 0 -6 8)
+    (gbad "\\s:1*Ga\\$GPGGA,1,2*55\r\n" 1 -8 5)
+    (gbad "\\t:^Ga*00\\$GPGGA,1,2*55\r\n" 1 -12 4)
+    (ck "emit caret Ga" (erc "$GPGGA,^Ga" 0 5000) -6)
+    0))
+
+;; Hostile emitter source of n bytes: a valid prefix, then data without end.
+(def- hostile ((n i64)) -> !u8-vec (put-str "$GPGGA," 0 (u8-vec-make n 65) 0))
+
+;; Count 10,000 oversized emitter refusals of b at max-len 82.
+(def- emit-early-loop ((b &u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 10000) acc
+    (let ((a (nm/nmea-emit-size b 0 (u8-vec-len b) 0 82 100))
+          (c (nm/nmea-emit-check b 0 (u8-vec-len b) 0 82 100 128 0)))
+      (emit-early-loop b (fx+ i 1) (if (and (fx= a -2) (fx= c -2)) (fx+ acc 1) acc)))))
+
+;; Timed by the runner at 256 KiB and 512 KiB: refusing must not scan either.
+(def emit-early ((n i64)) -> i64 (emit-early-loop (hostile n) 0 0))
+
+;; ============================================================================
+;; 4. Arguments and accessors
+;; ============================================================================
+
+;; Bounds refused by all entry points, including -2^60 and huge values.
+(def- bounds ((b &u8-vec) (st i64) (e i64)) -> i64
+  (let* (((m !i64-vec) (nm/nmea-validate-into b st e 0 100 10 (i64-vec-make 12 5)))
+         ((s !i64-vec) (nm/nmea-next-sentence-into b st e st 0 100 10 (i64-vec-make 10 5)))
+         ((f !i64-vec) (nm/nmea-next-field-into b st e st (i64-vec-make 4 5))))
+    (progn
+      (ck "bounds rc" (nm/nmea-meta-get m 0) -1)
+      (ck "bounds off" (nm/nmea-meta-get m 1) -1)
+      (yes "bounds reset" (mall? m 2 10 -1))
+      (ck "bounds s rc" (nm/nmea-meta-get s 0) -1)
+      (yes "bounds f reset" (mall? f 0 4 -1))
+      (ck "bounds cs" (nm/nmea-checksum b st e) -1)
+      (ck "bounds size" (nm/nmea-emit-size b st e 0 100 10) -1)
+      0)))
+
+;; Short meta, reuse, constants and messages.
+(def- arguments () -> i64
+  (let* ((b (bytes (s-gga)))
+         ((m !i64-vec) (nm/nmea-validate-into b 0 (len (s-gga)) 0 100 10 (nm/nmea-meta-new))))
+    (progn
+      (bounds b -1 15) (bounds b 2 1) (bounds b 0 16) (bounds b -1152921504606846976 15)
+      (bounds b 1152921504606846975 1152921504606846975) (bounds b 0 1152921504606846975)
+      (bounds b 1152921504606846975 -1152921504606846976) (bounds b 0 -1)
+      (ck "reuse" (nm/nmea-meta-get m 0) 0)
+      (yes "short" (mall? (nm/nmea-validate-into b 0 15 0 100 10 (i64-vec-make 9 5)) 0 9 -1))
+      (yes "short next" (mall? (nm/nmea-next-sentence-into b 0 15 0 0 100 10 (i64-vec-make 9 5)) 0 9 -1))
+      (yes "short field" (mall? (nm/nmea-next-field-into b 1 10 1 (i64-vec-make 3 5)) 0 3 -1))
+      (yes "new" (and (fx= (i64-vec-len (nm/nmea-meta-new)) 10) (fx= (i64-vec-len (nm/nmea-field-new)) 4)))
+      (ck "wrapper" (nm/nmea-validate b 0 15 0 100 10) 0)
+      (yes "valid" (nm/nmea-valid? b 0 15 0 100 10))
+      (yes "invalid" (not (nm/nmea-valid? b 0 10 0 100 10)))
+      (ck "flags" (fx+ (nm/FLAG-NONE) (fx+ (fx* 10 (nm/NMEA_ALLOW_TAG_BLOCK)) (fx+ (fx* 100 (nm/NMEA_ALLOW_LOWERCASE_HEX)) (fx+ (fx* 1000 (nm/NMEA_ALLOW_OPTIONAL_CHECKSUM)) (fx+ (fx* 10000 (nm/NMEA_ALLOW_LF_ONLY)) (fx* 100000 (nm/NMEA_ALLOW_LONGER_THAN_82))))))) 1684210)
+      (ck "kinds" (fx+ (nm/NMEA-KIND-STANDARD) (fx+ (fx* 10 (nm/NMEA-KIND-AIS)) (fx+ (fx* 100 (nm/NMEA-KIND-PROPRIETARY)) (fx* 1000 (nm/NMEA-KIND-QUERY))))) 3210)
+      (ck "cap" (nm/NMEA-MAX-SENTENCE-LEN) 82)
+      (messages 0)
+      0)))
+
+;; Exact message of every code; neighbours unknown.
+(def- rc-message ((rc i64)) -> str
+  (at (vec "ok" "bad arguments, bounds, flags, budgets or short meta" "max-len, TAG or 82-byte cap exceeded"
+           "empty input" "bad start delimiter" "bad address" "bad payload byte"
+           "missing mandatory checksum" "checksum hex is not hex" "lowercase hex without flag"
+           "checksum mismatch" "bad terminator" "bad TAG block" "too many fields"
+           "trailing bytes" "destination too small" "unknown nmea0183 error") (fx- 0 rc)))
+
+;; Compare messages 0..-16; both neighbours unknown.
+(def- messages ((rc i64)) -> i64
+  (if (fx< rc -16) (yes "msg1" (equal (nm/nmea-rc-name 1) (rc-message -16)))
+    (progn (yes (cat "msg " (str rc)) (equal (nm/nmea-rc-name rc) (rc-message rc))) (messages (fx- rc 1)))))
+
+;; Forged wide slots never trap: every getter refuses INT64_MAX etc.
+(def- forged ((m &i64-vec) (idx i64) (want i64)) -> i64
+  (ck (cat "get " (str idx)) (nm/nmea-meta-get m idx) want))
+
+;; One forged value in every validator slot, plus forged index and field vec.
+(def- forged-checks () -> i64
+  (let* ((mx 1000000) (mn -1000000) (big 1000000)
+         (neg -1000000)
+         ((good !i64-vec) (nm/nmea-validate-into (bytes (s-gga)) 0 15 0 100 10 (nm/nmea-meta-new))))
+    (progn
+      (forged good 0 0) (forged good 9 15)
+      (ck "max slot" (nm/nmea-meta-get (i64-vec-set (nm/nmea-meta-new) 0 mn) 0) -1)
+      (ck "min slot" (nm/nmea-meta-get (i64-vec-set (nm/nmea-meta-new) 2 mn) 2) -1)
+      (ck "big slot" (nm/nmea-meta-get (i64-vec-set (nm/nmea-meta-new) 5 mn) 5) -1)
+      (ck "neg slot" (nm/nmea-meta-get (i64-vec-set (nm/nmea-meta-new) 6 neg) 6) -1)
+      (ck "idx max" (nm/nmea-meta-get good mx) -1)
+      (ck "idx min" (nm/nmea-meta-get good mn) -1)
+      (ck "idx big" (nm/nmea-meta-get good big) -1)
+      (ck "idx neg" (nm/nmea-meta-get good neg) -1)
+      (ck "f max" (nm/nmea-field-get (i64-vec-set (nm/nmea-field-new) 0 mn) 0) -1)
+      (ck "f min" (nm/nmea-field-get (i64-vec-set (nm/nmea-field-new) 1 mn) 1) -1)
+      (ck "f idx" (nm/nmea-field-get (nm/nmea-field-new) big) -1)
+      (ck "short get" (nm/nmea-meta-get (i64-vec-make 9 0) 0) -1)
+      (ck "f short" (nm/nmea-field-get (i64-vec-make 3 0) 0) -1)
+      (yes "rc max" (equal (nm/nmea-rc-name mx) "unknown nmea0183 error"))
+      (yes "rc min" (equal (nm/nmea-rc-name mn) "unknown nmea0183 error"))
+      (yes "rc big" (equal (nm/nmea-rc-name big) "unknown nmea0183 error"))
+      (yes "rc neg" (equal (nm/nmea-rc-name neg) "unknown nmea0183 error"))
+      0)))
+
+;; ============================================================================
+;; 5. Sentence and field iterators
+;; ============================================================================
+
+;; Expect one sentence item: rc kind addr field-count next relative to st.
+(def- sitem ((name str) (m &i64-vec) (st i64) (rc i64) (kind i64) (fc i64) (next i64)) -> i64
+  (progn
+    (ck (cat name " rc") (nm/nmea-meta-get m 0) rc)
+    (cond
+      ((fx= rc 0)
+       (progn (ck (cat name " next") (nm/nmea-meta-get m 9) (fx+ st next)) (ck (cat name " kind") (nm/nmea-meta-get m 2) kind)
+         (ck (cat name " fc") (nm/nmea-meta-get m 5) fc)))
+      ((fx= rc 1)
+       (progn (ck (cat name " next") (nm/nmea-meta-get m 9) (fx+ st next)) (yes (cat name " reset") (mall? m 2 9 -1))))
+      (t (yes (cat name " reset") (mall? m 2 10 -1))))
+    (if (fx> (i64-vec-len m) 10) (ck (cat name " tail") (i64-vec-ref m 10) 77) 0)))
+
+;; Next sentence from s at relative pos behind a prefix.
+(def- sstep ((s str) (pos i64) (f i64) (ml i64)) -> !i64-vec
+  (nm/nmea-next-sentence-into (framed s 3 44) 3 (fx+ 3 (len s)) (fx+ 3 pos) f ml 100 (i64-vec-make 12 77)))
+
+;; Sentence spans, two-sentence framing, exhaustion and cursor errors.
+(def- sentences () -> i64
+  (let* ((s1 (s-gga)) (s2 (s-ais)) (s3 (cat (s-gga) (s-ais))))
+    (progn
+      (sitem "s1" (sstep s1 0 0 5000) 3 0 0 3 (len s1))
+      (sitem "sais" (sstep s2 0 0 5000) 3 0 1 8 (len s2))
+      (sitem "first" (sstep s3 0 0 5000) 3 0 0 3 (len s1))
+      (sitem "second" (sstep s3 (len s1) 0 5000) 3 0 1 8 (len s3))
+      (sitem "done" (sstep s3 (len s3) 0 5000) 3 1 -1 -1 (len s3))
+      (sitem "bad start" (sstep "XGPGGA,1,2*55\r\n" 0 0 5000) 3 -4 -1 -1 0)
+      (sitem "bad flags" (sstep s1 0 32 5000) 3 -1 -1 -1 0)
+      (sitem "bad pos" (nm/nmea-next-sentence-into (bytes s1) 0 (len s1) 99 0 5000 100 (i64-vec-make 12 77)) 0 -1 -1 -1 0)
+      (sitem "trunc" (sstep "$GPGGA,1,2*55" 0 0 5000) 3 -11 -1 -1 0)
+      (sitem "lf" (sstep "$GPGGA,1*4B\n" 0 8 5000) 3 0 0 2 12)
+      (sitem "cap" (sstep (cat "$GPGGA," (rep "A" 71) "*3B\r\n") 0 0 5000) 3 -2 -1 -1 0)
+      0)))
+
+;; Expect one field item: fs fe next rc relative to bs.
+(def- fitem ((name str) (o &i64-vec) (bs i64) (fs i64) (fe i64) (next i64) (rc i64)) -> i64
+  (progn
+    (ck (cat name " rc") (i64-vec-ref o 3) rc)
+    (ck (cat name " next") (i64-vec-ref o 2) (fx+ bs next))
+    (if (fx= rc 0)
+      (progn (ck (cat name " fs") (i64-vec-ref o 0) (fx+ bs fs))
+        (ck (cat name " fe") (i64-vec-ref o 1) (fx+ bs fe)))
+      (yes (cat name " reset") (mall? o 0 2 -1)))
+    (if (fx> (i64-vec-len o) 4) (ck (cat name " tail") (i64-vec-ref o 4) 77) 0)))
+
+;; Field body bs..be with buf framed at 3.
+(def- fstep ((body str) (cursor i64)) -> !i64-vec
+  (nm/nmea-next-field-into (framed body 3 44) 3 (fx+ 3 (len body)) (fx+ 3 cursor) (i64-vec-make 5 77)))
+
+;; Field spans, empty fields, trailing comma and getter parity.
+(def- fields () -> i64
+  (progn
+    (fitem "addr" (fstep "GPGGA,1,,2" 0) 3 0 5 5 0)
+    (fitem "second" (fstep "GPGGA,1,,2" 5) 3 6 7 7 0)
+    (fitem "empty" (fstep "GPGGA,1,,2" 7) 3 8 8 8 0)
+    (fitem "last" (fstep "GPGGA,1,,2" 8) 3 9 10 10 0)
+    (fitem "done" (fstep "GPGGA,1,,2" 10) 3 0 0 10 1)
+    (fitem "trailing" (fstep "GPGGA," 5) 3 6 6 6 0)
+    (fitem "trailing done" (fstep "GPGGA," 6) 3 0 0 6 1)
+    (fitem "single" (fstep "GPGGA" 0) 3 0 5 5 0)
+    (fitem "single done" (fstep "GPGGA" 5) 3 0 0 5 1)
+    (ck "field get fs" (nm/nmea-field-get (fstep "GPGGA,1,,2" 0) 0) 3)
+    (ck "field get fe" (nm/nmea-field-get (fstep "GPGGA,1,,2" 0) 1) 8)
+    (yes "ffail" (mall? (nm/nmea-next-field-into (bytes "GPGGA") 0 5 99 (i64-vec-make 5 77)) 0 4 -1))
+    0))
+
+;; ============================================================================
+;; 6. Emitters, checksum, scaling
+;; ============================================================================
+
+;; Emit body at wp of room bytes; want "" means untouched with rc.
+(def- emit ((body str) (f i64) (ml i64) (mf i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (len body)) (b (framed body 3 48))
+         ((o !u8-vec) (nm/nmea-emit-into (u8-vec-make room 170) wp b 3 (fx+ 3 n) f ml mf)))
+    (progn
+      (ck (cat "emit check " body) (nm/nmea-emit-check b 3 (fx+ 3 n) f ml mf room wp) rc)
+      (ck (cat "emit size " body) (nm/nmea-emit-size b 3 (fx+ 3 n) f ml mf) (if (or (fx= rc -15) (and (fx= rc -1) (fx< wp 0))) 15 rc))
+      (if (fx< rc 0) (yes (cat "emit untouched " body) (all? o 0 room 170))
+        (yes (cat "emit " body)
+          (and (fx= (len want) rc) (text? o wp want 0)
+               (all? o 0 wp 170) (all? o (fx+ wp rc) room 170)))))))
+
+;; Canonical framing, exact fit, cursors, wrong budgets and TAG.
+(def- emitters () -> i64
+  (progn
+    (emit "$GPGGA,1,2" 0 5000 100 20 0 15 "$GPGGA,1,2*55\r\n")
+    (emit "$GPGGA,1,2" 0 5000 100 25 5 15 "$GPGGA,1,2*55\r\n")
+    (emit "$GPGGA,1,2" 0 5000 100 14 0 -15 "")
+    (emit "$GPGGA,1,2" 0 5000 100 20 6 -15 "")
+    (emit "$GPGGA,1,2" 0 5000 100 20 20 -15 "")
+    (emit "$GPGGA,1,2" 0 5000 100 20 -1 -1 "")
+    (emit "$GPGGA,1,2" 32 5000 100 20 0 -1 "")
+    (emit "XGPGGA,1,2" 0 5000 100 20 0 -4 "")
+    (emit "$GPGGA,1$2" 0 5000 100 20 0 -6 "")
+    (emit "$GPGGA,1,2*55" 0 5000 100 25 0 -6 "")
+    (emit "$GPGGA,1,2" 0 5 100 20 0 -2 "")
+    (emit "$GPGGA,1,2" 0 5000 2 20 0 -13 "")
+    (emit (s-tag) 0 5000 100 25 0 -12 "")
+    (emit "\\s:123*79\\$GPGGA,1,2" 1 5000 100 25 0 25 "\\s:123*79\\$GPGGA,1,2*55\r\n")
+    (emit "!AIVDM,1,1*34\r\n" 0 5000 100 25 0 -6 "")
+    (ck "emit dlen" (nm/nmea-emit-check (bytes "$GPGGA,1,2") 0 (len "$GPGGA,1,2") 0 5000 100 -1 0) -1)
+    (ck "emit wp max" (nm/nmea-emit-check (bytes "$GPGGA,1,2") 0 (len "$GPGGA,1,2") 0 5000 100 1152921504606846975 1152921504606846975) -15)
+    (ck "cs ok" (nm/nmea-checksum (bytes "GPGGA,1,2") 0 9) 85)
+    (ck "cs empty" (nm/nmea-checksum (bytes "") 0 0) 0)
+    (ck "cs bad" (nm/nmea-checksum (bytes "GPGGA") -1 5) -1)
+    0))
+
+;; Emit then validate: kind, field-count and checksum survive the round trip.
+(def- roundtrip () -> i64
+  (let* ((body "$GNRMC,1,2") (n (len body)) (b (framed body 2 48))
+         ((o !u8-vec) (nm/nmea-emit-into (u8-vec-make 30 170) 2 b 2 (fx+ 2 n) 0 5000 100))
+         ((m !i64-vec) (nm/nmea-validate-into o 2 (fx+ 2 15) 0 5000 100 (nm/nmea-meta-new))))
+    (progn
+      (ck "rt rc" (nm/nmea-meta-get m 0) 0)
+      (ck "rt kind" (nm/nmea-meta-get m 2) 0)
+      (ck "rt fc" (nm/nmea-meta-get m 5) 3)
+      (ck "rt cs" (nm/nmea-meta-get m 6) (nm/nmea-checksum (bytes "GNRMC,1,2") 0 9))
+      (yes "rt text" (text? o 2 (wire "GNRMC,1,2") 0))
+      (ck "rt size" (nm/nmea-emit-size b 2 (fx+ 2 n) 0 5000 100) 15)
+      0)))
+
+;; Interleaved small and large validation: both linear, no shared state.
+(def- scale-loop ((small &u8-vec) (large &u8-vec) (i i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx>= i 100) acc
+    (let* (((ms !i64-vec) (nm/nmea-validate-into small 0 (u8-vec-len small) 0 5000 100 m))
+           (rc1 (nm/nmea-meta-get ms 0))
+           ((ml !i64-vec) (nm/nmea-validate-into large 0 (u8-vec-len large) 16 5000 100 ms))
+           (rc2 (nm/nmea-meta-get ml 0))
+           (bad? (or (not (fx= rc1 0)) (not (fx= rc2 0)))))
+      (scale-loop small large (fx+ i 1) ml (if bad? (fx+ acc 1) acc)))))
+
+;; Small 15-byte and large ~5000-byte sentences interleaved 100 times.
+(def- scaling () -> i64
+  (let* ((small (bytes (s-gga)))
+         (large-body (cat "GPGGA," (rep "A" 4980)))
+         (large (bytes (wire large-body))))
+    (ck "scale acc" (scale-loop small large 0 (nm/nmea-meta-new) 0) 0)))
+
+;; ============================================================================
+;; 7. Zero-GC probes
+;; ============================================================================
+
+;; Sum of validator rc and kind for probe; one borrowed read pair.
+(def- probe-rc-kind ((m &i64-vec)) -> i64
+  (fx+ (nm/nmea-meta-get m 0) (nm/nmea-meta-get m 2)))
+
+;; Loop reusing every buffer; no allocation inside the loop.
+(def- probe-loop ((n i64) (b &u8-vec) (body &u8-vec) (m !i64-vec) (f !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (nm/nmea-validate-into b 0 (len (s-gga)) 0 5000 100 m))
+           (rc1 (nm/nmea-meta-get m1 0))
+           ((m2 !i64-vec) (nm/nmea-next-sentence-into b 0 (len (s-gga)) 0 0 5000 100 m1))
+           (s2 (probe-rc-kind m2))
+           ((f1 !i64-vec) (nm/nmea-next-field-into b 1 10 1 f))
+           (rc3 (nm/nmea-field-get f1 3))
+           (cs (nm/nmea-checksum b 1 10))
+           (sz (nm/nmea-emit-size body 0 10 0 5000 100))
+           (ck2 (nm/nmea-emit-check body 0 10 0 5000 100 (u8-vec-len d) 0))
+           ((d1 !u8-vec) (nm/nmea-emit-into d 0 body 0 10 0 5000 100))
+           (bb (u8-vec-ref d1 0))
+           (h (len (nm/nmea-rc-name rc1)))
+           (nacc (fx+ acc (fx+ rc1 (fx+ s2 (fx+ rc3 (fx+ cs (fx+ sz (fx+ ck2 (fx+ bb h))))))))))
+      (probe-loop (fx- n 1) b body m2 f1 d1 nacc))))
+
+;; Fixed setup, then n zero-alloc rounds; digest must be 0 on success.
+(def- probe-main ((n i64)) -> i64
+  (let* ((b (bytes (s-gga))) (body (bytes "$GPGGA,1,2"))
+         ((acc i64) (probe-loop n b body (nm/nmea-meta-new) (nm/nmea-field-new) (u8-vec-make 32 0) 0)))
+    (if (fx= acc (fx* n 153)) 0 (error (cat "probe main acc " (str acc))))))
+
+;; Forged-slot loop: getters only, no allocation per round.
+(def- forged-loop ((n i64) (fm !i64-vec) (ff !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (nm/nmea-meta-get fm 0))
+          (g (nm/nmea-field-get ff 0))
+          (h (len (nm/nmea-rc-name -10))))
+      (forged-loop (fx- n 1) fm ff (fx+ acc (fx+ a (fx+ g h)))))))
+
+;; Identical forged setup for n=0 and n=5000 so ALLOC_BYTES delta is exact.
+(def- probe-forged ((n i64)) -> i64
+  (if (fx= (forged-loop n (i64-vec-set (i64-vec-set (nm/nmea-meta-new) 0 -1000000) 8 -1000000) (i64-vec-set (nm/nmea-field-new) 0 -1000000) 0) (fx* n 15)) 0 (error "probe forged")))
+
+;; Same step plus one allocating scalar validation per round.
+(def- probe-plant-loop ((n i64) (b &u8-vec) (body &u8-vec) (m !i64-vec) (f !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (nm/nmea-validate-into b 0 (len (s-gga)) 0 5000 100 m))
+           (plant (nm/nmea-validate b 0 (len (s-gga)) 0 5000 100))
+           (rc1 (nm/nmea-meta-get m1 0))
+           ((m2 !i64-vec) (nm/nmea-next-sentence-into b 0 (len (s-gga)) 0 0 5000 100 m1))
+           (s2 (probe-rc-kind m2))
+           ((f1 !i64-vec) (nm/nmea-next-field-into b 1 10 1 f))
+           (rc3 (nm/nmea-field-get f1 3))
+           (cs (nm/nmea-checksum b 1 10))
+           (sz (nm/nmea-emit-size body 0 10 0 5000 100))
+           (ck2 (nm/nmea-emit-check body 0 10 0 5000 100 (u8-vec-len d) 0))
+           ((d1 !u8-vec) (nm/nmea-emit-into d 0 body 0 10 0 5000 100))
+           (bb (u8-vec-ref d1 0))
+           (h (len (nm/nmea-rc-name rc1)))
+           (nacc (fx+ acc (fx+ plant (fx+ rc1 (fx+ s2 (fx+ rc3 (fx+ cs (fx+ sz (fx+ ck2 (fx+ bb h)))))))))))
+      (probe-plant-loop (fx- n 1) b body m2 f1 d1 nacc))))
+
+;; Planted control: one allocating wrapper per round must cost bytes.
+(def- probe-planted ((n i64)) -> i64
+  (let* ((b (bytes (s-gga)))
+         ((acc i64) (probe-plant-loop n b (bytes "$GPGGA,1,2") (nm/nmea-meta-new) (nm/nmea-field-new) (u8-vec-make 32 0) 0)))
+    (if (fx= acc (fx* n 153)) 0 (error "probe planted"))))
+
+;; Warm setup-only allocation baseline.
+(def gc-probe-0 () -> i64 (probe-main 0))
+;; Ten thousand zero-alloc rounds, including sentence, field, emit and checksum.
+(def gc-probe-10000 () -> i64 (probe-main 10000))
+;; Warm forged baseline.
+(def gc-probe-forged-0 () -> i64 (probe-forged 0))
+;; Five thousand forged-slot rounds.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+;; Positive control: 2000 rounds with one planted allocation each.
+(def gc-probe-planted () -> i64 (probe-planted 2000))
+
+;; ============================================================================
+;; 8. Entry point
+;; ============================================================================
+
+;; Run every table, scaling and one probe round.
+(def main () -> str
+  (progn
+    (accepts) (errors) (flag-accepts) (caps) (encapsulation) (tag-syntax) (tagged-caps) (leftmost)
+    (ck "hostile 256K" (emit-early 262144) 10000) (ck "hostile 512K" (nm/nmea-emit-size (hostile 524288) 0 524288 0 82 100) -2) (arguments) (forged-checks)
+    (sentences) (fields) (emitters) (roundtrip) (scaling)
+    (ck "probe" (probe-main 3) 0) (ck "forged" (probe-forged 3) 0) (ck "planted" (probe-planted 3) 0))
+  "NMEA0183_CHECKED_OK ALL_TESTS_PASSED")

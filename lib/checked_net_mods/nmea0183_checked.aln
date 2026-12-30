@@ -1,0 +1,678 @@
+;;; Pure, zero-GC NMEA 0183 / IEC 61162-1 sentence framing, XOR checksum,
+;;; field iterator and canonical emitter (`--caps none --strict-types
+;;; --fail-on-opt-fallback`, ZERO imports, self-tail-recursive DAG loops,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Sentence kinds and the exact admitted address policy:
+;;;   - Encapsulation (`!`, kind AIS) admits only a 5-char address whose
+;;;     talker is one of the IEC 61162-1 AIS and shore-station talkers
+;;;     `AB AD AI AN AR AS AT AX BS SA` and whose formatter is one of the
+;;;     encapsulated formatters `VDM VDO ABM BBM`, so `!ABVDM` and `!BSVDM`
+;;;     pass while `!AIGGA` and `!XXFOO` fail with `-5`.
+;;;   - Parametric (`$`) admits a 5-char `[A-Z0-9]` talker/formatter whose
+;;;     formatter is not encapsulation-only, so `$AIVDM` fails with `-5`,
+;;;     while the parametric AIS formatters `SSD` and `VSD` need `$`.
+;;;     A parametric address ending in `Q` is a query.
+;;;   - Proprietary is `$P` plus a manufacturer address of 4 or more
+;;;     `[A-Z0-9]` bytes in total, and it never uses `!`.
+;;;
+;;; Flags (bitmask, unknown bits or negative values fail closed with `-1`):
+;;;   1  NMEA_ALLOW_TAG_BLOCK            allow `\tag*HH\$` prefix
+;;;   2  NMEA_ALLOW_LOWERCASE_HEX        allow `a-f` in checksums and `^HH`
+;;;   4  NMEA_ALLOW_OPTIONAL_CHECKSUM    allow sentences without `*HH`
+;;;   8  NMEA_ALLOW_LF_ONLY              allow LF terminator besides CRLF
+;;;   16 NMEA_ALLOW_LONGER_THAN_82       allow length over classic 82 bytes
+;;;
+;;; Lengths are separate budgets, and a TAG block never spends any of the
+;;; classic sentence allowance:
+;;;   - A TAG block is at most 80 bytes in total, delimiters included.
+;;;   - The sentence after it, `$` or `!` through its terminator, is at most
+;;;     82 bytes unless flag 16 lifts that classic cap.
+;;;   - `max-len` always caps the combined total, TAG plus sentence. The
+;;;     single validator and the emitter check that total (and, for the
+;;;     emitter, the effective classic cap) before they scan anything, so a
+;;;     hostile oversized source costs O(1). The stream iterator bounds each
+;;;     scan by the same caps, so it costs O(cap), never O(remaining input).
+;;; Errors (rc, then err-offset; the leftmost failure wins once scanning
+;;; starts, and a cap reports `-2` when a scan reaches it):
+;;;   -1  bad bounds, flags, budgets or short meta (offset -1)
+;;;   -2  max-len, 80-byte TAG cap or 82-byte cap exceeded (offset start)
+;;;   -3  empty input (offset start)
+;;;   -4  bad start delimiter (offset delimiter)
+;;;   -5  bad address charset or length or talker (offending byte or start)
+;;;   -6  bad payload byte, reserved or non-printable (offending byte)
+;;;   -7  missing mandatory checksum (offset body-end)
+;;;   -8  checksum hex not hex (offset bad hex byte)
+;;;   -9  lowercase hex without flag (offset bad hex byte)
+;;;  -10  checksum mismatch, body or TAG (offset star)
+;;;  -11  bad or missing CRLF/LF terminator (offset terminator)
+;;;  -12  TAG block disallowed or malformed (offset TAG byte or end)
+;;;  -13  too many fields over max-fields (offset body-start)
+;;;  -14  trailing bytes after single sentence (offset after terminator)
+;;;  -15  emitter destination too small (emit-check only, offset -1)
+;;; Iterator exhaustion is rc `1`, not an error.
+;;;
+;;; Meta (10 slots, reusable `!i64-vec`, full reset on success and error):
+;;;   [0] rc (0 ok, 1 exhausted for next-sentence only, -1..-14 error)
+;;;   [1] err-off (absolute error offset, -1 on ok and for -1)
+;;;   [2] kind (0 standard, 1 AIS, 2 proprietary, 3 query, -1 on error)
+;;;   [3] addr-start (absolute, -1 on error)
+;;;   [4] addr-len (4.. or 5 on ok, -1 on error)
+;;;   [5] field-count (total comma fields incl. address, -1 on error)
+;;;   [6] checksum-byte (computed XOR 0..255 on ok, -1 on error)
+;;;   [7] body-start (== addr-start on ok, -1 on error)
+;;;   [8] body-end (star or terminator offset on ok, -1 on error)
+;;;   [9] next-pos (end on validate ok, after-terminator on next ok,
+;;;       end on rc1, -1 on error)
+;;; Field item (4 slots): fstart, fend, next (comma offset or body-end),
+;;; rc (0 field, 1 end, -1 bad cursor or bounds). Start with cursor equal
+;;; to body-start, then pass next back.
+;;; Payload bytes are `0x20..0x7E` minus `$ ! * \ ~` and DEL, plus `^HH`
+;;; escapes with valid hex. `^` alone is an error. Hex pairs and escapes
+;;; validate their first byte completely before their second, so the
+;;; leftmost bad byte always wins.
+;;; A TAG block (flag 1) is `\` params `*HH\`, where params is a non-empty
+;;; comma-separated list of `key:value` parameters and no key repeats. The
+;;; admitted IEC 61162-450 keys are the single lowercase letters
+;;; `c d g n r s t`, values are never empty and never hold a second `:`, and
+;;; each value follows its key: `c`, `n` and `r` are digits, `g` is
+;;; digits-`-`-digits-`-`-digits, `s` and `d` are `[A-Za-z0-9._-]`, and `t`
+;;; is printable text minus `$ ! * : \ ~` with `^HH` escapes for anything
+;;; else. Empty parameters, missing colons and unknown keys all fail.
+;;; Emitter input `src[sp..end)` is TAG? + delimiter + address + fields
+;;; without `*HH` and without terminator. Output is input bytes plus
+;;; uppercase `*HH\r\n`. All emitters leave dst 100% untouched on error.
+(module nmea0183_checked
+  (export FLAG-NONE NMEA_ALLOW_TAG_BLOCK NMEA_ALLOW_LOWERCASE_HEX
+          NMEA_ALLOW_OPTIONAL_CHECKSUM NMEA_ALLOW_LF_ONLY NMEA_ALLOW_LONGER_THAN_82
+          NMEA-KIND-STANDARD NMEA-KIND-AIS NMEA-KIND-PROPRIETARY NMEA-KIND-QUERY
+          NMEA-MAX-SENTENCE-LEN
+          nmea-meta-new nmea-field-new nmea-meta-get nmea-field-get nmea-rc-name
+          nmea-validate-into nmea-validate nmea-valid?
+          nmea-next-sentence-into nmea-next-field-into nmea-checksum
+          nmea-emit-size nmea-emit-check nmea-emit-into)
+
+  ;; Strict policy: TAG off, uppercase hex, mandatory checksum, CRLF, 82 cap.
+  (def FLAG-NONE () -> i64 0)
+  ;; Allow IEC 61162-1 TAG block prefix.
+  (def NMEA_ALLOW_TAG_BLOCK () -> i64 1)
+  ;; Allow lowercase hex in checksum and caret escapes.
+  (def NMEA_ALLOW_LOWERCASE_HEX () -> i64 2)
+  ;; Allow sentences without checksum suffix.
+  (def NMEA_ALLOW_OPTIONAL_CHECKSUM () -> i64 4)
+  ;; Allow LF-only terminator besides CRLF.
+  (def NMEA_ALLOW_LF_ONLY () -> i64 8)
+  ;; Allow sentence longer than 82 bytes up to max-len.
+  (def NMEA_ALLOW_LONGER_THAN_82 () -> i64 16)
+  ;; Standard `$TTFFF` kind.
+  (def NMEA-KIND-STANDARD () -> i64 0)
+  ;; AIS `!` encapsulated kind.
+  (def NMEA-KIND-AIS () -> i64 1)
+  ;; Proprietary `$P` kind.
+  (def NMEA-KIND-PROPRIETARY () -> i64 2)
+  ;; Query `...Q` kind.
+  (def NMEA-KIND-QUERY () -> i64 3)
+  ;; Classic 82-byte maximum sentence length.
+  (def NMEA-MAX-SENTENCE-LEN () -> i64 82)
+
+  ;; ============================================================================
+  ;; 1. Bounds, Access and Metadata
+  ;; ============================================================================
+
+  ;; True numeric inputs below 2^60; negatives and wide values fail.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+
+  ;; True iff `[s..e)` is inside a buffer of length `n`.
+  (def- check-bounds ((n i64) (s i64) (e i64)) -> bool
+    (and (size? n) (size? s) (size? e) (fx<= s e) (fx<= e n)))
+
+  ;; Overflow-free span check: `0 <= pos <= blen`, `0 <= n <= blen-pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (size? blen) (size? pos) (size? n) (fx<= pos blen) (fx<= n (fx- blen pos))))
+
+  ;; Safe byte read, 0 when out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (size? i) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write, unchanged when out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (size? wp) (fx< wp (u8-vec-len out)) (size? b) (fx<= b 255))
+      (u8-vec-set out wp b) out))
+
+  ;; True iff bit is set in flags.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (not (fx= (fxand flags bit) 0)))
+
+  ;; True iff flags uses only bits 0..4.
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (size? flags) (fx<= flags 31)))
+
+  ;; Allocate fresh 10-slot validator metadata.
+  (def nmea-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Allocate fresh 4-slot field iterator metadata.
+  (def nmea-field-new () -> !i64-vec (i64-vec-make 4 -1))
+
+  ;; Clear 0..n-1 slots to -1.
+  (def- clear-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) m (clear-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+
+  ;; Clear every slot of a short vector to -1.
+  (def- clear-short ((m !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len m))) (if (fx<= n 0) m (clear-loop m 0 n))))
+
+  ;; Write all 10 validator slots, or clear when short.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (kind i64) (as i64) (al i64)
+                    (fc i64) (cs i64) (bs i64) (be i64) (nx i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) (clear-short m)
+      (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 kind) 3 as))
+             ((b !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 al) 5 fc) 6 cs) 7 bs)))
+        (i64-vec-set (i64-vec-set b 8 be) 9 nx))))
+
+  ;; Fail closed: rc and offset kept, all other slots -1.
+  (def- meta-fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Write all 4 field slots, or clear when short.
+  (def- field-write ((m !i64-vec) (fs i64) (fe i64) (nx i64) (rc i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 4) (clear-short m)
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 fs) 1 fe) 2 nx) 3 rc)))
+
+  ;; Fail closed field item with status rc.
+  (def- field-fail ((m !i64-vec) (rc i64)) -> !i64-vec
+    (field-write m -1 -1 -1 rc))
+
+  ;; Exhausted field item at body-end.
+  (def- field-end ((m !i64-vec) (be i64)) -> !i64-vec
+    (field-write m -1 -1 be 1))
+
+  ;; Read slot in lo..hi with unboxed u64 check; forged wide values give -1.
+  (def- slot-in ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
+    (let ((d (u64- (i64-vec-ref m slot) lo)))
+      (if (u64<= d (u64- hi lo))
+        (let ((x (u64->i64 d))) (if (fixnump x) (fx+ lo x) -1))
+        -1)))
+
+  ;; Validator slot by index; -1 on short vec, bad index or forged value.
+  (def nmea-meta-get ((m &i64-vec) (idx i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (u64< idx 10))
+      (slot-in m idx -15 1152921504606846975) -1))
+
+  ;; Field slot by index; -1 on short vec, bad index or forged value.
+  (def nmea-field-get ((m &i64-vec) (idx i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 4) (u64< idx 4))
+      (slot-in m idx -1 1152921504606846975) -1))
+
+  ;; Diagnostic name for rc 0 and -1..-15; unknown gives unknown string.
+  (def nmea-rc-name ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad arguments, bounds, flags, budgets or short meta")
+      (-2 "max-len, TAG or 82-byte cap exceeded")
+      (-3 "empty input")
+      (-4 "bad start delimiter")
+      (-5 "bad address")
+      (-6 "bad payload byte")
+      (-7 "missing mandatory checksum")
+      (-8 "checksum hex is not hex")
+      (-9 "lowercase hex without flag")
+      (-10 "checksum mismatch")
+      (-11 "bad terminator")
+      (-12 "bad TAG block")
+      (-13 "too many fields")
+      (-14 "trailing bytes")
+      (-15 "destination too small")
+      (else "unknown nmea0183 error")))
+
+  ;; ============================================================================
+  ;; 2. Character and XOR Helpers
+  ;; ============================================================================
+
+  ;; True iff byte is `[A-Z0-9]` address character.
+  (def- alnum? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))))
+
+  ;; Hex value 0..15 or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; True iff byte is lowercase hex `a-f`.
+  (def- lower-hex? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 102)))
+
+  ;; Uppercase hex ASCII byte for nibble 0..15.
+  (def- hex-byte ((n i64)) -> i64
+    (let ((d (fxand n 15))) (if (fx< d 10) (fx+ 48 d) (fx+ 55 d))))
+
+  ;; XOR bytes in `[s..e)` to a byte 0..255.
+  (def- xor-loop ((buf &u8-vec) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (xor-loop buf (fx+ i 1) e (fxxor acc (get-u8 buf i)))))
+
+  ;; XOR checksum over `[start..end)` or -1 on bad bounds.
+  (def nmea-checksum ((buf &u8-vec) (start i64) (end i64)) -> i64
+    (if (not (check-bounds (u8-vec-len buf) start end)) -1
+      (xor-loop buf start end 0)))
+
+  ;; Exclusive sentence scan limit: the combined max-len limit, tightened to
+  ;; 82 bytes past the delimiter (less slack bytes the emitter still has to
+  ;; add) unless flag 16 lifts the classic cap. The TAG never counts here.
+  (def- sent-limit ((delim i64) (flags i64) (total i64) (slack i64)) -> i64
+    (let ((classic (fx+ delim (fx- 82 slack))))
+      (if (or (flag-set? flags 16) (fx< total classic)) total classic)))
+
+  ;; Cap limit index: min(pos+cap, e) without overflow.
+  (def- limit-of ((pos i64) (e i64) (cap i64)) -> i64
+    (let ((rem (fx- e pos))) (if (fx< cap rem) (fx+ pos cap) e)))
+
+  ;; ============================================================================
+  ;; 3. TAG, Address and Body Scanners
+  ;; ============================================================================
+
+  ;; Find TAG star at i; values rc off (rc 0 ok, -12 error, -2 at the cap).
+  (def- tag-star ((buf &u8-vec) (i i64) (e i64) (pos i64) (limit i64)) -> (values i64 i64)
+    (cond ((and (fx>= i limit) (fx< limit e)) (values -2 pos))
+          ((fx>= i e) (values -12 e))
+          ((fx= (get-u8 buf i) 42) (values 0 i))
+          ((fx= (get-u8 buf i) 92) (values -12 i))
+          ((or (fx< (get-u8 buf i) 32) (fx> (get-u8 buf i) 126)) (values -12 i))
+          (t (tag-star buf (fx+ i 1) e pos limit))))
+
+  ;; Error of one hex byte alone: 0 ok, -9 lowercase without the flag, else
+  ;; bad-rc. Callers finish byte 0 before they look at byte 1 at all.
+  (def- hex-err ((b i64) (flags i64) (bad-rc i64)) -> i64
+    (cond ((and (lower-hex? b) (not (flag-set? flags 2))) -9)
+          ((fx< (hex-val b) 0) bad-rc)
+          (t 0)))
+
+  ;; Parse two hex bytes at p, leftmost byte first; values rc off parsed.
+  (def- hex-pair ((buf &u8-vec) (p i64) (e i64) (flags i64)) -> (values i64 i64 i64)
+    (cond ((fx>= p e) (values -8 p 0))
+          ((fx< (hex-err (get-u8 buf p) flags -8) 0) (values (hex-err (get-u8 buf p) flags -8) p 0))
+          ((fx>= (fx+ p 1) e) (values -8 e 0))
+          ((fx< (hex-err (get-u8 buf (fx+ p 1)) flags -8) 0)
+           (values (hex-err (get-u8 buf (fx+ p 1)) flags -8) (fx+ p 1) 0))
+          (t (values 0 -1 (fx+ (fx* (hex-val (get-u8 buf p)) 16) (hex-val (get-u8 buf (fx+ p 1))))))))
+
+  ;; Bit of an admitted TAG key (c d g n r s t), or 0 for any other byte.
+  (def- tag-key-bit ((b i64)) -> i64
+    (case b (99 1) (100 2) (103 4) (110 8) (114 16) (115 32) (116 64) (else 0)))
+
+  ;; True iff byte is a digit.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff byte may appear in a source or destination TAG value.
+  (def- tag-id? ((b i64)) -> bool
+    (or (alnum? b) (and (fx>= b 97) (fx<= b 122)) (fx= b 46) (fx= b 95) (fx= b 45)))
+
+  ;; True iff a TAG value may end here: g needs its third digit group, and no
+  ;; value or group may be empty.
+  (def- tag-value-done? ((key i64) (seg i64) (ndig i64)) -> bool
+    (and (fx> ndig 0) (or (not (fx= key 103)) (fx= seg 2))))
+
+  ;; Check a caret escape in TAG text; values rc off next-index.
+  (def- tag-caret ((buf &u8-vec) (i i64) (e i64) (flags i64)) -> (values i64 i64 i64)
+    (cond ((fx>= (fx+ i 1) e) (values -12 i -1))
+          ((fx< (hex-err (get-u8 buf (fx+ i 1)) flags -12) 0)
+           (values (hex-err (get-u8 buf (fx+ i 1)) flags -12) (fx+ i 1) -1))
+          ((fx>= (fx+ i 2) e) (values -12 i -1))
+          ((fx< (hex-err (get-u8 buf (fx+ i 2)) flags -12) 0)
+           (values (hex-err (get-u8 buf (fx+ i 2)) flags -12) (fx+ i 2) -1))
+          (t (values 0 -1 (fx+ i 3)))))
+
+  ;; Scan one TAG value for key, tracking digit group seg and its length;
+  ;; values rc off next (the comma offset, or e at the star).
+  (def- tag-value ((buf &u8-vec) (i i64) (e i64) (flags i64) (key i64)
+                   (seg i64) (ndig i64)) -> (values i64 i64 i64)
+    (cond ((fx>= i e) (if (tag-value-done? key seg ndig) (values 0 -1 e) (values -12 e -1)))
+          ((fx= (get-u8 buf i) 44)
+           (if (tag-value-done? key seg ndig) (values 0 -1 i) (values -12 i -1)))
+          ((fx= key 103)
+           (cond ((digit? (get-u8 buf i)) (tag-value buf (fx+ i 1) e flags key seg (fx+ ndig 1)))
+                 ((and (fx= (get-u8 buf i) 45) (fx< seg 2) (fx> ndig 0))
+                  (tag-value buf (fx+ i 1) e flags key (fx+ seg 1) 0))
+                 (t (values -12 i -1))))
+          ((or (fx= key 99) (fx= key 110) (fx= key 114))
+           (if (digit? (get-u8 buf i)) (tag-value buf (fx+ i 1) e flags key seg (fx+ ndig 1))
+             (values -12 i -1)))
+          ((or (fx= key 115) (fx= key 100))
+           (if (tag-id? (get-u8 buf i)) (tag-value buf (fx+ i 1) e flags key seg (fx+ ndig 1))
+             (values -12 i -1)))
+          ((fx= (get-u8 buf i) 94)
+           (bind ((crc i64) (coff i64) (nx i64)) (tag-caret buf i e flags)
+             (if (fx< crc 0) (values crc coff -1)
+               (tag-value buf nx e flags key seg (fx+ ndig 1)))))
+          ((or (fx= (get-u8 buf i) 36) (fx= (get-u8 buf i) 33) (fx= (get-u8 buf i) 58)
+               (fx= (get-u8 buf i) 126))
+           (values -12 i -1))
+          (t (tag-value buf (fx+ i 1) e flags key seg (fx+ ndig 1)))))
+
+  ;; Scan the comma-separated TAG parameters in [i..e) with seen key bits;
+  ;; values rc off. A parameter always has a known key, a colon and a value.
+  (def- tag-params ((buf &u8-vec) (i i64) (e i64) (flags i64) (seen i64)) -> (values i64 i64)
+    (cond ((fx>= i e) (values -12 e))
+          ((fx= (tag-key-bit (get-u8 buf i)) 0) (values -12 i))
+          ((not (fx= (fxand seen (tag-key-bit (get-u8 buf i))) 0)) (values -12 i))
+          ((fx>= (fx+ i 1) e) (values -12 e))
+          ((not (fx= (get-u8 buf (fx+ i 1)) 58)) (values -12 (fx+ i 1)))
+          (t (bind ((vrc i64) (voff i64) (nx i64))
+               (tag-value buf (fx+ i 2) e flags (get-u8 buf i) 0 0)
+               (cond ((fx< vrc 0) (values vrc voff))
+                     ((fx>= nx e) (values 0 -1))
+                     (t (tag-params buf (fx+ nx 1) e flags
+                          (fxor seen (tag-key-bit (get-u8 buf i))))))))))
+
+  ;; Parse TAG at pos within its own 80-byte cap; values rc off delim-pos.
+  (def- tag-parse ((buf &u8-vec) (pos i64) (e i64) (flags i64) (limit i64)) -> (values i64 i64 i64)
+    (bind ((src i64) (star i64)) (tag-star buf (fx+ pos 1) e pos limit)
+      (cond ((fx< src 0) (values src star -1))
+            ((fx= star (fx+ pos 1)) (values -12 star -1))
+            ((fx> (fx+ star 4) e) (values -12 e -1))
+            ((fx> (fx+ star 4) limit) (values -2 pos -1))
+            (t (bind ((prc i64) (poff i64)) (tag-params buf (fx+ pos 1) star flags 0)
+              (cond ((fx< prc 0) (values prc poff -1))
+                    (t (bind ((hrc i64) (hoff i64) (parsed i64)) (hex-pair buf (fx+ star 1) e flags)
+                      (cond ((fx< hrc 0) (values hrc hoff -1))
+                            ((not (fx= (get-u8 buf (fx+ star 3)) 92)) (values -12 (fx+ star 3) -1))
+                            ((not (fx= (xor-loop buf (fx+ pos 1) star 0) parsed)) (values -10 star -1))
+                            (t (values 0 -1 (fx+ star 4))))))))))))
+
+  ;; TAG dispatch under the 80-byte TAG cap and the combined limit, whichever
+  ;; is tighter; values rc off delim-pos (delim-pos==pos when no TAG).
+  (def- core-tag ((buf &u8-vec) (pos i64) (e i64) (flags i64) (limit i64)) -> (values i64 i64 i64)
+    (cond ((and (flag-set? flags 1) (fx< pos e) (fx= (get-u8 buf pos) 92))
+           (tag-parse buf pos e flags (if (fx< (fx+ pos 80) limit) (fx+ pos 80) limit)))
+          ((and (fx< pos e) (fx= (get-u8 buf pos) 92)) (values -12 pos -1))
+          (t (values 0 -1 pos))))
+
+  ;; Scan address from as; values rc end-or-off.
+  (def- addr-scan ((buf &u8-vec) (i i64) (e i64) (pos i64) (limit i64)) -> (values i64 i64)
+    (cond ((and (fx>= i limit) (fx< limit e)) (values -2 pos))
+          ((fx>= i e) (values 0 e))
+          ((or (fx= (get-u8 buf i) 44) (fx= (get-u8 buf i) 42)
+               (fx= (get-u8 buf i) 13) (fx= (get-u8 buf i) 10)) (values 0 i))
+          ((not (alnum? (get-u8 buf i))) (values -5 i))
+          (t (addr-scan buf (fx+ i 1) e pos limit))))
+
+  ;; True iff the talker at as is an IEC 61162-1 AIS or shore-station talker
+  ;; (AB AD AI AN AR AS AT AX BS SA).
+  (def- ais-talker? ((buf &u8-vec) (as i64)) -> bool
+    (let ((a (get-u8 buf as)) (b (get-u8 buf (fx+ as 1))))
+      (or (and (fx= a 65) (or (fx= b 66) (fx= b 68) (fx= b 73) (fx= b 78)
+                              (fx= b 82) (fx= b 83) (fx= b 84) (fx= b 88)))
+          (and (fx= a 66) (fx= b 83))
+          (and (fx= a 83) (fx= b 65)))))
+
+  ;; True iff the formatter at as+2 is encapsulation-only (VDM VDO ABM BBM).
+  (def- encap-formatter? ((buf &u8-vec) (as i64)) -> bool
+    (let ((a (get-u8 buf (fx+ as 2))) (b (get-u8 buf (fx+ as 3))) (c (get-u8 buf (fx+ as 4))))
+      (or (and (fx= a 86) (fx= b 68) (or (fx= c 77) (fx= c 79)))
+          (and (fx= b 66) (fx= c 77) (or (fx= a 65) (fx= a 66))))))
+
+  ;; Sentence kind from address span, or -5. Encapsulation needs a listed AIS
+  ;; talker with an encapsulated formatter, parametric sentences refuse those
+  ;; formatters, and proprietary addresses only ever follow a dollar sign.
+  (def- addr-kind ((buf &u8-vec) (as i64) (ae i64) (delim i64)) -> i64
+    (let ((n (fx- ae as)))
+      (cond ((fx= delim 33)
+             (if (and (fx= n 5) (ais-talker? buf as) (encap-formatter? buf as)) 1 -5))
+            ((and (fx>= n 4) (fx= (get-u8 buf as) 80)) 2)
+            ((not (fx= n 5)) -5)
+            ((encap-formatter? buf as) -5)
+            ((fx= (get-u8 buf (fx+ as 4)) 81) 3)
+            (t 0))))
+
+  ;; Address stage; values rc off kind addr-start addr-end.
+  (def- core-addr ((buf &u8-vec) (delim-pos i64) (e i64) (pos i64) (limit i64)) -> (values i64 i64 i64 i64 i64)
+    (cond ((fx>= delim-pos e) (values -4 delim-pos -1 delim-pos delim-pos))
+          ((fx>= delim-pos limit) (values -2 pos -1 delim-pos delim-pos))
+          ((not (or (fx= (get-u8 buf delim-pos) 36) (fx= (get-u8 buf delim-pos) 33)))
+           (values -4 delim-pos -1 delim-pos delim-pos))
+          (t (let ((as (fx+ delim-pos 1)))
+               (bind ((arc i64) (aoff i64)) (addr-scan buf as e pos limit)
+                 (cond ((fx< arc 0) (values arc aoff -1 as as))
+                       (t (let ((kind (addr-kind buf as aoff (get-u8 buf delim-pos))))
+                            (if (fx< kind 0) (values -5 as -1 as aoff)
+                              (values 0 -1 kind as aoff))))))))))
+
+  ;; Check caret escape at i, first hex byte completely before the second;
+  ;; values rc off next-index.
+  (def- caret-check ((buf &u8-vec) (i i64) (e i64) (flags i64)) -> (values i64 i64 i64)
+    (cond ((fx>= (fx+ i 1) e) (values -6 i -1))
+          ((fx< (hex-err (get-u8 buf (fx+ i 1)) flags -6) 0)
+           (values (hex-err (get-u8 buf (fx+ i 1)) flags -6) (fx+ i 1) -1))
+          ((fx>= (fx+ i 2) e) (values -6 i -1))
+          ((fx< (hex-err (get-u8 buf (fx+ i 2)) flags -6) 0)
+           (values (hex-err (get-u8 buf (fx+ i 2)) flags -6) (fx+ i 2) -1))
+          (t (values 0 -1 (fx+ i 3)))))
+
+  ;; Scan data region from i; values rc off body-end star commas.
+  (def- body-scan ((buf &u8-vec) (i i64) (e i64) (flags i64)
+                   (pos i64) (limit i64) (commas i64)) -> (values i64 i64 i64 i64)
+    (cond ((and (fx>= i limit) (fx< limit e)) (values -2 pos -1 commas))
+          ((fx>= i e) (values 0 e 0 commas))
+          ((fx= (get-u8 buf i) 42) (values 0 i 1 commas))
+          ((or (fx= (get-u8 buf i) 13) (fx= (get-u8 buf i) 10)) (values 0 i 0 commas))
+          ((and (fx= (get-u8 buf i) 94) (fx> (fx+ i 3) limit) (fx< limit e))
+           (values -2 pos -1 commas))
+          ((fx= (get-u8 buf i) 94)
+           (bind ((crc i64) (coff i64) (nx i64)) (caret-check buf i e flags)
+             (if (fx< crc 0) (values crc coff -1 commas)
+               (body-scan buf nx e flags pos limit commas))))
+          ((or (fx= (get-u8 buf i) 36) (fx= (get-u8 buf i) 33) (fx= (get-u8 buf i) 92)
+               (fx= (get-u8 buf i) 126) (fx< (get-u8 buf i) 32) (fx> (get-u8 buf i) 126))
+           (values -6 i -1 commas))
+          (t (body-scan buf (fx+ i 1) e flags pos limit
+                        (if (fx= (get-u8 buf i) 44) (fx+ commas 1) commas)))))
+
+  ;; Emitter data scan (no star or terminator allowed); values rc off commas.
+  (def- emit-scan ((buf &u8-vec) (i i64) (e i64) (flags i64)
+                   (pos i64) (limit i64) (commas i64)) -> (values i64 i64 i64)
+    (cond ((and (fx>= i limit) (fx< limit e)) (values -2 pos commas))
+          ((fx>= i e) (values 0 -1 commas))
+          ((or (fx= (get-u8 buf i) 42) (fx= (get-u8 buf i) 13) (fx= (get-u8 buf i) 10))
+           (values -6 i commas))
+          ((and (fx= (get-u8 buf i) 94) (fx> (fx+ i 3) limit) (fx< limit e))
+           (values -2 pos commas))
+          ((fx= (get-u8 buf i) 94)
+           (bind ((crc i64) (coff i64) (nx i64)) (caret-check buf i e flags)
+             (if (fx< crc 0) (values crc coff commas)
+               (emit-scan buf nx e flags pos limit commas))))
+          ((or (fx= (get-u8 buf i) 36) (fx= (get-u8 buf i) 33) (fx= (get-u8 buf i) 92)
+               (fx= (get-u8 buf i) 126) (fx< (get-u8 buf i) 32) (fx> (get-u8 buf i) 126))
+           (values -6 i commas))
+          (t (emit-scan buf (fx+ i 1) e flags pos limit
+                        (if (fx= (get-u8 buf i) 44) (fx+ commas 1) commas)))))
+
+  ;; Terminator at p; values rc off next-pos.
+  (def- term-check ((buf &u8-vec) (p i64) (e i64) (flags i64)) -> (values i64 i64 i64)
+    (cond ((fx>= p e) (values -11 e -1))
+          ((fx= (get-u8 buf p) 10)
+           (if (flag-set? flags 8) (values 0 -1 (fx+ p 1)) (values -11 p -1)))
+          ((fx= (get-u8 buf p) 13)
+           (if (and (fx< (fx+ p 1) e) (fx= (get-u8 buf (fx+ p 1)) 10))
+             (values 0 -1 (fx+ p 2)) (values -11 p -1)))
+          (t (values -11 p -1))))
+
+  ;; Body stage; values rc off field-count checksum body-end next-pos.
+  (def- core-body ((buf &u8-vec) (pos i64) (e i64) (flags i64) (limit i64)
+                   (as i64) (ae i64) (max-fields i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (bind ((brc i64) (be i64) (star i64) (bcom i64))
+      (body-scan buf ae e flags pos limit 0)
+      (cond ((fx< brc 0) (values brc be -1 -1 -1 -1))
+            (t (let ((fc (fx+ bcom 1))
+                     (cs (xor-loop buf as be 0)))
+                 (cond ((fx> fc max-fields) (values -13 as -1 -1 -1 -1))
+                       ((fx= star 0) (if (flag-set? flags 4) (term-finish buf pos e flags limit be fc cs)
+                                           (values -7 be -1 -1 -1 -1)))
+                       (t (hex-finish buf pos e flags limit be fc cs))))))))
+
+  ;; Checksum hex and terminator after star; same tuple as core-body.
+  (def- hex-finish ((buf &u8-vec) (pos i64) (e i64) (flags i64) (limit i64)
+                    (star i64) (fc i64) (cs i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (if (and (fx> (fx+ star 3) limit) (fx< limit e)) (values -2 pos -1 -1 -1 -1)
+      (bind ((hrc i64) (hoff i64) (parsed i64)) (hex-pair buf (fx+ star 1) e flags)
+      (cond ((fx< hrc 0) (values hrc hoff -1 -1 -1 -1))
+            ((not (fx= parsed cs)) (values -10 star -1 -1 -1 -1))
+            (t (term-finish buf pos e flags limit star fc cs))))))
+
+  ;; Terminator check shared by checksum and optional paths.
+  (def- term-finish ((buf &u8-vec) (pos i64) (e i64) (flags i64) (limit i64)
+                     (be i64) (fc i64) (cs i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let ((tp (if (fx= (get-u8 buf be) 42) (fx+ be 3) be)))
+      (if (and (fx>= tp limit) (fx< tp e)) (values -2 pos -1 -1 -1 -1)
+        (bind ((trc i64) (toff i64) (tnext i64)) (term-check buf tp e flags)
+        (cond ((fx< trc 0) (values trc toff -1 -1 -1 -1))
+              ((fx> tnext limit) (values -2 pos -1 -1 -1 -1))
+              (t (values 0 -1 fc cs be tnext)))))))
+
+  ;; Full parse of one sentence at pos into meta; full reset on all paths. The
+  ;; TAG spends only its own 80-byte cap, since total caps TAG plus sentence
+  ;; while the sentence limit starts fresh at the delimiter.
+  (def- parse-into ((buf &u8-vec) (pos i64) (e i64) (flags i64)
+                   (max-fields i64) (total i64) (single bool) (m !i64-vec)) -> !i64-vec
+    (bind ((trc i64) (toff i64) (delim i64)) (core-tag buf pos e flags total)
+      (cond ((fx< trc 0) (meta-fail m trc toff))
+            (t (let ((limit (sent-limit delim flags total 0)))
+                 (bind ((arc i64) (aoff i64) (kind i64) (as i64) (ae i64))
+                   (core-addr buf delim e pos limit)
+                   (cond ((fx< arc 0) (meta-fail m arc aoff))
+                         (t (bind ((brc i64) (boff i64) (fc i64) (cs i64) (be i64) (nx i64))
+                              (core-body buf pos e flags limit as ae max-fields)
+                              (cond ((fx< brc 0) (meta-fail m brc boff))
+                                    ((and single (not (fx= nx e))) (meta-fail m -14 nx))
+                                    (t (meta-write m 0 -1 kind as (fx- ae as) fc cs as be nx))))))))))))
+
+  ;; ============================================================================
+  ;; 4. Public Validators
+  ;; ============================================================================
+
+  ;; Validate exactly one sentence `buf[start..end)`; meta reset on all paths.
+  (def nmea-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                           (max-len i64) (max-fields i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 10) (clear-short meta))
+          ((or (not (check-bounds (u8-vec-len buf) start end))
+               (not (flags-valid? flags)) (not (size? max-len)) (not (size? max-fields)))
+           (meta-fail meta -1 -1))
+          ((fx> (fx- end start) max-len) (meta-fail meta -2 start))
+          ((fx= start end) (meta-fail meta -3 start))
+          (t (parse-into buf start end flags max-fields end t meta))))
+
+  ;; Scalar validation returning rc; allocates one meta vector.
+  (def nmea-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                      (max-len i64) (max-fields i64)) -> i64
+    (nmea-meta-get (nmea-validate-into buf start end flags max-len max-fields (nmea-meta-new)) 0))
+
+  ;; True iff validation returns 0; allocates one meta vector.
+  (def nmea-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                    (max-len i64) (max-fields i64)) -> bool
+    (fx= (nmea-validate buf start end flags max-len max-fields) 0))
+
+  ;; Stream next sentence from pos in `buf[start..end)`; rc1 at end.
+  (def nmea-next-sentence-into ((buf &u8-vec) (start i64) (end i64) (pos i64)
+                                (flags i64) (max-len i64) (max-fields i64)
+                                (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 10) (clear-short meta))
+          ((or (not (check-bounds (u8-vec-len buf) start end))
+               (not (size? pos)) (fx< pos start) (fx> pos end)
+               (not (flags-valid? flags)) (not (size? max-len)) (not (size? max-fields)))
+           (meta-fail meta -1 -1))
+          ((fx= pos end) (meta-write meta 1 -1 -1 -1 -1 -1 -1 -1 -1 end))
+          (t (parse-into buf pos end flags max-fields (limit-of pos end max-len) nil meta))))
+
+  ;; ============================================================================
+  ;; 5. Field Iterator
+  ;; ============================================================================
+
+  ;; First comma offset at or after i, or be.
+  (def- find-comma ((buf &u8-vec) (i i64) (be i64)) -> i64
+    (cond ((fx>= i be) be)
+          ((fx= (get-u8 buf i) 44) i)
+          (t (find-comma buf (fx+ i 1) be))))
+
+  ;; Zero-GC field iterator over body `[bs..be)` with cursor bs/next.
+  (def nmea-next-field-into ((buf &u8-vec) (bs i64) (be i64) (cursor i64)
+                             (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 4) (clear-short out))
+          ((not (check-bounds (u8-vec-len buf) bs be)) (field-fail out -1))
+          ((or (not (size? cursor)) (fx< cursor bs) (fx> cursor be)) (field-fail out -1))
+          ((fx= bs be) (field-end out be))
+          (t (let ((fs (if (fx= cursor bs) bs (fx+ cursor 1))))
+               (cond ((fx> fs be) (field-end out be))
+                     ((fx= fs be) (field-write out be be be 0))
+                     (t (let ((fe (find-comma buf fs be)))
+                          (field-write out fs fe fe 0))))))))
+
+  ;; ============================================================================
+  ;; 6. Canonical Emitter
+  ;; ============================================================================
+
+  ;; Parse emitter input without checksum or terminator. Callers have already
+  ;; bounded the total, and the sentence scan still ends 77 bytes past the
+  ;; delimiter under the classic cap, because five bytes remain to add.
+  (def- emit-parse ((src &u8-vec) (sp i64) (end i64) (flags i64)
+                    (max-fields i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (bind ((trc i64) (toff i64) (delim i64)) (core-tag src sp end flags end)
+      (cond ((fx< trc 0) (values trc toff -1 -1 -1 -1 -1))
+            (t (let ((limit (sent-limit delim flags end 5)))
+                 (bind ((arc i64) (aoff i64) (kind i64) (as i64) (ae i64))
+                   (core-addr src delim end sp limit)
+                   (cond ((fx< arc 0) (values arc aoff -1 -1 -1 -1 -1))
+                         (t (bind ((src2 i64) (soff i64) (com i64))
+                              (emit-scan src ae end flags sp limit 0)
+                              (cond ((fx< src2 0) (values src2 soff -1 -1 -1 -1 -1))
+                                    ((fx> (fx+ com 1) max-fields) (values -13 as -1 -1 -1 -1 -1))
+                                    (t (values 0 -1 kind as (fx- ae as) (fx+ com 1) as))))))))))))
+
+  ;; Preflight shared by size, check and into; values rc off size addr-start.
+  ;; The output total meets max-len and the effective classic cap (82, or 162
+  ;; when a TAG block may precede the sentence) before any byte is scanned, so
+  ;; refusing a hostile oversized source costs O(1), whatever its size.
+  (def- emit-pre ((src &u8-vec) (sp i64) (end i64) (flags i64)
+                  (max-len i64) (max-fields i64)) -> (values i64 i64 i64 i64)
+    (cond ((or (not (check-bounds (u8-vec-len src) sp end))
+               (not (flags-valid? flags)) (not (size? max-len)) (not (size? max-fields)))
+           (values -1 -1 -1 -1))
+          ((fx= sp end) (values -3 sp -1 -1))
+          ((fx> (fx+ (fx- end sp) 5) max-len) (values -2 sp -1 -1))
+          ((and (not (flag-set? flags 16))
+                (fx> (fx+ (fx- end sp) 5) (if (flag-set? flags 1) 162 82)))
+           (values -2 sp -1 -1))
+          (t (bind ((rc i64) (off i64) (kind i64) (as i64) (al i64) (fc i64) (bs i64))
+               (emit-parse src sp end flags max-fields)
+               (if (fx< rc 0) (values rc off -1 -1) (values 0 -1 (fx+ (fx- end sp) 5) as))))))
+
+  ;; Exact canonical size input plus `*HH\r\n`, or negative error code.
+  (def nmea-emit-size ((src &u8-vec) (sp i64) (end i64) (flags i64)
+                       (max-len i64) (max-fields i64)) -> i64
+    (bind ((rc i64) (off i64) (sz i64) (as i64)) (emit-pre src sp end flags max-len max-fields)
+      (if (fx< rc 0) rc sz)))
+
+  ;; Size when canonical form fits at wp of dlen bytes, else error code.
+  (def nmea-emit-check ((src &u8-vec) (sp i64) (end i64) (flags i64)
+                        (max-len i64) (max-fields i64) (dlen i64) (wp i64)) -> i64
+    (cond ((not (check-span dlen wp 0)) -1)
+          (t (bind ((rc i64) (off i64) (sz i64) (as i64)) (emit-pre src sp end flags max-len max-fields)
+               (cond ((fx< rc 0) rc) ((fx> sz (fx- dlen wp)) -15) (t sz))))))
+
+  ;; Copy n bytes from src[sp] to out[wp].
+  (def- copy-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) out
+      (copy-span (put-u8 out wp (get-u8 src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- n 1))))
+
+  ;; Emit canonical sentence at wp; dst untouched on any error.
+  (def nmea-emit-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (end i64)
+                       (flags i64) (max-len i64) (max-fields i64)) -> !u8-vec
+    (bind ((rc i64) (off i64) (sz i64) (as i64))
+      (emit-pre src sp end flags max-len max-fields)
+      (cond ((fx< rc 0) out)
+            ((not (check-span (u8-vec-len out) wp sz)) out)
+            (t (let* ((cs (xor-loop src as end 0))
+                      ((o1 !u8-vec) (copy-span out wp src sp (fx- end sp)))
+                      (wp2 (fx+ wp (fx- end sp)))
+                      (hi (hex-byte (fxshr cs 4))) (lo (hex-byte cs)))
+                 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 o1 wp2 42) (fx+ wp2 1) hi)
+                                     (fx+ wp2 2) lo)
+                                 (fx+ wp2 3) 13)
+                       (fx+ wp2 4) 10)))))))
