@@ -1,0 +1,16 @@
+;;; Shared printers for the bzip2_sort and ui_json_lite parity fixtures.
+(module observe
+  (export row flag ints32)
+
+  ;; One transcript line.
+  (def row ((label str) (value str)) -> i64 !io (progn (print (cat label "=" value)) 0))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Decimal cells v[i..end), joined by commas.
+  (def- ints32-loop ((v &i32-vec) (i i64) (end i64) (out !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str out)
+      (ints32-loop v (fx+ i 1) end
+                   (strbuf-push-str! out (cat (str (i32-vec-ref v i)) (if (fx= (fx+ i 1) end) "" ","))))))
+  (def ints32 ((v &i32-vec) (i i64) (end i64)) -> str (ints32-loop v i end (strbuf-new 64))))

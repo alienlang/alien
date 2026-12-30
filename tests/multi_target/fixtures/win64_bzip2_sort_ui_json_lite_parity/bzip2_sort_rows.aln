@@ -1,0 +1,73 @@
+;;; Parity fixture for compress.bzip2_sort. Prints one LABEL=VALUE row per case, then `complete`.
+(import compress.bzip2_sort :as bs)
+(import observe :as o)
+
+;; One suffix-order row: total length then all n + 18 words (order, primary, 17-word bitmap).
+(def- suffix-row ((name str) (text str)) -> any !io
+  (let ((v (bs/suffix-order text)))
+    (o/row name (cat (str (i32-vec-len v)) ":" (o/ints32 v 0 (fx+ (len text) 18))))))
+
+;; One bwt-order row: total length then all n + 18 packed words (order, primary, 17-word bitmap).
+(def- bwt-row ((name str) (text str)) -> any !io
+  (let ((v (bs/bwt-order text)))
+    (o/row name (cat (str (i32-vec-len v)) ":" (o/ints32 v 0 (fx+ (len text) 18))))))
+
+;; One suffix-order-into row starting from an empty buffer.
+(def- into-suffix-row ((name str) (text str)) -> any !io
+  (let (((v !i32-vec) (bs/suffix-order-into text (i32-vec-make 0 0))))
+    (o/row name (cat (str (i32-vec-len v)) ":" (o/ints32 v 0 (fx+ (len text) 18))))))
+
+;; One bwt-order-into row starting from an empty buffer.
+(def- into-bwt-row ((name str) (text str)) -> any !io
+  (let (((v !i32-vec) (bs/bwt-order-into text (i32-vec-make 0 0))))
+    (o/row name (cat (str (i32-vec-len v)) ":" (o/ints32 v 0 (fx+ (len text) 18))))))
+
+;; Reuse the buffer returned for first to sort second.
+(def- reuse-suffix-row ((name str) (first str) (second str)) -> any !io
+  (let* (((a !i32-vec) (bs/suffix-order-into first (i32-vec-make 0 0)))
+         ((b !i32-vec) (bs/suffix-order-into second a)))
+    (o/row name (cat (str (i32-vec-len b)) ":" (o/ints32 b 0 (fx+ (len second) 18))))))
+
+;; Reuse the buffer returned for first to pack second.
+(def- reuse-bwt-row ((name str) (first str) (second str)) -> any !io
+  (let* (((a !i32-vec) (bs/bwt-order-into first (i32-vec-make 0 0)))
+         ((b !i32-vec) (bs/bwt-order-into second a)))
+    (o/row name (cat (str (i32-vec-len b)) ":" (o/ints32 b 0 (fx+ (len second) 18))))))
+
+;; Run the bzip2_sort fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (suffix-row "empty-suffix" "")
+    (suffix-row "single-suffix" "a")
+    (suffix-row "singleZ-suffix" "Z")
+    (suffix-row "two-sorted-suffix" "AB")
+    (suffix-row "two-rev-suffix" "BA")
+    (suffix-row "banana-suffix" "banana")
+    (suffix-row "missi-suffix" "mississippi")
+    (suffix-row "const-suffix" "aaaa")
+    (suffix-row "sorted4-suffix" "abcd")
+    (suffix-row "rev4-suffix" "dcba")
+    (suffix-row "periodic-suffix" "abcabc")
+    (suffix-row "periodic-abab-suffix" "abab")
+    (suffix-row "periodic-aaab-suffix" "aaab")
+    (suffix-row "alpha-suffix" "abcdefghijklmnopqrstuvwxyz")
+    (bwt-row "empty-bwt" "")
+    (bwt-row "single-bwt" "a")
+    (bwt-row "singleZ-bwt" "Z")
+    (bwt-row "two-sorted-bwt" "AB")
+    (bwt-row "two-rev-bwt" "BA")
+    (bwt-row "banana-bwt" "banana")
+    (bwt-row "missi-bwt" "mississippi")
+    (bwt-row "const-bwt" "aaaa")
+    (bwt-row "sorted4-bwt" "abcd")
+    (bwt-row "rev4-bwt" "dcba")
+    (bwt-row "periodic-bwt" "abcabc")
+    (bwt-row "periodic-abab-bwt" "abab")
+    (bwt-row "periodic-aaab-bwt" "aaab")
+    (bwt-row "long-bwt" "the quick brown fox")
+    (into-suffix-row "into-suffix" "banana")
+    (into-bwt-row "into-bwt" "banana")
+    (reuse-suffix-row "reuse-suffix" "banana" "abcd")
+    (reuse-bwt-row "reuse-bwt" "banana" "abcd")
+    (print "complete")
+    0))
