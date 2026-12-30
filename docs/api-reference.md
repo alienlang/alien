@@ -3634,7 +3634,7 @@ Bounded-chunk streaming gzip/zlib compression (`web.compress_stream`, `--caps no
   - **Signature:** `(compress-stream-decide plan policy req env head)`
   - **Cap:** `pure`
   - **Description:** Admit dynamic streaming compression only for `CompressPublic` routes passing the BREACH Tier-1 floor.
-- **[`sidecar-digest-new`](../lib/web/compress_stream.aln#L162) / [`sidecar-digest-update`](../lib/web/compress_stream.aln#L185) / [`sidecar-digest-finish`](../lib/web/compress_stream.aln#L189) / [`sidecar-digest-hex`](../lib/web/compress_stream.aln#L210) / [`sidecar-digest-bytes`](../lib/web/compress_stream.aln#L214):**
+- **[`sidecar-digest-new`](../lib/web/compress_stream.aln#L163) / [`sidecar-digest-update`](../lib/web/compress_stream.aln#L209) / [`sidecar-digest-finish`](../lib/web/compress_stream.aln#L213) / [`sidecar-digest-hex`](../lib/web/compress_stream.aln#L235) / [`sidecar-digest-bytes`](../lib/web/compress_stream.aln#L239):**
   - **Signature:** Chained 64 KiB SHA-256
   - **Cap:** `pure`
   - **Description:** Compute the O(1)-memory E4 chained 64 KiB SHA-256 identity digest and helpers (`sidecar-bytes->hex`, `sidecar-gzip-header`, `sidecar-max-size`).

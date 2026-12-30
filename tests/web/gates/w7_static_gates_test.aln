@@ -214,6 +214,24 @@
     (if (and (fx= (car ret) 0) (equal (nth 1 ret) "1048576\n100\n0\n160\n500007\n500043\n")) t
       (error (cat "FAIL: HTML builder allocations " opt "\n" (nth 1 ret) (nth 2 ret))))))
 
+;; Feeding 65,000 1-byte chunks into SidecarDigest must stay linear/O(N log B) (<= 16 MiB, not ~2.1 GiB O(N^2) cat).
+(def- check-sidecar-digest-allocs ((opt str)) -> bool !exec
+  (let* ((driver (cat "set -eu\n"
+                   "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
+                   "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT\n"
+                   "./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web \"$1\" "
+                   "--file tests/web/pure/w8_compress_stream_pure_test.aln --out-elf \"$dir/probe\" >&2\n"
+                   "for gc in '' '--gc-size 65536'; do\n"
+                   "  out=$(\"$dir/probe\" $gc --gc-stats --call e4-tiny-push-probe --int-arg 65000 2>&1)\n"
+                   "  bytes=${out##*ALLOC_BYTES=}; bytes=${bytes%% *}\n"
+                   "  printf 'gc=[%s]: %s\\n' \"$gc\" \"$out\" >&2\n"
+                   "  test \"$bytes\" -gt 0; test \"$bytes\" -le 16777216\n"
+                   "  printf '%s\\n' \"${out%%[!0-9]*}\"\n"
+                   "done\n"))
+         (ret (sys-exec (list "/bin/sh" "-c" driver "e4-alloc" opt) "")))
+    (if (and (fx= (car ret) 0) (equal (nth 1 ret) "64\n64\n")) t
+      (error (cat "FAIL: SidecarDigest allocations " opt "\n" (nth 1 ret) (nth 2 ret))))))
+
 ;; Structural assertions don't depend on Node, Wasm engines, or external code-search tools.
 (def- run-gates ((opt str)) -> str (!fs-ro !exec)
   (let* ((modules (battery))
@@ -226,7 +244,9 @@
                      (check-static-imports) (crypto-policy-p) (check-crypto (cons "web.static_bundle" modules))))
            (error "FAIL: Wave 7 source gates"))
           ((null (sys-stat "/bin/sh")) (error "FAIL: Wave 7 build gate requires sh"))
-          ((and (build-all modules opt) (check-call-counts opt) (check-builder-allocs opt)) "PASS w7_static_gates_test")
+          ((and (build-all modules opt) (check-call-counts opt) (check-builder-allocs opt)
+                (check-sidecar-digest-allocs opt))
+           "PASS w7_static_gates_test")
           (t (error "FAIL: Wave 7 build gate")))))
 
 ;; Keep the source and compilation checks together in the normal optimized gate.

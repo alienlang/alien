@@ -155,29 +155,53 @@
   ;; Co-sign Row E4: O(1)-memory chained 64 KiB SHA-256 identity digest
   ;; ===========================================================================
 
-  ;; O(1)-memory running state for E4 chained 64 KiB SHA-256 digest (32 B hash + <=64 KiB reassembly buffer).
-  (struct SidecarDigest (h str) (buf str) (chunks i64) (total i64))
+  ;; O(1)-memory running state for E4 chained 64 KiB SHA-256 digest (32 B hash + <=64 KiB buffered part list).
+  ;; Storing newest-first (len . str) runs merged when (car hd) <= 2 * len avoids O(N^2) cat on tiny pushes.
+  (struct SidecarDigest (h str) (parts (list (pair i64 str))) (blen i64) (chunks i64) (total i64))
 
   ;; Initialize E4 digest with h_0 = SHA-256("aw8/sidecar-digest/v1").
   (def sidecar-digest-new () -> SidecarDigest
-    (make-sidecardigest (c/sha256 "aw8/sidecar-digest/v1") "" 0 0))
+    (make-sidecardigest (c/sha256 "aw8/sidecar-digest/v1") nil 0 0 0))
+
+  ;; Merge newest chunk c (length n) onto newest-first parts ps while the top run is at most 2 * n bytes.
+  ;; Keeps <= 16 live nodes inside a 64 KiB block and copies each byte O(log B) times instead of O(B).
+  (def- merge-digest-parts ((c str) (n i64) (ps (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ps)
+      (list (cons n c))
+      (let ((hd (car ps)))
+        (if (fx<= (car hd) (fxshl n 1))
+          (merge-digest-parts (cat (cdr hd) c) (fx+ (car hd) n) (cdr ps))
+          (cons (cons n c) ps)))))
+
+  ;; Push oldest-first (len . str) chunks into exact-sized !strbuf sb.
+  (def- push-digest-parts ((ps (list (pair i64 str))) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb (push-digest-parts (cdr ps) (strbuf-push-str! sb (cdr (car ps))))))
+
+  ;; Materialize newest-first parts of total byte length blen into one exact-sized string.
+  (def- digest-parts-str ((parts (list (pair i64 str))) (blen i64)) -> str
+    (if (and (not (null parts)) (null (cdr parts)))
+      (cdr (car parts))
+      (strbuf-to-str (push-digest-parts (reverse parts) (strbuf-new blen)))))
 
   ;; Fold piece[off..plen) through the 64 KiB reassembly buffer, hashing exact 65,536-byte non-final chunks.
   (def- digest-update-loop ((d SidecarDigest) (piece str) (off i64) (plen i64)) -> SidecarDigest
     (if (fx>= off plen)
       d
-      (let* ((buf (sidecardigest-buf d))
-             (blen (len buf))
+      (let* ((blen (sidecardigest-blen d))
              (need (fx- 65536 blen))
              (avail (fx- plen off)))
         (if (fx< avail need)
-          (make-sidecardigest (sidecardigest-h d) (cat buf (sub piece off plen))
-                              (sidecardigest-chunks d) (fx+ (sidecardigest-total d) avail))
-          (let* ((chunk (if (fx= blen 0)
-                          (sub piece off (fx+ off 65536))
-                          (cat buf (sub piece off (fx+ off need)))))
+          (let ((seg (if (and (fx= off 0) (fx= plen (len piece))) piece (sub piece off plen))))
+            (make-sidecardigest (sidecardigest-h d) (merge-digest-parts seg avail (sidecardigest-parts d))
+                                (fx+ blen avail) (sidecardigest-chunks d) (fx+ (sidecardigest-total d) avail)))
+          (let* ((ps (sidecardigest-parts d))
+                 (chunk (cond
+                          ((fx= blen 0) (sub piece off (fx+ off 65536)))
+                          ((null (cdr ps)) (cat (cdr (car ps)) (sub piece off (fx+ off need))))
+                          (t (strbuf-to-str (strbuf-push-slice! (push-digest-parts (reverse ps) (strbuf-new 65536))
+                                                                piece off (fx+ off need))))))
                  (nh (c/sha256 (cat (sidecardigest-h d) (u32be 65536) chunk)))
-                 (d1 (make-sidecardigest nh "" (fx+ (sidecardigest-chunks d) 1)
+                 (d1 (make-sidecardigest nh nil 0 (fx+ (sidecardigest-chunks d) 1)
                                          (fx+ (sidecardigest-total d) need))))
             (digest-update-loop d1 piece (fx+ off need) plen))))))
 
@@ -187,9 +211,10 @@
 
   ;; Finalize the E4 digest: fold any trailing 1..65535 B chunk and apply h_final terminator.
   (def sidecar-digest-finish ((d SidecarDigest)) -> str
-    (let* ((buf (sidecardigest-buf d))
-           (blen (len buf))
-           (h1 (if (fx> blen 0) (c/sha256 (cat (sidecardigest-h d) (u32be blen) buf)) (sidecardigest-h d)))
+    (let* ((blen (sidecardigest-blen d))
+           (h1 (if (fx> blen 0)
+                 (c/sha256 (cat (sidecardigest-h d) (u32be blen) (digest-parts-str (sidecardigest-parts d) blen)))
+                 (sidecardigest-h d)))
            (n (if (fx> blen 0) (fx+ (sidecardigest-chunks d) 1) (sidecardigest-chunks d))))
       (c/sha256 (cat h1 "aw8/sidecar-end/v1" (u64be n) (u64be (sidecardigest-total d))))))
 

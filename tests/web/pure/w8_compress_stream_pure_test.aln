@@ -261,6 +261,29 @@
     (let ((end (let ((e (fx+ off step))) (if (fx> e (len bs)) (len bs) e))))
       (feed-e4-splits (cs/sidecar-digest-update d (sub bs off end)) bs end step))))
 
+;; Feed bs using alternating 1-byte and 2-byte pushes to exercise carry-merge boundaries.
+(def- feed-e4-alt ((d cs/SidecarDigest) (bs str) (off i64) (k i64)) -> cs/SidecarDigest
+  (if (fx>= off (len bs)) d
+    (let* ((step (if (fx= (fxand k 1) 0) 1 2))
+           (end (let ((e (fx+ off step))) (if (fx> e (len bs)) (len bs) e))))
+      (feed-e4-alt (cs/sidecar-digest-update d (sub bs off end)) bs end (fx+ k 1)))))
+
+;; Feed bs using strictly decreasing step sizes (step, step-1, ..., 1) to exercise non-power-of-two merging.
+(def- feed-e4-desc ((d cs/SidecarDigest) (bs str) (off i64) (step i64)) -> cs/SidecarDigest
+  (if (fx>= off (len bs)) d
+    (let* ((st (if (fx> step 1) step 1))
+           (end (let ((e (fx+ off st))) (if (fx> e (len bs)) (len bs) e))))
+      (feed-e4-desc (cs/sidecar-digest-update d (sub bs off end)) bs end (fx- step 1)))))
+
+;; Allocation-probe entrypoint: feed n 1-byte chunks into SidecarDigest and return the digest hex length (64).
+(def e4-tiny-push-probe ((n i64)) -> i64
+  (e4-tiny-push-loop (cs/sidecar-digest-new) n))
+
+;; Tail-recursive 1-byte push loop for e4-tiny-push-probe.
+(def- e4-tiny-push-loop ((d cs/SidecarDigest) (k i64)) -> i64
+  (if (fx<= k 0) (len (cs/sidecar-digest-hex d))
+    (e4-tiny-push-loop (cs/sidecar-digest-update d "x") (fx- k 1))))
+
 ;; Verify E4 chained digest matches independent reference across empty, boundary, and split inputs.
 (def- test-e4-digest () -> bool
   (let* ((b0 "")
@@ -277,7 +300,13 @@
          (chk "E4 150KB invariant under 1009B prime splits"
               (equal (cs/sidecar-digest-hex (feed-e4-splits (cs/sidecar-digest-new) b150k 0 1009)) d-150k-ref))
          (chk "E4 150KB invariant under 30000B splits"
-              (equal (cs/sidecar-digest-hex (feed-e4-splits (cs/sidecar-digest-new) b150k 0 30000)) d-150k-ref)))))
+              (equal (cs/sidecar-digest-hex (feed-e4-splits (cs/sidecar-digest-new) b150k 0 30000)) d-150k-ref))
+         (chk "E4 150KB invariant under 1B pushes"
+              (equal (cs/sidecar-digest-hex (feed-e4-splits (cs/sidecar-digest-new) b150k 0 1)) d-150k-ref))
+         (chk "E4 150KB invariant under alternating 1B/2B pushes"
+              (equal (cs/sidecar-digest-hex (feed-e4-alt (cs/sidecar-digest-new) b150k 0 0)) d-150k-ref))
+         (chk "E4 150KB invariant under descending pushes"
+              (equal (cs/sidecar-digest-hex (feed-e4-desc (cs/sidecar-digest-new) b150k 0 360)) d-150k-ref)))))
 
 ;; Verify compress-stream-decide enforces CompressPublic-only policy and Wave 7 BREACH Tier-1 floor.
 (def- test-stream-decide () -> bool
