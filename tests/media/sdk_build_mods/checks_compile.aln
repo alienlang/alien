@@ -8,7 +8,7 @@
 
   ;; Compiles src for the given byte order without linking; headers come from the android-full tree.
   (def order-cc ((cc str) (root str) (d str) (src str) (extra (list str))) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1" (cat "-I" d) (cat "-I" root "/ext/media_mobile/core")
+    (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-DAMM_PROFILE=1" (cat "-I" d)
                                (cat "-I" d "/ext/media_mobile/android/build/obj/arm64-v8a"))
                          (append extra (list (cat root "/ext/media_mobile/" src)))) ""))
 
@@ -19,19 +19,21 @@
       (report (and (fx= (at le 0) 0) (not (fx= (at be 0) 0)) (s/contains (at be 2) "requires a little-endian target"))
               (cat src " compiles under -Wundef and its big-endian build is rejected") (cat (at le 2) (at be 2)))))
 
-  ;; Compiles the public header alone for a bare-metal clang target.
-  (def header-cc ((clang str) (root str) (target str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only" "-x" "c"
-                       (cat root "/ext/media_mobile/core/amm_core.h")) ""))
+  ;; Compiles the generated public header alone for a bare-metal clang target.
+  (def header-cc ((clang str) (hdr str) (target str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only" "-x" "c" hdr) ""))
 
-  ;; The same check on a real big-endian target, for a public-header consumer. Needs a clang with that target.
-  (def check-be-target ((root str)) -> i64 (!io !fs-ro !exec)
-    (let ((clang (or (sh/which "clang") "")))
-      (if (or (equal clang "") (not (fx= (at (header-cc clang root "aarch64-none-elf") 0) 0)))
-        (progn (print "[SKIP] sdk_build_test aarch64_be target: no clang with AArch64 support") 0)
-        (let ((r (header-cc clang root "aarch64_be-none-elf")))
-          (report (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "requires a little-endian target"))
-                  "amm_core.h is rejected for aarch64_be" (at r 2))))))
+  ;; The same check on a real big-endian target, for a public-header consumer. Needs a clang with that target, and
+  ;; generates the header it checks, so a broken generator fails here rather than looking like a missing clang.
+  (def check-be-target ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
+    (let* ((clang (or (sh/which "clang") "")) (hdr (cat tmp "/amm_core.h"))
+           (g (sh/exec-cmd (list (cat root "/build/alien-run") (cat root "/ext/media_mobile/core/emit_amm_core.aln") hdr) "")))
+      (cond ((not (fx= (at g 0) 0)) (report nil "amm_core.h is generated" (cat (at g 1) (at g 2))))
+            ((or (equal clang "") (not (fx= (at (header-cc clang hdr "aarch64-none-elf") 0) 0)))
+             (progn (print "[SKIP] sdk_build_test aarch64_be target: no clang with AArch64 support") 0))
+            (t (let ((r (header-cc clang hdr "aarch64_be-none-elf")))
+                 (report (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "requires a little-endian target"))
+                         "amm_core.h is rejected for aarch64_be" (at r 2)))))))
 
   ;; docs/media.md must send readers to the tested commands instead of carrying its own copy.
   (def check-guide ((root str)) -> i64 (!io !fs-ro)

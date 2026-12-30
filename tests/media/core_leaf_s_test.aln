@@ -17,13 +17,19 @@
     ((sh/file-p (sh/path-join dir "ext/media_mobile/core/amm_core_leaf_s.als")) dir)
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
-;; Emit the native SDK prototypes that amm_core.c includes. The full profile declares everything the decode-only one does.
-(def- emit-native-hdr ((alien str) (root str) (wd str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list alien "--lib-dir" (sh/path-join root "lib") "--lib" "--strict-types" "--strict-c-abi"
-                              "--lib-prefix" "amm_" "--emit-header" (sh/path-join wd "amm_native.h")
-                              "--file" (sh/path-join root "lib/media_mods/media_ffi_full_native.aln")
-                              "--out-obj" (sh/path-join wd "amm_native.o")) "")))
-    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] amm_native.h:\n" (at r 1) (at r 2))) nil))))
+;; Generate the public header and emit the native SDK prototypes that amm_core.c includes. The full profile declares
+;; everything the decode-only one does.
+(def- emit-headers ((alien str) (root str) (wd str)) -> bool (!io !exec)
+  (let* ((h (sh/exec-cmd (list (sh/path-join root "build/alien-run") (sh/path-join root "ext/media_mobile/core/emit_amm_core.aln")
+                               (sh/path-join wd "amm_core.h")) ""))
+         (r (if (fx= (at h 0) 0)
+              (sh/exec-cmd (list alien "--lib-dir" (sh/path-join root "lib") "--lib" "--strict-types" "--strict-c-abi"
+                                 "--lib-prefix" "amm_" "--emit-header" (sh/path-join wd "amm_native.h")
+                                 "--file" (sh/path-join root "lib/media_mods/media_ffi_full_native.aln")
+                                 "--out-obj" (sh/path-join wd "amm_native.o")) "")
+              h)))
+    (or (fx= (at r 0) 0)
+        (progn (print-err (cat "[FAIL] " (if (fx= (at h 0) 0) "amm_native.h" "amm_core.h") ":\n" (at r 1) (at r 2))) nil))))
 
 ;; Audit the standalone SDK build and the exact size-optimized objects used by both mobile packagers.
 (def- check-profile ((alien str) (src str) (root str) (wd str) (opt str) (nm (? str)) (lnm (? str))
@@ -53,7 +59,7 @@
     (sh/with-temp-dir "amm-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (o2 (if (emit-native-hdr alien root wd) (check-profile alien src root wd "-O2" nm lnm specs) -1))
+               (o2 (if (emit-headers alien root wd) (check-profile alien src root wd "-O2" nm lnm specs) -1))
                (os (if (fx>= o2 0) (check-profile alien src root wd "-Os" nm lnm specs) -1)))
           (cond
             ((fx< os 0) 1)

@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; ext/media_mobile/ios/build_xcframework.aln -- Builds 3-slice Apple AlienMediaCore.xcframework.
 ;;; Targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin.
-;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
+;;; The public amm_core.h is generated into the build first, so every slice compiles against the same file
+;;; that the XCFramework then ships to SwiftPM. Prints [SKIP] and exits 0 off macOS or without Xcode tools.
 
 (import sh :as sh)
 (import str :as s)
@@ -14,6 +15,18 @@
 ;; Returns true iff program is available on PATH.
 (def- has-tool? ((name str)) -> bool (!exec !fs-ro)
   (not (null (sh/which name))))
+
+;; Generate the public header and its module map into hdr-dir, which starts empty so no stale header ships.
+(def- emit-public-header ((hdr-dir str)) -> i64 (!exec !fs !io)
+  (progn
+    (sh/rm-rf hdr-dir)
+    (sh/mkdir-p hdr-dir)
+    (let ((r (sh/exec-cmd (list "build/alien-run" "ext/media_mobile/core/emit_amm_core.aln" (cat hdr-dir "/amm_core.h")) "")))
+      (if (= (at r 0) 0)
+        (progn (write-file (cat hdr-dir "/module.modulemap")
+                           "module AlienMediaCore {\n    header \"amm_core.h\"\n    export *\n}\n")
+               0)
+        (progn (print (cat "build_xcframework: amm_core.h generation failed:\n" (at r 1) (at r 2))) 1)))))
 
 ;; Builds one Apple Mach-O slice (Alien .o + Typed Alien-S leaf .o merged with amm_core.o hiding _amm_s_* -> static .a).
 (def- build-slice ((alien-bin str) (entry str) (target str) (sdk str) (minos-flag str)
@@ -40,7 +53,7 @@
                                          "-Wpedantic" "-O2" "-arch" "arm64" "-isysroot" sdk-path
                                          (cat minos-flag "=" minos-val)
                                          (cat "-DAMM_PROFILE=" profile)
-                                         "-Iext/media_mobile/core" (cat "-I" sdir) "-c" "ext/media_mobile/core/amm_core.c"
+                                         (cat "-I" out-dir "/headers") (cat "-I" sdir) "-c" "ext/media_mobile/core/amm_core.c"
                                          "-o" c-obj) "")))
               (if (not (= (at r2 0) 0))
                 (progn (print (cat "build_xcframework: clang compile failed for " slice-name)) 1)
@@ -69,8 +82,12 @@
        (let* ((out-dir "ext/media_mobile/ios/build")
               (xcf (cat out-dir "/AlienMediaCore.xcframework"))
               (alien-bin "build/alien")
-              (s1 (build-slice alien-bin entry "aarch64-apple-ios" "iphoneos"
-                               "-miphoneos-version-min" "16.0" profile out-dir "ios"))
+              (hdr-dir (cat out-dir "/headers"))
+              (hdr (emit-public-header hdr-dir))
+              (s1 (if (fx= hdr 0)
+                    (build-slice alien-bin entry "aarch64-apple-ios" "iphoneos"
+                                 "-miphoneos-version-min" "16.0" profile out-dir "ios")
+                    1))
               (s2 (if (fx= s1 0)
                     (build-slice alien-bin entry "aarch64-apple-ios-sim" "iphonesimulator"
                                  "-mios-simulator-version-min" "16.0" profile out-dir "ios-sim")
@@ -81,12 +98,7 @@
                     1)))
          (if (not (fx= s3 0))
            1
-           (let ((hdr-dir (cat out-dir "/headers")))
-             (sh/rm-rf hdr-dir)
-             (sh/mkdir-p hdr-dir)
-             (sh/cp-file "ext/media_mobile/core/amm_core.h" (cat hdr-dir "/amm_core.h"))
-             (write-file (cat hdr-dir "/module.modulemap")
-                         "module AlienMediaCore {\n    header \"amm_core.h\"\n    export *\n}\n")
+           (progn
              (sh/rm-rf xcf)
              (let ((r (sh/exec-cmd (list "xcodebuild" "-create-xcframework"
                                          "-library" (cat out-dir "/ios/libAlienMediaCore.a")

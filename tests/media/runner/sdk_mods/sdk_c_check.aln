@@ -2,7 +2,7 @@
 
 (module runner.sdk_mods.sdk_c_check
   (import sh :as sh)
-  (import runner.support :only (timeout-path show))
+  (import runner.support :only (alien-run timeout-path show))
   (import runner.sdk_mods.c_sdk :only (sdk-c-clang sdk-c-leaf sdk-host-target sdk-c-matrix))
   (export sdk-c-check)
 
@@ -12,9 +12,10 @@
                          (append (if tsan (list "--tsan-atomics") nil)
                                  (list "--file" "tests/media/sdk_c_state.als" "--out-obj" (sh/path-join wdir name)))) ""))
 
-  ;; Builds the per-profile Alien --lib objects and native C headers, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
+  ;; Generates the public header, then builds the per-profile Alien --lib objects and native C headers, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
   (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
-    (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
+    (let* ((hdr (sh/exec-cmd (list (timeout-path) "120" (alien-run) "ext/media_mobile/core/emit_amm_core.aln" (sh/path-join wdir "amm_core.h")) ""))
+           (lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
                                     "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
                                     "--emit-header" (sh/path-join wdir "p0/amm_native.h")
                                     "--file" "lib/media_mods/media_ffi_decode_native.aln") ""))
@@ -32,7 +33,8 @@
            (st1 (sdk-c-state-leaf alien htgt wdir t "sdk_c_state_tsan.o"))
            (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
            (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
-      (cond ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
+      (cond ((not (= (at hdr 0) 0)) (progn (show (at hdr 1) (at hdr 2)) "amm_core.h"))
+            ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
             ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
             ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
             ((not (= (at wrk 0) 0)) (progn (show (at wrk 1) (at wrk 2)) "sdk_c_worker.o"))

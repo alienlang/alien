@@ -44,11 +44,11 @@
       (compile-driver alien root wd tgt "abi_check" (list "--caps" "io,fs-ro"))
       0))
 
-  ;; amm_core.h as an application's compiler reads it, without comments, disabled code and AMM_TESTING. Returns the path of the text.
-  (def- public-header ((cc str) (root str) (wd str)) -> str !exec
+  ;; The generated amm_core.h as an application's compiler reads it, without comments, disabled code and AMM_TESTING.
+  (def- public-header ((cc str) (wd str)) -> str !exec
     (let ((out (sh/path-join wd "amm_core_public.h")))
       (must "preprocessed amm_core.h"
-            (list cc "-std=c11" "-E" "-P" "-x" "c" (sh/path-join root "ext/media_mobile/core/amm_core.h") "-o" out))
+            (list cc "-std=c11" "-E" "-P" "-x" "c" (sh/path-join wd "amm_core.h") "-o" out))
       out))
 
   ;; Compare the C declarations of the drivers and stubs with the generated headers and amm_core.h.
@@ -57,7 +57,7 @@
            (_ (must "abi_check link" (list cc (driver-obj wd "abi_check") "-lm" "-lpthread" "-o" bin)))
            (out (must "C declarations"
                       (list bin (cat "leaf=" hdr) (cat "native=" (sh/path-join wd "amm_native.h"))
-                            (cat "sdk=" (public-header cc root wd)) "--"
+                            (cat "sdk=" (public-header cc wd)) "--"
                             (cat dir "leaf_abi.aln") (cat dir "sdk_abi.aln") (cat dir "stubs.als")))))
       (print (cat "[OK] core_leaf_s_test (C declarations of the Alien drivers: " (s/trim out) ")"))
       0))
@@ -71,7 +71,7 @@
             (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic")
                     (append san
                             (append (if (equal prof "") nil
-                                      (list (cat "-DAMM_PROFILE=" prof) (cat "-I" core) (cat "-I" wd) (sh/path-join core "amm_core.c")
+                                      (list (cat "-DAMM_PROFILE=" prof) (cat "-I" wd) (sh/path-join core "amm_core.c")
                                             (stub-obj wd)))
                                     (list (driver-obj wd name) obj "-lm" "-lpthread" "-o" bin)))))
       bin))

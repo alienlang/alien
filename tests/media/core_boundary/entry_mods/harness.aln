@@ -78,12 +78,13 @@
             (cat dir "core_boundary/mods/harness_scenarios_mods/wrapper.aln")
             (cat dir "core_boundary/mods/harness_scenarios_mods/lifecycle.aln"))))
 
-  ;; File src of the media core as the compiler reads it with the flags extra, without comments and disabled code. The result is an
-  ;; argument of abi_check for group.
+  ;; File src of the media core as the compiler reads it with the flags extra, without comments and disabled code. The public
+  ;; header is the generated one in tmp, and amm_core.c comes from the checkout. The result is an argument of abi_check.
   (def- preprocessed ((cc str) (root str) (tmp str) (group str) (src str) (extra (list str))) -> str !exec
-    (let ((core (cat root "/ext/media_mobile/core")) (out (cat tmp "/abi_" group ".h")))
+    (let ((path (if (equal src "amm_core.h") (cat tmp "/" src) (cat root "/ext/media_mobile/core/" src)))
+          (out (cat tmp "/abi_" group ".h")))
       (must (cat "preprocessed " src)
-            (append (list cc "-std=c11" "-E" "-P" (cat "-I" core) (cat "-I" tmp)) (append extra (list "-x" "c" (cat core "/" src) "-o" out))))
+            (append (list cc "-std=c11" "-E" "-P" (cat "-I" tmp)) (append extra (list "-x" "c" path "-o" out))))
       (cat group "=" out)))
 
   ;; Compare those declarations with the generated headers and amm_core. A public function has to be in amm_core.h, as an

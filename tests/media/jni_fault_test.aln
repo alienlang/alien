@@ -85,11 +85,12 @@
     (write-file unit (cat "(import media_jni)\n" (read-file entry)))
     (write-file (cat d "/media_jni.aln") (read-file (Opts-bridge o)))
     (write-file (cat d "/map") "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
-    (and (step (cat "live engine " prof) (list "build/alien" "--lib" "--lib-dir" "lib" "--target" tgt "-O1" "--function-sections" "--strict-types"
+    (and (step (cat "public header " prof) (list "build/alien-run" "ext/media_mobile/core/emit_amm_core.aln" (cat d "/amm_core.h")))
+         (step (cat "live engine " prof) (list "build/alien" "--lib" "--lib-dir" "lib" "--target" tgt "-O1" "--function-sections" "--strict-types"
                                                         "--strict-c-abi" "--lib-prefix" "amm_" "--emit-header" (cat d "/amm_native.h") "--file" unit "--out-obj" (cat d "/a.o")))
                   (step (cat "live library " prof) (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                                                          "-Wl,--gc-sections" "-Wl,-z,nodelete" (cat "-Wl,--version-script=" d "/map") (cat "-DAMM_PROFILE=" prof) "-DAMM_KEEP_RUNTIME=1"
-                                                         "-Iext/media_mobile/core" (cat "-I" d) (cat "-I" wd) "ext/media_mobile/core/amm_core.c" (cat d "/a.o") (cat wd "/leaf.o")
+                                                         (cat "-I" d) (cat "-I" wd) "ext/media_mobile/core/amm_core.c" (cat d "/a.o") (cat wd "/leaf.o")
                                                          "-lpthread" "-lm" "-o" so)))))
 
 ;; Builds the real library of both profiles on Linux and runs the failed attach, then the Java caller.

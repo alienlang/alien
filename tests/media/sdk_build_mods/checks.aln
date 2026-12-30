@@ -13,10 +13,10 @@
   (def check-order ((cc str) (root str) (d str) (src str)) -> i64 (!io !exec) (compile/check-order cc root d src))
 
   ;; Forwards header-cc to the compile topic module.
-  (def header-cc ((clang str) (root str) (target str)) -> (tuple i64 str str) !exec (compile/header-cc clang root target))
+  (def header-cc ((clang str) (hdr str) (target str)) -> (tuple i64 str str) !exec (compile/header-cc clang hdr target))
 
   ;; Forwards check-be-target to the compile topic module.
-  (def check-be-target ((root str)) -> i64 (!io !fs-ro !exec) (compile/check-be-target root))
+  (def check-be-target ((root str) (tmp str)) -> i64 (!io !fs-ro !exec) (compile/check-be-target root tmp))
 
   ;; Forwards check-guide to the compile topic module.
   (def check-guide ((root str)) -> i64 (!io !fs-ro) (compile/check-guide root))

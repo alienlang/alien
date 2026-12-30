@@ -34,8 +34,7 @@
   (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str) (prof str)) -> i64 (!io !exec)
     (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
            (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                  (cat "-DAMM_PROFILE=" prof) (cat "-I" (sh/path-join root "ext/media_mobile/core"))
-                                  (cat "-I" wd)
+                                  (cat "-DAMM_PROFILE=" prof) (cat "-I" wd)
                                   (sh/path-join root "ext/media_mobile/core/amm_core.c")
                                   (stub-obj wd) obj "-lpthread" "-o" so) ""))
            (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))

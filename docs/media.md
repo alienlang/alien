@@ -296,12 +296,12 @@ All native and web targets share one frozen 10-code error contract (`AMM_OK = 0`
 Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
 - **Native C11 ([`ext/media_mobile/core/`](../ext/media_mobile/core/)):** Thread-safe 64-bit little-endian
-  C11 wrapper ([`amm_core.h`](../ext/media_mobile/core/amm_core.h),
-  [`amm_core.c`](../ext/media_mobile/core/amm_core.c)) linking
+  C11 wrapper ([`amm_core.c`](../ext/media_mobile/core/amm_core.c), with the public `amm_core.h` generated
+  into the build by [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)) linking
   [`lib/media_mods/media_ffi_decode_native.aln`](../lib/media_mods/media_ffi_decode_native.aln) or
   [`lib/media_mods/media_ffi_full_native.aln`](../lib/media_mods/media_ffi_full_native.aln) together with the freestanding Typed
   Alien-S leaf ([`amm_core_leaf_s.als`](../ext/media_mobile/core/amm_core_leaf_s.als)), which owns validation, wire formats, the
-  worker lifecycle, output buffers and most public functions. The compiler generates the private C headers for both. Use the tested
+  worker lifecycle, output buffers and most public functions. The compiler generates the private C headers for both, so the checkout holds no C header at all. Use the tested
   [build commands](../ext/media_mobile/README.md#building).
 - **Apple iOS and macOS ([`ext/media_mobile/ios/`](../ext/media_mobile/ios/), [`ext/media_mobile/Package.swift`](../ext/media_mobile/Package.swift)):** SwiftPM package and reproducible 3-slice `arm64` XCFramework builder (`./ext/media_mobile/ios/build_xcframework.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMediaMeta` exposes raw `icc`/`exif`/`xmp` `Data?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, `xmpString`, and `exifOrientation`.
 - **Android 15 ([`ext/media_mobile/android/`](../ext/media_mobile/android/)):** Kotlin bindings, an Alien JNI bridge ([`media_jni.aln`](../lib/media_mods/media_jni.aln)) and 16 KiB page-aligned JNI `.so`/AAR builder (`./ext/media_mobile/android/build_aar.aln`, pass `full` for `AMM_PROFILE=1`). `AlienMedia.MediaMeta` exposes raw `icc`/`exif`/`xmp` `ByteArray?` plus typed helpers `hasIcc`, `hasExif`, `hasXmp`, `totalBytes`, and `xmpUtf8OrNull()`. The builder also writes `build/proguard.txt`, the R8 rules that belong in the AAR; an app that compiles `AlienMedia.kt` itself lists [`consumer-rules.pro`](../ext/media_mobile/android/consumer-rules.pro) in `proguardFiles`.
