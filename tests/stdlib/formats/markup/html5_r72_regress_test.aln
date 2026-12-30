@@ -393,9 +393,9 @@
 ;; document of k DOCTYPEs took O(k * n): 8x the DOCTYPEs must take about 8x as long, for closed, `>`-terminated and
 ;; system identifiers alike. The token fields stay exact: `>` ends an open identifier with force-quirks, NULs inside
 ;; an identifier become U+FFFD and NULs after the token are not part of it.
-(def- r76-1 ((fails (list str))) -> (list str) (!io !try)
+(def- r76-1 ((closed-count i64) (fails (list str))) -> (list str) (!io !try)
   (let* ((z (bytes-byte 0)) (fffd (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189))))
-         (c1 (rep "<!DOCTYPE html PUBLIC \"a\">" 12500)) (c8 (rep "<!DOCTYPE html PUBLIC \"a\">" 100000))
+         (c1 (rep "<!DOCTYPE html PUBLIC \"a\">" closed-count)) (c8 (rep "<!DOCTYPE html PUBLIC \"a\">" (fx* 8 closed-count)))
          (o1 (rep "<!DOCTYPE html PUBLIC \"a>" 12500)) (o8 (rep "<!DOCTYPE html PUBLIC \"a>" 100000))
          (s1 (rep "<!DOCTYPE html SYSTEM 'a>" 12500)) (s8 (rep "<!DOCTYPE html SYSTEM 'a>" 100000)))
     (->> fails
@@ -1041,7 +1041,16 @@
         (lambda () -> bool aaa-ok)))))
 
 ;; Runs every finding's checks and reports the failures by id.
-(def main () -> str (!io !try)
-  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress) (fastpath-regress) (r2-audit-regress) (r3-unseen-end-regress) (open-tag-index-regress) (open-tag-dec-aaa-regress)))))
+(def- run-regressions ((closed-count i64)) -> str (!io !try)
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1 closed-count) (r76-2) (san-cap-regress) (fastpath-regress) (r2-audit-regress) (r3-unseen-end-regress) (open-tag-index-regress) (open-tag-dec-aaa-regress)))))
     (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
       (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
+
+;; Keep the original closed-identifier pair in native runs.
+(def main () -> str (!io !try)
+  (run-regressions 12500))
+
+;; Under QEMU, the native closed-identifier pair can spend the entire 15 s budget in its first round.
+;; Keep 8x growth and room for a retry; the old suffix scan still exceeds the 16x bound at 25,000 DOCTYPEs.
+(def main-qemu () -> str (!io !try)
+  (run-regressions 3125))
