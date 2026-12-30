@@ -47,12 +47,17 @@
           "ampk_view_check" "ampk_view_end" "ampk_view_fits" "ampk_view_hit" "ampk_view_memory"
           "ampk_view_plan" "ampk_view_prefix" "ampk_view_scratch" "ampk_view_tail" "ampk_view_tensors"))
 
-  ;; Every global of the tokenizer unit. ampk_tok.c calls all of them but the piece scanner.
+  ;; Every global of the tokenizer unit. Its C ABI in tok_api.o calls all of them but the piece scanner.
   (def- tok-leaves () -> (list str)
     (list "ampk_tok_e9_build_vocab_idx" "ampk_tok_e9_token_span" "ampk_tok_e9_validate" "ampk_tok_s_encode"
           "ampk_view_piece" "ampk_view_tokenize_args"))
 
-  ;; The seven public validator entry points, sorted. Shared libraries export these and no other leaf.
+  ;; Every global of that C ABI, and the two that applications call.
+  (def- tok-api () -> (list str)
+    (append (tok-public) (list "ampk_tok_build_vocab_idx" "ampk_validate_tokenizer")))
+  (def- tok-public () -> (list str) (list "ampk_token_bytes" "ampk_tokenize"))
+
+  ;; The seven public validator entry points, sorted. Shared libraries export these, the two above and no other leaf.
   (def- publics () -> (list str)
     (list "ampk_per_thread_scratch" "ampk_plan_work_bytes" "ampk_validate_plan" "ampk_validate_plan_full"
           "ampk_validate_plan_ops" "ampk_validate_prefix" "ampk_validate_tensors"))
@@ -66,35 +71,29 @@
     (let ((real (sh/realpath ld)))
       (if (and (stringp real) (equal (sh/basename real) "lld")) (list real "-flavor" "gnu") (list ld))))
 
-  ;; Compile the tokenizer's C boundary, which calls the hidden leaves of its unit, for one triple.
-  (def- caller ((cc str) (triple str) (out str)) -> str !exec
-    (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror"
-                   "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_tok.c" "-o" out))
-    out)
-
   ;; Validator and tokenizer leaves among the rows of `readelf --dyn-syms`, which are number, value, size, type, binding, visibility,
   ;; section and name. A leaf that is not a defined, default-visible global function gets its row's visibility appended.
   (def- dynamic-leaves ((rows (list str)) (acc (list str))) -> (list str)
     (if (null rows) (s/sort-strings acc)
       (let ((f (s/split-ws (car rows))))
         (dynamic-leaves (cdr rows)
-          (if (and (fx= (len f) 8) (or (member (nth 7 f) (exports)) (member (nth 7 f) (tok-leaves))))
+          (if (and (fx= (len f) 8) (or (member (nth 7 f) (exports)) (member (nth 7 f) (tok-leaves)) (member (nth 7 f) (tok-api))))
             (cons (if (and (equal (nth 3 f) "FUNC") (equal (nth 4 f) "GLOBAL") (equal (nth 5 f) "DEFAULT")
                            (not (equal (nth 6 f) "UND")))
                     (nth 7 f) (cat (nth 7 f) " " (nth 5 f))) acc)
             acc)))))
 
-  ;; Link the objects that ship in libampk.a into a shared library beside the tokenizer's C boundary. The dynamic symbols
-  ;; must be exactly the public validator entry points; the leaves that ampk_tok.c calls bind inside the library.
-  (def- shared ((cc str) (target str) (triple str) (obj str)) -> i64 (!io !fs-ro !exec)
+  ;; Link the objects that ship in libampk.a into a shared library. The dynamic symbols must be exactly the public entry
+  ;; points of the validators and the tokenizer; the leaves that tok_api.o calls bind inside the library.
+  (def- shared ((target str) (triple str) (obj str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-lld)) (re (sh/which "readelf")) (so (cat obj ".so")))
       (if (or (null ld) (null re)) (tc/skip (cat "plan view " triple ": ld.lld or readelf not found"))
-        (let ((tok (caller cc triple (cat obj ".tok.o"))))
+        (let ((tok (tc/wt-obj "tok_api" target (sh/dirname obj))))
           (checked (append (elf-driver ld) (list "-shared" "-z" "defs" tok (tc/wt-obj "tok" target (sh/dirname obj)) obj "-o" so)))
           (let ((dyn (checked (list re "-W" "--dyn-syms" so))) (rel (checked (list re "-Wr" so)))
                 (tok-syms (checked (list re "-Ws" tok))))
             (if (and (s/contains tok-syms "UND ampk_tok_s_encode") (s/contains tok-syms "UND ampk_view_tokenize_args")
-                     (equal (dynamic-leaves (s/split-lines dyn) nil) (publics))
+                     (equal (dynamic-leaves (s/split-lines dyn) nil) (s/sort-strings (append (publics) (tok-public))))
                      (not (s/contains rel "ampk_view_")) (not (s/contains rel "ampk_tok_"))) 0
               (error (cat "validator visibility or dynamic relocation: " triple "\n" dyn))))))))
 
@@ -119,14 +118,14 @@
 
   ;; Reuse the raw ELF audit and check each N_PEXT via llvm-nm's Mach-O record display. Visibility is checked on the
   ;; object that the archive builder publishes.
-  (def- audit ((cc str) (dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
+  (def- audit ((dir str) (target str) (triple str)) -> i64 (!io !fs-ro !exec)
     (let* ((obj (compile-all target (cat dir "/" target ".o"))) (ship (tc/ship-validators target (cat dir "/" target ".ship.o")))
            (apple (s/contains target "apple")) (x64 (s/starts-with target "x86"))
            (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
            (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (p (if apple "_" "")))
       (if (or apple (tc/obj-symtab-hidden-ok-p (read-file obj) nil x64)) nil
         (error (cat "view symbols: " target)))
-      (fx+ (if apple 0 (shared cc target triple ship))
+      (fx+ (if apple 0 (shared target triple ship))
            (cond
              ((or (null nm) (null od)) (tc/skip (cat "plan view " target ": llvm-nm or llvm-objdump not found")))
              ((and (equal (s/trim (checked (list nm "-u" obj))) "")
@@ -146,22 +145,22 @@
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
   ;; Each Android triple uses the same architecture as the corresponding Linux harness.
-  (def- matrix ((cc str) (dir str)) -> i64 (!io !fs-ro !exec)
-    (let ((n (+ (audit cc dir "x86-64-linux" "x86_64-linux-gnu")
-                (audit cc dir "aarch64-linux" "aarch64-linux-gnu")
-                (audit cc dir "x86-64-linux-android" "x86_64-linux-android29")
-                (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
-                (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
-                (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
+  (def- matrix ((dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((n (+ (audit dir "x86-64-linux" "x86_64-linux-gnu")
+                (audit dir "aarch64-linux" "aarch64-linux-gnu")
+                (audit dir "x86-64-linux-android" "x86_64-linux-android29")
+                (audit dir "aarch64-linux-android" "aarch64-linux-android29")
+                (audit dir "aarch64-apple-darwin" "") (audit dir "aarch64-apple-ios" "")
+                (audit dir "aarch64-apple-ios-sim" "") (wasm dir))))
       (if (= n 0) (print "[PASS] PLAN: 8 targets, 7 public and 12 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Fast runs check the shipped object's visibility on the host only.
-  (def- host-visibility ((cc str) (dir str) (target str)) -> i64 (!io !fs-ro !exec)
+  (def- host-visibility ((dir str) (target str)) -> i64 (!io !fs-ro !exec)
     (if (s/contains target "apple") 0
-      (let ((n (shared cc target (if (s/starts-with target "x86") "x86_64-linux-gnu" "aarch64-linux-gnu")
+      (let ((n (shared target (if (s/starts-with target "x86") "x86_64-linux-gnu" "aarch64-linux-gnu")
                        (tc/ship-validators target (cat dir "/" target ".ship.o")))))
-        (if (= n 0) (print "[PASS] PLAN: a shared library exports the 7 validator entry points and hides 18 leaves") nil)
+        (if (= n 0) (print "[PASS] PLAN: a shared library exports the 7 validator and 2 tokenizer entry points and hides 20 leaves") nil)
         n)))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -514,7 +513,7 @@
     -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/which "clang")) (target (tc/host-alien-target)))
       (if (or (null cc) (equal target "")) (tc/skip "plan view: clang not found or unsupported host")
-        (let* ((sk (if full (matrix cc dir) (host-visibility cc dir target)))
+        (let* ((sk (if full (matrix dir) (host-visibility dir target)))
                (obj (if full (cat dir "/" target ".o") (compile-all target (cat dir "/" target ".o"))))
                (scan (scanner target (cat dir "/scanner.o") nil))
                (rt (cat dir "/oracle.o")) (bin (cat dir "/oracle")))

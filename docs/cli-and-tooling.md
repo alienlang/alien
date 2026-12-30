@@ -221,7 +221,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `ampk_ops_text_s.o` ([`ampk_ops_text_s.als`](../ext/ml_mobile/text/ampk_ops_text_s.als), text operator planning and math),
   `tok_native.o` ([`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als),
   [`ampk_tokenize_view_s.als`](../ext/ml_mobile/leaves/ampk_tokenize_view_s.als) and
-  [`ampk_tok_s.als`](../ext/ml_mobile/ampk_tok_s.als), the tokenizer), and
+  [`ampk_tok_s.als`](../ext/ml_mobile/ampk_tok_s.als), the tokenizer),
+  `tok_api.o` ([`ampk_tok_api_s.als`](../ext/ml_mobile/ampk_tok_api_s.als), its C ABI, built by
+  [`build_tok_api.aln`](../ext/ml_mobile/build_tok_api.aln)), and
   `ampk_whisper_s.o` ([`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als), the Whisper META, grammar and
   `LOGIT_RULES` leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`
   and `build/alien --alien-s --hidden -Os --verify-ir`, backed by `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin

@@ -2868,8 +2868,8 @@ MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wext
 MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
 MLM_UNITS := ampk_tier_wasm ampk_ops_text
-# The cold scalar/dispatch, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_cpu ampk_run ampk_tok ampk_pool ampk_wasm
+# The cold scalar/dispatch, pool, state and sampler units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_cpu ampk_run ampk_pool ampk_wasm
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4
@@ -2948,7 +2948,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(addprefix $(MLM_OPEN_DIR)/,build_open_host.aln ampk_open_api_s.als ampk_open_host_s.als ampk_open_linux_s.als ampk_open_macos_s.als) \
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/runtime/ampk_run_s.als $(MLM_BUILD)/ampk_scalar_s.o \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(wildcard $(MLM_DIR)/text/*) \
-	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
+	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln $(MLM_DIR)/ampk_tok_api_s.als $(MLM_DIR)/build_tok_api.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/runtime/ampk_cpu_s.als $(MLM_DIR)/runtime/build_cpu.aln \
 	$(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
 	$(MLM_DIR)/runtime/ampk_pool_host_s.als $(MLM_DIR)/runtime/build_pool_host.aln \
@@ -2984,6 +2984,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_ffi_state.aln $(MLM_WT_TARGET) $(MLM_BUILD)/ampk_ffi_state_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+	build/alien-run --lib-dir lib $(MLM_DIR)/build_tok_api.aln $(MLM_WT_TARGET) $(MLM_BUILD)/tok_api.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_cpu.aln $(MLM_WT_TARGET) $(MLM_BUILD)/cpu-tiers.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_pool.aln $(MLM_WT_TARGET) $(MLM_BUILD)/pool.o \
@@ -3014,7 +3016,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/ampk_ffi_state_s.o $(MLM_BUILD)/ampk_open_s.o \
 		$(MLM_BUILD)/ampk_open_api_s.o $(MLM_BUILD)/ampk_open_host_s.o $(MLM_BUILD)/ampk_open_os_s.o \
 		$(MLM_TYPED_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/math_e10_native.o $(MLM_BUILD)/ampk_ops_full_attn_s.o \
-		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o
+		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/tok_api.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

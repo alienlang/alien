@@ -18,7 +18,7 @@
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
           audit-freestanding-targets obj-symtab-hidden-ok-p disasm-audit-ok-p find-llvm-bin view-obj
           validators-obj compile-validators ship-validators validator-parts validator-defs tok-parts tok-src scanner-obj layout-obj build-whisper
-          wt-obj runtime-leaves text-native-objs nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj
+          wt-obj tok-objs runtime-leaves text-native-objs nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj
           counters-path wasm-mem-objs wasm-fp-obj fenv-obj audit-gap strip-index first-diff at-list compare-verdicts canary-run compare-verdicts-r
           mutate-source mutant-outcome memory-cap check-header-constants wasm-mem-grow-count
           wasm-opcode-counts skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm
@@ -247,6 +247,9 @@
 
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs !fs-ro !exec)
     (native/wt-obj name tgt dir))
+
+  (def tok-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (native/tok-objs tgt dir))
 
   (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
     (native/runtime-leaves src tgt dir speech))

@@ -17,6 +17,12 @@
   ((x c-ptr) (xn u64) (m c-ptr) (mn u64) (h c-ptr) (hn u64) (s c-ptr) (sn u64) (p c-ptr) (pn u64) (pos i64)) -> i64)
 (extern-c token-span "ampk_tok_e9_token_span"
   ((ctx c-ptr) (cn u64) (s c-ptr) (sn u64) (token i64)) -> i64)
+(extern-c validate-tokenizer "ampk_validate_tokenizer"
+  ((info c-ptr) (s c-ptr) (sn u64) (rank c-ptr) (rn u64) (trie c-ptr) (tn u64) (tok c-ptr) (e c-ptr)) -> i32)
+(extern-c build-index "ampk_tok_build_vocab_idx" ((tok c-ptr) (b c-ptr) (n u64)) -> void)
+(extern-c token-bytes "ampk_token_bytes" ((m c-ptr) (token i32) (p c-ptr) (n c-ptr)) -> i32)
+(extern-c tokenize "ampk_tokenize"
+  ((m c-ptr) (text c-ptr) (n u64) (flags u32) (ids c-ptr) (cap i32) (count c-ptr) (e c-ptr)) -> i32)
 (extern-c metal-match "ampk_mtl_match" ((a c-ptr) (b c-ptr) (prefix i64) (host i64)) -> i64)
 (extern-c metal-view "ampk_mtl_e3_resolve_buf_view"
   ((v c-ptr) (vn u64) (m c-ptr) (mn u64) (out c-ptr) (on u64)) -> i64)
@@ -97,6 +103,50 @@
     (ffi-write-u8 p 13 120)
     (fx= (token-span ctx 1136 p 16 0) 4294967309)))
 
+;; Write a list of 32-bit words.
+(def- put-words ((p int) (ws (list i64))) -> i64 !ffi
+  (if (null ws) 0 (progn (ffi-write-i32 p 0 (car ws)) (put-words (ffi-ptr-add p 4) (cdr ws)))))
+
+;; Entry i of the single-byte tokens, whose blob starts with the 256 byte values.
+(def- put-bytes ((table int) (blob int) (i i64)) -> i64 !ffi
+  (if (fx= i 256) 0
+    (progn (put-words (ffi-ptr-add table (fx* 12 i)) (list i 1 0))
+           (ffi-write-u8 blob i i)
+           (put-bytes table blob (fx+ i 1)))))
+
+;; A Llama section of 3,421 bytes: the bytes, "ab" (256) from the merge of a and b, and the special "<s>" (257).
+(def- put-section ((s int)) -> i64 !ffi
+  (let ((table (ffi-ptr-add s 32)) (blob (ffi-ptr-add s 3160)))
+    (put-words s (list 1 258 1 1 261 1 3 0))
+    (put-bytes table blob 0)
+    (put-words (ffi-ptr-add table 3072) (list 256 2 0 258 3 1 257 97 98 256 0 65 122 1))
+    (ffi-write-u8 blob 256 97) (ffi-write-u8 blob 257 98)
+    (ffi-write-u8 blob 258 60) (ffi-write-u8 blob 259 115) (ffi-write-u8 blob 260 62)
+    0))
+
+;; The model, META, section, tables, request and scratch of the tokenizer's C ABI, each at a tagged address.
+(def- api-bytes () -> i64 1589248)
+(def- tokenizer-api-ok ((m int)) -> bool !ffi
+  (let ((tok (ffi-ptr-add m 976)) (meta (ffi-ptr-add m 3840)) (sec (ffi-ptr-add m 4352)) (rank (ffi-ptr-add m 8192))
+        (trie (ffi-ptr-add m 8256)) (index (ffi-ptr-add m 8448)) (text (ffi-ptr-add m 9600)) (ids (ffi-ptr-add m 9664))
+        (out (ffi-ptr-add m 9728)) (err (ffi-ptr-add m 9792)))
+    (put-section sec)
+    (put-words meta (list 1 1))
+    (ffi-write-i32 meta 64 258) (ffi-write-i32 meta 164 1) (ffi-write-i32 meta 168 3)
+    (ffi-write-ptr m 672 meta)
+    (put-words text (list 1933337185 25406))
+    (and (fx= (validate-tokenizer (ffi-ptr-add m 104) sec 3420 rank 64 trie 64 tok err) 2)
+         (equal (ffi-read-cstr (ffi-read-ptr err 8) 64) "tokenizer exact length mismatch")
+         (fx= (validate-tokenizer (ffi-ptr-add m 104) sec 3421 rank 64 trie 64 tok err) 0)
+         (= (ffi-read-ptr tok 0) sec) (= (ffi-read-ptr tok 80) trie)
+         (progn (build-index tok index 1032) (ffi-write-i32 m 24 1)
+                (ffi-write-ptr m 2272 (ffi-ptr-add m 16384)) (ffi-write-u64 m 2384 1572864) t)
+         (= (ffi-read-ptr tok 96) index) (fx= (ffi-read-u32 tok 104) 257)
+         (fx= (token-bytes m 257 out (ffi-ptr-add out 8)) 0)
+         (= (ffi-read-ptr out 0) (ffi-ptr-add sec 3418)) (= (ffi-read-u64 out 8) 3)
+         (fx= (tokenize m text 6 1 ids 8 (ffi-ptr-add out 16) err) 0) (fx= (ffi-read-i32 out 16) 3)
+         (fx= (ffi-read-i32 ids 0) 256) (fx= (ffi-read-i32 ids 4) 257) (fx= (ffi-read-i32 ids 8) 99))))
+
 ;; Metal string equality with differently tagged allocations, plus an exact E3 buffer view resolution.
 (def- metal-ok ((p int) (plain int)) -> bool !ffi
   (let ((m (ffi-ptr-add p 32)) (out (ffi-ptr-add p 80)))
@@ -121,7 +171,7 @@
            (dot-ok x y (fx+ i 1)))))
 
 ;; Disjoint zero-filled records within the tagged workspace and a separately allocated untagged control.
-(def- check-leaves ((pkg int) (n i64) (b int) (plain int)) -> str !ffi
+(def- check-leaves ((pkg int) (n i64) (b int) (plain int) (api int)) -> str !ffi
   (cond
     ((not (validators-ok pkg n b)) "validators")
     ((not (layout-ok (ffi-ptr-add b 8192))) "layout")
@@ -129,6 +179,7 @@
     ((not (xxh-ok (ffi-ptr-add b 10368))) "XXH64")
     ((not (sampler-ok (ffi-ptr-add b 10464))) "sampler")
     ((not (tokenizer-ok (ffi-ptr-add b 10880))) "tokenizer")
+    ((not (tokenizer-api-ok api)) "tokenizer C ABI")
     ((not (metal-ok (ffi-ptr-add b 10624) plain)) "Metal META/E3")
     ((not (dot-ok (ffi-ptr-add b 10752) plain 0)) "scalar/NEON")
     (t (let ((bad (mb/check (ffi-ptr-add b 12032)))) (if (equal bad "") "" (cat "Metal bridge: " bad))))))
@@ -138,17 +189,18 @@
 
 ;; Use untagged addresses for file I/O and allocation release. All tagged accesses are userspace loads or stores.
 (def main () -> i64 (!io !fs !ffi)
-  (let* ((b (io/x-buf-alloc (block-bytes))) (plain (io/x-buf-alloc 128))
+  (let* ((b (io/x-buf-alloc (block-bytes))) (plain (io/x-buf-alloc 128)) (api (io/x-buf-alloc (api-bytes)))
          (n (if (= plain 0) -1 (io/x-read-file (cadr (sys-argv)) plain)))
          (pkg (if (fx< n 0) 0 (ffi-read-ptr plain 0)))
          (bad (cond
-                ((or (= b 0) (= pkg 0) (fx< n 1152)) "fixture setup")
+                ((or (= b 0) (= pkg 0) (= api 0) (fx< n 1152)) "fixture setup")
                 ((or (not (= (/ (tag b) 72057594037927936) 180))
                      (not (= (/ (tag pkg) 72057594037927936) 180))) "top byte")
-                (t (progn (ffi-write-i64 plain 0 0) (check-leaves (tag pkg) n (tag b) plain))))))
+                (t (progn (ffi-write-i64 plain 0 0) (check-leaves (tag pkg) n (tag b) plain (tag api)))))))
     (io/x-file-free pkg n)
     (io/x-buf-free plain 128)
+    (if (= api 0) 0 (io/x-buf-free api (api-bytes)))
     (io/x-buf-free b (block-bytes))
     (if (equal bad "")
-      (progn (print "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3/bridge, scalar/NEON") 0)
+      (progn (print "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer and its C ABI, Metal META/E3/bridge, scalar/NEON") 0)
       (progn (print-err (cat "[FAIL] AArch64 0xb4 tagged heap: " bad)) 1))))

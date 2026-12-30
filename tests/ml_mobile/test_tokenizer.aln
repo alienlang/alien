@@ -8,13 +8,15 @@
 ;;;   2. Pre-tokenizer piece-split expectations for Families 1 (Llama 3), 2 (Qwen2/3) and 3 (SmolLM2),
 ;;;      including contractions, digit splitting (1..3 vs 1), whitespace/newlines, multi-script UTF-8,
 ;;;      and invalid UTF-8 bytes, plus ASCII parity with lib/ml/models_mods/llama3_tokenizer.aln.
-;;;   3. Bit-exact parity between C ampk_tokenize and pure Alien lib/ml_mobile/ref_tok.aln across:
+;;;   3. Bit-exact parity between ampk_tokenize and pure Alien lib/ml_mobile/ref_tok.aln across:
 ;;;      - Family 1/2/3 full 831-range Unicode tables, leftmost-first BPE tie-breaking ("aaa"),
 ;;;      - Special-token trie longest-match, overlapping prefixes ("<|" vs "<|a|>" on "<|z|>"),
 ;;;      - Worst-case 255 specials sharing a 60-byte prefix, post-error trie immutability,
 ;;;      - Whisper Family 4 decode-only AMPK_ERR_UNSUPPORTED, bad flags/cap/length rejections,
 ;;;      - Worst-case 65,536-byte single-piece BPE stress + 65,537-byte AMPK_ERR_ARG rejection,
-;;;      - Clang/GCC, trapping UBSan, Linux --wrap zero-alloc, AArch64 qemu, wasm32 Node & Bun.
+;;;      - Clang and GCC links, -O1, -O2 and the shipped -Os, Linux --wrap zero-alloc, AArch64 qemu, wasm32 Node & Bun.
+;;;   4. The C ABI alone: every argument, result, pointer field and error text of ampk_tok_api_s.als.
+;;;   5. Two threads whose calls fail together (Linux): the whole message each time and no race under Helgrind.
 ;;; The native, AArch64 and wasm32 builds run as workers of the canonical shared
 ;;; tests/ml_mobile/common/mlm_suite_pool.aln pool under --jobs N.
 ;;; Usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR
@@ -24,6 +26,7 @@
 (import common.mlm_suite_pool :as pool)
 (import result :as res)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.tok_unicode :as tu)
 (import ml_mobile.ref_tok :as rt)
@@ -38,6 +41,8 @@
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
+        (cons "api-aln" (list "tests/ml_mobile/tokenizer/rt_tok_api.aln"))
+        (cons "race-als" (list "tests/ml_mobile/tokenizer/rt_tok_race.als"))
         (cons "tok-aln" (list "tests/ml_mobile/harness/rt_tok_harness.aln"))
         (cons "tok-wasm-aln" (list "tests/ml_mobile/harness/rt_tok_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))
@@ -477,7 +482,7 @@
     (write-file path bin)
     (list r1 r2 r3)))
 
-;; Run one built harness command, check [PASS] marker, and enforce worst-case timing bound on native -O2.
+;; Run one built harness command, check [PASS] marker, and enforce the worst-case timing bound on the shipped native build.
 (def- run-harness ((label str) (c (vec any)) (argv (list str))) -> i64 (!io !exec)
   (if (not (fx= (at c 0) 0))
     (progn (print-err (cat "[FAIL] tokenizer " (cat label (cat " build: " (at c 2))))) 1)
@@ -490,7 +495,7 @@
         ((not (eq (s/starts-with label "zero-alloc") (s/contains (at r 1) "[PASS] tok_harness zero-alloc:")))
          (print-err (cat "[FAIL] tokenizer " label ": the harness and the build disagree about the allocation wrappers"))
          1)
-        ((and (equal label "clang-O2") (fx> ms 5000))
+        ((and (equal label "clang") (fx> ms 5000))
          (print-err (cat "[FAIL] tokenizer 64 KiB worst-case timing exceeded 5000 ms (" (cat (str ms) " ms)"))) 1)
         (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/replace-all (s/trim (at r 1)) "\n" " "))))))) 0)))))
 
@@ -504,7 +509,67 @@
 ;; The allocation-event counters every native build links. Only the zero-allocation build also links the wrappers.
 (def- counters ((tgt str) (dir str)) -> str !exec (tc/counters-obj (input-of "counters") tgt dir))
 
-;; Build & run native hosted builds (Clang, GCC, trapping UBSan, Linux --wrap zero-alloc).
+;; The tokenizer unit and its C ABI at another optimization level than the shipped -Os.
+(def- level-objs ((level str) (tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((unit (cat dir "/tok" level ".o")) (api (cat dir "/tok_api" level ".o"))
+         (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" level "--verify-ir" "--target" tgt
+                               "--file" (tc/tok-src (cat dir "/tok" level ".als")) "--out-obj" unit) ""))
+         (r2 (if (fx= (at r 0) 0)
+               (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln" tgt api level) "") r)))
+    (if (fx= (at r2 0) 0) (list unit api) (error (cat "tokenizer " level ": " (at r2 1) (at r2 2))))))
+
+;; Link the harness and the counters with objs by cc, unless the harness did not compile. No C is left in these builds.
+(def- link-native ((cc str) (harness (vec any)) (objs (list str)) (bin str)) -> (vec any) (!io !exec)
+  (if (fx= (at harness 0) 0)
+    (sh/exec-cmd (cons cc (append objs (tc/host-link-libs) (list "-lm" "-o" bin))) "")
+    harness))
+(def- run-link ((label str) (cc str) (harness (vec any)) (objs (list str)) (bin str) (fix str)) -> i64 (!io !exec)
+  (run-harness label (link-native cc harness objs bin) (list bin fix)))
+
+;; Check the C ABI alone against recording stand-ins for the leaves: every argument, result and error text.
+(def- run-c-abi ((cl str) (tgt str) (api str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (cat dir "/rt-tok-api.o")) (bin (cat dir "/tok_c_abi"))
+         (c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "tok-aln")) "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                               "--target" tgt "--file" (input-of "api-aln") "--out-obj" obj) ""))
+         (l (link-native cl c (list obj api) bin)) (r (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+    (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS] tokenizer C ABI: "))
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "[FAIL] tokenizer C ABI (rc=" (str (at r 0)) "): " (at r 1) (at r 2))) 1))))
+
+;; Why this host cannot run the thread check, or nil when it can.
+(def- race-gap () -> (? str) (!io !exec)
+  (if (equal (car (tc/host-os-arch)) "Linux") nil "pthread barriers unavailable on this OS"))
+(def- race-skip ((gap str)) -> str (cat "tokenizer concurrent failures: " gap))
+
+;; Link the thread check with -pthread by each compiler and run it. Then Helgrind must find no race in it, but must find the
+;; planted one that an argument adds.
+(def- run-race ((ccs (list str)) (tgt str) (objs (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((leaf (tc/leaf-obj (input-of "race-als") tgt dir (list "--allow-extern-c"))) (bin (cat dir "/tok_race"))
+         (bad (race-links ccs (cons leaf objs) bin)) (vg (sh/which "valgrind")))
+    (cond
+      ((not (equal bad "")) (print-err (cat "[FAIL] tokenizer concurrent failures: " bad)) 1)
+      (t (print "[PASS] tokenizer concurrent failures: 2 threads x 500 refusals at a barrier, every message whole")
+         (if (null vg) (tc/skip "tokenizer helgrind: valgrind not found")
+           (let ((clean (helgrind vg dir (list bin))) (planted (helgrind vg dir (list bin "planted"))))
+             (if (and (fx= (at clean 0) 0) (s/contains (at clean 2) "ERROR SUMMARY: 0 errors")
+                      (fx= (at planted 0) 98) (s/contains (at planted 2) "Possible data race during write"))
+               (progn (print "[PASS] tokenizer helgrind: 0 errors in concurrent failures, planted race reported") 0)
+               (progn (print-err (cat "[FAIL] tokenizer helgrind: clean rc=" (str (at clean 0)) ", planted rc=" (str (at planted 0)) ": "
+                                      (at clean 2)))
+                      1))))))))
+
+;; Run a program under Helgrind, which exits with 98 after an error.
+(def- helgrind ((vg str) (dir str) (argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-cmd (vgs/valgrind-argv vg dir (append (list "--tool=helgrind" "--error-exitcode=98") argv)) ""))
+
+;; Link and run the thread check with each compiler. Returns the first error or an empty string.
+(def- race-links ((ccs (list str)) (objs (list str)) (bin str)) -> str (!io !exec)
+  (if (null ccs) ""
+    (let* ((l (sh/exec-cmd (cons (car ccs) (append (list "-pthread" "-Wl,--defsym=main=mlm_tok_race") objs (list "-o" bin))) ""))
+           (r (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+      (if (fx= (at r 0) 0) (race-links (cdr ccs) objs bin) (cat (car ccs) " rc=" (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+;; Build & run native hosted builds (linked by Clang and GCC, other optimization levels, Linux --wrap zero-alloc).
 (def- run-native ((dir str) (fix str) (full bool)) -> i64 (!io !fs-ro !exec)
   (let* ((cl (tc/find-clang-strict))
          (gc (sh/sys-which "gcc"))
@@ -512,80 +577,35 @@
          (al-o (cat dir "/rt-tok-host.o"))
          (tgt (tc/host-alien-target))
          (ca (compile-tok-aln tgt al-o))
-         (srcs (list "ext/ml_mobile/ampk_tok.c"))
-         (ltail (if (fx= (at ca 0) 0)
-                  (append (list al-o (tc/wt-obj "tok" tgt dir) (counters tgt dir))
-                          (append (tc/host-link-libs) (list "-lm")))
-                  nil))
-         (f-cl (if (null cl)
-                 (tc/skip "tokenizer clang: clang not found")
-                 (let* ((bin (cat dir "/tok_clang"))
-                        (c (if (fx= (at ca 0) 0)
-                             (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2")
-                                                           (append (tc/host-isa nil) (append srcs (append ltail (list "-o" bin))))))) "")
-                             ca)))
-                   (fx+ (run-harness "clang-O2" c (list bin fix))
-                        (let* ((ubin (cat dir "/tok_ubsan"))
-                               (cu (if (fx= (at ca 0) 0)
-                                     (sh/exec-cmd
-                                       (cons cl (append (tc/base-flags)
-                                                        (append (list "-O1" "-g" "-fsanitize=undefined"
-                                                                      "-fsanitize-trap=undefined")
-                                                                (append (tc/host-isa nil)
-                                                                        (append srcs
-                                                                                (append ltail (list "-o" ubin)))))))
-                                       "")
-                                     ca)))
-                          (run-harness "trapping UBSan" cu (list ubin fix)))))))
+         (ok (fx= (at ca 0) 0))
+         (base (if ok (list al-o (counters tgt dir)) nil))
+         (shipped (if ok (append (tc/tok-objs tgt dir) base) nil))
+         (f-cl (cond
+                 ((null cl) (tc/skip "tokenizer clang: clang not found"))
+                 ((not ok) (run-link "clang" cl ca nil (cat dir "/tok_clang") fix))
+                 (t (fx+ (run-link "clang" cl ca shipped (cat dir "/tok_clang") fix) (run-c-abi cl tgt (cadr shipped) dir)))))
          (f-gc (cond
                  ((null gc) (tc/skip "tokenizer gcc: gcc not found"))
                  ((s/contains (at (sh/exec-cmd (list gc "--version") "") 1) "clang")
                   (tc/skip "tokenizer gcc: gcc is clang here"))
-                 (t (let* ((bin (cat dir "/tok_gcc"))
-                           (c (if (fx= (at ca 0) 0)
-                                (sh/exec-cmd (cons gc (append (tc/base-flags) (append (list "-O2")
-                                                              (append (tc/host-isa nil) (append srcs (append ltail (list "-o" bin))))))) "")
-                                ca)))
-                      (run-harness "gcc-O2" c (list bin fix))))))
+                 (t (run-link "gcc" gc ca shipped (cat dir "/tok_gcc") fix))))
          (f-za (cond
                  (gap (tc/skip (cat "tokenizer zero-alloc: " gap)))
                  ((null cl) (tc/skip "tokenizer zero-alloc: clang not found"))
-                 (t (let* ((zbin (cat dir "/tok_zalloc"))
-                           (zsrcs (append srcs (ip/wrap-inputs (input-of "interpose") dir)))
-                           (cz (if (fx= (at ca 0) 0)
-                                 (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append zsrcs (append ltail (list "-o" zbin))))))) "")
-                                 ca)))
-                      (run-harness "zero-alloc 64 KiB" cz (list zbin fix))))))
-         (f-opt (if (and full (not (null cl)))
-                  (let* ((bo0 (cat dir "/tok_o0"))
-                         (bo3 (cat dir "/tok_o3"))
-                         (bos (cat dir "/tok_os"))
-                         (c0 (if (fx= (at ca 0) 0)
-                               (sh/exec-cmd
-                                 (cons cl (append (tc/base-flags)
-                                                  (append (list "-O0")
-                                                          (append (tc/host-isa nil)
-                                                                  (append srcs (append ltail (list "-o" bo0))))))) "")
-                               ca))
-                         (c3 (if (fx= (at ca 0) 0)
-                               (sh/exec-cmd
-                                 (cons cl (append (tc/base-flags)
-                                                  (append (list "-O3")
-                                                          (append (tc/host-isa nil)
-                                                                  (append srcs (append ltail (list "-o" bo3))))))) "")
-                               ca))
-                         (cs (if (fx= (at ca 0) 0)
-                               (sh/exec-cmd
-                                 (cons cl (append (tc/base-flags)
-                                                  (append (list "-Os")
-                                                          (append (tc/host-isa nil)
-                                                                  (append srcs (append ltail (list "-o" bos))))))) "")
-                               ca)))
-                    (fx+ (run-harness "clang-O0" c0 (list bo0 fix))
-                         (fx+ (run-harness "clang-O3" c3 (list bo3 fix))
-                              (run-harness "clang-Os" cs (list bos fix)))))
+                 (t (run-link "zero-alloc 64 KiB" cl ca (append (ip/wrap-inputs (input-of "interpose") dir) shipped)
+                              (cat dir "/tok_zalloc") fix))))
+         (ccs (append (tc/opt-list cl) (tc/opt-list gc)))
+         (no-race (race-gap))
+         (f-race (cond
+                   ((not (null no-race)) (tc/skip (race-skip (or no-race ""))))
+                   ((null ccs) (tc/skip (race-skip "no C compiler to link with")))
+                   (ok (run-race ccs tgt (tc/tok-objs tgt dir) dir))
+                   (t 1)))
+         (f-opt (if (and full ok (not (null cl)))
+                  (fx+ (run-link "-O1" cl ca (append (level-objs "-O1" tgt dir) base) (cat dir "/tok_o1") fix)
+                       (run-link "-O2" cl ca (append (level-objs "-O2" tgt dir) base) (cat dir "/tok_o2") fix))
                   0)))
-    (fx+ (fx+ f-cl f-gc) (fx+ f-za f-opt))))
+    (fx+ (fx+ f-cl f-gc) (fx+ f-race (fx+ f-za f-opt)))))
 
 ;; Build & run freestanding AArch64 under qemu-aarch64.
 (def- run-a64 ((dir str) (fix str)) -> i64 (!io !fs-ro !exec)
@@ -596,28 +616,16 @@
       ((null qemu) (tc/skip "tokenizer aarch64: qemu-aarch64 not found"))
       (t (let* ((bin (cat dir "/tok_a64"))
                 (al-o (cat dir "/rt-tok-a64.o"))
-                (tok (tc/wt-obj "tok" "aarch64-linux" dir))
                 (ca (compile-tok-aln "aarch64-linux" al-o))
-                (srcs (list "ext/ml_mobile/ampk_tok.c"))
                 (c (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons cl (append (tc/base-flags)
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
-                                                                 "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (tc/nolibc-objs-with-clang cl (input-of "mem") (input-of "io") dir) (list al-o tok (counters "aarch64-linux" dir) "-o" bin))))) "")
+                                                                 "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                           (append (tc/nolibc-objs-with-clang cl (input-of "mem") (input-of "io") dir) (tc/tok-objs "aarch64-linux" dir)
+                                                                   (list al-o (counters "aarch64-linux" dir) "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
-
-;; Compile wasm32 C objects with section GC flags for dual-module link.
-(def- tok-wasm-objs ((cl str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-  (if (null srcs)
-    (cons (reverse acc) nil)
-    (let* ((src (car srcs))
-           (o (cat dir (cat "/tokw-" (cat (sh/basename src) ".o"))))
-           (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                            (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
-                                                  "-fdata-sections" "-O2" "-c" src "-o" o))) "")))
-      (if (fx= (at c 0) 0) (tok-wasm-objs cl (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
 ;; Run 15 same-instance tokenizer wasm32 replays under fixed 128 MiB memory and verify live=0 B, 0 B growth.
 (def- run-wasm-tok-replay ((label str) (eng str) (drv str) (wasm str) (aw str) (fix str)) -> i64 (!io !fs-ro !exec)
@@ -628,38 +636,23 @@
                              (cat label (cat ": " (cat (at r 1) (at r 2))))))
              1))))
 
-;; Non-empty MLM_CLANG, or nil when unset or empty. Calibrated wasm32 checks fail closed when this is set but no
-;; clang targets wasm32, instead of silently skipping.
-(def- explicit-mlm-clang () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "MLM_CLANG")))
-    (cond ((null env) nil)
-          ((equal env "") nil)
-          (t env))))
-
 ;; Build & run wasm32 under Node and Bun.
 (def- run-wasm ((dir str) (fix str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang-strict dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+  (let ((ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (if (explicit-mlm-clang)
-                   (progn (print-err (cat "[FAIL] tokenizer wasm32 (" (or (sh/getenv "MLM_CLANG") "") "): explicit MLM_CLANG lacks wasm32 support")) 1)
-                   (tc/skip "tokenizer wasm32: no clang targeting wasm32")))
       ((null ld) (tc/skip "tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
-      (t (let* ((srcs (list "ext/ml_mobile/ampk_tok.c"))
-                (res (tok-wasm-objs cl srcs dir (tc/wasm-mem-objs (input-of "mem") (input-of "wasm-region") dir)))
-                (err (cdr res))
+      (t (let* ((objs (append (tc/tok-objs "wasm32-none" dir) (tc/wasm-mem-objs (input-of "mem") (input-of "wasm-region") dir)))
                 (wasm (cat dir "/tok.wasm"))
                 (aw (cat dir "/rt-tok-wasm.wasm"))
                 (drv (input-of "wasm-driver"))
-                (ca (if (null err)
-                      (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
-                                         "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types"
-                                         "--verify-ir" "--caps" "ffi" "--file" (input-of "tok-wasm-aln")
-                                         "--out-obj" aw) "")
-                      err))
+                (ca (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
+                                       "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types"
+                                       "--verify-ir" "--caps" "ffi" "--file" (input-of "tok-wasm-aln")
+                                       "--out-obj" aw) ""))
                 (lexp
                   (s/split-ws
                     (bytes-concat
-                      (list "--no-entry --import-memory --global-base=67108864"
+                      (list "--no-entry --import-memory --fatal-warnings --global-base=67108864"
                             " -z stack-size=262144 --gc-sections"
                             " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                             " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
@@ -668,8 +661,7 @@
                             " --export=ampk_tokenize --export=ampk_token_bytes"))))
                 (l (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp
-                                                   (list "-o" wasm (tc/wt-obj "tok" "wasm32-none" dir))
-                                                   (car res))) "")
+                                                   (list "-o" wasm) objs)) "")
                      ca)))
            (if (not (fx= (at l 0) 0))
              (progn (print-err (cat "[FAIL] tokenizer wasm32 build: " (at l 2))) 1)
@@ -719,20 +711,25 @@
 
 ;; Native verdicts use the same compiler and allocation-audit predicates as run-native.
 (def- native-markers ((full bool)) -> (list str) (!io !fs-ro !exec)
-  (let* ((cl (tc/find-clang-strict)) (gc (sh/sys-which "gcc")) (gap (tc/audit-gap))
+  (let* ((cl (tc/find-clang-strict)) (gc (sh/sys-which "gcc")) (gap (tc/audit-gap)) (no-race (race-gap))
          (gcc-ok (and (not (null gc))
                       (not (s/contains (at (sh/exec-cmd (list gc "--version") "") 1) "clang")))))
     (append
       (if (null cl) (list "[SKIP] tokenizer clang: clang not found")
-        (list "[PASS] tokenizer clang-O2 (" "[PASS] tokenizer trapping UBSan ("))
+        (list "[PASS] tokenizer clang (" "[PASS] tokenizer C ABI: 33 error texts and every argument, result and pointer"))
       (list (cond ((null gc) "[SKIP] tokenizer gcc: gcc not found")
                   ((not gcc-ok) "[SKIP] tokenizer gcc: gcc is clang here")
-                  (t "[PASS] tokenizer gcc-O2 (")))
+                  (t "[PASS] tokenizer gcc (")))
       (list (cond (gap (cat "[SKIP] tokenizer zero-alloc: " gap))
                   ((null cl) "[SKIP] tokenizer zero-alloc: clang not found")
                   (t "[PASS] tokenizer zero-alloc 64 KiB (")))
+      (cond ((not (null no-race)) (list (cat "[SKIP] " (race-skip (or no-race "")))))
+            ((and (null cl) (null gc)) (list (cat "[SKIP] " (race-skip "no C compiler to link with"))))
+            (t (list "[PASS] tokenizer concurrent failures: 2 threads x 500 refusals at a barrier, every message whole"
+                     (if (sh/which "valgrind") "[PASS] tokenizer helgrind: 0 errors in concurrent failures, planted race reported"
+                       "[SKIP] tokenizer helgrind: valgrind not found"))))
       (if (and full (not (null cl)))
-        (list "[PASS] tokenizer clang-O0 (" "[PASS] tokenizer clang-O3 (" "[PASS] tokenizer clang-Os (") nil))))
+        (list "[PASS] tokenizer -O1 (" "[PASS] tokenizer -O2 (") nil))))
 
 ;; Exactly one AArch64 verdict, with the same first unavailable tool as run-a64.
 (def- a64-markers () -> (list str) (!fs-ro !exec)
@@ -742,15 +739,10 @@
                 ((null qemu) "[SKIP] tokenizer aarch64: qemu-aarch64 not found")
                 (t "[PASS] tokenizer aarch64 (")))))
 
-;; Each available wasm engine runs both parity and replay; an unavailable engine emits one skip. An explicit MLM_CLANG
-;; with no wasm32 target emits one fail, never a silent skip.
-(def- wasm-markers ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang-strict dir)) (ld (tc/find-wasm-ld))
-        (nd (sh/which "node")) (bn (sh/which "bun")))
+;; Each available wasm engine runs both parity and replay; an unavailable engine emits one skip.
+(def- wasm-markers () -> (list str) (!fs-ro !exec)
+  (let ((ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (if (explicit-mlm-clang)
-                   (list (cat "[FAIL] tokenizer wasm32 (" (or (sh/getenv "MLM_CLANG") "") "): explicit MLM_CLANG lacks wasm32 support"))
-                   (list "[SKIP] tokenizer wasm32: no clang targeting wasm32")))
       ((null ld) (list "[SKIP] tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
       (t (append
            (if (null nd) (list "[SKIP] tokenizer wasm32 under node: node not found")
@@ -760,8 +752,8 @@
 
 ;; Expected checks per target, frozen before workers run. A marker ending in " (" is the exact prefix before the
 ;; timing or replay suffix, and every other marker is the whole verdict line.
-(def- target-expected ((dir str) (full bool)) -> (map str (list str)) (!io !fs !fs-ro !exec)
-  (put (put (put (map) "native" (native-markers full)) "aarch64" (a64-markers)) "wasm32" (wasm-markers dir)))
+(def- target-expected ((full bool)) -> (map str (list str)) (!io !fs-ro !exec)
+  (put (put (put (map) "native" (native-markers full)) "aarch64" (a64-markers)) "wasm32" (wasm-markers)))
 
 ;; One worker per independent target, each building in its own pool directory; the fixture stays shared.
 (def- tok-workers ((root str) (prog str) (fix str) (mode str)) -> (list pool/Worker)
@@ -785,7 +777,7 @@
     (pool/run-checked-pool "tokenizer" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
       (lambda ((root str)) (tok-workers root prog fix (if full "--full" "--fast")))
       nil
-      (target-expected dir full))))
+      (target-expected full))))
 ;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
 (def- run-cli ((jobs i64) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((invalid (invalid-mlm-clang))

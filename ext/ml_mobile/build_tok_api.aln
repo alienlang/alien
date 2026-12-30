@@ -1,0 +1,45 @@
+#!/usr/bin/env alien-run
+;;; Build the C ABI of the tokenizer: TARGET OUT.o [flags].
+
+(import sh :as sh)
+
+;; The error messages by line: the 23 results of ampk_tok_e9_validate, the 7 of ampk_view_tokenize_args, then three of
+;; ampk_tokenize itself.
+(def- messages () -> (list str)
+  (list "tokenizer section truncated" "tokenizer header mismatch" "tokenizer family mismatch" "bad whisper tokenizer"
+        "tokenizer forbidden for this model kind" "tokenizer exact length mismatch" "bad token entry"
+        "empty special token" "special count/bytes mismatch" "missing single-byte token" "special index out of range"
+        "special index non-special" "special index not strictly sorted" "rank bitmap too small"
+        "merge entry out of range" "merge table not strictly sorted" "duplicate merge rank"
+        "merge references special token" "merge length mismatch" "merge concat mismatch" "invalid unicode range"
+        "trie memory too small" "trie overflow" "unknown tokenize flags" "null text" "invalid output buffer"
+        "model lacks an encoding tokenizer" "tokenize input exceeds 65536 bytes" "tokenize output capacity overflow"
+        "tokenize text and out buffers overlap" "null model or out_n" "tokenizer scratch unavailable"
+        "tokenize output buffer too small"))
+
+;; The bytes of every message with its NUL.
+(def- text-bytes ((ms (list str)) (i i64) (acc (list i64))) -> (list i64)
+  (cond ((null ms) (reverse acc))
+        ((fx= i (len (car ms))) (text-bytes (cdr ms) 0 (cons 0 acc)))
+        (t (text-bytes ms (fx+ i 1) (cons (byte (car ms) i) acc)))))
+
+;; The messages and the leaf that returns their address. Native objects keep both in read-only sections: the address is a
+;; constant that the linker relocates. Wasm32 has no read-only memory, but its code can take the address of a static.
+(def- text-forms ((wasm bool)) -> (list any)
+  (let* ((bytes (text-bytes (messages) 0 nil)) (text `(static-data err_text (array u8 ,(length bytes)) ,bytes)))
+    (if wasm (list text '(def- text_at () -> i64 (return (static-addr err_text))))
+      (list (append text '(:ro)) '(static-data text_addr (array u64 1) ((static-addr err_text)) :ro)
+            '(def- text_at () -> i64 (return (table-ref text_addr 0)))))))
+
+;; Every target passes the IR verifier. Native builds get no authority over mutable statics, so a store to one cannot compile.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (wasm (equal target "wasm32-none")))
+    (sh/with-temp-dir "ampk-tok-api"
+      (lambda ((dir str))
+        (let ((src (sh/path-join dir "tok_api.als")))
+          (write-file src (cat (read-file "ext/ml_mobile/ampk_tok_api_s.als") (format-program (text-forms wasm))))
+          (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--allow-extern-c"
+                                              "--file" src "--target" target "--out-obj" (cadr args))
+                                        (if wasm (list "--allow-static-mut") nil) (cddr args)) "")))
+            (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+            (at r 0)))))))

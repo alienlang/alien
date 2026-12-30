@@ -331,8 +331,7 @@
           (list (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")))
     (cons "core-validators-state"
           (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
-    (cons "sampler-tok-decode"
-          (list (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))))
+    (cons "sampler-tok-decode" nil)))
 
 ;; Freestanding wasm32 browser/WASI component specs (Section 7.11: SIMD128 & Relaxed-SIMD modules + WASI glue).
 ;; SIMD kernel tiers use -Os; all other Wasm32 units (scalar, ops, validators, speech, vision) use -Oz.
@@ -346,8 +345,7 @@
     (cons "core-validators-state"
           (list (cons "ext/ml_mobile/ampk_run.c" "-Oz")
                 (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
-    (cons "sampler-tok-decode"
-          (list (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))))
+    (cons "sampler-tok-decode" nil)))
 
 ;; Exported entry points for shipping browser/WASI WebAssembly text modules (Sections 7.9 and 7.11).
 (def- wasm-exports () -> (list str)
@@ -400,20 +398,22 @@
 ;; Build argv for compiling one integer or Whisper leaf in shipping size mode with IR verification. tok is the joined
 ;; tokenizer source from tok-src.
 (def- wt-one-cmd ((target str) (minos str) (name str) (tok str) (out str)) -> (list str)
-  (let* ((source (cond
+  (let* ((api (equal name "tok_api"))
+         (source (cond
                    ((equal name "run") (list "ext/ml_mobile/runtime/ampk_run_s.als"))
                    ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
                    ((equal name "whisper") (list "ext/ml_mobile/ampk_whisper_s.als" "--allow-fp-simd"))
                    (t (list tok))))
-         (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
-                       source (list "--out-obj" out))))
+         (args (if api (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln" target out)
+                 (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
+                         source (list "--out-obj" out)))))
     (if (equal minos "") args (append args (list "--minos" minos)))))
 
-;; Every runtime profile verifies package hashes and runs the model state machines. Only speech adds Whisper.
-(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt) (nth 2 wt)))
+;; Every runtime profile verifies package hashes, runs the model state machines and tokenizes. Only speech adds Whisper.
+(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt) (nth 2 wt) (nth 3 wt)))
 
-;; Names of the four integer/Whisper leaves in fixed order.
-(def- wt-names () -> (list str) (list "tok" "xxh64" "run" "whisper"))
+;; Names of the five integer/Whisper leaves in fixed order.
+(def- wt-names () -> (list str) (list "tok" "xxh64" "run" "tok_api" "whisper"))
 
 ;; What the speech and vision component lines say about the code they share outside the attention leaf.
 (def- encoder-share-note () -> str
@@ -431,8 +431,8 @@
 ;; Attribute each object to its owning component in isolation, not just the final image.
 (def- component-leaves ((name str) (core (list str)) (wt (list str))) -> (list str)
   (cond ((equal name "core-validators-state") (cons (cadr wt) (cons (nth 2 wt) core)))
-        ((equal name "sampler-tok-decode") (list (car wt)))
-        ((equal name "speech-ops-whisper") (cdr (cddr wt)))
+        ((equal name "sampler-tok-decode") (list (car wt) (nth 3 wt)))
+        ((equal name "speech-ops-whisper") (cddr (cddr wt)))
         (t nil)))
 
 ;; Build argv for compiling the native pool leaf via build_pool.aln.
@@ -927,7 +927,7 @@
                          (read-file "ext/ml_mobile/ampk_tok_s.als")))
     out))
 
-;; Plan isolated jobs for the four integer/Whisper leaves.
+;; Plan isolated jobs for the five integer/Whisper leaves.
 (def- plan-wt-jobs ((dir str) (pfx str) (target str) (minos str) (tok str) (names (list str))
                     (jobs (list SrJob)) (ids (list str)) (outs (list str)))
   -> (tuple (list SrJob) (list str) (list str)) (!fs)
@@ -937,7 +937,7 @@
            (job (make-job id (wt-one-cmd target minos nm tok obj))))
       (plan-wt-jobs dir pfx target minos tok (cdr names) (cons job jobs) (cons id ids) (cons obj outs)))))
 
-;; Verify all four wt leaf results in order and return their object paths (error on first failure).
+;; Verify all five wt leaf results in order and return their object paths (error on first failure).
 (def- check-wt-results ((rm SrMap) (target str) (tsecs i64) (names (list str)) (ids (list str))
                         (outs (list str)) (acc (list str))) -> (list str)
   (if (null names) (reverse acc)
@@ -1276,8 +1276,7 @@
         (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
+        (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")))
 
 ;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.
 (def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64

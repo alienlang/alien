@@ -9,7 +9,7 @@
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
           validator-parts validator-defs tok-parts tok-src scanner-obj nolibc-objs nolibc-objs-with-clang leaf-obj counters-obj counters-path
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
-          e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
+          e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj tok-objs runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
           build-metal-test-helpers build-fs-core-pair build-open-host build-open-native-pair run-defs with-run-obj)
 
@@ -85,7 +85,7 @@
     (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "ext/ml_mobile/ampk_tok_s.als"))
   (def tok-src ((out str)) -> str !exec (join-parts (tok-parts) out))
 
-  ;; The piece scanner and request checks alone, for the scanner oracle and for reference builds of ampk_tok.c. The
+  ;; The piece scanner and request checks alone, for the scanner oracle and for reference builds of the tokenizer. The
   ;; tokenizer unit defines the same leaves, so no link may hold both.
   (def scanner-obj ((src str) (tgt str) (obj str)) -> str (!io !fs-ro !exec)
     (let ((r (build-direct-leaf src tgt obj nil)))
@@ -243,7 +243,7 @@
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o" "ampk_open_s.o"
                   "ampk_open_api_s.o" "ampk_open_host_s.o" "ampk_open_os_s.o"
-                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o" "pool_host.o")
+                  "tok_native.o" "tok_api.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o" "pool_host.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -382,24 +382,37 @@
   (def build-whisper ((src str) (tgt str) (obj str) (fp bool)) -> (vec any) (!io !fs-ro !exec)
     (build-direct-leaf src tgt obj fp))
 
+  ;; Compile the C ABI of the tokenizer, whose calls into tok_native.o only a linker can resolve.
+  (def- build-tok-api ((tgt str) (obj str)) -> (vec any) !exec
+    (let* ((sp (open-leaf-spec tgt)) (macho (and (pairp sp) (equal (nth 1 sp) "macho64"))))
+      (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln"
+                                 (if (or (null sp) macho) tgt (car sp)) obj)
+                           (if macho (list "--minos" (nth 3 sp)) nil)) "")))
+
   ;; Match the runtime flags for tokenizer, XXH64, run and Whisper.
   (def- build-wt ((name str) (tgt str) (obj str)) -> (vec any) (!io !fs-ro !exec)
-    (if (equal name "whisper")
-      (build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t)
+    (cond
+      ((equal name "whisper") (build-whisper "ext/ml_mobile/ampk_whisper_s.als" tgt obj t))
+      ((equal name "tok_api") (build-tok-api tgt obj))
+      (t
       (let ((src (cond ((equal name "run") "ext/ml_mobile/runtime/ampk_run_s.als")
                        ((equal name "xxh64") "ext/ml_mobile/ampk_xxh64_e11_s.als")
                        (t (tok-src (cat obj ".als"))))))
-        (build-direct-leaf src tgt obj nil))))
+        (build-direct-leaf src tgt obj nil)))))
 
   ;; Standalone links must not silently fall back to an earlier object's bytes on compiler failure.
   (def wt-obj ((name str) (tgt str) (dir str)) -> str (!io !fs-ro !exec)
     (let* ((obj (cat dir "/" name "-" tgt ".o")) (r (build-wt name tgt obj)))
       (if (fx= (at r 0) 0) obj (error (cat name " " tgt ": " (at r 1) (at r 2))))))
 
+  ;; The tokenizer unit and its C ABI, which every caller of ampk_tokenize links together.
+  (def tok-objs ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (list (wt-obj "tok" tgt dir) (wt-obj "tok_api" tgt dir)))
+
   ;; Keep the speech-only leaf out of standalone text and vision profiles.
   (def runtime-leaves ((src str) (tgt str) (dir str) (speech bool)) -> (list str) (!io !fs-ro !exec)
     (let ((base (list (validators-obj tgt dir) (layout-obj src tgt dir)
-                      (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir))))
+                      (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir) (wt-obj "tok_api" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
   ;; Return the core portable freestanding native object paths in dir (with Whisper last).
@@ -410,7 +423,7 @@
   (def text-native-objs ((dir str)) -> (list str)
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
           (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_validate_plan_s.o")
-          (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")
+          (cat dir "/tok_native.o") (cat dir "/tok_api.o") (cat dir "/xxh64_native.o")
           (cat dir "/ampk_open_s.o")
           (cat dir "/ampk_run_s.o")))
 
@@ -455,7 +468,8 @@
            (open (if (fx= (at r6 0) 0)
                    (build-open-leaf-one "ext/ml_mobile/open/ampk_open_s.als" "" tgt (cat dir "/ampk_open_s.o")) r6))
            (r7 (if (fx= (at open 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) open))
-           (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7))
+           (api (if (fx= (at r7 0) 0) (build-wt "tok_api" tgt (cat dir "/tok_api.o")) r7))
+           (r8 (if (fx= (at api 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) api))
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))
 

@@ -48,13 +48,20 @@
 
 ;;; ---- Constants, kind sets and hand-computed Appendix A.6 role sizes ----
 
-;; MEMPLAN constants shared with ext/ml_mobile/ampk_tok.c.
-(def- shared-constants () -> (list (pair str i64))
-  (list (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12) (cons "AMPK_TOKENIZER_SCRATCH_BYTES" 1572864)))
+;; Role 12 is TOKENIZER_SCRATCH with 1,572,864 bytes. The leaf of ampk_tokenize must read that role, refuse a smaller one
+;; and hand exactly that many bytes to the encoder.
+(def- scratch-forms () -> (list str)
+  (list "(field-at TokModel role_ptr m 12)" "(u< (field-at TokModel role_size m 12) 1572864)" " scratch 1572864 src size out "))
 
-;; Every live C plan constant must match; returns failures.
+;; Every form must be in the source of the tokenizer's C ABI; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
-  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/ampk_tok.c") (shared-constants) nil))
+  (let ((bad (absent-forms (read-file "ext/ml_mobile/ampk_tok_api_s.als") (scratch-forms))))
+    (if (fx= bad 0) (print "[PASS] plan constants: ampk_tokenize takes role 12 with the 1,572,864 bytes of the plan checker") nil)
+    bad))
+(def- absent-forms ((src str) (forms (list str))) -> i64 !io
+  (if (null forms) 0
+    (fx+ (if (s/contains src (car forms)) 0 (progn (print-err (cat "[FAIL] plan constants: ampk_tok_api_s.als lacks " (car forms))) 1))
+         (absent-forms src (cdr forms)))))
 
 ;; The plan checker's program and role sets must equal Appendix A.6's literal sets; returns failures.
 (def- check-kind-sets () -> i64 !io

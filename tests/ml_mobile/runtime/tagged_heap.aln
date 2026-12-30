@@ -17,7 +17,7 @@
         (append (list main (tc/validators-obj tgt dir))
                 (tc/nolibc-objs mem io dir)
                 (tc/metal-objs "ext/ml_mobile/ampk_metal_meta_s.als" tgt dir)
-                (list (tc/wt-obj "whisper" tgt dir) (tc/wt-obj "xxh64" tgt dir) (tc/wt-obj "tok" tgt dir))
+                (append (list (tc/wt-obj "whisper" tgt dir) (tc/wt-obj "xxh64" tgt dir)) (tc/tok-objs tgt dir))
                 (compile-leaves (list "open/ampk_open_layout_s" "ampk_sample_s" "ampk_scalar_s"
                                       "neon/ampk_neon_fp_s") tgt dir)
                 (metal-runtime tgt dir)))))
@@ -48,7 +48,7 @@
                (c (sh/exec-cmd (append (list ld "-static" "--gc-sections" "-o" bin) (objects src lib mem io dir)) ""))
                (r (if (fx= (at c 0) 0) (sh/exec-cmd (list q "-cpu" "max" bin pkg) "") c)))
           (if (and (fx= (at r 0) 0) (equal (at r 1)
-                       "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3/bridge, scalar/NEON\n"))
+                       "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer and its C ABI, Metal META/E3/bridge, scalar/NEON\n"))
             (progn (print (at r 1)) 0)
             (progn (print-err (cat "[FAIL] AArch64 0xb4 tagged heap (exit " (str (at r 0)) "): "
                                    (at r 1) (at r 2))) 1)))))))

@@ -132,7 +132,7 @@
 
   ;; Constants private to a C file: META offsets, the vision kind, operators, roles and limits.
   (def- file-consts () -> (list str)
-    (list "AMPK_ROLE_TOKENIZER_SCRATCH 12 AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_FA_STACK_BOUND 12288"))
+    (list "AMPK_FA_STACK_BOUND 12288"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
@@ -214,7 +214,7 @@
                 (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
                      "disable_avail_check 32 4 disable_thread_pinning 36 4 max_input 40 4 force_tier 48 8 "
                      "metal_profile_policy 56 4"))
-          ;; TokCtx of leaves/ampk_tok_e9_s.als, the context that the tokenizer leaves share with C.
+          ;; TokCtx of leaves/ampk_tok_e9_s.als and TokInfo of ampk_tok_api_s.als, which the tokenizer shares with C.
           (cons "ampk_tok_info"
                 (cat "1136 sec 0 8 sec_size 8 8 family 16 4 vocab 20 4 merges 24 4 ranges 28 4 blob_bytes 32 4 "
                      "specials 36 4 special_bytes 40 4 tok_tab_off 48 8 merge_off 56 8 range_off 64 8 blob_off 72 8 "
@@ -272,7 +272,7 @@
   ;; The runtime layouts that differ on the 32-bit targets.
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
-          ;; TokCtx of leaves/ampk_tok_e9_s.als, the context that the tokenizer leaves share with C.
+          ;; TokCtx of leaves/ampk_tok_e9_s.als and TokInfo of ampk_tok_api_s.als, which the tokenizer shares with C.
           (cons "ampk_tok_info"
                 (cat "1128 sec 0 4 sec_size 8 8 family 16 4 vocab 20 4 merges 24 4 ranges 28 4 blob_bytes 32 4 "
                      "specials 36 4 special_bytes 40 4 tok_tab_off 48 8 merge_off 56 8 range_off 64 8 blob_off 72 8 "
@@ -397,6 +397,9 @@
                    (cat "int (*)(const ampk_prefix_info *, const uint8_t *, uint64_t, uint8_t *, uint64_t, uint8_t *, uint64_t, "
                         "ampk_tok_info *, ampk_err *)"))
           (FnTypes (list "ampk_tok_build_vocab_idx") "void (*)(ampk_tok_info *, uint8_t *, uint64_t)")
+          (FnTypes (list "ampk_token_bytes") "int (*)(const ampk_model *, int32_t, const uint8_t **, size_t *)")
+          (FnTypes (list "ampk_tokenize")
+                   "int (*)(ampk_model *, const uint8_t *, size_t, uint32_t, int32_t *, int32_t, int32_t *, ampk_err *)")
           (FnTypes (list "ampk_whisper_parse_meta") "int (*)(ampk_model *, const uint8_t *, uint64_t, ampk_err *)")
           (FnTypes (list "ampk_init_roles") "int (*)(ampk_model *, ampk_err *)")
           (FnTypes (list "ampk_find_tier") "const ampk_tier *(*)(const char *)")
@@ -707,7 +710,7 @@
                (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
       ((equal (probe-lang p) "c++") nil)
       (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"
-                       "ampk_run.c" "ampk_tok.c" "ampk_pool.c")
+                       "ampk_run.c" "ampk_pool.c")
                  (cond ((equal (probe-target p) "a64") (list "ampk_apple.m")) ((equal (probe-target p) "wasm32") (list "ampk_wasm.c"))
                        (t nil))))))
 

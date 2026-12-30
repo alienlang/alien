@@ -1473,7 +1473,8 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
   [`ampk_xxh64_e11_s.als`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
   [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE, with
-  the special-token passes of [`ampk_tok_s.als`](../ext/ml_mobile/ampk_tok_s.als)),
+  the special-token passes of [`ampk_tok_s.als`](../ext/ml_mobile/ampk_tok_s.als), behind the C ABI of
+  [`ampk_tok_api_s.als`](../ext/ml_mobile/ampk_tok_api_s.als)),
   and [`ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o`: portable footprint
   check). Apple builds compile [`ampk_metal_s.o`](../ext/ml_mobile/metal/ampk_metal_s.als) with the Metal
   qualification probes, STEP scheduler, SDK call sequence and shader payload emitted from [Metal IR](ml_mobile/metal_kernels_gpu.aln),

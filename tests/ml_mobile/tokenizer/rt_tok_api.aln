@@ -1,0 +1,177 @@
+;;; Host checks of the tokenizer's C ABI (ext/ml_mobile/ampk_tok_api_s.als) with recording stand-ins for the leaves of
+;;; tok_native.o: every argument that crosses into a leaf, every result, and the text and code of every error.
+;;; tests/ml_mobile/mlm_abi_pins.aln pins the LP64 offsets used here.
+
+(import rt_io :only (x-buf-alloc x-buf-free))
+(import rt_out :only (x-puts))
+
+(extern-c x-validate "ampk_validate_tokenizer"
+  ((pi c-ptr) (sec c-ptr) (sec-n u64) (rank c-ptr) (rank-n u64) (trie c-ptr) (trie-n u64) (tok c-ptr) (err c-ptr)) -> i32)
+(extern-c x-index "ampk_tok_build_vocab_idx" ((tok c-ptr) (buf c-ptr) (n u64)) -> void)
+(extern-c x-bytes "ampk_token_bytes" ((m c-ptr) (token i32) (bytes c-ptr) (size c-ptr)) -> i32)
+(extern-c x-tokenize "ampk_tokenize"
+  ((m c-ptr) (text c-ptr) (n u64) (flags u32) (out c-ptr) (cap i32) (out-n c-ptr) (err c-ptr)) -> i32)
+
+;; The record follows the model: the result that a leaf returns, how many calls it got, then their words from byte 16.
+(def- record-at () -> i64 4096)
+(def- record-of ((tok int)) -> int !ffi (ffi-ptr-add tok (fx- (record-at) 976)))
+
+;; Store the words of a call and return the scripted result.
+(def- take ((rec int) (words (list int))) -> int !ffi
+  (ffi-write-u64 rec 8 (+ (ffi-read-u64 rec 8) 1))
+  (put-words rec 16 words)
+  (ffi-read-i64 rec 0))
+(def- put-words ((rec int) (off i64) (words (list int))) -> i64 !ffi
+  (if (null words) 0 (progn (ffi-write-i64 rec off (car words)) (put-words rec (fx+ off 8) (cdr words)))))
+
+;; The leaves. The request check gets no record, so its text address names one.
+(def- leaf-validate ((meta int) (meta-n int) (sec int) (sec-n int) (rank int) (rank-n int) (trie int) (trie-n int)
+                     (tok int) (tok-n int)) -> int !ffi
+  (take (record-of tok) (list meta meta-n sec sec-n rank rank-n trie trie-n tok tok-n)))
+(def- leaf-span ((tok int) (tok-n int) (sec int) (sec-n int) (token int)) -> int !ffi
+  (take (record-of tok) (list tok tok-n sec sec-n token)))
+(def- leaf-index ((sec int) (sec-n int) (tok int) (tok-n int) (buf int) (buf-n int) (stack int) (stack-n int)) -> int !ffi
+  (ffi-memset stack 255 stack-n)
+  (take (record-of tok) (list sec sec-n tok tok-n buf buf-n stack-n)))
+(def- leaf-args ((text int) (n int) (flags int) (out int) (cap int) (family int) (ranges int) (max int)) -> int !ffi
+  (if (= text 0) 2 (take text (list text n flags out cap family ranges max))))
+(def- leaf-encode ((tok int) (tok-n int) (sec int) (sec-n int) (trie int) (trie-n int) (index int) (index-n int)
+                   (scratch int) (scratch-n int) (text int) (n int) (out int) (out-n int) (flags int)) -> int !ffi
+  (take (record-of tok) (list tok tok-n sec sec-n trie trie-n index index-n scratch scratch-n text n out out-n flags)))
+(export-c "ampk_tok_e9_validate" leaf-validate
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64) (g c-ptr) (h i64) (i c-ptr) (j i64)) -> i64)
+(export-c "ampk_tok_e9_token_span" leaf-span ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
+(export-c "ampk_tok_e9_build_vocab_idx" leaf-index
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64) (g c-ptr) (h i64)) -> i64)
+(export-c "ampk_view_tokenize_args" leaf-args
+  ((a c-ptr) (b i64) (c i64) (d c-ptr) (e i64) (f i64) (g i64) (h i64)) -> i64)
+(export-c "ampk_tok_s_encode" leaf-encode
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e c-ptr) (f i64) (g c-ptr) (h i64) (i c-ptr) (j i64) (k c-ptr) (l i64) (m c-ptr)
+   (n i64) (o i64)) -> i64)
+
+;; Messages of the validator in the order of its results, then those of the request check.
+(def- validator-errors () -> (list str)
+  (list "tokenizer section truncated" "tokenizer header mismatch" "tokenizer family mismatch" "bad whisper tokenizer"
+        "tokenizer forbidden for this model kind" "tokenizer exact length mismatch" "bad token entry" "empty special token"
+        "special count/bytes mismatch" "missing single-byte token" "special index out of range" "special index non-special"
+        "special index not strictly sorted" "rank bitmap too small" "merge entry out of range"
+        "merge table not strictly sorted" "duplicate merge rank" "merge references special token" "merge length mismatch"
+        "merge concat mismatch" "invalid unicode range" "trie memory too small" "trie overflow"))
+(def- request-errors () -> (list str)
+  (list "unknown tokenize flags" "null text" "invalid output buffer" "model lacks an encoding tokenizer"
+        "tokenize input exceeds 65536 bytes" "tokenize output capacity overflow" "tokenize text and out buffers overlap"))
+
+;; Report a failed check by name.
+(def- check ((ok bool) (name str)) -> bool !ffi
+  (if ok t (progn (x-puts 2 (cat "[FAIL] tokenizer C ABI: " name "\n")) nil)))
+
+;; Whether the record holds exactly one call with these words. Resets it to return next.
+(def- called ((rec int) (words (list int)) (next int)) -> bool !ffi
+  (let ((ok (and (= (ffi-read-u64 rec 8) 1) (words-p rec 16 words))))
+    (script rec next)
+    ok))
+(def- words-p ((rec int) (off i64) (words (list int))) -> bool !ffi
+  (or (null words) (and (= (ffi-read-i64 rec off) (car words)) (words-p rec (fx+ off 8) (cdr words)))))
+(def- script ((rec int) (result int)) -> i64 !ffi (ffi-write-i64 rec 0 result) (ffi-write-u64 rec 8 0) 0)
+
+;; Whether a call that returned rc reported code and exactly this text, then clear the ampk_err.
+(def- reported ((err int) (rc i64) (code i64) (text str)) -> bool !ffi
+  (let* ((msg (ffi-read-ptr err 8))
+         (ok (and (fx= rc code) (fx= (ffi-read-i32 err 0) code) (not (= msg 0)) (equal (ffi-read-cstr msg 256) text))))
+    (ffi-memset err 0 16)
+    ok))
+
+;; Every validator result: the arguments, the text, and that a refused section sets no pointer.
+(def- validate-errors ((m int) (err int) (errors (list str)) (rc i64)) -> bool !ffi
+  (or (null errors)
+      (let ((tok (ffi-ptr-add m 976)) (rec (ffi-ptr-add m (record-at))))
+        (script rec rc)
+        (and (check (and (reported err (x-validate (ffi-ptr-add m 104) 4096 9 8192 10 12288 11 tok err) 2 (car errors))
+                         (= (ffi-read-ptr tok 0) 0) (= (ffi-read-ptr tok 80) 0))
+                    (car errors))
+             (validate-errors m err (cdr errors) (fx+ rc 1))))))
+
+;; An accepted section stores its address, and the trie only when it has nodes.
+(def- validate-accepts ((m int) (err int)) -> bool !ffi
+  (let ((tok (ffi-ptr-add m 976)) (rec (ffi-ptr-add m (record-at))))
+    (script rec 0)
+    (ffi-write-ptr m 672 20480)
+    (ffi-write-i32 tok 88 0)
+    (ffi-write-ptr tok 80 9)
+    (and (check (and (fx= (x-validate (ffi-ptr-add m 104) 4096 9 8192 10 12288 11 tok err) 0) (= (ffi-read-ptr tok 0) 4096)
+                     (= (ffi-read-ptr tok 80) 0) (= (ffi-read-u64 err 0) 0)
+                     (called rec (list 20480 512 4096 9 8192 10 12288 11 tok 1136) 0))
+                "accepted section without specials")
+         (progn (ffi-write-i32 tok 88 3) t)
+         (check (and (fx= (x-validate 0 4096 9 8192 10 12288 11 tok 0) 0) (= (ffi-read-ptr tok 80) 12288)
+                     (called rec (list 0 512 4096 9 8192 10 12288 11 tok 1136) 23)) "accepted section with specials, no prefix")
+         (check (and (fx= (x-validate 0 4096 9 8192 10 12288 11 tok 0) 2) (= (ffi-read-ptr tok 80) 12288)) "refusal without ampk_err"))))
+
+;; The index is buf when the leaf built one, even an empty one, and null otherwise. A null tokenizer has none.
+(def- index-checks ((m int)) -> bool !ffi
+  (let ((tok (ffi-ptr-add m 976)) (rec (ffi-ptr-add m (record-at))))
+    ;; The validator leaf stores the section size.
+    (script rec 0)
+    (ffi-write-u64 tok 8 9)
+    (x-index tok 16384 77)
+    (and (check (and (= (ffi-read-ptr tok 96) 16384) (called rec (list 4096 9 tok 1136 16384 77 384) -1)) "vocabulary index")
+         (progn (x-index tok 16384 77) t)
+         (check (= (ffi-read-ptr tok 96) 0) "skipped vocabulary index")
+         (progn (x-index 0 16384 77) t))))
+
+;; A span packs the offset below the length. Both halves are unsigned, and a token is a C int.
+(def- bytes-checks ((m int) (out int)) -> bool !ffi
+  (let ((tok (ffi-ptr-add m 976)) (rec (ffi-ptr-add m (record-at))) (size (ffi-ptr-add out 8)))
+    (script rec 0)
+    (ffi-write-i32 m 24 0)
+    (and (check (fx= (x-bytes m 7 out size) 4) "token bytes without a tokenizer")
+         (check (and (fx= (x-bytes 0 7 out size) 1) (fx= (x-bytes m 7 0 size) 1) (fx= (x-bytes m 7 out 0) 1)
+                     (= (ffi-read-u64 rec 8) 0) (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 size 0) 0)) "token bytes of a null pointer")
+         (progn (ffi-write-i32 m 24 1) (script rec 21474836485) t)
+         (check (and (fx= (x-bytes m -7 out size) 0) (= (ffi-read-ptr out 0) 4101) (= (ffi-read-u64 size 0) 5)
+                     (called rec (list tok 1136 4096 9 -7) 9223372034707292160)) "token span")
+         (check (and (fx= (x-bytes m 2147483647 out size) 0) (= (ffi-read-ptr out 0) 2147487744)
+                     (= (ffi-read-u64 size 0) 2147483647) (called rec (list tok 1136 4096 9 2147483647) -1)) "largest token span")
+         (check (and (fx= (x-bytes m 7 out size) 1) (= (ffi-read-ptr out 0) 2147487744)) "refused token"))))
+
+;; Tokenize text through a record of its own. Results of the request check run from 1 to 7, and 4 is AMPK_ERR_UNSUPPORTED.
+(def- request-checks ((m int) (text int) (n int) (err int) (errors (list str)) (rc i64)) -> bool !ffi
+  (or (null errors)
+      (progn
+        (script text rc)
+        (and (check (reported err (x-tokenize m text 6 1 8192 9 n err) (if (fx= rc 4) 4 1) (car errors)) (car errors))
+             (request-checks m text n err (cdr errors) (fx+ rc 1))))))
+
+;; The words of both leaves, the scratch role at its exact size, and the count, which only a success stores.
+(def- tokenize-checks ((m int) (text int) (n int) (err int)) -> bool !ffi
+  (let ((tok (ffi-ptr-add m 976)) (rec (ffi-ptr-add m (record-at))) (why "tokenizer scratch unavailable"))
+    (ffi-write-i32 n 0 -5)
+    (ffi-write-i32 tok 16 2) (ffi-write-i32 tok 28 44) (ffi-write-i32 tok 88 3)
+    (ffi-write-ptr tok 96 24576) (ffi-write-i32 tok 104 5)
+    (ffi-write-ptr m 2272 28672) (ffi-write-u64 m 2384 1572864)
+    (and (check (reported err (x-tokenize 0 text 6 1 8192 9 n err) 1 "null model or out_n") "null model")
+         (check (reported err (x-tokenize m text 6 1 8192 9 0 err) 1 "null model or out_n") "null out_n")
+         (request-checks m text n err (request-errors) 1)
+         (progn (script text 0) (script rec 6) t)
+         (check (and (fx= (x-tokenize m text 6 1 8192 9 n err) 0) (fx= (ffi-read-i32 n 0) 6)
+                     (called text (list text 6 1 8192 9 2 44 -1) 0)
+                     (called rec (list tok 1136 4096 9 12288 48 24576 20 28672 1572864 text 6 8192 36 1) -1)) "encoded request")
+         (check (and (reported err (x-tokenize m text 6 4294967295 8192 -9 n err) 1 "tokenize output buffer too small")
+                     (fx= (ffi-read-i32 n 0) 6) (called text (list text 6 4294967295 8192 -9 2 44 -1) 0)) "short output")
+         (progn (ffi-write-u64 m 2384 1572863) t)
+         (check (reported err (x-tokenize m text 6 1 8192 9 n err) 8 why) "short scratch")
+         (progn (ffi-write-u64 m 2384 1572864) (ffi-write-ptr m 2272 0) (script text 0) t)
+         (check (reported err (x-tokenize m text 6 1 8192 9 n err) 8 why) "null scratch")
+         (progn (ffi-write-i32 m 24 0) (script text 4) t)
+         (check (and (fx= (x-tokenize m text 6 1 8192 9 n 0) 4) (called text (list text 6 1 8192 9 0 44 -1) 0))
+                "request without a tokenizer or an ampk_err"))))
+
+;; Entry: rt_tok_api.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((m (x-buf-alloc 8192)))
+    (if (= m 0) (progn (x-puts 2 "[FAIL] tokenizer C ABI: allocation failed\n") 2)
+      (let* ((err (ffi-ptr-add m 5000)) (out (ffi-ptr-add m 5040)) (text (ffi-ptr-add m 5120))
+             (ok (and (validate-errors m err (validator-errors) 1) (validate-accepts m err) (index-checks m)
+                      (bytes-checks m out) (tokenize-checks m text out err))))
+        (x-buf-free m 8192)
+        (if ok (progn (x-puts 1 "[PASS] tokenizer C ABI: 33 error texts and every argument, result and pointer\n") 0) 1)))))

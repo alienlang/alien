@@ -15,7 +15,7 @@
 (extern-c x-ip-total "ampk_interpose_total" ((oa c-ptr) (om c-ptr) (ot c-ptr)) -> u64)
 
 ;; The four exported tokenizer leaves with their C slice ABI: each (slice u8 [mut]) leaf parameter is a
-;; (ptr, int64 len) pair, as ampk_tok.c declares them. The leaves are hidden in the shipped object but
+;; (ptr, int64 len) pair, as ampk_tok_api_s.als declares them. The leaves are hidden in the shipped object but
 ;; link into this harness like the C boundary does.
 (extern-c x-leaf-validate "ampk_tok_e9_validate"
   ((meta c-ptr) (meta-n i64) (sec c-ptr) (sec-n i64) (rank c-ptr) (rank-n i64) (trie c-ptr) (trie-n i64)

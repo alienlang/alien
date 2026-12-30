@@ -8,6 +8,7 @@
 # source-checks: bench/verify/ml_mobile/native_bounds_seed_s.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_half_tiles.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_math_simd.als fmt,size
+# source-checks: tests/ml_mobile/tokenizer/rt_tok_race.als fmt,size
 # source-checks: tests/ml_mobile/harness/w7_wasm_timers.als fmt,size
 # source-checks: tests/ml_mobile/runtime/hosts_w114/jni_threads.als fmt,size
 # source-checks: tests/ml_mobile/kernel_builds/attn_probe.als fmt,size
@@ -71,6 +72,7 @@
 # source-checks: ext/ml_mobile/leaves/ampk_plan_leaf_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_tok_e9_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_tok_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_tok_api_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_tokenize_view_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_view_leaf_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_vision_e10_s.als fmt,size
@@ -181,7 +183,9 @@ tests/ml_mobile/runtime/packer_rt_adv.aln packer,fmt,size
 tests/ml_mobile/runtime/packer_leaf_boundaries.aln packer,fmt,size
 tests/ml_mobile/test_size_report_par.aln packer,fmt,size
 tests/ml_mobile/test_tokenizer.aln builds,tokenizer,fmt,size
+tests/ml_mobile/tokenizer/rt_tok_api.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_core.aln tokenizer,fmt,size
+tests/ml_mobile/tokenizer/rt_tok_race.als tokenizer
 tests/ml_mobile/harness/rt_tok_harness.aln tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_wasm.aln tokenizer,fmt,size
 tests/ml_mobile/test_mobile.aln mobile,fmt,size

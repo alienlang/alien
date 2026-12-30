@@ -416,32 +416,78 @@
               ((equal miss "") (unpinned-any (cdr records) rows))
               (t miss)))))
 
+  ;; One fact per field (offset and size) for ABI records whose pointers are plain words.
+  (def- place-field-facts ((fields (list str)) (ty str) (cty str)) -> (list str)
+    (if (null fields) nil
+      (let* ((f (car fields)) (eq (s/index-of f "=")) (name (if (< eq 0) f (sub f 0 eq)))
+             (path (if (< eq 0) f (sub f (+ eq 1) (len f)))))
+        (cons (fact/place ty name cty path) (place-field-facts (cdr fields) ty cty)))))
+
+  (def- place-record-facts ((records (list (list str)))) -> (list str)
+    (if (null records) nil
+      (let ((r (car records)))
+        (append (place-field-facts (s/split-ws (nth 2 r)) (car r) (cadr r)) (place-record-facts (cdr records))))))
+
   ;; Records of the tokenizer unit that mirror a C type.
   (def- tok-structs () -> (list (list str))
     (list (list "tokctx" "ampk_tok_info"
                 (cat "sec sec_size family vocab merges ranges blob_bytes specials special_bytes tok_tab_off merge_off "
                      "range_off blob_off trie trie_nodes has_user_defined vocab_idx vocab_idx_len byte_tok"))))
 
-  ;; The tokenizer unit against ampk_tok.c, for one target: every field and the size of its records, and the prototypes
-  ;; that C declares. C passes each slice as a void pointer, so the emitted byte pointers are read as void ones.
+  ;; Records of the tokenizer's C ABI, whose pointers are plain words. An opaque part names the C fields at its ends.
+  (def- tok-api-structs () -> (list (list str))
+    (list (cons "tokinfo" (cdr (car (tok-structs))))
+          (list "tokprefix" "ampk_prefix_info" "table[0]=file_size table[70]=unknown_optional meta")
+          (list "tokerror" "ampk_err" "code message")
+          (list "tokmodel" "ampk_model"
+                (cat "head[0]=state has_tok max_stack_used body[1]=slab_size tok sections[0]=meta_sec sections[7]=r0_bounce "
+                     "role_ptr[0] role_ptr[12] role_ptr[13] role_size[0] role_size[12] role_size[13]"))))
+
+  ;; The prototypes of the C ABI as the compiler derives them. mlm_abi_pins.aln pins the C declarations of these four.
+  (def- tok-api-protos () -> (list str)
+    (list (cat "int32_t ampk_validate_tokenizer(const struct tokprefix *pi, void *sec, uint64_t sec_size, void *rank, uint64_t rank_size, "
+               "void *trie, uint64_t trie_size, struct tokinfo *tok, struct tokerror *e);")
+          "int32_t ampk_token_bytes(const struct tokmodel *m, int32_t token, struct tokword *bytes, struct tokword *size);"
+          "void ampk_tok_build_vocab_idx(struct tokinfo *tok, void *buf, uint64_t size);"
+          (cat "int32_t ampk_tokenize(struct tokmodel *m, void *src, size_t size, uint32_t flags, void *out, int32_t cap, "
+               "int32_t *out_n, struct tokerror *e);")))
+
+  ;; The first string of xs that text does not contain, or an empty string.
+  (def- absent ((text str) (xs (list str))) -> str
+    (cond ((null xs) "") ((s/contains text (car xs)) (absent text (cdr xs))) (t (car xs))))
+
+  ;; The tokenizer unit and its C ABI against the C headers, for one target: every field and the size of their records, and
+  ;; the prototypes that C calls. The functions of the ABI get other names here, since C declares them with its own records.
   (def- check-tok-leaf ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((label (cat "abi pins tokenizer leaf " c-target)) (stem (cat dir "/tok_leaf_" c-target)) (abi (cat stem ".h")))
+    (let* ((label (cat "abi pins tokenizer leaf " c-target)) (stem (cat dir "/tok_leaf_" c-target)) (abi (cat stem ".h"))
+           (api (cat stem "_api.h")))
       (if (null cc)
         (tc/skip (cat label ": clang not found"))
-        (let ((b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (tc/tok-src (cat stem ".als"))
-                                    "--emit-header" abi "--emit-struct-defs" "--out-obj" (cat stem ".o")) "")))
+        (let* ((b0 (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (tc/tok-src (cat stem ".als"))
+                                      "--emit-header" abi "--emit-struct-defs" "--out-obj" (cat stem ".o")) ""))
+               (b (if (fx= (at b0 0) 0)
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln" tgt (cat stem "_api.o")
+                                       "--emit-header" api "--emit-struct-defs") "") b0)))
           (if (not (fx= (at b 0) 0))
             (progn (print-err (cat "[FAIL] " label ": " (at b 1) (at b 2))) 1)
-            (let* ((header (read-file abi)) (flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
-                   (void-h (cat stem "_void.h")) (_ (write-file void-h (s/replace-all header "uint8_t *" "void *")))
-                   (bad (judge-leaf cc flags (list void-h "ampk_tok.c")
-                          (append (list (fact/expr "sizeof(tokctx) == sizeof(ampk_tok_info)") (fact/expr "sizeof(toktrienode) == 16"))
-                                  (text-record-facts (tok-structs))) stem))
-                   (miss (unpinned-any (tok-structs) (alien-offsets (s/split-lines header) nil))))
+            (let* ((unit (read-file abi)) (face (read-file api))
+                   (flags (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) ""))
+                   (api-h (cat stem "_api_ren.h")) (_ (write-file api-h (s/replace-all face " ampk_" " api_")))
+                   (bad (judge-leaf cc (append flags (list "-I.")) (list abi api-h "ampk_rt_internal.h")
+                          (append (list (fact/expr "sizeof(tokctx) == sizeof(ampk_tok_info)") (fact/expr "sizeof(toktrienode) == 16")
+                                        (fact/expr "sizeof(tokinfo) == sizeof(ampk_tok_info)")
+                                        (fact/expr "sizeof(tokprefix) == sizeof(ampk_prefix_info)")
+                                        (fact/expr "sizeof(tokerror) == sizeof(ampk_err)") (fact/expr "sizeof(tokword) == sizeof(size_t)"))
+                                  (text-record-facts (tok-structs)) (place-record-facts (tok-api-structs))) stem))
+                   (rows (append (alien-offsets (s/split-lines unit) nil) (alien-offsets (s/split-lines face) nil)))
+                   (miss (unpinned-any (append (tok-structs) (tok-api-structs)) rows))
+                   (proto (absent face (tok-api-protos))))
               (cond
                 ((not (equal bad "")) (print-err (cat "[FAIL] " label ": " bad)) 1)
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
-                (t (print (cat "[PASS] " label ": every field of TokCtx, the size of TokTrieNode and every prototype match C")) 0))))))))
+                ((not (equal proto "")) (print-err (cat "[FAIL] " label ": the ABI no longer has " proto)) 1)
+                (t (print (cat "[PASS] " label ": every field of TokCtx, the size of TokTrieNode, and the records and prototypes "
+                               "of the C ABI match C")) 0))))))))
 
   ;; The records of the text leaf against ampk_ops_text.c and the C headers, for one target, with the ampk_tx_ prototypes
   ;; that the C file declares. C passes each slice as a void pointer, so the emitted byte pointers are read as void ones.

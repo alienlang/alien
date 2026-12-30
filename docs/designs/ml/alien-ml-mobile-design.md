@@ -133,8 +133,11 @@ included.
         special-token trie, vocab index and bounded indexed-heap BPE), `ext/ml_mobile/leaves/ampk_tokenize_view_s.als`
         (request checks and piece boundaries) and `ext/ml_mobile/ampk_tok_s.als` (special-token split, counting and
         writing passes). The leaves share one context record, `TokCtx`, which is `ampk_tok_info` in C. The abi suite
-        compares every field on LP64 and Wasm32. C passes the buffers as slices, because a Wasm32 leaf cannot turn a
-        stored address into one. `ext/ml_mobile/ampk_tok.c` keeps the C ABI, the pointer fields and the error text.
+        compares every field on LP64 and Wasm32. The buffers arrive as slices, because a Wasm32 leaf cannot turn a
+        stored address into one, so this unit calls no other object and stays free of statics.
+        `tok_api.o` holds the C ABI above it: `ext/ml_mobile/ampk_tok_api_s.als` loads the pointers of `ampk_tok_info`
+        and `ampk_model`, calls the leaves as C functions and stores the error text. `ext/ml_mobile/build_tok_api.aln`
+        builds that one source for LP64 and Wasm32 under `--verify-ir`. Only `ampk_tokenize` and `ampk_token_bytes` are visible.
       - `xxh64_native.o` from `ext/ml_mobile/ampk_xxh64_e11_s.als` (seed-zero streaming package and KV hashes).
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
       - `ampk_run_s.o` from `ext/ml_mobile/runtime/ampk_run_s.als`: layout sizes, role binding, token checks and commits,
@@ -199,11 +202,11 @@ included.
   - Steps 5-10 reserve the 64 KiB-aligned slab, single-cursor read + full validation (canonical views, tight buffers/region, kind sets) + zero-fill regions 2-4, copy or `mmap` `WEIGHTS`, spawn `eff_threads` OS-guarded stacks, init Metal if admitted, and retain `B` in the ledger until `ampk_close`.
 - **Hot-interval zero-alloc & threads:** zero `malloc`/`mmap`/thread/`memory.grow` between `ampk_open` and `ampk_close` (audited via interposition, `strace`, and single-`memory.grow` Wasm decode); sense-reversing spin+futex/condvar pool with `cpufreq` big-core pinning (Android) or user-interactive QoS (Apple).
 - **Sampler (`ampk_sample_s.als`, oracle `ref_sample.aln`):** deterministic binary64 pipeline (repetition penalty -> greedy if `temp == 0` -> descending sort + `top_k` -> max-shifted `exp` softmax -> `top_p` -> `min_p` -> Philox-4x32-10 draw) entirely inside `SAMPLER_SCRATCH`.
-- **Tokenizer (`ampk_view_piece`, `tok_native.o`, `ampk_tok.c`):** Lean-verified `ampk_view_piece` in
+- **Tokenizer (`ampk_view_piece`, `tok_native.o`, `tok_api.o`):** Lean-verified `ampk_view_piece` in
   `tok_native.o` selects piece boundaries for Llama 3, Qwen2/3, and SmolLM2 over package-embedded Unicode ranges.
   The same object handles validation, the special-token trie (`<= 1,024` specials) and split,
   the MSD radix vocab index, binary-searched `(left, right)` merges, and the bounded indexed min-heap in
-  `TOKENIZER_SCRATCH`, behind the C ABI in `ext/ml_mobile/ampk_tok.c`. Whisper is decode-only.
+  `TOKENIZER_SCRATCH`, behind the C ABI in `ext/ml_mobile/ampk_tok_api_s.als`. Whisper is decode-only.
 - **Wasm32 host interface:** two-stage async open (`ampk_wasm_open_{begin,write,finish,abort}`, `8 MiB` staging buffer, single `memory.grow`, linear memory reused across opens; separate SIMD128 & relaxed-SIMD `.wasm` modules). `lib/ml_mobile/rt.aln` exposes fixnum-handle `!ffi` bindings with zero Alien-heap per-token allocation.
 - **Footprint budget:** profiles `text`, `speech`, `vision`, `full` strictly `< 200,000 B` across Apple (`-dead_strip` segment delta), Android/Linux (stripped `.so` + JNI), browser (`.wasm` + minified JS), and WASI.
 

@@ -181,7 +181,7 @@
   (append (mlm-validator-srcs wd)
     (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c")))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_pool.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
@@ -196,9 +196,9 @@
 (def- mlm-vision-srcs ((wd str)) -> (list str)
   (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_fenv_hostile.o"))))
 
-;; The ml_mobile tokenizer sources and allocation counters (Section 7.8 & Section 10.2).
+;; The ml_mobile tokenizer unit, its C ABI and the allocation counters (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_tok.c" (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_tok_native.o")))
+  (list (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_tok_native.o") (sh/path-join wd "mlm_tok_api.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
 (def- dbm-host-target () -> str !exec
@@ -1167,6 +1167,7 @@
                                                      (sh/path-join wd "mlm_pool.o")
                                                      (sh/path-join wd "mlm_pool_host.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
+                                                     (sh/path-join wd "mlm_tok_api.o")
                                                      (sh/path-join wd "mlm_ampk_whisper_s.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
                                                      (sh/path-join wd "mlm_ampk_run_s.o")
@@ -1377,6 +1378,9 @@
                                                         (dbm-host-target)
                                                         (sh/path-join wd "mlm_ampk_ffi_state_s.o")) nil nil 300)
                                              (mlm-pool-probe-job wd)
+                                             (vec "ml_mobile tokenizer C ABI build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln"
+                                                        (dbm-host-target) (sh/path-join wd "mlm_tok_api.o")) nil nil 300)
                                              (vec "ml_mobile CPU tiers build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln"
                                                         (dbm-host-target) (sh/path-join wd "mlm_cpu_tiers.o")) nil nil 300)

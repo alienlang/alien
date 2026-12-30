@@ -157,6 +157,11 @@
                      "ext/ml_mobile/ampk_tok_s.als")))
 (def- validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
 
+;; The C ABI of the tokenizer module.
+(def- build-tok-api ((target str) (obj str)) -> i64 (!io !exec)
+  (run (cat "Build ml_mobile tokenizer C ABI (" target ")")
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_tok_api.aln" target obj)))
+
 ;; Build ampk_text_simd128.wasm and verify 3-family C11 vs Wasm32 SIMD128 bit-exact parity.
 (def- studio-ml-wasm-gate ((dir str) (clang (? str)) (node (? str))
                            (ml-golden str) (cap-ampk str) (qwen3-ampk str) (smol-ampk str)) -> i64 (!io !exec !fs-ro
@@ -175,9 +180,7 @@
                 (hot (list "ext/ml_mobile/ampk_tier_wasm.c"
                            "ext/ml_mobile/ampk_cpu.c"
                            "ext/ml_mobile/ampk_ops_text.c"))
-                (cold (list "ext/ml_mobile/ampk_run.c"
-                            "ext/ml_mobile/ampk_tok.c"
-                            "ext/ml_mobile/ampk_wasm.c"))
+                (cold (list "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_wasm.c"))
                 (protocol (mwb/protocol-obj odir))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (r2 (if (= (car r1) 0) (compile-ml-wasm-objs clang "-Os" cold odir nil) (cons 1 nil)))
@@ -212,6 +215,8 @@
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
                             "--file" (join-tok odir)
                             "--out-obj" tok)))
+                (api (cat odir "/tok_api.o"))
+                (ar (build-tok-api "wasm32-none" api))
                 (xxh (cat odir "/xxh64_native.o"))
                 (xr (run "Build Wasm32 streaming XXH64"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
@@ -219,10 +224,10 @@
                             "--out-obj" xxh)))
                 (state (cat odir "/ampk_run_s.o"))
                 (sr (build-mlm-run-leaves "wasm32-none" state))
-                (lrc (if (= (+ vr lr tr xr sr (car r1) (car r2) r3) 0)
+                (lrc (if (= (+ vr lr tr ar xr sr (car r1) (car r2) r3) 0)
                        (run "Link ml_mobile Wave 3 ampk_text_simd128.wasm"
                          (append (list wld "--no-entry" "--gc-sections" "--initial-memory=10485760"
-                                       protocol view layout tok xxh state
+                                       protocol view layout tok api xxh state
                                        "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage"
                                        "--export=ampk_wasm_image_ingress" "--export=ampk_wasm_open_write"
                                        "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
@@ -572,7 +577,7 @@
              (cpu (cat dir "/cpu-tiers.o")) (pool (cat dir "/pool.o")) (pool-host (cat dir "/pool_host.o"))
              (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (e10-tx (cat dir "/ampk_ops_text_s.o")) (fenv (cat dir "/ampk_fenv_s.o"))
-             (fenv-call (cat dir "/ampk_fenv_call_s.o")) (tok (cat dir "/tok_native.o"))
+             (fenv-call (cat dir "/ampk_fenv_call_s.o")) (tok (cat dir "/tok_native.o")) (tok-api (cat dir "/tok_api.o"))
              (xxh (cat dir "/xxh64_native.o")) (state (cat dir "/ampk_run_s.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
@@ -607,15 +612,15 @@
                                      (host-e10-target) op-api op-host op-os))
                              (build-mlm-run-leaves (host-e10-target) state))
                           (+ (studio-abi-gate clang) (build-studio-ml-host (cat dir "/studio_ml_host.o"))))))
-             (ffi-rc (run "Build ml_mobile FFI state"
-                       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
+             (ffi-rc (+ (build-tok-api (host-e10-target) tok-api)
+                        (run "Build ml_mobile FFI state"
+                          (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state))))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_cpu.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
-                                         "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c"
-                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok xxh state
+                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh state
                                          packed e10-ma e10-sm e10-tx fenv fenv-call cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

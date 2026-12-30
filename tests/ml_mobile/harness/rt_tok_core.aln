@@ -228,6 +228,33 @@
         (ffi-write-i32 m 24 saved)
         (and bounds unsupported))))
 
+  ;; A null model or count is the first error, before any argument is read.
+  (def- tok-refuses-null ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs) (m int) (count int)) -> bool !ffi
+    (let ((err (TkBufs-err tb)))
+      (write-ptr tb err (moff tb 8 4) 0)
+      (let* ((rc (funcall tok-fn m 0 1 2 0 -1 count err)) (msg (read-ptr tb err (moff tb 8 4))))
+        (and (fx= rc 1) (not (= msg 0)) (equal (ffi-read-cstr msg 256) "null model or out_n")))))
+
+  ;; Refuse a model without usable scratch, an output that is too small, null pointers and unknown tokens.
+  (def- run-state-checks ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)) -> bool !ffi
+    (let* ((m (TkBufs-model tb)) (slot (scratch-offset tb)) (size (moff tb 2384 2288)) (text (TkBufs-gbig tb))
+           (out (TkBufs-gout tb)) (bp (TkBufs-bptr tb)) (bl (TkBufs-blen tb))
+           (why "tokenizer scratch unavailable"))
+      (write-str-raw text "a!b" 0 3)
+      (ffi-write-u64 m size (fx- (k-scratch-n) 1))
+      (let ((short (tok-refuses tok-fn tb text 1 0 out 1 8 why)))
+        (ffi-write-u64 m size (k-scratch-n))
+        (write-ptr tb m slot 0)
+        (let ((absent (tok-refuses tok-fn tb text 1 0 out 1 8 why)))
+          (write-ptr tb m slot (TkBufs-scratch tb))
+          (ffi-write-i32 m 24 0)
+          (let ((unbound (fx= (x-token-bytes m 0 bp bl) 4)))
+            (ffi-write-i32 m 24 1)
+            (and short absent unbound (tok-refuses tok-fn tb text 3 0 out 2 1 "tokenize output buffer too small")
+                 (tok-refuses-null tok-fn tb 0 (TkBufs-gn tb)) (tok-refuses-null tok-fn tb m 0) (fx= (x-token-bytes 0 0 bp bl) 1) (fx= (x-token-bytes m 0 0 bl) 1)
+                 (fx= (x-token-bytes m 0 bp 0) 1) (fx= (x-token-bytes m -1 bp bl) 1)
+                 (fx= (x-token-bytes m (ffi-read-u32 m 996) bp bl) 1) (fx= (x-token-bytes m 0 bp bl) 0)))))))
+
   ;; Worst-case 65,536-byte BPE stress, 65,537-byte/overlap/32-bit-cap/tight-cap rejection, & post-error trie immutability.
   (def- run-stress-64k ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)) -> bool !ffi
     (let ((gout (TkBufs-gout tb)) (gbig (TkBufs-gbig tb)) (gov (TkBufs-gov tb)) (gn (TkBufs-gn tb)))
@@ -392,6 +419,8 @@
                       ((and (fx= mi 0) (not stress-done))
                        (if (and (if (run-arg-checks tok-fn tb) t
                                   (progn (x-puts 2 "[FAIL] tok_harness tokenize argument checks\n") nil))
+                                (if (run-state-checks tok-fn tb) t
+                                  (progn (x-puts 2 "[FAIL] tok_harness model state, null pointer or token checks\n") nil))
                                 (run-stress-64k tok-fn tb))
                          (run-models tok-fn tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) t)
                          (cons 1 tot)))
