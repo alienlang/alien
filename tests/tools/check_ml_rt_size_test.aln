@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; CLI regression for the emitter-only size gate, without a GPU or a legacy build.
+;;; CLI regression for the emitter-only and legacy Pure-Alien .aln size gates, without a GPU or a legacy build.
 ;;; Run from the repo root: build/alien-run --lib-dir lib tests/tools/check_ml_rt_size_test.aln
 (import sh :as sh)
 (import str :as s)
@@ -29,8 +29,177 @@
      (expect cmd dir (cat mode ": repeated --lib") (list "--lib" "large" "--lib" "small") 1 "repeated flag --lib")
      (expect cmd dir (cat mode ": repeated --root") (list "--root" dir "--root" "missing") 1 "repeated flag --root")))
 
+;; True when every substring in needles appears in out.
+(def- has-all-needles-p ((out str) (needles (list str))) -> bool
+  (if (null needles) t (and (s/contains out (car needles)) (has-all-needles-p out (cdr needles)))))
+
+;; Checks a legacy --root scan: requires the real source-scan header, exact exit status, and every expected line.
+(def- expect-legacy ((cmd (list str)) (dir str) (label str) (args (list str)) (rc i64) (needles (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-in-dir dir nil (append cmd args) ""))
+         (out (cat (at r 1) (at r 2)))
+         (passed (s/contains out "[PASS] check-ml-rt-size:")))
+    (if (and (fx= (at r 0) rc) (has-all-needles-p out needles) (equal passed (fx= rc 0))
+             (s/contains out "alien-ml-rt footprint:"))
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) "\n" out)) 1))))
+
+;; Tracked flat ext/ml/*.h header names required by the legacy source scan.
+(def- tracked-headers () -> (list str)
+  (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_jagged_attn.h" "rt_cuda_flash_attn.h" "rt_cuda_jagged_bmm_attn.h"
+        "rt_cuda_conv1d_direct.h" "rt_cuda_nvfp4.h" "rt_cuda_serve_ext.h" "rt_cuda_flash_fa4_sm100.h"
+        "rt_cuda_flash_fa4_cg2_sm100.h" "rt_cuda_mxfp4.h" "rt_cublaslt_fp4.h" "rt_cublaslt_fp8.h"
+        "rt_cuda_flash_det.h"))
+
+;; Writes minimal plain placeholders for every tracked header under ml-dir.
+(def- write-tracked-headers! ((ml-dir str) (names (list str))) -> bool (!fs !fs-ro !try)
+  (if (null names) t
+    (progn
+      (sh/write-atomic (sh/path-join ml-dir (car names)) "/* plain */\n" 420)
+      (write-tracked-headers! ml-dir (cdr names)))))
+
+;; Writes sibling .aln modules named <pfx><i>.aln .. <pfx><n-1>.aln in sub-dir, each holding `payload`, returning their names.
+(def- write-pad-mods! ((sub-dir str) (pfx str) (i i64) (n i64) (payload str) (acc (list str)))
+    -> (list str) (!fs !fs-ro !try)
+  (if (fx>= i n) (reverse acc)
+    (let ((nm (cat pfx (str i))))
+      (sh/write-atomic (sh/path-join sub-dir (cat nm ".aln"))
+                       (cat "(module " nm " (export s) (def s () -> str \"" payload "\"))\n") 420)
+      (write-pad-mods! sub-dir pfx (fx+ i 1) n payload (cons nm acc)))))
+
+;; Builds `(import m :as m)` lines for each module name in ms in O(|ms|).
+(def- import-lines ((ms (list str)) (acc (list str))) -> str
+  (if (null ms) (string-join (reverse acc) "")
+    (import-lines (cdr ms) (cons (cat "  (import " (car ms) " :as " (car ms) ")\n") acc))))
+
+;; Pins emitter, rt_aln/ host, combined, and per-file Pure-Alien .aln ceilings, plus emitter-root classification for rt_aln/.
+(def- exercise-aln-ceilings ((cmd (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join dir "syn-root"))
+         (ml (sh/path-join root "ext/ml"))
+         (kdir (sh/path-join ml "kernels"))
+         (rdir (sh/path-join ml "rt_aln"))
+         (_mk (progn (sh/mkdir-p kdir) (sh/mkdir-p rdir) (sh/write-atomic (sh/path-join root "Makefile") "all:\n" 420)
+                     (write-tracked-headers! ml (tracked-headers))))
+         ;; Exact emitter ceiling: 1,835,008 B = 28 * 65,536 B (em0 has 12 B ".version 8.0" + 65,524 B padding = 65,536 B;
+         ;; 27 imported helpers em1..em27 each hold 65,536 B).
+         (pad64 (s/repeat "a" 65536))
+         (pad-seed (s/repeat "a" 65524))
+         (em-helpers (write-pad-mods! kdir "em" 1 28 pad64 nil))
+         (seed-path (sh/path-join kdir "em0.aln"))
+         (seed-exact (cat "(module em0 (export s)\n" (import-lines em-helpers nil)
+                          "  (def s () -> str \".version 8.0" pad-seed "\"))\n"))
+         (_w1 (sh/write-atomic seed-path seed-exact 420))
+         (r-em-at (expect-legacy cmd dir "emitter ceiling exact at limit passes"
+                                 (list "--check" "--root" root) 0
+                                 (list "28 .aln PTX emitters (1,835,008 B); 0 rt_aln/ host modules (0 B)"
+                                       "[OK]   Pure-Alien .aln PTX emitters: 1,835,008 B / budget 1,835,008 B (100.0%)"
+                                       "[OK]   Pure-Alien rt_aln/ host modules: 0 B / budget 393,216 B (0.0%)"
+                                       "[OK]   Pure-Alien .aln PTX-connected total: 1,835,008 B / budget 1,966,080 B (93.3%)")))
+         ;; +1 byte over emitter ceiling via an imported helper module must fail.
+         (over-em (sh/path-join kdir "em_over.aln"))
+         (_w2 (progn (sh/write-atomic over-em "(module em_over (export s) (def s () -> str \"x\"))\n" 420)
+                     (sh/write-atomic seed-path (cat "(module em0 (export s)\n" (import-lines (cons "em_over" em-helpers) nil)
+                                                     "  (def s () -> str \".version 8.0" pad-seed "\"))\n") 420)))
+         (r-em-over (expect-legacy cmd dir "emitter ceiling one byte over fails"
+                                   (list "--check" "--root" root) 1
+                                   (list "[FAIL] Pure-Alien .aln PTX emitters: 1,835,009 B / budget 1,835,008 B")))
+         ;; Direct PTX placed under ext/ml/rt_aln/ still charges the emitter ceiling.
+         (smug-path (sh/path-join rdir "smuggle.aln"))
+         (_w3 (progn (sys-unlink over-em)
+                     (sh/write-atomic seed-path seed-exact 420)
+                     (sh/write-atomic smug-path "(module smuggle (def s () -> str \".version 8.0\"))\n" 420)))
+         (r-smug (expect-legacy cmd dir "direct PTX under rt_aln/ charges emitter ceiling"
+                                (list "--check" "--root" root) 1
+                                (list "29 .aln PTX emitters (1,835,020 B); 0 rt_aln/ host modules (0 B)"
+                                      "[FAIL] Pure-Alien .aln PTX emitters: 1,835,020 B / budget 1,835,008 B")))
+         ;; Markerless fragment under rt_aln/ imported by a direct-PTX seed charges the emitter ceiling.
+         (frag-path (sh/path-join rdir "ptx_frag.aln"))
+         (pad-seed-frag (s/repeat "a" 65512))
+         (_w3b (progn (sh/write-atomic seed-path (cat "(module em0 (export s)\n" (import-lines em-helpers nil)
+                                                      "  (def s () -> str \".version 8.0" pad-seed-frag "\"))\n") 420)
+                      (sh/write-atomic frag-path "(module ptx_frag (export s) (def s () -> str \"mov.u32 %r0, 1;\"))\n" 420)
+                      (sh/write-atomic smug-path
+                                       "(module smuggle\n  (import ptx_frag :as ptx_frag)\n  (def s () -> str \".version 8.0\"))\n" 420)))
+         (r-frag (expect-legacy cmd dir "markerless fragment under rt_aln/ imported by direct-PTX seed charges emitter ceiling"
+                                (list "--check" "--root" root) 1
+                                (list "30 .aln PTX emitters (1,835,023 B); 0 rt_aln/ host modules (0 B)"
+                                      "[FAIL] Pure-Alien .aln PTX emitters: 1,835,023 B / budget 1,835,008 B")))
+         ;; Markerless non-rt_aln/ helper in kernels/ reached via an rt_aln/ caller (in all \ bwd) also acts as an
+         ;; emitter root, so any rt_aln/ fragment it imports charges the emitter ceiling rather than host.
+         (kwrap-path (sh/path-join kdir "kwrap.aln"))
+         (rentry-path (sh/path-join rdir "rentry.aln"))
+         (_w3c (progn (sys-unlink smug-path)
+                      (sh/write-atomic seed-path seed-exact 420)
+                      (sh/write-atomic kwrap-path "(module kwrap (export s)\n  (import ptx_frag :as ptx_frag)\n  (def s () -> str \"\"))\n" 420)
+                      (sh/write-atomic rentry-path "(module rentry\n  (import em0 :as em0)\n  (import kwrap :as kwrap)\n  (def s () -> str \"ok\"))\n" 420)))
+         (r-kwrap (expect-legacy cmd dir "markerless rt_aln/ fragment imported by kernels/ helper charges emitter ceiling"
+                                 (list "--check" "--root" root) 1
+                                 (list "30 .aln PTX emitters (1,835,023 B); 1 rt_aln/ host modules (2 B)"
+                                       "[FAIL] Pure-Alien .aln PTX emitters: 1,835,023 B / budget 1,835,008 B")))
+         ;; Combined ceiling exact at limit: 1,835,008 B emitters + 131,072 B rt_aln/ host = 1,966,080 B passes.
+         (comb-h0 (sh/path-join rdir "ch0.aln"))
+         (comb-h1 (sh/path-join rdir "ch1.aln"))
+         (_w4c (progn (sys-unlink kwrap-path) (sys-unlink rentry-path) (sys-unlink frag-path)
+                      (sh/write-atomic seed-path seed-exact 420)
+                      (sh/write-atomic comb-h1 (cat "(module ch1 (export s) (def s () -> str \"" pad64 "\"))\n") 420)
+                      (sh/write-atomic comb-h0
+                                       (cat "(module ch0\n  (import em0 :as em0)\n  (import ch1 :as ch1)\n"
+                                            "  (def s () -> str \"" pad64 "\"))\n") 420)))
+         (r-comb-at (expect-legacy cmd dir "combined ceiling exact at limit passes"
+                                   (list "--check" "--root" root) 0
+                                   (list "28 .aln PTX emitters (1,835,008 B); 2 rt_aln/ host modules (131,072 B)"
+                                         "[OK]   Pure-Alien .aln PTX emitters: 1,835,008 B / budget 1,835,008 B (100.0%)"
+                                         "[OK]   Pure-Alien rt_aln/ host modules: 131,072 B / budget 393,216 B (33.3%)"
+                                         "[OK]   Pure-Alien .aln PTX-connected total: 1,966,080 B / budget 1,966,080 B (100.0%)")))
+         ;; Combined ceiling +1 B over: 1,835,008 B emitters + 131,073 B host = 1,966,081 B fails even while both sub-caps pass.
+         (comb-over (sh/path-join rdir "ch_over.aln"))
+         (_w4d (progn (sh/write-atomic comb-over "(module ch_over (export s) (def s () -> str \"x\"))\n" 420)
+                      (sh/write-atomic comb-h0
+                                       (cat "(module ch0\n  (import em0 :as em0)\n  (import ch1 :as ch1)\n"
+                                            "  (import ch_over :as ch_over)\n  (def s () -> str \"" pad64 "\"))\n") 420)))
+         (r-comb-over (expect-legacy cmd dir "combined ceiling one byte over fails"
+                                     (list "--check" "--root" root) 1
+                                     (list "[OK]   Pure-Alien .aln PTX emitters: 1,835,008 B / budget 1,835,008 B (100.0%)"
+                                           "[OK]   Pure-Alien rt_aln/ host modules: 131,073 B / budget 393,216 B (33.3%)"
+                                           "[FAIL] Pure-Alien .aln PTX-connected total: 1,966,081 B / budget 1,966,080 B")))
+         ;; Exact rt_aln/ host ceiling: 393,216 B = 6 * 65,536 B (rh0..rh5 in rt_aln/, no direct PTX, connected via kernels/em0).
+         (_clr (progn (sh/rm-rf rdir) (sh/mkdir-p rdir)
+                      (sh/rm-rf kdir) (sh/mkdir-p kdir)
+                      (sh/write-atomic seed-path "(module em0 (export s) (def s () -> str \".version 8.0\"))\n" 420)))
+         (host-helpers (write-pad-mods! rdir "rh" 1 6 pad64 nil))
+         (host-entry (sh/path-join rdir "rh0.aln"))
+         (host-exact (cat "(module rh0\n  (import em0 :as em0)\n" (import-lines host-helpers nil)
+                          "  (def s () -> str \"" pad64 "\"))\n"))
+         (_w4 (sh/write-atomic host-entry host-exact 420))
+         (r-rt-at (expect-legacy cmd dir "rt_aln/ host ceiling exact at limit passes"
+                                 (list "--check" "--root" root) 0
+                                 (list "1 .aln PTX emitters (12 B); 6 rt_aln/ host modules (393,216 B)"
+                                       "[OK]   Pure-Alien .aln PTX emitters: 12 B / budget 1,835,008 B (0.0%)"
+                                       "[OK]   Pure-Alien rt_aln/ host modules: 393,216 B / budget 393,216 B (100.0%)"
+                                       "[OK]   Pure-Alien .aln PTX-connected total: 393,228 B / budget 1,966,080 B (20.0%)")))
+         ;; +1 byte over rt_aln/ host ceiling must fail.
+         (over-rt (sh/path-join rdir "rh_over.aln"))
+         (_w5 (progn (sh/write-atomic over-rt "(module rh_over (export s) (def s () -> str \"x\"))\n" 420)
+                     (sh/write-atomic host-entry
+                                      (cat "(module rh0\n  (import em0 :as em0)\n"
+                                           (import-lines (cons "rh_over" host-helpers) nil)
+                                           "  (def s () -> str \"" pad64 "\"))\n") 420)))
+         (r-rt-over (expect-legacy cmd dir "rt_aln/ host ceiling one byte over fails"
+                                   (list "--check" "--root" root) 1
+                                   (list "[FAIL] Pure-Alien rt_aln/ host modules: 393,217 B / budget 393,216 B")))
+         ;; Per-file 64 KiB cap on an rt_aln/ host module must fail even while all three aggregate budgets pass.
+         (_w6 (progn (sh/rm-rf rdir) (sh/mkdir-p rdir)
+                     (sh/write-atomic (sh/path-join rdir "rh_big.aln")
+                                      (cat "(module rh_big\n  (import em0 :as em0)\n  (def s () -> str \"" pad64 "x\"))\n") 420)))
+         (r-rt-file-cap (expect-legacy cmd dir "rt_aln/ host module over 64 KiB per-file cap fails"
+                                       (list "--check" "--root" root) 1
+                                       (list "[FAIL] rt_aln/rh_big.aln: Pure-Alien .aln PTX emitter exceeds per-file ceiling (65,537 B / budget 65,536 B)"
+                                             "[OK]   Pure-Alien .aln PTX emitters: 12 B / budget 1,835,008 B (0.0%)"
+                                             "[OK]   Pure-Alien rt_aln/ host modules: 65,537 B / budget 393,216 B (16.7%)"
+                                             "[OK]   Pure-Alien .aln PTX-connected total: 65,549 B / budget 1,966,080 B (3.3%)"))))
+    (+ r-em-at r-em-over r-smug r-frag r-kwrap r-comb-at r-comb-over r-rt-at r-rt-over r-rt-file-cap)))
+
 ;; Runs from a temporary directory with no ext/ml and passes artifact paths relative to it.
-(def- exercise ((cmd (list str)) (dir str)) -> i64 (!io !fs !exec)
+(def- exercise ((cmd (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((legacy (append cmd (list "--check")))
         (emitter (append cmd (list "--emitter-only"))))
     (sized-file (sh/path-join dir "small") 1)
@@ -61,7 +230,8 @@
        (expect emitter dir "legacy root conflicts with emitter mode" (list "--bin" "small" "--root" dir) 1
                "--emitter-only cannot be combined with --root")
        (expect-duplicates emitter dir "emitter mode")
-       (expect-duplicates legacy dir "legacy mode"))))
+       (expect-duplicates legacy dir "legacy mode")
+       (exercise-aln-ceilings cmd dir))))
 
 ;; Runs the cases in an isolated directory and returns a failing process status on any mismatch.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

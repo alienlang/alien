@@ -51,8 +51,12 @@
 (def- ptx-non-h-lit-budget () -> i64 131072)
 ;; Tight ceiling on total embedded PTX string-literal bytes across all non-.aln ext/ml/** files (tightened to 384 KiB after the combined P2-W3D + P2-W3E retirements; measured 81,353 B).
 (def- all-ptx-lit-budget () -> i64 393216)
-;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln emitters and their imported local helper modules (522 emitters, measured 1,809,349 B after cca4e8c890 replaced ~9 MB of compiled GIR-builder calls with compact printable ASCII GIR templates, shrinking the stripped catalog driver 42.7% and daemon 35.7%; raw PTX templates remain frozen at +0 B in ptx_retirement_manifest.sexp; 64 KiB/file cap).
-(def- aln-ptx-emitter-budget () -> i64 1966080)
+;; Reviewed ceiling on string-literal bytes across valid Pure-Alien .aln PTX emitters (all PTX-connected files outside rt_aln/, plus any rt_aln/ file that directly embeds PTX or is imported by a direct-PTX seed or non-rt_aln/ PTX-connected file; 64 KiB/file cap).
+(def- aln-ptx-emitter-budget () -> i64 1835008)
+;; Reviewed ceiling on string-literal bytes across remaining PTX-connected ext/ml/rt_aln/ host caller modules (and their rt_aln/-only helpers) with no direct PTX markers (64 KiB/file cap still applies; bounded together with emitters by aln-ptx-combined-budget).
+(def- aln-rt-host-budget () -> i64 393216)
+;; Combined aggregate ceiling on all PTX-connected Pure-Alien .aln modules (emitters + rt_aln/ host modules); preserves the prior 1,966,080 B total ceiling unconditionally with zero net cap increase.
+(def- aln-ptx-combined-budget () -> i64 1966080)
 ;; Per-file PTX template ceiling for any single Pure-Alien .aln emitter (blocks smuggling giant raw PTX dumps).
 (def- max-aln-emitter-ptx-budget () -> i64 65536)
 ;; Extension-agnostic aggregate ceiling on ALL non-.aln, non-flat-.h files under ext/ml/** (measured 2,943,964 B after P2-W3D + P2-W3E).
@@ -73,6 +77,8 @@
 (def- lnk-stat-p ((st any)) -> bool (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960)))
 ;; True when rel path is a flat top-level ext/ml/*.h header (no '/' and lowercase ".h" suffix).
 (def- top-header-p ((rel str)) -> bool (and (s/ends-with rel ".h") (fx< (string-find rel "/" 0) 0)))
+;; True when rel path sits under ext/ml/rt_aln/ (pure-Alien host runtime modules).
+(def- rt-aln-path-p ((rel str)) -> bool (s/starts-with rel "rt_aln/"))
 ;; Returns the tracked budget of `rel` in `bs`, or -1 when `rel` is untracked.
 (def- tracked-budget-of ((rel str) (bs (list (pair str i64)))) -> i64
   (cond ((null bs) -1) ((equal (car (car bs)) rel) (cdr (car bs))) (t (tracked-budget-of rel (cdr bs)))))
@@ -313,9 +319,9 @@
     (t (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
                  (let ((o (if (has acc k) (get acc k) -1))) (if (fx> v o) (put acc k v) acc)))
                a b))))
-;; Pass 2B: attributes each PTX-contributing file's physical `own-lit` bytes PLUS max synthesized `#x` byte charge ONCE via `global-contrib` and local `.aln` import component `ptx-set` (ensuring fallback `kind == 2` `.aln` helpers imported by a valid `.aln` emitter charge their full `own-lit` into the non-`.aln` PTX budgets with zero double-counting!).
+;; Pass 2B: attributes each PTX-contributing file's physical `own-lit` bytes PLUS max synthesized `#x` byte charge ONCE via `global-contrib` and local `.aln` import component `ptx-set`, tagging emitter-bucket membership via `emit-set` (direct PTX or forward-reachable from a detected emitter).
 (def- finalize-classified-rows ((raw-rows (list (list any))) (global-contrib (map str i64))
-                                (ptx-set (map str bool)) (acc (list (list any))))
+                                (ptx-set (map str bool)) (emit-set (map str bool)) (acc (list (list any))))
   -> (list (list any))
   (if (null raw-rows) acc (let* ((r (car raw-rows)) (rel (nth 0 r)) (sz (nth 1 r)) (ptx-b (nth 2 r))
            (own-lit (nth 3 r))
@@ -323,11 +329,13 @@
            (is-aln (nth 5 r))
            (in-con (has global-contrib rel))
            (syn-b (if in-con (get global-contrib rel) 0))
-           (is-ptx (or has-ptx in-con (has ptx-set rel)))
+           (direct-ptx (or has-ptx in-con))
+           (is-ptx (or direct-ptx (has ptx-set rel)))
+           (is-emit (or direct-ptx (has emit-set rel)))
            (base-b (fx+ own-lit syn-b))
            (final-ptx (if is-ptx (if (fx> ptx-b base-b) ptx-b base-b) 0)))
-      (finalize-classified-rows (cdr raw-rows) global-contrib ptx-set
-                                (cons (list rel sz final-ptx is-aln is-ptx) acc)))))
+      (finalize-classified-rows (cdr raw-rows) global-contrib ptx-set emit-set
+                                (cons (list rel sz final-ptx is-aln is-ptx is-emit) acc)))))
 ;; Adds `val` to bucket `key` in string-to-string-list adjacency map `m`.
 (def- adj-push ((m (map str (list str))) (k str) (v str)) -> (map str (list str))
   (put m k (cons v (if (has m k) (get m k) nil))))
@@ -524,39 +532,53 @@
 ;; Collects keys of a string-keyed map into a list in O(|m|).
 (def- str-map-keys ((m (map str any))) -> (list str)
   (map-fold (lambda ((ks (list str)) (k str) (_v any)) -> (list str) (cons k ks)) nil m))
-;; Propagates PTX emitter status per unique entry directory `ed` (searching `ed` + `--lib-dir lib` via `lib-cache`!).
+;; Selects emitter-bucket roots from all PTX-connected nodes `ks`: every direct PTX seed plus every non-`rt_aln/` node.
+;; Forward-reachable dependencies of these roots (including markerless `rt_aln/` helpers they import) charge the emitter budget.
+(def- emitter-roots-of ((ks (list str)) (seed-set (map str bool)) (vis (map str bool)) (wl (list str)))
+  -> (pair (map str bool) (list str))
+  (if (null ks) (cons vis wl)
+    (let ((k (car ks)))
+      (if (or (has seed-set k) (not (rt-aln-path-p k)))
+        (emitter-roots-of (cdr ks) seed-set (put vis k t) (cons k wl))
+        (emitter-roots-of (cdr ks) seed-set vis wl)))))
+;; Propagates PTX connectivity and emitter-bucket membership per unique entry directory `ed`.
 (def- propagate-dir-ptx ((dirs (list str)) (ml-dir str) (by-dir (map str (list str))) (imps-by (map str (list str)))
                          (mods-by (map str (list str))) (ov-alns (map str i64)) (lib-dir str) (lib-cache ImpCache)
-                         (seed-set (map str bool)) (ptx-set (map str bool)) (rfails i64))
-  -> (pair (map str bool) i64) (!io !fs-ro !try)
-  (if (null dirs) (cons ptx-set rfails) (let* ((ed (car dirs)) (es (get by-dir ed)) (emp-adj (make-map))
+                         (seed-set (map str bool)) (ptx-set (map str bool)) (emit-set (map str bool)) (rfails i64))
+  -> (list any) (!io !fs-ro !try)
+  (if (null dirs) (list ptx-set emit-set rfails) (let* ((ed (car dirs)) (es (get by-dir ed)) (emp-adj (make-map))
            (gr (dir-reach-bfs ed es ml-dir imps-by mods-by ov-alns lib-dir lib-cache emp-adj emp-adj (init-dir-vis es (make-map))
                               seed-set rfails))
            (nlc (nth 3 gr))
            (nseeds (nth 4 gr))
            (nrf (nth 5 gr))
            (sr (seeds-in-reach (str-map-keys (nth 2 gr)) nseeds (make-map) nil)))
-      (if (null (cdr sr)) (propagate-dir-ptx (cdr dirs) ml-dir by-dir imps-by mods-by ov-alns lib-dir nlc nseeds ptx-set nrf)
-        (let* ((bwd (bfs-aln-ptx (cdr sr) (nth 1 gr) (car sr))) (all (bfs-aln-ptx (str-map-keys bwd) (nth 0 gr) bwd)))
-          (propagate-dir-ptx (cdr dirs) ml-dir by-dir imps-by mods-by ov-alns lib-dir nlc nseeds (merge-ptx-set all ptx-set) nrf))))))
-;; Converts connected valid Pure-Alien PTX `.aln` descriptors.
+      (if (null (cdr sr)) (propagate-dir-ptx (cdr dirs) ml-dir by-dir imps-by mods-by ov-alns lib-dir nlc nseeds ptx-set emit-set nrf)
+        (let* ((bwd (bfs-aln-ptx (cdr sr) (nth 1 gr) (car sr)))
+               (all (bfs-aln-ptx (str-map-keys bwd) (nth 0 gr) bwd))
+               (er (emitter-roots-of (str-map-keys all) nseeds (make-map) nil))
+               (em (bfs-aln-ptx (cdr er) (nth 0 gr) (car er))))
+          (propagate-dir-ptx (cdr dirs) ml-dir by-dir imps-by mods-by ov-alns lib-dir nlc nseeds
+                             (merge-ptx-set all ptx-set) (merge-ptx-set em emit-set) nrf))))))
+;; Converts connected valid Pure-Alien PTX `.aln` descriptors, preserving each file's direct-PTX flag (`nth 3 a`).
 (def- append-ptx-aln-rows ((alns (list (list any))) (ptx-set (map str bool)) (rows (list (list any)))) -> (list (list any))
   (if (null alns) rows (let* ((a (car alns)) (rel (nth 0 a))) (if (and (nth 6 a) (has ptx-set rel))
-        (append-ptx-aln-rows (cdr alns) ptx-set (cons (list rel (nth 1 a) (nth 2 a) (nth 2 a) t t) rows))
+        (append-ptx-aln-rows (cdr alns) ptx-set (cons (list rel (nth 1 a) (nth 2 a) (nth 2 a) (nth 3 a) t) rows))
         (append-ptx-aln-rows (cdr alns) ptx-set rows)))))
 ;; Phase 2 classifier over collected `(rel . src)` pairs, threading memoized `inc-cache`, aggregating `global-contrib`, and propagating PTX emitter status + oversized-import validation unconditionally across compiler-exact `ed` + `--lib-dir lib` `.aln` `(import ...)` graphs (Sol R50 H1 & H3: never skip reachability when `seed-set` is empty!).
 (def- classify-collected-files ((files (list (pair str any))) (file-map (map str str)) (ml-dir str) (lib-dir str) (known (map str bool))
                                 (inc-cache (map str any)) (gcon (map str i64)) (rows (list (list any)))
                                 (alns (list (list any))) (ov-alns (map str i64)) (rfails i64))
   -> (pair (list (list any)) i64) (!io !fs-ro !try)
-  (if (null files) (let* ((seed-set (build-seed-set alns gcon (make-map))) (pr (if (null alns) (cons seed-set rfails)
+  (if (null files) (let* ((seed-set (build-seed-set alns gcon (make-map))) (pr (if (null alns) (list seed-set seed-set rfails)
                  (let ((mods-by (build-aln-mods-by-rel alns (make-map)))
                        (dt (build-aln-dir-tables alns (make-map) (make-map))))
                    (propagate-dir-ptx (str-map-keys (cdr dt)) ml-dir (cdr dt) (car dt) mods-by ov-alns lib-dir (make-impcache (map) (map) (map) known)
-                                      seed-set seed-set rfails))))
-           (ptx-set (car pr))
+                                      seed-set seed-set seed-set rfails))))
+           (ptx-set (nth 0 pr))
+           (emit-set (nth 1 pr))
            (all-rows (append-ptx-aln-rows alns ptx-set rows)))
-      (cons (finalize-classified-rows all-rows gcon ptx-set nil) (cdr pr)))
+      (cons (finalize-classified-rows all-rows gcon ptx-set emit-set nil) (nth 2 pr)))
     (let* ((f (car files)) (rel (car f)) (src-or-pf (cdr f))) (if (pairp src-or-pf)
         (let ((nov (if (aln-src-p (ptx/ascii-lower rel)) (put ov-alns rel (cdr src-or-pf)) ov-alns)))
           (classify-collected-files (cdr files) file-map ml-dir lib-dir known inc-cache gcon
@@ -767,20 +789,31 @@
 ;; Row (rel bytes ptx) for rel path `name`, or nil.
 (def- row-of ((rows (list (list any))) (name str)) -> (? (list any))
   (cond ((null rows) nil) ((equal (car (car rows)) name) (car rows)) (t (row-of (cdr rows) name))))
-;; Sum of column `k` over rows matching predicate `mode`: 0 = all non-.aln rows, 1 = non-.aln PTX-embedding rows.
+;; True when finalized row `r` is a PTX-connected non-PTX rt_aln/ host module (counted in aln-rt-host-budget).
+(def- aln-rt-host-row-p ((r (list any))) -> bool
+  (and (nth 3 r) (rt-aln-path-p (car r)) (not (nth 5 r))))
+;; True when finalized row `r` counts in aln-ptx-emitter-budget (emitter folders plus any direct-PTX file under rt_aln/).
+(def- aln-emitter-row-p ((r (list any))) -> bool
+  (and (nth 3 r) (not (aln-rt-host-row-p r))))
+;; Sum of column `k` over rows matching predicate `mode`: 0 = all non-.aln rows, 1 = non-.aln PTX-embedding rows,
+;; 2 = flat ext/ml/*.h, 3 = non-.aln non-flat-.h, 4 = Pure-Alien .aln PTX emitters, 5 = Pure-Alien rt_aln/ host modules.
 (def- sum-col-mode ((rows (list (list any))) (k i64) (mode i64) (acc i64)) -> i64 (if (null rows) acc
     (let* ((r (car rows)) (rel (car r)) (is-aln (nth 3 r)) (is-ptx (nth 4 r)) (ok (cond ((fx= mode 0) (not is-aln))
                  ((fx= mode 1) (and (not is-aln) is-ptx))
                  ((fx= mode 2) (and (not is-aln) (top-header-p rel)))
                  ((fx= mode 3) (and (not is-aln) (not (top-header-p rel))))
-                 ((fx= mode 4) is-aln)
+                 ((fx= mode 4) (aln-emitter-row-p r))
+                 ((fx= mode 5) (aln-rt-host-row-p r))
                  (t nil))))
       (sum-col-mode (cdr rows) k mode (if ok (fx+ acc (nth k r)) acc)))))
-;; Counts rows matching `mode`: 0 = non-.aln rows, 1 = non-.aln PTX-embedding rows, 2 = Pure-Alien .aln PTX emitters.
+;; Counts rows matching `mode`: 0 = non-.aln rows, 1 = non-.aln PTX-embedding rows, 2 = Pure-Alien .aln PTX emitters,
+;; 3 = Pure-Alien rt_aln/ host modules.
 (def- count-rows-mode ((rows (list (list any))) (mode i64) (acc i64)) -> i64 (if (null rows) acc (let* ((r (car rows))
            (is-aln (nth 3 r))
            (is-ptx (nth 4 r))
-           (ok (cond ((fx= mode 0) (not is-aln)) ((fx= mode 1) (and (not is-aln) is-ptx)) ((fx= mode 2) is-aln)
+           (ok (cond ((fx= mode 0) (not is-aln)) ((fx= mode 1) (and (not is-aln) is-ptx))
+                 ((fx= mode 2) (aln-emitter-row-p r))
+                 ((fx= mode 3) (aln-rt-host-row-p r))
                  (t nil))))
       (count-rows-mode (cdr rows) mode (if ok (fx+ acc 1) acc)))))
 ;; Percentage of budget used, one decimal.
@@ -889,13 +922,16 @@
               (non-h-ptx-b (sum-col-mode rows 2 3 0))
               (all-non-flat-h-b (sum-col-mode rows 1 3 0))
               (aln-emit-b (sum-col-mode rows 2 4 0))
+              (aln-host-b (sum-col-mode rows 2 5 0))
               (n-non-aln (count-rows-mode rows 0 0))
               (nptx (count-rows-mode rows 1 0))
-              (naln (count-rows-mode rows 2 0)))
+              (naln (count-rows-mode rows 2 0))
+              (nhost (count-rows-mode rows 3 0)))
          (print (cat "alien-ml-rt footprint: " (str n-non-aln) " non-.aln files (ext/ml/**), "
                      (str nptx) " embed PTX images (" (s/fmt-commas ptx-lit-b) " B of PTX string literals; non-flat-.h "
                      (s/fmt-commas non-h-ptx-b) " B); " (str naln) " .aln PTX emitters ("
-                     (s/fmt-commas aln-emit-b) " B)"))
+                     (s/fmt-commas aln-emit-b) " B); " (str nhost) " rt_aln/ host modules ("
+                     (s/fmt-commas aln-host-b) " B)"))
          (let* ((f1 (check-tracked rows bs 0))
                 (f1u (check-untracked-non-flat-h rows bs (max-untracked-non-flat-h-budget) 0))
                 (f1e (check-aln-emitters rows (max-aln-emitter-ptx-budget) 0))
@@ -905,13 +941,15 @@
                 (f5 (report-line "non-flat-.h embedded PTX string literals" non-h-ptx-b (ptx-non-h-lit-budget)))
                 (f5b (report-line "all non-.aln non-flat-.h files (ext/ml/**)" all-non-flat-h-b (all-non-aln-non-flat-h-budget)))
                 (f5c (report-line "Pure-Alien .aln PTX emitters" aln-emit-b (aln-ptx-emitter-budget)))
+                (f5d (report-line "Pure-Alien rt_aln/ host modules" aln-host-b (aln-rt-host-budget)))
+                (f5e (report-line "Pure-Alien .aln PTX-connected total" (fx+ aln-emit-b aln-host-b) (aln-ptx-combined-budget)))
                 (f6 (check-binary "alien-ml-rt binary"
                                   (if (equal bin "") (sh/path-join dir "build/alien-ml-rt") bin)
                                   req (and chk (not (equal bin "")))))
                 (f7 (check-binary "libalien_ml_rt.so"
                                   (if (equal lib "") (sh/path-join dir "build/libalien_ml_rt.so") lib)
                                   req (and chk (not (equal lib ""))))))
-           (fx+ rfails (fx+ f1 (fx+ f1u (fx+ f1e (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f5c (fx+ f6 f7)))))))))))))))))
+           (fx+ rfails (fx+ f1 (fx+ f1u (fx+ f1e (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f5c (fx+ f5d (fx+ f5e (fx+ f6 f7)))))))))))))))))))
 ;; Reports the outcome after either audit; inspection errors count as failed checks too.
 (def- report-result ((fails i64) (chk bool)) -> i64 !io
   (cond
