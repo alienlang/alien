@@ -889,8 +889,9 @@
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((a (cli-args)) (n (len a)) (what (if (fx>= n 2) (nth (fx- n 2) a) "")))
-    (cond ((equal what "--open") (let ((_c (pg/pager-crash-close (pg/pager-open (nth (fx- n 1) a) 64 1)))) 0))
-      ((equal what "--cases") (if (cases (nth (fx- n 1) a)) 0 1))
+    (cond ((member "--probe" a) 0)
+      ((equal what "--open") (let ((_c (pg/pager-crash-close (pg/pager-open (nth (fx- n 1) a) 64 1)))) 0))
+      ((equal what "--cases") (if (cases (nth (fx- n 1) a)) 0 (error "pager_meta_test: a case failed")))
       (t (all)))))
 ;; Every case but the stops in the repair, which need strace themselves, in the directory work.
 (def- cases ((work str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -915,9 +916,7 @@
        (old-puts (cat work "/puts0") 0) (old-puts (cat work "/puts1") 1) (old-puts (cat work "/puts2") 2) (other-log work) (keeps-gen (cat work "/gen0") 0 1) (keeps-gen (cat work "/gen1") 134217728 134217729) (keeps-gen (cat work "/gen2") 268435455 1)))
 ;; The cases ask for about 83,000 syncs, which take most of an hour on a slow disk. So on a disk they run without syncs.
 (def- run-cases ((work str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((r (if (fx= (string-find work "/dev/shm/" 0) 0) (cons -1 "") (quiet-syncs (list "--cases" work)))))
-    (if (fx< (car r) 0) (cases work)
-      (let ((_ (write-stdout (cdr r)))) (fx= (car r) 0)))))
+  (or (and (not (fx= (string-find work "/dev/shm/" 0) 0)) (quiet-syncs (list "--cases" work))) (cases work)))
 (def- all () -> i64 (!io !fs !fs-ro !exec !try)
   ;; In memory where that is possible.
   (let* ((work (scratch (cat (quick-dir 32) "/alien-pager-meta.XXXXXXXX")))

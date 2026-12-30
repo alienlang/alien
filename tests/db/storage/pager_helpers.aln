@@ -42,15 +42,20 @@
       "if [ -d $m ] && [ -w $m ] && [ \"${4:-0}\" -ge \"$need\" ] 2>/dev/null && { [ \"$d\" = $m ] || mkdir -m 700 -- \"$d\" 2>/dev/null || "
       "{ [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ -O \"$d\" ]; }; }; then printf %s \"$d\"; else printf %s \"${TMPDIR:-/tmp}\"; fi") "sh" (str (fx* mb 1024))) "")))
 
-  ;; For a test with thousands of syncs that has to work on a disk: run this program again with --call main -- args, under strace,
-  ;; which answers fsync and fdatasync with 0 and does neither. Only a power cut could show the difference. Gives the status and
-  ;; all that was written, or -1 where that can't be done; the test then runs as it is.
-  (def quiet-syncs ((args (list str))) -> (pair i64 str) (!io !fs-ro !exec)
-    (let ((st (list "/usr/bin/strace" "-f" "-qq" "--seccomp-bpf" "-o" "/dev/null" "-e" "trace=fsync,fdatasync" "-e" "inject=fsync,fdatasync:retval=0")))
-      (if (and (not (null (sys-stat "/usr/bin/strace"))) (not (null (sys-stat (car (sys-argv))))) (fx= (nth 0 (sys-exec (append st (list "/bin/true")) "")) 0))
-        (let* ((r (sys-exec (append st (append (list (car (sys-argv)) "--call" "main" "--") args)) "")) (rc (nth 0 r)) (out (nth 1 r)))
-          (if (and (not (fx= rc 0)) (equal out "")) (cons -1 "") (cons rc (cat out (nth 2 r)))))
-        (cons -1 ""))))
+  ;; For a test with thousands of syncs that has to work on a disk: runs this program again with --call main -- args under strace,
+  ;; which answers fsync and fdatasync with 0 and does neither, also for a bad descriptor; the syncs themselves are tested elsewhere.
+  ;; First it runs the program that way with --probe alone, which has to end at once: where that fails, strace can't run it, and
+  ;; the answer is nil. Else the output and errors of the run are written and the answer is t; a run that fails raises, so no case
+  ;; runs twice. The program has to raise when it fails: a number that main returns is not its exit status.
+  (def quiet-syncs ((args (list str))) -> bool (!io !fs-ro !exec)
+    (let ((cmd (list "/usr/bin/strace" "-f" "-qq" "--seccomp-bpf" "-o" "/dev/null" "-e" "trace=fsync,fdatasync" "-e" "inject=fsync,fdatasync:retval=0" (car (sys-argv)) "--call" "main" "--")))
+      (if (not (and (not (null (sys-stat "/usr/bin/strace"))) (not (null (sys-stat (car (sys-argv))))) (fx= (nth 0 (sys-exec (append cmd (list "--probe")) "")) 0)))
+        nil
+        (let* ((r (sys-exec (append cmd args) "")) (rc (nth 0 r)) (out (nth 1 r)) (n (len out))
+               ;; --call main writes what main returns behind the output, which is no line of the test.
+               (_o (write-stdout (if (and (fx= rc 0) (fx>= n 2) (equal (sub out (fx- n 2) n) "0\n")) (sub out 0 (fx- n 2)) out)))
+               (_e (if (equal (nth 2 r) "") t (let ((_x (print-err (nth 2 r)))) t))))
+          (if (fx= rc 0) t (error (cat "the run without syncs failed with status " (str rc))))))))
 
   ;; Use the suite's path prefix and trim mktemp output only if it ends in a newline.
   (def- storage-scratch-dir ((prefix str) (label str)) -> str !exec
