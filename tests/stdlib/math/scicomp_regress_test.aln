@@ -1932,8 +1932,17 @@
   (let* ((pv (if (eq 0 1) (vec) (forge-get base 9)))
          (pr (vec (vec-ref pv 0) (vec-ref pv 1)
                   (forge-get g1 1) (forge-get g1 2) (forge-get g1 3) (forge-get g1 4)
-                  (forge-get g1 5) (forge-get g1 6) (forge-get g1 7) (forge-get g1 8))))
+                  (forge-get g1 5) (forge-get g1 6) (forge-get g1 7) (forge-get g1 8)
+                  (vec-ref pv 10) (vec-ref pv 11))))
     (forge-put g1 9 pr)))
+
+(def- (drelay-grid2d-ex a b) ((base ig/Grid2D) (fx a) (fy b)) -> ig/Grid2D
+  (let* ((pv (if (eq 0 1) (vec) (forge-get base 9)))
+         (pr (vec (vec-ref pv 0) (vec-ref pv 1)
+                  (forge-get base 1) (forge-get base 2) (forge-get base 3) (forge-get base 4)
+                  (forge-get base 5) (forge-get base 6) (forge-get base 7) (forge-get base 8)
+                  fx fy)))
+    (forge-put base 9 pr)))
 
 ;; Builds a Grid2D carrying a fabricated proof vector with tag and non-fn reply slot 0.
 (def- fab-grid2d ((g1 ig/Grid2D) (tag sym)) -> ig/Grid2D
@@ -2021,6 +2030,15 @@
          (g-dr-infy (drelay-grid2d ge (forge-put ge 2 (f64s 0.0 1.0 2.0 inf))))
          (g-dr-ninfx (drelay-grid2d ge (forge-put ge 1 (f64s ninf 1.0 2.0 3.0))))
          (g-dr-ninfy (drelay-grid2d ge (forge-put ge 2 (f64s ninf 1.0 2.0 3.0))))
+         (g-shortpr (let ((pv (if (eq 0 1) (vec) (forge-get g 9))))
+                      (forge-put g 9 (vec (vec-ref pv 0) (vec-ref pv 1) (forge-get g 1) (forge-get g 2)
+                                          (forge-get g 3) (forge-get g 4) (forge-get g 5) (forge-get g 6)
+                                          (forge-get g 7) (forge-get g 8)))))
+         (g-fx-str (drelay-grid2d-ex g "bad" 0))
+         (g-fx-f64 (drelay-grid2d-ex g 1.5 0))
+         (g-fx-nil (drelay-grid2d-ex g nil 0))
+         (g-fx-big (drelay-grid2d-ex g 4611686018427387903 0))
+         (g-fy-str (drelay-grid2d-ex g 0 "bad"))
          (g-ovf (ok-or
                   (ig/interp2d-bilinear (f64s 0.0 1.0) (f64s 0.0 1.0)
                          (f64s 0.0 0.0 1.0e300 1.0e300) t) (error "ovf grid failed"))))
@@ -2042,7 +2060,11 @@
          (check-each-input nan-value? (ig/interp2d-eval 1.5 1.5) g-dr-eqx g-dr-eqy g-dr-infx g-dr-infy g-dr-ninfx
            g-dr-ninfy)
          (res/err-p (ig/interp2d-eval-vec g-sr-x q1 q1))
-         (res/err-p (ig/interp2d-eval-vec g-dr-badz q1 q1)))))
+         (res/err-p (ig/interp2d-eval-vec g-dr-badz q1 q1))
+         (check-each-input nan-value? (ig/interp2d-eval 1.5 1.5)
+           g-shortpr g-fx-str g-fx-f64 g-fx-nil g-fx-big g-fy-str)
+         (res/err-p (ig/interp2d-eval-vec g-fx-str q1 q1))
+         (res/err-p (ig/interp2d-eval-vec g-fx-big q1 q1)))))
 
 ;; Verifies Grid2D local-cell interior +Inf knot, inverted cell, and bilinear/bicubic corner finiteness guards.
 (def reg-interp-grid-cell-guards () -> bool

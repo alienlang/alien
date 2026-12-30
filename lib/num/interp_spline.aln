@@ -122,15 +122,17 @@
   (def- all-finite ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((not (finite-p (f64-vec-ref v i))) nil) (t (all-finite v (fx+ i 1) n))))
 
-  ;; Checks the knots from lane i are finite and strictly increasing.
+  ;; Checks the knots from lane i are finite and strictly increasing. Comparison is direct because
+  ;; a finite interval such as [-1e308, 1e308] has no finite f64 width; builders frame the axis
+  ;; exactly before they form any width, so the width itself is not part of validity.
   (def- increasing ((x f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((w (f64- (f64-vec-ref x i) (f64-vec-ref x (fx- i 1)))))
-         (not (and (finite-p w) (f64> w 0.0)))) nil)
+      ((let ((b (f64-vec-ref x i)))
+         (not (and (finite-p b) (f64> b (f64-vec-ref x (fx- i 1)))))) nil)
       (t (increasing x (fx+ i 1) n))))
 
-  ;; Reads axis endpoints only after checking the extent, then certifies all interval widths.
+  ;; Reads axis endpoints only after checking the extent, then certifies the finite increasing knots.
   (def interp-axis-valid? ((x f64-vec) (min-count int) (cap int)) -> bool
     (let ((n (f64-vec-len x)))
       (and (fixnump min-count) (fixnump cap) (fx>= n 2) (fx>= n min-count) (fx<= n cap)
