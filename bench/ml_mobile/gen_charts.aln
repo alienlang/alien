@@ -518,12 +518,60 @@
 (def- str-member? ((x str) (xs (list str))) -> bool
   (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-member? x (cdr xs)))))
 
-;; Run `git -C root <args>` and return its stdout. A nonzero exit is always an error, never empty output.
-(def- git-out ((root str) (args (list str))) -> (res/Result str str) !exec
-  (let ((r (ge/git-exec-cmd (append (list "git" "-C" root) args) "")))
-    (if (fx= (at r 0) 0)
-      (res/Ok (at r 1))
-      (res/Err (cat "git " (car args) " failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))))))
+;; Run `git -C dir <args>` with the variables `env` set after the scrub. Every git call of this file goes through here.
+;; Commits are read as they are hashed: a replace ref, a graft or a commit-graph file could each show git another commit
+;; or parent in place of an unsigned one, and --no-replace-objects does not stop grafts. Nothing is fetched, because a
+;; missing object of a partial clone would start the transport command that the config of the repository names.
+(def- git-exec ((env (list (pair str (? str)))) (dir str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-env (append (ge/git-scrub-pairs)
+                       (append (list (cons "GIT_GRAFT_FILE" "/dev/null") (cons "GIT_NO_LAZY_FETCH" "1")
+                                     (cons "GIT_ALLOW_PROTOCOL" "") (cons "GIT_TERMINAL_PROMPT" "0")) env))
+               (append (list "git" "--no-replace-objects" "-c" "core.commitGraph=false" "-c" "core.fsmonitor=false"
+                             "-c" "core.hooksPath=/dev/null" "-c" "protocol.allow=never" "-C" dir) args) ""))
+
+;; Run git in `gd`, a directory made by `with-git-view`, without any config but that of `gd`.
+(def- git-run ((gd str) (args (list str))) -> (tuple i64 str str) !exec
+  (git-exec (list (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_COUNT" nil)
+                  (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_DIR" "."))
+            gd args))
+
+;; Return the stdout of the git command `args` that gave `r`. A nonzero exit is always an error, never empty output.
+(def- git-result ((r (tuple i64 str str)) (args (list str))) -> (res/Result str str)
+  (if (fx= (at r 0) 0)
+    (res/Ok (at r 1))
+    (res/Err (cat "git " (car args) " failed (exit " (str (at r 0)) "): " (s/trim (at r 2))))))
+
+;; Run `git-run gd args` and return its stdout.
+(def- git-out ((gd str) (args (list str))) -> (res/Result str str) !exec
+  (git-result (git-run gd args) args))
+
+;; Run `git rev-parse <args>` in the audited repository itself and return its stdout. This is the only command that
+;; reads the config there, and it starts no program. The config of the user stays, for safe.directory.
+(def- git-probe ((root str) (args (list str))) -> (res/Result str str) !exec
+  (let ((argv (cons "rev-parse" args)))
+    (git-result (git-exec nil root argv) argv)))
+
+;; Resolve `ref` of the repository of `root` to a commit hash.
+(def- git-resolve ((root str) (ref str)) -> (res/Result str str) !exec
+  (res/result-map (git-probe root (list "--verify" "--end-of-options" (cat ref "^{commit}"))) (lambda (o) (s/trim o))))
+
+;; Make a git directory `gd` with the objects of the repository of `root`, its HEAD commit as HEAD, and nothing else of
+;; it but the list of shallow commits: no config, refs, hooks or attributes. So no setting there can start a program.
+(def- make-git-view ((root str) (gd str)) -> (res/Result bool str) (!fs !fs-ro !exec)
+  (m/let-result (res/Ok res/Err)
+    ((head (git-resolve root "HEAD"))
+     (out (git-probe root (list "--path-format=absolute" "--git-path" "objects" "--git-path" "shallow")))
+     (paths (res/Ok (s/split-lines out))))
+    (if (not (and (fx= (len paths) 2) (sh/dir-p (car paths))))
+      (res/Err (cat "cannot find the object directory of " root))
+      (let* ((quoted (s/replace-all (s/replace-all (car paths) "\\" "\\\\") "\"" "\\\"")))
+        (sh/mkdir-p (sh/path-join gd "objects/info"))
+        (sh/mkdir-p (sh/path-join gd "refs"))
+        (write-file (sh/path-join gd "objects/info/alternates") (cat "\"" quoted "\"\n"))
+        (write-file (sh/path-join gd "config") "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
+        (write-file (sh/path-join gd "HEAD") (cat head "\n"))
+        (if (sh/file-p (cadr paths)) (write-file (sh/path-join gd "shallow") (read-file (cadr paths))) nil)
+        (res/Ok t)))))
 
 ;; Read file bytes at `<ref>:<rel>`. Only an empty tree listing makes a path absent; a path that is listed but
 ;; cannot be shown is an error.
@@ -594,26 +642,54 @@
                     ((res/Err e) (res/Err (cat rel ": " e)))
                     ((res/Ok _) (res/Ok (cons (len oevs) nevs)))))))))))))))
 
-;; Collect entry_sha256 of every integrity_repair in evs[i..n) not already in skip-map.
-(def- collect-new-repairs ((evs bj/JArrVec) (i i64) (n i64) (skip (map str bool)) (acc (list str))) -> (list str)
-  (if (fx>= i n)
+;; Name the integrity_repair with hash `sha` in the cohort log `rel`. A repair counts only in the log that holds it.
+(def- repair-key ((rel str) (sha str)) -> str
+  (cat rel ":" sha))
+
+;; Collect the indices of the integrity_repairs in evs[i..n) of the log `rel` that the commit appending evs[old-n..n)
+;; must sign: all of them but the copies that this same log also has at base-ref, which a merge of base-ref brings in.
+;; `base` holds the number of copies there. Call with i = 0 and `seen`, the number of copies before i, empty.
+(def- collect-new-repairs ((evs bj/JArrVec) (i i64) (old-n i64) (rel str) (base (map str i64)) (seen (map str i64))
+                           (acc (list i64))) -> (list i64)
+  (if (fx>= i (len evs))
     (reverse acc)
     (match (at evs i)
       ((bj/JObj e)
-       (let ((et (bj/obj-str e "event_type" ""))
-             (sh (bj/obj-str e "entry_sha256" "")))
-         (if (and (equal et "integrity_repair") (fx> (len sh) 0) (not (has skip sh)))
-           (collect-new-repairs evs (fx+ i 1) n skip (cons sh acc))
-           (collect-new-repairs evs (fx+ i 1) n skip acc))))
-      (_ (collect-new-repairs evs (fx+ i 1) n skip acc)))))
+       (if (equal (bj/obj-str e "event_type" "") "integrity_repair")
+         (let* ((key (repair-key rel (bj/obj-str e "entry_sha256" "")))
+                (copies (get-or seen key 0))
+                (old (or (fx< i old-n) (fx< copies (get-or base key 0)))))
+           (collect-new-repairs evs (fx+ i 1) old-n rel base (put seen key (fx+ copies 1)) (if old acc (cons i acc))))
+         (collect-new-repairs evs (fx+ i 1) old-n rel base seen acc)))
+      (_ (collect-new-repairs evs (fx+ i 1) old-n rel base seen acc)))))
 
-;; Insert list of keys into a bool map.
-(def- put-all-str ((ks (list str)) (m (map str bool))) -> (map str bool)
-  (if (null ks) m (put-all-str (cdr ks) (put m (car ks) t))))
+;; Require every integrity_repair in evs[i..n) to carry the hash of its own content. New repairs are told from verified
+;; ones by that hash, so a missing or borrowed hash would let an unsigned repair through.
+(def- check-repair-hashes ((evs bj/JArrVec) (i i64) (n i64)) -> (res/Result bool str)
+  (if (fx>= i n)
+    (res/Ok t)
+    (match (at evs i)
+      ((bj/JObj e)
+       (let ((sh (bj/obj-str e "entry_sha256" "")))
+         (if (and (equal (bj/obj-str e "event_type" "") "integrity_repair")
+                  (or (equal sh "") (not (equal sh (bj/jcs-sha256-or (bj/JObj (del e "entry_sha256")) "")))))
+           (res/Err (cat "integrity_repair e[" (str i) "] does not carry its own entry_sha256"))
+           (check-repair-hashes evs (fx+ i 1) n))))
+      (_ (check-repair-hashes evs (fx+ i 1) n)))))
 
-;; Collect all integrity_repair entry_sha256 values present at `ref` across all cohort logs.
-(def- collect-ref-repairs ((root str) (ref str) (logs (list str)) (acc (map str bool)))
-  -> (res/Result (map str bool) str) !exec
+;; Add the integrity_repairs at indices `is` of the log `rel` to the number of copies by key.
+(def- count-repairs ((evs bj/JArrVec) (is (list i64)) (rel str) (m (map str i64))) -> (map str i64)
+  (if (null is)
+    m
+    (match (at evs (car is))
+      ((bj/JObj e)
+       (let ((key (repair-key rel (bj/obj-str e "entry_sha256" ""))))
+         (count-repairs evs (cdr is) rel (put m key (fx+ (get-or m key 0) 1)))))
+      (_ (count-repairs evs (cdr is) rel m)))))
+
+;; Count the copies of every integrity_repair at `ref` in each cohort log.
+(def- collect-ref-repairs ((root str) (ref str) (logs (list str)) (acc (map str i64)))
+  -> (res/Result (map str i64) str) !exec
   (if (null logs)
     (res/Ok acc)
     (m/let-result (res/Ok res/Err)
@@ -625,7 +701,7 @@
            ((res/Err _) (collect-ref-repairs root ref (cdr logs) acc))
            ((res/Ok evs)
             (collect-ref-repairs root ref (cdr logs)
-                                 (put-all-str (collect-new-repairs evs 0 (len evs) (map) nil) acc)))))))))
+                                 (count-repairs evs (collect-new-repairs evs 0 0 (car logs) (map) (map) nil) (car logs) acc)))))))))
 
 ;; True iff allowed_signers text contains at least one non-comment, non-blank signer line.
 (def- has-real-signer-line? ((lines (list str))) -> bool
@@ -634,22 +710,23 @@
     (let ((ln (s/trim (car lines))))
       (if (and (fx> (len ln) 0) (not (s/starts-with ln "#"))) t (has-real-signer-line? (cdr lines))))))
 
-;; True iff the first gpgsig line of the raw commit is an SSH signature. It reads all lines: the gpgsig of a
-;; signed commit stands before the text, and an armour only in the text is refused by verify-commit. Git chooses
-;; its verifier from the gpgsig header, not gpg.format, so a PGP or X.509 signed commit must be refused here.
-(def- gpgsig-ssh-header? ((lines (list str))) -> bool
+;; True iff the header of the raw commit holds exactly one signature and it is an SSH one; `seen` is true after the first.
+;; The header ends at the first empty line, so an armour in the text does not count. Git chooses its verifier from the
+;; gpgsig header, not gpg.format, so a PGP or X.509 signed commit must be refused here. Git takes only the first of two
+;; signatures for the kind, so a second one, gpgsig-sha256 included, is refused too.
+(def- gpgsig-ssh-header? ((lines (list str)) (seen bool)) -> bool
   (cond
-    ((null lines) nil)
-    ((s/starts-with (car lines) "gpgsig -----BEGIN SSH SIGNATURE-----") t)
-    ((s/starts-with (car lines) "gpgsig") nil)
-    (t (gpgsig-ssh-header? (cdr lines)))))
+    ((or (null lines) (equal (car lines) "")) seen)
+    ((not (s/starts-with (car lines) "gpgsig")) (gpgsig-ssh-header? (cdr lines) seen))
+    ((or seen (not (equal (car lines) "gpgsig -----BEGIN SSH SIGNATURE-----"))) nil)
+    (t (gpgsig-ssh-header? (cdr lines) t))))
 
 ;; Read the raw commit object and require an SSH gpgsig header.
 (def- commit-ssh-gpgsig? ((root str) (commit str)) -> (res/Result bool str) !exec
-  (let ((r (ge/git-exec-cmd (list "git" "-C" root "cat-file" "commit" commit) "")))
+  (let ((r (git-run root (list "cat-file" "commit" commit))))
     (if (not (fx= (at r 0) 0))
       (res/Err (cat "commit " commit ": cannot read raw commit object: " (s/trim (at r 2))))
-      (res/Ok (gpgsig-ssh-header? (s/split-lines (at r 1)))))))
+      (res/Ok (gpgsig-ssh-header? (s/split-char (at r 1) "\n") nil)))))
 
 ;; Verify git SSH commit signature strictly against trusted signers text from <base-ref> (BP-23: never HEAD worktree!).
 ;; The ssh-keygen program is pinned via -c so ambient gpg.ssh.program config
@@ -669,16 +746,16 @@
              (res/Err (cat "commit " commit ": ssh-keygen not found, cannot verify SSH signature"))
              (let* ((sp (sh/path-join tmp-dir "allowed_signers"))
                     (_ (write-file sp signers-txt))
-                    (r (ge/git-exec-cmd (list "git" "-C" root "-c" "gpg.format=ssh"
+                    (r (git-run root (list "-c" "gpg.format=ssh"
                                           "-c" "gpg.program=/bin/false"
                                           "-c" "gpg.x509.program=/bin/false"
                                           "-c" (cat "gpg.ssh.allowedSignersFile=" sp)
                                           "-c" (cat "gpg.ssh.program=" sk)
-                                          "verify-commit" commit) "")))
+                                          "verify-commit" commit))))
                (if (fx= (at r 0) 0)
                  (res/Ok t)
                  (res/Err (cat "commit " commit " failed git verify-commit against base-ref ALLOWED_SIGNERS: " (s/trim (at r 2))))))))
-         (res/Err (cat "commit " commit ": gpgsig header is not an SSH signature (PGP/X.509/missing), rejected")))))))
+         (res/Err (cat "commit " commit ": gpgsig header is not an SSH signature (PGP/X.509/duplicate/missing), rejected")))))))
 
 ;; Check whether a single referenced archive path under bench/ml_mobile/ is intact at git commit `commit`.
 (def- git-file-hash-ok? ((root str) (commit str) (rel-in-bench str) (want-sha str))
@@ -771,34 +848,30 @@
                           (t (verify-new-reg-bundles-at-commit root commit evs (fx+ i 1) n))))))))))))))
       (_ (verify-new-reg-bundles-at-commit root commit evs (fx+ i 1) n)))))
 
-;; Enforce --fresh-repair-check on every newly appended integrity_repair in evs[i..n) not already in base-repairs.
-(def- verify-fresh-repairs-at-commit ((root str) (commit str) (evs bj/JArrVec) (i i64) (n i64)
-                                      (base-reps (map str bool))) -> (res/Result bool str) !exec
-  (if (fx>= i n)
+;; Enforce --fresh-repair-check on the newly appended integrity_repairs at the indices `is` of evs.
+(def- verify-fresh-repairs-at-commit ((root str) (commit str) (evs bj/JArrVec) (is (list i64)))
+  -> (res/Result bool str) !exec
+  (if (null is)
     (res/Ok t)
-    (match (at evs i)
+    (match (at evs (car is))
       ((bj/JObj e)
-       (let ((et (bj/obj-str e "event_type" ""))
-             (sh (bj/obj-str e "entry_sha256" "")))
-         (if (or (not (equal et "integrity_repair")) (has base-reps sh))
-           (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps)
-           (let ((tgt (bj/obj-str e "target_entry_sha256" "")))
-             (match (find-entry-by-sha evs 0 i tgt)
-               ((res/None) (res/Err (cat "fresh-repair-check: unknown target_entry_sha256 " tgt)))
-               ((res/Some te)
-                (match (git-entry-intact? root commit te)
-                  ((res/Err err) (res/Err err))
-                  ((res/Ok intact)
-                   (if intact
-                     (res/Err (cat "fresh-repair-check: commit " commit
-                                   " appended integrity_repair against intact archive"))
-                     (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps))))))))))
-      (_ (verify-fresh-repairs-at-commit root commit evs (fx+ i 1) n base-reps)))))
+       (let ((tgt (bj/obj-str e "target_entry_sha256" "")))
+         (match (find-entry-by-sha evs 0 (car is) tgt)
+           ((res/None) (res/Err (cat "fresh-repair-check: unknown target_entry_sha256 " tgt)))
+           ((res/Some te)
+            (match (git-entry-intact? root commit te)
+              ((res/Err err) (res/Err err))
+              ((res/Ok intact)
+               (if intact
+                 (res/Err (cat "fresh-repair-check: commit " commit
+                               " appended integrity_repair against intact archive"))
+                 (verify-fresh-repairs-at-commit root commit evs (cdr is)))))))))
+      (_ (res/Err "fresh-repair-check: integrity_repair is not a JSON object")))))
 
 ;; Verify all cohort logs modified in one commit `commit` against `parent` (updating verified-repairs map).
 (def- verify-commit-logs ((root str) (parent str) (commit str) (logs (list str)) (signers-txt str)
-                          (tmp-dir str) (base-reps (map str bool)) (ver-reps (map str bool)))
-  -> (res/Result (map str bool) str) (!fs !fs-ro !exec)
+                          (tmp-dir str) (base-reps (map str i64)) (ver-reps (map str i64)))
+  -> (res/Result (map str i64) str) (!fs !fs-ro !exec)
   (if (null logs)
     (res/Ok ver-reps)
     (let ((rel (car logs)))
@@ -807,17 +880,20 @@
         ((res/Ok pr)
          (let* ((old-n (car pr))
                 (nevs (cdr pr))
-                (new-reps (collect-new-repairs nevs old-n (len nevs) base-reps nil)))
-           (match (verify-new-reg-bundles-at-commit root commit nevs old-n (len nevs))
+                (new-reps (collect-new-repairs nevs 0 old-n rel base-reps (map) nil)))
+           (match (m/let-result (res/Ok res/Err)
+                    ((_ (res/result-map-err (check-repair-hashes nevs old-n (len nevs))
+                                            (lambda (e) (cat "commit " commit ": " e)))))
+                    (verify-new-reg-bundles-at-commit root commit nevs old-n (len nevs)))
              ((res/Err e) (res/Err e))
              ((res/Ok _)
               (if (null new-reps)
                 (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps ver-reps)
                 (m/let-result (res/Ok res/Err)
                   ((_ (verify-commit-signed-with-text root commit signers-txt tmp-dir))
-                   (_ (verify-fresh-repairs-at-commit root commit nevs old-n (len nevs) base-reps)))
+                   (_ (verify-fresh-repairs-at-commit root commit nevs new-reps)))
                   (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps
-                    (put-all-str new-reps ver-reps))))))))))))
+                    (count-repairs nevs new-reps rel ver-reps))))))))))))
 
 ;; Pinned SHA-256 trust anchor of the committed .github/ALLOWED_SIGNERS file (BP-31).
 ;; Bootstrap protocol: initial state has zero keys; adding the first real maintainer key requires updating BOTH
@@ -858,8 +934,8 @@
 ;; When `read-parent-tree` is true (anchor-rooted full-history audit), parent signers come from the already-audited parent commit tree.
 (def- verify-commits-loop ((root str) (commits (list str)) (base-sig str) (sig-map (map str str))
                            (anchor-sha str) (read-parent-tree bool) (tmp-dir str)
-                           (base-reps (map str bool)) (ver-reps (map str bool)))
-  -> (res/Result (map str bool) str) (!fs !fs-ro !exec)
+                           (base-reps (map str i64)) (ver-reps (map str i64)))
+  -> (res/Result (map str i64) str) (!fs !fs-ro !exec)
   (if (null commits)
     (res/Ok ver-reps)
     (let ((c (car commits)))
@@ -878,13 +954,14 @@
         (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers)
           anchor-sha read-parent-tree tmp-dir base-reps ver2)))))
 
-;; Belt-and-suspenders BP-24 check: every integrity_repair in HEAD not in base-ref MUST be in verified-repairs!
-(def- check-all-head-repairs-verified ((ks (list str)) (ver-reps (map str bool))) -> (res/Result bool str)
+;; Belt-and-suspenders BP-24 check: a repair with more copies at HEAD than at base-ref MUST be in verified-repairs!
+(def- check-all-head-repairs-verified ((ks (list str)) (head (map str i64)) (base (map str i64)) (ver (map str i64)))
+  -> (res/Result bool str)
   (cond
     ((null ks) (res/Ok t))
-    ((not (has ver-reps (car ks)))
+    ((and (fx> (get head (car ks)) (get-or base (car ks) 0)) (not (has ver (car ks))))
      (res/Err (cat "BP-24: unverified integrity_repair reached HEAD without signed introducing commit: " (car ks))))
-    (t (check-all-head-repairs-verified (cdr ks) ver-reps))))
+    (t (check-all-head-repairs-verified (cdr ks) head base ver))))
 
 ;; Verify append-only on all cohort logs comparing base-ref directly against HEAD.
 (def- verify-base-to-head-logs ((root str) (base-ref str) (logs (list str))) -> (res/Result bool str) !exec
@@ -907,7 +984,7 @@
      (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
      (_ (verify-base-to-head-logs root base-ref all-logs))
      (ver-reps (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map)))
-     (_ (check-all-head-repairs-verified (filter-missing-keys (map-keys head-reps) base-reps nil) ver-reps)))
+     (_ (check-all-head-repairs-verified (map-keys head-reps) head-reps base-reps ver-reps)))
     (res/Ok (len all-logs))))
 
 ;; Report a git-history failure and return exit code 1.
@@ -979,7 +1056,7 @@
 ;; corrupt repository for an outer one is an error.
 (def- git-worktree? ((root str)) -> (res/Result bool str) (!fs-ro !exec)
   (let* (((real (? str)) (sh/realpath root))
-         (probe (git-out root (list "rev-parse" "--is-inside-work-tree" "--show-cdup"))))
+         (probe (git-probe root (list "--is-inside-work-tree" "--show-cdup"))))
     (if (null real)
       (res/Err (cat "cannot resolve directory " root))
       (match (git-marker-cdup real "")
@@ -998,27 +1075,45 @@
               (res/Ok t)
               (res/Err "the nearest repository is not a usable git worktree (bare or corrupt repository)")))))))))
 
+;; Audit the commits after the commit `base` in the git view `gd`.
+(def- audit-since ((gd str) (base str)) -> i64 (!io !fs !fs-ro !exec)
+  (match (git-out gd (list "rev-list" "--topo-order" "--reverse" (cat base "..HEAD")))
+    ((res/Err e) (git-history-fail e))
+    ((res/Ok out) (run-verify-git-history-core gd base (split-lines out) "" nil))))
+
+;; Audit all protocol commits in the git view `gd` of the repository of `root`, from the pinned trust anchor on.
+(def- audit-anchored ((root str) (gd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((anchor (trust-anchor-signers-sha256)))
+    (match (anchor-rooted-range root gd anchor)
+      ((res/Err e) (git-history-fail e))
+      ((res/Ok range)
+       (if (null (cdr range))
+         (git-history-pass 0 0)
+         (run-verify-git-history-core gd (car range) (cdr range) anchor t))))))
+
+;; Audit the history of `root` in a temporary git view: the commits after `base`, or from the trust anchor on if "".
+(def- audit-git-view ((root str) (base str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tmp (sh/mktemp-dir "mlm-git-view"))
+         (gd (sh/path-join tmp "view.git"))
+         (rc (match (make-git-view root gd)
+               ((res/Err e) (git-history-fail e))
+               ((res/Ok _) (if (equal base "") (audit-anchored root gd) (audit-since gd base))))))
+    (sh/exec-cmd (list "rm" "-rf" tmp) "")
+    rc))
+
 ;; Run --verify-git-history <base-ref> [--root <dir>] (Domain 1(b) append-only + BP-23 base-ref signers + BP-24 merge-safe).
 (def- run-verify-git-history ((root str) (base-ref str)) -> i64 (!io !fs !fs-ro !exec)
   (match (m/let-result (res/Ok res/Err)
-           ((_ (git-worktree? root))
-            (_ (res/result-map-err (git-out root (list "rev-parse" "--verify" base-ref))
-                                   (lambda (e) (cat "invalid base-ref " base-ref ": " e)))))
-           (git-out root (list "rev-list" "--topo-order" "--reverse" (cat base-ref "..HEAD"))))
+           ((_ (git-worktree? root)))
+           (res/result-map-err (git-resolve root base-ref) (lambda (e) (cat "invalid base-ref " base-ref ": " e))))
     ((res/Err e) (git-history-fail e))
-    ((res/Ok out) (run-verify-git-history-core root base-ref (split-lines out) "" nil))))
-
-;; Return keys from ks that are absent from skip map.
-(def- filter-missing-keys ((ks (list str)) (skip (map str bool)) (acc (list str))) -> (list str)
-  (if (null ks)
-    (reverse acc)
-    (filter-missing-keys (cdr ks) skip (if (has skip (car ks)) acc (cons (car ks) acc)))))
+    ((res/Ok base) (audit-git-view root base))))
 
 ;; Reject uncommitted worktree tampering or deletion of .github/ALLOWED_SIGNERS outside HEAD (or anchor only when HEAD has 0 keys, BP-31/BP-35).
-(def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
+(def- check-worktree-signers ((root str) (gd str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
   (m/let-result (res/Ok res/Err)
     ((sp (res/Ok (sh/path-join root ".github/ALLOWED_SIGNERS")))
-     (hd (git-signers-at root "HEAD"))
+     (hd (git-signers-at gd "HEAD"))
      (hd-has-keys (res/Ok (has-real-signer-line? (split-lines hd)))))
     (if (not (sh/file-p sp))
       (if hd-has-keys
@@ -1033,17 +1128,17 @@
 
 ;; Find the base ref and protocol commits of the anchor-rooted audit; the commit list is empty when no reachable commit
 ;; touches .github/ALLOWED_SIGNERS or cohorts_*.json.
-(def- anchor-rooted-range ((root str) (anchor str)) -> (res/Result (pair str (list str)) str) (!fs-ro !exec)
+(def- anchor-rooted-range ((root str) (gd str) (anchor str)) -> (res/Result (pair str (list str)) str) (!fs-ro !exec)
   (m/let-result (res/Ok res/Err)
-    ((_ (check-worktree-signers root anchor))
-     (lg (git-out root (list "log" "--topo-order" "--reverse" "--no-show-signature" "--format=%H"
+    ((_ (check-worktree-signers root gd anchor))
+     (lg (git-out gd (list "log" "--topo-order" "--reverse" "--no-show-signature" "--format=%H"
                              "--" ".github/ALLOWED_SIGNERS" ":(glob)bench/ml_mobile/cohorts_*.json")))
      (hits (res/Ok (split-lines lg))))
     (if (null hits)
       (res/Ok (cons (git-empty-tree) nil))
       (m/let-result (res/Ok res/Err)
-        ((base-ref (git-first-parent root (car hits)))
-         (rl (git-out root (list "rev-list" "--full-history" "--topo-order" "--reverse"
+        ((base-ref (git-first-parent gd (car hits)))
+         (rl (git-out gd (list "rev-list" "--full-history" "--topo-order" "--reverse"
                                  (if (equal base-ref (git-empty-tree)) "HEAD" (cat base-ref "..HEAD"))
                                  "--" ".github/ALLOWED_SIGNERS" "bench/ml_mobile"))))
         (if (null (split-lines rl))
@@ -1059,13 +1154,7 @@
     ((res/Ok inside)
      (if (not inside)
        (progn (print "[SKIP] git-history: not inside a git worktree") 0)
-       (let ((anchor (trust-anchor-signers-sha256)))
-         (match (anchor-rooted-range root anchor)
-           ((res/Err e) (git-history-fail e))
-           ((res/Ok range)
-            (if (null (cdr range))
-              (git-history-pass 0 0)
-              (run-verify-git-history-core root (car range) (cdr range) anchor t)))))))))
+       (audit-git-view root "")))))
 
 ;; ---- Repository / Directory --check & --render Verification ----
 
