@@ -1,0 +1,832 @@
+;;; tests/dw/dw_w16_parquet_f64_zone_test.aln -- F64 footer-zone validation fast-path versus lying footer statistics
+;;; reconcile-zone keeps the footer FltZone once three vectorized f64 mask-filter passes (containment,
+;;; min attained, max attained) prove it exact, instead of rebuilding it from data with dw-zone-build-col (which
+;;; walks one element at a time). The file pins every guard of that proof: honest zones (kept, zone-exact MIN/MAX),
+;;; widened bounds (bounds not attained), narrowed bounds (lanes outside), absent stats (wide sentinel,
+;;; not attained), NaN and +/-Inf lanes (never compare in), NULL lanes, -0.0 bound canonicalization, and NaN in
+;;; the scalar tail. Every on-disk answer equals in-memory AQL over the same rows at nw = 1, 2 and 4, and the
+;;; reconciled zones of a scanned
+;;; table answer metadata MIN/MAX exactly like the decoded data. main prints DW_W16_F64_ZONE_OK on success.
+
+(import result :as res)
+(import sh :as sh)
+(import data.thrift_compact :as tc)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.codec_parquet :as cpq)
+(import dw.aql :as aql)
+(import dw.parquet_scan :as pqs)
+(import dw.aql_exec_par :as apar)
+(import dw.aql_exec_agg :as av)
+(import dw_test_helpers :as th)
+
+(def- LIE-ZERO-NC () -> i64 1)
+(def- LIE-NARROW-F () -> i64 2)
+(def- LIE-WIDEN-F () -> i64 4)
+(def- LIE-NO-STATS () -> i64 8)
+(def- LIE-RG1-ONLY () -> i64 16)
+(def- LIE-BAND-F () -> i64 32)
+(def- LIE-NULL-ZERO-F () -> i64 64)
+(def- LIE-NEGZERO-F () -> i64 128)
+(def- LIE-NARROW32-F () -> i64 256)
+;; Second widened [0.0, 2.0] band: fixtures that pin each attained-bound mask independently.
+(def- LIE-WIDEN2-F () -> i64 512)
+
+(def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
+
+(def- check ((name str) (ok bool)) -> bool (!io)
+  (if ok ok (progn (print "FAIL:" name) nil)))
+
+(def- all-ok ((xs (list bool))) -> bool
+  (cond ((null xs) t) ((car xs) (all-ok (cdr xs))) (t (progn (all-ok (cdr xs)) nil))))
+
+(def- schema-of ((cols (list s/DwColDef))) -> s/DwSchema
+  (th/ok-or-die (s/dw-make-schema "t" (s/dw-pvec-from-list cols) (pvec-empty)) "schema"))
+
+(def- set-flt-stats ((st (map i64 tc/Compact)) (lo str) (hi str)) -> (map i64 tc/Compact)
+  (put (put (put (put st 6 (tc/Binary lo)) 5 (tc/Binary hi)) 2 (tc/Binary lo)) 1 (tc/Binary hi)))
+
+(def- lefb ((v f64)) -> str (bytes-from-tvec (f64-vec-set (f64-vec-make 1 0.0) 0 v) 0 1))
+
+;; The footer min/max stats of a FLOAT column are 4-byte little-endian f32 (data.parquet stat-cell reads n = 4).
+(def- lefb32 ((v f64)) -> str (bytes-from-tvec (f32-vec-set (f32-vec-make 1 0.0) 0 v) 0 1))
+
+(def- lie-flt-stats ((st (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (let ((s1 (if (lie-p lies (LIE-ZERO-NC)) (put st 3 (tc/Number 6 0)) st)))
+    (cond
+      ((lie-p lies (LIE-NARROW-F)) (set-flt-stats s1 (lefb 1.0) (lefb 3.0)))
+      ((lie-p lies (LIE-WIDEN-F)) (set-flt-stats s1 (lefb -1.0) (lefb 99.0)))
+      ((lie-p lies (LIE-BAND-F)) (set-flt-stats s1 (lefb 0.0) (lefb 2.0)))
+      ((lie-p lies (LIE-NULL-ZERO-F)) (set-flt-stats s1 (lefb 0.0) (lefb 5.0)))
+      ((lie-p lies (LIE-WIDEN2-F)) (set-flt-stats s1 (lefb 0.0) (lefb 2.0)))
+      ((lie-p lies (LIE-NEGZERO-F)) (set-flt-stats s1 (lefb (s/dw-f64-neg-zero)) (lefb 10.0)))
+      (t s1))))
+
+;; 4-byte f32 footer stats for a FLOAT column (same thrift fields as set-flt-stats).
+(def- set-f32-stats ((st (map i64 tc/Compact)) (lo str) (hi str)) -> (map i64 tc/Compact)
+  (put (put (put (put st 6 (tc/Binary lo)) 5 (tc/Binary hi)) 2 (tc/Binary lo)) 1 (tc/Binary hi)))
+
+(def- lie-f32-stats ((st (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (let ((s1 (if (lie-p lies (LIE-ZERO-NC)) (put st 3 (tc/Number 6 0)) st)))
+    (if (lie-p lies (LIE-NARROW32-F)) (set-f32-stats s1 (lefb32 2.0) (lefb32 3.0)) s1)))
+
+(def- lie-cmd32 ((mm (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (if (lie-p lies (LIE-NO-STATS)) (del mm 12)
+    (match (get-or mm 12 (tc/Missing))
+      ((tc/Fields st) (put mm 12 (tc/Fields (lie-f32-stats st lies))))
+      (_ mm))))
+
+(def- lie-cmd ((mm (map i64 tc/Compact)) (lies i64)) -> (map i64 tc/Compact)
+  (if (lie-p lies (LIE-NO-STATS)) (del mm 12)
+    (match (get-or mm 12 (tc/Missing))
+      ((tc/Fields st) (put mm 12 (tc/Fields (lie-flt-stats st lies))))
+      (_ mm))))
+
+(def- lie-cc-one ((cc tc/Compact) (lies i64)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 3 (tc/Missing))
+       ((tc/Fields mm) (tc/Fields (put m 3 (tc/Fields (lie-cmd mm lies)))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-ccs ((xs (list tc/Compact)) (lies i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-ccs (cdr xs) lies (cons (lie-cc-one (car xs) lies) acc))))
+
+(def- lie-rg-one ((cc tc/Compact) (lies i64) (skip bool)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 1 (tc/Missing))
+       ((tc/Seq k e ccs)
+        (if skip cc (tc/Fields (put m 1 (tc/Seq k e (lie-ccs ccs lies nil))))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-rgs ((xs (list tc/Compact)) (lies i64) (ri i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-rgs (cdr xs) lies (fx+ ri 1)
+             (cons (lie-rg-one (car xs) lies (and (lie-p lies (LIE-RG1-ONLY)) (not (fx= ri 1)))) acc))))
+
+(def- lie-footer ((pq str) (lies i64)) -> str
+  (let* ((n (len pq))
+         (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (tc/decode (sub pq foff (fx- n 8))) ((res/Ok v) v) ((res/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((tc/Fields m)
+                  (match (get-or m 4 (tc/Missing))
+                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs rgs lies 0 nil)))))
+                    (_ (error "footer has no row groups"))))
+                 (_ (error "footer is not a struct"))))
+         (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+;; 32-bit FLOAT stats variants (the lie chain above writes 8-byte f64 stats, which stat-cell must reject).
+(def- lie-cc-one32 ((cc tc/Compact) (lies i64)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 3 (tc/Missing))
+       ((tc/Fields mm) (tc/Fields (put m 3 (tc/Fields (lie-cmd32 mm lies)))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-ccs32 ((xs (list tc/Compact)) (lies i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-ccs32 (cdr xs) lies (cons (lie-cc-one32 (car xs) lies) acc))))
+
+(def- lie-rg-one32 ((cc tc/Compact) (lies i64) (skip bool)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 1 (tc/Missing))
+       ((tc/Seq k e ccs)
+        (if skip cc (tc/Fields (put m 1 (tc/Seq k e (lie-ccs32 ccs lies nil))))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-rgs32 ((xs (list tc/Compact)) (lies i64) (ri i64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-rgs32 (cdr xs) lies (fx+ ri 1)
+             (cons (lie-rg-one32 (car xs) lies (and (lie-p lies (LIE-RG1-ONLY)) (not (fx= ri 1)))) acc))))
+
+(def- lie-footer32 ((pq str) (lies i64)) -> str
+  (let* ((n (len pq))
+         (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (tc/decode (sub pq foff (fx- n 8))) ((res/Ok v) v) ((res/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((tc/Fields m)
+                  (match (get-or m 4 (tc/Missing))
+                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs32 rgs lies 0 nil)))))
+                    (_ (error "footer has no row groups"))))
+                 (_ (error "footer is not a struct"))))
+         (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+(def- write-pq32 ((dir str) (name str) (sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (rows-per-rg i64) (lies i64))
+    -> (pair str c/DwTable) (!fs)
+  (let* ((tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (pq (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) rows-per-rg) ((res/Ok b) b) ((res/Err _) (error "encode"))))
+         (fp (sh/path-join dir name))
+         (_w (write-file fp (lie-footer32 pq lies))))
+    (cons fp tbl)))
+
+;; Footer surgery with explicit claimed bounds (no lie bit): for sweeps over claimed footers.
+(def- lie-cc-one-b ((cc tc/Compact) (lo f64) (hi f64)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 3 (tc/Missing))
+       ((tc/Fields mm) (tc/Fields (put m 3 (tc/Fields
+         (match (get-or mm 12 (tc/Missing))
+           ((tc/Fields st) (put mm 12 (tc/Fields (set-flt-stats st (lefb lo) (lefb hi)))))
+           (_ mm))))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-ccs-b ((xs (list tc/Compact)) (lo f64) (hi f64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-ccs-b (cdr xs) lo hi (cons (lie-cc-one-b (car xs) lo hi) acc))))
+
+(def- lie-rg-one-b ((cc tc/Compact) (lo f64) (hi f64)) -> tc/Compact
+  (match cc
+    ((tc/Fields m)
+     (match (get-or m 1 (tc/Missing))
+       ((tc/Seq k e ccs) (tc/Fields (put m 1 (tc/Seq k e (lie-ccs-b ccs lo hi nil)))))
+       (_ cc)))
+    (_ cc)))
+
+(def- lie-rgs-b ((xs (list tc/Compact)) (lo f64) (hi f64) (acc (list tc/Compact))) -> (list tc/Compact)
+  (if (null xs)
+    (reverse acc)
+    (lie-rgs-b (cdr xs) lo hi (cons (lie-rg-one-b (car xs) lo hi) acc))))
+
+(def- lie-footer-b ((pq str) (lo f64) (hi f64)) -> str
+  (let* ((n (len pq))
+         (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (tc/decode (sub pq foff (fx- n 8))) ((res/Ok v) v) ((res/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((tc/Fields m)
+                  (match (get-or m 4 (tc/Missing))
+                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs-b rgs lo hi nil)))))
+                    (_ (error "footer has no row groups"))))
+                 (_ (error "footer is not a struct"))))
+         (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+(def- write-pq-b ((dir str) (name str) (sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (rows-per-rg i64) (lo f64) (hi f64))
+    -> (pair str c/DwTable) (!fs)
+  (let* ((tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (pq (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) rows-per-rg) ((res/Ok b) b) ((res/Err _) (error "encode"))))
+         (fp (sh/path-join dir name))
+         (_w (write-file fp (lie-footer-b pq lo hi))))
+    (cons fp tbl)))
+
+(def- write-pq ((dir str) (name str) (sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (rows-per-rg i64) (lies i64))
+    -> (pair str c/DwTable) (!fs)
+  (let* ((tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (pq (match (cpq/dw-table->parquet tbl (cpq/PQ-CODEC-NONE) rows-per-rg) ((res/Ok b) b) ((res/Err _) (error "encode"))))
+         (fp (sh/path-join dir name))
+         (_w (write-file fp (lie-footer pq lies))))
+    (cons fp tbl)))
+
+(def- same-p ((nw i64) (fpt (pair str c/DwTable)) (q str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (s/dw-default-config))
+         (ref (apar/dw-aql-exec-par 1 cfg (map-put (make-map) "t" (cdr fpt)) q))
+         (got (res/from-try (xa-try (lambda () -> (res/Result (pair aql/DwAqlResult pqs/DwParquetScanStats) s/DwErr)
+                                      (pqs/dw-parquet-query-file-stats nw cfg (car fpt) "t" q))))))
+    (match got
+      ((res/Err m) (progn (print "  abort:" m) nil))
+      ((res/Ok r)
+       (match r
+         ((res/Err e) (progn (print "  error:" (str e)) nil))
+         ((res/Ok pr)
+          (match ref
+            ((res/Ok want)
+             (let ((rows (aql/dwaqlresult-rows (car pr))))
+               (if (equal (str rows) (str want))
+                 t
+                 (progn (print "  got" (length rows) "rows, want" (length want) "rows:" q) nil))))
+            ((res/Err _) (progn (print "  reference failed:" q) nil)))))))))
+
+(def- same-124-p ((fpt (pair str c/DwTable)) (q str)) -> bool (!io !fs !fs-ro !actors !try)
+  (all-ok (list (same-p 1 fpt q) (same-p 2 fpt q) (same-p 4 fpt q))))
+
+;; Metadata MIN/MAX answered from reconciled zones of the scanned table; exact when zones are exact.
+(def- zone-meta-p ((fpt (pair str c/DwTable)) (wantmm (pair f64 f64))) -> bool (!io !fs !fs-ro !actors !try)
+  (match (pqs/dw-parquet-scan-file-uring (car fpt) "t" (list 0 1) nil 1)
+    ((res/Err e) (progn (print "scan err" (str e)) nil))
+    ((res/Ok pr)
+     (let* ((ags (s/dw-pvec-from-list
+                   (list (p/make-dwaggspec (p/AggMin) 0 nil "mn") (p/make-dwaggspec (p/AggMax) 0 nil "mx"))))
+            (res (av/dw-vec-try-meta-global-agg (car pr) ags))
+            (row (if (null res) nil (car res)))
+            (v0 (if (null row) nil (pvec-ref row 0)))
+            (v1 (if (null row) nil (pvec-ref row 1))))
+       (and (not (null v0)) (not (null v1))
+            (match v0 ((s/DwValF64 a) (f64= a (car wantmm))) (_ nil))
+            (match v1 ((s/DwValF64 b) (f64= b (cdr wantmm))) (_ nil)))))))
+
+;; The reconciled zone of the single stripe of the scanned table must equal the in-memory zone
+;; (dw-zone-build-col over the same data) exactly: canonical bounds (a raw -0.0 bound is never kept),
+;; fin/null/NaN counts, and every flag bit, so the fast path never lets the sorted, negative-zero,
+;; Inf or NaN bits drift from BASE. The ALL-NOT-NULL bit is accurate (set exactly when there are no
+;; NULL rows).
+(def- zone-eq-p ((fpt (pair str c/DwTable))) -> bool (!io !fs !fs-ro !actors !try)
+  (match (pqs/dw-parquet-scan-file-uring (car fpt) "t" (list 0 1) nil 1)
+    ((res/Err e) (progn (print "scan err" (str e)) nil))
+    ((res/Ok pr)
+     (let* ((got (c/dwstripe-zones (pvec-ref (c/dwtable-stripes (car pr)) 0)))
+            (ref (c/dwstripe-zones (pvec-ref (c/dwtable-stripes (cdr fpt)) 0))))
+       (match (pvec-ref got 0)
+         ((c/FltZone mn mx fc nc nanc fl)
+          (match (pvec-ref ref 0)
+            ((c/FltZone rmn rmx rfc rnc rnanc rfl)
+             (and (f64= mn rmn) (f64= mx rmx) (fx= fc rfc) (fx= nc rnc) (fx= nanc rnanc) (fx= fl rfl)
+                  (not (s/dw-f64-neg-zero-p mn)) (not (s/dw-f64-neg-zero-p mx))
+                  (not (s/dw-f64-neg-zero-p rmn)) (not (s/dw-f64-neg-zero-p rmx))
+                  (fx= (fxand fl (c/ZM-FLAG-ALL-NOT-NULL))
+                       (if (fx= nc 0) (c/ZM-FLAG-ALL-NOT-NULL) 0))))
+             (_ (progn (print "ref zone of in-memory table is not a FltZone") nil))))
+         (_ (progn (print "scanned zone is not a FltZone") nil)))))))
+
+;; Same parity check on the last striped block: scanned row groups and in-memory 65536-row stripes both
+;; isolate the same final block when rows-per-rg matches the stripe size.
+(def- zone-eq-last-p ((fpt (pair str c/DwTable))) -> bool (!io !fs !fs-ro !actors !try)
+  (match (pqs/dw-parquet-scan-file-uring (car fpt) "t" (list 0 1) nil 1)
+    ((res/Err e) (progn (print "scan err" (str e)) nil))
+    ((res/Ok pr)
+     (let* ((gs (c/dwtable-stripes (car pr))) (rs (c/dwtable-stripes (cdr fpt)))
+            (got (c/dwstripe-zones (pvec-ref gs (fx- (pvec-len gs) 1))))
+            (ref (c/dwstripe-zones (pvec-ref rs (fx- (pvec-len rs) 1)))))
+       (match (pvec-ref got 0)
+         ((c/FltZone mn mx fc nc nanc fl)
+          (match (pvec-ref ref 0)
+            ((c/FltZone rmn rmx rfc rnc rnanc rfl)
+             ;; In-memory stripe zones merge per-chunk zones with dw-zone-merge, which keeps only the
+             ;; special bits and ALL-NOT-NULL for merged stripes, so order bits are compared separately.
+             (and (f64= mn rmn) (f64= mx rmx) (fx= fc rfc) (fx= nc rnc) (fx= nanc rnanc)
+                  (fx= (fxand fl 252) (fxand rfl 252)) (fx= (fxand fl 1) 1)))
+            (_ (progn (print "ref zone of in-memory table is not a FltZone") nil))))
+         (_ (progn (print "scanned zone is not a FltZone") nil)))))))
+
+;; Lane f of row i: a small dyadic negative in the lie-wide band on i%5==4 (widened lie contains but doesn't
+;; attain), a NULL on i%4==0 (when nl), else vs[i].
+(def- f-lane ((vs (pvec f64)) (nl bool) (i i64)) -> s/DwVal
+  (cond
+    ((fx= (fxmod i 5) 4) (s/DwValF64 (- 0.5 (f64* 0.125 (f64 (fxmod i 3))))))
+    ((and nl (fx= (fxmod i 4) 0)) (s/DwValNull))
+    (t (s/DwValF64 (pvec-ref vs (fxmod i (pvec-len vs)))))))
+
+;; Rows (f, k): f the per-lane value, k = i mod 3.
+(def- f-rows ((vs (pvec f64)) (nl bool) (i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (f-rows vs nl (fx+ i 1) n
+            (pvec-push acc (s/dw-pvec-from-list (list (f-lane vs nl i) (s/DwValI32 (fxmod i 3))))))))
+
+;; Rows (f, k): f = the single float v on every row.
+(def- c-rows ((v f64) (i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (c-rows v (fx+ i 1) n
+            (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 v) (s/DwValI32 (fxmod i 3))))))))
+
+;; All float-lie footer variants + ten queries around one (vs, n, nl) table set.
+(def- f64-suite ((dir str) (name str) (vs (list f64)) (n i64) (nl bool)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (f-rows (s/dw-pvec-from-list vs) nl 0 n (pvec-empty)))
+         (honest (write-pq dir (cat name "-honest.parquet") sc rows 20 0))
+         (narrow (write-pq dir (cat name "-narrow.parquet") sc rows 20 (LIE-NARROW-F)))
+         (widen (write-pq dir (cat name "-wide.parquet") sc rows 20 (LIE-WIDEN-F)))
+         (nostat (write-pq dir (cat name "-nostat.parquet") sc rows 20 (LIE-NO-STATS)))
+         (narrow1 (write-pq dir (cat name "-narrow1.parquet") sc rows 20 (fxor (LIE-NARROW-F) (LIE-RG1-ONLY)))))
+    (all-ok
+      (list
+        (check (cat name ": honest MIN(f), MAX(f)") (same-124-p honest "(query :from t :select ((min f) (max f)))"))
+        (check (cat name ": honest COUNT(f), COUNT(*)") (same-124-p honest "(query :from t :select ((count f) (count *)))"))
+        (check (cat name ": honest GROUP BY SUM(f), COUNT(f)")
+               (same-124-p honest "(query :from t :group (k) :select ((col k) (sum f) (count f)) :order ((asc 0)))"))
+        (check (cat name ": honest filtered GROUP BY SUM(f)")
+               (same-124-p honest "(query :from t :where (> k 0) :group (k) :select ((col k) (sum f)) :order ((asc 0)))"))
+        (check (cat name ": narrowed MIN(f), MAX(f)") (same-124-p narrow "(query :from t :select ((min f) (max f)))"))
+        (check (cat name ": widened MIN(f), MAX(f)") (same-124-p widen "(query :from t :select ((min f) (max f)))"))
+        (check (cat name ": no-stats MIN(f), MAX(f)") (same-124-p nostat "(query :from t :select ((min f) (max f)))"))
+        (check (cat name ": rg1-only narrowed MIN(f), MAX(f)")
+               (same-124-p narrow1 "(query :from t :select ((min f) (max f)))"))
+        (check (cat name ": narrowed GROUP BY SUM(f), COUNT(f)")
+               (same-124-p narrow "(query :from t :group (k) :select ((col k) (sum f) (count f)) :order ((asc 0)))"))
+        (check (cat name ": narrowed COUNT(f), COUNT(*)") (same-124-p narrow "(query :from t :select ((count f) (count *)))"))
+        (check (cat name ": zone: honest exactness") (zone-meta-p honest (cons -0.75 10.25)))
+        (check (cat name ": zone: narrowed exactness") (zone-meta-p narrow (cons -0.75 10.25)))
+        (check (cat name ": zone: widened exactness (lying bounds not answered)")
+               (zone-meta-p widen (cons -0.75 10.25)))
+        (check (cat name ": zone: no-stats exactness") (zone-meta-p nostat (cons -0.75 10.25)))))))
+
+;; A 15-row row group: 8 lane values equal the lowered bound mn=0.0 (in the full-word mask), the remaining
+;; 7 tail lanes lie above the claimed max, so only the scalar tail check can reject the footer zone.
+(def- tail-rows ((i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i 15)
+    acc
+    (tail-rows (fx+ i 1)
+               (pvec-push acc
+                 (s/dw-pvec-from-list
+                   (list (if (fx< i 8)
+                             (s/DwValF64 (if (fx= (fxmod i 2) 0) 0.0 2.0))
+                             (s/DwValF64 5.0))
+                         (s/DwValI32 (fxmod i 2))))))))
+
+;; A [0.0, 2.0] band lie (LIE-BAND-F): the 8 full-word lanes attain both bounds (0.0/2.0) but the 7 tail lanes
+;; lie at 5.0, outside. Only the scalar tail check can reject that zone; dropping it answers 2.0 as MAX.
+(def- test-f64-tail ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (tail-rows 0 (pvec-empty)))
+         (narrow (write-pq dir "tail-narrow.parquet" sc rows 15 (LIE-NARROW-F)))
+         (widen (write-pq dir "tail-wide.parquet" sc rows 15 (LIE-WIDEN-F)))
+         (nostat (write-pq dir "tail-nostat.parquet" sc rows 15 (LIE-NO-STATS)))
+         (band (write-pq dir "tail-band.parquet" sc rows 15 (LIE-BAND-F)))
+         (znarrow (zone-meta-p narrow (cons 0.0 5.0)))
+         (zwiden (zone-meta-p widen (cons 0.0 5.0)))
+         (znostat (zone-meta-p nostat (cons 0.0 5.0)))
+         (zband (zone-meta-p band (cons 0.0 5.0))))
+    (all-ok
+      (list
+        (check "tail: narrowed zone exact (lanes outside in tail)" znarrow)
+        (check "tail: widened zone exact (lanes outside in tail)" zwiden)
+        (check "tail: no-stats zone exact" znostat)
+        (check "tail: narrowed MIN/MAX exact"
+               (same-124-p narrow "(query :from t :select ((min f) (max f)))"))
+        (check "tail: narrowed COUNT(f), COUNT(*)"
+               (same-124-p narrow "(query :from t :select ((count f) (count *)))"))
+        (check "tail: band [0.0,2.0] exact only with the scalar tail check" zband)
+        (check "tail: widened MIN/MAX exact"
+               (same-124-p widen "(query :from t :select ((min f) (max f)))"))))))
+
+;; NaN and +/-Inf floats plus NULL rows (every 4th row is NULL): stats must never claim a finite bound over them.
+(def- test-f64-special ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (inf (f64/ 4.0 0.0))
+         (nan (f64/ 0.0 0.0))
+         (rows (f-rows (s/dw-pvec-from-list (list 10.2 nan inf (- 0.0 inf) -3.7 -0.0 0.0 2.5)) t 0 40 (pvec-empty)))
+         (honest (write-pq dir "special-honest.parquet" sc rows 20 0))
+         (nostat (write-pq dir "special-nostat.parquet" sc rows 20 (LIE-NO-STATS)))
+         (narrow (write-pq dir "special-narrow.parquet" sc rows 20 (LIE-NARROW-F))))
+    (all-ok
+      (list
+        (check "float NaN/+Inf/-Inf: honest MIN/MAX" (same-124-p honest "(query :from t :select ((min f) (max f)))"))
+        (check "float NaN/+Inf/-Inf: COUNT(f), COUNT(*), COUNT(DISTINCT f)"
+               (same-124-p honest "(query :from t :select ((count f) (count *) (count-distinct f)))"))
+        (check "float NaN/+Inf/-Inf: no-stats MIN/MAX" (same-124-p nostat "(query :from t :select ((min f) (max f)))"))
+        (check "float NaN/+Inf/-Inf: narrowed MIN/MAX" (same-124-p narrow "(query :from t :select ((min f) (max f)))"))
+        (check "float empty select: MIN/MAX NULL COUNT 0"
+               (same-124-p honest "(query :from t :where (= k 99) :select ((min f) (max f) (count f)))"))
+        (check "float -0.0/+0.0: MIN(f), COUNT(f)"
+               (same-124-p honest "(query :from t :select ((min f) (count f)))"))))))
+
+;; Constant float column (one distinct value): the attained-bounds checks must still accept the tight footer zone.
+(def- test-f64-const ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (c (write-pq dir "const-honest.parquet" sc (c-rows 7.5 0 30 (pvec-empty)) 1000 0))
+         (n (write-pq dir "const-narrow.parquet" sc (c-rows 7.5 0 30 (pvec-empty)) 1000 (LIE-NARROW-F))))
+    (all-ok
+      (list
+        (check "float constant honest MIN/MAX" (same-124-p c "(query :from t :select ((min f) (max f)))"))
+        (check "float constant honest group SUM"
+               (same-124-p c "(query :from t :group (k) :select ((col k) (sum f) (count f)) :order ((asc 0)))"))
+        (check "float constant narrowed MIN/MAX" (same-124-p n "(query :from t :select ((min f) (max f)))"))
+        (check "float constant honest zone parity (constant sorts both ways)" (zone-eq-p c))
+        (check "float constant narrowed zone parity" (zone-eq-p n))))))
+
+;; Rows (f, k) of n lanes in the [1.0, 3.0] band with NaN at row p: full-word lanes 0/1 attain both bounds.
+(def- nan-tail-rows ((n i64) (p i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (nan-tail-rows n p (fx+ i 1)
+      (pvec-push acc
+        (s/dw-pvec-from-list
+          (list (if (fx= i p)
+                (s/DwValF64 (f64/ 0.0 0.0))
+                (s/DwValF64 (f64+ 1.0 (f64 (fxmod i 3)))))
+            (s/DwValI32 (fxmod i 2))))))))
+
+;; One NaN at a single tail position: the tight [1.0, 3.0] footer is attained in the full words, so only the
+;; ordered tail check can refuse to keep it. The reconciled zone must still match dw-zone-build-col exactly.
+(def- nan-tail-case-p ((dir str) (n i64) (p i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (nan-tail-rows n p 0 (pvec-empty)))
+         (f (write-pq dir (cat "nantail-" (str n) "-" (str p) ".parquet") sc rows 1000 (LIE-NARROW-F))))
+    (all-ok
+      (list
+        (check (cat "nan-tail n=" (str n) " p=" (str p) ": zone parity") (zone-eq-p f))
+        (check (cat "nan-tail n=" (str n) " p=" (str p) ": MIN/MAX query")
+               (same-124-p f "(query :from t :select ((min f) (max f)))"))
+        (check (cat "nan-tail n=" (str n) " p=" (str p) ": COUNT(f), COUNT(*)")
+               (same-124-p f "(query :from t :select ((count f) (count *)))"))))))
+
+;; NaN at every tail position of an n-lane chunk (full-word lanes skipped: the mask catches those).
+(def- nan-tail-pos-p ((dir str) (n i64) (p i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (fx>= p n) t (and (nan-tail-case-p dir n p) (nan-tail-pos-p dir n (fx+ p 1)))))
+
+;; Every n in 1..17 (tails of size 0..7 after the full words), then the position sweep of each n.
+(def- nan-tail-n-p ((dir str) (n i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (fx> n 17) t (and (nan-tail-pos-p dir n (fx* (fx/ n 8) 8)) (nan-tail-n-p dir (fx+ n 1)))))
+
+;; A NaN in every scalar-tail position: the reconciled zones stay exact at every chunk size.
+(def- test-f64-nan-tail ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (nan-tail-n-p dir 1))
+
+;; Rows (f, k): f = vs[i % len] verbatim (no band override), k = i mod 3.
+(def- plain-rows ((vs (pvec f64)) (i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (plain-rows vs (fx+ i 1) n
+      (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 (pvec-ref vs (fxmod i (pvec-len vs))))
+                                                 (s/DwValI32 (fxmod i 3))))))))
+
+;; Rows (f, k): f = values[i % len] as a 32-bit float, k = i mod 3.
+(def- f32-rows ((vs (pvec f64)) (i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (f32-rows vs (fx+ i 1) n
+      (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF32 (pvec-ref vs (fxmod i (pvec-len vs))))
+                                                 (s/DwValI32 (fxmod i 3))))))))
+
+;; A Float32 column must always rebuild (the f64 mask proof does not cover f32 lanes): a [2.0, 3.0] lying
+;; footer over values 1..10, or deleted stats, must never be answered from the zone.
+(def- test-f64-f32 ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF32) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (f32-rows (s/dw-pvec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)) 0 20 (pvec-empty)))
+         (honest (write-pq32 dir "f32-honest.parquet" sc rows 1000 0))
+         (narrow (write-pq32 dir "f32-narrow.parquet" sc rows 1000 (LIE-NARROW32-F)))
+         (nostat (write-pq32 dir "f32-nostat.parquet" sc rows 1000 (LIE-NO-STATS))))
+    (all-ok
+      (list
+        (check "f32 honest zone parity" (zone-eq-p honest))
+        (check "f32 lying [2.0, 3.0] zone parity" (zone-eq-p narrow))
+        (check "f32 no-stats zone parity" (zone-eq-p nostat))
+        (check "f32 honest MIN/MAX" (same-124-p honest "(query :from t :select ((min f) (max f)))"))
+        (check "f32 lying [2.0, 3.0] MIN/MAX" (same-124-p narrow "(query :from t :select ((min f) (max f)))"))
+        (check "f32 no-stats MIN/MAX" (same-124-p nostat "(query :from t :select ((min f) (max f)))"))
+        (check "f32 lying COUNT(f)" (same-124-p narrow "(query :from t :select ((count f) (count *)))"))))))
+
+;; Rows (f, k): f is NULL at i = 0 (its data slot is 0.0) and 5.0 elsewhere, k = i mod 2.
+(def- null-zero-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (null-zero-rows (fx+ i 1) n
+      (pvec-push acc (s/dw-pvec-from-list (list (if (fx= i 0) (s/DwValNull) (s/DwValF64 5.0))
+                                                 (s/DwValI32 (fxmod i 2))))))))
+
+;; A NULL slot holding 0.0 must not attain a [0.0, 5.0] footer: with one NULL the zone rebuilds and MIN is 5.
+(def- test-f64-null-zero ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (null-zero-rows 0 10 (pvec-empty)))
+         (z (write-pq dir "nullzero.parquet" sc rows 1000 (LIE-NULL-ZERO-F))))
+    ;; The metadata-only MIN(f) query answers from the raw (lying) footer by design, as BASE does; the killers
+    ;; for the NULL-slot fault are the reconciled-zone checks below, which is exactly the patched code path.
+    (all-ok
+      (list
+        (check "null+5.0 footer [0.0, 5.0]: zone parity" (zone-eq-p z))
+        (check "null+5.0 footer [0.0, 5.0]: zone MIN is 5.0" (zone-meta-p z (cons 5.0 5.0)))))))
+
+;; A lying footer bound of -0.0 is canonicalized to 0.0 in the kept zone (mirroring dw-zone-build-f64).
+(def- test-f64-neg-zero ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (plain-rows (s/dw-pvec-from-list (list 0.0 (s/dw-f64-neg-zero) 1.25 9.0 5.5 2.5 3.75 7.0 4.25 10.0)) 0 24 (pvec-empty)))
+         (z (write-pq dir "negzero.parquet" sc rows 1000 (LIE-NEGZERO-F))))
+    (all-ok
+      (list
+        (check "neg-zero footer bound: zone parity (raw -0.0 never kept)" (zone-eq-p z))
+        (check "neg-zero footer bound: zone MIN is canonical 0.0" (zone-meta-p z (cons 0.0 10.0)))
+        (check "neg-zero footer bound: MIN(f), COUNT(f)"
+               (same-124-p z "(query :from t :select ((min f) (count f)))"))))))
+
+;; A -0.0 lane in the scalar tail (i = 17 of 20 lanes) behind a [-0.0, 10.0] lie: the has-negative-zero bit must
+;; still track BASE on the kept path, with the tail lane scanned by the flag pass.
+(def- test-f64-neg-zero-tail ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (plain-rows
+                 (s/dw-pvec-from-list (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 1.5 2.5 3.5 4.5 5.5 6.5 (s/dw-f64-neg-zero) 8.5 9.5))
+                 0 20 (pvec-empty)))
+         (z (write-pq dir "negzerotail.parquet" sc rows 1000 (LIE-NEGZERO-F))))
+    (all-ok
+      (list
+        (check "neg-zero in tail: zone parity, flags included" (zone-eq-p z))
+        (check "neg-zero in tail: MIN/MAX"
+               (same-124-p z "(query :from t :select ((min f) (max f)))"))))))
+
+;; Two adjacent -0.0 lanes (i = 9, 10) behind a [-0.0, 10.0] lie: has-negative-zero stays set under the OR
+;; accumulation of dw-zone-build-f64, and the flag lane logic must match it exactly.
+(def- test-f64-neg-zero-pair ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (plain-rows
+                 (s/dw-pvec-from-list (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 (s/dw-f64-neg-zero) (s/dw-f64-neg-zero) 1.5 2.5 3.5 4.5 5.5 6.5 10.0 8.5 9.5))
+                 0 20 (pvec-empty)))
+         (z (write-pq dir "negzeropair.parquet" sc rows 1000 (LIE-NEGZERO-F))))
+    (all-ok
+      (list
+        (check "neg-zero pair: zone parity, flags included" (zone-eq-p z))
+        (check "neg-zero pair: MIN/MAX"
+               (same-124-p z "(query :from t :select ((min f) (max f)))"))))))
+
+;; Rows (f, k) of 16 lanes: lane 0 is 0.0 and lane 1 is 2.0 (both footer bounds attained in the full words)
+;; and lane 2 is 99.0, out of the [0.0, 2.0] footer band, so only the containment mask can reject the footer.
+(def- oob-full-rows ((i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i 16)
+    acc
+    (oob-full-rows (fx+ i 1)
+      (pvec-push acc
+        (s/dw-pvec-from-list
+          (list (s/DwValF64 (cond ((fx= i 0) 0.0) ((fx= i 1) 2.0) ((fx= i 2) 99.0) (t 1.0)))
+            (s/DwValI32 (fxmod i 2))))))))
+
+;; An out-of-band value inside the full SIMD words with both bounds attained: the containment mask must
+;; still reject the footer (dropping it answers MAX 2.0).
+(def- test-f64-oob-full ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rows (oob-full-rows 0 (pvec-empty)))
+         (z (write-pq dir "oobfull.parquet" sc rows 1000 (LIE-BAND-F))))
+    (all-ok
+      (list
+        (check "out-of-band full-word lane: zone parity" (zone-eq-p z))
+        (check "out-of-band full-word lane: zone MAX is 99.0" (zone-meta-p z (cons 0.0 99.0)))
+        (check "out-of-band full-word lane: MIN(f), MAX(f)"
+               (same-124-p z "(query :from t :select ((min f) (max f)))"))))))
+
+;; Attained-bounds masks pinned independently: fixture A (1.0/2.0 alternating behind a [0.0, 2.0] widened
+;; footer) fails if the lower-bound (min) mask is removed; fixture B (0.0/1.0 alternating behind the same
+;; widened footer) fails if the upper-bound (max) mask is removed.
+(def- c-rows2 ((vs (pvec f64)) (i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (c-rows2 vs (fx+ i 1) n
+      (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 (pvec-ref vs (fxmod i 2)))
+                                                 (s/DwValI32 (fxmod i 3))))))))
+
+(def- test-f64-attained ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (rowsa (c-rows2 (s/dw-pvec-from-list (list 1.0 2.0)) 0 32 (pvec-empty)))
+         (rowsb (c-rows2 (s/dw-pvec-from-list (list 0.0 1.0)) 0 32 (pvec-empty)))
+         (fa (write-pq dir "att-a.parquet" sc rowsa 1000 (LIE-WIDEN2-F)))
+         (fb (write-pq dir "att-b.parquet" sc rowsb 1000 (LIE-WIDEN2-F))))
+    (all-ok
+      (list
+        (check "attained A: zone parity ([1.0,2.0] behind widened [0.0,2.0])" (zone-eq-p fa))
+        (check "attained A: zone MIN/MAX is [1.0, 2.0] (min mask)" (zone-meta-p fa (cons 1.0 2.0)))
+        (check "attained A: MIN/MAX query exact" (same-124-p fa "(query :from t :select ((min f) (max f)))"))
+        (check "attained B: zone parity ([0.0,1.0] behind widened [0.0,2.0])" (zone-eq-p fb))
+        (check "attained B: zone MIN/MAX is [0.0, 1.0] (max mask)" (zone-meta-p fb (cons 0.0 1.0)))
+        (check "attained B: MIN/MAX query exact" (same-124-p fb "(query :from t :select ((min f) (max f)))"))))))
+
+;; Rows (f, k) of n lanes: f = i+1 strictly ascending, k = i mod 2.
+(def- asc-rows ((n i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (asc-rows n (fx+ i 1)
+              (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 (f64 (+ i 1))) (s/DwValI32 (fxmod i 2))))))))
+
+;; Rows (f, k) of n lanes: f = n-i strictly descending, k = i mod 2.
+(def- desc-rows ((n i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (desc-rows n (fx+ i 1)
+               (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 (f64 (- n i))) (s/DwValI32 (fxmod i 2))))))))
+
+;; Strictly ascending 1..16, strictly descending 16..1, and ascending [-0.0, 2..16]: the public flags must equal
+;; BASE exactly (ascending 5, descending 6, ascending with negative zero 13), not the bare ALL-NOT-NULL bit.
+(def- test-f64-sorted ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (a (write-pq dir "asc16.parquet" sc (asc-rows 16 0 (pvec-empty)) 1000 0))
+         (d (write-pq dir "desc16.parquet" sc (desc-rows 16 0 (pvec-empty)) 1000 0))
+         (nzrows (plain-rows (s/dw-pvec-from-list
+                               (list (s/dw-f64-neg-zero) 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0))
+                             0 16 (pvec-empty)))
+         (nz16 (write-pq dir "asc16-negzero.parquet" sc nzrows 1000 0)))
+    (all-ok
+      (list
+        (check "ascending 1..16: zone parity, flags included" (zone-eq-p a))
+        (check "ascending 1..16: MIN/MAX" (same-124-p a "(query :from t :select ((min f) (max f)))"))
+        (check "descending 16..1: zone parity, flags included" (zone-eq-p d))
+        (check "descending 16..1: MIN/MAX" (same-124-p d "(query :from t :select ((min f) (max f)))"))
+        (check "ascending [-0.0, 2..16]: zone parity, flags included" (zone-eq-p nz16))
+        (check "ascending [-0.0, 2..16]: MIN/MAX" (same-124-p nz16 "(query :from t :select ((min f) (max f)))"))))))
+
+;; Rows (f, k) of n lanes: f = i+1 ascending but lanes p and p+1 exchanged (p < 0: no swap), k = i mod 2.
+(def- swap-rows ((n i64) (p i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (swap-rows n p (fx+ i 1)
+               (pvec-push acc
+                 (s/dw-pvec-from-list
+                   (list (s/DwValF64 (cond ((fx= i p) (f64 (+ p 2))) ((fx= i (fx+ p 1)) (f64 (+ p 1))) (t (f64 (+ i 1)))))
+                         (s/DwValI32 (fxmod i 2))))))))
+
+;; A single adjacent swap at every position p of a 20-lane ascending run: inside the first 8-lane word, across the
+;; word boundary (p = 7, 15), inside the second word, and inside the scalar tail (p = 16, 17, 18).
+;; Each swapped run is unsorted exactly at p, so the reconciled zone must match BASE bit for bit.
+(def- swap-case-p ((dir str) (p i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (f (write-pq dir (cat "swap-" (str p) ".parquet") sc (swap-rows 20 p 0 (pvec-empty)) 1000 0)))
+    (all-ok
+      (list
+        (check (cat "swap p=" (str p) ": zone parity, flags included") (zone-eq-p f))
+        (check (cat "swap p=" (str p) ": MIN/MAX")
+               (same-124-p f "(query :from t :select ((min f) (max f)))"))))))
+
+(def- swap-sweep-p ((dir str) (p i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (fx>= p 19) t (and (swap-case-p dir p) (swap-sweep-p dir (fx+ p 1)))))
+
+;; Rows (f, k) of n lanes: f = i+1 ascending but lane z carries -0.0 (z < 0: no -0.0), k = i mod 2.
+(def- nz-rows ((n i64) (z i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (nz-rows n z (fx+ i 1)
+             (pvec-push acc
+               (s/dw-pvec-from-list
+                 (list (s/DwValF64 (if (fx= i z) (s/dw-f64-neg-zero) (f64 (+ i 1)))) (s/DwValI32 (fxmod i 2))))))))
+
+;; A -0.0 lane at every position of a 20-lane ascending run: the has-negative-zero bit must track BASE at each
+;; position, including inside the scalar tail.
+(def- nz-case-p ((dir str) (z i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (f (write-pq dir (cat "nz-" (str z) ".parquet") sc (nz-rows 20 z 0 (pvec-empty)) 1000 0)))
+    (all-ok
+      (list
+        (check (cat "negzero z=" (str z) ": zone parity, flags included") (zone-eq-p f))
+        (check (cat "negzero z=" (str z) ": COUNT(f)")
+               (same-124-p f "(query :from t :select ((count f)))"))))))
+
+(def- nz-sweep-p ((dir str) (z i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (fx>= z 20) t (and (nz-case-p dir z) (nz-sweep-p dir (fx+ z 1)))))
+
+;; An LCG step; state stays below 2^32 so the multiply stays inside fixnum range.
+(def- rnd-next ((s i64)) -> i64 (fxmod (+ (* 1664525 s) 1013904223) 4294967296))
+
+;; Rows (f, k) of n lanes of deterministic pseudo-random doubles in [0, 97), starting from state s0.
+(def- rnd-rows ((n i64) (s0 i64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (let ((s (rnd-next s0)))
+      (rnd-rows n s (fx+ i 1)
+                (pvec-push acc
+                  (s/dw-pvec-from-list
+                    (list (s/DwValF64 (f64* 97.0 (f64/ (f64 s) 4294967296.0))) (s/DwValI32 (fxmod i 2)))))))))
+
+;; Deterministic pseudo-random unsorted lanes at three sizes (above, at, and below the 8-lane word rounding).
+(def- rnd-case-p ((dir str) (nm str) (s0 i64) (n i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (f (write-pq dir (cat nm ".parquet") sc (rnd-rows n s0 0 (pvec-empty)) 1000 0)))
+    (all-ok
+      (list
+        (check (cat nm ": zone parity, flags included") (zone-eq-p f))
+        (check (cat nm ": MIN/MAX") (same-124-p f "(query :from t :select ((min f) (max f)))"))))))
+
+;; Rows (f, k) of n lanes alternating lo and hi.
+(def- alt-rows ((n i64) (lo f64) (hi f64) (i i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (alt-rows n lo hi (fx+ i 1)
+              (pvec-push acc (s/dw-pvec-from-list (list (s/DwValF64 (if (fx= (fxmod i 2) 0) lo hi)) (s/DwValI32 (fxmod i 2))))))))
+
+;; One claimed-footer fixture: values rows, footer claims [lo, hi]; zone must equal the rebuilt zone.
+(def- claim-case-p ((dir str) (nm str) (rows (pvec (pvec s/DwVal))) (lo f64) (hi f64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (f (write-pq-b dir (cat nm ".parquet") sc rows 1000 lo hi)))
+    (check (cat nm ": zone parity, flags included") (zone-eq-p f))))
+
+;; Every length 8..24: footers claiming a bound no value has (below the min, above the max, only in the tail,
+;; nowhere), each compared with the rebuilt zone; honest controls included.
+(def- claim-sweep-p ((dir str) (n i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((a01 (alt-rows n 0.0 1.0 0 (pvec-empty)))
+         (a12 (alt-rows n 1.0 2.0 0 (pvec-empty)))
+         (asc (asc-rows n 0 (pvec-empty))))
+    (if (fx> n 24)
+      t
+      (all-ok
+        (list
+          (claim-case-p dir (cat "c" (str n) "-a01-ok") a01 0.0 1.0)
+          (claim-case-p dir (cat "c" (str n) "-a01-max-nowhere") a01 0.0 2.0)
+          (claim-case-p dir (cat "c" (str n) "-a01-min-below") a01 (- 0.0 1.0) 1.0)
+          (claim-case-p dir (cat "c" (str n) "-a01-wide") a01 (- 0.0 1.0) 2.0)
+          (claim-case-p dir (cat "c" (str n) "-a12-ok") a12 1.0 2.0)
+          (claim-case-p dir (cat "c" (str n) "-a12-min-nowhere") a12 0.0 2.0)
+          (claim-case-p dir (cat "c" (str n) "-a12-max-above") a12 1.0 3.0)
+          (claim-case-p dir (cat "c" (str n) "-a12-wide") a12 0.0 3.0)
+          (claim-case-p dir (cat "c" (str n) "-asc-ok") asc 1.0 (f64 n))
+          (claim-case-p dir (cat "c" (str n) "-asc-min-below") asc 0.0 (f64 n))
+          (claim-case-p dir (cat "c" (str n) "-asc-max-above") asc 1.0 (f64 (+ n 1)))
+          (claim-case-p dir (cat "c" (str n) "-asc-tail-only") asc (f64 n) (f64 (+ n 1)))
+          (claim-case-p dir (cat "c" (str n) "-asc-wide") asc 0.0 (f64 (+ n 1)))
+          (claim-sweep-p dir (fx+ n 1)))))))
+
+;; The two minimal cases: nine values alternating 0.0/1.0 with a [0.0, 2.0] footer (2.0 nowhere),
+;; ten values alternating 1.0/2.0 with the same footer (0.0 nowhere).
+(def- test-f64-claimed-absent ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (a9 (write-pq-b dir "claim-a9.parquet" sc (alt-rows 9 0.0 1.0 0 (pvec-empty)) 1000 0.0 2.0))
+         (b10 (write-pq-b dir "claim-b10.parquet" sc (alt-rows 10 1.0 2.0 0 (pvec-empty)) 1000 0.0 2.0)))
+    (all-ok
+      (list
+        (check "[0,2] over nine 0/1 values: zone parity, flags included" (zone-eq-p a9))
+        (check "[0,2] over nine 0/1 values: MIN/MAX" (same-124-p a9 "(query :from t :select ((min f) (max f)))"))
+        (check "[0,2] over ten 1/2 values: zone parity, flags included" (zone-eq-p b10))
+        (check "[0,2] over ten 1/2 values: MIN/MAX" (same-124-p b10 "(query :from t :select ((min f) (max f)))"))
+        (claim-sweep-p dir 8)))))
+
+;; +Inf and -Inf lanes in the scalar tail (i = 17 and 18 of 20 lanes) behind an honest footer.
+(def- test-f64-inf-tail ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (inf (f64/ 4.0 0.0))
+         (rows (plain-rows
+                 (s/dw-pvec-from-list (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 1.5 2.5 3.5 4.5 5.5 6.5 inf (- 0.0 inf) 8.5 9.5))
+                 0 20 (pvec-empty)))
+         (z (write-pq dir "inftail.parquet" sc rows 1000 0)))
+    (all-ok
+      (list
+        (check "inf in tail: zone parity, flags included" (zone-eq-p z))
+        (check "inf in tail: MIN/MAX" (same-124-p z "(query :from t :select ((min f) (max f)))"))))))
+
+(def- test-f64-sortedness ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (schema-of (list (s/make-dwcoldef "f" (s/DwF64) nil) (s/make-dwcoldef "k" (s/DwI32) nil))))
+         (a9 (write-pq dir "asc9.parquet" sc (asc-rows 9 0 (pvec-empty)) 1000 0))
+         (a15 (write-pq dir "asc15.parquet" sc (asc-rows 15 0 (pvec-empty)) 1000 0))
+         (a1m (write-pq dir "asc1m.parquet" sc (asc-rows 1000001 0 (pvec-empty)) 65536 0)))
+    (all-ok
+      (list
+        (test-f64-sorted dir)
+        (swap-sweep-p dir 0)
+        (nz-sweep-p dir 0)
+        (rnd-case-p dir "rnd-s1" 1 40)
+        (rnd-case-p dir "rnd-s7" 7 16)
+        (rnd-case-p dir "rnd-s12345" 12345 17)
+        (check "ascending n=9 (tail attains max): zone parity, flags included" (zone-eq-p a9))
+        (check "ascending n=9: MIN/MAX" (same-124-p a9 "(query :from t :select ((min f) (max f)))"))
+        (check "ascending n=15 (tail attains max): zone parity, flags included" (zone-eq-p a15))
+        (check "ascending n=15: MIN/MAX" (same-124-p a15 "(query :from t :select ((min f) (max f)))"))
+        (check "ascending n=1000001 (tail attains max): zone parity, flags included" (zone-eq-last-p a1m))
+        (check "ascending n=1000001: MIN/MAX" (same-124-p a1m "(query :from t :select ((min f) (max f)))"))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try !exec)
+  (sh/with-temp-dir "alien_dw_w16_f64_zone"
+    (lambda ((dir str)) -> i64
+      (if (all-ok (list (f64-suite dir "normal" (list 10.25 3.75 -0.75 1.25 9.0 0.25 5.5) 60 t)
+                        (test-f64-special dir)
+                        (test-f64-const dir)
+                        (test-f64-tail dir)
+                        (test-f64-nan-tail dir)
+                        (test-f64-f32 dir)
+                        (test-f64-null-zero dir)
+                        (test-f64-neg-zero dir)
+                        (test-f64-neg-zero-tail dir)
+                        (test-f64-neg-zero-pair dir)
+                        (test-f64-oob-full dir)
+                        (test-f64-attained dir)
+                        (test-f64-sortedness dir)
+                        (test-f64-claimed-absent dir)
+                        (test-f64-inf-tail dir)))
+        (progn (print "DW_W16_F64_ZONE_OK") 0)
+        (error "DW_W16_F64_ZONE_FAILED")))))

@@ -5,7 +5,6 @@
 ;;;   3. Sound 3VL row-group min/max/null-count predicate pruning via dw.codec_parquet
 ;;;   4. Exact plan column-projection extraction + batched io_uring byte-range reads (uring-ring-pread-u8)
 ;;;   5. Multi-core pmap parallel decode + direct Wave 8A fused AlienQL execution (aql_exec_par)
-
 (module dw.parquet_scan
   (export
     DwParquetScanStats make-dwparquetscanstats
@@ -17,7 +16,6 @@
     dw-parquet-query-file
     dw-parquet-query-file-stats
     dw-iceberg-query-files)
-
   (import result :as res)
   (import data.thrift_compact :as tc)
   (import data.parquet :as pq)
@@ -36,7 +34,6 @@
   (import dw.aql_exec_par :as apar)
   (import dw.codec_parquet :as cpq)
   (import dw.parquet_footer_fast :as pff)
-
   ;; Observability stats for direct-on-Parquet pushdown queries.
   (struct DwParquetScanStats
     (total-rgs i64)
@@ -47,7 +44,6 @@
     (footer-only bool))
 
   (def- u8->str ((u u8-vec)) -> str (bytes-from-tvec u 0 (u8-vec-len u)))
-
   (def- safe-open-ro ((path str)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
     (match (res/from-try (xa-try (lambda () -> i64 (fd-open path 64 0))))
       ((res/Err msg) (res/Err (s/DwErrIo (cat "parquet open failed: " msg))))
@@ -146,19 +142,15 @@
   ;; ---------------------------------------------------------------------------
   ;; Plan Column Reference Extraction (for Byte-Range Column Projection Pushdown!)
   ;; ---------------------------------------------------------------------------
-
   ;; Mark column ci in bitmask m when 0 <= ci < nc.
   (def- add-col-mark ((ci i64) (nc i64) (m !u8-vec)) -> !u8-vec
     (if (and (fx>= ci 0) (fx< ci nc)) (u8-vec-set m ci 1) m))
-
-  ;; Mark columns referenced in DwExpr e in O(1) Wasm32 call stack.
+  ;; Mark columns referenced in DwExpr e or DwPred pr in O(1) Wasm32 call stack.
   (def- mark-expr-cols ((e p/DwExpr) (nc i64) (m !u8-vec)) -> !u8-vec
     (au/dw-mark-expr-cols e nc m))
-
   ;; Mark columns referenced in DwPred pr in O(1) Wasm32 call stack.
   (def- mark-pred-cols ((pr p/DwPred) (nc i64) (m !u8-vec)) -> !u8-vec
     (au/dw-mark-pred-cols pr nc m))
-
   (def- mark-i64-pvec ((vs (pvec i64)) (i i64) (n i64) (nc i64) (m !u8-vec)) -> !u8-vec
     (if (fx>= i n) m (mark-i64-pvec vs (fx+ i 1) n nc (add-col-mark (pvec-ref vs i) nc m))))
 
@@ -746,8 +738,63 @@
            (want (fx- (fxshl 1 r) 1)))
       (and (fx= (fx- (u8-vec-sum m) tail) (fx* 255 full)) (fx= (fxand tail want) want))))
 
-  ;; True iff every lane of an integer chunk lies in [lo, hi] (NULL lanes hold 0, so a zone that excludes 0 sends a
-  ;; nullable chunk to the exact rebuild); other chunk kinds pass. i32 lanes use the vectorized range mask.
+  (def- f64-lane-in-zone-p ((x f64) (mn f64) (mx f64)) -> bool
+    (and (or (f64> x mn) (f64= x mn)) (or (f64< x mx) (f64= x mx))))
+
+  ;; True iff every tail lane d[i..n) lies in [mn, mx] under ordered comparisons (false on NaN).
+  (def- f64-tail-lanes-in-zone-p ((d f64-vec) (i i64) (n i64) (mn f64) (mx f64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((f64-lane-in-zone-p (f64-vec-ref d i) mn mx)
+       (f64-tail-lanes-in-zone-p d (fx+ i 1) n mn mx))
+      (t nil)))
+
+  ;; One lane of the public-flag scan of the proven-finite run d[i..n), accumulating flags like dw-zone-build-f64.
+  (def- f64-lane-flag-step ((d f64-vec) (i i64) (n i64) (prev f64) (asc bool) (desc bool) (fl i64)) -> i64
+    (if (fx>= i n)
+      (fxor fl (fxor (if asc 1 0) (if desc 2 0)))
+      (let* ((x (f64-vec-ref d i)) (fl2 (fxor fl (if (s/dw-f64-neg-zero-p x) 8 0))) (cx (s/dw-f64-canon x)))
+        (f64-lane-flag-step d (fx+ i 1) n cx (and asc (fx<= (s/dw-f64-cmp-total (s/dw-f64-canon prev) cx) 0)) (and desc (fx>= (s/dw-f64-cmp-total (s/dw-f64-canon prev) cx) 0)) fl2))))
+  ;; Flag bits (asc 1, desc 2, neg-zero 8) of one column already proven finite by f64-lanes-valid-p. The step
+  ;; starts on lane 0 against itself, so the first lane's neg-zero bit is recorded exactly once.
+  (def- f64-proof-flags ((d f64-vec)) -> i64
+    (let ((n (f64-vec-len d)))
+      (if (fx= n 0)
+        0
+        (f64-lane-flag-step d 0 n (f64-vec-ref d 0) t t 0))))
+
+  ;; f64-lanes-valid-p: contained + both bounds attained. f64-vec-mask-filter covers only full 8-lane words, so
+  ;; the tail is scalar; NaN/Inf lanes, a wider footer, or a forged narrower zone all fail, and corner probes
+  ;; reject lies in O(1) work while the masks scan every lane. A footer only slightly too wide still passes the probes and runs
+  ;; the full containment mask (linear time) before the attainment mask refuses it and the zone rebuilds, so it
+  ;; costs one extra SIMD pass plus the rebuild.
+  (def- f64-lanes-valid-p ((d f64-vec) (mn f64) (mx f64)) -> bool
+    (let ((n (f64-vec-len d)))
+      (and (fx>= n 8)
+           (f64-lane-in-zone-p (f64-vec-ref d 0) mn mx)
+           (f64-lane-in-zone-p (f64-vec-ref d (fx- n 1)) mn mx)
+           (let* ((nb (fx/ n 8)) (nw (fx* nb 8)) (ones (u8-vec-make nb 255)))
+             (and (f64-tail-lanes-in-zone-p d nw n mn mx)
+                  (mask-full-p (f64-vec-mask-filter d ones 0 0 mn mx) nw)
+                  (not (mask-full-p (f64-vec-mask-filter d ones 0 2 mn mx) nw))
+                  (not (mask-full-p (f64-vec-mask-filter d ones 0 1 mn mx) nw)))))))
+
+  ;; The validated footer FltZone: canonicalize -0.0 -> 0.0 like dw-zone-build-f64, fin-cnt = nn, nan-cnt = 0
+  ;; (no NaN lanes), ALL-NOT-NULL only; sorted/has-neg-zero come from f64-proof-flags over the proven-finite lanes,
+  ;; identical to the dw-zone-build-col flags of the same column, so query answers are unchanged.
+  (def- reconcile-flt ((col c/DwColChunk) (mn f64) (mx f64) (nn i64) (nl i64)) -> c/DwZoneMap
+    (cond
+      ((or (f64= mn (- 0.0 1.0e308)) (f64= mx 1.0e308)) (c/dw-zone-build-col col))  ;; no-stats sentinel first
+      ((not (fx= nl 0)) (c/dw-zone-build-col col))
+      ((and (s/dw-f64-finite-p mn) (s/dw-f64-finite-p mx)
+            (match col ((c/ChunkF64 d _) (f64-lanes-valid-p d mn mx)) (_ nil)))
+       (match col
+         ((c/ChunkF64 d _) (c/FltZone (s/dw-f64-canon mn) (s/dw-f64-canon mx) nn nl 0
+                                       (fxor (f64-proof-flags d) (c/ZM-FLAG-ALL-NOT-NULL))))
+         (_ (c/dw-zone-build-col col))))
+      (t (c/dw-zone-build-col col))))
+
+  ;; True iff every lane of an integer chunk lies in [lo, hi] (NULL lanes hold 0, so a zone excluding 0 rebuilds; i32 uses the vectorized range mask).
   (def- int-lanes-in-zone-p ((col c/DwColChunk) (lo i64) (hi i64)) -> bool
     (match col
       ((c/ChunkI32 d _)
@@ -779,7 +826,7 @@
               (t (c/IntZone lo hi nn nl f)))))
         ((c/FltZone mn mx _ _ _ f)
           (cond
-            (full (c/dw-zone-build-col col))
+            (full (reconcile-flt col mn mx nn nl))
             ((fx> nn 0)
              (c/FltZone mn mx nn nl 1 (fxor f (c/ZM-FLAG-HAS-NAN))))
             (t (c/FltZone mn mx 0 nl 0 f))))

@@ -9945,7 +9945,12 @@
       (rat run-pure-a64 "dw_w6d_r58" "tests/dw/dw_w6d_r58_regress_test.aln")
       (ra run-modes "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_w8b footer-trust regressions --strict-types" "tests/dw/dw_w8b_footer_trust_test.aln" ("--strict-types")
-        "DW_W8B_FOOTER_OK ALL_TESTS_PASSED" all)))
+        "DW_W8B_FOOTER_OK ALL_TESTS_PASSED" all)
+      (ra run-modes-call "dw_w16 f64 footer-zone fast path --strict-types" "tests/dw/dw_w16_parquet_f64_zone_test.aln" ("--strict-types")
+        "xa-cli-main" nil "DW_W16_F64_ZONE_OK" all)
+      (rat run-a64-file nil "[SKIP] dw_w16 aarch64 -O2: qemu-aarch64 not found" "dw_w16_a64" "dw_w16 build aarch64 -O2"
+        ("-O2" "--target" "aarch64-linux" "--strict-types") "tests/dw/dw_w16_parquet_f64_zone_test.aln"
+        "dw_w16 aarch64 -O2 (qemu-aarch64)" "xa-cli-main" "DW_W16_F64_ZONE_OK")))
     (sec (list "dw" "dw_lake" "dw_lake_b") '((rat run-dw-a64 "dw_w8b_footer" "tests/dw/dw_w8b_footer_trust_test.aln" "DW_W8B_FOOTER_OK ALL_TESTS_PASSED")
       (ra run-modes "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (o2))
       (ra run-modes "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
