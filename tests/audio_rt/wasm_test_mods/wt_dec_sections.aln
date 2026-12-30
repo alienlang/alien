@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/wasm_test_mods/wt_dec_sections.aln -- header, section ordering, and decoder ceiling checks for tests/audio_rt/compiler/wasm_test.aln.
 
 (module wasm_test_mods.wt_dec_sections
-  (export one-func sec secs-say sections-ok header-bytes-ok section-rules-ok decoder-ceilings-ok)
+  (export one-func sec secs-say sections-ok header-bytes-ok section-rules-ok decoder-ceilings-ok names-and-kinds-ok)
   (import result :as res)
   (import audio_rt.wasm_enc :as we)
   (import audio_rt.wasm_dec :as wd)
@@ -134,4 +134,22 @@
         ((secs-say (sec 10 (list 1 193 159 171 3)) "wasm_dec: code body exceeds 7000000-byte engine ceiling") "a 7000001-byte body")
         ((secs-ok (nop-code 500000)) "500000 instructions")
         ((secs-say (nop-code 500001) "wasm_dec: instruction count exceeds 500000 ceiling") "500001 instructions"))))
+
+  ;; In the Core 2.0 binary format, a custom section starts with a UTF-8 name, and an export kind is at most 3.
+  (def names-and-kinds-ok () -> bool
+    (let ((kind (lambda ((k i64)) -> str (sec 7 (list 1 1 97 k 0))))
+          (bad-name (lambda ((secs str) (what str)) -> bool
+                      (secs-say secs (cat "wasm: malformed: " what " (custom section name at offset 10)")))))
+      (bool-cases req
+        ((secs-ok (sec 0 (list 0))) "a custom section with an empty name")
+        ((secs-ok (sec 0 (list 2 195 169 255 192))) "free bytes after a custom section name")
+        ((funcall bad-name (sec 0 nil) "unexpected end") "a custom section without a name")
+        ((funcall bad-name (cat (sec 0 (list 2 97)) "a") "unexpected end") "a name that runs past its section")
+        ((funcall bad-name (sec 0 (list 2 192 128)) "malformed UTF-8 encoding") "an overlong UTF-8 name")
+        ((funcall bad-name (sec 0 (list 128 128 128 128 128 0)) "integer representation too long")
+         "a 6-byte name length")
+        ((secs-ok (funcall kind 0)) "a function export") ((secs-ok (funcall kind 1)) "a table export")
+        ((secs-ok (funcall kind 2)) "a memory export") ((secs-ok (funcall kind 3)) "a global export")
+        ((secs-say (funcall kind 4) "wasm_dec: malformed export kind 4") "export kind 4")
+        ((secs-say (funcall kind 255) "wasm_dec: malformed export kind 255") "export kind 255"))))
 )

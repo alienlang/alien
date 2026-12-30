@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/wasm_test_mods/wt_dec_forms.aln -- instruction, core form, and prefixed form decoder checks for tests/audio_rt/compiler/wasm_test.aln.
 
 (module wasm_test_mods.wt_dec_forms
-  (export insn-edges-ok t-wasm-dec-edges-extra core-forms-ok prefixed-forms-ok)
+  (export insn-edges-ok t-wasm-dec-edges-extra core-forms-ok prefixed-forms-ok skipped-immediates-ok immediate-rules-ok)
   (import result :as res)
   (import audio_rt.wasm_dec :as wd)
   (import compiler.check_helpers :only (bool-cases must-ok bytes-of))
@@ -37,7 +37,7 @@
         ((list 253 21 0 253 34 1 253 35) (list (wd/WiSimdLane 21 0) (wd/WiSimdLane 34 1) (wd/WiSimdOp 35)))
         ((list 253 255 1 253 128 2) (list (wd/WiSimdOp 255) (wd/WiUnknown 253)))
         ((list 254 16 2 4 254 23 2 8) (list (wd/WiAtomicLoad 2 4) (wd/WiAtomicStore 2 8)))
-        ((list 252 7 252 8) (list (wd/WiTruncSat 7) (wd/WiUnknown 252))))
+        ((list 252 7 252 18) (list (wd/WiTruncSat 7) (wd/WiUnknown 252))))
       (bool-cases body-refused
         ((list 40 64 0)) ((list 54 64 0)) ((list 253 0 64 0)) ((list 254 16 64 0)) ;; bit 6 selects a memory index
         ((list 65 128 128 128 128 8)) ((list 40)) ((list 253 12 0 0)) ((list 4 112)))))
@@ -89,4 +89,42 @@
         ((list 254 17 3 8 254 24 3 130 1 1) (list (wd/WiAtomicOther 17) (wd/WiAtomicOther 24) (wd/WiNop))))
       ;; A lane access whose lane byte is missing runs past the body.
       (secs-say (sec 10 (list 1 5 0 253 84 0 0)) "wasm: malformed: unexpected end (instruction at offset 13)")))
+
+  ;; Reference, table, and bulk memory instructions of Core 2.0 are not supported, but they still consume their
+  ;; immediates, so the nop (1) after each one decodes as a nop. Here 130 1 is the index 130, and the indexes 2
+  ;; and 65 are also opcodes with an immediate, so a reader that takes a wrong number of bytes changes the row.
+  (def skipped-immediates-ok () -> bool
+    (bool-cases (lambda ((want i64) (bs (list i64))) -> bool
+                  (decodes-to (append bs (list 1)) (list (wd/WiUnknown want) (wd/WiNop))))
+      ;; table.get, table.set, ref.null of funcref and externref, ref.is_null, and ref.func.
+      (37 (list 37 2)) (37 (list 37 130 1)) (38 (list 38 65)) (208 (list 208 112)) (208 (list 208 111))
+      (209 (list 209)) (210 (list 210 2)) (210 (list 210 130 1))
+      ;; memory.init, data.drop, memory.copy, and memory.fill.
+      (252 (list 252 8 2 0)) (252 (list 252 8 130 1 0)) (252 (list 252 9 2)) (252 (list 252 10 0 0))
+      (252 (list 252 11 0))
+      ;; table.init, elem.drop, table.copy, table.grow, table.size, and table.fill, then an unassigned number.
+      (252 (list 252 12 2 65)) (252 (list 252 12 130 1 2)) (252 (list 252 13 2)) (252 (list 252 14 65 2))
+      (252 (list 252 15 2)) (252 (list 252 16 65)) (252 (list 252 17 130 1)) (252 (list 252 18))))
+
+  ;; Reserved bytes are 0, a reference type is 0x70 or 0x6F, a typed select has exactly one type, and no
+  ;; immediate may run past its body.
+  (def immediate-rules-ok () -> bool
+    (and
+      ;; One type, counted by a two-byte LEB128.
+      (decodes-to (list 28 129 0 125 1) (list (wd/WiSelect) (wd/WiNop)))
+      (bool-cases body-refused
+        ((list 252 8 0 1)) ((list 252 10 1 0)) ((list 252 10 0 1)) ((list 252 11 1)) ((list 254 3 1))
+        ((list 208 64)) ((list 208 127)) ((list 28 0)) ((list 28 2 127 127)))
+      ;; n counts the empty locals and the bytes bs, so the body ends inside the immediates of its instruction.
+      (bool-cases (lambda ((n i64) (bs (list i64))) -> bool
+                    (secs-say (sec 10 (cons 1 (cons n (cons 0 bs))))
+                              "wasm: malformed: unexpected end (instruction at offset 13)"))
+        (2 (list 37)) (3 (list 210 130)) (2 (list 208)) (3 (list 252 8)) (4 (list 252 8 0)) (4 (list 252 10 0))
+        (3 (list 252 11)) (4 (list 252 12 0)) (3 (list 252 17)) (3 (list 254 3)) (2 (list 63))
+        (3 (list 28 1)))
+      ;; A non-zero reserved byte has its own diagnostic, not the reference-type one.
+      (bool-cases (lambda ((bs (list i64))) -> bool
+                    (secs-say (sec 10 (cons 1 (cons (fx+ 1 (len bs)) (cons 0 bs))))
+                              "wasm: malformed: non-zero reserved byte (instruction at offset 13)"))
+        ((list 252 8 0 1)) ((list 254 3 1 11)) ((list 63 1)) ((list 64 1)))))
 )

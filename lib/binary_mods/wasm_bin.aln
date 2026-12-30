@@ -17,7 +17,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Binary reader (results pair a value with the next offset; a negative offset is an error code:
   ;; -1 unexpected end, -2 overlong LEB128, -3 unused bits set, -4 bad UTF-8, -5 bad value type,
-  ;; -6 count over limit, -7 unsupported value type)
+  ;; -6 count over limit, -7 unsupported value type, -12 non-zero reserved byte)
   ;; ---------------------------------------------------------------------------
 
   ;; Diagnostic for a negative reader offset while reading what at p.
@@ -30,6 +30,7 @@
            (-6 "wasm: malformed: too many entries")
            (-7 "wasm: unsupported: reference or GC value type")
            (-11 "wasm: unsupported: SIMD constant expression")
+           (-12 "wasm: malformed: non-zero reserved byte")
            (else "wasm: malformed: unexpected end"))
          " (" what " at offset " (str p) ")"))
 
