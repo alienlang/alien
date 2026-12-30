@@ -5,7 +5,7 @@ target, that runs `build/alien-run` with safe flags and the test file as its las
 adds where it finds qemu-aarch64). It follows no runner, script or compiled program, and reads no CI workflow.
 
 This page names each test file, fixture folder and library section that `tools/ci/make_test_allowlist.sexp` lists as
-`optional`: 2942 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
+`optional`: 2944 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
 listing only says that the gate cannot prove it, so it is no evidence that they run or pass. The usage line of a
 file, or the runner in its folder, says how to run it.
 
@@ -2035,6 +2035,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/multi_target/win64_parity_ext3/win64_cache_proxy_status_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_codec_emit_datalog_bm_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_common_util_p1b_ptx_parity_test.aln`
+- `tests/multi_target/win64_parity_ext3/win64_cors_checked_cache_control_checked_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_cose_tar_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_css_color_ui_access_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_data_uri_server_timing_parity_test.aln`
@@ -2046,6 +2047,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/multi_target/win64_parity_ext3/win64_graph_bucket_sm90a_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_graphql_yaml_checked_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_ical_iban_checked_parity_test.aln`
+- `tests/multi_target/win64_parity_ext3/win64_logfmt_semver_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_md_toks_compress_stream_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_netstring_base58_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_nmea_modbus_checked_parity_test.aln`
