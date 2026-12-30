@@ -11,7 +11,7 @@
   (import web.compress_req :as creq)
   (import w8_brotli_pure_mods.brotli_fixtures :only (chk hx sample-plain sample-br))
 
-  ;; Verify web.compress_static verified br registration and web.compress_req opt-in br decoding (§6.4).
+  ;; Verify web.compress_static verified br registration and web.compress_req opt-in br decoding (section 6.4).
   (def test-br-wiring ((d br/BrotliDict)) -> bool
     (let* ((plain (sample-plain))
            (br-ok (sample-br))

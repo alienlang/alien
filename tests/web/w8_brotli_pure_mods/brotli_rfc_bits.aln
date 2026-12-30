@@ -41,12 +41,12 @@
               (match (br/brotli-decompress-limits d (hx "11df") 1024 16777216)
                 ((br/BrotliCorrupt _) t) (_ nil)))
          (chk "metadata ok" (equal (br/brotli-decompress-limits d (hx "2c0158595a03") 1024 65536) (br/BrotliOk "")))
-         ;; RFC 7932 §10: an ISLAST metadata meta-block ends the stream, as in the reference decoder.
+         ;; RFC 7932 section 10: an ISLAST metadata meta-block ends the stream, as in the reference decoder.
          (chk "metadata in last ok" (equal (br/brotli-decompress-limits d (hx "1a") 1024 65536) (br/BrotliOk "")))
          (chk "uncompressed then metadata in last" (equal (br/brotli-decompress-limits d (hx "20001078797a2d0000") 1024 65536)
                                                      (br/BrotliOk "xyz")))
          (chk "metadata in last trailing" (equal (br/brotli-decompress-limits d (hx "1a00") 1024 65536) (br/BrotliTrailing)))
-         ;; RFC 7932 §3.5: complex data-code lengths must fill the Kraft space; one symbol needs the simple form.
+         ;; RFC 7932 section 3.5: complex data-code lengths must fill the Kraft space; one symbol needs the simple form.
          (chk "simple 1-symbol literal ok" (equal (br/brotli-decompress-limits d (hx "020000004450201000") 1024 65536)
                                              (br/BrotliOk "A")))
          (chk "complex 1-symbol literal corrupt" (match (br/brotli-decompress-limits d (hx "0200000070005cb7e90b040200") 1024 65536)

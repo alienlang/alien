@@ -5,7 +5,7 @@
   (import brotli :as br)
   (import w8_brotli_pure_mods.brotli_fixtures :only (chk hx sample-br))
 
-  ;; Verify strict Wave 8 §6.3 outcome precedence, work budgets, and lowered-cap Stage (a)/(b) aux checks.
+  ;; Verify strict Wave 8 section 6.3 outcome precedence, work budgets, and lowered-cap Stage (a)/(b) aux checks.
   (def test-precedence-and-aux-caps ((d br/BrotliDict)) -> bool
     (let ((sub15 (hx "020000005055445555482c6a1e593d7bff81480000"))
           (corrupt-cl (hx "0200000050554455554808"))
