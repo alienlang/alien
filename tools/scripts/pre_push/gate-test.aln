@@ -51,6 +51,7 @@
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
 ;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
 ;; `("tmp" DIR BASE)` runs only the helper for documentation links on a push, with the TMPDIR .git/DIR of the repository.
+;; `("in" DIR ARG...)` runs the compiled gate in a repository below .git/DIR, for object formats the prepared repository can't have.
 ;; `("quiet" ARG...)` exits with 97 when the gate warns about the Tier 1 list of the trusted ref.
 ;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
 ;; line feeds and printable ASCII, and with 98 when a line about a co-author has more than 120 characters.
@@ -63,6 +64,8 @@
     ((equal (car args) "same")
      (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
              (append gate (cdr args))))
+    ((equal (car args) "in")
+     (append (list "/bin/sh" "-c" (cat "cd '" td "/.git/" (cadr args) "' && exec \"$@\"") "sh") (cons prog (cddr args))))
     ((equal (car args) "quiet")
      (append (list "/bin/sh" "-c" "r=0; o=$(\"$@\" 2>&1) || r=$?; echo \"$o\"; case $o in *'[WARN] trusted'*) r=97;; esac; exit $r" "sh") (cons prog (cdr args))))
     ((equal (car args) "tmp")
@@ -350,7 +353,10 @@
 (def- fallback-cases () -> (list any)
   (let ((setup "new m0; mkdir -p src; echo '(def g () -> i64 1)' > src/g.aln; ")
         (two "Reviewed-By: panel-b, panel-d (0C/0H/0M/0L)")
-        (ban "public commits must not include Reviewed-By: or provider trailers; Tier 3"))
+        (ban "public commits must not include Reviewed-By: or provider trailers; Tier 3")
+        ;; The topic's old tip stays the base after the topic moves over a landed legacy trailer.
+        (legacy "new m0; echo old > old.txt; ci old; g tag -f oldtip; new m0; echo '(def l () -> i64 1)' > a/l.aln; ci landed \"$banned\"; g tag -f landed; ")
+        (banned "public commits must not include Reviewed-By: or provider trailers"))
     (list
       (vec "a clean Tier 3 commit passes" (cat setup "ci f") (to-pr "m0" nil) 0 "0 violations")
       (vec "two reviews without fallback fail" (cat setup "ci f '" two "'") (to-pr "m0" nil) 1 ban)
@@ -392,7 +398,32 @@
            (cat setup "ci f '" two "\nProvider-Block-Fallback:panel-c'") (to-pr "m0" nil) 1 ban)
       (vec "a whitespace-only fallback continuation fails"
            (cat setup "g add -A; printf '%s\\n' f '' '" two "' 'Provider-Block-Fallback: panel-c' ' ' | g commit -q --cleanup=verbatim -F -")
-           (to-pr "m0" nil) 1 ban))))
+           (to-pr "m0" nil) 1 ban)
+      (vec "a topic rebased over a landed legacy trailer passes, however old its remote tip is"
+           (cat legacy "echo '(def g () -> i64 1)' > a/g.aln; ci topic")
+           (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 0 "0 violations")
+      (vec "its own unlanded trailer still fails under --skip-review-trailer"
+           "echo '(def h () -> i64 1)' > a/h.aln; ci topic \"$banned\""
+           (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 banned)
+      (vec "and the same unlanded trailer fails for a pull request" "true"
+           (list "--base" "landed" "--head" "HEAD" "--trusted-ref" "landed" "--pr") 1 banned)
+      (vec "and on a fast-forward push to main" "true"
+           (list "--base" "landed" "--head" "HEAD" "--trusted-ref" "landed" "--require-ff") 1 banned)
+      (vec "a banned trailer on a merged side branch fails"
+           "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -b side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side \"$banned\"; g checkout -q work; g merge -q --no-ff -m m side; g branch -q -D side"
+           (topic "m0") 1 banned)
+      (vec "a banned trailer on the merge commit itself fails"
+           "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -b side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-ff -m \"$(printf 'm\n\n%s' \"$banned\")\" side; g branch -q -D side"
+           (topic "m0") 1 banned)
+      (vec "a banned trailer on an orphan root merged in fails"
+           "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; o=$(printf 'o\n\n%s\n' \"$banned\" | g commit-tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904); g merge -q --allow-unrelated-histories --no-ff -m m $o"
+           (topic "m0") 1 banned)
+      ;; Once the head itself has landed, the whole range is audited again, just as the co-author and OS checks do.
+      (vec "a landed head is audited for every public trailer in its range"
+           "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a \"$banned\"; echo '(def h () -> i64 1)' > a/h.aln; ci b 'Author-Families: panel-a'; echo '(def i () -> i64 1)' > a/i.aln; ci c 'Provider-Block-Fallback: panel-b'"
+           (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "HEAD" "--skip-review-trailer") 1 "3 violation(s)")
+      (vec "and so is a head behind the trusted tip" "true"
+           (list "--base" "m0" "--head" "HEAD^" "--trusted-ref" "HEAD" "--skip-review-trailer") 1 "2 violation(s)"))))
 
 ;; The ban names the tier of lower-tier commits too, and a clean one passes at each of them.
 (def- fallback-lower-tier-cases () -> (list any)
@@ -1416,10 +1447,234 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
       (vec "a push that deletes the audit fails" (cat u "g rm -q tools/scripts/pre_push/check-os-audit.aln; ci d") (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/check-os-audit.aln")
       (vec "or its rules" (cat u "g rm -q lib/devtools/os_git_audit.aln; ci d") (to-main "m0") 1 "forbidden deletion of lib/devtools/os_git_audit.aln"))))
 
-;; Git transport files carry whole histories past the per-commit checks, so no mode may admit one that this push introduces.
-;; History the trusted ref already has is another matter: a topic rebased over it isn't blamed for its files.
-(def- transport-cases () -> (list any)
+;; A staged merge judges the entries of the merge commit it becomes, even when trusted history
+;; has since deleted or changed an older landed file that one parent's merge base still holds.
+(def- transport-older-cases ((landed str) (forbidden str) (introduced str)) -> (list any)
+  (let ((push (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "l2" "--skip-review-trailer"))
+        (del "g tag -f l1; g rm -q repo.bundle; ci l2; g tag -f l2; "))
+    (list
+    (vec "keeping a bundle trusted history deleted fails while staged"
+         (cat landed del "new l1; echo t > t.txt; ci topic; g tag -f topic1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle")
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and with the staged parents swapped" "new l2; g merge -q --no-commit --no-ff topic1; g checkout -q l1 -- repo.bundle"
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and as a committed merge" "new topic1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle; ci M" push 1 introduced)
+    (vec "and committed the other way round" "new l2; g merge -q --no-commit --no-ff topic1; g checkout -q l1 -- repo.bundle; ci M" push 1 introduced)
+    (vec "an unrelated staged edit over the older bundle still passes" "new topic1; echo z > z.txt; g add -A" (staged "l2") 0 "0 violations")
+    (vec "and its committed form passes too" "ci H" push 0 "0 violations")
+    (vec "keeping a bundle trusted history changed fails while staged"
+         (cat landed "g tag -f l1; echo y > repo.bundle; ci l2; g tag -f l2; new l1; echo t > t.txt; ci topic; g tag -f topic1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle")
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and with those staged parents swapped" "new l2; g merge -q --no-commit --no-ff topic1; g checkout -q l1 -- repo.bundle"
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and as a committed merge of the older entry" "new topic1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle; ci M" push 1 introduced)
+    (vec "and committed the other way round with the older entry" "new l2; g merge -q --no-commit --no-ff topic1; g checkout -q l1 -- repo.bundle; ci M" push 1 introduced)
+    (vec "keeping the trusted entry in that merge passes while staged" "new topic1; g merge -q --no-commit --no-ff l2" (staged "l2") 0 "0 violations")
+    (vec "and staged the other way round" "new l2; g merge -q --no-commit --no-ff topic1" (staged "l2") 0 "0 violations")
+    (vec "and committed" "new topic1; g merge -q --no-ff -m m l2" push 0 "0 violations")
+    (vec "and committed with its parents swapped" "new l2; g merge -q --no-ff -m m topic1" push 0 "0 violations")
+    (vec "merging the older landed parent itself fails while staged"
+         (cat landed del "new m0; echo t > t.txt; ci topic; g tag -f topic1; new l1; g merge -q --no-commit --no-ff topic1")
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and with the older parent second while staged" "new topic1; g merge -q --no-commit --no-ff l1"
+         (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and as a committed merge of the older parent" "new l1; g merge -q --no-ff -m m topic1" push 1 introduced)
+    (vec "and committed with the older parent second" "new topic1; g merge -q --no-ff -m m l1" push 1 introduced)
+    ;; Full history must still see an evil merge that a later treesame merge would simplify away.
+    (vec "a treesame merge doesn't hide an evil merge below the base"
+         (cat landed "g checkout -q -B s1 m0; echo '(def g () -> i64 1)' > a/g.aln; ci s1; g checkout -q -B s2 m0; echo '(def h () -> i64 1)' > a/h.aln; ci s2; g checkout -q s1; g merge -q --no-commit --no-ff s2; echo x > repo.bundle; ci evil; g tag -f mevil; g branch -q -D s2; new landed; g branch -q -D s1; g merge -q --no-ff -m m mevil; g tag -f oldtip; echo z > z.txt; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "nor does it with the treesame parents swapped" "new mevil; g merge -q --no-ff -m m landed; g tag -f oldtip; echo z > z.txt; ci H"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a merge state naming an ancestor that a merge already dropped excuses nothing"
+         (cat landed "g checkout -q -B s1 m0; echo '(def g () -> i64 1)' > a/g.aln; ci s1; new landed; g merge -q --no-commit --no-ff s1; g rm -q -f repo.bundle; ci drop; g branch -q -D s1; echo x > repo.bundle; g add repo.bundle; g rev-parse landed > \"$(g rev-parse --git-path MERGE_HEAD)\"")
+         (staged "landed") 1 (cat forbidden "repo.bundle")))))
+
+;; Entries no diff exposes, every criss-cross merge base, and the bases a staged merge needs.
+(def- transport-current-cases ((landed str) (forbidden str) (introduced str) (hint str)) -> (list any)
+  (let ((del "g tag -f l1; g rm -q repo.bundle; ci l2; g tag -f l2; ")
+        (mod "g tag -f l1; echo y > repo.bundle; ci l2; g tag -f l2; ")
+        (flip "new l1; echo f > f1.txt; ci t1; g tag -f t1; new l1; chmod 755 repo.bundle; ci m1; chmod 644 repo.bundle; ci m2; g tag -f t2; ")
+        (copy "new l1; echo '(def g () -> i64 1)' > a/g.aln; ci t1; g tag -f t1; new m0; echo x > repo.bundle; ci t2; g tag -f t2; ")
+        (old (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "l2" "--skip-review-trailer")))
+    (list
+    (vec "a mode flip no staged diff exposes fails after trusted deletion" (cat landed del flip "new t1; g merge -q --no-commit --no-ff t2") (staged "l2") 1 (cat forbidden "repo.bundle" hint "repo.bundle"))
+    (vec "and with those parents swapped" "new t2; g merge -q --no-commit --no-ff t1" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and below a clean child" "new t1; g merge -q --no-ff -m m t2; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below a clean child the other way" "new t2; g merge -q --no-ff -m m t1; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a mode flip no staged diff exposes fails after trusted modification" (cat landed mod flip "new t1; g merge -q --no-commit --no-ff t2") (staged "l2") 1 (cat forbidden "repo.bundle" hint "repo.bundle"))
+    (vec "and with those modified parents swapped" "new t2; g merge -q --no-commit --no-ff t1" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and below a clean child after modification" "new t1; g merge -q --no-ff -m m t2; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below a clean child after modification the other way" "new t2; g merge -q --no-ff -m m t1; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a linear drop and re-addition below the base fails after trusted deletion"
+         (cat landed del "new l1; g rm -q repo.bundle; ci d; echo x > repo.bundle; ci back; g tag -f oldtip; echo z > z.txt; ci H") old 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and while an unrelated edit is staged over it" "echo w > w.txt; g add -A" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "a linear mode flip below the base fails after trusted modification"
+         (cat landed mod "new l1; chmod 755 repo.bundle; ci m1; chmod 644 repo.bundle; ci m2; g tag -f oldtip; echo z > z.txt; ci H") old 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and while an unrelated edit is staged over that flip" "echo w > w.txt; g add -A" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "a copy laundered by an older parent fails while staged" (cat landed del copy "new t1; g merge -q --no-commit --no-ff t2") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and with the copy first while staged" "new t2; g merge -q --no-commit --no-ff t1" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and below a clean child after deletion" "new t2; g merge -q --no-ff -m m t1; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below a clean child with the older parent first" "new t1; g merge -q --no-ff -m m t2; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a copy laundered by an older parent fails after modification" (cat landed mod copy "new t1; g merge -q --no-commit --no-ff t2") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and with that copy first while staged" "new t2; g merge -q --no-commit --no-ff t1" (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "and below a clean child after that modification" "new t2; g merge -q --no-ff -m m t1; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below a clean child that way with the older parent first" "new t1; g merge -q --no-ff -m m t2; g tag -f oldtip; echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a staged merge keeping what one parent deleted fails"
+         (cat landed del "new l1; echo '(def g () -> i64 1)' > a/g.aln; ci t1; g tag -f t1; new l1; g rm -q repo.bundle; ci t2; g tag -f t2; new t1; g merge -q --no-commit --no-ff t2; g checkout -q l1 -- repo.bundle") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "a staged copy beside an older parent needs both merge bases" (cat landed del copy "new t1; g merge -q --no-commit --no-ff t2") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "two staged copies of the same bundle fail"
+         "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; new m0; echo y > b.bundle; ci s1; g tag -f s1; new m0; echo y > b.bundle; echo h > h.txt; ci s2; g tag -f s2; new s1; g merge -q --no-commit --no-ff s2" (staged "m0") 1 (cat forbidden "b.bundle"))
+    ;; Untouched slices, so only the parent or merge-base diff itself can expose these entries.
+    (vec "a bundle a merge parent quietly dropped can't return in a staged merge"
+         (cat landed del "g checkout -q -B s1 m0; echo h > h.txt; ci s; new l1; g merge -q --no-commit --no-ff s1; g rm -q -f repo.bundle; ci drop; g tag -f mdrop; g branch -q -D s1; new l1; echo t > t.txt; ci t1; g merge -q --no-commit --no-ff mdrop; g checkout -q l1 -- repo.bundle") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    (vec "a bundle restored by merging older history needs that parent's merge base"
+         (cat landed del "new l1; echo a > a.txt; ci l1a; g tag -f l1a; new l2; g merge -q --no-commit --no-ff l1a; g checkout -q l1 -- repo.bundle; ci back; g tag -f mh1; new l1; echo t > t.txt; ci t1; g merge -q --no-commit --no-ff mh1") (staged "l2") 1 (cat forbidden "repo.bundle"))
+    )))
+
+;; Criss-cross histories have two maximal merge bases, whichever side is newer.
+(def- transport-criss-cases ((landed str) (forbidden str) (introduced str)) -> (list any)
+  (let ((old (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "l3" "--skip-review-trailer"))
+        (a "export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z; ")
+        (b "export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; ")
+        (l2 "g rm -q repo.bundle; ci l2; g tag -f l2; ") (t1 "new l1; echo '(def g () -> i64 1)' > a/g.aln; ci t1; g tag -f t1; ")
+        (l3 "unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE; new l2; g merge -q --no-commit --no-ff t1; g rm -q -f --ignore-unmatch repo.bundle; ci l3; g tag -f l3; "))
+    (list
+    (vec "a criss-cross resurrection fails when the topic is newer" (cat landed "g tag -f l1; " a l2 b t1 l3 "new t1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle") (staged "l3") 1 (cat forbidden "repo.bundle"))
+    (vec "and as the merge itself" "ci M; g tag -f oldtip" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below its clean child" "echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a criss-cross resurrection fails when the deletion is newer" (cat landed "g tag -f l1; " b l2 a t1 l3 "new t1; g merge -q --no-commit --no-ff l2; g checkout -q l1 -- repo.bundle") (staged "l3") 1 (cat forbidden "repo.bundle"))
+    (vec "and as that merge itself" "ci M; g tag -f oldtip" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and below that clean child" "echo z > z.txt; ci H" old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "an honest criss-cross merge keeping the trusted deletion passes" "new t1; g merge -q --no-commit --no-ff l2; g rm -q -f --ignore-unmatch repo.bundle; ci M; echo z > z.txt; ci H"
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "l3" "--skip-review-trailer") 0 "0 violations"))))
+
+;; Cases where an unlanded touch, a signed commit, or pathspec magic decides the verdict.
+(def- transport-touch-cases ((landed str) (forbidden str) (introduced str) (hint str) (sig str)) -> (list any)
   (list
+    ;; Any unlanded touch refuses, in every parent order and however far trusted history has moved on.
+    (vec "a side-branch deletion refuses with the rebase hint"
+         (cat landed "echo 2 > two.txt; ci 2; g tag -f landed2; echo 3 > three.txt; ci 3; g tag -f landed3; g checkout -q -B side landed2; g rm -q repo.bundle; ci del; new landed2; echo '(def g () -> i64 1)' > a/g.aln; ci A; g merge -q --no-commit --no-ff side; g checkout -q HEAD -- repo.bundle; ci M; g tag -f oldtip; g branch -q -D side; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed2" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and trusted history moving on doesn't change that verdict" "true"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed3" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "the side-branch deletion refuses with its parents swapped"
+         (cat landed "echo '(def g () -> i64 1)' > a/g.aln; ci A; g tag -f A1; g checkout -q -B side landed; g rm -q repo.bundle; ci del; g merge -q --no-commit --no-ff A1; g checkout -q A1 -- repo.bundle; ci M; g tag -f oldtip; g checkout -q -B work HEAD; g branch -q -D side; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and while that deletion merge is still staged"
+         (cat landed "g checkout -q -B side landed; echo '(def h () -> i64 1)' > a/h.aln; g rm -q repo.bundle; ci del; new landed; echo '(def g () -> i64 1)' > a/g.aln; ci A; g merge -q --no-commit --no-ff side; g checkout -q HEAD -- repo.bundle; g branch -q -D side")
+         (staged "landed") 1 (cat forbidden "repo.bundle" hint "repo.bundle"))
+    (vec "two bundles deleted on different sides don't stay inherited"
+         (cat landed "echo y > other.bundle; ci more; g tag -f landed; g checkout -q -B s1 landed; g rm -q repo.bundle; ci d1; g checkout -q -B s2 landed; g rm -q other.bundle; ci d2; g checkout -q s1; g merge -q --no-commit --no-ff s2; g checkout -q landed -- repo.bundle other.bundle; ci M; g tag -f oldtip; g checkout -q -B work HEAD; g branch -q -D s1 s2; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "a topic that deleted it then merged newer trusted history refuses"
+         (cat landed "echo z > z.txt; ci more; g tag -f landed2; echo 3 > three.txt; ci 3; g tag -f landed3; new landed; g rm -q repo.bundle; ci del; g merge -q --no-commit --no-ff landed2; g checkout -q landed2 -- repo.bundle; ci M; g tag -f oldtip; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed2" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and that verdict is the same after trusted history moves on" "true"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed3" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "identical parents don't hide a restored mode flip"
+         (cat landed "echo 2 > two.txt; ci 2; g tag -f main2; new landed; chmod 755 repo.bundle; ci mode; chmod 644 repo.bundle; ci back; g tag -f topic1; g merge -q --no-ff -m m main2; g tag -f oldtip; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "main2" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "nor does swapping those identical parents"
+         "new main2; g merge -q --no-ff -m m topic1; g tag -f oldtip; echo '(def h () -> i64 1)' > a/h.aln; ci H"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "main2" "--skip-review-trailer") 1 (cat forbidden "repo.bundle" hint "repo.bundle") introduced)
+    (vec "and the staged form of that merge refuses too" "new topic1; g merge -q --no-commit --no-ff main2"
+         (staged "main2") 1 (cat forbidden "repo.bundle" hint "repo.bundle"))
+    (vec "a clean honest merge passes"
+         (cat landed "echo 2 > two.txt; ci 2; g tag -f landed2; echo 3 > three.txt; ci 3; g tag -f landed3; new landed2; echo '(def g () -> i64 1)' > a/g.aln; ci A; g tag -f A1; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g tag -f side1; new A1; g branch -q -D side; g merge -q --no-ff -m m side1")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed2" "--skip-review-trailer") 0 "0 violations")
+    (vec "and after trusted history moves on" "true"
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed3" "--skip-review-trailer") 0 "0 violations")
+    (vec "and with the clean parents swapped" "new side1; g merge -q --no-ff -m m A1"
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed3" "--skip-review-trailer") 0 "0 violations")
+    (vec "and while the clean merge is staged" "new A1; g merge -q --no-commit --no-ff side1" (staged "landed3") 0 "0 violations")
+    (vec "touching only the second landed bundle still fails"
+         "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; new m0; echo x > a.bundle; echo y > b.bundle; ci landed; g tag -f landed; g rm -q b.bundle; ci del; echo y > b.bundle; ci back; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "b.bundle" hint "b.bundle") introduced)
+    (vec "a signed evil merge below the base can't hide behind signature output"
+         (cat sig landed "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g tag -f side1; g checkout -q work; g merge -q --no-commit --no-ff side1; echo x > repo.bundle; g add -A; sig HEAD side1; g tag -f oldtip; echo z > z.txt; ci H; g config log.showSignature true")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "an evil merge can't hide a path with pathspec magic in its name"
+         "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; new m0; echo x > ':(top)q.pack'; ci landed; g tag -f landed; new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-commit --no-ff side; echo x > ':(top)q.pack'; ci M; g tag -f oldtip; g branch -q -D side; echo z > z.txt; ci H"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden ":(top)q.pack") introduced)
+    (vec "a net-only evil merge below the base still fails"
+         (cat landed "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-commit --no-ff side; echo x > repo.bundle; ci M; g tag -f oldtip; g branch -q -D side; echo z > z.txt; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a copied bundle with pathspec magic in its name fails"
+         (cat "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; new m0; echo x > ':(top)q.pack'; ci landed; g tag -f landed; new m0; echo x > ':(top)q.pack'; ci old; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden ":(top)q.pack") introduced)
+    (vec "a staged merge can inherit through HEAD alone"
+         (cat landed "echo '(def g () -> i64 1)' > a/g.aln; ci A; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-commit --no-ff side; g branch -q -D side")
+         (staged "landed") 0 "0 violations")
+    (vec "a signed copy can't hide behind signature output"
+         (cat sig landed "new m0; echo x > repo.bundle; g add repo.bundle; sig HEAD; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H; g config log.showSignature true")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "an orphan root holding a copy can't hide behind log settings"
+         (cat landed "g checkout -q --orphan orph; echo x > repo.bundle; ci orph; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H; g checkout -q -B work HEAD; g branch -q -D orph; g config log.showRoot false")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "renaming it away and back below the base still fails"
+         (cat landed "g mv repo.bundle q.txt; ci mv; g mv q.txt repo.bundle; ci back; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and so does changing its mode and restoring it"
+         (cat landed "chmod 755 repo.bundle; ci mode; chmod 644 repo.bundle; ci back; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)))
+
+;; A merge that chooses an entry one parent lacked makes that choice itself, merge states the gate
+;; can't use fail closed, and the object format or a missing first commit changes no verdict.
+(def- transport-merge-cases ((landed str) (forbidden str) (introduced str)) -> (list any)
+  (let ((del "g tag -f l1; g rm -q repo.bundle; ci l2; g tag -f l2; ")
+        (state "the staged MERGE_HEAD does not name exactly one usable merge parent in a plain file")
+        (old (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "l2" "--skip-review-trailer")))
+    (list
+    ;; The side merged the bundle away and the topic merged it back, so no combined diff shows either choice.
+    (vec "a bundle a side merge dropped and a later merge restored fails below the base"
+         (cat landed del "new m0; echo s > s.txt; ci s; g merge -q --no-commit --no-ff l1; g rm -q -f repo.bundle; ci drop; g tag -f drop; new l1; echo t > t.txt; ci t1; g tag -f t1; g merge -q --no-commit --no-ff drop; g checkout -q l1 -- repo.bundle; g commit -q -m back; g tag -f oldtip; echo z > z.txt; ci H")
+         old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and with the restoring parents swapped"
+         "new drop; g merge -q --no-commit --no-ff t1; g checkout -q l1 -- repo.bundle; g commit -q -m back; g tag -f oldtip; echo z > z.txt; ci H"
+         old 1 (cat forbidden "repo.bundle") introduced)
+    (vec "merging the older landed parent still fails once the base passes that merge"
+         (cat landed del "new m0; echo t > t.txt; ci t1; g tag -f t1; new l1; g merge -q --no-ff -m m t1; g tag -f oldtip; echo z > z.txt; ci H")
+         old 1 (cat forbidden "repo.bundle") introduced)
+    ;; Trusted history still holds this one, so the dropping merge is the touch the restore can't hide.
+    (vec "a merge that dropped the trusted bundle can't hide behind the merge that restored it"
+         (cat landed "g tag -f l1; new m0; echo s > s.txt; ci s; g merge -q --no-commit --no-ff l1; g rm -q -f repo.bundle; ci drop; g tag -f drop; new l1; echo t > t.txt; ci t1; g tag -f t1; g merge -q --no-commit --no-ff drop; g checkout -q l1 -- repo.bundle; g commit -q -m back; g tag -f oldtip; echo z > z.txt; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "l1" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a staged octopus merge resurrecting a deleted bundle fails closed"
+         (cat landed del "new l1; echo f1 > f1.txt; ci t1; g tag -f t1; new l1; echo f2 > f2.txt; ci s1; g tag -f s1; new t1; g merge -q --no-commit --no-ff s1 l2; g checkout -q l1 -- repo.bundle; g add repo.bundle")
+         (staged "l2") 1 state)
+    (vec "a staged octopus merge can't hide an unlanded touch either"
+         (cat landed "g tag -f l1; new l1; echo f1 > f1.txt; ci t1; g tag -f t1; new l1; echo f2 > f2.txt; ci s1; g tag -f s1; new l1; chmod 755 repo.bundle; ci m1; chmod 644 repo.bundle; ci s2; g tag -f s2; new t1; g merge -q --no-commit --no-ff s1 s2")
+         (staged "l1") 1 state)
+    (vec "a symlinked merge state over a landed bundle fails closed"
+         (cat landed del "new l1; echo f1 > f1.txt; ci t1; g rev-parse l2 > fake-state; ln -s \"$PWD/fake-state\" \"$(g rev-parse --git-path MERGE_HEAD)\"")
+         (staged "l2") 1 state)
+    ;; Repository configuration may not silence a gitlink moving between two commits and back.
+    (vec "a gitlink touch stays visible when the repository ignores submodules"
+         "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; new m0; g update-index --add --cacheinfo 160000,$(g rev-parse m0),repo.bundle; g commit -q -m l1; g tag -f l1; g update-index --cacheinfo 160000,$(g rev-parse l1),repo.bundle; g commit -q -m sub; g update-index --cacheinfo 160000,$(g rev-parse m0),repo.bundle; g commit -q -m back; g tag -f oldtip; echo z > z.txt; g add z.txt; g commit -q -m H; g config diff.ignoreSubmodules all"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "l1" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "an unborn branch staging a copy of the trusted bundle fails"
+         (cat landed "g checkout -q --orphan orph; g rm -q -rf .; echo x > repo.bundle; g add repo.bundle")
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    ;; The same prepared tree under SHA-256 objects, where the unrelated parent has no merge base at all.
+    (vec "a clean staged merge of unrelated roots passes in a SHA-256 repository"
+         "new m0; rm -rf .git/s256; mkdir -p .git/s256; g archive m0 | tar -x -C .git/s256; cd .git/s256; g init -q --object-format=sha256 -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; ci m0; g tag t0; g checkout -q --orphan other; g commit -q -m other; g tag other1; g checkout -q work; g merge -q --allow-unrelated-histories --no-commit --no-ff other1"
+         (list "in" "s256" "--staged" "--trusted-ref" "t0") 0 "0 staged file(s)"))))
+
+;; Git transport files carry whole histories past the per-commit checks, so no mode may admit one that this push introduces.
+;; History the trusted ref already has is another matter, whether a topic rebased over it or merged it unchanged.
+(def- transport-cases () -> (list any)
+  (let ((merged "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g tag -f topic1; new m0; echo x > repo.bundle; ci landed; g tag -f landed; new topic1; ")
+        (push (list "--base" "topic1" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer"))
+        (introduced "Git transport file introduced in outgoing commit")
+        (forbidden "Git transport file forbidden in git (*.bundle, *.pack, *.idx): ")
+        ;; No merge state may leak in from an earlier case: neither the state file nor a branch borrowing its name.
+        (landed "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; g branch -q -D MERGE_HEAD 2>/dev/null || true; new m0; echo x > repo.bundle; ci landed; g tag -f landed; ")
+        (copied "new m0; echo x > repo.bundle; g add repo.bundle")
+        (hint "; rebase onto the trusted branch, dropping the commits that touched ")
+        ;; A raw gpgsig header is enough to make Git print signature output; no signing tool is needed.
+        (sig "sig() { w='T <1+t@users.noreply.github.com> 1 +0000'; { printf \"tree %s\\n\" \"$(g write-tree)\"; for p in \"$@\"; do printf \"parent %s\\n\" \"$(g rev-parse $p)\"; done; printf \"author $w\\ncommitter $w\\ngpgsig -----BEGIN SSH SIGNATURE-----\\n abc\\n -----END SSH SIGNATURE-----\\n\\nm\\n\"; } > .git/raw; rm -f .git/MERGE_HEAD .git/MERGE_MSG .git/MERGE_MODE; g reset -q --soft \"$(g hash-object -t commit -w --literally .git/raw)\"; g checkout -q -f HEAD; }; "))
+    (append (list
     (vec "a staged bundle fails" "new m0; echo x > repo.bundle; g add -A" (staged "m0") 1 "Git transport file forbidden in git (*.bundle, *.pack, *.idx): repo.bundle")
     (vec "a staged nested pack fails" "new m0; mkdir -p lib/n; echo x > lib/n/objects.pack; g add -A" (staged "m0") 1 "Git transport file forbidden in git (*.bundle, *.pack, *.idx): lib/n/objects.pack")
     (vec "a staged index fails" "new m0; mkdir -p bench/n; echo x > bench/n/objects.idx; g add -A" (staged "m0") 1 "Git transport file forbidden in git (*.bundle, *.pack, *.idx): bench/n/objects.idx")
@@ -1436,7 +1691,94 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "but an unlanded commit above the trusted ref still fails, even after deleting it"
          "new m0; echo x > repo.bundle; ci landed; g rm -q repo.bundle; ci gone; g tag -f landed; echo y > repo.bundle; ci a; g rm -q repo.bundle; ci b"
          (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 "Git transport file introduced in outgoing commit")
-    (vec "a clean source file passes" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a" (topic "m0") 0 "0 violations")))
+    (vec "a clean source file passes" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a" (topic "m0") 0 "0 violations")
+    (vec "a topic that merges a landed bundle unchanged passes" (cat merged "g merge -q --no-ff -m m landed") push 0 "0 violations")
+    (vec "the same merge passes while it is still staged" (cat merged "g merge -q --no-commit --no-ff landed") (staged "landed") 0 "0 violations")
+    (vec "a merge that modifies the landed bundle still fails" (cat merged "g merge -q --no-commit --no-ff landed; echo y > repo.bundle; ci m") push 1 introduced)
+    (vec "a merge that introduces another bundle still fails" (cat merged "g merge -q --no-commit --no-ff landed; echo y > other.bundle; ci m") push 1 introduced)
+    (vec "a merge that only changes the bundle mode still fails" (cat merged "g merge -q --no-commit --no-ff landed; chmod 755 repo.bundle; ci m") push 1 introduced)
+    (vec "a merge that renames the landed bundle still fails" (cat merged "g merge -q --no-commit --no-ff landed; g mv repo.bundle moved.bundle; ci m") push 1 introduced)
+    (vec "a staged merge that modifies the landed bundle still fails"
+         (cat merged "g merge -q --no-commit --no-ff landed; echo y > repo.bundle; g add repo.bundle") (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "a staged merge with the bundle itself unresolved still fails"
+         "new m0; echo y > repo.bundle; ci topic; g tag -f topic1; new m0; echo x > repo.bundle; ci landed; g tag -f landed; new topic1; g merge -q --no-commit --no-ff landed || true"
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "an ordinary commit that copies a landed bundle still fails"
+         "new m0; echo x > repo.bundle; ci landed; g tag -f landed; new m0; echo x > repo.bundle; ci topic"
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 introduced)
+    ;; Only the net check can see this one: the old tip already had it, so no commit of the push touches it.
+    (vec "a bundle the remote tip already had fails on the net check alone"
+         "new m0; echo x > repo.bundle; ci a; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci b"
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "m0" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "an ordinary staged copy of a landed bundle still fails, without a rebase hint" (cat landed copied) (staged "landed") 1 (cat forbidden "repo.bundle") "dropping the commits that touched")
+    (vec "a forged merge state file holding HEAD excuses nothing"
+         (cat landed copied "; g rev-parse HEAD > \"$(g rev-parse --git-path MERGE_HEAD)\"") (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "nor does a branch that borrows the merge state's name"
+         (cat landed copied "; g branch -f MERGE_HEAD landed") (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "nor does an octopus merge state file"
+         (cat landed copied "; printf '%s\n%s\n' \"$(g rev-parse landed)\" \"$(g rev-parse m0)\" > \"$(g rev-parse --git-path MERGE_HEAD)\"")
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "a staged merge of a side branch that copied the bundle still fails"
+         (cat landed "g checkout -q -b side m0; echo x > repo.bundle; ci side; new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-commit --no-ff side; g branch -q -D side")
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "an evil merge of two clean branches can't insert a landed bundle"
+         (cat landed "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g checkout -q -b side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-commit --no-ff side; echo x > repo.bundle; ci m; g branch -q -D side")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 introduced)
+    (vec "a copied bundle on the remote tip fails the net check alone, clean child and all"
+         (cat landed "new m0; echo x > repo.bundle; ci old; g tag -f oldtip; echo '(def g () -> i64 1)' > a/g.aln; ci b")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "and an unrelated clean merge on that tip doesn't launder it"
+         (cat landed "new m0; echo x > repo.bundle; ci old; g tag -f oldtip; g checkout -q -b side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g checkout -q work; g merge -q --no-ff -m m side; g branch -q -D side")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle"))
+    ;; Both sides merged each other's commit, and Git picks the topic side as the merge base, so the net diff really does hold the bundle the topic inherited from landed history.
+    (vec "a criss-cross merge that genuinely inherited a landed bundle passes"
+         (cat "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; g branch -q -D MERGE_HEAD 2>/dev/null || true; new m0; "
+              "export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z; echo x > repo.bundle; ci landed; g tag -f landed1; "
+              "new m0; export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g tag -f topic1; "
+              "unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE; g merge -q --no-ff -m m landed1; g tag -f head1; new landed1; g merge -q --no-ff -m m topic1; g tag -f landed; new head1; "
+              "[ \"$(g merge-base landed HEAD)\" = \"$(g rev-parse topic1)\" ]")
+         push 0 "0 violations")
+    (vec "a later merge whose parent had merged landed history passes"
+         (cat landed "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-ff -m m landed; g tag -f topic1; g checkout -q -b side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g merge -q --no-ff -m m topic1; g checkout -q -B work HEAD; g branch -q -D side")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 0 "0 violations")
+    ;; A clean child based on landed history and an older clean side, in both orders.
+    (vec "an honest newer branch merging an older side passes"
+         (cat landed "echo '(def g () -> i64 1)' > a/g.aln; ci A; g tag -f A1; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; new A1; g merge -q --no-ff -m m side; g branch -q -D side")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 0 "0 violations")
+    (vec "and the same merge passes with its parents swapped"
+         (cat landed "echo '(def g () -> i64 1)' > a/g.aln; ci A; g tag -f A1; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g merge -q --no-ff -m m A1; g checkout -q -B work HEAD; g branch -q -D side")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 0 "0 violations")
+    (vec "and while that swapped merge is still staged"
+         (cat landed "echo '(def g () -> i64 1)' > a/g.aln; ci A; g tag -f A1; g checkout -q -B side m0; echo '(def h () -> i64 1)' > a/h.aln; ci side; g merge -q --no-commit --no-ff A1")
+         (staged "landed") 0 "0 violations")
+    (vec "a criss-cross merge passes with its parents swapped too"
+         (cat "rm -f \"$(g rev-parse --git-path MERGE_HEAD)\"; g branch -q -D MERGE_HEAD 2>/dev/null || true; new m0; "
+              "export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; echo x > repo.bundle; ci landed; g tag -f landed1; "
+              "new m0; export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g tag -f topic1; "
+              "unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE; new landed1; g merge -q --no-ff -m m topic1; g tag -f head1; new topic1; g merge -q --no-ff -m m landed1; g tag -f landed; new head1")
+         push 0 "0 violations")
+    (vec "a merge that dropped the bundle can't launder a later re-addition"
+         (cat landed "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-commit --no-ff landed; g rm -q -f repo.bundle; ci M; echo x > repo.bundle; ci C; g tag -f oldtip; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a staged merge of a copy made after main deleted and re-added it fails"
+         (cat landed "g rm -q repo.bundle; ci gone; g tag -f gone; echo x > repo.bundle; ci again; g tag -f landed; g checkout -q -B side gone; echo x > repo.bundle; ci side; new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-commit --no-ff side; g branch -q -D side")
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "a remote tip that merged a copied bundle fails however clean its child is"
+         (cat landed "g checkout -q -B side m0; echo x > repo.bundle; ci side; new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-ff -m m side; g tag -f oldtip; g branch -q -D side; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "a remote tip that copied it after main deleted and re-added it fails"
+         (cat landed "g rm -q repo.bundle; ci gone; g tag -f gone; echo x > repo.bundle; ci again; g tag -f landed; new gone; echo x > repo.bundle; ci old; g tag -f oldtip; echo '(def h () -> i64 1)' > a/h.aln; ci H")
+         (list "--base" "oldtip" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 (cat forbidden "repo.bundle") introduced)
+    (vec "merging older main that held a bundle trusted history has since deleted fails"
+         (cat landed "g tag -f landed1; g rm -q repo.bundle; ci gone; g tag -f landed; new m0; echo '(def g () -> i64 1)' > a/g.aln; ci topic; g merge -q --no-ff -m m landed1")
+         (list "--base" "m0" "--head" "HEAD" "--trusted-ref" "landed" "--skip-review-trailer") 1 introduced)
+    (vec "a symlinked merge state file excuses nothing"
+         (cat landed copied "; g rev-parse landed > fake-state; ln -s \"$PWD/fake-state\" \"$(g rev-parse --git-path MERGE_HEAD)\"") (staged "landed") 1 (cat forbidden "repo.bundle"))
+    (vec "nor does a merge state naming a strict ancestor that held it"
+         (cat landed "new m0; echo x > repo.bundle; ci copy; g tag -f copy1; g rm -q repo.bundle; ci gone; echo x > repo.bundle; g add repo.bundle; g rev-parse copy1 > \"$(g rev-parse --git-path MERGE_HEAD)\"")
+         (staged "landed") 1 (cat forbidden "repo.bundle"))
+    )
+    (append (transport-touch-cases landed forbidden introduced hint sig) (append (transport-older-cases landed forbidden introduced) (append (transport-current-cases landed forbidden introduced hint) (append (transport-criss-cases landed forbidden introduced) (transport-merge-cases landed forbidden introduced))))))))
 
 ;; The full way of the gate: alien-run compiles or finds the script and starts it, and the script starts itself again without
 ;; replace refs. Each step must hand on the exact exit code. Without the restart the first two cases would swap their results.
@@ -1497,7 +1839,7 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "messages" 76 (message-cases-ip))
     (vec "pull-requests" 54 (pr-cases))
     (vec "trailers" 71 (message-cases-trailers))
-    (vec "fallbacks" 39 (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
+    (vec "fallbacks" 48 (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
     (vec "moves" 26 (move-cases))
     (vec "os-d2" 14 (d2-cases))
     (vec "large-moves" 4 (large-cases))
@@ -1512,7 +1854,7 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "ci-gate" 17 (gate-cases))
     (vec "tree-checks" 34 (hygiene-cases root))
     (vec "os-audit" 72 (os-audit-cases))
-    (vec "transport" 11 (transport-cases))
+    (vec "transport" 129 (transport-cases))
     (vec "launcher" 3 (launch-cases))))
 (def- group-count () -> i64 23)
 

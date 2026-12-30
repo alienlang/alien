@@ -2,7 +2,8 @@
 ;;; Enforces standing repo rules mechanically before commit (`.githooks/pre-commit`, `--staged`) and before push
 ;;; (`make check-pre-push`, `.githooks/pre-push`, `tools/ci/pre-push-gate.yml`):
 ;;;   1. Zero committed binary blobs (*.a, *.o, *.so, *.so.*, *.dylib, *.dll, *.exe, and *.wasm outside docs/)
-;;;      and zero Git transport files (*.bundle, *.pack, *.idx) that the index or an unlanded commit introduces
+;;;      and zero Git transport files (*.bundle, *.pack, *.idx) that the index or an unlanded commit introduces.
+;;;      A merge is not blamed for one that the trusted ref already holds at the same path, mode and object id
 ;;;   2. Zero net growth (both LOC <= 0 and bytes <= 0) per frozen tree/subtree bucket on convertible non-.aln
 ;;;      code outside strictly narrow exemptions (ext/<subdir>/, examples/<app>/, tests/<suite>/, tools/, src/,
 ;;;      lib/, bench/, other + net CUDA <= 0), zero brand-new frozen non-.aln files (allowing only exact 1:1
@@ -23,7 +24,7 @@
 ;;;   6. Fail-closed trusted-ref pinning (`--trusted-ref`, defaulting to `origin/main`, zero silent fallback to
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
-;;;   7. Review tracking stays private, so every introduced commit (including merges, and whatever
+;;;   7. Review tracking stays private, so every unlanded commit (including merges, and whatever
 ;;;      --skip-review-trailer says) fails closed on a `Reviewed-By:`, `Author-Families:` or
 ;;;      `Provider-Block-Fallback:` line in any case or shape. The refusal names the Tiered 3 / 2 / 1
 ;;;      classification and its trigger, which the private review gate still needs. Every push also
@@ -911,28 +912,373 @@
   (if (and (fx> n 0) (let ((b (at p (fx- n 1)))) (or (fx<= b 32) (fx= b 127)))) (transport-path-end p (fx- n 1)) n))
 (def- git-transport-p ((p str)) -> bool
   (pgt/ends-any-p (string-downcase (sub p 0 (transport-path-end p (len p)))) (list ".bundle" ".pack" ".idx")))
-;; Errors for the transport files among `paths`, which deletions never reach because callers pass live paths.
-(def- check-transport-paths ((paths (list str)) (errs (list str))) -> (list str)
-  (if (null paths) errs
-    (check-transport-paths (cdr paths)
-      (if (git-transport-p (car paths)) (cons (cat "Git transport file forbidden in git (*.bundle, *.pack, *.idx): " (car paths)) errs) errs))))
-;; Net transport check for a head commit, or for the index when `staged`. The comparison starts at the
-;; merge base with the trusted ref, so it holds what this side added or modified and never a file that
-;; came only from the trusted ref. That base is the trusted ref itself once a head contains it, and the
-;; head itself once the head has landed, which leaves nothing to blame. An orphan history has no merge
-;; base, and it introduced its whole tree, so there the comparison starts at the empty tree. Deletions pass.
-(def- net-transport-errs ((trusted-sha str) (head-sha str) (staged bool) (errs (list str))) -> (list str) !exec
-  (let* ((r-mb (if (fx> (len head-sha) 0) (sh/exec-cmd (list "git" "merge-base" trusted-sha head-sha) "") (vec 0 trusted-sha "")))
-         (mb (s/trim (at r-mb 1))) (base (if (fx> (len mb) 0) mb "4b825dc642cb6eb9a060e54bf8d69288fbee4904")))
-    (if (and (not (fx= (at r-mb 0) 0)) (not (fx= (at r-mb 0) 1)))
-      (cons "git cannot find the merge base with the trusted ref for the Git transport check (fail-closed)" errs)
-      (let ((r (sh/exec-cmd (append (list "git" "-c" "core.quotepath=false" "diff")
-                              (append (if staged (list "--cached") nil)
-                                      (append (list "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--name-status" base)
-                                              (append (if staged nil (list head-sha)) (list "--"))))) "")))
-        (if (not (fx= (at r 0) 0))
-          (cons "git cannot read the net diff for the Git transport check (fail-closed)" errs)
-          (check-transport-paths (at (parse-name-status-z (split-nul (at r 1)) nil nil nil nil) 0) errs))))))
+;; The transport files of raw diff records, one per path and deletions aside. `diff-tree -m` shows a
+;; merge against every parent, so the same result can appear several times. An unmerged path stays in:
+;; Git gives it no new mode or object id, and that unresolved entry must never look like a deletion.
+(def- live-transport-raws ((raws (list any)) (acc (list any))) -> (list any) (live-transport-loop raws (make-map) acc))
+(def- live-transport-loop ((raws (list any)) (seen (map str bool)) (acc (list any))) -> (list any)
+  (if (null raws) (reverse acc)
+    (let* ((r (car raws)) (live (and (git-transport-p (at r 0)) (not (s/starts-with (at r 5) "D")) (not (has seen (at r 0))))))
+      (live-transport-loop (cdr raws) (if live (put seen (at r 0) t) seen) (if live (cons r acc) acc)))))
+;; The paths of raw transport records, in order, for one batched read of a tree.
+(def- transport-raw-paths ((raws (list any)) (acc (list str))) -> (list str)
+  (if (null raws) (reverse acc) (transport-raw-paths (cdr raws) (cons (at (car raws) 0) acc))))
+;; True when a tree holds exactly the raw record's mode and nonzero object id at exactly its path.
+(def- transport-entry-p ((r any) (modes any) (shas any)) -> bool
+  (and (has modes (at r 0)) (has shas (at r 0)) (equal (get modes (at r 0)) (at r 2))
+       (equal (get shas (at r 0)) (at r 4)) (not (zero-oid-p (at r 4)))))
+;; Errors for raw transport records apart from the entries whose trusted merge provenance was proved.
+(def- transport-raw-errs ((raws (list any)) (modes any) (shas any) (prefix str) (errs (list str))) -> (list str)
+  (if (null raws) errs
+    (transport-raw-errs (cdr raws) modes shas prefix
+      (if (transport-entry-p (car raws) modes shas) errs (cons (cat prefix (at (car raws) 0)) errs)))))
+;; The raw records that a tree's entries match exactly.
+(def- matching-transport-raws ((raws (list any)) (modes any) (shas any) (acc (list any))) -> (list any)
+  (if (null raws) (reverse acc)
+    (matching-transport-raws (cdr raws) modes shas (if (transport-entry-p (car raws) modes shas) (cons (car raws) acc) acc))))
+;; The raw records whose path has no excused entry yet.
+(def- unexcused-transport-raws ((raws (list any)) (modes any) (acc (list any))) -> (list any)
+  (if (null raws) (reverse acc)
+    (unexcused-transport-raws (cdr raws) modes (if (has modes (at (car raws) 0)) acc (cons (car raws) acc)))))
+;; `#(modes shas)` with every record added whose exact entry the given tree also holds.
+(def- excused-from-tree ((raws (list any)) (tree-modes any) (tree-shas any) (modes any) (shas any)) -> (vec any)
+  (if (null raws) (vec modes shas)
+    (let ((r (car raws)))
+      (if (transport-entry-p r tree-modes tree-shas)
+        (excused-from-tree (cdr raws) tree-modes tree-shas (put modes (at r 0) (at r 2)) (put shas (at r 0) (at r 4)))
+        (excused-from-tree (cdr raws) tree-modes tree-shas modes shas)))))
+;; `#(ok modes shas)` of the transport paths in one commit, in one batched literal-pathspec read. The
+;; failure flag travels with the maps, because a read that didn't happen must fail closed rather than
+;; look like a tree holding none of the paths.
+(def- transport-tree-entries ((sha str) (raws (list any))) -> (vec any) (!io !fs-ro !exec !try)
+  (load-blob-entries sha (transport-raw-paths raws nil)))
+;; True when commit `a` is reachable from commit `b`. Anything Git can't answer is false.
+(def- commit-ancestor-p ((a str) (b str)) -> bool !exec
+  (and (fx> (len a) 0) (fx> (len b) 0) (fx= (at (sh/exec-cmd (list "git" "merge-base" "--is-ancestor" a b) "") 0) 0)))
+;; The nonempty names of one NUL-delimited answer, added to a set.
+(def- names-onto ((names (list str)) (m (map str bool))) -> (map str bool)
+  (if (null names) m (names-onto (cdr names) (if (fx> (len (car names)) 0) (put m (car names) t) m))))
+;; `#(queried touches memo)` cached for one path: roots whose unlanded slices a query already covered,
+;; every touching commit those queries found, and the answer for each commit already judged. The cache
+;; also holds the parent graph of every segment commit under the empty key, which no path can carry. A
+;; later call excludes the covered slices instead of walking them again, and it answers reachability
+;; from that graph, so one gate run never asks Git whether one commit reaches another.
+(def- touch-cache-of ((cache any) (p str)) -> (vec any) (if (has cache p) (get cache p) (vec (map) (map) (map))))
+;; True when every path's cache already covers the slice of root `r`.
+(def- queried-everywhere-p ((r str) (paths (list str)) (cache any)) -> bool
+  (or (null paths) (and (has (at (touch-cache-of cache (car paths)) 0) r) (queried-everywhere-p r (cdr paths) cache))))
+;; The covered roots one batched query may exclude, which are the ones common to every path it asks about.
+(def- common-queried ((rs (list str)) (paths (list str)) (cache any) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc)
+    (common-queried (cdr rs) paths cache (if (queried-everywhere-p (car rs) paths cache) (cons (car rs) acc) acc))))
+;; Revision exclusions for `rs`, in order.
+(def- exclusions ((rs (list str)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (exclusions (cdr rs) (cons (cat "^" (car rs)) acc))))
+;; `#(parents shas)` from `git rev-list --parents` lines: each commit's parents, and the commits.
+(def- parents-map ((ls (list str)) (m any) (acc (list str))) -> (vec any)
+  (if (null ls) (vec m (reverse acc))
+    (let ((ws (s/split-ws (car ls))))
+      (if (null ws) (parents-map (cdr ls) m acc)
+        (parents-map (cdr ls) (put m (car ws) (cdr ws)) (cons (car ws) acc))))))
+;; Raw parent diffs of one `diff-tree --stdin -m` answer, grouped by commit and path. Each group holds
+;; `#(sha path count new-mode new-oid)`, where the count is how many parents the result differs from.
+(def- segment-records ((toks (list str)) (sha str) (m any)) -> any
+  (cond ((null toks) m)
+    ((fx= (len (car toks)) 0) (segment-records (cdr toks) sha m))
+    ((and (s/starts-with (car toks) ":") (pairp (cdr toks)))
+     (let* ((rs (parse-raw-diff-z (list (car toks) (cadr toks)) nil)))
+       (if (null rs) (segment-records (cddr toks) sha m)
+         (let* ((r (car rs)) (k (cat sha "\n" (at r 0))) (old (if (has m k) (get m k) (vec sha (at r 0) 0 "" ""))))
+           (segment-records (cddr toks) sha (put m k (vec sha (at r 0) (fx+ (at old 2) 1) (at r 2) (at r 4))))))))
+    (t (segment-records (cdr toks) (s/trim (car toks)) m))))
+;; True when a merge result is exactly what the trusted tree holds at `p`, absence included.
+(def- trusted-result-p ((p str) (mode str) (oid str) (modes any) (shas any)) -> bool
+  (if (has modes p) (and (equal mode (get modes p)) (has shas p) (equal oid (get shas p)))
+    (and (equal mode "000000") (zero-oid-p oid))))
+;; Touching commits by path, from the grouped parent diffs of one segment. An ordinary commit that changes
+;; a path touches it, and so does a merge whose result differs from every parent. A merge that merely
+;; chooses one parent's entry touches it too, unless that entry is exactly the trusted one: keeping a
+;; bundle trusted history has since deleted or changed, or dropping one it still holds, is a choice the
+;; pusher made, while carrying the trusted entry past an older side is not.
+(def- segment-touches ((ks (list str)) (recs any) (parents any) (modes any) (shas any) (acc any)) -> any
+  (if (null ks) acc
+    (let* ((r (get recs (car ks))) (n (if (has parents (at r 0)) (len (get parents (at r 0))) 0))
+           (touch (or (fx< n 2) (fx>= (at r 2) n) (not (trusted-result-p (at r 1) (at r 3) (at r 4) modes shas)))))
+      (segment-touches (cdr ks) recs parents modes shas
+        (if touch (put acc (at r 1) (cons (at r 0) (if (has acc (at r 1)) (get acc (at r 1)) nil))) acc)))))
+;; `#(ok commits touches parents)` for the part of the roots' unlanded slices no earlier query of this run covered.
+;; `diff-tree` sees every parent of each commit the segment lists, including trusted and excluded parents
+;; that pathspec history simplification would hide, and `--ignore-submodules=none` keeps repository
+;; configuration from silencing a gitlink touch.
+(def- touched-segment ((trusted-sha str) (roots (list str)) (covered (list str)) (paths (list str)) (modes any) (shas any)) -> (vec any) !exec
+  (let* ((r (sh/exec-cmd (append (list "git" "--no-replace-objects" "rev-list" "--parents")
+                           (append roots (append (exclusions (cons trusted-sha covered) nil) (list "--")))) ""))
+         (pm (parents-map (s/split-lines (at r 1)) (map) nil)) (commits (at pm 1)))
+    (cond ((not (fx= (at r 0) 0)) (vec nil nil (map) (map)))
+      ((null commits) (vec t nil (map) (map)))
+      (t (let* ((d (sh/exec-cmd (append (list "git" "--no-replace-objects" "-c" "core.quotepath=false" "--literal-pathspecs" "diff-tree" "--stdin" "--ignore-submodules=none" "-m" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" "--") paths)
+                          (cat (s/join-nonempty commits "\n") "\n")))
+                (recs (segment-records (split-nul (at d 1)) "" (map))))
+           (if (fx= (at d 0) 0) (vec t commits (segment-touches (map-keys recs) recs (at pm 0) modes shas (map)) (at pm 0)) (vec nil nil (map) (map))))))))
+;; A set with every name of `xs` added.
+(def- set-with ((xs (list str)) (m any)) -> any (if (null xs) m (set-with (cdr xs) (put m (car xs) t))))
+;; The parent graph with one segment's commits added. A segment lists the parents of each commit it
+;; covers, including trusted and already covered parents, so the graph stays complete below every
+;; commit it holds even though the segments themselves never overlap.
+(def- graph-with ((shas (list str)) (parents any) (graph any)) -> any
+  (if (null shas) graph (graph-with (cdr shas) parents (put graph (car shas) (get parents (car shas))))))
+;; Every parent of `shas`, added to a list. The list may repeat a parent, which only costs one extra
+;; map deletion, while deduplicating it would cost the same work in a less obvious place.
+(def- parents-of ((shas (list str)) (parents any) (acc (list str))) -> (list str)
+  (if (null shas) acc (parents-of (cdr shas) parents (append (get parents (car shas)) acc))))
+;; Roots of `roots` that the segment actually added and no segment commit descends from. A root the
+;; segment didn't list was trusted or already covered, and one another segment commit descends from
+;; is covered by that commit's root, so neither belongs in a minimal frontier.
+(def- segment-roots ((roots (list str)) (commits any) (parents any) (acc (list str))) -> (list str)
+  (if (null roots) (reverse acc)
+    (segment-roots (cdr roots) commits parents
+      (if (and (has commits (car roots)) (not (has parents (car roots)))) (cons (car roots) acc) acc))))
+;; A set with every name of `xs` removed.
+(def- set-without ((xs (list str)) (m any)) -> any (if (null xs) m (set-without (cdr xs) (if (has m (car xs)) (del m (car xs)) m))))
+;; The cache after one segment, keeping only an incomparable frontier of covered roots for each path.
+;; An older root a new root covers must be a segment commit or a boundary parent of one: were it any
+;; deeper, the boundary commit below the new root would also sit below some other frontier root, and
+;; the two older roots wouldn't have been incomparable. Retiring exactly those commits therefore
+;; needs no ancestry search at all, and a serial merge history keeps a frontier of about one root
+;; however long it runs. An empty segment adds nothing, because the exclusions already covered
+;; everything the roots could reach.
+(def- update-touch-cache ((paths (list str)) (roots (list str)) (commits (list str)) (parents any) (touches any) (cache any)) -> any
+  (if (or (null paths) (null commits)) cache
+    (let* ((ps (parents-of commits parents nil))
+           (add (segment-roots roots (set-with commits (map)) (set-with ps (map)) nil))
+           (retire (append commits ps)))
+      (update-paths paths add retire touches cache))))
+;; The cache with one segment's frontier and touches applied to each asked path.
+(def- update-paths ((paths (list str)) (add (list str)) (retire (list str)) (touches any) (cache any)) -> any
+  (if (null paths) cache
+    (let* ((p (car paths)) (old (touch-cache-of cache p)) (found (if (has touches p) (get touches p) nil)))
+      (update-paths (cdr paths) add retire touches
+        (put cache p (vec (set-with add (set-without retire (at old 0))) (set-with found (at old 1)) (at old 2)))))))
+;; Frames for `ps` pushed onto a traversal stack.
+(def- push-frames ((ps (list str)) (stack (list any))) -> (list any)
+  (if (null ps) stack (push-frames (cdr ps) (cons (vec (car ps) nil) stack))))
+;; True when any parent's remembered answer says its slice holds a touch. A parent the graph doesn't
+;; hold is trusted, so it has no answer and contributes none.
+(def- parents-touched-p ((ps (list str)) (memo any)) -> bool
+  (and (pairp ps) (or (and (has memo (car ps)) (get memo (car ps))) (parents-touched-p (cdr ps) memo))))
+;; The memo after judging everything below `stack`, walked with an explicit worklist rather than the
+;; call stack. Each frame returns once its parents have answers, and `queued` keeps a commit with many
+;; descendants from being pushed again and again, so the walk stays linear in the graph it covers and
+;; its call depth never depends on how deep the history is.
+(def- judge-stack ((stack (list any)) (graph any) (touches any) (memo any) (queued any)) -> any
+  (if (null stack) memo
+    (let* ((f (car stack)) (sha (at f 0)) (rest (cdr stack)))
+      (cond ((at f 1) (judge-stack rest graph touches (put memo sha (parents-touched-p (get graph sha) memo)) queued))
+        ((or (has memo sha) (has queued sha) (not (has graph sha))) (judge-stack rest graph touches memo queued))
+        ((has touches sha) (judge-stack rest graph touches (put memo sha t) queued))
+        (t (judge-stack (push-frames (get graph sha) (cons (vec sha t) rest)) graph touches memo (put queued sha t)))))))
+;; `#(touched memo)` for the slices below `roots`, read from the cached parent graph. Each commit is
+;; judged once per path and remembered, which keeps a long merge history linear however often its
+;; roots come back.
+(def- touch-from-roots ((roots (list str)) (graph any) (touches any) (memo any)) -> (vec any)
+  (let ((m (judge-stack (push-frames roots nil) graph touches memo (map))))
+    (vec (parents-touched-p roots m) m)))
+;; `#(touched cache)` after judging each path against `roots` in memory.
+(def- judge-paths ((paths (list str)) (roots (list str)) (graph any) (touched (map str bool)) (cache any)) -> (vec any)
+  (if (null paths) (vec touched cache)
+    (let* ((p (car paths)) (old (touch-cache-of cache p))
+           (r (touch-from-roots roots graph (at old 1) (at old 2))))
+      (judge-paths (cdr paths) roots graph (if (at r 0) (put touched p t) touched)
+        (put cache p (vec (at old 0) (at old 1) (at r 1)))))))
+;; `#(ok touched cache)` for one pathspec batch. Trusted history is never walked, and neither is any
+;; unlanded slice an earlier call of this run already covered, so repeated merges carrying the same
+;; entry cost one segment each rather than a fresh walk of everything below them. The segment also
+;; extends the parent graph, and every reachability question after it is answered from that graph.
+(def- touched-batch ((trusted-sha str) (roots (list str)) (paths (list str)) (modes any) (shas any) (touched (map str bool)) (cache any)) -> (vec any) !exec
+  (let* ((covered (common-queried (map-keys (at (touch-cache-of cache (car paths)) 0)) paths cache nil))
+         (seg (touched-segment trusted-sha roots covered paths modes shas)))
+    (if (not (at seg 0)) (vec nil touched cache)
+      (let* ((graph (graph-with (at seg 1) (at seg 3) (if (has cache "") (get cache "") (map))))
+             (c1 (put (update-touch-cache paths roots (at seg 1) (at seg 3) (at seg 2) cache) "" graph))
+             (r (judge-paths paths roots graph touched c1)))
+        (vec t (at r 0) (at r 1))))))
+;; `#(ok touched cache)` across argv batches only.
+(def- touched-paths ((trusted-sha str) (roots (list str)) (paths (list str)) (modes any) (shas any) (touched (map str bool)) (cache any)) -> (vec any) !exec
+  (if (null paths) (vec t touched cache)
+    (let* ((b (arg-batch paths 500000 nil)) (r (touched-batch trusted-sha roots (car b) modes shas touched cache)))
+      (if (at r 0) (touched-paths trusted-sha roots (cdr b) modes shas (at r 1) (at r 2)) r))))
+;; `#(ok modes shas)` carried across every root. One root must carry the exact trusted entry,
+;; a conservative limit when trusted history later deletes or changes it, and the union of the
+;; roots' unlanded slices may hold no touch at all. That union is what makes a staged merge and
+;; the commit it becomes agree, whichever parent comes first. An unreadable root fails closed.
+(def- roots-loop ((raws (list any)) (roots (list str)) (modes any) (shas any)) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null roots) (vec t modes shas)
+    (let* ((es (transport-tree-entries (car roots) raws))
+           (carried (excused-from-tree raws (at es 1) (at es 2) modes shas)))
+      (if (at es 0) (roots-loop raws (cdr roots) (at carried 0) (at carried 1)) (vec nil (map) (map))))))
+;; Errors with a rebase hint only when a root carried the inherited entry and a touch disqualified it.
+(def- transport-hint-errs ((raws (list any)) (modes any) (shas any) (carried any) (touched (map str bool))
+                            (prefix str) (errs (list str))) -> (list str)
+  (if (null raws) errs
+    (let ((r (car raws)))
+      (transport-hint-errs (cdr raws) modes shas carried touched prefix
+        (cond ((transport-entry-p r modes shas) errs)
+          ((and (transport-entry-p r (at carried 0) (at carried 1)) (has touched (at r 0)))
+           (cons (cat prefix (at r 0) "; rebase onto the trusted branch, dropping the commits that touched " (at r 0)) errs))
+          (t (cons (cat prefix (at r 0)) errs)))))))
+;; Errors for inherited entries no diff exposed: only an unlanded touch refuses one, so a branch
+;; that never touched an older landed file keeps passing.
+(def- inherited-errs ((raws (list any)) (carried any) (touched (map str bool)) (ok bool)
+                       (prefix str) (errs (list str))) -> (list str)
+  (if (null raws) errs
+    (let ((r (car raws)))
+      (inherited-errs (cdr raws) carried touched ok prefix
+        (cond ((and ok (not (has touched (at r 0)))) errs)
+          ((and ok (transport-entry-p r (at carried 0) (at carried 1)))
+           (cons (cat prefix (at r 0) "; rebase onto the trusted branch, dropping the commits that touched " (at r 0)) errs))
+          (t (cons (cat prefix (at r 0)) errs)))))))
+;; `#(errs cache)` for live diff entries plus inherited entries no diff exposed. Matching the trusted
+;; tree isn't enough for the first kind: a root must carry the entry and no root may have touched it
+;; outside trusted history. No root at all, as on an unborn branch, excuses neither kind, and a tree
+;; Git can't read fails closed. The cache carries the slices this run already covered to the next call.
+(def- check-transport-live ((trusted-sha str) (live (list any)) (inherited (list any)) (roots (list str))
+                            (prefix str) (errs (list str)) (cache any)) -> (vec any) (!io !fs-ro !exec !try)
+  (cond ((and (null live) (null inherited)) (vec errs cache))
+    ((null roots) (vec (transport-raw-errs (append live inherited) (map) (map) prefix errs) cache))
+    (t (let* ((tr (transport-tree-entries trusted-sha (append live inherited)))
+              (candidates (append (matching-transport-raws live (at tr 1) (at tr 2) nil) inherited))
+              (rl (roots-loop candidates roots (map) (map))) (carried (vec (at rl 1) (at rl 2)))
+              (read-ok (and (at tr 0) (at rl 0)))
+              (r (if read-ok (touched-paths trusted-sha roots (transport-raw-paths candidates nil) (at tr 1) (at tr 2) (make-map) cache)
+                     (vec nil (make-map) cache)))
+              (touched (if (at r 0) (at r 1) (make-map)))
+              (ok (if (at r 0) (excused-from-tree (unexcused-transport-raws candidates touched nil)
+                                  (at carried 0) (at carried 1) (map) (map)) (vec (map) (map)))))
+         (vec (inherited-errs inherited carried touched (at r 0) prefix
+                (transport-hint-errs live (at ok 0) (at ok 1) carried touched prefix errs)) (at r 2))))))
+;; `#(ok raws)` for an unlanded commit. A merge is shown against every parent in one call, so an
+;; older landed file one parent kept can't hide behind that parent coming first.
+(def- commit-transport-raws ((sha str) (parents (list str)) (first (list str))) -> (vec any) !exec
+  (if (fx< (len parents) 2) (vec t (live-transport-raws (parse-raw-diff-z first nil) nil))
+    (let ((r (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m"
+                                "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")))
+      (if (fx= (at r 0) 0) (vec t (live-transport-raws (parse-raw-diff-z (split-nul (at r 1)) nil) nil)) (vec nil nil)))))
+;; True when every byte of `s0` is a lowercase hexadecimal digit.
+(def- lower-hex-loop ((s0 str) (i i64)) -> bool
+  (or (fx>= i (len s0))
+      (and (let ((b (at s0 i))) (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+           (lower-hex-loop s0 (fx+ i 1)))))
+;; `#(sha bad)` for the merge in progress. `git rev-parse MERGE_HEAD` alone would also accept a branch
+;; of that name, so this reads the actual state file Git names. A usable state is a plain file holding
+;; exactly one lowercase 40- or 64-hex commit id, with at most its final newline, naming a commit that
+;; is not `HEAD` or an ancestor of it. Any other state file is bad rather than absent, because `git
+;; commit` still accepts an octopus or a symlinked one and the parents it names can disqualify an entry
+;; `HEAD` already carries.
+(def- merge-head-state ((head-sha str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "git" "rev-parse" "--git-path" "MERGE_HEAD") ""))
+         (path (if (fx= (at r 0) 0) (s/trim (at r 1)) ""))
+         (present (and (fx> (len path) 0) (or (sh/exists-p path) (sh/symlink-p path))))
+         (body (if (and present (sh/file-p path) (not (sh/symlink-p path)))
+                 (let ((got (xa-try (lambda () -> str (read-file path))))) (if (eq (at got 0) 'ok) (at got 1) ""))
+                 ""))
+         (sha (if (and (fx> (len body) 0) (fx= (at body (fx- (len body) 1)) 10)) (sub body 0 (fx- (len body) 1)) body))
+         (usable (and present (fx> (len head-sha) 0) (or (fx= (len sha) 40) (fx= (len sha) 64)) (lower-hex-loop sha 0)
+                      (not (zero-oid-p sha)) (equal (resolve-commit-sha sha) sha)
+                      (not (commit-ancestor-p sha head-sha)))))
+    (vec (if usable sha "") (or (not (fx= (at r 0) 0)) (and present (not usable))))))
+;; Transport records from ls-tree lines, which carry mode, type, and object id before the path.
+(def- tree-transport-loop ((recs (list str)) (acc (list any))) -> (list any)
+  (if (null recs) (reverse acc)
+    (let* ((ln (car recs)) (tb (bytes-find-byte-in ln 6 (len ln) 9))
+           (path (if (fx>= tb 0) (sub ln (fx+ tb 1) (len ln)) ""))
+           (sp (if (fx>= tb 0) (bytes-find-byte-in ln 7 tb 32) -1)))
+      (tree-transport-loop (cdr recs)
+        (if (and (fx>= tb 0) (fx>= sp 0) (git-transport-p path))
+          (cons (vec path "000000" (sub ln 0 6) "" (sub ln (fx+ sp 1) tb) "A") acc) acc)))))
+;; `(ok . raws)` for every transport entry of the trusted tree in one call. These stay candidates
+;; even when the net diff is empty, because a drop and re-addition can end where trusted started.
+(def- trusted-transport-raws ((trusted-sha str)) -> (pair bool (list any)) !exec
+  (let ((r (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "ls-tree" "-r" "-z" trusted-sha "--") "")))
+    (if (fx= (at r 0) 0) (cons t (tree-transport-loop (split-nul (at r 1)) nil)) (cons nil nil))))
+;; The distinct nonempty lines of an answer, added to a list.
+(def- lines-onto ((ls (list str)) (acc (list str))) -> (list str) (lines-loop ls (names-onto acc (make-map)) acc))
+(def- lines-loop ((ls (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null ls) acc
+    (let ((x (s/trim (car ls))))
+      (if (or (fx= (len x) 0) (has seen x)) (lines-loop (cdr ls) seen acc)
+        (lines-loop (cdr ls) (put seen x t) (append acc (list x)))))))
+;; `#(ok bases)` for every maximal common ancestor of one root with the trusted ref, because a
+;; criss-cross history has several and Git would otherwise pick one by timestamp. An orphan root and
+;; an unborn branch both get the empty tree of this repository's own object format, since neither
+;; shares an ancestor with the trusted ref and each introduced its whole tree.
+(def- transport-base ((trusted-sha str) (sha str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((r (if (fx> (len sha) 0) (sh/exec-cmd (list "git" "merge-base" "--all" trusted-sha sha) "") (vec 1 "" "")))
+         (mbs (lines-onto (s/split-lines (at r 1)) nil))
+         (et (if (pairp mbs) "" (git-empty-tree-oid))))
+    (vec (and (or (fx= (at r 0) 0) (and (fx= (at r 0) 1) (null mbs))) (or (pairp mbs) (fx> (len et) 0)))
+         (if (pairp mbs) mbs (list et)))))
+;; `#(ok bases)` for the merge bases of every root, without repeats.
+(def- transport-bases ((trusted-sha str) (roots (list str)) (acc (list str))) -> (vec any) (!io !fs-ro !exec !try)
+  (if (null roots) (vec t acc)
+    (let ((r (transport-base trusted-sha (car roots))))
+      (if (at r 0) (transport-bases trusted-sha (cdr roots) (lines-onto (at r 1) acc)) (vec nil nil)))))
+;; Transport records from ls-files lines, which carry mode, object id, and stage before the path.
+(def- index-transport-loop ((recs (list str)) (acc (list any))) -> (list any)
+  (if (null recs) (live-transport-raws (reverse acc) nil)
+    (let* ((ln (car recs)) (tb (bytes-find-byte-in ln 6 (len ln) 9))
+           (path (if (fx>= tb 0) (sub ln (fx+ tb 1) (len ln)) ""))
+           (sp (if (fx>= tb 0) (bytes-find-byte-in ln 7 tb 32) -1)))
+      (index-transport-loop (cdr recs)
+        (if (and (fx>= tb 0) (fx>= sp 0) (git-transport-p path))
+          (cons (vec path "000000" (sub ln 0 6) "" (sub ln 7 sp) "A") acc) acc)))))
+;; `(ok . raws)` for every transport entry of the index or head tree. An older landed entry can
+;; match a merge base exactly while unlanded commits touched it, so the diffs alone can't find it.
+(def- current-transport-raws ((head-sha str) (staged bool)) -> (pair bool (list any)) !exec
+  (let ((r (sh/exec-cmd (if staged (list "git" "-c" "core.quotepath=false" "ls-files" "-s" "-z" "--")
+                            (list "git" "-c" "core.quotepath=false" "ls-tree" "-r" "-z" head-sha "--")) "")))
+    (if (fx= (at r 0) 0)
+      (cons t (if staged (index-transport-loop (split-nul (at r 1)) nil) (tree-transport-loop (split-nul (at r 1)) nil)))
+      (cons nil nil))))
+;; `#(ok raws)` holding the raw diff of the index or `head-sha` against every base. The union is
+;; what a staged merge needs: one parent's merge base can already hold an older landed file that
+;; the trusted tree has since deleted or changed, while the other parent exposes it.
+(def- transport-diffs ((bases (list str)) (head-sha str) (staged bool) (acc (list any))) -> (vec any) !exec
+  (if (null bases) (vec t (live-transport-raws acc nil))
+    (let ((r (sh/exec-cmd (append (list "git" "-c" "core.quotepath=false" "diff")
+                            (append (if staged (list "--cached") nil)
+                                    (append (list "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" (car bases))
+                                            (append (if staged nil (list head-sha)) (list "--"))))) "")))
+      (if (fx= (at r 0) 0)
+        (transport-diffs (cdr bases) head-sha staged (append acc (parse-raw-diff-z (split-nul (at r 1)) nil)))
+        (vec nil nil)))))
+;; `#(errs cache)` for the net transport check of a head commit, or of the index when `staged`. Each
+;; comparison starts at a merge base with the trusted ref, so it holds what that side added or
+;; modified, including a file an older remote tip already had. A staged merge compares against both
+;; parents' merge bases and both parents themselves, which is exactly the candidate set of the merge
+;; commit it becomes. A merge state this gate can't use fails closed beside whatever the check still
+;; finds, matching the history loop's refusal of octopus merges. Deletions pass.
+(def- net-transport-errs ((trusted-sha str) (head-sha str) (staged bool) (errs (list str)) (cache any)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((state (if staged (merge-head-state head-sha) (vec "" nil))) (mh (at state 0))
+         (errs0 (if (at state 1)
+                  (cons "the staged MERGE_HEAD does not name exactly one usable merge parent in a plain file, so the merge is rejected fail-closed" errs) errs))
+         (roots (append (if (fx> (len head-sha) 0) (list head-sha) nil) (if (fx> (len mh) 0) (list mh) nil)))
+         (mbs (transport-bases trusted-sha (if (null roots) (list "") roots) nil)))
+    (if (not (at mbs 0))
+      (vec (cons "git cannot find the merge base with the trusted ref for the Git transport check (fail-closed)" errs0) cache)
+      (let ((d (transport-diffs (append (at mbs 1) (if (fx> (len mh) 0) roots nil)) head-sha staged nil)))
+        (if (not (at d 0))
+          (vec (cons "git cannot read the net diff for the Git transport check (fail-closed)" errs0) cache)
+          (let* ((diff (at d 1)) (tr (trusted-transport-raws trusted-sha))
+                 (tr-raws (unexcused-transport-raws (cdr tr)
+                            (names-onto (transport-raw-paths diff nil) (make-map)) nil))
+                 (cur (transport-tree-entries (if staged "" head-sha) tr-raws))
+                 (live (append diff (matching-transport-raws tr-raws (at cur 1) (at cur 2) nil)))
+                 (now (current-transport-raws head-sha staged))
+                 (inherited (unexcused-transport-raws (cdr now) (names-onto (transport-raw-paths live nil) (make-map)) nil)))
+            (if (not (and (car tr) (car now) (at cur 0)))
+              (vec (cons "git cannot read a tree for the Git transport check (fail-closed)" errs0) cache)
+              (check-transport-live trusted-sha live inherited roots
+                "Git transport file forbidden in git (*.bundle, *.pack, *.idx): " errs0 cache))))))))
 ;; `#(ok map)` of the commits this push genuinely introduces: in `base..head`, and not reachable from
 ;; the trusted ref. A rebased topic therefore carries only its own commits, however old its remote tip is.
 (def- unlanded-commits ((base-sha str) (head-sha str) (trusted-sha str)) -> (vec any) !exec
@@ -1026,14 +1372,13 @@
 ;; Flags any forbidden symlink (mode `120000`) introduced in one commit's diff-tree (blocking add-then-delete history smuggling).
 (def- check-commit-symlinks ((sha str) (syms (list str)) (errs (list str))) -> (list str)
   (if (null syms) errs (check-commit-symlinks sha (cdr syms) (cons (cat "symlink (mode 120000) introduced in outgoing commit " sha " on forbidden path: " (car syms)) errs))))
-;; Flags any binary blob added/modified in one commit's diff-tree. Transport files count only in an
-;; unlanded commit, so history that the trusted ref already has can't blame a topic rebased over it.
-(def- check-commit-blobs ((sha str) (paths (list str)) (unlanded bool) (errs (list str))) -> (list str) (if (null paths) errs
+;; Flags any binary blob added/modified in one commit's diff-tree. Transport files need the raw mode
+;; and object id, so the history loop checks those separately and only for unlanded commits.
+(def- check-commit-blobs ((sha str) (paths (list str)) (errs (list str))) -> (list str) (if (null paths) errs
     (let* ((p (car paths))
            (e1 (if (forbidden-build-artifact-p p)
                  (cons (cat "build-time artifact introduced in outgoing commit " sha " (use build/xa_compiler_all.aln): " p) errs) errs)))
-      (check-commit-blobs sha (cdr paths) unlanded (let ((e2 (if (binary-blob-p p) (cons (cat "binary blob introduced in outgoing commit " sha ": " p) e1) e1)))
-          (if (and unlanded (git-transport-p p)) (cons (cat "Git transport file introduced in outgoing commit " sha " (*.bundle, *.pack, *.idx): " p) e2) e2))))))
+      (check-commit-blobs sha (cdr paths) (if (binary-blob-p p) (cons (cat "binary blob introduced in outgoing commit " sha ": " p) e1) e1)))))
 ;; Rejects binary-classified diffs on exempt bench JSON/SVG/README or text source/doc paths inside one outgoing commit.
 (def- check-commit-binary-z ((sha str) (recs (list str)) (errs (list str))) -> (list str) (if (null recs) errs
     (let ((ln (car recs))) (if (fx= (len ln) 0) (check-commit-binary-z sha (cdr recs) errs) (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9))
@@ -1163,11 +1508,11 @@
   (if (null vs) acc (split-values-onto sha (cdr vs) (cons "--split" (cons sha (cons (car vs) acc))))))
 ;; A commit in `hid` failed already and has no entry in `trailers`, so no error about its trailers follows.
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
-(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (hid (map str bool)) (unlanded (map str bool)) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
+(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (hid (map str bool)) (unlanded (map str bool)) (trusted-sha str) (head-landed bool) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
-                             (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
+                             (em-cfg (vec any)) (errs (list str)) (tr-cache any)) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
+        (check-commits-history (cdr shas) listed trailers splits hid unlanded trusted-sha head-landed skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs tr-cache)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
                             "--encoding=UTF-8" "--format=%P%n%T%n%ae%n%ce"
@@ -1177,12 +1522,22 @@
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
-            (let* ((rc (parse-raw-commit-loop (split-nul (at r1 1)) nil 0 "" nil nil nil listed allow-mv (make-map) (make-map)))
+            (check-commits-history (cdr shas) listed trailers splits hid unlanded trusted-sha head-landed skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs) tr-cache))
+            (let* ((raw-recs (split-nul (at r1 1))) (rc (parse-raw-commit-loop raw-recs nil 0 "" nil nil nil listed allow-mv (make-map) (make-map)))
                    (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
+                   (cm (parse-commit-meta-lines (pgt/split-byte-tf (at r2b 1) 10 0 (len (at r2b 1)) nil)))
+                   (parents (at cm 0)) (tree-s (at cm 1)) (ae-s (at cm 2)) (ce-s (at cm 3))
+                   ;; Only an unlanded commit can introduce a transport file. A merge's parents are the only roots that can prove one was inherited rather than inserted by the merge itself.
+                   (tr-raws (if (has unlanded sha) (commit-transport-raws sha parents raw-recs) (vec t nil)))
+                   (tr-r (cond ((not (has unlanded sha)) (vec errs tr-cache))
+                           ((not (at tr-raws 0)) (vec (cons (cat "git cannot read the transport diff of outgoing commit " sha " (fail-closed)") errs) tr-cache))
+                           (t (check-transport-live trusted-sha (at tr-raws 1) nil
+                                (if (fx>= (len parents) 2) parents nil)
+                                (cat "Git transport file introduced in outgoing commit " sha " (*.bundle, *.pack, *.idx): ") errs tr-cache))))
+                   (e-tr (at tr-r 0))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
-                         (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live (has unlanded sha) errs)))))
+                         (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live e-tr)))))
                    (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
                    (eff-tier (at rc 6)) (eff-trig (at rc 7))
@@ -1192,12 +1547,11 @@
                                    (t eff-trig)))
                    (need-3 (fx= req-tier 3))
                    (tls (if (has trailers sha) (get trailers sha) nil)) (rev-ev (pgt/eval-commit-reviews tls))
-                   (tmsg (if (has hid sha) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
+                   ;; The trailer ban follows the co-author check: an older tip can't resurrect a legacy trailer, but once the head itself has landed the whole range is audited again. A banned trailer still earns no review credit above.
+                   (tmsg (if (or (has hid sha) (and (not head-landed) (not (has unlanded sha)))) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
                    (has-3llm (and (at rev-ev 0) (fx>= (pgt/family-mask-count (at rev-ev 3)) 3)))
                    (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
-                   (cm (parse-commit-meta-lines (pgt/split-byte-tf (at r2b 1) 10 0 (len (at r2b 1)) nil)))
-                   (parents (at cm 0)) (tree-s (at cm 1)) (ae-s (at cm 2)) (ce-s (at cm 3))
                    (e2 (check-commit-emails (cat "commit " sha) ae-s ce-s pats em-cfg e2a))
                    (tmap (parse-kv-trailers-loop tls (make-map)))
                    (pc-r (pgt/parse-perf-policy-changes (if (has tmap "perf-policy-change") (get tmap "perf-policy-change") nil) (make-map)))
@@ -1221,7 +1575,7 @@
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
+              (check-commits-history (cdr shas) listed trailers splits hid unlanded trusted-sha head-landed skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5 (at tr-r 1))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
@@ -1614,7 +1968,7 @@
              (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
         (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-rw 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0))) (progn (print "check_pre_push --staged: git diff --cached failed") 1)
           (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3))
-                 (e-em (net-transport-errs tr-sha (resolve-commit-sha "HEAD") t (check-staged-emails pats em-cfg nil))))
+                 (e-em (at (net-transport-errs tr-sha (resolve-commit-sha "HEAD") t (check-staged-emails pats em-cfg nil) (map)) 0)))
             (if (null all-paths)
               ;; A merge can keep the tree of HEAD (`merge -s ours`) and still bring back files that the other parent split away.
               (let ((e-dd (if (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0) (check-os-d2 tr-sha (list "--staged") (check-dir-density tr-sha (list "--staged") e-em)) e-em)))
@@ -1692,17 +2046,18 @@
                        ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
                        (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
                        ;; A rebased topic brings along commits that main already has. After a push main has the head too, and then the whole range is checked.
-                       (fresh (append (list head-sha (cat "^" base0)) (if (landed-on-trusted-p head-sha trusted-sha) nil (list (cat "^" trusted-sha)))))
+                       (head-landed (landed-on-trusted-p head-sha trusted-sha))
+                       (fresh (append (list head-sha (cat "^" base0)) (if head-landed nil (list (cat "^" trusted-sha)))))
                        (unl-r (unlanded-commits base0 head-sha trusted-sha))
-                       (e-tr (net-transport-errs trusted-sha head-sha nil (if (at unl-r 0) e3b (cons "git cannot list the unlanded commits for the Git transport check (fail-closed)" e3b))))
+                       (net-r (net-transport-errs trusted-sha head-sha nil (if (at unl-r 0) e3b (cons "git cannot list the unlanded commits for the Git transport and public trailer checks (fail-closed)" e3b)) (map))) (e-tr (at net-r 0))
                        (coa-r (coa/coauthor-errs fresh (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e-tr (cons "cannot read the commit trailers (fail-closed)" e-tr)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
                        (tls (coa/drop-hidden (at tr-r 1) hid))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
                                       (not (pgt/raw-log-has-modify-p (split-nul (at r-mv 1))))))
-                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid (at unl-r 1) skip-review force-3 allow-mv pbs0 trusted-has-tf
-                                                      vids tr-meta pats em-cfg (if (and skip-review (not force-3)) e3c (coa/bot-errs fresh tls e3c)))) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
+                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid (at unl-r 1) trusted-sha head-landed skip-review force-3 allow-mv pbs0 trusted-has-tf
+                                                      vids tr-meta pats em-cfg (if (and skip-review (not force-3)) e3c (coa/bot-errs fresh tls e3c)) (at net-r 1))) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (member "bench/perf_guard/budgets.json" del-paths))
@@ -2291,8 +2646,16 @@
                           (pgv/all-p git-transport-p (list "repo.bundle" "REPO.BUNDLE" "lib/n/objects.pack" "tools/n/objects.PaCk" "bench/n/objects.idx" "a.IDX"
                               "a.bundle\n" "a.pack \t\r" "lib/n/objects.idx\n\n" "REPO.BUNDLE "))
                           (not (git-transport-p "src/a.aln")) (not (git-transport-p "a.bundled")) (not (git-transport-p "a.bundle/x.aln")) (not (git-transport-p "a.bundle\nx"))
-                          (pairp (check-commit-blobs "abc" (list "lib/n/objects.idx\n") t nil)) (null (check-commit-blobs "abc" (list "lib/n/objects.idx") nil nil))
-                          (null (check-commit-blobs "abc" (list "src/a.aln") t nil)) (pairp (check-transport-paths (list "a.bundle\n") nil))
+                          (null (check-commit-blobs "abc" (list "src/a.aln") nil))
+                          ;; Only the exact trusted entry passes a merge; a new object, a mode change, an unresolved path and an ordinary change don't.
+                          (let ((tr (vec "a.bundle" "000000" "100644" "0000" "1111" "A")) (md (map "a.bundle" "100644")) (sh (map "a.bundle" "1111")))
+                            (and (null (transport-raw-errs (list tr) md sh "x: " nil))
+                                 (pairp (transport-raw-errs (list (vec "a.bundle" "000000" "100644" "0000" "2222" "A")) md sh "x: " nil))
+                                 (pairp (transport-raw-errs (list (vec "a.bundle" "000000" "100755" "0000" "1111" "A")) md sh "x: " nil))
+                                 (pairp (transport-raw-errs (list (vec "b.bundle" "000000" "100644" "0000" "1111" "A")) md sh "x: " nil))
+                                 (pairp (transport-raw-errs (list tr) (map) (map) "x: " nil))
+                                 (pairp (transport-raw-errs (list (vec "a.bundle" "000000" "100644" "0000" "0000" "A")) md (map "a.bundle" "0000") "x: " nil))
+                                 (fx= (len (live-transport-raws (list tr tr (vec "a.bundle" "100644" "000000" "1111" "0000" "D") (vec "u.bundle" "100644" "000000" "1111" "0000" "U")) nil)) 2)))
                           (not (generated-aln-p "src/xa_compiler_all.aln" 'flat))
                           (pgv/all-p forbidden-build-artifact-p (list "src/xa_compiler_all.aln" "build/xa_compiler_all.aln" ".build_cache/Hidden.lean"
                               "lib/.build_cache/x" "ext/ml/build/x.so")) (not (forbidden-build-artifact-p "ext/ml/builder.aln"))
