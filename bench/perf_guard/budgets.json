@@ -983,7 +983,7 @@
         "compile.app_ml_mobile_x64.branch_misses": 5684253,
         "compile.app_ml_mobile_x64.branches": 181770139,
         "compile.app_ml_mobile_x64.cycles": 553680136,
-        "compile.app_ml_mobile_x64.insns": 770476118,
+        "compile.app_ml_mobile_x64.insns": 767768814,
         "compile.app_ml_retrieval_a64.branch_misses": 47731080,
         "compile.app_ml_retrieval_a64.branches": 1419636523,
         "compile.app_ml_retrieval_a64.cycles": 6495310838,
