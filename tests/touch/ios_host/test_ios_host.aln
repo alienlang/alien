@@ -145,20 +145,31 @@
   (let ((out (cat tmp "/" probe ".o")))
     (alien (append (strict) (list "--lib-prefix" "probe_" "--lib-tc=r15" "--lib-dir" (test-dir) "-O2" "--file" (cat (test-dir) "/" probe ".aln") "--out-obj" out))) out))
 (def- probe-objects ((tmp str) (ps (list str))) -> i64 !exec (if (null ps) 0 (progn (probe-object tmp (car ps)) (probe-objects tmp (cdr ps)))))
-(def- trace ((cc str) (tmp str) (shared (list str)) (host str) (probe str)) -> str (!exec !fs-ro)
+(def- trace ((cc str) (tmp str) (shared (list str)) (host str) (probe str)) -> Run (!exec !fs-ro)
   (command (append (list "timeout" "60" cc (cat tmp "/" probe ".o") host (dev-of host)) (append shared (append (wraps probe) (list (aliases) "-lpthread" "-lm" "-o" (cat host "-" probe ".run"))))))
-  (let* ((exe (cat host "-" probe ".run")) (plain (if (equal probe "live_probe") (live exe tmp (apps)) (run-exe exe "HOST_CASE=all")))) (if (s/starts-with probe "fault_") (cat (sweeps exe (kinds-of probe)) plain) plain)))
-(def- run-exe ((exe str) (env str)) -> str !exec
-  (let ((r (sh/exec-cmd (list "timeout" "60" "env" env (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe) ""))) (if (= (at r 0) 0) (at r 1) (cat (at r 1) "\nstatus " (str (at r 0)) "\n"))))
-;; live_probe runs once for each app, whose bytecode build-shared made. The last line of the last run says whether all is well, like every probe.
+  (let* ((exe (cat host "-" probe ".run")) (plain (if (equal probe "live_probe") (live exe tmp (apps)) (run-exe exe "HOST_CASE=all")))) (if (s/starts-with probe "fault_") (both (sweeps exe (kinds-of probe)) plain) plain)))
+;; With at most 1 GB of address space. The largest healthy probe has 204 MB, but a planted fault can be an endless loop that allocates: one had 28 GB.
+;; A machine that already allows less keeps its own limit.
+(def- run-exe ((exe str) (env str)) -> Run !exec
+  (let* ((r (sh/exec-cmd (list "timeout" "60" "sh" "-c" "m=$(command ulimit -v); case $m in unlimited) ;; ''|*[!0-9]*) exit 99;; esac; if [ \"$m\" = unlimited ] || [ \"$m\" -gt 1048576 ]; then command ulimit -v 1048576 || exit 99; fi; exec env \"$@\"" "_" env (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe) "")) (rc (at r 0)) (out (at r 1)))
+    (cons (if (= rc 0) out (cat out "\nstatus " (str rc) "\n")) (and (= rc 0) (well-p (s/split-lines out) (s/starts-with env "HOST_SWEEP=") "")))))
+;; What a process said, or several of them, and whether each of them ended well.
+(type Run (pair str bool))
+(def- both ((a Run) (b Run)) -> Run (cons (cat (car a) (car b)) (and (cdr a) (cdr b))))
+;; Whether a process with status 0 says at its end that all is well, and nothing against it before. An Alien error, such as one for want of memory, ends with
+;; status 0 too, but with "result 99".
+(def- well-p ((xs (list str)) (sweep bool) (last str)) -> bool
+  (cond ((null xs) (if sweep (and (s/starts-with last "sweep ") (s/ends-with last " places, 0 do harm")) (equal last "result 0 violations 0")))
+        ((or (s/contains (car xs) "FAIL ") (s/contains (car xs) "violation: ")) nil) ((equal (car xs) "") (well-p (cdr xs) sweep last)) (t (well-p (cdr xs) sweep (car xs)))))
+;; live_probe runs once for each app, whose bytecode build-shared made. Each has to say at its end that all is well, like every probe.
 (def- apps () -> (list str) (list "examples/touch/counter.aln" "examples/touch/pulse_feed.aln" "examples/touch/widget_gallery.aln" "examples/alienpic/alienpic.aln"))
-(def- live ((exe str) (tmp str) (xs (list str))) -> str !exec
-  (if (null xs) "" (cat (run-exe exe (cat "HOST_APP=" (bytecode tmp (car xs)))) (live exe tmp (cdr xs)))))
+(def- live ((exe str) (tmp str) (xs (list str))) -> Run !exec
+  (if (null xs) (cons "" t) (both (run-exe exe (cat "HOST_APP=" (bytecode tmp (car xs)))) (live exe tmp (cdr xs)))))
 ;; Next to the shared objects, or in the folder above for the process of a planted fault.
 (def- bytecode ((tmp str) (app str)) -> str !exec (cat (sh/getenv-or "HOST_AMBC" tmp) "/" (base app) ".ambc"))
 (def- emit-apps ((ebin str) (tmp str) (xs (list str))) -> i64 !exec
   (if (null xs) 0 (progn (command (list "timeout" "120" ebin (car xs) (bytecode tmp (car xs)))) (emit-apps ebin tmp (cdr xs)))))
-(def- sweeps ((exe str) (kinds (list str))) -> str !exec (if (null kinds) "" (cat (run-exe exe (cat "HOST_SWEEP=" (car kinds))) (sweeps exe (cdr kinds)))))
+(def- sweeps ((exe str) (kinds (list str))) -> Run !exec (if (null kinds) (cons "" t) (both (run-exe exe (cat "HOST_SWEEP=" (car kinds))) (sweeps exe (cdr kinds)))))
 (def- kinds-of ((probe str)) -> (list str) (if (s/ends-with probe "_ends") (list "clear") (list "nil" "alloc" "clear" "gone")))
 
 ;; part_d_kit.aln exports "wrap_X" to take the place of the function X for the host, by the linker's --wrap, and calls the function that
@@ -465,7 +476,7 @@
     (let ((old (read-file file)))
       (if (s/contains old (at f 2)) nil (error (cat "fault text not found in " (at f 1) ": " (at f 2))))
       (sh/write-atomic file (s/replace-all old (at f 2) (at f 3)) 420))
-    (let ((got (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0))))
+    (let ((got (car (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0)))))
       (or (s/contains got "log: FAIL ") (s/contains got "violation: ") (s/contains got "result 99 ") (s/contains got "status 1") (not (traces-ok (at f 0) got))))))
 ;; The shared objects, with host_symbols.als of dir compiled again if that is the changed file.
 (def- with-symbols ((dir str) (file str) (shared (list str))) -> (list str) !exec
@@ -757,7 +768,7 @@
     (if (or (null i) (< i 0)) "" (let ((e (s/index-of got " places"))) (cat ", " (sub got (+ i 6) e) (places (sub got (+ e 7) (len got))))))))
 (def- run-probes ((cc str) (tmp str) (shared (list str)) (host str) (ps (list str)) (bad i64)) -> i64 (!exec !fs-ro !io)
   (if (null ps) bad
-    (let* ((got (trace cc tmp shared host (car ps))) (same (traces-ok (car ps) got)) (ok (and same (s/ends-with got "result 0 violations 0\n") (not (s/contains got "FAIL ")) (not (s/contains got "violation: ")))))
+    (let* ((run (trace cc tmp shared host (car ps))) (got (car run)) (same (traces-ok (car ps) got)) (ok (and same (cdr run))))
       (print (cond (ok (cat "[OK] " (car ps) " with " (base host) (places got)))
                    (same (cat "[FAIL] " (car ps) "\n" got))
                    (t (cat "[FAIL] " (car ps) ": the trace " (first-difference (s/split-lines (tt/common got)) (s/split-lines (pd/text)))))))
@@ -767,18 +778,24 @@
 (def- faults-of ((fs (list (vec str))) (one str)) -> (list (vec str))
   (cond ((or (null fs) (equal one "")) fs) ((equal (at (car fs) 0) one) (cons (car fs) (faults-of (cdr fs) one))) (t (faults-of (cdr fs) one))))
 (def- host-of ((tmp str) (level str) (probe str)) -> str (cat tmp (if (part-b-p probe) "/part-b" "/host") level ".o"))
+;; Each run leaves its verdict in a file of its own. In the pipe that they share, the lines of two runs can mix.
+(def- verdict-file ((tmp str) (run str)) -> str (cat tmp "/verdict" (s/replace-all run " " "-")))
+(def- not-ok ((tmp str) (runs (list str))) -> i64 (!fs-ro !try)
+  (if (null runs) 0 (+ (if (equal (sh/read-file-or (verdict-file tmp (car runs)) "") "ok") 0 1) (not-ok tmp (cdr runs)))))
 ;; Every probe at both levels, each in a process of its own like the planted faults: `probe DIR CC LEVEL NAME`. Returns how many failed.
 (def- run-both ((bin str) (cc str) (tmp str) (shared (list str)) (ps (list str))) -> i64 (!exec !fs !fs-ro !io !try)
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
   (map-each (lambda ((level str)) -> str
               (cat (host-object (host-dir) level (cat tmp "/host" level ".o") nil) (host-object (host-dir) level (cat tmp "/part-b" level ".o") t))) (list "-O2" "-Os"))
-  (let* ((r (again bin tmp (list "probe" tmp cc) (append (tagged "-O2" ps) (tagged "-Os" ps)))) (bad (- (* 2 (len ps)) (count-of (at r 1) "[OK]"))))
+  (let* ((runs (append (tagged "-O2" ps) (tagged "-Os" ps))) (r (again bin tmp (list "probe" tmp cc) runs)) (short (not-ok tmp runs)) (bad (if (and (= short 0) (not (= (at r 0) 0))) 1 short)))
     (print (cat (at r 1) (if (= bad 0) "" (at r 2))))
     bad))
 (def- map-each ((f (fn (str) str (!exec !fs !fs-ro !try))) (xs (list str))) -> i64 (!exec !fs !fs-ro !try) (if (null xs) 0 (progn (f (car xs)) (map-each f (cdr xs)))))
 (def- tagged ((level str) (ps (list str))) -> (list str) (if (null ps) nil (cons (cat level " " (car ps)) (tagged level (cdr ps)))))
 (def- one-probe ((tmp str) (cc str) (level str) (probe str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (progn (run-probes cc tmp (lines-of (read-file (cat tmp "/objects.txt"))) (host-of tmp level probe) (list probe) 0) 0))
+  (let ((bad (run-probes cc tmp (lines-of (read-file (cat tmp "/objects.txt"))) (host-of tmp level probe) (list probe) 0)))
+    (sh/write-atomic (verdict-file tmp (cat level " " probe)) (if (= bad 0) "ok" "failed") 420)
+    bad))
 ;; HOST_PART=1 runs everything but the planted faults, 2 and 3 run half of the faults each, so that a run of all touch tests can share the time.
 (def- part () -> str !exec (sh/getenv-or "HOST_PART" ""))
 (def- in-part ((n i64)) -> (list str) !exec
