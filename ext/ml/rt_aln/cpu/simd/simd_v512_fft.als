@@ -1,15 +1,54 @@
-;;; Allocation-free x86-64 ELF leaves. Compile with --allow-fp-simd and --verify-ir.
-;;; Dispatch uses the Alien-S AVX-512 guard (ALIEN_NO_AVX512=1 on Linux).
-;;; All dimensions must be in [0, 2^30]. Every pointer must be non-null even for empty work.
-;;; Callers own live, possibly unaligned buffers of the documented sizes. Address wrap and
-;;; disallowed overlap return -1 before any write. Otherwise the leaves return 0.
-;;; Floating point inputs other than the Cholesky diagonal follow IEEE arithmetic.
+;;; Allocation-free split-complex radix-2 FFT and linear algebra leaves for x86-64 ELF.
+;;; Compile with --allow-fp-simd and --verify-ir. The transform is in-place and batched:
+;;; real and imaginary rows are separate, so this file has no interleaved, real-only or
+;;; short-time transform with its own aliasing rules. AXPY, DOT, GER and a Cholesky solve
+;;; share the file because they use the same vector loops.
+;;;
+;;; The Linux probe honors ALIEN_NO_AVX512 exactly when its value is "1"; unset, empty and
+;;; every other value leave CPUID in charge, and x86-64-none reads no environment. Small
+;;; work stays scalar even on AVX-512 hardware where measurements showed the vector entry
+;;; cost losing: an FFT below 16 total cells, a GER row below 8 cells, a Cholesky backward
+;;; update below 16 cells and a DOT row below 64 cells.
+;;;
+;;; Every dimension is in [0, 2^30], the FFT length is also a nonzero power of two, and
+;;; every pointer must be non-null even when the work is empty. Callers own live, possibly
+;;; unaligned buffers for the full declared spans; Cholesky, for example, declares all of
+;;; its n*n factor even though it never reads the upper triangle. A span may end exactly
+;;; at 2^64, but one that wraps past it, an out-of-range dimension or a disallowed overlap
+;;; returns -1 before any write, and success returns 0. Read-only operands may alias each
+;;; other, while AXPY alone permits a writable operand to alias its input exactly.
+;;;
+;;; The floating-point contract assumes the default IEEE-754 environment, with
+;;; round-to-nearest-even and FTZ/DAZ off, and exception flags are not part of the
+;;; contract. That wording is narrower than it may look: masked lanes in AXPY and FFT
+;;; butterflies have both operands zeroed (FFT scaling masks data against a finite
+;;; reciprocal) and cannot create an exception, but an active signaling NaN, an invalid
+;;; operation or a finite result that overflows or underflows can still trap when the
+;;; caller unmasks it. Other rounding or flush modes can change the last bits, signed
+;;; zeros and subnormals, so the tests only promise results in the default environment.
+;;; The FFT, AXPY, GER and Cholesky use the same f32 operation order on both paths. The
+;;; inverse FFT scales last, which means either direction can overflow finite extremes
+;;; into infinities or NaN bins before a final 1/n would have helped.
+;;;
+;;; DOT is the one kernel whose summation depends on the path. Its scalar form widens each
+;;; operand before multiplying and adds products in order in f64. The wide form screens
+;;; exponent bits first, sends non-finite, overflow-risk and uniformly tiny rows to that
+;;; f64 loop, and otherwise flushes four 16-lane f32 FMA chains into f64 every 2^24 terms
+;;; without any f32 fold or horizontal reduction. Wide lanes can still round a long chain
+;;; differently from sequential f64. A row counts as uniformly tiny when the stored exponents
+;;; of its largest |x| and its largest |y| add up to less than 128, which puts every product
+;;; below 2^-125, unless one prefix is exactly zero. Products can still round or underflow in
+;;; their lanes when a row passes this screen: when large values of one input meet only tiny
+;;; values of the other, or when the largest value of one input is subnormal (stored exponent
+;;; 0) and the other reaches 2.
 
 ;; A nonempty span's last byte must still lie in the unsigned address space.
 (def- v512_span_wraps ((p u64) (bytes u64)) -> i64
   (return (if (and (!= bytes 0) (u< (+ p (- bytes 1)) p)) 1 0)))
 
 ;; Tests half-open unsigned byte ranges: -1 for wrap, 1 for overlap, 0 for disjoint or empty.
+;; This query is pure address arithmetic, so address zero is an ordinary range here; the
+;; kernels themselves reject null pointers, empty work included, before they ask.
 (def v512_fft_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
   (if (or (!= (call-leaf v512_span_wraps a an) 0) (!= (call-leaf v512_span_wraps b bn) 0))
     (return -1))
@@ -92,7 +131,9 @@
 
 ;; At small stages each 16-cell tile holds several butterfly groups, possibly in different
 ;; batches. Lanes with bit `half` clear address the left operands; shifting the base by `half`
-;; gives the right operands at the same lanes. Masking also covers a short last tile.
+;; gives the right operands at the same lanes. Masking also covers a short last tile, and the
+;; twiddles get the same mask as the data: an inactive zero times an infinite twiddle
+;; would otherwise raise a spurious invalid that the scalar path never sees.
 (def- v512_fft_small ((re (ptr f32 mut)) (im (ptr f32 mut)) (cos (ptr f32)) (sin (ptr f32))
                      (n i64) (total i64) (sign f32)) -> i64
   (attrs avx512)
@@ -109,8 +150,9 @@
             (let* ((k i64 (if (>= (- total i) 16) pattern (bit-and pattern (- (shl 1 (- total i)) 1))))
                    (b i64 (+ i half))
                    (br f32x16 (v512-maskz-loadu-f32 k re b)) (bi f32x16 (v512-maskz-loadu-f32 k im b))
-                   (tr f32x16 (v512-sub-f32 (v512-mul-f32 br cv) (v512-mul-f32 bi sv)))
-                   (ti f32x16 (v512-add-f32 (v512-mul-f32 bi cv) (v512-mul-f32 br sv)))
+                   (ck f32x16 (v512-maskz-mov-f32 k cv)) (sk f32x16 (v512-maskz-mov-f32 k sv))
+                   (tr f32x16 (v512-sub-f32 (v512-mul-f32 br ck) (v512-mul-f32 bi sk)))
+                   (ti f32x16 (v512-add-f32 (v512-mul-f32 bi ck) (v512-mul-f32 br sk)))
                    (ar f32x16 (v512-maskz-loadu-f32 k re i)) (ai f32x16 (v512-maskz-loadu-f32 k im i)))
               (v512-mask-storeu-f32! k re i (v512-add-f32 ar tr))
               (v512-mask-storeu-f32! k im i (v512-add-f32 ai ti))
@@ -194,7 +236,7 @@
       (return -1))
     (if (or (= batches 0) (= n 1)) (return 0))
     (call-leaf v512_fft_bit_reverse re im n total)
-    (if (cpu-has-avx512)
+    (if (and (cpu-has-avx512) (>= total 16))
       (let ((sign f32 (if (= inverse 1) 1.0 -1.0)))
         (call-leaf v512_fft_small re im cos sin n total sign)
         (if (> n 16) (call-leaf v512_fft_large re im cos sin n total sign))
@@ -211,7 +253,8 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Vector AXPY inner span. The final load and store share one mask, so only live elements change.
+;; Vector AXPY inner span. The final loads, coefficient and store share one mask, so only
+;; live elements change and an inactive zero cannot meet an infinite alpha.
 (def- v512_axpy_vec ((x (ptr f32)) (xo i64) (y (ptr f32 mut)) (yo i64) (n i64) (alpha f32)) -> i64
   (attrs avx512)
   (let ((a f32x16 (v512-set1-f32 alpha)) (i i64 0))
@@ -222,7 +265,8 @@
     (if (< i n)
       (let ((k i64 (- (shl 1 (- n i)) 1)) (at i64 (+ yo i)))
         (v512-mask-storeu-f32! k y at
-          (v512-add-f32 (v512-mul-f32 a (v512-maskz-loadu-f32 k x (+ xo i))) (v512-maskz-loadu-f32 k y at)))))
+          (v512-add-f32 (v512-mul-f32 (v512-maskz-mov-f32 k a) (v512-maskz-loadu-f32 k x (+ xo i)))
+                        (v512-maskz-loadu-f32 k y at)))))
     (return 0)))
 
 ;; Shared validated dispatch over a flattened AXPY span, possibly spanning several rows.
@@ -254,10 +298,83 @@
       (set! i (+ i 1)))
     (return sum)))
 
+;; Widen four 16-lane chains from a stack buffer and add them in f64, in the order of the f32
+;; reduction that this replaced: the four chains of each lane, then lanes 8, 4, 2 and 1 apart.
+;; Chain c of lane k lies at byte 64*c + 4*k; fixed offsets let the verifier prove each load.
+(def- v512_f64_lanes ((p (slice u8 mut))) -> f64
+  (let (
+        (s0 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 0)) (f32->f64 (load-f32 p 64)))
+                           (f64+ (f32->f64 (load-f32 p 128)) (f32->f64 (load-f32 p 192))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 32)) (f32->f64 (load-f32 p 96)))
+                           (f64+ (f32->f64 (load-f32 p 160)) (f32->f64 (load-f32 p 224))))))
+        (s1 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 4)) (f32->f64 (load-f32 p 68)))
+                           (f64+ (f32->f64 (load-f32 p 132)) (f32->f64 (load-f32 p 196))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 36)) (f32->f64 (load-f32 p 100)))
+                           (f64+ (f32->f64 (load-f32 p 164)) (f32->f64 (load-f32 p 228))))))
+        (s2 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 8)) (f32->f64 (load-f32 p 72)))
+                           (f64+ (f32->f64 (load-f32 p 136)) (f32->f64 (load-f32 p 200))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 40)) (f32->f64 (load-f32 p 104)))
+                           (f64+ (f32->f64 (load-f32 p 168)) (f32->f64 (load-f32 p 232))))))
+        (s3 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 12)) (f32->f64 (load-f32 p 76)))
+                           (f64+ (f32->f64 (load-f32 p 140)) (f32->f64 (load-f32 p 204))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 44)) (f32->f64 (load-f32 p 108)))
+                           (f64+ (f32->f64 (load-f32 p 172)) (f32->f64 (load-f32 p 236))))))
+        (s4 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 16)) (f32->f64 (load-f32 p 80)))
+                           (f64+ (f32->f64 (load-f32 p 144)) (f32->f64 (load-f32 p 208))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 48)) (f32->f64 (load-f32 p 112)))
+                           (f64+ (f32->f64 (load-f32 p 176)) (f32->f64 (load-f32 p 240))))))
+        (s5 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 20)) (f32->f64 (load-f32 p 84)))
+                           (f64+ (f32->f64 (load-f32 p 148)) (f32->f64 (load-f32 p 212))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 52)) (f32->f64 (load-f32 p 116)))
+                           (f64+ (f32->f64 (load-f32 p 180)) (f32->f64 (load-f32 p 244))))))
+        (s6 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 24)) (f32->f64 (load-f32 p 88)))
+                           (f64+ (f32->f64 (load-f32 p 152)) (f32->f64 (load-f32 p 216))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 56)) (f32->f64 (load-f32 p 120)))
+                           (f64+ (f32->f64 (load-f32 p 184)) (f32->f64 (load-f32 p 248))))))
+        (s7 f64 (f64+ (f64+ (f64+ (f32->f64 (load-f32 p 28)) (f32->f64 (load-f32 p 92)))
+                           (f64+ (f32->f64 (load-f32 p 156)) (f32->f64 (load-f32 p 220))))
+                     (f64+ (f64+ (f32->f64 (load-f32 p 60)) (f32->f64 (load-f32 p 124)))
+                           (f64+ (f32->f64 (load-f32 p 188)) (f32->f64 (load-f32 p 252)))))))
+    (return (f64+ (f64+ (f64+ s0 s4) (f64+ s2 s6)) (f64+ (f64+ s1 s5) (f64+ s3 s7))))))
+
+;; True when all 16 magnitude words in a stack buffer are zero. Fixed offsets, as above.
+(def- v512_lanes_zero ((p (slice u8 mut))) -> i64
+  (let (
+        (s0 u64 (bit-or (f32->bits (load-f32 p 0)) (f32->bits (load-f32 p 4))))
+        (s1 u64 (bit-or (f32->bits (load-f32 p 8)) (f32->bits (load-f32 p 12))))
+        (s2 u64 (bit-or (f32->bits (load-f32 p 16)) (f32->bits (load-f32 p 20))))
+        (s3 u64 (bit-or (f32->bits (load-f32 p 24)) (f32->bits (load-f32 p 28))))
+        (s4 u64 (bit-or (f32->bits (load-f32 p 32)) (f32->bits (load-f32 p 36))))
+        (s5 u64 (bit-or (f32->bits (load-f32 p 40)) (f32->bits (load-f32 p 44))))
+        (s6 u64 (bit-or (f32->bits (load-f32 p 48)) (f32->bits (load-f32 p 52))))
+        (s7 u64 (bit-or (f32->bits (load-f32 p 56)) (f32->bits (load-f32 p 60)))))
+    (return (if (= (bit-or (bit-or (bit-or s0 s1) (bit-or s2 s3)) (bit-or (bit-or s4 s5) (bit-or s6 s7))) 0) 1 0))))
+
+;; True when one DOT prefix is exactly zero, signed zeros included. Integer ORs over the
+;; magnitude bits keep signaling NaNs quiet, although the caller only asks after its screen
+;; has already ruled non-finite rows out.
+(def- v512_dot_prefix_zero ((x (ptr f32)) (y (ptr f32)) (row i64) (n i64)) -> i64
+  (attrs avx512)
+  (local-buf pad 64)
+  (local-buf pad2 64)
+  (let ((j i64 row) (end i64 (+ row n)) (absm v512 (v512-set1-i32 0x7fffffff))
+        (ox v512 (v512-setzero-i512)) (oy v512 (v512-setzero-i512)))
+    (while (< j end)
+      (set! ox (v512-or-i512 ox (v512-and-i512 absm (v512-cast-f32->i512 (v512-loadu-f32 x j)))))
+      (set! oy (v512-or-i512 oy (v512-and-i512 absm (v512-cast-f32->i512 (v512-loadu-f32 y j)))))
+      (set! j (+ j 16)))
+    (v512-storeu-f32! pad 0 (v512-cast-i512->f32 ox))
+    (v512-storeu-f32! pad2 0 (v512-cast-i512->f32 oy))
+    (return (if (or (= (call-leaf v512_lanes_zero pad) 1) (= (call-leaf v512_lanes_zero pad2) 1)) 1 0))))
+
 ;; Check only exponent bits, so even signaling NaNs become infinity without FP arithmetic.
-;; eX+eY <= 94 bounds every product by 2^96. At most 2^24 products enter each
-;; accumulator lane, so k*2^96 is an exact f32 upper bound after k FMAs in any rounding mode.
-;; The fold and horizontal sum have exact power-of-two bounds up to 2^126 (n <= 2^30).
+;; The stored exponents of the largest elements sum to at most 348 on the wide path, which
+;; bounds every product below 2^96. A lane sees at most 2^18 products between f64 flushes,
+;; so its f32 chain stays far below overflow. When the two stored exponents sum to less than
+;; 128, every product is below 2^-125 and could round or vanish in f32, so the row goes to f64
+;; unless one prefix is exactly zero. The largest |x| and |y| can sit at different indices, so
+;; a row that passes can still hold only tiny products. The zero check is a second integer
+;; scan, so a long row of zeros does not pay for a scalar f64 loop it does not need.
 (def- v512_dot_in_range ((x (ptr f32)) (y (ptr f32)) (row i64) (n i64)) -> i64
   (attrs avx512)
   (let ((i i64 row) (end i64 (+ row n))
@@ -268,45 +385,61 @@
       (set! my (v512-max-f32 my (v512-cast-i512->f32 (v512-and-i512 ex (v512-cast-f32->i512 (v512-loadu-f32 y i))))))
       (set! i (+ i 16)))
     (let ((a u64 (f32->bits (v512-reduce-max-f32 mx))) (b u64 (f32->bits (v512-reduce-max-f32 my))))
-      (return (if (and (u< a 0x7f800000) (u< b 0x7f800000) (u<= (+ a b) (shl (+ 94 254) 23))) 1 0)))))
+      (if (or (u>= a 0x7f800000) (u>= b 0x7f800000) (u> (+ a b) (shl (+ 94 254) 23))) (return 0))
+      (if (>= (+ (shr a 23) (shr b 23)) 128) (return 1))
+      (return (call-leaf v512_dot_prefix_zero x y row n)))))
 
-;; Strip-mine 64 terms into four independent 16-lane f32 FMA chains, then fold once.
-;; Fewer than 16 trailing terms are accumulated separately in f64.
+;; Strip-mine 64 terms into four independent 16-lane f32 FMA chains. Every 2^24 terms, the
+;; lanes move to f64 through a stack buffer and join one f64 total. No f32 fold is left to
+;; round a small lane away next to a large one, and a long chain cannot stagnate for a whole
+;; row. Fewer than 16 trailing terms are accumulated separately in f64.
 (def- v512_dot_vec ((x (ptr f32)) (y (ptr f32)) (row i64) (n i64)) -> f64
   (attrs avx512)
+  (local-buf acc 256)
   (let ((full i64 (bit-and n -16)))
     (if (= (call-leaf v512_dot_in_range x y row full) 0)
       (return (call-leaf v512_dot_scalar x row y row n)))
-    (let ((i i64 row) (end i64 (+ row full))
-          (a f32x16 (v512-setzero-f32)) (b f32x16 (v512-setzero-f32))
-          (c f32x16 (v512-setzero-f32)) (d f32x16 (v512-setzero-f32)))
-      (while (<= (+ i 64) end)
-        (set! a (v512-fmadd-f32 (v512-loadu-f32 x i) (v512-loadu-f32 y i) a))
-        (set! b (v512-fmadd-f32 (v512-loadu-f32 x (+ i 16)) (v512-loadu-f32 y (+ i 16)) b))
-        (set! c (v512-fmadd-f32 (v512-loadu-f32 x (+ i 32)) (v512-loadu-f32 y (+ i 32)) c))
-        (set! d (v512-fmadd-f32 (v512-loadu-f32 x (+ i 48)) (v512-loadu-f32 y (+ i 48)) d))
-        (set! i (+ i 64)))
-      (if (< i end)
-        (progn
-          (set! a (v512-fmadd-f32 (v512-loadu-f32 x i) (v512-loadu-f32 y i) a))
-          (set! i (+ i 16))))
-      (if (< i end)
-        (progn
-          (set! b (v512-fmadd-f32 (v512-loadu-f32 x i) (v512-loadu-f32 y i) b))
-          (set! i (+ i 16))))
-      (if (< i end)
-        (set! c (v512-fmadd-f32 (v512-loadu-f32 x i) (v512-loadu-f32 y i) c)))
-      (let ((sum f64 (f32->f64 (v512-reduce-add-f32 (v512-add-f32 (v512-add-f32 a b) (v512-add-f32 c d))))))
-        (if (= full n) (return sum))
-        (return (f64+ sum (call-leaf v512_dot_scalar x end y end (- n full))))))))
+    (let ((pos i64 row) (end i64 (+ row full)) (flush i64 16777216)
+          (sum f64 0.0))
+      (while (< pos end)
+        (let ((bend i64 (if (< (+ pos flush) end) (+ pos flush) end))
+              (a f32x16 (v512-setzero-f32)) (b f32x16 (v512-setzero-f32))
+              (c f32x16 (v512-setzero-f32)) (d f32x16 (v512-setzero-f32)))
+          (while (<= (+ pos 64) bend)
+            (set! a (v512-fmadd-f32 (v512-loadu-f32 x pos) (v512-loadu-f32 y pos) a))
+            (set! b (v512-fmadd-f32 (v512-loadu-f32 x (+ pos 16)) (v512-loadu-f32 y (+ pos 16)) b))
+            (set! c (v512-fmadd-f32 (v512-loadu-f32 x (+ pos 32)) (v512-loadu-f32 y (+ pos 32)) c))
+            (set! d (v512-fmadd-f32 (v512-loadu-f32 x (+ pos 48)) (v512-loadu-f32 y (+ pos 48)) d))
+            (set! pos (+ pos 64)))
+          (if (< pos bend)
+            (progn
+              (set! a (v512-fmadd-f32 (v512-loadu-f32 x pos) (v512-loadu-f32 y pos) a))
+              (set! pos (+ pos 16))))
+          (if (< pos bend)
+            (progn
+              (set! b (v512-fmadd-f32 (v512-loadu-f32 x pos) (v512-loadu-f32 y pos) b))
+              (set! pos (+ pos 16))))
+          (if (< pos bend)
+            (progn
+              (set! c (v512-fmadd-f32 (v512-loadu-f32 x pos) (v512-loadu-f32 y pos) c))
+              (set! pos (+ pos 16))))
+          (v512-storeu-f32! acc 0 a)
+          (v512-storeu-f32! acc 64 b)
+          (v512-storeu-f32! acc 128 c)
+          (v512-storeu-f32! acc 192 d)
+          (set! sum (f64+ sum (call-leaf v512_f64_lanes acc)))))
+      (if (= full n) (return sum))
+      (return (f64+ sum (call-leaf v512_dot_scalar x end y end (- n full)))))))
 
 ;; DOT for tightly packed rows. Writes one f64 per row, or zero per row when n is zero.
 ;; out must not overlap either input. Read-only inputs may overlap each other.
-;; For n >= 64, AVX-512 can use four 16-lane f32 FMA accumulators: fold them
-;; as (a+b)+(c+d), reduce in f32 (opposite halves first), then widen and add the f64 tail.
-;; This can round or underflow differently from sequential f64 (e.g. 1e20, 1, then -1e20
-;; at indices 0, 1 and 8, dotted with ones, gives 1 instead of 0). Short rows, no AVX-512,
-;; or a vector prefix outside the safe exponent bound use sequential f64 for the entire row.
+;; For n >= 64, AVX-512 can use four 16-lane f32 FMA chains, flush them into f64 every
+;; 2^24 terms and add the f64 tail. Inside one such block, the f64 adds keep the order of the
+;; f32 reduction that they replaced: 1e20, 1 and -1e20 at indices 0, 1 and 8, dotted with ones,
+;; give 1. Another order of the terms can lose the 1, and so can large terms that cancel only
+;; across two blocks. Sequential f64 gives 0 here. A lane can also round differently from
+;; sequential f64 between flushes. Short rows, no AVX-512, or a vector prefix that is
+;; non-finite, overflow-risk or uniformly tiny use sequential f64 for the entire row.
 (def v512_dot_batched_f32 ((x (ptr f32)) (y (ptr f32)) (n i64) (batches i64) (out (ptr f64 mut))) -> i64
   (if (or (ptr-null? x) (ptr-null? y) (ptr-null? out) (u> n 1073741824) (u> batches 1073741824)) (return -1))
   (let ((p u64 (ptr-addr out)) (bytes u64 (* 4 (* n batches))) (results u64 (* 8 batches)))
@@ -338,7 +471,7 @@
       (return -1)))
   (if (or (= m 0) (= n 0)) (return 0))
   (let ((i i64 0))
-    (if (cpu-has-avx512)
+    (if (and (cpu-has-avx512) (>= n 8))
       (while (< i m)
         (call-leaf v512_axpy_vec y 0 a (* i n) n (f32* alpha (load-f32 x i)))
         (set! i (+ i 1)))
@@ -348,8 +481,11 @@
     (return 0)))
 
 ;; Solve L*x=b, then L^T*x=b in place for the symmetric positive definite system L*L^T.
-;; L is the lower triangle of a row-major n*n buffer; the upper triangle is never read.
-;; Use scalar f64 forward dots to avoid staging costs; vectorize the backward row updates.
+;; L is the lower triangle of a row-major n*n buffer; the upper triangle is never read,
+;; although the whole buffer is still the declared span for overlap purposes. Every
+;; diagonal must be positive and finite, judged from its raw bits so a signaling NaN
+;; cannot trap the check, and all of them are judged before b is touched. Forward dots
+;; stay scalar f64; backward updates vectorize once a row reaches 16 cells.
 (def v512_cholesky_solve_f32 ((l (ptr f32)) (b (ptr f32 mut)) (n i64)) -> i64
   (if (or (ptr-null? l) (ptr-null? b) (u> n 1073741824)) (return -1))
   (if (!= (call-leaf v512_fft_check_overlap (ptr-addr l) (* 4 (* n n)) (ptr-addr b) (* 4 n)) 0)
@@ -371,7 +507,7 @@
       (set! i (- i 1))
       (let* ((row i64 (* i n)) (x f32 (f32/ (load-f32 b i) (load-f32 l (+ row i)))))
         (put-f32! b i x)
-        (if (cpu-has-avx512)
+        (if (and (cpu-has-avx512) (>= i 16))
           (call-leaf v512_axpy_vec l row b 0 i (f32-neg x))
           (call-leaf v512_axpy_scalar l row b 0 i (f32-neg x)))))
     (return 0)))
