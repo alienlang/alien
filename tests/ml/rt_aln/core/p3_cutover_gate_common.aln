@@ -992,9 +992,11 @@
                           (cons "lib/str.aln" (read-file (sh/path-join repo "lib/str.aln")))))
     (copy-programs repo (sh/path-join home "bin") names))
 
-  ;; Checksum, mode and time of each file in a folder.
+  ;; Checksum, mode, size, mtime, and exact directory membership of every entry in a folder, without `ls -l`'s
+  ;; leading `total <blocks>` line (which can shift on ext4 as delayed-allocation writeback flushes large copies).
   (def- sums ((dir str)) -> str !exec
-    (at (sh/exec-in-dir dir nil (list "sh" "-c" "cksum -- * && ls -l") "") 1))
+    (at (sh/exec-in-dir dir (list (cons "LC_ALL" "C"))
+                        (list "sh" "-c" "cksum -- * && ls -ld -- * && find . -maxdepth 1 | sort") "") 1))
 
   ;; A compiler wrapper that rejects -fsyntax-only on headers, as Clang does for unused functions, while passing the rest to cc.
   (def- clang-like ((work str)) -> str (!fs !exec !try)
@@ -1074,6 +1076,15 @@
            (mhollow (progn (put-file mtree lost "") (run-tool repo mchk)))
            (mwant (cat "[FAIL] [RETAINED-LOST] " lost " is missing or empty"))
            (osame (sh/exec-cmd (list "cmp" (sh/path-join obuild "alien-run") (built repo "alien-run")) ""))
+           (b1-now (sums obuild)) (b2-now (sums oext))
+           (m1-ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at or1 0) 0) (s/starts-with (at or1 1) "[PASS]") (equal (at or1 2) "")
+                       (not (equal b1 "")) (equal b1 b1-now) (equal b2 b2-now)
+                       (or (fx= (at osame 0) 0) (not (sh/exec-p (sh/path-join repo "build/alien-run"))))))
+           (m1-res (if m1-ok or1
+                     (vec (at or1 0) (at or1 1)
+                          (cat (at or1 2) "c1=" (str (at c1 0)) " c2=" (str (at c2 0)) " b1_nonempty=" (if (equal b1 "") "0" "1")
+                               " b1_eq=" (if (equal b1 b1-now) "1" "0") " b2_eq=" (if (equal b2 b2-now) "1" "0")
+                               " osame=" (str (at osame 0)) "\n"))))
            (nseen (sh/exec-cmd (list "sort" "-u" clog) "")))
       (plus
         (plus
@@ -1100,9 +1111,7 @@
                                      (s/contains (at pt3 2) "[FAIL] [MAKE-CHECK] ext/ml/serve/Makefile: ")) pt3)))
             (plus
               (report "M1: a Makefile that overwrites ../../../build/alien-run while it is parsed changes only the scratch copy"
-                      (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at or1 0) 0) (s/starts-with (at or1 1) "[PASS]") (equal (at or1 2) "")
-                           (not (equal b1 "")) (equal b1 (sums obuild)) (equal b2 (sums oext))
-                           (or (fx= (at osame 0) 0) (not (sh/exec-p (sh/path-join repo "build/alien-run"))))) or1)
+                      m1-ok m1-res)
               (plus
                 (plus (judge "L2: ALIEN_RUN_BIN is a relative path to a renamed runner" "" rr1)
                       (judge "L2: such a runner takes the place of the alien-run in the build/ of the checkout" "" rr2))
