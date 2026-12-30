@@ -106,10 +106,10 @@
 
   ;; Convert remaining nanoseconds into ceiling-rounded whole milliseconds clamped to [0, 60000].
   (def otel-unix-rem-ms-ceil ((diff-ns i64)) -> i64
-    (if (fx<= diff-ns 0)
-      0
-      (let ((m (fx/ (fx+ diff-ns 999999) 1000000)))
-        (if (fx> m 60000) 60000 m))))
+    (cond
+      ((fx<= diff-ns 0) 0)
+      ((fx>= diff-ns 60000000000) 60000)
+      (t (fx/ (fx+ diff-ns 999999) 1000000))))
 
   ;; Classify one bounded AF_UNIX ack line against deadline expiry without discarding an already-received "OK".
   (def otel-unix-classify-ack ((ack (? str)) (expired bool)) -> (res/Result bool str)
