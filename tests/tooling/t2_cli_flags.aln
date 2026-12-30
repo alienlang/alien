@@ -4966,14 +4966,23 @@
        "if [ -z \"$left\" ]; then echo CLEAN; else echo \"LEFT kind=$kind tmp=$(ls \"$tmp\") procs=$(pgrep -f \"$tmp\" | tr '\\n' ' ')\"; fi\n"
        "wait $top 2>/dev/null; exit 0\n"))
 
-;; `--unit NAME` for the first n parallel units in the --list-units output, but not the runner's own self-test and the unit that
-;; the stand-in for QEMU fails.
+;; `--unit NAME` for the first n parallel units in the --list-units output, but not the runner's own self-test, the unit that
+;; the stand-in for QEMU fails, or the restricted-CPU t116 unit. That unit records a skip rather than a pass wherever
+;; taskset doesn't take, so it can't belong to a check that counts exact passes, and its own check below covers it instead.
 (def- a64-pool-units ((lines (list str)) (n i64) (acc (list str))) -> (list str)
   (if (or (null lines) (fx= n 0)) (reverse acc)
     (let* ((l (car lines)) (name (car (s/split-char (cat l " ") " "))))
-      (if (and (s/starts-with l "u") (s/ends-with l " parallel") (not (s/ends-with name "-selftest")) (not (s/ends-with name "-t12_links_supervisor")))
+      (if (and (s/starts-with l "u") (s/ends-with l " parallel") (not (s/ends-with name "-selftest")) (not (s/ends-with name "-t12_links_supervisor"))
+                     (not (s/ends-with name "-t116-restricted")))
         (a64-pool-units (cdr lines) (fx- n 1) (cons name (cons "--unit" acc)))
         (a64-pool-units (cdr lines) n acc)))))
+
+;; The planned unit name ending in stem in the --list-units output, or nil when the planner has no such unit.
+(def- a64-unit-named ((lines (list str)) (stem str)) -> (? str)
+  (if (null lines)
+    nil
+    (let ((name (car (s/split-char (cat (car lines) " ") " "))))
+      (if (s/ends-with name stem) name (a64-unit-named (cdr lines) stem)))))
 
 ;; The AArch64 unit pool end to end with stub tools: repeated process-group SIGTERM leaves no units, unit
 ;; logs can't be overwritten by the summary when stdout is a regular file, a CFG-only pass exits 0, and a
@@ -5054,13 +5063,27 @@
            (f8c (chk (and (fx= (at prero 0) 1) (s/contains (at prero 1) "PASS=3 FAIL=1"))
                      "AArch64 pool: a folder unwritable before its unit starts doesn't hide healthy results" f8b))
            ;; The numbers in the unit names move with every new unit, so take the names from the runner itself.
-           (wides (a64-pool-units (s/split-lines (at (sh/exec-env env-base (append base (list "--list-units")) "") 1)) 40 nil))
+           (listing (s/split-lines (at (sh/exec-env env-base (append base (list "--list-units")) "") 1)))
+           (wides (a64-pool-units listing 40 nil))
            (wide (sh/exec-env env-base (append base (append (list "--jobs" "32") wides)) ""))
            (f8d (chk (and (fx= (len wides) 80) (fx= (at wide 0) 0) (s/contains (at wide 1) "PASS=40 FAIL=0"))
                      "AArch64 pool: --jobs 32 finishes 40 stub units without hanging" f8c))
+           ;; The restricted-CPU unit runs beside a passing one, because a suite of only skips exits 1 by design.
+           ;; Where taskset takes, the stub tools pass it; where it doesn't, the unit has to skip cleanly rather
+           ;; than fail, disappear from the counts, or take its neighbour down with it.
+           (rname (a64-unit-named listing "-t116-restricted"))
+           (restr (sh/exec-env env-base
+                    (append base (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong"
+                                       "--unit" (or rname "u000-t116-restricted-missing"))) ""))
+           (f8d2 (chk (and (not (null rname)) (fx= (at restr 0) 0)
+                           (s/contains (at restr 1) "t116_acr_socket_first_wait [aarch64 O2 ALIEN_ACR_WORKERS unset, one allowed CPU]")
+                           (or (s/contains (at restr 1) "PASS=2 FAIL=0 SKIP=0")
+                               (and (s/contains (at restr 1) "PASS=1 FAIL=0 SKIP=1")
+                                    (s/contains (at restr 1) "[SKIP] t116_acr_socket_first_wait"))))
+                      "AArch64 pool: the restricted-CPU t116 unit passes or skips cleanly beside a passing unit" f8d))
            (dollar (sh/exec-env env-base (append base (list "--work-dir" (sh/path-join dir "a64$test")) bins) ""))
            (f8e (chk (and (fx= (at dollar 0) 0) (s/contains (at dollar 1) "PASS=4 FAIL=0"))
-                     "AArch64 pool: a dollar sign in --work-dir isn't expanded" f8d))
+                     "AArch64 pool: a dollar sign in --work-dir isn't expanded" f8d2))
            (gone (sh/exec-env env-base
                    (append (list "/bin/sh" kscript "gone" (sh/path-join dir "gone-tmp") (sh/path-join dir "gone-markers")) base
                            (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
