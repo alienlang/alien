@@ -1,0 +1,312 @@
+(import os.ui_access :as ui)
+(import observe :as o)
+
+;; Observe every exact constant in declaration order.
+(def- constants () -> any !io
+  (print (cat "constants=" (str (ui/UI-MAX-ID)) "," (str (ui/UI-MAX-DERIVE-DEPTH)) ","
+           (str (ui/UI-MAX-DOM-SLOTS)) "," (str (ui/UI-MAX-INPUT-LAG-MS)) ","
+           (str (ui/UI-MAX-PRESS-MS)) ":"
+           (str (ui/HOLDER-DISPLAY)) "," (str (ui/HOLDER-MEDIA)) "," (str (ui/HOLDER-APP)) "," (str (ui/HOLDER-UNTRUSTED)) ":"
+           (str (ui/KIND-WINDOW)) "," (str (ui/KIND-SUB)) "," (str (ui/KIND-MEDIA-PROTECTED)) ","
+           (str (ui/KIND-SECURE-OVERLAY)) "," (str (ui/KIND-TCB-CHROME)) ":"
+           (str (ui/LAYER-BACKGROUND)) "," (str (ui/LAYER-APP)) "," (str (ui/LAYER-LAUNCHER)) ","
+           (str (ui/LAYER-SECURE)) "," (str (ui/LAYER-STRIP)) ":"
+           (str (ui/CAP-DESKTOP-ROOT)) "," (str (ui/CAP-SURFACE)) "," (str (ui/CAP-INPUT)) ","
+           (str (ui/CAP-CAMERA)) "," (str (ui/CAP-MIC)) "," (str (ui/CAP-SPEAKER)) ":"
+           (str (ui/ROUTE-DROP)) "," (str (ui/ROUTE-DISPLAY)) "," (str (ui/ROUTE-OWNER)))))
+
+;; Root 1: positive id in 1..MAX, neighbours on each side.
+(def- id-row ((name str) (id i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-valid-id-p id)))))
+(def- id-rows () -> any !io
+  (progn
+    (id-row "id-neg" -1) (id-row "id-zero" 0) (id-row "id-one" 1) (id-row "id-two" 2)
+    (id-row "id-mid" 2251799813685247) (id-row "id-max-minus" 4503599627370494)
+    (id-row "id-max" 4503599627370495) (id-row "id-over" 4503599627370496)))
+
+;; Root 2: timestamp in 0..MAX, neighbours on each side.
+(def- ts-row ((name str) (ts i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-valid-ts-p ts)))))
+(def- ts-rows () -> any !io
+  (progn
+    (ts-row "ts-neg" -1) (ts-row "ts-zero" 0) (ts-row "ts-one" 1) (ts-row "ts-two" 2)
+    (ts-row "ts-max-minus" 4503599627370494) (ts-row "ts-max" 4503599627370495)
+    (ts-row "ts-over" 4503599627370496)))
+
+;; Root 3: boot-long lease 0 and the now vs lease window.
+(def- lease-row ((name str) (now i64) (exp i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-lease-ok now exp)))))
+(def- lease-rows () -> any !io
+  (progn
+    (lease-row "lease-boot" 5 0) (lease-row "lease-boot-zero" 0 0) (lease-row "lease-boot-max" 4503599627370495 0)
+    (lease-row "lease-ok-mid" 5 6) (lease-row "lease-ok-eq" 6 6) (lease-row "lease-ok-one" 1 1)
+    (lease-row "lease-over" 7 6) (lease-row "lease-zero" 0 5) (lease-row "lease-neg-now" -1 0)
+    (lease-row "lease-neg-exp" 5 -1) (lease-row "lease-exp-over" 5 4503599627370496)
+    (lease-row "lease-now-over" 4503599627370496 0)))
+
+;; Root 4: lifecycle epochs matched, each field moved one step off the witness.
+(def- life-row ((name str) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64)
+               (v7 i64) (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-lifecycle-ok v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12)))))
+(def- life-rows () -> any !io
+  (progn
+    (life-row "life-ok" 1 0 1 7 7 5 5 1 1 2 2 1 1)
+    (life-row "life-active-0" 0 0 1 7 7 5 5 1 1 2 2 1 1)
+    (life-row "life-active-2" 2 0 1 7 7 5 5 1 1 2 2 1 1)
+    (life-row "life-dead-1" 1 1 1 7 7 5 5 1 1 2 2 1 1)
+    (life-row "life-anc-0" 1 0 0 7 7 5 5 1 1 2 2 1 1)
+    (life-row "life-boot-0" 1 0 1 0 7 5 5 1 1 2 2 1 1)
+    (life-row "life-boot-max" 1 0 1 4503599627370495 4503599627370495 5 5 1 1 2 2 1 1)
+    (life-row "life-boot-over" 1 0 1 4503599627370496 4503599627370496 5 5 1 1 2 2 1 1)
+    (life-row "life-boot-mismatch" 1 0 1 7 8 5 5 1 1 2 2 1 1)
+    (life-row "life-owner-0" 1 0 1 7 7 0 5 1 1 2 2 1 1)
+    (life-row "life-owner-mismatch" 1 0 1 7 7 5 6 1 1 2 2 1 1)
+    (life-row "life-gen-0" 1 0 1 7 7 5 5 0 1 2 2 1 1)
+    (life-row "life-gen-mismatch" 1 0 1 7 7 5 5 1 2 2 2 1 1)
+    (life-row "life-tgt-ep-0" 1 0 1 7 7 5 5 1 1 0 2 1 1)
+    (life-row "life-tgt-ep-mismatch" 1 0 1 7 7 5 5 1 1 2 3 1 1)
+    (life-row "life-slot-ep-0" 1 0 1 7 7 5 5 1 1 2 2 0 1)
+    (life-row "life-slot-ep-mismatch" 1 0 1 7 7 5 5 1 1 2 2 1 2)))
+
+;; Root 5: the five table rows, quarantine, and domain edges.
+(def- layer-row ((name str) (k i64) (l i64) (h i64) (q i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-layer-allowed-core k l h q)))))
+(def- layer-rows () -> any !io
+  (progn
+    (layer-row "layer-win-ok" 0 1 3 0) (layer-row "layer-sub-app" 1 1 3 0)
+    (layer-row "layer-sub-untrust" 1 1 4 0) (layer-row "layer-media" 3 1 2 0)
+    (layer-row "layer-overlay" 4 3 0 0) (layer-row "layer-chrome-bg" 5 0 0 0)
+    (layer-row "layer-chrome-launch" 5 2 0 0) (layer-row "layer-retired" 2 1 3 0)
+    (layer-row "layer-strip" 0 4 3 0) (layer-row "layer-win-holder" 0 1 4 0)
+    (layer-row "layer-win-layer" 0 0 3 0) (layer-row "layer-sub-media" 1 1 2 0)
+    (layer-row "layer-overlay-holder" 4 3 3 0) (layer-row "layer-chrome-holder" 5 0 3 0)
+    (layer-row "layer-quar-display" 4 3 0 1) (layer-row "layer-quar-app" 0 1 3 1)
+    (layer-row "layer-kind-neg" -1 1 3 0) (layer-row "layer-kind-6" 6 1 3 0)
+    (layer-row "layer-layer-neg" 0 -1 3 0) (layer-row "layer-layer-5" 0 5 3 0)
+    (layer-row "layer-holder-neg" 0 1 -1 0) (layer-row "layer-holder-5" 0 1 5 0)
+    (layer-row "layer-quar-neg" 0 1 3 -1) (layer-row "layer-quar-2" 0 1 3 2)))
+
+;; Root 6: the accepting witness and one-field neighbours in each family.
+(def- commit-row ((name str) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64)
+                 (v7 i64) (v8 i64) (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64)
+                 (v15 i64) (v16 i64) (v17 i64) (v18 i64) (v19 i64) (v20 i64) (v21 i64) (v22 i64)
+                 (v23 i64) (v24 i64) (v25 i64) (v26 i64) (v27 i64) (v28 i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-commit-allowed-core v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28)))))
+(def- commit-rows () -> any !io
+  (progn
+    (commit-row "commit-ok" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-quar" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 1 1000 0)
+    (commit-row "commit-sink-25" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 25 0 1000 0)
+    (commit-row "commit-sink-1" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 1 1 0 27 0 1000 0)
+    (commit-row "commit-ceil-25" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 25 0 1000 0)
+    (commit-row "commit-rights-0" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 0 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-rights-16" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 16 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-seq-eq" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 4 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-seq-less" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 3 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-bytes-0" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 0 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-bytes-over" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096001 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-max-over" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 33177600 33177601 2 1 0 27 0 1000 0)
+    (commit-row "commit-boot-mismatch" 1 0 1 7 8 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-capkind-0" 1 0 1 7 7 6 6 2 2 3 3 1 1 0 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-lease-ok" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 1000)
+    (commit-row "commit-lease-over" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 0 1 3 5 4 4096000 4096000 2 1 0 27 0 1001 1000)
+    (commit-row "commit-kind-tcb" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 5 2 0 5 4 4096000 4096000 2 1 0 27 0 1000 0)
+    (commit-row "commit-kind-bad" 1 0 1 7 7 6 6 2 2 3 3 1 1 1 1 2 1 3 5 4 4096000 4096000 2 1 0 27 0 1000 0)))
+
+;; Roots 7 and 8: first-match order, flag domain and the 100 ms lag edge.
+(def- ptr-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> any !io
+  (print (cat name "=" (str (ui/os-ui-ptr-route-core a b c d e f g h i j)))))
+(def- key-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (lag i64)) -> any !io
+  (print (cat name "=" (str (ui/os-ui-key-route-core a b c d e f g h lag)))))
+(def- route-rows () -> any !io
+  (progn
+    (ptr-row "ptr-owner" 1 0 0 0 0 0 1 1 1 0) (ptr-row "ptr-strip-first" 1 1 1 0 0 0 1 1 1 0)
+    (ptr-row "ptr-secure" 1 0 1 0 0 0 1 1 1 0) (ptr-row "ptr-grab-live" 1 0 0 0 1 1 1 1 1 0)
+    (ptr-row "ptr-grab-dead" 1 0 0 0 1 0 1 1 1 0) (ptr-row "ptr-decor" 1 0 0 1 0 0 1 1 1 0)
+    (ptr-row "ptr-tcb" 1 0 0 0 0 0 1 0 0 1) (ptr-row "ptr-drop" 1 0 0 0 0 0 0 0 0 0)
+    (ptr-row "ptr-unauthed" 0 1 1 1 1 1 1 1 1 1) (ptr-row "ptr-nonflag" 2 0 0 0 0 0 1 1 1 0)
+    (ptr-row "ptr-nonflag2" 1 0 0 0 0 0 1 1 1 2) (ptr-row "ptr-grab-first" 1 0 1 1 1 0 1 1 1 0)
+    (key-row "key-owner" 1 0 0 0 1 1 1 1 10000) (key-row "key-sak" 1 0 1 0 1 1 1 1 10000)
+    (key-row "key-secure" 1 0 0 1 1 1 1 1 10000) (key-row "key-boot" 0 1 0 1 1 1 1 1 10000)
+    (key-row "key-boot-sak" 0 1 1 1 1 1 1 1 10000) (key-row "key-unauthed" 0 0 0 1 1 1 1 1 10000)
+    (key-row "key-lag-eq" 1 0 0 0 1 1 1 1 100000) (key-row "key-lag-over" 1 0 0 0 1 1 1 1 100001)
+    (key-row "key-label-off" 1 0 0 0 1 1 1 0 10000) (key-row "key-nonflag" 1 0 0 0 1 1 1 1 -1)
+    (key-row "key-nonflag2" 2 0 0 0 1 1 1 1 10000) (key-row "key-sak-first" 1 0 1 1 1 1 1 1 10000)))
+
+;; Roots 9 and 10: focus origins and the gesture window.
+(def- focus-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-focus-allowed-core a b c d e f g h i j)))))
+(def- gesture-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-gesture-ok-core a b c d e f g h i j k l m n)))))
+(def- focus-gesture-rows () -> any !io
+  (progn
+    (focus-row "focus-launch" 2 0 1 1 6 6 0 0 1 1) (focus-row "focus-stale" 2 0 1 1 6 6 0 0 0 1)
+    (focus-row "focus-ptr" 0 0 1 1 6 6 0 0 0 0) (focus-row "focus-display" 1 1 1 1 6 6 0 0 0 0)
+    (focus-row "focus-secure-ptr" 0 1 1 1 6 6 0 0 0 0) (focus-row "focus-self" 3 0 1 1 6 6 1 1 0 0)
+    (focus-row "focus-self-nofocus" 3 0 1 1 6 6 0 1 0 0) (focus-row "focus-origin-4" 4 0 1 1 6 6 1 1 0 0)
+    (focus-row "focus-origin-neg" -1 0 1 1 6 6 1 1 0 0) (focus-row "focus-owner-0" 2 0 1 1 0 0 0 0 1 1)
+    (focus-row "focus-owner-mismatch" 2 0 1 1 7 6 0 0 1 1) (focus-row "focus-dead" 0 0 0 1 6 6 0 0 0 0)
+    (gesture-row "gesture-ok" 7 7 6 6 2 2 9 9 3 3 1000 1500 5000 0)
+    (gesture-row "gesture-eq" 7 7 6 6 2 2 9 9 3 3 1000 1000 1 0)
+    (gesture-row "gesture-dt-eq" 7 7 6 6 2 2 9 9 3 3 0 5000 5000 0)
+    (gesture-row "gesture-dt-over" 7 7 6 6 2 2 9 9 3 3 0 5001 5000 0)
+    (gesture-row "gesture-ttl-0" 7 7 6 6 2 2 9 9 3 3 1000 1000 0 0)
+    (gesture-row "gesture-ttl-5001" 7 7 6 6 2 2 9 9 3 3 1000 1000 5001 0)
+    (gesture-row "gesture-future-dated" 7 7 6 6 2 2 9 9 3 3 1500 1000 5000 0)
+    (gesture-row "gesture-future" 7 7 6 6 2 2 9 9 3 3 1001 1000 5000 0)
+    (gesture-row "gesture-consumed" 7 7 6 6 2 2 9 9 3 3 1000 1500 5000 1)
+    (gesture-row "gesture-boot-mismatch" 7 8 6 6 2 2 9 9 3 3 1000 1500 5000 0)
+    (gesture-row "gesture-dom-mismatch" 7 7 6 7 2 2 9 9 3 3 1000 1500 5000 0)))
+
+;; Root 11: press vs key activation and the enable chain.
+(def- act-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)
+              (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64) (s i64) (t i64) (u i64) (v i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-activation-ok-core a b c d e f g h i j k l m n o p q r s t u v)))))
+(def- activation-rows () -> any !io
+  (progn
+    (act-row "act-press" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-key" 1 10000000 50 400000 3 3 2 2 1 1 6 10500000 70 3000 0 0 0 0 0 1 1 1)
+    (act-row "act-press-before" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 5000 10399999 58 10399999 55 1 1 0 0)
+    (act-row "act-entry-before" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 5000 10400000 58 10399999 55 1 1 0 0)
+    (act-row "act-entry-after" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 5000 10410000 58 10420000 55 1 1 0 0)
+    (act-row "act-held" 1 10000000 50 400000 3 3 2 2 1 1 3 12400001 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-held-eq" 1 10000000 50 400000 3 3 2 2 1 1 3 12400000 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-delay-low" 1 10000000 50 399999 3 3 2 2 1 1 3 10450000 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-delay-high" 1 10000000 50 2000001 3 3 2 2 1 1 3 12450000 60 5000 12040000 58 12040000 55 1 1 0 0)
+    (act-row "act-delay-eq" 1 10000000 50 2000000 3 3 2 2 1 1 3 12450000 60 5000 12040000 58 12040000 55 1 1 0 0)
+    (act-row "act-lag-eq" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 100000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-lag-over" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 100001 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-seq-eq" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 50 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-quiet-off" 1 10000000 50 400000 3 3 2 2 1 1 3 10450000 60 5000 10400000 58 10400000 55 1 0 0 0)
+    (act-row "act-kind-4" 1 10000000 50 400000 3 3 2 2 1 1 4 10450000 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-eps-mismatch" 1 10000000 50 400000 3 4 2 2 1 1 3 10450000 60 5000 10400000 58 10400000 55 1 1 0 0)
+    (act-row "act-early" 1 10000000 50 400000 3 3 2 2 1 1 6 10399999 70 3000 0 0 0 0 0 1 1 1)
+    (act-row "act-need-auth" 1 10000000 50 400000 3 3 2 2 1 1 6 10500000 70 3000 0 0 0 0 0 1 1 0)))
+
+;; Roots 12 and 13: consent admission classes and completion outcomes.
+(def- admit-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)
+                (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-consent-admit-core a b c d e f g h i j k l m n o p q)))))
+(def- complete-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)
+                    (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64) (r i64) (s i64) (t i64) (u i64) (v i64) (w i64) (x i64)) -> any !io
+  (print (cat name "=" (str (ui/os-ui-consent-complete-ok-core a b c d e f g h i j k l m n o p q r s t u v w x)))))
+(def- consent-rows () -> any !io
+  (progn
+    (admit-row "admit-app" 0 1 3 0 1 1 1 1 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-app-k2" 0 1 3 0 1 1 2 3 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-app-k4" 0 1 3 0 1 1 4 5 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-sys-8" 1 0 0 0 0 0 8 0 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-sys-16" 1 0 0 0 0 0 16 0 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-kind-3" 0 1 3 0 1 1 3 3 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-kind-5" 0 1 3 0 1 1 5 5 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-mask-off" 0 1 3 0 1 1 1 0 1 0 0 6 0 5000 0 1 0)
+    (admit-row "admit-recent-eq" 0 1 3 0 1 1 1 1 1 0 6 6 0 5000 0 1 0)
+    (admit-row "admit-recent-over" 0 1 3 0 1 1 1 1 1 0 7 6 0 5000 0 1 0)
+    (admit-row "admit-cool-eq" 0 1 3 0 1 1 1 1 1 0 0 6 5000 5000 0 1 0)
+    (admit-row "admit-cool-over" 0 1 3 0 1 1 1 1 1 0 0 6 5001 5000 0 1 0)
+    (admit-row "admit-quar" 0 1 3 0 1 1 1 1 1 0 0 6 0 5000 0 1 1)
+    (admit-row "admit-max-0" 0 1 3 0 1 1 1 1 1 0 0 0 0 5000 0 1 0)
+    (admit-row "admit-max-61" 0 1 3 0 1 1 1 1 1 0 0 61 0 5000 0 1 0)
+    (complete-row "complete-mint" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-close" 3 3 6 1 3 1 1 2 3 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-close1" 3 3 6 1 1 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-same-dom" 3 3 3 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-minting" 3 3 6 1 4 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-dec3" 3 3 6 1 3 3 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-k2" 3 3 6 2 3 1 1 2 2 7 7 1 1 1 0 0 0 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-k1-obj0" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 0 1 1 20000 130000 19000 5000 1 0 0)
+    (complete-row "complete-limit-ok" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 60000 1 0 0)
+    (complete-row "complete-limit-over" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 60001 1 0 0)
+    (complete-row "complete-after-deadline" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 130001 130000 19000 5000 1 0 0)
+    (complete-row "complete-before-confirm" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 20001 5000 1 0 0)
+    (complete-row "complete-quar" 3 3 6 1 3 1 1 2 2 7 7 1 1 1 7 1 1 20000 130000 19000 5000 1 0 1)))
+
+;; Roots 14, 15 and 16: media delivery, sensor power and the fail-safe indicator.
+(def- media-row ((name str) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64)
+                (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64) (v15 i64) (v16 i64) (v17 i64) (v18 i64)
+                (v19 i64) (v20 i64) (v21 i64) (v22 i64) (v23 i64) (v24 i64) (v25 i64) (v26 i64) (v27 i64) (v28 i64)
+                (v29 i64) (v30 i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-media-deliver-ok-core v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30)))))
+(def- sensor-row ((name str) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64)
+                 (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64) (v15 i64) (v16 i64) (v17 i64) (v18 i64)
+                 (v19 i64) (v20 i64) (v21 i64) (v22 i64) (v23 i64) (v24 i64) (v25 i64) (v26 i64) (v27 i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-sensor-power-ok-core v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27)))))
+(def- indicator-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-indicator-on-core a b c d e f)))))
+(def- media-rows () -> any !io
+  (progn
+    (media-row "media-ok" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-stall-over" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 31001 1000 1 1 1 1 5 0 300000)
+    (media-row "media-stall-99" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 30099 99 1 1 1 1 5 0 300000)
+    (media-row "media-stall-100" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 30100 100 1 1 1 1 5 0 300000)
+    (media-row "media-permit-off" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 31000 1000 1 1 1 0 5 0 300000)
+    (media-row "media-items-0" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 0 0 300000)
+    (media-row "media-mic-ok" 1 0 1 7 7 6 6 2 2 3 3 1 1 4 1 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-mic-rights" 1 0 1 7 7 6 6 2 2 3 3 1 1 4 2 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-cam-rights" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 1 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-state-1" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 1 1 10 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-seq-over" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 13 12 4 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (media-row "media-ep-mismatch" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 3 2 1 10 12 5 4 30000 31000 1000 1 1 1 1 5 0 300000)
+    (sensor-row "sensor-ok" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 2 1 10 12 4 4 30000 31000 1000 1 1 1 0 300000)
+    (sensor-row "sensor-no-ind" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 2 0 10 12 4 4 30000 31000 1000 1 1 1 0 300000)
+    (sensor-row "sensor-quar" 1 0 1 7 7 6 6 2 2 3 3 1 1 3 2 1 10 12 4 4 30000 31000 1000 1 1 1 1 300000)
+    (sensor-row "sensor-kind-0" 1 0 1 7 7 6 6 2 2 3 3 1 1 0 2 1 10 12 4 4 30000 31000 1000 1 1 1 0 300000)
+    (sensor-row "sensor-kind-5" 1 0 1 7 7 6 6 2 2 3 3 1 1 5 2 1 10 12 4 4 30000 31000 1000 1 1 1 0 300000)
+    (indicator-row "indicator-expired" 0 3 45000 40000 42000 3000)
+    (indicator-row "indicator-on-2999" 0 3 44999 40000 42000 3000)
+    (indicator-row "indicator-sensor" 1 0 0 0 0 3000)
+    (indicator-row "indicator-state1" 0 1 30 20 0 3000)
+    (indicator-row "indicator-state2" 0 2 30 20 0 3000)
+    (indicator-row "indicator-off" 0 0 10 20 0 3000)
+    (indicator-row "indicator-malformed" 4 0 0 0 0 3000)
+    (indicator-row "indicator-linger-low" 0 3 45000 40000 42000 2999)
+    (indicator-row "indicator-linger-30000" 0 3 72000 40000 42000 30000)
+    (indicator-row "indicator-linger-high" 0 3 72001 40000 42000 30001)
+    (indicator-row "indicator-mid-off" 0 3 44000 40000 42000 3000)
+    (indicator-row "indicator-mid-last" 0 3 44000 42000 40000 3000)
+    (indicator-row "indicator-on-last" 0 3 44999 42000 40000 3000)
+    (indicator-row "indicator-expired-last" 0 3 45000 42000 40000 3000)
+    (indicator-row "indicator-on-eq" 0 3 44999 42000 42000 3000)
+    (indicator-row "indicator-expired-eq" 0 3 45000 42000 42000 3000)
+    (indicator-row "indicator-on-off1" 0 3 45000 42000 42001 3000)
+    (indicator-row "indicator-expired-off1" 0 3 45001 42000 42001 3000)))
+
+;; Roots 17 and 18: derivation shape and system decisions.
+(def- derive-row ((name str) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64)
+                 (v9 i64) (v10 i64) (v11 i64) (v12 i64) (v13 i64) (v14 i64) (v15 i64) (v16 i64) (v17 i64) (v18 i64)
+                 (v19 i64) (v20 i64) (v21 i64) (v22 i64) (v23 i64) (v24 i64) (v25 i64) (v26 i64) (v27 i64) (v28 i64)
+                 (v29 i64) (v30 i64) (v31 i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-derive-sub-ok-core v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31)))))
+(def- sys-row ((name str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64)) -> any !io
+  (print (cat name "=" (o/flag (ui/os-ui-sys-decide-ok-core a b c d e f g h i j k l)))))
+(def- derive-rows () -> any !io
+  (progn
+    (derive-row "derive-trust" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 0 5000 0)
+    (derive-row "derive-untrust" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 15 0 0 0 1 0 1 4 0 4 1 1 1 0 5000 0)
+    (derive-row "derive-mask" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 15 0 0 0 1 1 1 4 0 4 1 1 1 0 5000 0)
+    (derive-row "derive-depth2" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 15 1 0 0 1 1 2 0 0 3 0 1 1 0 5000 0)
+    (derive-row "derive-slots-127" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 127 5000 0)
+    (derive-row "derive-slots-128" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 128 5000 0)
+    (derive-row "derive-quar" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 1 1 1 0 0 3 0 1 1 0 5000 1)
+    (derive-row "derive-holder-3" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 15 0 0 0 1 0 1 4 0 4 3 1 1 0 5000 0)
+    (derive-row "derive-holder-4" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 1 1 1 0 0 4 0 1 1 0 5000 0)
+    (derive-row "derive-lease-over" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 1 1 1 2 0 0 3 0 1 1 0 1 0)
+    (derive-row "derive-rights-over" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 0 3 1 0 0 0 2 1 1 0 0 3 0 1 1 0 5000 0)
+    (derive-row "derive-pkind-3" 1 0 1 7 7 5 5 1 1 2 2 1 1 1 3 3 1 0 0 0 1 1 1 0 0 3 0 1 1 0 5000 0)
+    (sys-row "sys-ok" 16 3 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-8" 8 3 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-kind-0" 0 3 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-kind-9" 9 3 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-kind-17" 17 3 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-state-2" 16 2 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-state-4" 16 4 1 1 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-args-off" 16 3 1 0 1 1 1 5000 125000 0 1 0)
+    (sys-row "sys-eq-deadline" 16 3 1 1 1 1 1 125000 125000 0 1 0)
+    (sys-row "sys-over-deadline" 16 3 1 1 1 1 1 125001 125000 0 1 0)
+    (sys-row "sys-framed" 16 3 1 1 1 1 1 5000 125000 1 1 0)
+    (sys-row "sys-visible-off" 16 3 1 1 1 1 1 5000 125000 0 0 0)
+    (sys-row "sys-quar" 16 3 1 1 1 1 1 5000 125000 0 1 1)))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (constants) (id-rows) (ts-rows) (lease-rows) (life-rows) (layer-rows) (commit-rows) (route-rows) (focus-gesture-rows) (activation-rows) (consent-rows) (media-rows) (derive-rows) (print "complete") 0))
