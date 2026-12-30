@@ -253,7 +253,7 @@
     (if (fx>= pos n)
       (join-header-frags dups (map-keys dups) acc)
       (let* ((crlf0 (string-find raw "\r\n" pos))
-             (has-crlf (and (fx>= crlf0 0) (fx< crlf0 n)))
+             (has-crlf (and (fx>= crlf0 0) (fx<= crlf0 (fx- n 2))))
              (eol (if has-crlf crlf0 n))
              (next-pos (if has-crlf (fx+ crlf0 2) n))
              (colon (bytes-find-byte-in raw pos eol 58)))
