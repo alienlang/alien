@@ -549,96 +549,86 @@
         (sort-idx-pass xs ndst src size (fx* run 2)))))
 
   ;; Narrows a 64-bit value already known to be a small nonnegative integer to a fixnum.
-  (defmacro small-fx (x)
-    `(let ((u# ,x)) (if (fixnump u#) u# 0)))
-
+  (defmacro small-fx (x) `(let ((u# ,x)) (if (fixnump u#) u# 0)))
   ;; Extracts the 11-bit radix digit at bit sh of an order-preserving 64-bit key.
-  (defmacro radix-dig (k sh)
-    `(small-fx (u64->i64 (u64-and (u64-shr ,k ,sh) 2047))))
-
-  ;; Raw bits of radix lane i. A lane holds up to 33 key bits above a 25-bit sample index, so it stays below 2^58 and
-  ;; travels through an f64-vec unboxed and never as a NaN.
-  (defmacro lane-ref (v i)
-    `(f64->bits (f64-vec-ref ,v ,i)))
-
+  (defmacro radix-dig (k sh) `(small-fx (u64->i64 (u64-and (u64-shr ,k ,sh) 2047))))
+  ;; Raw bits of radix lane i (<= 33 key bits above 25-bit index, stays < 2^58, never NaN).
+  (defmacro lane-ref (v i) `(f64->bits (f64-vec-ref ,v ,i)))
   ;; Stores key bits hi and sample index id in lane i.
-  (defmacro lane-set (v i hi id)
-    `(f64-vec-set ,v ,i (bits->f64 (u64-or (u64-shl ,hi 25) (u64 ,id)))))
-
+  (defmacro lane-set (v i hi id) `(f64-vec-set ,v ,i (bits->f64 (u64-or (u64-shl ,hi 25) (u64 ,id)))))
   ;; Extracts the sample index of lane i.
-  (defmacro lane-id (v i)
-    `(small-fx (u64->i64 (u64-and (lane-ref ,v ,i) 33554431))))
-
+  (defmacro lane-id (v i) `(small-fx (u64->i64 (u64-and (lane-ref ,v ,i) 33554431))))
   ;; Adds one to counter j.
-  (defmacro radix-bump (c j)
-    `(let ((_j ,j)) (i32-vec-set ,c _j (fx+ (i32-vec-ref ,c _j) 1))))
-
-  ;; Order-preserving key of finite lane i (sign flip, or full flip for negatives). Adding +0.0 maps -0.0 to +0.0 and
-  ;; keeps every other value, so the stable radix passes keep the merge sort's exact tie order for both zeros.
+  (defmacro radix-bump (c j) `(let ((_j ,j)) (i32-vec-set ,c _j (fx+ (i32-vec-ref ,c _j) 1))))
+  ;; Order-preserving key of finite lane i (+0.0 maps -0.0 to +0.0 for exact zero tie order).
   (defmacro radix-key (xs i)
-    `(let ((b# (f64->bits (f64+ (f64-vec-ref ,xs ,i) 0.0))))
-       (u64-xor b# (u64-or 9223372036854775808 (u64-sar b# 63)))))
-
-  ;; Fills every lane with 33 key bits from bit lo: sample i goes to lane i when lo is 0, else each lane keeps its sample.
+    `(let ((b# (f64->bits (f64+ (f64-vec-ref ,xs ,i) 0.0)))) (u64-xor b# (u64-or 9223372036854775808 (u64-sar b# 63)))))
+  ;; Checks finiteness (4-wide x-x==0), ascending order, and bits 0..32 match vs b0; returns 2/-33/0/-1.
+  (def- radix-probe ((xs &f64-vec) (i i64) (size i64) (b0 i64) (prev f64) (lo i64) (asc bool)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) size)
+       (let* ((x0 (f64-vec-ref xs i)) (x1 (f64-vec-ref xs (fx+ i 1))) (x2 (f64-vec-ref xs (fx+ i 2))) (x3 (f64-vec-ref xs (fx+ i 3)))
+              (u (u64 b0)))
+         (if (not (f64= (f64+ (f64+ (f64- x0 x0) (f64- x1 x1)) (f64+ (f64- x2 x2) (f64- x3 x3))) 0.0)) -1
+           (radix-probe xs (fx+ i 4) size b0 x3
+             (if (or (fx= lo 0) (not (u64= (u64-and (u64-or (u64-or (u64-xor (f64->bits x0) u) (u64-xor (f64->bits x1) u))
+                   (u64-or (u64-xor (f64->bits x2) u) (u64-xor (f64->bits x3) u))) 8589934591) 0))) 0 lo)
+             (and asc (not (or (f64> prev x0) (f64> x0 x1) (f64> x1 x2) (f64> x2 x3))))))))
+      ((fx>= i size) (if asc 2 lo))
+      (t
+       (let ((x (f64-vec-ref xs i)))
+         (if (not (f64= (f64- x x) 0.0)) -1
+           (radix-probe xs (fx+ i 1) size b0 x
+             (if (and (fx< lo 0) (u64= (u64-and (u64-xor (f64->bits x) (u64 b0)) 8589934591) 0)) lo 0)
+             (and asc (not (f64> prev x)))))))))
+  ;; Fills every lane with 33 key bits from lo (0, 33, or -33 for sequential high load).
   (def- radix-load ((v !f64-vec) (xs &f64-vec) (lo i64) (i i64)) -> !f64-vec
     (if (fx>= i (f64-vec-len v)) v
-      (let* ((id (if (fx= lo 0) i (lane-id v i))) (k (radix-key xs id)))
-        (radix-load (lane-set v i (u64-and (u64-shr k lo) 8589934591) id) xs lo (fx+ i 1)))))
-
+      (let* ((id (if (fx<= lo 0) i (lane-id v i))) (sh (if (fx< lo 0) 33 lo)) (k (radix-key xs id)))
+        (radix-load (lane-set v i (u64-and (u64-shr k sh) 8589934591) id) xs lo (fx+ i 1)))))
   ;; Counts the three loaded digits of every lane; digit p counts in lanes [2048p, 2048p + 2048) of c.
   (def- radix-hist ((v &f64-vec) (c !i32-vec) (i i64)) -> !i32-vec
     (if (fx>= i (f64-vec-len v)) c
-      (let* ((w (lane-ref v i))
-             ((c0 !i32-vec) (radix-bump c (radix-dig w 25)))
+      (let* ((w (lane-ref v i)) ((c0 !i32-vec) (radix-bump c (radix-dig w 25)))
              ((c1 !i32-vec) (radix-bump c0 (fx+ 2048 (radix-dig w 36)))))
         (radix-hist v (radix-bump c1 (fx+ 4096 (radix-dig w 47))) (fx+ i 1)))))
-
   ;; Turns the digit counts in lanes [base, base + 2048) of hist into exclusive prefix offsets in c.
   (def- radix-prefix ((hist &i32-vec) (base i64) (c !i32-vec) (j i64) (acc i64)) -> !i32-vec
-    (if (fx>= j 2048) c
-      (radix-prefix hist base (i32-vec-set c j acc) (fx+ j 1) (fx+ acc (i32-vec-ref hist (fx+ base j))))))
-
+    (if (fx>= j 2048) c (radix-prefix hist base (i32-vec-set c j acc) (fx+ j 1) (fx+ acc (i32-vec-ref hist (fx+ base j))))))
   ;; Stably scatters lanes by the digit at bit sh; equal digits keep the previous pass's order.
   (def- radix-scatter ((dst !f64-vec) (src &f64-vec) (c !i32-vec) (sh i64) (i i64)) -> !f64-vec
     (if (fx>= i (f64-vec-len dst)) dst
       (let* ((x (f64-vec-ref src i)) (j (radix-dig (f64->bits x) sh)) (pos (i32-vec-ref c j)))
         (radix-scatter (f64-vec-set dst pos x) src (i32-vec-set c j (fx+ pos 1)) sh (fx+ i 1)))))
-
-  ;; Sorts lanes by six stable 11-bit LSD digits. Step -1 loads the low key bits and step 3 the high ones; steps 0..2
-  ;; and 4..6 scatter one digit each, skipping a digit that every key shares.
+  ;; Sorts lanes by six stable 11-bit LSD digits. Steps -1/-2 load low 33 or high 31 bits sequentially; step 3 reloads high.
   (def- radix-pass ((xs &f64-vec) (hist &i32-vec) (src !f64-vec) (dst !f64-vec) (step i64)) -> !f64-vec
     (let* ((p (fxand step 3)) (base (fx* p 2048)) (sh (fx+ 25 (fx* p 11))))
       (cond
         ((fx> step 6) src)
-        ((fx= p 3)
-         (let (((v !f64-vec) (radix-load src xs (if (fx< step 0) 0 33) 0)))
-           (radix-pass xs (radix-hist v (i32-vec-make 6144 0) 0) v dst (fx+ step 1))))
-        ((fx= (i32-vec-ref hist (fx+ base (radix-dig (lane-ref src 0) sh))) (f64-vec-len src))
-         (radix-pass xs hist src dst (fx+ step 1)))
-        (t (let (((next !f64-vec) (radix-scatter dst src (radix-prefix hist base (i32-vec-make 2048 0) 0 0) sh 0)))
-             (radix-pass xs hist next src (fx+ step 1)))))))
-
+        ((or (fx< step 0) (fx= p 3))
+         (let* ((lo (cond ((fx= step -2) -33) ((fx< step 0) 0) (t 33))) ((v !f64-vec) (radix-load src xs lo 0)))
+           (radix-pass xs (radix-hist v (i32-vec-make 6144 0) 0) v dst (if (fx= lo 0) 0 4))))
+        ((fx= (i32-vec-ref hist (fx+ base (radix-dig (lane-ref src 0) sh))) (f64-vec-len src)) (radix-pass xs hist src dst (fx+ step 1)))
+        (t (radix-pass xs hist (radix-scatter dst src (radix-prefix hist base (i32-vec-make 2048 0) 0 0) sh 0) src (fx+ step 1))))))
   ;; Unloads the indices of the sorted lanes.
   (def- radix-unload ((v &f64-vec) (ord !i32-vec) (i i64)) -> !i32-vec
-    (if (fx>= i (f64-vec-len v)) ord
-      (radix-unload v (i32-vec-set ord i (lane-id v i)) (fx+ i 1))))
+    (if (fx>= i (f64-vec-len v)) ord (radix-unload v (i32-vec-set ord i (lane-id v i)) (fx+ i 1))))
 
   ;; Counts order breaks at every step-th adjacent pair from i on, stopping above cap.
   (def- order-breaks ((xs &f64-vec) (i i64) (step i64) (cap i64) (acc i64)) -> i64
     (if (or (fx>= i (f64-vec-len xs)) (fx> acc cap)) acc
       (order-breaks xs (fx+ i step) step cap (if (f64> (f64-vec-ref xs (fx- i 1)) (f64-vec-ref xs i)) (fx+ acc 1) acc))))
 
-  ;; Returns a stable permutation of 0..len(xs)-1 ordered by xs[idx] (zero cons or boxed floats).
-  ;; From 3,072 lanes, where the linear path starts to win, about 64 sampled pairs decide whether xs looks ordered. If not, finite samples take the linear
-  ;; radix path. If so, a fully ordered sample returns at once. The rest merge (16-element insertion blocks, then
-  ;; bottom-up passes), which is fast on nearly ordered runs and defines the order of small and non-finite samples.
+  ;; Stable permutation of 0..len(xs)-1 ordered by xs[idx]; skips low 3 radix digits when bits 0..32 match xs[0].
   (def sort-indices ((xs &f64-vec)) -> i32-vec
     (let* ((size (f64-vec-len xs)) (large (and (fx>= size 3072) (fx<= size 33554432)))
+           (x0 (if large (f64-vec-ref xs 0) 0.0))
+           (sh (if large (radix-probe xs 0 size (small-fx (u64->i64 (u64-and (f64->bits x0) 8589934591))) x0 -33 t) -1))
            ((ord !i32-vec) (i32-vec-make size 0)))
       (cond
-        ((and large (fx> (order-breaks xs 1 (fx/ size 64) 8 0) 8) (n/finite-vector? xs))
-         (radix-unload (radix-pass xs (i32-vec-make 0 0) (n/fresh-f64 size) (n/fresh-f64 size) -1) ord 0))
-        ((and large (fx= (order-breaks xs 1 1 0 0) 0) (n/finite-vector? xs)) (init-idx ord 0 size))
+        ((fx= sh 2) (init-idx ord 0 size))
+        ((and (not (fx= sh -1)) (fx> (order-breaks xs 1 (fx/ size 64) 8 0) 8))
+         (radix-unload (radix-pass xs (i32-vec-make 0 0) (n/fresh-f64 size) (n/fresh-f64 size) (if (fx= sh 0) -1 -2)) ord 0))
         (t (let (((v0 !i32-vec) (ins-sort-blocks xs (init-idx ord 0 size) 0 size)))
              (if (fx<= size 16) v0 (sort-idx-pass xs v0 (i32-vec-make size 0) size 16)))))))
 
