@@ -1,0 +1,274 @@
+;;; tests/audio_rt/a64_c11_fmin_test.aln -- C11 NM allowlist regression for Clang 21 AArch64 `fminnm`/`fmaxnm`.
+;;; Clang 21 lowers constant-folded `pmin`/`pmax` (`(a < b) ? b : a` with one finite constant) to IEEE 754-2008
+;;; `minNum`/`maxNum` on AArch64 at -O1/-O2, failing 16 of 66 shipped C11 kernels at -O2 (12 of 66 at -O1) under the
+;;; strict section 6.5 scan. The C11 auditor patches those NM words to `nop` before the strict scan; direct
+;;; objects still reject NM via the closed decoder. This pure suite pins the strict predicate (scalar S/D only,
+;;; vector 2S/4S/2D only, no pairwise/FP16/unallocated), the unchanged strict layers, and the full C11 audit
+;;; path on ELF and Mach-O objects (single/multiple/mixed-with-forbidden). Run: alien --file tests/audio_rt/a64_c11_fmin_test.aln --run main \
+;;; --lib-dir lib --lib-dir tests/audio_rt --caps none --strict-types -O2
+
+(import result :as res)
+(import audio_rt.a64_enc :as enc)
+(import audio_rt.a64_dec :as dec)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+(import audio_rt.a64_obj_dec :as od)
+(import audio_rt.a64_audit :as au)
+(import audio_rt_test_helpers :only (first-fail any-has u32-at))
+
+;; True when the C11 NM predicate allows word `w`.
+(def- nm-ok ((w i64)) -> bool (enc/a64-c11-nm-allowed-p w))
+
+;; True when the strict direct scanner rejects word `w`.
+(def- strict-rej ((w i64)) -> bool (not (null (enc/a64-insn-forbidden-err w))))
+
+;; True when the section 6.5 C11 word scanner rejects word `w`.
+(def- c11-rej ((w i64)) -> bool (not (null (dec/a64-c11-word-forbidden-err w))))
+
+;; True when the direct decoder refuses word `w` as outside the closed allowlist.
+(def- dec-unk ((w i64)) -> bool
+  (match (dec/decode-a64-word w)
+    ((dec/AIUnknown _ _) t)
+    (_ nil)))
+
+;; Ten scalar/vector NM words Clang 21 emits for `pmin`/`pmax` with a constant (positive cases):
+;; scalar S/D min/max plus vector 2S/4S/2D min/max.
+(def- nm-allowed () -> (list i64)
+  (list 505571360 505575456 509765664 509769760 237159456 245548064 1310901280 1319289888 1315095584 1323484192))
+
+;; Non-NM, pairwise NM (`U=1` 2S/4S/2D min/max), FP16, unallocated scalar `ftype=10`, unallocated `Q=0,sz=1`,
+;; across-lanes, approximate reciprocals, traps, and `nop` (negative cases).
+(def- nm-denied () -> (list i64)
+  (list 505563168 505567264 509757472 509761568 1310913568 1319302176 1856173088 774030368 782418976 1847772192
+        1856160800 1851966496 1860355104 518154272 518158368 513959968 513964064 241353760 249742368 238077952
+        238090240 1587664928 2128730144 3556769793 3573751839))
+
+;; Positive: every NM word is allowed by the C11 predicate.
+(def- t-nm-allowed () -> bool
+  (let ((ws (nm-allowed)))
+    (if (null ws) t (and (nm-ok (car ws)) (t-nm-allowed-rest (cdr ws))))))
+
+;; Tail of the allowed list.
+(def- t-nm-allowed-rest ((ws (list i64))) -> bool
+  (if (null ws) t (and (nm-ok (car ws)) (t-nm-allowed-rest (cdr ws)))))
+
+;; Negative: no denied word is allowed by the C11 predicate.
+(def- t-nm-denied () -> bool
+  (let ((ws (nm-denied)))
+    (if (null ws) t (and (not (nm-ok (car ws))) (t-nm-denied-rest (cdr ws))))))
+
+;; Tail of the denied list.
+(def- t-nm-denied-rest ((ws (list i64))) -> bool
+  (if (null ws) t (and (not (nm-ok (car ws))) (t-nm-denied-rest (cdr ws)))))
+
+;; Direct strictness: the shared scanner still rejects every fmin/fmax variant, including NM.
+(def- t-strict-rejects () -> bool
+  (let ((ws (list 505571360 505575456 509769760 505563168 505567264 1310901280 1319289888 1310913568 1856173088
+                 774030368 1847772192 518154272 513959968 241353760)))
+    (if (null ws) t (and (strict-rej (car ws)) (t-strict-rest (cdr ws))))))
+
+;; Tail of the strict list.
+(def- t-strict-rest ((ws (list i64))) -> bool
+  (if (null ws) t (and (strict-rej (car ws)) (t-strict-rest (cdr ws)))))
+
+;; C11 word scanner strictness: `a64_dec` still rejects NM; only `a64_audit` patches NM to `nop`.
+(def- t-c11-rejects () -> bool
+  (let ((ws (list 505571360 505575456 1310901280 1319289888 505563168 505567264 518154272 1847772192 241353760)))
+    (if (null ws) t (and (c11-rej (car ws)) (t-c11-rest (cdr ws))))))
+
+;; Tail of the C11 list.
+(def- t-c11-rest ((ws (list i64))) -> bool
+  (if (null ws) t (and (c11-rej (car ws)) (t-c11-rest (cdr ws)))))
+
+;; Direct decoder strictness: NM remains outside the closed direct allowlist.
+(def- t-decode-rejects () -> bool
+  (and (dec-unk 505571360) (dec-unk 505575456) (dec-unk 1310901280) (dec-unk 505563168)))
+
+;; The direct text scanner still rejects a text holding an NM word at offset 0.
+(def- t-text-rejects () -> bool
+  (let ((txt (strbuf-to-str (enc/emit-insns! (strbuf-new 8) (list 505571360 3573751839)))))
+    (not (null (enc/a64-text-forbidden-err txt)))))
+
+;; Encode 32-bit LE word as 4-byte string for object patching.
+(def- u32-str ((w i64)) -> str
+  (strbuf-to-str (enc/emit-u32! (strbuf-new 4) (fxand w 4294967295))))
+
+;; Patch 4-byte LE word at `off` in `bs`, keeping total length.
+(def- patch-u32 ((bs str) (off i64) (w i64)) -> str
+  (cat (sub bs 0 off) (u32-str w) (sub bs (fx+ off 4) (len bs))))
+
+;; Lookup section by name.
+(def- find-sec ((ss (list od/DecSec)) (nm str)) -> (? od/DecSec)
+  (cond ((null ss) nil) ((equal (od/decsec-name (car ss)) nm) (car ss)) (t (find-sec (cdr ss) nm))))
+
+;; File offset of ELF `.text` section, or -1 when decode or lookup fails.
+(def- text-off-elf ((bs str)) -> i64
+  (match (od/decode-elf64-reloc bs)
+    ((res/Ok obj) (let ((s (find-sec (od/decobj-secs obj) ".text")))
+                     (if (null s) -1 (od/decsec-offset s))))
+    ((res/Err _) -1)))
+
+;; File offset of Mach-O `__TEXT,__text` section, or -1 when decode or lookup fails.
+(def- text-off-macho ((bs str)) -> i64
+  (match (od/decode-macho64-reloc bs)
+    ((res/Ok obj) (let ((s (find-sec (od/decobj-secs obj) "__TEXT,__text")))
+                     (if (null s) -1 (od/decsec-offset s))))
+    ((res/Err _) -1)))
+
+;; Unwrap emitted ELF64 bytes, or "" on failure.
+(def- must-elf ((p sc/Program)) -> str
+  (match (ea/emit-a64-elf p) ((res/Ok bs) bs) ((res/Err _) "")))
+
+;; Unwrap emitted Mach-O bytes, or "" on failure.
+(def- must-macho ((p sc/Program) (plat i64)) -> str
+  (match (ea/emit-a64-macho p plat) ((res/Ok bs) bs) ((res/Err _) "")))
+
+;; True when the ELF64 C11 audit accepts `bs` with no errors.
+(def- c11-elf-ok ((p sc/Program) (bs str)) -> bool
+  (and (fx> (len bs) 64) (null (au/audit-a64-c11-elf p bs))))
+
+;; True when the Mach-O C11 audit accepts `bs` with no errors.
+(def- c11-macho-ok ((p sc/Program) (bs str)) -> bool
+  (and (fx> (len bs) 64) (null (au/audit-a64-c11-macho p (om/PLAT-MACOS) bs))))
+
+;; Single NM word in one section still passes the full C11 audit (ELF and Mach-O).
+(def- t-audit-single () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb)))
+    (and (fx>= eo 0) (fx>= mo 0) (c11-elf-ok p eb) (c11-macho-ok p mb)
+         (c11-elf-ok p (patch-u32 eb eo 505571360)) (c11-macho-ok p (patch-u32 mb mo 505571360))
+         (c11-elf-ok p (patch-u32 eb eo 1310901280)) (c11-macho-ok p (patch-u32 mb mo 1310901280)))))
+
+;; Multiple NM words in one section still pass (kills breaking after the first word).
+(def- t-audit-multiple () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb))
+         (e-multi (patch-u32 (patch-u32 (patch-u32 eb eo 505571360) (fx+ eo 4) 1310901280) (fx+ eo 8) 237159456))
+         (m-multi (patch-u32 (patch-u32 (patch-u32 mb mo 505571360) (fx+ mo 4) 1310901280) (fx+ mo 8) 237159456)))
+    (and (fx>= eo 0) (fx>= mo 0) (c11-elf-ok p e-multi) (c11-macho-ok p m-multi))))
+
+;; NM mixed with a forbidden instruction still rejects (the patch must not hide other words).
+(def- t-audit-mixed () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb))
+         (e-mix (patch-u32 (patch-u32 eb eo 505571360) (fx+ eo 4) 3556769793))
+         (m-mix (patch-u32 (patch-u32 mb mo 1310901280) (fx+ mo 4) 3556769793)))
+    (and (fx>= eo 0) (fx>= mo 0)
+         (any-has (au/audit-a64-c11-elf p e-mix) "forbidden")
+         (any-has (au/audit-a64-c11-macho p (om/PLAT-MACOS) m-mix) "forbidden"))))
+
+;; Bogus NM shapes (pairwise, FP16, unallocated, `Q=0,sz=1`) still reject at the audit path.
+(def- t-audit-bogus () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb)))
+    (and (fx>= eo 0) (fx>= mo 0)
+         (not (c11-elf-ok p (patch-u32 eb eo 1847772192))) (not (c11-macho-ok p (patch-u32 mb mo 1847772192)))
+         (not (c11-elf-ok p (patch-u32 eb eo 518154272))) (not (c11-macho-ok p (patch-u32 mb mo 518154272)))
+         (not (c11-elf-ok p (patch-u32 eb eo 513959968))) (not (c11-macho-ok p (patch-u32 mb mo 513959968)))
+         (not (c11-elf-ok p (patch-u32 eb eo 241353760))) (not (c11-macho-ok p (patch-u32 mb mo 241353760))))))
+
+;; File size of the `.text`/`__TEXT,__text` section, or -1 when decode or lookup fails.
+(def- text-size-elf ((bs str)) -> i64
+  (match (od/decode-elf64-reloc bs)
+    ((res/Ok obj) (let ((s (find-sec (od/decobj-secs obj) ".text")))
+                     (if (null s) -1 (od/decsec-size s))))
+    ((res/Err _) -1)))
+
+;; File size of the Mach-O `__TEXT,__text` section, or -1 when decode or lookup fails.
+(def- text-size-macho ((bs str)) -> i64
+  (match (od/decode-macho64-reloc bs)
+    ((res/Ok obj) (let ((s (find-sec (od/decobj-secs obj) "__TEXT,__text")))
+                     (if (null s) -1 (od/decsec-size s))))
+    ((res/Err _) -1)))
+
+;; Allowed NM word in the VERY LAST 4-byte word of `.text` still passes, and forbidden words there still
+;; reject: the last word is patched when allowed and checked when forbidden, never dropped.
+(def- t-audit-lastword () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb)) (es (text-size-elf eb)) (ms (text-size-macho mb)))
+    (and (fx>= eo 0) (fx>= mo 0) (fx>= es 4) (fx>= ms 4)
+         (c11-elf-ok p (patch-u32 eb (fx+ eo (fx- es 4)) 505571360))
+         (c11-macho-ok p (patch-u32 mb (fx+ mo (fx- ms 4)) 505571360))
+         (any-has (au/audit-a64-c11-elf p (patch-u32 eb (fx+ eo (fx- es 4)) 505563168)) "forbidden")
+         (any-has (au/audit-a64-c11-macho p (om/PLAT-MACOS) (patch-u32 mb (fx+ mo (fx- ms 4)) 505563168)) "forbidden")
+         (any-has (au/audit-a64-c11-elf p (patch-u32 eb (fx+ eo (fx- es 4)) 3556769793)) "forbidden")
+         (any-has (au/audit-a64-c11-macho p (om/PLAT-MACOS) (patch-u32 mb (fx+ mo (fx- ms 4)) 3556769793)) "forbidden"))))
+
+;; Uneven text (non-multiple of 4) keeps its alignment error and is not treated as empty (which scans clean):
+;; the patch passes uneven texts through, so the scanner must still report the alignment error.
+(def- t-uneven-text () -> bool
+  (let ((e (enc/a64-text-forbidden-err (cat (u32-str 505571360) "x"))))
+    (and (not (null e)) (equal e "text length not 4-byte aligned")
+         (null (enc/a64-text-forbidden-err "")))))
+
+;; Read unsigned 16-bit LE from `bs` at `off`.
+(def- u16-at ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Offset of the ELF64 `shdr` whose (`sh_offset`, `sh_size`) match the decoded `.text`, else -1.
+(def- find-text-shdr ((bs str) (i i64) (shoff i64) (n i64) (to i64) (ts i64)) -> i64
+  (if (fx>= i n) -1
+    (let ((so (fx+ shoff (fx* i 64))))
+      (if (and (fx= (u32-at bs (fx+ so 24)) to) (fx= (u32-at bs (fx+ so 32)) ts)) so
+        (find-text-shdr bs (fx+ i 1) shoff n to ts)))))
+
+;; Shrinking `.text` `sh_size` by one byte makes the audited text uneven: the audit must report the alignment
+;; error rather than scanning an empty (clean) text.
+(def- t-uneven-audit () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (eb (must-elf p)) (eo (text-off-elf eb)) (es (text-size-elf eb))
+         (so (find-text-shdr eb 0 (u32-at eb 40) (u16-at eb 60) eo es)))
+    (and (fx>= eo 0) (fx>= es 4) (fx>= so 0)
+         (any-has (au/audit-a64-c11-elf p (patch-u32 eb (fx+ so 32) (fx- es 1))) "4-byte aligned"))))
+
+;; Vector/scalar FP16 NM words (`size=01`/fp16, e.g. 2H/4H `fminnm`) are outside the allowlist and denied by
+;; the predicate and by the full ELF/Mach-O audit path.
+(def- t-fp16-denied () -> bool
+  (let* ((ws (list 239207456 239219744 247596064 247608352 1312949280 1312961568 518154272 518158368 513959968 513964064))
+         (p (kw1/w1-gain-mix t)) (eb (must-elf p)) (mb (must-macho p (om/PLAT-MACOS)))
+         (eo (text-off-elf eb)) (mo (text-off-macho mb)))
+    (and (fx>= eo 0) (fx>= mo 0) (t-nm-denied-rest ws)
+         (not (c11-elf-ok p (patch-u32 eb eo 239207456))) (not (c11-elf-ok p (patch-u32 eb eo 1312949280)))
+         (not (c11-macho-ok p (patch-u32 mb mo 239207456))) (not (c11-macho-ok p (patch-u32 mb mo 1312949280)))
+         (not (c11-elf-ok p (patch-u32 eb eo 518154272))) (not (c11-macho-ok p (patch-u32 mb mo 518154272))))))
+
+;; `w` with bit `b` flipped (masked to 32 bits).
+(def- flip ((w i64) (b i64)) -> i64 (fxand (fxxor w (fxshl 1 b)) 4294967295))
+
+;; True when allowed word `w` stays denied after flipping every set bit of shared-fixed `mask` (scalar
+;; `0xFFA0EC00` or vector `0xBF20FC00`): every shared fixed bit is pinned.
+(def- fixed-flips-deny ((w i64) (mask i64) (b i64)) -> bool
+  (cond
+    ((fx>= b 32) t)
+    ((fx= (fxand mask (fxshl 1 b)) 0) (fixed-flips-deny w mask (fx+ b 1)))
+    (t (and (not (nm-ok (flip w b))) (fixed-flips-deny w mask (fx+ b 1))))))
+
+;; Every shared fixed bit of every allowed NM word is pinned (flipping it causes denial).
+(def- t-fixed-flips () -> bool
+  (and (fixed-flips-deny 505571360 4288736256 0) (fixed-flips-deny 505575456 4288736256 0)
+       (fixed-flips-deny 509765664 4288736256 0) (fixed-flips-deny 509769760 4288736256 0)
+       (fixed-flips-deny 237159456 3206609920 0) (fixed-flips-deny 245548064 3206609920 0)
+       (fixed-flips-deny 1310901280 3206609920 0) (fixed-flips-deny 1319289888 3206609920 0)
+       (fixed-flips-deny 1315095584 3206609920 0) (fixed-flips-deny 1323484192 3206609920 0)))
+
+;; True when flipping bit `b` of denied `w` either stays denied or flips only a feature bit (13 min/max
+;; selector, 22/23 size, 29/30 U/Q): only 1-bit-away neighbors can become an allowed NM.
+(def- denied-flip-ok ((w i64) (b i64)) -> bool
+  (or (not (nm-ok (flip w b))) (fx= b 13) (fx= b 22) (fx= b 23) (fx= b 29) (fx= b 30)))
+
+;; True when denied word `w` passes every single-bit flip.
+(def- denied-bits-ok ((w i64) (b i64)) -> bool
+  (if (fx>= b 32) t (and (denied-flip-ok w b) (denied-bits-ok w (fx+ b 1)))))
+
+;; Tail of the denied list for bit flips.
+(def- denied-flips-rest ((ws (list i64))) -> bool
+  (if (null ws) t (and (denied-bits-ok (car ws) 0) (denied-flips-rest (cdr ws)))))
+
+;; Single-bit-flip across every bit of every denied word: only feature-bit flips can allow.
+(def- t-denied-flips () -> bool (denied-flips-rest (nm-denied)))
+
+(def main () -> i64
+  (first-fail (list (t-nm-allowed) (t-nm-denied) (t-strict-rejects) (t-c11-rejects) (t-decode-rejects) (t-text-rejects)
+                    (t-audit-single) (t-audit-multiple) (t-audit-mixed) (t-audit-bogus) (t-audit-lastword)
+                    (t-uneven-text) (t-uneven-audit) (t-fp16-denied) (t-fixed-flips) (t-denied-flips)) 1))

@@ -15,7 +15,7 @@
     ;; Named special registers (`REG-ZR = 31`, `REG-SP = 32` distinct sentinels)
     REG-FP REG-LR REG-ZR REG-SP
     ;; Byte emission, patching & forbidden-opcode scan
-    emit-u32! emit-insns! patch-u32 a64-insn-forbidden-err a64-text-forbidden-err
+    emit-u32! emit-insns! patch-u32 a64-insn-forbidden-err a64-text-forbidden-err a64-c11-nm-allowed-p
     ;; Moves, immediates & PC-relative addressing
     enc-nop enc-movz enc-movk enc-movn enc-adrp
     ;; Integer ALU (immediate & shifted register)
@@ -246,6 +246,22 @@
     (if (not (fx= (fxand (len text) 3) 0))
       "text length not 4-byte aligned"
       (scan-text-loop text 0 (len text))))
+
+  ;; True when `w` is an IEEE 754-2008 `minNum`/`maxNum` (`fminnm`/`fmaxnm`) that Clang 21
+  ;; generates for constant-folded `pmin`/`pmax` in C11 objects. Scalar NM (S/D only) is
+  ;; `(u & 0xFFE0EC00) == 0x1E206800` (S, `ftype=00`) or `0x1E606800` (D, `ftype=01`); AdvSIMD 3-same NM is
+  ;; `(u & 0xFF60FC00) == 0x0E20C400` (2S, `Q=0,sz=0`), `0x4E20C400` (4S, `Q=1,sz=0`), or `0x4E60C400`
+  ;; (2D, `Q=1,sz=1`). The `min`/`max` selector (scalar bit 12, vector bit 23) and the register fields may vary;
+  ;; every other bit is pinned. These are deterministic, trap-free, and use no syscalls, heap, or `x18`;
+  ;; the `a64_audit` C11 auditor treats them as allowed while the direct decoder still rejects them, and
+  ;; non-NM `fmin`/`fmax`, pairwise `fmaxnmp`/`fminnmp` (`U=1`, e.g. `0x6E22C420`), unallocated `Q=0,sz=1`
+  ;; (e.g. `0x0E62C420`), FP16 (`0x1EE26820`) and unallocated scalar `ftype=10` (`0x1EA26820`), across-lanes,
+  ;; and `frecpe`/`frsqrte` remain forbidden.
+  (def a64-c11-nm-allowed-p ((w i64)) -> bool
+    (let ((u (u32 w)))
+      (or (fx= (fxand u 4292930560) 505440256) (fx= (fxand u 4292930560) 509634560)
+          (fx= (fxand u 4284546048) 237028352) (fx= (fxand u 4284546048) 1310770176)
+          (fx= (fxand u 4284546048) 1314964480))))
 
   ;; ---- Moves, immediates & PC-relative addressing ----
 

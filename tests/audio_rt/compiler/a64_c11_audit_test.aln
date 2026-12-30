@@ -9,6 +9,7 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w5 :as kw5)
 (import audio_rt_host_helpers :only (find-root-at find-tool))
 (import a64_c11_audit_test_mods.a64_c11_audits :only (check-kernel-5-triples run-c11-negatives))
 (import a64_c11_audit_test_mods.a64_c11_bundle :only (test-cli-a64-bundle test-c11-pins))
@@ -30,9 +31,11 @@
               (let ((chk (lambda ((stem str) (p sc/Program)) -> i64
                            (check-kernel-5-triples clang inc-dir tmp stem p))))
                 ;; Every kernel and the negatives run, even when an earlier exit code is nonzero.
+                ;; `w9_aec` pins the Clang 21 `fminnm`/`fmaxnm` allowlist over all five triples.
                 (sum-ints (list (chk "w1_gain_mix" (kw1/w1-gain-mix t)) (chk "w1_biquad8" (kw1/w1-biquad8 t))
                                 (chk "w2_svf16" (kw1/w2-svf16 t)) (chk "w1_delay" (kw1/w1-delay t))
                                 (chk "w3_synth64" (kw2/w3-synth64 t)) (chk "w6_comp_lim" (kw2/w6-comp-lim t))
+                                (chk "w9_aec" (kw5/w9-aec 16000 t))
                                 (run-c11-negatives clang inc-dir tmp (kw1/w1-gain-mix t))
                                 (test-c11-pins))))
               (progn
