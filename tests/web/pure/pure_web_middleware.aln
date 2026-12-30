@@ -143,6 +143,8 @@
            (chk "gzip-multi-hdr-q0-wins" (null (find-resp-hdr (wt/webresp-headers r-gz-multi-deny) "content-encoding")))
            (chk "gzip-multi-hdr-second-ok" (equal (find-resp-hdr (wt/webresp-headers r-gz-multi-ok) "content-encoding") "gzip"))
            (chk "cookie-linear-scan-ok" (equal (mw/req-cookie-get cookie-big-req "target") "ok"))
+           (chk "cookie-ows-mixed-runs" (cookie-ows-ok))
+           (chk "cookie-oracle-exhaustive" (cookie-oracle-ok))
            (chk "query-linear-scan-ok" (equal (wt/req-query-get cookie-big-req "k") "v"))
            (chk "jwt-pinned-hs256-ok" (match (mw/jwt-profile-verify prof tok-ok 1500) ((res/Ok s) (equal s "alice")) (_ nil)))
            (chk "jwt-zero-clock-fail-closed" (match (mw/jwt-profile-verify prof tok-ok 0) ((res/Err _) t) (_ nil)))
@@ -152,6 +154,122 @@
                                                       (match (mw/jwt-profile-verify prof tok-early -5) ((res/Err _) t) (_ nil))))
            (chk "jwt-profile-future-nbf" (match (mw/jwt-profile-verify prof tok-nbf 1500) ((res/Err _) t) (_ nil)))
            (chk "jwt-profile-missing-exp" (match (mw/jwt-profile-verify prof tok-noexp 1500) ((res/Err _) t) (_ nil))))))
+
+  ;; Independent cookie oracle over one line, written the plain way: cut each segment out as a string and
+  ;; trim the copies. It returns (hits . first-value), sharing no offset arithmetic with the scans under test.
+  (def- cookie-oracle-line ((s str) (pos i64) (want str) (hits i64) (first (? str))) -> (pair i64 (? str))
+    (if (fx>= pos (len s)) (cons hits first)
+      (let* ((semi (bytes-find-byte s pos 59)) (end (if (fx< semi 0) (len s) semi))
+             (seg (sub s pos end)) (eq0 (bytes-find-byte seg 0 61)))
+        (if (and (fx>= eq0 0) (equal (wt/trim-ows (sub seg 0 eq0)) want))
+          (cookie-oracle-line s (fx+ end 1) want (fx+ hits 1)
+            (if (fx= hits 0) (wt/trim-ows (sub seg (fx+ eq0 1) (len seg))) first))
+          (cookie-oracle-line s (fx+ end 1) want hits first)))))
+
+  ;; Independent cookie oracle across cookie lines in wire order.
+  (def- cookie-oracle-lines ((lines (list str)) (want str) (hits i64) (first (? str))) -> (pair i64 (? str))
+    (if (null lines) (cons hits first)
+      (let ((r (cookie-oracle-line (car lines) 0 want hits first)))
+        (cookie-oracle-lines (cdr lines) want (car r) (cdr r)))))
+
+  ;; Both public lookups must agree with the oracle: plain takes the first hit, unique rejects a second.
+  (def- cookie-check ((hs (list (pair str str))) (lines (list str)) (want str)) -> bool
+    (let* ((req (empty-req "GET" "/" hs)) (o (cookie-oracle-lines lines want 0 nil))
+           (hits (car o)) (first (cdr o)))
+      (and (equal (mw/req-cookie-get req want) (if (fx= hits 0) nil first))
+           (match (mw/req-cookie-get-unique req want)
+             ((res/Ok v) (and (fx<= hits 1) (equal v (if (fx= hits 0) nil first))))
+             ((res/Err e) (and (fx> hits 1) (equal e "cookie: duplicate session cookie")))))))
+
+  ;; One generated case: n picks three segments and a wanted name, and their indices pick how the segments
+  ;; are split across cookie lines (one line, or two with other-case keys and a lookalike distractor header).
+  (def- cookie-case ((n i64)) -> bool
+    (let* ((pieces (vec "" "a=1" " a = 2 " "\ta\t=\t3\t" "ab=4" "a" "=5" "  =6" "a=" "a=b=c" "A=7" "a a=8"
+                        "aa=9" "b=10" "a==11" (cat (bytes-byte 200) "=12")))
+           (wants (vec "" "a" "ab" "A" "a a" "aa" "b" " a" "a " (bytes-byte 200)))
+           (i (fxmod n 16)) (j (fxmod (fx/ n 16) 16)) (k (fxmod (fx/ n 256) 16))
+           (p1 (at pieces i)) (p2 (at pieces j)) (p3 (at pieces k)) (want (at wants (fx/ n 4096)))
+           (v (fxmod (fx+ i (fx+ j k)) 3)))
+      (cond
+        ((fx= v 0) (let ((line (cat p1 ";" p2 ";" p3)))
+                     (cookie-check (list (cons "cookie" line)) (list line) want)))
+        ((fx= v 1) (let ((l2 (cat p2 ";" p3)))
+                     (cookie-check (list (cons "Cookie" p1) (cons "cookie2" "a=evil") (cons "COOKIE" l2))
+                       (list p1 l2) want)))
+        (t (let ((l1 (cat p1 ";" p2)))
+             (cookie-check (list (cons "host" "x") (cons "cOoKiE" l1) (cons "cookie" p3)) (list l1 p3) want))))))
+
+  ;; Every generated case from n up to the full three-segment by wanted-name product.
+  (def- cookie-cases ((n i64)) -> bool
+    (or (fx>= n 40960) (and (cookie-case n) (cookie-cases (fx+ n 1)))))
+
+  ;; Exhaustive small cookie shapes plus the long shapes a scan must not copy its way through: hundreds of
+  ;; pairs, thousand-byte OWS runs, and names that differ only in their last byte.
+  (def- cookie-oracle-ok () -> bool
+    (let* ((many (cat (rep-str "cookie-name-x=value; " 512) "target=hit"))
+           (ows (cat (rep-str " " 1000) "a" (rep-str "\t" 1000) "=" (rep-str " " 500) "x y\tz=1" (rep-str "\t" 500)))
+           (long (cat (rep-str "a" 5000) "b=1; " (rep-str "a" 5000) "c=2; " (rep-str "a" 5000) "=3")))
+      (and (cookie-cases 0)
+           (cookie-check (list (cons "cookie" many)) (list many) "target")
+           (cookie-check (list (cons "cookie" many)) (list many) "missing")
+           (cookie-check (list (cons "cookie" many)) (list many) "cookie-name-x")
+           (cookie-check (list (cons "cookie" ows)) (list ows) "a")
+           (cookie-check (list (cons "cookie" ows)) (list ows) "b")
+           (cookie-check (list (cons "cookie" long)) (list long) (cat (rep-str "a" 5000) "c"))
+           (cookie-check (list (cons "cookie" long)) (list long) (rep-str "a" 5000))
+           (cookie-check (list (cons "cookie" long)) (list long) (cat (rep-str "a" 5000) "d"))
+           (cookie-check nil nil "a")
+           (cookie-check (list (cons "cookie" "")) (list "") ""))))
+
+  ;; One cookie line must give val from both lookups and agree with the copy-and-trim oracle.
+  (def- cookie-ows-one ((line str) (want str) (val str)) -> bool
+    (let ((req (empty-req "GET" "/" (list (cons "cookie" line)))))
+      (and (cookie-check (list (cons "cookie" line)) (list line) want)
+           (equal (mw/req-cookie-get req want) val)
+           (match (mw/req-cookie-get-unique req want) ((res/Ok v) (equal v val)) (_ nil)))))
+
+  ;; One cookie line holding want twice must give the first value plainly, reject the duplicate in the
+  ;; unique lookup, and agree with the copy-and-trim oracle.
+  (def- cookie-ows-dup ((line str) (want str) (first str)) -> bool
+    (let ((req (empty-req "GET" "/" (list (cons "cookie" line)))))
+      (and (cookie-check (list (cons "cookie" line)) (list line) want)
+           (equal (mw/req-cookie-get req want) first)
+           (match (mw/req-cookie-get-unique req want)
+             ((res/Err e) (equal e "cookie: duplicate session cookie")) (_ nil)))))
+
+  ;; Multi-byte OWS runs on both sides of names and values, including mixed space and tab runs where the
+  ;; byte next to the name or value differs from the byte at the far end. The fast inline trim only steps
+  ;; over one byte, so these cases are the ones that make both trim loops prove they accept both space
+  ;; and tab; a duplicate hidden behind tabs must still be rejected rather than tossed past the check.
+  (def- cookie-ows-ok () -> bool
+    (and (cookie-ows-one "   a   =   1   " "a" "1")
+         (cookie-ows-one "\t\t\ta\t\t\t=\t\t\t1\t\t\t" "a" "1")
+         (cookie-ows-one " \t\ta=1" "a" "1")
+         (cookie-ows-one "\t  a=1" "a" "1")
+         (cookie-ows-one "a\t\t =1" "a" "1")
+         (cookie-ows-one "a  \t=1" "a" "1")
+         (cookie-ows-one "a= \t\t1" "a" "1")
+         (cookie-ows-one "a=\t  1" "a" "1")
+         (cookie-ows-one "a=1\t\t " "a" "1")
+         (cookie-ows-one "a=1  \t" "a" "1")
+         (cookie-ows-one "  \ta \t = \t 1\t  " "a" "1")
+         (cookie-ows-one " \t a\t  =\t  1  \t" "a" "1")
+         (cookie-ows-one "\t  a  \t=  \t1 \t " "a" "1")
+         (cookie-ows-one "b=0; \t\ta\t\t = \t\t2\t\t ; c=3" "a" "2")
+         (cookie-ows-one "b=0;\t  a  \t=\t  2  \t; c=3" "a" "2")
+         (cookie-ows-one "a= \t " "a" "")
+         (cookie-ows-one "a=\t\t" "a" "")
+         (cookie-ows-one "a=   " "a" "")
+         (cookie-ows-one " \t\ta\t\t = \t\t " "a" "")
+         (cookie-ows-one " \t =1" "" "1")
+         (cookie-ows-dup "a=1; \t\ta=2" "a" "1")
+         (cookie-ows-dup "a=1;  \ta \t = 2" "a" "1")
+         (cookie-ows-dup "\ta\t =1; a=2" "a" "1")
+         (cookie-ows-dup "a=1;\t  a=2" "a" "1")
+         (cookie-ows-dup "a=1; a\t\t =2" "a" "1")
+         (cookie-ows-dup "a=1; a  \t=2" "a" "1")
+         (cookie-ows-dup " \t\ta \t =1;\t  a\t  =2" "a" "1")
+         (cookie-ows-dup "a=\t\t; a=2" "a" "")))
 
   ;; Build a string repeating piece n times.
   (def- rep-str ((piece str) (n i64)) -> str
