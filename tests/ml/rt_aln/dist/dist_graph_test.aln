@@ -1219,6 +1219,26 @@
   (let* ((v (disposal-measure)) (small (at v 0)) (large (at v 1)))
     (+ (ck "M2-32k-disposal-under-half-second" (< large 500000000))
        (ck "M2-fourfold-disposal-linear-scaling" (<= large (+ (* 8 small) 50000000))))))
+;; Build a membership map with ranks 0 through n - 1.
+(def- members-of ((n int) (i int) (acc (map int bool))) -> (map int bool)
+  (if (= i n) acc (members-of n (+ i 1) (put acc i t))))
+;; Adopt streams first through last, stopping the suite if one is refused early.
+(def- adopt-many ((s m/Session) (first int) (last int)) -> m/Session
+  (if (> first last) s (adopt-many (need (g/adopt-stream s first) "borrowed stream") (+ first 1) last)))
+;; The native group and borrowed-stream tables accept their last entry only.
+(def- session-caps () -> i64
+  (let* ((s (Run-state (base (bare) 0)))
+         (wide (need (g/attach-group s 1 602 (members-of 256 0 (map)) t 50 0) "256 members"))
+         (full (adopt-many s 102 120)))
+    (+ (ck "group-members-stop-at-256"
+           (and (null (g/attach-group s 1 602 (members-of 257 0 (map)) t 50 0))
+                (null (m/group-at s 1)) (= (m/Group-world (need (m/group-at wide 1) "wide group")) 256)
+                (= (m/Group-world (need (m/group-at wide 0) "group 0")) 4)))
+       (ck "borrowed-streams-stop-at-20"
+           (and (= (len (m/Session-streams full)) 20) (null (g/adopt-stream full 121))
+                (equal (m/Session-streams (need (g/adopt-stream full 101) "known stream"))
+                       (m/Session-streams full)))))))
+
 ;; Check every specified CUDA sticky code and a control for nonsticky codes.
 (def- fatal-codes ((xs (list int)) (yes bool)) -> i64
   (if (null xs) 0
@@ -1234,7 +1254,7 @@
                  (sparse) (packed) (unjoined) (slot-allocation) (timeout-replay) (oneshot) (host-controls)
                  (poison-tests) (capture-refusal) (dist-refusal) (driver-900) (nonsticky-driver '(1 2 400 704 713 720 901) 0) (end-errors) (abort-ends) (raw-survivor) (free-in-capture)
                  (mode-errors) (comm-order) (profile-errors) (nested-begin) (oneshot-abort-order) (slot-invalidation) (raw-invalidation) (bit-63 -9223372036854775808)
-                 (dtype-widths)
+                 (dtype-widths) (session-caps)
                  (bit-63 9223372036854775808) (bit-63-watch) (span-tests) (teardown-tail)
                  (fatal-codes '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) t)
                  (fatal-codes '(0 1 2 5 600 701 703 704 708 711 713 720 901 904) nil))))
