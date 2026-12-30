@@ -1,0 +1,1102 @@
+;;; tests/ml/rt_aln/ffi/p1_bridge_so_rt_dw_test.aln -- The standalone rt_dw_* exports through dlopen.
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone:
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/ffi/p1_bridge_so_rt_dw_test.aln --link-exe BIN --link-lib dl \
+;;;     --link-lib pthread --link-lib m && BIN
+;;; The executable links the hosted DW exports and their Alien-S aggregate returns the way the
+;;; shared-library builder does, aliasing alien_ml_dw_* to the public rt_dw_* names under a
+;;; closed version script, and it compiles itself as the callback library a custom source
+;;; needs. Every symbol gets real C-ABI calls, including the 32-byte vtable returns, the
+;;; by-value vtable create takes, and the 272-byte slab acquire writes.
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i32)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-ptr) (mode u32)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout i32)) -> i32)
+(extern-c c-usleep "usleep" ((n u32)) -> i32)
+(extern-c c-truncate "truncate" ((path c-ptr) (n i64)) -> i32)
+(extern-c c-fesetround "fesetround" ((mode i32)) -> i32)
+(extern-c c-fegetround "fegetround" () -> i32)
+(extern-c c-clock "clock_gettime" ((which i32) (out c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (limits c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fedisable "fedisableexcept" ((mask i32)) -> i32)
+(extern-c c-fegetexcept "fegetexcept" () -> i32)
+(extern-c c-getrlimit "getrlimit" ((what i32) (limits c-ptr)) -> i32)
+
+;; Fail immediately rather than running the next operation with a bad pointer or status.
+(def- check ((ok bool) (label str)) -> nil !io
+  (if ok (progn (print (cat "[PASS] " label)) nil) (error (cat "p1_bridge_so_rt_dw: " label))))
+
+;; Abort on tool failures and keep diagnostics in the native test output.
+(def- checked-output ((argv (list str))) -> str !exec
+  (let ((run (sh/exec-cmd argv "")))
+    (if (fx= (at run 0) 0) (at run 1)
+      (error (cat (car argv) ": " (at run 2) (at run 1))))))
+
+;; Build the hosted DSOs in the same optimization and heap configuration as the caller.
+(def- hosted-flags ((mode str)) -> (list str)
+  (cond ((equal mode "o1") '("-O1")) ((equal mode "o1gc") '("-O1" "--gc-size" "65536")) ((equal mode "os") '("-Os")) (t '("-O2"))))
+
+;; The eleven public names of rt_dw_stream.h, in the builder's sorted order.
+(def- dw-suffixes () -> (list str)
+  '("dense_ref" "hash_ref" "source_fd_open" "source_file_open" "source_mem_open" "stream_acquire_gpu_batch"
+    "stream_create" "stream_destroy" "stream_release_gpu_batch" "stream_start" "uhm_ref"))
+
+;; Linker aliases and version-script rows for the aliases, built from the one name list.
+(def- alias-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (alias-flags (cdr xs) (cons (cat "-Wl,--defsym=rt_dw_" (car xs) "=alien_ml_dw_" (car xs)) acc))))
+(def- public-names ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (public-names (cdr xs) (cons (cat "rt_dw_" (car xs)) acc))))
+
+;; Compiles the aggregate returns for both Linux ABIs, then links the native DSO the builder's
+;; way: the hosted object, one alias per public name, the Alien-S object, a closed version
+;; script and a strip. The foreign object only proves its ELF machine here.
+(def- build-bridge ((wd str) (alien str) (cc str) (strip str) (target str) (flags (list str))) -> str (!exec !fs !fs-ro !io)
+  (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_dw_") (so (sh/path-join wd "libalien_ml_rt.so"))
+         (hosted (sh/path-join wd "dw_hosted.o")) (sret (sh/path-join wd "dw_sret.o"))
+         (other (if (equal target "x86-64-linux") "aarch64-linux" "x86-64-linux"))
+         (foreign (sh/path-join wd "dw_sret_foreign.o")) (exports (sh/path-join wd "exports.map")))
+    (checked-output
+      (list alien (car flags) "--alien-s" "--target" target "--allow-extern-c" "--allow-static-mut"
+            "--out-obj" sret "--file" (cat base "sret.als")))
+    (checked-output
+      (list alien (car flags) "--alien-s" "--target" other "--allow-extern-c" "--allow-static-mut"
+            "--out-obj" foreign "--file" (cat base "sret.als")))
+    (let ((image (read-file foreign)))
+      (check (and (fx>= (len image) 20) (fx= (byte image 4) 2)
+                  (fx= (bytes-u16-at image 18) (if (equal other "aarch64-linux") 183 62)))
+        "the aggregate returns also build for the other Linux ABI"))
+    (checked-output
+      (cons alien (append flags
+        (list "--lib" "--caps" "all" "--strict-c-abi" "--target" target "--lib-dir" "lib"
+              "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods"
+              "--out-obj" hosted "--file" (cat base "exports.aln")))))
+    (write-file exports
+      (cat "{ global: " (string-join (public-names (dw-suffixes) nil) "; ")
+           "; alien_abi_version; alien_last_error; alien_lib_init; alien_lib_shutdown;"
+           " alien_lib_thread_detach; alien_lib_thread_trim; local: *; };\n"))
+    (checked-output
+      (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
+                    "-Xlinker" "--version-script" "-Xlinker" exports hosted)
+              (alias-flags (dw-suffixes) nil)
+              (list sret "-o" so "-pthread" "-ldl" "-lm")))
+    (checked-output (list strip "--strip-unneeded" "--" so))
+    (print (cat "DSO bytes: " (str (len (read-file so)))))
+    so))
+
+;; Look up an exact exported name and reject unresolved symbols before an indirect call.
+(def- sym ((lib int) (name str)) -> int !ffi
+  (let ((p (c-dlsym lib name)))
+    (if (= p 0) (error (cat "dlsym: " name)) p)))
+
+;; Collect only defined dynamic symbol names from the POSIX nm output.
+(def- collect-symbols ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (collect-symbols (cdr lines) (if (null words) acc (cons (car words) acc))))))
+
+;; True when every name appears, and counts names under one prefix.
+(def- has-all? ((xs (list str)) (names (list str))) -> bool
+  (or (null xs) (and (not (null (member (car xs) names))) (has-all? (cdr xs) names))))
+(def- count-prefix ((prefix str) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-prefix prefix (cdr xs) (if (s/starts-with (car xs) prefix) (fx+ n 1) n))))
+(def- resolve-all ((lib int) (xs (list str))) -> nil !ffi
+  (if (null xs) nil (progn (sym lib (car xs)) (resolve-all lib (cdr xs)))))
+
+;; Pins the exact dynamic surface: eleven rt_dw_* names, the lifecycle, and nothing internal.
+(def- check-symbols ((nm str) (so str) (lib int)) -> nil (!ffi !io !exec)
+  (let* ((all (collect-symbols (s/split-lines (checked-output (list nm "-D" "--defined-only" "-P" so))) nil))
+         (want (public-names (dw-suffixes) nil)))
+    (check (and (fx= (len all) 17) (fx= (count-prefix "rt_dw_" all 0) 11)
+                (fx= (count-prefix "alien_ml_dw_" all 0) 0) (fx= (count-prefix "ml_dw_" all 0) 0)
+                (has-all? want all))
+      "exactly the eleven rt_dw_* exports beside the lifecycle, with every internal name local")
+    (resolve-all lib want)))
+
+;;;; Frames, configs and call helpers
+
+;; Little-endian words and joined byte strings, each in one pass.
+(def- words32 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (words32 (cdr xs) (strbuf-push-u32! o (car xs)))))
+(def- words64 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (words64 (cdr xs) (strbuf-push-u64! o (car xs)))))
+(def- u32s ((xs (list int))) -> str (words32 xs (strbuf-new 64)))
+(def- u64s ((xs (list int))) -> str (words64 xs (strbuf-new 64)))
+(def- join ((xs (list str)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (join (cdr xs) (strbuf-push-str! o (car xs)))))
+(def- sizes ((cols (list str))) -> i64
+  (if (null cols) 0 (fx+ (len (car cols)) (sizes (cdr cols)))))
+(def- offsets ((cols (list str)) (at i64) (acc (list int))) -> (list int)
+  (if (null cols) (reverse acc) (offsets (cdr cols) (fx+ at (len (car cols))) (cons at acc))))
+
+;; One ALDW frame from encoded columns, with the contiguous offsets the wire wants.
+(def- frame ((flags int) (dims (list int)) (sparse int) (uhm int) (cols (list str))) -> str
+  (let* ((offs (offsets cols 120 nil)) (total (fx+ 120 (sizes cols)))
+         (head (cat (u32s (append (list 1464093761 1 120 flags) dims))
+                    (cat (u64s (list sparse uhm total)) (u64s offs)))))
+    (join (cons head cols) (strbuf-new 512))))
+
+;; The fixed shape: two rows, two dense columns, two tables, one history of three, one label.
+;; The label names the batch, sparse ids cross both tables, and the first history is longer
+;; than its output, so truncation has something to do.
+(def- dims () -> (list int) (list 2 2 2 1 3 1))
+(def- cols ((k i64) (wide bool)) -> (list str)
+  (list (u32s (list (f64->f32-bits (f64 k)) (f64->f32-bits 2.0) (f64->f32-bits -3.0) (f64->f32-bits 1000000.0)))
+        (if wide (u64s (list 0 2 3 3 5)) (u32s (list 0 2 3 3 5)))
+        (u64s (list (fx+ 100 k) 18446744073709551615 7 123456789012345 5))
+        (u32s (list 4 1))
+        (u64s (list 11 12 13 14 (fx+ 1000 k)))
+        (u32s (list (f64->f32-bits (f64 k)) (f64->f32-bits 0.25)))
+        (u32s (list (f64->f32-bits 1.0) (f64->f32-bits 2.0)))))
+(def- batch-frame ((k i64)) -> str (frame 16777216 (dims) 5 5 (cols k nil)))
+
+;; Scratch areas of the one test allocation, named once.
+(def- mem-at ((mem int) (off i64)) -> int !ffi (ffi-ptr-add mem off))
+(def- cfg-at ((mem int)) -> int !ffi (mem-at mem 960))
+(def- errno () -> i64 !ffi (ffi-read-i32 (c-errno) 0))
+
+;; Writes one fixed-shape rt_dw_stream_config_t at its natural offsets, with its arrays beside it.
+(def- config! ((mem int) (backend i64) (repeat i64) (max-frame int)) -> nil !ffi
+  (let ((c (cfg-at mem)) (rows (mem-at mem 1088)) (mean (mem-at mem 1120)) (inv (mem-at mem 1152)))
+    (ffi-memset c 0 224)
+    (ffi-write-i32 c 0 2) (ffi-write-i32 c 4 2) (ffi-write-i32 c 8 2) (ffi-write-i32 c 12 1)
+    (ffi-write-i32 c 16 3) (ffi-write-i32 c 20 1) (ffi-write-i32 c 24 backend) (ffi-write-i32 c 28 repeat)
+    (ffi-write-i32 c 32 2) (ffi-write-u64 c 40 8) (ffi-write-u64 c 48 8) (ffi-write-u64 c 56 max-frame)
+    (ffi-write-ptr c 64 rows) (ffi-write-u64 c 72 42) (ffi-write-ptr c 80 mean) (ffi-write-ptr c 88 inv)
+    (ffi-write-u64 rows 0 17) (ffi-write-u64 rows 8 5)
+    (ffi-write-i32 mean 0 (f64->f32-bits 0.0)) (ffi-write-i32 mean 4 (f64->f32-bits 1.0))
+    (ffi-write-i32 inv 0 (f64->f32-bits 1.0)) (ffi-write-i32 inv 4 (f64->f32-bits 0.5))
+    nil))
+
+;; Copies a string into foreign memory as a C string, and byte strings without a terminator.
+(def- cstr! ((mem int) (x str)) -> int !ffi
+  (let ((p (mem-at mem 1440)))
+    (ffi-write-bytes p (len x) x)
+    (ffi-write-u8 p (len x) 0)
+    p))
+(def- bytes! ((p int) (x str)) -> int !ffi (ffi-write-bytes p (len x) x) p)
+
+;; The three aggregate returns, called with the exact public signatures. Each answers the
+;; caller's own 32-byte buffer, which a canary surrounds to show nothing wider was written.
+(def- guarded ((buf int)) -> int !ffi (ffi-memset (ffi-ptr-add buf -16) 165 64) buf)
+(def- guard-ok? ((buf int)) -> bool !ffi
+  (and (fx= (ffi-read-u8 buf -16) 165) (fx= (ffi-read-u8 buf -1) 165)
+       (fx= (ffi-read-u8 buf 32) 165) (fx= (ffi-read-u8 buf 47) 165)))
+(def- open-file ((lib int) (buf int) (path int)) -> int !ffi
+  (call-c-fn (c-fn ((p c-ptr)) -> (c-struct "S" (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)))
+             (sym lib "rt_dw_source_file_open") buf path))
+(def- open-fd ((lib int) (buf int) (fd i64)) -> int !ffi
+  (call-c-fn (c-fn ((fd i32)) -> (c-struct "S" (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)))
+             (sym lib "rt_dw_source_fd_open") buf fd))
+(def- open-mem ((lib int) (buf int) (bytes int) (n int)) -> int !ffi
+  (call-c-fn (c-fn ((b c-ptr) (n u64)) -> (c-struct "S" (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)))
+             (sym lib "rt_dw_source_mem_open") buf bytes n))
+(def- zero-vtable? ((buf int)) -> bool !ffi
+  (and (= (ffi-read-ptr buf 0) 0) (= (ffi-read-ptr buf 8) 0)
+       (= (ffi-read-ptr buf 16) 0) (= (ffi-read-ptr buf 24) 0)))
+
+;; Direct vtable calls, the way any C caller may drive a source it owns.
+(def- src-read ((src int) (cap int) (stop i64) (cells int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr c-ptr) -> i32) (ffi-read-ptr src 0)
+             (ffi-read-ptr src 24) 0 cap stop cells (ffi-ptr-add cells 8)))
+(def- src-rewind ((src int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr src 8) (ffi-read-ptr src 24)))
+(def- src-close ((src int)) -> nil !ffi
+  (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr src 16) (ffi-read-ptr src 24)))
+
+;; Stream calls with their exact signatures, the vtable riding by value into create.
+(def- create ((lib int) (out int) (src int) (c int)) -> i64 !ffi
+  (call-c-fn (c-fn ((o c-ptr) (s (c-struct "S" (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr))) (cfg c-ptr)) -> i32)
+             (sym lib "rt_dw_stream_create") out src c))
+(def- start ((lib int) (st int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (sym lib "rt_dw_stream_start") st))
+(def- acquire ((lib int) (st int) (compute int) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (sym lib "rt_dw_stream_acquire_gpu_batch") st compute out))
+(def- release ((lib int) (st int) (slab int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "rt_dw_stream_release_gpu_batch") st slab))
+(def- destroy ((lib int) (st int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (sym lib "rt_dw_stream_destroy") st))
+
+;; Polls acquire until a batch or a terminal status arrives, because a worker owns the timing.
+(def- acquire-wait ((lib int) (st int) (out int) (tries i64)) -> i64 !ffi
+  (let ((rc (acquire lib st 0 out)))
+    (if (and (fx= rc 1) (fx> tries 0))
+      (progn (c-usleep 1000) (acquire-wait lib st out (fx- tries 1))) rc)))
+(def- next ((lib int) (st int) (out int)) -> i64 !ffi (acquire-wait lib st out 20000))
+
+;; Creates and starts one stream, answering it or zero.
+(def- running ((lib int) (mem int) (src int)) -> int !ffi
+  (let ((out mem))
+    (if (and (fx= (create lib out src (cfg-at mem)) 0) (fx= (start lib (ffi-read-ptr out 0)) 0))
+      (ffi-read-ptr out 0) 0)))
+
+;; Writes every byte of a frame to a descriptor.
+(def- write-all ((fd i64) (p int) (n i64) (done i64)) -> bool !ffi
+  (or (fx>= done n)
+    (let ((got (c-write fd (ffi-ptr-add p done) (fx- n done))))
+      (and (fx> got 0) (write-all fd p n (fx+ done got))))))
+
+;;;; Custom source callbacks, exported by the callback library this file also builds.
+;; Context: mode, reads, rewinds, closes, frame, frame length, entered flag, scratch seen,
+;; capacity seen, then a pollfd. Modes pick a borrowed frame, a scratch frame then an error,
+;; AGAIN, a wild negative, a null frame, a blocking read, a failing rewind, or a huge frame.
+(def- cb-deliver ((ctx int) (scratch int) (frame int) (len int)) -> i64 !ffi
+  (let ((n (ffi-read-u64 ctx 40)))
+    (ffi-write-ptr ctx 64 scratch)
+    (if (fx= (ffi-read-i64-fx ctx 0) 1)
+      (progn (c-move scratch (ffi-read-ptr ctx 32) n) (ffi-write-ptr frame 0 scratch))
+      (ffi-write-ptr frame 0 (ffi-read-ptr ctx 32)))
+    (ffi-write-u64 len 0 n)
+    0))
+(def- cb-read ((ctx int) (scratch int) (cap int) (stop i64) (frame int) (len int)) -> i64 !ffi
+  (ffi-write-i64 ctx 8 (fx+ (ffi-read-i64-fx ctx 8) 1))
+  (ffi-write-u64 ctx 72 cap)
+  (let ((mode (ffi-read-i64-fx ctx 0)) (calls (ffi-read-i64-fx ctx 8)))
+    (cond
+      ((fx= mode 5)
+       (ffi-write-i64 ctx 56 1)
+       (ffi-write-i32 ctx 80 stop) (ffi-write-i32 ctx 84 1)
+       (c-poll (ffi-ptr-add ctx 80) 1 -1)
+       -9)
+      ((fx= mode 2) 1)
+      ((fx= mode 3) -100)
+      ((fx= mode 4) (ffi-write-ptr frame 0 0) (ffi-write-u64 len 0 120) 0)
+      ((fx= mode 7) (ffi-write-ptr frame 0 ctx) (ffi-write-u64 len 0 268435457) 0)
+      ((fx= calls 1) (cb-deliver ctx scratch frame len))
+      ((fx= mode 1) -6)
+      (t 2))))
+(def- cb-rewind ((ctx int)) -> i64 !ffi
+  (ffi-write-i64 ctx 16 (fx+ (ffi-read-i64-fx ctx 16) 1))
+  (if (fx= (ffi-read-i64-fx ctx 0) 6) 7 (progn (ffi-write-i64 ctx 8 0) 0)))
+(def- cb-close ((ctx int)) -> nil !ffi
+  (ffi-write-i64 ctx 24 (fx+ (ffi-read-i64-fx ctx 24) 1)) nil)
+
+(export-c "p1_dw_cb_read" cb-read ((ctx c-ptr) (scratch c-ptr) (cap u64) (stop i32) (frame c-ptr) (len c-ptr)) -> i32)
+(export-c "p1_dw_cb_rewind" cb-rewind ((ctx c-ptr)) -> i32)
+(export-c "p1_dw_cb_close" cb-close ((ctx c-ptr)) -> void)
+
+;; One custom vtable over a fresh context of the given mode.
+(def- custom! ((worker int) (mem int) (src int) (mode i64) (bytes int) (n int)) -> int !ffi
+  (let ((ctx (mem-at mem 12288)))
+    (ffi-memset ctx 0 128)
+    (ffi-write-i64 ctx 0 mode)
+    (ffi-write-ptr ctx 32 bytes)
+    (ffi-write-u64 ctx 40 n)
+    (ffi-write-ptr src 0 (sym worker "p1_dw_cb_read"))
+    (ffi-write-ptr src 8 (sym worker "p1_dw_cb_rewind"))
+    (ffi-write-ptr src 16 (sym worker "p1_dw_cb_close"))
+    (ffi-write-ptr src 24 ctx)
+    ctx))
+
+;;;; Checks
+
+;; The scalar references, called at the widths the header declares.
+(def- check-scalars ((lib int) (mem int)) -> nil (!ffi !io)
+  (let ((dense (sym lib "rt_dw_dense_ref")) (hash (sym lib "rt_dw_hash_ref"))
+        (uhm (sym lib "rt_dw_uhm_ref")) (out (mem-at mem 16384)) (ids (mem-at mem 16640)))
+    (check (and (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16) dense 0.0 0.0 1.0) 0)
+                (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16) dense 2.0 1.0 0.5) 15690)
+                (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16) dense 1000000.0 1.0 0.5) 16589)
+                (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16) dense -3.0 0.0 1.0) 0)
+                (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16)
+                       dense (bits->f64 9218868437227405312) 0.0 1.0) 0)
+                (fx= (call-c-fn (c-fn (f32 f32 f32) -> u16)
+                       dense 0.0 (f32-bits->f64 2139095039) 1.0) 49440))
+      "the dense reference imputes, clamps and rounds to BF16 at u16 width")
+    (check (and (= (call-c-fn (c-fn (u64 u64 u64) -> u64) hash 100 42 17) 13)
+                (= (call-c-fn (c-fn (u64 u64 u64) -> u64) hash 18446744073709551615 42 17) 14)
+                (= (call-c-fn (c-fn (u64 u64 u64) -> u64) hash 7 42 0) 0)
+                (= (call-c-fn (c-fn (u64 u64 u64) -> u64) hash 7 42 1) 0))
+      "the hash reference maps into its rows and answers zero for none")
+    (ffi-memset out 165 128)
+    (ffi-write-i64 ids 0 11) (ffi-write-i64 ids 8 -12) (ffi-write-i64 ids 16 13) (ffi-write-i64 ids 24 14)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm out 3 ids 4)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm (ffi-ptr-add out 32) 3 (ffi-ptr-add ids 24) 1)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm 0 3 ids 4)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm (ffi-ptr-add out 64) 0 ids 4)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm (ffi-ptr-add out 64) 2 0 9)
+    (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> void) uhm (ffi-ptr-add out 96) 18446744073709551615 ids 4)
+    (check (and (equal (list (ffi-read-i64 out 0) (ffi-read-i64 out 8) (ffi-read-i64 out 16)) (list -12 13 14))
+                (equal (list (ffi-read-i64 out 32) (ffi-read-i64 out 40) (ffi-read-i64 out 48)) (list 14 0 0))
+                (= (ffi-read-i64 out 64) 0) (= (ffi-read-i64 out 72) 0)
+                (fx= (ffi-read-u8 out 96) 165))
+      "the history reference keeps the last ids, pads, and refuses widths no buffer can hold")))
+
+;; Direct file, memory and descriptor sources, including the exact frames they borrow.
+(def- check-sources ((lib int) (mem int) (wd str) (shard str) (one str) (two str)) -> nil (!ffi !io !fs)
+  (let ((src (mem-at mem 1200)) (cells (mem-at mem 1400)) (buf (mem-at mem 2048)))
+    (bytes! buf shard)
+    (let* ((r (open-file lib (guarded src) (cstr! mem (sh/path-join wd "shard.aldw")))))
+      (check (and (= r src) (guard-ok? src) (not (= (ffi-read-ptr src 0) 0))
+                  (not (= (ffi-read-ptr src 8) 0)) (not (= (ffi-read-ptr src 16) 0))
+                  (not (= (ffi-read-ptr src 24) 0)))
+        "a file vtable comes back by value in exactly 32 bytes"))
+    (check (and (fx= (src-read src 4096 -1 cells) 0)
+                (= (ffi-read-u64 cells 8) (len one))
+                (equal (ffi-read-str (ffi-read-ptr cells 0) (len one)) one)
+                (fx= (src-read src 4096 -1 cells) 0)
+                (equal (ffi-read-str (ffi-read-ptr cells 0) (len two)) two)
+                (fx= (src-read src 4096 -1 cells) 2) (fx= (src-read src 4096 -1 cells) 2)
+                (fx= (src-rewind src) 0) (fx= (src-read src 4096 -1 cells) 0)
+                (equal (ffi-read-str (ffi-read-ptr cells 0) (len one)) one))
+      "a file source reads whole frames, ends cleanly and rewinds")
+    (src-rewind src)
+    (check (and (fx= (src-read src 119 -1 cells) -4) (fx= (src-read src 120 -1 cells) -4)
+                (fx= (src-rewind src) 0)
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr c-ptr) -> i32) (ffi-read-ptr src 0)
+                       (ffi-read-ptr src 24) 0 4096 -1 0 cells) -1)
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr c-ptr) -> i32) (ffi-read-ptr src 0)
+                       12345 0 4096 -1 cells (ffi-ptr-add cells 8)) -1))
+      "a small capacity is a limit, and missing cells or an unknown context are invalid")
+    (let ((fds (mem-at mem 12544)))
+      (c-pipe2 fds 524288)
+      (c-close (ffi-read-i32 fds 4))
+      (check (fx= (src-read src 4096 (ffi-read-i32 fds 0) cells) -9)
+        "a hung-up stop pipe stops a source before any input moves")
+      (c-close (ffi-read-i32 fds 0)))
+    (src-close src)
+    (src-close src)
+    (check (and (fx= (src-read src 4096 -1 cells) -1) (fx= (src-rewind src) -1))
+      "a closed source closes again without harm and reads as invalid")
+    (let* ((_a (open-file lib (guarded src) 0)) (e1 (errno)) (z1 (zero-vtable? src))
+           (_b (open-file lib src (cstr! mem (sh/path-join wd "no-such.aldw")))) (e2 (errno))
+           (_c (open-file lib src (cstr! mem wd))) (e3 (errno)))
+      (c-mkfifo (cstr! mem (sh/path-join wd "pipe")) 384)
+      (let* ((_d (open-file lib src (cstr! mem (sh/path-join wd "pipe")))) (e4 (errno)))
+        (check (and z1 (zero-vtable? src) (fx= e1 22) (fx= e2 2) (fx= e3 22) (fx= e4 22))
+          "failed file opens return an all-zero vtable with errno set")))
+    (open-mem lib (guarded src) buf (len shard))
+    (check (and (guard-ok? src) (fx= (src-read src 4096 -1 cells) 0)
+                (= (ffi-read-ptr cells 0) buf)
+                (fx= (src-read src 4096 -1 cells) 0)
+                (= (ffi-read-ptr cells 0) (+ buf (len one)))
+                (fx= (src-read src 4096 -1 cells) 2))
+      "a memory source borrows the caller's bytes without a copy")
+    (src-close src)
+    (open-mem lib src 0 0)
+    (check (and (not (zero-vtable? src)) (fx= (src-read src 4096 -1 cells) 2))
+      "no buffer with no length is an empty shard")
+    (src-close src)
+    (let* ((_a (open-mem lib src 0 1)) (e1 (errno))
+           (_b (open-mem lib src buf 18446744073709551615)) (e2 (errno)))
+      (check (and (zero-vtable? src) (fx= e1 22) (fx= e2 22)) "bad memory spans are invalid"))
+    (open-mem lib src buf (fx- (len one) 3))
+    (check (fx= (src-read src 4096 -1 cells) -3) "a truncated memory frame is a format error")
+    (src-close src)
+    (open-mem lib src buf (len shard))
+    (check (and (fx= (src-read src (fx- (len one) 1) -1 cells) -4)
+                (fx= (src-read src (len one) -1 cells) 0)
+                (= (ffi-read-u64 cells 8) (len one)))
+      "the frame cap admits an exact frame and refuses one byte less")
+    (src-close src)
+    (check-truncated-file lib mem wd shard)
+    (check-fd-sources lib mem one)))
+
+;; A file truncated after open never ends cleanly, at a boundary or mid-frame.
+(def- check-truncated-file ((lib int) (mem int) (wd str) (shard str)) -> nil (!ffi !io !fs)
+  (let ((src (mem-at mem 1200)) (cells (mem-at mem 1400)) (path (sh/path-join wd "trunc.aldw")))
+    (write-file path shard)
+    (open-file lib src (cstr! mem path))
+    (c-truncate (cstr! mem path) 50)
+    (let ((partial (src-read src 4096 -1 cells)))
+      (src-close src)
+      (write-file path shard)
+      (open-file lib src (cstr! mem path))
+      (c-truncate (cstr! mem path) 0)
+      (let ((empty (src-read src 4096 -1 cells)))
+        (src-close src)
+        (check (and (fx= partial -3) (fx= empty -3))
+          "a file truncated after open is a format error, never a clean EOF")))
+    (write-file path (sub shard 0 50))
+    (open-file lib src (cstr! mem path))
+    (let ((head (src-read src 4096 -1 cells)))
+      (src-close src)
+      (write-file path (sub shard 0 150))
+      (open-file lib src (cstr! mem path))
+      (let ((body (src-read src 4096 -1 cells)))
+        (src-close src)
+        (check (and (fx= head -3) (fx= body -3))
+          "a file already truncated before open is a format error in header and body")))
+    (let ((fds (mem-at mem 12544)) (buf (mem-at mem 2048)))
+      (bytes! buf shard)
+      (c-pipe2 fds 524288)
+      (write-all (ffi-read-i32 fds 4) buf 50 0)
+      (c-close (ffi-read-i32 fds 4))
+      (open-fd lib src (ffi-read-i32 fds 0))
+      (let ((head (src-read src 4096 -1 cells)))
+        (src-close src) (c-close (ffi-read-i32 fds 0))
+        (c-pipe2 fds 524288)
+        (write-all (ffi-read-i32 fds 4) buf 150 0)
+        (c-close (ffi-read-i32 fds 4))
+        (open-fd lib src (ffi-read-i32 fds 0))
+        (let ((body (src-read src 4096 -1 cells)))
+          (src-close src) (c-close (ffi-read-i32 fds 0))
+          (check (and (fx= head -3) (fx= body -3))
+            "a pipe closed mid-frame is a format error in header and body"))))))
+
+;; Descriptor and socket sources: duplicates, no rewind, and datagrams refused.
+(def- check-fd-sources ((lib int) (mem int) (one str)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (cells (mem-at mem 1400)) (fds (mem-at mem 12544)) (buf (mem-at mem 8192)))
+    (bytes! buf one)
+    (c-pipe2 fds 524288)
+    (let ((rd (ffi-read-i32 fds 0)) (wr (ffi-read-i32 fds 4)))
+      (write-all wr buf (len one) 0)
+      (c-close wr)
+      (open-fd lib (guarded src) rd)
+      (check (and (guard-ok? src) (= (ffi-read-ptr src 8) 0)
+                  (fx= (src-read src 4096 -1 cells) 0)
+                  (equal (ffi-read-str (ffi-read-ptr cells 0) (len one)) one)
+                  (fx= (src-read src 4096 -1 cells) 2))
+        "a descriptor source reads its duplicate and offers no rewind")
+      (src-close src)
+      (check (fx>= (c-fcntl rd 1 0) 0) "closing a descriptor source leaves the caller's descriptor open")
+      (c-close rd))
+    (c-socketpair 1 1 0 fds)
+    (let ((a (ffi-read-i32 fds 0)) (b (ffi-read-i32 fds 4)))
+      (write-all b buf (len one) 0)
+      (c-close b)
+      (open-fd lib src a)
+      (check (and (not (zero-vtable? src)) (fx= (src-read src 4096 -1 cells) 0)
+                  (fx= (src-read src 4096 -1 cells) 2))
+        "a stream socket is a source too")
+      (src-close src)
+      (c-close a))
+    (c-socketpair 1 2 0 fds)
+    (let* ((a (ffi-read-i32 fds 0)) (b (ffi-read-i32 fds 4))
+           (_x (open-fd lib src a)) (e1 (errno)) (z1 (zero-vtable? src))
+           (_y (open-fd lib src -1)) (e2 (errno)))
+      (c-close a) (c-close b)
+      (check (and z1 (fx= e1 22) (fx= e2 9)) "datagrams and bad descriptors are refused with errno"))))
+
+;; The exact slab of the fixed shape, field by field, plus batch one's contents.
+(def- slab-ok? ((slab int) (seq int) (sparse int)) -> bool !ffi
+  (let ((base (ffi-read-u64 slab 0)))
+    (and (not (= base 0)) (= (u64-and base 255) 0)
+         (= (ffi-read-u64 slab 8) 1536) (= (ffi-read-u64 slab 16) seq)
+         (equal (list (ffi-read-u64 slab 72) (ffi-read-u64 slab 80) (ffi-read-u64 slab 88)
+                      (ffi-read-u64 slab 96) (ffi-read-u64 slab 104) (ffi-read-u64 slab 112))
+                (list 0 256 512 768 1024 1280))
+         (args-ok? slab base (list 0 256 512 768 1024 1280)
+                   (list 4 5 sparse 6 2 2) (list 8 2 4 4 0 0) 0)
+         (fx= (ffi-read-u32 slab 264) 1) (fx= (ffi-read-u32 slab 268) 0))))
+(def- args-ok? ((slab int) (base int) (offs (list int)) (counts (list int)) (dtypes (list int)) (i i64)) -> bool !ffi
+  (or (null offs)
+    (let ((arg (fx+ 120 (fx* i 24))))
+      (and (= (ffi-read-u64 slab (fx+ 24 (fx* i 8))) (+ base (car offs)))
+           (= (ffi-read-u64 slab arg) (+ base (car offs)))
+           (= (ffi-read-i64 slab (fx+ arg 8)) (car counts))
+           (= (ffi-read-i32 slab (fx+ arg 16)) (car dtypes))
+           (fx= (ffi-read-u32 slab (fx+ arg 20)) 0)
+           (args-ok? slab base (cdr offs) (cdr counts) (cdr dtypes) (fx+ i 1))))))
+
+;; Batch k's columns at the slab's own pointers: normalized dense, CSR offsets, hashed ids, a
+;; truncated and a padded history, then labels and weights.
+(def- batch-ok? ((slab int) (k i64)) -> bool !ffi
+  (let ((dense (ffi-read-ptr slab 24)) (offs (ffi-read-ptr slab 32)) (ids (ffi-read-ptr slab 40))
+        (uhm (ffi-read-ptr slab 48)) (labels (ffi-read-ptr slab 56)) (weights (ffi-read-ptr slab 64)))
+    (and (fx= (ffi-read-u16 dense 2) 15690) (fx= (ffi-read-u16 dense 6) 16589)
+         (equal (list (ffi-read-u32 offs 0) (ffi-read-u32 offs 4) (ffi-read-u32 offs 8)
+                      (ffi-read-u32 offs 12) (ffi-read-u32 offs 16)) (list 0 2 3 3 5))
+         (= (ffi-read-u64 ids 16) 16) (= (ffi-read-u64 ids 24) 2) (= (ffi-read-u64 ids 32) 0)
+         (equal (list (ffi-read-u64 uhm 0) (ffi-read-u64 uhm 8) (ffi-read-u64 uhm 16)
+                      (ffi-read-u64 uhm 24) (ffi-read-u64 uhm 32) (ffi-read-u64 uhm 40))
+                (list 12 13 14 (fx+ 1000 k) 0 0))
+         (f64= (ffi-read-f32 labels 0) (f64 k)) (f64= (ffi-read-f32 labels 4) 0.25)
+         (f64= (ffi-read-f32 weights 0) 1.0) (f64= (ffi-read-f32 weights 4) 2.0))))
+
+;; Create refusals over one source that stays caller-owned, then the stream it finally feeds.
+(def- check-create ((lib int) (mem int) (shard str)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (out mem) (c (cfg-at mem)) (buf (mem-at mem 2048)) (cells (mem-at mem 1400)))
+    (open-mem lib src buf (len shard))
+    (config! mem 0 0 4096)
+    (ffi-write-ptr out 0 424242)
+    (check (and (fx= (create lib 0 src c) -1) (fx= (create lib out src 0) -1)
+                (= (ffi-read-ptr out 0) 0))
+      "missing create arguments are invalid, with the output cleared")
+    (ffi-memset (mem-at mem 1248) 0 32)
+    (check (fx= (create lib out (mem-at mem 1248) c) -1) "a vtable without a read callback is invalid")
+    (ffi-write-i32 c 0 0)
+    (let ((bad (create lib out src c)))
+      (config! mem 3 0 4096)
+      (let ((backend (create lib out src c)))
+        (config! mem 2 0 4096)
+        (let ((cuda (create lib out src c)))
+          (config! mem 0 0 119)
+          (let ((small (create lib out src c)))
+            (config! mem 0 2 4096)
+            (let ((repeat (create lib out src c)))
+              (config! mem 0 0 4096) (ffi-write-i32 c 32 7)
+              (let ((dtype (create lib out src c)))
+                (config! mem 0 0 4096) (ffi-write-u64 (mem-at mem 1088) 0 0)
+                (let ((rows (create lib out src c)))
+                  (config! mem 0 0 4096) (ffi-write-i32 (mem-at mem 1120) 0 2139095040)
+                  (let ((nan (create lib out src c)))
+                    (config! mem 0 0 4096) (ffi-write-ptr c 64 0)
+                    (let ((missing (create lib out src c)))
+                      (config! mem 0 0 4096) (ffi-write-i32 c 0 100000) (ffi-write-i32 c 4 100000)
+                      (check (and (fx= bad -1) (fx= backend -1) (fx= cuda -7) (fx= small -1)
+                                  (fx= repeat -1) (fx= dtype -1) (fx= rows -1) (fx= nan -1)
+                                  (fx= missing -1) (fx= (create lib out src c) -4)
+                                  (= (ffi-read-ptr out 0) 0))
+                        "the plan ranks invalid ahead of limit, and CUDA is simply unavailable"))))))))))
+    (config! mem 0 0 4096) (ffi-write-i32 c 4 40000000)
+    (let ((wide (create lib out src c)))
+      (ffi-write-i32 c 0 0)
+      (check (and (fx= wide -4) (fx= (create lib out src c) -1))
+        "a lying dimension never reads its array, and invalid still outranks its limit"))
+    (config! mem 0 0 4096) (ffi-write-i32 c 0 0) (ffi-write-i32 c 4 10000000)
+    (c-clock 1 cells)
+    (let ((rc (create lib out src c)))
+      (c-clock 1 (ffi-ptr-add cells 24))
+      (check (and (fx= rc -1) (< (elapsed-ns cells) 25000000))
+        "an invalid ten-million-wide config fails before any big allocation"))
+    (config! mem 0 0 4096)
+    (check (fx= (src-read src 4096 -1 cells) 0)
+      "every failed create left the source caller-owned and untouched")
+    (src-rewind src)
+    (check-lifecycle lib mem src)))
+
+;; Leases over two batches: both slabs held at once, EOF behind them, copies releasing.
+(def- check-lifecycle ((lib int) (mem int) (src int)) -> nil (!ffi !io)
+  (let ((out mem) (slab (mem-at mem 64)) (other (mem-at mem 384)) (copy (mem-at mem 672)))
+    (check (and (fx= (start lib 12345) -1) (fx= (destroy lib 0) -1)
+                (fx= (create lib out src (cfg-at mem)) 0))
+      "unknown streams are invalid, and create consumes a good source")
+    (let ((st (ffi-read-ptr out 0)) (sent (s/repeat (bytes-byte 165) 272)))
+      (ffi-memset slab 165 272)
+      (check (and (not (= st 0)) (fx= (acquire lib st 0 slab) -1)
+                  (equal (ffi-read-str slab 272) sent) (fx= (release lib st slab) -1)
+                  (fx= (start lib st) 0) (fx= (start lib st) -1)
+                  (progn (ffi-memset slab 165 272) (fx= (acquire lib st 1 slab) -1))
+                  (equal (ffi-read-str slab 272) sent) (fx= (acquire lib st 0 0) -1))
+        "a stream starts once, CPU acquire requires stream zero, and refusals leave all 272 out bytes")
+      (check (and (fx= (next lib st slab) 0) (slab-ok? slab 0 5) (batch-ok? slab 0))
+        "the first slab is byte-exact beside its batch")
+      (check (and (fx= (next lib st other) 0) (slab-ok? other 1 5) (batch-ok? other 1)
+                  (= (- (ffi-read-u64 other 0) (ffi-read-u64 slab 0)) 1536)
+                  (fx= (destroy lib st) -8))
+        "both slabs lease at once, and destroy answers BUSY while one is held")
+      (check (and (fx= (next lib st copy) 2) (fx= (acquire lib st 0 copy) 2))
+        "the end of the shard arrives behind its batches and stays")
+      (c-move copy slab 272)
+      (ffi-write-u64 copy 0 (+ (ffi-read-u64 copy 0) 256))
+      (check (fx= (release lib st copy) -1) "a slab with another base releases nothing")
+      (c-move copy slab 272)
+      (ffi-write-u64 copy 16 2)
+      (check (fx= (release lib st copy) -1) "a stale sequence releases nothing")
+      (c-move copy slab 272)
+      (check (and (fx= (release lib st copy) 0) (fx= (release lib st copy) -1)
+                  (fx= (release lib st 0) -1) (fx= (destroy lib st) -8)
+                  (fx= (release lib st other) 0)
+                  (fx= (destroy lib st) 0) (fx= (destroy lib st) -1) (fx= (start lib st) -1)
+                  (fx= (src-read src 4096 -1 (mem-at mem 1400)) -1))
+        "a slab copy releases once, row one alone still blocks destroy, and destroy closes the source"))))
+
+;; Repeats, empty shards, encoded and wide shapes, and a shape with no columns at all.
+(def- check-shapes ((lib int) (mem int) (wd str) (one str)) -> nil (!ffi !io !fs)
+  (let ((src (mem-at mem 1200)) (slab (mem-at mem 64)) (buf (mem-at mem 2048)))
+    (config! mem 1 1 4096)
+    (open-file lib src (cstr! mem (sh/path-join wd "rep.aldw")))
+    (let ((st (running lib mem src)))
+      (check (and (not (= st 0)) (repeated? lib st slab 0 5) (fx= (destroy lib st) 0))
+        "a repeated file rewinds, and its sequence keeps counting"))
+    (config! mem 0 1 4096)
+    (open-mem lib src 0 0)
+    (let ((st (running lib mem src)))
+      (check (and (fx= (next lib st slab) 2) (fx= (destroy lib st) 0))
+        "an empty repeated shard ends instead of rewinding forever"))
+    (let ((rle (frame 16777224 (dims) 5 5
+                      (let ((xs (cols 0 nil)))
+                        (list (nth 0 xs) (cat (u32s (list 5)) (u32s (list 1 0 1 2 1 3 1 3 1 5)))
+                              (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs))))))
+      (bytes! buf rle)
+      (config! mem 0 0 4096)
+      (open-mem lib src buf (len rle))
+      (let ((st (running lib mem src)))
+        (check (and (fx= (next lib st slab) 0) (batch-ok? slab 0)
+                    (fx= (release lib st slab) 0) (fx= (destroy lib st) 0))
+          "run-length columns decode to the same batch")))
+    (let ((wide (frame 0 (dims) 5 5 (cols 0 t))))
+      (bytes! buf wide)
+      (config! mem 0 0 4096)
+      (ffi-write-i32 (cfg-at mem) 32 4)
+      (open-mem lib src buf (len wide))
+      (let ((st (running lib mem src)))
+        (check (and (fx= (next lib st slab) 0)
+                    (= (ffi-read-u64 (ffi-read-ptr slab 32) 32) 5)
+                    (fx= (ffi-read-i32 slab 160) 4)
+                    (fx= (release lib st slab) 0) (fx= (destroy lib st) 0))
+          "64-bit sparse offsets keep their width in the slab argument")))
+    (let ((zero (frame 16777216 (list 2 0 0 0 0 0) 0 0 (list "" (u32s (list 0)) "" "" "" "" "")))
+          (c (cfg-at mem)))
+      (bytes! buf zero)
+      (ffi-memset c 0 96)
+      (ffi-write-i32 c 0 2) (ffi-write-i32 c 32 2) (ffi-write-u64 c 56 4096)
+      (open-mem lib src buf (len zero))
+      (let ((st (running lib mem src)))
+        (check (and (fx= (next lib st slab) 0) (= (ffi-read-u64 slab 8) 256)
+                    (= (ffi-read-i64 slab 128) 0) (= (ffi-read-i64 slab 152) 1)
+                    (fx= (next lib st (mem-at mem 384)) 2)
+                    (fx= (release lib st slab) 0) (fx= (destroy lib st) 0))
+          "a shape with no columns still publishes its one CSR sentinel")))
+    (bytes! buf one)
+    (config! mem 0 0 120)
+    (open-mem lib src buf (len one))
+    (let ((st (running lib mem src)))
+      (check (and (fx= (next lib st slab) -4) (fx= (destroy lib st) 0))
+        "a frame past the configured cap is a limit"))
+    (bytes! buf (cat "XXXX" (sub one 4 (len one))))
+    (config! mem 0 0 4096)
+    (open-mem lib src buf (len one))
+    (let ((st (running lib mem src)))
+      (check (and (fx= (next lib st slab) -3) (fx= (acquire lib st 0 slab) -3)
+                  (fx= (destroy lib st) 0))
+        "a broken frame is terminal"))
+    (bytes! buf one)
+    (config! mem 0 0 4096) (ffi-write-u64 (cfg-at mem) 40 4)
+    (open-mem lib src buf (len one))
+    (let ((st (running lib mem src)))
+      (check (and (fx= (next lib st slab) -4) (fx= (destroy lib st) 0))
+        "more sparse ids than the config allows is a limit"))
+    (config! mem 0 1 4096)
+    (open-mem lib src buf (len one))
+    (let ((st (running lib mem src)))
+      (c-usleep 100000)
+      (check (fx= (destroy lib st) 0)
+        "destroy wakes a worker that's holding a batch beside two ready slabs"))))
+
+;; Sequences from k while batches remain, each released before the next.
+(def- repeated? ((lib int) (st int) (slab int) (k i64) (left i64)) -> bool !ffi
+  (or (fx= left 0)
+    (and (fx= (next lib st slab) 0) (= (ffi-read-u64 slab 16) k) (batch-ok? slab 0)
+         (fx= (release lib st slab) 0) (repeated? lib st slab (fx+ k 1) (fx- left 1)))))
+
+;; Custom vtables: scratch frames, propagated errors, normalized positives, and blocking reads.
+(def- check-custom ((lib int) (worker int) (mem int) (one str)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (slab (mem-at mem 64)) (buf (mem-at mem 8192)))
+    (bytes! buf one)
+    (config! mem 0 0 4096)
+    (let* ((ctx (custom! worker mem src 1 buf (len one))) (st (running lib mem src)))
+      (check (and (fx= (next lib st slab) 0) (batch-ok? slab 0)
+                  (not (= (ffi-read-ptr ctx 64) 0)) (= (ffi-read-u64 ctx 72) 4096)
+                  (fx= (release lib st slab) 0) (fx= (next lib st slab) -6)
+                  (fx= (destroy lib st) 0) (fx= (ffi-read-i64-fx ctx 24) 1))
+        "a scratch frame publishes, a later callback error propagates, and close runs once"))
+    (check (and (fx= (custom-status lib worker mem 2 buf one) -2)
+                (fx= (custom-status lib worker mem 3 buf one) -100)
+                (fx= (custom-status lib worker mem 4 buf one) -2)
+                (fx= (custom-status lib worker mem 7 buf one) -4))
+      "AGAIN and a null frame read as I/O, a negative propagates, and a huge frame is a limit")
+    (config! mem 0 1 4096)
+    (let* ((ctx (custom! worker mem src 6 buf (len one))) (st (running lib mem src)))
+      (check (and (fx= (next lib st slab) 0) (fx= (release lib st slab) 0)
+                  (fx= (next lib st slab) -2) (fx= (ffi-read-i64-fx ctx 16) 1)
+                  (fx= (destroy lib st) 0))
+        "a positive rewind answer ends a repeated stream as I/O"))
+    (config! mem 0 0 4096)
+    (let* ((ctx (custom! worker mem src 5 buf (len one))) (st (running lib mem src)))
+      (wait-entered ctx 20000)
+      (check (and (fx= (ffi-read-i64-fx ctx 56) 1) (fx= (acquire lib st 0 slab) 1)
+                  (fx= (destroy lib st) 0) (fx= (ffi-read-i64-fx ctx 24) 1))
+        "acquire polls while a source blocks, and destroy stops it through its pipe"))
+    (let* ((ctx (custom! worker mem src 0 buf (len one)))
+           (other (mem-at mem 1248)))
+      (ffi-write-ptr (cfg-at mem) 64 0)
+      (let ((refused (create lib mem src (cfg-at mem))))
+        (config! mem 0 0 4096)
+        (c-move other src 32)
+        (let ((st (running lib mem other)))
+          (check (and (fx= refused -1) (fx= (ffi-read-i64-fx ctx 24) 0)
+                      (fx= (next lib st slab) 0) (fx= (release lib st slab) 0)
+                      (fx= (destroy lib st) 0) (fx= (ffi-read-i64-fx ctx 24) 1))
+            "a refused custom source stays open for the create that succeeds"))))
+    (config! mem 0 0 4096)
+    (custom! worker mem src 0 buf (len one))
+    (ffi-write-ptr src 8 0)
+    (ffi-write-ptr src 16 0)
+    (let ((st (running lib mem src)))
+      (check (and (fx= (next lib st slab) 0) (fx= (release lib st slab) 0)
+                  (fx= (next lib st slab) 2) (fx= (destroy lib st) 0))
+        "close and rewind stay optional for a stream that doesn't repeat"))))
+
+;; One custom mode's terminal status, with its stream destroyed either way.
+(def- custom-status ((lib int) (worker int) (mem int) (mode i64) (buf int) (one str)) -> i64 !ffi
+  (config! mem 0 0 4096)
+  (let ((src (mem-at mem 1200)))
+    (custom! worker mem src mode buf (len one))
+    (let* ((st (running lib mem src)) (rc (next lib st (mem-at mem 64))))
+      (destroy lib st)
+      rc)))
+
+;; Waits until a blocking callback has entered its poll.
+(def- wait-entered ((ctx int) (tries i64)) -> nil !ffi
+  (if (or (fx= (ffi-read-i64-fx ctx 56) 1) (fx<= tries 0)) nil
+    (progn (c-usleep 1000) (wait-entered ctx (fx- tries 1)))))
+
+;; A descriptor stream that polls empty, takes a frame, then dies while blocked.
+(def- check-pipe ((lib int) (mem int) (one str)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (slab (mem-at mem 64)) (fds (mem-at mem 12544)) (buf (mem-at mem 8192)))
+    (bytes! buf one)
+    (c-pipe2 fds 524288)
+    (let ((rd (ffi-read-i32 fds 0)) (wr (ffi-read-i32 fds 4)))
+      (config! mem 0 1 4096)
+      (open-fd lib src rd)
+      (let ((refused (create lib mem src (cfg-at mem))))
+        (config! mem 0 0 4096)
+        (let ((st (running lib mem src)))
+          (check (and (fx= refused -1) (fx= (acquire lib st 0 slab) 1))
+            "repeat needs a rewind, and an idle pipe polls as AGAIN")
+          (write-all wr buf (len one) 0)
+          (check (and (fx= (next lib st slab) 0) (batch-ok? slab 0)
+                      (fx= (release lib st slab) 0) (fx= (destroy lib st) 0))
+            "a pipe frame publishes, and destroy doesn't wait for the next one")))
+      (c-close rd)
+      (c-close wr))))
+
+;; Two streams at once, plus a stream destroyed before it ever started.
+(def- check-many ((lib int) (mem int) (shard str) (one str)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (other (mem-at mem 1248)) (slab (mem-at mem 64)) (buf (mem-at mem 2048)))
+    (bytes! buf shard)
+    (config! mem 0 0 4096)
+    (open-mem lib src buf (len shard))
+    (let ((a (running lib mem src)))
+      (open-mem lib other (ffi-ptr-add buf (len one)) (len one))
+      (let ((b (running lib mem other)))
+        (check (and (fx= (next lib b slab) 0) (batch-ok? slab 1) (fx= (release lib b slab) 0)
+                    (fx= (next lib a slab) 0) (batch-ok? slab 0) (fx= (release lib a slab) 0)
+                    (fx= (destroy lib a) 0) (fx= (destroy lib b) 0))
+          "streams don't share queues, sources or sequences")))
+    (open-mem lib src buf (len shard))
+    (let ((out mem))
+      (check (and (fx= (create lib out src (cfg-at mem)) 0)
+                  (fx= (destroy lib (ffi-read-ptr out 0)) 0)
+                  (fx= (src-read src 4096 -1 (mem-at mem 1400)) -1))
+        "an unstarted stream still closes its source on destroy"))))
+
+;; The entry the assembler will build: the core bridge and this module in one object, beside
+;; the storage and sret objects. Binding names, exports and disposal must all survive sharing.
+(def- check-integration ((wd str) (alien str) (cc str) (target str) (flags (list str)) (mem int)) -> nil (!ffi !exec !fs !io)
+  (let* ((entry (sh/path-join wd "entry.aln")) (obj (sh/path-join wd "entry.o"))
+         (storage (sh/path-join wd "storage.o")) (so (sh/path-join wd "combined.so"))
+         (exports (sh/path-join wd "combined.map")) (src (mem-at mem 1200)))
+    (write-file entry
+      (cat "(module dw_combined_entry\n"
+           "  (import bridge.libalien_ml_rt_exports :as core)\n"
+           "  (import bridge.libalien_ml_rt_dw_exports :as dw)\n"
+           "  (def- probe () -> i64 !ffi (dw/dw-bridge-dispose))\n"
+           "  (export-c \"p1_dw_dispose_probe\" probe () -> i32))\n"))
+    (checked-output
+      (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c"
+            "--hidden" "--out-obj" storage "--file" "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"))
+    (checked-output
+      (cons alien (append flags
+        (list "--lib" "--caps" "all" "--strict-c-abi" "--target" target "--lib-dir" "lib"
+              "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods"
+              "--lib-dir" "ext/ml/rt_aln/bridge" "--out-obj" obj "--file" entry))))
+    (write-file exports
+      (cat "{ global: " (string-join (public-names (dw-suffixes) nil) "; ")
+           "; alien_ml_ffi_abi_version; alien_ml_bridge_dispose; p1_dw_dispose_probe;"
+           " alien_lib_init; alien_lib_shutdown; alien_lib_thread_detach; local: *; };\n"))
+    (checked-output
+      (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs"
+                    "-Xlinker" "--version-script" "-Xlinker" exports obj)
+              (alias-flags (dw-suffixes) nil)
+              (list storage (sh/path-join wd "dw_sret.o") "-o" so "-pthread" "-ldl" "-lm")))
+    (let ((lib (open-library so)))
+      (open-mem lib src 0 0)
+      (let ((busy (call-c-fn (c-fn () -> i32) (sym lib "p1_dw_dispose_probe"))))
+        (src-close src)
+        (check (and (fx= busy -2)
+                    (fx= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_ffi_abi_version")) 1)
+                    (fx= (call-c-fn (c-fn () -> i32) (sym lib "p1_dw_dispose_probe")) 0))
+          "the combined bridge entry shares one object, and disposal waits for live sources")))))
+
+;; Nanoseconds between two timespec cells, 24 bytes apart.
+(def- elapsed-ns ((cells int)) -> int !ffi
+  (+ (* (- (ffi-read-i64 cells 24) (ffi-read-i64 cells 0)) 1000000000)
+     (- (ffi-read-i64 cells 32) (ffi-read-i64 cells 8))))
+
+;; The worker owes the transform the default rounding mode, whatever its caller chose.
+;; Memcheck doesn't model exception masks, so the traps stay disarmed there.
+(def- check-fp ((lib int) (mem int) (target str)) -> nil (!ffi !io !fs-ro)
+  (let* ((src (mem-at mem 1200))
+         (slab (mem-at mem 64))
+         (buf (mem-at mem 2048))
+         (c (cfg-at mem))
+         (x (frame 16777216 (list 1 1 0 0 0 0) 0 0
+                   (list (u32s (list 1058573812)) (u32s (list 0)) "" "" "" "" "")))
+         (upward (if (equal target "aarch64-linux") 4194304 2048))
+         (want
+           (cond
+             ((s/contains (read-file "/proc/self/maps") "/vgpreload_") 0)
+             ((equal target "aarch64-linux") 23)
+             (t 45)))
+         (traps
+           (if (fx= want 0)
+             0
+             (let ((prev (c-feenable want)))
+               (c-fedisable want)
+               (if (and (fx< prev 0) (equal target "aarch64-linux"))
+                 (progn
+                   (print "[SKIP] aarch64 host lacks optional FP traps; running numeric checks disarmed")
+                   0)
+                 want))))
+         (dense (sym lib "rt_dw_dense_ref")))
+    (if (fx> traps 0) (c-feenable traps) 0)
+    (let* ((over (call-c-fn (c-fn (f32 f32 f32) -> u16) dense 1000000.0 0.0 (f32-bits->f64 2139095039)))
+           (nan (call-c-fn (c-fn (f32 f32 f32) -> u16)
+                  dense (bits->f64 9218868437227405312) 0.0 1.0))
+           (mask (c-fegetexcept)))
+      (if (fx> traps 0) (c-fedisable traps) 0)
+      (check (and (fx= over 16672) (fx= nan 0) (fx= mask traps) (fx= (c-fegetexcept) 0))
+        "the dense reference can't raise SIGFPE, and it gives the caller's mask back"))
+    (bytes! buf x)
+    (ffi-memset c 0 224)
+    (ffi-write-i32 c 0 1)
+    (ffi-write-i32 c 4 1)
+    (ffi-write-i32 c 32 2)
+    (ffi-write-u64 c 56 4096)
+    (ffi-write-ptr c 80 (mem-at mem 1120))
+    (ffi-write-ptr c 88 (mem-at mem 1152))
+    (ffi-write-i32 (mem-at mem 1120) 0 (f64->f32-bits 0.125))
+    (ffi-write-i32 (mem-at mem 1152) 0 (f64->f32-bits 0.75))
+    (open-mem lib src buf (len x))
+    (create lib mem src c)
+    (let ((st (ffi-read-ptr mem 0)))
+      (c-fesetround upward)
+      (if (fx> traps 0) (c-feenable traps) 0)
+      (let* ((mode (c-fegetround)) (rc (start lib st)) (mask (c-fegetexcept)) (kept (c-fegetround)))
+        (if (fx> traps 0) (c-fedisable traps) 0)
+        (c-fesetround 0)
+        (check (and (fx= mode upward) (fx= kept upward) (fx= mask traps) (fx= rc 0) (fx= (c-fegetround) 0)
+                    (fx= (next lib st slab) 0)
+                    (fx= (ffi-read-u16 (ffi-read-ptr slab 24) 0) 16003)
+                    (fx= (release lib st slab) 0) (fx= (destroy lib st) 0))
+          "FE_UPWARD and armed traps before start still produce the default-mode BF16")))))
+
+;; A frame past 64 MiB publishes whole, because the copy runs in chunks.
+(def- check-large ((lib int) (mem int)) -> nil (!ffi !io)
+  (let* ((n 67108988) (buf (c-calloc 1 n)) (src (mem-at mem 1200))
+         (slab (mem-at mem 64)) (c (cfg-at mem))
+         (head (cat (u32s (list 1464093761 1 120 16777216 1 0 0 0 0 8388608))
+                    (u64s (list 0 0 n 120 120 124 124 124 124 33554556)))))
+    (if (= buf 0) (error "large frame allocation failed")
+      (progn
+        (bytes! buf head)
+        (ffi-write-i32 buf 33554552 (f64->f32-bits 1.5))
+        (ffi-write-i32 buf 33554556 (f64->f32-bits 2.5))
+        (ffi-memset c 0 96)
+        (ffi-write-i32 c 0 1) (ffi-write-i32 c 20 8388608)
+        (ffi-write-i32 c 32 2) (ffi-write-u64 c 56 n)
+        (open-mem lib src buf n)
+        (let ((st (running lib mem src)))
+          (check (and (not (= st 0)) (fx= (next lib st slab) 0)
+                      (= (ffi-read-i64 slab 224) 8388608)
+                      (f64= (ffi-read-f32 (ffi-ptr-add (ffi-read-ptr slab 56) 33554428) 0) 1.5)
+                      (f64= (ffi-read-f32 (ffi-read-ptr slab 64) 0) 2.5)
+                      (fx= (release lib st slab) 0) (fx= (next lib st slab) 2)
+                      (fx= (destroy lib st) 0))
+            "a 67,108,988-byte frame publishes, then the shard ends terminally"))
+        (c-free buf)))))
+
+;; Two sources sharing one socket: whoever loses the bytes still sees cancellation.
+(def- check-shared-socket ((lib int) (mem int)) -> nil (!ffi !io)
+  (let ((src (mem-at mem 1200)) (other (mem-at mem 1248)) (fds (mem-at mem 12544)) (buf (mem-at mem 8192)))
+    (config! mem 0 0 4096)
+    (c-socketpair 1 1 0 fds)
+    (let ((a (ffi-read-i32 fds 0)) (b (ffi-read-i32 fds 4)))
+      (open-fd lib src a)
+      (let ((x (running lib mem src)))
+        (open-fd lib other a)
+        (let ((y (running lib mem other)))
+          (ffi-write-u8 buf 0 65)
+          (c-write b buf 1)
+          (c-usleep 100000)
+          (c-alarm 30)
+          (let ((rc (and (fx= (destroy lib x) 0) (fx= (destroy lib y) 0))))
+            (c-alarm 0)
+            (check rc "shared socket readers stop through their pipes, so destroy can't hang"))))
+      (c-close a) (c-close b))))
+
+;; Digits at a string offset, for the child's own virtual size.
+(def- digits-at ((x str) (i i64) (n int)) -> int
+  (if (or (fx>= i (len x)) (fx< (byte x i) 48) (fx> (byte x i) 57)) n
+    (digits-at x (fx+ i 1) (+ (* n 10) (fx- (byte x i) 48)))))
+(def- vm-bytes () -> int !fs-ro
+  (let* ((x (read-file "/proc/self/status")) (at (string-find x "VmSize:" 0)))
+    (* (digits-at x (skip-space x (fx+ at 7)) 0) 1024)))
+(def- skip-space ((x str) (i i64)) -> i64
+  (if (or (fx= (byte x i) 32) (fx= (byte x i) 9)) (skip-space x (fx+ i 1)) i))
+
+;; One tight-memory child. Start either reports I/O itself or the stream reaches a batch or a
+;; terminal status; polling AGAIN behind a worker that never ran is the failure being hunted.
+(def- startup-child ((lib int) (mem int) (one str) (headroom int)) -> i64 (!ffi !fs-ro)
+  (let ((src (mem-at mem 1200)) (buf (mem-at mem 2048)) (cells (mem-at mem 12544)))
+    (bytes! buf one)
+    (config! mem 0 0 4096)
+    (open-mem lib src buf (len one))
+    (if (not (fx= (create lib mem src (cfg-at mem)) 0)) 2
+      (let ((st (ffi-read-ptr mem 0)))
+        (c-getrlimit 9 (ffi-ptr-add cells 32))
+        (ffi-write-u64 cells 0 (+ (vm-bytes) headroom))
+        (ffi-write-u64 cells 8 (ffi-read-u64 cells 40))
+        (c-setrlimit 9 cells)
+        (let ((rc (start lib st)))
+          (cond
+            ;; A failed startup is unstarted, not terminal: with the limit given back, the
+            ;; same stream starts and publishes, which no poisoned state could allow.
+            ((fx= rc -2)
+             (c-setrlimit 9 (ffi-ptr-add cells 32))
+             (ffi-memset (mem-at mem 64) 165 272)
+             (if (and (fx= (acquire lib st 0 (mem-at mem 64)) -1)
+                      (equal (ffi-read-str (mem-at mem 64) 272) (s/repeat (bytes-byte 165) 272))
+                      (fx= (start lib st) 0)
+                      (fx= (acquire-wait lib st (mem-at mem 64) 5000) 0)) 0 3))
+            ((fx= rc 0) (if (fx= (acquire-wait lib st (mem-at mem 64) 5000) 1) 4 0))
+            (t 5)))))))
+
+;; Children across the headroom where a thread stack fits and its context may not.
+(def- startup-children ((lib int) (mem int) (one str) (xs (list int))) -> bool (!ffi !fs-ro)
+  (or (null xs)
+    (let ((pid (c-fork)))
+      (cond
+        ((fx= pid 0) (c-exit (startup-child lib mem one (car xs))) nil)
+        ((fx< pid 0) nil)
+        (t
+         (c-alarm 60)
+         (let ((done (c-waitpid pid (mem-at mem 12544) 0)))
+           (c-alarm 0)
+           (and (fx= done pid) (fx= (ffi-read-i32 (mem-at mem 12544) 0) 0)
+                (startup-children lib mem one (cdr xs)))))))))
+(def- check-startup ((lib int) (mem int) (one str)) -> nil (!ffi !io !fs-ro)
+  (if (s/contains (read-file "/proc/self/maps") "/vgpreload_")
+    (print "[SKIP] tight-memory startup children under memcheck")
+    (progn
+      (check (startup-children lib mem one (list 0 8388608 9437184 10485760 12582912 16777216))
+        "tight-memory startup fails unstarted and retries cleanly, or reaches a stream")
+      (check (startup-large-child lib mem)
+        "a worker that runs out of room decoding still leaves a terminal status"))))
+
+;; A large stream created before the limit lands, so the worker starts and then can't decode.
+(def- startup-large-child ((lib int) (mem int)) -> bool (!ffi !fs-ro)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx= pid 0) (c-exit (startup-large lib mem)) nil)
+      ((fx< pid 0) nil)
+      (t (c-alarm 60)
+         (let ((done (c-waitpid pid (mem-at mem 12544) 0)))
+           (c-alarm 0)
+           (and (fx= done pid) (fx= (ffi-read-i32 (mem-at mem 12544) 0) 0)))))))
+(def- startup-large ((lib int) (mem int)) -> i64 (!ffi !fs-ro)
+  (let* ((n 67108988) (buf (c-calloc 1 n)) (src (mem-at mem 1200)) (c (cfg-at mem))
+         (cells (mem-at mem 12544))
+         (head (cat (u32s (list 1464093761 1 120 16777216 1 0 0 0 0 8388608))
+                    (u64s (list 0 0 n 120 120 124 124 124 124 33554556)))))
+    (if (= buf 0) 2
+      (progn
+        (bytes! buf head)
+        (ffi-memset c 0 96)
+        (ffi-write-i32 c 0 1) (ffi-write-i32 c 20 8388608)
+        (ffi-write-i32 c 32 2) (ffi-write-u64 c 56 n)
+        (open-mem lib src buf n)
+        (if (not (fx= (create lib mem src c) 0)) 3
+          (let ((st (ffi-read-ptr mem 0)))
+            (ffi-write-u64 cells 0 (+ (vm-bytes) 16777216))
+            (ffi-write-u64 cells 8 (+ (vm-bytes) 16777216))
+            (c-setrlimit 9 cells)
+            (let ((rc (start lib st)))
+              (cond ((fx= rc -2) 0)
+                    ((fx= rc 0) (if (fx= (acquire-wait lib st (mem-at mem 64) 10000) 1) 4 0))
+                    (t 5)))))))))
+
+;; A wide dense config takes real worker initialization, which the condition wait sleeps through.
+(def- check-wide ((lib int) (mem int)) -> nil (!ffi !io)
+  (let* ((src (mem-at mem 1200)) (c (cfg-at mem)) (mean (c-calloc 1 800000)) (inv (c-calloc 1 800000)))
+    (ffi-memset c 0 96)
+    (ffi-write-i32 c 0 1) (ffi-write-i32 c 4 200000) (ffi-write-i32 c 32 2)
+    (ffi-write-u64 c 56 4096) (ffi-write-ptr c 80 mean) (ffi-write-ptr c 88 inv)
+    (open-mem lib src 0 0)
+    (let ((st (running lib mem src)))
+      (check (and (not (= st 0)) (fx= (next lib st (mem-at mem 64)) 2) (fx= (destroy lib st) 0))
+        "a wide dense config starts through the handshake and ends cleanly"))
+    (c-free mean) (c-free inv)))
+
+;; Open descriptors of this process, for the teardown count.
+(def- fd-count () -> i64 !fs-ro
+  (let ((xs (sys-readdir-result "/proc/self/fd"))) (if (integerp xs) -1 (len xs))))
+
+;; Open with RTLD_NOW so missing imports can't pass silently.
+(def- open-library ((path str)) -> int !ffi
+  (let ((lib (c-dlopen path 2)))
+    (if (= lib 0) (error (cat "dlopen: " (str (ffi-read-cstr (c-dlerror) 4096)))) lib)))
+
+;; Builds both DSOs in a private directory and drives every export through them.
+(def- run-in ((wd str) (alien str) (nm str) (cc str) (strip str) (target str) (flags (list str))) -> nil (!ffi !exec !fs !fs-ro !io !try)
+  (let* ((one (batch-frame 0)) (two (batch-frame 1)) (shard (cat one two))
+         (so (build-bridge wd alien cc strip target flags))
+         (worker-so (sh/path-join wd "worker.so")))
+    (write-file (sh/path-join wd "shard.aldw") shard)
+    (write-file (sh/path-join wd "rep.aldw") one)
+    (checked-output (cons alien (append flags
+      (list "--lib" "--lib-prefix" "p1_dw_" "--lib-dir" "lib" "--target" target "--link-shared" worker-so
+            "--link-lib" "dl" "--link-lib" "pthread" "--file" "tests/ml/rt_aln/ffi/p1_bridge_so_rt_dw_test.aln"))))
+    (let* ((lib (open-library so)) (worker (open-library worker-so)) (mem (c-calloc 1 32768)))
+      (if (= mem 0) (error "test scratch allocation failed")
+        (unwind-protect
+          (progn
+            (check-symbols nm so lib)
+            (let ((fds (fd-count)))
+              (check-scalars lib mem)
+              (check-sources lib mem wd shard one two)
+              (check-startup lib mem one)
+              (check-create lib mem shard)
+              (check-shapes lib mem wd one)
+              (check-custom lib worker mem one)
+              (check-pipe lib mem one)
+              (check-many lib mem shard one)
+              (check-fp lib mem target)
+              (check-shared-socket lib mem)
+              (check-large lib mem)
+              (check-wide lib mem)
+              (check (fx= (fd-count) fds) "teardown gives back every descriptor")
+              (check-integration wd alien cc target flags mem)))
+          (c-free mem)))
+      (check (and (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_dw_alien_lib_shutdown")) 0)
+                  (fx= (c-dlclose worker) 0))
+        "the callback library shuts down and closes"))))
+
+;; Run from the repository root; the outer suite preflights the hosted compiler.
+(def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
+  (let* ((arch (s/trim (checked-output '("uname" "-m"))))
+         (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (nm (sh/which "nm")) (cc (sh/which "cc")) (strip (sh/which "strip"))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (flags (hosted-flags (sh/getenv-or "ALIEN_RT_TEST_MODE" "o2"))))
+    (cond
+      ((or (null nm) (null cc) (null strip)) (tk/skip-suite! "p1_bridge_so_rt_dw" "nm, cc or strip not found") 0)
+      ((not (or (equal arch "aarch64") (equal arch "x86_64")))
+       (tk/skip-suite! "p1_bridge_so_rt_dw" "requires x86-64 or AArch64 Linux") 0)
+      (t
+        (sh/with-temp-dir "alien_dw_bridge_" (lambda ((wd str)) (run-in wd alien nm cc strip target flags)))
+        (print "P1_BRIDGE_SO_RT_DW_OK")
+        0))))

@@ -1,0 +1,857 @@
+;;; Linux CPU bridge for the standalone DW stream ABI in rt_dw_stream.h.
+;;; The compiler reserves the rt_ prefix, so this module defines alien_ml_dw_* names and the
+;;; shared-library link aliases them to the public rt_dw_* spellings. Hosted exports can't return
+;;; a C aggregate, so libalien_ml_rt_dw_sret.als holds the three 32-byte source-vtable returns
+;;; (hidden sret in rdi on SysV AMD64, x8 on AAPCS64) and calls the fill helpers below for the
+;;; source-open decisions. Stream creation takes its 32-byte source by value as a hosted c-struct parameter.
+;;; One worker pthread per stream reads, decodes through the pure ALDW wire, transforms on CPU and
+;;; publishes into two 256-byte aligned slabs, which keeps acquire a polling call and lets a
+;;; blocking source keep its stop_fd contract. The worker reads the next frame before it waits for
+;;; a slab, so it holds a decoded batch beside the two published ones. This bridge has no CUDA
+;;; backend: AUTO selects CPU, and an explicit CUDA request reports UNAVAILABLE after the plan
+;;; has judged the config, exactly as a missing current context does. The shared entry imports
+;;; this module, and the builder links the sret object beside the bridge storage.
+;;; Direct vtable callers get the same built-in sources a stream consumes. Their views are
+;;; borrowed, so scratch may be null and only cap bounds a frame; a view lasts until the next
+;;; read, rewind or close, and closing twice is harmless because the registry drops the
+;;; context on the first close.
+(module bridge.libalien_ml_rt_dw_exports
+  (import submods_dw_stream_wire :as w)
+  (export dw-bridge-dispose)
+
+  ;; Foreign binding names carry a dw- prefix, because sibling bridge modules share one entry.
+  (extern-c dw-root-load "ml_dw_root_load" () -> u64)
+  (extern-c dw-root-cas "ml_dw_root_cas" ((old u64) (new u64)) -> u64)
+  (extern-c dw-c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c dw-c-malloc "malloc" ((size u64)) -> c-ptr)
+  (extern-c dw-c-free "free" ((ptr c-ptr)) -> void)
+  (extern-c dw-c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c dw-c-set "memset" ((dst c-ptr) (byte i32) (n u64)) -> c-ptr)
+  (extern-c dw-c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c dw-c-errno "__errno_location" () -> c-ptr)
+  (extern-c dw-c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+  (extern-c dw-c-close "close" ((fd i32)) -> i32)
+  (extern-c dw-c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c dw-c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c dw-c-poll "poll" ((fds c-ptr) (n u64) (timeout i32)) -> i32)
+  (extern-c dw-c-statx "statx" ((fd i32) (name c-ptr) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c dw-c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i32)) -> i32)
+  (extern-c dw-c-getsockopt "getsockopt" ((fd i32) (level i32) (name i32) (out c-ptr) (len c-ptr)) -> i32)
+  (extern-c dw-c-pipe2 "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+  (extern-c dw-c-getpid "getpid" () -> i32)
+  (extern-c dw-c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c dw-c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c dw-c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c dw-c-mutex-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+  (extern-c dw-c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c dw-c-cond-init "pthread_cond_init" ((c c-ptr) (attr c-ptr)) -> i32)
+  (extern-c dw-c-cond-destroy "pthread_cond_destroy" ((c c-ptr)) -> i32)
+  (extern-c dw-c-cond-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+  (extern-c dw-c-cond-broadcast "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+  (extern-c dw-c-thread-create "pthread_create" ((tid c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+  (extern-c dw-c-thread-join "pthread_join" ((tid u64) (result c-ptr)) -> i32)
+  (extern-c dw-c-thread-tryjoin "pthread_tryjoin_np" ((tid u64) (result c-ptr)) -> i32)
+  (extern-c dw-c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c dw-c-fegetenv "fegetenv" ((e c-ptr)) -> i32)
+  (extern-c dw-c-fesetenv "fesetenv" ((e c-ptr)) -> i32)
+  (extern-c dw-c-cond-timedwait "pthread_cond_timedwait" ((c c-ptr) (m c-ptr) (at c-ptr)) -> i32)
+  (extern-c dw-c-clock "clock_gettime" ((which i32) (out c-ptr)) -> i32)
+
+  ;; Narrows a word a guard has already bounded, and reads or writes this thread's errno.
+  (def- fx ((x int)) -> i64 (if (fixnump x) x 0))
+  (def- errno () -> i64 !ffi (ffi-read-i32 (dw-c-errno) 0))
+  (def- set-errno ((e i64)) -> nil !ffi (ffi-write-i32 (dw-c-errno) 0 e))
+
+  ;;; ---- Registry ----
+  ;; Caller bits are never dereferenced: live streams and source contexts sit on two lists in a
+  ;; registry the Alien-S root publishes, and a lookup compares addresses only. A forked child
+  ;; publishes a fresh registry for its own pid, so inherited streams read as invalid instead of
+  ;; joining vanished threads. Registry: pid, stream list, source list, then its mutex at 32.
+  (def- registry-size () -> i64 96)
+
+  ;; Makes a registry for this pid, or answers zero when memory or the mutex isn't there.
+  (def- new-registry ((pid i64)) -> int !ffi
+    (let ((r (dw-c-calloc 1 (registry-size))))
+      (cond
+        ((= r 0) 0)
+        ((not (fx= (dw-c-mutex-init (ffi-ptr-add r 32) 0) 0)) (dw-c-free r) 0)
+        (t (ffi-write-i64 r 0 pid) r))))
+
+  ;; Publishes this pid's registry without walking a parent's lists or taking its lock.
+  (def- registry () -> int !ffi
+    (let* ((pid (dw-c-getpid)) (old (dw-root-load)))
+      (cond
+        ((= old 1) 0)
+        ((and (not (= old 0)) (fx= (ffi-read-i32 old 0) pid)) old)
+        (t
+         (let ((r (new-registry pid)))
+           (cond
+             ((= r 0) 0)
+             ((= (dw-root-cas old r) old) r)
+             (t (dw-c-mutex-destroy (ffi-ptr-add r 32)) (dw-c-free r) (registry))))))))
+
+  ;; Takes and releases the registry mutex for the macro below.
+  (def- registry-lock ((r int)) -> nil !ffi (dw-c-mutex-lock (ffi-ptr-add r 32)) nil)
+  (def- registry-unlock ((r int)) -> nil !ffi (dw-c-mutex-unlock (ffi-ptr-add r 32)) nil)
+
+  ;; Runs a body under the registry mutex, always unlocking on a managed trap.
+  (defmacro with-registry (r fallback &rest body)
+    `(let ((,r (registry)))
+       (if (= ,r 0) ,fallback
+         (progn (registry-lock ,r)
+           (unwind-protect (progn ,@body) (registry-unlock ,r))))))
+
+  ;; True when node is on the list headed at off. Only the listed nodes get dereferenced.
+  (def- listed? ((node int) (at int)) -> bool !ffi
+    (and (not (= node 0)) (not (= at 0)) (or (= at node) (listed? node (ffi-read-ptr at 0)))))
+
+  ;; Drops node from a list, answering the new head. An absent node leaves the list alone.
+  (def- unlist ((node int) (at int)) -> int !ffi
+    (cond
+      ((= at 0) 0)
+      ((= at node) (ffi-read-ptr at 0))
+      (t (ffi-write-ptr at 0 (unlist node (ffi-read-ptr at 0))) at)))
+
+  ;; Registers a node at the head of the list at off.
+  (def- register ((r int) (off i64) (node int)) -> nil !ffi
+    (ffi-write-ptr node 0 (ffi-read-ptr r off))
+    (ffi-write-ptr r off node))
+
+  ;; Releases the registry for the bridge's disposal, once no stream or source is live. The
+  ;; host must quiesce callers first, as it does for the core registry. Disposal is terminal:
+  ;; a sentinel root keeps later calls from publishing a second registry in a nodelete DSO.
+  (def dw-bridge-dispose () -> i64 !ffi
+    (let ((r (registry)))
+      (if (= r 0) 0
+        (progn
+          (registry-lock r)
+          (let ((live (or (not (= (ffi-read-ptr r 8) 0)) (not (= (ffi-read-ptr r 16) 0)))))
+            (registry-unlock r)
+            (cond
+              (live -2)
+              ((= (dw-root-cas r 1) r)
+               (dw-c-mutex-destroy (ffi-ptr-add r 32)) (dw-c-free r) 0)
+              (t 0)))))))
+
+  ;; Validates a caller address against one list, answering it or zero.
+  (def- lookup ((off i64) (node int)) -> int !ffi
+    (with-registry r 0 (if (listed? node (ffi-read-ptr r off)) node 0)))
+
+  ;;; ---- Built-in sources ----
+  ;; Source context: registry link, kind, descriptor, cursor, file end, frame or borrowed
+  ;; buffer, frame capacity, then two pollfd rows. Kinds are file, descriptor, socket, memory,
+  ;; in the wire's order. File and descriptor views borrow the context's own frame buffer, which
+  ;; the ABI allows, so a caller's scratch may be null and only cap bounds the frame.
+  (def- source-size () -> i64 80)
+
+  ;; Polls one descriptor for input with a timeout, answering its revents or -1 on an error.
+  (def- poll-one ((cells int) (fd i64) (timeout i64)) -> i64 !ffi
+    (ffi-write-i32 cells 0 fd)
+    (ffi-write-i32 cells 4 1)
+    (let ((rc (dw-c-poll cells 1 timeout)))
+      (if (fx< rc 0) (if (fx= (errno) 4) (poll-one cells fd timeout) -1) (ffi-read-u16 cells 6))))
+
+  ;; True when the cancellation pipe has hung up or otherwise woken its poll.
+  (def- stopped? ((ctx int) (stop i64)) -> bool !ffi
+    (and (fx>= stop 0) (fx> (poll-one (ffi-ptr-add ctx 64) stop 0) 0)))
+
+  ;; Waits until a descriptor can be read, cancellation wins, or the poll itself fails.
+  ;; Answers 0 to read, -9 for cancellation and -2 for a failed poll or a bad descriptor.
+  (def- wait-readable ((ctx int) (fd i64) (stop i64)) -> i64 !ffi
+    (let ((cells (ffi-ptr-add ctx 64)))
+      (ffi-write-i32 cells 0 stop)
+      (ffi-write-i32 cells 4 1)
+      (ffi-write-i32 cells 8 fd)
+      (ffi-write-i32 cells 12 1)
+      (let ((rc (dw-c-poll cells 2 -1)))
+        (cond
+          ((fx< rc 0) (if (fx= (errno) 4) (wait-readable ctx fd stop) -2))
+          ((fx> (ffi-read-u16 cells 6) 0) -9)
+          ((not (fx= (fxand (ffi-read-u16 cells 14) 32) 0)) -2)
+          ((fx= (ffi-read-u16 cells 14) 0) (wait-readable ctx fd stop))
+          (t 0)))))
+
+  ;; Reads exactly n bytes at a frame offset, advancing a file cursor as bytes land. End of
+  ;; input is EOF only when nothing of the frame has arrived; a partial frame is a format error.
+  ;; A file never reads past the size it had at open, however the file has changed since.
+  (def- read-exact ((ctx int) (off i64) (n i64) (done i64) (stop i64) (started bool)) -> i64 !ffi
+    (if (fx>= done n) 0
+      (let* ((file (fx= (ffi-read-i64-fx ctx 8) 0))
+             (wait (if file (if (stopped? ctx stop) -9 0)
+                     (wait-readable ctx (ffi-read-i64-fx ctx 16) stop))))
+        (if (not (fx= wait 0)) wait
+          (let* ((pos (ffi-read-u64 ctx 24)) (end (ffi-read-u64 ctx 32))
+                 (room (if file (- end pos) (fx- n done)))
+                 (want (if (< room (fx- n done)) room (fx- n done))))
+            (if (<= want 0) (if (and (not started) (fx= done 0)) 2 -3)
+              (let* ((dst (ffi-ptr-add (ffi-read-ptr ctx 40) (fx+ off done)))
+                     (got (cond (file (dw-c-pread (ffi-read-i64-fx ctx 16) dst want pos))
+                                ;; A socket never blocks in recv. Another reader may take the bytes
+                                ;; poll promised, and only the next poll can see cancellation.
+                                ((fx= (ffi-read-i64-fx ctx 8) 2)
+                                 (dw-c-recv (ffi-read-i64-fx ctx 16) dst want 64))
+                                (t (dw-c-read (ffi-read-i64-fx ctx 16) dst want)))))
+                (cond
+                  ((fx< got 0)
+                   (if (or (fx= (errno) 4) (fx= (errno) 11)) (read-exact ctx off n done stop started) -2))
+                  ;; A file that ends before its recorded size was truncated after open, even
+                  ;; at a frame boundary. Only the recorded end is a clean EOF, above.
+                  ((fx= got 0) (if (and (not file) (not started) (fx= done 0)) 2 -3))
+                  (t
+                   (if file (ffi-write-u64 ctx 24 (+ pos got)) nil)
+                   (read-exact ctx off n (fx+ done got) stop started))))))))))
+
+  ;; Grows the frame buffer to hold n bytes, keeping the header already in it.
+  (def- frame-room ((ctx int) (n i64)) -> bool !ffi
+    (or (fx>= (ffi-read-i64-fx ctx 48) n)
+      (let ((buf (dw-c-malloc n)) (old (ffi-read-ptr ctx 40)))
+        (and (not (= buf 0))
+          (progn
+            (if (= old 0) 0 (dw-c-move buf old 120))
+            (dw-c-free old)
+            (ffi-write-ptr ctx 40 buf)
+            (ffi-write-i64 ctx 48 n)
+            t)))))
+
+  ;; Publishes one frame view and its length, then answers the status.
+  (def- publish-frame ((frame int) (len int) (at int) (n int)) -> i64 !ffi
+    (ffi-write-ptr frame 0 at)
+    (ffi-write-u64 len 0 n)
+    0)
+
+  ;; One descriptor frame: the header judges the size against cap before the body is read.
+  (def- native-frame ((ctx int) (cap int) (stop i64) (frame int) (len int)) -> i64 !ffi
+    (cond
+      ((< cap 120) -4)
+      ((not (frame-room ctx 120)) -5)
+      (t
+       (let ((head (read-exact ctx 0 120 0 stop nil)))
+         (if (not (fx= head 0)) head
+           (let ((size (w/dw-frame-size (ffi-read-str (ffi-read-ptr ctx 40) 120) cap)))
+             (cond
+               ((not (fx= (car size) 0)) (car size))
+               ((> (cdr size) 268435456) -4)
+               ((not (frame-room ctx (fx (cdr size)))) -5)
+               (t
+                (let ((body (read-exact ctx 120 (fx- (fx (cdr size)) 120) 0 stop t)))
+                  (if (fx= body 0) (publish-frame frame len (ffi-read-ptr ctx 40) (cdr size)) body))))))))))
+
+  ;; One memory frame, borrowed from the caller's immutable bytes without a copy.
+  (def- mem-frame ((ctx int) (cap int) (frame int) (len int)) -> i64 !ffi
+    (let* ((pos (ffi-read-u64 ctx 24)) (end (ffi-read-u64 ctx 32)))
+      (cond
+        ((= pos end) 2)
+        ((< (- end pos) 120) -3)
+        (t
+         (let* ((at (ffi-ptr-add (ffi-read-ptr ctx 40) pos))
+                (size (w/dw-frame-size (ffi-read-str at 120) cap)))
+           (cond
+             ((not (fx= (car size) 0)) (car size))
+             ((> (cdr size) (- end pos)) -3)
+             (t (ffi-write-u64 ctx 24 (+ pos (cdr size))) (publish-frame frame len at (cdr size)))))))))
+
+  ;; The read callback of every built-in source. An unknown or closed context is invalid, and
+  ;; so are missing output cells; cancellation is checked before any input moves.
+  (def- source-read ((ctx int) (_scratch int) (cap int) (stop i64) (frame int) (len int)) -> i64 !ffi
+    (let ((x (lookup 16 ctx)))
+      (cond
+        ((or (= x 0) (= frame 0) (= len 0)) -1)
+        ((stopped? x stop) -9)
+        ((fx= (ffi-read-i64-fx x 8) 3) (mem-frame x cap frame len))
+        (t (native-frame x cap stop frame len)))))
+
+  ;; The rewind callback. Files and memory return to the first frame; descriptors and sockets
+  ;; don't offer it, and their vtables carry no rewind pointer at all.
+  (def- source-rewind ((ctx int)) -> i64 !ffi
+    (let ((x (lookup 16 ctx)))
+      (if (or (= x 0) (and (not (fx= (ffi-read-i64-fx x 8) 0)) (not (fx= (ffi-read-i64-fx x 8) 3))))
+        -1
+        (progn (ffi-write-u64 x 24 0) 0))))
+
+  ;; The close callback, which the registry makes safe to call twice. Memory bytes stay the
+  ;; caller's, while an owned descriptor and frame buffer go back.
+  (def- source-close ((ctx int)) -> nil !ffi
+    (let ((x (with-registry r 0
+               (if (listed? ctx (ffi-read-ptr r 16))
+                 (progn (ffi-write-ptr r 16 (unlist ctx (ffi-read-ptr r 16))) ctx) 0))))
+      (if (= x 0) nil
+        (progn
+          (if (fx>= (ffi-read-i64-fx x 16) 0) (dw-c-close (ffi-read-i64-fx x 16)) 0)
+          (if (fx= (ffi-read-i64-fx x 8) 3) nil (dw-c-free (ffi-read-ptr x 40)))
+          (dw-c-free x)))))
+
+  ;; Writes a source vtable into out, or leaves it all zero with errno set. The trampoline
+  ;; reads the four words back, so the failure errno must be the last thing written here.
+  (def- source-out ((out int) (ctx int) (err i64)) -> i64 !ffi
+    (ffi-memset out 0 32)
+    (if (= ctx 0)
+      (progn (set-errno err) 0)
+      (progn
+        (ffi-write-ptr out 0 (ffi-callback source-read ((ctx c-ptr) (scratch c-ptr) (cap u64) (stop i32) (frame c-ptr) (len c-ptr)) -> i32))
+        (if (and (not (fx= (ffi-read-i64-fx ctx 8) 0)) (not (fx= (ffi-read-i64-fx ctx 8) 3))) nil
+          (ffi-write-ptr out 8 (ffi-callback source-rewind ((ctx c-ptr)) -> i32)))
+        (ffi-write-ptr out 16 (ffi-callback source-close ((ctx c-ptr)) -> void))
+        (ffi-write-ptr out 24 ctx)
+        0)))
+
+  ;; Registers a fresh context of one kind, or answers zero when there's no room for it.
+  (def- new-source ((kind i64) (fd i64) (end int) (buf int)) -> int !ffi
+    (let ((ctx (dw-c-calloc 1 (source-size))))
+      (if (= ctx 0) 0
+        (progn
+          (ffi-write-i64 ctx 8 kind)
+          (ffi-write-i64 ctx 16 fd)
+          (ffi-write-u64 ctx 32 end)
+          (ffi-write-ptr ctx 40 buf)
+          (let ((ok (with-registry r 0 (register r 16 ctx) ctx)))
+            (if (= ok 0) (progn (dw-c-free ctx) 0) ctx))))))
+
+  ;; Finishes an open whose descriptor may need closing again on an allocation failure.
+  (def- opened ((out int) (kind i64) (fd i64) (end int) (buf int)) -> i64 !ffi
+    (let ((ctx (new-source kind fd end buf)))
+      (if (not (= ctx 0)) (source-out out ctx 0)
+        (progn (if (fx>= fd 0) (dw-c-close fd) 0) (source-out out 0 12)))))
+
+  ;; Judges an opened descriptor by statx, whose layout is stable across Linux architectures:
+  ;; only a regular file with a size a pointer difference can hold becomes a file source.
+  (def- file-kind ((out int) (fd i64)) -> i64 !ffi
+    (let ((buf (dw-c-calloc 1 256)))
+      (if (= buf 0) (progn (dw-c-close fd) (source-out out 0 12))
+        (let* ((rc (dw-c-statx fd (ffi-ptr-add buf 200) 4096 515 buf))
+               (err (errno)) (size (ffi-read-u64 buf 40))
+               (ok (and (fx= rc 0) (fx= (fxand (ffi-read-u32 buf 0) 515) 515)
+                        (fx= (fxand (ffi-read-u16 buf 28) 61440) 32768)
+                        (<= size 9223372036854775807))))
+          (dw-c-free buf)
+          (cond
+            (ok (opened out 0 fd size 0))
+            ((not (fx= rc 0)) (dw-c-close fd) (source-out out 0 err))
+            (t (dw-c-close fd) (source-out out 0 22)))))))
+
+  ;; File open behind the sret trampoline. The non-blocking flag only keeps a FIFO from
+  ;; blocking the open; statx refuses it right after, and regular files ignore the flag.
+  (def- fill-file ((out int) (_n int) (path int)) -> i64 !ffi
+    (if (= path 0) (source-out out 0 22)
+      (let ((fd (dw-c-open path 526336 0)))
+        (if (fx< fd 0) (source-out out 0 (errno)) (file-kind out fd)))))
+
+  ;; Descriptor open: the source owns a duplicate and leaves the description's flags alone.
+  ;; Only stream sockets count as sockets, so a datagram descriptor is invalid.
+  (def- fill-fd ((out int) (_n int) (fd i64)) -> i64 !ffi
+    (let ((copy (dw-c-fcntl fd 1030 0)))
+      (if (fx< copy 0) (source-out out 0 (errno))
+        (let ((buf (dw-c-calloc 1 32)))
+          (if (= buf 0) (progn (dw-c-close copy) (source-out out 0 12))
+            (progn
+              (ffi-write-i32 buf 8 4)
+              (let ((sock (fx= (dw-c-getsockopt copy 1 3 buf (ffi-ptr-add buf 8)) 0))
+                    (kind (ffi-read-i32 buf 0)))
+                (dw-c-free buf)
+                (if (and sock (not (fx= kind 1)))
+                  (progn (dw-c-close copy) (source-out out 0 22))
+                  (opened out (if sock 2 1) copy 0 0)))))))))
+
+  ;; Memory open: no buffer with no length is an empty shard, and the bytes stay borrowed.
+  (def- fill-mem ((out int) (_n int) (buf int) (len int)) -> i64 !ffi
+    (if (w/dw-mem-open-ok? (not (= buf 0)) len) (opened out 3 -1 len buf) (source-out out 0 22)))
+
+  ;;; ---- Stream state ----
+  ;; All state lives in foreign memory: the registry link at 0, worker startup at 8, started at 16, stopping,
+  ;; finished, final status and the published and acquired counters, the cancellation pipe at
+  ;; 64, the worker at 88, slabs, scratch, the copied rows and normalization at 120, the
+  ;; consumed vtable at 136, thirteen config words at 168, two slab rows (state, sequence,
+  ;; sparse count) at 272, output size and scratch cap, six output offsets at 336, four fixed
+  ;; argument counts at 384, the queue mutex and condition at 416, then the worker's frame
+  ;; cells. Queue fields move only under the mutex.
+  (def- stream-size () -> i64 592)
+
+  ;; Reads count words once, in order, so later checks work from a snapshot.
+  (def- u64-words ((p int) (i i64) (count i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i count) (reverse acc) (u64-words p (fx+ i 1) count (cons (ffi-read-u64 p (fx* i 8)) acc))))
+  (def- u32-words ((p int) (off i64) (i i64) (count i64) (acc (list int))) -> (list int) !ffi
+    (if (fx>= i count) (reverse acc)
+      (u32-words p off (fx+ i 1) count (cons (ffi-read-u32 p (fx+ off (fx* i 4))) acc))))
+
+  ;; Writes snapshot words into private stream memory.
+  (def- write-words ((p int) (off i64) (xs (list int))) -> nil !ffi
+    (if (null xs) nil (progn (ffi-write-u64 p off (car xs)) (write-words p (fx+ off 8) (cdr xs)))))
+
+  ;; The thirteen config words of rt_dw_stream_config_t, in declaration order, with the holes
+  ;; its natural alignment leaves skipped. The sparse dtype keeps its sign.
+  (def- config-words ((c int)) -> (list int) !ffi
+    (list (ffi-read-u32 c 0) (ffi-read-u32 c 4) (ffi-read-u32 c 8) (ffi-read-u32 c 12)
+          (ffi-read-u32 c 16) (ffi-read-u32 c 20) (ffi-read-u32 c 24) (ffi-read-u32 c 28)
+          (ffi-read-i32 c 32) (ffi-read-u64 c 40) (ffi-read-u64 c 48) (ffi-read-u64 c 56)
+          (ffi-read-u64 c 72)))
+
+  ;; Builds the pure config, with CPU in place of AUTO once the plan has judged the request.
+  (def- config-of ((xs (list int)) (backend int) (rows (? (list int))) (mean (? (list int))) (inv (? (list int)))) -> w/DwCfg
+    (w/make-dwcfg (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) backend (nth 7 xs)
+                  (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) rows (nth 12 xs) mean inv))
+
+  ;; One array of the config as a list, or nil when its pointer or dimension says there is none.
+  (def- rows-of ((p int) (n int)) -> (? (list int)) !ffi
+    (if (or (= p 0) (= n 0)) nil (u64-words p 0 (fx n) nil)))
+  (def- norm-of ((p int) (n int)) -> (? (list int)) !ffi
+    (if (or (= p 0) (= n 0)) nil (u32-words p 0 0 (fx n) nil)))
+
+  ;; The config with each array dimension clamped to one, which keeps every basic guard's
+  ;; answer because those guards only ask whether a dimension is zero.
+  (def- clamped ((xs (list int))) -> (list int)
+    (list (nth 0 xs) (if (> (nth 1 xs) 0) 1 0) (if (> (nth 2 xs) 0) 1 0) (nth 3 xs) (nth 4 xs)
+          (nth 5 xs) (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs) (nth 12 xs)))
+
+  ;; Plans a config without trusting or allocating for its array sizes first. A clamped
+  ;; one-word probe settles the basic guards, a full-sized one-word probe settles the layout
+  ;; limits, and only a config that passes both gets its real, now bounded arrays read. An
+  ;; invalid config with huge dimensions therefore fails before any allocation at all.
+  (def- plan-of ((xs (list int)) (rows int) (mean int) (inv int)) -> (pair i64 (? w/DwPlan)) !ffi
+    (let* ((one-rows (if (= rows 0) nil (list 1)))
+           (one-mean (if (= mean 0) nil (list 0)))
+           (one-inv (if (= inv 0) nil (list 0)))
+           (basic (w/dw-plan (config-of (clamped xs) (nth 6 xs) one-rows one-mean one-inv))))
+      (if (fx= (car basic) -1) basic
+        (let ((probe (w/dw-plan (config-of xs (nth 6 xs) one-rows one-mean one-inv))))
+          (if (fx= (car probe) -4) probe
+            (w/dw-plan (config-of xs (nth 6 xs) (rows-of rows (nth 2 xs))
+                                  (norm-of mean (nth 1 xs)) (norm-of inv (nth 1 xs)))))))))
+
+  ;; Rebuilds the pure CPU config of a live stream from its private copies, once per worker.
+  (def- stream-config ((st int)) -> w/DwCfg !ffi
+    (let* ((xs (u64-words (ffi-ptr-add st 168) 0 13 nil))
+           (d (nth 1 xs)) (norm (ffi-read-ptr st 128)))
+      (config-of xs 1 (rows-of (ffi-read-ptr st 120) (nth 2 xs))
+                 (if (or (= norm 0) (= d 0)) nil (u32-words norm 0 0 (fx d) nil))
+                 (if (or (= norm 0) (= d 0)) nil (u32-words norm (fx* (fx d) 4) 0 (fx d) nil)))))
+
+  ;; Takes and releases the queue mutex, and wakes the worker.
+  (def- qlock ((st int)) -> nil !ffi (dw-c-mutex-lock (ffi-ptr-add st 416)) nil)
+  (def- qunlock ((st int)) -> nil !ffi (dw-c-mutex-unlock (ffi-ptr-add st 416)) nil)
+  (def- qwake ((st int)) -> nil !ffi (dw-c-cond-broadcast (ffi-ptr-add st 480)) nil)
+
+  ;; One slab row's offset, and the base address of its slab in the aligned ring.
+  (def- slab-row ((slot i64)) -> i64 (fx+ 272 (fx* slot 24)))
+  (def- slab-base ((st int) (slot i64)) -> int !ffi
+    (+ (ffi-read-ptr st 96) (* slot (ffi-read-u64 st 320))))
+
+  ;; Frees everything a stream owns except its source, whose close is the caller's decision.
+  (def- free-stream ((st int) (synced bool)) -> nil !ffi
+    (if (fx>= (ffi-read-i64-fx st 64) 0) (dw-c-close (ffi-read-i64-fx st 64)) 0)
+    (if (fx>= (ffi-read-i64-fx st 72) 0) (dw-c-close (ffi-read-i64-fx st 72)) 0)
+    (if synced (progn (dw-c-cond-destroy (ffi-ptr-add st 480)) (dw-c-mutex-destroy (ffi-ptr-add st 416)) 0) 0)
+    (dw-c-free (ffi-read-ptr st 96))
+    (dw-c-free (ffi-read-ptr st 104))
+    (dw-c-free (ffi-read-ptr st 120))
+    (dw-c-free (ffi-read-ptr st 128))
+    (dw-c-free st))
+
+  ;; Allocates scratch, slabs and the array copies, answering a status and leaving every
+  ;; earlier allocation recorded for the caller's cleanup. The scratch cap stops at one Alien
+  ;; string, since a wider frame reads as a limit either way.
+  (def- stream-buffers ((st int) (xs (list int)) (p w/DwPlan) (rows int) (mean int) (inv int)) -> i64 !ffi
+    (let* ((cap (if (> (nth 11 xs) 268435456) 268435456 (nth 11 xs)))
+           (d (nth 1 xs)) (nt (nth 2 xs)))
+      (ffi-write-u64 st 328 cap)
+      (ffi-write-ptr st 104 (dw-c-malloc cap))
+      (ffi-write-ptr st 120 (if (> nt 0) (dw-c-malloc (* nt 8)) 0))
+      (ffi-write-ptr st 128 (if (> d 0) (dw-c-malloc (* d 8)) 0))
+      (cond
+        ((or (= (ffi-read-ptr st 104) 0)
+             (and (> nt 0) (= (ffi-read-ptr st 120) 0))
+             (and (> d 0) (= (ffi-read-ptr st 128) 0))) -5)
+        ((or (not (fx= (dw-c-memalign (ffi-ptr-add st 96) 256 (* (w/dwplan-output-bytes p) 2)) 0))
+             (= (ffi-read-ptr st 96) 0)) -5)
+        (t
+         (if (> nt 0) (dw-c-move (ffi-read-ptr st 120) rows (* nt 8)) 0)
+         (if (> d 0)
+           (progn (dw-c-move (ffi-read-ptr st 128) mean (* d 4))
+                  (dw-c-move (ffi-ptr-add (ffi-read-ptr st 128) (* d 4)) inv (* d 4))) 0)
+         0))))
+
+  ;; Fills a fresh stream from a judged config, then publishes it or frees it whole. A failed
+  ;; create never touches the source, so it stays caller-owned with its vtable intact.
+  (def- create-checked ((out int) (src int) (xs (list int)) (p w/DwPlan) (rows int) (mean int) (inv int)) -> i64 !ffi
+    (let ((st (dw-c-calloc 1 (stream-size))))
+      (if (= st 0) -5
+        (progn
+          (ffi-write-i64 st 64 -1)
+          (ffi-write-i64 st 72 -1)
+          (dw-c-move (ffi-ptr-add st 136) src 32)
+          (write-words st 168 xs)
+          (ffi-write-u64 st 320 (w/dwplan-output-bytes p))
+          (write-words st 336 (list (nth 0 (w/dwplan-output-at p)) (nth 1 (w/dwplan-output-at p))
+                                    (nth 2 (w/dwplan-output-at p)) (nth 3 (w/dwplan-output-at p))
+                                    (nth 4 (w/dwplan-output-at p)) (nth 5 (w/dwplan-output-at p))))
+          (write-words st 384 (list (w/dwplan-dense p) (+ (w/dwplan-sparse-rows p) 1)
+                                    (w/dwplan-uhm-cells p) (w/dwplan-labels p)))
+          (let ((synced (and (fx= (dw-c-mutex-init (ffi-ptr-add st 416) 0) 0)
+                             (fx= (dw-c-cond-init (ffi-ptr-add st 480) 0) 0)))
+                (piped (fx= (dw-c-pipe2 (ffi-ptr-add st 544) 524288) 0)))
+            (if piped
+              (progn (ffi-write-i64 st 64 (ffi-read-i32 st 544)) (ffi-write-i64 st 72 (ffi-read-i32 st 548)))
+              nil)
+            (let ((rc (cond ((not synced) -2) ((not piped) -2)
+                            (t (stream-buffers st xs p rows mean inv)))))
+              (cond
+                ((not (fx= rc 0)) (free-stream st synced) rc)
+                ((= (with-registry r 0 (register r 8 st) st) 0) (free-stream st t) -5)
+                (t (ffi-write-ptr out 0 st) 0))))))))
+
+  ;; rt_dw_stream_create. The output clears first, the read pointer and repeat/rewind pairing
+  ;; are judged before any allocation, and the pure plan ranks invalid ahead of limit.
+  (def- stream-create ((out int) (src int) (c int)) -> i64 !ffi
+    (cond
+      ((= out 0) -1)
+      (t
+       (ffi-write-ptr out 0 0)
+       (if (= c 0) -1
+         (let* ((xs (config-words c)) (rows (ffi-read-ptr c 64))
+                (mean (ffi-read-ptr c 80)) (inv (ffi-read-ptr c 88)))
+           (if (or (= (ffi-read-ptr src 0) 0)
+                   (and (not (= (nth 7 xs) 0)) (= (ffi-read-ptr src 8) 0)))
+             -1
+             (let* ((planned (plan-of xs rows mean inv)) (p (cdr planned)))
+               (cond
+                 ((not (fx= (car planned) 0)) (car planned))
+                 ((null p) -1)
+                 ((= (nth 6 xs) 2) -7)
+                 (t (create-checked out src xs p rows mean inv))))))))))
+
+  ;;; ---- Worker ----
+
+  ;; Ends the worker with a final status. Stopping wins over the source's own status, so a
+  ;; frame or error that arrives during teardown reads as STOPPED.
+  (def- worker-finish ((st int) (rc i64)) -> nil !ffi
+    (qlock st)
+    (ffi-write-i64 st 40 (if (fx= (ffi-read-i64-fx st 24) 1) -9 rc))
+    (ffi-write-i64 st 32 1)
+    (qwake st)
+    (qunlock st))
+
+  ;; True when teardown has begun, judged under the queue mutex.
+  (def- stopping? ((st int)) -> bool !ffi
+    (qlock st)
+    (let ((yes (fx= (ffi-read-i64-fx st 24) 1))) (qunlock st) yes))
+
+  ;; Copies transformed slices into a reserved slab, skipping empty ones whose offset may end it.
+  (def- write-slices ((base int) (offs (list int)) (cols (list str))) -> nil !ffi
+    (if (or (null offs) (null cols)) nil
+      (progn
+        (if (fx> (len (car cols)) 0)
+          (ffi-write-bytes (+ base (car offs)) (len (car cols)) (car cols)) nil)
+        (write-slices base (cdr offs) (cdr cols)))))
+
+  ;; The slab wait itself, entered and left with the queue mutex held.
+  (def- reserve-wait ((st int)) -> i64 !ffi
+    (let* ((seq (ffi-read-u64 st 48)) (slot (fx (u64-and seq 1))) (row (slab-row slot)))
+      (cond
+        ((fx= (ffi-read-i64-fx st 24) 1) -1)
+        ((fx= (ffi-read-i64-fx st row) 0)
+         (ffi-write-i64 st row 1)
+         (ffi-write-u64 st (fx+ row 8) seq)
+         slot)
+        (t (dw-c-cond-wait (ffi-ptr-add st 480) (ffi-ptr-add st 416)) (reserve-wait st)))))
+
+  ;; Waits for the next sequence's slab to free, reserves it, and answers its slot or -1 when
+  ;; teardown began while the decoded batch was waiting.
+  (def- reserve-slab ((st int)) -> i64 !ffi
+    (qlock st)
+    (let ((slot (reserve-wait st)))
+      (qunlock st)
+      slot))
+
+  ;; Publishes a reserved slab, or discards it when teardown began during the transform copy.
+  (def- publish-slab ((st int) (slot i64) (sparse int)) -> bool !ffi
+    (qlock st)
+    (let ((row (slab-row slot)) (dead (fx= (ffi-read-i64-fx st 24) 1)))
+      (ffi-write-u64 st (fx+ row 16) sparse)
+      (ffi-write-i64 st row (if dead 0 2))
+      (if dead nil (ffi-write-u64 st 48 (+ (ffi-read-u64 st 48) 1)))
+      (qwake st)
+      (qunlock st)
+      (not dead)))
+
+  ;; Decodes and transforms one frame, then publishes it. A decode status ends the stream after
+  ;; the batches before it, and the nonempty mark only moves on a published batch.
+  (def- worker-frame ((st int) (cfg w/DwCfg) (p w/DwPlan) (frame str)) -> i64 !ffi
+    (let* ((got (w/dw-decode-frame p cfg frame)) (decoded (cdr got)))
+      (cond
+        ((or (not (fx= (car got) 0)) (null decoded)) (if (fx= (car got) 0) -3 (car got)))
+        ((not (w/dw-cpu-ok? p)) -4)
+        (t
+         (let ((cols (w/dw-cpu-transform p cfg (w/dwdecoded-columns decoded)))
+               (slot (reserve-slab st)))
+           (if (fx< slot 0) -9
+             (progn
+               (write-slices (slab-base st slot) (u64-words (ffi-ptr-add st 336) 0 6 nil) cols)
+               (if (publish-slab st slot (w/dwdecoded-sparse-ids decoded)) 0 -9))))))))
+
+  ;; Copies a frame in chunks, because one foreign read stops at 64 MiB while the wire
+  ;; accepts frames to 256 MiB and no column here needs a smaller bound.
+  (def- frame-chunks ((p int) (n i64) (at i64) (out !strbuf)) -> str !ffi
+    (if (fx>= at n) (strbuf-to-str out)
+      (let ((k (if (fx> (fx- n at) 8388608) 8388608 (fx- n at))))
+        (frame-chunks p n (fx+ at k) (strbuf-push-str! out (ffi-read-str (ffi-ptr-add p at) k))))))
+  (def- frame-string ((p int) (n i64)) -> str !ffi
+    (frame-chunks p n 0 (strbuf-new (if (fx> n 65536) 65536 (if (fx> n 0) n 1)))))
+
+  ;; One read of the consumed vtable, normalized the way the pure producer normalizes callbacks:
+  ;; EOF stays EOF, any other positive answer is an I/O error, and a negative one propagates.
+  ;; A frame wider than one Alien string is a limit before its bytes get copied anywhere.
+  (def- worker-read ((st int) (cfg w/DwCfg) (p w/DwPlan)) -> i64 !ffi
+    (ffi-write-ptr st 544 0)
+    (ffi-write-u64 st 552 0)
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr c-ptr) -> i32) (ffi-read-ptr st 136)
+                (ffi-read-ptr st 160) (ffi-read-ptr st 104) (ffi-read-u64 st 328)
+                (ffi-read-i64-fx st 64) (ffi-ptr-add st 544) (ffi-ptr-add st 552))))
+      (cond
+        ((fx= rc 2) 2)
+        ((not (fx= rc 0)) (w/dw-norm-cb-rc rc nil))
+        ((= (ffi-read-ptr st 544) 0) -2)
+        ((> (ffi-read-u64 st 552) 268435456) -4)
+        (t (worker-frame st cfg p (frame-string (ffi-read-ptr st 544) (fx (ffi-read-u64 st 552))))))))
+
+  ;; The worker loop. It rewinds a repeated nonempty source at EOF, because an empty one would
+  ;; otherwise rewind forever, and it leaves the source open for destroy to close.
+  (def- worker-loop ((st int) (cfg w/DwCfg) (p w/DwPlan) (nonempty bool)) -> nil !ffi
+    (cond
+      ((stopping? st) (worker-finish st -9))
+      ((= (ffi-read-u64 st 48) 18446744073709551615) (worker-finish st -4))
+      (t
+       (let ((rc (worker-read st cfg p)))
+         (cond
+           ((fx= rc 0) (worker-loop st cfg p t))
+           ((and (fx= rc 2) (not (= (w/dwcfg-repeat cfg) 0)) nonempty)
+            (let ((again (w/dw-norm-cb-rc
+                           (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr st 144) (ffi-read-ptr st 160)) t)))
+              (if (fx= again 0) (worker-loop st cfg p nil) (worker-finish st again))))
+           (t (worker-finish st rc)))))))
+
+  ;; Saves the caller's floating-point environment and installs the default one, whose
+  ;; traps are off and rounding is to nearest. glibc spells FE_DFL_ENV as the address -1.
+  (def- fp-enter () -> int !ffi
+    (let ((e (ffi-alloc-buf 64)))
+      (dw-c-fegetenv e)
+      (dw-c-fesetenv 18446744073709551615)
+      e))
+
+  ;; Gives the caller its exact environment back, exception mask included.
+  (def- fp-leave ((e int)) -> nil !ffi (dw-c-fesetenv e) (ffi-free-buf e 64))
+
+  ;; Records the worker handshake: one once the config and plan exist, two when they don't.
+  (def- startup! ((st int) (v i64)) -> nil !ffi
+    (qlock st) (ffi-write-i64 st 8 v) (qwake st) (qunlock st))
+
+  ;; Rebuilds the pure config and plan once from the private copies, then runs the loop.
+  (def- worker-init ((st int)) -> i64 !ffi
+    (let* ((cfg (stream-config st)) (planned (w/dw-plan cfg)) (p (cdr planned)))
+      (if (or (not (fx= (car planned) 0)) (null p))
+        (progn (startup! st 2) (worker-finish st -2))
+        (progn (startup! st 1) (worker-loop st cfg p nil)))
+      0))
+
+  ;; The worker pthread. It installs the default environment, because a new thread inherits
+  ;; its caller's rounding and trap mask while the transform promises neither. Any unexpected
+  ;; failure still ends the stream as I/O, so acquire can't poll AGAIN behind a dead worker.
+  (def- worker-main ((st int)) -> int (!ffi !try)
+    (dw-c-fesetenv 18446744073709551615)
+    (let ((r (xa-try (lambda () -> i64 (worker-init st)))))
+      (if (eq (at r 0) 'ok) 0
+        (progn
+          (qlock st)
+          (if (fx= (ffi-read-i64-fx st 8) 0) (ffi-write-i64 st 8 2) nil)
+          (qunlock st)
+          (worker-finish st -2)
+          0))))
+
+  ;; Clears a failed startup with the queue held, so the stream is simply unstarted again.
+  (def- startup-clear ((st int)) -> nil !ffi
+    (ffi-write-i64 st 8 0) (ffi-write-i64 st 16 0) (ffi-write-i64 st 80 0)
+    (ffi-write-i64 st 32 0) (ffi-write-i64 st 40 0) (qwake st))
+
+  ;; Joins a worker that reported its own startup failure, then clears that failure.
+  (def- startup-failed ((st int)) -> i64 !ffi
+    (dw-c-thread-join (ffi-read-u64 st 88) 0)
+    (qlock st) (startup-clear st) (qunlock st) -2)
+
+  ;; The handshake wait, entered with the queue held. The condition carries every ordinary
+  ;; wakeup; its short timeout only lets start notice a thread that exited before its body
+  ;; could run, which no condition can announce. Such a thread is already joined by tryjoin.
+  (def- start-wait-locked ((st int)) -> i64 !ffi
+    (let ((v (ffi-read-i64-fx st 8)))
+      (cond
+        ((fx= v 1) (qunlock st) 0)
+        ((fx= v 2) (qunlock st) (startup-failed st))
+        ((fx= (dw-c-thread-tryjoin (ffi-read-u64 st 88) 0) 0)
+         (startup-clear st) (qunlock st) -2)
+        (t
+         (let ((at (ffi-ptr-add st 560)))
+           (dw-c-clock 0 at)
+           (ffi-write-i64 at 8 (+ (ffi-read-i64 at 8) 10000000))
+           (if (>= (ffi-read-i64 at 8) 1000000000)
+             (progn (ffi-write-i64 at 0 (+ (ffi-read-i64 at 0) 1))
+                    (ffi-write-i64 at 8 (- (ffi-read-i64 at 8) 1000000000))) nil)
+           (dw-c-cond-timedwait (ffi-ptr-add st 480) (ffi-ptr-add st 416) at)
+           (start-wait-locked st))))))
+
+  ;; rt_dw_stream_start. The stream counts as started only once a worker exists, and a worker
+  ;; that couldn't allocate its context or plan is joined and cleared here, so this answers
+  ;; I/O with the stream unstarted and ready for a retry or a clean destroy.
+  (def- stream-start ((node int)) -> i64 !ffi
+    (let ((st (lookup 8 node)))
+      (if (= st 0) -1
+        (let ((env (fp-enter)))
+          (unwind-protect
+            (progn
+              (qlock st)
+              (cond
+                ((or (fx= (ffi-read-i64-fx st 16) 1) (fx= (ffi-read-i64-fx st 24) 1))
+                 (qunlock st) -1)
+                ((fx= (dw-c-thread-create (ffi-ptr-add st 88) 0
+                        (ffi-callback worker-main ((st c-ptr)) -> c-ptr) st) 0)
+                 (ffi-write-i64 st 16 1)
+                 (start-wait-locked st))
+                (t (qunlock st) -2)))
+            (fp-leave env))))))
+
+  ;; The six pointer arguments and their mirrors, in argument order.
+  (def- write-args ((out int) (base int) (offs (list int)) (counts (list int)) (dtypes (list int)) (i i64)) -> nil !ffi
+    (if (null offs) nil
+      (let ((arg (fx+ 120 (fx* i 24))))
+        (ffi-write-u64 out (fx+ 24 (fx* i 8)) (+ base (car offs)))
+        (ffi-write-u64 out (fx+ 72 (fx* i 8)) (car offs))
+        (ffi-write-u64 out arg (+ base (car offs)))
+        (ffi-write-i64 out (fx+ arg 8) (car counts))
+        (ffi-write-i32 out (fx+ arg 16) (fx (car dtypes)))
+        (write-args out base (cdr offs) (cdr counts) (cdr dtypes) (fx+ i 1)))))
+
+  ;; Writes one rt_dw_gpu_slab_t: identity, six convenience pointers, six offsets, six
+  ;; 24-byte rotating arguments and the CPU backend, with the padding zeroed first.
+  (def- write-slab ((st int) (slot i64) (out int)) -> nil !ffi
+    (ffi-memset out 0 272)
+    (let* ((row (slab-row slot)) (base (slab-base st slot))
+           (offs (u64-words (ffi-ptr-add st 336) 0 6 nil))
+           (counts (list (ffi-read-u64 st 384) (ffi-read-u64 st 392) (ffi-read-u64 st (fx+ row 16))
+                         (ffi-read-u64 st 400) (ffi-read-u64 st 408) (ffi-read-u64 st 408)))
+           (dtypes (list 8 (ffi-read-u64 (ffi-ptr-add st 168) 64) 4 4 0 0)))
+      (ffi-write-u64 out 0 base)
+      (ffi-write-u64 out 8 (ffi-read-u64 st 320))
+      (ffi-write-u64 out 16 (ffi-read-u64 st (fx+ row 8)))
+      (write-args out base offs counts dtypes 0)
+      (ffi-write-i32 out 264 1)))
+
+  ;; Acquire's queue decision, with the mutex held and the slab written before the lease moves.
+  (def- acquire-locked ((st int) (out int)) -> i64 !ffi
+    (cond
+      ((not (fx= (ffi-read-i64-fx st 16) 1)) -1)
+      ((< (ffi-read-u64 st 56) (ffi-read-u64 st 48))
+       (let* ((seq (ffi-read-u64 st 56)) (slot (fx (u64-and seq 1))) (row (slab-row slot)))
+         (if (not (and (fx= (ffi-read-i64-fx st row) 2) (= (ffi-read-u64 st (fx+ row 8)) seq)))
+           -2
+           (progn
+             (write-slab st slot out)
+             (ffi-write-i64 st row 3)
+             (ffi-write-u64 st 56 (+ seq 1))
+             0))))
+      ((fx= (ffi-read-i64-fx st 32) 1)
+       (let ((final (ffi-read-i64-fx st 40))) (if (fx= final 0) -9 final)))
+      (t 1)))
+
+  ;; rt_dw_stream_acquire_gpu_batch, a polling call. Queue contention is AGAIN, a CPU stream
+  ;; requires stream zero, ready batches outrank the final status, and nothing ready is AGAIN.
+  (def- stream-acquire ((node int) (compute int) (out int)) -> i64 !ffi
+    (let ((st (lookup 8 node)))
+      (cond
+        ((or (= st 0) (= out 0) (not (= compute 0))) -1)
+        (t
+         (let ((locked (dw-c-mutex-trylock (ffi-ptr-add st 416))))
+           (cond
+             ((fx= locked 16) 1)
+             ((not (fx= locked 0)) -2)
+             (t
+              (let ((rc (acquire-locked st out)))
+                (qunlock st)
+                rc))))))))
+
+  ;; rt_dw_stream_release_gpu_batch. A lease matches by sequence slot, sequence and base, so a
+  ;; copy of the returned slab releases it and a stale one doesn't.
+  (def- stream-release ((node int) (slab int)) -> i64 !ffi
+    (let ((st (lookup 8 node)))
+      (if (or (= st 0) (= slab 0)) -1
+        (progn
+          (qlock st)
+          (let* ((seq (ffi-read-u64 slab 16)) (slot (fx (u64-and seq 1))) (row (slab-row slot))
+                 (ok (and (fx= (ffi-read-i64-fx st 16) 1)
+                          (fx= (ffi-read-i64-fx st row) 3)
+                          (= (ffi-read-u64 st (fx+ row 8)) seq)
+                          (not (= (ffi-read-u64 slab 0) 0))
+                          (= (ffi-read-u64 slab 0) (slab-base st slot)))))
+            (if ok (progn (ffi-write-i64 st row 0) (qwake st)) nil)
+            (qunlock st)
+            (if ok 0 -1))))))
+
+  ;; Destroy's second half: join, close the consumed source, unregister, then free.
+  (def- destroy-body ((st int)) -> i64 !ffi
+    (if (and (fx= (ffi-read-i64-fx st 16) 1) (fx= (ffi-read-i64-fx st 80) 0)) (dw-c-thread-join (ffi-read-u64 st 88) 0) 0)
+    (if (= (ffi-read-ptr st 152) 0) nil
+      (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr st 152) (ffi-read-ptr st 160)))
+    (with-registry r 0 (ffi-write-ptr r 8 (unlist st (ffi-read-ptr r 8))) st)
+    (free-stream st t)
+    0)
+
+  ;; rt_dw_stream_destroy. A held lease answers BUSY without tearing anything down; otherwise
+  ;; the worker is stopped through its pipe and joined before the source closes.
+  (def- stream-destroy ((node int)) -> i64 !ffi
+    (let ((st (lookup 8 node)))
+      (if (= st 0) -1
+        (progn
+          (qlock st)
+          (let ((leased (or (fx= (ffi-read-i64-fx st 272) 3) (fx= (ffi-read-i64-fx st 296) 3))))
+            (if leased
+              (progn (qunlock st) -8)
+              (progn
+                (ffi-write-i64 st 24 1)
+                (if (fx>= (ffi-read-i64-fx st 72) 0)
+                  (progn (dw-c-close (ffi-read-i64-fx st 72)) (ffi-write-i64 st 72 -1)) nil)
+                (qwake st)
+                (qunlock st)
+                (destroy-body st))))))))
+
+  ;;; ---- Scalar references ----
+
+  ;; The dense reference, whose float arguments widen exactly before their bits are taken.
+  ;; Neither hosted exports nor Alien-S leaves spell a u16 return, so the export answers the
+  ;; already-masked 16-bit pattern in a u32; a caller declaring uint16_t reads exactly it.
+  (def- dense-ref ((x f64) (mean f64) (inv f64)) -> i64 !ffi
+    (let ((env (fp-enter)))
+      (unwind-protect
+        (w/dw-dense-ref-bits (f64->f32-bits x) (f64->f32-bits mean) (f64->f32-bits inv))
+        (fp-leave env))))
+
+  ;; The hash reference, with zero rows answering zero instead of trapping.
+  (def- hash-ref ((id int) (seed int) (rows int)) -> int (w/dw-hash-ref id seed rows))
+
+  ;; The history reference: the last ids that fit come first, then zero padding. A missing
+  ;; output, an empty one, or a width no byte count can hold writes nothing.
+  (def- uhm-ref ((out int) (max-len int) (ids int) (n int)) -> nil !ffi
+    (if (or (= out 0) (= max-len 0) (> max-len 2305843009213693951) (> n 2305843009213693951)) nil
+      (let* ((have (if (= ids 0) 0 n))
+             (take (if (< have max-len) have max-len)))
+        (if (> take 0) (dw-c-move out (ffi-ptr-add ids (* (- have take) 8)) (* take 8)) 0)
+        (if (< take max-len) (dw-c-set (ffi-ptr-add out (* take 8)) 0 (* (- max-len take) 8)) 0)
+        nil)))
+
+  (export-c "ml_dw_source_file_fill" fill-file ((out c-ptr) (n i64) (path c-ptr)) -> i32)
+  (export-c "ml_dw_source_fd_fill" fill-fd ((out c-ptr) (n i64) (fd i32)) -> i32)
+  (export-c "ml_dw_source_mem_fill" fill-mem ((out c-ptr) (n i64) (buf c-ptr) (len u64)) -> i32)
+  (export-c "alien_ml_dw_stream_create" stream-create
+    ((out c-ptr)
+     (source (c-struct "RtDwSource" (read_batch c-ptr) (rewind c-ptr) (close c-ptr) (ctx c-ptr)))
+     (config c-ptr)) -> i32 :on-error -2)
+  (export-c "alien_ml_dw_stream_start" stream-start ((st c-ptr)) -> i32 :on-error -2)
+  (export-c "alien_ml_dw_stream_acquire_gpu_batch" stream-acquire ((st c-ptr) (compute u64) (out c-ptr)) -> i32 :on-error -2)
+  (export-c "alien_ml_dw_stream_release_gpu_batch" stream-release ((st c-ptr) (slab c-ptr)) -> i32 :on-error -2)
+  (export-c "alien_ml_dw_stream_destroy" stream-destroy ((st c-ptr)) -> i32 :on-error -2)
+  (export-c "alien_ml_dw_dense_ref" dense-ref ((x f32) (mean f32) (inv f32)) -> u32)
+  (export-c "alien_ml_dw_hash_ref" hash-ref ((id u64) (seed u64) (rows u64)) -> u64)
+  (export-c "alien_ml_dw_uhm_ref" uhm-ref ((out c-ptr) (max-len u64) (ids c-ptr) (n u64)) -> void))
