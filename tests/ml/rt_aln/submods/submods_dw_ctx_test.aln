@@ -748,6 +748,10 @@
                  (dw-ffi-open (dw-session-state-new) (fresh-mock '(cuda wrong-ctx set-fails poisoned)) 1 nil nil nil 0 nil 0 999)
                  -11 "ERR_CUDA cuCtxSetCurrent failed for the session context")
      (open-fails "no context" (cuda-open '(cuda no-ctx)) -11 "ERR_CUDA ALDW cannot bind the session context")
+     ;; A context of zero binds nothing, so even a failing setter cannot turn the gate refusal
+     ;; into the entry refusal a real context with a failing setter gets above.
+     (open-fails "zero context never calls the failing setter" (cuda-open '(cuda no-ctx set-fails))
+                 -11 "ERR_CUDA ALDW cannot bind the session context")
      (check "gate does not test loaded" (fx= (dwopenresult-status (cuda-open '(cuda unloaded))) 0))
      (open-fails "no current query" (cuda-open '(cuda no-get)) -11 "ERR_CUDA ALDW cannot bind the session context")
      (open-fails "wrong context no setter" (cuda-open '(cuda wrong-ctx no-set))
@@ -855,6 +859,18 @@
                                         (not (has-str "acquire 0" (mock-log (dwnextresult-driver first-wins))))))
        (next-fails "zero target" (dw-ffi-next-batch st m 1 1 (list 0 12 13 14 15 16) 6 (make-dwbatch 99 99))
                    -7 "ERR_STALE_HANDLE ALDW target 0")
+       ;; The C loop peeks every requested tensor, including a zero handle, before it checks
+       ;; any target; naming real targets instead still polls a batch.
+       (check "zero target is peeked like the rest"
+              (let ((r (dw-ffi-next-batch st m 1 1 (list 0 12 13 14 15 16) 6 (make-dwbatch 99 99))))
+                (and (fx= (dwnextresult-status r) -7)
+                     (equal (dwsessionstate-last-error (dwnextresult-state r))
+                            "ERR_STALE_HANDLE ALDW target 0")
+                     (sentinel-batch (dwnextresult-out r))
+                     (has-str "tensor 0" (mock-log (dwnextresult-driver r)))
+                     (has-str "tensor 16" (mock-log (dwnextresult-driver r)))
+                     (not (has-str "acquire 0" (mock-log (dwnextresult-driver r))))
+                     (fx= (dwnextresult-status (next-default st m 1)) 0))))
        (next-fails "stale target" (dw-ffi-next-batch st m 1 1 (list 11 99 13 14 15 16) 6 (make-dwbatch 99 99))
                    -7 "ERR_STALE_HANDLE ALDW target 1")
        (next-fails "negative target" (dw-ffi-next-batch st m 1 1 (list -1 12 13 14 15 16) 6 (make-dwbatch 99 99))
@@ -1294,6 +1310,21 @@
                        (kid (dw-ffi-atfork-child (dwforkresult-state prep) (dwforkresult-driver prep) nil t)))
                   (and (has-str "close-fd 51" (mock-log (dwforkresult-driver kid)))
                        (not (has-str "close-fd -1" (mock-log (dwforkresult-driver kid)))))))
+         ;; Descriptor zero is a real cancellation writer when the lock was taken, unlike the
+         ;; missing writer above, and the child still keeps the stream ids climbing.
+         (check "locked writer on descriptor zero closed"
+                (let* ((opened (open-default (dw-session-state-new) (fresh-mock nil)))
+                       (mm (dwopenresult-driver opened))
+                       (n (car (mock-natives mm)))
+                       (mm1 (mock-with-natives mm (put-nat (mock-natives mm)
+                                                           (nat-with-fds n (make-dwstreamfds 51 61 0)))))
+                       (prep (dw-ffi-atfork-prepare (dwopenresult-state opened) mm1 nil t))
+                       (kid (dw-ffi-atfork-child (dwforkresult-state prep) (dwforkresult-driver prep) nil t)))
+                  (and (has-str "close-fd 51" (mock-log (dwforkresult-driver kid)))
+                       (has-str "close-fd 61" (mock-log (dwforkresult-driver kid)))
+                       (has-str "close-fd 0" (mock-log (dwforkresult-driver kid)))
+                       (null (dwsessionstate-slots (dwforkresult-state kid)))
+                       (= (dwsessionstate-last-id (dwforkresult-state kid)) 1))))
          (check "explicit backends match"
                 (and (fx= (dwopenresult-status
                             (dw-ffi-open (dw-session-state-new) (fresh-mock nil) 1 "x"

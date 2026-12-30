@@ -347,7 +347,22 @@
     (check-eq "it was the oldest" '((err "ERR_INVALID_ARG") (err "ERR_DOUBLE_FREE"))
       (list (outcome (ba/arena-release a p)) (outcome (ba/arena-release a q))))
     (release-all a rest)
-    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))
+    ;; Slot zero is a real spare slot. Once its buffer is trimmed away and growth still
+    ;; fails, the next request must reuse it rather than report the table as full.
+    (let* ((b (must "arena" (arena-on alloc-fn 1048576 1048576)))
+           (first (buffer b 64)) (others (buffers b 64 63 nil)))
+      (check-eq "slots full before trim" (list "ERR_OOM" "arena table growth failed")
+        (failure (ba/arena-alloc b 128)))
+      (check-eq "full refusal changes nothing" '(64 4096 0 0 4096 0 64 0) (counters b))
+      (ba/arena-release b first)
+      (check-eq "trim leaves slot zero spare" '(ok 64) (outcome (ba/arena-trim! b 0)))
+      (let ((r (ba/arena-alloc b 128)))
+        (check-eq "spare slot zero is reused" 'ok (car r))
+        (check-eq "reuse is registered" '(64 4160 0 0 4160 0 65 1) (counters b))
+        (check-eq "reused slot releases" '(ok 128) (outcome (ba/arena-release b (cdr r)))))
+      (release-all b others)
+      (check-eq "spare slot arena destroy" '(ok 0) (outcome (ba/arena-destroy! b))))))
 
 ;; Creation on a host without memory, and with only one of the two functions.
 (def- test-create-via () -> i64 !ffi
@@ -589,6 +604,11 @@
 ;; A file that is truncated during the read.
 (def- eof-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi (faulty fd buf n off 0))
 
+;; An injected reader that reports end of file immediately, even though the backing file still
+;; covers the requested range. Its failure word is zero, which still has to read as an end of
+;; file rather than as a read that covered nothing.
+(def- eof-now-pread ((_fd i64) (_buf int) (_n i64) (_off i64)) -> i64 0)
+
 ;; A device that fails with errno 28.
 (def- error-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi (faulty fd buf n off -1))
 
@@ -652,6 +672,12 @@
     (check-read pool file 0 300007 choppy)
     (check-read pool file 4093 9437191 choppy)
     (fault-rounds pool file dst rounds)
+    (ffi-memset dst 170 64)
+    (check-eq "end of file at the first byte"
+      (list "ERR_IO" "unexpected end of file at file offset 1001")
+      (failure (ba/pread-parallel-via! pool (car file) 1001 dst 16777216
+                                       (ffi-callback eof-now-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64))))
+    (check-bytes "immediate end of file writes nothing" dst 0 64 170)
     (test-shrink pool (cdr file))
     (test-tagged-read pool file)
     (check-read pool file 1 5242881 0)
