@@ -1176,26 +1176,45 @@
   (def- tid-idx-keys ((tids (list i64)) (acc (list str))) -> (list str)
     (if (null tids) acc (tid-idx-keys (cdr tids) (cons (cat "sql-idx-create:" (number-to-string (car tids))) acc))))
 
-  ;; True when any string in eks starts with prefix pfx.
-  (def- any-key-has-prefix-p ((eks (list str)) (pfx str)) -> bool
-    (cond ((null eks) nil) ((string-eq-at (car eks) 0 pfx) t) (t (any-key-has-prefix-p (cdr eks) pfx))))
+  ;; Key set holding every string of ks.
+  (def- str-key-set ((ks (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc (str-key-set (cdr ks) (put acc (car ks) t))))
 
-  ;; True when any prefix in pfxs matches any key in eks.
-  (def- prefixes-overlap-keys-p ((pfxs (list str)) (eks (list str))) -> bool
-    (cond ((null pfxs) nil) ((any-key-has-prefix-p eks (car pfxs)) t) (t (prefixes-overlap-keys-p (cdr pfxs) eks))))
+  ;; True when key set m, whose keys are ks, shares a key with eks. Walking the smaller set bounds the
+  ;; work for one history entry by that entry's own size, so many one-key commits made while a large
+  ;; transaction was open cost one lookup each rather than a scan of every staged key.
+  (def- key-sets-overlap-p ((ks (list str)) (m (map str bool)) (eks (map str bool))) -> bool
+    (if (fx<= (len m) (len eks)) (keys-overlap-p ks eks) (keys-overlap-p (map-keys eks) m)))
+
+  ;; True when some colon-terminated prefix of k at or after i is in pfxs. Every CREATE INDEX fence prefix
+  ;; ends in a colon, so the prefixes a key can match are exactly the ones its own colons end, and one key
+  ;; never needs a scan of the fence list.
+  (def- key-has-listed-prefix-p ((k str) (i i64) (pfxs (map str bool))) -> bool
+    (let ((j (bytes-find-byte k i 58)))
+      (cond ((fx< j 0) nil)
+            ((has pfxs (sub k 0 (fx+ j 1))) t)
+            (t (key-has-listed-prefix-p k (fx+ j 1) pfxs)))))
+
+  ;; True when any key of eks starts with a fence prefix in pfxs.
+  (def- prefixes-overlap-keys-p ((eks (list str)) (pfxs (map str bool))) -> bool
+    (cond ((null eks) nil)
+          ((key-has-listed-prefix-p (car eks) 0 pfxs) t)
+          (t (prefixes-overlap-keys-p (cdr eks) pfxs))))
 
   ;; Check whether staged write keys or table-level CREATE INDEX fences overlap any commit with tx_id > base_tx.
-  (def- hist-conflict-p ((hist (list CommitHistEntry)) (base-tx i64) (staged-ks (list str))
-                         (idx-keys (list str)) (idx-pfxs (list str))) -> bool
+  ;; The staged side arrives as a key list beside its own set, and both fence sides as sets built once, so
+  ;; total work stays linear in the staged keys plus the keys of the commits newer than base_tx.
+  (def- hist-conflict-p ((hist (list CommitHistEntry)) (base-tx i64) (staged-ks (list str)) (staged (map str bool))
+                         (idx-keys (list str)) (idx-set (map str bool)) (idx-pfxs (map str bool))) -> bool
     (if (null hist)
       nil
-      (let ((e (car hist)))
+      (let* ((e (car hist)) (eks (commithistentry-keys e)))
         (cond
           ((fx<= (commithistentry-tx-id e) base-tx) nil)
-          ((keys-overlap-p staged-ks (commithistentry-keys e)) t)
-          ((and (not (null idx-keys)) (keys-overlap-p idx-keys (commithistentry-keys e))) t)
-          ((and (not (null idx-pfxs)) (prefixes-overlap-keys-p idx-pfxs (map-keys (commithistentry-keys e)))) t)
-          (t (hist-conflict-p (cdr hist) base-tx staged-ks idx-keys idx-pfxs))))))
+          ((key-sets-overlap-p staged-ks staged eks) t)
+          ((and (fx> (len idx-set) 0) (key-sets-overlap-p idx-keys idx-set eks)) t)
+          ((and (fx> (len idx-pfxs) 0) (prefixes-overlap-keys-p (map-keys eks) idx-pfxs)) t)
+          (t (hist-conflict-p (cdr hist) base-tx staged-ks staged idx-keys idx-set idx-pfxs))))))
 
   ;; Verify every accessed table retains its exact base schema_version in current-snap.
   (def- schema-versions-match-p ((cur DbSnap) (tt (map i64 i64)) (tids (list i64))) -> bool
@@ -1234,9 +1253,9 @@
              ((let* ((hist (dbengine-history eng))
                      (has-newer (and (not (null hist)) (fx> (commithistentry-tx-id (car hist)) base-tx))))
                 (and has-newer
-                     (let ((ks (map-keys tkeys)))
-                       (hist-conflict-p hist base-tx ks (tid-idx-keys (map-keys tt) nil)
-                                        (idx-create-prefixes ks nil)))))
+                     (let* ((ks (map-keys tkeys)) (idx-keys (tid-idx-keys (map-keys tt) nil)))
+                       (hist-conflict-p hist base-tx ks tkeys idx-keys (str-key-set idx-keys (map))
+                                        (str-key-set (idx-create-prefixes ks nil) (map))))))
               (dbt/db-err-conflict "write-write conflict detected (First-Committer-Wins SI)"))
              (t
               (match (apply-ops-loop (dbengine-snap eng) ops-ord)

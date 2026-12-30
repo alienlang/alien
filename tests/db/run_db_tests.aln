@@ -1553,6 +1553,84 @@
          (chk "rowpack-validate-schema-accepts-text" (res/ok-p (validate-account-schema sc-text)))
          (chk "rowpack-validate-schema-rejects-type-mismatch" (res/err-p (validate-account-schema sc-bad))))))
 
+;; Engine holding one unindexed two-column table, for the SI history scale checks.
+(def- si-hist-engine () -> st/DbEngine
+  (let* ((e0 (st/db-empty-engine "0123456789abcdef" 0))
+         (sc (dbt/make-tableschema 1 "si_hist" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'raft))
+         (s1 (res/result-unwrap-or (st/db-create-table (st/dbengine-snap e0) sc) (st/dbengine-snap e0))))
+    (st/make-dbengine s1 nil 0 (map) 1 nil 0)))
+
+;; Row pk holding pk in both columns.
+(def- si-hist-row ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt pk))))
+
+;; Stage puts for pks i..n-1 into tx.
+(def- si-hist-stage ((tx st/DbTxn) (i i64) (n i64)) -> st/DbTxn
+  (if (fx>= i n) tx
+    (si-hist-stage (res/result-unwrap-or (st/db-txn-put tx 1 (si-hist-row i)) tx) (fx+ i 1) n)))
+
+;; Commit pks i..n-1 as one transaction holding all of them.
+(def- si-hist-commit-many ((e st/DbEngine) (i i64) (n i64)) -> st/DbEngine
+  (match (st/db-exec-txn e (lambda ((tx st/DbTxn)) (res/Ok (cons (si-hist-stage tx i n) t))))
+    ((res/Ok tup) (vec-ref tup 0)) (_ e)))
+
+;; Commit pks i..n-1 as one transaction each, so history grows by one one-key entry per row.
+(def- si-hist-commit-singles ((e st/DbEngine) (i i64) (n i64)) -> st/DbEngine
+  (if (fx>= i n) e (si-hist-commit-singles (si-hist-commit-many e i (fx+ i 1)) (fx+ i 1) n)))
+
+;; Copy tx with k added to its touched keys, the only way to stage a CREATE INDEX fence marker.
+(def- si-hist-with-key ((tx st/DbTxn) (k str)) -> st/DbTxn
+  (let ((tk (st/dbtxn-touched-keys tx)))
+    (st/make-dbtxn (st/dbtxn-base-snap tx) (st/dbtxn-staging-snap tx) (st/dbtxn-ops tx)
+      (put (if (null tk) (map) tk) k t) (st/dbtxn-touched-tables tx)
+      (st/dbtxn-lease-id tx) (st/dbtxn-lease-deadline tx))))
+
+;; True when committing tx against e is refused as a write-write conflict.
+(def- si-hist-conflicts-p ((e st/DbEngine) (tx st/DbTxn)) -> bool
+  (match (st/db-commit-si e tx 1100) ((res/Err (dbt/DbErrConflict _)) t) (_ nil)))
+
+;; A large transaction that stayed open across many small commits must not pay staged keys times history
+;; entries to learn that nothing conflicts. The old check walked every staged key against every entry, so
+;; 16,000 staged keys across 16,000 one-key commits took about a second and quadrupled on each doubling.
+;; Both overlap directions and both CREATE INDEX fences still have to catch their conflicts.
+(def- test-si-history-scale () -> bool !io
+  (let* ((n 16000)
+         (p (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (tx (si-hist-stage (cdr p) 1 (fx+ n 1)))
+         (e2 (si-hist-commit-singles (car p) (fx+ n 1) (fx+ (fx* 2 n) 1)))
+         (t0 (sys-time-ns))
+         (r (st/db-commit-si e2 tx 1100))
+         (dt (fx- (sys-time-ns) t0))
+         (scale-ok (and (res/ok-p r)
+                        (fx= (match r ((res/Ok pr) (st/db-snap-count (st/dbengine-snap (car pr)) 1)) (_ -1)) (fx* 2 n))
+                        (fx< dt 400000000)))
+         ;; The entry is the smaller side here, and the staged transaction is the smaller side below.
+         (pa (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (txa (si-hist-stage (cdr pa) 1 2001))
+         (ea (si-hist-commit-singles (car pa) 1500 1501))
+         (pb (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (txb (si-hist-stage (cdr pb) 500 501))
+         (eb (si-hist-commit-many (car pb) 1 2001))
+         ;; A fence for table 1 conflicts with a later row of table 1, while table 12's fence does not.
+         (pc (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (txc (si-hist-with-key (si-hist-stage (cdr pc) 1 2) "sql-idx-create:1"))
+         (ec (si-hist-commit-singles (car pc) 2 3))
+         (pd (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (txd (si-hist-with-key (si-hist-stage (cdr pd) 1 2) "sql-idx-create:12"))
+         (ed (si-hist-commit-singles (car pd) 2 3))
+         ;; Writing a table also conflicts with a CREATE INDEX marker another commit left for that table.
+         (pe (st/db-begin-si (si-hist-engine) 1000 100000000))
+         (txe (si-hist-stage (cdr pe) 1 2))
+         (pf (st/db-begin-si (car pe) 1000 100000000))
+         (txf (si-hist-with-key (si-hist-stage (cdr pf) 2 3) "sql-idx-create:1"))
+         (ef (match (st/db-commit-si (car pf) txf 1100) ((res/Ok pr) (car pr)) (_ (car pf)))))
+    (and (chk "si-history-many-singles-linear" scale-ok)
+         (chk "si-history-small-entry-conflict" (si-hist-conflicts-p ea txa))
+         (chk "si-history-small-staged-conflict" (si-hist-conflicts-p eb txb))
+         (chk "si-history-idx-prefix-conflict" (si-hist-conflicts-p ec txc))
+         (chk "si-history-idx-prefix-other-table" (res/ok-p (st/db-commit-si ed txd 1100)))
+         (chk "si-history-idx-marker-conflict" (si-hist-conflicts-p ef txe)))))
+
 ;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing the summary; returns 0 on pass and fails closed (nonzero
 ;; exit via tk/finish!) otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1576,6 +1654,7 @@
          (t15b (test-colseg-edge-and-mutants))
          (t15c (test-colseg-r3-mutants-and-guards))
          (t16 (test-rowpack-schema-str-compat))
-         (all (and t1 t1b t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c t16)))
+         (t17 (test-si-history-scale))
+         (all (and t1 t1b t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c t16 t17)))
     (tk/finish! all "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED" "AlienDB M0+Tier2+mmap+uring suite had failures"))
 )
