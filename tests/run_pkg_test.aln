@@ -2612,16 +2612,20 @@
              (cat "[FAIL] " name " zero-alloc reuse: " problem)))
     (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
 
-;; Builds checked codec suite file at -O2 and runs its reuse probes (checked-codec-probes). Any probe the suite defines
-;; but the table does not call is a counted FAIL, as is source that does not parse, so every checked suite goes through
-;; here, with or without a probe. The binary of an earlier build is removed first, and a build that exits 0 without
-;; writing a new one is a FAIL too.
-(def- run-checked-zero-alloc-opt ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (opt str) (tally (pair i64 i64)))
+;; Runs the reuse probes of checked codec suite file (checked-codec-probes) in made, the path of its binary at level opt or
+;; "" when that build failed, or in a new build when made is nil. Any probe the suite defines but the table does not call
+;; is a counted FAIL, as is source that does not parse, so every checked suite goes through here, with or without a probe.
+;; The probed binary is <name>_alloc_<opt> in tmp-dir, where other checks of a suite look for it. That of an earlier build is
+;; removed first in every case, also when the new build has failed.
+(def- run-reuse-probes ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (opt str) (made (? str)) (tally (pair i64 i64)))
     -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((runs (checked-codec-probes name))
          (parsed (try-parse-lisp (read-file (sh/path-join repo-dir file))))
          (unlisted (if (equal (at parsed 0) 'ok) (unlisted-probes (reuse-probe-names (at parsed 1)) runs) "")))
     (cond
+      ((not (sh/rm-rf (sh/path-join tmp-dir (cat name "_alloc_" opt))))
+       (print (cat "[FAIL] " name " " opt " zero-alloc reuse: the binary of an earlier build cannot be removed"))
+       (cons (car tally) (fx+ (cdr tally) 1)))
       ((not (equal (at parsed 0) 'ok))
        (print (cat "[FAIL] " name " reuse probe check cannot parse " file ": " (str (at parsed 1))))
        (cons (car tally) (fx+ (cdr tally) 1)))
@@ -2629,6 +2633,15 @@
        (print (cat "[FAIL] " name " defines a reuse probe that checked-codec-probes does not list: " (s/trim unlisted)))
        (cons (car tally) (fx+ (cdr tally) 1)))
       ((null runs) tally)
+      ((equal made "")
+       (print (cat "[FAIL] " name " " opt " zero-alloc reuse: not run, the " opt " build failed"))
+       (cons (car tally) (fx+ (cdr tally) 1)))
+      ((stringp made)
+       (let ((bin (sh/path-join tmp-dir (cat name "_alloc_" opt))))
+         (if (sh/hardlink made bin)
+           (run-checked-alloc-growth bin (cat name " " opt) runs tally)
+           (progn (print (cat "[FAIL] " name " " opt " zero-alloc reuse: cannot link " made " to " bin))
+                  (cons (car tally) (fx+ (cdr tally) 1))))))
       (t (let* ((bin (sh/path-join tmp-dir (cat name "_alloc_" opt)))
                 (_rm (sh/rm-rf bin))
                 (stale (sh/exists-p bin))
@@ -2640,6 +2653,11 @@
              ((and (not stale) (sh/file-p bin) (sh/exec-p bin)) (run-checked-alloc-growth bin (cat name " " opt) runs built))
              (t (print (cat "[FAIL] " name " zero-alloc probe build exited 0 without writing a new executable"))
                 (cons (car built) (fx+ (cdr built) 1)))))))))
+
+;; Builds checked codec suite file at level opt and runs its reuse probes there.
+(def- run-checked-zero-alloc-opt ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (opt str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (run-reuse-probes repo-dir alien tmp-dir name file opt nil tally))
 
 ;; Default checked-codec allocation gate keeps the existing -O2 policy.
 (def- run-checked-zero-alloc ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (tally (pair i64 i64)))
@@ -2765,15 +2783,12 @@
       (ical-time-gate (cat "O(1) 1 MiB refusal x1000: " (str early) " ns (<= 25 ms)") early-ok)
       (ical-time-gate (cat "many 1 MiB+600 / 4 MiB+1000 interleaved best of 5: " (str m-small) "/" (str m-large) " ns (<= 150/600 ms, < 8x)") many-ok)
       (ical-time-gate (cat "scratch strict dup 1 MiB+600 / 4 MiB+1000 interleaved best of 5: " (str ms-small) "/" (str ms-large) " ns (<= 150/600 ms, < 8x)") ms-ok))))
-;; Build once at -O2, then run the planted and timing gates for ical.
+;; Run the planted and timing gates for ical on the -O2 binary of run-checked-codec, as cobs and
+;; tnetstring do. A missing binary is a counted FAIL, because then that build failed or is gone.
 (def- run-ical-probes ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp-dir "ical_line_checked_probes"))
-         (built (run-marker-check repo-dir "ical_line_checked probe build -O2"
-                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                         "--file" "tests/stdlib/checked/data/ical_line_checked_test.aln" "--bin" bin)
-                   nil nil tally)))
-    (if (not (sh/file-p bin)) built
-      (->> built (ical-planted-gate bin) (ical-time-gates bin)))))
+  (let ((bin (sh/path-join tmp-dir "ical_line_checked_alloc_-O2")))
+    (if (not (sh/file-p bin)) (fail-unbuilt (list "ical_line_checked planted and timing gates") "-O2" tally)
+      (->> tally (ical-planted-gate bin) (ical-time-gates bin)))))
 ;; Generic modes plus the ical planted and timing gates.
 (def- run-ical-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
@@ -2922,21 +2937,22 @@
     (run-tnetstring-gc-checks repo-dir alien tmp-dir)
     (run-tnetstring-time-gates tmp-dir)))
 
-;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32
-;; compact, then check that its reuse probe does not allocate per iteration.
+;; Run a Lean-verified checked codec suite across all native modes, AArch64, and Wasm32 compact, then check that its reuse
+;; probe does not allocate per iteration. The one -O2 build carries --fail-on-opt-fallback, which changes no byte of the
+;; binary, and serves both -O2 modes and the probe.
 (def- run-checked-codec-wasm-stack ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                                     (wasm-flags (list str)) (small-stack bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (->> tally
-    (run-modes repo-dir alien (cat name " --strict-types --caps none") file
-      (list "--strict-types" "--caps" "none") marker (all-modes))
-    (run-marker-check repo-dir (cat name " -O2 --fail-on-opt-fallback")
-      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
-            "--file" file)
-      nil nil)
-    (run-checked-zero-alloc repo-dir alien tmp-dir name file)
-    (run-pure-a64 repo-dir alien tmp-dir name file)
-    (run-pure-wasm32-opts-stack repo-dir alien tmp-dir name file (append (list "--wasm-compact" "--wasm-no-tail-call") wasm-flags)
-      " compact/no-tail-call" "_cmp" small-stack)))
+  (let* ((strict (list "--strict-types" "--caps" "none"))
+         (rows (list (list 'call (cat name " --strict-types --caps none") (all-modes) "main" nil marker)))
+         (b1 (shared-builds repo-dir alien name file strict tmp-dir (list "-O1") rows nil tally))
+         (b2 (shared-builds repo-dir alien (cat name " --fail-on-opt-fallback") file (append strict (list "--fail-on-opt-fallback"))
+               tmp-dir (list "-O2") rows (car b1) (cdr b1)))
+         (o2 (shared-build-of "-O2" (car b2))))
+    (->> (run-shared-row-list repo-dir alien file strict "" (car b2) rows (cdr b2))
+      (run-reuse-probes repo-dir alien tmp-dir name file "-O2" (if (nth 2 o2) (nth 1 o2) ""))
+      (run-pure-a64 repo-dir alien tmp-dir name file)
+      (run-pure-wasm32-opts-stack repo-dir alien tmp-dir name file (append (list "--wasm-compact" "--wasm-no-tail-call") wasm-flags)
+        " compact/no-tail-call" "_cmp" small-stack))))
 
 ;; Existing codecs retain the default Node stack unless explicitly requested.
 (def- run-checked-codec-wasm (repo-dir alien tmp-dir name file marker wasm-flags tally) (!io !fs !fs-ro !exec !try)
