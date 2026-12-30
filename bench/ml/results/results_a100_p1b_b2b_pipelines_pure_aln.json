@@ -1,6 +1,6 @@
 {
   "schema": "alien_ml_p1b_b2b_pipelines_pure_aln_v2",
-  "date_utc": "2026-12-27T16:07:06Z",
+  "date_utc": "2026-12-30T06:13:50Z",
   "benchmark_status": "certified_public_pypi_pytorch",
   "gpu": "NVIDIA PG509-210",
   "compute_capability": "sm_80",
@@ -53,31 +53,32 @@
     "ci_method": "paired_block_bootstrap_2000"
   },
   "clock_telemetry": {
-    "pre_stabilization_mhz": 1140,
-    "round_start_mhz": [1140, 1140, 1410, 1140, 1410, 1140],
+    "pre_stabilization_mhz": 1410,
+    "round_start_mhz": [1410, 1140, 1410, 1140, 1410, 1140],
     "round_end_mhz": [1140, 1410, 1140, 1410, 1140, 1410]
   },
   "fresh_inductor_cache": true,
   "provenance": {
     "implementation": "0 non-.aln LOC growth under ext/ml/; composes 3 to 9 Pure-Alien (.aln -> PTX) RecSys modules with cuBLASLt projection/DCN GEMMs inside one PLAN_CREATE CUDA Graph per cell (all 15 cells tagged arch_ptx+cublaslt with pure_alien_gpu=false).",
-    "reproduce_build": "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods --lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods --lib-dir lib/ml/cuda_attn_mods --lib-dir lib/ptx_mods --file bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>",
-    "closure_scope": "14 selected Batch-2B files (11 kernel modules plus pipeline benchmark driver, Python orchestrator/reducer, and sanitizer cert driver); compiled executables alien-ml-rt, bench_p1b_b2b_pipelines_pure_aln, and cert_p1b_b2b are independently bound by whole-binary SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts.",
-    "source_count": 11,
-    "closure_count": 14,
-    "source_manifest_sha256": "e7d70826db9b8c102196872cb214fe56ad949c137a7932e6e4085fb582799e73",
-    "closure_manifest_sha256": "867d88253fe39c7a5f4554f69dadd824df2b4c87e6e0f8bece960f5195dc676e",
-    "binary_manifest_sha256": "34f7d310d125cebfb402a64a57b3db5857271e529dd277e3391104b81e8f951c",
-    "runner_sha256": "d34b9a43dd6dc30e2043602f12cdd8f13460a41f5199aa137825f435e988e386",
+    "reproduce_build": "make ml-runtime && ./build/alien --lib-dir lib --lib-dir bench/ml/recsys --lib-dir lib/ml/cuda_recsys_mods --lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods --lib-dir lib/ml/cuda_attn_mods --lib-dir lib/ptx_mods --file bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>",
+    "closure_scope": "15 selected Batch-2B files (12 kernel modules including recsys_a100_fused_ptx.aln plus pipeline benchmark driver, Python orchestrator/reducer, and sanitizer cert driver); compiled executables alien-ml-rt, bench_p1b_b2b_pipelines_pure_aln, and cert_p1b_b2b are independently bound by whole-binary SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts.",
+    "source_count": 12,
+    "closure_count": 15,
+    "source_manifest_sha256": "3054bf828ad36c6286e257fea927eb4944138f268dc68e158476ff884eb43b8e",
+    "closure_manifest_sha256": "47f02d946aa7fdddfa8c6f698f755e4d4eb846deed4277a517da88ecfa22e68f",
+    "binary_manifest_sha256": "e4764a497413e14acf1375dd7ac828f9121987dadf6cc0ebd3468316e0f9bb55",
+    "runner_sha256": "09b47857653309902f16f9f5e16543f866bc85d9ed9fe508e51ae2ce75124af1",
     "binary_files": {
-      "alien-ml-rt": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
-      "bench_p1b_b2b_pipelines_pure_aln": "e4a923db3989d162530ee8798fc07859ae4ea8375a37c969e4c0e24c2deb27dc",
-      "cert_p1b_b2b": "bd787a33ab9202b390d287ae0597bc401d7f4b985919bf060edd3127e43828e9"
+      "alien-ml-rt": "8a9ac57b22a9003ef9fd078afa5b166cee065ffc10f88f918c6c1e6017022752",
+      "bench_p1b_b2b_pipelines_pure_aln": "1f1147966db76a6a2a46f74bf9899a3b222a704cad2633bc022bda4f4a92c344",
+      "cert_p1b_b2b": "4fd496ee5f41fb8cda59bf1ef4594f03364b9eb994e67631f4151718e2038ee0"
     },
     "source_files": {
+      "bench/ml/recsys/recsys_a100_fused_ptx.aln": "cbd84d2bf0357de7dc90d6875b3c224aaf343a0a73e97483608888955f7a1812",
       "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln": "a4dc8a4e1d41dea08cd0532ce2d2de9e08270acd2f7c80a6dbaf80c6c37415ab",
       "lib/ml/cuda_rank_mods/cuda_ple.aln": "204a4828e10d40b4845bc1f07941c7e47da2b1067461cb3a83631a222fde6330",
       "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
-      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "dcb27911db62de21c09b2542737d6b8c12be78715717a5a5fa5f6eaca66860b7",
       "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln": "86232647259082393f8d5b6e39a0fe445f2aa15d405182fd79ecec90cb5594b0",
       "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
       "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln": "e04297e7b4a83a46219f31e2b9dd88a35ac66e4f4b3c23928a02bead5df0abbc",
@@ -87,13 +88,14 @@
       "lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln": "43bfe2c95fd36eaf50fd5ce1a2bb250d53c7e14b2bd5740d248681acdf305798"
     },
     "closure_files": {
-      "bench/ml/bench_p1b_b2b_pipelines_pt.py": "d34b9a43dd6dc30e2043602f12cdd8f13460a41f5199aa137825f435e988e386",
-      "bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln": "33642bc77eebf6eb8f5a45f64d3cea15450a0d38b67260d4431fe5477edf1111",
-      "bench/ml/test_p1b_b2b_pure_aln_cert.aln": "8d68c901c057b3a041d2939cbf7413d6d2350914d3bfcc46c974956ef953d051",
+      "bench/ml/recsys/recsys_a100_fused_ptx.aln": "cbd84d2bf0357de7dc90d6875b3c224aaf343a0a73e97483608888955f7a1812",
+      "bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pt.py": "09b47857653309902f16f9f5e16543f866bc85d9ed9fe508e51ae2ce75124af1",
+      "bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln": "837caccc74b7fa676fe37b07d60e1badd4d984b6e459abaf8d19f14e87670ba9",
+      "bench/ml/recsys_p1b/test_p1b_b2b_pure_aln_cert.aln": "84ca2e3db16cd9f2c8a465fd4101a6c4f351995ec0d2d2248027d55573109ccd",
       "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln": "a4dc8a4e1d41dea08cd0532ce2d2de9e08270acd2f7c80a6dbaf80c6c37415ab",
       "lib/ml/cuda_rank_mods/cuda_ple.aln": "204a4828e10d40b4845bc1f07941c7e47da2b1067461cb3a83631a222fde6330",
       "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
-      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "dcb27911db62de21c09b2542737d6b8c12be78715717a5a5fa5f6eaca66860b7",
       "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln": "86232647259082393f8d5b6e39a0fe445f2aa15d405182fd79ecec90cb5594b0",
       "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
       "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln": "e04297e7b4a83a46219f31e2b9dd88a35ac66e4f4b3c23928a02bead5df0abbc",
@@ -103,27 +105,27 @@
       "lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln": "43bfe2c95fd36eaf50fd5ce1a2bb250d53c7e14b2bd5740d248681acdf305798"
     }
   },
-  "raw_capture_sha256": "e0d9364d509f3016ac6599c80491ef4e7b526797f3182445c3cc9eee61fbea13",
-  "protocol": "Combined 15-cell A100 P1-B Batch-2B composed RecSys pipelines (recsys_e2e: 3 serve / 4 train PTX modules; recsys_fullstack: 5 serve / 6 train; recsys_fullstack_v2: 7 serve / 9 train; all paired with cuBLASLt GEMMs): 6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials/side; 20 warmup replays; 20 reps/trial; paired-block 2000-resample bootstrap CI; WIN if speedup>=1.03 and ci95_lo>1.0, ACTIVE_WIP if speedup<=0.97 or ci95_hi<1.0, else TIE), allow_tf32=False, live PLAN_INFO cgraph=1 cg_patch=0, ALIEN_ML_LT_TUNE_MIN_HITS=1, fresh empty per-run Inductor/Triton caches, matched 1-to-1 backward weight gradients audited on explicit matrix products before fusion in the actual timed compiled Inductor FX graphs of both torch.compile arms (Alien's recsys_e2e training computes one extra DCN product relative to PyTorch, counting against Alien), recsys_e2e and recsys_fullstack using fused stride-8-aligned aten._scaled_dot_product_efficient_attention, and recsys_fullstack_v2 using a synthetic BHLD-reinterpreted Causal HSTU+RAB composition (contiguous [B*L, H*D] Q/K/V fed directly as [B, H, L, D] without transpose on either side) with in-place AdamW verified across 2 consecutive replays (t=0 -> t=1 -> t=2) on every arm (103 live float64 parity checks on all 6 rounds, observed max_rel_l2=0.011129).",
+  "raw_capture_sha256": "83cdb8a4764b23c09f3809ed78f5c119df830e6c4643c8e3884b6f31741b4609",
+  "protocol": "Combined 15-cell A100 P1-B Batch-2B composed RecSys pipelines (recsys_e2e, recsys_fullstack, recsys_fullstack_v2; Pure-Alien PTX modules including recsys_a100_fused_ptx paired with cuBLASLt GEMMs): 6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials/side; 20 warmup replays; 20 reps/trial; paired-block 2000-resample bootstrap CI; WIN if speedup>=1.03 and ci95_lo>1.0, ACTIVE_WIP if speedup<=0.97 or ci95_hi<1.0, else TIE), allow_tf32=False, live PLAN_INFO cgraph=1 cg_patch=0, ALIEN_ML_LT_TUNE_MIN_HITS=1, fresh empty per-run Inductor/Triton caches, matched 1-to-1 backward weight gradients audited on both compiled arms (103 live float64 parity checks on all 6 rounds, observed max_rel_l2=0.011129).",
   "summary": {
     "total_cells": 15,
-    "wins": 9,
+    "wins": 14,
     "ties": 1,
-    "active_wip": 5,
-    "win_rate": "9/15 (60.0%)",
-    "geomean_vs_best_pt": 1.1067
+    "active_wip": 0,
+    "win_rate": "14/15 (93.3%)",
+    "geomean_vs_best_pt": 1.1926
   },
   "certification": {
     "pure_alien_gpu": false,
     "execution_scope": "mixed_pure_alien_ptx_and_cublaslt_pipelines",
     "module_counts_by_suite": {
       "recsys_e2e": {
-        "serve": 3,
-        "train": 4
+        "serve": 4,
+        "train": 13
       },
       "recsys_fullstack": {
-        "serve": 5,
-        "train": 6
+        "serve": 7,
+        "train": 13
       },
       "recsys_fullstack_v2": {
         "serve": 7,
@@ -135,16 +137,16 @@
     "cu_budget": 0,
     "graph_mechanism": "plan_info_cgraph",
     "cg_patch": 0,
-    "gate_m_scope_note": "cert_p1b_b2b smoke scope (CUDA Graph capture enabled via rt-set-plan-cgraph, single execution per plan, no repeated timed replay, no cuBLASLt GEMMs; exercises all 10 Pure-Alien PTX pipeline kernel families plus rc_add2; cuBLASLt GEMM stages excluded from smoke to avoid external CUTLASS racecheck noise and parity-verified live across all 103 parity checks on all 6 rounds in bench_p1b_b2b_pipelines_pt.py; verified 4/4 tools 0/0/0/0 on both H100 and A100).",
+    "gate_m_scope_note": "cert_p1b_b2b smoke scope (CUDA Graph capture enabled via rt-set-plan-cgraph, single execution per plan, no repeated timed replay, no cuBLASLt GEMMs; exercises all 10 Pure-Alien PTX pipeline kernel families plus rc_add2 and all 20 recsys_a100_fused_ptx kernels; cuBLASLt GEMM stages parity-verified live across all 103 parity checks on all 6 rounds in bench_p1b_b2b_pipelines_pt.py; verified 4/4 tools 0/0/0/0 on A100).",
     "gate_s_ptxas_12_8_and_13_0": {
       "status": "PASS",
       "toolchains": [
         "12.8",
         "13.0"
       ],
-      "ptx_files": 50,
-      "total": 100,
-      "passed": 100,
+      "ptx_files": 90,
+      "total": 180,
+      "passed": 180,
       "warns": 0,
       "stacks": 0,
       "spills": 0,
@@ -158,6 +160,26 @@
         "sm_80_alien_rc_colsum_s2_bf16",
         "sm_80_alien_rc_cross_bwd_none_bf16",
         "sm_80_alien_rc_cross_fwd_none_bf16",
+        "sm_80_alien_rcopt_bce_reduce_t8",
+        "sm_80_alien_rcopt_bce_t8_bf16",
+        "sm_80_alien_rcopt_bhsd_add_to_qkv768_bf16",
+        "sm_80_alien_rcopt_dcn_2l_serve_bf16",
+        "sm_80_alien_rcopt_dcn_db_red_bf16",
+        "sm_80_alien_rcopt_dcn_dz_db_bf16",
+        "sm_80_alien_rcopt_dcn_l1_to_l0_dz_bf16",
+        "sm_80_alien_rcopt_dcn_zv_cross_bf16",
+        "sm_80_alien_rcopt_head_bwd_do_tc_bf16",
+        "sm_80_alien_rcopt_head_fwd_tc_bf16",
+        "sm_80_alien_rcopt_lw_attn_bwd_l32_d64_bf16",
+        "sm_80_alien_rcopt_lw_bwd_l32_qkv_bf16",
+        "sm_80_alien_rcopt_lw_fwd_l32_d64_bf16",
+        "sm_80_alien_rcopt_lw_fwd_l32_qkv_bf16",
+        "sm_80_alien_rcopt_lw_head_fwd_l32_qkv_bf16",
+        "sm_80_alien_rcopt_pack_qkv_w_bf16",
+        "sm_80_alien_rcopt_ple_dcn_2l_serve_bf16",
+        "sm_80_alien_rcopt_qkv768_to_bhsd_bf16",
+        "sm_80_alien_rcopt_qkv_3way_v2_bf16",
+        "sm_80_alien_rcopt_unpack_qkv_w_bf16",
         "sm_80_alien_rl_bce_fb_bf16",
         "sm_80_alien_rl_stats_reduce_f32",
         "sm_80_faw_gnorm_s1_bf16",
@@ -183,6 +205,26 @@
         "sm_90_alien_rc_colsum_s2_bf16",
         "sm_90_alien_rc_cross_bwd_none_bf16",
         "sm_90_alien_rc_cross_fwd_none_bf16",
+        "sm_90_alien_rcopt_bce_reduce_t8",
+        "sm_90_alien_rcopt_bce_t8_bf16",
+        "sm_90_alien_rcopt_bhsd_add_to_qkv768_bf16",
+        "sm_90_alien_rcopt_dcn_2l_serve_bf16",
+        "sm_90_alien_rcopt_dcn_db_red_bf16",
+        "sm_90_alien_rcopt_dcn_dz_db_bf16",
+        "sm_90_alien_rcopt_dcn_l1_to_l0_dz_bf16",
+        "sm_90_alien_rcopt_dcn_zv_cross_bf16",
+        "sm_90_alien_rcopt_head_bwd_do_tc_bf16",
+        "sm_90_alien_rcopt_head_fwd_tc_bf16",
+        "sm_90_alien_rcopt_lw_attn_bwd_l32_d64_bf16",
+        "sm_90_alien_rcopt_lw_bwd_l32_qkv_bf16",
+        "sm_90_alien_rcopt_lw_fwd_l32_d64_bf16",
+        "sm_90_alien_rcopt_lw_fwd_l32_qkv_bf16",
+        "sm_90_alien_rcopt_lw_head_fwd_l32_qkv_bf16",
+        "sm_90_alien_rcopt_pack_qkv_w_bf16",
+        "sm_90_alien_rcopt_ple_dcn_2l_serve_bf16",
+        "sm_90_alien_rcopt_qkv768_to_bhsd_bf16",
+        "sm_90_alien_rcopt_qkv_3way_v2_bf16",
+        "sm_90_alien_rcopt_unpack_qkv_w_bf16",
         "sm_90_alien_rl_bce_fb_bf16",
         "sm_90_alien_rl_stats_reduce_f32",
         "sm_90_faw_gnorm_s1_bf16",
@@ -210,8 +252,8 @@
       "sm_count": 108,
       "cg_patch": 0,
       "cert_pass": true,
-      "cert_binary_sha256": "bd787a33ab9202b390d287ae0597bc401d7f4b985919bf060edd3127e43828e9",
-      "rt_binary_sha256": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
+      "cert_binary_sha256": "4fd496ee5f41fb8cda59bf1ef4594f03364b9eb994e67631f4151718e2038ee0",
+      "rt_binary_sha256": "8a9ac57b22a9003ef9fd078afa5b166cee065ffc10f88f918c6c1e6017022752",
       "tools": {
         "memcheck": 0,
         "racecheck": 0,
@@ -238,91 +280,91 @@
         "alien_copied_bytes_per_replay": 5120,
         "trials": 30,
         "reps": 20,
-        "alien_us": 71.004,
-        "alien_p95_us": 82.695,
-        "pt_us": 65.872,
-        "pt_p95_us": 66.451,
+        "alien_us": 47.315,
+        "alien_p95_us": 49.271,
+        "pt_us": 53.332,
+        "pt_p95_us": 53.831,
         "pt_best_arm": "compile_default_cudagraph",
-        "pt_eager_cg_us": 98.666,
+        "pt_eager_cg_us": 79.857,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 98.666,
+            "us": 79.857,
             "round_trials_us": [
-              [99.155, 99.054, 99.04, 99.088, 98.971],
-              [98.952, 98.616, 98.638, 100.17, 98.59],
-              [80.531, 79.744, 79.842, 79.749, 80.037],
-              [98.694, 98.694, 98.694, 98.635, 98.574],
-              [80.008, 79.736, 80.08, 79.899, 79.749],
-              [99.312, 99.371, 99.496, 99.341, 99.219]
+              [80.056, 79.893, 79.861, 79.73, 79.699],
+              [79.997, 79.736, 79.709, 79.747, 79.851],
+              [80.493, 79.979, 79.976, 79.875, 79.842],
+              [80.338, 80.091, 80.286, 80.174, 80.115],
+              [79.933, 79.829, 79.853, 79.811, 79.781],
+              [79.867, 79.611, 79.598, 79.478, 79.552]
             ],
-            "round_medians_us": [99.054, 98.638, 79.842, 98.694, 79.899, 99.341],
+            "round_medians_us": [79.861, 79.747, 79.976, 80.174, 79.829, 79.598],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 65.872,
+            "us": 53.332,
             "round_trials_us": [
-              [66.045, 66.197, 66.234, 66.296, 66.07],
-              [65.882, 66.045, 65.952, 66.221, 65.808],
-              [53.48, 53.36, 53.427, 53.522, 53.464],
-              [65.813, 65.862, 65.907, 65.731, 65.843],
-              [53.731, 53.571, 54.003, 53.371, 53.373],
-              [66.379, 66.603, 66.496, 66.325, 66.395]
+              [53.226, 53.318, 53.294, 53.154, 53.075],
+              [53.466, 53.338, 53.216, 53.322, 53.389],
+              [53.997, 53.846, 53.813, 53.805, 53.805],
+              [53.722, 53.635, 53.675, 53.714, 53.538],
+              [53.454, 53.326, 53.19, 53.226, 53.362],
+              [53.19, 53.085, 53.091, 53.064, 53.029]
             ],
-            "round_medians_us": [66.197, 65.952, 53.464, 65.843, 53.571, 66.395],
+            "round_medians_us": [53.226, 53.338, 53.813, 53.675, 53.326, 53.085],
             "graph_breaks": 0,
             "replay_rel_l2": 0.00472,
             "replay_max_abs": 0.001953
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 90.111,
+            "us": 66.171,
             "round_trials_us": [
-              [90.336, 90.28, 90.307, 90.331, 90.277],
-              [90.302, 90.602, 90.216, 90.306, 89.963],
-              [73.067, 73.005, 72.944, 72.93, 72.978],
-              [90.005, 89.987, 89.894, 89.904, 90.315],
-              [73.178, 72.968, 72.941, 73.091, 73.062],
-              [90.76, 90.821, 90.8, 90.77, 91.043]
+              [66.098, 66.067, 66.083, 65.914, 65.978],
+              [66.354, 66.16, 66.182, 66.29, 66.043],
+              [67.621, 66.84, 66.635, 66.789, 66.869],
+              [66.664, 66.478, 66.509, 66.584, 66.526],
+              [66.213, 66.208, 66.096, 66.099, 66.098],
+              [65.994, 65.846, 65.915, 65.864, 65.835]
             ],
-            "round_medians_us": [90.307, 90.302, 72.978, 89.987, 73.062, 90.8],
+            "round_medians_us": [66.067, 66.182, 66.84, 66.526, 66.099, 65.864],
             "graph_breaks": 0,
             "replay_rel_l2": 0.00455,
             "replay_max_abs": 0.001953
           }
         },
-        "speedup": 0.928,
-        "ci95_lo": 0.746,
-        "ci95_hi": 0.952,
-        "status": "ACTIVE_WIP",
+        "speedup": 1.127,
+        "ci95_lo": 1.113,
+        "ci95_hi": 1.14,
+        "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.00472
+          "logits": 0.004914
         },
-        "max_rel_l2": 0.00472,
-        "alien_trials_us": [71.122, 68.869, 68.725, 70.885, 70.597, 69.118, 68.498, 69.946, 69.547, 69.538, 69.854, 67.64, 68.603, 69.075, 68.549, 70.586, 71.307, 71.494, 75.632, 72.064, 74.722, 71.15, 73.299, 75.096, 74.614, 80.048, 79.314, 83.854, 83.138, 82.154],
-        "pt_trials_us": [66.045, 66.197, 66.234, 66.296, 66.07, 65.882, 66.045, 65.952, 66.221, 65.808, 53.48, 53.36, 53.427, 53.522, 53.464, 65.813, 65.862, 65.907, 65.731, 65.843, 53.731, 53.571, 54.003, 53.371, 53.373, 66.379, 66.603, 66.496, 66.325, 66.395],
+        "max_rel_l2": 0.004914,
+        "alien_trials_us": [48.032, 47.171, 46.554, 48.298, 46.411, 46.765, 48.323, 47.005, 45.976, 49.12, 47.408, 47.574, 47.386, 46.101, 47.243, 47.522, 47.435, 46.406, 46.283, 47.101, 47.411, 46.277, 47.048, 47.053, 46.381, 49.394, 47.974, 47.706, 49.443, 47.59],
+        "pt_trials_us": [53.226, 53.318, 53.294, 53.154, 53.075, 53.466, 53.338, 53.216, 53.322, 53.389, 53.997, 53.846, 53.813, 53.805, 53.805, 53.722, 53.635, 53.675, 53.714, 53.538, 53.454, 53.326, 53.19, 53.226, 53.362, 53.19, 53.085, 53.091, 53.064, 53.029],
         "alien_round_trials_us": [
-          [71.122, 68.869, 68.725, 70.885, 70.597],
-          [69.118, 68.498, 69.946, 69.547, 69.538],
-          [69.854, 67.64, 68.603, 69.075, 68.549],
-          [70.586, 71.307, 71.494, 75.632, 72.064],
-          [74.722, 71.15, 73.299, 75.096, 74.614],
-          [80.048, 79.314, 83.854, 83.138, 82.154]
+          [48.032, 47.171, 46.554, 48.298, 46.411],
+          [46.765, 48.323, 47.005, 45.976, 49.12],
+          [47.408, 47.574, 47.386, 46.101, 47.243],
+          [47.522, 47.435, 46.406, 46.283, 47.101],
+          [47.411, 46.277, 47.048, 47.053, 46.381],
+          [49.394, 47.974, 47.706, 49.443, 47.59]
         ],
         "pt_round_trials_us": [
-          [66.045, 66.197, 66.234, 66.296, 66.07],
-          [65.882, 66.045, 65.952, 66.221, 65.808],
-          [53.48, 53.36, 53.427, 53.522, 53.464],
-          [65.813, 65.862, 65.907, 65.731, 65.843],
-          [53.731, 53.571, 54.003, 53.371, 53.373],
-          [66.379, 66.603, 66.496, 66.325, 66.395]
+          [53.226, 53.318, 53.294, 53.154, 53.075],
+          [53.466, 53.338, 53.216, 53.322, 53.389],
+          [53.997, 53.846, 53.813, 53.805, 53.805],
+          [53.722, 53.635, 53.675, 53.714, 53.538],
+          [53.454, 53.326, 53.19, 53.226, 53.362],
+          [53.19, 53.085, 53.091, 53.064, 53.029]
         ],
-        "alien_round_medians_us": [70.597, 69.538, 68.603, 71.494, 74.614, 82.154],
-        "pt_round_medians_us": [66.197, 65.952, 53.464, 65.843, 53.571, 66.395]
+        "alien_round_medians_us": [47.171, 47.005, 47.386, 47.101, 47.048, 47.974],
+        "pt_round_medians_us": [53.226, 53.338, 53.813, 53.675, 53.326, 53.085]
       },
       {
         "suite": "recsys_e2e",
@@ -340,91 +382,91 @@
         "alien_copied_bytes_per_replay": 20480,
         "trials": 30,
         "reps": 20,
-        "alien_us": 82.036,
-        "alien_p95_us": 98.049,
-        "pt_us": 71.627,
-        "pt_p95_us": 72.124,
+        "alien_us": 54.254,
+        "alien_p95_us": 56.565,
+        "pt_us": 62.142,
+        "pt_p95_us": 62.535,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 119.713,
+        "pt_eager_cg_us": 96.717,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 119.713,
+            "us": 96.717,
             "round_trials_us": [
-              [120.85, 120.802, 120.592, 120.376, 120.725],
-              [120.166, 120.408, 120.227, 120.283, 119.962],
-              [98.046, 97.794, 97.485, 97.384, 97.278],
-              [119.981, 119.744, 119.766, 119.702, 119.578],
-              [98.406, 98.21, 98.206, 97.739, 97.603],
-              [119.978, 119.723, 119.59, 119.622, 119.557]
+              [96.512, 96.752, 96.285, 97.97, 96.459],
+              [96.661, 96.878, 96.539, 96.47, 96.616],
+              [96.826, 96.632, 96.704, 96.576, 96.746],
+              [96.962, 96.845, 96.891, 96.914, 96.885],
+              [96.792, 96.73, 97.597, 96.638, 96.934],
+              [96.63, 96.598, 96.414, 96.859, 96.466]
             ],
-            "round_medians_us": [120.725, 120.227, 97.485, 119.744, 98.206, 119.622],
+            "round_medians_us": [96.512, 96.616, 96.704, 96.891, 96.792, 96.598],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 80.034,
+            "us": 64.349,
             "round_trials_us": [
-              [81.074, 80.403, 80.371, 80.794, 80.546],
-              [80.184, 80.243, 80.173, 80.381, 80.184],
-              [64.933, 64.789, 64.754, 64.755, 65.085],
-              [80.162, 80.158, 79.96, 79.965, 80.456],
-              [64.93, 65.168, 65.149, 65.168, 65.104],
-              [80.157, 80.102, 79.902, 79.949, 79.925]
+              [64.419, 64.211, 64.146, 64.106, 64.362],
+              [64.28, 64.363, 64.344, 64.202, 64.48],
+              [64.435, 64.438, 64.304, 64.277, 64.206],
+              [64.706, 64.52, 64.515, 64.595, 64.771],
+              [64.381, 64.354, 64.424, 64.304, 64.282],
+              [64.203, 64.418, 64.341, 64.286, 64.344]
             ],
-            "round_medians_us": [80.546, 80.184, 64.789, 80.158, 65.149, 79.949],
+            "round_medians_us": [64.211, 64.344, 64.304, 64.595, 64.354, 64.341],
             "graph_breaks": 0,
             "replay_rel_l2": 0.00438,
             "replay_max_abs": 0.002441
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 71.627,
+            "us": 62.142,
             "round_trials_us": [
-              [72.192, 71.99, 72.106, 71.779, 72.048],
-              [72.139, 71.522, 71.87, 71.901, 71.978],
-              [58.099, 58.123, 57.962, 58.064, 58.024],
-              [71.75, 71.691, 71.514, 71.674, 71.586],
-              [58.141, 58.157, 58.062, 58.048, 57.987],
-              [71.894, 71.605, 71.744, 71.626, 71.629]
+              [62.315, 61.898, 62.219, 62.085, 62.4],
+              [62.421, 62.235, 62.546, 62.011, 62.045],
+              [62.341, 62.571, 62.512, 62.235, 62.152],
+              [62.522, 62.291, 62.125, 62.078, 62.134],
+              [62.181, 62.086, 62.138, 62.114, 62.083],
+              [62.102, 61.813, 62.147, 61.848, 61.787]
             ],
-            "round_medians_us": [72.048, 71.901, 58.064, 71.674, 58.062, 71.629],
+            "round_medians_us": [62.219, 62.235, 62.341, 62.134, 62.114, 61.848],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.004383,
-            "replay_max_abs": 0.002441
+            "replay_rel_l2": 0.00443,
+            "replay_max_abs": 0.003906
           }
         },
-        "speedup": 0.873,
-        "ci95_lo": 0.7,
-        "ci95_hi": 0.902,
-        "status": "ACTIVE_WIP",
+        "speedup": 1.145,
+        "ci95_lo": 1.119,
+        "ci95_hi": 1.159,
+        "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.00438
+          "logits": 0.004712
         },
-        "max_rel_l2": 0.00438,
-        "alien_trials_us": [79.842, 79.619, 78.301, 79.205, 82.08, 82.006, 81.074, 80.47, 81.346, 83.131, 78.317, 77.853, 77.778, 78.01, 78.798, 82.066, 82.619, 81.298, 126.347, 102.131, 84.901, 83.549, 81.782, 83.531, 84.013, 93.059, 90.714, 90.934, 88.813, 89.808],
-        "pt_trials_us": [72.192, 71.99, 72.106, 71.779, 72.048, 72.139, 71.522, 71.87, 71.901, 71.978, 58.099, 58.123, 57.962, 58.064, 58.024, 71.75, 71.691, 71.514, 71.674, 71.586, 58.141, 58.157, 58.062, 58.048, 57.987, 71.894, 71.605, 71.744, 71.626, 71.629],
+        "max_rel_l2": 0.004712,
+        "alien_trials_us": [53.726, 53.072, 53.534, 53.288, 54.475, 55.83, 53.675, 53.557, 53.362, 53.875, 55.629, 54.362, 53.779, 56.571, 59.4, 54.429, 53.65, 54.632, 54.278, 54.171, 53.733, 53.013, 54.307, 55.432, 54.229, 55.354, 56.438, 53.72, 55.555, 56.557],
+        "pt_trials_us": [62.315, 61.898, 62.219, 62.085, 62.4, 62.421, 62.235, 62.546, 62.011, 62.045, 62.341, 62.571, 62.512, 62.235, 62.152, 62.522, 62.291, 62.125, 62.078, 62.134, 62.181, 62.086, 62.138, 62.114, 62.083, 62.102, 61.813, 62.147, 61.848, 61.787],
         "alien_round_trials_us": [
-          [79.842, 79.619, 78.301, 79.205, 82.08],
-          [82.006, 81.074, 80.47, 81.346, 83.131],
-          [78.317, 77.853, 77.778, 78.01, 78.798],
-          [82.066, 82.619, 81.298, 126.347, 102.131],
-          [84.901, 83.549, 81.782, 83.531, 84.013],
-          [93.059, 90.714, 90.934, 88.813, 89.808]
+          [53.726, 53.072, 53.534, 53.288, 54.475],
+          [55.83, 53.675, 53.557, 53.362, 53.875],
+          [55.629, 54.362, 53.779, 56.571, 59.4],
+          [54.429, 53.65, 54.632, 54.278, 54.171],
+          [53.733, 53.013, 54.307, 55.432, 54.229],
+          [55.354, 56.438, 53.72, 55.555, 56.557]
         ],
         "pt_round_trials_us": [
-          [72.192, 71.99, 72.106, 71.779, 72.048],
-          [72.139, 71.522, 71.87, 71.901, 71.978],
-          [58.099, 58.123, 57.962, 58.064, 58.024],
-          [71.75, 71.691, 71.514, 71.674, 71.586],
-          [58.141, 58.157, 58.062, 58.048, 57.987],
-          [71.894, 71.605, 71.744, 71.626, 71.629]
+          [62.315, 61.898, 62.219, 62.085, 62.4],
+          [62.421, 62.235, 62.546, 62.011, 62.045],
+          [62.341, 62.571, 62.512, 62.235, 62.152],
+          [62.522, 62.291, 62.125, 62.078, 62.134],
+          [62.181, 62.086, 62.138, 62.114, 62.083],
+          [62.102, 61.813, 62.147, 61.848, 61.787]
         ],
-        "alien_round_medians_us": [79.619, 81.346, 78.01, 82.619, 83.549, 90.714],
-        "pt_round_medians_us": [72.048, 71.901, 58.064, 71.674, 58.062, 71.629]
+        "alien_round_medians_us": [53.534, 53.675, 55.629, 54.278, 54.229, 55.555],
+        "pt_round_medians_us": [62.219, 62.235, 62.341, 62.134, 62.114, 61.848]
       },
       {
         "suite": "recsys_e2e",
@@ -442,91 +484,91 @@
         "alien_copied_bytes_per_replay": 81920,
         "trials": 30,
         "reps": 20,
-        "alien_us": 115.63,
-        "alien_p95_us": 131.163,
-        "pt_us": 122.912,
-        "pt_p95_us": 134.791,
+        "alien_us": 98.901,
+        "alien_p95_us": 104.324,
+        "pt_us": 105.6,
+        "pt_p95_us": 106.088,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 238.537,
+        "pt_eager_cg_us": 193.599,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 238.537,
+            "us": 193.599,
             "round_trials_us": [
-              [239.01, 238.68, 239.224, 239.157, 217.115],
-              [239.034, 238.824, 238.742, 238.787, 239.045],
-              [194.0, 193.838, 193.707, 193.862, 194.216],
-              [239.694, 238.779, 238.354, 238.272, 238.475],
-              [193.885, 193.531, 193.414, 193.918, 193.517],
-              [238.837, 238.661, 238.662, 238.6, 238.267]
+              [194.392, 193.317, 193.805, 193.923, 193.629],
+              [193.558, 193.24, 193.539, 193.87, 193.827],
+              [193.896, 193.566, 193.818, 193.541, 193.72],
+              [193.885, 193.944, 193.57, 193.763, 193.333],
+              [193.688, 194.056, 193.445, 193.669, 193.566],
+              [192.888, 192.739, 193.115, 192.598, 193.205]
             ],
-            "round_medians_us": [239.01, 238.824, 193.862, 238.475, 193.531, 238.661],
+            "round_medians_us": [193.805, 193.558, 193.72, 193.763, 193.669, 192.888],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 133.522,
+            "us": 115.754,
             "round_trials_us": [
-              [120.598, 121.173, 120.714, 120.882, 120.614],
-              [146.397, 146.024, 146.218, 145.87, 146.154],
-              [118.323, 118.286, 117.878, 117.941, 117.862],
-              [146.218, 146.061, 145.958, 145.957, 145.926],
-              [118.184, 118.056, 118.165, 118.47, 118.33],
-              [146.102, 146.165, 146.11, 146.339, 146.074]
+              [115.576, 115.701, 115.926, 115.795, 115.536],
+              [116.926, 116.579, 116.446, 116.421, 116.248],
+              [115.797, 115.803, 115.792, 115.96, 115.906],
+              [115.698, 115.472, 115.965, 115.627, 116.147],
+              [115.715, 115.923, 115.638, 115.584, 115.675],
+              [115.661, 115.35, 115.445, 115.341, 115.347]
             ],
-            "round_medians_us": [120.714, 146.154, 117.941, 145.958, 118.184, 146.11],
+            "round_medians_us": [115.701, 116.446, 115.803, 115.698, 115.675, 115.35],
             "graph_breaks": 0,
             "replay_rel_l2": 0.004542,
             "replay_max_abs": 0.003906
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 122.912,
+            "us": 105.6,
             "round_trials_us": [
-              [111.645, 111.2, 111.128, 111.411, 111.131],
-              [134.834, 134.566, 134.45, 134.739, 135.059],
-              [109.15, 109.029, 109.014, 108.928, 108.819],
-              [134.651, 134.456, 134.179, 134.486, 134.456],
-              [109.061, 108.95, 108.95, 108.989, 108.786],
-              [134.424, 134.354, 134.477, 134.418, 134.498]
+              [105.901, 105.781, 105.675, 105.506, 105.781],
+              [105.934, 105.518, 105.589, 105.614, 105.536],
+              [105.757, 105.646, 105.526, 105.728, 106.285],
+              [105.427, 105.158, 105.376, 105.112, 105.288],
+              [105.632, 105.678, 105.61, 105.571, 105.434],
+              [106.214, 105.619, 105.53, 105.454, 105.451]
             ],
-            "round_medians_us": [111.2, 134.739, 109.014, 134.456, 108.95, 134.424],
+            "round_medians_us": [105.781, 105.589, 105.728, 105.288, 105.61, 105.53],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.00454,
+            "replay_rel_l2": 0.00452,
             "replay_max_abs": 0.003906
           }
         },
-        "speedup": 1.063,
-        "ci95_lo": 0.942,
-        "ci95_hi": 1.17,
-        "status": "TIE",
+        "speedup": 1.068,
+        "ci95_lo": 1.022,
+        "ci95_hi": 1.074,
+        "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.004542
+          "logits": 0.004827
         },
-        "max_rel_l2": 0.004542,
-        "alien_trials_us": [115.45, 115.206, 114.691, 114.437, 114.781, 114.426, 115.909, 115.522, 113.944, 113.469, 113.654, 112.747, 114.363, 112.821, 112.49, 118.178, 117.277, 118.054, 117.64, 118.53, 115.955, 116.12, 115.486, 115.738, 117.189, 129.738, 131.592, 134.106, 129.378, 130.638],
-        "pt_trials_us": [111.645, 111.2, 111.128, 111.411, 111.131, 134.834, 134.566, 134.45, 134.739, 135.059, 109.15, 109.029, 109.014, 108.928, 108.819, 134.651, 134.456, 134.179, 134.486, 134.456, 109.061, 108.95, 108.95, 108.989, 108.786, 134.424, 134.354, 134.477, 134.418, 134.498],
+        "max_rel_l2": 0.004827,
+        "alien_trials_us": [98.096, 99.611, 99.149, 98.89, 99.061, 101.702, 98.434, 98.907, 98.79, 98.181, 99.754, 97.41, 98.896, 97.293, 96.878, 98.682, 96.835, 96.899, 98.52, 99.144, 100.918, 98.398, 97.75, 102.814, 101.731, 103.878, 104.149, 105.397, 104.398, 104.234],
+        "pt_trials_us": [105.901, 105.781, 105.675, 105.506, 105.781, 105.934, 105.518, 105.589, 105.614, 105.536, 105.757, 105.646, 105.526, 105.728, 106.285, 105.427, 105.158, 105.376, 105.112, 105.288, 105.632, 105.678, 105.61, 105.571, 105.434, 106.214, 105.619, 105.53, 105.454, 105.451],
         "alien_round_trials_us": [
-          [115.45, 115.206, 114.691, 114.437, 114.781],
-          [114.426, 115.909, 115.522, 113.944, 113.469],
-          [113.654, 112.747, 114.363, 112.821, 112.49],
-          [118.178, 117.277, 118.054, 117.64, 118.53],
-          [115.955, 116.12, 115.486, 115.738, 117.189],
-          [129.738, 131.592, 134.106, 129.378, 130.638]
+          [98.096, 99.611, 99.149, 98.89, 99.061],
+          [101.702, 98.434, 98.907, 98.79, 98.181],
+          [99.754, 97.41, 98.896, 97.293, 96.878],
+          [98.682, 96.835, 96.899, 98.52, 99.144],
+          [100.918, 98.398, 97.75, 102.814, 101.731],
+          [103.878, 104.149, 105.397, 104.398, 104.234]
         ],
         "pt_round_trials_us": [
-          [111.645, 111.2, 111.128, 111.411, 111.131],
-          [134.834, 134.566, 134.45, 134.739, 135.059],
-          [109.15, 109.029, 109.014, 108.928, 108.819],
-          [134.651, 134.456, 134.179, 134.486, 134.456],
-          [109.061, 108.95, 108.95, 108.989, 108.786],
-          [134.424, 134.354, 134.477, 134.418, 134.498]
+          [105.901, 105.781, 105.675, 105.506, 105.781],
+          [105.934, 105.518, 105.589, 105.614, 105.536],
+          [105.757, 105.646, 105.526, 105.728, 106.285],
+          [105.427, 105.158, 105.376, 105.112, 105.288],
+          [105.632, 105.678, 105.61, 105.571, 105.434],
+          [106.214, 105.619, 105.53, 105.454, 105.451]
         ],
-        "alien_round_medians_us": [114.781, 114.426, 112.821, 118.054, 115.955, 130.638],
-        "pt_round_medians_us": [111.2, 134.739, 109.014, 134.456, 108.95, 134.424]
+        "alien_round_medians_us": [99.061, 98.79, 97.41, 98.52, 100.918, 104.234],
+        "pt_round_medians_us": [105.781, 105.589, 105.728, 105.288, 105.61, 105.53]
       },
       {
         "suite": "recsys_e2e",
@@ -544,101 +586,101 @@
         "alien_copied_bytes_per_replay": 792068,
         "trials": 30,
         "reps": 20,
-        "alien_us": 397.342,
-        "alien_p95_us": 442.619,
-        "pt_us": 341.736,
-        "pt_p95_us": 414.082,
+        "alien_us": 331.57,
+        "alien_p95_us": 337.48,
+        "pt_us": 339.597,
+        "pt_p95_us": 340.518,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 517.423,
+        "pt_eager_cg_us": 510.661,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 517.423,
+            "us": 510.661,
             "round_trials_us": [
-              [523.546, 522.221, 522.416, 523.131, 522.438],
-              [629.125, 629.574, 629.814, 629.902, 629.707],
-              [512.054, 512.624, 511.68, 511.31, 511.877],
-              [628.032, 627.792, 627.781, 627.296, 627.574],
-              [512.29, 512.397, 512.61, 511.354, 511.926],
-              [511.723, 510.518, 510.374, 511.054, 510.792]
+              [510.672, 510.894, 510.48, 510.398, 510.214],
+              [510.63, 509.328, 511.251, 509.698, 509.608],
+              [511.846, 513.475, 511.606, 511.888, 511.702],
+              [510.65, 511.274, 510.794, 509.976, 510.581],
+              [510.614, 511.248, 510.704, 510.853, 510.88],
+              [509.637, 509.709, 510.765, 509.96, 509.638]
             ],
-            "round_medians_us": [522.438, 629.707, 511.877, 627.781, 512.29, 510.792],
+            "round_medians_us": [510.48, 509.698, 511.846, 510.65, 510.853, 509.709],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 375.383,
+            "us": 365.447,
             "round_trials_us": [
-              [377.454, 377.51, 377.757, 377.75, 377.008],
-              [447.899, 448.862, 448.232, 447.022, 447.926],
-              [369.354, 369.334, 369.286, 369.459, 369.606],
-              [453.654, 453.774, 453.208, 453.061, 453.09],
-              [373.758, 370.075, 370.098, 369.822, 370.17],
-              [369.315, 369.256, 369.09, 369.234, 369.949]
+              [381.914, 366.648, 366.307, 366.226, 366.326],
+              [366.648, 365.723, 365.939, 365.586, 365.845],
+              [365.0, 365.128, 364.891, 364.874, 364.96],
+              [364.266, 364.443, 364.362, 364.419, 364.846],
+              [365.25, 365.176, 365.309, 365.013, 365.269],
+              [366.787, 366.184, 365.947, 367.043, 365.738]
             ],
-            "round_medians_us": [377.51, 447.926, 369.354, 453.208, 370.098, 369.256],
+            "round_medians_us": [366.326, 365.845, 364.96, 364.419, 365.25, 366.184],
             "graph_breaks": 0,
             "replay_rel_l2": 0.006777,
             "replay_max_abs": 0.25
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 341.736,
+            "us": 339.597,
             "round_trials_us": [
-              [349.648, 349.149, 348.579, 348.738, 349.149],
-              [414.142, 414.122, 414.032, 413.381, 411.776],
-              [341.643, 341.226, 341.437, 341.808, 341.554],
-              [340.395, 340.093, 339.941, 340.04, 340.194],
-              [341.802, 341.894, 341.669, 342.107, 342.301],
-              [341.131, 340.912, 341.243, 341.658, 340.851]
+              [340.832, 339.96, 339.533, 339.469, 339.536],
+              [340.09, 340.275, 340.717, 340.259, 340.194],
+              [339.032, 338.742, 338.941, 339.659, 339.051],
+              [339.814, 339.963, 339.986, 339.893, 340.064],
+              [339.53, 339.144, 339.682, 339.011, 339.002],
+              [339.242, 339.829, 339.043, 338.826, 338.968]
             ],
-            "round_medians_us": [349.149, 414.032, 341.554, 340.093, 341.894, 341.131],
+            "round_medians_us": [339.536, 340.259, 339.032, 339.963, 339.144, 339.043],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.006779,
+            "replay_rel_l2": 0.006752,
             "replay_max_abs": 0.25
           }
         },
-        "speedup": 0.86,
-        "ci95_lo": 0.801,
-        "ci95_hi": 0.963,
-        "status": "ACTIVE_WIP",
+        "speedup": 1.024,
+        "ci95_lo": 1.01,
+        "ci95_hi": 1.028,
+        "status": "TIE",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "d_b0": 0.004381,
-          "d_b1": 0.004134,
-          "d_u0": 0.001999,
-          "d_u1": 0.002158,
-          "d_v0": 0.001699,
-          "d_v1": 0.001753,
-          "d_wh": 0.002853,
-          "d_wk": 0.006827,
-          "d_wq": 0.00691,
-          "d_wv": 0.00321,
-          "loss": 2e-06
+          "d_b0": 0.004205,
+          "d_b1": 0.00419,
+          "d_u0": 0.002116,
+          "d_u1": 0.002152,
+          "d_v0": 0.001761,
+          "d_v1": 0.001721,
+          "d_wh": 0.0029,
+          "d_wk": 0.006915,
+          "d_wq": 0.006995,
+          "d_wv": 0.003351,
+          "loss": 5e-06
         },
-        "max_rel_l2": 0.00691,
-        "alien_trials_us": [394.133, 393.621, 393.99, 394.174, 391.573, 394.568, 397.454, 393.642, 393.098, 395.187, 392.677, 392.52, 393.944, 392.245, 394.202, 414.296, 405.298, 405.128, 409.042, 408.77, 397.434, 400.181, 401.282, 400.858, 397.251, 440.52, 444.848, 438.083, 440.707, 444.184],
-        "pt_trials_us": [349.648, 349.149, 348.579, 348.738, 349.149, 414.142, 414.122, 414.032, 413.381, 411.776, 341.643, 341.226, 341.437, 341.808, 341.554, 340.395, 340.093, 339.941, 340.04, 340.194, 341.802, 341.894, 341.669, 342.107, 342.301, 341.131, 340.912, 341.243, 341.658, 340.851],
+        "max_rel_l2": 0.006995,
+        "alien_trials_us": [329.291, 329.504, 334.786, 330.914, 327.189, 331.685, 332.274, 331.019, 331.106, 334.781, 331.288, 331.502, 332.39, 331.638, 328.358, 330.226, 332.312, 333.885, 330.578, 331.12, 327.806, 332.398, 333.298, 331.048, 329.402, 337.509, 339.483, 337.259, 337.27, 337.445],
+        "pt_trials_us": [340.832, 339.96, 339.533, 339.469, 339.536, 340.09, 340.275, 340.717, 340.259, 340.194, 339.032, 338.742, 338.941, 339.659, 339.051, 339.814, 339.963, 339.986, 339.893, 340.064, 339.53, 339.144, 339.682, 339.011, 339.002, 339.242, 339.829, 339.043, 338.826, 338.968],
         "alien_round_trials_us": [
-          [394.133, 393.621, 393.99, 394.174, 391.573],
-          [394.568, 397.454, 393.642, 393.098, 395.187],
-          [392.677, 392.52, 393.944, 392.245, 394.202],
-          [414.296, 405.298, 405.128, 409.042, 408.77],
-          [397.434, 400.181, 401.282, 400.858, 397.251],
-          [440.52, 444.848, 438.083, 440.707, 444.184]
+          [329.291, 329.504, 334.786, 330.914, 327.189],
+          [331.685, 332.274, 331.019, 331.106, 334.781],
+          [331.288, 331.502, 332.39, 331.638, 328.358],
+          [330.226, 332.312, 333.885, 330.578, 331.12],
+          [327.806, 332.398, 333.298, 331.048, 329.402],
+          [337.509, 339.483, 337.259, 337.27, 337.445]
         ],
         "pt_round_trials_us": [
-          [349.648, 349.149, 348.579, 348.738, 349.149],
-          [414.142, 414.122, 414.032, 413.381, 411.776],
-          [341.643, 341.226, 341.437, 341.808, 341.554],
-          [340.395, 340.093, 339.941, 340.04, 340.194],
-          [341.802, 341.894, 341.669, 342.107, 342.301],
-          [341.131, 340.912, 341.243, 341.658, 340.851]
+          [340.832, 339.96, 339.533, 339.469, 339.536],
+          [340.09, 340.275, 340.717, 340.259, 340.194],
+          [339.032, 338.742, 338.941, 339.659, 339.051],
+          [339.814, 339.963, 339.986, 339.893, 340.064],
+          [339.53, 339.144, 339.682, 339.011, 339.002],
+          [339.242, 339.829, 339.043, 338.826, 338.968]
         ],
-        "alien_round_medians_us": [393.99, 394.568, 392.677, 408.77, 400.181, 440.707],
-        "pt_round_medians_us": [349.149, 414.032, 341.554, 340.093, 341.894, 341.131]
+        "alien_round_medians_us": [329.504, 331.685, 331.502, 331.12, 331.048, 337.445],
+        "pt_round_medians_us": [339.536, 340.259, 339.032, 339.963, 339.144, 339.043]
       },
       {
         "suite": "recsys_e2e",
@@ -656,101 +698,101 @@
         "alien_copied_bytes_per_replay": 792068,
         "trials": 30,
         "reps": 20,
-        "alien_us": 598.562,
-        "alien_p95_us": 664.107,
-        "pt_us": 546.652,
-        "pt_p95_us": 548.012,
+        "alien_us": 473.349,
+        "alien_p95_us": 478.207,
+        "pt_us": 543.284,
+        "pt_p95_us": 545.232,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 818.57,
+        "pt_eager_cg_us": 816.504,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 818.57,
+            "us": 816.504,
             "round_trials_us": [
-              [833.301, 833.502, 832.474, 832.186, 833.414],
-              [979.419, 979.301, 978.877, 978.675, 977.664],
-              [816.099, 816.84, 816.304, 816.112, 817.189],
-              [817.571, 818.65, 818.123, 819.032, 819.109],
-              [818.194, 819.339, 818.163, 818.49, 817.95],
-              [819.182, 817.846, 817.968, 817.99, 817.995]
+              [817.459, 816.304, 816.251, 815.445, 816.126],
+              [816.414, 816.469, 816.029, 820.298, 819.422],
+              [815.026, 815.093, 815.202, 816.898, 814.635],
+              [817.291, 816.538, 816.659, 815.872, 816.562],
+              [816.672, 818.117, 818.128, 818.741, 818.715],
+              [816.36, 818.075, 817.019, 815.92, 814.8]
             ],
-            "round_medians_us": [833.301, 978.877, 816.304, 818.65, 818.194, 817.99],
+            "round_medians_us": [816.251, 816.469, 815.093, 816.562, 818.128, 816.36],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 606.4,
+            "us": 594.884,
             "round_trials_us": [
-              [605.678, 604.934, 604.446, 604.544, 604.555],
-              [605.787, 605.733, 605.352, 605.475, 605.582],
-              [607.28, 607.558, 607.33, 606.909, 607.277],
-              [606.571, 606.448, 605.757, 605.899, 605.55],
-              [607.93, 607.763, 607.224, 608.275, 607.278],
-              [607.605, 606.394, 606.477, 606.338, 606.406]
+              [595.318, 595.07, 595.355, 595.33, 595.413],
+              [596.592, 596.424, 596.138, 596.166, 595.674],
+              [594.395, 594.616, 594.686, 593.963, 594.931],
+              [594.757, 595.171, 594.846, 594.613, 594.765],
+              [595.269, 594.874, 594.384, 594.37, 594.893],
+              [593.542, 593.77, 594.238, 594.862, 595.6]
             ],
-            "round_medians_us": [604.555, 605.582, 607.28, 605.899, 607.763, 606.406],
+            "round_medians_us": [595.33, 596.166, 594.616, 594.765, 594.874, 594.238],
             "graph_breaks": 0,
             "replay_rel_l2": 0.006452,
             "replay_max_abs": 0.25
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 546.652,
+            "us": 543.284,
             "round_trials_us": [
-              [548.174, 548.134, 547.115, 547.288, 547.862],
-              [546.669, 547.581, 546.173, 545.851, 546.15],
-              [546.061, 545.459, 545.555, 545.522, 545.517],
-              [546.614, 546.659, 546.438, 546.806, 547.459],
-              [547.267, 546.478, 547.534, 546.645, 547.181],
-              [546.744, 545.557, 545.798, 546.16, 546.723]
+              [543.19, 543.19, 542.626, 543.333, 542.589],
+              [542.742, 543.856, 543.875, 543.045, 542.328],
+              [542.866, 543.146, 543.661, 543.219, 542.581],
+              [543.888, 543.738, 543.299, 544.115, 544.296],
+              [543.326, 543.27, 542.824, 543.066, 542.786],
+              [545.613, 544.205, 545.621, 544.56, 544.766]
             ],
-            "round_medians_us": [547.862, 546.173, 545.522, 546.659, 547.181, 546.16],
+            "round_medians_us": [543.19, 543.045, 543.146, 543.888, 543.066, 544.766],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.006455,
+            "replay_rel_l2": 0.006453,
             "replay_max_abs": 0.25
           }
         },
-        "speedup": 0.913,
-        "ci95_lo": 0.864,
-        "ci95_hi": 0.919,
-        "status": "ACTIVE_WIP",
+        "speedup": 1.148,
+        "ci95_lo": 1.144,
+        "ci95_hi": 1.151,
+        "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "d_b0": 0.003699,
-          "d_b1": 0.004043,
-          "d_u0": 0.001916,
-          "d_u1": 0.001869,
-          "d_v0": 0.001387,
-          "d_v1": 0.001524,
-          "d_wh": 0.002474,
-          "d_wk": 0.006445,
-          "d_wq": 0.006487,
-          "d_wv": 0.00288,
+          "d_b0": 0.003563,
+          "d_b1": 0.003914,
+          "d_u0": 0.002005,
+          "d_u1": 0.001863,
+          "d_v0": 0.001447,
+          "d_v1": 0.00152,
+          "d_wh": 0.002604,
+          "d_wk": 0.006552,
+          "d_wq": 0.006576,
+          "d_wv": 0.003035,
           "loss": 2e-06
         },
-        "max_rel_l2": 0.006487,
-        "alien_trials_us": [594.838, 594.286, 597.19, 595.912, 595.784, 594.245, 594.546, 595.136, 594.592, 593.218, 592.76, 595.48, 592.79, 595.594, 592.458, 606.635, 607.699, 607.622, 607.147, 606.512, 601.048, 601.334, 602.902, 601.109, 599.934, 666.208, 660.669, 657.853, 661.539, 666.245],
-        "pt_trials_us": [548.174, 548.134, 547.115, 547.288, 547.862, 546.669, 547.581, 546.173, 545.851, 546.15, 546.061, 545.459, 545.555, 545.522, 545.517, 546.614, 546.659, 546.438, 546.806, 547.459, 547.267, 546.478, 547.534, 546.645, 547.181, 546.744, 545.557, 545.798, 546.16, 546.723],
+        "max_rel_l2": 0.006576,
+        "alien_trials_us": [471.829, 474.838, 473.414, 469.89, 470.211, 472.115, 473.283, 474.347, 471.893, 470.797, 474.243, 473.131, 475.685, 472.853, 472.123, 473.538, 471.862, 472.629, 470.125, 471.082, 475.294, 475.294, 474.352, 478.037, 478.346, 474.157, 476.01, 479.704, 473.85, 473.083],
+        "pt_trials_us": [543.19, 543.19, 542.626, 543.333, 542.589, 542.742, 543.856, 543.875, 543.045, 542.328, 542.866, 543.146, 543.661, 543.219, 542.581, 543.888, 543.738, 543.299, 544.115, 544.296, 543.326, 543.27, 542.824, 543.066, 542.786, 545.613, 544.205, 545.621, 544.56, 544.766],
         "alien_round_trials_us": [
-          [594.838, 594.286, 597.19, 595.912, 595.784],
-          [594.245, 594.546, 595.136, 594.592, 593.218],
-          [592.76, 595.48, 592.79, 595.594, 592.458],
-          [606.635, 607.699, 607.622, 607.147, 606.512],
-          [601.048, 601.334, 602.902, 601.109, 599.934],
-          [666.208, 660.669, 657.853, 661.539, 666.245]
+          [471.829, 474.838, 473.414, 469.89, 470.211],
+          [472.115, 473.283, 474.347, 471.893, 470.797],
+          [474.243, 473.131, 475.685, 472.853, 472.123],
+          [473.538, 471.862, 472.629, 470.125, 471.082],
+          [475.294, 475.294, 474.352, 478.037, 478.346],
+          [474.157, 476.01, 479.704, 473.85, 473.083]
         ],
         "pt_round_trials_us": [
-          [548.174, 548.134, 547.115, 547.288, 547.862],
-          [546.669, 547.581, 546.173, 545.851, 546.15],
-          [546.061, 545.459, 545.555, 545.522, 545.517],
-          [546.614, 546.659, 546.438, 546.806, 547.459],
-          [547.267, 546.478, 547.534, 546.645, 547.181],
-          [546.744, 545.557, 545.798, 546.16, 546.723]
+          [543.19, 543.19, 542.626, 543.333, 542.589],
+          [542.742, 543.856, 543.875, 543.045, 542.328],
+          [542.866, 543.146, 543.661, 543.219, 542.581],
+          [543.888, 543.738, 543.299, 544.115, 544.296],
+          [543.326, 543.27, 542.824, 543.066, 542.786],
+          [545.613, 544.205, 545.621, 544.56, 544.766]
         ],
-        "alien_round_medians_us": [595.784, 594.546, 592.79, 607.147, 601.109, 661.539],
-        "pt_round_medians_us": [547.862, 546.173, 545.522, 546.659, 547.181, 546.16]
+        "alien_round_medians_us": [471.829, 472.115, 473.131, 471.862, 475.294, 474.157],
+        "pt_round_medians_us": [543.19, 543.045, 543.146, 543.888, 543.066, 544.766]
       }
     ],
     "recsys_fullstack": [
@@ -770,91 +812,91 @@
         "alien_copied_bytes_per_replay": 5120,
         "trials": 30,
         "reps": 20,
-        "alien_us": 107.953,
-        "alien_p95_us": 110.617,
-        "pt_us": 104.587,
-        "pt_p95_us": 105.231,
+        "alien_us": 91.196,
+        "alien_p95_us": 96.271,
+        "pt_us": 104.614,
+        "pt_p95_us": 105.018,
         "pt_best_arm": "compile_default_cudagraph",
-        "pt_eager_cg_us": 136.566,
+        "pt_eager_cg_us": 136.486,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 136.566,
+            "us": 136.486,
             "round_trials_us": [
-              [137.133, 136.794, 136.483, 136.155, 135.822],
-              [136.869, 136.8, 136.79, 136.117, 135.749],
-              [136.917, 136.898, 136.584, 136.114, 135.76],
-              [136.453, 136.44, 136.39, 136.042, 135.558],
-              [136.909, 136.806, 136.557, 136.23, 135.864],
-              [137.198, 136.864, 137.17, 137.234, 136.576]
+              [137.008, 137.013, 136.675, 136.221, 135.87],
+              [136.338, 136.243, 136.152, 135.978, 135.954],
+              [137.285, 137.003, 136.517, 136.422, 135.997],
+              [137.31, 136.978, 136.912, 136.213, 136.373],
+              [137.002, 137.008, 136.939, 136.275, 136.387],
+              [137.005, 136.842, 136.554, 136.456, 136.08]
             ],
-            "round_medians_us": [136.483, 136.79, 136.584, 136.39, 136.557, 137.17],
+            "round_medians_us": [136.675, 136.152, 136.517, 136.912, 136.939, 136.554],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 104.587,
+            "us": 104.614,
             "round_trials_us": [
-              [104.742, 104.587, 104.558, 104.499, 104.555],
-              [104.64, 104.584, 104.472, 104.454, 104.494],
-              [105.235, 104.946, 104.642, 104.61, 104.902],
-              [104.741, 104.622, 104.39, 104.485, 104.342],
-              [104.586, 104.462, 104.466, 104.36, 104.317],
-              [105.227, 105.128, 105.27, 104.898, 104.68]
+              [104.762, 104.707, 104.606, 104.658, 104.696],
+              [104.608, 104.619, 104.499, 104.531, 104.422],
+              [104.456, 104.323, 104.53, 104.515, 104.459],
+              [104.597, 104.747, 104.757, 105.261, 105.227],
+              [104.662, 104.709, 104.546, 104.501, 104.622],
+              [104.686, 104.638, 104.474, 104.758, 104.501]
             ],
-            "round_medians_us": [104.558, 104.494, 104.902, 104.485, 104.462, 105.128],
+            "round_medians_us": [104.696, 104.531, 104.459, 104.757, 104.622, 104.638],
             "graph_breaks": 0,
             "replay_rel_l2": 0.007441,
             "replay_max_abs": 0.003906
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 116.703,
+            "us": 121.023,
             "round_trials_us": [
-              [116.829, 116.734, 116.805, 116.898, 116.722],
-              [116.634, 116.493, 116.557, 116.402, 116.491],
-              [116.995, 117.11, 116.683, 116.682, 116.485],
-              [116.782, 117.067, 117.904, 116.563, 116.461],
-              [116.59, 116.594, 116.614, 116.442, 116.445],
-              [117.72, 118.459, 117.347, 118.149, 117.102]
+              [121.019, 121.114, 120.957, 121.006, 121.051],
+              [121.066, 121.186, 120.83, 121.061, 120.917],
+              [121.024, 120.966, 121.136, 120.963, 121.07],
+              [121.309, 120.949, 121.085, 121.28, 121.195],
+              [121.022, 120.856, 120.926, 121.019, 120.954],
+              [121.123, 121.002, 120.99, 121.08, 121.045]
             ],
-            "round_medians_us": [116.805, 116.493, 116.683, 116.782, 116.59, 117.72],
+            "round_medians_us": [121.019, 121.061, 121.024, 121.195, 120.954, 121.045],
             "graph_breaks": 0,
             "replay_rel_l2": 0.007413,
             "replay_max_abs": 0.004883
           }
         },
-        "speedup": 0.969,
-        "ci95_lo": 0.96,
-        "ci95_hi": 0.984,
-        "status": "ACTIVE_WIP",
+        "speedup": 1.147,
+        "ci95_lo": 1.138,
+        "ci95_hi": 1.156,
+        "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.006563
+          "logits": 0.007228
         },
-        "max_rel_l2": 0.006563,
-        "alien_trials_us": [107.827, 107.464, 105.691, 108.928, 105.622, 110.774, 107.778, 107.958, 109.403, 107.574, 108.392, 107.227, 107.453, 106.259, 106.187, 104.87, 104.563, 106.285, 105.995, 109.526, 109.219, 108.434, 109.424, 107.949, 108.917, 108.643, 108.835, 111.131, 108.098, 110.426],
-        "pt_trials_us": [104.742, 104.587, 104.558, 104.499, 104.555, 104.64, 104.584, 104.472, 104.454, 104.494, 105.235, 104.946, 104.642, 104.61, 104.902, 104.741, 104.622, 104.39, 104.485, 104.342, 104.586, 104.462, 104.466, 104.36, 104.317, 105.227, 105.128, 105.27, 104.898, 104.68],
+        "max_rel_l2": 0.007228,
+        "alien_trials_us": [92.022, 92.144, 91.84, 91.496, 92.234, 91.622, 89.654, 89.496, 91.101, 96.693, 91.365, 90.507, 90.178, 89.437, 88.837, 96.814, 95.755, 95.358, 91.291, 90.371, 91.026, 92.008, 91.032, 90.837, 89.184, 91.629, 93.147, 90.998, 89.856, 90.394],
+        "pt_trials_us": [104.762, 104.707, 104.606, 104.658, 104.696, 104.608, 104.619, 104.499, 104.531, 104.422, 104.456, 104.323, 104.53, 104.515, 104.459, 104.597, 104.747, 104.757, 105.261, 105.227, 104.662, 104.709, 104.546, 104.501, 104.622, 104.686, 104.638, 104.474, 104.758, 104.501],
         "alien_round_trials_us": [
-          [107.827, 107.464, 105.691, 108.928, 105.622],
-          [110.774, 107.778, 107.958, 109.403, 107.574],
-          [108.392, 107.227, 107.453, 106.259, 106.187],
-          [104.87, 104.563, 106.285, 105.995, 109.526],
-          [109.219, 108.434, 109.424, 107.949, 108.917],
-          [108.643, 108.835, 111.131, 108.098, 110.426]
+          [92.022, 92.144, 91.84, 91.496, 92.234],
+          [91.622, 89.654, 89.496, 91.101, 96.693],
+          [91.365, 90.507, 90.178, 89.437, 88.837],
+          [96.814, 95.755, 95.358, 91.291, 90.371],
+          [91.026, 92.008, 91.032, 90.837, 89.184],
+          [91.629, 93.147, 90.998, 89.856, 90.394]
         ],
         "pt_round_trials_us": [
-          [104.742, 104.587, 104.558, 104.499, 104.555],
-          [104.64, 104.584, 104.472, 104.454, 104.494],
-          [105.235, 104.946, 104.642, 104.61, 104.902],
-          [104.741, 104.622, 104.39, 104.485, 104.342],
-          [104.586, 104.462, 104.466, 104.36, 104.317],
-          [105.227, 105.128, 105.27, 104.898, 104.68]
+          [104.762, 104.707, 104.606, 104.658, 104.696],
+          [104.608, 104.619, 104.499, 104.531, 104.422],
+          [104.456, 104.323, 104.53, 104.515, 104.459],
+          [104.597, 104.747, 104.757, 105.261, 105.227],
+          [104.662, 104.709, 104.546, 104.501, 104.622],
+          [104.686, 104.638, 104.474, 104.758, 104.501]
         ],
-        "alien_round_medians_us": [107.464, 107.958, 107.227, 105.995, 108.917, 108.835],
-        "pt_round_medians_us": [104.558, 104.494, 104.902, 104.485, 104.462, 105.128]
+        "alien_round_medians_us": [92.022, 91.101, 90.178, 95.358, 91.026, 90.998],
+        "pt_round_medians_us": [104.696, 104.531, 104.459, 104.757, 104.622, 104.638]
       },
       {
         "suite": "recsys_fullstack",
@@ -872,91 +914,91 @@
         "alien_copied_bytes_per_replay": 20480,
         "trials": 30,
         "reps": 20,
-        "alien_us": 153.008,
-        "alien_p95_us": 157.37,
-        "pt_us": 177.924,
-        "pt_p95_us": 178.557,
+        "alien_us": 140.827,
+        "alien_p95_us": 144.622,
+        "pt_us": 191.899,
+        "pt_p95_us": 192.426,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 239.092,
+        "pt_eager_cg_us": 239.135,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 239.092,
+            "us": 239.135,
             "round_trials_us": [
-              [239.336, 239.222, 239.171, 239.259, 239.245],
-              [239.418, 239.275, 238.933, 239.253, 238.942],
-              [239.096, 238.906, 239.021, 239.192, 238.979],
-              [239.088, 238.928, 239.005, 238.893, 238.776],
-              [238.808, 238.805, 238.712, 238.699, 238.896],
-              [239.746, 239.486, 239.267, 240.101, 241.248]
+              [239.166, 239.309, 239.006, 239.093, 239.099],
+              [239.557, 239.717, 239.498, 239.688, 239.248],
+              [239.115, 239.078, 239.48, 239.362, 239.154],
+              [238.573, 238.334, 238.485, 238.398, 239.338],
+              [238.674, 238.96, 238.41, 238.272, 238.274],
+              [239.322, 239.381, 239.427, 239.322, 239.054]
             ],
-            "round_medians_us": [239.245, 239.253, 239.021, 238.928, 238.805, 239.746],
+            "round_medians_us": [239.099, 239.557, 239.154, 238.485, 238.41, 239.322],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 199.49,
+            "us": 199.126,
             "round_trials_us": [
-              [199.466, 199.522, 199.52, 199.397, 199.424],
-              [199.565, 199.357, 199.179, 199.15, 199.082],
-              [199.629, 199.981, 199.699, 199.477, 199.194],
-              [200.107, 199.638, 199.27, 199.448, 199.856],
-              [199.502, 199.051, 199.174, 199.477, 199.254],
-              [202.232, 201.19, 201.336, 200.789, 201.106]
+              [199.136, 199.152, 199.067, 198.973, 198.984],
+              [199.33, 199.181, 199.253, 199.067, 199.459],
+              [199.216, 198.955, 199.075, 199.93, 199.243],
+              [199.176, 199.408, 199.221, 199.117, 198.787],
+              [198.91, 198.944, 199.174, 199.251, 198.891],
+              [199.11, 199.008, 199.045, 199.334, 198.933]
             ],
-            "round_medians_us": [199.466, 199.179, 199.629, 199.638, 199.254, 201.19],
+            "round_medians_us": [199.067, 199.253, 199.216, 199.176, 198.944, 199.045],
             "graph_breaks": 0,
             "replay_rel_l2": 0.007153,
             "replay_max_abs": 0.003906
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 177.924,
+            "us": 191.899,
             "round_trials_us": [
-              [178.091, 177.709, 177.933, 178.048, 177.997],
-              [177.402, 177.419, 177.618, 177.262, 177.43],
-              [177.534, 177.387, 177.75, 177.811, 177.517],
-              [178.208, 178.331, 178.507, 178.405, 178.411],
-              [177.915, 178.182, 177.741, 177.915, 177.826],
-              [178.429, 178.397, 178.598, 179.322, 178.448]
+              [192.787, 192.443, 192.086, 192.054, 191.771],
+              [192.405, 192.118, 192.117, 192.264, 192.08],
+              [191.83, 192.106, 192.205, 192.187, 191.92],
+              [191.424, 191.403, 191.752, 191.603, 191.747],
+              [191.403, 191.2, 191.101, 191.526, 191.098],
+              [192.158, 191.643, 191.84, 191.962, 191.878]
             ],
-            "round_medians_us": [177.997, 177.419, 177.534, 178.405, 177.915, 178.448],
+            "round_medians_us": [192.086, 192.118, 192.106, 191.603, 191.2, 191.878],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.007161,
-            "replay_max_abs": 0.003906
+            "replay_rel_l2": 0.007073,
+            "replay_max_abs": 0.004883
           }
         },
-        "speedup": 1.163,
-        "ci95_lo": 1.152,
-        "ci95_hi": 1.169,
+        "speedup": 1.363,
+        "ci95_lo": 1.35,
+        "ci95_hi": 1.373,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.006408
+          "logits": 0.007146
         },
-        "max_rel_l2": 0.006408,
-        "alien_trials_us": [152.445, 152.522, 152.429, 153.422, 152.142, 153.71, 152.92, 154.117, 156.286, 152.926, 151.874, 151.896, 152.547, 152.877, 153.699, 151.944, 152.555, 152.44, 152.595, 150.384, 155.014, 155.128, 154.36, 154.616, 153.09, 154.323, 153.878, 157.456, 157.266, 157.8],
-        "pt_trials_us": [178.091, 177.709, 177.933, 178.048, 177.997, 177.402, 177.419, 177.618, 177.262, 177.43, 177.534, 177.387, 177.75, 177.811, 177.517, 178.208, 178.331, 178.507, 178.405, 178.411, 177.915, 178.182, 177.741, 177.915, 177.826, 178.429, 178.397, 178.598, 179.322, 178.448],
+        "max_rel_l2": 0.007146,
+        "alien_trials_us": [141.192, 142.925, 139.507, 140.494, 136.75, 138.866, 139.054, 145.408, 139.998, 138.832, 140.827, 140.826, 140.552, 139.158, 139.827, 144.109, 140.731, 143.317, 142.493, 140.55, 140.187, 140.749, 141.114, 142.662, 143.176, 140.995, 140.915, 142.074, 141.062, 145.042],
+        "pt_trials_us": [192.787, 192.443, 192.086, 192.054, 191.771, 192.405, 192.118, 192.117, 192.264, 192.08, 191.83, 192.106, 192.205, 192.187, 191.92, 191.424, 191.403, 191.752, 191.603, 191.747, 191.403, 191.2, 191.101, 191.526, 191.098, 192.158, 191.643, 191.84, 191.962, 191.878],
         "alien_round_trials_us": [
-          [152.445, 152.522, 152.429, 153.422, 152.142],
-          [153.71, 152.92, 154.117, 156.286, 152.926],
-          [151.874, 151.896, 152.547, 152.877, 153.699],
-          [151.944, 152.555, 152.44, 152.595, 150.384],
-          [155.014, 155.128, 154.36, 154.616, 153.09],
-          [154.323, 153.878, 157.456, 157.266, 157.8]
+          [141.192, 142.925, 139.507, 140.494, 136.75],
+          [138.866, 139.054, 145.408, 139.998, 138.832],
+          [140.827, 140.826, 140.552, 139.158, 139.827],
+          [144.109, 140.731, 143.317, 142.493, 140.55],
+          [140.187, 140.749, 141.114, 142.662, 143.176],
+          [140.995, 140.915, 142.074, 141.062, 145.042]
         ],
         "pt_round_trials_us": [
-          [178.091, 177.709, 177.933, 178.048, 177.997],
-          [177.402, 177.419, 177.618, 177.262, 177.43],
-          [177.534, 177.387, 177.75, 177.811, 177.517],
-          [178.208, 178.331, 178.507, 178.405, 178.411],
-          [177.915, 178.182, 177.741, 177.915, 177.826],
-          [178.429, 178.397, 178.598, 179.322, 178.448]
+          [192.787, 192.443, 192.086, 192.054, 191.771],
+          [192.405, 192.118, 192.117, 192.264, 192.08],
+          [191.83, 192.106, 192.205, 192.187, 191.92],
+          [191.424, 191.403, 191.752, 191.603, 191.747],
+          [191.403, 191.2, 191.101, 191.526, 191.098],
+          [192.158, 191.643, 191.84, 191.962, 191.878]
         ],
-        "alien_round_medians_us": [152.445, 153.71, 152.547, 152.44, 154.616, 157.266],
-        "pt_round_medians_us": [177.997, 177.419, 177.534, 178.405, 177.915, 178.448]
+        "alien_round_medians_us": [140.494, 139.054, 140.552, 142.493, 141.114, 141.062],
+        "pt_round_medians_us": [192.086, 192.118, 192.106, 191.603, 191.2, 191.878]
       },
       {
         "suite": "recsys_fullstack",
@@ -974,91 +1016,91 @@
         "alien_copied_bytes_per_replay": 81920,
         "trials": 30,
         "reps": 20,
-        "alien_us": 321.954,
-        "alien_p95_us": 328.842,
-        "pt_us": 469.348,
-        "pt_p95_us": 470.458,
+        "alien_us": 314.317,
+        "alien_p95_us": 322.393,
+        "pt_us": 451.431,
+        "pt_p95_us": 452.344,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 637.813,
+        "pt_eager_cg_us": 636.356,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 637.813,
+            "us": 636.356,
             "round_trials_us": [
-              [638.16, 637.499, 637.195, 637.712, 637.043],
-              [637.915, 637.203, 637.56, 638.032, 637.946],
-              [638.282, 638.251, 639.392, 638.97, 638.453],
-              [638.95, 639.083, 638.472, 638.507, 639.11],
-              [637.136, 636.939, 637.47, 637.976, 636.875],
-              [637.053, 636.717, 636.363, 636.67, 636.678]
+              [637.669, 636.907, 636.237, 636.186, 636.155],
+              [636.813, 637.594, 637.406, 636.152, 637.134],
+              [636.211, 636.283, 636.088, 635.851, 636.402],
+              [636.61, 637.243, 637.323, 637.371, 637.186],
+              [636.445, 636.734, 636.309, 636.058, 636.691],
+              [636.227, 635.899, 635.944, 635.645, 635.856]
             ],
-            "round_medians_us": [637.499, 637.915, 638.453, 638.95, 637.136, 636.678],
+            "round_medians_us": [636.237, 637.134, 636.211, 637.243, 636.445, 635.899],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 560.956,
+            "us": 558.082,
             "round_trials_us": [
-              [561.227, 560.883, 560.982, 561.522, 560.882],
-              [562.027, 561.853, 560.381, 560.534, 560.574],
-              [561.424, 560.97, 560.779, 560.643, 561.07],
-              [561.682, 561.005, 561.411, 561.352, 561.195],
-              [561.821, 560.659, 560.485, 560.373, 560.165],
-              [562.45, 560.491, 560.942, 560.742, 560.195]
+              [557.797, 557.85, 557.565, 557.786, 557.531],
+              [558.435, 558.982, 558.498, 558.51, 558.526],
+              [557.742, 558.018, 558.042, 557.234, 557.285],
+              [558.374, 557.965, 558.272, 558.712, 558.325],
+              [558.654, 558.056, 558.046, 557.602, 558.154],
+              [558.107, 558.499, 559.186, 557.646, 558.202]
             ],
-            "round_medians_us": [560.982, 560.574, 560.97, 561.352, 560.485, 560.742],
+            "round_medians_us": [557.786, 558.51, 557.742, 558.325, 558.056, 558.202],
             "graph_breaks": 0,
             "replay_rel_l2": 0.007024,
             "replay_max_abs": 0.005859
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 469.348,
+            "us": 451.431,
             "round_trials_us": [
-              [468.952, 468.694, 468.616, 469.264, 468.859],
-              [470.632, 469.656, 469.301, 468.96, 468.877],
-              [469.496, 469.512, 469.477, 469.344, 469.021],
-              [470.246, 469.605, 469.877, 469.786, 470.046],
-              [469.92, 469.016, 469.352, 469.832, 472.416],
-              [469.394, 469.298, 469.266, 468.99, 469.288]
+              [451.624, 451.424, 451.112, 451.235, 451.142],
+              [451.034, 452.037, 452.398, 451.382, 451.949],
+              [450.981, 451.09, 451.438, 451.912, 451.539],
+              [451.667, 452.184, 452.08, 452.008, 453.59],
+              [451.258, 450.829, 451.114, 451.128, 451.205],
+              [452.277, 451.038, 451.674, 451.573, 451.008]
             ],
-            "round_medians_us": [468.859, 469.301, 469.477, 469.877, 469.832, 469.288],
+            "round_medians_us": [451.235, 451.949, 451.438, 452.08, 451.128, 451.573],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.007029,
+            "replay_rel_l2": 0.006956,
             "replay_max_abs": 0.005859
           }
         },
-        "speedup": 1.458,
-        "ci95_lo": 1.452,
-        "ci95_hi": 1.467,
+        "speedup": 1.436,
+        "ci95_lo": 1.413,
+        "ci95_hi": 1.439,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "logits": 0.00615
+          "logits": 0.007301
         },
-        "max_rel_l2": 0.00615,
-        "alien_trials_us": [319.422, 320.645, 319.794, 318.52, 319.158, 325.002, 321.562, 322.734, 325.23, 322.896, 321.925, 319.758, 320.016, 320.68, 318.712, 328.522, 329.104, 322.371, 323.205, 324.898, 322.914, 321.982, 321.509, 322.946, 318.893, 321.992, 319.418, 320.312, 328.144, 329.28],
-        "pt_trials_us": [468.952, 468.694, 468.616, 469.264, 468.859, 470.632, 469.656, 469.301, 468.96, 468.877, 469.496, 469.512, 469.477, 469.344, 469.021, 470.246, 469.605, 469.877, 469.786, 470.046, 469.92, 469.016, 469.352, 469.832, 472.416, 469.394, 469.298, 469.266, 468.99, 469.288],
+        "max_rel_l2": 0.007301,
+        "alien_trials_us": [314.814, 313.624, 313.358, 314.726, 313.835, 314.4, 314.845, 311.56, 313.402, 314.234, 313.741, 314.008, 313.637, 313.082, 313.874, 319.594, 320.112, 319.528, 320.363, 322.251, 323.685, 318.682, 319.448, 322.509, 317.774, 314.419, 313.688, 313.896, 312.597, 312.494],
+        "pt_trials_us": [451.624, 451.424, 451.112, 451.235, 451.142, 451.034, 452.037, 452.398, 451.382, 451.949, 450.981, 451.09, 451.438, 451.912, 451.539, 451.667, 452.184, 452.08, 452.008, 453.59, 451.258, 450.829, 451.114, 451.128, 451.205, 452.277, 451.038, 451.674, 451.573, 451.008],
         "alien_round_trials_us": [
-          [319.422, 320.645, 319.794, 318.52, 319.158],
-          [325.002, 321.562, 322.734, 325.23, 322.896],
-          [321.925, 319.758, 320.016, 320.68, 318.712],
-          [328.522, 329.104, 322.371, 323.205, 324.898],
-          [322.914, 321.982, 321.509, 322.946, 318.893],
-          [321.992, 319.418, 320.312, 328.144, 329.28]
+          [314.814, 313.624, 313.358, 314.726, 313.835],
+          [314.4, 314.845, 311.56, 313.402, 314.234],
+          [313.741, 314.008, 313.637, 313.082, 313.874],
+          [319.594, 320.112, 319.528, 320.363, 322.251],
+          [323.685, 318.682, 319.448, 322.509, 317.774],
+          [314.419, 313.688, 313.896, 312.597, 312.494]
         ],
         "pt_round_trials_us": [
-          [468.952, 468.694, 468.616, 469.264, 468.859],
-          [470.632, 469.656, 469.301, 468.96, 468.877],
-          [469.496, 469.512, 469.477, 469.344, 469.021],
-          [470.246, 469.605, 469.877, 469.786, 470.046],
-          [469.92, 469.016, 469.352, 469.832, 472.416],
-          [469.394, 469.298, 469.266, 468.99, 469.288]
+          [451.624, 451.424, 451.112, 451.235, 451.142],
+          [451.034, 452.037, 452.398, 451.382, 451.949],
+          [450.981, 451.09, 451.438, 451.912, 451.539],
+          [451.667, 452.184, 452.08, 452.008, 453.59],
+          [451.258, 450.829, 451.114, 451.128, 451.205],
+          [452.277, 451.038, 451.674, 451.573, 451.008]
         ],
-        "alien_round_medians_us": [319.422, 322.896, 320.016, 324.898, 321.982, 321.992],
-        "pt_round_medians_us": [468.859, 469.301, 469.477, 469.877, 469.832, 469.288]
+        "alien_round_medians_us": [313.835, 314.234, 313.741, 320.112, 319.448, 313.688],
+        "pt_round_medians_us": [451.235, 451.949, 451.438, 452.08, 451.128, 451.573]
       },
       {
         "suite": "recsys_fullstack",
@@ -1076,99 +1118,99 @@
         "alien_copied_bytes_per_replay": 109282820,
         "trials": 30,
         "reps": 20,
-        "alien_us": 1017.32,
-        "alien_p95_us": 1032.533,
-        "pt_us": 1164.32,
-        "pt_p95_us": 1165.915,
+        "alien_us": 1010.817,
+        "alien_p95_us": 1017.639,
+        "pt_us": 1201.627,
+        "pt_p95_us": 1203.201,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 1421.92,
+        "pt_eager_cg_us": 1419.709,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 1421.92,
+            "us": 1419.709,
             "round_trials_us": [
-              [1422.546, 1421.779, 1422.526, 1422.114, 1422.062],
-              [1421.462, 1421.517, 1420.904, 1420.493, 1420.432],
-              [1422.394, 1425.28, 1420.973, 1421.15, 1421.728],
-              [1421.325, 1423.926, 1421.354, 1420.416, 1418.918],
-              [1422.61, 1422.79, 1422.142, 1422.87, 1421.174],
-              [1420.766, 1422.995, 1425.09, 1423.304, 1423.779]
+              [1419.259, 1420.038, 1419.25, 1419.555, 1419.594],
+              [1420.85, 1420.818, 1419.006, 1420.458, 1420.488],
+              [1417.054, 1419.238, 1419.288, 1420.666, 1418.387],
+              [1419.285, 1419.824, 1419.938, 1420.747, 1420.405],
+              [1420.352, 1417.896, 1417.474, 1416.267, 1418.514],
+              [1419.864, 1419.494, 1419.875, 1420.182, 1420.437]
             ],
-            "round_medians_us": [1422.114, 1420.904, 1421.728, 1421.325, 1422.61, 1423.304],
+            "round_medians_us": [1419.555, 1420.488, 1419.238, 1419.938, 1417.896, 1419.875],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 1291.808,
+            "us": 1291.216,
             "round_trials_us": [
-              [1292.634, 1292.206, 1292.555, 1292.669, 1292.81],
-              [1292.259, 1292.525, 1291.566, 1290.962, 1291.072],
-              [1292.4, 1291.027, 1290.933, 1290.714, 1290.795],
-              [1290.893, 1291.112, 1290.725, 1290.038, 1290.138],
-              [1292.594, 1291.992, 1292.419, 1292.202, 1293.112],
-              [1292.013, 1291.456, 1291.624, 1291.318, 1292.077]
+              [1290.074, 1291.41, 1290.322, 1289.936, 1290.71],
+              [1292.05, 1291.638, 1290.778, 1291.221, 1290.475],
+              [1291.603, 1291.658, 1291.21, 1289.472, 1290.229],
+              [1290.501, 1290.637, 1290.102, 1290.485, 1290.034],
+              [1292.592, 1291.538, 1292.379, 1292.49, 1292.402],
+              [1291.827, 1291.85, 1291.422, 1291.678, 1289.778]
             ],
-            "round_medians_us": [1292.634, 1291.566, 1290.933, 1290.725, 1292.419, 1291.624],
+            "round_medians_us": [1290.322, 1291.221, 1291.21, 1290.485, 1292.402, 1291.678],
             "graph_breaks": 0,
             "replay_rel_l2": 0.006927,
             "replay_max_abs": 0.09375
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 1164.32,
+            "us": 1201.627,
             "round_trials_us": [
-              [1163.178, 1162.53, 1162.674, 1162.744, 1163.43],
-              [1166.002, 1164.942, 1163.733, 1164.429, 1164.486],
-              [1165.266, 1164.669, 1164.414, 1163.52, 1164.488],
-              [1162.803, 1162.421, 1162.992, 1163.288, 1162.858],
-              [1163.875, 1162.674, 1165.397, 1164.226, 1164.598],
-              [1165.808, 1167.006, 1165.131, 1164.669, 1164.968]
+              [1200.323, 1201.04, 1200.514, 1201.542, 1200.598],
+              [1201.464, 1201.146, 1203.317, 1201.522, 1202.664],
+              [1202.915, 1202.226, 1202.714, 1202.278, 1202.622],
+              [1201.965, 1201.712, 1200.454, 1200.798, 1201.941],
+              [1203.059, 1202.157, 1201.915, 1203.802, 1202.229],
+              [1200.038, 1200.125, 1200.286, 1199.821, 1200.901]
             ],
-            "round_medians_us": [1162.744, 1164.486, 1164.488, 1162.858, 1164.226, 1165.131],
+            "round_medians_us": [1200.598, 1201.522, 1202.622, 1201.712, 1202.229, 1200.125],
             "graph_breaks": 0,
             "replay_rel_l2": 0.006903,
             "replay_max_abs": 0.070312
           }
         },
-        "speedup": 1.144,
-        "ci95_lo": 1.135,
-        "ci95_hi": 1.148,
+        "speedup": 1.189,
+        "ci95_lo": 1.187,
+        "ci95_hi": 1.191,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "d_b0": 0.005759,
-          "d_b1": 0.005742,
-          "d_u0": 0.003459,
-          "d_u1": 0.00332,
-          "d_v0": 0.003048,
-          "d_v1": 0.003025,
-          "d_w_emb": 0.006635,
-          "d_wh": 0.004344,
-          "loss": 4e-06
+          "d_b0": 0.006335,
+          "d_b1": 0.0065,
+          "d_u0": 0.003807,
+          "d_u1": 0.003714,
+          "d_v0": 0.003593,
+          "d_v1": 0.003527,
+          "d_w_emb": 0.006925,
+          "d_wh": 0.005219,
+          "loss": 2e-06
         },
-        "max_rel_l2": 0.006635,
-        "alien_trials_us": [1020.034, 1023.286, 1017.443, 1013.52, 1014.192, 1033.139, 1035.942, 1030.52, 1025.352, 1025.312, 1013.32, 1014.31, 1017.112, 1012.934, 1012.408, 1027.205, 1026.362, 1021.718, 1020.059, 1031.792, 1014.838, 1015.835, 1016.904, 1015.717, 1013.768, 1023.128, 1020.432, 1017.197, 1015.157, 1016.352],
-        "pt_trials_us": [1163.178, 1162.53, 1162.674, 1162.744, 1163.43, 1166.002, 1164.942, 1163.733, 1164.429, 1164.486, 1165.266, 1164.669, 1164.414, 1163.52, 1164.488, 1162.803, 1162.421, 1162.992, 1163.288, 1162.858, 1163.875, 1162.674, 1165.397, 1164.226, 1164.598, 1165.808, 1167.006, 1165.131, 1164.669, 1164.968],
+        "max_rel_l2": 0.006925,
+        "alien_trials_us": [1007.451, 1006.454, 1007.398, 1009.317, 1010.96, 1010.717, 1012.91, 1011.16, 1011.712, 1014.266, 1012.923, 1010.707, 1013.362, 1009.997, 1010.918, 1027.637, 1019.174, 1008.19, 1008.336, 1008.571, 1012.646, 1011.101, 1006.88, 1015.584, 1015.763, 1008.525, 1007.47, 1011.707, 1008.026, 1007.243],
+        "pt_trials_us": [1200.323, 1201.04, 1200.514, 1201.542, 1200.598, 1201.464, 1201.146, 1203.317, 1201.522, 1202.664, 1202.915, 1202.226, 1202.714, 1202.278, 1202.622, 1201.965, 1201.712, 1200.454, 1200.798, 1201.941, 1203.059, 1202.157, 1201.915, 1203.802, 1202.229, 1200.038, 1200.125, 1200.286, 1199.821, 1200.901],
         "alien_round_trials_us": [
-          [1020.034, 1023.286, 1017.443, 1013.52, 1014.192],
-          [1033.139, 1035.942, 1030.52, 1025.352, 1025.312],
-          [1013.32, 1014.31, 1017.112, 1012.934, 1012.408],
-          [1027.205, 1026.362, 1021.718, 1020.059, 1031.792],
-          [1014.838, 1015.835, 1016.904, 1015.717, 1013.768],
-          [1023.128, 1020.432, 1017.197, 1015.157, 1016.352]
+          [1007.451, 1006.454, 1007.398, 1009.317, 1010.96],
+          [1010.717, 1012.91, 1011.16, 1011.712, 1014.266],
+          [1012.923, 1010.707, 1013.362, 1009.997, 1010.918],
+          [1027.637, 1019.174, 1008.19, 1008.336, 1008.571],
+          [1012.646, 1011.101, 1006.88, 1015.584, 1015.763],
+          [1008.525, 1007.47, 1011.707, 1008.026, 1007.243]
         ],
         "pt_round_trials_us": [
-          [1163.178, 1162.53, 1162.674, 1162.744, 1163.43],
-          [1166.002, 1164.942, 1163.733, 1164.429, 1164.486],
-          [1165.266, 1164.669, 1164.414, 1163.52, 1164.488],
-          [1162.803, 1162.421, 1162.992, 1163.288, 1162.858],
-          [1163.875, 1162.674, 1165.397, 1164.226, 1164.598],
-          [1165.808, 1167.006, 1165.131, 1164.669, 1164.968]
+          [1200.323, 1201.04, 1200.514, 1201.542, 1200.598],
+          [1201.464, 1201.146, 1203.317, 1201.522, 1202.664],
+          [1202.915, 1202.226, 1202.714, 1202.278, 1202.622],
+          [1201.965, 1201.712, 1200.454, 1200.798, 1201.941],
+          [1203.059, 1202.157, 1201.915, 1203.802, 1202.229],
+          [1200.038, 1200.125, 1200.286, 1199.821, 1200.901]
         ],
-        "alien_round_medians_us": [1017.443, 1030.52, 1013.32, 1026.362, 1015.717, 1017.197],
-        "pt_round_medians_us": [1162.744, 1164.486, 1164.488, 1162.858, 1164.226, 1165.131]
+        "alien_round_medians_us": [1007.451, 1011.712, 1010.918, 1008.571, 1012.646, 1008.026],
+        "pt_round_medians_us": [1200.598, 1201.522, 1202.622, 1201.712, 1202.229, 1200.125]
       },
       {
         "suite": "recsys_fullstack",
@@ -1186,99 +1228,99 @@
         "alien_copied_bytes_per_replay": 109282820,
         "trials": 30,
         "reps": 20,
-        "alien_us": 1580.274,
-        "alien_p95_us": 1592.05,
-        "pt_us": 1878.757,
-        "pt_p95_us": 1883.006,
+        "alien_us": 1561.751,
+        "alien_p95_us": 1566.436,
+        "pt_us": 1868.771,
+        "pt_p95_us": 1874.638,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 2262.436,
+        "pt_eager_cg_us": 2253.491,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 2262.436,
+            "us": 2253.491,
             "round_trials_us": [
-              [2262.187, 2262.869, 2261.182, 2262.371, 2262.501],
-              [2259.298, 2259.29, 2258.427, 2257.982, 2258.518],
-              [2263.152, 2263.442, 2263.339, 2262.053, 2262.826],
-              [2262.958, 2263.218, 2264.03, 2263.013, 2265.41],
-              [2258.085, 2258.778, 2259.125, 2258.235, 2258.395],
-              [2264.374, 2262.366, 2262.635, 2262.624, 2263.427]
+              [2260.466, 2261.558, 2260.618, 2261.211, 2261.053],
+              [2253.347, 2253.346, 2252.85, 2252.102, 2252.358],
+              [2253.246, 2253.917, 2253.653, 2253.726, 2254.101],
+              [2252.899, 2252.174, 2253.635, 2252.23, 2252.371],
+              [2253.814, 2255.445, 2254.056, 2254.403, 2254.488],
+              [2252.085, 2251.827, 2251.302, 2251.738, 2251.613]
             ],
-            "round_medians_us": [2262.371, 2258.518, 2263.152, 2263.218, 2258.395, 2262.635],
+            "round_medians_us": [2261.053, 2252.85, 2253.726, 2252.371, 2254.403, 2251.738],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 2095.047,
+            "us": 2086.765,
             "round_trials_us": [
-              [2096.674, 2094.723, 2094.384, 2095.091, 2094.65],
-              [2094.283, 2094.659, 2095.35, 2095.547, 2094.938],
-              [2094.584, 2095.89, 2094.875, 2094.824, 2095.067],
-              [2095.027, 2094.03, 2094.712, 2093.984, 2093.976],
-              [2095.613, 2096.421, 2094.883, 2095.397, 2095.606],
-              [2096.432, 2096.8, 2096.341, 2096.949, 2097.461]
+              [2083.114, 2083.221, 2084.104, 2083.629, 2084.696],
+              [2083.126, 2086.89, 2087.118, 2086.944, 2087.55],
+              [2085.579, 2085.378, 2086.254, 2085.648, 2086.594],
+              [2087.162, 2087.205, 2087.293, 2087.058, 2086.64],
+              [2086.36, 2087.312, 2088.11, 2086.914, 2086.365],
+              [2087.389, 2087.194, 2086.954, 2087.206, 2085.834]
             ],
-            "round_medians_us": [2094.723, 2094.938, 2094.875, 2094.03, 2095.606, 2096.8],
+            "round_medians_us": [2083.629, 2086.944, 2085.648, 2087.162, 2086.914, 2087.194],
             "graph_breaks": 0,
             "replay_rel_l2": 0.006519,
             "replay_max_abs": 0.125
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 1878.757,
+            "us": 1868.771,
             "round_trials_us": [
-              [1881.448, 1881.549, 1880.226, 1880.31, 1880.515],
-              [1881.237, 1881.051, 1880.466, 1882.827, 1881.186],
-              [1883.691, 1883.152, 1882.45, 1882.674, 1882.238],
-              [1877.288, 1876.592, 1876.568, 1876.326, 1876.789],
-              [1876.741, 1875.784, 1876.192, 1877.053, 1876.704],
-              [1876.21, 1876.254, 1876.142, 1876.499, 1876.024]
+              [1873.565, 1872.893, 1872.43, 1872.539, 1872.35],
+              [1874.544, 1874.714, 1873.782, 1874.811, 1873.722],
+              [1868.075, 1868.642, 1868.806, 1868.078, 1866.358],
+              [1867.61, 1867.664, 1868.299, 1867.995, 1867.507],
+              [1869.501, 1869.286, 1868.736, 1869.622, 1869.867],
+              [1866.355, 1866.08, 1865.906, 1867.923, 1867.36]
             ],
-            "round_medians_us": [1880.515, 1881.186, 1882.674, 1876.592, 1876.704, 1876.21],
+            "round_medians_us": [1872.539, 1874.544, 1868.078, 1867.664, 1869.501, 1866.355],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.006512,
+            "replay_rel_l2": 0.006517,
             "replay_max_abs": 0.125
           }
         },
-        "speedup": 1.189,
-        "ci95_lo": 1.183,
-        "ci95_hi": 1.193,
+        "speedup": 1.197,
+        "ci95_lo": 1.194,
+        "ci95_hi": 1.203,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
-          "d_b0": 0.004573,
-          "d_b1": 0.004424,
-          "d_u0": 0.002979,
-          "d_u1": 0.002984,
-          "d_v0": 0.002633,
-          "d_v1": 0.00269,
-          "d_w_emb": 0.006195,
-          "d_wh": 0.003775,
-          "loss": 3e-06
+          "d_b0": 0.005497,
+          "d_b1": 0.005532,
+          "d_u0": 0.00339,
+          "d_u1": 0.00338,
+          "d_v0": 0.003169,
+          "d_v1": 0.003124,
+          "d_w_emb": 0.006522,
+          "d_wh": 0.004908,
+          "loss": 5e-06
         },
-        "max_rel_l2": 0.006195,
-        "alien_trials_us": [1575.266, 1575.378, 1574.576, 1576.53, 1574.675, 1586.496, 1583.358, 1581.122, 1580.058, 1580.594, 1579.048, 1580.49, 1581.098, 1579.958, 1585.866, 1592.062, 1597.677, 1592.035, 1587.053, 1587.6, 1578.592, 1576.402, 1578.784, 1582.112, 1584.234, 1576.293, 1576.899, 1578.837, 1578.931, 1581.557],
-        "pt_trials_us": [1881.448, 1881.549, 1880.226, 1880.31, 1880.515, 1881.237, 1881.051, 1880.466, 1882.827, 1881.186, 1883.691, 1883.152, 1882.45, 1882.674, 1882.238, 1877.288, 1876.592, 1876.568, 1876.326, 1876.789, 1876.741, 1875.784, 1876.192, 1877.053, 1876.704, 1876.21, 1876.254, 1876.142, 1876.499, 1876.024],
+        "max_rel_l2": 0.006522,
+        "alien_trials_us": [1556.947, 1551.576, 1553.789, 1549.134, 1553.382, 1562.464, 1563.155, 1555.595, 1561.803, 1560.342, 1564.952, 1565.4, 1566.035, 1562.538, 1563.443, 1566.125, 1565.755, 1566.69, 1569.272, 1562.811, 1564.717, 1561.6, 1559.586, 1565.978, 1560.149, 1559.672, 1557.402, 1560.934, 1559.01, 1561.699],
+        "pt_trials_us": [1873.565, 1872.893, 1872.43, 1872.539, 1872.35, 1874.544, 1874.714, 1873.782, 1874.811, 1873.722, 1868.075, 1868.642, 1868.806, 1868.078, 1866.358, 1867.61, 1867.664, 1868.299, 1867.995, 1867.507, 1869.501, 1869.286, 1868.736, 1869.622, 1869.867, 1866.355, 1866.08, 1865.906, 1867.923, 1867.36],
         "alien_round_trials_us": [
-          [1575.266, 1575.378, 1574.576, 1576.53, 1574.675],
-          [1586.496, 1583.358, 1581.122, 1580.058, 1580.594],
-          [1579.048, 1580.49, 1581.098, 1579.958, 1585.866],
-          [1592.062, 1597.677, 1592.035, 1587.053, 1587.6],
-          [1578.592, 1576.402, 1578.784, 1582.112, 1584.234],
-          [1576.293, 1576.899, 1578.837, 1578.931, 1581.557]
+          [1556.947, 1551.576, 1553.789, 1549.134, 1553.382],
+          [1562.464, 1563.155, 1555.595, 1561.803, 1560.342],
+          [1564.952, 1565.4, 1566.035, 1562.538, 1563.443],
+          [1566.125, 1565.755, 1566.69, 1569.272, 1562.811],
+          [1564.717, 1561.6, 1559.586, 1565.978, 1560.149],
+          [1559.672, 1557.402, 1560.934, 1559.01, 1561.699]
         ],
         "pt_round_trials_us": [
-          [1881.448, 1881.549, 1880.226, 1880.31, 1880.515],
-          [1881.237, 1881.051, 1880.466, 1882.827, 1881.186],
-          [1883.691, 1883.152, 1882.45, 1882.674, 1882.238],
-          [1877.288, 1876.592, 1876.568, 1876.326, 1876.789],
-          [1876.741, 1875.784, 1876.192, 1877.053, 1876.704],
-          [1876.21, 1876.254, 1876.142, 1876.499, 1876.024]
+          [1873.565, 1872.893, 1872.43, 1872.539, 1872.35],
+          [1874.544, 1874.714, 1873.782, 1874.811, 1873.722],
+          [1868.075, 1868.642, 1868.806, 1868.078, 1866.358],
+          [1867.61, 1867.664, 1868.299, 1867.995, 1867.507],
+          [1869.501, 1869.286, 1868.736, 1869.622, 1869.867],
+          [1866.355, 1866.08, 1865.906, 1867.923, 1867.36]
         ],
-        "alien_round_medians_us": [1575.266, 1581.122, 1580.49, 1592.035, 1578.784, 1578.837],
-        "pt_round_medians_us": [1880.515, 1881.186, 1882.674, 1876.592, 1876.704, 1876.21]
+        "alien_round_medians_us": [1553.382, 1561.803, 1564.952, 1566.125, 1561.6, 1559.672],
+        "pt_round_medians_us": [1872.539, 1874.544, 1868.078, 1867.664, 1869.501, 1866.355]
       }
     ],
     "recsys_fullstack_v2": [
@@ -1298,91 +1340,91 @@
         "alien_copied_bytes_per_replay": 16384,
         "trials": 30,
         "reps": 20,
-        "alien_us": 168.366,
-        "alien_p95_us": 171.34,
-        "pt_us": 183.674,
-        "pt_p95_us": 184.022,
+        "alien_us": 166.729,
+        "alien_p95_us": 170.888,
+        "pt_us": 180.826,
+        "pt_p95_us": 181.391,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 294.361,
+        "pt_eager_cg_us": 294.374,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 294.361,
+            "us": 294.374,
             "round_trials_us": [
-              [294.323, 294.235, 294.509, 294.155, 294.446],
-              [294.235, 294.122, 294.222, 294.027, 294.149],
-              [295.062, 294.749, 294.374, 294.646, 294.592],
-              [294.181, 294.179, 294.184, 294.109, 293.974],
-              [294.347, 294.31, 294.707, 294.794, 295.493],
-              [295.885, 295.482, 294.709, 295.005, 295.139]
+              [294.082, 294.165, 294.699, 294.058, 293.978],
+              [295.744, 297.227, 295.808, 296.306, 296.462],
+              [294.502, 294.24, 294.485, 294.35, 294.267],
+              [294.474, 294.291, 294.538, 294.398, 294.144],
+              [294.808, 294.722, 294.245, 294.442, 294.606],
+              [294.102, 293.594, 294.018, 293.48, 294.051]
             ],
-            "round_medians_us": [294.323, 294.149, 294.646, 294.179, 294.707, 295.139],
+            "round_medians_us": [294.082, 296.306, 294.35, 294.398, 294.606, 294.018],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 194.636,
+            "us": 194.381,
             "round_trials_us": [
-              [195.013, 194.403, 194.474, 194.818, 194.301],
-              [194.53, 194.477, 194.413, 194.541, 194.275],
-              [194.83, 194.643, 194.738, 194.624, 194.629],
-              [194.744, 194.821, 194.658, 194.603, 195.002],
-              [195.088, 194.534, 194.534, 195.33, 194.595],
-              [194.763, 194.605, 194.826, 195.667, 196.045]
+              [194.443, 195.662, 195.68, 195.458, 195.082],
+              [195.693, 195.894, 195.882, 195.914, 195.262],
+              [194.139, 193.899, 194.01, 193.877, 193.971],
+              [194.093, 194.123, 194.066, 194.315, 194.318],
+              [194.656, 194.554, 194.539, 194.504, 194.587],
+              [193.971, 193.915, 193.894, 193.731, 194.01]
             ],
-            "round_medians_us": [194.474, 194.477, 194.643, 194.744, 194.595, 194.826],
+            "round_medians_us": [195.458, 195.882, 193.971, 194.123, 194.554, 193.915],
             "graph_breaks": 0,
             "replay_rel_l2": 0.010496,
             "replay_max_abs": 0.011719
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 183.674,
+            "us": 180.826,
             "round_trials_us": [
-              [184.064, 183.906, 183.856, 183.842, 183.728],
-              [183.738, 183.624, 183.394, 183.472, 183.571],
-              [183.714, 183.573, 183.53, 183.531, 183.894],
-              [183.824, 183.971, 183.802, 183.864, 183.722],
-              [183.363, 183.538, 183.448, 183.635, 183.621],
-              [184.477, 183.582, 183.702, 183.646, 183.23]
+              [181.542, 181.251, 181.027, 180.899, 180.824],
+              [180.87, 180.597, 180.754, 180.443, 180.827],
+              [180.517, 180.48, 180.496, 180.341, 180.4],
+              [180.944, 181.363, 180.771, 180.856, 180.707],
+              [181.058, 181.059, 180.933, 180.834, 180.981],
+              [180.672, 181.413, 180.451, 180.365, 180.402]
             ],
-            "round_medians_us": [183.856, 183.571, 183.573, 183.824, 183.538, 183.646],
+            "round_medians_us": [181.027, 180.754, 180.48, 180.856, 180.981, 180.451],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.010528,
-            "replay_max_abs": 0.011719
+            "replay_rel_l2": 0.010424,
+            "replay_max_abs": 0.013672
           }
         },
-        "speedup": 1.091,
-        "ci95_lo": 1.086,
-        "ci95_hi": 1.099,
+        "speedup": 1.085,
+        "ci95_lo": 1.067,
+        "ci95_hi": 1.092,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
           "logits": 0.009357
         },
         "max_rel_l2": 0.009357,
-        "alien_trials_us": [169.483, 171.688, 168.08, 167.53, 168.907, 169.299, 168.349, 171.122, 168.416, 168.611, 169.81, 167.018, 167.206, 166.734, 166.813, 169.776, 167.918, 166.598, 167.011, 166.386, 168.595, 167.811, 167.813, 166.586, 167.896, 169.216, 170.131, 171.518, 169.03, 168.384],
-        "pt_trials_us": [184.064, 183.906, 183.856, 183.842, 183.728, 183.738, 183.624, 183.394, 183.472, 183.571, 183.714, 183.573, 183.53, 183.531, 183.894, 183.824, 183.971, 183.802, 183.864, 183.722, 183.363, 183.538, 183.448, 183.635, 183.621, 184.477, 183.582, 183.702, 183.646, 183.23],
+        "alien_trials_us": [167.664, 165.938, 165.816, 165.77, 166.87, 170.154, 170.883, 169.656, 171.146, 170.893, 169.237, 165.242, 165.848, 165.261, 166.03, 167.59, 166.947, 167.464, 167.371, 166.912, 166.856, 165.461, 164.861, 164.978, 165.581, 167.811, 165.283, 166.602, 166.16, 165.76],
+        "pt_trials_us": [181.542, 181.251, 181.027, 180.899, 180.824, 180.87, 180.597, 180.754, 180.443, 180.827, 180.517, 180.48, 180.496, 180.341, 180.4, 180.944, 181.363, 180.771, 180.856, 180.707, 181.058, 181.059, 180.933, 180.834, 180.981, 180.672, 181.413, 180.451, 180.365, 180.402],
         "alien_round_trials_us": [
-          [169.483, 171.688, 168.08, 167.53, 168.907],
-          [169.299, 168.349, 171.122, 168.416, 168.611],
-          [169.81, 167.018, 167.206, 166.734, 166.813],
-          [169.776, 167.918, 166.598, 167.011, 166.386],
-          [168.595, 167.811, 167.813, 166.586, 167.896],
-          [169.216, 170.131, 171.518, 169.03, 168.384]
+          [167.664, 165.938, 165.816, 165.77, 166.87],
+          [170.154, 170.883, 169.656, 171.146, 170.893],
+          [169.237, 165.242, 165.848, 165.261, 166.03],
+          [167.59, 166.947, 167.464, 167.371, 166.912],
+          [166.856, 165.461, 164.861, 164.978, 165.581],
+          [167.811, 165.283, 166.602, 166.16, 165.76]
         ],
         "pt_round_trials_us": [
-          [184.064, 183.906, 183.856, 183.842, 183.728],
-          [183.738, 183.624, 183.394, 183.472, 183.571],
-          [183.714, 183.573, 183.53, 183.531, 183.894],
-          [183.824, 183.971, 183.802, 183.864, 183.722],
-          [183.363, 183.538, 183.448, 183.635, 183.621],
-          [184.477, 183.582, 183.702, 183.646, 183.23]
+          [181.542, 181.251, 181.027, 180.899, 180.824],
+          [180.87, 180.597, 180.754, 180.443, 180.827],
+          [180.517, 180.48, 180.496, 180.341, 180.4],
+          [180.944, 181.363, 180.771, 180.856, 180.707],
+          [181.058, 181.059, 180.933, 180.834, 180.981],
+          [180.672, 181.413, 180.451, 180.365, 180.402]
         ],
-        "alien_round_medians_us": [168.907, 168.611, 167.018, 167.011, 167.813, 169.216],
-        "pt_round_medians_us": [183.856, 183.571, 183.573, 183.824, 183.538, 183.646]
+        "alien_round_medians_us": [165.938, 170.883, 165.848, 167.371, 165.461, 166.16],
+        "pt_round_medians_us": [181.027, 180.754, 180.48, 180.856, 180.981, 180.451]
       },
       {
         "suite": "recsys_fullstack_v2",
@@ -1400,91 +1442,91 @@
         "alien_copied_bytes_per_replay": 65536,
         "trials": 30,
         "reps": 20,
-        "alien_us": 325.031,
-        "alien_p95_us": 333.088,
-        "pt_us": 441.768,
-        "pt_p95_us": 442.951,
+        "alien_us": 323.263,
+        "alien_p95_us": 328.904,
+        "pt_us": 420.308,
+        "pt_p95_us": 420.966,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 678.34,
+        "pt_eager_cg_us": 677.484,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 678.34,
+            "us": 677.484,
             "round_trials_us": [
-              [678.798, 678.944, 678.528, 677.994, 678.405],
-              [678.912, 678.68, 678.622, 678.571, 678.406],
-              [677.72, 677.595, 677.342, 678.357, 677.515],
-              [678.136, 678.322, 678.698, 678.731, 677.307],
-              [677.654, 677.592, 677.354, 677.45, 677.677],
-              [678.019, 678.787, 679.099, 678.17, 678.614]
+              [677.642, 677.274, 677.122, 677.707, 678.459],
+              [677.006, 676.714, 676.293, 677.867, 676.912],
+              [677.491, 677.482, 677.146, 677.274, 677.61],
+              [676.731, 676.955, 677.48, 678.691, 677.709],
+              [677.573, 677.584, 678.768, 678.147, 678.739],
+              [675.97, 677.472, 677.485, 677.499, 677.002]
             ],
-            "round_medians_us": [678.528, 678.622, 677.595, 678.322, 677.592, 678.614],
+            "round_medians_us": [677.642, 676.912, 677.482, 677.48, 678.147, 677.472],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 498.2,
+            "us": 493.913,
             "round_trials_us": [
-              [499.39, 499.182, 498.8, 498.84, 499.218],
-              [498.067, 498.032, 498.253, 498.634, 498.483],
-              [498.274, 497.562, 498.229, 497.51, 497.454],
-              [498.086, 497.835, 497.787, 497.258, 497.398],
-              [497.773, 498.128, 498.133, 497.933, 498.171],
-              [498.722, 499.704, 498.941, 498.957, 499.205]
+              [494.442, 494.65, 495.202, 494.803, 494.822],
+              [493.827, 493.453, 493.602, 493.4, 493.651],
+              [494.586, 494.48, 494.4, 494.518, 494.083],
+              [493.909, 493.56, 493.515, 493.587, 493.752],
+              [495.294, 494.328, 493.918, 493.794, 494.011],
+              [493.832, 493.813, 493.589, 493.618, 494.378]
             ],
-            "round_medians_us": [499.182, 498.253, 497.562, 497.787, 498.128, 498.957],
+            "round_medians_us": [494.803, 493.602, 494.48, 493.587, 494.011, 493.813],
             "graph_breaks": 0,
             "replay_rel_l2": 0.010538,
             "replay_max_abs": 0.015625
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 441.768,
+            "us": 420.308,
             "round_trials_us": [
-              [441.51, 441.774, 441.762, 441.843, 441.728],
-              [442.35, 442.178, 442.482, 443.334, 444.341],
-              [441.158, 441.19, 440.765, 440.874, 441.266],
-              [442.432, 442.306, 441.819, 441.816, 441.874],
-              [441.47, 441.864, 442.342, 441.408, 441.066],
-              [441.643, 441.79, 441.581, 440.837, 441.651]
+              [420.339, 420.061, 420.069, 420.214, 420.4],
+              [420.589, 420.346, 420.278, 420.574, 420.613],
+              [419.899, 419.976, 419.622, 419.664, 419.614],
+              [420.851, 419.811, 418.498, 420.256, 419.024],
+              [420.768, 420.485, 420.606, 421.326, 421.054],
+              [420.448, 419.754, 420.597, 419.496, 420.858]
             ],
-            "round_medians_us": [441.762, 442.482, 441.158, 441.874, 441.47, 441.643],
+            "round_medians_us": [420.214, 420.574, 419.664, 419.811, 420.768, 420.448],
             "graph_breaks": 0,
             "replay_rel_l2": 0.010485,
             "replay_max_abs": 0.013672
           }
         },
-        "speedup": 1.359,
-        "ci95_lo": 1.335,
-        "ci95_hi": 1.368,
+        "speedup": 1.3,
+        "ci95_lo": 1.289,
+        "ci95_hi": 1.309,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
           "logits": 0.009175
         },
         "max_rel_l2": 0.009175,
-        "alien_trials_us": [322.757, 322.475, 323.528, 325.365, 324.314, 332.64, 333.21, 334.166, 332.938, 332.504, 322.88, 321.675, 322.157, 321.419, 321.571, 325.182, 326.11, 327.571, 323.306, 323.171, 323.174, 322.747, 326.475, 329.914, 326.269, 327.035, 324.88, 322.117, 325.981, 326.195],
-        "pt_trials_us": [441.51, 441.774, 441.762, 441.843, 441.728, 442.35, 442.178, 442.482, 443.334, 444.341, 441.158, 441.19, 440.765, 440.874, 441.266, 442.432, 442.306, 441.819, 441.816, 441.874, 441.47, 441.864, 442.342, 441.408, 441.066, 441.643, 441.79, 441.581, 440.837, 441.651],
+        "alien_trials_us": [325.664, 320.925, 319.93, 319.741, 319.861, 325.648, 323.387, 324.854, 323.262, 323.264, 325.018, 325.034, 322.661, 326.254, 329.355, 325.595, 329.131, 328.006, 327.717, 322.651, 322.613, 319.806, 321.075, 320.731, 322.006, 328.627, 328.445, 322.346, 322.355, 321.666],
+        "pt_trials_us": [420.339, 420.061, 420.069, 420.214, 420.4, 420.589, 420.346, 420.278, 420.574, 420.613, 419.899, 419.976, 419.622, 419.664, 419.614, 420.851, 419.811, 418.498, 420.256, 419.024, 420.768, 420.485, 420.606, 421.326, 421.054, 420.448, 419.754, 420.597, 419.496, 420.858],
         "alien_round_trials_us": [
-          [322.757, 322.475, 323.528, 325.365, 324.314],
-          [332.64, 333.21, 334.166, 332.938, 332.504],
-          [322.88, 321.675, 322.157, 321.419, 321.571],
-          [325.182, 326.11, 327.571, 323.306, 323.171],
-          [323.174, 322.747, 326.475, 329.914, 326.269],
-          [327.035, 324.88, 322.117, 325.981, 326.195]
+          [325.664, 320.925, 319.93, 319.741, 319.861],
+          [325.648, 323.387, 324.854, 323.262, 323.264],
+          [325.018, 325.034, 322.661, 326.254, 329.355],
+          [325.595, 329.131, 328.006, 327.717, 322.651],
+          [322.613, 319.806, 321.075, 320.731, 322.006],
+          [328.627, 328.445, 322.346, 322.355, 321.666]
         ],
         "pt_round_trials_us": [
-          [441.51, 441.774, 441.762, 441.843, 441.728],
-          [442.35, 442.178, 442.482, 443.334, 444.341],
-          [441.158, 441.19, 440.765, 440.874, 441.266],
-          [442.432, 442.306, 441.819, 441.816, 441.874],
-          [441.47, 441.864, 442.342, 441.408, 441.066],
-          [441.643, 441.79, 441.581, 440.837, 441.651]
+          [420.339, 420.061, 420.069, 420.214, 420.4],
+          [420.589, 420.346, 420.278, 420.574, 420.613],
+          [419.899, 419.976, 419.622, 419.664, 419.614],
+          [420.851, 419.811, 418.498, 420.256, 419.024],
+          [420.768, 420.485, 420.606, 421.326, 421.054],
+          [420.448, 419.754, 420.597, 419.496, 420.858]
         ],
-        "alien_round_medians_us": [323.528, 332.938, 321.675, 325.182, 326.269, 325.981],
-        "pt_round_medians_us": [441.762, 442.482, 441.158, 441.874, 441.47, 441.643]
+        "alien_round_medians_us": [319.93, 323.387, 325.034, 327.717, 321.075, 322.355],
+        "pt_round_medians_us": [420.214, 420.574, 419.664, 419.811, 420.768, 420.448]
       },
       {
         "suite": "recsys_fullstack_v2",
@@ -1502,64 +1544,64 @@
         "alien_copied_bytes_per_replay": 131072,
         "trials": 30,
         "reps": 20,
-        "alien_us": 517.599,
-        "alien_p95_us": 527.51,
-        "pt_us": 735.613,
-        "pt_p95_us": 736.823,
+        "alien_us": 513.667,
+        "alien_p95_us": 525.034,
+        "pt_us": 730.844,
+        "pt_p95_us": 732.705,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 1188.086,
+        "pt_eager_cg_us": 1183.127,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 1188.086,
+            "us": 1183.127,
             "round_trials_us": [
-              [1188.555, 1188.005, 1187.877, 1188.066, 1188.107],
-              [1187.618, 1186.43, 1185.805, 1185.416, 1185.549],
-              [1188.483, 1188.958, 1186.813, 1188.922, 1186.846],
-              [1186.181, 1186.424, 1192.794, 1188.39, 1186.659],
-              [1188.614, 1188.498, 1188.582, 1188.56, 1187.92],
-              [1189.528, 1188.766, 1188.626, 1188.179, 1187.413]
+              [1184.862, 1185.117, 1185.509, 1187.296, 1185.8],
+              [1181.107, 1181.445, 1182.411, 1183.128, 1182.325],
+              [1182.091, 1181.939, 1182.307, 1181.454, 1181.79],
+              [1181.709, 1182.125, 1183.603, 1190.566, 1182.81],
+              [1183.01, 1183.603, 1183.093, 1183.434, 1183.198],
+              [1183.126, 1185.221, 1183.846, 1183.416, 1183.318]
             ],
-            "round_medians_us": [1188.066, 1185.805, 1188.483, 1186.659, 1188.56, 1188.626],
+            "round_medians_us": [1185.509, 1182.325, 1181.939, 1182.81, 1183.198, 1183.416],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 879.219,
+            "us": 877.902,
             "round_trials_us": [
-              [878.658, 878.472, 878.819, 878.102, 879.146],
-              [879.021, 878.584, 878.59, 878.405, 878.496],
-              [880.8, 880.094, 879.923, 880.683, 880.366],
-              [878.866, 878.381, 878.971, 878.49, 878.086],
-              [880.107, 880.341, 879.965, 880.131, 880.326],
-              [879.293, 880.128, 879.581, 880.867, 880.637]
+              [879.536, 878.675, 878.509, 880.125, 878.274],
+              [876.874, 876.611, 876.701, 876.725, 877.061],
+              [884.235, 878.832, 877.734, 876.461, 876.902],
+              [876.595, 876.915, 877.36, 876.341, 875.786],
+              [878.758, 878.781, 877.958, 877.846, 880.642],
+              [877.802, 878.187, 878.138, 878.685, 878.122]
             ],
-            "round_medians_us": [878.658, 878.584, 880.366, 878.49, 880.131, 880.128],
+            "round_medians_us": [878.675, 876.725, 877.734, 876.595, 878.758, 878.138],
             "graph_breaks": 0,
             "replay_rel_l2": 0.010693,
             "replay_max_abs": 0.015625
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 735.613,
+            "us": 730.844,
             "round_trials_us": [
-              [735.922, 735.283, 735.894, 736.302, 735.45],
-              [735.554, 735.36, 735.122, 735.181, 734.797],
-              [736.085, 735.789, 735.037, 735.446, 735.672],
-              [736.333, 735.426, 736.331, 735.734, 735.416],
-              [736.589, 736.496, 736.318, 737.55, 736.6],
-              [737.006, 735.046, 735.398, 735.182, 735.437]
+              [732.816, 731.405, 731.65, 731.142, 732.57],
+              [730.443, 731.582, 729.346, 730.032, 730.557],
+              [729.707, 730.13, 730.115, 730.067, 729.984],
+              [730.826, 730.658, 729.453, 728.8, 729.392],
+              [731.826, 730.774, 731.069, 730.862, 731.118],
+              [732.293, 732.346, 732.96, 731.757, 730.981]
             ],
-            "round_medians_us": [735.894, 735.181, 735.672, 735.734, 736.589, 735.398],
+            "round_medians_us": [731.65, 730.443, 730.067, 729.453, 731.069, 732.293],
             "graph_breaks": 0,
-            "replay_rel_l2": 0.010696,
+            "replay_rel_l2": 0.010647,
             "replay_max_abs": 0.015625
           }
         },
-        "speedup": 1.421,
-        "ci95_lo": 1.404,
+        "speedup": 1.423,
+        "ci95_lo": 1.4,
         "ci95_hi": 1.431,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
@@ -1567,26 +1609,26 @@
           "logits": 0.009408
         },
         "max_rel_l2": 0.009408,
-        "alien_trials_us": [515.05, 514.294, 513.909, 514.187, 514.811, 516.299, 515.758, 517.274, 513.931, 513.142, 521.354, 519.883, 517.923, 519.797, 519.31, 514.269, 514.717, 513.424, 512.554, 512.045, 527.768, 525.941, 524.338, 525.435, 527.195, 521.699, 521.637, 523.794, 522.246, 539.738],
-        "pt_trials_us": [735.922, 735.283, 735.894, 736.302, 735.45, 735.554, 735.36, 735.122, 735.181, 734.797, 736.085, 735.789, 735.037, 735.446, 735.672, 736.333, 735.426, 736.331, 735.734, 735.416, 736.589, 736.496, 736.318, 737.55, 736.6, 737.006, 735.046, 735.398, 735.182, 735.437],
+        "alien_trials_us": [511.414, 509.296, 510.76, 510.827, 510.971, 520.688, 516.55, 519.469, 515.55, 526.811, 522.376, 512.317, 512.854, 514.683, 516.946, 522.862, 521.544, 521.789, 529.05, 522.2, 511.776, 511.298, 513.786, 513.107, 512.925, 511.853, 511.096, 514.15, 513.547, 511.051],
+        "pt_trials_us": [732.816, 731.405, 731.65, 731.142, 732.57, 730.443, 731.582, 729.346, 730.032, 730.557, 729.707, 730.13, 730.115, 730.067, 729.984, 730.826, 730.658, 729.453, 728.8, 729.392, 731.826, 730.774, 731.069, 730.862, 731.118, 732.293, 732.346, 732.96, 731.757, 730.981],
         "alien_round_trials_us": [
-          [515.05, 514.294, 513.909, 514.187, 514.811],
-          [516.299, 515.758, 517.274, 513.931, 513.142],
-          [521.354, 519.883, 517.923, 519.797, 519.31],
-          [514.269, 514.717, 513.424, 512.554, 512.045],
-          [527.768, 525.941, 524.338, 525.435, 527.195],
-          [521.699, 521.637, 523.794, 522.246, 539.738]
+          [511.414, 509.296, 510.76, 510.827, 510.971],
+          [520.688, 516.55, 519.469, 515.55, 526.811],
+          [522.376, 512.317, 512.854, 514.683, 516.946],
+          [522.862, 521.544, 521.789, 529.05, 522.2],
+          [511.776, 511.298, 513.786, 513.107, 512.925],
+          [511.853, 511.096, 514.15, 513.547, 511.051]
         ],
         "pt_round_trials_us": [
-          [735.922, 735.283, 735.894, 736.302, 735.45],
-          [735.554, 735.36, 735.122, 735.181, 734.797],
-          [736.085, 735.789, 735.037, 735.446, 735.672],
-          [736.333, 735.426, 736.331, 735.734, 735.416],
-          [736.589, 736.496, 736.318, 737.55, 736.6],
-          [737.006, 735.046, 735.398, 735.182, 735.437]
+          [732.816, 731.405, 731.65, 731.142, 732.57],
+          [730.443, 731.582, 729.346, 730.032, 730.557],
+          [729.707, 730.13, 730.115, 730.067, 729.984],
+          [730.826, 730.658, 729.453, 728.8, 729.392],
+          [731.826, 730.774, 731.069, 730.862, 731.118],
+          [732.293, 732.346, 732.96, 731.757, 730.981]
         ],
-        "alien_round_medians_us": [514.294, 515.758, 519.797, 513.424, 525.941, 522.246],
-        "pt_round_medians_us": [735.894, 735.181, 735.672, 735.734, 736.589, 735.398]
+        "alien_round_medians_us": [510.827, 519.469, 514.683, 522.2, 512.925, 511.853],
+        "pt_round_medians_us": [731.65, 730.443, 730.067, 729.453, 731.069, 732.293]
       },
       {
         "suite": "recsys_fullstack_v2",
@@ -1604,65 +1646,65 @@
         "alien_copied_bytes_per_replay": 109807652,
         "trials": 30,
         "reps": 20,
-        "alien_us": 1033.51,
-        "alien_p95_us": 1060.767,
-        "pt_us": 1177.661,
-        "pt_p95_us": 1422.314,
-        "pt_best_arm": "compile_default_cudagraph",
-        "pt_eager_cg_us": 1570.015,
+        "alien_us": 1034.65,
+        "alien_p95_us": 1042.366,
+        "pt_us": 1114.042,
+        "pt_p95_us": 1115.371,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 1561.949,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 1570.015,
+            "us": 1561.949,
             "round_trials_us": [
-              [1565.093, 1565.794, 1565.677, 1565.347, 1565.653],
-              [1901.544, 1902.208, 1633.982, 1567.533, 1569.418],
-              [1570.254, 1569.837, 1572.557, 1569.712, 1571.069],
-              [1570.354, 1567.654, 1569.651, 1570.594, 1569.685],
-              [1893.894, 1893.397, 1894.43, 1782.891, 1564.059],
-              [1570.194, 1571.208, 1569.816, 1569.789, 1570.254]
+              [1562.062, 1562.898, 1562.05, 1562.141, 1561.848],
+              [1563.483, 1561.718, 1561.37, 1560.611, 1561.226],
+              [1889.378, 1889.019, 1889.312, 1888.603, 1614.094],
+              [1562.44, 1560.979, 1559.573, 1560.018, 1560.005],
+              [1562.557, 1562.331, 1562.982, 1561.07, 1562.138],
+              [1561.029, 1560.502, 1559.904, 1559.562, 1560.68]
             ],
-            "round_medians_us": [1565.653, 1633.982, 1570.254, 1569.685, 1893.397, 1570.194],
+            "round_medians_us": [1562.062, 1561.37, 1889.019, 1560.018, 1562.331, 1560.502],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 1177.661,
+            "us": 1177.391,
             "round_trials_us": [
-              [1177.763, 1175.312, 1179.549, 1176.57, 1177.046],
-              [1422.038, 1422.024, 1422.227, 1421.96, 1386.678],
-              [1178.243, 1178.126, 1177.347, 1178.229, 1178.893],
-              [1176.664, 1177.56, 1176.493, 1176.282, 1176.59],
-              [1176.0, 1358.702, 1422.549, 1422.386, 1420.574],
-              [1171.901, 1174.859, 1174.806, 1173.866, 1174.213]
+              [1176.661, 1176.054, 1175.989, 1176.312, 1176.942],
+              [1176.712, 1175.966, 1175.813, 1175.858, 1177.661],
+              [1177.936, 1178.314, 1178.888, 1178.715, 1178.054],
+              [1175.786, 1175.904, 1175.645, 1178.147, 1178.371],
+              [1177.386, 1177.666, 1177.502, 1176.995, 1176.835],
+              [1177.397, 1178.115, 1178.131, 1177.997, 1178.342]
             ],
-            "round_medians_us": [1177.046, 1422.024, 1178.229, 1176.59, 1420.574, 1174.213],
+            "round_medians_us": [1176.312, 1175.966, 1178.314, 1175.904, 1177.386, 1178.115],
             "graph_breaks": 1,
             "replay_rel_l2": 0.011858,
             "replay_max_abs": 0.132812
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 1215.12,
+            "us": 1114.042,
             "round_trials_us": [
-              [1345.434, 1343.946, 1346.467, 1344.477, 1316.376],
-              [1340.146, 1338.322, 1338.858, 1338.4, 1337.782],
-              [1113.216, 1113.838, 1113.566, 1113.864, 1113.584],
-              [1110.131, 1110.019, 1110.197, 1110.445, 1109.25],
-              [1341.219, 1339.747, 1341.387, 1342.629, 1340.896],
-              [1111.712, 1110.659, 1109.488, 1110.614, 1111.526]
+              [1114.038, 1113.89, 1113.546, 1114.046, 1114.05],
+              [1114.195, 1115.699, 1115.123, 1114.701, 1114.178],
+              [1114.555, 1114.328, 1112.858, 1114.568, 1114.022],
+              [1111.099, 1115.186, 1113.71, 1112.736, 1114.125],
+              [1111.992, 1113.171, 1114.016, 1115.522, 1114.206],
+              [1114.034, 1114.376, 1113.592, 1112.149, 1113.128]
             ],
-            "round_medians_us": [1344.477, 1338.4, 1113.584, 1110.131, 1341.219, 1110.659],
+            "round_medians_us": [1114.038, 1114.701, 1114.328, 1113.71, 1114.016, 1113.592],
             "graph_breaks": 1,
-            "replay_rel_l2": 0.011884,
-            "replay_max_abs": 0.128296
+            "replay_rel_l2": 0.01189,
+            "replay_max_abs": 0.182678
           }
         },
-        "speedup": 1.139,
-        "ci95_lo": 1.13,
-        "ci95_hi": 1.376,
+        "speedup": 1.077,
+        "ci95_lo": 1.074,
+        "ci95_hi": 1.079,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
@@ -1695,26 +1737,26 @@
           "w_gu_updated_s2": 1e-06
         },
         "max_rel_l2": 0.011129,
-        "alien_trials_us": [1040.928, 1037.32, 1034.045, 1039.915, 1042.63, 1033.338, 1035.053, 1033.25, 1032.062, 1032.403, 1032.757, 1033.184, 1032.176, 1036.053, 1033.35, 1038.968, 1032.784, 1033.67, 1032.71, 1032.054, 1034.666, 1029.251, 1029.979, 1032.123, 1029.597, 1034.381, 1043.739, 1060.531, 1062.309, 1060.96],
-        "pt_trials_us": [1177.763, 1175.312, 1179.549, 1176.57, 1177.046, 1422.038, 1422.024, 1422.227, 1421.96, 1386.678, 1178.243, 1178.126, 1177.347, 1178.229, 1178.893, 1176.664, 1177.56, 1176.493, 1176.282, 1176.59, 1176.0, 1358.702, 1422.549, 1422.386, 1420.574, 1171.901, 1174.859, 1174.806, 1173.866, 1174.213],
+        "alien_trials_us": [1034.386, 1034.978, 1034.822, 1034.478, 1037.344, 1039.182, 1040.307, 1036.39, 1040.854, 1047.443, 1036.73, 1036.506, 1035.746, 1039.128, 1037.226, 1031.507, 1033.973, 1033.67, 1043.603, 1031.397, 1033.434, 1031.093, 1030.182, 1032.531, 1030.408, 1033.437, 1032.226, 1036.68, 1034.104, 1029.8],
+        "pt_trials_us": [1114.038, 1113.89, 1113.546, 1114.046, 1114.05, 1114.195, 1115.699, 1115.123, 1114.701, 1114.178, 1114.555, 1114.328, 1112.858, 1114.568, 1114.022, 1111.099, 1115.186, 1113.71, 1112.736, 1114.125, 1111.992, 1113.171, 1114.016, 1115.522, 1114.206, 1114.034, 1114.376, 1113.592, 1112.149, 1113.128],
         "alien_round_trials_us": [
-          [1040.928, 1037.32, 1034.045, 1039.915, 1042.63],
-          [1033.338, 1035.053, 1033.25, 1032.062, 1032.403],
-          [1032.757, 1033.184, 1032.176, 1036.053, 1033.35],
-          [1038.968, 1032.784, 1033.67, 1032.71, 1032.054],
-          [1034.666, 1029.251, 1029.979, 1032.123, 1029.597],
-          [1034.381, 1043.739, 1060.531, 1062.309, 1060.96]
+          [1034.386, 1034.978, 1034.822, 1034.478, 1037.344],
+          [1039.182, 1040.307, 1036.39, 1040.854, 1047.443],
+          [1036.73, 1036.506, 1035.746, 1039.128, 1037.226],
+          [1031.507, 1033.973, 1033.67, 1043.603, 1031.397],
+          [1033.434, 1031.093, 1030.182, 1032.531, 1030.408],
+          [1033.437, 1032.226, 1036.68, 1034.104, 1029.8]
         ],
         "pt_round_trials_us": [
-          [1177.763, 1175.312, 1179.549, 1176.57, 1177.046],
-          [1422.038, 1422.024, 1422.227, 1421.96, 1386.678],
-          [1178.243, 1178.126, 1177.347, 1178.229, 1178.893],
-          [1176.664, 1177.56, 1176.493, 1176.282, 1176.59],
-          [1176.0, 1358.702, 1422.549, 1422.386, 1420.574],
-          [1171.901, 1174.859, 1174.806, 1173.866, 1174.213]
+          [1114.038, 1113.89, 1113.546, 1114.046, 1114.05],
+          [1114.195, 1115.699, 1115.123, 1114.701, 1114.178],
+          [1114.555, 1114.328, 1112.858, 1114.568, 1114.022],
+          [1111.099, 1115.186, 1113.71, 1112.736, 1114.125],
+          [1111.992, 1113.171, 1114.016, 1115.522, 1114.206],
+          [1114.034, 1114.376, 1113.592, 1112.149, 1113.128]
         ],
-        "alien_round_medians_us": [1039.915, 1033.25, 1033.184, 1032.784, 1029.979, 1060.531],
-        "pt_round_medians_us": [1177.046, 1422.024, 1178.229, 1176.59, 1420.574, 1174.213]
+        "alien_round_medians_us": [1034.822, 1040.307, 1036.73, 1033.67, 1031.093, 1033.437],
+        "pt_round_medians_us": [1114.038, 1114.701, 1114.328, 1113.71, 1114.016, 1113.592]
       },
       {
         "suite": "recsys_fullstack_v2",
@@ -1732,65 +1774,65 @@
         "alien_copied_bytes_per_replay": 109807652,
         "trials": 30,
         "reps": 20,
-        "alien_us": 1521.764,
-        "alien_p95_us": 1534.818,
-        "pt_us": 1918.265,
-        "pt_p95_us": 2324.793,
+        "alien_us": 1522.322,
+        "alien_p95_us": 1531.736,
+        "pt_us": 1911.313,
+        "pt_p95_us": 1913.416,
         "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
-        "pt_eager_cg_us": 2494.872,
+        "pt_eager_cg_us": 2487.47,
         "pt_arms": {
           "eager_cudagraph": {
             "status": "ok",
-            "us": 2494.872,
+            "us": 2487.47,
             "round_trials_us": [
-              [2495.51, 2494.237, 2494.802, 2495.022, 2494.109],
-              [2491.51, 2490.995, 2491.874, 2491.827, 2491.773],
-              [2494.211, 2495.054, 2495.109, 2493.005, 2492.101],
-              [2494.941, 2496.264, 2494.342, 2495.242, 2494.024],
-              [3028.854, 3027.274, 3028.23, 2537.982, 2495.352],
-              [2495.15, 2495.896, 2493.597, 2496.243, 2493.955]
+              [2497.264, 2500.112, 2492.77, 2493.789, 2497.552],
+              [2487.395, 2487.67, 2486.85, 2487.518, 2486.813],
+              [2489.238, 2489.787, 2489.488, 2489.726, 2490.32],
+              [2487.917, 2488.414, 2486.824, 2487.422, 2488.01],
+              [2485.002, 2485.714, 2485.046, 2485.958, 2485.349],
+              [2485.462, 2485.101, 2485.146, 2485.419, 2484.918]
             ],
-            "round_medians_us": [2494.802, 2491.773, 2494.211, 2494.941, 3027.274, 2495.15],
+            "round_medians_us": [2497.264, 2487.395, 2489.726, 2487.917, 2485.349, 2485.146],
             "graph_breaks": 0,
             "replay_rel_l2": 0.0,
             "replay_max_abs": 0.0
           },
           "compile_default_cudagraph": {
             "status": "ok",
-            "us": 1994.582,
+            "us": 1995.436,
             "round_trials_us": [
-              [2421.832, 2271.523, 1995.571, 1993.317, 1990.8],
-              [1994.202, 1994.555, 1994.405, 1994.61, 1994.544],
-              [1992.205, 1992.696, 1991.914, 1991.474, 1992.142],
-              [1994.837, 1995.909, 1995.482, 1997.77, 1996.699],
-              [1996.611, 1995.403, 1995.13, 1994.483, 1994.701],
-              [1994.333, 1994.41, 1995.134, 1994.4, 1994.864]
+              [1996.701, 1995.27, 1994.658, 1996.091, 1994.448],
+              [1997.01, 1995.83, 1995.766, 1995.59, 1996.11],
+              [1994.59, 1993.662, 1995.768, 1994.227, 1994.355],
+              [1996.018, 1996.738, 1998.571, 1995.373, 1995.186],
+              [1997.418, 1995.989, 1995.475, 1995.627, 1995.397],
+              [1995.125, 1994.886, 1992.917, 1993.115, 1993.686]
             ],
-            "round_medians_us": [1995.571, 1994.544, 1992.142, 1995.909, 1995.13, 1994.41],
+            "round_medians_us": [1995.27, 1995.83, 1994.355, 1996.018, 1995.627, 1993.686],
             "graph_breaks": 1,
             "replay_rel_l2": 0.012,
             "replay_max_abs": 0.25
           },
           "compile_max-autotune-no-cudagraphs_cudagraph": {
             "status": "ok",
-            "us": 1918.265,
+            "us": 1911.313,
             "round_trials_us": [
-              [1921.859, 1921.282, 1921.915, 1920.992, 1921.482],
-              [1916.074, 1915.923, 1916.534, 1916.67, 1916.042],
-              [1917.338, 1917.413, 1918.01, 1918.238, 1918.154],
-              [1918.842, 1919.704, 1918.293, 1918.432, 1919.29],
-              [2125.222, 2325.125, 2324.851, 2324.722, 2243.186],
-              [1914.893, 1914.434, 1914.254, 1914.221, 1913.998]
+              [1911.234, 1911.762, 1911.021, 1911.507, 1912.123],
+              [1913.547, 1913.821, 1912.485, 1912.317, 1911.821],
+              [1912.342, 1910.933, 1912.63, 1910.981, 1911.654],
+              [1912.064, 1913.256, 1911.533, 1911.141, 1911.392],
+              [1909.725, 1909.368, 1910.059, 1909.973, 1909.987],
+              [1908.389, 1907.688, 1907.45, 1907.058, 1907.853]
             ],
-            "round_medians_us": [1921.482, 1916.074, 1918.01, 1918.842, 2324.722, 1914.254],
+            "round_medians_us": [1911.507, 1912.485, 1911.654, 1911.533, 1909.973, 1907.688],
             "graph_breaks": 1,
-            "replay_rel_l2": 0.011977,
+            "replay_rel_l2": 0.011982,
             "replay_max_abs": 0.25
           }
         },
-        "speedup": 1.261,
-        "ci95_lo": 1.258,
-        "ci95_hi": 1.326,
+        "speedup": 1.256,
+        "ci95_lo": 1.252,
+        "ci95_hi": 1.258,
         "status": "WIN",
         "parity_reference": "canonical_eager_cudagraph",
         "parity_rel_l2": {
@@ -1804,12 +1846,12 @@
           "d_w_emb": 0.011112,
           "d_wgu": 0.004292,
           "d_wh": 0.00387,
-          "delta_p_m": 0.004184,
+          "delta_p_m": 0.004183,
           "delta_p_m_s2": 0.003885,
           "delta_v_m": 7.8e-05,
           "delta_v_m_s2": 7.8e-05,
           "loss": 7e-06,
-          "m_m_updated": 0.004292,
+          "m_m_updated": 0.004291,
           "m_m_updated_s2": 0.003921,
           "p_m_updated": 0.0,
           "p_m_updated_s2": 0.0,
@@ -1823,26 +1865,26 @@
           "w_gu_updated_s2": 1e-06
         },
         "max_rel_l2": 0.011112,
-        "alien_trials_us": [1518.301, 1517.739, 1517.699, 1514.92, 1517.501, 1522.677, 1522.733, 1521.803, 1521.626, 1521.19, 1521.178, 1523.656, 1521.725, 1523.234, 1520.382, 1530.493, 1524.933, 1522.266, 1525.398, 1525.64, 1535.006, 1532.858, 1537.824, 1534.589, 1527.294, 1520.398, 1518.141, 1520.456, 1518.907, 1519.802],
-        "pt_trials_us": [1921.859, 1921.282, 1921.915, 1920.992, 1921.482, 1916.074, 1915.923, 1916.534, 1916.67, 1916.042, 1917.338, 1917.413, 1918.01, 1918.238, 1918.154, 1918.842, 1919.704, 1918.293, 1918.432, 1919.29, 2125.222, 2325.125, 2324.851, 2324.722, 2243.186, 1914.893, 1914.434, 1914.254, 1914.221, 1913.998],
+        "alien_trials_us": [1531.502, 1521.722, 1514.613, 1522.232, 1531.928, 1525.478, 1522.214, 1524.434, 1521.426, 1522.4, 1526.286, 1529.429, 1527.949, 1525.438, 1532.819, 1520.238, 1519.157, 1517.563, 1517.75, 1516.613, 1529.288, 1525.45, 1531.05, 1523.477, 1516.736, 1519.81, 1521.355, 1520.741, 1522.666, 1522.243],
+        "pt_trials_us": [1911.234, 1911.762, 1911.021, 1911.507, 1912.123, 1913.547, 1913.821, 1912.485, 1912.317, 1911.821, 1912.342, 1910.933, 1912.63, 1910.981, 1911.654, 1912.064, 1913.256, 1911.533, 1911.141, 1911.392, 1909.725, 1909.368, 1910.059, 1909.973, 1909.987, 1908.389, 1907.688, 1907.45, 1907.058, 1907.853],
         "alien_round_trials_us": [
-          [1518.301, 1517.739, 1517.699, 1514.92, 1517.501],
-          [1522.677, 1522.733, 1521.803, 1521.626, 1521.19],
-          [1521.178, 1523.656, 1521.725, 1523.234, 1520.382],
-          [1530.493, 1524.933, 1522.266, 1525.398, 1525.64],
-          [1535.006, 1532.858, 1537.824, 1534.589, 1527.294],
-          [1520.398, 1518.141, 1520.456, 1518.907, 1519.802]
+          [1531.502, 1521.722, 1514.613, 1522.232, 1531.928],
+          [1525.478, 1522.214, 1524.434, 1521.426, 1522.4],
+          [1526.286, 1529.429, 1527.949, 1525.438, 1532.819],
+          [1520.238, 1519.157, 1517.563, 1517.75, 1516.613],
+          [1529.288, 1525.45, 1531.05, 1523.477, 1516.736],
+          [1519.81, 1521.355, 1520.741, 1522.666, 1522.243]
         ],
         "pt_round_trials_us": [
-          [1921.859, 1921.282, 1921.915, 1920.992, 1921.482],
-          [1916.074, 1915.923, 1916.534, 1916.67, 1916.042],
-          [1917.338, 1917.413, 1918.01, 1918.238, 1918.154],
-          [1918.842, 1919.704, 1918.293, 1918.432, 1919.29],
-          [2125.222, 2325.125, 2324.851, 2324.722, 2243.186],
-          [1914.893, 1914.434, 1914.254, 1914.221, 1913.998]
+          [1911.234, 1911.762, 1911.021, 1911.507, 1912.123],
+          [1913.547, 1913.821, 1912.485, 1912.317, 1911.821],
+          [1912.342, 1910.933, 1912.63, 1910.981, 1911.654],
+          [1912.064, 1913.256, 1911.533, 1911.141, 1911.392],
+          [1909.725, 1909.368, 1910.059, 1909.973, 1909.987],
+          [1908.389, 1907.688, 1907.45, 1907.058, 1907.853]
         ],
-        "alien_round_medians_us": [1517.699, 1521.803, 1521.725, 1525.398, 1534.589, 1519.802],
-        "pt_round_medians_us": [1921.482, 1916.074, 1918.01, 1918.842, 2324.722, 1914.254]
+        "alien_round_medians_us": [1522.232, 1522.4, 1527.949, 1517.75, 1525.45, 1521.355],
+        "pt_round_medians_us": [1911.507, 1912.485, 1911.654, 1911.533, 1909.973, 1907.688]
       }
     ]
   }

@@ -154,6 +154,11 @@ def run_serve_pt(
             parity["logits_rel_l2"] = round(_rel_l2(a_log, out), 6)
             print(f"PARITY_V2 {cell} {parity}", flush=True)
 
+    _last_clk = [0]
+
+    def _serve_reset():
+        _last_clk[0] = _stabilize_gpu_clock(500)
+
     with torch.no_grad():
         eu, cu, ccu, cm, details = time_eager_cg_and_compile(
             fn,
@@ -162,9 +167,11 @@ def run_serve_pt(
             prewarm_stream=True,
             prewarm_steps=3,
             compile_modes=compile_modes,
+            reset_fn=_serve_reset,
             return_details=True,
         )
-    return eu, cu, ccu, cm, details, parity
+    post_clk = _read_sm_clock_mhz()
+    return eu, cu, ccu, cm, details, parity, (post_clk or _last_clk[0])
 
 
 def run_train_pt(
@@ -239,7 +246,9 @@ def run_train_pt(
     scale, alpha = 0.125, 1.0 / l_seq
     bh = b_req * n_heads
 
-    def reset_state():
+    _last_clk = [0]
+
+    def reset_state(boost: bool = True):
         with torch.no_grad():
             p_m.copy_(w_gu_init.float())
             w_gu.copy_(w_gu_init)
@@ -247,6 +256,8 @@ def run_train_pt(
             st["step"].zero_()
             st["exp_avg"].zero_()
             st["exp_avg_sq"].zero_()
+        if boost:
+            _last_clk[0] = _stabilize_gpu_clock(500)
 
     def fn():
         for p in params:
@@ -294,7 +305,7 @@ def run_train_pt(
         if p_st.exists():
             a_st = _load_bin(p_st, torch.float64, (3,))
             nsteps = int(round(float(a_st[0].item())))
-        reset_state()
+        reset_state(boost=False)
         for _ in range(nsteps):
             loss = fn()
         torch.cuda.synchronize()
@@ -343,7 +354,36 @@ def run_train_pt(
         reset_fn=reset_state,
         return_details=True,
     )
-    return eu, cu, ccu, cm, details, parity
+    post_clk = _read_sm_clock_mhz()
+    return eu, cu, ccu, cm, details, parity, (post_clk or _last_clk[0])
+
+
+def _read_sm_clock_mhz() -> int:
+    try:
+        import subprocess as _sp
+        _r = _sp.run(
+            ["nvidia-smi", "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+        for _ln in _r.stdout.splitlines():
+            _s = _ln.strip()
+            if _s.isdigit():
+                return int(_s)
+    except Exception:
+        pass
+    return 0
+
+
+def _stabilize_gpu_clock(iters: int = 500) -> int:
+    with torch.no_grad():
+        _wa = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+        _wb = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+        for _ in range(iters):
+            _wc = _wa @ _wb
+        torch.cuda.synchronize()
+        clk = _read_sm_clock_mhz()
+        del _wa, _wb, _wc
+    return clk
 
 
 def main():
@@ -356,20 +396,24 @@ def main():
     if not compile_modes:
         raise SystemExit("--compile-modes must specify at least one mode")
 
+    # Initial 500-iter non-zero (0.01) 4096x4096 BF16 Tensor Core clock stabilization (locks A100 at 1410 MHz)
+    _stabilize_gpu_clock(500)
+    torch.cuda.empty_cache()
+
     rows = []
     for cell, mode, b_req, l_seq, iters in STANDALONE_CELLS:
         if mode == "serve":
-            eu, cu, ccu, cm, details, parity = run_serve_pt(
+            eu, cu, ccu, cm, details, parity, sm_clk = run_serve_pt(
                 b_req, l_seq, iters=iters, compile_modes=compile_modes, parity_dir=args.parity_dir, cell=cell
             )
         else:
-            eu, cu, ccu, cm, details, parity = run_train_pt(
+            eu, cu, ccu, cm, details, parity, sm_clk = run_train_pt(
                 b_req, l_seq, iters=iters, compile_modes=compile_modes, parity_dir=args.parity_dir, cell=cell
             )
         torch.cuda.empty_cache()
         print(
             f"PT_V2 {cell} mode={mode} eager_us={eu:.3f} cg_us={cu:.3f} "
-            f"compile_cg_us={ccu:.3f} compile_mode={cm}",
+            f"compile_cg_us={ccu:.3f} compile_mode={cm} sm_clock_mhz={sm_clk}",
             flush=True,
         )
         row = {
@@ -383,6 +427,7 @@ def main():
             "pt_compile_mode": cm,
             "pt_compile_mode_details": details,
             "pt_best_us": round(min(eu, cu, ccu), 3),
+            "sm_clock_mhz": sm_clk,
         }
         if parity:
             row["parity"] = parity

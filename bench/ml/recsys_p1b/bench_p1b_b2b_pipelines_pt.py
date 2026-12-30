@@ -44,6 +44,7 @@ CANONICAL_SOURCE_FILES = frozenset({
     "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln",
     "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln",
     "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln",
+    "bench/ml/recsys/recsys_a100_fused_ptx.aln",
 })
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
@@ -72,6 +73,15 @@ CANONICAL_GATE_S_KERNELS = frozenset({
         "lw_attn_tc_bwd_dkv_bf16_mf_d64", "lw_attn_tc_bwd_dq_bf16_mf_d64", "lw_attn_tc_fwd_bf16_mf_d64",
         "rmmoe_bwd_bf16", "rmmoe_fwd_bf16",
         "rse_bwd_scatter_bf16_sum_d64", "rse_fwd_bf16_sum_d64",
+        "alien_rcopt_bce_t8_bf16", "alien_rcopt_bce_reduce_t8", "alien_rcopt_head_fwd_tc_bf16",
+        "alien_rcopt_lw_attn_bwd_l32_d64_bf16", "alien_rcopt_lw_fwd_l32_d64_bf16",
+        "alien_rcopt_dcn_2l_serve_bf16", "alien_rcopt_ple_dcn_2l_serve_bf16",
+        "alien_rcopt_qkv_3way_v2_bf16", "alien_rcopt_dcn_dz_db_bf16", "alien_rcopt_dcn_db_red_bf16",
+        "alien_rcopt_dcn_zv_cross_bf16", "alien_rcopt_dcn_l1_to_l0_dz_bf16",
+        "alien_rcopt_head_bwd_do_tc_bf16", "alien_rcopt_pack_qkv_w_bf16", "alien_rcopt_unpack_qkv_w_bf16",
+        "alien_rcopt_lw_fwd_l32_qkv_bf16", "alien_rcopt_lw_bwd_l32_qkv_bf16",
+        "alien_rcopt_qkv768_to_bhsd_bf16", "alien_rcopt_bhsd_add_to_qkv768_bf16",
+        "alien_rcopt_lw_head_fwd_l32_qkv_bf16",
     )
 })
 
@@ -116,8 +126,8 @@ _ROW_KEY_ORDER: Tuple[str, ...] = (
 )
 
 SUITE_MODULE_COUNTS: Dict[str, Dict[str, int]] = {
-    "recsys_e2e": {"serve": 3, "train": 4},
-    "recsys_fullstack": {"serve": 5, "train": 6},
+    "recsys_e2e": {"serve": 4, "train": 13},
+    "recsys_fullstack": {"serve": 7, "train": 13},
     "recsys_fullstack_v2": {"serve": 7, "train": 9},
 }
 
@@ -462,15 +472,16 @@ def compute_b2b_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
             "tagged arch_ptx+cublaslt with pure_alien_gpu=false)."
         ),
         "reproduce_build": (
-            "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods "
-            "--lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods --lib-dir lib/ml/cuda_attn_mods "
-            "--lib-dir lib/ptx_mods --file bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>"
+            "make ml-runtime && ./build/alien --lib-dir lib --lib-dir bench/ml/recsys "
+            "--lib-dir lib/ml/cuda_recsys_mods --lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods "
+            "--lib-dir lib/ml/cuda_attn_mods --lib-dir lib/ptx_mods "
+            "--file bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>"
         ),
         "closure_scope": (
-            "14 selected Batch-2B files (11 kernel modules plus pipeline benchmark driver, Python "
-            "orchestrator/reducer, and sanitizer cert driver); compiled executables alien-ml-rt, "
-            "bench_p1b_b2b_pipelines_pure_aln, and cert_p1b_b2b are independently bound by whole-binary "
-            "SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts."
+            "15 selected Batch-2B files (12 kernel modules including recsys_a100_fused_ptx.aln plus "
+            "pipeline benchmark driver, Python orchestrator/reducer, and sanitizer cert driver); compiled "
+            "executables alien-ml-rt, bench_p1b_b2b_pipelines_pure_aln, and cert_p1b_b2b are independently "
+            "bound by whole-binary SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts."
         ),
         "source_count": len(sfiles),
         "closure_count": len(cfiles),
@@ -1204,10 +1215,10 @@ def run_full_suite(bins_dir: pathlib.Path, out_path: Optional[pathlib.Path], war
         dynamo_frames_baseline = dict(torch._dynamo.utils.counters["frames"])
         parity_worst: Dict[str, Dict[str, float]] = {}
 
-        # GPU clock pre-stabilization warmup before round 0
-        wa = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-        wb = torch.randn((2048, 2048), device="cuda", dtype=torch.bfloat16)
-        for _ in range(40):
+        # GPU clock pre-stabilization warmup before round 0 (500 iters locks A100 at 1410 MHz)
+        wa = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+        wb = torch.full((4096, 4096), 0.01, device="cuda", dtype=torch.bfloat16)
+        for _ in range(500):
             _ = wa @ wb
         torch.cuda.synchronize()
         del wa, wb
@@ -1217,6 +1228,13 @@ def run_full_suite(bins_dir: pathlib.Path, out_path: Optional[pathlib.Path], war
         print(f"=== GPU pre-stabilization complete (sm_clock_mhz={pre_clk}) ===", flush=True)
 
         def _run_pt_round(r_idx: int) -> None:
+            # Symmetric 500-iter GPU boost-clock pre-stabilization (matches Alien side of every ABBA round).
+            sa = torch.full((4096, 4096), 0.01, device="cuda", dtype=DT_BF16)
+            sb = torch.full((4096, 4096), 0.01, device="cuda", dtype=DT_BF16)
+            for _ in range(500):
+                _ = sa @ sb
+            torch.cuda.synchronize()
+            del sa, sb
             for c in expected_cells:
                 cinfo = cases[c]
                 ref_snap = cinfo["ref_snap"]
@@ -1512,6 +1530,12 @@ def _validate_and_project_wheel_info(w: Any, live_w: Dict[str, Any], label: str)
         raise ValueError(f"{label}: invalid torch_wheel")
     tr = w["triton"]
     ltr = live_w["triton"]
+    if live_w.get("torch_version") != "2.11.0+cu128" or w.get("torch_version") != "2.11.0+cu128":
+        raise ValueError(f"{label}: unpinned torch_version raw={w.get('torch_version')!r} live={live_w.get('torch_version')!r}")
+    if live_w.get("dist_name") != "torch==2.11.0+cu128" or w.get("dist_name") != "torch==2.11.0+cu128":
+        raise ValueError(f"{label}: unpinned torch dist_name raw={w.get('dist_name')!r} live={live_w.get('dist_name')!r}")
+    if ltr.get("dist_name") != "triton==3.6.0" or tr.get("dist_name") != "triton==3.6.0":
+        raise ValueError(f"{label}: unpinned triton dist_name raw={tr.get('dist_name')!r} live={ltr.get('dist_name')!r}")
     for k in ("torch_version", "dist_name", "installer", "installed_record_raw_sha256", "dist_info_metadata_sha256", "dist_info_wheel_file_sha256"):
         if not isinstance(w.get(k), str) or w[k] != live_w[k]:
             raise ValueError(f"{label}: torch_wheel.{k} mismatch")
@@ -1821,8 +1845,8 @@ def _validate_and_reduce_b2b(
         "ACTIVE_WIP if speedup<=0.97 or ci95_hi<1.0, else TIE), allow_tf32=False, live PLAN_INFO cgraph=1 cg_patch=0, "
         "ALIEN_ML_LT_TUNE_MIN_HITS=1, fresh empty per-run Inductor/Triton caches, matched 1-to-1 backward weight "
         "gradients audited on explicit matrix products before fusion in the actual timed compiled Inductor FX graphs "
-        "of both torch.compile arms (Alien's recsys_e2e training computes one extra DCN product relative to PyTorch, "
-        "counting against Alien), recsys_e2e and recsys_fullstack using fused stride-8-aligned "
+        "of both torch.compile arms (matched 1-to-1 DCN/QKV/Head backward gradients on both sides), "
+        "recsys_e2e and recsys_fullstack using fused stride-8-aligned "
         "aten._scaled_dot_product_efficient_attention, and recsys_fullstack_v2 using a synthetic BHLD-reinterpreted "
         "Causal HSTU+RAB composition (contiguous [B*L, H*D] Q/K/V fed directly as [B, H, L, D] without transpose on "
         "either side) with in-place AdamW verified across 2 consecutive replays (t=0 -> t=1 -> t=2) on every arm "
@@ -1973,9 +1997,320 @@ def _validate_and_reduce_b2b(
     print(f"B2B_REDUCED_OK: H100={hs['win_rate']} gm={hs['geomean_vs_best_pt']}x | A100={as_['win_rate']} gm={as_['geomean_vs_best_pt']}x")
 
 
+def _validate_and_reduce_b2b_a100_only(
+    repo: pathlib.Path, bins_dir: pathlib.Path,
+    a100_raw: pathlib.Path, a100_log: pathlib.Path,
+    gate_s_path: pathlib.Path, gate_m_a100_path: pathlib.Path,
+) -> None:
+    """Fail-closed A100-only B2B reducer (leaves committed H100 JSONs untouched)."""
+    runner_sha = hashlib.sha256(pathlib.Path(__file__).resolve().read_bytes()).hexdigest()
+    exp_m = compute_b2b_manifest(repo, bins_dir)
+    disk_bins = exp_m["binary_files"]
+    live_wheel = _torch_wheel_info()
+
+    a_text = a100_raw.read_text(encoding="utf-8")
+    a_doc = _loads_strict(a_text)
+    a_sha = hashlib.sha256(a_text.encode("utf-8")).hexdigest()
+    a_log_doc = _extract_verbatim_json_from_log(a100_log, "A100")
+    if a_log_doc != a_doc:
+        raise ValueError("A100 raw JSON does not match verbatim log capture")
+    _verify_manifest(a_doc.get("provenance") or {}, runner_sha, repo, bins_dir)
+    if a_doc.get("provenance") != exp_m:
+        raise ValueError("A100 raw provenance does not match live checkout + bins")
+
+    gs = _loads_strict(gate_s_path.read_text(encoding="utf-8"))
+    gma = _loads_strict(gate_m_a100_path.read_text(encoding="utf-8"))
+    gsk = gs.get("kernels") or []
+    if (gs.get("status") != "PASS" or gs.get("toolchains") != ["12.8", "13.0"]
+            or not _is_strict_int(gs.get("ptx_files")) or not _is_strict_int(gs.get("total"))
+            or not _is_strict_int(gs.get("passed")) or gs.get("passed") != gs.get("total")
+            or gs.get("ptx_files") != len(CANONICAL_GATE_S_KERNELS)
+            or gs.get("total") != 2 * len(CANONICAL_GATE_S_KERNELS)
+            or set(gsk) != CANONICAL_GATE_S_KERNELS
+            or any((not _is_strict_int(gs.get(k)) or gs.get(k) != 0) for k in ("warns", "stacks", "spills", "fails"))):
+        raise ValueError("Gate S receipt failed invariants")
+
+    tools = gma.get("tools") or {}
+    if (gma.get("status") != "PASS" or gma.get("cert_pass") is not True
+            or gma.get("scope") != "cert_p1b_b2b_smoke_cg_patch_0"
+            or not _is_strict_int(gma.get("cg_patch")) or gma.get("cg_patch") != 0
+            or str(gma.get("gpu", "")) != "NVIDIA PG509-210"
+            or gma.get("compute_capability") != "sm_80"
+            or not _is_strict_int(gma.get("sm_count")) or gma.get("sm_count") != 108
+            or gma.get("cert_binary_sha256") != disk_bins["cert_p1b_b2b"]
+            or gma.get("rt_binary_sha256") != disk_bins["alien-ml-rt"]
+            or any((not _is_strict_int(tools.get(t)) or tools.get(t) != 0) for t in ("memcheck", "racecheck", "initcheck", "synccheck"))):
+        raise ValueError("Gate M A100 failed invariants")
+
+    proj_gm_a = {
+        "status": "PASS", "scope": "cert_p1b_b2b_smoke_cg_patch_0",
+        "gpu": "NVIDIA PG509-210", "compute_capability": "sm_80", "sm_count": 108, "cg_patch": 0, "cert_pass": True,
+        "cert_binary_sha256": disk_bins["cert_p1b_b2b"], "rt_binary_sha256": disk_bins["alien-ml-rt"],
+        "tools": {t: 0 for t in ("memcheck", "racecheck", "initcheck", "synccheck")},
+    }
+    proj_gs = {
+        "status": "PASS", "toolchains": ["12.8", "13.0"], "ptx_files": int(gs["ptx_files"]),
+        "total": int(gs["total"]), "passed": int(gs["passed"]), "warns": 0, "stacks": 0, "spills": 0, "fails": 0,
+        "kernels": sorted(gsk),
+    }
+
+    if (a_doc.get("benchmark_status") != "certified_public_pypi_pytorch"
+            or a_doc.get("pytorch") != "2.11.0+cu128" or a_doc.get("cuda") != "12.8"
+            or a_doc.get("triton") != "3.6.0" or a_doc.get("tf32_enabled") is not False):
+        raise ValueError("A100: invalid software header")
+    if not _valid_iso_utc(a_doc.get("date_utc")):
+        raise ValueError("A100: invalid date_utc")
+    mem = a_doc.get("total_memory_gib")
+    if isinstance(mem, bool) or not isinstance(mem, (int, float)) or not math.isfinite(float(mem)) or not (78.0 <= float(mem) <= 82.0):
+        raise ValueError("A100: invalid total_memory_gib")
+    proj_wa = _validate_and_project_wheel_info(a_doc.get("torch_wheel"), live_wheel, "A100")
+    gn, cc, sms, pci = a_doc.get("gpu"), a_doc.get("compute_capability"), a_doc.get("sm_count"), a_doc.get("pci_bus_id")
+    pci_ok = (pci is None) or (isinstance(pci, str) and bool(_PCI_BUS_RE.fullmatch(pci)) and not pci.endswith(":00:00"))
+    if gn != "NVIDIA PG509-210" or cc != "sm_80" or not _is_strict_int(sms) or sms != 108 or not pci_ok:
+        raise ValueError("A100: invalid GPU identity")
+    inter = a_doc.get("interleaving") or {}
+    if (not _is_strict_int(inter.get("rounds")) or inter.get("rounds") != 6
+            or not _is_strict_int(inter.get("trials_per_round")) or inter.get("trials_per_round") != 5
+            or not _is_strict_int(inter.get("warmup_replays")) or inter.get("warmup_replays") != 20
+            or not _is_strict_int(inter.get("reps_per_trial")) or inter.get("reps_per_trial") != 20
+            or inter.get("round_order") != ROUND_ORDER):
+        raise ValueError("A100: invalid interleaving")
+    clk = a_doc.get("clock_telemetry")
+    if not isinstance(clk, dict):
+        raise ValueError("A100: missing clock_telemetry")
+    def _ok_clk(v: Any) -> bool:
+        return v is None or (_is_strict_int(v) and 100 <= v <= 4000)
+    rs, re_ = clk.get("round_start_mhz"), clk.get("round_end_mhz")
+    if (not _ok_clk(clk.get("pre_stabilization_mhz"))
+            or not isinstance(rs, list) or len(rs) != 6 or not all(_ok_clk(x) for x in rs)
+            or not isinstance(re_, list) or len(re_) != 6 or not all(_ok_clk(x) for x in re_)):
+        raise ValueError(f"A100: invalid clock_telemetry {clk!r}")
+    if a_doc.get("fresh_inductor_cache") is not True:
+        raise ValueError("A100: fresh_inductor_cache must be True")
+
+    def _val_rt(rtr: Any, flat: Any, rmeds: Any, tag: str) -> Tuple[List[List[float]], List[float], float]:
+        if not isinstance(rtr, list) or len(rtr) != 6:
+            raise ValueError(f"{tag}: need 6 rounds")
+        cr: List[List[float]] = []
+        rm: List[float] = []
+        for blk in rtr:
+            if not isinstance(blk, list) or len(blk) != 5:
+                raise ValueError(f"{tag}: need 5 trials/round")
+            cb = []
+            for x in blk:
+                if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)) or float(x) < 1.0:
+                    raise ValueError(f"{tag}: invalid trial {x!r} (< 1.0 us)")
+                cb.append(round(float(x), 3))
+            cr.append(cb); rm.append(round(float(np.median(cb)), 3))
+        concat = [x for blk in cr for x in blk]
+        if flat is not None and (not isinstance(flat, list) or len(flat) != 30 or any(abs(a - float(b)) > 0.002 for a, b in zip(concat, flat))):
+            raise ValueError(f"{tag}: flat trials mismatch")
+        if rmeds is not None and (not isinstance(rmeds, list) or len(rmeds) != 6 or any(abs(a - float(b)) > 0.002 for a, b in zip(rm, rmeds))):
+            raise ValueError(f"{tag}: round medians mismatch")
+        med = float(np.median(concat))
+        if max(concat) > 2.0 * med or max(rm) > 2.0 * float(np.median(rm)):
+            raise ValueError(f"{tag}: trial/round spread > 2.0x")
+        return cr, rm, med
+
+    suites = a_doc.get("suites") or {}
+    if set(suites.keys()) != set(CANONICAL_CELLS.keys()):
+        raise ValueError("A100: suite keys mismatch")
+
+    a_suites: Dict[str, List[Dict[str, Any]]] = {}
+    for sk in ("recsys_e2e", "recsys_fullstack", "recsys_fullstack_v2"):
+        rows = suites[sk]
+        if not isinstance(rows, list) or [r.get("cell") for r in rows] != CANONICAL_CELLS[sk]:
+            raise ValueError(f"A100.{sk}: cell list mismatch")
+        crows: List[Dict[str, Any]] = []
+        for row in rows:
+            cid = row["cell"]
+            _, _, b_req, l_seq, train = CELL_SPEC_MAP[cid]
+            if (row.get("arch") != "sm_80" or row.get("kernel_backend") != "sm_80_ptx+cublaslt"
+                    or row.get("graph_mechanism") != "plan_info_cgraph" or row.get("plan_info_checked") is not True
+                    or not _is_strict_int(row.get("cgraph")) or row.get("cgraph") != 1
+                    or not _is_strict_int(row.get("cg_patch")) or row.get("cg_patch") != 0
+                    or not _is_strict_int(row.get("trials")) or row.get("trials") != 30
+                    or not _is_strict_int(row.get("reps")) or row.get("reps") != 20):
+                raise ValueError(f"A100.{sk}.{cid}: canonical metadata mismatch")
+            a_rtr, a_rm, a_med = _val_rt(row.get("alien_round_trials_us"), row.get("alien_trials_us"), row.get("alien_round_medians_us"), f"A100.{cid}.alien")
+            a_flat = [x for blk in a_rtr for x in blk]
+            pt_arms = row.get("pt_arms")
+            if not isinstance(pt_arms, dict) or set(pt_arms.keys()) != set(PT_ARMS_REQ):
+                raise ValueError(f"A100.{cid}: pt_arms keys mismatch")
+            c_arms: Dict[str, Dict[str, Any]] = {}
+            ok_arms: Dict[str, float] = {}
+            arm_rtrs: Dict[str, List[List[float]]] = {}
+            for ak in PT_ARMS_REQ:
+                av = pt_arms[ak]
+                if not isinstance(av, dict) or av.get("status") != "ok":
+                    raise ValueError(f"A100.{cid}.{ak}: arm must be ok")
+                ar_rtr, ar_rm, ar_med = _val_rt(av.get("round_trials_us"), None, av.get("round_medians_us"), f"A100.{cid}.{ak}")
+                if isinstance(av.get("us"), bool) or not isinstance(av.get("us"), (int, float)) or abs(round(ar_med, 3) - float(av["us"])) > 0.005:
+                    raise ValueError(f"A100.{cid}.{ak}: us mismatch")
+                gb = av.get("graph_breaks")
+                exp_gb = 0 if ak == "eager_cudagraph" else CANONICAL_GRAPH_BREAKS[cid]
+                rrl, rma = av.get("replay_rel_l2"), av.get("replay_max_abs")
+                if (isinstance(gb, bool) or not isinstance(gb, int) or gb != exp_gb
+                        or isinstance(rrl, bool) or not isinstance(rrl, (int, float)) or not math.isfinite(float(rrl)) or not (0.0 <= float(rrl) <= 0.03)
+                        or isinstance(rma, bool) or not isinstance(rma, (int, float)) or not math.isfinite(float(rma)) or not (0.0 <= float(rma) <= 2.0)):
+                    raise ValueError(f"A100.{cid}.{ak}: invalid gb/replay parity")
+                ok_arms[ak] = round(ar_med, 3); arm_rtrs[ak] = ar_rtr
+                c_arms[ak] = {
+                    "status": "ok", "us": round(ar_med, 3), "round_trials_us": ar_rtr, "round_medians_us": ar_rm,
+                    "graph_breaks": gb, "replay_rel_l2": round(float(rrl), 6), "replay_max_abs": round(float(rma), 6),
+                }
+            best_arm = min(ok_arms.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if row.get("pt_best_arm") != best_arm:
+                raise ValueError(f"A100.{cid}: pt_best_arm mismatch")
+            p_rtr, p_rm, p_med = _val_rt(row.get("pt_round_trials_us"), row.get("pt_trials_us"), row.get("pt_round_medians_us"), f"A100.{cid}.pt")
+            if p_rtr != arm_rtrs[best_arm]:
+                raise ValueError(f"A100.{cid}: row pt_round_trials_us != selected arm")
+            p_flat = [x for blk in p_rtr for x in blk]
+            pr = row.get("parity_rel_l2")
+            exp_outs = CANONICAL_OUTPUT_NAMES[cid]
+            if not isinstance(pr, dict) or set(pr.keys()) != set(exp_outs):
+                raise ValueError(f"A100.{cid}: parity_rel_l2 keys mismatch")
+            c_pr = {}
+            for pk in sorted(pr):
+                pv = pr[pk]
+                if pk in ("state_s1", "state_s2"):
+                    ptol = 0.0
+                elif pk in ("loss", "p_m_updated", "p_m_updated_s2"):
+                    ptol = 0.005
+                elif pk in (
+                    "m_m_updated", "v_m_updated", "step_ctx", "delta_p_m", "delta_v_m",
+                    "m_m_updated_s2", "v_m_updated_s2", "step_ctx_s2", "delta_p_m_s2", "delta_v_m_s2",
+                ):
+                    ptol = 0.015
+                else:
+                    ptol = 0.03
+                if isinstance(pv, bool) or not isinstance(pv, (int, float)) or not math.isfinite(float(pv)) or not (0.0 <= float(pv) <= ptol):
+                    raise ValueError(f"A100.{cid}: invalid parity_rel_l2[{pk}]={pv!r}")
+                c_pr[pk] = round(float(pv), 6)
+            cbytes = row.get("alien_copied_bytes_per_replay")
+            if isinstance(cbytes, bool) or not isinstance(cbytes, int) or cbytes != CANONICAL_COPIED_BYTES[cid]:
+                raise ValueError(f"A100.{cid}: invalid alien_copied_bytes_per_replay={cbytes!r}")
+            sp, lo, hi = _bootstrap_ci_paired(p_rtr, a_rtr)
+            comp = {
+                "suite": sk, "cell": cid, "mode": "train" if train else "serve",
+                "b_req": b_req, "seq_len": l_seq, "cands": b_req * l_seq,
+                "arch": "sm_80", "kernel_backend": "sm_80_ptx+cublaslt",
+                "graph_mechanism": "plan_info_cgraph", "plan_info_checked": True, "cgraph": 1, "cg_patch": 0,
+                "alien_copied_bytes_per_replay": cbytes,
+                "trials": 30, "reps": 20,
+                "alien_us": round(a_med, 3), "alien_p95_us": round(float(np.percentile(a_flat, 95)), 3),
+                "pt_us": round(p_med, 3), "pt_p95_us": round(float(np.percentile(p_flat, 95)), 3),
+                "pt_best_arm": best_arm, "pt_eager_cg_us": ok_arms["eager_cudagraph"], "pt_arms": c_arms,
+                "speedup": round(sp, 3), "ci95_lo": round(lo, 3), "ci95_hi": round(hi, 3), "status": _classify(sp, lo, hi),
+                "parity_reference": "canonical_eager_cudagraph",
+                "parity_rel_l2": c_pr, "max_rel_l2": round(max(c_pr.values()), 6),
+                "alien_trials_us": a_flat, "pt_trials_us": p_flat,
+                "alien_round_trials_us": a_rtr, "pt_round_trials_us": p_rtr,
+                "alien_round_medians_us": a_rm, "pt_round_medians_us": p_rm,
+            }
+            crows.append({k: comp[k] for k in _ROW_KEY_ORDER})
+        a_suites[sk] = crows
+
+    def _sum(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        w = sum(1 for r in rows if r["status"] == "WIN")
+        t = sum(1 for r in rows if r["status"] == "TIE")
+        l = sum(1 for r in rows if r["status"] == "ACTIVE_WIP")
+        gm = math.exp(sum(math.log(float(np.median(r["pt_trials_us"])) / float(np.median(r["alien_trials_us"]))) for r in rows) / len(rows))
+        return {"total_cells": len(rows), "wins": w, "ties": t, "active_wip": l, "win_rate": f"{w}/{len(rows)} ({100.0 * w / len(rows):.1f}%)", "geomean_vs_best_pt": round(gm, 4)}
+
+    a_all = [r for rows in a_suites.values() for r in rows]
+    tot_par = sum(len(r["parity_rel_l2"]) for r in a_all)
+    a_max_par = round(max(r["max_rel_l2"] for r in a_all), 6)
+    gate_m_note = (
+        "cert_p1b_b2b smoke scope (CUDA Graph capture enabled via rt-set-plan-cgraph, single execution "
+        "per plan, no repeated timed replay, no cuBLASLt GEMMs; exercises all 10 Pure-Alien PTX pipeline "
+        "kernel families plus rc_add2 and all 20 recsys_a100_fused_ptx kernels; cuBLASLt GEMM stages "
+        f"parity-verified live across all {tot_par} parity checks on all 6 rounds in "
+        "bench_p1b_b2b_pipelines_pt.py; verified 4/4 tools 0/0/0/0 on A100)."
+    )
+    proj_prov = {k: exp_m[k] for k in ("implementation", "reproduce_build", "closure_scope", "source_count", "closure_count", "source_manifest_sha256", "closure_manifest_sha256", "binary_manifest_sha256", "runner_sha256", "binary_files", "source_files", "closure_files")}
+    proj_inter = {"schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)", "rounds": 6, "round_order": list(ROUND_ORDER), "trials_per_round": 5, "pooled_trials": 30, "warmup_replays": 20, "reps_per_trial": 20, "ci_method": "paired_block_bootstrap_2000"}
+
+    a_comb_proto = (
+        "Combined 15-cell A100 P1-B Batch-2B composed RecSys pipelines (recsys_e2e, recsys_fullstack, "
+        "recsys_fullstack_v2; Pure-Alien PTX modules including recsys_a100_fused_ptx paired with cuBLASLt GEMMs): "
+        "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials/side; "
+        "20 warmup replays; 20 reps/trial; paired-block 2000-resample bootstrap CI; WIN if speedup>=1.03 and ci95_lo>1.0, "
+        "ACTIVE_WIP if speedup<=0.97 or ci95_hi<1.0, else TIE), allow_tf32=False, live PLAN_INFO cgraph=1 cg_patch=0, "
+        "ALIEN_ML_LT_TUNE_MIN_HITS=1, fresh empty per-run Inductor/Triton caches, matched 1-to-1 backward weight "
+        f"gradients audited on both compiled arms ({tot_par} live float64 parity checks on all 6 rounds, "
+        f"observed max_rel_l2={a_max_par:.6f})."
+    )
+    a_comb = {
+        "schema": "alien_ml_p1b_b2b_pipelines_pure_aln_v2",
+        "date_utc": str(a_doc["date_utc"]), "benchmark_status": "certified_public_pypi_pytorch",
+        "gpu": str(a_doc["gpu"]), "compute_capability": "sm_80", "sm_count": 108,
+        "total_memory_gib": round(float(a_doc["total_memory_gib"]), 2), "pci_bus_id": a_doc["pci_bus_id"],
+        "pytorch": "2.11.0+cu128", "cuda": "12.8", "triton": "3.6.0", "tf32_enabled": False,
+        "torch_wheel": proj_wa, "interleaving": proj_inter, "clock_telemetry": a_doc["clock_telemetry"],
+        "fresh_inductor_cache": True, "provenance": proj_prov, "raw_capture_sha256": a_sha,
+        "protocol": a_comb_proto, "summary": _sum(a_all),
+        "certification": {
+            "pure_alien_gpu": False, "execution_scope": "mixed_pure_alien_ptx_and_cublaslt_pipelines",
+            "module_counts_by_suite": SUITE_MODULE_COUNTS,
+            "parity_checks_verified": tot_par, "max_parity_rel_l2": a_max_par,
+            "cu_budget": 0, "graph_mechanism": "plan_info_cgraph", "cg_patch": 0,
+            "gate_m_scope_note": gate_m_note, "gate_s_ptxas_12_8_and_13_0": proj_gs, "gate_m_compute_sanitizer": proj_gm_a,
+        },
+        "suites": a_suites,
+    }
+    staged: Dict[pathlib.Path, Dict[str, Any]] = {
+        repo / "bench/ml/results/results_a100_p1b_b2b_pipelines_pure_aln.json": a_comb,
+    }
+    h_existing = {}
+    hp = repo / "bench/ml/results/results_h100_p1b_b2b_pipelines_pure_aln.json"
+    if hp.is_file():
+        h_existing = json.loads(hp.read_text(encoding="utf-8")).get("suites") or {}
+    for sk in ("recsys_e2e", "recsys_fullstack", "recsys_fullstack_v2"):
+        mc = SUITE_MODULE_COUNTS[sk]
+        sk_max_par = round(max(r["max_rel_l2"] for r in a_suites[sk]), 6)
+        sk_tot_par = sum(len(r["parity_rel_l2"]) for r in a_suites[sk])
+        other_sum = _sum(h_existing[sk]) if sk in h_existing else {}
+        sdoc = {
+            "schema": f"alien_ml_a100_{sk}_pure_aln_v2",
+            "suite": sk, "date_utc": str(a_doc["date_utc"]),
+            "benchmark_status": "certified_public_pypi_pytorch",
+            "hardware": {
+                "gpu": str(a_doc["gpu"]), "compute_capability": "sm_80", "sm_count": 108,
+                "total_memory_gib": round(float(a_doc["total_memory_gib"]), 2),
+                "pci_bus_id": a_doc["pci_bus_id"], "allocation": "single_gpu_captured_108sm",
+            },
+            "software": {"pytorch_version": "2.11.0+cu128", "cuda_version": "12.8", "triton_version": "3.6.0", "tf32_enabled": False, "torch_wheel": proj_wa},
+            "interleaving": proj_inter, "clock_telemetry": a_doc["clock_telemetry"],
+            "fresh_inductor_cache": True, "provenance": proj_prov, "raw_capture_sha256": a_sha,
+            "certification": {
+                "pure_alien_gpu": False, "execution_scope": "mixed_pure_alien_ptx_and_cublaslt_pipelines",
+                "ptx_modules_serve": mc["serve"], "ptx_modules_train": mc["train"],
+                "parity_checks_verified": sk_tot_par, "max_parity_rel_l2": sk_max_par,
+                "cu_budget": 0, "graph_mechanism": "plan_info_cgraph", "cg_patch": 0,
+                "device_capability": "sm_80", "gate_m_scope_note": gate_m_note,
+                "gate_s_ptxas_12_8_and_13_0": proj_gs, "gate_m_compute_sanitizer": proj_gm_a,
+                "companion_other_arch_summary": other_sum,
+            },
+            "protocol": a_comb_proto,
+            "summary": _sum(a_suites[sk]),
+            "rows": a_suites[sk],
+        }
+        staged[repo / f"bench/ml/results/results_a100_{sk}_pure_aln.json"] = sdoc
+
+    for dp, sobj in staged.items():
+        _assert_no_local_paths(sobj, dp.name)
+        payload = _dumps_compact(sobj)
+        if _LOCAL_PATH_RE.search(payload):
+            raise ValueError(f"Public-scope hygiene violation in {dp.name}")
+        dp.write_text(payload, encoding="utf-8")
+    as_ = _sum(a_all)
+    print(f"B2B_A100_REDUCED_OK: A100={as_['win_rate']} gm={as_['geomean_vs_best_pt']}x")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce"], default="run_full")
+    ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce", "reduce_a100"], default="run_full")
     ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[3]))
     ap.add_argument("--bins", required=True)
     ap.add_argument("--out", default="")
@@ -2001,6 +2336,14 @@ def main() -> None:
             pathlib.Path(args.h100_raw), pathlib.Path(args.a100_raw),
             pathlib.Path(args.h100_log), pathlib.Path(args.a100_log),
             pathlib.Path(args.gate_s_json), pathlib.Path(args.gate_m_h100_json), pathlib.Path(args.gate_m_a100_json),
+        )
+    elif args.mode == "reduce_a100":
+        if not args.a100_log:
+            raise SystemExit("--a100-log is required")
+        _validate_and_reduce_b2b_a100_only(
+            pathlib.Path(args.repo).resolve(), pathlib.Path(args.bins).resolve(),
+            pathlib.Path(args.a100_raw), pathlib.Path(args.a100_log),
+            pathlib.Path(args.gate_s_json), pathlib.Path(args.gate_m_a100_json),
         )
     else:
         run_full_suite(pathlib.Path(args.bins).resolve(), pathlib.Path(args.out).resolve() if args.out else None, args.warmup, args.reps)

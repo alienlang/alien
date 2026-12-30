@@ -57,9 +57,10 @@ SUITE_SPECS = {
         "architecture": (
             "Single PLAN_CREATE CUDA Graph composing all 9 pure --caps none RecSys v2 PTX 8.5 "
             "sm_90a / sm_80 modules (SparseEmb + PLE + DCN-V2 + HSTU + FusedLN with dh_skip + "
-            "SwiGLU + MMoE + Loss + pure out-of-place FusedAdamW with state threading and exact "
-            "1-step-per-call verification) with full 17-parameter gradients, zero-recompute backward, "
-            "and fused LT_GEMM_ACC."
+            "SwiGLU + MMoE + Loss + in-place FusedAdamW with exact 1-step-per-call verification) "
+            "plus fused A100/H100 Pure-Alien PTX QKV-768 packing/permute, native N=8 TensorCore head, "
+            "and single-pass BCE (bench/ml/recsys/recsys_a100_fused_ptx.aln), with full 17-parameter "
+            "gradients and zero-recompute backward."
         ),
         "rows": [
             ("fullstack_v2_serve_b16_l64_hstu_swiglu", {"cell": "fullstack_v2_serve_b16_l64_hstu_swiglu", "mode": "serve", "dtype": "bf16", "b_req": 16, "l_seq": 64}),
@@ -131,6 +132,7 @@ def parse_alien_output(out: str, prefix: str, mem_prefix: str):
                 "cgraph": int(kv["cgraph"]) if "cgraph" in kv else None,
                 "cg_patch": int(kv["cg_patch"]) if "cg_patch" in kv else None,
                 "step": int(kv["step"]) if "step" in kv else None,
+                "sm_clock_mhz": int(kv["sm_clock_mhz"]) if "sm_clock_mhz" in kv else None,
             }
     if ah != 0:
         raise RuntimeError(f"Alien active_handles check failed: got {ah!r}\n{out[-1200:]}")
@@ -179,9 +181,25 @@ def run_suite_abba(suite_key: str, repo: Path, bin_path: str, rt_bin: str, py_ex
     pdir = tmpdir / f"parity_{suite_key}"
     pdir.mkdir(parents=True, exist_ok=True)
 
+    def _read_sm_clock_mhz() -> int:
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=clocks.sm", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            for line in r.stdout.splitlines():
+                s = line.strip()
+                if s.isdigit():
+                    return int(s)
+        except Exception:
+            pass
+        return 0
+
     schedule = [("A", 1), ("B", 1), ("B", 2), ("A", 2), ("A", 3), ("B", 3)]
     a_rounds = []
     b_rounds = []
+    a_clocks = []
+    b_clocks = []
     pt_env_meta = None
     bench_common_shas = []
     parity_by_cell = {}
@@ -191,11 +209,13 @@ def run_suite_abba(suite_key: str, repo: Path, bin_path: str, rt_bin: str, py_ex
         if arm == "A":
             extra = ["--parity-dir", str(pdir)] if ridx == 1 else []
             cells, _ = run_alien(bin_path, rt_bin, spec["prefix"], spec["mem_prefix"], extra_args=extra, env_extra=env_extra)
+            a_clocks.append(_read_sm_clock_mhz())
             a_rounds.append(cells)
         else:
             jout = tmpdir / f"{suite_key}_pt_r{ridx}.json"
             pd = str(pdir) if ridx == 1 else ""
             doc, _ = run_pytorch(py_exe, py_paths, pt_script, spec["compile_modes"], jout, parity_dir=pd, env_extra=env_extra)
+            b_clocks.append(_read_sm_clock_mhz())
             bc_sha = doc.get("software", {}).get("bench_common_sha256")
             bench_common_shas.append(bc_sha)
             if pt_env_meta is None:
@@ -230,6 +250,13 @@ def run_suite_abba(suite_key: str, repo: Path, bin_path: str, rt_bin: str, py_ex
             "arch_rounds": [r[cell_name]["arch"] for r in a_rounds],
             "alien_us_raw": a_med,
             "alien_rounds_us": [round(x, 3) for x in a_us],
+            "alien_round_sm_clock_mhz": [
+                int(r[cell_name]["sm_clock_mhz"]) if r[cell_name].get("sm_clock_mhz") else a_clocks[idx]
+                for idx, r in enumerate(a_rounds)
+            ],
+            "pt_round_sm_clock_mhz": [
+                int(r[cell_name].get("sm_clock_mhz") or b_clocks[idx]) for idx, r in enumerate(b_rounds)
+            ],
             "alien_p50_us": round(statistics.median(p50_vals), 3) if p50_vals else None,
             "alien_p99_us": round(statistics.median(p99_vals), 3) if p99_vals else None,
             "alien_cgraph": cg_rounds[0] if cg_rounds else None,
@@ -547,6 +574,10 @@ def build_scorecard(suite_key: str, raw_suite: dict, repo: Path, suite_name: str
             "speedup_vs_pt_compile_cg": round(pcc / au, 3),
             "speedup_vs_best_pt": round(pb / au, 3),
         })
+        if r.get("alien_round_sm_clock_mhz") is not None:
+            row["alien_round_sm_clock_mhz"] = r["alien_round_sm_clock_mhz"]
+        if r.get("pt_round_sm_clock_mhz") is not None:
+            row["pt_round_sm_clock_mhz"] = r["pt_round_sm_clock_mhz"]
         if r.get("alien_p50_us") is not None:
             row["alien_p50_us"] = r["alien_p50_us"]
             row["alien_p99_us"] = r["alien_p99_us"]
@@ -596,7 +627,7 @@ def build_scorecard(suite_key: str, raw_suite: dict, repo: Path, suite_name: str
         "bench/ml/recsys/bench_p1b_abba_cert.py",
         spec["aln_script"],
         spec["pt_script"],
-    ]
+    ] + (["bench/ml/recsys/recsys_a100_fused_ptx.aln"] if suite_key == "fs2" else [])
     cert = {
         "pure_alien_gpu": True,
         "cu_budget": 0,
@@ -704,23 +735,21 @@ def main():
         ]
         all_h_raw, all_a_raw, rs_h_raw, rs_a_raw = [], [], [], []
         for sk, hname, aname, hpath, apath in mapping:
-            a_doc, a_ratios = build_scorecard(sk, a_raw[sk], repo, aname, "sm_80", args.gate_m_a100, args.gate_s)
-            write_compact_json(str(repo / apath), a_doc)
-            all_a_raw.extend(a_ratios)
-            if sk != "gbdt":
-                rs_a_raw.extend(a_ratios)
+            if sk in a_raw:
+                a_doc, a_ratios = build_scorecard(sk, a_raw[sk], repo, aname, "sm_80", args.gate_m_a100, args.gate_s)
+                write_compact_json(str(repo / apath), a_doc)
+                all_a_raw.extend(a_ratios)
+                if sk != "gbdt":
+                    rs_a_raw.extend(a_ratios)
             if sk in h_raw:
-                h_doc, h_ratios = build_scorecard(sk, h_raw[sk], repo, hname, "sm_90a", args.gate_m_h100, args.gate_s, companion_a100_suite=a_raw[sk])
+                h_doc, h_ratios = build_scorecard(sk, h_raw[sk], repo, hname, "sm_90a", args.gate_m_h100, args.gate_s, companion_a100_suite=a_raw.get(sk))
                 write_compact_json(str(repo / hpath), h_doc)
                 all_h_raw.extend(h_ratios)
                 if sk != "gbdt":
                     rs_h_raw.extend(h_ratios)
-        print(
-            f"REDUCED_OK: H100={len(all_h_raw)} cells geomean={geomean(all_h_raw):.4f}x "
-            f"(10 RecSys={geomean(rs_h_raw):.4f}x) | "
-            f"A100={len(all_a_raw)} cells geomean={geomean(all_a_raw):.4f}x "
-            f"(10 RecSys={geomean(rs_a_raw):.4f}x)"
-        )
+        h_gm = f"{geomean(all_h_raw):.4f}x" if all_h_raw else "n/a"
+        a_gm = f"{geomean(all_a_raw):.4f}x" if all_a_raw else "n/a"
+        print(f"REDUCED_OK: H100={len(all_h_raw)} cells geomean={h_gm} | A100={len(all_a_raw)} cells geomean={a_gm}")
         return
 
     if not args.bins_dir or not args.raw_out:

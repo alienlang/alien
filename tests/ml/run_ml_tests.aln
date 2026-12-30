@@ -1874,9 +1874,13 @@
       ("recsys_perf" "m13_cr19_infonce_test" cli pass))
     tally))
 
-;; Runs the M13 CR10..CR19 + M22..M42 recsys/CUDA suites.
+;; Runs the M13 CR10..CR19 + M22..M47 recsys/CUDA suites.
 (def- run-m13-recsys-cr ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
-  (run-m13-recsys-cr-b repo-dir alien (run-m13-recsys-cr-a repo-dir alien tally)))
+  (let ((t1 (run-m13-recsys-cr-b repo-dir alien (run-m13-recsys-cr-a repo-dir alien tally))))
+    (run-mode-specs-env repo-dir alien (list "--lib-dir" "bench/ml/recsys") nil (list 'o1)
+      (ml-suites
+        ("recsys/cuda_layers" "m47_recsys_a100_fused_ptx_test" cli "M47_RECSYS_A100_FUSED_PTX_"))
+      t1)))
 
 ;; Runs the M13 CR4..CR10 recsys suites.
 (def- run-m13-recsys-base ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
