@@ -10,14 +10,16 @@ const { dbErr, toOwnedBytes, defaultRng, errStr: errMsg, DUR_MODE_NONE, DUR_CLAS
 const bytesToHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 const isNotFound = (e) => e?.name === 'NotFoundError' || e?.code === 'ENOENT';
 const isTypeMis = (e) => e?.name === 'TypeMismatchError';
+const validSize = (n) => Number.isSafeInteger(n) && n >= 0;
+const fsError = (ctx, e, details, code = 'persist-failed') => dbErr(code, `${ctx}: ${errMsg(e)}`, 0, details);
 const closeQuiet = (h) => { try { h.close(); } catch {} };
 const rmQuiet = async (d, n) => { try { await d.removeEntry(n); } catch {} };
-const rmEntry = async (d, n, ctx, opts, fileOnly = false) => {
+const rmEntry = async (d, n, opts, fileOnly = false, ctx = `rm ${n}`) => {
   try { await d.removeEntry(n, opts); }
   catch (e) {
     if (isNotFound(e)) return;
     const corrupt = fileOnly && (e?.name === 'InvalidModificationError' || isTypeMis(e));
-    throw dbErr(corrupt ? 'database-corrupt' : 'persist-failed', `${ctx}: ${errMsg(e)}`);
+    throw fsError(ctx, e, undefined, corrupt ? 'database-corrupt' : undefined);
   }
 };
 async function openSyncHandle(dir, fn, opts = {}) {
@@ -30,7 +32,7 @@ async function openSyncHandle(dir, fn, opts = {}) {
   } catch (e) {
     if (fh && e?.name === 'NoModificationAllowedError') throw dbErr('locked', `${fn} locked`);
     if (soft) return isNotFound(e) ? { kind: 'absent' } : { kind: 'unreadable', err: e };
-    throw dbErr(!fh && isNotFound(e) ? notFoundCode : 'persist-failed', `${ctx} ${fn}: ${errMsg(e)}`, 0, details);
+    throw fsError(`${ctx} ${fn}`, e, details, !fh && isNotFound(e) ? notFoundCode : undefined);
   }
 }
 export class QuarantineRegistry {
@@ -75,18 +77,13 @@ export class OpfsDbSession {
       }
       try { ent.handle.flush(); ent.dirty = false; if (onFl) onFl(fn); } catch (e) {
         if (closeAfter) closeQuiet(ent.handle);
-        await this.poisonAndQuarantine(true); throw dbErr('persist-failed', `${ctx} ${fn}: ${errMsg(e)}`);
+        await this.poisonAndQuarantine(true); throw fsError(`${ctx} ${fn}`, e);
       }
     }
     if (closeAfter) closeQuiet(ent.handle);
     return true;
   }
-  async pinFile(fn, cr = false, g) {
-    if (this._pinned.has(fn)) return this._pinned.get(fn);
-    const c = this._cache.get(fn), e = c ?? (await this._openSyncHandle(fn, cr));
-    if (!c && g !== undefined && (this._closed || this._gen !== g)) { closeQuiet(e.handle); return null; }
-    this._cache.delete(fn); this._pinned.set(fn, e); return e;
-  }
+  pinFile(fn, cr = false, g) { return this._acquireHandle(fn, cr, true, g); }
   // Chromium Incognito evicts OPFS after 10 idle minutes. getSize() prevents that; flush() does not.
   _touchLog() { try { this._pinned.get(this._activeLogName)?.handle.getSize(); } catch {} }
   async setActiveLog(ln, cr = false) {
@@ -102,12 +99,10 @@ export class OpfsDbSession {
       (this._keepalive = setInterval(() => this._touchLog(), this._adapter._keepaliveMs)).unref?.();
     return e;
   }
-  async _acquireHandle(fn, cr = false) {
+  async _acquireHandle(fn, cr = false, pin = false, g) {
     if (this._pinned.has(fn)) return this._pinned.get(fn);
-    if (this._cache.has(fn)) {
-      const e = this._cache.get(fn); this._cache.delete(fn); this._cache.set(fn, e); return e;
-    }
-    if (this._cache.size >= C.STORE_HANDLE_CACHE_CAP) {
+    const c = this._cache.get(fn);
+    if (!pin && !c && this._cache.size >= C.STORE_HANDLE_CACHE_CAP) {
       const ev = this._cache.keys().next().value, e = this._cache.get(ev);
       this._cache.delete(ev);
       await this._flushEnt(ev, e, true, true, (f) => {
@@ -116,7 +111,11 @@ export class OpfsDbSession {
         ef.add(f);
       }, 'evict');
     }
-    const e = await this._openSyncHandle(fn, cr); this._cache.set(fn, e); return e;
+    const e = c ?? await this._openSyncHandle(fn, cr);
+    if (!c && g !== undefined && (this._closed || this._gen !== g)) { closeQuiet(e.handle); return null; }
+    if (pin || c) this._cache.delete(fn);
+    (pin ? this._pinned : this._cache).set(fn, e);
+    return e;
   }
   async readFile(fn) {
     const e = await this._acquireHandle(fn, false), sz = e.handle.getSize(), o = new Uint8Array(sz);
@@ -135,7 +134,7 @@ export class OpfsDbSession {
     try {
       w = n ? e.handle.write(snap, { at: off }) : 0;
       if (tr && w === n && e.handle.getSize() !== n) e.handle.truncate(n);
-    } catch (err) { this._poisoned = true; throw dbErr('persist-failed', `write ${fn}: ${errMsg(err)}`); }
+    } catch (err) { this._poisoned = true; throw fsError(`write ${fn}`, err); }
     if (w !== n) { this._poisoned = true; throw dbErr('persist-failed', `short write ${fn}`); }
     e.size = tr ? w : Math.max(e.size, off + w);
     e.dirty = true; this._earlyFlushed.delete(fn); this._adapter.recordBytesWritten(w); return e.size;
@@ -143,7 +142,7 @@ export class OpfsDbSession {
   appendLog(ln, fb) { return this._put('append', ln, fb, 0, true, false, true); }
   writeFile(fn, b, { pin = false, truncate = true } = {}) { return this._put('write', fn, b, 0, pin, truncate); }
   writeFileChunk(fn, off, b) {
-    if (!Number.isSafeInteger(off) || off < 0) throw dbErr('bad-argument', `offset ${off}`);
+    if (!validSize(off)) throw dbErr('bad-argument', `offset ${off}`);
     return this._put('chunk', fn, b, off, false, off === 0);
   }
   async writeManifestSlot(idx, b, fl = true) {
@@ -162,7 +161,7 @@ export class OpfsDbSession {
     if (this._poisoned) throw dbErr('poisoned', `del ${fn} poisoned`);
     if (C.isProtectedDbFile(fn, this._activeLogName)) throw dbErr('bad-arg', `protected: ${fn}`);
     for (const m of [this._pinned, this._cache]) if (m.has(fn)) { closeQuiet(m.get(fn).handle); m.delete(fn); }
-    this._earlyFlushed.delete(fn); await rmEntry(this.edDir, fn, `del ${fn}`); this._adapter.invalidateSpaceSample();
+    this._earlyFlushed.delete(fn); await rmEntry(this.edDir, fn, undefined, false, `del ${fn}`); this._adapter.invalidateSpaceSample();
   }
   async listEngineFiles() {
     const o = []; for await (const [n] of this.edDir.entries()) if (C.isEngineFileName(n)) o.push(n); return o;
@@ -179,8 +178,8 @@ export class OpfsDbSession {
 }
 C.roProps(OpfsDbSession, 'poisoned closed');
 async function rmEdDir(s, nd, ed, keep) {
-  await s._rmDirEntries(ed.edDir, keep); if (keep) await rmEntry(ed.edDir, keep, `rm ${keep}`);
-  await rmEntry(nd, ed.edDirName, `rm ${ed.edDirName}`, { recursive: false }); s.invalidateSpaceSample();
+  await s._rmDirEntries(ed.edDir, keep); if (keep) await rmEntry(ed.edDir, keep);
+  await rmEntry(nd, ed.edDirName, { recursive: false }); s.invalidateSpaceSample();
 }
 export class OpfsAdapter {
   constructor(p = {}) {
@@ -227,17 +226,13 @@ export class OpfsAdapter {
         } }));
       });
       lp.catch((e) => {
-        if (!held) reject(e instanceof C.AlienDBError ? e : dbErr('persist-failed', `Lock: ${errMsg(e)}`));
+        if (!held) reject(e instanceof C.AlienDBError ? e : fsError('Lock', e));
       });
     });
   }
-  async _withLock(name, fn) {
-    const encName = C.encodeDbName(name), lock = await this.acquireNameLock(encName);
-    try { return await fn(encName, lock); } finally { await lock.release(); }
-  }
   async _getDir(p, n, cr, mis, ctx) {
     try { return await p.getDirectoryHandle(n, { create: cr }); } catch (e) {
-      if (isNotFound(e)) return null; throw dbErr(isTypeMis(e) ? mis : 'persist-failed', `${ctx}: ${errMsg(e)}`);
+      if (isNotFound(e)) return null; throw fsError(ctx, e, undefined, isTypeMis(e) ? mis : undefined);
     }
   }
   async _getRootDir(cr = false) {
@@ -252,7 +247,7 @@ export class OpfsAdapter {
     try {
       const { sh } = op, sz = sh.getSize();
       if (opts === 'stat') return { kind: 'size', size: sz };
-      if (!(Number.isSafeInteger(sz) && sz >= 0)) return { kind: 'unreadable', badSize: true };
+      if (!validSize(sz)) return { kind: 'unreadable', badSize: true };
       const ex = typeof opts === 'number' ? opts : opts?.exactBytes, mx = opts?.maxBytes;
       const skip = (ex != null && sz !== ex) || (mx != null && sz > mx);
       const bytes = this._readSh(sh, 0, skip ? 0 : sz);
@@ -274,30 +269,32 @@ export class OpfsAdapter {
   async _writeOneShot(d, fn, rawBytes, { flush = true, deleteOnFlushError = false } = {}) {
     const bytes = toOwnedBytes(rawBytes), sh = await openSyncHandle(d, fn, { create: true, ctx: 'create' });
     const qDet = (e, k) => ({ [k]: true, quotaExceeded: e?.name === 'QuotaExceededError', cause: e });
-    let caught = null, flFail = false;
+    let failedFlush = false;
     try {
       if (sh.getSize() > 0) sh.truncate(0);
       let w;
       try { w = bytes.byteLength ? sh.write(bytes, { at: 0 }) : 0; }
-      catch (e) { throw dbErr('persist-failed', `write ${fn}: ${errMsg(e)}`, 0, qDet(e, 'writeFailed')); }
+      catch (e) { throw fsError(`write ${fn}`, e, qDet(e, 'writeFailed')); }
       if (w !== bytes.byteLength) throw dbErr('persist-failed', `short write ${fn}`);
       this.recordBytesWritten(w);
       if (flush) try { sh.flush(); } catch (e) {
-        flFail = true; throw dbErr('persist-failed', `flush ${fn}: ${errMsg(e)}`, 0, qDet(e, 'flushFailed'));
+        failedFlush = true; throw fsError(`flush ${fn}`, e, qDet(e, 'flushFailed'));
       }
     } catch (e) {
-      caught = e instanceof C.AlienDBError ? e : dbErr('persist-failed', `write ${fn}: ${errMsg(e)}`, 0, { cause: e });
-    } finally { closeQuiet(sh); }
-    if (caught) { if (flFail && deleteOnFlushError) await rmQuiet(d, fn); throw caught; }
+      throw e instanceof C.AlienDBError ? e : fsError(`write ${fn}`, e, { cause: e });
+    } finally {
+      closeQuiet(sh);
+      if (failedFlush && deleteOnFlushError) await rmQuiet(d, fn);
+    }
   }
   async _writeMetaOrQuar(d, pairs, fl, edId, encName) {
     try { for (const [fn, by] of pairs) await this._writeOneShot(d, fn, by, { flush: fl }); }
     catch (e) { if (e?.details?.flushFailed) await this._quarantine(d, edId, encName); throw e; }
   }
   async _flushExisting(d, fn) {
-    const sh = await openSyncHandle(d, fn, { create: false, ctx: 'barrier', details: { flushFailed: true } });
+    const sh = await openSyncHandle(d, fn, { ctx: 'barrier', details: { flushFailed: true } });
     try { sh.flush(); } catch (e) {
-      throw dbErr('persist-failed', `barrier ${fn}: ${errMsg(e)}`, 0, { flushFailed: true, cause: e });
+      throw fsError(`barrier ${fn}`, e, { flushFailed: true, cause: e });
     } finally { closeQuiet(sh); }
   }
   async bestEffortWriteFailed(d, id, nm) {
@@ -309,17 +306,17 @@ export class OpfsAdapter {
   }
   async inspectEdition(edDir, edDirName, encName) {
     const edId = edDirName.slice(3), rb = { maxBytes: ADAPTER_RECORD_MAX_BYTES }, ab = { kind: 'absent' };
-    const destRv = await this._readFileVal(edDir, '.destroying', rb);
+    const read = (fn, opts = rb) => this._readFileVal(edDir, fn, opts);
+    const destRv = await read('.destroying');
     const fast = destRv.kind === 'ok' && C.admdDecode(destRv.bytes, edId, encName) !== null;
     const [creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv] = fast ? [ab, ab, ab, ab, ab, ab] : [
-      await this._readFileVal(edDir, '.created', rb), await this._readFileVal(edDir, '.stable', rb),
-      await this._readFileVal(edDir, 'manifest.0', ADMN_SLOT_BYTES),
-      await this._readFileVal(edDir, 'manifest.1', ADMN_SLOT_BYTES),
+      await read('.created'), await read('.stable'),
+      await read('manifest.0', ADMN_SLOT_BYTES), await read('manifest.1', ADMN_SLOT_BYTES),
       await this._statFileVal(edDir, 'log-1.adml'), await this._listDirVal(edDir),
     ];
     const log1HeadRv = !fast && log1Stat.kind === 'size' && log1Stat.size === 100
-      ? await this._readFileVal(edDir, 'log-1.adml', 100) : null;
-    const badStat = log1Stat.kind === 'size' && !(Number.isSafeInteger(log1Stat.size) && log1Stat.size >= 0);
+      ? await read('log-1.adml', 100) : null;
+    const badStat = log1Stat.kind === 'size' && !validSize(log1Stat.size);
     if (badStat || log1HeadRv?.badSize) throw dbErr('unknown-outcome', `${edDirName} log-1.adml size`);
     const cl = C.inspectEditionWasm(edId, encName, this._durabilityClass, this._strongestRootClass,
       { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, log1HeadRv, filesLv });
@@ -329,7 +326,7 @@ export class OpfsAdapter {
   async classifyNameDir(nameDir, encName) {
     const entries = [], eds = [];
     try { for await (const [n, h] of nameDir.entries()) entries.push([n, h]); }
-    catch (e) { throw dbErr('persist-failed', `list ${encName}: ${errMsg(e)}`); }
+    catch (e) { throw fsError(`list ${encName}`, e); }
     for (const [nm, h] of entries) {
       if (!C.isValidEditionDir(nm)) continue;
       if (h.kind !== 'directory') throw dbErr('database-corrupt', `${nm} not a dir`);
@@ -344,7 +341,7 @@ export class OpfsAdapter {
       if ((h?.kind ?? 'file') !== 'file') throw dbErr('database-corrupt', `non-file ${n}`);
       toRemove.push(n);
     }
-    for (const tgt of toRemove) await rmEntry(dir, tgt, `rm ${tgt}`, { recursive: false }, true);
+    for (const tgt of toRemove) await rmEntry(dir, tgt, { recursive: false }, true);
     if (toRemove.length > 0) this.invalidateSpaceSample();
   }
   async removeGarbageEdition(nd, ed) { await rmEdDir(this, nd, ed, null); }
@@ -353,7 +350,7 @@ export class OpfsAdapter {
     if (rec.mode !== DUR_MODE_NONE && this._durabilityClass < rec.cls)
       throw dbErr('durability-unavailable', `class ${this._durabilityClass} < ${rec.cls}`);
     if (rec.mode !== DUR_MODE_NONE && !skipBarrier) await this._flushExisting(ed.edDir, '.destroying');
-    await rmEntry(ed.edDir, '.created', 'rm .created'); this.invalidateSpaceSample();
+    await rmEntry(ed.edDir, '.created'); this.invalidateSpaceSample();
     await rmEdDir(this, nd, ed, '.destroying');
   }
   // Run a Wasm op 20 plan (0=CREATE, 1=OPEN, 2=DESTROY, 3=STABILIZE; returns OPEN's index): one call per pass per
@@ -372,7 +369,7 @@ export class OpfsAdapter {
           const a = r[1][j], act = a[0], idx = a[1], a0 = a[2], a1 = a[3], ed = eds[idx];
           if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: !!a0 });
           else if (act === 2) { try { await this.removeGarbageEdition(nd, ed); } catch (e) { if (!a0) throw e; } }
-          else if (act === 3) await rmEntry(ed.edDir, a0, `rm ${a0}`);
+          else if (act === 3) await rmEntry(ed.edDir, a0);
           else if (act === 4) {
             try { await this._flushExisting(ed.edDir, a0); }
             catch (e) { if (a1) await this._quarantine(ed.edDir, ed.edId, encName); throw e; }
@@ -398,14 +395,26 @@ export class OpfsAdapter {
     const eds = nd ? await this.classifyNameDir(nd, encName) : [];
     return { encName, nd, eds, garb: eds.filter((e) => e.stateId === 5) };
   }
+  // Inspect and run the lifecycle plan under the name lock; only a successful open transfers the lease.
+  async _runNamePlan(name, op, complete) {
+    const encName = C.encodeDbName(name), lock = await this.acquireNameLock(encName);
+    let handedOff = false;
+    try {
+      const state = await this._loadNameEditions(name, op === 0);
+      if (op === 1 && !state.nd) throw dbErr('not-found', `${name} not found`);
+      if (op === 2 && (!state.nd || !state.eds.length)) return;
+      const idx = await this._execPlan(op, state.nd, state.eds, encName);
+      const result = complete && await complete(state, encName, lock, idx);
+      handedOff = op === 1;
+      return result;
+    } finally { if (!handedOff) await lock.release(); }
+  }
   createEdition(name, initF, { mode, cls, heapBudget }) {
     const snaps = [
       ['genesis.adms', toOwnedBytes(initF.genesisBytes)], ['log-1.adml', toOwnedBytes(initF.log1HeaderBytes)],
       ['manifest.0', toOwnedBytes(initF.manifest0Bytes)], ['manifest.1', new Uint8Array(0)],
     ];
-    return this._withLock(name, async (encName) => {
-      const { nd, eds } = await this._loadNameEditions(name, true);
-      await this._execPlan(0, nd, eds, encName);
+    return this._runNamePlan(name, 0, async ({ nd }, encName) => {
       const edId = bytesToHex(this._randomBytes(8)), doFl = mode !== DUR_MODE_NONE;
       const edDir = await nd.getDirectoryHandle(`ed-${edId}`, { create: true });
       const cre = { mode, cls, heapBudget, edId, encName };
@@ -415,16 +424,12 @@ export class OpfsAdapter {
       return { edId, encName };
     });
   }
-  async openPrepare(name) {
-    const encName = C.encodeDbName(name), lock = await this.acquireNameLock(encName);
-    let handedOff = false;
-    try {
-      const { nd, eds, garb } = await this._loadNameEditions(name, false);
-      if (!nd) throw dbErr('not-found', `${name} not found`);
-      const ed = eds[await this._execPlan(1, nd, eds, encName)];
-      const wf = await this._readFileVal(ed.edDir, '.write-failed', { maxBytes: 512 });
+  openPrepare(name) {
+    return this._runNamePlan(name, 1, async ({ nd, eds, garb }, encName, lock, idx) => {
+      const ed = eds[idx];
+      const wf = await this._readFileVal(ed.edDir, '.write-failed', { maxBytes: ADAPTER_RECORD_MAX_BYTES });
       const slotB = (rv) => (rv.kind === 'ok' ? rv.bytes : new Uint8Array(0));
-      const ctx = {
+      return {
         name, encName, nameDir: nd, ed, garbage: garb, lock, rec: ed.rec, stableValid: ed.stateId === 2,
         isUnstable: ed.stateId === 3, stbInvalidPresent: ed.stbInvalidPresent,
         quarantined: wf.kind !== 'absent' || this.quarantineRegistry.has(`${encName}/${ed.edId}`),
@@ -434,17 +439,11 @@ export class OpfsAdapter {
           durMode: dm, durClass: dc, heapBudget: hb,
         }),
       };
-      handedOff = true; return ctx;
-    } finally { if (!handedOff) await lock.release(); }
+    });
   }
   async runCreationBarrierAndStabilize(c) {
     await this._execPlan(3, c.nameDir, [c.ed, ...c.garbage], c.encName);
   }
-  destroyDatabase(name) {
-    return this._withLock(name, async (encName) => {
-      const { nd, eds } = await this._loadNameEditions(name, false);
-      if (nd && eds.length) await this._execPlan(2, nd, eds, encName);
-    });
-  }
+  destroyDatabase(name) { return this._runNamePlan(name, 2); }
 }
 C.roProps(OpfsAdapter, 'durabilityClass strongestRootClass');

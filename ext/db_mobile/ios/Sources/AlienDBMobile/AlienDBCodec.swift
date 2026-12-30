@@ -429,26 +429,24 @@ public enum AlienDBCodec {
     /// Encode one raw ADMP v1 value body (without ADMQ framing, e.g. for AdmOpenOpts.open_defs_mv).
     public static func encodeValue(_ body: AlienDBValue) throws -> Data {
         var encoder = Encoder(limit: maxBodyBytes)
-        try encoder.append(body, depth: 1)
+        try encoder.append(.typed(body), depth: 1)
         return encoder.out
     }
 
     /// Encode one ADMQ v1 request envelope with CRC32C trailer.
     public static func encodeRequest(opCode: UInt32, body: AlienDBValue) throws -> Data {
-        try encodeRequest(opCode: opCode, limit: maxBodyBytes) { try $0.append(body, depth: 1) }
+        try encodeRequest(opCode: opCode, value: .typed(body), limit: maxBodyBytes)
     }
 
     // The original ADMQValue API reports an individual oversized blob, or the full envelope size.
     internal static func encodeLegacyRequest(opCode: UInt32, body: ADMQValue) throws -> Data {
-        try encodeRequest(opCode: opCode, limit: nil) { try $0.append(legacy: body, depth: 1) }
+        try encodeRequest(opCode: opCode, value: .legacy(body), limit: nil)
     }
 
-    private static func encodeRequest(
-        opCode: UInt32, limit: Int?, _ appendBody: (inout Encoder) throws -> Void
-    ) throws -> Data {
+    private static func encodeRequest(opCode: UInt32, value: Encoder.Value, limit: Int?) throws -> Data {
         var encoder = Encoder(limit: limit)
         for word in [admqMagic, version, 0, opCode] { encoder.out.appendLE(word) }
-        try appendBody(&encoder)
+        try encoder.append(value, depth: 1)
         let total = encoder.out.count + trailerBytes
         try AlienDBError.require(total <= AlienDB.maxRequestBytes, .requestTooLarge(total))
         encoder.out.withUnsafeMutableBytes {
@@ -567,48 +565,42 @@ public enum AlienDBCodec {
             out.appendLE(bits)
         }
 
-        // Append a tag and count. A list's count is checked here, before any of its items is visited.
+        // A list's count is checked before any item is visited; a byte payload must fit before casting its count.
         private mutating func appendLength(_ tag: ADMPTag, _ count: Int) throws {
             try AlienDBError.require(tag != .list || count <= maxListItems, .badArg)
             try begin(tag, 5, payload: count)
             out.appendLE(UInt32(count))
         }
 
-        mutating func append(_ value: AlienDBValue, depth: Int) throws {
-            guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
-            switch value {
-            case .null: try begin(.null)
-            case let .bool(flag): try begin(flag ? .trueValue : .falseValue)
-            case let .int(num): try appendNumber(.int, UInt64(bitPattern: AlienDBIntegerLimits.validate(num)))
-            case let .real(dbl):
-                try AlienDBError.require(dbl.isFinite, .nonFiniteDouble)
-                try appendNumber(.real, dbl == 0 ? 0 : dbl.bitPattern)
-            case let .string(str):
-                try appendLength(.string, str.utf8.count)
-                out.append(contentsOf: str.utf8)
-            case let .bytes(bytes):
-                try appendLength(.bytes, bytes.count)
-                out.append(bytes)
-            case let .list(items):
-                try appendLength(.list, items.count)
-                for item in items { try append(item, depth: depth + 1) }
-            }
+        // Wrap only the current node, so a list is checked before visiting its children and the first error wins.
+        enum Value {
+            case typed(AlienDBValue)
+            case legacy(ADMQValue)
         }
 
-        // Walk a legacy tree in place: only scalars are converted, one at a time, so an oversized or too deep list
-        // fails before its items are read and the first error in encoding order wins.
-        mutating func append(legacy value: ADMQValue, depth: Int) throws {
+        private mutating func appendList<T>(_ items: [T], depth: Int, wrap: (T) -> Value) throws {
+            try appendLength(.list, items.count)
+            for item in items { try append(wrap(item), depth: depth + 1) }
+        }
+
+        mutating func append(_ value: Value, depth: Int) throws {
+            guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
             switch value {
-            case .null: try append(.null, depth: depth)
-            case let .bool(flag): try append(.bool(flag), depth: depth)
-            case let .int64(num): try append(.int(num), depth: depth)
-            case let .double(dbl): try append(.real(dbl), depth: depth)
-            case let .string(str): try append(.string(str), depth: depth)
-            case let .bytes(bytes): try append(.bytes(bytes), depth: depth)
-            case let .list(items):
-                guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
-                try appendLength(.list, items.count)
-                for item in items { try append(legacy: item, depth: depth + 1) }
+            case .typed(.null), .legacy(.null): try begin(.null)
+            case let .typed(.bool(flag)), let .legacy(.bool(flag)): try begin(flag ? .trueValue : .falseValue)
+            case let .typed(.int(num)), let .legacy(.int64(num)):
+                try appendNumber(.int, UInt64(bitPattern: AlienDBIntegerLimits.validate(num)))
+            case let .typed(.real(dbl)), let .legacy(.double(dbl)):
+                try AlienDBError.require(dbl.isFinite, .nonFiniteDouble)
+                try appendNumber(.real, dbl == 0 ? 0 : dbl.bitPattern)
+            case let .typed(.string(str)), let .legacy(.string(str)):
+                try appendLength(.string, str.utf8.count)
+                out.append(contentsOf: str.utf8)
+            case let .typed(.bytes(bytes)), let .legacy(.bytes(bytes)):
+                try appendLength(.bytes, bytes.count)
+                out.append(bytes)
+            case let .typed(.list(items)): try appendList(items, depth: depth, wrap: Value.typed)
+            case let .legacy(.list(items)): try appendList(items, depth: depth, wrap: Value.legacy)
             }
         }
     }
@@ -627,28 +619,24 @@ public enum AlienDBCodec {
 
         private mutating func readCount() throws -> Int { Int(adm_get_le32(try take(4))) }
 
-        private mutating func readData() throws -> Data {
-            let count = try readCount()
-            return Data(bytes: try take(count), count: count)
-        }
-
         mutating func read(depth: Int) throws -> AlienDBValue {
             guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
-            switch ADMPTag(rawValue: try take(1).pointee) {
+            let tag = ADMPTag(rawValue: try take(1).pointee)
+            switch tag {
             case .null: return .null
-            case .falseValue: return .bool(false)
-            case .trueValue: return .bool(true)
-            case .int:
-                return .int(try AlienDBIntegerLimits.validate(Int64(bitPattern: adm_get_le64(try take(8)))))
-            case .real:
-                let number = Double(bitPattern: adm_get_le64(try take(8)))
+            case .falseValue, .trueValue: return .bool(tag == .trueValue)
+            case .int, .real:
+                let bits = adm_get_le64(try take(8))
+                if tag == .int { return .int(try AlienDBIntegerLimits.validate(Int64(bitPattern: bits))) }
+                let number = Double(bitPattern: bits)
                 try AlienDBError.require(number.isFinite, .nonFiniteDouble)
                 return .real(number)
-            case .string:
-                guard let value = String(data: try readData(), encoding: .utf8) else { throw AlienDBError.invalidUtf8 }
+            case .string, .bytes:
+                let count = try readCount()
+                let data = Data(bytes: try take(count), count: count)
+                if tag == .bytes { return .bytes(data) }
+                guard let value = String(data: data, encoding: .utf8) else { throw AlienDBError.invalidUtf8 }
                 return .string(value)
-            case .bytes:
-                return .bytes(try readData())
             case .list:
                 let count = try readCount()
                 guard count <= maxListItems, count <= bytes.count - pos else { throw AlienDBError.badRecord }
