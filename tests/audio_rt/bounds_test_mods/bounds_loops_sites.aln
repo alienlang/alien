@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/bounds_test_mods/bounds_loops_sites.aln -- loop, operand, access-site, and limit checks for bounds_test.aln.
 
 (module bounds_test_mods.bounds_loops_sites
-  (export t-block-loops t-deep-o1-stack t-operands sites site-is t-sites t-limits t-edges t-trip1-stride)
+  (export t-block-loops t-deep-o1-stack t-operands sites site-is t-sites t-limits t-edges t-trip1-stride
+          t-unsafe-sites t-primitive-byte-limit)
   (import result :as res)
   (import audio_rt.ir :as ir)
   (import audio_rt.bounds :as bd)
@@ -92,7 +93,7 @@
            (site-is (car dl) nil cur 1 8 4)
            (site-is (nth 1 dl) nil cur 1 8 4)
            (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "st" one))))) 1)
-           (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))) 1)
+           (null (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one)))))
            (null (sites (list (ir/SOut 0 (ir/XDelayRead "p31" one)))))
            (null (sites (list (ir/SOut 0 (ir/XDelayRead "ring12" one)))))
            (null (sites (list (ir/SOut 0 (ld (ir/TF32) "nope" c1)))))
@@ -138,19 +139,49 @@
       ((res/Err _) nil)))
 
   (def t-edges () -> bool
-    (let* ((fr (ir/SKFrame))
-          (one (ir/XInt (ir/TI32) 1))
-          (blk (sites-block (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))))
-          (dl30 (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))))
+    (let* ((fr (ir/SKFrame)) (blk (sites-block (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0)))))))
       (and (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32x4) "c3" (ir/IConst 0))))) 1)
            (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 2))))) 0)
            (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 3))))) 1)
            (fx= (len blk) 1)
            (site-is (car blk) nil (ir/IConst 0) 1 2 4)
-           (fx= (len dl30) 1)
-           (site-is (car dl30) nil (ir/IMask 30 (ir/IVar "_cur")) 1 1073741824 4)
            (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108863))))) 0)
            (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108864))))) 1))))
+
+  ;; The collector must not hand an invalid access or a mutated loop counter to the proof generator.
+  (def t-unsafe-sites () -> bool
+    (let* ((f (ir/TF32)) (zero (ir/IConst 0))
+           (check (lambda ((kind ir/StepKind) (s ir/Stmt)) -> bool
+                    (res/err-p (bd/kernel-access-sites (kern (list (ir/make-step "n" kind 1 1 (list s)))))))))
+      (and (funcall check (ir/SKFrame) (ir/SOut 0 (ld f "tab" (ir/IConst 8))))
+           (funcall check (ir/SKFrame) (ir/SOut 0 (ld (ir/TI32) "tab" zero)))
+           (funcall check (ir/SKFrame) (ir/SLet "v" (ir/TF32x4) (ld (ir/TF32x4) "tab" (ir/IMask 1 zero))))
+           (funcall check (ir/SKBlock 1) (ir/SLet "x" f (ir/XBlockIn 0 (ir/IConst 1))))
+           (funcall check (ir/SKFrame)
+             (ir/SFor "i" 1 (list (ir/SSet "i" (ir/XInt (ir/TI32) 8)) (ir/SOut 0 (ld f "tab" (ir/IVar "i"))))))
+           (funcall check (ir/SKFrame)
+             (ir/SFor "i" 1 (list (ir/SLet "i" f (ir/XF32 0)) (ir/SOut 0 (ld f "tab" (ir/IVar "i")))))))))
+
+  ;; Primitive accesses obey the same byte ceiling as explicit loads and stores.
+  (def t-primitive-byte-limit () -> bool
+    (let* ((cap (fx/ (bd/BYTE-LIMIT) 4)) (f (ir/TF32))
+           (block (lambda ((j i64)) -> ir/Step
+                    (ir/make-step "n" (ir/SKBlock (fx+ cap 1)) 1 0 (list (ir/SLet "x" f (ir/XBlockIn 0 (ir/IConst j)))))))
+           (good (kern (list (funcall block (fx- cap 1))))) (bad (kern (list (funcall block cap))))
+           (delay (lambda ((n i64)) -> ir/Kernel
+                    (ir/make-kernel "td" 1 0 0 (list 48000) 6 16 4 t 1000000
+                      (list (ir/make-region "dl" (ir/EF32) n 16 (ir/KState) "n"))
+                      (list (ir/make-step "n" (ir/SKFrame) 0 0
+                              (list (ir/SDelayWrite "dl" (ir/XF32 0))))))))
+           (fits (funcall delay cap)) (wide (funcall delay (fx* cap 2))))
+      (and (null (bd/kernel-bounds-violations good)) (res/ok-p (bd/kernel-access-sites good))
+           (equal (bd/kernel-bounds-violations bad)
+                  (list "n (block 33554433 step): block-buffer read touches a byte at offset 2^27 or above"))
+           (res/err-p (bd/kernel-access-sites bad))
+           (null (bd/kernel-bounds-violations fits)) (res/ok-p (bd/kernel-access-sites fits))
+           (equal (bd/kernel-bounds-violations wide)
+                  (list "n (frame step): delay line 'dl' can touch a byte at offset 2^27 or above"))
+           (res/err-p (bd/kernel-access-sites wide)))))
 
   ;; Group 14: a counter with a single trip has the exact range [0, 0], and the stride of a
   ;; negative constant uses its absolute value (0 is divided by every power of two; any other

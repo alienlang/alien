@@ -446,9 +446,11 @@
   (def- kernel-lines ((sts (list ir/Step)) (acc (list str))) -> (list str)
     (if (null sts) acc (kernel-lines (cdr sts) (ih/used-delays-stmts (ir/step-body (car sts)) acc))))
 
-  ;; Every structure violation of one step, using the kernel-wide delay primitive set.
+  ;; Check one step, including its delay uses even if it is not yet part of the kernel.
   (def step-check ((k ir/Kernel) (st ir/Step)) -> (list str)
-    (step-check-lines (ir/kernel-region-index k) (ir/kernel-fused k) st (kernel-lines (ir/kernel-steps k) nil)))
+    (let ((lines (kernel-lines (ir/kernel-steps k) nil)))
+      (step-check-lines (ir/kernel-region-index k) (ir/kernel-fused k) st
+                        (ih/used-delays-stmts (ir/step-body st) lines))))
 
   ;; Share the delay scan across kernel checks without changing diagnostic order or port-limit precedence.
   (def- step-check-lines ((regions ir/RegionIndex) (fused bool) (st ir/Step) (lines (list str))) -> (list str)

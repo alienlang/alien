@@ -316,6 +316,8 @@
       ((ir/XIdx idx)
        (match (iexpr-range env idx) ((res/Err m) (cons (cat ctx ": index value: " m) acc)) ((res/Ok _) acc)))
       ((ir/XBlockIn _ j) (push-rev-strs (block-in-violations env ctx blk j) acc))
+      ((ir/XDelayRead ln d)
+       (expr-violations regions env ctx blk d (note-delay-bytes regions ctx ln acc)))
       (_ (ir/fold-sub (x acc) e (expr-violations regions env ctx blk x acc)))))
 
   ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j inside [0, blk).
@@ -324,9 +326,24 @@
       (list (cat ctx ": a block-buffer read outside a block step"))
       (match (iexpr-range env j)
         ((res/Err m) (list (cat ctx ": block-buffer index: " m)))
-        ((res/Ok rg) (if (and (fx>= (range-lo rg) 0) (fx< (range-hi rg) blk)) nil
-                       (list (cat ctx ": block-buffer index ranges over [" (str (range-lo rg)) ", " (str (range-hi rg))
-                                  "], outside the block of " (str blk))))))))
+        ((res/Ok rg)
+         (cond ((or (fx< (range-lo rg) 0) (fx>= (range-hi rg) blk))
+                (list (cat ctx ": block-buffer index ranges over [" (str (range-lo rg)) ", " (str (range-hi rg))
+                           "], outside the block of " (str blk))))
+               ((fx>= (range-hi rg) (fx/ (BYTE-LIMIT) 4))
+                (list (cat ctx ": block-buffer read touches a byte at offset 2^27 or above")))
+               (t nil))))))
+
+  ;; A masked delay cursor can address every element; compare before multiplying an unchecked count.
+  (def- delay-byte-error ((r ir/Region) (ln str)) -> str
+    (if (fx> (ir/region-count r) (fx/ (BYTE-LIMIT) (ir/elem-bytes (ir/region-elem r))))
+      (cat "delay line '" ln "' can touch a byte at offset 2^27 or above") ""))
+
+  ;; Check the byte ceiling of a delay access; the structure checker handles unknown or ill-formed lines.
+  (def- note-delay-bytes ((regions ir/RegionIndex) (ctx str) (ln str) (acc (list str))) -> (list str)
+    (if-some (r (ir/region-index-find regions ln))
+      (let ((m (delay-byte-error r ln))) (if (equal m "") acc (cons (cat ctx ": " m) acc)))
+      acc))
 
   ;; Prepends elements of xs in reverse order onto acc (tail-recursive helper for O(1)-stack list accumulation).
   (def- push-rev-strs ((xs (list str)) (acc (list str))) -> (list str)
@@ -363,6 +380,8 @@
              (cons (cat ctx ": loop counter '" n "' is assigned") acc)))))
       ((ir/SStore ty rn idx v)
        (expr-violations regions env ctx blk v (push-rev-strs (region-access-violations (ir/region-index-find regions rn) env ctx ty rn idx) acc)))
+      ((ir/SDelayWrite ln v)
+       (expr-violations regions env ctx blk v (note-delay-bytes regions ctx ln acc)))
       ((ir/SFor v trips body) (loop-violations regions env ctx blk v trips body acc))
       ((ir/SLoopExit v m ex body)
        (loop-violations regions env ctx blk v m body
@@ -398,19 +417,20 @@
   ;; Access sites found so far, most recent first, or the first malformed site's error.
   (type Sites (res/Result (list AccessSite) str))
 
-  ;; Add the access of `w` elements at `idx`, once its range is checked, to a region of `count` elements of `eb` bytes.
-  (def- ranged-site ((env (list VarInfo)) (idx ir/IExpr) (w i64) (count i64) (eb i64) (acc (list AccessSite))) -> Sites
-    (match (iexpr-range env idx)
-      ((res/Err m) (res/Err m))
-      ((res/Ok _) (res/Ok (cons (make-accesssite (env-loops env nil) idx w count eb) acc)))))
+  ;; Add an access site only after its ordinary bounds checks passed.
+  (def- checked-site ((errors (list str)) (env (list VarInfo)) (idx ir/IExpr) (w i64) (count i64) (eb i64)
+                      (acc (list AccessSite))) -> Sites
+    (if (null errors) (res/Ok (cons (make-accesssite (env-loops env nil) idx w count eb) acc))
+      (res/Err (car errors))))
 
-  ;; Add a checked access into region `rn`, failing closed on an unknown region or a range error.
+  ;; Add a region access after checking its element type, width, wrap form, and range.
   (def- region-site ((k ir/Kernel) (env (list VarInfo)) (ty ir/Ty) (rn str) (idx ir/IExpr) (r Sites)) -> Sites
     (match r
       ((res/Err _) r)
       ((res/Ok acc)
        (if-some (g (ir/kernel-find-region k rn))
-         (ranged-site env idx (ir/ty-lanes ty) (ir/region-count g) (ir/elem-bytes (ir/region-elem g)) acc)
+         (checked-site (region-access-violations g env "access site" ty rn idx) env idx (ir/ty-lanes ty)
+                       (ir/region-count g) (ir/elem-bytes (ir/region-elem g)) acc)
          (res/Err (cat "unknown region '" rn "'"))))))
 
   ;; Add a delay-line primitive's access to `ln` (explicitly masked by its log2 capacity).
@@ -419,12 +439,12 @@
       ((res/Err _) r)
       ((res/Ok acc)
        (if-some (g (ir/kernel-find-region k ln))
-         (let ((cnt (ir/region-count g)))
-           (if (and (_cu/pow2-p cnt) (fx<= cnt 1073741824))
-             (res/Ok (cons (make-accesssite nil (ir/IMask (i64-ctz cnt) (ir/IVar "_cur")) 1 cnt
-                                            (ir/elem-bytes (ir/region-elem g)))
-                           acc))
-             (res/Err (cat "delay line '" ln "' capacity is not a power of two in 1..2^30"))))
+         (let ((cnt (ir/region-count g)) (m (delay-byte-error g ln)))
+           (cond ((not (and (_cu/pow2-p cnt) (fx<= cnt 1073741824)))
+                  (res/Err (cat "delay line '" ln "' capacity is not a power of two in 1..2^30")))
+                 ((not (equal m "")) (res/Err m))
+                 (t (res/Ok (cons (make-accesssite nil (ir/IMask (i64-ctz cnt) (ir/IVar "_cur")) 1 cnt
+                                                    (ir/elem-bytes (ir/region-elem g))) acc)))))
          (res/Err (cat "unknown delay line '" ln "'"))))))
 
   ;; Add the sites inside an expression in evaluation order.
@@ -435,7 +455,7 @@
        (match r
          ((res/Err _) r)
          ((res/Ok acc)
-          (if (fx<= blk 0) (res/Err "block-buffer read outside a block step") (ranged-site env j 1 blk 4 acc)))))
+          (checked-site (block-in-violations env "access site" blk j) env j 1 blk 4 acc))))
       ((ir/XDelayRead ln d) (expr-sites k env blk d (delay-site k ln r)))
       (_ (ir/fold-sub (x r) e (expr-sites k env blk x r)))))
 
@@ -445,13 +465,19 @@
       r
       (match (car ss)
         ((ir/SLet n ty e)
-         (stmts-sites k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) blk (cdr ss)
-                      (expr-sites k env blk e r)))
+         (if (null (lookup env n))
+           (stmts-sites k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) blk (cdr ss)
+                        (expr-sites k env blk e r))
+           (res/Err (cat "'" n "' is declared twice"))))
         (s (stmts-sites k env blk (cdr ss) (stmt-sites k env blk s r))))))
 
   ;; Add the sites inside a statement other than a declaration.
   (def- stmt-sites ((k ir/Kernel) (env (list VarInfo)) (blk i64) (s ir/Stmt) (r Sites)) -> Sites
     (match s
+      ((ir/SSet n e)
+       (let ((vi (lookup env n)))
+         (if (or (null vi) (varinfo-data-p vi)) (expr-sites k env blk e r)
+           (res/Err (cat "loop counter '" n "' is assigned")))))
       ((ir/SStore ty rn idx v) (expr-sites k env blk v (region-site k env ty rn idx r)))
       ((ir/SDelayWrite ln v) (expr-sites k env blk v (delay-site k ln r)))
       ((ir/SFor v n body) (loop-sites k env blk v n nil body r))

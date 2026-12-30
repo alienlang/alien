@@ -123,8 +123,22 @@
          (equal (funcall wm 1) (list "th")) (equal (funcall wm 2) (list "el"))
          (equal (funcall wm 3) (list "fr")) (equal (funcall wm 4) (list "ex")))))
 
+;; Reusing xmm8 must keep the simultaneous release of r8, but xmm8 aliases the same register at other widths.
+(def- t-register-banks () -> bool
+  (let* ((g (x64/make-locslot t 8 (ir/TI32)))
+         (v (x64/make-locslot t 8 (ir/TF32x4)))
+         (f (x64/make-locslot t 8 (ir/TF32)))
+         (s (x64/make-locslot nil 8 (ir/TF32x4)))
+         (s2 (x64/make-locslot nil 8 (ir/TI32)))
+         (release (map-put (map) 0 (list g v))))
+    (and (equal (x64/remove-slot (list g v) f nil) (list g))
+         (not (x64/slot-freed-before-p (map-put (map) 0 (list g)) 0 1 f))
+         (x64/slot-freed-before-p release 0 1 f)
+         (x64/same-slot-p s s2))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers) (t-last-use) (t-top-k) (t-counters)
                     (t-a64-pool-branches) (t-x64-pool-branches) (t-pool-windows)
-                    (t-r166-maps) (t-r166-slots) (t-r166-freed) (t-r166-dying) (t-r166-v4w) (t-r166-wm)) 1))
+                    (t-r166-maps) (t-r166-slots) (t-r166-freed) (t-r166-dying) (t-r166-v4w) (t-r166-wm)
+                    (t-register-banks)) 1))
