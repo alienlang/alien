@@ -104,9 +104,6 @@
   ;; Non-empty pieces of `txt` between bytes equal to `sep`.
   (def split-on ((txt str) (sep i64)) -> (list str) (split-loop txt sep 0 nil))
 
-  ;; Membership in a string list.
-  (def- in-list-p ((x str) (xs (list str))) -> bool
-    (cond ((null xs) nil) ((equal x (car xs)) t) (t (in-list-p x (cdr xs)))))
 
   ;; Members of `xs` that are keys of `m`, in order.
   (def- present-in ((xs (list str)) (m (map str bool))) -> (list str)
@@ -382,8 +379,8 @@
         ((Lst (cons (Name "import") _)) (cons "an import that is not `(import m :as a)`" m))
         ((Lst (cons (Name d) (cons head rest)))
          (let* ((p (def-parts head rest)) (nm (car p)))
-           (cond ((not (in-list-p d (list "def" "def-"))) (cons (cat "a top-level `" d "`") m))
-                 ((in-list-p nm (list "" "vec" "list" "append" "cons" "let" "let*")) (cons (cat "it redefines `" nm "`") m))
+           (cond ((not (member d (list "def" "def-"))) (cons (cat "a top-level `" d "`") m))
+                 ((member nm (list "" "vec" "list" "append" "cons" "let" "let*")) (cons (cat "it redefines `" nm "`") m))
                  ((has m nm) (cons (cat "it defines `" nm "` twice") m))
                  (t (module-defs (cdr items) (put m nm (cdr p)))))))
         (_ (cons "a top-level form that is not a definition" m)))))
@@ -516,7 +513,7 @@
   (def- next-prefix ((id str) (i i64)) -> i64 (let ((j (string-find id "_" i))) (if (fx< j 0) -1 (fx+ j 1))))
 
   ;; True when `family` is one that catalog workloads are budgeted under.
-  (def- family-p ((family str)) -> bool (in-list-p family (list "runtime" "compile" "size")))
+  (def- family-p ((family str)) -> bool (pairp (member family (list "runtime" "compile" "size"))))
 
   ;; True when `target` is `runtime`, `compile` or `size` and a workload id or id prefix of at most `max-id-len` bytes.
   (def- target-ok-p ((target str)) -> bool
@@ -616,7 +613,7 @@
         ((equal kind "catalog") "")
         ((car (shared-binding nm (frozen-shared))) (cat "use catalog: " nm " is a frozen shared-source suite"))
         ((has (live-built lv) nm) (cat "use catalog: " (catalog-path) " already builds bench/" nm "/"))
-        ((in-list-p kind (list "history" "stdlib-rollup")) "")
+        ((member kind (list "history" "stdlib-rollup")) "")
         ((has (live-history lv) nm) (cat "use history: " (history-path) " already records " nm))
         ((has (live-rollup lv) nm) (cat "use stdlib-rollup: " (rollup-path) " already measures " nm))
         (t ""))))
@@ -633,9 +630,9 @@
   ;; Error of an `hw-profile` entry with a valid reason, or `""`.
   (def- hw-err ((e Entry) (lv Live)) -> str
     (cond
-      ((not (in-list-p (entry-target e) (hw-tags)))
+      ((not (member (entry-target e) (hw-tags)))
        (cat "unknown hardware tag '" (entry-target e) "' (want " (string-join (hw-tags) ", ") ")"))
-      ((not (in-list-p (entry-name e) (frozen-hw))) "not a reviewed hardware suite; bind it to catalog, history or stdlib-rollup")
+      ((not (member (entry-name e) (frozen-hw))) "not a reviewed hardware suite; bind it to catalog, history or stdlib-rollup")
       (t (xref-err (entry-xref e) lv))))
 
   ;; Error of one suite entry against every live source, or `""`.
@@ -646,13 +643,13 @@
         ((equal kind "catalog") (catalog-err e lv))
         ((equal kind "history")
          (cond ((not (equal (entry-target e) nm)) (cat "history name must equal the suite name, got '" (entry-target e) "'"))
-               ((in-list-p nm (aggregate-rows)) "the history row of this name is not a suite; rename the directory")
+               ((member nm (aggregate-rows)) "the history row of this name is not a suite; rename the directory")
                ((not (has (live-history lv) nm)) (cat "no measured row for this suite in " (history-path)))
                (t "")))
         ((equal kind "stdlib-rollup") (if (has (live-rollup lv) nm) "" (cat "not measured under per_suite in " (rollup-path))))
         ((not (reason-ok-p (entry-aux e))) "reason must be printable ASCII with at least 20 characters besides spaces and no outer spaces")
         ((equal kind "hw-profile") (hw-err e lv))
-        ((in-list-p nm (frozen-defer)) "")
+        ((member nm (frozen-defer)) "")
         (t "not a reviewed deferral; a new suite needs catalog, history or stdlib-rollup"))))
 
   ;; Adds `k -> nm` unless `k` is there already.

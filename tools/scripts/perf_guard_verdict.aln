@@ -48,7 +48,7 @@
   (def advisory-row-p ((r any)) -> bool (and (mapp r) (stringp (get r "id")) (advisory-p (get r "id"))))
   ;; True when a metric depends on the host profile rather than the host-independent sizes table.
   (def host-metric-p ((id str)) -> bool
-    (or (s/ends-with id ".gz9") (not (member-str (metric-cat id) (list "size" "size_loc" "size_non_aln" "invariant" "info" "ci_static" "ci_hosted")))))
+    (or (s/ends-with id ".gz9") (not (member (metric-cat id) (list "size" "size_loc" "size_non_aln" "invariant" "info" "ci_static" "ci_hosted")))))
   ;; Hard-coded maximum tolerance (basis points) per category; budgets.json can never exceed these.
   (def max-tol ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 500) ((equal cat-name "runtime_insns") 300) ((equal cat-name "cycles") 800)
       ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300)
@@ -126,8 +126,6 @@
   (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Maximum of two i64 values.
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-  ;; True when string x is a member of string list xs.
-  (def- member-str ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
   ;; ===========================================================================
   ;; Zero-execution catalog registry scanner (check_pre_push.aln budget replay)
   ;; ===========================================================================
@@ -141,11 +139,11 @@
   (def- scan-aln-sym-end ((s0 str) (i i64) (n i64)) -> i64 (if (fx>= i n) n (let ((b (byte s0 i)))
         (if (or (fx<= b 32) (fx= b 40) (fx= b 41) (fx= b 59)) i (scan-aln-sym-end s0 (fx+ i 1) n)))))
   ;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` into bucket index: 0=`full` (`all-size-ids`/`lib-subsystem-ids`/`ext-component-ids`), 1=`sz` (`sized/segment/macho/coff/wasm-section-outputs`), 2=`gz` (`gz-outputs`), 3=`comp` (`compile-catalog*`/`devloop-runs`/`rss-compiles`), 4=`rt` (`runtime-catalog*`/`rss-runs`/`cachegrind-runs`), or `-1` (non-registry).
-  (def- catalog-def-bucket ((nm str)) -> i64 (cond ((member-str nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) 0)
-          ((member-str nm (list "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs")) 1)
+  (def- catalog-def-bucket ((nm str)) -> i64 (cond ((member nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) 0)
+          ((member nm (list "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs")) 1)
           ((equal nm "gz-outputs") 2)
-          ((or (s/starts-with nm "compile-catalog") (member-str nm (list "devloop-runs" "rss-compiles"))) 3)
-          ((or (s/starts-with nm "runtime-catalog") (member-str nm (list "rss-runs" "cachegrind-runs"))) 4) (t -1)))
+          ((or (s/starts-with nm "compile-catalog") (member nm (list "devloop-runs" "rss-compiles"))) 3)
+          ((or (s/starts-with nm "runtime-catalog") (member nm (list "rss-runs" "cachegrind-runs"))) 4) (t -1)))
   ;; Inserts literal `lit` into bucket `bkt` (0..4) of 5-bucket registry vector `bks`.
   (def- put-cat-bkt ((bks (vec (map str bool))) (bkt i64) (lit str)) -> (vec (map str bool))
     (if (or (fx< bkt 0) (fx> bkt 4)) bks
@@ -181,20 +179,20 @@
             ((or (fx<= d1 0) (fx<= d2 d1)) nil)
             (t (let* ((pfx (sub id 0 d1)) (stem (sub id (fx+ d1 1) d2)) (sfx (sub id d2 (len id)))
                       (sz-ok (and (equal pfx "size")
-                                  (member-str sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
+                                  (member sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
                                                          ".rdata" ".pdata" ".xdata" ".code" ".custom" ".loc"))
                                   (or (cat-new-in-bkt-p cur-regs tr-regs 1 stem) (cat-new-in-bkt-p cur-regs tr-regs 3 stem))))
                       (gz-ok (and (equal pfx "size") (equal sfx ".gz9") (cat-new-in-bkt-p cur-regs tr-regs 2 stem)))
                       (cp-ok (and (cat-new-in-bkt-p cur-regs tr-regs 3 stem)
-                                  (or (and (equal pfx "compile") (member-str sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us"
-                                                                                        ".median_us" ".max_rss_kb" ".peak_hwm_kb" ".steady_rss_kb" ".private_dirty_kb")))
-                                      (and (equal pfx "mem") (member-str sfx (list ".alloc_bytes" ".gc_count" ".peak_live_bytes"))))))
+                                  (or (and (equal pfx "compile") (pairp (member sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us"
+                                                                                        ".median_us" ".max_rss_kb" ".peak_hwm_kb" ".steady_rss_kb" ".private_dirty_kb"))))
+                                      (and (equal pfx "mem") (pairp (member sfx (list ".alloc_bytes" ".gc_count" ".peak_live_bytes")))))))
                       (rt-ok (and (cat-new-in-bkt-p cur-regs tr-regs 4 stem)
-                                  (member-str pfx (list "runtime" "mem" "startup" "tools"))
-                                  (member-str sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us" ".median_us" ".max_rss_kb"
+                                  (member pfx (list "runtime" "mem" "startup" "tools"))
+                                  (pairp (member sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us" ".median_us" ".max_rss_kb"
                                                          ".alloc_bytes" ".gc_count" ".peak_live_bytes" ".peak_hwm_kb" ".steady_rss_kb"
                                                          ".private_dirty_kb" ".post_exit_rss_kb" ".mid_rss_kb" ".idle_rss_kb" ".cg_ir"
-                                                         ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns"))))
+                                                         ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns")))))
                       (ht-ok (or gz-ok cp-ok rt-ok)))
                  (and (fx> (len stem) 0) (cond (is-sz-sec sz-ok) (is-pr-sec ht-ok) (t (or sz-ok ht-ok)))))))))
   ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
@@ -244,8 +242,7 @@
   ;; Decodes and validates budgets JSON text, returning a map with "error" on failure.
   (def budgets-from-text ((path str) (text str) (known-size-ids (list str)) (known-host-ids (list str))) -> any (let ((d (js/decode text))) (cond
         ((not (eq (car d) 'ok)) (map "error" (cat "malformed " path ": " (str (cdr d)))))
-        ((not (mapp (cdr d))) (map "error" (cat path ": root JSON value must be an object"))) ((not (member-str (js/jget-str (cdr d) "schema" "")
-                          (list "alien-perf-guard/v3" "alien-perf-guard/v2" "alien-perf-guard/v1")))
+        ((not (mapp (cdr d))) (map "error" (cat path ": root JSON value must be an object"))) ((not (member (js/jget-str (cdr d) "schema" "") (list "alien-perf-guard/v3" "alien-perf-guard/v2" "alien-perf-guard/v1")))
          (map "error" (cat path ": schema must be \"alien-perf-guard/v3\" (or v2/v1)"))) (t (let ((errs (validate-budgets (cdr d) known-size-ids known-host-ids)))
              (if (pairp errs) (map "error" (cat path ": " (car errs))) (cdr d)))))))
   ;; Validates a decoded budgets map against Schema v3 rules and hard category ceilings.
@@ -260,7 +257,7 @@
       (if (and (not (null ps)) (not (vecp ps))) (cons "profiles must be an array" e10) (check-profiles (if (vecp ps) (vec-to-list ps) nil) known-host-ids e10))))
   ;; Rejects unknown top-level keys in v3 budgets files.
   (def- check-unknown-keys ((ks (list any)) (allowed (list str)) (acc (list str))) -> (list str) (cond ((null ks) acc)
-      ((member-str (str (car ks)) allowed) (check-unknown-keys (cdr ks) allowed acc))
+      ((member (str (car ks)) allowed) (check-unknown-keys (cdr ks) allowed acc))
       (t (check-unknown-keys (cdr ks) allowed (cons (cat "unknown top-level key " (str (car ks))) acc)))))
   ;; Validates optional notes array of strings.
   (def- check-notes ((ns any) (acc (list str))) -> (list str) (cond ((null ns) acc) ((not (vecp ns)) (cons "notes must be an array of strings" acc))
@@ -274,7 +271,7 @@
   ;; Key loop of check-tolerances.
   (def- check-tol-keys ((ks (list any)) (m any) (acc (list str))) -> (list str) (if (null ks) acc
       (let* ((k (str (car ks))) (v (get m (car ks))) (cap (max-tol k))) (check-tol-keys (cdr ks) m (cond
-                          ((not (member-str k (category-names))) (cons (cat "tolerance_bp: unknown category " k) acc))
+                          ((not (member k (category-names))) (cons (cat "tolerance_bp: unknown category " k) acc))
                           ((not (and (fixnump v) (fx>= v 0) (fx<= v cap))) (cons (cat "tolerance_bp." k " must be an integer in 0.." (str cap)) acc)) (t acc))))))
   ;; Ensures every invariant.* budget in sizes is strictly 0.
   (def- check-invariant-zero ((m any) (acc (list str))) -> (list str) (if (not (mapp m)) acc (inv-zero-loop (map-keys m) m acc)))
@@ -287,7 +284,7 @@
       ((not (mapp m)) (cons (cat name " must be an object") acc)) (t (check-int-keys (map-keys m) m name allowed lo hi acc))))
   ;; Key loop of check-int-map.
   (def- check-int-keys ((ks (list any)) (m any) (name str) (allowed (list str)) (lo i64) (hi i64) (acc (list str))) -> (list str)
-    (if (null ks) acc (let* ((k (car ks)) (v (get m k)) (bad-key (and (pairp allowed) (not (member-str (str k) allowed))))
+    (if (null ks) acc (let* ((k (car ks)) (v (get m k)) (bad-key (and (pairp allowed) (not (member (str k) allowed))))
              (bad-val (not (and (fixnump v) (fx>= v lo) (fx<= v hi))))) (check-int-keys (cdr ks) m name allowed lo hi (cond
                           (bad-key (cons (cat name ": unknown metric id " (str k)) acc))
                           (bad-val (cons (cat name "." (str k) " must be an integer in " (str lo) ".." (str hi)) acc)) (t acc))))))
@@ -367,7 +364,7 @@
   (def- other-keys ((m any) (known (list str)) (acc (list str))) -> (list str) (keep-other (reverse (s/sort-strings (map-keys m))) known acc))
   ;; Loop of other-keys over keys in reverse order.
   (def- keep-other ((ks (list str)) (known (list str)) (acc (list str))) -> (list str)
-    (if (null ks) acc (keep-other (cdr ks) known (if (member-str (car ks) known) acc (cons (car ks) acc)))))
+    (if (null ks) acc (keep-other (cdr ks) known (if (member (car ks) known) acc (cons (car ks) acc)))))
   ;; Keeps the keys that m has.
   (def- keep-present ((ks (list str)) (m any)) -> (list str) (cond ((null ks) nil) ((has m (car ks)) (cons (car ks) (keep-present (cdr ks) m))) (t (keep-present (cdr ks) m))))
   ;; Emits the members `ks` of m with any JSON values, one on each line after acc.
@@ -473,11 +470,11 @@
            (rss-g1-warn (and rss-g1-advisory (fx> v (limit-of bv 1000)))) (g1 (if rss-g1-advisory -1 (gate1-limit b id c bv (and quiet-ok (fx>= n 3)))))
            (bud0 (budget-of b prof id)) (bud (if (equal c "invariant") 0 bud0)))
       (cond ((or (fx<= n 0) (fx< v 0)) (vec id c v (if (fixnump bud) bud -1) -1 "FAIL" 0 n))
-        ((or (equal c "info") (member-str id once-ids)) (vec id c v -1 -1 "INFO" 0 n)) ((fixnump bud) (let* ((g2-lim (row-limit b id bud (tol-of b c)))
-                (warn-row (or (member-str id warn-ids) is-mt-rss)) (v2 (verdict-at c v bud g2-lim (row-floor b id c) perf-ok quiet-ok warn-row n))
+        ((or (equal c "info") (member id once-ids)) (vec id c v -1 -1 "INFO" 0 n)) ((fixnump bud) (let* ((g2-lim (row-limit b id bud (tol-of b c)))
+                (warn-row (or (pairp (member id warn-ids)) is-mt-rss)) (v2 (verdict-at c v bud g2-lim (row-floor b id c) perf-ok quiet-ok warn-row n))
                 (g1-hit (and (fx>= g1 0) (fx> v g1))) (g1-warn-only (and (not g1-hit) rss-g1-warn (not (equal v2 "FAIL")) (not (equal v2 "WARN"))))
                 (eff-lim (cond (g1-warn-only (min-i64 g2-lim (limit-of bv 1000))) ((fx>= g1 0) (min-i64 g2-lim g1)) (t g2-lim)))
-                (vf0 (cond (g1-hit "FAIL") (g1-warn-only "WARN") (t v2))) (vf (if (and (equal vf0 "IMPROVED") (member-str id no-rat-ids)) "PASS" vf0)))
+                (vf0 (cond (g1-hit "FAIL") (g1-warn-only "WARN") (t v2))) (vf (if (and (equal vf0 "IMPROVED") (member id no-rat-ids)) "PASS" vf0)))
            (vec id c v bud eff-lim vf (delta-bp v bud) n))) ((and (fx>= g1 0) (fx> v g1)) (vec id c v -1 g1 "FAIL" (delta-bp v bv) n))
         (rss-g1-warn (vec id c v -1 (limit-of bv 1000) "WARN" (delta-bp v bv) n)) (t (vec id c v -1 -1 "NEW" 0 n)))))
   ;; Builds sorted report rows for every sampled metric in sm under opts.
@@ -490,7 +487,7 @@
   ;; ===========================================================================
   ;; True when raw stage2_rss_mode field is absent (legacy) or one of the valid modes ("3-core" "solo" "solo-confirm").
   (def- valid-stage2-mode-field-p ((root any)) -> bool (if (not (has root "stage2_rss_mode")) t (let ((v (get root "stage2_rss_mode")))
-        (and (stringp v) (member-str v (list "3-core" "solo" "solo-confirm"))))))
+        (and (stringp v) (pairp (member v (list "3-core" "solo" "solo-confirm")))))))
   ;; True when raw tools_loc_scope field is absent (legacy .aln-only) or "multi-lang".
   (def- valid-tools-loc-scope-p ((root any)) -> bool (if (not (has root "tools_loc_scope")) t
       (let ((v (get root "tools_loc_scope"))) (and (stringp v) (equal v "multi-lang")))))
@@ -555,8 +552,7 @@
       (t (let ((tr (xa-try (lambda () -> str (read-file path))))) (if (not (eq (at tr 0) 'ok))
              (map "error" (cat "could not read baseline " path ": " (str (at tr 1)))) (let ((d (js/decode (at tr 1)))) (cond
                  ((not (eq (car d) 'ok)) (map "error" (cat "malformed baseline " path ": " (str (cdr d)))))
-                 ((not (mapp (cdr d))) (map "error" (cat path ": baseline root must be an object"))) ((not (member-str (js/jget-str (cdr d) "schema" "")
-                                   (list "alien-perf-guard-report/v1" "alien-perf-guard-report/v2")))
+                 ((not (mapp (cdr d))) (map "error" (cat path ": baseline root must be an object"))) ((not (member (js/jget-str (cdr d) "schema" "") (list "alien-perf-guard-report/v1" "alien-perf-guard-report/v2")))
                   (map "error" (cat path ": unsupported baseline report schema"))) ((not (valid-stage2-mode-field-p (cdr d)))
                   (map "error" (cat path ": malformed or unknown stage2_rss_mode in baseline report")))
                  ((and (has (cdr d) "pc_lib_os_rss_solo") (not (js/json-bool-p (get (cdr d) "pc_lib_os_rss_solo"))))
@@ -776,7 +772,7 @@
   ;; Flags deleted or emptied host profiles and deleted or raised per-profile metrics. Supports explicit Perf-Profile-Rename: <old> -> <new> :: <reason> with order-independent unique 1-to-1 targets.
   (def- diff-profiles ((bps (list any)) (head any) (waiver str) (used (list str)) (acc (list str))) -> (list str)
     (if (null bps) acc (let* ((bp (car bps)) (h (js/jget-str bp "host" "")) (bm (js/jget-map bp "metrics" (make-map))) (hm0 (profile-metrics head h))
-             (ren (if (null hm0) (profile-rename-target waiver h) "")) (dup-ren (and (null hm0) (not (equal ren "")) (member-str ren used)))
+             (ren (if (null hm0) (profile-rename-target waiver h) "")) (dup-ren (and (null hm0) (not (equal ren "")) (member ren used)))
              (hm (if (null hm0) (if (and (not (equal ren "")) (not dup-ren)) (profile-metrics head ren) nil) hm0)) (tgt (if (null hm0) ren h))
              (used1 (if (and (null hm0) (not (null hm))) (cons tgt used) used)) (bn (len (keep-int-keys (map-keys bm) bm nil))))
         (diff-profiles (cdr bps) head waiver used1 (cond (dup-ren (cons (cat "duplicate Perf-Profile-Rename target: " ren " (from " h ")") acc))
@@ -816,7 +812,7 @@
         (reverse e2))))
   ;; Key loop of check-orphans.
   (def- orphan-keys-loop ((ks (list str)) (sm any) (exempt (list str)) (acc (list str))) -> (list str) (cond ((null ks) acc)
-      ((or (member-str (car ks) exempt) (has sm (car ks))) (orphan-keys-loop (cdr ks) sm exempt acc))
+      ((or (member (car ks) exempt) (has sm (car ks))) (orphan-keys-loop (cdr ks) sm exempt acc))
       (t (orphan-keys-loop (cdr ks) sm exempt (cons (cat "budget " (car ks) " has no catalog measurement") acc)))))
   ;; Enforces --strict-profile (and --strict-new) fail-closed checks, returning the updated error list.
   (def strict-check ((strict-new bool) (strict-profile bool) (no-perf bool) (perf-ok bool)
@@ -860,7 +856,7 @@
     (cond ((null rows) (vec sizes prof ch held)) ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 1) "scale") (equal (at (car rows) 5) "INFO") (advisory-p (at (car rows) 0)))
        (ratchet-loop b (cdr rows) sizes prof reps quiet-ok no-ratchet-ids scs ch held)) (t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (n (at r 7))
                 (cur (if (host-metric-p id) (get prof id) (get sizes id))) (old (if (fixnump cur) cur nil))
-                (noisy-c (or (equal c "cycles") (equal c "branch_misses"))) (skip (or (member-str id no-ratchet-ids) (and (mt-par-rss-p id) (fixnump old))
+                (noisy-c (or (equal c "cycles") (equal c "branch_misses"))) (skip (or (member id no-ratchet-ids) (and (mt-par-rss-p id) (fixnump old))
                           (and (equal c "wall") (or (fx< n 3) (not (row-quiet r quiet-ok)))) (and (equal c "rss") (fx< n 3))
                           (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok))))) (nv0 (cond ((equal c "invariant") 0)
                           ((or (fx< (at r 2) 0) (fx<= n 0) (equal (at r 5) "FAIL") skip) old) (t (ratchet-value old (at r 2) (row-floor b id c)))))
@@ -881,7 +877,7 @@
     (if (null rows) t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (v (at r 2)) (verd (at r 5)) (n (at r 7)) (bud (budget-of b0 prof id)) (q (row-quiet r quiet-ok)))
         (cond ((and (equal c "scale") q (fx>= n 3) (fx< v (scale-limit b0 prof id))) nil)
           ((or (equal c "info") (equal verd "INFO") (not (fixnump bud))) (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids))
-          (t (let* ((lim (row-limit b0 id bud (tol-of b0 c))) (ww (or (member-str id warn-ids) (mt-par-rss-p id)))
+          (t (let* ((lim (row-limit b0 id bud (tol-of b0 c))) (ww (or (pairp (member id warn-ids)) (mt-par-rss-p id)))
                  (v2 (verdict-at c v bud lim (row-floor b0 id c) (and perf-ok (not (mc-id-p id))) q ww n)))
             (if (equal v2 "FAIL") nil (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids))))))))
   ;; Resolves all five CAS swap executables once (flock, sh, sha256sum, cut, mv); returns #(flk shb sha cut mv) or nil.
@@ -896,7 +892,7 @@
        (progn (print "[RATCHET] skipped: non-zero run status or harness errors") 0)) ((not (cas-tools-ok-p))
        (progn (print "[RATCHET] ERROR: --ratchet needs flock(1), sh, sha256sum, cut and mv; budgets unchanged") 2))
       (t (let ((tr (xa-try (lambda () -> i64 (ratchet-cas budgets-path hid reps rows known-size-ids known-host-ids perf-ok quiet-ok warn-ids no-ratchet-ids 5)))))
-           (if (eq (at tr 0) 'ok) (let ((r (at tr 1))) (if (and (fx= r 0) (member-str "mem.stage2_self.max_rss_kb" no-ratchet-ids))
+           (if (eq (at tr 0) 'ok) (let ((r (at tr 1))) (if (and (fx= r 0) (member "mem.stage2_self.max_rss_kb" no-ratchet-ids))
                  (progn (print "[RATCHET] skipped mem.stage2_self.max_rss_kb: reps spread > 5%") 0) r))
              (progn (print (cat "[RATCHET] ERROR: " (str (at tr 1)))) 2))))))
   ;; One compare-and-swap attempt of maybe-ratchet (retries up to tries times on concurrent update). Re-verifies measured rows against the freshly-read snapshot b0 so concurrent tightening cannot be bypassed.
@@ -934,8 +930,7 @@
     (cond
       ((null paths) nil)
       ((or (s/starts-with (car paths) "bench/")
-           (member-str (car paths)
-             (list "bench/perf_guard/coverage_manifest.sexp" "tools/scripts/perf_guard/catalog.aln"
+           (member (car paths) (list "bench/perf_guard/coverage_manifest.sexp" "tools/scripts/perf_guard/catalog.aln"
                    "tools/scripts/perf_guard/coverage.aln" "tools/scripts/check_perf_guard_coverage.aln"
                    "tools/scripts/perf_guard_verdict.aln"
                    "examples/audio_rt/studio/opus_audition_wasm.aln" "lib/db_mobile/profile_core_native.aln"
@@ -947,7 +942,7 @@
   ;; Prepend one error per protected coverage gate path found in `dels`.
   (def- cov-del-loop ((prot (list str)) (dels (list str)) (errs (list str))) -> (list str)
     (if (null prot) errs
-      (cov-del-loop (cdr prot) dels (if (member-str (car prot) dels) (cons (cat "forbidden deletion of " (car prot)) errs) errs))))
+      (cov-del-loop (cdr prot) dels (if (member (car prot) dels) (cons (cat "forbidden deletion of " (car prot)) errs) errs))))
   ;; Reject deletion of any benchmark coverage manifest or gate file, prepending errors onto `errs`.
   (def cov-push-deletion-errs ((dels (list str)) (errs (list str))) -> (list str) (cov-del-loop (cov-protected-paths) dels errs))
   ;; Collect `"  - "` diagnostic lines from `check_perf_guard_coverage.aln` stderr, newest first.

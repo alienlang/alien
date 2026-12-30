@@ -70,8 +70,6 @@
 (def- starts-with-any-p ((p str) (pfxs (list str))) -> bool (cond ((null pfxs) nil) ((s/starts-with p (car pfxs)) t) (t (starts-with-any-p p (cdr pfxs)))))
 ;; True when string p contains any substring in subs.
 (def- contains-any-p ((p str) (subs (list str))) -> bool (cond ((null subs) nil) ((s/contains p (car subs)) t) (t (contains-any-p p (cdr subs)))))
-;; True when string p equals any element of xs.
-(def- equal-any-p ((p str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal p (car xs)) t) (t (equal-any-p p (cdr xs)))))
 ;; Splits raw byte string s on delimiter byte sep in strictly O(N) time.
 (def- split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str) (if (fx>= i n) (reverse acc)
     (let ((z (bytes-find-byte-in s i n sep))) (if (fx< z 0) (reverse (cons (sub s i n) acc)) (split-byte-loop s sep (fx+ z 1) n (cons (sub s i z) acc))))))
@@ -163,7 +161,7 @@
   (if (null xs) (reverse acc)
     (let ((p (car xs)))
       (collect-demoted-shards-loop (cdr xs) modes live-paths
-        (if (and (has modes p) (not (contains-str-p live-paths p))) (cons p acc) acc)))))
+        (if (and (has modes p) (not (member p live-paths))) (cons p acc) acc)))))
 ;; When active template-shard layout changed from base-layout to layout, returns any surviving shards from base-layout not already in live-paths so LOC and alien-fmt recheck them.
 (def- demoted-layout-shards ((head-sha str) (base-layout sym) (layout sym) (live-paths (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (eq base-layout layout)
@@ -178,8 +176,8 @@
       (s/starts-with p ".build_cache/") (s/contains p "/.build_cache/")))
 ;; True when path p is in the active complete generated .aln manifest exempt from alien-fmt / 3000-LOC caps ('flat, 'nested, or 'none).
 (def- generated-aln-p ((p str) (layout sym)) -> bool
-  (or (and (eq layout 'flat) (equal-any-p p (tmpl-shards-flat)))
-      (and (eq layout 'nested) (equal-any-p p (tmpl-shards-nested)))))
+  (or (and (eq layout 'flat) (pairp (member p (tmpl-shards-flat))))
+      (and (eq layout 'nested) (pairp (member p (tmpl-shards-nested))))))
 ;; True when path p is a non-.aln source/script/assembly/shader/html file subject to Pure-Alien dogfooding rules (shared 1:1 with bloat.aln via lib/non_aln_scope.aln).
 (def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
 ;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
@@ -202,7 +200,7 @@
                  "plot" "chart" "summary" "gen_" "emit" "runner" "harness" "wasm" "run_")) nil)
         ((rival-compiled-lang-p lo) t) ((s/ends-with lo ".py") (or (equal lo "bench/mini_alien.py") (contains-any-p lo (list "/py/" "/python/" "/rivals/"))
              (contains-any-p base (list "baseline" "reference" "oracle" "_ref" "_rival" "_py." "bench_" "_bench."))
-             (equal-any-p base (list "bench.py" "arm.py" "scene.py" "workload.py" "cdcl.py" "dlx.py" "quant.py")))) (t nil)))))
+             (pairp (member base (list "bench.py" "arm.py" "scene.py" "workload.py" "cdcl.py" "dlx.py" "quant.py"))))) (t nil)))))
 ;; True when non-.aln path p falls inside the strictly narrow exemptions per AGENTS.md:
 ;; 1. Genuine rival-language benchmark baselines under bench/* (rejects report/helper/tool/run_/wasm/shell scripts)
 ;; 2. Mechanical docs/rendered/ language views
@@ -214,9 +212,9 @@
     (or (bench-rival-baseline-p p lo)
         (s/starts-with p "docs/rendered/")
         (s/starts-with p ".githooks/") (template-hook-p p)
-        (equal-any-p p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c"
+        (pairp (member p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c"
                              "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh"
-                             "install.sh" "install.ps1" "packaging/npm/cli/bin/alien.js")))))
+                             "install.sh" "install.ps1" "packaging/npm/cli/bin/alien.js"))))))
 ;; True when non-.aln path p is inside the repo-wide frozen convertible non-.aln scope.
 (def- frozen-convertible-non-aln-p ((p str)) -> bool (and (non-aln-code-p p) (not (exempt-non-aln-p p))))
 ;; True when non-extension-matched path p (across ALL non-exempt trees including src/, bench/perf_guard/, root, .aln/.ALN) requires line-1 `#!` shebang inspection on regular blobs (100644 & 100755).
@@ -408,13 +406,13 @@
 (def- users-route-p ((s str) (raw str) (p i64) (e i64)) -> bool
   (and (equal (sub raw p e) (cat "/" "users/")) (not (and (fx>= p 7) (equal (sub s (fx- p 7) p) "file://"))) (not (and (fx>= p 16) (equal (sub s (fx- p 16) p) "file://localhost")))))
 ;; True when the `]`, `}` or `>` before p in lowercase message s ends the host of a URL other than file://, so p starts a route of it.
-(def- url-route-p ((s str) (p i64)) -> bool (and (fx> p 0) (equal-any-p (sub s (fx- p 1) p) (list "]" "}" ">")) (url-host-start-p s (fx- p 2))))
+(def- url-route-p ((s str) (p i64)) -> bool (and (fx> p 0) (member (sub s (fx- p 1) p) (list "]" "}" ">")) (url-host-start-p s (fx- p 2))))
 ;; Walks back from i over host bytes to the `://` right before them; false at any other byte. Each walk stops at a slash, so all walks take O(N).
 (def- url-host-start-p ((s str) (i i64)) -> bool (cond ((fx< i 2) nil)
     ((fx= (at s i) 47) (and (equal (sub s (fx- i 2) (fx+ i 1)) "://") (not (and (fx>= i 6) (equal (sub s (fx- i 6) (fx- i 2)) "file")))))
     ((or (user-char-p (at s i)) (s/contains "[]{}<>:@%+" (sub s i (fx+ i 1)))) (url-host-start-p s (fx- i 1))) (t nil)))
 ;; True when lowercase u is a made-up user name, as in docs and tests, or nothing.
-(def- placeholder-user-p ((u str)) -> bool (equal-any-p u (list "" "user" "username" "runner" "ci" "ubuntu" "alice" "bob" "shared" "dev" "u" "example")))
+(def- placeholder-user-p ((u str)) -> bool (pairp (member u (list "" "user" "username" "runner" "ci" "ubuntu" "alice" "bob" "shared" "dev" "u" "example"))))
 ;; Strictly O(N) zero-allocation scanner for standalone `<pfx><user>/` home paths using built-in `string-find`. Guards `i >= n` upfront so a trailing prefix never slices out of bounds. For a commit message `raw` is the message and s its lowercase copy, and a name needs no slash after it. For a line of a file `raw` is "".
 (def- has-home-leak-loop ((s str) (pfx str) (plen i64) (i i64) (n i64) (raw str)) -> bool (if (fx>= i n) nil
     (let ((p (string-find s pfx i))) (if (fx< p 0) nil (let ((abs-u (fx+ p plen)))
@@ -423,8 +421,7 @@
                 (let ((u (ascii-lower (sub s abs-u (if (fx> (len raw) 0) (skip-trail-dom-dot s abs-u sl) sl))))) (if (placeholder-user-p u)
                     (has-home-leak-loop s pfx plen (fx+ sl 1) n raw) t))))))))))
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
-(def- approved-home-fixture-path-p ((cur-path str)) -> bool (equal-any-p cur-path
-    (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln")))
+(def- approved-home-fixture-path-p ((cur-path str)) -> bool (pairp (member cur-path (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln"))))
 ;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
 (def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
          (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
@@ -471,7 +468,7 @@
       "" (sub lo (fx+ atp 1) n))))
 ;; True when email domain dom is a strictly generic internal/local host or TLD (.internal, .corp, .local, .intranet, .lan, localhost).
 (def- internal-email-domain-p ((dom str)) -> bool
-  (or (equal-any-p dom (list "localhost" "localhost.localdomain" "corp" "internal" "local" "intranet" "lan"))
+  (or (pairp (member dom (list "localhost" "localhost.localdomain" "corp" "internal" "local" "intranet" "lan")))
       (s/ends-with dom ".internal") (s/ends-with dom ".corp") (s/ends-with dom ".local")
       (s/ends-with dom ".intranet") (s/ends-with dom ".lan")))
 ;; Bounded O(1) (dom <= 253 B) suffix probe: true when dom or any parent domain suffix is in blocked-domain set bset.
@@ -809,12 +806,12 @@
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
         (starts-with-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
-        (equal-any-p p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
+        (pairp (member p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                              "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln" "tools/os_lean_extract.aln"
                              "tools/os_unified_extract.aln" "tools/scripts/os_lean_extract_core.aln" "tools/os_whole_audit.aln"
                              "tests/browser/check_browser_extraction.aln"
                              "tests/alien_s_os_selftest.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln"
-                             "src/air/rt/xa_air_rt_w1_data_hamt_a.aln" "src/air/rt/xa_air_rt_w1_data_pvec.aln" "src/air/rt/xa_air_rt_w1_num.aln")))))
+                             "src/air/rt/xa_air_rt_w1_data_hamt_a.aln" "src/air/rt/xa_air_rt_w1_data_pvec.aln" "src/air/rt/xa_air_rt_w1_num.aln"))))))
 ;; True when any path in paths edits the Lean extractor source (exact parity with extractor-source-path-p).
 (def- any-lean-extractor-src-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (equal (car paths) "tools/xa_lean.aln") (s/starts-with (car paths) "tools/lean/") (s/starts-with (car paths) "tools/t9c/")
@@ -825,8 +822,6 @@
 (def- any-pure-gpu-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (s/starts-with (car paths) "ext/ml/") (equal (car paths) "ext/ml") (s/starts-with (car paths) "tools/")
          (equal (car paths) "tools") (equal (car paths) "Makefile") (and (s/starts-with (car paths) "lib/") (s/starts-with (sh/basename (car paths)) "dw_gpu_engine_ptx_"))) t) (t (any-pure-gpu-trigger-p (cdr paths)))))
-;; True when any path in paths equals target.
-(def- contains-str-p ((paths (list str)) (target str)) -> bool (cond ((null paths) nil) ((equal (car paths) target) t) (t (contains-str-p (cdr paths) target))))
 ;; True when git diff-tree --raw modes (old-mode, new-mode) represent a plain non-executable regular file (`100644` added/modified/deleted) with zero symlink (`120000`), executable (`100755`), or gitlink (`160000`) changes.
 (def- regular-data-mode-p ((old-m str) (new-m str)) -> bool (and (or (equal old-m "000000") (equal old-m "100644"))
        (or (equal new-m "000000") (equal new-m "100644"))))
@@ -1097,9 +1092,6 @@
                      ((and (equal dir "loosen") (not has-ma)) (cons (cat ctx ": bench/perf_guard/tradeoff.json loosen on " fld
                                  " requires Maintainer-Approval: <@handle> scope=policy:" fld " subject=... ref=...") errs))
                      (t errs)))) (check-policy-diffs-loop ctx (cdr diffs) pc-map ma-pfields has-3llm e1))))
-;; True when raw commit live path list `(list str)` contains `target`.
-(def- commit-touches-path-p ((live (list str)) (target str)) -> bool
-  (cond ((null live) nil) ((equal (car live) target) t) (t (commit-touches-path-p (cdr live) target))))
 ;; Checks `sha`'s `tradeoff.json` against a single base revision `base-rev` (or fails closed on read/parse error).
 (def- check-policy-against-rev ((sha str) (base-rev str) (new-p any) (pc-map (map str any))
                                 (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
@@ -1145,7 +1137,7 @@
            (let* ((rn (sh/exec-cmd (list "git" "show" (cat sha ":" tf)) ""))
                   (np (if (fx= (at rn 0) 0) (pgt/policy-from-text (at rn 1)) (map "error" "unreadable tradeoff.json")))) (if (not (pgt/policy-valid-p np))
                (vec t sha p-pol p-tabs (cons (cat "commit " sha ": invalid activation " tf ": " (get np "error")) errs)) (vec t sha np p-tabs errs))))
-          ((and (not (commit-touches-path-p live tf)) (not is-m)) (vec p-act p-ref p-pol p-tabs errs))
+          ((and (not (member tf live)) (not is-m)) (vec p-act p-ref p-pol p-tabs errs))
           (t (let* ((rn (sh/exec-cmd (list "git" "show" (cat sha ":" tf)) ""))
                     (new-p (if (fx= (at rn 0) 0) (pgt/policy-from-text (at rn 1)) (map "error" "deleted/unreadable tradeoff.json"))))
                (if (not (pgt/policy-valid-p new-p))
@@ -1501,7 +1493,7 @@
          (wl-set (parse-wl-updates-loop (if (has tmap "perf-workload-update") (get tmap "perf-workload-update") nil) (make-map)))
          (ren-map (parse-prof-renames-loop (if (has tmap "perf-profile-rename") (get tmap "perf-profile-rename") nil) (make-map)))
          (ir-r (invert-ren-map sha ren-map e-pbr)) (inv-ren (car ir-r)) (e-ren (cdr ir-r)))
-    (if (and (not (commit-touches-path-p live bf)) (not is-m) (fx= (map-len br-map) 0) (null pbr-ls))
+    (if (and (not (member bf live)) (not is-m) (fx= (map-len br-map) 0) (null pbr-ls))
       (vec tight-abs (pairp pbr-ls) e-ren) (let* ((cm-t (load-budget-tables-rev sha))
              (p1-t (if (pairp parents) (load-budget-tables-rev (car parents)) (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))))
              (p2-t (if is-m (load-budget-tables-rev (car (cdr parents))) (vec t (make-map) (make-map) (make-map) (make-map) (make-map)))))
@@ -1558,13 +1550,13 @@
 ;; Checks a change of the Tier 1 list itself at commit `rev`, or in the index for "".
 (def- check-tier1-list ((rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (let ((f (pgt/tier1-list-path)))
-    (cond ((contains-str-p del-paths f) (cons (cat "forbidden deletion of " f) errs)) ((not (contains-str-p all-paths f)) errs)
+    (cond ((member f del-paths) (cons (cat "forbidden deletion of " f) errs)) ((not (member f all-paths)) errs)
           (t (let ((bad (at (read-tier1-list rev) 1))) (if (null bad) errs (cons (cat "invalid " f ": " (string-join bad "; ")) errs)))))))
 ;; Validates staged `bench/perf_guard/tradeoff.json` edits (honoring `ALIEN_ALLOW_POLICY_CHANGE=1` for valid JSON; pre-push enforces commit trailers!).
 (def- check-staged-tradeoff-policy ((trusted-sha str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (let ((tf "bench/perf_guard/tradeoff.json") (allow-pol (equal (sh/getenv-or "ALIEN_ALLOW_POLICY_CHANGE" "") "1")))
-    (cond ((contains-str-p del-paths tf) (cons (cat "forbidden deletion of " tf) errs))
-      ((not (contains-str-p all-paths tf)) errs) (t (let* ((rn (sh/exec-cmd (list "git" "show" (cat ":" tf)) ""))
+    (cond ((member tf del-paths) (cons (cat "forbidden deletion of " tf) errs))
+      ((not (member tf all-paths)) errs) (t (let* ((rn (sh/exec-cmd (list "git" "show" (cat ":" tf)) ""))
               (new-p (if (fx= (at rn 0) 0) (pgt/policy-from-text (at rn 1)) (map "error" "cannot read staged tradeoff.json"))))
          (cond ((not (pgt/policy-valid-p new-p)) (cons (cat "invalid " tf ": " (get new-p "error")) errs))
            (allow-pol errs) (t (let ((ex (sh/exec-cmd (list "git" "cat-file" "-e" (cat trusted-sha ":" tf)) ""))) (if (not (fx= (at ex 0) 0)) errs
@@ -1653,7 +1645,7 @@
                    ;; Grade THIS commit's Tradeoff: & budget transitions strictly under ALL active pre-commit parent policies (NEVER its own newly loosened hurdles, and symmetric across 2-parent merge order!), falling back to `n-pol` only on initial bootstrap activation.
                    (eval-pols (cond ((pairp p-pols) p-pols) ((pgt/policy-valid-p n-pol) (list n-pol)) (t nil)))
                    (bud-pols (if (pairp eval-pols) eval-pols (list (map "error" "absent"))))
-                   (need-trm (or (commit-touches-path-p live "bench/perf_guard/budgets.json") (and (pairp parents) (pairp (cdr parents)))
+                   (need-trm (or (member "bench/perf_guard/budgets.json" live) (and (pairp parents) (pairp (cdr parents)))
                                  (and (has tmap "perf-budget-reconcile") (pairp (get tmap "perf-budget-reconcile")))
                                  (and (has tmap "perf-budget-raise") (pairp (get tmap "perf-budget-raise")))))
                    (tr-meta1 (if (and need-trm (not (at tr-meta 8))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
@@ -1755,9 +1747,9 @@
                                  (del-paths (list str)) (all-paths (list str)) (blobs any) (base-layout sym) (layout sym)
                                  (budget-changed bool) (verify-lean bool) (direct bool) (cmp (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !actors !try)
   (let* ((aln-files (drop-pure-moves trusted-sha (list "--base" mb-sha "--head" head-sha) (filter-fmt-aln live-paths layout nil) del-paths base-layout)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
-         (e2 (if (contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e1) e1))
+         (e2 (if (member bud del-paths) (cons (cat "forbidden deletion of " bud) e1) e1))
          (need-gpu (any-pure-gpu-trigger-p all-paths))
-         (need-lean-ext (any-lean-extract-trigger-p all-paths)) (need-budget (and (not (contains-str-p del-paths bud)) budget-changed)))
+         (need-lean-ext (any-lean-extract-trigger-p all-paths)) (need-budget (and (not (member bud del-paths)) budget-changed)))
     (run-slow-checks trusted-sha bud-base-sha head-sha direct cmp e2
       (lambda () (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-budget need-gpu need-lean-ext all-paths verify-lean nil)))))
 ;; Collect (path . sha) pairs for ALL staged live paths, failing closed if any mode/SHA is missing or symlink-forbidden.
@@ -2039,14 +2031,14 @@
                      (need-pairs (collect-needed-blob-pairs check-paths modes shas layout nil)) (blobs (read-git-blobs-batch need-pairs))
                      (e00a (if (at es 0) e-em (cons "git ls-files --stage failed (fail-closed)" e-em)))
                      (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
-                     (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
+                     (e0 (if (and (member "README.md" all-paths) (not allow-readme))
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
                            e00)) (e1 (fz/fn-size-errs "HEAD" "" tr-sha nil (tmpl-shards-flat) (tmpl-shards-nested) (check-blob-paths-loop "" check-paths modes blobs layout e0)))
                      (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                      (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                      (e4 (run-batched-fmt-check "" (drop-pure-moves tr-sha (list "--staged") (filter-fmt-aln check-paths layout nil) del-paths base-layout) blobs e3)) (bud "bench/perf_guard/budgets.json")
-                     (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
-                           ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
+                     (e5 (cond ((member bud del-paths) (cons (cat "forbidden deletion of " bud) e4))
+                           ((member bud all-paths) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-tier1-list "" del-paths all-paths (check-staged-tradeoff-policy tr-sha del-paths all-paths e5)))
                      (e6a (wp/pin-check-gate "HEAD" "" tr-sha nil (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" nil del-paths all-paths e6))))
                      (e6b (check-os-d2 tr-sha (list "--staged") (check-dir-density tr-sha (list "--staged") e6a)))
@@ -2089,14 +2081,14 @@
                        (need-pairs (collect-needed-blob-pairs check-paths modes shas layout nil)) (blobs (read-git-blobs-batch need-pairs))
                        (e00a (if (at es 0) nil (list "git ls-tree failed (fail-closed)")))
                        (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
-                       (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
+                       (e0 (if (and (member "README.md" all-paths) (not allow-readme))
                              (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
                              e00)) (e1 (fz/fn-size-errs (if pr base0 mb-sha) head-sha trusted-sha pr (tmpl-shards-flat) (tmpl-shards-nested) (check-blob-paths-loop head-sha check-paths modes blobs layout e0)))
                        (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                        (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats (check-tier1-list head-sha del-paths all-paths e2)))
                        (pol-r (load-protected-policy trusted-sha head-sha)) (pol (at pol-r 1)) (e3b (cond ((equal (at pol-r 0) "error")
                                    (cons (cat "fail-closed: invalid protected bench/perf_guard/tradeoff.json: " (get pol "error")) e3))
-                                  ((contains-str-p del-paths "bench/perf_guard/tradeoff.json")
+                                  ((member "bench/perf_guard/tradeoff.json" del-paths)
                                    (cons "forbidden deletion of bench/perf_guard/tradeoff.json" e3)) (t e3)))
                        (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (load-budget-tables-rev trusted-sha))
                        (vids (if (at vid-r 0) (budget-tables->id-set vid-r) (make-map))) (tight0 (if (at vid-r 0) (at vid-r 2) (make-map)))
@@ -2115,7 +2107,7 @@
                                                       vids tr-meta pats em-cfg (if (and skip-review (not force-3)) e3c (coa/bot-errs fresh tls e3c)))) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
-                       (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
+                       (e4b (if (and bud-changed end-pol-act (not (member "bench/perf_guard/budgets.json" del-paths))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
                        (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)))
@@ -2935,7 +2927,7 @@
       (write-stdout (at r 1)) (if (fx> n 0) (print-err (if (fx= (at err (fx- n 1)) 10) (sub err 0 (fx- n 1)) err)) nil) (at r 0))))
 ;; Runs the parsed command. `--pr` only selects what the density check compares: the merged result with the base branch.
 (def- run-cli () -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((argv (cdr (sys-argv))) (pr (contains-str-p argv "--pr")) (o (parse-cli (drop-paths argv (put (make-map) "--pr" t) nil) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
+  (let* ((argv (cdr (sys-argv))) (pr (pairp (member "--pr" argv))) (o (parse-cli (drop-paths argv (put (make-map) "--pr" t) nil) "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil))
          (remote (if (at o 13) (at o 12) (sh/getenv-or "ALIEN_PUSH_REMOTE" "")))) (cond ((not (at o 0))
        (progn (print (cat "check_pre_push: " (at o 10))) 2)) ((at o 8) (if (fx= (run-self-test) 0) 0 1))
       ((and pr (or (at o 4) (at o 5) (at o 11))) (progn (print "check_pre_push: conflicting flags: --pr cannot be combined with --staged, --require-ff, or --notify-playground-deploy") 2))
