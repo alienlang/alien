@@ -1,5 +1,6 @@
 #!/usr/bin/env -S build/alien-run --lib-dir lib --lib-dir tools
-;;; tests/tooling/runner/runner_suites_test.aln -- The suite jobs of alien-runner: private temp roots, failure lines, rows and plan
+;;; tests/tooling/runner/runner_suites_test.aln -- The suite jobs of alien-runner: private temp roots, failure lines, rows and plan,
+;;; plus the linear --no-skips fold of tools/ci/run_gates.aln
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tools tests/tooling/runner/runner_suites_test.aln
 
 (import sh :as sh)
@@ -592,6 +593,52 @@
                    (and (fx> (at m 0) 0) (all-say good "[PASS]" (at m 1)) (all-say bad "[FAIL]" (at m 1))))
               (smoke-cases dir))))))))
 
+;; Write n unique [SKIP] lines to p with awk, then count them with wc (the scanner dedupes repeats, so the
+;; lines carry a counter; the counts stay outside this heap, which matters under --gc-size 65536).
+(def- gates-write-skips ((p str) (n i64)) -> i64 (!fs !fs-ro !exec)
+  (let* ((mk (sh/exec-cmd (list "/bin/sh" "-c" (cat "awk 'BEGIN{for(i=0;i<" (str n) ";i++)print \"[SKIP] s\" i \": tool missing\"}' > \"$1\"") "_" p) ""))
+         (wc (sh/exec-cmd (list "wc" "-l" p) "")))
+    (if (and (fx= (at mk 0) 0) (fx= (at wc 0) 0)) (or (s/parse-int-strict (car (s/split-ws (at wc 1)))) -1) -1)))
+
+;; Run tools/ci/run_gates.aln from root with fd 3 at out: (exit code . elapsed ms).
+(def- gates-run ((root str) (out str) (gate str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" "OUT=\"$1\"; shift; exec 3>\"$OUT\"; exec \"$@\"" "_" out
+                               (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                               (cat root "/tools/ci/run_gates.aln") "--jobs" "1" "--no-skips" gate) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (at r 0) ms)))
+
+;; Best elapsed ms of k runs of gate, or -1 when k is 0.
+(def- gates-best ((root str) (out str) (gate str) (k i64) (best i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (fx= k 0) best
+    (let ((ms (cdr (gates-run root out gate))))
+      (gates-best root out gate (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best)))))
+
+;; How many refusal lines the run at out names.
+(def- gates-refused ((out str)) -> i64 (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "grep" "-c" "a skip that --skip-ok does not name" out) "")))
+    (or (s/parse-int-strict (s/trim (at r 1))) -1)))
+
+;; tools/ci/run_gates.aln with --no-skips names every refused skip and folds them in linear time: eight times the
+;; refused skips cost less than sixteen times the time (best of five each way), where the quadratic fold this guards
+;; against cost eighty times the time (37 ms at 4000 skips, 2962 ms at 32000).
+(def- gates-skip-cases ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (or (null (sh/find-timeout)) (null (sh/which "bash")))
+    (progn (print "[SKIP] run_gates refused skips in linear time: timeout or bash not found") 0)
+    (let* ((small (cat dir "/sk4k.txt")) (big (cat dir "/sk32k.txt")) (out (cat dir "/gates.out"))
+           (ns (gates-write-skips small 4000)) (nb (gates-write-skips big 32000))
+           (gate-s (cat "sk@120: cat '" small "'")) (gate-b (cat "sk@120: cat '" big "'"))
+           (behaved (gates-run root out gate-b)) (rc (car behaved))
+           (refused (gates-refused out))
+           (t-small (gates-best root out gate-s 5 -1)) (t-big (gates-best root out gate-b 5 -1))
+           (ratio (fx/ t-big (if (fx< t-small 1) 1 t-small))))
+      (print (cat "[INFO] run_gates refused skips: 4000 in " (str t-small) " ms, 32000 in " (str t-big) " ms (best of five)"))
+      (->> 0
+        (fx+ (check "the skip files hold 4000 and 32000 unique lines" (and (fx= ns 4000) (fx= nb 32000))))
+        (fx+ (check "run_gates refuses 32000 skips by name" (and (fx= rc 1) (fx= refused 32000))))
+        (fx+ (check "eight times the refused skips cost less than sixteen times the time" (fx< ratio 16)))))))
+
 ;; Run f with the checkout and a private temp dir.
 (def- in-temp ((f any)) -> i64 (!io !fs !fs-ro !exec !try !dyn)
   (sh/with-temp-dir "runner-suites" (lambda ((dir str)) (f (sh/cwd) dir))))
@@ -601,7 +648,8 @@
   (let ((fails (->> (root-cases) (fx+ (in-temp (lambda (root dir) (escape-cases dir)))) (fx+ (in-temp (lambda (root dir) (moved-cases dir))))
                  (fx+ (in-temp (lambda (root dir) (lingering-cases dir)))) (fx+ (in-temp (lambda (root dir) (device-cases dir))))
                  (fx+ (in-temp (lambda (root dir) (mount-cases dir)))) (fx+ (report-cases)) (fx+ (row-cases))
-                 (fx+ (in-temp list-cases)) (fx+ (in-temp qemu-cases)) (fx+ (in-temp run-cases)) (fx+ (in-temp (lambda (root dir) (stage0-cases dir)))))))
+                 (fx+ (in-temp list-cases)) (fx+ (in-temp qemu-cases)) (fx+ (in-temp run-cases)) (fx+ (in-temp (lambda (root dir) (stage0-cases dir))))
+                 (fx+ (in-temp gates-skip-cases)))))
     (print (if (fx= fails 0) "[PASS] runner suites" (cat "[FAIL] runner suites: " (str fails) " failures")))
     (if (fx= fails 0) 0 1)))
 

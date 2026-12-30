@@ -87,13 +87,15 @@
 ;; True when one of `texts` is empty or blank.
 (def- has-blank? ((texts (list str))) -> bool (and (pairp texts) (or (equal (s/trim (car texts)) "") (has-blank? (cdr texts)))))
 
-;; The lines of `skips` that no text in `ok` allows, one below the other.
-(def- refused-skips ((skips (list str)) (ok (list str)) (acc str)) -> str
-  (if (null skips) acc (refused-skips (cdr skips) ok (if (names-any? (car skips) ok) acc (cat acc "\nrun_gates: a skip that --skip-ok does not name: " (car skips))))))
+;; The lines of `skips` that no text in `ok` allows, one below the other. The refused lines collect in a list and
+;; join once, so ten thousand refused skips cost linear time, not the quadratic time of growing one string per line.
+(def- refused-skips ((skips (list str)) (ok (list str)) (acc (list str))) -> str
+  (if (null skips) (bytes-concat (reverse acc))
+    (refused-skips (cdr skips) ok (if (names-any? (car skips) ok) acc (cons (cat "\nrun_gates: a skip that --skip-ok does not name: " (car skips)) acc)))))
 
 ;; The result `r`, or a failure when it passed with a skip that `allow` refuses. `allow` is 'all or the texts of the skips that are fine.
 (def- judge-skips ((r GateRes) (allow any)) -> GateRes
-  (let ((bad (if (or (eq allow 'all) (not (fx= (at r 0) 0))) "" (refused-skips (tk/skip-scan (at r 1)) allow ""))))
+  (let ((bad (if (or (eq allow 'all) (not (fx= (at r 0) 0))) "" (refused-skips (tk/skip-scan (at r 1)) allow nil))))
     (if (equal bad "") r (vec 1 (cat (s/rstrip-nl (at r 1)) bad "\n") (at r 2) nil))))
 
 ;; Run one gate and return its exit code, output, duration in ms and whether its time limit ended it.
