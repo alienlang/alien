@@ -397,6 +397,10 @@
 ;;;         and compact Wasm32 5000-batch stress on a 200 KiB host stack.
 ;;;         Optional python3, qemu-aarch64 and node checks emit [SKIP] when absent from PATH.
 ;;;   mqtt_checked mqtt_checked OASIS MQTT 3.1.1 and 5.0 checked framing and canonical encoders.
+;;;   modbus_checked Modbus TCP MBAP plus PDU and RTU address plus PDU plus CRC-16/MODBUS
+;;;         zero-GC validator, stream cursor, field extractors and canonical encoders
+;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
+;;;         qemu-aarch64, and Wasm32 compact with 5000-frame stress).
 ;;;   parquet_checked parquet_checked Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
 ;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
@@ -2274,6 +2278,7 @@
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
     ((equal name "bech32_checked") '(("\"BECH32_GC_OK\"" "gc-probe-0") ("\"BECH32_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "socks5_checked") '(("\"SOCKS5_GC_OK\"" "gc-probe-0") ("\"SOCKS5_GC_OK\"" "gc-probe-2000")))
+    ((equal name "modbus_checked") '(("\"MODBUS_GC_OK\"" "gc-probe-0") ("\"MODBUS_GC_OK\"" "gc-probe-5000") ("\"MODBUS_GC_OK\"" "gc-probe-planted")))
     ((equal name "baggage_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(2000)")))
     ((equal name "sri_checked") '(("\"SRI_ALLOC_OK\"" "gc-probe-0000") ("\"SRI_ALLOC_OK\"" "gc-probe-2000")))
     ((equal name "host_header_checked") '(("0" "gc-probe" "--args" "(0)") ("14" "gc-probe" "--args" "(2000)")))
@@ -6982,6 +6987,19 @@
            (r (sh/exec-timeout 2 nil cmd "")) (ns (fx- (sys-time-ns) t0)))
       (if (not (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))) -1
         (checked-timed-ns bin fn args want (fx- n 1) (if (or (fx= best 0) (fx< ns best)) ns best))))))
+;; Interleaved small and large best-of-N pairs; never all smalls then all larges.
+(def- checked-timed-pair ((bin str) (fn str) (args-small str) (want-small str) (args-large str) (want-large str) (n i64) (best-small i64) (best-large i64)) -> (pair i64 i64) (!io !exec)
+  (if (fx= n 0) (cons best-small best-large)
+    (let* ((t0 (sys-time-ns))
+           (cmd-s (if (equal args-small "") (list bin "--call" fn) (list bin "--call" fn "--args" args-small)))
+           (r-s (sh/exec-timeout 2 nil cmd-s "")) (ns-s (fx- (sys-time-ns) t0))
+           (t1 (sys-time-ns))
+           (cmd-l (if (equal args-large "") (list bin "--call" fn) (list bin "--call" fn "--args" args-large)))
+           (r-l (sh/exec-timeout 2 nil cmd-l "")) (ns-l (fx- (sys-time-ns) t1)))
+      (if (not (and (fx= (at r-s 0) 0) (equal (s/trim (at r-s 1)) want-small) (fx= (at r-l 0) 0) (equal (s/trim (at r-l 1)) want-large))) (cons -1 -1)
+        (checked-timed-pair bin fn args-small want-small args-large want-large (fx- n 1)
+          (if (or (fx= best-small 0) (fx< ns-s best-small)) ns-s best-small)
+          (if (or (fx= best-large 0) (fx< ns-l best-large)) ns-l best-large))))))
 ;; Distinct directive/item shapes exercise validation, both iterators and borrowed emission.
 (def- pp-shape-gate ((bin str) (items bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((kind (if items "items" "directives")) (flag (if items "t" "nil"))
@@ -7216,6 +7234,62 @@
       (run-checked-zero-alloc repo alien tmp name file)
       (run-checked-codec-zero-alloc repo alien tmp name file "URI_TEMPLATE_ALLOC_OK" '(o1 o2 os))
       (uri-template-timing tmp)
+      (run-pure-a64 repo alien tmp name file)
+      (run-pure-wasm32-opts-stack repo alien tmp name file (list "--wasm-compact" "--wasm-no-tail-call")
+        " compact/no-tail-call" "_cmp" t))))
+
+;; Section modbus_checked: Modbus TCP MBAP plus PDU and RTU checks across -O1/-O2/GC64K,
+;; contracts, fallback, AArch64 QEMU, Wasm compact, exact allocation, and timed gates.
+(def- modbus-result ((label str) (ok bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io)
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label)) (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Compare short and long allocation probes at one optimization level with exact zero growth.
+(def- modbus-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((bin (sh/path-join tmp (cat "modbus_checked_alloc_" opt)))
+         (s0 (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK"))
+         (s1 (probe-alloc-bytes bin "gc-probe-5000" "MODBUS_GC_OK"))
+         (ok (and (fx> s0 0) (fx= s0 s1))))
+    (modbus-result (cat "modbus_checked " opt " exact GC64K allocation bytes " (str s0) "/" (str s1)) ok tally)))
+
+;; Check the planted control allocates more than the short probe at one level.
+(def- modbus-planted ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((bin (sh/path-join tmp (cat "modbus_checked_alloc_" opt)))
+         (s0 (probe-alloc-bytes bin "gc-probe-0" "MODBUS_GC_OK"))
+         (s2 (probe-alloc-bytes bin "gc-probe-planted" "MODBUS_GC_OK"))
+         (ok (and (fx> s0 0) (fx> s2 s0))))
+    (modbus-result (cat "modbus_checked " opt " planted control alloc " (str s0) "/" (str s2)) ok tally)))
+
+(def- modbus-timing ((tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((bin (sh/path-join tmp "modbus_checked_alloc_-O2"))
+         (ns (checked-timed-ns bin "early-refusals" "" "10000" 5 0))
+         (pair (checked-timed-pair bin "scale-shape" "(5000)" "5000" "(20000)" "20000" 5 0 0))
+         (small (car pair)) (large (cdr pair))
+         (early-ok (and (fx> ns 0) (fx<= ns 25000000)))
+         (scale-ok (and (fx> small 0) (fx> large 0) (fx< large (fx* small 8)))))
+    (->> (modbus-result (cat "10,000 pairs of 1 MiB refusals: " (str ns) " ns (<= 25 ms)") early-ok tally)
+      (modbus-result (cat "5000/20000 frames interleaved: " (str small) "/" (str large) " ns (< 8x)") scale-ok))))
+
+;; Check-only and object fallback gates for both native targets.
+(def- modbus-opt ((repo str) (alien str) (tmp str) (core str) (target str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-opt-fallback-check repo alien (cat "modbus_checked " target " check-only") core (list "--target" target))
+    (run-marker-check repo (cat "modbus_checked " target " out-obj")
+      (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--fail-on-opt-fallback"
+        "--file" core "--out-obj" (sh/path-join tmp (cat "modbus_" target ".o"))) nil " 0 fallback(s)")))
+
+;; Section modbus_checked: Modbus TCP MBAP plus PDU and RTU validator, stream cursor, extractors, and encoders.
+(def- run-modbus-checked ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((name "modbus_checked") (file "tests/stdlib/checked/net/modbus_checked_test.aln")
+        (core "lib/checked_net_mods/modbus_checked.aln"))
+    (->> tally
+      (modbus-opt repo alien tmp core "x86-64-linux") (modbus-opt repo alien tmp core "aarch64-linux")
+      (run-modes repo alien name file (list "--strict-types" "--caps" "none") "MODBUS_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+      (run-modes repo alien (cat name " contracts") file (list "--strict-types" "--caps" "none" "--check-contracts")
+        "MODBUS_CHECKED_OK ALL_TESTS_PASSED" (opt-modes))
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O1") (modbus-exact tmp "-O1") (modbus-planted tmp "-O1")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O2") (modbus-exact tmp "-O2") (modbus-planted tmp "-O2")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-Os") (modbus-exact tmp "-Os") (modbus-planted tmp "-Os")
+      (modbus-timing tmp)
       (run-pure-a64 repo alien tmp name file)
       (run-pure-wasm32-opts-stack repo alien tmp name file (list "--wasm-compact" "--wasm-no-tail-call")
         " compact/no-tail-call" "_cmp" t))))
@@ -10334,6 +10408,7 @@
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "socks5_checked" '((rat run-socks5-checked)))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "modbus_checked" '((rat run-modbus-checked)))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section resp_checked: RESP2/RESP3 framing and byte-exact encoder conformance. The exact 512-continuation
     ;; boundary needs about 448 KiB of Wasm shadow stack, more than the 192 KiB default of --wasm-compact.
@@ -11222,7 +11297,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -11334,7 +11409,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,

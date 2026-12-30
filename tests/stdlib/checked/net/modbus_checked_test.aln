@@ -1,0 +1,639 @@
+;;; Modbus TCP and RTU checked codec regression suite.
+(import modbus_checked :as m)
+
+;; Build a byte vector from a list of octets.
+(def- u8-of ((xs (list i64))) -> !u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+;; Tail loop for u8-of.
+(def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Compare bytes with no pointer-identity assumptions.
+(def- bytes? ((b &u8-vec) (i i64) (xs (list i64))) -> bool
+  (or (null xs) (and (= (u8-vec-ref b i) (car xs)) (bytes? b (+ i 1) (cdr xs)))))
+
+;; Assert all slots in a record.
+(def- slots? ((m &i64-vec) (i i64) (xs (list i64))) -> bool
+  (or (null xs) (and (= (i64-vec-ref m i) (car xs)) (slots? m (+ i 1) (cdr xs)))))
+
+;; Independent CRC-16/MODBUS reference for fixtures.
+(def- test-crc-bit ((c i64)) -> i64
+  (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 40961) (fxshr c 1)))
+
+;; Exactly eight bits per byte reference.
+(def- test-crc-byte ((c i64) (v i64)) -> i64
+  (->> (test-crc-bit (fxxor c v))
+    test-crc-bit
+    test-crc-bit
+    test-crc-bit
+    test-crc-bit
+    test-crc-bit
+    test-crc-bit
+    test-crc-bit))
+
+;; Reference CRC walk over a span.
+(def- test-crc-range ((b &u8-vec) (p i64) (e i64) (c i64)) -> i64
+  (if (fx= p e) c (test-crc-range b (fx+ p 1) e (test-crc-byte c (u8-vec-ref b p)))))
+
+;; Reference CRC over [s,e) with init 0xFFFF, masked.
+(def- test-crc ((b &u8-vec) (s i64) (e i64)) -> i64
+  (fxand (test-crc-range b s e 65535) 65535))
+
+;; Validate one TCP image with a fresh record.
+(def- code-tcp ((xs (list i64)) (f i64)) -> i64
+  (let ((b (u8-of xs)))
+    (m/modbus-meta-rc (m/modbus-tcp-validate-into b 0 (u8-vec-len b) f 1000000 (m/modbus-meta-new)))))
+
+;; Validate one RTU image with a fresh record.
+(def- code-rtu ((xs (list i64)) (f i64)) -> i64
+  (let ((b (u8-of xs)))
+    (m/modbus-meta-rc (m/modbus-rtu-validate-into b 0 (u8-vec-len b) f 1000000 (m/modbus-meta-new)))))
+
+;; Validate one PDU image.
+(def- code-pdu ((xs (list i64)) (f i64)) -> i64
+  (let ((b (u8-of xs))) (m/modbus-pdu-validate b 0 (u8-vec-len b) f)))
+
+;; Build MBAP plus PDU list for a transaction and unit.
+(def- tcp-list ((tid i64) (unit i64) (pdu (list i64))) -> (list i64)
+  (let ((plen (length pdu)))
+    (list (fx/ tid 256) (fxmod tid 256) 0 0 (fx/ (fx+ 1 plen) 256) (fxmod (fx+ 1 plen) 256) unit)))
+
+;; Append PDU after MBAP.
+(def- tcp-frame ((tid i64) (unit i64) (pdu (list i64))) -> (list i64)
+  (append (tcp-list tid unit pdu) pdu))
+
+;; Build RTU image with correct CRC.
+(def- rtu-frame ((slave i64) (pdu (list i64))) -> (list i64)
+  (let* ((raw (append (list slave) pdu)) (b (u8-of raw)) (crc (test-crc b 0 (u8-vec-len b))))
+    (append raw (list (fxmod crc 256) (fx/ crc 256)))))
+
+;; Flags and metadata accessors.
+(def- meta-test () -> bool
+  (and (fx= (m/MODBUS-FLAG-RESPONSE) 1) (fx= (m/MODBUS-FLAG-STRICT-PROTO) 2)
+    (fx= (m/MODBUS-FLAG-STRICT-ADDR) 4) (fx= (m/MODBUS-FLAG-STRICT-KNOWN-FC) 8)
+    (fx= (m/MODBUS-FLAG-STRICT-EXC) 16) (m/modbus-flags-valid? 0) (m/modbus-flags-valid? 31)
+    (not (m/modbus-flags-valid? 32)) (not (m/modbus-flags-valid? -1))
+    (fx= (m/modbus-meta-rc (m/modbus-meta-new)) 0)
+    (fx= (m/modbus-meta-slot (m/modbus-meta-new) 0) 0)
+    (fx= (m/modbus-meta-slot (m/modbus-meta-new) 15) 0)
+    (fx= (m/modbus-meta-slot (m/modbus-meta-new) 16) -1)
+    (fx= (m/modbus-meta-slot (m/modbus-meta-new) -1) -1)
+    (fx= (m/modbus-meta-rc (i64-vec-make 15 0)) -1)
+    (m/modbus-meta-s61? (m/modbus-meta-new) 0) (not (m/modbus-meta-s61? (m/modbus-meta-new) 16))
+    (not (m/modbus-meta-s61? (m/modbus-meta-new) -1))
+    (m/modbus-meta-u64-lt? (m/modbus-meta-new) 0 18446744073709551615)
+    (not (m/modbus-meta-u64-lt? (m/modbus-meta-new) 0 18446744073709551616))
+    (slots? (m/modbus-tcp-validate-into (u8-of (tcp-frame 258 9 (list 3 0 1 0 2))) 0 12 0 1000000 (m/modbus-meta-new)) 0 (list 0 12 1 258 9 3 -1 1 2 -1 7 12 5 -1 -1))))
+
+;; CRC vectors and span guards.
+(def- crc-test () -> bool
+  (let ((empty (u8-of (list))) (one (u8-of (list 0))) (two (u8-of (list 255 255))))
+    (and (fx= (m/modbus-crc16 empty 0 0) 65535) (fx= (m/modbus-crc16 one 0 0) 65535)
+      (fx= (m/modbus-crc16 one 1 1) 65535) (fx= (m/modbus-crc16 one -1 0) -1)
+      (fx= (m/modbus-crc16 one 0 2) -1) (fx= (m/modbus-crc16 one 1 0) -1)
+      (fx= (m/modbus-crc16 two 0 2) (test-crc two 0 2))
+      (fx= (m/modbus-crc16 one 0 1) (test-crc one 0 1)))))
+
+;; PDU request grammar.
+(def- pdu-req-test () -> bool
+  (and (fx= (code-pdu (list 1 0 0 0 10) 0) 0) (fx= (code-pdu (list 1 0 0 0 0) 0) -8)
+    (fx= (code-pdu (list 1 0 0 7 208) 0) 0) (fx= (code-pdu (list 1 0 0 7 209) 0) -8)
+    (fx= (code-pdu (list 2 0 0 0 1) 0) 0) (fx= (code-pdu (list 1 0 0 0 10 99) 0) -8)
+    (fx= (code-pdu (list 3 0 0 0 125) 0) 0) (fx= (code-pdu (list 3 0 0 0 126) 0) -8)
+    (fx= (code-pdu (list 4 0 0 0 1) 0) 0) (fx= (code-pdu (list 4 0 0 0 0) 0) -8)
+    (fx= (code-pdu (list 5 0 0 0 0) 0) 0) (fx= (code-pdu (list 5 0 0 255 0) 0) 0)
+    (fx= (code-pdu (list 5 0 0 0 1) 0) -8) (fx= (code-pdu (list 5 0 0 255 1) 0) -8)
+    (fx= (code-pdu (list 6 0 0 255 255) 0) 0) (fx= (code-pdu (list 6 0 0 0) 0) -8)
+    (fx= (code-pdu (list 15 0 0 0 10 2 255 3) 0) 0)
+    (fx= (code-pdu (list 15 0 0 0 10 1 255) 0) -8)
+    (fx= (code-pdu (list 15 0 0 0 0 0) 0) -8)
+    (fx= (code-pdu (list 16 0 0 0 2 4 0 1 0 2) 0) 0)
+    (fx= (code-pdu (list 16 0 0 0 2 3 0 1 0) 0) -8)
+    (fx= (code-pdu (list 22 0 0 0 0 0 0) 0) 0) (fx= (code-pdu (list 22 0 0 0 0 0) 0) -8)
+    (fx= (code-pdu (list 23 0 0 0 1 0 0 0 2 4 0 1 0 2) 0) 0)
+    (fx= (code-pdu (list 23 0 0 0 1 0 0 0 2 3 0 1 0) 0) -8)
+    (fx= (code-pdu (list 23 0 0 0 0 0 0 0 1 2 0 1) 0) -8)))
+
+;; PDU response grammar.
+(def- pdu-resp-test () -> bool
+  (and (fx= (code-pdu (list 1 2 255 3) 1) 0) (fx= (code-pdu (list 1 0) 1) -8)
+    (fx= (code-pdu (list 1 251 0) 1) -8) (fx= (code-pdu (list 1 1 255 99) 1) -8)
+    (fx= (code-pdu (list 2 1 255) 1) 0) (fx= (code-pdu (list 3 2 0 1) 1) 0)
+    (fx= (code-pdu (list 3 3 0 1 0) 1) -8) (fx= (code-pdu (list 4 250 0) 1) -8)
+    (fx= (code-pdu (list 5 0 0 0 0) 1) 0) (fx= (code-pdu (list 5 0 0 0 1) 1) -8)
+    (fx= (code-pdu (list 6 0 0 0 1) 1) 0) (fx= (code-pdu (list 15 0 0 0 10) 1) 0)
+    (fx= (code-pdu (list 15 0 0 0 0) 1) -8) (fx= (code-pdu (list 16 0 0 0 123) 1) 0)
+    (fx= (code-pdu (list 16 0 0 0 124) 1) -8) (fx= (code-pdu (list 22 0 0 0 0 0 0) 1) 0)
+    (fx= (code-pdu (list 23 4 0 1 0 2) 1) 0) (fx= (code-pdu (list 23 3 0 1 0) 1) -8)))
+
+;; Exception and unknown function grammar.
+(def- pdu-exc-test () -> bool
+  (and (fx= (code-pdu (list 129 2) 1) 0) (fx= (code-pdu (list 129 2) 17) 0)
+    (fx= (code-pdu (list 129 0) 17) -9) (fx= (code-pdu (list 129 12) 17) -9)
+    (fx= (code-pdu (list 129 11) 17) 0) (fx= (code-pdu (list 131 1 99) 1) -8)
+    (fx= (code-pdu (list 129 255) 1) 0) (fx= (code-pdu (list 0 1 2) 0) 0)
+    (fx= (code-pdu (list 0 1 2) 8) -7) (fx= (code-pdu (list 7 1) 0) 0)
+    (fx= (code-pdu (list 7 1) 8) -7) (fx= (code-pdu (list 255 1) 0) 0)
+    (fx= (code-pdu (list 255 1) 8) -7) (fx= (code-pdu (list 7 1) 8) -7)
+    (fx= (code-pdu (list 131 1) 9) 0) (fx= (code-pdu (list 255 1) 9) -7)
+    (fx= (code-pdu (list) 0) -4) (fx= (code-pdu (list 1 0 0 0 1) 32) -1)))
+
+;; TCP framing.
+(def- tcp-test () -> bool
+  (let* ((req (tcp-frame 1 1 (list 3 0 0 0 2))) (resp (tcp-frame 1 1 (list 3 4 0 1 0 2))))
+    (and (fx= (code-tcp req 0) 0) (fx= (code-tcp resp 1) 0)
+      (fx= (code-tcp req 1) -8) (fx= (code-tcp resp 0) -8)
+      (fx= (code-tcp (list 0 1 0 1 0 6 1 3 0 0 0 2) 2) -3)
+      (fx= (code-tcp (list 0 1 0 1 0 6 1 3 0 0 0 2) 0) 0)
+      (fx= (code-tcp (list 0 1 0 0 0 1 1 3) 0) -4)
+      (fx= (code-tcp (list 0 1 0 0 0 0 1 3) 0) -4)
+      (fx= (code-tcp (list 0 1 0 0 1 0 1 3 0 0 0 2) 0) -4)
+      (fx= (code-tcp (list 0 1 0 0 0 7 1 3 0 0 0) 0) -2)
+      (fx= (code-tcp (append req (list 99)) 0) -4)
+      (fx= (code-tcp (list 0 1 0 0 0 2 1) 0) -2)
+      (fx= (code-tcp (list 0 1 0 0 0 2 1 3) 0) -8)
+      (fx= (code-tcp req 1000001) -1))))
+
+;; RTU framing and CRC.
+(def- rtu-test () -> bool
+  (let* ((ok (rtu-frame 1 (list 3 0 0 0 2))) (bad (rtu-frame 248 (list 3 0 0 0 2))))
+    (and (fx= (code-rtu ok 0) 0) (fx= (code-rtu bad 0) 0) (fx= (code-rtu bad 4) -5)
+      (fx= (code-rtu (append ok (list 0)) 0) -8)
+      (fx= (code-rtu (list 1 3 0) 0) -2)
+      (fx= (code-rtu (list 1 3 0 0 0 2 0 0) 0) -6))))
+
+;; Stream and cursor parity.
+(def- stream-test () -> bool
+  (let* ((a (tcp-frame 1 1 (list 3 0 0 0 1))) (b (tcp-frame 2 1 (list 3 0 0 0 1)))
+         (s (append a b)) (buf (u8-of s)) (buf2 (u8-of a)))
+    (and (fx= (m/modbus-tcp-validate-range buf 0 (u8-vec-len buf) 0 1000000) -4)
+      (fx= (m/modbus-tcp-next-frame-range buf 0 (u8-vec-len buf) 0 1000000) (u8-vec-len buf2))
+      (fx= (m/modbus-tcp-stream-validate-range buf 0 (u8-vec-len buf2) 0 1000000) 0)
+      (fx= (m/modbus-tcp-stream-validate-range buf 0 (u8-vec-len buf) 0 1000000) 0)
+      (fx= (m/modbus-tcp-stream-validate-range buf 0 (fx- (u8-vec-len buf) 1) 0 1000000) -2)
+      (fx= (m/modbus-tcp-stream-validate-range (u8-of (list)) 0 0 0 1000000) 0))))
+
+;; Extractors.
+(def- extract-test () -> bool
+  (let* ((tcp (u8-of (tcp-frame 258 9 (list 3 0 1 0 2)))) (rtu (u8-of (rtu-frame 9 (list 3 0 1 0 2)))))
+    (and (fx= (m/modbus-tcp-transaction-id tcp 0 (u8-vec-len tcp)) 258)
+      (fx= (m/modbus-unit-id tcp 0 (u8-vec-len tcp) 1) 9)
+      (fx= (m/modbus-unit-id rtu 0 (u8-vec-len rtu) 2) 9)
+      (fx= (m/modbus-unit-id tcp 0 (u8-vec-len tcp) 3) -1)
+      (fx= (m/modbus-function-code tcp 0 (u8-vec-len tcp) 1) 3)
+      (fx= (m/modbus-function-code rtu 0 (u8-vec-len rtu) 2) 3)
+      (fx= (m/modbus-exception-code tcp 0 (u8-vec-len tcp) 1) -1)
+      (fx= (m/modbus-start-address tcp 0 (u8-vec-len tcp) 1 0) 1)
+      (fx= (m/modbus-quantity tcp 0 (u8-vec-len tcp) 1 0) 2)
+      (fx= (m/modbus-byte-count tcp 0 (u8-vec-len tcp) 1 0) -1)
+      (fx= (m/modbus-payload-start tcp 0 (u8-vec-len tcp) 1) 7)
+      (fx= (m/modbus-payload-end tcp 0 (u8-vec-len tcp) 1) (u8-vec-len tcp))
+      (fx= (m/modbus-payload-start rtu 0 (u8-vec-len rtu) 2) 1)
+      (fx= (m/modbus-payload-end rtu 0 (u8-vec-len rtu) 2) (fx- (u8-vec-len rtu) 2))
+      (fx= (m/modbus-start-address tcp 0 (u8-vec-len tcp) 1 1) -1)
+      (fx= (m/modbus-quantity tcp 0 (u8-vec-len tcp) 1 1) -1)
+      (fx= (m/modbus-byte-count (u8-of (tcp-frame 1 1 (list 3 4 0 1 0 2))) 0 13 1 1) 4)
+      (fx= (m/modbus-exception-code (u8-of (tcp-frame 1 1 (list 131 2))) 0 9 1) 2)
+      (fx= (m/modbus-tcp-transaction-id tcp 0 1) -1) (fx= (m/modbus-unit-id tcp 0 6 1) -1)
+      (fx= (m/modbus-function-code tcp 0 7 1) -1) (fx= (m/modbus-payload-start tcp 0 6 1) -1)
+      (fx= (m/modbus-error-offset tcp 0 (u8-vec-len tcp) 1 2 1000000) -1)
+      (fx= (m/modbus-error-offset (u8-of (list 0 1 0 0 0 1 1 3)) 0 8 1 0 1000000) 4)
+      (fx= (m/modbus-error-offset rtu 0 (u8-vec-len rtu) 2 4 1000000) -1))))
+
+;; Encoders.
+(def- encode-test () -> bool
+  (let* ((pdu (u8-of (list 3 0 1 0 2))))
+    (and (fx= (m/modbus-tcp-encode-check pdu 0 5 258 9 0 0 64) 12)
+      (bytes? (m/modbus-tcp-encode-into pdu 0 5 258 9 0 (u8-vec-make 64 77) 0 64) 0 (list 1 2 0 0 0 6 9 3 0 1 0 2 77))
+      (fx= (m/modbus-rtu-encode-check pdu 0 5 9 0 0 64) 8)
+      (bytes? (m/modbus-rtu-encode-into pdu 0 5 9 0 (u8-vec-make 16 77) 0 16) 0 (rtu-frame 9 (list 3 0 1 0 2)))
+      (bytes? (m/modbus-tcp-encode-into pdu 0 5 258 9 0 (u8-vec-make 16 77) 3 15) 0 (list 77 77 77 1 2 0 0 0 6 9 3 0 1 0 2 77))
+      (bytes? (m/modbus-tcp-encode-into pdu 0 5 65536 9 0 (u8-vec-make 4 77) 0 4) 0 (list 77 77 77 77))
+      (bytes? (m/modbus-rtu-encode-into pdu 0 5 248 4 (u8-vec-make 4 77) 0 4) 0 (list 77 77 77 77))
+      (fx= (m/modbus-tcp-encode-check pdu 0 5 65535 255 0 0 64) 12) (fx= (m/modbus-tcp-encode-check pdu 0 5 0 255 0 0 64) 12)
+      (fx= (m/modbus-rtu-encode-check pdu 0 5 255 0 0 64) 8) (fx= (m/modbus-rtu-encode-check pdu 0 5 248 4 0 64) -5)
+      (fx= (m/modbus-tcp-encode-check pdu 0 5 1 1 0 0 12) 12) (fx= (m/modbus-tcp-encode-check pdu 0 5 1 1 0 0 11) -10)
+      (fx= (m/modbus-rtu-encode-check pdu 0 5 1 0 0 8) 8) (fx= (m/modbus-rtu-encode-check pdu 0 5 1 0 0 7) -10)
+      (fx= (m/modbus-crc16 (u8-of (list 255)) 0 1) (test-crc (u8-of (list 255)) 0 1))
+      (fx= (m/modbus-meta-slot (m/modbus-meta-new) 14) 0) (fx= (m/modbus-meta-slot (m/modbus-meta-new) 13) 0)
+      (fx= (m/modbus-meta-slot (m/modbus-meta-new) 12) 0))))
+
+;; Error offsets.
+(def- error-test () -> bool
+  (let* ((tcp (u8-of (tcp-frame 0 1 (list 3 0 0 0 2)))) (rtu (u8-of (rtu-frame 1 (list 3 0 0 0 2)))))
+    (and (fx= (m/modbus-error-offset tcp 0 (u8-vec-len tcp) 1 0 1000000) -1)
+      (fx= (m/modbus-error-offset tcp 0 (u8-vec-len tcp) 1 8 1000000) -1)
+      (fx= (m/modbus-error-offset rtu 0 (u8-vec-len rtu) 2 0 1000000) -1)
+      (fx= (m/modbus-error-offset tcp -1 5 1 0 1000000) -1)
+      (fx= (m/modbus-error-offset tcp 0 (u8-vec-len tcp) 9 0 1000000) -1))))
+
+;; Bounds.
+(def- bounds-test () -> bool
+  (let ((b (u8-of (tcp-frame 1 1 (list 3 0 0 0 1)))))
+    (and (fx= (m/modbus-tcp-validate-range b -1 5 0 1000000) -1)
+      (fx= (m/modbus-tcp-validate-range b 5 3 0 1000000) -1)
+      (fx= (m/modbus-tcp-validate-range b 0 1000000 0 1000000) -1)
+      (fx= (m/modbus-tcp-validate-range b 0 5 32 1000000) -1)
+      (fx= (m/modbus-tcp-validate-range b 0 5 0 -1) -1)
+      (fx= (m/modbus-tcp-validate-range b 0 1152921504606846975 0 1000000) -1)
+      (fx= (m/modbus-rtu-validate-range b 0 5 0 4) -10)
+      (fx= (m/modbus-pdu-validate b 0 5 32) -1))))
+
+;; Sweep every function code.
+(def- fc-sweep ((fc i64)) -> bool
+  (or (fx= fc 256)
+    (let* ((pdu (u8-of (list fc 0 0 0 1))) (exc (u8-of (list fc 1))))
+      (and (fx>= (m/modbus-pdu-validate pdu 0 5 0) -10)
+        (fx>= (m/modbus-pdu-validate exc 0 2 0) -10)
+        (fc-sweep (fx+ fc 1))))))
+
+;; Sweep every slave.
+(def- slave-sweep ((s i64)) -> bool
+  (or (fx= s 256)
+    (let ((rtu (u8-of (rtu-frame s (list 3 0 0 0 1)))))
+      (and (fx= (m/modbus-rtu-validate-range rtu 0 (u8-vec-len rtu) 0 1000000) 0)
+        (fx= (m/modbus-rtu-validate-range rtu 0 (u8-vec-len rtu) 4 1000000)
+          (if (fx>= s 248) -5 0))
+        (slave-sweep (fx+ s 1))))))
+
+;; Sweep every flag value.
+(def- flag-sweep ((f i64)) -> bool
+  (or (fx= f 33)
+    (and (equal (m/modbus-flags-valid? f) (fx< f 32)) (flag-sweep (fx+ f 1)))))
+
+;; Stream fill for scaling.
+(def- stream-fill ((b !u8-vec) (i i64) (frame &u8-vec)) -> !u8-vec
+  (if (fx>= i (u8-vec-len b)) b
+    (stream-fill (u8-vec-set b i (u8-vec-ref frame (fxmod i (u8-vec-len frame)))) (fx+ i 1) frame)))
+
+;; Scale shape: validate a stream of n frames.
+(def scale-shape ((n i64)) -> i64
+  (if (or (fx< n 1) (fx> n 20000)) -1
+    (let* ((frame (u8-of (tcp-frame 1 1 (list 3 0 0 0 1)))) (b (stream-fill (u8-vec-make (fx* n (u8-vec-len frame)) 0) 0 frame)))
+      (if (fx= (m/modbus-tcp-stream-validate-range b 0 (u8-vec-len b) 0 10000000) 0) n -1))))
+
+;; Early refusals: 10,000 one-MiB refusals by byte 0, PID, and cap.
+(def- refuse-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) 10000
+    (let* (((x !i64-vec) (m/modbus-tcp-validate-into b 0 1048576 2 1048576 m))
+           (ok (fx= (m/modbus-meta-rc x) -3))
+           ((y !i64-vec) (m/modbus-tcp-validate-into b 0 1048576 0 1 x))
+           (ok2 (fx= (m/modbus-meta-rc y) -10))
+           (ok3 (fx= (m/modbus-pdu-validate b 0 1048576 8) -4)))
+      (if (and ok ok2 ok3) (refuse-loop b (fx- n 1) y) -1))))
+
+;; Timed early-refusal entrypoint.
+(def early-refusals () -> i64
+  (refuse-loop (u8-vec-set (u8-vec-set (u8-vec-make 1048576 0) 3 1) 7 255) 10000 (m/modbus-meta-new)))
+
+;; Forged slot checks.
+(def- raw-loop ((m &i64-vec) (n i64)) -> bool
+  (or (fx= n 0)
+    (and (fx= (m/modbus-meta-rc m) -1) (fx= (m/modbus-meta-slot m 0) -1)
+      (not (m/modbus-meta-s61? m 0)) (m/modbus-meta-u64-lt? m 0 18446744073709551615)
+      (not (m/modbus-meta-u64-lt? m 0 18446744073709551616))
+      (raw-loop m (fx- n 1)))))
+
+;; Production spin over warm buffers.
+(def- spin ((n i64) (tcp &u8-vec) (rtu &u8-vec) (pdu &u8-vec) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (m/modbus-tcp-validate-into tcp 0 (u8-vec-len tcp) 0 1000000 meta))
+           ((m2 !i64-vec) (m/modbus-rtu-validate-into rtu 0 (u8-vec-len rtu) 0 1000000 m1))
+           ((d1 !u8-vec) (m/modbus-tcp-encode-into pdu 0 5 1 1 0 dst 0 64))
+           ((d2 !u8-vec) (m/modbus-rtu-encode-into pdu 0 5 1 0 d1 0 64))
+           (n1 (m/modbus-tcp-next-frame-range tcp 0 (u8-vec-len tcp) 0 1000000))
+           (c (m/modbus-crc16 rtu 0 (fx- (u8-vec-len rtu) 2)))
+           (o1 (m/modbus-error-offset tcp 0 (u8-vec-len tcp) 1 8 1000000))
+           (o2 (m/modbus-error-offset rtu 0 (u8-vec-len rtu) 2 0 1000000))
+           (rc2 (m/modbus-meta-rc m2)))
+      (spin (fx- n 1) tcp rtu pdu m2 d2 (fx+ acc (fx+ rc2 (fx+ n1 (fx+ c (fx+ o1 o2)))))))))
+
+;; Probe with forged slots and production work.
+(def- probe ((n i64)) -> str
+  (let* ((tcp (u8-of (tcp-frame 1 1 (list 3 0 0 0 1)))) (rtu (u8-of (rtu-frame 1 (list 3 0 0 0 1))))
+         (pdu (u8-of (list 3 0 0 0 1))) ((meta !i64-vec) (i64-vec-make 16 0))
+         ((forged !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 9223372036854775807) 1 -9223372036854775808) 2 1152921504606846976))
+         ((dst !u8-vec) (u8-vec-make 64 0)))
+    (if (and (raw-loop forged n) (fx>= (spin n tcp rtu pdu meta dst 0) -1000000)) "MODBUS_GC_OK" "FAIL")))
+
+;; Planted loop for the positive allocation control.
+(def- planted-loop ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((v (i64-vec-make 12 n))) (planted-loop (fx- n 1) (fx+ acc (i64-vec-ref v 0))))))
+
+;; Short zero-alloc probe.
+(def gc-probe-0 () -> str (probe 0))
+
+;; Long zero-alloc probe with 5,000 forged and production rounds.
+(def gc-probe-5000 () -> str (probe 5000))
+
+;; Planted allocation must allocate more than the zero-alloc probe.
+(def gc-probe-planted () -> str
+  (if (fx= (planted-loop 2000 0) 0) "FAIL" "MODBUS_GC_OK"))
+
+;; Binary corpus oracle.
+(def- le32 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (fx+ (u8-vec-ref b p) (fx* 256 (u8-vec-ref b (fx+ p 1)))) (fx+ (fx* 65536 (u8-vec-ref b (fx+ p 2))) (fx* 16777216 (u8-vec-ref b (fx+ p 3))))))
+
+;; Sign-extend a 32-bit reference value.
+(def- signed32 ((x i64)) -> i64
+  (if (fx>= x 2147483648) (fx- x 4294967296) x))
+
+;; One oracle record check.
+(def- oracle-one ((b &u8-vec) (p i64) (base i64)) -> bool
+  (let* ((kind (u8-vec-ref b p)) (fl (u8-vec-ref b (fx+ p 1)))
+         (s (fx+ base (signed32 (le32 b (fx+ p 4)))))
+         (e (fx+ base (signed32 (le32 b (fx+ p 8)))))
+         (cap (signed32 (le32 b (fx+ p 12))))
+         (want (signed32 (le32 b (fx+ p 16))))
+         (got (cond ((fx= kind 1) (m/modbus-tcp-validate-range b s e fl cap))
+                    ((fx= kind 2) (m/modbus-rtu-validate-range b s e fl cap))
+                    ((fx= kind 3) (m/modbus-tcp-stream-validate-range b s e fl cap))
+                    ((fx= kind 4) (m/modbus-tcp-next-frame-range b s e fl cap))
+                    (t -99)))
+         (off (cond ((fx= kind 1) (m/modbus-error-offset b s e 1 fl cap))
+                    ((fx= kind 2) (m/modbus-error-offset b s e 2 fl cap))
+                    ((fx= kind 3) (m/modbus-error-offset b s e 3 fl cap))
+                    (t -1)))
+         (woff (signed32 (le32 b (fx+ p 20)))))
+    (and (fx= got want) (fx= off woff))))
+
+;; Walk oracle records.
+(def- oracle-loop ((b &u8-vec) (p i64) (idx i64)) -> i64
+  (if (fx>= p (u8-vec-len b)) -1
+    (let* ((n (fx+ (u8-vec-ref b (fx+ p 2)) (fx* 256 (u8-vec-ref b (fx+ p 3)))))
+           (base (fx+ p 28)))
+      (if (oracle-one b p base) (oracle-loop b (fx+ base n) (fx+ idx 1)) idx))))
+
+;; Oracle entrypoint from a binary corpus file argument.
+(def oracle ((text str)) -> i64
+  (oracle-loop (fill-text text (u8-vec-make (len text) 0) 0) 0 0))
+
+;; Copy text bytes into a vector for the oracle.
+(def- fill-text ((text str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i (len text)) b (fill-text text (u8-vec-set b i (byte text i)) (fx+ i 1))))
+
+
+;; Exact boundary corpus for grammar and framing limits.
+(def- boundary-test () -> bool
+  (and (fx= (code-pdu (list 1 0 0 7 208) 0) 0) (fx= (code-pdu (list 1 0 0 7 209) 0) -8)
+    (fx= (code-pdu (list 3 0 0 0 125) 0) 0) (fx= (code-pdu (list 3 0 0 0 126) 0) -8)
+    (fx= (code-pdu (list 15 0 0 7 176 247) 0) -8) (fx= (code-pdu (list 16 0 0 0 123 246) 0) -8)
+    (fx= (code-pdu (list 23 0 0 0 125 0 0 0 121 242) 0) -8)
+    (fx= (code-pdu (list 129 11) 17) 0) (fx= (code-pdu (list 129 12) 17) -9)
+    (fx= (code-pdu (list 128 1) 8) -7) (fx= (code-pdu (list 7 1) 8) -7)
+    (fx= (code-tcp (list 0 1 0 0 0 254 1) 0) -2)
+    (fx= (code-rtu (rtu-frame 247 (list 3 0 0 0 1)) 4) 0)
+    (fx= (code-rtu (rtu-frame 248 (list 3 0 0 0 1)) 4) -5)
+    (fx= (m/modbus-crc16 (u8-of (list 1 3)) 0 2) (test-crc (u8-of (list 1 3)) 0 2))))
+
+
+;; Repeat helper for max-length valid PDUs.
+(def- zeros ((n i64)) -> (list i64) (zeros-loop n '()))
+(def- zeros-loop ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (zeros-loop (fx- n 1) (cons 0 acc))))
+(def- pdu-z ((head (list i64)) (tail (list i64))) -> (list i64) (append head tail))
+
+;; Max boundary valid/invalid PDUs with programmatic tails.
+(def- max-test () -> bool
+  (and (fx= (code-pdu (pdu-z (list 1 250) (zeros 250)) 1) 0) (fx= (code-pdu (list 1 251) 1) -8)
+    (fx= (code-pdu (pdu-z (list 3 250) (zeros 250)) 1) 0) (fx= (code-pdu (pdu-z (list 15 0 0 7 176 246) (zeros 246)) 0) 0)
+    (fx= (code-pdu (pdu-z (list 15 0 0 7 177 247) (zeros 247)) 0) -8) (fx= (code-pdu (pdu-z (list 16 0 0 0 123 246) (zeros 246)) 0) 0)
+    (fx= (code-pdu (list 16 0 0 0 124 248) 0) -8)
+    (fx= (code-pdu (pdu-z (list 23 0 0 0 125 0 0 0 121 242) (zeros 242)) 0) 0)
+    (fx= (code-pdu (list 23 0 0 0 126 0 0 0 121 242) 0) -8)
+    (fx= (code-pdu (pdu-z (list 1 0 0 7 208) '()) 0) 0) (fx= (code-pdu (list 1 0 0 7 209) 0) -8)
+    (fx= (code-pdu (list 0 1) 0) 0) (fx= (code-pdu (list 0 1) 8) -7) (fx= (code-pdu (list 15 0 0 7 177) 1) -8) (fx= (code-pdu (list 16 0 0 0 124) 1) -8)))
+
+;; 5,000-frame stress on a small stack.
+(def- stress-test () -> bool
+  (fx= (scale-shape 5000) 5000))
+
+;; Published CRC-16/MODBUS known-answer vectors with literal hex expectations.
+(def- kat-test () -> bool
+  (and (fx= (m/modbus-crc16 (u8-of (list 49 50 51 52 53 54 55 56 57)) 0 9) 19255)
+    (fx= (m/modbus-crc16 (u8-of (list 1 3 0 0 0 2)) 0 6) 3012)
+    (fx= (m/modbus-crc16 (u8-of (list 17 1 0 19 0 37)) 0 6) 33806)
+    (fx= (m/modbus-crc16 (u8-of (list)) 0 0) 65535)
+    (fx= (m/modbus-crc16 (u8-of (list 0)) 0 1) 16575)
+    (fx= (m/modbus-crc16 (u8-of (list 255)) 0 1) 255)
+    (fx= (m/modbus-crc16 (u8-of (list 0 0)) 0 2) 45057)
+    (fx= (m/modbus-crc16 (u8-of (list 255 255)) 0 2) 0)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 1 3 0 0 0 2 196 11)) 0 8 0 1000000) 0)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 17 1 0 19 0 37 14 132)) 0 8 0 1000000) 0)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 1 3 0 0 0 2 11 196)) 0 8 0 1000000) -6)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 17 1 0 19 0 37 132 14)) 0 8 0 1000000) -6)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 1 3 0 0 0 3 196 11)) 0 8 0 1000000) -6)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 1 3 0 0 0 2 197 11)) 0 8 0 1000000) -6)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 1 3 0 0 0 2 196 10)) 0 8 0 1000000) -6)
+    (fx= (m/modbus-rtu-validate-range (u8-of (list 2 3 0 0 0 2 196 11)) 0 8 0 1000000) -6)
+    (bytes? (m/modbus-rtu-encode-into (u8-of (list 3 0 0 0 2)) 0 5 1 0 (u8-vec-make 8 77) 0 8) 0 (list 1 3 0 0 0 2 196 11))
+    (bytes? (m/modbus-rtu-encode-into (u8-of (list 1 0 19 0 37)) 0 5 17 0 (u8-vec-make 8 77) 0 8) 0 (list 17 1 0 19 0 37 14 132))
+    (fx= (m/modbus-crc16 (u8-of (list 1 3 0 0 0 2)) 0 6) (test-crc (u8-of (list 1 3 0 0 0 2)) 0 6))
+    (fx= (m/modbus-crc16 (u8-of (list 17 1 0 19 0 37)) 0 6) (test-crc (u8-of (list 17 1 0 19 0 37)) 0 6))))
+
+;; Every extractor must fail closed on bad spans with no out-of-window read.
+(def- extract-neg-test () -> bool
+  (let* ((tcp (u8-of (tcp-frame 258 9 (list 3 0 1 0 2)))) (rtu (u8-of (rtu-frame 9 (list 3 0 1 0 2))))
+         (big (u8-of (list 1 2 0 0 0 6 9 3 0 1 0 2 99 98))))
+    (and (fx= (m/modbus-tcp-transaction-id tcp -1 5) -1)
+      (fx= (m/modbus-tcp-transaction-id tcp 5 3) -1)
+      (fx= (m/modbus-tcp-transaction-id tcp 0 100) -1)
+      (fx= (m/modbus-tcp-transaction-id tcp 4 4) -1)
+      (fx= (m/modbus-unit-id tcp -1 12 1) -1)
+      (fx= (m/modbus-unit-id tcp 12 12 1) -1)
+      (fx= (m/modbus-unit-id tcp 0 6 1) -1)
+      (fx= (m/modbus-unit-id rtu 0 0 2) -1)
+      (fx= (m/modbus-unit-id rtu 0 100 2) -1)
+      (fx= (m/modbus-unit-id tcp 0 12 0) -1)
+      (fx= (m/modbus-unit-id tcp 0 12 99) -1)
+      (fx= (m/modbus-function-code tcp -1 12 1) -1)
+      (fx= (m/modbus-function-code tcp 0 7 1) -1)
+      (fx= (m/modbus-function-code rtu 0 1 2) -1)
+      (fx= (m/modbus-function-code tcp 0 12 99) -1)
+      (fx= (m/modbus-exception-code tcp -1 12 1) -1)
+      (fx= (m/modbus-exception-code (u8-of (list 1 2)) 0 6 1) -1)
+      (fx= (m/modbus-exception-code (u8-of (list)) 0 6 1) -1)
+      (fx= (m/modbus-exception-code (u8-of (list 1 2 3)) 0 6 1) -1)
+      (fx= (m/modbus-exception-code (u8-of (list 1 2 3)) -1 2 1) -1)
+      (fx= (m/modbus-exception-code tcp 12 3 1) -1)
+      (fx= (m/modbus-exception-code tcp 0 4 1) -1)
+      (fx= (m/modbus-exception-code tcp 0 12 99) -1)
+      (fx= (m/modbus-exception-code rtu 0 2 2) -1)
+      (fx= (m/modbus-start-address tcp -1 12 1 0) -1)
+      (fx= (m/modbus-start-address tcp 0 12 1 32) -1)
+      (fx= (m/modbus-start-address tcp 0 3 1 0) -1)
+      (fx= (m/modbus-start-address rtu 0 2 2 0) -1)
+      (fx= (m/modbus-quantity tcp -1 12 1 0) -1)
+      (fx= (m/modbus-quantity tcp 0 12 1 32) -1)
+      (fx= (m/modbus-quantity tcp 0 4 1 0) -1)
+      (fx= (m/modbus-quantity rtu 0 3 2 0) -1)
+      (fx= (m/modbus-byte-count tcp -1 12 1 0) -1)
+      (fx= (m/modbus-byte-count tcp 0 12 1 32) -1)
+      (fx= (m/modbus-byte-count tcp 0 3 1 0) -1)
+      (fx= (m/modbus-payload-start tcp -1 12 1) -1)
+      (fx= (m/modbus-payload-start tcp 0 6 1) -1)
+      (fx= (m/modbus-payload-start tcp 0 12 99) -1)
+      (fx= (m/modbus-payload-start rtu 0 3 2) -1)
+      (fx= (m/modbus-payload-end tcp -1 12 1) -1)
+      (fx= (m/modbus-payload-end tcp 0 6 1) -1)
+      (fx= (m/modbus-payload-end tcp 0 12 99) -1)
+      (fx= (m/modbus-payload-end rtu 0 3 2) -1)
+      (fx= (m/modbus-tcp-transaction-id big 0 1) -1)
+      (fx= (m/modbus-unit-id big 0 6 1) -1)
+      (fx= (m/modbus-function-code big 0 7 1) -1)
+      (fx= (m/modbus-payload-start big 0 6 1) -1)
+      (fx= (m/modbus-payload-end big 0 6 1) -1)
+      (bytes? (m/modbus-tcp-encode-into (u8-of (list 3 0 0 0 1)) 0 5 1 1 0 (u8-vec-make 4 77) 0 2) 0 (list 77 77 77 77))
+      (bytes? (m/modbus-rtu-encode-into (u8-of (list 3 0 0 0 1)) 0 5 1 0 (u8-vec-make 4 77) 5 100) 0 (list 77 77 77 77))
+      (fx= (m/modbus-tcp-encode-check (u8-of (list 3 0 0 0 1)) 0 5 1 1 32 0 64) -1)
+      (fx= (m/modbus-rtu-encode-check (u8-of (list 3 0 0 0 1)) 0 5 1 0 0 64) 8)
+      (fx= (m/modbus-tcp-validate-range big 0 13 0 1000000) -4)
+      (fx= (m/modbus-pdu-validate big 0 6 32) -1))))
+
+;; Short meta records and forged wide slots fail closed.
+(def- forged-test () -> bool
+  (let ((forged (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 9223372036854775807) 1 -9223372036854775808) 2 1152921504606846976)))
+    (and (fx= (m/modbus-meta-rc forged) -1)
+      (fx= (m/modbus-meta-slot forged 0) -1)
+      (fx= (m/modbus-meta-slot forged 1) -1)
+      (fx= (m/modbus-meta-slot (i64-vec-make 4 0) 0) -1)
+      (fx= (m/modbus-meta-rc (i64-vec-make 4 0)) -1)
+      (fx= (m/modbus-meta-slot (m/modbus-meta-new) 15) 0)
+      (not (m/modbus-meta-s61? forged 0))
+      (m/modbus-meta-u64-lt? forged 0 18446744073709551615)
+      (fx= (m/modbus-meta-rc (m/modbus-tcp-validate-into (u8-of (tcp-frame 1 1 (list 3 0 0 0 1))) 0 12 0 1000000 (i64-vec-make 4 0))) -1))))
+
+;; Port arguments and capabilities.
+(def- args-test () -> bool
+  (and (fx= (m/modbus-tcp-validate-range (u8-of (tcp-frame 1 1 (list 3 0 0 0 1))) -1 3 0 1000000) -1)
+    (fx= (m/modbus-rtu-validate-range (u8-of (rtu-frame 1 (list 3 0 0 0 1))) 0 (u8-vec-len (u8-of (rtu-frame 1 (list 3 0 0 0 1)))) 32 1000000) -1)))
+
+;; TCP extractors must stop at the caller end.
+(def- trunc-test () -> bool
+  (let* ((big (u8-of (tcp-frame 258 9 (list 3 0 1 0 2))))
+         (resp (u8-of (tcp-frame 1 1 (list 3 4 0 1 0 2))))
+         (exc (u8-of (tcp-frame 1 1 (list 131 2))))
+         (shift (u8-of (append (list 99) (tcp-frame 258 9 (list 3 0 1 0 2)))))
+         (shift-resp (u8-of (append (list 99) (tcp-frame 1 1 (list 3 4 0 1 0 2)))))
+         (shift-exc (u8-of (append (list 99) (tcp-frame 1 1 (list 131 2))))))
+    (and (fx= (m/modbus-start-address big 0 8 1 0) -1)
+      (fx= (m/modbus-quantity big 0 8 1 0) -1)
+      (fx= (m/modbus-byte-count resp 0 8 1 1) -1)
+      (fx= (m/modbus-exception-code exc 0 8 1) -1)
+      (fx= (m/modbus-start-address big 0 11 1 0) -1)
+      (fx= (m/modbus-quantity big 0 11 1 0) -1)
+      (fx= (m/modbus-byte-count resp 0 11 1 1) -1)
+      (fx= (m/modbus-start-address shift 1 9 1 0) -1)
+      (fx= (m/modbus-quantity shift 1 9 1 0) -1)
+      (fx= (m/modbus-byte-count shift-resp 1 9 1 1) -1)
+      (fx= (m/modbus-exception-code shift-exc 1 9 1) -1)
+      (fx= (m/modbus-start-address big 0 12 1 0) 1)
+      (fx= (m/modbus-quantity big 0 12 1 0) 2)
+      (fx= (m/modbus-byte-count resp 0 13 1 1) 4)
+      (fx= (m/modbus-exception-code exc 0 9 1) 2)
+      (fx= (m/modbus-start-address shift 1 13 1 0) 1)
+      (fx= (m/modbus-quantity shift 1 13 1 0) 2)
+      (fx= (m/modbus-byte-count shift-resp 1 14 1 1) 4)
+      (fx= (m/modbus-exception-code shift-exc 1 10 1) 2))))
+
+;; FC 23 request versus response fields.
+(def- fc23-test () -> bool
+  (let* ((req-pdu (list 23 0 1 0 1 0 3 0 2 4 0 1 0 2)) (resp-pdu (list 23 4 0 1 0 2))
+         (req-b (u8-of (tcp-frame 10 1 req-pdu))) (resp-b (u8-of (tcp-frame 10 1 resp-pdu)))
+         (req-r (u8-of (rtu-frame 1 req-pdu))) (resp-r (u8-of (rtu-frame 1 resp-pdu)))
+         (req-m (m/modbus-tcp-validate-into req-b 0 (u8-vec-len req-b) 0 1000000 (m/modbus-meta-new)))
+         (resp-m (m/modbus-tcp-validate-into resp-b 0 (u8-vec-len resp-b) 1 1000000 (m/modbus-meta-new)))
+         (req-rm (m/modbus-rtu-validate-into req-r 0 (u8-vec-len req-r) 0 1000000 (m/modbus-meta-new)))
+         (resp-rm (m/modbus-rtu-validate-into resp-r 0 (u8-vec-len resp-r) 1 1000000 (m/modbus-meta-new))))
+    (and (fx= (m/modbus-meta-rc req-m) 0) (fx= (m/modbus-meta-slot req-m 7) 1)
+      (fx= (m/modbus-meta-slot req-m 8) 1) (fx= (m/modbus-meta-slot req-m 9) 4)
+      (fx= (m/modbus-meta-slot req-m 13) 3) (fx= (m/modbus-meta-slot req-m 14) 2)
+      (fx= (m/modbus-meta-rc resp-m) 0) (fx= (m/modbus-meta-slot resp-m 7) -1)
+      (fx= (m/modbus-meta-slot resp-m 8) -1) (fx= (m/modbus-meta-slot resp-m 9) 4)
+      (fx= (m/modbus-meta-slot resp-m 13) -1) (fx= (m/modbus-meta-slot resp-m 14) -1)
+      (fx= (m/modbus-meta-rc req-rm) 0) (fx= (m/modbus-meta-slot req-rm 7) 1)
+      (fx= (m/modbus-meta-slot req-rm 8) 1) (fx= (m/modbus-meta-slot req-rm 9) 4)
+      (fx= (m/modbus-meta-slot req-rm 13) 3) (fx= (m/modbus-meta-slot req-rm 14) 2)
+      (fx= (m/modbus-meta-rc resp-rm) 0) (fx= (m/modbus-meta-slot resp-rm 7) -1)
+      (fx= (m/modbus-meta-slot resp-rm 8) -1) (fx= (m/modbus-meta-slot resp-rm 9) 4)
+      (fx= (m/modbus-start-address req-b 0 (u8-vec-len req-b) 1 0) 1)
+      (fx= (m/modbus-quantity req-b 0 (u8-vec-len req-b) 1 0) 1)
+      (fx= (m/modbus-byte-count req-b 0 (u8-vec-len req-b) 1 0) 4)
+      (fx= (m/modbus-start-address resp-b 0 (u8-vec-len resp-b) 1 1) -1)
+      (fx= (m/modbus-quantity resp-b 0 (u8-vec-len resp-b) 1 1) -1)
+      (fx= (m/modbus-byte-count resp-b 0 (u8-vec-len resp-b) 1 1) 4)
+      (fx= (m/modbus-start-address resp-r 0 (u8-vec-len resp-r) 2 1) -1)
+      (fx= (m/modbus-quantity resp-r 0 (u8-vec-len resp-r) 2 1) -1)
+      (fx= (m/modbus-byte-count resp-r 0 (u8-vec-len resp-r) 2 1) 4))))
+
+;; RTU and stream error offsets are exact.
+(def- offset-test () -> bool
+  (let* ((ok-rtu (u8-of (rtu-frame 1 (list 3 0 0 0 2))))
+         (a (tcp-frame 1 1 (list 3 0 0 0 1))) (b (tcp-frame 2 1 (list 3 0 0 0 1)))
+         (s (append a b)) (buf (u8-of s))
+         (bad2 (u8-of (append a (tcp-frame 2 1 (list 3 0 0 0 0)))))
+         (trunc (u8-of (append a (list 0 2 0 0 0))))
+         (pid2 (u8-of (append a (list 0 1 0 1 0 6 1 3 0 0 0 1))))
+         (unk2 (u8-of (append a (tcp-frame 2 1 (list 7 1)))))
+         (exc2 (u8-of (append a (tcp-frame 2 1 (list 129 12)))))
+         (len2 (u8-of (append a (list 0 1 0 0 0 1 1 3))))
+         (trail (u8-of (append s (list 99))))
+         (first-bad (u8-of (tcp-frame 1 1 (list 3 0 0 0 0))))
+         (shift (u8-of (append (list 99) (rtu-frame 1 (list 3 0 0 0 0))))))
+    (and (fx= (m/modbus-error-offset ok-rtu -1 5 2 0 1000000) -1)
+      (fx= (m/modbus-error-offset ok-rtu 0 (u8-vec-len ok-rtu) 2 0 3) 0)
+      (fx= (m/modbus-error-offset (u8-of (list 1 3 0)) 0 3 2 0 1000000) 3)
+      (fx= (m/modbus-error-offset (u8-of (zeros 257)) 0 257 2 0 1000000) 0)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 248 (list 3 0 0 0 2))) 0 8 2 4 1000000) 0)
+      (fx= (m/modbus-error-offset (u8-of (list 1 3 0 0 0 2 11 197)) 0 8 2 0 1000000) 6)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 1 (list 7 1))) 0 5 2 8 1000000) 1)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 1 (list 3 0 0 0 0))) 0 8 2 0 1000000) 4)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 1 (list 3 0))) 0 5 2 0 1000000) 3)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 1 (list 129 0))) 0 5 2 17 1000000) 2)
+      (fx= (m/modbus-error-offset (u8-of (rtu-frame 1 (list 3 3 0 1 0))) 0 8 2 1 1000000) 2)
+      (fx= (m/modbus-error-offset shift 1 9 2 0 1000000) 5)
+      (fx= (m/modbus-error-offset (u8-of (list)) 0 0 3 0 1000000) -1)
+      (fx= (m/modbus-error-offset buf 0 (u8-vec-len buf) 3 0 1000000) -1)
+      (fx= (m/modbus-error-offset buf 0 (u8-vec-len buf) 3 0 10) 0)
+      (fx= (m/modbus-error-offset trunc 0 (u8-vec-len trunc) 3 0 1000000) 17)
+      (fx= (m/modbus-error-offset bad2 0 (u8-vec-len bad2) 3 0 1000000) 22)
+      (fx= (m/modbus-error-offset pid2 0 (u8-vec-len pid2) 3 2 1000000) 14)
+      (fx= (m/modbus-error-offset unk2 0 (u8-vec-len unk2) 3 8 1000000) 19)
+      (fx= (m/modbus-error-offset exc2 0 (u8-vec-len exc2) 3 16 1000000) 20)
+      (fx= (m/modbus-error-offset len2 0 (u8-vec-len len2) 3 0 1000000) 16)
+      (fx= (m/modbus-error-offset trail 0 (u8-vec-len trail) 3 0 1000000) 25)
+      (fx= (m/modbus-error-offset first-bad 0 (u8-vec-len first-bad) 3 0 1000000) 10))))
+
+;; Port wrap.
+(def main () -> str
+  (cond ((not (meta-test)) (error "meta"))
+    ((not (crc-test)) (error "crc"))
+    ((not (pdu-req-test)) (error "pdu-req"))
+    ((not (pdu-resp-test)) (error "pdu-resp"))
+    ((not (pdu-exc-test)) (error "pdu-exc"))
+    ((not (tcp-test)) (error "tcp"))
+    ((not (rtu-test)) (error "rtu"))
+    ((not (stream-test)) (error "stream"))
+    ((not (extract-test)) (error "extract"))
+    ((not (encode-test)) (error "encode"))
+    ((not (error-test)) (error "error"))
+    ((not (bounds-test)) (error "bounds"))
+    ((not (boundary-test)) (error "boundary"))
+    ((not (max-test)) (error "max"))
+    ((not (fc-sweep 0)) (error "fc"))
+    ((not (slave-sweep 0)) (error "slave"))
+    ((not (flag-sweep 0)) (error "flag"))
+    ((not (stress-test)) (error "stress"))
+    ((not (kat-test)) (error "kat"))
+    ((not (extract-neg-test)) (error "extneg"))
+    ((not (forged-test)) (error "forged"))
+    ((not (args-test)) (error "args"))
+    ((not (trunc-test)) (error "trunc"))
+    ((not (fc23-test)) (error "fc23"))
+    ((not (offset-test)) (error "offset"))
+    ((not (equal (gc-probe-0) "MODBUS_GC_OK")) (error "gc0"))
+    ((not (equal (gc-probe-5000) "MODBUS_GC_OK")) (error "gc5000"))
+    ((not (equal (gc-probe-planted) "MODBUS_GC_OK")) (error "gcplanted"))
+    (t "MODBUS_CHECKED_OK ALL_TESTS_PASSED")))

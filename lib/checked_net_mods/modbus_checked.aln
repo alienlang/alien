@@ -1,0 +1,603 @@
+;;; Modbus TCP MBAP plus PDU and Modbus RTU address plus PDU plus CRC wire codec.
+;;; No networking, no imports, zero allocation on every export.
+;;; Exclusive [start,end) spans; unit and slave are one octet each.
+;;; TCP MBAP is 7 bytes: transaction id 2 BE, protocol id 2 BE must be 0x0000
+;;; under strict-proto, length 2 BE equals 1 plus PDU length strictly 2..254 and
+;;; must match available frame bytes, unit id 1. PDU is 1..253 bytes.
+;;; RTU ADU is slave 1 plus PDU 1..253 plus CRC 2 LE, total 4..256 bytes.
+;;; Slave 0..247 under strict-addr; 248..255 refused under that flag.
+;;; CRC is CRC-16/MODBUS poly 0xA001 reflected init 0xFFFF, verified in a
+;;; zero-GC bit loop over address plus PDU only.
+;;; PDU direction is the response flag; exception PDU is exactly 2 bytes with
+;;; function code at or above 0x80 and exception code next; under strict-exc the
+;;; code is 1..11. Standard function codes 0x01 0x02 0x03 0x04 0x05 0x06 0x0F
+;;; 0x10 0x16 0x17 keep exact length and range grammar described in code.
+;;; Unknown function code including 0x00 is -7 under strict-known-fc, else
+;;; length-bounded 1..253 with no further grammar.
+;;; Flags: 1 response direction, 2 strict-proto, 4 strict-addr, 8 strict-known-fc,
+;;; 16 strict-exc; other bits fail with -1.
+;;; Codes: 0 valid, -1 bad span arguments flags cap meta or scalars, -2 truncated
+;;; or need more bytes, -3 protocol id, -4 length framing, -5 slave reserved,
+;;; -6 CRC, -7 unknown function, -8 PDU grammar, -9 exception code, -10 cap.
+;;; Field extractors bound the derived PDU end by the caller end, not the
+;;; buffer length. FC 23 response carries no start address. Offsets are absolute with
+;;; start <= offset <= end; -1 on success or bad arguments, end for -2, start
+;;; for -10, protocol length slave function and field bytes for -3 -4 -5 -7
+;;; -8 -9, first CRC byte for -6.
+;;; Metadata slots 0..15: rc wire length kind transaction unit function exception
+;;; start quantity byte-count payload start payload end PDU length second start
+;;; second quantity. Kind 1 TCP 2 RTU. Failures clear slots 1..14 to zero
+;;; except exception start quantity byte second fields to -1; slot 15 untouched.
+;;; Short records are cleared within length with -1 in slot 0 if present.
+;;; Slot readers guard fixnum range [-2^60,2^60-1] before boxing foreign slots.
+;;; u64-lt? compares raw unsigned bits; lim must fit signed i64 or u64.
+;;; Encoders are transactional with wp above zero: run matching -check first
+;;; with identical sources scalars flags wp and dlen <= (u8-vec-len dst); -into
+;;; repeats checks and leaves every destination byte unchanged on refusal.
+;;; Source and destination buffers must be distinct; no networking is performed.
+(module modbus_checked
+  (export MODBUS-FLAG-RESPONSE MODBUS-FLAG-STRICT-PROTO MODBUS-FLAG-STRICT-ADDR
+          MODBUS-FLAG-STRICT-KNOWN-FC MODBUS-FLAG-STRICT-EXC modbus-flags-valid?
+          modbus-meta-new modbus-meta-slot modbus-meta-rc modbus-meta-s61?
+          modbus-meta-u64-lt? modbus-crc16 modbus-pdu-validate
+          modbus-tcp-validate-into modbus-rtu-validate-into modbus-tcp-validate-range
+          modbus-rtu-validate-range modbus-tcp-stream-validate-range
+          modbus-tcp-next-frame-range modbus-error-offset modbus-tcp-transaction-id
+          modbus-unit-id modbus-function-code modbus-exception-code
+          modbus-start-address modbus-quantity modbus-byte-count
+          modbus-payload-start modbus-payload-end modbus-tcp-encode-check
+          modbus-tcp-encode-into modbus-rtu-encode-check modbus-rtu-encode-into)
+
+  ;; Direction uses response grammar instead of request grammar.
+  (def MODBUS-FLAG-RESPONSE () -> i64 1)
+
+  ;; Protocol id must equal 0x0000.
+  (def MODBUS-FLAG-STRICT-PROTO () -> i64 2)
+
+  ;; Slave must be 0..247.
+  (def MODBUS-FLAG-STRICT-ADDR () -> i64 4)
+
+  ;; Unknown function codes fail.
+  (def MODBUS-FLAG-STRICT-KNOWN-FC () -> i64 8)
+
+  ;; Exception code must be 1..11.
+  (def MODBUS-FLAG-STRICT-EXC () -> i64 16)
+
+  ;; Guard raw integer operands before 64-bit operations.
+  (def- fits-i64-or-u64? ((x int)) -> bool
+    (and (>= x -9223372036854775808) (<= x 18446744073709551615)))
+
+  ;; Raw range predicate never boxes extreme signed 64-bit slot contents.
+  (def modbus-meta-s61? ((m &i64-vec) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m))
+         (u64< (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693952)))
+
+  ;; Reject integers wider than 64 bits before invoking the raw comparison.
+  (def modbus-meta-u64-lt? ((m &i64-vec) (i i64) (lim int)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m)) (fits-i64-or-u64? lim)
+         (u64< (i64-vec-ref m i) lim)))
+
+  ;; Short records and wide raw values cannot masquerade as codec metadata.
+  (def modbus-meta-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 16) (fx< i 16) (modbus-meta-s61? m i))
+      (i64-vec-ref m i) -1))
+
+  ;; Status accessor is total for empty or forged records.
+  (def modbus-meta-rc ((m &i64-vec)) -> i64 (modbus-meta-slot m 0))
+
+  ;; Allocate outside hot paths; validators reuse this caller-owned record.
+  (def modbus-meta-new () -> !i64-vec (i64-vec-make 16 0))
+
+  ;; Check ordering and capacity before subtraction or scanning.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= s 0) (fx>= e s) (fx<= e (u8-vec-len b))))
+
+  ;; One mask check shared by every validator and emitter.
+  (def- flags? ((f i64)) -> bool (and (fx>= f 0) (fx<= f 31)))
+
+  ;; True when flags only sets known bits 0..4.
+  (def modbus-flags-valid? ((f i64)) -> bool (flags? f))
+
+  ;; A single policy bit, always evaluated after flags?.
+  (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+
+  ;; Inclusive octet classification.
+  (def- between? ((x i64) (a i64) (z i64)) -> bool (and (fx>= x a) (fx<= x z)))
+
+  ;; Standard function codes only; 0 and others are unknown.
+  (def- known? ((fc i64)) -> bool
+    (or (fx= fc 1) (fx= fc 2) (fx= fc 3) (fx= fc 4) (fx= fc 5) (fx= fc 6)
+        (fx= fc 15) (fx= fc 16) (fx= fc 22) (fx= fc 23)))
+
+  ;; Big-endian short, called only after the span check reserves two bytes.
+  (def- be16 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* 256 (u8-vec-ref b p)) (u8-vec-ref b (fx+ p 1))))
+
+  ;; One reflected CRC bit with poly 0xA001.
+  (def- crc-bit ((c i64)) -> i64
+    (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 40961) (fxshr c 1)))
+
+  ;; Eight bits per byte keep the outer loop one tail call per byte.
+  (def- crc-byte ((c i64) (v i64)) -> i64
+    (->> (crc-bit (fxxor c v))
+      crc-bit
+      crc-bit
+      crc-bit
+      crc-bit
+      crc-bit
+      crc-bit
+      crc-bit))
+
+  ;; Linear CRC walk never re-reads an accepted prefix.
+  (def- crc-range ((b &u8-vec) (p i64) (e i64) (c i64)) -> i64
+    (if (fx= p e) c (crc-range b (fx+ p 1) e (crc-byte c (u8-vec-ref b p)))))
+
+  ;; CRC-16/MODBUS over [s,e), or -1 on bad span.
+  (def modbus-crc16 ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (span? b s e) (fxand (crc-range b s e 65535) 65535) -1))
+
+  ;; CRC over slave byte plus PDU source span for the RTU emitter.
+  (def- crc-slave-pdu ((slave i64) (pdu &u8-vec) (ps i64) (pe i64)) -> i64
+    (fxand (crc-range pdu ps pe (crc-byte 65535 slave)) 65535))
+
+  ;; Copy one PDU span into the destination in a single tail loop.
+  (def- copy ((src &u8-vec) (ps i64) (pe i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= ps pe) dst
+      (copy src (fx+ ps 1) pe (u8-vec-set dst wp (u8-vec-ref src ps)) (fx+ wp 1))))
+
+  ;; Write one bounded byte without trapping on a short destination.
+  (def- put-u8 ((dst !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (if (and (fx>= p 0) (fx< p (u8-vec-len dst)) (fx>= x 0) (fx<= x 255))
+      (u8-vec-set dst p x) dst))
+
+  ;; Write a big-endian short at a prechecked position.
+  (def- put-be16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+  ;; Read and Write Multiple Coils request: quantity then byte count then length.
+  (def- pdu-write-coils-req ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 6) -8)
+      (t (let* ((qty (be16 b (fx+ ps 3))) (bc (u8-vec-ref b (fx+ ps 5))))
+        (cond ((not (between? qty 1 1968)) -8)
+          ((not (fx= bc (fx/ (fx+ qty 7) 8))) -8)
+          ((not (fx= len (fx+ 6 bc))) -8) (t 0))))))
+
+  ;; Write Multiple Registers request: quantity then doubled byte count.
+  (def- pdu-write-regs-req ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 6) -8)
+      (t (let* ((qty (be16 b (fx+ ps 3))) (bc (u8-vec-ref b (fx+ ps 5))))
+        (cond ((not (between? qty 1 123)) -8)
+          ((not (fx= bc (fx* qty 2))) -8)
+          ((not (fx= len (fx+ 6 bc))) -8) (t 0))))))
+
+  ;; Read Write Multiple Registers request: both quantities then byte count.
+  (def- pdu-read-write-req ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 10) -8)
+      (t (let* ((rqty (be16 b (fx+ ps 3))) (wqty (be16 b (fx+ ps 7)))
+                (bc (u8-vec-ref b (fx+ ps 9))))
+        (cond ((not (between? rqty 1 125)) -8)
+          ((not (between? wqty 1 121)) -8)
+          ((not (fx= bc (fx* wqty 2))) -8)
+          ((not (fx= len (fx+ 10 bc))) -8) (t 0))))))
+
+  ;; Exception PDU: unknown base first, exact length second, code range last.
+  (def- pdu-exception ((b &u8-vec) (ps i64) (pe i64) (len i64) (fc i64) (f i64)) -> i64
+    (cond ((and (bit? f (MODBUS-FLAG-STRICT-KNOWN-FC)) (not (known? (fx- fc 128)))) -7)
+      ((not (fx= len 2)) -8)
+      ((and (bit? f (MODBUS-FLAG-STRICT-EXC))
+            (not (between? (u8-vec-ref b (fx+ ps 1)) 1 11))) -9)
+      (t 0)))
+
+  ;; Read Coils and Discrete request: exact 5 bytes then quantity range.
+  (def- pdu-read-bits-req ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((not (fx= len 5)) -8)
+      ((not (between? (be16 b (fx+ ps 3)) 1 2000)) -8) (t 0)))
+
+  ;; Read Holding and Input request: exact 5 bytes then quantity range.
+  (def- pdu-read-regs-req ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((not (fx= len 5)) -8)
+      ((not (between? (be16 b (fx+ ps 3)) 1 125)) -8) (t 0)))
+
+  ;; Read bits response: byte count range then exact doubled length.
+  (def- pdu-read-bits-resp ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 2) -8)
+      (t (let ((bc (u8-vec-ref b (fx+ ps 1))))
+        (cond ((not (between? bc 1 250)) -8)
+          ((not (fx= len (fx+ 2 bc))) -8) (t 0))))))
+
+  ;; Read registers response: even byte count then exact doubled length.
+  (def- pdu-read-regs-resp ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 2) -8)
+      (t (let ((bc (u8-vec-ref b (fx+ ps 1))))
+        (cond ((not (between? bc 2 250)) -8)
+          ((not (fx= (fxmod bc 2) 0)) -8)
+          ((not (fx= len (fx+ 2 bc))) -8) (t 0))))))
+
+  ;; Write echo response shares request quantity grammar.
+  (def- pdu-write-echo ((b &u8-vec) (ps i64) (pe i64) (len i64) (hi i64)) -> i64
+    (cond ((not (fx= len 5)) -8)
+      ((not (between? (be16 b (fx+ ps 3)) 1 hi)) -8) (t 0)))
+
+  ;; Single coil value is strictly 0x0000 or 0xFF00 in both directions.
+  (def- pdu-write-single-coil ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((not (fx= len 5)) -8)
+      (t (let ((v (be16 b (fx+ ps 3))))
+        (if (or (fx= v 0) (fx= v 65280)) 0 -8)))))
+
+  ;; Strict PDU grammar for one function data unit.
+  (def modbus-pdu-validate ((b &u8-vec) (ps i64) (pe i64) (f i64)) -> i64
+    (cond ((or (not (span? b ps pe)) (not (flags? f))) -1)
+      (t (let* ((len (fx- pe ps)) (fc (if (fx< len 1) 0 (u8-vec-ref b ps))))
+        (cond ((or (fx< len 1) (fx> len 253)) -4)
+          ((fx>= fc 128) (pdu-exception b ps pe len fc f))
+          ((and (bit? f (MODBUS-FLAG-STRICT-KNOWN-FC)) (not (known? fc))) -7)
+          ((not (known? fc)) 0)
+          ((or (fx= fc 1) (fx= fc 2))
+           (if (bit? f (MODBUS-FLAG-RESPONSE))
+             (pdu-read-bits-resp b ps pe len) (pdu-read-bits-req b ps pe len)))
+          ((or (fx= fc 3) (fx= fc 4))
+           (if (bit? f (MODBUS-FLAG-RESPONSE))
+             (pdu-read-regs-resp b ps pe len) (pdu-read-regs-req b ps pe len)))
+          ((fx= fc 5) (pdu-write-single-coil b ps pe len))
+          ((fx= fc 6) (if (fx= len 5) 0 -8))
+          ((fx= fc 15)
+           (if (bit? f (MODBUS-FLAG-RESPONSE))
+             (pdu-write-echo b ps pe len 1968) (pdu-write-coils-req b ps pe len)))
+          ((fx= fc 16)
+           (if (bit? f (MODBUS-FLAG-RESPONSE))
+             (pdu-write-echo b ps pe len 123) (pdu-write-regs-req b ps pe len)))
+          ((fx= fc 22) (if (fx= len 7) 0 -8))
+          ((fx= fc 23)
+           (if (bit? f (MODBUS-FLAG-RESPONSE))
+             (pdu-read-regs-resp b ps pe len) (pdu-read-write-req b ps pe len)))
+          (t -8))))))
+
+  ;; TCP prefix: header plus PDU, allowing trailing bytes.
+  (def- tcp-prefix ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< cap 0)) -1)
+      ((fx> (fx- e s) cap) -10)
+      ((fx< (fx- e s) 7) -2)
+      (t (let* ((pid (be16 b (fx+ s 2))) (len (be16 b (fx+ s 4))))
+        (cond ((and (bit? f (MODBUS-FLAG-STRICT-PROTO)) (not (fx= pid 0))) -3)
+          ((not (between? len 2 254)) -4)
+          (t (let ((adu (fx+ 6 len)))
+            (cond ((fx> adu (fx- e s)) -2)
+              (t (let ((prc (modbus-pdu-validate b (fx+ s 7) (fx+ s adu) f)))
+                (if (fx< prc 0) prc adu)))))))))))
+
+  ;; Single TCP ADU must fill the span exactly.
+  (def modbus-tcp-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (let ((n (tcp-prefix b s e f cap)))
+      (cond ((fx< n 0) n) ((not (fx= n (fx- e s))) -4) (t 0))))
+
+  ;; Frame cursor returns ADU length or the prefix error, allowing trailing.
+  (def modbus-tcp-next-frame-range ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (tcp-prefix b s e f cap))
+
+  ;; Advance one frame per tail call; each frame is validated exactly once.
+  (def- stream-loop ((b &u8-vec) (p i64) (e i64) (f i64) (cap i64)) -> i64
+    (if (fx>= p e) 0
+      (let ((n (modbus-tcp-next-frame-range b p e f cap)))
+        (if (fx< n 0) n (stream-loop b (fx+ p n) e f cap)))))
+
+  ;; Multi-frame TCP stream must fill the span with whole ADUs.
+  (def modbus-tcp-stream-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< cap 0)) -1)
+      ((fx> (fx- e s) cap) -10)
+      ((fx= s e) 0)
+      (t (stream-loop b s e f cap))))
+
+  ;; Single RTU ADU must fill the span exactly.
+  (def modbus-rtu-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< cap 0)) -1)
+      ((fx> (fx- e s) cap) -10)
+      ((fx< (fx- e s) 4) -2)
+      ((fx> (fx- e s) 256) -4)
+      (t (let* ((slave (u8-vec-ref b s))
+                (prc (modbus-pdu-validate b (fx+ s 1) (fx- e 2) f)))
+        (cond ((and (bit? f (MODBUS-FLAG-STRICT-ADDR)) (fx>= slave 248)) -5)
+          ((fx< prc 0) prc)
+          (t (let* ((want (fx+ (u8-vec-ref b (fx- e 2))
+                              (fx* 256 (u8-vec-ref b (fx- e 1)))))
+                  (got (modbus-crc16 b s (fx- e 2))))
+            (if (fx= want got) 0 -6))))))))
+
+  ;; Clear 1..14 within length; slot 0 and canary 15 stay for the commit.
+  (def- clear ((m !i64-vec) (i i64)) -> !i64-vec
+    (if (or (fx>= i 15) (fx>= i (i64-vec-len m))) m
+      (clear (i64-vec-set m i
+        (cond ((fx= i 6) -1) ((fx= i 7) -1) ((fx= i 8) -1)
+          ((fx= i 9) -1) ((fx= i 13) -1) ((fx= i 14) -1) (t 0)))
+        (fx+ i 1))))
+
+  ;; Store one guarded slot without borrowing a continuation.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i x) m))
+
+  ;; Transaction id from MBAP bytes 0..1.
+  (def modbus-tcp-transaction-id ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((not (span? b s e)) -1) ((fx< (fx- e s) 2) -1) (t (be16 b s))))
+
+  ;; Unit for TCP or slave for RTU by kind 1 or 2.
+  (def modbus-unit-id ((b &u8-vec) (s i64) (e i64) (kind i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((fx= kind 1) (if (fx< (fx- e s) 7) -1 (u8-vec-ref b (fx+ s 6))))
+      ((fx= kind 2) (if (fx< (fx- e s) 1) -1 (u8-vec-ref b s))) (t -1)))
+
+  ;; Function code from PDU byte 0 for TCP or RTU.
+  (def modbus-function-code ((b &u8-vec) (s i64) (e i64) (kind i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((fx= kind 1) (if (fx< (fx- e s) 8) -1 (u8-vec-ref b (fx+ s 7))))
+      ((fx= kind 2) (if (fx< (fx- e s) 2) -1 (u8-vec-ref b (fx+ s 1)))) (t -1)))
+
+  ;; Exception code when the PDU holds an exception, else -1.
+  (def modbus-exception-code ((b &u8-vec) (s i64) (e i64) (kind i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((not (or (fx= kind 1) (fx= kind 2))) -1)
+      (t (let* ((fc (modbus-function-code b s e kind))
+                (ps (if (fx= kind 1) (fx+ s 7) (fx+ s 1)))
+                (pe
+                  (cond
+                    ((fx= kind 1)
+                     (if (fx>= (fx- e s) 6) (fx+ s (fx+ 6 (be16 b (fx+ s 4)))) -1))
+                    (t (fx- e 2)))))
+        (cond ((or (fx< fc 128) (not (span? b ps pe)) (fx> pe e)) -1)
+          ((fx< (fx- pe ps) 2) -1) (t (u8-vec-ref b (fx+ ps 1))))))))
+
+  ;; Start address of the first field, or -1 when the PDU carries none.
+  (def modbus-start-address ((b &u8-vec) (s i64) (e i64) (kind i64) (f i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f))) -1)
+      (t (let* ((fc (modbus-function-code b s e kind))
+                (ps (if (fx= kind 1) (fx+ s 7) (fx+ s 1)))
+                (pe (if (fx= kind 1)
+                      (if (fx>= (fx- e s) 7) (fx+ s (fx+ 6 (be16 b (fx+ s 4)))) -1)
+                      (fx- e 2)))
+                (resp (bit? f (MODBUS-FLAG-RESPONSE))))
+        (cond ((or (fx< fc 0) (fx>= fc 128) (not (span? b ps pe)) (fx> pe e)) -1)
+          ((fx< (fx- pe ps) 3) -1)
+          ((or (fx= fc 1) (fx= fc 2) (fx= fc 3) (fx= fc 4)) (if resp -1 (be16 b (fx+ ps 1))))
+          ((or (fx= fc 5) (fx= fc 6) (fx= fc 15) (fx= fc 16) (fx= fc 22))
+           (be16 b (fx+ ps 1)))
+          ((fx= fc 23) (if resp -1 (be16 b (fx+ ps 1)))) (t -1))))))
+
+  ;; Quantity of the first count field, or -1 when the PDU carries none.
+  (def modbus-quantity ((b &u8-vec) (s i64) (e i64) (kind i64) (f i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f))) -1)
+      (t (let* ((fc (modbus-function-code b s e kind))
+                (ps (if (fx= kind 1) (fx+ s 7) (fx+ s 1)))
+                (pe (if (fx= kind 1)
+                      (if (fx>= (fx- e s) 7) (fx+ s (fx+ 6 (be16 b (fx+ s 4)))) -1)
+                      (fx- e 2)))
+                (resp (bit? f (MODBUS-FLAG-RESPONSE))))
+        (cond ((or (fx< fc 0) (fx>= fc 128) (not (span? b ps pe)) (fx> pe e)) -1)
+          ((fx< (fx- pe ps) 5) -1)
+          ((or (fx= fc 1) (fx= fc 2) (fx= fc 3) (fx= fc 4)) (if resp -1 (be16 b (fx+ ps 3))))
+          ((or (fx= fc 15) (fx= fc 16)) (be16 b (fx+ ps 3)))
+          ((fx= fc 23) (if resp -1 (be16 b (fx+ ps 3)))) (t -1))))))
+
+  ;; Byte count field, or -1 when the PDU carries none.
+  (def modbus-byte-count ((b &u8-vec) (s i64) (e i64) (kind i64) (f i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f))) -1)
+      (t (let* ((fc (modbus-function-code b s e kind))
+                (ps (if (fx= kind 1) (fx+ s 7) (fx+ s 1)))
+                (pe (if (fx= kind 1)
+                      (if (fx>= (fx- e s) 7) (fx+ s (fx+ 6 (be16 b (fx+ s 4)))) -1)
+                      (fx- e 2)))
+                (resp (bit? f (MODBUS-FLAG-RESPONSE))))
+        (cond ((or (fx< fc 0) (fx>= fc 128) (not (span? b ps pe)) (fx> pe e)) -1)
+          ((or (fx= fc 1) (fx= fc 2)) (if (and resp (fx>= (fx- pe ps) 2)) (u8-vec-ref b (fx+ ps 1)) -1))
+          ((or (fx= fc 3) (fx= fc 4)) (if (and resp (fx>= (fx- pe ps) 2)) (u8-vec-ref b (fx+ ps 1)) -1))
+          ((or (fx= fc 15) (fx= fc 16))
+           (if (and (not resp) (fx>= (fx- pe ps) 6)) (u8-vec-ref b (fx+ ps 5)) -1))
+          ((fx= fc 23) (if (fx>= (fx- pe ps) (if resp 2 10))
+                           (u8-vec-ref b (fx+ ps (if resp 1 9))) -1))
+          (t -1))))))
+
+  ;; Absolute PDU start for a complete frame, else -1.
+  (def modbus-payload-start ((b &u8-vec) (s i64) (e i64) (kind i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((fx= kind 1) (if (fx< (fx- e s) 7) -1 (fx+ s 7)))
+      ((fx= kind 2) (if (fx< (fx- e s) 4) -1 (fx+ s 1))) (t -1)))
+
+  ;; Absolute PDU end for a complete frame, else -1.
+  (def modbus-payload-end ((b &u8-vec) (s i64) (e i64) (kind i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((fx= kind 1)
+       (if (fx< (fx- e s) 7) -1
+         (let* ((len (be16 b (fx+ s 4))) (pend (fx+ s (fx+ 6 len))))
+           (if (or (not (between? len 2 254)) (fx> pend e)) -1 pend))))
+      ((fx= kind 2) (if (fx< (fx- e s) 4) -1 (fx- e 2))) (t -1)))
+
+  ;; Second write start for Read Write request only.
+  (def- second-start ((b &u8-vec) (ps i64) (pe i64) (f i64)) -> i64
+    (if (and (fx>= ps 0) (fx<= (fx+ ps 9) pe) (fx<= pe (u8-vec-len b))
+             (fx= (u8-vec-ref b ps) 23) (not (bit? f (MODBUS-FLAG-RESPONSE))))
+      (be16 b (fx+ ps 5)) -1))
+
+  ;; Second write quantity for Read Write request only.
+  (def- second-quantity ((b &u8-vec) (ps i64) (pe i64) (f i64)) -> i64
+    (if (and (fx>= ps 0) (fx<= (fx+ ps 9) pe) (fx<= pe (u8-vec-len b))
+             (fx= (u8-vec-ref b ps) 23) (not (bit? f (MODBUS-FLAG-RESPONSE))))
+      (be16 b (fx+ ps 7)) -1))
+
+  ;; TCP metadata commit with one nested store chain.
+  (def- tcp-fill ((z !i64-vec) (b &u8-vec) (s i64) (e i64) (f i64) (adu i64) (ps i64) (pe i64)) -> !i64-vec
+    (store (store (store (store (store (store (store (store (store (store (store (store (store (store (store z 0 0) 1 adu) 2 1) 3 (be16 b s)) 4 (u8-vec-ref b (fx+ s 6))) 5 (u8-vec-ref b ps)) 6 (modbus-exception-code b s e 1)) 7 (modbus-start-address b s e 1 f)) 8 (modbus-quantity b s e 1 f)) 9 (modbus-byte-count b s e 1 f)) 10 ps) 11 pe) 12 (fx- pe ps)) 13 (second-start b ps pe f)) 14 (second-quantity b ps pe f)))
+
+  ;; RTU metadata commit with one nested store chain.
+  (def- rtu-fill ((z !i64-vec) (b &u8-vec) (s i64) (e i64) (f i64) (ps i64) (pe i64)) -> !i64-vec
+    (store (store (store (store (store (store (store (store (store (store (store (store (store (store (store z 0 0) 1 (fx- e s)) 2 2) 3 0) 4 (u8-vec-ref b s)) 5 (u8-vec-ref b ps)) 6 (modbus-exception-code b s e 2)) 7 (modbus-start-address b s e 2 f)) 8 (modbus-quantity b s e 2 f)) 9 (modbus-byte-count b s e 2 f)) 10 ps) 11 pe) 12 (fx- pe ps)) 13 (second-start b ps pe f)) 14 (second-quantity b ps pe f)))
+
+  ;; Dispatch once, then commit all metadata only on success.
+  (def modbus-tcp-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let* (((z !i64-vec) (clear m 0))
+           (rc (if (fx< (i64-vec-len z) 16) -1 (modbus-tcp-validate-range b s e f cap))))
+      (cond
+        ((fx= (i64-vec-len z) 0) z)
+        ((not (fx= rc 0)) (i64-vec-set z 0 rc))
+        (t
+         (let* ((len (be16 b (fx+ s 4)))
+                (adu (fx+ 6 len))
+                (ps (fx+ s 7))
+                (pe (fx+ s adu)))
+           (tcp-fill z b s e f adu ps pe))))))
+
+  ;; RTU metadata commit mirrors the TCP layout with kind 2.
+  (def modbus-rtu-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let* (((z !i64-vec) (clear m 0))
+           (rc (if (fx< (i64-vec-len z) 16) -1 (modbus-rtu-validate-range b s e f cap))))
+      (cond ((fx= (i64-vec-len z) 0) z) ((not (fx= rc 0)) (i64-vec-set z 0 rc))
+        (t (let* ((ps (fx+ s 1)) (pe (fx- e 2)))
+          (rtu-fill z b s e f ps pe))))))
+
+  ;; Byte count field offset for read responses.
+  (def- resp-off ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (if (fx< len 2) pe (fx+ ps 1)))
+
+  ;; Quantity field offset for exact 5 byte PDUs.
+  (def- req-off ((ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 5) pe) ((fx> len 5) (fx+ ps 5)) (t (fx+ ps 3))))
+
+  ;; Write coils request offset: short, quantity, then byte count.
+  (def- coils-off ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 6) pe)
+      ((not (between? (be16 b (fx+ ps 3)) 1 1968)) (fx+ ps 3)) (t (fx+ ps 5))))
+
+  ;; Write registers request offset: short, quantity, then byte count.
+  (def- regs-off ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 6) pe)
+      ((not (between? (be16 b (fx+ ps 3)) 1 123)) (fx+ ps 3)) (t (fx+ ps 5))))
+
+  ;; Read Write request offset: short, read qty, write qty, then byte count.
+  (def- rw-off ((b &u8-vec) (ps i64) (pe i64) (len i64)) -> i64
+    (cond ((fx< len 10) pe)
+      ((not (between? (be16 b (fx+ ps 3)) 1 125)) (fx+ ps 3))
+      ((not (between? (be16 b (fx+ ps 7)) 1 121)) (fx+ ps 7)) (t (fx+ ps 9))))
+
+  ;; Absolute PDU field offset for grammar failure -8.
+  (def- pdu-offset ((b &u8-vec) (ps i64) (pe i64) (f i64)) -> i64
+    (if (not (span? b ps pe)) ps
+    (let* ((len (fx- pe ps))
+           (fc (if (fx< len 1) 0 (u8-vec-ref b ps))))
+      (cond
+        ((or (fx< len 1) (fx> len 253)) ps)
+        ((fx>= fc 128)
+         (cond
+           ((fx= len 2) (fx+ ps 1))
+           ((fx< len 2) pe)
+           (t (fx+ ps 2))))
+        ((or (fx= fc 1) (fx= fc 2))
+         (if (bit? f (MODBUS-FLAG-RESPONSE)) (resp-off b ps pe len) (req-off ps pe len)))
+        ((or (fx= fc 3) (fx= fc 4))
+         (if (bit? f (MODBUS-FLAG-RESPONSE)) (resp-off b ps pe len) (req-off ps pe len)))
+        ((fx= fc 5) (req-off ps pe len))
+        ((fx= fc 6) (req-off ps pe len))
+        ((fx= fc 15)
+         (if (bit? f (MODBUS-FLAG-RESPONSE)) (req-off ps pe len) (coils-off b ps pe len)))
+        ((fx= fc 16)
+         (if (bit? f (MODBUS-FLAG-RESPONSE)) (req-off ps pe len) (regs-off b ps pe len)))
+        ((fx= fc 22)
+         (cond
+           ((fx= len 7) ps)
+           ((fx< len 7) pe)
+           (t (fx+ ps 7))))
+        ((fx= fc 23)
+         (if (bit? f (MODBUS-FLAG-RESPONSE)) (resp-off b ps pe len) (rw-off b ps pe len)))
+        (t ps)))))
+
+  ;; PDU end from the MBAP length field, or -1 when the header is short.
+  (def- frame-end ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (and (span? b s e) (fx>= (fx- e s) 7)) (fx+ s (fx+ 6 (be16 b (fx+ s 4)))) -1))
+
+  ;; First-failure TCP offset mirrors validator order without allocation.
+  (def- tcp-offset ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (let* ((rc (modbus-tcp-validate-range b s e f cap))
+           (ps (fx+ s 7)))
+      (cond
+        ((or (fx= rc 0) (fx= rc -1)) -1)
+        ((fx= rc -10) s)
+        ((fx= rc -2) e)
+        ((fx= rc -3) (fx+ s 2))
+        ((fx= rc -4)
+         (if (fx< (fx- e s) 7)
+           e
+           (let ((len (be16 b (fx+ s 4))))
+             (cond
+               ((not (between? len 2 254)) (fx+ s 4))
+               ((and (span? b s e) (fx>= (fx+ 6 len) 0)
+                     (fx< (fx+ 6 len) (fx- e s)))
+                (fx+ s (fx+ 6 len)))
+               (t ps)))))
+        ((fx= rc -7) ps)
+        ((fx= rc -9) (fx+ ps 1))
+        (t (pdu-offset b ps (frame-end b s e) f)))))
+
+  ;; First-failure RTU offset mirrors validator order without allocation.
+  (def- rtu-offset ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (let ((rc (modbus-rtu-validate-range b s e f cap)))
+      (cond ((or (fx= rc 0) (fx= rc -1)) -1) ((fx= rc -10) s) ((fx= rc -2) e)
+        ((fx= rc -5) s) ((fx= rc -4) (if (fx< (fx- e s) 4) e s))
+        ((fx= rc -6) (fx- e 2)) ((fx= rc -7) (fx+ s 1)) ((fx= rc -9) (fx+ s 2))
+        (t (pdu-offset b (fx+ s 1) (fx- e 2) f)))))
+
+  ;; Absolute first-failure offset for kinds 1 TCP 2 RTU 3 TCP stream.
+  (def modbus-error-offset ((b &u8-vec) (s i64) (e i64) (kind i64) (f i64) (cap i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< cap 0)) -1)
+      ((fx= kind 1) (tcp-offset b s e f cap))
+      ((fx= kind 2) (rtu-offset b s e f cap))
+      ((fx= kind 3)
+       (if (fx= (modbus-tcp-stream-validate-range b s e f cap) 0) -1
+         (let ((p0 (stream-offset b s e f cap))) p0)))
+      (t -1)))
+
+  ;; Stream offset walks frames once, then reports the failing prefix offset.
+  (def- stream-offset ((b &u8-vec) (p i64) (e i64) (f i64) (cap i64)) -> i64
+    (if (fx>= p e) (fx- e 1)
+      (let ((n (modbus-tcp-next-frame-range b p e f cap)))
+        (if (fx< n 0) (tcp-offset b p e f cap) (stream-offset b (fx+ p n) e f cap)))))
+
+  ;; Destination checks precede all wire-size subtraction. Returns byte count.
+  (def- room ((wp i64) (dlen i64) (n i64)) -> i64
+    (cond ((or (fx< wp 0) (fx< dlen wp) (fx< n 0)) -1)
+      ((fx> n (fx- dlen wp)) -10) (t n)))
+
+  ;; Canonical TCP size reuses PDU grammar before capacity arithmetic.
+  (def modbus-tcp-encode-check ((pdu &u8-vec) (ps i64) (pe i64) (tid i64) (unit i64)
+                               (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((or (not (span? pdu ps pe)) (not (flags? f)) (fx< wp 0) (fx< dlen wp)) -1)
+      ((not (between? tid 0 65535)) -1) ((not (between? unit 0 255)) -1)
+      (t (let ((prc (modbus-pdu-validate pdu ps pe f)))
+        (cond ((fx< prc 0) prc)
+          ((fx< (room wp dlen (fx+ 7 (fx- pe ps))) 0) -10)
+          (t (fx+ 7 (fx- pe ps))))))))
+
+  ;; Matching modbus-tcp-encode-check MUST run first with identical wp and dlen.
+  (def modbus-tcp-encode-into ((pdu &u8-vec) (ps i64) (pe i64) (tid i64) (unit i64)
+                              (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (modbus-tcp-encode-check pdu ps pe tid unit f wp dlen) 0)) dst
+      (let* ((len (fx- pe ps)) (m (fx+ 1 len))
+             ((a !u8-vec) (put-be16 dst wp tid))
+             ((c !u8-vec) (put-be16 (put-be16 a (fx+ wp 2) 0) (fx+ wp 4) m))
+             ((d !u8-vec) (put-u8 c (fx+ wp 6) unit)))
+        (copy pdu ps pe d (fx+ wp 7)))))
+
+  ;; Canonical RTU size checks slave, PDU grammar, then capacity.
+  (def modbus-rtu-encode-check ((pdu &u8-vec) (ps i64) (pe i64) (slave i64)
+                               (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((or (not (span? pdu ps pe)) (not (flags? f)) (fx< wp 0) (fx< dlen wp)) -1)
+      ((not (between? slave 0 255)) -1)
+      ((and (bit? f (MODBUS-FLAG-STRICT-ADDR)) (fx>= slave 248)) -5)
+      (t (let ((prc (modbus-pdu-validate pdu ps pe f)))
+        (cond ((fx< prc 0) prc)
+          ((fx< (room wp dlen (fx+ 3 (fx- pe ps))) 0) -10)
+          (t (fx+ 3 (fx- pe ps))))))))
+
+  ;; Matching modbus-rtu-encode-check MUST run first with identical wp and dlen.
+  (def modbus-rtu-encode-into ((pdu &u8-vec) (ps i64) (pe i64) (slave i64)
+                              (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (modbus-rtu-encode-check pdu ps pe slave f wp dlen) 0)) dst
+      (let* ((len (fx- pe ps)) (crc (crc-slave-pdu slave pdu ps pe))
+             ((a !u8-vec) (put-u8 dst wp slave))
+             ((c !u8-vec) (copy pdu ps pe a (fx+ wp 1)))
+             ((d !u8-vec) (put-u8 c (fx+ wp (fx+ 1 len)) (fxand crc 255))))
+        (put-u8 d (fx+ wp (fx+ 2 len)) (fxand (fxshr crc 8) 255))))))
