@@ -108,10 +108,12 @@
 ;; row checked against the compiler-emitted header in check-adapters, so the live C inventory
 ;; and the adapter inventory together still cover the whole table.
 (def- retired-helper? ((name str)) -> bool
-  (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_arena_init"
+  (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_rd_u32" "am_arena_init"
                  "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
-                 "am_val_get_i64" "am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
-                 "am_profile_effect_admitted" "am_prop_i32_valid" "am_prop_i32_default")))
+                 "am_val_get_i64" "am_profile_valid" "am_profile_view_count" "am_profile_view_admitted"
+                 "am_profile_prop_i32_admitted" "am_profile_prop_str_admitted" "am_profile_event_admitted"
+                 "am_profile_event_bindable" "am_profile_effect_admitted" "am_profile_cap_mask"
+                 "am_prop_i32_valid" "am_prop_i32_default")))
 
 ;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
 (def- codec-fns () -> (list any)
@@ -179,8 +181,9 @@
            (if (and span (> slot 0)) (fx/ (dw/byte-size info (cdr span) ptr) slot) nil)))
         (t nil)))
 
-;; Every protocol constant that no native caller uses. touch.proto_ids still owns each value below,
-;; while every C build below requires all 117 names to stay absent, including the ones no older ABI
+;; Every protocol constant that no native caller uses, beside the slab sizes the configuration replaced.
+;; touch.proto_ids still owns the protocol values below,
+;; while every C build below requires all 120 names to stay absent, including the ones no older ABI
 ;; table ever queried. Scaled pin rows must agree with this inventory too.
 (def- retired-consts () -> (list any)
   '(("AM_ERR_STATE_TOO_LARGE" nil -9) ("AM_ERR_VIEWPORT_ROWS" nil -11) ("AM_ERR_MEASURE_LIMIT" nil -14)
@@ -221,7 +224,8 @@
       ("AM_AMST_MAX_NODES" nil 100000) ("AM_MAGIC_AMEV" nil 1447382337) ("AM_MAGIC_AMEF" nil 1178946881)
       ("AM_MAGIC_AMMQ" nil 1364020545) ("AM_MAGIC_AMMR" nil 1380797761) ("AM_MAGIC_AMST" nil 1414745409)
       ("AM_MAGIC_AMBC" nil 1128418625) ("AM_AMEV_HDR_SIZE" nil 20) ("AM_AMEV_REC_HDR_SIZE" nil 44)
-      ("AM_MAX_LAZY_ROWS" nil 256)))
+      ("AM_MAX_LAZY_ROWS" nil 256) ("AM_FRAME_ARENA_BYTES" nil 4194304)
+      ("AM_STATE_NURSERY_BYTES" nil 4194304) ("AM_OLD_GEN_BYTES" nil 16777216)))
 
 ;; The retired inventory row for a constant or scaled pin name, or nil.
 (def- retired-row ((name str)) -> any (assoc (constant-name name) (retired-consts)))
@@ -277,7 +281,7 @@
   (member name '("AM_AMST_MAX_BYTES" "AM_AMST_TYPE_ID" "AM_BC_MAX_ARITY"
                  "AM_BC_MAX_BYTES" "AM_BC_MAX_CODE_WORDS" "AM_BC_MAX_CONSTS" "AM_BC_MAX_FNS" "AM_BC_MAX_LOCALS"
                  "AM_BC_MAX_STR_POOL" "AM_BC_MAX_STRS" "AM_EFFECT_BUF_BYTES" "AM_EFFECT_TYPE_ID" "AM_EVENT_FIELD_COUNT"
-                 "AM_EVENT_TYPE_ID" "AM_MAX_FUEL_INSTR" "AM_MAX_WORK_UNITS" "AM_NIL" "AM_PATCH_BUF_BYTES"
+                 "AM_EVENT_TYPE_ID" "AM_FRAME_ARENA_BYTES" "AM_MAX_FUEL_INSTR" "AM_OLD_GEN_BYTES" "AM_STATE_NURSERY_BYTES" "AM_MAX_WORK_UNITS" "AM_NIL" "AM_PATCH_BUF_BYTES"
                  "AM_PENDING_ASYNC_MAX" "AM_STR_MAX_BYTES" "AM_TAG_PAIR" "AM_TAG_STRUCT" "AM_TAG_VNODE" "AM_TK_RELOAD"
                  "AM_TN_ROW" "AM_TREE_SNAPSHOT_BYTES" "AM_USER_TYPE_ID_MAX" "AM_VN_FLAG_HAS_JUMP")))
 
@@ -313,11 +317,12 @@
                   (same (cat "unique members of " (car r)) t (unique? (cddr (cdr r)) (map)))) (nth 0 tb) 0)))
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build. The counts never
-;; shrink when a compatibility header goes away, because those rows move to the emitted header instead.
+;; shrink when a compatibility header goes away, because those rows move to the emitted header instead;
+;; Phase 0 shrinks only when a helper retires, and its row then joins the adapter inventory.
 ;; Wasm32 is the one place the shape changes, since the C header spells the handle as a scalar with no
 ;; members while the emitted record keeps the four-byte pair and the prototypes pass it as one i64.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool) (anim bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 16))
+  (cond ((eq phase 'phase0) '(2 7 42 9))
         ((eq phase 'anim) (if (and wasm anim) '(5 24 0 6) '(5 26 0 6)))
         (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
 
@@ -650,7 +655,9 @@
   (cond ((null rows) nil)
         ((retired-helper? (car (car rows)))
          (let* ((r (car rows)) (name (car r))
-                (types (cond ((member name '("am_mob_add" "am_mob_sub" "am_val_is_fixnum" "am_val_get_i64")) (cons 'i32 (cdr (cddr r))))
+                (types (cond ((member name '("am_mob_add" "am_mob_sub" "am_val_is_fixnum" "am_val_get_i64" "am_profile_valid"
+                                             "am_profile_view_admitted" "am_profile_event_admitted" "am_profile_event_bindable"))
+                              (cons 'i32 (cdr (cddr r))))
                              ((equal name "am_arena_init") '(void (* u8) (* u8) size u32))
                              ((equal name "am_arena_alloc_raw") '((* void) (* void) size))
                              ((member name '("am_arena_alloc_obj" "am_arena_alloc_obj_uninit")) '((* void) (* void) u32 u32))
@@ -674,7 +681,7 @@
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "Phase 0 adapter prototype count" 17 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 24 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
                (drift-controls "Phase 0 adapter" info 8 nil (map) decls
@@ -684,6 +691,7 @@
                    (fn "am_arena_alloc_raw" (* void) (* void) u32) (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
                    (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32))
                    (fn "am_profile_prop_i32_admitted" i32 u32 u16) (fn "am_prop_i32_valid" i32 u16 i32)
+                   (fn "am_profile_valid" i32 u16) (fn "am_rd_u32" u16 (*c u8)) (fn "am_profile_cap_mask" i32 u32)
                    (fn "am_prop_i32_default" i32 u16))) 0)))))
 
 ;; The driver inventory stays independent of the emitted prototype facts.
@@ -816,8 +824,8 @@
        (if clang (+ (check-wasm-outline dir cc tb nil) (check-wasm-outline dir cc tb t)) 0))))
 
 ;; The Wasm32 AOT outline build is where a retired helper could come back as a lone prototype or as the
-;; one outlined copy, and neither hosted nor freestanding AArch64 defines those macros. Check absence in
-;; both units, the one that imports the outlined helpers and the one that emits them.
+;; one outlined copy, and neither hosted nor freestanding AArch64 defines those macros. The headers don't
+;; read the outline defines any more, so both legacy spellings get the same absence check.
 (def- check-wasm-outline ((dir str) (cc h/Compiler) (tb any) (impl bool)) -> i64 (!exec !fs-ro !io)
   (let* ((flags (append (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-mbulk-memory"
                               "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
@@ -827,7 +835,7 @@
          (name (h/compiler-path cc)) (text (h/compile-info cc flags stem nil)) (full (not (null text)))
          (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
          (defs (h/macro-map name flags)) (ast (h/declaration-names cc flags "AM_"))
-         (bad (+ (same "Wasm outline prototype control" t (has decls "am_profile_event_admitted"))
+         (bad (+ (same "Wasm outline prototype control" t (has decls "am_mob_mul"))
                  (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0))))
@@ -896,6 +904,6 @@
       (progn (print-err "usage: touch_abi_check.aln [--facts | --animation | --dev | --release] <cc> ...") 2)
       (sh/with-temp-dir "touch-abi"
         (lambda ((dir str)) -> i64
-          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (+ (same "retired protocol constant count" 117 (len (retired-consts))) (same "unique retired constants" t (unique? (retired-consts) (map))) (check-proto (append (nth 1 tb) (retired-consts)))) (check-ccs dir ccs tb mode)
+          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (+ (same "retired protocol constant count" 120 (len (retired-consts))) (same "unique retired constants" t (unique? (retired-consts) (map))) (check-proto (append (nth 1 tb) (retired-consts)))) (check-ccs dir ccs tb mode)
                         (if (eq mode 'all) (macro-controls dir (car ccs)) 0))))
             (if (= bad 0) 0 1)))))))

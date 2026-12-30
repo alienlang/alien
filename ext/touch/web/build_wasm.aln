@@ -1268,14 +1268,11 @@
          (alien-real (or (sh/realpath alien) alien)) (alien-root (sh/dirname (sh/dirname alien-real))))
     (or (pin-lib-at core-root) (pin-lib-at alien-root))))
 
-;; Compare each field of the runtime leaf's structs, the constants the VM leaves repeat, and the profile
-;; predicates with the C of this build. check_vm_pins.aln asks Clang how this build's own flags lay out both
-;; headers and runs the predicates from Clang's IR, so no C test code carries the pins. The offset count goes
-;; along, the way AM_VM_FIELDS always did, so a field without a pin is still an error. Symlinks are resolved
-;; first, because a private tree that links the core in is still building that core, and the module loader
-;; refuses a symlinked search root. The outline define goes along too, because no C unit ships any more and
-;; AM_WASM_OUTLINE_HELPERS alone would leave the header holding declarations, so the predicates checked here
-;; are the outlined bodies C callers get rather than nothing at all.
+;; Compare each field of the runtime leaf's structs and the constants the VM leaves repeat with the C of
+;; this build. check_vm_pins.aln asks Clang how this build's own flags lay out both headers, so no C test
+;; code carries the pins. The offset count goes along, the way AM_VM_FIELDS always did, so a field without
+;; a pin is still an error. Symlinks are resolved first, because a private tree that links the core in is
+;; still building that core, and the module loader refuses a symlinked search root.
 (def- check-vm-pins ((alien str) (flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
   (let* ((core (or (sh/realpath core) core)) (root (sh/dirname (sh/dirname (sh/dirname core))))
          (lib (pin-lib core alien)) (hdr (cat tmp "/am_rt_leaf_s.h"))
@@ -1285,8 +1282,7 @@
     (if (not (and runner lib))
       (error "build_wasm: alien-run or the checkout library not found, so the VM pins cannot be checked"))
     (command (append (list (or runner "") "--lib-dir" (or lib "") (cat core "/check_vm_pins.aln")
-                           (cat core "/am_runtime.h") hdr (str fields) "--") flags
-                    (list "-DAM_WASM_OUTLINE_IMPL")))))
+                           (cat core "/am_runtime.h") hdr (str fields) "--") flags))))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf. The mode is that of am_wasm_s_tier.
 (def- bridge-source ((web str) (tmp str) (stem str) (mode str)) -> str (!fs !fs-ro)

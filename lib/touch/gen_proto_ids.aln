@@ -189,56 +189,11 @@
        (id-block "" effects native-effect) "\n"
        (id-block defines c-caps)))
 
-;; Generate C11 explicit profile-admission predicates (never <= max for events).
-(def- gen-c-predicates () -> str
-  (lines
-    (list
-      "static inline bool am_profile_valid(uint32_t profile) {"
-      "    return profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1 || profile == AM_PROFILE_UI_V1;"
-      "}"
-      ""
-      "static inline uint32_t am_profile_view_count(uint32_t profile) {"
-      "    if (profile == AM_PROFILE_UI_V1) return (uint32_t)AM_VIEW_KIND_COUNT_UI;"
-      "    if (profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1) return (uint32_t)AM_VIEW_KIND_COUNT;"
-      "    return 0U;"
-      "}"
-      ""
-      "static inline bool am_profile_view_admitted(uint32_t profile, uint32_t kind) {"
-      "    return kind < am_profile_view_count(profile);"
-      "}"
-      ""
-      "#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)"
-      "bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind);"
-      "#else"
-      "AM_SHARED(AM_OUT_LINK, bool, am_profile_event_admitted, (uint32_t profile, uint32_t ev_kind)) {"
-      "    bool legacy = (ev_kind >= AM_EV_VIEWPORT && ev_kind <= AM_EV_EFFECT_RESULT);"
-      "    if (profile == AM_PROFILE_LEGACY_V1) return legacy;"
-      "    if (profile == AM_PROFILE_WAVE3_V1)  return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_DEEP_LINK);"
-      "    if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_LIFECYCLE);"
-      "    return false;"
-      "}"
-      "#endif"
-      ""
-      "AM_SHARED(static inline, bool, am_profile_event_bindable, (uint32_t profile, uint32_t view_kind, uint32_t ev_kind)) {"
-      "    if (!am_profile_view_admitted(profile, view_kind)) return false;"
-      "    bool base = (ev_kind >= AM_EV_TAP && ev_kind <= AM_EV_SCROLL);"
-      "    bool w3   = (ev_kind == AM_EV_SWIPE || ev_kind == AM_EV_REFRESH);"
-      "    bool uig  = (ev_kind == AM_EV_PINCH || ev_kind == AM_EV_PAN || ev_kind == AM_EV_DOUBLE_TAP);"
-      "    if (profile == AM_PROFILE_LEGACY_V1) return base;"
-      "    if (profile == AM_PROFILE_WAVE3_V1)  return base || w3;"
-      "    if (profile == AM_PROFILE_UI_V1)     return base || w3 || uig || (ev_kind == AM_EV_NATIVE_EVENT && view_kind == AM_VIEW_NATIVE);"
-      "    return false;"
-      "}"
-      ""
-      "static inline uint32_t am_profile_cap_mask(uint32_t profile) {"
-      "    if (profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1) return 0x1FU;"
-      "    if (profile == AM_PROFILE_UI_V1) return 0x3FU;"
-      "    return 0U;"
-      "}")))
-
-;; Generate the full synchronized C11 block for ext/touch/core/am_protocol.h.
+;; Generate the full synchronized C11 block for ext/touch/core/am_protocol.h. The C header carries
+;; constants only, because no C caller admits a profile any more; touch.proto_ids keeps the predicates
+;; the Java and JS blocks below still project for their live hosts.
 (def- gen-c-block () -> str
-  (cat (gen-c-enums) "\n" (gen-c-ids) "\n" (gen-c-predicates)))
+  (cat (gen-c-enums) "\n" (gen-c-ids)))
 
 ;; Source shared Java IDs from proto_ids, not handwritten copies of the legacy wire values.
 (def- gen-java-consts () -> str

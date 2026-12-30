@@ -606,7 +606,7 @@
     (fc/xfree p)
     0))
 
-;; Check one invalid UTF-8 byte sequence against am_utf8_valid and am_amev_decode.
+;; Check one invalid UTF-8 byte sequence against the codec UTF-8 check and am_amev_decode.
 (def- check-utf8-bad ((xs (list i64)) (ev int) (rec int) (hdr int) (out int)) -> i64 (!io !ffi)
   (let* ((n (len xs))
          (p (fc/alloc-u8-list xs)))

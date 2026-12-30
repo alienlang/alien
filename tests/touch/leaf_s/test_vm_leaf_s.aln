@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit the bytecode VM leaf (am_vm_leaf_s.als) and the value runtime leaf (am_rt_leaf_s.als) at both optimization tiers,
 ;;; then compare the compiled VM leaves with Typed Alien-S references.
-;;; check_vm_pins.aln compares every struct field, constant and profile predicate that the leaves share with C.
+;;; check_vm_pins.aln compares every struct field and constant that the leaves share with C.
 ;;; vm_value_cases.aln compares values, VNodes, equality, calls and damaged modules with pinned digests and with the last
 ;;; am_vm.c and its whole core, unchanged from Git: on the host, under ASan/UBSan and Valgrind, and on AArch64 with the
 ;;; address tags of Android's heap. vm_wasm_value_plan.als does so on Wasm32.

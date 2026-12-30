@@ -1,16 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; The VM pins between the C core and am_rt_leaf_s.als, checked without compiling any C test code.
 ;;;
-;;; The value runtime and bytecode leaves read and write the C records by offset, repeat their constants, and rely
-;;; on the profile predicates in am_protocol.h. This script asks Clang how the target actually lays out both sides
-;;; and what those predicates actually do. Clang only inspects the two headers it is given, through
-;;; -fdump-record-layouts-complete, -ast-dump=json, -dM -E and its own debug metadata for the width and offset of
-;;; every member, the value of every enumerator and the real width of long, so a packed record or a bit-field
-;;; cannot hide in padding and a redefined __SIZEOF_LONG__ cannot move a literal.
-;;; A separate LLVM dump of the real C header, with the optimizer passes disabled, carries the profile
-;;; predicates exactly as the caller's flags preprocessed them, and the small interpreter below
-;;; runs that IR over exactly the inputs the old C block unrolled. Nothing here writes C, and the two headers never
-;;; meet in one translation unit, so their different prototypes for the same leaf cannot clash.
+;;; The value runtime and bytecode leaves read and write the C records by offset and repeat their constants.
+;;; This script asks Clang how the target actually lays out both sides. Clang only inspects the two headers it
+;;; is given, through -fdump-record-layouts-complete, -ast-dump=json, -dM -E and its own debug metadata for the
+;;; width and offset of every member, the value of every enumerator and the real width of long, so a packed
+;;; record or a bit-field cannot hide in padding and a redefined __SIZEOF_LONG__ cannot move a literal. The
+;;; profile predicates aren't here any more, because am_protocol.h carries no C copy of them; the Phase 0
+;;; contracts pin touch.proto_ids and its adapter tables to the same independent masks instead. Nothing here
+;;; writes C, and the two headers never meet in one translation unit, so their different prototypes for the
+;;; same leaf cannot clash.
 ;;;
 ;;; The leaf declares an app only through its profile, so that record is compared through the profile rather than
 ;;; whole. Every other shared record is compared whole, in order, with the exact field inventory written down
@@ -31,7 +30,7 @@
 ;; What one inspected header gave us. Its macro table also carries long's width from the debug metadata, under a
 ;; key no C macro can spell, beside the pointer widths its predefined macros reported.
 (defstruct Tu (records (map str Layout)) (macros (map str str)) (members (map str i64)) (offsets (map str i64))
-  (enums (map str i64)) (redefined (list str)) (ptr i64) (word i64) (ir str))
+  (enums (map str i64)) (redefined (list str)) (ptr i64) (word i64))
 
 ;; The records the leaf declares, as (C name, emitted name, leaf fields, C fields). The C list differs only for
 ;; an app, where it runs through the profile and keeps mcache_seed, the one field in that range the leaf has no
@@ -836,10 +835,7 @@
     (if (null wanted) (list "width macro references past this reader's budget")
       (redefined-lines (s/split-lines (inspect argv (list "-E" "-dD") path)) wanted "" nil nil))))
 
-;; Inspect the C header every way it takes, since a layout dump names no unnamed record and holds no constant
-;; or predicate. The predicate dump keeps the caller's optimization flags, so the preprocessor sees the build
-;; it is checking, but the LLVM passes stay off and every declaration is emitted, because the predicates are
-;; static inline and an optimizer would drop the ones nothing here calls.
+;; Inspect the C header every way it takes, since a layout dump names no unnamed record and holds no constant.
 (def- c-tu ((argv (list str)) (path str)) -> Tu !exec
   (let* ((raw (layouts argv path)) (table (macros argv path))
          (facts (ast-facts (ast-objects (inspect argv (list "-fsyntax-only" "-Xclang" "-ast-dump=json"
@@ -848,11 +844,9 @@
          (raw-records (tagged-records raw (map-keys (at facts 0)) (at facts 0)
                                       (named-records raw facts (map-keys (at facts 1)) (map))))
          (records (owned-records (map-keys raw-records) raw-records (map)))
-         (debug (members argv path records)) (defs (with-long table (at debug 3)))
-         (ir (inspect argv (list "-fno-lto" "-Xclang" "-disable-llvm-passes" "-g0" "-femit-all-decls" "-fdiscard-value-names"
-                                 "-Wno-unused-function" "-S" "-emit-llvm" "-o" "-") path)))
+         (debug (members argv path records)) (defs (with-long table (at debug 3))))
     (make-tu records defs (at debug 0) (at debug 1) (at debug 2) (redefined argv path defs)
-             (target-bytes defs "__SIZEOF_POINTER__") (target-bytes defs "__SIZEOF_SIZE_T__") ir)))
+             (target-bytes defs "__SIZEOF_POINTER__") (target-bytes defs "__SIZEOF_SIZE_T__"))))
 
 ;; Keep the records the emitted header tagged, dropping the ones Clang brought along for its own headers.
 (def- leaf-records ((names (list str)) (raw (map str Layout)) (out (map str Layout))) -> (map str Layout)
@@ -868,7 +862,7 @@
          (records (owned-records (map-keys raw-records) raw-records (map)))
          (debug (members argv path records)) (defs (with-long table (at debug 3))))
     (make-tu records defs (at debug 0) (at debug 1) (map) nil (target-bytes defs "__SIZEOF_POINTER__")
-             (target-bytes defs "__SIZEOF_SIZE_T__") "")))
+             (target-bytes defs "__SIZEOF_SIZE_T__"))))
 
 ;; The bit width Clang reported for one field, or -1 when its debug metadata holds no such member. A missing
 ;; width fails the field rather than standing in for one.
@@ -1024,430 +1018,6 @@
 (def- map-want ((want (list (tuple str i64 i64 str)))) -> (list Field)
   (if (null want) nil (cons (vec (at (car want) 0) (at (car want) 1) (at (car want) 3) "") (map-want (cdr want)))))
 
-;; One LLVM function: its return type, its parameters as (name width), its blocks by label, and its entry.
-(type IrFn (tuple str (list (tuple str i64)) (map str (list str)) str))
-
-;; The integer width of an IR type, or 0 for a pointer or anything else this interpreter does not carry. The
-;; profile predicates are 32-bit work, so a wider value is unsupported rather than truncated to fit.
-(def- ir-width ((text str)) -> i64
-  (let ((n (if (s/starts-with text "i") (s/parse-int-strict (sub text 1 (len text))) nil)))
-    (if (and (not (null n)) (> n 0) (<= n 32)) n 0)))
-
-;; Find the integer type in an instruction and say where its operands start, skipping the flags Clang puts
-;; between the opcode and the type.
-(def- ir-type ((text str) (widths (list i64))) -> (? (tuple i64 i64))
-  (if (null widths) nil
-    (let* ((w (car widths)) (spaced (string-find text (cat " i" (str w) " ") 0))
-           (comma (string-find text (cat " i" (str w) ",") 0))
-           (at0 (cond ((>= spaced 0) spaced) ((>= comma 0) comma) (t -1))))
-      (if (< at0 0) (ir-type text (cdr widths)) (vec w (+ at0 2 (len (str w))))))))
-(def- ir-typed ((text str)) -> (? (tuple i64 i64)) (ir-type text '(32 16 8 1)))
-
-;; An IR value is (raw bits width). Masking on the way in keeps every operation in the width Clang wrote.
-(def- ir-mask ((v i64) (w i64)) -> i64 (fxand v (if (= w 32) 4294967295 (- (fxshl 1 w) 1))))
-(def- ir-signed ((v (tuple i64 i64))) -> i64
-  (if (>= (at v 0) (fxshl 1 (- (at v 1) 1))) (- (at v 0) (fxshl 1 (at v 1))) (at v 0)))
-
-;; One operand: a value the environment holds, a boolean, or an integer in the width at hand.
-(def- ir-operand ((text str) (env (map str (tuple i64 i64))) (w i64)) -> (? (tuple i64 i64))
-  (let* ((x (s/trim text)) (n (s/parse-int-strict x)))
-    (cond ((s/starts-with x "%") (get env x))
-          ((equal x "true") (vec 1 w))
-          ((equal x "false") (vec 0 w))
-          ((or (null n) (= w 0)) nil)
-          (t (vec (ir-mask n w) w)))))
-
-;; The last word of a typed operand, since Clang writes attributes between the type and the value.
-(def- ir-last ((text str)) -> str
-  (let ((xs (s/split-ws (s/trim text)))) (if (null xs) "" (at xs (- (len xs) 1)))))
-
-;; A label without its percent sign, which is how the blocks are keyed.
-(def- ir-label ((text str)) -> str
-  (let* ((x (s/trim text)) (i (string-find x "%" 0)))
-    (if (< i 0) x (sub x (+ i 1) (ident-end x (+ i 1))))))
-
-;; Join a switch Clang spread over several lines, so a block holds one instruction per line.
-(def- ir-join ((lines (list str)) (open str)) -> (list str)
-  (cond ((null lines) (if (equal open "") nil (list open)))
-        ((not (equal open ""))
-         (let ((joined (cat open " " (s/trim (car lines)))))
-           (if (s/contains (car lines) "]") (cons joined (ir-join (cdr lines) ""))
-             (ir-join (cdr lines) joined))))
-        ((and (s/contains (car lines) "switch ") (not (s/contains (car lines) "]")))
-         (ir-join (cdr lines) (s/trim (car lines))))
-        (t (cons (car lines) (ir-join (cdr lines) "")))))
-
-;; Split a body into blocks. The entry block has no label line of its own, because Clang numbers it after the
-;; parameters, so the caller names it.
-(def- ir-blocks ((lines (list str)) (label str) (body (list str)) (out (map str (list str))))
-  -> (map str (list str))
-  (if (null lines) (put out label (reverse body))
-    (let* ((line (s/trim (car lines))) (colon (string-find line ":" 0))
-           (head (if (> colon 0) (sub line 0 colon) "")))
-      (cond ((equal line "") (ir-blocks (cdr lines) label body out))
-            ((and (not (equal head "")) (not (s/contains head " ")) (not (s/contains head "%"))
-                  (not (s/contains head "=")))
-             (ir-blocks (cdr lines) head nil (put out label (reverse body))))
-            (t (ir-blocks (cdr lines) label (cons line body) out))))))
-
-;; The parameters of one signature, as (name width).
-(def- ir-params ((rows (list str))) -> (list (tuple str i64))
-  (if (null rows) nil
-    (let* ((xs (s/split-ws (s/trim (car rows))))
-           (rest (ir-params (cdr rows))))
-      (if (< (len xs) 2) rest (cons (vec (at xs (- (len xs) 1)) (ir-width (car xs))) rest)))))
-
-;; An IR name without the quoting Apple targets put around a private link name.
-(def- ir-name ((text str)) -> str
-  (s/replace-all (s/replace-all text "\"" "") "\\01" ""))
-
-;; One function from its definition line and body, or nothing when the line is not a definition this
-;; interpreter can name.
-(def- ir-function ((head str) (body (list str))) -> (? (tuple str IrFn))
-  (let* ((at0 (string-find head "@" 0)) (open (if (>= at0 0) (string-find head "(" at0) -1))
-         (close (s/last-index-of head ")")))
-    (if (or (< at0 0) (< open 0) (<= close open)) nil
-      (let* ((name (ir-name (sub head (+ at0 1) open)))
-             (before (s/trim (sub head 0 at0))) (cut (s/last-index-of before " "))
-             (args (sub head (+ open 1) close))
-             (params (ir-params (if (equal (s/trim args) "") nil (s/split-str args ", "))))
-             (entry (str (len params))))
-        (vec name (vec (sub before (+ cut 1) (len before)) params
-                       (ir-blocks (ir-join body "") entry nil (map)) entry))))))
-
-;; Every function Clang defined in the header, by name. A call to anything else has nowhere to go, which is
-;; what makes an external helper or a global read fail closed instead of passing unread.
-(def- ir-functions ((lines (list str)) (out (map str IrFn))) -> (map str IrFn)
-  (cond ((null lines) out)
-        ((s/starts-with (car lines) "define ")
-         (let ((body (ir-body (cdr lines) nil)))
-           (ir-functions (at body 1)
-             (let ((fn (ir-function (car lines) (at body 0))))
-               (if (null fn) out (put out (at fn 0) (at fn 1)))))))
-        (t (ir-functions (cdr lines) out))))
-(def- ir-body ((lines (list str)) (out (list str))) -> (tuple (list str) (list str))
-  (cond ((null lines) (vec (reverse out) nil))
-        ((equal (s/trim (car lines)) "}") (vec (reverse out) (cdr lines)))
-        (t (ir-body (cdr lines) (cons (car lines) out)))))
-
-;; The matching arm of a phi, chosen by the block control came from.
-(def- ir-phi ((rows (list str)) (prev str) (env (map str (tuple i64 i64))) (w i64)) -> (? (tuple i64 i64))
-  (if (null rows) nil
-    (let* ((parts (s/split-str (car rows) ", ")))
-      (cond ((< (len parts) 2) (ir-phi (cdr rows) prev env w))
-            ((equal (ir-label (at parts 1)) prev) (ir-operand (car parts) env w))
-            (t (ir-phi (cdr rows) prev env w))))))
-
-;; Apply a block's phis together, since each one reads the values the previous block left behind.
-(def- ir-phis ((lines (list str)) (prev str) (env (map str (tuple i64 i64))) (done (list (tuple str (tuple i64 i64)))))
-  -> (? (tuple (map str (tuple i64 i64)) (list str)))
-  (if (or (null lines) (not (s/contains (car lines) " = phi ")))
-    (vec (ir-bind done env) lines)
-    (let* ((line (car lines)) (eq (string-find line " = phi " 0)) (type (ir-typed (sub line eq (len line))))
-           (v (if (null type) nil (ir-phi (cdr (s/split-str line "[ ")) prev env (at type 0)))))
-      (if (null v) nil
-        (ir-phis (cdr lines) prev env (cons (vec (s/trim (sub line 0 eq)) v) done))))))
-(def- ir-bind ((rows (list (tuple str (tuple i64 i64)))) (env (map str (tuple i64 i64))))
-  -> (map str (tuple i64 i64))
-  (if (null rows) env (ir-bind (cdr rows) (put env (at (car rows) 0) (at (car rows) 1)))))
-
-;; An arithmetic right shift, spelled on a nonnegative value so it never depends on how fxshr rounds a
-;; negative fixnum: shifting -1 - s right and negating around -1 keeps every sign bit.
-(def- ir-ashr ((s i64) (b i64)) -> i64
-  (if (< s 0) (- (- 0 1) (fxshr (- 0 (+ s 1)) b)) (fxshr s b)))
-
-;; The w-bit result of a left shift whose count is under w. Dropping the bits that leave before shifting keeps
-;; every intermediate under 2^w, so no fixnum wrap can bring a huge shift back inside the width.
-(def- ir-shl ((a i64) (b i64) (w i64)) -> i64
-  (fxshl (fxand a (- (fxshl 1 (- w b)) 1)) b))
-
-;; The wrapping w-bit product, for the widths up to 32 this interpreter carries. Sixteen-bit halves keep each
-;; partial product under 2^32, and the high half of the cross terms cannot reach the low w bits.
-(def- ir-mul ((a i64) (b i64) (w i64)) -> i64
-  (let* ((a0 (fxand a 65535)) (a1 (fxshr a 16)) (b0 (fxand b 65535)) (b1 (fxshr b 16)))
-    (fxand (+ (* a0 b0) (fxshl (fxand (+ (* a0 b1) (* a1 b0)) 65535) 16)) (- (fxshl 1 w) 1))))
-
-;; Whether a product wraps, decided by division before anything multiplies. The signed limit depends on the
-;; sign of the result, since -2^(w-1) is a value and its positive twin is not.
-(def- ir-mul-breaks-nuw? ((a i64) (b i64) (w i64)) -> bool
-  (and (not (= a 0)) (> b (/ (- (fxshl 1 w) 1) a))))
-(def- ir-mul-breaks-nsw? ((sa i64) (sb i64) (w i64)) -> bool
-  (and (not (= sa 0)) (not (= sb 0))
-       (let ((limit (if (equal (< sa 0) (< sb 0)) (- (fxshl 1 (- w 1)) 1) (fxshl 1 (- w 1)))))
-         (> (if (< sb 0) (- 0 sb) sb) (/ limit (if (< sa 0) (- 0 sa) sa))))))
-
-;; One integer operation in its own width, with the poison flags Clang wrote enforced rather than ignored.
-;; Division by zero, a shift that reaches the width, signed division overflow, an nsw or nuw operation that
-;; wraps, and an exact division or right shift that loses bits all have no value here. The shift flags use the
-;; language reference's own tests on the truncated result: a nuw shift is poison when shifting it back right
-;; loses a 1 bit, and a nsw shift is poison when shifting its signed reading back arithmetically does not
-;; recover the operand, which is exactly a shifted-out bit disagreeing with the new sign bit.
-(def- ir-binary ((op str) (flags (list str)) (w i64) (x (tuple i64 i64)) (y (tuple i64 i64)))
-  -> (? (tuple i64 i64))
-  (if (not (and (= (at x 1) w) (= (at y 1) w))) nil
-    (let* ((a (at x 0)) (b (at y 0)) (sa (ir-signed x)) (sb (ir-signed y))
-           (max (- (fxshl 1 w) 1)) (smax (- (fxshl 1 (- w 1)) 1)) (smin (- 0 (fxshl 1 (- w 1))))
-           (signed (cond ((equal op "add") (+ sa sb)) ((equal op "sub") (- sa sb)) (t 0)))
-           (unsigned (cond ((equal op "add") (+ a b)) ((equal op "sub") (- a b)) (t 0)))
-           (shl-res (if (and (equal op "shl") (< b w)) (ir-shl a b w) 0))
-           (plain (or (equal op "add") (equal op "sub")))
-           (poison (or (and (member "nsw" flags)
-                            (cond ((equal op "mul") (ir-mul-breaks-nsw? sa sb w))
-                                  ((equal op "shl") (or (>= b w)
-                                                        (not (= (ir-ashr (ir-signed (vec shl-res w)) b) sa))))
-                                  (plain (or (< signed smin) (> signed smax)))
-                                  (t t)))
-                       (and (member "nuw" flags)
-                            (cond ((equal op "mul") (ir-mul-breaks-nuw? a b w))
-                                  ((equal op "shl") (or (>= b w) (not (= (fxshr shl-res b) a))))
-                                  (plain (or (< unsigned 0) (> unsigned max)))
-                                  (t t)))
-                       (and (member "exact" flags)
-                            (cond ((equal op "udiv") (or (= b 0) (not (= (- a (* (/ a b) b)) 0))))
-                                  ((equal op "sdiv") (or (= sb 0) (not (= (- sa (* (c-div sa sb) sb)) 0))))
-                                  ((or (equal op "lshr") (equal op "ashr"))
-                                   (or (>= b w) (and (> b 0) (not (= (fxand a (- (fxshl 1 b) 1)) 0)))))
-                                  (t t)))))
-           (v (cond ((equal op "add") (+ a b)) ((equal op "sub") (- a b))
-                    ((equal op "mul") (ir-mul a b w))
-                    ((equal op "and") (fxand a b))
-                    ((equal op "or") (fxor a b))
-                    ((equal op "xor") (fxxor a b))
-                    ((or (equal op "shl") (equal op "lshr") (equal op "ashr"))
-                     (cond ((>= b w) nil) ((equal op "shl") shl-res)
-                           ((equal op "lshr") (fxshr a b)) (t (ir-ashr sa b))))
-                    ((or (equal op "udiv") (equal op "urem"))
-                     (cond ((= b 0) nil) ((equal op "udiv") (/ a b)) (t (- a (* (/ a b) b)))))
-                    ((or (equal op "sdiv") (equal op "srem"))
-                     (cond ((or (= sb 0) (and (= sa smin) (= sb -1))) nil)
-                           ((equal op "sdiv") (c-div sa sb)) (t (- sa (* (c-div sa sb) sb)))))
-                    (t nil))))
-      (if (or poison (null v)) nil (vec (ir-mask v w) w)))))
-
-;; One comparison. The signed spellings read both sides in two's complement, as Clang wrote them.
-(def- ir-compare ((op str) (x (tuple i64 i64)) (y (tuple i64 i64))) -> (? (tuple i64 i64))
-  (if (not (member op '("eq" "ne" "ugt" "uge" "ult" "ule" "sgt" "sge" "slt" "sle"))) nil
-   (let* ((signed (s/starts-with op "s")) (a (if signed (ir-signed x) (at x 0)))
-         (b (if signed (ir-signed y) (at y 0)))
-         (ok (cond ((equal op "eq") (= a b)) ((equal op "ne") (not (= a b)))
-                   ((or (equal op "ugt") (equal op "sgt")) (> a b))
-                   ((or (equal op "uge") (equal op "sge")) (>= a b))
-                   ((or (equal op "ult") (equal op "slt")) (< a b))
-                   ((or (equal op "ule") (equal op "sle")) (<= a b))
-                   (t nil))))
-    (vec (if ok 1 0) 1))))
-
-;; The arguments of one call, each in the width the call site wrote.
-(def- ir-args ((rows (list str)) (env (map str (tuple i64 i64)))) -> (? (list (tuple i64 i64)))
-  (if (null rows) nil
-    (let* ((xs (s/split-ws (s/trim (car rows)))) (v (ir-operand (ir-last (car rows)) env (ir-width (car xs))))
-           (rest (ir-args (cdr rows) env)))
-      (cond ((null (cdr rows)) (if (null v) nil (list v)))
-            ((or (null v) (null rest)) nil)
-            (t (cons v rest))))))
-
-;; Run one call. Only a function this header defines can answer it.
-(def- ir-call ((fns (map str IrFn)) (text str) (env (map str (tuple i64 i64))) (depth i64))
-  -> (? (tuple i64 i64))
-  (let* ((at0 (string-find text "@" 0)) (open (if (>= at0 0) (string-find text "(" at0) -1))
-         (close (s/last-index-of text ")")))
-    (if (or (< open 0) (<= close open)) nil
-      (let* ((args (sub text (+ open 1) close))
-             (values (if (equal (s/trim args) "") (list) (ir-args (s/split-str args ", ") env))))
-        (if (and (not (equal (s/trim args) "")) (null values)) nil
-          (ir-run fns (ir-name (sub text (+ at0 1) open)) (or values nil) depth))))))
-
-;; A tracked local alloca, and nothing else. Allocas carry width -1 where a ptr parameter carries 0, so an
-;; argument pointer can never pass here, and a global or a name this function never allocated fails closed too.
-(def- ir-local ((text str) (env (map str (tuple i64 i64)))) -> (? str)
-  (let* ((ptr (ir-last text)) (v (get env ptr)))
-    (if (and (s/starts-with ptr "%") (not (null v)) (= (at v 1) -1)) ptr nil)))
-
-;; One instruction that produces a value. Anything outside the integer work a predicate does, a pointer chase
-;; or a global or a floating operation among them, has no value here, and a select has to name an integer
-;; width its chosen operand really carries, so select ptr cannot smuggle an alloca into an integer.
-(def- ir-value ((fns (map str IrFn)) (text str) (env (map str (tuple i64 i64)))
-                (mem (map str (tuple i64 i64))) (depth i64)) -> (? (tuple i64 i64))
-  (let* ((words (s/split-ws text)) (op (car words)) (type (ir-typed text)))
-    (cond
-      ((equal op "alloca") (vec 0 -1))
-      ((or (equal op "call") (equal op "tail") (equal op "musttail")) (ir-call fns text env depth))
-      ((null type) nil)
-      ((equal op "load")
-       (let* ((ptr (if (or (s/contains text "volatile") (s/contains text "atomic")) nil
-                     (ir-local (at (s/split-str text ", ") 1) env)))
-              (v (if (null ptr) nil (get mem ptr))))
-         (if (or (null v) (not (= (at v 1) (at type 0)))) nil v)))
-      ((or (equal op "zext") (equal op "trunc") (equal op "sext"))
-       (let* ((parts (s/split-str text " to ")) (target (ir-width (s/trim (at parts 1))))
-              (v (ir-operand (ir-last (car parts)) env (at type 0))))
-         (cond ((or (null v) (= target 0)) nil)
-               ((equal op "sext") (vec (ir-mask (ir-signed v) target) target))
-               (t (vec (ir-mask (at v 0) target) target)))))
-      ((equal op "select")
-       (let* ((parts (s/split-str text ", "))
-              (c (ir-operand (ir-last (car parts)) env 1))
-              (w (ir-width (car (s/split-ws (s/trim (at parts 1)))))))
-         (if (or (null c) (= w 0) (< (len parts) 3)
-                 (not (= (ir-width (car (s/split-ws (s/trim (at parts 2))))) w))) nil
-           (let ((v (ir-operand (ir-last (at parts (if (= (at c 0) 0) 2 1))) env w)))
-             (if (or (null v) (not (= (at v 1) w))) nil v)))))
-      ((equal op "icmp")
-       (let* ((parts (s/split-str (sub text (at type 1) (len text)) ", "))
-              (x (ir-operand (s/trim (car parts)) env (at type 0)))
-              (y (ir-operand (s/trim (at parts 1)) env (at type 0))))
-         (if (or (null x) (null y)) nil (ir-compare (at words 1) x y))))
-      (t (let* ((parts (s/split-str (sub text (at type 1) (len text)) ", ")))
-           (if (< (len parts) 2) nil
-             (let ((x (ir-operand (s/trim (car parts)) env (at type 0)))
-                   (y (ir-operand (s/trim (at parts 1)) env (at type 0))))
-               (if (or (null x) (null y)) nil (ir-binary op words (at type 0) x y)))))))))
-
-;; Where a switch goes: the arm whose constant matches, or the default. Clang puts no comma between one arm
-;; and the next, so the table is scanned as type, value, label, destination groups rather than split on commas,
-;; which would drop every other arm.
-(def- ir-switch-words ((text str)) -> (list str)
-  (s/split-ws (s/replace-all (s/replace-all (s/replace-all text "," " ") "[" " [ ") "]" " ] ")))
-(def- ir-after ((tokens (list str)) (want str)) -> (list str)
-  (cond ((null tokens) nil) ((equal (car tokens) want) (cdr tokens)) (t (ir-after (cdr tokens) want))))
-(def- ir-switch ((text str) (env (map str (tuple i64 i64)))) -> (? str)
-  (let* ((tokens (ir-switch-words text)) (type (ir-typed text))
-         (v (if (or (null type) (< (len tokens) 6)) nil (ir-operand (at tokens 2) env (at type 0)))))
-    (if (or (null v) (not (ir-arms? (ir-after tokens "[")))) nil
-      (or (ir-arm (ir-after tokens "[") v) (ir-label (at tokens 4))))))
-(def- ir-arms? ((tokens (list str))) -> bool
-  (cond ((or (null tokens) (equal (car tokens) "]")) (not (null tokens)))
-        ((or (< (len tokens) 4) (not (equal (at tokens 2) "label"))
-             (null (s/parse-int-strict (at tokens 1))) (not (s/starts-with (at tokens 3) "%"))) nil)
-        (t (ir-arms? (cdr (cdr (cdr (cdr tokens))))))))
-(def- ir-arm ((tokens (list str)) (v (tuple i64 i64))) -> (? str)
-  (cond ((or (< (len tokens) 4) (equal (car tokens) "]")) nil)
-        ((not (equal (at tokens 2) "label")) nil)
-        ((let ((n (s/parse-int-strict (at tokens 1))))
-           (and (not (null n)) (= (ir-mask n (at v 1)) (at v 0))))
-         (ir-label (at tokens 3)))
-        (t (ir-arm (cdr (cdr (cdr (cdr tokens)))) v))))
-
-;; Run lines until a terminator sends control to a block or back to the caller. Fuel bounds the whole call, so
-;; a predicate that grew a loop it cannot leave is refused rather than followed forever.
-(def- ir-lines ((fns (map str IrFn)) (fn IrFn) (label str) (lines (list str))
-                (env (map str (tuple i64 i64))) (mem (map str (tuple i64 i64))) (depth i64) (fuel i64))
-  -> (? (tuple i64 i64))
-  (if (or (null lines) (<= fuel 0)) nil
-    (let ((line (car lines)))
-      (cond
-        ((s/starts-with line "ret ")
-         (let ((type (ir-typed line)))
-           (if (null type) nil (ir-operand (ir-last line) env (at type 0)))))
-        ((s/starts-with line "br label ")
-         (ir-block fns fn (ir-label line) label env mem depth (- fuel 1)))
-        ((s/starts-with line "br ")
-         (let* ((parts (s/split-str line ", ")) (c (ir-operand (ir-last (car parts)) env 1)))
-           (if (or (null c) (< (len parts) 3)) nil
-             (ir-block fns fn (ir-label (at parts (if (= (at c 0) 0) 2 1))) label env mem depth (- fuel 1)))))
-        ((s/starts-with line "switch ")
-         (let ((next (ir-switch line env)))
-           (if (null next) nil (ir-block fns fn next label env mem depth (- fuel 1)))))
-        ((or (s/contains line "@llvm.lifetime.start") (s/contains line "@llvm.lifetime.end"))
-         (ir-lines fns fn label (cdr lines) env mem depth (- fuel 1)))
-        ((s/starts-with line "store ")
-         (let* ((type (ir-typed line)) (parts (s/split-str line ", ")))
-           (if (or (null type) (< (len parts) 2)) nil
-             (let ((v (ir-operand (ir-last (car parts)) env (at type 0)))
-                   (ptr (if (or (s/contains line "volatile") (s/contains line "atomic")) nil
-                          (ir-local (at parts 1) env))))
-               (if (or (null v) (null ptr)) nil
-                 (ir-lines fns fn label (cdr lines) env (put mem ptr v) depth (- fuel 1)))))))
-        ((>= (string-find line " = " 0) 0)
-         (let* ((eq (string-find line " = " 0))
-                (v (if (< eq 0) nil (ir-value fns (sub line (+ eq 3) (len line)) env mem depth))))
-           (if (null v) nil
-             (ir-lines fns fn label (cdr lines) (put env (s/trim (sub line 0 eq)) v) mem depth (- fuel 1)))))
-        (t nil)))))
-
-;; Enter one block through its phis.
-(def- ir-block ((fns (map str IrFn)) (fn IrFn) (label str) (prev str) (env (map str (tuple i64 i64)))
-                (mem (map str (tuple i64 i64))) (depth i64) (fuel i64)) -> (? (tuple i64 i64))
-  (let ((lines (get (at fn 2) label)))
-    (if (null lines) nil
-      (let ((ready (ir-phis lines prev env nil)))
-        (if (null ready) nil (ir-lines fns fn label (at ready 1) (at ready 0) mem depth fuel))))))
-
-;; One defined function by name. A size build shares a cold helper under a private weak link name, so that
-;; spelling stands for the same definition.
-(def- ir-lookup ((fns (map str IrFn)) (name str)) -> (? IrFn)
-  (or (get fns name) (get fns (cat "am_priv_" name))))
-
-;; Bind the arguments and run one defined function. The widths have to be the ones its signature wrote.
-(def- ir-env ((params (list (tuple str i64))) (args (list (tuple i64 i64))) (env (map str (tuple i64 i64))))
-  -> (? (map str (tuple i64 i64)))
-  (cond ((and (null params) (null args)) env)
-        ((or (null params) (null args) (not (= (at (car params) 1) (at (car args) 1)))) nil)
-        (t (ir-env (cdr params) (cdr args) (put env (at (car params) 0) (car args))))))
-(def- ir-run ((fns (map str IrFn)) (name str) (args (list (tuple i64 i64))) (depth i64))
-  -> (? (tuple i64 i64))
-  (let ((fn (ir-lookup fns name)))
-    (if (or (null fn) (<= depth 0)) nil
-      (let ((env (ir-env (at fn 1) args (map))))
-        (if (null env) nil (ir-block fns fn (at fn 3) "" env (map) (- depth 1) 10000))))))
-
-;; The profile predicates have to keep the signatures the leaves were written against, before any of them runs.
-(def- ir-widths ((params (list (tuple str i64)))) -> (list i64)
-  (if (null params) nil (cons (at (car params) 1) (ir-widths (cdr params)))))
-(def- predicate-signatures ((fns (map str IrFn)) (rows (list (tuple str str (list i64))))) -> (list str)
-  (if (null rows) nil
-    (let* ((row (car rows)) (fn (ir-lookup fns (at row 0))))
-      (append (unless (and (not (null fn)) (equal (at fn 0) (at row 1))
-                           (equal (ir-widths (at fn 1)) (at row 2)))
-                (cat (at row 0) " is not the " (at row 1) " predicate the leaves call"))
-              (predicate-signatures fns (cdr rows))))))
-
-;; One predicate call as a plain number, or nothing when the IR does something this interpreter will not guess at.
-(def- predicate ((fns (map str IrFn)) (name str) (args (list i64))) -> (? i64)
-  (let ((v (ir-run fns name (ir-words args) 16))) (if (null v) nil (at v 0))))
-(def- ir-words ((args (list i64))) -> (list (tuple i64 i64))
-  (if (null args) nil (cons (vec (car args) 32) (ir-words (cdr args)))))
-
-;; The profiles themselves first, so a wrong capability or view count names itself rather than hiding
-;; behind whichever event happened to drift with it.
-(def- profile-problem ((fns (map str IrFn)) (p i64)) -> (? str)
-  (cond ((> p 3) nil)
-        ((not (and (equal (predicate fns "am_profile_valid" (list p)) (if (<= p 2) 1 0))
-                   (equal (predicate fns "am_profile_cap_mask" (list p)) (cond ((<= p 1) 31) ((= p 2) 63) (t 0)))
-                   (equal (predicate fns "am_profile_view_count" (list p))
-                          (cond ((<= p 1) 12) ((= p 2) 13) (t 0)))))
-         (cat "the profile predicates do not admit profile " (str p) " the way the leaves expect"))
-        (t (profile-problem fns (+ p 1)))))
-
-;; What the old C block expected, over exactly the inputs it unrolled: profiles 0 to 3, view kinds 0 to 14,
-;; and events 0 to 20. The event sets are its bit masks.
-(def- predicate-problem ((fns (map str IrFn)) (p i64) (k i64) (ev i64)) -> (? str)
-  (cond
-    ((> p 3) nil)
-    ((> k 14) (predicate-problem fns (+ p 1) 0 0))
-    ((> ev 20) (predicate-problem fns p (+ k 1) 0))
-    (t (let* ((vok (and (<= p 2) (< k (if (= p 2) 13 12))))
-              (evs (cond ((= p 0) 124) ((= p 1) 6268) ((= k 12) 497788) (t 235644)))
-              (admitted (if (= ev 0) (predicate fns "am_profile_view_admitted" (list p k)) 0))
-              (bindable (predicate fns "am_profile_event_bindable" (list p k ev))))
-         (cond ((and (= ev 0) (not (equal admitted (if vok 1 0))))
-                (cat "am_profile_view_admitted(" (str p) ", " (str k) ") is " (str admitted)))
-               ((not (equal bindable (if (and vok (not (= (fxand (fxshr evs ev) 1) 0))) 1 0)))
-                (cat "am_profile_event_bindable(" (str p) ", " (str k) ", " (str ev) ") is " (str bindable)))
-               (t (predicate-problem fns p k (+ ev 1))))))))
-
-;; Every predicate the leaves rely on, run from the IR Clang made of the real header. A predicate this
-;; interpreter cannot follow reports as drift rather than passing unread.
-(def- predicate-drift ((c Tu)) -> (list str)
-  (let* ((fns (ir-functions (s/split-lines (tu-ir c)) (map)))
-         (bad (predicate-signatures fns
-                (list (vec "am_profile_valid" "i1" '(32)) (vec "am_profile_cap_mask" "i32" '(32))
-                      (vec "am_profile_view_count" "i32" '(32))
-                      (vec "am_profile_view_admitted" "i1" '(32 32))
-                      (vec "am_profile_event_bindable" "i1" '(32 32 32))))))
-    (if (not (null bad)) bad
-      (let ((problem (or (profile-problem fns 0) (predicate-problem fns 0 0 0)))) (if (null problem) nil (list problem))))))
-
 ;; The slots the leaves index by word, which the field comparison alone would let both sides move together.
 (def- slot-offset ((records (map str (map str Field))) (record str) (field str)) -> i64
   (let* ((fields (get records record)) (f (if (null fields) nil (get fields field))))
@@ -1569,7 +1139,7 @@
   (if (null names) out (name-map (cdr names) (put out (car names) t))))
 
 ;; Everything that differs between the two headers, or nothing when the layout the leaf was compiled for is the
-;; layout this build compiles and the predicates still do what the leaves expect.
+;; layout this build compiles.
 (def- drift ((c Tu) (leaf Tu) (fields i64)) -> (list str)
   (let* ((types (exceptions (type-pairs) (map))) (shared (pairs-drift c leaf (pairs) types))
          (owed (owed-macros leaf (cons "amword" (leaf-names (pairs))) (map))))
@@ -1578,15 +1148,15 @@
             (extra-records (map-keys (tu-records leaf)) (name-map (cons "amword" (leaf-names (pairs))) (map)))
             (macro-inventory leaf owed (map-keys (tu-macros leaf))) (owed-drift leaf owed (map-keys owed))
             (fixed-drift c (fixed-records)) (slot-drift c) (constant-drift c (macro-pins) (enum-pins))
-            (derived-drift c) (predicate-drift c))))
+            (derived-drift c))))
 (def- leaf-names ((rows (list (tuple str str str str)))) -> (list str)
   (if (null rows) nil (cons (at (car rows) 1) (leaf-names (cdr rows)))))
 
 ;; Pure checks for the readers above, on data no live compiler here can produce: the AST spellings of two Clang
-;; generations, IR a predicate should never contain, and the width macros of three standard headers. The VM
+;; generations and the width macros of three standard headers. The VM
 ;; suite runs these before its live controls, so a reader regression names itself instead of waiting for a
 ;; compiler upgrade to expose it.
-(def- self-tu ((ir str)) -> Tu (make-tu (map) (map) (map) (map) (map) nil 8 8 ir))
+(def- self-tu () -> Tu (make-tu (map) (map) (map) (map) (map) nil 8 8))
 
 ;; One typedef in the spelling at hand, as the JSON stream Clang prints.
 (def- self-ast ((inner str)) -> str
@@ -1621,47 +1191,14 @@
 (def- self-widths? ((defs (map str str)) (names (list str))) -> bool
   (or (null names) (and (verified-width? defs (car names)) (self-widths? defs (cdr names)))))
 
-;; IR with the five predicate signatures, where the capability switch answers case 1 wrongly. Clang writes no
-;; comma between arms, so this is the shape that used to lose every other one.
-(def- self-ir ((cap str)) -> str
-  (cat "define internal zeroext i1 @am_profile_valid(i32 noundef %0) #0 {\n"
-       "  %2 = icmp ule i32 %0, 2\n  ret i1 %2\n}\n"
-       "define internal i32 @am_profile_cap_mask(i32 noundef %0) #0 {\n"
-       "  switch i32 %0, label %5 [\n    i32 0, label %2\n    i32 1, label %3\n    i32 2, label %4\n  ]\n"
-       "2:\n  ret i32 31\n3:\n  ret i32 " cap "\n4:\n  ret i32 63\n5:\n  ret i32 0\n}\n"
-       "define internal i32 @am_profile_view_count(i32 noundef %0) #0 {\n"
-       "  switch i32 %0, label %5 [\n    i32 0, label %2\n    i32 1, label %2\n    i32 2, label %4\n  ]\n"
-       "2:\n  ret i32 12\n4:\n  ret i32 13\n5:\n  ret i32 0\n}\n"
-       "define internal zeroext i1 @am_profile_view_admitted(i32 noundef %0, i32 noundef %1) #0 {\n"
-       "  ret i1 false\n}\n"
-       "define internal zeroext i1 @am_profile_event_bindable(i32 noundef %0, i32 noundef %1, i32 noundef %2) #0 {\n"
-       "  ret i1 false\n}\n"))
-
-;; One small function whose body is the instruction at hand.
-(def- self-one ((body str)) -> (map str IrFn)
-  (ir-functions (s/split-lines (cat "define internal i32 @f(i32 noundef %0) #0 {\n" body "\n}\n")) (map)))
-(def- self-runs? ((body str)) -> bool
-  (not (null (ir-run (self-one body) "f" (list (vec 7 32)) 16))))
-
-;; One binary instruction run whole, so the operand masking and the flags Clang spells are part of the case.
-(def- self-bin ((text str)) -> (? (tuple i64 i64))
-  (ir-run (self-one (cat "  %2 = " text "\n  ret i32 %2")) "f" (list (vec 7 32)) 16))
-(def- self-poison? ((texts (list str))) -> bool
-  (or (null texts) (and (null (self-bin (car texts))) (self-poison? (cdr texts)))))
-
-;; One function taking a bare pointer, which no predicate may treat as memory it allocated.
-(def- self-ptr ((body str)) -> (? (tuple i64 i64))
-  (ir-run (ir-functions (s/split-lines (cat "define internal i32 @f(ptr noundef %0) #0 {\n" body "\n}\n")) (map))
-          "f" (list (vec 0 0)) 16))
-
 ;; Expressions a macro table has to refuse whole, each planted as the same macro in turn.
 (def- self-refused? ((defs (map str str)) (texts (list str))) -> bool
   (or (null texts)
       (and (null (macro-value (put defs "X" (car texts)) "X")) (self-refused? defs (cdr texts)))))
 
-;; The macro-table and IR edges a live compiler would let a looser reader misread: paste operands that are not
-;; references, the long ladder for each base, a debug width no size macro can move, a width macro behind an
-;; object alias, and a select that names a pointer.
+;; The macro-table edges a live compiler would let a looser reader misread: paste operands that are not
+;; references, the long ladder for each base, a debug width no size macro can move, and a width macro behind
+;; an object alias.
 (def- self-reader-checks ((names (list str))) -> (list (tuple str bool))
   (list
         (self-check "a paste operand is not a macro reference"
@@ -1702,13 +1239,7 @@
                     (null (macro-value (put (put table "P" "(") "X" "INT64_C P 1)") "X"))
                     (null (macro-value (put (put (put (put table "W" "INT64_C(") "K" "1") "KL" "99")
                                             "X" "W K)") "X"))
-                    (equal (macro-value (put (put table "W" "INT64_C(1)") "X" "W") "X") 1))))
-        (self-check "select ptr is not an integer"
-             (and (not (self-runs? (cat "  %2 = alloca i32, align 4\n  %3 = alloca i32, align 4\n"
-                                        "  %4 = icmp eq i32 %0, 0\n"
-                                        "  %5 = select i1 %4, ptr %2, ptr %3\n  ret i32 %5")))
-                  (self-runs? (cat "  %4 = icmp eq i32 %0, 0\n"
-                                   "  %5 = select i1 %4, i32 1, i32 2\n  ret i32 %5"))))))
+                    (equal (macro-value (put (put table "W" "INT64_C(1)") "X" "W") "X") 1))))))
 
 ;; Every pure check, by name, so a failure says which reader broke.
 (def- self-check ((name str) (ok any)) -> (tuple str bool) (vec name (if ok t nil)))
@@ -1733,60 +1264,12 @@
                          (map "f()" "(x) x ## L x" "K" "7") 16))
          (widths (self-table "new" 8 names (map)))
          (c (make-tu (map) (put (map "__BYTE_ORDER__" "4321" "__ORDER_LITTLE_ENDIAN__" "1234") (long-key) "8")
-                     (map) (map) (map) nil 8 8 "")))
+                     (map) (map) (map) nil 8 8)))
     (append
       (list (self-check "older AST ElaboratedType" (equal (get (at ast21 1) "AmX") "r1"))
             (self-check "newer AST RecordType" (equal (get (at ast23 1) "AmX") "r1"))
             (self-check "wrapped AST RecordType" (equal (get (at ast-wrapped 1) "AmX") "r1"))
             (self-check "unowned AST RecordType" (not (has (at ast-unowned 1) "AmX")))
-            (self-check "switch case 1 in predicate-drift"
-                 (not (null (predicate-drift (self-tu (self-ir "999"))))))
-            (self-check "switch arms all match"
-                 (let ((fns (ir-functions (s/split-lines (self-ir "31")) (map))))
-                   (and (equal (predicate fns "am_profile_cap_mask" (list 0)) 31)
-                        (equal (predicate fns "am_profile_cap_mask" (list 1)) 31)
-                        (equal (predicate fns "am_profile_cap_mask" (list 2)) 63)
-                        (equal (predicate fns "am_profile_cap_mask" (list 3)) 0))))
-            (self-check "add nsw overflow" (not (self-runs? "  %2 = add nsw i32 2147483647, 1\n  ret i32 %2")))
-            (self-check "shl nsw overflow" (not (self-runs? "  %2 = shl nsw i32 1073741824, 1\n  ret i32 %2")))
-            (self-check "add nuw overflow" (not (self-runs? "  %2 = add nuw i32 -1, 1\n  ret i32 %2")))
-            (self-check "exact udiv" (not (self-runs? "  %2 = udiv exact i32 7, 2\n  ret i32 %2")))
-            (self-check "exact lshr" (not (self-runs? "  %2 = lshr exact i32 7, 1\n  ret i32 %2")))
-            (self-check "shift past width" (not (self-runs? "  %2 = shl i32 1, 32\n  ret i32 %2")))
-            (self-check "shift flags at the fixnum boundary"
-                 (and (self-poison? '("shl nsw i32 1073741824, 31" "shl nsw i32 2147483647, 31"
-                                      "shl nuw i32 2147483648, 31" "shl nuw i32 2147483649, 31"
-                                      "shl nsw i32 1, 31" "shl nuw i32 3, 31"))
-                      (equal (self-bin "shl nsw i32 -1, 31") (vec 2147483648 32))
-                      (equal (self-bin "shl nuw i32 1, 31") (vec 2147483648 32))
-                      (equal (self-bin "shl i32 1073741824, 31") (vec 0 32))))
-            (self-check "arithmetic shift keeps the sign"
-                 (and (equal (self-bin "ashr i32 -2147483648, 31") (vec 4294967295 32))
-                      (equal (self-bin "ashr i32 -7, 1") (vec 4294967292 32))
-                      (equal (self-bin "ashr i32 7, 1") (vec 3 32))))
-            (self-check "wrapping and flagged products"
-                 (and (equal (self-bin "mul nsw i32 -1, 2") (vec 4294967294 32))
-                      (equal (self-bin "mul nsw i32 -2, -3") (vec 6 32))
-                      (equal (self-bin "mul i32 65536, 65536") (vec 0 32))
-                      (equal (self-bin "mul nsw i32 -2147483648, 1") (vec 2147483648 32))
-                      (self-poison? '("mul nuw i32 65536, 65536" "mul nsw i32 -2147483648, -1"
-                                      "mul nsw i32 -2147483648, -2147483648" "mul nsw i32 65536, 32768"))))
-            (self-check "a pointer parameter is not local memory"
-                 (and (null (self-ptr "  %2 = load i32, ptr %0, align 4\n  ret i32 %2"))
-                      (null (self-ptr "  store i32 1, ptr %0, align 4\n  ret i32 0"))
-                      (equal (ir-run (self-one (cat "  %2 = alloca i32, align 4\n"
-                                                    "  store i32 7, ptr %2, align 4\n"
-                                                    "  %3 = load i32, ptr %2, align 4\n  ret i32 %3"))
-                                     "f" (list (vec 7 32)) 16)
-                             (vec 7 32))))
-            (self-check "global store"
-                 (not (self-runs? "  store i32 1, ptr @g_side_effect, align 4\n  ret i32 0")))
-            (self-check "global load" (not (self-runs? "  %2 = load i32, ptr @g, align 4\n  ret i32 %2")))
-            (self-check "volatile store"
-                 (not (self-runs? "  %2 = alloca i32, align 4\n  store volatile i32 1, ptr %2, align 4\n  ret i32 0")))
-            (self-check "atomic load"
-                 (not (self-runs? (cat "  %2 = alloca i32, align 4\n  store i32 1, ptr %2, align 4\n"
-                                       "  %3 = load atomic i32, ptr %2 acquire, align 4\n  ret i32 %3"))))
             (self-check "placemarker keeps neighbours apart"
                  (if (null place) nil (equal (at place 0) (list "7" "L"))))
             (self-check "raw only beside paste"
@@ -1833,8 +1316,8 @@
             (self-check "stale type entry" (not (null (stale '("AmApp.profile") (map)))))
             (self-check "extra leaf record"
                  (not (null (extra-records '("amspare") (name-map '("amword") (map))))))
-            (self-check "word slots moved" (not (null (slot-drift (self-tu "")))))
-            (self-check "big-endian target" (not (null (word-drift c (self-tu ""))))))
+            (self-check "word slots moved" (not (null (slot-drift (self-tu)))))
+            (self-check "big-endian target" (not (null (word-drift c (self-tu))))))
       (self-reader-checks names) (self-tables names '("old" "new" "glibc") '(4 8)))))
 
 ;; All ten width macros in each standard header's spelling, on both long widths.
@@ -1860,12 +1343,12 @@
   (let* ((args (cdr (sys-argv))) (fields (if (>= (len args) 3) (s/parse-int-strict (at args 2)) nil)))
     (cond ((equal args '("--self-test"))
            (let* ((rows (self-checks)) (bad (self-failures rows)))
-             (if (null bad) (progn (print (cat "vm pins self-test: " (str (len rows)) " pure AST, IR and macro-table checks pass")) 0)
+             (if (null bad) (progn (print (cat "vm pins self-test: " (str (len rows)) " pure AST and macro-table checks pass")) 0)
                (progn (print-err (cat "vm pins self-test failed: " (s/join-nonempty bad ", "))) 1))))
           ((or (< (len args) 5) (not (equal (at args 3) "--")) (null fields))
            (progn (print-err "usage: check_vm_pins.aln C_HEADER LEAF_HEADER FIELD_COUNT -- CLANG [FLAGS...]") 2))
           (t (let* ((argv (cdr (cdr (cdr (cdr args)))))
              (bad (drift (c-tu argv (car args)) (leaf-tu argv (cadr args)) fields)))
         (if (null bad)
-          (progn (print "vm pins: every shared and fixed record, emitted macro, constant and profile predicate agrees") 0)
+          (progn (print "vm pins: every shared and fixed record, emitted macro and constant agrees") 0)
           (progn (print-err (cat "vm pin drift:\n  " (s/join-nonempty bad "\n  "))) 1)))))))

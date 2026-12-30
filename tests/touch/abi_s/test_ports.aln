@@ -218,9 +218,8 @@
     (must (list "cp" (nth 4 objects) (cat dir "/rt.o")))
     (c-helpers dir cc)
     (controls dir cc abi dev)
-    ;; The same contracts against helpers compiled without a byte order, which is the branch a non-GNU compiler
-    ;; or a big-endian target takes: the wire loads assemble their bytes in standard C11 there. The Mach-O syntax
-    ;; check covers the other object format, where no ELF label could stand in for a declaration.
+    ;; The same contracts against helpers compiled without a byte order, which is what a non-GNU compiler or a
+    ;; big-endian target hands the header. The Mach-O syntax check covers the other object format.
     (let ((helpers (c-helpers-as dir cc "c-helpers-portable" (list "-U__BYTE_ORDER__")))
           (bin (cat dir "/phase0-portable")))
       (must (list cc "--target=arm64-apple-ios17.0" "-ffreestanding" "-nostdlibinc" "-std=c11" "-Wall" "-Wextra"
@@ -229,7 +228,7 @@
       (must (list cc (cat dir "/test.o") (cat dir "/codec.o") (cat dir "/rt.o") (cat dir "/core_codec.o")
                   abi helpers dev "-o" bin))
       (must (list bin))
-      (print "[PASS] Phase 0 portable byte-assembly control and Mach-O header object"))
+      (print "[PASS] Phase 0 portable header control and Mach-O header object"))
     (+ (phase-faults dir cc dev)
        (codec-faults dir cc abi dev
          (list (list "utf8-always-invalid" "(return (if (!= (utf8 p n) 0) 1 0))" "(return 0)")

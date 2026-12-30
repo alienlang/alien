@@ -183,10 +183,8 @@
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
          ;; Run the same cases with the C helpers compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0,
-         ;; and -fno-builtin keeps the loops): the hosted build above takes the compiler-builtin path of the memory helpers, so
-         ;; only this leg exercises the real freestanding copy and fill byte loops. The direct am_memset and
-         ;; am_memcpy cases reach them, because the arena cases call the Typed Alien-S adapters in both legs, and the
-         ;; move cases reach the codec leaf in both.
+         ;; and -fno-builtin leaves the header nothing to lean on), so the inline helpers emitted C11 calls
+         ;; can't quietly grow a hosted dependency.
          (free-bin (cat dir "/phase0-c-free"))
          (f8 (cond
                ((not c?) 0)
@@ -194,16 +192,13 @@
                (t (let ((hf (build-c-helpers cc dir t)))
                     (cond ((null hf) 1)
                           (t (run "Phase 0 C11 freestanding contract compile"
-                               ;; The freestanding header declares the codec leaf's move rather than defining one, so
-                               ;; the header side of the cases names that leaf in this ELF link.
                                (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-ffreestanding" "-fno-builtin"
-                                             "-Wl,--defsym=c_am_memmove=am_memmove"
                                              p0-o auth stub hf)
                                        (test-abi dir '("phase0")) (list "-o" free-bin)))))))))
          (f9 (cond
                ((not c?) 0)
-               ((= f8 0) (run "Phase 0 C11 contracts (freestanding byte loop)" (list free-bin)))
+               ((= f8 0) (run "Phase 0 C11 contracts (freestanding helpers)" (list free-bin)))
                (t 1)))
          (f5 (run "Phase 0 protocol codegen drift check"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "lib/touch/gen_proto_ids.aln" "--check")))
@@ -2051,7 +2046,7 @@
         (s/contains obj (cat z "memcmp" z)) (s/contains obj (cat z "_memcmp" z))
         (s/contains obj (cat z "memmove" z)) (s/contains obj (cat z "_memmove" z)))))
 
-;; Verify -Os AOT-only C11 builds (default, -DAM_NATIVE_OUTLINE_HELPERS, and mixed -O2/-Os link) under -Wmissing-prototypes.
+;; Verify -Os AOT-only C11 builds (default and mixed -O2/-Os link) under -Wmissing-prototypes.
 (def- aot-only-os-gate ((dir str) (cc str) (core-ios (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((base (list cc "-std=c11" "-Wall" "-Wextra" "-Wmissing-prototypes" "-Werror"
                      "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
@@ -2064,18 +2059,12 @@
          (abi-os (abi/objects-opt '("release" "aot-only" "ios") (dbm-host-alien-target) dir "-Os"))
          (srcs (cons aln-os (append core-ios abi-os)))
          (b-os (cat dir "/test-ambs-aot-os"))
-         (b-ol (cat dir "/test-ambs-aot-os-outline"))
          (b-mx (cat dir "/test-ambs-aot-mixed"))
          (c1 (if (= c-aln 0)
                (run "Compile -Os AOT-only iOS host + am_ambp_stream"
                  (append base (cons "-Os" (append srcs (list "-lm" "-o" b-os)))))
                1))
          (r1 (if (= c1 0) (run "Run -Os AOT-only iOS host + am_ambp_stream" (list b-os)) c1))
-         (c2 (if (= c-aln 0)
-               (run "Compile -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host"
-                 (append base (cons "-Os" (cons "-DAM_NATIVE_OUTLINE_HELPERS" (append srcs (list "-lm" "-o" b-ol))))))
-               1))
-         (r2 (if (= c2 0) (run "Run -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host" (list b-ol)) c2))
          (c3b (if (= c-aln 0)
                 (run "Link mixed -O2 core + -Os caller AOT-only binary"
                      (append base (cons "-O2" srcs) (list "-lm" "-o" b-mx)))
@@ -2106,7 +2095,7 @@
                   1)
                 0))
              (t c4))))
-    (+ r1 (+ r2 (+ r3 r4)))))
+    (+ r1 (+ r3 r4))))
 
 ;; Compiles and runs zero-VM AOT-only C11 and pure-Alien ambp_stream suites plus the -Os gate.
 (def- ambp-stream-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)

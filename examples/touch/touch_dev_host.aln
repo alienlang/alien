@@ -120,7 +120,7 @@
   (def- hex-nib ((n i64)) -> i64
     (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
 
-  ;; Format little-endian 8-byte schema hash prefix as 16-char lowercase hex matching C schema_hex(am_rd_u64).
+  ;; Format little-endian 8-byte schema hash prefix as 16-char lowercase hex matching the reload leaf.
   (def- schema-hash8->hex-loop ((h8 str) (i i64) (out !u8-vec)) -> str
     (if (fx< i 0)
       (bytes-from-tvec out 0 16)

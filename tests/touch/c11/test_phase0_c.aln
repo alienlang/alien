@@ -42,31 +42,16 @@
 ;; Real C helpers built from the shipped headers alone: the driver compiles
 ;; them with -Dstatic= -Dinline= and prefixes every symbol with c_, so one
 ;; link carries both sides and each case below checks both. Helpers that later
-;; header cleanups remove (add, sub, wire stores, i64 wire words, u16 writer, memcmp,
-;; codepoint count, HMAC, arena objects, fixnum decoding, retired admission, range and
-;; property-default helpers) have no C side and keep adapter-only coverage. The bump arenas and checked
+;; header cleanups remove (add, sub, wire loads and stores, memory copy and fill, constant-time
+;; compare, UTF-8, HMAC, arena objects, fixnum decoding, profile admission, range and
+;; property-default helpers) have no C side and keep adapter or shipped-leaf coverage. The bump arenas and checked
 ;; objects live in am_rt_leaf_s.als now, so the adapters above join the shipped bodies instead.
 (extern-c c-in-range "c_am_i_mob_in_range" ((x i64)) -> bool)
 (extern-c c-clamp "c_am_clamp_i64" ((x i64) (lo i64) (hi i64)) -> i64)
 (extern-c c-val-from "c_am_val_from_i59" ((x i64)) -> u64)
 (extern-c c-val-truthy "c_am_val_truthy" ((v u64)) -> bool)
 (extern-c c-val-from-bool "c_am_val_from_bool" ((b i32)) -> u64)
-(extern-c c-rd-u16 "c_am_rd_u16" ((p c-ptr)) -> u32)
-(extern-c c-rd-u32 "c_am_rd_u32" ((p c-ptr)) -> u32)
-(extern-c c-rd-u64 "c_am_rd_u64" ((p c-ptr)) -> u64)
-(extern-c c-rd-i32 "c_am_rd_i32" ((p c-ptr)) -> i32)
 (extern-c c-u64-to-i64 "c_am_u64_to_i64" ((u u64)) -> i64)
-(extern-c c-ct-memeq "c_am_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> bool)
-(extern-c c-utf8-valid "c_am_utf8_valid" ((s c-ptr) (n u64)) -> bool)
-(extern-c c-hdr-memcpy "c_am_memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
-(extern-c c-hdr-memmove "c_am_memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
-(extern-c c-hdr-memset "c_am_memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
-(extern-c c-prof-valid "c_am_profile_valid" ((p u32)) -> bool)
-(extern-c c-prof-views "c_am_profile_view_count" ((p u32)) -> u32)
-(extern-c c-prof-view-ok "c_am_profile_view_admitted" ((p u32) (k u32)) -> bool)
-(extern-c c-prof-ev "c_am_profile_event_admitted" ((p u32) (e u32)) -> bool)
-(extern-c c-prof-bind "c_am_profile_event_bindable" ((p u32) (k u32) (e u32)) -> bool)
-(extern-c c-prof-caps "c_am_profile_cap_mask" ((p u32)) -> u32)
 
 ;; Fail-closed assertion.
 (def- need! ((ok bool) (msg str)) -> i64 !io
@@ -202,16 +187,12 @@
          (wdyw (mk-str-buf "what do ya want for nothing?")))
     (need! (and (fx= (p0-ct-memeq 0 0 0) 1) (fx= (p0-ct-memeq abc abc 3) 1)
                 (fx= (p0-ct-memeq abc b1 2) 0) (fx= (p0-ct-memeq abc abz 2) 1) (fx= (p0-ct-memeq abc abz 3) 0)) "constant-time compare accepts equality and rejects mismatch")
-    (need! (and (c-ct-memeq 0 0 0) (c-ct-memeq abc abc 3)
-                (not (c-ct-memeq abc b1 2)) (c-ct-memeq abc abz 2) (not (c-ct-memeq abc abz 3))) "constant-time compare C")
     (need! (and (fx= (p0-utf8-valid s-nul 7) 1) (fx= (p0-utf8-cps s-nul 7) 4)) "utf8 valid")
-    (need! (and (c-utf8-valid s-nul 7) (not (c-utf8-valid b1 2))) "utf8 valid C")
     (need! (and (fx= (p0-utf8-valid b1 2) 0) (fx= (p0-utf8-valid b2 3) 0) (fx= (p0-utf8-valid b3 3) 0)) "utf8 bad")
-    (need! (and (not (c-utf8-valid b2 3)) (not (c-utf8-valid b3 3))) "utf8 bad C")
     (p0-sha256 abc 3 dig)
     (need! (fx= (p0-ct-memeq dig exp-sha 32) 1) "sha256")
     (s-sha256 abc 3 dig)
-    (need! (c-ct-memeq dig exp-sha 32) "sha256 leaf")
+    (need! (fx= (p0-ct-memeq dig exp-sha 32) 1) "sha256 leaf")
     (p0-hmac jefe 4 wdyw 28 dig)
     (need! (fx= (p0-ct-memeq dig exp-hmac 32) 1) "hmac")
     (let ((m-ambp (abi-const "AM_MAGIC_AMBP")) (imin (abi-const "AM_I_MOB_MIN")))
@@ -219,7 +200,6 @@
       (need! (and (fx= (ffi-read-u8 buf 0) 65) (fx= (ffi-read-u8 buf 1) 77)
                   (fx= (ffi-read-u8 buf 2) 66) (fx= (ffi-read-u8 buf 3) 80)
                   (fx= (p0 "am_rd_u32" buf) m-ambp)) "wire u32")
-      (need! (fx= (c-rd-u32 buf) m-ambp) "wire u32 C")
       (p0 "am_wr_i64" buf imin)
       (need! (fx= (p0 "am_rd_i64" buf) imin) "wire i64"))
     (let ((abuf (xalloc 64)) (bad-base (xalloc 32)) (bad-used (xalloc 32)) (ok-ar (xalloc 32)))
@@ -511,7 +491,7 @@
     (p0-sha256 input (len msg) out)
     (need! (fx= (p0-ct-memeq out sha 32) 1) "sha256 two-block padding")
     (s-sha256 input (len msg) out)
-    (need! (c-ct-memeq out sha 32) "sha256 two-block padding leaf")
+    (need! (fx= (p0-ct-memeq out sha 32) 1) "sha256 two-block padding leaf")
     (p0-hmac key 131 body (len text) out)
     (need! (fx= (p0-ct-memeq out mac 32) 1) "hmac long key")
     (c-free mac) (c-free sha) (c-free out) (c-free key) (c-free body) (c-free input)
@@ -591,62 +571,31 @@
       (c-free status)
       (check-traps (cdr calls)))))
 
-;; A superset of every fill the retired C arena padding matrix reached. That matrix
-;; asked the zeroing allocator for word-aligned zero fills of 0, 8, 16 and 24 bytes, and
-;; asked the uninitialized allocator for the zero pad that finishes the word from each
-;; nonzero offset within it. This one takes every offset from 0 through 7 at every
-;; length in 0 through 8, 16 and 24, once with zero and once with 0x5a. Each case starts
-;; from poison and then checks the whole buffer, so a fill that runs short, starts late
-;; or writes past either end fails. Case k counts offsets within lengths within fills.
-(def- check-c-memset-fills ((buf int) (k i64)) -> i64 (!io !ffi)
-  (if (fx>= k 176) 0
-    (let* ((j (fx- k (fx* 88 (fx/ k 88)))) (v (fx* 90 (fx/ k 88))) (off (fxand j 7))
-           (n (nth (fxshr j 3) (list 0 1 2 3 4 5 6 7 8 16 24))))
-      (ffi-memset buf 165 64)
-      (need! (and (= (c-hdr-memset (+ buf off) v n) (+ buf off)) (filled? buf off 165)
-                  (filled? (+ buf off) n v) (filled? (+ buf (fx+ off n)) (fx- 64 (fx+ off n)) 165))
-             (cat "memset length " (str n) " at offset " (str off) " with " (str v) " C"))
-      (check-c-memset-fills buf (fx+ k 1)))))
-
-;; One move through the shipped codec leaf, or through the header helper of this leg.
-(def- move-op ((leaf bool) (d int) (src int) (n i64)) -> int !ffi
-  (if leaf (s-memmove d src n) (c-hdr-memmove d src n)))
-
-;; Both overlap directions, the same address and an empty move, for one side. The leaf also takes a long move in
-;; each direction in test-c-memory, past the words its forward copy and its backward bytes share.
-(def- check-moves ((leaf bool) (buf int) (src int) (fwd int) (tag str)) -> i64 (!io !ffi)
-  (c-hdr-memcpy buf src 19)
-  (need! (and (= (move-op leaf (+ buf 2) buf 10) (+ buf 2)) (ffi-memeq buf 0 fwd 0 19)) (cat "memmove overlap up " tag))
-  (c-hdr-memcpy buf src 19)
-  (need! (and (= (move-op leaf buf (+ buf 2) 10) buf) (ffi-memeq buf 0 src 2 10)
-              (fx= (ffi-read-u8 buf 10) 11)) (cat "memmove overlap down " tag))
-  (need! (and (= (move-op leaf buf buf 19) buf) (= (move-op leaf buf src 0) buf)) (cat "memmove same and empty " tag))
+;; Both overlap directions, the same address and an empty move, through the shipped codec leaf. The
+;; long moves below go past the words its forward copy and its backward bytes share.
+(def- check-moves ((buf int) (src int) (fwd int)) -> i64 (!io !ffi)
+  (ffi-memcpy buf src 19)
+  (need! (and (= (s-memmove (+ buf 2) buf 10) (+ buf 2)) (ffi-memeq buf 0 fwd 0 19)) "memmove overlap up leaf")
+  (ffi-memcpy buf src 19)
+  (need! (and (= (s-memmove buf (+ buf 2) 10) buf) (ffi-memeq buf 0 src 2 10)
+              (fx= (ffi-read-u8 buf 10) 11)) "memmove overlap down leaf")
+  (need! (and (= (s-memmove buf buf 19) buf) (= (s-memmove buf src 0) buf)) "memmove same and empty leaf")
   0)
 
-;; The real C memory helpers and the shipped move, including the full fill matrix above and both overlap
-;; directions. The freestanding leg links the copy and fill byte loops and names the leaf move for the header side
-;; too, so a skip planted in an am_mem.h loop fails here while the hosted builtin build stays green.
-(def- test-c-memory () -> i64 (!io !ffi)
+;; The shipped move in both overlap directions. The headers carry no copy or fill any more, because the
+;; Wasm thread leaf owns those symbols for the bridge and no C caller ever reached the byte loops.
+(def- test-leaf-memory () -> i64 (!io !ffi)
   (let* ((buf (xalloc 64)) (src (mk-bytes (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)))
          (fwd (mk-bytes (list 1 2 1 2 3 4 5 6 7 8 9 10 13 14 15 16 17 18 19))))
-    (ffi-memset buf 165 64)
-    (need! (and (= (c-hdr-memset buf 90 13) buf) (filled? buf 13 90) (fx= (ffi-read-u8 buf 13) 165)) "memset C")
-    (need! (and (= (c-hdr-memset buf 7 0) buf) (fx= (ffi-read-u8 buf 0) 90)) "memset empty C")
-    (check-c-memset-fills buf 0)
-    (ffi-memset buf 165 64)
-    (need! (and (= (c-hdr-memcpy (+ buf 3) src 19) (+ buf 3)) (ffi-memeq buf 3 src 0 19)
-                (fx= (ffi-read-u8 buf 2) 165) (fx= (ffi-read-u8 buf 22) 165)) "memcpy C")
-    (need! (and (= (c-hdr-memcpy buf src 0) buf) (fx= (ffi-read-u8 buf 0) 165)) "memcpy empty C")
-    (check-moves nil buf src fwd "C")
-    (check-moves t buf src fwd "leaf")
+    (check-moves buf src fwd)
     ;; A long leaf move each way over a counting buffer: the forward one copies whole words and the last one again,
     ;; and the backward one must not read a byte it has already written.
     (let ((long (xalloc 64)) (want (xalloc 64)))
       (fill-noise long 0 64 7)
-      (c-hdr-memcpy want long 64)
+      (ffi-memcpy want long 64)
       (need! (and (= (s-memmove (+ long 3) long 61) (+ long 3)) (ffi-memeq long 3 want 0 61)
                   (ffi-memeq long 0 want 0 3)) "memmove long overlap up leaf")
-      (c-hdr-memcpy long want 64)
+      (ffi-memcpy long want 64)
       (need! (and (= (s-memmove long (+ long 3) 61) long) (ffi-memeq long 0 want 3 61)
                   (ffi-memeq long 61 want 61 3)) "memmove long overlap down leaf")
       (need! (= (s-memmove 0 0 0) 0) "memmove null empty leaf")
@@ -661,29 +610,17 @@
     (c-free fwd) (c-free src) (c-free buf)
     0))
 
-;; Clamp, the wire loads over adapter stores, conversion, bool construction and
-;; truthiness. The port gate also runs these cases against the standard C11 byte assembly.
-(def- test-clamp-wire-vals () -> i64 (!io !ffi)
-  (let ((buf (xalloc 16)))
+;; Clamp, conversion, bool construction and truthiness, the inline helpers emitted C11 still calls.
+(def- test-clamp-vals () -> i64 (!io !ffi)
+  (progn
     (need! (and (not (c-val-truthy 1)) (not (c-val-truthy 9))
                 (c-val-truthy 17) (c-val-truthy (c-val-from 0))) "truthy C")
     (need! (and (fx= (c-clamp 5 0 10) 5) (fx= (c-clamp -3 0 10) 0) (fx= (c-clamp 30 0 10) 10)
                 (fx= (c-clamp -5 -10 -1) -5) (fx= (c-clamp -20 -10 -1) -10) (fx= (c-clamp 0 -10 -1) -1)) "clamp C")
-    (p0 "am_wr_i64" buf 578437695752307201)
-    (need! (and (fx= (ffi-read-u8 buf 0) 1) (fx= (ffi-read-u8 buf 7) 8) (= (c-rd-u64 buf) 578437695752307201)) "wire u64 C")
-    (p0 "am_wr_u32" buf 305419896)
-    (need! (and (fx= (c-rd-u16 buf) 22136) (fx= (c-rd-u32 buf) 305419896)) "wire u16 u32 C")
-    (p0 "am_wr_u32" buf 4294843840)
-    (need! (fx= (c-rd-i32 buf) -123456) "wire i32 C")
-    (p0 "am_wr_u32" buf 4294967295)
-    (need! (fx= (c-rd-i32 buf) -1) "wire i32 all ones C")
-    (p0 "am_wr_u32" buf 2147483648)
-    (need! (fx= (c-rd-i32 buf) -2147483648) "wire i32 minimum C")
-    (p0 "am_wr_u32" buf 5)
-    (need! (and (fx= (c-rd-i32 buf) 5) (fx= (c-u64-to-i64 5) 5)
+    (need! (and (fx= (c-u64-to-i64 5) 5) (= (c-u64-to-i64 9223372036854775807) 9223372036854775807)
+                (= (c-u64-to-i64 9223372036854775808) -9223372036854775808)
                 (fx= (c-u64-to-i64 18446744073709551615) -1)) "convert C")
     (need! (and (= (c-val-from-bool 1) 17) (= (c-val-from-bool 0) 9)) "from bool C")
-    (c-free buf)
     0))
 
 ;; Check every prop i32 boundary against the shipped leaf and the canonical Alien predicate.
@@ -732,22 +669,46 @@
       (need! (= (p/am-prop-i32-default id) (frozen-prop-default id)) (cat "property default registry " (str id)))
       (check-prop-defaults (+ id 1)))))
 
+;; The profile matrix check_vm_pins.aln used to run over the C predicates, kept whole for the adapter
+;; tables and for touch.proto_ids itself: profiles 0 to 3, view kinds 0 to 14 and events 0 to 20, against
+;; independent bit masks. The adapter tables come from the registry, so checking either side against the
+;; other alone wouldn't prove anything now that the C copy is gone.
+(def- check-profile-matrix ((prof i64) (k i64) (ev i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx> prof 3) 0)
+    ((fx> k 14) (check-profile-matrix (fx+ prof 1) 0 0))
+    ((fx> ev 20) (check-profile-matrix prof (fx+ k 1) 0))
+    (t (let* ((vok (and (fx<= prof 2) (fx< k (if (fx= prof 2) 13 12))))
+              (binds (cond ((fx= prof 0) 124) ((fx= prof 1) 6268) ((fx= k 12) 497788) (t 235644)))
+              (want-bind (and vok (not (fx= (fxand (fxshr binds ev) 1) 0))))
+              (events (nth prof (list 1022 31742 1047550 0)))
+              (want-ev (not (fx= (fxand (fxshr events ev) 1) 0))))
+         (if (and (fx= k 0) (fx= ev 0))
+           (need! (and (equal (p0 "am_profile_valid" prof) (fx<= prof 2)) (equal (p/am-profile-valid-p prof) (fx<= prof 2))
+                       (fx= (p0 "am_profile_cap_mask" prof) (nth prof (list 31 31 63 0)))
+                       (fx= (p/am-profile-cap-mask prof) (nth prof (list 31 31 63 0)))
+                       (fx= (p0 "am_profile_view_count" prof) (nth prof (list 12 12 13 0)))
+                       (fx= (p/am-profile-view-count prof) (nth prof (list 12 12 13 0))))
+                  (cat "profile " (str prof)))
+           nil)
+         (need! (and (equal (p0 "am_profile_view_admitted" prof k) vok) (equal (p/am-profile-view-admitted-p prof k) vok)
+                     (equal (p0 "am_profile_event_admitted" prof ev) want-ev)
+                     (equal (p/am-profile-event-admitted-p prof ev) want-ev)
+                     (equal (p0 "am_profile_event_bindable" prof k ev) want-bind)
+                     (equal (p/am-profile-event-bindable-p prof k ev) want-bind))
+                (cat "profile matrix " (str prof) " " (str k) " " (str ev)))
+         (check-profile-matrix prof k (fx+ ev 1))))))
+
 ;; Verify protocol profile admission matrices and UI_V1 constants.
 (def- test-profiles-and-ui-v1 () -> i64 (!io !ffi)
   (progn
     (need! (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_SCALE_Q8")) 256) "scale default")
     (need! (and (p0 "am_profile_valid" 0) (p0 "am_profile_valid" 1)
                 (p0 "am_profile_valid" 2) (not (p0 "am_profile_valid" 3))) "profile_valid")
-    (need! (and (c-prof-valid 0) (c-prof-valid 1)
-                (c-prof-valid 2) (not (c-prof-valid 3))) "profile_valid C")
     (need! (and (fx= (p0 "am_profile_view_count" 0) 12) (fx= (p0 "am_profile_view_count" 1) 12)
                 (fx= (p0 "am_profile_view_count" 2) 13)) "view_count")
-    (need! (and (fx= (c-prof-views 0) 12) (fx= (c-prof-views 1) 12)
-                (fx= (c-prof-views 2) 13)) "view_count C")
     (need! (and (not (p0 "am_profile_view_admitted" 0 12)) (not (p0 "am_profile_view_admitted" 1 12))
                 (p0 "am_profile_view_admitted" 2 12)) "native_admitted")
-    (need! (and (not (c-prof-view-ok 0 12)) (not (c-prof-view-ok 1 12))
-                (c-prof-view-ok 2 12)) "native_admitted C")
     (need! (and (p0 "am_profile_prop_i32_admitted" 0 17) (not (p0 "am_profile_prop_i32_admitted" 0 18))
                 (p0 "am_profile_prop_i32_admitted" 1 22) (not (p0 "am_profile_prop_i32_admitted" 1 23))
                 (p0 "am_profile_prop_i32_admitted" 2 30) (p0 "am_profile_prop_i32_admitted" 2 31)
@@ -766,29 +727,18 @@
     (need! (and (not (p0 "am_profile_event_admitted" 0 10)) (not (p0 "am_profile_event_bindable" 0 0 10))
                 (not (p0 "am_profile_event_admitted" 1 10)) (not (p0 "am_profile_event_bindable" 1 0 10))
                 (not (p0 "am_profile_event_admitted" 2 10)) (not (p0 "am_profile_event_bindable" 2 0 10))) "hole10")
-    (need! (and (not (c-prof-ev 0 10)) (not (c-prof-bind 0 0 10))
-                (not (c-prof-ev 1 10)) (not (c-prof-bind 1 0 10))
-                (not (c-prof-ev 2 10)) (not (c-prof-bind 2 0 10))) "hole10 C")
     (need! (and (p0 "am_profile_event_admitted" 0 9) (not (p0 "am_profile_event_admitted" 0 11))
                 (p0 "am_profile_event_admitted" 1 14) (not (p0 "am_profile_event_admitted" 1 15))
                 (p0 "am_profile_event_admitted" 2 19) (not (p0 "am_profile_event_admitted" 2 20))) "ev_admitted")
-    (need! (and (c-prof-ev 0 9) (not (c-prof-ev 0 11))
-                (c-prof-ev 1 14) (not (c-prof-ev 1 15))
-                (c-prof-ev 2 19) (not (c-prof-ev 2 20))) "ev_admitted C")
     (need! (and (not (p0 "am_profile_event_admitted" 0 19)) (not (p0 "am_profile_event_admitted" 1 19))
                 (not (p0 "am_profile_event_bindable" 2 0 19)) (not (p0 "am_profile_event_bindable" 2 12 19))) "lifecycle")
-    (need! (and (not (c-prof-ev 0 19)) (not (c-prof-ev 1 19))
-                (not (c-prof-bind 2 0 19)) (not (c-prof-bind 2 12 19))) "lifecycle C")
     (need! (and (not (p0 "am_profile_event_bindable" 2 0 18)) (p0 "am_profile_event_bindable" 2 12 18)
                 (p0 "am_profile_event_bindable" 2 7 15) (not (p0 "am_profile_event_bindable" 1 7 15))) "bindable")
-    (need! (and (not (c-prof-bind 2 0 18)) (c-prof-bind 2 12 18)
-                (c-prof-bind 2 7 15) (not (c-prof-bind 1 7 15))) "bindable C")
     (need! (and (not (p0 "am_profile_effect_admitted" 0 6)) (not (p0 "am_profile_effect_admitted" 1 6))
                 (p0 "am_profile_effect_admitted" 2 6)) "eff")
     (need! (and (fx= (p0 "am_profile_cap_mask" 0) 31) (fx= (p0 "am_profile_cap_mask" 1) 31)
                 (fx= (p0 "am_profile_cap_mask" 2) 63)) "cap_mask")
-    (need! (and (fx= (c-prof-caps 0) 31) (fx= (c-prof-caps 1) 31)
-                (fx= (c-prof-caps 2) 63)) "cap_mask C")
+    (check-profile-matrix 0 0 0)
     (check-admission-ids 0 0)
     (check-prop-ranges
       (list (vec 1 -2147483648 2147483647) (vec 2 -2147483648 2147483647) (vec 3 16 4096) (vec 4 100 900)
@@ -815,8 +765,8 @@
         "AM_BP_SCROLL_RESTORE" "AM_PROP_SCROLL_CONTENT_H" "AM_PROP_TEST_ID"
         "AM_MAX_PRESENT_DEPTH")
       (progn
-        (test-c-memory)
-        (test-clamp-wire-vals)
+        (test-leaf-memory)
+        (test-clamp-vals)
         (test-provenance)
         (test-spaces)
         (test-i-mob-and-amval)

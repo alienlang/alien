@@ -33,7 +33,7 @@
   (def bc-err-code ((r BcResult)) -> i64 (match r ((BcOk _) 0) ((BcErr code _) code)))
   ;; Extract diagnostic message from BcErr (returns empty string on BcOk).
   (def bc-err-msg ((r BcResult)) -> str (match r ((BcOk _) "") ((BcErr _ msg) msg)))
-  ;; Compute 32-byte raw SHA-256 digest matching ext/touch/core/am_mem.h am_sha256.
+  ;; Compute 32-byte raw SHA-256 digest matching the codec leaf (am_sha256).
   (def bc-sha256 ((data str)) -> str (sha256 data))
   ;; Encode ABC instruction word: [op:8][a:8][b:8][c:8].
   (def- enc-abc ((op i64) (a i64) (b i64) (c i64)) -> i64

@@ -1,4 +1,4 @@
-;;; tests/touch/c11/app_symbols.als -- Strong functions an app may own under the names of shared or retired engine helpers.
+;;; tests/touch/c11/app_symbols.als -- Strong functions an app may own under the names of retired engine helpers.
 ;;; Each answer is wrong for the engine, so a link that lets one replace the engine's helper fails its contract tests.
 
 ;; Accepts every byte string, valid UTF-8 or not.
