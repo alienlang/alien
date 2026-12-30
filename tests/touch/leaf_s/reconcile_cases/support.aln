@@ -40,7 +40,7 @@
   ;; canonical Alien-S layouts below, not a second dump of the legacy C mirror.
   (def records ((cc (list str)) (tgt str) (core str) (h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                     "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-DAM_LAYOUT_PINS" "-ffreestanding" "-fsyntax-only"
+                     "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-ffreestanding" "-fsyntax-only"
                      "-DAmTreeHdr=LegacyTreeHdr" "-DAmTNode=LegacyTNode"
                      (cat "-I" core) "-include" h "-Xclang" "-fdump-record-layouts" (cat core "/am_runtime.c"))))
 

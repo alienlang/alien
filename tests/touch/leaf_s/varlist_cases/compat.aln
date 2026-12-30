@@ -1,10 +1,10 @@
-;;; Independent regression oracles for the narrow C ABI still used by the host adapters.
+;;; Independent regression oracles for the narrow C ABI still used by the host adapters, and the drift mutants that
+;;; prove the layout pins in ext/touch/core/check_layout_pins.aln still fail closed.
 (module varlist_cases.compat
   (import sh :as sh)
   (import str :as s)
-  (import core_layout_header :as layout)
   (import touch.proto_ids :as p)
-  (import layout_cases.support :only (need-run subdir))
+  (import layout_cases.support :only (need-run subdir source compile-leaf))
   (import pure_drivers.harness :as h)
   (export header public-protos check-pins)
 
@@ -15,64 +15,504 @@
   (def public-protos ((cc str)) -> str (!exec !io)
     (need-run (list cc "-std=c11" "-E" "-P" "-Iext/touch/core" (header)) 0))
 
-  ;; Spell repeated signedness and constant drifts once. Pin tuples are (old header, new header, added definitions).
+  ;; The headers the narrow one reaches, copied together so a mutant edits a private core and nothing else.
+  (def- core-headers () -> (list str)
+    '("am_mem.h" "am_protocol.h" "am_aot_rt.h" "am_runtime.h" "am_layout_v2.h"))
+
+  ;; One run of the production verifier, with Clang carrying the target and include path of the headers at hand.
+  (def- verifier ((cc str) (triple str) (include str) (c str) (leaf str) (strict bool)) -> (list str)
+    (append (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/check_layout_pins.aln" c leaf "--" cc
+                  (cat "--target=" triple) "-std=c11" "-ffreestanding")
+            (if strict (list "-Wall" "-Wextra" "-Werror") (list "-w"))
+            (list (cat "-I" include))))
+
+  ;; Spell repeated signedness drifts once. A mutant is (file, old text, new text), and "leaf" names the emitted
+  ;; leaf header rather than a header of the copied core.
   (def- signedness ((old str) (new str) (names (list str))) -> (list (tuple str str str))
-    (if (null names) nil (cons (vec (cat old (car names)) (cat new (car names)) "") (signedness old new (cdr names)))))
+    (if (null names) nil
+      (cons (vec "am_layout_v2.h" (cat old (car names)) (cat new (car names))) (signedness old new (cdr names)))))
 
-  ;; Each entry in the flat name/value table changes one public constant after the header has been read.
-  (def- constants ((undef bool) (xs (list str))) -> (list (tuple str str str))
-    (if (null xs) nil
-      (cons (vec "" "" (cat (if undef (cat "#undef " (car xs) "\n") "") "#define " (car xs) " " (cadr xs) "\n"))
-            (constants undef (cddr xs)))))
-
-  ;; Field and constant drifts. Each must break a static assertion in am_layout_v2.h.
-  (def- pin-mutants () -> (list (tuple str str str))
-    (append (list (vec "int32_t *heights;" "uint32_t *heights;" "") (vec "int64_t *bit;" "uint64_t *bit;" "")
-                  (vec "typedef struct {\n    int32_t *heights;" "typedef struct __attribute__((packed)) {\n    int32_t *heights;" ""))
-            (signedness "uint32_t " "int32_t " '("cap; " "count; " "first_idx;" "end_idx;"))
+  ;; The varlist records themselves, which the header still asserts for every native caller: the drifts this
+  ;; suite has always planted, and a field that went missing. Clang refuses each one before the script compares
+  ;; anything, so these cases expect that assertion rather than drift.
+  (def- varlist-mutants () -> (list (tuple str str str))
+    (append (list (vec "am_layout_v2.h" "int32_t *heights;" "uint32_t *heights;")
+                  (vec "am_layout_v2.h" "int64_t *bit;" "uint64_t *bit;")
+                  (vec "am_layout_v2.h" "typedef struct {\n    int32_t *heights;"
+                       "typedef struct __attribute__((packed)) {\n    int32_t *heights;")
+                  (vec "am_layout_v2.h" "    uint32_t count;     /* active item count <= cap */\n" ""))
+            (signedness "uint32_t " "int32_t " '("cap;" "count;" "first_idx;" "end_idx;"))
             (signedness "int64_t  " "uint64_t " '("window_origin_y_q4;" "content_h_q4;" "max_scroll_q4;" "clamped_scroll_q4;"))
-            (list (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" ""))
-            (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_OK" "1"))))
+            (list (vec "am_layout_v2.h" "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;"
+                       "int64_t  max_scroll_q4;\n    int64_t  content_h_q4;"))))
 
-  ;; Protocol constants must be loaded before any planted overrides and before the compatibility header's pins.
-  (def- pin-compile ((cc str) (hdr str) (defs str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-include" "am_protocol.h" "-fsyntax-only" "-x" "c" "-")
-                 (cat defs "#include \"" hdr "\"\n")))
+  ;; The records behind them. Each case stands for a way the pins could go blind: a field widened into padding, a
+  ;; pointer or boolean that changed type under its entry in the type table, the nested viewport and effect writer
+  ;; the leaf flattened, a viewport that became an array of the same size, packed enumerations and a packed fixed
+  ;; record whose offsets survive, fields that no pin used to name at all, and bit-fields in pinned records at
+  ;; byte 0, at a later byte, and unnamed inside padding the record already had. The last three guard the names
+  ;; themselves: a widened typedef hiding behind a separate struct with the old fields, a full-width bit-field
+  ;; in the nested viewport, and a block-scope struct that leaves a pinned spelling with two layout records.
+  (def- record-mutants () -> (list (tuple str str str))
+    (list (vec "am_runtime.h" "    uint32_t bc_verify_scratch_bytes;  /* verifier scratch */"
+               "    uint32_t bc_verify_scratch_bytes;  /* verifier scratch */\n    uint32_t extra;")
+          (vec "am_aot_rt.h" "    uint8_t  arena_id;\n} AmArena;" "    uint16_t arena_id;\n} AmArena;")
+          (vec "am_aot_rt.h" "    int            trap;" "    uint32_t       trap;")
+          (vec "am_runtime.h" "    uint8_t        *slab;" "    uint32_t       *slab;")
+          (vec "am_runtime.h" "    bool            owns_slab;" "    uint8_t         owns_slab;")
+          (vec "am_runtime.h" "typedef struct { int32_t w, h, safe_top, safe_bot, scale," "typedef struct { uint32_t w, h, safe_top, safe_bot, scale,")
+          (vec "am_runtime.h" "typedef struct { uint8_t *buf; uint32_t cap, len, count; } AmEfWriter;" "typedef struct { uint8_t *buf; uint32_t cap, len; } AmEfWriter;")
+          (vec "am_runtime.h" "typedef struct {\n    int64_t  key;" "typedef struct __attribute__((packed)) {\n    int64_t  key;")
+          (vec "am_runtime.h" "    uint32_t node_id;" "    int32_t  node_id;")
+          (vec "am_runtime.h" "scroll_gen, last_sample_seq" "generation, last_sample_seq")
+          (vec "am_runtime.h" "    uint32_t _pad;\n} AmTreeHdr;" "    uint32_t reserved;\n} AmTreeHdr;")
+          (vec "am_runtime.h" "    int32_t  i32;" "    uint32_t i32;")
+          (vec "am_runtime.h" "uint8_t ev_kind, _pad[3];" "uint8_t ev_kind, _pad[2];")
+          (vec "am_runtime.h" "    uint16_t title_len;" "    int16_t  title_len;")
+          (vec "am_runtime.h" "uint32_t reserved; } AmWave3EnvBlock;" "int32_t reserved; } AmWave3EnvBlock;")
+          (vec "am_runtime.h" "uint32_t sample_seq, origin_gen;" "uint32_t sample_seq; int32_t origin_gen;")
+          (vec "am_runtime.h" "uint64_t words[5]; } AmMEntry;" "int64_t words[5]; } AmMEntry;")
+          (vec "am_runtime.h" "    uint32_t answered;" "    int32_t  answered;")
+          (vec "am_aot_rt.h" "    uint32_t old_gen_used;" "    int32_t  old_gen_used;")
+          (vec "am_runtime.h" "    AmViewport vp;" "    uint32_t vp[8];")
+          (vec "am_runtime.h" "typedef enum { AM_TK_STEP" "typedef enum __attribute__((packed)) { AM_TK_STEP")
+          (vec "am_runtime.h" "typedef enum { AM_TURN_IDLE" "typedef enum __attribute__((packed)) { AM_TURN_IDLE")
+          (vec "am_runtime.h" "    uint32_t magic, node_count, next_node_id;"
+               "    uint32_t magic:8;\n    uint32_t node_count, next_node_id;")
+          (vec "am_runtime.h" "    uint32_t cap;             /* buffer capacity (app->cfg.tree_snapshot_bytes) */"
+               "    uint32_t cap:8;")
+          (vec "am_runtime.h" "    uint32_t answered;\n} AmMReq;" "    uint32_t answered;\n    uint32_t :5;\n} AmMReq;")
+          (vec "am_aot_rt.h" "    uint8_t  arena_id;\n} AmArena;"
+               "    uint16_t arena_id;\n} AmArena;\nstruct AmArena { uint8_t *base; size_t cap; size_t used; uint8_t arena_id; };")
+          (vec "am_runtime.h" "typedef struct { int32_t w, h," "typedef struct { int32_t w:32; int32_t h,")
+          (vec "am_runtime.h" "typedef enum { AM_TK_STEP"
+               "static inline int am_layout_app_probe(void) { struct AmApp { int a; }; return (int)sizeof(struct AmApp); }\ntypedef enum { AM_TK_STEP")))
 
-  ;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 15 drifts.
-  (def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
-    (let* ((d (subdir dir "pin-control")) (hdr (cat d "/am_layout_v2.h")))
-      (write-file hdr (layout/c-live (read-file (header))))
-      (let ((r (pin-compile cc hdr "")))
-        (if (not (= (at r 0) 0))
-          (error (cat "ABI pin control failed on unchanged am_layout_v2.h:\n" (at r 2)))))
-      t))
+  ;; The emitted leaf header, drifted where Clang still accepts it: a wider field, a word that is not size_t, and
+  ;; the macro inventory a field without a pin would hide in.
+  (def- leaf-mutants () -> (list (tuple str str str))
+    (list (vec "leaf" "  uint8_t arena_id;\n} amarena;" "  uint16_t arena_id;\n} amarena;")
+          (vec "leaf" "  size_t bits;" "  uint64_t bits;")
+          (vec "leaf" "#define amarena_OFF_used 16\n" "")
+          (vec "leaf" "#define amvarlist_OFF_count 20\n" "#define amvarlist_OFF_count 24\n")
+          (vec "leaf" "#define word_SIZEOF 8\n" "#define word_SIZEOF 9\n")
+          (vec "leaf" "#define word_SIZEOF 8\n" "#define word_SIZEOF 8\n#define amextra_OFF_field 0\n")))
 
-  ;; Include a private copy of the header with one drift; only a static assertion may reject it.
-  (def- run-pins ((cases (list (tuple str str str))) (cc str) (dir str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
-    (if (null cases) done
-      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (layout/c-live (read-file (header))))
-             (drift (at m 0)) (copy (cat d "/am_layout_v2.h")))
-        (write-file copy (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
-        (let ((r (pin-compile cc copy (at m 2))))
-          (if (or (= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
-            (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
-        (run-pins (cdr cases) cc dir (+ done 1)))))
+  ;; The three varlist constants the header asserts beside the records. Clang refuses each moved one itself, which
+  ;; is the point of keeping them in C for native callers.
+  (def- asserted-constants () -> (list (tuple str str str))
+    (list
+                (vec "am_protocol.h" "    AM_OK = 0," "    AM_OK = 1,")
+                (vec "am_protocol.h" "    AM_ERR_INVALID = -1," "    AM_ERR_INVALID = -2,")
+                (vec "am_protocol.h" "    AM_ERR_OOM = -7," "    AM_ERR_OOM = -8,")
+          ))
 
-  ;; Lazy limits have no native caller now, so pin their canonical Alien
-  ;; values directly. A planted change in touch.proto_ids fails here.
+  ;; Every other constant the leaf repeats, moved by one in the header that defines it. The verifier has to reject each
+  ;; on its own, so no constant rides on another one's pin. The expressions at the end are ones a looser parser would
+  ;; misread as the pinned value: a factor in front of a width macro, chained and overflowing shifts, a shift
+  ;; into a sign bit, width macros holding more than one unsuffixed literal, adjacent minus signs, a literal past
+  ;; the reader, and a width macro the core redefines itself.
+  (def- constant-mutants () -> (list (tuple str str str))
+    (list
+                (vec "am_protocol.h" "#define AM_MAX_MEASURE_BATCH    512U" "#define AM_MAX_MEASURE_BATCH    513U")
+                (vec "am_protocol.h" "#define AM_AMMQ_HDR_SIZE        24U" "#define AM_AMMQ_HDR_SIZE        25U")
+                (vec "am_protocol.h" "#define AM_ROLLOVER_LIMIT       0xFFFFFF00U" "#define AM_ROLLOVER_LIMIT       0xFFFFFFFFU")
+                (vec "am_runtime.h" "#define AM_TOGGLE_W_Q4            816" "#define AM_TOGGLE_W_Q4            817")
+                (vec "am_runtime.h" "#define AM_TOGGLE_H_Q4            496" "#define AM_TOGGLE_H_Q4            495")
+                (vec "am_runtime.h" "#define AM_TREE_MAGIC   0x53544D41U" "#define AM_TREE_MAGIC   0x53544D42U")
+                (vec "am_runtime.h" "#define AM_TN_GEN_BUMP    0x02U" "#define AM_TN_GEN_BUMP    0x03U")
+                (vec "am_runtime.h" "#define AM_TN_NEW_JUMP    0x04U" "#define AM_TN_NEW_JUMP    0x05U")
+                (vec "am_runtime.h" "#define AM_TN_ROW         0x08U" "#define AM_TN_ROW         0x09U")
+                (vec "am_runtime.h" "#define AM_TN_HAS_STAGED  0x10U" "#define AM_TN_HAS_STAGED  0x11U")
+                (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS       65536U" "#define AM_VARLIST_MAX_ITEMS       65537U")
+                (vec "am_protocol.h" "    AM_ERR_FRAME_LIMIT = -8," "    AM_ERR_FRAME_LIMIT = -9,")
+                (vec "am_protocol.h" "    AM_ERR_NO_ROW_RENDERER = -12," "    AM_ERR_NO_ROW_RENDERER = -13,")
+                (vec "am_protocol.h" "    AM_ERR_DUP_KEY = -13," "    AM_ERR_DUP_KEY = -14,")
+                (vec "am_protocol.h" "    AM_STATUS_MEASURE_PENDING = 1," "    AM_STATUS_MEASURE_PENDING = 2,")
+                (vec "am_runtime.h" "AM_TURN_MEASURE = 1," "AM_TURN_MEASURE = 2,")
+                (vec "am_runtime.h" "AM_TURN_IDLE = 0, AM_TURN_MEASURE = 1," "AM_TURN_IDLE = 1, AM_TURN_MEASURE,")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT64_C(1) << 45)")
+                (vec "am_layout_v2.h" "INT64_C(1000000000)" "INT64_C(999999999)")
+                (vec "am_layout_v2.h" "INT64_C(1000000000)" "2 * INT64_C(1000000000)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT64_C(1) << 23 << 1)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(1 << 46)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT32_C(1) << 46)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(65536 << 30)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(UINT32_C(65536) << 30)")
+                (vec "am_protocol.h" "#define AM_ROLLOVER_LIMIT       0xFFFFFF00U" "#define AM_ROLLOVER_LIMIT       (0x7FFFFF80 << 1)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT64_C(1 << 10) << 36)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT64_C((1)) << 46)")
+                (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(INT64_C(1U) << 46)")
+                (vec "am_runtime.h" "#define AM_TOGGLE_W_Q4            816" "#define AM_TOGGLE_W_Q4            --816")
+                (vec "am_runtime.h" "#define AM_TOGGLE_W_Q4            816" "#define AM_TOGGLE_W_Q4            1152921504606846992")
+                (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS" "#define INT64_C(v) v\n#define AM_VARLIST_MAX_ITEMS")
+                (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS" "#undef INT64_C\n#define AM_VARLIST_MAX_ITEMS")
+                (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS" "#undef INT64_C\n#define INT64_C (int32_t)\n#define AM_VARLIST_MAX_ITEMS")
+                (vec "leaf" "#define amarena_OFF_base 0\n" "#define amarena_OFF_base UINT8_C(-0)\n")
+                (vec "leaf" "struct word {" "struct __attribute__((packed)) word {")
+                (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS" "#define AM_ERR_FRAME_LIMIT (-8)\n#define AM_VARLIST_MAX_ITEMS")
+          ))
+
+  ;; Bit-fields Clang lays out in a record nothing pins, which the reader still has to get through: named and
+  ;; unnamed, one-word and two-word types, a zero width, and both shapes at byte 0. AmLiveReloadReport isn't
+  ;; shared, fixed or nested in anything pinned, so only the reader can refuse these.
+  (def- bitfield-controls () -> (list (tuple str str str))
+    (let ((head "typedef struct AmLiveReloadReport {\n")
+          (tail "    uint32_t was_full_reset;   /* 1 iff the emitted patch had AMBP_FLAG_FULL_RESET */\n")
+          (mid "    uint32_t fields_defaulted; /* fields taken from init()'s default */\n"))
+      (list (vec "am_runtime.h" tail (cat tail "    unsigned x:3;\n"))
+            (vec "am_runtime.h" tail (cat tail "    uint32_t :5;\n"))
+            (vec "am_runtime.h" mid (cat mid "    int :0;\n"))
+            (vec "am_runtime.h" tail (cat tail "    unsigned int :5;\n"))
+            (vec "am_runtime.h" head (cat head "    unsigned x:3;\n"))
+            (vec "am_runtime.h" head (cat head "    uint32_t :5;\n")))))
+
+  ;; Headers that are still correct, spelled in ways a name-based reader gets wrong. An enumerator can take
+  ;; its value from the one before it, two helpers can each define their own block-scope struct under one
+  ;; spelling, a separate struct can share a typedef's name without changing the typedef, and a typedef can
+  ;; be redefined or shadowed inside a function without moving the record its callers use.
+  (def- header-controls () -> (list (tuple str str str))
+    (list (vec "am_runtime.h" "AM_TURN_MEASURE = 1," "AM_TURN_MEASURE,")
+          (vec "am_runtime.h" "typedef enum { AM_TK_STEP"
+               (cat "static inline int am_layout_inner_a(void) { struct TestInner { int a; };"
+                    " return (int)sizeof(struct TestInner); }\n"
+                    "static inline int am_layout_inner_b(void) { struct TestInner { long a; long b; };"
+                    " return (int)sizeof(struct TestInner); }\ntypedef enum { AM_TK_STEP"))
+          (vec "am_aot_rt.h" "} AmArena;" "} AmArena;\nstruct AmArena { int other; };")
+          (vec "am_layout_v2.h" "#define AM_VARLIST_MAX_ITEMS"
+               "typedef AmArena AmArena;\ntypedef struct AmApp AmApp;\n#define AM_VARLIST_MAX_ITEMS")
+          (vec "am_runtime.h" "typedef enum { AM_TK_STEP"
+               (cat "int am_layout_block_probe(void) { typedef struct { long other; } AmArena; AmArena x;"
+                    " x.other = 1; return (int)x.other; }\ntypedef enum { AM_TK_STEP"))))
+
+  ;; Copy the core into a private directory, one header at a time.
+  (def- copy-core ((dir str) (names (list str))) -> bool (!fs !fs-ro)
+    (if (null names) t
+      (progn (write-file (cat dir "/" (car names)) (read-file (cat "ext/touch/core/" (car names))))
+             (copy-core dir (cdr names)))))
+
+  ;; Stage one mutant in its own directory and name the job that checks it. Warnings stay off there, because a
+  ;; warning about a drifted field must not stand in for the pin that has to catch it.
+  (def- mutant-jobs ((cases (list (tuple str str str))) (cc str) (dir str) (leaf str) (triple str) (want str) (done i64))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (if (null cases) nil
+      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (copy (cat d "/leaf.h")))
+        (copy-core d (core-headers))
+        (write-file copy (read-file leaf))
+        (let ((path (if (equal (at m 0) "leaf") copy (cat d "/" (at m 0)))))
+          (write-file path (h/mutate (read-file path) (at m 1) (at m 2))))
+        (cons (vec (cat want "|" (at m 0) ": " (at m 1))
+                   (verifier cc triple d (cat d "/am_layout_v2.h") copy nil) nil "." 300)
+              (mutant-jobs (cdr cases) cc dir leaf triple want (+ done 1))))))
+
+  ;; A leaf that gains or loses a field at its source still emits a header Clang is happy with, so only the
+  ;; comparison against the C records can refuse it.
+  (def- leaf-source-jobs ((cc str) (dir str) (rows (list (tuple str str))) (done i64))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!io !exec !fs !fs-ro)
+    (if (null rows) nil
+      (let* ((d (subdir dir (cat "leaf-" (str done)))) (src (cat d "/leaf.als")) (hdr (cat d "/leaf.h")))
+        (write-file src (h/mutate (read-file (source)) (at (car rows) 0) (at (car rows) 1)))
+        (compile-leaf src "x86-64-linux" "-Os" (cat d "/leaf.o") hdr)
+        (cons (vec (cat "layout pin drift:|leaf source: " (at (car rows) 1))
+                   (verifier cc "x86_64-linux-gnu" "ext/touch/core" (header) hdr nil) nil "." 300)
+              (leaf-source-jobs cc dir (cdr rows) (+ done 1))))))
+
+  ;; Every mutant must come back the way its pin refuses it: the header's own assertion for a varlist record, and
+  ;; layout drift for everything else. A header Clang will not even inspect for some other reason proves nothing
+  ;; about the pins, so that counts as a failure here rather than as a kill.
+  (def- killed ((results (list (tuple str i64 str str i64)))) -> i64
+    (if (null results) 0
+      (let* ((r (car results)) (want (car (s/split-str (at r 0) "|"))))
+        (if (or (not (= (at r 1) 1))
+                (not (if (equal want "asserted")
+                       (or (s/contains (at r 3) "static assertion failed") (s/contains (at r 3) "no member named"))
+                       (s/contains (at r 3) want))))
+          (error (cat "layout drift was not pinned: " (at r 0) "\n" (at r 2) (at r 3))))
+        (+ 1 (killed (cdr results))))))
+
+  ;; A positive control has to come back clean. An error from the reader counts for as little here as a drift
+  ;; report would, since either one breaks a header that should pass.
+  (def- accepted ((results (list (tuple str i64 str str i64)))) -> i64
+    (if (null results) 0
+      (let ((r (car results)))
+        (if (not (= (at r 1) 0)) (error (cat "layout control didn't pass: " (at r 0) "\n" (at r 2) (at r 3))))
+        (+ 1 (accepted (cdr results))))))
+
+  ;; The untouched headers have to pass first on both pointer widths and on the Android and Apple targets the
+  ;; native packages ship, or a broken verifier could satisfy every mutant below by refusing everything.
+  (def- controls ((cc str) (dir str) (rows (list (tuple str str)))) -> str (!io !exec !fs !fs-ro)
+    (if (null rows) ""
+      (let* ((target (at (car rows) 0)) (d (subdir dir target)) (hdr (cat d "/leaf.h")))
+        (compile-leaf (source) target "-Os" (cat d "/leaf.o") hdr)
+        (need-run (verifier cc (at (car rows) 1) "ext/touch/core" (header) hdr t) 0)
+        (let ((more (controls cc dir (cdr rows))))
+          (if (equal target "x86-64-linux") hdr more)))))
+
+
+  ;; Macro tables as Alien data, in the shape Clang's -dM prints them. The verifier reads a table like this
+  ;; from a live target too, so a spelling this host doesn't have gets checked without writing any C.
+  (def- width-names () -> (list str)
+    '("INT8_C" "INT16_C" "INT32_C" "INT64_C" "INTMAX_C" "UINT8_C" "UINT16_C" "UINT32_C" "UINT64_C" "UINTMAX_C"))
+
+  ;; The suffix one width macro owes on a target whose long is this many bytes.
+  (def- want-suffix ((n str) (long i64)) -> str
+    (cond ((member n '("INT8_C" "INT16_C" "INT32_C" "UINT8_C" "UINT16_C")) "")
+          ((equal n "UINT32_C") "U")
+          ((s/starts-with n "U") (if (= long 8) "UL" "ULL"))
+          (t (if (= long 8) "L" "LL"))))
+
+  ;; One table in a named form: helpers that paste a suffix, a forward to a builtin, or a direct paste.
+  (def- table-rows ((names (list str)) (form str) (long i64)) -> str
+    (if (null names) ""
+      (let* ((n (car names)) (u (s/starts-with n "U")) (stem (sub n 0 (- (len n) 2))) (sfx (want-suffix n long)))
+        (cat (cond
+               ((equal form "paste")
+                (cat "#define __" n "_SUFFIX__ " sfx "\n#define __" stem "_c_suffix __" n "_SUFFIX__\n"
+                     "#define " n "(v) __" (if u "uint" "int") "_c(v, __" stem "_c_suffix)\n"))
+               ((equal form "builtin")
+                (cat "#define __" n "(c) c" (if (equal sfx "") "" (cat "##" sfx)) "\n#define " n "(v) __" n "(v)\n"))
+               (t (cat "#define " n "(c) c" (if (equal sfx "") "" (cat " ## " sfx)) "\n")))
+             (table-rows (cdr names) form long)))))
+
+  ;; A whole table, with the helpers an older freestanding library defines beside it.
+  (def- width-table ((form str) (long i64)) -> str
+    (cat "#define __SIZEOF_LONG__ " (str long) "\n"
+         (if (equal form "paste")
+           (cat "#define __int_c2(v, suffix) v##suffix\n#define __int_c(v, suffix) __int_c2(v, suffix)\n"
+                "#define __uint_c2(v, suffix) v##suffix\n#define __uint_c(v, suffix) __uint_c2(v, suffix)\n") "")
+         (table-rows (width-names) form long)))
+
+  ;; Ask the verifier about one table, and insist on the answer the table deserves.
+  (def- table-check ((table str) (names (list str)) (want i64)) -> bool !exec
+    (let ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/check_layout_pins.aln"
+                                        "--width-table" table) names) "")))
+      (if (= (at r 0) want) t (error (cat "width table gave " (str (at r 0)) ", and it owes " (str want) "\n" table)))))
+
+  ;; Every spelling on both long widths, then the tables that have to fail: a macro that ignores its argument,
+  ;; a paste whose operand only looks right if it expands first, and wrong or missing suffixes.
+  (def- table-controls ((forms (list str))) -> bool !exec
+    (if (null forms)
+      (progn
+        (table-check (cat (width-table "direct" 8) "#define INT64_C(x) 0LL\n") '("INT64_C") 1)
+        (table-check "#define __SIZEOF_LONG__ 4\n#define S LL\n#define INT64_C(v) v##S\n" '("INT64_C") 1)
+        (table-check "#define __SIZEOF_LONG__ 4\n#define INT64_C(c) c ## L\n" '("INT64_C") 1)
+        (table-check "#define __SIZEOF_LONG__ 8\n#define UINT64_C(c) c\n" '("UINT64_C") 1)
+        (table-check "#define __SIZEOF_LONG__ 8\n" '("INT64_C") 1)
+        t)
+      (progn (table-check (width-table (car forms) 4) (width-names) 0)
+             (table-check (width-table (car forms) 8) (width-names) 0)
+             (table-controls (cdr forms)))))
+
+  ;; The record a typedef names, in the AST shapes Clang has printed: wrapped, direct with its own flag, and
+  ;; reached through another typedef or a qualifier.
+  (def- ast-controls () -> bool (!io !exec)
+    (let ((shapes (list "{\"inner\":[{\"kind\":\"ElaboratedType\",\"ownedTagDecl\":{\"id\":\"r1\"},\"inner\":[{\"kind\":\"RecordType\",\"decl\":{\"id\":\"r1\"}}]}]}"
+                        "{\"inner\":[{\"kind\":\"RecordType\",\"decl\":{\"id\":\"r1\"},\"isTagOwned\":true}]}"
+                        "{\"inner\":[{\"kind\":\"ParenType\",\"inner\":[{\"kind\":\"RecordType\",\"decl\":{\"id\":\"r1\"},\"isTagOwned\":true}]}]}"
+                        "{\"inner\":[{\"kind\":\"TypedefType\",\"inner\":[{\"kind\":\"RecordType\",\"decl\":{\"id\":\"r1\"}}]}]}"
+                        "{\"inner\":[{\"kind\":\"QualType\",\"inner\":[{\"kind\":\"TypedefType\",\"inner\":[{\"kind\":\"RecordType\",\"decl\":{\"id\":\"r1\"}}]}]}]}")))
+      (ast-rows shapes)))
+  (def- ast-rows ((shapes (list str))) -> bool (!io !exec)
+    (if (null shapes) t
+      (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/check_layout_pins.aln"
+                                  "--typedef-record" (car shapes)) "")))
+        (if (and (= (at r 0) 0) (equal (s/trim (at r 1)) "r1")) (ast-rows (cdr shapes))
+          (error (cat "typedef record gave " (at r 1) (at r 2)))))))
+
+  ;; A private verifier whose pin expects exactly what negating the 32-bit minimum would produce, over headers
+  ;; that spell the constant that way. The width macro itself has no value there, so the pin can't be met.
+  (def- overflow-job ((cc str) (dir str) (leaf str)) -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (let ((d (subdir dir "overflow")))
+      (copy-core d (core-headers))
+      (write-file (cat d "/leaf.h") (read-file leaf))
+      (write-file (cat d "/am_runtime.h")
+        (h/mutate (read-file (cat d "/am_runtime.h")) "#define AM_TOGGLE_W_Q4            816"
+                  "#define AM_TOGGLE_W_Q4            (-INT32_C(-2147483648))"))
+      (write-file (cat d "/check.aln")
+        (h/mutate (read-file "ext/touch/core/check_layout_pins.aln") "(vec \"AM_TOGGLE_W_Q4\" 816)"
+                  "(vec \"AM_TOGGLE_W_Q4\" 2147483648)"))
+      (list (vec "layout pin drift:|unary minus overflow"
+                 (append (list "build/alien-run" "--lib-dir" "lib" (cat d "/check.aln") (cat d "/am_layout_v2.h")
+                               (cat d "/leaf.h") "--" cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-w")
+                         (list (cat "-I" d))) nil "." 300))))
+
+  ;; A private verifier whose type table lists a field nothing has. Only the stale check can refuse it.
+  (def- stale-job ((cc str) (dir str) (leaf str)) -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (let ((d (subdir dir "stale")))
+      (write-file (cat d "/check.aln")
+        (h/mutate (read-file "ext/touch/core/check_layout_pins.aln") "\"AmArena.base " "\"AmArena.gone AmArena.base "))
+      (list (vec "layout pin drift:|stale type entry"
+                 (list "build/alien-run" "--lib-dir" "lib" (cat d "/check.aln") (header) leaf "--" cc
+                       "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-w" "-Iext/touch/core")
+                 nil "." 300))))
+
+  ;; An enumeration that's packed only once the caller's build defines __OPTIMIZE__, checked at -O2. The width
+  ;; pass has to inspect that same program, since a pass that dropped the caller's optimization level would
+  ;; read the unpacked 32-bit field and call the packed one fine.
+  (def- optimized-job ((cc str) (dir str) (leaf str)) -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (let* ((d (subdir dir "optimized"))
+           (line "typedef enum { AM_TK_STEP = 0, AM_TK_RELOAD = 1, AM_TK_RECOVERY = 2, AM_TK_QUARANTINE = 3 } AmTurnKind;"))
+      (copy-core d (core-headers))
+      (write-file (cat d "/leaf.h") (read-file leaf))
+      (write-file (cat d "/am_runtime.h")
+        (h/mutate (read-file (cat d "/am_runtime.h")) line
+                  (cat "#ifdef __OPTIMIZE__\ntypedef enum __attribute__((packed)) { AM_TK_STEP = 0, AM_TK_RELOAD = 1,"
+                       " AM_TK_RECOVERY = 2, AM_TK_QUARANTINE = 3 } AmTurnKind;\n#else\n" line "\n#endif")))
+      (list (vec "layout pin drift:|enumeration packed only at -O2"
+                 (append (verifier cc "x86_64-linux-gnu" d (cat d "/am_layout_v2.h") (cat d "/leaf.h") nil)
+                         (list "-O2")) nil "." 300))))
+
+  ;; One function-like macro from Clang's own -dM table, or nothing when the table holds no such definition.
+  (def- macro-line ((lines (list str)) (name str)) -> str
+    (cond ((null lines) "")
+          ((s/starts-with (car lines) (cat "#define " name "(")) (car lines))
+          (t (macro-line (cdr lines) name))))
+
+  ;; Where an identifier ends in a macro body.
+  (def- ident-end ((x str) (i i64)) -> i64
+    (if (= i (len x)) i
+      (let ((b (byte x i)))
+        (if (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95))
+          (ident-end x (+ i 1)) i))))
+
+  ;; The tamper for whichever helper INT64_C delegates to in this table, at the exact arity its own definition
+  ;; carries, or for INT64_C itself when it pastes a suffix directly. Naming a helper from memory wouldn't do,
+  ;; because libraries have spelled this both ways and a tamper aimed at the wrong one changes nothing.
+  (def- tamper-text ((table str)) -> str
+    (let* ((lines (s/split-lines table)) (own (macro-line lines "INT64_C")))
+      (if (equal own "") (error "Clang's macro table holds no INT64_C to tamper with"))
+      (let* ((body (s/trim (sub own (+ (s/index-of own ")") 1) (len own)))) (end (ident-end body 0))
+             (helper (if (and (> end 0) (< end (len body)) (= (byte body end) 40))
+                       (macro-line lines (sub body 0 end)) ""))
+             (line (if (equal helper "") own helper)) (open (s/index-of line "(")))
+        (cat "#undef " (sub line 8 open) "\n#define " (sub line 8 open)
+             (sub line open (+ (s/index-of line ")") 1)) " 0LL\n"))))
+
+  ;; That helper turned into a constant inside a private copy of the narrow header, right after the include
+  ;; that has already brought <stdint.h> in. A -D on the command line can't stand in for this, since a library
+  ;; that defines its helper unconditionally simply overwrites the command line and the tamper never lands.
+  (def- tamper-job ((cc str) (dir str) (leaf str))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!io !exec !fs !fs-ro)
+    (let* ((d (subdir dir "tamper"))
+           (table (need-run (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-Iext/touch/core"
+                                  "-dM" "-E" "-x" "c" (header)) 0))
+           (anchor "#include \"am_runtime.h\"\n"))
+      (copy-core d (core-headers))
+      (write-file (cat d "/leaf.h") (read-file leaf))
+      (write-file (cat d "/am_layout_v2.h")
+        (h/mutate (read-file (cat d "/am_layout_v2.h")) anchor (cat anchor (tamper-text table))))
+      (list (vec "AM_VARLIST_COORD_MAX is|constant INT64_C helper"
+                 (verifier cc "x86_64-linux-gnu" d (cat d "/am_layout_v2.h") (cat d "/leaf.h") nil) nil "." 300))))
+
+  ;; One run of a verifier test mode, with the answer that mode owes.
+  (def- script-check ((label str) (args (list str)) (want i64)) -> bool !exec
+    (let ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
+                                        "ext/touch/core/check_layout_pins.aln") args) "")))
+      (if (= (at r 0) want) t
+        (error (cat label " gave " (str (at r 0)) ", and it owes " (str want) "\n" (at r 1) (at r 2))))))
+
+  ;; Both varlist records as Clang prints them on a 64-bit target. The first window offset and the window's
+  ;; closing row stay open, so a control can move exactly one of them and leave every other fact clean.
+  (def- varlist-dump ((a str) (b str) (first str) (tail str)) -> str
+    (cat "0 | struct " a "\n0 |   int32_t * heights\n8 |   int64_t * bit\n16 |   uint32_t cap\n"
+         "20 |   uint32_t count\n24 | [sizeof=24, align=8]\n"
+         "0 | struct " b "\n" first " |   uint32_t first_idx\n4 |   uint32_t end_idx\n"
+         "8 |   int64_t window_origin_y_q4\n16 |   int64_t content_h_q4\n24 |   int64_t max_scroll_q4\n"
+         "32 |   int64_t clamped_scroll_q4\n" tail))
+
+  ;; The debug member widths that go with those records, without which no dump could pass at all.
+  (def- varlist-members ((a str) (b str)) -> str
+    (cat a ".heights 64\n" a ".bit 64\n" a ".cap 32\n" a ".count 32\n" b ".first_idx 32\n" b ".end_idx 32\n"
+         b ".window_origin_y_q4 64\n" b ".content_h_q4 64\n" b ".max_scroll_q4 64\n" b ".clamped_scroll_q4 64\n"))
+
+  ;; A turn whose viewport holds one field, with the viewport's own row, that field's row inside it, and the
+  ;; leaf's flattened field left open. A live header can't put an ordinary leaf field on the byte a careless
+  ;; lift invents, because the field before it already ends there, so the dump spells that case directly.
+  (def- turn-dump ((vp str) (w str) (leaf str)) -> str
+    (cat "0 | struct AmViewport\n" w " |   int32_t w\n32 | [sizeof=32, align=4]\n"
+         "0 | struct AmTurn\n" vp " |   AmViewport vp\n80 | [sizeof=80, align=8]\n"
+         "0 | struct amturn\n" leaf " |   uint32_t w\n80 | [sizeof=80, align=8]\n"))
+
+  ;; Controls a live header can't isolate. The alias table passes both probes, since 1 and 7 keep their digits,
+  ;; while 816 comes back as 817LL, and the complete dump passes whole before one fact moves at a time: a
+  ;; bit-field where byte 0 belongs, then the leaf window's size and alignment on their own. A nested bit-field
+  ;; at a real base, and a nested record that is one itself, mustn't lift to the byte an ordinary leaf field
+  ;; sits on. Unpinned records carry the unnamed rows Clang prints, trailing space and all, in both zero-width
+  ;; spellings, and an unpinned spelling can repeat while a pinned one can't.
+  (def- unit-controls () -> bool !exec
+    (let* ((alias (cat "#define __SIZEOF_LONG__ 4\n#define __p(x) __pick_##x\n#define __pick_1 1LL\n"
+                       "#define __pick_7 7LL\n#define __pick_816 817LL\n#define INT64_C(v) __p(v)\n"))
+           (plain (width-table "direct" 8)) (tail "40 | [sizeof=40, align=8]\n")
+           (core (varlist-dump "AmVarList" "AmVarListWindow" "0" tail))
+           (leaf (varlist-dump "amvarlist" "amvarlistwindow" "0" tail))
+           (widths (cat (varlist-members "AmVarList" "AmVarListWindow")
+                        (varlist-members "amvarlist" "amvarlistwindow")))
+           (turn-widths "AmViewport.w 32\namturn.w 32\n")
+           (other (cat "0 | struct Other\n0:0-4 |   uint32_t \n4 |   uint32_t mode\n8:- |   int \n"
+                       "8:0-4 |   unsigned int \n12:0-2 |   unsigned int x\n16 | [sizeof=16, align=4]\n"
+                       "0 | struct Older\n0:0-2 |   unsigned int x\n12:0--1 |   int \n"
+                       "12 |   uint32_t mode\n16 | [sizeof=16, align=4]\n"
+                       "0 | struct TestInner\n0 |   int a\n4 | [sizeof=4, align=4]\n"
+                       "0 | struct TestInner\n0 |   long a\n8 |   long b\n16 | [sizeof=16, align=8]\n")))
+      (table-check alias '("INT64_C") 0)
+      (script-check "aliased argument" (list "--width-call" alias "INT64_C(816)") 1)
+      (script-check "honest argument" (list "--width-call" alias "INT64_C(1)") 0)
+      (script-check "widened negative" (list "--width-call" plain "INT32_C(-2147483648)") 1)
+      (script-check "negative in range" (list "--width-call" plain "INT32_C(-2147483647)") 0)
+      (script-check "narrow minimum" (list "--width-call" plain "INT8_C(-128)") 0)
+      (script-check "complete dump" (list "--layout-dump" (cat core leaf) widths) 0)
+      (script-check "bit-field at byte 0"
+        (list "--layout-dump" (cat (varlist-dump "AmVarList" "AmVarListWindow" "0:0-7" tail) leaf) widths) 1)
+      (script-check "leaf size drift"
+        (list "--layout-dump"
+              (cat core (varlist-dump "amvarlist" "amvarlistwindow" "0" "48 | [sizeof=48, align=8]\n")) widths) 1)
+      (script-check "leaf alignment drift"
+        (list "--layout-dump"
+              (cat core (varlist-dump "amvarlist" "amvarlistwindow" "0" "40 | [sizeof=40, align=4]\n")) widths) 1)
+      (script-check "nested viewport" (list "--layout-dump" (turn-dump "44" "0" "44") turn-widths) 0)
+      (script-check "nested bit-field at byte 44"
+        (list "--layout-dump" (turn-dump "44" "0:0-31" "43") turn-widths) 1)
+      (script-check "nested record bit-field"
+        (list "--layout-dump" (turn-dump "44:0-255" "1" "0") turn-widths) 1)
+      (script-check "repeated pinned record"
+        (list "--layout-dump" (cat core leaf "0 | struct amvarlist\n0 |   int a\n4 | [sizeof=4, align=4]\n") widths) 1)
+      (script-check "unpinned bit-fields and repeats" (list "--layout-dump" other "") 0)))
+
+  ;; Lazy limits have no native caller now, so pin their canonical Alien values directly. A planted change in
+  ;; touch.proto_ids fails here.
   (def- check-canonical () -> bool
     (if (and (= (p/AM-LAZY-ITEM-H-MIN) 16) (= (p/AM-LAZY-ITEM-H-MAX) 65536) (= (p/AM-LAZY-OVERSCAN-MAX) 64)
              (= (p/AM-MAX-LAZY-ROWS) 256) (= (p/AM-MAX-LAZY-TOTAL) 16777216) (= (p/AM-ERR-VIEWPORT-ROWS) -11))
       t (error "canonical lazy constant drift")))
 
-  ;; An unmodified header must pass the same compile used by all fault cases.
-  (def check-pins ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+  ;; Run the controls, then every field, macro and constant mutant eight at a time, since each one is a fresh
+  ;; verifier over its own private headers.
+  (def check-pins ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro !actors !try)
     (check-canonical)
-    (run-pin-control cc dir)
-    (let ((pins (run-pins (pin-mutants) cc dir 0)))
-      (if (not (= pins 15)) (error "layout_v2 ABI pin inventory drift"))
-      (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins)
-                  "/15 C drifts rejected, 6 canonical lazy constants pinned"))
+    (let* ((d (subdir dir "pins"))
+           (leaf (controls cc d (list (vec "x86-64-linux" "x86_64-linux-gnu") (vec "aarch64-linux" "aarch64-linux-gnu")
+                                      (vec "wasm32-none" "wasm32")
+                                      (vec "aarch64-linux-android" "aarch64-linux-android")
+                                      (vec "aarch64-apple-ios" "arm64-apple-ios"))))
+           (tables-ok (progn (table-controls '("paste" "builtin" "direct")) (ast-controls) (unit-controls)))
+           (bits (accepted (sh/run-parallel 6 (mutant-jobs (append (bitfield-controls) (header-controls)) cc (subdir d "controls") leaf
+                                                           "x86_64-linux-gnu" "passes" 0))))
+           (cases (append (record-mutants) (leaf-mutants) (constant-mutants)))
+           (jobs (append (mutant-jobs (append (varlist-mutants) (asserted-constants)) cc (subdir d "asserted") leaf "x86_64-linux-gnu" "asserted" 0)
+                         (mutant-jobs cases cc d leaf "x86_64-linux-gnu" "layout pin drift:" 0)
+                         (mutant-jobs (list (vec "am_layout_v2.h" "(INT64_C(1) << 46)" "(65536L << 30)")) cc (subdir d "wasm")
+                                      (cat d "/wasm32-none/leaf.h") "wasm32" "layout pin drift:" 0)
+                         (list (vec "layout pin drift:|command line INT64_C"
+                                    (append (verifier cc "x86_64-linux-gnu" "ext/touch/core" (header) leaf nil)
+                                            (list "-DINT64_C(x)=x")) nil "." 300))
+                         (tamper-job cc d leaf) (overflow-job cc d leaf) (stale-job cc d leaf) (optimized-job cc d leaf)
+                    (leaf-source-jobs cc d
+                      (list (vec "(bc_verify_scratch_bytes u32))" "(bc_verify_scratch_bytes u32) (extra u32))")
+                            (vec " (bc_verify_scratch_bytes u32))" ")")) 0)))
+           (pins (killed (sh/run-parallel 8 jobs))))
+      (if (not (and (= bits 11) (= pins 95)))
+        (error (cat "layout_v2 pin inventory drift: " (str bits) " header controls, " (str pins) " drifts")))
+      (print (cat "[PASS] layout_v2 layout pins: x86-64, AArch64, Wasm32, Android and iOS controls, " (str bits)
+                  "/11 correct headers accepted, " (str pins) "/95 field, macro and constant drifts rejected"))
       t))
 )

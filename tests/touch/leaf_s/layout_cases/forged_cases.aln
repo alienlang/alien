@@ -14,7 +14,7 @@
 (extern-c leaf-run "am_layout_s_run"
   ((slab c-ptr) (n i64) (job c-ptr) (work c-ptr) (rc i64) (v i64)) -> i64)
 
-;; Offsets in the 64-bit AmApp. am_layout_v2.h pins those that the leaf has too.
+;; Offsets in the 64-bit AmApp. check_layout_pins.aln pins those that the leaf has too.
 (def- at-mcache () -> i64 416)
 (def- at-seed () -> i64 444)
 (def- at-mreqs () -> i64 448)

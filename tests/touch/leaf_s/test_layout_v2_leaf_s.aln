@@ -2,7 +2,7 @@
 ;;; Variable-height list exports and generated C declarations of am_layout_leaf_s.als:
 ;;; goldens and seeded parity against digests of the replaced C11 (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
 ;;; Wasm32 via Node), arguments with garbage above their width (varlist_cases/registers.aln), exact-exit leaf mutants
-;;; and ABI pin mutants. The programs under pure_drivers/layout_* are Alien on every target.
+;;; and the layout pin mutants of check_layout_pins.aln, whose controls cover both pointer widths. The programs under pure_drivers/layout_* are Alien on every target.
 ;;; test_layout_leaf_s.aln audits the shared object on all 8 targets.
 ;;; A missing optional tool prints [SKIP]; `--strict` (certification) fails instead.
 
@@ -334,7 +334,7 @@
         (print (cat "[PASS] layout_v2 leaf " label ": goldens, host guards and 32,000 parity rounds")) 0))))
 
 ;; Run all available verification legs in one private directory and always clean it up.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((cc (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
          (arch (s/trim (need-run (list "uname" "-m") 0)))
          (os (s/trim (need-run (list "uname" "-s") 0)))
