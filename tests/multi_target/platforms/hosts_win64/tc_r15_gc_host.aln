@@ -1,0 +1,39 @@
+;;; tests/multi_target/platforms/hosts_win64/tc_r15_gc_host.aln -- Pure Alien host for the
+;;; tc-r15 (x86-64-linux-android) --lib GC stress check of win64_coff_test.aln.
+;;; The host is an ordinary x86-64-linux program object, so its own runtime is the gs:-based
+;;; one while the library under test pins its thread context in r15. Every library call goes
+;;; through a guard_* entry of lib/ml/cabi_callee_guard.aln. and_gc_stress also goes through
+;;; hand-written assembly that clears the other argument registers first, because two
+;;; Alien-compiled sides could otherwise agree on a wrong register for the one argument.
+;;; The loop allocates nothing and the host prints one short line, far below its 4 MiB
+;;; nursery, so the collections gdb counts are the library's.
+
+(extern-c lib-init "guard_alien_lib_init" () -> i32)
+(extern-c lib-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c gc-stress "w4_and_gc_stress" ((n i64)) -> i64)
+
+;; Run the 100,000-element stress 40 times. Each run must return fib(15) + sum(1..100000),
+;; so a collection that loses or moves a live list cell shows up as a wrong sum, not a crash
+;; that could come from somewhere else. Returns -1 on the first wrong run.
+(def- stress-loop ((i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i 40)
+    acc
+    (let ((r (gc-stress 100000)))
+      (if (fx= r 5000050610) (stress-loop (fx+ i 1) (fx+ acc r)) -1))))
+
+;; Drive the whole library lifecycle and print the two sums the suite compares across -O1
+;; and -O2. Exit codes name the step that failed, as the C driver this replaced did.
+(def main () -> i64 (!io !ffi)
+  (if (not (fx= (lib-init) 0))
+    1
+    (let* ((a (gc-stress 5000)) (b (stress-loop 0 0)))
+      (if (fx< b 0)
+        5
+        (progn
+          (print (cat (str a) "," (str b)))
+          (cond
+            ((not (fx= (lib-detach) 0)) 2)
+            ((not (fx= (lib-shutdown) 0)) 3)
+            ((and (fx= a 12503110) (fx= b 200002024400)) 0)
+            (t 4)))))))
