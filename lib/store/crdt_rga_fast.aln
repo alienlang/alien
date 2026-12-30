@@ -171,16 +171,14 @@
           ((blk-m16? b) (u8-vec-u32-at b (fx+ 16 (fxshl j 4))))
           (t (key-l (u64-at b (fx+ 64 (fxshl j 5)))))))
 
-  ;; Folds local o48 list into origin map om.
+  ;; Folds local o48 list into origin map om. Origins equal to id - 1 are what c8-orig-om assumes, so they are left out.
   (def- lolog-to-map ((xs (list i64)) (om (map i64 i64))) -> (map i64 i64)
     (if (null xs) om
-      (let* ((w (car xs)) (o24 (fxand w 16777215)))
-        (lolog-to-map (cdr xs) (map-put om (c24-id (fxshr w 24)) (if (fx= o24 0) 0 (c24-id o24)))))))
-
+      (let* ((w (car xs)) (u (fxshr w 24)) (o24 (fxand w 16777215)))
+        (lolog-to-map (cdr xs) (if (fx= o24 (fx- u 1)) om (map-put om (c24-id u) (if (fx= o24 0) 0 (c24-id o24))))))))
   ;; Folds list of o48 lists into origin map om (zero i64-vec-from-list on local flushes!).
   (def- olog-list-to-map ((xs (list (list i64))) (om (map i64 i64))) -> (map i64 i64)
     (if (null xs) om (olog-list-to-map (cdr xs) (lolog-to-map (car xs) om))))
-
   ;; Folds insert origins from one raw bank slice ws[j..end) (where s = base + (j - j0)) into om.
   (def- blog-bank-orig ((ws i64-vec) (j i64) (end i64) (j0 i64) (r i64) (base i64)
                         (rm01 i64) (rm23 i64) (om (map i64 i64))) -> (map i64 i64)
@@ -188,10 +186,9 @@
       (let ((w (i64-vec-ref ws j)))
         (if (or (fx= w 0) (not (fx= (fxand w 67108864) 0)))
           (blog-bank-orig ws (fx+ j 1) end j0 r base rm01 rm23 om)
-          (let* ((ds (fxand w 1048575))
+          (let* ((ds (fxand w 1048575)) (id (pid r (fx+ base (fx- j j0))))
                  (orig (if (fx= ds 0) 0 (pid (slot-rid-fast rm01 rm23 (fxand (fxshr w 20) 3)) ds))))
-            (blog-bank-orig ws (fx+ j 1) end j0 r base rm01 rm23 (map-put om (pid r (fx+ base (fx- j j0))) orig)))))))
-
+            (blog-bank-orig ws (fx+ j 1) end j0 r base rm01 rm23 (if (fx= orig (fx- id 1)) om (map-put om id orig))))))))
   ;; Folds all raw batch i64-vec blogs (v[0]=hdrA, v[1..63]=bankA, v[64]=hdrB, v[65..]=bankB) into om.
   (def- blogs-orig-to-map ((bs (list i64-vec)) (rm01 i64) (rm23 i64) (om (map i64 i64))) -> (map i64 i64)
     (if (null bs) om
@@ -204,24 +201,30 @@
              (om2 (if (and (fx> hB 0) (fx> n 65))
                     (blog-bank-orig ws 65 n 65 (fx- (fxshr hB 20) 1) (fxand hB 1048575) rm01 rm23 om1) om1)))
         (blogs-orig-to-map (cdr bs) rm01 rm23 om2))))
-
   ;; Builds origin map id60 -> orig60 for all compact insert starts in olog + local lolog + raw batch blogs.
   (def orig-map-build ((olog (list (list i64))) (lolog (list i64)) (blogs (list i64-vec)) (rm01 i64) (rm23 i64)) -> (map i64 i64)
     (blogs-orig-to-map blogs rm01 rm23 (lolog-to-map lolog (olog-list-to-map olog (map)))))
-
-  ;; Folds one o48 list into om, keeping only entries not covered by vc (for O(delta) rga-diff-since).
-  (def- olog-one-since ((xs (list i64)) (vc cr/VClock) (om (map i64 i64))) -> (map i64 i64)
-    (if (null xs) om
-      (let* ((w (car xs)) (id24 (fxshr w 24)) (r (fxshr id24 20)) (s (fxand id24 1048575)))
-        (if (fx<= s (cr/vc-get vc r))
-          (olog-one-since (cdr xs) vc om)
-          (let ((o24 (fxand w 16777215)))
-            (olog-one-since (cdr xs) vc (map-put om (pid r s) (if (fx= o24 0) 0 (c24-id o24)))))))))
-
-  ;; Folds olog list-of-lists filtered by vc into om.
-  (def- olog-list-since ((xs (list (list i64))) (vc cr/VClock) (om (map i64 i64))) -> (map i64 i64)
-    (if (null xs) om (olog-list-since (cdr xs) vc (olog-one-since (car xs) vc om))))
-
+  ;; Folds o48 entries xs, then lists rest, into om, keeping those not covered by vc (for O(delta) rga-diff-since). The
+  ;; log runs newest first, so after the first covered entry of a replica r < 16 (bit r in cov) its older ones are covered
+  ;; too, and the walk ends once every replica in need has one.
+  (def- olog-since ((xs (list i64)) (rest (list (list i64))) (vc cr/VClock) (cov i64) (need i64) (om (map i64 i64))) -> (map i64 i64)
+    (if (null xs) (if (null rest) om (olog-since (car rest) (cdr rest) vc cov need om))
+      (let* ((w (car xs)) (r (fxshr w 44)) (bit (fxshl 1 r)))
+        (cond
+          ((not (fx= (fxand cov bit) 0)) (olog-since (cdr xs) rest vc cov need om))
+          ((fx> (fxand (fxshr w 24) 1048575) (cr/vc-get vc r))
+           (let ((o24 (fxand w 16777215)) (u (fxshr w 24)))
+             (olog-since (cdr xs) rest vc cov need (if (fx= o24 (fx- u 1)) om (map-put om (c24-id u) (if (fx= o24 0) 0 (c24-id o24)))))))
+          ((fx= (fxand (fxor cov bit) need) need) om)
+          (t (olog-since (cdr xs) rest vc (fxor cov bit) need om))))))
+  ;; Bit r for each replica r < 16 in slots sl.. of (rm01, rm23), or -1 when all four are in use: a fifth replica may then
+  ;; own log entries too.
+  (def- need-rids ((rm01 i64) (rm23 i64) (sl i64) (acc i64)) -> i64
+    (cond
+      ((fx> rm23 33554431) -1)
+      ((fx> sl 2) acc)
+      (t (let ((r (slot-rid rm01 rm23 sl)))
+           (need-rids rm01 rm23 (fx+ sl 1) (if (and (fx>= r 0) (fx< r 16)) (fxor acc (fxshl 1 r)) acc))))))
   ;; Folds one raw blog bank slice filtered by vc into om (O(1) bank skip when vc covers bank!).
   (def- blog-bank-orig-since ((ws i64-vec) (j0 i64) (end i64) (hdr i64)
                               (rm01 i64) (rm23 i64) (vc cr/VClock) (om (map i64 i64))) -> (map i64 i64)
@@ -230,7 +233,6 @@
         (if (fx<= (fx+ base (fx- (fx- end j0) 1)) vr) om
           (let ((start (if (fx>= vr base) (fx+ j0 (fx- (fx+ vr 1) base)) j0)))
             (blog-bank-orig ws start end j0 r base rm01 rm23 om))))))
-
   ;; Folds insert origins from raw batch blogs filtered by vc into om.
   (def- blogs-orig-since ((bs (list i64-vec)) (rm01 i64) (rm23 i64) (vc cr/VClock) (om (map i64 i64))) -> (map i64 i64)
     (if (null bs) om
@@ -238,10 +240,9 @@
              (om1 (if (fx> n 1) (blog-bank-orig-since ws 1 (if (fx< n 64) n 64) (i64-vec-ref ws 0) rm01 rm23 vc om) om))
              (om2 (if (fx> n 65) (blog-bank-orig-since ws 65 n (i64-vec-ref ws 64) rm01 rm23 vc om1) om1)))
         (blogs-orig-since (cdr bs) rm01 rm23 vc om2))))
-
   ;; Builds filtered origin map for compact insert starts in flushed olog + raw batch blogs not covered by vc.
   (def orig-map-build-since ((olog (list (list i64))) (blogs (list i64-vec)) (rm01 i64) (rm23 i64) (vc cr/VClock)) -> (map i64 i64)
-    (blogs-orig-since blogs rm01 rm23 vc (olog-list-since olog vc (map))))
+    (blogs-orig-since blogs rm01 rm23 vc (olog-since nil olog vc 0 (need-rids rm01 rm23 0 0) (map))))
 
   ;; Promotes n elements of an 8B or 16B block src into wide 32B+tag8 elements in dst[56..]; 8B (and implicit 16B) origins
   ;; stay implicit (pad word 1, resolved by blk-orig-om through the origin logs), so widening never rebuilds the origin map.
@@ -296,13 +297,11 @@
                      (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
                        (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63))))
                    (fx+ i 4))))))
-
   ;; Advances byte offset i in valid UTF-8 string s by n code points.
   (def utf8-skip-cps ((s str) (i i64) (n i64)) -> i64
     (if (fx<= n 0) i
       (let ((b (byte s i)))
         (utf8-skip-cps s (fx+ i (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))) (fx- n 1)))))
-
   ;; Appends UTF-8 bytes of Unicode scalar cp directly to sb.
   (def push-cp ((sb !strbuf) (cp i64)) -> !strbuf
     (cond
@@ -314,15 +313,12 @@
       (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
                               (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))))
-
   ;; UTF-8 encoded byte length of Unicode scalar cp.
   (def cp-utf8-len ((cp i64)) -> i64
     (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
-
   ;; True when cp is a valid Unicode scalar value (not a surrogate and <= 0x10FFFF).
   (def valid-cp? ((cp i64)) -> bool
     (and (fx>= cp 0) (fx<= cp 1114111) (not (and (fx>= cp 55296) (fx<= cp 57343)))))
-
   ;; Single-pass RFC 3629 UTF-8 validation and code point count over s[i..n); returns -1 on invalid UTF-8.
   ;; Hot head: dispatch on the leading byte first (non-ASCII never pays for the SWAR test); strict arm knows b0 >= 128.
   (def- utf8-short-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -354,24 +350,19 @@
                               (t (and (fx>= b1 128) (fx<= b1 191)))))
                  (utf8-short-loop s (fx+ i 4) n (fx+ acc 1)) -1))))
           (t -1))))))
-
-  ;; Count lead bytes four at a time. A continuation has bit 7 set and bit 6 clear.
+  ;; Count lead bytes eight at a time. A continuation has bit 7 set and bit 6 clear.
   (def cp-count ((s str) (i i64) (acc i64)) -> i64
     (cond
-      ((and (fx>= i 0) (fx<= i (fx- (string-length s) 4)))
-       (let* ((w (bytes-u32-at s i))
-              (continuations (fxand (fxand w (fxshl (fxxor w 1077952576) 1)) 2155905152)))
-         (cp-count s (fx+ i 4) (fx+ acc (fx- 4 (i64-popcnt continuations))))))
+      ((and (fx>= i 0) (fx<= i (fx- (string-length s) 8)))
+       (let ((w (bytes-u64-at s i)))
+         (cp-count s (fx+ i 8) (fx+ acc (fx- 8 (i64-popcnt (u64-and (u64-and w (u64-not (u64-shl w 1))) (u64 9259542123273814144))))))))
       ((fx>= i (string-length s)) acc)
       (t (cp-count s (fx+ i 1) (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1))))))
-
   ;; Packs 1..7 UTF-8 bytes of s[i..n) into a positive 59-bit fixnum (byte 0 at bit 3, len in bits 0..2).
   (def- pack-utf8-7-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (pack-utf8-7-loop s (fx+ i 1) n (fxor acc (fxshl (byte s i) (fx+ 3 (fxshl i 3)))))))
-
   ;; Extracts byte i (0..6) from packed 59-bit UTF-8 word pk.
   (def- pk-byte ((pk i64) (i i64)) -> i64 (fxand (fxshr pk (fx+ 3 (fxshl i 3))) 255))
-
   ;; Decodes one UTF-8 code point at byte index bi of packed 59-bit word pk, returning (values cp next-bi).
   (def- pk-utf8-at ((pk i64) (bi i64)) -> (values i64 i64)
     (let ((b0 (pk-byte pk bi)))
@@ -386,7 +377,6 @@
                      (fxor (fxshl (fxand (pk-byte pk (fx+ bi 1)) 63) 12)
                        (fxor (fxshl (fxand (pk-byte pk (fx+ bi 2)) 63) 6) (fxand (pk-byte pk (fx+ bi 3)) 63))))
                    (fx+ bi 4))))))
-
   ;; Fast UTF-8 validation and code point count (inline 1-3B ASCII fast path), returning -1 on invalid UTF-8.
   (def utf8-check-count ((s str)) -> i64
     (let ((n (string-length s)))
@@ -398,11 +388,9 @@
         ((fx<= n 64) (utf8-short-loop s 0 n 0))
         ((rope-valid-utf8-p s) (cp-count s 0 0))
         (t -1))))
-
   ;; True when x is 0 (document start) or a well-formed packed element id.
   (def id-ok ((x i64)) -> bool
     (or (fx= x 0) (and (fx> x 0) (fx>= (pid-s x) 1) (cr/crdt-valid-replica-p (pid-r x)))))
-
   ;; 2-param single-i64 UTF-8 validator/packer for 1..6 byte strings (non-inlined cold fallback for scatter-2rep L1I!).
   (def utf8-pack6-i64 ((s str) (n i64)) -> i64
     (cond
@@ -423,24 +411,20 @@
   ;; 5-param zero-TLS-spill 8B full-Unicode compact / 32B wide writers and splices
   ;; ---------------------------------------------------------------------------
 
-  ;; Single-write compact 8B full-Unicode writer (1 u8-vec-set-u56 for cp < 8192, +1 byte at p+7 for 3-4B UTF-8!).
+  ;; Compact 8B full-Unicode writer: one u64 store below U+10000 (a fixnum word), two u32 stores above.
   (def write-elem-c8 ((b !u8-vec) (p i64) (id24 i64) (l i64) (cp i64)) -> !u8-vec
-    (if (fx< cp 8192)
-      (u8-vec-set-u56 b p (fxor id24 (fxor (fxshl l 24) (fxshl cp 43))))
-      (u8-vec-set (u8-vec-set-u56 b p (fxor id24 (fxor (fxshl l 24) (fxshl (fxand cp 8191) 43))))
-        (fx+ p 7) (fxshr cp 13))))
-
+    (if (fx< cp 65536)
+      (u8-vec-set-u64 b p (fxor id24 (fxor (fxshl l 24) (fxshl cp 43))))
+      (u8-vec-set-u32 (u8-vec-set-u32 b p (fxor id24 (fxshl (fxand l 255) 24))) (fx+ p 4) (fxor (fxshr l 8) (fxshl cp 11)))))
   ;; Writes one wide 32-byte (id64, key64, orig64, cp32, 0) record at byte offset p in affine buffer b.
   (def- write-elem-w ((b !u8-vec) (p i64) (id i64) (key i64) (orig i64) (cp i64)) -> !u8-vec
     (u8-vec-set-u32 (set-u64 (set-u64 (set-u64 b p id) (fx+ p 8) key) (fx+ p 16) orig) (fx+ p 24) cp))
-
   ;; Fast pure-ASCII raw-pk compact 8B writer (1 u8-vec-set-u56 per elem!).
   (def- fill-pk-ascii-c8 ((dst !u8-vec) (id24 i64) (l i64) (pkv i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= p endp) dst
       (fill-pk-ascii-c8
         (u8-vec-set-u56 dst p (fxor id24 (fxor (fxshl l 24) (fxshl (fxand pkv 127) 43))))
         (fx+ id24 1) (fx+ l 1) (fxshr pkv 8) (fx+ p 8) endp)))
-
   ;; Fills compact 8B/elem records in dst[p..endp) from raw UTF-8 packed word raw.
   (def fill-raw-pk-c8 ((dst !u8-vec) (id24 i64) (l i64) (raw i64) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (cond
@@ -449,7 +433,6 @@
        (fill-pk-ascii-c8 dst id24 l (fxshr raw 3) p endp))
       (t (bind ((cp i64) (nx i64)) (pk-utf8-at raw bi)
            (fill-raw-pk-c8 (write-elem-c8 dst p id24 l cp) (fx+ id24 1) (fx+ l 1) raw nx (fx+ p 8) endp)))))
-
   ;; Fills compact 8B/elem records in dst[p..endp) from unified pk (bit 51 = 0 pre-decoded, 1 raw UTF-8).
   (def- fill-elems-pk-c8 ((dst !u8-vec) (id24 i64) (l i64) (pk i64) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= pk 2251799813685248)
@@ -467,14 +450,12 @@
                  (u8-vec-set-u56 dst p (fxor idl (fxshl (fxand pk 127) 43)))
                  (fx+ p 8) (fxor (fx+ idl 16777217) (fxshl (fxand (fxshr pk 7) 127) 43)))
                (fx+ p 16) (fxor (fx+ idl 33554434) (fxshl (fxshr pk 14) 43)))))))))
-
   ;; Fast pure-ASCII raw-pk wide writer (zero bind, zero UTF-8 branch).
   (def- fill-pk-ascii-w ((dst !u8-vec) (r i64) (s i64) (l i64) (orig i64) (pkv i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= p endp) dst
       (let ((id (pid r s)))
         (fill-pk-ascii-w (write-elem-w dst p id (pkey l r) orig (fxand pkv 255))
           r (fx+ s 1) (fx+ l 1) id (fxshr pkv 8) (fx+ p 32) endp))))
-
   ;; Fills wide 32B/elem records in dst[p..endp) from raw UTF-8 packed word raw.
   (def- fill-raw-pk-w ((dst !u8-vec) (r i64) (s i64) (l i64) (orig i64) (raw i64) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (cond
@@ -484,7 +465,6 @@
       (t (bind ((cp i64) (nx i64)) (pk-utf8-at raw bi)
            (let ((id (pid r s)))
              (fill-raw-pk-w (write-elem-w dst p id (pkey l r) orig cp) r (fx+ s 1) (fx+ l 1) id raw nx (fx+ p 32) endp))))))
-
   ;; Fills wide 32B/elem records in dst[p..endp) from unified pk (bit 51 = 0 pre-decoded, 1 raw UTF-8).
   (def- fill-elems-pk-w ((dst !u8-vec) (r i64) (s i64) (l i64) (orig i64) (pk i64) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= pk 2251799813685248)
@@ -500,30 +480,24 @@
                   ((d1 !u8-vec) (write-elem-w dst p id0 (pkey l r) orig (fxand pk 127)))
                   ((d2 !u8-vec) (write-elem-w d1 (fx+ p 32) id1 (pkey (fx+ l 1) r) id0 (fxand (fxshr pk 7) 127))))
              (write-elem-w d2 (fx+ p 64) (pid r (fx+ s 2)) (pkey (fx+ l 2) r) id1 (fxshr pk 14))))))))
-
-  ;; Fast pure-ASCII compact 8B/elem writer (1 u8-vec-set-u56 per elem!).
-  (def- fill-ascii-c8 ((dst !u8-vec) (id24 i64) (l i64) (txt str) (bi i64) (p i64) (endp i64)) -> !u8-vec
+  ;; Fast pure-ASCII compact 8B/elem writer. idl = id24 | l << 24: seq and stamp step together and never carry in a run.
+  (def- fill-ascii-c8 ((dst !u8-vec) (idl i64) (txt str) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= p endp) dst
-      (fill-ascii-c8
-        (u8-vec-set-u56 dst p (fxor id24 (fxor (fxshl l 24) (fxshl (byte txt bi) 43))))
-        (fx+ id24 1) (fx+ l 1) txt (fx+ bi 1) (fx+ p 8) endp)))
-
+      (fill-ascii-c8 (u8-vec-set-u64 dst p (fxor idl (fxshl (byte txt bi) 43))) (fx+ idl 16777217) txt (fx+ bi 1) (fx+ p 8) endp)))
   ;; Fast pure-ASCII wide 32B/elem writer (zero UTF-8 branch, zero bind).
   (def- fill-ascii-w ((dst !u8-vec) (r i64) (s i64) (l i64) (orig i64) (txt str) (bi i64) (p i64) (endp i64)) -> !u8-vec
     (if (fx>= p endp) dst
       (let ((id (pid r s)))
         (fill-ascii-w (write-elem-w dst p id (pkey l r) orig (byte txt bi))
           r (fx+ s 1) (fx+ l 1) id txt (fx+ bi 1) (fx+ p 32) endp))))
-
   ;; General UTF-8 compact 8B/elem writer over dst[p..endp) starting at byte offset bi in txt.
   (def fill-elems-str-c8 ((dst !u8-vec) (id24 i64) (l i64) (txt str) (bi i64)
                           (ascii bool) (p i64) (endp i64)) -> !u8-vec
     (cond
       ((fx>= p endp) dst)
-      (ascii (fill-ascii-c8 dst id24 l txt bi p endp))
+      (ascii (fill-ascii-c8 dst (fxor id24 (fxshl l 24)) txt bi p endp))
       (t (bind ((cp i64) (nx i64)) (utf8-at txt bi)
            (fill-elems-str-c8 (write-elem-c8 dst p id24 l cp) (fx+ id24 1) (fx+ l 1) txt nx nil (fx+ p 8) endp)))))
-
   ;; General UTF-8 wide 32B/elem writer over dst[p..endp) starting at byte offset bi in txt.
   (def- fill-elems-str-w ((dst !u8-vec) (r i64) (s i64) (l i64) (orig i64) (txt str) (bi i64)
                          (ascii bool) (p i64) (endp i64)) -> !u8-vec
@@ -534,7 +508,6 @@
            (let ((id (pid r s)))
              (fill-elems-str-w (write-elem-w dst p id (pkey l r) orig cp)
                r (fx+ s 1) (fx+ l 1) id txt nx nil (fx+ p 32) endp))))))
-
   ;; Writes one 16B self-contained medium element `[id28, orig28, l32, cp32]` at byte offset p in affine b.
   (def- write-elem-m16 ((b !u8-vec) (p i64) (id28 i64) (o28 i64) (l i64) (cp i64)) -> !u8-vec
     (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b p id28) (fx+ p 4) o28) (fx+ p 8) l) (fx+ p 12) cp))
@@ -550,8 +523,16 @@
   ;; Universal replica-mixed 8-bit tag for (r, s) -- bit-identical to id-tag8 when r < 16 and s < 2^20.
   (def- rs-tag8 ((r i64) (s i64)) -> i64 (fxand (fxxor s (fxxor (fxshr s 16) (fxxor (fxshl r 4) (fxshr r 4)))) 255))
   ;; Writes k consecutive universal replica-mixed tag8 bytes for (r, s..s+k-1) into affine dst[p..endp).
+  ;; Eight tags at a time while the low byte of s does not wrap: only that byte then changes, so the rest is one xor.
   (def- fill-tags-run-w ((dst !u8-vec) (p i64) (endp i64) (r i64) (s i64)) -> !u8-vec
-    (if (fx>= p endp) dst (fill-tags-run-w (u8-vec-set dst p (rs-tag8 r s)) (fx+ p 1) endp r (fx+ s 1))))
+    (cond
+      ((fx>= p endp) dst)
+      ((and (fx<= (fx+ p 8) endp) (fx<= (fxand s 255) 248))
+       (let ((lo (fxand s 255)) (b1 (u64 72340172838076673)))
+         (fill-tags-run-w
+           (u8-vec-set-u64 dst p (u64-xor (u64+ (u64* (u64 lo) b1) (u64 506097522914230528)) (u64* (u64 (fxxor (rs-tag8 r s) lo)) b1)))
+           (fx+ p 8) endp r (fx+ s 8))))
+      (t (fill-tags-run-w (u8-vec-set dst p (rs-tag8 r s)) (fx+ p 1) endp r (fx+ s 1)))))
   ;; Cold wide 32B/elem block buffer splice from unified pk (>= 0) or UTF-8 string txt (maintains 48B Cache-Line-0 tag8!).
   (def splice-blk-w-buf ((b u8-vec) (n i64) (nn i64) (off i64) (r i64) (s i64) (l i64) (k i64)
                          (orig i64) (txt str) (pk i64)) -> u8-vec
@@ -567,13 +548,18 @@
   ;; Writes k consecutive replica-mixed tag8 bytes `(id0 ^ (id0>>16)) & 255` into affine compact block dst[p..endp).
   (def fill-tags-run ((dst !u8-vec) (p i64) (endp i64) (id0 i64)) -> !u8-vec
     (fill-tags-run-w dst p endp (fxshr id0 20) (fxand id0 1048575)))
-  ;; Populates replica-mixed tag8[0..n) in affine 8B (wide=nil) or 32B (wide=t) block dst[8..8+n) from dst[56..).
+  ;; Byte offset in [p, endp) where the compact ids of b stop counting up from u, or endp.
+  (def- c8-run-end ((b &u8-vec) (p i64) (endp i64) (u i64)) -> i64
+    (if (and (fx< p endp) (fx= (fxand (u8-vec-u32-at b p) 16777215) u)) (c8-run-end b (fx+ p 8) endp (fx+ u 1)) p))
+  ;; Populates replica-mixed tag8[j..n) in affine 8B (wide=nil, one id run at a time) or 32B (wide=t) block dst from dst[56..).
   (def- fill-tags-from-blk ((dst !u8-vec) (wide bool) (j i64) (n i64)) -> !u8-vec
-    (if (fx>= j n) dst
-      (let* ((p (fx+ 56 (fxshl j (if wide 5 3)))) (lo (u8-vec-u32-at dst p))
-             (tg (if wide (rs-tag8 (fxshr (u8-vec-u32-at dst (fx+ p 4)) 4) lo)
-                   (fxand (fxxor lo (fxshr (fxand lo 16777215) 16)) 255))))
-        (fill-tags-from-blk (u8-vec-set dst (fx+ 8 j) tg) wide (fx+ j 1) n))))
+    (cond
+      ((fx>= j n) dst)
+      (wide (let* ((p (fx+ 56 (fxshl j 5))) (tg (rs-tag8 (fxshr (u8-vec-u32-at dst (fx+ p 4)) 4) (u8-vec-u32-at dst p))))
+              (fill-tags-from-blk (u8-vec-set dst (fx+ 8 j) tg) wide (fx+ j 1) n)))
+      (t (let* ((p (fx+ 56 (fxshl j 3))) (u (fxand (u8-vec-u32-at dst p) 16777215))
+                (e (fxshr (fx- (c8-run-end dst (fx+ p 8) (fx+ 56 (fxshl n 3)) (fx+ u 1)) 56) 3)))
+           (fill-tags-from-blk (fill-tags-run dst (fx+ 8 j) (fx+ 8 e) u) wide e n)))))
   ;; Builds raw element buffer (no 56B/8B header) for mode 0 (8B), 1 (16B medium), or 2 (32B full-wide) splits.
   (def build-splice-raw-buf ((b u8-vec) (n i64) (nn i64) (off i64) (r i64) (s i64) (l i64) (k i64)
                              (orig i64) (txt str) (pk i64) (mode i64)) -> u8-vec
@@ -1152,18 +1138,40 @@
   ;; Direct zero-rebuild block text & canonical digest walkers (8B compact & 32B wide)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fast compact 8B/elem all-live code point loop (1 load + 1 shift for full 21-bit Unicode cp!).
-  (def- push-cps-live-c ((sb !strbuf) (b u8-vec) (p i64) (endp i64)) -> !strbuf
+  ;; Appends code point cp, encoding the 1 to 3 byte forms inline.
+  (defmacro push-cp-in (sb cp)
+    `(cond ((fx< ,cp 128) (strbuf-push-byte! ,sb ,cp))
+           ((fx< ,cp 2048) (strbuf-push-u16! ,sb (fxor 32960 (fxor (fxshr ,cp 6) (fxshl (fxand ,cp 63) 8)))))
+           ((fx< ,cp 65536)
+            (strbuf-push-byte! (strbuf-push-u16! ,sb (fxor 32992 (fxor (fxshr ,cp 12) (fxshl (fxand (fxshr ,cp 6) 63) 8)))) (fxor 128 (fxand ,cp 63))))
+           (t (push-cp ,sb ,cp))))
+  ;; Appends the compact code points at byte offsets [p, endp) of b one at a time.
+  (def- push-cps-one-c ((sb !strbuf) (b u8-vec) (p i64) (endp i64)) -> !strbuf
     (if (fx>= p endp) sb
-      (let ((cp (fxshr (u8-vec-u32-at b p) 11)))
-        (push-cps-live-c (if (fx< cp 128) (strbuf-push-byte! sb cp) (push-cp sb cp)) b (fx+ p 8) endp))))
-
+      (let ((cp (fxshr (u8-vec-u32-at b p) 11))) (push-cps-one-c (push-cp-in sb cp) b (fx+ p 8) endp))))
+  ;; The high words of the compact elements at p - 4 and p + 28 as the low and high half of a u64.
+  (defmacro c8-cp-pair (b p) `(u64-or (u64-shl (u8-vec-u32-at ,b (fx+ ,p 32)) 32) (u8-vec-u32-at ,b ,p)))
+  ;; Appends the compact code points at byte offsets [p, endp) of b, eight per u64 store while they are ASCII. A code
+  ;; point fills bits 11..31 of its half, so any bit above 17 means a wider one.
+  (def- push-cps-live-c ((sb !strbuf) (b u8-vec) (p i64) (endp i64)) -> !strbuf
+    (if (or (fx> (fx+ p 64) endp) (fx>= (u8-vec-u32-at b p) 262144)) (push-cps-one-c sb b p endp)
+      (let* ((w3 (c8-cp-pair b (fx+ p 24))) (w0 (c8-cp-pair b p)) (w1 (c8-cp-pair b (fx+ p 8))) (w2 (c8-cp-pair b (fx+ p 16)))
+             (m (u64 1117103814080512)))
+        (if (u64= (u64-and (u64-or (u64-or w0 w1) (u64-or w2 w3)) (u64 18445618178097414144)) (u64 0))
+          (push-cps-live-c
+            (strbuf-push-u64! sb (u64-or (u64-or (u64-shr (u64-and w0 m) 11) (u64-shr (u64-and w1 m) 3))
+                                   (u64-or (u64-shl (u64-and w2 m) 5) (u64-shl (u64-and w3 m) 13))))
+            b (fx+ p 64) endp)
+          (push-cps-one-c sb b p endp)))))
   ;; Fast wide 16B/32B all-live code point loop (reads cp32 at step 16 or 32 directly from block).
   (def- push-cps-live-w ((sb !strbuf) (b u8-vec) (p i64) (endp i64) (step i64)) -> !strbuf
     (if (fx>= p endp) sb
-      (let ((cp (u8-vec-u32-at b p)))
-        (push-cps-live-w (if (fx< cp 128) (strbuf-push-byte! sb cp) (push-cp sb cp)) b (fx+ p step) endp step))))
-
+      (let ((cp (u8-vec-u32-at b p))) (push-cps-live-w (if (fx< cp 128) (strbuf-push-byte! sb cp) (push-cp sb cp)) b (fx+ p step) endp step))))
+  ;; Appends the compact code points at the set bits of live, one run of live elements at a time.
+  (def- push-cps-runs-c ((sb !strbuf) (b u8-vec) (live i64)) -> !strbuf
+    (if (fx= live 0) sb
+      (let* ((j (i64-ctz live)) (e (fx+ j (i64-ctz (fxxor (fxshr live j) -1)))))
+        (push-cps-runs-c (push-cps-live-c sb b (fx+ 60 (fxshl j 3)) (fx+ 60 (fxshl e 3))) b (fxand live (fxshl -1 e))))))
   ;; 2x-unrolled live-bit loop over compact 8B/elem block b (combined ASCII pair check!).
   (def- push-cps-mask-c ((sb !strbuf) (b u8-vec) (live i64)) -> !strbuf
     (if (fx= live 0) sb
@@ -1180,7 +1188,8 @@
       (let ((cp (u8-vec-u32-at b (fx+ base (fxshl (i64-ctz live) sh)))))
         (push-cps-mask-w (if (fx< cp 128) (strbuf-push-byte! sb cp) (push-cp sb cp)) b (fxand live (fx- live 1)) base sh))))
 
-  ;; Appends live code points of serial chunk bs[i..] directly to sb using flat bufs and 60-bit bmeta.
+  ;; Appends live code points of serial chunk bs[i..] directly to sb using flat bufs and 60-bit bmeta. A compact block goes
+  ;; run by run when its live runs average 8 or more elements (a run costs one call), and bit by bit otherwise.
   (def- push-text ((sb !strbuf) (bs i32-vec) (bufs (vec u8-vec)) (bmeta i64-vec) (i i64)) -> !strbuf
     (if (fx>= i (i32-vec-len bs)) sb
       (let* ((ser (i32-vec-ref bs i)) (meta (i64-vec-ref bmeta ser)) (vis (fxshr meta 54)) (dm (fxand meta 18014398509481983)))
@@ -1192,22 +1201,24 @@
                 (if wide (push-cps-live-w sb b (if m16 20 80) (u8-vec-len b) (if m16 16 32))
                   (push-cps-live-c sb b 60 (fx+ 60 (fxshl n 3))))
                 (let ((live (fxxor (fx- (fxshl 1 n) 1) dm)))
-                  (if wide (push-cps-mask-w sb b live (if m16 20 80) (if m16 4 5)) (push-cps-mask-c sb b live))))))
+                  (cond (wide (push-cps-mask-w sb b live (if m16 20 80) (if m16 4 5)))
+                        ((fx>= vis (fxshl (fx- (fx+ n 1) vis) 3)) (push-cps-runs-c sb b live)) (t (push-cps-mask-c sb b live)))))))
           bs bufs bmeta (fx+ i 1)))))
 
   ;; Appends live code points of serial chunks cs[i..] directly to sb (zero table rebuild).
   (def push-chunks-text ((sb !strbuf) (cs (vec i32-vec)) (bufs (vec u8-vec)) (bmeta i64-vec) (i i64)) -> !strbuf
     (if (fx>= i (vec-len cs)) sb (push-chunks-text (push-text sb (vec-ref cs i) bufs bmeta 0) cs bufs bmeta (fx+ i 1))))
 
-  ;; Serializes elements [j..n) of one compact 8B/elem block into sb for rga-digest using omap.
-  (def- digest-els-c ((b u8-vec) (dm i64) (j i64) (n i64) (omap (map i64 i64)) (sb !strbuf)) -> !strbuf
+  ;; Serializes elements [j..n) of one compact 8B/elem block into sb for rga-digest using omap. An element right after
+  ;; prev = id - 1 has it as its origin (it was placed next to its origin or to an element with a greater key).
+  (def- digest-els-c ((b u8-vec) (dm i64) (j i64) (n i64) (prev i64) (omap (map i64 i64)) (sb !strbuf)) -> !strbuf
     (if (fx>= j n) sb
       (let* ((p (fx+ 56 (fxshl j 3)))
              (w0 (u8-vec-u32-at b p)) (u3 (u8-vec-u32-at b (fx+ p 3))) (w1 (u8-vec-u32-at b (fx+ p 4)))
              (id (c24-id w0)) (key (c8-key w0 u3)) (cp (fxshr w1 11))
-             (ov (map-get omap id)) (orig (if (null ov) (fx- id 1) ov))
+             (orig (if (fx= prev (fx- id 1)) prev (c8-orig-om id omap)))
              (dead (if (not (fx= (fxand dm (fxshl 1 j)) 0)) 1 0)))
-        (digest-els-c b dm (fx+ j 1) n omap
+        (digest-els-c b dm (fx+ j 1) n id omap
           (push-cp (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! sb dead) id) key) orig) cp)))))
 
   ;; Serializes elements [j..n) of one wide 16B/32B block into sb for rga-digest.
@@ -1234,8 +1245,7 @@
       (let* ((ser (i32-vec-ref bs bi)) (b (vec-ref bufs ser)) (dm (fxand (i64-vec-ref bmeta ser) 18014398509481983))
              (n (u8-vec-u32-at b 4)) (wide (not (fx= (fxand (u8-vec-u32-at b 0) 1) 0))))
         (digest-blks bs bufs bmeta omap (fx+ bi 1)
-          (if wide (digest-els-w b dm (blk-m16? b) 0 n omap sb) (digest-els-c b dm 0 n omap sb))))))
-
+          (if wide (digest-els-w b dm (blk-m16? b) 0 n omap sb) (digest-els-c b dm 0 n -1 omap sb))))))
   ;; Serializes serial chunks cs[ci..] directly into sb for rga-digest.
   (def digest-chunks-buf ((cs (vec i32-vec)) (bufs (vec u8-vec)) (bmeta i64-vec) (omap (map i64 i64))
                           (ci i64) (sb !strbuf)) -> !strbuf
@@ -1257,7 +1267,6 @@
                  (tgt (pid (slot-rid-fast rm01 rm23 (fxand (fxshr w 20) 3)) (fxand w 1048575))))
             (blog-bank-del ws (fx+ j 1) end j0 r base rm01 rm23
               (map-put dm id (make-delrec id tgt (fxshr w 27))) (fx+ nd 1)))))))
-
   ;; Folds all raw batch i64-vec blogs into (dm, nd).
   (def- blogs-del-to-map ((bs (list i64-vec)) (rm01 i64) (rm23 i64)
                           (dm (map i64 DelRec)) (nd i64)) -> (values (map i64 DelRec) i64)
@@ -1274,20 +1283,17 @@
                   (blog-bank-del ws 65 n 65 (fx- (fxshr hB 20) 1) (fxand hB 1048575) rm01 rm23 dm1 nd1)
                   (values dm1 nd1))
             (blogs-del-to-map (cdr bs) rm01 rm23 dm2 nd2))))))
-
   ;; Decodes packed 60-bit local deletes `(s:19<<41 | l:19<<22 | tr:3<<19 | ts:19)` from one ldops list.
   (def- ldlog-one-to-map ((xs (list i64)) (r0 i64) (dm (map i64 DelRec)) (nd i64)) -> (values (map i64 DelRec) i64)
     (if (null xs) (values dm nd)
       (let* ((w (car xs)) (id (pid r0 (fxshr w 41)))
              (l (fxand (fxshr w 22) 524287)) (tgt (pid (fxand (fxshr w 19) 7) (fxand w 524287))))
         (ldlog-one-to-map (cdr xs) r0 (map-put dm id (make-delrec id tgt l)) (fx+ nd 1)))))
-
   ;; Folds compact local delete lists ldlog into (dm, nd).
   (def- ldlog-to-map ((xs (list (list i64))) (r0 i64) (dm (map i64 DelRec)) (nd i64)) -> (values (map i64 DelRec) i64)
     (if (null xs) (values dm nd)
       (bind ((dm1 (map i64 DelRec)) (nd1 i64)) (ldlog-one-to-map (car xs) r0 dm nd)
         (ldlog-to-map (cdr xs) r0 dm1 nd1))))
-
   ;; Folds single-op DelRec list dops into (dm, nd).
   (def- dops-to-map ((dops (list DelRec)) (dm (map i64 DelRec)) (nd i64)) -> (values (map i64 DelRec) i64)
     (if (null dops) (values dm nd)
@@ -1300,7 +1306,6 @@
     (bind ((dm1 (map i64 DelRec)) (nd1 i64)) (dops-to-map dops (map) 0)
       (bind ((dm2 (map i64 DelRec)) (nd2 i64)) (ldlog-to-map ldlog r0 dm1 nd1)
         (blogs-del-to-map blogs rm01 rm23 dm2 nd2))))
-
   ;; Scans one raw blog bank slice ws[j..end) collecting DelRecs.
   (def- blog-bank-del-since ((ws i64-vec) (j i64) (end i64) (j0 i64) (r i64) (base i64) (rm01 i64) (rm23 i64)
                              (acc (list DelRec))) -> (list DelRec)
@@ -1311,7 +1316,6 @@
           (let* ((id (pid r (fx+ base (fx- j j0))))
                  (tgt (pid (slot-rid-fast rm01 rm23 (fxand (fxshr w 20) 3)) (fxand w 1048575))))
             (blog-bank-del-since ws (fx+ j 1) end j0 r base rm01 rm23 (cons (make-delrec id tgt (fxshr w 27)) acc)))))))
-
   ;; Collects DelRecs from one raw blog bank slice filtered by vc (O(1) bank skip!).
   (def- blog-bank-del-vc ((ws i64-vec) (j0 i64) (end i64) (hdr i64) (rm01 i64) (rm23 i64)
                           (vc cr/VClock) (acc (list DelRec))) -> (list DelRec)
@@ -1320,7 +1324,6 @@
         (if (fx<= (fx+ base (fx- (fx- end j0) 1)) vr) acc
           (let ((start (if (fx>= vr base) (fx+ j0 (fx- (fx+ vr 1) base)) j0)))
             (blog-bank-del-since ws start end j0 r base rm01 rm23 acc))))))
-
   ;; Collects DelRecs from raw batch blogs not covered by vc.
   (def- blogs-del-since ((bs (list i64-vec)) (rm01 i64) (rm23 i64) (vc cr/VClock) (acc (list DelRec))) -> (list DelRec)
     (if (null bs) acc
@@ -1328,29 +1331,34 @@
              (a1 (if (fx> n 1) (blog-bank-del-vc ws 1 (if (fx< n 64) n 64) (i64-vec-ref ws 0) rm01 rm23 vc acc) acc))
              (a2 (if (fx> n 65) (blog-bank-del-vc ws 65 n (i64-vec-ref ws 64) rm01 rm23 vc a1) a1)))
         (blogs-del-since (cdr bs) rm01 rm23 vc a2))))
-
-  ;; Scans one compact local delete list xs collecting DelRecs not covered by vr.
-  (def- ldlog-one-since ((xs (list i64)) (r0 i64) (vr i64) (acc (list DelRec))) -> (list DelRec)
-    (if (null xs) acc
+  ;; Collects DelRecs newer than seq vr from local deletes xs, then lists rest (one replica, newest first).
+  (def- ldlog-since ((xs (list i64)) (rest (list (list i64))) (r0 i64) (vr i64) (acc (list DelRec))) -> (list DelRec)
+    (if (null xs) (if (null rest) acc (ldlog-since (car rest) (cdr rest) r0 vr acc))
       (let* ((w (car xs)) (s (fxshr w 41)))
-        (ldlog-one-since (cdr xs) r0 vr
-          (if (fx<= s vr) acc
+        (if (fx<= s vr) acc
+          (ldlog-since (cdr xs) rest r0 vr
             (cons (make-delrec (pid r0 s) (pid (fxand (fxshr w 19) 7) (fxand w 524287)) (fxand (fxshr w 22) 524287)) acc))))))
-
-  ;; Collects DelRecs from compact local ldlog not covered by vc.
-  (def- ldlog-since ((xs (list (list i64))) (r0 i64) (vr i64) (acc (list DelRec))) -> (list DelRec)
-    (if (null xs) acc (ldlog-since (cdr xs) r0 vr (ldlog-one-since (car xs) r0 vr acc))))
-
-  ;; Collects DelRecs from dops not covered by vc.
-  (def- dops-since ((dops (list DelRec)) (vc cr/VClock) (acc (list DelRec))) -> (list DelRec)
+  ;; Collects DelRecs from dops not covered by vc, one clock lookup per entry.
+  (def- dops-all ((dops (list DelRec)) (vc cr/VClock) (acc (list DelRec))) -> (list DelRec)
     (if (null dops) acc
       (let* ((dr (car dops)) (id (delrec-id dr)))
-        (dops-since (cdr dops) vc (if (fx<= (pid-s id) (cr/vc-get vc (pid-r id))) acc (cons dr acc))))))
-
+        (dops-all (cdr dops) vc (if (fx<= (pid-s id) (cr/vc-get vc (pid-r id))) acc (cons dr acc))))))
+  ;; Collects DelRecs from dops not covered by vc, ending early like olog-since. From a fifth replica on, dops-all does the rest.
+  (def- dops-since ((dops (list DelRec)) (vc cr/VClock) (rm01 i64) (rm23 i64) (cov i64) (need i64) (acc (list DelRec))) -> (list DelRec)
+    (if (null dops) acc
+      (let* ((dr (car dops)) (id (delrec-id dr)) (sl (rslot rm01 rm23 (pid-r id))) (bit (if (fx< sl 0) 0 (fxshl 1 sl))))
+        (cond
+          ((not (fx= (fxand cov bit) 0)) (dops-since (cdr dops) vc rm01 rm23 cov need acc))
+          ((fx< sl 0) (dops-all dops vc acc))
+          ((fx> (pid-s id) (cr/vc-get vc (pid-r id))) (dops-since (cdr dops) vc rm01 rm23 cov need (cons dr acc)))
+          ((fx= (fxand (fxor cov bit) need) need) acc)
+          (t (dops-since (cdr dops) vc rm01 rm23 (fxor cov bit) need acc))))))
   ;; Collects all DelRecs from dops + compact ldlog + raw batch blogs not covered by vc.
   (def del-ops-collect ((dops (list DelRec)) (ldlog (list (list i64))) (blogs (list i64-vec))
                         (r0 i64) (rm01 i64) (rm23 i64) (vc cr/VClock)) -> (list DelRec)
-    (blogs-del-since blogs rm01 rm23 vc (ldlog-since ldlog r0 (cr/vc-get vc r0) (dops-since dops vc nil))))
+    ;; need: one bit per slot in use, or -1 when all four are (as in need-rids).
+    (let ((need (if (fx> rm23 33554431) -1 (fxor 1 (fxor (if (fx> rm01 33554431) 2 0) (if (fx> rm23 0) 4 0))))))
+      (blogs-del-since blogs rm01 rm23 vc (ldlog-since nil ldlog r0 (cr/vc-get vc r0) (dops-since dops vc rm01 rm23 0 need nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Flat per-slot wb + 64-slot wt pages, whi/wovl overflow, and O(N) geometric compaction
@@ -1365,27 +1373,25 @@
   ;; Fills lanes [i..e) of affine i32-vec pg with consecutive hint-packed values v, v+1, ... (used by cold whi).
   (def fill-page-hints ((pg !i32-vec) (i i64) (e i64) (v i64)) -> !i32-vec
     (if (fx>= i e) pg (fill-page-hints (i32-vec-set pg i v) (fx+ i 1) e (fx+ v 1))))
-
   ;; Fills byte offsets [p..endp) (stride 2) of affine u8-vec pg with constant u16 value v1 (ser + 1).
   (def fill-u16-val ((pg !u8-vec) (p i64) (endp i64) (v1 i64)) -> !u8-vec
     (if (fx>= p endp) pg (fill-u16-val (u8-vec-set-u16 pg p v1) (fx+ p 2) endp v1)))
-
-  ;; Fills flat u16 wb[0..2*k) directly for sz-element empty-doc blocks (no div/mod).
-  (def- fill-empty-wb-loop ((dst !u8-vec) (p i64) (endp i64) (sz i64) (ser1 i64) (off i64)) -> !u8-vec
-    (cond
-      ((fx>= p endp) dst)
-      ((fx>= off sz) (fill-empty-wb-loop dst p endp sz (fx+ ser1 1) 0))
-      (t (fill-empty-wb-loop (u8-vec-set-u16 dst p ser1) (fx+ p 2) endp sz ser1 (fx+ off 1)))))
-
+  ;; fill-u16-val for long runs: four entries per store.
+  (def- fill-u16-long ((pg !u8-vec) (p i64) (endp i64) (v1 i64)) -> !u8-vec
+    (if (fx> (fx+ p 8) endp) (fill-u16-val pg p endp v1)
+      (fill-u16-long (u8-vec-set-u64 pg p (u64* (u64 v1) (u64 281479271743489))) (fx+ p 8) endp v1)))
+  ;; Fills flat u16 wb[p..endp) for empty-doc blocks of szb bytes of entries each, serials ser1 - 1 on.
+  (def- fill-empty-wb-loop ((dst !u8-vec) (p i64) (endp i64) (szb i64) (ser1 i64)) -> !u8-vec
+    (if (fx>= p endp) dst
+      (let ((e (if (fx> (fx+ p szb) endp) endp (fx+ p szb))))
+        (fill-empty-wb-loop (fill-u16-long dst p e ser1) e endp szb (fx+ ser1 1)))))
   ;; Zero-clone O(k) flat u16 location array builder for an empty-doc insert of k <= 2^21 elements at s=1 (nser < 65534).
   (def build-empty-wb ((k i64) (sz i64)) -> u8-vec
-    (fill-empty-wb-loop (u8-vec-make (fxshl k 1) 0) 0 (fxshl k 1) sz 1 0))
-
+    (fill-empty-wb-loop (u8-vec-make (fxshl k 1) 0) 0 (fxshl k 1) (fxshl sz 1) 1))
   ;; Reads u16 entry at tail offset ti from 128-byte u8-vec wt pages (0=absent, 1..65534=ser+1, 65535=wovl).
   (def wt-pages-get ((wt (vec u8-vec)) (ti i64)) -> i64
     (let ((pi (fxshr ti 6)))
       (if (fx< pi (vec-len wt)) (u8-vec-u16-at (vec-ref wt pi) (fxshl (fxand ti 63) 1)) 0)))
-
   ;; Commits a 128-byte u8-vec page pg into 1-level wt at page index pi, growing with zero pages when needed.
   (def- wt-set-page ((wt (vec u8-vec)) (pi i64) (pg u8-vec)) -> (vec u8-vec)
     (let ((n (vec-len wt)))
@@ -1394,11 +1400,9 @@
         ((fx= pi n) (vec-push wt pg))
         (t (let (((ep u8-vec) (u8-vec-make 128 0)))
              (vec-set (vec-append wt (vec-make (fx- (fx+ pi 1) n) ep)) pi pg))))))
-
   ;; Clones 128-byte page pi from wt into a fresh affine !u8-vec (or creates a fresh zero page).
   (def- wt-clone-page ((wt (vec u8-vec)) (pi i64)) -> !u8-vec
     (if (fx< pi (vec-len wt)) (vec-sub (vec-ref wt pi) 0 128) (u8-vec-make 128 0)))
-
   ;; Writes consecutive seqs s..end-1 (s - 1 >= wbl, end - 1 <= 2097152) with u16 value v1 into 128-byte wt pages.
   (def wt-pages-put-run ((wt (vec u8-vec)) (wbl i64) (s i64) (end i64) (v1 i64)) -> (vec u8-vec)
     (if (fx>= s end) wt
@@ -1406,7 +1410,6 @@
              (take (if (fx< (fx- 64 lo) rem) (fx- 64 lo) rem))
              (pg1 (fill-u16-val (wt-clone-page wt pi) (fxshl lo 1) (fxshl (fx+ lo take) 1) v1)))
         (wt-pages-put-run (wt-set-page wt pi pg1) wbl (fx+ s take) end v1))))
-
   ;; Copies cnt u16 entries bwt[boff..boff+cnt) into 128B u8-vec wt pages via ONE AVX2 u8-vec-copy per page!
   (def wt-pages-copy-bwt ((wt (vec u8-vec)) (wbl i64) (base i64) (bwt &u8-vec) (boff i64) (cnt i64)) -> (vec u8-vec)
     (if (fx<= cnt 0) wt
@@ -1414,17 +1417,14 @@
              (take (if (fx< (fx- 64 lo) cnt) (fx- 64 lo) cnt))
              (pg1 (u8-vec-copy (wt-clone-page wt pi) (fxshl lo 1) bwt (fxshl boff 1) (fxshl take 1))))
         (wt-pages-copy-bwt (wt-set-page wt pi pg1) wbl (fx+ base take) bwt (fx+ boff take) (fx- cnt take)))))
-
   ;; Counts non-zero u16 entries in byte slice [p..endp) of u8-vec pg.
   (def- count-u16-nz ((pg u8-vec) (p i64) (endp i64) (acc i64)) -> i64
     (if (fx>= p endp) acc
       (count-u16-nz pg (fx+ p 2) endp (if (fx> (u8-vec-u16-at pg p) 0) (fx+ acc 1) acc))))
-
   ;; Counts indexed entries across 128B u8-vec wt pages[i..].
   (def- count-wt-pages ((wt (vec u8-vec)) (i i64) (acc i64)) -> i64
     (if (fx>= i (vec-len wt)) acc
       (count-wt-pages wt (fx+ i 1) (count-u16-nz (vec-ref wt i) 0 128 acc))))
-
   ;; Maps consecutive seqs s..end-1 of replica r into overflow 32-slot map whi.
   (def whi-put-run ((whi (map i64 i32-vec)) (r i64) (s i64) (end i64) (v i64)) -> (map i64 i32-vec)
     (if (fx>= s end)
@@ -1434,28 +1434,25 @@
              (pk (fxor (fxshl r 31) pidx)) (pg0 (map-get whi pk))
              (pg1 (fill-page-hints (if (null pg0) (i32-vec-make 32 -1) (vec-sub pg0 0 32)) lo (fx+ lo take) v)))
         (whi-put-run (map-put whi pk pg1) r (fx+ s take) end (fx+ v take)))))
-
   ;; Maps consecutive seqs s..end-1 of replica r into wovl (cold ser >= 65534 overflow).
   (def wovl-put-run ((wovl (map i64 i64)) (r i64) (s i64) (end i64) (v i64)) -> (map i64 i64)
     (if (fx>= s end) wovl (wovl-put-run (map-put wovl (pid r s) v) r (fx+ s 1) end (fx+ v 1))))
-
   ;; Inserts all elements [j..n) of block b into split-overflow map wovl (cold gen == 2 fallback).
   (def index-blk-wovl ((b u8-vec) (j i64) (n i64) (ser7 i64) (wovl (map i64 i64))) -> (map i64 i64)
     (if (fx>= j n) wovl
       (let ((wide (not (fx= (fxand (u8-vec-u32-at b 0) 1) 0))))
         (index-blk-wovl b (fx+ j 1) n ser7 (map-put wovl (blk-id-raw b wide j) (fxor ser7 j))))))
-
   ;; Read-only parameters for O(1)-stack multi-piece split indexing.
   (struct MultiIdxCtx (rm01 i64) (rm23 i64) (r i64) (rsl i64) (wbl i64))
-
   ;; Commits a cached whi page if pk >= 0.
   (def- flush-whi-pg ((whi (map i64 i32-vec)) (pk i64) (pg i32-vec)) -> (map i64 i32-vec)
     (if (fx< pk 0) whi (map-put whi pk pg)))
-
   ;; Commits a cached 128B u8-vec wt page into affine wt if pi >= 0.
   (def- flush-wt-aff ((wt (!vec u8-vec)) (pi i64) (pg u8-vec)) -> (!vec u8-vec)
     (if (fx< pi 0) wt (vec-set wt pi pg)))
-
+  ;; First slot of wide block b in [j, n) whose id breaks the run id, id + 1, ..., or n.
+  (def- id-run-end ((b u8-vec) (j i64) (n i64) (id i64)) -> i64
+    (if (and (fx< j n) (fx= (blk-id-raw b t j) id)) (id-run-end b (fx+ j 1) n (fx+ id 1)) j))
   ;; Self-tail-recursive O(1)-stack indexer for multi-piece splits: updates pre-sized affine 128B u16 wt pages, wovl, and whi.
   (def- index-multi-loop ((mc MultiIdxCtx) (bs (list (pair u8-vec i64))) (b u8-vec) (wide bool) (ser7 i64)
                           (j i64) (n i64) (wt (!vec u8-vec)) (wpi i64) (wpg !u8-vec)
@@ -1474,14 +1471,18 @@
               (esl (if (fx= er (multiidxctx-r mc)) (multiidxctx-rsl mc) (rslot (multiidxctx-rm01 mc) (multiidxctx-rm23 mc) er))))
          (cond
            ((and (fx= er (multiidxctx-r mc)) (fx>= esl 0) (fx<= es 2097152) (fx>= (fx- es 1) (multiidxctx-wbl mc)))
-            (let* ((ti (fx- (fx- es 1) (multiidxctx-wbl mc))) (pi (fxshr ti 6)) (lo (fxshl (fxand ti 63) 1))
-                   (v1 (if (fx< ser 65534) (fx+ ser 1) 65535))
+            ;; Slots j..je-1 hold consecutive ids inside one page, so they share one fill (one slot at a time above 65,533).
+            (let* ((ti (fx- (fx- es 1) (multiidxctx-wbl mc))) (pi (fxshr ti 6)) (lo (fxand ti 63))
+                   (room (if (fx< (fx- 64 lo) (fx- 2097153 es)) (fx- 64 lo) (fx- 2097153 es))) (je0 (if (fx< (fx+ j room) n) (fx+ j room) n))
+                   (je (cond ((fx>= ser 65534) (fx+ j 1)) (wide (id-run-end b (fx+ j 1) je0 (fx+ id 1)))
+                         (t (fxshr (fx- (c8-run-end b (fx+ 64 (fxshl j 3)) (fx+ 56 (fxshl je0 3)) (id-c24 er (fx+ es 1))) 56) 3))))
+                   (p (fxshl lo 1)) (endp (fxshl (fx+ lo (fx- je j)) 1)) (v1 (if (fx< ser 65534) (fx+ ser 1) 65535))
                    (wovl1 (if (fx< ser 65534) wovl (map-put wovl id wv))))
               (if (fx= pi wpi)
-                (index-multi-loop mc bs b wide ser7 (fx+ j 1) n wt wpi (u8-vec-set-u16 wpg lo v1) wovl1 whi cpk cpg)
+                (index-multi-loop mc bs b wide ser7 je n wt wpi (fill-u16-long wpg p endp v1) wovl1 whi cpk cpg)
                 (let* (((wt1 (!vec u8-vec)) (flush-wt-aff wt wpi wpg))
                        ((npg !u8-vec) (vec-sub (vec-ref wt1 pi) 0 128)))
-                  (index-multi-loop mc bs b wide ser7 (fx+ j 1) n wt1 pi (u8-vec-set-u16 npg lo v1) wovl1 whi cpk cpg)))))
+                  (index-multi-loop mc bs b wide ser7 je n wt1 pi (fill-u16-long npg p endp v1) wovl1 whi cpk cpg)))))
            ((and (fx>= esl 0) (fx<= es 2097152))
             (index-multi-loop mc bs b wide ser7 (fx+ j 1) n wt wpi wpg (map-put wovl id wv) whi cpk cpg))
            (t
@@ -1491,14 +1492,12 @@
                 (let* ((whi1 (flush-whi-pg whi cpk cpg)) (pg0 (map-get whi1 pk))
                        ((npg !i32-vec) (if (null pg0) (i32-vec-make 32 -1) (vec-sub pg0 0 32))))
                   (index-multi-loop mc bs b wide ser7 (fx+ j 1) n wt wpi wpg wovl whi1 pk (i32-vec-set npg sl wv)))))))))))
-
   ;; Pre-sizes affine 128-byte u8-vec wt page vector to hold at least need-pages pages.
   (def- grow-wt-pages ((wt (vec u8-vec)) (need-pages i64)) -> (!vec u8-vec)
     (let ((cur (vec-len wt)))
       (if (fx<= need-pages cur) (vec-sub wt 0 cur)
         (let (((ep u8-vec) (u8-vec-make 128 0)))
           (vec-append wt (vec-make (fx- need-pages cur) ep))))))
-
   ;; Indexes all pieces bs of a multi-way split into 128B u16 wt pages (for r up to last-s), wovl, and whi in O(1) stack.
   (def index-multi-blks ((bs (list (pair u8-vec i64))) (rm01 i64) (rm23 i64) (r i64) (rsl i64) (wbl i64)
                          (last-s i64) (wt0 (vec u8-vec)) (wovl (map i64 i64)) (whi (map i64 i32-vec)))
@@ -1509,7 +1508,6 @@
            ((wt-aff (!vec u8-vec)) (grow-wt-pages wt0 np)))
       (index-multi-loop (make-multiidxctx rm01 rm23 r rsl wbl) bs (u8-vec-make 0 0) nil 0 0 0
         wt-aff -1 (u8-vec-make 0 0) wovl whi -1 (i32-vec-make 0 0))))
-
   ;; Output of O(N) geometric u16 wb compaction (wt0..wt3 reset to empty, wovl cleared for nbpos < 65534, sbase = nbpos).
   (struct CompactOut (binfo i64-vec) (wb0 u8-vec) (wb1 u8-vec) (wb2 u8-vec) (wb3 u8-vec) (whi (map i64 i32-vec)) (wovl (map i64 i64)))
 
@@ -1628,7 +1626,8 @@
       (let ((pg (map-get whi (car ks)))) (count-whi-keys (cdr ks) whi (if (null pg) acc (count-i32-nonneg pg 0 (i32-vec-len pg) acc))))))
   ;; Packs u8 dead flags d[i..e) into a bitmask with bit (j - base) set when d[j] != 0.
   (def- pack-dead ((d u8-vec) (i i64) (e i64) (base i64) (acc i64)) -> i64
-    (if (fx>= i e) acc (pack-dead d (fx+ i 1) e base (if (fx= (u8-vec-ref d i) 0) acc (fxor acc (fxshl 1 (fx- i base)))))))
+    (cond ((fx>= i e) acc) ((and (fx<= (fx+ i 8) e) (u64= (u8-vec-u64-at d i) (u64 0))) (pack-dead d (fx+ i 8) e base acc))
+          (t (pack-dead d (fx+ i 1) e base (if (fx= (u8-vec-ref d i) 0) acc (fxor acc (fxshl 1 (fx- i base))))))))
   ;; Unpacks dead mask dm for lanes [0..n) into u8-vec out[dst..).
   (def- unpack-dead ((out !u8-vec) (dm i64) (i i64) (n i64) (dst i64)) -> !u8-vec
     (if (fx>= i n) out (unpack-dead (u8-vec-set out (fx+ dst i) (fxand (fxshr dm i) 1)) dm (fx+ i 1) n dst)))
@@ -1901,7 +1900,7 @@
                          (ncs (apply vec (chunks-range cs 0 ci mid)))
                          (ncv (build-cvis-sers ncs nbmeta 0 (i32-vec-make (vec-len ncs) 0))))
                     (make-splitout ncs ncv (cbvis-build-flat ncs nbmeta) nbufs nbmeta
-                      (patch-binfo-sers-from (vec-sub bi0 0 (i64-vec-len bi0)) ncs 0 nser) nser sbase
+                      (patch-binfo-sers-from (vec-sub bi0 0 (i64-vec-len bi0)) ncs ci nser) nser sbase
                       wb0 wb1 wb2 wb3 nt0 nt1 nt2 nt3 whi-b wovl-b))))))))))
 
   ;; Collects (replica . seq) pairs for overflow replicas listed in ks.
