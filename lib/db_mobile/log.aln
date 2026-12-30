@@ -164,6 +164,7 @@
 
   ;; Check the shared frame opening, returning the payload length, header CRC and a tag.
   ;; The tag is zero on success, -1 for short input, -2 for a clean end, or an error tag below -2.
+  ;; Note: fxor is bitwise OR, so any negative off or seed keeps the sign bit set and cannot cancel.
   (def- frame-head-at ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 i64 i64)
     (let ((rlen (string-length raw)))
       (cond

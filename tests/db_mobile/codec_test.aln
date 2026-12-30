@@ -115,9 +115,23 @@
 (def- g-codec-guard-pins () -> bool
   (and (wire-codec-boundary-pins) (fast-chunk-boundary-pins)))
 
+
+;; Pin exact on-disk 8-byte header literals (magic + LE u32 version 1) for ADSC, ADMW, ADMM, and ADRS.
+(def- g-header-golden-bytes () -> bool
+  (let* ((v1 (cat (bytes-byte 1) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))
+         (r0 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))
+         (sc (match (cd/adsc-encode 1 nil) ((res/Ok b) b) ((res/Err _) "")))
+         (mw (match (cd/admw-encode (list (cd/OpPut 1 r0))) ((res/Ok b) b) ((res/Err _) "")))
+         (mm (match (cd/admm-encode t 1 sc) ((res/Ok b) b) ((res/Err _) "")))
+         (rs (match (cd/adrs-encode sc nil) ((res/Ok b) b) ((res/Err _) ""))))
+    (and (equal (sub sc 0 8) (cat "ADSC" v1))
+         (equal (sub mw 0 8) (cat "ADMW" v1))
+         (equal (sub mm 0 8) (cat "ADMM" v1))
+         (equal (sub rs 0 8) (cat "ADRS" v1)))))
+
 ;; Run the listed groups, then wire boundaries and guard pins. Return 0 or the first failing group index.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
-  (cond ((null groups) (cond ((not (g-wire-boundaries)) i)
+  (cond ((null groups) (cond ((not (and (g-wire-boundaries) (g-header-golden-bytes))) i)
                              ((not (g-codec-guard-pins)) (fx+ i 1))
                              (t 0)))
         (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
