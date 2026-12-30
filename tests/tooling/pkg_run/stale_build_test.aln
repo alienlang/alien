@@ -7,6 +7,9 @@
 ;;; and after another good build it writes its output but exits 1. Both times every check must fail.
 ;;; The checks that want a refusal get the same compiler, which prints the diagnostic they look for each time. Only its exit
 ;;; 1 may pass. Exit 0 is an accepted input, with or without an output file. The rows come from the source of the runner.
+;;; Tool discovery prefers a system or home qemu-aarch64 over PATH, so this test asks it first. When it finds a real
+;;; emulator, the planted compiler copies a real AArch64 program for that target, just as it copies a real Wasm program.
+;;; Only a host without one gets the PATH stub that runs the planted shell script directly.
 
 (import sh :as sh)
 (import str :as s)
@@ -18,7 +21,8 @@
       (error (cat "stale_build_test: not exactly one occurrence of " from))
       (cat (sub src 0 i) to (sub src (fx+ i (len from)) (len src))))))
 
-;; The planted compiler. The file mode beside it says what it does. For Wasm it copies program.wasm. A call that only asks for a
+;; The planted compiler. The file mode beside it says what it does. For Wasm it copies program.wasm, and for AArch64 it
+;; copies program.a64 when the test built one for a real emulator. A call that only asks for a
 ;; JSON report gets a good one in every mode, and a --json build prints it too, so the build itself decides the group rows: a
 ;; discovery that failed first would hide a binary that no build had removed. A program of it prints every marker used below,
 ;; the two results of the varint probe and a line of heap figures.
@@ -32,6 +36,7 @@ if [ -n \"$json\" ] && [ -n \"$check\" ]; then echo \"$j\"; exit 0; fi
 if [ \"$m\" = quiet ]; then [ -z \"$run\" ] || printf 'STALE_MARK\\nALL_TESTS_PASSED\\n'; [ -z \"$json\" ] || echo \"$j\"; exit 0; fi
 [ -n \"$o\" ] || o=\"${0%/*}/program\"
 case \" $* \" in *wasm32*) cp \"${0%/*}/program.wasm\" \"$o\"; echo 'opt-notes: 0 fallback(s)'; [ \"$m\" = good ]; exit;; esac
+case \" $* \" in *aarch64-linux*) if [ -f \"${0%/*}/program.a64\" ]; then cp \"${0%/*}/program.a64\" \"$o\" || exit 1; chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 fallback(s)'; fi; [ \"$m\" = good ]; exit; fi;; esac
 cat > \"$o\" <<'P'
 #!/bin/sh
 case \" $* \" in *' --gc-stats '*) echo 'GC_COLLECTIONS=1 PEAK_LIVE=8 ALLOC_BYTES=8 MINOR=1 MAJOR=0 WEAK_SWEPT=0 TRUE_PEAK_LIVE=8 PEAK_LOS=0 ARENA_PEAK=0' >&2;; esac
@@ -58,6 +63,15 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
 (def- crypto-needles (src) -> str (string-join (needles-of (forms-of src '(run-crypto-strict-reject repo-dir))) "\n"))
 (def- needles-of ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (nth 7 (car xs))) (needles-of (cdr xs)))))
 
+;; The --call names that the jsonschema group runs on its shared AArch64 binary, and one entry definition for each. A real
+;; emulator refuses an unknown --call, so the planted AArch64 program has to carry every name the group uses.
+(def- a64-calls (src) -> (list str) (calls-of (forms-of src '(js-a64-pair repo root))))
+(def- calls-of ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (nth 4 (car xs))) (calls-of (cdr xs)))))
+(def- a64-entries ((names (list str))) -> str (entries-of names (list "main" "other")))
+(def- entries-of ((names (list str)) (seen (list str))) -> str
+  (cond ((null names) "") ((member (car names) seen) (entries-of (cdr names) seen))
+        (t (cat "(def " (car names) " () -> i64 !io (main))\n" (entries-of (cdr names) (cons (car names) seen))))))
+
 ;; What the copy of the runner gets: each builder by name, called in the three modes, and the refusal checks.
 (def- planted (src) -> str
   (cat "(def- stale-rejects () '" (format-sexp (reject-rows src)) ")
@@ -81,11 +95,11 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
       ((equal name \"modes\") (run-modes \".\" alien \"modes\" file nil \"STALE_MARK\" (list 'o1 'o1gc 'o2 'o2gc) t0))
       ((equal name \"varint-exact\") (progn (run-checked-codec \".\" alien tmp \"varint_checked\" file \"STALE_MARK\" t0) (run-varint-gc-exact tmp \"-O2\" t0)))
       ((equal name \"peak-live-cases\") (run-peak-live-cases \".\" alien tmp \"peak\" file nil (list \"main\") \"STALE_MARK\" (mem-limits 100 100 0) (list 'o2) t0))
-      ((equal name \"a64-file\") (run-a64-file \".\" alien tmp nil \"[SKIP] no qemu\" \"one_a64\" \"a64 build\" nil file \"a64 run\" \"main\" \"STALE_MARK\" t0))
+      ((equal name \"a64-file\") (run-a64-file \".\" alien tmp nil \"[SKIP] no qemu\" \"one_a64\" \"a64 build\" (list \"-O2\" \"--target\" \"aarch64-linux\") file \"a64 run\" \"main\" \"STALE_MARK\" t0))
       ((equal name \"a64-cases\") (run-a64-cases \".\" alien tmp \"two\" file (list \"main\" \"other\") \"STALE_MARK\" t0))
       ((equal name \"checked-codec\") (run-checked-codec \".\" alien tmp \"varint_checked\" file \"STALE_MARK\" t0))
       ((equal name \"a64-built\") (run-a64-built \".\" alien tmp nil \"gate\" \"main\" \"STALE_MARK\"
-        (run-marker-check \".\" \"gate\" (list alien \"--file\" file \"--bin\" (sh/path-join tmp \"gate_a64\")) nil nil t0)))
+        (run-marker-check \".\" \"gate\" (list alien \"-O2\" \"--target\" \"aarch64-linux\" \"--file\" file \"--bin\" (sh/path-join tmp \"gate_a64\")) nil nil t0)))
       ((equal name \"wasm-strict\") (run-wasm32-compact-strict \".\" alien tmp \"ws\" file nil \"STALE_MARK\" t0))
       ((equal name \"wasm-marker\") (run-wasm32-compact-marker \".\" alien tmp \"wm\" file nil \"STALE_MARK\" t0))
       ((equal name \"out-elf\") (run-marker-check \".\" \"--out-elf\" (list alien \"--file\" file \"--out-elf\" (sh/path-join tmp \"x.out-elf\")) nil nil t0))
@@ -138,11 +152,17 @@ chmod +x \"$o\"; if [ -n \"$json\" ]; then echo \"$j\"; else echo 'opt-notes: 0 
                         "(listing (progn (print (string-join secs \"\\n\")) 0))"
                         (cat "(listing (progn (stale-all (stale-names) \"" alien "\" \"" dir "\") (stale-reject-all (cons (list \"crypto-strict\") (stale-rejects)) "
                              (format-sexp (crypto-needles forms)) " \"" alien "\" \"" dir "\")))")))
-             (tiny (sh/path-join dir "tiny.aln"))
-             (w (progn (write-file tiny "(def main () -> i64 !io (progn (print \"STALE_MARK\") (print \"ALL_TESTS_PASSED\") 0))\n")
+             (tiny (sh/path-join dir "tiny.aln")) (real-qemu (sh/find-qemu-aarch64))
+             (w (progn (write-file tiny
+                         (cat "(def main () -> i64 !io (progn (print \"STALE_MARK\") (print \"ALL_TESTS_PASSED\") 0))\n(def other () -> i64 !io (main))\n"
+                              (a64-entries (a64-calls (parse-lisp (read-file "tests/stdlib/formats/json/jsonschema_group_engine.aln"))))))
                        (sh/exec-cmd (list "build/alien" "-O1" "--target" "wasm32-wasip1" "--wasm-compact" "--lib-dir" "lib" "--file" tiny "--out-obj" (sh/path-join dir "program.wasm")) "")))
+             (a (if (null real-qemu) 0
+                  (at (sh/exec-cmd (list "build/alien" "-O1" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" tiny "--bin" (sh/path-join dir "program.a64")) "") 0)))
              (_ (write-file (sh/path-join dir "marks") (digest-lines (car (parse-lisp (read-file "tests/stdlib/formats/markup/html5_group_engine.aln"))))))
-             (_ (and (fx= (at w 0) 0) (write-file alien (compiler)) (write-file qemu "#!/bin/sh\nexec \"$@\"\n") (write-file copy src) (sh/chmod "0755" alien) (sh/chmod "0755" qemu)))
+             (_ (and (fx= (at w 0) 0) (fx= a 0) (write-file alien (compiler))
+                     (or (not (null real-qemu)) (and (write-file qemu "#!/bin/sh\nexec \"$@\"\n") (sh/chmod "0755" qemu)))
+                     (write-file copy src) (sh/chmod "0755" alien)))
              (r (sh/exec-timeout 200 (list (cons "PATH" (cat dir ":" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "ALIEN_PKG_FAST" nil))
                   (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--list-sections" "semver") ""))
              (lines (keep-if (lambda ((l str)) -> bool (or (s/starts-with l "STALE ") (s/starts-with l "REJECT "))) (s/split-lines (at r 1)) nil))
