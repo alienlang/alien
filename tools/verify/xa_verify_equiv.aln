@@ -326,33 +326,86 @@
     (xan-let-ok ((vdr (xan-verify-all-defuns defuns smap dmap vmap fnmap tsigs cg sopmap (at p 9) tmap norm-amap 0 0 0)))
       (xan-verify-all-laws laws smap dmap vmap fnmap tsigs cg sopmap tmap norm-amap 0 0 0))))
 
+;; Declaration skeleton of one form: a function keeps only its defining head, because the defun comparison
+;; already checks its signature, contracts and body, while the head itself records privacy that the
+;; prepared program drops. Modules and impl members recurse the same way. Every other declaration stays
+;; verbatim, since preparation drops or desugars traits, imports, exports and FFI forms that still
+;; decide what other code can call and which contracts it inherits.
+(def- xan-equiv-decl-skeleton (f)
+  (if (not (and (pairp f) (symbolp (car f)) (xan-proper-list-p f)))
+    f
+    (let ((hd (car f)))
+      (cond
+        ((xan-def-head-p hd) (list hd))
+        ((and (eq hd 'module) (pairp (cdr f)))
+         (cons hd (cons (cadr f) (xan-equiv-decl-skeletons (cddr f) nil))))
+        ((eq hd 'impl) (cons hd (xan-equiv-decl-skeletons (cdr f) nil)))
+        (t f)))))
+
+;; Declaration skeletons of a form list in source order, built with a tail loop so a wide module
+;; needs no call stack per form.
+(def- xan-equiv-decl-skeletons (forms acc)
+  (if (not (pairp forms))
+    (reverse acc)
+    (xan-equiv-decl-skeletons (cdr forms) (cons (xan-equiv-decl-skeleton (car forms)) acc))))
+
+;; Pushes paired vector elements `0..i` onto an equality worklist.
+(def- xan-equiv-push-vec (a b (i i64) stk)
+  (if (fx< i 0)
+    stk
+    (xan-equiv-push-vec a b (fx- i 1) (cons (cons (at a i) (at b i)) stk))))
+
+;; Structural equality of the value pairs on `stk`, under an explicit stack because the
+;; builtin `equal` runs out of recursion depth on a deeply nested declaration that
+;; preparation itself handles fine.
+(def- xan-equiv-equal-loop (stk)
+  (if (null stk)
+    t
+    (let* ((pr (car stk))
+           (a (car pr))
+           (b (cdr pr))
+           (rem (cdr stk)))
+      (cond
+        ((eq a b) (xan-equiv-equal-loop rem))
+        ((and (pairp a) (pairp b))
+         (xan-equiv-equal-loop (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem))))
+        ((and (vecp a) (vecp b) (fx= (len a) (len b)))
+         (xan-equiv-equal-loop (xan-equiv-push-vec a b (fx- (len a) 1) rem)))
+        ((or (pairp a) (pairp b) (vecp a) (vecp b)) nil)
+        (t (and (equal a b) (xan-equiv-equal-loop rem)))))))
+
 ;; Master --equiv-orig driver: verify both original and optimized programs and certify equivalence of every rewrite.
 (def xan-verify-opt-equiv ((orig-src str) (opt-src str)) -> xan-ResPair
   (xan-let-ok ((pr1 (xan-parse-lisp orig-src))
-               (pr2 (xan-parse-lisp opt-src))
-               (p1r (xan-prepare-forms (xan-t18c-erase-forms pr1 nil)))
-               (p2r (xan-prepare-forms (xan-t18c-erase-forms pr2 nil))))
-    (let* ((p1 p1r)
-           (p2 p2r)
-           (ds1 (at p1 3))
-           (ds2 (at p2 3)))
-      (cond
-        ((not (equal (at p1 0) (at p2 0)))
-         (cons nil "Equivalence failed: struct definitions differ between original and optimized"))
-        ((not (equal (at p1 1) (at p2 1)))
-         (cons nil "Equivalence failed: data definitions differ between original and optimized"))
-        ((not (equal (at p1 5) (at p2 5)))
-         (cons nil "Equivalence failed: law definitions differ between original and optimized"))
-        ((not (and (equal (at p1 10) (at p2 10)) (equal (at p1 11) (at p2 11))))
-         (cons nil "Equivalence failed: type alias definitions differ between original and optimized"))
-        ((not (fx= (xan-proper-list-len ds1) (xan-proper-list-len ds2)))
-         (cons nil "Equivalence failed: defun count differs between original and optimized"))
-        (t
-         ;; Verify ALL defuns & ALL laws in BOTH orig and opt so every callee in g-eq is verified total & contract-sound!
-         (xan-let-ok ((vp1 (xan-verify-prepared-prog p1))
-                      (vp2 (xan-verify-prepared-prog p2))
-                      (v (xan-verify-opt-equiv-defuns ds1 ds2 p1 p2 0 0 0)))
-           (cons t (vec (xan-proper-list-len ds1) (at v 0) (at v 1) (at v 2)))))))))
+               (pr2 (xan-parse-lisp opt-src)))
+    (let ((e1 (xan-t18c-erase-forms pr1 nil))
+          (e2 (xan-t18c-erase-forms pr2 nil)))
+      (xan-let-ok ((p1r (xan-prepare-forms e1))
+                   (p2r (xan-prepare-forms e2)))
+        (let* ((p1 p1r)
+               (p2 p2r)
+               (ds1 (at p1 3))
+               (ds2 (at p2 3)))
+          (cond
+            ((not (xan-equiv-equal-loop
+                   (list (cons (xan-equiv-decl-skeletons e1 nil) (xan-equiv-decl-skeletons e2 nil)))))
+             (cons nil "Equivalence failed: declarations differ between original and optimized"))
+            ((not (equal (at p1 0) (at p2 0)))
+             (cons nil "Equivalence failed: struct definitions differ between original and optimized"))
+            ((not (equal (at p1 1) (at p2 1)))
+             (cons nil "Equivalence failed: data definitions differ between original and optimized"))
+            ((not (equal (at p1 5) (at p2 5)))
+             (cons nil "Equivalence failed: law definitions differ between original and optimized"))
+            ((not (and (equal (at p1 10) (at p2 10)) (equal (at p1 11) (at p2 11))))
+             (cons nil "Equivalence failed: type alias definitions differ between original and optimized"))
+            ((not (fx= (xan-proper-list-len ds1) (xan-proper-list-len ds2)))
+             (cons nil "Equivalence failed: defun count differs between original and optimized"))
+            (t
+             ;; Verify ALL defuns & ALL laws in BOTH orig and opt so every callee in g-eq is verified total & contract-sound!
+             (xan-let-ok ((vp1 (xan-verify-prepared-prog p1))
+                          (vp2 (xan-verify-prepared-prog p2))
+                          (v (xan-verify-opt-equiv-defuns ds1 ds2 p1 p2 0 0 0)))
+               (cons t (vec (xan-proper-list-len ds1) (at v 0) (at v 1) (at v 2)))))))))))
 
 ;; Prove every good (orig . opt) equivalence pair and reject every bad one: nil when all hold, else the first
 ;; failure, "<tag><n> failed: <reason>" for the n-th good pair or bad-msg for an accepted bad pair.
@@ -1232,7 +1285,13 @@
              (cons "(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h (+ x 0)))"
                    "(def h ((x i64)) -> i64 (requires (< x 1000)) (+ x 1)) (def f ((x i64)) -> i64 (requires (< x 1000)) (h x))")
              (cons "(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (->> x (+ 1) (* 2)))"
-                   "(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (+ (* 2 x) 2))")))
+                   "(def f ((x i64)) -> i64 (requires (and (>= x -100) (<= x 100))) (ensures (= result (+ (* 2 x) 2))) (+ (* 2 x) 2))")
+             ;; A body rewrite inside a module or an impl still certifies when the exports, privacy,
+             ;; trait and associated type around it stay put.
+             (cons "(module m (export f) (def f ((x i64)) -> i64 (+ x 0)) (def- g () -> i64 2)) (trait (S b) (s ((x b)) -> i64))"
+                   "(module m (export f) (def f ((x i64)) -> i64 x) (def- g () -> i64 2)) (trait (S b) (s ((x b)) -> i64))")
+             (cons "(trait (S b) (:type Elem) (s ((x b)) -> i64)) (impl (S i64) (:type Elem i64) (def s ((x i64)) -> i64 (+ x 0)))"
+                   "(trait (S b) (:type Elem) (s ((x b)) -> i64)) (impl (S i64) (:type Elem i64) (def s ((x i64)) -> i64 x))")))
          (bad
            (list
              (cons "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (fx* x 2))"
@@ -1250,7 +1309,31 @@
              (cons "(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 (let ((dead (loop x))) 42))"
                    "(def loop ((x i64)) -> i64 (loop x)) (def f ((x i64)) -> i64 42)")
              (cons "(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))"
-                   "(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))")))
+                   "(def f ((x i64)) -> i64 x) (law bogus (x) (+ x 1) (+ x 2))")
+             ;; Preparation drops these declarations, so each pair once certified as equivalent even
+             ;; though other code can see the change: an added or dropped export, a privacy flip, a
+             ;; dropped import, a changed trait contract or default, an associated type, and the C
+             ;; symbol of an FFI form.
+             (cons "(module m (export f) (def f () -> i64 1) (def g () -> i64 2))"
+                   "(module m (export f g) (def f () -> i64 1) (def g () -> i64 2))")
+             (cons "(module m (export f g) (def f () -> i64 1) (def g () -> i64 2))"
+                   "(module m (export f) (def f () -> i64 1) (def g () -> i64 2))")
+             (cons "(def f () -> i64 1)" "(def- f () -> i64 1)")
+             (cons "(module m (export f) (def f () -> i64 1))"
+                   "(module m (export f) (def- f () -> i64 1))")
+             (cons "(module a (export g) (def g () -> i64 1)) (module m (import a) (export f) (def f () -> i64 1))"
+                   "(module a (export g) (def g () -> i64 1)) (module m (export f) (def f () -> i64 1))")
+             (cons "(trait (S b) (s ((x b)) -> i64 (ensures (>= result 0)))) (def f () -> i64 1)"
+                   "(trait (S b) (s ((x b)) -> i64 (ensures (>= result 1)))) (def f () -> i64 1)")
+             (cons "(trait (S b) (def s ((x b)) -> i64 1)) (def f () -> i64 1)"
+                   "(trait (S b) (def s ((x b)) -> i64 2)) (def f () -> i64 1)")
+             (cons "(trait (S b) (s ((x b)) -> i64)) (def f () -> i64 1)" "(def f () -> i64 1)")
+             (cons "(trait (S b) (:type Elem) (s ((x b)) -> i64)) (impl (S i64) (:type Elem i64) (def s ((x i64)) -> i64 x))"
+                   "(trait (S b) (:type Elem) (s ((x b)) -> i64)) (impl (S i64) (:type Elem str) (def s ((x i64)) -> i64 x))")
+             (cons "(extern-c g \"g_c\" ((x i64)) -> i64) (def f () -> i64 1)"
+                   "(extern-c g \"h_c\" ((x i64)) -> i64) (def f () -> i64 1)")
+             (cons "(def f ((x i64)) -> i64 x) (export-c \"f_c\" f ((x i64)) -> i64)"
+                   "(def f ((x i64)) -> i64 x) (export-c \"g_c\" f ((x i64)) -> i64)")))
          (fail (xan-st-equiv-suite-fail good bad "ok" "an invalid equivalence was unexpectedly accepted" 1)))
     (xan-st-report "opt-equiv-kernel"
       (null fail)
