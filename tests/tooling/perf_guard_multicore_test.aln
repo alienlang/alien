@@ -333,13 +333,21 @@
 ;; Last element of a non-empty list.
 (def- last-of ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
 
-;; Load that arrives on a multicore core before confirmation turns the failure into a warning without another run.
+;; True when taskset really pins a process to cpu. Some containers accept the call and ignore it. Then the load below runs on
+;; other cores, and cpu looks busy or free by chance.
+(def- pins-p ((cpu str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "taskset" "-c" cpu "grep" "Cpus_allowed_list" "/proc/self/status") "")))
+    (and (fx= (at r 0) 0) (equal (s/split-ws (at r 1)) (list "Cpus_allowed_list:" cpu)))))
+
+;; Load that arrives on a multicore core before confirmation turns the failure into a warning without another run. If the
+;; core were free, confirm would run the suite in the root below, which doesn't exist, and the check would name the failure.
 (def- test-late-load ((f (list str))) -> (list str) (!io !fs-ro !exec !try)
   (let ((all (pgm/all-phys-cpus)))
-    (if (or (null (sh/which "taskset")) (null (sh/which "timeout")) (null all) (not (sh/file-p "/proc/stat")))
-      (progn (print "[SKIP] multicore late load: needs taskset, timeout and /proc/stat") f)
+    (if (or (null (sh/which "taskset")) (null (sh/which "timeout")) (null all) (not (sh/file-p "/proc/stat")) (not (pins-p (str (car all)))))
+      (progn (print "[SKIP] multicore late load: needs timeout, /proc/stat and a taskset that has an effect") f)
       (let* ((cpu (str (car all))) (st (map "samples" (make-map) "errors" nil "skips" nil "notes" nil "mc-quiet" t))
-             (cfg (map "mc" (pgmc/select "full" "mc_par_pfold") "mc-cpus" (list (car all)) "taskset-bin" "taskset"))
+             (cfg (map "mc" (pgmc/select "full" "mc_par_pfold") "mc-cpus" (list (car all)) "taskset-bin" "taskset"
+                       "root" "/nonexistent" "work" "/nonexistent/work"))
              (rows (rows-of (profile) (slower 2) t t))
              (_b (sh/exec-cmd (list "sh" "-c" (cat "timeout 9 taskset -c " cpu " sh -c 'while :; do :; done' >/dev/null 2>&1 &")) ""))
              (late (pgmc/confirm cfg st rows)) (same (pgmc/confirm cfg st (rows-of (profile) (slower 1) t t))))
