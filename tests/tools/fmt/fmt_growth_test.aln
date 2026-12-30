@@ -1,0 +1,165 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/stdlib/growth
+;;; tests/tools/fmt/fmt_growth_test.aln -- Bounds how the formatter's work grows, instead of comparing two times
+;;; The threading, comment-carrying and macro-folding loops of xaf-format-source have to stay linear in the
+;;; size of a form. This counts the Wasm fuel and allocated bytes of formatting each input at two sizes (see
+;;; tests/stdlib/growth/wasm_count.aln), so the verdict is the same on every machine and under any load. The
+;;; old check compared wall-clock minima inside `alien-fmt --self-test`, and a busy four-CPU CI runner failed
+;;; it without the code having changed.
+;;;
+;;; Compiling the formatter twice and interpreting the large inputs takes about twenty CPU seconds, so it
+;;; can't live in a 60 s quick check of the core gates. So `make test` runs this as a
+;;; job of its own and `make test-quick` runs it in the domain shard, while the self-test keeps formatting
+;;; every large input natively and checking what comes out. Run it from the repository root.
+
+(import str :as s)
+(import wasm :as w)
+(import wasm_count :as wc)
+
+;; One case: the input kind of fmt_cost.aln at two sizes, what the small one took when this was recorded in
+;; fuel and bytes, and how many percent of those recorded counts the large one may take. The limits lie about
+;; 10 percent above what the code needs. The base deliberately doesn't move with today's small call, unlike
+;; tests/stdlib/growth/growth_test.aln: a fault that slows the small call too, or spills it out of an arena,
+;; must not raise the large call's limit. A uniform slowdown past a tenth therefore fails here and wants the
+;; recorded numbers looked at, not quietly absorbed.
+;;
+;; The sizes are the wall-clock check's, unchanged. It let the large input take three times as long as the
+;; same total size in small ones, where these limits allow about a tenth over the recorded large call.
+;; Every case runs twice. The shipped source counts the arenas and collector as they are, but its heap bytes
+;; can't see copying inside an arena, because a clean arena exit rewinds those allocations before
+;; bytes_alloc is read and fuel charges only one unit per 64 bytes copied. The second copy turns each
+;; `(with-arena` into `(progn`, which keeps the values and makes every allocation land on the counted heap.
+;; Threading's shipped byte limit looks absurd for the same reason: the small chain allocates 16 KB on the
+;; heap while the large one allocates 30 MB, and only a fixed recorded base keeps that a real cap.
+(struct Case (label str) (kind i64) (small i64) (fuel i64) (bytes i64) (large i64) (fuel-max i64) (bytes-max i64))
+
+;; The four cases of the shipped source, in the order the old check ran them.
+(def- cases () -> (list Case)
+  (list (make-case "thread a let* chain, 200 to 1,600 steps" 0 200 38171439 16336 1600 1127 201090)
+        (make-case "flatten and under a comment per level, 250 to 2,000" 1 250 11817996 19960 2000 873 855)
+        (make-case "flatten and with macro folding on, 150 to 1,800" 2 150 2514241 10104 1800 1267 1287)
+        (make-case "flatten and with an and-headed macro in scope, 150 to 1,800" 3 150 2950377 10440 1800 1198 1249)))
+
+;; The same four cases with the arenas turned into plain blocks, so their bytes are all the work allocates.
+(def- no-arena-cases () -> (list Case)
+  (list (make-case "no arenas, thread a let* chain, 200 to 1,600 steps" 0 200 37979035 3566128 1600 1119 941)
+        (make-case "no arenas, flatten and under a comment per level, 250 to 2,000" 1 250 11784917 1183456 2000 939 874)
+        (make-case "no arenas, flatten and with macro folding on, 150 to 1,800" 2 150 2494550 235776 1800 1270 1276)
+        (make-case "no arenas, flatten and with an and-headed macro in scope, 150 to 1,800" 3 150 2929479 270872 1800 1200 1221)))
+
+;; Paths in a `$(addprefix PREFIX,NAME...)` group whose tokens start at `ts`, then the tokens behind it.
+(def- addprefix ((ts (list str)) (prefix str) (acc (list str))) -> (values (list str) (list str))
+  (if (null ts)
+    (error "FMT_MODULES: $(addprefix isn't closed")
+    (let ((t (car ts)))
+      (if (s/ends-with t ")")
+        (values (reverse (cons (cat prefix (sub t 0 (fx- (len t) 1))) acc)) (cdr ts))
+        (addprefix (cdr ts) prefix (cons (cat prefix t) acc))))))
+
+;; Paths named by the tokens of the FMT_MODULES line, in order. Anything but a plain path or an addprefix
+;; group stops the test, because guessing at a shard list could count a formatter that isn't the shipped one.
+(def- module-paths ((ts (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ts) (reverse acc))
+    ((equal (car ts) "$(addprefix")
+     (if (null (cdr ts))
+       (error "FMT_MODULES: $(addprefix has no prefix")
+       (let* ((head (cadr ts)) (comma (s/index-of head ",")))
+         (if (fx< comma 0)
+           (error (cat "FMT_MODULES: no comma in " head))
+           (let ((prefix (sub head 0 comma)))
+             (bind (paths rest)
+               (addprefix (cons (sub head (fx+ comma 1) (len head)) (cddr ts)) prefix nil)
+               (module-paths rest (append (reverse paths) acc))))))))
+    ((s/contains (car ts) "$") (error (cat "FMT_MODULES: can't read " (car ts))))
+    (t (module-paths (cdr ts) (cons (car ts) acc)))))
+
+;; The shards that the Makefile concatenates into alien-fmt, read from its own FMT_MODULES line so that a new
+;; or moved shard is counted too. A missing or repeated line stops the test.
+(def- fmt-modules ((lines (list str)) (found (list str))) -> (list str)
+  (cond
+    ((null lines)
+     (cond ((null found) (error "no FMT_MODULES line in the Makefile"))
+           ((pairp (cdr found)) (error "more than one FMT_MODULES line in the Makefile"))
+           (t (let ((ts (s/split-ws (car found))))
+                (if (and (pairp ts) (pairp (cdr ts)) (equal (cadr ts) ":="))
+                  (module-paths (cddr ts) nil)
+                  (error (cat "can't read " (car found))))))))
+    ((s/starts-with (car lines) "FMT_MODULES ") (fmt-modules (cdr lines) (cons (car lines) found)))
+    ((s/starts-with (car lines) "FMT_MODULES:") (fmt-modules (cdr lines) (cons (car lines) found)))
+    (t (fmt-modules (cdr lines) found))))
+
+;; The texts of `paths`, one newline apart, as the Makefile joins the shards.
+(def- read-all ((paths (list str)) (acc (list str))) -> str !fs-ro
+  (if (null paths)
+    (bytes-concat (reverse acc))
+    (read-all (cdr paths) (cons "\n" (cons (read-file (car paths)) acc)))))
+
+;; The formatter shards with fmt_cost.aln appended, as one source.
+(def- fmt-source () -> str !fs-ro
+  (let ((paths (fmt-modules (s/split-lines (read-file "Makefile")) nil)))
+    (if (fx< (length paths) 2)
+      (error "FMT_MODULES names almost nothing")
+      (cat (read-all paths nil) (read-file "tests/tools/fmt/fmt_cost.aln")))))
+
+;; `source` with every arena turned into a plain block. No arena at all stops the test, because then this
+;; copy would no longer be counting anything the shipped one misses.
+(def- no-arenas ((source str)) -> str
+  (if (s/contains source "(with-arena")
+    (s/replace-all source "(with-arena" "(progn")
+    (error "the formatter has no (with-arena left to turn into a plain block")))
+
+;; One compiled copy of the formatter. -O1 is what the native tool build uses, and here it also compiles in
+;; about half the CPU of -O2. The deep macro-folding case recurses far past the interpreter's default depth
+;; and the default Wasm shadow stack, so both get room; neither limit is anywhere near what the code needs.
+(def- load-fmt! ((source str)) -> w/WasmInstance (!fs !fs-ro !exec !try)
+  (let ((cfg (w/wasmconfig-with-max-slots
+               (w/wasmconfig-with-max-depth (w/wasmconfig-with-max-pages (w/wasm-default-config) 4096) 200000)
+               16777216)))
+    (wc/load-source! "build/alien" source (list "-O1" "--wasm-stack-size" "16384" "--lib-dir" "lib") cfg)))
+
+;; Percentage of `b` that `a` is, rounded up to one decimal.
+(def- percent ((a i64) (b i64)) -> str
+  (let ((p (fx/ (fx+ (fx* a 1000) (fx- b 1)) b))) (cat (str (fx/ p 10)) "." (str (fxmod p 10)))))
+
+;; What is wrong with an amount of a unit, of which `max` percent of the base are allowed, or "".
+(def- over ((unit str) (amount i64) (base i64) (max i64)) -> str
+  (if (fx<= (fx* amount 100) (fx* base max))
+    ""
+    (cat (percent amount base) " percent of the " unit ", limit " (str max))))
+
+;; Print one case and return 1 when it's outside its limits. The small call may take three times what it
+;; takes now, and the large one twice its limit, before their fuel runs out, so a quadratic fault is reported
+;; in seconds instead of running until the job's time limit.
+(def- good-case? ((inst w/WasmInstance) (c Case)) -> i64 !io
+  (let* ((small (wc/measure inst "format" (list (case-kind c) (case-small c)) (case-small c) (fx* 3 (case-fuel c))))
+         (base (case-fuel c))
+         (space (case-bytes c))
+         (large (if (fx< (car small) 0)
+                  small
+                  (wc/measure inst "format" (list (case-kind c) (case-large c)) (case-large c)
+                              (fx/ (fx* base (case-fuel-max c)) 50))))
+         (why (cond
+                ((fx< (car small) 0)
+                 (cat "the small call takes over three times the fuel it took: " (str (case-fuel c))))
+                ((fx< (car large) 0)
+                 (cat "over " (str (fx* 2 (case-fuel-max c))) " percent of the fuel, limit " (str (case-fuel-max c))))
+                (t (let ((f (over "fuel" (car large) base (case-fuel-max c))))
+                     (if (equal f "") (over "bytes" (cdr large) space (case-bytes-max c)) f))))))
+    (print (cat (if (equal why "") "[PASS] " "[FAIL] ") "t21a-linear-scaling-bounds: " (case-label c) ": " why
+                (if (equal why "") "" "; ") "fuel " (str (car small)) " -> " (str (car large))
+                ", bytes " (str (cdr small)) " -> " (str (cdr large))
+                (if (equal why "")
+                  (cat " (" (percent (car large) base) " and " (percent (cdr large) space) " percent of the recorded small call)")
+                  "")))
+    (if (equal why "") 0 1)))
+
+;; Run every case, so one red case doesn't hide the others, and return how many failed.
+(def- run ((inst w/WasmInstance) (cs (list Case)) (bad i64)) -> i64 !io
+  (if (null cs) bad (run inst (cdr cs) (fx+ bad (good-case? inst (car cs))))))
+
+;; Entrypoint: count the four cases in both copies and fail when any of them is outside its limits.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((source (fmt-source))
+         (bad (fx+ (run (load-fmt! source) (cases) 0) (run (load-fmt! (no-arenas source)) (no-arena-cases) 0))))
+    (print (if (fx= bad 0) "FMT_GROWTH_OK" (cat "[FAIL] fmt_growth_test: " (str bad) " of the formatter's costs are outside their limits")))
+    (if (fx= bad 0) 0 1)))

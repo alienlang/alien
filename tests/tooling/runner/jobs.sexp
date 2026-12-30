@@ -162,6 +162,7 @@
 ("ffi-indirect-cfn-call" (wave 1 width 8 limit 240) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln")
 ("ffi-u16-u64-strict-on-error" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/ffi_u16_u64_strict_on_error_test.aln")
 ("ffi-u64-ptr-tbi" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/ffi/ffi_u64_ptr_tbi_test.aln")
+("fmt_growth_test" (wave 1 width 8 limit 240) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/stdlib/growth" "tests/tools/fmt/fmt_growth_test.aln")
 ("freestanding-batch1" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/freestanding/freestanding_batch1_test.aln")
 ("freestanding-batch2" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/freestanding/freestanding_batch2_test.aln")
 ("freestanding-cptr-f32fuse" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/freestanding/freestanding_cptr_f32fuse_test.aln")

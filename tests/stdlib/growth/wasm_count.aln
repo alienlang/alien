@@ -1,5 +1,5 @@
-;;; tests/stdlib/growth/wasm_count.aln -- Counts the work of a pure library call, for tests of how its cost grows
-;;; The count is the fuel that the interpreter in lib/binary_mods/wasm.aln spends on the library, compiled to Wasm at -O2:
+;;; tests/stdlib/growth/wasm_count.aln -- Counts the work of a pure call, for tests of how its cost grows
+;;; The count is the fuel that the interpreter in lib/binary_mods/wasm.aln spends on the code, compiled to Wasm:
 ;;; about one per instruction, but copying or filling memory costs only one per 64 bytes, and growing it one whatever the size.
 ;;; So `measure` also counts the bytes that the call allocates, because a large copy needs a new place. Both are the same in
 ;;; every run and on every machine, unlike a time. They don't show a slowdown that only the native code has, or a copy
@@ -11,23 +11,29 @@
   (import result :as res)
   (import sh :as sh)
   (import wasm :as w)
-  (export load! count measure)
+  (export load! load-source! count measure)
 
   ;; Compile the cost functions fns, pairs of a name and a number of arguments, of the module mod in dir with the compiler
   ;; alien, and start the Wasm library. It has no host functions, whose work would not be counted, and no SIMD, which the
   ;; interpreter lacks in part. The compiler refuses an output path behind a link, as the temporary directory of macOS is, so
   ;; it gets the real one.
   (def load! ((alien str) (dir str) (mod str) (fns (list (pair str i64)))) -> w/WasmInstance (!fs !fs-ro !exec !try)
+    (load-source! alien (program mod fns) (list "--strict-types" "-O2" "--lib-dir" "lib" "--lib-dir" dir)
+                  (w/wasmconfig-with-max-pages (w/wasm-default-config) 4096)))
+
+  ;; The same for a whole program that exports its own cost functions, with the compiler flags and interpreter
+  ;; limits that its code needs. The caps, target and lack of host functions and SIMD stay as load! has them, so
+  ;; no work can hide in a host call.
+  (def load-source! ((alien str) (source str) (flags (list str)) (cfg w/WasmConfig)) -> w/WasmInstance (!fs !fs-ro !exec !try)
     (sh/with-temp-dir "wasm-count"
       (lambda ((dir0 str)) -> w/WasmInstance
         (let* ((tmp (or (sh/realpath dir0) (error (cat "no real path for " dir0))))
-               (src (sh/path-join tmp "cost.aln")) (bin (sh/path-join tmp "cost.wasm")) (_w (write-file src (program mod fns)))
-               (r (sh/exec-cmd (list alien "--strict-types" "--caps" "none" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-no-simd"
-                                     "-O2" "--file" src "--out-obj" bin "--lib-dir" "lib" "--lib-dir" dir) "")))
-          (if (fx= (at r 0) 0) (start (read-file bin)) (error (cat "compile for wasm32: " (at r 1) (at r 2))))))))
-  (def- start ((bytes str)) -> w/WasmInstance
-    (let ((cfg (w/wasmconfig-with-max-pages (w/wasm-default-config) 4096)))
-      (w/wasmoutcome-inst (need (w/wasm-invoke (need (w/wasm-instantiate (need (w/wasm-compile-with cfg bytes)) (map))) "alien_lib_init" nil)))))
+               (src (sh/path-join tmp "cost.aln")) (bin (sh/path-join tmp "cost.wasm")) (_w (write-file src source))
+               (r (sh/exec-cmd (append (list alien "--caps" "none" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-no-simd")
+                                       (append flags (list "--file" src "--out-obj" bin))) "")))
+          (if (fx= (at r 0) 0) (start (read-file bin) cfg) (error (cat "compile for wasm32: " (at r 1) (at r 2))))))))
+  (def- start ((bytes str) (cfg w/WasmConfig)) -> w/WasmInstance
+    (w/wasmoutcome-inst (need (w/wasm-invoke (need (w/wasm-instantiate (need (w/wasm-compile-with cfg bytes)) (map))) "alien_lib_init" nil))))
 
   ;; The program that exports the cost functions.
   (def- program ((mod str) (fns (list (pair str i64)))) -> str (cat "(import " mod " :as c)\n" (exports fns)))

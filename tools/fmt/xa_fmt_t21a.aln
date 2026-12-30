@@ -200,7 +200,7 @@
       (xaf-st-t21a-discover-t2-and-head-cmt flags)
       (xaf-st-t21a-linear-thread-and-andor flags)
       (xaf-st-t21a-carry-and-seen-pins flags)
-      (xaf-st-t21a-linear-scaling-bounds flags))))
+      (xaf-st-t21a-big-linear-inputs flags))))
 
 ;; Build an N-step 5-arg `let*` chain string for linear-time thread-last regression testing.
 (def- xaf-st-mk-thr-bnds ((i i64) (n i64) (acc xaf-StrList)) -> str
@@ -294,33 +294,6 @@
       (cons (cat "(and ; h" (str i) "\n  ") opens)
       (cons (cat " x" (str i) ")") closes))))
 
-;; Format `src` `k` times sequentially, returning nil if a formatting call fails.
-(def- xaf-st-time-fmt-loop ((src str) (flags vec) (k i64)) -> bool
-  (if (fx<= k 0)
-    t
-    (bind (ok _chg _out) (xaf-format-source src flags)
-      (if (null ok) nil (xaf-st-time-fmt-loop src flags (fx- k 1))))))
-
-;; Measure the minimum elapsed nanoseconds across `trials` runs of formatting `src` `k` times.
-(def- xaf-st-min-ns ((src str) (flags vec) (k i64) (trials i64) (best i64)) -> i64 (!io)
-  (if (fx<= trials 0)
-    best
-    (let* ((t0 (sys-time-ns))
-           (ok (xaf-st-time-fmt-loop src flags k))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (null ok)
-        -1
-        (let ((d (if (fx< dt 1) 1 dt)))
-          (xaf-st-min-ns src flags k (fx- trials 1) (if (or (fx< best 0) (fx< d best)) d best)))))))
-
-;; Verify linear scaling: 1 run of `s-big` (size K*N) must take <= 3.0x as long as K runs of `s-small` (size N).
-(def- xaf-st-linear-ratio-ok ((s-small str) (k i64) (s-big str) (flags vec)) -> bool (!io)
-  (let* ((_w1 (xaf-st-time-fmt-loop s-small flags 1))
-         (_w2 (xaf-st-time-fmt-loop s-big flags 1))
-         (ts (xaf-st-min-ns s-small flags k 5 -1))
-         (tb (xaf-st-min-ns s-big flags 1 5 -1)))
-    (and (fx> ts 0) (fx> tb 0) (fx<= (fx* tb 10) (fx* ts 30)))))
-
 ;; Regression: multi-step thread seen-set, quasiquote-sym thread, macros/newtype shadow, carried/frame-pop comments, and 3-arg fold.
 (def- xaf-st-t21a-carry-and-seen-pins ((flags vec)) -> bool (!io)
   (let* ((fold (vec t t t t t nil))
@@ -361,22 +334,20 @@
     (print (cat (if ok "  [PASS] " "[FAIL] ") "t21a-andor-carry-and-thread-seen-pins"))
     ok))
 
-;; Regression: equal-work scaling pins fail decisively on O(N^2) thread/and-or/comment/fold-macros loops.
-(def- xaf-st-t21a-linear-scaling-bounds ((flags vec)) -> bool (!io)
+;; The large inputs whose work tests/tools/fmt/fmt_growth_test.aln counts, formatted natively here. How the
+;; work grows isn't judged by a wall-clock ratio any more, which on a busy runner isn't a property of the code.
+(def- xaf-st-t21a-big-linear-inputs ((flags vec)) -> bool (!io)
   (let* ((fold (vec t t t t t nil))
          (mac "(defmacro both-ok (x y) `(and (> ,x 0) (> ,y 0)))\n")
-         (thr-s (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 200 nil) ")\n    (g a b c d x200)))\n"))
-         (thr-b (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 1600 nil) ")\n    (g a b c d x1600)))\n"))
-         (hc-s (cat "(def f ()\n  " (xaf-st-mk-land-hcmt 1 250 nil nil) ")\n"))
-         (hc-b (cat "(def f ()\n  " (xaf-st-mk-land-hcmt 1 2000 nil nil) ")\n"))
-         (la-s (cat "(def f ()\n  " (xaf-st-mk-land 1 150 nil) ")\n"))
-         (la-b (cat "(def f ()\n  " (xaf-st-mk-land 1 1800 nil) ")\n"))
-         (ok-thr (xaf-st-linear-ratio-ok thr-s 8 thr-b flags))
-         (ok-hc (xaf-st-linear-ratio-ok hc-s 8 hc-b flags))
-         (ok-fm (xaf-st-linear-ratio-ok la-s 12 la-b fold))
-         (ok-fmm (xaf-st-linear-ratio-ok (cat mac la-s) 12 (cat mac la-b) fold))
-         (ok (and ok-thr ok-hc ok-fm ok-fmm)))
-    (print (cat (if ok "  [PASS] " "[FAIL] ") "t21a-linear-scaling-bounds"))
+         (thr (cat "(def f (x0 a b c d)\n  (let* (\n" (xaf-st-mk-thr-bnds 1 1600 nil) ")\n    (g a b c d x1600)))\n"))
+         (hc (cat "(def f ()\n  " (xaf-st-mk-land-hcmt 1 2000 nil nil) ")\n"))
+         (la (cat "(def f ()\n  " (xaf-st-mk-land 1 1800 nil) ")\n"))
+         (ok (and (xaf-st-check-idem thr flags t "(f1600 a b c d)")
+                  (xaf-st-check-idem hc flags t "; h2000")
+                  (bind (o _c out) (xaf-format-source hc flags) (and o (xaf-check-comments-preserved hc out)))
+                  (xaf-st-check-idem la fold t "(and x0")
+                  (xaf-st-check-idem (cat mac la) fold t "(and x0"))))
+    (print (cat (if ok "  [PASS] " "[FAIL] ") "t21a-big-linear-inputs"))
     ok))
 
 ;; Regression: O(N) thread-last suffix analysis and iterative top-down `and`/`or` flattening preserve comments and `--fold-macros`.

@@ -2,8 +2,8 @@
 ;;; tests/run_quick_tests.aln -- Fast, offline-safe cross-pillar test suite (`make test-quick`)
 ;;; Targets ~2-3 minutes wall time and ~1.5 GiB peak RSS on a warm build at `--jobs 4` inside a
 ;;; `--network=none` container (loopback 127.0.0.1 only, zero external network/DNS dependencies).
-;;; Covers core compiler/runtime self-tests, core libraries, the C++20 renderer, AlienDB (full runner), AlienDW,
-;;; AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet.
+;;; Covers core compiler/runtime self-tests, core libraries, the C++20 renderer, how the formatter's work
+;;; grows, AlienDB (full runner), AlienDW, AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet.
 ;;; Usage: build/alien-run --lib-dir lib tests/run_quick_tests.aln [--jobs N] [--skip-db-suite]
 
 (import cli :as cli)
@@ -153,6 +153,9 @@
     (aln-job root alien env "lib/script_os_test" (list "-O1") "tests/core/script_os_test.aln" "main" "ALL PASS" 120)
     (script-job root runner env "lib/bench_timer_test" "tests/core/bench_timer_test.aln" nil "BENCH_TIMER_DONE" 120)
     (script-job root runner env "render/cpp20" "tests/tooling/t2_cpp20_render_regress.aln" nil "[PASS] t2_cpp20_render_regress" 240)
+    (vec (vec "fmt/fmt_growth_test" (list "FMT_GROWTH_OK"))
+         (list runner "--lib-dir" "lib" "--lib-dir" "tests/stdlib/growth" "tests/tools/fmt/fmt_growth_test.aln")
+         env root 240)
     ;; 3. AlienDW (compiled at -O1 to keep peak RSS <= 1.5 GiB inside small containers)
     (aln-job root alien env "dw/run_dw_tests" (list "-O1") "tests/dw/run_dw_tests.aln" "main" "35 / 35 PASS" 120)
     (aln-job root alien env "dw/dw_dist_net_test" (list "--acr" "-O1") "tests/dw/dw_dist_net_test.aln" "main" "DW_DIST_NET_OK" 120)

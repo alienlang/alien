@@ -1,0 +1,74 @@
+;;; tests/tools/fmt/fmt_cost.aln -- Cost function of the formatter for tests/tools/fmt/fmt_growth_test.aln
+;;; Not a program: the test appends it to the shards that the Makefile's FMT_MODULES names, in that order, and
+;;; compiles the whole to Wasm. Only xaf-format-source stays reachable, so the counted code is the formatter's
+;;; own and none of its command line or self-test runs. The inputs are the ones that the wall-clock check in
+;;; tools/fmt/xa_fmt_t21a.aln used, byte for byte, and each builder is written out here so that a change to a
+;;; self-test helper can't quietly shrink them.
+
+;; `line` repeated `n` times.
+(def- fc-repeat ((n i64) (line str) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (fc-repeat (fx- n 1) line (cons line acc))))
+
+;; Bindings x1..xn of a five-argument `let*` chain, each step reading the one before it.
+(def- fc-thr-bnds ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (bytes-concat (reverse acc))
+    (fc-thr-bnds (fx+ i 1) n
+      (cons (cat "         (x" (str i) " (f" (str i) " a b c d x" (str (fx- i 1)) "))\n") acc))))
+
+;; An `n`-deep left-nested `(and (and ...) xn)` expression.
+(def- fc-land ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (bytes-concat (cons (fc-repeat n "(and " nil) (cons "x0" (reverse acc))))
+    (fc-land (fx+ i 1) n (cons (cat " x" (str i) ")") acc))))
+
+;; The same chain with a head comment at every level, so the comments have to be carried out in order.
+(def- fc-land-hcmt ((i i64) (n i64) (opens (list str)) (closes (list str))) -> str
+  (if (fx> i n)
+    (bytes-concat (append (reverse opens) (cons "x0" (reverse closes))))
+    (fc-land-hcmt (fx+ i 1) n
+      (cons (cat "(and ; h" (str i) "\n  ") opens)
+      (cons (cat " x" (str i) ")") closes))))
+
+;; Input of a case: 0 threads a `let*` chain, 1 flattens `and` under comments, 2 does it with macro folding
+;; on, and 3 puts an `and`-headed macro in scope as well, which is the path that defers splicing.
+(def- fc-src ((kind i64) (n i64)) -> str
+  (cond
+    ((fx= kind 0)
+     (cat "(def f (x0 a b c d)\n  (let* (\n" (fc-thr-bnds 1 n nil) ")\n    (g a b c d x" (str n) ")))\n"))
+    ((fx= kind 1) (cat "(def f ()\n  " (fc-land-hcmt 1 n nil nil) ")\n"))
+    ((fx= kind 2) (cat "(def f ()\n  " (fc-land 1 n nil) ")\n"))
+    (t (cat "(defmacro both-ok (x y) `(and (> ,x 0) (> ,y 0)))\n" "(def f ()\n  " (fc-land 1 n nil) ")\n"))))
+
+;; How many times `needle` occurs in `out` from `pos` on.
+(def- fc-count ((out str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find out needle pos)))
+    (if (fx< hit 0) acc (fc-count out needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; True when the rewrite reached the far end of the input: no `let*` is left and the last step is threaded,
+;; or one flat `and` holds the last operand and, where there are comments, the last of them.
+(def- fc-proved ((kind i64) (n i64) (out str)) -> bool
+  (cond
+    ((fx= kind 0)
+     (and (fx< (string-find out "(let*" 0) 0)
+          (fx>= (string-find out "(->> x0" 0) 0)
+          (fx>= (string-find out (cat "(f" (str n) " a b c d)") 0) 0)))
+    ((fx= kind 1)
+     (and (fx= (fc-count out "(and" 0 0) 1)
+          (fx>= (string-find out (cat "; h" (str n)) 0) 0)
+          (fx>= (string-find out (cat "x" (str n) ")") 0) 0)))
+    (t (and (fx= (fc-count out "(and" 0 0) (if (fx= kind 2) 1 2))
+            (fx>= (string-find out "(and x0" 0) 0)
+            (fx>= (string-find out (cat "x" (str n) ")") 0) 0)))))
+
+;; With `run` 0, only build the input and give its size. With 1, format it once and give `n`, or -1 when the
+;; formatter failed, changed nothing or stopped short, so a skipped rewrite can't look like a fast one.
+(def fc-format ((kind i64) (n i64) (run i64)) -> i64
+  (let ((src (fc-src kind n)))
+    (if (fx= run 0)
+      (len src)
+      (bind (ok chg out)
+        (xaf-format-source src (if (fx< kind 2) (vec t t t t nil nil) (vec t t t t t nil)))
+        (if (and ok chg (fc-proved kind n out)) n -1)))))
+
+(export-c "format" fc-format ((kind i64) (n i64) (run i64)) -> i64)
