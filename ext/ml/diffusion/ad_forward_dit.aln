@@ -1,6 +1,6 @@
 ;;; ext/ml/diffusion/ad_forward_dit.aln -- Pure-Alien FLUX.1 & DiT-XL/2 Forward Passes & FA2/FA3 Dispatch.
 ;;;
-;;; Mirrors ad_forward_dit.cuh byte-for-byte: FLUX double/single-stream blocks with stream2 overlap,
+;;; Mirrors ad_forward_dit.cuh: FLUX double/single-stream blocks with stream2 overlap,
 ;;; exact FP32 split proj_out, DiT-XL/2 blocks with zero-copy strided QKV FA2/FA3 & small-M stream2
 ;;; modulation overlap, plus FlowMatchEuler / CFG DDIM / CFG DPM-Solver++ 2M scheduler updates.
 
@@ -14,22 +14,22 @@
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- grid256 ((n i64)) -> i64 (min2 (fx/ (fx+ n 255) 256) 65535))
 
-  ;; Dispatches Hopper sm_90a WGMMA FA3 (96 KiB SMEM) or sm_80 MMA FA2 (64 KiB SMEM) for FLUX D=128.
+  ;; Dispatches Hopper sm_90a WGMMA FA3 (96 KiB SMEM) or sm_80 8-warp Bc=64 2-CTA/SM FA2 v2 (64 KiB SMEM) for FLUX D=128.
   (def- launch-fa-d128-flux ((eng int) (Q int) (K int) (V int) (O int)
                              (B i64) (H i64) (S i64) (ld-o i64) (scale f64) (stream int)) -> i64 !ffi
-    (let ((gx (fx/ (fx+ S 127) 128)) (exact (fx= (fxand S 63) 0)))
+    (let ((exact (fx= (fxand S 63) 0)))
       (st/ad-karg-u64 eng 0 Q) (st/ad-karg-u64 eng 1 K) (st/ad-karg-u64 eng 2 V) (st/ad-karg-u64 eng 3 O)
       (st/ad-karg-u32 eng 4 B) (st/ad-karg-u32 eng 5 H) (st/ad-karg-u32 eng 6 S) (st/ad-karg-u32 eng 7 S)
       (st/ad-karg-u32 eng 8 ld-o) (st/ad-karg-f32 eng 9 scale)
       (if (not (fx= (ffi-read-i32 eng (st/ENG_SM90_AVAIL)) 0))
         (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4))
                        (if exact "ad_fa3_wgmma_d128_bhsd_bf16_exact_kernel" "ad_fa3_wgmma_d128_bhsd_bf16_gen_kernel")
-                       gx H B 256 1 1 98304 stream)
+                       (fx/ (fx+ S 127) 128) H B 256 1 1 98304 stream)
         (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3))
-                       (if exact "ad_flash_attn_d128_bc64_8w_bhsd_bf16_exact_kernel" "ad_flash_attn_d128_bc64_8w_bhsd_bf16_gen_kernel")
-                       gx H B 128 1 1 65536 stream))))
+                       "ad_flash_attn_d128_8w_bhsd_bf16_v2_kernel"
+                       (fx/ (fx+ S 127) 128) H B 256 1 1 65536 stream))))
 
-  ;; Dispatches Hopper sm_90a WGMMA FA3 or sm_80 MMA FA2 for DiT D=72 (zero-copy strided QKV).
+  ;; Dispatches Hopper sm_90a WGMMA FA3 or sm_80 zero-div XOR-swizzled FA2 v2 for DiT D=72 (zero-copy strided QKV).
   (def- launch-fa-d72-dit ((eng int) (Q int) (K int) (V int) (O int)
                            (B i64) (H i64) (S i64) (ld-o i64) (scale f64) (qkv-st i64) (stream int)) -> i64 !ffi
     (if (not (fx= (ffi-read-i32 eng (st/ENG_SM90_AVAIL)) 0))
@@ -39,14 +39,12 @@
         (st/ad-karg-u32 eng 8 qkv-st) (st/ad-karg-u32 eng 9 ld-o) (st/ad-karg-f32 eng 10 scale)
         (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4)) "ad_fa3_wgmma_d72_bf16_kernel"
                        (fx/ (fx+ S 127) 128) H B 256 1 1 98304 stream))
-      (let ((grid (min2 (fx* (fx* B H) (fx/ (fx+ S 63) 64)) 65535)))
+      (progn
         (st/ad-karg-u64 eng 0 Q) (st/ad-karg-u64 eng 1 K) (st/ad-karg-u64 eng 2 V) (st/ad-karg-u64 eng 3 O)
-        (st/ad-karg-u64 eng 4 0) (st/ad-karg-u64 eng 5 0)
-        (st/ad-karg-u32 eng 6 B) (st/ad-karg-u32 eng 7 H) (st/ad-karg-u32 eng 8 S) (st/ad-karg-u32 eng 9 S)
-        (st/ad-karg-u32 eng 10 ld-o) (st/ad-karg-f32 eng 11 scale) (st/ad-karg-u32 eng 12 0)
-        (st/ad-karg-u32 eng 13 qkv-st)
-        (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "ad_flash_attn_bf16_d72_kernel"
-                       grid 1 1 128 1 1 45056 stream))))
+        (st/ad-karg-u32 eng 4 B) (st/ad-karg-u32 eng 5 H) (st/ad-karg-u32 eng 6 S) (st/ad-karg-u32 eng 7 S)
+        (st/ad-karg-u32 eng 8 ld-o) (st/ad-karg-f32 eng 9 scale) (st/ad-karg-u32 eng 10 qkv-st)
+        (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "ad_flash_attn_bf16_d72_v2_kernel"
+                       (fx/ (fx+ S 63) 64) H B 128 1 1 40960 stream))))
 
   ;; Launches ad_adaln_layernorm_bf16_kernel.
   (def- k-adaln ((eng int) (x int) (sh int) (sc int) (y int) (rows i64) (S i64) (D i64)
@@ -88,7 +86,7 @@
     (st/ad-karg-u32 eng 6 beff) (st/ad-karg-u32 eng 7 dim) (st/ad-karg-f32 eng 8 dfs)
     (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "ad_sinusoidal_embed_bf16_kernel" 1 1 1 128 1 1 0 stream))
 
-  ;; Launches ad_qkv_qknorm_rope_pack_bf16_kernel.
+  ;; Launches vectorized division-free ad_qkv_qknorm_rope_pack_bf16_v2_kernel (grid=(Si,1,B), 8 warps/CTA).
   (def- k-qknorm-rope ((eng int) (qkv int) (nq int) (nk int) (rcos int) (rsin int)
                        (Qp int) (Kp int) (Vp int) (B i64) (Si i64) (St i64) (off i64)
                        (H i64) (qstr i64) (eps f64) (stream int)) -> i64 !ffi
@@ -98,8 +96,8 @@
     (st/ad-karg-u32 eng 8 B) (st/ad-karg-u32 eng 9 Si) (st/ad-karg-u32 eng 10 St)
     (st/ad-karg-u32 eng 11 off) (st/ad-karg-u32 eng 12 H) (st/ad-karg-u32 eng 13 qstr)
     (st/ad-karg-f32 eng 14 eps)
-    (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "ad_qkv_qknorm_rope_pack_bf16_kernel"
-                   (fx/ (fx+ (fx* (fx* B Si) H) 3) 4) 1 1 128 1 1 0 stream))
+    (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "ad_qkv_qknorm_rope_pack_bf16_v2_kernel"
+                   Si 1 B 256 1 1 0 stream))
 
   ;; M=1 custom GEMV for B==1 FLUX AdaLN modulations (zero ws_ptr), else cuBLASLt.
   (def- run-flux-mod ((eng int) (x int) (w-slot i64) (y int) (B i64) (D i64) (out-n i64)
@@ -348,7 +346,7 @@
             (st/ad-karg-u64 eng 6 lat-el) (st/ad-karg-u32 eng 7 (ffi-read-i32 rc 28))
             (st/ad-klaunch eng m1 "ad_step_flow_euler_kernel" (grid256 lat-el) 1 1 256 1 1 0 stream))))))
 
-  ;; Runs DiT small-M GEMM (<2>) or cuBLASLt for modulation linear projections.
+  ;; Runs DiT small-M GEMM (<=2 via m2, <=8 via m8 on stream2) or cuBLASLt for modulation linear projections.
   (def- run-dit-small-lin ((eng int) (x int) (w-slot i64) (y int) (B2 i64) (D i64) (out-n i64)
                            (use-async bool) (stream int) (cap bool)) -> i64 !ffi
     (let ((w (wt/ad-w-get eng w-slot)) (bi (wt/ad-w-get eng (fx+ w-slot 1))))
@@ -356,8 +354,11 @@
         (progn
           (st/ad-karg-u64 eng 0 x) (st/ad-karg-u64 eng 1 w) (st/ad-karg-u64 eng 2 bi) (st/ad-karg-u64 eng 3 y)
           (st/ad-karg-u32 eng 4 B2) (st/ad-karg-u32 eng 5 out-n) (st/ad-karg-u32 eng 6 D)
-          (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "ad_small_m_gemm_bf16_bias_kernel_m2"
-                         (fx/ (fx+ out-n 7) 8) 1 1 256 1 1 (fx* (fx* B2 D) 2) stream))
+          (if (fx<= B2 2)
+            (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "ad_small_m_gemm_bf16_bias_kernel_m2"
+                           (fx/ (fx+ out-n 7) 8) 1 1 256 1 1 (fx* (fx* B2 D) 2) stream)
+            (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "ad_small_m_gemm_bf16_bias_kernel_m8"
+                           (fx/ (fx+ out-n 7) 8) 1 1 256 1 1 (fx* (fx* B2 D) 2) stream)))
         (lt/ad-lt-gemm-bf16 eng x w bi y B2 out-n D D out-n (cu/AD_EPI_BIAS) 0.0 stream cap))))
 
   ;; Runs DiT block modulation chain (time_lin1+SiLU -> time_lin2+class+SiLU -> norm1_lin).
@@ -452,7 +453,7 @@
         (let* ((dit-aux (st/ad-reg-ptr eng (cu/AD_REG_ATTN_MLP_CAT)))
                (mod-q dit-aux) (temb-s (+ mod-q (fx* (fx* B2 (fx* 6 D)) 2)))
                (ts-sin (+ temb-s (fx* (fx* B2 D) 2))) (t1-vec (+ ts-sin 512))
-               (use-async (and (fx<= B2 2) (fx= (fxand D 7) 0) (fx<= D 4096)))
+               (use-async (and (fx<= B2 8) (fx= (fxand D 7) 0) (fx<= D 4096) (fx<= (fx* (fx* B2 D) 2) 49152)))
                (ant (if (fx<= D 2048) 128 256)))
           (st/ad-karg-u64 eng 0 lat-bf) (st/ad-karg-u64 eng 1 norm-t) (st/ad-karg-u32 eng 2 B)
           (let* ((r0 (st/ad-klaunch eng m1 "ad_dit_patchify_cfg_bf16_kernel" (grid256 (fx* (fx* B2 256) 16)) 1 1 256 1 1 0 stream))

@@ -24,7 +24,7 @@ AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/ptx_models_mods/diffusi
                $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_flash.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_flash_d128.aln \
                $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sm90.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sm90_d72.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ae_ptx_common.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln \
-               $(ALIEN_LIB)/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln
+               $(ALIEN_LIB)/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sm80_opt.aln
 
 AD_ENG_SRCS := ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors.aln \
                ad_state.aln ad_weights.aln ad_cublaslt.aln ad_forward_dit.aln \
@@ -265,10 +265,10 @@ $(BUILD_DIR)/test_gpu_gates: $(BUILD_DIR)/test_gpu_gates.o $(BUILD_DIR)/ad_cu_dr
 	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcuda -lpthread -ldl -lm -o $@
 
 ptx-check: emit_diffusion_ptx.aln $(AD_PTX_SRCS) $(ALIEN_RUN) | $(BUILD_DIR)
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln core $(BUILD_DIR)/diff_core.ptx
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln vae_text $(BUILD_DIR)/diff_vae_text.ptx
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln flash $(BUILD_DIR)/diff_flash.ptx
-	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln sm90 $(BUILD_DIR)/diff_sm90.ptx
+	"$(ALIEN_RUN)" --lib-dir . --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln core $(BUILD_DIR)/diff_core.ptx
+	"$(ALIEN_RUN)" --lib-dir . --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln vae_text $(BUILD_DIR)/diff_vae_text.ptx
+	"$(ALIEN_RUN)" --lib-dir . --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln flash $(BUILD_DIR)/diff_flash.ptx
+	"$(ALIEN_RUN)" --lib-dir . --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln sm90 $(BUILD_DIR)/diff_sm90.ptx
 	$(PTXAS) -O3 -arch=sm_80 -v $(BUILD_DIR)/diff_core.ptx -o $(BUILD_DIR)/diff_core_80.cubin > $(BUILD_DIR)/core_80.log 2>&1
 	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/core_80.log)" -eq 38
 	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_core.ptx -o $(BUILD_DIR)/diff_core_90a.cubin > $(BUILD_DIR)/core_90a.log 2>&1
@@ -278,13 +278,13 @@ ptx-check: emit_diffusion_ptx.aln $(AD_PTX_SRCS) $(ALIEN_RUN) | $(BUILD_DIR)
 	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_vae_text.ptx -o $(BUILD_DIR)/diff_vt_90a.cubin > $(BUILD_DIR)/vt_90a.log 2>&1
 	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/vt_90a.log)" -eq 20
 	$(PTXAS) -O3 -arch=sm_80 -v $(BUILD_DIR)/diff_flash.ptx -o $(BUILD_DIR)/diff_fl_80.cubin > $(BUILD_DIR)/fl_80.log 2>&1
-	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_80.log)" -eq 5
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_80.log)" -eq 9
 	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_flash.ptx -o $(BUILD_DIR)/diff_fl_90a.cubin > $(BUILD_DIR)/fl_90a.log 2>&1
-	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_90a.log)" -eq 5
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_90a.log)" -eq 9
 	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_sm90.ptx -o $(BUILD_DIR)/diff_sm90_90a.cubin > $(BUILD_DIR)/sm90_90a.log 2>&1
 	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/sm90_90a.log)" -eq 4
 	rm -f $(BUILD_DIR)/*.log
-	@echo "[OK] 0 stack frame & 0 spills across all 67 Pure-Alien diffusion kernels (sm_80 + sm_90a)!"
+	@echo "[OK] 0 stack frame & 0 spills across all 71 Pure-Alien diffusion kernels (sm_80 + sm_90a)!"
 
 test-gpu: $(BUILD_DIR)/test_gpu_gates
 	$(BUILD_DIR)/test_gpu_gates

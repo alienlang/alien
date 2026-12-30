@@ -3,8 +3,8 @@
 ;;;
 ;;; Verifies:
 ;;; 1. Zero .cu/.cuh files remain in ext/ml/diffusion/, zero nvcc/libcudart in Makefile.
-;;; 2. All 11 PTX emitter modules in lib/ptx_models_mods/diffusion_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
-;;; 3. All 67 kernels compile with 0 bytes stack frame & 0 spills under ptxas -O3 (when ptxas is available).
+;;; 2. All 12 PTX emitter modules in lib/ptx_models_mods/diffusion_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
+;;; 3. All 71 kernels compile with 0 bytes stack frame & 0 spills under ptxas -O3 (when ptxas is available).
 ;;; 4. Pure-Alien libalien_diffusion_cuda.so links cleanly with exact 19 ad_* symbols, DF_1_NODELETE, zero libcudart.
 ;;; 5. The Alien driver cuda_abi_drivers/diffusion_abi_driver.aln runs the C ABI with the production CUDA shim on a strict
 ;;;    CUDA and cuBLASLt stand-in: ad_validate_slab_plan, ad_validate_schedule, ad_ffi_read_model_file, ad_ffi_create/
@@ -13,6 +13,7 @@
 
 (import sh :as sh)
 (import diffusion_ptx_all :as dptx)
+(import diffusion_ptx_sm80_opt :as opt80)
 (import cuda_abi_drivers.build :as cb)
 (import ml_llm_test_helpers :only (count-sub has? resolve-tool))
 (import ml_llm_pure_helpers :only (shape-elems))
@@ -194,7 +195,7 @@
          (mk (read-file "ext/ml/diffusion/Makefile"))
          (p1 (dptx/diffusion-core-ptx-str))
          (p2 (dptx/diffusion-vae-text-ptx-str))
-         (p3 (dptx/diffusion-flash-ptx-str))
+         (p3 (cat (dptx/diffusion-flash-ptx-str) "\n" (string-join (opt80/emit-sm80-opt-ptx) "\n") "\n"))
          (p4 (dptx/diffusion-sm90-ptx-str))
          (pall (cat p1 (cat p2 (cat p3 p4)))))
     (check! "zero .cu/.cuh in ext/ml/diffusion" (fx= (len (at fcu 1)) 0))
@@ -204,12 +205,12 @@
     (check-caps-none alien
       (list "lib/ptx_models_mods/diffusion_ptx_norm.aln" "lib/ptx_models_mods/diffusion_ptx_ops.aln" "lib/ptx_models_mods/diffusion_ptx_sched.aln"
             "lib/ptx_models_mods/diffusion_ptx_text.aln" "lib/ptx_models_mods/diffusion_ptx_vae.aln" "lib/ptx_models_mods/diffusion_ptx_vae2.aln"
-            "lib/ptx_models_mods/diffusion_ptx_flash.aln" "lib/ptx_models_mods/diffusion_ptx_flash_d128.aln" "lib/ptx_models_mods/diffusion_ptx_sm90.aln"
-            "lib/ptx_models_mods/diffusion_ptx_sm90_d72.aln" "lib/ptx_models_mods/diffusion_ptx_all.aln"
+            "lib/ptx_models_mods/diffusion_ptx_flash.aln" "lib/ptx_models_mods/diffusion_ptx_flash_d128.aln" "lib/ptx_models_mods/diffusion_ptx_sm80_opt.aln"
+            "lib/ptx_models_mods/diffusion_ptx_sm90.aln" "lib/ptx_models_mods/diffusion_ptx_sm90_d72.aln" "lib/ptx_models_mods/diffusion_ptx_all.aln"
             "ext/ml/diffusion/ad_json_strict.aln"))
     (check! "core PTX has 38 entries" (fx= (count-sub p1 ".visible .entry " 0 0) 38))
     (check! "vae_text PTX has 20 entries" (fx= (count-sub p2 ".visible .entry " 0 0) 20))
-    (check! "flash PTX has 5 entries" (fx= (count-sub p3 ".visible .entry " 0 0) 5))
+    (check! "flash PTX has 9 entries" (fx= (count-sub p3 ".visible .entry " 0 0) 9))
     (check! "sm90 PTX has 4 entries" (fx= (count-sub p4 ".visible .entry " 0 0) 4))
     (check! "zero bra.uni" (not (has? pall "bra.uni")))
     (check! "zero .local" (not (has? pall ".local")))
@@ -227,8 +228,8 @@
         (check-ptxas-one ptxas f1 (sh/path-join dir "c90.cubin") "sm_90a" 38)
         (check-ptxas-one ptxas f2 (sh/path-join dir "vt80.cubin") "sm_80" 20)
         (check-ptxas-one ptxas f2 (sh/path-join dir "vt90.cubin") "sm_90a" 20)
-        (check-ptxas-one ptxas f3 (sh/path-join dir "fl80.cubin") "sm_80" 5)
-        (check-ptxas-one ptxas f3 (sh/path-join dir "fl90.cubin") "sm_90a" 5)
+        (check-ptxas-one ptxas f3 (sh/path-join dir "fl80.cubin") "sm_80" 9)
+        (check-ptxas-one ptxas f3 (sh/path-join dir "fl90.cubin") "sm_90a" 9)
         (check-ptxas-one ptxas f4 (sh/path-join dir "s90.cubin") "sm_90a" 4))
       (print "[SKIP] ptxas not installed; structural PTX checks passed"))
     0))

@@ -110,10 +110,10 @@
   (def ENG_WTAB () -> i64 18960) ;; 32768B flat weight pointer table (4096 u64 slots)
   (def ENG_LT_SCR () -> i64 51728) ;; 256B zero-alloc cuBLASLt matmul descriptor scratch
   (def ENG_LT_TAB () -> i64 51984) ;; 512 * 176 = 90112B open-addressed O(1) cuBLASLt plan cache
-  (def ENG_LT_HEUR_SCR () -> i64 142096) ;; 1920B zero-alloc cuBLASLt heuristic query scratch (used in warmup & capture)
+  (def ENG_LT_HEUR_SCR () -> i64 142096) ;; 3600B zero-alloc cuBLASLt heuristic query scratch (32 candidates, used in warmup & capture)
   (def LT_SLOT_BYTES () -> i64 176)
   (def LT_MAX_SLOTS () -> i64 512)
-  (def ENG_BYTES () -> i64 144016)
+  (def ENG_BYTES () -> i64 145696)
 
   ;; Process-wide synchronized refcounted handle table inside per-DSO static BSS (8192B):
   ;;   +0: u64 next_gen, +16..+527: char gerr[512], +528: 256 slots * 24B {u64 eng, u64 gen, i32 ref, i32 closing}.

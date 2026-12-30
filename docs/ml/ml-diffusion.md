@@ -39,7 +39,7 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
   - `diff_ffi.aln`: Bounds-checked direct `extern-c` bindings to `libalien_diffusion_cuda.so` validating `int32` narrowing and overflow invariants across every FFI call, with zero C bridge glue.
   - `diff_cli.aln`: Standalone native CLI supporting text-to-image, class-conditional DiT generation, deterministic PRNG latent sampling (MINSTD `z0` for standalone CLI runs; matched `.safetensors` `--cond` `z0` for Gate A parity and Gate B benchmarks), `--tokenize-only` verification, [`lib/image_mods/png.aln`](../../lib/image_mods/png.aln) RGB8 PNG output, and built-in timed benchmarking (`--bench-include-rgb8`).
 - **Pure-Alien GPU Engine (`lib/ptx_models_mods/diffusion_ptx_*.aln`, `ext/ml/diffusion/ad_*.aln`, `ext/ml/diffusion/ad_exports.map`)**:
-  - **Zero `nvcc`, zero `libcudart`, zero `.cu`/`.cuh` files (`-10,967` CUDA LOC retired):** All 67 GPU kernels (63 `sm_80` PTX 7.0 + 4 `sm_90a` PTX 8.5) are emitted by 11 `--caps none` pure modules in flat `lib/ptx_models_mods/diffusion_ptx_*.aln` (`core` 38 kernels, `vae_text` 20 kernels, `flash` 5 kernels, `sm90` 4 kernels) and verified under `ptxas -O3` with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
+  - **Zero `nvcc`, zero `libcudart`, zero `.cu`/`.cuh` files (`-10,967` CUDA LOC retired):** All 71 GPU kernels (67 `sm_80` PTX 7.0 + 4 `sm_90a` PTX 8.5) are emitted by 12 `--caps none` pure modules in flat `lib/ptx_models_mods/diffusion_ptx_*.aln` (`core` 38 kernels, `vae_text` 20 kernels, `flash` 9 kernels, `sm90` 4 kernels) and verified under `ptxas -O3` with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
   - **Pure-Alien Host Engine (`ext/ml/diffusion/ad_*.aln`):** Reuses shared `ext/ml/hopper/h100_cu_driver.c`
     (`-DALIEN_H100_DRV_ONLY`, `+6` C LOC for per-DSO static registry BSS, 3 hidden accessors, and 2 C-stack
     cancellation wrappers) across `mod_id` 1..4 and exports the exact 19 `ad_*` C-ABI symbols
@@ -74,7 +74,7 @@ For full architectural contracts, invariants, and proof specifications, see [ALI
     including `Nd`/`Po`/`Ll`/`Lu`/`Zs` checks, ordered serialized T5 byte-Trie Unigram Viterbi, and
     `lib/image_mods/png.aln` round-trip).
 - **PTX Register Spills (`make -C ext/ml/diffusion ptx-check`, `ptxas -O3 -v`)**:
-  - All 67 Pure-Alien emitted kernels (63 `sm_80` compiled for both `sm_80` and `sm_90a` + 4 native `sm_90a` WGMMA FA3/probe kernels = 130 `ptxas` instances) report `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
+  - All 71 Pure-Alien emitted kernels (67 `sm_80` compiled for both `sm_80` and `sm_90a` + 4 native `sm_90a` WGMMA FA3/probe kernels = 138 `ptxas` instances) report `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`.
 - **Compute Sanitizer & Live GPU Verification ([`ext/ml/diffusion/test_gpu_gates.aln`](../../ext/ml/diffusion/test_gpu_gates.aln) on NVIDIA A100 and H100; `libalien_diffusion_cuda.so` E2E on NVIDIA A100)**:
   - Live NVIDIA A100 run (`make -C ext/ml/diffusion test-gpu` + synthetic DiT-XL/2 & FLUX.1 E2E via
     `libalien_diffusion_cuda.so`): `memcheck = 0`, `initcheck = 0`, `synccheck = 0` across both

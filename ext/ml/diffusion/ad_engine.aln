@@ -15,6 +15,7 @@
   (import ad_forward_vae_text :as fvt)
   (import ad_graphs_io :as gio)
   (import diffusion_ptx_all :as dptx)
+  (import diffusion_ptx_sm80_opt :as opt80)
 
   (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
@@ -167,7 +168,10 @@
                   (let* ((st1 (cdr s1))
                          (m1 (cu/ad-drv-pin-mod 1 (dptx/diffusion-core-ptx-str) st1))
                          (m2 (if (fx> m1 0) (cu/ad-drv-pin-mod 2 (dptx/diffusion-vae-text-ptx-str) st1) m1))
-                         (m3 (if (fx> m2 0) (cu/ad-drv-pin-mod 3 (dptx/diffusion-flash-ptx-str) st1) m2)))
+                         (m3 (if (fx> m2 0)
+                               (cu/ad-drv-pin-mod 3 (cat (dptx/diffusion-flash-ptx-str) "\n"
+                                                         (string-join (opt80/emit-sm80-opt-ptx) "\n") "\n") st1)
+                               m2)))
                     (if (fx<= m3 0)
                       (cu/ad-set-err-buf err 512 (cu/AD_ERR_CUDA) "PTX module load failed")
                       (progn
