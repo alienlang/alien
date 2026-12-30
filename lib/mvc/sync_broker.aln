@@ -314,8 +314,9 @@
                      (bg (syncchanst-gen c)) (bs (syncchanst-seq c))
                      (ag (syncattachgrant-after-gen g)) (as (syncattachgrant-after-seq g)) (am (syncattachgrant-after-mark g)))
                 (cond
-                  ;; A place with a mark is judged by it, and a place without one by the generation -> immediate mvc-resync-v1 + gap-pending.
-                  ((if (fx> am 0) (not (place-known-p am (mark-at c as))) (not (fx= ag bg)))
+                  ;; A place with a mark is judged by it, and a place without one by the generation -> immediate mvc-resync-v1 + gap-pending. A client that
+                  ;; knows marks and has a number without one loads again, too: nothing tells which history its rows are from.
+                  ((if (fx> am 0) (not (place-known-p am (mark-at c as))) (or (not (fx= ag bg)) (and (syncattachgrant-marked g) (fx> as 0))))
                    (if (safe-send spid (SyncSubResync ch bg bs))
                      (let ((rr (register-sub st0 ch c g as t spid)))
                        (cons (car rr) (res/Ok (cdr rr))))

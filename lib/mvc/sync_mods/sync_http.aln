@@ -418,7 +418,7 @@
            ((and (fx> since 0) (or (fx> since server-seq) (fx= m 0) (not (fx= (funcall mark-at since) m))))
             (wt/resp-json 200 (sync-http-pull-resp-json (make-syncpullpage server-seq nil nil since) (cat ",\"reset\":true" extra-fields-json))))
            (t
-            ;; 27 bytes: the field with the largest mark.
-            (match (sync-http-slice-deltas all-deltas server-seq q (fx+ (len extra-fields-json) 27))
+            ;; 32 bytes: the field with the longest number that an i64 has, whatever mark-at returns.
+            (match (sync-http-slice-deltas all-deltas server-seq q (fx+ (len extra-fields-json) 32))
               ((res/Err e) (wt/resp-json (sync-http-err-status e) (sync-http-err-json e)))
               ((res/Ok page) (wt/resp-json 200 (sync-http-pull-resp-json page (cat ",\"next_mark\":" (str (if (fx> (syncpullpage-next-seq page) 0) (funcall mark-at (syncpullpage-next-seq page)) 0)) extra-fields-json))))))))))))

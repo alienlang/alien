@@ -75,10 +75,11 @@
         ((res/Ok s)
          (let* ((n (len s)) (v (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 10)) (core/parse-i64-strict (sub s 0 (fx- n 1))) nil)))
            (if (or (null v) (fx< v 0) (fx> v (sy/SYNC-MAX-SEQ))) (res/Err (cat "sync-gen: " path " doesn't hold a db-gen; put the highest one into it that was ever used, or a number above it")) (res/Ok v)))))))
-  ;; Write it in one step and sync it, before anybody sees gen.
+  ;; Write it in one step and sync it, before anybody sees gen. A temporary file that is left over is removed, and the new one is created, never opened:
+  ;; so a link under that name is not written through. 78 is read and write, create, exclusive and no-follow.
   (def- write-floor ((path str) (gen i64)) -> (res/Result bool str) (!fs !try)
     (if (equal path "") (res/Ok t)
-      (let* ((tmp (cat path ".tmp")) (fd (fd-open tmp 22 384)) (text (cat (str gen) "\n")))
+      (let* ((tmp (cat path ".tmp")) (_ (xa-try (lambda () (sys-unlink tmp)))) (fd (fd-open tmp 78 384)) (text (cat (str gen) "\n")))
         (if (fx< fd 0) (res/Err (cat "sync-gen: can't write " tmp))
           (let* ((w (fd-pwrite fd text 0)) (s (fd-fdatasync fd)) (c (fd-close fd)))
             (if (or (not (fx= w (len text))) (fx< s 0) (fx< c 0)) (res/Err (cat "sync-gen: can't write " tmp))
@@ -108,24 +109,25 @@
   (def- raise ((repo mdl/MvcRepo) (path str) (gen i64) (client i64) (now i64)) -> (res/Result i64 str) (!io !actors !fs !fs-ro !try)
     (match (read-floor path)
       ((res/Err e) (res/Err e))
-      ((res/Ok floor) (settled path floor (write-gen repo nil floor now (if (fx> client gen) client gen))))))
+      ;; A file that can't be written is found out before the database is written, so that clients that are turned away leave nothing behind.
+      ((res/Ok floor) (match (write-floor path floor)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _) (settled path floor (write-gen repo nil floor now (if (fx> client gen) client gen))))))))
 
   (def- under-p ((file str) (dir str)) -> bool (or (equal file dir) (string-eq-at file 0 (if (equal dir "/") dir (cat dir "/")))))
   (def- resolved ((p str)) -> (res/Result str str) (!fs-ro !try)
     (let ((r (fs/realpath-m p))) (if (car r) (res/Ok (cdr r)) (res/Err (cat "sync-gen: can't resolve " p ": " (cdr r))))))
-  (def- name-of ((path str) (i i64)) -> str (cond ((fx= i 0) path) ((fx= (byte path (fx- i 1)) 47) (sub path i (len path))) (t (name-of path (fx- i 1)))))
-  ;; Whether file lies in the directory dir: where its name leads, and where the entry itself is, since a restore replaces a link with the rest.
+  ;; Whether path leads into the directory d or through it: a restore of d then changes what path names. Each part of it is resolved, since a link in d that
+  ;; points out is replaced with the rest.
+  (def- through-p ((path str) (d str)) -> (res/Result bool str) (!fs-ro !try)
+    (match (resolved path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (if (under-p p d) (res/Ok t)
+         (let ((up (dir-of path (len path)))) (if (equal up path) (res/Ok nil) (through-p up d)))))))
   (def- in-dir-p ((file str) (dir str)) -> (res/Result bool str) (!fs-ro !try)
     (if (or (equal file "") (equal dir "")) (res/Ok nil)
-      (match (resolved dir)
-        ((res/Err e) (res/Err e))
-        ((res/Ok d)
-         (match (resolved file)
-           ((res/Err e) (res/Err e))
-           ((res/Ok f)
-            (match (resolved (dir-of file (len file)))
-              ((res/Err e) (res/Err e))
-              ((res/Ok parent) (res/Ok (or (under-p f d) (under-p (cat (if (equal parent "/") "" parent) "/" (name-of file (len file))) d)))))))))))
+      (match (resolved dir) ((res/Err e) (res/Err e)) ((res/Ok d) (through-p file d)))))
 
   ;; Decide on the db-gen of this start and serve it, and mark the changes that an earlier version made since the last start. db-dir is the directory of the database, "" for one in memory. gen-file is a file outside of it, in a
   ;; directory that no restore and no copy of the database replaces. With "" there is none: then a copy of older files put in place of the database gives clients
@@ -173,7 +175,7 @@
   ;; used up, the claim is too far ahead or the file can't be written, nothing would tell it, and it gets no grant. Then attach with sync-attach as before.
   (def sync-server-grant ((s SyncServer) (cl SyncClientPlace) (id str) (uid i64) (auth-epoch i64) (principal-key str) (channel str) (auth-exp-unix i64)
                           (grant-exp-unix i64) (now-unix i64)) -> (res/Result sb/SyncAttachGrant str) (!io !actors)
-    (let* ((ops (sync-place-ops channel)) (gen0 (sync-gen-now (syncserver-gen s))) (by-gen (fx= (syncclientplace-mark cl) 0)) (first (and by-gen (fx= (syncclientplace-gen cl) 0)))
+    (let* ((ops (sync-place-ops channel)) (gen0 (sync-gen-now (syncserver-gen s))) (by-gen (not (syncclientplace-marked cl))) (first (and by-gen (fx= (syncclientplace-gen cl) 0)))
            (p0 (place-by (mdl/repo-compound-read (syncserver-repo s) ops)))
            (seems-ahead (match p0 ((res/Err _) t) ((res/Ok p) (or (fx> (syncclientplace-seq cl) (syncplace-seq p)) (and by-gen (fx> (syncclientplace-gen cl) gen0))))))
            (p1 (if seems-ahead (place-by (mdl/repo-compound-read-writer (syncserver-repo s) ops)) p0)))
