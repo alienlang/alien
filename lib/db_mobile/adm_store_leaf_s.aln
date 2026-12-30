@@ -298,7 +298,7 @@
           (a1 i64 (ptr-load-i64 vals 5)) (a2 i64 (ptr-load-i64 vals 6)))
       (if (= sub 0)
         (progn
-          (if (or (= a0 0) (u> a0 1152921504606846975) (u> a1 1152921504606846975) (= a2 0)) (return -1))
+          (if (or (= a0 0) (u> a0 1152921504606846975) (= a1 0) (u> a1 1152921504606846975) (<= a2 0)) (return -1))
           (if (!= pois 0) (return -13)) (if (= wr 0) (return -9)) (return 0)))
       (if (= sub 1)
         (progn
@@ -457,12 +457,13 @@
   (if (= phase 1) (return (if (and (!= scratch 0) (< rc 4096)) 4096 rc)))
   (return (if (u> rc cap) -2 0)))
 
-;; Public reads report the required length instead of retrying. PK results are unframed (minlen zero).
+;; Public reads report the required length instead of retrying. PK results are unframed (minlen zero), but a count
+;; past the caller's capacity is still a bad record: publishing it would invite a read past that buffer.
 (def adm_s_read_rc ((got i64) (bias i64) (cut i64) (cap i64) (minlen i64) (out (ptr i64 mut))) -> i64
   (if (ptr-null? out) (return -16))
   (if (>= got 0)
     (progn
-      (if (and (> minlen 0) (or (< got minlen) (> got cap))) (return -2))
+      (if (or (> got cap) (and (> minlen 0) (< got minlen))) (return -2))
       (ptr-put-i64! out 0 got)
       (return 0)))
   (if (< got cut)

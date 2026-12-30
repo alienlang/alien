@@ -1,0 +1,73 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/storage_audit_test.aln -- Adversarial storage-core regressions on Linux.
+;;;
+;;; The suite compiles the production Typed Alien-S leaves and the pre-existing POSIX adapter, then links
+;;; storage_audit_driver.aln against them. That matters here because two of the bugs only show up where a leaf
+;;; answer meets a real directory: a staged name that climbs out of vec_staging, and an export name that climbs
+;;; back into the edition its preflight had just ruled out.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_store_posix.c")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run argv, printing a failure under label and returning whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0)
+        (progn (print-err (cat "[FAIL] storage_audit " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; Compile one Typed Alien-S leaf, with any extra flags its own code needs.
+(def- leaf ((root str) (wd str) (tgt str) (path str) (name str) (extra (list str))) -> bool (!io !exec)
+  (ok name (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-extern-c" "--target" tgt)
+             (append extra (list "--file" (sh/path-join root path) "--out-obj" (sh/path-join wd name))))))
+
+;; Build the leaves, the adapter and the driver in wd, then run the driver on a fresh tree there.
+(def- build-run ((root str) (wd str) (cc str) (tgt str)) -> bool (!io !fs !exec)
+  (let ((tree (sh/path-join wd "tree")))
+    (and (leaf root wd tgt "lib/db_mobile/adm_core_leaf_s.aln" "core.o" nil)
+         (leaf root wd tgt "lib/db_mobile/adm_store_leaf_s.aln" "store.o" nil)
+         (leaf root wd tgt "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "posix.o" nil)
+         (leaf root wd tgt "ext/db_mobile/core/adm_codec_s.als" "codec.o"
+               (list "--allow-static-mut" "--allow-crc32"))
+         (ok "adapter" (list cc "-c" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+                         "-o" (sh/path-join wd "adapter.o")
+                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")))
+         (ok "driver" (list (sh/path-join root "build/alien") "--strict-types" "--lib-dir"
+                        (sh/path-join root "lib") "--file"
+                        (sh/path-join root "tests/db_mobile/native_aux/storage_audit_driver.aln")
+                        "--target" tgt "-O2" "--out-obj" (sh/path-join wd "driver.o")))
+         (ok "link" (list cc (sh/path-join wd "driver.o") (sh/path-join wd "adapter.o")
+                      (sh/path-join wd "core.o") (sh/path-join wd "store.o") (sh/path-join wd "posix.o")
+                      (sh/path-join wd "codec.o") "-lm" "-pthread" "-o" (sh/path-join wd "driver")))
+         (sh/mkdir-p tree)
+         (let* ((r (sh/exec-cmd (list (sh/path-join wd "driver") tree) "")) (out (s/trim (at r 1))))
+           (if (and (fx= (at r 0) 0) (s/starts-with out "[PASS] storage_audit: "))
+             (progn (print out) t)
+             (progn (print-err (cat "[FAIL] storage_audit rc=" (str (at r 0)) ":\n" out (at r 2))) nil))))))
+
+;; Linux only, since the driver opens its tree with AT_FDCWD and Linux open flags.
+(def- run () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (if (null script) nil (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond
+      ((null root) (progn (print-err "[FAIL] storage_audit: run from the Alien checkout") 1))
+      ((not (or (equal arch "Linux x86_64") (equal arch "Linux aarch64")))
+       (print (cat "[SKIP] storage_audit: Linux host required (detected " arch ")")) 0)
+      ((null cc) (print "[SKIP] storage_audit: C compiler not found") 0)
+      (t (sh/with-temp-dir "adm-storage-audit"
+           (lambda ((wd str))
+             (if (build-run root wd cc (if (equal arch "Linux aarch64") "aarch64-linux" "x86-64-linux"))
+               0 1)))))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (run))) (print rc) rc))

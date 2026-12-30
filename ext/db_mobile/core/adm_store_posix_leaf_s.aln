@@ -626,10 +626,13 @@
       (if (u> lsn alsn) (put-u64! r 24 lsn))
       (return (+ eoff flen)))))
 
-;; Log I/O validation and fd ownership. pin is zero without an open active fd. Return a negative AdmStatus,
-;; 0 to borrow the pin, 1 for a transient flush fd, or 2 to open/create and rotate after ledger admission.
+;; Log I/O validation and fd ownership. pin is zero without an open active fd. An append needs a positive LSN and
+;; length, because LSN zero is the ledger's empty mark and would leave written bytes outside every flush report.
+;; Return a negative AdmStatus, 0 to borrow the pin, 1 for a transient flush fd, or 2 to open/create and rotate
+;; after ledger admission.
 (def adm_sp_s_log_plan ((seq i64) (pin i64) (app i64) (lsn i64) (n i64) (pois i64) (wr i64)) -> i64
   (if (or (= seq 0) (u> seq 1152921504606846975) (u> app 1)) (return -1))
+  (if (and (= app 1) (or (= lsn 0) (< n 0))) (return -1))
   (if (and (= app 1) (or (= n 0) (u> lsn 1152921504606846975))) (return -1))
   (if (!= pois 0) (return -13))
   (if (and (= app 1) (= wr 0)) (return -9))

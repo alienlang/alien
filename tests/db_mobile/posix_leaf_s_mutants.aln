@@ -377,8 +377,8 @@
       ("pin not borrowed" "(if (= seq pin) 0 (+ 1 app))" "(+ 1 app)" "w14s log case 792 got 1 want 0")
       ("flush rotates" "(+ 1 app)" "2" "w14s log case 784 got 2 want 1")
       ("empty append" "(or (= n 0) (u> lsn 1152921504606846975))" "(u> lsn 1152921504606846975)"
-       "w14s log case 785 got -9 want -1")
-      ("read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))" "w14s log case 801 got 2 want -9")
+       "w14s log case 897 got -9 want -1")
+      ("read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))" "w14s log case 913 got 2 want -9")
       ("flush ignores poison" "(if (!= pois 0) (return -13))\n  (if (and (= app" "(if (and (= app"
        "w14s log case 786 got 1 want -13")
       ("append LSN too large" "(u> lsn 1152921504606846975)" "(u> lsn 1152921504606846976)"

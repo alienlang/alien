@@ -33,7 +33,7 @@
   (if (= p 0)
     (= (read-rc rc bias cut cap mn p) -16)
     (let* ((short (and (< rc 0) (< rc cut))) (n (if short (- (- 0 bias) rc) 0))
-           (want (cond (short -11) ((< rc 0) (abi rc)) ((and (> mn 0) (or (> rc cap) (< rc mn))) -2) (t 0)))
+           (want (cond (short -11) ((< rc 0) (abi rc)) ((or (> rc cap) (and (> mn 0) (< rc mn))) -2) (t 0)))
            (size (cond (short (if (or (< n 1) (> n 4194304)) 0 n)) ((= want 0) rc) (t -99))))
       (ffi-write-i64 p 0 -99)
       (and (= (read-rc rc bias cut cap mn p) want) (= (ffi-read-i64 p 0) size)))))

@@ -158,8 +158,6 @@ __attribute__((constructor)) static void adm_apple_cpu(void) {
 #define RW_BYTES(obj) (uint8_t *)&(obj), (int64_t)sizeof(obj)
 #define RO_CSTR(s) (const uint8_t *)(s), (int64_t)strlen(s)
 
-/* Fault injection and descriptor-relative POSIX I/O. */
-
 /* Errno of the fault rule that fires, or 0. The hooks end the store. */
 #define fault_should_fail(s, op, name, err) \
     adm_sp_s_fault((uint8_t *)(s), sizeof(AdmStore), op, (const uint8_t *)(name), (uint32_t *)(err))
@@ -295,7 +293,6 @@ static int safe_unlinkat(AdmStore *store, int dirfd, const char *name, bool want
     return rc ? rc : 1;
 }
 
-/* Initialization, CSPRNG, boot identity and durability class detection. */
 
 /* Procfs and device reads use the descriptor offset and the same full/short/error result as pread_all. */
 static int read_path(const char *path, uint8_t *buf, size_t cap, size_t *got) {
@@ -483,8 +480,6 @@ static AdmStatus inproc_lock_op(AdmStore *store, const char *enc_name, int64_t m
     pthread_mutex_unlock(&store->mu);
     return st;
 }
-
-/* Record I/O and quarantine persistence (sections 3.2, 6.4). */
 
 typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;
 
@@ -1676,10 +1671,12 @@ AdmStatus adm_store_vec_open_and_stage(AdmStoreHandle *h, const char *path, bool
     return ADM_OK;
 }
 
+/* A staged or export name must be one leaf, or it would undo the parent ancestry check. */
+static bool vec_leaf(const char *n) { int64_t p[4]; return adm_s_path_split_parent(RO_CSTR(n), 256, p) && !p[2]; }
 void adm_store_vec_unlink_staged(AdmStoreHandle *h, const char *stage_name) {
-    if (h == NULL || h->ed_fd < 0 || stage_name == NULL || stage_name[0] == '\0') return;
-    int sdir_fd = open_dir_nf(h->ed_fd, "vec_staging");
-    if (sdir_fd >= 0) { (void)unlinkat(sdir_fd, stage_name, 0); close(sdir_fd); }
+    if (h == NULL || h->ed_fd < 0 || stage_name == NULL || !vec_leaf(stage_name)) return;
+    int fd = open_dir_nf(h->ed_fd, "vec_staging");
+    if (fd >= 0) { (void)unlinkat(fd, stage_name, 0); close(fd); }
 }
 
 AdmStatus adm_store_vec_export_preflight(const AdmStoreHandle *h, const char *out_path,
@@ -1696,7 +1693,7 @@ AdmStatus adm_store_vec_export_preflight(const AdmStoreHandle *h, const char *ou
 }
 
 AdmStatus adm_store_vec_export_commit(int parent_fd, const char *leaf, const uint8_t *data, size_t len) {
-    if (parent_fd < 0 || leaf == NULL || leaf[0] == '\0' || (data == NULL && len > 0u)) return ADM_ERR_BAD_ARG;
+    if (parent_fd < 0 || leaf == NULL || !vec_leaf(leaf) || (data == NULL && len > 0u)) return ADM_ERR_BAD_ARG;
     char tmp_leaf[96];
     int tfd = vec_open_unique_excl(parent_fd, (unsigned long)getpid(), 0, leaf, tmp_leaf);
     if (tfd < 0) return ADM_ERR_IO;
