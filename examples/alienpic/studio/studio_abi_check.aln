@@ -1,19 +1,23 @@
 #!/usr/bin/env alien-run
-;;; examples/alienpic/studio/studio_abi_check.aln -- Compares studio_abi.aln with the production C headers.
+;;; examples/alienpic/studio/studio_abi_check.aln -- Compares studio_abi.aln with the production headers.
 ;;;
-;;; clang parses the headers alone and prints the layout of every struct in them (-fdump-record-layouts-complete). No C is
-;;; written or generated for this. A layout block alone doesn't say which typedef an unnamed struct belongs to, so each row is resolved by name first: a filtered
-;;; -ast-dump gives the RecordDecl of that exact tag or typedef, the typedef has to point at that very record, and the
-;;; record's tag or source location then selects the one matching layout block. An unrelated struct that happens to keep
-;;; the old layout can't stand in for the named one. The AMPK kernel typedefs and the mock enum constants come from a full
-;;; -ast-dump, and the mock macros are read from the preprocessor, where the check fails closed on anything it
-;;; doesn't recognize.
+;;; clang parses the headers alone and prints the layout of every struct in them (-fdump-record-layouts-complete). The
+;;; AMPK records come from the header the compiler writes for ext/ml_mobile/ampk_abi_s.als, so this check includes no
+;;; internal C header, and no C is written by hand for it. A layout block alone doesn't say which typedef an unnamed
+;;; struct belongs to, so each row is resolved by name first: a filtered -ast-dump gives the RecordDecl of that exact
+;;; tag or typedef, the typedef has to point at that very record, and the record's tag or source location then selects
+;;; the one matching layout block. An unrelated struct that happens to keep the old layout can't stand in for the named
+;;; one. Only the members studio_abi.aln lists are compared, which for the tier means the name and the three kernel
+;;; slots Studio calls; each of those rows carries the kernel's whole signature, so the layout block pins its return
+;;; and parameter types with the offset, while tests/ml_mobile/mlm_abi_pins.aln covers the remaining slots and records.
+;;; The mock enum constants come from a full -ast-dump, and the mock macros are read
+;;; from the preprocessor, where the check fails closed on anything it doesn't recognize.
 ;;;
 ;;; Usage: studio_abi_check.aln <clang>
 
 (import sh :as sh)
 (import str :as s)
-(import studio_abi :only (abi-rows ampk-fn-types mock-enum-constants mock-macro-constants))
+(import studio_abi :only (abi-rows mock-enum-constants mock-macro-constants))
 
 ;; Run argv and return its stdout. A failure ends the check, so an empty dump can't pass.
 (def- output ((argv (list str))) -> str (!io !exec)
@@ -106,6 +110,34 @@
     (cons (cons (car rows) (layout-block clang flags hs dump (car (car rows))))
           (resolved clang flags hs dump (cdr rows)))))
 
+;; Which headers declare a row's struct: the AMPK records live in ampk_abi_s.als, and every other row is a host row.
+(def- row-group ((row (list str))) -> str
+  (if (member (car row) (list "ampk_cpu_features" "ampk_tier" "ampk_section" "ampk_prefix_info" "ampk_diag"))
+    "ampk"
+    "host"))
+
+;; The rows of one group.
+(def- rows-for ((rows (list (list str))) (group str)) -> (list (list str))
+  (cond ((null rows) nil)
+        ((equal (row-group (car rows)) group) (cons (car rows) (rows-for (cdr rows) group)))
+        (t (rows-for (cdr rows) group))))
+
+;; The Typed Alien-S target with this host's layout. These records use no platform, so the freestanding target is
+;; the honest one, and an unknown host fails rather than borrowing another layout.
+(def- host-alien-target () -> str (!io !exec)
+  (let ((m (s/trim (output (list "uname" "-m")))))
+    (cond ((or (equal m "aarch64") (equal m "arm64")) "aarch64-none")
+          ((or (equal m "x86_64") (equal m "amd64")) "x86-64-none")
+          (t (error (cat "FAIL [studio_abi_check]: no layout for host " m))))))
+
+;; The header that the compiler writes for ext/ml_mobile/ampk_abi_s.als, in dir.
+(def- abi-header ((dir str)) -> str (!io !exec)
+  (let ((hdr (sh/path-join dir "ampk_abi.h")))
+    (output (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" (host-alien-target)
+                  "--file" "ext/ml_mobile/ampk_abi_s.als" "--emit-header" hdr "--emit-struct-defs"
+                  "--out-obj" (sh/path-join dir "ampk_abi.o")))
+    hdr))
+
 ;; The line that clang prints for a member text "offset C-type member".
 (def- member-line ((m str)) -> str
   (let ((e (s/index-of m " "))) (cat (s/pad-left (sub m 0 e) 10 " ") " |   " (sub m (fx+ e 1) (len m)) "\n")))
@@ -140,24 +172,6 @@
     (let ((row (car (car pairs))))
       (append (pair-rows (faulty-rows (nth 0 row) (nth 1 row) nil (cddr row)) (cdr (car pairs)))
               (all-faulty (cdr pairs))))))
-
-;; TypedefDecl lines of an exact typedef. An alias of it quotes the name instead of declaring it, so it doesn't count.
-(def- typedef-lines ((lines (list str)) (name str)) -> (list str)
-  (cond ((null lines) nil)
-        ((and (s/contains (car lines) "TypedefDecl ") (s/contains (car lines) (cat " " name " '")))
-         (cons (car lines) (typedef-lines (cdr lines) name)))
-        (t (typedef-lines (cdr lines) name))))
-
-;; Check that each typedef's own line ends with its name and canonical type, which pins the return type and every
-;; parameter type of the function.
-(def- check-typedefs ((rows (list (list str))) (lines (list str))) -> bool !io
-  (if (null rows)
-    t
-    (let* ((name (nth 0 (car rows))) (found (typedef-lines lines name)))
-      (need! (fx= (len found) 1) (cat name " doesn't have one TypedefDecl"))
-      (need! (s/ends-with (car found) (cat " " name " '" (nth 1 (car rows)) "'"))
-             (cat name " has another type: " (car found)))
-      (check-typedefs (cdr rows) lines))))
 
 ;; True when a line declares the exact enum constant.
 (def- enum-at? ((line str) (name str)) -> bool
@@ -221,30 +235,35 @@
              (cat name " isn't " (nth 1 (car rows)) ": " body))
       (check-macros (cdr rows) lines))))
 
-;; Check every struct by name, that no faulty row passes against its own struct, the AMPK typedefs and the mock
-;; constants.
-(def xa-cli-main () -> i64 (!io !exec)
+;; Check every struct by name, that no faulty row passes against its own struct, and the mock constants. A faulty
+;; tier row changes a slot's offset, its signature or its name, so the kernel types get the
+;; same fault coverage as every other member.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (need! (fx= (len args) 1) "usage: studio_abi_check.aln <clang>")
-    (let* ((clang (car args))
-           (host (list "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/db_mobile/core"))
-           (touch (list "-Iext/touch/core" "-Iext/touch/ios"))
-           (host-hs (list "am_ios_reconciler.h" "ampk_kernels.h" "ampk_rt_internal.h" "adm_core.h"))
-           (rows (abi-rows))
-           (pairs (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs) rows))
-           (bad (missing pairs))
-           (faults (all-faulty pairs))
-           (kernels (s/split-lines (clang-headers clang (ast-mode) (list "-Iext/ml_mobile/include") (list "ampk_kernels.h"))))
-           (mock-ast (s/split-lines (clang-headers clang (ast-mode) touch (list "am_ios_reconciler.h"))))
-           (mock-macros (s/split-lines (clang-headers clang (macros-mode) touch (list "am_ios_reconciler.h")))))
-      (need! (null bad) (cat "layout differs from the C headers: " (string-join bad " ")))
-      (need! (fx= (len (missing faults)) (len faults)) "a faulty row passed")
-      (check-typedefs (ampk-fn-types) kernels)
-      (check-enums (mock-enum-constants) mock-ast)
-      (check-macros (mock-macro-constants) mock-macros)
-      (print (cat "[PASS] studio_abi: " (str (len rows)) " structs by exact tag or typedef match the C headers, "
-                  (str (len faults)) " faulty rows rejected, " (str (len (ampk-fn-types)))
-                  " AMPK function typedefs, "
-                  (str (fx+ (len (mock-enum-constants)) (len (mock-macro-constants))))
-                  " mock constants"))
-      0)))
+    (sh/with-temp-dir "studio-abi" (lambda (dir)
+      (let* ((clang (car args))
+             (host (list "-Iext/touch/core" "-Iext/touch/ios" "-Iext/db_mobile/core"))
+             (ampk (list (cat "-I" dir)))
+             (touch (list "-Iext/touch/core" "-Iext/touch/ios"))
+             (host-hs (list "am_ios_reconciler.h" "adm_core.h"))
+             (ampk-hs (list (sh/basename (abi-header dir))))
+             (rows (abi-rows))
+             (pairs (append (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs)
+                                      (rows-for rows "host"))
+                            (resolved clang ampk ampk-hs (clang-headers clang (layouts-mode) ampk ampk-hs)
+                                      (rows-for rows "ampk"))))
+             (bad (missing pairs))
+             (faults (all-faulty pairs))
+             (mock-ast (s/split-lines (clang-headers clang (ast-mode) touch (list "am_ios_reconciler.h"))))
+             (mock-macros (s/split-lines (clang-headers clang (macros-mode) touch (list "am_ios_reconciler.h")))))
+        (need! (fx= (len pairs) (len rows)) "a row belongs to no group, or to two")
+        (need! (null bad) (cat "layout differs from the headers: " (string-join bad " ")))
+        (need! (fx= (len (missing faults)) (len faults)) "a faulty row passed")
+        (check-enums (mock-enum-constants) mock-ast)
+        (check-macros (mock-macro-constants) mock-macros)
+        (print (cat "[PASS] studio_abi: " (str (len rows)) " structs by exact tag or typedef match the headers, "
+                    (str (len faults)) " faulty rows rejected, "
+                    (str (fx+ (len (mock-enum-constants)) (len (mock-macro-constants))))
+                    " mock constants"))
+        0)))))

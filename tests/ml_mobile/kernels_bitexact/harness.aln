@@ -31,8 +31,8 @@
   ;; What every native harness links besides the executor: the typed calls for UBSan (quant is "quant", or "quant-wrong"
   ;; for the canary), the binary16 dot product and the word entries of the numeric leaves, the
   ;; target facts of rt_tier_calls.aln, the three retired scalar conversions as Typed Alien-S, and the private binary16 tiles.
-  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str) (quant str)) -> (list str) (!fs !fs-ro !exec)
-    (append (cp/probes (list quant "dots" "math" "words") dir)
+  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str) (quant str)) -> (list str) (!io !fs !fs-ro !exec)
+    (append (cp/typed-probes (list quant "dots") dir tgt) (cp/probes (list "math" "words") dir)
             (list (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
                   (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))
                   (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd")) (half-obj inputs tgt dir))))
@@ -414,9 +414,9 @@
           (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers))))))
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
-  (def- wasm-srcs ((dir str)) -> (list str) !fs
+  (def- wasm-srcs ((dir str)) -> (list str) (!io !fs !exec)
     (append (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c")
-            (cp/probes (list "quant" "dots" "math" "words") dir)))
+            (cp/typed-probes (list "quant" "dots") dir "wasm32-none") (cp/probes (list "math" "words") dir)))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
   (def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc

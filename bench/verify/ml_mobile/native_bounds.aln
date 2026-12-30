@@ -65,11 +65,15 @@
     (cat (scratch-case (scratch-sample 0) "textmeta") (scratch-case (scratch-sample 9) "visionmeta")
          (scratch-case (scratch-sample 16) "vision16meta")))
 
-  ;; The only C boundary is the private ampk_model ABI. Pass both calls through the real dispatcher and its leaf,
+  ;; The only C boundary is the ampk_model ABI of ampk_abi_s.als, whose header prepare writes beside this caller.
+  ;; ampk_exec_ops is declared here because no public header owns it, and mlm_abi_pins.aln pins its type against the
+  ;; internal declaration that ampk_wasm.c compiles. Pass both calls through the real dispatcher and its leaf,
   ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB. No record here is
   ;; LOGIT_RULES, which the dispatcher would forward to the speech unit.
   (def- caller () -> str
-    (cat "#include \"ampk_rt_internal.h\"\n"
+    (cat "#include \"ampk.h\"\n"
+         "#include \"ampk_abi.h\"\n"
+         "int ampk_exec_ops(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int);\n"
          "extern void finish(uintptr_t, uint64_t, int64_t);\n"
          "extern void ampk_fixture_store_le32(uint8_t *, uint32_t);\n"
          "static ampk_model m; static float x[256]; static uint8_t kv[2048+64], meta[256];\n"
@@ -165,10 +169,13 @@
            (args (list "build/alien" "--alien-s" "--target" (if arm "aarch64-none" "x86-64-none") "-Os")))
       (write-file out (writer arm))
       (write-file entry (caller))
-      (and (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
+      (and (build (append args (list "--hidden" "--verify-ir" "--file" "ext/ml_mobile/ampk_abi_s.als"
+                                     "--emit-header" (cat dir "/ampk_abi.h") "--emit-struct-defs"
+                                     "--out-obj" (cat dir "/ampk_abi.o"))))
+           (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
            (build (append args (list "--verify-ir" "--file" "bench/verify/ml_mobile/native_bounds_seed_s.als"
                                      "--out-obj" (cat dir "/seed.o"))))
-           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
+           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" (cat "-I" dir)
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
   ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.

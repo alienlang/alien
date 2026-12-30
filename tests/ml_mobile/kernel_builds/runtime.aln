@@ -159,7 +159,7 @@
 
   ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
   (def run-a64-tests ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
-                        (facts-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
+                        (facts-src str) (mem-src str) (io-src str) (numerics-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
@@ -167,7 +167,7 @@
             "FP environment, dispatch and guard tests AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
         ((null qemu) (skip "FP environment, dispatch and guard tests AArch64: qemu-aarch64 not found"))
         (t (let* ((fa64 (cat dir "/rt-fenv-a64.o")) (fac (compile-alien-kobj "aarch64-linux" fenv-src fa64))
-                  (fbin (cat dir "/fenv-test-a64")) (tier-in (tier-call-inputs facts-src "aarch64-linux" dir))
+                  (fbin (cat dir "/fenv-test-a64")) (tier-in (tier-call-inputs facts-src numerics-src "aarch64-linux" dir))
                   (fc (if (fx= (at fac 0) 0) (build-a64-test cl lld (list (tc/fenv-obj hostile-src "aarch64-linux" dir)) fa64 fbin mem-src io-src) fac))
                   (da64 (cat dir "/rt-dispatch-a64.o")) (dac (compile-alien-kobj "aarch64-linux" dispatch-src
                       da64))

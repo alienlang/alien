@@ -14,7 +14,7 @@
     fail-at val-f32 fill-val-f32 fill-bytes-pat fill-bytes-lin fill-u32
     chk-u32-zero-refill eq-u32-span copy-ptrs f64-to-f16-bits)
 
-  ;; Direct AMPK tier lookup (ext/ml_mobile/include/ampk_kernels.h).
+  ;; Direct AMPK tier lookup, whose type mlm_abi_pins.aln pins.
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
@@ -160,7 +160,7 @@
         nil)
       0))
 
-  ;; Layout byte constants (checked by tests/ml_mobile/mlm_abi_pins.aln against ext/ml_mobile/include/ampk_kernels.h).
+  ;; Layout byte constants, which tests/ml_mobile/mlm_abi_pins.aln checks against the public headers.
   (def k-a8-32 () -> i64 36)
   ;; A8_256 block byte width.
   (def k-a8-256 () -> i64 276)

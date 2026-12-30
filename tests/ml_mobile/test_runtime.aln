@@ -765,6 +765,6 @@
       ((equal (car args) "--checked") (run-cli (cdr args)))
       ;; For tests/tooling/run_sanitizers_test.aln, which links the pool audit itself.
       ((and (fx= (len args) 2) (equal (car args) "--emit-pool-probe"))
-       (print (cat "[PASS] wrote " (cp/probe "pool" (cadr args)))) 0)
+       (print (cat "[PASS] wrote " (cp/pool-probe (cadr args) (tc/host-alien-target)))) 0)
       ((abi/layouts-ok-p "") (run-cli args))
       (t 1))))

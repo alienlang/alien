@@ -784,7 +784,7 @@
         (cons nil "")
         (let* ((probe (tc/leaf-obj wrapper tgt dir
                         (list "--allow-static-mut" "--allow-extern-leaf" "mlm_real_pool_host:6:gpr")))
-               (objs (list (cp/probe "pool" dir) main probe (tc/leaf-obj callback tgt dir nil) (cat roots "/host_e3_native.o")
+               (objs (list (cp/pool-probe dir tgt) main probe (tc/leaf-obj callback tgt dir nil) (cat roots "/host_e3_native.o")
                            (cat roots "/open_native_proc.o") (cat roots "/ampk_fenv_s.o")))
                (posix-o (cat dir "/pool-posix.o")) (posix-host (cat dir "/pool-posix-host.o"))
                (p (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt posix-o
@@ -849,7 +849,7 @@
           (st (compile-alien-obj "rt_runtime_state" "ffi,io,fs" state-src (cat dir "/rt_runtime_state.o") tgt))
           (h (if audits
                (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" hot-src (cat dir "/rt_hot_alloc.o") tgt) "unused")))
-      (cp/probe "pool" dir)
+      (cp/pool-probe dir tgt)
       (tc/leaf-obj pool-cb-src tgt dir nil)
       (tc/fenv-obj fenv-src tgt dir)
       (if (or (equal a "") (equal st "") (equal h "")) 1 0)))

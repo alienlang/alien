@@ -11,14 +11,15 @@
 (module mlm_c_probes
   (import sh :as sh)
   (import str :as s)
-  (export probe probes probe-names over-budget)
+  (export probe probes probe-names over-budget abi-header typed-probes pool-probe)
 
-  ;; One quantizer call through its type of ampk_kernels.h, and whether this build checks that type. A count is uint32_t, so
-  ;; that one import fits both widths of size_t. For the canary the callee becomes a C function whose result is signed, which
-  ;; UBSan has to refuse. It checks the type of C functions only.
-  (def- quant-lines ((wrong bool)) -> (list str)
+  ;; One quantizer call through its ampk_tier slot of ampk_abi_s.als, and whether this build checks that type. A count
+  ;; is uint32_t, so that one import fits both widths of size_t. For the canary the callee becomes a C function whose
+  ;; result is signed, which UBSan has to refuse. It checks the type of C functions only.
+  (def- quant-lines ((wrong bool) (abi str)) -> (list str)
     (append
-      (list "#include \"ampk_kernels.h\""
+      (list (cat "#include \"" abi "\"")
+            "#define SLOT(F) __typeof__(((ampk_tier *)0)->F)"
             "#ifndef __has_feature"
             "#define __has_feature(x) 0"
             "#endif"
@@ -26,31 +27,38 @@
             "    return __has_feature(undefined_behavior_sanitizer);"
             "}")
       (if wrong
-        (list "ptrdiff_t hx_wrong_quant(const float *x, size_t k, uint8_t *out) {"
+        (list "__typeof__(*((ampk_tier *)0)->quant_a8_32) ampk_quant_a8_32_scalar;"
+              "ptrdiff_t hx_wrong_quant(const float *x, size_t k, uint8_t *out) {"
               "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out);"
               "}") nil)
-      (list "int hx_quant(ampk_quant_a8_32_fn *f, void *x, uint32_t k, void *out) {")
-      (if wrong (list "    f = (ampk_quant_a8_32_fn *)hx_wrong_quant;") nil)
+      (list "int hx_quant(SLOT(quant_a8_32) f, void *x, uint32_t k, void *out) {")
+      (if wrong (list "    f = (SLOT(quant_a8_32))hx_wrong_quant;") nil)
       (list "    return (int)f(x, k, out);"
             "}")))
 
-  ;; One dot call per signature. A float crosses as its binary32 word. hx_dot has two signatures: op 0 is the f32 dot, any
-  ;; other op a quantized one.
-  (def- dots-lines () -> (list str)
-    (list "#include \"ampk_kernels.h\""
+  ;; One dot call per signature, through the tier slot that carries it. A float crosses as its binary32 word. hx_dot has
+  ;; two signatures: op 0 is the f32 dot, any other op a quantized one. The batched slot alone keeps the C spelling of
+  ;; its activation array, because UBSan checks the callee against the type of the call and Typed Alien-S has no double
+  ;; pointer; mlm_abi_pins.aln pins that same signature against ampk_wasm.c. The bit cast is the Alien-S leaf of
+  ;; rt_numerics_scalar.als, which every link of this probe carries, so no test includes ampk_numerics.h again.
+  (def- dots-lines ((abi str)) -> (list str)
+    (list (cat "#include \"" abi "\"")
+          "uint32_t hx_f32_bits(float);"
+          "#define SLOT(F) __typeof__(((ampk_tier *)0)->F)"
+          "typedef size_t (*hx_dot_mt_fn)(const uint8_t *, const uint8_t *,"
+          "                               const uint8_t *const *, size_t, size_t, float *);"
           "uint32_t hx_dot(void *f, void *a, void *b, uint32_t n, uint32_t op) {"
           "    if (op)"
-          "        return ampk_f32_bits(((ampk_dot_qa8_fn *)f)(a, b, n));"
-          "    return ampk_f32_bits(((ampk_dot_f32_fn *)f)(a, b, n));"
+          "        return hx_f32_bits(((SLOT(dot_q8_0))f)(a, b, n));"
+          "    return hx_f32_bits(((SLOT(dot_f32))f)(a, b, n));"
           "}"
-          "uint32_t hx_dot_l3(ampk_dot_qa8_l3_fn *f, void *q, void *h, void *a, uint32_t nb) {"
-          "    return ampk_f32_bits(f(q, h, a, nb));"
+          "uint32_t hx_dot_l3(SLOT(dot_q4_k_l3) f, void *q, void *h, void *a, uint32_t nb) {"
+          "    return hx_f32_bits(f(q, h, a, nb));"
           "}"
-          "void hx_dot_l1(ampk_dot_qa8_l1_fn *f, void *q, void *s, void *a, uint32_t nb, void *out) {"
+          "void hx_dot_l1(SLOT(dot_q8_0_l1) f, void *q, void *s, void *a, uint32_t nb, void *out) {"
           "    f(q, s, a, nb, out);"
           "}"
-          "void hx_dot_mt(ampk_dot_qa8_l1_mt_fn *f, void *q, void *s, void *a, uint32_t m, uint32_t nb,"
-          "               void *out) {"
+          "void hx_dot_mt(hx_dot_mt_fn f, void *q, void *s, void *a, uint32_t m, uint32_t nb, void *out) {"
           "    f(q, s, a, m, nb, out);"
           "}"))
 
@@ -95,12 +103,16 @@
           "    return hx_f32_bits(ampk_dot_f16_f32(w, x, n));"
           "}"))
 
-  ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
-  ;; rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
-  (def- pool-lines () -> (list str)
+  ;; The pool calls its task through the callback in ampk_model.par_run, and UBSan checks the type of a C function only.
+  ;; So each callback of rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
+  ;; The assertion ties the entry type to par_run itself, so the spelling here can't drift from the record.
+  (def- pool-lines ((abi str)) -> (list str)
     (list "#include <stddef.h>"
           "#include \"ampk.h\""
-          "#include \"ampk_rt_internal.h\""
+          (cat "#include \"" abi "\"")
+          "typedef int (*hx_pool_task_fn)(void *, uint32_t, uint32_t, uint32_t);"
+          "_Static_assert(__builtin_types_compatible_p(__typeof__(((ampk_model *)0)->par_run),"
+          "    int32_t (*)(void *, uint32_t, hx_pool_task_fn, void *)), \"par_run task\");"
           "int mlm_pool_huge(void *, uint32_t, uint32_t, uint32_t);"
           "int mlm_pool_noop(void *, uint32_t, uint32_t, uint32_t);"
           "int mlm_pool_exact(void *, uint32_t, uint32_t, uint32_t);"
@@ -113,8 +125,8 @@
           "static int exact(void *ctx, uint32_t tid, uint32_t begin, uint32_t end) {"
           "    return mlm_pool_exact(ctx, tid, begin, end);"
           "}"
-          "ampk_par_task_fn mlm_pool_audit_cb(uint32_t kind) {"
-          "    static const ampk_par_task_fn entries[3] = {huge, noop, exact};"
+          "hx_pool_task_fn mlm_pool_audit_cb(uint32_t kind) {"
+          "    static const hx_pool_task_fn entries[3] = {huge, noop, exact};"
           "    return kind < 3u ? entries[kind] : NULL;"
           "}"))
 
@@ -156,15 +168,14 @@
           "          && POINTER(MEMBER(S, F)) == POINTER(MEMBER(T, C)))"
           "#include ROWS"))
 
-  ;; The same for C++17. The runtime headers have no C++ linkage guards, so the consumer supplies them.
+  ;; The same for C++17. The one public header comes from here, and the caller names the compiler-written
+  ;; ampk_abi_s.als header before it, so a C++ app needs no internal header.
   (def- facts-cxx-lines () -> (list str)
     (list "#include <cstddef>"
           "#include <cstdint>"
           "#include <type_traits>"
           "extern \"C\" {"
           "#include <ampk.h>"
-          "#include <ampk_kernels.h>"
-          "#include <ampk_rt_internal.h>"
           "}"
           "#define CHECK(E) static_assert(WANT(E), #E);"
           "#define TYPE(E, T) static_assert(WANT((std::is_same<decltype(E), T>::value)), #E);"
@@ -387,12 +398,12 @@
   ;; The lines of probe `name`.
   (def- probe-lines ((name str)) -> (list str)
     (cond
-      ((equal name "quant") (quant-lines nil))
-      ((equal name "quant-wrong") (quant-lines t))
-      ((equal name "dots") (dots-lines))
+      ((equal name "quant") (quant-lines nil "ampk_abi_wasm32.h"))
+      ((equal name "quant-wrong") (quant-lines t "ampk_abi_wasm32.h"))
+      ((equal name "dots") (dots-lines "ampk_abi_wasm32.h"))
       ((equal name "math") (math-lines))
       ((equal name "words") (words-lines))
-      ((equal name "pool") (pool-lines))
+      ((equal name "pool") (pool-lines "ampk_abi_wasm32.h"))
       ((equal name "jni") (jni-lines))
       ((equal name "facts") (facts-lines))
       ((equal name "facts++") (facts-cxx-lines))
@@ -414,12 +425,58 @@
       (let ((lines (probe-lines (car names))) (rest (over-budget (cdr names))))
         (if (or (fx> (len lines) 25) (packed-p lines)) (cons (car names) rest) rest))))
 
-  ;; Write probe `name` into scratch directory `dir`; returns its path.
-  (def probe ((name str) (dir str)) -> str !fs
-    (let* ((cxx (s/ends-with name "++")) (stem (if cxx (sub name 0 (fx- (len name) 2)) name))
-           (out (sh/path-join dir (cat "mlm_probe_" stem (if cxx ".cpp" ".c")))))
-      (write-file out (cat (string-join (probe-lines name) "\n") "\n"))
+  ;; The freestanding target whose pointer width and layout tgt has. A hosted or Apple target only adds a platform that
+  ;; these records don't use, and the header says nothing about one either.
+  (def- abi-target ((tgt str)) -> str
+    (cond ((s/starts-with tgt "wasm32") "wasm32-none")
+          ((s/starts-with tgt "aarch64") "aarch64-none")
+          ((s/starts-with tgt "x86-64") "x86-64-none")
+          (t (error (cat "ampk_abi_s.als: no layout for target " tgt)))))
+
+  ;; A short name for that layout, so probes for two targets can share a scratch directory.
+  (def- abi-tag ((tgt str)) -> str
+    (cond ((equal (abi-target tgt) "wasm32-none") "wasm32") ((equal (abi-target tgt) "aarch64-none") "a64") (t "x64")))
+
+  ;; The header that the compiler writes for ext/ml_mobile/ampk_abi_s.als at tgt, with its records and their own static
+  ;; assertions; returns its path in dir.
+  (def abi-header ((dir str) (tgt str)) -> str (!io !exec)
+    (let* ((stem (sh/path-join dir (cat "ampk_abi_" (abi-tag tgt)))) (hdr (cat stem ".h"))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" (abi-target tgt)
+                                 "--file" "ext/ml_mobile/ampk_abi_s.als" "--emit-header" hdr "--emit-struct-defs"
+                                 "--out-obj" (cat stem ".o")) "")))
+      (if (fx= (at r 0) 0) hdr (error (cat "ampk_abi_s.als for " tgt ": " (at r 1) (at r 2))))))
+
+  ;; The typed kernel probes in names, written against the ampk_abi_s.als header for tgt. Their file names carry the
+  ;; layout, since one scratch directory often holds the native and the wasm32 harness.
+  (def typed-probes ((names (list str)) (dir str) (tgt str)) -> (list str) (!io !fs !exec)
+    (let ((abi (sh/basename (abi-header dir tgt))))
+      (typed-from names dir (abi-tag tgt) abi)))
+  (def- typed-from ((names (list str)) (dir str) (tag str) (abi str)) -> (list str) !fs
+    (if (null names) nil
+      (let* ((name (car names)) (out (sh/path-join dir (cat "mlm_probe_" name "_" tag ".c")))
+             (lines (cond ((equal name "quant") (quant-lines nil abi))
+                          ((equal name "quant-wrong") (quant-lines t abi))
+                          ((equal name "dots") (dots-lines abi))
+                          (t (error (cat "unknown typed C probe " name))))))
+        (write-file out (cat (string-join lines "\n") "\n"))
+        (cons out (typed-from (cdr names) dir tag abi)))))
+
+  ;; The pool callback probe for tgt, at the path its linkers already name. One directory holds one pool build, so it
+  ;; needs no layout in its name.
+  (def pool-probe ((dir str) (tgt str)) -> str (!io !fs !exec)
+    (let* ((abi (sh/basename (abi-header dir tgt))) (out (sh/path-join dir "mlm_probe_pool.c")))
+      (write-file out (cat (string-join (pool-lines abi) "\n") "\n"))
       out))
+
+  ;; Write probe `name` into scratch directory `dir`; returns its path. The typed and pool probes go through the
+  ;; functions above, which know their target.
+  (def probe ((name str) (dir str)) -> str !fs
+    (if (member name (list "quant" "quant-wrong" "dots" "pool"))
+      (error (cat "C probe " name " needs a target: typed-probes or pool-probe"))
+      (let* ((cxx (s/ends-with name "++")) (stem (if cxx (sub name 0 (fx- (len name) 2)) name))
+             (out (sh/path-join dir (cat "mlm_probe_" stem (if cxx ".cpp" ".c")))))
+        (write-file out (cat (string-join (probe-lines name) "\n") "\n"))
+        out)))
 
   ;; Write several; returns their paths.
   (def probes ((names (list str)) (dir str)) -> (list str) !fs
