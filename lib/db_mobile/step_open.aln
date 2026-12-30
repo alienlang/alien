@@ -240,7 +240,8 @@
                    (free-b (nat-at xs 4)) (gch (nat-at xs 5)) (hid (nat-at xs 6))
                    (long (fx= (vec-len xs) 9)) (ov (if long (nat-at xs 7) 0)) (sf (if long (nat-at xs 8) 0)))
               ;; The sign bit of the union is set when a field is missing, of another kind or negative.
-              (if (or (fx< (fxor (fxor (fxor req-w adp-w) (fxor free-b gch)) (fxor ov sf)) 0) (null adp-cls)
+              (if (or (fx< (fxor (fxor (fxor req-w adp-w) (fxor free-b gch)) (fxor ov sf)) 0)
+                      (null adp-cls) (fx< adp-cls (sg/DUR-CLASS-NONE)) (fx> adp-cls (sg/DUR-CLASS-POWER))
                       (fx< exp-sv 1) (fx< hid 1) (fx> ov 3) (fx> sf 2) (and (fx= ov 3) (fx= req-w 1)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((prof (ss/corestate-profile st)) (mode (sg/manifest-dur-mode m0))
@@ -737,9 +738,11 @@
                        (is-log (and (null se) (fx= sealed 0) (listed-log-p (sg/manifest-logs m0) nm)))
                        (r2 (ss/corestate-r2 st)) (ls0 (ss/r2extstate-log-stream r2)) (smap (ss/corestate-loaded-segs st))
                        (clen (len ch)) (cname (ss/r2extstate-chunk-name r2))
+                       ;; A continuation must use the same file mode so it cannot change final verification.
+                       (mode-key (if (fx= sealed 1) ":s" ":p"))
                        (name-len (len nm)) (active? (not (equal cname "")))
-                       (same? (and active? (string-eq-at cname 0 nm) (string-eq-at cname name-len ":")
-                                   (chunk-length-matches-p cname (fx+ name-len 1) (fx- (len cname) 1) tot)))
+                       (same? (and active? (string-eq-at cname 0 nm) (string-eq-at cname name-len mode-key)
+                                   (chunk-length-matches-p cname (fx+ name-len 2) (fx- (len cname) 1) tot)))
                        (cb-raw (if same? (ss/r2extstate-chunk-bytes r2) 0))
                        (cbytes (fxand cb-raw 4294967295)) (cnt (fx+ (fxshr cb-raw 32) 1)) (nbytes (fx+ cbytes clen)))
                   (cond
@@ -757,7 +760,7 @@
                     ((if (null se) (fx> tot 16777216) (not (fx= tot (sg/segentry-length se))))
                      (ss/core-fail-code st (sc/STATUS-CORRUPT)))
                     (t
-                     (let ((ckey (if (or active? (fx>= clen tot)) cname (sl/dbm-cat3 nm ":" (cd/u60-to-dec tot))))
+                     (let ((ckey (if (or active? (fx>= clen tot)) cname (sl/dbm-cat3 nm mode-key (cd/u60-to-dec tot))))
                            (cb1 (fxor nbytes (fxshl cnt 32))) (cparts (if same? (ss/r2extstate-chunk-parts r2) nil)))
                        (cond
                          ((and is-log (next-stream-log-p m0 smap ls0 nm))

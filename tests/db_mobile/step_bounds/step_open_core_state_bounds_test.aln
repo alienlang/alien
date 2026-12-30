@@ -1,0 +1,352 @@
+;;; Check lifecycle admission, wire error precedence, and transient state at the Core step boundary.
+
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.recover :as rc)
+(import db_mobile.engine :as en)
+(import db_mobile.validate :as val)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_open :as sopen)
+(import db_mobile.step_state :as ss)
+(import db_mobile.step_core :as core)
+(import db_mobile.verified_view :as vv)
+(import step_cases.fixtures :as fx)
+(import step_cases.wire :as wire)
+
+;; Reuse the real create reply so the genesis, log header, and manifest agree.
+(def- created () -> pr/Msg
+  (let ((r (cdr (fx/c-call (fx/core-state) (wire/fast-notes "open0001")))))
+    (if (wire/ok r) r (error "create fixture"))))
+
+;; Decode a manifest fixture, failing before any operation under test if construction fails.
+(def- manifest ((raw str)) -> sg/Manifest
+  (match (sg/admn-decode raw) ((res/Ok m) m) (_ (error "manifest fixture"))))
+
+;; Encode a manifest with the requested generation, heap budget, and schema version.
+(def- manifest-as ((m sg/Manifest) (gen i64) (budget i64) (schema i64)) -> str
+  (match (sg/admn-encode
+           (sg/make-manifest gen (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
+             budget (sg/manifest-schema-fp m) schema (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+             (sg/manifest-active-log-seq m) (sg/manifest-structs m) (sg/manifest-segs m) (sg/manifest-logs m)))
+    ((res/Ok b) b)
+    (_ (error "encode manifest fixture"))))
+
+;; Require success before threading a setup step's state into the operation under test.
+(def- advance ((st core/CoreState) (req wire/Request)) -> core/CoreState
+  (let ((r (fx/c-call st req)))
+    (if (wire/ok (cdr r)) (car r) (error (cat "open fixture opcode " (str (wire/Request-op req)))))))
+
+;; Select slot 0 and start a writable open; inspection is intentionally left to the caller.
+(def- inspecting ((raw str) (free-b i64)) -> core/CoreState
+  (advance (advance (fx/core-state) (wire/select-manifest raw ""))
+           (wire/begin-open 1 t (sg/DUR-CLASS-POWER) free-b 11)))
+
+;; The ordinary manifest inventory, without temporary or unlisted files.
+(def- names () -> (list str) (list "manifest.0" "genesis.adms" "log-1.adml"))
+
+;; Decode the nested [slot, generation, ...] header and verify that the fast path actually selected it.
+(def- picked-p ((out (? core/StepOut)) (slot i64) (gen i64)) -> bool
+  (and (not (null out))
+       (let* ((st (core/stepout-state out)) (m (core/corestate-sel-manifest st)))
+         (and (wire/ok (fx/dec-resp (core/stepout-resp out)))
+              (fx= (core/corestate-phase st) (ss/PHASE-OPEN-SELECTED)) (fx= (core/corestate-sel-slot st) slot)
+              (not (null m)) (fx= (sg/manifest-generation m) gen)))))
+
+;; Exact fast-path budget thresholds, with one byte less falling back and both prefix slots represented.
+(def- test-select-budgets ((raw str) (m sg/Manifest)) -> bool
+  (let* ((st (fx/core-state)) (newer (manifest-as m 2 (sg/manifest-heap-budget m) 1))
+         (one (fx/encode (wire/select-manifest raw ""))) (two (fx/encode (wire/select-manifest raw newer)))
+         ;; The unpadded create fixture has a 96-byte header, one 72-byte segment and one 64-byte log.
+         (prefix (sub raw 0 232)))
+    (and (fx/chk "one-slot exact budget selects directly"
+           (and (picked-p (core/core-fast-step-open-select st one 66560) 0 1)
+                (null (core/core-fast-step-open-select st one 66559))))
+         (fx/chk "two-slot exact budget selects the newer manifest directly"
+           (and (picked-p (core/core-fast-step-open-select st two 132096) 1 2)
+                (null (core/core-fast-step-open-select st two 132095))))
+         (fx/chk "verified prefix exact budget and slot IDs 0 and 1"
+           (and (picked-p (sopen/fast-step-open-select-prefix st 0 prefix 66560) 0 1)
+                (picked-p (sopen/fast-step-open-select-prefix st 1 prefix 66560) 1 1)
+                (null (sopen/fast-step-open-select-prefix st 1 prefix 66559))))
+         (fx/chk "verified prefix refuses slot IDs -1 and 2"
+           (and (null (sopen/fast-step-open-select-prefix st -1 prefix 66560))
+                (null (sopen/fast-step-open-select-prefix st 2 prefix 66560)))))))
+
+;; Supply an explicit adapter class on the wire while leaving the other OPEN-BEGIN options valid.
+(def- begin ((schema i64) (cls i64) (req-w bool)) -> wire/Request
+  (wire/request (pr/OP-OPEN-BEGIN)
+    (pr/MvList (vec (pr/MvInt schema) (pr/MvBool req-w) (pr/MvBool t) (pr/MvInt cls)
+                    (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 11)))))
+
+;; Check exact schema and durability errors; a class above POWER is not a valid capability claim.
+(def- test-begin ((m sg/Manifest)) -> bool
+  (let* ((raw (manifest-as m 1 (sg/manifest-heap-budget m) 2))
+         (st (advance (fx/core-state) (wire/select-manifest raw "")))
+         (old (fx/c-call st (begin 1 (sg/DUR-CLASS-TERM) t)))
+         (weak (fx/c-call st (begin 2 (sg/DUR-CLASS-TERM) t)))
+         (good (fx/c-call st (begin 2 (sg/DUR-CLASS-POWER) t))))
+    (and (fx/check-status "schema too new precedes insufficient adapter durability" (cdr old) (sc/STATUS-SCHEMA-TOO-NEW))
+         (fx/chk "schema refusal preserves selection and explains the offending direction"
+           (and (fx= (core/corestate-phase (car old)) (ss/PHASE-OPEN-SELECTED))
+                (equal (pr/msg-body (cdr old)) (pr/MvStr "adms: schema version newer than app"))))
+         (fx/chk "a valid weaker adapter receives a durability refusal, not a profile error"
+           (and (wire/status-is (cdr weak) (sc/STATUS-DURABILITY-UNAVAILABLE))
+                (equal (pr/msg-body (cdr weak)) (pr/MvStr "adms: durability unavailable"))))
+         (fx/chk "a matching schema and power-safe adapter begin a writable open"
+           (and (wire/ok (cdr good)) (fx/list-bool (cdr good) 0)
+                (fx= (core/corestate-phase (car good)) (ss/PHASE-OPEN-INSPECTING)))))))
+
+;; Reject out-of-range adapter claims before open state or durability decisions change.
+(def- test-adapter-class ((raw str)) -> bool
+  (let* ((st (advance (fx/core-state) (wire/select-manifest raw "")))
+         (high (fx/c-call st (begin 1 (fx+ (sg/DUR-CLASS-POWER) 1) t)))
+         (low (fx/c-call st (begin 1 -1 nil)))
+         (retry (fx/c-call (car high) (begin 1 (sg/DUR-CLASS-POWER) t))))
+    (and (fx/check-status "unknown higher adapter class is not power-safe" (cdr high) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "negative adapter class is malformed even when writes are optional" (cdr low) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "invalid adapter claims leave the selected manifest retryable"
+           (and (equal (core/corestate-sel-manifest (car high)) (core/corestate-sel-manifest st))
+                (wire/ok (cdr retry)) (fx/list-bool (cdr retry) 0))))))
+
+;; Inspect while requesting no obsolete names, then verify the higher log separately.
+(def- test-inspect ((raw str)) -> bool
+  (let* ((st (inspecting raw 67108864))
+         (dir (sc/str-list-to-mv (append (names) (list "seg-7-0.adms" "log-9.adml"))))
+         (ask (wire/request (pr/OP-INSPECT) (pr/MvList (vec dir (sc/mv-list-0) (pr/MvInt 0)))))
+         (first (fx/c-call st ask))
+         (hdr (match (lg/adml-header-encode 9 "open0009" 1) ((res/Ok b) b) (_ (error "suspect header"))))
+         (last (fx/c-call (car first) (wire/inspect-sample 9 hdr))))
+    (and (fx/chk "zero obsolete slots still report more and discover both higher IDs"
+           (and (wire/ok (cdr first)) (fx= (fx/list-sublen (cdr first) 2) 0) (fx/list-bool (cdr first) 5)
+                (fx= (fx/list-int (cdr first) 0) 9) (fx= (fx/list-int (cdr first) 1) 7)
+                (fx= (core/corestate-phase (car first)) (ss/PHASE-OPEN-INSPECTING))))
+         (fx/chk "continuation preserves both maxima when the suspect list drains"
+           (and (wire/ok (cdr last)) (fx= (fx/list-int (cdr last) 0) 9) (fx= (fx/list-int (cdr last) 1) 7)
+                (fx= (fx/list-sublen (cdr last) 4) 0) (fx= (ss/corestate-max-seen-ckpt-id (car last)) 7)
+                (fx= (core/corestate-phase (car last)) (ss/PHASE-OPEN-LOADING)))))))
+
+;; Send one protocol chunk of genesis with a known offset and file size.
+(def- chunk ((off i64) (tot i64) (raw str) (sealed bool)) -> wire/Request
+  (wire/request (pr/OP-LOAD-CHUNK)
+    (pr/MvList (vec (pr/MvStr "genesis.adms") (pr/MvInt off) (pr/MvInt tot) (pr/MvBytes raw) (pr/MvBool sealed)))))
+
+;; The sealed/plain flag belongs to the whole file, not just the last call. Refusal must retain the viable prefix.
+(def- test-chunk-mode ((st core/CoreState) (gen str)) -> bool
+  (let* ((n (len gen)) (a (sub gen 0 12)) (b (sub gen 12 n))
+         (first (advance st (chunk 0 n a t)))
+         (mixed (fx/c-call first (chunk 12 n b nil)))
+         (sealed (fx/c-call (car mixed) (chunk 12 n b t)))
+         (plain-first (advance st (chunk 0 n a nil)))
+         (mixed-back (fx/c-call plain-first (chunk 12 n b t)))
+         (plain (fx/c-call (car mixed-back) (chunk 12 n b nil))))
+    (and (fx/check-status "one load cannot change from sealed to plaintext mid-file" (cdr mixed) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "one load cannot change from plaintext to sealed mid-file" (cdr mixed-back) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "both consistent chunk modes attach exactly one segment after refusal"
+           (and (wire/ok (cdr sealed)) (wire/ok (cdr plain))
+                (fx= (fx/list-int (cdr sealed) 0) n) (fx= (fx/list-int (cdr plain) 0) n)
+                (fx= (len (core/corestate-loaded-segs (car sealed))) 1)
+                (fx= (len (core/corestate-loaded-segs (car plain))) 1))))))
+
+;; A completed bad sealed CRC clears the chunk record; the next attempt can start at offset zero.
+(def- test-chunk-cleanup ((st core/CoreState) (gen str)) -> bool
+  (let* ((n (len gen)) (first (advance st (chunk 0 n (sub gen 0 12) t)))
+         (sb (strbuf-push-str! (strbuf-new (fx- n 12)) (sub gen 12 (fx- n 1))))
+         (tail (strbuf-to-str (strbuf-push-byte! sb (fxxor (char-code-at gen (fx- n 1)) 1))))
+         (bad (fx/c-call first (chunk 12 n tail t)))
+         (retry (fx/c-call (car bad) (chunk 0 n gen t))))
+    (and (fx/check-status "sealed trailer mismatch is reported on the final chunk" (cdr bad)
+           (sc/status-from-rec (rc/RecSegmentCorrupt)))
+         (fx/chk "sealed failure discards only the incomplete file and permits a restart"
+           (and (equal (ss/r2extstate-chunk-name (ss/corestate-r2 (car bad))) "")
+                (null (ss/r2extstate-chunk-parts (ss/corestate-r2 (car bad))))
+                (fx= (ss/r2extstate-chunk-bytes (ss/corestate-r2 (car bad))) 0)
+                (not (has (core/corestate-loaded-segs (car bad)) "genesis.adms"))
+                (wire/ok (cdr retry)) (fx= (fx/list-int (cdr retry) 0) n))))))
+
+;; Mapped attachment charges 64 bytes, not its length, and one fewer byte refuses without attaching anything.
+(def- test-mapped-charge ((m sg/Manifest) (gen str)) -> bool
+  (let* ((st (advance (inspecting (manifest-as m 1 64 1) 67108864) (wire/inspect (names))))
+         (short (advance (inspecting (manifest-as m 1 63 1) 67108864) (wire/inspect (names))))
+         (eb (ext-bytes-from-str gen))
+         (good (sopen/step-load-ext st "genesis.adms" eb t))
+         (bad (sopen/step-load-ext short "genesis.adms" eb t))
+         (heap (sopen/step-load-ext st "genesis.adms" eb nil))
+         (capacity (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+    (and (fx/chk "mapped genesis fits exactly at its 64-byte charge"
+           (and (wire/ok (fx/dec-resp (ss/stepout-resp good)))
+                (fx= (ss/corestate-loaded-bytes (ss/stepout-state good)) 64)))
+         (fx/check-status "mapped charge is strictly greater than 63" (fx/dec-resp (ss/stepout-resp bad)) capacity)
+         (fx/check-status "same bytes do not fit as a heap-owned copy" (fx/dec-resp (ss/stepout-resp heap)) capacity)
+         (fx/chk "capacity refusal did not attach the mapping"
+           (not (has (core/corestate-loaded-segs (ss/stepout-state bad)) "genesis.adms"))))))
+
+;; OPEN-DEFS can arrive around inspection; each accepted list is installed in its original order.
+(def- test-open-defs ((ins core/CoreState) (ld core/CoreState)) -> bool
+  (let* ((defs (vec (pr/MvInt 21) (pr/MvInt 12))) (req (wire/request (pr/OP-OPEN-DEFS) (pr/MvList defs)))
+         (early (fx/c-call ins req)) (late (fx/c-call ld req))
+         (after (advance (car early) (wire/inspect (names))))
+         (uninit (fx/c-call (fx/core-state) req)) (want (list (vec-ref defs 0) (vec-ref defs 1))))
+    (and (fx/check-int "OPEN-DEFS accepts the inspecting phase" (cdr early) 0 2)
+         (fx/check-int "OPEN-DEFS accepts the loading phase" (cdr late) 0 2)
+         (fx/check-status "OPEN-DEFS requires open in progress" (cdr uninit) (sc/STATUS-NOT-OPEN))
+         (fx/chk "inspection preserves the ordered definitions for replay"
+           (and (equal (ss/r2extstate-open-search-defs (ss/corestate-r2 after)) want)
+                (equal (ss/r2extstate-open-search-defs (ss/corestate-r2 (car late))) want))))))
+
+;; Request a deferred open probe or supply a refreshed budget during promotion.
+(def- end-extra ((seq i64) (arg pr/Mv)) -> wire/Request
+  (wire/request (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt seq) (pr/MvBytes "open0002") arg))))
+
+;; Empty-name LOAD is for finalization only; normal open and deferred promotion preserve their distinct phases.
+(def- test-open-end ((ld core/CoreState) (gen str) (hdr str)) -> bool
+  (let* ((skip (fx/c-call ld (wire/load 0 "" "" nil)))
+         (mapped (sopen/step-load-ext (car skip) "genesis.adms" (ext-bytes-from-str gen) t))
+         (load-log (advance (ss/stepout-state mapped) (wire/load 1 "log-1.adml" hdr nil)))
+         (ready (advance load-log (wire/load 0 "" "" t)))
+         (def-r (fx/c-call ready (end-extra 2 (pr/MvBool t))))
+         (empty (fx/c-call (car def-r) (end-extra 2 (pr/MvInt 0))))
+         (opened (fx/c-call (car empty) (end-extra 2 (pr/MvInt 67108864)))))
+    (and (fx/check-status "empty filename without finalize is malformed" (cdr skip) (sc/STATUS-BAD-REQUEST))
+         (fx/check-ok "mapped genesis attachment" (fx/dec-resp (ss/stepout-resp mapped)))
+         (fx/chk "a verified, clean log can defer writable publication"
+           (and (wire/ok (cdr def-r)) (fx= (core/corestate-phase (car def-r)) (ss/PHASE-READY-DEFERRED))))
+         (fx/check-status "zero fresh bytes are valid but insufficient for writable promotion" (cdr empty)
+           (sc/status-from-eng (en/EngAdmitStorageFull)))
+         (fx/chk "insufficient storage leaves deferred open promotable"
+           (and (fx= (core/corestate-phase (car empty)) (ss/PHASE-READY-DEFERRED)) (wire/ok (cdr opened))
+                (fx= (core/corestate-phase (car opened)) (ss/PHASE-OPEN-FINISHING))
+                (fx= (ss/corestate-loaded-bytes (car opened)) 0)
+                (fx= (ss/corestate-open-free-bytes (car opened)) 67108864)))
+         (fx/chk "finishing discards the replay cursor but retains mapped-file flags"
+           (let ((r2 (ss/corestate-r2 (car opened))))
+             (and (null (ss/r2extstate-log-stream r2))
+                  (has (ss/r2extstate-loaded-mapped r2) "genesis.adms")))))))
+
+;; Next log sequence must exceed an inspected higher log, not merely the manifest's active log.
+(def- test-defer-sequence ((ins core/CoreState) (gen str) (hdr str)) -> bool
+  (let* ((dir (append (names) (list "log-9.adml")))
+         (hi (match (lg/adml-header-encode 9 "open0009" 1) ((res/Ok b) b) (_ (error "suspect header"))))
+         (a (advance ins (wire/inspect dir))) (b (advance a (wire/inspect-sample 9 hi)))
+         (c (advance (advance b (wire/load 0 "genesis.adms" gen nil)) (wire/load 1 "log-1.adml" hdr t)))
+         (bad (fx/c-call c (end-extra 9 (pr/MvBool t)))) (good (fx/c-call (car bad) (end-extra 10 (pr/MvBool t)))))
+    (and (fx/check-status "deferred open cannot reuse the inspected high log ID" (cdr bad) (sc/status-from-eng (en/EngInvalidState)))
+         (fx/chk "the successor of the inspected maximum defers without emitting a log"
+           (and (wire/ok (cdr good)) (equal (fx/list-str (cdr good) 4) "")
+                (fx= (core/corestate-phase (car good)) (ss/PHASE-READY-DEFERRED)))))))
+
+;; Use decoded core dispatch so fast decoding cannot hide an incorrect wire batch guard.
+(def- decoded-call ((st core/CoreState) (r wire/Request)) -> core/StepOut
+  (match (pr/admq-decode (fx/encode r) (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok msg) (core/core-step-msg st msg))
+    (_ (error "decode request fixture"))))
+
+;; Exactly the maximum reaches duplicate detection; over-limit and empty batches are rejected before staging.
+(def- test-write-batch ((st core/CoreState)) -> bool
+  (let* ((put (wire/note-insert 10 "first" 1)) (n (val/MAX-WRITE-BATCH-ROWS))
+         (at-max (decoded-call st (wire/write (vec-make n put))))
+         (over (decoded-call st (wire/write (vec-make (fx+ n 1) put))))
+         (empty (decoded-call st (wire/write (vec-make 0 put))))
+         (one (decoded-call (core/stepout-state over) (wire/write-op put))))
+    (and (fx/check-status "the maximum write batch reaches duplicate checking" (fx/dec-resp (core/stepout-resp at-max))
+           (sc/STATUS-DUPLICATE-KEY))
+         (fx/check-status "one more write item fails before checking duplicate keys" (fx/dec-resp (core/stepout-resp over))
+           (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "an empty write is a malformed wire request" (fx/dec-resp (core/stepout-resp empty)) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "rejected write batches leave the first LSN available"
+           (fx= (fx/list-int (fx/dec-resp (core/stepout-resp one)) 0) 1)))))
+
+;; Start and durably confirm a real group so pass construction reaches its body checks.
+(def- grouped () -> core/CoreState
+  (let* ((st (advance (fx/core-state) (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "sync0001" 1)))
+         (grp (advance st (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 4 67108864))))))
+    (fx/flush fx/c-call grp 1)))
+
+;; A malformed optional request must not consume the active sync pass.
+(def- test-sync-pass ((st core/CoreState)) -> bool
+  (let* ((peer (pr/MvStr "peer")) (id (pr/MvInt 1)) (budget (pr/MvInt 16))
+         (pass (lambda ((xs (vec pr/Mv))) -> wire/Request (wire/request (pr/OP-SYNC-PASS) (pr/MvList xs))))
+         (abort (lambda ((xs (vec pr/Mv))) -> wire/Request (wire/request (pr/OP-SYNC-ABORT) (pr/MvList xs))))
+         (bad (fx/c-call st (funcall pass (vec peer id (pr/MvNull)))))
+         (extra (fx/c-call st (funcall pass (vec peer id budget id))))
+         (good (fx/c-call (car bad) (funcall pass (vec peer id budget))))
+         (bad-ab (fx/c-call (car good) (funcall abort (vec (pr/MvNull)))))
+         (ext-ab (fx/c-call (car good) (funcall abort (vec peer id))))
+         (done (fx/c-call (car ext-ab) (funcall abort (vec peer)))))
+    (and (fx/check-status "SYNC-PASS checks the round-trip budget type" (cdr bad) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "SYNC-PASS rejects a trailing field" (cdr extra) (sc/STATUS-BAD-REQUEST))
+         (fx/check-int "valid SYNC-PASS emits a request" (cdr good) 0 1)
+         (fx/check-status "SYNC-ABORT requires a peer string even when a pass exists" (cdr bad-ab) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "SYNC-ABORT must not ignore an extra field" (cdr ext-ab) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "malformed abort leaves the pass active until the valid abort"
+           (and (equal (core/corestate-sync-mgr (car ext-ab)) (core/corestate-sync-mgr (car good)))
+                (fx= (fx/list-int (cdr done) 0) 0))))))
+
+;; Role and group argument validation must precede codec and already-bound errors, respectively.
+(def- test-sync-guards ((st core/CoreState)) -> bool
+  (let* ((bad-role (fx/c-call st (wire/sync-step 2 "peer" "" 3 8)))
+         (bad-wire (fx/c-call st (wire/sync-step 1 "peer" "" 3 8)))
+         (join (lambda ((id pr/Mv)) -> wire/Request
+                 (wire/request (pr/OP-SYNC-JOIN) (pr/MvList (vec id (pr/MvInt 67108864))))))
+         (bad-group (fx/c-call st (funcall join (pr/MvNull)))) (bound (fx/c-call st (funcall join (pr/MvInt 4)))))
+    (and (fx/check-status "SYNC-STEP rejects role 2 before decoding the wire payload" (cdr bad-role) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "a legal role reaches the ADMC decoder"
+           (and (not (wire/ok (cdr bad-wire))) (not (wire/status-is (cdr bad-wire) (sc/STATUS-BAD-REQUEST)))))
+         (fx/check-status "SYNC-JOIN validates the group field before checking binding" (cdr bad-group) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "a well-formed group field reaches the already-bound guard"
+           (and (not (wire/ok (cdr bound))) (not (wire/status-is (cdr bound) (sc/STATUS-BAD-REQUEST))))))))
+
+;; Format 3 is not a choice at the core checkpoint entry point; format 2 starts an active checkpoint.
+(def- test-checkpoint-format ((st core/CoreState)) -> bool
+  (let* ((bad (fx/c-call st (wire/maintain (list 1 1 67108864 3))))
+         (good (fx/c-call (car bad) (wire/maintain (list 1 1 67108864 2)))))
+    (and (fx/check-status "the core checkpoint format is at most 2" (cdr bad) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "format 2 starts the same checkpoint after refusal"
+           (and (wire/ok (cdr good)) (ss/r2extstate-ckpt-active (ss/corestate-r2 (car good))))))))
+
+;; A failed load's mapped flags and partial buffers cannot remain rooted in a poisoned state.
+(def- test-poison-cleanup ((st core/CoreState)) -> bool
+  (let* ((r2 (ss/r2-with-chunk (ss/r2-with-loaded-mapped (ss/corestate-r2 st) "genesis.adms" t)
+                "log-1.adml:36" (list "partial") 7))
+         (active (ss/core-state-with-r2 st r2)) (poison (ss/core-state-poison active nil))
+         (got (ss/corestate-r2 poison)))
+    (fx/chk "poison drops mapped flags and in-flight file data without changing the input"
+      (and (fx= (core/corestate-phase poison) (ss/PHASE-POISONED))
+           (ss/corestate-read-only-req poison) (ss/corestate-dur-degraded poison)
+           (fx= (len (ss/r2extstate-loaded-mapped got)) 0) (equal (ss/r2extstate-chunk-name got) "")
+           (null (ss/r2extstate-chunk-parts got)) (fx= (ss/r2extstate-chunk-bytes got) 0)
+           (fx= (vv/vv-cache-entry-count (ss/r2extstate-verified-blocks got)) 0)
+           (has (ss/r2extstate-loaded-mapped (ss/corestate-r2 active)) "genesis.adms")))))
+
+;; Ephemeral metadata is cleared even when the dropped-key list is its only nonempty field.
+(def- test-drop-meta ((st core/CoreState)) -> bool
+  (let* ((rep (ss/corestate-sync-rep st))
+         (pending (ss/core-state-with-ready-step st (ss/corestate-eng st) (ss/corestate-live st) rep rep 0 0
+                    (map) 0 nil (list (cons 1 42))))
+         (cleared (ss/core-state-clear-step-meta pending)))
+    (fx/chk "a dropped-key-only step does not leak its row incarnation into the next step"
+      (and (equal (ss/corestate-last-dropped-pks pending) (list (cons 1 42)))
+           (null (ss/corestate-last-dropped-pks cleared))
+           (equal (ss/corestate-eng cleared) (ss/corestate-eng pending))))))
+
+;; Quarantine and checkpoint contention report different diagnostics even though both can refuse a write.
+(def- test-error-diagnostics ((st core/CoreState)) -> bool
+  (let* ((corrupt (fx/dec-resp (ss/stepout-resp (ss/core-fail-code st (sc/STATUS-CORRUPT)))))
+         (busy (fx/dec-resp (ss/stepout-resp (ss/core-fail-code st (sc/STATUS-BUSY))))))
+    (fx/chk "quarantine is not reported as a checkpoint in progress"
+      (and (wire/status-is corrupt (sc/STATUS-CORRUPT))
+           (equal (pr/msg-body corrupt) (pr/MvStr "adms: handle quarantined after corruption"))
+           (wire/status-is busy (sc/STATUS-BUSY))
+           (equal (pr/msg-body busy) (pr/MvStr "adms: checkpoint in progress"))))))
+
+;; Run the recovery cases on one consistent create fixture, then exercise Core dispatch and state updates.
+(def main () -> i64
+  (let* ((cr (created)) (raw (fx/list-bytes cr 2)) (gen (fx/list-bytes cr 0)) (hdr (fx/list-bytes cr 1))
+         (m (manifest raw)) (ins (inspecting raw 67108864)) (ld (advance ins (wire/inspect (names))))
+         (grp (grouped)) (st (advance (fx/core-state) (wire/fast-notes "core0001"))))
+    (if (and (test-select-budgets raw m) (test-begin m) (test-adapter-class raw) (test-inspect raw)
+             (test-chunk-mode ld gen) (test-chunk-cleanup ld gen) (test-mapped-charge m gen)
+             (test-open-defs ins ld) (test-open-end ld gen hdr) (test-defer-sequence ins gen hdr)
+             (test-write-batch st) (test-sync-pass grp) (test-sync-guards grp) (test-checkpoint-format st)
+             (test-poison-cleanup ld) (test-drop-meta st) (test-error-diagnostics st)) 0 1)))
