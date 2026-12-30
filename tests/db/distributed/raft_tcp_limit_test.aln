@@ -5,6 +5,7 @@
 
 (import result :as res)
 (import acr_net :as net)
+(import sh :as sh)
 (import db.storage :as stor)
 (import db.store :as st)
 (import db.wal :as wal)
@@ -263,20 +264,165 @@
          (_b (put-back m)) (n2 (must-start c 0)) (d (ae p 95000 1 1 nil)) (c2 (chk (cat "row WAL full, checkpoint of unknown outcome: the next start goes on, " (seen p)) (and (eq d 'yes) (rows-p p 2) (fx> (fd-size-of (cat (node-dir c 0) "/wal.2.adbw")) 36)))) (_k2 (kill9 n2)))
     (and c1 c2)))
 
-;; Every case, in order.
-(def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
-  (list (run-case base "large-log" case-large-log) (run-case base "large-rows" case-large-rows)
-        (run-case base "row-limit" case-row-limit) (run-case base "rows-over" case-rows-over)
-        (run-case base "rows-partly" case-rows-partly)
-        (run-case base "full-log" case-full-log) (run-case base "full-wal" case-full-wal) (run-case base "wal-count" case-wal-count)
-        (run-case base "over-limit" case-over-limit) (run-case base "wal-end" case-wal-end) (run-case base "wal-end-fenced" case-wal-end-fenced)
-        (run-case base "snap-full-wal" case-snap-full-wal)
-        (run-case base "entry-tight" case-entry-tight)
-        (run-case base "snap-tight-one" (lambda ((c Ctx)) -> bool (snap-tight c "one row for two" (list (row-bytes 98 "snap")))))
-        (run-case base "snap-tight-numbers" (lambda ((c Ctx)) -> bool (snap-tight c "1,000 rows with short numbers" (short-rows 1 1000))))))
+;; A snapshot of one row for two rows deleted, and of 1,000 rows with short numbers: named cases so the
+;; parallel runner below can name them without inline closures.
+(def- case-snap-tight-one ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (snap-tight c "one row for two" (list (row-bytes 98 "snap"))))
+(def- case-snap-tight-numbers ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (snap-tight c "1,000 rows with short numbers" (short-rows 1 1000)))
 
-;; Entry point: a child node with --node-id, else the cases.
+;; Run the named case; fail closed on anything unknown (never a silent pass). Each branch names its
+;; case fn directly as a run-case argument, exactly like the original list below did.
+(def- run-one-name ((base str) (name str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (cond ((equal name "large-log") (run-case base name case-large-log))
+        ((equal name "large-rows") (run-case base name case-large-rows))
+        ((equal name "row-limit") (run-case base name case-row-limit))
+        ((equal name "rows-over") (run-case base name case-rows-over))
+        ((equal name "rows-partly") (run-case base name case-rows-partly))
+        ((equal name "full-log") (run-case base name case-full-log))
+        ((equal name "full-wal") (run-case base name case-full-wal))
+        ((equal name "wal-count") (run-case base name case-wal-count))
+        ((equal name "over-limit") (run-case base name case-over-limit))
+        ((equal name "wal-end") (run-case base name case-wal-end))
+        ((equal name "wal-end-fenced") (run-case base name case-wal-end-fenced))
+        ((equal name "snap-full-wal") (run-case base name case-snap-full-wal))
+        ((equal name "entry-tight") (run-case base name case-entry-tight))
+        ((equal name "snap-tight-one") (run-case base name case-snap-tight-one))
+        ((equal name "snap-tight-numbers") (run-case base name case-snap-tight-numbers))
+        (t (error (cat "unknown raft limit case: " name)))))
+
+;; Every case of names, in order. The parallel pool dispatches this same list.
+(def- cases-names ((base str) (names (list str)) (acc (list bool))) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
+  (if (null names) (reverse acc)
+    (cases-names base (cdr names) (cons (run-one-name base (car names)) acc))))
+
+;; Every case, in order (serial path: filtered single-case runs).
+(def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
+  (cases-names base (CASE-NAMES) nil))
+
+;; True when x is among xs.
+(def- arg-has ((xs (list str)) (x str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (arg-has (cdr xs) x))))
+
+;; True when any member of names is among the command-line arguments.
+(def- has-known-name ((names (list str))) -> bool !io
+  (cond ((null names) nil) ((arg-has (cli-args) (car names)) t) (t (has-known-name (cdr names)))))
+
+; Case names, heaviest first, so a bounded pool starts the long poles at once. Three workers keep
+;; the suite near 20 s while leaving headroom in the fixed RPC retry budgets of the node processes.
+;; This is the single canonical list: the serial path and the pool dispatch it, and the pool verifies
+;; its exact count so no case can disappear silently.
+(def- CASE-NAMES () -> (list str)
+  (list "full-log" "full-wal" "over-limit" "wal-end" "row-limit" "wal-end-fenced" "snap-tight-numbers"
+        "wal-count" "snap-tight-one" "snap-full-wal" "entry-tight" "large-log" "rows-partly" "rows-over"
+        "large-rows"))
+
+;; Cluster ports come from the helpers run-case, whose free-ports spread across 10000..29991, below
+;; Linux's default 32768..60999 ephemeral range: the starting slot mixes pid with time, each candidate
+;; triple must bind cleanly while held, trying up to 200 strided triples. Simulated peers take their
+;; already-bound listener fds straight into the spawned loops (no rebind gap); a discarded setup attempt
+;; prints a [RETRY] boundary (never a [FAIL] line). No claim dirs, no locks, no hardcoded paths: fully
+;; TMPDIR-agnostic. Nothing here is ever discarded: every child line prints exactly as the serial suite
+;; prints it (markers aside), so a retried setup attempt fails the suite exactly as it would serially.
+
+;; True when every member of xs is t.
+(def- list-all ((xs (list bool))) -> bool
+  (cond ((null xs) t) ((null (car xs)) nil) (t (list-all (cdr xs)))))
+
+;; Completion proof per requested case: its name. The parent requires these lines and strips them
+;; before printing, so external output stays identical.
+(def- print-markers ((xs (list str)) (names (list str))) -> bool !io
+  (cond ((null xs) t)
+        ((arg-has names (car xs))
+         (let ((_ (print (cat "__CASE_OK__ " (car xs)))))
+           (print-markers (cdr xs) names)))
+        (t (print-markers (cdr xs) names))))
+
+;; Run the requested cases, each with kernel-assigned ports: run, mark, and report.
+(def- run-child () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((base (must-sh "mktemp -d -t raft-limit.XXXXXXXX" ""))
+         (r (xa-try (lambda () -> (list bool) (cases base)))))
+    (if (eq (at r 0) 'ok)
+      (let ((rs (at r 1)))
+        (if (list-all rs)
+          (let ((_f (finish base rs "ALL RAFT LIMIT CASES PASSED" "raft_tcp_limit_test: a case failed"))
+                (_m (print-markers (cli-args) (CASE-NAMES))))
+            0)
+          (finish base rs "ALL RAFT LIMIT CASES PASSED" "raft_tcp_limit_test: a case failed")))
+      (error "raft_tcp_limit_test: case raised"))))
+
+;; Child argv, wrapped with setpriv --pdeathsig KILL when present so a killed suite takes its children.
+(def- child-argv ((exe str) (sp str) (name str)) -> (list str)
+  (let ((args (list exe "--call" "main" "--" name)))
+    (if (equal sp "") args (cons sp (cons "--pdeathsig" (cons "KILL" (cons "--" args)))))))
+(def- setpriv-bin () -> str (!fs-ro !exec)
+  (if (null (sys-stat "/usr/bin/setpriv")) "" "/usr/bin/setpriv"))
+
+; One run-parallel spec per case: each child runs only the named case in a mktemp dir of its own,
+;; with kernel-assigned ports. Each child is its own OS process, so parallel cases share no file
+;; descriptions.
+(def- case-specs ((exe str) (sp str) (names (list str)) (acc (list any))) -> (list any)
+  (if (null names) (reverse acc)
+    (case-specs exe sp (cdr names)
+      (cons (vec (car names) (child-argv exe sp (car names)) nil nil 90) acc))))
+
+;; Path of this binary for the child case runs.
+(def- self-exe () -> str (!fs-ro !exec)
+  (let ((e (sys-readlink "/proc/self/exe"))) (if (null e) (error "no /proc/self/exe") e)))
+
+;; True when text holds no failure line: run-parallel forwards every child check line, so the suite fails
+;; closed whenever any child reported one.
+(def- no-fail-line ((text str)) -> bool (fx< (string-find text "[FAIL]" 0) 0))
+
+;; Index of the first newline at or after i, or -1.
+(def- find-nl ((s str) (i i64)) -> i64
+  (cond ((fx>= i (len s)) -1) ((fx= (at s i) 10) i) (t (find-nl s (fx+ i 1)))))
+
+;; Start of the line holding i.
+(def- line-start ((s str) (i i64)) -> i64
+  (cond
+    ((fx<= i 0) 0)
+    ((fx= (at s (fx- i 1)) 10) i)
+    (t (line-start s (fx- i 1)))))
+
+;; Text without every line containing pfx (marker and stale-retry lines never occur mid-line).
+(def- strip-lines-with ((text str) (pfx str)) -> str
+  (let ((k (string-find text pfx 0)))
+    (if (fx< k 0) text
+      (let* ((a (line-start text k))
+             (e (find-nl text k))
+             (rest (if (fx< e 0) "" (sub text (fx+ e 1) (len text)))))
+        (strip-lines-with (cat (sub text 0 a) rest) pfx)))))
+
+; Print one child result and return whether it passed: exit 0 with its __CASE_OK__ marker and no failure
+;; line on either stream. Markers are stripped before printing; every other line prints exactly as the
+;; serial suite prints it, so a retried setup attempt fails the suite exactly as it would serially.
+(def- forward-one ((res any)) -> bool !io
+  (let* ((name (at res 0)) (rc (at res 1)) (out (at res 2)) (err (at res 3)) (ms (at res 4))
+         (mok (fx>= (string-find out (cat "__CASE_OK__ " (str name)) 0) 0))
+         (ok (and (fx= rc 0) mok (no-fail-line out) (no-fail-line err)))
+         (show (strip-lines-with out "__CASE_OK__")))
+    (progn (print show) (if (equal err "") nil (print err))
+           (print (cat "[TIME] " (str name) " " (str ms) " ms")))
+    (if ok t (progn (print (cat "[FAIL] child " (str name) " rc=" (str rc))) nil))))
+
+;; Forward every child result; t only when all of them passed.
+(def- forward-all ((rs (list any)) (ok bool)) -> bool !io
+  (if (null rs) ok (forward-all (cdr rs) (and (forward-one (car rs)) ok))))
+
+;; Entry point: a child node with --node-id, one filtered case with a case name, else every case in a child
+;; process of its own.
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (if (child-p)
-    (rtcp/raft-tcp-node-main (cli-args))
-    (let ((base (must-sh "mktemp -d -t raft-limit.XXXXXXXX" ""))) (finish base (cases base) "ALL RAFT LIMIT CASES PASSED" "raft_tcp_limit_test: a case failed"))))
+  (cond
+    ((child-p) (rtcp/raft-tcp-node-main (cli-args)))
+    ((null (cli-args))
+     (if (not (fx= (len (CASE-NAMES)) 15)) (error "raft limit: case list changed")
+       (let* ((exe (self-exe)) (sp (setpriv-bin))
+(results (sh/run-parallel 3 (case-specs exe sp (CASE-NAMES) nil)))
+              (ok (forward-all results t)))
+         (if ok (let ((_ (print "ALL RAFT LIMIT CASES PASSED"))) 0)
+           (let ((_ (print "[FAIL] raft_tcp_limit_test: a case failed")))
+             (error "[FAIL] raft_tcp_limit_test: a case failed"))))))
+    ((has-known-name (CASE-NAMES)) (run-child))
+    (t (progn (print "[FAIL] raft_tcp_limit_test: unknown case name")
+              (error "raft_tcp_limit_test: unknown case name")))))

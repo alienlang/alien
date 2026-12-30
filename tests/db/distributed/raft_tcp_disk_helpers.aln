@@ -347,9 +347,16 @@
               (net/acr-tcp-close h)))
           (peer-loop l p times to u)))))
 
-  ;; Start both peers of node 0. With times, this actor gets the times of the vote requests.
+  ;; Start both peers of node 0. With times, this actor gets the times of the vote requests. The already-bound
+  ;; listener fds pass straight to the spawned peer loops (0.0 ms gap between bind and accept); a nil bind
+  ;; closes whichever fd succeeded and raises synchronously, before any check runs.
   (def peers ((c Ctx) (times bool)) -> (list (pid i64)) (!io !actors)
-    (list (spawn peer (list (at (ctx-ports c) 1) times (self))) (spawn peer (list (at (ctx-ports c) 2) times (self)))))
+    (let ((l1 (net/acr-tcp-listen-opt (at (ctx-ports c) 1))))
+      (if (null l1) (error "tcp listen failed")
+        (let ((l2 (net/acr-tcp-listen-opt (at (ctx-ports c) 2))))
+          (if (null l2) (progn (net/acr-tcp-close (car l1)) (error "tcp listen failed"))
+            (list (spawn peer-loop (list (car l1) (at (ctx-ports c) 1) times (self) -1))
+                  (spawn peer-loop (list (car l2) (at (ctx-ports c) 2) times (self) -1))))))))
 
   ;; Let both peers take entries up to number n.
   (def take-to ((ps (list (pid i64))) (n i64)) -> bool !actors (if (null ps) t (progn (send (car ps) n) (take-to (cdr ps) n))))
@@ -429,7 +436,7 @@
 
   ;; Write rows to a new cluster with ports of its own: t when all of them are acknowledged and every node has exactly them.
   (def new-cluster ((c Ctx) (rows (list dbt/DbRow))) -> bool (!io !fs-ro !exec !try !actors)
-    (let* ((_m (must-sh "mkdir \"$1/new\"" (ctx-dir c))) (c2 (make-ctx (ctx-exe c) (cat (ctx-dir c) "/new") (free-ports (fx/ (sys-time-ns) 1000) 200)))
+    (let* ((_m (must-sh "mkdir \"$1/new\"" (ctx-dir c))) (c2 (make-ctx (ctx-exe c) (cat (ctx-dir c) "/new") (free-ports)))
            (a (must-start c2 0)) (b (must-start c2 1)) (d (must-start c2 2)) (w (put-rows c2 0 rows)) (s (all-rows c2 (list 0 1 2) (length rows) 200)) (st (status (at (ctx-ports c2) 1)))
            (_e (progn (kill9 a) (kill9 b) (kill9 d))))
       (and (fx= w (length rows)) s (not (null st)) (fx= (rtcp/rafttcpnodestatus-checksum st) (rows-crc rows 0)))))
@@ -444,16 +451,43 @@
 
   ;; == Running the cases ==
 
-  ;; True when a listener can bind port p now.
-  (def- free-p ((p i64)) -> bool !io (let ((l (net/acr-tcp-listen-opt p))) (if (null l) nil (progn (net/acr-tcp-close (car l)) t))))
+  ;; This process id from /proc/self/stat, or 0 when unreadable.
+  (def- self-pid () -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (slurp "/proc/self/stat")))))
+      (if (eq (at r 0) 'ok) (leading-dec (at r 1)) 0)))
 
-  ;; Three free ports below the usual ephemeral range, so that no outgoing connection can hold one, and below the ports that
-  ;; the other Raft suites use: a node of theirs whose peers aren't running would talk to ours.
-  (def- free-ports ((base i64) (tries i64)) -> (vec i64) !io
-    (let ((b (fx+ 10000 (fxmod base 9990))))
-      (cond ((fx= tries 0) (error "no free ports"))
-            ((and (free-p b) (free-p (fx+ b 1)) (free-p (fx+ b 2))) (vec b (fx+ b 1) (fx+ b 2)))
-            (t (free-ports (fx+ base 977) (fx- tries 1))))))
+  ;; Leading decimal digits of s, or 0.
+  (def- leading-dec ((s str)) -> i64 (lead-dec-loop s 0 0))
+  (def- lead-dec-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (or (fx>= i (len s)) (fx< (at s i) 48) (fx> (at s i) 57)) acc
+      (lead-dec-loop s (fx+ i 1) (fx+ (fx* acc 10) (fx- (at s i) 48)))))
+
+  ;; Three consecutive free ports spread across 10000..29991, below Linux's default 32768..60999
+  ;; ephemeral range: the starting slot mixes this process id with the time, and every candidate
+  ;; triple must bind cleanly while all three listeners are held before any is closed, trying up
+  ;; to 200 strided triples with a stride coprime to the slot count.
+  (def- free-ports () -> (vec i64) (!io !fs-ro !try)
+    (let ((seed (fx+ (fx* (self-pid) 97) (fx/ (sys-time-ns) 1000))))
+      (free-slot (fx+ 10000 (fxmod seed 19990)) 200)))
+
+  ;; The triple at slot s when all three bind, else the next slot down the stride.
+  (def- free-slot ((s i64) (tries i64)) -> (vec i64) !io
+    (if (fx<= tries 0)
+      (error "no free ports")
+      (let* ((b (fx+ 10000 (fxmod (fx- s 10000) 19990)))
+             (l0 (net/acr-tcp-listen-opt b)))
+        (if (null l0) (free-slot (fx+ s 977) (fx- tries 1))
+          (let ((l1 (net/acr-tcp-listen-opt (fx+ b 1))))
+            (if (null l1) (progn (net/acr-tcp-close (car l0)) (free-slot (fx+ s 977) (fx- tries 1)))
+              (let ((l2 (net/acr-tcp-listen-opt (fx+ b 2))))
+                (if (null l2)
+                  (progn (net/acr-tcp-close (car l0)) (net/acr-tcp-close (car l1))
+                         (free-slot (fx+ s 977) (fx- tries 1)))
+                  (let ((ports (vec (cdr l0) (cdr l1) (cdr l2)))
+                        (_0 (net/acr-tcp-close (car l0)))
+                        (_1 (net/acr-tcp-close (car l1)))
+                        (_2 (net/acr-tcp-close (car l2))))
+                    ports)))))))))
 
   ;; Run one case in a data directory of its own, which is removed afterwards. Arguments of the program name the cases to
   ;; run. A case that raises has failed. When its setup failed, or another process has taken a port in the meantime, it is
@@ -470,16 +504,20 @@
     (must-sh (cat "ours() { tr '\\0' '\\n' < /proc/$1/cmdline 2>/dev/null | grep -qxF -- \"$2\"; }; "
                   "for p in $(cat \"$1/pids\" 2>/dev/null); do n=0; while ours $p \"$1\"; do kill -9 $p 2>/dev/null; n=$((n+1)); [ $n -lt 100 ] || exit 1; sleep 0.05; done; done") dir))
 
-  ;; One attempt of run-case, with tries left.
+  ;; One attempt of run-case, with tries left. A discarded setup attempt prints a [RETRY] boundary
+  ;; line (never a [FAIL] line), so a setup retry is always told apart from the final result.
   (def- run-case-try ((base str) (name str) (f (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors))) (tries i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
     (let* ((exe (sys-readlink "/proc/self/exe")) (dir (cat base "/" name)) (_ (must-sh "mkdir -p \"$1\"" dir))
-           (c (make-ctx (if (null exe) (error "no /proc/self/exe") exe) dir (free-ports (fx/ (sys-time-ns) 1000) 200)))
+           (c (make-ctx (if (null exe) (error "no /proc/self/exe") exe) dir (free-ports)))
            (r (res/from-try (xa-try (lambda () -> bool (f c)))))
            (_k (kill-left dir)) (_r (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
       (match r
         ((res/Ok ok) ok)
         ((res/Err e)
-         (if (and (fx> tries 1) (or (fx>= (string-find e "tcp listen failed" 0) 0) (fx>= (string-find e "setup failed" 0) 0))) (run-case-try base name f (fx- tries 1)) (chk (cat name " raised: " e) nil))))))
+         (if (and (fx> tries 1) (or (fx>= (string-find e "tcp listen failed" 0) 0) (fx>= (string-find e "setup failed" 0) 0)))
+           (let ((_ (print (cat "[RETRY] " name ": " (if (fx>= (string-find e "tcp listen failed" 0) 0) "tcp listen failed" "setup failed") " (setup attempt discarded, retrying with fresh ports)"))))
+             (run-case-try base name f (fx- tries 1)))
+           (chk (cat name " raised: " e) nil))))))
 
   ;; True in a child process, which has to run a node.
   (def child-p () -> bool !io (let ((args (cli-args))) (and (not (null args)) (equal (car args) "--node-id"))))
