@@ -1,0 +1,726 @@
+;;; RFC 9211 Cache-Status field value over a Structured Fields list of items.
+;;; Bare items follow RFC 9651, which obsoletes the RFC 8941 text that RFC
+;;; 9211 cites, so extension parameters also accept its Date and Display
+;;; String types; the known Cache-Status parameters keep their RFC 9211
+;;; types. Each hop is a Token or String followed by parameters, never an
+;;; inner list. Param keys use [a-z*][a-z0-9_.*-]* with no uppercase. A
+;;; parameter without =<value> is Boolean true. Hop names may contain : and
+;;; / inside Tokens. Flags: 1 rejects comma-created empty elements (an empty
+;;; field is still zero hops); 2 is retained for compatibility and ttl
+;;; Integer is always strictly checked; 4 rejects duplicate keys within one
+;;; hop, otherwise duplicates are accepted and the last occurrence wins.
+;;; Other bits are invalid. Use MAX-PARAMS (16) as the default per-hop cap; a
+;;; smaller cap is allowed. Hit, stored, collapsed are Boolean; fwd is one of
+;;; 8 lowercase tokens; fwd-status is Integer 100..599; ttl is signed
+;;; Integer; key is String; detail is String or Token; extensions accept any
+;;; RFC 9651 bare item. List OWS is SP and HTAB around commas and at the ends.
+;;; Parameters are *( ";" *SP parameter ): SP may follow ";" but no OWS at
+;;; all may precede it, and no OWS is allowed around "=". Strings allow
+;;; escapes of quote and backslash only. A Decimal needs 1..12 digits before
+;;; "." and 1..3 after it (.5, -.5 and 1. fail; -0.0 is a valid signed zero).
+;;; Byte Sequences must base64-decode: omitted padding and non-zero pad bits
+;;; are accepted per RFC 9651 4.2.7, while a lone trailing character and
+;;; misplaced or excess "=" fail. A Date is "@" plus an Integer of up to 15
+;;; digits, so a Decimal after "@" fails. A Display String is %"..." with no
+;;; backslash escapes, lowercase-hex %xx octets, and decoded bytes that are
+;;; strict UTF-8, with no overlong forms, surrogates, truncations or values
+;;; past U+10FFFF.
+;;;
+;;; Errors: -1 bad bounds/flags/caps, -2 length cap, -3 hop cap, -4 param
+;;; cap, -5 empty list element, -6 bad name/separator/assignment, -7 bad wire
+;;; value, -8 invalid ttl, -9 overflow, -10 duplicate, -11 output room.
+;;; Bad arguments precede scanning, length precedes grammar, and an exhausted
+;;; count budget wins at the start of an item. At a parameter: name,
+;;; duplicate, values and separator. Last ttl and detail occurrences win.
+;;; Ttl is signed Integer -999999999999999..999999999999999. fwd-status is
+;;; Integer with the same shape. Detail accepts only String or Token.
+;;;
+;;; Validator (6 slots): rc, hop_count, first_start, first_end (excludes
+;;; trailing OWS), err_offset (end on success), flags_seen (1 hit, 2 fwd,
+;;; 4 fwd-status, 8 ttl, 16 stored, 32 collapsed, 64 key, 128 detail).
+;;; Iterator (13 slots): rc, name_start, name_end, has_ttl, ttl_int,
+;;; ttl_frac_us is always -1, has_detail, detail_start, detail_end,
+;;; detail_quoted, params_start (name_end), params_end, next_pos. Bare
+;;; boolean params in the hop iterator have no value span. Parameter iterator
+;;; (7 slots): rc, name_start, name_end, val_start, val_end, is_quoted,
+;;; next_pos. Bare params have val_start equal to val_end equal to name_end.
+;;; Value and detail spans include wire quotes and escapes. The next cursor
+;;; starts past the hop comma or past the parameter value; pass the same
+;;; end and flags each time. Param iteration uses the hop params bounds and
+;;; does not reject duplicates. Stop at rc <= 0 (1 = item, 0 = end); on
+;;; error next_pos is the absolute fault, not a resume cursor. Absent
+;;; spans and numbers are -1. On failure the validator retains only rc and
+;;; err_offset; an iterator retains only rc and next_pos. End clears item
+;;; slots and sets next_pos to end. Short workspaces and slots beyond the
+;;; documented prefix are untouched. Slot readers refuse short workspaces,
+;;; indices outside 0..5, 0..12, 0..6 and raw values outside [-2^60, 2^60-1].
+;;;
+;;; Emitter size and check functions accept exactly one complete hop or one
+;;; parameter, including optional outer OWS. They strip OWS outside values,
+;;; preserve order and hop name case, emit bare for Boolean true and =?0 for
+;;; false, and copy values verbatim rather than reserializing them, so an
+;;; accepted spelling such as omitted base64 padding or -0.0 survives. That
+;;; standalone outer OWS is the only whitespace an emitter allows before a
+;;; ";". Supply disjoint borrowed src and affine
+;;; dst. Every -into returns dst; use -check for the byte count or a negative
+;;; status. Source bounds and flags and caps and destination window
+;;; [wp,dlen) are checked before scanning, then exact size before writes;
+;;; any refusal leaves dst unchanged. Scalar arguments are typed fixnums.
+;;; Offsets are limited to 2^52-1 for packing. All APIs reuse caller storage.
+(module cache_status_checked
+  (export FLAG-NONE FLAG-STRICT-LIST FLAG-STRICT-TTL FLAG-NO-DUPLICATES MAX-PARAMS
+          cache-status-validate-into cache-status-next-hop-into cache-status-next-param-into
+          cache-status-meta-ref cache-status-hop-ref cache-status-param-ref
+          cache-status-hop-wire-size cache-status-param-wire-size
+          cache-status-emit-hop-check cache-status-emit-param-check
+          cache-status-emit-hop-into cache-status-emit-param-into cache-status-err-msg)
+
+  ;; Accept the tolerant list profile; last occurrence wins.
+  (def FLAG-NONE () -> i64 0)
+  ;; Refuse comma-created empty elements rather than skipping them.
+  (def FLAG-STRICT-LIST () -> i64 1)
+  ;; Retained for compatibility; ttl Integer is always strict.
+  (def FLAG-STRICT-TTL () -> i64 2)
+  ;; Refuse repeated keys within one hop; otherwise last wins.
+  (def FLAG-NO-DUPLICATES () -> i64 4)
+  ;; Hard bound on per-hop work for duplicate names.
+  (def MAX-PARAMS () -> i64 16)
+
+  ;; Check bounds before subtraction, error packing or any byte read.
+  (def- span? ((src &u8-vec) (p i64) (end i64)) -> bool
+    (and (fx>= p 0) (fx>= end p) (fx<= end (u8-vec-len src)) (fx<= end 4503599627370495)))
+  ;; Check flags and the fixed duplicate-check budget.
+  (def- policy? ((flags i64) (mp i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 7) (fx>= mp 0) (fx<= mp (MAX-PARAMS))))
+  ;; Select a flag without a boxed bitset.
+  (def- flagged? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
+  ;; Encode absolute error offset and kind without allocating.
+  (def- fault ((kind i64) (p i64)) -> i64 (fx- 0 (fx+ (fx* p 16) kind)))
+  ;; Extract the public status of an internal packed error.
+  (def- status ((r i64)) -> i64 (fx- 0 (fxand (fx- 0 r) 15)))
+  ;; Extract the absolute fault position without shifting signed values.
+  (def- offset ((r i64)) -> i64 (fx/ (fx- 0 r) 16))
+  ;; Write only the declared prefix; a short vector is never passed here.
+  (def- reset ((out !i64-vec) (p i64) (n i64)) -> !i64-vec
+    (if (fx= p n) out (reset (i64-vec-set out p -1) (fx+ p 1) n)))
+  ;; Set one seen bit idempotently without toggling.
+  (def- or-bit ((seen i64) (bit i64)) -> i64
+    (if (fx= (fxand seen bit) 0) (fxor seen bit) seen))
+  ;; Union two seen masks across eight distinct bits.
+  (def- mask-or ((seen i64) (mask i64)) -> i64
+    (or-bit (or-bit (or-bit (or-bit (or-bit (or-bit (or-bit (or-bit seen
+      (if (fx= (fxand mask 1) 0) 0 1)) (if (fx= (fxand mask 2) 0) 0 2))
+      (if (fx= (fxand mask 4) 0) 0 4)) (if (fx= (fxand mask 8) 0) 0 8))
+      (if (fx= (fxand mask 16) 0) 0 16)) (if (fx= (fxand mask 32) 0) 0 32))
+      (if (fx= (fxand mask 64) 0) 0 64)) (if (fx= (fxand mask 128) 0) 0 128)))
+
+  ;; Raw unsigned operations guard every foreign-slot conversion before boxing.
+  (def cache-status-meta-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 6) (fx< i 0) (fx>= i 6)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Use the hop workspace bounds, including the final cursor slot.
+  (def cache-status-hop-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 13) (fx< i 0) (fx>= i 13)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Use the parameter workspace bounds, including the final cursor slot.
+  (def cache-status-param-ref ((out &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) 7) (fx< i 0) (fx>= i 7)) -1)
+          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1)))
+          (t -1)))
+
+  ;; List OWS has exactly two byte values.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; Parameter spacing allows SP only.
+  (def- sp? ((b i64)) -> bool (fx= b 32))
+  ;; ASCII digit.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII letter.
+  (def- alpha? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; RFC 9110 tchar shared by sf tokens.
+  (def- tchar? ((b i64)) -> bool
+    (or (alpha? b) (digit? b) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37)
+        (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; Token rest adds colon and slash per RFC 9651 3.3.4.
+  (def- token-rest? ((b i64)) -> bool (or (tchar? b) (fx= b 58) (fx= b 47)))
+  ;; Token first is letter or star.
+  (def- token-first? ((b i64)) -> bool (or (alpha? b) (fx= b 42)))
+  ;; Key first is lowercase or star.
+  (def- key-first? ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (fx= b 42)))
+  ;; Key rest is lowercase, digit, underscore, dash, dot, star.
+  (def- key-rest? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (digit? b) (fx= b 95) (fx= b 45)
+        (fx= b 46) (fx= b 42)))
+  ;; Base64 alphabet for byte sequences.
+  (def- b64? ((b i64)) -> bool
+    (or (alpha? b) (digit? b) (fx= b 43) (fx= b 47) (fx= b 61)))
+  ;; Display String octets use digits and lowercase a-f only.
+  (def- lc-hex? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= b 97) (fx<= b 102))))
+  ;; Value of a checked lowercase hex digit.
+  (def- hex-value ((b i64)) -> i64 (if (digit? b) (fx- b 48) (fx- b 87)))
+  ;; String content bytes excluding quote and backslash.
+  (def- string-byte? ((b i64)) -> bool
+    (or (and (fx>= b 32) (fx<= b 33)) (and (fx>= b 35) (fx<= b 91))
+        (and (fx>= b 93) (fx<= b 126))))
+  ;; Skip list OWS bytes bounded by this slice.
+  (def- skip-ows ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (ows? (u8-vec-ref src p))) (skip-ows src (fx+ p 1) end) p))
+  ;; Skip SP bytes only.
+  (def- skip-sp ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (sp? (u8-vec-ref src p))) (skip-sp src (fx+ p 1) end) p))
+  ;; Consume token rest after a validated first byte.
+  (def- token-rest-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (token-rest? (u8-vec-ref src p))) (token-rest-end src (fx+ p 1) end) p))
+  ;; Find the end of an sf token or return start when invalid.
+  (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (token-first? (u8-vec-ref src p))) (token-rest-end src (fx+ p 1) end) p))
+  ;; Consume key rest after a validated first byte.
+  (def- key-rest-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (key-rest? (u8-vec-ref src p))) (key-rest-end src (fx+ p 1) end) p))
+  ;; Find the end of a Structured Fields key or return start when invalid.
+  (def- key-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (key-first? (u8-vec-ref src p))) (key-rest-end src (fx+ p 1) end) p))
+  ;; Return the first position past a closing quote, or a fault.
+  (def- quoted-end ((src &u8-vec) (p i64) (end i64) (pair? bool)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          (t (let ((b (u8-vec-ref src p)))
+               (cond ((and (not pair?) (fx= b 34)) (fx+ p 1))
+                     ((and pair? (or (fx= b 34) (fx= b 92)))
+                      (quoted-end src (fx+ p 1) end nil))
+                     ((and (not pair?) (fx= b 92)) (quoted-end src (fx+ p 1) end t))
+                     ((and (not pair?) (string-byte? b)) (quoted-end src (fx+ p 1) end nil))
+                     (t (fault 7 p)))))))
+  ;; Hop id end: String or Token only, so an inner list cannot start a hop.
+  (def- name-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (fx= (u8-vec-ref src p) 34))
+      (quoted-end src (fx+ p 1) end nil)
+      (token-end src p end)))
+  ;; Scan base64 content until colon; the alphabet check runs on that span.
+  (def- byteseq-scan ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (b64? (u8-vec-ref src p))) (byteseq-scan src (fx+ p 1) end) p))
+  ;; Count the trailing "=" run without reading before the content start.
+  (def- byteseq-pads ((src &u8-vec) (start i64) (close i64) (n i64)) -> i64
+    (if (and (fx> (fx- close n) start) (fx= (u8-vec-ref src (fx- (fx- close n) 1)) 61))
+      (byteseq-pads src start close (fx+ n 1)) n))
+  ;; True when "=" appears inside the span, which no decoder can accept.
+  (def- eq-inside? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (cond ((fx= p e) nil)
+          ((fx= (u8-vec-ref src p) 61) t)
+          (t (eq-inside? src (fx+ p 1) e))))
+  ;; Decide base64 decodability, not just alphabet membership. Omitted
+  ;; padding and non-zero pad bits stay valid, so the check looks only at
+  ;; where "=" sits and whether the length can hold whole octets: an
+  ;; unpadded length of 1 mod 4 has a lone 6-bit character, and present
+  ;; padding must be one or two trailing "=" completing a group of four.
+  (def- byteseq-ok? ((src &u8-vec) (start i64) (close i64)) -> bool
+    (let* ((n (fx- close start)) (pads (byteseq-pads src start close 0)) (core (fx- n pads)))
+      (and (not (eq-inside? src start (fx+ start core)))
+           (cond ((fx= pads 0) (not (fx= (fxmod n 4) 1)))
+                 ((or (fx> pads 2) (fx= core 0)) nil)
+                 (t (fx= (fxmod n 4) 0))))))
+  ;; Find byte sequence end past closing colon or fault.
+  (def- byteseq-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let ((close (byteseq-scan src (fx+ p 1) end)))
+      (cond ((fx>= close end) (fault 7 end))
+            ((not (fx= (u8-vec-ref src close) 58)) (fault 7 close))
+            ((byteseq-ok? src (fx+ p 1) close) (fx+ close 1))
+            (t (fault 7 p)))))
+  ;; Scan unsigned digits and return the stop position.
+  (def- digit-scan ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (digit? (u8-vec-ref src p))) (digit-scan src (fx+ p 1) end) p))
+  ;; Strict Integer or Decimal shape starting at p. The digit before any
+  ;; "." is mandatory, so the leading run is checked before the decimal
+  ;; branch can see it: -.5 and - fail here, while -0.0 stays valid.
+  (def- number-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let* ((s (if (and (fx< p end) (fx= (u8-vec-ref src p) 45)) (fx+ p 1) p))
+           (mid (digit-scan src s end)) (n1 (fx- mid s)))
+      (cond ((fx< n1 1) (fault 7 p))
+            ((fx> n1 15) (fault 7 p))
+            ((and (fx< mid end) (fx= (u8-vec-ref src mid) 46))
+             (let* ((f (digit-scan src (fx+ mid 1) end)) (n2 (fx- f (fx+ mid 1))))
+               (cond ((fx> n1 12) (fault 7 p))
+                     ((or (fx< n2 1) (fx> n2 3)) (fault 7 p))
+                     (t f))))
+            (t mid))))
+  ;; Accumulate a validated signed integer span.
+  (def- int-loop ((src &u8-vec) (p i64) (e i64) (v i64)) -> i64
+    (if (fx= p e) v (int-loop src (fx+ p 1) e (fx+ (fx* v 10) (fx- (u8-vec-ref src p) 48)))))
+  ;; Signed integer value for a validated shape.
+  (def- int-value ((src &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx< p e) (fx= (u8-vec-ref src p) 45))
+      (fx- 0 (int-loop src (fx+ p 1) e 0)) (int-loop src p e 0)))
+  ;; True when a validated number span has a decimal point.
+  (def- has-dot? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (cond
+      ((fx= p e) nil)
+      ((fx= (u8-vec-ref src p) 46) t)
+      (t (has-dot? src (fx+ p 1) e))))
+  ;; A Date runs the full Integer or Decimal parser and then refuses a
+  ;; Decimal, exactly as RFC 9651 4.2.9 does, so @1.5 and @1. are value
+  ;; errors at the "@" rather than separator errors at the dot.
+  (def- date-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let ((q (number-end src (fx+ p 1) end)))
+      (cond ((fx< q 0) (fault 7 p))
+            ((has-dot? src (fx+ p 1) q) (fault 7 p))
+            (t q))))
+  ;; Pack the pending continuation count and the next byte range; 0 is ground.
+  (def- utf8-state ((need i64) (lo i64) (hi i64)) -> i64
+    (fx+ (fx* need 65536) (fx+ (fx* lo 256) hi)))
+  ;; One strict UTF-8 step, or -1. The narrowed first-continuation ranges
+  ;; for e0, ed, f0 and f4 are what rule out overlong forms, surrogates and
+  ;; values past U+10FFFF without ever building the code point.
+  (def- utf8-step ((st i64) (b i64)) -> i64
+    (if (fx= st 0)
+      (cond ((fx<= b 127) 0)
+            ((and (fx>= b 194) (fx<= b 223)) (utf8-state 1 128 191))
+            ((fx= b 224) (utf8-state 2 160 191))
+            ((or (and (fx>= b 225) (fx<= b 236)) (and (fx>= b 238) (fx<= b 239)))
+             (utf8-state 2 128 191))
+            ((fx= b 237) (utf8-state 2 128 159))
+            ((fx= b 240) (utf8-state 3 144 191))
+            ((and (fx>= b 241) (fx<= b 243)) (utf8-state 3 128 191))
+            ((fx= b 244) (utf8-state 3 128 143))
+            (t -1))
+      (let* ((need (fx/ st 65536)) (lo (fx/ (fxmod st 65536) 256)) (hi (fxmod st 256)))
+        (cond ((or (fx< b lo) (fx> b hi)) -1)
+              ((fx= need 1) 0)
+              (t (utf8-state (fx- need 1) 128 191))))))
+  ;; Display String body over decoded bytes. There are no backslash escapes
+  ;; here, so a backslash is ordinary text and the next quote still closes;
+  ;; %xx takes lowercase hex only, and raw bytes must be SP or VCHAR.
+  (def- display-scan ((src &u8-vec) (p i64) (end i64) (st i64)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          (t (let ((b (u8-vec-ref src p)))
+               (cond ((fx= b 34) (if (fx= st 0) (fx+ p 1) (fault 7 p)))
+                     ((fx= b 37)
+                      (if (and (fx< (fx+ p 2) end) (lc-hex? (u8-vec-ref src (fx+ p 1)))
+                               (lc-hex? (u8-vec-ref src (fx+ p 2))))
+                        (let ((next (utf8-step st (fx+ (fx* (hex-value (u8-vec-ref src (fx+ p 1))) 16)
+                                                       (hex-value (u8-vec-ref src (fx+ p 2)))))))
+                          (if (fx< next 0) (fault 7 p) (display-scan src (fx+ p 3) end next)))
+                        (fault 7 p)))
+                     ((and (fx>= b 32) (fx<= b 126))
+                      (let ((next (utf8-step st b)))
+                        (if (fx< next 0) (fault 7 p) (display-scan src (fx+ p 1) end next))))
+                     (t (fault 7 p)))))))
+  ;; Display string end past closing quote or fault.
+  (def- display-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< (fx+ p 1) end) (fx= (u8-vec-ref src (fx+ p 1)) 34))
+      (display-scan src (fx+ p 2) end 0) (fault 7 p)))
+  ;; Any RFC 9651 bare item shape or fault.
+  (def- bare-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((fx>= p end) (fault 7 end))
+          ((fx= (u8-vec-ref src p) 34) (quoted-end src (fx+ p 1) end nil))
+          ((fx= (u8-vec-ref src p) 63)
+           (if (and (fx< (fx+ p 1) end)
+                    (or (fx= (u8-vec-ref src (fx+ p 1)) 48) (fx= (u8-vec-ref src (fx+ p 1)) 49)))
+             (fx+ p 2) (fault 7 p)))
+          ((fx= (u8-vec-ref src p) 58) (byteseq-end src p end))
+          ((fx= (u8-vec-ref src p) 64) (date-end src p end))
+          ((fx= (u8-vec-ref src p) 37) (display-end src p end))
+          ((or (fx= (u8-vec-ref src p) 45) (digit? (u8-vec-ref src p))) (number-end src p end))
+          (t (let ((q (token-end src p end))) (if (fx= p q) (fault 7 p) q)))))
+  ;; Recognize the exact known keys and return their seen bit.
+  (def- kind ((src &u8-vec) (p i64) (end i64)) -> i64
+    (let ((n (fx- end p)))
+      (cond
+            ((and (fx= n 3) (fx= (u8-vec-ref src p) 104)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 105)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 116)) 1)
+            ((and (fx= n 3) (fx= (u8-vec-ref src p) 102)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 119)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 100)) 2)
+            ((and (fx= n 10) (fx= (u8-vec-ref src p) 102)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 119)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 100)
+                  (fx= (u8-vec-ref src (fx+ p 3)) 45)
+                  (fx= (u8-vec-ref src (fx+ p 4)) 115)
+                  (fx= (u8-vec-ref src (fx+ p 5)) 116)
+                  (fx= (u8-vec-ref src (fx+ p 6)) 97)
+                  (fx= (u8-vec-ref src (fx+ p 7)) 116)
+                  (fx= (u8-vec-ref src (fx+ p 8)) 117)
+                  (fx= (u8-vec-ref src (fx+ p 9)) 115)) 4)
+            ((and (fx= n 3) (fx= (u8-vec-ref src p) 116)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 116)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 108)) 8)
+            ((and (fx= n 6) (fx= (u8-vec-ref src p) 115)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 116)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 111)
+                  (fx= (u8-vec-ref src (fx+ p 3)) 114)
+                  (fx= (u8-vec-ref src (fx+ p 4)) 101)
+                  (fx= (u8-vec-ref src (fx+ p 5)) 100)) 16)
+            ((and (fx= n 9) (fx= (u8-vec-ref src p) 99)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 111)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 108)
+                  (fx= (u8-vec-ref src (fx+ p 3)) 108)
+                  (fx= (u8-vec-ref src (fx+ p 4)) 97)
+                  (fx= (u8-vec-ref src (fx+ p 5)) 112)
+                  (fx= (u8-vec-ref src (fx+ p 6)) 115)
+                  (fx= (u8-vec-ref src (fx+ p 7)) 101)
+                  (fx= (u8-vec-ref src (fx+ p 8)) 100)) 32)
+            ((and (fx= n 3) (fx= (u8-vec-ref src p) 107)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 101)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 121)) 64)
+            ((and (fx= n 6) (fx= (u8-vec-ref src p) 100)
+                  (fx= (u8-vec-ref src (fx+ p 1)) 101)
+                  (fx= (u8-vec-ref src (fx+ p 2)) 116)
+                  (fx= (u8-vec-ref src (fx+ p 3)) 97)
+                  (fx= (u8-vec-ref src (fx+ p 4)) 105)
+                  (fx= (u8-vec-ref src (fx+ p 5)) 108)) 128)
+            (t 0))))
+  ;; Exact lowercase fwd reason tokens from RFC 9211 2.2.
+  (def- fwd-token? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (let ((n (fx- e p)))
+      (or
+          (and (fx= n 6) (fx= (u8-vec-ref src p) 98)
+               (fx= (u8-vec-ref src (fx+ p 1)) 121)
+               (fx= (u8-vec-ref src (fx+ p 2)) 112)
+               (fx= (u8-vec-ref src (fx+ p 3)) 97)
+               (fx= (u8-vec-ref src (fx+ p 4)) 115)
+               (fx= (u8-vec-ref src (fx+ p 5)) 115))
+          (and (fx= n 6) (fx= (u8-vec-ref src p) 109)
+               (fx= (u8-vec-ref src (fx+ p 1)) 101)
+               (fx= (u8-vec-ref src (fx+ p 2)) 116)
+               (fx= (u8-vec-ref src (fx+ p 3)) 104)
+               (fx= (u8-vec-ref src (fx+ p 4)) 111)
+               (fx= (u8-vec-ref src (fx+ p 5)) 100))
+          (and (fx= n 8) (fx= (u8-vec-ref src p) 117)
+               (fx= (u8-vec-ref src (fx+ p 1)) 114)
+               (fx= (u8-vec-ref src (fx+ p 2)) 105)
+               (fx= (u8-vec-ref src (fx+ p 3)) 45)
+               (fx= (u8-vec-ref src (fx+ p 4)) 109)
+               (fx= (u8-vec-ref src (fx+ p 5)) 105)
+               (fx= (u8-vec-ref src (fx+ p 6)) 115)
+               (fx= (u8-vec-ref src (fx+ p 7)) 115))
+          (and (fx= n 9) (fx= (u8-vec-ref src p) 118)
+               (fx= (u8-vec-ref src (fx+ p 1)) 97)
+               (fx= (u8-vec-ref src (fx+ p 2)) 114)
+               (fx= (u8-vec-ref src (fx+ p 3)) 121)
+               (fx= (u8-vec-ref src (fx+ p 4)) 45)
+               (fx= (u8-vec-ref src (fx+ p 5)) 109)
+               (fx= (u8-vec-ref src (fx+ p 6)) 105)
+               (fx= (u8-vec-ref src (fx+ p 7)) 115)
+               (fx= (u8-vec-ref src (fx+ p 8)) 115))
+          (and (fx= n 4) (fx= (u8-vec-ref src p) 109)
+               (fx= (u8-vec-ref src (fx+ p 1)) 105)
+               (fx= (u8-vec-ref src (fx+ p 2)) 115)
+               (fx= (u8-vec-ref src (fx+ p 3)) 115))
+          (and (fx= n 7) (fx= (u8-vec-ref src p) 114)
+               (fx= (u8-vec-ref src (fx+ p 1)) 101)
+               (fx= (u8-vec-ref src (fx+ p 2)) 113)
+               (fx= (u8-vec-ref src (fx+ p 3)) 117)
+               (fx= (u8-vec-ref src (fx+ p 4)) 101)
+               (fx= (u8-vec-ref src (fx+ p 5)) 115)
+               (fx= (u8-vec-ref src (fx+ p 6)) 116))
+          (and (fx= n 5) (fx= (u8-vec-ref src p) 115)
+               (fx= (u8-vec-ref src (fx+ p 1)) 116)
+               (fx= (u8-vec-ref src (fx+ p 2)) 97)
+               (fx= (u8-vec-ref src (fx+ p 3)) 108)
+               (fx= (u8-vec-ref src (fx+ p 4)) 101))
+          (and (fx= n 7) (fx= (u8-vec-ref src p) 112)
+               (fx= (u8-vec-ref src (fx+ p 1)) 97)
+               (fx= (u8-vec-ref src (fx+ p 2)) 114)
+               (fx= (u8-vec-ref src (fx+ p 3)) 116)
+               (fx= (u8-vec-ref src (fx+ p 4)) 105)
+               (fx= (u8-vec-ref src (fx+ p 5)) 97)
+               (fx= (u8-vec-ref src (fx+ p 6)) 108))
+          )))
+  ;; True if a validated span is exactly ?0 or ?1.
+  (def- bool-ok? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (and (fx= (fx- e p) 2) (fx= (u8-vec-ref src p) 63)
+         (or (fx= (u8-vec-ref src (fx+ p 1)) 48) (fx= (u8-vec-ref src (fx+ p 1)) 49))))
+  ;; True if a validated span is an integer shape.
+  (def- int-ok? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (and (or (fx= (u8-vec-ref src p) 45) (digit? (u8-vec-ref src p)))
+         (not (has-dot? src p e))))
+  ;; True if a validated span starts a token.
+  (def- token-ok? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (and (fx< p e) (token-first? (u8-vec-ref src p))))
+  ;; True if a validated span starts a string.
+  (def- string-ok? ((src &u8-vec) (p i64) (e i64)) -> bool
+    (and (fx< p e) (fx= (u8-vec-ref src p) 34)))
+  ;; Typed RFC 9211 gate on a validated explicit value.
+  (def- typed-ok? ((src &u8-vec) (vs i64) (ve i64) (k i64)) -> bool
+    (cond ((or (fx= k 1) (fx= k 16) (fx= k 32)) (bool-ok? src vs ve))
+          ((fx= k 2) (fwd-token? src vs ve))
+          ((fx= k 4)
+           (and (int-ok? src vs ve)
+                (fx>= (int-value src vs ve) 100)
+                (fx<= (int-value src vs ve) 599)))
+          ((fx= k 8) (int-ok? src vs ve))
+          ((fx= k 64) (string-ok? src vs ve))
+          ((fx= k 128) (or (string-ok? src vs ve) (token-ok? src vs ve)))
+          (t t)))
+  ;; Compare equal-length names with just one moving cursor.
+  (def- same-name? ((src &u8-vec) (p i64) (end i64) (delta i64)) -> bool
+    (cond
+      ((fx= p end) t)
+      ((fx= (u8-vec-ref src p) (u8-vec-ref src (fx+ p delta)))
+       (same-name? src (fx+ p 1) end delta))
+      (t nil)))
+  ;; Value end after an explicit equals, used by the duplicate walk.
+  (def- dup-value-end ((src &u8-vec) (vs i64) (end i64)) -> i64
+    (bare-end src vs end))
+  ;; Rewalk only already validated parameters, at most MAX-PARAMS - 1. The
+  ;; cursor is therefore already on a ";" or on stop, with no OWS to skip.
+  (def- duplicate? ((src &u8-vec) (p i64) (stop i64) (ns i64) (ne i64)) -> bool
+    (let* ((semi p))
+      (if (fx= semi stop) nil
+        (let* ((a (skip-sp src (fx+ semi 1) stop)) (b (key-end src a stop)) (n (fx- b a)))
+          (or (and (fx= n (fx- ne ns)) (same-name? src a b (fx- ns a)))
+              (duplicate? src (let* ((m (key-end src a stop)))
+                                (if (and (fx< m stop) (fx= (u8-vec-ref src m) 61))
+                                  (dup-value-end src (fx+ m 1) stop) m)) stop ns ne))))))
+  ;; Bare is legal only for Boolean and extension params.
+  (def- bare-ok? ((k i64)) -> bool (or (fx= k 0) (fx= k 1) (fx= k 16) (fx= k 32)))
+  ;; Scan a hop tail. Success packs its syntax end and seen mask. A ";"
+  ;; counts only when it touches the item or the previous parameter, since
+  ;; *( ";" *SP parameter ) puts SP after the semicolon and nowhere before
+  ;; it; OWS found here can therefore only lead to a comma or the end, and
+  ;; whatever else follows it, a ";" included, is the fault position.
+  (def- params ((src &u8-vec) (base i64) (p i64) (end i64) (flags i64) (left i64) (seen i64)) -> i64
+    (cond ((fx= p end) (fx+ (fx* p 256) seen))
+          ((fx= (u8-vec-ref src p) 59)
+           (cond ((fx= left 0) (fault 4 p))
+                 (t (let* ((ns (skip-sp src (fx+ p 1) end)) (ne (key-end src ns end)))
+                      (cond ((fx= ns ne) (fault 6 ns))
+                            ((and (flagged? flags 4) (duplicate? src base p ns ne)) (fault 10 ns))
+                            (t (let ((k (kind src ns ne)))
+                                 (cond ((and (fx< ne end) (fx= (u8-vec-ref src ne) 61))
+                                        (let ((ve (bare-end src (fx+ ne 1) end)))
+                                          (cond ((fx< ve 0) ve)
+                                                ((typed-ok? src (fx+ ne 1) ve k)
+                                                 (params src base ve end flags (fx- left 1) (or-bit seen k)))
+                                                (t (fault 7 (fx+ ne 1))))))
+                                       (t (if (bare-ok? k)
+                                            (params src base ne end flags (fx- left 1) (or-bit seen k))
+                                            (fault 7 ns)))))))))))
+          ((fx= (u8-vec-ref src p) 44) (fx+ (fx* p 256) seen))
+          ((ows? (u8-vec-ref src p))
+           (let ((q (skip-ows src p end)))
+             (cond ((fx= q end) (fx+ (fx* p 256) seen))
+                   ((fx= (u8-vec-ref src q) 44) (fx+ (fx* p 256) seen))
+                   (t (fault 6 q)))))
+          (t (fault 6 p))))
+  ;; Lenient list recipients ignore empty elements; strict readers stop on ','.
+  (def- list-head ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((s (skip-ows src p end)))
+      (cond ((or (fx= s end) (not (fx= (u8-vec-ref src s) 44))) s)
+            ((flagged? flags 1) (fault 5 s))
+            (t (list-head src (fx+ s 1) end flags)))))
+  ;; Success consumes one separator, never bytes from the next hop.
+  (def- list-next ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (let ((q (skip-ows src p end)))
+      (cond ((fx= q end) end)
+            ((and (flagged? flags 1) (fx= (skip-ows src (fx+ q 1) end) end)) (fault 5 q))
+            (t (fx+ q 1)))))
+  ;; Store a validator fault over the reset prefix.
+  (def- validation-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set out 0 rc) 4 off))
+  ;; Walk each hop once, carrying aggregate metadata as scalars.
+  (def- validate-loop ((src &u8-vec) (p i64) (end i64) (flags i64) (mm i64) (mp i64)
+                       (count i64) (fs i64) (fe i64) (seen i64) (out !i64-vec)) -> !i64-vec
+    (let ((s (list-head src p end flags)))
+      (cond
+        ((fx< s 0) (validation-fault out (status s) (offset s)))
+        ((fx= s end)
+         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+           (i64-vec-set out 0 0) 1 count) 2 fs) 3 fe) 4 end) 5 seen))
+        ((fx= count mm) (validation-fault out -3 s))
+        (t
+         (let* ((ne (name-end src s end))
+                (r
+                  (cond
+                    ((fx< ne 0) ne)
+                    ((fx= ne s) (fault 6 s))
+                    (t (params src ne ne end flags mp 0)))))
+           (if (fx< r 0) (validation-fault out (status r) (offset r))
+             (let* ((e (fx/ r 256)) (mask (fx- r (fx* e 256))) (next (list-next src e end flags)))
+               (if (fx< next 0) (validation-fault out (status next) (offset next))
+                 (validate-loop src next end flags mm mp (fx+ count 1)
+                   (if (fx= count 0) s fs) (if (fx= count 0) e fe) (mask-or seen mask) out)))))))))
+  ;; Validate one complete header slice before exposing any successful metadata.
+  (def cache-status-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64)
+                                  (ml i64) (mm i64) (mp i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 6) out
+      (let (((m !i64-vec) (reset out 0 6)))
+        (cond ((not (and (span? src start end) (policy? flags mp) (fx>= ml 0) (fx>= mm 0)))
+               (validation-fault m -1 -1))
+              ((fx> (fx- end start) ml) (validation-fault m -2 start))
+              (t (validate-loop src start end flags mm mp 0 -1 -1 0 m))))))
+
+  ;; Return iterator status and cursor in shared error and end paths.
+  (def- iter-status ((out !i64-vec) (slot i64) (rc i64) (p i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set out 0 rc) slot p))
+  ;; Finish extraction with last ttl and detail wins.
+  (def- extract-done ((src &u8-vec) (has i64) (ttl i64) (ds i64) (de i64) (out !i64-vec)) -> !i64-vec
+    (let* ((desc (fx>= ds 0))
+           ((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out 3 has)
+                           4 (if (fx= has 1) ttl -1)) 5 -1)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 6 (if desc 1 0)) 7 ds) 8 de)
+        9 (if (and desc (fx< ds de) (fx= (u8-vec-ref src ds) 34)) 1 0))))
+  ;; Extract last ttl and detail from the already checked hop tail, whose
+  ;; end excludes trailing OWS, so the cursor is on a ";" whenever it moves.
+  (def- extract ((src &u8-vec) (p i64) (end i64) (has i64) (ttl i64) (ds i64) (de i64) (out !i64-vec)) -> !i64-vec
+    (if (fx= p end)
+      (extract-done src has ttl ds de out)
+      (let* ((ns (skip-sp src (fx+ p 1) end)) (ne (key-end src ns end)) (k (kind src ns ne)))
+        (if (and (fx< ne end) (fx= (u8-vec-ref src ne) 61))
+          (let* ((vs (fx+ ne 1)) (ve (bare-end src vs end)))
+            (extract src ve end
+              (if (fx= k 8) 1 has)
+              (if (fx= k 8) (int-value src vs ve) ttl)
+              (if (fx= k 128) vs ds)
+              (if (fx= k 128) ve de) out))
+          (extract src ne end has ttl ds de out)))))
+  ;; Iterate validated hops, also refusing malformed local syntax independently.
+  (def cache-status-next-hop-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (mp i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 13)
+      out
+      (let (((m !i64-vec) (reset out 0 13)))
+        (if (not (and (span? src pos end) (policy? flags mp)))
+          (iter-status m 12 -1 -1)
+          (let ((s (list-head src pos end flags)))
+            (cond
+              ((fx< s 0) (iter-status m 12 (status s) (offset s)))
+              ((fx= s end) (iter-status m 12 0 end))
+              (t
+               (let* ((ne (name-end src s end))
+                      (r
+                        (cond
+                          ((fx< ne 0) ne)
+                          ((fx= ne s) (fault 6 s))
+                          (t (params src ne ne end flags mp 0)))))
+                 (if (fx< r 0) (iter-status m 12 (status r) (offset r))
+                   (let* ((e (fx/ r 256)) (next (list-next src e end flags)))
+                     (if (fx< next 0) (iter-status m 12 (status next) (offset next))
+                       (extract src ne e 0 -1 -1 -1
+                         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 12 1 next)
+                           1 s) 2 ne) 10 ne) 11 e)))))))))))))
+  ;; Iterate a hop raw parameters without allocating or decoding to a new
+  ;; buffer. Like the validator, this refuses OWS before a ";" on either
+  ;; side of the parameter; OWS that simply runs into the end means done.
+  (def cache-status-next-param-into ((src &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 7) out
+      (let (((m !i64-vec) (reset out 0 7)))
+        (if (not (and (span? src pos end) (policy? flags 0))) (iter-status m 6 -1 -1)
+          (let ((s (skip-ows src pos end)))
+            (cond ((fx= s end) (iter-status m 6 0 end))
+                  ((or (fx> s pos) (not (fx= (u8-vec-ref src s) 59))) (iter-status m 6 -6 s))
+                  (t (let* ((ns (skip-sp src (fx+ s 1) end)) (ne (key-end src ns end)))
+                       (cond ((fx= ns ne) (iter-status m 6 -6 ns))
+                             (t (let* ((k (kind src ns ne))
+                                       (has-v (and (fx< ne end) (fx= (u8-vec-ref src ne) 61)))
+                                       (vs (if has-v (fx+ ne 1) ne))
+                                       (ve0 (if has-v (bare-end src vs end) ne)))
+                                  (cond
+                                    ((fx< ve0 0) (iter-status m 6 (status ve0) (offset ve0)))
+                                    ((and has-v (not (typed-ok? src vs ve0 k))) (iter-status m 6 -7 vs))
+                                    ((and (not has-v) (not (bare-ok? k))) (iter-status m 6 -7 ns))
+                                    (t (let ((after (skip-ows src ve0 end)))
+                                         (if (and (fx< after end)
+                                                  (or (fx> after ve0) (not (fx= (u8-vec-ref src after) 59))))
+                                           (iter-status m 6 -6 after)
+                                           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (iter-status m 6 1 ve0)
+                                             1 ns) 2 ne) 3 vs) 4 ve0) 5 (if (and (fx< vs ve0) (fx= (u8-vec-ref src vs) 34)) 1 0)))))))))))))))))
+  ;; Copy one previously checked span verbatim.
+  (def- copy-span ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
+    (if (fx= p end) dst
+      (copy-span src (fx+ p 1) end (u8-vec-set dst w (u8-vec-ref src p)) (fx+ w 1))))
+  ;; True when a value is Boolean ?1 and canonicalizes to bare.
+  (def- is-true-bool? ((src &u8-vec) (vs i64) (ve i64)) -> bool
+    (and (fx= (fx- ve vs) 2) (fx= (u8-vec-ref src vs) 63) (fx= (u8-vec-ref src (fx+ vs 1)) 49)))
+  ;; Canonical size of one validated parameter.
+  (def- param-canonical ((src &u8-vec) (vs i64) (ve i64) (has-v bool)) -> i64
+    (if (or (not has-v) (is-true-bool? src vs ve)) 0 (fx+ (fx- ve vs) 1)))
+  ;; Exact size of a previously validated hop tail, whose end excludes
+  ;; trailing OWS, so no whitespace can precede a ";" in this walk.
+  (def- params-size ((src &u8-vec) (p i64) (end i64) (n i64)) -> i64
+    (if (fx= p end) n
+      (let* ((ns (skip-sp src (fx+ p 1) end)) (ne (key-end src ns end))
+             (has-v (and (fx< ne end) (fx= (u8-vec-ref src ne) 61)))
+             (ve (if has-v (bare-end src (fx+ ne 1) end) ne)))
+        (params-size src ve end
+          (fx+ n (fx+ 1 (fx+ (fx- ne ns) (param-canonical src (if has-v (fx+ ne 1) ne) ve has-v))))))))
+  ;; Refuse lists and give the exact canonical size of one hop.
+  (def cache-status-hop-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)) -> i64
+    (if (not (and (span? src start end) (policy? flags mp))) -1
+      (let* ((ns (skip-ows src start end)) (ne (name-end src ns end)))
+        (cond ((fx< ne 0) (status ne))
+              ((fx= ns ne) -6)
+              (t (let ((r (params src ne ne end flags mp 0)))
+            (cond ((fx< r 0) (status r))
+                  ((not (fx= (skip-ows src (fx/ r 256) end) end)) -6)
+                  (t (params-size src ne (fx/ r 256) (fx- ne ns))))))))))
+  ;; Refuse a missing parameter or extra syntax after its value.
+  (def cache-status-param-wire-size ((src &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (if (not (and (span? src start end) (policy? flags 0))) -1
+      (let ((s (skip-ows src start end)))
+        (if (or (fx= s end) (not (fx= (u8-vec-ref src s) 59))) -6
+          (let* ((ns (skip-sp src (fx+ s 1) end)) (ne (key-end src ns end)))
+            (if (fx= ns ne) -6
+              (let* ((k (kind src ns ne))
+                     (has-v (and (fx< ne end) (fx= (u8-vec-ref src ne) 61)))
+                     (vs (if has-v (fx+ ne 1) ne))
+                     (ve (if has-v (bare-end src vs end) ne)))
+                (cond ((fx< ve 0) (status ve))
+                      ((and has-v (not (typed-ok? src vs ve k))) -7)
+                      ((and (not has-v) (not (bare-ok? k))) -7)
+                      ((not (fx= (skip-ows src ve end) end)) -6)
+                      (t (fx+ 1 (fx+ (fx- ne ns) (param-canonical src vs ve has-v))))))))))))
+  ;; Check all destination arithmetic before measuring or writing.
+  (def- window? ((wp i64) (dlen i64)) -> bool (and (fx>= wp 0) (fx>= dlen wp)))
+  ;; Consistent error precedence: bad args, then wire syntax, then capacity.
+  (def- room ((n i64) (wp i64) (dlen i64)) -> i64 (if (fx> n (fx- dlen wp)) -11 n))
+  ;; Check a hop against a logical destination length.
+  (def cache-status-emit-hop-check ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64) (wp i64) (dlen i64)) -> i64
+    (if (window? wp dlen) (room (cache-status-hop-wire-size src start end flags mp) wp dlen) -1))
+  ;; Check a standalone parameter against a logical destination length.
+  (def cache-status-emit-param-check ((src &u8-vec) (start i64) (end i64) (flags i64) (wp i64) (dlen i64)) -> i64
+    (if (window? wp dlen) (room (cache-status-param-wire-size src start end flags) wp dlen) -1))
+  ;; Serialize one validated parameter without touching the rest of the window.
+  (def- write-param ((src &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (has-v bool) (dst !u8-vec) (w i64)) -> !u8-vec
+    (let* ((at (fx+ (fx+ w 1) (fx- ne ns)))
+           ((named !u8-vec) (copy-span src ns ne (u8-vec-set dst w 59) (fx+ w 1))))
+      (if (or (not has-v) (is-true-bool? src vs ve))
+        named
+        (copy-span src vs ve (u8-vec-set named at 61) (fx+ at 1)))))
+  ;; Serialize a validated parameter sequence; the preflight bounds all
+  ;; writes. Skipping OWS here only ever consumes the trailing outer OWS
+  ;; that the emitter accepted, because validation refused it elsewhere.
+  (def- write-params ((src &u8-vec) (p i64) (end i64) (dst !u8-vec) (w i64)) -> !u8-vec
+    (if (fx= p end) dst
+      (let* ((semi (skip-ows src p end)))
+        (if (fx= semi end)
+          dst
+          (let* ((ns (skip-sp src (fx+ semi 1) end)) (ne (key-end src ns end))
+                 (has-v (and (fx< ne end) (fx= (u8-vec-ref src ne) 61)))
+                 (vs (if has-v (fx+ ne 1) ne))
+                 (ve (if has-v (bare-end src vs end) ne))
+                 (next (fx+ w (fx+ 1 (fx+ (fx- ne ns) (param-canonical src vs ve has-v))))))
+            (write-params src ve end (write-param src ns ne vs ve has-v dst w) next))))))
+  ;; Emit atomically into a caller-owned destination or return it untouched.
+  (def cache-status-emit-hop-into ((src &u8-vec) (start i64) (end i64) (flags i64) (mp i64)
+                                      (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (cache-status-emit-hop-check src start end flags mp wp dlen) 0)) dst
+      (let* ((ns (skip-ows src start end)) (ne (name-end src ns end)))
+        (write-params src ne end (copy-span src ns ne dst wp) (fx+ wp (fx- ne ns))))))
+  ;; Use the same preflight as the hop emitter for standalone parameters.
+  (def cache-status-emit-param-into ((src &u8-vec) (start i64) (end i64) (flags i64)
+                                     (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (cache-status-emit-param-check src start end flags wp dlen) 0)) dst
+      (write-params src (skip-ows src start end) end dst wp)))
+
+  ;; Stable diagnostic labels require no construction at the caller boundary.
+  (def cache-status-err-msg ((rc i64)) -> str
+    (cond ((fx= rc 0) "ok") ((fx= rc 1) "item") ((fx= rc -1) "bad arguments")
+          ((fx= rc -2) "length limit") ((fx= rc -3) "hop limit") ((fx= rc -4) "parameter limit")
+          ((fx= rc -5) "empty list element") ((fx= rc -6) "invalid name or separator")
+          ((fx= rc -7) "invalid value") ((fx= rc -8) "invalid ttl") ((fx= rc -9) "ttl overflow")
+          ((fx= rc -10) "duplicate parameter") ((fx= rc -11) "insufficient destination room") (t "unknown status"))))

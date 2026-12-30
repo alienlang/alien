@@ -1,0 +1,539 @@
+;;; Cache-Status byte grammar, diagnostics, affine writers and allocation probes.
+(import cache_status_checked :as cs)
+
+;; Copy exact bytes into a caller-owned test buffer.
+(def- put ((s str) (i i64) (p i64) (b !u8-vec)) -> !u8-vec
+  (if (fx= i (len s)) b (put s (fx+ i 1) (fx+ p 1) (u8-vec-set b p (byte s i)))))
+;; Valid-looking bytes beyond the slice expose both overread and overacceptance.
+(def- wire ((s str) (p i64)) -> u8-vec
+  (put s 0 p (put "9\",z" 0 (fx+ p (len s)) (u8-vec-make (fx+ (fx+ p (len s)) 4) 97))))
+;; Compare a contiguous portion with an independent expected wire image.
+(def- matches? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx= i (len s)) (and (fx= (u8-vec-ref b p) (byte s i)) (matches? b (fx+ p 1) s (fx+ i 1)))))
+;; Check all canaries after an expected atomic refusal.
+(def- canaries? ((b &u8-vec) (i i64)) -> bool
+  (or (fx= i (u8-vec-len b)) (and (fx= (u8-vec-ref b i) 165) (canaries? b (fx+ i 1)))))
+;; Check the complete validator diagnostic, including cleared fields and tail.
+(def- fault? ((s str) (p i64) (f i64) (ml i64) (mm i64) (mp i64) (rc i64) (at i64)) -> bool
+  (let ((m (cs/cache-status-validate-into (wire s p) p (fx+ p (len s)) f ml mm mp (i64-vec-make 7 88))))
+    (and (fx= (cs/cache-status-meta-ref m 0) rc) (fx= (cs/cache-status-meta-ref m 4) (if (fx< at 0) at (fx+ p at)))
+         (fx= (cs/cache-status-meta-ref m 1) -1) (fx= (cs/cache-status-meta-ref m 2) -1)
+         (fx= (cs/cache-status-meta-ref m 3) -1) (fx= (cs/cache-status-meta-ref m 5) -1)
+         (fx= (i64-vec-ref m 6) 88))))
+;; Ordered, absolute failure diagnostics at both zero and nonzero starts.
+(def- faults? ((p i64)) -> bool
+  (and (fault? "@" p 8 0 0 0 -1 -1) (fault? "@" p 0 -1 0 0 -1 -1) (fault? "@" p 0 10 -1 0 -1 -1)
+       (fault? "@" p -1 10 0 0 -1 -1) (fault? "@" p 0 10 0 -1 -1 -1) (fault? "@" p 0 10 0 17 -1 -1)
+       (fault? "@" p 0 0 0 0 -2 0) (fault? " @" p 0 10 0 16 -3 1) (fault? "a, @" p 0 10 1 16 -3 3)
+       (fault? "a;@" p 0 10 1 0 -4 1) (fault? "a;x=1;!" p 0 10 1 1 -4 5)
+       (fault? ",a" p 1 10 2 16 -5 0) (fault? "a, \t" p 1 10 2 16 -5 1) (fault? "a, ,b" p 1 10 2 16 -5 3)
+       (fault? "a b" p 0 10 2 16 -6 2) (fault? "a; =x" p 0 10 2 16 -6 3)
+       (fault? "a;X=x" p 0 10 2 16 -6 2) (fault? "a;9x=x" p 0 10 2 16 -6 2)
+       (fault? "a;hit =?1" p 0 10 2 16 -6 6) (fault? "a;hit= ?1" p 0 10 2 16 -7 6)
+       (fault? "a;\thit" p 0 10 2 16 -6 2) (fault? "a\t;hit" p 0 10 2 16 -6 2)
+       (fault? "(a)" p 0 10 2 16 -6 0) (fault? "123;hit" p 0 10 2 16 -6 0)
+       (fault? "a;x=" p 0 10 2 16 -7 4) (fault? "a;x=\"a" p 0 10 2 16 -7 6)
+       (fault? "a;x=\"\\" p 0 10 2 16 -7 6) (fault? "a;x=\"\\a\"" p 0 10 2 16 -7 6)
+       (fault? "a;x=\"\t\"" p 0 10 2 16 -7 5)
+       (fault? "a;ttl=" p 0 10 2 16 -7 6) (fault? "a;ttl=\"\"" p 0 10 2 16 -7 6)
+       (fault? "a;ttl=+1" p 0 10 2 16 -7 6) (fault? "a;ttl=--1" p 0 10 2 16 -7 6)
+       (fault? "a;ttl=1." p 0 10 2 16 -7 6) (fault? "a;ttl=.1" p 0 10 2 16 -7 6)
+       (fault? "a;ttl=1.5" p 0 10 2 16 -7 6) (fault? "a;ttl=1junk" p 0 100 2 16 -6 7)
+       (fault? "a;ttl=1000000000000000" p 0 100 2 16 -7 6)
+       (fault? "a;hit=1" p 0 10 2 16 -7 6) (fault? "a;hit=\"x\"" p 0 10 2 16 -7 6)
+       (fault? "a;hit=?2" p 0 10 2 16 -7 6) (fault? "a;hit=tok" p 0 10 2 16 -7 6)
+       (fault? "a;fwd" p 0 10 2 16 -7 2) (fault? "a;ttl" p 0 10 2 16 -7 2)
+       (fault? "a;detail" p 0 10 2 16 -7 2) (fault? "a;key" p 0 10 2 16 -7 2)
+       (fault? "a;fwd-status" p 0 100 2 16 -7 2) (fault? "a;stored=yes" p 0 100 2 16 -7 9)
+       (fault? "a;x=1;x=2" p 4 100 2 16 -10 6)
+       (fault? "a;ttl=1;ttl=2" p 4 100 2 16 -10 8)
+       (fault? "a ;hit" p 0 100 2 16 -6 2) (fault? "a;hit ;x=1" p 0 100 2 16 -6 6)
+       (fault? "a;x=-.5" p 0 100 2 16 -7 4) (fault? "a;x=:Y:" p 0 100 2 16 -7 4)
+       (fault? "a;x=@1.5" p 0 100 2 16 -7 4) (fault? "a;x=%\"%ff\"" p 0 100 2 16 -7 6)
+       (fault? "a;x=%\"%c3\"" p 0 100 2 16 -7 9)))
+;; Check the three-hop example and its ttl extraction.
+(def- iterators? () -> bool
+  (let* ((s " \tExampleCache; hit; ttl=376\t, \"EdgeCache\"; fwd=stale; fwd-status=504; ttl=-412 , OriginCache; fwd=uri-miss; collapsed; stored") (p 3) (e (fx+ p (len s))) (b (wire s p))
+         (m (cs/cache-status-validate-into b p e 7 (len s) 5 16 (i64-vec-make 7 88)))
+         (a (cs/cache-status-next-hop-into b p e 7 16 (i64-vec-make 14 88)))
+         (b1 (cs/cache-status-next-hop-into b (cs/cache-status-hop-ref a 12) e 7 16 (i64-vec-make 13 88)))
+         (b2 (cs/cache-status-next-hop-into b (cs/cache-status-hop-ref b1 12) e 7 16 (i64-vec-make 13 88)))
+         (b3 (cs/cache-status-next-hop-into b (cs/cache-status-hop-ref b2 12) e 7 16 (i64-vec-make 13 88))))
+    (and (fx= (cs/cache-status-meta-ref m 0) 0) (fx= (cs/cache-status-meta-ref m 1) 3)
+         (fx= (cs/cache-status-meta-ref m 5) 63) (fx= (i64-vec-ref m 6) 88)
+         (fx= (cs/cache-status-hop-ref a 0) 1) (fx= (cs/cache-status-hop-ref a 1) 5)
+         (fx= (cs/cache-status-hop-ref a 2) 17) (fx= (cs/cache-status-hop-ref a 3) 1)
+         (fx= (cs/cache-status-hop-ref a 4) 376) (fx= (cs/cache-status-hop-ref a 5) -1)
+         (fx= (cs/cache-status-hop-ref a 6) 0) (fx= (cs/cache-status-hop-ref a 7) -1)
+         (fx= (cs/cache-status-hop-ref b1 0) 1) (fx= (cs/cache-status-hop-ref b1 3) 1)
+         (fx= (cs/cache-status-hop-ref b1 4) -412)
+         (fx= (cs/cache-status-hop-ref b2 0) 1) (fx= (cs/cache-status-hop-ref b2 3) 0)
+         (fx= (cs/cache-status-hop-ref b3 0) 0) (fx= (cs/cache-status-hop-ref b3 12) e))))
+;; Check signed ttl extraction with last wins.
+(def- ttl? ((s str) (f i64) (has i64) (val i64)) -> bool
+  (let ((m (cs/cache-status-next-hop-into (wire s 2) 2 (fx+ 2 (len s)) f 16 (i64-vec-make 13 88))))
+    (and (fx= (cs/cache-status-hop-ref m 0) 1) (fx= (cs/cache-status-hop-ref m 3) has)
+         (fx= (cs/cache-status-hop-ref m 4) val) (fx= (cs/cache-status-hop-ref m 5) -1))))
+;; Lenient empty slots, last-wins duplicates and exact RFC type checks.
+(def- policies? () -> bool
+  (let* ((s ", , a;detail=first;detail=second,,b;ttl=1;ttl=22, ,") (e (fx+ 2 (len s))) (b (wire s 2))
+         (m (cs/cache-status-validate-into b 2 e 0 (len s) 2 16 (i64-vec-make 6 88)))
+         (e0 (cs/cache-status-validate-into (wire " \t" 2) 2 4 7 2 0 0 (i64-vec-make 6 88))))
+    (and (fx= (cs/cache-status-meta-ref m 0) 0) (fx= (cs/cache-status-meta-ref m 1) 2)
+         (fx= (cs/cache-status-meta-ref m 5) 136) (fx= (cs/cache-status-meta-ref e0 0) 0)
+         (fx= (cs/cache-status-meta-ref e0 1) 0) (fx= (cs/cache-status-meta-ref e0 2) -1)
+         (fx= (cs/cache-status-meta-ref e0 3) -1) (fx= (cs/cache-status-meta-ref e0 4) 4)
+         (fx= (cs/cache-status-meta-ref e0 5) 0)
+         (ttl? "a;ttl=376" 0 1 376) (ttl? "a;ttl=-412" 0 1 -412) (ttl? "a;ttl=-0" 0 1 0)
+         (ttl? "a;ttl=999999999999999" 0 1 999999999999999)
+         (ttl? "a;ttl=-999999999999999" 0 1 -999999999999999)
+         (ttl? "a;ttl=1;ttl=22" 0 1 22) (ttl? "a;ttl=-0;ttl=-412" 0 1 -412)
+         (ttl? "a;ttl=0" 0 1 0) (ttl? "a;ttlx=1" 0 0 -1)
+         (ttl? "a;detail=tok" 0 0 -1)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;ttl=1.5" 0) 0 9 0 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;hit" 0) 0 5 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;hit=?1" 0) 0 8 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;hit=?0" 0) 0 8 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;stored" 0) 0 8 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;collapsed" 0) 0 11 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;hit;fwd=miss" 0) 0 14 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;hit=1" 0) 0 7 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd=BYPASS" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd=bypass" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd=uri-miss" 0) 0 14 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd=stale;fwd-status=504" 0) 0 26 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd-status=200" 0) 0 16 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd-status=99" 0) 0 15 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;fwd-status=600" 0) 0 16 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;key=\"k\"" 0) 0 9 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;key=k" 0) 0 7 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=\"d\"" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=tok" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=foo/bar:baz" 0) 0 20 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a/b:c;hit" 0) 0 9 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=a/b:c" 0) 0 9 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "\"cache.example\";hit" 0) 0 19 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=first;detail=second" 0) 0 28 0 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=1;x=2" 0) 0 9 0 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=1;x=2" 0) 0 9 4 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=1.5" 0) 0 7 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=:aGk=:" 0) 0 10 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;x=?1" 0) 0 6 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=123" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0)
+         (fx< (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire "a;detail=1.5" 0) 0 12 7 100 5 16 (i64-vec-make 6 0)) 0) 0))))
+;; Status of one field at a nonzero offset, with room for every case below.
+(def- rc? ((s str) (rc i64)) -> bool
+  (fx= (cs/cache-status-meta-ref (cs/cache-status-validate-into (wire s 2) 2 (fx+ 2 (len s)) 0 500 8 16 (i64-vec-make 6 88)) 0) rc))
+;; Accepted field.
+(def- ok? ((s str)) -> bool (rc? s 0))
+;; Decimals need a digit on both sides of the dot, and -0.0 is signed zero.
+(def- decimals? () -> bool
+  (and (ok? "a;x=0.5") (ok? "a;x=-0.5") (ok? "a;x=-0.0") (ok? "a;x=0.0")
+       (ok? "a;x=123456789012.123") (ok? "a;x=-123456789012.123") (ok? "a;x=0002.500")
+       (ok? "a;x=1.230") (ok? "a;x=999999999999999") (ok? "a;x=-999999999999999")
+       (ok? "a;x=0") (ok? "a;x=-0") (ok? "a;x=0002") (ok? "a;x=-01.334")
+       (rc? "a;x=.5" -7) (rc? "a;x=-.5" -7) (rc? "a;x=1." -7) (rc? "a;x=-0." -7)
+       (rc? "a;x=1.1234" -7) (rc? "a;x=123456789012.1234" -7)
+       (rc? "a;x=1234567890123.1" -7) (rc? "a;x=-1234567890123.1" -7)
+       (rc? "a;x=1234567890123456" -7) (rc? "a;x=-" -7) (rc? "a;x=--1" -7)
+       (rc? "a;x=-. " -7) (rc? "a;x=+1.5" -7) (rc? "a;x=1..2" -7)
+       (rc? "a;x=1.2.3" -6) (rc? "a;x=1e3" -6) (rc? "a;ttl=-.5" -7)))
+;; Byte Sequences must decode, although omitted padding and pad bits pass.
+(def- byteseqs? () -> bool
+  (and (ok? "a;x=::") (ok? "a;x=:YQ==:") (ok? "a;x=:YWI=:") (ok? "a;x=:YWJj:")
+       (ok? "a;x=:YQ:") (ok? "a;x=:YWI:") (ok? "a;x=:aGVsbG8=:") (ok? "a;x=:aGVsbG8:")
+       (ok? "a;x=:YWJjZA==:") (ok? "a;x=:YWJjZA:") (ok? "a;x=:YWJjZGU=:")
+       (ok? "a;x=:YWJjZGU:") (ok? "a;x=:+/+/:") (ok? "a;x=:////:")
+       (ok? "a;x=:AAAAAA:") (ok? "a;x=:AAAAAAA:") (ok? "a;x=:AAAAAAAA:")
+       (ok? "a;x=:YR==:") (ok? "a;x=:YR:") (ok? "a;x=:YWJ=:") (ok? "a;x=:YWJ:")
+       (rc? "a;x=:Y:" -7) (rc? "a;x=:YWJjY:" -7) (rc? "a;x=:YQ=:" -7)
+       (rc? "a;x=:YWI==:" -7) (rc? "a;x=:YWJjYQ=:" -7) (rc? "a;x=:Y===:" -7)
+       (rc? "a;x=:====:" -7) (rc? "a;x=:===:" -7) (rc? "a;x=:==:" -7)
+       (rc? "a;x=:=:" -7) (rc? "a;x=:Y=Q=:" -7) (rc? "a;x=:YQ==a:" -7)
+       (rc? "a;x=:YQ==YQ==:" -7) (rc? "a;x=:Y@==:" -7) (rc? "a;x=:Y-Q==:" -7)
+       (rc? "a;x=:Y_Q==:" -7) (rc? "a;x=:Y Q==:" -7) (rc? "a;x=:YQ==" -7)
+       (rc? "a;x=:YQ== :" -7) (rc? "a;detail=:YQ==:" -7)))
+;; SP follows a semicolon in parameters and never precedes one.
+(def- spacing? () -> bool
+  (and (ok? "ExampleCache; hit; fwd=miss") (ok? "ExampleCache;hit;fwd=miss")
+       (ok? "a;  hit;   fwd=miss") (ok? "a;hit , b;hit") (ok? "a;hit\t, b;hit")
+       (ok? "a , b") (ok? "a;hit ") (ok? "a;hit\t") (ok? " \ta;hit; ttl=1 \t")
+       (ok? "\"Edge\"; hit; ttl=-1") (ok? "a;x=1; y=2, b; z=3")
+       (rc? "ExampleCache ;hit" -6) (rc? "ExampleCache;hit ;fwd=miss" -6)
+       (rc? "a\t;hit" -6) (rc? "a;hit\t;fwd=miss" -6) (rc? "a \t;hit" -6)
+       (rc? "a;hit \t ;fwd=miss" -6) (rc? "\"Edge\" ;hit" -6)
+       (rc? "a;x=1 ;y=2" -6) (rc? "a;x=1, b ;hit" -6) (rc? "a;\thit" -6)
+       (rc? "a; hit =?1" -6) (rc? "a;hit= ?1" -7)
+       (rc? "(a b) ;k=v" -6) (rc? "(a ;k=v)" -6) (rc? "(a b);k=v" -6)))
+;; Dates are Integers, and Display Strings carry strict UTF-8 octets.
+(def- dates-displays? () -> bool
+  (and (ok? "a;x=@1659578233") (ok? "a;x=@0") (ok? "a;x=@-0") (ok? "a;x=@0001")
+       (ok? "a;x=@-62135596800") (ok? "a;x=@253402214400")
+       (ok? "a;x=@999999999999999") (ok? "a;x=@-999999999999999")
+       (rc? "a;x=@1.5" -7) (rc? "a;x=@1." -7) (rc? "a;x=@.5" -7) (rc? "a;x=@-.5" -7)
+       (rc? "a;x=@" -7) (rc? "a;x=@-" -7) (rc? "a;x=@--1" -7) (rc? "a;x=@a" -7)
+       (rc? "a;x=@+1" -7) (rc? "a;x=@1234567890123456" -7)
+       (rc? "a;x=@1234567890123.1" -7) (rc? "a;x=@1.1234" -7) (rc? "a;x=@1junk" -6)
+       (rc? "a;ttl=@1" -7) (rc? "a;detail=@1" -7)
+       (ok? "a;x=%\"hello\"") (ok? "a;x=%\"\"")
+       (ok? "a;x=%\"This is intended for display to %c3%bcsers.\"")
+       (ok? "a;x=%\"%e2%82%ac\"") (ok? "a;x=%\"%f0%9f%98%80\"") (ok? "a;x=%\"%41\"")
+       (ok? "a;x=%\"%00%1f%7f\"") (ok? "a;x=%\"%22%25%5c\"") (ok? "a;x=%\"\\a\"")
+       (ok? "a;x=%\"a\\b\"") (ok? "a;x=%\"%c2%80%df%bf\"")
+       (ok? "a;x=%\"%e0%a0%80%ed%9f%bf%ee%80%80%ef%bf%bf\"")
+       (ok? "a;x=%\"%f0%90%80%80%f4%8f%bf%bf\"")
+       (rc? "a;x=%\"%C3%bc\"" -7) (rc? "a;x=%\"%c3%BC\"" -7) (rc? "a;x=%\"%ff\"" -7)
+       (rc? "a;x=%\"%80\"" -7) (rc? "a;x=%\"%c0%80\"" -7) (rc? "a;x=%\"%c1%bf\"" -7)
+       (rc? "a;x=%\"%e0%9f%bf\"" -7) (rc? "a;x=%\"%ed%a0%80\"" -7)
+       (rc? "a;x=%\"%f0%8f%bf%bf\"" -7) (rc? "a;x=%\"%f4%90%80%80\"" -7)
+       (rc? "a;x=%\"%f5%80%80%80\"" -7) (rc? "a;x=%\"%c3\"" -7)
+       (rc? "a;x=%\"%e2%82\"" -7) (rc? "a;x=%\"%f0%9f%98\"" -7)
+       (rc? "a;x=%\"%c3a\"" -7) (rc? "a;x=%\"%c3%22\"" -7) (rc? "a;x=%\"%4\"" -7)
+       (rc? "a;x=%\"%zz\"" -7) (rc? "a;x=%\"%4g\"" -7) (rc? "a;x=%\"%4A\"" -7) (rc? "a;x=%\"%4F\"" -7)
+       (rc? "a;x=%\"%e2%82%41\"" -7) (rc? "a;x=%\"%f0%9f%98%41\"" -7)
+       (rc? "a;x=%\"%e2%82%ff\"" -7) (rc? "a;x=%\"%f0%9f%41%80\"" -7) (rc? "a;x=%x" -7)
+       (rc? "a;x=%\"open" -7) (rc? "a;x=%\"a\tb\"" -7) (rc? "a;x=%\"a\\\"b\"" -6)
+       (rc? "a;detail=%\"x\"" -7) (rc? "a;key=%\"x\"" -7)))
+;; Parameter cursor status and position, at a nonzero source offset.
+(def- param-rc? ((s str) (rc i64) (at i64)) -> bool
+  (let ((m (cs/cache-status-next-param-into (wire s 2) 2 (fx+ 2 (len s)) 0 (i64-vec-make 7 88))))
+    (and (fx= (cs/cache-status-param-ref m 0) rc) (fx= (cs/cache-status-param-ref m 6) (fx+ 2 at)))))
+;; Iterators and emitters enforce the same semicolon and value rules.
+(def- cursor-rules? () -> bool
+  (let* ((s "a;x=:YQ:;y=%\"%c3%bc\";z=@-1") (b (wire s 2)) (e (fx+ 2 (len s)))
+         (out (cs/cache-status-emit-hop-into b 2 e 0 16 (u8-vec-make 40 165) 1 33)))
+    (and (param-rc? " ;hit" -6 1) (param-rc? "\t;hit" -6 1)
+         (param-rc? ";hit ;fwd=miss" -6 5) (param-rc? ";hit\t;fwd=miss" -6 5)
+         (param-rc? "; hit; fwd=miss" 1 5) (param-rc? " " 0 1) (param-rc? "\t" 0 1)
+         (param-rc? ";hit " 1 4) (param-rc? ";hit\t" 1 4)
+         (param-rc? ";x=-.5" -7 3) (param-rc? ";x=:Y:" -7 3)
+         (param-rc? ";x=@1.5" -7 3) (param-rc? ";x=%\"%ff\"" -7 5)
+         (fx= (cs/cache-status-hop-wire-size (wire "a ;hit" 0) 0 6 0 16) -6)
+         (fx= (cs/cache-status-hop-wire-size (wire "a;hit ;x=1" 0) 0 10 0 16) -6)
+         (fx= (cs/cache-status-hop-wire-size (wire "a; hit" 0) 0 6 0 16) 5)
+         (fx= (cs/cache-status-param-wire-size (wire ";x=:YQ=:" 0) 0 8 0) -7)
+         (fx= (cs/cache-status-hop-wire-size b 2 e 0 16) (len s))
+         (matches? out 1 s 0) (fx= (u8-vec-ref out 0) 165))))
+;; Exact validator spans, detail quoting, and every diagnostic label.
+(def- metadata? () -> bool
+  (let* ((s " \ta;detail=\"d\";ttl=3, b;detail=tok") (b (wire s 2)) (e (fx+ 2 (len s)))
+         (m (cs/cache-status-validate-into b 2 e 7 500 8 16 (i64-vec-make 6 88)))
+         (a (cs/cache-status-next-hop-into b 2 e 7 16 (i64-vec-make 13 88)))
+         (c (cs/cache-status-next-hop-into b (cs/cache-status-hop-ref a 12) e 7 16 (i64-vec-make 13 88))))
+    (and (fx= (cs/cache-status-meta-ref m 0) 0) (fx= (cs/cache-status-meta-ref m 1) 2)
+         (fx= (cs/cache-status-meta-ref m 2) 4) (fx= (cs/cache-status-meta-ref m 3) 22)
+         (fx= (cs/cache-status-meta-ref m 4) e) (fx= (cs/cache-status-meta-ref m 5) 136)
+         (fx= (cs/cache-status-hop-ref a 6) 1) (fx= (cs/cache-status-hop-ref a 7) 13)
+         (fx= (cs/cache-status-hop-ref a 8) 16) (fx= (cs/cache-status-hop-ref a 9) 1)
+         (fx= (cs/cache-status-hop-ref a 10) 5) (fx= (cs/cache-status-hop-ref a 11) 22)
+         (fx= (cs/cache-status-hop-ref a 12) 23) (fx= (cs/cache-status-hop-ref c 1) 24)
+         (fx= (cs/cache-status-hop-ref c 7) 33) (fx= (cs/cache-status-hop-ref c 8) 36)
+         (fx= (cs/cache-status-hop-ref c 9) 0)
+         (equal (cs/cache-status-err-msg 0) "ok") (equal (cs/cache-status-err-msg 1) "item")
+         (equal (cs/cache-status-err-msg -1) "bad arguments")
+         (equal (cs/cache-status-err-msg -2) "length limit")
+         (equal (cs/cache-status-err-msg -3) "hop limit")
+         (equal (cs/cache-status-err-msg -4) "parameter limit")
+         (equal (cs/cache-status-err-msg -5) "empty list element")
+         (equal (cs/cache-status-err-msg -6) "invalid name or separator")
+         (equal (cs/cache-status-err-msg -7) "invalid value")
+         (equal (cs/cache-status-err-msg -8) "invalid ttl")
+         (equal (cs/cache-status-err-msg -9) "ttl overflow")
+         (equal (cs/cache-status-err-msg -10) "duplicate parameter")
+         (equal (cs/cache-status-err-msg -11) "insufficient destination room")
+         (equal (cs/cache-status-err-msg -12) "unknown status"))))
+;; Valid-looking ";" bytes before the slice and a valid hit/key tail after
+;; it expose any iterator that reads or resumes outside its bounds.
+(def- param-wire ((s str) (p i64)) -> u8-vec
+  (put ";hit;key=\"z\"" 0 (fx+ p (len s))
+       (put s 0 p (u8-vec-make (fx+ (fx+ p (len s)) 12) 59))))
+;; Pin all seven parameter slots plus the untouched workspace tail. The
+;; expected order is rc, name span, value span, quoted flag and next cursor.
+(def- param-vec? ((m &i64-vec) (rc i64) (ns i64) (ne i64) (vs i64) (ve i64) (q i64) (nxt i64)) -> bool
+  (and (fx= (cs/cache-status-param-ref m 0) rc) (fx= (cs/cache-status-param-ref m 1) ns)
+       (fx= (cs/cache-status-param-ref m 2) ne) (fx= (cs/cache-status-param-ref m 3) vs)
+       (fx= (cs/cache-status-param-ref m 4) ve) (fx= (cs/cache-status-param-ref m 5) q)
+       (fx= (cs/cache-status-param-ref m 6) nxt) (fx= (i64-vec-ref m 7) 88)))
+;; Run one parameter step and pin every slot it returns.
+(def- param-slots? ((b &u8-vec) (pos i64) (e i64) (f i64) (rc i64) (ns i64) (ne i64) (vs i64) (ve i64) (q i64) (nxt i64)) -> bool
+  (param-vec? (cs/cache-status-next-param-into b pos e f (i64-vec-make 8 88)) rc ns ne vs ve q nxt))
+
+;; Quoted spans keep separators, escapes and both quotes; empty and blank strings differ.
+;; Trailing OWS and the next hop sit outside the parameter end.
+(def- params-quoted? () -> bool
+  (let* ((s "Cache; detail=\"a;\\\"\\\\,b\";  key=\"\";x=\" \";w=\"\\\\\";v=\"\\\"\";y=\"z\" \t, b;hit") (b (param-wire s 7)) (e (fx+ 7 (len s)))
+         (h (cs/cache-status-next-hop-into b 7 e 7 16 (i64-vec-make 13 88))) (he (cs/cache-status-hop-ref h 11)))
+    (and (fx= (cs/cache-status-hop-ref h 0) 1) (fx= (cs/cache-status-hop-ref h 10) 12) (fx= he 66) (fx= e 75)
+         (param-slots? b 12 he 7 1 14 20 21 31 1 31)
+         (param-slots? b 31 he 7 1 34 37 38 40 1 40)
+         (param-slots? b 40 he 7 1 41 42 43 46 1 46)
+         (param-slots? b 46 he 7 1 47 48 49 53 1 53)
+         (param-slots? b 53 he 7 1 54 55 56 60 1 60)
+         (param-slots? b 60 he 7 1 61 62 63 66 1 66)
+         (param-slots? b 66 he 7 0 -1 -1 -1 -1 -1 66))))
+
+;; Every unquoted item type, plus key, at an exact slice end with a valid sentinel tail.
+;; A Display String is not a quoted string, so its inner quotes stay unquoted.
+(def- params-unquoted? () -> bool
+  (let* ((s "a;fwd=bypass; x1=toKen/foo:bar;ttl=-412;  x2=-0.0;x3=?0;x4=?1;x5=:aGk=:;x6=@-62135596800;x7=%\"a%c3%bc\";  key=\"k1\";detail=tok;fwd-status=504;x8=::;x9=%\"\";x10=999999999999999") (b (param-wire s 5)) (e (fx+ 5 (len s)))
+         (h (cs/cache-status-next-hop-into b 5 e 7 16 (i64-vec-make 13 88))) (he (cs/cache-status-hop-ref h 11)))
+    (and (fx= (cs/cache-status-hop-ref h 0) 1) (fx= (cs/cache-status-hop-ref h 10) 6) (fx= he 177) (fx= e 177)
+         (param-slots? b 6 he 7 1 7 10 11 17 0 17)
+         (param-slots? b 17 he 7 1 19 21 22 35 0 35)
+         (param-slots? b 35 he 7 1 36 39 40 44 0 44)
+         (param-slots? b 44 he 7 1 47 49 50 54 0 54)
+         (param-slots? b 54 he 7 1 55 57 58 60 0 60)
+         (param-slots? b 60 he 7 1 61 63 64 66 0 66)
+         (param-slots? b 66 he 7 1 67 69 70 76 0 76)
+         (param-slots? b 76 he 7 1 77 79 80 93 0 93)
+         (param-slots? b 93 he 7 1 94 96 97 107 0 107)
+         (param-slots? b 107 he 7 1 110 113 114 118 1 118)
+         (param-slots? b 118 he 7 1 119 125 126 129 0 129)
+         (param-slots? b 129 he 7 1 130 140 141 144 0 144)
+         (param-slots? b 144 he 7 1 145 147 148 150 0 150)
+         (param-slots? b 150 he 7 1 151 153 154 157 0 157)
+         (param-slots? b 157 he 7 1 158 161 162 177 0 177)
+         (param-slots? b 177 he 7 0 -1 -1 -1 -1 -1 177))))
+
+;; Bare Boolean and extension parameters have an empty value span at name end, including a
+;; star key and a bare parameter at the exact end.
+(def- params-bare? () -> bool
+  (let* ((s "a;fwd=bypass;collapsed; hit;stored;ext;*x;x=?0;last") (b (param-wire s 11)) (e (fx+ 11 (len s)))
+         (h (cs/cache-status-next-hop-into b 11 e 7 16 (i64-vec-make 13 88))) (he (cs/cache-status-hop-ref h 11)))
+    (and (fx= (cs/cache-status-hop-ref h 0) 1) (fx= (cs/cache-status-hop-ref h 10) 12) (fx= he 62) (fx= e 62)
+         (param-slots? b 12 he 7 1 13 16 17 23 0 23)
+         (param-slots? b 23 he 7 1 24 33 33 33 0 33)
+         (param-slots? b 33 he 7 1 35 38 38 38 0 38)
+         (param-slots? b 38 he 7 1 39 45 45 45 0 45)
+         (param-slots? b 45 he 7 1 46 49 49 49 0 49)
+         (param-slots? b 49 he 7 1 50 52 52 52 0 52)
+         (param-slots? b 52 he 7 1 53 54 55 57 0 57)
+         (param-slots? b 57 he 7 1 58 62 62 62 0 62)
+         (param-slots? b 62 he 7 0 -1 -1 -1 -1 -1 62))))
+
+;; Feed each returned cursor into the next call. Parameter iteration itself does not reject
+;; duplicates, even under the no-duplicates flag.
+(def- params-chain? () -> bool
+  (let* ((s "a;x=1;x=\"q\";key=\"a\";key=\"\"") (b (param-wire s 9)) (e (fx+ 9 (len s)))
+         (h (cs/cache-status-next-hop-into b 9 e 0 16 (i64-vec-make 13 88))) (he (cs/cache-status-hop-ref h 11))
+         (m0 (cs/cache-status-next-param-into b (cs/cache-status-hop-ref h 10) he 4 (i64-vec-make 8 88)))
+         (m1 (cs/cache-status-next-param-into b (cs/cache-status-param-ref m0 6) he 4 (i64-vec-make 8 88)))
+         (m2 (cs/cache-status-next-param-into b (cs/cache-status-param-ref m1 6) he 4 (i64-vec-make 8 88)))
+         (m3 (cs/cache-status-next-param-into b (cs/cache-status-param-ref m2 6) he 4 (i64-vec-make 8 88)))
+         (m4 (cs/cache-status-next-param-into b (cs/cache-status-param-ref m3 6) he 4 (i64-vec-make 8 88))))
+    (and (fx= (cs/cache-status-hop-ref h 0) 1) (fx= (cs/cache-status-hop-ref h 10) 10) (fx= he 35) (fx= e 35)
+         (param-vec? m0 1 11 12 13 14 0 14)
+         (param-vec? m1 1 15 16 17 20 1 20)
+         (param-vec? m2 1 21 24 25 28 1 28)
+         (param-vec? m3 1 29 32 33 35 1 35)
+         (param-vec? m4 0 -1 -1 -1 -1 -1 35))))
+
+;; One direct parameter slice at offset 6, with the same sentinel tail.
+(def- param-case? ((s str) (pos i64) (f i64) (rc i64) (nxt i64)) -> bool
+  (param-slots? (param-wire s 6) pos (fx+ 6 (len s)) f rc -1 -1 -1 -1 -1 nxt))
+;; End and error steps clear slots 1..5; only rc and the fault or end cursor
+;; remain. Bad flags and a cursor past the end keep the cursor at -1.
+(def- params-cleared? () -> bool
+  (and (param-case? "" 6 0 0 6) (param-case? " \t" 6 0 0 8)
+       (param-case? " ;hit" 6 0 -6 7) (param-case? ";9x=1" 6 0 -6 7)
+       (param-case? ";key" 6 0 -7 7) (param-case? ";key=k" 6 0 -7 11)
+       (param-case? ";x=1junk" 6 0 -6 10) (param-case? ";hit ;x=1" 6 0 -6 11)
+       (param-case? ";x=" 6 0 -7 9) (param-case? ";hit" 6 8 -1 -1)
+       (param-case? ";hit" 11 0 -1 -1)))
+;; Exact flags_seen at a nonzero offset, not just one bit in isolation.
+(def- seen? ((s str) (f i64) (seen i64)) -> bool
+  (let ((m (cs/cache-status-validate-into (param-wire s 7) 7 (fx+ 7 (len s)) f 500 8 16 (i64-vec-make 7 88))))
+    (and (fx= (cs/cache-status-meta-ref m 0) 0) (fx= (cs/cache-status-meta-ref m 5) seen)
+         (fx= (cs/cache-status-meta-ref m 4) (fx+ 7 (len s))) (fx= (i64-vec-ref m 6) 88))))
+;; The key bit (64) is set only by a real key, wherever it appears, and
+;; duplicate keys keep it set once. Every other key value type is refused.
+(def- key-flags? () -> bool
+  (and (fx= (cs/FLAG-NONE) 0) (fx= (cs/FLAG-STRICT-LIST) 1)
+       (fx= (cs/FLAG-STRICT-TTL) 2) (fx= (cs/FLAG-NO-DUPLICATES) 4)
+       (fx= (cs/MAX-PARAMS) 16)
+       (seen? "a;key=\"k\"" 0 64) (seen? "a;hit;ttl=1" 0 9)
+       (seen? "a;hit;fwd=miss;fwd-status=200;ttl=1;stored;collapsed;key=\"k\";detail=tok" 7 255)
+       (seen? "a;hit;fwd=miss;fwd-status=200;ttl=1;stored;collapsed;detail=tok" 7 191)
+       (seen? "a;hit,b;key=\"\"" 7 65) (seen? "a;key=\"a\";key=\"\"" 0 64)
+       (seen? "a;ke=\"x\";keyx=\"x\";*key=\"x\";key-1=\"x\";kkey=\"x\"" 7 0)
+       (seen? "a;ext=1" 7 0)
+       (fault? "a;key" 7 0 500 8 16 -7 2) (fault? "a;key=k" 7 0 500 8 16 -7 6)
+       (fault? "a;key=123" 7 0 500 8 16 -7 6) (fault? "a;key=1.5" 7 0 500 8 16 -7 6)
+       (fault? "a;key=?1" 7 0 500 8 16 -7 6) (fault? "a;key=?0" 7 0 500 8 16 -7 6)
+       (fault? "a;key=:YQ==:" 7 0 500 8 16 -7 6) (fault? "a;key=@1" 7 0 500 8 16 -7 6)
+       (fault? "a;key=%\"x\"" 7 0 500 8 16 -7 6)
+       (fault? "a;key=\"a\";key=\"b\"" 7 4 500 8 16 -10 10)
+       (fault? "a;KEY=\"k\"" 7 0 500 8 16 -6 2)))
+;; Canonical output is exact, leaves canaries and agrees with both size checks.
+(def- emitters? () -> bool
+  (let* ((s " \tCache;ext=toKen;detail=\"a;\\\"\\\\\" \t") (p 3) (e (fx+ p (len s))) (b (wire s p))
+         (want "Cache;ext=toKen;detail=\"a;\\\"\\\\\"") (n (len want)) (wp 2) (room (fx+ wp n))
+         (out (cs/cache-status-emit-hop-into b p e 7 16 (u8-vec-make (fx+ room 2) 165) wp room))
+         (par (wire " \t;  detail=\"a;\\\"\\\\\" \t" 4)) (pe (fx- (u8-vec-len par) 4))
+         (pa (cs/cache-status-emit-param-into par 4 pe 7 (u8-vec-make 24 165) wp 18)))
+    (and (fx= (cs/cache-status-hop-wire-size b p e 7 16) n)
+         (fx= (cs/cache-status-emit-hop-check b p e 7 16 wp room) n)
+         (fx= (cs/cache-status-emit-hop-check b p e 7 16 wp (fx- room 1)) -11)
+         (fx= (cs/cache-status-emit-hop-check b p e 7 16 5 4) -1)
+         (matches? out wp want 0) (fx= (u8-vec-ref out 1) 165) (fx= (u8-vec-ref out room) 165)
+         (fx= (cs/cache-status-param-wire-size par 4 pe 7) 16)
+         (fx= (cs/cache-status-emit-param-check par 4 pe 7 wp 18) 16)
+         (fx= (cs/cache-status-emit-param-check par 4 pe 7 wp 17) -11)
+         (fx= (cs/cache-status-emit-param-check par 4 pe 7 -1 14) -1)
+         (matches? pa wp ";detail=\"a;\\\"\\\\\"" 0) (fx= (u8-vec-ref pa 1) 165) (fx= (u8-vec-ref pa 18) 165)
+         (canaries? (cs/cache-status-emit-param-into par 4 pe 7 (u8-vec-make 20 165) wp 15) 0)
+         (canaries? (cs/cache-status-emit-param-into par 4 pe 7 (u8-vec-make 20 165) wp 21) 0)
+         (canaries? (cs/cache-status-emit-hop-into b p e 7 16 (u8-vec-make room 165) wp (fx- room 1)) 0)
+         (canaries? (cs/cache-status-emit-hop-into b p e 7 16 (u8-vec-make room 165) wp (fx+ room 1)) 0)
+         (canaries? (cs/cache-status-emit-hop-into b -1 e 7 16 (u8-vec-make room 165) wp room) 0)
+         (canaries? (cs/cache-status-emit-param-into par 4 (fx- pe 4) 7 (u8-vec-make 20 165) wp 20) 0)
+         (fx= (cs/cache-status-hop-wire-size (wire "a,b" 0) 0 3 0 16) -6)
+         (fx= (cs/cache-status-param-wire-size (wire ";a=b;c=d" 0) 0 8 0) -6)
+         (fx= (cs/cache-status-hop-wire-size (wire "a;hit=?1" 0) 0 8 7 16) 5)
+         (matches? (cs/cache-status-emit-hop-into (wire "a;hit=?1" 0) 0 8 7 16 (u8-vec-make 10 165) 0 5) 0 "a;hit" 0))))
+
+;; Token and key first predicates for the exhaustive sweep.
+(def- tok-first? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 42)))
+(def- tok-rest? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+      (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43)
+      (fx= b 45) (fx= b 46) (fx= b 58) (fx= b 47) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+(def- key-first? ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (fx= b 42)))
+(def- key-rest? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95) (fx= b 45) (fx= b 46) (fx= b 42)))
+(def- string-byte? ((b i64)) -> bool
+  (or (and (fx>= b 32) (fx<= b 33)) (and (fx>= b 35) (fx<= b 91)) (and (fx>= b 93) (fx<= b 126))))
+;; Mutate every byte at each lexical border at a nonzero source offset.
+(def- byte-case? ((c i64) (s str) (p i64) (rc i64) (off i64)) -> bool
+  (let* ((e (fx+ (len s) 2)) (b (u8-vec-set (put s 0 2 (u8-vec-make (fx+ e 3) 120)) p c))
+         (m (cs/cache-status-validate-into b 2 e 7 100 5 16 (i64-vec-make 6 -1))))
+    (and (fx= (cs/cache-status-meta-ref m 0) rc) (fx= (cs/cache-status-meta-ref m 4) (if (fx= rc 0) e off)))))
+;; Exhaustive sweep with strict RFC 9651 token, key and string rules.
+(def- bytes? ((c i64)) -> bool
+  (if (fx= c 256) t
+    (let* ((tf (tok-first? c)) (kf (key-first? c)) (sb (string-byte? c))
+           (sp (or (fx= c 9) (fx= c 32))) (dg (and (fx>= c 48) (fx<= c 57))))
+      (and (byte-case? c "Xz" 2 (cond ((or tf sp) 0) ((fx= c 44) -5) ((fx= c 34) -7) (t -6))
+             (if (fx= c 34) 4 2))
+           (byte-case? c "m;x=v" 4 (if kf 0 -6) (if (fx= c 32) 5 4))
+           (byte-case? c "mX" 3 (cond ((or (tok-rest? c) sp) 0) ((fx= c 44) -5) (t -6))
+             (if (fx= c 59) 4 3))
+           (byte-case? c "m;aX" 5 (cond ((or (key-rest? c) sp) 0) ((fx= c 44) -5) ((fx= c 61) -7) (t -6))
+             (if (or (fx= c 59) (fx= c 61)) 6 5))
+           (byte-case? c "m;k=X" 6 (if (or tf dg) 0 -7) (if (or (fx= c 34) (fx= c 58)) 7 6))
+           (byte-case? c "m;k=\"X\"" 7 (cond ((fx= c 34) -6) ((not sb) -7) (t 0))
+             (cond ((fx= c 34) 8) ((fx= c 92) 9) (t 7)))
+           (byte-case? c "m;k=\"\\X\"" 8 (if (or (fx= c 34) (fx= c 92)) 0 -7) 8)
+           (bytes? (fx+ c 1))))))
+
+;; Store raw foreign i64 values; the checked readers must not box these words.
+(def- poison ((n i64) (i i64) (v !i64-vec)) -> !i64-vec
+  (if (fx= i n) v
+    (poison n (fx+ i 1)
+      (cond ((fx= (fxmod i 4) 0) (i64-vec-set v i 9223372036854775807))
+            ((fx= (fxmod i 4) 1) (i64-vec-set v i -9223372036854775808))
+            ((fx= (fxmod i 4) 2) (i64-vec-set v i 1152921504606846976))
+            (t (i64-vec-set v i -1152921504606846977))))))
+;; Check every reader at each valid and invalid index on poison or short vectors.
+(def- raw-readers? ((m &i64-vec) (i i64)) -> bool
+  (or (fx= i 15)
+      (and (fx= (cs/cache-status-meta-ref m i) -1) (fx= (cs/cache-status-hop-ref m i) -1)
+           (fx= (cs/cache-status-param-ref m i) -1) (raw-readers? m (fx+ i 1)))))
+;; Short buffers are untouched for any contents, with no allocation in the API.
+(def- short-work ((b &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (let* (((x !i64-vec) (if (fx< n 6) (cs/cache-status-validate-into b 1 4 7 5 1 16 m) m))
+         ((y !i64-vec) (if (fx< n 7) (cs/cache-status-next-param-into b 1 4 7 x) x)))
+    (cs/cache-status-next-hop-into b 1 4 7 16 y)))
+;; Keep setup allocation identical in the two GC runs, one short size at a time.
+(def- short-runs? ((b &u8-vec) (n i64) (m !i64-vec) (rounds i64)) -> bool
+  (if (fx= rounds 0) t
+    (let (((z !i64-vec) (short-work b n m)))
+      (and (raw-readers? z -1) (or (fx= n 0) (u64= (u64+ (i64-vec-ref z 0) 0) 9223372036854775807))
+           (short-runs? b n z (fx- rounds 1))))))
+;; Exercise 0..12 slot vectors, not just a representative short workspace.
+(def- all-shorts? ((b &u8-vec) (n i64) (rounds i64)) -> bool
+  (or (fx= n 13) (and (short-runs? b n (poison n 0 (i64-vec-make n 9)) rounds) (all-shorts? b (fx+ n 1) rounds))))
+;; The hot probe includes accepted validation, both iterators, and both writers.
+(def- reuse ((b &u8-vec) (e i64) (n i64) (raw &i64-vec) (m !i64-vec) (a !i64-vec) (p !i64-vec)
+             (d !u8-vec) (score i64)) -> i64
+  (if (fx= n 0) score
+    (let* (((vm !i64-vec) (cs/cache-status-validate-into b 1 e 7 64 10 16 m))
+           ((am !i64-vec) (cs/cache-status-next-hop-into b 1 e 7 16 a))
+           (ps (cs/cache-status-hop-ref am 10))
+           ((pm !i64-vec) (cs/cache-status-next-param-into b ps e 7 p))
+           ((d1 !u8-vec) (cs/cache-status-emit-hop-into b 1 e 7 16 d 0 64)) (first (u8-vec-ref d1 0))
+           ((d2 !u8-vec) (cs/cache-status-emit-param-into b ps (cs/cache-status-param-ref pm 6) 7 d1 0 64)))
+      (if (and (raw-readers? raw -1) (fx= (cs/cache-status-meta-ref vm 0) 0)
+               (fx= (cs/cache-status-hop-ref am 0) 1) (fx= (cs/cache-status-param-ref pm 0) 1)
+               (fx= first 109) (fx= (u8-vec-ref d2 0) 59))
+        (reuse b e (fx- n 1) raw vm am pm d2 (fx+ score 1)) -1))))
+;; Keep the printed result identical so boxing it cannot affect GC comparison.
+(def gc-probe ((n i64)) -> i64
+  (let* ((s "m;ttl=122;detail=\"x,;\"") (b (wire s 1)))
+    (if (and (all-shorts? b 0 n)
+             (fx= n (reuse b (fx+ 1 (len s)) n (poison 13 0 (i64-vec-make 13 0))
+                      (i64-vec-make 6 0) (i64-vec-make 13 0) (i64-vec-make 7 0) (u8-vec-make 64 165) 0))) 0 -1)))
+
+;; Each shape has a changing hop and extension name and a different mix of values.
+(def- shape ((kind i64)) -> str
+  (cond ((fx= kind 0) "m00000;x00000=t;ttl=122;detail=\"a,;b\";")
+        ((fx= kind 1) "m00000;x00000=t;b1=t;c2=t;d3=t;e4=t;f5=t;g6=t;h7=t;i8=t;j9=t;k0=t;l1=t;m2=t;n3=t;o4=t;p5=t;")
+        (t "m00000;x00000=v;detail=\"Pa, b\";ttl=12;extra=tok;")))
+;; Write five decimal bytes without allocating a temporary string.
+(def- digits ((b !u8-vec) (p i64) (n i64) (left i64)) -> !u8-vec
+  (if (fx= left 0) b
+    (digits (u8-vec-set b p (fx+ 48 (fxmod n 10))) (fx- p 1) (fx/ n 10) (fx- left 1))))
+;; Clone a shape, overwriting both names' five digits and the final comma.
+(def- build-shape ((s str) (b !u8-vec) (i i64) (n i64) (p i64)) -> !u8-vec
+  (if (fx= i n) b
+    (let* ((last (fx- (fx+ p (len s)) 1))
+           ((d !u8-vec) (digits (digits (put s 0 p b) (fx+ p 5) i 5) (fx+ p 12) i 5)))
+      (build-shape s (u8-vec-set d last (if (fx= (fx+ i 1) n) 32 44)) (fx+ i 1) n (fx+ last 1)))))
+;; Exercise the standalone iterator and size query on each distinct extension.
+(def- first-param ((b &u8-vec) (start i64) (end i64) (out !i64-vec)) -> !i64-vec
+  (let* (((p !i64-vec) (cs/cache-status-next-param-into b start end 7 out))
+         (next (cs/cache-status-param-ref p 6)))
+    (if (and (fx= (cs/cache-status-param-ref p 0) 1)
+             (fx= (cs/cache-status-param-wire-size b start next 7) 9)) p (i64-vec-set p 0 -1))))
+;; Traverse each hop and use both canonical size checks on real operands.
+(def- walk ((b &u8-vec) (p i64) (e i64) (i i64) (m !i64-vec) (a !i64-vec)) -> i64
+  (let* (((x !i64-vec) (cs/cache-status-next-hop-into b p e 7 16 m)) (rc (cs/cache-status-hop-ref x 0)))
+    (cond ((fx= rc 0) i)
+          ((fx< rc 0) -1)
+          (t (let* ((end (cs/cache-status-hop-ref x 11))
+                    ((q !i64-vec) (first-param b (cs/cache-status-hop-ref x 10) end a)))
+               (if (and (fx= (cs/cache-status-param-ref q 0) 1)
+                        (fx> (cs/cache-status-hop-wire-size b (cs/cache-status-hop-ref x 1) end 7 16) 0))
+                 (walk b (cs/cache-status-hop-ref x 12) e (fx+ i 1) x q) -1))))))
+;; Validate and iterate every distinct hop, including 5,000 in compact Wasm.
+(def scale-shape ((kind i64) (n i64)) -> i64
+  (if (or (fx< n 0) (fx> n 100000)) -1
+    (let* ((s (shape kind)) (e (fx+ 1 (fx* n (len s)))) (b (build-shape s (u8-vec-make (fx+ e 1) 120) 0 n 1))
+           (m (cs/cache-status-validate-into b 1 e 7 (fx- e 1) n 16 (i64-vec-make 6 0))))
+      (if (and (fx= (cs/cache-status-meta-ref m 0) 0) (fx= (cs/cache-status-meta-ref m 1) n))
+        (walk b 1 e 0 (i64-vec-make 13 0) (i64-vec-make 7 0)) -1))))
+;; 10,000 refusals on one MiB must not run a whole-input prepass.
+(def- refuse ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) 10000
+    (let* (((x !i64-vec) (cs/cache-status-validate-into b 1 1048577 7 1048575 100 16 m))
+           (ok (and (fx= (cs/cache-status-meta-ref x 0) -2) (fx= (cs/cache-status-meta-ref x 4) 1)))
+           ((y !i64-vec) (cs/cache-status-validate-into b 1 1048577 7 1048576 100 16 x)))
+      (if (and ok (fx= (cs/cache-status-meta-ref y 0) -6) (fx= (cs/cache-status-meta-ref y 4) 1))
+        (refuse b (fx- n 1) y) -1))))
+;; The timed runner checks the exact checksum and measures wall time.
+(def early-refusals () -> i64
+  (refuse (u8-vec-make 1048578 64) 10000 (i64-vec-make 6 0)))
+
+;; Pure conformance entrypoint shared by native, AArch64 and compact Wasm.
+(def main () -> str
+  (cond ((not (and (faults? 0) (faults? 3))) "FAIL diagnostics")
+        ((not (iterators?)) "FAIL iterators") ((not (policies?)) "FAIL policies")
+        ((not (and (decimals?) (byteseqs?) (spacing?) (dates-displays?) (cursor-rules?) (metadata?))) "FAIL structured items")
+        ((not (and (params-quoted?) (params-unquoted?) (params-bare?) (params-chain?)
+                   (params-cleared?) (key-flags?))) "FAIL parameter slots")
+        ((not (emitters?)) "FAIL emitters") ((not (bytes? 0)) "FAIL byte classes")
+        ((not (fx= (gc-probe 2) 0)) "FAIL workspace")
+        ((not (fx= (scale-shape 0 5000) 5000)) "FAIL distinct hop stress")
+        (t "CACHE_STATUS_CHECKED_OK ALL_TESTS_PASSED")))
