@@ -1,0 +1,256 @@
+(import cose_checked :as cose)
+(import observe :as obs)
+(import str :as s)
+
+;; Bytes of an even-length hex string; each caller passes an exact wire vector.
+(def- hx ((text str)) -> str (s/hex-to-bytes text))
+
+;; One byte repeated n times; builds zero or filler payloads without long literals.
+(def- rep-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; n copies of byte b.
+(def- rep ((b i64) (n i64)) -> str (rep-loop b n (strbuf-new n)))
+
+;; Full Sign1 wires: 64 byte signature, 32 byte Mac0 tag.
+(def- s1ok () -> str (cat (hx "8443A10127A041615840") (rep 1 64)))
+;; Full tagged Sign1 wire.
+(def- s1tag () -> str (cat (hx "D28443A10127A041615840") (rep 1 64)))
+;; Full Mac0 wire: 32 byte tag.
+(def- m0ok () -> str (cat (hx "8443A10105A041615820") (rep 2 32)))
+;; Full tagged Mac0 wire.
+(def- m0tag () -> str (cat (hx "D18443A10105A041615820") (rep 2 32)))
+;; Sign1 wire with a 63 byte signature.
+(def- s1short () -> str (cat (hx "8443A10127A04161583F") (rep 1 63)))
+;; Sign1 wire with a 65 byte signature.
+(def- s1long () -> str (cat (hx "8443A10127A041615841") (rep 1 65)))
+;; Mac0 wire with a 31 byte tag.
+(def- m0short () -> str (cat (hx "8443A10105A04161581F") (rep 2 31)))
+;; Mac0 wire with a 33 byte tag.
+(def- m0long () -> str (cat (hx "8443A10105A041615821") (rep 2 33)))
+;; Sign1 wire with a trailing byte.
+(def- s1trail () -> str (cat (hx "8443A10127A041615840") (rep 1 64) (hx "AA")))
+;; Sign1 wire with an unsigned first protected item.
+(def- s1noprot () -> str (cat (hx "840127A041615840") (rep 1 64)))
+;; Sign1 wire with a two byte payload.
+(def- s1pay2 () -> str (cat (hx "8443A10127A04261625840") (rep 1 64)))
+
+;; Run the Sign1 validator over an interior slice and print the status and each meta slot.
+(def- v1 ((tag str) (wire str) (sp i64) (flags i64) (mask i64) (maxp i64) (slots i64)) -> nil !io
+  (let* ((buf (obs/input (cat (rep 120 sp) wire))) (n (len wire))
+         ((m !i64-vec) (cose/cose-validate-sign1-into buf sp n flags mask maxp (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (cose/cose-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Run the Mac0 validator over an interior slice and print the status and each meta slot.
+(def- v0 ((tag str) (wire str) (sp i64) (flags i64) (mask i64) (maxp i64) (slots i64)) -> nil !io
+  (let* ((buf (obs/input (cat (rep 120 sp) wire))) (n (len wire))
+         ((m !i64-vec) (cose/cose-validate-mac0-into buf sp n flags mask maxp (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (cose/cose-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Print the convenience status and the predicate bit.
+(def- s1 ((tag str) (wire str) (sp i64) (flags i64) (mask i64) (maxp i64)) -> nil !io
+  (let ((buf (obs/input (cat (rep 120 sp) wire))) (n (len wire)))
+    (print (cat tag "=" (str (cose/cose-validate-sign1 buf sp n flags mask maxp))
+      ":" (str (if (cose/cose-sign1-valid? buf sp n flags mask maxp) 1 0))))))
+
+;; Print the Mac0 convenience status and the predicate bit.
+(def- s0 ((tag str) (wire str) (sp i64) (flags i64) (mask i64) (maxp i64)) -> nil !io
+  (let ((buf (obs/input (cat (rep 120 sp) wire))) (n (len wire)))
+    (print (cat tag "=" (str (cose/cose-validate-mac0 buf sp n flags mask maxp))
+      ":" (str (if (cose/cose-mac0-valid? buf sp n flags mask maxp) 1 0))))))
+
+;; Make the status read distinguishable from its neighbours even on a short vector.
+(def- meta-status ((tag str) (n i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 0 -7)))
+    (print (cat tag "=" (str (cose/cose-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Step the algorithm table one neighbour at a time on the wide and narrow range edges.
+(def- algs () -> nil !io
+  (print (cat "alg.eddsa-bit=" (str (cose/cose-alg-bit -8))))
+  (print (cat "alg.es256-bit=" (str (cose/cose-alg-bit -7))))
+  (print (cat "alg.es384-bit=" (str (cose/cose-alg-bit -35))))
+  (print (cat "alg.es512-bit=" (str (cose/cose-alg-bit -36))))
+  (print (cat "alg.ps256-bit=" (str (cose/cose-alg-bit -37))))
+  (print (cat "alg.ps384-bit=" (str (cose/cose-alg-bit -38))))
+  (print (cat "alg.ps512-bit=" (str (cose/cose-alg-bit -39))))
+  (print (cat "alg.hmac256-bit=" (str (cose/cose-alg-bit 5))))
+  (print (cat "alg.hmac384-bit=" (str (cose/cose-alg-bit 6))))
+  (print (cat "alg.hmac512-bit=" (str (cose/cose-alg-bit 7))))
+  (print (cat "alg.unknown-lo=" (str (cose/cose-alg-bit -9))))
+  (print (cat "alg.unknown-hi=" (str (cose/cose-alg-bit 8))))
+  (print (cat "sig.es256-ok=" (str (if (cose/cose-alg-sig-len-ok? -7 64) 1 0))))
+  (print (cat "sig.es256-lo=" (str (if (cose/cose-alg-sig-len-ok? -7 63) 1 0))))
+  (print (cat "sig.es256-hi=" (str (if (cose/cose-alg-sig-len-ok? -7 65) 1 0))))
+  (print (cat "sig.es384-ok=" (str (if (cose/cose-alg-sig-len-ok? -35 96) 1 0))))
+  (print (cat "sig.es384-lo=" (str (if (cose/cose-alg-sig-len-ok? -35 95) 1 0))))
+  (print (cat "sig.es384-hi=" (str (if (cose/cose-alg-sig-len-ok? -35 97) 1 0))))
+  (print (cat "sig.es512-ok=" (str (if (cose/cose-alg-sig-len-ok? -36 132) 1 0))))
+  (print (cat "sig.es512-lo=" (str (if (cose/cose-alg-sig-len-ok? -36 131) 1 0))))
+  (print (cat "sig.es512-hi=" (str (if (cose/cose-alg-sig-len-ok? -36 133) 1 0))))
+  (print (cat "sig.eddsa-ok=" (str (if (cose/cose-alg-sig-len-ok? -8 64) 1 0))))
+  (print (cat "sig.eddsa-lo=" (str (if (cose/cose-alg-sig-len-ok? -8 63) 1 0))))
+  (print (cat "sig.eddsa-hi=" (str (if (cose/cose-alg-sig-len-ok? -8 65) 1 0))))
+  (print (cat "sig.ps256-lo=" (str (if (cose/cose-alg-sig-len-ok? -37 255) 1 0))))
+  (print (cat "sig.ps256-ok=" (str (if (cose/cose-alg-sig-len-ok? -37 256) 1 0))))
+  (print (cat "sig.ps256-hi-ok=" (str (if (cose/cose-alg-sig-len-ok? -37 512) 1 0))))
+  (print (cat "sig.ps256-hi=" (str (if (cose/cose-alg-sig-len-ok? -37 513) 1 0))))
+  (print (cat "sig.ps384-lo=" (str (if (cose/cose-alg-sig-len-ok? -38 255) 1 0))))
+  (print (cat "sig.ps384-ok=" (str (if (cose/cose-alg-sig-len-ok? -38 256) 1 0))))
+  (print (cat "sig.ps384-hi-ok=" (str (if (cose/cose-alg-sig-len-ok? -38 512) 1 0))))
+  (print (cat "sig.ps384-hi=" (str (if (cose/cose-alg-sig-len-ok? -38 513) 1 0))))
+  (print (cat "sig.ps512-lo=" (str (if (cose/cose-alg-sig-len-ok? -39 255) 1 0))))
+  (print (cat "sig.ps512-ok=" (str (if (cose/cose-alg-sig-len-ok? -39 256) 1 0))))
+  (print (cat "sig.ps512-hi-ok=" (str (if (cose/cose-alg-sig-len-ok? -39 512) 1 0))))
+  (print (cat "sig.ps512-hi=" (str (if (cose/cose-alg-sig-len-ok? -39 513) 1 0))))
+  (print (cat "sig.hmac256-ok=" (str (if (cose/cose-alg-sig-len-ok? 5 32) 1 0))))
+  (print (cat "sig.hmac256-lo=" (str (if (cose/cose-alg-sig-len-ok? 5 31) 1 0))))
+  (print (cat "sig.hmac256-hi=" (str (if (cose/cose-alg-sig-len-ok? 5 33) 1 0))))
+  (print (cat "sig.hmac384-lo=" (str (if (cose/cose-alg-sig-len-ok? 6 47) 1 0))))
+  (print (cat "sig.hmac384-ok=" (str (if (cose/cose-alg-sig-len-ok? 6 48) 1 0))))
+  (print (cat "sig.hmac384-hi=" (str (if (cose/cose-alg-sig-len-ok? 6 49) 1 0))))
+  (print (cat "sig.hmac512-lo=" (str (if (cose/cose-alg-sig-len-ok? 7 63) 1 0))))
+  (print (cat "sig.hmac512-ok=" (str (if (cose/cose-alg-sig-len-ok? 7 64) 1 0))))
+  (print (cat "sig.hmac512-hi=" (str (if (cose/cose-alg-sig-len-ok? 7 65) 1 0))))
+  (print (cat "sig.unknown=" (str (if (cose/cose-alg-sig-len-ok? 9 32) 1 0)))))
+
+;; Isolate the caller argument edges with distinct slice interiors.
+(def- args () -> nil !io
+  (v1 "arg.flags-lo" (s1ok) 0 0 1022 4096 14)
+  (v1 "arg.flags-hi" (s1ok) 0 15 1023 4096 14)
+  (v1 "arg.flags-over" (s1ok) 0 16 1023 4096 14)
+  (v1 "arg.mask-zero" (s1ok) 0 0 0 4096 14)
+  (v1 "arg.mask-over" (s1ok) 0 0 1024 4096 14)
+  (v1 "arg.pay-neg" (s1ok) 0 0 1023 -1 14)
+  (v1 "arg.pay-over" (s1ok) 0 0 1023 16777217 14)
+  (v1 "arg.flags-neg" (s1ok) 0 -1 1023 4096 14)
+  (v1 "arg.pay-max-end" (s1ok) 0 0 1023 16777216 14)
+  (v1 "arg.empty" "" 0 0 1023 4096 14)
+  (v1 "arg.off3-ok" (s1ok) 3 0 1023 4096 14)
+  (v1 "arg.off3-err" (s1short) 3 0 1023 4096 14)
+  (v0 "arg.mac-off3-ok" (m0ok) 3 0 1022 4096 14))
+
+;; Distinguish each structural refusal at the same first byte.
+(def- grammar () -> nil !io
+  (v1 "sign1.ok" (s1ok) 0 0 1023 4096 14)
+  (v1 "sign1.tagged-ok" (s1tag) 0 1 1023 4096 14)
+  (v1 "sign1.tag-missing" (s1ok) 0 1 1023 4096 14)
+  (v1 "sign1.short-outer" (cat (hx "8343A10127A041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.wrong-tag" (m0tag) 0 0 1023 4096 14)
+  (v1 "sign1.trailing" (s1trail) 0 0 1023 4096 14)
+  (v1 "sign1.truncated" (hx "8443A10127A041615840") 0 0 1023 4096 14)
+  (v1 "sign1.prot-empty" (cat (hx "8440A041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.prot-noalg" (cat (hx "8444A104416BA041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.prot-unsorted" (cat (hx "8446A204416B0127A041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.unprot-unknown-ok" (cat (hx "8443A10127A16161416141615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.unprot-unsorted" (cat (hx "8443A10127A204416B03416241615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.shadow" (cat (hx "8443A10127A1012741615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.mask-cut" (s1ok) 0 0 8 4096 14)
+  (v1 "sign1.mask-noed" (s1ok) 0 0 7 4096 14)
+  (v1 "sign1.mask-es256" (s1ok) 0 0 1 4096 14)
+  (v1 "sign1.mix-mac" (cat (hx "8443A10105A041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.pay-nobstr" (cat (hx "8443A10127A0015840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.pay-max-ok" (s1ok) 0 0 1023 1 14)
+  (v1 "sign1.pay-max-over" (s1pay2) 0 0 1023 1 14)
+  (v1 "sign1.pay-max-over2" (s1ok) 0 0 1023 0 14)
+  (v1 "sign1.crit-first" (cat (hx "8446A20127028103A041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.crit-later" (cat (hx "8449A3012702810304416BA041615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v1 "sign1.sig-long" (s1long) 0 0 1023 4096 14)
+  (v1 "sign1.sig-short" (s1short) 0 0 1023 4096 14)
+  (v1 "sign1.sig-type" (hx "8443A10127A0416101") 0 0 1023 4096 14)
+  (v1 "sign1.kid-big" (cat (hx "8443A10127A1045841") (rep 9 65) (hx "41615840") (rep 1 64)) 0 0 1023 4096 14)
+  (v0 "mac0.ok" (m0ok) 0 0 1023 4096 14)
+  (v0 "mac0.tagged-ok" (m0tag) 0 1 1023 4096 14)
+  (v0 "mac0.mix-sign" (cat (hx "8443A10127A041615820") (rep 2 32)) 0 0 1023 4096 14)
+  (v0 "mac0.tag-long" (m0long) 0 0 1023 4096 14)
+  (v0 "mac0.tag-short" (m0short) 0 0 1023 4096 14)
+  (v0 "mac0.mask-hmac" (m0ok) 0 0 128 4096 14)
+  (v0 "mac0.mask-nohmac" (m0ok) 0 0 127 4096 14)
+  (v0 "mac0.pay-max-ok" (m0ok) 0 0 1023 1 14)
+  (v0 "mac0.pay-max-over" (m0ok) 0 0 1023 0 14)
+  (v0 "mac0.off3-ok" (m0ok) 3 0 1023 4096 14))
+
+;; Emit the Sig_structure writer with the full destination in the transcript.
+(def- est ((tag str) (prot str) (aad str) (pay str) (extra i64)) -> nil !io
+  (let* ((size (cose/cose-encode-sig-structure-size (len prot) (len aad) (len pay)))
+         (cap (if (fx< size 0) 32 (fx+ (fx+ 5 size) extra)))
+         ((out !u8-vec) (cose/cose-encode-sig-structure-into
+           (obs/input prot) 0 (len prot) (obs/input aad) 0 (len aad)
+           (obs/input pay) 0 (len pay) (u8-vec-make cap 165) 5)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit the MAC_structure writer with the full destination in the transcript.
+(def- ems ((tag str) (prot str) (aad str) (pay str) (extra i64)) -> nil !io
+  (let* ((size (cose/cose-encode-mac-structure-size (len prot) (len aad) (len pay)))
+         (cap (if (fx< size 0) 32 (fx+ (fx+ 5 size) extra)))
+         ((out !u8-vec) (cose/cose-encode-mac-structure-into
+           (obs/input prot) 0 (len prot) (obs/input aad) 0 (len aad)
+           (obs/input pay) 0 (len pay) (u8-vec-make cap 165) 5)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit the Sign1 writer with the full destination in the transcript.
+(def- e1 ((tag str) (tagged bool) (alg i64) (kid str) (pay str) (sig str) (detached bool) (extra i64)) -> nil !io
+  (let* ((size (cose/cose-encode-sign1-size tagged alg (len kid) detached (len pay) (len sig)))
+         (cap (if (fx< size 0) 32 (fx+ (fx+ 5 size) extra)))
+         ((out !u8-vec) (cose/cose-encode-sign1-into tagged alg
+           (obs/input kid) 0 (len kid) detached (obs/input pay) 0 (len pay)
+           (obs/input sig) 0 (len sig) (u8-vec-make cap 165) 5)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit the Mac0 writer with the full destination in the transcript.
+(def- e0 ((tag str) (tagged bool) (alg i64) (kid str) (pay str) (tagb str) (detached bool) (extra i64)) -> nil !io
+  (let* ((size (cose/cose-encode-mac0-size tagged alg (len kid) detached (len pay) (len tagb)))
+         (cap (if (fx< size 0) 32 (fx+ (fx+ 5 size) extra)))
+         ((out !u8-vec) (cose/cose-encode-mac0-into tagged alg
+           (obs/input kid) 0 (len kid) detached (obs/input pay) 0 (len pay)
+           (obs/input tagb) 0 (len tagb) (u8-vec-make cap 165) 5)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Step each writer one byte short of its exact fit on a later destination field.
+(def- writers () -> nil !io
+  (est "sigstr.ok" (hx "A10127") "" (hx "61") 2)
+  (est "sigstr.exact" (hx "A10127") "" (hx "61") 0)
+  (est "sigstr.short" (hx "A10127") "" (hx "61") -1)
+  (ems "macstr.ok" (hx "A10105") "" (hx "61") 2)
+  (ems "macstr.exact" (hx "A10105") "" (hx "61") 0)
+  (ems "macstr.short" (hx "A10105") "" (hx "61") -1)
+  (est "sigstr.pay24" (hx "A10127") "" (rep 7 24) 2)
+  (est "sigstr.pay256" (hx "A10127") "" (rep 7 256) 2)
+  (est "sigstr.pay65536" (hx "A10127") "" (rep 7 65536) 2)
+  (e1 "sign1.ok" t -8 (hx "6B") (hx "61") (rep 1 64) nil 2)
+  (e1 "sign1.exact" t -8 (hx "6B") (hx "61") (rep 1 64) nil 0)
+  (e1 "sign1.short" t -8 (hx "6B") (hx "61") (rep 1 64) nil -1)
+  (e1 "sign1.nokid" t -8 "" (hx "61") (rep 1 64) nil 2)
+  (e1 "sign1.nokid-exact" t -8 "" (hx "61") (rep 1 64) nil 0)
+  (e1 "sign1.nokid-short" t -8 "" (hx "61") (rep 1 64) nil -1)
+  (e1 "sign1.detached" t -8 (hx "6B") "" (rep 1 64) t 2)
+  (e1 "sign1.bad-alg" t 5 (hx "6B") (hx "61") (rep 1 64) nil 2)
+  (e1 "sign1.kid64" t -8 (rep 9 64) (hx "61") (rep 1 64) nil 2)
+  (e1 "sign1.kid65" t -8 (rep 9 65) (hx "61") (rep 1 64) nil 2)
+  (e0 "mac0.ok" t 5 (hx "6B") (hx "61") (rep 2 32) nil 2)
+  (e0 "mac0.exact" t 5 (hx "6B") (hx "61") (rep 2 32) nil 0)
+  (e0 "mac0.short" t 5 (hx "6B") (hx "61") (rep 2 32) nil -1)
+  (e0 "mac0.bad-sig" t 5 (hx "6B") (hx "61") (rep 2 31) nil 2)
+  (e0 "mac0.bad-alg" t -8 (hx "6B") (hx "61") (rep 2 32) nil 2))
+
+;; Exercise meta storage, convenience wrappers and complete writer buffers.
+(def- access () -> nil !io
+  (meta-status "meta-short" 13)
+  (meta-status "meta-exact" 14)
+  (meta-status "meta-larger" 18)
+  (v1 "storage-exact" (s1ok) 0 0 1023 4095 14)
+  (v1 "storage-short" (s1ok) 0 0 1023 4096 13)
+  (v1 "storage-larger" (s1ok) 0 0 1023 4096 18)
+  (s1 "sign1-conv-ok" (s1ok) 0 0 1023 4096)
+  (s1 "sign1-conv-err" (s1short) 0 0 1023 4096)
+  (s1 "sign1-conv-off3" (s1ok) 3 0 1023 4096)
+  (s0 "mac0-conv-ok" (m0ok) 0 0 1023 4096)
+  (s0 "mac0-conv-err" (m0short) 0 0 1023 4096))
+
+(def xa-cli-main () -> i64 !io
+  (algs)
+  (args)
+  (grammar)
+  (writers)
+  (access)
+  (print "complete")
+  0)

@@ -1,0 +1,236 @@
+(import tar_checked :as tar)
+(import observe :as obs)
+(import str :as s)
+
+;; Bytes of an even-length hex string; each caller passes an exact wire vector.
+(def- hx ((text str)) -> str (s/hex-to-bytes text))
+
+;; One byte repeated n times; builds zero blocks and padded data tails.
+(def- rep-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; n copies of byte b.
+(def- rep ((b i64) (n i64)) -> str (rep-loop b n (strbuf-new n)))
+
+;; Copy a checked vector back to bytes.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Bytes of a vector.
+(def- bufstr ((v &u8-vec)) -> str (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Replace the same number of octets at an exact byte offset.
+(def- patch ((data str) (i i64) (repl str)) -> str
+  (cat (sub data 0 i) repl (sub data (fx+ i (len repl)) (len data))))
+
+;; Six base-8 digits with leading zeros, for the ustar checksum field.
+(def- oct6-loop ((v i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (oct6-loop (fx/ v 8) (fx- n 1) (cat (bytes-byte (fx+ 48 (fxmod v 8))) acc))))
+
+;; Reinstall the unsigned checksum after a header patch, chksum bytes as spaces.
+(def- fixsum ((h str)) -> str
+  (patch h 148 (cat (oct6-loop (tar/tar-hdr-checksum (obs/input h) 0) 6 "") (bytes-byte 0) " ")))
+
+;; Build one canonical ustar header through the checked writer.
+(def- hdr ((name str) (prefix str) (link str) (mode i64) (uid i64) (gid i64)
+           (size i64) (mtime i64) (tflag i64)) -> str
+  (bufstr (tar/tar-encode-hdr-into (obs/input name) 0 (len name)
+    (obs/input prefix) 0 (len prefix) (obs/input link) 0 (len link)
+    mode uid gid size mtime tflag (u8-vec-make 512 165) 0)))
+
+;; One data block: payload plus zero padding to a 512 multiple.
+(def- datablk ((pay str)) -> str
+  (let* ((pad (fxmod (fx- 512 (fxmod (len pay) 512)) 512)))
+    (cat pay (rep 0 pad))))
+
+;; One file entry: header plus its data block.
+(def- filblk ((name str) (pay str)) -> str
+  (cat (hdr name "" "" 420 0 0 (len pay) 1 48) (datablk pay)))
+
+;; Two file entries, two data blocks and the 1024 byte EOF trailer.
+(def- pair ((n1 str) (p1 str) (n2 str) (p2 str)) -> str
+  (cat (filblk n1 p1) (filblk n2 p2) (rep 0 1024)))
+
+;; One file entry and the 1024 byte EOF trailer.
+(def- solo ((name str) (pay str)) -> str
+  (cat (filblk name pay) (rep 0 1024)))
+
+;; Run the validator over an interior slice and print the status and each meta slot.
+(def- vt ((tag str) (wire str) (sp i64) (flags i64) (maxe i64) (maxb i64) (maxt i64) (slots i64)) -> nil !io
+  (let* ((buf (obs/input (cat (rep 120 sp) wire))) (st (fx+ sp 0)) (en (fx+ sp (len wire)))
+         ((m !i64-vec) (tar/tar-validate-into buf st en flags maxe maxb maxt (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (tar/tar-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Run the indexer and print the status plus each stride-6 row.
+(def- vi ((tag str) (wire str) (sp i64) (flags i64) (maxe i64) (maxb i64) (maxt i64) (slots i64)) -> nil !io
+  (let* ((buf (obs/input (cat (rep 120 sp) wire))) (st sp) (en (fx+ sp (len wire)))
+         ((m !i64-vec) (tar/tar-index-entries-into buf st en flags maxe maxb maxt (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (i64-vec-ref m 0)) (obs/slots m 0 "")))))
+
+;; Run the combined validator plus indexer and print the whole output vector.
+(def- vp ((tag str) (wire str) (sp i64) (flags i64) (maxe i64) (maxb i64) (maxt i64) (slots i64)) -> nil !io
+  (let* ((buf (obs/input (cat (rep 120 sp) wire))) (st sp) (en (fx+ sp (len wire)))
+         ((m !i64-vec) (tar/tar-parse-into buf st en flags maxe maxb maxt (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (tar/tar-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Print the convenience status and the predicate bit.
+(def- sn ((tag str) (wire str) (sp i64) (flags i64) (maxe i64) (maxb i64) (maxt i64)) -> nil !io
+  (let ((buf (obs/input (cat (rep 120 sp) wire))) (st sp) (en (fx+ sp (len wire))))
+    (print (cat tag "=" (str (tar/tar-validate buf st en flags maxe maxb maxt))
+      ":" (str (if (tar/tar-valid? buf st en flags maxe maxb maxt) 1 0))))))
+
+;; Make the status read distinguishable from its neighbours even on a short vector.
+(def- meta-status ((tag str) (n i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 0 -7)))
+    (print (cat tag "=" (str (tar/tar-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Print one path or link verdict with its byte length.
+(def- pathz ((tag str) (wire str) (off i64)) -> nil !io
+  (let ((buf (obs/input (cat (rep 120 off) wire))))
+    (print (cat tag "=" (str (if (tar/tar-path-safe? buf off (len wire)) 1 0))))))
+
+;; Print one link verdict with its parent depth and link kind.
+(def- linkz ((tag str) (wire str) (off i64) (depth i64) (sym i64)) -> nil !io
+  (let ((buf (obs/input (cat (rep 120 off) wire))))
+    (print (cat tag "=" (str (if (tar/tar-link-safe? buf off (len wire) depth (fx= sym 1)) 1 0))))))
+
+;; Step each size budget one neighbour at a time on both ends.
+(def- scalars () -> nil !io
+  (print (cat "flags.neg=" (str (if (tar/tar-flags-valid? -1) 1 0))))
+  (print (cat "flags.zero=" (str (if (tar/tar-flags-valid? 0) 1 0))))
+  (print (cat "flags.hi=" (str (if (tar/tar-flags-valid? 15) 1 0))))
+  (print (cat "flags.over=" (str (if (tar/tar-flags-valid? 16) 1 0))))
+  (print (cat "entries.zero=" (str (i64-vec-len (tar/tar-entries-new 0)))))
+  (print (cat "entries.one=" (str (i64-vec-len (tar/tar-entries-new 1)))))
+  (print (cat "entries.hi=" (str (i64-vec-len (tar/tar-entries-new 65536)))))
+  (print (cat "entries.over=" (str (i64-vec-len (tar/tar-entries-new 65537)))))
+  (pathz "path.ok" "a.txt" 0)
+  (pathz "path.multi" "a/b/c.txt" 0)
+  (pathz "path.dotdot-first" "../a" 0)
+  (pathz "path.dotdot-later" "a/../b" 0)
+  (pathz "path.abs" "/a" 0)
+  (pathz "path.backslash" "a\\b" 0)
+  (pathz "path.device" "CON.txt" 0)
+  (pathz "path.device-later" "a/CON.txt" 0)
+  (linkz "link.ok" "a" 0 0 0)
+  (linkz "link.deep" "a/b" 0 1 1)
+  (linkz "link.abs" "/a" 0 0 0)
+  (linkz "link.dotdot" "../a" 0 0 0)
+  (linkz "link.dotdot-later" "a/../b" 0 0 0)
+  (linkz "link.empty" "" 0 0 0)
+  (print (cat "sum.ok=" (str (tar/tar-hdr-checksum (obs/input (hdr "ok.txt" "" "" 420 0 0 3 1 48)) 0))))
+  (print (cat "sum.bad=" (str (tar/tar-hdr-checksum (obs/input (patch (hdr "ok.txt" "" "" 420 0 0 3 1 48) 257 "x")) 0)))))
+
+;; Isolate entry, byte and flag caps with distinct archive interiors.
+(def- budgets ((gap str)) -> nil !io
+  (vt "entries-exact" (pair "e1.txt" "xyz" "e2.txt" "uv") 0 0 2 3 6 8)
+  (vt "entries-over" (pair "a.txt" "abc" "b.txt" "de") 0 0 1 3 6 8)
+  (vt "entrybytes-exact" (solo "e1.txt" "xyz") 0 0 1 3 3 8)
+  (vt "entrybytes-over" (solo "ok.txt" "abc") 0 0 1 2 3 8)
+  (vt "total-exact" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 5 8)
+  (vt "total-over" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 4 8)
+  (vt "flags-hi" (solo "ok.txt" "abc") 0 15 1 3 3 8)
+  (vt "flags-over" (solo "ok.txt" "abc") 0 16 1 3 3 8)
+  (vt "maxe-zero" (solo "ok.txt" "abc") 0 0 0 3 3 8)
+  (vt "long-exact" (solo "ok.txt" (rep 97 64)) 0 0 1 64 64 8)
+  (vt "long-over" (solo "ok.txt" (rep 97 64)) 0 0 1 63 64 8))
+
+;; Rewrite trailing checksum bytes of a header slice inside a larger archive.
+(def- fixsum-slot ((wire str) (base i64) (poff i64) (name str)) -> str
+  (let* ((h (sub wire base (fx+ base 512)))
+         (nh (fixsum (patch h poff name))))
+    (cat (sub wire 0 base) nh (sub wire (fx+ base 512) (len wire)))))
+
+;; Distinguish header, path and padding refusals at the same first byte.
+(def- grammar ((gap str)) -> nil !io
+  (vt "solo-ok" (solo "ok.txt" "abc") 0 0 1 3 3 8)
+  (vt "pair-ok" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 6 8)
+  (vt "dir-ok" (cat (hdr "d/" "" "" 493 0 0 0 1 53) (rep 0 1024)) 0 0 1 3 3 8)
+  (vt "link-ok" (cat (hdr "link.txt" "" "ok.txt" 420 0 0 0 1 50) (rep 0 1024)) 0 1 1 3 3 8)
+  (vt "link-noflag" (cat (hdr "link.txt" "" "ok.txt" 420 0 0 0 1 50) (rep 0 1024)) 0 0 1 3 3 8)
+  (vt "link-unsafe" (cat (fixsum (patch (hdr "link.txt" "" "ok.txt" 420 0 0 0 1 50) 157 "../bad")) (rep 0 1024)) 0 1 1 3 3 8)
+  (vt "pax-ok" (cat (fixsum (patch (patch (hdr "ok.txt" "" "" 420 0 0 3 1 48) 124 "00000000017") 156 "x")) (cat "15 path=ok.txt\n" (rep 0 497)) (filblk "ok.txt" "abc") (rep 0 1024)) 0 2 2 15 15 8)
+  (vt "pax-noflag" (cat (fixsum (patch (patch (hdr "ok.txt" "" "" 420 0 0 3 1 48) 124 "00000000017") 156 "x")) (cat "15 path=ok.txt\n" (rep 0 497)) (filblk "ok.txt" "abc") (rep 0 1024)) 0 0 2 15 15 8)
+  (vt "pax-desync" (cat (fixsum (patch (patch (hdr "ok.txt" "" "" 420 0 0 3 1 48) 124 "00000000012") 156 "x")) (cat "10 size=4\n" (rep 0 502)) (filblk "ok.txt" "abc") (rep 0 1024)) 0 2 2 15 15 8)
+  (vt "trunc-span" (sub (solo "ok.txt" "abc") 0 512) 0 0 1 3 3 8)
+  (vt "missing-eof" (sub (solo "ok.txt" "abc") 0 1024) 0 0 1 3 3 8)
+  (let ((h (hdr "ok.txt" "" "" 420 0 0 3 1 48)))
+    (vt "magic" (cat (sub h 0 257) "x" (sub h 258 512) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "chksum" (cat (patch h 153 "2") (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "octal-mode" (cat (fixsum (patch h 100 "8")) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "octal-size" (cat (fixsum (patch h 124 "8")) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "typeflag-first" (cat (fixsum (patch h 156 "3")) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "path-first" (cat (fixsum (patch h 0 "../bad")) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "mode-hi" (cat (fixsum (patch h 100 "77777")) (datablk "abc") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "pad-first" (cat h (patch (datablk "abc") 3 "x") (rep 0 1024)) 0 0 1 3 3 8)
+    (vt "trail-first" (cat (solo "ok.txt" "abc") (rep 0 512)) 0 0 1 3 3 8)
+    (vt "trail-allowed" (cat (solo "ok.txt" "abc") (rep 0 512)) 0 8 1 3 3 8)
+    (vt "off3-ok" (solo "ok.txt" "abc") 3 0 1 3 3 8)
+    (vt "off3-chksum" (cat (patch h 153 "2") (datablk "abc") (rep 0 1024)) 3 0 1 3 3 8))
+  (let ((two (pair "a.txt" "abc" "b.txt" "de")))
+    (vt "chksum-second" (patch two 1172 "2") 0 0 2 3 6 8)
+    (vt "path-second" (fixsum-slot two 1024 0 "../x") 0 0 2 3 6 8)
+    (vt "pad-second" (patch two 1539 "x") 0 0 2 3 6 8)
+    (vt "typeflag-second" (fixsum-slot two 1024 156 "3") 0 0 2 3 6 8)))
+
+;; Emit the header and EOF writers with the full destination in the transcript.
+(def- writers () -> nil !io
+  (ew "enc-hdr-ok" "ok.txt" "" "" 420 0 0 3 1 48 5 2)
+  (ew "enc-hdr-exact" "ok.txt" "" "" 420 0 0 3 1 48 5 0)
+  (ew "enc-hdr-short" "ok.txt" "" "" 420 0 0 3 1 48 5 -1)
+  (ew "enc-hdr-dir" "d/" "" "" 493 0 0 0 1 53 5 2)
+  (ee "enc-eof-ok" 5 2)
+  (ee "enc-eof-exact" 5 0)
+  (ee "enc-eof-short" 5 -1))
+
+;; Emit one header with the full destination, including prefix and suffix sentinels.
+(def- ew ((tag str) (name str) (prefix str) (link str) (mode i64) (uid i64) (gid i64)
+         (size i64) (mtime i64) (tflag i64) (off i64) (extra i64)) -> nil !io
+  (let* ((chk (tar/tar-encode-hdr-check (obs/input name) 0 (len name)
+           (obs/input prefix) 0 (len prefix) (obs/input link) 0 (len link)
+           mode uid gid size mtime tflag (fx+ (fx+ 512 off) extra) off))
+         (cap (fx+ (fx+ 512 off) extra))
+         ((out !u8-vec) (tar/tar-encode-hdr-into (obs/input name) 0 (len name)
+           (obs/input prefix) 0 (len prefix) (obs/input link) 0 (len link)
+           mode uid gid size mtime tflag (u8-vec-make cap 165) off)))
+    (print (cat tag "=" (str chk) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Emit one EOF trailer with the full destination in the transcript.
+(def- ee ((tag str) (off i64) (extra i64)) -> nil !io
+  (let* ((chk (tar/tar-encode-eof-check (fx+ (fx+ 1024 off) extra) off))
+         (cap (fx+ (fx+ 1024 off) extra))
+         ((out !u8-vec) (tar/tar-encode-eof-into (u8-vec-make cap 165) off)))
+    (print (cat tag "=" (str chk) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Exercise meta storage, index rows and complete writer buffers.
+(def- access () -> nil !io
+  (meta-status "meta-short" 7)
+  (meta-status "meta-exact" 8)
+  (meta-status "meta-larger" 12)
+  (vt "storage-exact" (solo "s1.txt" "mno") 0 0 1 3 3 8)
+  (vt "storage-short" (solo "ok.txt" "abc") 0 0 1 3 3 7)
+  (vt "storage-larger" (solo "ok.txt" "abc") 0 0 1 3 3 12)
+  (vi "index-solo" (solo "ok.txt" "abc") 0 0 1 3 3 6)
+  (vi "index-pair" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 6 12)
+  (vi "index-bytes-over" (solo "ok.txt" "abc") 0 0 1 2 3 6)
+  (vi "index-total-over" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 4 12)
+  (vi "index-err" (patch (solo "ok.txt" "abc") 153 "2") 0 0 1 3 3 6)
+  (vp "parse-solo" (solo "ok.txt" "abc") 0 0 1 3 3 14)
+  (vp "parse-pair" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 6 20)
+  (vp "parse-bytes-over" (solo "ok.txt" "abc") 0 0 1 2 3 14)
+  (vp "parse-total-over" (pair "a.txt" "abc" "b.txt" "de") 0 0 2 3 4 20)
+  (vp "parse-err" (patch (solo "ok.txt" "abc") 153 "2") 0 0 1 3 3 14)
+  (sn "conv-ok" (solo "ok.txt" "abc") 0 0 1 3 3)
+  (sn "conv-err" (patch (solo "ok.txt" "abc") 153 "2") 0 0 1 3 3)
+  (sn "conv-off3" (solo "ok.txt" "abc") 3 0 1 3 3))
+
+(def xa-cli-main () -> i64 !io
+  (scalars)
+  (budgets "")
+  (grammar "")
+  (writers)
+  (access)
+  (print "complete")
+  0)
