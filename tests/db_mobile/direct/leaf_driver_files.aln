@@ -25,6 +25,13 @@
   (extern-c c-adms "adm_s_validate_adms_hdr" ((h c-ptr) (n i64) (kind i64) (fmt i64) (sz i64) (out c-ptr)) -> i64)
   (extern-c c-ptr-table "adm_s_ptr_table_op" ((p c-ptr) (n i64) (v i64) (mode i64)) -> i64)
   (extern-c c-admq "adm_s_admq_policy" ((prof i64) (p c-ptr) (n i64) (crc i64) (out c-ptr)) -> i64)
+  (extern-c c-put-u64 "adm_s_put_u64_dec" ((d c-ptr) (dn i64) (pos i64) (v i64)) -> i64)
+  (extern-c c-eq-ci "adm_s_slice_eq_ci" ((d c-ptr) (dn i64) (n i64) (a c-ptr) (an i64)) -> i64)
+  (extern-c c-ed-scan "adm_s_ed_scan_step" ((dn c-ptr) (dnn i64) (eng c-ptr) (en i64) (st c-ptr)) -> i64)
+  (extern-c c-cstr-eq "adm_s_cstr_eq" ((b c-ptr) (bn i64) (off i64) (cap i64) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-copy-cstr "adm_s_copy_cstr" ((d c-ptr) (dn i64) (off i64) (mx i64) (s c-ptr) (sn i64)) -> i64)
+  (extern-c c-io-span "adm_s_check_io_span" ((off i64) (n i64)) -> i64)
+  (extern-c c-log-eq "adm_s_log_name_eq" ((f c-ptr) (fn i64) (seq i64)) -> i64)
 
   ;; One ADMS header from its raw kind word, payload and expected file length, including the payload word it writes.
   ;; A bad kind is refused before that write, while a bad length still reports the payload it read.
@@ -110,14 +117,63 @@
     (admq-operation m 0 8) (admq-operation m 1 9) (admq-operation m 6 9) (admq-operation m 7 8)
     (admq-action m 2 9 8) (admq-action m 2 10 12) (admq-action m 2 13 8) (admq-action m 2 15 12)
     (admq-action m 2 16 8)
-    (admq-action m 3 19 8) (admq-action m 3 20 14) (admq-action m 3 25 8) (admq-action m 3 27 14)
-    (admq-action m 3 28 8))
+    (admq-action m 3 19 8) (admq-action m 3 20 14) (admq-action m 3 23 12) (admq-action m 3 24 14)
+    (admq-action m 3 25 8) (admq-action m 3 27 14) (admq-action m 3 28 8))
+
+  ;; Exact decimal buffer ceiling, ASCII 'Z' folding, and log-1 edition scan flag bit.
+  (def- check-store-leaf-bounds ((m int)) -> i64 !ffi
+    (let ((d (buf m 1)) (eng (buf m 2)) (st (outp m)))
+      (wipe d 4)
+      (same m "put_u64_dec exact 21B capacity" (list 5 "12345")
+            (let ((n (c-put-u64 d 21 0 12345))) (list n (ffi-read-str d (if (fx> n 0) n 0)))) "")
+      (same m "put_u64_dec 20B capacity refused" -1 (c-put-u64 d 20 0 12345) "")
+      (same m "slice_eq_ci folds ASCII Z" 1 (c-eq-ci (lend m 1 "Z") 1 1 (lend m 2 "z") 1) "")
+      (same m "slice_eq_ci rejects Z vs y" 0 (c-eq-ci (lend m 1 "Z") 1 1 (lend m 2 "y") 1) "")
+      (wipe st 6)
+      (ffi-write-i64 st 32 8)
+      (same m "ed_scan_step log-1 bit 128" (list 0 128 1)
+            (let ((rc (c-ed-scan (lend m 1 "log-1.adml") 10 eng 2048 st)))
+              (list rc (out m 0) (out m 1))) "")
+      (ffi-write-i64 st 32 6)
+      (same m "ed_scan_step manifest.0 bit 32" (list 0 160 2)
+            (let ((rc (c-ed-scan (lend m 1 "manifest.0") 10 eng 2048 st)))
+              (list rc (out m 0) (out m 1))) "")))
+
+  ;; Fill n 8-byte words at p with 'aaaaaaaa'.
+  (def- fill-a ((p int) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0 (progn (ffi-write-i64 p 0 7016996765293437281) (fill-a (+ p 8) (fx- n 1)))))
+
+  ;; C-string cap/NUL boundaries, INT64_MAX span, log-name u64 wrap, 255/256 component, and statvfs umulh overflow.
+  (def- check-core-leaf-bounds ((m int)) -> i64 !ffi
+    (let ((b (buf m 1)) (o (outp m)))
+      (ffi-write-bytes b 2 "ab") (ffi-write-u8 b 2 0) (ffi-write-u8 b 3 120)
+      (same m "cstr_eq refuses slen == cap" 0 (c-cstr-eq b 4 0 2 (lend m 2 "ab") 2) "")
+      (same m "cstr_eq accepts slen == cap-1" 1 (c-cstr-eq b 4 0 3 (lend m 2 "ab") 2) "")
+      (ffi-write-bytes b 4 "xxxx")
+      (same m "copy_cstr refuses max_ch == dlen-off" (list 0 120)
+            (let ((rc (c-copy-cstr b 4 1 3 (lend m 2 "ab") 2))) (list rc (ffi-read-u8 b 1))) "")
+      (same m "copy_cstr accepts max_ch == dlen-off-1" (list 2 "ab" 0)
+            (let ((rc (c-copy-cstr b 4 1 2 (lend m 2 "ab") 2)))
+              (list rc (ffi-read-str (+ b 1) 2) (ffi-read-u8 b 3))) "")
+      (same m "check_io_span accepts exact INT64_MAX" 1 (c-io-span 9223372036854775800 7) "")
+      (same m "check_io_span refuses INT64_MAX+1" 0 (c-io-span 9223372036854775800 8) "")
+      (let ((ov "log-18446744073709551617.adml") (mx "log-18446744073709551615.adml"))
+        (same m "log_name_eq refuses u64 wrap to 1" 0 (c-log-eq (lend m 1 ov) (len ov) 1) "")
+        (same m "log_name_eq accepts UINT64_MAX" 1 (c-log-eq (lend m 1 mx) (len mx) -1) ""))
+      (fill-a b 32)
+      (same m "path_next_comp accepts 255B" 1 (c-comp b 255 0 o) "")
+      (same m "path_next_comp refuses 256B" -1 (c-comp b 256 0 o) "")
+      (same m "statvfs_avail_bytes umulh overflow capped" 1152921504606846975
+            (c-avail 1152921504606846976 16) "")
+      (same m "statvfs_avail_bytes exact product" 16384 (c-avail 4 4096) "")))
 
   ;; Check ABI boundaries shared by the native storage and recovery leaves.
   (def check-leaf-limits ((m int)) -> i64 !ffi
     (check-adms-kind m)
     (check-pointer-table m)
-    (check-admq-ranges m))
+    (check-admq-ranges m)
+    (check-store-leaf-bounds m)
+    (check-core-leaf-bounds m))
 
   ;; ---- Files ----
 

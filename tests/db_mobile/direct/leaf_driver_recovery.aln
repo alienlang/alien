@@ -14,6 +14,13 @@
   (extern-c c-defer "adm_s_open_can_defer" ((flags i64) (v c-ptr)) -> i64)
   (extern-c c-window "adm_s_seal_pack_unseal_log_req" ((l c-ptr) (ln i64) (cnt i64) (v c-ptr) (out c-ptr) (on i64)) ->
     i64)
+  (extern-c c-ed-eval "adm_s_open_ed_eval" ((ed c-ptr) (en i64) (mode i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c c-hguard "adm_s_store_handle_guard" ((mode i64) (a c-ptr) (an i64) (b c-ptr) (bn i64) (v c-ptr)) -> i64)
+  (extern-c c-create-chk "adm_s_create_check_editions" ((cls c-ptr) (cn i64) (cnt i64)) -> i64)
+  (extern-c c-inner "adm_s_verify_sealed_inner_v1" ((pt c-ptr) (n i64) (v c-ptr)) -> i64)
+  (extern-c c-footer "adm_s_validate_adms_v2_footer" ((f c-ptr) (n i64) (nb i64)) -> i64)
+  (extern-c c-sealhdr "adm_s_adme_log_hdr_valid" ((h c-ptr) (n i64) (crc i64)) -> i64)
+  (extern-c c-lru "adm_s_lru_cache_op" ((c c-ptr) (cn i64) (f c-ptr) (fn i64) (mode i64) (out c-ptr)) -> i64)
 
   (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 
@@ -47,7 +54,58 @@
     (candidate-limit m "zero frame operation" 1 0 0 0)
     (candidate-limit m "negative frame operation" 1 0 -1 0)
     (candidate-limit m "frame operation six" 1 0 6 0)
-    (candidate-limit m "frame operation seven" 1 0 7 0))
+    (candidate-limit m "frame operation seven" 1 0 7 0)
+    (check-open-and-guard-limits m)
+    (check-header-and-cache-limits m))
+
+  ;; Slot-1 heartbeat zero, handle-guard vector ceiling and sealed premmap bit, and unstable create conflict.
+  (def- check-open-and-guard-limits ((m int)) -> i64 !ffi
+    (let ((ed (buf m 1)) (v (vp m)) (o (outp m)))
+      (wipe ed 118)
+      (ffi-write-i32 ed 0 3) (ffi-write-u8 ed 283 1) (ffi-write-u8 ed 568 1) (ffi-write-u8 ed 888 1)
+      (ffi-write-i32 ed 288 257) (ffi-write-i32 ed 576 257) (ffi-write-i32 ed 904 257)
+      (ffi-write-i64 ed 896 5)
+      (same m "open_ed_eval slot 1 slhb == 0 refused" -6 (c-ed-eval ed 944 0 0 o) "")
+      (ffi-write-i64 ed 296 1) (ffi-write-i64 ed 584 1) (ffi-write-i64 ed 912 1)
+      (same m "open_ed_eval slot 1 slhb == 1 accepted" (list 0 5)
+            (let ((rc (c-ed-eval ed 944 0 0 o))) (list rc (out m 0))) "")
+      (words v '(4 0 0 0 84 0 23) 0)
+      (same m "store_handle_guard vec idx == 23 refused" -11 (c-hguard 3 0 0 0 0 v) "")
+      (words v '(4 0 0 0 84 0 22) 0)
+      (same m "store_handle_guard vec idx == 22 accepted" 0 (c-hguard 3 0 0 0 0 v) "")
+      (let ((a (lend m 1 "abcd")) (b (lend m 2 "abcd")))
+        (words v '(1 84 84 512) 0)
+        (same m "store_handle_guard premmap sealed bit 512 refused" 0 (c-hguard 1 a 4 b 4 v) "")
+        (words v '(1 84 84 0) 0)
+        (same m "store_handle_guard premmap unsealed accepted" 1 (c-hguard 1 a 4 b 4 v) ""))
+      (ffi-write-i32 ed 0 4)
+      (same m "create_check_editions unstable state 4 conflicts" -4 (c-create-chk ed 944 1) "")
+      (ffi-write-i32 ed 0 6)
+      (same m "create_check_editions empty state 6 ok" 0 (c-create-chk ed 944 1) "")))
+
+  ;; Inner ADMS reserved byte, ADMS v2 footer reserved word, exact 100B ADME length, and LRU open-FD sign bit.
+  (def- check-header-and-cache-limits ((m int)) -> i64 !ffi
+    (let ((p (buf m 1)) (v (vp m)))
+      (wipe p 16)
+      (ffi-write-bytes p 4 "ADMS") (ffi-write-i32 p 4 1) (ffi-write-u8 p 8 1) (ffi-write-i32 p 80 12345)
+      (words v '(1 84 12345 12345) 0)
+      (same m "verify_sealed_inner_v1 reserved byte 10 zero accepted" 1 (c-inner p 84 v) "")
+      (ffi-write-u8 p 10 1)
+      (same m "verify_sealed_inner_v1 reserved byte 10 nonzero refused" 0 (c-inner p 84 v) "")
+      (wipe p 4)
+      (ffi-write-bytes p 4 "ADMB") (ffi-write-i32 p 4 65536) (ffi-write-i32 p 8 3)
+      (same m "validate_adms_v2_footer reserved word zero accepted" 1 (c-footer p 16 3) "")
+      (ffi-write-i32 p 12 1)
+      (same m "validate_adms_v2_footer reserved word nonzero refused" 0 (c-footer p 16 3) "")
+      (wipe p 16)
+      (ffi-write-bytes p 4 "ADME") (ffi-write-i32 p 4 66049) (ffi-write-i32 p 96 12345)
+      (same m "adme_log_hdr_valid exact 100B accepted" 1 (c-sealhdr p 100 12345) "")
+      (same m "adme_log_hdr_valid 101B trailing byte refused" 0 (c-sealhdr p 101 12345) "")
+      (wipe p 176)
+      (ffi-write-u8 p 0 1) (ffi-write-i32 p 4 7)
+      (ffi-write-u8 p 88 1) (ffi-write-i32 p 92 -1)
+      (ffi-write-u8 p 176 0) (ffi-write-i32 p 180 9)
+      (same m "lru_cache_op mode 2 skips closed and inactive fds" 1 (c-lru p 1408 0 0 2 0) "")))
 
   ;; ---- Recovery policy ----
 
