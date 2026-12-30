@@ -56,23 +56,32 @@
           (fx+ h (fxshr (i64-ctz d) 3))))))
 
   ;; Extends a known common prefix, comparing arbitrary unsigned bytes 7 at a time when safe.
+  ;; Returns the clamped length on out-of-bounds offsets or counts instead of trapping.
   (def common-prefix ((a str) (ai i64) (b str) (bi i64) (n i64) (h i64)) -> i64
-    (if (fx>= h n)
-      h
-      (let ((ha (fx+ ai h)) (hb (fx+ bi h)))
-        (if (or (fx< h 0) (fx< ha 0) (fx< hb 0))
-          (cp-byte a ai b bi n h)
-          (let* ((ra (fx- (len a) ai)) (rb (fx- (len b) bi))
-                 (rmin (if (fx< ra rb) ra rb))
-                 (lim (if (fx< n rmin) n rmin))
-                 (wend (fx- lim 7)))
-            (if (fx> h wend)
-              (cp-byte a ai b bi n h)
-              (let ((d (fxxor (bytes-u56-at a ha) (bytes-u56-at b hb))))
-                (if (not (fx= d 0))
-                  (fx+ h (fxshr (i64-ctz d) 3))
-                  (let ((r (cp-word a ai b bi (fx+ h 7) wend)))
-                    (if (fx>= r 0) r (cp-byte a ai b bi n (fx- -1 r))))))))))))
+    (cond
+      ((or (fx< h 0) (fx< ai 0) (fx< bi 0) (fx< n 0)) 0)
+      ((fx>= h n) h)
+      (t
+       (let ((ha (fx+ ai h))
+             (hb (fx+ bi h)))
+         (if (or (fx< ha 0) (fx< hb 0))
+           0
+           (let* ((ra (fx- (len a) ai))
+                  (rb (fx- (len b) bi))
+                  (ra2 (if (fx< ra 0) 0 ra))
+                  (rb2 (if (fx< rb 0) 0 rb))
+                  (rmin (if (fx< ra2 rb2) ra2 rb2))
+                  (lim (if (fx< n rmin) n rmin))
+                  (wend (fx- lim 7)))
+             (cond
+               ((fx>= h lim) lim)
+               ((fx> h wend) (cp-byte a ai b bi lim h))
+               (t
+                (let ((d (fxxor (bytes-u56-at a ha) (bytes-u56-at b hb))))
+                  (if (not (fx= d 0))
+                    (fx+ h (fxshr (i64-ctz d) 3))
+                    (let ((r (cp-word a ai b bi (fx+ h 7) wend)))
+                      (if (fx>= r 0) r (cp-byte a ai b bi lim (fx- -1 r))))))))))))))
 
   ;; Orders binary strings without locale, decoding, or substring allocations.
   (def byte-compare ((a str) (b str)) -> i64

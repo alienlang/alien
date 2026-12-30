@@ -993,6 +993,15 @@
                                              (th/rep (bytes-byte 0) 31) s (cat s (bytes-byte 0)) (bytes-byte 255)))
            (fm-block-boundaries (cdr ns))))))
 
+;; common-prefix clamps to the string ends instead of trapping on overlong spans.
+(def- common-prefix-oob () -> bool
+  (check (and (fx= (l/common-prefix "abc" 0 "abc" 0 10 0) 3)
+              (fx= (l/common-prefix "abc" 2 "abc" 2 10 0) 1)
+              (fx= (l/common-prefix "abc" 0 "abc" 0 10 5) 3)
+              (fx= (l/common-prefix "abc" (fx- 0 1) "abc" 0 3 0) 0)
+              (fx= (l/common-prefix "abc" 0 "abd" 0 3 0) 2))
+         "common-prefix oob clamp"))
+
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
   (if (and (ac-word-dictionary) (ac-word-parallel) (ac-word-widths (list 6 7 8 15 16 17 31 32 33 63 64 65 127 128 129))
@@ -1002,7 +1011,7 @@
            (fst-reach-lengths) (fst-fifth-position) (ac-dense-sparse) (ac-admission) (fm-frequent-seed 255 254) (fm-frequent-seed 254 255)
            (fst-zero-bytes "abcdefghij") (fst-zero-bytes "abcdefghijklmnopqrstuvwxyz0123456789")
            (sa-fm-regress) (sa-plcp2-regress) (fm-wasm-stack) (fm-slice-wrap) (fm-low-entropy-route)
-           (trie-hardening) (sa-fm-hardening) (ac-hardening) (fst-alphabet)
+           (trie-hardening) (sa-fm-hardening) (ac-hardening) (fst-alphabet) (common-prefix-oob)
            (check (fm-single-bytes 0) "FM all one-byte corpora")
            (check (fm-block-boundaries (list 0 31 32 33 63 64 65 255 256 257)) "FM block boundaries")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
