@@ -95,19 +95,10 @@
 
   ;; Allocates a fresh unique !f64-vec of length n initialized to val (clamped to [0, fft-max-len] to prevent OOM).
   (def alloc-filled-f64 ((n i64) (val f64)) -> !f64-vec
-    (let ((lim (fft-max-len)))
-      (cond
-        ((fx<= n 0) (f64-vec-make 0 0.0))
-        ((fx> n lim) (f64-vec-make 0 0.0))
-        (t (f64-vec-make n val)))))
+    (if (or (fx<= n 0) (fx> n (fft-max-len))) (f64-vec-make 0 0.0) (f64-vec-make n val)))
 
   ;; Allocates a fresh unique !f64-vec of length n initialized to 0.0 (clamped to [0, fft-max-len] to prevent OOM).
-  (def alloc-zeros-f64 ((n i64)) -> !f64-vec
-    (let ((lim (fft-max-len)))
-      (cond
-        ((fx<= n 0) (f64-vec-make 0 0.0))
-        ((fx> n lim) (f64-vec-make 0 0.0))
-        (t (f64-vec-make n 0.0)))))
+  (def alloc-zeros-f64 ((n i64)) -> !f64-vec (alloc-filled-f64 n 0.0))
 
   ;; Inner FBIP copy loop over pre-validated slices [src-off+i..src-off+count) -> [dst-off+i..dst-off+count).
   (def- copy-f64-into-loop ((src f64-vec) (src-off i64) (dst !f64-vec) (dst-off i64) (i i64) (count i64)) -> !f64-vec
@@ -154,20 +145,23 @@
   (def log2-exact ((n i64)) -> i64
     (if (fx<= n 1) 0 (fx- 63 (i64-clz n))))
 
-  ;; O(N) DP bit-reversal fill: br[i] = (br[i >> 1] >> 1) | ((i & 1) << (bits - 1)), matching bit-reverse bit-for-bit.
-  (def- bitrev-dp-loop ((dst !i64-vec) (i i64) (n i64) (hi-bit i64)) -> i64-vec
-    (if (fx>= i n)
+  ;; O(N) DP bit-reversal fill in pairs: br[2k] = br[k] >> 1 and br[2k + 1] sets the high bit on
+  ;; top of that. Reading br[k] once per pair covers both lanes, and k reaches every lane it reads
+  ;; only after an earlier pair (or the zeroed lane 0) has written it.
+  (def- bitrev-dp-loop ((dst !i64-vec) (k i64) (half i64) (hi-bit i64)) -> i64-vec
+    (if (fx>= k half)
       dst
-      (let* ((half (fxshr (i64-vec-ref dst (fxshr i 1)) 1))
-             (rev (if (fx= (fxand i 1) 0) half (fxor half hi-bit))))
-        (bitrev-dp-loop (i64-vec-set dst i rev) (fx+ i 1) n hi-bit))))
+      (let ((h (fxshr (i64-vec-ref dst k) 1)) (j (fxshl k 1)))
+        (bitrev-dp-loop (i64-vec-set (i64-vec-set dst j h) (fx+ j 1) (fxor h hi-bit))
+          (fx+ k 1) half hi-bit))))
 
   ;; Builds the bit-reversal permutation table of length n (n in [1, fft-max-len]) in O(N) time; empty if out of range.
   (def make-bitrev-table ((n i64)) -> i64-vec
     (cond
       ((or (fx<= n 0) (fx> n (fft-max-len))) (i64-vec-make 0 0))
-      ((fx= n 1) (i64-vec-make 1 0))
-      (t (bitrev-dp-loop (i64-vec-make n 0) 1 n (fxshl 1 (fx- (log2-exact n) 1))))))
+      (t (let ((br (bitrev-dp-loop (i64-vec-make n 0) 0 (fxshr n 1) (fxshl 1 (fx- (log2-exact n) 1)))))
+           ;; An odd length leaves its last, even lane beyond the pairs.
+           (if (fx= (fxand n 1) 0) br (i64-vec-set br (fx- n 1) (fxshr (i64-vec-ref br (fxshr n 1)) 1)))))))
 
   ;; Pass 1 of build-twiddles: computes direct cos/sin on first octant [0, oct] into tre/tim, then chains tw-oct1.
   (def- tw-oct0 ((tre !f64-vec) (tim !f64-vec) (k i64) (oct i64) (q i64) (step f64) (half-only bool))
@@ -203,24 +197,20 @@
             (ns (f64-vec-ref tim k)))
         (tw-oct1 (f64-vec-set tre idx (f64- 0.0 ns)) (f64-vec-set tim idx (f64- 0.0 c)) (fx+ k 1) oct q half-only))))
 
-  ;; Pass 3: rotates quadrant 0 [0..q) by +pi/2 into quadrant 1 [q..2q), then returns or chains tw-half.
+  ;; Pass 3: rotates quadrant 0 [0..q) by +pi/2 into quadrant 1 [q..2q), then returns, or negates each plane's first half into its second (pass 4, exact pi rotation).
   (def- tw-q1 ((tre !f64-vec) (tim !f64-vec) (j i64) (q i64) (half-only bool))
     -> (pair f64-vec f64-vec)
     (if (fx>= j q)
-      (if half-only (cons tre tim) (tw-half tre tim 0 (fxshl q 1)))
+      (if half-only (cons tre tim) (cons (tw-half-plane tre 0 (fxshl q 1)) (tw-half-plane tim 0 (fxshl q 1))))
       (let ((idx (fx+ q j))
             (re (f64-vec-ref tre j))
             (im (f64-vec-ref tim j)))
         (tw-q1 (f64-vec-set tre idx im) (f64-vec-set tim idx (f64- 0.0 re)) (fx+ j 1) q half-only))))
 
-  ;; Pass 4: negates first half [0..half) into second half [half..2*half) (exact pi rotation).
-  (def- tw-half ((tre !f64-vec) (tim !f64-vec) (j i64) (half i64)) -> (pair f64-vec f64-vec)
-    (if (fx>= j half)
-      (cons tre tim)
-      (let ((idx (fx+ half j))
-            (re (f64-vec-ref tre j))
-            (im (f64-vec-ref tim j)))
-        (tw-half (f64-vec-set tre idx (f64- 0.0 re)) (f64-vec-set tim idx (f64- 0.0 im)) (fx+ j 1) half))))
+  ;; Negates v[0..half) into v[half..2*half), one plane at a time.
+  (def- tw-half-plane ((v !f64-vec) (j i64) (half i64)) -> !f64-vec
+    (if (fx>= j half) v
+      (tw-half-plane (f64-vec-set v (fx+ half j) (f64- 0.0 (f64-vec-ref v j))) (fx+ j 1) half)))
 
   ;; Direct cos/sin fallback for non-power-of-two twiddle tables (fills [0..count) with angle step).
   (def- tw-direct-loop ((tre !f64-vec) (tim !f64-vec) (k i64) (count i64) (step f64)) -> (pair f64-vec f64-vec)
@@ -282,11 +272,7 @@
 
   ;; Builds only the angles for the bins a symmetric-pair loop visits, including the self-paired middle bin (empty if invalid).
   (def build-real-twiddles ((m i64)) -> (pair f64-vec f64-vec)
-    (if (or (fx<= m 0) (fx> m (fft-max-len)))
-      (cons (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
-      (let ((count (fx+ (fxshr m 1) 1)))
-        (real-twiddle-loop (f64-vec-make count 0.0) (f64-vec-make count 0.0)
-          1 count (f64/ (fft-two-pi) (f64 (fxshl m 1)))))))
+    (build-real-twiddles-from m (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
 
   ;; Builds real twiddles reusing strictly interior first-octant [1..m/4-1] cos/sin from W_(2m)[0..m) when validated.
   ;; Checks m is in [1, fft-max-len], and for reuse checks m >= 8 power-of-two with W_(2m)[m/2] == (0, -1).
@@ -403,32 +389,29 @@
          (res/Ok tot)
          (res/Err "fft: matrix contains non-finite values")))))
 
-  ;; Scalar tail verifying bit-reversal indices br[i..n-1] are fixnums in [0, n).
-  (def- bitrev-in-range-tail? ((br i64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((v (i64-vec-ref br i)))
-        (if (and (fixnump v) (fx>= v 0) (fx< v n))
-          (bitrev-in-range-tail? br (fx+ i 1) n)
-          nil))))
+  ;; OR of every bit-reversal lane. The table length is a power of two, so the lanes are all in
+  ;; [0, n) exactly when no lane sets a bit at or above n, and a negative lane sets every one of
+  ;; those bits. One fold therefore replaces three tests and a branch per lane, and it accepts
+  ;; precisely the tables the per-lane tests accepted. A lane outside the fixnum range,
+  ;; which a packed i64-vec can hold, folds in as -1 rather than reaching the fixnum OR.
+  (def- bitrev-or ((br i64-vec) (i i64) (n4 i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx< i n4)
+       (let ((v0 (i64-vec-ref br i)) (v1 (i64-vec-ref br (fx+ i 1)))
+             (v2 (i64-vec-ref br (fx+ i 2))) (v3 (i64-vec-ref br (fx+ i 3))))
+         (bitrev-or br (fx+ i 4) n4 n
+                    (if (and (fixnump v0) (fixnump v1) (fixnump v2) (fixnump v3))
+                      (fxor acc (fxor (fxor v0 v1) (fxor v2 v3)))
+                      -1))))
+      ((fx< i n)
+       (let ((v (i64-vec-ref br i)))
+         (bitrev-or br (fx+ i 1) n4 n (if (fixnump v) (fxor acc v) -1))))
+      (t acc)))
 
-  ;; 4x-unrolled single-latch loop verifying br[i..n4-1] are fixnums in [0, n).
-  (def- bitrev-in-range4? ((br i64-vec) (i i64) (n4 i64) (n i64)) -> bool
-    (if (fx>= i n4)
-      t
-      (let ((v0 (i64-vec-ref br i)) (v1 (i64-vec-ref br (fx+ i 1)))
-            (v2 (i64-vec-ref br (fx+ i 2))) (v3 (i64-vec-ref br (fx+ i 3))))
-        (if (and (fixnump v0) (fx>= v0 0) (fx< v0 n)
-                 (fixnump v1) (fx>= v1 0) (fx< v1 n)
-                 (fixnump v2) (fx>= v2 0) (fx< v2 n)
-                 (fixnump v3) (fx>= v3 0) (fx< v3 n))
-          (bitrev-in-range4? br (fx+ i 4) n4 n)
-          nil))))
-
-  ;; Verifies every bit-reversal index is a fixnum in [0, n) to prevent OOB on forged FftPlans.
-  (def- bitrev-in-range? ((br i64-vec) (i i64) (n i64)) -> bool
-    (let ((n4 (fx+ i (fxand (fx- n i) -4))))
-      (and (bitrev-in-range4? br i n4 n) (bitrev-in-range-tail? br n4 n))))
+  ;; Verifies every bit-reversal index lies in [0, n) for power-of-two n, which keeps a forged
+  ;; FftPlan from indexing out of bounds. Callers have already checked that n is a power of two.
+  (def- bitrev-in-range? ((br i64-vec) (n i64)) -> bool
+    (fx= (fxand (bitrev-or br 0 (fxand n -4) n 0) (fx- 0 n)) 0))
 
   ;; Validates FftPlan metadata, table lengths, and bitrev bounds for mode ('complex, 'rfft, or 'irfft).
   (def fft-plan-validate ((plan FftPlan) (mode sym)) -> (res/Result i64 str)
@@ -452,7 +435,7 @@
          (cond
            ((or (not (is-pow2-p n)) (not (fx= twr n)) (not (fx= twi n)))
             (res/Err "fft: malformed pow2 plan twiddle tables"))
-           ((and (fx<= n 65536) (or (not (fx= brl n)) (and (fx< n 16384) (not (bitrev-in-range? br 0 n)))))
+           ((and (fx< n 16384) (or (not (fx= brl n)) (not (bitrev-in-range? br n))))
             (res/Err "fft: malformed pow2 plan bitrev table"))
            ((and (eq mode 'rfft)
                  (not (and (fx= chr n) (fx= chi n)))
@@ -469,7 +452,7 @@
            ((or (not (fx= twr m)) (not (fx= twi m)) (not (fx= bfr m)) (not (fx= bfi m))
                 (not (fx= chr n)) (not (fx= chi n)))
             (res/Err "fft: malformed bluestein plan tables"))
-           ((and (fx<= m 65536) (or (not (fx= brl m)) (not (bitrev-in-range? br 0 m))))
+           ((and (fx< m 16384) (or (not (fx= brl m)) (not (bitrev-in-range? br m))))
             (res/Err "fft: malformed bluestein plan bitrev table"))
            ((and (or (eq mode 'rfft) (eq mode 'irfft)) (or (fx< rc need-rt) (fx< rs need-rt)))
             (res/Err "fft: plan lacks real unpack tables"))

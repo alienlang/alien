@@ -1580,6 +1580,7 @@
       (fft-pow2-avx-fwd-ex in-re in-im n wre wim pre pim real-p 0 emp emp 0.0 0.0)))
 
   ;; Public fail-closed fused two-pass pow2 Hilbert pair for ALL pow2 n >= 32 (computes cos/sin internally; never trusts caller!).
+  ;; The scalar arm reads only the complex twiddles and the bit-reversal table, so it builds a complex plan.
   (def fft-pow2-hilb-pair ((x f64-vec)) -> (res/Result fp/ComplexVec str)
     (let* ((n (f64-vec-len x)) (half (fxshr n 1)))
       (if (and (fx>= half 16) (fx<= half (fp/fft-max-len)) (fx= (fxand n 1) 0) (fp/is-pow2-p half))
@@ -1589,7 +1590,7 @@
             (let ((tw (fp/build-twiddles half)) (emp (f64-vec-make 0 0.0)))
               (check-cvec-finite-core
                 (fft-pow2-avx-fwd-ex x x half (car tw) (cdr tw) emp emp t 2 emp emp c1 s1)))
-            (match (fft-plan-create half)
+            (match (fft-plan-create-for half 'complex)
               ((res/Err e) (res/Err e))
               ((res/Ok pl)
                (let* ((twr (fp/fftplan-tw-re pl)) (twi (fp/fftplan-tw-im pl)) (br (fp/fftplan-bitrev pl))
@@ -1768,14 +1769,17 @@
 
   ;; Builds the requested real tables only for lengths that can be used in a half-length transform. The
   ;; oneshot modes also skip the packed four-step twiddles: packing them costs more than the one
-  ;; transform that would read them saves, and the strided twiddle loop reads the same values.
+  ;; transform that would read them saves, and the strided twiddle loop reads the same values. Transform
+  ;; lengths from 16384 up carry no bit-reversal table either, because the four-step engine that runs
+  ;; every transform of that size builds the small row and column tables it needs itself; validation
+  ;; therefore checks a table only where the scalar engine will index through it.
   (def fft-plan-create-for ((n i64) (mode sym)) -> (res/Result fp/FftPlan str)
     (cond
       ((fx<= n 0) (res/Err "fft: plan length must be positive"))
       ((fx> n (fp/fft-max-len)) (res/Err "fft: plan length exceeds maximum limit"))
       ((fp/is-pow2-p n)
        (let* ((tw (fp/build-twiddles n))
-              (br (if (fx> n 65536) (i64-vec-make 0 0) (fp/make-bitrev-table n)))
+              (br (if (fx>= n 16384) (i64-vec-make 0 0) (fp/make-bitrev-table n)))
               (emp (f64-vec-make 0 0.0))
               (empty (cons emp emp))
               (real-p (and (not (or (eq mode 'complex) (eq mode 'oneshot-complex))) (fx>= n 2) (fx<= n (fxshr (fp/fft-max-len) 1))))
@@ -1795,7 +1799,7 @@
       (t
        (let* ((m (fp/next-pow2 (fx- (fxshl n 1) 1)))
               (tw (fp/build-twiddles m))
-              (br (if (fx> m 65536) (i64-vec-make 0 0) (fp/make-bitrev-table m)))
+              (br (if (fx>= m 16384) (i64-vec-make 0 0) (fp/make-bitrev-table m)))
               (ch (fp/build-chirp n))
               ((bz !f64-vec) (f64-vec-make m 0.0))
               ((bz2 !f64-vec) (f64-vec-make m 0.0))

@@ -25,6 +25,7 @@
   (import ml.math_pure :as mp)
   (import num.fft :as fft)
   (import num.fft_plan :as fp)
+  (import num.fft_core :as fc)
   (import num.dsp_core :as dc)
   (import num.dsp_filter :as df)
   (import num.dsp_dct :as dd)
@@ -926,7 +927,8 @@
   ;; frame count and geometry.
   (struct Framing (sig f64-vec) (win f64-vec) (plan fft/FftPlan) (tw (pair f64-vec f64-vec)) (frames i64) (n-fft i64) (hop i64))
 
-  ;; Builds the centered (zero padded by n-fft/2 per side) framing of x, or the validation error.
+  ;; Builds the centered (zero padded by n-fft/2 per side) framing of x, or the validation error. Frames go
+  ;; through fft-with-plan on packed even/odd lanes and unpack with ola-twiddles, so the plan stays complex-only.
   (def- framing ((x f64-vec) (n-fft i64) (hop i64) (lim dc/DspLimits)) -> (res/Result Framing str)
     (let ((ex (dc/dsp-check-signal x lim)))
       (cond
@@ -939,7 +941,7 @@
              (cond
                ((fx> (fx* frames (fx+ pad 1)) (dc/dsp-cap-samples lim)) (res/Err "dsp: spectrogram exceeds limit"))
                ((fx> (len (dc/dsp-check-work frames (fx* 128 n-fft) lim)) 0) (res/Err "dsp: work exceeds limit"))
-               (t (match (fft/fft-plan-create pad)
+               (t (match (fc/fft-plan-create-for pad 'complex)
                     ((res/Err e) (res/Err e))
                     ((res/Ok plan)
                      (res/Ok (make-framing (dc/dsp-copy-into x 0 (f64-vec-make m 0.0) pad 0 n)

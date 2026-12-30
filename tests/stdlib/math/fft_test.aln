@@ -686,7 +686,7 @@
          (f64k (ok-cv (fft/fft-with-plan cv p64k) "fft-with-plan 64k"))
          (i64k (ok-cv (fft/ifft-with-plan f64k p64k) "ifft-with-plan 64k")))
     (progn
-      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev p64k)) 65536) "n=65536 plan keeps the radix-4 bitrev table (four-step starts above 65536)")
+      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev p64k)) 0) "n=65536 plan carries no bitrev table (four-step builds its own)")
       (assert-true (f64< (max-diff-loop re (fft/complexvec-re i64k) 0 65536 0.0) 1.0e-10) "n=65536 plan re roundtrip")
       (assert-true (f64< (max-diff-loop im (fft/complexvec-im i64k) 0 65536 0.0) 1.0e-10) "n=65536 plan im roundtrip")
       (check-bt2d-shape 128 128 311)
@@ -1638,6 +1638,77 @@
     (check-plan-mode-col0-negzero 32768)
     t))
 
+
+;; True when an i64-vec holds exactly the listed lanes.
+(def- i64-list-eq? ((v i64-vec) (xs (list i64)) (i i64)) -> bool
+  (cond ((null xs) (fx= i (i64-vec-len v)))
+        ((fx>= i (i64-vec-len v)) nil)
+        ((fx= (i64-vec-ref v i) (car xs)) (i64-list-eq? v (cdr xs) (fx+ i 1)))
+        (t nil)))
+
+;; A copy of plan p carrying bit-reversal table br, for forged-plan checks.
+(def- plan-with-br ((p fft/FftPlan) (br i64-vec)) -> fft/FftPlan
+  (fp/make-fftplan (fp/fftplan-n p) (fp/fftplan-kind p) (fp/fftplan-tw-re p) (fp/fftplan-tw-im p) br
+    (fp/fftplan-aux-len p) (fp/fftplan-chirp-re p) (fp/fftplan-chirp-im p) (fp/fftplan-bfft-re p)
+    (fp/fftplan-bfft-im p) (fp/fftplan-real-cos p) (fp/fftplan-real-sin p)))
+
+;; Plan tables: the paired bit-reversal fill (odd tails included), the length at which plans stop
+;; carrying a table the four-step engine never reads, and forged lanes the OR fold must still reject.
+(def- test-plan-tables () -> bool
+  (let* ((p8k (ok-plan (fft/fft-plan-create 8192) "pt8192"))
+         (p16k (ok-plan (fft/fft-plan-create 16384) "pt16384"))
+         (p64 (ok-plan (fft/fft-plan-create 64) "pt64"))
+         (p2 (ok-plan (fft/fft-plan-create 2) "pt2"))
+         (pb-s (ok-plan (fft/fft-plan-create 4000) "pt4000"))
+         (pb-l (ok-plan (fft/fft-plan-create 4099) "pt4099"))
+         (pre (gen-sig 16384 881)) (pim (gen-sig 16384 882))
+         (cv (ok-cv (fft/complex-vec-new pre pim) "pt cv"))
+         (f-new (ok-cv (fft/fft-with-plan cv p16k) "pt16k new"))
+         (f-old (ok-cv (fft/fft-with-plan cv (plan-with-br p16k (fp/make-bitrev-table 16384))) "pt16k old"))
+         (f-junk (ok-cv (fft/fft-with-plan cv (plan-with-br p16k (i64-vec-make 7 -1))) "pt16k junk"))
+         (tw (fp/build-twiddles 16))
+         (hilb (match (fc/fft-pow2-hilb-pair (gen-sig 2048 99))
+                 ((r/Ok v) v) ((r/Err e) (error (cat "pt hilb: " e))))))
+    (progn
+      (assert-true (i64-list-eq? (fp/make-bitrev-table 7) (list 0 2 1 3 0 2 1) 0) "bitrev 7 odd tail")
+      (assert-true (i64-list-eq? (fp/make-bitrev-table 8) (list 0 4 2 6 1 5 3 7) 0) "bitrev 8")
+      (assert-true (i64-list-eq? (fp/make-bitrev-table 13) (list 0 4 2 6 1 5 3 7 0 4 2 6 1) 0) "bitrev 13 odd tail")
+      (assert-true (i64-list-eq? (fp/make-bitrev-table 16) (list 0 8 4 12 2 10 6 14 1 9 5 13 3 11 7 15) 0) "bitrev 16")
+      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev p8k)) 8192) "8192 plan keeps its bitrev table")
+      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev p16k)) 0) "16384 plan carries no bitrev table")
+      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev pb-s)) 8192) "bluestein m=8192 keeps its bitrev table")
+      (assert-true (fx= (i64-vec-len (fp/fftplan-bitrev pb-l)) 0) "bluestein m=16384 carries no bitrev table")
+      ;; The four-step engine reads no plan table, so a full table and a junk one give the same bits.
+      (assert-true (vec-bits-eq? (fft/complexvec-re f-new) (fft/complexvec-re f-old) 0 16384) "16k full-table re bits")
+      (assert-true (vec-bits-eq? (fft/complexvec-im f-new) (fft/complexvec-im f-junk) 0 16384) "16k junk-table im bits")
+      ;; Forged lanes below the threshold still fail closed, in a four-lane block and in the scalar tail,
+      ;; including lanes outside the fixnum range, which a packed i64-vec can hold.
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)
+                              (plan-with-br p64 (i64-vec-set (i64-vec-make 64 0) 5 64)))) "bitrev lane = n")
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)
+                              (plan-with-br p64 (i64-vec-set (i64-vec-make 64 0) 5 2305843009213693952)))) "bitrev huge lane")
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)
+                              (plan-with-br p64 (i64-vec-set (i64-vec-make 64 0) 5 -9223372036854775808)))) "bitrev min lane")
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 2 0.0) (f64-vec-make 2 0.0)
+                              (plan-with-br p2 (i64-vec-set (i64-vec-make 2 0) 1 2305843009213693952)))) "bitrev huge tail lane")
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 2 0.0) (f64-vec-make 2 0.0)
+                              (plan-with-br p2 (i64-vec-set (i64-vec-make 2 0) 1 -1)))) "bitrev negative tail lane")
+      (assert-true (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 4000 0.0) (f64-vec-make 4000 0.0)
+                              (plan-with-br pb-s (i64-vec-set (i64-vec-make 8192 0) 8191 8192)))) "bluestein bitrev lane = m")
+      (assert-true (not (r/err-p (fc/fft-exec-fwd-checked (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)
+                                   (plan-with-br p64 (i64-vec-make 64 63))))) "bitrev lanes = n-1 stay valid")
+      ;; Pass 4 negates each plane, -0.0 included.
+      (assert-true (u64= (f64->bits (f64-vec-ref (car tw) 8)) (f64->bits -1.0)) "twiddle re[8] = -1")
+      (assert-true (u64= (f64->bits (f64-vec-ref (cdr tw) 8)) (f64->bits (f64- 0.0 (f64-vec-ref (cdr tw) 0)))) "twiddle im[8] negates im[0]")
+      (assert-true (u64= (f64->bits (f64-vec-ref (car tw) 11)) (f64->bits (f64- 0.0 (f64-vec-ref (car tw) 3)))) "twiddle re half")
+      ;; The Hilbert pair now builds a complex-only plan, so pin its exact output lanes.
+      (assert-true (u64= (f64->bits (f64-vec-ref (fft/complexvec-re hilb) 0)) 13871762975758713616) "hilb re[0] bits")
+      (assert-true (u64= (f64->bits (f64-vec-ref (fft/complexvec-re hilb) 17)) 13865380780975358608) "hilb re[17] bits")
+      (assert-true (u64= (f64->bits (f64-vec-ref (fft/complexvec-im hilb) 17)) 4646292473548026309) "hilb im[17] bits")
+      (assert-true (u64= (f64->bits (f64-vec-ref (fft/complexvec-re hilb) 1023)) 13868205546009613268) "hilb re[1023] bits")
+      (assert-true (u64= (f64->bits (f64-vec-ref (fft/complexvec-im hilb) 1023)) 4652418461150930674) "hilb im[1023] bits")
+      t)))
+
 ;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1664,4 +1735,5 @@
     (test-oneshot-plans)
     (test-plan-mode-bitexact)
     (test-plan-mode-col0)
+    (test-plan-tables)
     "ALL_TESTS_PASSED"))

@@ -343,6 +343,10 @@
                    (check-stft-par (nf-sig 512 287 547) 2048 512 "p2048_287")
                    (check-stft-par (nf-sig 256 513 549) 1024 256 "p1024_513")
                    (check-stft-par (nf-sig 1024 160 548) 4096 1024 "p4096_160")
+                   ;; The framing fallback (window above the batched range, and a non-power-of-two window)
+                   ;; now builds a complex-only plan; both must keep their exact bins.
+                   (check-stft-par (nf-sig 4096 9 550) 16384 4096 "f16384_9")
+                   (check-stft-par (nf-sig 3000 9 551) 12000 3000 "f12000_9")
                    (assert! (errf? (dsx/dsp-stft-power xnan 32 16)) "stft nan")
                    (assert! (errf? (dsx/dsp-stft-power-par xinf 64 13)) "stft inf")
                    (assert! (errf? (dsx/dsp-stft-power xovf 512 128)) "stft ovf")
