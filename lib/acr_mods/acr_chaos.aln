@@ -360,17 +360,46 @@
   (type FaultSchedule (list FaultOp))
   ;; Shrinker result reports reproduction and predicate evaluations, never claiming global minimality.
   (struct ShrinkResult (reproduced bool) (orig-len i64) (min-len i64) (evals i64) (schedule FaultSchedule))
-  ;; Rebuild a sorted event queue after delaying or dropping every queued message on a directed link.
-  (def- fault-queue ((q (list SimEvent)) (op FaultOp) (out (list SimEvent))) -> (list SimEvent)
-    (if (null q) out
+  ;; Merge two event lists that are each sorted by deadline and sequence, in linear time and constant stack.
+  (def- event-merge ((a (list SimEvent)) (b (list SimEvent)) (acc (list SimEvent))) -> (list SimEvent)
+    (cond ((null a) (rev-append acc b))
+          ((null b) (rev-append acc a))
+          ((event-before (car b) (car a)) (event-merge a (cdr b) (cons (car b) acc)))
+          (t (event-merge (cdr a) b (cons (car a) acc)))))
+  ;; Split events into alternating halves for the merge sort below.
+  (def- event-split ((xs (list SimEvent)) (l (list SimEvent)) (r (list SimEvent)))
+      -> (pair (list SimEvent) (list SimEvent))
+    (if (null xs) (cons l r) (event-split (cdr xs) r (cons (car xs) l))))
+  ;; Sort events by deadline and sequence in O(n log n). Recursion depth is logarithmic, and each merge is
+  ;; tail-recursive, so a long simulation can't grow the stack with its queue.
+  (def- event-sort ((xs (list SimEvent))) -> (list SimEvent)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((halves (event-split xs nil nil)))
+        (event-merge (event-sort (car halves)) (event-sort (cdr halves)) nil))))
+  ;; Split a sorted queue into the events a fault leaves alone and the messages it delays, each reversed.
+  ;; Dropped messages simply vanish, so a drop never has to reorder anything.
+  (def- fault-partition ((q (list SimEvent)) (op FaultOp) (kept (list SimEvent)) (delayed (list SimEvent)))
+      -> (pair (list SimEvent) (list SimEvent))
+    (if (null q) (cons (reverse kept) (reverse delayed))
       (let* ((ev (car q)) (hit (and (eq (simevent-kind ev) 'msg) (equal (simevent-src ev) (faultop-a op))
                                    (equal (simevent-dst ev) (faultop-b op)))))
-        (cond ((and hit (eq (faultop-kind op) 'drop)) (fault-queue (cdr q) op out))
+        (cond ((and hit (eq (faultop-kind op) 'drop)) (fault-partition (cdr q) op kept delayed))
               ((and hit (eq (faultop-kind op) 'delay))
                 (let ((d (faultop-param op)))
-                  (fault-queue (cdr q) op (event-insert (make-SimEvent (sat-add-nonneg (simevent-deliver-ms ev) (if (< d 0) 0 d))
-                    (simevent-seq ev) (simevent-kind ev) (simevent-src ev) (simevent-dst ev) (simevent-payload ev)) out nil))))
-              (t (fault-queue (cdr q) op (event-insert ev out nil)))))))
+                  (fault-partition (cdr q) op kept
+                    (cons (make-SimEvent (sat-add-nonneg (simevent-deliver-ms ev) (if (< d 0) 0 d))
+                            (simevent-seq ev) (simevent-kind ev) (simevent-src ev) (simevent-dst ev)
+                            (simevent-payload ev))
+                          delayed))))
+              (t (fault-partition (cdr q) op (cons ev kept) delayed))))))
+  ;; Rebuild a sorted event queue after delaying or dropping every queued message on a directed link.
+  ;; The untouched events were already sorted, so they need no work beyond the partition pass. Only the
+  ;; delayed messages get sorted, because saturating their deadlines can collapse distinct times onto the
+  ;; same instant and leave their sequences out of order, and then one merge rejoins the queue. Inserting
+  ;; every event into a fresh sorted list instead was quadratic even when the fault matched nothing.
+  (def- fault-queue ((q (list SimEvent)) (op FaultOp)) -> (list SimEvent)
+    (let ((parts (fault-partition q op nil nil)))
+      (if (null (cdr parts)) (car parts) (event-merge (car parts) (event-sort (cdr parts)) nil))))
   ;; Apply one explicit injection now; schedule timing belongs to chaos-schedule-step, not this primitive.
   (def chaos-apply-fault ((w SimWorld) (op FaultOp)) -> SimWorld
     (let ((k (faultop-kind op)) (a (faultop-a op)) (b (faultop-b op)) (p (faultop-param op)))
@@ -382,7 +411,7 @@
             ((eq k 'skew) (sim-world-set-skew w a p))
             ((eq k 'inject) (record (sim-world-schedule-timer w p a b) 'inject a a (str (list p b))))
             ((or (eq k 'drop) (eq k 'delay))
-              (record (set-queue w (fault-queue (simworld-queue w) op nil) (simworld-rng w) (simworld-next-seq w)) k a b (str p)))
+              (record (set-queue w (fault-queue (simworld-queue w) op) (simworld-rng w) (simworld-next-seq w)) k a b (str p)))
             (t (error (cat "chaos-apply-fault: unknown kind " (str k)))))))
   ;; Reject malformed ordering rather than silently re-timing a fault hidden behind a later index.
   (def- validate-schedule ((sched FaultSchedule) (previous i64)) -> bool

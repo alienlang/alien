@@ -550,11 +550,47 @@
     (check "chaos-check-seeds wraps across i64 max" (chaos/checkresult-ok sr)))
   t)
 
+;; Queue timers with decreasing delays, so building a long fixture stays linear on its own.
+(def- many-timers ((w chaos/SimWorld) (i i64)) -> chaos/SimWorld
+  (if (<= i 0) w (many-timers (chaos/sim-world-schedule-timer w i "a" "x") (- i 1))))
+
+;; Time reps drop faults against the same world, keeping the best run so preemption noise can't fail the
+;; scale check below. Each run must leave want events pending; returns the best ms, or -1 on a wrong result.
+(def- fault-best-ms ((w chaos/SimWorld) (want i64) (reps i64) (best i64)) -> i64 !io
+  (if (= reps 0) best
+    (let* ((t0 (sys-time-ns))
+           (w1 (chaos/chaos-apply-fault w (chaos/make-FaultOp 0 'drop "a" "b" 0)))
+           (dt (/ (- (sys-time-ns) t0) 1000000)))
+      (if (= (chaos/sim-world-pending w1) want)
+        (fault-best-ms w want (- reps 1) (if (< dt best) dt best))
+        -1))))
+
+;; Regression: a drop or delay fault used to insert every queued event into a fresh sorted list, which was
+;; quadratic even when the fault matched nothing (about 3.1 s over 32,000 timers, quadrupling as the queue
+;; doubled). Untouched events now keep their order from one partition pass, while delayed messages still
+;; dispatch by sequence when saturation collapses their deadlines onto the same instant.
+(def- test-fault-queue-scale () -> bool !io
+  (let* ((w0 (chaos/sim-world-send (chaos/sim-world-new 1 (chaos/fault-config-default)) "a" "b" "first"))
+         (w1 (chaos/chaos-apply-fault w0 (chaos/make-FaultOp 0 'delay "a" "b" 100)))
+         (w2 (cdr (chaos/sim-world-step (chaos/sim-world-schedule-timer w1 1 "n" "t"))))
+         (w3 (chaos/sim-world-send w2 "a" "b" "second"))
+         (w4 (chaos/chaos-apply-fault w3 (chaos/make-FaultOp 0 'delay "a" "b" 1152921504606846975)))
+         (p1 (chaos/sim-world-step w4)) (ev1 (car p1))
+         (p2 (chaos/sim-world-step (cdr p1))) (ev2 (car p2)))
+    (check "saturated delay dispatches by sequence"
+      (and (not (null ev1)) (equal (chaos/simevent-payload ev1) "first")
+           (not (null ev2)) (equal (chaos/simevent-payload ev2) "second"))))
+  (let* ((w (many-timers (chaos/sim-world-new 1 (chaos/fault-config-default)) 32000))
+         (best (fault-best-ms w 32000 3 1000000)))
+    (check "fault over 32000 queued timers is linear-time" (and (>= best 0) (< best 150))))
+  t)
+
 ;; Execute pure regressions before the live adapter and assert cross-target deterministic trace fingerprint.
 (def xa-cli-main () -> i64 (!io !actors !try)
   (test-determinism)
   (test-clock)
   (test-clock-overflow)
+  (test-fault-queue-scale)
   (test-network)
   (test-crash-restart-semantics)
   (test-trace-escaping)
