@@ -544,8 +544,7 @@
 
   (def- leaf-atom? ((e fe/MirExpr)) -> bool
     (match e
-      ((fe/MEInt _) t) ((fe/MEVar _) t) ((fe/MEStr _) t)
-      ((fe/MENil) t) ((fe/MEBool _) t) ((fe/METrap _) t)
+      ((or (fe/MEInt _) (fe/MEVar _) (fe/MEStr _) (fe/MENil) (fe/MEBool _) (fe/METrap _)) t)
       (_ nil)))
 
   (def- env-with-fx ((e fe/MirExpr) (env (list (pair str i64)))) -> (list (pair str i64))
@@ -584,7 +583,8 @@
     (cond
       ((null es) w)
       ((leaf-atom? (car es)) (push-cg-seq (cdr es) env w))
-      (t (cons (CgSeq es nil env) w))))
+      ((null (cdr es)) (cons (CgExpr (car es) nil env) w))
+      (t (cons (CgExpr (car es) nil env) (cons (CgSeq (cdr es) nil (env-with-fx (car es) env)) w)))))
 
   ;; Pack 4 saturating 16-bit counters for vec-get 0..3 into a single i64 during CG scan.
   (def- bump-vget-pack ((vc i64) (idx i64)) -> i64
@@ -612,15 +612,11 @@
              (scan-fn-cg rest ret-dst nf p-off lim edges vc)))
           ((CgSeq es in-ret env)
            (cond
-             ((null es) (scan-fn-cg rest ret-dst nf p-off lim edges vc))
-             ((and in-ret (null (cdr es)))
-              (scan-fn-cg (cons (CgExpr (car es) t env) rest) ret-dst nf p-off lim edges vc))
+             ((or (null es) (not in-ret)) (scan-fn-cg (push-cg-seq es env rest) ret-dst nf p-off lim edges vc))
+             ((null (cdr es)) (scan-fn-cg (cons (CgExpr (car es) t env) rest) ret-dst nf p-off lim edges vc))
              (t
               (let ((h (car es)))
-                (scan-fn-cg (push-cg-sub h env
-                              (if in-ret
-                                (cons (CgSeq (cdr es) t (env-with-fx h env)) rest)
-                                (push-cg-seq (cdr es) (env-with-fx h env) rest)))
+                (scan-fn-cg (push-cg-sub h env (cons (CgSeq (cdr es) t (env-with-fx h env)) rest))
                             ret-dst nf p-off lim edges vc)))))
           ((CgLet bs body in-ret env)
            (if (null bs)

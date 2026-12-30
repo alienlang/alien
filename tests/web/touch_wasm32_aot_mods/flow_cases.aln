@@ -37,6 +37,18 @@
   (def- fan-out ((e str)) -> str
     (cat "(def- a (x) (if (strp x) 1 2))\n(def- b (x) (bit-and x 7))\n(def- q () (p \"abc\"))\n(def- p (x) " e ")\n"))
 
+  ;; The one call of u with a string stands behind another call in a list of operands, or the string in either arm of an if.
+  (def- later-operands () -> (list FlowCase)
+    (let ((c (lambda ((name str) (e str)) -> FlowCase
+               (tap (cat "flow_later_" name) "(def- u (x) (bit-and x 7))\n(def- o (n) (- n 1))\n(def- two (x y) y)\n"
+                    (cat "(progn (u 1) " e ")") ""))))
+      (list
+        (funcall c "vector" "(vec (o 2) (u \"abc\"))") (funcall c "third" "(vec (o 2) 7 (o 3) (u \"abc\"))")
+        (funcall c "field" "(make-Duo (o 2) (u \"abc\"))") (funcall c "text" "(str-cat (int->str (o 2)) (int->str (u \"abc\")))")
+        (funcall c "argument" "(two (o 2) (u \"abc\"))") (funcall c "and" "(and (o 2) (u \"abc\"))") (funcall c "or" "(or (nilp (o 2)) (u \"abc\"))")
+        (funcall c "sequence" "(let ((x (progn (o 2) (u \"abc\") 3))) x)")
+        (funcall c "then" "(u (if (= k 0) \"abc\" 1))") (funcall c "else" "(u (if (= k 5) 1 \"abc\"))"))))
+
   ;; "_" is an ordinary name in let and in parameters, and only an unbound field in a pattern.
   (def- underscores () -> (list FlowCase)
     (list
@@ -102,7 +114,7 @@
 
   ;; All fixed cases, the grid and 250 random programs.
   (def flow-cases () -> (list FlowCase)
-    (append (returned) (append (underscores) (append (entries) (append (node-args 0 nil) (append (wide) (generated 0 (fx+ (g/grid-size) 250) nil)))))))
+    (append (returned) (append (later-operands) (append (underscores) (append (entries) (append (node-args 0 nil) (append (wide) (generated 0 (fx+ (g/grid-size) 250) nil))))))))
 
   ;; Compile every case into dir and return the commands that run them.
   (def flow-cmds ((dir str) (cs (list FlowCase)) (acc (list str))) -> (list str) !fs
