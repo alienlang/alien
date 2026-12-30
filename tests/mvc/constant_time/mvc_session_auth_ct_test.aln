@@ -26,10 +26,10 @@
 ;;; 3. Results: session_auth_sweep.aln, at -O1 and -O2 on both targets, with the shipped comparisons and with opposite ones
 ;;; of the same length rule. AArch64 programs run under qemu-aarch64; without it only those runs are left out, with a
 ;;; [SKIP] line and MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS at the end. A missing or unsafe tool of build/ is a failure.
-;;; 4. Cost of the longest request that a client can cause, counted and not timed: the steps that alien-air-eval takes on the
-;;; code before optimization, and the bytes that the x86-64 programs at -O1 and -O2 allocate. In the first count a call of the
-;;; runtime is one step, however much it copies, which the second one shows. Neither shows a call that reads much and writes
-;;; little, such as a search; the static check refuses those on secret text, but for ct-eq.
+;;; 4. Cost of the longest requests that a client can cause, counted and not timed: the steps that alien-air-eval takes on the
+;;; code before optimization, and the bytes that programs for this machine at -O1 and -O2 allocate. In the first count a call
+;;; of the runtime is one step, however much it copies, which the second one shows. Neither shows a call that reads much and
+;;; writes little, such as a search; the static check refuses those on secret text, but for ct-eq.
 ;;; Not checked: other modules, such as pkce-verifier-valid-p of lib/web/auth.aln, which reads a new verifier at the start
 ;;; of a login, the parsers of requests and of JSON, and the functions between a request and the checked ones. Comparisons
 ;;; that act on a verdict in mvc.session and mvc.auth_flows are in ../mvc_auth_session_ct_test.aln.
@@ -529,8 +529,7 @@
 
 ;; == 5. Cost of the longest code ==
 
-;; Program with the size of the body of a token request whose code is n times the character c. A code of 4,096 plain
-;; characters gives 4,301 bytes, and one of escaped characters 12,493.
+;; Program with the size of the body of a token request whose code is the text c repeated to n characters.
 (def- cost-program () -> str
   (cat "(import mvc.auth_oidc :as ao)\n(import web.oidc :as oidc)\n(import result :as res)\n"
        "(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
@@ -543,46 +542,54 @@
        "  (match (ao/oidc-token-request (provider) (times n c) \"verifier-0123456789abcdef0123456789abcdef01234\") ((res/Ok r) (len (cdr r))) ((res/Err _) -1)))\n"
        "(def main () -> i64 0)\n"))
 
-;; Steps for a request with the plain and the escaped code: 1,655,826 and 9,459,061 with the shipped encoder. One that picks
-;; each byte by a scan of 128 cells takes 39,552,121 for the escaped one. The evaluator stops with an error at the limit.
+;; Codes of 4,096 characters: (text that is repeated, size of the body, most steps, most bytes). The first is plain, every
+;; second character of the next one is escaped, and all of the last one are. With the shipped encoder they take 1,655,826,
+;; 6,313,301 and 9,459,061 steps and at most 52,368, 482,808 and 765,488 bytes: about half of each limit. An encoder that picks
+;; each byte by a scan of 128 cells takes 39,552,121 steps for the last one.
+(type cost-case (tuple str i64 i64 i64))
+(def- cost-cases () -> (list cost-case) (list (vec "a" 4301 3500000 120000) (vec "a:" 8397 13000000 1000000) (vec ":" 12493 20000000 1550000)))
+;; The shell command that runs prog on each case, with an empty environment, after the command first.
+(def- on-cases ((first str) (prog (fn (cost-case) str !pure))) -> str
+  (string-join (cons first (map-list (lambda ((c cost-case)) -> str (cat "env -i " (funcall prog c) " --call body-size --args '(\"" (at c 0) "\" 4096)'")) (cost-cases))) " && "))
+
+;; Steps for each request. The evaluator stops with an error at the limit.
 (def- step-job ((dir str)) -> any
-  (vec (make-want "steps of the longest requests" 0 (list (vec "4301" "" "" "") (vec "12493" "" "" "")))
-       (list "/bin/sh" "-c" (cat "build/alien --emit-air --lib-dir lib --file \"$1\" --out \"$2\" >&2 && build/alien-air-eval --file \"$2\" --call body-size --args \"$3\" --fuel 3500000"
-                                 " && build/alien-air-eval --file \"$2\" --call body-size --args \"$4\" --fuel 20000000")
-             "sh" (cat dir "/cost.aln") (cat dir "/cost.air") "(\"a\" 4096)" "(\":\" 4096)")
+  (vec (make-want "steps of the longest requests" 0 (map-list (lambda ((c cost-case)) -> row (vec (str (at c 1)) "" "" "")) (cost-cases)))
+       (list "/bin/sh" "-c" (on-cases "build/alien --emit-air --lib-dir lib --file \"$1\" --out \"$2\" >&2"
+                              (lambda ((c cost-case)) -> str (cat "build/alien-air-eval --file \"$2\" --fuel " (str (at c 2)))))
+             "sh" (cat dir "/cost.aln") (cat dir "/cost.air"))
        nil nil 1200))
 
-;; Bytes that a program allocates for each of these requests, on stdout after the size of the body.
+;; Bytes that a program for this machine allocates for each request, on stdout after the size of the body.
 (def- byte-job ((dir str) (level str)) -> any
-  (vec (cat "bytes of the longest requests (x86-64, " level ")")
-       (list "/bin/sh" "-c" "build/alien \"$1\" --strict-types --lib-dir lib --file \"$2\" --bin \"$3\" >&2 && \"$3\" --gc-stats --call body-size --args \"$4\" 2>&1 && \"$3\" --gc-stats --call body-size --args \"$5\" 2>&1"
-             "sh" level (cat dir "/cost.aln") (cat dir "/cost" level) "(\"a\" 4096)" "(\":\" 4096)")
+  (vec (cat "bytes of the longest requests (native, " level ")")
+       (list "/bin/sh" "-c" (on-cases "build/alien \"$1\" --strict-types --lib-dir lib --file \"$2\" --bin \"$3\" >&2 && exec 2>&1" (lambda ((_c cost-case)) -> str "\"$3\" --gc-stats"))
+             "sh" level (cat dir "/cost.aln") (cat dir "/cost" level))
        nil nil 1200))
 
 ;; The number after ALLOC_BYTES= in the line ln of --gc-stats, or nil.
 (def- allocated ((ln str)) -> (? i64)
   (let* ((key " ALLOC_BYTES=") (k (string-find ln key 0)) (from (fx+ k (len key))) (end (if (fx< k 0) -1 (string-find ln " " from))))
     (if (or (not (s/starts-with ln "GC_COLLECTIONS=")) (fx< end 0)) nil (s/parse-uint (sub ln from end)))))
-;; What is wrong with the output of byte-job, or nil. The shipped encoder allocates up to 52,368 and 765,488 bytes.
-(def- byte-fault ((out str)) -> (? str)
-  (let ((xs (lines-of out)))
-    (if (not (and (fx= (length xs) 4) (equal (nth 0 xs) "4301") (equal (nth 2 xs) "12493"))) (cat "not two requests and their counts:\n" out)
-      (let ((a (allocated (nth 1 xs))) (b (allocated (nth 3 xs))))
-        (cond ((or (null a) (null b)) (cat "no count of bytes:\n" out))
-              ((or (fx> a 120000) (fx> b 1200000)) (cat "too many bytes: " (str a) " and " (str b) ", allowed 120000 and 1200000"))
-              (t nil))))))
+;; What is wrong with the output of byte-job, or nil: for each of cs the size of the body and then its count of bytes.
+(def- byte-fault ((out str)) -> (? str) (count-fault (lines-of out) (cost-cases)))
+(def- count-fault ((xs (list str)) (cs (list cost-case))) -> (? str)
+  (cond ((null cs) (if (null xs) nil (cat "unexpected line: " (car xs))))
+        ((or (null xs) (null (cdr xs)) (not (equal (car xs) (str (at (car cs) 1))))) (cat "not a body of " (str (at (car cs) 1)) " bytes and its count: " (if (null xs) "" (car xs))))
+        (t (let ((n (allocated (car (cdr xs)))))
+             (cond ((null n) (cat "no count of bytes: " (car (cdr xs))))
+                   ((fx> n (at (car cs) 3)) (cat "too many bytes: " (str n) ", allowed " (str (at (car cs) 3))))
+                   (t (count-fault (cdr (cdr xs)) (cdr cs))))))))
 
 ;; Outputs that byte-fault gets wrong.
 (def- byte-faults () -> (list str)
-  (let* ((g (lambda ((n str)) -> str (cat "GC_COLLECTIONS=0 PEAK_LIVE=0 ALLOC_BYTES=" n " MINOR=0\n")))
+  (let* ((g (lambda ((size str) (n str)) -> str (cat size "\nGC_COLLECTIONS=0 PEAK_LIVE=0 ALLOC_BYTES=" n " MINOR=0\n"))) (a (funcall g "4301" "120000")) (b (funcall g "8397" "1000000")) (c (funcall g "12493" "1550000"))
          (one (lambda ((name str) (ok bool) (out str)) -> (list str) (if (eq (null (byte-fault out)) ok) nil (list (cat "bytes: " name))))))
-    (->> (funcall one "at the limits" t (cat "4301\n" (funcall g "120000") "12493\n" (funcall g "1200000")))
-         (append (funcall one "plain over" nil (cat "4301\n" (funcall g "120001") "12493\n" (funcall g "1"))))
-         (append (funcall one "escaped over" nil (cat "4301\n" (funcall g "1") "12493\n" (funcall g "1200001"))))
-         (append (funcall one "no number" nil (cat "4301\n" (funcall g "") "12493\n" (funcall g "1"))))
-         (append (funcall one "no counts" nil "4301\n12493\n")) (append (funcall one "nothing" nil ""))
-         (append (funcall one "a request was refused" nil (cat "-1\n" (funcall g "1") "12493\n" (funcall g "1"))))
-         (append (funcall one "one request" nil (cat "4301\n" (funcall g "1")))))))
+    (->> (funcall one "at the limits" t (cat a b c))
+         (append (funcall one "plain over" nil (cat (funcall g "4301" "120001") b c))) (append (funcall one "mixed over" nil (cat a (funcall g "8397" "1000001") c)))
+         (append (funcall one "escaped over" nil (cat a b (funcall g "12493" "1550001")))) (append (funcall one "no number" nil (cat a (funcall g "8397" "") c)))
+         (append (funcall one "no counts" nil "4301\n8397\n12493\n")) (append (funcall one "nothing" nil "")) (append (funcall one "a request was refused" nil (cat (funcall g "-1" "1") b c)))
+         (append (funcall one "a request is missing" nil (cat a b))) (append (funcall one "one line more" nil (cat a b c "{\"profile\":[]}\n"))))))
 
 ;; == 6. Main ==
 
