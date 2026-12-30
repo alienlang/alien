@@ -32,17 +32,19 @@
 ;; State words: pool depth 0, live objects 8, clock 16, turns 24, frames 32, timer context 40 and function 48, timers run
 ;; 56, selectors 64, classes 72, autoreleased objects 96, window 120, controller 128, host 136, allocations 144, violations 152, fault kind
 ;; 160 (1 nil, 2 c, 3 alloc), its place 168, places passed 176, blocks of memory 184 and their number 192, the tag of a handle 200, leaks 208.
-;; Keep the bits of a handle in object fields; decode only when the double dereferences it.
+;; Keep the bits of a handle in object fields; decode only when the double dereferences it. The word
+;; accessors use fixed-width arithmetic, because the tag doesn't fit a fixnum and exact arithmetic
+;; made a bignum for every word read.
 (def- tag () -> int 12970366926827028480)
 (def- handle ((p int)) -> int !ffi (if (= p 0) 0 (+ p (g (st-get) 200))))
 (def- addr ((p int)) -> int
   ;; C-ptr wrappers and integer-register wrappers can present the same bits differently.
-  (let ((bits (mod p 18446744073709551616))) (if (>= bits (tag)) (- bits (tag)) bits)))
+  (let ((bits (u64 p))) (if (u64>= bits 12970366926827028480) (u64- bits 12970366926827028480) bits)))
 (def- g ((p int) (at i64)) -> int !ffi
-  (let* ((v (ffi-read-i64 (addr p) at)) (bits (mod v 18446744073709551616)))
-    (if (and (>= bits (tag)) (< bits (+ (tag) 281474976710656))) bits v)))
+  (let* ((v (ffi-read-i64 (addr p) at)) (bits (u64 v)))
+    (if (and (u64>= bits 12970366926827028480) (u64< bits 12970648401803739136)) bits v)))
 (def- p! ((p int) (at i64) (v int)) -> bool !ffi
-  (progn (if (>= v (tag)) (ffi-write-ptr (addr p) at v) (ffi-write-i64 (addr p) at v)) t))
+  (progn (if (and (>= v 0) (u64>= v 12970366926827028480)) (ffi-write-ptr (addr p) at v) (ffi-write-i64 (addr p) at v)) t))
 (def- f ((p int) (at i64)) -> f64 !ffi (ffi-read-f64 (addr p) at))
 (def- f! ((p int) (at i64) (v f64)) -> bool !ffi (progn (ffi-write-f64 (addr p) at v) t))
 (def- copy! ((to int) (from int) (n i64)) -> bool !ffi (progn (ffi-memcpy (addr to) (addr from) n) t))
@@ -85,13 +87,29 @@
 
 ;; ---- Selectors and classes ----
 
-;; The word for a name in a list of {next, text}, added if new.
-(def- intern ((list-at i64) (node int) (name str)) -> int !ffi
+;; True when the C string at p is exactly name, compared byte by byte in place. A lookup used to copy
+;; every candidate name into an Alien string first, so one probe run made tens of millions of copies.
+(def- cs-eq-at ((p int) (name str) (i i64)) -> bool !ffi
+  (if (fx= i (len name)) (fx= (ffi-read-u8 p i) 0)
+    (and (fx= (ffi-read-u8 p i) (byte name i)) (cs-eq-at p name (fx+ i 1)))))
+(def- cs-eq ((p int) (name str)) -> bool !ffi (and (not (= p 0)) (cs-eq-at (addr p) name 0)))
+;; A small hash of a name, for the selector buckets below.
+(def- name-hash ((name str) (i i64) (h i64)) -> i64
+  (if (fx= i (len name)) h (name-hash name (fx+ i 1) (fxand (fx+ (fx* h 33) (byte name i)) 65535))))
+
+;; The word for a name in a bucket of {next, text}, added if new. Selectors live in 128 buckets by
+;; name hash (the table is state word 64, made on first use), so a lookup walks a few names instead
+;; of every selector the app has used. A name still has exactly one interned pointer.
+(def- intern ((slot int) (node int) (name str)) -> int !ffi
   (cond
-    ((= node 0) (let ((n (ffi-alloc-buf 16)) (d (st-get))) (p! n 0 (g d list-at)) (p! n 8 (dup name)) (p! d list-at n) (g n 8)))
-    ((equal (cs (g node 8)) name) (g node 8))
-    (t (intern list-at (g node 0) name))))
-(def- on-sel ((name int)) -> int !ffi (let ((d (st-get))) (handle (intern 64 (g d 64) (cs name)))))
+    ((= node 0) (let ((n (ffi-alloc-buf 16))) (p! n 0 (g slot 0)) (p! n 8 (dup name)) (p! slot 0 n) (g n 8)))
+    ((cs-eq (g node 8) name) (g node 8))
+    (t (intern slot (g node 0) name))))
+(def- on-sel ((name int)) -> int !ffi
+  (let* ((d (st-get)) (n (cs name))
+         (tab (if (= (g d 64) 0) (progn (p! d 64 (ffi-alloc-buf 1024)) (g d 64)) (g d 64)))
+         (slot (+ tab (fx* 8 (fxand (name-hash n 0 5381) 127)))))
+    (handle (intern slot (g slot 0) n))))
 
 ;; Superclasses of the classes that UIKit and Foundation provide.
 (def- super-of ((n str)) -> str
@@ -108,7 +126,7 @@
        "UILabel UIScrollView UIScreen UIScene UIWindowScene UIViewController AMUIKitViewController AlienPicNativeBridge "))
 
 ;; A class in the list of {class at 176}, or 0.
-(def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (equal (cs (g c 16)) n)) c (find-class (g c 176) n)))
+(def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (cs-eq (g c 16) n)) c (find-class (g c 176) n)))
 (def- make-class ((n str) (super int) (registered i64)) -> int !ffi
   (let ((c (handle (ffi-alloc-buf 256))) (d (st-get)))
     (p! c 0 1) (p! c 16 (dup n)) (p! c 24 super) (p! c 32 registered) (p! c 176 (g d 72)) (p! d 72 c) c))
@@ -139,8 +157,8 @@
     (print (cat (cs (g c 16)) " " (cs sel) " " (cs types)))
     (p! c (fx+ 48 (fx* 16 n)) sel) (p! c (fx+ 56 (fx* 16 n)) imp) (p! c 40 (fx+ n 1)) t))
 (def- method ((c int) (sel str) (i i64)) -> int !ffi
-  (cond ((= i (g c 40)) 0) ((equal (cs (g c (fx+ 48 (fx* 16 i)))) sel) (g c (fx+ 56 (fx* 16 i)))) (t (method c sel (fx+ i 1)))))
-(def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (equal (cs (g c 16)) n) (kind-p (g c 24) n))))
+  (cond ((= i (g c 40)) 0) ((cs-eq (g c (fx+ 48 (fx* 16 i))) sel) (g c (fx+ 56 (fx* 16 i)))) (t (method c sel (fx+ i 1)))))
+(def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (cs-eq (g c 16) n) (kind-p (g c 24) n))))
 (def- is ((o int) (n str)) -> bool !ffi (and (not (= o 0)) (kind-p (g o 0) n)))
 
 ;; ---- Objects ----

@@ -533,7 +533,7 @@
           (hash-baseline-tools repo-dir tmp-dir (cdr tools) s4 (put m tp dig)))))))
 
 ;; Build tools from the pinned baseline with build/alien-compiler and cache stripped digests.
-(def- build-and-cache-baseline ((base-sha str) (cache-p str) (hdr str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
+(def- build-and-cache-baseline ((base-sha str) (comp-sha str) (cache-p str) (hdr str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "tk-base-tools"
     (lambda ((dir str)) -> (? (map str str))
       (let* ((tar-p (sh/path-join dir "base.tar"))
@@ -545,12 +545,20 @@
              (r-tar (if mk-ok (sh/exec-cmd (list "tar" "-xf" tar-p "-C" repo-d) "") (vec 1 "" "git archive failed")))
              (r-cp (if (fx= (at r-tar 0) 0) (sh/exec-cmd (list "cp" "build/alien-compiler" comp-dst) "")
                      (vec 1 "" "tar failed")))
-             (r-tc (if (fx= (at r-cp 0) 0) (sh/exec-cmd (list "touch" comp-dst) "") (vec 1 "" "cp compiler failed")))
+             ;; Assemble the compiler source before touching the copied compiler. The archive has no
+             ;; build/xa_compiler_all.aln, so make would otherwise generate it newer than the copy and
+             ;; rebuild the baseline compiler through all its stages, which isn't the compiler this
+             ;; gate means to build the baseline tools with.
+             (r-asm (if (fx= (at r-cp 0) 0) (sh/exec-cmd (list "make" "-C" repo-d "build/xa_compiler_all.aln") "")
+                      (vec 1 "" "cp compiler failed")))
+             (r-tc (if (fx= (at r-asm 0) 0) (sh/exec-cmd (list "touch" comp-dst) "") (vec 1 "" "assemble baseline failed")))
              (jobs (if (equal (sh/getenv "JOBS") "1") "-j1" "-j4"))
-             (r-mk (if (fx= (at r-tc 0) 0) (sh/exec-cmd (list "make" "-C" repo-d jobs "tools") "")
-                     (vec 1 "" "touch failed"))))
-        (if (not (fx= (at r-mk 0) 0))
-          (progn (print-err (cat "[FAIL] baseline " base-sha " `make tools` failed: " (at r-mk 2))) nil)
+             (same-before (and (fx= (at r-tc 0) 0) (equal (sha256-file comp-dst) comp-sha)))
+             (r-mk (if same-before (sh/exec-cmd (list "make" "-C" repo-d jobs "tools") "")
+                     (vec 1 "" "copied compiler identity changed")))
+             (same-after (and (fx= (at r-mk 0) 0) (equal (sha256-file comp-dst) comp-sha))))
+        (if (not same-after)
+          (progn (print-err (cat "[FAIL] baseline " base-sha " `make tools` failed or replaced the copied compiler: " (at r-mk 2))) nil)
           (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 2048) hdr) 10))
                  (hr (hash-baseline-tools repo-d dir (all-16-tools) sb0 (map))))
             (if (null hr)
@@ -559,15 +567,18 @@
                 (sh/write-atomic cache-p (car hr) 420)
                 (cdr hr)))))))))
 
-;; Load or compute the pinned stripped SHA-256 baseline map for all 16 make tools binaries.
+;; Load or compute the pinned stripped SHA-256 baseline map for all 16 make tools binaries. The
+;; v2 recipe matters as much as the identities: an older cache under the unversioned name could
+;; hold digests from a baseline compiler that make had rebuilt, even though build/alien-compiler
+;; hadn't changed, so that cache must never answer here.
 (def- get-baseline-tool-map ((base-sha str) (comp-sha str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
   (let* ((cache-p (sh/path-join (sh/getenv-or "TMPDIR" "/tmp")
-                                (cat "tk_baseline_tools_" (sub base-sha 0 12) "_" (sub comp-sha 0 12) ".sha256")))
-         (hdr (cat "# base=" base-sha " compiler=" comp-sha))
+                                (cat "tk_baseline_tools_v2_" (sub base-sha 0 12) "_" (sub comp-sha 0 12) ".sha256")))
+         (hdr (cat "# base=" base-sha " compiler=" comp-sha " recipe=copied-compiler-v2"))
          (cached (load-cached-baseline cache-p hdr)))
     (if (not (null cached))
       cached
-      (build-and-cache-baseline base-sha cache-p hdr))))
+      (build-and-cache-baseline base-sha comp-sha cache-p hdr))))
 
 ;; Require executable tools with zero touch_kit bytes and stripped SHA-256 equal to the baseline.
 (def- scan-tools-loop ((tools (list str)) (base-map (map str str)) (tmp-dir str)

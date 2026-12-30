@@ -114,19 +114,38 @@
     (if (null fs) (reverse acc)
       (staged-paths-loop dir (cdr fs) (cons (sh/path-join dir (sh/basename (car fs))) acc))))
 
-  ;; Compile mutated Java sources with the named probe against the matching DSO; return the number of survivors.
-  (def host-mutant-runs ((tl (vec str)) (srcs (list str)) (name str) (lib str) (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
-    (if (null ms) bad
-      (let* ((m (car ms)) (dir (sh/path-join (at tl 6) (cat name "-mut"))) (cls (sh/path-join dir "cls")) (_ (sh/mkdir-p cls))
+  ;; Stage every mutant into a directory of its own, paired with the compiler arguments that build its
+  ;; whole source set and the named probe. A family used to reuse one directory one mutant at a time,
+  ;; so no class from an earlier mutant can be left behind for a later one now either.
+  (def- stage-host-mutants ((tl (vec str)) (srcs (list str)) (name str) (ms (list (vec str))) (i i64))
+      -> (list (tuple (vec str) bool str (list str))) (!fs !fs-ro)
+    (if (null ms) nil
+      (let* ((m (car ms)) (dir (sh/path-join (at tl 6) (cat name "-mut" (str i)))) (cls (sh/path-join dir "cls")) (_ (sh/mkdir-p cls))
              (ok (stage-mutant-srcs dir srcs m t)) (pj (sh/path-join dir (cat name ".java")))
-             (_w (write-file pj (read-file (cat (at tl 6) "/probe/com/alien/touch/" name ".java"))))
-             (jc (sh/exec-cmd (cons (at tl 3) (append (jdk/fast-javac-flags) (append (list "-d" cls pj) (staged-paths-loop dir srcs nil)))) ""))
-             (r (if (= (at jc 0) 0) (run-java tl lib cls name) jc)) (want (cat "[FAIL] " name " " (at m 3))))
-        (if (and ok (= (at jc 0) 0) (= (at r 0) 1) (equal (at r 1) (cat want "\n")) (equal (at r 2) ""))
-          (progn (print (cat "[OK] test_android_leaf_s host mutant killed: " (at m 0) " (" want ")"))
-                 (host-mutant-runs tl srcs name lib (cdr ms) bad))
-          (progn (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n" (at r 1) (at r 2)))
-                 (host-mutant-runs tl srcs name lib (cdr ms) (+ bad 1)))))))
+             (_w (write-file pj (read-file (cat (at tl 6) "/probe/com/alien/touch/" name ".java")))))
+        (cons (vec m ok cls (append (list "-d" cls pj) (staged-paths-loop dir srcs nil)))
+              (stage-host-mutants tl srcs name (cdr ms) (+ i 1))))))
+
+  ;; The compiler arguments of a staged family, in order.
+  (def- mutant-rows ((staged (list (tuple (vec str) bool str (list str))))) -> (list (list str))
+    (if (null staged) nil (cons (at (car staged) 3) (mutant-rows (cdr staged)))))
+
+  ;; Run each compiled mutant in a fresh -Xcheck:jni JVM and demand its exact named failure.
+  (def- run-host-mutants ((tl (vec str)) (name str) (lib str) (staged (list (tuple (vec str) bool str (list str))))
+                          (built (list (tuple i64 str str))) (bad i64)) -> i64 (!io !exec)
+    (if (null staged) bad
+      (let* ((m (at (car staged) 0)) (ok (at (car staged) 1)) (cls (at (car staged) 2)) (jc (car built))
+             (r (if (= (at jc 0) 0) (run-java tl lib cls name) jc)) (want (cat "[FAIL] " name " " (at m 3)))
+             (dead (and ok (= (at jc 0) 0) (= (at r 0) 1) (equal (at r 1) (cat want "\n")) (equal (at r 2) ""))))
+        (if dead (print (cat "[OK] test_android_leaf_s host mutant killed: " (at m 0) " (" want ")"))
+          (print-err (cat "[FAIL] test_android_leaf_s host mutant survived: " (at m 0) " (want '" want "')\n" (at r 1) (at r 2))))
+        (run-host-mutants tl name lib (cdr staged) (cdr built) (+ bad (if dead 0 1))))))
+
+  ;; Compile a family of mutated Java sources in one warm JVM, then run each mutant against the matching
+  ;; DSO in a fresh JVM of its own. Returns the number of survivors.
+  (def host-mutant-runs ((tl (vec str)) (srcs (list str)) (name str) (lib str) (ms (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((staged (stage-host-mutants tl srcs name ms 0)))
+      (run-host-mutants tl name lib staged (jdk/batch-javac (at tl 3) (at tl 2) (mutant-rows staged)) bad)))
 
   ;; Constructor stale-leaf probe for a scalar with the validity bit in the high word.
   (def stale-op-probe ((sym str) (op str)) -> str

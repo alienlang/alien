@@ -35,12 +35,14 @@
 ;; (1 nil, 2 alloc, 3 clear, 4 gone, 5 any hook of a probe), its place 128, places passed 136, hooks 144 and 152, quiet 160, UIKit targets 168 and their meter 176, 1 at 184 if a frame leaves the bounds alone, text 232, 1 at 192 for the probes of part B (HOST_KIT=b),
 ;; words of part B 248.
 ;; A handle is the address of an object with the top byte 0xB4, as an unsigned number: bit 63 is set, as in the tagged objects of iOS and the heap
-;; addresses of Android. Signed, it is negative. addr gives the plain address of either.
+;; addresses of Android. Signed, it is negative. addr gives the plain address of either. The word accessors below
+;; use fixed-width arithmetic, because a probe calls them tens of millions of times and the tag doesn't fit a
+;; fixnum, so exact arithmetic made a bignum for every word read.
 (def- tag () -> int 12970366926827028480)
-(def- addr ((p int)) -> int (if (>= p (tag)) (- p (tag)) p))
-(def- g ((p int) (at0 i64)) -> int !ffi (let ((v (ffi-read-i64 (addr p) at0))) (if (< v -5400000000000000000) (+ v 18446744073709551616) v)))
+(def- addr ((p int)) -> int (if (and (>= p 0) (u64>= p 12970366926827028480)) (u64- p 12970366926827028480) p))
+(def- g ((p int) (at0 i64)) -> int !ffi (let ((v (ffi-read-i64 (addr p) at0))) (if (< v -5400000000000000000) (u64 v) v)))
 (def- p! ((p int) (at0 i64) (v int)) -> bool !ffi
-  (progn (if (>= v (tag)) (ffi-write-ptr (addr p) at0 v) (ffi-write-i64 (addr p) at0 v)) t))
+  (progn (if (and (>= v 0) (u64>= v 12970366926827028480)) (ffi-write-ptr (addr p) at0 v) (ffi-write-i64 (addr p) at0 v)) t))
 (def- f ((p int) (at0 i64)) -> f64 !ffi (ffi-read-f64 (addr p) at0))
 (def- f! ((p int) (at0 i64) (v f64)) -> bool !ffi (progn (ffi-write-f64 (addr p) at0 v) t))
 (def- add! ((p int) (at0 i64) (d int)) -> int !ffi (let ((v (+ (g p at0) d))) (progn (p! p at0 v) v)))
@@ -90,18 +92,24 @@
 
 ;; ---- Selectors and classes ----
 
+;; True when the C string at p is exactly name, compared byte by byte in place. A lookup used to copy
+;; every candidate name into an Alien string first.
+(def- cs-eq-at ((p int) (name str) (i i64)) -> bool !ffi
+  (if (fx= i (len name)) (fx= (ffi-read-u8 p i) 0)
+    (and (fx= (ffi-read-u8 p i) (byte name i)) (cs-eq-at p name (fx+ i 1)))))
+(def- cs-eq ((p int) (name str)) -> bool !ffi (and (not (= p 0)) (cs-eq-at p name 0)))
 ;; The names of selectors, each once, in 256 lists by a hash of the name: a probe asks for one with nearly every message.
 (def- hash ((x str) (i i64) (h i64)) -> i64 (if (fx= i (len x)) h (hash x (fx+ i 1) (fxand (fx+ (fx* h 31) (byte x i)) 255))))
 (def- intern ((slot int) (node int) (name str)) -> int !ffi
   (cond ((= node 0) (let ((n (block-of 16))) (p! n 0 (g slot 0)) (p! n 8 (dup name)) (p! slot 0 n) (g n 8)))
-        ((equal (cs (g node 8)) name) (g node 8))
+        ((cs-eq (g node 8) name) (g node 8))
         (t (intern slot (g node 0) name))))
 (def- sel-of ((name str)) -> int !ffi
   (let ((d (st-get)))
     (if (= (g d 32) 0) (p! d 32 (block-of 2048)) nil)
     (let ((slot (+ (g d 32) (* 8 (hash name 0 0))))) (intern slot (g slot 0) name))))
 (def- on-sel ((name int)) -> int !ffi (sel-of (cs name)))
-(def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (equal (cs (g c 16)) n)) c (find-class (g c 40) n)))
+(def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (cs-eq (g c 16) n)) c (find-class (g c 40) n)))
 (def- make-class ((n str) (super int)) -> int !ffi
   (let ((c (block-of 64)) (d (st-get))) (p! c 0 1) (p! c 16 (dup n)) (p! c 24 super) (p! c 40 (g d 40)) (p! d 40 c) c))
 (def- super-of ((n str)) -> str
@@ -124,7 +132,7 @@
 ;; Puts a method in front of one that a class has. A message to the class finds it too, so a probe can have its own +alloc.
 (def- on-implement ((c int) (sel int) (imp int)) -> i64 !ffi
   (let ((k (class-named (cs c))) (m (block-of 24))) (p! m 0 (g k 32)) (p! m 8 (sel-of (cs sel))) (p! m 16 imp) (p! k 32 m) 0))
-(def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (equal (cs (g c 16)) n) (kind-p (g c 24) n))))
+(def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (cs-eq (g c 16) n) (kind-p (g c 24) n))))
 (def- on-imp ((class int) (sel int)) -> int !ffi (lookup (class-named (cs class)) (sel-of (cs sel))))
 
 ;; ---- Objects ----
@@ -262,15 +270,20 @@
 (def- lower ((c str)) -> str (let ((b (byte c 0))) (if (and (>= b 65) (<= b 90)) (bytes-byte (+ b 32)) c)))
 (def- words ((p int) (i i64) (n i64)) -> str !ffi
   (if (fx>= i n) "" (cat " " (str (f p (fx* 8 i))) (words p (fx+ i 1) n))))
-;; Stores a property and returns its trace text.
+;; Stores a property and returns its trace text. The text is only built when somebody can see it:
+;; the trace is on, or the run isn't quiet and this is the alpha or transform that moved records
+;; as an event. Every other caller either passes it to note, which drops it with the trace off,
+;; or ignores it, and there is no point formatting doubles for every setter.
 (def- store ((o int) (k str) (a int) (x f64) (y f64) (w f64) (h f64)) -> str (!ffi !io)
-  (let* ((n (doubles k)) (kind (cond ((fx> n 0) 1) ((object-p k) 2) (t 0))) (q (prop! o (sel-of k) kind)))
-    (cond ((fx= n 6) (ffi-memcpy (+ q 24) a 48) (words (+ q 24) 0 6))
-          ((fx= n 3) (f! q 24 (low x)) (f! q 32 (low y)) (f! q 40 (low w)) (words (+ q 24) 0 3))
-          ((equal k "shadowOpacity") (f! q 24 (low x)) (words (+ q 24) 0 1))
-          ((fx> n 0) (f! q 24 x) (f! q 32 y) (f! q 40 w) (f! q 48 h) (words (+ q 24) 0 n))
-          ((fx= kind 2) (keep a) (drop (g q 24)) (p! q 24 a) (cat " " (label a)))
-          (t (p! q 24 a) (cat " " (str (if (> a 1099511627776) 1 a)))))))
+  (let* ((n (doubles k)) (kind (cond ((fx> n 0) 1) ((object-p k) 2) (t 0))) (q (prop! o (sel-of k) kind))
+         (d (st-get)) (want (or (not (= (g d 24) 0))
+                               (and (not (= (g d 160) 1)) (or (equal k "alpha") (equal k "transform"))))))
+    (cond ((fx= n 6) (ffi-memcpy (+ q 24) a 48) (if want (words (+ q 24) 0 6) ""))
+          ((fx= n 3) (f! q 24 (low x)) (f! q 32 (low y)) (f! q 40 (low w)) (if want (words (+ q 24) 0 3) ""))
+          ((equal k "shadowOpacity") (f! q 24 (low x)) (if want (words (+ q 24) 0 1) ""))
+          ((fx> n 0) (f! q 24 x) (f! q 32 y) (f! q 40 w) (f! q 48 h) (if want (words (+ q 24) 0 n) ""))
+          ((fx= kind 2) (keep a) (drop (g q 24)) (p! q 24 a) (if want (cat " " (label a)) ""))
+          (t (p! q 24 a) (if want (cat " " (str (if (> a 1099511627776) 1 a))) "")))))
 (def- low ((x f64)) -> f64 (f32-bits->f64 (f64->int (f64 (mod (f64->bits x) 4294967296)))))
 
 ;; ---- Messages ----

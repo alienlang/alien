@@ -190,8 +190,12 @@
 ;; Count a success in slot 5 and return the status.
 (def- count-ok ((rc i64)) -> i64 !ffi (progn (if (= rc 0) (fc/c-slot-inc 5) 0) rc))
 
-;; Fold one word into a digest below 2^31 - 1.
-(def- fold ((h i64) (v int)) -> i64 (mod (+ (* h 1000003) (mod (+ v 18446744073709551616) 4294967291)) 2147483647))
+;; Fold one word into a digest below 2^31 - 1. The remainder is the unsigned 64-bit one, with
+;; 2^64 mod 4294967291 = 25 put back for a word that wasn't negative, so every digest keeps the
+;; value that adding 2^64 in exact arithmetic gave it, without a bignum for each frame word.
+(def- fold ((h i64) (v int)) -> i64
+  (let ((r (f64->int (f64 (u64-rem v 4294967291)))))
+    (mod (+ (* h 1000003) (if (< v 0) r (mod (+ r 25) 4294967291))) 2147483647)))
 
 ;; Fold the frame words from offset i to n. An address in the frame counts as an offset from its base.
 (def- fold-frame ((h i64) (base int) (i i64) (n i64)) -> i64 !ffi

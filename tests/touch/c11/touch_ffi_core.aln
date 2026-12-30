@@ -733,12 +733,11 @@
            (l3 (fxxor l2 sh3-l)))
       (wr-u32! rng 0 h3)
       (wr-u32! rng 4 l3)
-      (+ (* h3 4294967296) l3)))
+      (u64-or (u64-shl h3 32) l3)))
 
   ;; Advance xorshift64 and return (uint32_t)(x % bound) matching C rand_u32.
   (def rng-rand-u32 ((rng int) (bound i64)) -> i64 !ffi
-    (let ((x (rng-next-u64 rng)))
-      (int (mod x bound))))
+    (f64->int (f64 (u64-rem (rng-next-u64 rng) bound))))
 
   ;; Advance xorshift64 and return low 8 bits.
   (def rng-next-byte ((rng int)) -> i64 !ffi

@@ -92,7 +92,11 @@
       (if text
         (progn
           (sh/write-atomic file (str text) 420)
-          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object (cat tmp "/join-bin") dir "-Os" (cat dir "/kit.o")) (service-object (cat dir "/am_native_service.als") (cat dir "/service.o")) (cat dir "/run")))))
+          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object (cat tmp "/join-bin") dir "-Os" (cat dir "/kit.o")) (if (equal (read-file (cat dir "/am_native_service.als")) (read-file "ext/touch/core/am_native_service.als"))
+                     ;; The fault left the service source byte for byte as shipped, so the shared object
+                     ;; that build-shared compiled and verified from it is the same object.
+                     (cat tmp "/service.o")
+                     (service-object (cat dir "/am_native_service.als") (cat dir "/service.o"))) (cat dir "/run")))))
                  (hit (or (s/contains got (cat "\nFAIL " id "\n")) (s/contains got (cat "\nFAIL " id " ")) (and (equal id "crash") (s/contains got "\nstatus ")))))
             (command (list "rm" "-rf" dir))
             (if hit (progn (print (cat "killed " what)) 0) (progn (print (cat "[FAIL] survived " what "\n" (sub got 0 (if (> (len got) 1500) 1500 (len got))))) 1))))

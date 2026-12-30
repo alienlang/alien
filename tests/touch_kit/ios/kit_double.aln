@@ -90,11 +90,26 @@
 
   ;; ---- Selectors and classes ----
 
-  (def- intern ((node int) (name str)) -> int !ffi
-    (cond ((= node 0) (let ((n (mem 16)) (d (st-get))) (p! n 0 (g d 64)) (p! n 8 (dup name)) (p! d 64 n) (g n 8)))
-          ((equal (cs (g node 8)) name) (g node 8))
-          (t (intern (g node 0) name))))
-  (def sel ((name str)) -> int !ffi (intern (g (st-get) 64) name))
+  ;; True when the C string at p is exactly name, compared byte by byte in place. A lookup used to copy
+  ;; every candidate name into an Alien string first, so one probe run made tens of millions of copies.
+  (def- cs-eq-at ((p int) (name str) (i i64)) -> bool !ffi
+    (if (fx= i (len name)) (fx= (ffi-read-u8 p i) 0)
+      (and (fx= (ffi-read-u8 p i) (byte name i)) (cs-eq-at p name (fx+ i 1)))))
+  (def- cs-eq ((p int) (name str)) -> bool !ffi (and (not (= p 0)) (cs-eq-at p name 0)))
+  ;; A small hash of a name, for the selector buckets below.
+  (def- name-hash ((name str) (i i64) (h i64)) -> i64
+    (if (fx= i (len name)) h (name-hash name (fx+ i 1) (fxand (fx+ (fx* h 33) (byte name i)) 65535))))
+  ;; Selectors live in 128 buckets by name hash (the table is state word 64, made on first use), so a
+  ;; lookup walks a few names instead of every selector the probe has used. A name still has exactly
+  ;; one interned pointer, which is all that callers may rely on.
+  (def- intern ((slot int) (node int) (name str)) -> int !ffi
+    (cond ((= node 0) (let ((n (mem 16))) (p! n 0 (g slot 0)) (p! n 8 (dup name)) (p! slot 0 n) (g n 8)))
+          ((cs-eq (g node 8) name) (g node 8))
+          (t (intern slot (g node 0) name))))
+  (def sel ((name str)) -> int !ffi
+    (let* ((d (st-get)) (tab (if (= (g d 64) 0) (progn (p! d 64 (mem 1024)) (g d 64)) (g d 64)))
+           (slot (+ tab (fx* 8 (fxand (name-hash name 0 5381) 127)))))
+      (intern slot (g slot 0) name)))
   (def- on-sel ((name int)) -> int !ffi (sel (cs name)))
 
   ;; A class is the address of a word that points to its record: magic 7100, address 8, name 16, superclass 24, methods 32, next 40,
@@ -104,7 +119,7 @@
       (p! c 0 7100) (p! c 8 at0) (p! c 16 (dup n)) (p! c 24 super0) (p! c 40 (g d 56)) (p! c 56 registered) (p! d 56 c) (p! at0 0 c) at0))
   (def make-class ((n str) (super0 int)) -> int !ffi (new-class (mem 64) n super0 1))
   (def- oldest ((c int) (n str) (best int)) -> int !ffi
-    (if (= c 0) best (oldest (g c 40) n (if (equal (cs (g c 16)) n) (g c 8) best))))
+    (if (= c 0) best (oldest (g c 40) n (if (cs-eq (g c 16) n) (g c 8) best))))
   (def- parent-name ((n str)) -> str
     (cond ((one-of " UISlider UIButton " n) "UIControl") ((one-of " UIControl UIPickerView UIWindow " n) "UIView")
           ((one-of " UIActivityViewController AMUIKitViewController " n) "UIViewController")
@@ -848,7 +863,7 @@
   (export-c "class_addMethod" on-add-method ((c c-ptr) (s0 c-ptr) (i c-ptr) (t0 c-ptr)) -> bool)
   ;; How many classes have a name, for an image that is loaded twice.
   (def classes-of ((n str)) -> i64 !ffi (same-names (g (st-get) 56) n 0))
-  (def- same-names ((c int) (n str) (i i64)) -> i64 !ffi (if (= c 0) i (same-names (g c 40) n (if (equal (cs (g c 16)) n) (+ i 1) i))))
+  (def- same-names ((c int) (n str) (i i64)) -> i64 !ffi (if (= c 0) i (same-names (g c 40) n (if (cs-eq (g c 16) n) (+ i 1) i))))
   ;; Selectors of the methods of class c itself, the newest first.
   (def methods-of ((c int)) -> (list str) !ffi (method-names (g (crec c) 32)))
   (def- method-names ((m int)) -> (list str) !ffi (if (= m 0) nil (cons (cs (g m 8)) (method-names (g m 0)))))

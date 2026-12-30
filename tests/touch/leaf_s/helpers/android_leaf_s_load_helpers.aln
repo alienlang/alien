@@ -5,6 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import android_leaf_s_helpers :as alh)
+  (import helpers.jvm_startup :as jdk)
   (export load-probe-java check-load)
 
   ;; com.alien.touch.LoadProbe Java source. Args: mode and native library folder.
@@ -301,20 +302,37 @@ public class ClosedLoader extends java.net.URLClassLoader {
   (def- case-named ((cs (list (vec str))) (n str)) -> (vec str)
     (if (or (null (cdr cs)) (equal (at (car cs) 0) n)) (car cs) (case-named (cdr cs) n)))
 
-  ;; Compile the bridge with each mutation before cls on the class path; returns how many the named case misses.
-  (def- run-mutants ((javac str) (java str) (bridge str) (wd str) (cls str) (ms (list (vec str))) (bad i64)) -> i64
-                    (!io !fs !fs-ro !exec)
-    (if (null ms) bad
-      (let* ((m (car ms)) (dir (sh/path-join wd "load-mut")) (src (sh/path-join dir "AlienJniBridge.java"))
+  ;; Stage the bridge with each mutation into a directory of its own, paired with its compiler arguments.
+  (def- stage-mutants ((bridge str) (wd str) (cls str) (ms (list (vec str))) (i i64))
+      -> (list (tuple (vec str) bool str (list str))) (!fs !fs-ro !exec)
+    (if (null ms) nil
+      (let* ((m (car ms)) (dir (sh/path-join wd (cat "load-mut" (str i)))) (src (sh/path-join dir "AlienJniBridge.java"))
              (out (sh/path-join dir "cls")) (_ (sh/rm-rf dir)) (_m (sh/mkdir-p out))
-             (text (alh/replace-once (read-file bridge) (at m 1) (at m 2))) (c (case-named (cases) (at m 3)))
-             (built (and (not (null text)) (write-file src text)
-                         (= (at (sh/exec-cmd (list javac "-cp" cls "-d" out src) "") 0) 0)))
+             (text (alh/replace-once (read-file bridge) (at m 1) (at m 2)))
+             (ok (and (not (null text)) (write-file src text))))
+        (cons (vec m ok out (list "-cp" cls "-d" out src)) (stage-mutants bridge wd cls (cdr ms) (+ i 1))))))
+
+  ;; The compiler arguments of the staged mutants, in order.
+  (def- mutant-rows ((staged (list (tuple (vec str) bool str (list str))))) -> (list (list str))
+    (if (null staged) nil (cons (at (car staged) 3) (mutant-rows (cdr staged)))))
+
+  ;; Run each compiled mutant before cls on the class path; returns how many the named case misses.
+  (def- run-staged-mutants ((java str) (wd str) (cls str) (staged (list (tuple (vec str) bool str (list str))))
+                            (results (list (tuple i64 str str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null staged) bad
+      (let* ((m (at (car staged) 0)) (out (at (car staged) 2)) (c (case-named (cases) (at m 3)))
+             (built (and (at (car staged) 1) (= (at (car results) 0) 0)))
              (r (if built (run-case java (cat out ":" cls) wd c) (cons t "not built\n")))
              (dead (and built (equal (at c 0) (at m 3)) (not (car r)) (s/starts-with (cdr r) "[LoadProbe] "))))
         (if dead (print (cat "[OK] test_android_leaf_s loader mutant killed: " (at m 0) " (" (at m 3) ")"))
           (print-err (cat "[FAIL] test_android_leaf_s loader mutant survived: " (at m 0) ": " (cdr r))))
-        (run-mutants javac java bridge wd cls (cdr ms) (if dead bad (+ bad 1))))))
+        (run-staged-mutants java wd cls (cdr staged) (cdr results) (if dead bad (+ bad 1))))))
+
+  ;; Compile the whole bridge mutant family in one warm JVM, then run every case in a fresh JVM.
+  (def- run-mutants ((javac str) (java str) (bridge str) (wd str) (cls str) (ms (list (vec str))) (bad i64)) -> i64
+                    (!io !fs !fs-ro !exec)
+    (let ((staged (stage-mutants bridge wd cls ms 0)))
+      (run-staged-mutants java wd cls staged (jdk/batch-javac javac java (mutant-rows staged)) bad)))
 
   ;; All cases on cls, then bridge mutants. Returns 0 or -1; jh is kept for caller compatibility, not for headers.
   (def check-load ((cc str) (jh str) (javac str) (java str) (bridge str) (wd str) (cls str)) -> i64

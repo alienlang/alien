@@ -570,6 +570,26 @@
       (vec "act:javac" (append (list javac "-Xlint:all" "-Werror" "-cp" cls "-sourcepath" srcp "-d" acls) files)
            nil nil nil)))
 
+  ;; The baseline JVM jobs, typed so the mutant pool can run them beside its own jobs.
+  (def- baseline-jobs ((java str) (check (list str)) (runner (list str)) (so str) (prod str) (cls str)
+                       (lcls str) (wave3 bool)) -> (list JvmJob)
+    (append
+      (list (vec "b:main" check nil nil 90)
+            (vec "b:style" (append check (list "style")) nil nil 90)
+            (vec "b:bench" (cons java (cons "-Dalien.sdk.bench=true"
+                                            (cons (cat "-Dalien.sdk.leaf.lib=" so) runner)))
+                 nil nil 90)
+            (vec "b:load" (list java "-Xcheck:jni" "-Djava.library.path=" "-cp" cls
+                                "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" prod)
+                 nil nil 90))
+      (if wave3
+        (list (vec "b:wave3"
+                   (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" prod)
+                         (cat "-Djava.library.path=" (sh/dirname prod))
+                         "-cp" lcls "com.alien.touch.sdk.AndroidWave3ImageLoaderTest")
+                   nil nil 90))
+        nil)))
+
   ;; Emit Android framework stubs and the JVM runner, then compile the shipped SDK and tests.
   (def- compile-jvm-sdk ((root str) (javac str) (stubs str) (cls str)) -> i64 (!io !fs !exec)
     (let* ((_ (sh/mkdir-p stubs))
@@ -640,22 +660,7 @@
                  (w3-jc (get aux "w3:javac"))
                  (act-jc (get aux "act:javac"))
                  (lcls (sh/path-join wd "loader-classes"))
-                 (bjobs (append
-                          (list (vec "b:main" check nil nil 90)
-                                (vec "b:style" (append check (list "style")) nil nil 90)
-                                (vec "b:bench" (cons java (cons "-Dalien.sdk.bench=true"
-                                                             (cons (cat "-Dalien.sdk.leaf.lib=" so) runner)))
-                                     nil nil 90)
-                                (vec "b:load" (list java "-Xcheck:jni" "-Djava.library.path=" "-cp" cls
-                                                    "com.alien.touch.sdk.SdkLeafExplicitLoadProbe" prod)
-                                     nil nil 90))
-                          (if (= (at w3-jc 1) 0)
-                            (list (vec "b:wave3"
-                                       (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" prod)
-                                             (cat "-Djava.library.path=" (sh/dirname prod))
-                                             "-cp" lcls "com.alien.touch.sdk.AndroidWave3ImageLoaderTest")
-                                       nil nil 90))
-                            nil))))
+                 (bjobs (baseline-jobs java check runner so prod cls lcls (= (at w3-jc 1) 0))))
             (if (not replay)
               (let ((pm (index-jvm-results (sh/run-parallel w bjobs) (map))))
                 (let-ok! ((_ (verify-probe (get pm "b:main") "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
@@ -666,7 +671,7 @@
                           (_ (verify-activities act-jc)))
                   0))
               (let* ((rb (mutants/stage-replay root wd jni-dir java javac cls so (jni/host-target) link))
-                     (pm (index-jvm-results (sh/run-parallel w (append bjobs (at rb 0))) (map))))
+                     (pm (mutants/run-jobs w javac java (append bjobs (at rb 0)))))
                 (let-ok! ((_ (verify-probe (get pm "b:main") "[OK] test_android_sdk_jvm (live JVM -Xcheck:jni BackendReuseTest)"))
                           (_ (verify-probe (get pm "b:style") "STYLE 0"))
                           (_ (verify-probe (get pm "b:bench") ""))

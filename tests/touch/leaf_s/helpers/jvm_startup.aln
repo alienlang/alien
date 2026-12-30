@@ -1,8 +1,12 @@
-;;; JDK flags for the short javac and java runs of the Android mutant loops. Startup dominates each of those runs, so C1
-;;; and the serial collector save most of their CPU time. The classes and the -Xcheck:jni checks stay the same.
+;;; JDK flags and the warm-JVM batch compiler for the short javac and java runs of the Android mutant loops. Startup
+;;; dominates each of those runs, so C1 and the serial collector save most of their CPU time, and batch-javac pays
+;;; that startup once for a whole mutant family. The classes and the -Xcheck:jni checks stay the same. Each suite
+;;; keeps its own copy of this helper, because no module root covers both Android suites.
 
 (module helpers.jvm_startup
-  (export fast-java-flags fast-javac-flags)
+  (import sh :as sh)
+  (import str :as s)
+  (export fast-java-flags fast-javac-flags batch-javac)
 
   ;; Stop at C1 and start no parallel collector threads.
   (def fast-java-flags () -> (list str)
@@ -11,4 +15,163 @@
   ;; fast-java-flags for the JVM that runs javac.
   (def fast-javac-flags () -> (list str)
     (list "-J-XX:TieredStopAtLevel=1" "-J-XX:+UseSerialGC"))
+
+  ;; The driver calls the Java compiler's own command-line entry point once per row, so each row
+  ;; gets a fresh compilation with exactly the arguments, diagnostics and exit status that a
+  ;; separate javac process would have given it. The manifest is NUL separated, since no process
+  ;; argument can hold a NUL byte.
+  (def- batch-driver-java () -> str
+    "import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
+public final class BatchJavac {
+  public static void main(String[] args) throws Exception {
+    JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+    if (compiler == null) {
+      System.err.println(\"no system Java compiler\");
+      System.exit(2);
+    }
+    if (args.length == 1 && args[0].equals(\"--check\")) { System.out.println(System.getProperty(\"java.home\")); System.out.println(System.getProperty(\"java.version\")); return; }
+    String[] toks = new String(Files.readAllBytes(Paths.get(args[0])), StandardCharsets.UTF_8).split(\"\\0\", -1);
+    int rows = Integer.parseInt(toks[0]);
+    int at = 1;
+    for (int row = 0; row < rows; row++) {
+      String id = toks[at++];
+      int n = Integer.parseInt(toks[at++]);
+      String[] argv = Arrays.copyOfRange(toks, at, at + n);
+      at += n;
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      ByteArrayOutputStream err = new ByteArrayOutputStream();
+      int rc;
+      try {
+        rc = compiler.run(null, out, err, argv);
+      } catch (Throwable t) {
+        rc = 1;
+        t.printStackTrace(new PrintStream(err, true, \"UTF-8\"));
+      }
+      Path dir = Paths.get(args[1]);
+      Files.write(dir.resolve(id + \".out\"), out.toByteArray());
+      Files.write(dir.resolve(id + \".err\"), err.toByteArray());
+      Files.write(dir.resolve(id + \".rc\"), Integer.toString(rc).getBytes(StandardCharsets.UTF_8));
+    }
+  }
+}
+")
+
+  ;; True for a native ELF or Mach-O binary, which a shell or Python wrapper script can't be.
+  (def- batch-native-p ((path str)) -> bool !exec
+    (let* ((r (sh/exec-cmd (list "head" "-c" "4" path) "")) (b (at r 1)))
+      (and (= (at r 0) 0) (= (len b) 4)
+           (or (and (= (byte b 0) 127) (= (byte b 1) 69) (= (byte b 2) 76) (= (byte b 3) 70))
+               (and (= (byte b 0) 207) (= (byte b 1) 250) (= (byte b 2) 237) (= (byte b 3) 254))
+               (and (= (byte b 0) 254) (= (byte b 1) 237) (= (byte b 2) 250) (= (byte b 3) 207))
+               (and (= (byte b 0) 202) (= (byte b 1) 254) (= (byte b 2) 186) (= (byte b 3) 190))))))
+
+  ;; The native java binary of the selected native javac's own JDK, or nil. Both launchers must be
+  ;; real binaries in the same resolved bin directory, under a JDK home with release and
+  ;; lib/modules. A wrapper script beside a real java therefore never batches, because it could
+  ;; add options that the warm driver would silently lose.
+  (def- batch-sibling-java ((javac str)) -> (? str) (!fs-ro !exec)
+    (let ((real (sh/realpath-existing javac)))
+      (if (or (null real) (not (batch-native-p real))) nil
+        (let* ((home (sh/dirname (sh/dirname real))) (resolved (sh/realpath-existing (cat (sh/dirname real) "/java"))))
+          (if (and (not (null resolved)) (sh/exec-p resolved) (batch-native-p resolved)
+                   (equal (sh/dirname resolved) (sh/dirname real))
+                   (sh/file-p (cat home "/release")) (sh/file-p (cat home "/lib/modules")))
+            resolved nil)))))
+
+  ;; True when the sibling JVM carries jdk.compiler, reports the exact JDK home that holds both
+  ;; launchers, and has the version that the selected javac reports. Identity checks alone can't
+  ;; catch a native forwarder that injects options, so the last test compiles one tiny probe both
+  ;; ways and demands byte-for-byte identical classes before any batch is trusted.
+  (def- batch-driver-ok ((dir str) (javac str) (java str)) -> bool (!fs !fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list "timeout" "-k" "5" "120" java "-Xmx256m" "-XX:ActiveProcessorCount=2"
+                                 "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC" "-cp" dir "BatchJavac" "--check") ""))
+           (v (sh/exec-cmd (list "timeout" "-k" "5" "120" javac "-version") ""))
+           (home (sh/dirname (sh/dirname java))) (lines (s/split-lines (at r 1)))
+           (same (and (= (at r 0) 0) (= (at v 0) 0) (= (len lines) 2) (equal (car lines) home)
+                      (equal (s/trim (cat (at v 1) (at v 2))) (cat "javac " (cadr lines))))))
+      (and same (batch-probe-identical dir javac java))))
+
+  ;; One probe class, compiled directly by the selected javac and through the warm driver.
+  (def- batch-probe-identical ((dir str) (javac str) (java str)) -> bool (!fs !fs-ro !exec)
+    (let* ((src (cat dir "/Probe.java")) (_ (write-file src "final class Probe { static int v(int x) { return x + 1; } }\n"))
+           (_a (sh/mkdir-p (cat dir "/probe-direct"))) (_b (sh/mkdir-p (cat dir "/probe-batch")))
+           (direct (sh/exec-cmd (list "timeout" "-k" "5" "120" javac "-d" (cat dir "/probe-direct") src) ""))
+           (man (cat dir "/probe-manifest"))
+           (_m (write-file man (cat "1" (bytes-byte 0) (batch-manifest (list (list "-d" (cat dir "/probe-batch") src)) 999999 nil))))
+           (warm (sh/exec-cmd (list "timeout" "-k" "5" "120" java "-Xmx256m" "-XX:ActiveProcessorCount=2"
+                                    "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC" "-cp" dir "BatchJavac" man dir) "")))
+      (and (= (at direct 0) 0) (= (at warm 0) 0) (sh/file-p (cat dir "/999999.rc"))
+           (equal (s/trim (read-file (cat dir "/999999.rc"))) "0")
+           (sh/file-p (cat dir "/probe-direct/Probe.class")) (sh/file-p (cat dir "/probe-batch/Probe.class"))
+           (equal (read-file (cat dir "/probe-direct/Probe.class")) (read-file (cat dir "/probe-batch/Probe.class"))))))
+
+  ;; One failed result per row, which is how a broken driver or a timed-out chunk reports itself.
+  (def- batch-failures ((rows (list (list str))) (r (tuple i64 str str))) -> (list (tuple i64 str str))
+    (if (null rows) nil (cons r (batch-failures (cdr rows) r))))
+
+  ;; Split rows after the first n of them, so one driver run never holds too many compilations.
+  (def- batch-split ((rows (list (list str))) (n i64) (acc (list (list str)))) -> (pair (list (list str)) (list (list str)))
+    (if (or (null rows) (= n 0)) (cons (reverse acc) rows)
+      (batch-split (cdr rows) (- n 1) (cons (car rows) acc))))
+
+  ;; The manifest rows starting at base: an id, an argument count and the arguments, NUL separated.
+  (def- batch-manifest ((rows (list (list str))) (base i64) (acc (list str))) -> str
+    (if (null rows) (string-join (reverse acc) (bytes-byte 0))
+      (batch-manifest (cdr rows) (+ base 1)
+        (cons (string-join (append (list (str base) (str (len (car rows)))) (car rows)) (bytes-byte 0)) acc))))
+
+  ;; The stored results starting at base. A result the driver never wrote counts as a failure.
+  (def- batch-results ((dir str) (rows (list (list str))) (base i64)) -> (list (tuple i64 str str)) !fs-ro
+    (if (null rows) nil
+      (let* ((id (cat dir "/" (str base))) (rc (if (sh/file-p (cat id ".rc")) (s/parse-int-strict (s/trim (read-file (cat id ".rc")))) nil)))
+        (cons (if (null rc) (vec 1 "" "[FAIL] batch Java compiler wrote no result (rc=1)\n")
+                (vec rc (if (sh/file-p (cat id ".out")) (read-file (cat id ".out")) "")
+                     (if (sh/file-p (cat id ".err")) (read-file (cat id ".err")) "")))
+              (batch-results dir (cdr rows) (+ base 1))))))
+
+  ;; Run chunks of at most 64 compilations in dir. The first chunk that doesn't finish fails its own
+  ;; rows and every row after it, because a driver that timed out or crashed says nothing about them.
+  (def- batch-chunks ((dir str) (java str) (rows (list (list str))) (base i64)) -> (list (tuple i64 str str)) (!fs !fs-ro !exec)
+    (if (null rows) nil
+      (let* ((split (batch-split rows 64 nil)) (chunk (car split)) (man (cat dir "/manifest"))
+             (_ (write-file man (cat (str (len chunk)) (bytes-byte 0) (batch-manifest chunk base nil))))
+             (r (sh/exec-cmd (list "timeout" "-k" "5" "120" java "-Xmx256m" "-XX:ActiveProcessorCount=2"
+                                   "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC" "-cp" dir "BatchJavac" man dir) "")))
+        (if (not (= (at r 0) 0))
+          (batch-failures rows (vec (at r 0) "" (cat "[FAIL] batch Java compiler (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))
+          (append (batch-results dir chunk base) (batch-chunks dir java (cdr split) (+ base (len chunk))))))))
+
+  ;; Compile every row of Java compiler arguments in a warm JVM, and return one (rc, stdout, stderr)
+  ;; per row in order. Startup used to dominate these loops, because each mutant paid for a whole
+  ;; javac process to compile one or a handful of files. Nothing about a compilation changes: the
+  ;; driver passes each row to the compiler's own command-line entry point in its own output
+  ;; directory, and every probe still runs later in a fresh JVM of its own. The driver is compiled
+  ;; once into a fresh private directory under a timeout, and any failure there fails every row.
+  (def- batch-direct ((javac str) (rows (list (list str)))) -> (list (tuple i64 str str)) !exec
+    (if (null rows) nil
+      (cons (sh/exec-cmd (append (list "timeout" "-k" "5" "120" javac) (car rows)) "")
+            (batch-direct javac (cdr rows)))))
+
+  (def batch-javac ((javac str) (java str) (rows (list (list str)))) -> (list (tuple i64 str str)) (!fs !fs-ro !exec)
+    (let ((sibling (batch-sibling-java javac)))
+      (if (or (null rows) (null sibling))
+        (batch-direct javac rows)
+        (let ((dir (sh/mktemp-dir "batch-javac")))
+          (if (or (null dir) (equal dir ""))
+            (batch-direct javac rows)
+            (let* ((src (cat dir "/BatchJavac.java")) (_ (write-file src (batch-driver-java)))
+                   (r (sh/exec-cmd (append (list "timeout" "-k" "5" "120" javac) (append (fast-javac-flags) (list "-d" dir src))) ""))
+                   (built (and (= (at r 0) 0) (sh/file-p (cat dir "/BatchJavac.class")) (batch-driver-ok dir javac sibling)))
+                   (out (if built (batch-chunks dir sibling rows 0) (batch-direct javac rows)))
+                   (_rm (sh/rm-rf dir)))
+              out))))))
 )
