@@ -137,11 +137,13 @@
   ;; One policy bit, always evaluated after flags? has bounded the word.
   (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
   ;; Big-endian short, called only after a check has reserved two bytes.
-  (def- be16 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* 256 (u8-vec-ref b p)) (u8-vec-ref b (fx+ p 1))))
+  (def- be16 ((b &u8-vec) (p i64)) -> i64 (let ((w (u8-vec-u16-at b p))) (fxor (fxshl (fxand w 255) 8) (fxshr w 8))))
   ;; Big-endian 24-bit field at a prechecked position.
-  (def- be24 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* 65536 (u8-vec-ref b p)) (be16 b (fx+ p 1))))
-  ;; Big-endian u32 at a prechecked position; the range fits a fixnum.
-  (def- be32 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* 16777216 (u8-vec-ref b p)) (be24 b (fx+ p 1))))
+  (def- be24 ((b &u8-vec) (p i64)) -> i64 (fxor (fxshl (u8-vec-ref b p) 16) (be16 b (fx+ p 1))))
+  ;; Byte-reverse a u32 word; the shifted result always fits a fixnum.
+  (def- swap32 ((v i64)) -> i64 (let ((w (u64->i64 (u64-shr (u64-bswap v) 32)))) (if (fixnump w) w 0)))
+  ;; Big-endian u32 at a prechecked position, one wide load instead of four bounded bytes.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64 (swap32 (u8-vec-u32-at b p)))
   ;; Packed failure: tag -rc in five bits under offset+1, which is 0 for -1.
   (def- fail ((rc i64) (off i64)) -> i64 (fx+ (fx* (fx+ off 1) 32) (fx- 0 rc)))
   ;; Status of a packed result; a zero tag means success.
@@ -175,9 +177,9 @@
   ;; Fail closed item: rc and offset kept, every other slot -1.
   (def- item-fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec (if (fx< (i64-vec-len m) 10) (clear-short m)
       (item-write m rc off -1 -1 -1 -1 -1 -1 -1 -1)))
-  ;; Slot value in lo..hi by raw unsigned range; wide words never box.
-  (def- slot-in ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64 (let ((d (u64- (i64-vec-ref m slot) lo)))
-      (if (u64<= d (u64- hi lo)) (let ((x (u64->i64 d))) (if (fixnump x) (fx+ lo x) -1)) -1)))
+  ;; Slot in lo..hi by raw range, read again only once proved a fixnum, so wide words never box.
+  (def- slot-in ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
+    (if (u64<= (u64- (i64-vec-ref m slot) lo) (u64- hi lo)) (i64-vec-ref m slot) -1))
   ;; Message slots, each with its own range; -1 on short, bad index or forged.
   (def diameter-meta-get ((m &i64-vec) (idx i64)) -> i64 (if (and (fx>= (i64-vec-len m) 12) (u64< idx 12))
       (cond ((fx= idx 0) (slot-in m idx -15 0)) ((fx= idx 2) (slot-in m idx -1 16777212))
@@ -205,32 +207,33 @@
   (def- cmd-flags? ((f i64)) -> bool (and (fx= (fxand f 15) 0) (not (fx= (fxand f 160) 160))
       (not (fx= (fxand f 144) 16))))
   ;; Fixed header after the argument check; packed length or packed failure.
-  (def- header-check ((b &u8-vec) (s i64) (e i64) (ml i64)) -> i64 (cond ((fx< (fx- e s) 20) (fail -2 e))
-      ((not (fx= (u8-vec-ref b s) 1)) (fail -4 s)) (t (let ((n (be24 b (fx+ s 1))))
-          (cond ((or (fx< n 20) (not (fx= (fxand n 3) 0))) (fail -5 (fx+ s 1))) ((fx> n ml) (fail -3 (fx+ s 1)))
-            ((fx> n (fx- e s)) (fail -2 e)) ((not (cmd-flags? (u8-vec-ref b (fx+ s 4)))) (fail -6 (fx+ s 4)))
-            ((fx= (be24 b (fx+ s 5)) 0) (fail -7 (fx+ s 5))) (t (fx* n 32)))))))
+  (def- header-check ((b &u8-vec) (s i64) (e i64) (ml i64)) -> i64 (if (fx< (fx- e s) 20) (fail -2 e)
+      (let* ((w0 (be32 b s)) (n (fxand w0 16777215)) (w1 (be32 b (fx+ s 4))))
+        (cond ((not (fx= (fxshr w0 24) 1)) (fail -4 s))
+          ((or (fx< n 20) (not (fx= (fxand n 3) 0))) (fail -5 (fx+ s 1))) ((fx> n ml) (fail -3 (fx+ s 1)))
+          ((fx> n (fx- e s)) (fail -2 e)) ((not (cmd-flags? (fxshr w1 24))) (fail -6 (fx+ s 4)))
+          ((fx= (fxand w1 16777215) 0) (fail -7 (fx+ s 5))) (t (fx* n 32))))))
   ;; Length rounded up to the 4-byte AVP boundary.
-  (def- padded ((n i64)) -> i64 (fx* (fx/ (fx+ n 3) 4) 4))
+  (def- padded ((n i64)) -> i64 (fxand (fx+ n 3) -4))
   ;; Leftmost nonzero byte in [p,q), or -1; every padding byte is read.
   (def- pad-bad ((b &u8-vec) (p i64) (q i64)) -> i64 (cond ((fx>= p q) -1) ((not (fx= (u8-vec-ref b p) 0)) p)
       (t (pad-bad b (fx+ p 1) q))))
-  ;; One AVP at pos bounded by the declared end; 0 or a packed failure.
+  ;; One AVP bounded by the declared end; its packed length or a packed failure, flags and length in one load.
   (def- avp-check ((b &u8-vec) (pos i64) (end i64) (f i64)) -> i64 (cond ((fx< (fx- end pos) 8) (fail -9 pos))
       ((fx= (be32 b pos) 0) (fail -10 pos))
-      ((not (fx= (fxand (u8-vec-ref b (fx+ pos 4)) 31) 0)) (fail -11 (fx+ pos 4)))
-      (t (let* ((af (u8-vec-ref b (fx+ pos 4))) (hdr (if (bit? af 128) 12 8)) (alen (be24 b (fx+ pos 5))))
-          (cond ((fx< alen hdr) (fail -12 (fx+ pos 5))) ((fx> alen (fx- end pos)) (fail -9 (fx+ pos 5)))
-            ((fx> (padded alen) (fx- end pos)) (fail -9 (fx+ pos 5)))
+      (t (let* ((w (be32 b (fx+ pos 4))) (af (fxshr w 24)) (alen (fxand w 16777215))
+            (hdr (if (bit? af 128) 12 8)) (pad (padded alen)))
+          (cond ((not (fx= (fxand af 31) 0)) (fail -11 (fx+ pos 4))) ((fx< alen hdr) (fail -12 (fx+ pos 5)))
+            ((fx> pad (fx- end pos)) (fail -9 (fx+ pos 5)))
             ((and (bit? af 128) (bit? f (DIAMETER-FLAG-STRICT-VENDOR))
                 (fx= (be32 b (fx+ pos 8)) 0)) (fail -14 (fx+ pos 8)))
-            ((bit? f (DIAMETER-FLAG-ALLOW-NONZERO-PADDING)) 0)
-            (t (let ((bad (pad-bad b (fx+ pos alen) (fx+ pos (padded alen)))))
-                (if (fx< bad 0) 0 (fail -13 bad)))))))))
+            ((or (bit? f (DIAMETER-FLAG-ALLOW-NONZERO-PADDING)) (fx= pad alen)) (fx* alen 32))
+            (t (let ((bad (pad-bad b (fx+ pos alen) (fx+ pos pad))))
+                (if (fx< bad 0) (fx* alen 32) (fail -13 bad)))))))))
   ;; Walk AVPs to end once; packed count, or the first packed failure.
   (def- walk ((b &u8-vec) (pos i64) (end i64) (f i64) (ma i64) (n i64)) -> i64 (cond ((fx= pos end) (fx* n 32))
-      ((fx>= n ma) (fail -15 pos)) (t (let ((r (avp-check b pos end f))) (if (not (fx= r 0)) r
-            (walk b (fx+ pos (padded (be24 b (fx+ pos 5)))) end f ma (fx+ n 1)))))))
+      ((fx>= n ma) (fail -15 pos)) (t (let ((r (avp-check b pos end f))) (if (not (fx= (fxand r 31) 0)) r
+            (walk b (fx+ pos (padded (fxshr r 5))) end f ma (fx+ n 1)))))))
   ;; Whole message, exact or streaming; packed AVP count or packed failure.
   (def- validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64) (exact bool)) -> i64
     (if (not (args? b s e f ml ma)) (fail -1 -1) (let ((h (header-check b s e ml))) (if (not (fx= (fxand h 31) 0)) h
@@ -257,8 +260,8 @@
     (validate-into b s e f ml ma nil m))
   ;; Item for one checked AVP, or its failure, bounded by the declared end.
   (def- avp-item ((b &u8-vec) (pos i64) (end i64) (f i64) (m !i64-vec)) -> !i64-vec (let ((r (avp-check b pos end f)))
-      (if (not (fx= r 0)) (item-fail m (rc-of r) (off-of r)) (let* ((af (u8-vec-ref b (fx+ pos 4)))
-            (hdr (if (bit? af 128) 12 8)) (alen (be24 b (fx+ pos 5)))) (item-write m 0 -1 (be32 b pos) af alen
+      (if (not (fx= (fxand r 31) 0)) (item-fail m (rc-of r) (off-of r)) (let* ((af (u8-vec-ref b (fx+ pos 4)))
+            (hdr (if (bit? af 128) 12 8)) (alen (fxshr r 5))) (item-write m 0 -1 (be32 b pos) af alen
             (if (bit? af 128) (be32 b (fx+ pos 8)) -1) (fx+ pos hdr) (fx+ pos alen) (fx+ pos (padded alen)) hdr)))))
   ;; Exhausted cursor at the container end.
   (def- item-end ((m !i64-vec) (end i64)) -> !i64-vec (item-write m 1 -1 -1 -1 -1 -1 -1 -1 end -1))
@@ -318,9 +321,10 @@
         ((not (utf8-second? lead (u8-vec-ref b (fx+ p 1)))) -1)
         ((and (fx>= n 3) (not (cont? (u8-vec-ref b (fx+ p 2))))) -1)
         ((and (fx= n 4) (not (cont? (u8-vec-ref b (fx+ p 3))))) -1) (t (fx+ p n)))))
-  ;; One strict sequence per tail call over [p,e).
-  (def- utf8-loop ((b &u8-vec) (p i64) (e i64)) -> i64 (if (fx= p e) 0
-      (let ((n (utf8-step b p e))) (if (fx< n 0) -17 (utf8-loop b n e)))))
+  ;; One strict sequence per tail call over [p,e), with ASCII skipping the sequence machinery.
+  (def- utf8-loop ((b &u8-vec) (p i64) (e i64)) -> i64 (cond ((fx= p e) 0)
+      ((fx< (u8-vec-ref b p) 128) (utf8-loop b (fx+ p 1) e))
+      (t (let ((n (utf8-step b p e))) (if (fx< n 0) -17 (utf8-loop b n e))))))
   ;; UTF8String: strict RFC 3629, with the empty string admitted.
   (def diameter-utf8-check ((b &u8-vec) (s i64) (e i64)) -> i64 (if (span? b s e) (utf8-loop b s e) -1))
   ;; ASCII letters and digits, the RFC 1035 label core.
@@ -364,28 +368,23 @@
             (u64< app 4294967296) (u64< hop 4294967296) (u64< e2e 4294967296))) -1)
       ((or (fx< n 20) (not (fx= (fxand n 3) 0))) -5) ((fx> n (DIAMETER-MAX-MESSAGE-LEN)) -3)
       ((not (cmd-flags? cf)) -6) ((fx= cc 0) -7) (t (room wp dlen 20))))
-  ;; One bounded byte write, unchanged when the position is outside dst.
-  (def- put-u8 ((dst !u8-vec) (p i64) (x i64)) -> !u8-vec
-    (if (and (pos? p) (fx< p (u8-vec-len dst))) (u8-vec-set dst p (fxand x 255)) dst))
-  ;; Big-endian 24-bit field at a prechecked position.
-  (def- put-be24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (put-u8 (put-u8 (put-u8 dst p (fxshr v 16)) (fx+ p 1) (fxshr v 8)) (fx+ p 2) v))
-  ;; Big-endian u32 at a prechecked position.
-  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec (put-be24 (put-u8 dst p (fxshr v 24)) (fx+ p 1) v))
+  ;; Big-endian u32 at a position the check already reserved, one wide store.
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec (u8-vec-set-u32 dst p (swap32 v)))
   ;; Canonical 20-byte header; every destination byte stays put on refusal.
   (def diameter-emit-header-into ((dst !u8-vec) (wp i64) (dlen i64) (n i64) (cf i64)
       (cc i64) (app i64) (hop i64) (e2e i64)) -> !u8-vec (if (not (and (pos? dlen) (fx<= dlen (u8-vec-len dst))
           (fx>= (diameter-emit-header-check wp dlen n cf cc app hop e2e) 0))) dst
-      (let* (((a !u8-vec) (put-be24 (put-u8 dst wp 1) (fx+ wp 1) n))
-          ((c !u8-vec) (put-be24 (put-u8 a (fx+ wp 4) cf) (fx+ wp 5) cc))
+      (let* (((a !u8-vec) (put-be32 dst wp (fxor 16777216 n)))
+          ((c !u8-vec) (put-be32 a (fx+ wp 4) (fxor (fxshl cf 24) cc)))
           ((d !u8-vec) (put-be32 (put-be32 c (fx+ wp 8) app) (fx+ wp 12) hop))) (put-be32 d (fx+ wp 16) e2e))))
   ;; Padded AVP size once the span, fields and room check out, else an error.
   (def diameter-emit-avp-check ((src &u8-vec) (ps i64) (pe i64) (code i64) (af i64)
       (vendor i64) (f i64) (wp i64) (dlen i64)) -> i64 (cond ((not (and (span? src ps pe) (window? wp dlen))) -1)
       (t (let ((n (diameter-avp-wire-size code af vendor (fx- pe ps) f))) (if (fx< n 0) n (room wp dlen n))))))
-  ;; Copy [ps,pe) to dst at wp in a single tail loop.
-  (def- copy ((src &u8-vec) (ps i64) (pe i64) (dst !u8-vec) (wp i64)) -> !u8-vec (if (fx= ps pe) dst
-      (copy src (fx+ ps 1) pe (u8-vec-set dst wp (u8-vec-ref src ps)) (fx+ wp 1))))
+  ;; Copy [ps,pe) a word at a time with a byte tail, avoiding the bulk-copy runtime at -Os and Wasm32.
+  (def- copy ((src &u8-vec) (ps i64) (pe i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond ((fx>= (fx- pe ps) 4) (copy src (fx+ ps 4) pe (u8-vec-set-u32 dst wp (u8-vec-u32-at src ps)) (fx+ wp 4)))
+      ((fx= ps pe) dst) (t (copy src (fx+ ps 1) pe (u8-vec-set dst wp (u8-vec-ref src ps)) (fx+ wp 1)))))
   ;; Zero [p,q) in a single tail loop, so no stale padding byte survives.
   (def- zero-loop ((dst !u8-vec) (p i64) (q i64)) -> !u8-vec
     (if (fx>= p q) dst (zero-loop (u8-vec-set dst p 0) (fx+ p 1) q)))
@@ -396,6 +395,6 @@
     (if (not (and (pos? dlen) (fx<= dlen (u8-vec-len dst))
           (fx>= (diameter-emit-avp-check src ps pe code af vendor f wp dlen) 0))) dst
       (let* ((hdr (if (bit? af 128) 12 8)) (alen (fx+ hdr (fx- pe ps))) ((a !u8-vec) (put-be32 dst wp code))
-          ((c !u8-vec) (put-be24 (put-u8 a (fx+ wp 4) af) (fx+ wp 5) alen))
+          ((c !u8-vec) (put-be32 a (fx+ wp 4) (fxor (fxshl af 24) alen)))
           ((d !u8-vec) (if (bit? af 128) (put-be32 c (fx+ wp 8) vendor) c))
           ((g !u8-vec) (copy src ps pe d (fx+ wp hdr)))) (zero-loop g (fx+ wp alen) (fx+ wp (padded alen)))))))

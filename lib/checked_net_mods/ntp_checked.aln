@@ -105,127 +105,125 @@
   (def ntp-meta-new () -> !i64-vec (i64-vec-make 28 -1))
   ;; Allocate reusable iterator metadata once, outside the hot path.
   (def ntp-ext-meta-new () -> !i64-vec (i64-vec-make 13 -1))
-  ;; Raw guards run on the unboxed slot itself; passing a forged wide value to a helper first would be the boxing
-  ;; this function exists to prevent.
-  (def ntp-meta-slot ((m &i64-vec) (i i64)) -> i64 (cond ((or (fx< (i64-vec-len m) 28) (not (u64< i 28))) -1)
-      ((fx= i 0) (if (u64<= (u64+ (i64-vec-ref m 0) 13) 13) (i64-vec-ref m 0) -1)) ((fx<= i 2)
-        (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
-      ((fx= i 3) (if (u64< (i64-vec-ref m 3) 4) (i64-vec-ref m 3) -1)) ((fx= i 4)
-        (if (u64< (u64+ (i64-vec-ref m 4) -3) 2) (i64-vec-ref m 4) -1)) ((fx= i 5)
-        (if (u64< (u64+ (i64-vec-ref m 5) -1) 5) (i64-vec-ref m 5) -1))
-      ((fx= i 6) (if (u64<= (i64-vec-ref m 6) 16) (i64-vec-ref m 6) -1)) ((fx<= i 8)
-        (if (u64< (u64+ (i64-vec-ref m i) 128) 256) (i64-vec-ref m i) -1)) ((fx= i 9)
-        (if (u64< (u64+ (i64-vec-ref m 9) 2147483648) 4294967296) (i64-vec-ref m 9) -1)) ((fx<= i 20)
-        (if (u64<= (i64-vec-ref m i) 4294967295) (i64-vec-ref m i) -1)) ((fx<= i 23)
-        (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
-      ((fx= i 24) (if (u64< (i64-vec-ref m 24) 4) (i64-vec-ref m 24) -1)) ((fx= i 25)
-        (if (u64< (i64-vec-ref m 25) 1099511627776) (i64-vec-ref m 25) -1)) ((fx= i 26)
-        (if (and (u64<= (i64-vec-ref m 26) 24) (or (fx= (i64-vec-ref m 26) 0) (fx= (i64-vec-ref m 26) 4)
-              (fx= (i64-vec-ref m 26) 20) (fx= (i64-vec-ref m 26) 24))) (i64-vec-ref m 26) -1))
-      (t (if (u64<= (i64-vec-ref m 27) 4294967295) (i64-vec-ref m 27) -1))))
-  ;; The iterator record gets the same raw treatment as the packet record.
-  (def ntp-ext-meta-slot ((m &i64-vec) (i i64)) -> i64 (cond ((or (fx< (i64-vec-len m) 13) (not (u64< i 13))) -1)
-      ((fx= i 0) (if (u64<= (u64+ (i64-vec-ref m 0) 13) 14) (i64-vec-ref m 0) -1)) ((fx<= i 4)
-        (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
-      ((fx= i 5) (if (u64<= (i64-vec-ref m 5) 65535) (i64-vec-ref m 5) -1)) ((fx= i 6)
-        (if (and (u64< (u64+ (i64-vec-ref m 6) -16) 65517) (fx= (fxand (i64-vec-ref m 6) 3) 0)) (i64-vec-ref m 6) -1))
-      ((fx<= i 8) (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
-      ((fx= i 9) (if (u64< (i64-vec-ref m 9) 4) (i64-vec-ref m 9) -1)) ((fx= i 10)
-        (if (u64< (i64-vec-ref m 10) 1099511627776) (i64-vec-ref m 10) -1)) ((fx= i 11)
-        (if (and (u64<= (i64-vec-ref m 11) 24) (or (fx= (i64-vec-ref m 11) 0) (fx= (i64-vec-ref m 11) 4)
-              (fx= (i64-vec-ref m 11) 20) (fx= (i64-vec-ref m 11) 24))) (i64-vec-ref m 11) -1))
-      (t (if (u64<= (i64-vec-ref m 12) 4294967295) (i64-vec-ref m 12) -1))))
+  ;; Raw guard on the unboxed slot, read again only once the range check has proved it a fixnum, so a forged
+  ;; wide word never boxes and no u64 conversion runs on the hot path.
+  (def- slot-in ((m &i64-vec) (n i64) (i i64) (lo i64) (hi i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) n) (u64<= (u64- (i64-vec-ref m i) lo) (u64- hi lo))) (i64-vec-ref m i) -1))
+  ;; A MAC length slot holds only 0, 4, 20 or 24, under the same raw guard.
+  (def- mac-len-slot ((m &i64-vec) (n i64) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) n) (u64<= (i64-vec-ref m i) 24)
+          (or (fx= (i64-vec-ref m i) 0) (fx= (i64-vec-ref m i) 4)
+            (fx= (i64-vec-ref m i) 20) (fx= (i64-vec-ref m i) 24))) (i64-vec-ref m i) -1))
+  ;; An extension length slot is a multiple of four between 16 and 65532.
+  (def- ext-len-slot ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 13) (u64< (u64+ (i64-vec-ref m 6) -16) 65517)
+          (fx= (fxand (i64-vec-ref m 6) 3) 0)) (i64-vec-ref m 6) -1))
+  ;; Packet slot by runtime index, grouped by shared range so a loop over slots stays cheap.
+  (def ntp-meta-slot ((m &i64-vec) (i i64)) -> i64 (cond ((not (u64< i 28)) -1) ((fx= i 0) (slot-in m 28 i -13 0))
+      ((fx<= i 2) (slot-in m 28 i 0 1099511627775)) ((fx= i 3) (slot-in m 28 i 0 3))
+      ((fx= i 4) (slot-in m 28 i 3 4)) ((fx= i 5) (slot-in m 28 i 1 5))
+      ((fx= i 6) (slot-in m 28 i 0 16)) ((fx<= i 8) (slot-in m 28 i -128 127))
+      ((fx= i 9) (slot-in m 28 i -2147483648 2147483647)) ((fx<= i 20) (slot-in m 28 i 0 4294967295))
+      ((fx<= i 23) (slot-in m 28 i 0 1099511627775)) ((fx= i 24) (slot-in m 28 i 0 3))
+      ((fx= i 25) (slot-in m 28 i 0 1099511627775)) ((fx= i 26) (mac-len-slot m 28 i))
+      (t (slot-in m 28 i 0 4294967295))))
+  ;; Iterator slot by runtime index, grouped the same way; the named accessors serve constant indices.
+  (def ntp-ext-meta-slot ((m &i64-vec) (i i64)) -> i64 (cond ((not (u64< i 13)) -1) ((fx= i 0) (slot-in m 13 i -13 1))
+      ((fx<= i 4) (slot-in m 13 i 0 1099511627775)) ((fx= i 5) (slot-in m 13 i 0 65535))
+      ((fx= i 6) (ext-len-slot m)) ((fx<= i 8) (slot-in m 13 i 0 1099511627775))
+      ((fx= i 9) (slot-in m 13 i 0 3)) ((fx= i 10) (slot-in m 13 i 0 1099511627775))
+      ((fx= i 11) (mac-len-slot m 13 i)) (t (slot-in m 13 i 0 4294967295))))
   ;; Packet status: 0 for a valid packet, otherwise a negative error code.
-  (def ntp-meta-rc ((m &i64-vec)) -> i64 (ntp-meta-slot m 0))
+  (def ntp-meta-rc ((m &i64-vec)) -> i64 (slot-in m 28 0 -13 0))
   ;; Absolute error offset, or -1 on success and for bad arguments.
-  (def ntp-meta-err-off ((m &i64-vec)) -> i64 (ntp-meta-slot m 1))
+  (def ntp-meta-err-off ((m &i64-vec)) -> i64 (slot-in m 28 1 0 1099511627775))
   ;; Accepted packet length in bytes.
-  (def ntp-meta-length ((m &i64-vec)) -> i64 (ntp-meta-slot m 2))
+  (def ntp-meta-length ((m &i64-vec)) -> i64 (slot-in m 28 2 0 1099511627775))
   ;; Leap indicator, 0..3, where 3 means unsynchronised.
-  (def ntp-meta-leap ((m &i64-vec)) -> i64 (ntp-meta-slot m 3))
+  (def ntp-meta-leap ((m &i64-vec)) -> i64 (slot-in m 28 3 0 3))
   ;; Version number, 4 or, under the compatibility flag, 3.
-  (def ntp-meta-version ((m &i64-vec)) -> i64 (ntp-meta-slot m 4))
+  (def ntp-meta-version ((m &i64-vec)) -> i64 (slot-in m 28 4 3 4))
   ;; Mode, 1..5.
-  (def ntp-meta-mode ((m &i64-vec)) -> i64 (ntp-meta-slot m 5))
+  (def ntp-meta-mode ((m &i64-vec)) -> i64 (slot-in m 28 5 1 5))
   ;; Stratum, 0..16.
-  (def ntp-meta-stratum ((m &i64-vec)) -> i64 (ntp-meta-slot m 6))
+  (def ntp-meta-stratum ((m &i64-vec)) -> i64 (slot-in m 28 6 0 16))
   ;; Poll as the signed exponent it is on the wire.
-  (def ntp-meta-poll ((m &i64-vec)) -> i64 (ntp-meta-slot m 7))
+  (def ntp-meta-poll ((m &i64-vec)) -> i64 (slot-in m 28 7 -128 127))
   ;; Precision as a signed exponent.
-  (def ntp-meta-precision ((m &i64-vec)) -> i64 (ntp-meta-slot m 8))
+  (def ntp-meta-precision ((m &i64-vec)) -> i64 (slot-in m 28 8 -128 127))
   ;; Root delay as a signed 16.16 fixed-point word.
-  (def ntp-meta-root-delay ((m &i64-vec)) -> i64 (ntp-meta-slot m 9))
+  (def ntp-meta-root-delay ((m &i64-vec)) -> i64 (slot-in m 28 9 -2147483648 2147483647))
   ;; Root delay bits exactly as they arrived.
-  (def ntp-meta-root-delay-raw ((m &i64-vec)) -> i64 (ntp-meta-slot m 10))
+  (def ntp-meta-root-delay-raw ((m &i64-vec)) -> i64 (slot-in m 28 10 0 4294967295))
   ;; Root dispersion as an unsigned 16.16 fixed-point word.
-  (def ntp-meta-root-dispersion ((m &i64-vec)) -> i64 (ntp-meta-slot m 11))
+  (def ntp-meta-root-dispersion ((m &i64-vec)) -> i64 (slot-in m 28 11 0 4294967295))
   ;; Reference ID, raw; a Kiss-o'-Death keeps its ASCII code here.
-  (def ntp-meta-reference-id ((m &i64-vec)) -> i64 (ntp-meta-slot m 12))
+  (def ntp-meta-reference-id ((m &i64-vec)) -> i64 (slot-in m 28 12 0 4294967295))
   ;; Reference timestamp seconds, unsigned.
-  (def ntp-meta-reference-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 13))
+  (def ntp-meta-reference-seconds ((m &i64-vec)) -> i64 (slot-in m 28 13 0 4294967295))
   ;; Reference timestamp fraction, unsigned.
-  (def ntp-meta-reference-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 14))
+  (def ntp-meta-reference-fraction ((m &i64-vec)) -> i64 (slot-in m 28 14 0 4294967295))
   ;; Origin timestamp seconds, unsigned.
-  (def ntp-meta-origin-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 15))
+  (def ntp-meta-origin-seconds ((m &i64-vec)) -> i64 (slot-in m 28 15 0 4294967295))
   ;; Origin timestamp fraction, unsigned.
-  (def ntp-meta-origin-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 16))
+  (def ntp-meta-origin-fraction ((m &i64-vec)) -> i64 (slot-in m 28 16 0 4294967295))
   ;; Receive timestamp seconds, unsigned.
-  (def ntp-meta-receive-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 17))
+  (def ntp-meta-receive-seconds ((m &i64-vec)) -> i64 (slot-in m 28 17 0 4294967295))
   ;; Receive timestamp fraction, unsigned.
-  (def ntp-meta-receive-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 18))
+  (def ntp-meta-receive-fraction ((m &i64-vec)) -> i64 (slot-in m 28 18 0 4294967295))
   ;; Transmit timestamp seconds, unsigned.
-  (def ntp-meta-transmit-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 19))
+  (def ntp-meta-transmit-seconds ((m &i64-vec)) -> i64 (slot-in m 28 19 0 4294967295))
   ;; Transmit timestamp fraction, unsigned.
-  (def ntp-meta-transmit-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 20))
+  (def ntp-meta-transmit-fraction ((m &i64-vec)) -> i64 (slot-in m 28 20 0 4294967295))
   ;; Extension fields the validator counted.
-  (def ntp-meta-ext-count ((m &i64-vec)) -> i64 (ntp-meta-slot m 21))
+  (def ntp-meta-ext-count ((m &i64-vec)) -> i64 (slot-in m 28 21 0 1099511627775))
   ;; Where extension fields begin, always start+48 on success.
-  (def ntp-meta-ext-start ((m &i64-vec)) -> i64 (ntp-meta-slot m 22))
+  (def ntp-meta-ext-start ((m &i64-vec)) -> i64 (slot-in m 28 22 0 1099511627775))
   ;; Where they end: the MAC start, or the packet end without a MAC.
-  (def ntp-meta-ext-end ((m &i64-vec)) -> i64 (ntp-meta-slot m 23))
+  (def ntp-meta-ext-end ((m &i64-vec)) -> i64 (slot-in m 28 23 0 1099511627775))
   ;; MAC kind: 0 none, 1 crypto-NAK, 2 MD5, 3 SHA-1.
-  (def ntp-meta-mac-kind ((m &i64-vec)) -> i64 (ntp-meta-slot m 24))
+  (def ntp-meta-mac-kind ((m &i64-vec)) -> i64 (slot-in m 28 24 0 3))
   ;; MAC start, or -1 when the packet carries none.
-  (def ntp-meta-mac-start ((m &i64-vec)) -> i64 (ntp-meta-slot m 25))
+  (def ntp-meta-mac-start ((m &i64-vec)) -> i64 (slot-in m 28 25 0 1099511627775))
   ;; MAC length: 0, 4, 20 or 24.
-  (def ntp-meta-mac-length ((m &i64-vec)) -> i64 (ntp-meta-slot m 26))
+  (def ntp-meta-mac-length ((m &i64-vec)) -> i64 (mac-len-slot m 28 26))
   ;; Raw MAC key identifier, or -1 when the packet carries none.
-  (def ntp-meta-key-id ((m &i64-vec)) -> i64 (ntp-meta-slot m 27))
+  (def ntp-meta-key-id ((m &i64-vec)) -> i64 (slot-in m 28 27 0 4294967295))
   ;; Iterator status: 1 for a field, 0 at the end, negative for a fault.
-  (def ntp-ext-rc ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 0))
+  (def ntp-ext-rc ((m &i64-vec)) -> i64 (slot-in m 13 0 -13 1))
   ;; Iterator error offset, matching the validator for the same packet.
-  (def ntp-ext-err-off ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 1))
+  (def ntp-ext-err-off ((m &i64-vec)) -> i64 (slot-in m 13 1 0 1099511627775))
   ;; Position to pass to the next call; the packet end once finished.
-  (def ntp-ext-next-pos ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 2))
+  (def ntp-ext-next-pos ((m &i64-vec)) -> i64 (slot-in m 13 2 0 1099511627775))
   ;; Fields seen so far, which the next call takes as its count.
-  (def ntp-ext-count ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 3))
+  (def ntp-ext-count ((m &i64-vec)) -> i64 (slot-in m 13 3 0 1099511627775))
   ;; Start of the field just returned.
-  (def ntp-ext-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 4))
+  (def ntp-ext-start ((m &i64-vec)) -> i64 (slot-in m 13 4 0 1099511627775))
   ;; Raw extension type; this codec does not police the registry.
-  (def ntp-ext-type ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 5))
+  (def ntp-ext-type ((m &i64-vec)) -> i64 (slot-in m 13 5 0 65535))
   ;; Whole field length, type and length words included.
-  (def ntp-ext-length ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 6))
+  (def ntp-ext-length ((m &i64-vec)) -> i64 (ext-len-slot m))
   ;; First value byte, four past the field start.
-  (def ntp-ext-value-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 7))
+  (def ntp-ext-value-start ((m &i64-vec)) -> i64 (slot-in m 13 7 0 1099511627775))
   ;; One past the value, padding included.
-  (def ntp-ext-value-end ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 8))
+  (def ntp-ext-value-end ((m &i64-vec)) -> i64 (slot-in m 13 8 0 1099511627775))
   ;; MAC kind at the end of the walk, 0 while fields remain.
-  (def ntp-ext-mac-kind ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 9))
+  (def ntp-ext-mac-kind ((m &i64-vec)) -> i64 (slot-in m 13 9 0 3))
   ;; MAC start at the end of the walk, or -1.
-  (def ntp-ext-mac-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 10))
+  (def ntp-ext-mac-start ((m &i64-vec)) -> i64 (slot-in m 13 10 0 1099511627775))
   ;; MAC length at the end of the walk.
-  (def ntp-ext-mac-length ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 11))
+  (def ntp-ext-mac-length ((m &i64-vec)) -> i64 (mac-len-slot m 13 11))
   ;; Raw key identifier at the end of the walk, or -1.
-  (def ntp-ext-key-id ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 12))
+  (def ntp-ext-key-id ((m &i64-vec)) -> i64 (slot-in m 13 12 0 4294967295))
   ;; O(1) admission before arithmetic or byte reads. Unsigned comparisons reject negative and wrapping spans,
   ;; flags and limits in one step each.
   (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> bool
     (and (u64<= s e) (u64<= e (u8-vec-len b)) (u64< e 1099511627776) (u64< f 4) (u64< ml 1152921504606846976)
       (u64< me 1152921504606846976)))
-  ;; Big-endian short, called only where the span already reserves it.
-  (def- be16 ((b &u8-vec) (p i64)) -> i64 (fx+ (fxshl (u8-vec-ref b p) 8) (u8-vec-ref b (fx+ p 1))))
-  ;; Big-endian word as a positive value, so timestamps cannot go negative.
-  (def- be32 ((b &u8-vec) (p i64)) -> i64 (fx+ (fxshl (be16 b p) 16) (be16 b (fx+ p 2))))
+  ;; Byte-reverse a u32 word; the shifted result always fits a fixnum.
+  (def- swap32 ((v i64)) -> i64 (let ((w (u64->i64 (u64-shr (u64-bswap v) 32)))) (if (fixnump w) w 0)))
+  ;; Big-endian word as a positive value, so timestamps cannot go negative; one wide load.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64 (swap32 (u8-vec-u32-at b p)))
   ;; Sign-extend one header byte.
   (def- i8 ((c i64)) -> i64 (if (fx< c 128) c (fx- c 256)))
   ;; Sign-extend one header word, for root delay.
@@ -267,10 +265,11 @@
           (let ((kind (mac-kind rem))) (cond ((fx= kind -1) (values -9 p -1 -1 -1 -1 -1 -1))
               ((and (fx= kind 1) (not (fx= (be32 b p) 0))) (values -13 p -1 -1 -1 -1 -1 -1))
               (t (values 0 -1 e -1 -1 kind p rem))))) ((fx= count me) (values -8 p -1 -1 -1 -1 -1 -1))
-        (t (let ((n (be16 b (fx+ p 2)))) (cond ((not (fx= (fxand n 3) 0)) (values -10 (fx+ p 2) -1 -1 -1 -1 -1 -1))
+        (t (let* ((w (be32 b p)) (n (fxand w 65535))) (cond ((not (fx= (fxand n 3) 0)) (values -10 (fx+ p 2) -1 -1 -1
+          -1 -1 -1))
               ((fx< n 16) (values -11 (fx+ p 2) -1 -1 -1 -1 -1 -1))
               ((fx> n rem) (values -12 (fx+ p 2) -1 -1 -1 -1 -1 -1))
-              (t (values 1 -1 (fx+ p n) (be16 b p) n 0 -1 0))))))))
+              (t (values 1 -1 (fx+ p n) (fxshr w 16) n 0 -1 0))))))))
   ;; Tail loop over fields only; field values and MAC digests cost nothing.
   (def- ext-loop ((b &u8-vec) (p i64) (e i64) (me i64) (count i64)) -> (values i64 i64 i64 i64 i64 i64)
     (bind (rc off next typ n kind mstart mlen) (ext-step b p e me count)
@@ -286,9 +285,11 @@
   (def- clear ((m !i64-vec) (i i64) (z i64)) -> !i64-vec (if (fx= i z) m (clear (i64-vec-set m i -1) (fx+ i 1) z)))
   ;; Failure never leaves stale success fields behind.
   (def- reject ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec (clear (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 28))
-  ;; Slots 10..20 are the eleven header words, four bytes apart from byte 4.
-  (def- words ((b &u8-vec) (s i64) (m !i64-vec) (i i64)) -> !i64-vec (if (fx= i 21) m
-      (words b s (i64-vec-set m i (be32 b (fx+ s (fx* (fx- i 9) 4)))) (fx+ i 1))))
+  ;; Slots 11..20 in straight line for bounds coalescing; collect already loaded slot 10, the raw delay.
+  (def- words ((b &u8-vec) (s i64) (m !i64-vec)) -> !i64-vec (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 11 (be32 b (fx+ s 8))) 12 (be32 b
+    (fx+ s 12))) 13 (be32 b (fx+ s 16))) 14 (be32 b (fx+ s 20))) 15 (be32 b (fx+ s 24))) 16 (be32 b (fx+ s 28))) 17
+    (be32 b (fx+ s 32))) 18 (be32 b (fx+ s 36))) 19 (be32 b (fx+ s 40))) 20 (be32 b (fx+ s 44))))
   ;; Trailing summary, including the raw key identifier when a MAC exists.
   (def- tail ((b &u8-vec) (s i64) (e i64) (m !i64-vec) (count i64) (kind i64) (mstart i64) (mlen i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
@@ -296,11 +297,12 @@
       27 (if (fx= kind 0) -1 (be32 b mstart))))
   ;; Commit an accepted packet; the scan has already proved every read.
   (def- collect ((b &u8-vec) (s i64) (e i64) (m !i64-vec) (count i64) (kind i64) (mstart i64) (mlen i64)) -> !i64-vec
-    (let* ((b0 (u8-vec-ref b s)) ((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+    (let* ((w (be32 b s)) (b0 (fxshr w 24)) (raw (be32 b (fx+ s 4)))
+        ((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 0) 1 -1) 2 (fx- e s))
-                        3 (fxshr b0 6)) 4 (fxand (fxshr b0 3) 7)) 5 (fxand b0 7)) 6 (u8-vec-ref b (fx+ s 1)))
-                7 (i8 (u8-vec-ref b (fx+ s 2)))) 8 (i8 (u8-vec-ref b (fx+ s 3)))) 9 (i32 (be32 b (fx+ s 4))))))
-      (tail b s e (words b s a 10) count kind mstart mlen)))
+                        3 (fxshr b0 6)) 4 (fxand (fxshr b0 3) 7)) 5 (fxand b0 7)) 6 (fxand (fxshr w 16) 255))
+                7 (i8 (fxand (fxshr w 8) 255))) 8 (i8 (fxand w 255))) 9 (i32 raw)) 10 raw)))
+      (tail b s e (words b s a) count kind mstart mlen)))
   ;; Validate one packet into reusable metadata; a short record is untouched.
   (def ntp-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64) (m !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len m) 28) m (bind (rc off count kind mstart mlen) (scan b s e f ml me)
@@ -343,20 +345,17 @@
     (if (and (room? dst pos 48) (header-fields? f leap version mode stratum poll precision delay dispersion refid)
         (word? rsec) (word? rfrac) (word? osec) (word? ofrac)
         (word? vsec) (word? vfrac) (word? tsec) (word? tfrac)) 48 -1))
-  ;; Big-endian short at a position the check already reserved.
-  (def- put16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set dst p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
-  ;; Big-endian word at a position the check already reserved.
-  (def- put32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec (put16 (put16 dst p (fxshr v 16)) (fx+ p 2) v))
+  ;; Big-endian word at a position the check already reserved, one wide store.
+  (def- put32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec (u8-vec-set-u32 dst p (swap32 v)))
   ;; Write a valid 48 byte header, or return the destination untouched.
   (def ntp-emit-header-into ((dst !u8-vec) (pos i64) (f i64) (leap i64) (version i64) (mode i64) (stratum i64)
       (poll i64) (precision i64) (delay i64) (dispersion i64) (refid i64) (rsec i64)
       (rfrac i64) (osec i64) (ofrac i64) (vsec i64) (vfrac i64) (tsec i64) (tfrac i64)) -> !u8-vec
     (if (fx< (ntp-emit-header-check dst pos f leap version mode stratum poll precision delay dispersion refid rsec
           rfrac osec ofrac vsec vfrac tsec tfrac) 0) dst (let* ((raw (if (fx< delay 0) (fx+ delay 4294967296) delay))
-          ((a !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst pos (fxor (fxshl leap 6)
-                      (fxor (fxshl version 3) mode))) (fx+ pos 1) stratum) (fx+ pos 2) (fxand poll 255))
-              (fx+ pos 3) (fxand precision 255)))) (put32 (put32 (put32 (put32 (put32 (put32 (put32 (put32
+          ((a !u8-vec) (put32 dst pos (fxor (fxshl (fxor (fxshl leap 6) (fxor (fxshl version 3) mode)) 24)
+              (fxor (fxshl stratum 16) (fxor (fxshl (fxand poll 255) 8) (fxand precision 255))))))) (put32 (put32
+                (put32 (put32 (put32 (put32 (put32 (put32
                         (put32 (put32 (put32 a (fx+ pos 4) raw) (fx+ pos 8) dispersion)
                           (fx+ pos 12) refid) (fx+ pos 16) rsec) (fx+ pos 20) rfrac)
                     (fx+ pos 24) osec) (fx+ pos 28) ofrac) (fx+ pos 32) vsec)
@@ -372,16 +371,17 @@
         (or (fx= after 0) (fx= after 4) (fx= after 20) (fx>= after 24))
         (if (fx= after 0) (fx>= n 28) (fx> (fx+ n after) 24)) (span? src ss se) (fx<= (fx- se ss) (fx- n 4))
         (room? dst pos n)) n -1))
-  ;; Copy a value span once; no intermediate buffer appears anywhere.
-  (def- copy ((src &u8-vec) (p i64) (e i64) (dst !u8-vec) (q i64)) -> !u8-vec (decreases (fx- e p)) (if (fx= p e) dst
-      (copy src (fx+ p 1) e (u8-vec-set dst q (u8-vec-ref src p)) (fx+ q 1))))
+  ;; Copy a value span a word at a time with a byte tail, avoiding the bulk-copy runtime at -Os and Wasm32.
+  (def- copy ((src &u8-vec) (p i64) (e i64) (dst !u8-vec) (q i64)) -> !u8-vec (decreases (fx- e p))
+    (cond ((fx>= (fx- e p) 4) (copy src (fx+ p 4) e (u8-vec-set-u32 dst q (u8-vec-u32-at src p)) (fx+ q 4)))
+      ((fx= p e) dst) (t (copy src (fx+ p 1) e (u8-vec-set dst q (u8-vec-ref src p)) (fx+ q 1)))))
   ;; Zero the padding between the value and the declared field length.
   (def- zeros ((dst !u8-vec) (p i64) (e i64)) -> !u8-vec (decreases (fx- e p))
     (if (fx= p e) dst (zeros (u8-vec-set dst p 0) (fx+ p 1) e)))
   ;; Write one extension field, or return the destination untouched.
   (def ntp-emit-ext-into ((dst !u8-vec) (pos i64) (typ i64) (n i64) (after i64) (src &u8-vec) (ss i64) (se i64))
     -> !u8-vec (if (fx< (ntp-emit-ext-check dst pos typ n after src ss se) 0) dst
-      (let (((head !u8-vec) (put16 (put16 dst pos typ) (fx+ pos 2) n))) (zeros (copy src ss se head (fx+ pos 4))
+      (let (((head !u8-vec) (put32 dst pos (fxor (fxshl typ 16) n)))) (zeros (copy src ss se head (fx+ pos 4))
           (fx+ (fx+ pos 4) (fx- se ss)) (fx+ pos n)))))
   ;; Digest length for a MAC kind, or -1 for a kind this codec will not write.
   (def- digest-len ((kind i64)) -> i64 (cond ((fx= kind 1) 0) ((fx= kind 2) 16) ((fx= kind 3) 20) (t -1)))
