@@ -65,10 +65,10 @@
 (def- peek8 ((a i64)) -> i64
   (let-mv ((p (ptr u8 mut)) (same (ptr u8 mut))) (call-leaf bytes-at a a) (return (ptr-load-u8 p 0))))
 
-;; Word k, of the size of an address, in the record at a.
+;; Word k, of the size of an address, in the record at a. The view starts at the word, so Wasm32 checks no index.
 (def- word ((a i64) (k i64)) -> i64
-  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf arena-at a)
-    (return (if (= (sizeof AmWord) 4) (ptr-load-u32 d k) (ptr-load-u64 q k)))))
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf arena-at (+ a (shl k (if (= (sizeof AmWord) 4) 2 3))))
+    (return (if (= (sizeof AmWord) 4) (ptr-load-u32 d 0) (ptr-load-u64 q 0)))))
 
 ;; Copy n bytes between disjoint ranges without reading or writing past n.
 (def- copy ((dst i64) (src i64) (n i64)) -> i64
@@ -103,8 +103,8 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Strict RFC 3629 check of n bytes: 1 or 0. A NUL is allowed.
-(def- utf8-valid ((s c-ptr) (n usize)) -> usize
+;; Strict RFC 3629 check of n bytes: 1 or 0. A NUL is allowed. The private leaf takes whole words, as its callers have them.
+(def- utf8-valid ((s i64) (n i64)) -> i64
   ;; `more` bytes of the current character are still to come, the next one from lo to hi.
   (let ((i i64 0)
         (more i64 0)
@@ -178,7 +178,7 @@
   (return (if (!= status 0) (call-leaf reject c err status) (call-leaf done err v))))
 
 ;; Take `units` from the work budget: 0, or AM_ERR_FUEL (-5), which empties it.
-(def- charge ((c (ptr u64 mut)) (units i64)) -> isize
+(def- charge ((c (ptr u64 mut)) (units i64)) -> i64
   (let ((left i64 (- (ptr-load-u64 c (/ (offsetof AmExecCtx work) 8)) (if (< units 0) 0 units))))
     (ptr-put-u64! c (/ (offsetof AmExecCtx work) 8) (if (< left 0) 0 left))
     (return (if (< left 0) (call-leaf fail c -5) 0))))
@@ -285,8 +285,8 @@
       ;; Sizes compare unsigned here and below, so that an arena in use past its end is full.
       (if (or (= base 0) (> size 4294967280) (u> used cap) (u> need (- cap used))) (return (values 0 0)))
       (if (= small 1) (ptr-put-u32! d 2 (+ used need)) (ptr-put-u64! a 2 (+ used need)))
-      (let-mv ((o (ptr u64 mut)) (e (ptr u32 mut))) (call-leaf arena-at (+ base used))
-        (if (!= (bit-and size 7) 0) (ptr-put-u64! o (- (shr need 3) 1) 0))
+      (let-mv ((o (ptr u64 mut)) (tail (ptr u64 mut))) (call-leaf words-at (+ base used) (+ (+ base used) (- need 8)))
+        (if (!= (bit-and size 7) 0) (ptr-put-u64! tail 0 0))
         (ptr-put-u64! o 0 (bit-or (bit-or tag (shl id 8)) (shl size 32)))
         (return (values (ptr-addr o) (+ (+ base used) tag)))))))
 
@@ -427,22 +427,12 @@
     (if (>= i (ptr-load-u32 cfg (/ (+ (offsetof AmApp cfg) (offsetof AmSlabConfig bc_max_strs)) 4))) (return (values 0 -7))))
   (let* ((at i64 (+ (call-leaf word slot (/ (offsetof AmCodeSlot strs) (sizeof AmWord))) (shl i 3))) (known i64 (call-leaf peek at)))
     (if (!= known 0) (return (values known 0)))
-    (if (= (sizeof AmWord) 4)
-      (progn
-        (if (or (> size 65535) (and (!= size 0) (= utf8 0))) (return (values 0 -1)))
-        (if (= (call-leaf utf8-valid utf8 size) 0) (return (values 0 -24)))
-        (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
-        (if (= known 0) (return (values 0 -7)))
-        (call-leaf poke at known)
-        (return (values known 0))))
-    (let ((st i64 -1))
-      (if (and (<= size 65535) (or (= size 0) (!= utf8 0)))
-        (if (= (call-leaf utf8-valid utf8 size) 0) (set! st -24)
-          (progn
-            (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
-            (if (= known 0) (set! st -7)
-              (progn (call-leaf poke at known) (set! st 0))))))
-      (return (values known st)))))
+    (if (or (> size 65535) (and (!= size 0) (= utf8 0))) (return (values 0 -1)))
+    (if (= (call-leaf utf8-valid utf8 size) 0) (return (values 0 -24)))
+    (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
+    (if (= known 0) (return (values 0 -7)))
+    (call-leaf poke at known)
+    (return (values known 0))))
 
 ;; A string literal of a module. An AOT slot makes each one once, frozen and in its own arena, and then reuses it.
 (def am_rt_const_str ((c (ptr u64 mut)) (index u32) (utf8 c-ptr) (n u32) (err (ptr u32 mut))) -> u64
@@ -569,11 +559,12 @@
                                       (bit-xor (ptr-load-u64 x (+ i 3)) (ptr-load-u64 y (+ i 3))))) 0)
                 (return 0))
               (set! i (+ i 4)))))
-        (let ((wlim i64 (shr (bit-and n 4294967295) 3)))
-          (while (< i wlim)
-            (if (!= (ptr-load-u64 x i) (ptr-load-u64 y i)) (return 0))
-            (set! i (+ i 1))))
-        (if (!= (bit-and n 7) 0)
+        (set! i (shl i 3))
+        (while (<= i (- n 8))
+          (let-mv ((u (ptr u64 mut)) (v (ptr u64 mut))) (call-leaf cmp-words (+ a i) (+ b i))
+            (if (!= (ptr-load-u64 u 0) (ptr-load-u64 v 0)) (return 0)))
+          (set! i (+ i 8)))
+        (if (< i n)
           (let-mv ((xt (ptr u64 mut)) (yt (ptr u64 mut))) (call-leaf cmp-words (+ a (- n 8)) (+ b (- n 8)))
             (if (!= (ptr-load-u64 xt 0) (ptr-load-u64 yt 0)) (return 0))))
         (return 1)))
@@ -664,6 +655,8 @@
   (let-mv ((o (ptr u64 mut)) (n i64)) (call-leaf object c v tag)
     (if (or (< n 0) (u>= i (- (shr n 3) skip))) (return (call-leaf reject c err -1)))
     (if (not (ptr-null? err)) (ptr-put-u32! err 0 0))
+    (if (= (sizeof AmWord) 4)
+      (let-mv ((q (ptr u64 mut)) (same (ptr u64 mut))) (call-leaf records (+ (ptr-addr o) (shl (+ (+ i skip) 1) 3)) 0) (return (ptr-load-u64 q 0))))
     (return (ptr-load-u64 o (+ (+ i skip) 1)))))
 ;; Parts of pairs, vectors and structs.
 (def am_rt_car ((c (ptr u64 mut)) (p u64) (err (ptr u32 mut))) -> u64 (return (call-leaf item c p 6 0 0 err)))
@@ -733,7 +726,9 @@
       (if (or (= o 0) (< n 0) (u>= at (+ n extra))) (return (call-leaf reject c err -1)))
       (let-mv ((r (ptr u64 mut)) (w i64)) (call-leaf new-vec c (+ o 8) n extra err)
         (if (= w 0) (return 1))
-        (ptr-put-u64! r (+ at 1) val)
+        (if (= (sizeof AmWord) 4)
+          (let-mv ((q (ptr u64 mut)) (same (ptr u64 mut))) (call-leaf records (+ (ptr-addr r) (shl (+ at 1) 3)) 0) (ptr-put-u64! q 0 val))
+          (ptr-put-u64! r (+ at 1) val))
         (return w)))))
 ;; Both kinds of copy for generated code.
 (def am_rt_vec_set ((c (ptr u64 mut)) (v u64) (i i64) (val u64) (err (ptr u32 mut))) -> u64
@@ -812,7 +807,7 @@
   (let ((low i64 0) (high i64 0))
     (cond
       ((!= (bit-and (shr 0x10286 id) 1) 0) (set! low -2147483648) (set! high (if (= id 9) 2147483647 4294967295)))
-      ((or (= id 3) (= id 23)) (set! low 16) (set! high 4096))
+      ((!= (bit-and (shr 0x800008 id) 1) 0) (set! low 16) (set! high 4096))
       ((= id 4) (set! low 100) (set! high 900))
       ((= id 26) (set! low -5760) (set! high 5760))
       ((= (bit-or id 1) 25) (set! low -536870912) (set! high 536870911))
@@ -824,7 +819,7 @@
       ;; The others, four bits each from id 10 and from id 28 on.
       ((< id 28) (set! high (bit-and (shr 0x7210200200111 (shl (- id 10) 2)) 15)))
       (else (set! high (bit-and (shr 0x14423 (shl (- id 28) 2)) 15))))
-    (return (if (and (>= x low) (<= x high)) 1 0))))
+    (return (if (u<= (- x low) (- high low)) 1 0))))
 
 ;; Insert a record of `step` bytes (w, and val if it has two words) into the records from address p to e, which are
 ;; sorted by the low 16 bits of their first word. Addresses compare unsigned.
@@ -850,7 +845,7 @@
         (if (or (= (sizeof AmWord) 4) (= (bit-and (ptr-load-u64 c (/ (offsetof AmExecCtx nspaces) 8)) 4294967295) 0)) 0
           (ptr-load-u64 c (/ (offsetof AmExecCtx spaces) 8))))
       (set! v (ptr-load-u64 q 0))
-      (if (not (ptr-null? s))
+      (if (and (= (sizeof AmWord) 8) (not (ptr-null? s)))
         (let ((off i64 (- (- v 6) (ptr-load-u64 s 0))) (end i64 (ptr-load-u64 s 2)))
           (if (and (u< off end) (= (bit-and off 7) 0) (<= (+ off 24) end))
             (let-mv ((o (ptr u64 mut)) (same (ptr u64 mut))) (call-leaf cell (- v 6) 0)
@@ -911,8 +906,8 @@
   (let ((i i64 1) (live i64 0) (seen i64 0)
         (events i64 (cond ((= profile 0) 0x7c) ((= profile 1) 0x187c) ((= kind 12) 0x7987c) (else 0x3987c))))
     (while (<= i n)
-      (let-mv ((pair (ptr u64 mut)) (size i64)) (call-leaf object c (call-leaf peek (+ list (shl i 3))) 6)
-        (if (< size 0) (return -1))
+      (let-mv ((pair (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views (call-leaf pair-in c list i))
+        (if (ptr-null? pair) (return -1))
         (let* ((ev i64 (ptr-load-u64 pair 1)) (handler i64 (ptr-load-u64 pair 2)) (bit i64 (shl 1 (shr ev 3))))
           (if (or (!= (bit-and (bit-or ev handler) 7) 0) (u> ev 504) (u> handler 34359738360) (= (bit-and events bit) 0)) (return -1))
           (if (!= handler 0)
@@ -969,8 +964,7 @@
 (def- put-default-style ((a i64)) -> i64
   (let-mv ((o (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views a)
   (ptr-put-u64! o 8 -1)
-  (ptr-put-u64! o 9 0x1fffffff00000000)
-  (ptr-put-u64! o 10 0x1fffffff00000000)
+  (let ((limit i64 0x1fffffff00000000)) (ptr-put-u64! o 9 limit) (ptr-put-u64! o 10 limit))
   (ptr-put-u64! o 11 0)
   (ptr-put-u64! o 12 0)
   (ptr-put-u64! o 13 0)
@@ -989,7 +983,7 @@
     (while (< i 7)
       (let ((v i64 (call-leaf extra-int e n i)))
         (if (or (!= (bit-and v 7) 0)
-                (u> (shr v 3) (cond ((or (= i 0) (= i 6)) 4294967295) ((= i 1) 16777216) ((= i 2) 65536)
+                (u> (shr v 3) (cond ((!= (bit-and (shr 65 i) 1) 0) 4294967295) ((= i 1) 16777216) ((= i 2) 65536)
                                     ((= i 5) 288230376151711743) (else 64)))) (return 0)))
       (set! i (+ i 1)))
     (return (if (and (= n 7) (or (= (call-leaf extra-int e 7 0) 0) (< (call-leaf extra-int e 7 2) 128)
@@ -1048,7 +1042,7 @@
     (while (<= i n)
       (let-mv ((q (ptr u64 mut)) (same (ptr u64 mut))) (call-leaf cell (+ kids (shl i 3)) 0)
         (let* ((v i64 (ptr-load-u64 q 0)) (off i64 (- (- v 5) base)) (h i64 0))
-          (if (and (u< off end) (= (bit-and off 7) 0) (<= (+ off 8) end))
+          (if (and (= (sizeof AmWord) 8) (u< off end) (= (bit-and off 7) 0) (<= (+ off 8) end))
             (let-mv ((o (ptr u64 mut)) (same2 (ptr u64 mut))) (call-leaf cell (- v 5) 0) (set! h (ptr-load-u64 o 0))))
           ;; A header is never 0, so `object` decides about whatever was not read, too.
           (if (or (= h 0) (!= (bit-and h 65535) want) (< (shr h 32) (- (sizeof AmVNodeObj) 8))
@@ -1293,24 +1287,26 @@
 ;; ---- Instructions of the VM on heap values ----
 ;; `id` is the opcode, or 36 plus a string operation or 44 plus a primitive.
 
-;; The integer in v, or -2^63 if it is none.
+;; v itself if it is a tagged integer in range, and nil (1) if it is none.
 (def- int-of ((v i64)) -> i64
-  (return (if (or (!= (bit-and v 7) 0) (!= (sar (shl v 2) 2) v)) -9223372036854775808 (sar v 3))))
+  (return (if (or (!= (bit-and v 7) 0) (!= (sar (shl v 2) 2) v)) 1 v)))
 
 ;; Run an instruction with integer operands: VEC_GET (29), VEC_SET (31), MAKE_STRUCT (32), the string slices (40 and 43),
 ;; from-int (41), vec-slice (49) or make-effect (50). `at` is the address of its first operand and r that of register 0.
 (def- run-int ((c (ptr u64 mut)) (id i64) (at i64) (r i64) (k i64) (err (ptr u32 mut))) -> i64
-  (let ((x i64 0) (y i64 0) (lo i64 0) (hi i64 0))
+  (let ((x i64 0) (y i64 0) (lo i64 0) (hi i64 0) (slices i64 (bit-and (shr 0x2090000000000 id) 1)))
     (let-mv ((a (ptr u64 mut)) (e (ptr u64 mut))) (call-leaf cell at 0)
       (set! x (ptr-load-u64 a 0))
       (set! y (ptr-load-u64 a 1))
       (if (and (= (sizeof AmWord) 8) (= id 41) (= (bit-and x 7) 0) (= (sar (shl x 2) 2) x))
         (return (call-leaf am_rt_str_from_int c (sar x 3) err)))
       ;; The string slices and vec-slice take y and the value after it, vector accesses register k, and the others x.
-      (set! lo (cond ((< id 32) (call-leaf peek (+ r (shl k 3)))) ((= (bit-and (shr 0x2090000000000 id) 1) 1) y) (t x)))
-      (if (= (bit-and (shr 0x2090000000000 id) 1) 1) (set! hi (call-leaf int-of (ptr-load-u64 a 2)))))
+      (set! lo (cond ((< id 32) (call-leaf peek (+ r (shl k 3)))) ((= slices 1) y) (t x)))
+      (if (= slices 1) (set! hi (call-leaf int-of (ptr-load-u64 a 2)))))
     (set! lo (call-leaf int-of lo))
-    (if (or (= lo -9223372036854775808) (= hi -9223372036854775808)) (progn (ptr-put-u32! err 0 4294967295) (return 1)))
+    (if (or (= lo 1) (= hi 1)) (progn (ptr-put-u32! err 0 4294967295) (return 1)))
+    (set! lo (sar lo 3))
+    (set! hi (sar hi 3))
     (if (= id 41) (return (call-leaf am_rt_str_from_int c lo err)))
     (if (= id 29) (return (call-leaf item c x 3 0 lo err)))
     (if (= id 31) (return (call-leaf vec-with c x lo (call-leaf peek (+ (+ r (shl k 3)) 8)) 0 err)))
