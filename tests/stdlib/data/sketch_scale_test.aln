@@ -56,6 +56,34 @@
     (values (bomb-best 0 a b huge 9 1000000000) (bomb-best 1 a b huge 9 1000000000)
       (bomb-best 2 a b huge 9 1000000000) (bomb-best 3 a b huge 9 1000000000))))
 
+;; Fill the 2,064 slots of a c=256 digest with ascending means of weight 2.
+(def- full-digest ((v !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 2064)
+    (let* (((v !f64-vec) (put v 2 2064.0)) ((v !f64-vec) (put v 3 4128.0))) (put v 7 2063.0))
+    (let* ((k (fx+ 8 (fx* 2 i))) ((v !f64-vec) (put v k (f64 i))) ((v !f64-vec) (put v (fx+ k 1) 2.0)))
+      (full-digest v (fx+ i 1)))))
+
+;; Refuse a damaged digest left times through td-quantile, td-cdf or td-merge.
+(def- refuse ((mode i64) (bad f64-vec) (good f64-vec) (left i64)) -> bool
+  (or (fx= left 0)
+      (and (cond ((fx= mode 0) (r/err-p (sk/td-quantile bad 0.5))) ((fx= mode 1) (r/err-p (sk/td-cdf bad 5.0)))
+                 (t (r/err-p (sk/td-merge bad good))))
+           (refuse mode bad good (fx- left 1)))))
+
+;; Best time of 100 refusals over the remaining trials.
+(def- refuse-ns ((mode i64) (bad f64-vec) (good f64-vec) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let* ((start (sys-time-ns)) (refused (refuse mode bad good 100)) (ns (fx- (sys-time-ns) start)))
+      (if refused (refuse-ns mode bad good (fx- left 1) (if (fx< ns best) ns best)) (error "a damaged digest was accepted")))))
+
+;; A bad first or second slot must cost under an eighth of a bad last slot: the scan may not read the whole
+;; digest, and it must stop again soon after its first look.
+(def- refuses-early? ((mode i64) (good f64-vec)) -> bool !io
+  (or (fx= mode 3)
+      (let ((first (refuse-ns mode (put good 9 0.0) good 15 1000000000)) (second (refuse-ns mode (put good 11 0.0) good 15 1000000000))
+            (last (refuse-ns mode (put good 4135 0.0) good 15 1000000000)))
+        (and (fx< (fx* 8 first) last) (fx< (fx* 8 second) last) (refuses-early? (fx+ mode 1) good)))))
+
 ;; Report measured rates and latencies, never emitting the pass marker for a missed gate.
 (def main () -> str !io
   (let* ((n 5000000) (keys (make-keys (i64-vec-make n 0) 0 n))
@@ -63,7 +91,8 @@
     (bind ((h-ns i64) (c-ns i64)) (trials h c keys 3 10000000000 10000000000)
       (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) (bombs)
         (let ((passed (and (fx<= h-ns 1000000000) (fx<= c-ns 1000000000)
-                           (fx< b0 1000000) (fx< b1 1000000) (fx< b2 1000000) (fx< b3 1000000))))
+                           (fx< b0 1000000) (fx< b1 1000000) (fx< b2 1000000) (fx< b3 1000000)
+                           (refuses-early? 0 (full-digest (f64-vec-scale (ok (sk/td-new 256)) 1.0) 0)))))
           (cat (if passed "SKETCH_SCALE_OK " "FAIL: ")
             "HLL adds/s=" (str (fx/ (fx* n 1000000000) h-ns))
             ", CMS adds/s=" (str (fx/ (fx* n 1000000000) c-ns))

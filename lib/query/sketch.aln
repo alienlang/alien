@@ -583,23 +583,20 @@
     (if (fx= n 0) (values (reverse-onto acc nil) xs)
       (sort-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  ;; Stable merge of two sorted lists, preferring the left on ties.
-  (def- (sort-merge a) ((x (list a)) (y (list a)) (less (fn (a a) bool !pure)) (acc (list a))) -> (list a)
+  ;; Merge two ascending entry lists.
+  (def- sort-merge ((x (list i64)) (y (list i64)) (acc (list i64))) -> (list i64)
     (cond
       ((null x) (reverse-onto acc y))
       ((null y) (reverse-onto acc x))
-      ((less (car y) (car x)) (sort-merge x (cdr y) less (cons (car y) acc)))
-      (t (sort-merge (cdr x) y less (cons (car x) acc)))))
+      ((fx< (car y) (car x)) (sort-merge x (cdr y) (cons (car y) acc)))
+      (t (sort-merge (cdr x) y (cons (car x) acc)))))
 
-  ;; Use a stable bounded merge sort for deterministic wire bytes and centroid compression.
-  (def- (list-sort a) ((xs (list a)) (n i64) (less (fn (a a) bool !pure))) -> (list a)
+  ;; Sort n checked sparse entries into unsigned wire order with a bounded merge sort.
+  (def- list-sort ((xs (list i64)) (n i64)) -> (list i64)
     (if (fx<= n 1) xs
       (let ((middle (fxshr n 1)))
-        (bind ((left (list a)) (right (list a))) (sort-split xs middle nil)
-          (sort-merge (list-sort left middle less) (list-sort right (fx- n middle) less) less nil)))))
-
-  ;; Compare checked sparse entries in unsigned wire order.
-  (def- entry-less? ((a i64) (b i64)) -> bool (fx< a b))
+        (bind ((left (list i64)) (right (list i64))) (sort-split xs middle nil)
+          (sort-merge (list-sort left middle) (list-sort right (fx- n middle)) nil)))))
 
   ;; Stream sorted sparse entries directly into the wire buffer.
   (def- sparse-wire ((xs (list i64)) (out !strbuf)) -> str
@@ -621,7 +618,7 @@
            (size (if dense-p (fx- (len v) (header-size)) (fxshl n 2)))
            ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ 18 size)) hdr)))
       (res/Ok (if dense-p (dense-wire v (header-size) out)
-                (sparse-wire (list-sort (sparse-entries v (header-size) nil) n entry-less?) out)))))
+                (sparse-wire (list-sort (sparse-entries v (header-size) nil) n) out)))))
 
   ;; Serialize the versioned HLL1 header and canonical sparse or dense payload.
   (def (hll-serialize a) ((raw a)) -> (res/Result str str)
@@ -1231,17 +1228,12 @@
           (res/Ok (bloom-decode (make-state (bloom-tag) w k (bytes-u32-at s 9) (bytes-u32-at s 13) w) s 5 17 (len s)))))
       (res/Err "bloom: invalid wire header")))
 
-  ;; A positive weight marks an exact point mass; a negative weight marks a merged centroid.
-  (type Centroid (pair f64 f64))
-
-  ;; The sign tracks exactness, not stream count.
-  (def- centroid-mass ((w f64)) -> f64 (if (f64< w 0.0) (f64- 0.0 w) w))
+  ;; Centroids are (mean, weight) lane pairs. A positive weight marks an exact point mass and a negative one
+  ;; a merged centroid, so the sign tracks exactness and the magnitude is the mass.
+  (defmacro centroid-mass (w) `(let ((w# ,w)) (if (f64< w# 0.0) (f64- 0.0 w#) w#)))
 
   ;; Reject NaNs and the two infinities when a finite centroid coordinate is required.
   (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
-
-  ;; Compare centroid coordinates for a stable ascending merge pass.
-  (def- centroid-less? ((a Centroid) (b Centroid)) -> bool (f64< (car a) (car b)))
 
   ;; Zero-allocation narrowing to the packed f64 representation after its predicate succeeds.
   (def- (checked-floats a) ((input a)) -> (? f64-vec)
@@ -1264,16 +1256,19 @@
            ((v !f64-vec) (put v 6 min)))
       (put v 7 max)))
 
-  ;; Validate counts and layout before reading any centroid slots from an untrusted handle.
+  ;; A nonnegative integral mass. An infinity passes and is left to the caller's bound on the total.
+  (defmacro whole? (x) `(let ((x# ,x)) (and (f64= x# (f64-trunc x#)) (not (f64< x# 0.0)))))
+
+  ;; Validate counts and layout before reading any centroid slots from an untrusted handle. A total of
+  ;; masses above the limit cannot round back below 2^53, so it is compared without fixnum conversions.
   (def- td-header? ((v f64-vec)) -> bool
-    (and (fx>= (len v) 8) (f64= (at v 0) 5522481.0)
-         (let* ((c (counter-int (at v 1) 256)) (cap (td-capacity c))
-                (n (counter-int (at v 2) cap)) (a (counter-int (at v 3) (count-limit)))
-                (b (counter-int (at v 4) (count-limit))) (d (counter-int (at v 5) (count-limit)))
-                (min (at v 6)) (max (at v 7)))
-           (and (fx>= c 10) (fx= (len v) (fx+ 8 (fx* cap 2))) (fx>= n 0)
-                (fx>= a n) (fx>= b 0) (fx>= d 0) (equal (fx= n 0) (fx= a 0))
-                (fx<= (fx+ a (fx+ b d)) (count-limit)) (finite? min) (finite? max)
+    (and (fx>= (len v) 8) (f64= (f64-vec-ref v 0) 5522481.0)
+         (let* ((c (counter-int (f64-vec-ref v 1) 256)) (cap (td-capacity c))
+                (n (counter-int (f64-vec-ref v 2) cap)) (a (f64-vec-ref v 3)) (b (f64-vec-ref v 4))
+                (d (f64-vec-ref v 5)) (min (f64-vec-ref v 6)) (max (f64-vec-ref v 7)))
+           (and (fx>= c 10) (fx= (len v) (fx+ 8 (fx* cap 2))) (fx>= n 0) (whole? a) (whole? b) (whole? d)
+                (not (f64< a (f64 n))) (or (fx> n 0) (f64= a 0.0))
+                (not (f64> (f64+ a (f64+ b d)) (f64 (count-limit)))) (finite? min) (finite? max)
                 (not (f64> min max))))))
 
   ;; Create a merging digest with a compression parameter in 10..256.
@@ -1282,33 +1277,48 @@
       (if (fx< c 10) (res/Err "td: compression must be in 10..256")
         (res/Ok (td-state c 0 0.0 0.0 0.0 0.0 0.0)))))
 
-  ;; Check a centroid against the finite endpoints and integer weight domain. The finite bounds already
-  ;; exclude infinities, and truncation equality replaces a round trip through a fixnum counter.
-  (def- td-centroid-valid? ((x f64) (mass f64) (min f64) (max f64)) -> bool
-    (and (f64= x x) (not (f64< x min)) (not (f64> x max))
-         (f64= mass (f64-trunc mass)) (not (f64< mass 1.0)) (not (f64> mass 9007199254740991.0))))
-
-  ;; Validate every active slot before copying a digest, without building a scratch list. The bounded
-  ;; buffer is scanned with a sticky bad flag instead of a branch out of the loop per centroid.
-  (def- td-cells-valid? ((v f64-vec) (i i64) (end i64) (remaining f64) (min f64) (max f64) (bad i64)) -> bool
-    (if (fx= i end) (and (fx= bad 0) (f64= remaining 0.0))
+  ;; Check the active slots against the endpoints and the header weight: 0 when valid, 1 for a bad centroid or
+  ;; an excess weight, 2 for a missing weight. Violations accumulate instead of branching, and slack leaves
+  ;; zero for a NaN, an infinity or a fractional weight. Weights are positive and the total stays below 2^53,
+  ;; so a sum above the total never comes back. Nothing undoes a 1, and the scan looks for one at stops after
+  ;; 1, 3, 7, 15, ... slots: a digest whose slot k is bad is refused within 2k + 1 slots.
+  (def- td-fault-loop ((v f64-vec) (i i64) (stop i64) (end i64) (min f64) (max f64) (sum f64) (slack f64) (bad i64)) -> i64
+    (if (fx< i stop)
       (let* ((x (f64-vec-ref v i)) (mass (centroid-mass (f64-vec-ref v (fx+ i 1))))
-             (next (if (and (td-centroid-valid? x mass min max) (not (f64> mass remaining))) bad 1)))
-        (td-cells-valid? v (fx+ i 2) end (f64- remaining mass) min max next))))
+             (b1 (if (f64< x min) 1 bad)) (b2 (if (f64> x max) 1 b1)))
+        (td-fault-loop v (fx+ i 2) stop end min max (f64+ sum mass)
+          (f64+ slack (f64+ (f64- x x) (f64- mass (f64-trunc mass)))) (if (f64< mass 1.0) 1 b2)))
+      (let ((total (f64-vec-ref v 3)))
+        (cond
+          ((or (fx= bad 1) (not (f64= slack 0.0)) (f64> sum total)) 1)
+          ((fx< i end)
+           (let ((next (fx- (fx* i 2) 6))) (td-fault-loop v i (if (fx< next end) next end) end min max sum slack bad)))
+          ((f64= sum total) 0)
+          (t 2)))))
 
-  ;; Sum all weights while checking every mean and lane against the public state header.
-  (def- td-read ((v f64-vec) (i i64) (end i64) (seen f64) (min f64) (max f64)
-                 (total f64) (acc (list Centroid))) -> (res/Result (list Centroid) str)
-    (if (fx= i end)
-      (if (f64= seen total) (res/Ok acc) (res/Err "td: inconsistent centroid weights"))
-      (let* ((x (f64-vec-ref v i)) (w (f64-vec-ref v (fx+ i 1))) (mass (centroid-mass w)))
-        (if (or (not (td-centroid-valid? x mass min max)) (f64> (f64+ seen mass) total))
-          (res/Err "td: invalid centroid")
-          (td-read v (fx+ i 2) end (f64+ seen mass) min max total (cons (cons x w) acc))))))
+  ;; First lane past the active slots of a digest with a valid header.
+  (def- td-end ((v &f64-vec)) -> i64 (fx+ 8 (fx* 2 (f64->int (f64-vec-ref v 2)))))
 
-  ;; Borrow valid buffered points without allocating an array from an unchecked length.
-  (def- td-points ((v f64-vec)) -> (res/Result (list Centroid) str)
-    (td-read v 8 (fx+ 8 (fx* 2 (f64->int (at v 2)))) 0.0 (at v 6) (at v 7) (at v 3) nil))
+  ;; Validate the active slots of a digest with a valid header.
+  (def- td-fault ((v f64-vec)) -> i64
+    (td-fault-loop v 8 8 (td-end v) (f64-vec-ref v 6) (f64-vec-ref v 7) 0.0 0.0 0))
+
+  ;; Name a nonzero validation result.
+  (def- (td-reject a) ((fault i64)) -> (res/Result a str)
+    (res/Err (if (fx= fault 1) "td: invalid centroid" "td: inconsistent centroid weights")))
+
+  ;; Copy the lanes from i to end of src into owned storage at k.
+  (def- td-copy ((dst !f64-vec) (k i64) (src &f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) dst
+      (td-copy (f64-vec-set dst k (f64-vec-ref src i)) (fx+ k 1) src (fx+ i 1) end)))
+
+  ;; Copy a digest's active slots into a scratch buffer of the same layout with spare lanes behind them.
+  ;; Scratch buffers use only the slot count of the header.
+  (def- td-load ((v f64-vec) (spare i64)) -> !f64-vec
+    (let ((end (td-end v))) (td-copy (f64-vec-make (fx+ end spare) 0.0) 2 v 2 end)))
+
+  ;; Store the slot count of a buffer whose active lanes stop before end.
+  (def- td-close ((v !f64-vec) (end i64)) -> !f64-vec (f64-vec-set v 2 (f64 (fxshr (fx- end 8) 1))))
 
   ;; Interpolate without overflow when subtracting opposite-sign extreme f64 values.
   (def- interpolate ((a f64) (b f64) (t0 f64)) -> f64
@@ -1326,67 +1336,84 @@
   (def- td-atom? ((weight f64) (protect f64)) -> bool
     (and (f64> weight 1.0) (not (f64< weight protect))))
 
-  ;; Merge the sorted run with the K2 envelope, preserving the exactness of equal point masses.
-  (def- td-cluster ((xs (list Centroid)) (x f64) (weight f64) (before f64) (total f64)
-                    (norm f64) (protect f64) (acc (list Centroid))) -> (list Centroid)
-    (if (null xs) (reverse-onto (cons (cons x weight) acc) nil)
-      (let* ((next (car xs)) (mean (car next)) (next-w (cdr next)) (w (centroid-mass weight))
-             (mass (centroid-mass next-w)) (combined (f64+ w mass))
-             (q0 (f64/ before total)) (q1 (f64/ (f64+ before combined) total))
-             (limit-a (td-envelope q0 norm)) (limit-b (td-envelope q1 norm)) (ratio (f64/ combined total)))
-        (cond
-          ((f64= x mean)
-           (td-cluster (cdr xs) x (if (or (f64< weight 0.0) (f64< next-w 0.0)) (f64- 0.0 combined) combined)
-             before total norm protect acc))
-          ((and (not (td-atom? weight protect)) (not (td-atom? next-w protect))
-                (not (f64> ratio limit-a)) (not (f64> ratio limit-b)))
-           (td-cluster (cdr xs) (interpolate x mean (f64/ mass combined)) (f64- 0.0 combined)
-             before total norm protect acc))
-          (t (td-cluster (cdr xs) mean next-w (f64+ before w) total norm protect (cons (cons x weight) acc)))))))
+  ;; Write one centroid into owned storage.
+  (defmacro td-put! (v k x w) `(let ((k# ,k)) (f64-vec-set (f64-vec-set ,v k# ,x) (fx+ k# 1) ,w)))
 
-  ;; Process a nonempty sorted run with the supplied weight envelope.
-  (def- td-cluster-run ((xs (list Centroid)) (total f64) (norm f64) (protect f64)) -> (list Centroid)
-    (let ((first (car xs))) (td-cluster (cdr xs) (car first) (cdr first) 0.0 total norm protect nil)))
+  ;; Combined weight of two centroids with equal means, exact only when both are: the masses add and a set
+  ;; sign bit of either weight carries over, without a branch in the merge loop.
+  (def- td-join ((a f64) (b f64)) -> f64
+    (let ((x (f64->bits a)) (y (f64->bits b)))
+      (bits->f64 (u64-or (f64->bits (f64+ (bits->f64 (u64-and x 9223372036854775807)) (bits->f64 (u64-and y 9223372036854775807))))
+                   (u64-and (u64-or x y) 9223372036854775808)))))
 
-  ;; Group equal means without lossy compression so small exact digests stay exact.
-  (def- td-group ((xs (list Centroid)) (total f64)) -> (list Centroid)
-    (if (null xs) nil (td-cluster-run (list-sort xs (len xs) centroid-less?) total 0.0 0.0)))
+  ;; First lane after the strictly ascending run of centroids that starts at lane i.
+  (def- td-run ((v &f64-vec) (i i64) (n i64)) -> i64
+    (let ((j (fx+ i 2)))
+      (cond ((fx>= j n) n) ((f64< (f64-vec-ref v i) (f64-vec-ref v j)) (td-run v j n)) (t j))))
 
-  ;; Coalesce adjacent interior centroids with their exact combined mass, leaving the last endpoint intact.
-  (def- td-pair-interior ((xs (list Centroid)) (remaining i64) (acc (list Centroid))) -> (list Centroid)
-    (if (fx<= remaining 2) (reverse-onto acc xs)
-      (let* ((a (car xs)) (b (car (cdr xs))) (wb (centroid-mass (cdr b)))
-             (weight (f64+ (centroid-mass (cdr a)) wb))
-             (x (interpolate (car a) (car b) (f64/ wb weight))))
-        (td-pair-interior (cdr (cdr xs)) (fx- remaining 2) (cons (cons x (f64- 0.0 weight)) acc)))))
+  ;; Merge the ascending runs [i, mid) and [mid, hi) of a into b at k, where j walks the second run, and close
+  ;; b behind them. Equal means join, keeping the mean of the later slot.
+  (def- td-merge-runs ((a &f64-vec) (b !f64-vec) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !f64-vec
+    (cond
+      ((fx>= i mid) (td-close (td-copy b k a j hi) (fx+ k (fx- hi j))))
+      ((fx>= j hi) (td-close (td-copy b k a i mid) (fx+ k (fx- mid i))))
+      (t (let ((x (f64-vec-ref a i)) (y (f64-vec-ref a j)) (u (f64-vec-ref a (fx+ i 1))) (w (f64-vec-ref a (fx+ j 1))))
+           (cond
+             ((f64< x y) (td-merge-runs a (td-put! b k x u) (fx+ i 2) mid j hi (fx+ k 2)))
+             ((f64< y x) (td-merge-runs a (td-put! b k y w) i mid (fx+ j 2) hi (fx+ k 2)))
+             (t (let ((both (td-join u w)))
+                  (td-merge-runs a (td-put! b k y both) (fx+ i 2) mid (fx+ j 2) hi (fx+ k 2)))))))))
 
-  ;; Enforce the hard storage ceiling even when the scale function cannot merge enough centroids.
-  (def- td-fit ((xs (list Centroid)) (n i64) (cap i64)) -> (list Centroid)
-    (if (fx<= n cap) xs
-      (let ((coalesced (td-pair-interior (cdr xs) (fx- n 1) (list (car xs)))))
-        (td-fit coalesced (len coalesced) cap))))
+  ;; Merge neighboring runs of a[i, n) pairwise into b, which is closed behind the runs written so far.
+  (def- td-merge-pass ((a &f64-vec) (b !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) b
+      (let* ((mid (td-run a i n)) (hi (if (fx< mid n) (td-run a mid n) n)) (k (td-end b)))
+        (td-merge-pass a (td-merge-runs a b i mid mid hi k) hi n))))
+
+  ;; Sort the centroids of scratch buffer a by mean with a natural merge sort that joins equal means.
+  (def- td-group ((a !f64-vec) (b !f64-vec)) -> !f64-vec
+    (let ((n (td-end a)))
+      (if (fx>= (td-run a 8 n) n) a
+        (let (((c !f64-vec) (td-merge-pass a (td-close b 8) 8 n))) (td-group c a)))))
+
+  ;; Merge the grouped centroids of a from lane i on into b with the K2 envelope. The open centroid is
+  ;; (x, weight) and before is the mass in front of it. Means strictly ascend and interpolation stays at or
+  ;; below its right end, so the open mean never equals the next one.
+  (def- td-cluster ((a &f64-vec) (i i64) (n i64) (b !f64-vec) (k i64) (x f64) (weight f64) (before f64)
+                    (total f64) (norm f64) (protect f64)) -> !f64-vec
+    (if (fx>= i n) (td-close (td-put! b k x weight) (fx+ k 2))
+      (let* ((mean (f64-vec-ref a i)) (next-w (f64-vec-ref a (fx+ i 1))) (w (centroid-mass weight))
+             (mass (centroid-mass next-w)) (combined (f64+ w mass)) (ratio (f64/ combined total)))
+        (if (and (not (td-atom? weight protect)) (not (td-atom? next-w protect))
+                 (not (f64> ratio (td-envelope (f64/ before total) norm)))
+                 (not (f64> ratio (td-envelope (f64/ (f64+ before combined) total) norm))))
+          (td-cluster a (fx+ i 2) n b k (interpolate x mean (f64/ mass combined)) (f64- 0.0 combined)
+            before total norm protect)
+          (td-cluster a (fx+ i 2) n (td-put! b k x weight) (fx+ k 2) mean next-w (f64+ before w)
+            total norm protect)))))
 
   ;; Only a digest with no approximate mass may answer queries without reclustering.
-  (def- td-exact? ((xs (list Centroid))) -> bool
-    (or (null xs) (and (f64> (cdr (car xs)) 0.0) (td-exact? (cdr xs)))))
+  (def- td-exact? ((v &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (f64> (f64-vec-ref v (fx+ i 1)) 0.0) (td-exact? v (fx+ i 2) n))))
 
-  ;; Keep small exact digests exact; otherwise flush buffered points into approximate centroids.
-  (def- td-compress ((xs (list Centroid)) (total f64) (compression i64)) -> (list Centroid)
-    (let* ((grouped (td-group xs total)) (cap (td-capacity compression)))
-      (if (and (fx<= (len grouped) cap) (td-exact? grouped)) grouped
-        (let* ((c (f64 compression)) (r (f64/ total c))
+  ;; Keep small exact digests exact; otherwise flush the buffered points of a scratch buffer into sorted
+  ;; approximate centroids. Without protected atoms two neighbors stay apart only when their joint share
+  ;; exceeds norm * q * (1 - q), so the mass on either side of the median grows by 1 + norm / 2 every two
+  ;; centroids: fewer than 4 * ln(total / 2) / ln(1 + norm / 2) + 8 remain, at most 77% of the capacity.
+  (def- td-compress ((points !f64-vec) (total f64) (compression i64)) -> f64-vec
+    (let* ((n (td-end points)) ((a f64-vec) (td-group points (f64-vec-make n 0.0))) (m (td-end a))
+           (cap (fx+ 8 (fx* 2 (td-capacity compression)))))
+      (if (and (fx<= m cap) (td-exact? a 8 m)) a
+        (let* ((c (f64 compression)) (r (f64/ total c)) (x (f64-vec-ref a 8)) (w (f64-vec-ref a 9))
                (norm (f64/ (f64+ 24.0 (f64* 4.0 (if (f64> r 1.0) (log-reduce r 0) 0.0))) c))
-               (protected (td-cluster-run grouped total norm (f64* r 0.25))))
-          (if (fx<= (len protected) cap) protected
-            (let ((unprotected (td-cluster-run grouped total norm (f64/ 1.0 0.0))))
-              (td-fit unprotected (len unprotected) cap)))))))
+               ((p !f64-vec) (td-cluster a 10 m (f64-vec-make m 0.0) 8 x w 0.0 total norm (f64* r 0.25))))
+          (if (fx<= (td-end p) cap) p (td-cluster a 10 m p 8 x w 0.0 total norm (f64/ 1.0 0.0)))))))
 
-  ;; Repack checked centroids into newly owned storage without copying per centroid.
-  (def- td-pack ((v !f64-vec) (xs (list Centroid)) (i i64)) -> !f64-vec
-    (if (null xs) v
-      (let* ((c (car xs)) ((v !f64-vec) (put v i (car c)))
-             ((v !f64-vec) (put v (fx+ i 1) (cdr c))))
-        (td-pack v (cdr xs) (fx+ i 2)))))
+  ;; Compress a scratch buffer of points into a new digest state.
+  (def- td-pack ((points !f64-vec) (compression i64) (total f64) (neg f64) (pos f64) (min f64) (max f64))
+      -> (res/Result f64-vec str)
+    (let* ((out (td-compress points total compression)) (end (td-end out)))
+      (res/Ok (td-copy (td-state compression (fxshr (fx- end 8) 1) total neg pos min max) 8 out 8 end))))
 
   ;; Append a unit centroid into an owned buffer and update the bounding observations.
   (def- td-append ((v !f64-vec) (x f64) (n i64) (weight f64) (min f64) (max f64)) -> !f64-vec
@@ -1402,11 +1429,8 @@
            (max (if (or (fx= n 0) (f64> x (at v 7))) x (at v 7))))
       (if (fx< n (td-capacity c))
         (res/Ok (td-append (f64-vec-scale v 1.0) x n total min max))
-        (match (td-points v)
-          ((res/Err message) (res/Err message))
-          ((res/Ok points)
-           (let* ((out (td-compress (cons (cons x 1.0) points) total c)) (size (len out)))
-             (res/Ok (td-pack (td-state c size total (at v 4) (at v 5) min max) out 8))))))))
+        (let ((k (td-end v)))
+          (td-pack (td-close (td-put! (td-load v 2) k x 1.0) (fx+ k 2)) c total (at v 4) (at v 5) min max)))))
 
   ;; Add a finite value or one of the two infinities; signed zeros are equivalent, NaNs are rejected.
   (def (td-add a b) ((raw a) (value b)) -> (res/Result f64-vec str)
@@ -1415,29 +1439,28 @@
                (f64< (f64+ (at v 3) (f64+ (at v 4) (at v 5))) (f64 (count-limit))))
         (let ((n (f64->int (at v 2))) (c (f64->int (at v 1))))
           (cond
-            ((not (td-cells-valid? v 8 (fx+ 8 (fx* 2 n)) (at v 3) (at v 6) (at v 7) 0))
-             (res/Err "td: invalid active centroid storage"))
+            ((fx> (td-fault v) 0) (res/Err "td: invalid active centroid storage"))
             ((finite? x) (td-add-finite v x c n))
             (t (let ((i (if (f64< x 0.0) 4 5))) (res/Ok (put v i (f64+ (at v i) 1.0)))))))
         (res/Err "td: invalid state, observation or total overflow"))))
 
   ;; Interpolate between centroid midranks while preserving the observed endpoints.
-  (def- td-at-rank ((xs (list Centroid)) (rank f64) (before f64) (prev-rank f64) (prev f64)
+  (def- td-at-rank ((v &f64-vec) (i i64) (n i64) (rank f64) (before f64) (prev-rank f64) (prev f64)
                     (last-rank f64) (last f64)) -> f64
-    (if (null xs)
+    (if (fx>= i n)
       (if (f64> last-rank prev-rank) (interpolate prev last (f64/ (f64- rank prev-rank) (f64- last-rank prev-rank))) last)
-      (let* ((point (car xs)) (x (car point)) (weight (cdr point)) (w (centroid-mass weight))
+      (let* ((x (f64-vec-ref v i)) (weight (f64-vec-ref v (fx+ i 1))) (w (centroid-mass weight))
              (edge (f64+ before (f64- w 1.0))) (approx (f64< weight 0.0))
              (mid (f64+ before (f64* 0.5 (f64- w 1.0))))
              (first (if approx mid before)) (final (if approx mid edge)))
         (cond
-          ((f64> rank final) (td-at-rank (cdr xs) rank (f64+ before w) final x last-rank last))
+          ((f64> rank final) (td-at-rank v (fx+ i 2) n rank (f64+ before w) final x last-rank last))
           ((and (f64< rank first) (f64> first prev-rank))
            (interpolate prev x (f64/ (f64- rank prev-rank) (f64- first prev-rank))))
           (t x)))))
 
   ;; Resolve masses of infinities before interpolating strictly within the finite bucket.
-  (def- td-quantile-read ((v f64-vec) (xs (list Centroid)) (q f64)) -> (res/Option f64)
+  (def- td-quantile-read ((v f64-vec) (q f64)) -> (res/Option f64)
     (let* ((finite-n (at v 3)) (neg (at v 4)) (total (f64+ finite-n (f64+ neg (at v 5))))
            (rank (f64* q (f64- total 1.0))) (r (f64- rank neg)) (last (f64- finite-n 1.0)))
       (cond
@@ -1446,16 +1469,14 @@
         ((f64> r last) (res/Some (f64/ 1.0 0.0)))
         ((f64= r 0.0) (res/Some (at v 6)))
         ((f64= r last) (res/Some (at v 7)))
-        (t (let ((flushed (td-compress xs finite-n (f64->int (at v 1)))))
-             (res/Some (td-at-rank flushed r 0.0 0.0 (at v 6) last (at v 7))))))))
+        (t (let ((flushed (td-compress (td-load v 0) finite-n (f64->int (at v 1)))))
+             (res/Some (td-at-rank flushed 8 (td-end flushed) r 0.0 0.0 (at v 6) last (at v 7))))))))
 
   ;; Return a linear-interpolated sample quantile, or None when the valid digest is empty.
   (def (td-quantile a b) ((raw a) (quantile b)) -> (res/Result (res/Option f64) str)
     (let ((v (checked-floats raw)) (q (numeric-f64 quantile)))
       (if (and (not (null v)) (td-header? v) (f64= q q) (not (f64< q 0.0)) (not (f64> q 1.0)))
-        (match (td-points v)
-          ((res/Err message) (res/Err message))
-          ((res/Ok points) (res/Ok (td-quantile-read v points q))))
+        (let ((fault (td-fault v))) (if (fx> fault 0) (td-reject fault) (res/Ok (td-quantile-read v q))))
         (res/Err "td: invalid state or quantile"))))
 
   ;; Fraction along a finite interval, with a scaled path for opposite extreme endpoints.
@@ -1465,19 +1486,19 @@
         (f64/ (f64- (f64* x 0.5) (f64* a 0.5)) (f64- (f64* b 0.5) (f64* a 0.5))))))
 
   ;; Interpolate cumulative mass at a finite observation; an exact tie gets its middle mass.
-  (def- td-mass ((xs (list Centroid)) (x f64) (before f64) (prev f64) (prev-mass f64)
+  (def- td-mass ((v &f64-vec) (i i64) (n i64) (x f64) (before f64) (prev f64) (prev-mass f64)
                  (max f64) (end-mass f64)) -> f64
-    (if (null xs)
+    (if (fx>= i n)
       (if (f64= max prev) prev-mass (interpolate prev-mass end-mass (interval-fraction x prev max)))
-      (let* ((point (car xs)) (mean (car point)) (weight (cdr point)) (w (centroid-mass weight))
+      (let* ((mean (f64-vec-ref v i)) (weight (f64-vec-ref v (fx+ i 1))) (w (centroid-mass weight))
              (after (f64+ before w)) (mass (f64+ before (f64* 0.5 w))) (approx (f64< weight 0.0)))
         (cond
           ((f64= x mean) mass)
           ((f64< x mean) (interpolate prev-mass (if approx mass before) (interval-fraction x prev mean)))
-          (t (td-mass (cdr xs) x after mean (if approx mass after) max end-mass))))))
+          (t (td-mass v (fx+ i 2) n x after mean (if approx mass after) max end-mass))))))
 
   ;; Include independent endpoint masses for infinities and approximate the finite rank in between.
-  (def- td-cdf-read ((v f64-vec) (xs (list Centroid)) (x f64)) -> (res/Option f64)
+  (def- td-cdf-read ((v f64-vec) (x f64)) -> (res/Option f64)
     (let* ((n (at v 3)) (neg (at v 4)) (pos (at v 5)) (total (f64+ n (f64+ neg pos)))
            (min (at v 6)) (max (at v 7)))
       (if (f64= total 0.0) (res/None)
@@ -1485,39 +1506,33 @@
                       ((not (finite? x)) (if (f64< x 0.0) (f64* neg 0.5) (f64- total (f64* pos 0.5))))
                       ((or (f64= n 0.0) (f64< x min)) neg)
                       ((f64> x max) (f64+ neg n))
-                      (t (let ((flushed (td-compress xs n (f64->int (at v 1)))))
-                           (f64+ neg (td-mass flushed x 0.0 min 0.5 max (f64- n 0.5))))))))
+                      (t (let ((flushed (td-compress (td-load v 0) n (f64->int (at v 1)))))
+                           (f64+ neg (td-mass flushed 8 (td-end flushed) x 0.0 min 0.5 max (f64- n 0.5))))))))
           (res/Some (f64/ mass total))))))
 
   ;; Estimate P(X<x) + P(X=x)/2, returning None for an empty digest.
   (def (td-cdf a b) ((raw a) (value b)) -> (res/Result (res/Option f64) str)
     (let ((v (checked-floats raw)) (x (numeric-f64 value)))
       (if (and (not (null v)) (td-header? v) (f64= x x))
-        (match (td-points v)
-          ((res/Err message) (res/Err message))
-          ((res/Ok points) (res/Ok (td-cdf-read v points x))))
+        (let ((fault (td-fault v))) (if (fx> fault 0) (td-reject fault) (res/Ok (td-cdf-read v x))))
         (res/Err "td: invalid state or observation"))))
 
   ;; Combine finite weights and bounds while preserving independent infinite masses.
-  (def- td-merged ((a f64-vec) (b f64-vec) (points (list Centroid))) -> (res/Result f64-vec str)
+  (def- td-merged ((a f64-vec) (b f64-vec)) -> (res/Result f64-vec str)
     (let* ((c (f64->int (at a 1))) (n (f64+ (at a 3) (at b 3))) (neg (f64+ (at a 4) (at b 4)))
            (pos (f64+ (at a 5) (at b 5))) (az (f64= (at a 3) 0.0)) (bz (f64= (at b 3) 0.0))
            (min (if (or az (and (not bz) (f64< (at b 6) (at a 6)))) (at b 6) (at a 6)))
            (max (if (or az (and (not bz) (f64> (at b 7) (at a 7)))) (at b 7) (at a 7))))
       (if (f64> (f64+ n (f64+ neg pos)) (f64 (count-limit))) (res/Err "td: total overflow")
-        (let* ((out (td-compress points n c)) (size (len out)))
-          (res/Ok (td-pack (td-state c size n neg pos min max) out 8))))))
+        (let* ((k (td-end b)) (e (td-end a)) (extra (fx- e 8)))
+          (td-pack (td-close (td-copy (td-load b extra) k a 8 e) (fx+ k extra)) c n neg pos min max)))))
 
   ;; Merge equal-compression digests exactly while they fit, otherwise compress to the storage bound.
   (def (td-merge a b) ((raw-a a) (raw-b b)) -> (res/Result f64-vec str)
     (let ((x (checked-floats raw-a)) (y (checked-floats raw-b)))
       (if (and (not (null x)) (not (null y)) (td-header? x) (td-header? y) (f64= (at x 1) (at y 1)))
-        (match (td-points x)
-          ((res/Err message) (res/Err message))
-          ((res/Ok left)
-           (match (td-points y)
-             ((res/Err message) (res/Err message))
-             ((res/Ok right) (td-merged x y (append left right))))))
+        (let* ((left (td-fault x)) (fault (if (fx> left 0) left (td-fault y))))
+          (if (fx> fault 0) (td-reject fault) (td-merged x y)))
         (res/Err "td: incompatible or invalid states"))))
 
   ;; Keep payloads bounded and representable in Alien without BigInt return guards.
