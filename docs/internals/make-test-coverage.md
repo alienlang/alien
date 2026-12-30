@@ -353,6 +353,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/db/storage/pager_chaos_test.aln`
 - `tests/db/storage/pager_meta_search_test.aln`
 - `tests/db/storage/pager_meta_test.aln`
+- `tests/db/storage/pager_rights_test.aln`
 - `tests/db/storage/pager_test.aln`
 - `tests/db/storage/pager_w9_test.aln`
 - `tests/db/storage/pitr_test.aln`
