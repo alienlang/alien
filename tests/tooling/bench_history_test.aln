@@ -2711,6 +2711,12 @@
                    (if (eq (car res) 'ok) (cat "\"reconciled\":" (j/encode (cdr res))) "")))
          (rows-w (append base (list (ms-ci-merge writer "1030"))))
          (res-w (ms-compute rows-w))
+         ;; The same pay-down carried by the second parent alone, which pd-or has to inherit just the same.
+         (base2 (ms-ci-base "1000" "1090"))
+         (writer2 (let ((res (bhd/synthesize-merge-reconciled (ms-decode-rows base2 nil) (s40 "3") (s40 "5"))))
+                    (if (eq (car res) 'ok) (cat "\"reconciled\":" (j/encode (cdr res))) "")))
+         (rows-w2 (append base2 (list (ms-ci-merge writer2 "1030"))))
+         (res-w2 (ms-compute rows-w2))
          (bad (lambda ((snap str) (ci str)) -> str (ms-err (ms-compute (append base (list (ms-ci-merge snap ci)))))))
          ;; Flat CI parents, for the splits and omissions a pay-down parent would reject earlier.
          (flat (ms-ci-base "1000" "1000"))
@@ -2721,12 +2727,17 @@
                                                                                   (ms-hist-field (ms-pd-map nil nil)))
                                                                      "1030")))))))
     (bh-checks fails
-      ("W3-84: the writer carries ci_perf in both vectors, so a merged CI pay-down survives at +3% and the cohort retires under the historical scope at +5.0%"
+      ("W3-84: the writer carries ci_perf in both vectors whichever parent put it in pay-down, so a merged CI pay-down survives at +3% and the cohort retires under the historical scope at +5.0%"
        (and (fx> (len writer) 0) (eq (car res-w) 'ok)
             (jtrue (ms-ci-bucket res-w) "pay_down_mode")
             (jnear (ms-ci-bucket res-w) "drift_pct" 3.0 1e-6)
             (jfalse (ms-peak res-w) "pay_down_mode")
-            (eq (car (ms-compute (append rows-w (list (ms-root-row t "5.0"))))) 'ok)))
+            (eq (car (ms-compute (append rows-w (list (ms-root-row t "5.0"))))) 'ok)
+            (fx> (len writer2) 0) (eq (car res-w2) 'ok)
+            (jtrue (ms-ci-bucket res-w2) "pay_down_mode")
+            (jnear (ms-ci-bucket res-w2) "drift_pct" 3.0 1e-6)
+            (jfalse (ms-peak res-w2) "pay_down_mode")
+            (eq (car (ms-compute (append rows-w2 (list (ms-root-row t "5.0"))))) 'ok)))
       ("W3-85: ci_perf may not split between the vectors, because its scope never changed"
        (and (equal (flat-bad (ms-ci-snap (ms-pd6 nil nil) (ms-hist-field (ms-pd6 nil t))))
                    "reconciled historical_pay_down_mode may differ from pay_down_mode only on bucket peak_rss, not ci_perf")
@@ -2744,17 +2755,6 @@
                                                                                 (ms-hist-field (ms-pd-map nil nil)))
                                                                    ""))))) 'ok))))))
 
-;; Records rows one at a time onto the rows before them, returning how many recorded and the first error.
-;; Over-cap rows are allowed here because --allow-over-cap is not persisted on an ordinary row, so the ledger
-;; itself does not say which of its rows needed it; what this gate holds is that every row still records.
-(def- (ms-replay-rows v) ((rows (list (map str v))) (prev (list (map str v))) (n i64)) -> (tuple i64 str)
-  (if (null rows)
-    (vec n "")
-    (let ((res (bhd/validate-append-debt-bank prev (list (car rows)) t)))
-      (if (eq (car res) 'ok)
-        (ms-replay-rows (cdr rows) (append prev (list (car rows))) (fx+ n 1))
-        (vec n (ms-err res))))))
-
 ;; Builds a v2 report rows[] array holding only the retired probe and mid_rss_kb.
 (def- ms-report-rows ((ret str) (mid str)) -> str
   (cat "[{\"id\":\"" (M-RET) "\",\"value\":" ret "},{\"id\":\"" (M-MID) "\",\"value\":" mid "}]"))
@@ -2771,13 +2771,16 @@
        (if (fx> (len ret) 0) (mem2 ret mid) (cat "{\"" (M-MID) "\":" mid "}"))
        ",\"runtime_insns\":{},\"alloc_bytes\":{},\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}"))
 
-;; Tests the two things the table cannot show on its own: the live ledger records row by row, and a real git
+;; Tests the two things the table cannot show on its own: the live ledger replays in one batch, and a real git
 ;; merge in the live ledger's state records through --record and keeps recording afterwards.
 (bh-deftest test-debt-bank-live-replay-and-merge-record
-  (let* (;; 1) Every live row in order. Parsing the ledger and appending it in process needs no git ancestry,
-         ;;    which matters because a history rewrite can leave no ledger row an ancestor of the branch.
+  (let* (;; 1) The whole live ledger as one batch, which replay walks in order and validates row by row.
+         ;;    Replaying every prefix instead would be quadratic for no added coverage, because the batch
+         ;;    pass already fails on the first row that doesn't record. Parsing it in process also needs no
+         ;;    git ancestry, which matters because a history rewrite can leave no row an ancestor of the branch.
+         ;;    Over-cap rows are allowed, since --allow-over-cap is not persisted on an ordinary row.
          (live (ms-decode-rows (split-lines (read-hist repo "perf_guard.jsonl")) nil))
-         (replayed (ms-replay-rows live nil 0))
+         (replayed (bhd/validate-append-debt-bank nil live t))
          ;; 2) The live state in git: one side carries the retired probe past +6% while mid_rss_kb sits at +3%
          ;;    after the merge, so current peak_rss is false in the hysteresis band and historical is true.
          ;;    The graph comes first and the ledger names its real commits, then --record synthesizes the merge.
@@ -2830,8 +2833,8 @@
                           (cat "[{\"id\":\"" (M-MID) "\",\"value\":1030}]")))
          (nledger (read-hist ndir "perf_guard.jsonl")))
     (bh-checks fails
-      ("W3-81: every row of bench/history/perf_guard.jsonl records in order onto the rows before it"
-       (and (fx> (length live) 300) (fx= (at replayed 0) (length live)) (fx= (len (at replayed 1)) 0)))
+      ("W3-81: bench/history/perf_guard.jsonl records as one batch, with every live row validated in order"
+       (and (fx> (length live) 300) (eq (car replayed) 'ok)))
       ("W3-82: --record accepts its own synthesized merge when one side carries the retired probe past +6%, writing current peak_rss false beside historical true, and the next commit records too"
        (and (all-rc= 0 mg rmg r5 chk-dir)
             (fx= (len (j/jget-vec merge-rec "parent_shas" (vec))) 2)

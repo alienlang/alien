@@ -626,8 +626,8 @@
   (def- str-in-list-p ((mid str) (xs (list str))) -> bool
     (and (pairp xs) (or (equal mid (car xs)) (str-in-list-p mid (cdr xs)))))
 
-  ;; True iff mid is one of the fixed retired metrics. Nothing else is ever skipped as retired, so a typo such
-  ;; as mem.deltablue_o2_x64.max_rss_kbb still fails closed wherever a history row names it.
+  ;; True iff mid is one of the fixed retired metrics. Nothing else gets retired treatment, so transitions and
+  ;; merged snapshots still reject a typo, while ordinary metric sections skip it as unclassified.
   (def retired-debt-metric-p ((mid str)) -> bool
     (str-in-list-p mid (retired-debt-metrics)))
 
