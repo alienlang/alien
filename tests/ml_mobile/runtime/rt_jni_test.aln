@@ -56,7 +56,7 @@
 (extern-c c-feclearexcept "feclearexcept" ((ex i32)) -> i32)
 (extern-c c-fetestexcept "fetestexcept" ((ex i32)) -> i32)
 
-;; AMPK_OK return code (pinned against ext/ml_mobile/ampk.h in test_mobile.aln).
+;; AMPK_OK return code (pinned against the emitted ampk.h in test_mobile.aln).
 (def- k-ok () -> i64 0)
 ;; AMPK_ERR_ARG return code.
 (def- k-err-arg () -> i64 1)

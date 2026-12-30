@@ -446,7 +446,7 @@
                    (vec 1 (cat (cat (at bp 1) (at bp 2))
                                (cat (at (car er) 1) (at (car er) 2)))
                         "")
-                   (sh/exec-cmd (append (list cl "-std=c11" "-Iext/ml_mobile"
+                   (sh/exec-cmd (append (list cl "-std=c11" "-Ibuild/ml_mobile/include"
                                               "-O2" "-ffunction-sections" "-fdata-sections" gc po)
                                          (cdr er) (tc/run-objs "text" tgt dir) (tc/core-rest tgt dir)
                                          (list (tc/wt-obj "run" tgt dir) (tc/wt-obj "xxh64" tgt dir) "-o" bin)

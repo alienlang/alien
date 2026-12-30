@@ -12,7 +12,7 @@
 ;;; the callbacks say int32_t or 32-bit results, and record_sp carries its address as a usize, which the
 ;;; compiler writes as size_t. The pins require size_t and uintptr_t to share a size and an alignment, since
 ;;; callers still pass an address there. Enum constants, macros and the prototypes of functions that other
-;;; units define aren't records; the public ones stay in ampk.h, while the tier slots below and the internal
+;;; units define aren't records; the compiler emits the public ones as ampk.h, while the tier slots below and the internal
 ;;; definitions carry their own compiler-written declarations.
 ;;; The quantized blocks below are records, so their sizes don't need a C macro either, and
 ;;; the abi suite builds known-answer blocks from these records and executes the shipping kernels over them.
@@ -37,7 +37,11 @@
 ;; One entry of the activation pointer array passed to batched kernels.
 (struct-layout ampk_activation (address (ptr u8)))
 
-;; A tier's name and its 21 kernel slots in table order (null when unsupported by a tier).
+;; A tier's name and its 21 kernel slots in table order (null when unsupported by a tier). Results are
+;; bit-identical across tiers, and every slot requires the contract floating-point environment
+;; (FPCR==0, MXCSR==0x1F80). Quantization inputs and outputs must not overlap; a dot product's out
+;; must not overlap its inputs or activation array, and a kernel may use out as scratch before
+;; returning, so unsynchronized concurrent observation of out isn't safe.
 (struct-layout ampk_tier
   (name (ptr u8))
   (quant_a8_32 (c-fn ((x (ptr f32)) (k usize) (out (ptr u8 mut))) -> usize))

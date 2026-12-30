@@ -72,9 +72,9 @@
                    ", want " (str want))))))) 1))
              (check-c-hdr-consts lines (cdr xs))))))
 
-  ;; Pin ext/ml_mobile/ampk.h and ampk_ops_vision_s.als against tests/ml_mobile/runtime/rt_vision_e2e.aln.
+  ;; Pin the emitted ampk.h and ampk_ops_vision_s.als against tests/ml_mobile/runtime/rt_vision_e2e.aln.
   (def check-vis-header-constants ((rtvis str)) -> i64 (!io !fs-ro)
-    (let* ((hdr (s/split-lines (read-file "ext/ml_mobile/ampk.h")))
+    (let* ((hdr (s/split-lines (read-file "build/ml_mobile/include/ampk.h")))
            (leaf (read-file "ext/ml_mobile/ampk_ops_vision_s.als"))
            (lines (s/split-lines (read-file rtvis)))
            (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)

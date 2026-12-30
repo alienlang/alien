@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml_mobile/test_abi_pins.aln -- Check every C constant and struct layout of mlm_abi_pins.aln against the
-;;; ext/ml_mobile headers, and that each compiler judges every row.
+;;; emitted public header (build/ml_mobile/include/ampk.h) and the internal headers, and that each compiler
+;;; judges every row. The public entry point emits that header first, so a clean tree needs no setup.
 ;;; Usage: test_abi_pins.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import common.mlm_harness :as h)
@@ -67,4 +68,5 @@
           ((or (null jobs) (null dir))
            (print-err "usage: test_abi_pins.aln [--fast|--full] [--jobs N] SCRATCH_DIR") 2)
           ((not (sh/mkdir-p dir)) (print-err (cat "[FAIL] abi pins: cannot create " dir)) 1)
+          ((not (tc/emit-public-abi)) 1)
           (t (sh/with-temp-dir-in dir "abi-pins" (lambda (root) (check-targets jobs root))))))))))

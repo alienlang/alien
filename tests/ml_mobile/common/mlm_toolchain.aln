@@ -4,7 +4,7 @@
   (import ml.cabi_harness :as cabi)
   (import sh :as sh)
   (import str :as s)
-  (export mk-assigns mk-flags prod-flags base-flags host-os-arch host-alien-target host-link-libs
+  (export mk-assigns mk-flags prod-flags base-flags emit-public-abi host-os-arch host-alien-target host-link-libs
           host-isa-feat host-isa host-dotprod host-i8mm native-tiers opt-list host-cc host-cc-p link-exe-env find-clang find-clang-strict find-lld
           find-wasm-clang find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags find-llvm-bin)
 
@@ -34,14 +34,27 @@
       ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
       (t (mk-find (cdr as) cnd name))))
 
-  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include path.
+  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the emitted public header.
   (def prod-flags () -> (list str) !fs-ro
-    (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile")))
+    (append (mk-flags "" "MLM_CFLAGS") (list "-Ibuild/ml_mobile/include")))
 
   ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus the same include
   ;; path, for suites that pass an explicit optimization level per build.
   (def base-flags () -> (list str) !fs-ro
-    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Iext/ml_mobile")))
+    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Ibuild/ml_mobile/include")))
+
+  ;; Emit (or refresh) the public header and modulemap that the flags above name, before anything
+  ;; compiles against them. The script publishes atomically and only touches a file whose bytes
+  ;; changed, so a clean tree gains the header, an edited ampk_public_abi_s.als replaces a stale
+  ;; one, and an unchanged tree keeps every modification time. Public entry points call this, or
+  ;; reach it through the ABI layout gate in mlm_abi_check.aln; workers don't, since their parent
+  ;; has already run it and parallel re-emits would only repeat the same compiler work.
+  (def emit-public-abi () -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln"
+                                "build/ml_mobile/include") "")))
+      (if (fx= (at r 0) 0)
+        t
+        (progn (print-err (cat "[FAIL] ml_mobile: the compiler couldn't emit the public header: " (at r 1) (at r 2))) nil))))
 
   ;; Drop -O* flags from a compiler flag list.
   (def- drop-opt-flags ((fs (list str))) -> (list str)

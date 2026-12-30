@@ -176,7 +176,7 @@
            (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
            (build (append args (list "--verify-ir" "--file" "bench/verify/ml_mobile/native_bounds_seed_s.als"
                                      "--out-obj" (cat dir "/seed.o"))))
-           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" (cat "-I" dir)
+           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Ibuild/ml_mobile/include" (cat "-I" dir)
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
   ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.
@@ -301,7 +301,8 @@
                      (read-file "ext/ml_mobile/text/ampk_half_s.als") "\n"
                      (read-file (if arm "ext/ml_mobile/text/ampk_half_a64_s.als" "ext/ml_mobile/text/ampk_half_x64_s.als")))))
       (let ((target (if arm "aarch64-none" "x86-64-none")))
-        (if (and (prepare dir arm cc)
+        (if (and (build (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln"))
+                 (prepare dir arm cc)
                  (text-companion target (cat dir "/text-call.o") nil)
                  (text-companion target (cat dir "/text-host.o") nil)
                  (stores dir arm (cdr pair) leaf self))

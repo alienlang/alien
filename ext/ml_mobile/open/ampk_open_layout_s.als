@@ -171,7 +171,7 @@
     (put-u64! out 0 (bit-or n (shl ns 32)))
     (return 1)))
 
-;; Prefix of ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
+;; Prefix of the emitted ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
 (struct-layout BudgetInfo
   (total_bytes u64) (r1 u64) (r2 u64) (cgroup_bytes u64) (margin_bytes u64))
 

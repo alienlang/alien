@@ -1,4 +1,4 @@
-;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the public and Alien-S headers, with
+;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the emitted public and Alien-S headers, with
 ;;; every compiler and target the harnesses are built for. The abi suite calls check-specs and dispatches run-check.
 ;;; Scripts that build harnesses call layouts-ok-p first to catch stale literals.
 ;;; The ios and macos rows are cross-compiled probes: they check the Apple arm64 ABI on any host, without an SDK or a device.
@@ -122,7 +122,7 @@
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
     (append
       (if (equal (ap/probe-lang p) "c++")
-        (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile")
+        (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Ibuild/ml_mobile/include")
         (tc/base-flags))
       (target-flags p jni-dir)))
 
@@ -1149,14 +1149,17 @@
     (cond ((null js) nil) ((null (job-cc (car js))) (present (cdr js))) (t (cons (car js) (present (cdr js))))))
 
   ;; Check the jobs of a harness suite that `keep` selects, in a scratch directory of their own, and count the runs that
-  ;; it kept.
+  ;; it kept. Emitting the public header here covers every layouts-gated suite that someone runs on its own, on a
+  ;; clean tree or after editing the declarations; the suites whose layout check runs in parallel, or that skip it,
+  ;; emit in their own parent process instead.
   (def- check-rows ((jni-dir str) (keep (fn ((list Job)) (list Job)))) -> (tuple bool i64 i64) (!io !fs !fs-ro !exec)
+    (if (not (tc/emit-public-abi)) (vec nil 0 0)
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
         (progn (print-err "[FAIL] abi pins: no temporary directory") (vec nil 0 0))
         (let* ((js (funcall keep (harness-jobs d jni-dir nil))) (r (check-jobs js d jni-dir nil 0)))
           (sh/rm-rf d)
-          (vec (fx= (tc/fails-of r) 0) (count-judged js 0) (len js))))))
+          (vec (fx= (tc/fails-of r) 0) (count-judged js 0) (len js)))))))
 
   ;; Non-empty MLM_CLANG, or nil when unset or empty. Strict layouts fail closed when this is set but no clang
   ;; targets wasm32, instead of silently skipping.
@@ -1168,6 +1171,7 @@
 
   ;; Strict layouts: compilers come from MLM_CLANG alone, so calibrated callers run with no clang on PATH. Only suites that opt in call this.
   (def layouts-ok-p-strict ((jni-dir str)) -> bool (!io !fs !fs-ro !exec)
+    (if (not (tc/emit-public-abi)) nil
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
         (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
@@ -1176,7 +1180,7 @@
             (progn (print-err (cat "[FAIL] abi pins: explicit MLM_CLANG lacks wasm32 target support: " (or (explicit-mlm-clang) ""))) (sh/rm-rf d) nil)
             (let ((r (check-jobs (harness-jobs d jni-dir t) d jni-dir nil 0)))
               (sh/rm-rf d)
-              (fx= (tc/fails-of r) 0)))))))
+              (fx= (tc/fails-of r) 0))))))))
 
   ;; Whether no row differs under the compilers present.
   (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec) (at (check-layouts jni-dir) 0)))

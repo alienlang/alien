@@ -736,4 +736,5 @@
         (cond
           ((null jobs) (print-err "usage: test_w7_kernels.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]") 2)
           ((not (sh/mkdir-p dir)) (print-err (cat "[FAIL] w7: cannot create " dir)) 1)
+          ((not (tc/emit-public-abi)) 1)
           (t (sh/with-temp-dir-in dir "w7" (lambda (root) (run-cli dir root jobs)))))))))

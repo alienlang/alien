@@ -989,7 +989,7 @@
          (fp-t (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" "x"))
          (dir-ok (and (null (mlm-headers texts (list "tests/ml_mobile/run/x.c") nil))
                       (equal (mlm-headers texts (list "tests/ml_mobile/y.c") nil) (list "tests/ml_mobile/harness/n.h"))
-                      (equal (mlm-search-flags "o" "" (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness")) (list "-Itests/ml_mobile/harness"))
+                      (equal (mlm-search-flags "o" "" (list "-Ibuild/ml_mobile/include" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness")) (list "-Itests/ml_mobile/harness"))
                       (null (mlm-search-flags fp-p fp-c fp-t))
                       (equal (mlm-search-flags "o" fp-c fp-t) (list "tests/ml_mobile"))
                       (equal (mlm-search-flags fp-p "(list \"o\" \"--lib-dir\" \"lib\" \"--lib-dir\" \"tests/ml_mobile\" x)" (list "o" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" "x")) (list "tests/ml_mobile"))

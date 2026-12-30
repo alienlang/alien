@@ -3086,28 +3086,30 @@ check-diffusion: build/alien-compiler build/alien build/alien-run build/alien-ir
 check-ampk-host:
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 
-ml-mobile-runtime: $(MLM_BUILD)/libampk.a
+ml-mobile-runtime: $(MLM_BUILD)/libampk.a $(MLM_BUILD)/include/module.modulemap
 
 # The public header and its modulemap, emitted by the compiler from the Typed Alien-S declarations rather
-# than written by hand. --header-portable keeps target-specific layout numbers out, so this one header
-# serves the native, Apple, Android and Wasm32 consumers, and --header-guard AMPK_H lets it stand in for
-# the handwritten header wherever an include path puts it first. The header rule is the only recipe, because
-# one compiler run writes both files, and the anchor object it has to produce stays out of the include
-# directory. The modulemap depends on the header, so asking Make for both in parallel still runs the
-# compiler once. Its recipe also covers a modulemap that someone deleted while the header stayed current,
-# where a bare existence check could only fail: it reruns the same compiler command directly. The recipe
-# names no recursive Make and deletes nothing, because Make runs a recipe that mentions a recursive
-# invocation even under -n and -q, and a read-only question must never touch the header. The shell
-# prints the recovery command itself, so the build log shows a compiler run only when one happens.
-MLM_AMPK_HEADER_CMD = build/alien --alien-s --target x86-64-none --allow-fp-simd \
-	--file $(MLM_DIR)/ampk_public_abi_s.als --out-obj $(MLM_BUILD)/ampk_public_abi_s.o \
-	--emit-header $(MLM_BUILD)/include/ampk.h --emit-modulemap $(MLM_BUILD)/include/module.modulemap \
-	--module-name Ampk --header-guard AMPK_H --emit-struct-defs --header-portable
-$(MLM_BUILD)/include/ampk.h: $(MLM_DIR)/ampk_public_abi_s.als build/alien Makefile
-	mkdir -p $(MLM_BUILD)/include
+# than written by hand. The header is portable, so this one copy serves the native, Apple, Android and
+# Wasm32 consumers. Builds that run without make call the same script, whose renames are atomic and whose
+# anchor object stays in a temporary directory, so no reader sees a half-written header. The header rule
+# carries that one command, because one script run writes both files. The modulemap depends on the header,
+# so asking Make for both in parallel still runs the script once. Its recipe also covers a modulemap that
+# someone deleted while the header stayed current, where a bare existence check could only fail: it reruns
+# the same script command directly. The recipe names no recursive Make and deletes nothing, because Make
+# runs a recipe that mentions a recursive invocation even under -n and -q, and a read-only question must
+# never touch the header. The shell prints the recovery command itself, so the build log shows a script
+# run only when one happens. The script leaves an identical file alone, which keeps a suite's re-emit
+# from making the archive look stale; Make stamps both outputs when its own rule runs, though, since
+# otherwise a newer prerequisite would leave the header perpetually out of date and the modulemap older
+# than the header it depends on. A standalone re-emit can also leave the modulemap behind a replaced
+# header, so its recipe stamps an existing modulemap instead of doing nothing and leaving Make stuck.
+MLM_AMPK_HEADER_CMD = build/alien-run --lib-dir lib $(MLM_DIR)/build_public_abi.aln $(MLM_BUILD)/include
+$(MLM_BUILD)/include/ampk.h: $(MLM_DIR)/ampk_public_abi_s.als $(MLM_DIR)/build_public_abi.aln \
+	build/alien build/alien-run Makefile
 	$(MLM_AMPK_HEADER_CMD)
+	touch $(MLM_BUILD)/include/ampk.h $(MLM_BUILD)/include/module.modulemap
 $(MLM_BUILD)/include/module.modulemap: $(MLM_BUILD)/include/ampk.h
-	@if [ ! -f "$@" ]; then set -x; mkdir -p $(MLM_BUILD)/include; $(MLM_AMPK_HEADER_CMD); fi
+	@if [ ! -f "$@" ]; then set -x; mkdir -p $(MLM_BUILD)/include; $(MLM_AMPK_HEADER_CMD); else touch "$@"; fi
 
 # Audit the combined validator module before adding it to the runtime archive.
 $(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
@@ -3133,7 +3135,7 @@ $(MLM_BUILD)/ampk_scalar_s.o: $(if $(MLM_HOST_ERR),check-ampk-host) \
 
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_FENV_SRC) $(MLM_FENV_CALL_SRC) \
-	$(wildcard $(MLM_DIR)/*.h) \
+	$(MLM_BUILD)/include/ampk.h \
 	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
 	$(addprefix $(MLM_OPEN_DIR)/,build_open_host.aln ampk_open_api_s.als ampk_open_host_s.als ampk_open_linux_s.als ampk_open_macos_s.als) \
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(wildcard $(MLM_DIR)/runtime/ampk_run_*.als) $(MLM_DIR)/runtime/build_run.aln $(MLM_BUILD)/ampk_scalar_s.o \
@@ -3146,7 +3148,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_COLD_UNITS:%
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
-	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -I$(MLM_BUILD)/include -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_FENV_SRC) --out-obj $(MLM_BUILD)/ampk_fenv_s.o
 	build/alien --alien-s --allow-extern-c --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
@@ -5154,7 +5156,7 @@ verify-alien-s-extract: build/alien-compiler build/alien build/alien-lean build/
 # Verify Alien's unified Dual-Body Verified Hardware-Leaf convention across all 12 families
 # (crypto, audio_rt, media_mobile, ml, alien_s): manifest & switch-token audit, 57 planted-fault
 # negative self-tests + 16 positive/skip controls, live multi-tier HW-vs-portable A/B parity, and Lean 4 DualBodyLeafContract.
-verify-hw-leaves: build/alien-compiler build/alien build/alien-run
+verify-hw-leaves: build/alien-compiler build/alien build/alien-run $(MLM_BUILD)/include/ampk.h $(MLM_BUILD)/include/module.modulemap
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./tools/scripts/verify_hw_leaves.aln --full --with-lean

@@ -686,7 +686,7 @@
   (def- replay ((cc str) (ld str) (node str) (dir str) (mode str) (flags (list str))
                 (bridge str) (shared (list str)) (leaves (list str)) (ref-leaves (list str))
                 (old (list str)) (ps (list wc/Probe)) (ref-inc str)) -> i64 (!io !exec !fs-ro)
-    (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-ffp-contract=off" "-ffunction-sections") flags))
+    (let* ((cmd (append (list cc "-std=c11" "-Ibuild/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections") flags))
            (a (arm cmd ld node dir mode t bridge shared ref-leaves old ref-inc))
            (b (arm cmd ld node dir mode nil bridge shared leaves old ref-inc))
            (n (wc/compare-replies ps a b 0 0)))
@@ -710,7 +710,7 @@
     (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.als"))
            (body (progn (sh/mkdir-p d) (read-file (tc/tok-src src))))
            (mut (s/replace-all body "(if (= (load-u32 byte-tok bto) 4294967295)" "(if (= 1 1)"))
-           (cmd (list cc "-std=c11" "-Iext/ml_mobile" "-ffp-contract=off" "-ffunction-sections" "-O2")))
+           (cmd (list cc "-std=c11" "-Ibuild/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections" "-O2")))
       (if (equal body mut) (fail "tokenizer canary insertion point missing")
         (progn
           (write-file src mut)

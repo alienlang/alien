@@ -34,7 +34,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   now works for Typed Alien-S too. The AMPK runtime API in
   [`ampk_public_abi_s.als`](../ext/ml_mobile/ampk_public_abi_s.als) is the first user. Clang reads the emitted
   `ampk.h` as the same declarations as the handwritten one. The JNI bridge compiles against it, as does the module import,
-  and the emitted header parses on its own for freestanding Wasm32. The handwritten header stays until the builds that name its directory move together.
+  and the emitted header parses on its own for freestanding Wasm32. Every build has since moved to the emitted
+  header and modulemap under `build/ml_mobile/include`, so the handwritten header and its modulemap are gone.
+  That was the last one: `ext/ml_mobile/` now contains zero `.c`, `.h`, `.m`, or `.mm` files (0/19), and its
+  counted non-Alien source is 163 lines, the JavaScript Wasm loader alone.
 - **The Wasm32 mobile tiers have no C file either:** `ext/ml_mobile/wasm/build_wasm.aln` builds one object per tier,
   with the kernels and their 4-byte dispatch table together, so the 31 lines of `ampk_tier_wasm.c` are gone and no
   compiler change was needed. The relaxed object carries both tables because its tier borrows SIMD128 kernels, while
@@ -53,8 +56,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   QEMU instruction traces, not hardware timings.
 - **The mobile kernel headers are gone:** `ext/ml_mobile/` loses 33% of its counted non-Alien source (356 to
   239 lines), because deleting `ampk_kernels.h` and `ampk_numerics.h` takes 117 lines and the whole
-  `include/` directory with them. The 76-line public `ampk.h` is the only header left, beside the 163-line
-  JavaScript Wasm loader. No layout coverage goes with the headers: the ABI probes now state all six block
+  `include/` directory with them. The public header followed in the change above, which leaves the 163-line
+  JavaScript Wasm loader as the directory's only counted non-Alien source. No layout coverage goes with the headers: the ABI probes now state all six block
   records in every probe run, the known-answer jobs execute the shipping kernels over blocks
   built from those records, and the CPU jobs pin the prototypes at their definitions and callers.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)

@@ -47,7 +47,7 @@
         (cons "apple-host" (list "examples/ml_mobile/ios/ampk_timing_host.aln"))
         (cons "apple-host-main" (list "examples/ml_mobile/ios/ampk_timing_main.als"))
         (cons "apple-host-s" (list "examples/ml_mobile/ios/ampk_timing_host_s.als"))
-        (cons "modulemap" (list "ext/ml_mobile/module.modulemap"))
+        (cons "modulemap" (list "build/ml_mobile/include/module.modulemap"))
         (cons "android-map" (list "ext/ml_mobile/ampk_android.map"))
         (cons "swift-ex" (list "examples/ml_mobile/swift/AmpkExample.swift"))
         (cons "java-ex" (list "examples/ml_mobile/android/Ampk.java"))))
@@ -267,7 +267,8 @@
          (am (read-file (input-of "android-map")))
          (sw (read-file (input-of "swift-ex")))
          (jv (read-file (input-of "java-ex")))
-         (ok (and (fx= (car apple) 0) (fx= (car mocks) 0) (s/contains mm "module Ampk") (s/contains mm "header \"ampk.h\"")
+         (ok (and (fx= (car apple) 0) (fx= (car mocks) 0) (s/contains mm "module Ampk") (s/contains mm "header \"ampk.h\"") (s/contains mm "export *")
+                  (sh/file-p "build/ml_mobile/include/ampk.h")
                   (s/contains am "ampk_open_path;") (s/contains am "ampk_metal_active_profile;")
                   (s/contains am "Java_com_alienlang_ampk_Ampk_*;")
                   (s/contains sw "import Ampk") (s/contains sw "ampk_image_embed")
@@ -329,9 +330,9 @@
              (progn (print-err (cat "[FAIL] mobile jni constants: rt_jni_test.aln missing " needle)) 1))
            (check-jni-aln-consts txt (cdr xs))))))
 
-;; Pin C header constants in ext/ml_mobile/ampk.h and host FE_INVALID against tests/ml_mobile/runtime/rt_jni_test.aln.
+;; Pin C header constants in the emitted ampk.h and host FE_INVALID against tests/ml_mobile/runtime/rt_jni_test.aln.
 (def- check-jni-header-constants () -> i64 (!io !fs-ro)
-  (let* ((hdr (read-file "ext/ml_mobile/ampk.h"))
+  (let* ((hdr (read-file "build/ml_mobile/include/ampk.h"))
          (aln (read-file (input-of "rt-jni")))
          (c-cs (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_UNSUPPORTED" 4)
                      (cons "AMPK_ERR_NONFINITE" 5) (cons "AMPK_WEIGHTS_COPY" 0)
@@ -407,7 +408,7 @@
 ;; Compile the bridge and the ABI pins under the same flags. Linux archive members may have absolute relocations.
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (list "-Dampk_prefill=aj_prefill" "-Dampk_close=aj_close") (if (host-darwin-p) nil (list "-no-pie"))
-                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Ibuild/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
                                 (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
@@ -437,11 +438,11 @@
 (def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
          (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
-                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Ibuild/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                                  "-c" (input-of "jni-shim") "-o" bridge))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
-                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Ibuild/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                                    "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj)
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
@@ -1191,7 +1192,7 @@
       ((or (not is-mac) (null sw) (null cl))
        (print "[SKIP] mobile apple swift/host: macOS Apple SDK/swiftc not found") (cons 0 1))
       (t (let* ((ap-o (shader/build-apple "aarch64-apple-darwin" "14.0" dir nil))
-                (cs (sh/exec-cmd (list sw "-typecheck" "-I" "ext/ml_mobile" (input-of "swift-ex")) ""))
+                (cs (sh/exec-cmd (list sw "-typecheck" "-I" "build/ml_mobile/include" (input-of "swift-ex")) ""))
                 (hb (cat dir "/ampk_apple_host"))
                 (hs (cat dir "/ampk_timing_host_s.o"))
                 (cl-s (if (fx= (at cs 0) 0) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") hs nil) cs))

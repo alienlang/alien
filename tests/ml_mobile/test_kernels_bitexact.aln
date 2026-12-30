@@ -315,5 +315,10 @@
            (if (null jobs)
              (progn (print-err "usage: test_kernels_bitexact.aln [--fast|--full] [--jobs N] [SCRATCH_DIR]") 2)
              (let ((base (scratch-base dir)))
-               (if (or (equal dir "") (sh/mkdir-p base)) (run-suite (pairp (member "--full" args)) jobs base)
-                 (progn (print-err (cat "[FAIL] bit-exact kernels: cannot create " base)) 1)))))))))
+               (cond
+                 ((not (or (equal dir "") (sh/mkdir-p base)))
+                  (print-err (cat "[FAIL] bit-exact kernels: cannot create " base)) 1)
+                 ;; The layout check is one parallel worker here, so the parent emits the header
+                 ;; before the pool starts rather than leaving the kernel workers to race it.
+                 ((not (tc/emit-public-abi)) 1)
+                 (t (run-suite (pairp (member "--full" args)) jobs base))))))))))

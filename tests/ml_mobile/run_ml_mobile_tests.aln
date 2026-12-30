@@ -950,6 +950,16 @@
       (if bad (print-err (cat "[FAIL] suite " (at r 0))) nil)
       (report (cdr results) (if bad (fx+ fails 1) fails) seen2))))
 
+;; Emit the public header and modulemap before any suite runs, so parallel suites read one complete
+;; copy under build/ml_mobile/include. Suites that only walk sources don't need the compiler.
+(def- emit-public-abi ((ids (list str))) -> bool (!io !exec)
+  (if (not (or (any-script ids) (member "pure" ids)))
+    t
+    (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln") "")))
+      (if (fx= (at r 0) 0)
+        t
+        (progn (print-err (cat "[FAIL] ml_mobile: the compiler couldn't emit the public header: " (at r 1) (at r 2))) nil)))))
+
 ;; Run the requested suites with the same result-family and skip checks as the full matrix. owned is the temporary
 ;; directory that must not outlive this runner, or "" for a caller's directory.
 (def- run-selected ((ids (list str)) (tier str) (jobs i64) (scratch0 str) (owned str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -957,10 +967,12 @@
          (_ (sh/mkdir-p scratch))
          (self-test (missing-families "builds" ""))
          (_t (if (fx< (len self-test) 5) (print-err "[FAIL] ml_mobile: the result check accepts an empty suite output") nil))
-         (results (run-suite-jobs ids tier jobs scratch (sup/guard owned)))
+         (abi (emit-public-abi ids))
+         (results (if abi (run-suite-jobs ids tier jobs scratch (sup/guard owned)) nil))
          (tally (report results 0 (map)))
          (skips (len (map-keys (cdr tally)))))
     (cond
+      ((not abi) 1)
       ((fx< (len self-test) 5) 1)
       ((fx> (car tally) 0)
        (print-err (cat "[FAIL] ml_mobile: " (cat (str (car tally)) (cat " of " (cat (str (len ids)) " suites failed")))))

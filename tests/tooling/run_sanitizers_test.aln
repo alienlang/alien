@@ -536,7 +536,7 @@
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
-  (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
+  (list "-Ibuild/ml_mobile/include" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
 
 ;; Small Stage-0 evaluation smokes as (source expected-stdout-file); t15 carries its expectation inline.
 (def- stage0-smokes () -> (list (list str))
@@ -1502,9 +1502,12 @@
 ;; Compare the C layout literals of the ml_mobile harnesses built here with the headers, before anything links them:
 ;; (failures . skips).
 (def- mlm-layout-check () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (let* ((r (sh/with-temp-dir "alien-san-abi"
-              (lambda ((d str)) -> any
-                (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_abi_pins.aln" d) ""))))
+  (let* ((abi (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln") ""))
+         (r (if (fx= (at abi 0) 0)
+              (sh/with-temp-dir "alien-san-abi"
+                (lambda ((d str)) -> any
+                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_abi_pins.aln" d) "")))
+              abi))
          (skips (echo-skips (s/split-lines (at r 1)) 0)))
     (if (fx= (at r 0) 0)
       (progn (print "[PASS] ml_mobile harness layouts match the headers") (cons 0 skips))

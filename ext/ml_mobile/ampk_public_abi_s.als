@@ -1,8 +1,10 @@
 ;;; The public C11 runtime API as Typed Alien-S declarations, which the compiler turns into ampk.h and
 ;;; module.modulemap with --emit-header --emit-modulemap --module-name Ampk --emit-struct-defs
-;;; --header-portable. These declarations define nothing: the functions live in the runtime objects, and the
-;;; header-ABI test in tests/multi_target/freestanding proves that the emitted header declares exactly what
-;;; the handwritten one still does. Constants write their names as strings because their case matters.
+;;; --header-portable (build_public_abi.aln runs it). These declarations define nothing: the functions
+;;; live in the runtime objects. alien_s_emit_header_slice_test.aln pins every public ampk_* and
+;;; AMPK_* declaration, field type, function signature and macro, while mlm_abi_pins.aln checks ABI
+;;; sizes, offsets and cross-target layouts with real compilers. Constants write their names as
+;;; strings because their case matters.
 
 (header-enum ("AMPK_OK" 0) ("AMPK_ERR_ARG" 1) ("AMPK_ERR_FORMAT" 2) ("AMPK_ERR_MEMORY" 3)
   ("AMPK_ERR_UNSUPPORTED" 4) ("AMPK_ERR_NONFINITE" 5) ("AMPK_ERR_RANGE" 6) ("AMPK_ERR_MAP" 7)

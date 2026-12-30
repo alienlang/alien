@@ -10,7 +10,7 @@
 (import rt_speech_diff :as sdiff)
 (import rt_speech_frontend :as frontend)
 
-;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
+;; Public C API declarations mirrored from the emitted ampk.h.
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
@@ -139,19 +139,19 @@
 ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
 (def- wb-ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
-;; AMPK_OK from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_OK from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-ok () -> i64 0)
-;; AMPK_ERR_ARG from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ERR_ARG from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-arg () -> i64 1)
-;; AMPK_ERR_FORMAT from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ERR_FORMAT from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-format () -> i64 2)
-;; AMPK_ERR_MEMORY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ERR_MEMORY from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-memory () -> i64 3)
-;; AMPK_ERR_UNSUPPORTED from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ERR_UNSUPPORTED from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-unsup () -> i64 4)
-;; AMPK_ERR_NONFINITE from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ERR_NONFINITE from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-err-nonfinite () -> i64 5)
-;; AMPK_WEIGHTS_COPY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_WEIGHTS_COPY from the emitted ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-weights-copy () -> i64 0)
 ;; No encoder cache in enc_state, as ext/ml_mobile/runtime/ampk_run_s.als resets it.
 (def- k-enc-none () -> i64 0)

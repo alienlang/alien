@@ -635,7 +635,7 @@
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
+                        "-Iext/touch/core" "-Iext/touch/ios" "-Ibuild/ml_mobile/include" "-Iext/audio_rt"))
              (cmp (if (= (+ op-rc ffi-rc) 0)
                     (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                       (append cpp (append srcs (list "-rdynamic" "-ldl" "-lpthread" "-lm" "-o" bin))))
@@ -669,4 +669,8 @@
       (progn (print-err "usage: studio_runner.aln <scratch_dir>") 2)
       (progn
         (sh/mkdir-p (car args))
-        (if (= (run-studio-suite (car args)) 0) 0 1)))))
+        (let ((abi (run "Emit the public AMPK header and modulemap"
+                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln"))))
+          (if (and (= abi 0) (= (run-studio-suite (car args)) 0))
+            0
+            1))))))

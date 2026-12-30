@@ -262,7 +262,7 @@ Description: Missing extern-fn / call-indirect C callbacks, variadic FFI, dlsym 
      120 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_metal.h | signals=[extern_fn/call_indirect]
      118 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_kernels.h | signals=[extern_fn/call_indirect]
      108 LOC | ML & GPU | ext_ml_root_c          | ext/ml/mock_libnccl.c | signals=[extern_fn/call_indirect,syscall/os/threading,cuda_driver_ffi]
-      79 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk.h | signals=[extern_fn/call_indirect]
+      79 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile public header (historical) | signals=[extern_fn/call_indirect]
       28 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_fenv.c | signals=[extern_fn/call_indirect,arch_boot_asm_mmio]
       10 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_fenv.h | signals=[extern_fn/call_indirect]
 

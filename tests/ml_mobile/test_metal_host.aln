@@ -323,7 +323,7 @@
 ;; Check exact tokens in the public C header, in the Metal boundary of the runtime core and in the Alien host ABI definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
   (let* ((boundary (cat (read-file "ext/ml_mobile/runtime/ampk_run_metal_s.als") "\n" (read-file "ext/ml_mobile/runtime/ampk_run_metal_emu_s.als")))
-         (h-pub (read-file "ext/ml_mobile/ampk.h"))
+         (h-pub (read-file "build/ml_mobile/include/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
          (c-consts
            (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_FORMAT" 2)

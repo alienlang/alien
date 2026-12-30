@@ -307,11 +307,17 @@
        (let ((w (sh/which ev))) (if (not (null w)) w (sh/which bin-name))))
       (t (sh/which bin-name)))))
 
-;; Where the public AMPK header lives, which every compile and header check below takes from here alone.
-(def- mlm-include-dir () -> str "ext/ml_mobile")
+;; Where the compiler emits the public AMPK header, which every compile and header check below
+;; takes from here alone.
+(def- mlm-include-dir () -> str "build/ml_mobile/include")
 
 ;; The include flag for that directory.
 (def- mlm-include-flag () -> str (cat "-I" (mlm-include-dir)))
+
+;; Emit the public header and modulemap, or raise with the compiler's own diagnostics.
+(def- emit-public-abi () -> bool !exec
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_public_abi.aln") "")))
+    (if (fx= (at r 0) 0) t (error (cat "the compiler couldn't emit the public header: " (at r 1) (at r 2))))))
 
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)
@@ -1445,7 +1451,7 @@
 
 ;; Verify Apple gate roots match declarations and cover every public Apple entry point.
 (def- check-apple-gate-symbols ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((pub-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/ampk.h")))
+  (let* ((pub-text (gate-ast cl (list "-x" "c" (cat (mlm-include-dir) "/ampk.h"))))
          (stats "ampk_metal_open_stats_get") ; defined by a leaf alone
          (leaf (if (s/contains (read-file "ext/ml_mobile/ampk_metal_meta_s.als") (cat "(def " stats " (")) (list stats) nil))
          (header (cat dir "/ampk_apple_s.h"))
@@ -1862,6 +1868,7 @@
                           (if (null dir)
                             (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
                             (let ((tr (xa-try (lambda () -> (pair i64 i64)
+                                        (emit-public-abi)
                                         (if (fx> (check-apple-gate-symbols cl dir) 0) (cons 1 0)
                                           (run-all-reports cl lld wld dir jobs tsecs))))))
                               (sh/rm-rf dir)

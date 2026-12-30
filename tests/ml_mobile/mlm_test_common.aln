@@ -9,7 +9,7 @@
   (import common.mlm_object_audit :as audit)
   (import sh :as sh)
   (export add-results inputs-from input-from skip-mark fails-of skips-of skip mk-assigns mk-flags prod-flags
-          base-flags host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod
+          base-flags emit-public-abi host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod
           host-i8mm native-tiers opt-list host-cc host-cc-p link-exe-env find-clang find-clang-strict find-lld find-wasm-clang
           find-wasm-clang-strict find-wasm-ld wasm-ld-has-flag-p
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-exec wasm-harness-argv-p wasm-relaxed-p
@@ -63,6 +63,9 @@
 
   (def base-flags () -> (list str) !fs-ro
     (tc/base-flags))
+
+  (def emit-public-abi () -> bool (!io !exec)
+    (tc/emit-public-abi))
 
   (def host-os-arch () -> (pair str str) (!io !exec)
     (tc/host-os-arch))

@@ -279,7 +279,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and `build/alien --alien-s --hidden -Os --verify-ir`, backed by `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
   baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
   Cold C units omit asynchronous unwind tables to keep the runtime small, so sampling profilers may show
-  incomplete stacks inside those units.
+  incomplete stacks inside those units. The target also emits the public header and its modulemap from
+  [`ampk_public_abi_s.als`](../ext/ml_mobile/ampk_public_abi_s.als), as `build/ml_mobile/include/ampk.h` and
+  `build/ml_mobile/include/module.modulemap`, since the checkout holds neither file.
 - **`make build-aln-tools`:** Builds the opt-in native [checkpoint, scorecard, and recommender CLIs and the batching model server](../tools/aln/README.md) under `build/aln/`.
 - **`make test-aln-tools`:** Runs the native utilities on synthetic fixtures, runs the recommender engine's CPU self-test, and runs a live loopback CPU smoke of every model server endpoint. The engine builds require a C11 compiler, but no CUDA SDK or GPU. It also runs the [x86-64 Linux window BCE scaling check](../tools/aln/test_sbce_edge_work.aln). Valgrind Callgrind counts only the pass and its callees at two header widths; CI and strict runs require Valgrind, while local runs without it report a skip.
 - **`make alien-serve`:** Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from [`tools/ml/alien_serve.aln`](../tools/ml/alien_serve.aln)).

@@ -6,7 +6,7 @@
 (import rt_a64_common :as a)
 (import rt_prefill_env :as pe)
 
-;; Direct AMPK speech C API declarations (ext/ml_mobile/ampk.h).
+;; Direct AMPK speech C API declarations (the emitted ampk.h).
 (extern-c x-audio-encode "ampk_audio_encode" ((m c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c x-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
 (extern-c x-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)

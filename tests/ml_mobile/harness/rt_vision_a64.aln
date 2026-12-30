@@ -4,7 +4,7 @@
 (import rt_a64_common :as a)
 (import rt_prefill_env :as pe)
 
-;; Direct AMPK vision C API declaration (ext/ml_mobile/ampk.h).
+;; Direct AMPK vision C API declaration (the emitted ampk.h).
 (extern-c x-image-embed "ampk_image_embed"
   ((m c-ptr) (img c-ptr) (bytes u64) (w i32) (h i32) (stride i32)
    (out-emb c-ptr) (out-dim c-ptr) (err c-ptr)) -> i32)

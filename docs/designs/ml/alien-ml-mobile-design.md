@@ -33,7 +33,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 ## 3. Architecture
 
 - **Packer (`lib/ml_mobile/`, `--caps none` core):** streams checkpoints, repacks weights to target layout, emits `PLAN` + `MEMPLAN`, runs the pure checker before writing `.ampk`.
-- **Executor (`ext/ml_mobile/`, freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API in `ext/ml_mobile/ampk.h`. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
+- **Executor (`ext/ml_mobile/`, freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API declared in `ext/ml_mobile/ampk_public_abi_s.als`, which the compiler emits as `build/ml_mobile/include/ampk.h` with its modulemap. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
 - **Hosted FFI:** `lib/ml_mobile/rt_native.aln` marshals inputs and releases temporary native buffers in the same frame before any Alien function call. The hex image adapter decodes a full RGB8 buffer, up to 50,331,648 bytes at 4096 x 4096.
   `ext/ml_mobile/ampk_ffi_state_s.als` owns the generation-checked handle table and publishes the two process-lifetime POSIX TLS keys used for per-thread diagnostics. The little-endian LP64 binding stores each key in a separate zero-initialized eight-byte cell. Linux fills the low 32 bits and Darwin fills all 64 bits. Append, sample and decode reuse per-handle native scratch and perform no heap allocations on the hot path.
 - **References (`lib/ml_mobile/ref_*.aln`, `--caps none`):** bit-exact executable specification of Sections 5 and 7.7.
@@ -77,9 +77,10 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** Typed Alien-S leaves in `ext/ml_mobile/`, which holds no C file and only the public `ampk.h`,
-  with the kernel and runtime records in `ext/ml_mobile/ampk_abi_s.als`. Its counted non-Alien source is 239
-  lines: that 76-line header and the 163-line JavaScript Wasm loader.
+- **Sources:** Typed Alien-S leaves in `ext/ml_mobile/`, which now contains zero `.c`, `.h`, `.m`, or `.mm`
+  files (0/19). The kernel and runtime records live in `ext/ml_mobile/ampk_abi_s.als`, and the compiler emits
+  the public header from `ampk_public_abi_s.als`. Its counted non-Alien source is 163 lines, the JavaScript
+  Wasm loader alone.
   - The SIMD128 and Relaxed-SIMD tiers are Typed Alien-S leaves in `ext/ml_mobile/wasm/`, and `wasm/build_wasm.aln`
     builds one object per tier with the `:u32` dispatch tables of `wasm/ampk_wasm_tiers_s.als` in it. A pointer table
     names only leaves of its own compilation unit, so the relaxed object also holds the SIMD128 leaves its tier borrows

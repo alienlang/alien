@@ -16,7 +16,7 @@
 (import ampk_bench_os :as os)
 (import ampk_bench_plat :as plat)
 
-;; Public C API from ext/ml_mobile/ampk.h, plus the libc calls that read the model header. The header
+;; Public C API from the emitted ampk.h, plus the libc calls that read the model header. The header
 ;; layouts, enum values and signatures spelled as literals here are asserted against ampk.h by
 ;; tests/ml_mobile/mlm_abi_pins.aln, which every ml_mobile suite runs before it builds anything.
 (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)

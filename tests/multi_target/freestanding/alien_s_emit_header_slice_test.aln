@@ -27,8 +27,8 @@
 ;;;   5. Public header declarations (`header-enum`, `header-define`, `opaque-struct`, `header-decl`, `c-int` and
 ;;;      `(ptr c-char)` fields, nested out-parameter pointers, `--header-portable`, `--header-guard` and
 ;;;      `--emit-modulemap --module-name`): exact C spellings, no object bytes, negatives, a live C11 consumer,
-;;;      and the AMPK header the compiler emits from ext/ml_mobile/ampk_public_abi_s.als, which clang has to read as the
-;;;      same declarations as the handwritten one before its JNI, freestanding Wasm32, module and cross-target consumers run.
+;;;      and the AMPK header the compiler emits from ext/ml_mobile/ampk_public_abi_s.als, whose whole surface
+;;;      clang reads against an exhaustive pin before its JNI, freestanding Wasm32, module and cross-target consumers run.
 ;;;   Optional host tools (clang/clang++/gcc/g++ with working host headers, C23/C2x dialect,
 ;;;   qemu-aarch64) gracefully [SKIP] when absent/unusable and exit 0; 0 skips on full hosts.
 
@@ -1652,8 +1652,7 @@
 (def- ast-kids ((node any)) -> (vec any)
   (let ((v (if (mapp node) (get node "inner") nil))) (if (vecp v) v (vec))))
 
-;; The type clang gives a declaration, with the struct tag spelled the way the typedef spells it. The
-;; handwritten header leaves its records anonymous, so clang names the same record differently in one field.
+;; The type clang gives a declaration, with the struct tag spelled the way the typedef spells it.
 (def- ast-type ((node any)) -> str
   (s/replace-all (ast-str (get node "type") "qualType") "struct ampk_" "ampk_"))
 
@@ -1685,29 +1684,30 @@
            (line (cond
                    ((and (equal kind "EnumDecl") (ast-any-name cs 0 cn "AMPK"))
                     (cat "enum " (string-join (ast-members cs 0 cn "EnumConstantDecl" nil) " ")))
-                   ((and (equal kind "RecordDecl") (eq (get node "completeDefinition") 'json-true)
+                   ((and (equal kind "RecordDecl") (s/starts-with nm "ampk_")
+                         (eq (get node "completeDefinition") 'json-true)
                          (pairp (ast-members cs 0 cn "FieldDecl" nil)))
-                    (cat "record " (string-join (ast-members cs 0 cn "FieldDecl" nil) " ")))
+                    (cat "record " nm " " (string-join (ast-members cs 0 cn "FieldDecl" nil) " ")))
                    ((and (s/starts-with nm "ampk_")
                          (or (equal kind "TypedefDecl") (equal kind "FunctionDecl")))
-                    (cat kind " " nm " " (ast-type node) " "
-                         (string-join (ast-members cs 0 cn "ParmVarDecl" nil) " ")))
+                    (let ((ps (ast-members cs 0 cn "ParmVarDecl" nil)))
+                      (cat kind " " nm " " (ast-type node) (if (null ps) "" (cat " " (string-join ps " "))))))
                    (t ""))))
       (ast-lines kids (fx+ i 1) n (if (equal line "") acc (cons line acc))))))
 
-;; What clang says a header declares, sorted, because the two headers order their declarations differently.
+;; What clang says a header declares, sorted.
 (def- ast-of ((clang str) (hdr str)) -> (list str) !exec
   (let* ((r (sys-exec (list clang "-std=c11" "-Xclang" "-ast-dump=json" "-fsyntax-only" "-x" "c" hdr) ""))
          (_ok (if (fx= (at r 0) 0) t (error (cat "[FAIL] S5 clang AST for " hdr ":\n" (at r 2)))))
          (tu (cdr (json/parse (at r 1)))) (kids (ast-kids tu)))
     (ast-lines kids 0 (vec-len kids) nil)))
 
-;; How many times `needle` appears in `s` from `i`, which counts compiler runs in Make's own output.
+;; How many times `needle` appears in `s` from `i`, which counts script runs in Make's own output.
 (def- eh-count ((s str) (needle str) (i i64) (n i64)) -> i64
   (let ((hit (string-find s needle i)))
     (if (fx< hit 0) n (eh-count s needle (fx+ hit (len needle)) (fx+ n 1)))))
 
-;; The AMPK value and type assertions, held against both headers.
+;; The AMPK value and type assertions, held against the emitted header.
 (def- src-ampk-values () -> str
   (cat "_Static_assert(AMPK_TOK_PARSE_SPECIAL == 1u && sizeof(AMPK_TOK_PARSE_SPECIAL) == 4, \"\");\n"
        "_Static_assert(AMPK_WASM_STAGE_BYTES == 8u * 1024u * 1024u, \"\");\n"
@@ -1723,22 +1723,22 @@
 ;; The Objective-C consumer that imports the emitted modulemap.
 (def- src-ampk-mod () -> str "@import Ampk;\nint xs_mod(void) { return AMPK_OK; }\n")
 
-;; The Makefile rule itself. One compiler run writes both files, so asking for both in parallel must run
-;; the compiler once, and deleting only the modulemap while the header stays current has to recover it
-;; rather than fail an existence check. Asking read-only questions comes first, because Make runs a
+;; The Makefile rule itself. One run of build_public_abi.aln writes both files, so asking for both in
+;; parallel must run it once, and deleting only the modulemap while the header stays current has to recover
+;; it rather than fail an existence check. Asking read-only questions comes first, because Make runs a
 ;; recipe that mentions a recursive invocation even under -n and -q, so a recovery written that way
 ;; could delete or rewrite the header during a question that promised to change nothing. The rule names
-;; `build/alien`, so a tree without one skips this.
+;; `build/alien` and `build/alien-run`, so a tree without either one skips this.
 (def- run-ampk-make ((d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((mk (sh/which "make")) (out (cat d "/mlm"))
          (h (cat out "/include/ampk.h")) (mm (cat out "/include/module.modulemap")))
-    (if (not (and (stringp mk) (sh/file-p "build/alien")))
-      (eh-skip skips "S5 the AMPK Makefile rule" "make or build/alien is missing")
+    (if (not (and (stringp mk) (sh/file-p "build/alien") (sh/file-p "build/alien-run")))
+      (eh-skip skips "S5 the AMPK Makefile rule" "make, build/alien or build/alien-run is missing")
       (progn
         (let ((o1 (eh-ok "S5 Make builds ampk.h and module.modulemap together"
                     (list mk "-j2" (cat "MLM_BUILD=" out) h mm))))
-          (eh-check "S5 that parallel build ran the compiler exactly once"
-            (and (fx= (eh-count o1 "--emit-modulemap" 0 0) 1) (sh/file-p h) (sh/file-p mm))))
+          (eh-check "S5 that parallel build ran build_public_abi.aln exactly once"
+            (and (fx= (eh-count o1 "build_public_abi.aln" 0 0) 1) (sh/file-p h) (sh/file-p mm))))
         (sys-unlink mm)
         (let* ((ht (read-file h))
                (rn (sys-exec (list mk "-n" (cat "MLM_BUILD=" out) mm) ""))
@@ -1749,12 +1749,108 @@
             (and (fx= (at rq 0) 1) (sh/file-p h) (equal (read-file h) ht) (not (sh/file-p mm)))))
         (let ((o2 (eh-ok "S5 Make recovers a deleted modulemap beside a current header"
                     (list mk (cat "MLM_BUILD=" out) mm))))
-          (eh-check "S5 the recovery reran the compiler once and restored both files"
-            (and (fx= (eh-count o2 "--emit-modulemap" 0 0) 1) (sh/file-p h) (sh/file-p mm)
+          (eh-check "S5 the recovery reran build_public_abi.aln once and restored both files"
+            (and (fx= (eh-count o2 "build_public_abi.aln" 0 0) 1) (sh/file-p h) (sh/file-p mm)
                  (equal (read-file mm) "module Ampk {\n  header \"ampk.h\"\n  export *\n}\n"))))
         skips))))
 
-;; The AMPK header the compiler emits, held against the handwritten one and its real consumers.
+;; The AMPK macros among preprocessor lines, trimmed and sorted.
+(def- ast-defines-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (s/sort-strings (reverse acc))
+    (ast-defines-loop (cdr lines)
+      (if (s/starts-with (car lines) "#define AMPK_") (cons (s/trim (car lines)) acc) acc))))
+
+;; What clang's preprocessor says the header defines. The AST holds no macros, so the constants
+;; that aren't enums need this second reading.
+(def- ast-defines ((clang str) (hdr str)) -> (list str) !exec
+  (let ((r (sys-exec (list clang "-std=c11" "-dM" "-E" "-x" "c" hdr) "")))
+    (if (fx= (at r 0) 0)
+      (ast-defines-loop (s/split-lines (at r 1)) nil)
+      (error (cat "[FAIL] S5 clang macros for " hdr ":\n" (at r 2))))))
+
+;; The first place two sorted declaration lists disagree, or "" when they match. Naming both
+;; sides makes a failure readable without dumping the whole surface.
+(def- ast-first-diff ((got (list str)) (want (list str))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((null got) (cat "missing: " (car want)))
+    ((null want) (cat "unexpected: " (car got)))
+    ((equal (car got) (car want)) (ast-first-diff (cdr got) (cdr want)))
+    (t (cat "got: " (car got) "\n  want: " (car want)))))
+
+;; Every declaration clang must read from the emitted public header, sorted the way ast-of sorts
+;; them: all 31 functions with each parameter's name and exact type, all 8 typedefs, all 6 enums
+;; with every value, and every complete record with each field's exact type. Comparing the whole
+;; list is the point. Counts and a couple of sample functions let a widened parameter or a
+;; retyped field slip through, and the runtime objects wouldn't notice until a caller did.
+(def- ampk-surface () -> (list str)
+  (list
+    "FunctionDecl ampk_append int (ampk_model *, int32_t, ampk_err *) m:ampk_model * token:int32_t e:ampk_err *"
+    "FunctionDecl ampk_audio_encode int (ampk_model *, const float *, int32_t, ampk_err *) m:ampk_model * pcm_16k:const float * n_samples:int32_t e:ampk_err *"
+    "FunctionDecl ampk_budget int (const ampk_reader *, const ampk_open_opts *, ampk_budget_info *, ampk_err *) r:const ampk_reader * o:const ampk_open_opts * out:ampk_budget_info * e:ampk_err *"
+    "FunctionDecl ampk_close void (ampk_model *) m:ampk_model *"
+    "FunctionDecl ampk_decode int (ampk_model *, const ampk_sampling *, int32_t *, ampk_err *) m:ampk_model * s:const ampk_sampling * out_token:int32_t * e:ampk_err *"
+    "FunctionDecl ampk_image_embed int (ampk_model *, const uint8_t *, size_t, int32_t, int32_t, int32_t, const float **, int32_t *, ampk_err *) m:ampk_model * rgb8:const uint8_t * len:size_t w:int32_t h:int32_t stride:int32_t out_embedding:const float ** out_dim:int32_t * e:ampk_err *"
+    "FunctionDecl ampk_logits const float *(const ampk_model *, int32_t *) m:const ampk_model * out_vocab:int32_t *"
+    "FunctionDecl ampk_metal_active_profile uint32_t (const ampk_model *) m:const ampk_model *"
+    "FunctionDecl ampk_open_fd int (int, const ampk_open_opts *, ampk_model **, ampk_err *) fd:int o:const ampk_open_opts * out:ampk_model ** e:ampk_err *"
+    "FunctionDecl ampk_open_path int (const char *, const ampk_open_opts *, ampk_model **, ampk_err *) path:const char * o:const ampk_open_opts * out:ampk_model ** e:ampk_err *"
+    "FunctionDecl ampk_open_reader int (const ampk_reader *, const ampk_open_opts *, ampk_model **, ampk_err *) r:const ampk_reader * o:const ampk_open_opts * out:ampk_model ** e:ampk_err *"
+    "FunctionDecl ampk_prefill int (ampk_model *, const int32_t *, int32_t, ampk_err *) m:ampk_model * tokens:const int32_t * n:int32_t e:ampk_err *"
+    "FunctionDecl ampk_reset int (ampk_model *, int32_t, ampk_err *) m:ampk_model * keep_pos:int32_t e:ampk_err *"
+    "FunctionDecl ampk_sample int (ampk_model *, const ampk_sampling *, int32_t *, ampk_err *) m:ampk_model * s:const ampk_sampling * out_token:int32_t * e:ampk_err *"
+    "FunctionDecl ampk_token_bytes int (const ampk_model *, int32_t, const uint8_t **, size_t *) m:const ampk_model * token:int32_t bytes:const uint8_t ** len:size_t *"
+    "FunctionDecl ampk_tokenize int (ampk_model *, const uint8_t *, size_t, uint32_t, int32_t *, int32_t, int32_t *, ampk_err *) m:ampk_model * text:const uint8_t * len:size_t flags:uint32_t out:int32_t * cap:int32_t out_n:int32_t * e:ampk_err *"
+    "FunctionDecl ampk_vad_reset int (ampk_model *, ampk_err *) m:ampk_model * e:ampk_err *"
+    "FunctionDecl ampk_vad_step int (ampk_model *, const float *, float *, ampk_err *) m:ampk_model * pcm_512:const float * out_prob:float * e:ampk_err *"
+    "FunctionDecl ampk_verify_hash int (const ampk_reader *, ampk_err *) r:const ampk_reader * e:ampk_err *"
+    "FunctionDecl ampk_wasi_load_image_rgb8 int (int32_t, ampk_model *, int32_t *, int32_t *, ampk_err *) fd:int32_t m:ampk_model * out_w:int32_t * out_h:int32_t * e:ampk_err *"
+    "FunctionDecl ampk_wasi_open_fd int (int32_t, const ampk_open_opts *, ampk_model **, ampk_err *) fd:int32_t o:const ampk_open_opts * out:ampk_model ** e:ampk_err *"
+    "FunctionDecl ampk_wasm_budget_prefix int (const uint8_t *, uint32_t, uint64_t, const ampk_open_opts *, ampk_budget_info *, ampk_err *) prefix:const uint8_t * prefix_len:uint32_t file_size:uint64_t o:const ampk_open_opts * out:ampk_budget_info * e:ampk_err *"
+    "FunctionDecl ampk_wasm_ctl_buf uint8_t *(uint32_t *) out_cap:uint32_t *"
+    "FunctionDecl ampk_wasm_image_ingress uint8_t *(uint32_t *) out_cap:uint32_t *"
+    "FunctionDecl ampk_wasm_initial_extent uint64_t (void)"
+    "FunctionDecl ampk_wasm_open_abort void (uint32_t) generation:uint32_t"
+    "FunctionDecl ampk_wasm_open_begin int (const uint8_t *, uint32_t, uint64_t, const ampk_open_opts *, ampk_wasm_reads *, uint32_t *, ampk_err *) prefix:const uint8_t * prefix_len:uint32_t file_size:uint64_t o:const ampk_open_opts * out_reads:ampk_wasm_reads * out_generation:uint32_t * e:ampk_err *"
+    "FunctionDecl ampk_wasm_open_finish int (uint32_t, uint64_t, ampk_model **, ampk_err *) generation:uint32_t final_length:uint64_t out:ampk_model ** e:ampk_err *"
+    "FunctionDecl ampk_wasm_open_write int (uint32_t, uint32_t, uint32_t, uint32_t, ampk_err *) generation:uint32_t request:uint32_t offset:uint32_t len:uint32_t e:ampk_err *"
+    "FunctionDecl ampk_wasm_retained_bytes uint64_t (void)"
+    "FunctionDecl ampk_wasm_stage uint8_t *(void)"
+    "TypedefDecl ampk_budget_info ampk_budget_info"
+    "TypedefDecl ampk_err ampk_err"
+    "TypedefDecl ampk_model ampk_model"
+    "TypedefDecl ampk_open_opts ampk_open_opts"
+    "TypedefDecl ampk_reader ampk_reader"
+    "TypedefDecl ampk_sampling ampk_sampling"
+    "TypedefDecl ampk_wasm_read_req ampk_wasm_read_req"
+    "TypedefDecl ampk_wasm_reads ampk_wasm_reads"
+    "enum AMPK_BACKEND_AUTO:int=0 AMPK_BACKEND_CPU:int=1 AMPK_BACKEND_METAL_PREFERRED:int=2 AMPK_BACKEND_METAL_REQUIRED:int=3"
+    "enum AMPK_METAL_POLICY_ANY:int=0 AMPK_METAL_POLICY_STRICT_ONLY:int=1"
+    "enum AMPK_MTL_PROF_NONE:int=0 AMPK_MTL_PROF_STRICT:int=1 AMPK_MTL_PROF_FTZ_V1:int=2"
+    "enum AMPK_OK:int=0 AMPK_ERR_ARG:int=1 AMPK_ERR_FORMAT:int=2 AMPK_ERR_MEMORY:int=3 AMPK_ERR_UNSUPPORTED:int=4 AMPK_ERR_NONFINITE:int=5 AMPK_ERR_RANGE:int=6 AMPK_ERR_MAP:int=7 AMPK_ERR_BACKEND:int=8 AMPK_ERR_MASKED:int=9"
+    "enum AMPK_WASM_STAGE_STRUCT:int=1 AMPK_WASM_STAGE_GAP:int=2 AMPK_WASM_STAGE_OPTIONAL:int=3 AMPK_WASM_STAGE_WEIGHTS:int=4"
+    "enum AMPK_WEIGHTS_COPY:int=0 AMPK_WEIGHTS_MAP:int=1"
+    "record ampk_budget_info total_bytes:uint64_t owned_bytes:uint64_t measured_bytes:uint64_t cgroup_bytes:uint64_t margin_bytes:uint64_t slab_bytes:uint64_t worker_stack_bytes:uint64_t mapped_weights_bytes:uint64_t eff_ctx:uint32_t eff_threads:uint32_t wasm_initial_extent:uint64_t wasm_retained_bytes:uint64_t"
+    "record ampk_err code:int message:const char *"
+    "record ampk_open_opts weights:uint32_t max_ctx:uint32_t threads:uint32_t backend:uint32_t memory_ceiling:uint64_t margin_bytes:uint64_t disable_avail_check:uint32_t disable_thread_pinning:uint32_t max_input:uint32_t force_tier:const char * metal_profile_policy:uint32_t"
+    "record ampk_reader read_at:int (*)(void *, uint64_t, uint8_t *, size_t, size_t *) read_seq:int (*)(void *, uint8_t *, size_t, size_t *) size:int (*)(void *, uint64_t *) ctx:void *"
+    "record ampk_sampling temperature:double top_k:int32_t top_p:double min_p:double repetition_penalty:double seed:uint64_t"
+    "record ampk_wasm_read_req id:uint32_t stage:uint32_t offset:uint64_t length:uint64_t"
+    "record ampk_wasm_reads count:uint32_t structural_count:uint32_t reqs:ampk_wasm_read_req[128]"))
+
+;; Every AMPK macro, guard included, with the spelling that carries its type.
+(def- ampk-defines () -> (list str)
+  (list
+    "#define AMPK_H"
+    "#define AMPK_TOK_PARSE_SPECIAL 1u"
+    "#define AMPK_WASM_MAX_READS 128u"
+    "#define AMPK_WASM_MAX_REQ_BYTES 67108864u"
+    "#define AMPK_WASM_STAGE_BYTES 8388608u"))
+
+;; The AMPK header the compiler emits, held against its exhaustive declaration pin and its real consumers.
+;; This suite pins every public ampk_* and AMPK_* declaration, field type, function signature and macro,
+;; while mlm_abi_pins.aln checks ABI sizes, offsets and cross-target layouts with real compilers.
 (def- run-ampk-header ((alien str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((dir (cat d "/ampk")) (_m (sh/mkdir-p dir))
          (h (cat dir "/ampk.h")) (clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++")))
@@ -1768,16 +1864,19 @@
              "module Ampk {\n  header \"ampk.h\"\n  export *\n}\n"))
     (let ((skips (run-ampk-make d skips)))
     (if (not (stringp clang))
-      (eh-skip skips "S5 AMPK header equivalence" "clang not found")
+      (eh-skip skips "S5 AMPK emitted header" "clang not found")
       (progn
-        (eh-check "S5 clang reads the same enums, records, typedefs and functions from both headers"
-          (equal (ast-of clang "ext/ml_mobile/ampk.h") (ast-of clang h)))
+        (let* ((diff (ast-first-diff (ast-of clang h) (ampk-surface)))
+               (_s (if (equal diff "")
+                     (eh-check "S5 clang reads exactly the pinned public surface from the emitted header" t)
+                     (error (cat "[FAIL] S5 the emitted public surface differs from its pin:\n  " diff))))
+               (mdiff (ast-first-diff (ast-defines clang h) (ampk-defines))))
+          (if (equal mdiff "")
+            (eh-check "S5 the emitted header defines exactly the pinned AMPK macros" t)
+            (error (cat "[FAIL] S5 the emitted AMPK macros differ from their pin:\n  " mdiff))))
         (write-file (cat dir "/values.c") (src-ampk-values))
         (eh-ok "S5 the defines keep their values and their types in the emitted header"
           (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-include" h "-fsyntax-only" (cat dir "/values.c")))
-        (eh-ok "S5 the same values hold in the handwritten header"
-          (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-include" "ext/ml_mobile/ampk.h"
-                "-fsyntax-only" (cat dir "/values.c")))
         (eh-ok "S5 the real JNI bridge compiles against the emitted header"
           (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-Itests/ml_mobile/mock_jni"
                 "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" (cat dir "/jni.o")))

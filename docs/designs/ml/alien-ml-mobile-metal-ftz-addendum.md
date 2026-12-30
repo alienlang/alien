@@ -30,17 +30,17 @@ Wave 4 live qualification on a virtualized Apple Silicon macOS worker (`VirtualM
 
 All symbols below are implemented and verified across the runtime, FFI, Wasm, and mobile layers.
 
-- **Public active-profile enum ([`ext/ml_mobile/ampk.h`](../../../ext/ml_mobile/ampk.h), exported via [`ext/ml_mobile/module.modulemap`](../../../ext/ml_mobile/module.modulemap) and [`ext/ml_mobile/ampk_android.map`](../../../ext/ml_mobile/ampk_android.map)):**
+- **Public active-profile enum ([`ext/ml_mobile/ampk_public_abi_s.als`](../../../ext/ml_mobile/ampk_public_abi_s.als), which the compiler emits as `ampk.h` beside its `module.modulemap`, and exported via [`ext/ml_mobile/ampk_android.map`](../../../ext/ml_mobile/ampk_android.map)):**
   - `AMPK_MTL_PROF_NONE = 0`: Metal inactive (CPU or WebAssembly execution, or after CPU fallback).
   - `AMPK_MTL_PROF_STRICT = 1` (`"metal-strict-v1"`): unchanged v38 Section 8.4 contract.
   - `AMPK_MTL_PROF_FTZ_V1 = 2` (`"metal-ftz-v1"`): bounded-FTZ profile defined in Sections 3 to 7.
   - Public query `uint32_t ampk_metal_active_profile(const ampk_model *m)` is defined and exported on ALL targets (Apple, Linux, Android via `ampk_android.map`, and freestanding WebAssembly; returns `AMPK_MTL_PROF_NONE` when `m == NULL`, off Apple, or after CPU fallback). Internal `ampk_metal_open_stats.profile` ([`ext/ml_mobile/ampk_abi_s.als`](../../../ext/ml_mobile/ampk_abi_s.als)) mirrors the same value.
-- **Public profile policy & ABI transition (`ext/ml_mobile/ampk.h`):**
+- **Public profile policy & ABI transition (the emitted `ampk.h`):**
   - Append `uint32_t metal_profile_policy` at the end of `ampk_open_opts` with distinct enum prefix `AMPK_METAL_POLICY_*`:
     - `AMPK_METAL_POLICY_ANY = 0` (**default** for zero-initialized `ampk_open_opts` and `opts == NULL`): permits either `metal-strict-v1` (preferred when both qualify) or a qualified `metal-ftz-v1` entry when Metal is selected. Callers requiring v38 strict subnormal preservation opt into `AMPK_METAL_POLICY_STRICT_ONLY = 1`.
     - `AMPK_METAL_POLICY_STRICT_ONLY = 1`: accepts ONLY `metal-strict-v1` (falls back to CPU under `PREFERRED`, fails with `AMPK_ERR_UNSUPPORTED` under `REQUIRED` when only `metal-ftz-v1` is qualified).
     - Any value `> AMPK_METAL_POLICY_STRICT_ONLY` MUST fail closed with **`AMPK_ERR_ARG`** across `ampk_open_path`, `ampk_open_fd`, `ampk_open_reader`, `ampk_budget`, and `ampk_wasm_*` on ALL targets.
-  - **Explicit ABI revision:** `ext/ml_mobile/ampk.h` is a pre-1.0 ABI. Extending `ampk_open_opts` requires recompiling C/Swift callers AND updating hand-marshaled struct writers, verified by a compile-time `sizeof` / offset check:
+  - **Explicit ABI revision:** The emitted `ampk.h` is a pre-1.0 ABI. Extending `ampk_open_opts` requires recompiling C/Swift callers AND updating hand-marshaled struct writers, verified by a compile-time `sizeof` / offset check:
     - [`ext/ml_mobile/ampk_wasm_loader.js`](../../../ext/ml_mobile/ampk_wasm_loader.js) `_writeOpts` zero-fill expanded from `48` bytes to `sizeof(ampk_open_opts)`.
     - [`tests/ml_mobile/test_wasm.aln`](../../../tests/ml_mobile/test_wasm.aln), [`tests/ml_mobile/wasm_protocol_test.aln`](../../../tests/ml_mobile/wasm_protocol_test.aln), [`tests/ml_mobile/harness/wasm_protocol_shim.mjs`](../../../tests/ml_mobile/harness/wasm_protocol_shim.mjs), and [`lib/ml_mobile/rt_native.aln`](../../../lib/ml_mobile/rt_native.aln).
   - **Uniform enforcement:** `ampk_budget()`, Step 4 admission, and test `override_entry` (`ampk_metal_test_set_env_hook`) ALL enforce `metal_profile_policy` identically and reject `entry.profile == AMPK_MTL_PROF_NONE` (`0`) or unknown profile ids fail-closed.

@@ -1,0 +1,53 @@
+#!/usr/bin/env alien-run
+;;; Emit the public AMPK header and its modulemap: [OUT_DIR], build/ml_mobile/include by default.
+;;; The compiler writes both files from ampk_public_abi_s.als, so no checked-in copy can drift from
+;;; the declarations. Every build that compiles C against the runtime, reads its constants or
+;;; imports the Swift module runs this first, from the repository root.
+
+(import sh :as sh)
+
+;; Rename one staged file over its destination, but only when the bytes changed, and say whether
+;; it replaced anything. Leaving an identical file alone keeps its modification time, so
+;; re-emitting before a suite doesn't make Make think the archive is stale, while a changed
+;; declaration still lands at once.
+(def- publish ((tmp str) (dir str) (name str)) -> (vec any) (!fs-ro !exec)
+  (let* ((src (cat tmp "/" name)) (dst (cat dir "/" name)))
+    (if (and (sh/file-p dst) (equal (read-file src) (read-file dst)))
+      (vec 0 "" "" nil)
+      (let ((r (sh/exec-cmd (list "mv" "--" src dst) "")))
+        (vec (at r 0) (at r 1) (at r 2) (fx= (at r 0) 0))))))
+
+;; Emit into a private directory inside the destination, then publish each file. A parallel build
+;; therefore never reads a half-written header, and the anchor object that the module needs stays
+;; in the temporary directory instead of shipping beside the header. The destination becomes a
+;; canonical absolute path first, because the compiler rightly refuses to pair a header and a
+;; modulemap through ".." segments, yet a caller may still name its build directory that way.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (fx> (len args) 1)
+      (progn (print-err "usage: build_public_abi.aln [OUT_DIR]") 2)
+      (let ((asked (if (null args) "build/ml_mobile/include" (car args))))
+        (if (not (sh/mkdir-p asked))
+          (progn (print-err (cat "build_public_abi.aln: cannot create " asked)) 1)
+          (let ((dir (sh/realpath asked)))
+            (if (not (stringp dir))
+              (progn (print-err (cat "build_public_abi.aln: cannot resolve " asked)) 1)
+              (sh/with-temp-dir-in dir "ampk-public-abi"
+                (lambda ((tmp str))
+                  (let* ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "x86-64-none" "--allow-fp-simd"
+                                               "--file" "ext/ml_mobile/ampk_public_abi_s.als"
+                                               "--out-obj" (cat tmp "/ampk_public_abi_s.o")
+                                               "--emit-header" (cat tmp "/ampk.h")
+                                               "--emit-modulemap" (cat tmp "/module.modulemap")
+                                               "--module-name" "Ampk" "--header-guard" "AMPK_H"
+                                               "--emit-struct-defs" "--header-portable") ""))
+                         (h (if (fx= (at r 0) 0) (publish tmp dir "ampk.h") (vec (at r 0) (at r 1) (at r 2) nil)))
+                         (m (if (fx= (at h 0) 0) (publish tmp dir "module.modulemap") h))
+                         ;; The modulemap depends on the header in Make, so it must never stay
+                         ;; strictly older than a header this run replaced. When neither file
+                         ;; changed, neither gets touched and make -q stays quiet.
+                         (done (if (and (fx= (at m 0) 0) (at h 3) (not (at m 3)))
+                              (sh/exec-cmd (list "touch" "--" (cat dir "/module.modulemap")) "")
+                              m)))
+                    (if (not (fx= (at done 0) 0)) (print-err (cat (at done 1) (at done 2))))
+                    (at done 0)))))))))))

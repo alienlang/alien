@@ -115,7 +115,7 @@
 (extern-c c-e8-media-arg "ampk_ffi_e8_media_arg"
   ((mode i64) (kind i64) (f1 i64) (pnz i64) (n i64) (lim i64)) -> i64)
 
-;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
+;; AMPK status codes (the emitted ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
 (def- err-arg () -> i64 1)
 (def- err-format () -> i64 2)
