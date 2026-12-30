@@ -113,255 +113,152 @@
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module cache_control_checked
-  (export FLAG_FORBID_EMPTY_ELEMENTS FLAG_FORBID_DUPLICATES
-          FLAG_FORBID_UNKNOWN_DIRECTIVES FLAG_REQUIRE_CANONICAL_LOWER
-          FLAG_STRICT_RFC MAX-UNKNOWN-EXT
-          BIT_PUBLIC BIT_PRIVATE BIT_NO_CACHE BIT_NO_STORE BIT_MUST_REVALIDATE
-          BIT_PROXY_REVALIDATE BIT_NO_TRANSFORM BIT_IMMUTABLE
-          BIT_ONLY_IF_CACHED BIT_MUST_UNDERSTAND BIT_HAS_MAX_AGE
-          BIT_HAS_S_MAXAGE BIT_HAS_SWR BIT_HAS_SIE
-          cc-flags-valid? cc-bits-valid? cc-meta-new cc-meta-rc
-          cc-validate-into cc-validate cc-valid?
-          cc-wire-size cc-emit-into cc-err-msg)
+  (export FLAG_FORBID_EMPTY_ELEMENTS FLAG_FORBID_DUPLICATES FLAG_FORBID_UNKNOWN_DIRECTIVES
+    FLAG_REQUIRE_CANONICAL_LOWER FLAG_STRICT_RFC MAX-UNKNOWN-EXT BIT_PUBLIC BIT_PRIVATE BIT_NO_CACHE BIT_NO_STORE
+    BIT_MUST_REVALIDATE BIT_PROXY_REVALIDATE BIT_NO_TRANSFORM BIT_IMMUTABLE BIT_ONLY_IF_CACHED BIT_MUST_UNDERSTAND
+    BIT_HAS_MAX_AGE BIT_HAS_S_MAXAGE BIT_HAS_SWR BIT_HAS_SIE cc-flags-valid? cc-bits-valid? cc-meta-new cc-meta-rc
+    cc-validate-into cc-validate cc-valid? cc-wire-size cc-emit-into cc-err-msg)
 
   ;; ==========================================================================
   ;; 1. Flags, Directive Bits, Bounds, and the Reusable 10-Slot Meta Buffer
   ;; ==========================================================================
-
   ;; Flag bit 0 (`1`): reject empty list elements (`,,`, leading/trailing `,`).
   (def FLAG_FORBID_EMPTY_ELEMENTS () -> i64 1)
-
   ;; Flag bit 1 (`2`): reject repeated directive names (O(1) bitmask).
   (def FLAG_FORBID_DUPLICATES () -> i64 2)
-
   ;; Flag bit 2 (`4`): reject directives outside the known RFC 9111 set.
   (def FLAG_FORBID_UNKNOWN_DIRECTIVES () -> i64 4)
-
   ;; Flag bit 3 (`8`): require lowercase directive names.
   (def FLAG_REQUIRE_CANONICAL_LOWER () -> i64 8)
-
   ;; Flag bit 4 (`16`): strict wire refusal (no quoted/capped delta, no arg on `immutable`).
   (def FLAG_STRICT_RFC () -> i64 16)
-
   ;; Hard cap on unknown extension directives (extra ones fail with `-12`).
   (def MAX-UNKNOWN-EXT () -> i64 16)
-
   ;; Directive bit 0 (`1`): `public` seen.
   (def BIT_PUBLIC () -> i64 1)
-
   ;; Directive bit 1 (`2`): `private` seen.
   (def BIT_PRIVATE () -> i64 2)
-
   ;; Directive bit 2 (`4`): `no-cache` seen.
   (def BIT_NO_CACHE () -> i64 4)
-
   ;; Directive bit 3 (`8`): `no-store` seen.
   (def BIT_NO_STORE () -> i64 8)
-
   ;; Directive bit 4 (`16`): `must-revalidate` seen.
   (def BIT_MUST_REVALIDATE () -> i64 16)
-
   ;; Directive bit 5 (`32`): `proxy-revalidate` seen.
   (def BIT_PROXY_REVALIDATE () -> i64 32)
-
   ;; Directive bit 6 (`64`): `no-transform` seen.
   (def BIT_NO_TRANSFORM () -> i64 64)
-
   ;; Directive bit 7 (`128`): `immutable` seen.
   (def BIT_IMMUTABLE () -> i64 128)
-
   ;; Directive bit 8 (`256`): `only-if-cached` seen.
   (def BIT_ONLY_IF_CACHED () -> i64 256)
-
   ;; Directive bit 9 (`512`): `must-understand` seen.
   (def BIT_MUST_UNDERSTAND () -> i64 512)
-
   ;; Directive bit 10 (`1024`): `max-age` seen (value in meta slot 2).
   (def BIT_HAS_MAX_AGE () -> i64 1024)
-
   ;; Directive bit 11 (`2048`): `s-maxage` seen (value in meta slot 3).
   (def BIT_HAS_S_MAXAGE () -> i64 2048)
-
   ;; Directive bit 12 (`4096`): `stale-while-revalidate` seen (meta slot 4).
   (def BIT_HAS_SWR () -> i64 4096)
-
   ;; Directive bit 13 (`8192`): `stale-if-error` seen (meta slot 5).
   (def BIT_HAS_SIE () -> i64 8192)
-
-  ;; True iff exact integer `x` lies in signed 64-bit range (rejects 2^64
-  ;; and -2^64 before any `u64` reduction can truncate it to `0`).
-  (def- in-i64-range? ((x int)) -> bool
-    (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
-
+  ;; True iff exact integer `x` lies in signed 64-bit range (rejects 2^64 and -2^64 before any `u64` reduction can
+  ;; truncate it to `0`).
+  (def- in-i64-range? ((x int)) -> bool (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
   ;; True iff `flags` only sets the five known flag bits (`0..31`).
-  (def cc-flags-valid? ((flags int)) -> bool
-    (and (in-i64-range? flags) (u64<= (u64 flags) 31)))
-
+  (def cc-flags-valid? ((flags int)) -> bool (and (in-i64-range? flags) (u64<= (u64 flags) 31)))
   ;; True iff `bits` only sets the fourteen known directive bits (`0..16383`).
-  (def cc-bits-valid? ((bits int)) -> bool
-    (and (in-i64-range? bits) (u64<= (u64 bits) 16383)))
-
+  (def cc-bits-valid? ((bits int)) -> bool (and (in-i64-range? bits) (u64<= (u64 bits) 16383)))
   ;; True iff power-of-two bit `b` is set in `mask`.
-  (def- bit-set? ((mask i64) (b i64)) -> bool
-    (fx> (fxand mask b) 0))
-
+  (def- bit-set? ((mask i64) (b i64)) -> bool (fx> (fxand mask b) 0))
   ;; `mask` with power-of-two bit `b` set (idempotent).
-  (def- set-bit-int ((mask i64) (b i64)) -> i64
-    (if (bit-set? mask b) mask (fx+ mask b)))
-
+  (def- set-bit-int ((mask i64) (b i64)) -> i64 (if (bit-set? mask b) mask (fx+ mask b)))
   ;; True iff `start..end` is a valid subrange of a length-`n` buffer.
   (def- check-bounds ((n int) (start int) (end int)) -> bool
-    (and (in-i64-range? start) (in-i64-range? end)
-         (u64<= (u64 start) (u64 end)) (u64<= (u64 end) (u64 n))))
-
+    (and (in-i64-range? start) (in-i64-range? end) (u64<= (u64 start) (u64 end)) (u64<= (u64 end) (u64 n))))
   ;; Safe byte read returning `0` when `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (u64< i (u8-vec-len buf)) (u8-vec-ref buf i) 0))
-
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (u64< i (u8-vec-len buf)) (u8-vec-ref buf i) 0))
   ;; Safe byte write leaving `out` unchanged when `wp` or `b` is out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
     (if (and (u64< wp (u8-vec-len out)) (u64<= b 255)) (u8-vec-set out wp b) out))
-
-  ;; Filter the raw signed word BEFORE boxing: bias by the fixnum lower
-  ;; bound and compare unsigned, so foreign positive and negative i64s
-  ;; fail closed with `0 B`. Returns `-1` when out of bounds or the
-  ;; stored slot is outside the fixnum range.
+  ;; Filter the raw signed word BEFORE boxing: bias by the fixnum lower bound and compare unsigned, so foreign
+  ;; positive and negative i64s fail closed with `0 B`. Returns `-1` when out of bounds or the stored slot is outside
+  ;; the fixnum range.
   (def- get-i64 ((m &i64-vec) (i i64)) -> i64
-    (if (and (u64< i (i64-vec-len m))
-             (u64<= (u64- (i64-vec-ref m i) -1152921504606846976) 2305843009213693951))
-      (i64-vec-ref m i)
-      -1))
-
+    (if (and (u64< i (i64-vec-len m)) (u64<= (u64- (i64-vec-ref m i) -1152921504606846976) 2305843009213693951))
+      (i64-vec-ref m i) -1))
   ;; Safe meta slot write leaving `m` unchanged when `i` is out of bounds.
-  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (and (u64< i (i64-vec-len m))) (i64-vec-set m i v) m))
-
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec (if (and (u64< i (i64-vec-len m))) (i64-vec-set m i v) m))
   ;; Allocate a fresh reusable 10-slot metadata vector initialized to `-1`.
-  (def cc-meta-new () -> !i64-vec
-    (i64-vec-make 10 -1))
-
-  ;; Return `meta[8]` (error code, `0` on success); `-1` when `len < 10`
-  ;; or the stored slot is outside the fixnum range.
-  (def cc-meta-rc ((meta &i64-vec)) -> i64
-    (if (u64< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
-
+  (def cc-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Return `meta[8]` (error code, `0` on success); `-1` when `len < 10` or the stored slot is outside the fixnum
+  ;; range.
+  (def cc-meta-rc ((meta &i64-vec)) -> i64 (if (u64< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
   ;; Overwrite all 10 meta slots in order.
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
-                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
-    (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
-      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
-      5 s5) 6 s6) 7 s7) 8 s8) 9 s9))
-
+  (def- meta-write
+    ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64))
+    -> !i64-vec
+    (put-i64 (put-i64 (put-i64
+          (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6
+            s6) 7 s7) 8 s8) 9 s9))
   ;; Record error code `err` at absolute offset `off`, clearing slots `0..7`.
-  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
-
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
   ;; Record success results (`off` is `-1`, error code is `0`).
-  (def- meta-ok ((meta !i64-vec) (count i64) (bits i64) (maxage i64)
-                 (smaxage i64) (swr i64) (sie i64) (unknown i64) (flags i64)) -> !i64-vec
+  (def- meta-ok
+    ((meta !i64-vec) (count i64) (bits i64) (maxage i64) (smaxage i64) (swr i64) (sie i64) (unknown i64) (flags i64))
+    -> !i64-vec
     (meta-write meta count bits maxage smaxage swr sie unknown flags 0 -1))
 
   ;; ==========================================================================
   ;; 2. Byte Classes: OWS, tchar, Digits, Uppercase, Forbidden Bytes
   ;; ==========================================================================
-
   ;; True iff byte `b` is optional whitespace (`SP` `32` or `HTAB` `9`).
-  (def- is-ows? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
+  (def- is-ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; True iff byte `b` is an RFC 9110 `tchar` (token character).
   (def- is-tchar? ((b i64)) -> bool
-    (or (fx= b 33)
-        (and (fx>= b 35) (fx<= b 39))
-        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
-        (and (fx>= b 48) (fx<= b 57))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
-
+    (or (fx= b 33) (and (fx>= b 35) (fx<= b 39)) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+      (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 94) (fx= b 95)
+      (fx= b 96) (fx= b 124) (fx= b 126)))
   ;; True iff byte `b` is an ASCII digit.
-  (def- is-digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
+  (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; True iff byte `b` is an uppercase ASCII letter.
-  (def- is-upper? ((b i64)) -> bool
-    (and (fx>= b 65) (fx<= b 90)))
-
+  (def- is-upper? ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
   ;; True iff byte `b` is forbidden outside quoted-strings: CTL, DEL, non-ASCII.
-  (def- is-forbidden? ((b i64)) -> bool
-    (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx> b 127)))
-
+  (def- is-forbidden? ((b i64)) -> bool (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx> b 127)))
   ;; Lowercase ASCII letter of byte `b` (identity for non-uppercase bytes).
-  (def- lower-byte ((b i64)) -> i64
-    (if (is-upper? b) (fx+ b 32) b))
+  (def- lower-byte ((b i64)) -> i64 (if (is-upper? b) (fx+ b 32) b))
 
   ;; ==========================================================================
   ;; 3. Span Scanners: OWS, Tokens, Quoted-Strings (Encoded Error Offsets)
   ;; ==========================================================================
-
   ;; Skip OWS from `p` toward `end`, returning the first non-OWS index.
-  (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) p)
-      ((fx<= rem 0) p)
-      ((is-ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
+  (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) p) ((fx<= rem 0) p) ((is-ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
       (t p)))
-
   ;; First non-OWS index at or after `p`, never past `end`.
   (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
     (skip-ows-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
-
   ;; End index of the `tchar` run starting at `p` (first non-`tchar` or `end`).
-  (def- scan-token-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) p)
-      ((fx<= rem 0) p)
-      ((is-tchar? (get-u8 buf p)) (scan-token-loop buf (fx+ p 1) end (fx- rem 1)))
-      (t p)))
-
+  (def- scan-token-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) p) ((fx<= rem 0) p)
+      ((is-tchar? (get-u8 buf p)) (scan-token-loop buf (fx+ p 1) end (fx- rem 1))) (t p)))
   ;; End index of the `tchar` run starting at `p`.
   (def- scan-token ((buf &u8-vec) (p i64) (end i64)) -> i64
     (scan-token-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
-
   ;; First uppercase offset in `buf[p..e)`, or `-1` when none.
-  (def- first-upper-loop ((buf &u8-vec) (p i64) (e i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p e) -1)
-      ((fx<= rem 0) -1)
-      ((is-upper? (get-u8 buf p)) p)
+  (def- first-upper-loop ((buf &u8-vec) (p i64) (e i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= p e) -1) ((fx<= rem 0) -1) ((is-upper? (get-u8 buf p)) p)
       (t (first-upper-loop buf (fx+ p 1) e (fx- rem 1)))))
-
-  ;; Scan a quoted-string starting at `open`; returns the index past the
-  ;; closing quote, or an encoded error `(fx- -1 off)` for offset `off`.
-  (def- scan-q-loop ((buf &u8-vec) (i i64) (end i64) (op i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= i end) (fx- -1 op))
-      ((fx<= rem 0) (fx- -1 op))
-      (t
-        (let ((b (get-u8 buf i)))
-          (cond
-            ((fx= b 34) (fx+ i 1))
-            ((fx= b 92)
-             (cond
-               ((fx>= (fx+ i 1) end) (fx- -1 i))
-               ((or (and (fx< (get-u8 buf (fx+ i 1)) 32)
-                         (not (fx= (get-u8 buf (fx+ i 1)) 9)))
-                    (fx= (get-u8 buf (fx+ i 1)) 127)
-                    (fx> (get-u8 buf (fx+ i 1)) 126))
-                (fx- -1 (fx+ i 1)))
-               (t (scan-q-loop buf (fx+ i 2) end op (fx- rem 2)))))
-            (t (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx> b 126))
-                 (fx- -1 i)
-                 (scan-q-loop buf (fx+ i 1) end op (fx- rem 1)))))))))
-
+  ;; Scan a quoted-string starting at `open`; returns the index past the closing quote, or an encoded error `(fx- -1
+  ;; off)` for offset `off`.
+  (def- scan-q-loop ((buf &u8-vec) (i i64) (end i64) (op i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= i end) (fx- -1 op)) ((fx<= rem 0) (fx- -1 op)) (t (let ((b (get-u8 buf i)))
+          (cond ((fx= b 34) (fx+ i 1)) ((fx= b 92) (cond ((fx>= (fx+ i 1) end) (fx- -1 i))
+                ((or (and (fx< (get-u8 buf (fx+ i 1)) 32) (not (fx= (get-u8 buf (fx+ i 1)) 9)))
+                    (fx= (get-u8 buf (fx+ i 1)) 127) (fx> (get-u8 buf (fx+ i 1)) 126)) (fx- -1 (fx+ i 1)))
+                (t (scan-q-loop buf (fx+ i 2) end op (fx- rem 2)))))
+            (t (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx> b 126)) (fx- -1 i)
+                (scan-q-loop buf (fx+ i 1) end op (fx- rem 1)))))))))
   ;; Scan a quoted-string at `open` in `buf[open..end)`.
   (def- scan-quoted ((buf &u8-vec) (op i64) (end i64)) -> i64
     (scan-q-loop buf (fx+ op 1) end op (if (fx> (fx- end op) 0) (fx- end op) 0)))
@@ -369,719 +266,411 @@
   ;; ==========================================================================
   ;; 4. Directive Classification: Case-Insensitive Literal Match by Length
   ;; ==========================================================================
-
   ;; Case-insensitive literal match loop for `lit[i]` against `buf[ds+i..)`.
-  (def- lit-eq-loop ((buf &u8-vec) (ds i64) (lit str) (i i64) (n i64) (rem i64)) -> bool
-    (requires (>= rem 0))
+  (def- lit-eq-loop ((buf &u8-vec) (ds i64) (lit str) (i i64) (n i64) (rem i64)) -> bool (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i n) t)
-      ((fx<= rem 0) nil)
+    (cond ((fx>= i n) t) ((fx<= rem 0) nil)
       ((fx= (lower-byte (get-u8 buf (fx+ ds i))) (byte lit i)) (lit-eq-loop buf ds lit (fx+ i 1) n (fx- rem 1)))
       (t nil)))
-
   ;; True iff `buf[ds..de)` equals lowercase literal `lit` (length prechecked).
-  (def- lit-eq? ((buf &u8-vec) (ds i64) (de i64) (lit str)) -> bool
-    (lit-eq-loop buf ds lit 0 (len lit) (len lit)))
-
+  (def- lit-eq? ((buf &u8-vec) (ds i64) (de i64) (lit str)) -> bool (lit-eq-loop buf ds lit 0 (len lit) (len lit)))
   ;; Single canonical name table for kinds `1..16` (`""` for unknown).
   (def- name-of-kind ((kind i64)) -> str
-    (case kind
-      (1 "public") (2 "private") (3 "no-cache") (4 "no-store")
-      (5 "must-revalidate") (6 "proxy-revalidate") (7 "no-transform") (8 "immutable")
-      (9 "only-if-cached") (10 "must-understand") (11 "max-age") (12 "s-maxage")
-      (13 "max-stale") (14 "min-fresh") (15 "stale-while-revalidate") (16 "stale-if-error")
-      (else "")))
-
+    (case kind (1 "public") (2 "private") (3 "no-cache") (4 "no-store") (5 "must-revalidate") (6 "proxy-revalidate")
+      (7 "no-transform") (8 "immutable") (9 "only-if-cached") (10 "must-understand") (11 "max-age") (12 "s-maxage")
+      (13 "max-stale") (14 "min-fresh") (15 "stale-while-revalidate") (16 "stale-if-error") (else "")))
   ;; Scan kinds `kind..16` for a length and case-insensitive match.
-  (def- kind-scan-loop ((buf &u8-vec) (ds i64) (de i64) (kind i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  (def- kind-scan-loop ((buf &u8-vec) (ds i64) (de i64) (kind i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx> kind 16) 0)
-      ((fx<= rem 0) 0)
-      (t
-        (let ((lit (name-of-kind kind)))
-          (if (and (fx= (fx- de ds) (len lit)) (lit-eq? buf ds de lit))
-            kind
+    (cond ((fx> kind 16) 0) ((fx<= rem 0) 0) (t (let ((lit (name-of-kind kind)))
+          (if (and (fx= (fx- de ds) (len lit)) (lit-eq? buf ds de lit)) kind
             (kind-scan-loop buf ds de (fx+ kind 1) (fx- rem 1)))))))
-
   ;; Map a directive name span to its kind id (`0` unknown, `1..16` known).
-  (def- kind-of ((buf &u8-vec) (ds i64) (de i64)) -> i64
-    (kind-scan-loop buf ds de 1 16))
-
+  (def- kind-of ((buf &u8-vec) (ds i64) (de i64)) -> i64 (kind-scan-loop buf ds de 1 16))
   ;; Directive bitmask bit for a known kind (`0` for unknown / unstated kinds).
   (def- bit-of ((kind i64)) -> i64
-    (case kind
-      (1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (10 512)
-      (11 1024) (12 2048) (15 4096) (16 8192)
-      (else 0)))
+    (case kind (1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (10 512) (11 1024) (12 2048) (15 4096)
+      (16 8192) (else 0)))
 
   ;; ==========================================================================
   ;; 5. Delta-Seconds, Field-Name Arguments, and Duplicate Rescanning
   ;; ==========================================================================
-
-  ;; Validate `buf[vs..ve)` as `1*DIGIT` capped at `2147483648`; returns the
-  ;; error offset, or `-1` when valid (strict: overflow is an error).
-  (def- delta-scan-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  ;; Validate `buf[vs..ve)` as `1*DIGIT` capped at `2147483648`; returns the error offset, or `-1` when valid (strict:
+  ;; overflow is an error).
+  (def- delta-scan-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i ve) -1)
-      ((fx<= rem 0) i)
-      ((not (is-digit? (get-u8 buf i))) i)
-      (t
-        (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
-          (if (fx> v 2147483648)
-            i
-            (delta-scan-loop buf (fx+ i 1) ve v (fx- rem 1)))))))
-
+    (cond ((fx>= i ve) -1) ((fx<= rem 0) i) ((not (is-digit? (get-u8 buf i))) i)
+      (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
+          (if (fx> v 2147483648) i (delta-scan-loop buf (fx+ i 1) ve v (fx- rem 1)))))))
   ;; Error offset of an invalid `delta-seconds` span, or `-1` when valid.
   (def- delta-scan ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (if (fx>= vs ve)
-      vs
-      (delta-scan-loop buf vs ve 0 (fx- ve vs))))
-
+    (if (fx>= vs ve) vs (delta-scan-loop buf vs ve 0 (fx- ve vs))))
   ;; Lenient digit-only scan: any `1*DIGIT` is valid (overflow caps later).
-  (def- delta-scan-lenient-loop ((buf &u8-vec) (i i64) (ve i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  (def- delta-scan-lenient-loop ((buf &u8-vec) (i i64) (ve i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i ve) -1)
-      ((fx<= rem 0) i)
-      ((not (is-digit? (get-u8 buf i))) i)
+    (cond ((fx>= i ve) -1) ((fx<= rem 0) i) ((not (is-digit? (get-u8 buf i))) i)
       (t (delta-scan-lenient-loop buf (fx+ i 1) ve (fx- rem 1)))))
-
   ;; Lenient error offset, or `-1` when `buf[vs..ve)` is all digits.
   (def- delta-scan-lenient ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (if (fx>= vs ve)
-      vs
-      (delta-scan-lenient-loop buf vs ve (fx- ve vs))))
-
+    (if (fx>= vs ve) vs (delta-scan-lenient-loop buf vs ve (fx- ve vs))))
   ;; Value of an already-validated `delta-seconds` span `buf[vs..ve)`.
-  (def- delta-val-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  (def- delta-val-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i ve) acc)
-      ((fx<= rem 0) acc)
+    (cond ((fx>= i ve) acc) ((fx<= rem 0) acc)
       (t (delta-val-loop buf (fx+ i 1) ve (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48)) (fx- rem 1)))))
-
   ;; Value of a validated `delta-seconds` span.
-  (def- delta-val ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (delta-val-loop buf vs ve 0 (fx- ve vs)))
-
+  (def- delta-val ((buf &u8-vec) (vs i64) (ve i64)) -> i64 (delta-val-loop buf vs ve 0 (fx- ve vs)))
   ;; Capped value of a digit-only span (saturates at `2147483648`).
-  (def- delta-val-cap-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  (def- delta-val-cap-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i ve) acc)
-      ((fx<= rem 0) acc)
-      (t
-        (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
+    (cond ((fx>= i ve) acc) ((fx<= rem 0) acc) (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
           (delta-val-cap-loop buf (fx+ i 1) ve (if (fx> v 2147483648) 2147483648 v) (fx- rem 1))))))
-
   ;; Capped value of a digit-only span.
-  (def- delta-val-cap ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (delta-val-cap-loop buf vs ve 0 (fx- ve vs)))
-
-  ;; Lenient scan of a quoted digit span with quoted-pairs: `\D` holds
-  ;; digit `D`. Returns the error offset, or `-1` when valid.
-  (def- delta-esc-scan-loop ((buf &u8-vec) (i i64) (ce i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= i ce) -1)
-      ((fx<= rem 0) i)
-      ((fx= (get-u8 buf i) 92)
-       (cond
-         ((fx>= (fx+ i 1) ce) i)
-         ((not (is-digit? (get-u8 buf (fx+ i 1)))) (fx+ i 1))
-         (t (delta-esc-scan-loop buf (fx+ i 2) ce (fx- rem 2)))))
-      ((not (is-digit? (get-u8 buf i))) i)
+  (def- delta-val-cap ((buf &u8-vec) (vs i64) (ve i64)) -> i64 (delta-val-cap-loop buf vs ve 0 (fx- ve vs)))
+  ;; Lenient scan of a quoted digit span with quoted-pairs: `\D` holds digit `D`. Returns the error offset, or `-1`
+  ;; when valid.
+  (def- delta-esc-scan-loop ((buf &u8-vec) (i i64) (ce i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= i ce) -1) ((fx<= rem 0) i)
+      ((fx= (get-u8 buf i) 92) (cond ((fx>= (fx+ i 1) ce) i) ((not (is-digit? (get-u8 buf (fx+ i 1)))) (fx+ i 1))
+          (t (delta-esc-scan-loop buf (fx+ i 2) ce (fx- rem 2))))) ((not (is-digit? (get-u8 buf i))) i)
       (t (delta-esc-scan-loop buf (fx+ i 1) ce (fx- rem 1)))))
-
   ;; Error offset of a quoted digit span with quoted-pairs, or `-1`.
   (def- delta-esc-scan ((buf &u8-vec) (vs i64) (ce i64)) -> i64
     (if (fx>= vs ce) vs (delta-esc-scan-loop buf vs ce (fx- ce vs))))
-
   ;; Capped value of a quoted digit span with quoted-pairs.
-  (def- delta-esc-val-cap-loop ((buf &u8-vec) (i i64) (ce i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0))
+  (def- delta-esc-val-cap-loop ((buf &u8-vec) (i i64) (ce i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i ce) acc)
-      ((fx<= rem 0) acc)
-      ((fx= (get-u8 buf i) 92)
-       (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf (fx+ i 1)) 48))))
-         (delta-esc-val-cap-loop buf (fx+ i 2) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 2))))
-      (t
-        (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
+    (cond ((fx>= i ce) acc) ((fx<= rem 0) acc)
+      ((fx= (get-u8 buf i) 92) (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf (fx+ i 1)) 48))))
+          (delta-esc-val-cap-loop buf (fx+ i 2) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 2))))
+      (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
           (delta-esc-val-cap-loop buf (fx+ i 1) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 1))))))
-
   ;; Capped value of a quoted digit span with quoted-pairs.
-  (def- delta-esc-val-cap ((buf &u8-vec) (vs i64) (ce i64)) -> i64
-    (delta-esc-val-cap-loop buf vs ce 0 (fx- ce vs)))
-
+  (def- delta-esc-val-cap ((buf &u8-vec) (vs i64) (ce i64)) -> i64 (delta-esc-val-cap-loop buf vs ce 0 (fx- ce vs)))
   ;; Minimum of duplicate delta values (`old` is `-1` when absent).
-  (def- min-delta ((old i64) (nv i64)) -> i64
-    (cond
-      ((fx< old 0) nv)
-      ((fx< nv old) nv)
-      (t old)))
-
-  ;; Validate the field-name list inside a quoted argument `buf[vs..ve)` (`vs`
-  ;; is the opening quote, `ve` is past the closing quote) with ONE direct
-  ;; self-tail-recursive loop over DECODED bytes (RFC 9110 Sec 5.6.4:
-  ;; quoted-pairs decode BEFORE the field-list parse, so `\,` is a comma
-  ;; delimiter and `\ ` is OWS). Each iteration reads one decoded byte `d`
-  ;; and its wire length (`1`, or `2` for `\X`), validates the quoted-pair
-  ;; byte (`HTAB`/`SP`/`VCHAR`, refusing `obs-text`/CTL), and applies the
-  ;; field-list rules to `d` while reporting the exact WIRE offset (`doff`:
-  ;; `p` for raw bytes, `p + 1` for the decoded byte of `\X`, matching the
-  ;; quoted-pair error convention of `scan-q-loop`). States: `0` needs a
-  ;; token (start or after a comma), `1` is inside a token, `2` follows a
-  ;; token with OWS seen. Empty elements at start, middle, and end are all
-  ;; refused (`"a,"`, `",a"`, `"a,,b"`); a trailing empty element reports
-  ;; the last comma. Returns the error offset, or `-1` when valid. The loop
-  ;; calls only itself (plus non-recursive leaves), so 5000 escapes stay
-  ;; O(1)-stack on compact Wasm32 without tail calls.
+  (def- min-delta ((old i64) (nv i64)) -> i64 (cond ((fx< old 0) nv) ((fx< nv old) nv) (t old)))
+  ;; Validate the field-name list inside a quoted argument `buf[vs..ve)` (`vs` is the opening quote, `ve` is past the
+  ;; closing quote) with ONE direct self-tail-recursive loop over DECODED bytes (RFC 9110 Sec 5.6.4: quoted-pairs
+  ;; decode BEFORE the field-list parse, so `\,` is a comma delimiter and `\ ` is OWS). Each iteration reads one
+  ;; decoded byte `d` and its wire length (`1`, or `2` for `\X`), validates the quoted-pair byte (`HTAB`/`SP`/`VCHAR`,
+  ;; refusing `obs-text`/CTL), and applies the field-list rules to `d` while reporting the exact WIRE offset (`doff`:
+  ;; `p` for raw bytes, `p + 1` for the decoded byte of `\X`, matching the quoted-pair error convention of
+  ;; `scan-q-loop`). States: `0` needs a token (start or after a comma), `1` is inside a token, `2` follows a token
+  ;; with OWS seen. Empty elements at start, middle, and end are all refused (`"a,"`, `",a"`, `"a,,b"`); a trailing
+  ;; empty element reports the last comma. Returns the error offset, or `-1` when valid. The loop calls only itself
+  ;; (plus non-recursive leaves), so 5000 escapes stay O(1)-stack on compact Wasm32 without tail calls.
   (def- field-dec-loop ((buf &u8-vec) (p i64) (cs i64) (ce i64) (st i64) (seen i64) (cpos i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p ce)
-       (if (fx= st 0) (if (fx= seen 1) cpos cs) -1))
-      ((fx<= rem 0) p)
-      (t
-        (let ((b (get-u8 buf p)))
-          (cond
-            ((and (fx= b 92) (fx>= (fx+ p 1) ce)) p)
-            (t
-              (let* ((esc (fx= b 92))
-                     (doff (if esc (fx+ p 1) p))
-                     (d (if esc (get-u8 buf (fx+ p 1)) b))
-                     (q (if esc (fx+ p 2) (fx+ p 1)))
-                     (rem1 (if esc (fx- rem 2) (fx- rem 1))))
-                (cond
-                  ((or (and (fx< d 32) (not (fx= d 9))) (fx= d 127) (fx> d 126)) doff)
-                  ((fx= st 0)
-                   (cond
-                     ((is-ows? d) (field-dec-loop buf q cs ce 0 seen cpos rem1))
-                     ((fx= d 44) doff)
-                     ((is-tchar? d) (field-dec-loop buf q cs ce 1 seen cpos rem1))
-                     (t doff)))
-                  ((fx= st 1)
-                   (cond
-                     ((is-tchar? d) (field-dec-loop buf q cs ce 1 seen cpos rem1))
-                     ((is-ows? d) (field-dec-loop buf q cs ce 2 seen cpos rem1))
-                     ((fx= d 44) (field-dec-loop buf q cs ce 0 1 doff rem1))
-                     (t doff)))
-                  (t
-                    (cond
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= p ce) (if (fx= st 0) (if (fx= seen 1) cpos cs) -1)) ((fx<= rem 0) p) (t (let ((b (get-u8 buf p)))
+          (cond ((and (fx= b 92) (fx>= (fx+ p 1) ce)) p)
+            (t (let* ((esc (fx= b 92)) (doff (if esc (fx+ p 1) p)) (d (if esc (get-u8 buf (fx+ p 1)) b))
+                  (q (if esc (fx+ p 2) (fx+ p 1))) (rem1 (if esc (fx- rem 2) (fx- rem 1))))
+                (cond ((or (and (fx< d 32) (not (fx= d 9))) (fx= d 127) (fx> d 126)) doff)
+                  ((fx= st 0) (cond ((is-ows? d) (field-dec-loop buf q cs ce 0 seen cpos rem1)) ((fx= d 44) doff)
+                      ((is-tchar? d) (field-dec-loop buf q cs ce 1 seen cpos rem1)) (t doff)))
+                  ((fx= st 1) (cond ((is-tchar? d) (field-dec-loop buf q cs ce 1 seen cpos rem1))
                       ((is-ows? d) (field-dec-loop buf q cs ce 2 seen cpos rem1))
-                      ((fx= d 44) (field-dec-loop buf q cs ce 0 1 doff rem1))
-                      (t doff)))))))))))
-
+                      ((fx= d 44) (field-dec-loop buf q cs ce 0 1 doff rem1)) (t doff)))
+                  (t (cond ((is-ows? d) (field-dec-loop buf q cs ce 2 seen cpos rem1))
+                      ((fx= d 44) (field-dec-loop buf q cs ce 0 1 doff rem1)) (t doff)))))))))))
   ;; Validate a quoted field-name argument; `-1` on success, else the offset.
   (def- field-list-check ((buf &u8-vec) (vs i64) (ve i64)) -> i64
     (field-dec-loop buf (fx+ vs 1) vs (fx- ve 1) 0 0 -1 (fx- ve vs)))
-
   ;; Case-insensitive span-equality loop for nonempty spans `buf[p..)` / `buf[q..)`.
-  (def- name-eq-loop ((buf &u8-vec) (p i64) (q i64) (rem i64)) -> bool
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) t)
-      ((fx= (lower-byte (get-u8 buf p)) (lower-byte (get-u8 buf q)))
-       (name-eq-loop buf (fx+ p 1) (fx+ q 1) (fx- rem 1)))
-      (t nil)))
-
+  (def- name-eq-loop ((buf &u8-vec) (p i64) (q i64) (rem i64)) -> bool (requires (>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) t) ((fx= (lower-byte (get-u8 buf p)) (lower-byte (get-u8 buf q)))
+        (name-eq-loop buf (fx+ p 1) (fx+ q 1) (fx- rem 1))) (t nil)))
   ;; True iff the two name spans are equal ignoring case.
-  (def- name-eq? ((buf &u8-vec) (p i64) (q i64) (nm i64)) -> bool
-    (name-eq-loop buf p q nm))
-
-  ;; Rescan `buf[start..cur)` for a directive named `buf[cur..cde)`; the prefix
-  ;; was already validated, so the scan cannot fail. Only unknown names use
-  ;; this bounded rescan (known names use the O(1) seen mask).
+  (def- name-eq? ((buf &u8-vec) (p i64) (q i64) (nm i64)) -> bool (name-eq-loop buf p q nm))
+  ;; Rescan `buf[start..cur)` for a directive named `buf[cur..cde)`; the prefix was already validated, so the scan
+  ;; cannot fail. Only unknown names use this bounded rescan (known names use the O(1) seen mask).
   (def- dup-scan-loop ((buf &u8-vec) (start i64) (end i64) (p i64) (cur i64) (cde i64) (rem i64)) -> bool
-    (requires (>= rem 0))
-    (decreases rem)
+    (requires (>= rem 0)) (decreases rem)
     (let ((q (skip-ows-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0))))
-      (cond
-        ((or (fx>= q cur) (fx>= q end)) nil)
-        ((fx<= rem 0) nil)
-        ((fx= (get-u8 buf q) 44)
-         (dup-scan-loop buf start end (fx+ q 1) cur cde (fx- rem 1)))
-        (t
-          (let ((de (scan-token buf q end)))
-            (cond
-              ((and (fx= (fx- de q) (fx- cde cur)) (name-eq? buf q cur (fx- de q)))
-               t)
-              (t
-                (let ((vq (skip-ows-loop buf (if (and (fx< de end) (fx= (get-u8 buf de) 61))
-                                                (fx+ de 1)
-                                                de)
-                                          end (if (fx> (fx- end (if (and (fx< de end) (fx= (get-u8 buf de) 61))
-                                                                      (fx+ de 1)
-                                                                      de)) 0)
-                                                (fx- end (if (and (fx< de end) (fx= (get-u8 buf de) 61))
-                                                              (fx+ de 1)
-                                                              de))
-                                                0))))
-                  (cond
-                    ((or (fx>= vq end) (fx<= rem 0)) nil)
-                    ((fx= (get-u8 buf vq) 44)
-                     (dup-scan-loop buf start end (fx+ vq 1) cur cde (fx- rem 1)))
-                    (t
-                      (let ((ve (if (fx= (get-u8 buf vq) 34)
-                                    (scan-quoted buf vq end)
-                                    (scan-token buf vq end))))
-                        (if (fx< ve 0)
-                          nil
-                          (dup-scan-loop buf start end ve cur cde (fx- rem 1))))))))))))))
-
+      (cond ((or (fx>= q cur) (fx>= q end)) nil) ((fx<= rem 0) nil)
+        ((fx= (get-u8 buf q) 44) (dup-scan-loop buf start end (fx+ q 1) cur cde (fx- rem 1)))
+        (t (let ((de (scan-token buf q end)))
+            (cond ((and (fx= (fx- de q) (fx- cde cur)) (name-eq? buf q cur (fx- de q))) t)
+              (t (let ((vq (skip-ows-loop buf (if (and (fx< de end) (fx= (get-u8 buf de) 61)) (fx+ de 1) de) end
+                        (if (fx> (fx- end (if (and (fx< de end) (fx= (get-u8 buf de) 61)) (fx+ de 1) de)) 0)
+                          (fx- end (if (and (fx< de end) (fx= (get-u8 buf de) 61)) (fx+ de 1) de)) 0))))
+                  (cond ((or (fx>= vq end) (fx<= rem 0)) nil)
+                    ((fx= (get-u8 buf vq) 44) (dup-scan-loop buf start end (fx+ vq 1) cur cde (fx- rem 1)))
+                    (t (let ((ve (if (fx= (get-u8 buf vq) 34) (scan-quoted buf vq end) (scan-token buf vq end))))
+                        (if (fx< ve 0) nil (dup-scan-loop buf start end ve cur cde (fx- rem 1))))))))))))))
   ;; True iff directive `buf[cur..cde)` repeats an earlier name in `buf[start..cur)`.
   (def- dup-found? ((buf &u8-vec) (start i64) (end i64) (cur i64) (cde i64)) -> bool
     (dup-scan-loop buf start end start cur cde (fx+ (fx- end start) 1)))
-
   ;; Seen-mask bit for kind `1..16` (`0` for unknown).
-  (def- kind-bit ((kind i64)) -> i64
-    (if (fx> kind 0) (fxshl 1 (fx- kind 1)) 0))
-
-  ;; Error offset of a delta value span (lenient/strict, token/quoted), or `-1`.
-  ;; Quoted spans unescape quoted-pairs before the digit check (`"\5"` reads
-  ;; as `5`); strict mode still refuses every quoted delta at the quote.
+  (def- kind-bit ((kind i64)) -> i64 (if (fx> kind 0) (fxshl 1 (fx- kind 1)) 0))
+  ;; Error offset of a delta value span (lenient/strict, token/quoted), or `-1`. Quoted spans unescape quoted-pairs
+  ;; before the digit check (`"\5"` reads as `5`); strict mode still refuses every quoted delta at the quote.
   (def- delta-check ((buf &u8-vec) (vs i64) (ve i64) (quoted i64) (strict i64)) -> i64
-    (cond
-      ((and (fx= quoted 1) (fx= strict 1)) vs)
-      ((fx= quoted 1)
-       (if (fx>= (fx+ vs 1) (fx- ve 1))
-         vs
-         (delta-esc-scan buf (fx+ vs 1) (fx- ve 1))))
+    (cond ((and (fx= quoted 1) (fx= strict 1)) vs)
+      ((fx= quoted 1) (if (fx>= (fx+ vs 1) (fx- ve 1)) vs (delta-esc-scan buf (fx+ vs 1) (fx- ve 1))))
       (t (if (fx= strict 1) (delta-scan buf vs ve) (delta-scan-lenient buf vs ve)))))
-
   ;; Validated delta value (exact or capped) for its span.
   (def- delta-value ((buf &u8-vec) (vs i64) (ve i64) (quoted i64) (strict i64)) -> i64
-    (cond
-      ((fx= quoted 1) (delta-esc-val-cap buf (fx+ vs 1) (fx- ve 1)))
-      ((fx= strict 1) (delta-val buf vs ve))
+    (cond ((fx= quoted 1) (delta-esc-val-cap buf (fx+ vs 1) (fx- ve 1))) ((fx= strict 1) (delta-val buf vs ve))
       (t (delta-val-cap buf vs ve))))
 
   ;; ==========================================================================
   ;; 6. Main Left-to-Right Parser (Single Self-Recursive Loop, O(1) Stack)
   ;; ==========================================================================
-
-  ;; Classification gate in header order: duplicates (`-6`), then the
-  ;; unknown extension cap (`-12`), then unknown rejection (`-7`).
-  ;; Returns `(values err off)` with `err` `0` when the directive passes.
-  (def- class-check ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (seen i64) (unknown i64) (flags i64)) -> (values i64 i64)
-    (cond
-      ((and (bit-set? flags 2) (fx> kind 0) (fx> (fxand seen (kind-bit kind)) 0)) (values -6 ds))
+  ;; Classification gate in header order: duplicates (`-6`), then the unknown extension cap (`-12`), then unknown
+  ;; rejection (`-7`). Returns `(values err off)` with `err` `0` when the directive passes.
+  (def- class-check
+    ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (seen i64) (unknown i64) (flags i64))
+    -> (values i64 i64)
+    (cond ((and (bit-set? flags 2) (fx> kind 0) (fx> (fxand seen (kind-bit kind)) 0)) (values -6 ds))
       ((and (bit-set? flags 2) (fx= kind 0) (dup-found? buf start end ds de)) (values -6 ds))
       ((and (fx= kind 0) (fx>= unknown (MAX-UNKNOWN-EXT))) (values -12 ds))
-      ((and (fx= kind 0) (bit-set? flags 4)) (values -7 ds))
-      (t (values 0 -1))))
-
-  ;; Updated delta slots after one validated directive of `kind` with value
-  ;; `nv` (minimum wins for repeated deltas). Returns four slots.
+      ((and (fx= kind 0) (bit-set? flags 4)) (values -7 ds)) (t (values 0 -1))))
+  ;; Updated delta slots after one validated directive of `kind` with value `nv` (minimum wins for repeated deltas).
+  ;; Returns four slots.
   (def- slot-update ((kind i64) (nv i64) (maxage i64) (smaxage i64) (swr i64) (sie i64)) -> (values i64 i64 i64 i64)
-    (cond
-      ((fx= kind 11) (values (min-delta maxage nv) smaxage swr sie))
+    (cond ((fx= kind 11) (values (min-delta maxage nv) smaxage swr sie))
       ((fx= kind 12) (values maxage (min-delta smaxage nv) swr sie))
       ((fx= kind 15) (values maxage smaxage (min-delta swr nv) sie))
-      ((fx= kind 16) (values maxage smaxage swr (min-delta sie nv)))
-      (t (values maxage smaxage swr sie))))
-
-  ;; Next scan position after a directive ending at `ti` (comma or end).
-  ;; Returns `(values next-p err off)` with `err` `-4` for a forbidden
-  ;; trailing empty element.
+      ((fx= kind 16) (values maxage smaxage swr (min-delta sie nv))) (t (values maxage smaxage swr sie))))
+  ;; Next scan position after a directive ending at `ti` (comma or end). Returns `(values next-p err off)` with `err`
+  ;; `-4` for a forbidden trailing empty element.
   (def- advance-after ((buf &u8-vec) (end i64) (ti i64) (flags i64)) -> (values i64 i64 i64)
-    (cond
-      ((and (fx< ti end) (fx= (get-u8 buf ti) 44))
-       (let ((q (skip-ows buf (fx+ ti 1) end)))
-         (cond
-           ((and (fx>= q end) (bit-set? flags 1)) (values ti -4 ti))
-           (t (values (fx+ ti 1) 0 -1)))))
+    (cond ((and (fx< ti end) (fx= (get-u8 buf ti) 44)) (let ((q (skip-ows buf (fx+ ti 1) end)))
+          (cond ((and (fx>= q end) (bit-set? flags 1)) (values ti -4 ti)) (t (values (fx+ ti 1) 0 -1)))))
       (t (values ti 0 -1))))
-
-  ;; Scan the directive name at `q` and its immediate syntax checks.
-  ;; Returns `(values ds de kind eq err off)`.
+  ;; Scan the directive name at `q` and its immediate syntax checks. Returns `(values ds de kind eq err off)`.
   (def- head-parse ((buf &u8-vec) (end i64) (q i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64)
-    (let* ((ds q)
-           (de (scan-token buf q end))
-           (up (if (bit-set? flags 8) (first-upper-loop buf ds de (fx- de ds)) -1)))
-      (cond
-        ((fx<= de ds) (values ds de 0 -1 (if (is-forbidden? (get-u8 buf ds)) -5 -10) ds))
+    (let*
+      ((ds q) (de (scan-token buf q end)) (up (if (bit-set? flags 8) (first-upper-loop buf ds de (fx- de ds)) -1)))
+      (cond ((fx<= de ds) (values ds de 0 -1 (if (is-forbidden? (get-u8 buf ds)) -5 -10) ds))
         ((fx>= up 0) (values ds de 0 -1 -8 up))
         ((and (fx< de end) (is-forbidden? (get-u8 buf de))) (values ds de 0 -1 -5 de))
-        ((and (fx< de end) (not (is-ows? (get-u8 buf de))) (not (fx= (get-u8 buf de) 61)) (not (fx= (get-u8 buf de) 44)))
-         (values ds de 0 -1 -10 de))
-        (t
-          (let* ((kind (kind-of buf ds de))
-                 (eq (if (and (fx< de end) (fx= (get-u8 buf de) 61)) de -1)))
+        ((and (fx< de end) (not (is-ows? (get-u8 buf de))) (not (fx= (get-u8 buf de) 61))
+            (not (fx= (get-u8 buf de) 44))) (values ds de 0 -1 -10 de))
+        (t (let* ((kind (kind-of buf ds de)) (eq (if (and (fx< de end) (fx= (get-u8 buf de) 61)) de -1)))
             (values ds de kind eq 0 -1))))))
-
-  ;; Quoted-value dispatch (`vs` is the quote, `qr` past the closing quote).
-  ;; Returns `(values err off maxage1 smaxage1 swr1 sie1 unknown1)`.
-  (def- quoted-dispatch ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (eq i64) (vs i64) (qr i64) (strict i64) (seen i64) (unknown i64) (flags i64) (maxage i64) (smaxage i64) (swr i64) (sie i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+  ;; Quoted-value dispatch (`vs` is the quote, `qr` past the closing quote). Returns `(values err off maxage1 smaxage1
+  ;; swr1 sie1 unknown1)`.
+  (def- quoted-dispatch
+    ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (eq i64) (vs i64) (qr i64) (strict i64)
+      (seen i64) (unknown i64) (flags i64) (maxage i64) (smaxage i64) (swr i64) (sie i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64)
     (bind (cerr coff) (class-check buf start end ds de kind seen unknown flags)
-      (cond
-        ((fx< cerr 0) (values cerr coff maxage smaxage swr sie unknown))
+      (cond ((fx< cerr 0) (values cerr coff maxage smaxage swr sie unknown))
         ((and (fx= kind 8) (fx= strict 0)) (values 0 -1 maxage smaxage swr sie unknown))
         ((or (fx= kind 1) (fx= kind 4) (fx= kind 5) (fx= kind 6) (fx= kind 7) (fx= kind 8) (fx= kind 9) (fx= kind 10))
-         (values -10 eq maxage smaxage swr sie unknown))
-        ((or (fx= kind 2) (fx= kind 3))
-         (let ((fo (field-list-check buf vs qr)))
-           (cond
-             ((fx>= fo 0) (values -10 fo maxage smaxage swr sie unknown))
-             (t (values 0 -1 maxage smaxage swr sie unknown)))))
+          (values -10 eq maxage smaxage swr sie unknown))
+        ((or (fx= kind 2) (fx= kind 3)) (let ((fo (field-list-check buf vs qr)))
+            (cond ((fx>= fo 0) (values -10 fo maxage smaxage swr sie unknown))
+              (t (values 0 -1 maxage smaxage swr sie unknown)))))
         ((or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
-         (let ((do (delta-check buf vs qr 1 strict)))
-           (cond
-             ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
-             (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs qr 1 strict) maxage smaxage swr sie)
-                  (values 0 -1 m1 m2 m3 m4 unknown))))))
-        (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
-
+          (let ((do (delta-check buf vs qr 1 strict)))
+            (cond ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
+              (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs qr 1 strict) maxage smaxage swr sie)
+                  (values 0 -1 m1 m2 m3 m4 unknown)))))) (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
   ;; Bare token-value dispatch (`vs..ve` is the token). Same shape below.
-  (def- bare-dispatch ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (eq i64) (vs i64) (ve i64) (strict i64) (seen i64) (unknown i64) (flags i64) (maxage i64) (smaxage i64) (swr i64) (sie i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+  (def- bare-dispatch
+    ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (eq i64) (vs i64) (ve i64) (strict i64)
+      (seen i64) (unknown i64) (flags i64) (maxage i64) (smaxage i64) (swr i64) (sie i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64)
     (bind (cerr coff) (class-check buf start end ds de kind seen unknown flags)
-      (cond
-        ((fx< cerr 0) (values cerr coff maxage smaxage swr sie unknown))
+      (cond ((fx< cerr 0) (values cerr coff maxage smaxage swr sie unknown))
         ((and (fx= kind 8) (fx= strict 0)) (values 0 -1 maxage smaxage swr sie unknown))
         ((or (fx= kind 1) (fx= kind 4) (fx= kind 5) (fx= kind 6) (fx= kind 7) (fx= kind 8) (fx= kind 9) (fx= kind 10))
-         (values -10 eq maxage smaxage swr sie unknown))
+          (values -10 eq maxage smaxage swr sie unknown))
         ((or (fx= kind 2) (fx= kind 3)) (values 0 -1 maxage smaxage swr sie unknown))
         ((or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
-         (let ((do (delta-check buf vs ve 0 strict)))
-           (cond
-             ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
-             (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs ve 0 strict) maxage smaxage swr sie)
-                  (values 0 -1 m1 m2 m3 m4 unknown))))))
-        (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
-
-  ;; Bare-name (no `=`) dispatch: classification plus the required-delta
-  ;; gate (`max-stale` alone stays accepted). Returns `(values err off unknown1)`.
-  (def- novalue-dispatch ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (seen i64) (unknown i64) (flags i64)) -> (values i64 i64 i64)
+          (let ((do (delta-check buf vs ve 0 strict)))
+            (cond ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
+              (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs ve 0 strict) maxage smaxage swr sie)
+                  (values 0 -1 m1 m2 m3 m4 unknown)))))) (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
+  ;; Bare-name (no `=`) dispatch: classification plus the required-delta gate (`max-stale` alone stays accepted).
+  ;; Returns `(values err off unknown1)`.
+  (def- novalue-dispatch
+    ((buf &u8-vec) (start i64) (end i64) (ds i64) (de i64) (kind i64) (seen i64) (unknown i64) (flags i64))
+    -> (values i64 i64 i64)
     (bind (cerr coff) (class-check buf start end ds de kind seen unknown flags)
-      (cond
-        ((fx< cerr 0) (values cerr coff unknown))
+      (cond ((fx< cerr 0) (values cerr coff unknown))
         ((or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16)) (values -9 de unknown))
         (t (values 0 -1 (if (fx= kind 0) (fx+ unknown 1) unknown))))))
-
-  ;; Parse `buf[start..end)` from index `p`, threading count/bits/delta values,
-  ;; the 16-bit seen mask, and unknown count; writes the result into `meta`.
-  ;; This loop calls only itself (every helper above is a non-recursive leaf
-  ;; that never calls back), so the Wasm `--wasm-no-tail-call` call stack
-  ;; stays constant at any input size.
-  (def- parse-loop ((buf &u8-vec) (start i64) (end i64) (p i64) (count i64) (bits i64)
-                    (maxage i64) (smaxage i64) (swr i64) (sie i64) (seen i64) (unknown i64)
-                    (flags i64) (max-directives i64) (meta !i64-vec) (rem i64)) -> !i64-vec
-    (requires (>= rem 0))
-    (decreases rem)
+  ;; Parse `buf[start..end)` from index `p`, threading count/bits/delta values, the 16-bit seen mask, and unknown
+  ;; count; writes the result into `meta`. This loop calls only itself (every helper above is a non-recursive leaf
+  ;; that never calls back), so the Wasm `--wasm-no-tail-call` call stack stays constant at any input size.
+  (def- parse-loop
+    ((buf &u8-vec) (start i64) (end i64) (p i64) (count i64) (bits i64) (maxage i64) (smaxage i64) (swr i64) (sie i64)
+      (seen i64) (unknown i64) (flags i64) (max-directives i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
     (let ((q (skip-ows buf p end)))
-      (cond
-        ((fx>= q end)
-         (if (fx<= count 0) (meta-fail meta -4 start) (meta-ok meta count bits maxage smaxage swr sie unknown flags)))
-        ((fx<= rem 0) (meta-fail meta -1 -1))
-        ((fx= (get-u8 buf q) 44)
-         (if (bit-set? flags 1) (meta-fail meta -4 q)
-           (parse-loop buf start end (fx+ q 1) count bits maxage smaxage swr sie seen unknown flags max-directives meta (fx- rem 1))))
-        ((fx>= count max-directives) (meta-fail meta -3 q))
-        (t
-         (bind ((ds i64) (de i64) (kind i64) (eq i64) (herr i64) (hoff i64))
-           (head-parse buf end q flags)
-           (let* ((strict (if (bit-set? flags 16) 1 0))
-                  (kbit (kind-bit kind))
-                  (seen1 (if (fx> kind 0) (fx+ seen kbit) seen))
-                  (bits1 (set-bit-int bits (bit-of kind))))
-           (cond
-             ((fx< herr 0) (meta-fail meta herr hoff))
-             ((fx>= eq 0)
-              (let ((vs (fx+ eq 1)))
-                (cond
-                  ((or (fx>= vs end) (fx= (get-u8 buf vs) 44) (is-ows? (get-u8 buf vs)))
-                   (if (or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
-                     (meta-fail meta -9 vs) (meta-fail meta -10 eq)))
-                  ((fx= (get-u8 buf vs) 34)
-                   (let ((qr (scan-quoted buf vs end)))
-                     (if (fx< qr 0) (meta-fail meta -11 (fx- -1 qr))
-                       (let ((ti (skip-ows buf qr end)))
-                         (cond
-                           ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
-                            (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti) (meta-fail meta -10 ti)))
-                           (t
-                             (bind ((derr i64) (doff i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (u1 i64))
-                               (quoted-dispatch buf start end ds de kind eq vs qr strict seen unknown flags maxage smaxage swr sie)
-                               (if (fx< derr 0) (meta-fail meta derr doff)
-                                 (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
-                                   (if (fx< aerr 0) (meta-fail meta aerr aoff)
-                                     (parse-loop buf start end np (fx+ count 1) bits1 m1 m2 m3 m4 seen1 u1 flags max-directives meta (fx- rem 2))))))))))))
-                  (t
-                    (let ((ve (scan-token buf vs end)))
-                      (cond
-                        ((fx<= ve vs)
-                         (if (is-forbidden? (get-u8 buf vs)) (meta-fail meta -5 vs) (meta-fail meta -10 vs)))
-                        (t
-                          (let ((ti (skip-ows buf ve end)))
-                            (cond
-                              ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
-                               (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti) (meta-fail meta -10 ti)))
-                              (t
-                                (bind ((derr i64) (doff i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (u1 i64))
-                                  (bare-dispatch buf start end ds de kind eq vs ve strict seen unknown flags maxage smaxage swr sie)
-                                  (if (fx< derr 0) (meta-fail meta derr doff)
-                                    (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
-                                      (if (fx< aerr 0) (meta-fail meta aerr aoff)
-                                        (parse-loop buf start end np (fx+ count 1) bits1 m1 m2 m3 m4 seen1 u1 flags max-directives meta (fx- rem 2))))))))))))))))
-             (t
-              (let ((ti (skip-ows buf de end)))
-                (cond
-                  ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
-                   (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti) (meta-fail meta -10 ti)))
-                  (t
-                    (bind ((derr i64) (doff i64) (u1 i64)) (novalue-dispatch buf start end ds de kind seen unknown flags)
-                      (if (fx< derr 0) (meta-fail meta derr doff)
-                        (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
-                          (if (fx< aerr 0) (meta-fail meta aerr aoff)
-                            (parse-loop buf start end np (fx+ count 1) bits1 maxage smaxage swr sie seen1 u1 flags max-directives meta (fx- rem 2)))))))))))))))))
-
+      (cond ((fx>= q end) (if (fx<= count 0) (meta-fail meta -4 start)
+            (meta-ok meta count bits maxage smaxage swr sie unknown flags))) ((fx<= rem 0) (meta-fail meta -1 -1))
+        ((fx= (get-u8 buf q) 44) (if (bit-set? flags 1) (meta-fail meta -4 q)
+            (parse-loop buf start end (fx+ q 1) count bits maxage smaxage swr sie seen unknown flags max-directives
+              meta (fx- rem 1)))) ((fx>= count max-directives) (meta-fail meta -3 q))
+        (t (bind ((ds i64) (de i64) (kind i64) (eq i64) (herr i64) (hoff i64)) (head-parse buf end q flags)
+            (let* ((strict (if (bit-set? flags 16) 1 0)) (kbit (kind-bit kind))
+                (seen1 (if (fx> kind 0) (fx+ seen kbit) seen)) (bits1 (set-bit-int bits (bit-of kind))))
+              (cond ((fx< herr 0) (meta-fail meta herr hoff)) ((fx>= eq 0) (let ((vs (fx+ eq 1)))
+                    (cond ((or (fx>= vs end) (fx= (get-u8 buf vs) 44) (is-ows? (get-u8 buf vs)))
+                        (if (or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
+                          (meta-fail meta -9 vs) (meta-fail meta -10 eq)))
+                      ((fx= (get-u8 buf vs) 34) (let ((qr (scan-quoted buf vs end)))
+                          (if (fx< qr 0) (meta-fail meta -11 (fx- -1 qr)) (let ((ti (skip-ows buf qr end)))
+                              (cond ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
+                                  (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti) (meta-fail meta -10 ti)))
+                                (t (bind ((derr i64) (doff i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (u1 i64))
+                                    (quoted-dispatch buf start end ds de kind eq vs qr strict seen unknown flags
+                                      maxage smaxage swr sie) (if (fx< derr 0) (meta-fail meta derr doff)
+                                      (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
+                                        (if (fx< aerr 0) (meta-fail meta aerr aoff)
+                                          (parse-loop buf start end np (fx+ count 1) bits1 m1 m2 m3 m4 seen1 u1 flags
+                                            max-directives meta (fx- rem 2))))))))))))
+                      (t (let ((ve (scan-token buf vs end)))
+                          (cond ((fx<= ve vs)
+                              (if (is-forbidden? (get-u8 buf vs)) (meta-fail meta -5 vs) (meta-fail meta -10 vs)))
+                            (t (let ((ti (skip-ows buf ve end)))
+                                (cond ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
+                                    (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti)
+                                      (meta-fail meta -10 ti)))
+                                  (t (bind ((derr i64) (doff i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (u1 i64))
+                                      (bare-dispatch buf start end ds de kind eq vs ve strict seen unknown flags
+                                        maxage smaxage swr sie) (if (fx< derr 0) (meta-fail meta derr doff)
+                                        (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
+                                          (if (fx< aerr 0) (meta-fail meta aerr aoff)
+                                            (parse-loop buf start end np (fx+ count 1) bits1 m1 m2 m3 m4 seen1 u1
+                                              flags max-directives meta (fx- rem 2))))))))))))))))
+                (t (let ((ti (skip-ows buf de end)))
+                    (cond ((and (fx< ti end) (not (fx= (get-u8 buf ti) 44)))
+                        (if (is-forbidden? (get-u8 buf ti)) (meta-fail meta -5 ti) (meta-fail meta -10 ti)))
+                      (t (bind ((derr i64) (doff i64) (u1 i64))
+                          (novalue-dispatch buf start end ds de kind seen unknown flags)
+                          (if (fx< derr 0) (meta-fail meta derr doff)
+                            (bind ((np i64) (aerr i64) (aoff i64)) (advance-after buf end ti flags)
+                              (if (fx< aerr 0) (meta-fail meta aerr aoff)
+                                (parse-loop buf start end np (fx+ count 1) bits1 maxage smaxage swr sie seen1 u1 flags
+                                  max-directives meta (fx- rem 2)))))))))))))))))
   ;; Zero-alloc RFC 9111 validator populating the 10 slots of `meta`.
-  (def cc-validate-into ((buf &u8-vec) (start int) (end int) (max-len int)
-                         (max-directives int) (flags int) (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((u64< (i64-vec-len meta) 10) meta)
-      ((or (not (check-bounds (u8-vec-len buf) start end))
-           (not (in-i64-range? max-len))
-           (not (in-i64-range? max-directives))
-           (u64>= (u64 max-len) 9223372036854775808)
-           (u64>= (u64 max-directives) 9223372036854775808)
-           (not (cc-flags-valid? flags)))
-       (meta-fail meta -1 -1))
-      ((u64> (u64- (u64 end) (u64 start)) (u64 max-len))
-       (let ((off (u64->i64 (u64+ (u64 start) (u64 max-len)))))
-         (if (fixnump off) (meta-fail meta -2 off) (meta-fail meta -1 -1))))
-      (t
-        (let* ((s (u64->i64 (u64 start)))
-               (e (u64->i64 (u64 end)))
-               (fl (u64->i64 (u64 flags)))
-               (md (if (u64> (u64 max-directives) 1152921504606846975)
-                     1152921504606846975
-                     (u64->i64 (u64 max-directives)))))
+  (def cc-validate-into
+    ((buf &u8-vec) (start int) (end int) (max-len int) (max-directives int) (flags int) (meta !i64-vec)) -> !i64-vec
+    (cond ((u64< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) start end)) (not (in-i64-range? max-len))
+          (not (in-i64-range? max-directives)) (u64>= (u64 max-len) 9223372036854775808)
+          (u64>= (u64 max-directives) 9223372036854775808) (not (cc-flags-valid? flags))) (meta-fail meta -1 -1))
+      ((u64> (u64- (u64 end) (u64 start)) (u64 max-len)) (let ((off (u64->i64 (u64+ (u64 start) (u64 max-len)))))
+          (if (fixnump off) (meta-fail meta -2 off) (meta-fail meta -1 -1))))
+      (t (let* ((s (u64->i64 (u64 start))) (e (u64->i64 (u64 end))) (fl (u64->i64 (u64 flags)))
+            (md (if (u64> (u64 max-directives) 1152921504606846975) 1152921504606846975
+                (u64->i64 (u64 max-directives)))))
           (if (and (fixnump s) (fixnump e) (fixnump fl) (fixnump md))
             (let ((r1 (u64->i64 (u64+ (u64- (u64 end) (u64 start)) 1))))
-              (if (fixnump r1)
-                (parse-loop buf s e s 0 0 -1 -1 -1 -1 0 0 fl md meta r1)
-                (meta-fail meta -1 -1)))
+              (if (fixnump r1) (parse-loop buf s e s 0 0 -1 -1 -1 -1 0 0 fl md meta r1) (meta-fail meta -1 -1)))
             (meta-fail meta -1 -1))))))
-
   ;; Validating wrapper returning `0` on success or `-1..-12` (allocates meta, 96 B).
-  (def cc-validate ((buf &u8-vec) (start int) (end int) (max-len int)
-                    (max-directives int) (flags int)) -> i64
+  (def cc-validate ((buf &u8-vec) (start int) (end int) (max-len int) (max-directives int) (flags int)) -> i64
     (cc-meta-rc (cc-validate-into buf start end max-len max-directives flags (cc-meta-new))))
-
   ;; Fail-closed boolean predicate requiring exact consumption of `buf[start..end)` (allocates meta).
-  (def cc-valid? ((buf &u8-vec) (start int) (end int) (max-len int)
-                  (max-directives int) (flags int)) -> bool
+  (def cc-valid? ((buf &u8-vec) (start int) (end int) (max-len int) (max-directives int) (flags int)) -> bool
     (fx>= (cc-validate buf start end max-len max-directives flags) 0))
 
   ;; ==========================================================================
   ;; 7. Canonical Emitter (Fixed Order, Untouched-on-Error `!u8-vec`)
   ;; ==========================================================================
-
   ;; Directive kind of emission part `idx` (`0..13` in emit order).
   (def- emit-kind ((idx i64)) -> i64
-    (case idx
-      (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (6 10) (7 7) (8 11) (9 12)
-      (10 15) (11 16) (12 9) (13 8)
-      (else 0)))
-
+    (case idx (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (6 10) (7 7) (8 11) (9 12) (10 15) (11 16) (12 9) (13 8) (else 0)))
   ;; Canonical lowercase name of emission part `idx` (via the single table).
-  (def- part-lit ((idx i64)) -> str
-    (name-of-kind (emit-kind idx)))
-
+  (def- part-lit ((idx i64)) -> str (name-of-kind (emit-kind idx)))
   ;; Directive bit of emission part `idx` (via the single table).
-  (def- part-bit ((idx i64)) -> i64
-    (bit-of (emit-kind idx)))
-
+  (def- part-bit ((idx i64)) -> i64 (bit-of (emit-kind idx)))
   ;; Delta-seconds payload of emission part `idx` (`-1` for valueless parts).
   (def- part-delta ((idx i64) (maxage i64) (smaxage i64) (swr i64) (sie i64)) -> i64
-    (case idx
-      (8 maxage) (9 smaxage) (10 swr) (11 sie)
-      (else -1)))
-
-  ;; True iff HAS-bit `b` and value `v` agree (`b` set iff `0 <= v <= 2147483648`,
-  ;; and an unset bit requires `v == -1`).
+    (case idx (8 maxage) (9 smaxage) (10 swr) (11 sie) (else -1)))
+  ;; True iff HAS-bit `b` and value `v` agree (`b` set iff `0 <= v <= 2147483648`, and an unset bit requires `v ==
+  ;; -1`).
   (def- delta-pair-ok? ((bits int) (b i64) (v int)) -> bool
-    (let* ((bb (u64->i64 (u64 bits)))
-           (s (if (fixnump bb) (fx> (fxand bb b) 0) nil)))
-      (cond
-        ((not (in-i64-range? v)) nil)
+    (let* ((bb (u64->i64 (u64 bits))) (s (if (fixnump bb) (fx> (fxand bb b) 0) nil)))
+      (cond ((not (in-i64-range? v)) nil)
         ((u64= (u64 v) 18446744073709551615) (and (not s) (u64= (u64 v) 18446744073709551615)))
-        ((u64> (u64 v) 2147483648) nil)
-        (t s))))
-
+        ((u64> (u64 v) 2147483648) nil) (t s))))
   ;; True iff the emitter bitmask/delta tuple is self-consistent.
   (def- emit-args-ok? ((bits int) (maxage int) (smaxage int) (swr int) (sie int)) -> bool
-    (and (cc-bits-valid? bits)
-         (delta-pair-ok? bits 1024 maxage)
-         (delta-pair-ok? bits 2048 smaxage)
-         (delta-pair-ok? bits 4096 swr)
-         (delta-pair-ok? bits 8192 sie)))
-
+    (and (cc-bits-valid? bits) (delta-pair-ok? bits 1024 maxage) (delta-pair-ok? bits 2048 smaxage)
+      (delta-pair-ok? bits 4096 swr) (delta-pair-ok? bits 8192 sie)))
   ;; Decimal digit count of `n` (`0..2147483648`), loop-fuelled by `rem`.
-  (def- digits-loop ((n i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) 1)
-      ((fx< n 10) 1)
-      (t (fx+ 1 (digits-loop (fx/ n 10) (fx- rem 1))))))
-
+  (def- digits-loop ((n i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) 1) ((fx< n 10) 1) (t (fx+ 1 (digits-loop (fx/ n 10) (fx- rem 1))))))
   ;; Decimal digit width of `n`.
-  (def- digits-width ((n i64)) -> i64
-    (digits-loop n 10))
-
+  (def- digits-width ((n i64)) -> i64 (digits-loop n 10))
   ;; `10^n` by repeated fixnum multiplication (loop-fuelled).
-  (def- pow10-loop ((n i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= rem 0) acc)
-      ((fx<= n 0) acc)
-      (t (pow10-loop (fx- n 1) (fx* acc 10) (fx- rem 1)))))
-
+  (def- pow10-loop ((n i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
+    (cond ((fx<= rem 0) acc) ((fx<= n 0) acc) (t (pow10-loop (fx- n 1) (fx* acc 10) (fx- rem 1)))))
   ;; Write exactly `w` digits of `n` at `wp` (room prechecked by the caller).
-  (def- write-num-loop ((out !u8-vec) (wp i64) (n i64) (div i64) (w i64) (rem i64)) -> !u8-vec
-    (requires (>= rem 0))
+  (def- write-num-loop ((out !u8-vec) (wp i64) (n i64) (div i64) (w i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx<= rem 0) out)
-      ((fx<= w 1) (put-u8 out wp (fx+ 48 (fxmod n 10))))
-      (t
-        (let ((d (fx/ n div)))
-          (write-num-loop (put-u8 out wp (fx+ 48 d)) (fx+ wp 1) (fxmod n div)
-                          (fx/ div 10) (fx- w 1) (fx- rem 1))))))
-
+    (cond ((fx<= rem 0) out) ((fx<= w 1) (put-u8 out wp (fx+ 48 (fxmod n 10)))) (t (let ((d (fx/ n div)))
+          (write-num-loop (put-u8 out wp (fx+ 48 d)) (fx+ wp 1) (fxmod n div) (fx/ div 10) (fx- w 1) (fx- rem 1))))))
   ;; Write the decimal form of `n` at `wp` (room prechecked by the caller).
   (def- write-num ((out !u8-vec) (wp i64) (n i64)) -> !u8-vec
-    (let* ((w (digits-width n))
-           (div (pow10-loop (fx- w 1) 1 w)))
-      (write-num-loop out wp n div w w)))
-
+    (let* ((w (digits-width n)) (div (pow10-loop (fx- w 1) 1 w))) (write-num-loop out wp n div w w)))
   ;; Copy the lowercase literal `lit[0..n)` into `out` at `wp`.
-  (def- emit-lit-loop ((out !u8-vec) (wp i64) (lit str) (i i64) (n i64) (rem i64)) -> !u8-vec
-    (requires (>= rem 0))
+  (def- emit-lit-loop ((out !u8-vec) (wp i64) (lit str) (i i64) (n i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
     (decreases rem)
-    (cond
-      ((fx>= i n) out)
-      ((fx<= rem 0) out)
+    (cond ((fx>= i n) out) ((fx<= rem 0) out)
       (t (emit-lit-loop (put-u8 out wp (byte lit i)) (fx+ wp 1) lit (fx+ i 1) n (fx- rem 1)))))
-
   ;; Copy literal `lit` into `out` at `wp`.
-  (def- emit-lit ((out !u8-vec) (wp i64) (lit str)) -> !u8-vec
-    (emit-lit-loop out wp lit 0 (len lit) (len lit)))
-
+  (def- emit-lit ((out !u8-vec) (wp i64) (lit str)) -> !u8-vec (emit-lit-loop out wp lit 0 (len lit) (len lit)))
   ;; Write the comma-space separator at `wp`.
-  (def- emit-sep ((out !u8-vec) (wp i64)) -> !u8-vec
-    (put-u8 (put-u8 out wp 44) (fx+ wp 1) 32))
-
+  (def- emit-sep ((out !u8-vec) (wp i64)) -> !u8-vec (put-u8 (put-u8 out wp 44) (fx+ wp 1) 32))
   ;; Exact wire size accumulated over emission parts `idx..13`.
-  (def- wire-acc-loop ((idx i64) (acc i64) (first i64) (bits i64) (maxage i64)
-                       (smaxage i64) (swr i64) (sie i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= idx 14) acc)
-      ((fx<= rem 0) acc)
-      ((not (bit-set? bits (part-bit idx)))
-       (wire-acc-loop (fx+ idx 1) acc first bits maxage smaxage swr sie (fx- rem 1)))
-      (t
-        (let* ((lit (part-lit idx))
-               (d (part-delta idx maxage smaxage swr sie))
-               (part (if (fx< d 0) (len lit) (fx+ (fx+ (len lit) 1) (digits-width d))))
-               (acc1 (fx+ acc (if (fx= first 1) part (fx+ part 2)))))
+  (def- wire-acc-loop
+    ((idx i64) (acc i64) (first i64) (bits i64) (maxage i64) (smaxage i64) (swr i64) (sie i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= idx 14) acc) ((fx<= rem 0) acc) ((not (bit-set? bits (part-bit idx)))
+        (wire-acc-loop (fx+ idx 1) acc first bits maxage smaxage swr sie (fx- rem 1)))
+      (t (let* ((lit (part-lit idx)) (d (part-delta idx maxage smaxage swr sie))
+            (part (if (fx< d 0) (len lit) (fx+ (fx+ (len lit) 1) (digits-width d))))
+            (acc1 (fx+ acc (if (fx= first 1) part (fx+ part 2)))))
           (wire-acc-loop (fx+ idx 1) acc1 0 bits maxage smaxage swr sie (fx- rem 1))))))
-
   ;; Exact canonical header byte length, or `-1` on invalid arguments.
   (def cc-wire-size ((bits int) (maxage int) (smaxage int) (swr int) (sie int)) -> i64
-    (if (not (emit-args-ok? bits maxage smaxage swr sie))
-      -1
-      (let* ((b1 (u64->i64 (u64 bits)))
-             (m1 (u64->i64 (u64 maxage)))
-             (s1 (u64->i64 (u64 smaxage)))
-             (w1 (u64->i64 (u64 swr)))
-             (e1 (u64->i64 (u64 sie))))
+    (if (not (emit-args-ok? bits maxage smaxage swr sie)) -1
+      (let* ((b1 (u64->i64 (u64 bits))) (m1 (u64->i64 (u64 maxage))) (s1 (u64->i64 (u64 smaxage)))
+          (w1 (u64->i64 (u64 swr))) (e1 (u64->i64 (u64 sie))))
         (if (and (fixnump b1) (fixnump m1) (fixnump s1) (fixnump w1) (fixnump e1))
-          (wire-acc-loop 0 0 1 b1 m1 s1 w1 e1 14)
-          -1))))
-
-  ;; Emit canonical parts `idx..13` into `out` at `wp` (valid and roomy).
-  ;; Single self-recursive loop (zero mutual recursion): each emitted part
-  ;; writes its separator, literal, and delta in place and recurses at
-  ;; `idx + 1`; skipped parts simply advance `idx`.
-  (def- emit-loop ((out !u8-vec) (wp i64) (first i64) (idx i64) (bits i64)
-                   (maxage i64) (smaxage i64) (swr i64) (sie i64) (rem i64)) -> !u8-vec
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= idx 14) out)
-      ((fx<= rem 0) out)
-      ((not (bit-set? bits (part-bit idx)))
-       (emit-loop out wp first (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1)))
-      (t
-        (let* ((lit (part-lit idx))
-               (d (part-delta idx maxage smaxage swr sie))
-               ((base !u8-vec) (if (fx= first 1) out (emit-sep out wp)))
-               (wp1 (if (fx= first 1) wp (fx+ wp 2)))
-               ((o1 !u8-vec) (emit-lit base wp1 lit))
-               (w2 (fx+ wp1 (len lit))))
-          (cond
-            ((fx< d 0)
-             (emit-loop o1 w2 0 (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1)))
-            (t
-              (emit-loop (write-num (put-u8 o1 (fx+ wp1 (len lit)) 61) (fx+ w2 1) d)
-                         (fx+ w2 (fx+ 1 (digits-width d))) 0 (fx+ idx 1)
-                         bits maxage smaxage swr sie (fx- rem 1))))))))
-
-  ;; Emit the canonical lowercase header into `dst` at `wp`; validates
-  ;; `wp >= 0`, the bitmask, delta-seconds, and exact-fit room FIRST and
-  ;; returns `dst` completely unchanged on any error.
-  (def cc-emit-into ((bits int) (maxage int) (smaxage int) (swr int) (sie int)
-                     (dst !u8-vec) (wp int)) -> !u8-vec
+          (wire-acc-loop 0 0 1 b1 m1 s1 w1 e1 14) -1))))
+  ;; Emit canonical parts `idx..13` into `out` at `wp` (valid and roomy). Single self-recursive loop (zero mutual
+  ;; recursion): each emitted part writes its separator, literal, and delta in place and recurses at `idx + 1`;
+  ;; skipped parts simply advance `idx`.
+  (def- emit-loop
+    ((out !u8-vec) (wp i64) (first i64) (idx i64) (bits i64) (maxage i64) (smaxage i64) (swr i64) (sie i64) (rem i64))
+    -> !u8-vec (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= idx 14) out) ((fx<= rem 0) out) ((not (bit-set? bits (part-bit idx)))
+        (emit-loop out wp first (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1)))
+      (t (let* ((lit (part-lit idx)) (d (part-delta idx maxage smaxage swr sie))
+            ((base !u8-vec) (if (fx= first 1) out (emit-sep out wp))) (wp1 (if (fx= first 1) wp (fx+ wp 2)))
+            ((o1 !u8-vec) (emit-lit base wp1 lit)) (w2 (fx+ wp1 (len lit))))
+          (cond ((fx< d 0) (emit-loop o1 w2 0 (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1))) (t
+              (emit-loop (write-num (put-u8 o1 (fx+ wp1 (len lit)) 61) (fx+ w2 1) d) (fx+ w2 (fx+ 1 (digits-width d)))
+                0 (fx+ idx 1) bits maxage smaxage swr sie (fx- rem 1))))))))
+  ;; Emit the canonical lowercase header into `dst` at `wp`; validates `wp >= 0`, the bitmask, delta-seconds, and
+  ;; exact-fit room FIRST and returns `dst` completely unchanged on any error.
+  (def cc-emit-into ((bits int) (maxage int) (smaxage int) (swr int) (sie int) (dst !u8-vec) (wp int)) -> !u8-vec
     (let ((sz (cc-wire-size bits maxage smaxage swr sie)))
-      (cond
-        ((fx< sz 0) dst)
-        ((not (in-i64-range? wp)) dst)
-        ((u64>= (u64 wp) 9223372036854775808) dst)
-        ((u64> (u64 wp) (u64 (u8-vec-len dst))) dst)
-        ((u64> (u64 sz) (u64- (u64 (u8-vec-len dst)) (u64 wp))) dst)
-        (t
-          (let* ((w1 (u64->i64 (u64 wp)))
-                 (b1 (u64->i64 (u64 bits)))
-                 (m1 (u64->i64 (u64 maxage)))
-                 (s1 (u64->i64 (u64 smaxage)))
-                 (x1 (u64->i64 (u64 swr)))
-                 (e1 (u64->i64 (u64 sie))))
+      (cond ((fx< sz 0) dst) ((not (in-i64-range? wp)) dst) ((u64>= (u64 wp) 9223372036854775808) dst)
+        ((u64> (u64 wp) (u64 (u8-vec-len dst))) dst) ((u64> (u64 sz) (u64- (u64 (u8-vec-len dst)) (u64 wp))) dst)
+        (t (let* ((w1 (u64->i64 (u64 wp))) (b1 (u64->i64 (u64 bits))) (m1 (u64->i64 (u64 maxage)))
+              (s1 (u64->i64 (u64 smaxage))) (x1 (u64->i64 (u64 swr))) (e1 (u64->i64 (u64 sie))))
             (if (and (fixnump w1) (fixnump b1) (fixnump m1) (fixnump s1) (fixnump x1) (fixnump e1))
-              (emit-loop dst w1 1 0 b1 m1 s1 x1 e1 14)
-              dst))))))
-
+              (emit-loop dst w1 1 0 b1 m1 s1 x1 e1 14) dst))))))
   ;; Human-readable diagnostic for a validation result code.
   (def cc-err-msg ((code int)) -> str
-    (case code
-      (0 "ok")
-      (-1 "cache_control_checked: invalid bounds, budgets, or flags")
+    (case code (0 "ok") (-1 "cache_control_checked: invalid bounds, budgets, or flags")
       (-2 "cache_control_checked: header exceeds max-len")
       (-3 "cache_control_checked: too many directives (max-directives)")
       (-4 "cache_control_checked: empty input or forbidden empty element")
       (-5 "cache_control_checked: forbidden byte (CTL, DEL, or non-ASCII)")
-      (-6 "cache_control_checked: duplicate directive")
-      (-7 "cache_control_checked: unknown directive")
-      (-8 "cache_control_checked: non-lowercase directive name")
-      (-9 "cache_control_checked: invalid delta-seconds")
+      (-6 "cache_control_checked: duplicate directive") (-7 "cache_control_checked: unknown directive")
+      (-8 "cache_control_checked: non-lowercase directive name") (-9 "cache_control_checked: invalid delta-seconds")
       (-10 "cache_control_checked: malformed directive value or trailing junk")
       (-11 "cache_control_checked: invalid quoted-string")
       (-12 "cache_control_checked: too many unknown extension directives")

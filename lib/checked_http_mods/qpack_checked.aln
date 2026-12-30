@@ -33,26 +33,19 @@
 ;;; leading or trailing optional whitespace.
 ;;; All work reuses caller vectors; no function allocates.
 (module qpack_checked
-  (export qpack-int-ref qpack-str-ref qpack-section-ref qpack-field-ref
-          qpack-enc-ref qpack-dec-ref qpack-int-decode-range
-          qpack-str-validate-range qpack-section-validate-range
-          qpack-field-next-range qpack-enc-validate-range
-          qpack-enc-next-range qpack-dec-validate-range
-          qpack-dec-next-range qpack-int-wire-size
-          qpack-int-encode-into qpack-section-prefix-wire-size
-          qpack-section-prefix-encode-into qpack-indexed-static-wire-size
-          qpack-indexed-static-encode-into qpack-literal-static-wire-size
-          qpack-literal-static-encode-into qpack-literal-literal-wire-size
-          qpack-literal-literal-encode-into qpack-err-msg)
+  (export qpack-int-ref qpack-str-ref qpack-section-ref qpack-field-ref qpack-enc-ref qpack-dec-ref
+    qpack-int-decode-range qpack-str-validate-range qpack-section-validate-range qpack-field-next-range
+    qpack-enc-validate-range qpack-enc-next-range qpack-dec-validate-range qpack-dec-next-range qpack-int-wire-size
+    qpack-int-encode-into qpack-section-prefix-wire-size qpack-section-prefix-encode-into
+    qpack-indexed-static-wire-size qpack-indexed-static-encode-into qpack-literal-static-wire-size
+    qpack-literal-static-encode-into qpack-literal-literal-wire-size qpack-literal-literal-encode-into qpack-err-msg)
   (import http.huff_rfc_canon :as rfc)
   ;; Accept a source span only within the vector and the 2^56 offset bound.
   (def- span? ((src &u8-vec) (p i64) (end i64)) -> bool
-    (and (fx>= p 0) (fx>= end p) (fx<= end (u8-vec-len src))
-         (fx<= end 72057594037927935)))
+    (and (fx>= p 0) (fx>= end p) (fx<= end (u8-vec-len src)) (fx<= end 72057594037927935)))
   ;; Accept a prefix width and a value cap in the 61-bit fixnum range.
   (def- int-policy? ((n i64) (max-val i64)) -> bool
-    (and (fx>= n 1) (fx<= n 8) (fx>= max-val 0)
-         (fx<= max-val 1152921504606846975)))
+    (and (fx>= n 1) (fx<= n 8) (fx>= max-val 0) (fx<= max-val 1152921504606846975)))
   ;; Pack an absolute offset and a status kind into one negative fixnum.
   (def- fault ((kind i64) (p i64)) -> i64 (fx- 0 (fx+ (fx* p 16) kind)))
   ;; Extract the public status from a packed fault.
@@ -62,1109 +55,611 @@
   ;; Clear only the declared slot prefix; short vectors never reach here.
   (def- reset ((out !i64-vec) (p i64) (n i64)) -> !i64-vec
     (if (fx= p n) out (reset (i64-vec-set out p -1) (fx+ p 1) n)))
+  ;; Read slot i of an n-slot result, refusing short vectors, bad indices and wide values.
+  (def- slot-ref ((out &i64-vec) (i i64) (n i64)) -> i64
+    (cond ((or (fx< (i64-vec-len out) n) (fx< i 0) (fx>= i n)) -1)
+      ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976) 2305843009213693951)
+        (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0)))) (if (fixnump v) v -1))) (t -1)))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-int-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 4) (fx< i 0) (fx>= i 4)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-int-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 4))
   ;; Mask with 2^n - 1 for a prefix width in 1..8.
   (def- pmask ((n i64)) -> i64 (fx- (fxshl 1 n) 1))
   ;; Walk continuation octets, refusing truncation and cap overflow.
-  (def- int-cont-next ((src &u8-vec) (pos i64) (end i64) (acc i64)
-                       (shift i64) (max-val i64)) -> i64
-    (cond ((fx>= pos end) (fault 2 end))
-          ((fx> shift 60) (fault 3 pos))
-          ((fx> acc max-val) (fault 3 pos))
-          (t (let* ((b (u8-vec-ref src pos)) (chunk (fxand b 127)))
-               (cond ((fx> chunk (fxshr (fx- max-val acc) shift))
-                      (fault 3 pos))
-                     ((fx< b 128) (fx+ pos 1))
-                     (t (int-cont-next src (fx+ pos 1) end
-                                       (fx+ acc (fxshl chunk shift))
-                                       (fx+ shift 7) max-val)))))))
+  (def- int-cont-next ((src &u8-vec) (pos i64) (end i64) (acc i64) (shift i64) (max-val i64)) -> i64
+    (cond ((fx>= pos end) (fault 2 end)) ((fx> shift 60) (fault 3 pos)) ((fx> acc max-val) (fault 3 pos))
+      (t (let* ((b (u8-vec-ref src pos)) (chunk (fxand b 127)))
+          (cond ((fx> chunk (fxshr (fx- max-val acc) shift)) (fault 3 pos)) ((fx< b 128) (fx+ pos 1))
+            (t (int-cont-next src (fx+ pos 1) end (fx+ acc (fxshl chunk shift)) (fx+ shift 7) max-val)))))))
   ;; Validate one prefixed integer and publish the next byte offset.
-  (def- int-next-packed ((src &u8-vec) (start i64) (end i64) (n i64)
-                         (max-val i64)) -> i64
+  (def- int-next-packed ((src &u8-vec) (start i64) (end i64) (n i64) (max-val i64)) -> i64
     (let ((v (fxand (u8-vec-ref src start) (pmask n))))
-      (cond ((fx< v (pmask n))
-             (if (fx> v max-val) (fault 3 start) (fx+ start 1)))
-            ((fx> (pmask n) max-val)
-             (if (fx>= (fx+ start 1) end) (fault 2 end)
-               (fault 3 (fx+ start 1))))
-            (t (int-cont-next src (fx+ start 1) end (pmask n) 0 max-val)))))
+      (cond ((fx< v (pmask n)) (if (fx> v max-val) (fault 3 start) (fx+ start 1)))
+        ((fx> (pmask n) max-val) (if (fx>= (fx+ start 1) end) (fault 2 end) (fault 3 (fx+ start 1))))
+        (t (int-cont-next src (fx+ start 1) end (pmask n) 0 max-val)))))
   ;; Recompute the value of a previously validated prefixed integer.
   (def- int-value-cont ((src &u8-vec) (pos i64) (acc i64) (shift i64)) -> i64
     (let ((b (u8-vec-ref src pos)))
       (if (fx< b 128) (fx+ acc (fxshl (fxand b 127) shift))
-        (int-value-cont src (fx+ pos 1)
-                        (fx+ acc (fxshl (fxand b 127) shift))
-                        (fx+ shift 7)))))
+        (int-value-cont src (fx+ pos 1) (fx+ acc (fxshl (fxand b 127) shift)) (fx+ shift 7)))))
   ;; Decode the value of a previously validated prefixed integer.
   (def- int-value ((src &u8-vec) (start i64) (n i64)) -> i64
     (let ((v (fxand (u8-vec-ref src start) (pmask n))))
-      (if (fx< v (pmask n)) v
-        (int-value-cont src (fx+ start 1) (pmask n) 0))))
-  ;; Fill an integer failure with only the count and offset slots.
-  (def- int-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 rc) 1 -1)
-                              2 -1) 3 off))
+      (if (fx< v (pmask n)) v (int-value-cont src (fx+ start 1) (pmask n) 0))))
+  ;; Fill a 4-slot failure with only rc and the tail offset retained.
+  (def- fault4 ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 rc) 1 -1) 2 -1) 3 off))
   ;; Fill an integer success with value, next offset and tail offset.
   (def- int-ok ((out !i64-vec) (value i64) (next i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 0) 1 value)
-                              2 next) 3 next))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 0) 1 value) 2 next) 3 next))
   ;; Decode one prefixed integer; slots are rc, value, next, err offset.
-  (def qpack-int-decode-range ((src &u8-vec) (start i64) (end i64)
-                               (n i64) (max-val i64)
-                               (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 4) out
-      (let (((m !i64-vec) (reset out 0 4)))
-        (cond ((not (and (span? src start end) (int-policy? n max-val)))
-               (int-fault m -1 -1))
-              ((fx>= start end) (int-fault m -2 end))
-              (t (let ((r (int-next-packed src start end n max-val)))
-                   (if (fx< r 0) (int-fault m (status r) (offset r))
-                     (int-ok m (int-value src start n) r))))))))
+  (def qpack-int-decode-range ((src &u8-vec) (start i64) (end i64) (n i64) (max-val i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4) out (let (((m !i64-vec) (reset out 0 4)))
+        (cond ((not (and (span? src start end) (int-policy? n max-val))) (fault4 m -1 -1))
+          ((fx>= start end) (fault4 m -2 end)) (t (let ((r (int-next-packed src start end n max-val)))
+              (if (fx< r 0) (fault4 m (status r) (offset r)) (int-ok m (int-value src start n) r))))))))
   ;; Count continuation octets for the remainder of one integer.
   (def- int-size-cont ((rem i64) (size i64)) -> i64
-    (if (fx< rem 128) (fx+ size 1)
-      (int-size-cont (fx/ rem 128) (fx+ size 1))))
+    (if (fx< rem 128) (fx+ size 1) (int-size-cont (fx/ rem 128) (fx+ size 1))))
   ;; Exact wire length of one prefixed integer, or -1 when invalid.
   (def qpack-int-wire-size ((n i64) (value i64)) -> i64
-    (cond ((not (int-policy? n value)) -1)
-          ((fx< value (pmask n)) 1)
-          (t (int-size-cont (fx- value (pmask n)) 1))))
+    (cond ((not (int-policy? n value)) -1) ((fx< value (pmask n)) 1) (t (int-size-cont (fx- value (pmask n)) 1))))
   ;; Accept a destination window [wp, dlen) inside dst.
   (def- enc-window? ((dst &u8-vec) (wp i64) (dlen i64)) -> bool
     (and (fx>= wp 0) (fx>= dlen wp) (fx<= dlen (u8-vec-len dst))))
   ;; Write continuation octets least-significant first, tail recursively.
   (def- put-int-cont ((dst !u8-vec) (wp i64) (rem i64) (count i64)) -> !u8-vec
-    (if (fx= count 0) dst
-      (let* ((lo (fxmod rem 128))
-             (b (if (fx= count 1) lo (fx+ lo 128))))
-        (put-int-cont (u8-vec-set dst wp b) (fx+ wp 1) (fx/ rem 128)
-                      (fx- count 1)))))
+    (if (fx= count 0) dst (let* ((lo (fxmod rem 128)) (b (if (fx= count 1) lo (fx+ lo 128))))
+        (put-int-cont (u8-vec-set dst wp b) (fx+ wp 1) (fx/ rem 128) (fx- count 1)))))
   ;; Encode one prefixed integer, or leave dst untouched when it refuses.
-  (def qpack-int-encode-into ((dst !u8-vec) (wp i64) (dlen i64)
-                              (prefix-bits i64) (n i64)
-                              (value i64)) -> !u8-vec
+  (def qpack-int-encode-into ((dst !u8-vec) (wp i64) (dlen i64) (prefix-bits i64) (n i64) (value i64)) -> !u8-vec
     (let ((size (qpack-int-wire-size n value)))
-      (if (or (not (enc-window? dst wp dlen)) (fx< size 1)
-              (fx> size (fx- dlen wp)) (fx< prefix-bits 0)
-              (fx> prefix-bits 255))
-        dst
-        (let* ((mask (pmask n)) (mod (fx+ mask 1))
-               (hi (fx* (fx/ prefix-bits mod) mod)))
+      (if (or (not (enc-window? dst wp dlen)) (fx< size 1) (fx> size (fx- dlen wp)) (fx< prefix-bits 0)
+          (fx> prefix-bits 255)) dst (let* ((mask (pmask n)) (mod (fx+ mask 1)) (hi (fx* (fx/ prefix-bits mod) mod)))
           (if (fx< value mask) (u8-vec-set dst wp (fx+ hi value))
-            (put-int-cont (u8-vec-set dst wp (fx+ hi mask)) (fx+ wp 1)
-                          (fx- value mask) (fx- size 1)))))))
+            (put-int-cont (u8-vec-set dst wp (fx+ hi mask)) (fx+ wp 1) (fx- value mask) (fx- size 1)))))))
   ;; Accept a string width, length cap and check mode in 0..2.
   (def- str-policy? ((n i64) (max-len i64) (check i64)) -> bool
-    (and (fx>= n 1) (fx<= n 8) (fx>= max-len 0)
-         (fx<= max-len 72057594037927935) (fx>= check 0)
-         (fx<= check 2)))
+    (and (fx>= n 1) (fx<= n 8) (fx>= max-len 0) (fx<= max-len 72057594037927935) (fx>= check 0) (fx<= check 2)))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-str-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 6) (fx< i 0) (fx>= i 6)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-str-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 6))
   ;; Lowercase token bytes: digits, lowercase letters and token symbols.
   (def- lower-tchar? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122))
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
-        (fx= b 96) (fx= b 124) (fx= b 126)))
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122)) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37)
+      (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124)
+      (fx= b 126)))
   ;; Field value bytes: space, tab and visible ASCII through tilde.
-  (def- field-value-byte? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)
-        (and (fx>= b 33) (fx<= b 126))))
-  ;; Expand to a 124-entry table for the short codes, computed at
-  ;; compile time from huff-canon-syms: the 5, 6 and 7 bit codes hold
-  ;; 10, 26 and 32 symbols, and an entry at twice the next 7 input bits
-  ;; packs (bits << 8) | sym as a little-endian u16.
+  (def- field-value-byte? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (and (fx>= b 33) (fx<= b 126))))
+  ;; Expand to a 124-entry table for the short codes, computed at compile time from huff-canon-syms: the 5, 6 and 7
+  ;; bit codes hold 10, 26 and 32 symbols, and an entry at twice the next 7 input bits packs (bits << 8) | sym as a
+  ;; little-endian u16.
   (defmacro huff-c7-tbl ()
-    (let ((go (lambda (me c acc)
-                (if (< c 0) acc
-                  (let* ((bl (cond ((< c 40) 5) ((< c 92) 6) (t 7)))
-                         (rank (cond ((< c 40) (fxshr c 2))
-                                     ((< c 92) (- (fxshr c 1) 10))
-                                     (t (- c 56))))
-                         (e (+ (* bl 256) (byte (rfc/huff-canon-syms) rank))))
-                    (me me (- c 1)
-                        (cons (bytes-byte (fxand e 255))
-                              (cons (bytes-byte (fxshr e 8)) acc))))))))
+    (let ((go (lambda (me c acc) (if (< c 0) acc (let* ((bl (cond ((< c 40) 5) ((< c 92) 6) (t 7)))
+                  (rank (cond ((< c 40) (fxshr c 2)) ((< c 92) (- (fxshr c 1) 10)) (t (- c 56))))
+                  (e (+ (* bl 256) (byte (rfc/huff-canon-syms) rank))))
+                (me me (- c 1) (cons (bytes-byte (fxand e 255)) (cons (bytes-byte (fxshr e 8)) acc))))))))
       (bytes-concat (go go 123 nil))))
-  ;; Decode one short symbol from its next 7 bits, below 124, as
-  ;; (bits << 8) | sym, with one table load.
-  (def- huff-short ((c7 i64)) -> i64
-    (bytes-u16-at (huff-c7-tbl) (fxshl c7 1)))
-  ;; Decode one symbol from the next 30 bits, or -1 for end of stream.
-  ;; The shipped huff-canon-sym covers every code past the short range.
+  ;; Decode one short symbol from its next 7 bits, below 124, as (bits << 8) | sym, with one table load.
+  (def- huff-short ((c7 i64)) -> i64 (bytes-u16-at (huff-c7-tbl) (fxshl c7 1)))
+  ;; Decode one symbol from the next 30 bits, or -1 for end of stream. The shipped huff-canon-sym covers every code
+  ;; past the short range.
   (def- huff-sym30 ((c30 i64)) -> i64
-    (let ((c7 (fxshr c30 23)))
-      (if (fx>= c7 124) (rfc/huff-canon-sym c30) (huff-short c7))))
+    (let ((c7 (fxshr c30 23))) (if (fx>= c7 124) (rfc/huff-canon-sym c30) (huff-short c7))))
   ;; Load the last payload bytes, at most seven, as one big-endian value.
   (def- huff-tail-bytes ((src &u8-vec) (p i64) (end i64) (acc i64)) -> i64
-    (if (fx>= p end) acc
-      (huff-tail-bytes src (fx+ p 1) end
-                       (fxor (fxshl acc 8) (u8-vec-ref src p)))))
-  ;; The next 30 tail bits at bitpos, zero-filled past the payload end.
-  ;; The load reads only bytes inside the payload, so nothing past the
-  ;; slice can leak in.
+    (if (fx>= p end) acc (huff-tail-bytes src (fx+ p 1) end (fxor (fxshl acc 8) (u8-vec-ref src p)))))
+  ;; The next 30 tail bits at bitpos, zero-filled past the payload end. The load reads only bytes inside the payload,
+  ;; so nothing past the slice can leak in.
   (def- huff-window ((src &u8-vec) (ps i64) (pend i64) (bitpos i64)) -> i64
-    (let* ((pos (fx+ ps (fxshr bitpos 3))) (off (fxand bitpos 7))
-           (bits (fxshl (fx- pend pos) 3))
-           (w (u64-shl (huff-tail-bytes src pos pend 0) off)))
-      (rfc/huff-u64-fx
-       (if (fx>= bits 30) (u64-shr w (fx- bits 30))
-         (u64-shl w (fx- 30 bits)))
-       1073741823)))
-  ;; Finish a Huffman string once padding is known good. A strict name
-  ;; needs a byte beyond a lone colon, and a strict value must not end
-  ;; in space or tab, which faults at the last symbol.
-  (def- huff-finish ((ps i64) (count i64) (check i64) (last i64)
-                     (lbit i64)) -> i64
-    (cond ((and (fx= check 1)
-                (or (fx= count 0)
-                    (and (fx= last 58) (fx= count 1))))
-           (fault 10 ps))
-          ((and (fx= check 2) (fx> count 0)
-                (or (fx= last 32) (fx= last 9)))
-           (fault 10 (fx+ ps (fxshr lbit 3))))
-          (t count)))
-  ;; Accept one decoded byte under the strict rules raw literals use. A
-  ;; name allows a colon only at index 0, and every later index must be a
-  ;; lowercase token byte whatever came first. A value must not open
-  ;; with space or tab.
+    (let* ((pos (fx+ ps (fxshr bitpos 3))) (off (fxand bitpos 7)) (bits (fxshl (fx- pend pos) 3))
+        (w (u64-shl (huff-tail-bytes src pos pend 0) off)))
+      (rfc/huff-u64-fx (if (fx>= bits 30) (u64-shr w (fx- bits 30)) (u64-shl w (fx- 30 bits))) 1073741823)))
+  ;; Finish a Huffman string once padding is known good. A strict name needs a byte beyond a lone colon, and a strict
+  ;; value must not end in space or tab, which faults at the last symbol.
+  (def- huff-finish ((ps i64) (count i64) (check i64) (last i64) (lbit i64)) -> i64
+    (cond ((and (fx= check 1) (or (fx= count 0) (and (fx= last 58) (fx= count 1)))) (fault 10 ps))
+      ((and (fx= check 2) (fx> count 0) (or (fx= last 32) (fx= last 9))) (fault 10 (fx+ ps (fxshr lbit 3))))
+      (t count)))
+  ;; Accept one decoded byte under the strict rules raw literals use. A name allows a colon only at index 0, and every
+  ;; later index must be a lowercase token byte whatever came first. A value must not open with space or tab.
   (def- huff-byte-ok? ((sym i64) (check i64) (count i64)) -> bool
-    (cond ((fx= check 1)
-           (if (fx= count 0) (or (fx= sym 58) (lower-tchar? sym))
-             (lower-tchar? sym)))
-          ((fx= check 2)
-           (and (field-value-byte? sym)
-                (or (fx> count 0)
-                    (not (or (fx= sym 32) (fx= sym 9))))))
-          (t t)))
-  ;; Consume symbols from one 56-bit window holding only real payload
-  ;; bits, used of which are gone. A short symbol needs 7 bits still in
-  ;; the window and a long one needs 30, so the loop hands back to the
-  ;; general walk for a fresh load rather than guess at missing bits.
-  ;; Every symbol here fits the payload, which keeps the cap and strict
-  ;; checks in exactly the order the tail walk applies them.
-  (def- huff-bulk ((src &u8-vec) (ps i64) (pend i64) (total i64)
-                   (bitpos i64) (count i64) (max-len i64) (check i64)
-                   (own i64) (last i64) (lbit i64) (w i64)
-                   (used i64)) -> i64
+    (cond ((fx= check 1) (if (fx= count 0) (or (fx= sym 58) (lower-tchar? sym)) (lower-tchar? sym)))
+      ((fx= check 2) (and (field-value-byte? sym) (or (fx> count 0) (not (or (fx= sym 32) (fx= sym 9)))))) (t t)))
+  ;; Consume symbols from one 56-bit window holding only real payload bits, used of which are gone. A short symbol
+  ;; needs 7 bits still in the window and a long one needs 30, so the loop hands back to the general walk for a fresh
+  ;; load rather than guess at missing bits. Every symbol here fits the payload, which keeps the cap and strict checks
+  ;; in exactly the order the tail walk applies them.
+  (def- huff-bulk
+    ((src &u8-vec) (ps i64) (pend i64) (total i64) (bitpos i64) (count i64) (max-len i64) (check i64) (own i64)
+      (last i64) (lbit i64) (w i64) (used i64)) -> i64
     (let ((c7 (fxshr w 49)))
-      (cond
-        ((or (fx> used 49) (and (fx>= c7 124) (fx> used 26)))
-         (huff-validate-loop src ps pend total bitpos count max-len check
-                             own last lbit))
-        (t (let* ((el (if (fx>= c7 124) (rfc/huff-canon-sym (fxshr w 26))
-                        (huff-short c7)))
-                  (bl (fxshr el 8)))
-             (cond
-               ((fx< el 0)
-                (fault 8 (fx+ ps (fxshr (fx+ bitpos 30) 3))))
-               ((fx> (fx+ count 1) max-len) (fault 9 own))
-               ((not (huff-byte-ok? (fxand el 255) check count))
-                (fault 10 (fx+ ps (fxshr bitpos 3))))
-               (t (huff-bulk src ps pend total (fx+ bitpos bl)
-                             (fx+ count 1) max-len check own
-                             (fxand el 255) bitpos
-                             (fxand (fxshl w bl) 72057594037927935)
-                             (fx+ used bl)))))))))
-  ;; Fold the Huffman payload in one pass, trying a symbol before the
-  ;; end-of-stream padding. Eight payload bytes take one wide load into
-  ;; the bulk loop, and the short tail settles padding, end of stream
-  ;; and symbols that no longer fit. The pass returns the decoded count
-  ;; itself, so no caller walks the payload again for the length.
-  (def- huff-validate-loop ((src &u8-vec) (ps i64) (pend i64) (total i64)
-                            (bitpos i64) (count i64) (max-len i64)
-                            (check i64) (own i64) (last i64)
-                            (lbit i64)) -> i64
+      (cond ((or (fx> used 49) (and (fx>= c7 124) (fx> used 26)))
+          (huff-validate-loop src ps pend total bitpos count max-len check own last lbit))
+        (t (let* ((el (if (fx>= c7 124) (rfc/huff-canon-sym (fxshr w 26)) (huff-short c7))) (bl (fxshr el 8)))
+            (cond ((fx< el 0) (fault 8 (fx+ ps (fxshr (fx+ bitpos 30) 3))))
+              ((fx> (fx+ count 1) max-len) (fault 9 own))
+              ((not (huff-byte-ok? (fxand el 255) check count)) (fault 10 (fx+ ps (fxshr bitpos 3))))
+              (t (huff-bulk src ps pend total (fx+ bitpos bl) (fx+ count 1) max-len check own (fxand el 255) bitpos
+                  (fxand (fxshl w bl) 72057594037927935) (fx+ used bl)))))))))
+  ;; Fold the Huffman payload in one pass, trying a symbol before the end-of-stream padding. Eight payload bytes take
+  ;; one wide load into the bulk loop, and the short tail settles padding, end of stream and symbols that no longer
+  ;; fit. The pass returns the decoded count itself, so no caller walks the payload again for the length.
+  (def- huff-validate-loop
+    ((src &u8-vec) (ps i64) (pend i64) (total i64) (bitpos i64) (count i64) (max-len i64) (check i64) (own i64)
+      (last i64) (lbit i64)) -> i64
     (let ((rem (fx- total bitpos)))
-      (cond
-        ((fx= rem 0) (huff-finish ps count check last lbit))
-        ((fx>= (fx- pend (fx+ ps (fxshr bitpos 3))) 8)
-         (huff-bulk src ps pend total bitpos count max-len check own last
-                    lbit
-                    (rfc/huff-u64-fx
-                     (u64-shr
-                      (u64-shl
-                       (u64-bswap
-                        (u8-vec-u64-at src (fx+ ps (fxshr bitpos 3))))
-                       (fxand bitpos 7))
-                      8)
-                     72057594037927935)
-                    0))
-        (t (let* ((c30 (huff-window src ps pend bitpos))
-                  (el (if (fx>= rem 5) (huff-sym30 c30) -1))
-                  (bl (fxshr el 8)))
-             (cond
-               ((and (fx< el 0) (fx>= rem 30))
-                (fault 8 (fx+ ps (fxshr (fx+ bitpos 30) 3))))
-               ((or (fx< el 0) (fx> bl rem))
-                (if (and (fx<= rem 7)
-                         (fx= (fxshr c30 (fx- 30 rem))
-                              (fx- (fxshl 1 rem) 1)))
-                  (huff-finish ps count check last lbit)
-                  (fault 8 pend)))
-               ((fx> (fx+ count 1) max-len) (fault 9 own))
-               ((not (huff-byte-ok? (fxand el 255) check count))
-                (fault 10 (fx+ ps (fxshr bitpos 3))))
-               (t (huff-validate-loop
-                   src ps pend total (fx+ bitpos bl) (fx+ count 1)
-                   max-len check own (fxand el 255) bitpos))))))))
+      (cond ((fx= rem 0) (huff-finish ps count check last lbit)) ((fx>= (fx- pend (fx+ ps (fxshr bitpos 3))) 8)
+          (huff-bulk src ps pend total bitpos count max-len check own last lbit (rfc/huff-u64-fx
+              (u64-shr (u64-shl (u64-bswap (u8-vec-u64-at src (fx+ ps (fxshr bitpos 3)))) (fxand bitpos 7)) 8)
+              72057594037927935) 0))
+        (t (let* ((c30 (huff-window src ps pend bitpos)) (el (if (fx>= rem 5) (huff-sym30 c30) -1)) (bl (fxshr el 8)))
+            (cond ((and (fx< el 0) (fx>= rem 30)) (fault 8 (fx+ ps (fxshr (fx+ bitpos 30) 3))))
+              ((or (fx< el 0) (fx> bl rem))
+                (if (and (fx<= rem 7) (fx= (fxshr c30 (fx- 30 rem)) (fx- (fxshl 1 rem) 1)))
+                  (huff-finish ps count check last lbit) (fault 8 pend))) ((fx> (fx+ count 1) max-len) (fault 9 own))
+              ((not (huff-byte-ok? (fxand el 255) check count)) (fault 10 (fx+ ps (fxshr bitpos 3))))
+              (t (huff-validate-loop src ps pend total (fx+ bitpos bl) (fx+ count 1) max-len check own (fxand el 255)
+                  bitpos))))))))
   ;; Validate a Huffman payload, returning the decoded count or a fault.
-  (def- huff-validate ((src &u8-vec) (ps i64) (plen i64) (max-len i64)
-                       (check i64) (own i64)) -> i64
-    (huff-validate-loop src ps (fx+ ps plen) (fxshl plen 3) 0 0 max-len
-                        check own -1 0))
+  (def- huff-validate ((src &u8-vec) (ps i64) (plen i64) (max-len i64) (check i64) (own i64)) -> i64
+    (huff-validate-loop src ps (fx+ ps plen) (fxshl plen 3) 0 0 max-len check own -1 0))
   ;; Scan raw field values, faulting at the first illegal byte.
   (def- raw-scan ((src &u8-vec) (p i64) (end i64)) -> i64
-    (cond ((fx>= p end) p)
-          ((field-value-byte? (u8-vec-ref src p))
-           (raw-scan src (fx+ p 1) end))
-          (t (fault 10 p))))
+    (cond ((fx>= p end) p) ((field-value-byte? (u8-vec-ref src p)) (raw-scan src (fx+ p 1) end)) (t (fault 10 p))))
   ;; Scan raw names after a leading-colon check has been decided.
   (def- raw-name-tail ((src &u8-vec) (p i64) (end i64)) -> i64
-    (cond ((fx>= p end) end)
-          ((lower-tchar? (u8-vec-ref src p))
-           (raw-name-tail src (fx+ p 1) end))
-          (t (fault 10 p))))
+    (cond ((fx>= p end) end) ((lower-tchar? (u8-vec-ref src p)) (raw-name-tail src (fx+ p 1) end)) (t (fault 10 p))))
   ;; Scan raw strict names, allowing one leading pseudo-header colon.
   (def- raw-name-scan ((src &u8-vec) (p i64) (end i64)) -> i64
     (cond ((fx>= p end) (fault 10 p))
-          ((fx= (u8-vec-ref src p) 58)
-           (if (fx= end (fx+ p 1)) (fault 10 p)
-             (raw-name-tail src (fx+ p 1) end)))
-          (t (raw-name-tail src p end))))
-  ;; Scan one raw strict value: no leading space or tab, no illegal
-  ;; byte, and no trailing space or tab. The empty value passes.
+      ((fx= (u8-vec-ref src p) 58) (if (fx= end (fx+ p 1)) (fault 10 p) (raw-name-tail src (fx+ p 1) end)))
+      (t (raw-name-tail src p end))))
+  ;; Scan one raw strict value: no leading space or tab, no illegal byte, and no trailing space or tab. The empty
+  ;; value passes.
   (def- raw-value-scan ((src &u8-vec) (p i64) (end i64)) -> i64
-    (cond ((fx>= p end) end)
-          ((or (fx= (u8-vec-ref src p) 32) (fx= (u8-vec-ref src p) 9))
-           (fault 10 p))
-          (t (let ((r (raw-scan src p end)))
-               (cond ((fx< r 0) r)
-                     ((or (fx= (u8-vec-ref src (fx- end 1)) 32)
-                          (fx= (u8-vec-ref src (fx- end 1)) 9))
-                      (fault 10 (fx- end 1)))
-                     (t end))))))
-  ;; Check one string payload once, returning its decoded length or a
-  ;; fault. Callers already know where the payload ends on the wire, so
-  ;; the length is the only thing a second walk could have added.
-  (def- payload-decoded ((src &u8-vec) (start i64) (pstart i64)
-                         (end i64) (h i64) (wire-len i64)
-                         (max-len i64) (check i64)) -> i64
-    (cond ((fx= h 0)
-           (cond ((fx> wire-len max-len) (fault 9 start))
-                 ((fx> wire-len (fx- end pstart)) (fault 2 end))
-                 ((fx= check 0) wire-len)
-                 ((fx= check 1)
-                  (if (fx= wire-len 0) (fault 10 pstart)
-                    (let ((r (raw-name-scan src pstart
-                                            (fx+ pstart wire-len))))
-                      (if (fx< r 0) r wire-len))))
-                 (t (let ((r (raw-value-scan src pstart
-                                             (fx+ pstart wire-len))))
-                      (if (fx< r 0) r wire-len)))))
-          ((fx> wire-len (fx- end pstart)) (fault 2 end))
-          (t (huff-validate src pstart wire-len max-len check start))))
+    (cond ((fx>= p end) end) ((or (fx= (u8-vec-ref src p) 32) (fx= (u8-vec-ref src p) 9)) (fault 10 p))
+      (t (let ((r (raw-scan src p end)))
+          (cond ((fx< r 0) r)
+            ((or (fx= (u8-vec-ref src (fx- end 1)) 32) (fx= (u8-vec-ref src (fx- end 1)) 9)) (fault 10 (fx- end 1)))
+            (t end))))))
+  ;; Check one string payload once, returning its decoded length or a fault. Callers already know where the payload
+  ;; ends on the wire, so the length is the only thing a second walk could have added.
+  (def- payload-decoded
+    ((src &u8-vec) (start i64) (pstart i64) (end i64) (h i64) (wire-len i64) (max-len i64) (check i64)) -> i64
+    (cond ((fx= h 0) (cond ((fx> wire-len max-len) (fault 9 start)) ((fx> wire-len (fx- end pstart)) (fault 2 end))
+          ((fx= check 0) wire-len) ((fx= check 1) (if (fx= wire-len 0) (fault 10 pstart)
+              (let ((r (raw-name-scan src pstart (fx+ pstart wire-len)))) (if (fx< r 0) r wire-len))))
+          (t (let ((r (raw-value-scan src pstart (fx+ pstart wire-len)))) (if (fx< r 0) r wire-len)))))
+      ((fx> wire-len (fx- end pstart)) (fault 2 end)) (t (huff-validate src pstart wire-len max-len check start))))
   ;; Advance past one string payload, checking caps and strict rules.
-  (def- payload-next-packed ((src &u8-vec) (start i64) (pstart i64)
-                             (end i64) (h i64) (wire-len i64)
-                             (max-len i64) (check i64)) -> i64
-    (let ((r (payload-decoded src start pstart end h wire-len max-len
-                              check)))
+  (def- payload-next-packed
+    ((src &u8-vec) (start i64) (pstart i64) (end i64) (h i64) (wire-len i64) (max-len i64) (check i64)) -> i64
+    (let ((r (payload-decoded src start pstart end h wire-len max-len check)))
       (if (fx< r 0) r (fx+ pstart wire-len))))
   ;; Advance past one prefixed string literal with its length integer.
-  (def- str-next-packed ((src &u8-vec) (start i64) (end i64) (n i64)
-                         (max-len i64) (check i64)) -> i64
-    (let* ((b0 (u8-vec-ref src start))
-           (h (fxand (fxshr b0 n) 1))
-           (r (int-next-packed src start end n 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            (t (let ((wire-len (int-value src start n)))
-                 (payload-next-packed src start r end h wire-len max-len
-                                      check))))))
-  ;; Fill a string failure with only the tail offset retained.
-  (def- str-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                    (i64-vec-set (i64-vec-set out 0 rc) 1 -1) 2 -1) 3 -1)
-                  4 off) 5 -1))
+  (def- str-next-packed ((src &u8-vec) (start i64) (end i64) (n i64) (max-len i64) (check i64)) -> i64
+    (let* ((b0 (u8-vec-ref src start)) (h (fxand (fxshr b0 n) 1))
+        (r (int-next-packed src start end n 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) (t (let ((wire-len (int-value src start n)))
+            (payload-next-packed src start r end h wire-len max-len check))))))
+  ;; Fill a 6-slot failure with only rc and the tail offset retained.
+  (def- fault6 ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 rc) 1 -1) 2 -1) 3 -1) 4 off) 5
+      -1))
   ;; Fill a string success with payload span, decoded length and next.
-  (def- str-ok ((out !i64-vec) (ps i64) (pe i64) (dl i64)
-                (next i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                    (i64-vec-set (i64-vec-set out 0 0) 1 ps) 2 pe) 3 dl)
-                  4 next) 5 next))
-  ;; Validate one string literal in a single payload pass; slots are
-  ;; rc, start, end, len, err, next. The decoded length comes straight
-  ;; from that pass, for Huffman and raw strings alike.
-  (def qpack-str-validate-range ((src &u8-vec) (start i64) (end i64)
-                                 (n i64) (max-len i64) (check i64)
-                                 (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 6) out
-      (let (((m !i64-vec) (reset out 0 6)))
-        (cond ((not (and (span? src start end)
-                         (str-policy? n max-len check)))
-               (str-fault m -1 -1))
-              ((fx>= start end) (str-fault m -2 end))
-              (t (let* ((b0 (u8-vec-ref src start))
-                        (h (fxand (fxshr b0 n) 1))
-                        (r (int-next-packed src start end n
-                                            1152921504606846975)))
-                   (if (fx< r 0) (str-fault m (status r) (offset r))
-                     (let* ((wire-len (int-value src start n))
-                            (dl (payload-decoded src start r end h
-                                                 wire-len max-len check)))
-                       (if (fx< dl 0)
-                         (str-fault m (status dl) (offset dl))
-                         (str-ok m r (fx+ r wire-len) dl
-                                 (fx+ r wire-len)))))))))))
+  (def- str-ok ((out !i64-vec) (ps i64) (pe i64) (dl i64) (next i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 0) 1 ps) 2 pe) 3 dl) 4 next) 5
+      next))
+  ;; Validate one string literal in a single payload pass; slots are rc, start, end, len, err, next. The decoded
+  ;; length comes straight from that pass, for Huffman and raw strings alike.
+  (def qpack-str-validate-range ((src &u8-vec) (start i64) (end i64) (n i64) (max-len i64) (check i64) (out !i64-vec))
+    -> !i64-vec
+    (if (fx< (i64-vec-len out) 6) out (let (((m !i64-vec) (reset out 0 6)))
+        (cond ((not (and (span? src start end) (str-policy? n max-len check))) (fault6 m -1 -1))
+          ((fx>= start end) (fault6 m -2 end)) (t (let* ((b0 (u8-vec-ref src start)) (h (fxand (fxshr b0 n) 1))
+                (r (int-next-packed src start end n 1152921504606846975)))
+              (if (fx< r 0) (fault6 m (status r) (offset r)) (let*
+                  ((wire-len (int-value src start n)) (dl (payload-decoded src start r end h wire-len max-len check)))
+                  (if (fx< dl 0) (fault6 m (status dl) (offset dl))
+                    (str-ok m r (fx+ r wire-len) dl (fx+ r wire-len)))))))))))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-section-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 6) (fx< i 0) (fx>= i 6)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-section-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 6))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-field-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 12) (fx< i 0) (fx>= i 12)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-field-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 12))
   ;; Accept static indices 0..98 only under the static flag.
-  (def- static-ok? ((idx i64) (t-flag i64)) -> bool
-    (or (not (fx= t-flag 1)) (and (fx>= idx 0) (fx<= idx 98))))
+  (def- static-ok? ((idx i64) (t-flag i64)) -> bool (or (not (fx= t-flag 1)) (and (fx>= idx 0) (fx<= idx 98))))
   ;; Accept a relative index whose absolute entry precedes Required count.
   (def- dyn-rel-ok? ((idx i64) (ric i64) (base i64)) -> bool
-    (and (fx> ric 0) (fx< idx base)
-         (fx< (fx- (fx- base 1) idx) ric)
-         (fx>= (fx- (fx- base 1) idx) 0)))
+    (and (fx> ric 0) (fx< idx base) (fx< (fx- (fx- base 1) idx) ric) (fx>= (fx- (fx- base 1) idx) 0)))
   ;; Accept a post-base index with overflow-safe bounds against ric.
-  (def- post-ok? ((idx i64) (ric i64) (base i64)) -> bool
-    (and (fx> ric base) (fx< idx (fx- ric base))))
+  (def- post-ok? ((idx i64) (ric i64) (base i64)) -> bool (and (fx> ric base) (fx< idx (fx- ric base))))
   ;; Select the strict check: none, names, or values.
-  (def- check-for ((strict-http bool) (is-name bool)) -> i64
-    (cond ((not strict-http) 0) (is-name 1) (t 2)))
+  (def- check-for ((strict-http bool) (is-name bool)) -> i64 (cond ((not strict-http) 0) (is-name 1) (t 2)))
   ;; Advance past a literal name under the HTTP strict policy.
-  (def- name-next-packed ((src &u8-vec) (name-start i64) (name-len i64)
-                          (end i64) (h i64) (max-str-len i64)
-                          (strict-http bool)) -> i64
-    (payload-next-packed src name-start name-start end h name-len
-                         max-str-len (check-for strict-http t)))
+  (def- name-next-packed
+    ((src &u8-vec) (name-start i64) (name-len i64) (end i64) (h i64) (max-str-len i64) (strict-http bool)) -> i64
+    (payload-next-packed src name-start name-start end h name-len max-str-len (check-for strict-http t)))
   ;; Advance past one string literal field value.
-  (def- value-next-packed ((src &u8-vec) (pos i64) (end i64)
-                           (max-str-len i64) (strict-http bool)) -> i64
+  (def- value-next-packed ((src &u8-vec) (pos i64) (end i64) (max-str-len i64) (strict-http bool)) -> i64
     (cond ((fx>= pos end) (fault 2 end))
-          (t (let ((r (str-next-packed src pos end 7 max-str-len
-                                       (check-for strict-http nil))))
-               (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))))
+      (t (let ((r (str-next-packed src pos end 7 max-str-len (check-for strict-http nil))))
+          (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))))
   ;; Advance past an indexed field line, static or relative dynamic.
-  (def- field-indexed ((src &u8-vec) (pos i64) (end i64) (ric i64)
-                       (base i64) (max-str-len i64)
-                       (strict-http bool)) -> i64
-    (let* ((b0 (u8-vec-ref src pos))
-           (t-flag (fxand (fxshr b0 6) 1))
-           (r (int-next-packed src pos end 6 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            ((fx= t-flag 1)
-             (if (static-ok? (int-value src pos 6) 1) r (fault 4 pos)))
-            ((dyn-rel-ok? (int-value src pos 6) ric base) r)
-            (t (fault 5 pos)))))
-  ;; Advance past a post-base indexed field line.
-  (def- field-post-index ((src &u8-vec) (pos i64) (end i64) (ric i64)
-                          (base i64)) -> i64
-    (let ((r (int-next-packed src pos end 4 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            ((not (fx> ric base)) (fault 6 pos))
-            ((post-ok? (int-value src pos 4) ric base) r)
-            (t (fault 5 pos)))))
-  ;; Advance past a literal with a relative or static name reference.
-  (def- field-lit-nameref ((src &u8-vec) (pos i64) (end i64) (ric i64)
-                           (base i64) (max-str-len i64)
-                           (strict-http bool)) -> i64
-    (let* ((b0 (u8-vec-ref src pos))
-           (t-flag (fxand (fxshr b0 4) 1))
-           (r (int-next-packed src pos end 4 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            ((fx= t-flag 1)
-             (if (not (static-ok? (int-value src pos 4) 1)) (fault 4 pos)
-               (value-next-packed src r end max-str-len strict-http)))
-            ((dyn-rel-ok? (int-value src pos 4) ric base)
-             (value-next-packed src r end max-str-len strict-http))
-            (t (fault 5 pos)))))
-  ;; Advance past a literal with a post-base name reference.
-  (def- field-post-nameref ((src &u8-vec) (pos i64) (end i64) (ric i64)
-                            (base i64) (max-str-len i64)
-                            (strict-http bool)) -> i64
-    (let ((r (int-next-packed src pos end 3 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            ((not (fx> ric base)) (fault 6 pos))
-            ((post-ok? (int-value src pos 3) ric base)
-             (value-next-packed src r end max-str-len strict-http))
-            (t (fault 5 pos)))))
-  ;; Advance past a literal with literal name and value strings.
-  (def- field-lit-literal ((src &u8-vec) (pos i64) (end i64)
-                           (max-str-len i64) (strict-http bool)) -> i64
-    (let* ((b0 (u8-vec-ref src pos)) (h (fxand (fxshr b0 3) 1))
-           (r (int-next-packed src pos end 3 1152921504606846975)))
-      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-            (t (let* ((name-len (int-value src pos 3))
-                      (n (name-next-packed src r name-len end h
-                                           max-str-len strict-http)))
-                 (if (fx< n 0) (if (fx= (status n) 2) (fault 2 end) n)
-                   (value-next-packed src n end max-str-len
-                                      strict-http)))))))
-  ;; Dispatch on the leading pattern bits to the five field line kinds.
-  (def- field-line-next-packed ((src &u8-vec) (pos i64) (end i64)
-                                (ric i64) (base i64) (max-str-len i64)
-                                (strict-http bool)) -> i64
-    (let ((b0 (u8-vec-ref src pos)))
-      (cond ((fx>= b0 128)
-             (field-indexed src pos end ric base max-str-len strict-http))
-            ((fx>= b0 64)
-             (field-lit-nameref src pos end ric base max-str-len
-                                strict-http))
-            ((fx>= b0 32)
-             (field-lit-literal src pos end max-str-len strict-http))
-            ((fx>= b0 16) (field-post-index src pos end ric base))
-            (t (field-post-nameref src pos end ric base max-str-len
-                                   strict-http)))))
-  ;; Fill a field result with rc and the resume position only.
-  (def- field-status ((out !i64-vec) (rc i64) (p i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set out 0 rc) 11 p))
-  ;; Fill the value Huffman flag and payload span of a field cursor.
-  (def- field-value-fill ((out !i64-vec) (src &u8-vec) (vs i64)
-                          (end i64)) -> !i64-vec
-    (let* ((h (fxand (fxshr (u8-vec-ref src vs) 7) 1))
-           (pstart (int-next-packed src vs end 7 1152921504606846975))
-           (wire-len (int-value src vs 7)))
-      (i64-vec-set (i64-vec-set (i64-vec-set out 5 h) 9 pstart)
-                   10 (fx+ pstart wire-len))))
-  ;; Fill an indexed cursor with kind, static flag and table index.
-  (def- field-indexed-cursor ((out !i64-vec) (src &u8-vec) (pos i64)
-                              (next i64) (kind i64)) -> !i64-vec
+  (def- field-indexed ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool))
+    -> i64
     (let* ((b0 (u8-vec-ref src pos)) (t-flag (fxand (fxshr b0 6) 1))
-           (idx (if (fx= kind 0) (int-value src pos 6)
-                  (int-value src pos 4)))
-           ((m !i64-vec) (field-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 kind))
-           ((m2 !i64-vec) (i64-vec-set m1 2 t-flag))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 0))
-           ((m6 !i64-vec) (i64-vec-set m5 6 idx))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1))
-           ((m10 !i64-vec) (i64-vec-set m9 10 -1)))
+        (r (int-next-packed src pos end 6 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
+        ((fx= t-flag 1) (if (static-ok? (int-value src pos 6) 1) r (fault 4 pos)))
+        ((dyn-rel-ok? (int-value src pos 6) ric base) r) (t (fault 5 pos)))))
+  ;; Advance past a post-base indexed field line.
+  (def- field-post-index ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64)) -> i64
+    (let ((r (int-next-packed src pos end 4 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) ((not (fx> ric base)) (fault 6 pos))
+        ((post-ok? (int-value src pos 4) ric base) r) (t (fault 5 pos)))))
+  ;; Advance past a literal with a relative or static name reference.
+  (def- field-lit-nameref
+    ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool)) -> i64
+    (let* ((b0 (u8-vec-ref src pos)) (t-flag (fxand (fxshr b0 4) 1))
+        (r (int-next-packed src pos end 4 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
+        ((fx= t-flag 1) (if (not (static-ok? (int-value src pos 4) 1)) (fault 4 pos)
+            (value-next-packed src r end max-str-len strict-http)))
+        ((dyn-rel-ok? (int-value src pos 4) ric base) (value-next-packed src r end max-str-len strict-http))
+        (t (fault 5 pos)))))
+  ;; Advance past a literal with a post-base name reference.
+  (def- field-post-nameref
+    ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool)) -> i64
+    (let ((r (int-next-packed src pos end 3 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) ((not (fx> ric base)) (fault 6 pos))
+        ((post-ok? (int-value src pos 3) ric base) (value-next-packed src r end max-str-len strict-http))
+        (t (fault 5 pos)))))
+  ;; Advance past a literal with literal name and value strings.
+  (def- field-lit-literal ((src &u8-vec) (pos i64) (end i64) (max-str-len i64) (strict-http bool)) -> i64
+    (let*
+      ((b0 (u8-vec-ref src pos)) (h (fxand (fxshr b0 3) 1)) (r (int-next-packed src pos end 3 1152921504606846975)))
+      (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) (t
+          (let* ((name-len (int-value src pos 3)) (n (name-next-packed src r name-len end h max-str-len strict-http)))
+            (if (fx< n 0) (if (fx= (status n) 2) (fault 2 end) n)
+              (value-next-packed src n end max-str-len strict-http)))))))
+  ;; Dispatch on the leading pattern bits to the five field line kinds.
+  (def- field-line-next-packed
+    ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool)) -> i64
+    (let ((b0 (u8-vec-ref src pos)))
+      (cond ((fx>= b0 128) (field-indexed src pos end ric base max-str-len strict-http))
+        ((fx>= b0 64) (field-lit-nameref src pos end ric base max-str-len strict-http))
+        ((fx>= b0 32) (field-lit-literal src pos end max-str-len strict-http))
+        ((fx>= b0 16) (field-post-index src pos end ric base))
+        (t (field-post-nameref src pos end ric base max-str-len strict-http)))))
+  ;; Fill a result with rc and the resume position at slot idx only.
+  (def- status-at ((out !i64-vec) (idx i64) (rc i64) (p i64)) -> !i64-vec (i64-vec-set (i64-vec-set out 0 rc) idx p))
+  ;; Fill the value Huffman flag and payload span of a field cursor.
+  (def- field-value-fill ((out !i64-vec) (src &u8-vec) (vs i64) (end i64)) -> !i64-vec
+    (let* ((h (fxand (fxshr (u8-vec-ref src vs) 7) 1)) (pstart (int-next-packed src vs end 7 1152921504606846975))
+        (wire-len (int-value src vs 7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set out 5 h) 9 pstart) 10 (fx+ pstart wire-len))))
+  ;; Fill an indexed cursor with kind, static flag and table index.
+  (def- field-indexed-cursor ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (kind i64)) -> !i64-vec
+    (let* ((b0 (u8-vec-ref src pos)) (t-flag (fxand (fxshr b0 6) 1))
+        (idx (if (fx= kind 0) (int-value src pos 6) (int-value src pos 4))) ((m !i64-vec) (status-at out 11 1 next))
+        ((m1 !i64-vec) (i64-vec-set m 1 kind)) ((m2 !i64-vec) (i64-vec-set m1 2 t-flag))
+        ((m3 !i64-vec) (i64-vec-set m2 3 0)) ((m4 !i64-vec) (i64-vec-set m3 4 0)) ((m5 !i64-vec) (i64-vec-set m4 5 0))
+        ((m6 !i64-vec) (i64-vec-set m5 6 idx)) ((m7 !i64-vec) (i64-vec-set m6 7 -1))
+        ((m8 !i64-vec) (i64-vec-set m7 8 -1)) ((m9 !i64-vec) (i64-vec-set m8 9 -1))
+        ((m10 !i64-vec) (i64-vec-set m9 10 -1)))
       m10))
   ;; Fill a name-reference cursor with flags, index and value span.
-  (def- field-nameref-cursor ((out !i64-vec) (src &u8-vec) (pos i64)
-                              (next i64) (kind i64) (end i64)) -> !i64-vec
-    (let* ((b0 (u8-vec-ref src pos)) (n-flag (fxand (fxshr b0 5) 1))
-           (t-flag (fxand (fxshr b0 4) 1))
-           (r (int-next-packed src pos end 4 1152921504606846975))
-           (idx (int-value src pos 4))
-           ((m !i64-vec) (field-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 kind))
-           ((m2 !i64-vec) (i64-vec-set m1 2 t-flag))
-           ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 0))
-           ((m6 !i64-vec) (i64-vec-set m5 6 idx))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1)))
+  (def- field-nameref-cursor ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (kind i64) (end i64)) -> !i64-vec
+    (let* ((b0 (u8-vec-ref src pos)) (n-flag (fxand (fxshr b0 5) 1)) (t-flag (fxand (fxshr b0 4) 1))
+        (r (int-next-packed src pos end 4 1152921504606846975)) (idx (int-value src pos 4))
+        ((m !i64-vec) (status-at out 11 1 next)) ((m1 !i64-vec) (i64-vec-set m 1 kind))
+        ((m2 !i64-vec) (i64-vec-set m1 2 t-flag)) ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
+        ((m4 !i64-vec) (i64-vec-set m3 4 0)) ((m5 !i64-vec) (i64-vec-set m4 5 0))
+        ((m6 !i64-vec) (i64-vec-set m5 6 idx)) ((m7 !i64-vec) (i64-vec-set m6 7 -1))
+        ((m8 !i64-vec) (i64-vec-set m7 8 -1)))
       (field-value-fill m8 src r end)))
   ;; Fill a post-base name-reference cursor with index and value span.
-  (def- field-postnameref-cursor ((out !i64-vec) (src &u8-vec) (pos i64)
-                                  (next i64) (end i64)) -> !i64-vec
+  (def- field-postnameref-cursor ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (end i64)) -> !i64-vec
     (let* ((b0 (u8-vec-ref src pos)) (n-flag (fxand (fxshr b0 3) 1))
-           (r (int-next-packed src pos end 3 1152921504606846975))
-           (idx (int-value src pos 3))
-           ((m !i64-vec) (field-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 3))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 0))
-           ((m6 !i64-vec) (i64-vec-set m5 6 idx))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1)))
+        (r (int-next-packed src pos end 3 1152921504606846975)) (idx (int-value src pos 3))
+        ((m !i64-vec) (status-at out 11 1 next)) ((m1 !i64-vec) (i64-vec-set m 1 3))
+        ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
+        ((m4 !i64-vec) (i64-vec-set m3 4 0)) ((m5 !i64-vec) (i64-vec-set m4 5 0))
+        ((m6 !i64-vec) (i64-vec-set m5 6 idx)) ((m7 !i64-vec) (i64-vec-set m6 7 -1))
+        ((m8 !i64-vec) (i64-vec-set m7 8 -1)))
       (field-value-fill m8 src r end)))
   ;; Fill a literal-name cursor with name span and value span.
-  (def- field-literal-cursor ((out !i64-vec) (src &u8-vec) (pos i64)
-                              (next i64) (end i64)) -> !i64-vec
-    (let* ((b0 (u8-vec-ref src pos)) (n-flag (fxand (fxshr b0 4) 1))
-           (h (fxand (fxshr b0 3) 1))
-           (r (int-next-packed src pos end 3 1152921504606846975))
-           (name-len (int-value src pos 3))
-           (name-end (fx+ r name-len))
-           ((m !i64-vec) (field-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 4))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
-           ((m4 !i64-vec) (i64-vec-set m3 4 h))
-           ((m5 !i64-vec) (i64-vec-set m4 5 0))
-           ((m6 !i64-vec) (i64-vec-set m5 6 name-len))
-           ((m7 !i64-vec) (i64-vec-set m6 7 r))
-           ((m8 !i64-vec) (i64-vec-set m7 8 name-end)))
+  (def- field-literal-cursor ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (end i64)) -> !i64-vec
+    (let* ((b0 (u8-vec-ref src pos)) (n-flag (fxand (fxshr b0 4) 1)) (h (fxand (fxshr b0 3) 1))
+        (r (int-next-packed src pos end 3 1152921504606846975)) (name-len (int-value src pos 3))
+        (name-end (fx+ r name-len)) ((m !i64-vec) (status-at out 11 1 next)) ((m1 !i64-vec) (i64-vec-set m 1 4))
+        ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 n-flag))
+        ((m4 !i64-vec) (i64-vec-set m3 4 h)) ((m5 !i64-vec) (i64-vec-set m4 5 0))
+        ((m6 !i64-vec) (i64-vec-set m5 6 name-len)) ((m7 !i64-vec) (i64-vec-set m6 7 r))
+        ((m8 !i64-vec) (i64-vec-set m7 8 name-end)))
       (field-value-fill m8 src name-end end)))
   ;; Fill the end-of-section cursor matching the validator tail.
   (def- field-end ((out !i64-vec) (end i64)) -> !i64-vec
-    (let* (((m !i64-vec) (field-status out 0 end))
-           ((m1 !i64-vec) (i64-vec-set m 1 -1))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 0))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1))
-           ((m10 !i64-vec) (i64-vec-set m9 10 -1)))
+    (let* (((m !i64-vec) (status-at out 11 0 end)) ((m1 !i64-vec) (i64-vec-set m 1 -1))
+        ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 0)) ((m4 !i64-vec) (i64-vec-set m3 4 0))
+        ((m5 !i64-vec) (i64-vec-set m4 5 0)) ((m6 !i64-vec) (i64-vec-set m5 6 -1))
+        ((m7 !i64-vec) (i64-vec-set m6 7 -1)) ((m8 !i64-vec) (i64-vec-set m7 8 -1))
+        ((m9 !i64-vec) (i64-vec-set m8 9 -1)) ((m10 !i64-vec) (i64-vec-set m9 10 -1)))
       m10))
-  ;; Iterate one field line; slots are rc, kind, T, N, name-H, value-H,
-  ;; index or name length, name span, value span and next position.
-  (def qpack-field-next-range ((src &u8-vec) (pos i64) (end i64)
-                               (ric i64) (base i64) (max-str-len i64)
-                               (strict-http bool)
-                               (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 12) out
-      (let (((m !i64-vec) (reset out 0 12)))
-        (cond ((not (and (span? src pos end) (fx>= ric 0)
-                         (fx<= ric 1152921504606846975) (fx>= base 0)
-                         (fx<= base 1152921504606846975)
-                         (fx>= max-str-len 0)
-                         (fx<= max-str-len 72057594037927935)))
-               (field-status m -1 -1))
-              ((fx= pos end) (field-end m end))
-              (t (let* ((b0 (u8-vec-ref src pos))
-                        (r (field-line-next-packed src pos end ric base
-                                                  max-str-len strict-http)))
-                   (cond ((fx< r 0) (field-status m (status r) (offset r)))
-                         ((fx>= b0 128)
-                          (field-indexed-cursor m src pos r 0))
-                         ((fx>= b0 64)
-                          (field-nameref-cursor m src pos r 2 end))
-                         ((fx>= b0 32)
-                          (field-literal-cursor m src pos r end))
-                         ((fx>= b0 16)
-                          (field-indexed-cursor m src pos r 1))
-                         (t (field-postnameref-cursor m src pos r
-                                                      end)))))))))
-  ;; Fill a section failure with only the tail offset retained.
-  (def- sec-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                    (i64-vec-set (i64-vec-set out 0 rc) 1 -1) 2 -1) 3 -1)
-                  4 off) 5 -1))
+  ;; Iterate one field line; slots are rc, kind, T, N, name-H, value-H, index or name length, name span, value span
+  ;; and next position.
+  (def qpack-field-next-range
+    ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool) (out !i64-vec))
+    -> !i64-vec
+    (if (fx< (i64-vec-len out) 12) out (let (((m !i64-vec) (reset out 0 12)))
+        (cond ((not (and (span? src pos end) (fx>= ric 0) (fx<= ric 1152921504606846975) (fx>= base 0)
+                (fx<= base 1152921504606846975) (fx>= max-str-len 0) (fx<= max-str-len 72057594037927935)))
+            (status-at m 11 -1 -1)) ((fx= pos end) (field-end m end)) (t (let*
+              ((b0 (u8-vec-ref src pos)) (r (field-line-next-packed src pos end ric base max-str-len strict-http)))
+              (cond ((fx< r 0) (status-at m 11 (status r) (offset r)))
+                ((fx>= b0 128) (field-indexed-cursor m src pos r 0))
+                ((fx>= b0 64) (field-nameref-cursor m src pos r 2 end))
+                ((fx>= b0 32) (field-literal-cursor m src pos r end))
+                ((fx>= b0 16) (field-indexed-cursor m src pos r 1))
+                (t (field-postnameref-cursor m src pos r end)))))))))
   ;; Fill a section success with Required count, Base, count and tail.
-  (def- sec-ok ((out !i64-vec) (ric i64) (base i64) (count i64)
-                (end i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-                    (i64-vec-set (i64-vec-set out 0 0) 1 ric) 2 base)
-                  3 count) 4 end) 5 -1))
+  (def- sec-ok ((out !i64-vec) (ric i64) (base i64) (count i64) (end i64)) -> !i64-vec
+    (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 0) 1 ric) 2 base) 3 count) 4 end) 5 -1))
   ;; Enforce static-only sections or the configured RIC and Base caps.
-  (def- sec-caps-ok? ((ric i64) (base i64) (strict-static bool)
-                      (max-ric i64) (max-base i64)) -> bool
-    (if strict-static (and (fx= ric 0) (fx= base 0))
-      (and (fx<= ric max-ric) (fx<= base max-base))))
+  (def- sec-caps-ok? ((ric i64) (base i64) (strict-static bool) (max-ric i64) (max-base i64)) -> bool
+    (if strict-static (and (fx= ric 0) (fx= base 0)) (and (fx<= ric max-ric) (fx<= base max-base))))
   ;; Reconstruct Required Insert Count per RFC 9204 Section 4.5.1.1.
-  (def- ric-decode ((enc i64) (max-entries i64) (total i64)
-                    (own i64)) -> i64
-    (cond ((fx= enc 0) 0)
-          ((fx= max-entries 0) (fault 7 own))
-          (t (let* ((full (fx* 2 max-entries))
-                    (max-val (fx+ total max-entries))
-                    (max-wrapped (fx* (fx/ max-val full) full))
-                    (r (fx- enc 1))
-                    (rem (fx- max-val max-wrapped)))
-               (cond ((fx> enc full) (fault 7 own))
-                     ((fx> r rem)
-                      (if (fx= max-wrapped 0) (fault 7 own)
-                        (let ((ric (fx+ (fx- max-wrapped full) r)))
-                          (if (fx= ric 0) (fault 7 own) ric))))
-                     (t (let ((ric (fx+ max-wrapped r)))
-                          (if (fx= ric 0) (fault 7 own) ric))))))))
+  (def- ric-decode ((enc i64) (max-entries i64) (total i64) (own i64)) -> i64
+    (cond ((fx= enc 0) 0) ((fx= max-entries 0) (fault 7 own)) (t (let*
+          ((full (fx* 2 max-entries)) (max-val (fx+ total max-entries)) (max-wrapped (fx* (fx/ max-val full) full))
+            (r (fx- enc 1)) (rem (fx- max-val max-wrapped)))
+          (cond ((fx> enc full) (fault 7 own)) ((fx> r rem) (if (fx= max-wrapped 0) (fault 7 own)
+                (let ((ric (fx+ (fx- max-wrapped full) r))) (if (fx= ric 0) (fault 7 own) ric))))
+            (t (let ((ric (fx+ max-wrapped r))) (if (fx= ric 0) (fault 7 own) ric))))))))
   ;; Resolve the signed Delta Base to the section Base per Section 4.5.1.2.
-  (def- sec-prefix-base ((src &u8-vec) (start i64) (end i64) (r1 i64)
-                         (ric i64)) -> i64
-    (let* ((s (fxand (fxshr (u8-vec-ref src r1) 7) 1))
-           (r2 (int-next-packed src r1 end 7 1152921504606846975)))
-      (cond ((fx< r2 0) r2)
-            ((fx= s 0)
-             (if (fx> ric (fx- 1152921504606846975 (int-value src r1 7)))
-               (fault 3 r1)
-               (fx+ ric (int-value src r1 7))))
-            ((fx>= (int-value src r1 7) ric) (fault 7 r1))
-            (t (fx- (fx- ric (int-value src r1 7)) 1)))))
+  (def- sec-prefix-base ((src &u8-vec) (start i64) (end i64) (r1 i64) (ric i64)) -> i64
+    (let* ((s (fxand (fxshr (u8-vec-ref src r1) 7) 1)) (r2 (int-next-packed src r1 end 7 1152921504606846975)))
+      (cond ((fx< r2 0) r2) ((fx= s 0)
+          (if (fx> ric (fx- 1152921504606846975 (int-value src r1 7))) (fault 3 r1) (fx+ ric (int-value src r1 7))))
+        ((fx>= (int-value src r1 7) ric) (fault 7 r1)) (t (fx- (fx- ric (int-value src r1 7)) 1)))))
   ;; Fold field lines after the prefix, counting accepted lines.
-  (def- sec-loop ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64)
-                  (max-str-len i64) (strict-http bool) (count i64)
-                  (out !i64-vec)) -> !i64-vec
+  (def- sec-loop
+    ((src &u8-vec) (pos i64) (end i64) (ric i64) (base i64) (max-str-len i64) (strict-http bool) (count i64)
+      (out !i64-vec)) -> !i64-vec
     (if (fx= pos end) (sec-ok out ric base count end)
-      (let ((r (field-line-next-packed src pos end ric base max-str-len
-                                       strict-http)))
-        (if (fx< r 0) (sec-fault out (status r) (offset r))
-          (sec-loop src r end ric base max-str-len strict-http
-                    (fx+ count 1) out)))))
+      (let ((r (field-line-next-packed src pos end ric base max-str-len strict-http)))
+        (if (fx< r 0) (fault6 out (status r) (offset r))
+          (sec-loop src r end ric base max-str-len strict-http (fx+ count 1) out)))))
   ;; Apply the section caps and fold field lines for one decoded prefix.
-  (def- sec-capped-loop ((src &u8-vec) (start i64) (r1 i64) (end i64)
-                         (ric i64) (base i64) (strict-static bool)
-                         (max-ric i64) (max-base i64) (max-str-len i64)
-                         (strict-http bool) (out !i64-vec)) -> !i64-vec
-    (if (not (sec-caps-ok? ric base strict-static max-ric max-base))
-      (sec-fault out -7 start)
-      (sec-loop src (int-next-packed src r1 end 7 1152921504606846975)
-                end ric base max-str-len strict-http 0 out)))
+  (def- sec-capped-loop
+    ((src &u8-vec) (start i64) (r1 i64) (end i64) (ric i64) (base i64) (strict-static bool) (max-ric i64)
+      (max-base i64) (max-str-len i64) (strict-http bool) (out !i64-vec)) -> !i64-vec
+    (if (not (sec-caps-ok? ric base strict-static max-ric max-base)) (fault6 out -7 start)
+      (sec-loop src (int-next-packed src r1 end 7 1152921504606846975) end ric base max-str-len strict-http 0 out)))
   ;; Resolve the section Base and continue into caps and field lines.
-  (def- sec-with-base ((src &u8-vec) (start i64) (r1 i64) (end i64)
-                       (ric i64) (strict-static bool) (max-ric i64)
-                       (max-base i64) (max-str-len i64)
-                       (strict-http bool) (out !i64-vec)) -> !i64-vec
+  (def- sec-with-base
+    ((src &u8-vec) (start i64) (r1 i64) (end i64) (ric i64) (strict-static bool) (max-ric i64) (max-base i64)
+      (max-str-len i64) (strict-http bool) (out !i64-vec)) -> !i64-vec
     (let ((base-or (sec-prefix-base src start end r1 ric)))
-      (if (fx< base-or 0) (sec-fault out (status base-or) (offset base-or))
-        (sec-capped-loop src start r1 end ric base-or strict-static
-                         max-ric max-base max-str-len strict-http out))))
+      (if (fx< base-or 0) (fault6 out (status base-or) (offset base-or))
+        (sec-capped-loop src start r1 end ric base-or strict-static max-ric max-base max-str-len strict-http out))))
   ;; Reconstruct the Required Insert Count and continue into the prefix.
-  (def- sec-with-ric ((src &u8-vec) (start i64) (r1 i64) (end i64)
-                      (max-entries i64) (total-inserts i64)
-                      (strict-static bool) (max-ric i64) (max-base i64)
-                      (max-str-len i64) (strict-http bool)
-                      (out !i64-vec)) -> !i64-vec
-    (let ((ric-or (ric-decode (int-value src start 8) max-entries
-                              total-inserts start)))
-      (if (fx< ric-or 0) (sec-fault out (status ric-or) (offset ric-or))
-        (sec-with-base src start r1 end ric-or strict-static max-ric
-                       max-base max-str-len strict-http out))))
-  ;; Validate one encoded field section; slots are rc, RIC, Base, count,
-  ;; error offset and tail position. MaxEntries derives from the table
-  ;; capacity and TotalInserts is the decoder insert count.
-  (def qpack-section-validate-range ((src &u8-vec) (start i64) (end i64)
-                                     (max-entries i64) (total-inserts i64)
-                                     (strict-static bool) (max-ric i64)
-                                     (max-base i64) (max-str-len i64)
-                                     (strict-http bool)
-                                     (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 6) out
-      (let (((m !i64-vec) (reset out 0 6)))
-        (cond ((not (and (span? src start end) (fx>= max-entries 0)
-                         (fx<= max-entries 576460752303423487)
-                         (fx>= total-inserts 0)
-                         (fx<= total-inserts
-                               (fx- 1152921504606846975 max-entries))
-                         (fx>= max-ric 0)
-                         (fx<= max-ric 1152921504606846975)
-                         (fx>= max-base 0)
-                         (fx<= max-base 1152921504606846975)
-                         (fx>= max-str-len 0)
-                         (fx<= max-str-len 72057594037927935)))
-               (sec-fault m -1 -1))
-              ((fx>= start end) (sec-fault m -2 end))
-              (t (let ((r1 (int-next-packed src start end 8
-                                            1152921504606846975)))
-                   (cond ((fx< r1 0) (sec-fault m (status r1) (offset r1)))
-                         ((fx>= r1 end) (sec-fault m -2 end))
-                         (t (sec-with-ric src start r1 end max-entries
-                                          total-inserts strict-static
-                                          max-ric max-base max-str-len
-                                          strict-http m)))))))))
+  (def- sec-with-ric
+    ((src &u8-vec) (start i64) (r1 i64) (end i64) (max-entries i64) (total-inserts i64) (strict-static bool)
+      (max-ric i64) (max-base i64) (max-str-len i64) (strict-http bool) (out !i64-vec)) -> !i64-vec
+    (let ((ric-or (ric-decode (int-value src start 8) max-entries total-inserts start)))
+      (if (fx< ric-or 0) (fault6 out (status ric-or) (offset ric-or))
+        (sec-with-base src start r1 end ric-or strict-static max-ric max-base max-str-len strict-http out))))
+  ;; Validate one encoded field section; slots are rc, RIC, Base, count, error offset and tail position. MaxEntries
+  ;; derives from the table capacity and TotalInserts is the decoder insert count.
+  (def qpack-section-validate-range
+    ((src &u8-vec) (start i64) (end i64) (max-entries i64) (total-inserts i64) (strict-static bool) (max-ric i64)
+      (max-base i64) (max-str-len i64) (strict-http bool) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 6) out (let (((m !i64-vec) (reset out 0 6)))
+        (cond ((not (and (span? src start end) (fx>= max-entries 0) (fx<= max-entries 576460752303423487)
+                (fx>= total-inserts 0) (fx<= total-inserts (fx- 1152921504606846975 max-entries)) (fx>= max-ric 0)
+                (fx<= max-ric 1152921504606846975) (fx>= max-base 0) (fx<= max-base 1152921504606846975)
+                (fx>= max-str-len 0) (fx<= max-str-len 72057594037927935))) (fault6 m -1 -1))
+          ((fx>= start end) (fault6 m -2 end)) (t (let ((r1 (int-next-packed src start end 8 1152921504606846975)))
+              (cond ((fx< r1 0) (fault6 m (status r1) (offset r1))) ((fx>= r1 end) (fault6 m -2 end))
+                (t (sec-with-ric src start r1 end max-entries total-inserts strict-static max-ric max-base max-str-len
+                    strict-http m)))))))))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-enc-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 11) (fx< i 0) (fx>= i 11)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-enc-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 11))
   ;; Read slot i, refusing short vectors, bad indices and wide values.
-  (def qpack-dec-ref ((out &i64-vec) (i i64)) -> i64
-    (cond ((or (fx< (i64-vec-len out) 4) (fx< i 0) (fx>= i 4)) -1)
-          ((u64<= (u64+ (i64-vec-ref out i) 1152921504606846976)
-                  2305843009213693951)
-           (let ((v (u64->i64 (u64+ (i64-vec-ref out i) 0))))
-             (if (fixnump v) v -1)))
-          (t -1)))
+  (def qpack-dec-ref ((out &i64-vec) (i i64)) -> i64 (slot-ref out i 4))
   ;; Advance past one encoder instruction with its value literal.
-  (def- enc-line-next-packed ((src &u8-vec) (pos i64) (end i64)
-                              (max-str-len i64) (strict-http bool)) -> i64
+  (def- enc-line-next-packed ((src &u8-vec) (pos i64) (end i64) (max-str-len i64) (strict-http bool)) -> i64
     (let ((b0 (u8-vec-ref src pos)))
-      (cond ((fx>= b0 128)
-             (let* ((t-flag (fxand (fxshr b0 6) 1))
-                    (r (int-next-packed src pos end 6
-                                        1152921504606846975)))
-               (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-                     ((fx= t-flag 1)
-                      (if (static-ok? (int-value src pos 6) 1)
-                        (value-next-packed src r end max-str-len strict-http)
-                        (fault 4 pos)))
-                     (t (value-next-packed src r end max-str-len
-                                           strict-http)))))
-            ((fx>= b0 64)
-             (let* ((h (fxand (fxshr b0 5) 1))
-                    (r (int-next-packed src pos end 5
-                                        1152921504606846975)))
-               (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r))
-                     (t (let* ((name-len (int-value src pos 5))
-                               (n (name-next-packed src r name-len end h
-                                                    max-str-len strict-http)))
-                          (if (fx< n 0)
-                            (if (fx= (status n) 2) (fault 2 end) n)
-                            (value-next-packed src n end max-str-len
-                                               strict-http)))))))
-            ((fx>= b0 32)
-             (let ((r (int-next-packed src pos end 5
-                                       1152921504606846975)))
-               (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
-            (t (let ((r (int-next-packed src pos end 5
-                                         1152921504606846975)))
-                 (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r))))))
-  ;; Fill an encoder result with rc and the resume position only.
-  (def- enc-status ((out !i64-vec) (rc i64) (p i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set out 0 rc) 10 p))
-  ;; Fill a capacity cursor with the new table capacity.
-  (def- enc-cap-fill ((out !i64-vec) (src &u8-vec) (pos i64)
-                      (next i64)) -> !i64-vec
-    (let* (((m !i64-vec) (enc-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 0))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 (int-value src pos 5)))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
-      m9))
-  ;; Fill a duplicate cursor with the relative index.
-  (def- enc-dup-fill ((out !i64-vec) (src &u8-vec) (pos i64)
-                      (next i64)) -> !i64-vec
-    (let* (((m !i64-vec) (enc-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 3))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 (int-value src pos 5)))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
+      (cond
+        ((fx>= b0 128) (let* ((t-flag (fxand (fxshr b0 6) 1)) (r (int-next-packed src pos end 6 1152921504606846975)))
+            (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) ((fx= t-flag 1)
+                (if (static-ok? (int-value src pos 6) 1) (value-next-packed src r end max-str-len strict-http)
+                  (fault 4 pos))) (t (value-next-packed src r end max-str-len strict-http)))))
+        ((fx>= b0 64) (let* ((h (fxand (fxshr b0 5) 1)) (r (int-next-packed src pos end 5 1152921504606846975)))
+            (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) (t (let* ((name-len (int-value src pos 5))
+                    (n (name-next-packed src r name-len end h max-str-len strict-http)))
+                  (if (fx< n 0) (if (fx= (status n) 2) (fault 2 end) n)
+                    (value-next-packed src n end max-str-len strict-http)))))))
+        ((fx>= b0 32) (let ((r (int-next-packed src pos end 5 1152921504606846975)))
+            (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
+        (t (let ((r (int-next-packed src pos end 5 1152921504606846975)))
+            (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r))))))
+  ;; Fill a capacity (kind 0) or duplicate (kind 3) cursor with its integer.
+  (def- enc-int-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (kind i64)) -> !i64-vec
+    (let* (((m !i64-vec) (status-at out 10 1 next)) ((m1 !i64-vec) (i64-vec-set m 1 kind))
+        ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 0)) ((m4 !i64-vec) (i64-vec-set m3 4 0))
+        ((m5 !i64-vec) (i64-vec-set m4 5 (int-value src pos 5))) ((m6 !i64-vec) (i64-vec-set m5 6 -1))
+        ((m7 !i64-vec) (i64-vec-set m6 7 -1)) ((m8 !i64-vec) (i64-vec-set m7 8 -1))
+        ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
       m9))
   ;; Fill an insert-by-reference cursor with index and value span.
-  (def- enc-ref-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64)
-                      (end i64)) -> !i64-vec
-    (let* ((b0 (u8-vec-ref src pos))
-           (t-flag (fxand (fxshr b0 6) 1))
-           (r (int-next-packed src pos end 6 1152921504606846975))
-           (idx (int-value src pos 6))
-           ((m !i64-vec) (enc-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 1))
-           ((m2 !i64-vec) (i64-vec-set m1 2 t-flag))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 idx))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           (h (fxand (fxshr (u8-vec-ref src r) 7) 1))
-           (pstart (int-next-packed src r end 7 1152921504606846975))
-           (wire-len (int-value src r 7)))
-      (i64-vec-set (i64-vec-set (i64-vec-set m7 4 h) 8 pstart)
-                   9 (fx+ pstart wire-len))))
+  (def- enc-ref-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (end i64)) -> !i64-vec
+    (let* ((b0 (u8-vec-ref src pos)) (t-flag (fxand (fxshr b0 6) 1))
+        (r (int-next-packed src pos end 6 1152921504606846975)) (idx (int-value src pos 6))
+        ((m !i64-vec) (status-at out 10 1 next)) ((m1 !i64-vec) (i64-vec-set m 1 1))
+        ((m2 !i64-vec) (i64-vec-set m1 2 t-flag)) ((m3 !i64-vec) (i64-vec-set m2 3 0))
+        ((m4 !i64-vec) (i64-vec-set m3 4 0)) ((m5 !i64-vec) (i64-vec-set m4 5 idx))
+        ((m6 !i64-vec) (i64-vec-set m5 6 -1)) ((m7 !i64-vec) (i64-vec-set m6 7 -1))
+        (h (fxand (fxshr (u8-vec-ref src r) 7) 1)) (pstart (int-next-packed src r end 7 1152921504606846975))
+        (wire-len (int-value src r 7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set m7 4 h) 8 pstart) 9 (fx+ pstart wire-len))))
   ;; Fill an insert-by-literal-name cursor with both string spans.
-  (def- enc-lit-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64)
-                      (end i64)) -> !i64-vec
-    (let* ((b0 (u8-vec-ref src pos))
-           (h (fxand (fxshr b0 5) 1))
-           (r (int-next-packed src pos end 5 1152921504606846975))
-           (name-len (int-value src pos 5))
-           (name-end (fx+ r name-len))
-           ((m !i64-vec) (enc-status out 1 next))
-           ((m1 !i64-vec) (i64-vec-set m 1 2))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 h))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 name-len))
-           ((m6 !i64-vec) (i64-vec-set m5 6 r))
-           ((m7 !i64-vec) (i64-vec-set m6 7 name-end))
-           (hv (fxand (fxshr (u8-vec-ref src name-end) 7) 1))
-           (pstart (int-next-packed src name-end end 7
-                                    1152921504606846975))
-           (wire-len (int-value src name-end 7)))
-      (i64-vec-set (i64-vec-set (i64-vec-set m7 4 hv) 8 pstart)
-                   9 (fx+ pstart wire-len))))
+  (def- enc-lit-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (end i64)) -> !i64-vec
+    (let*
+      ((b0 (u8-vec-ref src pos)) (h (fxand (fxshr b0 5) 1)) (r (int-next-packed src pos end 5 1152921504606846975))
+        (name-len (int-value src pos 5)) (name-end (fx+ r name-len)) ((m !i64-vec) (status-at out 10 1 next))
+        ((m1 !i64-vec) (i64-vec-set m 1 2)) ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 h))
+        ((m4 !i64-vec) (i64-vec-set m3 4 0)) ((m5 !i64-vec) (i64-vec-set m4 5 name-len))
+        ((m6 !i64-vec) (i64-vec-set m5 6 r)) ((m7 !i64-vec) (i64-vec-set m6 7 name-end))
+        (hv (fxand (fxshr (u8-vec-ref src name-end) 7) 1))
+        (pstart (int-next-packed src name-end end 7 1152921504606846975)) (wire-len (int-value src name-end 7)))
+      (i64-vec-set (i64-vec-set (i64-vec-set m7 4 hv) 8 pstart) 9 (fx+ pstart wire-len))))
   ;; Fill the end-of-stream cursor matching the validator tail.
   (def- enc-end ((out !i64-vec) (end i64)) -> !i64-vec
-    (let* (((m !i64-vec) (enc-status out 0 end))
-           ((m1 !i64-vec) (i64-vec-set m 1 -1))
-           ((m2 !i64-vec) (i64-vec-set m1 2 0))
-           ((m3 !i64-vec) (i64-vec-set m2 3 0))
-           ((m4 !i64-vec) (i64-vec-set m3 4 0))
-           ((m5 !i64-vec) (i64-vec-set m4 5 -1))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
+    (let* (((m !i64-vec) (status-at out 10 0 end)) ((m1 !i64-vec) (i64-vec-set m 1 -1))
+        ((m2 !i64-vec) (i64-vec-set m1 2 0)) ((m3 !i64-vec) (i64-vec-set m2 3 0)) ((m4 !i64-vec) (i64-vec-set m3 4 0))
+        ((m5 !i64-vec) (i64-vec-set m4 5 -1)) ((m6 !i64-vec) (i64-vec-set m5 6 -1))
+        ((m7 !i64-vec) (i64-vec-set m6 7 -1)) ((m8 !i64-vec) (i64-vec-set m7 8 -1))
+        ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
       m9))
-  ;; Iterate one encoder instruction; slots are rc, kind, T, name-H,
-  ;; value-H, index or length, name span, value span and next.
-  (def qpack-enc-next-range ((src &u8-vec) (pos i64) (end i64)
-                             (max-str-len i64) (strict-http bool)
-                             (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 11) out
-      (let (((m !i64-vec) (reset out 0 11)))
-        (cond ((not (and (span? src pos end) (fx>= max-str-len 0)
-                         (fx<= max-str-len 72057594037927935)))
-               (enc-status m -1 -1))
-              ((fx= pos end) (enc-end m end))
-              (t (let* ((b0 (u8-vec-ref src pos))
-                        (r (enc-line-next-packed src pos end max-str-len
-                                                strict-http)))
-                   (cond ((fx< r 0) (enc-status m (status r) (offset r)))
-                         ((fx>= b0 128) (enc-ref-fill m src pos r end))
-                         ((fx>= b0 64) (enc-lit-fill m src pos r end))
-                         ((fx>= b0 32) (enc-cap-fill m src pos r))
-                         (t (enc-dup-fill m src pos r)))))))))
+  ;; Iterate one encoder instruction; slots are rc, kind, T, name-H, value-H, index or length, name span, value span
+  ;; and next.
+  (def qpack-enc-next-range ((src &u8-vec) (pos i64) (end i64) (max-str-len i64) (strict-http bool) (out !i64-vec))
+    -> !i64-vec
+    (if (fx< (i64-vec-len out) 11) out (let (((m !i64-vec) (reset out 0 11)))
+        (cond ((not (and (span? src pos end) (fx>= max-str-len 0) (fx<= max-str-len 72057594037927935)))
+            (status-at m 10 -1 -1)) ((fx= pos end) (enc-end m end))
+          (t (let* ((b0 (u8-vec-ref src pos)) (r (enc-line-next-packed src pos end max-str-len strict-http)))
+              (cond ((fx< r 0) (status-at m 10 (status r) (offset r))) ((fx>= b0 128) (enc-ref-fill m src pos r end))
+                ((fx>= b0 64) (enc-lit-fill m src pos r end)) ((fx>= b0 32) (enc-int-fill m src pos r 0))
+                (t (enc-int-fill m src pos r 3)))))))))
   ;; Fill an encoder validator failure with only the tail retained.
   (def- enc-validate-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (let* (((m !i64-vec) (i64-vec-set out 0 rc))
-           ((m1 !i64-vec) (i64-vec-set m 1 -1))
-           ((m2 !i64-vec) (i64-vec-set m1 2 -1))
-           ((m3 !i64-vec) (i64-vec-set m2 3 -1))
-           ((m4 !i64-vec) (i64-vec-set m3 4 -1))
-           ((m5 !i64-vec) (i64-vec-set m4 5 -1))
-           ((m6 !i64-vec) (i64-vec-set m5 6 -1))
-           ((m7 !i64-vec) (i64-vec-set m6 7 -1))
-           ((m8 !i64-vec) (i64-vec-set m7 8 -1))
-           ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
+    (let* (((m !i64-vec) (i64-vec-set out 0 rc)) ((m1 !i64-vec) (i64-vec-set m 1 -1))
+        ((m2 !i64-vec) (i64-vec-set m1 2 -1)) ((m3 !i64-vec) (i64-vec-set m2 3 -1))
+        ((m4 !i64-vec) (i64-vec-set m3 4 -1)) ((m5 !i64-vec) (i64-vec-set m4 5 -1))
+        ((m6 !i64-vec) (i64-vec-set m5 6 -1)) ((m7 !i64-vec) (i64-vec-set m6 7 -1))
+        ((m8 !i64-vec) (i64-vec-set m7 8 -1)) ((m9 !i64-vec) (i64-vec-set m8 9 -1)))
       (i64-vec-set m9 10 off)))
   ;; Fold encoder instructions, counting accepted instructions.
-  (def- enc-loop ((src &u8-vec) (pos i64) (end i64) (max-str-len i64)
-                  (strict-http bool) (count i64)
-                  (out !i64-vec)) -> !i64-vec
+  (def- enc-loop ((src &u8-vec) (pos i64) (end i64) (max-str-len i64) (strict-http bool) (count i64) (out !i64-vec))
+    -> !i64-vec
     (if (fx= pos end) (i64-vec-set (enc-validate-fault out 0 end) 1 count)
       (let ((r (enc-line-next-packed src pos end max-str-len strict-http)))
         (if (fx< r 0) (enc-validate-fault out (status r) (offset r))
           (enc-loop src r end max-str-len strict-http (fx+ count 1) out)))))
   ;; Validate one encoder stream; slots are rc, count and tail like sections.
-  (def qpack-enc-validate-range ((src &u8-vec) (start i64) (end i64)
-                                 (max-str-len i64) (strict-http bool)
-                                 (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 11) out
-      (let (((m !i64-vec) (reset out 0 11)))
-        (if (not (and (span? src start end) (fx>= max-str-len 0)
-                      (fx<= max-str-len 72057594037927935)))
-          (enc-validate-fault m -1 -1)
-          (enc-loop src start end max-str-len strict-http 0 m)))))
+  (def qpack-enc-validate-range
+    ((src &u8-vec) (start i64) (end i64) (max-str-len i64) (strict-http bool) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 11) out (let (((m !i64-vec) (reset out 0 11)))
+        (if (not (and (span? src start end) (fx>= max-str-len 0) (fx<= max-str-len 72057594037927935)))
+          (enc-validate-fault m -1 -1) (enc-loop src start end max-str-len strict-http 0 m)))))
   ;; Advance past one decoder instruction, refusing zero increments.
   (def- dec-line-next-packed ((src &u8-vec) (pos i64) (end i64)) -> i64
     (let ((b0 (u8-vec-ref src pos)))
-      (cond ((fx>= b0 128)
-             (let ((r (int-next-packed src pos end 7
-                                       1152921504606846975)))
-               (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
-            ((fx>= b0 64)
-             (let ((r (int-next-packed src pos end 6
-                                       1152921504606846975)))
-               (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
-            (t (let ((r (int-next-packed src pos end 6
-                                         1152921504606846975)))
-                 (cond ((fx< r 0)
-                        (if (fx= (status r) 2) (fault 2 end) r))
-                       ((fx= (int-value src pos 6) 0) (fault 11 pos))
-                       (t r)))))))
-  ;; Fill a decoder result with rc and the resume position only.
-  (def- dec-status ((out !i64-vec) (rc i64) (p i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set out 0 rc) 3 p))
+      (cond ((fx>= b0 128) (let ((r (int-next-packed src pos end 7 1152921504606846975)))
+            (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
+        ((fx>= b0 64) (let ((r (int-next-packed src pos end 6 1152921504606846975)))
+            (if (fx< r 0) (if (fx= (status r) 2) (fault 2 end) r) r)))
+        (t (let ((r (int-next-packed src pos end 6 1152921504606846975)))
+            (cond ((fx< r 0) (if (fx= (status r) 2) (fault 2 end) r)) ((fx= (int-value src pos 6) 0) (fault 11 pos))
+              (t r)))))))
   ;; Fill an acknowledgment cursor with kind and instruction value.
-  (def- dec-ack-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64)
-                      (kind i64) (n i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (dec-status out 1 next) 1 kind)
-                 2 (int-value src pos n)))
+  (def- dec-ack-fill ((out !i64-vec) (src &u8-vec) (pos i64) (next i64) (kind i64) (n i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (status-at out 3 1 next) 1 kind) 2 (int-value src pos n)))
   ;; Fill the end-of-stream cursor matching the validator tail.
-  (def- dec-end ((out !i64-vec) (end i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (dec-status out 0 end) 1 -1) 2 -1))
+  (def- dec-end ((out !i64-vec) (end i64)) -> !i64-vec (i64-vec-set (i64-vec-set (status-at out 3 0 end) 1 -1) 2 -1))
   ;; Iterate one decoder instruction; slots are rc, kind, value and next.
-  (def qpack-dec-next-range ((src &u8-vec) (pos i64) (end i64)
-                             (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 4) out
-      (let (((m !i64-vec) (reset out 0 4)))
-        (cond ((not (span? src pos end)) (dec-status m -1 -1))
-              ((fx= pos end) (dec-end m end))
-              (t (let* ((b0 (u8-vec-ref src pos))
-                        (r (dec-line-next-packed src pos end)))
-                   (cond ((fx< r 0) (dec-status m (status r) (offset r)))
-                         ((fx>= b0 128) (dec-ack-fill m src pos r 0 7))
-                         ((fx>= b0 64) (dec-ack-fill m src pos r 1 6))
-                         (t (dec-ack-fill m src pos r 2 6)))))))))
-  ;; Fill a decoder validator failure with only the tail retained.
-  (def- dec-validate-fault ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 rc) 1 -1)
-                              2 -1) 3 off))
+  (def qpack-dec-next-range ((src &u8-vec) (pos i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4) out (let (((m !i64-vec) (reset out 0 4)))
+        (cond ((not (span? src pos end)) (status-at m 3 -1 -1)) ((fx= pos end) (dec-end m end))
+          (t (let* ((b0 (u8-vec-ref src pos)) (r (dec-line-next-packed src pos end)))
+              (cond ((fx< r 0) (status-at m 3 (status r) (offset r))) ((fx>= b0 128) (dec-ack-fill m src pos r 0 7))
+                ((fx>= b0 64) (dec-ack-fill m src pos r 1 6)) (t (dec-ack-fill m src pos r 2 6)))))))))
   ;; Fold decoder instructions, counting accepted instructions.
-  (def- dec-loop ((src &u8-vec) (pos i64) (end i64) (count i64)
-                  (out !i64-vec)) -> !i64-vec
-    (if (fx= pos end)
-      (i64-vec-set (dec-validate-fault out 0 end) 1 count)
-      (let ((r (dec-line-next-packed src pos end)))
-        (if (fx< r 0) (dec-validate-fault out (status r) (offset r))
-          (dec-loop src r end (fx+ count 1) out)))))
+  (def- dec-loop ((src &u8-vec) (pos i64) (end i64) (count i64) (out !i64-vec)) -> !i64-vec
+    (if (fx= pos end) (i64-vec-set (fault4 out 0 end) 1 count) (let ((r (dec-line-next-packed src pos end)))
+        (if (fx< r 0) (fault4 out (status r) (offset r)) (dec-loop src r end (fx+ count 1) out)))))
   ;; Validate one decoder stream; slots are rc, count and tail position.
-  (def qpack-dec-validate-range ((src &u8-vec) (start i64) (end i64)
-                                 (out !i64-vec)) -> !i64-vec
-    (if (fx< (i64-vec-len out) 4) out
-      (let (((m !i64-vec) (reset out 0 4)))
-        (if (not (span? src start end)) (dec-validate-fault m -1 -1)
-          (dec-loop src start end 0 m)))))
+  (def qpack-dec-validate-range ((src &u8-vec) (start i64) (end i64) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4) out (let (((m !i64-vec) (reset out 0 4)))
+        (if (not (span? src start end)) (fault4 m -1 -1) (dec-loop src start end 0 m)))))
   ;; Encoded count for a Required Insert Count, or -1 when unencodable.
   (def- ric-encode ((ric i64) (max-entries i64)) -> i64
-    (cond ((fx= ric 0) 0)
-          ((fx= max-entries 0) -1)
-          ((fx> max-entries 576460752303423487) -1)
-          (t (fx+ (fxmod ric (fx* 2 max-entries)) 1))))
+    (cond ((fx= ric 0) 0) ((fx= max-entries 0) -1) ((fx> max-entries 576460752303423487) -1)
+      (t (fx+ (fxmod ric (fx* 2 max-entries)) 1))))
   ;; Exact two-integer prefix length for a section, or -1 when invalid.
-  (def qpack-section-prefix-wire-size ((ric i64) (base i64)
-                                       (max-entries i64)) -> i64
-    (cond ((or (fx< ric 0) (fx> ric 1152921504606846975) (fx< base 0)
-               (fx> base 1152921504606846975)
-               (fx< max-entries 0)
-               (fx> max-entries 576460752303423487)
-               (fx< (ric-encode ric max-entries) 0))
-           -1)
-          ((fx>= base ric)
-           (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries)))
-                  (b (qpack-int-wire-size 7 (fx- base ric))))
-             (if (or (fx< a 1) (fx< b 1)) -1 (fx+ a b))))
-          (t (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries)))
-                    (b (qpack-int-wire-size 7 (fx- (fx- ric base) 1))))
-               (if (or (fx< a 1) (fx< b 1)) -1 (fx+ a b))))))
+  (def qpack-section-prefix-wire-size ((ric i64) (base i64) (max-entries i64)) -> i64
+    (cond
+      ((or (fx< ric 0) (fx> ric 1152921504606846975) (fx< base 0) (fx> base 1152921504606846975) (fx< max-entries 0)
+          (fx> max-entries 576460752303423487) (fx< (ric-encode ric max-entries) 0)) -1) ((fx>= base ric)
+        (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries))) (b (qpack-int-wire-size 7 (fx- base ric))))
+          (if (or (fx< a 1) (fx< b 1)) -1 (fx+ a b))))
+      (t (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries)))
+            (b (qpack-int-wire-size 7 (fx- (fx- ric base) 1))))
+          (if (or (fx< a 1) (fx< b 1)) -1 (fx+ a b))))))
   ;; Encode the section prefix, or leave dst untouched when it refuses.
-  (def- qpack-section-prefix-encode-into-aux ((dst !u8-vec) (wp i64)
-                                               (dlen i64) (ric i64)
-                                               (base i64) (max-entries i64)
-                                               (size i64)) -> !u8-vec
-    (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries)))
-           (s (if (fx>= base ric) 0 128))
-           (db (if (fx>= base ric) (fx- base ric)
-                 (fx- (fx- ric base) 1)))
-           ((after !u8-vec) (qpack-int-encode-into dst wp dlen 0 8
-                                                    (ric-encode ric
-                                                                max-entries))))
+  (def- qpack-section-prefix-encode-into-aux
+    ((dst !u8-vec) (wp i64) (dlen i64) (ric i64) (base i64) (max-entries i64) (size i64)) -> !u8-vec
+    (let* ((a (qpack-int-wire-size 8 (ric-encode ric max-entries))) (s (if (fx>= base ric) 0 128))
+        (db (if (fx>= base ric) (fx- base ric) (fx- (fx- ric base) 1)))
+        ((after !u8-vec) (qpack-int-encode-into dst wp dlen 0 8 (ric-encode ric max-entries))))
       (qpack-int-encode-into after (fx+ wp a) dlen s 7 db)))
   ;; Encode the section prefix, or leave dst untouched when it refuses.
-  (def qpack-section-prefix-encode-into ((dst !u8-vec) (wp i64) (dlen i64)
-                                          (ric i64) (base i64)
-                                          (max-entries i64)) -> !u8-vec
+  (def qpack-section-prefix-encode-into ((dst !u8-vec) (wp i64) (dlen i64) (ric i64) (base i64) (max-entries i64))
+    -> !u8-vec
     (let ((size (qpack-section-prefix-wire-size ric base max-entries)))
-      (if (or (not (enc-window? dst wp dlen)) (fx< size 1)
-              (fx> size (fx- dlen wp)))
-        dst
-        (qpack-section-prefix-encode-into-aux dst wp dlen ric base
-                                              max-entries size))))
+      (if (or (not (enc-window? dst wp dlen)) (fx< size 1) (fx> size (fx- dlen wp))) dst
+        (qpack-section-prefix-encode-into-aux dst wp dlen ric base max-entries size))))
   ;; Exact length of a static indexed field line, or -1 when invalid.
   (def qpack-indexed-static-wire-size ((index i64)) -> i64
-    (if (or (fx< index 0) (fx> index 98)) -1
-      (qpack-int-wire-size 6 index)))
+    (if (or (fx< index 0) (fx> index 98)) -1 (qpack-int-wire-size 6 index)))
   ;; Encode a static indexed field line, or leave dst untouched.
-  (def qpack-indexed-static-encode-into ((dst !u8-vec) (wp i64) (dlen i64)
-                                         (index i64)) -> !u8-vec
+  (def qpack-indexed-static-encode-into ((dst !u8-vec) (wp i64) (dlen i64) (index i64)) -> !u8-vec
     (let ((size (qpack-indexed-static-wire-size index)))
-      (if (or (not (enc-window? dst wp dlen)) (fx< size 1)
-              (fx> size (fx- dlen wp)))
-        dst
+      (if (or (not (enc-window? dst wp dlen)) (fx< size 1) (fx> size (fx- dlen wp))) dst
         (qpack-int-encode-into dst wp dlen 192 6 index))))
   ;; Exact length of a literal with a static name, or -1 when invalid.
   (def qpack-literal-static-wire-size ((index i64) (value-len i64)) -> i64
-    (cond ((or (fx< index 0) (fx> index 98) (fx< value-len 0)
-               (fx> value-len 72057594037927935))
-           -1)
-          (t (let* ((a (qpack-int-wire-size 4 index))
-                    (b (qpack-int-wire-size 7 value-len)))
-               (if (or (fx< a 1) (fx< b 1)) -1
-                 (fx+ (fx+ a b) value-len))))))
+    (cond ((or (fx< index 0) (fx> index 98) (fx< value-len 0) (fx> value-len 72057594037927935)) -1)
+      (t (let* ((a (qpack-int-wire-size 4 index)) (b (qpack-int-wire-size 7 value-len)))
+          (if (or (fx< a 1) (fx< b 1)) -1 (fx+ (fx+ a b) value-len))))))
   ;; Copy bytes between caller vectors, refusing nothing once checked.
-  (def- copy-bytes ((src &u8-vec) (sstart i64) (send i64) (dst !u8-vec)
-                    (w i64)) -> !u8-vec
+  (def- copy-bytes ((src &u8-vec) (sstart i64) (send i64) (dst !u8-vec) (w i64)) -> !u8-vec
     (if (fx= sstart send) dst
-      (copy-bytes src (fx+ sstart 1) send
-                  (u8-vec-set dst w (u8-vec-ref src sstart))
-                  (fx+ w 1))))
+      (copy-bytes src (fx+ sstart 1) send (u8-vec-set dst w (u8-vec-ref src sstart)) (fx+ w 1))))
   ;; Encode a literal with a static name, or leave dst untouched.
-  (def qpack-literal-static-encode-into ((src &u8-vec) (vstart i64)
-                                         (vend i64) (index i64)
-                                         (dst !u8-vec) (wp i64)
-                                         (dlen i64)) -> !u8-vec
+  (def qpack-literal-static-encode-into
+    ((src &u8-vec) (vstart i64) (vend i64) (index i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
     (let ((size (qpack-literal-static-wire-size index (fx- vend vstart))))
-      (if (or (not (enc-window? dst wp dlen)) (fx< size 1)
-              (fx> size (fx- dlen wp))
-              (not (span? src vstart vend)))
-        dst
-        (let* ((a (qpack-int-wire-size 4 index))
-               (b (qpack-int-wire-size 7 (fx- vend vstart)))
-               ((after-name !u8-vec) (qpack-int-encode-into dst wp dlen 80
-                                                             4 index))
-               ((after-len !u8-vec) (qpack-int-encode-into after-name
-                                                            (fx+ wp a) dlen
-                                                            0 7
-                                                            (fx- vend
-                                                                 vstart))))
-          (copy-bytes src vstart vend after-len
-                      (fx+ (fx+ wp a) b))))))
+      (if (or (not (enc-window? dst wp dlen)) (fx< size 1) (fx> size (fx- dlen wp)) (not (span? src vstart vend))) dst
+        (let* ((a (qpack-int-wire-size 4 index)) (b (qpack-int-wire-size 7 (fx- vend vstart)))
+            ((after-name !u8-vec) (qpack-int-encode-into dst wp dlen 80 4 index))
+            ((after-len !u8-vec) (qpack-int-encode-into after-name (fx+ wp a) dlen 0 7 (fx- vend vstart))))
+          (copy-bytes src vstart vend after-len (fx+ (fx+ wp a) b))))))
   ;; Exact length of a literal with a literal name, or -1 when invalid.
   (def qpack-literal-literal-wire-size ((name-len i64) (value-len i64)) -> i64
-    (cond ((or (fx< name-len 0) (fx> name-len 72057594037927935)
-               (fx< value-len 0) (fx> value-len 72057594037927935))
-           -1)
-          (t (let* ((a (qpack-int-wire-size 3 name-len))
-                    (b (qpack-int-wire-size 7 value-len)))
-               (if (or (fx< a 1) (fx< b 1)) -1
-                 (fx+ (fx+ a name-len) (fx+ b value-len)))))))
+    (cond
+      ((or (fx< name-len 0) (fx> name-len 72057594037927935) (fx< value-len 0) (fx> value-len 72057594037927935)) -1)
+      (t (let* ((a (qpack-int-wire-size 3 name-len)) (b (qpack-int-wire-size 7 value-len)))
+          (if (or (fx< a 1) (fx< b 1)) -1 (fx+ (fx+ a name-len) (fx+ b value-len)))))))
   ;; Encode a literal with a literal name, or leave dst untouched.
-  (def qpack-literal-literal-encode-into ((src &u8-vec) (nstart i64)
-                                          (nend i64) (vstart i64)
-                                          (vend i64) (dst !u8-vec) (wp i64)
-                                          (dlen i64)) -> !u8-vec
-    (let ((size (qpack-literal-literal-wire-size (fx- nend nstart)
-                                                 (fx- vend vstart))))
-      (if (or (not (enc-window? dst wp dlen)) (fx< size 1)
-              (fx> size (fx- dlen wp)) (not (span? src nstart nend))
-              (not (span? src vstart vend)))
-        dst
-        (let* ((a (qpack-int-wire-size 3 (fx- nend nstart)))
-               (b (qpack-int-wire-size 7 (fx- vend vstart)))
-               ((after-len !u8-vec) (qpack-int-encode-into
-                                      dst wp dlen 32 3
-                                      (fx- nend nstart)))
-               ((after-name !u8-vec) (copy-bytes src nstart nend after-len
-                                                 (fx+ wp a)))
-               ((after-vlen !u8-vec) (qpack-int-encode-into
-                                       after-name
-                                       (fx+ (fx+ wp a) (fx- nend nstart))
-                                       dlen 0 7 (fx- vend vstart))))
-          (copy-bytes src vstart vend after-vlen
-                      (fx+ (fx+ (fx+ wp a) (fx- nend nstart)) b))))))
+  (def qpack-literal-literal-encode-into
+    ((src &u8-vec) (nstart i64) (nend i64) (vstart i64) (vend i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (let ((size (qpack-literal-literal-wire-size (fx- nend nstart) (fx- vend vstart))))
+      (if (or (not (enc-window? dst wp dlen)) (fx< size 1) (fx> size (fx- dlen wp)) (not (span? src nstart nend))
+          (not (span? src vstart vend))) dst
+        (let* ((a (qpack-int-wire-size 3 (fx- nend nstart))) (b (qpack-int-wire-size 7 (fx- vend vstart)))
+            ((after-len !u8-vec) (qpack-int-encode-into dst wp dlen 32 3 (fx- nend nstart)))
+            ((after-name !u8-vec) (copy-bytes src nstart nend after-len (fx+ wp a))) ((after-vlen !u8-vec)
+              (qpack-int-encode-into after-name (fx+ (fx+ wp a) (fx- nend nstart)) dlen 0 7 (fx- vend vstart))))
+          (copy-bytes src vstart vend after-vlen (fx+ (fx+ (fx+ wp a) (fx- nend nstart)) b))))))
   ;; Status text for every negative codec status.
   (def qpack-err-msg ((rc i64)) -> str
-    (cond ((fx= rc 0) "ok") ((fx= rc 1) "item") ((fx= rc -1) "bad arguments")
-          ((fx= rc -2) "truncated input") ((fx= rc -3) "integer overflow")
-          ((fx= rc -4) "static index out of range")
-          ((fx= rc -5) "dynamic index out of range")
-          ((fx= rc -6) "post-base requires RIC over base")
-          ((fx= rc -7) "RIC or base past caps")
-          ((fx= rc -8) "invalid Huffman string")
-          ((fx= rc -9) "string too long")
-          ((fx= rc -10) "strict character violation")
-          ((fx= rc -11) "insert count increment must be positive")
-          (t "unknown status"))))
+    (cond ((fx= rc 0) "ok") ((fx= rc 1) "item") ((fx= rc -1) "bad arguments") ((fx= rc -2) "truncated input")
+      ((fx= rc -3) "integer overflow") ((fx= rc -4) "static index out of range")
+      ((fx= rc -5) "dynamic index out of range") ((fx= rc -6) "post-base requires RIC over base")
+      ((fx= rc -7) "RIC or base past caps") ((fx= rc -8) "invalid Huffman string") ((fx= rc -9) "string too long")
+      ((fx= rc -10) "strict character violation") ((fx= rc -11) "insert count increment must be positive")
+      (t "unknown status"))))
