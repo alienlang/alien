@@ -6789,7 +6789,7 @@
 (def- rv-ir-audit-suites () -> (list str)
   (list ", v512 " ", v256 " ", a64-neon " ", 32-bit C values " ", reserved name cases "
         ", relocation site cases " ", whole dump cases " ", privileged and ELF dump cases "
-        ", void whole-program cases "))
+        ", void whole-program cases " ", fp live-in cases "))
 
 ;; Byte offset after every `label N/N` of labels from byte i of tail, or -1 when one is missing, incomplete or out of order.
 (def- rv-ir-fracs-end (tail i labels)
@@ -7632,12 +7632,13 @@
                           "malformed or contradictory fs-array-fuzz suffix accepted"))
          (priv-suite ", privileged and ELF dump cases 13/13")
          (void-suite ", void whole-program cases 200/200")
+         (fpl-suite ", fp live-in cases 16/16")
          (suites (cat ", Mach-O symbol cases 3/3, ELF address relocation cases 21/21, COFF address relocation cases 15/15"
                       ", Mach-O address relocation cases 18/18, ELF whole-object extent cases 6/6"
                       ", Mach-O whole-object text-bound cases 5/5, indirect result register cases 2/2"
                       ", native result validation cases 4/4, v512 85/85, v256 36/36, a64-neon 76/76"
                       ", 32-bit C values 505/505, reserved name cases 167/167, relocation site cases 28/28"
-                      ", whole dump cases 10/10" priv-suite void-suite))
+                      ", whole dump cases 10/10" priv-suite void-suite fpl-suite))
          (audit-head (cat wasm-head "339 wasm-fs cases; static-audit 464/464"))
          (fuzz-tail "; fs-array-fuzz modules=2000 accepted=411 unsound=0 false-facts=0")
          (extc-tail "; extern-c=311/311")
@@ -7656,6 +7657,13 @@
                                  (s/replace-all suites (cat priv-suite void-suite) (cat void-suite priv-suite))
                                  array-tail))))
                "missing, doubled, incomplete or misplaced void whole-program suite accepted"))
+         (ok (rv-st-check ok
+               (and (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites fpl-suite "") array-tail)))
+                    (null (rv-parse-ir-verify-line (cat audit-head suites fpl-suite array-tail)))
+                    (null (rv-parse-ir-verify-line (cat audit-head (s/replace-all suites "16/16" "15/16") array-tail)))
+                    (null (rv-parse-ir-verify-line
+                            (cat audit-head (s/replace-all suites (cat void-suite fpl-suite) (cat fpl-suite void-suite)) array-tail))))
+               "missing, doubled, incomplete or misplaced fp live-in suite accepted"))
          (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line
                                           (cat audit-head suites array-only fuzz-tail "; extern-c=999999999999999999/999999999999999999"))))
                           "18-digit extern-c counts must parse"))
