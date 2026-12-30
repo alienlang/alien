@@ -486,14 +486,14 @@
                         (vec "fullstack_v2_train_b64_l64_hstu_adamw" "Train B64 L64")))
            (lambda (a b) (append (bresp/emit-pair bdir "ml-recsys-full2-1" a)
                                  (bresp/emit-pair bdir "ml-recsys-full2-2" b))))
-      (vec "bench/ml/results/results_a100_fp8_quant_fused.json" cg28
-           (std-p "ml-fp8-quant-1" "A100-40GB: FP8 Dual Quant (us)" "" nil
+      (vec "bench/ml/results/results_a100_fp8_quant_fused.json" "PyTorch 2.11 CG"
+           (std-p "ml-fp8-quant-1" "A100-80GB: FP8 Dual Quant (us)" "" nil
                   "Alien-ML fused FP8 E4M3FN dual quant+transpose vs @CG@."
                   (list (vec "fp8_quant_dual_bf16_e4m3_4096x4096" "Dual 4Kx4K")
                         (vec "fp8_quant_dual_bf16_e4m3_8192x4096" "Dual 8Kx4K")
                         (vec "fp8_quant_dual_bf16_e4m3_4096x11008" "Dual 4Kx11K")
                         (vec "fp8_quant_transpose_bf16_e4m3_4096x4096" "Trans 4Kx4K")))
-           (std-p "ml-fp8-quant-2" "A100-40GB: FP8 Quant/Deq (us)" "" nil
+           (std-p "ml-fp8-quant-2" "A100-80GB: FP8 Quant/Deq (us)" "" nil
                   "Alien-ML fused FP8 E4M3FN rowwise/tensor quant and dequant vs @CG@."
                   (list (vec "fp8_quant_rowwise_bf16_e4m3_4096x4096" "Row 4Kx4K")
                         (vec "fp8_quant_rowwise_bf16_e4m3_16384x1024" "Row 16Kx1K")
@@ -553,14 +553,14 @@
                         (vec "adamw_bf16_clip_bf16_fp8_64m" "64M BF16+FP8")))
            (lambda (a b) (append (bresp/emit-pair bdir "ml-adamw-1" a)
                                  (bresp/emit-pair bdir "ml-adamw-2" b))))
-      (vec "bench/ml/results/results_a100_fused_swiglu.json" cg28
-           (std-p "ml-swiglu-1" "A100-40GB: SwiGLU Fwd (us)" "" nil
+      (vec "bench/ml/results/results_a100_fused_swiglu.json" "PyTorch 2.11 CG"
+           (std-p "ml-swiglu-1" "A100-80GB: SwiGLU Fwd (us)" "" nil
                   "Alien-ML fused SwiGLU/GeGLU forward vs @CG@."
                   (list (vec "swiglu_bf16_pk_4096x2048_fwd" "SwiGLU 4Kx2K")
                         (vec "swiglu_bf16_pk_4096x4096_fwd" "SwiGLU 4Kx4K")
                         (vec "swiglu_bf16_pk_bias_8192x4096_fwd" "SwiGLU+B 8Kx4K")
                         (vec "geglu_bf16_pk_bias_4096x4096_fwd" "GeGLU+B 4Kx4K")))
-           (std-p "ml-swiglu-2" "A100-40GB: SwiGLU Train (us)" "" nil
+           (std-p "ml-swiglu-2" "A100-80GB: SwiGLU Train (us)" "" nil
                   "Alien-ML fused SwiGLU/GeGLU fwd+bwd+bias training vs @CG@."
                   (list (vec "swiglu_bf16_pk_4096x2048_train" "SwiGLU 4Kx2K")
                         (vec "swiglu_bf16_pk_4096x4096_train" "SwiGLU 4Kx4K")
@@ -568,15 +568,15 @@
                         (vec "geglu_bf16_pk_bias_4096x4096_train" "GeGLU+B 4Kx4K")))
            (lambda (a b) (append (bresp/emit-pair bdir "ml-swiglu-1" a)
                                  (bresp/emit-pair bdir "ml-swiglu-2" b))))
-      (vec "bench/ml/results/results_a100_fused_qkv_rope.json" cg28
-           (std-p "ml-qkv-rope-1" "A100-40GB: QKV+RoPE Fwd (us)" sub5u
+      (vec "bench/ml/results/results_a100_fused_qkv_rope.json" "PyTorch 2.11 CG"
+           (std-p "ml-qkv-rope-1" "A100-80GB: QKV+RoPE Fwd (us)" sub5u
              (list "qwen3_8b_n4096_qkn_hnd_fwd")
                   "Alien-ML fused QKV-split + QK-Norm + RoPE forward vs @CG@."
                   (list (vec "llama3_8b_n4096_hnd_fwd" "Llama3 N4K")
                         (vec "recsys_n8192_qkn_hnd_fwd" "RecSys N8K QKN")
                         (vec "qwen3_8b_n8192_qkn_hnd_fwd" "Qwen3 N8K QKN")
                         (vec "gemma3_n4096_qkn_d256_hnd_fwd" "Gemma3 D256")))
-           (std-p "ml-qkv-rope-2" "A100-40GB: QKV+RoPE Train (us)" sub5u
+           (std-p "ml-qkv-rope-2" "A100-80GB: QKV+RoPE Train (us)" sub5u
              (list "qwen3_8b_n4096_qkn_hnd_train")
                   "Alien-ML fused QKV-split + QK-Norm + RoPE training vs @CG@."
                   (list (vec "llama3_8b_n4096_hnd_train" "Llama3 N4K")
