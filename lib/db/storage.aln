@@ -12,7 +12,7 @@
     disk-db-ckpt-failed-p disk-db-last-ckpt-err DiskTxnOut DiskTxnOk DiskTxnErr disk-db-create disk-db-open
     disk-db-open-mode disk-db-exec-txn disk-db-exec-txn-checked disk-db-begin-si disk-db-commit-si-checked
     disk-db-release-si disk-db-exec-batch-checked disk-db-checkpoint disk-db-close disk-db-read-ckpt-mmap
-    disk-db-exec-batch-uring disk-db-put-row-fast diskdb-with-mode)
+    disk-db-exec-batch-uring disk-db-put-row-fast diskdb-with-mode disk-db-lock disk-db-open-locked)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -223,6 +223,10 @@
             ((and (fx= lk -38) (not (tier2-p mode))) (res/Ok fd))
             ((fx= lk -11) (let ((_ (fd-close fd))) (dbt/db-err-conflict (cat "database locked: " dir))))
             (t (let ((_ (fd-close fd))) (dbt/db-err-io (cat "flock failed: errno=" (str (fx* lk -1)))))))))))
+
+  ;; The lock of the database in dir as a create and an open take it, for whoever writes one there: close it with
+  ;; fd-close, or hand it to disk-db-open-locked. In Tier 2 an error where the system can't lock a file.
+  (def disk-db-lock ((dir str) (mode DurabilityMode)) -> (res/Result i64 dbt/DbErr) (!fs) (open-lock-fd dir mode))
 
   ;; Open the WAL file with O_APPEND|O_WRONLY|O_CLOEXEC, returning fd or error.
   (def- open-wal-fd ((path str)) -> (res/Result i64 dbt/DbErr) (!fs)
@@ -644,28 +648,32 @@
       -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
     (match (open-lock-fd dir mode)
       ((res/Err e) (dbt/db-err e ""))
-      ((res/Ok lkfd)
-       (match (recover-manifest dir max-rows)
-         ((res/Err e) (let ((_ (fd-close lkfd))) (dbt/db-err e "")))
-         ((res/Ok rv)
-          (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
-                 (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv)))
-            (match (open-wal-fd (wal-path dir ep))
-              ((res/Err e) (let ((_ (fd-close lkfd))) (dbt/db-err e "")))
-              ((res/Ok wfd)
-               (let* ((eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
-                      (ddb (make-diskdb dir mode ep woff ckpt-thresh eng (dbt/crc32c-make-table) wfd lkfd
-                                         (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))
-                 (if rollp
-                   (match (ckpt-handover ddb)
-                     ((CkptDone ddb2) (res/Ok ddb2))
-                     ;; The fenced handover already closed wfd; only the lock fd is still open.
-                     ((CkptFenced _ e)
-                      (let ((_l (fd-close lkfd)))
-                        (dbt/db-err-uncertain
-                          (cat "torn-tail rollover did not complete, reopen to recover: " (dbt/db-err-msg e)))))
-                     ((CkptFailed e) (let ((_w (fd-close wfd)) (_l (fd-close lkfd))) (dbt/db-err e ""))))
-                   (res/Ok ddb)))))))))))
+      ((res/Ok lkfd) (open-held dir lkfd max-rows ckpt-thresh mode))))
+
+  ;; The rest of open-mode-locked, once lkfd holds the lock: the handle keeps it, an error lets it go.
+  (def- open-held ((dir str) (lkfd i64) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match (recover-manifest dir max-rows)
+      ((res/Err e) (let ((_ (fd-close lkfd))) (dbt/db-err e "")))
+      ((res/Ok rv)
+       (let* ((rsnap (manifestrec-snap rv)) (ep (manifestrec-epoch rv))
+              (woff (manifestrec-wal-off rv)) (rollp (manifestrec-needs-rollover rv)))
+         (match (open-wal-fd (wal-path dir ep))
+           ((res/Err e) (let ((_ (fd-close lkfd))) (dbt/db-err e "")))
+           ((res/Ok wfd)
+            (let* ((eng (st/make-dbengine rsnap nil (st/dbsnap-tx-id rsnap) (map) 1 nil max-rows))
+                   (ddb (make-diskdb dir mode ep woff ckpt-thresh eng (dbt/crc32c-make-table) wfd lkfd
+                                      (u8-vec-make (WAL-SCRATCH-SIZE) 0) 0 "")))
+              (if rollp
+                (match (ckpt-handover ddb)
+                  ((CkptDone ddb2) (res/Ok ddb2))
+                  ;; The fenced handover already closed wfd; only the lock fd is still open.
+                  ((CkptFenced _ e)
+                   (let ((_l (fd-close lkfd)))
+                     (dbt/db-err-uncertain
+                       (cat "torn-tail rollover did not complete, reopen to recover: " (dbt/db-err-msg e)))))
+                  ((CkptFailed e) (let ((_w (fd-close wfd)) (_l (fd-close lkfd))) (dbt/db-err e ""))))
+                (res/Ok ddb)))))))))
 
   ;; Open with explicit durability mode.
   (def disk-db-open-mode ((dir str) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
@@ -673,6 +681,14 @@
     (match mode
       (DurableMemory (open-mode-memory dir max-rows ckpt-thresh))
       (_ (open-mode-locked dir max-rows ckpt-thresh mode))))
+
+  ;; disk-db-open-mode for whoever holds the lock already (disk-db-lock), so that nobody gets in between what was
+  ;; written under it and the handle. The handle keeps lkfd; an error lets it go. In DurableMemory no lock is kept.
+  (def disk-db-open-locked ((dir str) (lkfd i64) (max-rows i64) (ckpt-thresh i64) (mode DurabilityMode))
+      -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match mode
+      (DurableMemory (let ((r (open-mode-memory dir max-rows ckpt-thresh)) (_ (fd-close lkfd))) r))
+      (_ (open-held dir lkfd max-rows ckpt-thresh mode))))
 
   ;; Cold auto-checkpoint handler kept non-acyclic so commit paths never inline checkpoint logic.
   (def- (auto-ckpt-after a) ((ddb1 DiskDb) (ret a)) -> (DiskTxnOut a) (!fs !try)

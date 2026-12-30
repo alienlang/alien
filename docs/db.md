@@ -338,7 +338,9 @@ handles, and with them their locks:
 ```
 
 `disk-db-create` and `pitr-restore-to-dir` look and write under the `LOCK` of their directory, so neither writes over a
-database that was made there while it ran. They refuse a directory that somebody else has locked.
+database that was made there while it ran, and they refuse a directory that somebody else has locked. A restore holds
+the lock until the handle that it returns. Where the system can't lock a file, `DurableTier2Sync` fails with nothing
+written, and the other modes go on without a lock. In `DurableMemory` a create writes no file and takes no lock.
 `pitr-restore-to-dir` also refuses a database whose `MANIFEST` is missing; a restore that was stopped can leave files
 with rows that look like one: delete them only if you don't need the rows. **Known problem:** `disk-db-create` looks for
 `MANIFEST` only. Don't call it on a directory that has lost it, or it writes over the rows there.

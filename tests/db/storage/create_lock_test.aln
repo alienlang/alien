@@ -9,11 +9,17 @@
 ;;;    refused, the restored rows are there.
 ;;; 3. Under strace, a create is killed at each of its writes, syncs, renames and opens: a second create works, unless
 ;;;    MANIFEST had got its name, and then it is refused.
+;;; 4. A restore that raises, because its checkpoint passes the 64 MiB of one string, returns an error and leaves the
+;;;    directory unlocked.
+;;;    A refused restore and one in DurableMemory leave it unlocked, too.
+;;; 5. Under strace, a restore takes the lock once, so nobody gets in between its files and its handle.
+;;; 6. Under strace, where a file can't be locked (ENOSYS), a Tier 2 restore writes nothing; Tier 1 goes on.
 
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
 (import db.storage :as stor)
+(import db.wal :as wal)
 (import db.pitr :as pitr)
 (import sh :as sh)
 
@@ -50,12 +56,59 @@
 (def- make ((dir str)) -> bool (!fs !fs-ro !try)
   (let ((_ (stor/disk-db-close (commit (commit (must (create dir)) 1) 2)))) t))
 
+;; 4.
+(def- wide () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "w" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'str nil ""))
+                        nil 'full))
+(def- doubled ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (doubled (cat s s) n)))
+(def- in-wide ((d stor/DiskDb) (body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+    -> stor/DiskDb (!fs !try)
+  (match (stor/disk-db-exec-txn-checked d body)
+    ((stor/DiskTxnOk y _) y) ((stor/DiskTxnErr _ e) (error (dbt/db-err-msg e)))))
+(def- widen ((d stor/DiskDb) (i i64) (n i64) (v str)) -> stor/DiskDb (!fs !try)
+  (if (fx> i n) d
+    (widen (in-wide d (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                        (match (st/db-txn-put x 2 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbText v))))
+                          ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e))))) (fx+ i 1) n v)))
+;; 10 rows of 4 MB are backed up, then 7 more are committed and archived: backup and log fit, the restored database
+;; doesn't.
+(def- too-big ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((p (lambda ((s str)) -> str (cat root s))) (_m (sh/mkdir-p (p "/arc")))
+         (d0 (in-wide (must (create (p "/a")))
+                      (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                        (match (st/db-txn-create-table x (wide))
+                          ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e))))))
+         (v (doubled "x" 4194000)) (d1 (widen d0 1 10 v)) (_b (must (pitr/pitr-backup-online d1 (p "/bk") 1)))
+         (d (widen (must (stor/disk-db-checkpoint d1)) 11 17 v))
+         (_a (must (pitr/pitr-archive-disk-wal d (p "/arc") 1 0 2))) (_c (stor/disk-db-close d))
+         (r (xa-try (lambda () -> str
+                      (match (pitr/pitr-restore-to-dir (p "/bk") (p "/arc") (pitr/PitrTargetLatest) (p "/out") (T2))
+                        ((res/Ok x) (let ((_ (stor/disk-db-close x))) "restored")) ((res/Err e) (dbt/db-err-msg e))))))
+         (said (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) "raised")) (lk (wal/wal-take-lock (p "/out")))
+         (_l (if (fx< lk 0) 0 (fd-close lk))))
+    (chk (cat "a restore past 64 MiB: " said "; the lock then: " (str lk))
+         (and (finds said "restore failed: ") (finds said "String length limit") (fx>= lk 0)))))
+
+(def- restore-as ((bk str) (dir str) (mode stor/DurabilityMode)) -> str (!fs !fs-ro !try)
+  (match (pitr/pitr-restore-to-dir bk "" (pitr/PitrTargetLatest) dir mode)
+    ((res/Ok d) (let ((_ (stor/disk-db-close d))) "restored")) ((res/Err e) (dbt/db-err-msg e))))
+;; A restore into dir in mode says said, and LOCK can be taken after it.
+(def- free-after ((bk str) (dir str) (mode stor/DurabilityMode) (said str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((a (restore-as bk dir mode)) (lk (wal/wal-take-lock dir)) (_l (if (fx< lk 0) 0 (fd-close lk))))
+    (chk (cat "after a restore that says \"" a "\", the lock: " (str lk)) (and (finds a said) (fx>= lk 0)))))
+(def- let-go ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((p (lambda ((s str)) -> str (cat root s))) (_m (make (p "/a")))
+         (d (must (stor/disk-db-open-mode (p "/a") 0 0 (T2))))
+         (_b (must (pitr/pitr-backup-online d (p "/bk") 1))) (_c (stor/disk-db-close d)) (_l (make (p "/lost")))
+         (_u (sys-unlink (p "/lost/MANIFEST"))))
+    (and (free-after (p "/bk") (p "/lost") (T2) "MANIFEST is missing")
+         (free-after (p "/bk") (p "/mem") (stor/DurableMemory) "restored"))))
+
 ;; Strace children.
 (def child-create ((dir str)) -> str (!fs !fs-ro !try) (tried dir))
 (def child-make ((dir str)) -> str (!fs !fs-ro !try) (let ((_ (make dir))) "made"))
-(def child-restore ((bk str) (dir str)) -> str (!fs !fs-ro !try)
-  (match (pitr/pitr-restore-to-dir bk "" (pitr/PitrTargetLatest) dir (T2))
-    ((res/Ok d) (let ((_ (stor/disk-db-close d))) "restored")) ((res/Err e) (dbt/db-err-msg e))))
+(def child-restore ((bk str) (dir str)) -> str (!fs !fs-ro !try) (restore-as bk dir (T2)))
+(def child-restore1 ((bk str) (dir str)) -> str (!fs !fs-ro !try) (restore-as bk dir (stor/DurableWalBuffered)))
 (def- quoted ((xs (list str))) -> str (if (null xs) "" (cat "'" (car xs) "' " (quoted (cdr xs)))))
 (def- child-cmd ((child str) (args (list str))) -> (list str) !io
   (list (car (sys-argv)) "--call" child "--args"
@@ -91,6 +144,26 @@
                 (equal again (if named (cat "conflict: database already exists at: " dir) "created")))
            (killed sp dir sc (fx+ k 1))))))
 
+;; 5.
+(def- locks ((s str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s "flock(" i))) (if (fx< j 0) n (locks s (fx+ j 1) (fx+ n 1)))))
+(def- once ((sp str) (bk str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((log (cat dir ".log"))
+         (r (sys-exec (append (list sp "-f" "-o" log "-e" "trace=flock") (child-cmd "child-restore" (list bk dir))) ""))
+         (n (locks (read-file log) 0 0)))
+    (chk (cat "a restore that takes the lock " (str n) " times: " (nth 1 r))
+         (and (finds (nth 1 r) "restored") (fx= n 1)))))
+;; 6.
+(def- lockless ((sp str) (bk str) (dir str) (child str)) -> str (!io !fs !exec)
+  (nth 1 (sys-exec (append (list sp "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS")
+                           (child-cmd child (list bk dir))) "")))
+(def- no-locks ((sp str) (bk str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((two (cat root "/n2")) (a (lockless sp bk two "child-restore")) (made (sys-readdir two))
+         (b (lockless sp bk (cat root "/n1") "child-restore1")))
+    (chk (cat "no lock can be taken: " a " (files: " (str made) "); Tier 1: " b)
+         (and (finds a "flock failed") (null (sys-stat (cat two "/MANIFEST"))) (null (sys-stat (cat two "/wal.1.adbw")))
+              (null (sys-stat (cat two "/ckpt.1.adbc"))) (finds b "restored")))))
+
 ;; True when this binary is an x86-64 ELF: under qemu-user strace would trace the emulator.
 (def- x86-64-p () -> bool (!io !fs-ro !try)
   (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
@@ -105,12 +178,12 @@
              (_b (must (pitr/pitr-backup-online src (d "bk") 1))) (_c (stor/disk-db-close src)))
         (and (late sp (d "a") (child-cmd "child-make" (list (d "a"))) "made")
              (late sp (d "b") (child-cmd "child-restore" (list (d "bk") (d "b"))) "restored")
-             (during sp (d "bk") (d "c"))
+             (during sp (d "bk") (d "c")) (once sp (d "bk") (d "o")) (no-locks sp (d "bk") root)
              (killed sp (d "k") "pwrite64" 1) (killed sp (d "k") "fdatasync" 1)
              (killed sp (d "k") "renameat,renameat2" 1)
              (killed sp (d "k") "fsync" 1) (killed sp (d "k") "openat" 1))))))
 
 (def main () -> str (!io !fs !fs-ro !try !exec)
   (let ((ok (sh/with-temp-dir "alien_create_lock"
-              (lambda ((root str)) -> bool (faults root)))))
+              (lambda ((root str)) -> bool (and (too-big (cat root "/big")) (let-go (cat root "/go")) (faults root))))))
     (if ok "CREATE_LOCK_OK" (error "create_lock_test: FAILED (see the [FAIL] line above)"))))

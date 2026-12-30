@@ -895,24 +895,28 @@
                  (_ (atomic-write-file out-dir "wal.1.adbw" wh-bs)))
           (atomic-write-file out-dir "MANIFEST" m-bs)))))
 
-  ;; Restore to target and materialize a fresh, ready-to-open DiskDb directory at out-dir. It looks and writes under the
-  ;; LOCK of out-dir, so that no database is made there in between. Where the system can't lock a file (ENOSYS), it goes
-  ;; on without, and the open at the end decides.
+  ;; Write snap into out-dir and open it, under the lock lk: the handle keeps it, an error lets it go.
+  (def- restore-locked ((out-dir str) (snap st/DbSnap) (lk i64) (mode stor/DurabilityMode))
+      -> (res/Result stor/DiskDb dbt/DbErr) (!fs !fs-ro !try)
+    (match (write-restored out-dir snap)
+      ((res/Err e) (let ((_ (fd-close lk))) (dbt/db-err e "")))
+      ((res/Ok _) (stor/disk-db-open-locked out-dir lk 0 4194304 mode))))
+
+  ;; Restore to target and materialize a fresh, ready-to-open DiskDb directory at out-dir. It takes the LOCK of out-dir
+  ;; as a create does (stor/disk-db-lock) and holds it from its look to the handle that it returns, so that nobody makes
+  ;; or opens a database there in between. A raise, of the encoder past 64 MiB for one, lets the lock go, too.
   (def pitr-restore-to-dir ((backup-dir str) (archive-dir str) (target PitrTarget)
                             (out-dir str) (mode stor/DurabilityMode))
       -> (res/Result stor/DiskDb dbt/DbErr) (!fs !fs-ro !try)
     (try-ok ((snap (pitr-restore backup-dir archive-dir target)))
       (if (path-exists-p (pjoin out-dir "MANIFEST"))
          (dbt/db-err-conflict (cat "restore target dir already has MANIFEST: " out-dir))
-         (try-ok ((_ (mkdir-p out-dir)))
-           (let ((lk (wal/wal-take-lock out-dir)))
-             (cond
-               ((fx= lk -11) (dbt/db-err-conflict (cat "database locked: " out-dir)))
-               ((and (fx< lk 0) (not (fx= lk -38)))
-                (dbt/db-err-io (cat "lock open failed: " out-dir ": errno=" (str (fx* lk -1)))))
-               (t
-                (let ((written (write-restored out-dir snap)) (_ (if (fx< lk 0) 0 (fd-close lk))))
-                  (try-ok ((_ written)) (stor/disk-db-open-mode out-dir 0 4194304 mode))))))))))
+         (try-ok ((_ (mkdir-p out-dir))
+                  (lk (stor/disk-db-lock out-dir mode)))
+           (match (res/from-try (xa-try (lambda () -> (res/Result stor/DiskDb dbt/DbErr)
+                                          (restore-locked out-dir snap lk mode))))
+             ((res/Ok r) r)
+             ((res/Err msg) (let ((_ (fd-close lk))) (dbt/db-err-range (cat "restore failed: " msg)))))))))
 
   ;; == 8. DiskDb WAL Epoch Vacuum & Compaction (Vector/FTS Vacuum Live in db.pitr_multi) ==
 
