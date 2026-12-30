@@ -21,8 +21,8 @@
 ;;; committing, charging or redirecting -- keeps or uses a connection only when that digest
 ;;; matches exactly, so an unknown opener is pruned there. Broker controls carry no authority:
 ;;; closing, revoking, radios, power, app policy and firewall can end one, never charge or move it.
-;;; While a once-bound connection is open, its grant number is refused for every authority
-;;; even when the record is empty. When such a
+;;; An open once-bound connection holds its grant number against a dry run for every
+;;; authority, even when the record is empty. When such a
 ;;; connection goes away by any route, a number that isn't already recorded for its opener joins
 ;;; the empty-digest entry, which only ever grows and refuses its numbers for every authority.
 ;;; Dropping connections and merging records aren't admission, so either may push the
@@ -34,6 +34,24 @@
 ;;; 64 digests are present. A record
 ;;; dropped with the fields (copying fields after a close) is gone in base and here alike;
 ;;; restoring fences carries it.
+;;; net-evaluate-with-auth doesn't promise the code a commit returns. It reads the
+;;; state as supplied and hands that state back, while a commit that names an authority
+;;; syncs first and judges the synced state. The fences and watermark a sync writes can't
+;;; move the decision: the live fence check reads the policy plus the airplane and
+;;; shutdown flags the sync leaves alone, and the stale-barrier test answers the same
+;;; way either side of the watermark. Only the connections the sync prunes, and what
+;;; their one-shot numbers add to the empty-digest entry, separate the two codes. A
+;;; dry run can therefore refuse a commit that lands, when connections this authority
+;;; can't keep still fill a connection cap in the supplied state (35, then 0), or when
+;;; a foreign once-bound connection whose number its opener has recorded still holds
+;;; that number there (28, then 0). Those are the only refusals that can turn into an
+;;; admission. The other direction needs the record bound, and 41 is its only code:
+;;; pruning an uncovered once-bound connection adds the empty entry, and if that takes
+;;; the record to 64 authorities, a one-shot grant for a digest the record doesn't hold
+;;; is exhausted (0, then 41) even though the dry run had room. Combinations can also
+;;; move one refusal to another, because the used-number and record checks run before
+;;; the quota, endpoint and cap checks. A host that needs the commit's answer has to
+;;; commit; the dry run only tells it about the state it passed in.
 ;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects (native + Wasm32).
 
 (module os.net_policy
@@ -689,11 +707,14 @@
   ;; True only when dig names the authority that opened c; an empty dig matches nothing.
   (def- conn-own-auth? ((c ActiveConn) (dig str)) -> bool
     (and (fx> (len dig) 0) (equal (activeconn-auth-inst-digest c) dig)))
-  ;; True iff dig opened c and it matches the policy grant-app-id, grant-id, and grant-once.
-  (def- conn-matches-auth? ((c ActiveConn) (auth NetAuthPolicy) (dig str)) -> bool
+  ;; True iff c matches the policy's grant-app-id, grant-id and grant-once. Grant fields
+  ;; only: both callers have already established that the authority opened c, so a digest
+  ;; check here couldn't fire. The sync tests conn-own-auth? before its grant predicate
+  ;; and `and` short-circuits, while a charge or redirect looks c up in the state that
+  ;; sync returned, whose connections are either gone or that authority's own.
+  (def- conn-grant-matches-auth? ((c ActiveConn) (auth NetAuthPolicy)) -> bool
     (let ((gid (activeconn-grant-id c)) (aid (activeconn-app-id c)))
       (cond
-        ((not (conn-own-auth? c dig)) nil)
         ((fx<= gid 0) nil)
         ((netauthpolicy-has-net-grant auth)
          (and (equal (netauthpolicy-grant-app-id auth) aid)
@@ -756,7 +777,7 @@
       (netauthpolicy-barrier-gen auth) dig
       (lambda (c)
         (if (equal (activeconn-app-id c) target-app)
-          (conn-matches-auth? c auth dig)
+          (conn-grant-matches-auth? c auth)
           (fx> (activeconn-grant-id c) 0)))))
   ;; Latch revocation-pending, raise min-barrier-gen past last-barrier-gen, and tear down all conns.
   (def net-revoke-all-conns ((st NetPolicyState)) -> NetAuthResult
@@ -1435,7 +1456,8 @@
                                  (netconnectreq-req-metered req) (netconnectreq-byte-count req)
                                  (netconnectreq-endpoint req) (netconnectreq-port req)
                                  (netconnectreq-resolved-ip req) t t)))))))))
-  ;; Pure dry-run evaluation of a NetConnectReq against NetPolicyState and live NetAuthPolicy.
+  ;; Pure dry run against the state as supplied, which comes back unchanged. A commit
+  ;; syncs first, so its code can differ in either direction (see the module header).
   (def net-evaluate-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
                                (req NetConnectReq)) -> NetResult
     (let ((code (eval-with-auth-code st auth
@@ -1510,7 +1532,7 @@
          (let ((c (net-find-conn st-s conn-id)))
            (cond
              ((or (null c) (not (equal (activeconn-app-id c) app-id))) (deny-auth-res st-s 38 auth))
-             ((not (conn-matches-auth? c auth dig)) (deny-auth-res st-s 28 auth))
+             ((not (conn-grant-matches-auth? c auth)) (deny-auth-res st-s 28 auth))
              ((not (fx= (activeconn-route-kind c) (net-active-route st-s))) (deny-auth-res st-s 2 auth))
              ((and (not is-redir) (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) (activeconn-port c))))
               (deny-auth-res st-s 31 auth))

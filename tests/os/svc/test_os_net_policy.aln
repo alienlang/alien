@@ -681,6 +681,60 @@
                   "a drop past 64 entries or 1024 ranges still keeps every number")))
     7))
 
+;; n window-grant connections for app.a under one authority, opened in order.
+(def- dry-open-window ((st np/NetPolicyState) (n i64)) -> np/NetPolicyState
+  (if (fx= n 0)
+    st
+    (let* ((cm (np/net-commit-with-auth st
+                 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 nil 1 1 1
+                                        "salt-a" "digest-a") (once-req)))
+           (_ (need (np/netauthresult-ok cm) "window commit ok")))
+      (dry-open-window (np/netauthresult-state cm) (fx- n 1)))))
+
+;; A dry run reads the state as supplied, while a commit syncs it first, so
+;; the two codes part company in both directions. A dry run refuses commits
+;; that land when foreign connections still fill the app cap or hold a number
+;; their opener has recorded, and it allows a commit that doesn't land when
+;; pruning an uncovered once-bound connection fills the record.
+(def- test-evaluate-commit-disagreement () -> i64
+  (let* ((s1 (once-base))
+         (pol-b-win (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 nil 1 1 1
+                                           "salt-b" "digest-b"))
+         (s-full (dry-open-window s1 8))
+         (ev-cap (np/net-evaluate-with-auth s-full pol-b-win (once-req)))
+         (cm-cap (np/net-commit-with-auth s-full pol-b-win (once-req)))
+         (_ (need (and (= (np/net-app-conn-count s-full "app.a") 8)
+                       (= (np/netresult-code ev-cap) (np/DENY-CONN-LIMIT))
+                       (np/netauthresult-ok cm-cap)
+                       (= (np/net-active-conn-count (np/netauthresult-state cm-cap)) 1))
+                  "a dry run counts foreign connections the commit prunes first"))
+         ;; The opener recorded 9 when it committed, so pruning its connection
+         ;; doesn't add the number to the empty entry.
+         (sa (np/netauthresult-state
+               (np/net-commit-with-auth s1 (once-pol "salt-a" "digest-a" 9) (once-req))))
+         (ev-once (np/net-evaluate-with-auth sa (once-pol "salt-b" "digest-b" 9) (once-req)))
+         (cm-once (np/net-commit-with-auth sa (once-pol "salt-b" "digest-b" 9) (once-req)))
+         (_ (need (and (= (np/netresult-code ev-once) (np/DENY-NO-AUTH-GRANT))
+                       (np/netauthresult-ok cm-once)
+                       (= (np/net-active-conn-count (np/netauthresult-state cm-once)) 1)
+                       (= (len (np/netpolicystate-consumed-once-auths
+                                 (np/netauthresult-state cm-once))) 2))
+                  "a dry run holds a recorded foreign number the commit frees"))
+         ;; 63 recorded authorities and an unknown once-bound connection. The
+         ;; dry run has room for a new authority; the commit doesn't, because
+         ;; pruning that connection adds the empty entry first.
+         (s63 (once-rebuild s1 (list (once-hand-conn 1 9 t)) (once-entries 63 "a-" nil) nil 1))
+         (ev-new (np/net-evaluate-with-auth s63 (once-pol "salt-z" "digest-z" 10) (once-req)))
+         (cm-new (np/net-commit-with-auth s63 (once-pol "salt-z" "digest-z" 10) (once-req)))
+         (_ (need (and (np/netresult-allowed ev-new)
+                       (= (np/netresult-code ev-new) 0)
+                       (= (np/netauthresult-code cm-new) (np/NET-ERR-ID-EXHAUSTED))
+                       (= (np/net-active-conn-count (np/netauthresult-state cm-new)) 0)
+                       (= (len (np/netpolicystate-consumed-once-auths
+                                 (np/netauthresult-state cm-new))) 64))
+                  "a dry run allows a new authority the commit's prune exhausts")))
+    3))
+
 ;; The cleared policy a one-shot commit hands back, for a named authority.
 (def- once-cleared ((salt str) (dig str)) -> np/NetAuthPolicy
   (np/make-netauthpolicy nil nil nil "app.a" nil "" 0 nil 1 1 1 salt dig))
@@ -748,6 +802,19 @@
                        (= (np/net-active-conn-count (np/netauthresult-state rd-unk)) 0)
                        (= (once-code (np/netauthresult-state rd-unk) "salt-z" "digest-z" 9) 28))
                   "an unknown opener can't be redirected and its number stays refused"))
+         ;; No live grants at all: the grant predicate alone keeps a once-bound
+         ;; connection, because consuming the grant is what opened it. Only the
+         ;; opener's digest separates its own connection from a foreign one here.
+         (_ (need (and (= (np/net-active-conn-count
+                           (np/net-sync-authority sa (once-pol "salt-a" "digest-a" 9) nil)) 1)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-authority sa (once-pol "salt-b" "digest-b" 9) nil)) 0)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-policy sa nil nil nil "app.a" 1 1 1
+                                               "salt-b" "digest-b" nil)) 0)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-authority s-unk (once-pol "salt-a" "digest-a" 9) nil)) 0))
+                  "empty live grants don't keep a foreign once-bound connection"))
          (live9 (list (np/make-netlivegrant "app.a" 9 t)))
          (_ (need (and (= (np/net-active-conn-count
                            (np/net-sync-authority sa (once-pol "salt-a" "digest-a" 9) live9)) 1)
@@ -766,6 +833,15 @@
                        (np/netpolicystate-auth-revocation-pending s-sync-empty)
                        (= (np/net-active-conn-count s-sync-empty) 0))
                   "the explicit sync names its authority and an empty half latches revocation"))
+         ;; The other empty half. Hashing a salt with no digest would still
+         ;; prune this connection as foreign, so the latch is what tells the
+         ;; refusal apart from an ordinary prune. The number stays recorded
+         ;; for its opener either way.
+         (s-sync-no-dig (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 "salt-a" "" live9))
+         (_ (need (and (np/netpolicystate-auth-revocation-pending s-sync-no-dig)
+                       (= (np/net-active-conn-count s-sync-no-dig) 0)
+                       (= (once-code s-sync-no-dig "salt-a" "digest-a" 9) 28))
+                  "an empty digest latches revocation in the explicit sync"))
          ;; The sync inside a commit or a charge for another app is no softer:
          ;; matching epochs and a positive grant number don't keep a foreign conn.
          (pol-bb (np/make-netauthpolicy nil nil nil "app.a" t "app.b" 11 nil 1 1 1
@@ -814,7 +890,7 @@
                        (= (np/net-active-conn-count (np/netauthresult-state ch-dup-unk)) 1)
                        (= (once-code (np/netauthresult-state ch-dup-unk) "salt-a" "digest-a" 10) 28))
                   "a pruned duplicate with an unknown opener leaves its number recorded")))
-    14))
+    16))
 
 ;; Execute all os.net_policy headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
@@ -826,8 +902,9 @@
          (f (test-once-record-authority-scope))
          (g (test-once-record-growth))
          (h (test-once-record-merge-and-bounds))
-         (i (test-conn-authority-binding)))
+         (i (test-evaluate-commit-disagreement))
+         (j (test-conn-authority-binding)))
     (progn
-      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h i))))))))) " checks passed"))
+      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i j)))))))))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))
