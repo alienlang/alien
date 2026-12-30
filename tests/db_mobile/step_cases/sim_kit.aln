@@ -11,7 +11,7 @@
   (import db_mobile.engine :as en)
   (import db_mobile.sim :as sm)
   (export DbRes steps chk err= fails poisoned-p fresh create create-full new salt-for put-op commit put-with put-txt
-      rotate ckpt reopen-with reopen reopen-any crash lost seed drop exists-p absent-p all-absent-p none-durable-p
+      rotate ckpt reopen-with reopen reopen-any crash lost seed seed-obsolete drop exists-p absent-p all-absent-p none-durable-p
       space= db-space= row-vals txt= no-row-p degraded-p replay-code next-seq cycle cycle-12-logs reject-reopen-p
       destroying)
 
@@ -110,6 +110,11 @@
   (def seed ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> st/SimFs (st/sim-put-raw fs nm ed file b t))
 
   ;; Remove a file of an edition from both layers.
+  ;; Seed n one-byte obsolete segments seg-10-0.adms .. into fs.
+  (def seed-obsolete ((fs st/SimFs) (nm str) (ed str) (n i64)) -> st/SimFs
+    (if (fx= n 0) fs
+      (seed-obsolete (seed fs nm ed (cat "seg-" (cd/u60-to-dec (fx+ n 9)) "-0.adms") "x") nm ed (fx- n 1))))
+
   (def drop ((fs st/SimFs) (nm str) (ed str) (file str)) -> st/SimFs (st/sim-del-raw fs nm ed file t))
 
   ;; True iff the edition has the file in the pending layer (even if 0 bytes).

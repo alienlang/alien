@@ -12,7 +12,7 @@
   (import db_mobile.engine :as en)
   (import db_mobile.sim :as sm)
   (import step_cases.sim_kit :only (DbRes steps chk err= fails fresh new put-with put-txt rotate
-      ckpt reopen-with reopen reopen-any crash lost seed absent-p db-space= txt= no-row-p
+      ckpt reopen-with reopen reopen-any crash lost seed seed-obsolete absent-p db-space= txt= no-row-p
       degraded-p))
   (export g-rotation-edges g-half-done-writes g-open-edges)
 
@@ -144,10 +144,7 @@
   (def- frontier ((d sm/SimDb)) -> i64 (en/engine-durable-frontier (sm/simdb-engine d)))
 
   ;; The file system with n obsolete segments of one byte, seg-10-0.adms and up.
-  (def- with-obsolete ((fs st/SimFs) (n i64)) -> st/SimFs
-    (if (fx= n 0) fs
-      (let ((file (cat "seg-" (cd/u60-to-dec (fx+ n 9)) "-0.adms")))
-        (with-obsolete (seed fs "edge" (ed) file "x") (fx- n 1)))))
+  (def- with-obsolete ((fs st/SimFs) (n i64)) -> st/SimFs (seed-obsolete fs "edge" (ed) n))
 
   ;; True iff the engine knows of obsolete files that this open left behind.
   (def- more-obsolete-p ((d sm/SimDb)) -> bool
