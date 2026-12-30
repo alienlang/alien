@@ -23,6 +23,9 @@
 (extern-c t-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
 (extern-c t-setlocale "setlocale" ((category i32) (name c-str)) -> c-ptr)
 (extern-c t-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+(extern-c t-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c t-close "close" ((fd i32)) -> i32)
+(extern-c t-errno "__errno_location" () -> c-ptr)
 
 ;; A runtime state plus fixture handles by name. Verb lines name a fixture as "@name", or "h:@name" with the batch prefix.
 (struct Rig (st rt/RtState) (names (map str i64)))
@@ -227,6 +230,8 @@
        (gives g "EW_CHAIN @o 3 exp log cos" f32 (list 1) (list 1.0))
        (gives g "EW_CHAIN @o 5 sin tanh silu gelu sigmoid" f32 (list 1) (list 0.5))
        (gives g "EW_CHAIN @e 1 exp" f32 (list 0) nil)
+       (gives g (cat "EW_CHAIN @o 16" (s/repeat " adds:1" 16)) f32 (list 1) (list 16.0))
+       (refuses g "ERR_PARSE" (list (cat "EW_CHAIN @o 17" (s/repeat " adds:1" 17))) 0)
        (scalars g))))
 
 ;; Scalar syntax, read back by adding to zero.
@@ -503,6 +508,26 @@
        (gives g "QUANT_MATMUL w8a8_dyn @peak @codes @half none @bias 2 1 4 f32" f32 (list 2 1) (list 8065.5 1.0))
        (gives g "QUANT_MATMUL w8a8_dyn @bad @codes @half none none 1 1 4 f32" f32 (list 1 1) (list (qnan))))))
 
+;; Hash of every byte of the named tensor.
+(def- named-hash ((g Rig) (name str)) -> i64 !ffi
+  (let ((x (slot (rig-st g) (map-get (rig-names g) name)))) (fnv (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-nbytes x) 2166136261)))
+
+;; Hashes of the activations, weights and weight scale of the widest product, and the number of live tensors.
+(def- product-operands ((g Rig)) -> (list i64) !ffi
+  (list (named-hash g "a") (named-hash g "w") (named-hash g "half") (live (rig-st g))))
+
+;; Float activations can be 2^20 columns wide. Each column adds 1 * 1 * 0.5 to the product. One more column is refused
+;; before any operand is touched or an output allocated.
+(def- test-widest-product ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (g (add (make-rig st (map)) "half" f32 (list 0.5)))
+         (g (with-reply g "zeros" "ALLOC f32 1048577")) (g (with-reply g "a" "EW_CHAIN @zeros 1 adds:1"))
+         (g (with-reply g "w" "ALLOC u8 1048577")) (g (slice g "a20" "a" 0 f32 1048576)) (g (slice g "w20" "w" 0 (rt/DT-U8) 1048576)))
+    (ffi-memset (rt/tensorslot-host-ptr (slot st (map-get (rig-names g) "w"))) 1 1048577)
+    (let* ((n (gives g "QUANT_MATMUL w8a16 @a20 @w20 @half none none 1 1 1048576 f32" f32 (list 1 1) (list 524288.0)))
+           (before (product-operands g))
+           (n (refuses g "ERR_INVALID_ARG" (list "QUANT_MATMUL w8a16 @a @w @half none none 1 1 1048577 f32") n)))
+      (+ n (check "a refused 1048577-column product leaves its operands and allocates nothing" (equal (product-operands g) before))))))
+
 ;; Rows whose first element fixes the scale at 1 and whose second names the row: 127, r, 0..
 (def- marked-rows ((r i64) (acc (list f64))) -> (list f64)
   (if (fx< r 0) acc (marked-rows (fx- r 1) (append (cons 127.0 (cons (f64 r) (copies 30 0.0 nil))) acc))))
@@ -576,6 +601,26 @@
                                    (at "data.bin/x" "0 u8 1") (at "fifo" "0 u8 1")) 0)
        (refuses g "OVERFLOW" (list (at "data.bin" "0 u8 68719476737") (at "data.bin" "0 f32 4611686018427387904")) 0)
        (check "FILE_READ closes every descriptor it opens, and no other" (equal (open-fds) fds)))))
+
+;; Creates an empty file, or answers the errno of open. O_WRONLY | O_CREAT | O_EXCL, mode 0600.
+(def- create-errno ((path str)) -> i64 !ffi
+  (let ((fd (t-open path 193 384))) (if (fx< fd 0) (ffi-read-i32 (t-errno) 0) (progn (t-close fd) 0))))
+
+;; FILE_READ at its name and path limits, in a private directory right below /tmp: a long $TMPDIR would push the
+;; longest name past the longest path. The name guard has to pass a 255-byte name on to open, which can't find it yet.
+;; Reading the file back is skipped only on a filesystem whose names are shorter (ENAMETOOLONG).
+(def- test-file-limits ((st rt/RtState) (dir str)) -> i64 (!io !ffi !fs)
+  (let* ((g (make-rig st (map))) (at (lambda (name) (cat "FILE_READ " dir "/" name " 0 u8 1"))) (longest (s/repeat "n" 255))
+         ;; A path of n bytes to data.bin. Repeated slashes count towards the length but add no component.
+         (padded (lambda ((n i64)) -> str (cat "FILE_READ " dir (s/repeat "/" (fx- (fx- n (len dir)) 8)) "data.bin 0 u8 1")))
+         (n (refuses g "IO_ERROR" (list (at longest)) 0))
+         (made (create-errno (cat dir "/" longest))))
+    (write-file (cat dir "/data.bin") "A")
+    (check (cat "create a 255-byte name: errno " (str made)) (or (fx= made 0) (fx= made 36)))
+    (if (fx= made 0) (write-file (cat dir "/" longest) "x") (print "[SKIP] reading a 255-byte name: names are shorter here"))
+    (+ n (if (fx= made 0) (gives g (at longest) (rt/DT-U8) (list 1) (list 120.0)) 0)
+       (gives g (padded 4095) (rt/DT-U8) (list 1) (list 65.0))
+       (refuses g "BAD_ARGS" (list (at (cat longest "n")) (padded 4096)) 0))))
 
 ;; ---- Refusals ----
 
@@ -819,16 +864,17 @@
   (let* ((st (rt/rt-state-new 1)) (n (suite st))) (rt/rt-state-destroy! st) n))
 
 ;; Every suite, with dir as private scratch space.
-(def- suites ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
+(def- suites ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
   (let* ((a (report "ALLOC, EW_CHAIN" (on-state test-elementwise)))
          (m (report "scalars with a decimal comma"
                     (in-comma-locale (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8"))))
          (b (report "GEMV_ROWS, BMM_EX, GEMM_EPI" (on-state test-products)))
          (c (report "ARGSORT, TOPK_F32, BUCKETIZE, UNIQUE_CONSECUTIVE" (on-state test-ordering)))
          (d (report "LAYERNORM_FWD, LAYERNORM_BWD" (on-state test-layernorm)))
-         (e (report "QUANT_PACK_W, QUANT_PACK_S, QGEMM, QUANT_MATMUL" (on-state test-quant)))
+         (e (report "QUANT_PACK_W, QUANT_PACK_S, QGEMM, QUANT_MATMUL" (+ (on-state test-quant) (on-state test-widest-product))))
          (f (report "QD_QUANTIZE, QD_PACK_W, QD_PACK_S, QGATHER, ggml QGEMM" (on-state test-blocks)))
-         (st (rt/rt-state-new 1)) (h (report "FILE_READ" (test-file st dir)))
+         (st (rt/rt-state-new 1))
+         (h (report "FILE_READ" (+ (test-file st dir) (sh/with-temp-dir-in "/tmp" "compat-tq" (lambda ((d str)) (test-file-limits st d))))))
          (leak (check "FILE_READ leaves no tensor behind" (fx= (live st) 0)))
          (g (recorded-rig st)) (i (report "recorded replies" (check-recorded g (recorded) 0)))
          (j (report "registry and direct dispatch" (test-dispatch g dir)))
