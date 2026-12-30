@@ -944,6 +944,32 @@
        (check "half GEMM without EX refused" (refused (classic d s st (qc 'gemm) 'f16 'f16) s 'ERR_UNSUPPORTED 'classic-ex))
        (check "K=0 half GEMM without EX fills" (ran (classic d s st (put (qc 'gemm) 'k 0) 'f16 'f16) 'mem-zero)))))
 
+;; Only BMM_EX widens half inputs to an f32 output or takes a scale other
+;; than one. A plain GEMM and a plain BMM refuse both, in C's order, against
+;; a session that already launched so its calls and writes are nonzero.
+(def test-classic-plain-limits () -> int
+  (let* ((d (driver)) (sr (cb/stream-create d (sess (map) nil))) (st (cb/CbResult-value sr))
+         (s (good "plain limits base launch" (classic d (good "plain limits stream" sr) st (qc 'gemm) 'f32 'f32)))
+         (ex-half (classic d s st (qc 'bmm-ex) 'bf16 'f32))
+         (plain-half (classic d s st (qc 'gemm) 'f16 'f16))
+         (ex-alpha (classic d s st (put (qc 'bmm-ex) 'alpha 0.5) 'f32 'f32))
+         (bad-gemm (classic d s st (qc 'gemm) 'f16 'f32))
+         (bad-bmm (classic d s st (put (qc 'bmm) 'alpha 0.5) 'f32 'f32)))
+    (+ (check "plain half GEMM and BMM never widen to f32"
+         (and (> (calls s) 0) (not (null (writes s)))
+           (cb/ok? ex-half) (= (count-op (cb/CbResult-session ex-half) 'bmm-ex) 1)
+           (cb/ok? plain-half) (= (count-op (cb/CbResult-session plain-half) 'gemm-ex) 1)
+           (refused bad-gemm s 'ERR_INVALID_ARG 'classic-dtype)
+           (refused (classic d s st (qc 'bmm) 'bf16 'f32) s 'ERR_INVALID_ARG 'classic-dtype)
+           (equal (cb/CbResult-session bad-gemm) s)))
+       (check "plain GEMM and BMM take alpha one only"
+         (and (cb/ok? ex-alpha)
+           (f64= (get (at (last-args (cb/CbResult-session ex-alpha) 'bmm-ex) 2) 'alpha) 0.5)
+           (refused (classic d s st (put (qc 'gemm) 'alpha 0.5) 'f32 'f32) s 'ERR_INVALID_ARG 'classic-shape)
+           (refused bad-bmm s 'ERR_INVALID_ARG 'classic-shape)
+           (refused (classic d s st (put (qc 'gemm) 'alpha 0.0) 'f32 'f32) s 'ERR_INVALID_ARG 'classic-shape)
+           (equal (cb/CbResult-session bad-bmm) s))))))
+
 ;; Runs the same checks as a script and as a standalone native ELF.
 (def main () -> int !io
   (let ((n (+ (test-geometry) (test-views) (test-fp4) (test-capture) (test-fallback)
@@ -977,7 +1003,7 @@
               (test-pool) (test-pool-failure) (test-skewed-pool) (test-classic-pool-refusal) (test-detached-pool)
               (overlap-kinds '(gemm bmm bmm-ex) 0) (test-overlap-edges)
               (layout-kinds '(gemm bmm bmm-ex) 0) (test-alpha) (missing-ex-loop '((bmm . f16) (bmm . bf16) (bmm-ex . f16) (bmm-ex . bf16) (bmm-ex . f32)) 0)
-              (test-missing-ex-fallbacks))))
+              (test-missing-ex-fallbacks) (test-classic-plain-limits))))
     (print (cat "[PASS] CUDA cuBLAS FP4: " (str n) " checks passed"))
     0))
 

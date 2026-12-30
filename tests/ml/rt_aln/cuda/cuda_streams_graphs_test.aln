@@ -1117,6 +1117,55 @@
          (and (code unlisted "ERR_CUDA") (= (g/Outcome-cu unlisted) 705)
               (not (g/Session-poisoned (session unlisted))) (code unlisted-next ""))))))
 
+;; Wire boundaries a live graph makes observable: an explicit local
+;; selector is not the omitted one, replay takes at most three tokens, and
+;; a closed session answers no verb at all, not even the read-only selector.
+(def- wire-boundary-checks () -> i64
+  (let* ((graph (build-graph (start) 0 0)) (gid (g/Outcome-value graph)) (a (ok graph))
+         (h (g/graph-handles (session a) gid))
+         (bad-begin (wire a "CGRAPH_BEGIN" '("-1")))
+         (local (wire-ok a "CGRAPH_BEGIN" nil)) (group (wire-ok a "CGRAPH_BEGIN" '("0")))
+         (ran (wire a "CGRAPH_RUN_MANY" (list (str gid) "1" "2")))
+         (bad-replay (wire a "CGRAPH_RUN_MANY" (list (str gid) "1" "2" "3")))
+         (none (wire a "CGRAPH_RUN_MANY" nil))
+         (before (wire a "CUDA_STREAM_GET" nil))
+         (closed (ok (g/session-close! a)))
+         (bad-get (wire closed "CUDA_STREAM_GET" nil))
+         (bad-args (wire closed "CUDA_STREAM_GET" '("1"))))
+    (+ (ck "explicit CGRAPH_BEGIN -1 is a parse failure, omitted and 0 begin"
+         (and (> (cdr h) 0) (= (w/WireReply-status bad-begin) -1)
+           (equal (w/WireReply-payload bad-begin) "")
+           (code (w/WireReply-outcome bad-begin) "ERR_PARSE")
+           (null (trace (w/WireReply-outcome bad-begin)))
+           (equal (session (w/WireReply-outcome bad-begin)) (session a))
+           (equal (driver (w/WireReply-outcome bad-begin)) (driver a))
+           (not (g/capturing-p (session (w/WireReply-outcome bad-begin))))
+           (g/capturing-p (session local)) (null (called local 'graph-declare))
+           (g/capturing-p (session group)) (equal (called group 'graph-declare) '(0))))
+       (ck "graph replay takes three tokens, never a fourth or none"
+         (and (= (w/WireReply-status ran) 1)
+           (= (len (called (w/WireReply-outcome ran) 'graph-launch)) 2)
+           (= (w/WireReply-status bad-replay) -1) (equal (w/WireReply-payload bad-replay) "")
+           (code (w/WireReply-outcome bad-replay) "ERR_PARSE")
+           (null (trace (w/WireReply-outcome bad-replay)))
+           (equal (session (w/WireReply-outcome bad-replay)) (session a))
+           (equal (driver (w/WireReply-outcome bad-replay)) (driver a))
+           (equal (g/graph-handles (session (w/WireReply-outcome bad-replay)) gid) h)
+           (= (w/WireReply-status none) -1)
+           (code (w/WireReply-outcome none) "ERR_PARSE")
+           (equal (session (w/WireReply-outcome none)) (session a))))
+       (ck "closed session refuses even STREAM_GET after parsing it"
+         (and (= (w/WireReply-status before) 1) (equal (w/WireReply-payload before) "0")
+           (g/Session-closed (session closed)) (> (Mock-next (driver closed)) (high))
+           (= (w/WireReply-status bad-get) -1) (equal (w/WireReply-payload bad-get) "")
+           (code (w/WireReply-outcome bad-get) "ERR_NO_CUDA")
+           (null (trace (w/WireReply-outcome bad-get)))
+           (equal (session (w/WireReply-outcome bad-get)) (session closed))
+           (equal (driver (w/WireReply-outcome bad-get)) (driver closed))
+           (= (w/WireReply-status bad-args) -1)
+           (code (w/WireReply-outcome bad-args) "ERR_PARSE")
+           (equal (session (w/WireReply-outcome bad-args)) (session closed)))))))
+
 ;; Standalone ELF and alien-run use the same assertions and count.
 (def main () -> i64 (!io !try)
   (+ (stream-checks) (borrowed-checks) (limit-checks) (event-checks) (graph-checks)
@@ -1124,7 +1173,7 @@
      (pointer-checks) (index-checks) (buffer-scale-checks)
      (fatal-checks '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) 0)
      (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
-     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks) (gap2-checks) (drain-slot-checks)))
+     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks) (gap2-checks) (drain-slot-checks) (wire-boundary-checks)))
 
 ;; Emit the actual executed check count and fail via the test assertion itself.
 (def xa-cli-main () (!io !try)
