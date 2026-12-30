@@ -1,7 +1,7 @@
 ;;; CPU probe and tier table audits of the Typed Alien-S dispatch (runtime/ampk_cpu_s.als and the tier table files):
 ;;; the Linux and Apple feature queries against a scripted operating system on any host, the imports of every target
 ;;; (the optional Wasm32 tiers weak, the rest strong), and each slot of each native and Wasm32 tier table. Planted source mutants
-;;; prove that both checks fail closed.
+;;; and synthetic Wasm objects prove that the checks fail closed, import-resolved symbol names included.
 (module kernel_builds.cpu_probe
   (export run-cpu-probe)
 
@@ -525,6 +525,109 @@
       (and (not (null v)) (fx= (at v 0) 1) (fx= (at v 1) 4)
            (fx>= (at v 2) 0) (fx< (at v 2) dsegs) (fx= (at v 3) 0) (fx= (at v 4) 88))))
 
+  ;; True iff ds holds the hidden SIMD128 table alone, or both hidden tables on distinct Data segments when
+  ;; relaxed. A symbol named through the Import section counts here exactly like a directly named one.
+  (def- wasm-tables-ok-p ((relaxed bool) (dsegs i64) (ds (map str (vec i64)))) -> bool
+    (and (fx>= dsegs 0)
+         (wasm-hidden-table-p dsegs ds "ampk_tier_wasm")
+         (if relaxed
+           (and (wasm-hidden-table-p dsegs ds "ampk_tier_wasm_relaxed")
+                (not (fx= (at (get-or ds "ampk_tier_wasm" (vec)) 2)
+                          (at (get-or ds "ampk_tier_wasm_relaxed" (vec)) 2))))
+           (not (has ds "ampk_tier_wasm_relaxed")))))
+
+  ;; Encode a small non-negative integer as unsigned LEB128. The canary objects below carry their own encoder,
+  ;; so a bug shared with the parser under test can't cancel itself out.
+  (def- wasm-canary-uleb ((n i64)) -> str
+    (if (fx< n 128) (bytes-byte n)
+      (cat (bytes-byte (fxor (fxand n 127) 128)) (wasm-canary-uleb (fxshr n 7)))))
+
+  ;; A length-prefixed Wasm name.
+  (def- wasm-canary-name ((s str)) -> str
+    (cat (wasm-canary-uleb (len s)) s))
+
+  ;; One section or linking subsection: its id, its payload length, then the payload.
+  (def- wasm-canary-section ((id i64) (payload str)) -> str
+    (cat (wasm-canary-uleb id) (wasm-canary-uleb (len payload)) payload))
+
+  ;; One Import entry, where desc holds the descriptor byte and everything after it.
+  (def- wasm-canary-import ((mod str) (fld str) (desc str)) -> str
+    (cat (wasm-canary-name mod) (wasm-canary-name fld) desc))
+
+  ;; One WASM_SYMBOL_TABLE entry for a function, global, tag or table, before any explicit name.
+  (def- wasm-canary-sym ((kind i64) (flags i64) (idx i64)) -> str
+    (cat (wasm-canary-uleb kind) (wasm-canary-uleb flags) (wasm-canary-uleb idx)))
+
+  ;; A small object shaped like the shipped kernels, holding one hidden 88-byte table plus the memory, stack pointer (global 0) and
+  ;; indirect table (table 0) the compiler imports; function and tag imports around them pin the per-kind counting and the explicit-name path.
+  (def- wasm-canary-obj ((func-mod str) (func-fld str) (global-idx i64)) -> str
+    (let* ((func (cat (wasm-canary-uleb 0) (wasm-canary-uleb 0)))
+           (imports (cat (wasm-canary-uleb 7)
+                         (wasm-canary-import func-mod func-fld func)
+                         (wasm-canary-import "env" "__linear_memory"
+                                             (cat (wasm-canary-uleb 2) (wasm-canary-uleb 0) (wasm-canary-uleb 1)))
+                         (wasm-canary-import "env" "__indirect_function_table"
+                                             (cat (wasm-canary-uleb 1) (wasm-canary-uleb 112)
+                                                  (wasm-canary-uleb 0) (wasm-canary-uleb 0)))
+                         (wasm-canary-import "env" "__stack_pointer"
+                                             (cat (wasm-canary-uleb 3) (wasm-canary-uleb 127) (wasm-canary-uleb 1)))
+                         (wasm-canary-import "env" "canary_func_two" func)
+                         (wasm-canary-import "env" "canary_tag"
+                                             (cat (wasm-canary-uleb 4) (wasm-canary-uleb 0) (wasm-canary-uleb 0)))
+                         (wasm-canary-import "host" "canary_host" func)))
+           (syms (cat (wasm-canary-uleb 7)
+                      (cat (wasm-canary-uleb 1) (wasm-canary-uleb 4) (wasm-canary-name "ampk_tier_wasm")
+                           (wasm-canary-uleb 0) (wasm-canary-uleb 0) (wasm-canary-uleb 88))
+                      (wasm-canary-sym 0 16 0)
+                      (wasm-canary-sym 5 144 0)
+                      (wasm-canary-sym 2 16 global-idx)
+                      (wasm-canary-sym 0 16 1)
+                      (wasm-canary-sym 4 16 0)
+                      (cat (wasm-canary-sym 0 80 2) (wasm-canary-name "host.canary_host"))))
+           (data (cat (wasm-canary-uleb 1) (wasm-canary-uleb 0) (wasm-canary-uleb 65) (wasm-canary-uleb 0)
+                      (wasm-canary-uleb 11) (wasm-canary-uleb 88) (s/repeat (bytes-byte 0) 88))))
+      (cat (bytes-byte 0) "asm" (wasm-canary-uleb 1) (wasm-canary-uleb 0) (wasm-canary-uleb 0) (wasm-canary-uleb 0)
+           (wasm-canary-section 1 (cat (wasm-canary-uleb 1) (wasm-canary-uleb 96)
+                                       (wasm-canary-uleb 0) (wasm-canary-uleb 0)))
+           (wasm-canary-section 2 imports)
+           (wasm-canary-section 11 data)
+           (wasm-canary-section 0 (cat (wasm-canary-name "linking") (wasm-canary-uleb 2)
+                                       (wasm-canary-section 8 syms))))))
+
+  ;; The import-name canaries, which need no LLVM tool: the control hides ampk_tier_wasm_relaxed in a module name, while the same
+  ;; name in a field must fail the SIMD128 table check and global 2 must fail closed despite function 2 and its otherwise-unused field.
+  (def- check-wasm-import-canaries ((dir str)) -> i64 (!io !fs !fs-ro)
+    (let* ((clean-path (cat dir "/canary-import-clean.o"))
+           (relaxed-path (cat dir "/canary-import-relaxed.o"))
+           (bad-path (cat dir "/canary-import-bad-kind.o"))
+           ;; Global 2 matters here, not global 1: no other entry produces function 2's field canary_host (its explicit
+           ;; name is host.canary_host), so a cross-kind fallback can't hide behind the duplicate-name guard.
+           (_w (progn (write-file clean-path (wasm-canary-obj "ampk_tier_wasm_relaxed" "canary_func" 0))
+                      (write-file relaxed-path (wasm-canary-obj "env" "ampk_tier_wasm_relaxed" 0))
+                      (write-file bad-path (wasm-canary-obj "ampk_tier_wasm_relaxed" "canary_func" 2))))
+           (clean (wasm-data-syms clean-path)) (ds (cdr clean))
+           (relaxed (wasm-data-syms relaxed-path))
+           (bad (wasm-data-syms bad-path))
+           (clean-ok (and (fx= (car clean) 1) (fx= (len ds) 7) (wasm-tables-ok-p nil (car clean) ds)
+                          (equal (get-or ds "ampk_tier_wasm" nil) (vec 1 4 0 0 88))
+                          (equal (get-or ds "canary_func" nil) (vec 0 16 -1 -1 -1))
+                          (equal (get-or ds "canary_func_two" nil) (vec 0 16 -1 -1 -1))
+                          (equal (get-or ds "__indirect_function_table" nil) (vec 5 144 -1 -1 -1))
+                          (equal (get-or ds "__stack_pointer" nil) (vec 2 16 -1 -1 -1))
+                          (equal (get-or ds "canary_tag" nil) (vec 4 16 -1 -1 -1))
+                          (equal (get-or ds "host.canary_host" nil) (vec 0 80 -1 -1 -1))))
+           (relaxed-ok (and (fx= (car relaxed) 1) (fx= (len (cdr relaxed)) 7)
+                            (equal (get-or (cdr relaxed) "ampk_tier_wasm_relaxed" nil) (vec 0 16 -1 -1 -1))
+                            (not (has (cdr relaxed) "canary_func"))
+                            (not (wasm-tables-ok-p nil (car relaxed) (cdr relaxed)))))
+           (bad-ok (and (fx= (car bad) -1) (fx= (len (cdr bad)) 0))))
+      (if (and clean-ok relaxed-ok bad-ok)
+        (progn (print "[PASS] cpu probe Wasm import names: exact field per kind, a relaxed import refused, a wrong-kind index closed") 0)
+        (progn (print-err (cat "[FAIL] cpu probe Wasm import names: clean=" (str clean-ok) " " (str clean)
+                               ", relaxed import=" (str relaxed-ok) " " (str relaxed)
+                               ", wrong-kind index=" (str bad-ok) " " (str bad) "\n"))
+               1))))
+
   ;; Build one Wasm32 tier object in the tree at root and count its wrong table entries; -1 when a tool fails. The
   ;; SIMD128 object holds its own 88-byte table alone, while the relaxed one holds both, since its tier borrows the
   ;; SIMD128 A8 quantization, Q8_0 dots and f32 dot. Extra DATA relocations count as wrong too.
@@ -538,13 +641,7 @@
         (let* ((parsed (wasm-data-syms obj))
                (dsegs (car parsed))
                (ds (cdr parsed))
-               (tables (and (fx>= dsegs 0)
-                            (wasm-hidden-table-p dsegs ds "ampk_tier_wasm")
-                            (if relaxed
-                              (and (wasm-hidden-table-p dsegs ds "ampk_tier_wasm_relaxed")
-                                   (not (fx= (at (get-or ds "ampk_tier_wasm" (vec)) 2)
-                                             (at (get-or ds "ampk_tier_wasm_relaxed" (vec)) 2))))
-                              (not (has ds "ampk_tier_wasm_relaxed")))))
+               (tables (wasm-tables-ok-p relaxed dsegs ds))
                (simd (check-wasm-table "wasm_simd128" "wwwwwwwwwwwwwwwwwwwww"
                                        (wasm-data-relocs (s/split-lines (at r 1)) nil nil) loud))
                (rest (if relaxed
@@ -605,4 +702,5 @@
   (def run-cpu-probe ((dir str) (driver-src str) (os-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((work (cat dir "/cpu-probe")))
       (if (not (sh/mkdir-p work)) (error (cat "cpu probe: cannot create " work)))
-      (tc/add-results (run-scripted work driver-src os-src) (run-objects work)))))
+      (tc/add-results (check-wasm-import-canaries work)
+                      (tc/add-results (run-scripted work driver-src os-src) (run-objects work))))))
