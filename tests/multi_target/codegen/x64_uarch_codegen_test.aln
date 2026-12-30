@@ -695,6 +695,38 @@
   (let ((r (sh/exec-cmd (list comp "--call" "xa-be-x64-merge-tails" "--args" (cat "(" (cat ir (cat " \"" (cat fn "\")"))))) "")))
     (cons (fx= (at r 0) 0) (s/trim (at r 1)))))
 
+;; The merge-tails fixtures below use hosted runtime calls, GC-slot pushes and TC accesses, so their dumps are tagged `air`.
+;; Each row `(name body instruction)` is one such construct: the body verifies as hosted MIR, and a raw `x64-alien-s` dump of
+;; it is refused at that instruction. An empty instruction marks the control row, which both tags accept.
+(def- raw-s-refusal-rows () -> list
+  (let ((pro "(18 5) (1 5 4) (20 0) (12 4 56) ") (end " (4 0 0) (1 4 5) (19 5) (21)"))
+    (list
+      (list "control" (cat pro end) "")
+      (list "runtime call" (cat pro "(28 7 7) (5 \"e\" \".L\") (9 \"rt_prim_oob_val\") (0 \".L\")" end) "(9 \"rt_prim_oob_val\")")
+      (list "runtime tail jump" (cat pro "(28 7 7) (5 \"e\" \".L\") (1 4 5) (19 5) (7 \"rt_prim_oob_val\") (0 \".L\")" end)
+        "(7 \"rt_prim_oob_val\")")
+      (list "push-i 8" (cat "(18 5) (1 5 4) (20 8)" end) "(20 8)")
+      (list "push-i 1" (cat "(18 5) (1 5 4) (20 1)" end) "(20 1)")
+      (list "TC access" (cat pro "(70 8 0)" end) "(70 8 0)"))))
+
+;; Check every row under both dump tags.
+(def- check-raw-s-refusals ((irv str) (dir str) (rows list)) -> i64 (!io !fs !exec)
+  (if (null rows) 0
+    (let* ((r (car rows)) (path (join-path dir "raw_refusal.mir")) (argv (list irv "--strict-unpriv" "--air-file" path))
+           (dump (lambda ((tag str)) -> str
+                   (cat "(xa-air-mir-dump \"" tag "\" nil nil ((\"xfn_rr\" 0 0 t ((0 \"xfn_rr\") " (nth 1 r) ") nil)))\n")))
+           (_wa (write-file path (funcall dump "air")))
+           (hosted (sh/exec-cmd argv ""))
+           (_wr (write-file path (funcall dump "x64-alien-s")))
+           (raw (sh/exec-cmd argv ""))
+           (refused (nth 2 r))
+           (ok (if (equal refused "") (fx= (at raw 0) 0)
+                 (and (not (fx= (at raw 0) 0))
+                      (s/contains (cat (at raw 1) (at raw 2)) (cat "raw Alien-S forbids instruction " refused))))))
+      (fx+ (fx+ (ck (fx= (at hosted 0) 0) (cat "hosted MIR accepts: " (nth 0 r)) (cat (at hosted 1) (at hosted 2)))
+                (ck ok (cat "raw Alien-S verdict: " (nth 0 r)) (cat (at raw 1) (at raw 2))))
+           (check-raw-s-refusals irv dir (cdr rows))))))
+
 ;; Verify uncounted-frame `rbx` restore/save tail-merge safety via direct IR-unit calls + strict-unpriv IRV:
 ;; full/partial & reverse epilogues, positive identical-state merges, label-carry (M11), NHR header (20 1515870806)
 ;; (M15), cross-block post-restore branch (L1a/P1), late post-branch rbx save (L1b/J2), non-vacuous cpuid bracket
@@ -1316,7 +1348,8 @@
                                                 (fx+ (check-merge-tail-r3-pins comp irv dir)
                                                      (fx+ (check-merge-tail-r4-pins comp irv dir)
                                                           (fx+ (check-merge-tail-r5-pins comp irv dir)
-                                                               (check-merge-tail-r5-prov-pins comp irv dir))))))))))))
+                                                               (fx+ (check-merge-tail-r5-prov-pins comp irv dir)
+                                                                    (if (sh/exec-p irv) (check-raw-s-refusals irv dir (raw-s-refusal-rows)) 0)))))))))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_uarch_codegen_test: ALL PASSED") 0)
