@@ -1,6 +1,14 @@
 ;;; Baseline SSE2 / AArch64 NEON Q4_0 and Q8_0 GEMV/GEMM. Build with --allow-fp-simd --verify-ir.
 ;;; Select --quoted-def v128-vnni-q4-kernels,v128-vnni-q4-x64 for x86-64, or
 ;;; --quoted-def v128-vnni-q4-kernels,v128-vnni-q4-a64 for AArch64, matching --target.
+;;; The selector must match the machine that will run the object, because the compiler cannot check
+;;; that for you. The x64 policy on AArch64 is the dangerous direction: it would treat two tags on
+;;; one buffer as different addresses, read a tagged null as nonzero, and let a span cross 2^56, so
+;;; an alias the kernel should refuse would reach memory. The a64 policy on x86-64 instead collapses
+;;; addresses that differ only in the top byte and refuses spans the machine could hold, which is why
+;;; only the test suite builds it that way, to run the AArch64 validation on x86-64 hardware.
+;;; Selecting the kernels without exactly one policy fails closed at build time: with none the address
+;;; helpers are unresolved, and with both they are duplicate symbols.
 ;;;
 ;;; Weight rows hold ceil(k/32) GGML blocks. Q4_0 holds 16 bytes: low nibbles are depths 0..15, high nibbles 16..31,
 ;;; each biased by 8. Q8_0 holds 32 signed bytes. Each block starts with a little-endian binary16 scale, or binary32
@@ -8,10 +16,14 @@
 ;;; are f32. GEMM C is row-major; ldc counts elements. No buffer needs alignment. Depths past k never contribute.
 ;;;
 ;;; Lengths count bytes. A and W may alias; C and scratch must each be disjoint from all other declared ranges.
-;;; x86-64 checks full unsigned 64-bit ranges; an exclusive end that wraps is invalid. AArch64 validates low 56 bits
-;;; before null, range and overlap checks; the exclusive end may equal 2^56 but not exceed it. Memory accesses keep
-;;; the original tagged pointers. Nulls, negative lengths, short buffers, bad modes or widths,
-;;; dimensions outside [0, 2^30], and ldc < n also give -1. Validation precedes any access, even for empty products.
+;;; x86-64 checks full unsigned 64-bit ranges; an exclusive end that wraps is invalid, and its standalone
+;;; overlap checks keep their original treatment of null and empty spans. AArch64 drops the top byte with
+;;; (bit-and addr 0x00ffffffffffffff) before every null, range and overlap check, in the products and in the
+;;; standalone checks alike. A pointer that is null once untagged is refused even when its span or the product
+;;; is empty, and the exclusive end may equal 2^56 but not exceed it. Only the validation copies lose the tag,
+;;; so memory accesses keep the caller's original tagged pointers. Nulls, negative lengths, short buffers, bad
+;;; modes or widths, dimensions outside [0, 2^30], and ldc < n also give -1. Validation precedes any access,
+;;; even for empty products.
 ;;; m = 0 or n = 0 writes nothing; k = 0 writes +0 to each logical cell. Scratch is private to each concurrent call.
 ;;;
 ;;; GEMM sums exact integer block dots times the A scale and then the W scale in f64, in block order, without FMA.
@@ -37,9 +49,10 @@
   '(
 ;; Linux AArch64 ignores the top byte when identifying the memory behind a pointer.
 (def- checked_addr ((p i64)) -> i64 (return (bit-and p 0x00ffffffffffffff)))
-;; The normalized exclusive endpoint may equal 2^56, but cannot cross into a tag byte.
+;; A normalized null is invalid even for an empty span. The exclusive endpoint may equal 2^56, but it
+;; cannot cross into a tag byte, so one byte past it is already too far.
 (def- valid_range ((p i64) (n i64)) -> i64
-  (return (if (or (< n 0) (u> n (- 72057594037927936 p))) 0 1)))
+  (return (if (or (= p 0) (< n 0) (u> n (- 72057594037927936 p))) 0 1)))
   ))
 
 ;; Shared arithmetic and ABI leaves; select exactly one address policy alongside these forms.
@@ -67,7 +80,8 @@
     (if (or (= (call-leaf valid_range pa al) 0) (= (call-leaf valid_range pb bl) 0)) (return -1))
     (return (if (= (call-leaf apart pa al pb bl) 0) 1 0))))
 
-;; Checks all writable byte ranges without access; the standalone check permits null/empty spans.
+;; Checks all writable byte ranges without access. A and W may alias, and what counts as a usable
+;; span comes from the selected policy, so the AArch64 check refuses a null span here as well.
 (def v128_vnni_check_overlap ((a (ptr u8)) (al i64) (w (ptr u8)) (wl i64) (c (ptr u8)) (cl i64)
                               (ws (ptr u8)) (sl i64)) -> i64
   (let ((pa i64 (call-leaf checked_addr (ptr-addr a))) (pw i64 (call-leaf checked_addr (ptr-addr w)))

@@ -1,8 +1,12 @@
 ;;; Native Linux x86-64 / AArch64 tests for the portable Q4_0 and Q8_0 leaf, using only Alien source.
-;;; The kernel build selects its matching address policy with --quoted-def; AArch64 tests include TBI tags.
+;;; The kernel build selects its matching address policy with --quoted-def. Address validation is integer
+;;; work, so the suite also builds the AArch64 policy (v128-vnni-q4-a64) for the host target -- on x86-64
+;;; that means --target x86-64-linux -- and runs the full top-byte-ignore validation natively there, rather
+;;; than only on AArch64 hardware. That second library also does real Q4_0/Q8_0 work on untagged buffers,
+;;; while a native AArch64 run additionally checks accesses through genuinely tagged pointers.
 ;;; Build from the repository root with build/alien --lib-dir lib --file <this> -Os --link-exe <exe> --link-lib dl --link-lib m.
 ;;; ALIEN_NO_SIMD=1 requests the leaf's caller-owned scalar mode. ALIEN_V128_VNNI_Q4_FAULTS=1 builds isolated
-;;; numerical mutants. ALIEN_V128_VNNI_Q4_BENCH=1 times the two modes against each other and checks each result.
+;;; numerical and TBI mutants. ALIEN_V128_VNNI_Q4_BENCH=1 times the two modes and checks each result.
 
 (import sh :as sh)
 (import str :as s)
@@ -421,8 +425,11 @@
   (must (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) (api-pair p) a al b bl) want) "pair overlap status"))
 
 ;; Cover writable overlap, adjacency and empty ranges on both targets; x86-64 also checks its full unsigned word.
+;; The policies part company on a null span: x86-64 keeps its original answer, while AArch64 refuses a span
+;; that is null once untagged, so an all-zero declaration is only legal in the x86-64 library.
 (def- overlap-cases! ((p Api) (tbi bool)) -> i64 (!ffi !dyn !io)
-  (dolist (v '((0 0 0 0 0 0 0 0) (4096 32 4096 32 4128 32 4160 72))) (overlap! p 0 v))
+  (overlap! p (if tbi -1 0) '(0 0 0 0 0 0 0 0))
+  (overlap! p 0 '(4096 32 4096 32 4128 32 4160 72))
   (dolist (v '((4096 32 8192 32 4127 1 16384 72) (4096 32 8192 32 8223 1 16384 72)
                (4096 32 8192 32 12288 32 12319 72) (4096 32 8192 32 12288 32 4127 72)
                (4096 32 8192 32 12288 32 8223 72) (4096 -1 8192 32 12288 32 16384 72))) (overlap! p -1 v))
@@ -607,6 +614,190 @@
       (print "[PASS] both guards signal SIGSEGV; live FE_INVALID and FE_OVERFLOW controls signal SIGFPE")
       0)))))
 
+;; ---- AArch64 top-byte-ignore validation, run natively ----
+
+;; These cases run the a64 policy in a library built for the host, so they don't need AArch64 hardware
+;; or a tagged-pointer syscall. The addresses are synthetic and deliberately unmapped: a case the kernel
+;; accepts is either a standalone check or an empty product, so accepting it can't touch memory, while a
+;; live case is one the kernel has to refuse before any access. Empty and standalone cases come first, so
+;; a broken policy fails an assertion here instead of faulting on a later live refusal. Tags are 0 (untagged),
+;; 180 (0xb4) and 181 (0xb5); 0xb4 and 0xb5 on one low address, and 0xb4 against the untagged address,
+;; must read as the same memory.
+(def- tbi-top () -> int 72057594037927936)
+
+;; One record per operand: address field, length field, disjoint base and declared bytes. The byte counts
+;; clear the live 3x5x37 GEMM and 5x37 GEMV in either format, so a live refusal can't be a short buffer in
+;; disguise, and the scratch count clears the 72-byte minimum with room to spare.
+(def- tbi-operands () -> (list any)
+  (list (list 'a 'al 65536 512) (list 'w 'wl 131072 512) (list 'c 'cl 196608 512) (list 'ws 'sl 262144 128)))
+
+;; The writable pairs, in the order the kernel checks them. A/W is missing on purpose, because the two
+;; inputs may alias; that pair gets its own acceptance cases below.
+(def- tbi-writable () -> (list any)
+  (let ((o (tbi-operands)))
+    (list (list (nth 2 o) (nth 0 o)) (list (nth 2 o) (nth 1 o)) (list (nth 2 o) (nth 3 o))
+          (list (nth 3 o) (nth 0 o)) (list (nth 3 o) (nth 1 o)))))
+
+;; A fully empty product, or a live product that's valid until a case patches one operand.
+(def- tbi-args ((gemv bool) (live bool)) -> (list int)
+  (if live
+    (list (if gemv 1 3) 5 37 65536 512 131072 512 1 196608 512 8 262144 128)
+    (list 0 0 0 65536 512 131072 512 1 196608 512 0 262144 128)))
+
+;; Move a pair of operands onto one base far from the rest, the second shifted by the given bytes.
+(def- tbi-moved ((xs (list int)) (x (list any)) (y (list any)) (tx i64) (ty i64) (shift i64)) -> (list int)
+  (patch xs (list (car x) (tagged 1048576 tx) (car y) (tagged (fx+ 1048576 shift) ty))))
+
+;; Every operand retagged with one tag, still disjoint.
+(def- tbi-retagged ((xs (list int)) (tag i64)) -> (list int)
+  (patch xs (list 'a (tagged 65536 tag) 'w (tagged 131072 tag) 'c (tagged 196608 tag) 'ws (tagged 262144 tag))))
+
+;; Standalone pair check, with all 64 pointer bits preserved through the FFI.
+(def- tbi-pair! ((p Api) (a int) (al i64) (b int) (bl i64) (want i64) (note str)) -> i64 !ffi
+  (must (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) (api-pair p) a al b bl) want)
+        (cat "TBI pair " note ": " (str (list a al b bl)) " expected " (str want))))
+
+;; Standalone four-operand check, fed the spans out of a call's argument list.
+(def- tbi-check! ((p Api) (xs (list int)) (want i64) (note str)) -> i64 !ffi
+  (let ((v (list (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 8 xs) (nth 9 xs) (nth 11 xs) (nth 12 xs))))
+    (must (fx= want (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (api-overlap p)
+                     (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v)))
+          (cat "TBI check_overlap " note ": " (str v) " expected " (str want)))))
+
+;; One product call. Mode -1 is the legacy export for the format, while 0 and 1 are the explicit scalar
+;; and SIMD dispatches, so the loop over all three covers every computing export in both modes.
+(def- tbi-call! ((p Api) (gemv bool) (q4 bool) (mode i64) (xs (list int)) (want i64) (note str)) -> i64 !ffi
+  (must (fx= (invoke p gemv q4 mode xs) want)
+        (cat "TBI " (if gemv "GEMV " "GEMM ") (if q4 "Q4_0 " "Q8_0 ") "mode " (str mode) " " note
+             ": " (str xs) " expected " (str want))))
+
+;; v128_vnni_overlap on both operands: aliases, a one-byte shift, a last-byte touch, adjacency either way,
+;; empty spans, tagged null, and both sides of 2^56.
+(def- tbi-standalone-pair! ((p Api)) -> i64 !ffi
+  (dolist (tags '((180 181) (180 0) (0 0)))
+    (let ((x (car tags)) (y (cadr tags)))
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 65536 y) 512 1 "exact alias")
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 65537 y) 512 1 "shifted by one byte")
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 66047 y) 512 1 "last byte overlaps")
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 66048 y) 512 0 "adjacent after")
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 65024 y) 512 0 "adjacent before")
+      (tbi-pair! p (tagged 65536 x) 0 (tagged 65536 y) 512 0 "empty first span")
+      (tbi-pair! p (tagged 65536 x) 512 (tagged 65536 y) 0 0 "empty second span")))
+  (dolist (tag '(0 180 181))
+    (tbi-pair! p (tagged 0 tag) 0 65536 512 -1 "null first span, empty")
+    (tbi-pair! p (tagged 0 tag) 512 65536 512 -1 "null first span, live")
+    (tbi-pair! p 65536 512 (tagged 0 tag) 0 -1 "null second span, empty")
+    (tbi-pair! p 65536 512 (tagged 0 tag) 512 -1 "null second span, live")
+    (tbi-pair! p (tagged (- (tbi-top) 512) tag) 512 65536 512 0 "first span ends at 2^56")
+    (tbi-pair! p (tagged (+ (- (tbi-top) 512) 1) tag) 512 65536 512 -1 "first span ends at 2^56 + 1")
+    (tbi-pair! p 65536 512 (tagged (- (tbi-top) 512) tag) 512 0 "second span ends at 2^56")
+    (tbi-pair! p 65536 512 (tagged (+ (- (tbi-top) 512) 1) tag) 512 -1 "second span ends at 2^56 + 1")
+    (tbi-pair! p (tagged 65536 tag) -1 131072 512 -1 "negative first length")
+    (tbi-pair! p 65536 512 (tagged 131072 tag) -1 -1 "negative second length"))
+  0)
+
+;; v128_vnni_check_overlap on all four operands, then every writable pair and the legal read/read alias.
+(def- tbi-standalone-check! ((p Api)) -> i64 !ffi
+  (let ((base (tbi-args nil nil)))
+    (dolist (tag '(0 180 181)) (tbi-check! p (tbi-retagged base tag) 0 "disjoint spans under one tag"))
+    (tbi-check! p (patch base (list 'a (tagged 65536 180) 'w (tagged 131072 181) 'ws (tagged 262144 181)))
+                0 "disjoint spans under mixed tags")
+    (dolist (o (tbi-operands))
+      (dolist (tag '(0 180 181))
+        (let ((len (nth 3 o)))
+          (tbi-check! p (patch base (list (car o) (tagged 0 tag) (cadr o) 0)) -1 "null span, empty")
+          (tbi-check! p (patch base (list (car o) (tagged 0 tag))) -1 "null span, live")
+          (tbi-check! p (patch base (list (car o) (tagged (- (tbi-top) len) tag))) 0 "span ends at 2^56")
+          (tbi-check! p (patch base (list (car o) (tagged (+ (- (tbi-top) len) 1) tag))) -1 "span ends at 2^56 + 1")
+          (tbi-check! p (patch base (list (car o) (tagged (nth 2 o) tag) (cadr o) -1)) -1 "negative length"))))
+    (dolist (pair (tbi-writable))
+      (dolist (tags '((180 181) (180 0) (0 0)))
+        (let* ((x (car pair)) (y (cadr pair)) (len (nth 3 x)))
+          (tbi-check! p (tbi-moved base x y (car tags) (cadr tags) 0) -1 "writable exact alias")
+          (tbi-check! p (tbi-moved base x y (car tags) (cadr tags) 1) -1 "writable pair shifted by one byte")
+          (tbi-check! p (tbi-moved base x y (car tags) (cadr tags) (fx- len 1)) -1 "writable last byte overlaps")
+          (tbi-check! p (tbi-moved base x y (car tags) (cadr tags) len) 0 "writable pair adjacent")
+          (tbi-check! p (patch (tbi-moved base x y (car tags) (cadr tags) 0) (list (cadr x) 0))
+                      0 "empty writable span doesn't overlap"))))
+    (dolist (tags '((180 181) (180 0) (0 0)))
+      (dolist (shift '(0 1 511))
+        (tbi-check! p (tbi-moved base (nth 0 (tbi-operands)) (nth 1 (tbi-operands)) (car tags) (cadr tags) shift)
+                    0 "the two inputs may alias"))))
+  0)
+
+;; One product export in one mode. Every operand gets tagged null, an end past 2^56 and a negative
+;; length on empty and live shapes, and an end at exactly 2^56 on empty ones, where nothing is read.
+;; Every writable pair gets the alias cases on both shapes too.
+(def- tbi-compute! ((p Api) (gemv bool) (q4 bool) (mode i64)) -> i64 !ffi
+  (let* ((empty (tbi-args gemv nil)) (live (tbi-args gemv t))
+         (bare (patch empty '(al 0 wl 0 cl 0 sl 72))))
+    (dolist (tag '(0 180 181))
+      (tbi-call! p gemv q4 mode (tbi-retagged empty tag) 0 "empty, disjoint spans under one tag"))
+    (tbi-call! p gemv q4 mode (patch empty (list 'a (tagged 65536 180) 'w (tagged 131072 181)
+                                                 'ws (tagged 262144 181)))
+               0 "empty, disjoint spans under mixed tags")
+    (dolist (o (tbi-operands))
+      (dolist (tag '(0 180 181))
+        (let ((len (nth 3 o)))
+          (tbi-call! p gemv q4 mode (patch empty (list (car o) (tagged 0 tag))) -1 "null operand, empty product")
+          (tbi-call! p gemv q4 mode (patch bare (list (car o) (tagged 0 tag))) -1 "null operand, no capacity")
+          (tbi-call! p gemv q4 mode (patch empty (list (car o) (tagged (- (tbi-top) len) tag)))
+                     0 "operand ends at 2^56")
+          (tbi-call! p gemv q4 mode (patch empty (list (car o) (tagged (+ (- (tbi-top) len) 1) tag)))
+                     -1 "operand ends at 2^56 + 1, empty product")
+          (tbi-call! p gemv q4 mode (patch live (list (car o) (tagged 0 tag))) -1 "null operand, live product")
+          (tbi-call! p gemv q4 mode (patch live (list (car o) (tagged (+ (- (tbi-top) len) 1) tag)))
+                     -1 "operand ends at 2^56 + 1, live product")
+          (tbi-call! p gemv q4 mode (patch empty (list (car o) (tagged (nth 2 o) tag) (cadr o) -1))
+                     -1 "negative length, empty product")
+          (tbi-call! p gemv q4 mode (patch live (list (car o) (tagged (nth 2 o) tag) (cadr o) -1))
+                     -1 "negative length, live product"))))
+    (dolist (pair (tbi-writable))
+      (dolist (tags '((180 181) (180 0) (0 0)))
+        (let* ((x (car pair)) (y (cadr pair)) (len (nth 3 x)))
+          (dolist (shift (list 0 1 (fx- len 1)))
+            (tbi-call! p gemv q4 mode (tbi-moved empty x y (car tags) (cadr tags) shift)
+                       -1 "writable alias, empty product"))
+          (tbi-call! p gemv q4 mode (tbi-moved empty x y (car tags) (cadr tags) len)
+                     0 "writable pair adjacent, empty product")
+          (dolist (shift (list 0 1 (fx- len 1)))
+            (tbi-call! p gemv q4 mode (tbi-moved live x y (car tags) (cadr tags) shift)
+                       -1 "writable alias, live product")))))
+    (dolist (tags '((180 181) (180 0) (0 0)))
+      (dolist (shift '(0 1 511))
+        (tbi-call! p gemv q4 mode
+                   (tbi-moved empty (nth 0 (tbi-operands)) (nth 1 (tbi-operands)) (car tags) (cadr tags) shift)
+                   0 "the two inputs may alias, empty product"))))
+  0)
+
+;; The same exports under another dispatch, without reloading the library.
+(def- with-mode ((p Api) (mode i64)) -> Api
+  (make-api (api-g4 p) (api-g8 p) (api-v4 p) (api-v8 p) (api-gm p) (api-vm p)
+            (api-overlap p) (api-pair p) mode))
+
+;; Accepting a span is only half of it, so the AArch64 policy also has to let real work through. Ordinary
+;; untagged buffers run every export in every mode against the independent oracle. Both dispatches repeat
+;; the decode, extreme-scale and shared-input suites here, and SIMD adds the special values and FP traps.
+(def- tbi-real! ((p Api) (g Mem)) -> i64 (!ffi !dyn !fs-ro !io !exec)
+  (dolist (mode '(-1 0 1))
+    (dolist (q4 (list t nil))
+      (let ((q (with-mode p mode)))
+        (times (width 4)
+          (checked! q (fixture g nil q4 width 3 5 37 (fx= (fxmod width 2) 0)) t)
+          (if (fx< width 2) (checked! q (fixture g t q4 width 1 5 37 nil) t) 0))
+        (checked! q (fixture g nil q4 3 5 7 67 nil) t)
+        (checked! q (fixture g t q4 1 1 7 67 t) t)
+        (checked! q (fixture g nil q4 1 1 1 4097 nil) t)
+        (checked! q (fixture g nil q4 1 3 5 0 t) nil)
+        (checked! q (fixture g t q4 1 1 5 0 t) nil))))
+  (dolist (mode '(0 1))
+    (decode! (with-mode p mode) g)
+    (range! (with-mode p mode) g)
+    (shared-input! (with-mode p mode) g))
+  (special! (with-mode p 1) g)
+  (live! (with-mode p 1) g)
+  0)
+
 ;; ---- Optional comparison at two sizes per format and operation ----
 
 ;; Clock only the call. Both arms are reset and checked against the independent oracle on every repetition.
@@ -651,15 +842,44 @@
 (def- native-target () -> str !exec
   (if (equal (s/rstrip-nl (step! (list "uname" "-m"))) "aarch64") "aarch64-linux" "x86-64-linux"))
 
-;; Verify and link only Alien-S code. The host test uses FFI but emits no generated oracle or shim.
-(def- link! ((alien str) (src str) (dir str) (stem str)) -> str !exec
+;; Verify and link only Alien-S code, with the kernels plus one named address policy. The host test uses
+;; FFI but emits no generated oracle or shim.
+(def- link-policy! ((alien str) (src str) (dir str) (stem str) (policy str)) -> str !exec
   (let* ((o (cat dir "/" stem ".o")) (mir (cat dir "/" stem ".mir")) (so (cat dir "/" stem ".so")) (target (native-target))
-         (forms (cat "v128-vnni-q4-kernels," (if (equal target "aarch64-linux") "v128-vnni-q4-a64" "v128-vnni-q4-x64"))))
+         (forms (cat "v128-vnni-q4-kernels," policy)))
     (step! (list alien "--file" src "--target" target "--quoted-def" forms "-Os" "--allow-fp-simd" "--verify-ir" "--emit-mir" mir "--out-obj" o))
     (step! (list "build/alien-ir-verify" "--target" target "--allow-fp-simd" "--strict-unpriv" "--air-file" mir "--obj-file" o))
     (must (equal (step! (list "nm" "-u" o)) "") "kernel object has undefined symbols")
     (step! (list "ld" "-shared" "-z" "defs" "-o" so o))
     so))
+
+;; The library the machine would actually run, with the policy that matches it.
+(def- link! ((alien str) (src str) (dir str) (stem str)) -> str !exec
+  (link-policy! alien src dir stem (if (equal (native-target) "aarch64-linux") "v128-vnni-q4-a64" "v128-vnni-q4-x64")))
+
+;; The AArch64 policy built for the host, which on x86-64 means the a64 selector with --target x86-64-linux.
+;; That pairing belongs in a test and nowhere else, for the reasons the kernel header gives. On AArch64
+;; hardware it's simply the matching library again, and the native suite adds real tagged accesses.
+(def- link-tbi! ((alien str) (src str) (dir str) (stem str)) -> str !exec
+  (link-policy! alien src dir stem "v128-vnni-q4-a64"))
+
+;; A policy has to be chosen, and chosen once. Kernels on their own leave the address helpers unresolved,
+;; both policies define them twice, and no selector at all leaves the module without leaves, so each of
+;; those builds must fail rather than quietly picking a policy for the caller.
+(def- selector-gate! ((alien str) (dir str)) -> i64 (!exec !io)
+  (dolist (v (list (list "v128-vnni-q4-kernels" "checked_addr")
+                   (list "v128-vnni-q4-kernels,v128-vnni-q4-x64,v128-vnni-q4-a64" "duplicate")
+                   (list "" "zero leaf")))
+    (let* ((argv (if (equal (car v) "")
+                   (list alien "--file" (source) "--target" (native-target) "-Os" "--allow-fp-simd" "--verify-ir"
+                         "--out-obj" (cat dir "/selector.o"))
+                   (list alien "--file" (source) "--target" (native-target) "--quoted-def" (car v)
+                         "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" (cat dir "/selector.o"))))
+           (r (sh/exec-cmd argv "")) (output (cat (at r 1) (at r 2))))
+      (must (and (not (fx= (at r 0) 0)) (s/contains output (cadr v)))
+            (cat "selector '" (car v) "' didn't fail closed: " output))))
+  (print "[PASS] omitting the address policy, or selecting both, fails closed at build time")
+  0)
 
 ;; Scoped textual edit in a single leaf, exercised in the indicated mode.
 (struct Fault (name str) (leaf str) (old str) (new str) (scalar bool))
@@ -678,15 +898,42 @@
     (make-fault "GEMV scalar precision" "dot_vec_exact" "(f32->f64 (load-f32 x (+ p i)))" "(f32->f64 (f32* 0.5 (load-f32 x (+ p i))))" t)
     (make-fault "GEMV block scale" "gemv_row" "(f64* dot (f32->f64 (bits->f32 s)))" "(f64* dot 1.0)" nil)))
 
-;; Exactly one matched edit, contained entirely in the named function.
-(def- plant ((src str) (f Fault)) -> str
-  (let* ((name (fault-leaf f)) (lo (string-find src (cat "\n(def- " name " (") 0))
+;; Exactly one matched edit, contained entirely in the named function at or after the given offset.
+(def- plant-from ((src str) (from i64) (f Fault)) -> str
+  (let* ((name (fault-leaf f)) (lo (string-find src (cat "\n(def- " name " (") from))
          (end (if (fx< lo 0) -1 (string-find src "\n(def" (fx+ lo 1)))) (hi (if (fx< end 0) (length src) end))
          (old (fault-old f)) (pos (if (fx< lo 0) -1 (string-find src old lo)))
          (dup (if (fx< pos 0) -1 (string-find src old (fx+ pos 1)))))
     (must (and (fx>= lo 0) (fx>= pos lo) (fx<= (fx+ pos (length old)) hi) (or (fx< dup 0) (fx>= dup hi)))
           (cat "nonunique mutation inside " name ": " old))
     (cat (sub src 0 pos) (fault-new f) (sub src (fx+ pos (length old)) (length src)))))
+
+;; The numerical faults live in leaves only the kernels define, so the whole file is their scope.
+(def- plant ((src str) (f Fault)) -> str (plant-from src 0 f))
+
+;; Defects in the AArch64 policy itself, plus the adjacency rule it shares with x86-64. Each entry names
+;; the selector to search from, because both policies define helpers with the same names. Together they
+;; cover untagging at all, untagging one byte too many, a null span, and both sides of 2^56.
+(def- tbi-faults () -> (list any)
+  (list
+    (list "v128-vnni-q4-a64" (make-fault "TBI keeps the tag" "checked_addr"
+                                         "(bit-and p 0x00ffffffffffffff)" "(bit-and p -1)" nil))
+    (list "v128-vnni-q4-a64" (make-fault "TBI mask drops a live byte" "checked_addr"
+                                         "(bit-and p 0x00ffffffffffffff)" "(bit-and p 0x0000ffffffffffff)" nil))
+    (list "v128-vnni-q4-a64" (make-fault "TBI empty null span accepted" "valid_range"
+                                         "(or (= p 0) (< n 0)" "(or (< n 0)" nil))
+    (list "v128-vnni-q4-a64" (make-fault "TBI span ending at 2^56 refused" "valid_range"
+                                         "(u> n (- 72057594037927936 p))" "(u>= n (- 72057594037927936 p))" nil))
+    (list "v128-vnni-q4-a64" (make-fault "TBI span ending at 2^56 + 1 accepted" "valid_range"
+                                         "72057594037927936" "72057594037927937" nil))
+    (list "v128-vnni-q4-kernels" (make-fault "TBI adjacent spans called overlap" "apart"
+                                             "(u<= (+ p pn) q)" "(u< (+ p pn) q)" nil))))
+
+;; The same scoped edit, searched for inside one selector rather than from the top of the file.
+(def- plant-in ((src str) (selector str) (f Fault)) -> str
+  (let ((from (string-find src (cat "\n(def " selector " (") 0)))
+    (must (fx>= from 0) (cat "missing selector " selector))
+    (plant-from src from f)))
 
 ;; Compare actual instructions, not file names or ELF metadata.
 (def- code! ((so str)) -> str !exec
@@ -695,7 +942,12 @@
 ;; A fresh process loads only the requested library, and never recurses into the driver or benchmarks.
 (def- rerun ((exe str) (so str) (scalar bool)) -> (vec any) !exec
   (sh/exec-cmd (list "env" (cat "ALIEN_V128_VNNI_Q4_SO=" so) "ALIEN_V128_VNNI_Q4_FAULTS=0" "ALIEN_V128_VNNI_Q4_BENCH=0"
-                    (if scalar "ALIEN_NO_SIMD=1" "ALIEN_NO_SIMD=0") exe) ""))
+                    "ALIEN_V128_VNNI_Q4_TBI=0" (if scalar "ALIEN_NO_SIMD=1" "ALIEN_NO_SIMD=0") exe) ""))
+
+;; The TBI child drives both dispatches itself, so it doesn't take a scalar choice from the environment.
+(def- rerun-tbi ((exe str) (so str)) -> (vec any) !exec
+  (sh/exec-cmd (list "env" (cat "ALIEN_V128_VNNI_Q4_SO=" so) "ALIEN_V128_VNNI_Q4_FAULTS=0" "ALIEN_V128_VNNI_Q4_BENCH=0"
+                    "ALIEN_V128_VNNI_Q4_TBI=1" "ALIEN_NO_SIMD=0" exe) ""))
 
 ;; Every mutant must compile, be unique in machine code, and fail the same independent numerical oracle.
 (def- mutants! ((alien str) (dir str) (exe str) (src str) (known (list str)) (xs (list Fault)) (i i64)) -> i64 (!fs !exec !io)
@@ -711,18 +963,47 @@
         (print (cat "[CAUGHT] " (fault-name f)))
         (mutants! alien dir exe src (cons text known) (cdr xs) (fx+ i 1))))))
 
-;; The comment-only control must preserve bytes and pass the exact same executable as the mutants.
-(def- mutations! ((alien str) (dir str) (clean str)) -> i64 (!fs !fs-ro !exec !io)
-  (let* ((exe (cat dir "/suite")) (src (read-file (source))) (noop (cat dir "/noop.als")) (base (code! clean)) (xs (faults)))
+;; A TBI mutant has to trip a TBI assertion, not merely exit nonzero. That's the whole point of running
+;; the synthetic cases first: a policy that wrongly accepts an alias is caught by name, long before the
+;; library could follow one of those addresses into memory.
+(def- tbi-mutants! ((alien str) (dir str) (exe str) (src str) (known (list str)) (xs (list any)) (i i64))
+    -> i64 (!fs !exec !io)
+  (if (null xs) i
+    (let* ((f (cadr (car xs))) (stem (cat "tbi-fault-" (str i))) (file (cat dir "/" stem ".als")))
+      (write-file file (plant-in src (car (car xs)) f))
+      (let* ((so (link-tbi! alien file dir stem)) (text (code! so)))
+        (dolist (prev known)
+          (must (fx= (at (sh/exec-cmd (list "cmp" "-s" text prev) "") 0) 1)
+                (cat "not byte distinct: " (fault-name f))))
+        (let* ((run (rerun-tbi exe so)) (output (cat (at run 1) (at run 2))))
+          (must (and (fx= (at run 0) 1) (s/contains output "v128 VNNI: TBI "))
+                (cat "not caught by the TBI validation: " (fault-name f) "\n" output)))
+        (print (cat "[CAUGHT] " (fault-name f)))
+        (tbi-mutants! alien dir exe src (cons text known) (cdr xs) (fx+ i 1))))))
+
+;; The comment-only control must preserve bytes and pass the exact same executable as the mutants, in both
+;; libraries. Numerical mutants are judged by the oracle of the x86-64 library, TBI mutants by the validation
+;; of the AArch64-policy one, so each fault is caught by the check that is meant for it.
+(def- mutations! ((alien str) (dir str) (clean str) (tbi str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((exe (cat dir "/suite")) (src (read-file (source))) (noop (cat dir "/noop.als"))
+         (base (code! clean)) (tbi-base (code! tbi)) (xs (faults)) (ys (tbi-faults)))
     (step! (list alien "--lib-dir" "lib" "--file" "tests/ml/rt_aln/simd/test_simd_v128_vnni_q4.aln"
                  "-Os" "--link-exe" exe "--link-lib" "dl" "--link-lib" "m"))
     (write-file noop (cat src "\n;; Comment-only mutation control.\n"))
     (let* ((so (link! alien noop dir "noop")) (run (rerun exe so nil)))
       (step! (list "cmp" "-s" (code! so) base))
       (must (and (fx= (at run 0) 0) (s/contains (at run 1) "SIMD_V128_VNNI_Q4_ALL_PASSED")) (cat "no-op must survive: " (at run 2))))
+    (let* ((so (link-tbi! alien noop dir "tbi-noop")) (run (rerun-tbi exe so)))
+      (step! (list "cmp" "-s" (code! so) tbi-base))
+      (must (and (fx= (at run 0) 0) (s/contains (at run 1) "SIMD_V128_VNNI_Q4_TBI_PASSED"))
+            (cat "TBI no-op must survive: " (at run 1) (at run 2))))
     (let ((n (mutants! alien dir exe src (list base) xs 0)))
       (must (fx= n (length xs)) "fault count")
       (print (cat "[PASS] " (str n) "/" (str (length xs)) " byte-distinct numerical faults caught; no-op survives")))
+    (let ((n (tbi-mutants! alien dir exe src (list tbi-base) ys 0)))
+      (must (fx= n (length ys)) "TBI fault count")
+      (print (cat "[PASS] " (str n) "/" (str (length ys))
+                  " byte-distinct TBI faults caught; comment-only no-op survives both libraries")))
     0))
 
 ;; Load the chosen library and exercise it with the environment policy owned by the caller.
@@ -765,17 +1046,46 @@
     (print "SIMD_V128_VNNI_Q4_ALL_PASSED")
     0))
 
+;; The AArch64-policy library on its own. Capability and scratch-size exports come through load-api, then
+;; the synthetic validation covers every operand of every pointer-taking export, and only after that does
+;; the library do real work on ordinary buffers.
+(def- tbi-suite! ((so str)) -> i64 (!ffi !dyn !fs-ro !io !exec)
+  (let ((h (c-dlopen so 2)))
+    (must (not (= h 0)) (cat "dlopen failed: " so))
+    (disable-dumps!)
+    (let ((p (load-api h nil)) (g (make-mem (region) (region) (region) (region))))
+      (tbi-standalone-pair! p)
+      (tbi-standalone-check! p)
+      (dolist (mode '(-1 0 1))
+        (dolist (gemv (list t nil))
+          (dolist (q4 (list t nil)) (tbi-compute! p gemv q4 mode))))
+      (print "[PASS] AArch64 TBI untagging before null, 2^56 and overlap checks, every operand and mode")
+      (tbi-real! p g)
+      (print "[PASS] AArch64 policy accepts real Q4_0/Q8_0 GEMM and GEMV work on untagged buffers")
+      (unmap! (mem-a g))
+      (unmap! (mem-w g))
+      (unmap! (mem-c g))
+      (unmap! (mem-ws g)))
+    (must (fx= (c-dlclose h) 0) "dlclose TBI library")
+    (print "SIMD_V128_VNNI_Q4_TBI_PASSED")
+    0))
+
 ;; Standalone test runner, or library-only mode for the clean/mutant children and external tooling.
+;; ALIEN_V128_VNNI_Q4_TBI=1 with a library runs only the AArch64-policy suite, which is how the TBI
+;; mutants are judged. A full run always builds both libraries, so the TBI coverage isn't behind a flag.
 (def main () -> i64 (!ffi !dyn !fs !fs-ro !io !exec !try)
   (let ((so (sh/getenv "ALIEN_V128_VNNI_Q4_SO")) (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
     (cond
       ((let ((host (s/rstrip-nl (step! (list "uname" "-sm")))))
          (not (or (equal host "Linux x86_64") (equal host "Linux aarch64"))))
        (print "[SKIP-SUITE] v128 VNNI native harness requires Linux x86-64 or AArch64") 0)
+      ((and so (equal (sh/getenv-or "ALIEN_V128_VNNI_Q4_TBI" "0") "1")) (tbi-suite! so))
       (so (suite! so))
       (t
        (sh/with-temp-dir "v128vnni"
          (lambda ((dir str)) -> i64
-           (let ((clean (link! alien (source) dir "clean")))
+           (selector-gate! alien dir)
+           (let ((clean (link! alien (source) dir "clean")) (tbi (link-tbi! alien (source) dir "tbi")))
              (suite! clean)
-             (if (equal (sh/getenv-or "ALIEN_V128_VNNI_Q4_FAULTS" "0") "1") (mutations! alien dir clean) 0))))))))
+             (tbi-suite! tbi)
+             (if (equal (sh/getenv-or "ALIEN_V128_VNNI_Q4_FAULTS" "0") "1") (mutations! alien dir clean tbi) 0))))))))
