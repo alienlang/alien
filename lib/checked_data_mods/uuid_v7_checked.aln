@@ -194,10 +194,11 @@
     (if (fx< (i64-vec-len meta) 12) -1 (let ((raw (i64-vec-ref meta 0)))
         (if (not (u64<= (u64+ (u64 raw) 1152921504606846976) 2305843009213693937)) -1
           (let ((v (cast (u64->i64 (u64 raw))))) (if (and (fx<= v 0) (fx>= v -14)) v -1))))))
-  ;; Record error rc at offset off and clear the other slots.
+  ;; Record error rc at offset off and clear the other slots. The writers below store slots directly, because
+  ;; each checks the full 12-slot length before its first store (meta-finish's callers check it before calling).
   (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12) (uc/uuid-shared-put-i64
-      (uc/uuid-shared-put-i64 (uc/uuid-shared-clear-loop meta 2 10) 0 rc) 1 off)))
+    (if (fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12) (i64-vec-set
+      (i64-vec-set (uc/uuid-shared-clear-loop meta 2 10) 0 rc) 1 off)))
 
   ;; 3. Value classification over four 32-bit words a b c d
   ;; Version, legacy variant, kind, strict verdict and v7 milliseconds are the shared helpers
@@ -210,8 +211,8 @@
     (and (fx= a 4294967295) (fx= b 4294967295) (fx= c 4294967295) (fx= d 4294967295)))
   ;; Variant class 0..5 for words (a b c d).
   (def- variant-class-of ((a i64) (b i64) (c i64) (d i64)) -> i64
-    (cond ((is-nil? a b c d) 0) ((is-max? a b c d) 5) ((fx= (uc/uuid-shared-variant-of c) 1) 1)
-      ((fx= (uc/uuid-shared-variant-of c) 0) 2) ((fx= (uc/uuid-shared-variant-of c) 2) 3) (t 4)))
+    (let ((v (uc/uuid-shared-variant-of c)))
+      (cond ((is-nil? a b c d) 0) ((is-max? a b c d) 5) ((fx= v 1) 1) ((fx= v 0) 2) ((fx= v 2) 3) (t 4))))
   ;; Minimal wrapper keeping the timestamp formula explicit and bounded. time_low is bits 0..31 of a, time_mid bits
   ;; 32..47, time_hi bits 48..59. For v6 a holds the top 32 bits time_hi, b holds time_mid + time_low.
   (def- greg-v1 ((a i64) (b i64)) -> i64 (fx+ (fxshl (fxand b 4095) 48) (fx+ (fxshl (fx/ b 65536) 32) a)))
@@ -234,15 +235,15 @@
       -> !i64-vec
     (let ((rc (uc/uuid-shared-strict-code a b c d flags)))
       (if (fx< rc 0) (meta-fail meta rc (if (fx= rc -10) vp rp)) (let* (((m0 !i64-vec)
-              (uc/uuid-shared-put-i64 meta 0 0)) ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 end))
-            ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 a)) ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 b))
-            ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 c)) ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 d))
-            ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 (uc/uuid-shared-version-of b)))
-            ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 (uc/uuid-shared-variant-of c)))
-            ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 (uc/uuid-shared-kind-of a b c d)))
-            ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 fmt)) ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10
+              (i64-vec-set meta 0 0)) ((m1 !i64-vec) (i64-vec-set m0 1 end))
+            ((m2 !i64-vec) (i64-vec-set m1 2 a)) ((m3 !i64-vec) (i64-vec-set m2 3 b))
+            ((m4 !i64-vec) (i64-vec-set m3 4 c)) ((m5 !i64-vec) (i64-vec-set m4 5 d))
+            ((m6 !i64-vec) (i64-vec-set m5 6 (uc/uuid-shared-version-of b)))
+            ((m7 !i64-vec) (i64-vec-set m6 7 (uc/uuid-shared-variant-of c)))
+            ((m8 !i64-vec) (i64-vec-set m7 8 (uc/uuid-shared-kind-of a b c d)))
+            ((m9 !i64-vec) (i64-vec-set m8 9 fmt)) ((m10 !i64-vec) (i64-vec-set m9 10
                 (uc/uuid-shared-v7-ms a b c))))
-          (uc/uuid-shared-put-i64 m10 11 (fx- end start))))))
+          (i64-vec-set m10 11 (fx- end start))))))
 
   ;; 4. Shared scanner and word codec (delegated to uuid_checked)
   ;; Hex and hyphen scanning, fault packing, four word text decoding, binary pack and unpack, value classification and
@@ -251,6 +252,17 @@
   ;; packing, at least 2, with 0 valid.
 
   ;; 5. Text validators and the text to binary decoder
+  ;; STRICT-RFC9562 verdict for already-scanned text whose first digit is at p, decoding only the
+  ;; words the verdict can need. Without the flag the verdict is always 0. With it, words b and c
+  ;; carry the version and variant, and a value whose version is 1..8 with the RFC variant is kind
+  ;; RFC whatever a and d hold, so only a value that might be NIL or MAX, or might fail a rule,
+  ;; pays for the other two words and the shared verdict over all four.
+  (def- strict-text-code ((src &u8-vec) (p i64) (h i64) (flags i64)) -> i64
+    (if (fx= (fxand flags 8) 0) 0
+      (let* ((b (uc/uuid-shared-text-b src p h)) (c (uc/uuid-shared-text-c src p h))
+             (v (uc/uuid-shared-version-of b)))
+        (if (and (fx>= v 1) (fx<= v 8) (fx= (uc/uuid-shared-variant-of c) 1)) 0
+          (uc/uuid-shared-strict-code (uc/uuid-shared-text-a src p) b c (uc/uuid-shared-text-d src p h) flags)))))
   ;; Validate UUID text in src[start..end) and fill the 12 slots of meta.
   (def uuid-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
     (if (or (fx< (i64-vec-len meta) 12) (not (uc/uuid-shared-flags-ok? flags)) (not (uc/uuid-shared-check-bounds
@@ -268,8 +280,7 @@
               fmt)))
         (if (fx> r 0) (fx- 0 (fxmod r 16)) (let ((p (fx+ start (uc/uuid-shared-form-lead fmt)))
               (h (uc/uuid-shared-form-hyphens fmt)))
-            (uc/uuid-shared-strict-code (uc/uuid-shared-text-a src p) (uc/uuid-shared-text-b src p h)
-              (uc/uuid-shared-text-c src p h) (uc/uuid-shared-text-d src p h) flags))))))
+            (strict-text-code src p h flags))))))
   ;; True iff src[start..end) is exactly one UUID accepted under flags.
   (def uuid-valid? ((src &u8-vec) (start i64) (end i64) (flags i64)) -> bool
     (fx= (uuid-validate src start end flags) 0))
@@ -377,10 +388,13 @@
         (if (v1v6-rfc? b c) (clockseq-of c) -1))))
 
   ;; 9. Exact bytewise and case-insensitive text comparators
-  ;; Bytewise compare of 16-byte values at a and b: -1, 0, or 1; -100 on bad span.
+  ;; Bytewise compare of 16-byte values at a and b: -1, 0, or 1; -100 on bad span. The caller checked both
+  ;; 16-byte spans first, and the list loops below read a byte only after their own guard places it inside the
+  ;; checked list span, so these loads don't repeat the shared helper's length test. The vector access itself
+  ;; still bounds-checks, so a broken guard traps rather than reading outside the buffer.
   (def- cmp16-loop
     ((a &u8-vec) (sa i64) (b &u8-vec) (sb i64) (k i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (if (fx<= rem 0) 0 (let ((x (uc/uuid-shared-get-u8 a (fx+ sa k))) (y (uc/uuid-shared-get-u8 b (fx+ sb k))))
+    (if (fx<= rem 0) 0 (let ((x (u8-vec-ref a (fx+ sa k))) (y (u8-vec-ref b (fx+ sb k))))
         (cond ((fx< x y) -1) ((fx> x y) 1) (t (cmp16-loop a sa b sb (fx+ k 1) (fx- rem 1)))))))
   ;; Bytewise compare of 16-byte spans; -100 when either span is out of range.
   (def uuid-compare-bytes-at ((a &u8-vec) (sa i64) (b &u8-vec) (sb i64)) -> i64
@@ -401,15 +415,17 @@
                 (uc/uuid-shared-text-c b pb hb)) (d2 (uc/uuid-shared-text-d b pb hb)))
             (cond ((fx< a1 a2) -1) ((fx> a1 a2) 1) ((fx< b1 b2) -1) ((fx> b1 b2) 1) ((fx< c1 c2) -1) ((fx> c1 c2) 1)
               ((fx< d1 d2) -1) ((fx> d1 d2) 1) (t 0)))))))
-  ;; True iff byte b is a list delimiter (comma or whitespace).
-  (def- delim? ((b i64)) -> bool (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  ;; True iff byte b is a list delimiter (comma or whitespace). The whitespace test sits behind b <= 32,
+  ;; because every hex digit and hyphen of an item is above 32 and answers in two compares.
+  (def- delim? ((b i64)) -> bool
+    (or (fx= b 44) (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
   ;; Skip delimiters from p toward end; fuel is end - p.
   (def- skip-delims ((src &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (if (or (fx<= rem 0) (fx>= p end) (not (delim? (uc/uuid-shared-get-u8 src p)))) p
+    (if (or (fx<= rem 0) (fx>= p end) (not (delim? (u8-vec-ref src p)))) p
       (skip-delims src (fx+ p 1) end (fx- rem 1))))
   ;; End of the item starting at s (first delimiter or end), fuel is end - s.
   (def- item-end ((src &u8-vec) (s i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (if (or (fx<= rem 0) (fx>= s end) (delim? (uc/uuid-shared-get-u8 src s))) s (item-end src (fx+ s 1) end
+    (if (or (fx<= rem 0) (fx>= s end) (delim? (u8-vec-ref src s))) s (item-end src (fx+ s 1) end
         (fx- rem 1))))
   ;; True iff decoded words of two spans are equal (case-insensitive).
   (def- same-uuid? ((src &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64) (flags i64)) -> bool
@@ -421,11 +437,11 @@
         (fx= (uc/uuid-shared-text-d src p1 h1) (uc/uuid-shared-text-d src p2 h2)))))
   ;; Step left over delimiters from p toward start; fuel is p - start.
   (def- back-delims ((src &u8-vec) (p i64) (start i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (if (or (fx<= rem 0) (fx<= p start) (not (delim? (uc/uuid-shared-get-u8 src (fx- p 1))))) p
+    (if (or (fx<= rem 0) (fx<= p start) (not (delim? (u8-vec-ref src (fx- p 1))))) p
       (back-delims src (fx- p 1) start (fx- rem 1))))
   ;; Step left over item bytes from q toward start; fuel is q - start.
   (def- back-item ((src &u8-vec) (q i64) (start i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (if (or (fx<= rem 0) (fx<= q start) (delim? (uc/uuid-shared-get-u8 src (fx- q 1)))) q
+    (if (or (fx<= rem 0) (fx<= q start) (delim? (u8-vec-ref src (fx- q 1)))) q
       (back-item src (fx- q 1) start (fx- rem 1))))
   ;; True iff cur duplicates one of the last steps items before it, found by walking back at most steps items from
   ;; cur-s. O(1) per item: each walk covers at most steps bounded items and never rescans the whole prefix.
@@ -441,13 +457,13 @@
     ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
       (s10 i64) (s11 i64)) -> !i64-vec
     (if (fx< (i64-vec-len meta) 12) (uc/uuid-shared-clear-loop meta 0 12) (let* (((m0 !i64-vec)
-            (uc/uuid-shared-put-i64 meta 0 s0)) ((m1 !i64-vec) (uc/uuid-shared-put-i64 m0 1 s1))
-          ((m2 !i64-vec) (uc/uuid-shared-put-i64 m1 2 s2)) ((m3 !i64-vec) (uc/uuid-shared-put-i64 m2 3 s3))
-          ((m4 !i64-vec) (uc/uuid-shared-put-i64 m3 4 s4)) ((m5 !i64-vec) (uc/uuid-shared-put-i64 m4 5 s5))
-          ((m6 !i64-vec) (uc/uuid-shared-put-i64 m5 6 s6)) ((m7 !i64-vec) (uc/uuid-shared-put-i64 m6 7 s7))
-          ((m8 !i64-vec) (uc/uuid-shared-put-i64 m7 8 s8)) ((m9 !i64-vec) (uc/uuid-shared-put-i64 m8 9 s9))
-          ((m10 !i64-vec) (uc/uuid-shared-put-i64 m9 10 s10)))
-        (uc/uuid-shared-put-i64 m10 11 s11))))
+            (i64-vec-set meta 0 s0)) ((m1 !i64-vec) (i64-vec-set m0 1 s1))
+          ((m2 !i64-vec) (i64-vec-set m1 2 s2)) ((m3 !i64-vec) (i64-vec-set m2 3 s3))
+          ((m4 !i64-vec) (i64-vec-set m3 4 s4)) ((m5 !i64-vec) (i64-vec-set m4 5 s5))
+          ((m6 !i64-vec) (i64-vec-set m5 6 s6)) ((m7 !i64-vec) (i64-vec-set m6 7 s7))
+          ((m8 !i64-vec) (i64-vec-set m7 8 s8)) ((m9 !i64-vec) (i64-vec-set m8 9 s9))
+          ((m10 !i64-vec) (i64-vec-set m9 10 s10)))
+        (i64-vec-set m10 11 s11))))
   ;; Record list error rc at off, keeping the rewritten count as -1.
   (def- list-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
     (list-write meta rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
@@ -467,8 +483,7 @@
   (def- item-fault ((src &u8-vec) (s i64) (e i64) (flags i64)) -> i64
     (let* ((fmt (uc/uuid-shared-form-of src s e flags)) (r (uc/uuid-shared-scan-text src s e flags fmt)))
       (if (fx> r 0) r (let* ((p (fx+ s (uc/uuid-shared-form-lead fmt))) (h (uc/uuid-shared-form-hyphens fmt))
-            (a (uc/uuid-shared-text-a src p)) (b (uc/uuid-shared-text-b src p h)) (c (uc/uuid-shared-text-c src p h))
-            (d (uc/uuid-shared-text-d src p h)) (sc (uc/uuid-shared-strict-code a b c d flags)))
+            (sc (strict-text-code src p h flags)))
           (if (fx= sc 0) 0 (uc/uuid-shared-fault (if (fx= sc -10) (fx+ p (fx+ 12 (fx* h 2)))
                 (fx+ p (fx+ 16 (fx* h 3)))) (fx- 0 sc)))))))
   ;; Single-pass tail loop validating the delimited list starting at pos. Duplicate detection walks back at most 16

@@ -647,11 +647,60 @@
   (let* ((n (+ (* 5000 27) 4999)) (buf (list-fill (u8-vec-make n 0) 0 n))
          ((st !i64-vec) (kc/ksuid-list-new)))
     (list-stress-loop buf 0 n 0 n 6000 st 0)))
+;; Values on both sides of the four-digit group boundaries the codec
+;; now folds and divides by, with limbs and bytes worked out outside
+;; the codec. A wrong group multiplier, a dropped carry or a digit
+;; written in the wrong place changes at least one of these exact
+;; wires, including the three-digit group at the top and the scalar
+;; tail the folder finishes with.
+(def- group-case ((wire str) (limbs (list i64)) (raw (list i64))) -> i64
+  (let* ((buf (text (cat "@@@" wire "!")))
+         ((m !i64-vec) (kc/ksuid-validate-into buf 3 30 (i64-vec-make 11 77)))
+         ((d !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 27 170) 3 buf 3 30))
+         ((e !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 34 170) 3 (u8-vec-from-list raw) 0)))
+    (progn (eq! "group rc" (kc/ksuid-meta-rc m) 0)
+      (eq! "group ts" (i64-vec-ref m 0) (nth 0 limbs))
+      (eq! "group p0" (i64-vec-ref m 2) (nth 1 limbs))
+      (eq! "group p1" (i64-vec-ref m 3) (nth 2 limbs))
+      (eq! "group p2" (i64-vec-ref m 4) (nth 3 limbs))
+      (eq! "group p3" (i64-vec-ref m 5) (nth 4 limbs))
+      (ok! "group bytes and canaries" (and (same? d 3 (u8-vec-from-list raw) 0 20) (canary? d 0 3) (canary? d 23 27)))
+      (ok! "group wire and canaries" (and (same? e 3 (text wire) 0 27) (canary? e 0 3) (canary? e 30 34))) 0)))
+(def- group-boundaries () -> i64
+  (progn
+    (group-case "000000000000000000000000zzz" '(0 0 0 0 238327)
+      '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3 162 247))
+    (group-case "00000000000000000000000zzzz" '(0 0 0 0 14776335)
+      '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 225 120 15))
+    (group-case "000000000000000000000010001" '(0 0 0 0 14776337)
+      '(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 225 120 17))
+    (group-case "000000000000000zzzzzzzzzzzz" '(0 0 174 3849457384 812126207)
+      '(0 0 0 0 0 0 0 0 0 0 0 174 229 114 14 232 48 104 15 255))
+    (group-case "000zzzzzzzzzzzzzzzzzzzzzzzz" '(30588 3031532830 2075738417 1736716365 16777215)
+      '(0 0 119 124 180 177 133 30 123 185 65 49 103 132 48 77 0 255 255 255))
+    (group-case "001000000000000000000000000" '(30588 3031532830 2075738417 1736716365 16777216)
+      '(0 0 119 124 180 177 133 30 123 185 65 49 103 132 48 77 1 0 0 0))
+    (group-case "100000000000000000000000000" '(117582985 965926329 3384207830 1558529091 67108864)
+      '(7 2 44 137 57 146 221 185 201 182 233 214 92 229 68 67 4 0 0 0))
+    (group-case "00z000z000z000z000z000z000z" '(1865911 782264458 3839643659 137339043 738568461)
+      '(0 28 120 183 46 160 104 138 228 220 80 11 8 47 160 163 44 5 169 13))
+    (group-case "000100000000000000003D70000" '(493 1572916344 1003310976 3422421233 3895901072)
+      '(0 0 1 237 93 192 204 120 59 205 79 128 203 254 0 241 232 54 187 144))
+    ;; Alphabet edges at the first digit of a group and in the scalar
+    ;; tail, where the unsigned range compares decide acceptance.
+    (refusal "/00000000000000000000000000" -3 3)
+    (refusal ":00000000000000000000000000" -3 3)
+    (refusal "`00000000000000000000000000" -3 3)
+    (refusal "00000000000000000000000000{" -3 29)
+    (refusal "0000@0000000000000000000000" -3 7)
+    (refusal "0000[0000000000000000000000" -3 7) 0))
+
 ;; Exact success marker shared by native and cross-target runners.
 (def main () -> str
   (progn (fixtures) (errors) (sweep-all) (order-sweep 0 0) (compare-cases)
          (corpus 0) (bit-sweep 0) (single-word-flags 0) (bounds-and-fit)
          (slice-windows) (list-cases) (list-errors) (trunc-cases) (list-separators) (list-slices) (dup-walk) (trailing-comma-cases) (precedence-cases) (list-slot-pins) (meta-err-slots) (all-slots) (bounds-extra) (extreme-slots)
+         (group-boundaries)
          (eq! "reuse" (gc-probe 100) 0) (eq! "stress" (stress) 0) (eq! "forged reuse" (gc-forged 100) 0)
          (eq! "list stress" (list-stress-5000) 0))
   "KSUID_CHECKED_OK ALL_TESTS_PASSED")

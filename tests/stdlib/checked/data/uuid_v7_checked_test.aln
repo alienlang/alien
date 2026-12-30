@@ -624,12 +624,67 @@
                  (vec-of "urn:uuid:ffffffff-ffff-ffff-bfff-fffffffffffe")
                  (u8-vec-make 16 0) (u8-vec-make 45 0) (u/uuid-meta-new) (u/uuid-list-meta-new) pMax pMin pPow 0 v1-raw v1-meta fA fB fC (u8-vec-make 45 0))))
     (if (fx= r 0) "UUID_V7_GC_OK" "UUID_V7_GC_BAD")))
+;; Hex digit byte for a nibble, lowercase.
+(def- hex-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 87)))
+;; Strict verdict for every version and variant nibble over all-ones and
+;; all-zero surroundings. Validation now decides a plain RFC value from
+;; the two middle words alone, so these surroundings are the ones that
+;; could expose a shortcut that forgets NIL, MAX or which rule failed:
+;; the exact extremes pass, their neighbours fail by version first, and
+;; an RFC version with a foreign variant fails by variant. Without the
+;; strict flag every one of them is simply valid syntax, and the list
+;; walker must agree with the single-value verdict throughout.
+(def- strict-grid ((v i64) (r i64)) -> i64
+  (cond ((fx>= v 16) 0)
+        ((fx>= r 16) (strict-grid (fx+ v 1) 0))
+        (t (let* ((hi (with-byte (with-byte "ffffffff-ffff-7fff-bfff-ffffffffffff" 14 (hex-byte v)) 19 (hex-byte r)))
+                  (lo (with-byte (with-byte "00000000-0000-0000-0000-000000000000" 14 (hex-byte v)) 19 (hex-byte r)))
+                  (rfc (and (fx>= v 1) (fx<= v 8) (fx>= r 8) (fx<= r 11)))
+                  (rule (cond (rfc 0) ((or (fx< v 1) (fx> v 8)) -10) (t -11)))
+                  (whi (if (and (fx= v 15) (fx= r 15)) 0 rule))
+                  (wlo (if (and (fx= v 0) (fx= r 0)) 0 rule)))
+             (progn
+               (eq! "strict grid hi" (u/uuid-validate (vec-of hi) 0 36 8) whi)
+               (eq! "strict grid lo" (u/uuid-validate (vec-of lo) 0 36 8) wlo)
+               (eq! "unstrict grid hi" (u/uuid-validate (vec-of hi) 0 36 0) 0)
+               (eq! "unstrict grid lo" (u/uuid-validate (vec-of lo) 0 36 0) 0)
+               (eq! "strict list hi" (u/uuid-list-validate (vec-of hi) 0 36 1000 4 8) whi)
+               (eq! "strict list lo" (u/uuid-list-validate (vec-of lo) 0 36 1000 4 8) wlo)
+               (strict-grid v (fx+ r 1)))))))
+;; Every byte that could sit between list items, judged as a separator.
+;; The delimiter test answers most bytes from one bound, so the bytes
+;; around comma, space and the control group all need pinning, including
+;; through duplicate detection, whose backward walk crosses the same
+;; separator the forward scan crossed.
+(def- delim-grid ((b i64)) -> i64
+  (if (fx>= b 256) 0
+    (let* ((one "0192b4c8-0000-7000-8000-000000000001")
+           (two "0192b4c8-0000-7000-8000-000000000002")
+           (sep (pad-loop 1 b (strbuf-new 1)))
+           (delim (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+           (v (vec-of (cat one sep two))) (d (vec-of (cat one sep one))))
+      (progn
+        (eq! "separator verdict" (u/uuid-list-validate v 0 73 1000 4 8) (if delim 0 -9))
+        (eq! "separator duplicate" (u/uuid-list-validate d 0 73 1000 4 40) (if delim -13 -9))
+        (delim-grid (fx+ b 1))))))
+;; Bytewise compare decided at every position, in both directions.
+(def- cmp-grid ((k i64)) -> i64
+  (if (fx>= k 16) 0
+    (let* ((a (u8-vec-set (u8-vec-make 20 7) (fx+ 2 k) 8)) (b (u8-vec-make 20 7)))
+      (progn (eq! "cmp byte gt" (u/uuid-compare-bytes-at a 2 b 2) 1)
+             (eq! "cmp byte lt" (u/uuid-compare-bytes-at b 2 a 2) -1)
+             (eq! "cmp byte eq" (u/uuid-compare-bytes-at a 2 a 2) 0)
+             (cmp-grid (fx+ k 1))))))
+;; The grids above, together.
+(def- fast-path-grids () -> i64
+  (progn (strict-grid 0 0) (delim-grid 0) (cmp-grid 0) 0))
+
 ;; Run every suite.
 (def main () -> str
   (progn
     (test-values) (test-syntax-errors) (test-strict-errors) (test-fields) (test-compare)
     (test-emitters) (test-list) (test-list-scale) (test-list-5000) (test-arguments) (test-early-refusal)
-    (test-reuse) (test-binary) (test-forged) (test-parity) (eq! "reuse" (spin 100 (vec-of "urn:uuid:ffffffff-ffff-7fff-bfff-fffffffffffe")
+    (fast-path-grids) (test-reuse) (test-binary) (test-forged) (test-parity) (eq! "reuse" (spin 100 (vec-of "urn:uuid:ffffffff-ffff-7fff-bfff-fffffffffffe")
                  (vec-of "urn:uuid:ffffffff-ffff-ffff-bfff-fffffffffffe")
                  (u8-vec-make 16 0) (u8-vec-make 45 0) (u/uuid-meta-new) (u/uuid-list-meta-new) (polluted 9223372036854775807) (polluted -9223372036854775808) (polluted 1152921504606846976) 0
                  (vec-of (unhex "C232AB00-9414-11EC-B3C8-9F6BDECED846")) (fresh-v1) (forge1 2 9223372036854775807) (forge1 6 16) (forge1 11 46) (u8-vec-make 45 0)) 0)
