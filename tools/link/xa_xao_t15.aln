@@ -37,7 +37,7 @@
   (cond
     ((null xs) t)
     ((not (pairp xs)) nil)
-    ((and (numberp (car xs)) (not (f64p (car xs))) (fx>= (car xs) 0) (fx< (car xs) n)) (xal-t15-idxs-p (cdr xs) n))
+    ((and (numberp (car xs)) (not (f64p (car xs))) (>= (car xs) 0) (< (car xs) n)) (xal-t15-idxs-p (cdr xs) n))
     (t nil)))
 
 ;; Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.

@@ -109,6 +109,61 @@
                       (cat "rwref=" (str (vec-ref rwref 0)) " rwmix=" (str (vec-ref rwmix 0)) " out=" ref-out " err=" (vec-ref rwmix 2)))))
     (fx+ f8 (fx+ f9 (fx+ f10 f11)))))
 
+;; Extract the top-level `(def <name> ...)` form from src, or "" if not found.
+(def- extract-def-form ((src str) (name str)) -> str
+  (let* ((key (cat "(def " name " "))
+         (start (string-find src key 0))
+         (n (len src)))
+    (if (fx< start 0) "" (extract-def-scan src start start n 0 nil nil))))
+
+;; Scan balanced parentheses for extract-def-form, respecting string literals and backslash escapes.
+(def- extract-def-scan ((src str) (start i64) (i i64) (n i64) (depth i64) (in-str bool) (esc bool)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((b (byte src i)))
+      (cond
+        (esc (extract-def-scan src start (fx+ i 1) n depth in-str nil))
+        (in-str (extract-def-scan src start (fx+ i 1) n depth (not (fx= b 34)) (fx= b 92)))
+        ((fx= b 34) (extract-def-scan src start (fx+ i 1) n depth t nil))
+        ((fx= b 40) (extract-def-scan src start (fx+ i 1) n (fx+ depth 1) nil nil))
+        ((fx= b 41)
+         (if (fx= depth 1)
+           (sub src start (fx+ i 1))
+           (extract-def-scan src start (fx+ i 1) n (fx- depth 1) nil nil)))
+        (t (extract-def-scan src start (fx+ i 1) n depth nil nil))))))
+
+;; Verify one mode's run of the xal-t15-idxs-p BigInt supertrait-index probe returns exact "ok".
+(def- run-t15-idxs-mode ((alien str) (probe str) (flags (list str)) (label str)) -> i64 (!io !exec)
+  (let* ((cmd (append (list alien) (append flags (list "--file" probe "--run" "main"))))
+         (r (sh/exec-cmd cmd ""))
+         (out (vec-ref r 1)))
+    (report (and (fx= (vec-ref r 0) 0) (s/contains out "T15_IDXS_OK"))
+            (cat "xal-t15-idxs-p rejects bigint supertrait indices (" label ")")
+            (cat "rc=" (str (vec-ref r 0)) " out=" out " err=" (vec-ref r 2)))))
+
+;; Regression: xal-t15-idxs-p must return nil on BigInt supertrait indices instead of trapping in fx>=/fx<.
+(def- check-xao-t15-bigint-idx ((alien str) (tdir str)) -> i64 (!io !fs !exec)
+  (let* ((src (read-file "tools/link/xa_xao_t15.aln"))
+         (fn-src (extract-def-form src "xal-t15-idxs-p"))
+         (probe (sh/path-join tdir "t15_idxs_bigint.aln"))
+         (_w (write-file probe
+               (string-join
+                 (list
+                   fn-src
+                   "(def main () -> str !io"
+                   "  (let ((ok (and (xal-t15-idxs-p (list 0 1) 2)"
+                   "                 (not (xal-t15-idxs-p (list 2) 2))"
+                   "                 (not (xal-t15-idxs-p (list -1) 2))"
+                   "                 (not (xal-t15-idxs-p (list 9999999999999999999999999999) 2))"
+                   "                 (not (xal-t15-idxs-p (list -9999999999999999999999999999) 2)))))"
+                   "    (if ok (progn (print \"T15_IDXS_OK\") \"T15_IDXS_OK\") \"FAIL\")))")
+                 "\n"))))
+    (if (fx= (len fn-src) 0)
+      (report nil "extract xal-t15-idxs-p from tools/link/xa_xao_t15.aln" "definition not found")
+      (fx+ (run-t15-idxs-mode alien probe (list "-O1") "-O1")
+           (fx+ (run-t15-idxs-mode alien probe (list "-O2") "-O2")
+                (run-t15-idxs-mode alien probe (list "-O2" "--gc-size" "65536") "-O2 --gc-size 65536"))))))
+
 ;; Entry point: run all Track M3 checks (non-Linux XAO -g, Wasm slot compaction & stack-size, XIF1 ABI, --warn=*).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien")
@@ -230,7 +285,8 @@
                          "--warn=non-exhaustive (incl. or-pat) & --warn=implicit-any (explicit opt-in outside all), -Werror"
                          (cat "rwn=" (str (vec-ref rwn 0)) " rwc=" (str (vec-ref rwc 0)) " rwi=" (str (vec-ref rwi 0)) " err=" (vec-ref rwc 2))))
              (f-r430 (check-r430-regressions alien comp tdir xapp))
-             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f-r430)))))))))
+             (f-t15 (check-xao-t15-bigint-idx alien tdir))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f-r430 f-t15))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_xao_wasm_stack_warn_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
