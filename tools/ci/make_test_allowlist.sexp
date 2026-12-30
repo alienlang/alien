@@ -759,6 +759,7 @@
       "tests/dw/dw_r78_gpu_plan_cpu_test.aln"
       "tests/dw/dw_r78_gpu_plan_route_test.aln"
       "tests/dw/dw_r87_multimodal_regress_test.aln"
+      "tests/dw/dw_table_files_test.aln"
       "tests/dw/dw_w13_aql_fast_test.aln"
       "tests/dw/dw_w13_fused_join_rd_test.aln"
       "tests/dw/dw_w16_parquet_f64_zone_test.aln"
