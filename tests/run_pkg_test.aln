@@ -104,6 +104,7 @@
 ;;;         exceed that of the short one by at most 64 bytes. PEAK_LOS and GC_COLLECTIONS must be the same in both
 ;;;         runs, and ARENA_PEAK must be 0 in both.
 ;;;   sql   sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
+;;;         sql_store model tests (tests/stdlib/data/sql_store_test.aln),
 ;;;         a zero-caps compile check of sql, and the compound/aggregate DoS guard
 ;;;         (tests/stdlib/data/sql_dos_time.aln: 500-term UNION and UNION ALL/UNION, UNION ALL/EXCEPT alternations each
 ;;;         < 2.5 s, 16k aggregate calls rejected < 1 s).
@@ -9822,6 +9823,9 @@
     (rat run-a64-file nil "[SKIP] sql --strict-types --caps none aarch64-linux -O2: qemu-aarch64 not found" "sql_a64" "sql build aarch64-linux -O2"
       ("-O2" "--strict-types" "--caps" "none" "--target" "aarch64-linux") "tests/stdlib/data/sql_test.aln"
       "sql --strict-types --caps none aarch64-linux -O2 (qemu)" "main" "ALL_TESTS_PASSED")
+    (ra run-modes "sql_store model tests of tables, rowid order and indexes --strict-types --caps none"
+      "tests/stdlib/data/sql_store_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "sql_store" "tests/stdlib/data/sql_store_test.aln")
     (ra run-modes "sql_text_w8s Wave-8S SWAR/UTF-8/LIKE/REPLACE/O(1)-stack parity --strict-types --caps none"
       "tests/stdlib/data/sql_text_w8s_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "sql_text_w8s" "tests/stdlib/data/sql_text_w8s_test.aln")

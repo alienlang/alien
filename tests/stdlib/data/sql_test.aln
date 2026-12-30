@@ -2008,6 +2008,99 @@
           (vec "literal affinity" "'7', 7, 7.0, 7, 7; '8', 8, 8.0, 8, '8'; '2.0', 2, 2.0, 2, 2.0; 'z', 'z', 'z', 'z', 'z'; '1', 1, 1.0, 1, 1; NULL, NULL, NULL, NULL, NULL"
                "CREATE TABLE f (t TEXT, i INTEGER, r REAL, d NUMERIC, n); INSERT /* */ INTO f VALUES (7, 7, 7, 7, 7), ('8', '8', '8', '8', '8'), (2.0, 2.0, 2.0, 2.0, 2.0), ('z', 'z', 'z', 'z', 'z'), (TRUE, TRUE, TRUE, TRUE, TRUE), (NULL, NULL, NULL, NULL, NULL); SELECT * FROM f" (vec)))))))
 
+;; Rows of query s after sql-bulk-insert of rows into table t of a database that setup leaves, or "ERR: <message>".
+(def- bulk-q ((setup str) (rows (list (vec sql/SqlValue))) (s str)) -> str
+  (match (sql/sql-bulk-insert (run (sql/sql-open) setup) "t" rows)
+    ((r/Ok db) (qdb db s))
+    ((r/Err e) (cat "ERR: " e))))
+;; Row of two integers, and rows (i, i mod 7) for i in lo..i.
+(def- pair-row ((a i64) (b i64)) -> (vec sql/SqlValue) (vec (sql/sql-int a) (sql/sql-int b)))
+(def- pair-rows ((lo i64) (i i64) (acc (list (vec sql/SqlValue)))) -> (list (vec sql/SqlValue))
+  (if (fx< i lo) acc (pair-rows lo (fx- i 1) (cons (pair-row i (fxmod i 7)) acc))))
+
+;; Bulk inserts store like one INSERT per row and stop at the first row that fails, whatever the later rows hold.
+(def- t-bulk-store ((tl Tally)) -> Tally
+  (let ((keyed "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)") (short (vec (sql/sql-int 9))) (none (vec (sql/sql-int 8) (sql/SqlNull))))
+    (->> tl
+      (ck "bulk affinity and NULL rowids" "4, '7'; 5, '8'; 6, NULL"
+          (bulk-q "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)" (list (pair-row 4 7) (vec (sql/SqlNull) (sql/sql-int 8)) (vec (sql/SqlNull) (sql/SqlNull))) "SELECT * FROM t"))
+      (ck "bulk no rows" "0" (bulk-q keyed nil "SELECT count(*) FROM t"))
+      (ck "bulk duplicate before short row" "ERR: sql: UNIQUE constraint failed: t.id" (bulk-q keyed (list (pair-row 1 1) (pair-row 1 2) short) "SELECT 1"))
+      (ck "bulk short row before duplicate" "ERR: sql: bulk insert row has wrong column count" (bulk-q keyed (list (pair-row 1 1) short (pair-row 1 2)) "SELECT 1"))
+      (ck "bulk NULL before short row" "ERR: sql: NOT NULL constraint failed: t.v" (bulk-q keyed (list (pair-row 1 1) none short) "SELECT 1"))
+      (ck "bulk across blocks" "200, 20100, 598, 28"
+          (bulk-q (cat keyed "; CREATE INDEX i ON t (v)") (pair-rows 1 200 nil) "SELECT count(*), sum(id), sum(v), (SELECT count(*) FROM t WHERE v = 5) FROM t"))
+      (ck "insert into a table without a key" "1500, 1125750, 4497"
+          (qdb (run (sql/sql-open) (cat "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO s VALUES " (int-rows 1 1501 7 nil)))
+               "CREATE TABLE p (a INTEGER NOT NULL, b INTEGER); INSERT INTO p SELECT id, v FROM s; SELECT count(*), sum(a), sum(b) FROM p"))
+      (ck "NULL in a table without a key" "ERR: sql: NOT NULL constraint failed: p.a"
+          (q "CREATE TABLE p (a INTEGER NOT NULL, b INTEGER); INSERT INTO p SELECT 1, 2 UNION ALL SELECT NULL, 3")))))
+
+;; VALUES rows of the rowids 1..n out of order, numbered from 0.
+(def- shuffled ((n i64)) -> str
+  (tabulate 0 n (lambda ((i i64)) -> str (cat "(" (str (fx+ (fxmod (fx* i 7) n) 1)) ", " (str i) ")")) ", "))
+
+;; SQLite-verified: rows in rowid order whatever order they were stored in, the next rowid after deletes, and batches of
+;; inserts, updates and deletes that end in an error or a rollback.
+(def- t-rowid-store ((tl Tally)) -> Tally
+  (let ((fits (tabulate 1 71 (lambda ((i i64)) -> str (cat "(" (str i) ", " (str (fxmod i 7)) ", " (str i) ", 1, 0.5, 'x" (str (fxmod i 3)) "')")) ", ")))
+    (->> tl
+      (ck "rowids past the fixnums sort with the rest" "-9223372036854775808; -1152921504606846977; -1152921504606846976; 1; 3; 8; 15; 22; 29; 36; 1152921504606846975; 1152921504606846976; 9223372036854775807"
+          (qs (cat "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (9223372036854775807, 1), (1152921504606846976, 2), (-9223372036854775808, 3), (1152921504606846975, 4), (-1152921504606846977, 5), (-1152921504606846976, 6), " (shuffled 40))
+              "SELECT id FROM t WHERE v < 7 OR id > 1000"))
+      (ck "NULL rowid after deleting the largest of negative ones" "-9, 2; -7, 3; -6, 4"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (-5, 1), (-9, 2), (-7, 3)"
+              "DELETE FROM t WHERE id = -5; INSERT INTO t VALUES (NULL, 4); SELECT * FROM t"))
+      (ck "NULL rowid after deleting every row" "1, 4"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (3, 1), (9, 2)"
+              "DELETE FROM t; INSERT INTO t VALUES (NULL, 4); SELECT * FROM t"))
+      (ck "NULL rowid after deleting a rowid past the fixnums" "4, 3; 1152921504606846981, 2; 1152921504606846982, 4"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (9223372036854775807, 1), (1152921504606846981, 2), (4, 3)"
+              "DELETE FROM t WHERE v = 1; INSERT INTO t VALUES (NULL, 4); SELECT * FROM t"))
+      (ck "NULL rowid takes a free rowid once the maximum is used" "1, 2; 9223372036854775807, 1"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (9223372036854775807, 1)"
+              "INSERT INTO t VALUES (NULL, 2); SELECT * FROM t"))
+      (ck "NULL rowid takes a free rowid on a table with more indexes" "1, 2; 9223372036854775807, 1"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE INDEX i ON t (v); INSERT INTO t VALUES (9223372036854775807, 1)"
+              "INSERT INTO t VALUES (NULL, 2); SELECT * FROM t"))
+      (ck "text rowid on a table with more indexes is a mismatch" "ERR: sql: datatype mismatch"
+          (q "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE INDEX i ON t (v); INSERT INTO t VALUES ('a', 2)"))
+      (ck "NULL rowid below holes at the end" "1, 1; 2, 2; 3, 6"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)"
+              "DELETE FROM t WHERE id = 3; DELETE FROM t WHERE id = 4; DELETE FROM t WHERE id = 5; INSERT INTO t VALUES (NULL, 6); SELECT * FROM t"))
+      (ck "NULL rowid above a range and a later rowid" "1, 1; 2, 2; 3, 3; 70, 5; 71, 6"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (90, 4), (70, 5)"
+              "DELETE FROM t WHERE id = 90; INSERT INTO t VALUES (NULL, 6); SELECT * FROM t"))
+      (ck "NULL rowids between given ones in a batch" "2, 2; 3, 1; 4, 3; 7, 4; 8, 5"
+          (q "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (3, 1), (2, 2), (NULL, 3), (7, 4), (NULL, 5); SELECT * FROM t"))
+      (ck "NULL rowid when the first rows are gone" "1, 6; 2, 7"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)"
+              "DELETE FROM t WHERE id = 2; DELETE FROM t WHERE id = 1; DELETE FROM t WHERE id = 3; INSERT INTO t VALUES (NULL, 6), (NULL, 7); SELECT * FROM t"))
+      (ck "batch changes leave the rows of a rolled-back transaction" "200, 20100, 19900, 2092400"
+          (qs (cat "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES " (shuffled 200))
+              "BEGIN; UPDATE t SET v = v + 1000 WHERE id % 3 = 0; DELETE FROM t WHERE id % 2 = 0; INSERT INTO t VALUES (500, 1), (450, 2); ROLLBACK; SELECT count(*), sum(id), sum(v), sum(id * v) FROM t"))
+      (ck "batch changes in the last partial block" "194, 19629, 14031, 1284641"
+          (qs (cat "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO t VALUES " (shuffled 200))
+              "UPDATE t SET v = -id WHERE v > 185; DELETE FROM t WHERE v BETWEEN 180 AND 190; SELECT count(*), sum(id), sum(v), sum(id * v) FROM t"))
+      (ck "batch with a duplicate key" "ERR: sql: UNIQUE constraint failed: t.v"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE); INSERT INTO t VALUES (1, 1), (2, 2)"
+              "INSERT INTO t VALUES (3, 3), (4, 3), (3, 4)"))
+      (ck "batch with a NULL in a NOT NULL column" "ERR: sql: NOT NULL constraint failed: t.v"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, w INTEGER UNIQUE)"
+              "INSERT INTO t SELECT 1, 1, 1 UNION ALL SELECT 2, NULL, 1"))
+      (ck "update to NULL in a NOT NULL column" "ERR: sql: NOT NULL constraint failed: t.v"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO t VALUES (1, 1), (2, 2)"
+              "UPDATE t SET v = NULL"))
+      (ck "unique index over duplicates" "ERR: sql: UNIQUE constraint failed: t.v, t.w"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 1, 1)"
+              "CREATE UNIQUE INDEX i ON t (v, w)"))
+      (ck "rows of an index probe come in rowid order" "1; 3; 4; 5; 9"
+          (qs "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER); CREATE INDEX i ON t (v); INSERT INTO t VALUES (5, 1), (3, 1), (8, 2), (4, 1), (9, 1), (1, 1)"
+              "SELECT id FROM t WHERE v = 1"))
+      (ck "a columnar table takes rows that do not fit" "144, 19380, 4980, 140, 72.0, 'x2'"
+          (qs (cat "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, r REAL, t TEXT); INSERT INTO c VALUES " fits)
+              "INSERT INTO c SELECT id + 100, a, b, NULL, r, t FROM c WHERE id < 5; INSERT INTO c SELECT id + 200, a, b, c, r, t FROM c WHERE id < 90; SELECT count(*), sum(id), sum(b), count(c), sum(r), max(t) FROM c")))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (fx-expr-fixtures)
@@ -2061,7 +2154,9 @@
               (t-group-growth)
               (t-group-table)
               (t-index-seeks)
-              (t-dml-error-order))))
+              (t-dml-error-order)
+              (t-rowid-store)
+              (t-bulk-store))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

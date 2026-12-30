@@ -1,0 +1,327 @@
+;;; tests/stdlib/data/sql_store_test.aln -- Model tests of lib/store/sql_store.aln (run with --strict-types --caps none)
+;;;
+;;; Drives row-backed and columnar tables through the storage API with a value type of its own. Each case applies generated
+;;; inserts, updates and deletes both to a table and to a map from rowid to row, then compares scans, filters, slot lists,
+;;; flat vectors and index entries with the map. Cases cover rowids that arrive ascending, shuffled, sparse, negative and
+;;; too far apart to pack into sort words, and tables and batches around the 32-slot, 64-row and 512-row boundaries.
+;;; Prints "ALL_TESTS_PASSED <n> checks" when every check holds, otherwise "FAIL: <labels>".
+
+(import store.sql_store :as ss)
+(import store.sql_parse :as sp)
+(import data_test_helpers :as th)
+(import result :as res)
+
+;; Boxed rowid, and values: NULL, integer, real and text.
+(struct Rid (v i64))
+(data Val (VNull) (VInt (n Rid)) (VReal (r f64)) (VText (s str)))
+
+;; Callbacks of the generic store.
+(def- mk-int ((i i64)) -> Val (VInt (make-rid i)))
+(def- mk-real ((r f64)) -> Val (VReal r))
+(def- mk-text ((s str)) -> Val (VText s))
+(def- null-p ((v Val)) -> bool (match v ((VNull) t) (_ nil)))
+(def- key-of ((v Val)) -> Val v)
+(def- int-p ((v Val)) -> bool (match v ((VInt _n) t) (_ nil)))
+(def- to-rid ((v Val)) -> Rid (match v ((VInt n) n) (_ (make-rid 0))))
+(def- num ((v Val)) -> i64 (rid-v (to-rid v)))
+(def- cmp ((a Val) (b Val)) -> i64 (let ((x (num a)) (y (num b))) (cond ((fx< x y) -1) ((fx> x y) 1) (t 0))))
+(def- ext ((v Val)) -> (values i64 i64 f64 str)
+  (match v ((VInt n) (values 1 (rid-v n) 0.0 "")) ((VReal r) (values 2 0 r "")) ((VText s) (values 3 0 0.0 s)) (_ (values 0 0 0.0 ""))))
+
+;; A table, the rows it should hold by rowid, the generator state, the checks run and the failures (newest first).
+(struct World (tb (ss/Table Val Rid)) (rows (map i64 (vec Val))) (seed i64) (n i64) (fails (list str)))
+
+;; World after a check labelled what.
+(def- check ((w World) (what str) (ok bool)) -> World
+  (let ((w1 (world-with-n w (fx+ (world-n w) 1)))) (if ok w1 (world-with-fails w1 (cons what (world-fails w1))))))
+;; Next generator state, and a number below m from a state.
+(def- step ((s i64)) -> i64 (th/lcg48 s))
+(def- below ((s i64) (m i64)) -> i64 (fxmod (fxshr s 16) m))
+
+;; Tables: kind 0 is row-backed, kinds 1 and 2 have the shapes that a bulk INSERT stores in columns.
+(def- col ((name str) (decl str) (pk bool)) -> sp/ColDef (sp/ColDef name decl t pk nil nil nil nil))
+(def- columns ((kind i64)) -> (list sp/ColDef)
+  (let ((id (col "id" "INTEGER" t)) (a (col "a" "INTEGER" nil)) (tx (col "t" "TEXT" nil)))
+    (case kind
+      ((0) (list id a tx))
+      ((1) (list id a (col "b" "INTEGER" nil) (col "c" "INTEGER" nil) (col "r" "REAL" nil) tx))
+      (else (list id tx a (col "b" "INTEGER" nil))))))
+;; Position of column a, and the row of a kind with first value id, a column a and a text from x.
+(def- a-col ((kind i64)) -> i64 (if (fx= kind 2) 2 1))
+(def- row-of ((kind i64) (id Val) (a i64) (x i64)) -> (vec Val)
+  (let ((tx (mk-text (cat "n" (str (fxmod x 40))))))
+    (case kind
+      ((0) (vec id (mk-int a) tx))
+      ((1) (vec id (mk-int a) (mk-int x) (mk-int (fx+ x 1)) (mk-real (f64/ (f64 x) 4.0)) tx))
+      (else (vec id tx (mk-int a) (mk-int x))))))
+
+;; Rowid for number k of an id pattern: ascending, shuffled in groups of 97, sparse, around zero, too far apart to pack, or
+;; shuffled multiples of 256, whose low byte never differs, or those multiples plus 255, whose low byte is
+;; always 255 while higher bytes differ (an OR of the words keeps that byte, an XOR of the differences drops it).
+(def- pattern-id ((pat i64) (k i64)) -> i64
+  (case pat
+    ((0) k)
+    ((1) (fx+ (fx* (fx/ k 97) 97) (fxmod (fx* k 31) 97)))
+    ((2) (fxand (fx* k 2654435761) 68719476735))
+    ((3) (fx- (fxmod (fx* k 7919) 10007) 5000))
+    ((4) (fx* (fx- (fxmod (fx* k 7919) 10007) 5000) 100000000000000))
+    ((6) (fx+ (fx* (pattern-id 1 k) 256) 255))
+    (else (fx* (pattern-id 1 k) 256))))
+
+;; Up to n rows with fresh rowids of a pattern from number k on, in reverse, with the rows by rowid.
+(def- fresh-rows ((kind i64) (pat i64) (k i64) (n i64) (s i64) (rows (map i64 (vec Val))) (acc (list (vec Val)))) -> (values (list (vec Val)) (map i64 (vec Val)))
+  (if (fx<= n 0) (values acc rows)
+    (let* ((id (pattern-id pat k)) (s1 (step s)) (r (row-of kind (mk-int id) (below s1 60) (below s1 9000))))
+      (if (has rows id) (fresh-rows kind pat (fx+ k 1) (fx- n 1) s1 rows acc)
+        (fresh-rows kind pat (fx+ k 1) (fx- n 1) s1 (put rows id r) (cons r acc))))))
+
+;; The table with a batch of rows inserted.
+(def- insert-rows ((tb (ss/Table Val Rid)) (rs (list (vec Val)))) -> (ss/Table Val Rid)
+  (ss/table-insert-batch null-p key-of int-p to-rid rid-v make-rid VInt tb rs))
+(def- insert-fresh ((w World) (kind i64) (pat i64) (k i64) (n i64)) -> World
+  (bind (rs m) (fresh-rows kind pat k n (world-seed w) (world-rows w) nil)
+    (world-with-seed (world-with-rows (world-with-tb w (insert-rows (world-tb w) (reverse rs))) m) (step (world-seed w)))))
+
+;; Inserts n fresh rows whose last one has no column a, so that a columnar table must turn into rows.
+(def- insert-misfit ((w World) (kind i64) (pat i64) (k i64) (n i64)) -> World
+  (bind (rs m) (fresh-rows kind pat k n (world-seed w) (world-rows w) nil)
+    (if (null rs) w
+      (let* ((r (put (car rs) (a-col kind) (VNull))) (m1 (put m (num (at r 0)) r)))
+        (world-with-rows (world-with-tb w (insert-rows (world-tb w) (reverse (cons r (cdr rs))))) m1)))))
+
+;; Largest rowid of the model, or 0 when it is empty.
+(def- top-id ((ks (list i64)) (best i64) (any bool)) -> i64
+  (cond ((null ks) (if any best 0)) ((or (not any) (fx> (car ks) best)) (top-id (cdr ks) (car ks) t)) (t (top-id (cdr ks) best any))))
+;; Rows without a rowid, and the model with the rowids they should get from id on.
+(def- null-rows ((kind i64) (id i64) (n i64) (rows (map i64 (vec Val))) (acc (list (vec Val)))) -> (values (list (vec Val)) (map i64 (vec Val)))
+  (if (fx<= n 0) (values (reverse acc) rows)
+    (null-rows kind (fx+ id 1) (fx- n 1) (put rows id (row-of kind (mk-int id) (fxmod n 60) n)) (cons (row-of kind (VNull) (fxmod n 60) n) acc))))
+(def- insert-nulls ((w World) (kind i64) (n i64)) -> World
+  (bind (rs m) (null-rows kind (fx+ (top-id (map-keys (world-rows w)) 0 nil) 1) n (world-rows w) nil)
+    (world-with-rows (world-with-tb w (insert-rows (world-tb w) rs)) m)))
+
+;; True when rows are the model's rows with the given rowids, in that order.
+(def- same-rows ((rs (list (vec Val))) (ks (list i64)) (m (map i64 (vec Val)))) -> bool
+  (cond ((or (null rs) (null ks)) (and (null rs) (null ks))) ((not (equal (car rs) (get m (car ks)))) nil) (t (same-rows (cdr rs) (cdr ks) m))))
+;; Rowids whose row passes p, in order.
+(def- keep-ids ((ks (list i64)) (m (map i64 (vec Val))) (p (fn ((vec Val)) bool)) (acc (list i64))) -> (list i64)
+  (if (null ks) (reverse acc) (keep-ids (cdr ks) m p (if (p (get m (car ks))) (cons (car ks) acc) acc))))
+;; Every dth element of xs from the ith.
+(def- every ((xs (list i64)) (d i64) (i i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc)) ((fx= (fxmod i d) 0) (every (cdr xs) d (fx+ i 1) (cons (car xs) acc))) (t (every (cdr xs) d (fx+ i 1) acc))))
+;; Number of non-empty rows of a flat vector, or -1 when a row is not the model's.
+(def- flat-count ((flat (vec (vec Val))) (i i64) (m (map i64 (vec Val))) (n i64)) -> i64
+  (cond ((fx>= i (len flat)) n)
+        ((fx= (len (at flat i)) 0) (flat-count flat (fx+ i 1) m n))
+        ((equal (at flat i) (get-or m (num (at (at flat i) 0)) nil)) (flat-count flat (fx+ i 1) m (fx+ n 1)))
+        (t -1)))
+
+;; Compares every way to read the table with the model.
+(def- verify ((w World) (kind i64) (what str)) -> World
+  (let* ((tb (world-tb w)) (m (world-rows w)) (ks (map-keys m)) (rs (ss/table-rows tb)) (ac (a-col kind))
+         (p (lambda ((r (vec Val))) -> bool (fx= (fxmod (num (at r ac)) 3) 1)))
+         (kp (keep-ids ks m p nil)) (sl (ss/scan-slots cmp tb)) (few (every sl 41 0 nil)))
+    (->> w
+      ((lambda ((x World)) -> World (check x (cat what " live") (fx= (ss/table-live tb) (length ks)))))
+      ((lambda ((x World)) -> World (check x (cat what " scan") (same-rows (ss/table-scan-rows cmp tb) ks m))))
+      ((lambda ((x World)) -> World (check x (cat what " filter") (same-rows (ss/table-scan-filter cmp tb p) kp m))))
+      ((lambda ((x World)) -> World (check x (cat what " slots") (same-rows (ss/rows-at rs sl nil) ks m))))
+      ((lambda ((x World)) -> World (check x (cat what " matching") (same-rows (ss/rows-at rs (ss/table-matching-slots cmp tb p) nil) kp m))))
+      ((lambda ((x World)) -> World (check x (cat what " order all") (equal (ss/rowid-order cmp tb (reverse sl)) sl))))
+      ((lambda ((x World)) -> World (check x (cat what " order few") (equal (ss/rowid-order cmp tb (reverse few)) few))))
+      ((lambda ((x World)) -> World (check x (cat what " flat") (fx= (flat-count (ss/pvec-filter-flat rs p nil) 0 m 0) (length ks)))))
+      ((lambda ((x World)) -> World (check x (cat what " flat filter") (fx= (flat-count (ss/pvec-filter-flat rs p t) 0 m 0) (length kp)))))
+      ((lambda ((x World)) -> World (verify-indexes x (ss/table-indexes tb) (length (keep-ids ks m (lambda ((r (vec Val))) -> bool (not (null-p (at r ac)))) nil)) what))))))
+
+;; Checks each multi-row index: every slot sits under the key of its row, and the n rows without a NULL key are there.
+(def- verify-indexes ((w World) (ixs (list (ss/Index Val))) (n i64) (what str)) -> World
+  (if (null ixs) w
+    (match (car ixs)
+      ((ss/Index _n cols _u _a ents)
+       (verify-indexes (check w (cat what " index") (fx= (entry-count (map-keys ents) ents cols (ss/table-rows (world-tb w)) 0) n)) (cdr ixs) n what))
+      (_ (verify-indexes w (cdr ixs) n what)))))
+(def- entry-count ((ks (list (list Val))) (ents (map (list Val) (list i64))) (cols (list i64)) (rs (ss/RowStore Val)) (n i64)) -> i64
+  (if (null ks) n
+    (let ((sl (get ents (car ks)))) (if (keyed-by sl (car ks) cols rs) (entry-count (cdr ks) ents cols rs (fx+ n (length sl))) -1))))
+(def- keyed-by ((sl (list i64)) (k (list Val)) (cols (list i64)) (rs (ss/RowStore Val))) -> bool
+  (or (null sl) (and (equal k (values-at (ss/rs-ref rs (car sl)) cols nil)) (keyed-by (cdr sl) k cols rs))))
+(def- values-at ((r (vec Val)) (cols (list i64)) (acc (list Val))) -> (list Val)
+  (cond
+    ((null cols) (reverse acc))
+    ((fx>= (car cols) (len r)) nil)
+    (t (values-at r (cdr cols) (cons (at r (car cols)) acc)))))
+
+;; The table with an index on cols built over its rows.
+(def- add-index ((w World) (name str) (cols (list i64))) -> World
+  (let ((tb (world-tb w)))
+    (world-with-tb w (ss/table-with-indexes tb (append (ss/table-indexes tb)
+      (list (ss/index-build null-p key-of to-rid rid-v (ss/Index name cols nil nil (map)) (ss/table-rows tb) 0 tb)))))))
+
+;; Rows with column a raised by d, and the model with them.
+(def- raised ((rs (list (vec Val))) (ac i64) (d i64) (acc (list (vec Val)))) -> (list (vec Val))
+  (if (null rs) (reverse acc) (raised (cdr rs) ac d (cons (put (car rs) ac (mk-int (fx+ (num (at (car rs) ac)) d))) acc))))
+(def- put-rows ((m (map i64 (vec Val))) (rs (list (vec Val)))) -> (map i64 (vec Val))
+  (if (null rs) m (put-rows (put m (num (at (car rs) 0)) (car rs)) (cdr rs))))
+(def- drop-rows ((m (map i64 (vec Val))) (rs (list (vec Val)))) -> (map i64 (vec Val))
+  (if (null rs) m (drop-rows (del m (num (at (car rs) 0))) (cdr rs))))
+
+;; One random change of the rows whose column a is q modulo d.
+(def- change ((w World) (kind i64) (del-p bool) (d i64) (q i64)) -> World
+  (let* ((tb (world-tb w)) (ac (a-col kind)) (sl (ss/table-matching-slots cmp tb (lambda ((r (vec Val))) -> bool (fx= (fxmod (num (at r ac)) d) q)))) (old (ss/rows-at (ss/table-rows tb) sl nil)))
+    (if del-p
+      (world-with-rows (world-with-tb w (ss/table-delete-batch null-p key-of to-rid rid-v tb sl)) (drop-rows (world-rows w) old))
+      (let ((new (raised old ac 7 nil)))
+        (world-with-rows (world-with-tb w (ss/table-update-batch null-p key-of int-p to-rid rid-v tb sl new)) (put-rows (world-rows w) new))))))
+;; Gives the row with the largest rowid the rowid id, or deletes it when id is taken.
+(def- move-top ((w World) (id i64)) -> World
+  (let* ((tb (world-tb w)) (m (world-rows w)) (sl (ss/scan-slots cmp tb)))
+    (if (null sl) w
+      (let* ((s (car (reverse sl))) (r (ss/rs-ref (ss/table-rows tb) s)) (m1 (del m (num (at r 0)))) (r1 (put r 0 (mk-int id))))
+        (if (has m id)
+          (world-with-rows (world-with-tb w (ss/table-delete null-p key-of to-rid rid-v tb s)) m1)
+          (world-with-rows (world-with-tb w (ss/table-update null-p key-of int-p to-rid rid-v tb s r1)) (put m1 id r1)))))))
+
+;; Random changes i..n to a table, checked after each.
+(def- churn ((w World) (kind i64) (pat i64) (i i64) (n i64) (what str)) -> World
+  (if (fx>= i n) w
+    (let* ((s (step (world-seed w))) (w0 (world-with-seed w s)) (op (below s 10)) (q (below (step s) 60)) (k (fx+ 3000 (fx* i 211)))
+           (w1 (case op
+                 ((0) (insert-fresh w0 kind pat k (fx+ q 1)))
+                 ((1) (if (fx= pat 4) w0 (insert-nulls w0 kind (fx+ (fxmod q 5) 1))))
+                 ((2) (change w0 kind t 60 q))
+                 ((3) (change w0 kind nil 60 q))
+                 ((4) (move-top w0 (fx+ q 1)))
+                 ((5) (if (fx= pat 4) w0 (insert-nulls (move-top w0 (fxmod q 3)) kind 1)))
+                 ((6) (change w0 kind nil 1 0))
+                 ((7) (change w0 kind t 2 (fxmod q 2)))
+                 ((8) (insert-misfit w0 kind pat k (fx+ q 2)))
+                 (else (insert-fresh w0 kind pat k 1)))))
+      (churn (verify w1 kind (cat what " op " (str op) " step " (str i))) kind pat (fx+ i 1) n what))))
+
+;; INSERT statement for rows 1..n of a columnar kind, and the model of those rows.
+(def- values-text ((kind i64) (i i64) (n i64) (acc (list str)) (m (map i64 (vec Val)))) -> (values str (map i64 (vec Val)))
+  (if (fx> i n) (values (cat "INSERT INTO t VALUES " (string-join (reverse acc) ",")) m)
+    (let* ((x (fxmod (fx* i 37) 1000)) (a (fxmod i 60)) (tx (cat "'n" (str (fxmod x 40)) "'")))
+      (values-text kind (fx+ i 1) n
+        (cons (if (fx= kind 1) (cat "(" (str i) "," (str a) "," (str x) "," (str (fx+ x 1)) "," (str (fx/ x 4)) (at (vec ".0" ".25" ".5" ".75") (fxmod x 4)) "," tx ")")
+                (cat "(" (str i) "," tx "," (str a) "," (str x) ")")) acc)
+        (put m i (row-of kind (mk-int i) a x))))))
+;; World with a table of n rows: columnar kinds are loaded by one INSERT statement, and must end up columnar.
+(def- start ((kind i64) (pat i64) (n i64) (w World) (what str)) -> World
+  (let ((tb (ss/build-table (make-rid 0) "t" (columns kind) nil)))
+    (if (fx= kind 0) (insert-fresh (world-with-rows (world-with-tb w tb) (map)) kind pat 1 n)
+      (bind (sql m) (values-text kind 1 n nil (map))
+        (bind (ok sc _cnts _nxt _ic _sc _vc)
+              (ss/try-fast-insert-multi sql 0 (ss/schema-put (ss/Schema (map) (map)) tb) 100000 null-p key-of int-p to-rid rid-v make-rid VInt mk-int mk-real mk-text ext (VNull) (vec) (vec) (vec))
+          (let ((tb1 (ss/find-table sc "t")))
+            (check (world-with-rows (world-with-tb w tb1) m) (cat what " columnar") (and ok (not (null (ss/rowstore-cm (ss/table-rows tb1))))))))))))
+
+;; Runs one kind, pattern and size: plain, then with a one-column and a two-column index.
+(def- run-case ((w World) (kind i64) (pat i64) (n i64)) -> World
+  (let* ((what (cat "kind " (str kind) " ids " (str pat) " rows " (str n))) (w0 (verify (start kind pat n w what) kind what)) (w1 (churn w0 kind pat 0 7 what))
+         (ac (a-col kind)) (w2 (add-index (add-index (start kind pat n w1 what) "i1" (list ac)) "i2" (list (fx- 3 ac) ac))))
+    (churn (verify w2 kind (cat what " indexed")) kind pat 0 6 (cat what " indexed"))))
+(def- run-cases ((w World) (cs (list (vec i64)))) -> World
+  (if (null cs) w (run-cases (run-case w (at (car cs) 0) (at (car cs) 1) (at (car cs) 2)) (cdr cs))))
+
+;; Cases: kind, id pattern, rows.
+(def- cases () -> (list (vec i64))
+  (list (vec 0 0 1) (vec 0 1 2) (vec 0 1 31) (vec 0 1 32) (vec 0 3 33) (vec 0 0 63) (vec 0 1 64) (vec 0 2 65) (vec 0 4 64) (vec 0 4 200)
+        (vec 0 5 90) (vec 0 5 700) (vec 0 6 90) (vec 0 6 700) (vec 0 3 255) (vec 0 1 256) (vec 0 2 257) (vec 0 1 600) (vec 0 3 700) (vec 0 2 1100) (vec 1 1 100) (vec 1 1 511) (vec 1 3 512) (vec 1 2 513)
+        (vec 1 1 1100) (vec 1 5 1300) (vec 1 6 1300) (vec 1 4 300) (vec 2 1 100) (vec 2 3 511) (vec 2 1 512) (vec 2 2 513) (vec 2 4 600)))
+
+;; Words whose low byte is always 255 while higher bytes differ, and equal words.
+(def- diff-vec-a () -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make 4 0)))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v 0 255) 1 511) 2 767) 3 1023)))
+(def- diff-vec-b () -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make 3 0)))
+    (i64-vec-set (i64-vec-set (i64-vec-set v 0 12345) 1 12345) 2 12345)))
+;; Word-diff must skip a constant nonzero low byte but keep bits that differ; it is zero for equal words.
+;; With OR in place of XOR the first check sees 255 and the third sees 12345, so the old code fails here.
+(def- diff-checks ((w World)) -> World
+  (let ((d1 (ss/words-diff (diff-vec-a))) (d2 (ss/words-diff (diff-vec-b))))
+    (->> w
+      ((lambda ((x World)) -> World (check x "word-diff skips a constant nonzero low byte" (fx= (fxand d1 255) 0))))
+      ((lambda ((x World)) -> World (check x "word-diff keeps bits that differ" (not (fx= d1 0)))))
+      ((lambda ((x World)) -> World (check x "word-diff is zero for equal words" (fx= d2 0)))))))
+
+;; Runs every case from a generator seed.
+(def run-seed ((seed i64)) -> World
+  (run-cases (make-world (ss/build-table (make-rid 0) "t" (columns 0) nil) (map) seed 0 nil) (cases)))
+
+;; World after n inserts of one row each.
+(def- insert-singles ((w World) (kind i64) (k i64) (n i64)) -> World
+  (if (fx<= n 0) w (insert-singles (insert-fresh w kind 0 k 1) kind (fx+ k 1) (fx- n 1))))
+;; Columnar tables of 500 rows whose buffered single rows, and then a batch without rowids, run over the end of a chunk.
+(def- chunk-checks ((w World) (kinds (list i64))) -> World
+  (if (null kinds) w
+    (let* ((kind (car kinds)) (what (cat "chunk end, kind " (str kind))) (w1 (insert-singles (start kind 0 500 w what) kind 501 30)) (w2 (insert-nulls (verify w1 kind what) kind 600)))
+      (chunk-checks (check (verify w2 kind (cat what " batch")) (cat what " columnar") (not (null (ss/rowstore-cm (ss/table-rows (world-tb w2)))))) (cdr kinds)))))
+
+;; Error text of dropping index name from ixs, or the number of indexes left.
+(def- drop-text ((ixs (list (ss/Index Val))) (name str)) -> str
+  (let (((r (res/Result str str)) (get (map 0 (catch-return (res/Ok (str (length (ss/remove-index ixs name nil)))))) 0)))
+    (match r ((res/Ok n) n) ((res/Err e) e))))
+;; Dropping a user index leaves the others, and an index that a constraint owns stays.
+(def- drop-checks ((w World)) -> World
+  (let* ((tb (world-tb (add-index (add-index (world-with-tb w (ss/build-table (make-rid 0) "T" (columns 0) nil)) "User" (list 1)) "Other" (list 2)))) (ixs (ss/table-indexes tb))
+         (sc (ss/schema-put (ss/Schema (map) (map)) tb)))
+    (->> w
+      ((lambda ((x World)) -> World (check x "drop user index" (equal (drop-text ixs "user") "2"))))
+      ((lambda ((x World)) -> World (check x "drop unknown index" (equal (drop-text ixs "nope") "3"))))
+      ((lambda ((x World)) -> World
+         (check x "drop constraint index" (equal (drop-text ixs "sqlite_autoindex_t_1") "sql: index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"))))
+      ((lambda ((x World)) -> World
+         (check x "which index a constraint owns" (and (ss/has-auto-index-p sc "sqlite_autoindex_t_1") (not (ss/has-auto-index-p sc "user")))))))))
+
+
+;; direct batch-vs-single checks on an ipk table stripped of its auto index
+(def- tb-noix () -> (ss/Table Val Rid)
+  (ss/table-with-indexes (ss/build-table (make-rid 0) "t" (columns 0) nil) nil))
+(def- try-batch ((tb (ss/Table Val Rid)) (rs (list (vec Val)))) -> (res/Result (ss/Table Val Rid) str)
+  (get (map 0 (catch-return (res/Ok (insert-rows tb rs)))) 0))
+(def- try-single-one ((tb (ss/Table Val Rid)) (r (vec Val))) -> (res/Result (ss/Table Val Rid) str)
+  (get (map 0 (catch-return (res/Ok (ss/table-insert null-p key-of int-p to-rid rid-v make-rid VInt tb r)))) 0))
+(def- try-singles ((tb (ss/Table Val Rid)) (rs (list (vec Val)))) -> (res/Result (ss/Table Val Rid) str)
+  (if (null rs) (res/Ok tb)
+    (match (try-single-one tb (car rs))
+      ((res/Ok tb1) (try-singles tb1 (cdr rs)))
+      ((res/Err e) (res/Err e)))))
+(def- err-text ((r (res/Result (ss/Table Val Rid) str))) -> str
+  (match r ((res/Ok _t) "OK") ((res/Err e) e)))
+(def- one-text ((r (vec Val))) -> str
+  (cat (if (null-p (at r 0)) "NULL" (str (num (at r 0)))) "," (str (num (at r 1)))))
+(def- many-text ((rs (list (vec Val))) (acc (list str))) -> str
+  (if (null rs) (string-join (reverse acc) ";")
+    (many-text (cdr rs) (cons (one-text (car rs)) acc))))
+(def- scan-text ((tb (ss/Table Val Rid))) -> str
+  (many-text (ss/table-scan-rows cmp tb) nil))
+(def- same-scan ((a (res/Result (ss/Table Val Rid) str)) (b (res/Result (ss/Table Val Rid) str))) -> bool
+  (match a ((res/Ok t1) (match b ((res/Ok t2) (equal (scan-text t1) (scan-text t2))) ((res/Err e1) nil))) ((res/Err e) nil)))
+(def- noix-checks ((w World)) -> World
+  (let* ((tb (tb-noix))
+         (r-text (row-of 0 (mk-text "x") 1 1))
+         (r-null1 (row-of 0 (VNull) 1 11))
+         (r-null2 (row-of 0 (VNull) 2 12))
+         (r-max (row-of 0 (mk-int 1152921504606846975) 1 13))
+         (r-5 (row-of 0 (mk-int 5) 1 15))
+         (r-2 (row-of 0 (mk-int 2) 2 16))
+         (b-text (try-batch tb (list r-text)))
+         (s-text (try-singles tb (list r-text)))
+         (b-null (try-batch tb (list r-null1 r-null2)))
+         (s-null (try-singles tb (list r-null1 r-null2)))
+         (tb-max (match (try-single-one tb r-max) ((res/Ok tb2) tb2) ((res/Err e) tb)))
+         (b-full (try-batch tb-max (list (row-of 0 (mk-int 5) 2 19))))
+         (s-full (try-singles tb-max (list (row-of 0 (mk-int 5) 2 19))))
+         (b-ooo (try-batch tb (list r-5 r-2)))
+         (s-ooo (try-singles tb (list r-5 r-2))))
+    (->> w
+      ((lambda ((x World)) -> World (check x "noix batch non-integer ipk errors like single" (and (equal (err-text b-text) (err-text s-text)) (equal (err-text b-text) "sql: datatype mismatch")))))
+      ((lambda ((x World)) -> World (check x "noix batch NULL rowids match single" (and (same-scan b-null s-null) (equal (scan-text (match b-null ((res/Ok tb2) tb2) ((res/Err e) tb))) "1,1;2,2")))))
+      ((lambda ((x World)) -> World (check x "noix batch max rowid then small rowid matches single" (and (same-scan b-full s-full) (equal (scan-text (match b-full ((res/Ok tb2) tb2) ((res/Err e) tb))) "5,2;1152921504606846975,1")))))
+      ((lambda ((x World)) -> World (check x "noix batch out-of-order scans in rowid order like single" (and (same-scan b-ooo s-ooo) (equal (scan-text (match b-ooo ((res/Ok tb2) tb2) ((res/Err e) tb))) "2,2;5,1"))))))))
+
+(def main () -> str
+  (let ((w (noix-checks (drop-checks (chunk-checks (diff-checks (run-seed 20261229)) (list 1 2))))))
+    (if (null (world-fails w)) (cat "ALL_TESTS_PASSED " (str (world-n w)) " checks") (cat "FAIL: " (string-join (reverse (world-fails w)) "; ")))))
