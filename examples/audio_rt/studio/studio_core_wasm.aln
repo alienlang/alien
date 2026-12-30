@@ -366,11 +366,12 @@
            ((z2 !f64-vec) (pack-chan-parts er1 0 1 out-ptr (fx+ doff (fx* sub-b 2)) (fx+ doff (fx* sub-b 3)) n-parts 0 z1)))
       (hrtf-dir-loop out-ptr (fx+ d 1) n-dirs n-parts sr cos-el base-dly z2))))
 
-;; Exported entry: build `n-dirs * n-parts * 528` float HRTF atlas at `out-ptr` with span check.
+;; Exported entry: build `n-dirs * n-parts * 528` float HRTF atlas at `out-ptr` with span check. Elevations past 90 degrees don't exist,
+;; and huge ones would overflow the conversion to radians and fill the atlas with NaN.
 (def studio-build-hrtf ((n-dirs i64) (n-parts i64) (sr f64) (elev-deg f64)
                         (out-ptr int) (out-bytes i64)) -> i64 !ffi
   (if (or (fx<= n-dirs 0) (fx> n-dirs 128) (fx<= n-parts 0) (fx> n-parts 64)
-          (not (f64-finite-p sr)) (not (f64> sr 0.0)) (not (f64-finite-p elev-deg)))
+          (not (f64-finite-p sr)) (not (f64> sr 0.0)) (not (f64-finite-p elev-deg)) (f64> (f64-abs elev-deg) 90.0))
     -1
     (let ((tot-b (fx* (fx* (fx* n-dirs n-parts) 528) 4)))
       (if (not (span-ok? out-ptr out-bytes tot-b))
@@ -434,11 +435,12 @@
       (wr-i16-clamped out-ptr (fx+ o 2) (f64* (f64* r env) 22000.0))
       (demo-pcm-loop out-ptr (fx+ i 1) frames sr))))
 
-;; Exported entry: synthesize `frames` stereo Int16 demo chord samples at `out-ptr` with span check.
+;; Exported entry: synthesize `frames` stereo Int16 demo chord samples at `out-ptr` with span check. Rates under 1 Hz return -1:
+;; near zero, the sample time overflows and the resulting NaN traps in the conversion to integers.
 (def studio-synth-demo-pcm ((out-ptr int) (frames i64) (sr f64) (out-bytes i64)) -> i64 !ffi
   (if (or (fx<= frames 0) (fx> frames 2880000)
           (not (span-ok? out-ptr out-bytes (fx* frames 4)))
-          (not (f64-finite-p sr)) (not (f64> sr 0.0)))
+          (not (f64-finite-p sr)) (f64< sr 1.0))
     -1
     (demo-pcm-loop out-ptr 0 frames sr)))
 

@@ -236,6 +236,146 @@
       (and (fx= (rc/ec-dec-tell d) 1) (fx= (rc/ec-dec-tell s) 37) (fx= (rc/ec-dec-tell-frac s) 296)
            (fx= bit 1) (fx= (rc/ec-dec-tell next) 38) (fx= (rc/ecdec-val next) 536870912)
            (not (rc/ecdec-error next))))))
+;; The largest and smallest fixnum. i64 is 61 bits wide: sums past these wrap around, and no wider value can enter the coder.
+(def- TOP () -> i64 1152921504606846975)
+(def- BOT () -> i64 (fx- (fx- 0 (TOP)) 1))
+;; A symbol index whose sum with the table base wraps around is refused by both encoders, and so is the first one past the table.
+(def- t-icdf-index-wrap () -> bool
+  (let* ((tab (i64-vec-from-list (list 0 0 200 120 0))) (e (rc/ec-enc-init 8))
+         (fast (lambda ((s i64)) -> bool (rc/ec-encf-error (rc/ec-encf-icdf (rc/ec-encf-from-enc e) s tab 2 8)))))
+    (and (rc/ecenc-error (rc/ec-enc-icdf e (TOP) tab 2 8)) (rc/ecenc-error (rc/ec-enc-icdf e 3 tab 2 8))
+         (not (rc/ecenc-error (rc/ec-enc-icdf e 2 tab 2 8)))
+         (fast (TOP)) (fast 3) (not (fast 2)))))
+;; Fast encoder states whose byte counts wrap around when added up. Each must raise the flag and keep its bytes.
+(def- wrapped-state ((offs i64) (eo i64)) -> bool
+  (let* (((s0 !i64-vec) (rc/ec-encf-from-enc (rc/ec-enc-init 4)))
+         ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set s0 5 offs) 1 eo) 9 7))
+         (s (rc/ec-encf-encode-bin (rc/ec-encf-encode-bin s1 173 174 8) 83 84 8)))
+    (and (rc/ec-encf-error s) (fx= (fxor (fxor (i64-vec-ref s 12) (i64-vec-ref s 13)) (fxor (i64-vec-ref s 14) (i64-vec-ref s 15))) 0))))
+(def- t-fast-count-wrap () -> bool (and (wrapped-state (TOP) (TOP)) (wrapped-state (TOP) 1) (wrapped-state 1 (TOP))))
+;; An encoder with a forged number of pending carry bytes or raw bits. Working them off one by one would never end.
+(def- forged-ends ((ext i64) (raw i64)) -> bool
+  (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (rc/make-ecenc 4 0 nil nil 0 0 raw 33 0 2147483648 0 ext -1 nil))
+    (and (rc/ecenc-error e) (fx= (len b) 4))))
+(def- t-forged-counts () -> bool
+  (let ((d (rc/make-ecdec "abcd" 0 4 0 0 (fx- 0 (TOP)) 9 1 2147483648 0 0 0 nil)))
+    (and (forged-ends (TOP) 0) (forged-ends 0 (TOP))
+         (rc/ec-encf-error (rc/ec-encf-bits (i64-vec-set (rc/ec-encf-from-enc (rc/ec-enc-init 4)) 3 (fx- (TOP) 9)) 1 1))
+         (bind ((v i64) (d1 rc/EcDec)) (rc/ec-dec-bits d 5) (and (fx= v 0) (rc/ecdec-error d1))))))
+;; Forged raw-bit counts and totals. Taking `bits` more must raise the flag exactly when `bad`.
+(def- dec-raw ((nend i64) (nbits i64) (bits i64) (bad bool)) -> bool
+  (bind ((v i64) (d rc/EcDec)) (rc/ec-dec-bits (rc/make-ecdec "abcd" 0 4 0 0 nend nbits 1 2147483648 0 0 0 nil) bits)
+    (and (eq (rc/ecdec-error d) bad) (or (not bad) (and (fx= v 0) (fx= (rc/ec-dec-tell d) (fx- nbits 32)))))))
+(def- raw-enc ((nend i64) (nbits i64)) -> rc/EcEnc (rc/make-ecenc 8 0 nil nil 0 0 nend nbits 0 2147483648 0 0 -1 nil))
+(def- enc-raw ((nend i64) (nbits i64) (bits i64) (bad bool)) -> bool
+  (eq (rc/ecenc-error (rc/ec-enc-bits (raw-enc nend nbits) 1 bits)) bad))
+(def- fast-raw ((nend i64) (nbits i64) (bits i64) (bad bool)) -> bool
+  (eq (rc/ec-encf-error (rc/ec-encf-bits (rc/ec-encf-from-enc (raw-enc nend nbits)) 1 bits)) bad))
+;; A count of pending bits lies in 0..32, and the total may reach the largest fixnum but not pass it.
+(def- raw-cases ((f (fn (i64 i64 i64 bool) bool))) -> bool
+  (and (f (TOP) 33 1 t) (f (fx- (TOP) 1) 33 2 t) (f -1 33 1 t) (f (BOT) 33 1 t) (f 33 33 1 t) (f 32 33 1 nil) (f 0 33 1 nil)
+       (f 0 (TOP) 1 t) (f 0 (fx- (TOP) 1) 2 t) (f 0 (fx- (TOP) 24) 25 t) (f 0 (fx- (TOP) 25) 25 nil) (f 0 (fx- (TOP) 1) 1 nil)))
+;; Forged byte counts. Shrinking must raise the flag, also when their sum wraps back into range.
+(def- shrunk ((offs i64) (eo i64) (size i64)) -> bool
+  (rc/ecenc-error (rc/ec-enc-shrink (rc/make-ecenc 8 0 nil nil eo 0 0 33 offs 2147483648 0 0 -1 nil) size)))
+(def- t-shrink-wrap () -> bool
+  (and (shrunk (TOP) 1 4) (shrunk 1 (TOP) 4) (shrunk (TOP) (TOP) 4) (shrunk (BOT) (BOT) 4) (shrunk (TOP) (fx- (TOP) 1) 65536)
+       (shrunk -1 1 4) (shrunk 1 -1 4) (shrunk 3 2 4) (shrunk 0 5 4) (shrunk 0 0 (TOP)) (shrunk 0 0 (BOT)) (shrunk 0 (TOP) (BOT))
+       (not (shrunk 2 2 4)) (not (shrunk 0 0 0))))
+;; The same counts with 3 raw bits pending in 4 bytes: the flag must be `bad`, and all 4 bytes come back.
+(def- done-flag ((offs i64) (eo i64) (bad bool)) -> bool
+  (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (rc/make-ecenc 4 0 nil nil eo 5 3 33 offs 2147483648 0 0 -1 nil))
+    (and (eq (rc/ecenc-error e) bad) (fx= (len b) 4))))
+(def- t-done-wrap () -> bool
+  (and (done-flag (TOP) 1 t) (done-flag (fx- (TOP) 1) 2 t) (done-flag (TOP) (TOP) t) (done-flag (BOT) 1 t) (done-flag 1 (BOT) t)
+       (done-flag -1 1 t) (done-flag 1 -1 t) (done-flag 0 4 t) (done-flag 3 1 t) (done-flag 1 1 nil)))
+;; Totals past the range are refused by the encoders and the decoder.
+(def- t-huge-totals () -> bool
+  (let ((e (rc/ec-enc-init 8)) (d (rc/ec-dec-init "abcd")))
+    (and (rc/ecenc-error (rc/ec-encode e 0 1 (TOP))) (rc/ecenc-error (rc/ec-encode e (fx- (TOP) 1) (TOP) (TOP)))
+         (rc/ecenc-error (rc/ec-encode e 0 1 (BOT))) (rc/ecenc-error (rc/ec-enc-uint e (fx- (TOP) 1) (TOP)))
+         (rc/ec-encf-error (rc/ec-encf-encode (rc/ec-encf-from-enc e) 0 1 (TOP)))
+         (rc/ec-encf-error (rc/ec-encf-uint (rc/ec-encf-from-enc e) (fx- (TOP) 1) (TOP)))
+         (bind ((v i64) (d1 rc/EcDec)) (rc/ec-decode d (TOP)) (rc/ecdec-error d1)))))
+;; n equal 8-bit symbols.
+(def- repeat-symbol ((e rc/EcEnc) (n i64)) -> rc/EcEnc (if (fx= n 0) e (repeat-symbol (rc/ec-encode-bin e 173 174 8) (fx- n 1))))
+;; No buffer grows past 65536 bytes, where the finished bytes end. Without the flag the rest would be lost in silence.
+(def- t-storage-limit () -> bool
+  (let* ((e (rc/ec-enc-init 16)) (top (rc/ec-enc-shrink e 65536)) (over (rc/ec-enc-shrink e 65537)))
+    (and (not (rc/ecenc-error top)) (fx= (rc/ecenc-storage top) 65536) (rc/ecenc-error over) (fx= (rc/ecenc-storage over) 65536)
+         (bind ((b str) (done rc/EcEnc)) (rc/ec-enc-done (repeat-symbol (rc/ec-enc-shrink e 100000) 70000))
+           (and (rc/ecenc-error done) (fx= (len b) 65536) (fx= (rc/ec-enc-range-bytes done) 65536))))))
+;; A fresh interval with low 0: coding a 1 with odds of 2^-8 emits the byte 255, which adds 8 to the total and 1 to the carry count.
+(def- near-full ((nbits i64) (ext i64)) -> rc/EcEnc (rc/make-ecenc 8 0 nil nil 0 0 0 nbits 0 2147483648 0 ext -1 nil))
+;; Slot 4 is the bit total, slot 8 the carry count and slot 10 the error flag of a fast encoder.
+(def- counts-are ((st i64-vec) (nbits i64) (ext i64) (bad bool)) -> bool
+  (and (eq (rc/ec-encf-error st) bad) (fx= (i64-vec-ref st 4) nbits) (fx= (i64-vec-ref st 8) ext)))
+;; Both encoders refuse the step before either count would wrap, and take it when both still fit.
+(def- enc-renorm ((nbits i64) (ext i64) (bad bool)) -> bool
+  (let* ((e (rc/ec-enc-bit-logp (near-full nbits ext) 1 8))
+         (n (if bad nbits (fx+ nbits 8))) (x (if bad ext (fx+ ext 1))))
+    (and (eq (rc/ecenc-error e) bad) (fx>= (rc/ec-enc-tell e) 0) (counts-are (rc/ec-encf-from-enc e) n x bad)
+         (counts-are (rc/ec-encf-bit-logp (rc/ec-encf-from-enc (near-full nbits ext)) 1 8) n x bad))))
+;; The struct decoder and the fast decoder renormalize the same way. Slot 5 is the bit total of the fast one.
+(def- dec-renorm ((nbits i64) (bad bool)) -> bool
+  (let ((d (rc/make-ecdec "abcd" 0 4 0 0 0 nbits 1 2147483648 0 0 0 nil)) (n (if bad nbits (fx+ nbits 8))))
+    (bind ((v i64) (d1 rc/EcDec)) (rc/ec-dec-bit-logp d 8)
+      (let ((f (rc/ec-decf-icdf-bin2 "abcd" (rc/ec-decf-from-dec d 0) 1)))
+        (and (fx= v 1) (eq (rc/ecdec-error d1) bad) (fx>= (rc/ec-dec-tell d1) 0) (fx= (i64-vec-ref (rc/ec-decf-from-dec d1 0) 5) n)
+             (eq (rc/ecdec-error (rc/ec-decf-to-dec "abcd" f)) bad) (fx= (i64-vec-ref f 5) n))))))
+;; Raw bits may fill the total up to the largest fixnum. The next symbol must then fail.
+(def- after-raw-fill () -> bool
+  (let* ((full (rc/ec-enc-bits (near-full (fx- (TOP) 25) 0) 1 25))
+         (next (rc/ec-enc-bit-logp full 1 8))
+         (fast (rc/ec-encf-bit-logp (rc/ec-encf-from-enc full) 1 8)))
+    (and (not (rc/ecenc-error full)) (rc/ecenc-error next) (fx>= (rc/ec-enc-tell next) 0) (counts-are fast (TOP) 0 t))))
+;; The finishing carry loop has its own carry count: here its first symbol is 255.
+(def- done-carry () -> bool
+  (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (rc/make-ecenc 4 0 nil nil 0 0 0 33 0 4194304 2139095040 (TOP) -1 nil))
+    (and (rc/ecenc-error e) (fx= (len b) 4))))
+(def- t-renorm-limits () -> bool
+  (and (enc-renorm (TOP) 0 t) (enc-renorm (fx- (TOP) 7) 0 t) (enc-renorm 33 (TOP) t) (enc-renorm (TOP) (TOP) t)
+       (enc-renorm (fx- (TOP) 8) (fx- (TOP) 1) nil)
+       (dec-renorm (TOP) t) (dec-renorm (fx- (TOP) 7) t) (dec-renorm (fx- (TOP) 8) nil)
+       (after-raw-fill) (done-carry)))
+;; Finishing bounds every count, with or without pending raw bits, and never cuts a buffer short in silence.
+(def- finish ((stor i64) (offs i64) (eo i64) (used i64) (bad bool) (n i64)) -> bool
+  (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (rc/make-ecenc stor 0 nil nil eo 0 used 33 offs 2147483648 0 0 -1 nil))
+    (and (eq (rc/ecenc-error e) bad) (fx= (len b) n))))
+(def- t-done-bounds () -> bool
+  (and (finish 4 (TOP) 0 0 t 4) (finish 4 0 (TOP) 0 t 4) (finish 4 (BOT) 0 0 t 4) (finish 4 -1 0 0 t 4) (finish 4 3 2 0 t 4)
+       (finish 4 (TOP) 0 -1 t 4) (finish 4 0 0 -1 t 4) (finish 4 0 0 (BOT) t 4) (finish 4 0 0 33 t 4)
+       (finish 70000 0 0 0 t 65536) (finish 65537 0 0 3 t 65536) (finish -1 0 0 0 t 0)
+       (finish 65536 0 0 0 nil 65536) (finish 4 2 2 0 nil 4) (finish 4 0 4 0 nil 4) (finish 4 0 0 32 nil 4)))
+;; All four buffer slots of a fast encoder are still empty.
+(def- untouched ((st i64-vec)) -> bool
+  (and (fx= (i64-vec-ref st 12) 0) (fx= (i64-vec-ref st 13) 0) (fx= (i64-vec-ref st 14) 0) (fx= (i64-vec-ref st 15) 0)))
+;; 32 pending bits of 165 and one more, with a front count whose sum with the tail count wraps: neither encoder may move its tail.
+(def- t-tail-wrap () -> bool
+  (let* (((s0 !i64-vec) (rc/ec-encf-from-enc (rc/ec-enc-init 4)))
+         ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s0 5 (TOP)) 1 1) 2 2779096485) 3 32))
+         (f (rc/ec-encf-bits s1 1 1))
+         (e (rc/ec-enc-bits (rc/make-ecenc 4 0 nil nil 1 2779096485 32 33 (TOP) 2147483648 0 0 -1 nil) 1 1)))
+    (and (rc/ec-encf-error f) (fx= (i64-vec-ref f 1) 1) (untouched f) (rc/ecenc-error e) (fx= (rc/ecenc-end-offs e) 1))))
+;; Two 0xFF bytes pending with no byte before them, in 4 bytes: coding symbol 173 writes that run, which must fit.
+(def- run-struct ((offs i64) (eo i64) (bad bool) (after i64)) -> bool
+  (let ((e (rc/ec-encode-bin (rc/make-ecenc 4 0 nil nil eo 0 0 33 offs 2147483648 0 2 -1 nil) 173 174 8)))
+    (and (eq (rc/ecenc-error e) bad) (fx= (rc/ecenc-offs e) after) (fx= (rc/ecenc-end-offs e) eo))))
+(def- run-fast ((offs i64) (eo i64) (bad bool) (after i64)) -> bool
+  (let* (((s0 !i64-vec) (rc/ec-encf-from-enc (rc/ec-enc-init 4)))
+         ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s0 5 offs) 1 eo) 8 2) 9 -1))
+         (f (rc/ec-encf-encode-bin s1 173 174 8)))
+    (and (eq (rc/ec-encf-error f) bad) (fx= (i64-vec-ref f 5) after) (eq (untouched f) bad))))
+;; The first case shows that the run is reached. The others have counts whose sum wraps back below 4: nothing may be written.
+(def- front-run ((f (fn (i64 i64 bool i64) bool))) -> bool
+  (and (f 0 0 nil 2) (f 1 (TOP) t 1) (f 2 (fx- (TOP) 1) t 2) (f (TOP) 1 t (TOP)) (f (TOP) (TOP) t (TOP))))
+;; Finishing returns an encoder that counts only the bits not yet in the tail, so the flushed bytes are not written twice.
+(def- finished ((v i64) (bits i64) (left i64) (tail i64)) -> bool
+  (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (rc/ec-enc-bits (rc/ec-enc-init 4) v bits))
+    (bind ((b2 str) (e2 rc/EcEnc)) (rc/ec-enc-done e)
+      (and (= (number b 0 0) v) (equal b b2) (fx= (i64-vec-ref (rc/ec-encf-from-enc e) 3) left)
+           (fx= (rc/ecenc-end-offs e) tail) (fx= (rc/ecenc-end-offs e2) tail) (not (rc/ecenc-error e2))))))
+(def- t-finished-tail () -> bool (and (finished 2748 12 4 1) (finished 43981 16 0 2) (finished 165 8 0 1) (finished 5 3 3 0)))
 ;; Entry point: run the focused boundary checks before the longer randomized campaign.
 (def main () -> i64
   (let ((icdf (table)))
@@ -246,4 +386,20 @@
       ((not (t-binary-icdf)) (error "[FAIL] fast binary inverse CDF split"))
       ((not (t-binary-remainder)) (error "[FAIL] fast binary inverse CDF remainder or prior error"))
       ((not (t-skip-budget)) (error "[FAIL] range decoder skip budget"))
+      ((not (t-icdf-index-wrap)) (error "[FAIL] range encoder symbol index wraps around"))
+      ((not (t-fast-count-wrap)) (error "[FAIL] fast range encoder byte counts wrap around"))
+      ((not (raw-cases dec-raw)) (error "[FAIL] range decoder raw-bit counts wrap around"))
+      ((not (raw-cases enc-raw)) (error "[FAIL] range encoder raw-bit counts wrap around"))
+      ((not (raw-cases fast-raw)) (error "[FAIL] fast range encoder raw-bit counts wrap around"))
+      ((not (t-forged-counts)) (error "[FAIL] range coder forged pending counts"))
+      ((not (t-storage-limit)) (error "[FAIL] range encoder storage over 65536 bytes"))
+      ((not (t-shrink-wrap)) (error "[FAIL] range encoder shrink byte counts wrap around"))
+      ((not (t-done-wrap)) (error "[FAIL] range encoder finish byte counts wrap around"))
+      ((not (t-huge-totals)) (error "[FAIL] range coder huge totals"))
+      ((not (t-renorm-limits)) (error "[FAIL] range coder renormalization counts wrap around"))
+      ((not (t-done-bounds)) (error "[FAIL] range encoder finish accepts an out-of-range count"))
+      ((not (t-tail-wrap)) (error "[FAIL] range encoder tail write past a wrapped count"))
+      ((not (front-run run-struct)) (error "[FAIL] range encoder front run past a wrapped count"))
+      ((not (front-run run-fast)) (error "[FAIL] fast range encoder front run past a wrapped count"))
+      ((not (t-finished-tail)) (error "[FAIL] finished range encoder still counts flushed tail bytes"))
       (t (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf) (t-slice-bounds) (t-budget-refusals)) 1)))))
