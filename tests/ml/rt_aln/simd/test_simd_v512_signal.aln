@@ -1,6 +1,9 @@
-;;; Tests ext/ml/rt_aln/cpu/simd/simd_v512_signal.als through its actual C ABI, including fused dispatch witnesses,
-;;; f64 oracles, IEEE special values, guard pages, fenv and unsigned byte-range arithmetic.
-;;; Each child gets a fresh CPU probe; the parent preserves ALIEN_NO_AVX512 byte for byte.
+;;; Tests ext/ml/rt_aln/cpu/simd/simd_v512_signal.als through its actual C ABI, with exact
+;;; single-rounding oracles, hostile IEEE words in every lane, guard pages in both
+;;; directions, live FP trap controls, and unsigned byte-range arithmetic. Each child gets
+;;; a fresh CPU probe, and the parent preserves ALIEN_NO_AVX512 byte for byte. Run from the
+;;; repository root: compile with --lib-dir lib -Os --link-exe <exe> --link-lib m --link-lib dl.
+;;; ALIEN_V512_SIGNAL_FAULTS=1 adds verified mutants and ALIEN_V512_SIGNAL_BENCH=1 adds timing.
 
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
@@ -19,6 +22,13 @@
 (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
 (extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
 (extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (flags i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
+(extern-c c-memset "memset" ((p c-ptr) (byte i32) (n u64)) -> c-ptr)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
 
 ;; Entry points in one loaded production object.
 (struct Api (fir i64) (xcorr i64) (bank i64) (pre i64) (overlap i64) (has i64))
@@ -26,6 +36,22 @@
 ;; Stops on the first failed check, with its context.
 (def- must! ((ok bool) (label str)) -> i64
   (if ok 0 (error (cat "simd_v512_signal: " label))))
+
+;; Walks a list without allocating intermediate results.
+(def- (each-case a !e) ((xs (list a)) (run (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (funcall run (car xs)) (each-case (cdr xs) run))))
+
+;; Visits each index in a half-open interval.
+(def- (each-index !e) ((i i64) (end i64) (run (fn (i64) i64 !e))) -> i64 !e
+  (if (= i end) 0 (progn (funcall run i) (each-index (fx+ i 1) end run))))
+
+;; Binds each case while preserving the caller's effects.
+(defmacro dolist (binding &rest body)
+  `(each-case ,(cadr binding) (lambda (,(car binding)) ,@body 0)))
+
+;; Binds successive indices without building an index list.
+(defmacro dotimes (binding &rest body)
+  `(each-index 0 ,(cadr binding) (lambda ((,(car binding) i64)) ,@body 0)))
 
 ;; Resolves one symbol before any indirect call.
 (def- sym ((lib i64) (name str)) -> i64 !ffi
@@ -39,17 +65,19 @@
             (sym lib "v512_biquad_bank_f32") (sym lib "v512_preemphasis_f32")
             (sym lib "v512_signal_check_overlap") (sym lib "v512_signal_has_avx512")))
 
-;; Invokes the FIR or correlation ABI, with raw f32 tap words in h.
-(def- dot! ((f i64) (o i64) (x i64) (h i64) (n i64) (k i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64) -> i64) f o x h n k))
+;; Invokes the FIR or correlation ABI, with raw f32 tap words in h. Pointer words use
+;; u64 so validation can test synthetic wrapped addresses.
+(def- dot! ((f i64) (o int) (x int) (h int) (n i64) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 i64 i64) -> i64) f (u64 o) (u64 x) (u64 h) n k))
 
 ;; Invokes a time-major filter bank with persistent state and five shared coefficients.
-(def- bank! ((api Api) (o i64) (x i64) (z1 i64) (z2 i64) (h i64) (frames i64) (channels i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i64 i64) -> i64) (api-bank api) o x z1 z2 h frames channels))
+(def- bank! ((api Api) (o int) (x int) (z1 int) (z2 int) (h int) (frames i64) (channels i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 u64 i64 i64) -> i64) (api-bank api)
+    (u64 o) (u64 x) (u64 z1) (u64 z2) (u64 h) frames channels))
 
 ;; Invokes the pre-emphasis ABI (alpha and prev are passed as f32).
-(def- pre! ((api Api) (o i64) (x i64) (n i64) (alpha f64) (prev f64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr i64 f32 f32) -> i64) (api-pre api) o x n alpha prev))
+(def- pre! ((api Api) (o int) (x int) (n i64) (alpha f64) (prev f64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 i64 f32 f32) -> i64) (api-pre api) (u64 o) (u64 x) n alpha prev))
 
 ;; Invokes the unsigned range predicate, including noncanonical synthetic addresses.
 (def- overlap ((api Api) a an b bn) -> i64 !ffi
@@ -70,6 +98,34 @@
 
 ;; Writes one rounded word.
 (def- put32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* 4 i) v) 0))
+
+;; Writes a raw f32 word, so signaling NaNs and signed zeros stay exactly as given.
+(def- put-bits! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* 4 i) (if (> bits 2147483647) (fx- bits 4294967296) bits))
+  0)
+
+;; Compares exact f32 bits, including the sign of zero.
+(def- bits! ((p i64) (i i64) (want i64) (label str)) -> i64 !ffi
+  (let ((got (ffi-read-u32 p (fx* 4 i))))
+    (must! (= got want) (cat label " index=" (str i) " bits=" (str got) " expected=" (str want)))))
+
+;; Compares exact f32 words, requiring a quiet NaN (any sign/payload) when expecting NaN.
+(def- word! ((p i64) (i i64) (want f64) (label str)) -> i64 !ffi
+  (let ((got (ffi-read-u32 p (fx* 4 i))))
+    (must! (if (f64= want want) (= got (f64->f32-bits want)) (>= (fxand got 2147483647) 2143289344))
+           (cat label " index=" (str i) " bits=" (str got) " expected=" (str (f64->f32-bits want))))))
+
+;; Fills a span with one raw f32 word.
+(def- all! ((p i64) (n i64) (bits i64)) -> i64 !ffi
+  (dotimes (i n) (put-bits! p i bits)))
+
+;; Checks a whole span against one raw f32 word.
+(def- all-bits! ((p i64) (n i64) (want i64) (label str)) -> i64 !ffi
+  (dotimes (i n) (bits! p i want label)))
+
+;; Checks a whole span against one value, allowing any NaN payload.
+(def- all-word! ((p i64) (n i64) (want f64) (label str)) -> i64 !ffi
+  (dotimes (i n) (word! p i want label)))
 
 ;; Points to element i of a live f32 allocation.
 (def- at-ptr ((p i64) (i i64)) -> i64 !ffi (ffi-ptr-add p (fx* 4 i)))
@@ -163,6 +219,37 @@
              "pre-emphasis second random chunk")
       (pre-chunks! api o x (fx+ i 5) n next alpha))))
 
+;; Checks both signs and the subnormal region for false f64 midpoints.
+(def- pre-midpoints! ((api Api) (o i64) (x i64)) -> i64 !ffi
+  (let ((alpha 1.00000011920928955078125) (tiny 7.888609052210118e-31)) ; 1 + 2^-23, 2^-100
+    (put32! x 0 (f64- 0.0 tiny))
+    (must! (= (pre! api o x 1 (f64- 0.0 alpha) 1.5) 0) "pre positive midpoint status")
+    (bits! o 0 1069547521 "pre-emphasis must not double round") ; 0x3fc00001
+    (put32! x 0 tiny)
+    (must! (= (pre! api o x 1 alpha 1.5) 0) "pre negative midpoint status")
+    (bits! o 0 3217031169 "pre-emphasis negative false tie") ; 0xbfc00001
+    ;; The exact sum sits below a subnormal midpoint, so the odd subnormal input stays.
+    (put-bits! x 0 4194305) ; 0x00400001
+    (must! (= (pre! api o x 1 (f64- 0.0 (f32-bits->f64 864026625)) (f32-bits->f64 8388607)) 0)
+           "pre subnormal midpoint status")
+    (bits! o 0 4194305 "pre-emphasis subnormal false tie")))
+
+;; Single rounding at the subnormal floor, the overflow edge, and exponent 127, across
+;; the first sample, a full vector, and the masked tail.
+(def- pre-edges! ((api Api) (o i64) (x i64)) -> i64 !ffi
+  (all! x 33 1)
+  (must! (= (pre! api o x 33 -0.5 (f32-bits->f64 1)) 0) "pre lower-bound status")
+  (all-bits! o 33 2 "pre-emphasis lower bound")
+  (all! x 33 8388609)
+  (must! (= (pre! api o x 33 -0.5 (f32-bits->f64 8388609)) 0) "pre lower-binade status")
+  (all-bits! o 33 12582914 "pre-emphasis lower binade")
+  (all! x 33 2130706432) ; split arithmetic overflows, the fused result is -2^127
+  (must! (= (pre! api o x 33 2.0 (f32-bits->f64 2130706432)) 0) "pre hi-bound status")
+  (all-bits! o 33 4278190080 "pre-emphasis hi bound")
+  (all! x 33 2130706433)
+  (must! (= (pre! api o x 33 (f32-bits->f64 3640655873) (f32-bits->f64 1501560830)) 0) "pre exp-127 status")
+  (bits! o 0 2130706433 "pre-emphasis exp=127 upper bound"))
+
 ;; The cancellation case distinguishes fused from split arithmetic. The midpoint case also
 ;; distinguishes a true f32 FMA from a naive f64 multiply/add followed by f32 rounding.
 (def- pre-split! ((api Api)) -> i64 !ffi
@@ -173,13 +260,12 @@
     (must! (= (pre! api (at-ptr split 1) (at-ptr x 1) 1 alpha (at32 x 0)) 0) "pre-emphasis cancellation second")
     (must! (= (ffi-read-u32 whole 4) 847249408) "pre-emphasis cancellation must yield 2^-26") ; 0x32800000
     (pre-bits=! whole split 0 2)
-    (put32! x 0 -7.888609052210118e-31) ; -2^-100, just below the product midpoint
-    (must! (and (= (pre! api whole x 1 -1.00000011920928955078125 1.5) 0)
-                (= (ffi-read-u32 whole 0) 1069547521)) "pre-emphasis must not double round") ; 0x3fc00001
+    (pre-midpoints! api whole x) (pre-edges! api whole x)
     (pre-fill! x 0 500 2749)
-    (must! (= (pre! api whole x 500 alpha 0.0) 0) "pre-emphasis random whole")
-    (pre-chunks! api split x 0 500 1487 alpha)
-    (pre-bits=! whole split 0 500)
+    (dolist (a (list alpha 0.5 -2.0))
+      (must! (= (pre! api whole x 500 a 0.0) 0) "pre-emphasis random whole")
+      (pre-chunks! api split x 0 500 1487 a)
+      (pre-bits=! whole split 0 500))
     (free-all! (list x whole split))))
 
 ;; Stable, nonsymmetric coefficients exercise all branches of the recurrence.
@@ -223,6 +309,240 @@
       (close! (bank-gap x o z1 z2 initial 0 channels n 0.0) (cat "biquad " (str frames) "x" (str channels))))
     (free-all! (list x o z1 z2 initial h))))
 
+;; Checks every pre-emphasis result against the regular Alien correctly rounded f32 FMA,
+;; which shares no code with the kernels. History comes from the input, never the output.
+(def- pre-exact! ((o i64) (x i64) (n i64) (i i64) (alpha f64) (prev f64)) -> i64 !ffi
+  (if (= i n) 0
+    (let ((v (at32 x i)))
+      (word! o i (f32-fma (f64* -1.0 alpha) prev v) "pre exact")
+      (pre-exact! o x n (fx+ i 1) alpha v))))
+
+;; Folds one dot in tap order with one single rounding per tap.
+(def- dot-exact-ref ((x i64) (h i64) (i i64) (j i64) (k i64) (fir bool) (sum f64)) -> f64 !ffi
+  (if (= j k) sum
+    (let ((pos (fx+ i (if fir (fx- (fx- k 1) j) j))))
+      (dot-exact-ref x h i (fx+ j 1) k fir (f32-fma (at32 h j) (at32 x pos) sum)))))
+
+;; Checks every dot output bit for bit, apart from arithmetic NaN payloads.
+(def- dot-exact! ((o i64) (x i64) (h i64) (m i64) (k i64) (fir bool) (label str)) -> i64 !ffi
+  (dotimes (i m) (word! o i (dot-exact-ref x h i 0 k fir 0.0) label)))
+
+;; Rounds one f32 multiplication on its own for the state oracle.
+(def- times32 ((a f64) (b f64)) -> f64 (f32-round (f64* a b)))
+
+;; Checks one biquad frame exactly. The output takes one FMA, then state rounds each
+;; multiply, subtract, and add in the order the defining recurrence states.
+(def- bank-exact1! ((o i64) (x i64) (z1 i64) (z2 i64) (h i64) (initial i64) (c i64) (label str)) -> i64 !ffi
+  (dotimes (i c)
+    (let* ((v (at32 x i)) (y (f32-fma (at32 h 0) v (at32 initial i)))
+           (s1 (f32-round (f64+ (f32-round (f64- (times32 (at32 h 1) v) (times32 (at32 h 3) y)))
+                                (at32 initial (fx+ c i)))))
+           (s2 (f32-round (f64- (times32 (at32 h 2) v) (times32 (at32 h 4) y)))))
+      (word! o i y (cat label " output"))
+      (word! z1 i s1 (cat label " z1"))
+      (word! z2 i s2 (cat label " z2")))))
+
+;; Copies the starting bank state aside before a frame can overwrite it.
+(def- save-state! ((initial i64) (z1 i64) (z2 i64) (c i64)) -> i64 !ffi
+  (ffi-memcpy initial z1 (fx* 4 c))
+  (ffi-memcpy (at-ptr initial c) z2 (fx* 4 c))
+  0)
+
+;; Puts one hostile word in the requested full-vector lane and in the masked tail, then
+;; runs all four kernels. Ordinary samples around it keep lane or tail mix-ups visible.
+(def- ieee-case! ((api Api) (lane i64) (special i64)) -> i64 !ffi
+  (let ((x (buf 35)) (o (buf 35)) (h (buf 5)) (z1 (buf 33)) (z2 (buf 33)) (initial (buf 66)))
+    (fill! x 0 35 5 0.125)
+    (put-bits! x (fx+ 16 lane) special) (put-bits! x 32 special) (put-bits! x 34 special)
+    (put32! h 0 1.0) (put32! h 1 0.5) (put32! h 2 -0.25)
+    (must! (= (dot! (api-fir api) o x h 35 3) 0) "IEEE FIR status")
+    (dot-exact! o x h 33 3 t "IEEE FIR")
+    (must! (= (dot! (api-xcorr api) o x h 35 3) 0) "IEEE correlation status")
+    (dot-exact! o x h 33 3 nil "IEEE correlation")
+    (dolist (alpha (list 1.0 0.5 -2.0 0.9375))
+      (must! (= (pre! api o x 33 alpha 0.125) 0) "IEEE pre status")
+      (pre-exact! o x 33 0 alpha 0.125))
+    (put32! h 0 0.5) (put32! h 1 0.375) (put32! h 2 -0.25)
+    (put32! h 3 -0.125) (put32! h 4 0.0625)
+    (c-memset z1 0 132) (c-memset z2 0 132) (save-state! initial z1 z2 33)
+    (must! (= (bank! api o x z1 z2 h 1 33) 0) "IEEE biquad status")
+    (bank-exact1! o x z1 z2 h initial 33 "IEEE biquad")
+    ;; The same word also enters as persistent state, with clean input.
+    (fill! x 0 33 5 0.125) (all! z1 33 0) (all! z2 33 0)
+    (put-bits! z1 (fx+ 16 lane) special) (put-bits! z1 32 special)
+    (put-bits! z2 (fx+ 16 lane) special) (put-bits! z2 32 special)
+    (save-state! initial z1 z2 33)
+    (must! (= (bank! api o x z1 z2 h 1 33) 0) "IEEE biquad state status")
+    (bank-exact1! o x z1 z2 h initial 33 "IEEE biquad state")
+    (free-all! (list x o h z1 z2 initial))))
+
+;; Replaces each biquad coefficient in turn, and each dot tap, with a hostile word.
+(def- ieee-coeffs! ((api Api) (special i64)) -> i64 !ffi
+  (let ((x (buf 35)) (o (buf 35)) (h (buf 5)) (z1 (buf 33)) (z2 (buf 33)) (initial (buf 66)))
+    (fill! x 0 35 5 0.125)
+    (dotimes (j 5)
+      (coeffs! h) (put-bits! h j special)
+      (c-memset z1 0 132) (c-memset z2 0 132) (save-state! initial z1 z2 33)
+      (must! (= (bank! api o x z1 z2 h 1 33) 0) "IEEE coefficient bank status")
+      (bank-exact1! o x z1 z2 h initial 33 "IEEE coefficient bank")
+      (if (< j 3)
+        (progn
+          (put32! h 0 1.0) (put32! h 1 0.5) (put32! h 2 -0.25) (put-bits! h j special)
+          (must! (= (dot! (api-fir api) o x h 35 3) 0) "IEEE tap FIR status")
+          (dot-exact! o x h 33 3 t "IEEE tap FIR")
+          (must! (= (dot! (api-xcorr api) o x h 35 3) 0) "IEEE tap correlation status")
+          (dot-exact! o x h 33 3 nil "IEEE tap correlation"))
+        0))
+    (free-all! (list x o h z1 z2 initial))))
+
+;; Covers both NaN classes, signed zeros and infinities, subnormals, 2^65, and FLT_MAX
+;; in every one of the 16 lanes, in masked tails, and on the scalar fallback.
+(def- ieee! ((api Api)) -> i64 !ffi
+  (dolist (special '(2143289347 2139095041       ; qNaN payload, sNaN
+                     4286578689                   ; negative sNaN
+                     2139095040 4286578688        ; +Inf, -Inf
+                     0 2147483648                 ; +0, -0
+                     1 2147483649 8388607         ; smallest signed subnormals, largest subnormal
+                     8388608 8388609              ; smallest normal and its successor
+                     1610612736 3758096384        ; +2^65, -2^65
+                     2139095039 4286578687))      ; +FLT_MAX, -FLT_MAX
+    (dotimes (lane 16) (ieee-case! api lane special))
+    (ieee-coeffs! api special))
+  0)
+
+;; Exact dot witnesses at one output width. The first two cases are the landed bug: an
+;; unfused scalar product overflows to infinity even though the exact sum is FLT_MAX,
+;; and a negative product below 2^-150 loses its sign when scalar rounds it first.
+(def- dot-extreme! ((api Api) (o i64) (x i64) (h i64) (m i64)) -> i64 !ffi
+  (dolist (f (list (api-fir api) (api-xcorr api)))
+    (all! x (fx+ m 1) 2139095039)
+    (put-bits! h 0 3212836864) (put-bits! h 1 1073741824) ; -1, 2
+    (must! (= (dot! f o x h (fx+ m 1) 2) 0) "dot overflow cancellation status")
+    (all-bits! o m 2139095039 "dot overflow cancellation")
+    (put-bits! h 0 1065353216) (put-bits! h 1 3221225472) ; 1, -2
+    (must! (= (dot! f o x h (fx+ m 1) 2) 0) "dot negative overflow status")
+    (all-bits! o m 4286578687 "dot negative overflow cancellation")
+    (all! x m 2373976064) (put-bits! h 0 226492416) ; -2^-100, 2^-100
+    (must! (= (dot! f o x h m 1) 0) "dot tiny status")
+    (all-bits! o m 2147483648 "dot negative tiny product keeps -0")
+    ;; A zero product of either sign leaves the +0 that every sum starts from.
+    (all! x m 2147483648) (put-bits! h 0 1065353216)
+    (must! (= (dot! f o x h m 1) 0) "dot negative zero status")
+    (all-bits! o m 0 "dot of a negative zero is +0")
+    (all! x m 8388609) (put32! h 0 0.5)
+    (must! (= (dot! f o x h m 1) 0) "dot subnormal status")
+    (all-bits! o m 4194304 "dot subnormal tie to even")
+    (all! x m 1610612736) (put-bits! h 0 1610612736) ; 2^65 squared
+    (must! (= (dot! f o x h m 1) 0) "dot 2^65 status")
+    (all-bits! o m 2139095040 "dot 2^65 overflow")
+    (all! x m 1065353216)
+    (must! (= (dot! f o x h m 1) 0) "dot 2^65 finite status")
+    (all-bits! o m 1610612736 "dot 2^65 finite")
+    (all! x m 0) (put-bits! h 0 2139095040)
+    (must! (= (dot! f o x h m 1) 0) "dot infinity times zero status")
+    (all-word! o m (bits->f64 9221120237041090560) "dot infinity times zero is NaN")
+    (all! x m 2139095041) (put32! h 0 1.0)
+    (must! (= (dot! f o x h m 1) 0) "dot sNaN status")
+    (all-word! o m (bits->f64 9221120237041090560) "dot sNaN quiets to NaN"))
+  0)
+
+;; Exact biquad witnesses at one channel count, including the counts that stay scalar.
+;; Before this fix five channels gave infinity and NaN state while six gave FLT_MAX.
+(def- bank-extreme! ((api Api) (o i64) (x i64) (h i64) (z1 i64) (z2 i64) (c i64)) -> i64 !ffi
+  (let ((nan (bits->f64 9221120237041090560)))
+    (all! x c 2139095039) (all! h 5 0) (put-bits! h 0 1073741824)
+    (all! z1 c 4286578687) (all! z2 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad overflow cancellation status")
+    (all-bits! o c 2139095039 "biquad overflow cancellation")
+    (all-bits! z1 c 0 "biquad overflow z1") (all-bits! z2 c 0 "biquad overflow z2")
+    (all! x c 2373976064) (put-bits! h 0 226492416) (all! z1 c 0) (all! z2 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad tiny status")
+    (all-bits! o c 2147483648 "biquad negative tiny product keeps -0")
+    (all-bits! z1 c 0 "biquad tiny z1") (all-bits! z2 c 0 "biquad tiny z2")
+    (all! x c 2147483648) (put32! h 0 1.0) (all! z1 c 2147483648) (all! z2 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad signed zero status")
+    (all-bits! o c 2147483648 "biquad -0 plus -0")
+    (all! x c 8388609) (put32! h 0 0.5) (all! z1 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad subnormal status")
+    (all-bits! o c 4194304 "biquad subnormal tie to even")
+    (all! x c 1610612736) (put-bits! h 0 1610612736) (all! z1 c 0) (all! z2 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad 2^65 status")
+    (all-bits! o c 2139095040 "biquad 2^65 overflow")
+    (all-word! z1 c nan "biquad infinity state z1") (all-word! z2 c nan "biquad infinity state z2")
+    (all! x c 2139095041) (coeffs! h) (all! z1 c 0) (all! z2 c 0)
+    (must! (= (bank! api o x z1 z2 h 1 c) 0) "biquad sNaN status")
+    (all-word! o c nan "biquad sNaN output")
+    (all-word! z1 c nan "biquad sNaN z1") (all-word! z2 c nan "biquad sNaN z2"))
+  0)
+
+;; Exact pre-emphasis witnesses at one width, where both paths always used one FMA.
+(def- pre-extreme! ((api Api) (o i64) (x i64) (n i64)) -> i64 !ffi
+  (let ((largest (f32-bits->f64 2139095039)) (nan (bits->f64 9221120237041090560)))
+    (all! x n 2139095039)
+    (must! (= (pre! api o x n 2.0 largest) 0) "pre overflow cancellation status")
+    (all-bits! o n 4286578687 "pre overflow cancellation")
+    (all! x n 0)
+    (must! (= (pre! api o x n (f32-bits->f64 226492416) (f32-bits->f64 226492416)) 0) "pre tiny status")
+    (bits! o 0 2147483648 "pre negative tiny product keeps -0")
+    (all! x n 2147483648)
+    (must! (= (pre! api o x n 0.0 1.0) 0) "pre plus zero alpha status")
+    (bits! o 0 2147483648 "pre +0 alpha keeps -0")
+    (if (> n 1) (all-bits! (at-ptr o 1) (fx- n 1) 0 "pre +0 alpha after -0") 0)
+    (must! (= (pre! api o x n (f64* -1.0 0.0) 1.0) 0) "pre minus zero alpha status")
+    (bits! o 0 0 "pre -0 alpha gives +0")
+    (if (> n 1) (all-bits! (at-ptr o 1) (fx- n 1) 2147483648 "pre -0 alpha after -0") 0)
+    (all! x n 1)
+    (must! (= (pre! api o x n -0.5 (f32-bits->f64 1)) 0) "pre subnormal status")
+    (all-bits! o n 2 "pre subnormal single rounding")
+    (all! x n 1610612736)
+    (must! (= (pre! api o x n 0.0 0.0) 0) "pre 2^65 status")
+    (all-bits! o n 1610612736 "pre 2^65 finite")
+    (all! x n 2139095041)
+    (must! (= (pre! api o x n 1.0 1.0) 0) "pre sNaN status")
+    (all-word! o n nan "pre sNaN quiets to NaN"))
+  0)
+
+;; False f64 ties through the dot and bank too, not only through pre-emphasis.
+(def- false-ties! ((api Api) (o i64) (x i64) (h i64) (z1 i64) (z2 i64)) -> i64 !ffi
+  (put32! x 0 -7.888609052210118e-31) (put32! x 1 1.5)
+  (put32! h 0 1.0) (put32! h 1 1.00000011920928955078125)
+  (must! (= (dot! (api-xcorr api) o x h 2 2) 0) "dot false tie status")
+  (bits! o 0 1069547521 "dot must not double round")
+  (all! h 5 0) (put32! h 0 1.00000011920928955078125)
+  (put32! x 0 1.5) (put32! z1 0 -7.888609052210118e-31) (put-bits! z2 0 0)
+  (must! (= (bank! api o x z1 z2 h 1 1) 0) "biquad false tie status")
+  (bits! o 0 1069547521 "biquad must not double round"))
+
+;; Runs the extreme witnesses across scalar, masked, full, and full-plus-tail widths.
+(def- extreme! ((api Api)) -> i64 !ffi
+  (let ((x (buf 64)) (o (buf 64)) (h (buf 5)) (z1 (buf 64)) (z2 (buf 64)))
+    (dolist (w '(1 2 3 5 15 16 17 32 33))
+      (dot-extreme! api o x h w)
+      (bank-extreme! api o x h z1 z2 w)
+      (pre-extreme! api o x w))
+    (false-ties! api o x h z1 z2)
+    (free-all! (list x o h z1 z2))))
+
+;; Byte-unaligned operands at every offset. Distinct allocations keep the spans disjoint.
+(def- unaligned! ((api Api)) -> i64 !ffi
+  (dolist (off '(1 2 3))
+    (let* ((bx (buf 40)) (bo (buf 40)) (bh (buf 8)) (b1 (buf 20)) (b2 (buf 20)) (initial (buf 34))
+           (x (ffi-ptr-add bx off)) (o (ffi-ptr-add bo off)) (h (ffi-ptr-add bh off))
+           (z1 (ffi-ptr-add b1 off)) (z2 (ffi-ptr-add b2 off)))
+      (fill! x 0 35 5 0.125) (put32! h 0 1.0) (put32! h 1 0.5) (put32! h 2 -0.25)
+      (must! (= (dot! (api-fir api) o x h 35 3) 0) "unaligned FIR status")
+      (dot-exact! o x h 33 3 t "unaligned FIR")
+      (must! (= (dot! (api-xcorr api) o x h 35 3) 0) "unaligned correlation status")
+      (dot-exact! o x h 33 3 nil "unaligned correlation")
+      (must! (= (pre! api o x 33 0.9375 0.125) 0) "unaligned pre status")
+      (pre-exact! o x 33 0 0.9375 0.125)
+      (coeffs! h) (fill! z1 0 17 81 0.001331) (fill! z2 0 17 97 0.001331)
+      (save-state! initial z1 z2 17)
+      (must! (= (bank! api o x z1 z2 h 1 17) 0) "unaligned biquad status")
+      (bank-exact1! o x z1 z2 h initial 17 "unaligned biquad")
+      (free-all! (list bx bo bh b1 b2 initial))))
+  0)
+
 ;; Checks every pair from the boundary set as both a dot shape and a bank shape.
 (def- sweep-row! ((api Api) (n i64) (xs (list i64))) -> i64 !ffi
   (if (null xs) 0
@@ -233,28 +553,22 @@
   (if (null xs) 0
     (progn (pre-case! api (car xs)) (sweep-row! api (car xs) dims) (sweep! api (cdr xs) dims))))
 
-;; Checks the scalar/AVX-512 crossover with a one-frame rounding witness.
-(def- bank-dispatch! ((api Api) (x i64) (o i64) (z1 i64) (z2 i64) (h i64) (channels i64) (want f64)) -> i64 !ffi
-  (fill! x 0 channels 0 0.0) (fill! z1 0 channels 0 0.0) (fill! z2 0 channels 0 0.0)
-  (put32! x 0 0.9998779296875) (put32! z1 0 -1.0)
-  (must! (and (= (bank! api o x z1 z2 h 1 channels) 0) (f64= (at32 o 0) want))
-         (cat "biquad dispatch channels=" (str channels))))
-
-;; Tests selectable rounding paths: (1+2^-13)*(1-2^-13)-1 is -2^-26 fused or 0 split.
-(def- dispatch! ((api Api) (wide bool)) -> i64 !ffi
-  (let ((x (buf 6)) (h (buf 5)) (o (buf 6)) (z1 (buf 6)) (z2 (buf 6))
-        (a 1.0001220703125) (b 0.9998779296875) (e (if wide -0.00000001490116119384765625 0.0)))
-    (put32! o 0 -99.0) (put32! o 1 -99.0)
+;; (1+2^-13)*(1-2^-13)-1 is -2^-26 with one rounding and 0 with split arithmetic.
+;; Every width and both dispatches must now give the fused answer.
+(def- fused! ((api Api)) -> i64 !ffi
+  (let ((x (buf 33)) (h (buf 5)) (o (buf 33)) (z1 (buf 33)) (z2 (buf 33))
+        (a 1.0001220703125) (b 0.9998779296875) (e -0.00000001490116119384765625))
     (put32! h 0 1.0) (put32! h 1 a)
     (put32! x 0 -1.0) (put32! x 1 b)
-    (must! (and (= (dot! (api-xcorr api) o x h 2 2) 0) (f64= (at32 o 0) e)) "correlation dispatch")
+    (must! (and (= (dot! (api-xcorr api) o x h 2 2) 0) (f64= (at32 o 0) e)) "correlation fused")
     (put32! x 0 b) (put32! x 1 -1.0)
-    (must! (and (= (dot! (api-fir api) o x h 2 2) 0) (f64= (at32 o 0) e)) "FIR dispatch")
+    (must! (and (= (dot! (api-fir api) o x h 2 2) 0) (f64= (at32 o 0) e)) "FIR fused")
     (coeffs! h) (put32! h 0 a)
-    (bank-dispatch! api x o z1 z2 h 1 0.0)
-    (bank-dispatch! api x o z1 z2 h 2 0.0)
-    (bank-dispatch! api x o z1 z2 h 5 0.0)
-    (bank-dispatch! api x o z1 z2 h 6 e)
+    (dolist (c '(1 2 3 5 6 17 33))
+      (all! x c 0) (all! z1 c 0) (all! z2 c 0)
+      (put32! x 0 b) (put32! z1 0 -1.0)
+      (must! (and (= (bank! api o x z1 z2 h 1 c) 0) (f64= (at32 o 0) e))
+             (cat "biquad fused channels=" (str c))))
     (free-all! (list x h o z1 z2))))
 
 ;; Tests complete validation before empty or overlapped work can write anything.
@@ -264,37 +578,67 @@
               (= (dot! f o x h 16 17) -1) (= (dot! f o x h 1073741825 0) -1)
               (= (dot! f o x h 1073741824 0) 0)
               (= (dot! f x x h 16 1) -1) (= (dot! f (at-ptr x 1) x h 16 2) -1)
-              (= (dot! f (at-ptr h 1) x h 16 2) -1)) "dot argument validation"))
+              (= (dot! f (at-ptr h 1) x h 16 2) -1)
+              (= (dot! f 0 x h 16 2) -1) (= (dot! f o 0 h 16 2) -1) (= (dot! f o x 0 16 2) -1))
+           "dot argument validation"))
 
 ;; Challenges every writable biquad span against every other operand, including empty state checks.
 (def- bank-args! ((api Api) (o i64) (x i64) (z1 i64) (z2 i64) (h i64)) -> i64 !ffi
   (must! (and (= (bank! api 0 x z1 z2 h 0 0) -1) (= (bank! api o 0 z1 z2 h 0 0) -1)
               (= (bank! api o x 0 z2 h 0 0) -1) (= (bank! api o x z1 0 h 0 0) -1) (= (bank! api o x z1 z2 0 0 0) -1)
               (= (bank! api o x z1 z2 h 0 -1) -1) (= (bank! api o x z1 z2 h -1 0) -1)
-              (= (bank! api o x z1 z2 h 0 1073741825) -1) (= (bank! api o x z1 z2 h 1073741825 0) -1)
+              (= (bank! api o x z1 z2 h 1073741825 0) -1)
               (= (bank! api o x z1 z2 h 1073741824 0) 0)
               (= (bank! api x x z1 z2 h 1 4) -1) (= (bank! api h x z1 z2 h 1 4) -1)
               (= (bank! api o x z1 (at-ptr z1 1) h 0 4) -1)
               (= (bank! api o x o z2 h 1 4) -1) (= (bank! api o x z1 o h 1 4) -1)
               (= (bank! api o x x z2 h 1 4) -1) (= (bank! api o x z1 x h 1 4) -1)
-              (= (bank! api o x h z2 h 0 4) -1) (= (bank! api o x z1 h h 0 4) -1)) "biquad argument validation"))
+              (= (bank! api o x h z2 h 0 4) -1) (= (bank! api o x z1 h h 0 4) -1)
+              (= (bank! api 0 x z1 z2 h 1 4) -1) (= (bank! api o 0 z1 z2 h 1 4) -1)
+              (= (bank! api o x 0 z2 h 1 4) -1) (= (bank! api o x z1 0 h 1 4) -1)
+              (= (bank! api o x z1 z2 0 1 4) -1)) "biquad argument validation"))
+
+;; TiB-spaced operands isolate each length cap from overlap and wrap rejection, which
+;; local buffers cannot do because a four-gibibyte span would cover them anyway.
+(def- oversized! ((api Api)) -> i64 !ffi
+  (let ((a 1099511627776) (b 2199023255552) (c 3298534883328)
+        (d 4398046511104) (e 5497558138880) (n 1073741825))
+    (must! (= (bank! api a b c d e 0 n) -1) "biquad channels above 2^30")
+    (must! (= (bank! api a b c d e n 0) -1) "biquad frames above 2^30")
+    (must! (= (pre! api a b n 1.0 2.0) -1) "pre-emphasis length above 2^30")))
 
 ;; Verifies native and shifted aliases, bad dimensions and nulls for all kernels.
 (def- args! ((api Api)) -> i64 !ffi
   (let ((x (buf 32)) (h (buf 32)) (o (buf 32)) (z1 (buf 32)) (z2 (buf 32)))
-    (put32! o 0 -99.0) (put32! z1 0 -99.0) (put32! z2 0 -99.0)
+    (dotimes (i 32) (put32! o i -99.0) (put32! z1 i -99.0) (put32! z2 i -99.0))
     (dot-args! (api-fir api) o x h) (dot-args! (api-xcorr api) o x h)
-    (bank-args! api o x z1 z2 h)
+    (bank-args! api o x z1 z2 h) (oversized! api)
     (must! (and (= (pre! api 0 x 0 1.0 2.0) -1) (= (pre! api o 0 0 1.0 2.0) -1)
-                (= (pre! api o x -1 1.0 2.0) -1) (= (pre! api o x 1073741825 1.0 2.0) -1)
+                (= (pre! api o x -1 1.0 2.0) -1)
+                (= (pre! api 0 x 16 1.0 2.0) -1) (= (pre! api o 0 16 1.0 2.0) -1)
                 (= (pre! api x x 1 1.0 2.0) -1) (= (pre! api x (at-ptr x 1) 16 1.0 2.0) -1)
                 (= (pre! api (at-ptr x 1) x 16 1.0 2.0) -1)) "pre-emphasis argument validation")
-    (must! (and (f64= (at32 o 0) -99.0) (f64= (at32 z1 0) -99.0) (f64= (at32 z2 0) -99.0)) "invalid call wrote output or state")
+    (dotimes (i 32)
+      (must! (and (f64= (at32 o i) -99.0) (f64= (at32 z1 i) -99.0) (f64= (at32 z2 i) -99.0))
+             "invalid call wrote output or state"))
     (put32! x 0 2.0) (put32! x 1 3.0)
     (must! (and (= (dot! (api-fir api) (at-ptr x 2) x x 2 2) 0) (f64= (at32 x 2) 12.0)
                 (= (dot! (api-xcorr api) (at-ptr x 2) x x 2 2) 0) (f64= (at32 x 2) 13.0))
            "read-only alias and adjacent output must work")
-    (free-all! (list x h o z1 z2))))
+    (free-all! (list x h o z1 z2))
+    (adjacent! api)))
+
+;; Every biquad span touching the next one, plus input aliasing the coefficients.
+(def- adjacent! ((api Api)) -> i64 !ffi
+  (let* ((p (buf 41)) (o p) (x (at-ptr p 12)) (z1 (at-ptr p 24)) (z2 (at-ptr p 30))
+         (h (at-ptr p 36)) (initial (buf 12)))
+    (coeffs! h) (fill! x 0 12 9 0.003772) (all! z1 6 0) (all! z2 6 0) (all! initial 12 0)
+    (must! (= (bank! api o x z1 z2 h 2 6) 0) "adjacent biquad spans must work")
+    (close! (bank-gap x o z1 z2 initial 0 6 12 0.0) "adjacent biquad")
+    (fill! x 0 12 9 0.003772) (coeffs! x) (all! z1 6 0) (all! z2 6 0) (save-state! initial z1 z2 6)
+    (must! (= (bank! api o x z1 z2 x 1 6) 0) "biquad input may alias coefficients")
+    (bank-exact1! o x z1 z2 x initial 6 "aliased coefficients")
+    (free-all! (list p initial))))
 
 ;; Places one span after the other so the last word of the earlier span is the shared word.
 (def- edge-ptr ((p i64) (later bool) (earlier-len i64)) -> i64 !ffi
@@ -343,7 +687,38 @@
                 (= (overlap api lo 2 hi 1) 1) (= (overlap api hi 1 lo 1) 0)
                 (= (overlap api 0 hi lo 1) 1) (= (overlap api 0 hi hi 1) 0)
                 (= (overlap api top 1 0 1) 0) (= (overlap api top 1 top 1) 1)
-                (= (overlap api top 2 0 0) 1) (= (overlap api 0 0 top 2) 1)) "unsigned overlap boundaries")))
+                (= (overlap api top 2 0 0) 1) (= (overlap api 0 0 top 2) 1)
+                (= (overlap api 0 top top 1) 0) (= (overlap api 5 0 5 0) 0)
+                (= (overlap api top 0 0 0) 0)) "unsigned overlap boundaries")))
+
+;; Declared ranges get checked even for empty calls, and a span may end exactly at the
+;; top of the address space. These synthetic addresses are never read or written.
+(def- wraps! ((api Api)) -> i64 !ffi
+  (let ((bad 18446744073709551613) (last 18446744073709551612)
+        (coeff-bad 18446744073709551597) (coeff-last 18446744073709551596)
+        (long-bad 18446744069414584321) (long-last 18446744069414584320)
+        (bank-bad 13835058055282163713) (n 1073741824)
+        (far-z2 1099511627776) (far-h 2199023255552)
+        (o (buf 4)) (x (buf 4)) (h (buf 5)) (z1 (buf 4)) (z2 (buf 4)))
+    (dotimes (i 4) (put32! o i -99.0))
+    (dolist (f (list (api-fir api) (api-xcorr api)))
+      (must! (and (= (dot! f o bad h 1 0) -1) (= (dot! f o last h 1 0) 0)
+                  (= (dot! f o long-bad h n 0) -1) (= (dot! f o long-last h n 0) 0)
+                  (= (dot! f o x bad 1 0) 0)
+                  (= (dot! f bad x h 1 1) -1) (= (dot! f o x bad 1 1) -1)) "dot declared span wrap"))
+    (must! (and (= (pre! api bad x 1 0.5 0.0) -1) (= (pre! api o bad 1 0.5 0.0) -1)
+                (= (pre! api bad bad 0 0.5 0.0) 0)) "pre declared span wrap")
+    ;; The 4 GiB z2 span must not overlap the coefficients on any heap layout. The
+    ;; product cases use 2^60 words, so they also pin the byte scaling of the bank.
+    (must! (and (= (bank! api o x z1 z2 coeff-bad 0 0) -1)
+                (= (bank! api o x z1 z2 coeff-last 0 0) 0)
+                (= (bank! api o x z1 bad h 0 1) -1)
+                (= (bank! api o x long-bad far-z2 far-h 0 n) -1)
+                (= (bank! api o x long-last far-z2 far-h 0 n) 0)
+                (= (bank! api bank-bad x z1 z2 h n n) -1)
+                (= (bank! api o bank-bad z1 z2 h n n) -1)) "biquad declared span wrap")
+    (dotimes (i 4) (must! (f64= (at32 o i) -99.0) "wrapped call wrote output"))
+    (free-all! (list o x h z1 z2))))
 
 ;; Holds a live mapping and its tested address.
 (struct Guard (base i64) (data i64))
@@ -361,25 +736,14 @@
   (if (null gs) 0
     (progn (must! (= (c-munmap (guard-base (car gs)) (fx* pg 3)) 0) "munmap guards failed") (unmap! pg (cdr gs)))))
 
-;; Linux x86-64 FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW.
-(def- serious-fp () -> i64 13)
-
-;; Clears the three flags that inactive lanes must not raise.
-(def- clear! () -> i64 !ffi (must! (= (c-feclear (serious-fp)) 0) "feclearexcept failed"))
-
-;; Reads flags before inspecting outputs or doing floating-point oracle arithmetic.
-(def- clean! ((result i64) (label str)) -> i64 !ffi
-  (let ((flags (c-fetest (serious-fp))))
-    (must! (and (= result 0) (= flags 0)) (cat label " status=" (str result) " fenv=" (str flags)))))
-
 ;; Every coefficient is infinite in turn. The active sample is nonzero and mathematically
-;; defined; zero times infinity in any inactive lane would raise FE_INVALID.
+;; defined; zero times infinity in any inactive lane would trap under the live controls.
 (def- bank-inf! ((api Api) (o i64) (x i64) (z1 i64) (z2 i64) (h i64) (c i64) (j i64)) -> i64 !ffi
   (if (= j 5) 0
     (let ((inf (bits->f64 9218868437227405312)))
       (coeffs! h) (put32! h j inf)
       (fill! z1 0 c 0 0.0) (fill! z2 0 c 0 0.0)
-      (clear!) (clean! (bank! api o x z1 z2 h 1 c) (cat "biquad infinity tap " (str j)))
+      (must! (= (bank! api o x z1 z2 h 1 c) 0) (cat "biquad infinity tap " (str j)))
       (must! (if (= j 0) (f64= (at32 o 0) inf) (f64= (at32 o 0) 0.34375)) "biquad infinity output")
       (bank-inf! api o x z1 z2 h c (fx+ j 1)))))
 
@@ -389,29 +753,30 @@
 
 ;; Checks every partial mask against an inaccessible page, using infinity to expose unmasked
 ;; coefficient broadcasts. Also checks NaN propagation through output and state.
-(def- guard-case! ((api Api) (pg i64) (n i64)) -> i64 !ffi
-  (let* ((gx (guard! pg n t)) (go (guard! pg n t)) (g1 (guard! pg n t)) (g2 (guard! pg n t)) (gh (guard! pg 5 t))
+(def- guard-case! ((api Api) (pg i64) (n i64) (right bool) (clean-only bool)) -> i64 !ffi
+  (let* ((gx (guard! pg n right)) (go (guard! pg n right)) (g1 (guard! pg n right))
+         (g2 (guard! pg n right)) (gh (guard! pg 5 right))
          (x (guard-data gx)) (o (guard-data go)) (z1 (guard-data g1)) (z2 (guard-data g2)) (h (guard-data gh))
          (inf (bits->f64 9218868437227405312)) (nan (bits->f64 9221120237041090560)))
     (ones! x 0 n)
     (put32! h 0 inf)
-    (clear!) (clean! (dot! (api-fir api) o x h n 1) "FIR infinite tail")
+    (must! (= (dot! (api-fir api) o x h n 1) 0) "FIR infinite tail")
     (must! (f64= (at32 o (fx- n 1)) inf) "FIR infinite tail output")
-    (clear!) (clean! (dot! (api-xcorr api) o x h n 1) "correlation infinite tail")
+    (must! (= (dot! (api-xcorr api) o x h n 1) 0) "correlation infinite tail")
     (must! (f64= (at32 o (fx- n 1)) inf) "correlation infinite tail output")
-    (clear!) (clean! (pre! api o x n inf 1.0) "pre-emphasis infinite tail")
+    (must! (= (pre! api o x n inf 1.0) 0) "pre-emphasis infinite tail")
     (must! (f64= (at32 o (fx- n 1)) (f64- 0.0 inf)) "pre-emphasis infinite tail output")
     (if (> n 1)
-      (let ((m (fx- n 1)))
+      (let ((m (fx- n 1)) (dst (if right (at-ptr o 1) o)))
         (put32! h 0 0.25) (put32! h 1 -0.5)
-        (must! (= (dot! (api-fir api) (at-ptr o 1) x h n 2) 0) "guarded two-tap FIR status")
-        (close! (dot-gap (at-ptr o 1) x h 0 m 2 t 0.0) "guarded two-tap FIR")
-        (must! (= (dot! (api-xcorr api) (at-ptr o 1) x h n 2) 0) "guarded two-tap correlation status")
-        (close! (dot-gap (at-ptr o 1) x h 0 m 2 nil 0.0) "guarded two-tap correlation"))
+        (must! (= (dot! (api-fir api) dst x h n 2) 0) "guarded two-tap FIR status")
+        (dot-exact! dst x h m 2 t "guarded two-tap FIR")
+        (must! (= (dot! (api-xcorr api) dst x h n 2) 0) "guarded two-tap correlation status")
+        (dot-exact! dst x h m 2 nil "guarded two-tap correlation"))
       0)
     (bank-inf! api o x z1 z2 h n 0)
+    (if clean-only 0 (progn
     (put32! x (fx- n 1) 0.0) (put32! h 0 inf)
-    (clear!)
     (must! (= (dot! (api-fir api) o x h n 1) 0) "NaN FIR status")
     (let ((v (at32 o (fx- n 1)))) (must! (not (f64= v v)) "INF * 0 must produce NaN"))
     (put32! x 0 nan) (put32! h 0 1.0)
@@ -423,26 +788,180 @@
     (must! (= (bank! api o x z1 z2 h 1 n) 0) "NaN biquad status")
     (let ((v (at32 o 0)) (a (at32 z1 0)) (b (at32 z2 0)))
       (must! (not (or (f64= v v) (f64= a a) (f64= b b))) "NaN biquad output and state"))
-    (clear!)
+      0))
     (unmap! pg (list gx go g1 g2 gh))))
 
-;; Exercises every nonzero partial mask, including after at least one full vector.
+;; Exercises every nonzero partial mask in both guard directions, including tails after a full vector.
 (def- guard-sweep! ((api Api) (pg i64) (n i64)) -> i64 !ffi
-  (if (> n 33) 0 (progn (guard-case! api pg n) (guard-sweep! api pg (fx+ n 1)))))
+  (if (> n 33) 0
+    (progn (guard-case! api pg n nil nil) (guard-case! api pg n t nil)
+           (guard-sweep! api pg (fx+ n 1)))))
 
-;; Positive controls prove that native fenv can see active SIMD or scalar exceptions.
-(def- active-exceptions! ((api Api)) -> i64 !ffi
-  (let ((x (buf 1)) (h (buf 1)) (o (buf 1)))
-    (put32! x 0 0.0) (put32! h 0 (bits->f64 9218868437227405312))
-    (clear!)
-    (let* ((rc (dot! (api-fir api) o x h 1 1)) (flags (c-fetest (serious-fp))))
-      (must! (and (= rc 0) (= flags 1)) "active INF * 0 must raise FE_INVALID"))
-    (put32! x 0 2.0) (put32! h 0 (f32-bits->f64 2139095039))
-    (clear!)
-    (let* ((rc (dot! (api-xcorr api) o x h 1 1)) (flags (c-fetest (serious-fp))))
-      (must! (and (= rc 0) (= flags 8)) "active FLT_MAX * 2 must raise FE_OVERFLOW"))
-    (clear!)
-    (free-all! (list x h o))))
+;; Isolates traps from the runner and turns off core dumps in each process that can fault.
+(def- no-core! () -> i64 !ffi
+  (let ((lim (buf 4)))
+    (c-memset lim 0 16)
+    (must! (= (c-setrlimit 4 lim) 0) "setrlimit(RLIMIT_CORE=0) failed")
+    (must! (= (c-prctl 4 0 0 0 0) 0) "prctl(PR_SET_DUMPABLE, 0) failed")
+    (c-free lim)
+    0))
+
+;; Enables live traps through dlsym("feenableexcept"), because the symbol is a glibc
+;; extension rather than a portable part of the harness. The caller cleared flags first.
+(def- fp-enable! ((mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (must! (not (= f 0)) "feenableexcept missing after its probe")
+    (must! (>= (call-c-fn (c-fn (i32) -> i32) f mask) 0) "feenableexcept failed")))
+
+;; Clean work for the trapping child. Guarded infinite tails would fault if a masked
+;; lane ran arithmetic, fused cancellation would fault on an unfused overflow, and the
+;; empty or invalid calls carry signaling NaNs that validation must not even load.
+(def- trap-clean! ((api Api) (pg i64)) -> i64 !ffi
+  (dotimes (i 33) (guard-case! api pg (fx+ i 1) (fx= (fxand i 2) 0) t))
+  (let ((x (buf 33)) (o (buf 33)) (h (buf 5)) (z1 (buf 33)) (z2 (buf 33))
+        (largest (f32-bits->f64 2139095039)) (inf (bits->f64 9218868437227405312)))
+    (dolist (w '(1 5 17 32))
+      (all! x (fx+ w 1) 2139095039) (put-bits! h 0 3212836864) (put-bits! h 1 1073741824)
+      (must! (= (dot! (api-fir api) o x h (fx+ w 1) 2) 0) "trapped FIR cancellation")
+      (must! (= (dot! (api-xcorr api) o x h (fx+ w 1) 2) 0) "trapped correlation cancellation")
+      (all! x w 8388609) (put32! h 0 0.5)
+      (must! (= (dot! (api-xcorr api) o x h w 1) 0) "trapped subnormal dot"))
+    (dolist (w '(1 3 17 33))
+      (all! x w 2139095039) (all! h 5 0) (put-bits! h 0 1073741824)
+      (all! z1 w 4286578687) (all! z2 w 0)
+      (must! (= (bank! api o x z1 z2 h 1 w) 0) "trapped biquad cancellation"))
+    ;; M1: exact 2-frame hostile biquad recurrence (catches unfused FMA after frame 0!).
+    (let ((x2 (buf 34)) (o2 (buf 34)))
+      (dolist (w '(1 3 17))
+        (all! x2 (fx* 2 w) 2139095039) (all! h 5 0)
+        (put-bits! h 0 1073741824) (put-bits! h 1 3212836864)
+        (all! z1 w 4286578687) (all! z2 w 0)
+        (must! (= (bank! api o2 x2 z1 z2 h 2 w) 0) "2-frame exact biquad recurrence status")
+        (all-bits! o2 (fx* 2 w) 2139095039 "2-frame exact biquad recurrence output")
+        (all-bits! z1 w 4286578687 "2-frame exact biquad recurrence z1")
+        (all-bits! z2 w 0 "2-frame exact biquad recurrence z2"))
+      (free-all! (list x2 o2)))
+    (all! x 33 2139095039)
+    (must! (= (pre! api o x 33 2.0 largest) 0) "trapped pre cancellation")
+    (all! x 33 2139095041) (all! h 5 2139095041) (all! z1 33 2139095041) (all! z2 33 2139095041)
+    (must! (= (dot! (api-fir api) o x h 33 0) 0) "empty dot must not load sNaNs")
+    (must! (= (dot! (api-fir api) x x h 33 2) -1) "overlapping dot must not load sNaNs")
+    (must! (= (bank! api o x z1 z2 h 0 33) 0) "empty bank must not load sNaNs")
+    (must! (= (bank! api o x z1 z1 h 1 33) -1) "overlapping bank must not load sNaNs")
+    ;; The Alien ABI widens f32 register arguments through f64, so this harness cannot
+    ;; hand the kernel a raw signaling alpha. Infinity and quiet NaN prove validation
+    ;; runs first, and the kernel itself reads alpha and prev only as bits after it.
+    (must! (= (pre! api o x 0 inf inf) 0) "empty pre must do no floating point")
+    (must! (= (pre! api o x 0 (bits->f64 9221120237041090560) inf) 0) "empty pre NaN alpha")
+    (must! (= (pre! api x x 33 inf inf) -1) "overlapping pre must do no floating point")
+    (free-all! (list x o h z1 z2))))
+
+;; fault=0 runs the clean work. Each other fault is one active exception that a working
+;; trap setup must deliver, so a silent clean run cannot pass by having traps disabled.
+(def- trap-work! ((api Api) (pg i64) (fault i64)) -> i64 !ffi
+  (let ((x (buf 17)) (o (buf 17)) (h (buf 5)) (z1 (buf 17)) (z2 (buf 17)))
+    (ones! x 0 17) (coeffs! h) (all! z1 17 0) (all! z2 17 0)
+    (cond
+      ((= fault 1) (put-bits! x 3 2139095041))
+      ((= fault 2) (progn (put32! x 3 0.0) (put-bits! h 0 2139095040)))
+      ((= fault 3) (progn (put32! x 3 2.0) (put-bits! h 0 2139095039)))
+      ((or (= fault 4) (= fault 5)) (put-bits! x 3 2139095041))
+      (t 0))
+    (if (= fault 1) (put32! h 0 1.0) 0)
+    (no-core!)
+    (must! (= (c-feclear 13) 0) "feclearexcept failed") ; FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW
+    (fp-enable! 13)
+    (case fault
+      (0 (trap-clean! api pg))
+      (1 (dot! (api-xcorr api) o x h 17 1))
+      (2 (dot! (api-fir api) o x h 17 1))
+      (3 (dot! (api-xcorr api) o x h 17 1))
+      (4 (bank! api o x z1 z2 h 1 17))
+      (else (pre! api o x 17 0.5 1.0)))
+    (c-exit (if (= fault 0) 0 91))
+    (error "_exit returned")))
+
+;; Accepts only the exact waitpid result and status. SIGFPE is signal 8 on Linux.
+(def- await! ((pid i64) (want i64) (label str)) -> i64 !ffi
+  (let ((status (buf 1)))
+    (must! (= (c-waitpid pid status 0) pid) "waitpid failed")
+    (let ((st (ffi-read-u32 status 0)))
+      (must! (= st want) (cat label " wait status=" (str st))))
+    (c-free status)
+    0))
+
+;; Runs one trap control in a forked child, leaving the parent environment untouched.
+(def- trap! ((api Api) (pg i64) (fault i64)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (must! (not (= pid -1)) "fork failed")
+    (if (= pid 0) (trap-work! api pg fault)
+      (await! pid (if (= fault 0) 0 8) (cat "FP trap control " (str fault))))))
+
+;; One dispatch witness: a signaling NaN stops a vector block before its store, while
+;; scalar work has already stored the samples ahead of it. MAP_SHARED shows the stores.
+(struct Witness (kind i64) (n i64) (bad i64) (check i64) (wide f64) (scalar f64) (label str))
+
+;; Runs one witness in a forked child with FE_INVALID live and then reads shared output.
+(def- dispatch-case! ((api Api) (wide bool) (o i64) (x i64) (h i64) (z1 i64) (z2 i64) (w Witness)) -> i64 !ffi
+  (dotimes (i 33) (put32! o i -99.0) (put32! x i 2.0) (put32! z1 i 0.0) (put32! z2 i 0.0))
+  (coeffs! h) (put32! h 0 1.0) (put-bits! x (witness-bad w) 2139095041)
+  (let ((pid (c-fork)) (n (witness-n w)))
+    (must! (not (= pid -1)) "dispatch fork failed")
+    (if (= pid 0)
+      (progn
+        (no-core!)
+        (must! (= (c-feclear 1) 0) "clear FE_INVALID failed")
+        (fp-enable! 1)
+        (case (witness-kind w)
+          (0 (dot! (api-fir api) o x h n 1))
+          (1 (dot! (api-xcorr api) o x h n 1))
+          (2 (bank! api o x z1 z2 h 1 n))
+          (else (pre! api o x n 1.0 0.0)))
+        (c-exit 91)
+        (error "_exit returned"))
+      (progn
+        (await! pid 8 (witness-label w))
+        (word! o (witness-check w) (if wide (witness-wide w) (witness-scalar w)) (witness-label w))))))
+
+;; Proves the actual dispatch on the unmodified object, including masked tails after a
+;; full vector and the three-channel biquad crossover. The probe answer alone cannot.
+(def- dispatch-witness! ((api Api) (wide bool) (pg i64)) -> i64 (!io !ffi)
+  (let ((o (c-mmap 0 pg 3 33 -1 0)) (x (buf 33)) (h (buf 5)) (z1 (buf 33)) (z2 (buf 33)))
+    (must! (and (not (u64= o 18446744073709551615)) (not (= o 0))) "mmap shared dispatch output failed")
+    (dolist (w (list (make-witness 0 33 3 1 -99.0 2.0 "FIR full dispatch")
+                     (make-witness 1 33 3 1 -99.0 2.0 "correlation full dispatch")
+                     (make-witness 0 5 3 1 -99.0 2.0 "FIR masked dispatch")
+                     (make-witness 1 5 3 1 -99.0 2.0 "correlation masked dispatch")
+                     (make-witness 1 20 19 17 -99.0 2.0 "correlation tail dispatch")
+                     (make-witness 2 33 3 1 -99.0 2.0 "biquad full dispatch")
+                     (make-witness 2 5 3 1 -99.0 2.0 "biquad masked dispatch")
+                     (make-witness 2 20 19 17 -99.0 2.0 "biquad tail dispatch")
+                     (make-witness 2 3 2 1 -99.0 2.0 "biquad three-channel dispatch")
+                     (make-witness 2 2 1 0 2.0 2.0 "biquad two channels stay scalar")
+                     (make-witness 3 33 3 1 -99.0 0.0 "pre full dispatch")
+                     (make-witness 3 5 3 1 -99.0 0.0 "pre masked dispatch")
+                     (make-witness 3 20 19 17 -99.0 0.0 "pre tail dispatch")))
+      (dispatch-case! api wide o x h z1 z2 w))
+    (must! (= (c-munmap o pg) 0) "munmap dispatch output failed")
+    (free-all! (list x h z1 z2))
+    (print (cat "[PASS] " (if wide "vector" "scalar") " dispatch witnesses"))
+    0))
+
+;; Probes trap support in a child, so the parent keeps its own floating-point state.
+(def- traps-supported? () -> bool !ffi
+  (if (= (c-dlsym 0 "feenableexcept") 0) nil
+    (let ((pid (c-fork)))
+      (must! (not (= pid -1)) "trap probe fork failed")
+      (if (= pid 0)
+        (progn
+          (no-core!)
+          (c-exit (if (and (= (c-feclear 13) 0) (>= (call-c-fn (c-fn (i32) -> i32) (c-dlsym 0 "feenableexcept") 13) 0)) 0 2))
+          (error "_exit returned"))
+        (let ((status (buf 1)))
+          (must! (= (c-waitpid pid status 0) pid) "trap probe waitpid failed")
+          (let ((st (ffi-read-u32 status 0)))
+            (c-free status)
+            (= st 0)))))))
 
 ;; Proves the first-sample history comes from prev, not from a load before x.
 (def- guard-first! ((api Api) (pg i64)) -> i64 !ffi
@@ -453,62 +972,291 @@
     (c-free o)
     (unmap! pg (list g))))
 
+;; A timed operation owns its data, and bank state starts from zero on every call.
+(struct Timing (x i64) (h i64) (o i64) (z1 i64) (z2 i64) (initial i64) (ts i64)
+               (width i64) (k i64) (count i64) (reps i64) (op i64))
+
+;; Raw wall clock for the timing batches. The suite does not pin a core.
+(def- ns ((ts i64)) -> i64 !ffi
+  (must! (= (c-clock 4 ts) 0) "clock_gettime(CLOCK_MONOTONIC_RAW)")
+  (fx+ (fx* 1000000000 (ffi-read-i64 ts 0)) (ffi-read-i64 ts 8)))
+
+;; One timed ABI call. Width is outputs for dots, channels for the bank, and samples
+;; for pre-emphasis. The bank always runs 16 frames.
+(def- timed-call! ((api Api) (b Timing)) -> i64 !ffi
+  (let ((o (timing-o b)) (x (timing-x b)) (h (timing-h b)) (w (timing-width b)) (k (timing-k b)))
+    (case (timing-op b)
+      (0 (dot! (api-fir api) o x h (fx- (fx+ w k) 1) k))
+      (1 (dot! (api-xcorr api) o x h (fx- (fx+ w k) 1) k))
+      (2 (progn (c-memset (timing-z1 b) 0 (fx* 4 w)) (c-memset (timing-z2 b) 0 (fx* 4 w))
+           (bank! api o x (timing-z1 b) (timing-z2 b) h 16 w)))
+      (else (pre! api o x w 0.9375 -0.3125)))))
+
+;; Checks the timed result, so a fast wrong path cannot win a row.
+(def- timed-check! ((b Timing)) -> i64 !ffi
+  (let ((x (timing-x b)) (o (timing-o b)) (h (timing-h b)) (w (timing-width b)) (k (timing-k b)))
+    (case (timing-op b)
+      (0 (dot-exact! o x h w k t "bench FIR"))
+      (1 (dot-exact! o x h w k nil "bench correlation"))
+      (2 (close! (bank-gap x o (timing-z1 b) (timing-z2 b) (timing-initial b) 0 w (timing-count b) 0.0)
+                 "bench biquad"))
+      (else (pre-exact! o x w 0 0.9375 -0.3125)))))
+
+;; Times a batch from a poisoned destination.
+(def- timed-batch! ((api Api) (b Timing)) -> i64 !ffi
+  (c-memset (timing-o b) 255 (fx* 4 (timing-count b)))
+  (let ((start (ns (timing-ts b))))
+    (dotimes (_ (timing-reps b)) (must! (= (timed-call! api b) 0) "bench kernel status"))
+    (let ((elapsed (fx- (ns (timing-ts b)) start)))
+      (must! (> elapsed 0) "bench nonpositive elapsed time")
+      elapsed)))
+
+;; Folds batches into their fastest elapsed time.
+(def- timed-best! ((api Api) (b Timing) (left i64) (best i64)) -> i64 !ffi
+  (if (= left 0) best
+    (let ((e (timed-batch! api b)))
+      (timed-best! api b (fx- left 1) (if (< e best) e best)))))
+
+;; Best of several batches, in nanoseconds per call, with the result checked after.
+(def- timed-case! ((api Api) (op i64) (w i64) (k i64)) -> f64 !ffi
+  (let* ((count (if (= op 2) (fx* 16 w) w))
+         (samples (if (< op 2) (fx- (fx+ w k) 1) count))
+         (work (if (< op 2) (fx* w k) count))
+         (raw (fx/ 4000000 work))
+         (reps
+           (cond
+             ((< raw 20) 20)
+             ((> raw 200000) 200000)
+             (t raw)))
+         (x (buf samples))
+         (h (buf 64))
+         (o (buf count))
+         (z1 (buf w))
+         (z2 (buf w))
+         (initial (buf (fx* 2 w)))
+         (ts (buf 4))
+         (b (make-timing x h o z1 z2 initial ts w k count reps op)))
+    (fill! x 0 samples 13 0.004231)
+    (fill! h 0 64 9 0.00037)
+    (if (= op 2) (coeffs! h) 0)
+    (c-memset initial 0 (fx* 8 w))
+    (must! (= (timed-call! api b) 0) "bench warmup")
+    (let ((best (timed-best! api b 7 1000000000000000000)))
+      (timed-check! b)
+      (free-all! (list x h o z1 z2 initial ts))
+      (f64/ (f64 best) (f64 reps)))))
+
+;; Reports raw nanoseconds per call for this process and dispatch. The parent runs the
+;; default and forced processes back to back, so ratios need no hidden normalization.
+(def- bench! ((api Api) (arm str)) -> i64 (!io !ffi)
+  (print (cat "[BENCH] arm=" arm " best of 7 batches, ns/call including ABI"))
+  (dolist (w '(1 2 3 5 16 17 64 257 4096))
+    (print (cat "[BENCH] " arm " width=" (str w)
+      " FIR1=" (str (timed-case! api 0 w 1)) " FIR7=" (str (timed-case! api 0 w 7))
+      " FIR31=" (str (timed-case! api 0 w 31)) " xcorr7=" (str (timed-case! api 1 w 7))
+      " bank16f=" (str (timed-case! api 2 w 7)) " pre=" (str (timed-case! api 3 w 7)))))
+  0)
+
 ;; Copies the original override exactly, including whitespace, empty and unset values.
 (def- override-value () -> (? str) !ffi
   (let ((p (c-getenv "ALIEN_NO_AVX512")))
     (if (= p 0) nil (ffi-read-cstr p (+ 1 (c-strlen p))))))
 
-;; Checks one fresh process. The expected arm is determined independently by the Linux CPU flags.
-(def- child! ((path str) (arm str) (native-fenv bool)) -> i64 (!io !ffi)
+;; Checks one fresh process. The expected arm comes independently from the Linux CPU flags.
+(def- child! ((path str) (arm str) (memcheck bool)) -> i64 (!io !ffi)
   (let ((lib (c-dlopen path 2)))
     (must! (not (= lib 0)) (cat "dlopen failed: " path))
     (let* ((api (api! lib)) (has (call-c-fn (c-fn () -> i64) (api-has api)))
            (wide (equal arm "avx512")) (forced (equal arm "forced"))
-           (dims '(0 1 15 16 17 64 257)) (pg (c-sysconf 30))) ; Linux _SC_PAGESIZE
+           (dims '(0 1 3 15 16 17 64 257)) (pg (c-sysconf 30))) ; Linux _SC_PAGESIZE
       (must! (= has (if wide 1 0)) (cat "unexpected probe for " arm))
       (must! (equal (override-value) (if forced "1" nil)) "wrong child override")
       (must! (>= pg 4096) "sysconf(_SC_PAGESIZE) failed")
+      (no-core!)
+      (overlap! api) (wraps! api)
+      (extreme! api) (fused! api) (ieee! api) (unaligned! api)
       (guard-first! api pg) (guard-sweep! api pg 1)
-      (dispatch! api wide) (pre-split! api)
-      (overlap! api)
+      (pre-split! api)
       (end-overlaps! api nil) (end-overlaps! api t)
       (args! api) (sweep! api dims dims)
-      (if native-fenv (active-exceptions! api)
-        (progn (print "[SKIP] active FP exception flags: Memcheck does not model SSE status bits") 0))
+      (cond
+        (memcheck (print "[SKIP] live FP traps and dispatch witnesses: Memcheck does not model FP trap delivery"))
+        ((not (traps-supported?))
+         (print "[SKIP] live FP traps and dispatch witnesses: feenableexcept is not available"))
+        (t
+         (dotimes (fault 6) (trap! api pg fault))
+         (print "[PASS] live FP traps: clean tails, SIGFPE controls for sNaN, infinity times zero, and overflow")
+         (dispatch-witness! api wide pg)))
+      ;; M3: portable clean-tail and cancellation exception-flag check (runs even when feenableexcept is unavailable).
+      (if memcheck 0
+        (progn
+          (must! (= (c-feclear 13) 0) "feclearexcept clean-tail")
+          (trap-clean! api pg)
+          (must! (= (c-fetest 13) 0) "fetestexcept clean-tail must be zero")))
       (must! (not (f64< (worst-gap 0.0 (bits->f64 9221120237041090560) 0.0) 1.0e-5)) "NaN must fail accuracy")
       (must! (= (c-dlclose lib) 0) "dlclose failed")
-      (print (cat "[PASS] signal " arm " parity, contracts, guard pages and fenv"))
+      (print (cat "[PASS] signal " arm " parity, contracts, guards and traps"))
       0)))
+
+;; Prints only the cached probe, for the exact override-token cases.
+(def- probe! ((path str)) -> i64 (!io !ffi)
+  (let ((lib (c-dlopen path 2)))
+    (must! (not (= lib 0)) (cat "dlopen failed: " path))
+    (print (str (call-c-fn (c-fn () -> i64) (sym lib "v512_signal_has_avx512"))))
+    (must! (= (c-dlclose lib) 0) "dlclose failed")))
+
+;; Times one dispatch in a fresh process, checking that the probe matches the arm.
+(def- bench-child! ((path str) (arm str)) -> i64 (!io !ffi)
+  (let ((lib (c-dlopen path 2)))
+    (must! (not (= lib 0)) (cat "dlopen failed: " path))
+    (let ((api (api! lib)))
+      (must! (= (call-c-fn (c-fn () -> i64) (api-has api)) (if (equal arm "avx512") 1 0))
+             (cat "unexpected bench probe for " arm))
+      (bench! api arm)
+      (must! (= (c-dlclose lib) 0) "dlclose failed"))))
 
 ;; Returns stdout only after checking command status.
 (def- step! ((label str) (r (tuple i64 str str))) -> str
   (must! (= (at r 0) 0) (cat label ": " (at r 1) (at r 2)))
   (at r 1))
 
-;; Compiles and independently verifies the object using the compiler's --verify-ir gate.
-(def- verified! ((alien str) (verify str) (opt str) (target str) (obj str)) -> str !exec
-  (step! (cat target " " opt " IR verification")
-    (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_signal.als" "--target" target opt
-                       "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" verify "--out-obj" obj) "")))
+;; The one source that clean builds and function-scoped mutants both start from.
+(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_signal.als")
 
-;; Uses a child-only environment overlay so cached dispatch cannot conceal the forced path.
+;; Compiles with the compiler gate, then verifies the exact staged object again with the
+;; independent strict verifier. Bare metal defines everything it uses. Linux may leave
+;; only the weak environ word that the CPU probe reads.
+(def- build! ((alien str) (verify str) (nm str) (src str) (target str) (opt str) (obj str)) -> i64 !exec
+  (let ((mir (cat obj ".mir")))
+    (step! (cat target " " opt " compile")
+      (sh/exec-cmd (list alien "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir"
+                         "--ir-verify-bin" verify "--emit-mir" mir "--out-obj" obj) ""))
+    (step! (cat target " " opt " strict verify")
+      (sh/exec-cmd (list verify "--air-file" mir "--obj-file" obj "--target" target
+                         "--strict-unpriv" "--allow-fp-simd") ""))
+    (let ((undef (s/trim (step! "nm -u" (sh/exec-cmd (list nm "-u" obj) "")))))
+      (must! (if (equal target "x86-64-none") (equal undef "")
+               (or (equal undef "") (equal undef "w environ")))
+             (cat target " " opt " undefined symbols: " undef)))
+    0))
+
+;; Links one verified object for the ABI children.
+(def- link! ((cc (list str)) (obj str) (so str)) -> str !exec
+  (step! "shared link" (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)) "")))
+
+;; Uses a child-only environment overlay, so cached dispatch cannot conceal the forced path.
+(def- run-env! ((value (? str)) (argv (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-env (list (cons "ALIEN_NO_AVX512" value)) argv ""))
+
+;; Runs one full ABI arm and requires its closing pass line.
 (def- run-arm! ((self str) (so str) (arm str)) -> i64 (!io !exec)
   (let* ((value (if (equal arm "forced") "1" nil))
-         (out (s/trim (step! arm (sh/exec-env (list (cons "ALIEN_NO_AVX512" value)) (list self "--child" so arm) "")))))
-    (must! (equal out (cat "[PASS] signal " arm " parity, contracts, guard pages and fenv")) (cat "bad child output: " out))
+         (out (s/trim (step! arm (run-env! value (list self "--child" so arm))))))
+    (must! (s/contains out (cat "[PASS] signal " arm " parity, contracts, guards and traps"))
+           (cat "bad child output: " out))
     (print out)
     0))
 
-;; Checks both targets at one optimization level, including undefined symbols on bare metal.
+;; Builds both targets at one optimization level and runs the Linux object in both arms.
 (def- profile! ((self str) (alien str) (verify str) (cc (list str)) (nm str) (dir str) (opt str) (wide bool)) -> i64 (!io !exec)
-  (let ((obj (cat dir "/linux.o")) (bare (cat dir "/none.o")) (so (cat dir "/signal.so")))
-    (verified! alien verify opt "x86-64-linux" obj)
-    (verified! alien verify opt "x86-64-none" bare)
-    (must! (equal (s/trim (step! "nm -u" (sh/exec-cmd (list nm "-u" bare) ""))) "") "bare object has undefined symbols")
-    (step! "shared link" (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)) ""))
+  (let ((obj (cat dir "/linux" opt ".o")) (bare (cat dir "/none" opt ".o")) (so (cat dir "/signal" opt ".so")))
+    (build! alien verify nm (kernel-path) "x86-64-linux" opt obj)
+    (build! alien verify nm (kernel-path) "x86-64-none" opt bare)
+    (link! cc obj so)
     (run-arm! self so (if wide "avx512" "native-scalar"))
     (run-arm! self so "forced")
-    (print (cat "[PASS] " opt " IR verified on Linux and bare metal; no bare undefined symbols"))
+    (print (cat "[PASS] " opt " strict IR on Linux and bare metal, both arms"))
+    0))
+
+;; Only the exact token 1 may select scalar. Every case gets a fresh process and probe.
+(def- override-tokens! ((self str) (so str) (wide bool)) -> i64 (!io !exec)
+  (dolist (value (list nil "" "0" "1" "10" "01" "1 " " 1" "yes" "true" "-1" "2" "1x"))
+    (let* ((out (s/trim (step! "override probe" (run-env! value (list self "--probe" so)))))
+           (want (if (and wide (not (equal value "1"))) "1" "0")))
+      (must! (equal out want)
+             (cat "ALIEN_NO_AVX512 token " (if (null value) "<unset>" (cat "<" value ">"))
+                  " probe=" out " expected=" want))))
+  (print "[PASS] ALIEN_NO_AVX512 exact token: only 1 selects scalar")
+  0)
+
+;; The replacement must occur exactly once in the named function, not file-wide.
+(def- mutate ((src str) (fn str) (old str) (new str)) -> str
+  (let* ((private (string-find src (cat "\n(def- " fn " ") 0))
+         (start (if (>= private 0) private (string-find src (cat "\n(def " fn " ") 0))))
+    (must! (>= start 0) (cat "missing mutation function " fn))
+    (let* ((next (string-find src "\n(def" (fx+ start 1))) (end (if (< next 0) (len src) next))
+           (body (sub src start end)) (parts (s/split-str body old)))
+      (must! (= (len parts) 2) (cat "mutation anchor is not unique in " fn ": " old))
+      (cat (sub src 0 start) (car parts) new (cadr parts) (sub src end (len src))))))
+
+;; A fault needs a behavioral diagnostic. A compiler failure or a crash does not count.
+(struct Fault (name str) (fn str) (from str) (to str) (arm str) (why str))
+
+;; Each change stays inside one function and breaks a distinct promise.
+(def- faults () -> (list Fault)
+  (list
+    (make-fault "fir-direction" "v512_fir_valid_f32" "n k -1" "n k 1" "avx512" "FIR fused")
+    (make-fault "xcorr-direction" "v512_xcorr_valid_f32" "n k 1" "n k -1" "avx512" "dot must not double round")
+    (make-fault "dot-scalar-unfused" "signal-dot-scalar"
+      "(call-leaf signal-fma (f32->f64 (bits->f32 (load-u32 h j))) (load-f32 x pos) sum)"
+      "(f32+ sum (f32* (bits->f32 (load-u32 h j)) (load-f32 x pos)))" "forced" "dot overflow cancellation")
+    (make-fault "bank-scalar-unfused" "signal-biquad-scalar"
+      "(call-leaf signal-fma b0 v (load-f32 z1 c))"
+      "(f32+ (f32* (f64->f32 b0) v) (load-f32 z1 c))" "forced" "biquad overflow cancellation")
+    (make-fault "dot-wide-sum" "signal-dot-wide"
+      "(v512-fmadd-f32 w (v512-loadu-f32 x pos) sum)"
+      "(v512-fmadd-f32 w (v512-loadu-f32 x pos) (v512-setzero-f32))" "avx512" "dot overflow cancellation")
+    (make-fault "dot-tail-mask" "signal-dot-wide" "(v512-maskz-mov-f32 mask w)" "w" "avx512" "FP trap control 0")
+    (make-fault "bank-wide-y" "signal-biquad-wide" "(v512-fmadd-f32 b0 v" "(v512-fmadd-f32 b1 v" "avx512" "biquad overflow cancellation")
+    (make-fault "bank-tail-z1" "signal-biquad-wide" "(v512-maskz-mov-f32 mask b1)" "(v512-maskz-mov-f32 mask b2)" "avx512" "IEEE coefficient bank z1")
+    (make-fault "bank-crossover" "v512_biquad_bank_f32" "(< channels 3)" "(< channels 6)" "avx512" "biquad masked dispatch")
+    (make-fault "pre-false-tie" "signal-fma" "(bits->f64 (+ bits step))" "(bits->f64 bits)" "forced" "dot must not double round")
+    (make-fault "pre-negative-tie" "signal-fma" "(= sum-neg err-neg)" "(= 0 err-neg)" "forced" "pre-emphasis negative false tie")
+    (make-fault "pre-subnormal-tie" "signal-fma" "(>= exp -150)" "(>= exp -126)" "forced" "pre-emphasis subnormal false tie")
+    (make-fault "pre-history" "signal-pre-wide" "(v512-loadu-f32 x (- i 1))" "(v512-loadu-f32 x i)" "avx512" "pre exact")
+    (make-fault "pre-tail-mask" "signal-pre-wide" "(v512-maskz-mov-f32 mask neg)" "neg" "avx512" "FP trap control 0")
+    (make-fault "overlap-adjacent" "v512_signal_check_overlap" "(u< (- b a) an)" "(u<= (- b a) an)" "avx512" "unsigned overlap boundaries")
+    (make-fault "wrap-inclusive" "signal-wraps" "(u> (- bytes 1)" "(u>= (- bytes 1)" "avx512" "unsigned overlap boundaries")
+    (make-fault "dot-cap" "signal-dot" "(u> n 1073741824)" "(u> n 1073741825)" "avx512" "dot argument validation")
+    (make-fault "channels-cap" "v512_biquad_bank_f32" "(u> channels 1073741824)" "(u> channels 1073741825)" "avx512" "biquad channels above")))
+
+;; Builds one verified mutant in scratch and asserts its exact behavioral verdict.
+(def- fault! ((f Fault) (src str) (tools (tuple str str str str)) (cc (list str))
+             (self str) (dir str) (clean str)) -> i64 (!io !fs !exec)
+  (let* ((name (fault-name f)) (noop (equal name "noop")) (base (cat dir "/" name))
+         (als (cat base ".als")) (obj (cat base ".o")) (so (cat base ".so")))
+    (write-file als (if noop (cat src "\n;; Mutation control: no change to compiled code.\n")
+                     (mutate src (fault-fn f) (fault-from f) (fault-to f))))
+    (build! (at tools 0) (at tools 1) (at tools 2) als "x86-64-linux" "-Os" obj)
+    (must! (= (at (sh/exec-cmd (list (at tools 3) "-s" clean obj) "") 0) (if noop 0 1))
+           (cat name " object identity"))
+    (link! cc obj so)
+    (let* ((arm (fault-arm f))
+           (r (run-env! (if (equal arm "forced") "1" nil) (list self "--child" so arm)))
+           (text (cat (at r 1) (at r 2))))
+      (must! (if noop (and (= (at r 0) 0) (s/contains text "[PASS] signal avx512"))
+               (and (= (at r 0) 1) (s/contains text (cat "simd_v512_signal: " (fault-why f)))
+                    (not (s/contains text "[PASS] signal "))))
+             (cat "mutation verdict " name ": " (str (at r 0)) " " text))
+      (print (cat "[PASS] " name (if noop " survived" " caught by its oracle")))
+      0)))
+
+;; No two planted faults may produce identical object bytes.
+(def- distinct-faults! ((cmp str) (dir str) (fs (list Fault))) -> i64 !exec
+  (if (null fs) 0
+    (let ((a (fault-name (car fs))))
+      (dolist (f (cdr fs))
+        (must! (= (at (sh/exec-cmd (list cmp "-s" (cat dir "/" a ".o") (cat dir "/" (fault-name f) ".o")) "") 0) 1)
+               (cat "expected distinct objects: " a ", " (fault-name f))))
+      (distinct-faults! cmp dir (cdr fs)))))
+
+;; The fault matrix plus a comment-only survivor, all against the clean -Os object.
+(def- fault-matrix! ((self str) (tools (tuple str str str str)) (cc (list str)) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((source (read-file (kernel-path))) (fs (faults)) (clean (cat dir "/linux-Os.o")))
+    (dolist (f fs) (fault! f source tools cc self dir clean))
+    (distinct-faults! (at tools 3) dir fs)
+    (fault! (make-fault "noop" "" "" "" "avx512" "") source tools cc self dir clean)
+    (print (cat "[PASS] " (str (len fs)) "/" (str (len fs)) " planted faults caught and byte-distinct; noop survived"))
     0))
 
 ;; Tests the Linux flags for the vector contract. These flags account for OS XSAVE support.
@@ -518,32 +1266,48 @@
          (s/contains info " avx512bw ") (s/contains info " avx512dq ") (s/contains info " avx512vl "))))
 
 ;; Builds and tests in isolated scratch, without disturbing the caller's exact override.
-(def- parent! ((self str)) -> i64 (!io !exec !ffi !fs-ro !try)
+(def- parent! ((self str)) -> i64 (!io !exec !fs !ffi !fs-ro !try)
   (let* ((host (s/trim (step! "uname" (sh/exec-cmd '("uname" "-sm") ""))))
          (alien (sh/getenv-or "ALIEN" "build/alien")) (verify (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
-         (nm (sh/which "nm")) (cc (ch/cc-command)))
+         (nm (sh/which "nm")) (cmp (sh/which "cmp")) (cc (ch/cc-command)))
     (cond
       ((not (equal host "Linux x86_64")) (print "[SKIP-SUITE] simd_v512_signal: requires Linux x86-64") 0)
       ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_signal: alien not found") 0)
       ((not (sh/exec-p verify)) (print "[SKIP-SUITE] simd_v512_signal: alien-ir-verify not found") 0)
-      ((null nm) (print "[SKIP-SUITE] simd_v512_signal: nm not found") 0)
+      ((or (null nm) (null cmp)) (print "[SKIP-SUITE] simd_v512_signal: nm and cmp required") 0)
       ((null cc) (print "[SKIP-SUITE] simd_v512_signal: C linker not found") 0)
       (t
        (let ((before (override-value)) (wide (cpu-flags?)))
          (if wide 0 (progn (print "[SKIP] AVX-512 signal: CPU or OS lacks required features") 0))
          (sh/with-temp-dir "simd_v512_signal"
            (lambda ((dir str)) -> i64
-             (profile! self alien verify cc nm dir "-O1" wide)
-             (profile! self alien verify cc nm dir "-O2" wide)))
+             (dolist (opt '("-O1" "-O2" "-Os")) (profile! self alien verify cc nm dir opt wide))
+             (print "[PASS] 6/6 strict objects across x86-64-linux and x86-64-none")
+             (override-tokens! self (cat dir "/signal-Os.so") wide)
+             (cond
+               ((not (equal (sh/getenv-or "ALIEN_V512_SIGNAL_FAULTS" "") "1")) 0)
+               ((not wide) (print "[SKIP] planted faults: they need the AVX-512 arm") 0)
+               (t (fault-matrix! self (vec alien verify nm cmp) cc dir)))
+             (if (equal (sh/getenv-or "ALIEN_V512_SIGNAL_BENCH" "") "1")
+               (progn
+                 (print (s/trim (step! "bench default"
+                   (run-env! nil (list self "--bench" (cat dir "/signal-O2.so") (if wide "avx512" "native-scalar"))))))
+                 (print (s/trim (step! "bench forced"
+                   (run-env! "1" (list self "--bench" (cat dir "/signal-O2.so") "forced")))))
+                 0)
+               0)))
          (must! (equal (override-value) before) "ALIEN_NO_AVX512 changed in the parent")
          (print "[PASS] exact ALIEN_NO_AVX512 preservation")
          0)))))
 
-;; Entry used by the runtime ML test runner and by the two fresh dispatch arms.
-(def main () -> i64 (!io !exec !ffi !fs-ro !try)
+;; The child modes also permit Memcheck over an already-built shared object.
+(def main () -> i64 (!io !exec !fs !ffi !fs-ro !try)
   (let ((argv (sys-argv)))
     (match (cdr argv)
-      ((list "--child" path arm) (child! path arm t))
-      ((list "--memcheck" path) (child! path "forced" nil))
+      ((list "--child" path arm) (child! path arm nil))
+      ((list "--memcheck" path) (child! path "forced" t))
+      ((list "--memcheck" path arm) (child! path arm t))
+      ((list "--probe" path) (probe! path))
+      ((list "--bench" path arm) (bench-child! path arm))
       (nil (parent! (car argv)))
-      (_ (error "usage: test_simd_v512_signal [--child library {avx512|native-scalar|forced} | --memcheck library]")))))
+      (_ (error "usage: test_simd_v512_signal [--child library arm | --memcheck library [arm] | --probe library | --bench library arm]")))))
