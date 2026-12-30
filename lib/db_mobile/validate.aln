@@ -197,13 +197,13 @@
     (fx> (valid-name-sum name (IDENT-MAX-BYTES)) 0))
 
   ;; Push the case-safe encoding of name[i..) into sb: uppercase ASCII `A..Z` becomes `+<lower>`, all others verbatim.
-  (def- encode-name-loop ((sb !strbuf) (name str) (i i64)) -> !strbuf
-    (if (fx>= i (len name))
+  (def- encode-name-loop ((sb !strbuf) (name str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
       sb
       (let ((b (at name i)))
         (if (and (fx>= b 65) (fx<= b 90))
-          (encode-name-loop (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ b 32)) name (fx+ i 1))
-          (encode-name-loop (strbuf-push-byte! sb b) name (fx+ i 1))))))
+          (encode-name-loop (strbuf-push-byte! (strbuf-push-byte! sb 43) (fx+ b 32)) name (fx+ i 1) n)
+          (encode-name-loop (strbuf-push-byte! sb b) name (fx+ i 1) n)))))
 
   ;; Index of the first uppercase ASCII letter in s[i..n), or n.
   (def- first-upper ((s str) (i i64) (n i64)) -> i64
@@ -218,7 +218,7 @@
           (res/Ok name)
           (let* (((s0 !strbuf) (strbuf-new (fx* n 2)))
                  ((s1 !strbuf) (if (fx= u 0) s0 (strbuf-push-slice! s0 name 0 u)))
-                 ((s2 !strbuf) (encode-name-loop s1 name u)))
+                 ((s2 !strbuf) (encode-name-loop s1 name u n)))
             (res/Ok (strbuf-to-str s2)))))))
 
   ;; Canonicalize IEEE-754 -0.0 to +0.0 (section 6.1); leaves all other finite values unchanged.
@@ -245,12 +245,13 @@
       (cond
         ((fx= kb 0) (values (ValBadColType) 0))
         ((fx<= kb 3)
-         (values (if (or hb (and hr (or (not (fx= kb 1))
-                                        (not (dbt/db-i61-valid-p (collimit-min-int lim)))
-                                        (not (dbt/db-i61-valid-p (collimit-max-int lim)))
-                                        (fx> (collimit-min-int lim) (collimit-max-int lim)))))
-                   (ValBadColLimit) nil)
-                 (if (fx= kb 3) 2 9)))
+         (let ((mn (collimit-min-int lim)) (mx (collimit-max-int lim)))
+           (values (if (or hb (and hr (or (not (fx= kb 1))
+                                          (not (dbt/db-i61-valid-p mn))
+                                          (not (dbt/db-i61-valid-p mx))
+                                          (fx> mn mx))))
+                     (ValBadColLimit) nil)
+                   (if (fx= kb 3) 2 9))))
         (t (let ((mb (collimit-max-bytes lim)))
              (values (cond
                        ((or hr (and hb (or (fx< mb 0) (fx> mb (MAX-ROW-BYTES))))) (ValBadColLimit))
@@ -332,6 +333,8 @@
            (midxs (mobiletable-mobile-indexes tbl))
            (nidx (len midxs))
            (ridxs (dbt/tableschema-indexes sc))
+           (cids (mobiletable-col-ids tbl))
+           (lims (mobiletable-limits tbl))
            (extra (mobiletable-extra-local-structs tbl))
            (tid (dbt/tableschema-id sc))
            (version (dbt/tableschema-version sc))
@@ -348,8 +351,8 @@
                   (ValSyncModeMismatch))
                  ((fx= ncols 0) (ValNoColumns))
                  ((fx> ncols (MAX-COLS)) (ValTooManyColumns))
-                 ((not (fx= (vec-len (mobiletable-col-ids tbl)) ncols)) (ValBadColId))
-                 ((not (fx= (vec-len (mobiletable-limits tbl)) ncols)) (ValBadColLimit))
+                 ((not (fx= (vec-len cids) ncols)) (ValBadColId))
+                 ((not (fx= (vec-len lims) ncols)) (ValBadColLimit))
                  ((or (fx< extra 0) (fx> extra (MAX-LOCAL-STRUCTS)) (fx> nidx (fx- (MAX-LOCAL-STRUCTS) extra)))
                   (ValTooManyLocalStructs))
                  ((not (fx= nidx (len ridxs))) (ValBadIndex))
@@ -357,7 +360,7 @@
       (if (not (null e0))
         (val-err e0)
         (bind (e pk-idx w)
-              (check-cols cols (mobiletable-col-ids tbl) (mobiletable-limits tbl) (dbt/tableschema-pk-col sc) reg
+              (check-cols cols cids lims (dbt/tableschema-pk-col sc) reg
                           0 nil 0 nil 2147483647 0 -1 (fx+ (ROW-HEADER-BYTES) (SYNC-ROW-OVERHEAD)))
           (let* ((e1 (if (null e) (check-indexes midxs ridxs cols synced? nil) e))
                  (bytes (if synced? w 0))
@@ -404,11 +407,9 @@
       acc
       (let ((sz (match (vec-ref vs i)
                   ((dbt/DbNull) 1)
-                  ((dbt/DbInt _) 9)
-                  ((dbt/DbReal _) 9)
+                  ((or (dbt/DbInt _) (dbt/DbReal _)) 9)
                   ((dbt/DbBool _) bool-sz)
-                  ((dbt/DbText s) (fx+ 5 (len s)))
-                  ((dbt/DbBytes b) (fx+ 5 (len b))))))
+                  ((or (dbt/DbText s) (dbt/DbBytes s)) (fx+ 5 (len s))))))
         (vals-encoded-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
 
   ;; Fixed per-row header + sync-granularity overhead bytes for ncols columns.
@@ -553,10 +554,11 @@
     (cond
       ((null tables) acc)
       ((fx= n 0) (merge-by-id acc (sort-synced-tables tables 16 nil) nil))
-      (t (sort-synced-tables (cdr tables) (fx- n 1)
-           (if (fx= (sync-gran-tag (mobiletable-sync-gran (car tables))) 0)
-             acc
-             (insert-table-by-id (car tables) acc nil))))))
+      (t (let ((tbl (car tables)))
+           (sort-synced-tables (cdr tables) (fx- n 1)
+             (if (fx= (sync-gran-tag (mobiletable-sync-gran tbl)) 0)
+               acc
+               (insert-table-by-id tbl acc nil)))))))
 
   ;; Encode one synced table's replicated columns in schema order into sb.
   (def- push-rep-cols! ((sb !strbuf) (cols (list dbt/ColDef)) (cids (vec i64)) (lims (vec ColLimit)) (i i64))
@@ -574,8 +576,8 @@
                                          (fx+ 65536 (fxshl (collimit-max-bytes lim) 24))
                                          0)
                                        (if hr 72057594037927936 0)))))
-             ((s3 !strbuf) (sl/dbm-push-i61! s2 (if hr (collimit-min-int lim) 0)))
-             ((s4 !strbuf) (sl/dbm-push-i61! s3 (if hr (collimit-max-int lim) 0))))
+             ((s3 !strbuf) (strbuf-push-u64! s2 (if hr (collimit-min-int lim) 0)))
+             ((s4 !strbuf) (strbuf-push-u64! s3 (if hr (collimit-max-int lim) 0))))
         (push-rep-cols! s4 (cdr cols) cids lims (fx+ i 1)))))
 
   ;; Encode sorted synced tables into sb (excluding local tables, local indexes, search/vector definitions, and
@@ -699,11 +701,12 @@
   ;; True iff b is table a after a migration to database version new-ver: one appended nullable column, and everything
   ;; else equal. The table takes the database version, which need not be above the version it had.
   (def mig-table-ok-p ((a MobileTable) (b MobileTable) (new-ver i64)) -> bool
-    (let* ((sa (mobiletable-schema a)) (sb (mobiletable-schema b)) (n (vec-len (mobiletable-col-ids a))))
-      (and (fx= (vec-len (mobiletable-col-ids b)) (fx+ n 1))
+    (let* ((sa (mobiletable-schema a)) (sb (mobiletable-schema b))
+           (ocids (mobiletable-col-ids a)) (ncids (mobiletable-col-ids b))
+           (nlims (mobiletable-limits b)) (n (vec-len ocids)))
+      (and (fx= (vec-len ncids) (fx+ n 1))
            (fx= (dbt/tableschema-version sb) new-ver)
            (table-shape-eq-p a b)
-           (mig-prefix-vecs-ok-p (mobiletable-col-ids a) (mobiletable-col-ids b)
-                                 (mobiletable-limits a) (mobiletable-limits b) 0 n)
+           (mig-prefix-vecs-ok-p ocids ncids (mobiletable-limits a) nlims 0 n)
            (mig-cols-extend-ok-p (dbt/tableschema-cols sa) (dbt/tableschema-cols sb)
-                                 (vec-ref (mobiletable-limits b) n))))))
+                                 (vec-ref nlims n))))))
