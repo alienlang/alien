@@ -1,0 +1,474 @@
+;;; RFC 9209 Proxy-Status codec: exact vectors, exhaustive byte and bare-item
+;;; sweeps, all 32 error ids, typed params, duplicate/unknown/strict flags,
+;;; caps, sub-buffer slices, iterator parity, emitter round-trips, O(1)
+;;; refusals, interleaved scaling, 5000-hop constant-stack stress and one
+;;; allocation probe for the whole API with forged wide slots. Zero caps.
+(import proxy_status_checked :as ps)
+
+;; Fail with the assertion name and both values.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Fail with the assertion name.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+;; Copy s[i..) into b at p.
+(def- fill ((s str) (i i64) (b !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b (fx+ p i) (byte s i)) p)))
+;; s at offset p with the non-NUL sentinel g on both sides, or with nothing after it if g is 0.
+(def- framed ((s str) (p i64) (g i64)) -> u8-vec
+  (fill s 0 (u8-vec-make (fx+ (fx+ p (len s)) (if (fx= g 0) 0 3)) g) p))
+;; s as an exact vector.
+(def- exact ((s str)) -> u8-vec (fill s 0 (u8-vec-make (len s) 0) 0))
+;; Repeat s n times.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (fx= n 0) acc (rep s (fx- n 1) (cat acc s))))
+;; Every slot in i..n holds want.
+(def- slots ((name str) (m &i64-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0 (progn (eqn name (i64-vec-ref m i) want) (slots name m (fx+ i 1) n want))))
+;; Every byte in i..n holds want.
+(def- canary ((name str) (b &u8-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0 (progn (eqn name (u8-vec-ref b i) want) (canary name b (fx+ i 1) n want))))
+;; b[p..) starts with s.
+(def- same ((name str) (b &u8-vec) (p i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) 0
+    (progn (eqn (cat name " byte " (str i) " of " s) (u8-vec-ref b (fx+ p i)) (byte s i)) (same name b p s (fx+ i 1)))))
+
+;; Walk hops until rc is not 0. Checks the final rc and next position, returns the count.
+(def- walk ((name str) (b &u8-vec) (pos i64) (end i64) (f i64) (mp i64) (rc i64) (off i64)
+            (n i64) (o !i64-vec)) -> i64
+  (let (((h !i64-vec) (ps/ps-next-hop-into b pos end f mp o)))
+    (if (fx= (i64-vec-ref h 15) 0) (walk name b (i64-vec-ref h 14) end f mp rc off (fx+ n 1) h)
+      (progn (eqn (cat name " walk rc") (i64-vec-ref h 15) rc) (eqn (cat name " walk off") (i64-vec-ref h 14) off)
+        (eqn "walk cleared" (fx+ (fx+ (i64-vec-ref h 0) (i64-vec-ref h 4)) (i64-vec-ref h 7)) -3)
+        (eqn "walk cleared 2" (fx+ (fx+ (i64-vec-ref h 9) (i64-vec-ref h 11)) (i64-vec-ref h 6)) -3)
+        n))))
+
+;; One refusal at offset p between g sentinels, through every entry point that can see it.
+(def- bad-at ((s str) (p i64) (g i64) (f i64) (ml i64) (mh i64) (mp i64) (rc i64) (off i64)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (at (if (fx< off 0) -1 (fx+ p off)))
+         ((m !i64-vec) (ps/ps-validate-into b p e f ml mh mp (i64-vec-make 14 77))))
+    (progn (eqn (cat "rc of " s) (ps/ps-meta-rc m) rc) (eqn (cat "offset of " s) (ps/ps-meta-err-off m) at)
+      (eqn "raw offset" (i64-vec-ref m 1) at) (slots "error counts" m 2 10 0) (eqn "error first off" (i64-vec-ref m 10) -1) (eqn "error first len" (i64-vec-ref m 11) 0)
+      (slots "meta tail" m 12 14 77)
+      (eqn "check" (ps/ps-check b p e f ml mh mp) rc)
+      (eqn "size" (ps/ps-canonical-size b p e f ml mh mp) rc)
+      (eqn "emit check" (ps/ps-emit-check b p e f ml mh mp 9 9 0) rc)
+      (canary "emit untouched" (ps/ps-emit-canonical-into b p e f ml mh mp 9 (u8-vec-make 9 170) 0) 0 9 170)
+      (if (fx< rc -3) (walk s b p e f mp rc at 0 (i64-vec-make 18 77)) 0) 0)))
+;; The refusal at start 0 and 3 before each sentinel that could extend or close the input.
+(def- bad-each ((s str) (f i64) (mh i64) (mp i64) (rc i64) (off i64) (gs (list i64))) -> i64
+  (if (null gs) 0
+    (progn (bad-at s 0 (car gs) f 999 mh mp rc off) (bad-at s 3 (car gs) f 999 mh mp rc off) (bad-each s f mh mp rc off (cdr gs)))))
+;; The refusal at the end of the buffer and before nine sentinels.
+(def- bad ((s str) (f i64) (mh i64) (mp i64) (rc i64) (off i64)) -> i64
+  (bad-each s f mh mp rc off (list 0 255 49 34 44 58 59 61 63 42)))
+;; Common refusal with room for every hop and the default params.
+(def- no ((s str) (f i64) (rc i64) (off i64)) -> i64 (bad s f 99 32 rc off))
+
+;; Emit into a window with one spare byte on each side, then check exact fit and refusals.
+(def- emits ((b &u8-vec) (p i64) (e i64) (f i64) (want str)) -> i64
+  (let* ((n (len want))
+         (size (ps/ps-canonical-size b p e f 999 99 32))
+         ((d !u8-vec) (ps/ps-emit-canonical-into b p e f 999 99 32 n (u8-vec-make (fx+ n 2) 170) 1))
+         ((x !u8-vec) (ps/ps-emit-canonical-into b p e f 999 99 32 n (u8-vec-make n 170) 0))
+         ((r !u8-vec) (ps/ps-emit-canonical-into b p e f 999 99 32 n (u8-vec-make n 170) 1))
+         ((w !u8-vec) (ps/ps-emit-canonical-into b p e f 999 99 32 (fx+ n 1) (u8-vec-make (fx+ n 1) 170) 0)))
+    (progn (eqn (cat "size of " want) size n)
+      (eqn "check of size" (ps/ps-emit-check b p e f 999 99 32 n n 0) n)
+      (eqn "left canary" (u8-vec-ref d 0) 170) (eqn "right canary" (u8-vec-ref d (fx+ n 1)) 170)
+      (same "emit" d 1 want 0) (same "exact fit" x 0 want 0)
+      (if (fx= n 0) 0 (progn (canary "room - 1" r 0 n 170) (canary "wrong size" w 0 (fx+ n 1) 170))))))
+;; One accepted value: all twelve slots, canonical form, iteration, and the canonical
+;; form is a fixed point with the same counts.
+(def- good-at ((s str) (p i64) (g i64) (f i64) (hc i64) (pc i64) (we i64) (wn i64) (wp i64)
+               (wr i64) (wd i64) (fo i64) (fl i64) (canon str)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (n (len canon))
+         ((m !i64-vec) (ps/ps-validate-into b p e f (len s) hc 32 (i64-vec-make 14 77)))
+         ((c !i64-vec) (ps/ps-validate-into (framed canon 2 g) 2 (fx+ 2 n) f n hc 32 (ps/ps-meta-new))))
+    (progn (eqn (cat "rc of " s) (ps/ps-meta-rc m) 0) (eqn "err off" (i64-vec-ref m 1) -1)
+      (eqn (cat "hops of " s) (ps/ps-meta-hop-count m) hc) (eqn "params" (ps/ps-meta-param-count m) pc)
+      (eqn "with error" (ps/ps-meta-with-error m) we) (eqn "with next-hop" (ps/ps-meta-with-next-hop m) wn)
+      (eqn "with next-proto" (ps/ps-meta-with-next-proto m) wp) (eqn "with recv" (ps/ps-meta-with-recv-status m) wr)
+      (eqn "with details" (ps/ps-meta-with-details m) wd) (eqn (cat "canon len of " s) (ps/ps-meta-canon-len m) n)
+      (eqn "first off" (ps/ps-meta-first-name-off m) (if (fx< fo 0) -1 (fx+ p fo)))
+      (eqn "first len" (ps/ps-meta-first-name-len m) fl)
+      (slots "meta tail" m 12 14 77)
+      (eqn "check" (ps/ps-check b p e f (len s) hc 32) 0)
+      (emits b p e f canon)
+      (eqn "iterated hops" (walk s b p e f 32 1 (fx+ e 1) 0 (i64-vec-make 18 77)) hc)
+      (eqn (cat "canonical rc of " s) (ps/ps-meta-rc c) 0)
+      (eqn "canonical size" (ps/ps-meta-canon-len c) n) (eqn "canonical params" (ps/ps-meta-param-count c) pc)
+      (eqn "canonical with error" (ps/ps-meta-with-error c) we) (eqn "canonical with next-hop" (ps/ps-meta-with-next-hop c) wn)
+      (eqn "canonical with next-proto" (ps/ps-meta-with-next-proto c) wp) (eqn "canonical with recv" (ps/ps-meta-with-recv-status c) wr)
+      (eqn "canonical with details" (ps/ps-meta-with-details c) wd))))
+;; The accepted value before each sentinel that could extend it, at several starts.
+(def- good ((s str) (f i64) (hc i64) (pc i64) (we i64) (wn i64) (wp i64) (wr i64) (wd i64)
+            (fo i64) (fl i64) (canon str)) -> i64
+  (progn (good-at s 0 0 f hc pc we wn wp wr wd fo fl canon) (good-at s 0 255 f hc pc we wn wp wr wd fo fl canon)
+    (good-at s 3 49 f hc pc we wn wp wr wd fo fl canon) (good-at s 1 58 f hc pc we wn wp wr wd fo fl canon)
+    (good-at s 5 59 f hc pc we wn wp wr wd fo fl canon) (good-at s 2 61 f hc pc we wn wp wr wd fo fl canon)
+    (good-at s 1 63 f hc pc we wn wp wr wd fo fl canon) (good-at s 4 32 f hc pc we wn wp wr wd fo fl canon)))
+
+;; Accepted grammar, policy and projection vectors.
+(def- accepted () -> i64
+  (progn
+    (good "\"fred\"" 0 1 0 0 0 0 0 0 0 6 "\"fred\"")
+    (good "fred" 0 1 0 0 0 0 0 0 0 4 "fred")
+    (good "*a:b/c" 0 1 0 0 0 0 0 0 0 6 "*a:b/c")
+    (good "\"a b\"" 0 1 0 0 0 0 0 0 0 5 "\"a b\"")
+    (good "\"a\\\"b\"" 0 1 0 0 0 0 0 0 0 6 "\"a\\\"b\"")
+    (good "\"a\\\\b\"" 0 1 0 0 0 0 0 0 0 6 "\"a\\\\b\"")
+    (good "\"\"" 0 1 0 0 0 0 0 0 0 2 "\"\"")
+    (good "\"fred\";error=dns_timeout" 0 1 1 1 0 0 0 0 0 6 "\"fred\";error=dns_timeout")
+    (good "fred;next-hop=\"example.com\"" 0 1 1 0 1 0 0 0 0 4 "fred;next-hop=\"example.com\"")
+    (good "fred;next-hop=example.com" 0 1 1 0 1 0 0 0 0 4 "fred;next-hop=example.com")
+    (good "fred;next-protocol=:aGk6:" 0 1 1 0 0 1 0 0 0 4 "fred;next-protocol=:aGk6:")
+    (good "fred;next-protocol=h2" 0 1 1 0 0 1 0 0 0 4 "fred;next-protocol=h2")
+    (good "fred;received-status=502" 0 1 1 0 0 0 1 0 0 4 "fred;received-status=502")
+    (good "fred;details=\"refused\"" 0 1 1 0 0 0 0 1 0 4 "fred;details=\"refused\"")
+    (good "fred;error=dns_error;next-hop=\"x\";next-protocol=h2;received-status=100;details=\"d\";ext=1.5" 0 1 6 1 1 1 1 1 0 4
+      "fred;error=dns_error;next-hop=\"x\";next-protocol=h2;received-status=100;details=\"d\";ext=1.5")
+    (good "  \"a\";  error=dns_timeout ,  b;  x=1  " 0 2 2 1 0 0 0 0 2 3 "\"a\";error=dns_timeout, b;x=1")
+    (good "a;x=-12" 0 1 1 0 0 0 0 0 0 1 "a;x=-12")
+    (good "foo;a=1" 0 1 1 0 0 0 0 0 0 3 "foo;a=1")
+    (good "foo;  a=1" 0 1 1 0 0 0 0 0 0 3 "foo;a=1")
+    (good "a;x=:AQ==:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AQ==:")
+    (good "a;x=:AQ:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AQ:")
+    (good "a;x=:AQI=:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AQI=:")
+    (good "a;x=:AQI:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AQI:")
+    (good "a;x=:AQID:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AQID:")
+    (good "a;x=012.345" 0 1 1 0 0 0 0 0 0 1 "a;x=012.345")
+    (good "a;x=\"\"" 0 1 1 0 0 0 0 0 0 1 "a;x=\"\"")
+    (good "a;x=:AA==:" 0 1 1 0 0 0 0 0 0 1 "a;x=:AA==:")
+    (good "a;x=::" 0 1 1 0 0 0 0 0 0 1 "a;x=::")
+    (good "a;x=?0" 0 1 1 0 0 0 0 0 0 1 "a;x=?0")
+    (good "a;x=?1" 0 1 1 0 0 0 0 0 0 1 "a;x=?1")
+    (good "a;bare" 0 1 1 0 0 0 0 0 0 1 "a;bare")
+    (good "a;error=dns_timeout;error=dns_error" 0 1 2 1 0 0 0 0 0 1 "a;error=dns_timeout;error=dns_error")
+    (good "\"x\",b" 0 2 0 0 0 0 0 0 0 3 "\"x\", b")
+    (good "a, b ,c" 0 3 0 0 0 0 0 0 0 1 "a, b, c")
+    (good "a;foo-bar.baz_1=1" 0 1 1 0 0 0 0 0 0 1 "a;foo-bar.baz_1=1")
+    0))
+
+;; All 32 registry names map to their exact ids, in lenient and strict modes.
+(def- error-ids ((k i64) (names (list str))) -> i64
+  (if (null names) 0
+    (let* ((nm (car names)) (b (exact nm)) (want (fx+ k 1)))
+      (progn (eqn (cat "id of " nm) (ps/ps-error-id b 0 (len nm)) want)
+        (yes (cat "strict id of " nm) (ps/ps-valid? (exact (cat "a;error=" nm)) 0 (fx+ 8 (len nm)) 1 999 99 32))
+        (error-ids (fx+ k 1) (cdr names))))))
+(def- all-error-ids () -> i64
+  (progn (error-ids 0 (list "dns_timeout" "dns_error" "destination_not_found" "destination_unavailable"
+    "destination_ip_prohibited" "destination_ip_unroutable" "connection_refused" "connection_terminated"
+    "connection_timeout" "connection_read_timeout" "connection_write_timeout" "connection_limit_reached"
+    "tls_protocol_error" "tls_certificate_error" "tls_alert_received" "http_request_error"
+    "http_request_denied" "http_response_incomplete" "http_response_header_section_size" "http_response_header_size"
+    "http_response_body_size" "http_response_trailer_section_size" "http_response_trailer_size" "http_response_transfer_coding"
+    "http_response_content_coding" "http_response_timeout" "http_upgrade_failed" "http_protocol_error"
+    "proxy_internal_response" "proxy_internal_error" "proxy_configuration_error" "proxy_loop_detected"))
+    (eqn "unknown id" (ps/ps-error-id (exact "not_registered") 0 14) 33)
+    (eqn "empty id" (ps/ps-error-id (exact "") 0 0) 33)
+    (eqn "case id" (ps/ps-error-id (exact "DNS_TIMEOUT") 0 11) 33)
+    (yes "valid?" (ps/ps-valid? (exact "a;error=dns_timeout") 0 19 1 999 99 32))
+    (eqn "lenient unknown" (ps/ps-check (exact "a;error=nope") 0 12 0 999 99 32) 0)
+    (bad "a;error=nope" 1 99 32 -11 8)
+    (bad "a;error=Dns_Timeout" 1 99 32 -11 8)
+    (no "a;error=\"dns_timeout\"" 0 -10 8)
+    (no "a;error=502" 0 -10 8)
+    (no "a;error=1.5" 0 -10 8)
+    (no "a;error=:AA==:" 0 -10 8)
+    (no "a;error=?1" 0 -10 8)
+    (no "a;error" 0 -10 2)
+    (no "a;error=" 0 -9 8)))
+
+;; Refusals: every validator code, exact first offset, and precedence at one byte.
+(def- refused () -> i64
+  (progn
+    (bad "a,b" 0 1 32 -3 2) (bad "a" 0 0 32 -3 0) (bad "a;x=1" 0 99 0 -4 1)
+    (no "" 0 -5 0) (no "  " 0 -5 2) (no "," 0 -5 0) (no "a," 0 -5 2) (no ",a" 0 -5 0) (no "a,,b" 0 -5 2)
+    (no "1a" 0 -6 0) (no "9" 0 -6 0) (no "_a" 0 -6 0) (no "@" 0 -6 0) (no "-a" 0 -6 0) (no ".a" 0 -6 0)
+    (no "\"hi" 0 -7 3) (no "\"a\\q\"" 0 -7 3) (no "\"a\\" 0 -7 3)
+    (no "a;" 0 -8 2) (no "a;=" 0 -8 2) (no "a;E=1" 0 -8 2) (no "a;5x=1" 0 -8 2) (no "a@b" 0 -8 1) (no "\"a\"b" 0 -8 3)
+    (no "a;x=@" 0 -9 4) (no "a;x=1." 0 -9 6) (no "a;x=.1" 0 -9 4) (no "a;x=1.2345" 0 -9 9)
+    (no "a;x=1234567890123456" 0 -9 19) (no "a;x=1234567890123.0" 0 -9 17) (no "a;x=?" 0 -9 5)
+    (no "a;x=?2" 0 -9 5) (no "a;x=:ab" 0 -9 7) (no "a;x=:a-b:" 0 -9 6) (no "a;x=-" 0 -9 5)
+    (no "a;next-hop=502" 0 -10 11) (no "a;next-hop=1.5" 0 -10 11) (no "a;next-protocol=\"h2\"" 0 -10 16)
+    (no "a;next-protocol=502" 0 -10 16) (no "a;details=token" 0 -10 10) (no "a;details" 0 -10 2)
+    (no "a;next-hop" 0 -10 2) (no "a;received-status=99" 0 -10 18) (no "a;received-status=600" 0 -10 18)
+    (no "a;received-status=\"502\"" 0 -10 18) (no "a;received-status=5.5" 0 -10 18) (no "a;received-status=-100" 0 -10 18)
+    (no "a;foo=1" 4 -12 2) (no "a;foo=1;foo=2" 6 -12 2) (no "a;foo" 4 -12 2)
+    (no "a;error=dns_timeout;error=dns_error" 2 -13 20)
+    (no "a;x=1;x=2" 2 -13 6) (no "a;x=1;X=2" 2 -8 6) (no "a;error=dns_timeout;Error=dns_error" 2 -8 20)
+    (bad "a;error=dns_timeout;error=dns_timeout" 0 99 1 -4 19)
+    (no "foo ;a=1" 0 -8 4) (no "foo;\ta=1" 0 -8 4) (no "foo;a =1" 0 -8 6) (no "foo;a= 1" 0 -9 6)
+    (no "foo\t;a=1" 0 -8 4) (no "foo;a\t=1" 0 -8 6) (no "foo;a=\t1" 0 -9 6)
+    (no "a;x=:A:" 0 -9 6) (no "a;x=:A===:" 0 -9 9) (no "a;x=:A=B=:" 0 -9 6) (no "a;x=:AQ=:" 0 -9 8)
+    (no "a;x=:AR==:" 0 -9 9) (no "a;x=:AR:" 0 -9 7) (no "a;x=:AQJ=:" 0 -9 9) (no "a;x=:AQJ:" 0 -9 8)
+    (no "a;x=:AAAAA:" 0 -9 10) (no "a;x=:AB==CD:" 0 -9 7)
+    (no "foo;received-status=9999;received-status=200" 0 -10 20)
+    0))
+
+;; O(1) refusals for arguments, limits and windows, with their precedence.
+(def- arguments () -> i64
+  (let ((b (framed "a;error=dns_timeout" 2 255)) (top 1152921504606846975) (low -1152921504606846976))
+    (progn
+      (bad-at "@" 0 255 0 0 99 32 -2 0) (bad-at "@" 0 255 8 0 99 32 -1 -1) (bad-at "@" 0 255 -1 99 99 32 -1 -1)
+      (bad-at "@" 0 255 0 -1 99 32 -1 -1) (bad-at "@" 0 255 0 99 -1 32 -1 -1) (bad-at "@" 0 255 0 99 99 33 -1 -1)
+      (bad-at "@" 0 255 0 99 99 -1 -1 -1) (bad-at "@" 0 255 top 99 99 32 -1 -1)
+      (eqn "max fixnum limits" (ps/ps-check b 2 20 0 1152921504606846975 1152921504606846975 32) 0)
+      (eqn "exact max-len" (ps/ps-check b 2 20 0 18 99 32) 0)
+      (eqn "start < 0" (ps/ps-check b -1 20 0 99 99 32) -1) (eqn "end > len" (ps/ps-check b 2 25 0 99 99 32) -1)
+      (eqn "start > end" (ps/ps-check b 20 19 0 99 99 32) -1)
+      (eqn "start -2^60" (ps/ps-check b low 20 0 99 99 32) -1) (eqn "end -2^60" (ps/ps-check b 2 low 0 99 99 32) -1)
+      (eqn "start max" (ps/ps-check b top 20 0 99 99 32) -1) (eqn "end max" (ps/ps-check b 2 top 0 99 99 32) -1)
+      (eqn "limits -2^60" (ps/ps-check b 2 20 0 low 99 32) -1) (eqn "hops -2^60" (ps/ps-check b 2 20 0 99 low 32) -1)
+      (eqn "params -2^60" (ps/ps-check b 2 20 0 99 99 low) -1) (eqn "flags -2^60" (ps/ps-check b 2 20 low 99 99 32) -1)
+      (eqn "size max" (ps/ps-emit-check b 2 20 0 99 99 32 top 30 0) -14) (eqn "wp max" (ps/ps-emit-check b 2 20 0 99 99 32 18 30 top) -1)
+      (eqn "wp < 0" (ps/ps-emit-check b 2 20 0 99 99 32 18 30 -1) -1) (eqn "wp > dlen" (ps/ps-emit-check b 2 20 0 99 99 32 0 30 31) -1)
+      (eqn "wp = dlen" (ps/ps-emit-check b 2 20 0 99 99 32 18 30 30) -14)
+      (eqn "exact fit" (ps/ps-emit-check b 2 20 0 99 99 32 18 30 12) 18) (eqn "room - 1" (ps/ps-emit-check b 2 20 0 99 99 32 18 30 13) -14)
+      (eqn "size < 0" (ps/ps-emit-check b 2 20 0 99 99 32 -1 30 0) -1) (eqn "size - 1" (ps/ps-emit-check b 2 20 0 99 99 32 17 30 0) -1)
+      (eqn "size + 1" (ps/ps-emit-check b 2 20 0 99 99 32 19 30 0) -1) (eqn "dlen < 0" (ps/ps-emit-check b 2 20 0 99 99 32 18 -1 -1) -1)
+      (eqn "room before scan" (ps/ps-emit-check b 2 19 0 99 99 32 18 17 0) -14) (eqn "max-len before room" (ps/ps-emit-check b 2 20 0 5 99 32 18 17 0) -2)
+      (canary "emit wp < 0" (ps/ps-emit-canonical-into b 2 20 0 99 99 32 18 (u8-vec-make 30 170) -1) 0 30 170)
+      (canary "emit wp > len" (ps/ps-emit-canonical-into b 2 20 0 99 99 32 18 (u8-vec-make 30 170) 31) 0 30 170)
+      (eqn "default params" (ps/ps-default-max-params) 32) (eqn "meta len" (ps/ps-meta-len) 12)
+      (eqn "hop len" (ps/ps-hop-len) 16) (yes "none" (ps/ps-valid? b 2 20 0 99 99 32))
+      (yes "not valid?" (not (ps/ps-valid? b 2 4 0 99 99 32))) (eqn "validate" (ps/ps-validate b 2 4 0 99 99 32) -8)
+      (walk "hop pos max" b top 20 0 32 -1 -1 0 (i64-vec-make 18 77)) (walk "hop pos -2^60" b low 20 0 32 -1 -1 0 (i64-vec-make 18 77))
+      (slots "short hop" (ps/ps-next-hop-into b 2 20 0 32 (i64-vec-make 15 77)) 0 15 77)
+      (walk "hop start > end + 1" b 22 20 0 32 -1 -1 0 (i64-vec-make 18 77)) (walk "hop start < 0" b -1 20 0 32 -1 -1 0 (i64-vec-make 18 77))
+      (walk "hop end > len" b 2 25 0 32 -1 -1 0 (i64-vec-make 18 77)) (walk "hop end + 1 > len" b 26 25 0 32 -1 -1 0 (i64-vec-make 18 77))
+      (walk "hop flags" b 2 20 8 32 -1 -1 0 (i64-vec-make 18 77)) (walk "hop params" b 2 20 0 33 -1 -1 0 (i64-vec-make 18 77))
+      (walk "done flags" b 21 20 8 32 -1 -1 0 (i64-vec-make 18 77)) (walk "done" b 21 20 0 32 1 21 0 (i64-vec-make 18 77)))))
+;; Every vector shorter than 12 is untouched, and its accessors read -1.
+(def- short-meta ((n i64)) -> i64
+  (if (fx= n 12) 0
+    (let (((m !i64-vec) (ps/ps-validate-into (exact "a") 0 1 0 9 9 32 (i64-vec-make n 0))))
+      (progn (slots "short meta" m 0 n 0) (accessors m 0 -1) (short-meta (fx+ n 1))))))
+;; Metadata accessor k.
+(def- accessor ((k i64) (m &i64-vec)) -> i64
+  (case k (0 (ps/ps-meta-rc m)) (1 (ps/ps-meta-err-off m)) (2 (ps/ps-meta-hop-count m)) (3 (ps/ps-meta-param-count m))
+    (4 (ps/ps-meta-with-error m)) (5 (ps/ps-meta-with-next-hop m)) (6 (ps/ps-meta-with-next-proto m))
+    (7 (ps/ps-meta-with-recv-status m)) (8 (ps/ps-meta-with-details m)) (9 (ps/ps-meta-canon-len m))
+    (10 (ps/ps-meta-first-name-off m)) (else (ps/ps-meta-first-name-len m))))
+;; All accessors from k read want.
+(def- accessors ((m &i64-vec) (k i64) (want i64)) -> i64
+  (if (fx= k 12) 0 (progn (eqn (cat "accessor " (str k)) (accessor k m) want) (accessors m (fx+ k 1) want))))
+;; Raw slot contents: only a fixnum in range is returned; rc is stricter.
+(def- raw-slots () -> i64
+  (progn (accessors (i64-vec-make 12 9223372036854775807) 0 -1) (accessors (i64-vec-make 12 -9223372036854775808) 0 -1)
+    (accessors (i64-vec-make 12 1152921504606846976) 0 -1) (accessors (i64-vec-make 12 -1152921504606846977) 0 -1)
+    (eqn "rc -15" (ps/ps-meta-rc (i64-vec-make 12 -15)) -1) (accessors (i64-vec-make 12 -15) 1 -15)
+    (accessors (i64-vec-make 12 0) 0 0) (accessors (i64-vec-make 12 -1) 0 -1)
+    (eqn "rc max" (ps/ps-meta-rc (i64-vec-make 12 1152921504606846975)) -1) (accessors (i64-vec-make 12 1152921504606846975) 1 1152921504606846975)
+    (eqn "rc -14" (ps/ps-meta-rc (i64-vec-make 12 -14)) -14) (eqn "rc -2" (ps/ps-meta-rc (i64-vec-make 12 -2)) -2)
+    (eqn "rc 1" (ps/ps-meta-rc (i64-vec-make 12 1)) -1)))
+;; Hop accessor k.
+(def- hop-accessor ((k i64) (o &i64-vec)) -> i64
+  (case k (15 (ps/ps-hop-rc o)) (14 (ps/ps-hop-next o)) (0 (ps/ps-hop-name-off o)) (1 (ps/ps-hop-name-len o))
+    (2 (ps/ps-hop-name-str o)) (3 (ps/ps-hop-error-id o)) (4 (ps/ps-hop-error-off o)) (5 (ps/ps-hop-error-len o))
+    (6 (ps/ps-hop-recv-status o)) (7 (ps/ps-hop-next-hop-off o)) (8 (ps/ps-hop-next-hop-len o))
+    (9 (ps/ps-hop-next-proto-off o)) (10 (ps/ps-hop-next-proto-len o)) (11 (ps/ps-hop-details-off o))
+    (12 (ps/ps-hop-details-len o)) (else (ps/ps-hop-param-count o))))
+;; All hop accessors from k read want.
+(def- hop-accessors ((o &i64-vec) (k i64) (want i64)) -> i64
+  (if (fx= k 16) 0 (progn (eqn (cat "hop accessor " (str k)) (hop-accessor k o) want) (hop-accessors o (fx+ k 1) want))))
+;; Slots 0..14 of a hop that reads want.
+(def- hop-accessors14 ((o &i64-vec) (k i64) (want i64)) -> i64
+  (if (fx= k 15) 0 (progn (eqn (cat "hop accessor " (str k)) (hop-accessor k o) want) (hop-accessors14 o (fx+ k 1) want))))
+;; Raw hop slots: rc accepts 0 and 1, everything else in range passes through.
+(def- raw-hops () -> i64
+  (progn (hop-accessors (i64-vec-make 16 9223372036854775807) 0 -1) (hop-accessors (i64-vec-make 16 -9223372036854775808) 0 -1)
+    (hop-accessors (i64-vec-make 16 1152921504606846976) 0 -1)
+    (hop-accessors14 (i64-vec-make 16 5) 0 5) (eqn "hop rc 5" (ps/ps-hop-rc (i64-vec-make 16 5)) -1)
+    (hop-accessors (i64-vec-make 16 -1) 0 -1)
+    (eqn "hop rc 1" (ps/ps-hop-rc (i64-vec-set (i64-vec-make 16 7) 15 1)) 1) (eqn "hop ref" (ps/ps-hop-ref (i64-vec-make 16 9) 3) 9)))
+;; One vector reused for a rich value, a refusal, a plain value and phase two.
+(def- reuse () -> i64
+  (let* ((s "\"x\";error=dns_timeout;next-hop=\"y\";details=\"d\"") (b (exact s)) ((m !i64-vec) (ps/ps-validate-into b 0 (len s) 0 99 9 32 (ps/ps-meta-new)))
+         (_rich (eqn "rich params" (ps/ps-meta-param-count m) 3)) ((r !i64-vec) (ps/ps-validate-into b 0 2 0 99 9 32 m))
+         (_err (progn (eqn "reuse rc" (ps/ps-meta-rc r) -7) (slots "reuse error" r 2 10 0)))
+         ((p !i64-vec) (ps/ps-validate-into (exact "a") 0 1 0 99 9 32 r))
+         (_ok (progn (eqn "reuse ok" (ps/ps-meta-rc p) 0) (eqn "reuse off" (i64-vec-ref p 1) -1) (eqn "reuse hops" (i64-vec-ref p 2) 1)
+                (slots "reuse params" p 3 9 0) (eqn "reuse canon" (i64-vec-ref p 9) 1))))
+    (eqn "reuse names" (fx+ (ps/ps-meta-first-name-off p) (ps/ps-meta-first-name-len p)) 1)))
+
+;; Expect one hop with these sixteen slots, relative to p.
+(def- hop-is ((b &u8-vec) (p i64) (pos i64) (e i64) (f i64) (w &i64-vec) (o !i64-vec)) -> !i64-vec
+  (let (((h !i64-vec) (ps/ps-next-hop-into b pos e f 32 o)))
+    (progn (hop-slots h w p 0) h)))
+;; Offsets move with p, and -1 stays.
+(def- hop-slots ((h &i64-vec) (w &i64-vec) (p i64) (i i64)) -> i64
+  (if (fx= i 16) 0
+    (let ((x (i64-vec-ref w i)))
+      (progn (eqn (cat "hop slot " (str i)) (i64-vec-ref h i) (if (and (fx>= x 0) (or (fx= i 0) (fx= i 4) (fx= i 7) (fx= i 9) (fx= i 11) (fx= i 14))) (fx+ p x) x)) (hop-slots h w p (fx+ i 1))))))
+;; Sixteen slots as a vector.
+(def- sixteen ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)
+              (n1 i64) (n2 i64) (n3 i64) (n4 i64) (n5 i64) (n6 i64) (n7 i64) (n8 i64)) -> i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 a) 1 b) 2 c) 3 d) 4 e) 5 f) 6 g) 7 h) 8 n1) 9 n2) 10 n3) 11 n4) 12 n5) 13 n6) 14 n7) 15 n8))
+;; Exact iterator spans, positions and refusal of a trailing comma by the preceding call.
+(def- hops ((p i64)) -> i64
+  (let* ((s "\"fred\";error=dns_timeout;next-hop=\"example.com\";next-protocol=:aGk6:;received-status=502;details=\"refused\", b;x=1") (b (framed s p 120)) (e (fx+ p (len s)))
+         ((h1 !i64-vec) (hop-is b p p e 0 (sixteen 0 6 1 1 13 11 502 34 13 62 6 97 9 5 108 0) (i64-vec-make 18 77)))
+         (_c1 (progn (eqn "hop name" (ps/ps-hop-name-off h1) p) (eqn "hop err id" (ps/ps-hop-error-id h1) 1)
+                (eqn "hop recv" (ps/ps-hop-recv-status h1) 502) (eqn "hop err off" (ps/ps-hop-error-off h1) (fx+ p 13))
+                (eqn "hop err len" (ps/ps-hop-error-len h1) 11) (eqn "hop next-hop len" (ps/ps-hop-next-hop-len h1) 13)
+                (eqn "hop next-proto len" (ps/ps-hop-next-proto-len h1) 6) (eqn "hop details len" (ps/ps-hop-details-len h1) 9)
+                (eqn "hop name str" (ps/ps-hop-name-str h1) 1) (eqn "hop params" (ps/ps-hop-param-count h1) 5)))
+         ((h2 !i64-vec) (hop-is b p (i64-vec-ref h1 14) e 0 (sixteen 108 1 0 0 -1 0 -1 -1 0 -1 0 -1 0 1 114 0) h1))
+         ((h3 !i64-vec) (ps/ps-next-hop-into b (i64-vec-ref h2 14) e 0 32 h2))
+         (t (framed "a,b," p 120)) (te (fx+ p 4))
+         ((h4 !i64-vec) (hop-is t p p te 0 (sixteen 0 1 0 0 -1 0 -1 -1 0 -1 0 -1 0 0 2 0) (i64-vec-make 18 77)))
+         ((h5 !i64-vec) (hop-is t p (fx+ p 2) (fx+ p 3) 0 (sixteen 2 1 0 0 -1 0 -1 -1 0 -1 0 -1 0 0 4 0) h4)))
+    (progn (eqn "exhausted" (i64-vec-ref h3 15) 1) (eqn "exhausted next" (i64-vec-ref h3 14) (fx+ e 1))
+      (eqn "hop short end" (i64-vec-ref h5 14) (fx+ p 4))
+      (walk "trailing comma" t (fx+ p 2) (fx+ p 4) 0 32 -5 (fx+ p 4) 0 (i64-vec-make 18 77)))))
+
+;; RFC 9110 token bytes plus ":" and "/", listed independently of the codec.
+(def- tokcont? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+    (case c ((33 35 36 37 38 39 42 43 45 46 47 58 94 95 96 124 126) t) (else nil))))
+;; First token byte.
+(def- tokfirst? ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 42)))
+;; Key bytes.
+(def- keycont? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122))
+    (case c ((42 45 46 95) t) (else nil))))
+;; Base64 bytes.
+(def- b64? ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (case c ((43 47 61) t) (else nil))))
+;; Digits.
+(def- dig? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+;; Space or tab.
+(def- ws? ((c i64)) -> bool (or (fx= c 9) (fx= c 32)))
+;; Status of s after its byte i becomes c, with the offset checked on a refusal.
+(def- hole ((s str) (i i64) (c i64) (f i64) (rc i64) (off i64)) -> i64
+  (let* (((b !u8-vec) (fill s 0 (u8-vec-make (fx+ (len s) 3) 255) 2)) ((w !u8-vec) (u8-vec-set b (fx+ i 2) c))
+         ((m !i64-vec) (ps/ps-validate-into w 2 (fx+ 2 (len s)) f 999 99 32 (ps/ps-meta-new))))
+    (progn (eqn (cat "byte " (str c) " in " s) (ps/ps-meta-rc m) rc) (eqn (cat "offset of byte " (str c) " in " s) (ps/ps-meta-err-off m) (if (fx< rc 0) (fx+ 2 off) -1)))))
+;; All 256 bytes in each lexical position.
+(def- byte-sweep ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (progn
+      (hole "?" 0 c 0 (cond ((fx= c 34) -7) ((fx= c 44) -5) ((ws? c) -5) ((tokfirst? c) 0) (t -6)) (if (or (fx= c 34) (ws? c)) 1 0))
+      (hole "a?" 1 c 0 (cond ((ws? c) 0) ((tokcont? c) 0) ((fx= c 44) -5) (t -8)) (cond ((ws? c) 0) ((tokcont? c) 0) ((fx= c 44) 2) ((fx= c 59) 2) (t 1)))
+      (hole "\"a?b\"" 2 c 0 (cond ((fx= c 34) -8) ((fx= c 92) -7) ((and (fx>= c 32) (fx<= c 126)) 0) (t -7)) (cond ((fx= c 34) 3) ((fx= c 92) 3) ((and (fx>= c 32) (fx<= c 126)) 0) (t 2)))
+      (hole "\"a\\?b\"" 3 c 0 (if (or (fx= c 34) (fx= c 92)) 0 -7) (if (or (fx= c 34) (fx= c 92)) 0 3))
+      (hole "a;?k=1" 2 c 0 (cond ((fx= c 32) 0) ((and (fx>= c 97) (fx<= c 122)) 0) ((fx= c 42) 0) (t -8)) (if (fx= c 32) 0 2))
+      (hole "a;k?x=1" 3 c 0 (cond ((keycont? c) 0) ((fx= c 59) 0) (t -8)) (cond ((keycont? c) 0) ((fx= c 59) 0) ((fx= c 61) 5) ((fx= c 44) 5) ((ws? c) 4) (t 3)))
+      (hole "a;x=1?2" 5 c 0 (cond ((dig? c) 0) ((fx= c 46) 0) ((fx= c 44) -6) (t -8)) (cond ((dig? c) 0) ((fx= c 46) 0) ((fx= c 59) 6) ((fx= c 44) 6) ((ws? c) 6) (t 5)))
+      (hole "a;x=1.2?3" 7 c 0 (cond ((dig? c) 0) ((fx= c 44) -6) (t -8)) (cond ((dig? c) 0) ((fx= c 59) 8) ((fx= c 44) 8) ((ws? c) 8) (t 7)))
+      (hole "a;x=:ab?d:" 7 c 0 (cond ((and (b64? c) (not (fx= c 61))) 0) ((fx= c 61) -9) ((fx= c 58) -9) (t -9)) (cond ((and (b64? c) (not (fx= c 61))) 0) ((fx= c 61) 7) ((fx= c 58) 7) (t 7)))
+      (hole "a;x=?1?" 5 c 0 (if (or (fx= c 48) (fx= c 49)) -8 -9) (if (or (fx= c 48) (fx= c 49)) 6 5))
+      (byte-sweep (fx+ c 1)))))
+;; Status of s alone.
+(def- rc-of ((s str) (f i64)) -> i64 (ps/ps-check (exact s) 0 (len s) f 999 99 32))
+;; Every received-status 0..700 and its boundary values.
+(def- status-sweep ((n i64)) -> i64
+  (if (fx= n 700) 0
+    (progn (eqn (cat "status " (str n)) (rc-of (cat "a;received-status=" (str n)) 0) (if (and (fx>= n 100) (fx<= n 599)) 0 -10))
+      (status-sweep (fx+ n 1)))))
+;; Every integer width up to 16 digits, leading zeros included.
+(def- int-sweep ((n i64)) -> i64
+  (if (fx= n 16) 0
+    (let ((ok (and (fx> n 0) (fx<= n 15))))
+      (progn (eqn (cat "int width " (str n)) (rc-of (cat "a;x=" (rep "9" n "") ";e=1") 0) (if ok 0 -9))
+        (eqn (cat "neg int width " (str n)) (rc-of (cat "a;x=-" (rep "9" n "") ";e=1") 0) (if ok 0 -9))
+        (int-sweep (fx+ n 1))))))
+;; Parameter-count boundaries around the hard cap.
+(def- param-caps () -> i64
+  (progn (good (cat "a" (rep ";k=1" 32 "")) 0 1 32 0 0 0 0 0 0 1 (cat "a" (rep ";k=1" 32 "")))
+    (bad (cat "a" (rep ";k=1" 33 "")) 0 99 32 -4 129)
+    (bad "a;k=1" 0 99 0 -4 1) (good "a;k=1" 0 1 1 0 0 0 0 0 0 1 "a;k=1")
+    (eqn "32 ok" (rc-of (cat "a" (rep ";k=1" 32 "")) 0) 0)
+    (eqn "33 refused" (rc-of (cat "a" (rep ";k=1" 33 "")) 0) -4)))
+
+;; n copies of "a;x=1," in b.
+(def- hop-fill ((b !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b (hop-fill (fill "a;x=1," 0 b (fx* i 6)) (fx+ i 1) n)))
+;; 5000 hops that would overflow a small stack if any loop called another back.
+(def- stress () -> i64
+  (let* ((n 5000) (b (hop-fill (u8-vec-make 30000 0) 0 n)) (e 29999) (blank (u8-vec-make 30000 32)) (commas (u8-vec-make 30000 44))
+         ((m !i64-vec) (ps/ps-validate-into b 0 e 0 30000 n 32 (ps/ps-meta-new))) (size (ps/ps-canonical-size b 0 e 0 30000 n 32))
+         ((d !u8-vec) (ps/ps-emit-canonical-into b 0 e 0 30000 n 32 size (u8-vec-make size 170) 0)))
+    (progn (eqn "stress rc" (ps/ps-meta-rc m) 0) (eqn "stress hops" (ps/ps-meta-hop-count m) n) (eqn "stress params" (ps/ps-meta-param-count m) n)
+      (eqn "stress first" (ps/ps-meta-first-name-off m) 0) (eqn "stress size" size 34998) (eqn "stress canon" (ps/ps-meta-canon-len m) size)
+      (eqn "stress walk" (walk "stress" b 0 e 0 32 1 30000 0 (i64-vec-make 18 77)) n) (eqn "stress limit" (ps/ps-check b 0 e 0 30000 4999 32) -3)
+      (same "stress first bytes" d 0 "a;x=1, a;x=1" 0) (same "stress last" d 34993 "a;x=1" 0)
+      (eqn "stress blank" (ps/ps-check blank 0 30000 0 30000 n 32) -5) (eqn "stress commas" (ps/ps-check commas 0 30000 0 30000 n 32) -5))))
+;; n refusals of a 1 MiB value: a scan before any of them would read many gigabytes.
+(def- refuse-loop ((b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) (progn (eqn "refused" (ps/ps-meta-rc m) -2) (canary "refused emit" d 0 8 170))
+    (progn (eqn "refused room" (ps/ps-emit-check b 0 1048576 0 1048576 9 32 1048576 8 0) -14)
+      (refuse-loop b (fx- n 1) (ps/ps-validate-into b 0 1048576 0 8192 9 32 m) (ps/ps-emit-canonical-into b 0 1048576 0 1048576 9 32 1048576 d 0)))))
+;; 10000 rounds of O(1) refusal, also timed by the package runner.
+(def early-refusals () -> str
+  (progn (refuse-loop (fill "a " 0 (u8-vec-make 1048576 97) 0) 10000 (ps/ps-meta-new) (u8-vec-make 8 170)) "PS_EARLY_REFUSALS_OK"))
+
+;; Scale pair: validate n hops and return the marker. The runner interleaves the
+;; small and large calls so host load cannot fake the ratio.
+(def- scale-work ((n i64)) -> i64
+  (let* ((b (hop-fill (u8-vec-make (fx* n 6) 0) 0 n))
+         ((m !i64-vec) (ps/ps-validate-into b 0 (fx- (fx* n 6) 1) 0 (fx* n 6) n 32 (ps/ps-meta-new))))
+    (eqn "scale rc" (ps/ps-meta-rc m) 0)))
+(def scale-small () -> str (if (fx= (scale-work 10000) 0) "PS_SCALE_OK" "PS_SCALE_BAD"))
+(def scale-large () -> str (if (fx= (scale-work 40000) 0) "PS_SCALE_OK" "PS_SCALE_BAD"))
+
+;; n rounds over every entry point on the rich value, with forged wide slots.
+;; The three vectors are threaded through the rounds; the run proves admission.
+(def- probe-rounds ((n i64) (plant bool)) -> i64
+  (probe-loop n plant (exact "\"x\";error=dns_timeout;next-hop=\"y\";details=\"d\"") (ps/ps-meta-new) (ps/ps-hop-new)
+              (u8-vec-make 40 170) (i64-vec-make 12 1152921504606846976) (len "PROBE")
+              (len "\"x\";error=dns_timeout;next-hop=\"y\";details=\"d\"")))
+(def- probe-loop ((n i64) (plant bool) (b &u8-vec) (m !i64-vec) (h !i64-vec) (d !u8-vec) (wide !i64-vec) (p5 i64) (blen i64)) -> i64
+  (if (fx= n 0) 0
+    (let* ((_p (if plant (i64-vec-ref (i64-vec-make 12 p5) 3) p5))
+           ((m1 !i64-vec) (ps/ps-validate-into b 0 blen 0 99 9 32 m))
+           (_c (ps/ps-check b 0 5 0 99 9 32)) (_s (ps/ps-canonical-size b 0 5 0 99 9 32))
+           (_e (ps/ps-emit-check b 0 5 0 99 9 32 5 40 0)) ((d1 !u8-vec) (ps/ps-emit-canonical-into b 0 5 0 99 9 32 5 d 0))
+           ((h1 !i64-vec) (ps/ps-next-hop-into b 0 5 0 32 h)) (_id (ps/ps-error-id b 0 5)) (_msg (len (ps/ps-err-msg -9)))
+           (_slots (fx+ (ps/ps-meta-ref wide 2) (ps/ps-meta-rc wide))) (_hrc (eqn "hop rc" (ps/ps-hop-rc h1) 0))
+           (_all (eqn "meta rc" (ps/ps-meta-rc m1) 0)))
+      (probe-loop (fx- n 1) plant b m1 h1 d1 wide p5 blen))))
+;; All accessors read a forged wide value without boxing; plant shows the control.
+(def- wide-probe () -> i64-vec (i64-vec-make 12 1152921504606846976))
+;; Reuse probe with forged wide slots: the runner requires the same allocation.
+(def gc-probe ((k i64) (n i64) (plant i64)) -> i64
+  (probe-rounds n (fx= plant 1)))
+;; Every status has its own text.
+(def- messages ((rc i64) (seen str)) -> i64
+  (if (fx= rc -16) 0
+    (let ((s (ps/ps-err-msg rc))) (progn (yes "message" (and (equal (sub s 0 4) "ps: ") (not (contains-line? seen s 0)))) (messages (fx- rc 1) (cat seen s "\n"))))))
+;; True if s occurs in text at or after i.
+(def- contains-line? ((text str) (s str) (i i64)) -> bool
+  (cond ((fx> (fx+ i (len s)) (len text)) nil) ((equal (sub text i (fx+ i (len s))) s) t) (t (contains-line? text s (fx+ i 1)))))
+;; ps-error-id preflights the full span before any load; -1 on bad spans.
+(def- ps-error-id-spans () -> i64
+  (let* ((b (exact "dns_timeout")) (big (exact "XXdns_timeoutYY")) (top 1152921504606846975) (low -1152921504606846976))
+    (progn (eqn "span ok" (ps/ps-error-id b 0 11) 1) (eqn "span empty" (ps/ps-error-id b 11 11) 33)
+      (eqn "span start < 0" (ps/ps-error-id b -1 11) -1) (eqn "span end < start" (ps/ps-error-id b 5 3) -1)
+      (eqn "span end > len" (ps/ps-error-id b 0 12) -1) (eqn "span start > len" (ps/ps-error-id b 12 12) -1)
+      (eqn "span start > len 2" (ps/ps-error-id b 12 13) -1) (eqn "span neg end" (ps/ps-error-id b 0 -1) -1)
+      (eqn "span low start" (ps/ps-error-id b low 11) -1) (eqn "span top start" (ps/ps-error-id b top 11) -1)
+      (eqn "span top end" (ps/ps-error-id b 0 top) -1) (eqn "span low end" (ps/ps-error-id b 0 low) -1)
+      (eqn "span slice ok" (ps/ps-error-id big 2 13) 1) (eqn "span truncated" (ps/ps-error-id big 2 12) 33)
+      (eqn "span shifted" (ps/ps-error-id big 3 14) 33) (eqn "span out" (ps/ps-error-id big 2 100) -1)
+      (eqn "span inverted" (ps/ps-error-id big 13 2) -1) 0)))
+;; Last occurrence wins for every known parameter; every occurrence is checked.
+(def- last-wins () -> i64
+  (progn
+    (let* ((s "a;error=dns_timeout;error=dns_error") (b (exact s)) ((h !i64-vec) (ps/ps-next-hop-into b 0 (len s) 0 32 (ps/ps-hop-new))))
+      (progn (eqn "last error id" (ps/ps-hop-error-id h) 2) (eqn "last error off" (ps/ps-hop-error-off h) 26) (eqn "last error len" (ps/ps-hop-error-len h) 9)))
+    (let* ((s "a;next-hop=\"x\";next-hop=\"y\"") (b (exact s)) ((h !i64-vec) (ps/ps-next-hop-into b 0 (len s) 0 32 (ps/ps-hop-new))))
+      (progn (eqn "last next-hop off" (ps/ps-hop-next-hop-off h) 24) (eqn "last next-hop len" (ps/ps-hop-next-hop-len h) 3)))
+    (let* ((s "a;next-protocol=h2;next-protocol=h3") (b (exact s)) ((h !i64-vec) (ps/ps-next-hop-into b 0 (len s) 0 32 (ps/ps-hop-new))))
+      (progn (eqn "last proto off" (ps/ps-hop-next-proto-off h) 33) (eqn "last proto len" (ps/ps-hop-next-proto-len h) 2)))
+    (let* ((s "a;received-status=200;received-status=201") (b (exact s)) ((h !i64-vec) (ps/ps-next-hop-into b 0 (len s) 0 32 (ps/ps-hop-new))))
+      (eqn "last recv" (ps/ps-hop-recv-status h) 201))
+    (let* ((s "a;details=\"a\";details=\"b\"") (b (exact s)) ((h !i64-vec) (ps/ps-next-hop-into b 0 (len s) 0 32 (ps/ps-hop-new))))
+      (progn (eqn "last details off" (ps/ps-hop-details-off h) 22) (eqn "last details len" (ps/ps-hop-details-len h) 3)))
+    0))
+
+;; Conformance suite for every optimization mode and target.
+(def main () -> str
+  (progn (accepted) (all-error-ids) (refused) (arguments) (short-meta 0) (raw-slots) (raw-hops) (reuse) (hops 0) (hops 3)
+    (messages 0 "") (byte-sweep 0) (status-sweep 0) (int-sweep 0) (param-caps) (stress) (ps-error-id-spans) (last-wins)
+    "PROXY_STATUS_CHECKED_OK ALL_TESTS_PASSED"))

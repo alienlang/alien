@@ -1,0 +1,724 @@
+;;; RFC 9209 Proxy-Status, strict zero-GC wire codec: validator, hop iterator,
+;;; typed parameter extractor and canonical emitter. Zero imports, fixnum-only
+;;;   arithmetic, single forward pass, O(N) time and O(1) stack. Every recursive
+;;;   loop calls only itself, so compact Wasm without tail calls keeps a constant
+;;;   stack. Grammar: a non-empty comma-separated list of hops. Each hop is an
+;;;   RFC 8941 String ("..." , printable ASCII 0x20..0x7E, escapes \\ and \" only)
+;;;   or an RFC 8941 Token ((ALPHA / "*") *(tchar / ":" / "/")) followed by zero
+;;;   or more parameters ;key[=value]. Whitespace: OWS (SP/HTAB) is allowed at the
+;;;   start and end of the value and around commas. After ; only SP (0x20) is
+;;;   allowed (HTAB is refused). No SP or HTAB is allowed before ; or before or
+;;;   after =. A bare parameter is a Boolean true value.
+;;;   Parameters: error (Token, 32 IANA names below), next-hop (String or Token),
+;;;   next-protocol (Byte Sequence or Token), received-status (Integer 100..599),
+;;;   details (String). Any other key is an extension parameter whose value must
+;;;   be a valid RFC 8941 Bare Item (Integer, Decimal, String, Token, Byte
+;;;   Sequence or Boolean) in the default mode, and is refused when the
+;;;   reject-unknown-params flag is set. Duplicate keys are refused when the
+;;;   reject-duplicate flag is set; the last occurrence of each known parameter
+;;;   wins for the accessors. Every occurrence is type checked, so an invalid
+;;;   earlier value (for example received-status=9999 before
+;;;   received-status=200) is refused even when a later value is valid.
+;;;   Byte Sequence is ":" run(base64) ":" with empty allowed. '=' padding
+;;;   appears only at the end with 0, 1 or 2 '=' chars and never mid-payload.
+;;;   Without padding the payload length mod 4 is 0, 2 or 3 (1 never decodes).
+;;;   With padding the total length is a multiple of 4 (1 '=' needs payload
+;;;   mod 4 3, 2 '=' needs payload mod 4 2). Trailing pad bits must be zero
+;;;   (low 4 bits zero for payload mod 4 2, low 2 bits zero for payload mod 4
+;;;   3); non-zero pad bits are refused. Omitted padding that meets the same
+;;;   length and pad-bit rules is accepted. Decimal is 1..12 digits, ".",
+;;;   1..3 digits; Integer is 1..15 digits
+;;;   with an optional "-"; Boolean is ?0 or ?1; keys are RFC 8941 keys
+;;;   ((lcalpha / "*") *(lcalpha / DIGIT / "_" / "-" / "." / "*")).
+;;;   Flags: 0 none, 1 refuse an error token outside the 32 IANA names, 2 refuse
+;;;   duplicate keys in one hop, 4 refuse unknown keys. Bits outside 0..7 fail.
+;;;   Caps: max-len, max-hops and max-params (0..32) are nonnegative fixnums. A
+;;;   hop holds at most max-params parameters and at most 32 in any mode.
+;;;   Errors: -1 bounds, flags, limits, size or destination window; -2 max-len;
+;;;   -3 max-hops; -4 max-params; -5 empty element, empty input or trailing
+;;;   comma; -6 hop name; -7 string; -8 key or separator; -9 bare item;
+;;;   -10 typed mismatch (a bare known parameter is -10 at its key); -11 unknown
+;;;   error code; -12 unknown parameter; -13 duplicate key; -14 destination
+;;;   room. Arguments, flags and limits are checked in O(1) before any byte is
+;;;   read. The first fault from left to right wins at an absolute offset (end
+;;;   at end of input, -1 only for -1). At a parameter the order is: budget at
+;;;   ";", key syntax, duplicate, unknown key, bare item, typed check. A name
+;;;   with more than 32 parameters is refused before its value is read.
+;;;   Error IDs: 1 dns_timeout, 2 dns_error, 3 destination_not_found,
+;;;   4 destination_unavailable, 5 destination_ip_prohibited,
+;;;   6 destination_ip_unroutable, 7 connection_refused, 8 connection_terminated,
+;;;   9 connection_timeout, 10 connection_read_timeout,
+;;;   11 connection_write_timeout, 12 connection_limit_reached,
+;;;   13 tls_protocol_error, 14 tls_certificate_error, 15 tls_alert_received,
+;;;   16 http_request_error, 17 http_request_denied, 18 http_response_incomplete,
+;;;   19 http_response_header_section_size, 20 http_response_header_size,
+;;;   21 http_response_body_size, 22 http_response_trailer_section_size,
+;;;   23 http_response_trailer_size, 24 http_response_transfer_coding,
+;;;   25 http_response_content_coding, 26 http_response_timeout,
+;;;   27 http_upgrade_failed, 28 http_protocol_error, 29 proxy_internal_response,
+;;;   30 proxy_internal_error, 31 proxy_configuration_error, 32 proxy_loop_detected.
+;;;   0 means absent, 33 means an unknown token. Values match byte for byte.
+;;;   ps-error-id preflights the full [start, end) span (0 <= start <= end <=
+;;;   buffer length) before any arithmetic or load and returns -1 on an
+;;;   inverted, negative or out-of-range span. Every other public reader
+;;;   preflights its buffer, window and vectors before any load.
+;;;   Meta[0..11]: rc, error offset, hops, total params, hops with each of the
+;;;   five known parameters (error, next-hop, next-protocol, received-status,
+;;;   details), canonical length, first hop name offset and length. Each call
+;;;   resets 0..11. Slots from 12 on and vectors shorter than 12 are untouched.
+;;;   Hop[0..15]: name offset/length, name-is-string, error id and value
+;;;   offset/length, received-status, next-hop/next-protocol/details offsets and
+;;;   lengths, param count, next position, rc (0 hop, 1 exhausted). Spans are
+;;;   wire spans including quotes or colons; absent spans are offset -1, length
+;;;   0, and received-status -1. On an error or at the end every span is cleared
+;;;   and the next position is the error offset or end + 1. The next position
+;;;   after a hop is after its comma, or end + 1 after the last one. A trailing
+;;;   comma is refused by the call that returns the hop before it. Iteration
+;;;   does not apply max-len or max-hops. Returned function names start with ps-.
+;;;   Canonical form: hops joined by ", ", parameters as ;key=value with no
+;;;   spaces, name and value bytes kept verbatim. Re-scans (duplicate search,
+;;;   hop fill and emission) stay inside the already validated hop span and
+;;;   reread parameters with the same strict whitespace (SP only after ;, no
+;;;   whitespace before ; or around =) and the same bare-item bounds.
+;;;   Canonical restatement preserves validated wire bytes and only normalizes
+;;;   separation rather than full RFC semantic re-serialization. Emitters take
+;;;   the exact size from ps-canonical-size, so the window and room are refused
+;;;   in O(1) before the scan; a wrong size writes nothing. Every error leaves
+;;;   the destination untouched.
+;;;   Allocation: 0 bytes at -O1, -O2 and -Os, except ps-meta-new, ps-hop-new
+;;;   and the wrappers ps-validate and ps-valid?, which allocate one vector each.
+(module proxy_status_checked
+  (export FLAG-NONE FLAG-STRICT-KNOWN-ERROR FLAG-NO-DUPLICATES FLAG-NO-UNKNOWN-PARAMS
+          ps-default-max-params ps-meta-len ps-meta-new ps-hop-len ps-hop-new
+          ps-meta-ref ps-hop-ref ps-meta-rc ps-meta-err-off ps-meta-hop-count
+          ps-meta-param-count ps-meta-with-error ps-meta-with-next-hop
+          ps-meta-with-next-proto ps-meta-with-recv-status ps-meta-with-details
+          ps-meta-canon-len ps-meta-first-name-off ps-meta-first-name-len
+          ps-hop-rc ps-hop-next ps-hop-name-off ps-hop-name-len ps-hop-name-str
+          ps-hop-error-id ps-hop-error-off ps-hop-error-len ps-hop-recv-status
+          ps-hop-next-hop-off ps-hop-next-hop-len ps-hop-next-proto-off
+          ps-hop-next-proto-len ps-hop-details-off ps-hop-details-len ps-hop-param-count
+          ps-validate-into ps-check ps-validate ps-valid? ps-canonical-size ps-emit-check
+          ps-emit-canonical-into ps-next-hop-into ps-error-id ps-err-msg)
+
+  ;; Accept the tolerant RFC 9209 profile.
+  (def FLAG-NONE () -> i64 0)
+  ;; Refuse an error token outside the 32 IANA names.
+  (def FLAG-STRICT-KNOWN-ERROR () -> i64 1)
+  ;; Refuse a repeated key in one hop.
+  (def FLAG-NO-DUPLICATES () -> i64 2)
+  ;; Refuse a key outside the five known parameters.
+  (def FLAG-NO-UNKNOWN-PARAMS () -> i64 4)
+  ;; Hard bound on parameters per hop and the suggested default.
+  (def ps-default-max-params () -> i64 32)
+  ;; Slots used in a metadata vector.
+  (def ps-meta-len () -> i64 12)
+  ;; Allocate one reusable metadata vector.
+  (def ps-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Slots used in a hop vector.
+  (def ps-hop-len () -> i64 16)
+  ;; Allocate one reusable hop vector.
+  (def ps-hop-new () -> !i64-vec (i64-vec-make 16 -1))
+
+  ;; Raw guarded slot read over 12 metadata slots.
+  (def ps-meta-ref ((m &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len m) 12) (fx< i 0) (fx>= i 12)) -1)
+          ((u64<= (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref m i) 0))))
+             (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Raw guarded slot read over 16 hop slots.
+  (def ps-hop-ref ((o &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len o) 16) (fx< i 0) (fx>= i 16)) -1)
+          ((u64<= (u64+ (i64-vec-ref o i) 1152921504606846976) 2305843009213693951)
+           (let ((v (u64->i64 (u64+ (i64-vec-ref o i) 0))))
+             (if (fixnump v) v -1)))
+          (t -1)))
+  ;; Status 0 or -1..-14. Any other content reads as -1.
+  (def ps-meta-rc ((m &i64-vec)) -> i64
+    (let ((v (ps-meta-ref m 0)))
+      (if (or (fx= v 0) (and (fx< v 0) (fx>= v -14))) v -1)))
+  ;; Absolute error offset, or -1.
+  (def ps-meta-err-off ((m &i64-vec)) -> i64 (ps-meta-ref m 1))
+  ;; Number of hops.
+  (def ps-meta-hop-count ((m &i64-vec)) -> i64 (ps-meta-ref m 2))
+  ;; Total parameters across hops.
+  (def ps-meta-param-count ((m &i64-vec)) -> i64 (ps-meta-ref m 3))
+  ;; Hops with an error parameter.
+  (def ps-meta-with-error ((m &i64-vec)) -> i64 (ps-meta-ref m 4))
+  ;; Hops with a next-hop parameter.
+  (def ps-meta-with-next-hop ((m &i64-vec)) -> i64 (ps-meta-ref m 5))
+  ;; Hops with a next-protocol parameter.
+  (def ps-meta-with-next-proto ((m &i64-vec)) -> i64 (ps-meta-ref m 6))
+  ;; Hops with a received-status parameter.
+  (def ps-meta-with-recv-status ((m &i64-vec)) -> i64 (ps-meta-ref m 7))
+  ;; Hops with a details parameter.
+  (def ps-meta-with-details ((m &i64-vec)) -> i64 (ps-meta-ref m 8))
+  ;; Exact canonical length.
+  (def ps-meta-canon-len ((m &i64-vec)) -> i64 (ps-meta-ref m 9))
+  ;; First hop name offset, or -1.
+  (def ps-meta-first-name-off ((m &i64-vec)) -> i64 (ps-meta-ref m 10))
+  ;; First hop name length.
+  (def ps-meta-first-name-len ((m &i64-vec)) -> i64 (ps-meta-ref m 11))
+  ;; Hop rc: 0 hop, 1 exhausted, or -1..-14. Other content reads as -1.
+  (def ps-hop-rc ((o &i64-vec)) -> i64
+    (let ((v (ps-hop-ref o 15)))
+      (if (or (fx= v 0) (fx= v 1) (and (fx< v 0) (fx>= v -14))) v -1)))
+  ;; Next position, or the error offset.
+  (def ps-hop-next ((o &i64-vec)) -> i64 (ps-hop-ref o 14))
+  ;; Proxy name offset.
+  (def ps-hop-name-off ((o &i64-vec)) -> i64 (ps-hop-ref o 0))
+  ;; Proxy name length.
+  (def ps-hop-name-len ((o &i64-vec)) -> i64 (ps-hop-ref o 1))
+  ;; 1 when the name is a String, 0 when it is a Token.
+  (def ps-hop-name-str ((o &i64-vec)) -> i64 (ps-hop-ref o 2))
+  ;; Error enum id: 0 absent, 1..32 registry names, 33 unknown.
+  (def ps-hop-error-id ((o &i64-vec)) -> i64 (ps-hop-ref o 3))
+  ;; Error value offset, or -1.
+  (def ps-hop-error-off ((o &i64-vec)) -> i64 (ps-hop-ref o 4))
+  ;; Error value length.
+  (def ps-hop-error-len ((o &i64-vec)) -> i64 (ps-hop-ref o 5))
+  ;; Received status code, or -1.
+  (def ps-hop-recv-status ((o &i64-vec)) -> i64 (ps-hop-ref o 6))
+  ;; Next-hop offset, or -1.
+  (def ps-hop-next-hop-off ((o &i64-vec)) -> i64 (ps-hop-ref o 7))
+  ;; Next-hop length.
+  (def ps-hop-next-hop-len ((o &i64-vec)) -> i64 (ps-hop-ref o 8))
+  ;; Next-protocol offset, or -1.
+  (def ps-hop-next-proto-off ((o &i64-vec)) -> i64 (ps-hop-ref o 9))
+  ;; Next-protocol length.
+  (def ps-hop-next-proto-len ((o &i64-vec)) -> i64 (ps-hop-ref o 10))
+  ;; Details offset, or -1.
+  (def ps-hop-details-off ((o &i64-vec)) -> i64 (ps-hop-ref o 11))
+  ;; Details length.
+  (def ps-hop-details-len ((o &i64-vec)) -> i64 (ps-hop-ref o 12))
+  ;; Parameters in this hop.
+  (def ps-hop-param-count ((o &i64-vec)) -> i64 (ps-hop-ref o 13))
+
+  ;; Write all twelve slots. Callers have checked the length.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (hc i64) (pc i64) (we i64) (wn i64)
+                    (wp i64) (wr i64) (wd i64) (cn i64) (fo i64) (fl i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 hc) 3 pc)
+        4 we) 5 wn) 6 wp) 7 wr) 8 wd) 9 cn) 10 fo) 11 fl))
+  ;; Record an error and drop every count.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off 0 0 0 0 0 0 0 0 -1 0))
+
+  ;; True for a nonnegative fixnum, tested raw so that no i64 is boxed.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; O(1) argument test, before any subtraction or byte load.
+  (def- args? ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (mp i64)) -> bool
+    (and (size? start) (fx<= start end) (fx<= end (u8-vec-len buf))
+         (u64< flags 8) (size? ml) (size? mh) (u64< mp 33)))
+  ;; O(1) admission: 0, or -1 for bad arguments, or -2 above max-len.
+  (def- admit ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (mp i64)) -> i64
+    (cond ((not (args? buf start end flags ml mh mp)) -1)
+      ((fx> (fx- end start) ml) -2)
+      (t 0)))
+
+  ;; SP or HTAB.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; SP only (0x20), the only whitespace allowed after ;.
+  (def- sp? ((b i64)) -> bool (fx= b 32))
+  ;; ASCII digit.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII lowercase letter.
+  (def- lalpha? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+  ;; ASCII letter.
+  (def- alpha? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (lalpha? b)))
+  ;; RFC 9110 tchar minus DIGIT and ALPHA.
+  (def- punct? ((b i64)) -> bool
+    (or (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
+        (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; Byte that may continue a token.
+  (def- tok-cont? ((b i64)) -> bool
+    (or (digit? b) (alpha? b) (punct? b) (fx= b 58) (fx= b 47)))
+  ;; Byte that may continue a key.
+  (def- key-cont? ((b i64)) -> bool
+    (or (lalpha? b) (digit? b) (fx= b 95) (fx= b 45) (fx= b 46) (fx= b 42)))
+  ;; RFC 8941 base64 alphabet.
+  (def- b64? ((b i64)) -> bool
+    (or (digit? b) (alpha? b) (fx= b 43) (fx= b 47) (fx= b 61)))
+  ;; Base64 value 0..63 for a plain symbol, else -1 (= and invalid included).
+  (def- b64-val ((b i64)) -> i64
+    (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+          ((and (fx>= b 97) (fx<= b 122)) (fx+ 26 (fx- b 97)))
+          ((and (fx>= b 48) (fx<= b 57)) (fx+ 52 (fx- b 48)))
+          ((fx= b 43) 62)
+          ((fx= b 47) 63)
+          (t -1)))
+  ;; True at end of input or at a comma.
+  (def- done? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (fx= (u8-vec-ref buf i) 44)))
+  ;; First byte at or after i that is not OWS.
+  (def- skip ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (skip buf (fx+ i 1) end) i))
+  ;; First byte at or after i that is not SP.
+  (def- skip-sp ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (sp? (u8-vec-ref buf i))) (skip-sp buf (fx+ i 1) end) i))
+  ;; End of the token run that starts at i.
+  (def- token-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (tok-cont? (u8-vec-ref buf i))) (token-end buf (fx+ i 1) end) i))
+  ;; End of the key run that starts at i.
+  (def- key-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (key-cont? (u8-vec-ref buf i))) (key-end buf (fx+ i 1) end) i))
+
+  ;; Scan a string whose opening quote is at p. Returns the position after its
+  ;; closing quote and 0, or the fault and -7.
+  (def- str-end ((buf &u8-vec) (i i64) (end i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx>= i end) (values end -7)
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((fx= b 34) (values (fx+ i 1) 0))
+          ((fx= b 92)
+           (cond ((fx= (fx+ i 1) end) (values end -7))
+                 ((or (fx= (u8-vec-ref buf (fx+ i 1)) 34) (fx= (u8-vec-ref buf (fx+ i 1)) 92))
+                  (str-end buf (fx+ i 2) end))
+                 (t (values (fx+ i 1) -7))))
+          ((and (fx>= b 32) (fx<= b 126)) (str-end buf (fx+ i 1) end))
+          (t (values i -7))))))
+  ;; True when trailing pad bits for raw are zero. raw mod 4 2 needs low 4
+  ;; zero, raw mod 4 3 needs low 2 zero; raw mod 4 0 has no pad bits.
+  (def- bin-pad? ((raw i64) (v i64)) -> bool
+    (cond ((fx= (fxmod raw 4) 2) (fx= (fxand v 15) 0))
+          ((fx= (fxmod raw 4) 3) (fx= (fxand v 3) 0))
+          (t t)))
+  ;; True when a payload of length total with trailing pad pads (raw = total
+  ;; minus pad) decodes. last-val is the last non-pad value (-1 when raw is 0).
+  (def- bin-ok? ((total i64) (pad i64) (raw i64) (last-val i64)) -> bool
+    (cond ((fx> pad 2) nil)
+          ((fx> pad 0) (and (fx= (fxmod total 4) 0) (bin-pad? raw last-val)))
+          ((fx= (fxmod raw 4) 1) nil)
+          (t (bin-pad? raw last-val))))
+  ;; Scan a byte sequence whose opening colon is after p. Returns the position
+  ;; after its closing colon and 0, or the fault and -9. Decodability is
+  ;; checked: '=' only trailing, padded total %4==0, unpadded raw %4/=1, zero
+  ;; pad bits. Mid-payload '=' faults at the first '='.
+  (def- bin-end ((buf &u8-vec) (i i64) (end i64) (start i64) (pad-first i64) (last-val i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx>= i end) (values end -9))
+          ((fx= (u8-vec-ref buf i) 58)
+           (let* ((total (fx- i start)) (pad (if (fx< pad-first 0) 0 (fx- i pad-first)))
+                  (raw (fx- total pad)))
+             (if (bin-ok? total pad raw last-val) (values (fx+ i 1) 0) (values i -9))))
+          ((fx= (u8-vec-ref buf i) 61)
+           (if (fx< pad-first 0)
+             (bin-end buf (fx+ i 1) end start i last-val)
+             (bin-end buf (fx+ i 1) end start pad-first last-val)))
+          ((b64? (u8-vec-ref buf i))
+           (if (fx< pad-first 0)
+             (bin-end buf (fx+ i 1) end start pad-first (b64-val (u8-vec-ref buf i)))
+             (values pad-first -9)))
+          (t (values i -9))))
+  ;; Scan the fractional part after a decimal dot. State: digits seen n.
+  (def- frac ((buf &u8-vec) (i i64) (end i64) (n i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx>= i end) (values end (if (fx< 0 n) 0 -9)))
+          ((not (digit? (u8-vec-ref buf i))) (values i (if (fx< 0 n) 0 -9)))
+          ((fx>= n 3) (values i -9))
+          (t (frac buf (fx+ i 1) end (fx+ n 1)))))
+  ;; Scan a number from p. Returns its end, kind (1 integer, 2 decimal) and
+  ;; integer value (0 for decimals), or the fault and -9.
+  (def- num-end ((buf &u8-vec) (i i64) (end i64) (v i64) (n i64)) -> (values i64 i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx>= i end) (values i (if (fx< 0 n) 1 -9) v))
+          ((not (digit? (u8-vec-ref buf i)))
+           (cond ((fx< n 1) (values i -9 0))
+                 ((fx= (u8-vec-ref buf i) 46)
+                  (if (fx> n 12) (values i -9 0)
+                    (bind (q x) (frac buf (fx+ i 1) end 0)
+                      (values q (if (fx< x 0) x 2) 0))))
+                 (t (values i 1 v))))
+          ((fx>= n 15) (values i -9 0))
+          (t (num-end buf (fx+ i 1) end (fx+ (fx* v 10) (fx- (u8-vec-ref buf i) 48)) (fx+ n 1)))))
+  ;; Scan one bare item at p. Returns its end, kind (1 integer, 2 decimal,
+  ;; 3 string, 4 token, 5 binary, 6 boolean) and integer value, or the fault
+  ;; and -9. The fault position is where the item stops being valid.
+  (def- bare-end ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= p end) (values end -9 0))
+      (t
+       (let ((b (u8-vec-ref buf p)))
+         (cond
+           ((fx= b 34) (bind (q x) (str-end buf (fx+ p 1) end)
+                  (values q (if (fx< x 0) x 3) 0)))
+           ((fx= b 63)
+            (cond ((fx= (fx+ p 1) end) (values end -9 0))
+                  ((or (fx= (u8-vec-ref buf (fx+ p 1)) 48) (fx= (u8-vec-ref buf (fx+ p 1)) 49))
+                   (values (fx+ p 2) 6 0))
+                  (t (values (fx+ p 1) -9 0))))
+           ((fx= b 58) (bind (q x) (bin-end buf (fx+ p 1) end (fx+ p 1) -1 -1)
+                  (values q (if (fx< x 0) x 5) 0)))
+           ((or (digit? b) (fx= b 45))
+            (if (and (fx= b 45)
+                     (or (fx= (fx+ p 1) end) (not (digit? (u8-vec-ref buf (fx+ p 1))))))
+              (values (fx+ p 1) -9 0)
+              (bind (q k v) (num-end buf (if (fx= b 45) (fx+ p 1) p) end 0 0)
+                (values q
+                  k
+                  (cond
+                    ((or (fx< k 0) (fx= k 2)) v)
+                    ((fx= b 45) (fx- 0 v))
+                    (t v))))))
+           ((or (alpha? b) (fx= b 42)) (values (token-end buf p end) 4 0))
+           (t (values p -9 0)))))))
+
+  ;; True when buf[p..e) equals the literal s byte for byte.
+  (def- same? ((buf &u8-vec) (p i64) (e i64) (s str) (i i64)) -> bool
+    (requires (fx<= i (len s))) (decreases (fx- (len s) i))
+    (if (fx= i (len s)) (fx= p e)
+      (and (fx< p e) (fx= (byte s i) (u8-vec-ref buf p)) (same? buf (fx+ p 1) e s (fx+ i 1)))))
+  ;; True when buf[p..e) equals buf[q..q+(e-p)); callers force equal lengths.
+  (def- same-span? ((buf &u8-vec) (i i64) (e i64) (d i64)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) t
+      (and (fx= (u8-vec-ref buf i) (u8-vec-ref buf (fx+ i d)))
+           (same-span? buf (fx+ i 1) e d))))
+  ;; IANA error id of buf[start..end): 1..32 for a registry token, 33 for an
+  ;; unknown token, -1 for an out-of-range span. The full span is preflighted
+  ;; before any arithmetic or load.
+  (def ps-error-id ((buf &u8-vec) (start i64) (end i64)) -> i64
+    (if (and (size? start) (fx<= start end) (fx<= end (u8-vec-len buf)))
+      (let ((n (fx- end start)))
+        (cond
+        ((fx= n 9) (if (same? buf start end "dns_error" 0) 2 33))
+        ((fx= n 11) (if (same? buf start end "dns_timeout" 0) 1 33))
+        ((fx= n 18)
+         (cond
+           ((same? buf start end "connection_refused" 0) 7)
+           ((same? buf start end "connection_timeout" 0) 9)
+           ((same? buf start end "tls_protocol_error" 0) 13)
+           ((same? buf start end "tls_alert_received" 0) 15)
+           ((same? buf start end "http_request_error" 0) 16)
+           (t 33)))
+        ((fx= n 19)
+         (cond
+           ((same? buf start end "http_request_denied" 0) 17)
+           ((same? buf start end "http_upgrade_failed" 0) 27)
+           ((same? buf start end "http_protocol_error" 0) 28)
+           ((same? buf start end "proxy_loop_detected" 0) 32)
+           (t 33)))
+        ((fx= n 20) (if (same? buf start end "proxy_internal_error" 0) 30 33))
+        ((fx= n 21)
+         (cond
+           ((same? buf start end "destination_not_found" 0) 3)
+           ((same? buf start end "connection_terminated" 0) 8)
+           ((same? buf start end "tls_certificate_error" 0) 14)
+           ((same? buf start end "http_response_timeout" 0) 26)
+           (t 33)))
+        ((fx= n 23)
+         (cond
+           ((same? buf start end "destination_unavailable" 0) 4)
+           ((same? buf start end "connection_read_timeout" 0) 10)
+           ((same? buf start end "http_response_body_size" 0) 21)
+           ((same? buf start end "proxy_internal_response" 0) 29)
+           (t 33)))
+        ((fx= n 24)
+         (cond
+           ((same? buf start end "connection_write_timeout" 0) 11)
+           ((same? buf start end "connection_limit_reached" 0) 12)
+           ((same? buf start end "http_response_incomplete" 0) 18)
+           (t 33)))
+        ((fx= n 25)
+         (cond
+           ((same? buf start end "destination_ip_prohibited" 0) 5)
+           ((same? buf start end "destination_ip_unroutable" 0) 6)
+           ((same? buf start end "http_response_header_size" 0) 20)
+           ((same? buf start end "proxy_configuration_error" 0) 31)
+           (t 33)))
+        ((fx= n 26) (if (same? buf start end "http_response_trailer_size" 0) 23 33))
+        ((fx= n 28) (if (same? buf start end "http_response_content_coding" 0) 25 33))
+        ((fx= n 29) (if (same? buf start end "http_response_transfer_coding" 0) 24 33))
+        ((fx= n 33) (if (same? buf start end "http_response_header_section_size" 0) 19 33))
+        ((fx= n 34) (if (same? buf start end "http_response_trailer_section_size" 0) 22 33))
+        (t 33)))
+      -1))
+  ;; The kind of a key: 1 error, 2 next-hop, 4 next-protocol, 8 received-status,
+  ;; 16 details, 0 unknown. Lengths are distinct, so one compare follows.
+  (def- kind ((buf &u8-vec) (ns i64) (ne i64)) -> i64
+    (let ((n (fx- ne ns)))
+      (cond ((fx= n 5) (if (same? buf ns ne "error" 0) 1 0))
+            ((fx= n 8) (if (same? buf ns ne "next-hop" 0) 2 0))
+            ((fx= n 13) (if (same? buf ns ne "next-protocol" 0) 4 0))
+            ((fx= n 15) (if (same? buf ns ne "received-status" 0) 8 0))
+            ((fx= n 7) (if (same? buf ns ne "details" 0) 16 0))
+            (t 0))))
+  ;; True when buf[ns..ne) occurs as a key in the region base..stop, a run of
+  ;; already validated parameters. At most 31 earlier keys are compared.
+  (def- dup? ((buf &u8-vec) (base i64) (stop i64) (ns i64) (ne i64)) -> bool
+    (let ((semi (skip buf base stop)))
+      (if (fx= semi stop) nil
+        (let* ((ks (skip-sp buf (fx+ semi 1) stop)) (ke (key-end buf ks stop)))
+          (if (or (fx= ks ke) (and (fx= (fx- ke ks) (fx- ne ns)) (same-span? buf ks ke (fx- ns ks)))) t
+            (let ((q (if (and (fx< ke stop) (fx= (u8-vec-ref buf ke) 61))
+                         (bind (x y z) (bare-end buf (fx+ ke 1) stop) x) ke)))
+              (dup? buf q stop ns ne)))))))
+  ;; Typed check of one known value, given its bare kind kd. 0 is accepted,
+  ;; else -10 for a wrong kind or range and -11 for an unknown error token.
+  (def- typed? ((buf &u8-vec) (k i64) (vs i64) (ve i64) (kd i64) (num i64) (flags i64)) -> i64
+    (cond
+      ((fx= k 0) 0)
+      ((fx= k 1)
+       (cond ((not (fx= kd 4)) -10)
+             ((and (fx> (fxand flags 1) 0) (fx= (ps-error-id buf vs ve) 33)) -11)
+             (t 0)))
+      ((fx= k 2) (if (or (fx= kd 3) (fx= kd 4)) 0 -10))
+      ((fx= k 4) (if (or (fx= kd 5) (fx= kd 4)) 0 -10))
+      ((fx= k 8)
+       (if (or (not (fx= kd 1)) (fx< num 100) (fx> num 599)) -10 0))
+      (t (if (fx= kd 3) 0 -10))))
+  ;; Scan a hop's parameters from p to end. base is where the region started.
+  ;; Returns the stop position, canonical param bytes, seen mask, param count,
+  ;; or the fault with a negative code. The fault position precedes left to
+  ;; right: budget at ";", key, duplicate, unknown key, bare item, typed check.
+  (def- params ((buf &u8-vec) (base i64) (p i64) (end i64) (flags i64) (left i64)
+                (seen i64) (canon i64) (count i64)) -> (values i64 i64 i64 i64 i64)
+    (requires (fx<= p end)) (decreases (fx- end p))
+    (let ((s (skip buf p end)))
+      (cond
+        ((done? buf s end) (values s canon seen count 0))
+        ((not (fx= (u8-vec-ref buf s) 59)) (values s canon seen count -8))
+        ((not (fx= s p)) (values s canon seen count -8))
+        ((fx= left 0) (values s canon seen count -4))
+        (t
+         (let* ((ns (skip-sp buf (fx+ s 1) end)) (ne (key-end buf ns end)))
+           (if (or (fx= ns ne) (fx>= ns end)
+                   (not (or (lalpha? (u8-vec-ref buf ns)) (fx= (u8-vec-ref buf ns) 42))))
+             (values ns canon seen count -8)
+             (let ((k (kind buf ns ne)))
+               (cond
+                 ((and (fx> (fxand flags 2) 0) (dup? buf base s ns ne))
+                  (values ns canon seen count -13))
+                 ((and (fx= k 0) (fx> (fxand flags 4) 0))
+                  (values ns canon seen count -12))
+                 ((and (fx< ne end) (fx= (u8-vec-ref buf ne) 61))
+                  (bind (qe kd num) (bare-end buf (fx+ ne 1) end)
+                    (if (fx< kd 0) (values qe canon seen count kd)
+                      (let ((t (typed? buf k (fx+ ne 1) qe kd num flags)))
+                        (if (fx< t 0) (values (fx+ ne 1) canon seen count t)
+                          (params buf base qe end flags (fx- left 1) (fxor seen k)
+                            (fx+ canon (fx+ (fx+ 1 (fx- ne ns)) (fx+ 1 (fx- qe (fx+ ne 1)))))
+                            (fx+ count 1)))))))
+                 ((not (fx= k 0)) (values ns canon seen count -10))
+                 (t (params buf base ne end flags (fx- left 1) seen
+                      (fx+ canon (fx+ 1 (fx- ne ns))) (fx+ count 1)))))))))))
+  ;; Hop that starts at p. Returns name offset/length, name-is-string, the stop
+  ;; position, canonical length with params, seen mask, param count, or the
+  ;; fault with a negative code (offsets are then zero except the stop).
+  (def- hop ((buf &u8-vec) (p i64) (end i64) (flags i64) (mp i64))
+            -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond
+      ((and (fx< p end) (fx= (u8-vec-ref buf p) 34))
+       (bind (q x) (str-end buf (fx+ p 1) end)
+         (if (fx< x 0) (values 0 0 0 q 0 0 0 x)
+           (bind (he cn sn pn rc) (params buf q q end flags mp 0 0 0)
+             (if (fx< rc 0) (values 0 0 0 he 0 0 0 rc)
+               (values p (fx- q p) 1 he (fx+ (fx- q p) cn) sn pn 0))))))
+      ((and (fx< p end) (or (alpha? (u8-vec-ref buf p)) (fx= (u8-vec-ref buf p) 42)))
+       (let ((q (token-end buf p end)))
+         (bind (he cn sn pn rc) (params buf q q end flags mp 0 0 0)
+           (if (fx< rc 0) (values 0 0 0 he 0 0 0 rc)
+             (values p (fx- q p) 0 he (fx+ (fx- q p) cn) sn pn 0)))))
+      (t (values 0 0 0 p 0 0 0 -6))))
+  ;; Fold every hop into the metadata.
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mh i64) (mp i64)
+                       (hc i64) (pc i64) (we i64) (wn i64) (wp i64) (wr i64) (wd i64)
+                       (ct i64) (fo i64) (fl i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (cond
+        ((done? buf p end) (fail m -5 p))
+        ((fx>= hc mh) (fail m -3 p))
+        (t
+         (bind (no nl is q cn sn pn xr) (hop buf p end flags mp)
+           (if (fx< xr 0) (fail m xr q)
+             (let* ((h1 (fx+ hc 1)) (p1 (fx+ pc pn))
+                    (w1 (if (fx> (fxand sn 1) 0) (fx+ we 1) we))
+                    (n1 (if (fx> (fxand sn 2) 0) (fx+ wn 1) wn))
+                    (t1 (if (fx> (fxand sn 4) 0) (fx+ wp 1) wp))
+                    (r1 (if (fx> (fxand sn 8) 0) (fx+ wr 1) wr))
+                    (d1 (if (fx> (fxand sn 16) 0) (fx+ wd 1) wd))
+                    (c1 (fx+ (fx+ ct cn) (if (fx= hc 0) 0 2)))
+                    (fo1 (if (fx= hc 0) no fo)) (fl1 (if (fx= hc 0) nl fl)))
+               (if (fx= q end) (meta-write m 0 -1 h1 p1 w1 n1 t1 r1 d1 c1 fo1 fl1)
+                 (validate-loop buf (fx+ q 1) end flags mh mp h1 p1 w1 n1 t1 r1 d1 c1 fo1 fl1 m)))))))))
+  ;; Validate buf[start..end) into caller metadata. A short vector is untouched.
+  (def ps-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                         (max-hops i64) (max-params i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) m
+      (let ((rc (admit buf start end flags max-len max-hops max-params)))
+        (if (fx< rc 0) (fail m rc (if (fx= rc -1) -1 (fx+ start max-len)))
+          (validate-loop buf start end flags max-hops max-params 0 0 0 0 0 0 0 0 -1 0 m)))))
+  ;; Status of buf[start..end). Allocates one metadata vector.
+  (def ps-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                    (max-hops i64) (max-params i64)) -> i64
+    (ps-meta-rc (ps-validate-into buf start end flags max-len max-hops max-params (ps-meta-new))))
+  ;; True if buf[start..end) is valid. Allocates one metadata vector.
+  (def ps-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                  (max-hops i64) (max-params i64)) -> bool
+    (fx= (ps-validate buf start end flags max-len max-hops max-params) 0))
+  ;; Canonical size without metadata, or a validator code.
+  (def- size-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mh i64) (mp i64)
+                   (hc i64) (ct i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (cond ((done? buf p end) -5)
+        ((fx>= hc mh) -3)
+        (t (bind (no nl is q cn sn pn xr) (hop buf p end flags mp)
+             (if (fx< xr 0) xr
+               (let ((n1 (fx+ (fx+ ct cn) (if (fx= hc 0) 0 2))))
+                 (if (fx= q end) n1
+                   (size-loop buf (fx+ q 1) end flags mh mp (fx+ hc 1) n1)))))))))
+  ;; Admission and size in one step.
+  (def- size-of ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (mp i64)) -> i64
+    (let ((rc (admit buf start end flags ml mh mp)))
+      (if (fx< rc 0) rc (size-loop buf start end flags mh mp 0 0))))
+  ;; Exact canonical length, or a validator code.
+  (def ps-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                          (max-hops i64) (max-params i64)) -> i64
+    (size-of buf start end flags max-len max-hops max-params))
+  ;; Validator status without metadata: 0 or -1..-13.
+  (def ps-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                 (max-hops i64) (max-params i64)) -> i64
+    (let ((n (size-of buf start end flags max-len max-hops max-params))) (if (fx< n 0) n 0)))
+  ;; Shared emitter preflight. O(1): arguments and window, max-len, then room.
+  ;; Then a scan that must give exactly the size the caller passed.
+  (def- emit-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mh i64) (mp i64)
+                    (size i64) (dlen i64) (wp i64)) -> i64
+    (let ((rc (admit buf start end flags ml mh mp)))
+      (cond
+        ((not (and (size? size) (size? wp) (fx<= wp dlen))) -1)
+        ((fx< rc 0) rc)
+        ((fx> size (fx- dlen wp)) -14)
+        (t
+         (let ((n (size-loop buf start end flags mh mp 0 0)))
+           (if (or (fx< n 0) (fx= n size)) n -1))))))
+  ;; Preflight for ps-emit-canonical-into with a destination of dlen bytes.
+  (def ps-emit-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                      (max-hops i64) (max-params i64) (size i64) (dlen i64)
+                      (wp i64)) -> i64
+    (emit-check buf start end flags max-len max-hops max-params size dlen wp))
+  ;; Copy buf[i..e) to dst[wp..). The preflight has proved the room.
+  (def- copy ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) dst
+      (copy (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) buf (fx+ i 1) e)))
+  ;; Write the parameters of one hop; the preflight has proved the room.
+  (def- emit-params ((dst !u8-vec) (w i64) (buf &u8-vec) (p i64) (end i64)) -> !u8-vec
+    (requires (fx<= p end)) (decreases (fx- end p))
+    (let ((s (skip buf p end)))
+      (if (done? buf s end) dst
+        (let* ((semi s) (ns (skip-sp buf (fx+ semi 1) end)) (ne (key-end buf ns end)))
+          (if (and (fx< ne end) (fx= (u8-vec-ref buf ne) 61))
+            (bind (qe kd num) (bare-end buf (fx+ ne 1) end)
+              (let* (((d0 !u8-vec) (u8-vec-set dst w 59))
+                     ((d1 !u8-vec) (copy d0 (fx+ w 1) buf ns ne))
+                     (w1 (fx+ (fx+ w 1) (fx- ne ns)))
+                     ((d2 !u8-vec) (u8-vec-set d1 w1 61))
+                     ((d3 !u8-vec) (copy d2 (fx+ w1 1) buf (fx+ ne 1) qe)))
+                (emit-params d3 (fx+ (fx+ w1 1) (fx- qe (fx+ ne 1))) buf qe end)))
+            (emit-params (copy (u8-vec-set dst w 59) (fx+ w 1) buf ns ne) (fx+ (fx+ w 1) (fx- ne ns)) buf ne end))))))
+  ;; Write every hop of a value that passed the preflight.
+  (def- emit-loop ((dst !u8-vec) (wp i64) (buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (mp i64) (first bool)) -> !u8-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (if (fx= p end) dst
+        (bind (no nl is q cn sn pn xr) (hop buf p end flags mp)
+          (let* (((d0 !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+                 (w0 (if first wp (fx+ wp 2)))
+                 ((d1 !u8-vec) (copy d0 w0 buf p (fx+ p nl)))
+                 (w1 (fx+ w0 nl))
+                 ((d2 !u8-vec) (emit-params d1 w1 buf (fx+ p nl) q)))
+            (if (fx= q end) d2
+              (emit-loop d2 (fx+ w1 (fx- cn nl)) buf (fx+ q 1) end flags mp nil)))))))
+  ;; Emit the canonical form at dst[wp..wp+size). dst is untouched on error.
+  (def ps-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                               (max-hops i64) (max-params i64) (size i64) (dst !u8-vec)
+                               (wp i64)) -> !u8-vec
+    (if (fx< (emit-check buf start end flags max-len max-hops max-params size
+               (u8-vec-len dst) wp) 0) dst
+      (emit-loop dst wp buf start end flags max-params t)))
+  ;; Write a hop result. Slots from 16 on are untouched.
+  (def- hop-write ((o !i64-vec) (no i64) (nl i64) (is i64) (ei i64) (eo i64) (el i64)
+                   (rs i64) (nho i64) (nhl i64) (npo i64) (npl i64) (deo i64)
+                   (del i64) (pc i64) (next i64) (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 0 no) 1 nl) 2 is) 3 ei) 4 eo) 5 el) 6 rs) 7 nho) 8 nhl) 9 npo) 10 npl) 11 deo) 12 del) 13 pc) 14 next) 15 rc))
+  ;; Clear the spans on an error or at the end.
+  (def- hop-none ((o !i64-vec) (next i64) (rc i64)) -> !i64-vec
+    (hop-write o -1 0 0 0 -1 0 -1 -1 0 -1 0 -1 0 0 next rc))
+  ;; Last-occurrence span fill over one already checked hop. out holds defaults.
+  (def- hop-fill ((buf &u8-vec) (p i64) (end i64) (seen i64) (out !i64-vec)) -> !i64-vec
+    (requires (fx<= p end))
+    (decreases (fx- end p))
+    (let ((s (skip buf p end)))
+      (if (done? buf s end)
+        out
+        (let* ((semi s)
+               (ns (skip-sp buf (fx+ semi 1) end))
+               (ne (key-end buf ns end))
+               (k (kind buf ns ne)))
+          (if (and (fx< ne end) (fx= (u8-vec-ref buf ne) 61))
+            (bind (qe kd num) (bare-end buf (fx+ ne 1) end)
+              (hop-fill buf
+                qe
+                end
+                (fxor seen k)
+                (cond
+                  ((fx= k 0) out)
+                  ((fx= k 1) (i64-vec-set (i64-vec-set (i64-vec-set out 3 (ps-error-id buf (fx+ ne 1) qe)) 4 (fx+ ne 1)) 5 (fx- qe (fx+ ne 1))))
+                  ((fx= k 2) (i64-vec-set (i64-vec-set out 7 (fx+ ne 1)) 8 (fx- qe (fx+ ne 1))))
+                  ((fx= k 4) (i64-vec-set (i64-vec-set out 9 (fx+ ne 1)) 10 (fx- qe (fx+ ne 1))))
+                  ((fx= k 8) (i64-vec-set out 6 num))
+                  (t (i64-vec-set (i64-vec-set out 11 (fx+ ne 1)) 12 (fx- qe (fx+ ne 1)))))))
+            (hop-fill buf ne end seen out))))))
+  ;; Read the hop at pos, then step over its comma. Start at the value start,
+  ;; then pass the returned next position until rc is not 0. pos = end + 1 is
+  ;; exhausted. A trailing comma is refused by the call before it.
+  (def ps-next-hop-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-params i64)
+                         (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 16) out)
+      ((and (size? end) (fx<= end (u8-vec-len buf)) (fx= pos (fx+ end 1))
+            (u64< flags 8) (u64< max-params 33))
+       (hop-none out pos 1))
+      ((or (fx< pos 0) (fx> pos end) (not (size? end)) (fx> end (u8-vec-len buf))
+           (not (u64< flags 8)) (not (u64< max-params 33))) (hop-none out -1 -1))
+      (t
+       (let ((p (skip buf pos end)))
+         (if (done? buf p end) (hop-none out p -5)
+           (bind (no nl is q cn sn pn xr) (hop buf p end flags max-params)
+             (if (fx< xr 0) (hop-none out q xr)
+               (let* (((o !i64-vec) (hop-fill buf (fx+ p nl) q 0
+                                 (hop-write out no nl is 0 -1 0 -1 -1 0 -1 0 -1 0 pn -1 0)))
+                     (n (if (fx= q end) (fx+ end 1) (skip buf (fx+ q 1) end)))
+                     (stop (done? buf n end)))
+                 (if (and stop (fx< q end)) (hop-none o n -5)
+                   (i64-vec-set (i64-vec-set o 14 n) 15 0))))))))))
+  ;; Constant diagnostic text for a status code.
+  (def ps-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ps: ok")
+      (-1 "ps: bad bounds, flags, limits, size or destination window")
+      (-2 "ps: value exceeds max-len")
+      (-3 "ps: hop count exceeds max-hops")
+      (-4 "ps: parameter count exceeds max-params")
+      (-5 "ps: empty list element, empty input or trailing comma")
+      (-6 "ps: invalid hop name")
+      (-7 "ps: malformed string")
+      (-8 "ps: invalid key or separator")
+      (-9 "ps: malformed bare item")
+      (-10 "ps: typed parameter mismatch")
+      (-11 "ps: unknown error code")
+      (-12 "ps: unknown parameter")
+      (-13 "ps: duplicate parameter")
+      (-14 "ps: insufficient destination room")
+      (else "ps: unknown status"))))
