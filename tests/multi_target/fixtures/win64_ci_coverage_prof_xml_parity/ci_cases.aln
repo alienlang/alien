@@ -21,6 +21,8 @@
     (w/check "trig.make-ok2" (w/bit (cc/any-trigger-p (list "misc/zeta.md" "Makefile"))) "1")
     (w/check "trig.flow-ok" (w/bit (cc/any-trigger-p (list "misc/eta.md" ".github/workflows/multi-target.yml"))) "1")
     (w/check "trig.flow-yaml" (w/bit (cc/any-trigger-p (list "misc/eta.md" ".github/workflows/multi-target.yaml"))) "0")
+    (w/check "trig.nightly-ok" (w/bit (cc/any-trigger-p (list "misc/eta.md" ".github/workflows/nightly.yml"))) "1")
+    (w/check "trig.nightly-yaml" (w/bit (cc/any-trigger-p (list "misc/eta.md" ".github/workflows/nightly.yaml"))) "0")
     (w/check "trig.self-ok" (w/bit (cc/any-trigger-p (list "misc/theta.md" "lib/devtools/ci_coverage.aln"))) "1")
     (w/check "trig.self-bak" (w/bit (cc/any-trigger-p (list "misc/theta.md" "lib/devtools/ci_coverage.aln.bak"))) "0")
     (w/check "trig.none" (w/bit (cc/any-trigger-p (list "docs/a-alpha.md" "lib/str-alpha.aln" "Makefile.local"))) "0")
@@ -50,9 +52,36 @@
     (w/check "del.single-mlparts"
       (w/list-show (cc/push-deletion-errs (list "tools/ci/ci_ml_parts.aln") (list "base-err-1A" "base-err-2B")))
       "3|forbidden deletion of tools/ci/ci_ml_parts.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-nightly"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/ci_nightly.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/ci_nightly.aln|base-err-1A|base-err-2B")
     (w/check "del.single-self"
       (w/list-show (cc/push-deletion-errs (list "lib/devtools/ci_coverage.aln") (list "base-err-1A" "base-err-2B")))
       "3|forbidden deletion of lib/devtools/ci_coverage.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-allowlist"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/make_test_allowlist.sexp") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/make_test_allowlist.sexp|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-check"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/check_make_test_coverage.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/check_make_test_coverage.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-selftest"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/check_make_test_coverage_selftest.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/check_make_test_coverage_selftest.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-coverage"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/make_test_coverage.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/make_test_coverage.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-plan"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/make_test_plan.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/make_test_plan.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-make"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/make_test_make.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/make_test_make.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-shell"
+      (w/list-show (cc/push-deletion-errs (list "tools/ci/make_test_shell.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tools/ci/make_test_shell.aln|base-err-1A|base-err-2B")
+    (w/check "del.single-mt-test"
+      (w/list-show (cc/push-deletion-errs (list "tests/tooling/runner/make_test_coverage_test.aln") (list "base-err-1A" "base-err-2B")))
+      "3|forbidden deletion of tests/tooling/runner/make_test_coverage_test.aln|base-err-1A|base-err-2B")
     (w/check "del.none"
       (w/list-show (cc/push-deletion-errs (list "tools/ci/other-alpha.aln" "docs/x-alpha.md") (list "base-err-3C")))
       "1|base-err-3C")
@@ -75,6 +104,16 @@
           "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln" "lib/devtools/ci_coverage.aln")
         (list "base-err-5E")))
       "8|forbidden deletion of lib/devtools/ci_coverage.aln|forbidden deletion of tools/ci/ci_ml_parts.aln|forbidden deletion of tools/ci/ci_acr_jobs.aln|forbidden deletion of tools/ci/ci_required.aln|forbidden deletion of tools/ci/ci_coverage.aln|forbidden deletion of tools/ci/check_ci_coverage.aln|forbidden deletion of tools/ci/ci_test_allowlist.sexp|base-err-5E")
+    (w/check "del.all-16"
+      (w/list-show (cc/push-deletion-errs
+        (list "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "tools/ci/ci_coverage.aln"
+          "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln"
+          "tools/ci/ci_nightly.aln" "lib/devtools/ci_coverage.aln" "tools/ci/make_test_allowlist.sexp"
+          "tools/ci/check_make_test_coverage.aln" "tools/ci/check_make_test_coverage_selftest.aln" "tools/ci/make_test_coverage.aln"
+          "tools/ci/make_test_plan.aln" "tools/ci/make_test_make.aln" "tools/ci/make_test_shell.aln"
+          "tests/tooling/runner/make_test_coverage_test.aln")
+        (list "base-err-5E")))
+      "17|forbidden deletion of tests/tooling/runner/make_test_coverage_test.aln|forbidden deletion of tools/ci/make_test_shell.aln|forbidden deletion of tools/ci/make_test_make.aln|forbidden deletion of tools/ci/make_test_plan.aln|forbidden deletion of tools/ci/make_test_coverage.aln|forbidden deletion of tools/ci/check_make_test_coverage_selftest.aln|forbidden deletion of tools/ci/check_make_test_coverage.aln|forbidden deletion of tools/ci/make_test_allowlist.sexp|forbidden deletion of lib/devtools/ci_coverage.aln|forbidden deletion of tools/ci/ci_nightly.aln|forbidden deletion of tools/ci/ci_ml_parts.aln|forbidden deletion of tools/ci/ci_acr_jobs.aln|forbidden deletion of tools/ci/ci_required.aln|forbidden deletion of tools/ci/ci_coverage.aln|forbidden deletion of tools/ci/check_ci_coverage.aln|forbidden deletion of tools/ci/ci_test_allowlist.sexp|base-err-5E")
     (w/check "del.dup"
       (w/list-show (cc/push-deletion-errs (list "tools/ci/ci_coverage.aln" "tools/ci/ci_coverage.aln") (list "base-err-6F")))
       "2|forbidden deletion of tools/ci/ci_coverage.aln|base-err-6F")
@@ -83,8 +122,9 @@
       "2|base-err-7G|base-err-8H")))
 
 ;; Gate outcomes: pass cases beside one-rule refusals; the ', 0 violations'
-;; suffix itself is only sampled, so a fault in it can pass.
-(def- check-gate () -> nil !io
+;; suffix itself is only sampled, so a fault in it can pass. run-self-test
+;; needs !try, because its allowlist parser catches a parse error.
+(def- check-gate () -> nil (!io !try)
   (progn
     (w/check "gate.pass-7"
       (w/list-show (cc/gate-errs "staged" 0 "[PASS] check_ci_coverage (staged): targets=7, 0 violations\n" "")) "0|")
@@ -146,5 +186,5 @@
     (w/check "gate.self-test" (w/bit (cc/run-self-test)) "1")))
 
 ;; Run every coverage-gate row on either host.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !try)
   (progn (check-trig) (check-del) (check-gate) (print "complete") 0))

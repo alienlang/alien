@@ -18,9 +18,11 @@
 ;;; all. The guard never makes a caller prefix: `link-all` makes a cold one for an environment a guarded body built itself, at the
 ;;; moment a linker can first need it, while `suite-main` makes it after `refuse` and before its body. `links?` and
 ;;; `warm-wine-prefix` do not run by themselves, though. Beside the self-test, the parity suites that call the warm-up today
-;;; are win64_bzip2_bwt_zstd_fse, win64_codec_emit_datalog_bm, win64_data_uri_server_timing,
-;;; win64_db_mobile_profiles_seal_full and win64_verify_num_cuda_flash, and all but win64_db_mobile_profiles_seal_full also call
-;;; `links?`. The other importers keep whatever linking check and local warm-up they already had, or none, although the entry points and `link-all` do
+;;; are win64_aot_swift_rt_wire, win64_bzip2_bwt_zstd_fse, win64_ci_coverage_prof_xml, win64_codec_emit_datalog_bm,
+;;; win64_data_uri_server_timing, win64_db_mobile_profiles_seal_full, win64_json_pointer_checked_mime_checked,
+;;; win64_site_gen_verify_sec and win64_verify_num_cuda_flash. Of those, only win64_bzip2_bwt_zstd_fse,
+;;; win64_codec_emit_datalog_bm, win64_data_uri_server_timing and win64_verify_num_cuda_flash also call `links?`. The other
+;;; importers keep whatever linking check and local warm-up they already had, or none, although the entry points and `link-all` do
 ;;; what this header says when a suite calls them. `warm-wine-prefix` initializes a cold prefix with a linked fixture, including on
 ;;; Wine 9, whose fresh 64-bit prefix prints one more whole startup line than later versions.
 ;;; win64_parity/win64_parity_harness_self_test.aln checks everything here.

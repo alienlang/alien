@@ -281,11 +281,14 @@
 
 ;; Commands that a guarded suite starts at once and leaves behind. Each writes its number to bin/left in the site. The first has no
 ;; mark, but the session of the suite. The second has a session of its own, but the mark. The third has both. The first and the third are `sleep`
-;; and ignore SIGTERM. The fourth, below `timeout`, notes SIGTERM and ends. The last is a server that only notes it.
+;; and ignore SIGTERM. The fourth, below `timeout`, notes SIGTERM and ends. Its trap ignores SIGTERM before it notes
+;; anything, because the sweep signals `timeout` and the shell directly and `timeout` forwards its own SIGTERM to the
+;; shell. Without that, a shell preempted inside its trap could run the same trap again and write TERM twice, although
+;; the harness sent it once. The last is a server that only notes it.
 (def- leavers ((g h/Guard)) -> (list any)
   (let ((note "echo $$ >>bin/left; exec sleep 600") (behind (lambda ((cmd (list str))) -> any (job (string-join cmd " ") (append (list "/bin/sh" "-c" "\"$@\" >/dev/null 2>&1 &" "sh") cmd)))))
     (list (behind (list "env" "-i" "/bin/sh" "-c" (cat "trap '' TERM; " note))) (behind (h/env-i g nil (list "setsid" "/bin/sh" "-c" note))) (behind (list "setsid" "/bin/sh" "-c" (cat "trap '' TERM; " note)))
-      (behind (list "timeout" "600" "/bin/sh" "-c" "trap 'echo TERM >>bin/log; exit' TERM; echo $$ >>bin/left; while :; do sleep 0.1; done")) (behind (list "setsid" "bin/stay-although-asked" "serve")))))
+      (behind (list "timeout" "600" "/bin/sh" "-c" "trap 'trap \"\" TERM; echo TERM >>bin/log; exit' TERM; echo $$ >>bin/left; while :; do sleep 0.1; done")) (behind (list "setsid" "bin/stay-although-asked" "serve")))))
 
 ;; Start exe twice below Wine and leave it behind, first with `env-i`. So the server gets only what that hands on.
 (def- wine-leavers ((g h/Guard) (runner str) (exe str)) -> (list any)

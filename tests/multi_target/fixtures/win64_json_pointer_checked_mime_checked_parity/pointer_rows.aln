@@ -25,8 +25,8 @@
   (pointer "tilde0-over" "/a~0b" 2 5 2 6 12)
   (pointer "tilde1-exact" "/a~1b" 2 5 3 6 12)
   (pointer "tilde1-over" "/a~1b" 2 5 2 6 12)
-  (pointer "bad-flag-neighbour" "/ab/~1/def" 2 5 4 7 12)
-  (pointer "bad-flag" "/ab/~1/def" 2 5 4 8 12)
+  (pointer "bad-flag-neighbour" "/ab/~1/def" 2 5 4 63 12)
+  (pointer "bad-flag" "/ab/~1/def" 2 5 4 64 12)
   (pointer "many-exact" (obs/repeat-text "/ab" 161 (strbuf-new 0)) 2 161 5 6 12)
   (pointer "many-over" (obs/repeat-text "/ab" 161 (strbuf-new 0)) 2 160 5 6 12)
   (pointer "long-exact" (cat "/" (obs/repeat-text "r" 513 (strbuf-new 0))) 2 3 513 6 12)
@@ -61,8 +61,8 @@
   (pointer "utf8-permissive" "#/a%C2" 4 6 7 5 12))
 
 ;; Make the status slot distinguishable from its neighbours even on a short vector.
-(def- meta-status ((tag str) (n i64)) -> nil !io
-  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 8 733)))
+(def- meta-status ((tag str) (n i64) (code i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 631) 8 code)))
     (print (cat tag "=" (str (jp/jptr-meta-rc m)) (obs/slots m 0 "")))))
 
 ;; Serialize token bounds and decoded length for a caller-specified raw cursor.
@@ -96,9 +96,12 @@
 
 ;; Exercise iterator cursors, preflight refusals and complete writer buffers.
 (def- access () -> nil !io
-  (meta-status "meta-short" 9)
-  (meta-status "meta-exact" 10)
-  (meta-status "meta-larger" 12)
+  (meta-status "meta-short" 9 -13)
+  (meta-status "meta-exact" 10 -13)
+  (meta-status "meta-larger" 12 -13)
+  (meta-status "meta-code-too-low" 10 -14)
+  (meta-status "meta-code-positive" 10 1)
+  (meta-status "meta-code-foreign" 10 733)
   (pointer "storage-exact" "/ab/~0" 2 4 3 6 10)
   (pointer "storage-short" "/ab/~0" 2 4 3 6 9)
   (next-token "next-first" "#/a~1b%2F-/" 0 1 6)

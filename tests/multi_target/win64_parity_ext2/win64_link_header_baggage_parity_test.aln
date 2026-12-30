@@ -5,6 +5,8 @@
 ;;; Rules held by rows:
 ;;; - link_header_checked token?: 77 of the bytes 0 through 255 may stand in a parameter key, and the other 179 end it.
 ;;; - link_header_checked pct?: a percent sign in a target or an extended value needs two hex digits inside the span.
+;;; - link_header_checked lang-scan: in the first ext-value language subtag, only a letter or a hyphen may
+;;;   follow a letter. Digits give -11 at that byte, and an apostrophe leaves the rest as the ext value.
 ;;; - checked-scan: a field as long as the length limit is accepted, and one that is a byte longer is refused.
 ;;; - link-emit-canonical-check: the claimed size must be exact, and a room of that size is enough but one byte less is not.
 ;;; - baggage-tchar?, baggage-octet?: 77 key bytes and 90 value bytes from 0 through 255 are accepted, and the others are refused.

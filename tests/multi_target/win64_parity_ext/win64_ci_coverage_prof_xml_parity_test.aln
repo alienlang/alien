@@ -1,16 +1,16 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Compare pure hook-policy and XML-scan utilities on Linux and Win64.
-;;; Programs: ci_cases (56 rows), xml_core (50 rows), xml_limits (56 rows).
+;;; Programs: ci_cases (68 rows), xml_core (50 rows), xml_limits (56 rows).
 ;;; Each probe checks independently derived answers, prints the actual values,
 ;;; and ends with complete. Run from the repository root.
 ;;; Unset WINEPREFIX; --no-skip requires Wine and a Windows linker.
 ;;; Rules held by rows (spot-check mutants killed at -O1 and -O2 with a copied
-;;; lib tree, never symlinks): diag-loop strip offset (ci_coverage L44 const
-;;; 4->3, 4->5); gate-errs digit range, single-line and FAIL checks (L53 const
-;;; 0->-1, 0->1, op fx<=->fx<; L54 op fx=->fx<; L55 drop-not and
+;;; lib tree, never symlinks): diag-loop strip offset (ci_coverage L272 const
+;;; 4->3, 4->5); gate-errs digit range, single-line and FAIL checks (L281 const
+;;; 0->-1, 0->1, op fx<=->fx<; L282 op fx=->fx<; L283 drop-not and
 ;;; contains->starts-with late FAIL); run-self-test deletion count and gate
-;;; length checks (L68 drop-not; L70 const 7->6, 7->8, op fx=->fx<; L72 const
-;;; 0->-1, 0->1; L73 op fx=->fx<; L74 const 1->0, op fx=->fx<; L75 op
+;;; length checks (L349 drop-not; L351 const 16->15, 16->17, op fx=->fx<; L353 const
+;;; 0->-1, 0->1; L354 op fx=->fx<; L355 const 1->0, op fx=->fx<; L356 op
 ;;; fx=->fx<); xml-code-p tab and bounds (prof_xml L12 const 9->8, 9->10, op
 ;;; fx<=->fx<; L13 op fx<=->fx<); xml-chars-ok stepping and nonchar rejection
 ;;; (L20 op fx-->fx+; L21 const 3->2, 3->4, op fx+->fx-; L23 const 0->-1, 0->1,
@@ -24,12 +24,11 @@
 (import str :as s)
 (import win64_parity_harness :as h)
 
-;; The independent programs, largest compile first.
-(def- programs () -> (list str) (list "xml_limits" "xml_core" "ci_cases"))
-
-;; The probes may print; they may not read the host, open files, or start workers.
+;; The probes may print, largest compile first; they may not read the host, open files, or start
+;; workers. Only ci_cases also gets try, because run-self-test catches an allowlist parse error.
 (def- builds ((opt str) (win bool)) -> (list h/Build)
-  (h/with-more (h/builds (programs) opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+  (append (h/with-more (h/builds (list "xml_limits" "xml_core") opt win) (h/make-more "" (list "--caps" "io") nil nil 0))
+          (h/with-more (h/builds (list "ci_cases") opt win) (h/make-more "" (list "--caps" "io,try") nil nil 0))))
 
 ;; Run each executable in a bounded job with its own stdout and stderr files.
 (def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
@@ -42,11 +41,14 @@
 (def- ci-labels () -> (list str) (list
   "trig.tests-ok" "trig.tests-bare" "trig.tests-x-fail" "trig.tests-ok2" "trig.tools-ok"
   "trig.tools-bare" "trig.tools-x" "trig.tools-ok2" "trig.make-ok" "trig.make-local"
-  "trig.make-case" "trig.make-ok2" "trig.flow-ok" "trig.flow-yaml" "trig.self-ok"
-  "trig.self-bak" "trig.none" "trig.empty" "trig.late" "trig.case-fail"
-  "trig.case-ok" "del.single-allowlist" "del.single-check" "del.single-coverage" "del.single-required"
-  "del.single-acr" "del.single-mlparts" "del.single-self" "del.none" "del.multi-2"
-  "del.multi-3" "del.all-6" "del.all-7" "del.dup" "del.empty-dels"
+  "trig.make-case" "trig.make-ok2" "trig.flow-ok" "trig.flow-yaml" "trig.nightly-ok"
+  "trig.nightly-yaml" "trig.self-ok" "trig.self-bak" "trig.none" "trig.empty"
+  "trig.late" "trig.case-fail" "trig.case-ok" "del.single-allowlist" "del.single-check"
+  "del.single-coverage" "del.single-required" "del.single-acr" "del.single-mlparts" "del.single-nightly"
+  "del.single-self" "del.single-mt-allowlist" "del.single-mt-check" "del.single-mt-selftest" "del.single-mt-coverage"
+  "del.single-mt-plan" "del.single-mt-make" "del.single-mt-shell" "del.single-mt-test" "del.none"
+  "del.multi-2" "del.multi-3" "del.all-6" "del.all-7" "del.all-16"
+  "del.dup" "del.empty-dels"
   "gate.pass-7" "gate.pass-42" "gate.rc-1" "gate.rc-neg" "gate.label-fail"
   "gate.label-pass" "gate.suffix-1" "gate.prefix-fail" "gate.digit-0" "gate.digit-slash"
   "gate.digit-9" "gate.digit-colon" "gate.digit-x" "gate.digit-empty" "gate.double"
@@ -125,18 +127,22 @@
                    (and damages (h/same? (get-or refs (h/title b) "") got)))
           (cdr bs) (cdr rs) refs baseline)))))
 
-;; Use the harness PE checks, including the exact system DLL allowlist, before running Wine.
+;; Use the harness PE checks, including the exact system DLL allowlist, before running Wine. The
+;; shared warm-up runs the first probe once, so a cold prefix prints its startup notes there
+;; (Wine 9 prints two) and every measured run still needs an empty stderr.
 (def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
-  -> (list i64) (!io !fs-ro !exec !actors !try)
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (if (not (equal (h/tools-no-linker tools) "")) st
     (let ((linked (h/link-all st env bs tools)))
       (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
-        (let* ((work (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
-               ;; Let the first process initialize this prefix before starting other Windows probes.
-               (first-run (h/run-files env 1 (list (car work))))
-               (first-check (collect linked (list (car bs)) first-run refs nil)))
-          (if (fx> (nth 1 (car first-check)) 0) (car first-check)
-            (car (collect (car first-check) (cdr bs) (h/run-files env (h/compilers) (cdr work)) refs nil))))))))
+        (let ((warmed (tally3-check linked "Wine prefix warm-up"
+                        (h/warm-wine-prefix env tools (h/file-of env (car bs) ".exe") (get-or refs (h/title (car bs)) "")))))
+          (if (fx> (nth 1 warmed) 0) warmed
+            (let* ((work (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+                   (first-run (h/run-files env 1 (list (car work))))
+                   (first-check (collect warmed (list (car bs)) first-run refs nil)))
+              (if (fx> (nth 1 (car first-check)) 0) (car first-check)
+                (car (collect (car first-check) (cdr bs) (h/run-files env (h/compilers) (cdr work)) refs nil))))))))))
 
 ;; Compile all four variants with the shared compiler budget. On tool-less hosts the harness counts any skip.
 (def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
