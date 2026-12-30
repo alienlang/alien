@@ -171,13 +171,20 @@
   ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
   (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
 
-  ;; True iff b[p..p+len) spells s exactly, with len taken from s itself.
-  ;; Callers prove the whole literal fits the buffer before they call.
-  (def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
-    (cond ((fx>= i (len s)) t)
-      ((fx<= (fx+ i 7) (len s))
-       (and (fx= (u8-vec-u56-at b (fx+ p i)) (bytes-u56-at s i)) (text? b p s (fx+ i 7))))
-      (t (and (fx= (load b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1))))))
+  ;; Byte i of a three-pack, seven-bytes-per-pack little-endian ASCII literal.
+  (def- lit-byte ((x i64) (y i64) (z i64) (i i64)) -> i64
+    (cond ((fx< i 7) (fxand (fxshr x (fxshl i 3)) 255))
+      ((fx< i 14) (fxand (fxshr y (fxshl (fx- i 7) 3)) 255))
+      (t (fxand (fxshr z (fxshl (fx- i 14) 3)) 255))))
+
+  ;; True iff b[p..p+n) spells a packed literal exactly, a whole word at a
+  ;; time where one fits. Callers prove the whole literal fits first.
+  (def- text? ((b &u8-vec) (p i64) (x i64) (y i64) (z i64) (n i64) (i i64)) -> bool
+    (cond ((fx>= i n) t)
+      ((fx<= (fx+ i 7) n)
+       (and (fx= (u8-vec-u56-at b (fx+ p i)) (cond ((fx< i 7) x) ((fx< i 14) y) (t z)))
+            (text? b p x y z n (fx+ i 7))))
+      (t (and (fx= (load b (fx+ p i)) (lit-byte x y z i)) (text? b p x y z n (fx+ i 1))))))
 
   ;; Printable US-ASCII with no space, which is the name-list character set.
   (def- graph? ((c i64)) -> bool (and (fx>= c 33) (fx<= c 126)))
@@ -261,8 +268,8 @@
       ((fx> (fx- e s) 255) -2)
       ((fx< (fx- e s) 11) -5)
       ((not (and (fx= (load b (fx- e 2)) 13) (fx= (load b (fx- e 1)) 10))) -5)
-      ((text? b s "SSH-2.0-" 0) (banner-body b (fx+ s 8) (fx- e 2)))
-      ((and (bit? f 1) (fx>= (fx- e s) 12) (text? b s "SSH-1.99-" 0))
+      ((text? b s 13561591925068627 45 0 8 0) (banner-body b (fx+ s 8) (fx- e 2)))
+      ((and (bit? f 1) (fx>= (fx- e s) 12) (text? b s 16094862420497235 11577 0 9 0))
        (banner-body b (fx+ s 9) (fx- e 2)))
       (t -5)))
 
@@ -506,9 +513,9 @@
   ;; Public key blobs (RFC 4253 section 6.6, RFC 5656, RFC 8709)
   ;; ==========================================================================
 
-  ;; True iff the string at p, known to fit, holds exactly s.
-  (def- string-is? ((b &u8-vec) (p i64) (s str)) -> bool
-    (and (fx= (be32 b p) (len s)) (text? b (fx+ p 4) s 0)))
+  ;; True iff the string at p, known to fit, holds exactly a packed literal.
+  (def- string-is? ((b &u8-vec) (p i64) (x i64) (y i64) (z i64) (n i64)) -> bool
+    (and (fx= (be32 b p) n) (text? b (fx+ p 4) x y z n 0)))
 
   ;; True iff the mpint at p, known to fit, is positive: some bytes, top bit clear.
   (def- positive? ((b &u8-vec) (p i64)) -> bool
@@ -532,10 +539,10 @@
 
   ;; An ECDSA body once its type matched: the curve name has to agree with the
   ;; type, because a p256 label over a p384 point is a key nobody can use.
-  (def- ec-body ((b &u8-vec) (p i64) (e i64) (curve str) (n i64)) -> i64
+  (def- ec-body ((b &u8-vec) (p i64) (e i64) (x i64) (y i64) (n i64)) -> i64
     (let ((nx (string-end b p e)))
       (cond ((fx< nx 0) nx)
-        ((not (string-is? b p curve)) -10)
+        ((not (string-is? b p x y 0 8)) -10)
         (t (exact-rc (ec-point b nx e n) e)))))
 
   ;; An RSA body: e and then n, each positive, with nothing after them.
@@ -543,14 +550,14 @@
     (let ((nx (rsa-value b p e)))
       (if (fx< nx 0) nx (exact-rc (rsa-value b nx e) e))))
 
-  ;; Dispatch on the type string. An unknown or misspelled type is -10 rather
-  ;; than a guess at its shape, and ssh-dss stays unsupported on purpose.
+  ;; Dispatch on ssh-ed25519, ssh-rsa, then ecdsa-sha2-nistp256/384/521 with
+  ;; their nistp curves. Unknown types are -10; ssh-dss stays unsupported.
   (def- pubkey-body ((b &u8-vec) (s i64) (p i64) (e i64)) -> i64
-    (cond ((string-is? b s "ssh-ed25519") (exact-rc (fixed-string b p e 32) e))
-      ((string-is? b s "ssh-rsa") (rsa-body b p e))
-      ((string-is? b s "ecdsa-sha2-nistp256") (ec-body b p e "nistp256" 65))
-      ((string-is? b s "ecdsa-sha2-nistp384") (ec-body b p e "nistp384" 97))
-      ((string-is? b s "ecdsa-sha2-nistp521") (ec-body b p e "nistp521" 133))
+    (cond ((string-is? b s 14184134551827315 959526197 0 11) (exact-rc (fixed-string b p e 32) e))
+      ((string-is? b s 27430006966219635 0 0 7) (rsa-body b p e))
+      ((string-is? b s 32419518892761957 32485544247320936 232820732020 19) (ec-body b p e 14973632337111406 54 65))
+      ((string-is? b s 32419518892761957 32485544247320936 224281194612 19) (ec-body b p e 15819156778871150 52 97))
+      ((string-is? b s 32419518892761957 32485544247320936 211295760500 19) (ec-body b p e 14132505941862766 49 133))
       (t -10)))
 
   ;; 0 iff [s,e) is exactly one Ed25519, RSA, or NIST ECDSA public key blob.
@@ -586,10 +593,10 @@
   (def- copy ((src &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
     (if (fx>= p e) d (u8-vec-copy d wp src p (fx- e p))))
 
-  ;; Store a literal prefix, for the two banner spellings.
-  (def- put-text ((d !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
-    (if (fx>= i (len s)) d
-      (put-text (put d (fx+ wp i) (byte s i)) wp s (fx+ i 1))))
+  ;; Store a packed literal prefix, for SSH-2.0- and SSH-1.99-.
+  (def- put-text ((d !u8-vec) (wp i64) (x i64) (y i64) (n i64) (i i64)) -> !u8-vec
+    (if (fx>= i n) d
+      (put-text (put d (fx+ wp i) (lit-byte x y 0 i)) wp x y n (fx+ i 1))))
 
   ;; Banner size once the spans are admitted, or a negative code. The software
   ;; span goes through the same walk the validator uses, so the writer can't
@@ -617,9 +624,10 @@
   ;; The banner itself, written only after the whole call has been proved.
   (def- banner-write ((src &u8-vec) (sp i64) (se i64) (cp i64) (ce i64) (f i64)
                       (d !u8-vec) (wp i64) (n i64)) -> !u8-vec
-    (let* ((pre (if (bit? f 1) "SSH-1.99-" "SSH-2.0-"))
-           ((a !u8-vec) (put-text d wp pre 0))
-           ((q i64) (fx+ wp (len pre)))
+    (let* ((compat (bit? f 1)) (pn (if compat 9 8))
+           ((a !u8-vec) (if compat (put-text d wp 16094862420497235 11577 9 0)
+                           (put-text d wp 13561591925068627 45 8 0)))
+           ((q i64) (fx+ wp pn))
            ((c !u8-vec) (copy src sp se a q))
            ((r i64) (fx+ q (fx- se sp)))
            ((g !u8-vec) (if (fx= cp ce) c

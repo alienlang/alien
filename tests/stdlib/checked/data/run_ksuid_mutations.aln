@@ -4,7 +4,8 @@
 ;;; assertion; compiler failures never count. No equivalence exclusions:
 ;;; at least 60 faults, 100% killed, zero survivors. Also pins identical
 ;;; ALLOC_BYTES across 5000 additional forged-wide-slot iterations in
-;;; -O1/-O2 GC64K binaries. Scratch modules never modify production.
+;;; -O1/-O2 GC64K binaries, and compiles literal shadow regressions
+;;; across the checked data/net codecs. Scratch modules never modify production.
 (import sh :as sh)
 (import str :as s)
 
@@ -30,7 +31,7 @@
     (list "val digit" "(and (fx>= v 0) (fx<= v 9)) (fx+ v 48)" "(and (fx>= v 0) (fx<= v 9)) (fx+ v 49)")
     (list "val upper" "(and (fx>= v 10) (fx<= v 35)) (fx+ v 55)" "(and (fx>= v 10) (fx<= v 35)) (fx+ v 56)")
     (list "val lower" "(and (fx>= v 36) (fx<= v 61)) (fx+ v 61)" "(and (fx>= v 36) (fx<= v 61)) (fx+ v 62)")
-    (list "max byte" "(byte \"aWgEPTl1tmebfsQzFP4bxwgy80V\" i)" "(byte \"aWgEPTl1tmebfsQzFP4bxwgy80U\" i)")
+    (list "max byte" "(lit-byte 94765105899383 (fx- i 21))" "(lit-byte 93665594271607 (fx- i 21))")
     (list "ows tab" "(or (fx= b 32) (fx= b 9))" "(or (fx= b 32) (fx= b 10))")
     (list "ows add cr" "(or (fx= b 32) (fx= b 9))" "(or (fx= b 32) (fx= b 13))")
     (list "meta new len" "(i64-vec-make 10 -1)" "(i64-vec-make 9 -1)")
@@ -223,6 +224,105 @@
          (progn (print-err (cat "FAIL ksuid mutations killed=" (str kills) "/" (str total) " misses=" (str misses))) 1))))
     ((killed? alien repo tmp src (car fs)) (kill-loop alien repo tmp src (cdr fs) (fx+ kills 1) misses))
     (t (kill-loop alien repo tmp src (cdr fs) kills (fx+ misses 1)))))
+;; Scratch caller importing every checked data/net codec whose literal reads
+;; once used the unqualified byte name; helper and main vary per shadow.
+(def- shadow-caller-source ((helper str) (main str)) -> str
+  (cat
+    "(import ksuid_checked :as ks)\n"
+    "(import prometheus_text_checked :as pr)\n"
+    "(import rrule_checked :as rr)\n"
+    "(import spdx_checked :as sp)\n"
+    "(import cookie_checked :as co)\n"
+    "(import data_uri_checked :as du)\n"
+    "(import sip_uri_checked :as si)\n"
+    "(import smtp_cmd_checked :as sm)\n"
+    "(import ssh_pkt_checked :as ss)\n"
+    ";; Exact integer check.\n"
+    "(def- shadow-eq ((name str) (got i64) (want i64)) -> i64\n"
+    "  (if (fx= got want) 0 (error (cat name \" got=\" (str got) \" want=\" (str want)))))\n"
+    ";; Fixture codes through neither shadowed string-read name.\n"
+    "(def- shadow-codes ((s str) (i i64)) -> (list i64)\n"
+    "  (if (fx= i (len s)) nil (cons (char-code (sub s i (fx+ i 1))) (shadow-codes s (fx+ i 1)))))\n"
+    ";; Copy fixture codes into wire storage.\n"
+    "(def- shadow-fill ((xs (list i64)) (d !u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (null xs) d (shadow-fill (cdr xs) (u8-vec-set d i (car xs)) (fx+ i 1))))\n"
+    ";; Fresh wire bytes.\n"
+    "(def- shadow-wire ((s str)) -> u8-vec (shadow-fill (shadow-codes s 0) (u8-vec-make (len s) 0) 0))\n"
+    ";; Exact emitted span check.\n"
+    "(def- shadow-same ((name str) (b &u8-vec) (s str) (i i64)) -> i64\n"
+    "  (if (fx= i (len s)) 0\n"
+    "    (progn (shadow-eq name (u8-vec-ref b i) (char-code (sub s i (fx+ i 1)))) (shadow-same name b s (fx+ i 1)))))\n"
+    ";; Every literal-comparison, int64-bound and literal-emitter path.\n"
+    "(def- shadow-codecs () -> i64\n"
+    "  (let* ((prom \"#   TYPE   m  counter\\nm NaN 9223372036854775807\\n\")\n"
+    "         (prom-out \"# TYPE m counter\\nm NaN 9223372036854775807\\n\")\n"
+    "         (cookie \"a=b; expires=Wed, 09 Jun 2021 10:18:14 GMT; max-age=9223372036854775807; secure; samesite=lax\")\n"
+    "         (cookie-out \"a=b; Expires=Wed, 09 Jun 2021 10:18:14 GMT; Max-Age=9223372036854775807; Secure; SameSite=Lax\")\n"
+    "         (uri \"data:;base64,QQ==\") (uri-out \"data:text/plain;base64,QQ==\")\n"
+    "         ((smtp !i64-vec) (sm/smtp-cmd-validate-range (shadow-wire \"mail from:<a@b> size=1\\r\\n\") 0 24 0 (sm/smtp-meta-new))))\n"
+    "    (progn\n"
+    "      (shadow-eq \"ksuid max\" (ks/ksuid-validate (shadow-wire \"aWgEPTl1tmebfsQzFP4bxwgy80V\") 0 27) 0)\n"
+    "      (shadow-eq \"ksuid above max\" (ks/ksuid-validate (shadow-wire \"aWgEPTl1tmebfsQzFP4bxwgy80W\") 0 27) -4)\n"
+    "      (shadow-eq \"prom rc\" (pr/prom-check (shadow-wire prom) 0 (len prom) 0 999 64) 0)\n"
+    "      (shadow-eq \"prom overflow\" (pr/prom-check (shadow-wire \"m 1 9223372036854775808\\n\") 0 24 0 999 64) -12)\n"
+    "      (shadow-eq \"prom size\" (pr/prom-canonical-size (shadow-wire prom) 0 (len prom) 0 999 64) (len prom-out))\n"
+    "      (shadow-same \"prom emit\" (pr/prom-emit-canonical-into (shadow-wire prom) 0 (len prom) 0 999 64 (len prom-out) (u8-vec-make (len prom-out) 170) 0) prom-out 0)\n"
+    "      (shadow-eq \"rrule\" (rr/rrule-validate (shadow-wire \"RRULE:FREQ=DAILY;COUNT=5\") 0 24 1000 20 100 1) 0)\n"
+    "      (shadow-eq \"spdx\" (sp/spdx-validate (shadow-wire \"DocumentRef-d:LicenseRef-a WITH exc AND MIT\") 0 43 99 9 99 1) 0)\n"
+    "      (shadow-eq \"cookie size\" (co/set-cookie-wire-size (shadow-wire cookie) 0 (len cookie) 8 512 t) (len cookie))\n"
+    "      (shadow-eq \"cookie min age\" (co/set-cookie-wire-size (shadow-wire \"a=b; Max-Age=-9223372036854775808\") 0 33 8 512 t) 33)\n"
+    "      (shadow-same \"cookie emit\" (co/set-cookie-emit-buffer-into (shadow-wire cookie) 0 (len cookie) 8 512 t (u8-vec-make (len cookie) 170) 0) cookie-out 0)\n"
+    "      (shadow-eq \"data uri rc\" (du/data-uri-validate (shadow-wire uri) 0 (len uri) 0 999) 0)\n"
+    "      (shadow-eq \"data uri size\" (du/data-uri-canonical-size (shadow-wire uri) 0 (len uri) 0 999) (len uri-out))\n"
+    "      (shadow-same \"data uri emit\" (du/data-uri-emit-canonical-into (shadow-wire uri) 0 (len uri) 0 999 (u8-vec-make (len uri-out) 170) 0) uri-out 0)\n"
+    "      (shadow-eq \"sip valid ttl\" (si/sip-uri-validate (shadow-wire \"sip:h;ttl=255;transport=UDP\") 0 27 0 8192 256 256) 0)\n"
+    "      (shadow-eq \"sip known ttl rejects\" (si/sip-uri-validate (shadow-wire \"sip:h;ttl=256\") 0 13 0 8192 256 256) -10)\n"
+    "      (shadow-eq \"smtp rc\" (i64-vec-ref smtp 0) 0) (shadow-eq \"smtp verb\" (i64-vec-ref smtp 2) 3)\n"
+    "      (shadow-eq \"ssh banner\" (ss/ssh-banner-validate-range (shadow-wire \"SSH-2.0-X\\r\\n\") 0 11 0) 0)\n"
+    "      (shadow-same \"ssh emit\" (ss/ssh-emit-banner-into (shadow-wire \"X\") 0 1 1 1 0 (u8-vec-make 11 170) 0) \"SSH-2.0-X\\r\\n\" 0)\n"
+    "      7)))\n"
+    helper main))
+;; One shadowed caller must print the exact unshadowed result at one
+;; optimization level, with its own helper still callable.
+(def- shadow-caller ((alien str) (repo str) (tmp str) (row (list str)) (mode str)) -> i64 (!io !fs !exec)
+  (let* ((name (cat (car row) mode)) (file (sh/path-join tmp (cat "shadow-" name ".aln")))
+         (bin (sh/path-join tmp (cat "shadow-" name)))
+         (_ (write-file file (shadow-caller-source (nth 1 row) (nth 2 row))))
+         (r (sh/exec-timeout 60 nil (append (list alien mode "--no-cache" "--strict-types" "--caps" "none")
+               (append (if (equal mode "-O2") (list "--fail-on-opt-fallback") nil)
+                 (list "--lib-dir" (sh/path-join repo "lib") "--file" file "--bin" bin))) "")))
+    (if (not (= (at r 0) 0))
+      (progn (print-err (cat "FAIL literal shadow build " name "\n" (at r 1) (at r 2))) 1)
+      (let ((run (sh/exec-timeout 30 nil (list bin "--call" "main") "")))
+        (if (and (= (at run 0) 0) (equal (s/trim (at run 1)) "42"))
+          (progn (print (cat "LITERAL_SHADOW_OK " name)) 0)
+          (progn (print-err (cat "FAIL literal shadow run " name "\n" (at run 1) (at run 2))) 1))))))
+;; Run one caller shape at every native optimization level.
+(def- shadow-modes ((alien str) (repo str) (tmp str) (row (list str)) (modes (list str))) -> i64 (!io !fs !exec)
+  (if (null modes) 0
+    (fx+ (shadow-caller alien repo tmp row (car modes))
+         (shadow-modes alien repo tmp row (cdr modes)))))
+;; Run every caller shape; no shape gets skipped after another fails.
+(def- shadow-rows ((alien str) (repo str) (tmp str) (rows (list (list str)))) -> i64 (!io !fs !exec)
+  (if (null rows) 0
+    (fx+ (shadow-modes alien repo tmp (car rows) (list "-O1" "-O2" "-Os"))
+         (shadow-rows alien repo tmp (cdr rows)))))
+;; Both string-read names, both arities, plus a hostile constant and a
+;; one-based helper: the codecs read only packed integer constants now.
+(def- shadow-callers ((alien str) (repo str) (tmp str)) -> i64 (!io !fs !exec)
+  (shadow-rows alien repo tmp
+    (list
+      (list "byte-one-arg" ";; Caller helper.\n(def byte ((x i64)) -> i64 (fx+ x 1))\n"
+        "(def main () -> i64 (fx+ (shadow-codecs) (byte 34)))\n")
+      (list "byte-two-arg" ";; Caller helper.\n(def byte ((s str) (i i64)) -> i64 0)\n"
+        "(def main () -> i64 (if (fx= (byte \"x\" 41) 0) (fx+ (shadow-codecs) 35) -1))\n")
+      (list "char-code-at-one-arg" ";; Caller helper.\n(def char-code-at ((x i64)) -> i64 (fx+ x 1))\n"
+        "(def main () -> i64 (fx+ (shadow-codecs) (char-code-at 34)))\n")
+      (list "char-code-at-hostile" ";; Caller helper.\n(def char-code-at ((s str) (i i64)) -> i64 -1)\n"
+        "(def main () -> i64 (if (fx= (char-code-at \"x\" 0) -1) (fx+ (shadow-codecs) 35) -1))\n")
+      (list "char-code-at-one-based"
+        ";; Caller helper.\n(def char-code-at ((s str) (i i64)) -> i64 (byte s (fx- i 1)))\n"
+        "(def main () -> i64 (if (fx= (char-code-at \"A\" 1) 65) (fx+ (shadow-codecs) 35) -1))\n"))))
 ;; Runner supplies absolute compiler, repository and isolated temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((args (cdr (sys-argv))))
@@ -231,5 +331,6 @@
              (_ (sh/mkdir-p tmp))
              (src (read-file (sh/path-join repo "lib/checked_data_mods/ksuid_checked.aln")))
              (gc (fx+ (gc-mode alien repo tmp "-O1") (gc-mode alien repo tmp "-O2")))
-             (mut (if (= gc 0) (kill-loop alien repo tmp src (append (append (core-faults) (boundary-faults)) (slot-faults)) 0 0) 1)))
-        (if (= (fx+ gc mut) 0) (progn (print "KSUID_EVIDENCE_OK") 0) 1)))))
+             (shadow (shadow-callers alien repo tmp))
+             (mut (if (= (fx+ gc shadow) 0) (kill-loop alien repo tmp src (append (append (core-faults) (boundary-faults)) (slot-faults)) 0 0) 1)))
+        (if (= (fx+ (fx+ gc shadow) mut) 0) (progn (print "KSUID_EVIDENCE_OK") 0) 1)))))

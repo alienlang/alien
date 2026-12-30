@@ -152,17 +152,21 @@
   ;; Stop at the first non-token, monotonically advancing within the validated span.
   (def- token-end ((b &u8-vec) (i i64) (e i64)) -> i64
     (if (and (fx< i e) (token? (u8-vec-ref b i))) (token-end b (fx+ i 1) e) i))
-  ;; Compare a bounded ASCII literal, optionally folding case.
-  (def- literal? ((b &u8-vec) (i i64) (e i64) (txt str) (k i64) (fold bool)) -> bool
-    (cond ((fx>= k (len txt)) t) ((fx>= i e) nil)
+  ;; Byte i of a two-pack, seven-bytes-per-pack little-endian ASCII literal.
+  (def- lit-byte ((x i64) (y i64) (i i64)) -> i64
+    (if (fx< i 7) (fxand (fxshr x (fx* i 8)) 255)
+      (fxand (fxshr y (fx* (fx- i 7) 8)) 255)))
+  ;; Compare packed base64 in a bounded span, optionally folding case.
+  (def- literal? ((b &u8-vec) (i i64) (e i64) (k i64) (fold bool)) -> bool
+    (cond ((fx>= k 6) t) ((fx>= i e) nil)
           (t (let ((c (u8-vec-ref b i)))
-               (and (fx= (if fold (lower c) c) (byte txt k))
-                    (literal? b (fx+ i 1) e txt (fx+ k 1) fold))))))
+               (and (fx= (if fold (lower c) c) (lit-byte 57408234938722 0 k))
+                    (literal? b (fx+ i 1) e (fx+ k 1) fold))))))
   ;; Return the first mismatched scheme byte (or end for truncation).
   (def- scheme-end ((b &u8-vec) (i i64) (e i64) (k i64) (fold bool)) -> i64
     (cond ((fx>= k 5) i) ((fx>= i e) i)
           (t (let ((c (u8-vec-ref b i)))
-               (if (fx= (if fold (lower c) c) (byte "data:" k))
+               (if (fx= (if fold (lower c) c) (lit-byte 250743120228 0 k))
                  (scheme-end b (fx+ i 1) e (fx+ k 1) fold) i)))))
   ;; Find a closing quote; negative -(offset+1) encodes the first illegal byte.
   (def- quote-end ((b &u8-vec) (i i64) (e i64)) -> i64
@@ -234,7 +238,7 @@
                      (if (or (fx= ve v) (and (fx< ve e) (not (fx= (u8-vec-ref b ve) 59))
                                                               (not (fx= (u8-vec-ref b ve) 44)))) (err -8 ve offsets)
                        (parameters b ve e f offsets)))))))
-           ((and (fx= (fx- ne p) 6) (literal? b p ne "base64" 0 (not (fx= (fxand f 2) 0))))
+           ((and (fx= (fx- ne p) 6) (literal? b p ne 0 (not (fx= (fxand f 2) 0))))
             (cond ((fx>= ne e) (err -3 e offsets))
                   ((not (fx= (u8-vec-ref b ne) 44)) (err -9 ne offsets)) (t ne)))
            ((and (fx< ne e) (not (fx= (u8-vec-ref b ne) 59)) (not (fx= (u8-vec-ref b ne) 44)))
@@ -259,7 +263,7 @@
   ;; Detect the already-validated bare trailing indicator, never a parameter value.
   (def- base64? ((b &u8-vec) (s i64) (comma i64)) -> bool
     (and (fx>= (fx- comma s) 12) (fx= (u8-vec-ref b (fx- comma 7)) 59)
-         (literal? b (fx- comma 6) comma "base64" 0 t)))
+         (literal? b (fx- comma 6) comma 0 t)))
   ;; Shared payload entry point used by validation, decoding and sizing.
   (def- payload ((b &u8-vec) (s i64) (comma i64) (e i64) (f i64) (offsets bool)) -> i64
     (if (base64? b s comma) (b64-scan b (fx+ comma 1) e f 0 0 0 -1 0 offsets)
@@ -347,9 +351,9 @@
   (def data-uri-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
     (let ((n (checked b s e f max-len)))
       (if (fx< n 0) n (canonical-size b s (header b s e f nil) e))))
-  ;; Copy static ASCII literals without dynamic strings.
-  (def- emit-literal ((txt str) (i i64) (d !u8-vec) (wp i64)) -> !u8-vec
-    (if (fx>= i (len txt)) d (emit-literal txt (fx+ i 1) (u8-vec-set d wp (byte txt i)) (fx+ wp 1))))
+  ;; Copy packed static ASCII literals (data: and text/plain).
+  (def- emit-literal ((x i64) (y i64) (n i64) (i i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i n) d (emit-literal x y n (fx+ i 1) (u8-vec-set d wp (lit-byte x y i)) (fx+ wp 1))))
   ;; Lowercase only type/subtype and the validated trailing indicator.
   (def- emit-header ((b &u8-vec) (i i64) (comma i64) (mtend i64) (b64start i64) (d !u8-vec) (wp i64)) -> !u8-vec
     (if (fx>= i comma) d
@@ -388,8 +392,8 @@
                  (default (or (fx= p h) (fx= (u8-vec-ref b p) 59)))
                  (mtend (if default p (token-end b (fx+ (token-end b p h) 1) h)))
                  (bs (if (base64? b s h) (fx- h 6) h))
-                 ((d0 !u8-vec) (emit-literal "data:" 0 d wp))
-                 ((d1 !u8-vec) (if default (emit-literal "text/plain" 0 d0 (fx+ wp 5)) d0))
+                 ((d0 !u8-vec) (emit-literal 250743120228 0 5 0 d wp))
+                 ((d1 !u8-vec) (if default (emit-literal 30522646604572020 7235937 10 0 d0 (fx+ wp 5)) d0))
                  (hp (fx+ wp (if default 15 5)))
                  ((d2 !u8-vec) (emit-header b p h mtend bs d1 hp))
                  (dp (fx+ hp (fx- h p))) ((d3 !u8-vec) (u8-vec-set d2 dp 44)))

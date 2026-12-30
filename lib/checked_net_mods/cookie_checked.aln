@@ -72,17 +72,22 @@
   ;; Case fold only ASCII; no locale or allocation.
   (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
 
-  ;; Compare a wire span to a fixed literal without allocating substrings.
-  (def- lit-loop ((b &u8-vec) (s i64) (v str) (i i64) (fold bool)) -> bool
-    (cond ((fx>= i (len v)) t)
-          ((if fold (fx= (lower (at b (fx+ s i))) (lower (byte v i)))
-                    (fx= (at b (fx+ s i)) (byte v i)))
-           (lit-loop b s v (fx+ i 1) fold))
+  ;; Byte i of a two-pack literal, without reading any string.
+  (def- lit-byte ((x i64) (y i64) (i i64)) -> i64
+    (if (fx< i 7) (fxand (fxshr x (fxshl i 3)) 255)
+      (fxand (fxshr y (fxshl (fx- i 7) 3)) 255)))
+
+  ;; Compare a wire span to a packed fixed literal without allocating.
+  (def- lit-loop ((b &u8-vec) (s i64) (x i64) (y i64) (n i64) (i i64) (fold bool)) -> bool
+    (cond ((fx>= i n) t)
+          ((if fold (fx= (lower (at b (fx+ s i))) (lower (lit-byte x y i)))
+                    (fx= (at b (fx+ s i)) (lit-byte x y i)))
+           (lit-loop b s x y n (fx+ i 1) fold))
           (t nil)))
 
   ;; Length equality prevents attribute/prefix suffix bypasses.
-  (def- lit? ((b &u8-vec) (s i64) (e i64) (v str) (fold bool)) -> bool
-    (and (fx= (fx- e s) (len v)) (lit-loop b s v 0 fold)))
+  (def- lit? ((b &u8-vec) (s i64) (e i64) (x i64) (y i64) (n i64) (fold bool)) -> bool
+    (and (fx= (fx- e s) n) (lit-loop b s x y n 0 fold)))
 
   ;; Stop at the first non-token byte, including '=' or end.
   (def- name-end ((b &u8-vec) (p i64) (e i64)) -> i64
@@ -132,8 +137,8 @@
 
   ;; Capture only the first pair, including ASCII case-insensitive prefix bits.
   (def- first-pair ((b &u8-vec) (s i64) (n i64) (v i64) (z i64) (q i64) (m !i64-vec)) -> !i64-vec
-    (let ((f (cond ((and (fx>= (fx- n s) 7) (lit-loop b s "__Host-" 0 t)) 16)
-                   ((and (fx>= (fx- n s) 9) (lit-loop b s "__Secure-" 0 t)) 32)
+    (let ((f (cond ((and (fx>= (fx- n s) 7) (lit-loop b s 12794413089054559 0 7 0 t)) 16)
+                   ((and (fx>= (fx- n s) 9) (lit-loop b s 32217217107189599 11621 9 0 t)) 32)
                    (t 0))))
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
         (i64-vec-set (i64-vec-set m 4 s) 5 n) 6 v) 7 z) 8 f) 9 q)))
@@ -188,10 +193,10 @@
 
   ;; Identify standard attributes in constant bounded time, case-insensitively.
   (def- attr-id ((b &u8-vec) (s i64) (e i64)) -> i64
-    (cond ((lit? b s e "Expires" t) 1) ((lit? b s e "Max-Age" t) 2)
-          ((lit? b s e "Domain" t) 4) ((lit? b s e "Path" t) 8)
-          ((lit? b s e "Secure" t) 16) ((lit? b s e "HttpOnly" t) 32)
-          ((lit? b s e "SameSite" t) 64) ((lit? b s e "Partitioned" t) 128) (t 0)))
+    (cond ((lit? b s e 32481164391381061 0 7 t) 1) ((lit? b s e 28542502281175373 0 7 t) 2)
+          ((lit? b s e 121398885183300 0 6 t) 4) ((lit? b s e 1752457552 0 4 t) 8)
+          ((lit? b s e 111542270125395 0 6 t) 16) ((lit? b s e 30520584952902728 121 8 t) 32)
+          ((lit? b s e 32766904203305299 101 8 t) 64) ((lit? b s e 29682868828660048 1684369007 11 t) 128) (t 0)))
 
   ;; An attribute ends at semicolon, never swallowing a CR/LF or non-ASCII byte.
   (def- attr-end ((b &u8-vec) (p i64) (e i64)) -> i64
@@ -200,6 +205,12 @@
     (decreases (fx- e p))
     (if (and (fx< p e) (fx>= (at b p) 32) (fx<= (at b p) 126) (not (fx= (at b p) 59)))
       (attr-end b (fx+ p 1) e) p))
+
+  ;; Digit i of 9223372036854775807, or ...808 when negative (last byte differs).
+  (def- age-bound ((neg bool) (i i64)) -> i64
+    (cond ((fx= i 18) (if neg 56 55))
+          ((fx< i 14) (lit-byte 14134441877320249 15538526900073264 i))
+          (t (fxand (fxshr 808990007 (fxshl (fx- i 14) 3)) 255))))
 
   ;; Lexicographic significant digits enforce full i64 bounds without ever boxing
   ;; a large accumulator or multiplying into overflow (including at -O1).
@@ -210,7 +221,7 @@
           ((not (digit? (at b p))) p)
           ((and (fx= count 0) (fx= (at b p) 48)) (age-loop b (fx+ p 1) e 0 0 neg))
           ((fx>= count 19) p)
-          (t (let* ((bound (byte (if neg "9223372036854775808" "9223372036854775807") count))
+          (t (let* ((bound (age-bound neg count))
                     (next (if (fx= cmp 0) (cond ((fx< (at b p) bound) -1) ((fx> (at b p) bound) 1) (t 0)) cmp)))
                (if (and (fx= count 18) (fx> next 0)) p
                  (age-loop b (fx+ p 1) e (fx+ count 1) next neg))))))
@@ -263,17 +274,17 @@
   ;; Read a fixed two-digit date field after the grammar check.
   (def- dec2 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* (fx- (at b p) 48) 10) (fx- (at b (fx+ p 1)) 48)))
 
-  ;; Month lookup uses fixed literals, with exact IMF-fixdate case.
+  ;; Month lookup uses packed Jan..Dec literals, with exact IMF-fixdate case.
   (def- month ((b &u8-vec) (p i64) (m i64)) -> i64
     (cond ((fx> m 12) 0)
-          ((lit-loop b p (case m (1 "Jan") (2 "Feb") (3 "Mar") (4 "Apr") (5 "May") (6 "Jun")
-            (7 "Jul") (8 "Aug") (9 "Sep") (10 "Oct") (11 "Nov") (else "Dec")) 0 nil) m)
+          ((lit-loop b p (case m (1 7233866) (2 6448454) (3 7496013) (4 7499841) (5 7954765) (6 7238986)
+            (7 7107914) (8 6780225) (9 7365971) (10 7627599) (11 7761742) (else 6513988)) 0 3 0 nil) m)
           (t (month b p (fx+ m 1)))))
 
-  ;; Weekday index Sunday=0, matching the Gregorian congruence below.
+  ;; Weekday index for packed Sun..Sat, Sunday=0, matching the congruence.
   (def- weekday ((b &u8-vec) (p i64) (d i64)) -> i64
     (cond ((fx> d 6) -1)
-          ((lit-loop b p (case d (0 "Sun") (1 "Mon") (2 "Tue") (3 "Wed") (4 "Thu") (5 "Fri") (else "Sat")) 0 nil) d)
+          ((lit-loop b p (case d (0 7238995) (1 7237453) (2 6649172) (3 6579543) (4 7694420) (5 6910534) (else 7627091)) 0 3 0 nil) d)
           (t (weekday b p (fx+ d 1)))))
 
   ;; Exact punctuation/digit grammar yields the first mismatching date byte.
@@ -324,8 +335,8 @@
       ((fx= id 2) (let ((err (age-error b v z))) (values (if (fx< err 0) 0 -10) err 0)))
       ((fx= id 4) (let ((err (domain-error b v z strict))) (values (if (fx< err 0) 0 -11) err 0)))
       ((fx= id 8) (let ((err (path-error b v z))) (values (if (fx< err 0) 0 -12) err 0)))
-      ((fx= id 64) (cond ((lit? b v z "None" t) (values 0 z 68))
-                         ((or (lit? b v z "Lax" t) (lit? b v z "Strict" t)) (values 0 z 4))
+      ((fx= id 64) (cond ((lit? b v z 1701736270 0 4 t) (values 0 z 68))
+                         ((or (lit? b v z 7889228 0 3 t) (lit? b v z 127970319692883 0 6 t)) (values 0 z 4))
                          (t (values -13 v 0))))
       (t (values -7 n 0))))
 
@@ -356,7 +367,7 @@
                   (cond ((fx< rc 0) (fail m rc err))
                         ((and (fx< z e) (not (fx= (at b z) 59))) (fail m -7 z))
                         (t (attrs-loop b z s e max-attrs strict (fxor seen id)
-                             (or root (and (fx= id 8) (lit? b v z "/" nil)))
+                             (or root (and (fx= id 8) (lit? b v z 47 0 1 nil)))
                              (let ((count (fx+ (i64-vec-ref m 3) 1)) (flags (fxor (i64-vec-ref m 8) bits)))
                                (i64-vec-set (i64-vec-set m 3 count) 8 flags))))))))))))
 
@@ -432,34 +443,44 @@
                        (and (fx< z e) (not (fx= (at b z) 59)))) nil
                  (bind ((rc i64) (err i64) (bits i64)) (attr-check b id n v z eq strict)
                    (and (fx= rc 0) (size-attrs b z e (fx- cap 1) strict (fxor seen id) (fxor flags bits)
-                     (or root (and (fx= id 8) (lit? b v z "/" nil)))))))))))
+                     (or root (and (fx= id 8) (lit? b v z 47 0 1 nil)))))))))))
 
   ;; Canonical response has the same byte length: names and SameSite only change case.
   (def set-cookie-wire-size ((b &u8-vec) (s i64) (e i64) (max-attrs i64) (max-len i64) (strict bool)) -> i64
     (if (or (not (bounds? (u8-vec-len b) s e)) (fx< max-attrs 0) (fx< max-len 0) (fx> (fx- e s) max-len)) -1
       (bind ((rc i64) (err i64) (p i64) (n i64) (v i64) (z i64) (q i64)) (pair-scan b s e)
-        (let ((flags (cond ((and (fx>= (fx- n s) 7) (lit-loop b s "__Host-" 0 t)) 16)
-                          ((and (fx>= (fx- n s) 9) (lit-loop b s "__Secure-" 0 t)) 32) (t 0))))
+        (let ((flags (cond ((and (fx>= (fx- n s) 7) (lit-loop b s 12794413089054559 0 7 0 t)) 16)
+                          ((and (fx>= (fx- n s) 9) (lit-loop b s 32217217107189599 11621 9 0 t)) 32) (t 0))))
           (if (and (fx= rc 0) (size-attrs b p e max-attrs strict 0 flags nil)) (fx- e s) -1)))))
 
-  ;; Emit a fixed canonical ASCII literal into a preflighted destination.
-  (def- put-lit ((d !u8-vec) (p i64) (v str) (i i64)) -> !u8-vec
-    (if (fx>= i (len v)) d (put-lit (u8-vec-set d (fx+ p i) (byte v i)) p v (fx+ i 1))))
+  ;; Emit a packed fixed ASCII literal into a preflighted destination.
+  (def- put-lit ((d !u8-vec) (p i64) (x i64) (y i64) (n i64) (i i64)) -> !u8-vec
+    (if (fx>= i n) d (put-lit (u8-vec-set d (fx+ p i) (lit-byte x y i)) p x y n (fx+ i 1))))
 
-  ;; Canonical spellings are bounded literals, never copied from untrusted names.
-  (def- attr-name ((id i64)) -> str
-    (case id (1 "Expires") (2 "Max-Age") (4 "Domain") (8 "Path") (16 "Secure")
-      (32 "HttpOnly") (64 "SameSite") (else "Partitioned")))
+  ;; Canonical Expires Max-Age Domain Path Secure HttpOnly SameSite
+  ;; Partitioned packs, never copied from untrusted names.
+  (def- attr-name ((id i64)) -> (values i64 i64 i64)
+    (case id (1 (values 32481164391381061 0 7)) (2 (values 28542502281175373 0 7)) (4 (values 121398885183300 0 6)) (8 (values 1752457552 0 4))
+      (16 (values 111542270125395 0 6)) (32 (values 30520584952902728 121 8)) (64 (values 32766904203305299 101 8)) (else (values 29682868828660048 1684369007 11))))
+
+  ;; Emit one canonical attribute name.
+  (def- put-attr-name ((d !u8-vec) (p i64) (id i64)) -> !u8-vec
+    (bind ((x i64) (y i64) (n i64)) (attr-name id) (put-lit d p x y n 0)))
+
+  ;; Emit canonical None, Lax or Strict for a validated SameSite value.
+  (def- put-samesite ((b &u8-vec) (v i64) (z i64) (d !u8-vec) (vp i64)) -> !u8-vec
+    (cond ((lit? b v z 1701736270 0 4 t) (put-lit d vp 1701736270 0 4 0))
+          ((lit? b v z 7889228 0 3 t) (put-lit d vp 7889228 0 3 0))
+          (t (put-lit d vp 127970319692883 0 6 0))))
 
   ;; Copy validated attributes, replacing standard names and SameSite value case.
   (def- emit-attrs ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
     (if (fx= p e) d
       (let* ((a (fx+ p 2)) (n (name-end b a e)) (id (attr-id b a n))
              (eq (and (fx< n e) (fx= (at b n) 61))) (v (if eq (fx+ n 1) n)) (z (attr-end b v e))
-             ((d1 !u8-vec) (put-lit (u8-vec-set (u8-vec-set d wp 59) (fx+ wp 1) 32) (fx+ wp 2) (attr-name id) 0))
+             ((d1 !u8-vec) (put-attr-name (u8-vec-set (u8-vec-set d wp 59) (fx+ wp 1) 32) (fx+ wp 2) id))
              (vp (fx+ wp (fx- v p))) ((d2 !u8-vec) (if eq (u8-vec-set d1 (fx- vp 1) 61) d1))
-             ((d3 !u8-vec) (if (fx= id 64) (put-lit d2 vp (cond ((lit? b v z "None" t) "None")
-                      ((lit? b v z "Lax" t) "Lax") (t "Strict")) 0) (copy b v z d2 vp))))
+             ((d3 !u8-vec) (if (fx= id 64) (put-samesite b v z d2 vp) (copy b v z d2 vp))))
         (emit-attrs b z e d3 (fx+ wp (fx- z p))))))
 
   ;; Whole-wire status emitter shares the affine production implementation.

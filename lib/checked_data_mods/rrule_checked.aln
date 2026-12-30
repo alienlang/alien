@@ -200,31 +200,35 @@
       (cond ((and (fx= a 83) (fx= b 85)) 0) ((and (fx= a 77) (fx= b 79)) 1) ((and (fx= a 84) (fx= b 85)) 2)
         ((and (fx= a 87) (fx= b 69)) 3) ((and (fx= a 84) (fx= b 72)) 4) ((and (fx= a 70) (fx= b 82)) 5)
         ((and (fx= a 83) (fx= b 65)) 6) (t -1))))
-  ;; True iff buf[p]..buf[p+n) equals the literal at s (case sensitive).
-  (def- lit-eq-loop ((buf &u8-vec) (p i64) (s str) (i i64) (rem i64)) -> bool
+  ;; True iff byte i of a two-pack literal is c, without reading any string.
+  (def- lit-byte? ((x i64) (y i64) (i i64) (c i64)) -> bool
+    (fx= c (if (fx< i 7) (fxand (fxshr x (fxshl i 3)) 255)
+             (fxand (fxshr y (fxshl (fx- i 7) 3)) 255))))
+  ;; True iff buf[p..] equals a packed literal (case sensitive).
+  (def- lit-eq-loop ((buf &u8-vec) (p i64) (x i64) (y i64) (i i64) (rem i64)) -> bool
     (requires (fx>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) t) ((fx= (get-u8 buf p) (byte s i)) (lit-eq-loop buf (fx+ p 1) s (fx+ i 1) (fx- rem 1)))
+    (cond ((fx<= rem 0) t) ((lit-byte? x y i (get-u8 buf p)) (lit-eq-loop buf (fx+ p 1) x y (fx+ i 1) (fx- rem 1)))
       (t nil)))
-  ;; True iff buf[p..p+len) equals s.
-  (def- lit-eq ((buf &u8-vec) (p i64) (s str)) -> bool (lit-eq-loop buf p s 0 (len s)))
-  ;; Part id for key span buf[ks..ke), or -1 for unknown. The length guard on each
-  ;; arm keeps lit-eq inside the span, exactly as a per-length dispatch would.
+  ;; True iff buf[p..p+n) equals the packed literal named at each call site.
+  (def- lit-eq ((buf &u8-vec) (p i64) (x i64) (y i64) (n i64)) -> bool (lit-eq-loop buf p x y 0 n))
+  ;; Part id for FREQ UNTIL COUNT INTERVAL BYSECOND BYMINUTE BYHOUR BYDAY BYMONTHDAY
+  ;; BYYEARDAY BYWEEKNO BYMONTH BYSETPOS WKST; length guards keep lit-eq in the span.
   (def- key-id ((buf &u8-vec) (ks i64) (ke i64)) -> i64
     (let ((n (fx- ke ks)))
-      (cond ((and (fx= n 4) (lit-eq buf ks "FREQ")) 0) ((and (fx= n 5) (lit-eq buf ks "UNTIL")) 1)
-        ((and (fx= n 5) (lit-eq buf ks "COUNT")) 2) ((and (fx= n 8) (lit-eq buf ks "INTERVAL")) 3)
-        ((and (fx= n 8) (lit-eq buf ks "BYSECOND")) 4) ((and (fx= n 8) (lit-eq buf ks "BYMINUTE")) 5)
-        ((and (fx= n 6) (lit-eq buf ks "BYHOUR")) 6) ((and (fx= n 5) (lit-eq buf ks "BYDAY")) 7)
-        ((and (fx= n 10) (lit-eq buf ks "BYMONTHDAY")) 8) ((and (fx= n 9) (lit-eq buf ks "BYYEARDAY")) 9)
-        ((and (fx= n 8) (lit-eq buf ks "BYWEEKNO")) 10) ((and (fx= n 7) (lit-eq buf ks "BYMONTH")) 11)
-        ((and (fx= n 8) (lit-eq buf ks "BYSETPOS")) 12) ((and (fx= n 4) (lit-eq buf ks "WKST")) 13) (t -1))))
-  ;; Freq code for value span buf[vs..ve), or -1.
+      (cond ((and (fx= n 4) (lit-eq buf ks 1363497542 0 4)) 0) ((and (fx= n 5) (lit-eq buf ks 327647776341 0 5)) 1)
+        ((and (fx= n 5) (lit-eq buf ks 362091466563 0 5)) 2) ((and (fx= n 8) (lit-eq buf ks 18390784836652617 76 8)) 3)
+        ((and (fx= n 8) (lit-eq buf ks 22042198527924546 68 8)) 4) ((and (fx= n 8) (lit-eq buf ks 23737692769311042 69 8)) 5)
+        ((and (fx= n 6) (lit-eq buf ks 90526355839298 0 6)) 6) ((and (fx= n 5) (lit-eq buf ks 383347087682 0 5)) 7)
+        ((and (fx= n 10) (lit-eq buf ks 20358893637818690 5849412 10)) 8) ((and (fx= n 9) (lit-eq buf ks 19230738706159938 22849 9)) 9)
+        ((and (fx= n 8) (lit-eq buf ks 22037809071610178 79 8)) 10) ((and (fx= n 7) (lit-eq buf ks 20358893637818690 0 7)) 11)
+        ((and (fx= n 8) (lit-eq buf ks 22324846030707010 83 8)) 12) ((and (fx= n 4) (lit-eq buf ks 1414744919 0 4)) 13) (t -1))))
+  ;; Freq code for SECONDLY MINUTELY HOURLY DAILY WEEKLY MONTHLY YEARLY, or -1.
   (def- freq-id ((buf &u8-vec) (vs i64) (ve i64)) -> i64
     (let ((n (fx- ve vs)))
-      (cond ((and (fx= n 8) (lit-eq buf vs "SECONDLY")) 0) ((and (fx= n 8) (lit-eq buf vs "MINUTELY")) 1)
-        ((and (fx= n 6) (lit-eq buf vs "HOURLY")) 2) ((and (fx= n 5) (lit-eq buf vs "DAILY")) 3)
-        ((and (fx= n 6) (lit-eq buf vs "WEEKLY")) 4) ((and (fx= n 7) (lit-eq buf vs "MONTHLY")) 5)
-        ((and (fx= n 6) (lit-eq buf vs "YEARLY")) 6) (t -1))))
+      (cond ((and (fx= n 8) (lit-eq buf vs 21467201357956435 89 8)) 0) ((and (fx= n 8) (lit-eq buf vs 21468326740773197 89 8)) 1)
+        ((and (fx= n 6) (lit-eq buf vs 98184333709128 0 6)) 2) ((and (fx= n 5) (lit-eq buf vs 383531958596 0 5)) 3)
+        ((and (fx= n 6) (lit-eq buf vs 98184215217495 0 6)) 4) ((and (fx= n 7) (lit-eq buf vs 25135146463022925 0 7)) 5)
+        ((and (fx= n 6) (lit-eq buf vs 98184332395865 0 6)) 6) (t -1))))
   ;; 4. Number and date parsing
   ;; Index of the first non-digit in buf[i..end), or end (fuel end - i).
   (def- digit-run ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
@@ -416,7 +420,7 @@
     (cond ((fx>= p q) -1) ((fx<= rem 0) -1) ((fx= (get-u8 buf p) 61) p)
       (t (find-eq-loop buf (fx+ p 1) q (fx- rem 1)))))
   ;; True iff buf[p..end) starts with RRULE: (6 bytes).
-  (def- has-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool (and (fx<= (fx+ p 6) end) (lit-eq buf p "RRULE:")))
+  (def- has-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool (and (fx<= (fx+ p 6) end) (lit-eq buf p 64069307814482 0 6)))
   ;; Start offset after an accepted prefix (p unchanged when refused).
   (def- after-prefix ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
     (if (and (flag-set? flags) (has-prefix? buf p end)) (fx+ p 6) p))

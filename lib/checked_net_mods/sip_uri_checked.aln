@@ -243,11 +243,15 @@
     (decreases (fx- e i))
     (cond ((fx>= i e) (fx= j je)) ((fx>= j je) nil)
           ((fx= (lower (atom b i)) (lower (atom b j))) (same-name? b (advance b i) e (advance b j) je)) (t nil)))
-  ;; Match a well-known name without constructing a decoded string.
-  (def- named? ((b &u8-vec) (i i64) (e i64) (s str) (j i64)) -> bool
+  ;; True iff byte i of a two-pack literal is c, without reading any string.
+  (def- lit-byte? ((x i64) (y i64) (i i64) (c i64)) -> bool
+    (fx= c (if (fx< i 7) (fxand (fxshr x (fxshl i 3)) 255)
+             (fxand (fxshr y (fxshl (fx- i 7) 3)) 255))))
+  ;; Match a packed well-known name (ttl transport user method lr maddr).
+  (def- named? ((b &u8-vec) (i i64) (e i64) (x i64) (y i64) (n i64) (j i64)) -> bool
     (decreases (fx- e i))
-    (cond ((fx>= i e) (fx= j (len s))) ((fx>= j (len s)) nil)
-          ((fx= (lower (atom b i)) (byte s j)) (named? b (advance b i) e s (fx+ j 1))) (t nil)))
+    (cond ((fx>= i e) (fx= j n)) ((fx>= j n) nil)
+          ((lit-byte? x y j (lower (atom b i))) (named? b (advance b i) e x y n (fx+ j 1))) (t nil)))
   ;; Token scan uses the raw SIP token class after strict escape validation.
   (def- token-span? ((b &u8-vec) (i i64) (e i64)) -> bool
     (decreases (fx- e i))
@@ -255,11 +259,11 @@
   ;; RFC well-known parameters: ttl numeric; transport/user/lr/method token;
   ;; maddr host. Known params except lr require '=' and a nonempty value.
   (def- known? ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (has bool)) -> bool
-    (cond ((named? b ns ne "ttl" 0) (and has (fx>= (number b vs ve 255) 0)))
-          ((or (named? b ns ne "transport" 0) (named? b ns ne "user" 0) (named? b ns ne "method" 0))
+    (cond ((named? b ns ne 7107700 0 3 0) (and has (fx>= (number b vs ve 255) 0)))
+          ((or (named? b ns ne 31367363490312820 29810 9 0) (named? b ns ne 1919251317 0 4 0) (named? b ns ne 110429656606061 0 6 0))
            (and has (fx< vs ve) (token-span? b vs ve)))
-          ((named? b ns ne "lr" 0) (or (not has) (and (fx< vs ve) (token-span? b vs ve))))
-          ((named? b ns ne "maddr" 0) (and has (fx> (host-kind b vs ve) 0))) (t t)))
+          ((named? b ns ne 29292 0 2 0) (or (not has) (and (fx< vs ve) (token-span? b vs ve))))
+          ((named? b ns ne 491310571885 0 5 0) (and has (fx> (host-kind b vs ve) 0))) (t t)))
   ;; Validate one field; shared verbatim by URI validation and streaming APIs.
   (def- field ((b &u8-vec) (s i64) (e i64) (hdr bool) (mode i64)) -> i64
     (let* ((eq (find b s e 61)) (has (fx< eq e))
@@ -269,7 +273,7 @@
             ((fx>= nb 0) (char-error b nb rc mode))
             ((and hdr (not has)) (fail -12 e mode))
             ((and has (not hdr) (fx= vs e)) (fail -10 vs mode))
-            (t (let* ((ttl (and (not hdr) (named? b s eq "ttl" 0)))
+            (t (let* ((ttl (and (not hdr) (named? b s eq 7107700 0 3 0)))
                       (vb (if ttl (digit-bad b vs e) (bad-char b vs e (if hdr 3 2)))))
                  (cond ((fx>= vb 0) (if ttl (fail -9 vb mode) (char-error b vb rc mode)))
                        ((and (not hdr) (not (known? b s eq vs e has))) (fail -10 (if has vs eq) mode))

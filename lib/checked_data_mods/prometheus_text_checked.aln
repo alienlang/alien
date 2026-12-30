@@ -165,14 +165,19 @@
   (def- line-end ((b &u8-vec) (p i64) (e i64)) -> i64
     (requires (fx<= p e)) (decreases (fx- e p))
     (find2 b p e 10 10))
-  ;; Compare a validated slice to one constant token.
-  (def- same ((b &u8-vec) (s i64) (e i64) (text str) (i i64)) -> bool
-    (cond
-      ((and (fx= i 0) (not (fx= (fx- e s) (len text)))) nil)
-      ((fx= i (len text)) (fx= (fx+ s i) e))
-      (t
-       (and (fx< (fx+ s i) e) (fx= (u8-vec-ref b (fx+ s i)) (byte text i))
-            (same b s e text (fx+ i 1))))))
+  ;; Byte i of a two-pack, seven-bytes-per-pack little-endian ASCII literal.
+  (def- lit-byte ((x i64) (y i64) (i i64)) -> i64
+    (if (fx< i 7) (fxand (fxshr x (fx* i 8)) 255)
+      (fxand (fxshr y (fx* (fx- i 7) 8)) 255)))
+  ;; Compare n bytes at s to one pack; the wrapper proved the span fits.
+  (def- lit-loop ((b &u8-vec) (s i64) (x i64) (n i64) (i i64)) -> bool
+    (or (fx= i n)
+        (and (fx= (u8-vec-ref b (fx+ s i)) (lit-byte x 0 i))
+             (lit-loop b s x n (fx+ i 1)))))
+  ;; Compare a validated slice to one packed constant token, a pack at a time.
+  (def- same ((b &u8-vec) (s i64) (e i64) (x i64) (y i64) (n i64)) -> bool
+    (and (fx= (fx- e s) n) (lit-loop b s x (if (fx< n 7) n 7) 0)
+         (or (fx<= n 7) (lit-loop b (fx+ s 7) y (fx- n 7) 0))))
   ;; A continuation byte, bounded by the logical slice end.
   (def- cont? ((b &u8-vec) (p i64) (e i64) (lo i64) (hi i64)) -> bool
     (and (fx< p e) (fx>= (u8-vec-ref b p) lo) (fx<= (u8-vec-ref b p) hi)))
@@ -212,7 +217,7 @@
     (if (and (fx< p e) (or (fx= (u8-vec-ref b p) 43) (fx= (u8-vec-ref b p) 45))) (fx+ p 1) p))
   ;; Complete strict float token, lexical only (no floating conversion).
   (def- float? ((b &u8-vec) (s i64) (e i64)) -> bool
-    (or (same b s e "NaN" 0) (same b s e "Inf" 0) (same b s e "+Inf" 0) (same b s e "-Inf" 0)
+    (or (same b s e 5136718 0 3) (same b s e 6712905 0 3) (same b s e 1718503723 0 4) (same b s e 1718503725 0 4)
       (let* ((p (signed-start b s e)) (d (digits b p e))
              (dot (and (fx< d e) (fx= (u8-vec-ref b d) 46)))
              (a (if dot (digits b (fx+ d 1) e) d)))
@@ -220,17 +225,22 @@
           (or (fx= a e)
             (and (fx< a e) (or (fx= (u8-vec-ref b a) 101) (fx= (u8-vec-ref b a) 69))
               (let* ((x (signed-start b (fx+ a 1) e)) (z (digits b x e))) (and (fx> z x) (fx= z e)))))))))
+  ;; Digit i of 9223372036854775807, or ...808 when negative (last byte differs).
+  (def- int-bound ((negative bool) (i i64)) -> i64
+    (cond ((fx= i 18) (if negative 56 55))
+          ((fx< i 14) (lit-byte 14134441877320249 15538526900073264 i))
+          (t (fxand (fxshr 808990007 (fx* (fx- i 14) 8)) 255))))
   ;; Lexical comparison of nineteen digits avoids boxing an int64 magnitude.
-  (def- int-limit? ((b &u8-vec) (p i64) (limit str) (i i64)) -> bool
+  (def- int-limit? ((b &u8-vec) (p i64) (negative bool) (i i64)) -> bool
     (if (fx= i 19) t
-      (let ((x (u8-vec-ref b (fx+ p i))) (y (byte limit i)))
-        (cond ((fx< x y) t) ((fx> x y) nil) (t (int-limit? b p limit (fx+ i 1)))))))
+      (let ((x (u8-vec-ref b (fx+ p i))) (y (int-bound negative i)))
+        (cond ((fx< x y) t) ((fx> x y) nil) (t (int-limit? b p negative (fx+ i 1)))))))
   ;; Skip leading zeroes before comparing against the signed int64 boundary.
   (def- int-range? ((b &u8-vec) (p i64) (e i64) (negative bool)) -> bool
     (cond ((fx= p e) t)
       ((fx= (u8-vec-ref b p) 48) (int-range? b (fx+ p 1) e negative))
       ((fx< (fx- e p) 19) t) ((fx> (fx- e p) 19) nil)
-      (t (int-limit? b p (if negative "9223372036854775808" "9223372036854775807") 0))))
+      (t (int-limit? b p negative 0))))
   ;; Timestamp integer part fits int64; OpenMetrics permits a fractional suffix.
   (def- timestamp? ((b &u8-vec) (s i64) (e i64) (f i64)) -> bool
     (let* ((p (signed-start b s e)) (d (digits b p e)))
@@ -304,7 +314,7 @@
     (if (and (fx< p e) (or (fx= (u8-vec-ref b p) 32) (fx= (u8-vec-ref b p) 9)))
       (directive-start b s (fx+ p 1) e)
       (let ((z (token-end b p e)))
-        (if (or (same b p z "HELP" 0) (same b p z "TYPE" 0) (same b p z "UNIT" 0)) p s))))
+        (if (or (same b p z 1347175752 0 4) (same b p z 1162893652 0 4) (same b p z 1414090325 0 4)) p s))))
   ;; Sample suffix carries canonical label bytes from the single validation pass.
   ;; info = kind + 16*label count; value end is cheaply derived by consumers.
   (def- sample-tail ((b &u8-vec) (s i64) (ne i64) (bs i64) (be i64) (p i64)
@@ -326,11 +336,12 @@
                ((fx= be e) (values be 0 0 0 0 0 -7 0))
                (t (sample-tail b s ne bs be (fx+ be 1) e f lc cn))))))
         (t (sample-tail b s ne -1 -1 ne e f 0 0)))))
-  ;; Accepted TYPE spellings, exact case.
+  ;; Accepted TYPE spellings counter gauge histogram summary untyped info
+  ;; stateset gaugehistogram unknown, exact case.
   (def- type? ((b &u8-vec) (s i64) (e i64)) -> bool
-    (or (same b s e "counter" 0) (same b s e "gauge" 0) (same b s e "histogram" 0)
-      (same b s e "summary" 0) (same b s e "untyped" 0) (same b s e "info" 0)
-      (same b s e "stateset" 0) (same b s e "gaugehistogram" 0) (same b s e "unknown" 0)))
+    (or (same b s e 32199698088816483 0 7) (same b s e 435527442791 0 5) (same b s e 32201875737766248 28001 9)
+      (same b s e 34184234955273587 0 7) (same b s e 28259031419481717 0 7) (same b s e 1868983913 0 4)
+      (same b s e 28555852229211251 116 8) (same b s e 29669657291350375 30787916450985075 14) (same b s e 31093567915781749 0 7)))
   ;; Directive suffix: one metric plus HELP text, TYPE or UNIT token.
   (def- directive ((b &u8-vec) (p i64) (e i64) (kind i64) (f i64))
                   -> (values i64 i64 i64 i64 i64 i64 i64 i64)
@@ -359,10 +370,10 @@
         ((not (fx= (u8-vec-ref b s) 35)) (sample b s (trim b s e) f mc))
         (t (let* ((a0 (skip b (fx+ s 1) e)) (a (directive-start b a0 a0 e)) (z (token-end b a e))
                   (om (fx> (fxand f 1) 0)))
-             (cond ((same b a z "HELP" 0) (directive b z e 2 f))
-               ((same b a z "TYPE" 0) (directive b z (trim b z e) 3 f))
-               ((same b a z "UNIT" 0) (if om (directive b z (trim b z e) 4 f) (comment b s e)))
-               ((and om (same b a z "EOF" 0))
+             (cond ((same b a z 1347175752 0 4) (directive b z e 2 f))
+               ((same b a z 1162893652 0 4) (directive b z (trim b z e) 3 f))
+               ((same b a z 1414090325 0 4) (if om (directive b z (trim b z e) 4 f) (comment b s e)))
+               ((and om (same b a z 4607813 0 3))
                 (if (fx= (skip b z e) e) (values -1 -1 -1 -1 -1 -1 5 0)
                   (values a 0 0 0 0 0 -13 0)))
                (t (comment b s e))))))))
@@ -466,9 +477,9 @@
   ;; Copy a validated source span after complete preflight.
   (def- copy ((d !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64)) -> !u8-vec
     (if (fx= p e) d (copy (u8-vec-set d wp (u8-vec-ref b p)) (fx+ wp 1) b (fx+ p 1) e)))
-  ;; Emit a constant header fragment.
-  (def- literal ((d !u8-vec) (wp i64) (text str) (i i64)) -> !u8-vec
-    (if (fx= i (len text)) d (literal (u8-vec-set d (fx+ wp i) (byte text i)) wp text (fx+ i 1))))
+  ;; Emit a packed constant header fragment of at most seven bytes.
+  (def- literal ((d !u8-vec) (wp i64) (x i64) (n i64) (i i64)) -> !u8-vec
+    (if (fx= i n) d (literal (u8-vec-set d (fx+ wp i) (lit-byte x 0 i)) wp x n (fx+ i 1))))
   ;; Emit validated labels without punctuation whitespace in-place.
   (def- emit-labels ((d !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (f i64) (first bool))
                     -> !u8-vec
@@ -509,7 +520,7 @@
                  ((d1 !u8-vec)
                    (case k
                      (7 d)
-                     (5 (literal d wp "# EOF\n" 0))
+                     (5 (literal d wp 11297093918755 6 0))
                      (6 (u8-vec-set (copy d wp b bs be) (fx+ wp (fx- be bs)) 10))
                      (1 (emit-sample d wp b ns ne bs be vs ve ts end f cn))
                      (else
@@ -518,10 +529,10 @@
                                 (literal d
                                   wp
                                   (cond
-                                    ((fx= k 2) "# HELP ")
-                                    ((fx= k 3) "# TYPE ")
-                                    (t "# UNIT "))
-                                  0))
+                                    ((fx= k 2) 9095487764832291)
+                                    ((fx= k 3) 9083410653126691)
+                                    (t 9099873078288419))
+                                  7 0))
                               (z (fx+ w (fx- ne ns)))
                               ((d2 !u8-vec) (copy (u8-vec-set (copy d0 w b ns ne) z 32) (fx+ z 1) b bs be)))
                          (u8-vec-set d2 (fx+ (fx+ z 1) (fx- be bs)) 10))))))

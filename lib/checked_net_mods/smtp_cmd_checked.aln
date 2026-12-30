@@ -232,18 +232,22 @@
     (or (digit? b) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
   ;; Fold one ASCII letter to lowercase and leave every other byte alone.
   (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-  ;; Match a lowercase literal at p without reading past e.
-  (def- match-loop ((buf &u8-vec) (p i64) (e i64) (s str) (i i64)) -> bool
-    (cond ((fx>= i (len s)) t)
+  ;; True iff byte i of a two-pack literal is c, without reading any string.
+  (def- lit-byte? ((x i64) (y i64) (i i64) (c i64)) -> bool
+    (fx= c (if (fx< i 7) (fxand (fxshr x (fxshl i 3)) 255)
+             (fxand (fxshr y (fxshl (fx- i 7) 3)) 255))))
+  ;; Match a packed lowercase literal at p without reading past e.
+  (def- match-loop ((buf &u8-vec) (p i64) (e i64) (x i64) (y i64) (n i64) (i i64)) -> bool
+    (cond ((fx>= i n) t)
           ((fx>= (fx+ p i) e) nil)
-          ((fx= (lower (get-u8 buf (fx+ p i))) (byte s i)) (match-loop buf p e s (fx+ i 1)))
+          ((lit-byte? x y i (lower (get-u8 buf (fx+ p i)))) (match-loop buf p e x y n (fx+ i 1)))
           (t nil)))
-  ;; True iff the literal fits at p and matches there in any case.
-  (def- match-at? ((buf &u8-vec) (p i64) (e i64) (s str)) -> bool
-    (and (fx<= (len s) (fx- e p)) (match-loop buf p e s 0)))
-  ;; True iff [s..e) is exactly the literal, in any case.
-  (def- span-is? ((buf &u8-vec) (s i64) (e i64) (text str)) -> bool
-    (and (fx= (fx- e s) (len text)) (match-loop buf s e text 0)))
+  ;; True iff the packed literal fits at p and matches there in any case.
+  (def- match-at? ((buf &u8-vec) (p i64) (e i64) (x i64) (y i64) (n i64)) -> bool
+    (and (fx<= n (fx- e p)) (match-loop buf p e x y n 0)))
+  ;; True iff [s..e) is exactly the packed literal, in any case.
+  (def- span-is? ((buf &u8-vec) (s i64) (e i64) (x i64) (y i64) (n i64)) -> bool
+    (and (fx= (fx- e s) n) (match-loop buf s e x y n 0)))
 
   ;; Byte masks over the seven bytes of a word, one lane each. Every mask
   ;; sets bit 7+8k exactly when lane k matches, with no borrow from a
@@ -436,7 +440,7 @@
   ;; zone identifiers stay outside the profile.
   (def- literal? ((buf &u8-vec) (s i64) (e i64)) -> bool
     (and (fx>= (fx- e s) 3) (fx= (get-u8 buf s) 91) (fx= (get-u8 buf (fx- e 1)) 93)
-         (if (match-at? buf (fx+ s 1) (fx- e 1) "ipv6:")
+         (if (match-at? buf (fx+ s 1) (fx- e 1) 250021834857 0 5)
            (ipv6-loop buf (fx+ s 6) (fx- e 1) 0 0 0 0 (fx+ s 6))
            (ipv4-loop buf (fx+ s 1) (fx- e 1) 0 0 0))))
   ;; The host of a path or EHLO, which may be a domain or a literal.
@@ -482,7 +486,7 @@
     (cond ((or (fx>= s e) (not (fx= (get-u8 buf s) 60))) (values -7 s -1 -1))
           ((and (fx< (fx+ s 1) e) (fx= (get-u8 buf (fx+ s 1)) 62))
            (if (fx= mail 1) (values 0 -1 (fx+ s 2) 2) (values -7 s -1 -1)))
-          ((and (fx= mail 0) (match-at? buf (fx+ s 1) e "postmaster>"))
+          ((and (fx= mail 0) (match-at? buf (fx+ s 1) e 32476745054777200 1047684468 11))
            (values 0 -1 (fx+ s 12) 4))
           (t (let* ((ls (fx+ s 1))
                     (at (if (fx= (get-u8 buf ls) 34)
@@ -515,7 +519,7 @@
   (def- param? ((buf &u8-vec) (s i64) (e i64)) -> bool
     (let ((eq (find-byte buf s e 61)))
       (and (fx> eq s) (alnum? (get-u8 buf s)) (keyword-loop buf (fx+ s 1) eq)
-           (if (span-is? buf s eq "size")
+           (if (span-is? buf s eq 1702521203 0 4)
              (and (fx< eq e) (digits-loop buf (fx+ eq 1) e 0))
              (or (fx= eq e)
                  (and (fx> e (fx+ eq 1)) (value-loop buf (fx+ eq 1) e)))))))
@@ -549,16 +553,16 @@
   ;; 4. Command grammar
   ;; ==========================================================================
 
-  ;; The verb ids in one table, matched against the whole first token so that
-  ;; HELOX is an unknown verb rather than HELO with a strange argument.
+  ;; Verb ids 1..14: helo ehlo mail rcpt data rset quit noop vrfy expn help auth
+  ;; starttls bdat, matched whole so HELOX stays unknown rather than HELO.
   (def- verb-of ((buf &u8-vec) (s i64) (t i64)) -> i64
-    (cond ((span-is? buf s t "helo") 1) ((span-is? buf s t "ehlo") 2)
-          ((span-is? buf s t "mail") 3) ((span-is? buf s t "rcpt") 4)
-          ((span-is? buf s t "data") 5) ((span-is? buf s t "rset") 6)
-          ((span-is? buf s t "quit") 7) ((span-is? buf s t "noop") 8)
-          ((span-is? buf s t "vrfy") 9) ((span-is? buf s t "expn") 10)
-          ((span-is? buf s t "help") 11) ((span-is? buf s t "auth") 12)
-          ((span-is? buf s t "starttls") 13) ((span-is? buf s t "bdat") 14)
+    (cond ((span-is? buf s t 1869374824 0 4) 1) ((span-is? buf s t 1869375589 0 4) 2)
+          ((span-is? buf s t 1818845549 0 4) 3) ((span-is? buf s t 1953522546 0 4) 4)
+          ((span-is? buf s t 1635017060 0 4) 5) ((span-is? buf s t 1952805746 0 4) 6)
+          ((span-is? buf s t 1953068401 0 4) 7) ((span-is? buf s t 1886351214 0 4) 8)
+          ((span-is? buf s t 2036757110 0 4) 9) ((span-is? buf s t 1852864613 0 4) 10)
+          ((span-is? buf s t 1886152040 0 4) 11) ((span-is? buf s t 1752462689 0 4) 12)
+          ((span-is? buf s t 30527340968768627 115 8) 13) ((span-is? buf s t 1952539746 0 4) 14)
           (t 0)))
   ;; A refused command, in the shape every command parser returns.
   (def- cmd-fail ((rc i64) (off i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
@@ -586,7 +590,7 @@
   (def- cmd-path ((buf &u8-vec) (s i64) (t i64) (c i64) (kind i64))
     -> (values i64 i64 i64 i64 i64 i64 i64 i64)
     (let ((ps (fx+ s (if (fx= kind 3) 10 8))))
-      (cond ((not (match-at? buf s c (if (fx= kind 3) "mail from:" "rcpt to:")))
+      (cond ((not (if (fx= kind 3) (match-at? buf s c 32200436788846957 3829103 10) (match-at? buf s c 31371405156180850 58 8)))
              (cmd-fail -5 t))
             (t (bind ((rc i64) (off i64) (pe i64) (flags i64))
                  (path-parse buf ps c (if (fx= kind 3) 1 0))
@@ -629,7 +633,7 @@
                (cond ((or (fx= me ms) (fx> (fx- me ms) 20) (not (mech-loop buf ms me)))
                       (cmd-fail -9 ms))
                      ((fx= me c) (cmd-ok 12 ms 0 -1 0 (fx- t s)))
-                     ((or (span-is? buf (fx+ me 1) c "=") (b64? buf (fx+ me 1) c))
+                     ((or (span-is? buf (fx+ me 1) c 61 0 1) (b64? buf (fx+ me 1) c))
                       (cmd-ok 12 ms 0 -1 8 (fx- t s)))
                      (t (cmd-fail -9 (fx+ me 1))))))))
   ;; An unsigned decimal that fits a fixnum, or -1. The bound is tested
@@ -648,7 +652,7 @@
                     (num (num-loop buf ns ne 0 0)))
                (cond ((fx< num 0) (cmd-fail -10 ns))
                      ((fx= ne c) (cmd-ok 14 ns 0 num 0 (fx- t s)))
-                     ((span-is? buf (fx+ ne 1) c "last") (cmd-ok 14 ns 0 num 1 (fx- t s)))
+                     ((span-is? buf (fx+ ne 1) c 1953718636 0 4) (cmd-ok 14 ns 0 num 1 (fx- t s)))
                      (t (cmd-fail -10 (fx+ ne 1))))))))
   ;; Dispatch one framed command content span on its verb.
   (def- cmd-parse ((buf &u8-vec) (s i64) (c i64))

@@ -116,13 +116,21 @@
     (decreases (fx- end p))
     (if (and (fx< p end) (id-byte? (u8-vec-ref buf p))) (word-end buf (fx+ p 1) end) p))
 
-  ;; True iff `buf[p..)` starts with `s[i..n)`. The caller has proven that the whole literal fits before `q`.
-  (def- starts? ((buf &u8-vec) (p i64) (s str) (i i64) (n i64)) -> bool
+  ;; True iff byte `i` of one pack is `c`, without reading any string.
+  (def- lit-byte? ((x i64) (i i64) (c i64)) -> bool
+    (fx= c (fxand (fxshr x (fxshl i 3)) 255)))
+
+  ;; Compare n bytes at p to one pack; the wrapper proved they fit.
+  (def- lit-loop ((buf &u8-vec) (p i64) (x i64) (n i64) (i i64) (fold i64)) -> bool
     (decreases (fx- n i))
-    (cond
-      ((fx>= i n) t)
-      ((fx= (u8-vec-ref buf p) (byte s i)) (starts? buf (fx+ p 1) s (fx+ i 1) n))
-      (t nil)))
+    (or (fx>= i n)
+        (and (lit-byte? x i (fxor (u8-vec-ref buf (fx+ p i)) fold))
+             (lit-loop buf p x n (fx+ i 1) fold))))
+
+  ;; True iff `buf[p..q)` starts with a packed literal, a pack at a time.
+  (def- starts? ((buf &u8-vec) (p i64) (q i64) (x i64) (y i64) (n i64) (fold i64)) -> bool
+    (and (fx<= (fx+ p n) q) (lit-loop buf p x (if (fx< n 7) n 7) 0 fold)
+         (or (fx<= n 7) (lit-loop buf (fx+ p 7) y (fx- n 7) 0 fold))))
 
   ;; Lowercase fold of byte `i`, for operator words whose length the caller has already matched.
   (def- low ((buf &u8-vec) (i i64)) -> i64
@@ -132,10 +140,9 @@
   (def- operator ((buf &u8-vec) (p i64) (q i64)) -> i64
     (let ((n (fx- q p)))
       (cond
-        ((and (fx= n 4) (fx= (low buf p) 119) (fx= (low buf (fx+ p 1)) 105)
-              (fx= (low buf (fx+ p 2)) 116) (fx= (low buf (fx+ p 3)) 104)) 1)
-        ((and (fx= n 3) (fx= (low buf p) 97) (fx= (low buf (fx+ p 1)) 110) (fx= (low buf (fx+ p 2)) 100)) 2)
-        ((and (fx= n 2) (fx= (low buf p) 111) (fx= (low buf (fx+ p 1)) 114)) 3)
+        ((and (fx= n 4) (starts? buf p q 1752459639 0 4 32)) 1)
+        ((and (fx= n 3) (starts? buf p q 6581857 0 3 32)) 2)
+        ((and (fx= n 2) (starts? buf p q 29295 0 2 32)) 3)
         (t 0))))
 
   ;; True iff every letter of `buf[p..q)` is upper case (`bit` 0) or lower case (`bit` 32).
@@ -149,11 +156,11 @@
 
   ;; True iff `buf[p..q)` starts with `LicenseRef-`.
   (def- license-ref? ((buf &u8-vec) (p i64) (q i64)) -> bool
-    (and (fx>= (fx- q p) 11) (fx= (u8-vec-ref buf p) 76) (starts? buf (fx+ p 1) "LicenseRef-" 1 11)))
+    (starts? buf p q 28555890632386892 761685330 11 0))
 
   ;; True iff `buf[p..q)` starts with `DocumentRef-`.
   (def- document-ref? ((buf &u8-vec) (p i64) (q i64)) -> bool
-    (and (fx>= (fx- q p) 12) (fx= (u8-vec-ref buf p) 68) (starts? buf (fx+ p 1) "DocumentRef-" 1 12)))
+    (starts? buf p q 31073768233463620 194991444596 12 0))
 
   ;; ============================================================================
   ;; 3. Validator. The scanners return an offset or a size, or `-(offset * 32 + n)` for error code `-n`.
@@ -243,6 +250,16 @@
   (def- rc-of ((r i64)) -> i64
     (if (fx< r 0) (fx- 0 (fxmod (fx- 0 r) 32)) 0))
 
+  ;; Classify one word read-only as q*8+code (operator 1..3, LicenseRef 4).
+  (def- count-word ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let* ((q (word-end buf (+ p 1) end))
+           (k (operator buf p q)))
+      (+ (* q 8)
+        (cond
+          ((> k 0) k)
+          ((license-ref? buf p q) 4)
+          (t 0)))))
+
   ;; Fill the counters from the valid text `buf[p..end)` with `sp` parentheses open. A `:` or `+` needs no state.
   (def- count-loop ((buf &u8-vec) (p i64) (end i64) (sp i64) (deepest i64) (w !i64-vec)) -> !i64-vec
     (decreases (fx- end p))
@@ -254,12 +271,12 @@
           ((fx= b 43) (count-loop buf (fx+ p 1) end sp deepest (bump w 6)))
           ((not (id-byte? b)) (count-loop buf (fx+ p 1) end sp deepest w))
           (t
-           (let* ((q (word-end buf (fx+ p 1) end)) (k (operator buf p q)))
+           (let* ((v (count-word buf p end)) (q (fxshr v 3)) (k (fxand v 7)))
              (cond
                ;; AND and OR each join two operands, so they also count the licenses after the first.
-               ((fx>= k 2) (count-loop buf q end sp deepest (bump (bump w k) 0)))
+               ((or (fx= k 2) (fx= k 3)) (count-loop buf q end sp deepest (bump (bump w k) 0)))
                ((fx= k 1) (count-loop buf q end sp deepest (bump w 1)))
-               ((license-ref? buf p q) (count-loop buf q end sp deepest (bump w 5)))
+               ((fx= k 4) (count-loop buf q end sp deepest (bump w 5)))
                (t (count-loop buf q end sp deepest w)))))))))
 
   ;; Validate `buf[start..end)` and fill the first ten slots of `w`. Allocates nothing.
