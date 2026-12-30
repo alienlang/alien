@@ -1,0 +1,114 @@
+;;; tests/dw/dw_table_files_test.aln -- Rights, locks and sizes of the files of an AlienDW table.
+;;; A file that is written anew is never open to more people than the files of the table, no lock stays behind, and a file that is too large
+;;; is an error and not a raise.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_table_files_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import dw.schema :as sc)
+(import dw.column :as c)
+(import dw.format :as f)
+(import dw.storage :as ds)
+(import dw.db_cdc_actor :as cdc)
+(import dw_test_helpers :as th)
+
+(def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+(def- all-ok ((oks (list bool))) -> bool (or (null oks) (and (car oks) (all-ok (cdr oks)))))
+(def- has-p ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+(def- (error-of a) ((r (res/Result a sc/DwErr))) -> str (match r ((res/Ok _) "") ((res/Err e) (sc/dw-err-msg e))))
+
+(def- schema () -> sc/DwSchema (th/ok-or-err (sc/dw-make-schema "t" (sc/dw-pvec-from-list (list (sc/make-dwcoldef "k" (sc/DwI64) nil))) (pvec-push (pvec-empty) 0))))
+(def- row ((k i64)) -> (pvec sc/DwVal) (pvec-push (pvec-empty) (sc/DwValI64 k)))
+(def- stripes ((k i64)) -> (pvec c/DwStripe) (c/dwtable-stripes (c/dw-build-table-from-rows (sc/dw-sbbf-make-table) (schema) (sc/dw-pvec-from-list (list (row k) (row (fx+ k 1)))) 0)))
+(def- dels ((k i64)) -> (pvec (pvec f/DwDelEntry)) (pvec-push (pvec-empty) (pvec-push (pvec-empty) (f/make-dwdelentry (th/ok-or-err (f/dw-pk-encode-canonical (schema) (row k))) 1 1))))
+
+;; The files below dir with their rights as text, 420 for 0644, or only those that are not in the list old.
+(def- rights ((p str)) -> i64 !fs-ro (let ((s (sys-stat p))) (if (null s) -1 (fxand (nth 2 s) 4095))))
+(def- files ((dir str)) -> (list str) !fs-ro (files-in dir (sys-readdir dir) nil))
+(def- files-in ((dir str) (ns (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null ns) acc
+    (let ((p (cat dir "/" (car ns)))) (files-in dir (cdr ns) (if (fx= (fxand (nth 2 (sys-stat p)) 61440) 16384) (append (files p) acc) (cons p acc))))))
+(def- set-rights ((p str) (m i64)) -> i64 !fs (let* ((fd (fd-open p 0 0)) (r (fd-fchmod fd m)) (_c (fd-close fd))) (if (fx= r 0) 0 (error (cat "chmod " p)))))
+(def- set-all ((ps (list str)) (m i64)) -> i64 !fs (if (null ps) 0 (progn (set-rights (car ps) m) (set-all (cdr ps) m))))
+;; Do all files of ps that are not in old have the rights m? There must be one.
+(def- new-have-p ((ps (list str)) (old (list str)) (m i64) (n i64)) -> bool (!io !fs-ro)
+  (cond ((null ps) (fx> n 0)) ((pairp (member (car ps) old)) (new-have-p (cdr ps) old m n))
+        ((fx= (rights (car ps)) m) (new-have-p (cdr ps) old m (fx+ n 1))) (t (progn (print (cat "  " (car ps) " has " (str (rights (car ps))))) nil))))
+
+;; The kinds of files that a commit writes: a table t in w with a baseline, a delta with a delete vector, and its first files.
+(def- table ((w str) (mode i64)) -> str (!io !fs !fs-ro !try)
+  (let* ((_m (sys-mkdir w)) (d (cat w "/t")) (_c (th/ok-or-err (ds/dw-create-table! w "t" (schema) mode))) (_b (th/ok-or-err (ds/dw-commit-cdc-delta! w d mode 0 (stripes 1) (pvec-empty) (f/CODEC-LZ4) t 1 7 1))))
+    (progn (th/ok-or-err (ds/dw-commit-cdc-delta! w d mode 1 (stripes 3) (dels 1) (f/CODEC-LZ4) nil 1 7 2)) d)))
+(def- commit ((w str) (d str) (mode i64) (v i64)) -> i64 (!io !fs !fs-ro !try) (th/ok-or-err (ds/dw-commit-cdc-delta! w d mode v (stripes (fx* 10 v)) (dels 2) (f/CODEC-LZ4) nil 1 7 (fx+ v 1))))
+(def- compact ((w str) (d str) (mode i64) (v i64)) -> i64 (!io !fs !fs-ro !try) (th/ok-or-err (ds/dw-commit-cdc-compact! w d mode v (stripes 5) (f/CODEC-LZ4) nil 1 7 (fx+ v 1))))
+
+;; ps without the lock files, which their owner must be able to write.
+(def- data-files ((ps (list str)) (acc (list str))) -> (list str) (if (null ps) acc (data-files (cdr ps) (if (has-p (car ps) ".flock") acc (cons (car ps) acc)))))
+;; Files with the rights m, in directories with dm, get new ones with want. CURRENT has the same name each time.
+(def- like ((w str) (mode i64) (name str) (m i64) (dm i64) (want i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w mode)) (old (files d)) (_s (set-all (data-files old nil) m)) (_d (set-all (list d (cat d "/stripes") (cat d "/deletes") (cat d "/snapshots")) dm)) (_c (commit w d mode 2)) (now (files d)) (a (new-have-p now old want 0)) (cur (rights (cat d "/CURRENT")))
+         (_p (compact w d mode 3)) (b (new-have-p (files d) now want 0)))
+    (chk (cat "new files next to old ones: " name) (and a (fx= cur want) b (fx= (rights (cat d "/CURRENT")) want) (res/ok-p (ds/dw-verify-table! d))))))
+
+;; One private file among open ones is enough: part is in the name of the newest of its kind.
+(def- one-private ((w str) (part str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (old (files d)) (_s (set-all (named old part nil) 384)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
+    (chk (cat "one private file keeps the new ones private: " part) (new-have-p (files d) old 384 0))))
+(def- named ((ps (list str)) (part str) (acc (list str))) -> (list str) (if (null ps) (if (null acc) (error part) acc) (named (cdr ps) part (if (has-p (car ps) part) (cons (car ps) acc) acc))))
+
+;; TABLE_META is written anew by an upgrade, and by the first commit after a create that couldn't finish.
+(def- meta ((w str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M1))) (p (cat d "/TABLE_META")) (_a (set-rights p 384)) (up (ds/dw-upgrade-lock-mode! w d)) (r1 (rights p)) (_w (write-file p (f/dw-table-meta-encode (f/make-dwtablemeta (f/LOCK-MODE-M2) 2 0)))) (_b (set-rights p 384)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
+    (chk "TABLE_META stays private in an upgrade and in the commit that finishes a create" (and (res/ok-p up) (fx= r1 384) (fx= (rights p) 384) (fx= (f/dwtablemeta-init-synced (th/ok-or-err (f/dw-table-meta-decode (read-file p)))) 1)))))
+
+;; The durable HTAP actor: a start with other rows and a flush.
+(def- snap ((v i64) (tx i64)) -> st/DbSnap
+  (let* ((ts (dbt/make-tableschema 1 "t" 1 "k" (list (dbt/make-coldef "k" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'full)) (x (match (st/db-create-table (st/db-empty-snap "0123456789abcdef") ts) ((res/Ok y) y) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (y (match (st/db-snap-put x 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt v)))) ((res/Ok z) z) ((res/Err e) (error (dbt/db-err-msg e))))))
+    (st/make-dbsnap (st/dbsnap-db-uuid y) tx tx (st/dbsnap-tables y) (st/dbsnap-name-to-id y))))
+(def- actor ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_m (sys-mkdir w)) (go (lambda ((v i64) (tx i64)) -> bool (res/ok-p (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start w "t" (snap v tx) 1 7 1 0)))))) (_a (go 5 11)) (old (files w)) (_s (set-all old 384)) (_b (go 6 12)))
+    (chk "a durable HTAP table that is private stays private at a start with other rows" (and (new-have-p (files w) old 384 0) (fx= (rights (cat w "/t/CURRENT")) 384)))))
+
+;; Lock files belong to their owner, and none stays taken.
+(def- free-p ((p str)) -> bool !fs (let* ((fd (fd-open p 66 384)) (r (if (fx< fd 0) -1 (fd-flock fd 6))) (_c (if (fx< fd 0) 0 (fd-close fd)))) (fx>= r 0)))
+(def- locks ((w str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (l (th/ok-or-err (ds/dw-acquire-reader-lease d 2))) (lease (rights (ds/dwreaderlease-path l))) (_r (ds/dw-release-reader-lease l)) (m1 (table (cat w "/m1") (f/LOCK-MODE-M1))) (lk (cat m1 "/.commit.lock"))
+         (seen (th/ok-or-err (ds/with-commit-lock m1 (f/LOCK-MODE-M1) (lambda ((_t f/DwTableMeta)) -> (res/Result i64 sc/DwErr) (res/Ok (rights lk)))))) (ps (list (cat w "/.create.flock") (cat d "/.commit.flock") (cat d "/leases/.gate.flock"))))
+    (chk "the files of locks and leases are private" (and (fx= lease 384) (fx= seen 384) (new-have-p ps nil 384 0) (null (sys-stat lk))))))
+
+;; A lock file that can't be removed: the work is done, and the next writer learns what is in its way. A second use inside is refused.
+(def- stuck ((w str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((m (f/LOCK-MODE-M1)) (d (table w m)) (lk (cat d "/.commit.lock")) (twice (ds/with-commit-lock d m (lambda ((_t f/DwTableMeta)) -> (res/Result i64 sc/DwErr) (ds/with-commit-lock d m (lambda ((_u f/DwTableMeta)) -> (res/Result i64 sc/DwErr) (res/Ok 1))))))
+         (r (ds/with-commit-lock d m (lambda ((_t f/DwTableMeta)) -> (res/Result i64 sc/DwErr) (progn (sys-unlink lk) (sys-mkdir lk) (res/Ok 7))))) (next (error-of (ds/dw-commit-append! w d m -1 (stripes 9) nil))))
+    (chk "an M1 lock that can't be removed is named to the next writer" (and (has-p (error-of twice) lk) (match r ((res/Ok 7) t) (_ nil)) (has-p next lk) (has-p next "dw-break-lock!")))))
+
+;; A file of more than 64 MiB, as much as a string holds: an error everywhere, and the vacuum gives both locks back.
+(def- grow ((p str) (n i64)) -> i64 !fs (let* ((fd (fd-open p 1 384)) (r (fd-ftruncate fd n)) (_c (fd-close fd))) r))
+(def- large ((w str) (n i64) (part str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (_g (grow (cat d "/snapshots/v_1.alndwc") n)) (v (xa-try (lambda () -> str (error-of (ds/dw-vacuum-online! d 5))))) (free (and (free-p (cat d "/leases/.gate.flock")) (free-p (cat d "/.commit.flock"))))
+         (o (xa-try (lambda () -> str (error-of (ds/dw-open-table-version d (f/LOCK-MODE-M2) 1))))) (l (if free (ds/dw-acquire-reader-lease d 2) (res/Err (sc/DwErrLocked "")))) (_r (match l ((res/Ok x) (ds/dw-release-reader-lease x)) ((res/Err _) nil))))
+    (chk (cat "a file of " (str n) " bytes is an error, and the vacuum keeps no lock") (and (eq (at v 0) 'ok) (has-p (str (at v 1)) part) (eq (at o 0) 'ok) (has-p (str (at o 1)) part) free (res/ok-p l)))))
+
+;; Run f in its own directory. A raised error is a failure of this case only.
+(def- (in-dir !e) ((name str) (f (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "dw-table-files-XXXXXX") "")) (out (at r 1)) (i (string-find out "\n" 0)) (w (if (fx< i 0) out (sub out 0 i))))
+    (if (or (not (fx= (at r 0) 0)) (equal w "")) (chk (cat name ": scratch directory") nil)
+      (let* ((tr (xa-try (lambda () (funcall f (cat w "/w"))))) (_rm (sys-exec (list "rm" "-rf" "--" w) "")))
+        (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
+
+;; New files are 0644 less the umask, so a stricter umask than 022 hides what these cases are about.
+(def- usual-p ((w str)) -> bool (!io !fs !fs-ro)
+  (let* ((_m (sys-mkdir w)) (p (cat w "/probe")) (_p (fd-close (fd-open p 13 420)))) (or (fx= (rights p) 420) (progn (print "[SKIP] rights of 0644 and 0640: the umask is stricter than 022") nil))))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((m1 (f/LOCK-MODE-M1)) (m2 (f/LOCK-MODE-M2)) (usual (in-dir "umask" usual-p))
+         (a (all-ok (list (in-dir "0600" (lambda ((w str)) -> bool (like w m2 "0600" 384 448 384))) (in-dir "0600 in M1" (lambda ((w str)) -> bool (like w m1 "0600 in M1" 384 448 384)))
+                          (in-dir "0640" (lambda ((w str)) -> bool (like w m2 "0640, whose group can't be seen" 416 488 384))))))
+         (b (or (not usual) (all-ok (list (in-dir "0644" (lambda ((w str)) -> bool (like w m2 "0644" 420 493 420))) (in-dir "0666" (lambda ((w str)) -> bool (like w m2 "0666 gives 0644" 438 511 420))) (in-dir "0444" (lambda ((w str)) -> bool (like w m2 "0444, and its owner can write" 292 448 420)))
+                                          (in-dir "setgid" (lambda ((w str)) -> bool (like w m2 "0640 in directories that give their group" 416 1512 416)))))))
+         (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
+                          (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
+         (e (all-ok (list (in-dir "too large" (lambda ((w str)) -> bool (large w 67108865 "64 MiB"))) (in-dir "largest" (lambda ((w str)) -> bool (large w 67108864 "corrupt"))) (in-dir "far too large" (lambda ((w str)) -> bool (large w 209715200 "64 MiB")))))))
+    (if (and a b d e) (progn (print "DW_TABLE_FILES_OK ALL_TESTS_PASSED") 0) (progn (print "DW_TABLE_FILES FAILED") 1))))

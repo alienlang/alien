@@ -5,6 +5,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- **AlienDW tables keep their files private:** a commit, a flush and an upgrade gave every new file the rights `0644`, also in a
+  table whose files were `0600`. Now a new file is never open to more people than the files of its table. **Change needed for
+  tables that are shared with a group as `0640`:** use `chmod g+s` on their directories, otherwise new files are `0600`
+  ([details](dw.md)).
+- **AlienDW: no reader waits for ever after a failed vacuum.** A file of more than 64 MiB in a table raised an error instead of
+  returning one, `dw-vacuum-online!` then kept its lock, and the next reader never came back. Such a file is an error now, and
+  each lock is given back also when the work under it raises.
 - **The compiler sheds 0.59% of its `.data` without changing what it emits:** Removing layout that the reader ignores from 895 embedded AIR templates cuts x86-64 `.data` by 49,344 bytes (8,433,920 to 8,384,576) and gives AArch64 the same saving. Each template was checked against the compiler reader, including the spaces that separate concatenated fragments, while packed messages, diagnostics, and generated header text stay byte for byte identical.
 - **Native IR verification avoids caller-first rescans:** x86-64 no-heap summaries propagate trap kinds along reverse call edges. Typed Alien-S settles recursive components with a FIFO worklist. After the exact-work budget, bounds widening counts repeated increases per parameter instead of widening its first late update.
 - Closed all 21 Active-WIP cells in Pure-Alien Tier P1-B Batch 2A RecSys on 1x A100 (`27/29` WIN, `2` TIE, `0` Active WIP, `1.5157x` geomean) via 22 new zero-spill Pure-Alien PTX kernels in [`bench/ml/recsys_p1b/`](../bench/ml/recsys_p1b/).

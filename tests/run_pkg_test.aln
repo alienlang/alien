@@ -10761,6 +10761,8 @@
       (ra run-modes "dw_r87 multimodal regressions --strict-types --caps none" "tests/dw/dw_r87_multimodal_regress_test.aln" strict
         "DW_R87_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r87" "tests/dw/dw_r87_multimodal_regress_test.aln")
+      (ra run-modes "dw rights, locks and sizes of table files --strict-types" "tests/dw/dw_table_files_test.aln" ("--strict-types" "--lib-dir" "tests/dw")
+        "DW_TABLE_FILES_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw durable HTAP table after a restore --strict-types" "tests/dw/dw_htap_restart_test.aln" ("--strict-types" "--lib-dir" "tests/dw")
         "DW_HTAP_RESTART_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw durable HTAP table after a flush --strict-types" "tests/dw/dw_htap_flush_test.aln" ("--strict-types" "--lib-dir" "tests/dw")

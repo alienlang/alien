@@ -314,6 +314,20 @@ not read ALNNMB1 or Parquet files directly.
   without freeing the target tensors. `make test-dw-stream` also runs the Alien binding
   and session lifetime tests when a prebuilt Alien compiler is available.
 
+### Who can read the files of a table (`dw.storage`)
+
+The first files of a table have the rights `0644` less the umask. After that, no commit, flush, compaction or upgrade opens a
+table to more people: a new file can be read by the group and by others only when `TABLE_META` and the newest snapshot, stripe
+and delete vector all can. So `chmod 0600` on the files of a table is enough to keep it private, and to open it again, all of
+them need the new rights.
+
+- **Groups:** a program can't see here which group a file has. When others can't read the files, a new one is `0600`, not
+  `0640`, unless its directory gives its group to new files. To share a table with a group, use `chmod g+s` on the directory
+  of the table and on `stripes`, `deletes` and `snapshots` in it.
+- **Locks:** lock and lease files are always `0600`. They hold no data, and only their owner could use them before too.
+- **Windows** has no such rights. There the access list of the directory decides.
+- **Size:** a file of more than 64 MiB can't be one of a table and is refused with an error.
+
 ### Zero-ETL AlienDB & Alien-ML Integration
 
 - **From AlienDB (`db`)**:
