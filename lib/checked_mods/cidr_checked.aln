@@ -62,775 +62,362 @@
 ;;;   require exact-fit capacity (`wp + sz <= len(out)`), and leave `out` untouched on error.
 (module cidr_checked
   (export FLAG-NONE FLAG-ALLOW-HOST-BITS FLAG-IPV4-ONLY FLAG-IPV6-ONLY FLAG-REQUIRE-PREFIX
-          cidr-meta-new cidr-meta-rc cidr-meta-host-bits?
-          cidr-validate-into cidr-validate cidr-valid?
-          ip-validate-into ip-valid?
-          cidr-canonical-wire-size cidr-network-wire-size
-          cidr-emit-canonical-into cidr-emit-network-into
-          cidr-err-msg)
-
-  ;; ============================================================================
+          cidr-meta-new cidr-meta-rc cidr-meta-host-bits? cidr-validate-into cidr-validate cidr-valid?
+          ip-validate-into ip-valid? cidr-canonical-wire-size cidr-network-wire-size
+          cidr-emit-canonical-into cidr-emit-network-into cidr-err-msg)
   ;; 1. Flags, Bounds, Buffer Primitives & 12-Slot Metadata Helpers
-  ;; ============================================================================
-
   ;; Default strict mode: network-only CIDR or bare IP, IPv4 or IPv6.
   (def FLAG-NONE () -> i64 0)
-
   ;; Permit non-zero host bits in `addr/prefix`.
   (def FLAG-ALLOW-HOST-BITS () -> i64 1)
-
   ;; Accept only IPv4 addresses and prefixes.
   (def FLAG-IPV4-ONLY () -> i64 2)
-
   ;; Accept only IPv6 addresses and prefixes.
   (def FLAG-IPV6-ONLY () -> i64 4)
-
   ;; Require an explicit `/prefix` suffix.
   (def FLAG-REQUIRE-PREFIX () -> i64 8)
-
   ;; True iff `bit` is enabled in `flags`.
-  (def- flag-set? ((flags i64) (bit i64)) -> bool
-    (not (fx= (fxand flags bit) 0)))
-
+  (def- flag-set? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
   ;; True iff `flags` contains only valid bits (0..15) and does not conflict.
-  (def- valid-flags? ((flags i64)) -> bool
-    (and (>= flags 0)
-         (<= flags 15)
+  (def- valid-flags? ((flags i64)) -> bool (and (>= flags 0) (<= flags 15)
          (not (and (flag-set? flags 2) (flag-set? flags 4)))))
-
   ;; True iff `[pos .. end)` is a valid subrange of a buffer of length `n`.
-  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
-    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
-
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
   ;; Overflow-free bounded span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
   (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
     (and (>= blen 0) (>= pos 0) (<= pos blen) (>= n 0) (<= n (- blen pos))))
-
   ;; Safe byte read returning `0` when `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
   ;; Safe byte write leaving `out` unchanged if `wp` or `b` is out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
-      (u8-vec-set out wp b)
-      out))
-
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
   ;; Safe metadata slot read returning `-1` when `i` is out of bounds.
-  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
-    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
-
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
   ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
-
   ;; Allocate a fresh 12-slot metadata vector initialized to `-1`.
-  (def cidr-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
-
+  (def cidr-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Return `0` when `meta` holds a valid result (`len >= 12` and `meta[0] >= 0`), else negative error code.
   (def cidr-meta-rc ((meta &i64-vec)) -> i64
     (if (< (i64-vec-len meta) 12) -1 (let ((v (get-i64 meta 0))) (if (>= v 0) 0 v))))
-
   ;; True iff `meta` holds a valid CIDR whose raw address has non-zero host bits.
-  (def cidr-meta-host-bits? ((meta &i64-vec)) -> bool
-    (and (>= (i64-vec-len meta) 12)
-         (>= (get-i64 meta 0) 0)
-         (not (and (= (get-i64 meta 4) (get-i64 meta 8))
-                   (= (get-i64 meta 5) (get-i64 meta 9))
-                   (= (get-i64 meta 6) (get-i64 meta 10))
-                   (= (get-i64 meta 7) (get-i64 meta 11))))))
-
+  (def cidr-meta-host-bits? ((meta &i64-vec)) -> bool (and (>= (i64-vec-len meta) 12) (>= (get-i64 meta 0) 0)
+         (not (and (= (get-i64 meta 4) (get-i64 meta 8)) (= (get-i64 meta 5) (get-i64 meta 9))
+                   (= (get-i64 meta 6) (get-i64 meta 10)) (= (get-i64 meta 7) (get-i64 meta 11))))))
   ;; Clear slots `i..i+rem` of an undersized metadata vector to `-1`.
-  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((<= rem 0) meta)
-      ((>= i (i64-vec-len meta)) meta)
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) meta) ((>= i (i64-vec-len meta)) meta)
       (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
-
   ;; Clear every slot of an undersized (`< 12`-slot) metadata vector to `-1`.
   (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
     (let ((n (i64-vec-len meta))) (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
-
   ;; Overwrite all 12 slots of `meta` (or clear every slot to `-1` when `len < 12`).
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64)
                     (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
-    (if (< (i64-vec-len meta) 12) (clear-short-meta meta)
-      (put-i64 (put-i64 (put-i64 (put-i64
-        (put-i64 (put-i64 (put-i64 (put-i64
-          (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
-          4 s4) 5 s5) 6 s6) 7 s7)
-        8 s8) 9 s9) 10 s10) 11 s11)))
-
+    (if (< (i64-vec-len meta) 12) (clear-short-meta meta) (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+          4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9) 10 s10) 11 s11)))
   ;; Record error code `err` at absolute offset `off` and reset slots `2..11` to `-1`.
   (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
     (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
-
-  ;; ============================================================================
   ;; 2. Character Classifiers & 32-Bit Limb Helpers
-  ;; ============================================================================
-
   ;; True iff byte `b` is an ASCII decimal digit `'0'..'9'`.
-  (def- dec-digit? ((b i64)) -> bool
-    (and (>= b 48) (<= b 57)))
-
+  (def- dec-digit? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
   ;; Hex value (`0..15`) of ASCII byte `b`, or `-1` on a non-hex byte.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (>= b 48) (<= b 57)) (- b 48))
-      ((and (>= b 65) (<= b 70)) (- b 55))
-      ((and (>= b 97) (<= b 102)) (- b 87))
-      (t -1)))
-
+  (def- hex-val ((b i64)) -> i64 (cond ((and (>= b 48) (<= b 57)) (- b 48)) ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87)) (t -1)))
   ;; True iff byte `b` is an ASCII non-hex letter (`'g'..'z'` or `'G'..'Z'`).
-  (def- non-hex-alpha? ((b i64)) -> bool
-    (or (and (>= b 71) (<= b 90))
-        (and (>= b 103) (<= b 122))))
-
+  (def- non-hex-alpha? ((b i64)) -> bool (or (and (>= b 71) (<= b 90)) (and (>= b 103) (<= b 122))))
   ;; Mask unsigned 32-bit limb `w` (`0..0xFFFFFFFF`) to its top `k` bits.
-  (def- mask-limb ((w i64) (k i64)) -> i64
-    (cond
-      ((<= k 0) 0)
-      ((>= k 32) (fxand w 4294967295))
-      (t (let ((sh (- 32 k)))
+  (def- mask-limb ((w i64) (k i64)) -> i64 (cond ((<= k 0) 0) ((>= k 32) (fxand w 4294967295)) (t (let ((sh (- 32 k)))
            (fxshl (fxshr (fxand w 4294967295) sh) sh)))))
-
   ;; Mask four unsigned 32-bit limbs `(w0..w3)` by prefix length `pfx` (`<0` leaves unmasked).
-  (def- mask-limbs ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (pfx i64)) -> (values i64 i64 i64 i64)
-    (if (< pfx 0)
-      (values w0 w1 w2 w3)
-      (values (mask-limb w0 pfx)
-              (mask-limb w1 (- pfx 32))
-              (mask-limb w2 (- pfx 64))
+  (def- mask-limbs ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (pfx i64)) -> (values i64 i64 i64 i64) (if (< pfx 0)
+      (values w0 w1 w2 w3) (values (mask-limb w0 pfx) (mask-limb w1 (- pfx 32)) (mask-limb w2 (- pfx 64))
               (mask-limb w3 (- pfx 96)))))
-
   ;; True iff raw limbs equal masked network limbs.
-  (def- limbs-eq? ((w0 i64) (w1 i64) (w2 i64) (w3 i64)
-                   (nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64)) -> bool
+  (def- limbs-eq? ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64)) -> bool
     (and (= w0 nw0) (= w1 nw1) (= w2 nw2) (= w3 nw3)))
-
   ;; True iff byte `b` can appear in an IPv4 or IPv6 address literal (hex digit, `.`, or `:`).
-  (def- addr-byte? ((b i64)) -> bool
-    (or (dec-digit? b)
-        (and (>= b 65) (<= b 70))
-        (and (>= b 97) (<= b 102))
-        (= b 46)
+  (def- addr-byte? ((b i64)) -> bool (or (dec-digit? b) (and (>= b 65) (<= b 70)) (and (>= b 97) (<= b 102)) (= b 46)
         (= b 58)))
-
   ;; Return the first index of `/` in `buf[i..end)` stopping early on any non-address byte.
-  (def- find-slash-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (>= i end) (<= rem 0)) -1)
-      (t
-       (let ((b (get-u8 buf i)))
-         (cond
-           ((= b 47) i)
-           ((addr-byte? b) (find-slash-loop buf (+ i 1) end (- rem 1)))
-           (t -1))))))
-
+  (def- find-slash-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem) (cond
+      ((or (>= i end) (<= rem 0)) -1) (t (let ((b (get-u8 buf i))) (cond ((= b 47) i)
+           ((addr-byte? b) (find-slash-loop buf (+ i 1) end (- rem 1))) (t -1))))))
   ;; Insert a pre-`::` 16-bit hextet `val` at index `idx` (`0..7`) into `(w0..w3)`.
-  (def- put-hextet ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (idx i64) (val i64))
-    -> (values i64 i64 i64 i64)
-    (case idx
-      (0 (values (fxor w0 (fxshl val 16)) w1 w2 w3))
-      (1 (values (fxor w0 val) w1 w2 w3))
-      (2 (values w0 (fxor w1 (fxshl val 16)) w2 w3))
-      (3 (values w0 (fxor w1 val) w2 w3))
-      (4 (values w0 w1 (fxor w2 (fxshl val 16)) w3))
-      (5 (values w0 w1 (fxor w2 val) w3))
-      (6 (values w0 w1 w2 (fxor w3 (fxshl val 16))))
-      (else (values w0 w1 w2 (fxor w3 val)))))
-
+  (def- put-hextet ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (idx i64) (val i64)) -> (values i64 i64 i64 i64) (case idx
+      (0 (values (fxor w0 (fxshl val 16)) w1 w2 w3)) (1 (values (fxor w0 val) w1 w2 w3))
+      (2 (values w0 (fxor w1 (fxshl val 16)) w2 w3)) (3 (values w0 (fxor w1 val) w2 w3))
+      (4 (values w0 w1 (fxor w2 (fxshl val 16)) w3)) (5 (values w0 w1 (fxor w2 val) w3))
+      (6 (values w0 w1 w2 (fxor w3 (fxshl val 16)))) (else (values w0 w1 w2 (fxor w3 val)))))
   ;; Shift post-`::` limbs `(qw0..qw3)` left by 16 bits and append 16-bit hextet `val`.
-  (def- push-post-hextet ((qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64) (val i64))
-    -> (values i64 i64 i64 i64)
-    (values (fxor (fxshl (fxand qw0 65535) 16) (fxshr qw1 16))
-            (fxor (fxshl (fxand qw1 65535) 16) (fxshr qw2 16))
-            (fxor (fxshl (fxand qw2 65535) 16) (fxshr qw3 16))
-            (fxor (fxshl (fxand qw3 65535) 16) val)))
-
-  ;; ============================================================================
+  (def- push-post-hextet ((qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64) (val i64)) -> (values i64 i64 i64 i64)
+    (values (fxor (fxshl (fxand qw0 65535) 16) (fxshr qw1 16)) (fxor (fxshl (fxand qw1 65535) 16) (fxshr qw2 16))
+            (fxor (fxshl (fxand qw2 65535) 16) (fxshr qw3 16)) (fxor (fxshl (fxand qw3 65535) 16) val)))
   ;; 3. Strict IPv4 Parser (standalone and embedded IPv6 suffix)
-  ;; ============================================================================
-
-  ;; Scan 1..3 decimal digits of one IPv4 octet starting at `pos` inside `[pos..limit)`.
-  ;; Returns `(values rc next-or-off val)`. `rc == 0` on ok, `-3`/`-4`/`-5` on err (or `-8` when `emb`).
+  ;; Scan 1..3 decimal digits of one IPv4 octet starting at `pos` inside `[pos..limit)`. Returns `(values rc
+  ;; next-or-off val)`. `rc == 0` on ok, `-3`/`-4`/`-5` on err (or `-8` when `emb`).
   (def- v4-oct-loop ((buf &u8-vec) (pos i64) (limit i64) (start-oct i64)
-                     (ndig i64) (val i64) (emb bool) (rem i64)) -> (values i64 i64 i64)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (>= pos limit) (<= rem 0))
-       (if (= ndig 0)
-         (values (if emb -8 -5) pos 0)
-         (values 0 pos val)))
-      (t
-       (let ((b (get-u8 buf pos)))
-         (cond
-           ((dec-digit? b)
-            (let ((d (- b 48)))
-              (cond
-                ((and (= ndig 1) (= val 0))
-                 (values (if emb -8 -4) pos 0))
-                ((>= ndig 3)
-                 (values (if emb -8 -4) pos 0))
-                (t
-                 (let ((nv (+ (* val 10) d)))
-                   (if (and (= ndig 2) (> nv 255))
-                     (values (if emb -8 -4) start-oct 0)
-                     (v4-oct-loop buf (+ pos 1) limit start-oct (+ ndig 1) nv emb (- rem 1))))))))
-           ((= b 46)
-            (if (= ndig 0)
-              (values (if emb -8 -5) pos 0)
-              (values 0 pos val)))
-           ((non-hex-alpha? b)
-            (values (if emb -8 -4) pos 0))
-           ((and (>= b 65) (<= b 70))
-            (values (if emb -8 -4) pos 0))
-           ((and (>= b 97) (<= b 102))
-            (values (if emb -8 -4) pos 0))
-           (t
-            (values (if emb -8 -3) pos 0)))))))
-
-  ;; Parse exact 4 decimal IPv4 octets over `buf[pos..limit)`.
-  ;; Returns `(values rc off packed-u32)` (`rc == 0` on ok, `-3`/`-4`/`-5`/`-8` on err).
+                     (ndig i64) (val i64) (emb bool) (rem i64)) -> (values i64 i64 i64) (requires (>= rem 0))
+    (decreases rem) (cond ((or (>= pos limit) (<= rem 0)) (if (= ndig 0) (values (if emb -8 -5) pos 0)
+         (values 0 pos val))) (t (let ((b (get-u8 buf pos))) (cond ((dec-digit? b) (let ((d (- b 48))) (cond
+                ((and (= ndig 1) (= val 0)) (values (if emb -8 -4) pos 0)) ((>= ndig 3) (values (if emb -8 -4) pos 0))
+                (t (let ((nv (+ (* val 10) d))) (if (and (= ndig 2) (> nv 255)) (values (if emb -8 -4) start-oct 0)
+                     (v4-oct-loop buf (+ pos 1) limit start-oct (+ ndig 1) nv emb (- rem 1)))))))) ((= b 46)
+            (if (= ndig 0) (values (if emb -8 -5) pos 0) (values 0 pos val))) ((non-hex-alpha? b)
+            (values (if emb -8 -4) pos 0)) ((and (>= b 65) (<= b 70)) (values (if emb -8 -4) pos 0))
+           ((and (>= b 97) (<= b 102)) (values (if emb -8 -4) pos 0)) (t (values (if emb -8 -3) pos 0)))))))
+  ;; Parse exact 4 decimal IPv4 octets over `buf[pos..limit)`. Returns `(values rc off packed-u32)` (`rc == 0` on ok,
+  ;; `-3`/`-4`/`-5`/`-8` on err).
   (def- parse-v4-loop ((buf &u8-vec) (pos i64) (limit i64) (oct i64) (acc i64)
-                       (emb bool) (rem i64)) -> (values i64 i64 i64)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((<= rem 0) (values (if emb -8 -5) pos 0))
-      (t
-       (bind ((rc i64) (j i64) (ov i64))
-         (v4-oct-loop buf pos limit pos 0 0 emb (- limit pos))
-         (cond
-           ((< rc 0) (values rc j 0))
-           (t
-            (let ((nacc (fxor (fxshl acc 8) ov)))
-              (cond
-                ((= oct 3)
-                 (if (= j limit)
-                   (values 0 limit nacc)
-                   (let ((b (get-u8 buf j)))
-                     (cond
-                       ((= b 46) (values (if emb -8 -5) j 0))
-                       (t (values (if emb -8 -3) j 0))))))
-                ((>= j limit)
-                 (values (if emb -8 -5) limit 0))
-                ((= (get-u8 buf j) 46)
-                 (parse-v4-loop buf (+ j 1) limit (+ oct 1) nacc emb (- rem 1)))
-                (t
+                       (emb bool) (rem i64)) -> (values i64 i64 i64) (requires (>= rem 0)) (decreases rem) (cond
+      ((<= rem 0) (values (if emb -8 -5) pos 0)) (t (bind ((rc i64) (j i64) (ov i64))
+         (v4-oct-loop buf pos limit pos 0 0 emb (- limit pos)) (cond ((< rc 0) (values rc j 0)) (t
+            (let ((nacc (fxor (fxshl acc 8) ov))) (cond ((= oct 3) (if (= j limit) (values 0 limit nacc)
+                   (let ((b (get-u8 buf j))) (cond ((= b 46) (values (if emb -8 -5) j 0))
+                       (t (values (if emb -8 -3) j 0)))))) ((>= j limit) (values (if emb -8 -5) limit 0))
+                ((= (get-u8 buf j) 46) (parse-v4-loop buf (+ j 1) limit (+ oct 1) nacc emb (- rem 1))) (t
                  (values (if emb -8 -5) j 0))))))))))
-
   ;; Parse exact 4 decimal IPv4 octets over `buf[start..limit)`.
-  (def- parse-v4-span ((buf &u8-vec) (start i64) (limit i64) (emb bool)) -> (values i64 i64 i64)
-    (if (>= start limit)
-      (values (if emb -8 -2) start 0)
-      (parse-v4-loop buf start limit 0 0 emb 4)))
-
-  ;; ============================================================================
+  (def- parse-v4-span ((buf &u8-vec) (start i64) (limit i64) (emb bool)) -> (values i64 i64 i64) (if (>= start limit)
+      (values (if emb -8 -2) start 0) (parse-v4-loop buf start limit 0 0 emb 4)))
   ;; 4. Strict IPv6 Parser (RFC 4291 / RFC 5952, single self-tail-recursive loop)
-  ;; ============================================================================
-
-  ;; Scan 1..4 hex digits of one IPv6 hextet starting at `pos` inside `[pos..limit)`.
-  ;; Returns `(values rc next-or-off val)`. `rc == 0` on ok, `-3`/`-6`/`-7`/`-8` on err.
-  (def- v6-hex-loop ((buf &u8-vec) (pos i64) (limit i64) (ndig i64) (val i64) (rem i64))
-    -> (values i64 i64 i64)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (>= pos limit) (<= rem 0))
-       (if (= ndig 0) (values -7 pos 0) (values 0 pos val)))
-      (t
-       (let* ((b (get-u8 buf pos))
-              (hv (hex-val b)))
-         (cond
-           ((>= hv 0)
-            (if (>= ndig 4)
-              (values -6 pos 0)
-              (v6-hex-loop buf (+ pos 1) limit (+ ndig 1) (fxor (fxshl val 4) hv) (- rem 1))))
-           ((= b 58)
-            (if (= ndig 0) (values -7 pos 0) (values 0 pos val)))
-           ((= b 46)
-            (if (= ndig 0) (values -8 pos 0) (values 0 pos val)))
-           ((non-hex-alpha? b)
-            (values -6 pos 0))
-           (t
+  ;; Scan 1..4 hex digits of one IPv6 hextet starting at `pos` inside `[pos..limit)`. Returns `(values rc next-or-off
+  ;; val)`. `rc == 0` on ok, `-3`/`-6`/`-7`/`-8` on err.
+  (def- v6-hex-loop ((buf &u8-vec) (pos i64) (limit i64) (ndig i64) (val i64) (rem i64)) -> (values i64 i64 i64)
+    (requires (>= rem 0)) (decreases rem) (cond ((or (>= pos limit) (<= rem 0))
+       (if (= ndig 0) (values -7 pos 0) (values 0 pos val))) (t (let* ((b (get-u8 buf pos)) (hv (hex-val b))) (cond
+           ((>= hv 0) (if (>= ndig 4) (values -6 pos 0)
+              (v6-hex-loop buf (+ pos 1) limit (+ ndig 1) (fxor (fxshl val 4) hv) (- rem 1)))) ((= b 58)
+            (if (= ndig 0) (values -7 pos 0) (values 0 pos val))) ((= b 46)
+            (if (= ndig 0) (values -8 pos 0) (values 0 pos val))) ((non-hex-alpha? b) (values -6 pos 0)) (t
             (values -3 pos 0)))))))
-
   ;; Finish an IPv6 address whose trailing suffix at `pos..limit` contains an embedded IPv4.
   (def- v6-finish-v4 ((buf &u8-vec) (pos i64) (limit i64) (seen-dc bool) (pre-n i64) (post-n i64)
-                      (pw0 i64) (pw1 i64) (pw2 i64) (pw3 i64)
-                      (qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64))
-    -> (values i64 i64 i64 i64 i64 i64)
-    (cond
-      ((and (not seen-dc) (> pre-n 6)) (values -8 pos 0 0 0 0))
-      ((and seen-dc (> (+ pre-n post-n) 5)) (values -8 pos 0 0 0 0))
-      (t
-       (bind ((vrc i64) (voff i64) (v4w i64)) (parse-v4-span buf pos limit t)
-         (cond
-           ((< vrc 0) (values -8 voff 0 0 0 0))
-           ((and (not seen-dc) (not (= pre-n 6))) (values -8 limit 0 0 0 0))
+                      (pw0 i64) (pw1 i64) (pw2 i64) (pw3 i64) (qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64))
+    -> (values i64 i64 i64 i64 i64 i64) (cond ((and (not seen-dc) (> pre-n 6)) (values -8 pos 0 0 0 0))
+      ((and seen-dc (> (+ pre-n post-n) 5)) (values -8 pos 0 0 0 0)) (t
+       (bind ((vrc i64) (voff i64) (v4w i64)) (parse-v4-span buf pos limit t) (cond
+           ((< vrc 0) (values -8 voff 0 0 0 0)) ((and (not seen-dc) (not (= pre-n 6))) (values -8 limit 0 0 0 0))
            ((not seen-dc) (values 0 limit pw0 pw1 pw2 v4w))
            (t (values 0 limit (fxor pw0 qw1) (fxor pw1 qw2) (fxor pw2 qw3) (fxor pw3 v4w))))))))
-
-  ;; Single self-tail-recursive RFC 4291 IPv6 scanner over `buf[pos..limit)`.
-  ;; Returns `(values rc off w0 w1 w2 w3)` with unsigned 32-bit limbs on success.
+  ;; Single self-tail-recursive RFC 4291 IPv6 scanner over `buf[pos..limit)`. Returns `(values rc off w0 w1 w2 w3)`
+  ;; with unsigned 32-bit limbs on success.
   (def- v6-scan-loop ((buf &u8-vec) (pos i64) (limit i64) (seen-dc bool) (pre-n i64) (post-n i64)
-                      (pw0 i64) (pw1 i64) (pw2 i64) (pw3 i64)
-                      (qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64) (rem i64))
-    -> (values i64 i64 i64 i64 i64 i64)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((<= rem 0) (values -7 pos 0 0 0 0))
-      ((>= pos limit)
-       (if seen-dc
-         (values 0 limit (fxor pw0 qw0) (fxor pw1 qw1) (fxor pw2 qw2) (fxor pw3 qw3))
-         (values -7 limit 0 0 0 0)))
-      ((= (get-u8 buf pos) 58) (values -7 pos 0 0 0 0))
-      (t
-       (bind ((hrc i64) (j i64) (val i64)) (v6-hex-loop buf pos limit 0 0 (- limit pos))
-         (cond
-           ((< hrc 0) (values hrc j 0 0 0 0))
-           ((and (< j limit) (= (get-u8 buf j) 46))
+                      (pw0 i64) (pw1 i64) (pw2 i64) (pw3 i64) (qw0 i64) (qw1 i64) (qw2 i64) (qw3 i64) (rem i64))
+    -> (values i64 i64 i64 i64 i64 i64) (requires (>= rem 0)) (decreases rem) (cond
+      ((<= rem 0) (values -7 pos 0 0 0 0)) ((>= pos limit) (if seen-dc
+         (values 0 limit (fxor pw0 qw0) (fxor pw1 qw1) (fxor pw2 qw2) (fxor pw3 qw3)) (values -7 limit 0 0 0 0)))
+      ((= (get-u8 buf pos) 58) (values -7 pos 0 0 0 0)) (t
+       (bind ((hrc i64) (j i64) (val i64)) (v6-hex-loop buf pos limit 0 0 (- limit pos)) (cond
+           ((< hrc 0) (values hrc j 0 0 0 0)) ((and (< j limit) (= (get-u8 buf j) 46))
             (v6-finish-v4 buf pos limit seen-dc pre-n post-n pw0 pw1 pw2 pw3 qw0 qw1 qw2 qw3))
            ((and (not seen-dc) (>= pre-n 8)) (values -7 pos 0 0 0 0))
-           ((and seen-dc (>= (+ pre-n post-n) 7)) (values -7 pos 0 0 0 0))
-           (t
+           ((and seen-dc (>= (+ pre-n post-n) 7)) (values -7 pos 0 0 0 0)) (t
             (bind ((npw0 i64) (npw1 i64) (npw2 i64) (npw3 i64))
               (if seen-dc (values pw0 pw1 pw2 pw3) (put-hextet pw0 pw1 pw2 pw3 pre-n val))
               (bind ((nqw0 i64) (nqw1 i64) (nqw2 i64) (nqw3 i64))
                 (if seen-dc (push-post-hextet qw0 qw1 qw2 qw3 val) (values qw0 qw1 qw2 qw3))
-                (let ((npre (if seen-dc pre-n (+ pre-n 1)))
-                      (npost (if seen-dc (+ post-n 1) post-n)))
-                  (cond
-                    ((>= j limit)
-                     (if (and (not seen-dc) (not (= npre 8)))
-                       (values -7 limit 0 0 0 0)
+                (let ((npre (if seen-dc pre-n (+ pre-n 1))) (npost (if seen-dc (+ post-n 1) post-n))) (cond
+                    ((>= j limit) (if (and (not seen-dc) (not (= npre 8))) (values -7 limit 0 0 0 0)
                        (values 0 limit (fxor npw0 nqw0) (fxor npw1 nqw1) (fxor npw2 nqw2) (fxor npw3 nqw3))))
-                    ((not (= (get-u8 buf j) 58))
-                     (if (non-hex-alpha? (get-u8 buf j))
-                       (values -6 j 0 0 0 0)
-                       (values -3 j 0 0 0 0)))
-                    ((>= (+ j 1) limit) (values -7 j 0 0 0 0))
-                    ((= (get-u8 buf (+ j 1)) 58)
-                     (cond
-                       (seen-dc (values -7 j 0 0 0 0))
+                    ((not (= (get-u8 buf j) 58)) (if (non-hex-alpha? (get-u8 buf j)) (values -6 j 0 0 0 0)
+                       (values -3 j 0 0 0 0))) ((>= (+ j 1) limit) (values -7 j 0 0 0 0)) ((= (get-u8 buf (+ j 1)) 58)
+                     (cond (seen-dc (values -7 j 0 0 0 0))
                        ((and (< (+ j 2) limit) (= (get-u8 buf (+ j 2)) 58)) (values -7 (+ j 2) 0 0 0 0))
-                       ((>= npre 8) (values -7 j 0 0 0 0))
-                       ((>= (+ j 2) limit)
-                        (values 0 limit npw0 npw1 npw2 npw3))
+                       ((>= npre 8) (values -7 j 0 0 0 0)) ((>= (+ j 2) limit) (values 0 limit npw0 npw1 npw2 npw3))
                        (t (v6-scan-loop buf (+ j 2) limit t npre npost
                                         npw0 npw1 npw2 npw3 nqw0 nqw1 nqw2 nqw3 (- rem 1)))))
                     ((and (not seen-dc) (= npre 8)) (values -7 j 0 0 0 0))
                     ((and seen-dc (>= (+ npre npost) 7)) (values -7 j 0 0 0 0))
                     (t (v6-scan-loop buf (+ j 1) limit seen-dc npre npost
                                      npw0 npw1 npw2 npw3 nqw0 nqw1 nqw2 nqw3 (- rem 1)))))))))))))
-
   ;; Parse an IPv6 address over `buf[start..limit)`.
-  (def- parse-v6-span ((buf &u8-vec) (start i64) (limit i64))
-    -> (values i64 i64 i64 i64 i64 i64)
-    (cond
-      ((>= start limit) (values -2 start 0 0 0 0))
-      ((= (get-u8 buf start) 58)
-       (cond
+  (def- parse-v6-span ((buf &u8-vec) (start i64) (limit i64)) -> (values i64 i64 i64 i64 i64 i64) (cond
+      ((>= start limit) (values -2 start 0 0 0 0)) ((= (get-u8 buf start) 58) (cond
          ((>= (+ start 1) limit) (values -7 start 0 0 0 0))
          ((not (= (get-u8 buf (+ start 1)) 58)) (values -7 start 0 0 0 0))
          ((>= (+ start 2) limit) (values 0 limit 0 0 0 0))
          ((= (get-u8 buf (+ start 2)) 58) (values -7 (+ start 2) 0 0 0 0))
          (t (v6-scan-loop buf (+ start 2) limit t 0 0 0 0 0 0 0 0 0 0 (- limit start)))))
       (t (v6-scan-loop buf start limit nil 0 0 0 0 0 0 0 0 0 0 (+ (- limit start) 1)))))
-
-  ;; ============================================================================
   ;; 5. Family Dispatch, Prefix Parser & Combined Zero-Alloc Core Parser
-  ;; ============================================================================
-
-  ;; Scan up to `rem` bytes of `buf[pos..limit)` stopping at `/`, `:`, or `.`.
-  ;; Returns `(values kind has-hex-alpha)` where `kind` is `4` (`.`), `6` (`:`), or `0` (neither).
-  ;; Never returns early syntax errors so the chosen parser owns every error code and offset.
-  (def- detect-family-loop ((buf &u8-vec) (pos i64) (limit i64) (has-hex-alpha bool) (rem i64))
-    -> (values i64 bool)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (>= pos limit) (<= rem 0)) (values 0 has-hex-alpha))
-      (t
-       (let ((b (get-u8 buf pos)))
-         (cond
-           ((= b 47) (values 0 has-hex-alpha))
-           ((= b 58) (values 6 has-hex-alpha))
-           ((= b 46) (values 4 has-hex-alpha))
-           (t (detect-family-loop buf (+ pos 1) limit
-                                  (or has-hex-alpha (>= (hex-val b) 10))
-                                  (- rem 1))))))))
-
-  ;; Parse address span `buf[start..limit)` by deciding IPv4 (`.`) vs IPv6 (`:`) first,
-  ;; then running the full family parser from `start` so every error code and offset is exact.
-  ;; Returns `(values rc off ver w0 w1 w2 w3)`.
-  (def- parse-addr-span ((buf &u8-vec) (start i64) (limit i64) (flags i64))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (if (>= start limit)
-      (values -2 start 0 0 0 0 0)
-      (let* ((span (- limit start))
-             (scan-lim (if (< span 46) span 46)))
-        (bind ((kind i64) (has-hex-alpha bool))
-          (detect-family-loop buf start limit nil scan-lim)
-          (let ((use-v6 (cond
-                          ((= kind 6) t)
-                          ((= kind 4) nil)
-                          ((flag-set? flags 4) t)
-                          ((flag-set? flags 2) nil)
-                          (t has-hex-alpha))))
-            (if use-v6
-              (bind ((rc i64) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-                (parse-v6-span buf start limit)
-                (values rc off (if (= rc 0) 6 0) w0 w1 w2 w3))
-              (bind ((rc i64) (off i64) (w0 i64))
-                (parse-v4-span buf start limit nil)
-                (values rc off (if (= rc 0) 4 0) w0 0 0 0))))))))
-
-  ;; Parse decimal prefix length over `buf[pos..end)` with max value `max-pfx` (32 or 128).
-  ;; Rejects empty, leading zeros (except single `0`), >3 digits, non-digits, and values > `max-pfx`.
+  ;; Scan up to `rem` bytes of `buf[pos..limit)` stopping at `/`, `:`, or `.`. Returns `(values kind has-hex-alpha)`
+  ;; where `kind` is `4` (`.`), `6` (`:`), or `0` (neither). Never returns early syntax errors so the chosen parser
+  ;; owns every error code and offset.
+  (def- detect-family-loop ((buf &u8-vec) (pos i64) (limit i64) (has-hex-alpha bool) (rem i64)) -> (values i64 bool)
+    (requires (>= rem 0)) (decreases rem) (cond ((or (>= pos limit) (<= rem 0)) (values 0 has-hex-alpha)) (t
+       (let ((b (get-u8 buf pos))) (cond ((= b 47) (values 0 has-hex-alpha)) ((= b 58) (values 6 has-hex-alpha))
+           ((= b 46) (values 4 has-hex-alpha)) (t (detect-family-loop buf (+ pos 1) limit
+                                  (or has-hex-alpha (>= (hex-val b) 10)) (- rem 1))))))))
+  ;; Parse address span `buf[start..limit)` by deciding IPv4 (`.`) vs IPv6 (`:`) first, then running the full family
+  ;; parser from `start` so every error code and offset is exact. Returns `(values rc off ver w0 w1 w2 w3)`.
+  (def- parse-addr-span ((buf &u8-vec) (start i64) (limit i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (if (>= start limit) (values -2 start 0 0 0 0 0) (let* ((span (- limit start))
+             (scan-lim (if (< span 46) span 46))) (bind ((kind i64) (has-hex-alpha bool))
+          (detect-family-loop buf start limit nil scan-lim) (let ((use-v6 (cond ((= kind 6) t) ((= kind 4) nil)
+                          ((flag-set? flags 4) t) ((flag-set? flags 2) nil) (t has-hex-alpha)))) (if use-v6
+              (bind ((rc i64) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-v6-span buf start limit)
+                (values rc off (if (= rc 0) 6 0) w0 w1 w2 w3)) (bind ((rc i64) (off i64) (w0 i64))
+                (parse-v4-span buf start limit nil) (values rc off (if (= rc 0) 4 0) w0 0 0 0))))))))
+  ;; Parse decimal prefix length over `buf[pos..end)` with max value `max-pfx` (32 or 128). Rejects empty, leading
+  ;; zeros (except single `0`), >3 digits, non-digits, and values > `max-pfx`.
   (def- parse-prefix-loop ((buf &u8-vec) (pos i64) (end i64) (pstart i64)
-                           (ndig i64) (val i64) (max-pfx i64) (rem i64)) -> (values i64 i64 i64)
-    (requires (>= rem 0))
-    (decreases rem)
-    (cond
-      ((or (>= pos end) (<= rem 0))
-       (cond
-         ((= ndig 0) (values -9 pos 0))
-         ((> val max-pfx) (values -9 pstart 0))
-         (t (values 0 end val))))
-      (t
-       (let ((b (get-u8 buf pos)))
-         (cond
-           ((not (dec-digit? b)) (values -9 pos 0))
-           ((and (= ndig 1) (= val 0)) (values -9 pos 0))
-           ((>= ndig 3) (values -9 pos 0))
-           (t (parse-prefix-loop buf (+ pos 1) end pstart
+                           (ndig i64) (val i64) (max-pfx i64) (rem i64)) -> (values i64 i64 i64) (requires (>= rem 0))
+    (decreases rem) (cond ((or (>= pos end) (<= rem 0)) (cond ((= ndig 0) (values -9 pos 0))
+         ((> val max-pfx) (values -9 pstart 0)) (t (values 0 end val)))) (t (let ((b (get-u8 buf pos))) (cond
+           ((not (dec-digit? b)) (values -9 pos 0)) ((and (= ndig 1) (= val 0)) (values -9 pos 0))
+           ((>= ndig 3) (values -9 pos 0)) (t (parse-prefix-loop buf (+ pos 1) end pstart
                                  (+ ndig 1) (+ (* val 10) (- b 48)) max-pfx (- rem 1))))))))
-
-  ;; Parse and validate `buf[start..end)` with `flags` (`ip-only` forbids any `/prefix`).
-  ;; Returns `(values rc off ver-pfx w0 w1 w2 w3)` where `ver-pfx` packs `(ver << 16) | (pfx + 1)`
-  ;; (`pfx = -1` encodes as 0). Masked network limbs are computed via `mask-limbs`. Zero heap alloc.
+  ;; Parse and validate `buf[start..end)` with `flags` (`ip-only` forbids any `/prefix`). Returns `(values rc off
+  ;; ver-pfx w0 w1 w2 w3)` where `ver-pfx` packs `(ver << 16) | (pfx + 1)` (`pfx = -1` encodes as 0). Masked network
+  ;; limbs are computed via `mask-limbs`. Zero heap alloc.
   (def- parse-core ((buf &u8-vec) (start i64) (end i64) (flags i64) (ip-only bool))
-    -> (values i64 i64 i64 i64 i64 i64 i64)
-    (cond
-      ((or (not (check-bounds (u8-vec-len buf) start end))
-           (not (valid-flags? flags))
-           (and ip-only (flag-set? flags 8)))
-       (values -1 -1 -1 -1 -1 -1 -1))
-      ((= start end)
-       (values -2 start -1 -1 -1 -1 -1))
-      ((= (get-u8 buf start) 47)
-       (values -2 start -1 -1 -1 -1 -1))
-      (t
-       (let* ((span (- end start))
-              (slash-lim (if (< span 46) span 46))
-              (slash (find-slash-loop buf start end slash-lim))
-              (addr-end (if (>= slash 0) slash end)))
+    -> (values i64 i64 i64 i64 i64 i64 i64) (cond ((or (not (check-bounds (u8-vec-len buf) start end))
+           (not (valid-flags? flags)) (and ip-only (flag-set? flags 8))) (values -1 -1 -1 -1 -1 -1 -1)) ((= start end)
+       (values -2 start -1 -1 -1 -1 -1)) ((= (get-u8 buf start) 47) (values -2 start -1 -1 -1 -1 -1)) (t
+       (let* ((span (- end start)) (slash-lim (if (< span 46) span 46))
+              (slash (find-slash-loop buf start end slash-lim)) (addr-end (if (>= slash 0) slash end)))
          (bind ((arc i64) (aoff i64) (ver i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-           (parse-addr-span buf start addr-end flags)
-           (cond
-             ((< arc 0)
-              (values arc aoff -1 -1 -1 -1 -1))
-             ((and (= ver 4) (flag-set? flags 4))
-              (values -11 start -1 -1 -1 -1 -1))
-             ((and (= ver 6) (flag-set? flags 2))
-              (values -11 start -1 -1 -1 -1 -1))
-             ((< slash 0)
-              (if (flag-set? flags 8)
-                (values -9 end -1 -1 -1 -1 -1)
-                (values 0 end (fxshl ver 16) w0 w1 w2 w3)))
-             (ip-only
-              (values -9 slash -1 -1 -1 -1 -1))
-             (t
-              (let ((max-pfx (if (= ver 4) 32 128)))
+           (parse-addr-span buf start addr-end flags) (cond ((< arc 0) (values arc aoff -1 -1 -1 -1 -1))
+             ((and (= ver 4) (flag-set? flags 4)) (values -11 start -1 -1 -1 -1 -1))
+             ((and (= ver 6) (flag-set? flags 2)) (values -11 start -1 -1 -1 -1 -1)) ((< slash 0)
+              (if (flag-set? flags 8) (values -9 end -1 -1 -1 -1 -1) (values 0 end (fxshl ver 16) w0 w1 w2 w3)))
+             (ip-only (values -9 slash -1 -1 -1 -1 -1)) (t (let ((max-pfx (if (= ver 4) 32 128)))
                 (bind ((prc i64) (poff i64) (pfx i64))
-                  (parse-prefix-loop buf (+ slash 1) end (+ slash 1) 0 0 max-pfx (- end (+ slash 1)))
-                  (if (< prc 0)
-                    (values prc poff -1 -1 -1 -1 -1)
-                    (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-                      (mask-limbs w0 w1 w2 w3 pfx)
-                      (if (and (not (flag-set? flags 1))
-                               (not (limbs-eq? w0 w1 w2 w3 nw0 nw1 nw2 nw3)))
-                        (values -10 start -1 -1 -1 -1 -1)
+                  (parse-prefix-loop buf (+ slash 1) end (+ slash 1) 0 0 max-pfx (- end (+ slash 1))) (if (< prc 0)
+                    (values prc poff -1 -1 -1 -1 -1) (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
+                      (mask-limbs w0 w1 w2 w3 pfx) (if (and (not (flag-set? flags 1))
+                               (not (limbs-eq? w0 w1 w2 w3 nw0 nw1 nw2 nw3))) (values -10 start -1 -1 -1 -1 -1)
                         (values 0 end (fxor (fxshl ver 16) (+ pfx 1)) w0 w1 w2 w3)))))))))))))
-
   ;; Write `parse-core` outcome `(rc, off, vp, w0..w3)` into 12-slot `meta` (computing masked limbs).
-  (def- store-core-meta ((meta !i64-vec) (rc i64) (off i64) (vp i64)
-                         (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
-    (if (< rc 0)
-      (meta-fail-at meta rc off)
-      (let ((ver (fxshr vp 16))
-            (pfx (- (fxand vp 65535) 1)))
-        (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-          (mask-limbs w0 w1 w2 w3 pfx)
+  (def- store-core-meta ((meta !i64-vec) (rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i64-vec
+    (if (< rc 0) (meta-fail-at meta rc off) (let ((ver (fxshr vp 16)) (pfx (- (fxand vp 65535) 1)))
+        (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64)) (mask-limbs w0 w1 w2 w3 pfx)
           (meta-write meta rc off ver pfx w0 w1 w2 w3 nw0 nw1 nw2 nw3)))))
-
-  ;; ============================================================================
   ;; 6. Public Validators
-  ;; ============================================================================
-
   ;; Zero-alloc strict IPv4/IPv6 CIDR or bare IP validator populating all 12 slots of `meta`.
   (def cidr-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
-    (if (< (i64-vec-len meta) 12)
-      (clear-short-meta meta)
-      (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-        (parse-core buf start end flags nil)
+    (if (< (i64-vec-len meta) 12) (clear-short-meta meta)
+      (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core buf start end flags nil)
         (store-core-meta meta rc off vp w0 w1 w2 w3))))
-
   ;; Convenience CIDR validator returning `0` on valid input or `-1..-11` on error.
   (def cidr-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core buf start end flags nil)
-      rc))
-
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core buf start end flags nil) rc))
   ;; Convenience boolean predicate returning true iff `cidr-validate` returns `>= 0`.
   (def cidr-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
     (>= (cidr-validate buf start end flags) 0))
-
-  ;; Zero-alloc strict bare IPv4/IPv6 validator (rejects `/prefix` with `-9`, rejects `FLAG-REQUIRE-PREFIX` with `-1`).
+  ;; Zero-alloc strict bare IPv4/IPv6 validator (rejects `/prefix` with `-9`, rejects `FLAG-REQUIRE-PREFIX` with
+  ;; `-1`).
   (def ip-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
-    (if (< (i64-vec-len meta) 12)
-      (clear-short-meta meta)
-      (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-        (parse-core buf start end flags t)
+    (if (< (i64-vec-len meta) 12) (clear-short-meta meta)
+      (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core buf start end flags t)
         (store-core-meta meta rc off vp w0 w1 w2 w3))))
-
   ;; Convenience boolean predicate returning true iff `buf[start..end)` is a valid bare IP under `flags`.
   (def ip-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core buf start end flags t)
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core buf start end flags t)
       (>= rc 0)))
-
-  ;; ============================================================================
   ;; 7. Canonical RFC 5952 Wire-Size & Zero-GC Emitters (`!u8-vec`)
-  ;; ============================================================================
-
   ;; Extract 16-bit MSB-first hextet `idx` (`0..7`) from four unsigned 32-bit limbs.
-  (def- hextet-at ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (idx i64)) -> i64
-    (case idx
-      (0 (fxshr w0 16))
-      (1 (fxand w0 65535))
-      (2 (fxshr w1 16))
-      (3 (fxand w1 65535))
-      (4 (fxshr w2 16))
-      (5 (fxand w2 65535))
-      (6 (fxshr w3 16))
-      (else (fxand w3 65535))))
-
+  (def- hextet-at ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (idx i64)) -> i64 (case idx (0 (fxshr w0 16))
+      (1 (fxand w0 65535)) (2 (fxshr w1 16)) (3 (fxand w1 65535)) (4 (fxshr w2 16)) (5 (fxand w2 65535))
+      (6 (fxshr w3 16)) (else (fxand w3 65535))))
   ;; True iff `(w0..w2)` matches the IPv4-mapped IPv6 prefix `::ffff:0:0/96`.
-  (def- v6-mapped? ((w0 i64) (w1 i64) (w2 i64)) -> bool
-    (and (= w0 0) (= w1 0) (= w2 65535)))
-
+  (def- v6-mapped? ((w0 i64) (w1 i64) (w2 i64)) -> bool (and (= w0 0) (= w1 0) (= w2 65535)))
   ;; Decimal byte width (`1..3`) of an unsigned byte/prefix `v` in `0..255`.
-  (def- dec-width ((v i64)) -> i64
-    (cond ((< v 10) 1) ((< v 100) 2) (t 3)))
-
+  (def- dec-width ((v i64)) -> i64 (cond ((< v 10) 1) ((< v 100) 2) (t 3)))
   ;; Lowercase hex byte width (`1..4`) of a 16-bit hextet `h` in `0..65535`.
-  (def- hex-width ((h i64)) -> i64
-    (cond ((< h 16) 1) ((< h 256) 2) ((< h 4096) 3) (t 4)))
-
+  (def- hex-width ((h i64)) -> i64 (cond ((< h 16) 1) ((< h 256) 2) ((< h 4096) 3) (t 4)))
   ;; Lowercase ASCII byte for hex nibble `n` (`0..15`).
-  (def- hex-byte ((n i64)) -> i64
-    (let ((d (fxand n 15))) (if (< d 10) (+ 48 d) (+ 87 d))))
-
+  (def- hex-byte ((n i64)) -> i64 (let ((d (fxand n 15))) (if (< d 10) (+ 48 d) (+ 87 d))))
   ;; Find longest all-zero hextet run; strict `>` preserves RFC 5952 leftmost tie-break.
   (def- zero-run-loop ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64)
-                       (cs i64) (cl i64) (bs i64) (bl i64)) -> (values i64 i64)
-    (requires (and (>= i 0) (<= i 8)))
-    (decreases (- 8 i))
-    (cond
-      ((>= i 8) (values bs bl))
-      ((= (hextet-at w0 w1 w2 w3 i) 0)
-       (let* ((ncs (if (= cl 0) i cs))
-              (ncl (+ cl 1))
-              (better (> ncl bl)))
-         (zero-run-loop w0 w1 w2 w3 (+ i 1) ncs ncl
-                        (if better ncs bs) (if better ncl bl))))
-      (t (zero-run-loop w0 w1 w2 w3 (+ i 1) 0 0 bs bl))))
-
+                       (cs i64) (cl i64) (bs i64) (bl i64)) -> (values i64 i64) (requires (and (>= i 0) (<= i 8)))
+    (decreases (- 8 i)) (cond ((>= i 8) (values bs bl)) ((= (hextet-at w0 w1 w2 w3 i) 0)
+       (let* ((ncs (if (= cl 0) i cs)) (ncl (+ cl 1)) (better (> ncl bl))) (zero-run-loop w0 w1 w2 w3 (+ i 1) ncs ncl
+                        (if better ncs bs) (if better ncl bl)))) (t (zero-run-loop w0 w1 w2 w3 (+ i 1) 0 0 bs bl))))
   ;; Exact canonical byte length of an IPv4 address (`w0`) with optional prefix `pfx`.
-  (def- v4-wire-size ((w0 i64) (pfx i64)) -> i64
-    (let* ((base (+ (+ (+ (+ (dec-width (fxand (fxshr w0 24) 255))
-                             (dec-width (fxand (fxshr w0 16) 255)))
-                          (dec-width (fxand (fxshr w0 8) 255)))
-                       (dec-width (fxand w0 255)))
-                    3)))
-      (if (>= pfx 0) (+ base (+ 1 (dec-width pfx))) base)))
-
+  (def- v4-wire-size ((w0 i64) (pfx i64)) -> i64 (let* ((base (+ (+ (+ (+ (dec-width (fxand (fxshr w0 24) 255))
+                             (dec-width (fxand (fxshr w0 16) 255))) (dec-width (fxand (fxshr w0 8) 255)))
+                       (dec-width (fxand w0 255))) 3))) (if (>= pfx 0) (+ base (+ 1 (dec-width pfx))) base)))
   ;; Sum emitted bytes for non-compressed IPv6 hextets `[i..8)` with compression `[z0..z1)`.
-  (def- v6-size-loop ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64)
-                      (z0 i64) (z1 i64) (acc i64)) -> i64
-    (requires (and (>= i 0) (<= i 8)))
-    (decreases (- 8 i))
-    (cond
-      ((>= i 8) acc)
-      ((and (>= i z0) (< i z1)) (v6-size-loop w0 w1 w2 w3 z1 z0 z1 (+ acc 2)))
-      (t
-       (let ((sep (if (and (> i 0) (not (= i z1))) 1 0))
-             (hw (hex-width (hextet-at w0 w1 w2 w3 i))))
+  (def- v6-size-loop ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64) (z0 i64) (z1 i64) (acc i64)) -> i64
+    (requires (and (>= i 0) (<= i 8))) (decreases (- 8 i)) (cond ((>= i 8) acc)
+      ((and (>= i z0) (< i z1)) (v6-size-loop w0 w1 w2 w3 z1 z0 z1 (+ acc 2))) (t
+       (let ((sep (if (and (> i 0) (not (= i z1))) 1 0)) (hw (hex-width (hextet-at w0 w1 w2 w3 i))))
          (v6-size-loop w0 w1 w2 w3 (+ i 1) z0 z1 (+ acc (+ sep hw)))))))
-
   ;; Exact canonical RFC 5952 byte length for `(ver, pfx, w0..w3)`.
-  (def- canon-wire-size ((ver i64) (pfx i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
-    (cond
-      ((= ver 4) (v4-wire-size w0 pfx))
-      ((v6-mapped? w0 w1 w2) (+ 7 (v4-wire-size w3 pfx)))
-      (t
-       (bind ((bs i64) (bl i64)) (zero-run-loop w0 w1 w2 w3 0 0 0 0 0)
-         (let* ((z0 (if (< bl 2) 9 bs))
-                (z1 (if (< bl 2) 9 (+ bs bl)))
-                (base (v6-size-loop w0 w1 w2 w3 0 z0 z1 0)))
+  (def- canon-wire-size ((ver i64) (pfx i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64 (cond
+      ((= ver 4) (v4-wire-size w0 pfx)) ((v6-mapped? w0 w1 w2) (+ 7 (v4-wire-size w3 pfx))) (t
+       (bind ((bs i64) (bl i64)) (zero-run-loop w0 w1 w2 w3 0 0 0 0 0) (let* ((z0 (if (< bl 2) 9 bs))
+                (z1 (if (< bl 2) 9 (+ bs bl))) (base (v6-size-loop w0 w1 w2 w3 0 z0 z1 0)))
            (if (>= pfx 0) (+ base (+ 1 (dec-width pfx))) base))))))
-
   ;; Write decimal representation (`1..3` bytes) of `v` (`0..255`) at `out[wp..]`.
-  (def- emit-dec-into ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
-    (cond
-      ((< v 10)
-       (put-u8 out wp (+ 48 v)))
-      ((< v 100)
-       (let* ((d0 (fxshr (* v 205) 11))
-              (d1 (- v (* d0 10))))
-         (put-u8 (put-u8 out wp (+ 48 d0)) (+ wp 1) (+ 48 d1))))
-      (t
-       (let* ((d0 (if (>= v 200) 2 1))
-              (r (- v (* d0 100)))
-              (d1 (fxshr (* r 205) 11))
-              (d2 (- r (* d1 10))))
+  (def- emit-dec-into ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec (cond ((< v 10) (put-u8 out wp (+ 48 v))) ((< v 100)
+       (let* ((d0 (fxshr (* v 205) 11)) (d1 (- v (* d0 10)))) (put-u8 (put-u8 out wp (+ 48 d0)) (+ wp 1) (+ 48 d1))))
+      (t (let* ((d0 (if (>= v 200) 2 1)) (r (- v (* d0 100))) (d1 (fxshr (* r 205) 11)) (d2 (- r (* d1 10))))
          (put-u8 (put-u8 (put-u8 out wp (+ 48 d0)) (+ wp 1) (+ 48 d1)) (+ wp 2) (+ 48 d2))))))
-
   ;; Write lowercase minimal hex representation (`1..4` bytes) of `h` (`0..65535`) at `out[wp..]`.
   (def- emit-hex-into ((out !u8-vec) (wp i64) (h i64)) -> !u8-vec
     (let* (((o1 !u8-vec) (if (>= h 4096) (put-u8 out wp (hex-byte (fxshr h 12))) out))
-           (p1 (if (>= h 4096) (+ wp 1) wp))
-           ((o2 !u8-vec) (if (>= h 256) (put-u8 o1 p1 (hex-byte (fxshr h 8))) o1))
-           (p2 (if (>= h 256) (+ p1 1) p1))
-           ((o3 !u8-vec) (if (>= h 16) (put-u8 o2 p2 (hex-byte (fxshr h 4))) o2))
-           (p3 (if (>= h 16) (+ p2 1) p2)))
-      (put-u8 o3 p3 (hex-byte h))))
-
+           (p1 (if (>= h 4096) (+ wp 1) wp)) ((o2 !u8-vec) (if (>= h 256) (put-u8 o1 p1 (hex-byte (fxshr h 8))) o1))
+           (p2 (if (>= h 256) (+ p1 1) p1)) ((o3 !u8-vec) (if (>= h 16) (put-u8 o2 p2 (hex-byte (fxshr h 4))) o2))
+           (p3 (if (>= h 16) (+ p2 1) p2))) (put-u8 o3 p3 (hex-byte h))))
   ;; Write dotted-quad IPv4 `w0` plus optional `/pfx` into `out[wp..]`.
-  (def- emit-v4-into ((out !u8-vec) (wp i64) (w0 i64) (pfx i64)) -> !u8-vec
-    (let* ((b0 (fxand (fxshr w0 24) 255))
-           (b1 (fxand (fxshr w0 16) 255))
-           (b2 (fxand (fxshr w0 8) 255))
-           (b3 (fxand w0 255))
-           ((o1 !u8-vec) (emit-dec-into out wp b0))
-           (p1 (+ wp (dec-width b0)))
-           ((o2 !u8-vec) (emit-dec-into (put-u8 o1 p1 46) (+ p1 1) b1))
-           (p2 (+ (+ p1 1) (dec-width b1)))
-           ((o3 !u8-vec) (emit-dec-into (put-u8 o2 p2 46) (+ p2 1) b2))
-           (p3 (+ (+ p2 1) (dec-width b2)))
-           ((o4 !u8-vec) (emit-dec-into (put-u8 o3 p3 46) (+ p3 1) b3))
-           (p4 (+ (+ p3 1) (dec-width b3))))
-      (if (< pfx 0) o4
-        (emit-dec-into (put-u8 o4 p4 47) (+ p4 1) pfx))))
-
+  (def- emit-v4-into ((out !u8-vec) (wp i64) (w0 i64) (pfx i64)) -> !u8-vec (let* ((b0 (fxand (fxshr w0 24) 255))
+           (b1 (fxand (fxshr w0 16) 255)) (b2 (fxand (fxshr w0 8) 255)) (b3 (fxand w0 255))
+           ((o1 !u8-vec) (emit-dec-into out wp b0)) (p1 (+ wp (dec-width b0)))
+           ((o2 !u8-vec) (emit-dec-into (put-u8 o1 p1 46) (+ p1 1) b1)) (p2 (+ (+ p1 1) (dec-width b1)))
+           ((o3 !u8-vec) (emit-dec-into (put-u8 o2 p2 46) (+ p2 1) b2)) (p3 (+ (+ p2 1) (dec-width b2)))
+           ((o4 !u8-vec) (emit-dec-into (put-u8 o3 p3 46) (+ p3 1) b3)) (p4 (+ (+ p3 1) (dec-width b3))))
+      (if (< pfx 0) o4 (emit-dec-into (put-u8 o4 p4 47) (+ p4 1) pfx))))
   ;; Write RFC 5952 compressed IPv6 hextets `[i..8)` with compression `[z0..z1)` and optional `/pfx`.
   (def- emit-v6-loop ((out !u8-vec) (wp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
-                      (pfx i64) (i i64) (z0 i64) (z1 i64)) -> !u8-vec
-    (requires (and (>= i 0) (<= i 8)))
-    (decreases (- 8 i))
-    (cond
-      ((>= i 8)
-       (if (< pfx 0) out
-         (emit-dec-into (put-u8 out wp 47) (+ wp 1) pfx)))
+                      (pfx i64) (i i64) (z0 i64) (z1 i64)) -> !u8-vec (requires (and (>= i 0) (<= i 8)))
+    (decreases (- 8 i)) (cond ((>= i 8) (if (< pfx 0) out (emit-dec-into (put-u8 out wp 47) (+ wp 1) pfx)))
       ((and (>= i z0) (< i z1))
-       (emit-v6-loop (put-u8 (put-u8 out wp 58) (+ wp 1) 58) (+ wp 2) w0 w1 w2 w3 pfx z1 z0 z1))
-      (t
-       (let* ((sep (and (> i 0) (not (= i z1))))
-              (h (hextet-at w0 w1 w2 w3 i))
-              ((o1 !u8-vec) (if sep (put-u8 out wp 58) out))
-              (p1 (if sep (+ wp 1) wp)))
-         (emit-v6-loop (emit-hex-into o1 p1 h) (+ p1 (hex-width h))
-                       w0 w1 w2 w3 pfx (+ i 1) z0 z1)))))
-
+       (emit-v6-loop (put-u8 (put-u8 out wp 58) (+ wp 1) 58) (+ wp 2) w0 w1 w2 w3 pfx z1 z0 z1)) (t
+       (let* ((sep (and (> i 0) (not (= i z1)))) (h (hextet-at w0 w1 w2 w3 i))
+              ((o1 !u8-vec) (if sep (put-u8 out wp 58) out)) (p1 (if sep (+ wp 1) wp)))
+         (emit-v6-loop (emit-hex-into o1 p1 h) (+ p1 (hex-width h)) w0 w1 w2 w3 pfx (+ i 1) z0 z1)))))
   ;; Write canonical RFC 5952 address `(ver, pfx, w0..w3)` into `out[wp..]` (caller already checked exact fit).
   (def- emit-canon-unchecked ((out !u8-vec) (wp i64) (ver i64) (pfx i64)
-                              (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !u8-vec
-    (cond
-      ((= ver 4) (emit-v4-into out wp w0 pfx))
-      ((v6-mapped? w0 w1 w2)
-       (let (((o1 !u8-vec)
+                              (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !u8-vec (cond
+      ((= ver 4) (emit-v4-into out wp w0 pfx)) ((v6-mapped? w0 w1 w2) (let (((o1 !u8-vec)
               (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 out wp 58) (+ wp 1) 58)
                                                       (+ wp 2) 102) (+ wp 3) 102)
-                                      (+ wp 4) 102) (+ wp 5) 102) (+ wp 6) 58)))
-         (emit-v4-into o1 (+ wp 7) w3 pfx)))
-      (t
-       (bind ((bs i64) (bl i64)) (zero-run-loop w0 w1 w2 w3 0 0 0 0 0)
-         (let ((z0 (if (< bl 2) 9 bs))
-               (z1 (if (< bl 2) 9 (+ bs bl))))
-           (emit-v6-loop out wp w0 w1 w2 w3 pfx 0 z0 z1))))))
-
+                                      (+ wp 4) 102) (+ wp 5) 102) (+ wp 6) 58))) (emit-v4-into o1 (+ wp 7) w3 pfx)))
+      (t (bind ((bs i64) (bl i64)) (zero-run-loop w0 w1 w2 w3 0 0 0 0 0) (let ((z0 (if (< bl 2) 9 bs))
+               (z1 (if (< bl 2) 9 (+ bs bl)))) (emit-v6-loop out wp w0 w1 w2 w3 pfx 0 z0 z1))))))
   ;; Exact canonical RFC 5952 byte length of `src[sp..end)` under `flags`, or negative error code `-1..-11`.
   (def cidr-canonical-wire-size ((src &u8-vec) (sp i64) (end i64) (flags i64)) -> i64
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core src sp end flags nil)
-      (if (< rc 0) rc
-        (canon-wire-size (fxshr vp 16) (- (fxand vp 65535) 1) w0 w1 w2 w3))))
-
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core src sp end flags nil)
+      (if (< rc 0) rc (canon-wire-size (fxshr vp 16) (- (fxand vp 65535) 1) w0 w1 w2 w3))))
   ;; Exact canonical RFC 5952 byte length of the masked network of `src[sp..end)` under `flags`, or `-1..-11`.
   (def cidr-network-wire-size ((src &u8-vec) (sp i64) (end i64) (flags i64)) -> i64
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core src sp end flags nil)
-      (if (< rc 0) rc
-        (let ((ver (fxshr vp 16))
-              (pfx (- (fxand vp 65535) 1)))
-          (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-            (mask-limbs w0 w1 w2 w3 pfx)
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core src sp end flags nil)
+      (if (< rc 0) rc (let ((ver (fxshr vp 16)) (pfx (- (fxand vp 65535) 1)))
+          (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64)) (mask-limbs w0 w1 w2 w3 pfx)
             (canon-wire-size ver pfx nw0 nw1 nw2 nw3))))))
-
   ;; Emit canonical lowercase RFC 5952 form of `src[sp..end)` into `out[wp..]`; leaves `out` untouched on any error.
-  (def cidr-emit-canonical-into ((out !u8-vec) (wp i64)
-                                 (src &u8-vec) (sp i64) (end i64) (flags i64)) -> !u8-vec
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core src sp end flags nil)
-      (if (< rc 0)
-        out
-        (let* ((ver (fxshr vp 16))
-               (pfx (- (fxand vp 65535) 1))
-               (sz (canon-wire-size ver pfx w0 w1 w2 w3)))
-          (if (not (check-span (u8-vec-len out) wp sz))
-            out
+  (def cidr-emit-canonical-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (end i64) (flags i64)) -> !u8-vec
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core src sp end flags nil)
+      (if (< rc 0) out (let* ((ver (fxshr vp 16)) (pfx (- (fxand vp 65535) 1))
+               (sz (canon-wire-size ver pfx w0 w1 w2 w3))) (if (not (check-span (u8-vec-len out) wp sz)) out
             (emit-canon-unchecked out wp ver pfx w0 w1 w2 w3))))))
-
   ;; Emit canonical lowercase RFC 5952 masked network form of `src[sp..end)` into `out[wp..]`; untouched on error.
-  (def cidr-emit-network-into ((out !u8-vec) (wp i64)
-                               (src &u8-vec) (sp i64) (end i64) (flags i64)) -> !u8-vec
-    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64))
-      (parse-core src sp end flags nil)
-      (if (< rc 0)
-        out
-        (let ((ver (fxshr vp 16))
-              (pfx (- (fxand vp 65535) 1)))
-          (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-            (mask-limbs w0 w1 w2 w3 pfx)
-            (let ((sz (canon-wire-size ver pfx nw0 nw1 nw2 nw3)))
-              (if (not (check-span (u8-vec-len out) wp sz))
-                out
+  (def cidr-emit-network-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (end i64) (flags i64)) -> !u8-vec
+    (bind ((rc i64) (off i64) (vp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) (parse-core src sp end flags nil)
+      (if (< rc 0) out (let ((ver (fxshr vp 16)) (pfx (- (fxand vp 65535) 1)))
+          (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64)) (mask-limbs w0 w1 w2 w3 pfx)
+            (let ((sz (canon-wire-size ver pfx nw0 nw1 nw2 nw3))) (if (not (check-span (u8-vec-len out) wp sz)) out
                 (emit-canon-unchecked out wp ver pfx nw0 nw1 nw2 nw3))))))))
-
   ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-11`.
-  (def cidr-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok")
-      (-1 "bad arguments, bounds, flags, or short meta")
-      (-2 "empty input or missing address before slash")
-      (-3 "invalid character in address")
-      (-4 "invalid IPv4 octet")
-      (-5 "invalid IPv4 separator or octet count")
-      (-6 "invalid IPv6 hextet")
-      (-7 "invalid IPv6 colon syntax or compression")
-      (-8 "invalid embedded IPv4 suffix in IPv6")
-      (-9 "invalid or missing CIDR prefix")
-      (-10 "non-zero host bits in CIDR prefix")
-      (-11 "address family rejected by flags")
-      (else "unknown cidr_checked error"))))
+  (def cidr-err-msg ((rc i64)) -> str (case rc (0 "ok") (-1 "bad arguments, bounds, flags, or short meta")
+      (-2 "empty input or missing address before slash") (-3 "invalid character in address") (-4 "invalid IPv4 octet")
+      (-5 "invalid IPv4 separator or octet count") (-6 "invalid IPv6 hextet")
+      (-7 "invalid IPv6 colon syntax or compression") (-8 "invalid embedded IPv4 suffix in IPv6")
+      (-9 "invalid or missing CIDR prefix") (-10 "non-zero host bits in CIDR prefix")
+      (-11 "address family rejected by flags") (else "unknown cidr_checked error"))))
