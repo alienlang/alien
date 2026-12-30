@@ -53,16 +53,17 @@ before making changes:
   `--bootstrap`).
 - Format all `.aln` and `.als` files with `alien-fmt --check`.
 
-## Canonical Commit Identity and Review Trailers
+## Canonical Commit Identity and Private Review
 
 - Author and Committer identity:
   `Yariv Sadan <12111+yariv@users.noreply.github.com>`
   (or an email explicitly allowlisted via `ALIEN_ALLOWED_AUTHOR_EMAILS`).
 - Bot-authored commits must include:
   `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`
-- Every push to `main` requires an independent review trailer on each
-  introduced commit in exact format:
-  `Reviewed-By: <model>[, ...] (0C/0H/0M[/NL])`
-  (for example `Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)`).
+- Independent review still gates every push, but the record stays in
+  private review tracking. Public commits must not include
+  `Reviewed-By:`, `Author-Families:`, or `Provider-Block-Fallback:`
+  trailers, and they must not name review models or providers. The gate
+  rejects those trailer keys fail-closed in any spacing or case.
 - Pin the exact upstream `alienlang/alien` commit SHA in `ALIEN_REV` so local
   development and CI build against the same verified toolchain revision.

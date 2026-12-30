@@ -120,11 +120,11 @@
                ";; Returns 42.\n(def hello () -> i64 42)\n" nil))
          (_a (run-in wd nil (list "git" "add" "src/hello.aln")))
          (rc (run-in wd nil (list "git" "commit" "-m"
-               (cat "Add starter module\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)\n"
+               (cat "Add starter module\n\n"
                     "Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>"))))
          (f5 (assert-ok "valid formatted commit passes pre-commit" rc f4))
          (rp (run-in wd nil (list "git" "push" "origin" "main")))
-         (f6 (assert-ok "valid reviewed commit passes pre-push to origin/main" rp f5))
+         (f6 (assert-ok "valid clean commit passes pre-push to origin/main" rp f5))
          (rtst (run-in wd nil (list "make" (cat "ALIEN_DIR=" repo) "test")))
          (f7 (assert-ok "template make test passes" rtst f6)))
     f7))
@@ -160,13 +160,13 @@
          (_a3 (run-in wd nil (list "git" "add" "docs/uuid_note.md")))
          (uuid (cat "12345678" "-" "1234" "-" "4123" "-" "8123" "-" "123456789abc"))
          (rc4 (run-in wd nil (list "git" "commit" "-m"
-                (cat "Add note for session " uuid "\n\nReviewed-By: gemini-4-neon (0C/0H/0M)"))))
+                (cat "Add note for session " uuid))))
          (f4a (assert-ok "commit with UUID in message creates local commit for pre-push test" rc4 f3))
          (rp4 (run-in wd nil (list "git" "push" "origin" "main")))
          (f4 (assert-fail "rejects session UUID in commit body on push" rp4 "session UUID" f4a)))
     f4))
 
-;; Verifies Cases 2 & 3: bad alien-fmt formatting and missing/malformed Reviewed-By: trailer on push to main.
+;; Verifies Cases 2 & 3: bad alien-fmt formatting, plus clean pushes and forbidden public review trailers on main.
 (def- test-fmt-and-review ((wd str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((_r0 (reset-work wd))
          (_mk (sh/mkdir-p (cat wd "/src")))
@@ -180,18 +180,38 @@
          (_w2 (sh/write-atomic (cat wd "/src/norev.aln") ";; Clean.\n(def ok-fn () -> i64 1)\n" nil))
          (_a2 (run-in wd nil (list "git" "add" "src/norev.aln")))
          (rc2 (run-in wd nil (list "git" "commit" "-m" "Commit without review trailer")))
-         (f2 (assert-ok "staged commit without Reviewed-By succeeds locally" rc2 f1))
+         (f2 (assert-ok "staged commit without a review trailer succeeds locally" rc2 f1))
          (rp2 (run-in wd nil (list "git" "push" "origin" "main")))
-         (f3 (assert-fail "rejects push to main missing Reviewed-By:" rp2 "missing Reviewed-By:" f2))
+         (f3 (assert-ok "clean commit without a review trailer passes pre-push to main" rp2 f2))
+         (vdir (s/trim (at (run-in wd nil (list "git" "config" "--includes" "--get" "core.hooksPath")) 1)))
+         (tbin-env (list (cons "ALIEN_TRUSTED_BIN_DIR" vdir)))
+         (gate (list (cat vdir "/alien-run") "--lib-dir" (cat vdir "/lib")
+                     (cat vdir "/tools/scripts/check_pre_push.aln")
+                     "--base" "origin/main" "--head" "HEAD" "--trusted-ref" "origin/main"))
+         (_cfg (run-in wd nil (list "git" "config" "trailer.separators" "=:")))
          (_r2 (reset-work wd))
+         (_weq (sh/write-atomic (cat wd "/src/eqrev.aln") ";; Clean.\n(def ok-fn3 () -> i64 3)\n" nil))
+         (_aeq (run-in wd nil (list "git" "add" "src/eqrev.aln")))
+         (_ceq (run-in wd nil (list "git" "commit" "-m" "Equals line\n\nReviewed-By= panel-a")))
+         (req (run-in wd tbin-env (append gate (list "--require-ff"))))
+         (f3e (assert-ok "an equals line isn't a trailer, even when local config says otherwise" req f3))
+         (_r3 (reset-work wd))
          (_mk3 (sh/mkdir-p (cat wd "/src")))
          (_w3 (sh/write-atomic (cat wd "/src/badrev.aln") ";; Clean.\n(def ok-fn2 () -> i64 2)\n" nil))
          (_a3 (run-in wd nil (list "git" "add" "src/badrev.aln")))
-         (rc3 (run-in wd nil (list "git" "commit" "-m" "Bad trailer\n\nReviewed-By: gemini-4-neon (0C/1H/0M)")))
-         (f3b (assert-ok "commit with failing Reviewed-By creates local commit for pre-push test" rc3 f3))
+         (vt (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 11)))
+         (rc3 (run-in wd nil (list "git" "commit" "--cleanup=verbatim" "-m"
+                (cat "Bad trailer\n\n" vt "Reviewed-By: panel-a (0C/0H/0M)\n"))))
+         (f3b (assert-ok "commit with a public Reviewed-By creates a local commit for the pre-push test" rc3 f3e))
          (rp3 (run-in wd nil (list "git" "push" "origin" "main")))
-         (f4 (assert-fail "rejects malformed/failing Reviewed-By: on push to main" rp3 "malformed or failing Reviewed-By:" f3b)))
-    f4))
+         (f4 (assert-fail "a control byte before Reviewed-By: doesn't hide it on push to main" rp3 "public commits must not include Reviewed-By:" f3b))
+         (rskip (run-in wd tbin-env (append gate (list "--skip-review-trailer"))))
+         (f5 (assert-fail "--skip-review-trailer can't hide that trailer either" rskip "public commits must not include Reviewed-By:" f4))
+         (rpr (run-in wd tbin-env (append gate (list "--pr"))))
+         (f6 (assert-fail "--pr rejects the same trailer" rpr "public commits must not include Reviewed-By:" f5))
+         (rff (run-in wd tbin-env (append gate (list "--require-ff"))))
+         (f7 (assert-fail "--require-ff rejects the same trailer" rff "public commits must not include Reviewed-By:" f6)))
+    f7))
 
 ;; Verifies Cases 4, 5, 6: >3000 LOC cap, >50 dir fan-out cap, em-dash, and Markdown pipe table (plus adversarial git config).
 (def- test-size-fanout-and-style ((wd str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -251,7 +271,7 @@
                    ";; Allow Homebrew formulas.\n(alien-repo\n  (allow-non-aln \"Formula/*.rb\"))\n" nil))
          (_a-cfg (run-in wd nil (list "git" "add" ".alien-repo.sexp")))
          (rc-cfg (run-in wd nil (list "git" "commit" "-m"
-                   "Allow Formula/*.rb in .alien-repo.sexp\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                   "Allow Formula/*.rb in .alien-repo.sexp")))
          (f2b (assert-ok "valid .alien-repo.sexp commits cleanly on its own" rc-cfg f2a))
          (rp-cfg (run-in wd nil (list "git" "push" "origin" "main")))
          (f2c (assert-ok "valid .alien-repo.sexp pushes to trusted origin/main" rp-cfg f2b))
@@ -260,7 +280,7 @@
                   "class Alien < Formula\n  desc \"Alien\"\nend\n" nil))
          (_a-rb (run-in wd nil (list "git" "add" "Formula/alien.rb")))
          (rc-rb (run-in wd nil (list "git" "commit" "-m"
-                  "Add Homebrew formula\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                  "Add Homebrew formula")))
          (f2 (assert-ok "trusted-base allowlisted Formula/alien.rb passes pre-commit" rc-rb f2c))
          (rp-rb (run-in wd nil (list "git" "push" "origin" "main")))
          (f3 (assert-ok "trusted-base allowlisted Formula/alien.rb passes pre-push to origin/main" rp-rb f2)))
@@ -289,9 +309,9 @@
          (_r3 (reset-work wd))
          (_we (sh/write-atomic (cat wd "/evil.py") "print(1)\n" nil))
          (_ae (run-in wd nil (list "git" "add" "evil.py")))
-         (_ce (run-in wd nil (list "git" "commit" "--no-verify" "-m" "Add evil\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+         (_ce (run-in wd nil (list "git" "commit" "--no-verify" "-m" "Add evil")))
          (_de (run-in wd nil (list "git" "rm" "-q" "evil.py")))
-         (_ce2 (run-in wd nil (list "git" "commit" "--no-verify" "-m" "Delete evil\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+         (_ce2 (run-in wd nil (list "git" "commit" "--no-verify" "-m" "Delete evil")))
          (rpe (run-in wd nil (list "git" "push" "origin" "main")))
          (f4 (assert-fail "rejects intermediate-commit non-.aln file deleted before push" rpe "intermediate commit" f3))
          (_r4 (reset-work wd))
@@ -368,7 +388,7 @@
          (f4b (assert-fail "bootstrap pre-commit rejects non-.aln file before origin/main exists" rbc1 "non-.aln/.als drift guard" f4a))
          (_brm (run-in b-wd nil (list "git" "rm" "-f" "-q" "leak.py")))
          (rbc2 (run-in b-wd nil (list "git" "commit" "-m"
-                 "Initial clean bootstrap\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)")))
+                 "Initial clean bootstrap")))
          (f4c (assert-ok "bootstrap pre-commit accepts clean initial commit" rbc2 f4b))
          (rbp (run-in b-wd nil (list "git" "push" "-u" "origin" "main")))
          (f4 (assert-ok "bootstrap pre-push pushes clean initial commit to empty bare origin" rbp f4c)))
@@ -384,7 +404,7 @@
          (_whs (sh/write-atomic (cat wd "/src/highs.aln") ";; Clean identifier.\n(def highs_sum () -> i64 7)\n" nil))
          (_ahs (run-in wd nil (list "git" "add" "src/highs.aln")))
          (rchs (run-in wd nil (list "git" "commit" "-m"
-                 "Add highs_sum identifier\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                 "Add highs_sum identifier")))
          (f1 (assert-ok "ordinary identifier highs_sum passes pre-commit (no ghs_ false positive)" rchs fails))
          (rphs (run-in wd nil (list "git" "push" "origin" "main")))
          (f2 (assert-ok "highs_sum commit passes pre-push to origin/main" rphs f1))
@@ -421,7 +441,7 @@
          (_cm (run-in wd nil (list "git" "checkout" "main")))
          (_mv (run-in wd nil (list "git" "mv" "src/hello.aln" "src/hello_renamed.aln")))
          (_cmv (run-in wd nil (list "git" "commit" "-m"
-                 "Rename hello on main\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                 "Rename hello on main")))
          (_pmv (run-in wd nil (list "git" "push" "origin" "main")))
          (base-sha (s/trim (at (run-in wd nil (list "git" "rev-parse" "HEAD")) 1)))
          (rpr1 (run-in wd tbin-env (list (cat vdir "/alien-run") "--lib-dir" (cat vdir "/lib")
@@ -489,7 +509,7 @@
          (_wa (write-crowd-files-in (cat r-wd "/atcap") 1 50))
          (_ia (run-in r-wd nil (list "git" "add" "-A")))
          (_ic (run-in r-wd nil (list "git" "commit" "-m"
-                "Seed legacy 52-file and atcap 50-file dirs\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                "Seed legacy 52-file and atcap 50-file dirs")))
          (_ip (run-in r-wd nil (list "git" "push" "-u" "origin" "main")))
          (ri (run-in r-wd nil (list "make" (cat "ALIEN_DIR=" repo) "install-hooks")))
          (f0 (assert-ok "ratchet repo installs trusted hooks" ri fails))
@@ -501,7 +521,7 @@
          (_wr (sh/write-atomic (cat r-wd "/docs/retrofit.md") "Retrofit clean doc.\n" nil))
          (_ar (run-in r-wd nil (list "git" "add" "docs/retrofit.md")))
          (rc1 (run-in r-wd nil (list "git" "commit" "-m"
-                "Retrofit commit leaving legacy 52-file dir untouched\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                "Retrofit commit leaving legacy 52-file dir untouched")))
          (f1a (assert-ok "legacy 52-file dir untouched passes --staged pre-commit" rc1 f0))
          (rp1 (run-in r-wd nil (list "git" "push" "origin" "main")))
          (f1b (assert-ok "legacy 52-file dir untouched passes --base..--head pre-push" rp1 f1a))
@@ -516,7 +536,7 @@
          (rc2 (run-in r-wd nil (list "git" "commit" "-m" "Grow legacy from 52 to 53")))
          (f3a (assert-fail "legacy 52 -> 53 fails closed in --staged pre-commit" rc2 "directory fan-out cap exceeded" f2b))
          (_cnv (run-in r-wd nil (list "git" "commit" "--no-verify" "-m"
-                 "Force grow legacy 52 to 53\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                 "Force grow legacy 52 to 53")))
          (rp2 (run-in r-wd nil (list "git" "push" "origin" "main")))
          (f3b (assert-fail "legacy 52 -> 53 fails closed in --base..--head pre-push" rp2 "directory fan-out cap exceeded" f3a))
          (rpr (run-in r-wd tbin-env (append gate-cmd (list "--pr" "--base" "origin/main" "--head" "HEAD" "--trusted-ref" "origin/main"))))
@@ -524,7 +544,7 @@
          (_rst1 (reset-work r-wd))
          (_rm1 (run-in r-wd nil (list "git" "rm" "-q" "legacy/f52.aln")))
          (rc3 (run-in r-wd nil (list "git" "commit" "-m"
-                "Shrink legacy from 52 to 51\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                "Shrink legacy from 52 to 51")))
          (f4a (assert-ok "legacy 52 -> 51 shrink passes --staged pre-commit" rc3 f3c))
          (rp3 (run-in r-wd nil (list "git" "push" "origin" "main")))
          (f4b (assert-ok "legacy 52 -> 51 shrink passes --base..--head pre-push" rp3 f4a))
@@ -538,7 +558,7 @@
          (rc4 (run-in r-wd nil (list "git" "commit" "-m" "Grow atcap from 50 to 51")))
          (f5a (assert-fail "50-file dir growing to 51 fails closed in --staged pre-commit" rc4 "directory fan-out cap exceeded" f4c))
          (_cnv2 (run-in r-wd nil (list "git" "commit" "--no-verify" "-m"
-                  "Force grow atcap 50 to 51\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                  "Force grow atcap 50 to 51")))
          (rp4 (run-in r-wd nil (list "git" "push" "origin" "main")))
          (f5b (assert-fail "50-file dir growing to 51 fails closed in --base..--head pre-push" rp4 "directory fan-out cap exceeded" f5a)))
     f5b))
@@ -557,7 +577,7 @@
          (_w55 (write-crowd-files-in (cat d-wd "/leg55") 1 55))
          (_ia (run-in d-wd nil (list "git" "add" "-A")))
          (_ic (run-in d-wd nil (list "git" "commit" "-m"
-                "Seed div49 (49) and leg55 (55)\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                "Seed div49 (49) and leg55 (55)")))
          (_ip (run-in d-wd nil (list "git" "push" "-u" "origin" "main")))
          (base0 (s/trim (at (run-in d-wd nil (list "git" "rev-parse" "HEAD")) 1)))
          (ri (run-in d-wd nil (list "make" (cat "ALIEN_DIR=" repo) "install-hooks")))
@@ -580,7 +600,7 @@
          (_w49m (sh/write-atomic (cat d-wd "/div49/f50_main.aln") ";; Main 50th.\n(def fmn50 () -> i64 50)\n" nil))
          (_a49m (run-in d-wd nil (list "git" "add" "div49/f50_main.aln")))
          (_c49m (run-in d-wd nil (list "git" "commit" "-m"
-                  "Main adds 50th file to div49\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                  "Main adds 50th file to div49")))
          (_p49m (run-in d-wd nil (list "git" "push" "origin" "main")))
          (main49-sha (s/trim (at (run-in d-wd nil (list "git" "rev-parse" "HEAD")) 1)))
          (rpr49 (run-in d-wd tbin-env (append gate-cmd
@@ -589,7 +609,7 @@
                rpr49 "directory fan-out cap exceeded" f0))
          (_rm55 (run-in d-wd nil (list "git" "rm" "-q" "leg55/f53.aln" "leg55/f54.aln" "leg55/f55.aln")))
          (_c52m (run-in d-wd nil (list "git" "commit" "-m"
-                  "Main shrinks leg55 from 55 to 52\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                  "Main shrinks leg55 from 55 to 52")))
          (_p52m (run-in d-wd nil (list "git" "push" "origin" "main")))
          (main52-sha (s/trim (at (run-in d-wd nil (list "git" "rev-parse" "HEAD")) 1)))
          (rpr55 (run-in d-wd tbin-env (append gate-cmd
@@ -599,7 +619,7 @@
          (_w53 (sh/write-atomic (cat d-wd "/leg55/f53_grow.aln") ";; Grow 53.\n(def fg53 () -> i64 53)\n" nil))
          (_a53 (run-in d-wd nil (list "git" "add" "leg55/f53_grow.aln")))
          (_c53 (run-in d-wd nil (list "git" "commit" "--no-verify" "-m"
-                 "Seed trusted-ref head growing leg55 to 53\n\nReviewed-By: gemini-4-neon (0C/0H/0M)")))
+                 "Seed trusted-ref head growing leg55 to 53")))
          (grow53-sha (s/trim (at (run-in d-wd nil (list "git" "rev-parse" "HEAD")) 1)))
          (rm1 (run-in d-wd tbin-env (append gate-cmd
                 (list "--base" main52-sha "--head" grow53-sha "--trusted-ref" grow53-sha "--skip-review-trailer"))))
@@ -621,7 +641,7 @@
          (r3 (run-in wd nil (list "git" "remote" "add" "origin" origin-dir)))
          (r4 (run-in wd nil (list "git" "add" "-A")))
          (r5 (run-in wd nil (list "git" "commit" "-m"
-               "Initial template import\n\nReviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)")))
+               "Initial template import")))
          (r6 (run-in wd nil (list "git" "push" "-u" "origin" "main"))))
     (if (not (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0)
                   (fx= (at r3 0) 0) (fx= (at r4 0) 0) (fx= (at r5 0) 0) (fx= (at r6 0) 0)))

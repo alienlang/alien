@@ -3,7 +3,9 @@
 ;;; Commands: start [--interval <sec>] [--analyst] | status | report | stop | run-once [--analyst] | selftest
 ;;; State root: $MT_SWARM_STATE, else $XDG_RUNTIME_DIR/alien-mt-swarm, else ${TMPDIR:-/tmp}/alien-mt-swarm-<uid>.
 ;;; The root must be a real directory (no symlink) owned by the caller with mode 0700, or every command aborts.
-;;; The LLM analyst is off unless --analyst is given; it is NOT read-sandboxed (see design doc section 8).
+;;; The analyst is off unless --analyst is given; it is NOT read-sandboxed (see design doc section 8).
+;;; No analyst model is baked in: the operator names one privately in $MT_SWARM_ANALYST_MODEL,
+;;; and the analyst is skipped when that variable is unset or not a plain option value.
 
 (import sh :as sh)
 (import str :as s)
@@ -360,17 +362,34 @@
     nil
     (sh/write-atomic out-file content 384)))
 
-;; Spawn an opt-in read-only Neon analyst (pi tools read,grep,find; env -i whitelist; capped) in a deleted-after scratch
+;; True when s0[i..n) holds no ASCII space, control byte, or DEL, so the value stays one plain argv word.
+(def- plain-option-tail-p ((s0 str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((b (at s0 i)))
+      (if (or (fx<= b 32) (fx= b 127)) nil (plain-option-tail-p s0 (fx+ i 1) n)))))
+
+;; True when m is a plain option value: non-empty, no space or control byte, and no leading `-`,
+;; so the value can never read as another pi flag.
+(def- plain-option-p ((m str)) -> bool
+  (and (fx> (len m) 0) (not (fx= (at m 0) 45)) (plain-option-tail-p m 0 (len m))))
+
+;; The operator-supplied analyst model from $MT_SWARM_ANALYST_MODEL, or "" when unset or not plain.
+(def analyst-model () -> str !exec
+  (let ((m (env-or "MT_SWARM_ANALYST_MODEL" ""))) (if (plain-option-p m) m "")))
+
+;; Spawn an opt-in read-only analyst (pi tools read,grep,find; env -i whitelist; capped) in a deleted-after scratch
 ;; clone. pi's read tools take absolute paths, so the analyst can read any file the user can; nothing is sandboxed for reads.
 (def spawn-analyst ((root str) (repo str) (use-scope bool) (lane str) (id str) (prompt str)) -> str (!io !fs-ro !fs !exec !try)
   (let* ((out-dir (if (equal lane "perf") (cat root "/perf_findings") (cat root "/debug_reports")))
          (out-file (cat out-dir "/" id ".md"))
          (pi-bin (sh/which "pi"))
+         (model (analyst-model))
          (clone-dir (cat root "/scratch-clone"))
          (empty-home (cat root "/empty-home")))
-    (if (null pi-bin)
+    (if (or (null pi-bin) (equal model ""))
       (progn
-        (write-report-atomic out-file (cat "# Analyst Skipped (" id ")\n\n[SKIP] pi not found\n"))
+        (write-report-atomic out-file (cat "# Analyst Skipped (" id ")\n\n[SKIP] "
+                                           (if (null pi-bin) "pi not found" "MT_SWARM_ANALYST_MODEL not set") "\n"))
         out-file)
       (progn
         (sh/rm-rf clone-dir)
@@ -384,14 +403,14 @@
               (let* ((argv (append (cap-prefix root use-scope (job-timeout-sec))
                                    (append (analyst-env-args empty-home)
                                            (list pi-bin "--no-session" "--print"
-                                                 "--model" "google/gemini-4-neon"
+                                                 "--model" model
                                                  "--tools" "read,grep,find"
                                                  prompt))))
                      (res (sh/exec-in-dir clone-dir nil argv "")))
                 (sh/rm-rf clone-dir)
                 (sh/rm-rf (cat root "/job.pid"))
                 (write-report-atomic out-file
-                  (cat "# Neon Analyst Report (" lane " / " id ")\n\n"
+                  (cat "# Analyst Report (" lane " / " id ")\n\n"
                        "Exit code: " (str (at res 0)) "\n\n"
                        (at res 1) "\n"))
                 out-file))))))))
@@ -750,7 +769,14 @@
                         (fx= (parse-pos-bounded "999999999999999999999999" 300 300) 300)
                         (fx= (parse-interval (list "--interval" "999999999999999999999999") 60) 60)
                         (fx= (parse-interval (list "--interval" "abc") 60) 60)
-                        (fx= (parse-interval (list "--interval" "90") 60) 90))))))
+                        (fx= (parse-interval (list "--interval" "90") 60) 90)))
+         (st-check "analyst model must be one plain option value, never a flag or several words"
+                   (and (plain-option-p "vendor/model-1")
+                        (not (plain-option-p ""))
+                        (not (plain-option-p "--tools"))
+                        (not (plain-option-p "a b"))
+                        (not (plain-option-p (cat "a" (bytes-byte 9) "b")))
+                        (not (plain-option-p (cat "a" (bytes-byte 127)))))))))
 
 ;; Root and lock checks: symlinked root refused; forged lock naming an unrelated live process is not signalled.
 (def st-lock ((tmp str) (uid str)) -> i64 (!io !fs-ro !fs !exec !try)

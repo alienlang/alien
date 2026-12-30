@@ -36,9 +36,9 @@ fail-closed. Once any `refs/remotes/origin/*` ref exists, the hooks require
   `<git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>` and
   `refs/remotes/origin/main`.
 - `tools/scripts/check_pre_push.aln`: Pure-Alien gate enforcing OSS/IP/email
-  and secret hygiene, canonical commit identity, `Reviewed-By:` trailers on
-  `main`, `alien-fmt --check`, `<= 3,000` LOC per file, `<= 50` direct files
-  per directory (with a no-growth ratchet for pre-existing legacy directories
+  and secret hygiene, canonical commit identity, no public review
+  trailers on any commit, `alien-fmt --check`, `<= 3,000` LOC per file,
+  `<= 50` direct files per directory (with a no-growth ratchet for pre-existing legacy directories
   and strict `<= 50` on `--bootstrap`), clean ASCII with zero dashes or tables,
   and non-`.aln`/`.als` drift protection across final and intermediate commits
   plus annotated tags.

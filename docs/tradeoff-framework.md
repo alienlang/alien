@@ -112,8 +112,24 @@ Small individually rational regressions cannot silently compound forever. `bench
 ## Layer 5: 3-Tier Governance
 
 - **Tier A (`AUTO_APPROVE`):** `ROI_norm >= 1.50n`, within standard caps, zero budget raises, zero red-line waivers, no priced bucket with `dmult = 2`, and final Gate 1 + Gate 2 checks pass. Standard commit review applies.
-- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown` or `ci-perf`, or touching a priced bucket with `dmult = 2`. Requires unanimous 3-LLM private review tracking (never include review trailers in public commits) **and** a `Tradeoff-Rationale:` trailer tied to `subject=`.
-- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, 3-LLM private review tracking (never include review trailers in public commits), and scoped `Maintainer-Approval:`.
+- **Tier B (`REVIEW_BORDERLINE`):** `1.00n <= ROI_norm < 1.50n`, or raising a budget, using borderline caps, relying on a verified `#1`-flip (for the material-win floor, reduced `3.0x` hurdle, or compile borderline), using `o2-paydown` or `ci-perf`, or touching a priced bucket with `dmult = 2`. The private process requires a unanimous 3-LLM panel, and the commit carries a `Tradeoff-Rationale:` trailer tied to `subject=`.
+- **Tier C (`MAINTAINER_OVERRIDE`):** Waiving a cross-profile red line (requires scoped `Maintainer-Approval:` plus any applicable Tier B obligations without forcing Tier B on waiver-only overrides). Policy loosening in `tradeoff.json`, widening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` entries separately requires `Perf-Policy-Change: loosen`, a 3-LLM panel recorded privately, and scoped `Maintainer-Approval:`.
+
+### What the Public Gate Checks, and What Stays Private
+
+Public commits carry no review record, so it's worth being exact about which half of this policy a hook
+can actually prove.
+
+- **The repository pre-push gate mechanically enforces** the public shape: zero `Reviewed-By:`,
+  `Author-Families:`, or `Provider-Block-Fallback:` trailers, well-formed `Perf-Exempt:` and matching
+  `Perf-Exempt-Confirmed:` lines with no orphans, the required number of distinct anonymous seat IDs on a
+  confirmation (a repeated ID doesn't count twice), and the policy, budget, and `subject=` bindings the
+  trailers claim.
+- **The private review process enforces** everything about people and models: real independent seats from
+  distinct families, which family sat in `panel-a` through `panel-d`, and the verdict each seat returned.
+  Seat IDs in a public trailer are labels, not proof, so an unknown or invented label doesn't satisfy the
+  policy even when the public shape looks right. The gate can't tell who reviewed a change, and no doc
+  should suggest it can.
 
 ## Compiler Code-Size Re-Baselining Policy (`compiler-size-policy`)
 
@@ -132,18 +148,31 @@ commits intervened):
 - **No compile-time regression:** Zero `-O0`/`-O1` regression (Rule 3 holds) and `<= +0.10%` `-O2` compile-time regression introduced by those commits. Pre-existing unrelated Gate 2 compile-speed `FAIL`s stay untouched as visible `FAIL`s on their own budgets (provided their budgets are unchanged, Gate 1 passes, and they did not regress vs the matched baseline).
 - **No runtime regression:** Zero `runtime.*.insns` regression and zero `#1` surrenders introduced by those commits.
 - **No copy-pasta bloat:** Every `src/*.aln` and `tools/**/*.aln` module stays `<= 3,000` LOC, every function stays `<= 150` LOC, and `Stage-2 == Stage-3` holds.
-- **Mechanical enforcement (`--score-tradeoff --budget-raise` & `check_pre_push.aln`):** A
-  `compiler-size-policy:` raise fails closed unless private review tracking (never include review trailers in public commits) / `--reviewed-by` carries the designated
-  3-LLM panel (the `check_pre_push.aln` seat rule, so a same-family substitute such as `independent-reviewer`
-  or a 1-reviewer commit fails closed), the raise set contains no ordinary raise, and the full
-  protected-to-head `budgets.json` diff loosens nothing else: every other `sizes`, `abs_limit_bytes`
-  (all 11 Rule 2a ceilings plus any present `abs_limit_bytes` entry; pure-`.aln` `size.tools.loc` is
-  governed under the `size_loc` tier while ordinary non-CSP raises above the `compiler_size` cap still
-  require `Tradeoff:`), `tolerance_bp`, and host-profile ceiling on every registered host (WARN-only rows included)
-  stays present and does not rise, no key or profile is added or dropped (a duplicate host entry fails
-  closed), and no effective `ratchet_floor_bp` rises (an omitted key counts as its category default).
-  The amendment then requires the host profile's runtime, Rule 3, and `-O2` compile rows as exact integer
-  counts in both reports and compares every valid pair, zeros included.
+- **Mechanical enforcement, split between two tools:** The private process requires the designated
+  3-LLM panel for a `compiler-size-policy:` raise, and a local `--reviewed-by` argument is scoring input
+  rather than a commit trailer. Neither tool can prove seat provenance from a public commit.
+  - The **local tradeoff scorer** (`tools/scripts/check_perf_guard.aln --score-tradeoff --budget-raise`,
+    with the checks in `tools/scripts/perf_guard/tradeoff_score.aln`) owns the standalone-carve-out
+    proof, because only it receives the two measured reports. In non-advisory mode its preflight rejects
+    the marker on a nonmember metric and rejects any ordinary raise beside a policy raise. It then locks
+    the full protected-to-head `budgets.json` diff, so every other `sizes`, `abs_limit_bytes` (all 11
+    Rule 2a ceilings plus any present `abs_limit_bytes` entry), `tolerance_bp`, and host-profile ceiling
+    on every registered host (WARN-only rows included) stays present and doesn't rise. No key or profile
+    is added or dropped, a duplicate host entry fails closed, and no effective `ratchet_floor_bp` rises
+    (an omitted key counts as its category default). Pure-`.aln` `size.tools.loc` is governed under the
+    `size_loc` tier, while ordinary non-CSP raises above the `compiler_size` cap still require
+    `Tradeoff:`. The scorer's amendment check then requires the host profile's runtime, Rule 3, and
+    `-O2` compile rows as exact integer counts in both reports and compares every valid pair, zeros
+    included.
+  - The **public pre-push hook** (`tools/scripts/check_pre_push.aln`, with
+    `tools/scripts/pre_push/budget_rules.aln`) never sees those reports, so it doesn't rerun the
+    standalone check, the diff lock, or the two-report comparison. What it does mechanically check is
+    the pushed history: it replays every introduced commit's budget and policy transitions against its
+    immediate parents under every active parent policy, requires an exact `Perf-Budget-Raise:` trailer
+    or the governing policy change and approval for each actual raise, rejects unused raise trailers, confines the `compiler-size-policy:` marker to the
+    eight member metrics, and enforces the protected rules, policy changes, maintainer approvals,
+    tolerances, floors, deletions, host profiles, merge reconciliations, tradeoff trailer bindings, and
+    zero forbidden review keys.
 - **Strictly excluded from this carve-out:** `size.tools_non_aln.loc`, `size.tests_non_aln.loc`,
   `size.examples_non_aln.loc`, all emitted user-program sizes and `dirty_pages` (`-Os`, mobile `*_a64`,
   Wasm32 `*_wasm32`, `hello_*`, `-Os` `app_media_full_x64`, `-O2` `deltablue_*`/`symbolic_lisp_*`/`app_*_x64`,
@@ -184,11 +213,10 @@ make check-pre-push
   ```text
   Perf-Budget-Raise: size.compiler.text 31600000->31900000 compiler-size-policy: 0 O0/O1 reg, <=+0.10% O2 reg, 0 runtime reg, 0 #1 surrenders, src<=3000 & fns<=150 LOC, S2==S3
   ```
-- **Non-optimization exemption** (Gate 1 only, never masks Gate 2; `Perf-Exempt-Confirmed:` must match the commit's private review tracking (never include review trailers in public commits) tier):
+- **Non-optimization exemption** (Gate 1 only, never masks Gate 2; the gate checks the matching target and distinct seat count, while the private record supplies who's behind `panel-a` to `panel-d`):
   ```text
   Perf-Exempt: size.hello_o1_x64.bytes correctness: bounds check added for malformed input header (+24 B)
-  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes independent-reviewer, independent-reviewer, independent-reviewer
-  private review tracking (omitted from public commits)
+  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes panel-a, panel-b, panel-c
   ```
 
 ## Full Normative Specification & Implementation

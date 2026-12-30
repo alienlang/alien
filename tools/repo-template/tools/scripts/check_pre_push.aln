@@ -3,6 +3,8 @@
 ;;; Usage: check_pre_push.aln [--self-test] [--staged] [--bootstrap] [--base REV] [--head REV]
 ;;;                           [--trusted-ref REV] [--remote-ref REF] [--require-ff]
 ;;;                           [--skip-review-trailer] [--pr] [--check-tag OID] [--config PATH]
+;;; Public commits carry no review trailers: the raw message scan always rejects them, and
+;;; --skip-review-trailer (kept for installed hooks and CI) only skips the second Git-trailer pass.
 (import sh :as sh)
 (import str :as s)
 (import repo_gate_core :as rgc)
@@ -351,7 +353,7 @@
              (e2 (check-numstat-bins (rgc/parse-numstat-z (rgc/split-nul (at rnum 1)) nil) del-set (cat "commit " sha) pats fshas e1)))
         (rgc/scan-unified-diff (s/split-lines (at rd 1)) "" nil nil nil t pats fshas e2)))))
 
-;; Validates every introduced commit for NUL-delimited identity, Reviewed-By:, message hygiene, and intermediate tree rules.
+;; Validates every introduced commit for NUL-delimited identity, forbidden public review trailers, message hygiene, and intermediate tree rules.
 (def- check-commits-loop ((shas (list str)) (need-review bool) (allows (list str)) (pats (list str))
                           (fshas (list str)) (em-cfg (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (null shas)
@@ -359,7 +361,7 @@
     (let* ((sha (car shas))
            (rm (git-ro (list "show" "-s" "--no-notes" "--format=%ae%x00%ce%x00%an%x00%cn%x00%B" sha) ""))
            (rtr (if need-review
-                  (git-ro (list "show" "-s" "--no-notes" "--format=%(trailers:key=Reviewed-By,separator=%x00)" sha) "")
+                  (git-ro (list "-c" "trailer.separators=:" "show" "-s" "--no-notes" "--format=%(trailers:key=Reviewed-By,separator=%x00)" sha) "")
                   (vec 0 "" ""))))
       (if (or (not (fx= (at rm 0) 0)) (not (fx= (at rtr 0) 0)))
         (check-commits-loop (cdr shas) need-review allows pats fshas em-cfg

@@ -5,13 +5,12 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 ## 1. Mandatory Tiered Cross-Family Adversarial Review Protocol
 
 - **Zero Unreviewed Pushes:** NEVER push unreviewed changes to `main`. Self-review never satisfies any review gate.
-- **Four-Family Allowlist (`{reviewer: 1, reviewer: 2, OpenAI: 4, Muse: 8}`):**
-  - Designated panel seats: independent adversarial reviewers (tracked privately; public commits omit review trailers and model names).
-  - Two models from one family never fill two seats and duplicate same-family entries in private review tracking (never include review trailers in public commits) are rejected. Syntax requires an ASCII space before `(`, no empty comma fields, no control whitespace, and exact `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` without interior spaces.
+- **Four reviewer families, tracked privately:** independent adversarial reviewers fill the panel seats, and private review tracking records each seat's family and verdict.
+  - Two models from one family never fill two seats. Public commits name no models or providers and carry no review trailers, so the public gate can't verify who sat in a seat and doesn't claim to. Seat provenance is the private process's job.
 - **Tiered `3 / 2 / 1` Path Classification (Maximum Tier Across Touched Paths, Fail-Closed Default Tier 2):**
   - **Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`):** ALL changes touching `src/`, crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (including auth/security `lib/web/` such as `auth.aln`/`oidc.aln`/`mw.aln`/`webhook*.aln`, `lib/secret_mods/webauth*`, and `lib/browser/cors|csp`), `tests/crypto*`, `tests/security*`, `tests/ci/`, `ext/*crypt*`, `ext/*security*`, the Tier 1 burn-down list, `.githooks/`, `.github/`, `tools/ci/`, `Makefile`/`GNUmakefile`, release/packaging/deployer scripts (`install.sh`, `install.ps1`, `packaging/`, `tools/scripts/release/`, `tools/scripts/deploy_oss_playground.aln`), Perf-Guard budgets/ledger/Debt-Bank/GPU/ML guards (`bench/perf_guard/`, `bench/history/perf_guard*`, `tools/scripts/history/bench_history*`, `tools/scripts/check-pure-aln-gpu.aln`, `tools/scripts/ml_guard/`, `tools/scripts/check_pre_push.aln`, `tools/scripts/perf_guard*`, `sync-doc-links.aln`), every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus all crypto/TLS/QUIC/keystore/JWT `*.lean` proofs and any `100755` `bench/verify/` file), external GitHub PRs (`--require-3-llm`) and wave consolidations.
-  - **Tier 2 (`>= 2` distinct allowlisted families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`, `cache_core.aln`, `http_cond.aln`), `ext/` and `tests/` files that the Tier 1 burn-down list does not name, `tools/`, `examples/`, non-crypto `*.lean` proofs, non-exempt `bench/` (including non-exempt `bench/` SVGs) and any unclassified path. Add a third independent family seat if the two seats disagree or either raises a CRITICAL or HIGH finding.
-  - **Tier 1 (`>= 1` distinct allowlisted family):** `docs/`, non-benchmark Markdown guides/SVGs, the exact files on the Tier 1 burn-down list and verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves (refused whenever the pushed range modifies content at any path existing in `--base`).
+  - **Tier 2 (`>= 2` distinct reviewer families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`, `cache_core.aln`, `http_cond.aln`), `ext/` and `tests/` files that the Tier 1 burn-down list does not name, `tools/`, `examples/`, non-crypto `*.lean` proofs, non-exempt `bench/` (including non-exempt `bench/` SVGs) and any unclassified path. Add a third independent family seat if the two seats disagree or either raises a CRITICAL or HIGH finding.
+  - **Tier 1 (`>= 1` distinct reviewer family):** `docs/`, non-benchmark Markdown guides/SVGs, the exact files on the Tier 1 burn-down list and verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves (refused whenever the pushed range modifies content at any path existing in `--base`).
   - **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../../tools/scripts/pre_push/tier1_burndown_allowlist.txt) names every C-family shim, compute kernel, Alien replacement and parity test that one review can land, one exact path per line.
     - Only the exact path counts. No directory, extension or name rule applies, so other than `docs/` and non-benchmark `.md`/`.svg` documents (which are Tier 1 by their own rule), an unlisted file next to a listed one, a new file or a listed file with another mode than `100644` keeps Tier 2 or 3.
     - A shim that checks its own arguments, keeps its own handle or allocates only its own state may be listed.
@@ -97,32 +96,40 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   reviews). Unanimous approval is required on core semantics, safety/proof plan, public contracts, and
   benchmark claims (or a decision after escalation); integration details close with stated invariants and
   named wave tests, remaining non-core MEDIUM items move into the wave plan, empirically resolvable disputes
-  short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When `independent-reviewer`
-  drives the workstream, Neon decides the review/escalation outcome directly without asking the maintainer
-  and records the decision in the doc; otherwise escalate a concise tradeoff to the maintainer.
+  short-circuit after 5 rounds, and any review unclosed after 15 rounds escalates. When the lead
+  reviewer drives the workstream, that reviewer decides the review/escalation outcome directly without
+  asking the maintainer and records the decision in the doc; otherwise escalate a concise tradeoff to
+  the maintainer.
 
 ## 5. Public Commit Hygiene & Mechanical Git Hooks
 
-- **Commit Trailer Format:** Every commit touching Tier 1, Tier 2 or Tier 3 paths MUST include a private review tracking (never include review trailers in public commits) trailer naming its independent reviewer(s) from the strict 4-family allowlist and passing verdict, for example:
-  - private review tracking (never include review trailers in public commits) (Tier 3: 3 distinct designated panel families)
-  - private review tracking (never include review trailers in public commits) (Tier 2: 2 distinct families on standard `lib/`/`tools/`/`*.lean` and unlisted `ext/`/`tests/` files)
-  - private review tracking (never include review trailers in public commits) (Tier 1: 1 distinct family on `docs/`/`*.svg`/files on the Tier 1 burn-down list/non-Tier-3 mechanical moves)
-- **Bot co-author.** A commit with a private review tracking (never include review trailers in public commits) trailer whose author address is `12111+yariv@users.noreply.github.com` must hold this
-  exact line once in its last paragraph: `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`.
-  - Agents commit with that address, and a commit doesn't show whether an agent or the maintainer wrote it, so the rule covers both.
-  - Commits of other authors and commits without a review trailer don't need the line. The gate checks it wherever it checks reviews.
-    It leaves out what `main` already has, unless the pushed commit itself is on `main`.
-  - Only lines that Git reads as trailers count, for the review and for the bot. A private review tracking (never include review trailers in public commits) that the text only quotes doesn't.
-- **Tier 3 provider blocks.** When a provider blocks the review, record the unavailable families once in
-  `Provider-Block-Fallback: <family>[, <family>]` in the same commit trailer block. Use exact lowercase
-  `claude`, `gemini`, `openai`, or `muse`, separated by a comma and one ASCII space. Empty, duplicate, folded,
-  or malformed records fail the gate.
-  - Keep at least two distinct designated panel families in private review tracking (never include review trailers in public commits), each with a clean `0C/0H/0M`
-    verdict (an optional low count is allowed). Reviewer and blocked families must be disjoint and must
-    total at least three. For example, private review tracking (never include review trailers in public commits) can accompany
-    `Provider-Block-Fallback: gemini`.
-  - Tier 3 requires at least three distinct designated reviewer families when the fallback trailer is absent.
-    Count actual reviews for separate Perf-Guard rules that explicitly require three reviewers.
+- **No public review trailers.** Public commits must not include `Reviewed-By:`, `Author-Families:`, or
+  `Provider-Block-Fallback:` trailers, and the pre-push gate rejects those keys fail-closed wherever they
+  appear in a message, in any spacing or case. Don't name review models or providers in public commits either.
+  - All 3/2/1 verdicts, seat records, and provider-block fallbacks live strictly in private review
+    tracking. Tier 3 needs 3 distinct designated panel families, Tier 2 needs 2 distinct families, and
+    Tier 1 needs 1, each with a clean `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` verdict.
+  - The public gate checks only what a public commit shows it: zero forbidden review keys, plus the
+    hygiene, budget, policy, and subject bindings below. Because the record stays private, the gate can't
+    prove that a review happened or which family filled a seat. The private process enforces that part.
+- **Bot co-author.** The root gate requires this exact line once in the last paragraph of every checked
+  commit whose author address is `12111+yariv@users.noreply.github.com` (compared without case):
+  `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`.
+  - Checked commits are the ones a run introduces and the trusted ref doesn't already have, merges
+    included. When the head has already landed on the trusted ref, the gate instead checks the whole
+    base-to-head range, because excluding the trusted ref would leave it nothing to check.
+  - The address alone decides, because no trailer marks an agent commit anymore. That covers the
+    maintainer's own commits from that address too, while outside contributors don't need the line.
+  - The one mode exemption is `--skip-review-trailer`, which topic pushes and pull request CI use. The
+    gate refuses to combine it with `--require-3-llm`, and `--staged` never sees a commit message at all.
+  - The gate also checks that a co-author naming the bot's login or user id uses the exact canonical
+    identity, and that trailer paragraphs aren't cut off from the footer.
+- **Tier 3 provider blocks.** Record the unavailable families only in private review tracking, never in
+  the commit.
+  - Keep at least two distinct designated panel families with clean `0C/0H/0M` verdicts (an optional low
+    count is allowed). Reviewer and blocked families must be disjoint and must total at least three.
+  - Without a provider block, Tier 3 requires at least three distinct designated reviewer families.
+    Count actual private reviews for separate Perf-Guard rules that explicitly require three reviewers.
 - **Install & Run Mechanical Hooks (`make install-hooks`, `make check-pre-push`):** `make install-hooks` installs immutable hook copies, the full 4-binary toolchain (`alien-compiler`/`alien`/`alien-run`/`alien-fmt`), and a trusted `lib/`+`tools/scripts/` snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, smoke-tests under `PATH=/usr/bin:/bin`, and sets `--worktree`-aware `core.hooksPath` there.
   - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte
     growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`,
@@ -133,7 +140,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     `/node_modules/` or `/build/` paths, binary blobs, OSS leaks, Unicode dashes (`U+2013`/`U+2014`),
     Markdown/HTML tables, `alien-fmt` drift, LOC caps, unapproved `budgets.json` raises, and direct
     `README.md` edits/deletions at `git commit` time.
-  - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and strict per-trailer private review tracking (never include review trailers in public commits) validation on pushes to `main`. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
+  - `.githooks/pre-push` (`--require-ff`): enforces fast-forward pushes, outgoing history IP/blob checks, base-pinned detached-worktree doc/budget checks, and rejection of public review, author-family, and provider trailer keys on every introduced commit. (`make check-pre-push` runs the self-test plus `PRE_PUSH_BASE..HEAD` validation locally; `.githooks/pre-push` adds `--require-ff` on push.)
 - **At most 50 files per directory:** both hooks run [`check-dir-density.aln`](../../tools/scripts/pre_push/check-dir-density.aln).
   A change fails when it leaves a directory over the larger of 50 and its count of direct tracked files on the comparison commit.
   - The comparison commit is the remote's current commit for a push to `main`, and the merge base with `main` for a topic push or a commit.
@@ -171,19 +178,21 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     A push that changes only a module of `lib/` that draws charts is judged with the module of the trusted ref, so only CI sees what it changes.
   - With `--pr` nothing of the branch is compiled or run, so the trusted copy judges in any case. A pull request that changes the check
     together with what it pins can fail for that, and has to land as a push.
-- **What the hooks are for:** they catch mistakes and unreviewed pushes. They are not a defense against someone who controls their own machine, since
+- **What the hooks are for:** they catch mistakes in the public tree and message. They can't catch an unreviewed push, because the review record stays private, so that check belongs to the private process. They are not a defense against someone who controls their own machine, since
   `--no-verify` does the same.
 - **Moving an unformatted file:** a `.aln` file that is byte-identical to one deleted in the same change skips the format check
   ([`pure-moves.aln`](../../tools/scripts/pre_push/pure-moves.aln)). One deleted file covers one added file. Any edit needs a formatted file.
 - **3-LLM Enforcement, Narrow Exemption & CI Template:** External PRs and wave consolidations pass
   `--require-3-llm` to [`tools/scripts/check_pre_push.aln`](../../tools/scripts/check_pre_push.aln).
-  The flag selects Tier 3, where the gate accepts a valid `Provider-Block-Fallback:` trailer.
-  External PRs still require three actual reviews under the policy in section 7.
+  The flag raises the public tier classification to Tier 3, which tightens the public checks that depend
+  on the tier. It doesn't prove that any review happened, because the verdicts stay private. External
+  PRs still require three actual reviews under the policy in section 7, and the private process records
+  them.
   Regular `100644` text-only generated benchmark refreshes under `bench/` matching the explicit positive
   allowlist (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`,
   `*_measurements.json`, `*_timings*.json` outside `bench/perf_guard/` and `bench/verify/`, excluding specs
   like `bench/SPEC.md`, oracle/pin/fixture/config JSONs, and SHA-256-audited `bench/ml/results_*.json`
-  parity scorecards) skip private review tracking (never include review trailers in public commits) while still running all hygiene, IP, blob, symlink, and doc checks.
+  parity scorecards) stay Tier 0 and need no private panel, while still running all hygiene, IP, blob, symlink, and doc checks.
   [`tools/ci/pre-push-gate.yml`](../../tools/ci/pre-push-gate.yml) provides the ready-to-copy
   base-controlled `pull_request_target` GitHub Actions template pending maintainer activation under
   `.github/workflows/`. Never pass `--no-verify` unless explicitly authorized by the project owner.
@@ -199,7 +208,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
    `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and
    `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and
    `./tools/scripts/sync-doc-links.aln --check`.
-3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families (`independent-reviewer` / `independent-reviewer` / `independent-reviewer`, `independent-reviewer`, `independent-reviewer`, `muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
+3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from any 3 distinct designated families over the final diff, with the seat record kept private, sealing every valid finding with regression tests and fresh verification.
 4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/`
    changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for
    missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where
@@ -212,7 +221,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
 - **Full Verification & Tiered Multi-Family Audit on Every New or Updated PR:** Verify locally in an
   isolated worktree (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the required
-  panel from the 4-family allowlist (`independent-reviewer` / `independent-reviewer` / `independent-reviewer`, `independent-reviewer`, `independent-reviewer`, `muse`) checking correctness,
+  panel of distinct reviewer families checking correctness,
   security, edge cases, Big-O, bloat, test coverage, and Alien coding rules on every new or updated PR.
   Merge (preserving full contributor attribution) only once the required panel approves (`0C/0H/0M`), local
   verification passes, and CI is green.
@@ -223,8 +232,8 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
   credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and
   merge rather than bouncing easy fixes back to the author (summarizing the polish fixes warmly in the merge
   reply). External PRs require unanimous approval from three designated reviewer families even when
-  `--require-3-llm` passes with `Provider-Block-Fallback:`. Still request changes from the author when
-  the PR needs major redesign, is oversized and needs splitting, or requires the author's design intent.
+  the public gate passes, since a public commit can't show the private panel. Still request changes from
+  the author when the PR needs major redesign, is oversized and needs splitting, or requires the author's design intent.
 - **Direct Merge for Internal Agent Changes:** Internal agent-authored changes merge directly to `main`, without opening GitHub PRs, after passing required adversarial review and verification gates.
 - **Small Issues Autonomous; Escalate Bloating Feature Proposals:** Triage and fix clear bugs, regressions, CI flakes, doc gaps, and usage questions autonomously, linking the fixing commit when closing. Escalate large feature requests or language/type-system changes risking core bloat to the maintainer with a concise tradeoff assessment first.
 - **Warm, Transparent Contributor Communication:** Always thank PR/issue authors, follow up on originating issues/PRs with a concise link whenever a fix, design doc, or requested feature lands on `main` (crediting contributors in `docs/CHANGELOG.md` and daily changelogs), avoid em/en dashes and Markdown tables, and stay strictly pure OSS. Disclose AI-agent authorship on public comments and reviews. The `alienlang-bot[bot]` identity supplies that disclosure, so do not add a second disclaimer.

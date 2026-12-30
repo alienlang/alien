@@ -4,16 +4,18 @@ Apply [root rules](../../AGENTS.md) and the [full review protocol](../agents/rev
 
 ## Choose the Gate
 
-- Four independent reviewer families are recognized by the unified hook allowlist: independent adversarial reviewers (tracked privately; public commits omit review trailers and model names). Two tokens from the same family never fill two seats.
+- Four independent reviewer families can fill panel seats, and the private review process records which family sat in each seat. Two reviewers from the same family never fill two seats. The public hook can't see that record, so it doesn't claim to verify seat provenance.
 - Enforce tiered `3 / 2 / 1` cross-family review by taking the maximum tier across all touched paths (unknown paths default fail-closed to Tier 2):
   - **Tier 3 (3 distinct designated panel families):** `src/`, crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (including auth/security `lib/web/`, `lib/secret_mods/webauth*`, `lib/mvc/auth*`, and `lib/browser/cors|csp`), `tests/crypto*`, `tests/security*`, `tests/ci/`, `ext/*crypt*`, `ext/*security*`, the Tier 1 burn-down list, hooks, CI, `Makefile`/`GNUmakefile`, release/deployer scripts, Perf-Guard budgets/ledger/Debt-Bank (`bench/perf_guard/`, `bench/history/perf_guard*`), every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus crypto `*.lean` proofs and any `100755` file), external PRs (`--require-3-llm`) and wave consolidations.
-  - **Tier 2 (2 distinct allowlisted families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`/`cache_core.aln`), `ext/` and `tests/` files that the Tier 1 burn-down list does not name, `tools/`, `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/` (including non-exempt `bench/` SVGs). Escalate to a third family seat on disagreement or any critical/high finding.
-  - **Tier 1 (1 distinct allowlisted family):** `docs/`, non-benchmark Markdown docs/SVGs, the exact files on the Tier 1 burn-down list and verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves (refused when the pushed range modifies any path existing in `--base`).
+  - **Tier 2 (2 distinct reviewer families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`/`cache_core.aln`), `ext/` and `tests/` files that the Tier 1 burn-down list does not name, `tools/`, `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/` (including non-exempt `bench/` SVGs). Escalate to a third family seat on disagreement or any critical/high finding.
+  - **Tier 1 (1 distinct reviewer family):** `docs/`, non-benchmark Markdown docs/SVGs, the exact files on the Tier 1 burn-down list and verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves (refused when the pushed range modifies any path existing in `--base`).
   - **Tier 1 burn-down list:** [`tools/scripts/pre_push/tier1_burndown_allowlist.txt`](../../tools/scripts/pre_push/tier1_burndown_allowlist.txt) is the only list of the leaf files that one review can land, by exact path. It is Tier 3 itself and is read from `--trusted-ref`, so a new wave first lands one Tier 3 commit that adds its paths. The [review protocol](../agents/review.md) has the rules.
   - **Review an edit of the list file by file.** Read each new path and check that it is a leaf. For a planned name, check that the listed file it replaces is one. A path that opens files, holds runtime state or guards safety stays off the list.
-- For a Tier 3 provider block, add one `Provider-Block-Fallback:` trailer with the blocked family names.
-  Keep at least two distinct designated panel families with clean verdicts in private review tracking (never include review trailers in public commits).
-  The two lists must be disjoint and cover at least three families together. Use the
+- Record a Tier 3 provider block only in private review tracking, naming the blocked families
+  there and keeping at least two distinct designated panel families with clean verdicts. The two
+  lists must be disjoint and cover at least three families together. Never put `Reviewed-By:`,
+  `Author-Families:`, or `Provider-Block-Fallback:` in a public commit, because the gate rejects
+  those keys fail-closed. Use the
   [commit trailer rules](../agents/review.md#5-public-commit-hygiene--mechanical-git-hooks).
 - Require clean `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` verdicts: no unresolved critical, high or medium findings. On Round 2+, use **delta-only re-review**: re-run only the seat(s) that returned `REQUEST_CHANGES` unless new files outside the prior review scope were touched.
 - Review the full combined tree before merging, including cross-branch interactions, not just conflicts. Reject avoidable violations of standing rules as HIGH or MEDIUM. Give concrete triggers, expected results and regression tests.

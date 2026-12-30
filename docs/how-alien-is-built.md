@@ -24,14 +24,14 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
 
 - **Design-doc gate before implementation ([Design Review Process](design-review.md)):** Every new subsystem
   or major redesign starts with a written `docs/ALIEN-*-DESIGN.md` specification reviewed iteratively across
-  three independent frontier model families (independent reviewers, and GPT). Unanimous `APPROVE` is required on
+  three independent frontier model families, with the seat record kept private. Unanimous `APPROVE` is required on
   core architecture, semantics, safety and proof plans, public API/ABI, and benchmark methodology before
   product implementation begins (capped at 15 rounds with explicit escalation rules).
 - **Tiered cross-family adversarial code audit & 100% pre-push review
   ([`docs/agents/review.md`](agents/review.md#1-mandatory-tiered-cross-family-adversarial-review-protocol)):**
-  Zero unreviewed changes are pushed to `main`. The unified hook allowlist recognizes four independent
-  reviewer families (`{reviewer: 1, reviewer: 2, OpenAI: 4, Muse: 8}`, with strict literal lowercase `muse` only) and
-  enforces tiered `3 / 2 / 1` cross-family review by taking the maximum tier across all touched paths:
+  Zero unreviewed changes are pushed to `main`. Four independent reviewer families can fill the seats,
+  and the private review process enforces tiered `3 / 2 / 1` cross-family review by taking the maximum
+  tier across all touched paths:
   Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`) for [`src/`](../src/),
   crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules,
   `tests/crypto*`, `tests/security*`, `tests/ci/`, every `ext/` path with `crypt` or `security`, the
@@ -42,25 +42,31 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   files that are not on that list, `tools/`, `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/`; and
   Tier 1 (`>= 1` distinct family) for `docs/`, non-benchmark Markdown/SVGs, the exact files on that list (read from the
   trusted ref, never from the change; a new burn-down wave first lands one Tier 3 commit that adds its paths) and
-  verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves. A Tier 3 provider block can use the
-  [provider fallback trailer](agents/review.md#5-public-commit-hygiene--mechanical-git-hooks)
-  with two distinct clean designated reviewer families and at least three families across the two trailers.
+  verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves. A Tier 3
+  [provider block](agents/review.md#5-public-commit-hygiene--mechanical-git-hooks) stays in private
+  tracking too, with two distinct clean designated reviewer families and at least three families across
+  the reviewed and blocked lists.
   Round 2+ uses delta-only re-review of `REQUEST_CHANGES`
   seats unless new files outside prior scope were touched. Staged commit hygiene and non-`.aln` freeze
-  checks run at commit time via `.githooks/pre-commit` (`--staged`), while private review tracking (never include review trailers in public commits) commit trailers
-  (exempting only regular `100644` generated benchmark result/summary/chart/README refreshes under
+  checks run at commit time via `.githooks/pre-commit` (`--staged`), while push invariants are enforced
+  before push via `make check-pre-push` and `.githooks/pre-push`. Public commits carry no `Reviewed-By:`,
+  `Author-Families:`, or `Provider-Block-Fallback:` trailers, and the gate rejects those keys fail-closed.
+  It therefore can't prove that a private review happened or which family filled a seat, and the docs
+  shouldn't claim it does. Regular `100644` generated benchmark result/summary/chart/README refreshes under
   [`bench/`](../bench/) outside [`bench/perf_guard/`](../bench/perf_guard/) and
-  [`bench/verify/`](../bench/verify/), while keeping all oracles/pins/budgets/proofs/source gated) and
-  push invariants are enforced before push via `make check-pre-push` and `.githooks/pre-push`
-  (`make install-hooks`; ready-to-copy base-controlled `pull_request_target` GitHub Actions template in
-  [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) pending maintainer activation). The same
+  [`bench/verify/`](../bench/verify/) stay Tier 0, while all oracles/pins/budgets/proofs/source stay
+  gated. Install the hooks with `make install-hooks`; a ready-to-copy base-controlled
+  `pull_request_target` GitHub Actions template in
+  [`tools/ci/pre-push-gate.yml`](../tools/ci/pre-push-gate.yml) is pending maintainer activation. The same
   gate stops [directories from growing past 50 files](agents/review.md). It also reads the message and the
   author, committer and encoding headers of every commit that a push adds. None may contain a blocked OSS
-  string. A message fails when a paragraph made only of trailers, one of them a co-author, review or fallback,
-  stands above the footer with nothing but blank lines or other such paragraphs between. A paragraph with any
-  other line is prose, and so is a fenced example. The bot may be named in any text. Only a co-author with its
-  login or user id must be the exact canonical identity. Where the gate checks reviews, a reviewed commit by the
-  maintainer's address must also [name the bot as co-author](agents/review.md#5-public-commit-hygiene--mechanical-git-hooks).
+  string. A message fails when a paragraph made only of trailers, one of them a co-author, stands above
+  the footer with nothing but blank lines or other such paragraphs between. A paragraph with any other
+  line is prose, and so is a fenced example. The bot may be named in any text. Only a co-author with its
+  login or user id must be the exact canonical identity. The gate also requires every checked commit
+  from the maintainer's author address to
+  [name the bot as co-author](agents/review.md#5-public-commit-hygiene--mechanical-git-hooks) exactly
+  once, merges included, and it skips that requirement only under `--skip-review-trailer`.
 - **Algorithmic Complexity (Big-O) gate:** Every adversarial code review explicitly audits diffs for avoidable asymptotic inefficiencies (`O(n^2) -> O(n)`, `O(n log n) -> O(n)`, `O(n) -> O(log n)`, and `O(n) -> O(1)`), rejecting quadratic string/buffer rebuilds, linear scans over lookup data, unnecessary full sorts, and missed `O(1)` structures unless justified for tiny fixed `n`.
 - **Two-speed performance iteration:** During active optimization blitzes, intermediate commits use lightweight diff reviews plus fast oracle, sanitizer, and benchmark checks; once a wave reaches its performance target, the consolidated state goes through full 3-model adversarial certification and proof gates.
 - **Workstream maturation sprints:** Maturation waves pair two coordinated tracks in parallel: a multi-provider adversarial audit hunting correctness, security, edge-case, proof, and documentation holes alongside a performance-optimization swarm that automatically winds down on diminishing returns, ending with a dedicated benchmark and documentation refresh.
