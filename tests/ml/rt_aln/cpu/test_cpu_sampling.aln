@@ -403,6 +403,119 @@
     (check (and (= (ffi-read-i64 (ptr out) 0) 0) (= (ffi-read-i64 (ptr out) 8) 1))
            "identical rows draw independently")))
 
+;; Pin scalar and ranked-output limits from both sides. Sentinels in every output show that
+;; each refusal leaves nonzero state alone, and the step only moves for the accepted draw.
+(def- test-scalar-and-rank-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((x (slot st (rt/DT-F32) (list 4))) (out (slot st (rt/DT-I64) (list 1)))
+         (step (slot st (rt/DT-U64) (list 1))) (pr (slot st (rt/DT-F32) (list 128)))
+         (ids (slot st (rt/DT-I64) (list 128))))
+    (set-f32! (ptr x) 0 (list 8.0 -4.0 2.0 1.0))
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "4" "1e"))
+                  "ERR_INVALID_ARG" "exponent without digits is refused")
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "4" "1e+"))
+                  "ERR_INVALID_ARG" "exponent sign without digits is refused")
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "4" "1ex"))
+                  "ERR_INVALID_ARG" "exponent of another letter is refused")
+    (check (and (f64= (ffi-read-f32 (ptr x) 0) 8.0) (f64= (ffi-read-f32 (ptr x) 4) -4.0))
+           "refused exponent leaves logits untouched")
+    (checked (rt/verb-dispatch reg st "SAMPLE_TEMPERATURE" (list (handle x) "0" "1" "4" "2e0")))
+    (check (and (f64= (ffi-read-f32 (ptr x) 0) 4.0) (f64= (ffi-read-f32 (ptr x) 4) -2.0))
+           "exponent with digits scales in place")
+    (ffi-write-i64 (ptr out) 0 77)
+    (ffi-write-i64 (ptr ids) 0 77)
+    (ffi-write-f32 (ptr pr) 0 7.0)
+    (ffi-write-u64 (ptr step) 0 5)
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP"
+                                     (list (handle x) (handle out) (handle step) "1" "4" "129" "1" "1" "0" "1"
+                                           (handle pr) (handle ids)))
+                  "ERR_INVALID_ARG" "ranked outputs above 128 columns are refused")
+    (check (and (= (ffi-read-i64 (ptr out) 0) 77) (= (ffi-read-i64 (ptr ids) 0) 77)
+                (f64= (ffi-read-f32 (ptr pr) 0) 7.0) (= (ffi-read-u64 (ptr step) 0) 5))
+           "refused ranked width leaves outputs and step untouched")
+    (check (eq (car (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP"
+                                      (list (handle x) (handle out) (handle step) "1" "4" "128" "1" "1" "0" "1"
+                                            (handle pr) (handle ids))))
+               'ok)
+           "ranked outputs at exactly 128 columns are accepted")
+    (check (and (= (ffi-read-i64 (ptr ids) 0) 0) (= (ffi-read-i64 (ptr ids) 24) 1)
+                (= (ffi-read-i64 (ptr ids) 32) -1) (= (ffi-read-i64 (ptr ids) 1016) -1)
+                (f64= (ffi-read-f32 (ptr pr) 16) 0.0) (= (ffi-read-u64 (ptr step) 0) 6))
+           "ranked outputs at exactly 128 columns are kept")))
+
+;; The CPU sampling module's own beam contract permits an i32 next length to reach 2147483647,
+;; but not exceed it, regardless of which parent is selected. An i64 one goes on. Every refused
+;; single-beam and two-beam step below preserves all token, parent, next-score and next-length
+;; output entries.
+(def- test-beam-length-limit ((st rt/RtState) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let* ((x (slot st (rt/DT-F32) (list 2))) (sc (slot st (rt/DT-F64) (list 1)))
+         (len0 (slot st (rt/DT-I32) (list 1))) (tokens (slot st (rt/DT-I32) (list 1)))
+         (parents (slot st (rt/DT-I32) (list 1))) (sc2 (slot st (rt/DT-F64) (list 1)))
+         (len2 (slot st (rt/DT-I32) (list 1)))
+         (args (list (handle x) (handle sc) (handle len0) (handle tokens) (handle parents)
+                     (handle sc2) (handle len2) "1" "2" "1" "0")))
+    (set-f32! (ptr x) 0 (list 0.0 -1.0))
+    (ffi-write-f64 (ptr sc) 0 -0.5)
+    (ffi-write-i32 (ptr len0) 0 2147483647)
+    (ffi-write-i32 (ptr tokens) 0 77)
+    (ffi-write-i32 (ptr parents) 0 77)
+    (ffi-write-f64 (ptr sc2) 0 7.0)
+    (ffi-write-i32 (ptr len2) 0 77)
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_BEAM_STEP" args)
+                  "ERR_INVALID_ARG" "next beam length past i32 is refused")
+    (check (and (= (ffi-read-i32 (ptr tokens) 0) 77) (= (ffi-read-i32 (ptr parents) 0) 77)
+                (f64= (ffi-read-f64 (ptr sc2) 0) 7.0) (= (ffi-read-i32 (ptr len2) 0) 77))
+           "refused beam length leaves outputs untouched")
+    (ffi-write-i32 (ptr len0) 0 2147483646)
+    (checked (rt/verb-dispatch reg st "SAMPLE_BEAM_STEP" args))
+    (check (and (= (ffi-read-i32 (ptr tokens) 0) 0) (= (ffi-read-i32 (ptr parents) 0) 0)
+                (= (ffi-read-i32 (ptr len2) 0) 2147483647) (f64< (ffi-read-f64 (ptr sc2) 0) -0.5))
+           "next beam length at the i32 limit is kept")
+    (test-beam-length-rows st reg (rt/DT-I32) -1.0 -9.0)
+    (test-beam-length-rows st reg (rt/DT-I32) -9.0 -1.0)
+    (test-beam-length-rows st reg (rt/DT-I64) -1.0 -9.0)))
+
+;; Call f on output entries 0 and 1.
+(def- each-of-two ((f (fn (i64) i64 !ffi))) -> i64 !ffi (progn (funcall f 0) (funcall f 1)))
+
+;; Two beams that both go on, the first with the largest i32 as its length. An i32 result is
+;; refused whether that beam ranks first or second, and no entry of the four outputs changes.
+;; An i64 result holds one more.
+(def- test-beam-length-rows ((st rt/RtState) (reg rt/VerbRegistry) (dt i64) (s0 f64) (s1 f64)) -> i64 (!ffi !dyn)
+  (let* ((wide (fx= dt (rt/DT-I64))) (x (slot st (rt/DT-F32) (list 2 2))) (sc (slot st (rt/DT-F64) (list 2)))
+         (len0 (slot st dt (list 2))) (tokens (slot st (rt/DT-I32) (list 2)))
+         (parents (slot st (rt/DT-I32) (list 2))) (sc2 (slot st (rt/DT-F64) (list 2)))
+         (len2 (slot st dt (list 2)))
+         (r (progn
+              (set-f32! (ptr x) 0 (list 0.0 -50.0 0.0 -50.0))
+              (ffi-write-f64 (ptr sc) 0 s0)
+              (ffi-write-f64 (ptr sc) 8 s1)
+              (each-of-two (lambda ((i i64)) -> i64
+                (ffi-write-i32 (ptr tokens) (fx* 4 i) (fx+ 71 i))
+                (ffi-write-i32 (ptr parents) (fx* 4 i) (fx+ 73 i))
+                (ffi-write-f64 (ptr sc2) (fx* 8 i) (f64+ 7.0 (f64 i)))
+                (if wide (ffi-write-i64 (ptr len2) (fx* 8 i) (fx+ 75 i))
+                  (ffi-write-i32 (ptr len2) (fx* 4 i) (fx+ 75 i)))
+                0))
+              (if wide
+                (progn (ffi-write-i64 (ptr len0) 0 2147483647) (ffi-write-i64 (ptr len0) 8 3))
+                (progn (ffi-write-i32 (ptr len0) 0 2147483647) (ffi-write-i32 (ptr len0) 4 3)))
+              (rt/verb-dispatch reg st "SAMPLE_BEAM_STEP"
+                (list (handle x) (handle sc) (handle len0) (handle tokens) (handle parents)
+                      (handle sc2) (handle len2) "2" "2" "2" "0")))))
+    (if wide
+      (progn
+        (checked r)
+        (check (and (= (ffi-read-i64 (ptr len2) 0) 2147483648) (= (ffi-read-i64 (ptr len2) 8) 4))
+               "an i64 beam length passes the i32 limit"))
+      (progn
+        (expect-error r "ERR_INVALID_ARG" "one of two beam lengths past i32 is refused")
+        (each-of-two (lambda ((i i64)) -> i64
+          (check (and (= (ffi-read-i32 (ptr tokens) (fx* 4 i)) (fx+ 71 i))
+                      (= (ffi-read-i32 (ptr parents) (fx* 4 i)) (fx+ 73 i))
+                      (f64= (ffi-read-f64 (ptr sc2) (fx* 8 i)) (f64+ 7.0 (f64 i)))
+                      (= (ffi-read-i32 (ptr len2) (fx* 4 i)) (fx+ 75 i)))
+                 (cat "refused two-beam step leaves output entry " (str i) " untouched"))))))))
+
 ;; Run all suites against one registry and reusable runtime state.
 (def main () -> i64 (!ffi !dyn !io)
   (let ((st (rt/rt-state-new 1)) (reg (samp/register-sampling-verbs! (rt/verb-registry-new))))
@@ -421,6 +534,8 @@
     (test-beam st reg)
     (test-errors st reg)
     (test-gaps st reg)
+    (test-scalar-and-rank-limits st reg)
+    (test-beam-length-limit st reg)
     (rt/rt-state-destroy! st)
     (print "[PASS] CPU sampling: greedy, temperature, repetition, filters, seeded distribution, grammar, beam, errors")
     0))
