@@ -1,0 +1,316 @@
+(import observe :as o)
+(import os.vt100 :as v)
+(import str :as s)
+
+;; Turn a caret and the byte behind it into a control byte, so that ^[ is ESC and ^? is DEL.
+(def- plain ((text str) (i i64) (acc (list str))) -> str
+  (cond ((fx>= i (len text)) (bytes-concat (reverse acc)))
+    ((fx= (byte text i) 94) (plain text (fx+ i 2) (cons (bytes-byte (fxxor (byte text (fx+ i 1)) 64)) acc)))
+    (t (plain text (fx+ i 1) (cons (bytes-byte (byte text i)) acc)))))
+(def- ctl ((text str)) -> str (plain text 0 nil))
+
+;; Repeat a text n times.
+(def- copies ((text str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (copies text (fx- n 1) (cons text acc))))
+(def- times ((text str) (n i64)) -> str (bytes-concat (copies text n nil)))
+
+;; Feed a text whole, or one byte at a time.
+(def- feed ((st v/Vt100State) (text str)) -> v/Vt100State (v/vt100-write-str st (ctl text)))
+(def- bytewise ((st v/Vt100State) (text str) (i i64)) -> v/Vt100State
+  (if (fx>= i (len text)) st (bytewise (v/vt100-write-str st (sub text i (fx+ i 1))) text (fx+ i 1))))
+
+;; Write the numbered lines from i up to end.
+(def- numbered ((st v/Vt100State) (i i64) (end i64)) -> v/Vt100State
+  (if (fx>= i end) st (numbered (v/vt100-write-line st (cat "L" (str i))) (fx+ i 1) end)))
+
+;; Show the parser state, its count and its parameters, then the cursor.
+(def- parser ((st v/Vt100State)) -> str
+  (cat (o/ints (list (v/vt100state-esc-state st) (v/vt100state-esc-drain-len st) (v/vt100state-cursor-row st) (v/vt100state-cursor-col st)))
+       "," (v/vt100state-esc-buf st)))
+
+;; Show the colors that the next cell gets.
+(def- pen ((st v/Vt100State)) -> str (cat (str (v/vt100state-fg-color st)) (if (v/vt100state-bold st) "b" "")))
+
+;; Show the size, the cursor and the scroll offset, then the digest of the whole state.
+(def- brief ((st v/Vt100State)) -> str
+  (cat (o/ints (list (v/vt100-line-count st) (v/vt100state-total-lines st) (v/vt100state-cols st) (v/vt100state-view-rows st)
+                 (v/vt100state-screen-top st) (v/vt100state-cursor-row st) (v/vt100state-cursor-col st) (v/vt100state-scroll-offset st)))
+       " " (parser st) " " (pen st) " " (v/vt100-state-digest st)))
+
+;; Show the line editor: text, cursor, history position, draft, history length and scroll offset.
+(def- editor ((st v/Vt100State)) -> str
+  (cat (v/vt100state-input-buf st) "/" (str (v/vt100state-input-cursor st)) "/" (str (v/vt100state-hist-pos st)) "/" (v/vt100state-hist-saved st)
+       "/" (str (len (v/vt100state-history st))) "/" (str (v/vt100state-scroll-offset st))))
+
+;; Copy a state with another scroll offset, pen and line editor.
+(def- edited ((st v/Vt100State) (soff i64) (fg i64) (bold bool) (buf str) (cur i64) (pos i64) (draft str)) -> v/Vt100State
+  (v/make-vt100state (v/vt100state-ring st) (v/vt100state-ring-head st) (v/vt100state-ring-count st) (v/vt100state-total-lines st)
+    (v/vt100state-cols st) (v/vt100state-view-rows st) (v/vt100state-screen-top st) (v/vt100state-cursor-row st) (v/vt100state-cursor-col st)
+    soff fg bold (v/vt100state-esc-state st) (v/vt100state-esc-buf st) (v/vt100state-esc-drain-len st) buf cur (v/vt100state-history st) pos draft))
+
+;; Print the constants in groups.
+(def- constant-rows () -> i64 !io
+  (progn
+    (print (cat "limits=" (o/ints (list (v/VT-MAX-LINES) (v/VT-DEFAULT-COLS) (v/VT-MAX-COLS) (v/VT-DEFAULT-ROWS) (v/VT-MAX-ROWS) (v/VT-TAB-WIDTH)
+                                    (v/VT-MAX-HISTORY) (v/VT-MAX-INPUT) (v/VT-ESC-MAX) (v/VT-DRAIN-MAX)))))
+    (print (cat "parser-states=" (o/ints (list (v/ESC-NONE) (v/ESC-SEEN) (v/ESC-CSI) (v/ESC-CSI-IGNORE) (v/ESC-OSC) (v/ESC-OSC-ESC) (v/ESC-DCS)
+                                           (v/ESC-DCS-ESC) (v/ESC-INTERM)))))
+    (print (cat "attributes=" (o/ints (list (v/ATTR-DEFAULT) (v/ATTR-FG-BASE) (v/ATTR-BRIGHT-BASE) (v/ATTR-BOLD-DEFAULT)))))
+    (print (cat "keys=" (o/ints (list (v/VT-KEY-BS) (v/VT-KEY-ENTER) (v/VT-KEY-DEL) (v/VT-KEY-UP) (v/VT-KEY-DOWN) (v/VT-KEY-LEFT) (v/VT-KEY-RIGHT)
+                                  (v/VT-KEY-PGUP) (v/VT-KEY-PGDN) (v/VT-KEY-HOME) (v/VT-KEY-END) (v/VT-KEY-FWD-DEL)))))
+    0))
+
+;; A new screen of each width and of each height.
+(def- size-rows () -> i64 !io
+  (progn
+    (print (cat "default=" (v/vt100-serialize-state (v/vt100-init))))
+    (o/rows "cols" (list -1152921504606846976 -1 0 1 2 80 255 256 257 1152921504606846975)
+      (lambda ((c i64)) -> str (v/vt100-serialize-state (v/vt100-init-sized c 24))))
+    (o/rows "rows" (list -1152921504606846976 -1 0 1 2 24 127 128 129 1152921504606846975)
+      (lambda ((r i64)) -> str (v/vt100-serialize-state (v/vt100-init-sized 80 r))))))
+
+;; Feed each byte behind a prefix that puts the parser in one of its states, eight rows of 32 bytes.
+(def- byte-rows ((name str) (prefix str)) -> i64 !io
+  (let ((st (feed (v/vt100-init-sized 10 4) (cat "abcdefg^M^Jhijklm" prefix))))
+    (o/blocks (cat "byte-" name) 8 32 (lambda ((c i64)) -> str (parser (v/vt100-write-str st (bytes-byte c)))))))
+
+;; Long parameters, long strings and long unknown sequences around the limits of the parser.
+(def- limit-rows () -> i64 !io
+  (let ((st (v/vt100-init-sized 10 4)))
+    (o/rows "parameters" (o/span 61 67)
+      (lambda ((n i64)) -> str
+        (o/join (lambda ((k i64)) -> str
+                  (let ((text (ctl (cat "^[[" (if (fx= k 1) "?" "") (times "0" (fx- (fx- n 2) k)) "31"))))
+                    (cat (parser (bytewise st text 0)) ":" (pen (bytewise st (cat text "m") 0)) ":"
+                         (v/vt100-line-text-at (v/vt100-write-str st (cat text "mQ")) 0))))
+          (o/span 0 1))))
+    (o/rows "string" (list 1 2 254 255 256 257 300)
+      (lambda ((n i64)) -> str
+        (o/join (lambda ((k i64)) -> str
+                  (let ((text (ctl (cat (at (vec "^[]" "^[P" "^[[:" "^[ " "^[[" "^[]^[") k) (times (at (vec "0" "x" "0" "!" "^?" "^[") k) n)))))
+                    (cat (parser (v/vt100-write-str st text)) "," (parser (bytewise st text 0)))))
+          (o/span 0 5))))))
+
+;; Pen after each color code, from a plain and from a bold colored pen, and after sequences of codes.
+(def- color-rows () -> i64 !io
+  (let ((codes (vec "" ";" "1" "1;31" "31;1" "1;;32" "0;95;1" "1;22;33" "38;5;1;34" "38;5;1" "38;5;1;" "38;2;1;30;31;35"
+                 "38;2;1;30" "48;5;0;36" "48;2;0;0;0;1" "58;5;0;1" "38" "38;" "38;;1" "38;1;32" "38;5" "38;5;" "48;4;33" "39;1"
+                 "1;39" "7;4;97" "00031" "9999;33" "99999931" "31;38;5")))
+    (o/rows "code" (list 0 1)
+      (lambda ((k i64)) -> str
+        (o/runs (lambda ((c i64)) -> str (pen (feed (v/vt100-init-sized 10 4) (cat (if (fx= k 0) "^[[35m" "^[[1;95m") "^[[" (str c) "m"))))
+          (o/span 0 128))))
+    (o/rows "codes" (o/span 0 (fx- (len codes) 1))
+      (lambda ((i i64)) -> str
+        (o/join (lambda ((k i64)) -> str
+                  (let ((text (ctl (cat (if (fx= k 0) "^[[96m" "^[[1;36m") "^[[" (at codes i) "m"))))
+                    (cat (pen (v/vt100-write-str (v/vt100-init-sized 10 4) text)) "/" (pen (bytewise (v/vt100-init-sized 10 4) text 0)))))
+          (o/span 0 1))))
+    (o/rows "attribute" (list 0 1)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((fg i64)) -> str
+                  (str (v/vt100-cell-attr (v/vt100-write-literal (edited (v/vt100-init-sized 4 2) 0 fg (fx= k 1) "" 0 -1 "") "x") 0 0)))
+          (o/span -2 19))))))
+
+;; Streams for a screen of ten columns and four rows.
+(def- scripts () -> (vec str)
+  (vec "" "abc" "abcdefghij" "abcdefghijk" "abcdefghij^Mx" "abcdefghij^Hx" "abcdefghij^Ix" "ab^Hx" "^H^Hx" "abc^Mx" "a^Jb"
+    "a^M^Jb^J^Jc" "^J^J^J^J^Jz" "1^J2^J3^J4^J5^J6" "a^Ib" "^I^Ix" "1234567^Ix" "12345678^Ix" "a^[[31mb^[[0mc"
+    "^[[1;32mok^[[22m no^[[39m x" "a^[[2;5Hb" "a^[[;5Hb" "a^[[3Hb" "a^[[3;Hb" "a^[[9;99Hb" "a^[[0;0Hb" "^[[4;10Hab" "a^[[2;3fb"
+    "a^J^J^J^[[Ab" "a^J^J^J^[[2Ab" "a^J^J^J^[[9Ab" "a^[[Bb" "a^[[2Bb" "a^[[9Bb" "a^[[Cb" "a^[[3Cb" "a^[[99Cb" "abcdefghij^[[Cx"
+    "abcdef^[[Dx" "abcdef^[[3Dx" "abcdef^[[99Dx" "abcdefghij^[[Dx" "abcdefghij^[[Ax" "abcdef^[[3D^[[K" "abcdef^[[3D^[[0Kx"
+    "abcdef^[[3D^[[1Kx" "abcdef^[[3D^[[2Kx" "abcdef^[[3D^[[3Kx" "abc^[[7C^[[1K" "abc^[[7C^[[Kx" "^[[1K" "abcdefghij^[[1K"
+    "a^Jb^Jc^Jd^[[2;1H^[[J" "aa^Jbb^Jcc^Jdd^[[2;1H^[[1Jx" "a^Jb^Jc^Jd^[[2;1H^[[2Jx" "1^J2^J3^J4^J5^J6^[[3J" "1^J2^J^[[3Jx"
+    "1^J2^J3^J4^J5^J6^[[2J^[[3Jx" "a^[[4Jb" "a^[[4;4H^[[Jb" "a^[[4;4H^[[1Jb" "1^J2^J3^J4^J5^[[2;1H^[[Jx"
+    "1^J2^J3^J4^J5^[[2;1H^[[1Jx" "a^[]0;title^Gb" "a^[]0;title^[\\b" "a^[]t^[xt^Gb" "a^[Pq^[\\b" "a^[Pq^Gr^[^[\\b" "a^[_q^Xb"
+    "a^[]q^Zb" "a^[(Bb" "a^[ !0b" "a^[(^Jb" "a^[(^[[31mb" "a^[=b" "a^[^[[31mb" "a^[[3^[[31mb" "a^[[3^J1mb" "a^[[3^X1mb"
+    "a^[[3^Z1mb" "a^[[3^?1mb" "a^[[?25lb" "a^[[?31mb" "a^[[>1mb" "a^[[1?mb" "a^[[1:2mb" "a^[[1 qb" "a^[[1 ^J2qb" "a^[[1 ^[[31mb"
+    "a^[[1 ^Xb" "a^[[31nb" "a^[[31;1" "a^[" "a^[[" "a^?b" "a^@^A^G^K^L^_b" "^[[31m^J^[[1mabcdefghijkl^[[0m^Mx"
+    "ab^[[35mcd^[[?1mef" "abcdefgh^[[35mijkl^[[1mmn" "x^[[31m^[[32m^[[33my^M^[[34mz"))
+
+;; Whether a text gives the same state in one piece and byte by byte.
+(def- both ((st v/Vt100State) (text str) (whole v/Vt100State)) -> str
+  (o/yn (equal (v/vt100-serialize-state (bytewise st text 0)) (v/vt100-serialize-state whole))))
+(def- script-rows () -> i64 !io
+  (o/rows "script" (o/span 0 (fx- (len (scripts)) 1))
+    (lambda ((i i64)) -> str
+      (let* ((st (v/vt100-init-sized 10 4)) (text (ctl (at (scripts) i))) (whole (v/vt100-write-str st text)))
+        (cat (v/vt100-serialize-state whole) " " (both st text whole))))))
+
+;; Text, controls and sequences for the random streams.
+(def- parts () -> (vec str)
+  (vec "a" "bc" "hello world" "0123456789" "^J" "^J" "^M" "^M^J" "^H" "^I" "^[[31m" "^[[1m" "^[[0m" "^[[1;94m" "^[[38;5;9m" "^[[A"
+    "^[[2B" "^[[3C" "^[[D" "^[[H" "^[[3;4H" "^[[9;2f" "^[[K" "^[[1K" "^[[2K" "^[[J" "^[[1J" "^[[2J" "^[[3J" "^[]0;t^G" "^[Pq^[\\"
+    "^[(B" "^[[?7l" "^[[4" "^[" "m" ";" "^X" "~" "^J^J^J"))
+
+;; Build a random text, or feed it with a resize in the middle.
+(def- random-text ((state i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (ctl (bytes-concat (reverse acc)))
+    (random-text (o/noise state) (fx- n 1) (cons (at (parts) (o/pick state (len (parts)))) acc))))
+(def- random-rows () -> i64 !io
+  (o/rows "random" (o/span 1 60)
+    (lambda ((seed i64)) -> str
+      (let* ((a (o/noise (o/noise (fx* seed 7919)))) (b (o/noise a)) (c (o/noise b)) (d (o/noise c))
+             (st (v/vt100-init-sized (fx+ 1 (o/pick a 24)) (fx+ 1 (o/pick b 7)))) (one (random-text c 60 nil)) (two (random-text d 60 nil))
+             (mid (v/vt100-write-str st one)) (again (v/vt100-resize mid (fx+ 1 (o/pick c 24)) (fx+ 1 (o/pick d 7))))
+             (end (v/vt100-write-str again two)))
+        (cat (brief end) " " (str (v/vt100-state-hash end)) " " (both st one mid) (both again two end))))))
+
+;; Move the top of the screen down by 127 lines k times without a write.
+(def- lower ((st v/Vt100State) (k i64)) -> v/Vt100State
+  (if (fx<= k 0) st (lower (v/vt100-resize (v/vt100-resize (feed st "^[[128H") 10 1) 10 128) (fx- k 1))))
+
+;; Fill the store of lines past its end, then clear the screen or drop the lines above it.
+(def- store-rows () -> i64 !io
+  (let ((line (lambda ((st v/Vt100State) (i i64)) -> str (cat (v/vt100-line-text-at st i) "/" (v/vt100-line-attrs-at st i)))))
+    (o/rows "store" (list 0 1 3 4 252 253 254 255 256 257 258 511 512 600)
+      (lambda ((n i64)) -> str
+        (let* ((st (numbered (feed (v/vt100-init-sized 10 4) "^[[33m") 0 n)) (cleared (feed (v/vt100-clear st) "x^J^J^J^Jy")))
+          (cat (brief st) " " (o/join (lambda ((i i64)) -> str (line st i)) (list 0 1 251 254 255 256)) " " (str (v/vt100-max-scroll st)) " "
+               (brief (feed st "^[[3Jz")) " " (brief cleared) " " (line cleared 251) " " (brief (feed (v/vt100-clear st) "^[[3Jz"))))))
+    (o/rows "far" (list 1 2 60 128)
+      (lambda ((n i64)) -> str
+        (let ((st (feed (v/vt100-clear (v/vt100-clear (numbered (v/vt100-init-sized 10 n) 0 250))) (cat "^[[" (str n) "Hq"))))
+          (cat (brief st) " " (brief (feed st "^[[1J^[[2;2Hw"))))))
+    (o/rows "missing" (list 1 2 127 128 254 255 256 257 382 500)
+      (lambda ((n i64)) -> str
+        (let* ((k (fx/ (fx- n 1) 127)) (low (lower (v/vt100-clear (numbered (v/vt100-init-sized 10 128) 0 20)) k))
+               (st (feed low (cat "^[[" (str (fx- n (fx* k 127))) "H"))))
+          (cat (brief st) " " (brief (v/vt100-write-literal (edited st 300 3 nil "" 0 -1 "") (ctl "ab^[c")))))))))
+
+;; Move the view up and down from three offsets, one of them past the end.
+(def- scroll-rows () -> i64 !io
+  (let ((st (numbered (v/vt100-init-sized 10 4) 0 20)))
+    (o/rows "scroll" (list -1152921504606846976 -1 0 1 2 5 13 14 15 16 17 18 19 1152921504606846975)
+      (lambda ((d i64)) -> str
+        (o/join (lambda ((from i64)) -> str
+                  (let ((at-it (edited st from 0 nil "" 0 -1 "")))
+                    (o/ints (list (v/vt100state-scroll-offset (v/vt100-scroll-up at-it d)) (v/vt100state-scroll-offset (v/vt100-scroll-down at-it d))
+                              (v/vt100state-scroll-offset (v/vt100-scroll-to-bottom at-it))))))
+          (list -5 0 3 17 99))))
+    (print (cat "scroll-view=" (o/runs (lambda ((r i64)) -> str (str (v/vt100-max-scroll-for (feed st "^[[2A") r))) (o/span -2 8))))
+    (o/rows "scroll-kept" (list 0 1 2 3 4 5 6 7)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((from i64)) -> str
+                  (str (v/vt100state-scroll-offset
+                         (feed (edited st from 0 nil "" 0 -1 "") (at (vec "x" "^J" "^M" "^[[H" "^[[2J" "^[[3J" "^[[1;1Hab^J" "x^M") k)))))
+          (list 0 3 17 99))))))
+
+;; Change the size of a screen with more lines than rows, with the cursor at each end.
+(def- resize-rows () -> i64 !io
+  (o/rows "resize" (o/span 0 19)
+    (lambda ((k i64)) -> str
+      (let ((st (feed (v/vt100-init-sized 10 4) (cat "1^J2^J3^J4^J5^Jabcdefghij" (at (vec "" "^[[2;4H") (fxmod k 2))))))
+        (cat (brief (v/vt100-resize st (at (vec 10 9 11 3 1 0 256 257 10 10) (fx/ k 2)) (at (vec 4 4 4 3 1 0 128 129 2 5) (fx/ k 2)))) " "
+             (o/ints (list (v/vt100state-screen-top (v/vt100-set-view-rows st (fx- (fx/ k 2) 1)))
+                       (v/vt100state-view-rows (v/vt100-set-view-rows st (fx- (fx/ k 2) 1))))))))))
+
+;; Read each cell in and around a grid that is narrower than its lines, then the lines by number.
+(def- cell-rows () -> i64 !io
+  (let ((st (v/vt100-resize (feed (v/vt100-init-sized 10 4) "0^J1^J^[[31mabcdefgh^J^[[1mij^J^Jklmno") 6 3))
+        (show (lambda ((ln v/VtLine)) -> str (cat (v/vtline-text ln) "/" (v/vtline-attrs ln)))))
+    (o/rows "cells" (o/span -2 4)
+      (lambda ((r i64)) -> str
+        (cat (show (v/vt100-screen-line-at st r)) " "
+             (o/join (lambda ((c i64)) -> str (cat (str (v/vt100-cell-char st r c)) "/" (str (v/vt100-cell-attr st r c)))) (o/span -2 9)))))
+    (o/rows "line" (o/span -2 7) (lambda ((i i64)) -> str (show (v/vt100-line-at st i))))))
+
+;; Press each key in an editor that has a draft, a history position and a scrolled view.
+(def- key-rows () -> i64 !io
+  (let* ((old (v/vt100-history-push (v/vt100-history-push (v/vt100-history-push (numbered (v/vt100-init-sized 10 4) 0 30) "one") "two") "three"))
+         (st (edited old 12 0 nil "abcd" 2 1 "draft")))
+    (o/blocks "key" 20 8 (lambda ((k i64)) -> str (editor (v/vt100-on-key st k))))
+    (print (cat "key-out=" (o/join (lambda ((k i64)) -> str (editor (v/vt100-on-key st k))) (list -1 255 256 1000))))
+    (print (cat "type=" (o/join (lambda ((k i64)) -> str (editor (v/vt100-input-char st k))) (list -1 0 8 13 30 31 32 33 125 126 127 128 255 256))))
+    (o/rows "edit" (o/span -2 6)
+      (lambda ((cur i64)) -> str
+        (let ((at-it (edited old 12 0 nil "abcd" cur 1 "draft")))
+          (string-join (list (editor (v/vt100-input-char at-it 88)) (editor (v/vt100-input-backspace at-it)) (editor (v/vt100-input-delete at-it))
+                         (editor (v/vt100-cursor-left at-it)) (editor (v/vt100-cursor-right at-it)) (editor (v/vt100-cursor-home at-it))
+                         (editor (v/vt100-cursor-end at-it)) (editor (v/vt100-input-clear at-it))) " "))))
+    (o/rows "full" (o/span 254 258)
+      (lambda ((n i64)) -> str
+        (let* ((text (times "y" n)) (at-it (edited old 12 0 nil text 7 1 "draft")) (typed (v/vt100-input-char at-it 88))
+               (put (v/vt100-input-set at-it (cat (ctl "^A") text "z"))) (sent (v/vt100-input-submit at-it)))
+          (o/ints (list (len (v/vt100state-input-buf typed)) (v/vt100state-input-cursor typed) (len (v/vt100state-input-buf put))
+                    (v/vt100state-input-cursor put) (len (v/vtsubmitresult-line sent)) (v/vt100state-scroll-offset typed))))))))
+
+;; Add numbered commands to the history, or submit them.
+(def- commands ((st v/Vt100State) (i i64) (n i64) (send bool)) -> v/Vt100State
+  (if (fx>= i n) st
+    (let ((text (cat "c" (str i))))
+      (commands (if send (v/vtsubmitresult-state (v/vt100-input-submit (v/vt100-input-set st text))) (v/vt100-history-push st text))
+        (fx+ i 1) n send))))
+
+;; Show the editor after each letter of a walk: u and d move in the history, x types a letter.
+(def- walk ((st v/Vt100State) (moves str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len moves)) (s/join-nonempty (reverse acc) " ")
+    (let* ((c (byte moves i))
+           (next (cond ((fx= c 117) (v/vt100-history-up st)) ((fx= c 100) (v/vt100-history-down st)) (t (v/vt100-input-char st c)))))
+      (walk next moves (fx+ i 1) (cons (editor next) acc)))))
+(def- history-rows () -> i64 !io
+  (let ((new (v/vt100-init-sized 10 4)))
+    (o/rows "history" (list 0 1 2 3 62 63 64 65 66 127 128 129)
+      (lambda ((n i64)) -> str
+        (o/join (lambda ((k i64)) -> str
+                  (let* ((st (commands new 0 n (fx= k 1))) (h (v/vt100state-history st)) (size (len h)))
+                    (cat (str size) (if (fx= size 0) "" (cat ":" (at h 0) ":" (at h (fx/ size 2)) ":" (at h (fx- size 1)))) ":"
+                         (v/vt100-state-digest st))))
+          (list 0 1))))
+    (o/rows "walk" (o/span 0 3)
+      (lambda ((n i64)) -> str (walk (v/vt100-input-set (commands new 0 n nil) "dr") "duuuuxddddxud" 0 nil)))
+    (o/rows "command" (o/span 0 9)
+      (lambda ((i i64)) -> str
+        (let* ((text (ctl (at (vec "" " " "  ls -l  " "^Ils^J" " a^@b^?c " "^I^M^J" "~!^_x" "  ^[[31m" "a  b" "^H z^H ") i)))
+               (st (edited new 1 0 nil text 0 0 "old")) (sent (v/vt100-input-submit st))
+               (after (v/vtsubmitresult-state sent)) (h (v/vt100state-history after)))
+          (cat "[" (v/vtsubmitresult-line sent) "] " (editor after) " [" (if (fx= (len h) 0) "" (at h 0)) "] "
+               (editor (v/vt100-input-set st text)) " " (editor (v/vt100-on-key (v/vt100-history-push (v/vt100-history-push new "q") text) 128))))))))
+
+;; Write a line of plain text on a new screen, at the bottom of a scrolled one inside an open sequence, over old text, and
+;; below the last line. The byte rows put each byte at the start and in the middle of a text.
+(def- literal-line-rows () -> i64 !io
+  (let* ((new (v/vt100-init-sized 10 4))
+         (states (vec new (edited (feed (numbered new 0 6) "^[[4;9H^[[3") 2 5 t "draft" 3 -1 "") (feed new "abcdefgh^J^[[33mklmnopq^[[1;4H")
+                  (feed new "1^[[2;5H")))
+         (texts (vec "" "abc" "abcdefghij" "abcdefghijklm" "a^[[31mb" "^J^M^H^Ix^?y^@z" "^[]0;t^G ~" "0123456789^J0123456789^[c")))
+    (o/rows "literal-line" (o/span 0 7)
+      (lambda ((i i64)) -> str
+        (o/join (lambda ((k i64)) -> str (v/vt100-serialize-state (v/vt100-write-literal-line (at states k) (ctl (at texts i))))) (o/span 0 3))))
+    (o/blocks "literal-line-byte" 8 32
+      (lambda ((c i64)) -> str
+        (let ((text (v/vt100-line-text-at (v/vt100-write-literal-line new (cat (bytes-byte c) "x" (bytes-byte c) "y")) 0)))
+          (cat (str (len text)) ":" (str (byte (cat text "?") 0))))))
+    (o/rows "literal-line-store" (list 254 255 256 300)
+      (lambda ((n i64)) -> str
+        (let ((st (v/vt100-write-literal-line (numbered new 0 n) (ctl "a^[[1mb"))))
+          (cat (v/vt100-serialize-state st) " " (o/join (lambda ((i i64)) -> str (cat "[" (v/vt100-line-text-at st i) "]")) (list 0 253 254 255))))))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (constant-rows)
+    (size-rows)
+    (byte-rows "none" "")
+    (byte-rows "escape" "^[")
+    (byte-rows "sequence" "^[[")
+    (byte-rows "sequence-two" "^[[2")
+    (byte-rows "sequence-private" "^[[?1")
+    (byte-rows "ignored" "^[[:")
+    (byte-rows "osc" "^[]")
+    (byte-rows "osc-escape" "^[]^[")
+    (byte-rows "dcs" "^[P")
+    (byte-rows "dcs-escape" "^[P^[")
+    (byte-rows "between" "^[(")
+    (limit-rows)
+    (color-rows)
+    (script-rows)
+    (random-rows)
+    (store-rows)
+    (scroll-rows)
+    (resize-rows)
+    (cell-rows)
+    (key-rows)
+    (history-rows)
+    (literal-line-rows)
+    (print "complete")
+    0))

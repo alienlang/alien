@@ -1,0 +1,56 @@
+(module observe
+  (import str :as s)
+  (export noise pick span ints digits yn runs join rows blocks)
+
+  ;; Step a 32-bit linear congruential generator.
+  (def noise ((state i64)) -> i64 (fxand (fx+ (fx* state 69069) 1) 4294967295))
+
+  ;; Choose a number below n by the value of a generator state without its low byte.
+  (def pick ((state i64) (n i64)) -> i64 (fxmod (fxshr state 8) n))
+
+  ;; List the integers from lo through hi.
+  (def- span-loop ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx< hi lo) acc (span-loop lo (fx- hi 1) (cons hi acc))))
+  (def span ((lo i64) (hi i64)) -> (list i64) (span-loop lo hi nil))
+
+  ;; Show a list of numbers with a separator between them.
+  (def- texts ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (texts (cdr xs) (cons (str (car xs)) acc))))
+  (def ints ((xs (list i64))) -> str (s/join-nonempty (texts xs nil) ","))
+
+  ;; Show the results of a number function over a list as one word.
+  (def- digits-loop ((f (fn (i64) i64)) (xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (digits-loop f (cdr xs) (cons (str (f (car xs))) acc))))
+  (def digits ((f (fn (i64) i64)) (xs (list i64))) -> str (digits-loop f xs nil))
+
+  ;; Show a verdict.
+  (def yn ((b bool)) -> str (if b "y" "n"))
+
+  ;; Name a run of equal results; a run of one has no count.
+  (def- run-text ((v str) (n i64)) -> str (if (fx= n 1) v (cat v "*" (str n))))
+
+  ;; Fold the results over a list into runs, starting with a run of n times v.
+  (def- run-loop ((f (fn (i64) str)) (xs (list i64)) (v str) (n i64) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse (cons (run-text v n) acc)) " ")
+      (let ((r (f (car xs))))
+        (if (equal r v) (run-loop f (cdr xs) v (fx+ n 1) acc)
+          (run-loop f (cdr xs) r 1 (cons (run-text v n) acc))))))
+  (def runs ((f (fn (i64) str)) (xs (list i64))) -> str (run-loop f (cdr xs) (f (car xs)) 1 nil))
+
+  ;; Join one text for each element of a list.
+  (def- join-loop ((f (fn (i64) str)) (xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (s/join-nonempty (reverse acc) " ") (join-loop f (cdr xs) (cons (f (car xs)) acc))))
+  (def join ((f (fn (i64) str)) (xs (list i64))) -> str (join-loop f xs nil))
+
+  ;; Print one row for each element of a list.
+  (def rows ((name str) (xs (list i64)) (f (fn (i64) str))) -> i64 !io
+    (if (null xs) 0
+      (progn (print (cat name "-" (str (car xs)) "=" (f (car xs)))) (rows name (cdr xs) f))))
+
+  ;; Print the runs over 0 to count * size - 1 in rows of size values; a row is named by its first value.
+  (def- block-loop ((name str) (lo i64) (end i64) (size i64) (f (fn (i64) str))) -> i64 !io
+    (if (fx>= lo end) 0
+      (progn (print (cat name "-" (str lo) "=" (runs f (span lo (fx- (fx+ lo size) 1)))))
+             (block-loop name (fx+ lo size) end size f))))
+  (def blocks ((name str) (count i64) (size i64) (f (fn (i64) str))) -> i64 !io
+    (block-loop name 0 (fx* count size) size f)))

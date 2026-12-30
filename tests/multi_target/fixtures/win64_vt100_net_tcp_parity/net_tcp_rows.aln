@@ -1,0 +1,306 @@
+(import observe :as o)
+(import os.net_tcp_access :as n)
+
+;; Half and whole range of a sequence number, and the largest identifier.
+(def- half () -> i64 2147483648)
+(def- whole () -> i64 4294967296)
+(def- top () -> i64 4503599627370495)
+
+;; Numbers around each limit of the module, and both ends of the fixnum range.
+(def- edges () -> (list i64)
+  (list -1152921504606846976 -2 -1 0 1 2 3 4 5 6 7 8 9 255 256 257 1459 1460 1461 32767 32768 32769 65534 65535 65536 65537 2147483647
+    2147483648 4294967295 4294967296 4503599627370493 4503599627370494 4503599627370495 4503599627370496 1152921504606846975))
+
+;; Add the direct neighbors of each argument to the common numbers.
+(def- near ((args (vec i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (let ((x (at args i))) (near args (fx- i 1) (cons (fx- x 1) (cons x (cons (fx+ x 1) acc)))))))
+
+;; Change one argument of an accepted call at a time, so that a refusal comes from that argument alone.
+(def- vary-to ((name str) (args (vec i64)) (xs (list i64)) (f (fn ((vec i64)) str))) -> i64 !io
+  (o/rows name (o/span 0 (fx- (len args) 1))
+    (lambda ((k i64)) -> str (o/runs (lambda ((x i64)) -> str (f (vec-set args k x))) xs))))
+(def- vary ((name str) (args (vec i64)) (f (fn ((vec i64)) str))) -> i64 !io
+  (vary-to name args (near args (fx- (len args) 1) (edges)) f))
+
+;; Print the constants in groups.
+(def- constant-rows () -> i64 !io
+  (progn
+    (print (cat "states=" (o/ints (list (n/TCP-CLOSED) (n/TCP-SYN-SENT) (n/TCP-ESTABLISHED) (n/TCP-FIN-WAIT-1) (n/TCP-FIN-WAIT-2)
+                                    (n/TCP-CLOSE-WAIT) (n/TCP-CLOSING) (n/TCP-LAST-ACK) (n/TCP-TIME-WAIT)))))
+    (print (cat "events=" (o/ints (list (n/TCP-EV-OPEN) (n/TCP-EV-SYNACK) (n/TCP-EV-ACK) (n/TCP-EV-DATA) (n/TCP-EV-FIN) (n/TCP-EV-DATA-FIN)
+                                    (n/TCP-EV-RST) (n/TCP-EV-SYN) (n/TCP-EV-LOCAL-CLOSE) (n/TCP-EV-TIMEOUT) (n/TCP-EV-INVALIDATE)
+                                    (n/TCP-EV-APP-SEND)))))
+    (print (cat "resets=" (o/ints (list (n/TCP-RST-DROP) (n/TCP-RST-CHALLENGE-ACK) (n/TCP-RST-ACCEPT)))))
+    (print (cat "classes=" (o/ints (list (n/TCP-CLS-TLS-HS) (n/TCP-CLS-APP) (n/TCP-CLS-SESSION-CTL)))))
+    (print (cat "permits=" (o/ints (list (n/TCP-PERMIT-NONE) (n/TCP-PERMIT-SETUP-CTRL) (n/TCP-PERMIT-TLS-HS) (n/TCP-PERMIT-APP-CLAIM)
+                                     (n/TCP-PERMIT-CLAIMED-TX) (n/TCP-PERMIT-CTRL-EMIT) (n/TCP-PERMIT-SESSION-CTL) (n/TCP-PERMIT-TW-ACK)))))
+    (print (cat "outputs=" (o/ints (list (n/TCP-OUT-NONE) (n/TCP-OUT-CTRL) (n/TCP-OUT-TLS-HS) (n/TCP-OUT-APP-CLAIM) (n/TCP-OUT-CLAIMED-TX)
+                                     (n/TCP-OUT-SESSION-CTL) (n/TCP-OUT-TW-ACK)))))
+    0))
+
+;; The functions of one number, and the lease check.
+(def- scalar-rows () -> i64 !io
+  (let ((lease (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-lease-ok (at v 0) (at v 1))))))
+    (vary "id" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-valid-id-p (at v 0)))))
+    (vary "time" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-valid-ts-p (at v 0)))))
+    (vary "flag" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-flag-p (at v 0)))))
+    (vary "low-bits" (vec 0) (lambda ((v (vec i64))) -> str (str (n/os-net-tcp-u32 (at v 0)))))
+    (vary "generation" (vec 0) (lambda ((v (vec i64))) -> str (str (n/os-net-tcp-gen-next (at v 0)))))
+    (vary "generation-last" (vec 0) (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-gen-saturated-p (at v 0)))))
+    (vary "backoff" (vec 200 300 15000 29999) (lambda ((v (vec i64))) -> str (o/ints (list (n/os-net-tcp-rto-backoff (at v 0)) (at v 3)))))
+    (vary "lease" (vec 50 90) lease)
+    (vary "lease-last" (vec 90 90) lease)
+    (vary "lease-none" (vec 0 0) lease)))
+
+;; Compare two sequence numbers that lie d apart.
+(def- order-rows () -> i64 !io
+  (o/rows "order" (list 0 1 5 2147483647 2147483648 2147483649 4294967294 4294967295)
+    (lambda ((a i64)) -> str
+      (o/join (lambda ((d i64)) -> str
+                (let ((b (n/os-net-tcp-u32 (fx+ a d))))
+                  (cat (str (n/os-net-tcp-seq-diff a b)) (o/yn (n/os-net-tcp-seq-lt a b)) (o/yn (n/os-net-tcp-seq-le a b))
+                       (o/yn (n/os-net-tcp-seq-ge a b)))))
+        (list -2147483648 -2147483647 -2 -1 0 1 2 2147483646 2147483647 2147483648 2147483649 4294967295)))))
+
+;; Move a segment around both ends of the receive window; a row is named by the window.
+(def- window-rows ((size i64)) -> i64 !io
+  (o/rows (cat "window-" (str size)) (list -1 0 1 2 1000 65535 65536)
+    (lambda ((wnd i64)) -> str
+      (o/runs (lambda ((off i64)) -> str (o/yn (n/os-net-tcp-seq-in-wnd (n/os-net-tcp-u32 (fx+ 100 off)) size 100 wnd)))
+        (list (fx- 0 (half)) (fx- -1 size) (fx- 0 size) (fx- 1 size) -1 0 1 2 (fx- wnd 1) wnd (fx+ wnd 1) (fx- (half) 1))))))
+
+;; Move a reset around the expected number in each state.
+(def- reset-rows () -> i64 !io
+  (o/rows "reset" (o/span -1 9)
+    (lambda ((state i64)) -> str
+      (o/join (lambda ((wnd i64)) -> str
+                (o/digits (lambda ((off i64)) -> i64 (n/os-net-tcp-rst-action state (n/os-net-tcp-u32 (fx+ 4294967290 off)) 4294967290 wnd))
+                  (list -2 -1 0 1 2 (fx- wnd 1) wnd (fx+ wnd 1) (fx- (half) 1) (half))))
+        (list -1 0 1 2 1000 65535 65536)))))
+
+;; Move an acknowledgment around both ends of its range, with 500 bytes in flight; a row is named by the largest send window.
+(def- ack-rows ((una i64)) -> i64 !io
+  (let ((ack (lambda ((off i64)) -> i64 (n/os-net-tcp-u32 (fx+ una off)))))
+    (o/rows (cat "ack-" (str una)) (list -1 0 1 2 700 65534 65535 65536)
+      (lambda ((wnd i64)) -> str
+        (o/runs (lambda ((off i64)) -> str
+                  (cat (o/yn (n/os-net-tcp-ack-plausible (ack off) una (ack 500) wnd)) (o/yn (n/os-net-tcp-ack-valid (ack off) una (ack 500) wnd))))
+          (list (fx- -1 wnd) (fx- 0 wnd) (fx- 1 wnd) -1 0 1 499 500 501 (half)))))
+    (o/rows (cat "advance-" (str una)) (list 0 1 500 2147483647)
+      (lambda ((flight i64)) -> str
+        (o/runs (lambda ((off i64)) -> str (o/yn (n/os-net-tcp-ack-advances (ack off) una (ack flight))))
+          (list -1 0 1 2 (fx- flight 1) flight (fx+ flight 1) (half)))))))
+
+;; Move a window update around the last one: sequence number by row, then acknowledgment and the old acknowledgment.
+(def- update-rows ((wl1 i64)) -> i64 !io
+  (o/rows (cat "update-" (str wl1)) (list -2147483648 -2147483647 -1 0 1 2147483647 2147483648)
+    (lambda ((ds i64)) -> str
+      (o/join (lambda ((da i64)) -> str
+                (o/runs (lambda ((dw i64)) -> str
+                          (o/yn (n/os-net-tcp-wnd-update-ok (n/os-net-tcp-u32 (fx+ wl1 ds)) (fx+ 100 da) 100 110 wl1 (fx+ (fx+ 100 da) dw))))
+                  (list -1 0 1)))
+        (list -1 0 1 9 10 11)))))
+
+;; The state machine: a row is a state, a word is an event from -1 on, and its digits are the results for the guards -1 to 3.
+(def- step-rows () -> i64 !io
+  (progn
+    (o/rows "step" (o/span -1 9)
+      (lambda ((state i64)) -> str
+        (o/join (lambda ((ev i64)) -> str (o/digits (lambda ((g i64)) -> i64 (n/os-net-tcp-state-step state ev g)) (o/span -1 3))) (o/span -1 12))))
+    (o/rows "open-step" (o/span 0 32)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((ev i64)) -> str
+                  (o/digits (lambda ((g i64)) -> i64 (n/os-net-tcp-conn-open-step (fx- (fx/ k 3) 1) (fxand g 1) (fxmod k 3) ev (fxshr g 1)))
+                    (o/span 0 5)))
+          (o/span -1 12))))
+    (o/rows "release" (o/span -1 10)
+      (lambda ((old i64)) -> str (o/runs (lambda ((new i64)) -> str (o/yn (n/os-net-tcp-release-bump-gen-p old new))) (o/span -1 10))))))
+
+;; Room for a new connection, for bytes in both rings and for segments out of order.
+(def- room-rows () -> i64 !io
+  (let ((open (lambda ((v (vec i64))) -> str
+                (o/yn (n/os-net-tcp-open-admit (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7)))))
+        (rings (lambda ((v (vec i64))) -> str
+                 (cat (o/yn (n/os-net-tcp-tx-admit (at v 0) (at v 1) (at v 2))) (o/yn (n/os-net-tcp-rx-admit (at v 0) (at v 1) (at v 2))))))
+        (late (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-ooo-admit (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))))))
+    (vary "open" (vec 1 1 1 30 40 80 0 0) open)
+    (vary "open-first" (vec 1 1 1 0 0 1 0 0) open)
+    (vary "open-last" (vec 1 1 9 4503599627370494 0 4503599627370495 0 0) open)
+    (vary "rings" (vec 100 200 400) rings)
+    (vary "rings-full" (vec 100 300 400) rings)
+    (vary "rings-first" (vec 0 65536 65536) rings)
+    (vary "rings-last" (vec 65535 1 65536) rings)
+    (vary "late" (vec 3 200 100 400 0) late)
+    (vary "late-full" (vec 0 1 65535 65536 0) late)))
+
+;; Next right edge of the receive window and the window that it gives; a row is named by the used bytes.
+(def- edge-rows ((cap i64)) -> i64 !io
+  (o/rows (cat "edge-" (str cap)) (list -1 0 1 99 100 101 65535 65536 65537)
+    (lambda ((used i64)) -> str
+      (o/join (lambda ((right i64)) -> str
+                (let ((next (n/os-net-tcp-rcv-right-edge-next right 4294967000 used cap)))
+                  (cat (str next) "/" (str (n/os-net-tcp-rcv-wnd next 4294967000)))))
+        (list 4294967000 4294967099 4294967100 4294967101 65238 65239 65240 2147483000 2147484000)))))
+
+;; Duplicate acknowledgments and new data in flight.
+(def- flight-rows () -> i64 !io
+  (let ((again (lambda ((v (vec i64))) -> str
+                 (o/yn (n/os-net-tcp-dup-ack-p (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8)))))
+        (fresh (lambda ((v (vec i64))) -> str (o/yn (n/os-net-tcp-new-seq-admit (at v 0) (at v 1) (at v 2) (at v 3))))))
+    (vary "again" (vec 0 0 0 1000 1000 500 500 1 0) again)
+    (vary "again-round" (vec 0 0 0 4294967301 5 1 1 9 0) again)
+    (o/rows "again-window" (list -1 0 1 2) (lambda ((w i64)) -> str (o/yn (n/os-net-tcp-dup-ack-p 0 0 0 1000 1000 w w 1 0))))
+    (vary "fresh-send" (vec 1000 500 1500 1600) fresh)
+    (vary "fresh-congestion" (vec 1000 500 1600 1500) fresh)
+    (vary "fresh-first" (vec 0 65536 65536 65536) fresh)
+    (vary "fresh-last" (vec 65535 1 65536 65536) fresh)))
+
+;; Segment sizes for the congestion rows.
+(def- sizes () -> (list i64)
+  (list -1 0 1 2 535 536 1094 1095 1096 1097 1459 1460 2189 2190 2191 2192 4379 4380 4381 9000))
+
+;; Initial window, loss threshold, growth and the update of the congestion window from random arguments.
+(def- congestion-rows () -> i64 !io
+  (progn
+    (o/rows "initial" (list -1 0 1 2 1000 4379 4380 4381 65536)
+      (lambda ((cap i64)) -> str (o/join (lambda ((mss i64)) -> str (str (n/os-net-tcp-iw mss cap))) (sizes))))
+    (o/rows "threshold" (list -1 0 1 2 3 2919 2920 2921 2922 5839 5840 5841 5842 65536)
+      (lambda ((flight i64)) -> str (o/join (lambda ((mss i64)) -> str (str (n/os-net-tcp-cc-ssthresh-loss flight mss))) (sizes))))
+    (o/rows "growth" (list -1 0 1 2 1460 4380 65536 2131599 2131600 2131601)
+      (lambda ((cwnd i64)) -> str (o/join (lambda ((mss i64)) -> str (str (n/os-net-tcp-ca-inc mss cwnd))) (sizes))))
+    (o/rows "smaller" (list -1 0 1 65536)
+      (lambda ((a i64)) -> str (o/join (lambda ((b i64)) -> str (str (n/os-net-tcp-min2 a b))) (list -2 -1 0 1 2 65535 65536 65537))))
+    (o/rows "congestion" (o/span 1 60)
+      (lambda ((seed i64)) -> str
+        (let* ((a (o/noise (o/noise (fx* seed 977)))) (b (o/noise a)) (c (o/noise b)) (d (o/noise c)) (e (o/noise d))
+               (mss (if (fx= (o/pick a 9) 0) (fx- (o/pick b 3) 1) (fx+ 500 (o/pick b 2000))))
+               (cwnd (if (fx= (o/pick b 9) 0) (fx- (o/pick c 3) 1) (o/pick c 60000)))
+               (near (if (fx= (o/pick c 3) 0) (fx+ (fx- cwnd 1) (o/pick d 3)) (o/pick d 60000)))
+               (cap (if (fx= (o/pick d 9) 0) (fx- (o/pick e 3) 1) (fx+ 2000 (o/pick e 63536)))))
+          (o/join (lambda ((kind i64)) -> str
+                    (o/ints (list (n/os-net-tcp-cc-step kind cwnd near (fx- (o/pick a 4000) 200) (o/pick e 65536) mss cap)
+                              (n/os-net-tcp-cc-step kind cwnd near 1 (o/pick e 9000) mss cap))))
+            (o/span -1 4)))))))
+
+;; Retransmission counts, path sizes and segment sizes.
+(def- size-rows () -> i64 !io
+  (progn
+    (o/rows "repeat" (o/span -1 2) (lambda ((syn i64)) -> str (o/runs (lambda ((k i64)) -> str (o/yn (n/os-net-tcp-retx-ok syn k))) (o/span -2 10))))
+    (o/rows "path" (o/span 0 14)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((mtu i64)) -> str (str (n/os-net-tcp-eff-mtu (fx+ 3 (fx/ k 3)) mtu (fxmod k 3))))
+          (list -1 0 575 576 577 1279 1280 1281 1499 1500 1501 9000))))
+    (o/rows "segment" (o/span 0 59)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((peer i64)) -> str
+                  (str (n/os-net-tcp-mss-clamp (fx+ 3 (fx/ k 12)) peer
+                         (at (vec 0 575 576 577 1279 1280 1281 1499 1500 1501 1502 9000) (fxmod k 12)))))
+          (list -1 0 535 536 537 1219 1220 1221 1439 1440 1441 1459 1460 1461 9000))))))
+
+;; The shared live check, both of its users and the permits for control segments and handshake records.
+(def- live-rows () -> i64 !io
+  (progn
+    (vary "live" (vec 1 1 70 70 1 0 80 80 90 90 1 1 500 600)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (n/os-net-tcp-live-auth-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                (at v 11) (at v 12) (at v 13)))))
+    (o/rows "live-epoch" (o/span 0 2)
+      (lambda ((k i64)) -> str
+        (o/runs (lambda ((x i64)) -> str
+                  (let ((y (if (fx= k 0) x 7)) (z (if (fx= k 1) x 7)) (w (if (fx= k 2) x 7)))
+                    (o/yn (n/os-net-tcp-live-auth-ok 1 1 y y 1 0 z z w w 1 1 500 0))))
+          (edges))))
+    (vary "cut" (vec 1 1 70 70 1 0 80 80 90 90 1 1 500 500 1 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (n/os-net-tcp-normal-cut-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                (at v 11) (at v 12) (at v 13) (at v 14) (at v 15)))))
+    (vary "orderly" (vec 1 1 70 70 1 0 80 80 90 90 1 1 500 0 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (n/os-net-tcp-orderly-close-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                (at v 11) (at v 12) (at v 13) (at v 14)))))
+    (vary "setup" (vec 1 0 0 1 1 1 70 70 1 0 80 80 90 90 1 1 500 600 1 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (n/os-net-tcp-setup-ctrl-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                (at v 11) (at v 12) (at v 13) (at v 14) (at v 15) (at v 16) (at v 17) (at v 18) (at v 19)))))
+    (vary "handshake" (vec 2 0 20000 12768 1 1 70 70 1 0 80 80 90 90 1 1 500 600 1 1)
+      (lambda ((v (vec i64))) -> str
+        (o/yn (n/os-net-tcp-tls-hs-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                (at v 11) (at v 12) (at v 13) (at v 14) (at v 15) (at v 16) (at v 17) (at v 18) (at v 19)))))))
+
+;; Send claimed bytes for the first time while open, and again while open and while closing.
+(def- claimed-rows () -> i64 !io
+  (let ((claimed (lambda ((v (vec i64))) -> str
+          (o/yn (n/os-net-tcp-claimed-tx-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)
+                  (at v 11) (at v 12) (at v 13) (at v 14) (at v 15) (at v 16) (at v 17) 1 1 70 70 1 0 80 80 90 90 1 1 500 600
+                  (at v 18) (at v 19) (at v 20))))))
+    (vary "claimed-first" (vec 2 1 1000 0 0 500 1500 1600 6 6 70 11 12 13 11 12 13 1 1 1 0) claimed)
+    (vary "claimed-again" (vec 5 3 1460 1 8 2000 0 0 6 6 70 11 12 13 11 12 13 1 1 1 0) claimed)
+    (vary "claimed-closing" (vec 3 2 1 1 0 1 0 0 6 6 70 11 12 13 11 12 13 1 0 0 1) claimed)))
+
+;; Control segments and session records, both while open and while closing, and the last acknowledgment of a closed connection.
+(def- control-rows () -> i64 !io
+  (let ((emit (lambda ((v (vec i64))) -> str
+                (o/yn (n/os-net-tcp-ctrl-emit-ok (at v 0) (at v 1) (at v 2) (at v 3) 1 1 (at v 4) 70 1 0 80 80 90 90 1 1 500 600
+                        (at v 5) (at v 6) (at v 7)))))
+        (session (lambda ((v (vec i64))) -> str
+                   (o/yn (n/os-net-tcp-session-ctl-ok (at v 0) (at v 1) (at v 2) (at v 3) 1 1 (at v 4) 70 1 0 80 80 90 90 1 1 500 600
+                           (at v 5) (at v 6) (at v 7)))))
+        (last (lambda ((v (vec i64))) -> str
+                (o/yn (n/os-net-tcp-tw-ack-ok (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9))))))
+    (vary "emit-open" (vec 2 1 0 1 70 1 1 0) emit)
+    (vary "emit-closing" (vec 3 0 0 1 70 0 0 1) emit)
+    (vary "session-open" (vec 5 1 1 0 70 1 1 0) session)
+    (vary "session-closing" (vec 7 0 256 0 70 0 0 1) session)
+    (vary "last" (vec 0 1 90 90 500 501 0 1 500 1) last)
+    (vary "last-forever" (vec 0 1 90 90 0 4503599627370495 0 1 0 1) last)))
+
+;; Reachable states and the permit of each output; the digits run over the two flags.
+(def- permit-rows () -> i64 !io
+  (progn
+    (o/rows "reachable" (o/span -1 9)
+      (lambda ((state i64)) -> str
+        (o/runs (lambda ((k i64)) -> str (o/yn (n/os-net-tcp-reachable-tuple-p state (fx- (fx/ k 4) 1) (fx- (fxmod k 4) 1)))) (o/span 0 15))))
+    (o/rows "permit" (o/span 0 43)
+      (lambda ((k i64)) -> str
+        (o/join (lambda ((kind i64)) -> str
+                  (o/digits (lambda ((g i64)) -> i64
+                              (n/os-net-tcp-classify-permit (fx- (fx/ k 4) 1) (fxshr g 1) (fxand g 1) kind (fx- (fxmod k 4) 1)))
+                    (o/span 0 3)))
+          (o/span -1 7))))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (constant-rows)
+    (scalar-rows)
+    (order-rows)
+    (window-rows -1)
+    (window-rows 0)
+    (window-rows 1)
+    (window-rows 2)
+    (window-rows 1460)
+    (window-rows 2147483647)
+    (window-rows 2147483648)
+    (reset-rows)
+    (ack-rows 1000)
+    (ack-rows 4294967000)
+    (update-rows 7)
+    (update-rows 2147483648)
+    (update-rows 4294967295)
+    (step-rows)
+    (room-rows)
+    (edge-rows 0)
+    (edge-rows 100)
+    (edge-rows 65535)
+    (edge-rows 65536)
+    (edge-rows 70000)
+    (flight-rows)
+    (congestion-rows)
+    (size-rows)
+    (live-rows)
+    (claimed-rows)
+    (control-rows)
+    (permit-rows)
+    (print "complete")
+    0))
