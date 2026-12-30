@@ -1,0 +1,328 @@
+;;; Print Prometheus text rows for comparison with the fixed transcript.
+(import prometheus_text_checked :as p)
+(import observe :as obs)
+
+;; Wrap the wire in bytes that must stay outside the checked span.
+(def- span ((wire str)) -> u8-vec
+  (obs/input (cat "x?!" wire "z^")))
+
+;; Inspect the scalar checks and the entire caller-owned metadata buffer.
+(def- prom-span ((tag str) (wire str) (sp i64) (ep i64) (f i64) (ml i64)
+                 (mc i64) (n i64)) -> nil !io
+  (let* ((src (span wire))
+         ((m !i64-vec) (p/prom-validate-into src sp ep f ml mc (i64-vec-make n 709))))
+    (print (cat tag "=" (str (p/prom-check src sp ep f ml mc))
+             ":" (str (p/prom-canonical-size src sp ep f ml mc))
+             ":" (str (p/prom-meta-rc m)) ":" (str (p/prom-meta-err-off m))
+             (obs/slots m 0 "")))))
+
+;; Check exactly the wire bytes between the wrapper canaries.
+(def- prom ((tag str) (wire str) (f i64) (ml i64) (mc i64) (n i64)) -> nil !io
+  (prom-span tag wire 3 (fx+ 3 (len wire)) f ml mc n))
+
+;; Give each label a different name so duplicates cannot mask the count cap.
+(def- many-labels ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (many-labels (fx+ i 1) n
+      (strbuf-push-str! out (cat (if (fx= i 0) "" ",") "a" (str i) "=\"v\"")))))
+
+;; Show the room preflight and every destination byte, sentinels included.
+(def- prom-emit ((tag str) (wire str) (f i64) (ml i64) (mc i64) (size i64)
+                 (cap i64) (wp i64)) -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         (check (p/prom-emit-canonical-check src sp ep f ml mc size cap wp))
+         ((out !u8-vec)
+          (p/prom-emit-canonical-into src sp ep f ml mc size (u8-vec-make cap 165) wp)))
+    (print (cat tag "=" (str check) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Ask the room preflight alone at one short, exact and roomy capacities.
+(def- prom-capacity ((tag str) (wire str) (f i64) (ml i64) (mc i64) (size i64)
+                     (wp i64)) -> nil !io
+  (let ((src (span wire)) (sp 3) (ep (fx+ 3 (len wire))) (fit (fx+ wp size)))
+    (print (cat tag "=" (str (p/prom-emit-canonical-check src sp ep f ml mc size (fx- fit 1) wp))
+             ":" (str (p/prom-emit-canonical-check src sp ep f ml mc size fit wp))
+             ":" (str (p/prom-emit-canonical-check src sp ep f ml mc size (fx+ fit 1) wp))))))
+
+;; Follow slot 8 from the span start until the line iterator stops.
+(def- line-steps ((src &u8-vec) (sp i64) (ep i64) (pos i64) (f i64) (mc i64)
+                  (fuel i64) (out str)) -> str
+  (if (fx= fuel 0) out
+    (let* (((o !i64-vec) (p/prom-next-line-into src sp ep pos f mc (i64-vec-make 14 709)))
+           (next (cat out "|" (obs/slots o 0 ""))))
+      (if (fx= (i64-vec-ref o 9) 0)
+        (line-steps src sp ep (i64-vec-ref o 8) f mc (fx- fuel 1) next) next))))
+
+;; Print one whole line walk, with fresh sentinel tails at each step.
+(def- lines ((tag str) (wire str) (f i64) (mc i64)) -> nil !io
+  (print (cat tag "=" (line-steps (span wire) 3 (fx+ 3 (len wire)) 3 f mc 12 ""))))
+
+;; Follow slot 8 across a label interior until the iterator stops.
+(def- label-steps ((src &u8-vec) (sp i64) (ep i64) (pos i64) (f i64) (mc i64)
+                   (fuel i64) (out str)) -> str
+  (if (fx= fuel 0) out
+    (let* (((o !i64-vec) (p/prom-next-label-into src sp ep pos f mc (i64-vec-make 12 709)))
+           (next (cat out "|" (obs/slots o 0 ""))))
+      (if (fx= (i64-vec-ref o 9) 0)
+        (label-steps src sp ep (i64-vec-ref o 8) f mc (fx- fuel 1) next) next))))
+
+;; Print one whole label walk over the wire as a bare interior.
+(def- labels ((tag str) (wire str) (f i64) (mc i64)) -> nil !io
+  (print (cat tag "=" (label-steps (span wire) 3 (fx+ 3 (len wire)) 3 f mc 12 ""))))
+
+;; Make one line-iterator call with a chosen cursor and result size.
+(def- line-call ((tag str) (wire str) (pos i64) (f i64) (mc i64) (n i64)) -> nil !io
+  (let* (((o !i64-vec)
+          (p/prom-next-line-into (span wire) 3 (fx+ 3 (len wire)) pos f mc
+            (i64-vec-make n 709)))
+         (text (obs/slots o 0 "")))
+    (print (cat tag "=" (sub text 1 (len text))))))
+
+;; Make one label-iterator call with a chosen cursor and result size.
+(def- label-call ((tag str) (wire str) (pos i64) (f i64) (mc i64) (n i64)) -> nil !io
+  (let* (((o !i64-vec)
+          (p/prom-next-label-into (span wire) 3 (fx+ 3 (len wire)) pos f mc
+            (i64-vec-make n 709)))
+         (text (obs/slots o 0 "")))
+    (print (cat tag "=" (sub text 1 (len text))))))
+
+;; Forge rc and err-off (733) over repeated 631 slots and tail.
+(def- status ((tag str) (n i64) (rc i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make n 631) 0 rc) 1 733)))
+    (print (cat tag "=" (str (p/prom-meta-rc m)) ":" (str (p/prom-meta-err-off m))
+             ":" (str (p/prom-meta-get m 2)) ":" (str (p/prom-meta-get m 9))
+             ":" (str (p/prom-meta-get m 10)) ":" (str (p/prom-meta-get m -1))
+             (obs/slots m 0 "")))))
+
+;; Read forged slots one past the fixnum ceiling, negative, and ordinary (631).
+(def- status-range () -> nil !io
+  (let (((m !i64-vec)
+         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 10 631)
+           0 -7) 1 733) 2 1152921504606846976) 3 -5)))
+    (print (cat "status-range=" (str (p/prom-meta-rc m))
+             ":" (str (p/prom-meta-get m 2)) ":" (str (p/prom-meta-get m 3))
+             ":" (str (p/prom-meta-get m 4)) (obs/slots m 0 "")))))
+
+;; Collect the diagnostics for statuses past both ends of the known range.
+(def- errs ((rc i64) (out str)) -> str
+  (if (fx> rc 1) out (errs (fx+ rc 1) (cat out "|" (p/prom-err-msg rc)))))
+
+;; Show the flag and size constants beside fresh constructor records.
+(def- consts () -> nil !io
+  (print (cat "consts=" (str (p/FLAG-OPENMETRICS)) ":" (str (p/FLAG-ALLOW-CRLF))
+           ":" (str (p/FLAG-ALLOW-RESERVED-LABELS)) ":" (str (p/prom-meta-len))
+           (obs/slots (p/prom-meta-new) 0 "") "|" (obs/slots (p/prom-line-new) 0 "")
+           "|" (obs/slots (p/prom-label-new) 0 "")))
+  (print (cat "err-msgs=" (errs -15 "")))
+  (status-range))
+
+;; A mixed exposition with blanks, a comment, directives and two samples.
+(def- rich-doc () -> str
+  (cat "# a comment  \n\n  \n# HELP  m:total  Docs \\\\ and \\n here \n"
+    "# TYPE m:total counter  \n"
+    "  m:total{ job = \"x\" , inst=\"a\\\"b\\\\c\\n\" , }   1.5e3   123  \n"
+    "other -0.25\n"))
+
+;; An OpenMetrics exposition ending in its required EOF marker.
+(def- om-doc () -> str
+  (cat "# TYPE m gauge\n# UNIT m seconds\n# HELP m A \\\"quoted\\\" doc\n"
+    "m{a=\"b\"} 2 1700000000.5\n# EOF\n"))
+
+;; One line for each accepted TYPE spelling, on a different metric.
+(def- types-doc () -> str
+  (cat "# TYPE m0 counter\n# TYPE m1 gauge\n# TYPE m2 histogram\n"
+    "# TYPE m3 summary\n# TYPE m4 untyped\n# TYPE m5 info\n"
+    "# TYPE m6 stateset\n# TYPE m7 gaugehistogram\n# TYPE m8 unknown\n"))
+
+;; Admission, label caps, argument refusals and short metadata.
+(def- limits () -> nil !io
+  (prom "len-extra" "m 1\n" 0 5 64 12)
+  (prom "len-exact" "m 1\n" 0 4 64 12)
+  (prom "len-over" "m 1\n" 0 3 64 12)
+  (prom "len-zero-empty" "" 0 0 64 12)
+  (prom "labels-two-fit" "m{a=\"1\",b=\"2\"} 1\n" 0 4096 2 12)
+  (prom "labels-three-over" "m{a=\"1\",b=\"2\",c=\"3\"} 1\n" 0 4096 2 12)
+  (prom "labels-none-cap0" "m 1\n" 0 4096 0 12)
+  (prom "labels-one-cap0" "m{a=\"1\"} 1\n" 0 4096 0 12)
+  (prom "labels-64" (cat "m{" (many-labels 0 64 (strbuf-new 0)) "} 1\n") 0 4096 64 12)
+  (prom "labels-65" (cat "m{" (many-labels 0 65 (strbuf-new 0)) "} 1\n") 0 4096 64 12)
+  (prom "flags-7" "m 1\n# EOF\n" 7 4096 64 12)
+  (prom "flags-8" "m 1\n" 8 4096 64 12)
+  (prom "flags-negative" "m 1\n" -1 4096 64 12)
+  (prom "mc-65" "m 1\n" 0 4096 65 12)
+  (prom "mc-negative" "m 1\n" 0 4096 -1 12)
+  (prom "ml-negative" "m 1\n" 0 -1 64 12)
+  (prom "meta-exact" "m 1\n" 0 4096 64 10)
+  (prom "meta-short" "m 1\n" 0 4096 64 9)
+  (prom-span "span-inner" "m 1\nn 2\n" 3 7 0 4096 64 12)
+  (prom-span "span-negative" "m 1\n" -1 7 0 4096 64 12)
+  (prom-span "span-backward" "m 1\n" 7 3 0 4096 64 12)
+  (prom-span "span-past-end" "m 1\n" 3 99 0 4096 64 12)
+  (status "status-short" 9 0)
+  (status "status-zero" 10 0)
+  (status "status-min" 10 -14)
+  (status "status-below" 10 -15)
+  (status "status-above" 10 1)
+  (status "status-tail" 12 -7))
+
+;; Whole expositions, directives, comments and EOF policy.
+(def- documents () -> nil !io
+  (prom "empty" "" 0 4096 64 12)
+  (prom "blanks" "\n  \n\n" 0 4096 64 12)
+  (prom "rich" (rich-doc) 0 4096 64 12)
+  (prom "openmetrics" (om-doc) 1 4096 64 12)
+  (prom "types" (types-doc) 0 4096 64 12)
+  (prom "type-bad" "# TYPE m counters\n" 0 4096 64 12)
+  (prom "type-case" "# TYPE m Counter\n" 0 4096 64 12)
+  (prom "type-extra" "# TYPE m counter x\n" 0 4096 64 12)
+  (prom "help-empty" "# HELP m\n" 0 4096 64 12)
+  (prom "help-empty-space" "# HELP m \n" 0 4096 64 12)
+  (prom "help-quote-prom" "# HELP m a\\\"b\n" 0 4096 64 12)
+  (prom "help-bad-escape" "# HELP m a\\tb\n" 0 4096 64 12)
+  (prom "help-escape-eol" "# HELP m a\\\n" 0 4096 64 12)
+  (prom "help-no-metric" "# HELP\n" 0 4096 64 12)
+  (prom "help-bad-metric" "# HELP 9m x\n" 0 4096 64 12)
+  (prom "help-tab-before" "#\tHELP m x\n" 0 4096 64 12)
+  (prom "help-tab-after" "# HELP\tm x\n" 0 4096 64 12)
+  (prom "help-glued" "# HELPm x\n" 0 4096 64 12)
+  (prom "unit-prom-comment" "# UNIT m seconds\nm 1\n" 0 4096 64 12)
+  (prom "unit-bad" "# UNIT m 9s\n# EOF\n" 1 4096 64 12)
+  (prom "unit-colon" "# UNIT m a:b\n# EOF\n" 1 4096 64 12)
+  (prom "eof-missing" "m 1\n" 1 4096 64 12)
+  (prom "eof-nonfinal" "# EOF\nm 1\n" 1 4096 64 12)
+  (prom "eof-blank-after" "# EOF\n\n" 1 4096 64 12)
+  (prom "eof-extra" "m 1\n# EOF x\n" 1 4096 64 12)
+  (prom "eof-prom-comment" "m 1\n# EOF\n" 0 4096 64 12)
+  (prom "eof-glued" "#EOF\n" 1 4096 64 12)
+  (prom "eof-spaces" "m 1\n#   EOF  \n" 1 4096 64 12)
+  (prom "comment-tab" "#\ta comment\n" 0 4096 64 12)
+  (prom "comment-bare-cr" "# a\rb\n" 0 4096 64 12)
+  (prom "comment-utf8-bad" (cat "# a" (bytes-byte 192) (bytes-byte 128) "b\n") 0 4096 64 12)
+  (prom "crlf-off" "m 1\r\n" 0 4096 64 12)
+  (prom "crlf-on" "# c\r\nm 1\r\n\r\n" 2 4096 64 12)
+  (prom "missing-lf" "m 1" 0 4096 64 12)
+  (prom "missing-lf-second" "m 1\nn 2" 0 4096 64 12))
+
+;; Metric names, labels, escapes and UTF-8 in quoted values.
+(def- samples () -> nil !io
+  (prom "colon-metric" ":a:b_9 -0.5\n" 0 4096 64 12)
+  (prom "digit-metric" "9m 1\n" 0 4096 64 12)
+  (prom "dash-metric" "-m 1\n" 0 4096 64 12)
+  (prom "dash-in-metric" "m-1 2\n" 0 4096 64 12)
+  (prom "underscore-metric" "_ 1\n" 0 4096 64 12)
+  (prom "empty-braces" "m{} 1\n" 0 4096 64 12)
+  (prom "spaces-braces" "m{  } 1\n" 0 4096 64 12)
+  (prom "reserved-off" "m{__a=\"1\"} 1\n" 0 4096 64 12)
+  (prom "reserved-on" "m{__a=\"1\"} 1\n" 4 4096 64 12)
+  (prom "single-underscore" "m{_a=\"1\"} 1\n" 0 4096 64 12)
+  (prom "underscore-only" "m{_=\"1\"} 1\n" 0 4096 64 12)
+  (prom "label-colon" "m{a:b=\"1\"} 1\n" 0 4096 64 12)
+  (prom "label-digit" "m{9a=\"1\"} 1\n" 0 4096 64 12)
+  (prom "label-duplicate" "m{a=\"1\",b=\"2\",a=\"3\"} 1\n" 0 4096 64 12)
+  (prom "label-duplicate-spaced" "m{ a = \"x\\\"y\" , b=\"2\" , a=\"3\" } 1\n" 0 4096 64 12)
+  (prom "label-double-comma" "m{a=\"1\",,b=\"2\"} 1\n" 0 4096 64 12)
+  (prom "label-leading-comma" "m{,a=\"1\"} 1\n" 0 4096 64 12)
+  (prom "label-missing-eq" "m{a \"1\"} 1\n" 0 4096 64 12)
+  (prom "label-missing-quote" "m{a=1} 1\n" 0 4096 64 12)
+  (prom "label-unclosed" "m{a=\"1} 1\n" 0 4096 64 12)
+  (prom "label-bad-escape" "m{a=\"x\\ty\"} 1\n" 0 4096 64 12)
+  (prom "label-brace-in-quote" "m{a=\"}x{\"} 1\n" 0 4096 64 12)
+  (prom "label-cr-in-quote" "m{a=\"x\ry\"} 1\n" 0 4096 64 12)
+  (prom "label-tab-in-quote" "m{a=\"x\ty\"} 1\n" 0 4096 64 12)
+  (prom "missing-brace" "m{a=\"1\"\n" 0 4096 64 12)
+  (prom "space-before-braces" "m {a=\"1\"} 1\n" 0 4096 64 12)
+  (prom "no-space-value" "m{a=\"1\"}1\n" 0 4096 64 12)
+  (prom "utf8-widths" (cat "m{a=\"" (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) (bytes-byte 240) (bytes-byte 159) (bytes-byte 153) (bytes-byte 130) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-overlong" (cat "m{a=\"" (bytes-byte 192) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-overlong3" (cat "m{a=\"" (bytes-byte 224) (bytes-byte 128) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-surrogate" (cat "m{a=\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-max" (cat "m{a=\"" (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-past-max" (cat "m{a=\"" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-truncated" (cat "m{a=\"" (bytes-byte 226) (bytes-byte 130) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-continuation" (cat "m{a=\"" (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-f5" (cat "m{a=\"" (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-e0-min" (cat "m{a=\"" (bytes-byte 224) (bytes-byte 160) (bytes-byte 128) "\"} 1\n") 0 4096 64 12)
+  (prom "utf8-f0-min" (cat "m{a=\"" (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\"} 1\n") 0 4096 64 12))
+
+;; Float spellings, timestamps and extra sample fields.
+(def- numbers () -> nil !io
+  (prom "floats" (cat "a NaN\nb Inf\nc +Inf\nd -Inf\ne .5\nf 1.\ng 1e99999\n"
+    "h +1.5E-3\ni -0\nj 007\nk 1e+7\n") 0 4096 64 12)
+  (prom "float-plus-nan" "m +NaN\n" 0 4096 64 12)
+  (prom "float-nan-case" "m nan\n" 0 4096 64 12)
+  (prom "float-inf-case" "m +inf\n" 0 4096 64 12)
+  (prom "float-bare-e" "m 1e\n" 0 4096 64 12)
+  (prom "float-e-sign" "m 1e+\n" 0 4096 64 12)
+  (prom "float-dot" "m .\n" 0 4096 64 12)
+  (prom "float-dot-e" "m .e3\n" 0 4096 64 12)
+  (prom "float-hex" "m 0x1\n" 0 4096 64 12)
+  (prom "float-underscore" "m 1_0\n" 0 4096 64 12)
+  (prom "float-trailing" "m 1a\n" 0 4096 64 12)
+  (prom "float-missing" "m\n" 0 4096 64 12)
+  (prom "float-tab-after" "m 1\t2\n" 0 4096 64 12)
+  (prom "ts-max" "m 1 9223372036854775807\n" 0 4096 64 12)
+  (prom "ts-past-max" "m 1 9223372036854775808\n" 0 4096 64 12)
+  (prom "ts-min" "m 1 -9223372036854775808\n" 0 4096 64 12)
+  (prom "ts-past-min" "m 1 -9223372036854775809\n" 0 4096 64 12)
+  (prom "ts-zeros" "m 1 0009223372036854775807\n" 0 4096 64 12)
+  (prom "ts-many-digits" "m 1 12345678901234567890\n" 0 4096 64 12)
+  (prom "ts-plus" "m 1 +42\n" 0 4096 64 12)
+  (prom "ts-fraction-prom" "m 1 1.5\n" 0 4096 64 12)
+  (prom "ts-exponent" "m 1 1e3\n" 0 4096 64 12)
+  (prom "ts-extra-field" "m 1 123 extra\n" 0 4096 64 12)
+  (prom "ts-exemplar" "m 1 # {a=\"b\"} 2\n" 0 4096 64 12)
+  (prom "ts-om-fraction" "m 1 -5.25\n# EOF\n" 1 4096 64 12)
+  (prom "ts-om-dot-lead" "m 1 .5\n# EOF\n" 1 4096 64 12)
+  (prom "ts-om-dot-tail" "m 1 5.\n# EOF\n" 1 4096 64 12)
+  (prom "ts-om-exponent" "m 1 5e3\n# EOF\n" 1 4096 64 12)
+  (prom "ts-om-max-fraction" "m 1 9223372036854775807.9\n# EOF\n" 1 4096 64 12))
+
+;; Canonical emission, room preflight and untouched destinations.
+(def- writers () -> nil !io
+  (prom-emit "emit-rich" (rich-doc) 0 4096 64 129 136 5)
+  (prom-emit "emit-openmetrics" (om-doc) 1 4096 64 88 95 5)
+  (prom-emit "emit-crlf" "# c\r\n\r\nm{a = \"1\" ,}  2  3\r\n" 2 4096 64 17 24 5)
+  (prom-emit "emit-exact" "m 1\n" 0 4096 64 4 9 5)
+  (prom-capacity "emit-capacity" "m 1\n" 0 4096 64 4 5)
+  (prom-emit "emit-roomy" "m 1\n" 0 4096 64 4 11 5)
+  (prom-emit "emit-size-large" "m 1\n" 0 4096 64 5 12 5)
+  (prom-emit "emit-size-small" "m 1\n" 0 4096 64 3 10 5)
+  (prom-emit "emit-empty" "" 0 4096 64 0 5 5)
+  (prom-emit "emit-help-empty" "# HELP m\n" 0 4096 64 10 17 5)
+  (prom-emit "emit-duplicate" "m{a=\"1\",a=\"2\"} 1\n" 0 4096 64 10 30 5)
+  (prom-emit "emit-over-len" "m 1\n" 0 3 64 4 30 5)
+  (prom-emit "emit-wp-past" "m 1\n" 0 4096 64 4 8 9)
+  (prom-emit "emit-wp-negative" "m 1\n" 0 4096 64 4 8 -1)
+  (prom-emit "emit-wp-zero" "# c\nm{} 1\n" 0 4096 64 10 12 0))
+
+;; Line and label walks, exhaustion and cursor refusals.
+(def- iterators () -> nil !io
+  (lines "lines-rich" (rich-doc) 0 64)
+  (lines "lines-openmetrics" (om-doc) 1 64)
+  (lines "lines-empty" "" 0 64)
+  (lines "lines-error" "m 1\nn nope\nk 3\n" 0 64)
+  (lines "lines-crlf" "# c\r\nm 1\r\n" 2 64)
+  (lines "lines-missing-lf" "m 1" 0 64)
+  (labels "labels-walk" " a = \"1\" , b=\"x\\\"y\" , c=\"3\" , " 0 64)
+  (labels "labels-empty" "  " 0 64)
+  (labels "labels-duplicate-walk" "a=\"1\",a=\"2\"" 0 64)
+  (labels "labels-error" "a=\"1\",9b=\"2\"" 0 64)
+  (labels "labels-reserved" "__a=\"1\"" 4 64)
+  (line-call "line-pos-before" "m 1\n" 2 0 64 14)
+  (line-call "line-pos-past" "m 1\n" 99 0 64 14)
+  (line-call "line-short" "m 1\n" 3 0 64 11)
+  (line-call "line-exact" "m 1\n" 3 0 64 12)
+  (label-call "label-pos-before" "a=\"1\"" 2 0 64 12)
+  (label-call "label-short" "a=\"1\"" 3 0 64 9)
+  (label-call "label-exact" "a=\"1\"" 3 0 64 10))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (limits)
+  (documents)
+  (samples)
+  (numbers)
+  (writers)
+  (iterators)
+  (print "complete")
+  0)

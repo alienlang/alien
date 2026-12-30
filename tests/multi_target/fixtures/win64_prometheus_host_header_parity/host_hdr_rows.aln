@@ -1,0 +1,313 @@
+;;; Print Host header rows for comparison with the fixed transcript.
+(import host_header_checked :as h)
+(import observe :as obs)
+
+;; Wrap the wire in bytes that must stay outside the checked span.
+(def- span ((wire str)) -> u8-vec
+  (obs/input (cat "x?!" wire "z^")))
+
+;; Inspect the wrappers, canonical size and the entire metadata buffer.
+(def- host-span ((tag str) (wire str) (sp i64) (ep i64) (f i64) (ml i64)
+                 (n i64)) -> nil !io
+  (let* ((src (span wire))
+         ((m !i64-vec) (h/host-validate-into src sp ep f ml (i64-vec-make n 709))))
+    (print (cat tag "=" (str (h/host-validate src sp ep f ml))
+             ":" (obs/flag (h/host-valid? src sp ep f ml))
+             ":" (str (h/host-canonical-size src sp ep f ml (i64-vec-make 12 709)))
+             ":" (str (h/host-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Check exactly the wire bytes between the wrapper canaries.
+(def- host ((tag str) (wire str) (f i64) (ml i64) (n i64)) -> nil !io
+  (host-span tag wire 3 (fx+ 3 (len wire)) f ml n))
+
+;; Show size, room check and every destination byte, sentinels included.
+(def- host-emit ((tag str) (wire str) (f i64) (ml i64) (cap i64) (wp i64))
+  -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         (size (h/host-canonical-size src sp ep f ml (i64-vec-make 12 709)))
+         (check (h/host-emit-canonical-check src sp ep f ml cap wp (i64-vec-make 12 709)))
+         ((out !u8-vec)
+          (h/host-emit-canonical-into src sp ep f ml (u8-vec-make cap 165) wp
+            (i64-vec-make 12 709))))
+    (print (cat tag "=" (str size) ":" (str check) ":"
+             (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Show the explicit-default size, check and destination together.
+(def- host-emit-default ((tag str) (wire str) (f i64) (ml i64) (d i64)
+                         (cap i64) (wp i64)) -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         (size (h/host-canonical-default-port-size src sp ep f ml d (i64-vec-make 12 709)))
+         (check (h/host-emit-canonical-default-port-check src sp ep f ml d cap wp
+                  (i64-vec-make 12 709)))
+         ((out !u8-vec)
+          (h/host-emit-canonical-default-port-into src sp ep f ml d
+            (u8-vec-make cap 165) wp (i64-vec-make 12 709))))
+    (print (cat tag "=" (str size) ":" (str check) ":"
+             (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Compare two spans at different offsets and keep both scratch records.
+(def- host-eq ((tag str) (a str) (b str) (f i64) (ml i64)) -> nil !io
+  (let* ((src-a (span a)) (src-b (obs/input (cat "Q@" b "!")))
+         ((am !i64-vec) (h/host-validate-into src-a 3 (fx+ 3 (len a)) f ml (i64-vec-make 14 709)))
+         ((bm !i64-vec) (h/host-validate-into src-b 2 (fx+ 2 (len b)) f ml (i64-vec-make 14 709)))
+         (ok (h/host-equivalent? src-a 3 (fx+ 3 (len a)) src-b 2 (fx+ 2 (len b))
+               f ml (i64-vec-make 14 709) (i64-vec-make 14 709))))
+    (print (cat tag "=" (obs/flag ok) (obs/slots am 0 "") "|" (obs/slots bm 0 "")))))
+
+;; Read every accessor of a forged record, then show the record itself.
+(def- show-status ((tag str) (m &i64-vec)) -> nil !io
+  (print (cat tag "=" (str (h/host-meta-rc m)) ":" (str (h/host-meta-err-off m))
+           ":" (str (h/host-meta-host-kind m)) ":" (str (h/host-meta-host-off m))
+           ":" (str (h/host-meta-host-len m)) ":" (str (h/host-meta-label-count m))
+           ":" (str (h/host-meta-has-port m)) ":" (str (h/host-meta-port m))
+           ":" (str (h/host-meta-has-trailing-dot m)) ":" (str (h/host-meta-has-upper m))
+           ":" (str (h/host-meta-canon-len m)) ":" (str (h/host-meta-flags-seen m))
+           (obs/slots m 0 ""))))
+
+;; Forge slots 0 to 10, slot 11 when present; 1 repeats and any tail stays 631.
+(def- status ((tag str) (n i64) (rc i64)) -> nil !io
+  (let* (((m !i64-vec)
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+            (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make n 631)
+                0 rc) 1 733) 2 2) 3 5) 4 9) 5 3) 6 1) 7 65535) 8 1) 9 1) 10 14))
+         ((r !i64-vec) (if (fx> n 11) (i64-vec-set m 11 63) m)))
+    (print (cat tag "=" (str (h/host-meta-rc r)) (obs/slots r 0 "")))))
+
+;; Read every slot at its ceiling, then all but rc (kept 0) one step past it.
+(def- status-ranges () -> nil !io
+  (show-status "status-maxima"
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 631)
+          0 0) 1 1152921504606846975) 2 3) 3 1152921504606846975) 4 254)
+        5 127) 6 1) 7 65535) 8 1) 9 1) 10 260) 11 63))
+  (show-status "status-past"
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 631)
+          0 0) 1 1152921504606846976) 2 4) 3 1152921504606846976) 4 255)
+        5 128) 6 2) 7 65536) 8 2) 9 2) 10 261) 11 64)))
+
+;; Show the flag and size constants beside a fresh constructor record.
+(def- consts () -> nil !io
+  (print (cat "consts=" (str (h/FLAG-NONE)) ":" (str (h/FLAG-ALLOW-EMPTY-PORT))
+           ":" (str (h/FLAG-ALLOW-PORT-ZERO)) ":" (str (h/FLAG-ALLOW-TRAILING-DOT))
+           ":" (str (h/FLAG-FORBID-IP-LITERAL)) ":" (str (h/FLAG-ALLOW-OWS))
+           ":" (str (h/FLAG-ALLOW-IPV6-ZONE)) ":" (str (h/host-meta-len))
+           (obs/slots (h/host-meta-new) 0 "")))
+  (status-ranges))
+
+;; The longest dotted name without a root dot: three full labels and a shorter one.
+(def- dns-long () -> str
+  (cat (obs/repeat-text "a" 63 (strbuf-new 0)) "." (obs/repeat-text "b" 63 (strbuf-new 0))
+    "." (obs/repeat-text "c" 63 (strbuf-new 0)) "." (obs/repeat-text "d" 61 (strbuf-new 0))))
+
+;; Admission, DNS sizes, port bounds and short metadata.
+(def- limits () -> nil !io
+  (host "len-extra" "aB:80" 0 6 14)
+  (host "len-exact" "aB:80" 0 5 14)
+  (host "len-over" "aB:80" 0 4 14)
+  (host "label-63" (obs/repeat-text "a" 63 (strbuf-new 0)) 0 4096 14)
+  (host "label-64" (obs/repeat-text "a" 64 (strbuf-new 0)) 0 4096 14)
+  (host "label-63-dotted" (cat (obs/repeat-text "a" 63 (strbuf-new 0)) ".z") 0 4096 14)
+  (host "label-64-dotted" (cat "x." (obs/repeat-text "a" 64 (strbuf-new 0))) 0 4096 14)
+  (host "label-64-digit" (cat (obs/repeat-text "a" 63 (strbuf-new 0)) "1") 0 4096 14)
+  (host "label-64-hyphen" (cat (obs/repeat-text "a" 63 (strbuf-new 0)) "-") 0 4096 14)
+  (host "dns-253" (dns-long) 0 4096 14)
+  (host "dns-254" (cat (dns-long) "d") 0 4096 14)
+  (host "dns-253-dot" (cat (dns-long) ".") 4 4096 14)
+  (host "port-max" "a:65535" 0 4096 14)
+  (host "port-past-max" "a:65536" 0 4096 14)
+  (host "port-huge" "a:999999" 0 4096 14)
+  (host "flags-63" "a" 63 4096 14)
+  (host "flags-64" "a" 64 4096 14)
+  (host "flags-negative" "a" -1 4096 14)
+  (host "ml-zero" "a" 0 0 14)
+  (host "ml-one" "a" 0 1 14)
+  (host "meta-exact" "aB:80" 0 4096 12)
+  (host "meta-short" "aB:80" 0 4096 11)
+  (host-span "span-inner" "aB:80zz" 3 8 0 4096 14)
+  (host-span "span-negative" "a" -1 4 0 4096 14)
+  (host-span "span-backward" "abc" 6 3 0 4096 14)
+  (host-span "span-past-end" "a" 3 99 0 4096 14)
+  (status "status-short" 11 0)
+  (status "status-zero" 12 0)
+  (status "status-min" 12 -14)
+  (status "status-below" 12 -15)
+  (status "status-above" 12 1)
+  (status "status-tail" 14 -7))
+
+;; DNS grammar, numeric final labels and dotted IPv4.
+(def- names () -> nil !io
+  (host "plain" "example.com" 0 4096 14)
+  (host "upper" "ExAmPlE.CoM" 0 4096 14)
+  (host "single" "a" 0 4096 14)
+  (host "hyphen-inside" "a-9.z-1" 0 4096 14)
+  (host "trailing-dot-off" "a.com." 0 4096 14)
+  (host "trailing-dot-on" "a.com." 4 4096 14)
+  (host "empty" "" 0 4096 14)
+  (host "leading-dot" ".a" 0 4096 14)
+  (host "double-dot" "a..b" 0 4096 14)
+  (host "dot-only" "." 0 4096 14)
+  (host "hyphen-lead" "-a" 0 4096 14)
+  (host "hyphen-tail" "a-" 0 4096 14)
+  (host "hyphen-label-tail" "a-.b" 0 4096 14)
+  (host "underscore" "a_b" 0 4096 14)
+  (host "percent" "a%20b" 0 4096 14)
+  (host "sub-delim" "a!b" 0 4096 14)
+  (host "bracket-inside" "a[b" 0 4096 14)
+  (host "bracket-close" "a]b" 0 4096 14)
+  (host "at-sign" "a@b" 0 4096 14)
+  (host "slash" "a/b" 0 4096 14)
+  (host "question" "a?b" 0 4096 14)
+  (host "hash" "a#b" 0 4096 14)
+  (host "backslash" "a\\b" 0 4096 14)
+  (host "del" (cat "a" (bytes-byte 127) "b") 0 4096 14)
+  (host "non-ascii" (cat "a" (bytes-byte 195) (bytes-byte 169) "b") 0 4096 14)
+  (host "control" (cat "a" (bytes-byte 1) "b") 0 4096 14)
+  (host "inner-space" "a b" 0 4096 14)
+  (host "ipv4" "1.2.3.4" 0 4096 14)
+  (host "ipv4-zeros" "0.0.0.0" 0 4096 14)
+  (host "ipv4-max" "255.255.255.255" 0 4096 14)
+  (host "ipv4-past" "256.1.1.1" 0 4096 14)
+  (host "ipv4-past-last" "1.1.1.256" 0 4096 14)
+  (host "ipv4-leading-zero" "01.2.3.4" 0 4096 14)
+  (host "ipv4-three" "1.2.3" 0 4096 14)
+  (host "ipv4-five" "1.2.3.4.5" 0 4096 14)
+  (host "numeric-dns" "999.example" 0 4096 14)
+  (host "hex-final" "0x" 0 4096 14)
+  (host "hex-final-dotted" "a.0x1f" 0 4096 14)
+  (host "hex-nonhex" "0xgg" 0 4096 14)
+  (host "hex-upper" "a.0XAB" 0 4096 14)
+  (host "decimal-final" "a.123" 0 4096 14)
+  (host "bare-number" "123" 0 4096 14)
+  (host "ipv4-dot" "1.2.3.4." 4 4096 14)
+  (host "ipv4-forbidden" "1.2.3.4" 8 4096 14)
+  (host "ipv4-port" "1.2.3.4:8080" 0 4096 14))
+
+;; Bracketed IPv6 shapes, IPv4 tails and zone identifiers.
+(def- v6 () -> nil !io
+  (host "v6-unspecified" "[::]" 0 4096 14)
+  (host "v6-loopback" "[::1]" 0 4096 14)
+  (host "v6-tail-dc" "[1::]" 0 4096 14)
+  (host "v6-full" "[1:2:3:4:5:6:7:8]" 0 4096 14)
+  (host "v6-seven" "[1:2:3:4:5:6:7]" 0 4096 14)
+  (host "v6-nine" "[1:2:3:4:5:6:7:8:9]" 0 4096 14)
+  (host "v6-dc-eight" "[1:2:3:4:5:6:7::8]" 0 4096 14)
+  (host "v6-dc-seven" "[1:2:3:4:5:6::8]" 0 4096 14)
+  (host "v6-double-dc" "[1::2::3]" 0 4096 14)
+  (host "v6-single-lead" "[:1:2:3:4:5:6:7]" 0 4096 14)
+  (host "v6-single-tail" "[1:2:3:4:5:6:7:]" 0 4096 14)
+  (host "v6-group-five" "[12345::]" 0 4096 14)
+  (host "v6-group-four" "[abcd:EF01::9]" 0 4096 14)
+  (host "v6-bad-hex" "[g::]" 0 4096 14)
+  (host "v6-v4-tail" "[::ffff:1.2.3.4]" 0 4096 14)
+  (host "v6-v4-full" "[1:2:3:4:5:6:1.2.3.4]" 0 4096 14)
+  (host "v6-v4-past" "[::ffff:1.2.3.256]" 0 4096 14)
+  (host "v6-v4-leading-zero" "[::ffff:01.2.3.4]" 0 4096 14)
+  (host "v6-v4-zero-in-tail" "[::ffff:1.02.3.4]" 0 4096 14)
+  (host "v6-v4-short" "[::ffff:1.2.3]" 0 4096 14)
+  (host "v6-v4-long" "[::ffff:1.2.3.4.5]" 0 4096 14)
+  (host "v6-v4-too-many" "[1:2:3:4:5:6:7:1.2.3.4]" 0 4096 14)
+  (host "v6-missing-close" "[::1" 0 4096 14)
+  (host "v6-junk-after" "[::1]x" 0 4096 14)
+  (host "v6-at-after" "[::1]@" 0 4096 14)
+  (host "v6-forbidden" "[::1]" 8 4096 14)
+  (host "v6-port" "[2001:DB8::A]:443" 0 4096 14)
+  (host "zone" "[fe80::1%25en0]" 32 4096 14)
+  (host "zone-case" "[fe80::1%25EN0.x_y~z-9]" 32 4096 14)
+  (host "zone-off" "[fe80::1%25en0]" 0 4096 14)
+  (host "zone-empty" "[::1%25]" 32 4096 14)
+  (host "zone-63" (cat "[::1%25" (obs/repeat-text "e" 63 (strbuf-new 0)) "]") 32 4096 14)
+  (host "zone-64" (cat "[::1%25" (obs/repeat-text "e" 64 (strbuf-new 0)) "]") 32 4096 14)
+  (host "zone-short-marker" "[::1%2" 32 4096 14)
+  (host "zone-bad-marker" "[::1%@25a]" 32 4096 14)
+  (host "zone-bad-second" "[::1%24a]" 32 4096 14)
+  (host "zone-bad-char" "[::1%25a*b]" 32 4096 14)
+  (host "zone-port" "[fe80::1%25en0]:80" 32 4096 14))
+
+;; Ports, optional whitespace and suffix refusals.
+(def- ports () -> nil !io
+  (host "port-plain" "a:80" 0 4096 14)
+  (host "port-zero-off" "a:0" 0 4096 14)
+  (host "port-zero-on" "a:0" 2 4096 14)
+  (host "port-double-zero" "a:00" 2 4096 14)
+  (host "port-leading-zero" "a:080" 0 4096 14)
+  (host "port-empty-off" "a:" 0 4096 14)
+  (host "port-empty-on" "a:" 1 4096 14)
+  (host "port-junk" "a:80x" 0 4096 14)
+  (host "port-at" "a:@" 0 4096 14)
+  (host "port-colon" "a:80:90" 0 4096 14)
+  (host "port-dot-host" "a.com.:80" 4 4096 14)
+  (host "ows-around" " \tExAmPle.com:80\t " 16 4096 14)
+  (host "ows-lead-only" "  a" 16 4096 14)
+  (host "ows-tail-only" "a\t" 16 4096 14)
+  (host "ows-off-lead" " a" 0 4096 14)
+  (host "ows-off-tail" "a " 0 4096 14)
+  (host "ows-inner" "a b" 16 4096 14)
+  (host "ows-only" " \t " 16 4096 14)
+  (host "ows-suffix-junk" "a \t x" 16 4096 14)
+  (host "ows-empty-port" " a: " 17 4096 14)
+  (host "ows-v6" " [::1]:80 " 16 4096 14)
+  (host "tab-inner" "a\tb" 16 4096 14)
+  (host "crlf" "a\r\n" 16 4096 14))
+
+;; Canonical emission, default-port omission and room checks.
+(def- writers () -> nil !io
+  (host-emit "emit-case" "ExAmPlE.CoM:8080" 0 4096 40 5)
+  (host-emit "emit-ows" " \tAb.Cd:80\t " 16 4096 40 5)
+  (host-emit "emit-zone-case" "[FE80::A%25En0]:80" 32 4096 48 5)
+  (host-emit "emit-empty-port" "Ab:" 1 4096 40 5)
+  (host-emit "emit-dot" "Ab.Com." 4 4096 40 5)
+  (host-emit "emit-ows-exact" " aB " 16 4096 7 5)
+  (host-emit "emit-ows-one-short" " aB " 16 4096 6 5)
+  (host-emit "emit-ows-roomy" " aB " 16 4096 9 5)
+  (host-emit "emit-plain-short" "aBcD" 0 4096 8 5)
+  (host-emit "emit-invalid" "a_b" 0 4096 40 5)
+  (host-emit "emit-over-len" "abcd" 0 3 40 5)
+  (host-emit "emit-wp-past" "ab" 0 4096 8 9)
+  (host-emit "emit-wp-negative" "ab" 0 4096 8 -1)
+  (host-emit "emit-wp-zero" "AB:1" 0 4096 8 0)
+  (host-emit-default "default-omitted" "Ab.Com:80" 0 4096 80 40 5)
+  (host-emit-default "default-kept" "Ab.Com:80" 0 4096 81 40 5)
+  (host-emit-default "default-empty-port" "Ab:" 1 4096 80 40 5)
+  (host-emit-default "default-zero" "Ab:0" 2 4096 0 40 5)
+  (host-emit-default "default-no-port" "Ab.Com" 0 4096 80 40 5)
+  (host-emit-default "default-max" "Ab:65535" 0 4096 65535 40 5)
+  (host-emit-default "default-past" "Ab:80" 0 4096 65536 40 5)
+  (host-emit-default "default-negative" "Ab:80" 0 4096 -1 40 5)
+  (host-emit-default "default-v6" "[::A]:443" 0 4096 443 40 5)
+  (host-emit-default "default-exact" "Ab:80" 0 4096 80 7 5)
+  (host-emit-default "default-one-short" "Ab:80" 0 4096 80 6 5))
+
+;; Validated textual equivalence for both spans.
+(def- equality () -> nil !io
+  (host-eq "eq-case" "EXAMPLE.Com:80" "example.com:80" 0 4096)
+  (host-eq "eq-v6-case" "[2001:DB8::A]:443" "[2001:db8::a]:443" 0 4096)
+  (host-eq "eq-ows" " \tA.com \t" "a.COM" 16 4096)
+  (host-eq "eq-different" "a.com" "a.con" 0 4096)
+  (host-eq "eq-longer" "a.com" "a.comm" 0 4096)
+  (host-eq "eq-port-value" "a:80" "a:81" 0 4096)
+  (host-eq "eq-port-presence" "a:80" "a" 0 4096)
+  (host-eq "eq-empty-vs-absent" "a:" "a" 1 4096)
+  (host-eq "eq-empty-both" "A:" "a:" 1 4096)
+  (host-eq "eq-zone-case" "[fe80::1%25EN0]" "[fe80::1%25en0]" 32 4096)
+  (host-eq "eq-zone-same" "[FE80::1%25EN0]" "[fe80::1%25EN0]" 32 4096)
+  (host-eq "eq-v6-textual" "[::1]" "[0::1]" 0 4096)
+  (host-eq "eq-dot" "a.com." "a.com" 4 4096)
+  (host-eq "eq-invalid-left" "a_b" "a_b" 0 4096)
+  (host-eq "eq-invalid-right" "ab" "a_b" 0 4096)
+  (host-eq "eq-kind" "1.2.3.4" "[::1]" 0 4096))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (limits)
+  (names)
+  (v6)
+  (ports)
+  (writers)
+  (equality)
+  (print "complete")
+  0)
