@@ -293,6 +293,18 @@
               (res/Err (s/DwErrIo (cat "cannot open directory for reading: " dir)))
               (let ((_c (fd-close dfd))) (safe-readdir dir))))))))
 
+  ;; A lock file of an earlier version has 0644, so anybody who can read it can take its lock and block the writers. Those who may
+  ;; write it keep that right, and the read right that goes with it; the read right of the others goes. Only the owner of the file
+  ;; can change it, so for anyone else nothing happens.
+  (def- tighten-lock ((fd i64)) -> i64 (!fs !fs-ro)
+    (let ((st (fd-fstat fd)))
+      (if (vecp st)
+        (let* ((m (fxand (at st 3) 511))
+               (keep (fxor 384 (fxor (if (fx= (fxand m 16) 0) 0 48) (if (fx= (fxand m 2) 0) 0 6))))
+               (want (fxand m keep)))
+          (if (fx= want m) 0 (fd-fchmod fd want)))
+        0)))
+
   ;; Acquire M2 kernel flock (op=1 LOCK_SH, op=2 LOCK_EX) on regular lock-path, rejecting FIFOs/symlinks/dirs before & after open.
   (def- acquire-flock-op ((lock-path str) (op i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
     (match (safe-lstat-reg-p lock-path)
@@ -309,7 +321,7 @@
             (match (safe-lstat-reg-p lock-path)
               ((res/Err e) (let ((_ (fd-close fd))) (res/Err e)))
               ((res/Ok 1)
-               (if (fx< (fd-flock fd op) 0)
+               (if (fx< (let ((_t (tighten-lock fd))) (fd-flock fd op)) 0)
                  (let ((_ (fd-close fd)))
                    (res/Err (if (fx= op 2)
                               (s/DwErrLocked (cat "flock LOCK_EX failed: " lock-path))

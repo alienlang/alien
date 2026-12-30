@@ -325,7 +325,9 @@ them need the new rights.
   than everybody has: next to files with `0640` a new one is `0600`, next to `0664` it is `0644`, in every directory. To share a
   table with a group alone, give the rights again after each commit and flush. This also concerns a table that was made under
   the umask `0027`: its first files are `0640`, and those of the next commit `0600`.
-- **Locks:** lock and lease files are always `0600`. They hold no data, and only their owner could use them before too.
+- **Locks:** lock and lease files are made `0600`. They hold no data. Earlier versions made lock files `0644`, and whoever can
+  read such a file can hold its lock and block the writers, so the next use by its owner takes that read right away. A lock file
+  that a group or others may write keeps their rights: to share a table with writers, `chmod` the lock files too.
 - **Windows** has no such rights. There the access list of the directory decides.
 - **Size:** a file of more than 64 MiB can't be one of a table and is refused with an error.
 

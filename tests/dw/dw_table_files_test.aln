@@ -72,7 +72,9 @@
 (def modes () -> i64 (!io !fs !fs-ro !try)
   (let* ((ar (reverse (cli-args))) (shown (fx- 511 (digits (car ar) 0 0))) (w (cadr ar))) (progn (print (if (each-mode w shown (list 384 388 400 416 420 432 436 438 292) 0) "ALL AS WANTED" "NOT AS WANTED")) 0)))
 (def- umasks ((w str)) -> bool (!io !fs-ro !exec)
-  (all-ok (umask-list w (list "0000" "0002" "0022" "0027" "0077"))))
+  (if (null (sys-stat "/proc/self/exe"))
+    (progn (print "[SKIP] rights under other umasks: no /proc/self/exe to start this program again") t)
+    (all-ok (umask-list w (list "0000" "0002" "0022" "0027" "0077")))))
 (def- umask-list ((w str) (names (list str))) -> (list bool) (!io !fs-ro !exec)
   (if (null names) nil
     (let* ((u (car names)) (r (sys-exec (list "/bin/sh" "-c" (cat "umask " u " && mkdir -p \"$2/" u "\" && exec \"$1\" --call modes -- \"$2/" u "\" " u) "sh" (sys-readlink "/proc/self/exe") w) "")) (out (str (at r 1)))
@@ -117,6 +119,12 @@
          (w1 (cat w "/m1")) (_t (table w1 (f/LOCK-MODE-M1))) (_l (write-file (cat w1 "/.create.lock") "")) (e (error-of (ds/dw-create-table! w1 "u" (schema) (f/LOCK-MODE-M1)))))
     (chk "a raise under a kernel lock gives it back, and a held creation lock names its own way out" (and (eq (at r 0) 'err) (has-p (str (at r 1)) "from the body") (free-p (cat d "/.commit.flock")) (has-p e "dw-break-create-lock!")))))
 
+;; Lock files of an earlier version have 0644. The next use takes the read right from those who may not write; who may write keeps it.
+(def- old-lock ((w str) (m i64) (want i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (l (th/ok-or-err (ds/dw-acquire-reader-lease d 2))) (_r (ds/dw-release-reader-lease l)) (_v (th/ok-or-err (ds/dw-vacuum-online! d 5)))
+         (ps (list (cat w "/.create.flock") (cat d "/.commit.flock") (cat d "/leases/.gate.flock"))) (_s (set-all ps m)) (_c (commit w d (f/LOCK-MODE-M2) 2)) (_u (th/ok-or-err (ds/dw-create-table! w "u" (schema) (f/LOCK-MODE-M2)))) (_w (th/ok-or-err (ds/dw-vacuum-online! d 5))))
+    (chk (cat "lock files with " (str m) " get " (str want) " at their next use (rights in decimal)") (new-have-p ps nil want 0))))
+
 ;; A file of more than 64 MiB, as much as a string holds: an error everywhere, and the vacuum gives both locks back.
 (def- grow ((p str) (n i64)) -> i64 !fs (let* ((fd (fd-open p 1 384)) (r (fd-ftruncate fd n)) (_c (fd-close fd))) r))
 (def- large ((w str) (n i64) (part str)) -> bool (!io !fs !fs-ro !try)
@@ -142,6 +150,7 @@
          (b (or (not usual) (all-ok (list (in-dir "0644" (lambda ((w str)) -> bool (like w m2 "0644" 420 493 420))) (in-dir "0666" (lambda ((w str)) -> bool (like w m2 "0666 gives 0644" 438 511 420))) (in-dir "0444" (lambda ((w str)) -> bool (like w m2 "0444, and its owner can write" 292 448 420)))
                                          ))))
          (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
-                          (in-dir "umasks" umasks) (in-dir "raised" raised) (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
+                          (in-dir "umasks" umasks) (in-dir "old lock 0644" (lambda ((w str)) -> bool (old-lock w 420 384))) (in-dir "old lock 0664" (lambda ((w str)) -> bool (old-lock w 436 432))) (in-dir "old lock 0666" (lambda ((w str)) -> bool (old-lock w 438 438)))
+                          (in-dir "raised" raised) (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
          (e (all-ok (list (in-dir "too large" (lambda ((w str)) -> bool (large w 67108865 "64 MiB"))) (in-dir "largest" (lambda ((w str)) -> bool (large w 67108864 "corrupt"))) (in-dir "far too large" (lambda ((w str)) -> bool (large w 209715200 "64 MiB")))))))
     (if (and a b d e) (progn (print "DW_TABLE_FILES_OK ALL_TESTS_PASSED") 0) (progn (print "DW_TABLE_FILES FAILED") 1))))
