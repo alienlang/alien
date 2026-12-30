@@ -39,7 +39,7 @@
         (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
         (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")
         (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
-        (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
+        (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
 
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
 (def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
@@ -411,8 +411,7 @@
 (def- native-oracle-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
-        "ext/ml_mobile/ampk_fenv.c"))
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
 ;; Compile each fresh oracle unit with its original ISA flags, including the I8MM tier.
 ;; Result binding and nonempty object checks are shared with the shipping compiler pool.

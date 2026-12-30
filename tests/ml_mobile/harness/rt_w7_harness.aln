@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/harness/rt_w7_harness.aln -- Pure-Alien Wave 7 native differential, hostile-fenv, and
 ;;; benchmark harness for Alien-native Q8_0 kernels (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12).
-;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv.c, and fenv_hostile.aln across
+;;; Links audited w7_lib_*.o (--lib), the AMPK tiers, ampk_fenv_call_s.als, and fenv_hostile.aln across
 ;;; hosted x86-64 (clang/gcc) and freestanding zero-libc AArch64 (qemu-aarch64).
 
 (import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))

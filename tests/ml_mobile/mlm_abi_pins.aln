@@ -455,7 +455,7 @@
           (FnTypes (list "ampk_exec_logit_rules") "int (*)(ampk_model *, uint32_t)")
           (FnTypes (list "ampk_run_par") "int (*)(const ampk_model *, uint32_t, ampk_par_task_fn, void *, int)")
           ;; Exact types of the floating-point-environment bracket and the shared reader and error helpers that
-          ;; ampk_run.c and ampk_wasm.c call by name. Only ampk_fenv_call is defined once in ampk_fenv.c; the
+          ;; ampk_run.c and ampk_wasm.c call by name. ampk_fenv_call is defined in runtime/ampk_fenv_call_s.als; the
           ;; fenv leaves define ampk_fenv_enter, ampk_fenv_leave and ampk_fenv_read, and the reader and error
           ;; helpers are static inline in ampk_rt_internal.h. A changed word width would otherwise link cleanly.
           (FnTypes (list "ampk_fenv_call") "int (*)(int (*)(void *), void *)")
@@ -728,7 +728,7 @@
                                    (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
                  (if linux (list "#ifdef __aarch64__\n#define MLM_ABI_AARCH64 1\n#else\n#define MLM_ABI_AARCH64 0\n#endif\n") nil))))
       (t
-      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_fenv.h" "ampk_rt_internal.h"))))
+      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h"))))
         (if (equal (probe-lang p) "c++")
           (append (cons "extern \"C\" {\n" hs) (list "}\n"))
           (append hs

@@ -83,7 +83,7 @@
         (list "test_wave3_amev_validation_c" "[PASS]")))
 
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
-;; callback frame ampk_fenv.c is compiled on its own, as in production.
+;; callback frame ampk_fenv_call_s.als is compiled as its own Typed Alien-S object, as in production.
 (def- mlm-srcs ((wd str)) -> (list str)
   (list "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
 
@@ -267,6 +267,7 @@
                      ((equal name "math") "ext/ml_mobile/ampk_math_e10_s.als")
                      ((equal name "fenv")
                       (cat "ext/ml_mobile/runtime/ampk_fenv_" (if (s/starts-with host "aarch64") "a64" "x64") "_s.als"))
+                     ((equal name "fenv_call") "ext/ml_mobile/runtime/ampk_fenv_call_s.als")
                      (t "ext/ml_mobile/ampk_sample_s.als")))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
@@ -275,7 +276,9 @@
                    (append (list "build/alien-run" "--lib-dir" "lib"
                                  (if (equal name "text") "ext/ml_mobile/text/build_text.aln" "ext/ml_mobile/build_scalar.aln")
                                  (car target) out) (cdr target))
-                   (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "--verify-ir")
+                   (append (list "build/alien" "--alien-s"
+                                 (if (equal name "fenv_call") "--allow-extern-c" "--allow-fp-simd")
+                                 "--hidden" "--verify-ir")
                            (if (equal name "full_attn")
                              (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os"))
                            (list "--file" source "--out-obj" out "--target") target)))
@@ -292,7 +295,7 @@
 
 ;; Runtime harnesses include the full set of FP/SIMD leaves.
 (def- mlm-fp-names () -> (list str)
-  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn" "fenv"))
+  (list "scalar" "math" "sample" "vision" "speech" "text" "full_attn" "fenv" "fenv_call"))
 
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
@@ -581,11 +584,6 @@
     (list (touch-abi-spec t0)
           (vec (cat (tier-name t0) " stage0_vm build")
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
-               nil nil 300)
-          (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (list "-c"
-                   "ext/ml_mobile/ampk_fenv.c"
-                                                                                      "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_leaf_s.o") "lib/touch/am_core_leaf_s.aln"
                             (art wd t0 "am_core_leaf_s.o"))
@@ -1165,7 +1163,7 @@
                                                      (sh/path-join wd "mlm_ampk_whisper_s.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
                                                      (sh/path-join wd "mlm_ampk_run_s.o")
-                                                     (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
+                                                     (sh/path-join wd (cat "mlm_" stem ".o"))
                                                      (art wd t0 "ampk_tier_i8mm.o")
                                                      "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
        nil nil 300))
@@ -1219,10 +1217,9 @@
                        "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
-                                  (mlm-fp-objs wd (list "scalar" "math" "fenv"))
+                                  (mlm-fp-objs wd (list "scalar" "math" "fenv" "fenv_call"))
                                         (list (sh/path-join wd "mlm_cpu_tiers.o")
                                               (sh/path-join wd "mlm_rt_fenv_test.o")
-                                  (art wd t0 "ampk_fenv.o")
                                   (art wd t0 "ampk_tier_i8mm.o")
                                   "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)

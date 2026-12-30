@@ -74,25 +74,23 @@
         ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
          (skip "native tests with gcc: gcc is clang here (Apple), already covered by the clang runs"))
         (t
-        (let* ((obj (cat dir (cat "/fenv-" (cat name ".o")))) (bin (cat dir (cat "/fenv-test-" name)))
+        (let* ((bin (cat dir (cat "/fenv-test-" name)))
                (i8 (cat dir (cat "/i8mm-" (cat name ".o"))))
                (base (append (base-flags) (cons "-O2" (host-isa nil))))
-               (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj)))
-                   ""))
-               (c1b (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat
-                   "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c0))
+               (c1b (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (tc/host-isa-feat
+                   "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) ""))
                (has-al (not (equal tgt "")))
-               (flink (append (append e10s (list i8 obj fobj)) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
+               (flink (append (append e10s (list i8 fobj)) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
                (c2 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at fac 0) 0)) fac)
                      (t (sh/exec-cmd (cons cc (append base (append (native-units) (cons (tc/fenv-obj hostile-src tgt dir)
                          flink)))) ""))))
                (gbin (cat dir (cat "/guard-test-" name)))
-               (glink (append (append e10s (list i8 obj gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
+               (glink (append (append e10s (list i8 gobj)) (append (tc/host-link-libs) (list "-lm" "-o" gbin))))
                (gsrcs (append (native-units) (append tier-in glink)))
                (c4 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at gac 0) 0)) gac)
                      (t (sh/exec-cmd (cons cc (append base gsrcs)) ""))))
                (dbin (cat dir (cat "/dispatch-test-" name)))
-               (dlink (append (append e10s (list i8 obj dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
+               (dlink (append (append e10s (list i8 dobj)) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
                (c3 (cond ((not has-al) (vec 0 "" "")) ((not (fx= (at c1b 0) 0)) c1b) ((not (fx= (at dac 0) 0)) dac)
                      (t (let ((da (append (native-units) (append tier-in dlink))))
                           (sh/exec-cmd (cons cc (append base da)) ""))))))
@@ -142,15 +140,13 @@
       (!io !fs-ro !exec)
     (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector")
         extra))
-           (fenv (cat bin "-fenv.o")) (i8 (cat bin "-i8mm.o"))
-           (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
-               "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
-           (c3 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
+           (i8 (cat bin "-i8mm.o"))
+           (c3 (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu"
                "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector") (append extra (list "-c"
-               "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "") c1))
+               "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) ""))
            (e10a (cdr (tc/build-e10-leaves "aarch64-none" "scalar" (sh/dirname bin))))
            (tail (append e10a (tc/nolibc-objs mem-src io-src (sh/dirname bin))
-                         (list aln-o i8 fenv "-o" bin)))
+                         (list aln-o i8 "-o" bin)))
            (srcs (append (cons "-nostdlib" (cons "-static" (cons (cat "--ld-path=" lld) (native-units))))
                          (append mains tail))))
       (if (not (fx= (at c3 0) 0)) c3

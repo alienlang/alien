@@ -191,18 +191,13 @@
             (cons 0 obj)
             (progn (print-err (cat "[FAIL] rt_speech_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
-  ;; Build the FP environment object and the I8MM tier object plus open_native_{fits,proc}.o; returns list or nil.
+  ;; Build the I8MM tier object plus open_native_{fits,proc}.o; returns list or nil.
   (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (shared str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
-    (let* ((fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
-           (i8 (cat dir (cat "/i8_" (cat tag ".o"))))
-           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv))) ""))
-           (c2 (if (fx= (at c0 0) 0)
-                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
-                 c0)))
+    (let* ((i8 (cat dir (cat "/i8_" (cat tag ".o"))))
+           (c2 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")))
       (if (fx= (at c2 0) 0)
         (append (tc/open-native-objs shared)
-                (list i8 fenv (tc/counters-path shared) (cat shared "/fenv_hostile.aln-" (tc/host-alien-target) ".o")))
+                (list i8 (tc/counters-path shared) (cat shared "/fenv_hostile.aln-" (tc/host-alien-target) ".o")))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
   ;; Each build variant keeps its own objects. The pool separately supplies each compiler's TMPDIR.
