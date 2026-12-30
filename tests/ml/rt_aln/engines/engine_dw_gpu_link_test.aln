@@ -22,8 +22,10 @@
 ;; Fails the test with msg unless ok holds.
 (def- chk ((msg str) (ok bool)) -> bool (if ok t (error (cat "engine_dw_gpu_link_test FAIL: " msg))))
 
-;; Driver state: next handle, live objects made and released, calls, time of the last call and bytes of PTX loaded.
-(struct Tap (next int) (made i64) (gone i64) (calls i64) (last int) (ptx i64))
+;; Driver state: next handle, live objects made and released, calls, time of the last call, bytes of PTX loaded, and
+;; the address of a raw counter that the driver increments directly on each call. That counter lives outside the
+;; returned state, so discarding a returned state can't hide a call that already happened.
+(struct Tap (next int) (made i64) (gone i64) (calls i64) (last int) (ptx i64) (seen int))
 ;; Reply with a new handle. Handles are 4 GiB apart, so ranges of different blocks never meet.
 (def- fresh ((x Tap)) -> (pair o/DwRep Tap)
   (cons (o/make-dwrep 0 (tap-next x)) (tap-with-made (tap-with-next x (+ (tap-next x) 4294967296)) (fx+ (tap-made x) 1))))
@@ -33,9 +35,10 @@
 (def- freed ((x Tap)) -> (pair o/DwRep Tap) (plain nil (tap-with-gone x (fx+ (tap-gone x) 1))))
 ;; A driver whose operations read the clock, which is a real effect. It has one sm_80 device and runs no kernels: every
 ;; count that a kernel would write reads 3.
-(impl (o/DwDriver Tap !io)
-  ;; Performs one operation.
-  (def dw-exec ((x0 Tap) (cmd o/DwCmd)) -> (pair o/DwRep Tap) !io
+(impl (o/DwDriver Tap (!io !ffi))
+  ;; Performs one operation, after recording the call in the raw counter.
+  (def dw-exec ((x0 Tap) (cmd o/DwCmd)) -> (pair o/DwRep Tap) (!io !ffi)
+    (ffi-write-i64 (tap-seen x0) 0 (fx+ (ffi-read-i64 (tap-seen x0) 0) 1))
     (let ((x (tap-with-last (tap-with-calls x0 (fx+ (tap-calls x0) 1)) (sys-time-ns))))
       (match cmd
         ((o/CuDevCount) (plain 1 x))
@@ -62,7 +65,7 @@
         (_ (plain nil x))))))
 
 ;; Loads and unloads each PTX text through the driver.
-(def- load-all ((d Tap) (xs (list str))) -> Tap !io
+(def- load-all ((d Tap) (xs (list str))) -> Tap (!io !ffi)
   (if (null xs)
     d
     (let* ((r (o/dw-exec d (o/CuModLoad (car xs)))) (m (o/dwrep-val (car r))))
@@ -70,10 +73,63 @@
 ;; True when every text is long enough for a PTX module with a kernel.
 (def- long-texts ((xs (list str))) -> bool (or (null xs) (and (fx> (len (car xs)) 1000) (long-texts (cdr xs)))))
 
+;; For each pair, the accepted command returns status 0 after the driver increments its raw counter once, and the
+;; refused command returns -1 with that counter unchanged. The driver writes the counter directly, outside the
+;; world returned by `run`, so dispatching a refused command and then discarding its returned world would still
+;; show here. The returned worlds' own call counts must agree too.
+(def- cmd-bound ((msg str) (c (o/DwCx Tap)) (good o/DwCmd) (bad o/DwCmd)) -> bool (!io !ffi)
+  (let* ((seen (tap-seen (o/dwcx-world c))) (n (ffi-read-i64 seen 0)) (w (tap-calls (o/dwcx-world c)))
+         (a (o/run good c)) (mid (ffi-read-i64 seen 0)) (b (o/run bad c)) (end (ffi-read-i64 seen 0)))
+    (chk msg (and (fx= (o/dwcx-st a) 0) (fx= mid (fx+ n 1)) (fx= (tap-calls (o/dwcx-world a)) (fx+ w 1))
+                  (fx= (o/dwcx-st b) -1) (fx= end mid) (fx= (tap-calls (o/dwcx-world b)) w) (null (o/dwcx-val b))))))
+
+;; These are validation checks on commands routed through `run`. The existing DW mock suite exercises the accepted
+;; span, 2D source, and pinned-store endpoints; these link rows add the driver's raw call counter, the exact 2D
+;; source edge, the inclusive launch caps and the occupancy floor.
+(def- test-cmd-bounds ((rt (g/DwRt Tap)) (h int)) -> bool (!io !ffi)
+  (let* ((e (g/dw-gpu-engine rt h)) (v (u8-vec-make 64 0)))
+    (if (null e)
+      (chk "command bounds need a live engine" nil)
+      (let ((c (o/dw-cx (g/dwrt-world rt) e (p/dw-gate-new))))
+        (progn
+          (cmd-bound "launch gx cap 2147483647" c (o/CuLaunch 1 2147483647 1 256 0 1 nil)
+                     (o/CuLaunch 1 2147483648 1 256 0 1 nil))
+          (cmd-bound "launch gy cap 65535" c (o/CuLaunch 1 1 65535 256 0 1 nil)
+                     (o/CuLaunch 1 1 65536 256 0 1 nil))
+          (cmd-bound "launch bx cap 1024" c (o/CuLaunch 1 1 1 1024 0 1 nil)
+                     (o/CuLaunch 1 1 1 1025 0 1 nil))
+          ;; Eight bytes ending exactly at 2^64 don't wrap; a ninth would.
+          (cmd-bound "span ending at 2^64" c (o/CuMemset 18446744073709551608 0 8 1)
+                     (o/CuMemset 18446744073709551608 0 9 1))
+          ;; Four 16-byte rows at pitch 16 consume the 64-byte source exactly. The same 64-byte extent against a
+          ;; 63-byte source is one byte too far, which a fifth row (80 bytes) can't show on its own.
+          (cmd-bound "2D copy fills source" c (o/CuHtoD2D 4096 16 v 16 16 4 1)
+                     (o/CuHtoD2D 4096 16 v 16 16 5 1))
+          (cmd-bound "2D copy one byte past source" c (o/CuHtoD2D 4096 16 v 16 16 4 1)
+                     (o/CuHtoD2D 4096 16 (u8-vec-make 63 0) 16 16 4 1))
+          (cmd-bound "pinned store to source end" c (o/PinStore 4096 v 60 4) (o/PinStore 4096 v 60 5))
+          (cmd-bound "occupancy needs a thread" c (o/CuOccupancy 1 1 0) (o/CuOccupancy 1 0 0)))))))
+
+;; The IVF helper compares an index with 32 padded rows against derived capacities of 32 and 31, and the flat
+;; graph helper checks entry 1 versus entry 2 for a two-node graph.
+(def- test-index-bounds () -> bool
+  (let* ((cfg (p/dw-cfg-preset-hybrid))
+         (offs (u8-vec-set-u32 (u8-vec-make 8 0) 4 32))
+         (lens (u8-vec-set-u32 (u8-vec-make 4 0) 0 1))
+         (ivf (p/make-dwivfindex 1 1 0 0 0 (u8-vec-make 16 0) (u8-vec-make 4096 0) offs lens
+                                 (u8-vec-make 32 0) (u8-vec-make 128 0)))
+         (adj (u8-vec-make 256 0)))
+    (progn
+      (chk "IVF padded rows at cap"
+           (and (p/dw-ivf-index-ok ivf cfg 1 4) (not (p/dw-ivf-index-ok ivf cfg 0 4))))
+      (chk "flat graph entry is last node"
+           (and (p/dw-graph-index-ok (p/make-dwgraphindex 32 0 0 0 1 adj nil nil nil nil nil) cfg 2)
+                (not (p/dw-graph-index-ok (p/make-dwgraphindex 32 0 0 0 2 adj nil nil nil nil nil) cfg 2)))))))
+
 ;; Runs the engine and the emitters over one driver.
-(def xa-cli-main () -> i64 !io
+(def xa-cli-main () -> i64 (!io !ffi)
   (let* ((texts (list (ea/emit-ann-ptx) (ec/emit-cuda-cast-ptx) (es/emit-dw-stream-ptx)))
-         (d0 (make-tap 13835058055282163712 0 0 0 0 0))
+         (seen (ffi-alloc-buf 8)) (d0 (make-tap 13835058055282163712 0 0 0 0 0 seen))
          (d1 (load-all d0 texts)) (r0 (g/dw-gpu-create (g/dw-gpu-rt d1) (p/dw-cfg-rel 0 2 100 4 1 4 9 (list 9))))
          (h (g/dwrt-out r0))
          (r1 (g/dw-gpu-col-upload r0 h 0 (u8-vec-make 40 1) nil 10 1))
@@ -85,9 +141,12 @@
            (chk "upload" (fx= (g/dwrt-rc r1) 0))
            (chk "filter" (and (fx= (g/dwrt-rc r2) 0) (equal (g/dwrt-out r2) 3)))
            (chk "metrics" (and (not (null m)) (f64= (o/dwmet-gpu-ms m) 0.5)))
+           (test-cmd-bounds r2 h)
+           (test-index-bounds)
            (chk "destroy" (fx= (g/dwrt-rc r3) 0))
            (chk "every object released" (and (fx> (tap-made x) 40) (fx= (tap-made x) (tap-gone x))))
            (chk "engine modules loaded" (fx> (tap-ptx x) (fx+ (tap-ptx d1) 100000)))
            (chk "effects" (and (fx> (tap-calls x) 500) (> (tap-last x) 0)))
+           (ffi-free-buf seen 8)
            (print "engine_dw_gpu_link_test: PASS")
            0)))

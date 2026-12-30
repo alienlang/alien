@@ -7,6 +7,7 @@
 (import p3_dw_gpu_gate_z_cases :as gz)
 
 (extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
 
 ;; Builds O1.so and O2.so in a private directory and prints its name. -nostdlib with -z defs refuses any outside symbol.
 (def- build-script () -> str
@@ -17,8 +18,79 @@ for o in O1 O2; do
 done
 trap - EXIT; printf %s \"$d\"")
 
+;; Fails the suite unless got equals want.
+(def- same! ((label str) (want str) (got str)) -> i64
+  (if (equal want got) 0 (error (cat "Gate Z kernel FAIL: " label ": want " want " got " got))))
+;; Address of an entry point.
+(def- entry! ((l int) (f str)) -> int !ffi
+  (let ((p (dl-sym l f))) (if (= p 0) (error (cat "Gate Z kernel FAIL: no " f)) p)))
+;; Calls an entry point on the 256-byte state slice with 0 to 3 more arguments.
+(def- b0 ((l int) (f str) (st i64)) -> i64 !ffi (call-c-fn (c-fn (i64 i64) -> i64) (entry! l f) st 256))
+(def- b1 ((l int) (f str) (st i64) (a i64)) -> i64 !ffi (call-c-fn (c-fn (i64 i64 i64) -> i64) (entry! l f) st 256 a))
+(def- b2 ((l int) (f str) (st i64) (a i64) (b i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (entry! l f) st 256 a b))
+(def- b3 ((l int) (f str) (st i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64) -> i64) (entry! l f) st 256 a b c))
+;; State words i to n - 1 as text, each after a space.
+(def- bwords ((l int) (st i64) (i i64) (n i64)) -> str !ffi
+  (if (fx>= i n) "" (cat " " (str (b1 l "dw_gz_get" st i)) (bwords l st (fx+ i 1) n))))
+
+;; Check stores at state word 31 versus 32 and releases at both bounds of the buffer pool.
+;; The canary past the slice only confirms a refused word-32 store left it
+;; alone, because the slice's own bounds check would stop an unguarded
+;; store before it got there.
+(def- bounds! ((l int)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf 320)) (st (fx+ buf 8)) (r (fx+ st 272)))
+    (ffi-memset buf 0 320)
+    (ffi-write-i64 st 248 44)
+    (ffi-write-i64 st 256 12345)
+    (b2 l "dw_gz_set" st 31 77)
+    (b2 l "dw_gz_set" st 32 99)
+    (same! "last state word" "77 0 12345"
+           (cat (str (b1 l "dw_gz_get" st 31)) " " (str (b1 l "dw_gz_get" st 32)) " " (str (ffi-read-i64 st 256))))
+    ;; Arming with 2 must set the armed flag and clear both counters.
+    (b2 l "dw_gz_set" st 1 5)
+    (b2 l "dw_gz_set" st 2 6)
+    (b1 l "dw_gz_arm" st 2)
+    (same! "arming with 2 clears counters" " 1 0 0" (bwords l st 0 3))
+    ;; A host note with re-entry flag -1 must not count.
+    (same! "re-entrant host note" "0 1 0 0"
+           (cat (str (b3 l "dw_gz_note_host" st 4096 8 -1)) (bwords l st 0 3)))
+    (same! "host note after it" "1 1 1 0"
+           (cat (str (b3 l "dw_gz_note_host" st 4096 8 0)) (bwords l st 0 3)))
+    (b1 l "dw_gz_arm" st 0)
+    (same! "buffer pool fills" "0123"
+           (cat (str (b0 l "dw_gz_cbuf_req" st)) (str (b0 l "dw_gz_cbuf_req" st))
+                (str (b0 l "dw_gz_cbuf_req" st)) (str (b0 l "dw_gz_cbuf_req" st))))
+    ;; Words 23 and 28 flank the pool flags at 24..27. An unguarded
+    ;; release of -1 would zero word 23, and one of 4 would zero word 28,
+    ;; so sentinels there are what actually see a missing guard. The pool
+    ;; staying full isn't enough, because neither stray zero frees a buffer.
+    (b2 l "dw_gz_set" st 23 9023)
+    (b2 l "dw_gz_set" st 28 9028)
+    (b2 l "dw_gz_cbuf_done" st 4 12)
+    (same! "buffer 4 isn't in the pool" "-1 1 9023 9028"
+           (cat (str (b0 l "dw_gz_cbuf_req" st)) (bwords l st 7 8) (bwords l st 23 24) (bwords l st 28 29)))
+    (b2 l "dw_gz_cbuf_done" st -1 12)
+    (same! "buffer -1 isn't in the pool" "-1 2 9023 9028"
+           (cat (str (b0 l "dw_gz_cbuf_req" st)) (bwords l st 7 8) (bwords l st 23 24) (bwords l st 28 29)))
+    (b2 l "dw_gz_cbuf_done" st 3 12)
+    (same! "last buffer comes back" "3" (str (b0 l "dw_gz_cbuf_req" st)))
+    (b2 l "dw_gz_cbuf_done" st 0 12)
+    (same! "first buffer comes back" "0" (str (b0 l "dw_gz_cbuf_req" st)))
+    ;; Only operation 1 of a MEMORY2 record is an allocation.
+    (b2 l "dw_gz_set" st 3 1)
+    (ffi-write-i32 r 0 49)
+    (ffi-write-i32 r 4 0)
+    (same! "record operation 0" "0 0" (cat (str (b2 l "dw_gz_rec" st r 8)) (bwords l st 6 7)))
+    (ffi-write-i32 r 4 1)
+    (same! "record operation 1" "1 1" (cat (str (b2 l "dw_gz_rec" st r 8)) (bwords l st 6 7)))
+    (ffi-free-buf buf 320)
+    0))
+
 ;; Checks one loaded build.
-(def- check! ((l int)) -> i64 !ffi (if (= l 0) (error "Gate Z kernel FAIL: load") (gz/gate-cases! l)))
+(def- check! ((l int)) -> i64 !ffi
+  (if (= l 0) (error "Gate Z kernel FAIL: load") (progn (gz/gate-cases! l) (bounds! l))))
 
 ;; Loads both builds, removes their directory and checks each build.
 (def xa-cli-main () -> i64 (!io !exec !ffi)
