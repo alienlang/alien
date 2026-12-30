@@ -3,7 +3,7 @@
 ;;; kotlin, go, cpp and erlang output. `<<HH>>` is the raw byte 0xHH and `<<pN>>` is N letters
 ;;; p. After an intended renderer change, print fresh markers with
 ;;; `build/alien-run --lib-dir lib tests/tooling/tools_golden_test.aln --regen`.
-;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 1d29d5137d40 799e75d71355
+;;; @case exprs render 5263c90c54a8 9cdaaf022b9e ca4672d7b482 1d29d5137d40 799e75d71355
 (import base64 :as b64 :only (encode decode))
 (import hashing)
 (import (bad))
@@ -472,7 +472,7 @@ bare-symbol
 ;; Extern C.
 (extern-c "c_add" c-add (i64 i64) i64)
 (export-c "my_fn" noargs)
-;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 079b5907af80 bb37d57b49d7
+;;; @case more render 29820008d64b a3dc74db6a51 45775125bb2d 079b5907af80 bb37d57b49d7
 (extern-c c-add "c_add" ((a i64)) -> i64)
 (export-c "al_add" c-add ((a i64)) -> i64)
 (struct Q4 (a i64) (b i64) (c i64) (d i64))
@@ -759,7 +759,7 @@ bare-symbol
 (def slash2 (x) (list |mo/| |mo.sub/| |mo//x| |/| |fx/|))
 (def nils (x) (progn NIL 1))
 (def stray (x) (list 1e999 -1e999 1.0e308))
-;;; @case more2 render a9c06fd228e7 df8417814e07 48e48256dcf9 de54a900b91a 5a711c181756
+;;; @case more2 render 8381e2824c10 3b8373789148 48e48256dcf9 de54a900b91a 5a711c181756
 (data E3 (Na (f any)) Nb)
 (struct SI (n i64) (s str) (b (? bool)))
 (struct class (val any) (return i64))
@@ -910,7 +910,7 @@ bare-symbol
 (def use-multi ((d (dyn (Multi !io (= (Item) str) (= (Other) i64))))) -> str !io (nxt d))
 (def bare ((d (dyn Source))) -> i64 (read-val d 1))
 (def show-len ((f Fixed)) -> i64 (len (nxt f)))
-;;; @case more4 render a6f7e5ed69b3 247065f91f5d f3511b15e65c 6d3c2642572e 8db9e0fc2151
+;;; @case more4 render 4da6cc44f405 07f8f5834269 f3511b15e65c 6d3c2642572e 8db9e0fc2151
 (def long-call3 (x) (f 1000001 1000002 1000003 1000004 1000005 1000006 1000007 1000008 1000009
                       1000010 1000011 1000012 1000013 1000014 1000015 1000016))
 (def long-list3 (x) (list 1000001 1000002 1000003 1000004 1000005 1000006 1000007 1000008
@@ -922,7 +922,7 @@ bare-symbol
 (def and-call (x fd) (and (= x 0) (if (f x (null x) (null x)) 1 2)
                           (if (g x (null x) (null x)) (null x) (null x))))
 (def and-call2 (x fd) (if (f x (null x) (null x)) 1 2))
-;;; @case width render b717d87f4740 09d2b736e308 c7a5408de06e 59bec3b629e8 2c334c8032b8
+;;; @case width render c58773dc7a08 0aea2fc310b3 c7a5408de06e 59bec3b629e8 2c334c8032b8
 (def w-li-90 (x)
   (list
     "<<p90>>" 1))
@@ -1021,7 +1021,7 @@ bare-symbol
 (def loc (f64-ceil f64-trunc) (list (f64-ceil 1) (f64-trunc 2)))
 (module m (def f64-ceil (x) x)
   (def g (x) (list (f64-ceil x) (f64-floor x) (f64-trunc x) (f32-round x) f32-round)))
-;;; @case chain render 17fd31ac5d12 17f6746498de 409886f15674 295c24a12a45 015d0854e1cd
+;;; @case chain render d3ace0855ef6 d785c565184d 409886f15674 295c24a12a45 015d0854e1cd
 (def chain (x)
   (or (f x 0) (f x 1) (f x 2) (f x 3) (f x 4) (f x 5) (f x 6) (f x 7) (f x 8) (f x 9) (f x 10)
       (f x 11) (f x 12) (f x 13) (f x 14) (f x 15) (f x 16) (f x 17) (f x 18) (f x 19) (f x 20)
