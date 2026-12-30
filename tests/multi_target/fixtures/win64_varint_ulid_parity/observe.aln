@@ -1,0 +1,47 @@
+(module observe
+  (export row flag ints pack text)
+
+  ;; Print one named result.
+  (def row ((name str) (text str)) -> nil !io
+    (print (cat name "=" text)))
+
+  ;; Serialize a flag as one digit.
+  (def flag ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; Show each number of a vector, comma separated.
+  (def ints ((v &i64-vec)) -> str
+    (ints-from v 0 (strbuf-new 64)))
+
+  ;; Append the numbers from index i.
+  (def- ints-from ((v &i64-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (i64-vec-len v))
+      (strbuf-to-str out)
+      (ints-from v (fx+ i 1) (strbuf-push-str! out (cat (if (fx= i 0) "" ",") (str (i64-vec-ref v i)))))))
+
+  ;; Store the byte values after three foreign bytes.
+  (def pack ((bytes (list i64))) -> !u8-vec
+    (pack-from bytes 3 (u8-vec-make (fx+ 3 (length bytes)) 88)))
+
+  ;; Store the byte values from position i.
+  (def- pack-from ((bytes (list i64)) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (null bytes)
+      out
+      (pack-from (cdr bytes) (fx+ i 1) (u8-vec-set out i (car bytes)))))
+
+  ;; Hex digit for four bits.
+  (def- hex-digit ((v i64)) -> i64
+    (if (fx< v 10) (fx+ v 48) (fx+ v 87)))
+
+  ;; Show bytes from s to e as exact lowercase hex.
+  (def text ((b &u8-vec) (s i64) (e i64)) -> str
+    (text-from b s e (strbuf-new 64)))
+
+  ;; Append the bytes from s as two hex digits each.
+  (def- text-from ((b &u8-vec) (s i64) (e i64) (out !strbuf)) -> str
+    (if (fx>= s e)
+      (strbuf-to-str out)
+      (let ((c (u8-vec-ref b s)))
+        (text-from b (fx+ s 1) e
+          (strbuf-push-byte! (strbuf-push-byte! out (hex-digit (fxshr c 4))) (hex-digit (fxand c 15)))))))
+)

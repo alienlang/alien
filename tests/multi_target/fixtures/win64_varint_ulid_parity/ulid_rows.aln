@@ -1,0 +1,153 @@
+;;; Print metadata, defects and emitted bytes of the checked ULID codec.
+(import ulid_checked :as u)
+(import observe :as o)
+
+;; Copy a string after three foreign bytes.
+(def- from-str ((s str)) -> !u8-vec
+  (copy-loop s 0 3 (u8-vec-make (fx+ 3 (len s)) 88)))
+
+;; Store the string byte at position i.
+(def- copy-loop ((s str) (i i64) (at i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i (len s)) out (copy-loop s (fx+ i 1) at (u8-vec-set out (fx+ at i) (byte s i)))))
+
+;; Read one text span and show its ten slots, status and verdict.
+(def- span ((src str) (flags i64)) -> str
+  (let* ((b (from-str src)) (e (fx+ 3 (len src)))
+         (m (u/ulid-validate-into b 3 e flags (u/ulid-meta-new))))
+    (cat (o/ints m) " rc=" (str (u/ulid-validate b 3 e flags)) " ok=" (o/flag (u/ulid-valid? b 3 e flags)))))
+
+;; Print one text span.
+(def- ucase ((name str) (src str) (flags i64)) -> nil !io
+  (o/row name (span src flags)))
+
+;; Read one packed span and show its ten slots, status and verdict.
+(def- packed ((bytes (list i64)) (s i64) (e i64) (flags i64)) -> str
+  (let* ((b (o/pack bytes)) (m (u/ulid-validate-into b s e flags (u/ulid-meta-new))))
+    (cat (o/ints m) " rc=" (str (u/ulid-validate b s e flags)) " ok=" (o/flag (u/ulid-valid? b s e flags)))))
+
+;; Print one packed span.
+(def- pack-case ((name str) (bytes (list i64)) (s i64) (e i64) (flags i64)) -> nil !io
+  (o/row name (packed bytes s e flags)))
+
+;; Inspect one packed byte span.
+(def- inspect ((name str) (bytes (list i64)) (s i64) (e i64)) -> nil !io
+  (let* ((b (o/pack bytes)) (m (u/ulid-inspect-bytes-into b s e (u/ulid-meta-new))))
+    (o/row name (cat (o/ints m) " rc=" (str (u/ulid-meta-rc m))))))
+
+;; Compare two packed spans.
+(def- compare ((name str) (a (list i64)) (b (list i64))) -> nil !io
+  (o/row name (str (u/ulid-compare-bytes (o/pack a) 3 19 (o/pack b) 3 19))))
+
+;; Emit one text span into a dotted buffer and show bytes only.
+(def- emit-text ((name str) (src str) (flags i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((x (u/ulid-emit-canonical-into (u8-vec-make cap 46) wp (from-str src) 3 (fx+ 3 (len src)) flags)))
+    (o/row name (o/text x 0 cap))))
+
+;; Emit packed bytes into a dotted buffer and show bytes only.
+(def- emit-bytes ((name str) (bytes (list i64)) (wp i64) (cap i64)) -> nil !io
+  (let* (((out !u8-vec) (u8-vec-make cap 46)) ((x !u8-vec) (u/ulid-emit-from-bytes-into out wp (o/pack bytes) 3)))
+    (o/row name (o/text x 0 cap))))
+
+;; Emit parts into a dotted buffer and show bytes only.
+(def- emit-parts ((name str) (ts i64) (rh i64) (rl int) (wp i64) (cap i64)) -> nil !io
+  (let* (((out !u8-vec) (u8-vec-make cap 46)) ((x !u8-vec) (u/ulid-emit-from-parts-into out wp ts rh rl)))
+    (o/row name (o/text x 0 cap))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (o/row "flag-lower" (str (u/FLAG_ALLOW_LOWERCASE)))
+  (o/row "flag-alias" (str (u/FLAG_ALLOW_AMBIGUOUS_IL_O)))
+  (o/row "flag-hyphens" (str (u/FLAG_ALLOW_HYPHENS)))
+  (o/row "meta-new" (o/ints (u/ulid-meta-new)))
+  (o/row "wire-size" (str (u/ulid-wire-size)))
+  (o/row "messages" (cat (u/ulid-err-msg 0) "|" (u/ulid-err-msg -1) "|" (u/ulid-err-msg -2) "|" (u/ulid-err-msg -3) "|" (u/ulid-err-msg -4) "|" (u/ulid-err-msg 1) "|" (u/ulid-err-msg -5)))
+  (ucase "nil" "00000000000000000000000000" 0)
+  (ucase "max" "7ZZZZZZZZZZZZZZZZZZZZZZZZZ" 0)
+  (ucase "first-7" "70000000000000000000000000" 0)
+  (ucase "first-8" "80000000000000000000000000" 0)
+  (ucase "first-9" "90000000000000000000000000" 0)
+  (ucase "short-25" "0000000000000000000000000" 0)
+  (ucase "long-27" "000000000000000000000000000" 0)
+  (ucase "empty" "" 0)
+  (ucase "valid-mid" "01ARZ3NDEKTSV4RRFFQ69G5FAV" 0)
+  (ucase "lower-refused" "01arz3ndektsv4rrffq69g5fav" 0)
+  (ucase "lower-refused-f2" "01arz3ndektsv4rrffq69g5fav" 2)
+  (ucase "lower-refused-f4" "01arz3ndektsv4rrffq69g5fav" 4)
+  (ucase "lower-refused-f6" "01arz3ndektsv4rrffq69g5fav" 6)
+  (ucase "lower-allowed" "01arz3ndektsv4rrffq69g5fav" 1)
+  (ucase "alias-I-refused" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 0)
+  (ucase "alias-I-refused-f1" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 1)
+  (ucase "alias-I-refused-f4" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 4)
+  (ucase "alias-I-refused-f5" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 5)
+  (ucase "alias-I-allowed" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 2)
+  (ucase "alias-L-refused" "01ARZ3NDEKTSV4RRFFQ69G5FAL" 0)
+  (ucase "alias-L-refused-f1" "01ARZ3NDEKTSV4RRFFQ69G5FAL" 1)
+  (ucase "alias-L-refused-f4" "01ARZ3NDEKTSV4RRFFQ69G5FAL" 4)
+  (ucase "alias-L-refused-f5" "01ARZ3NDEKTSV4RRFFQ69G5FAL" 5)
+  (ucase "alias-L-allowed" "01ARZ3NDEKTSV4RRFFQ69G5FAL" 2)
+  (ucase "alias-O-refused" "01ARZ3NDEKTSV4RRFFQ69G5FAO" 0)
+  (ucase "alias-O-refused-f1" "01ARZ3NDEKTSV4RRFFQ69G5FAO" 1)
+  (ucase "alias-O-refused-f4" "01ARZ3NDEKTSV4RRFFQ69G5FAO" 4)
+  (ucase "alias-O-refused-f5" "01ARZ3NDEKTSV4RRFFQ69G5FAO" 5)
+  (ucase "alias-O-allowed" "01ARZ3NDEKTSV4RRFFQ69G5FAO" 2)
+  (ucase "alias-lower-o" "01ARZ3NDEKTSV4RRFFQ69G5FAo" 2)
+  (ucase "u-refused" "01ARZ3NDEKTSV4RRFFQ69G5FAU" 0)
+  (ucase "u-refused-f1" "01ARZ3NDEKTSV4RRFFQ69G5FAU" 1)
+  (ucase "u-refused-f2" "01ARZ3NDEKTSV4RRFFQ69G5FAU" 2)
+  (ucase "u-refused-f4" "01ARZ3NDEKTSV4RRFFQ69G5FAU" 4)
+  (ucase "u-refused-f5" "01ARZ3NDEKTSV4RRFFQ69G5FAU" 5)
+  (ucase "hyphens-refused" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 0)
+  (ucase "hyphens-refused-f1" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 1)
+  (ucase "hyphens-refused-f2" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 2)
+  (ucase "hyphens-refused-f3" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 3)
+  (ucase "hyphens-allowed" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 4)
+  (ucase "hyphens-allowed-f5" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 5)
+  (ucase "hyphens-allowed-f6" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 6)
+  (ucase "hyphens-many" "0-1-A-R-Z-3-N-D-E-K-T-S-V-4-R-R-F-F-Q-6-9-G-5-F-A-V" 4)
+  (ucase "flag3-alias-allowed" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 3)
+  (ucase "flag5-lower-hyph-allowed" "01ar-z3nd-ektsv4rrffq69g5fav" 5)
+  (ucase "flag6-alias-hyph-allowed" "01AR-Z3ND-EKTSV4RRFFQ69G5FAI" 6)
+  (ucase "all-flags" "01ar-z3nd-ektsv4rrffq69g5fai" 7)
+  (ucase "bad-flags-8" "00000000000000000000000000" 8)
+  (ucase "bad-flags-neg1" "00000000000000000000000000" -1)
+  (pack-case "nonfirst" (list 0 0 48 48 48 48 48 48) 5 7 0)
+  (pack-case "pack-short-1" (list 48) 3 4 0)
+  (inspect "inspect-nil" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 3 19)
+  (inspect "inspect-max" (list 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255) 3 19)
+  (inspect "inspect-ts1" (list 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0) 3 19)
+  (inspect "inspect-short-15" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 3 18)
+  (inspect "inspect-long-17" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 3 20)
+  (inspect "inspect-end-past-buffer" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 4 20)
+  (compare "cmp-equal" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (compare "cmp-last-less" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1))
+  (compare "cmp-last-greater" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (compare "cmp-mid-less" (list 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0) (list 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 0))
+  (compare "cmp-first-less" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (list 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (compare "cmp-first-greater" (list 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (list 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (emit-bytes "emit-nil" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 26)
+  (emit-bytes "emit-max" (list 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255) 0 26)
+  (emit-bytes "emit-ts1" (list 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0) 0 26)
+  (emit-bytes "emit-at1" (list 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0) 1 27)
+  (emit-bytes "emit-short-25" (list 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0) 0 25)
+  (emit-bytes "emit-short-at1" (list 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0) 1 26)
+  (emit-text "canon-mid" "01ARZ3NDEKTSV4RRFFQ69G5FAV" 0 0 26)
+  (emit-text "canon-lower" "01arz3ndektsv4rrffq69g5fav" 1 0 26)
+  (emit-text "canon-alias" "01ARZ3NDEKTSV4RRFFQ69G5FAI" 2 0 26)
+  (emit-text "canon-hyphens" "01AR-Z3ND-EKTSV4RRFFQ69G5FAV" 4 0 26)
+  (emit-text "canon-at1" "01ARZ3NDEKTSV4RRFFQ69G5FAV" 0 1 27)
+  (emit-text "canon-short-25" "01ARZ3NDEKTSV4RRFFQ69G5FAV" 0 0 25)
+  (emit-text "canon-short-at1" "01ARZ3NDEKTSV4RRFFQ69G5FAV" 0 1 26)
+  (emit-text "canon-refused" "80000000000000000000000000" 0 0 26)
+  (emit-parts "parts-nil" 0 0 0 0 26)
+  (emit-parts "parts-max" 281474976710655 65535 18446744073709551615 0 26)
+  (emit-parts "parts-ts1" 1 0 0 0 26)
+  (emit-parts "parts-ts-over" 281474976710656 0 0 0 26)
+  (emit-parts "parts-rh-over" 0 65536 0 0 26)
+  (emit-parts "parts-rl-neg1" 0 0 -1 0 26)
+  (emit-parts "parts-rl-max" 0 0 18446744073709551615 0 26)
+  (emit-parts "parts-rl-over" 0 0 18446744073709551616 0 26)
+  (emit-parts "parts-short-25" 0 0 0 0 25)
+  (emit-parts "parts-short-at1" 0 0 0 1 26)
+  (emit-parts "parts-at1" 0 0 0 1 27)
+  (print "complete")
+  0)
