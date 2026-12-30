@@ -49,12 +49,6 @@
        ((res/Err e#) (vblk-fwd ,result ,dirty e#))
        ((res/Ok ,name) ,body)))
 
-  ;; Report a failed block with the cache and dirty state already computed by the scan.
-  (defmacro with-cached-block (name result vc dirty body)
-    `(match (vv/vblkresult-val ,result)
-       ((res/Err e#) (vblk-err ,vc ,dirty (vv/vblkresult-corrupt-id ,result) e#))
-       ((res/Ok ,name) ,body)))
-
   ;; For a complete block result, forward all three metadata fields from that same binding.
   (defmacro with-block (name result body)
     `(with-read ,name ,result nil ,body))
@@ -198,10 +192,15 @@
       -> (vv/VblkResult (res/Result a cd/CodecErr))
     (vv/vv-vblk-err vc dirty cid e ""))
 
+  ;; Report a corrupt payload, keeping the cache progress and the corrupt id the read found.
+  (def- (vblk-corrupt a) ((vc vv/VerifiedCache) (dirty bool) (cid (? vv/VerifiedSegId)))
+      -> (vv/VblkResult (res/Result a cd/CodecErr))
+    (vblk-err vc dirty cid (cd/CodecBadPayload)))
+
   ;; Report a malformed payload of vw, naming its segment when the view is lazy.
   (def- (vblk-bad a) ((vw vv/VerifiedView) (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result a cd/CodecErr))
-    (vblk-err vc dirty (vv/vv-id vw) (cd/CodecBadPayload)))
+    (vblk-corrupt vc dirty (vv/vv-id vw)))
 
   ;; Forward an error from an earlier VblkResult preserving its vcache, merged dirty flag, and corrupt-id.
   (def- (vblk-fwd a b) ((r (vv/VblkResult (res/Result a cd/CodecErr))) (dirty bool) (e cd/CodecErr))
@@ -216,7 +215,7 @@
   (defmacro with-scan-pk (pk next changed vw vc dirty off body)
     `(bind (,pk ,next d# cid#) (vv/vv-read-i61 ,vw ,vc ,off)
        (let ((,changed (or ,dirty d#)))
-         (if (null ,pk) (vblk-err ,next ,changed cid# (cd/CodecBadPayload)) ,body))))
+         (if (null ,pk) (vblk-corrupt ,next ,changed cid#) ,body))))
 
   ;; Both offsets of a valid pair fit in the 64 MiB payload cap, so their packed word is a valid i61.
   ;; A packed value of -1 marks a bad payload, with cache progress and corrupt ID.
@@ -235,27 +234,23 @@
   (defmacro with-row-span (o0 o1 next changed vw td idx vc dirty body)
     `(bind (bits# ,next ,changed cid#) (read-row-span-vc ,vw ,td ,idx ,vc ,dirty)
        (if (fx< bits# 0)
-         (vblk-err ,next ,changed cid# (cd/CodecBadPayload))
+         (vblk-corrupt ,next ,changed cid#)
          (let ((,o0 (fxand bits# 4294967295)) (,o1 (fxshr bits# 32))) ,body))))
 
   ;; Verify that the row offset stored at payload offset off equals want.
-  (def- check-offset-vc ((vw vv/VerifiedView) (off i64) (want i64) (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result bool cd/CodecErr))
-    (let ((r (vv/vv-u32-at vw vc off)))
-      (with-read o r dirty
-        (let ((vc1 (vv/vblkresult-vcache r)) (d1 (or dirty (vv/vblkresult-dirty r))))
-          (if (fx= o want)
-            (vblk-ok vc1 d1)
-            (vblk-bad vw vc1 d1))))))
+  (def- check-offset-vc ((vw vv/VerifiedView) (off i64) (want i64) (vc vv/VerifiedCache) (dirty bool)) -> (values bool vv/VerifiedCache bool (? vv/VerifiedSegId))
+    (bind (o vc1 d0 cid) (vv/vv-read-u32 vw vc off)
+      (values (fx= o want) vc1 (or dirty d0) (cond ((fx< o 0) cid) ((fx= o want) nil) (t (vv/vv-id vw))))))
 
   ;; Verify exact table endpoint invariants offs[0] == dstart && offs[nrows] == end-off through VerifiedView.
   (def- check-table-endpoints-vc ((vw vv/VerifiedView) (td RowSegTableDir) (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result bool cd/CodecErr))
-    (let* ((offs-off (rowsegtabledir-row-offs-off td))
-           (r0 (check-offset-vc vw offs-off (rowsegtabledir-data-start td) vc dirty)))
-      (with-block _ r0
-        (check-offset-vc vw (fx+ offs-off (fx* (rowsegtabledir-nrows td) 4)) (rowsegtabledir-data-end td)
-                         (vv/vblkresult-vcache r0) (vv/vblkresult-dirty r0)))))
+      -> (values bool vv/VerifiedCache bool (? vv/VerifiedSegId))
+    (let ((offs-off (rowsegtabledir-row-offs-off td)))
+      (bind (ok vc1 d1 cid) (check-offset-vc vw offs-off (rowsegtabledir-data-start td) vc dirty)
+        (if (not ok)
+          (values nil vc1 d1 cid)
+          (check-offset-vc vw (fx+ offs-off (fx* (rowsegtabledir-nrows td) 4)) (rowsegtabledir-data-end td)
+                           vc1 d1)))))
 
   ;; Decode a verified span. A missing row means bad payload, with cache progress and corrupt ID.
   (def- decode-row-span-vc ((vw vv/VerifiedView) (td RowSegTableDir) (pk i64) (o0 i64) (o1 i64)
@@ -277,12 +272,18 @@
   ;; A successful decode has a row; the failed path keeps its cache progress and corrupt ID.
   (defmacro with-decoded-span (row next changed vw td pk o0 o1 vc dirty body)
     `(bind (,row ,next ,changed cid#) (decode-row-span-vc ,vw ,td ,pk ,o0 ,o1 ,vc ,dirty)
-       (if (null ,row) (vblk-err ,next ,changed cid# (cd/CodecBadPayload)) ,body)))
+       (if (null ,row) (vblk-corrupt ,next ,changed cid#) ,body)))
 
   ;; The scan already verified the PK. Read the offsets and decode that span.
   (defmacro with-scan-row (row next changed vw td idx pk vc dirty body)
     `(with-row-span o0# o1# vc# dirty# ,vw ,td ,idx ,vc ,dirty
        (with-decoded-span ,row ,next ,changed ,vw ,td ,pk o0# o1# vc# dirty# ,body)))
+
+  ;; Continue with verified bytes, merging the cache progress into the caller's dirty flag.
+  (defmacro with-str (name next changed vw vc dirty off length body)
+    `(bind (,name ,next d# cid#) (vv/vv-read-str ,vw ,vc ,off ,length)
+       (let ((,changed (or ,dirty d#)))
+         (if (null ,name) (vblk-corrupt ,next ,changed cid#) ,body))))
 
   ;; Binary search tables vector for exact tid (100% tail-recursive).
   (def- find-table-loop ((tbls (vec RowSegTableDir)) (tid i64) (lo i64) (hi i64)) -> (? RowSegTableDir)
@@ -347,33 +348,28 @@
   ;; eager verifies endpoints + full PK strict-asc + full offset monotonicity).
   (def- validate-dir-entry-arrays ((vw vv/VerifiedView) (td RowSegTableDir) (lazy bool)
                                    (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result bool cd/CodecErr))
+      -> (values bool vv/VerifiedCache bool (? vv/VerifiedSegId))
     (let ((nr (rowsegtabledir-nrows td)))
       (cond
         ((fx= nr 0) (check-table-endpoints-vc vw td vc dirty))
-        (lazy (vblk-ok vc dirty))
+        (lazy (values t vc dirty nil))
         (t
-         (let* ((re (check-table-endpoints-vc vw td vc dirty))
-                (vc1 (vv/vblkresult-vcache re))
-                (d1 (vv/vblkresult-dirty re)))
-           (with-cached-block _ re vc1 d1
-             (if (if (not (vv/vv-is-lazy-p vw))
-                   (and (vv/vv-scan-pks-strict-asc-eager vw (rowsegtabledir-pk-off td) nr)
-                        (vv/vv-scan-offs-mono-eager vw (rowsegtabledir-row-offs-off td) nr
-                                                    (rowsegtabledir-data-start td) (rowsegtabledir-data-end td)))
+         (bind (ok vc1 d1 cid) (check-table-endpoints-vc vw td vc dirty)
+           (if (not ok)
+             (values nil vc1 d1 cid)
+             (let ((good (if (not (vv/vv-is-lazy-p vw))
+                   (vv/vv-scan-arrays-eager vw (rowsegtabledir-pk-off td) (rowsegtabledir-row-offs-off td) nr
+                                            (rowsegtabledir-data-start td) (rowsegtabledir-data-end td))
                    ;; Only the checkpoint sweep gets here, after it has verified every block, so both reads succeed and
                    ;; leave the cache as it is.
-                   (match (vv/vblkresult-val (vv/vv-to-str vw vc1 (rowsegtabledir-pk-off td) (fx* nr 8)))
-                     ((res/Err _) nil)
-                     ((res/Ok pks)
-                      (match (vv/vblkresult-val (vv/vv-to-str vw vc1 (rowsegtabledir-row-offs-off td)
-                                                              (fx* (fx+ nr 1) 4)))
-                        ((res/Err _) nil)
-                        ((res/Ok offs)
-                         (and (pks-asc-p pks 0 nil)
-                              (offs-mono-p offs 4 (rowsegtabledir-data-start td) (rowsegtabledir-data-end td))))))))
-               (vblk-ok vc1 d1)
-               (vblk-bad vw vc1 d1))))))))
+                   (bind (pks _v _d _c) (vv/vv-read-str vw vc1 (rowsegtabledir-pk-off td) (fx* nr 8))
+                     (and (not (null pks)) (pks-asc-p pks 0 nil)
+                          (bind (offs _v2 _d2 _c2)
+                              (vv/vv-read-str vw vc1 (rowsegtabledir-row-offs-off td) (fx* (fx+ nr 1) 4))
+                            (and (not (null offs))
+                                 (offs-mono-p offs 4 (rowsegtabledir-data-start td)
+                                              (rowsegtabledir-data-end td)))))))))
+               (values good vc1 d1 (if good nil (vv/vv-id vw))))))))))
 
   ;; ADSC decoding already validated the schema, including the unique primary-key column.
   (def- schema-pk-index ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
@@ -390,11 +386,7 @@
       (if (fx= prev-end tot-len)
         (vv/make-vblkresult vc dirty nil (res/Ok out))
         (vblk-bad vw vc dirty))
-      (let* ((eoff (fx+ dir-off (fx* i (ADRS-V2-DIR-ENTRY-BYTES))))
-             (rw (vv/vv-to-str vw vc eoff 24))
-             (vc1 (vv/vblkresult-vcache rw))
-             (d1 (or dirty (vv/vblkresult-dirty rw))))
-        (with-cached-block eb rw vc1 d1
+      (with-str eb vc1 d1 vw vc dirty (fx+ dir-off (fx* i (ADRS-V2-DIR-ENTRY-BYTES))) 24
           (let* ((tid-lo (bytes-u32-at eb 0)) (tid-hi (bytes-u32-at eb 4))
                  (nrows (bytes-u32-at eb 8)) (pk-off (bytes-u32-at eb 12))
                  (offs-off (bytes-u32-at eb 16)) (end-off (bytes-u32-at eb 20))
@@ -413,11 +405,12 @@
                      (pk-idx (schema-pk-index (dbt/tableschema-cols sc) (dbt/tableschema-pk-col sc) 0)))
                 (if (fx< pk-idx 0)
                   (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecSchemaErr))
-                  (let* ((td (make-rowsegtabledir tid-lo nrows pk-off offs-off end-off dstart end-off mt pk-idx))
-                         (va (validate-dir-entry-arrays vw td lazy vc1 d1)))
-                    (with-read _ va nil
-                      (parse-dir-loop-vc vw dir-off tot-len (fx+ i 1) nt tid-lo end-off (cdr remaining) lazy
-                                         (vec-set out i td) (vv/vblkresult-vcache va) (vv/vblkresult-dirty va))))))))))))
+                  (let ((td (make-rowsegtabledir tid-lo nrows pk-off offs-off end-off dstart end-off mt pk-idx)))
+                    (bind (ok vc2 d2 cid) (validate-dir-entry-arrays vw td lazy vc1 d1)
+                      (if (not ok)
+                        (vblk-corrupt vc2 d2 cid)
+                        (parse-dir-loop-vc vw dir-off tot-len (fx+ i 1) nt tid-lo end-off (cdr remaining) lazy
+                                           (vec-set out i td) vc2 d2)))))))))))
 
   ;; Stage 2 & 3 of ADRS v2 open: verify [24, rows-off) across ALL intersecting blocks (>64 KiB safe),
   ;; decode ADSC, and parse table directory entries (lazy or eager).
@@ -425,14 +418,11 @@
                           (nt i64) (dir-off i64) (rows-off i64) (slen i64)
                           (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result RowSegView cd/CodecErr))
-    (let* ((rmeta (vv/vv-ensure-range vw vc (ADRS-V2-HEADER-BYTES) (fx- rows-off (ADRS-V2-HEADER-BYTES))))
-           (vc1 (vv/vblkresult-vcache rmeta))
-           (d1 (or dirty (vv/vblkresult-dirty rmeta))))
-      (with-cached-block _ rmeta vc1 d1
-        (let* ((rsb (vv/vv-to-str vw vc1 (ADRS-V2-HEADER-BYTES) slen))
-               (vc2 (vv/vblkresult-vcache rsb))
-               (d2 (or d1 (vv/vblkresult-dirty rsb))))
-          (with-cached-block sb rsb vc2 d2
+    (bind (ok vc1 d0 cid) (vv/vv-check-range vw vc (ADRS-V2-HEADER-BYTES) (fx- rows-off (ADRS-V2-HEADER-BYTES)))
+      (let ((d1 (or dirty d0)))
+        (if (not ok)
+          (vblk-corrupt vc1 d1 cid)
+          (with-str sb vc2 d2 vw vc1 d1 (ADRS-V2-HEADER-BYTES) slen
             (match (cd/adsc-decode sb)
               ((res/Err e) (vblk-err vc2 d2 (vv/vv-id vw) e))
               ((res/Ok sc)
@@ -459,10 +449,8 @@
     (let ((n (vv/vv-payload-len vw)))
       (if (fx< n (ADRS-V2-HEADER-BYTES))
         (vblk-bad vw vc dirty)
-        (let ((rh (vv/vv-to-str vw vc 0 (ADRS-V2-HEADER-BYTES))))
-          (with-read hb rh dirty
-            (let* ((vc1 (vv/vblkresult-vcache rh)) (d1 (or dirty (vv/vblkresult-dirty rh)))
-                   (nt (bytes-u32-at hb 8))
+        (with-str hb vc1 d1 vw vc dirty 0 (ADRS-V2-HEADER-BYTES)
+            (let* ((nt (bytes-u32-at hb 8))
                    (dir-off (bytes-u32-at hb 12)) (rows-off (bytes-u32-at hb 16))
                    (slen (bytes-u32-at hb 20))
                    (exp-dir (fx+ (ADRS-V2-HEADER-BYTES) slen))
@@ -471,14 +459,14 @@
                       (fx> nt (val/MAX-TABLES)) (fx< slen 14)
                       (not (fx= dir-off exp-dir)) (not (fx= rows-off exp-rows)) (fx> rows-off n))
                 (vblk-bad vw vc1 d1)
-                (open-adrs-stage2 vw host-mapped lazy n nt dir-off rows-off slen vc1 d1))))))))
+                (open-adrs-stage2 vw host-mapped lazy n nt dir-off rows-off slen vc1 d1)))))))
 
   ;; Open an ADMS v2 SEG-KIND-ROWS segment in staged lazy-block mode, returning updated VerifiedCache + RowSegView.
   (def row-seg-open-adms-ext-lazy ((seg-bytes ext-bytes) (seg-key str) (exp-meta-crc i64)
                                    (host-mapped bool) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair sg/SegHeader RowSegView) cd/CodecErr))
     (match (vv/vv-open-lazy seg-bytes seg-key exp-meta-crc vcache)
-      ((res/Err _) (vblk-err vcache nil nil (cd/CodecBadPayload)))
+      ((res/Err _) (vblk-corrupt vcache nil nil))
       ((res/Ok pr)
        (let* ((hdr (car pr))
               (vv0 (car (cdr pr)))
@@ -491,7 +479,7 @@
   (def row-seg-open-from-vv-lazy ((vw vv/VerifiedView) (host-mapped bool) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result RowSegView cd/CodecErr))
     (if (not (vv/vv-is-lazy-p vw))
-      (vblk-err vcache nil nil (cd/CodecBadPayload))
+      (vblk-corrupt vcache nil nil)
       (open-adrs-from-vv vw host-mapped t vcache t)))
 
   ;; Open an ADRS v2 RowSegView from an already-verified eager VerifiedView (avoids redundant CRC passes on open).
@@ -544,27 +532,24 @@
   ;; Sweep all tables [i..nt) verifying endpoints + global PK strict-asc + global offset monotonicity (tail-rec).
   (def- sweep-tables-mono-vc ((vw vv/VerifiedView) (tbls (vec RowSegTableDir)) (i i64) (nt i64)
                               (vc vv/VerifiedCache) (dirty bool))
-      -> (vv/VblkResult (res/Result bool cd/CodecErr))
+      -> (values bool vv/VerifiedCache bool (? vv/VerifiedSegId))
     (if (fx>= i nt)
-      (vblk-ok vc dirty)
-      (let* ((td (vec-ref tbls i))
-             (r (validate-dir-entry-arrays vw td nil vc dirty)))
-        (with-block _ r
-          (sweep-tables-mono-vc vw tbls (fx+ i 1) nt (vv/vblkresult-vcache r) (vv/vblkresult-dirty r))))))
+      (values t vc dirty nil)
+      (bind (ok vc1 d1 cid) (validate-dir-entry-arrays vw (vec-ref tbls i) nil vc dirty)
+        (if (not ok) (values nil vc1 d1 cid) (sweep-tables-mono-vc vw tbls (fx+ i 1) nt vc1 d1)))))
 
   ;; Mandatory checkpoint integrity sweep: verifies ALL 64 KiB blocks of view (catching corruption hidden under
   ;; delta/tombstone overlays) AND global PK/offset monotonicity + endpoints across every table.
   (def row-seg-verify-all-blocks-and-mono ((view RowSegView) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result bool cd/CodecErr))
-    (let* ((vv0 (rowsegview-vv view))
-           (ra (vv/vv-verify-all-blocks vv0 vcache))
-           (vc1 (vv/vblkresult-vcache ra))
-           (d1 (vv/vblkresult-dirty ra)))
-      (with-cached-block _ ra vc1 d1
-        (if (not (vv/vv-is-lazy-p vv0))
-          (vblk-ok vc1 d1)
-          (let ((tbls (rowsegview-tables view)))
-            (sweep-tables-mono-vc vv0 tbls 0 (vec-len tbls) vc1 d1))))))
+    (let ((vv0 (rowsegview-vv view)))
+      (bind (ok vc1 d1 cid) (vv/vv-check-range vv0 vcache 0 (vv/vv-payload-len vv0))
+        (cond
+          ((not ok) (vblk-corrupt vc1 d1 cid))
+          ((not (vv/vv-is-lazy-p vv0)) (vblk-ok vc1 d1))
+          (t (let ((tbls (rowsegview-tables view)))
+               (bind (good vc2 d2 cid2) (sweep-tables-mono-vc vv0 tbls 0 (vec-len tbls) vc1 d1)
+                 (if good (vblk-ok vc2 d2) (vblk-corrupt vc2 d2 cid2)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Point Lookup, Range Scan, & Materialization (Unboxed Single-Session vcache)
@@ -577,10 +562,10 @@
       (if (or (null td) (fx= (rowsegtabledir-nrows td) 0))
         (vv/make-vblkresult vcache nil nil (res/Ok nil))
         (bind (idx ok vc1 d1 cid)
-              (vv/vv-bsearch-exact-i61 (rowsegview-vv view) vcache (rowsegtabledir-pk-off td)
-                                       (rowsegtabledir-nrows td) pk)
+              (vv/vv-bsearch-i61 (rowsegview-vv view) vcache (rowsegtabledir-pk-off td)
+                                       (rowsegtabledir-nrows td) pk t)
           (if (not ok)
-            (vblk-err vc1 d1 cid (cd/CodecBadPayload))
+            (vblk-corrupt vc1 d1 cid)
             (vv/make-vblkresult vc1 d1 nil (res/Ok (fx>= idx 0))))))))
 
   ;; Compatibility wrapper for eager views: check whether pk exists in table tid.
@@ -682,8 +667,9 @@
                   (rlen (fx- o1 o0)))
              (if (or (fx< rlen 2) (fx> rlen (table-max-adrs-row-span mt ncols)))
                (res/Err (cd/CodecBadPayload))
-               (let ((rb (vv/vv-to-str vw vcache o0 rlen)))
-                 (with-ok row-s (vv/vblkresult-val rb)
+               (bind (row-s _vc _d _c) (vv/vv-read-str vw vcache o0 rlen)
+                 (if (null row-s)
+                   (res/Err (cd/CodecBadPayload))
                    (let ((cols (dbt/tableschema-cols (val/mobiletable-schema mt))))
                      (if (not (fx= (bytes-u16-at row-s 0) ncols))
                        (res/Err (cd/CodecBadPayload))
@@ -714,12 +700,12 @@
                                        (rowsegtabledir-nrows td) (rowsegtabledir-data-start td)
                                        (rowsegtabledir-data-end td) pk)
             (cond
-              ((not ok) (vblk-err vc1 d1 cid (cd/CodecBadPayload)))
+              ((not ok) (vblk-corrupt vc1 d1 cid))
               ((fx< idx 0) (vv/make-vblkresult vc1 d1 nil (res/Ok nil)))
               (t
                (bind (row _vc _dirty _cid) (decode-row-span-vc vw td pk o0 o1 vc1 nil)
                  (if (null row)
-                   (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload))
+                   (vblk-corrupt vc1 d1 (vv/vv-id vw))
                    (vv/make-vblkresult vc1 d1 nil (res/Ok row)))))))))))
 
   ;; Compatibility wrapper for eager views: look up and decode a single row by PK.
@@ -752,9 +738,9 @@
           (vv/make-vblkresult vcache nil nil (res/Ok nil))
           (let ((vw (rowsegview-vv view)))
             (bind (start ok vc1 d1 cid)
-                  (vv/vv-bsearch-lower-i61 vw vcache (rowsegtabledir-pk-off td) (rowsegtabledir-nrows td) lo-pk)
+                  (vv/vv-bsearch-i61 vw vcache (rowsegtabledir-pk-off td) (rowsegtabledir-nrows td) lo-pk nil)
               (if (not ok)
-                (vblk-err vc1 d1 cid (cd/CodecBadPayload))
+                (vblk-corrupt vc1 d1 cid)
                 (range-scan-loop-vc vw td start hi-pk limit 0 nil 0 nil vc1 d1))))))))
 
   ;; Compatibility wrapper for eager views: range scan [lo-pk, hi-pk].
@@ -780,10 +766,11 @@
     (let ((td (row-seg-find-table view tid)))
       (if (null td)
         (vv/make-vblkresult vcache nil nil (res/Ok (map)))
-        (let* ((vw (rowsegview-vv view))
-               (re (check-table-endpoints-vc vw td vcache nil)))
-          (with-block _ re
-            (materialize-loop-vc vw td 0 nil 0 (map) (vv/vblkresult-vcache re) (vv/vblkresult-dirty re)))))))
+        (let ((vw (rowsegview-vv view)))
+          (bind (ok vc1 d1 cid) (check-table-endpoints-vc vw td vcache nil)
+            (if (not ok)
+              (vblk-corrupt vc1 d1 cid)
+              (materialize-loop-vc vw td 0 nil 0 (map) vc1 d1)))))))
 
   ;; Compatibility wrapper for eager views: materialize an entire table.
   (def row-seg-materialize-table ((view RowSegView) (tid i64)) -> (res/Result (map i64 dbt/DbRow) cd/CodecErr)
@@ -885,8 +872,8 @@
           (range-done vcache nil (take-rows dks delta hi-pk limit 0 left nil))
           (let ((vw (rowsegview-vv view))
                 (nrows (rowsegtabledir-nrows td)) (pk-off (rowsegtabledir-pk-off td)))
-            (bind (start ok vc1 d1 cid) (vv/vv-bsearch-lower-i61 vw vcache pk-off nrows lo-pk)
-              (if (not ok) (vblk-err vc1 d1 cid (cd/CodecBadPayload))
+            (bind (start ok vc1 d1 cid) (vv/vv-bsearch-i61 vw vcache pk-off nrows lo-pk nil)
+              (if (not ok) (vblk-corrupt vc1 d1 cid)
                 (merge-range-loop-vc vw td nrows pk-off start dks delta tombs hi-pk limit max-skips 0 nil nil vc1 d1 left))))))))
 
   ;; Keep the skip-only API for callers without a query heap limit.
@@ -1122,16 +1109,10 @@
       -> (vv/VblkResult (res/Result EncTableBlk cd/CodecErr))
     (let* ((nr (rowsegtabledir-nrows td))
            (dstart (rowsegtabledir-data-start td))
-           (dend (rowsegtabledir-data-end td))
-           (rpk (vv/vv-to-str vw vc (rowsegtabledir-pk-off td) (fx* nr 8)))
-           (vc1 (vv/vblkresult-vcache rpk)) (d1 (or dirty (vv/vblkresult-dirty rpk))))
-      (with-cached-block pk-b rpk vc1 d1
-        (let* ((rof (vv/vv-to-str vw vc1 (rowsegtabledir-row-offs-off td) (fx* (fx+ nr 1) 4)))
-               (vc2 (vv/vblkresult-vcache rof)) (d2 (or d1 (vv/vblkresult-dirty rof))))
-          (with-cached-block offs-b rof vc2 d2
-            (let* ((rdat (vv/vv-to-str vw vc2 dstart (fx- dend dstart)))
-                   (vc3 (vv/vblkresult-vcache rdat)) (d3 (or d2 (vv/vblkresult-dirty rdat))))
-              (with-cached-block dat-b rdat vc3 d3
+           (dend (rowsegtabledir-data-end td)))
+      (with-str pk-b vc1 d1 vw vc dirty (rowsegtabledir-pk-off td) (fx* nr 8)
+        (with-str offs-b vc2 d2 vw vc1 d1 (rowsegtabledir-row-offs-off td) (fx* (fx+ nr 1) 4)
+          (with-str dat-b vc3 d3 vw vc2 d2 dstart (fx- dend dstart)
                 ;; The caller has checked that the first row starts at dstart.
                 (let ((roffs (validate-bulk-base-loop pk-b offs-b dat-b dstart dend cols ncols lims
                                                       (rowsegtabledir-pk-idx td) max-span 0 nr nil 0 dstart
@@ -1139,7 +1120,7 @@
                   (if (null roffs)
                     (vblk-bad vw vc3 d3)
                     (vv/make-vblkresult vc3 d3 nil
-                      (res/Ok (make-enctableblk (rowsegtabledir-tid td) nr pk-b roffs dat-b))))))))))))
+                      (res/Ok (make-enctableblk (rowsegtabledir-tid td) nr pk-b roffs dat-b))))))))))
 
   ;; Validate one delta row against td's MobileTable schema before merging into a checkpoint.
   (def- delta-row-valid-p ((td RowSegTableDir) (r dbt/DbRow)) -> bool
@@ -1148,9 +1129,9 @@
   ;; Copy verified payload bytes from off through off + n, extended to limit or the end of the last 64 KiB block they
   ;; touch, whichever is first. The extension verifies no block that the n bytes do not need.
   (def- read-window ((vw vv/VerifiedView) (vc vv/VerifiedCache) (off i64) (n i64) (limit i64))
-      -> (vv/VblkResult (res/Result str cd/CodecErr))
+      -> (values (? str) vv/VerifiedCache bool (? vv/VerifiedSegId))
     (let ((end (fxshl (fx+ (fxshr (fx+ off (fx- n 1)) 16) 1) 16)))
-      (vv/vv-to-str vw vc off (fx- (if (fx< end limit) end limit) off))))
+      (vv/vv-read-str vw vc off (fx- (if (fx< end limit) end limit) off))))
 
   ;; Single-pass stream-merge of td + sorted dks + tombs into EncTableBlk via VerifiedView (tail-rec).
   ;; Enforces MAX-TABLE-ROWS, strict PK monotonicity, and zero-alloc raw row validation in one pass.
@@ -1169,11 +1150,11 @@
          (vv/make-vblkresult vc dirty nil
                              (res/Ok (finish-enc-block (rowsegtabledir-tid td) out-i pk-sb offs dat-sb))))
         ((and (not end?) (fx> (fx+ (fx- pp pb) 8) (string-length pw)))
-         (let ((r (read-window vw vc pp 8 (rowsegtabledir-row-offs-off td))))
-           (with-read w r dirty
+         (bind (w nvc nd0 cid) (read-window vw vc pp 8 (rowsegtabledir-row-offs-off td))
+           (if (null w) (vblk-corrupt nvc (or dirty nd0) cid)
              (enc-merged-loop-vc vw td cols ncols lims pki max-span idx dks delta tombs prev-pk
                                  out-i pk-sb offs dat-sb w pp ow ob dw db
-                                 (vv/vblkresult-vcache r) (or dirty (vv/vblkresult-dirty r))))))
+                                 nvc (or dirty nd0)))))
         (t
          (let ((spk (if end? 0 (pk-at pw (fx- pp pb)))))
            (cond
@@ -1197,20 +1178,20 @@
              (t
               (let ((op (fx+ (rowsegtabledir-row-offs-off td) (fx* idx 4))))
                 (if (fx> (fx+ (fx- op ob) 8) (string-length ow))
-                  (let ((r (read-window vw vc op 8 (rowsegtabledir-data-start td))))
-                    (with-read w r dirty
+                  (bind (w nvc nd0 cid) (read-window vw vc op 8 (rowsegtabledir-data-start td))
+                    (if (null w) (vblk-corrupt nvc (or dirty nd0) cid)
                       (enc-merged-loop-vc vw td cols ncols lims pki max-span idx dks delta tombs prev-pk
                                           out-i pk-sb offs dat-sb pw pb w op dw db
-                                          (vv/vblkresult-vcache r) (or dirty (vv/vblkresult-dirty r)))))
+                                          nvc (or dirty nd0))))
                   (let ((o0 (bytes-u32-at ow (fx- op ob))) (o1 (bytes-u32-at ow (fx+ (fx- op ob) 4))))
                     (cond
                       ((and (fx>= o0 (rowsegtabledir-data-start td)) (fx< o0 o1) (fx<= o1 (rowsegtabledir-data-end td))
                             (or (fx< o0 db) (fx> (fx- o1 db) (string-length dw))))
-                       (let ((r (read-window vw vc o0 (fx- o1 o0) (rowsegtabledir-data-end td))))
-                         (with-read w r dirty
+                       (bind (w nvc nd0 cid) (read-window vw vc o0 (fx- o1 o0) (rowsegtabledir-data-end td))
+                         (if (null w) (vblk-corrupt nvc (or dirty nd0) cid)
                            (enc-merged-loop-vc vw td cols ncols lims pki max-span idx dks delta tombs prev-pk
                                                out-i pk-sb offs dat-sb pw pb ow ob w o0
-                                               (vv/vblkresult-vcache r) (or dirty (vv/vblkresult-dirty r))))))
+                                               nvc (or dirty nd0)))))
                       ((or (fx< o0 db) (fx> (fx- o1 db) (string-length dw)) (fx> (fx- o1 o0) max-span)
                            (not (validate-raw-row-in-str dw (fx- o0 db) (fx- o1 db) spk cols ncols lims pki)))
                        (vblk-bad vw vc dirty))
@@ -1252,12 +1233,11 @@
   (def- enc-base-and-delta ((sv RowSegView) (td RowSegTableDir) (delta (map i64 dbt/DbRow))
                             (tombs (map i64 bool)) (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result EncTableBlk cd/CodecErr))
-    (let* ((vw (rowsegview-vv sv))
-           (re (check-table-endpoints-vc vw td vc dirty))
-           (vc1 (vv/vblkresult-vcache re))
-           (d1 (vv/vblkresult-dirty re)))
-      (with-cached-block _ re vc1 d1
-        (let* ((mt (rowsegtabledir-table td))
+    (let ((vw (rowsegview-vv sv)))
+      (bind (ok vc1 d1 cid) (check-table-endpoints-vc vw td vc dirty)
+        (if (not ok)
+          (vblk-corrupt vc1 d1 cid)
+          (let* ((mt (rowsegtabledir-table td))
                (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
                (lims (val/mobiletable-limits mt))
                (ncols (vec-len lims))
@@ -1269,7 +1249,7 @@
                    (base-d (fx- (rowsegtabledir-data-end td) (rowsegtabledir-data-start td))))
               (enc-merged-loop-vc vw td cols ncols lims (rowsegtabledir-pk-idx td) max-span 0 (map-keys delta)
                                   delta tombs nil 0 (strbuf-new (fx* ub 8)) (i32-vec-make (fx+ ub 1) 0)
-                                  (strbuf-new (if (fx> base-d 64) base-d 64)) "" 0 "" 0 "" 0 vc1 d1)))))))
+                                  (strbuf-new (if (fx> base-d 64) base-d 64)) "" 0 "" 0 "" 0 vc1 d1))))))))
 
   ;; Pre-encode all sorted RowSegSrc tables into EncTableBlks threading VerifiedCache (tail-rec).
   (def- enc-all-srcs-vc ((srcs (list RowSegSrc)) (prev-tid i64) (mts (list val/MobileTable))

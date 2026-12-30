@@ -226,6 +226,10 @@
     (if (null fs) names
       (collect-present (cdr fs) (put names (car fs) 0))))
 
+  ;; Log sequence and checkpoint id of a directory name; a name is at most one of the two.
+  (def- name-ids ((nm str)) -> (values i64 i64)
+    (let ((lseq (parse-log-seq nm))) (values lseq (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm)))))
+
   ;; Classify first occurrences of unlisted files; listed files carry state 1, and reserved names
   ;; (manifest.0, manifest.1, genesis.adms) parse to -1 and are skipped when active-log-seq >= 1.
   (def- inspect-loop ((fs (list str)) (names (!map str i64)) (max-listed-seq i64)
@@ -236,9 +240,9 @@
       (let* ((nm (car fs)) (state (get names nm)))
         (if (fx>= state 1)
           (inspect-loop (cdr fs) names max-listed-seq max-seq max-cid suspects obs slots more)
-          (let* (((seen (!map str i64)) (put names nm 2))
-                 (lseq (parse-log-seq nm)) (scid (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm)))
-                 (ms (_cu/max-i64 lseq max-seq)) (mc (_cu/max-i64 scid max-cid)))
+          (bind (lseq scid) (name-ids nm)
+            (let* (((seen (!map str i64)) (put names nm 2))
+                   (ms (_cu/max-i64 lseq max-seq)) (mc (_cu/max-i64 scid max-cid)))
             (cond
               ((fx> lseq max-listed-seq)
                (inspect-loop (cdr fs) seen max-listed-seq ms mc (cons (cons lseq nm) suspects) obs slots more))
@@ -246,7 +250,7 @@
                (if (fx> slots 0)
                  (inspect-loop (cdr fs) seen max-listed-seq ms mc suspects (cons nm obs) (fx- slots 1) more)
                  (inspect-loop (cdr fs) seen max-listed-seq ms mc suspects obs slots t)))
-              (t (inspect-loop (cdr fs) seen max-listed-seq ms mc suspects obs slots more))))))))
+              (t (inspect-loop (cdr fs) seen max-listed-seq ms mc suspects obs slots more)))))))))
 
   ;; Mark required logs and track listed and filename-derived maxima; stop at the first missing log.
   (def- inspect-listed-logs ((logs (list sg/LogEntry)) (names (!map str i64)) (max-listed-s i64)
@@ -256,8 +260,7 @@
       (res/Ok (inspect-loop files names max-listed-s max-s max-c nil nil slots nil))
       (let* ((e (car logs)) (nm (sg/logentry-name e)) (sq (sg/logentry-seq e)))
         (if (has names nm)
-          (let* ((lseq (parse-log-seq nm))
-                 (scid (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm))))
+          (bind (lseq scid) (name-ids nm)
             (inspect-listed-logs (cdr logs) (put names nm 1) (_cu/max-i64 sq max-listed-s)
                                  (_cu/max-i64 lseq (_cu/max-i64 sq max-s))
                                  (_cu/max-i64 scid max-c) files slots))
@@ -271,8 +274,7 @@
         (inspect-listed-logs (sg/manifest-logs m) names aseq (_cu/max-i64 aseq max-s) max-c files slots))
       (let ((nm (sg/segentry-name (car segs))))
         (if (has names nm)
-          (let* ((lseq (parse-log-seq nm))
-                 (scid (if (fx> lseq 0) -1 (parse-seg-ckpt-id nm))))
+          (bind (lseq scid) (name-ids nm)
             (inspect-listed-segs (cdr segs) (put names nm 1) (_cu/max-i64 lseq max-s)
                                  (_cu/max-i64 scid max-c) m files slots))
           (res/Err (RecMissingFile))))))
@@ -491,12 +493,6 @@
       ((res/Err e) (res/Err e))
       ((res/Ok pr) (res/Ok (car pr)))))
 
-  ;; Verify all listed segments in manifest directly in place over ext-bytes views (eager full verification).
-  (def- verify-segments-ext ((m sg/Manifest) (seg-map (map str ext-bytes))) -> (res/Result i64 RecErr)
-    (match (verify-segments-ext-v2 m seg-map 1)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok (len (sg/manifest-segs m))))))
-
   ;; Verify outer ADME v1 envelope length, stored 4-byte outer trailer CRC32C, AND manifest SegEntry.crc32c binding
   ;; before authenticated decryption via seal/open-adms-segment (keeps outer ADME and inner ADMS checks separate).
   (def verify-sealed-outer-ext ((raw ext-bytes) (expected-len i64) (expected-outer-crc i64)) -> (res/Result i64 RecErr)
@@ -522,7 +518,9 @@
 
   ;; Verify all listed segments against the string-backed file map.
   (def verify-segments ((m sg/Manifest) (seg-map (map str str))) -> (res/Result i64 RecErr)
-    (verify-segments-ext m (wrap-seg-map (sg/manifest-segs m) seg-map (map))))
+    (match (verify-segments-ext-v2 m (wrap-seg-map (sg/manifest-segs m) seg-map (map)) 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (len (sg/manifest-segs m))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Multi-Log Replay Chain (section 6.7)

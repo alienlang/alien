@@ -771,6 +771,4 @@
   ;; True iff two LiveRegs have identical version AND liveness state (detects equal-version delete tie-break wins!).
   (def livereg-eq-p ((a LiveReg) (b LiveReg)) -> bool
     (and (fx= (regver-cmp (livereg-ver a) (livereg-ver b)) 0)
-         (match (livereg-state a)
-           ((LiveAlive) (match (livereg-state b) ((LiveAlive) t) (_ nil)))
-           ((LiveDeleted) (match (livereg-state b) ((LiveDeleted) t) (_ nil)))))))
+         (fx= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b))))))

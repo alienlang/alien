@@ -384,8 +384,60 @@
                 (vv/vv-cache-block-verified-p
                   (car o4) (vv/vblkresult-vcache (vv/vv-ensure-range (car o4) (cdr o4) 0 9)) 0))))))
 
+;; Group 13: the unboxed cores agree with the boxed wrappers they back, on intact, damaged and
+;; out-of-range reads, and the fused eager scan and biased search refuse what the separate ones refuse.
+(def- g-unboxed-cores () -> bool
+  (let* ((pay (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 5) (offs4 40 45 45 56) (payload 16)))
+         (dup (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 3) (offs4 40 45 45 56) (payload 16)))
+         (drop (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 5) (offs4 40 50 45 56) (payload 16)))
+         (eager (lambda ((p str)) -> vv/VerifiedView
+                  (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef"
+                                                1 0 0 1 (len p) 1)))
+                    (match (sg/adms-encode hdr p)
+                      ((res/Ok raw)
+                       (match (vv/vv-open-eager-any (ext-bytes-from-str raw) (sg/SEG-KIND-ROWS))
+                         ((res/Ok pr) (cdr pr)) (_ (error "unboxed eager"))))
+                      (_ (error "unboxed encode"))))))
+         (v (eager pay)) (vc (vv/vv-cache-new 1)) (hurt (hurt-view pay 30))
+         (lazy (hurt-view pay -1))
+         (w (eager (cat (bytes-u32 2147483648) (bytes-u32 4294967295) (bytes-u64 0)))))
+    (and (vv/vv-scan-arrays-eager v 0 24 3 40 56)
+         (not (vv/vv-scan-arrays-eager (eager dup) 0 24 3 40 56))
+         (not (vv/vv-scan-arrays-eager (eager drop) 0 24 3 40 56))
+         (not (vv/vv-scan-arrays-eager (car hurt) 0 24 3 40 56))
+         (bind (idx ok _v _d _c) (vv/vv-bsearch-i61 v vc 0 3 3 t) (and ok (fx= idx 1)))
+         (bind (idx ok _v _d _c) (vv/vv-bsearch-i61 v vc 0 3 4 nil) (and ok (fx= idx 2)))
+         (bind (ok _v d cid) (vv/vv-check-range v vc 0 56) (and ok (not d) (null cid)))
+         (bind (ok _v _d cid) (vv/vv-check-range v vc 53 4) (and (not ok) (null cid)))
+         (bind (ok _v _d cid) (vv/vv-check-range (car hurt) (cdr hurt) 0 56)
+           (and (not ok) (equal cid (vv/vv-id (car hurt)))
+                (equal cid (vv/vblkresult-corrupt-id (vv/vv-ensure-range (car hurt) (cdr hurt) 0 56)))))
+         (bind (w _v _d _c) (vv/vv-read-u32 v vc 24)
+           (and (fx= w 40) (equal (vv/vblkresult-val (vv/vv-u32-at v vc 24)) (res/Ok 40))))
+         (bind (w _v _d cid) (vv/vv-read-u32 (car hurt) (cdr hurt) 24)
+           (and (fx< w 0) (equal cid (vv/vv-id (car hurt)))))
+         (bind (w0 _v _d cid) (vv/vv-read-u32 v vc 53) (and (fx< w0 0) (null cid)))
+         ;; An intact lazy view with valid keys and offsets still isn't eager, however well its arrays scan.
+         (not (vv/vv-scan-arrays-eager (car lazy) 0 24 3 40 56))
+         ;; A cold lazy read commits the block it verified, so both cores report the cache dirty. A warm
+         ;; one finds the block already verified and reports it clean.
+         (bind (ok vc1 d cid) (vv/vv-check-range (car lazy) (cdr lazy) 0 56)
+           (and ok d (null cid) (vv/vv-cache-block-verified-p (car lazy) vc1 0)
+                (bind (again _v d2 _c) (vv/vv-check-range (car lazy) vc1 0 56) (and again (not d2)))))
+         (bind (word vc1 d cid) (vv/vv-read-u32 (car lazy) (cdr lazy) 24)
+           (and (fx= word 40) d (null cid) (vv/vv-cache-block-verified-p (car lazy) vc1 0)
+                (bind (again _v d2 _c) (vv/vv-read-u32 (car lazy) vc1 24) (and (fx= again 40) (not d2)))))
+         ;; The boxed wrappers keep values that look like failure markers: u32s with the top bit set, a
+         ;; zero key, and an empty span at the end of the payload.
+         (bind (word _v _d _c) (vv/vv-read-u32 w vc 0)
+           (and (fx= word 2147483648) (equal (vv/vblkresult-val (vv/vv-u32-at w vc 0)) (res/Ok 2147483648))))
+         (bind (word _v _d _c) (vv/vv-read-u32 w vc 4)
+           (and (fx= word 4294967295) (equal (vv/vblkresult-val (vv/vv-u32-at w vc 4)) (res/Ok 4294967295))))
+         (equal (vv/vblkresult-val (vv/vv-i61-at w vc 8)) (res/Ok 0))
+         (equal (vv/vblkresult-val (vv/vv-to-str w vc 16 0)) (res/Ok "")))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block
                     g-neighbor-checksum g-row-span g-three-blocks g-damaged-blocks g-search-bounds
-                    g-cache-sweeps) 1))
+                    g-cache-sweeps g-unboxed-cores) 1))

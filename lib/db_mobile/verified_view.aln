@@ -13,8 +13,8 @@
     vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-segid-seg-key vv-heap-overhead
     vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
     vv-cache-new vv-open-eager vv-open-eager-any vv-open-lazy
-    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-read-i61 vv-eq-str-at vv-to-str vv-read-str vv-verify-all-blocks
-    vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager
+    vv-ensure-range vv-check-range vv-u8-at vv-u32-at vv-read-u32 vv-i61-at vv-read-i61 vv-eq-str-at vv-to-str vv-read-str vv-verify-all-blocks
+    vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager vv-scan-arrays-eager vv-bsearch-i61
     vv-bsearch-exact-i61 vv-bsearch-lower-i61 vv-lookup-row-span
     vv-evict-seg-key vv-cache-evict-keys vv-cache-retain-ids vv-clear-cache
     EngineV2Meta eng-v2-default eng-v2-make eng-v2-listed-seg-vers eng-v2-seg-format
@@ -310,9 +310,20 @@
     `(bind (,raw ,vc ,dirty cid#) (vv-ensure-raw ,vv ,vcache ,off ,length)
        (if (null ,raw) (vv-vblk-err ,vc ,dirty cid# (cd/CodecBadPayload) "") ,body)))
 
+  ;; Box an unboxed read for callers that still want a result struct.
+  (defmacro boxed (expr)
+    `(bind (v# vc# d# cid#) ,expr
+       (if (null v#) (vv-vblk-err vc# d# cid# (cd/CodecBadPayload) "") (make-vblkresult vc# d# nil (res/Ok v#)))))
+
+  ;; Verify payload bytes [off, off + length) without boxing the status or the cache progress.
+  (def vv-check-range ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
+      -> (values bool VerifiedCache bool (? VerifiedSegId))
+    (bind (raw vc dirty cid) (vv-ensure-raw vv vcache off length)
+      (values (not (null raw)) vc dirty cid)))
+
   ;; Verify payload byte range [off, off + length) of vv before any semantic read.
   (def vv-ensure-range ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64)) -> (VblkResult (res/Result bool cd/CodecErr))
-    (with-verified raw vc d vv vcache off length (make-vblkresult vc d nil (res/Ok t))))
+    (boxed (vv-check-range vv vcache off length)))
 
   ;; Read verified unsigned byte at payload offset off.
   (def vv-u8-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
@@ -320,11 +331,17 @@
     (with-verified raw vc d vv vcache off 1
       (make-vblkresult vc d nil (res/Ok (ext-bytes-u8-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))))))
 
+  ;; Read a verified unsigned 32-bit integer without boxing it. A negative value means the bytes weren't usable.
+  (def vv-read-u32 ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (values i64 VerifiedCache bool (? VerifiedSegId))
+    (bind (raw vc dirty cid) (vv-ensure-raw vv vcache off 4)
+      (values (if (null raw) -1 (ext-bytes-u32-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))) vc dirty cid)))
+
   ;; Read verified unsigned 32-bit little-endian integer at payload offset off.
   (def vv-u32-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
       -> (VblkResult (res/Result i64 cd/CodecErr))
-    (with-verified raw vc d vv vcache off 4
-      (make-vblkresult vc d nil (res/Ok (ext-bytes-u32-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))))))
+    (bind (v vc dirty cid) (vv-read-u32 vv vcache off)
+      (if (fx< v 0) (vv-vblk-err vc dirty cid (cd/CodecBadPayload) "") (make-vblkresult vc dirty nil (res/Ok v)))))
 
   ;; Read verified i61 without allocating a Result per scanned word. Nil means bad payload; its corrupt id
   ;; comes from the verification failure for unreadable bytes and from the view for a non-canonical word.
@@ -337,10 +354,7 @@
   ;; Box a verified canonical signed 61-bit read for Result-based callers.
   (def vv-i61-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
       -> (VblkResult (res/Result i64 cd/CodecErr))
-    (bind (pk vc dirty cid) (vv-read-i61 vv vcache off)
-      (if (null pk)
-        (vv-vblk-err vc dirty cid (cd/CodecBadPayload) "")
-        (make-vblkresult vc dirty nil (res/Ok pk)))))
+    (boxed (vv-read-i61 vv vcache off)))
 
   ;; Check whether verified payload bytes at [off, off + len(needle)) equal needle.
   (def vv-eq-str-at ((vv VerifiedView) (vcache VerifiedCache) (off i64) (needle str))
@@ -361,10 +375,7 @@
   ;; Box a verified span copy for Result-based callers.
   (def vv-to-str ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
       -> (VblkResult (res/Result str cd/CodecErr))
-    (bind (bytes vc dirty cid) (vv-read-str vv vcache off length)
-      (if (null bytes)
-        (vv-vblk-err vc dirty cid (cd/CodecBadPayload) "")
-        (make-vblkresult vc dirty nil (res/Ok bytes)))))
+    (boxed (vv-read-str vv vcache off length)))
 
   ;; Verify all blocks of vv (no-op for genuine eager views or zero-length payloads; full sweep for lazy views).
   (def vv-verify-all-blocks ((vv VerifiedView) (vcache VerifiedCache))
@@ -384,18 +395,23 @@
           (scan-pks-eager-loop raw (fx+ pos 8) end-pos (fx+ v 0))
           nil))))
 
+  ;; Strictly ascending PKs of an eager view whose brand the caller already checked.
+  (def- pks-asc-eager ((raw ext-bytes) (plen i64) (pk-off i64) (nrows i64)) -> bool
+    (cond
+      ((not (pks-fit-p pk-off nrows plen)) nil)
+      ((fx= nrows 0) t)
+      (t (let* ((b0 (fx+ (sg/ADMS-HEADER-BYTES) pk-off)) (pk0 (raw-i61-at raw b0)))
+           (and (not (null pk0)) (scan-pks-eager-loop raw (fx+ b0 8) (fx+ b0 (fxshl nrows 3)) pk0))))))
+
+  ;; Genuine eager bytes and their payload length, or a negative length.
+  (def- eager-bytes ((vv VerifiedView)) -> (values (? ext-bytes) i64)
+    (match vv
+      ((PrivView vbr raw plen sp) (if (and (eq vbr vv-brand-fn) (null sp)) (values raw plen) (values nil -1)))
+      (_ (values nil -1))))
+
   ;; Verify strictly ascending canonical i61 PKs in [0..nrows) with zero GC growth on a genuine eager VerifiedView.
   (def vv-scan-pks-strict-asc-eager ((vv VerifiedView) (pk-off i64) (nrows i64)) -> bool
-    (match vv
-      ((PrivView vbr raw plen sp)
-       (cond
-         ((or (not (eq vbr vv-brand-fn)) (not (null sp))) nil)
-         ((not (pks-fit-p pk-off nrows plen)) nil)
-         ((fx= nrows 0) t)
-         (t (let* ((b0 (fx+ (sg/ADMS-HEADER-BYTES) pk-off))
-                   (pk0 (raw-i61-at raw b0)))
-              (and (not (null pk0)) (scan-pks-eager-loop raw (fx+ b0 8) (fx+ b0 (fxshl nrows 3)) pk0))))))
-      (_ nil)))
+    (bind (raw plen) (eager-bytes vv) (and (not (null raw)) (pks-asc-eager raw plen pk-off nrows))))
 
   ;; Scan offsets in order, by pairs while both offsets of a pair pass and singly otherwise, so that single reads alone
   ;; decide a refusal. The final equality also bounds every preceding offset.
@@ -408,18 +424,24 @@
           (let ((o (ext-bytes-u32-at raw pos)))
             (and (fx>= o prev-o) (scan-offs-eager-loop raw (fx+ pos 4) end-pos o end-off)))))))
 
+  ;; Monotone row offsets of an eager view whose brand the caller already checked.
+  (def- offs-mono-eager ((raw ext-bytes) (plen i64) (offs-off i64) (nrows i64) (dstart i64) (end-off i64)) -> bool
+    (and (fx>= (fxor offs-off nrows) 0) (fx< nrows (fxshr plen 2))
+         (fx<= offs-off (fx- plen (fxshl (fx+ nrows 1) 2)))
+         (let ((b1 (fx+ (sg/ADMS-HEADER-BYTES) (fx+ offs-off 4))))
+           (scan-offs-eager-loop raw b1 (fx+ b1 (fxshl nrows 2)) dstart end-off))))
+
   ;; Verify monotonically non-decreasing row offsets [1..nrows] ending at end-off with zero GC growth on eager view.
   (def vv-scan-offs-mono-eager ((vv VerifiedView) (offs-off i64) (nrows i64) (dstart i64) (end-off i64)) -> bool
-    (match vv
-      ((PrivView vbr raw plen sp)
-       (cond
-         ((or (not (eq vbr vv-brand-fn)) (not (null sp))) nil)
-         ((or (fx< (fxor offs-off nrows) 0) (fx>= nrows (fxshr plen 2))
-              (fx> offs-off (fx- plen (fxshl (fx+ nrows 1) 2))))
-          nil)
-         (t (let ((b1 (fx+ (sg/ADMS-HEADER-BYTES) (fx+ offs-off 4))))
-              (scan-offs-eager-loop raw b1 (fx+ b1 (fxshl nrows 2)) dstart end-off)))))
-      (_ nil)))
+    (bind (raw plen) (eager-bytes vv)
+      (and (not (null raw)) (offs-mono-eager raw plen offs-off nrows dstart end-off))))
+
+  ;; Both eager array scans behind one brand check, for the directory validator that always needs the pair.
+  (def vv-scan-arrays-eager ((vv VerifiedView) (pk-off i64) (offs-off i64) (nrows i64) (dstart i64) (end-off i64))
+      -> bool
+    (bind (raw plen) (eager-bytes vv)
+      (and (not (null raw)) (pks-asc-eager raw plen pk-off nrows)
+           (offs-mono-eager raw plen offs-off nrows dstart end-off))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-Alloc Unboxed Single-Session Binary Search & Row-Span Verification
@@ -503,9 +525,10 @@
           (t (let ((right (fx< mpk target)))
                (eager-bsearch raw base-off target (if right (fx+ mid 1) lo) (if right hi mid) bias)))))))
 
-  ;; Shared brand-checked exact (bias 1) or lower-bound (bias 0) PK binary search over VerifiedView.
-  (def- vv-bsearch-i61-core ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64)
-                            (bias i64)) -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
+  ;; Shared brand-checked exact or lower-bound PK binary search; a flag can't break the midpoint window.
+  (def vv-bsearch-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64)
+                            (exact? bool)) -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
+    (let ((bias (if exact? 1 0)))
     (match vv
       ((PrivView vbr raw plen sp)
        (cond
@@ -523,17 +546,17 @@
                                                0 nrows 0 0 -65536 bm)
                 (bind (vc1 d1) (commit-bm vcache raw sp bm bm1)
                   (values idx ok vc1 d1 (if ok nil (lazyspec-id sp))))))))))
-      (_ (values -1 nil vcache nil nil))))
+      (_ (values -1 nil vcache nil nil)))))
 
   ;; Single-session brand-checked exact PK binary search (0 alloc on warm hit; <= 1 cache commit on cold miss).
   (def vv-bsearch-exact-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64))
       -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
-    (vv-bsearch-i61-core vv vcache pk-off nrows target 1))
+    (vv-bsearch-i61 vv vcache pk-off nrows target t))
 
   ;; Single-session brand-checked lower-bound PK search (0 alloc on warm hit; <= 1 cache commit on cold miss).
   (def vv-bsearch-lower-i61 ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64))
       -> (values i64 bool VerifiedCache bool (? VerifiedSegId))
-    (vv-bsearch-i61-core vv vcache pk-off nrows target 0))
+    (vv-bsearch-i61 vv vcache pk-off nrows target nil))
 
   ;; Find target and verify its row span within one session: (values idx bits ok bm), where bits packs the two offsets.
   ;; A clean miss is idx -1 with bits 0 and ok t.
