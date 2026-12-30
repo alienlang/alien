@@ -471,10 +471,43 @@
         (t
          (progn (print "[SKIP] u64/diet AArch64 run: qemu-aarch64 not found") 0))))))
 
+;; Width for the five standalone library IRV runs below, which hold nearly all of this suite's time. Two at a
+;; time matches the share other multi-target suites take beside run-mt-ci's pool, and it's the only case that
+;; widens: --jobs 1 and a one-worker compiler cap asked for serial work, while a direct call says nothing about
+;; what else its caller is running. The width never follows ALIEN_MT_JOBS beyond two.
+(def- irv-pool-width () -> i64 (!fs-ro !exec)
+  (let* ((suites (env-or "ALIEN_MT_JOBS" "")) (threads (env-or "ALIEN_POOL_MAX_WORKERS" ""))
+         (n (if (fx<= (len suites) 9) (s/parse-pos-int suites) nil))
+         (cap (if (fx<= (len threads) 9) (s/parse-pos-int threads) nil))
+         (cap-ok (or (equal threads "") (and (not (null cap)) (fx>= cap 2)))))
+    (if (and (not (null n)) (fx> n 1) cap-ok (fx> (sh/nproc) 1)) 2 1)))
+
+;; One `sh/run-parallel` result as the `#(rc stdout stderr)` shape of `sh/exec-cmd`, failing closed when the
+;; result at `i` is not the job `label` that was submitted there.
+(def- irv-result ((rs (list any)) (i i64) (label str)) -> any
+  (let ((r (nth i rs)))
+    (if (equal (at r 0) label)
+      (vec (at r 1) (at r 2) (at r 3))
+      (vec 1 "" (cat "run-parallel result identity mismatch: wanted " (cat label (cat ", got " (str (at r 0)))))))))
+
+;; The five standalone library IRV runs, longest first so the pool has no long tail. Two at a time, each verifier
+;; gets one compiler worker: a verifier's own pool saves it a few seconds of wall for about twice the memory,
+;; and these files are independent, so the second process is the better use of that room. Serial runs inherit
+;; the environment unchanged, and no run gets a time limit of its own.
+(def- irv-library-pins ((irv str)) -> (list any) (!io !fs-ro !exec !actors !try)
+  (let* ((width (irv-pool-width))
+         (env (if (fx= width 2) (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) nil))
+         (specs (list (vec "linalg" (list irv "--lib-dir" "lib" "--file" "tests/stdlib/math/linalg_test.aln") env nil nil)
+                      (vec "yaml" (list irv "--lib-dir" "lib" "--file" "lib/data/yaml.aln") env nil nil)
+                      (vec "decimal" (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "tests/stdlib/math/decimal_rational_test.aln") env nil nil)
+                      (vec "hal" (list irv "--lib-dir" "lib" "--file" "tests/os/hal/run_os_hal_core_test.aln") env nil nil)
+                      (vec "rational" (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/num/rational.aln") env nil nil))))
+    (sh/run-parallel width specs)))
+
 ;; Direct IR-unit & standalone IRV pins for Wave-160B audit resolutions (spin-hint `op 75` cold-stub dedup,
 ;; `cse-imm-regs` TLS/arg literal preservation, `share-cmp-tails` lea+tag split guard, AArch64 `num.rational` IRV,
 ;; and public-carry AArch64 `adc` CT verification).
-(def- check-diet-audit-pins ((comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+(def- check-diet-audit-pins ((comp str) (irv str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((r-spin (sh/exec-cmd (list comp "--call" "xa-be-x64-dedup-cold-stubs" "--args"
                    (cat "(((0 \"xfn_sp\") (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)"
                         " (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1) (11 0 1)"
@@ -533,11 +566,10 @@
       (progn (print (cat "[SKIP] Wave-160B standalone IRV pins: " (cat irv " not found"))) f0)
       (let* ((iv-ct (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:0x" "--ct-level" "b") ""))
              (iv-cts (sh/exec-cmd (list irv "--arch" "aarch64" "--file" ct-p "--ct-check" "adc-ct:1x" "--ct-level" "b") ""))
-             (iv-qh (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/stdlib/math/linalg_test.aln") ""))
-             (iv-ym (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "lib/data/yaml.aln") ""))
-             (iv-hl (sh/exec-cmd (list irv "--lib-dir" "lib" "--file" "tests/os/hal/run_os_hal_core_test.aln") ""))
-             (iv-nt (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "lib/num/rational.aln") ""))
-             (iv-dr (sh/exec-cmd (list irv "--lib-dir" "lib" "--arch" "aarch64" "--file" "tests/stdlib/math/decimal_rational_test.aln") "")))
+             (ivs (irv-library-pins irv))
+             (iv-qh (irv-result ivs 0 "linalg")) (iv-ym (irv-result ivs 1 "yaml"))
+             (iv-hl (irv-result ivs 3 "hal")) (iv-nt (irv-result ivs 4 "rational"))
+             (iv-dr (irv-result ivs 2 "decimal")))
         (fx+ f0
           (fx+ (ck (fx= (at iv-ct 0) 0) "AArch64 CT-check accepts public-carry adc-ct (Level B)" (cat (at iv-ct 1) (at iv-ct 2)))
                (fx+ (ck (and (not (fx= (at iv-cts 0) 0)) (s/contains (cat (at iv-cts 1) (at iv-cts 2)) "secret branch"))
@@ -1228,7 +1260,7 @@
                          (cat (at is2 1) (cat (at is2 2) (cat (at ig2 1) (at ig2 2)))))))))))
 
 ;; CLI entrypoint.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cli-args))
          (dir (if (pairp args) (car args) (sh/mktemp-dir "x64_uarch_")))
          (own (not (pairp args)))
