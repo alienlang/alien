@@ -28,10 +28,11 @@
            (cc (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/" arch "-linux-android29-clang")))
       (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
 
-  ;; Every compiler run. Each C target compiles the runtime rows with ampk.h first and the kernel rows
-  ;; against ampk_kernels.h alone, just as the remaining C tiers include it. Apps include the public header
-  ;; from C++ too, so with cxx both C++ compilers state the host rows against that header and the records of
-  ;; ampk_abi_s.als, and the kernel rows stay C-only with the other internal constants.
+  ;; Every compiler run. Each C target compiles the public and ampk_abi_s.als rows with ampk.h first, then the tier
+  ;; and CPU rows with ampk_kernels.h alone, because the two spellings can't share a translation unit. The kernels
+  ;; probe reaches ampk_numerics.h through that header, exactly as the C units do, so it also states the block sizes.
+  ;; Apps include the public header from C++ too, so with cxx both C++ compilers state the host rows against it and
+  ;; the records of ampk_abi_s.als.
   (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
@@ -204,17 +205,23 @@
          t)
         (t (error "Wasm protocol or memory export signature drift")))))
 
-  ;; Compile one probe without output. A C++ probe also gets the ampk_abi_s.als header for this host, before the
-  ;; public headers its consumer includes, since no app includes an internal header. A C probe instead gets
-  ;; the remaining C headers its order names, so the shared tables still answer to the production C records.
+  ;; The Alien target whose ampk_abi_s.als header a probe target reads. ARMv7 has no Alien target of its own, so it
+  ;; reads the 32-bit header: that header's own static assertions and the pin tables then fail unless the ARMv7
+  ;; compiler lays every record out at the same offsets, which is exactly the claim the ILP32 rows make.
+  (def- probe-abi-target ((target str)) -> str (!io !exec)
+    (cond ((member target (list "wasm32" "armv7")) "wasm32-none")
+          ((member target (list "a64" "ios" "macos")) "aarch64-none")
+          (t (let ((host (tc/host-alien-target))) (if (equal host "") "x86-64-none" host)))))
+
+  ;; Compile one probe without output. An "ampk.h" probe gets the compiler-written ampk_abi_s.als header for its
+  ;; target in either language, since no private runtime header declares those records; the C++ consumer still
+  ;; includes the public header itself, after that header. Every other probe needs no such header.
   (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
-    (let ((hs (ap/probe-headers p (shader-header dir) (cp/probe "arch" dir) (cat dir "/wasm_leaf_abi.h")))
-          (host (tc/host-alien-target)))
-      (fact/judge (compiler-argv cc (ap/probe-target p)) (ap/probe-lang p) flags
-                  (if (equal (ap/probe-lang p) "c++")
-                    (append hs (list (cp/abi-header dir (if (equal host "") "x86-64-none" host))))
-                    hs)
-                  (ap/probe-rows p) negate (cat dir "/abi_probe"))))
+    (fact/judge (compiler-argv cc (ap/probe-target p)) (ap/probe-lang p) flags
+                (ap/probe-headers p (shader-header dir) (cp/probe "arch" dir) (cat dir "/wasm_leaf_abi.h")
+                                  (if (equal (ap/probe-order p) "ampk.h")
+                                    (cp/abi-header dir (probe-abi-target (ap/probe-target p))) ""))
+                (ap/probe-rows p) negate (cat dir "/abi_probe")))
 
   ;; Judge the rows of a leaf's records with Clang: "" when all of them match and all of them fail negated, else what went
   ;; wrong.
@@ -536,7 +543,8 @@
                 (cat "head[0]=state has_tok max_stack_used body[1]=slab_size tok sections[0]=meta_sec sections[7]=r0_bounce "
                      "role_ptr[0] role_ptr[12] role_ptr[13] role_size[0] role_size[12] role_size[13]"))))
 
-  ;; The prototypes of the C ABI as the compiler derives them. mlm_abi_pins.aln pins the C declarations of these four.
+  ;; The prototypes of the C ABI as the compiler derives them, which is where the two internal ones are pinned now.
+  ;; mlm_abi_pins.aln pins the public declarations of the other two.
   (def- tok-api-protos () -> (list str)
     (list (cat "int32_t ampk_validate_tokenizer(const struct tokprefix *pi, void *sec, uint64_t sec_size, void *rank, uint64_t rank_size, "
                "void *trie, uint64_t trie_size, struct tokinfo *tok, struct tokerror *e);")
@@ -659,8 +667,8 @@
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
 
   ;; Judge ampk_abi_s.als itself against the shared pin tables for one target, and read its header as C++20 too. The
-  ;; C probes judge the same tables against the remaining C headers, so neither side can move a record on its own. Every
-  ;; row also has to fail negated, as judge-facts requires of any table.
+  ;; header has to stand on its own here, without ampk.h beside it. Every row also has to fail negated, as
+  ;; judge-facts requires of any table.
   (def- check-abi-records ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins abi records " c-target)) (stem (cat dir "/abi_records_" c-target)))
       (if (null cc) (tc/skip (cat label ": clang not found"))
@@ -818,8 +826,8 @@
   ;; Every prototype that no public header declares, for one target: the text operators with their kernel calls
   ;; and dispatch, the floating-point bracket, the CPU tier choice, the speech operators and the Whisper grammar,
   ;; plus the native pool where there is one. Each header comes from the production build of its unit, with a
-  ;; scratch copy only where an exported parameter name isn't one C can spell, since the definitions are the
-  ;; only side left once the internal C headers go.
+  ;; scratch copy only where an exported parameter name isn't one C can spell. The definitions are the only
+  ;; side left, since the runtime keeps no internal C header.
   (def- check-internal-leaves ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins internal leaves " c-target)) (stem (cat dir "/leaves_" c-target)))
       (if (null cc) (tc/skip (cat label ": clang not found"))
@@ -922,7 +930,7 @@
               (append (bridge-fields (s/split-ws (nth 2 r)) ty c) (bridge-rows (cdr records)))))))
 
   ;; Compare the layouts of the Metal modules, as the compiler lays them out for tgt, with each other and with the
-  ;; records of ampk_abi_s.als. The C probes judge those same records against the remaining C headers. Negated, every row must fail.
+  ;; records of ampk_abi_s.als. Negated, every row must fail.
   (def- check-bridge ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins metal bridge " c-target)) (stem (cat dir "/metal_bridge_" c-target)))
       (if (null cc)

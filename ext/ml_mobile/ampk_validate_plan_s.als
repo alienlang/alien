@@ -1,4 +1,5 @@
-;;; Public C ABI of the AMPK validators. ampk_rt_internal.h declares the ones that C calls.
+;;; Public C ABI of the AMPK validators. Callers declare these entry points in Typed Alien-S, and the checks pin
+;;; the declarations that the compiler writes from these definitions.
 ;;; Compiled as one module with ampk_view_s.aln and ampk_plan_s.aln, whose leaves do every check, so that all targets
 ;;; including wasm32-none call them directly. A C `int` is isize here, which --emit-header prints as ptrdiff_t: a full
 ;;; register on LP64, whose low half C reads, and 32 bits on wasm32. `size_t` is usize.

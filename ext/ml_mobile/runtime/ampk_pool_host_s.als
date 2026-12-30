@@ -24,7 +24,7 @@
     ;; The errno of this thread. The loop of ampk_open_api_s.als reads it too.
     (def ampk_host_errno () -> i64 (return (ptr-load-i32 (c-errno) 0)))
 
-    ;; Call an ampk_par_task_fn. A function pointer has to come from memory, so its address goes through a stack slot.
+    ;; Call a pool task of ampk_model.par_run. A function pointer has to come from memory, so its address goes through a stack slot.
     (struct-layout Task (f (c-fn ((ctx i64) (tid u32) (begin u32) (end u32)) -> i32)))
     (def- run-task ((fn i64) (ctx i64) (tid i64) (range i64)) -> i64
       (let ((word i64 fn))

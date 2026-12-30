@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_speech.aln -- Normative pure-Alien bit-exact reference for AMPK speech and VAD ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2, 9.2 and 9.3).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_math_e10_s.als, ext/ml_mobile/include/ampk_rt_internal.h
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_math_e10_s.als, ext/ml_mobile/ampk_whisper_s.als
 ;;; and ext/ml_mobile/text/ampk_ops_text_s.als bit for bit using single-rounded IEEE-754 binary32 operations.
 (module ml_mobile.ref_speech
   (import ml.math_pure :as mp)
@@ -19,7 +19,7 @@
           ref-reflect-pad ref-stft-power ref-mel-log ref-conv1d ref-magnitude
           ref-relu ref-sigmoid ref-concat ref-copy ref-lstm
           ref-full-attn ref-cross-kv ref-cross-attn ref-logit-rules ref-whisper-grammar-check)
-  ;; Parsed Whisper special-token inventory and greedy logit-rule defaults (ampk_rt_internal.h).
+  ;; Parsed Whisper special-token inventory and greedy logit-rule defaults (ampk_whisper_meta of ampk_abi_s.als).
   (struct WhisperMeta (vocab i64) (multilingual bool) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (first-ts i64) (transcribe i64) (translate i64) (has-solm bool) (solm i64) (suppress-blank bool) (suppress-nst bool) (max-init-ts-ticks i64) (langs (list i64)) (suppress (list i64)))
   ;; Result of Whisper Section 7.2 prompt-grammar automaton over TOKEN_HISTORY.
   (struct GrammarState (ok bool) (state i64) (header-complete bool) (sampled-start i64) (no-timestamps bool))

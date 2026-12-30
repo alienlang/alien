@@ -9,7 +9,7 @@
   (profile u32) (fam u32) (p7 u64)
   (idaz u8) (tiny u8) (cdaz u8) (dsgn u8) (fsgn u8) (fp0 u8) (fp1 u8) (fp2 u8)
   (e0 u64) (e1 u64) (e2 u64) (e3 u64) (e4 u64) (e5 u64))
-;; ext/ml_mobile/include/ampk_rt_internal.h ampk_metal_open_stats (104 B).
+;; ampk_metal_open_stats of ext/ml_mobile/ampk_abi_s.als (104 B).
 (struct-layout M3OpenStats
   (active u32) (profile u32) (reason u32) (obj_c u32) (residual u64) (pad0 u64)
   (g0 u64) (g1 u64) (g2 u64) (g3 u64) (o0 u64) (o1 u64) (o2 u64) (o3 u64) (allowance u64))

@@ -8,7 +8,7 @@
   (if (not (ptr-null? used)) (ptr-put-u32! used 0 0))
   (return 0))
 
-;; An ampk_par_task_fn, or AMPK_ERR_ARG (1) without one.
+;; Run the pool task of ampk_model.par_run as one share, or AMPK_ERR_ARG (1) without one.
 (def ampk_pool_run ((p u32) (n u32) (fn (c-fn ((ctx c-ptr) (tid u32) (begin u32) (end u32)) -> i32)) (ctx c-ptr)) -> i32
   (if (ptr-null? fn) (return 1))
   (return (call-fn-ptr fn ctx 0 0 n)))

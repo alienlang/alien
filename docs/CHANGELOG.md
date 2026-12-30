@@ -127,6 +127,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   that don't need bulk-memory. Callback state stays on each invocation's stack, so a nested WASI open can't clobber
   the outer prefix. Wasm32 static storage now reaches 16 MiB, and call arguments share the outlined `-Os` u32 guard
   with addresses. Every Wasm32 profile shrinks, by 107 to 250 bytes, and the AArch64 profiles don't move.
+- **AMPK has no private runtime C header:** `ext/ml_mobile/ampk_abi_s.als` now spells the model and the rest of
+  the runtime records on its own, so the private header and its 89 lines are gone. The ABI checks judge those
+  records beside `ampk.h` under each compiler, and a separate probe keeps the tier, CPU features and prototypes
+  of `ampk_kernels.h` answering to the same numbers, because the C tiers still compile against that header.
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
   `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
   decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add

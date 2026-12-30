@@ -1,21 +1,23 @@
 ;;; ext/ml_mobile/ampk_abi_s.als -- The AMPK kernel tier and internal runtime records, in Typed Alien-S.
 ;;;
-;;; The ABI, Studio and C probes get these records from build/alien --emit-header --emit-struct-defs, so no
-;;; harness, bench or example includes an internal C header. mlm_abi_pins.aln keeps the two sides honest:
-;;; its C probes judge every shared layout row against the remaining C headers (ampk_rt_internal.h for the
-;;; runtime, ampk_kernels.h alone for the tiers), while the abi jobs in mlm_abi_check.aln judge the same
-;;; rows against this file on each target. A layout can't move on either side without failing the shared numbers.
+;;; This file is the only spelling of the runtime records. The ABI checks, the Studio layout check, the typed
+;;; and pool C probes, the Metal bridge and the native bounds caller all get them from
+;;; build/alien --emit-header --emit-struct-defs, because the runtime keeps no private C header any longer.
+;;; mlm_abi_pins.aln holds the numbers: its ampk.h probes judge every shared layout row against this file beside
+;;; the public header under each compiler, its kernels probes judge the tier and the CPU features where
+;;; the remaining C tiers declare them, and the abi jobs read this file's header on its own on each target. A
+;;; layout can't move on either side without failing the shared numbers.
 ;;;
-;;; A few C spellings have no Typed Alien-S form. These records match the C ones in layout and calling
-;;; convention, not in every C type, so the pins state each side's exact spelling where they differ. A
-;;; batched kernel takes its activation array as (ptr ampk_activation) rather than a double pointer. The
-;;; tier name is a const uint8_t * where C has a const char *, the Metal strings are int8_t[32] where C has
-;;; char[32], whose signedness varies by target, and idx, has_nots, valid and the callbacks say int32_t or
-;;; 32-bit results where C says int. record_sp carries its address as a usize, which the compiler
-;;; writes as size_t, because Typed Alien-S has no uintptr_t; the pins keep the C callback at uintptr_t and
-;;; require the two pointer-width integers to share a size and alignment. Enum constants, macros and the
-;;; prototypes of functions that other units define aren't records, so they stay with the C headers that
-;;; declare them and the C rows that pin them.
+;;; A few ampk_kernels.h spellings have no Typed Alien-S form. These records match that header in layout and
+;;; calling convention, not in every C type, so the pins state each side's exact spelling where they differ. A
+;;; batched kernel takes its activation array as (ptr ampk_activation) rather than a double pointer, the tier
+;;; name is a const uint8_t * where C has a const char *, and the feature words are uint32_t where C says
+;;; unsigned int. The runtime records answer to their own definitions alone: the Metal strings are int8_t[32],
+;;; idx, has_nots, valid and the callbacks say int32_t or 32-bit results, and record_sp carries its address as
+;;; a usize, which the compiler writes as size_t. The pins require size_t and uintptr_t to share a size and an
+;;; alignment, since callers still pass an address there. Enum constants, macros and the prototypes of
+;;; functions that other units define aren't records; the public ones stay in ampk.h, the tier ones in
+;;; ampk_kernels.h, and the internal definitions carry their own compiler-written declarations.
 
 ;; Saved floating-point environment, the control and status words of the contract bracket.
 (struct-layout ampk_fenv_saved (control u64) (status u64))
@@ -139,7 +141,7 @@
   (i (array u32 6))
   (f0 f32))
 
-;; Core runtime model state shared across C adapters and Typed Alien-S leaves.
+;; Core runtime model state shared across the Typed Alien-S leaves and their probes.
 (struct-layout ampk_model
   (state u32) (committed_pos u32) (eff_ctx u32) (eff_threads u32)
   (weights_mode u32) (ledger_slot u32) (has_tok u32) (max_stack_used u32)

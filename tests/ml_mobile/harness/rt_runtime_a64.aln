@@ -9,7 +9,7 @@
 (import rt_f32_abi :as f32)
 (import rt_prefill_env :as pe)
 
-;; Direct AMPK runtime and fenv C API declarations, whose types mlm_abi_pins.aln pins.
+;; Direct AMPK runtime and fenv C API declarations, whose layouts mlm_abi_pins.aln pins against ampk_abi_s.als.
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
 (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
 (extern-c x-q4-l1-sc "ampk_dot_q4_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> u64)

@@ -133,7 +133,7 @@
         (hcat-f32-rows a b ra-b rb-b (fx+ r 1) rows
                        (cons (cat (sub a oa (fx+ oa ra-b)) (sub b ob (fx+ ob rb-b))) acc)))))
 
-  ;; ---- Whisper Family 4 TOKENIZER and META tail keys 5..16 (Appendix A.7, A.8 & ampk_rt_internal.h) ----
+  ;; ---- Whisper Family 4 TOKENIZER and META tail keys 5..16 (Appendix A.7, A.8 & ampk_abi_s.als) ----
 
   ;; Build Whisper Family 4 decode-only TOKENIZER section (0 merges, 0 unicode ranges, 0 specials).
   (def build-whisper-tokenizer ((tokens (list str))) -> (pair bool str)

@@ -11,7 +11,8 @@
     lcg32 hex8 hex64-buf eq-u64-buf eq-u32-span nth-str)
   (import rt_io :only (x-guarded x-guarded-free x-buf-alloc x-buf-free x-read-file x-file-free))
 
-  ;; Direct AMPK C API declarations, whose types mlm_abi_pins.aln pins.
+  ;; Direct AMPK C API declarations. mlm_abi_pins.aln pins the public and tier types, and the compiler-written
+  ;; headers pin the internal definitions.
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (extern-c x-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
   (extern-c x-xxh-update "ampk_xxh64_update" ((st c-ptr) (p c-ptr) (n u64)) -> void)

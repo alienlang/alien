@@ -77,7 +77,8 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11 units and Typed Alien-S leaves in `ext/ml_mobile/`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11 units and Typed Alien-S leaves in `ext/ml_mobile/`, with the kernel headers in
+  `ext/ml_mobile/include/` and the runtime records in `ext/ml_mobile/ampk_abi_s.als`.
   - `ampk_tier_wasm.c` builds the SIMD128 and Relaxed-SIMD tiers. The ISA flags of each object select its tier.
   - The NEON and DotProd tiers are Typed Alien-S leaves in `ext/ml_mobile/neon/`. `build_scalar.aln` adds them to the portable scalar object and derives the baseline copy of the shared kernels. Only leaves with the `(attrs a64-dotprod)` contract contain SDOT. `neon/ampk_neon_tiers_s.als` holds both tables.
   - The Typed Alien-S protocol leaf `runtime/ampk_wasm_s.als` owns the WASI preview1 transport, including both reader
@@ -133,7 +134,7 @@ included.
       - `tok_native.o`, one module joined from three sources: `ext/ml_mobile/leaves/ampk_tok_e9_s.als` (validation,
         special-token trie, vocab index and bounded indexed-heap BPE), `ext/ml_mobile/leaves/ampk_tokenize_view_s.als`
         (request checks and piece boundaries) and `ext/ml_mobile/ampk_tok_s.als` (special-token split, counting and
-        writing passes). The leaves share one context record, `TokCtx`, which is `ampk_tok_info` in C. The abi suite
+        writing passes). The leaves share one context record, `TokCtx`, which is `ampk_tok_info` in `ampk_abi_s.als`. The abi suite
         compares every field on LP64 and Wasm32. The buffers arrive as slices, because a Wasm32 leaf cannot turn a
         stored address into one, so this unit calls no other object and stays free of statics.
         `tok_api.o` holds the C ABI above it: `ext/ml_mobile/ampk_tok_api_s.als` loads the pointers of `ampk_tok_info`
@@ -143,7 +144,7 @@ included.
         Split stripes and complete input stripes use the same four-lane loop. Finalization is read-only.
       - `ampk_run_s.o` from `ext/ml_mobile/runtime/ampk_run_s.als`: layout sizes, role binding, token checks and commits,
         sampling and reset admission, the Metal greedy test, audio and VAD state, and the read-only accessors.
-        `test_abi_pins.aln` compares the leaves' view of `ampk_model` with the C struct, and checks the records that the
+        `test_abi_pins.aln` compares the leaves' view of `ampk_model` with `ampk_abi_s.als`, and checks the records that the
         speech, vision and Metal leaves share with the runtime core.
   - The runtime core, which `ext/ml_mobile/runtime/build_run.aln` builds for a target and profile. It joins
     the `ampk_run_*_s.als` modules that both need, picks the lines marked for the target and gives addresses, sizes and C

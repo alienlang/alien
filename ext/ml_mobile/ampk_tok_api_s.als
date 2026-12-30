@@ -2,7 +2,7 @@
 ;;; work. They take every buffer as a base and a length and never see a stored pointer, so that unit needs no C calls.
 ;;; build_tok_api.aln compiles this file for each target and adds err_text, the NUL-terminated messages, and text_at, their
 ;;; address. A size_t and a stored pointer are usize, so one source serves LP64 and Wasm32. mlm_abi_check.aln compares the
-;;; records and the prototypes with ampk_rt_internal.h and ampk.h.
+;;; records and the prototypes with ampk_abi_s.als and ampk.h.
 
 ;; ampk_prefix_info up to its META pointer, ampk_tok_info, ampk_model up to its role sizes, and ampk_err.
 (struct-layout TokPrefix (table (array u64 71)) (meta usize))
