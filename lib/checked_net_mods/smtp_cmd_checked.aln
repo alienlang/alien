@@ -1,0 +1,986 @@
+;;; Pure, zero-GC RFC 5321, RFC 4954 and RFC 3030 SMTP command, multi-line
+;;; reply and DATA dot-stuffing checked wire codec. It uses zero imports and
+;;; works under `--caps none --strict-types --fail-on-opt-fallback`, with
+;;; reusable metadata, direct self-tail loops and O(1) extra space.
+;;;
+;;; Framing comes first because it is the security boundary. Every command,
+;;; reply and DATA line ends in exactly CRLF, while a bare CR, a bare LF or a
+;;; NUL anywhere in the line being read fails with `-3`. That rule blocks the
+;;; SMTP smuggling forms that end DATA with LF-dot-LF, CR-dot-CR or
+;;; LF-dot-CRLF instead of the only real terminator, dot-CRLF at the start of
+;;; a line. A `max-len` of zero selects the RFC default line cap: 512 bytes
+;;; for a command or reply line, including CRLF (sections 4.5.3.1.4 and
+;;; 4.5.3.1.5), and 1000 bytes for a DATA line (section 4.5.3.1.6). Any
+;;; other `max-len` is the caller's per-line cap. Scans never read past the
+;;; cap by more than the byte that proves a line is too long, and a whole
+;;; command or emitter source that already exceeds its cap or its known
+;;; destination room fails before its syntax is scanned at all.
+;;;
+;;; Commands are case-insensitive and admit exactly these argument shapes,
+;;; with no leading space, no tab separators and no source routes:
+;;;   - `HELO SP Domain`, `EHLO SP (Domain / address-literal)`, where a domain
+;;;     has 1..63-byte alphanumeric/hyphen labels, no leading or trailing
+;;;     hyphen and at most 255 bytes, and a literal is a strict IPv4 quad or
+;;;     `[IPv6:...]` with one optional `::` and an optional IPv4 tail;
+;;;   - `MAIL FROM:<Reverse-path> *(SP param)`, including the null bounce
+;;;     path `<>`, and `RCPT TO:<Forward-path> *(SP param)`, including a
+;;;     case-insensitive `<Postmaster>`. The local part is a dot-string or a
+;;;     quoted-string of at most 64 wire bytes, and the whole path, brackets
+;;;     included, is at most 256 bytes;
+;;;   - ESMTP parameters are `keyword ["=" value]`. A keyword starts with a
+;;;     letter or digit and continues with letters, digits and hyphens, a
+;;;     value is printable 0x21..0x7e except `=`, duplicate keywords fail in
+;;;     any case, `SIZE` must carry digits, and 32 parameters is the most a
+;;;     command may hold, which keeps duplicate checking linear;
+;;;   - `DATA`, `RSET`, `QUIT` and `STARTTLS` take no argument at all;
+;;;     `NOOP` and `HELP` take optional text, while `VRFY` and `EXPN` require
+;;;     it. Text is printable ASCII, spaces included;
+;;;   - `AUTH SP mech [SP (base64 / "=")]` needs a 1..20-byte mechanism of
+;;;     uppercase letters, digits, `-` and `_`, and canonical base64 whose
+;;;     padding bits are zero; `BDAT SP chunk-size [SP "LAST"]` needs an
+;;;     unsigned decimal that fits a fixnum.
+;;; Replies follow section 4.2. Each line has a code whose digits match
+;;; 2..5, 0..5 and 0..9, then `-` for a continuation or a space or nothing
+;;; for the final line, and every line of one reply must repeat the exact
+;;; code of its first line. Reply text is HTAB or printable ASCII, never
+;;; another control, DEL or an 8-bit byte, and a tab still can't replace
+;;; the separator. `max-lines` bounds the reply, and the line
+;;; iterator carries the code and count the caller got from the previous
+;;; line, so it applies the same rules with the same status and offset.
+;;; DATA blocks apply section 4.5.2 transparency: a line that starts with a
+;;; dot is either the terminator or is dot-stuffed, and content bytes are
+;;; HTAB, printable ASCII or 8-bit bytes, never another control or DEL.
+;;; The stuffed dot doesn't count against the line cap, so under the default
+;;; cap a logical line of 998 payload bytes starting with a dot travels as
+;;; 1001 wire bytes, while 999 payload bytes still fail with or without a
+;;; dot. `max-lines` there counts content lines, not the terminator.
+;;;
+;;; Errors are negative, offsets are absolute, and `-1` alone reports offset
+;;; `-1`. Argument and cap checks come before syntax, framing comes before
+;;; the grammar of its line, and a malformed component generally reports its
+;;; own start, while a bad text or DATA byte reports that byte:
+;;;   -1 bad bounds, budgets, state or short metadata   -9 bad AUTH
+;;;   -2 line length cap (offset of the cap)          -10 bad BDAT
+;;;   -3 bare CR or LF, NUL, or missing CRLF          -11 bad reply line
+;;;   -4 unknown or malformed verb                    -12 reply code mismatch
+;;;   -5 wrong argument shape or command text         -13 too many lines
+;;;   -6 bad domain or address literal                -14 trailing bytes, or
+;;;   -7 bad path or local part                           no final line or
+;;;   -8 bad, duplicate or excess ESMTP parameter         DATA terminator
+;;;   -15 bad DATA content or dot-stuffing
+;;;   -16 destination too small (emitters only)
+;;; Metadata holds 12 slots and every call resets all of them. Slots past 12
+;;; belong to the caller and never change, while a short vector is cleared to
+;;; `-1` throughout. On an error, slots 2..11 read `-1`:
+;;;   [0] rc (0, 1 for an exhausted command stream, or an error)
+;;;   [1] error offset          [6] next position after the unit
+;;;   [2] verb id, reply code,  [7] parameter, line or content-line count
+;;;       or 0 for DATA         [8] BDAT size, final flag, or stuffed lines
+;;;   [3] unit start            [9] command flags, separator, or empty lines
+;;;   [4] argument, text or     [10] unit length, or unstuffed DATA length
+;;;       block content start   [11] verb length, last line start, or block
+;;;   [5] content end, text end,     length
+;;;       or terminator start
+;;; A reply validator reports the first line's text start, the final line's
+;;; content end and separator; the iterator reports its own line throughout
+;;; and returns the count after that line. Command flags are 1 for BDAT
+;;; `LAST`, 2 for a null reverse path, 4 for Postmaster and 8 for an AUTH
+;;; initial response. Emitters validate their arguments, framing, syntax and
+;;; exact room before they write, so a refusal leaves every destination byte
+;;; untouched. A command emitter takes content without CRLF and adds it, a
+;;; reply emitter writes a bare code for an empty final line, DATA stuffing
+;;; takes CRLF lines and adds the terminator, and unstuffing returns exactly
+;;; the lines that stuffing accepts. Source and destination must not alias.
+;;; Every public scalar is an `int` that passes `fixnump` and then a raw
+;;; `u64<` range test before any fixnum arithmetic, so forged wide slots
+;;; such as 2^60, INT64_MAX and INT64_MIN fail closed without allocating.
+;;; The reusable-buffer entry points allocate 0 B; only the three `valid?`
+;;; wrappers and `smtp-meta-new` allocate a metadata vector.
+(module smtp_cmd_checked
+  (export SMTP-META-LEN SMTP-DEFAULT-LINE-LEN SMTP-DEFAULT-DATA-LEN
+          SMTP-MAX-PARAMS SMTP-VERB-HELO SMTP-VERB-EHLO SMTP-VERB-MAIL
+          SMTP-VERB-RCPT SMTP-VERB-DATA SMTP-VERB-RSET SMTP-VERB-QUIT
+          SMTP-VERB-NOOP SMTP-VERB-VRFY SMTP-VERB-EXPN SMTP-VERB-HELP
+          SMTP-VERB-AUTH SMTP-VERB-STARTTLS SMTP-VERB-BDAT
+          smtp-meta-new smtp-meta-get smtp-rc-name
+          smtp-cmd-validate-range smtp-cmd-stream-validate-range smtp-cmd-valid?
+          smtp-reply-validate-range smtp-reply-line-next-range smtp-reply-valid?
+          smtp-data-validate-range smtp-data-valid?
+          smtp-data-stuff-size smtp-data-stuff-check smtp-data-stuff-into
+          smtp-data-unstuff-size smtp-data-unstuff-check smtp-data-unstuff-into
+          smtp-emit-cmd-size smtp-emit-cmd-check smtp-emit-cmd-into
+          smtp-emit-reply-line-size smtp-emit-reply-line-check
+          smtp-emit-reply-line-into)
+
+  ;; Reusable metadata owns twelve slots, whatever tail the caller keeps.
+  (def SMTP-META-LEN () -> i64 12)
+  ;; RFC 5321 command and reply line cap, CRLF included.
+  (def SMTP-DEFAULT-LINE-LEN () -> i64 512)
+  ;; RFC 5321 text line cap for DATA, CRLF included.
+  (def SMTP-DEFAULT-DATA-LEN () -> i64 1000)
+  ;; Parameter ceiling that keeps duplicate checking strictly linear.
+  (def SMTP-MAX-PARAMS () -> i64 32)
+  ;; Verb id for HELO.
+  (def SMTP-VERB-HELO () -> i64 1)
+  ;; Verb id for EHLO.
+  (def SMTP-VERB-EHLO () -> i64 2)
+  ;; Verb id for MAIL.
+  (def SMTP-VERB-MAIL () -> i64 3)
+  ;; Verb id for RCPT.
+  (def SMTP-VERB-RCPT () -> i64 4)
+  ;; Verb id for DATA.
+  (def SMTP-VERB-DATA () -> i64 5)
+  ;; Verb id for RSET.
+  (def SMTP-VERB-RSET () -> i64 6)
+  ;; Verb id for QUIT.
+  (def SMTP-VERB-QUIT () -> i64 7)
+  ;; Verb id for NOOP.
+  (def SMTP-VERB-NOOP () -> i64 8)
+  ;; Verb id for VRFY.
+  (def SMTP-VERB-VRFY () -> i64 9)
+  ;; Verb id for EXPN.
+  (def SMTP-VERB-EXPN () -> i64 10)
+  ;; Verb id for HELP.
+  (def SMTP-VERB-HELP () -> i64 11)
+  ;; Verb id for AUTH.
+  (def SMTP-VERB-AUTH () -> i64 12)
+  ;; Verb id for STARTTLS.
+  (def SMTP-VERB-STARTTLS () -> i64 13)
+  ;; Verb id for BDAT.
+  (def SMTP-VERB-BDAT () -> i64 14)
+
+  ;; ==========================================================================
+  ;; 1. Raw admission, bytes and metadata
+  ;; ==========================================================================
+
+  ;; True iff x is a nonnegative fixnum; the raw test rejects every negative
+  ;; and every value at or past 2^60 without boxing it first.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; True iff [s..e) lies inside a buffer of n bytes, so s and e are safe.
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
+    (and (size? s) (size? e) (fx<= s e) (fx<= e n)))
+  ;; True iff a write of k bytes at wp fits n bytes, checked by subtraction.
+  (def- span? ((n i64) (wp i64) (k i64)) -> bool
+    (and (size? n) (size? wp) (size? k) (fx<= wp n) (fx<= k (fx- n wp))))
+  ;; Byte at i, or zero outside the buffer, which framing then refuses.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (u64< i (u8-vec-len buf)) (u8-vec-ref buf i) 0))
+  ;; Write one byte when it is in range, and otherwise change nothing.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (u64< wp (u8-vec-len out)) (u64< b 256)) (u8-vec-set out wp b) out))
+  ;; The caller's cap, with zero meaning the RFC default for this line kind.
+  (def- cap-of ((max-len i64) (default i64)) -> i64
+    (if (fx= max-len 0) default max-len))
+
+  ;; Allocate metadata once and reuse it for every hot call that follows.
+  (def smtp-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Clear slots i..n-1, which is how a short vector fails closed.
+  (def- clear-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) m (clear-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; Write all twelve owned slots, or clear a vector that can't hold them.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (kind i64) (s i64) (cs i64)
+                    (ce i64) (nx i64) (count i64) (aux i64) (aux2 i64)
+                    (size i64) (last i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12)
+      (let ((n (i64-vec-len m))) (clear-loop m 0 n))
+      (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 kind) 3 s))
+             ((b !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 cs) 5 ce) 6 nx) 7 count))
+             ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set b 8 aux) 9 aux2) 10 size)))
+        (i64-vec-set c 11 last))))
+  ;; Record an error and reveal none of the spans a partial scan had found.
+  (def- meta-fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  ;; Read one slot, or -1 for a short vector, a bad index or a forged wide
+  ;; slot. The slot test stays on the raw word, so it can't trap or allocate.
+  (def smtp-meta-get ((m &i64-vec) (idx int)) -> i64
+    (if (and (fixnump idx) (u64< idx 12) (fx>= (i64-vec-len m) 12)
+             (u64< (u64- (i64-vec-ref m idx) -16) 1152921504606846992))
+      (i64-vec-ref m idx) -1))
+  ;; Name a status code for diagnostics; anything else is unknown.
+  (def smtp-rc-name ((rc int)) -> str
+    (if (and (fixnump rc) (u64< (u64- rc -16) 18))
+      (case rc
+        (0 "ok") (1 "exhausted")
+        (-1 "bad bounds, budgets, state or short metadata")
+        (-2 "line length cap exceeded")
+        (-3 "bare CR or LF, NUL, or missing CRLF")
+        (-4 "unknown or malformed verb")
+        (-5 "wrong argument shape or command text")
+        (-6 "bad domain or address literal")
+        (-7 "bad path or local part")
+        (-8 "bad, duplicate or excess ESMTP parameter")
+        (-9 "bad AUTH mechanism or initial response")
+        (-10 "bad BDAT chunk size or LAST")
+        (-11 "bad reply line")
+        (-12 "reply code mismatch")
+        (-13 "too many lines")
+        (-14 "trailing bytes or missing final line or DATA terminator")
+        (-15 "bad DATA content or dot-stuffing")
+        (-16 "destination too small")
+        (else "unknown smtp error"))
+      "unknown smtp error"))
+
+  ;; ASCII digit test on one bounded byte.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII letter test, with no locale or Unicode reading of the wire.
+  (def- alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; ASCII letter or digit, the core of labels and keywords.
+  (def- alnum? ((b i64)) -> bool (or (digit? b) (alpha? b)))
+  ;; Hex digit in either case.
+  (def- hex? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+  ;; Fold one ASCII letter to lowercase and leave every other byte alone.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; Match a lowercase literal at p without reading past e.
+  (def- match-loop ((buf &u8-vec) (p i64) (e i64) (s str) (i i64)) -> bool
+    (cond ((fx>= i (len s)) t)
+          ((fx>= (fx+ p i) e) nil)
+          ((fx= (lower (get-u8 buf (fx+ p i))) (byte s i)) (match-loop buf p e s (fx+ i 1)))
+          (t nil)))
+  ;; True iff the literal fits at p and matches there in any case.
+  (def- match-at? ((buf &u8-vec) (p i64) (e i64) (s str)) -> bool
+    (and (fx<= (len s) (fx- e p)) (match-loop buf p e s 0)))
+  ;; True iff [s..e) is exactly the literal, in any case.
+  (def- span-is? ((buf &u8-vec) (s i64) (e i64) (text str)) -> bool
+    (and (fx= (fx- e s) (len text)) (match-loop buf s e text 0)))
+  ;; First occurrence of byte b in [i..e), or e when there is none.
+  (def- find-byte ((buf &u8-vec) (i i64) (e i64) (b i64)) -> i64
+    (cond ((fx>= i e) e) ((fx= (get-u8 buf i) b) i) (t (find-byte buf (fx+ i 1) e b))))
+
+  ;; ==========================================================================
+  ;; 2. Strict CRLF framing
+  ;; ==========================================================================
+
+  ;; Scan one line to its CRLF; values rc, offset, content end and next. The
+  ;; limit is the cap or the range end, whichever comes first, so a hostile
+  ;; stream costs the cap and never the rest of the buffer.
+  (def- line-loop ((buf &u8-vec) (i i64) (e i64) (lim i64)) -> (values i64 i64 i64 i64)
+    (cond ((fx>= i lim) (if (fx< lim e) (values -2 lim -1 -1) (values -3 e -1 -1)))
+          ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10)) (values -3 i -1 -1))
+          ((fx= (get-u8 buf i) 13)
+           (cond ((or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10))) (values -3 i -1 -1))
+                 ((fx> (fx+ i 2) lim) (values -2 lim -1 -1))
+                 (t (values 0 -1 i (fx+ i 2)))))
+          (t (line-loop buf (fx+ i 1) e lim))))
+  ;; One capped line at p, with the cap clamped so p plus cap can't overflow.
+  (def- line-scan ((buf &u8-vec) (p i64) (e i64) (cap i64)) -> (values i64 i64 i64 i64)
+    (line-loop buf p e (if (fx> cap (fx- e p)) e (fx+ p cap))))
+  ;; Frame a whole single command: every CR needs its LF, no LF or NUL may
+  ;; stand alone, and the first CRLF is remembered so trailing smuggling
+  ;; bytes report as framing rather than as harmless trailing junk.
+  (def- frame-loop ((buf &u8-vec) (i i64) (e i64) (first i64)) -> (values i64 i64 i64)
+    (cond ((fx>= i e) (values 0 -1 first))
+          ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10)) (values -3 i first))
+          ((fx= (get-u8 buf i) 13)
+           (if (or (fx>= (fx+ i 1) e) (not (fx= (get-u8 buf (fx+ i 1)) 10)))
+             (values -3 i first)
+             (frame-loop buf (fx+ i 2) e (if (fx< first 0) (fx+ i 2) first))))
+          (t (frame-loop buf (fx+ i 1) e first))))
+  ;; First byte in [i..e) that isn't printable ASCII, or -1.
+  (def- bad-text ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((or (fx< (get-u8 buf i) 32) (fx> (get-u8 buf i) 126)) i)
+          (t (bad-text buf (fx+ i 1) e))))
+  ;; First byte in [i..e) that isn't reply text, or -1. Section 4.2 admits
+  ;; HTAB beside printable ASCII here, unlike command text.
+  (def- bad-reply-text ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((or (and (fx< (get-u8 buf i) 32) (not (fx= (get-u8 buf i) 9)))
+               (fx> (get-u8 buf i) 126)) i)
+          (t (bad-reply-text buf (fx+ i 1) e))))
+  ;; First framing byte in emitter content, or -1 when CR, LF and NUL are absent.
+  (def- bad-frame ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((or (fx= (get-u8 buf i) 0) (fx= (get-u8 buf i) 10) (fx= (get-u8 buf i) 13)) i)
+          (t (bad-frame buf (fx+ i 1) e))))
+
+  ;; ==========================================================================
+  ;; 3. Domains, address literals, paths and parameters
+  ;; ==========================================================================
+
+  ;; Domain labels in one pass: n is the current label length and hyph says
+  ;; whether the last byte was a hyphen, so neither edge of a label can be one.
+  (def- domain-loop ((buf &u8-vec) (i i64) (e i64) (n i64) (hyph i64)) -> bool
+    (cond ((fx>= i e) (and (fx> n 0) (fx= hyph 0)))
+          ((fx= (get-u8 buf i) 46)
+           (if (or (fx= n 0) (fx= hyph 1)) nil (domain-loop buf (fx+ i 1) e 0 0)))
+          ((fx>= n 63) nil)
+          ((alnum? (get-u8 buf i)) (domain-loop buf (fx+ i 1) e (fx+ n 1) 0))
+          ((and (fx= (get-u8 buf i) 45) (fx> n 0)) (domain-loop buf (fx+ i 1) e (fx+ n 1) 1))
+          (t nil)))
+  ;; A domain of 1..255 bytes whose labels all follow the rule above.
+  (def- domain? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx> e s) (fx<= (fx- e s) 255) (domain-loop buf s e 0 0)))
+  ;; Four decimal octets with no leading zeros, which keeps 010 from meaning
+  ;; two different addresses to two different parsers.
+  (def- ipv4-loop ((buf &u8-vec) (i i64) (e i64) (parts i64) (digits i64)
+                   (value i64)) -> bool
+    (cond ((fx>= i e) (and (fx= parts 3) (fx> digits 0)))
+          ((digit? (get-u8 buf i))
+           (let ((v (fx+ (fx* value 10) (fx- (get-u8 buf i) 48))))
+             (if (or (fx>= digits 3) (fx> v 255)
+                     (and (fx= digits 1) (fx= value 0)))
+               nil (ipv4-loop buf (fx+ i 1) e parts (fx+ digits 1) v))))
+          ((fx= (get-u8 buf i) 46)
+           (if (or (fx= digits 0) (fx>= parts 3)) nil
+             (ipv4-loop buf (fx+ i 1) e (fx+ parts 1) 0 0)))
+          (t nil)))
+  ;; IPv6 groups with one optional :: and an optional IPv4 tail. `need` marks
+  ;; a single colon that still owes a group, so a trailing colon can't pass.
+  (def- ipv6-loop ((buf &u8-vec) (i i64) (e i64) (groups i64) (digits i64)
+                   (comp i64) (need i64) (gs i64)) -> bool
+    (cond ((fx>= i e)
+           (let ((n (fx+ groups (if (fx> digits 0) 1 0))))
+             (and (fx= need 0) (or (fx= comp 1) (fx> n 0))
+                  (if (fx= comp 1) (fx<= n 7) (fx= n 8)))))
+          ((hex? (get-u8 buf i))
+           (if (fx>= digits 4) nil
+             (ipv6-loop buf (fx+ i 1) e groups (fx+ digits 1) comp 0
+                        (if (fx= digits 0) i gs))))
+          ((fx= (get-u8 buf i) 58)
+           (cond ((and (fx< (fx+ i 1) e) (fx= (get-u8 buf (fx+ i 1)) 58))
+                  (if (or (fx= comp 1) (fx= need 1)
+                          (fx>= (fx+ groups (if (fx> digits 0) 1 0)) 8))
+                    nil
+                    (ipv6-loop buf (fx+ i 2) e (fx+ groups (if (fx> digits 0) 1 0))
+                               0 1 0 (fx+ i 2))))
+                 ((fx= digits 0) nil)
+                 (t (ipv6-loop buf (fx+ i 1) e (fx+ groups 1) 0 comp 1 (fx+ i 1)))))
+          ((fx= (get-u8 buf i) 46)
+           (and (fx> digits 0)
+                (if (fx= comp 1) (fx<= groups 5) (fx= groups 6))
+                (ipv4-loop buf gs e 0 0 0)))
+          (t nil)))
+  ;; `[1.2.3.4]` or `[IPv6:...]` and nothing else, so general literals and
+  ;; zone identifiers stay outside the profile.
+  (def- literal? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= (fx- e s) 3) (fx= (get-u8 buf s) 91) (fx= (get-u8 buf (fx- e 1)) 93)
+         (if (match-at? buf (fx+ s 1) (fx- e 1) "ipv6:")
+           (ipv6-loop buf (fx+ s 6) (fx- e 1) 0 0 0 0 (fx+ s 6))
+           (ipv4-loop buf (fx+ s 1) (fx- e 1) 0 0 0))))
+  ;; The host of a path or EHLO, which may be a domain or a literal.
+  (def- host? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (if (and (fx< s e) (fx= (get-u8 buf s) 91)) (literal? buf s e) (domain? buf s e)))
+
+  ;; RFC 5321 atext, the atoms of a dot-string local part.
+  (def- atext? ((b i64)) -> bool
+    (or (alnum? b) (fx= b 33) (and (fx>= b 35) (fx<= b 39)) (fx= b 42) (fx= b 43)
+        (fx= b 45) (fx= b 47) (fx= b 61) (fx= b 63) (fx= b 94) (fx= b 95)
+        (fx= b 96) (and (fx>= b 123) (fx<= b 126))))
+  ;; The @ of a dot-string starting at s, or -1; dots may not open, close or pair.
+  (def- atom-loop ((buf &u8-vec) (s i64) (i i64) (e i64) (dot i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((fx= (get-u8 buf i) 64) (if (or (fx= i s) (fx= dot 1)) -1 i))
+          ((fx= (get-u8 buf i) 46)
+           (if (or (fx= i s) (fx= dot 1)) -1 (atom-loop buf s (fx+ i 1) e 1)))
+          ((atext? (get-u8 buf i)) (atom-loop buf s (fx+ i 1) e 0))
+          (t -1)))
+  ;; The end of a quoted-string, or -1. Quoted pairs carry printable ASCII
+  ;; only, which is why a quote inside the local part can't end it early.
+  (def- quoted-loop ((buf &u8-vec) (i i64) (e i64) (esc i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((fx= esc 1)
+           (if (and (fx>= (get-u8 buf i) 32) (fx<= (get-u8 buf i) 126))
+             (quoted-loop buf (fx+ i 1) e 0) -1))
+          ((fx= (get-u8 buf i) 92) (quoted-loop buf (fx+ i 1) e 1))
+          ((fx= (get-u8 buf i) 34) (fx+ i 1))
+          ((and (fx>= (get-u8 buf i) 32) (fx<= (get-u8 buf i) 126))
+           (quoted-loop buf (fx+ i 1) e 0))
+          (t -1)))
+  ;; A path's host and closing bracket, once its @ is known; values rc,
+  ;; offset, path end and flags.
+  (def- path-host ((buf &u8-vec) (s i64) (at i64) (e i64)) -> (values i64 i64 i64 i64)
+    (let ((gt (find-byte buf (fx+ at 1) e 62)))
+      (cond ((fx>= gt e) (values -7 s -1 -1))
+            ((fx> (fx+ (fx- gt s) 1) 256) (values -7 s -1 -1))
+            ((not (host? buf (fx+ at 1) gt)) (values -6 (fx+ at 1) -1 -1))
+            (t (values 0 -1 (fx+ gt 1) 0)))))
+  ;; One reverse or forward path at s. The null path belongs to MAIL alone,
+  ;; and a bare Postmaster belongs to RCPT alone.
+  (def- path-parse ((buf &u8-vec) (s i64) (e i64) (mail i64)) -> (values i64 i64 i64 i64)
+    (cond ((or (fx>= s e) (not (fx= (get-u8 buf s) 60))) (values -7 s -1 -1))
+          ((and (fx< (fx+ s 1) e) (fx= (get-u8 buf (fx+ s 1)) 62))
+           (if (fx= mail 1) (values 0 -1 (fx+ s 2) 2) (values -7 s -1 -1)))
+          ((and (fx= mail 0) (match-at? buf (fx+ s 1) e "postmaster>"))
+           (values 0 -1 (fx+ s 12) 4))
+          (t (let* ((ls (fx+ s 1))
+                    (at (if (fx= (get-u8 buf ls) 34)
+                          (let ((qe (quoted-loop buf (fx+ ls 1) e 0)))
+                            (if (and (fx> qe 0) (fx< qe e) (fx= (get-u8 buf qe) 64)) qe -1))
+                          (atom-loop buf ls ls e 0))))
+               (if (or (fx< at 0) (fx> (fx- at ls) 64))
+                 (values -7 s -1 -1) (path-host buf s at e))))))
+
+  ;; A parameter keyword: a letter or digit, then letters, digits and hyphens.
+  (def- keyword-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
+    (or (fx>= i e)
+        (and (or (alnum? (get-u8 buf i)) (fx= (get-u8 buf i) 45))
+             (keyword-loop buf (fx+ i 1) e))))
+  ;; A parameter value, which is printable and holds neither a space nor `=`.
+  (def- value-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
+    (or (fx>= i e)
+        (and (fx>= (get-u8 buf i) 33) (fx<= (get-u8 buf i) 126)
+             (not (fx= (get-u8 buf i) 61)) (value-loop buf (fx+ i 1) e))))
+  ;; True iff a nonempty span is all digits, which is what SIZE must carry.
+  (def- digits-loop ((buf &u8-vec) (i i64) (e i64) (seen i64)) -> bool
+    (cond ((fx>= i e) (fx= seen 1))
+          ((digit? (get-u8 buf i)) (digits-loop buf (fx+ i 1) e 1))
+          (t nil)))
+  ;; One parameter segment, with SIZE held to digits in any case.
+  (def- param? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (let ((eq (find-byte buf s e 61)))
+      (and (fx> eq s) (alnum? (get-u8 buf s)) (keyword-loop buf (fx+ s 1) eq)
+           (if (span-is? buf s eq "size")
+             (and (fx< eq e) (digits-loop buf (fx+ eq 1) e 0))
+             (or (fx= eq e)
+                 (and (fx> e (fx+ eq 1)) (value-loop buf (fx+ eq 1) e)))))))
+  ;; Case-insensitive equality of two spans of the same length.
+  (def- ci-loop ((buf &u8-vec) (a i64) (b i64) (n i64) (i i64)) -> bool
+    (or (fx>= i n)
+        (and (fx= (lower (get-u8 buf (fx+ a i))) (lower (get-u8 buf (fx+ b i))))
+             (ci-loop buf a b n (fx+ i 1)))))
+  ;; True iff an earlier parameter already used this keyword. At most 32
+  ;; parameters exist, so rescanning them costs a constant factor of the line.
+  (def- dup-loop ((buf &u8-vec) (p i64) (edge i64) (ks i64) (ke i64)) -> bool
+    (if (fx>= p edge) nil
+      (let* ((se (find-byte buf p edge 32)) (eq (find-byte buf p se 61)))
+        (or (and (fx= (fx- eq p) (fx- ke ks)) (ci-loop buf p ks (fx- ke ks) 0))
+            (dup-loop buf (fx+ se 1) edge ks ke)))))
+  ;; Parameters from p to the content end; values rc, offset and count. An
+  ;; empty segment is what a double or trailing space produces, and it fails.
+  (def- params-loop ((buf &u8-vec) (p i64) (e i64) (first i64) (count i64))
+    -> (values i64 i64 i64)
+    (cond ((fx>= count 32) (values -8 p -1))
+          ((fx>= p e) (values -8 p -1))
+          (t (let ((se (find-byte buf p e 32)))
+               (cond ((fx= se p) (values -8 p -1))
+                     ((not (param? buf p se)) (values -8 p -1))
+                     ((dup-loop buf first (fx- p 1) p (find-byte buf p se 61))
+                      (values -8 p -1))
+                     ((fx= se e) (values 0 -1 (fx+ count 1)))
+                     (t (params-loop buf (fx+ se 1) e first (fx+ count 1))))))))
+
+  ;; ==========================================================================
+  ;; 4. Command grammar
+  ;; ==========================================================================
+
+  ;; The verb ids in one table, matched against the whole first token so that
+  ;; HELOX is an unknown verb rather than HELO with a strange argument.
+  (def- verb-of ((buf &u8-vec) (s i64) (t i64)) -> i64
+    (cond ((span-is? buf s t "helo") 1) ((span-is? buf s t "ehlo") 2)
+          ((span-is? buf s t "mail") 3) ((span-is? buf s t "rcpt") 4)
+          ((span-is? buf s t "data") 5) ((span-is? buf s t "rset") 6)
+          ((span-is? buf s t "quit") 7) ((span-is? buf s t "noop") 8)
+          ((span-is? buf s t "vrfy") 9) ((span-is? buf s t "expn") 10)
+          ((span-is? buf s t "help") 11) ((span-is? buf s t "auth") 12)
+          ((span-is? buf s t "starttls") 13) ((span-is? buf s t "bdat") 14)
+          (t 0)))
+  ;; A refused command, in the shape every command parser returns.
+  (def- cmd-fail ((rc i64) (off i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (values rc off -1 -1 -1 -1 -1 -1))
+  ;; An accepted command: kind, argument start, parameters, number, flags, verb length.
+  (def- cmd-ok ((kind i64) (arg i64) (params i64) (num i64) (flags i64) (vlen i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (values 0 -1 kind arg params num flags vlen))
+  ;; HELO and EHLO take one host and nothing after it.
+  (def- cmd-host ((buf &u8-vec) (s i64) (t i64) (c i64) (kind i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx>= t c) (cmd-fail -5 c))
+          ((fx>= (fx+ t 1) c) (cmd-fail -5 c))
+          ((if (fx= kind 1) (domain? buf (fx+ t 1) c) (host? buf (fx+ t 1) c))
+           (cmd-ok kind (fx+ t 1) 0 -1 0 (fx- t s)))
+          (t (cmd-fail -6 (fx+ t 1)))))
+  ;; Text commands, where required text may itself begin with a space.
+  (def- cmd-text ((buf &u8-vec) (s i64) (t i64) (c i64) (kind i64) (required i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx= t c) (if (fx= required 1) (cmd-fail -5 c) (cmd-ok kind -1 0 -1 0 (fx- t s))))
+          ((fx>= (fx+ t 1) c) (cmd-fail -5 c))
+          ((fx>= (bad-text buf (fx+ t 1) c) 0) (cmd-fail -5 (bad-text buf (fx+ t 1) c)))
+          (t (cmd-ok kind (fx+ t 1) 0 -1 0 (fx- t s)))))
+  ;; MAIL and RCPT, whose keyword and colon admit no space of their own.
+  (def- cmd-path ((buf &u8-vec) (s i64) (t i64) (c i64) (kind i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((ps (fx+ s (if (fx= kind 3) 10 8))))
+      (cond ((not (match-at? buf s c (if (fx= kind 3) "mail from:" "rcpt to:")))
+             (cmd-fail -5 t))
+            (t (bind ((rc i64) (off i64) (pe i64) (flags i64))
+                 (path-parse buf ps c (if (fx= kind 3) 1 0))
+                 (cond ((fx< rc 0) (cmd-fail rc off))
+                       ((fx= pe c) (cmd-ok kind ps 0 -1 flags (fx- t s)))
+                       ((not (fx= (get-u8 buf pe) 32)) (cmd-fail -5 pe))
+                       (t (bind ((prc i64) (poff i64) (count i64))
+                            (params-loop buf (fx+ pe 1) c (fx+ pe 1) 0)
+                            (if (fx< prc 0) (cmd-fail prc poff)
+                              (cmd-ok kind ps count -1 flags (fx- t s)))))))))))
+  ;; A SASL mechanism name: uppercase letters, digits, hyphen and underscore.
+  (def- mech-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
+    (or (fx>= i e)
+        (and (let ((b (get-u8 buf i)))
+               (or (and (fx>= b 65) (fx<= b 90)) (digit? b) (fx= b 45) (fx= b 95)))
+             (mech-loop buf (fx+ i 1) e))))
+  ;; The value of a base64 byte, or -1 for anything outside the alphabet.
+  (def- b64-val ((b i64)) -> i64
+    (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+          ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+          ((digit? b) (fx+ b 4)) ((fx= b 43) 62) ((fx= b 47) 63) (t -1)))
+  ;; Base64 body bytes, all of which must be in the alphabet.
+  (def- b64-loop ((buf &u8-vec) (i i64) (e i64)) -> bool
+    (or (fx>= i e) (and (fx>= (b64-val (get-u8 buf i)) 0) (b64-loop buf (fx+ i 1) e))))
+  ;; Canonical base64: whole four-byte groups, at most two pads, zero pad bits.
+  (def- b64? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (let* ((n (fx- e s))
+           (pads (cond ((and (fx>= n 2) (fx= (get-u8 buf (fx- e 1)) 61)
+                             (fx= (get-u8 buf (fx- e 2)) 61)) 2)
+                       ((and (fx>= n 1) (fx= (get-u8 buf (fx- e 1)) 61)) 1) (t 0))))
+      (and (fx>= n 4) (fx= (fxmod n 4) 0) (b64-loop buf s (fx- e pads))
+           (cond ((fx= pads 1) (fx= (fxand (b64-val (get-u8 buf (fx- e 2))) 3) 0))
+                 ((fx= pads 2) (fx= (fxand (b64-val (get-u8 buf (fx- e 3))) 15) 0))
+                 (t t)))))
+  ;; AUTH with an optional initial response, where a bare `=` means empty.
+  (def- cmd-auth ((buf &u8-vec) (s i64) (t i64) (c i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx>= t c) (cmd-fail -5 c))
+          (t (let* ((ms (fx+ t 1)) (me (find-byte buf ms c 32)))
+               (cond ((or (fx= me ms) (fx> (fx- me ms) 20) (not (mech-loop buf ms me)))
+                      (cmd-fail -9 ms))
+                     ((fx= me c) (cmd-ok 12 ms 0 -1 0 (fx- t s)))
+                     ((or (span-is? buf (fx+ me 1) c "=") (b64? buf (fx+ me 1) c))
+                      (cmd-ok 12 ms 0 -1 8 (fx- t s)))
+                     (t (cmd-fail -9 (fx+ me 1))))))))
+  ;; An unsigned decimal that fits a fixnum, or -1. The bound is tested
+  ;; before each multiply, so a long digit run can't wrap into a small size.
+  (def- num-loop ((buf &u8-vec) (i i64) (e i64) (value i64) (seen i64)) -> i64
+    (cond ((fx>= i e) (if (fx= seen 1) value -1))
+          ((not (digit? (get-u8 buf i))) -1)
+          (t (let ((d (fx- (get-u8 buf i) 48)))
+               (if (fx> value (fx/ (fx- 1152921504606846975 d) 10)) -1
+                 (num-loop buf (fx+ i 1) e (fx+ (fx* value 10) d) 1))))))
+  ;; BDAT with its chunk size and optional LAST, and nothing else.
+  (def- cmd-bdat ((buf &u8-vec) (s i64) (t i64) (c i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx>= t c) (cmd-fail -5 c))
+          (t (let* ((ns (fx+ t 1)) (ne (find-byte buf ns c 32))
+                    (num (num-loop buf ns ne 0 0)))
+               (cond ((fx< num 0) (cmd-fail -10 ns))
+                     ((fx= ne c) (cmd-ok 14 ns 0 num 0 (fx- t s)))
+                     ((span-is? buf (fx+ ne 1) c "last") (cmd-ok 14 ns 0 num 1 (fx- t s)))
+                     (t (cmd-fail -10 (fx+ ne 1))))))))
+  ;; Dispatch one framed command content span on its verb.
+  (def- cmd-parse ((buf &u8-vec) (s i64) (c i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((t (find-byte buf s c 32)) (kind (if (fx= t s) 0 (verb-of buf s t))))
+      (cond ((fx= kind 0) (cmd-fail -4 s))
+            ((or (fx= kind 1) (fx= kind 2)) (cmd-host buf s t c kind))
+            ((or (fx= kind 3) (fx= kind 4)) (cmd-path buf s t c kind))
+            ((or (fx= kind 5) (fx= kind 6) (fx= kind 7) (fx= kind 13))
+             (if (fx= t c) (cmd-ok kind -1 0 -1 0 (fx- t s)) (cmd-fail -5 t)))
+            ((or (fx= kind 8) (fx= kind 11)) (cmd-text buf s t c kind 0))
+            ((or (fx= kind 9) (fx= kind 10)) (cmd-text buf s t c kind 1))
+            ((fx= kind 12) (cmd-auth buf s t c))
+            (t (cmd-bdat buf s t c)))))
+  ;; Write a parsed command into metadata, or its error alone.
+  (def- cmd-finish ((buf &u8-vec) (s i64) (c i64) (nx i64) (m !i64-vec)) -> !i64-vec
+    (bind ((rc i64) (off i64) (kind i64) (arg i64) (params i64) (num i64)
+           (flags i64) (vlen i64)) (cmd-parse buf s c)
+      (if (fx< rc 0) (meta-fail m rc off)
+        (meta-write m 0 -1 kind s arg c nx params num flags (fx- nx s) vlen))))
+
+  ;; Exactly one command in [start..end). The cap is tested before any byte
+  ;; is read, and framing covers the whole range before the grammar runs.
+  (def smtp-cmd-validate-range ((buf &u8-vec) (start int) (end int) (max-len int)
+                                (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump max-len))
+      (cmd-range-core buf start end max-len m) (meta-fail m -1 -1)))
+  ;; Fixnum core of the single-command validator.
+  (def- cmd-range-core ((buf &u8-vec) (s i64) (e i64) (max-len i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (bounds? (u8-vec-len buf) s e)) (not (size? max-len))) (meta-fail m -1 -1))
+          ((fx> (fx- e s) (cap-of max-len 512)) (meta-fail m -2 (fx+ s (cap-of max-len 512))))
+          (t (bind ((rc i64) (off i64) (first i64)) (frame-loop buf s e -1)
+               (cond ((fx< rc 0) (meta-fail m rc off))
+                     ((fx< first 0) (meta-fail m -3 e))
+                     ((not (fx= first e)) (meta-fail m -14 first))
+                     (t (cmd-finish buf s (fx- e 2) e m)))))))
+  ;; The next command at pos in [start..end), with rc 1 once pos reaches the
+  ;; end. Only that line is framed, so later bytes can't change its result.
+  (def smtp-cmd-stream-validate-range ((buf &u8-vec) (start int) (end int) (pos int)
+                                       (max-len int) (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump pos) (fixnump max-len))
+      (cmd-stream-core buf start end pos max-len m) (meta-fail m -1 -1)))
+  ;; Fixnum core of the streaming command validator.
+  (def- cmd-stream-core ((buf &u8-vec) (s i64) (e i64) (pos i64) (max-len i64) (m !i64-vec))
+    -> !i64-vec
+    (cond ((or (not (bounds? (u8-vec-len buf) s e)) (not (size? pos))
+               (fx< pos s) (fx> pos e) (not (size? max-len)))
+           (meta-fail m -1 -1))
+          ((fx= pos e) (meta-write m 1 -1 -1 -1 -1 -1 e -1 -1 -1 -1 -1))
+          (t (bind ((rc i64) (off i64) (c i64) (nx i64))
+               (line-scan buf pos e (cap-of max-len 512))
+               (if (fx< rc 0) (meta-fail m rc off) (cmd-finish buf pos c nx m))))))
+  ;; Predicate form, which allocates one metadata vector of its own.
+  (def smtp-cmd-valid? ((buf &u8-vec) (start int) (end int) (max-len int)) -> bool
+    (fx= (smtp-meta-get (smtp-cmd-validate-range buf start end max-len (smtp-meta-new)) 0) 0))
+
+  ;; ==========================================================================
+  ;; 5. Multi-line replies
+  ;; ==========================================================================
+
+  ;; True iff three bytes are a reply code: 2..5, then 0..5, then 0..9.
+  (def- code-bytes? ((buf &u8-vec) (p i64)) -> bool
+    (and (fx>= (get-u8 buf p) 50) (fx<= (get-u8 buf p) 53)
+         (fx>= (get-u8 buf (fx+ p 1)) 48) (fx<= (get-u8 buf (fx+ p 1)) 53)
+         (digit? (get-u8 buf (fx+ p 2)))))
+  ;; True iff a number is a code a reply line could have carried.
+  (def- code-num? ((code i64)) -> bool
+    (and (size? code) (fx>= (fx/ code 100) 2) (fx<= (fx/ code 100) 5)
+         (fx<= (fxmod (fx/ code 10) 10) 5) (fx<= code 599)))
+  ;; One framed reply line; values rc, offset, code, text start, text end,
+  ;; next, final flag and separator. The shared parser is what gives the
+  ;; validator and the iterator identical behavior.
+  (def- reply-line ((buf &u8-vec) (p i64) (e i64) (cap i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (c i64) (nx i64)) (line-scan buf p e cap)
+      (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1 -1))
+            ((or (fx< (fx- c p) 3) (not (code-bytes? buf p)))
+             (values -11 p -1 -1 -1 -1 -1 -1))
+            (t (let ((code (fx+ (fx* (fx- (get-u8 buf p) 48) 100)
+                                (fx+ (fx* (fx- (get-u8 buf (fx+ p 1)) 48) 10)
+                                     (fx- (get-u8 buf (fx+ p 2)) 48)))))
+                 (cond ((fx= c (fx+ p 3)) (values 0 -1 code c c nx 1 0))
+                       ((not (or (fx= (get-u8 buf (fx+ p 3)) 32)
+                                 (fx= (get-u8 buf (fx+ p 3)) 45)))
+                        (values -11 (fx+ p 3) -1 -1 -1 -1 -1 -1))
+                       ((fx>= (bad-reply-text buf (fx+ p 4) c) 0)
+                        (values -11 (bad-reply-text buf (fx+ p 4) c) -1 -1 -1 -1 -1 -1))
+                       (t (values 0 -1 code (fx+ p 4) c nx
+                                  (if (fx= (get-u8 buf (fx+ p 3)) 45) 0 1)
+                                  (get-u8 buf (fx+ p 3))))))))))
+  ;; Reply lines until the final one, carrying the first code throughout.
+  (def- reply-loop ((buf &u8-vec) (s i64) (p i64) (e i64) (cap i64) (max-lines i64)
+                    (count i64) (code i64) (first-text i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx>= p e) (meta-fail m -14 e))
+          ((fx>= count max-lines) (meta-fail m -13 p))
+          (t (bind ((rc i64) (off i64) (lc i64) (ts i64) (te i64) (nx i64)
+                    (final i64) (sep i64)) (reply-line buf p e cap)
+               (cond ((fx< rc 0) (meta-fail m rc off))
+                     ((and (fx> count 0) (not (fx= lc code))) (meta-fail m -12 p))
+                     ((fx= final 1)
+                      (if (not (fx= nx e)) (meta-fail m -14 nx)
+                        (meta-write m 0 -1 lc s (if (fx= count 0) ts first-text) te nx
+                                    (fx+ count 1) 1 sep (fx- nx s) p)))
+                     (t (reply-loop buf s nx e cap max-lines (fx+ count 1) lc
+                                    (if (fx= count 0) ts first-text) m)))))))
+  ;; Exactly one whole reply in [start..end), final line included.
+  (def smtp-reply-validate-range ((buf &u8-vec) (start int) (end int) (max-len int)
+                                  (max-lines int) (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (reply-core buf start end max-len max-lines m) (meta-fail m -1 -1)))
+  ;; Fixnum core of the reply validator.
+  (def- reply-core ((buf &u8-vec) (s i64) (e i64) (max-len i64) (max-lines i64) (m !i64-vec))
+    -> !i64-vec
+    (if (or (not (bounds? (u8-vec-len buf) s e)) (not (size? max-len))
+            (not (size? max-lines)) (fx< max-lines 1))
+      (meta-fail m -1 -1)
+      (reply-loop buf s s e (cap-of max-len 512) max-lines 0 -1 -1 m)))
+  ;; The reply line at pos. Pass code -1 and count 0 first, then the code and
+  ;; count the last line reported; a mismatched or excess line fails here in
+  ;; exactly the way the whole-reply validator refuses it.
+  (def smtp-reply-line-next-range ((buf &u8-vec) (start int) (end int) (pos int)
+                                   (max-len int) (code int) (count int)
+                                   (max-lines int) (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump pos) (fixnump max-len)
+             (fixnump code) (fixnump count) (fixnump max-lines))
+      (reply-next-core buf start end pos max-len code count max-lines m)
+      (meta-fail m -1 -1)))
+  ;; Fixnum core of the reply iterator, which also refuses incoherent state.
+  (def- reply-next-core ((buf &u8-vec) (s i64) (e i64) (pos i64) (max-len i64)
+                         (code i64) (count i64) (max-lines i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (bounds? (u8-vec-len buf) s e)) (not (size? pos))
+               (fx< pos s) (fx> pos e) (not (size? max-len))
+               (not (size? max-lines)) (fx< max-lines 1) (not (size? count))
+               (if (fx= count 0) (not (fx= code -1)) (not (code-num? code))))
+           (meta-fail m -1 -1))
+          ((fx>= pos e) (meta-fail m -14 e))
+          ((fx>= count max-lines) (meta-fail m -13 pos))
+          (t (bind ((rc i64) (off i64) (lc i64) (ts i64) (te i64) (nx i64)
+                    (final i64) (sep i64)) (reply-line buf pos e (cap-of max-len 512))
+               (cond ((fx< rc 0) (meta-fail m rc off))
+                     ((and (fx> count 0) (not (fx= lc code))) (meta-fail m -12 pos))
+                     (t (meta-write m 0 -1 lc pos ts te nx (fx+ count 1) final sep
+                                    (fx- nx pos) pos)))))))
+  ;; Predicate form, which allocates one metadata vector of its own.
+  (def smtp-reply-valid? ((buf &u8-vec) (start int) (end int) (max-len int)
+                          (max-lines int)) -> bool
+    (fx= (smtp-meta-get (smtp-reply-validate-range buf start end max-len max-lines
+                                                   (smtp-meta-new)) 0) 0))
+
+  ;; ==========================================================================
+  ;; 6. DATA validation and dot-stuffing
+  ;; ==========================================================================
+
+  ;; First content byte that isn't HTAB, printable ASCII or an 8-bit byte.
+  (def- bad-data ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (cond ((fx>= i e) -1)
+          ((let ((b (get-u8 buf i)))
+             (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) i)
+          (t (bad-data buf (fx+ i 1) e))))
+  ;; One DATA line whose transparency dot doesn't spend the cap. Only a
+  ;; line opening with two dots gets the extra wire byte, and the extra is
+  ;; withheld once the cap already covers the range, so a fixnum-sized cap
+  ;; can't overflow here.
+  (def- data-line-scan ((buf &u8-vec) (p i64) (e i64) (cap i64)) -> (values i64 i64 i64 i64)
+    (let ((extra (if (and (fx< cap (fx- e p)) (fx< (fx+ p 1) e)
+                          (fx= (get-u8 buf p) 46) (fx= (get-u8 buf (fx+ p 1)) 46))
+                   1 0)))
+      (line-scan buf p e (fx+ cap extra))))
+  ;; A whole DATA block; values rc, offset, content lines, stuffed lines,
+  ;; empty lines, unstuffed length, terminator start and next. A line that
+  ;; opens with one dot and isn't the terminator is the smuggling shape, so
+  ;; it fails here rather than being read as content.
+  (def- data-loop ((buf &u8-vec) (p i64) (e i64) (cap i64) (max-lines i64)
+                   (count i64) (stuffed i64) (empty i64) (raw i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (cond ((fx>= p e) (values -14 e -1 -1 -1 -1 -1 -1))
+          (t (bind ((rc i64) (off i64) (c i64) (nx i64)) (data-line-scan buf p e cap)
+               (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1 -1))
+                     ((and (fx= (fx- c p) 1) (fx= (get-u8 buf p) 46))
+                      (values 0 -1 count stuffed empty raw p nx))
+                     ((fx>= count max-lines) (values -13 p -1 -1 -1 -1 -1 -1))
+                     ((and (fx> c p) (fx= (get-u8 buf p) 46)
+                           (not (and (fx> (fx- c p) 1) (fx= (get-u8 buf (fx+ p 1)) 46))))
+                      (values -15 p -1 -1 -1 -1 -1 -1))
+                     ((fx>= (bad-data buf p c) 0)
+                      (values -15 (bad-data buf p c) -1 -1 -1 -1 -1 -1))
+                     (t (let ((dot (if (and (fx> c p) (fx= (get-u8 buf p) 46)) 1 0)))
+                          (data-loop buf nx e cap max-lines (fx+ count 1)
+                                     (fx+ stuffed dot)
+                                     (fx+ empty (if (fx= c p) 1 0))
+                                     (fx+ raw (fx- (fx- nx p) dot))))))))))
+  ;; Data arguments in one place, so size, check and write can't drift apart.
+  (def- data-args? ((buf &u8-vec) (s i64) (e i64) (max-len i64) (max-lines i64)) -> bool
+    (and (bounds? (u8-vec-len buf) s e) (size? max-len) (size? max-lines)
+         (fx>= max-lines 1)))
+  ;; Exactly one DATA block in [start..end), terminator included.
+  (def smtp-data-validate-range ((buf &u8-vec) (start int) (end int) (max-len int)
+                                 (max-lines int) (m !i64-vec)) -> !i64-vec
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (data-core buf start end max-len max-lines m) (meta-fail m -1 -1)))
+  ;; Fixnum core of the DATA validator.
+  (def- data-core ((buf &u8-vec) (s i64) (e i64) (max-len i64) (max-lines i64) (m !i64-vec))
+    -> !i64-vec
+    (if (not (data-args? buf s e max-len max-lines)) (meta-fail m -1 -1)
+      (bind ((rc i64) (off i64) (count i64) (stuffed i64) (empty i64) (raw i64)
+             (term i64) (nx i64))
+        (data-loop buf s e (cap-of max-len 1000) max-lines 0 0 0 0)
+        (cond ((fx< rc 0) (meta-fail m rc off))
+              ((not (fx= nx e)) (meta-fail m -14 nx))
+              (t (meta-write m 0 -1 0 s s term nx count stuffed empty raw (fx- nx s)))))))
+  ;; Predicate form, which allocates one metadata vector of its own.
+  (def smtp-data-valid? ((buf &u8-vec) (start int) (end int) (max-len int)
+                         (max-lines int)) -> bool
+    (fx= (smtp-meta-get (smtp-data-validate-range buf start end max-len max-lines
+                                                  (smtp-meta-new)) 0) 0))
+
+  ;; Raw lines for stuffing; values rc, offset, lines and stuffed length
+  ;; before the terminator. The cap applies to the logical line, so the dot
+  ;; stuffing adds may carry a full-length dotted line one byte past it.
+  (def- stuff-loop ((buf &u8-vec) (p i64) (e i64) (cap i64) (max-lines i64)
+                    (count i64) (size i64)) -> (values i64 i64 i64 i64)
+    (cond ((fx>= p e) (values 0 -1 count size))
+          ((fx>= count max-lines) (values -13 p -1 -1))
+          (t (bind ((rc i64) (off i64) (c i64) (nx i64)) (line-scan buf p e cap)
+               (cond ((fx< rc 0) (values rc off -1 -1))
+                     ((fx>= (bad-data buf p c) 0) (values -15 (bad-data buf p c) -1 -1))
+                     (t (stuff-loop buf nx e cap max-lines (fx+ count 1)
+                                    (fx+ size (fx+ (fx- nx p)
+                                                   (if (and (fx> c p) (fx= (get-u8 buf p) 46)) 1 0))))))))))
+  ;; Stuffed size or an error. Room below the source plus its terminator
+  ;; fails at once, since stuffing can only add bytes.
+  (def- stuff-pre ((src &u8-vec) (s i64) (e i64) (max-len i64) (max-lines i64)
+                   (room i64)) -> i64
+    (cond ((not (data-args? src s e max-len max-lines)) -1)
+          ((fx< (cap-of max-len 1000) 3) -2)
+          ((and (fx>= room 0) (fx> (fx+ (fx- e s) 3) room)) -16)
+          (t (bind ((rc i64) (off i64) (count i64) (size i64))
+               (stuff-loop src s e (cap-of max-len 1000) max-lines 0 0)
+               (cond ((fx< rc 0) rc)
+                     ((and (fx>= room 0) (fx> (fx+ size 3) room)) -16)
+                     (t (fx+ size 3)))))))
+  ;; Unstuffed size or an error, with the terminator position as well.
+  (def- unstuff-pre ((src &u8-vec) (s i64) (e i64) (max-len i64) (max-lines i64))
+    -> (values i64 i64)
+    (if (not (data-args? src s e max-len max-lines)) (values -1 -1)
+      (bind ((rc i64) (off i64) (count i64) (stuffed i64) (empty i64) (raw i64)
+             (term i64) (nx i64))
+        (data-loop src s e (cap-of max-len 1000) max-lines 0 0 0 0)
+        (cond ((fx< rc 0) (values rc -1)) ((not (fx= nx e)) (values -14 -1))
+              (t (values raw term))))))
+  ;; Exact stuffed size, terminator included, or a negative error.
+  (def smtp-data-stuff-size ((src &u8-vec) (start int) (end int) (max-len int)
+                             (max-lines int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (stuff-pre src start end max-len max-lines -1) -1))
+  ;; Stuffed size when it fits at wp in a destination of dlen bytes.
+  (def smtp-data-stuff-check ((src &u8-vec) (start int) (end int) (max-len int)
+                              (max-lines int) (dlen int) (wp int)) -> i64
+    (if (and (fixnump start)
+          (fixnump end)
+          (fixnump max-len)
+          (fixnump max-lines)
+          (fixnump dlen)
+          (fixnump wp)
+          (span? dlen wp 0))
+      (stuff-pre src start end max-len max-lines (fx- dlen wp))
+      -1))
+  ;; Exact unstuffed size, or a negative error.
+  (def smtp-data-unstuff-size ((src &u8-vec) (start int) (end int) (max-len int)
+                               (max-lines int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (bind ((size i64) (term i64)) (unstuff-pre src start end max-len max-lines) size)
+      -1))
+  ;; Unstuffed size when it fits, and -16 when the exact room isn't there.
+  (def smtp-data-unstuff-check ((src &u8-vec) (start int) (end int) (max-len int)
+                                (max-lines int) (dlen int) (wp int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines)
+             (fixnump dlen) (fixnump wp))
+      (if (not (span? dlen wp 0)) -1
+        (bind ((size i64) (term i64)) (unstuff-pre src start end max-len max-lines)
+          (if (or (fx< size 0) (fx<= size (fx- dlen wp))) size -16)))
+      -1))
+  ;; Copy raw lines with an extra dot wherever a line opens with one.
+  (def- stuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64) (fresh i64))
+    -> !u8-vec
+    (cond ((fx>= i e) (put-u8 (put-u8 (put-u8 out wp 46) (fx+ wp 1) 13) (fx+ wp 2) 10))
+          ((and (fx= fresh 1) (fx= (get-u8 src i) 46))
+           (stuff-write (put-u8 out wp 46) (fx+ wp 1) src i e 0))
+          (t (stuff-write (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e
+                          (if (fx= (get-u8 src i) 10) 1 0)))))
+  ;; Copy stuffed lines, dropping the dot that transparency added.
+  (def- unstuff-write ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64) (fresh i64))
+    -> !u8-vec
+    (cond ((fx>= i e) out)
+          ((and (fx= fresh 1) (fx= (get-u8 src i) 46))
+           (unstuff-write out wp src (fx+ i 1) e 0))
+          (t (unstuff-write (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e
+                            (if (fx= (get-u8 src i) 10) 1 0)))))
+  ;; Stuff raw CRLF lines and add the terminator; a refusal writes nothing.
+  (def smtp-data-stuff-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)
+                             (max-len int) (max-lines int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (if (fx< (smtp-data-stuff-check src start end max-len max-lines (u8-vec-len out) wp) 0)
+        out (stuff-write out wp src start end 1))
+      out))
+  ;; Unstuff a whole block; a refusal writes nothing at all.
+  (def smtp-data-unstuff-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)
+                               (max-len int) (max-lines int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump start) (fixnump end) (fixnump max-len) (fixnump max-lines))
+      (unstuff-core out wp src start end max-len max-lines) out))
+  ;; Fixnum core of unstuffing, which keeps the terminator out of the copy.
+  (def- unstuff-core ((out !u8-vec) (wp i64) (src &u8-vec) (s i64) (e i64)
+                      (max-len i64) (max-lines i64)) -> !u8-vec
+    (if (not (span? (u8-vec-len out) wp 0)) out
+      (bind ((size i64) (term i64)) (unstuff-pre src s e max-len max-lines)
+        (if (or (fx< size 0) (fx> size (fx- (u8-vec-len out) wp))) out
+          (unstuff-write out wp src s term 1)))))
+
+  ;; ==========================================================================
+  ;; 7. Command and reply emitters
+  ;; ==========================================================================
+
+  ;; Command size or an error. The size is known before the syntax is read,
+  ;; so the cap and the room both refuse a hostile source in constant time.
+  (def- cmd-emit-pre ((src &u8-vec) (s i64) (e i64) (max-len i64) (room i64)) -> i64
+    (cond ((or (not (bounds? (u8-vec-len src) s e)) (not (size? max-len))) -1)
+          ((fx> (fx+ (fx- e s) 2) (cap-of max-len 512)) -2)
+          ((and (fx>= room 0) (fx> (fx+ (fx- e s) 2) room)) -16)
+          ((fx>= (bad-frame src s e) 0) -3)
+          (t (bind ((rc i64) (off i64) (kind i64) (arg i64) (params i64) (num i64)
+                    (flags i64) (vlen i64)) (cmd-parse src s e)
+               (if (fx< rc 0) rc (fx+ (fx- e s) 2))))))
+  ;; Exact command size with CRLF, or a negative error.
+  (def smtp-emit-cmd-size ((src &u8-vec) (start int) (end int) (max-len int)) -> i64
+    (if (and (fixnump start) (fixnump end) (fixnump max-len))
+      (cmd-emit-pre src start end max-len -1) -1))
+  ;; Command size when it fits at wp in a destination of dlen bytes.
+  (def smtp-emit-cmd-check ((src &u8-vec) (start int) (end int) (max-len int)
+                            (dlen int) (wp int)) -> i64
+    (if (and (fixnump start)
+          (fixnump end)
+          (fixnump max-len)
+          (fixnump dlen)
+          (fixnump wp)
+          (span? dlen wp 0))
+      (cmd-emit-pre src start end max-len (fx- dlen wp))
+      -1))
+  ;; Copy prevalidated bytes from src to out.
+  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (if (fx>= i e) out
+      (copy-loop (put-u8 out wp (get-u8 src i)) (fx+ wp 1) src (fx+ i 1) e)))
+  ;; Emit command content plus CRLF; content that carries its own CR, LF or
+  ;; NUL is refused with the destination exactly as it was.
+  (def smtp-emit-cmd-into ((out !u8-vec) (wp int) (src &u8-vec) (start int) (end int)
+                           (max-len int)) -> !u8-vec
+    (if (and (fixnump wp) (fixnump start) (fixnump end) (fixnump max-len))
+      (cmd-emit-core out wp src start end max-len) out))
+  ;; Fixnum core of command emission.
+  (def- cmd-emit-core ((out !u8-vec) (wp i64) (src &u8-vec) (s i64) (e i64) (max-len i64))
+    -> !u8-vec
+    (if (or (not (span? (u8-vec-len out) wp 0))
+            (fx< (cmd-emit-pre src s e max-len (fx- (u8-vec-len out) wp)) 0))
+      out
+      (let (((o !u8-vec) (copy-loop out wp src s e)))
+        (put-u8 (put-u8 o (fx+ wp (fx- e s)) 13) (fx+ (fx+ wp (fx- e s)) 1) 10))))
+
+  ;; Reply line size or an error, with continuation 1 for `-` and 0 for a
+  ;; final line. As with commands, cap and room come before the text scan.
+  (def- reply-emit-pre ((code i64) (cont i64) (src &u8-vec) (s i64) (e i64)
+                        (max-len i64) (room i64)) -> i64
+    (cond ((or (not (bounds? (u8-vec-len src) s e)) (not (size? max-len))
+               (not (u64< cont 2))) -1)
+          ((not (code-num? code)) -11)
+          (t (let ((size (fx+ 5 (fx+ (fx- e s) (if (or (fx= cont 1) (fx> e s)) 1 0)))))
+               (cond ((fx> size (cap-of max-len 512)) -2)
+                     ((and (fx>= room 0) (fx> size room)) -16)
+                     ((fx>= (bad-frame src s e) 0) -3)
+                     ((fx>= (bad-reply-text src s e) 0) -11)
+                     (t size))))))
+  ;; Exact reply line size, where an empty final line is a bare code.
+  (def smtp-emit-reply-line-size ((code int) (continuation int) (src &u8-vec)
+                                  (start int) (end int) (max-len int)) -> i64
+    (if (and (fixnump code) (fixnump continuation) (fixnump start) (fixnump end)
+             (fixnump max-len))
+      (reply-emit-pre code continuation src start end max-len -1) -1))
+  ;; Reply line size when it fits at wp in a destination of dlen bytes.
+  (def smtp-emit-reply-line-check ((code int) (continuation int) (src &u8-vec)
+                                   (start int) (end int) (max-len int) (dlen int)
+                                   (wp int)) -> i64
+    (if (and (fixnump code)
+          (fixnump continuation)
+          (fixnump start)
+          (fixnump end)
+          (fixnump max-len)
+          (fixnump dlen)
+          (fixnump wp)
+          (span? dlen wp 0))
+      (reply-emit-pre code continuation src start end max-len (fx- dlen wp))
+      -1))
+  ;; Emit one reply line; any refusal leaves the destination untouched.
+  (def smtp-emit-reply-line-into ((out !u8-vec) (wp int) (code int) (continuation int)
+                                  (src &u8-vec) (start int) (end int) (max-len int))
+    -> !u8-vec
+    (if (and (fixnump wp) (fixnump code) (fixnump continuation) (fixnump start)
+             (fixnump end) (fixnump max-len))
+      (reply-emit-core out wp code continuation src start end max-len) out))
+  ;; Fixnum core of reply emission, which writes the code as three digits.
+  (def- reply-emit-core ((out !u8-vec) (wp i64) (code i64) (cont i64) (src &u8-vec)
+                         (s i64) (e i64) (max-len i64)) -> !u8-vec
+    (let ((size (if (span? (u8-vec-len out) wp 0)
+                  (reply-emit-pre code cont src s e max-len (fx- (u8-vec-len out) wp)) -1)))
+      (if (fx< size 0) out
+        (let* ((sep (if (or (fx= cont 1) (fx> e s)) 1 0))
+               ((a !u8-vec) (put-u8 (put-u8 (put-u8 out wp (fx+ 48 (fx/ code 100)))
+                                     (fx+ wp 1) (fx+ 48 (fxmod (fx/ code 10) 10)))
+                              (fx+ wp 2) (fx+ 48 (fxmod code 10))))
+               ((b !u8-vec) (if (fx= sep 1) (put-u8 a (fx+ wp 3) (if (fx= cont 1) 45 32)) a))
+               ((c !u8-vec) (copy-loop b (fx+ (fx+ wp 3) sep) src s e)))
+          (put-u8 (put-u8 c (fx+ wp (fx- size 2)) 13) (fx+ wp (fx- size 1)) 10))))))

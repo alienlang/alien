@@ -1,0 +1,836 @@
+;;; SMTP checked codec suite: strict CRLF and smuggling shapes, every verb,
+;;; paths and ESMTP parameters, reply and iterator parity, DATA stuffing,
+;;; emitters, forged wide slots, scaling shapes and zero-GC probes.
+(import smtp_cmd_checked :as sm)
+
+;; ============================================================================
+;; 1. Helpers
+;; ============================================================================
+
+;; Stop with a named difference rather than a bare failure.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+;; Stop unless a condition holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+;; Copy string bytes into a vector at a prefix offset.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+;; Bytes with a prefix and three trailing sentinels that could extend a scan
+;; if an end bound were ignored.
+(def- framed ((s str) (pre i64) (pad i64)) -> !u8-vec
+  (put-str s 0 (u8-vec-make (fx+ (len s) (fx+ pre 3)) pad) pre))
+;; Bytes of a string alone.
+(def- bytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+;; A one-byte string for controls that literals can't carry clearly.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+;; A repeated string, built by halving so stress inputs stay cheap.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+;; True iff a byte span holds only one value.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+;; True iff a metadata span holds only one value.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+;; True iff bytes at p start with a string.
+(def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1)))))
+;; One metadata slot through the public getter.
+(def- slot ((m &i64-vec) (i i64)) -> i64 (sm/smtp-meta-get m i))
+;; An error reveals its code and offset, resets every other slot, and leaves
+;; the caller's tail alone.
+(def- err-meta ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (ck (cat name " rc") (slot m 0) rc) (ck (cat name " off") (slot m 1) off)
+    (yes (cat name " reset") (mall? m 2 12 -1)) (ck (cat name " tail") (i64-vec-ref m 12) 77)))
+
+;; ============================================================================
+;; 2. Commands that pass
+;; ============================================================================
+
+;; One accepted command at a given start, checking every slot. An argument
+;; of -1 stays -1, and every other span moves with the start.
+(def- cok-at ((s str) (ml i64) (kind i64) (arg i64) (params i64) (num i64)
+              (flags i64) (vlen i64) (st i64) (pad i64)) -> i64
+  (let (((m !i64-vec) (sm/smtp-cmd-validate-range (framed s st pad) st (fx+ st (len s)) ml
+                                                 (i64-vec-make 14 77))))
+    (progn
+      (ck (cat "cmd ok " s) (slot m 0) 0) (ck "cmd off" (slot m 1) -1)
+      (ck "cmd kind" (slot m 2) kind) (ck "cmd start" (slot m 3) st)
+      (ck "cmd arg" (slot m 4) (if (fx< arg 0) -1 (fx+ st arg)))
+      (ck "cmd cend" (slot m 5) (fx+ st (fx- (len s) 2)))
+      (ck "cmd next" (slot m 6) (fx+ st (len s))) (ck "cmd params" (slot m 7) params)
+      (ck "cmd num" (slot m 8) num) (ck "cmd flags" (slot m 9) flags)
+      (ck "cmd size" (slot m 10) (len s)) (ck "cmd vlen" (slot m 11) vlen)
+      (ck "cmd tail" (i64-vec-ref m 12) 77))))
+;; Accepted at zero and behind sentinels, under the default cap.
+(def- cok ((s str) (kind i64) (arg i64) (params i64) (num i64) (flags i64) (vlen i64)) -> i64
+  (progn (cok-at s 0 kind arg params num flags vlen 0 46)
+    (cok-at s 0 kind arg params num flags vlen 3 64)))
+;; A parameter list K0..K(n-1), for the exact parameter ceiling.
+(def- param-str ((i i64) (n i64)) -> str
+  (if (fx>= i n) "" (cat " K" (str i) (param-str (fx+ i 1) n))))
+
+;; Every verb, host form, path form and parameter shape the profile admits.
+(def- cmd-accepts () -> i64
+  (progn
+    (cok "HELO example.com\r\n" 1 5 0 -1 0 4)
+    (cok "helo a\r\n" 1 5 0 -1 0 4)
+    (cok "HeLo a-b1.x9\r\n" 1 5 0 -1 0 4)
+    (cok "EHLO mail.example.com\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [192.0.2.1]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [IPv6:2001:db8::1]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [ipv6:::]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [IPv6:::192.0.2.1]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [IPv6:1:2:3:4:5:6:7:8]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [IPv6:1:2:3:4:5:6:192.0.2.1]\r\n" 2 5 0 -1 0 4)
+    (cok "EHLO [IPv6:1:2:3:4:5:6:7::]\r\n" 2 5 0 -1 0 4)
+    (cok "MAIL FROM:<>\r\n" 3 10 0 -1 2 4)
+    (cok "mail from:<a.b-c+tag@example.com> SIZE=123 BODY=8BITMIME 8BITMIME\r\n" 3 10 3 -1 0 4)
+    (cok "MAIL FROM:<\"a b\\\"@>x\"@example.com> size=0007 X-1=!#$%&'*+-./:^_`|~\r\n" 3 10 2 -1 0 4)
+    (cok "MAIL FROM:<\"\"@[192.0.2.1]>\r\n" 3 10 0 -1 0 4)
+    (cok "MAIL FROM:<a@[IPv6:2001:DB8::ffff]>\r\n" 3 10 0 -1 0 4)
+    (cok "RCPT TO:<Postmaster>\r\n" 4 8 0 -1 4 4)
+    (cok "rcpt to:<pOsTmAsTeR> NOTIFY=SUCCESS,FAILURE\r\n" 4 8 1 -1 4 4)
+    (cok "RCPT TO:<postmaster@example.com>\r\n" 4 8 0 -1 0 4)
+    (cok "DATA\r\n" 5 -1 0 -1 0 4)
+    (cok "RSET\r\n" 6 -1 0 -1 0 4)
+    (cok "quit\r\n" 7 -1 0 -1 0 4)
+    (cok "NOOP\r\n" 8 -1 0 -1 0 4)
+    (cok "NOOP  still here !~\r\n" 8 5 0 -1 0 4)
+    (cok "VRFY user name\r\n" 9 5 0 -1 0 4)
+    (cok "EXPN staff\r\n" 10 5 0 -1 0 4)
+    (cok "HELP\r\n" 11 -1 0 -1 0 4)
+    (cok "HELP DATA\r\n" 11 5 0 -1 0 4)
+    (cok "AUTH PLAIN\r\n" 12 5 0 -1 0 4)
+    (cok "AUTH CRAM-MD5 =\r\n" 12 5 0 -1 8 4)
+    (cok "AUTH X_1-2 QQ==\r\n" 12 5 0 -1 8 4)
+    (cok "AUTH PLAIN QUI=\r\n" 12 5 0 -1 8 4)
+    (cok "AUTH PLAIN QUJDREVGRw==\r\n" 12 5 0 -1 8 4)
+    (cok "AUTH 12345678901234567890\r\n" 12 5 0 -1 0 4)
+    (cok "STARTTLS\r\n" 13 -1 0 -1 0 8)
+    (cok "BDAT 0\r\n" 14 5 0 0 0 4)
+    (cok "bdat 000123 last\r\n" 14 5 0 123 1 4)
+    (cok "BDAT 1152921504606846975 LAST\r\n" 14 5 0 1152921504606846975 1 4)
+    (cok (cat "MAIL FROM:<a@b>" (param-str 0 32) "\r\n") 3 10 32 -1 0 4)
+    0))
+
+;; Label, domain, local, path and line limits at their exact edges.
+(def- cmd-limits () -> i64
+  (let* ((d255 (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 63)))
+         (p256 (cat "MAIL FROM:<" (rep "a" 64) "@" (rep "b" 63) "." (rep "c" 63) "." (rep "d" 61) ">\r\n"))
+         (line512 (cat "NOOP " (rep "x" 505) "\r\n")))
+    (progn
+      (ck "d255" (len d255) 255) (ck "line512" (len line512) 512)
+      (cok (cat "HELO " (rep "a" 63) "\r\n") 1 5 0 -1 0 4)
+      (cok (cat "HELO " d255 "\r\n") 1 5 0 -1 0 4)
+      (cok p256 3 10 0 -1 0 4)
+      (cok line512 8 5 0 -1 0 4)
+      (cok-at (cat "NOOP " (rep "x" 506) "\r\n") 513 8 5 0 -1 0 4 2 46)
+      (cok-at "QUIT\r\n" 6 7 -1 0 -1 0 4 0 46)
+      0)))
+
+;; ============================================================================
+;; 3. Commands that fail
+;; ============================================================================
+
+;; One refused command at a start, with its exact offset.
+(def- cbad-at ((s str) (ml i64) (rc i64) (off i64) (st i64) (pad i64)) -> i64
+  (err-meta (cat "cmd bad " (sub s 0 (if (fx> (len s) 14) 14 (len s))))
+    (sm/smtp-cmd-validate-range (framed s st pad) st (fx+ st (len s)) ml (i64-vec-make 14 77))
+    rc (if (fx< off 0) -1 (fx+ st off))))
+;; A refusal at zero and behind sentinels, under the default cap.
+(def- cbad ((s str) (rc i64) (off i64)) -> i64
+  (progn (cbad-at s 0 rc off 0 64) (cbad-at s 0 rc off 3 46)))
+;; A refusal under a named cap.
+(def- cbad-ml ((s str) (ml i64) (rc i64) (off i64)) -> i64
+  (progn (cbad-at s ml rc off 0 64) (cbad-at s ml rc off 2 46)))
+
+;; Framing first, including every smuggling line ending, then verb shape.
+(def- cmd-framing () -> i64
+  (progn
+    (cbad "" -3 0) (cbad "QUIT" -3 4) (cbad "QUIT\n" -3 4) (cbad "QUIT\r" -3 4)
+    (cbad "QUIT\rX" -3 4) (cbad "QUIT\n\r\n" -3 4) (cbad "QUIT\r\r\n" -3 4)
+    (cbad (cat "QU" (chr 0) "IT\r\n") -3 2)
+    (cbad "QUIT\r\n\n" -3 6) (cbad "QUIT\r\n.\n" -3 7) (cbad "QUIT\r\n.\r" -3 7)
+    (cbad "QUIT\r\nX" -14 6) (cbad "QUIT\r\nNOOP\r\n" -14 6) (cbad "\r\n" -4 0)
+    (cbad " QUIT\r\n" -4 0) (cbad "TURN\r\n" -4 0) (cbad "HELOX a\r\n" -4 0)
+    (cbad (cat "QUIT" (chr 9) "\r\n") -4 0) (cbad "DATA now\r\n" -5 4)
+    (cbad "DATA \r\n" -5 4) (cbad "RSET x\r\n" -5 4) (cbad "STARTTLS x\r\n" -5 8)
+    (cbad "NOOP \r\n" -5 5) (cbad "VRFY\r\n" -5 4) (cbad "EXPN \r\n" -5 5)
+    (cbad "HELO\r\n" -5 4) (cbad "EHLO \r\n" -5 5)
+    (cbad (cat "NOOP a" (chr 9) "b\r\n") -5 6)
+    (cbad (cat "NOOP a" (chr 127) "\r\n") -5 6)
+    (cbad (cat "NOOP a" (chr 200) "\r\n") -5 6)
+    (cbad-ml "QUIT\r\n" 5 -2 5)
+    (cbad (cat "NOOP " (rep "x" 506) "\r\n") -2 512)
+    (cbad-ml (cat "NOOP " (rep "x" 100) "\r\n") 50 -2 50)
+    0))
+
+;; Hosts, literals, paths and parameters that must not parse.
+(def- cmd-bad-hosts () -> i64
+  (progn
+    (cbad "HELO -a.com\r\n" -6 5) (cbad "HELO a-.com\r\n" -6 5)
+    (cbad "HELO a..com\r\n" -6 5) (cbad "HELO a_com\r\n" -6 5)
+    (cbad "HELO a.com.\r\n" -6 5) (cbad "HELO .a\r\n" -6 5)
+    (cbad "HELO a b\r\n" -6 5) (cbad "HELO [192.0.2.1]\r\n" -6 5)
+    (cbad (cat "HELO " (rep "a" 64) "\r\n") -6 5)
+    (cbad (cat "HELO " (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 60) ".eee\r\n") -6 5)
+    (cbad "EHLO [192.0.2.256]\r\n" -6 5) (cbad "EHLO [192.00.2.1]\r\n" -6 5)
+    (cbad "EHLO [192.0.2]\r\n" -6 5) (cbad "EHLO [192.0.2.1.1]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1::2::3]\r\n" -6 5) (cbad "EHLO [IPv6:1:2:3:4:5:6:7]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:2:3:4:5:6:7:8:9]\r\n" -6 5)
+    (cbad "EHLO [IPv6:12345::]\r\n" -6 5) (cbad "EHLO [IPv6:::1:]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:::2]\r\n" -6 5)
+    (cbad "HELO a-\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:2:3:4:5:6:7::8]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:2:3:4:5:6::192.0.2.1]\r\n" -6 5)
+    (cbad "EHLO [192.0.2.11\r\n" -6 5) (cbad "EHLO [IPv6:fe80::1%25eth0]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:2:3:4:5:192.0.2.1]\r\n" -6 5)
+    (cbad "EHLO [IPv6:1:2:3:4:5:6:7:192.0.2.1]\r\n" -6 5)
+    (cbad "EHLO [v1.fe80::]\r\n" -6 5) (cbad "EHLO [192.0.2.1\r\n" -6 5)
+    (cbad "MAIL FROM: <a@b>\r\n" -7 10) (cbad "MAIL FROM <a@b>\r\n" -5 4)
+    (cbad "MAIL  FROM:<a@b>\r\n" -5 4) (cbad "MAIL FROM:<a@b\r\n" -7 10)
+    (cbad "MAIL FROM:<@b>\r\n" -7 10) (cbad "MAIL FROM:<a@>\r\n" -6 13)
+    (cbad "MAIL FROM:<.a@b>\r\n" -7 10) (cbad "MAIL FROM:<a.@b>\r\n" -7 10)
+    (cbad "MAIL FROM:<a..b@c>\r\n" -7 10) (cbad "MAIL FROM:<a b@c>\r\n" -7 10)
+    (cbad "MAIL FROM:<\"unclosed@b>\r\n" -7 10)
+    (cbad "MAIL FROM:<\"a\"x@b>\r\n" -7 10)
+    (cbad (cat "MAIL FROM:<\"a\\" (chr 1) "\"@b>\r\n") -7 10)
+    (cbad "MAIL FROM:<@relay:a@b>\r\n" -7 10)
+    (cbad "MAIL FROM:<postmaster>\r\n" -7 10)
+    (cbad "RCPT TO:<>\r\n" -7 8) (cbad "RCPT TO:<postmasterx>\r\n" -7 8)
+    (cbad (cat "MAIL FROM:<" (rep "a" 65) "@b>\r\n") -7 10)
+    (cbad (cat "MAIL FROM:<" (rep "a" 64) "@" (rep "b" 63) "." (rep "c" 63) "." (rep "d" 62) ">\r\n") -7 10)
+    (cbad "MAIL FROM:<a@-b>\r\n" -6 13) (cbad "MAIL FROM:<a@b>x\r\n" -5 15)
+    0))
+
+;; ESMTP parameters, AUTH and BDAT refusals at their component starts.
+(def- cmd-bad-args () -> i64
+  (progn
+    (cbad "MAIL FROM:<a@b> SIZE\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b> SIZE=\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b> SIZE=12x\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b> size=-1\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b> A=1 a=2\r\n" -8 20)
+    (cbad "MAIL FROM:<a@b> SIZE=1 Size=2\r\n" -8 23)
+    (cbad "MAIL FROM:<a@b> -A\r\n" -8 16) (cbad "MAIL FROM:<a@b> A_B\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b> A=\r\n" -8 16) (cbad "MAIL FROM:<a@b> A=1=2\r\n" -8 16)
+    (cbad "MAIL FROM:<a@b>  A\r\n" -8 16) (cbad "MAIL FROM:<a@b> \r\n" -8 16)
+    (cbad (cat "MAIL FROM:<a@b>" (chr 9) "A\r\n") -5 15)
+    (cbad (cat "MAIL FROM:<a@b>" (param-str 0 33) "\r\n") -8 134)
+    (cbad "AUTH\r\n" -5 4) (cbad "AUTH plain\r\n" -9 5)
+    (cbad "AUTH PLAIN+\r\n" -9 5) (cbad "AUTH 123456789012345678901\r\n" -9 5)
+    (cbad "AUTH  PLAIN\r\n" -9 5) (cbad "AUTH PLAIN QQ\r\n" -9 11)
+    (cbad "AUTH PLAIN QR==\r\n" -9 11) (cbad "AUTH PLAIN QUJ=\r\n" -9 11)
+    (cbad "AUTH PLAIN QUJD=\r\n" -9 11) (cbad "AUTH PLAIN QU*D\r\n" -9 11)
+    (cbad "AUTH PLAIN ==\r\n" -9 11) (cbad "AUTH PLAIN QQ== x\r\n" -9 11) (cbad "AUTH PLAIN QUJDRA\r\n" -9 11)
+    (cbad "BDAT\r\n" -5 4) (cbad "BDAT -1\r\n" -10 5)
+    (cbad "BDAT +1\r\n" -10 5) (cbad "BDAT 12x\r\n" -10 5)
+    (cbad "BDAT 1152921504606846976\r\n" -10 5)
+    (cbad "BDAT 99999999999999999999999\r\n" -10 5)
+    (cbad "BDAT 12 LASTX\r\n" -10 8) (cbad "BDAT 12 LAST x\r\n" -10 8)
+    (cbad "BDAT  12\r\n" -10 5) (cbad "BDAT 12 \r\n" -10 8)
+    0))
+
+;; The command stream reads one line at a time and stops cleanly.
+(def- cmd-stream () -> i64
+  (let* ((s "EHLO a.com\r\nMAIL FROM:<>\r\nQUIT\r\n") (b (framed s 2 10)) (e (fx+ 2 (len s)))
+         ((m1 !i64-vec) (sm/smtp-cmd-stream-validate-range b 2 e 2 0 (i64-vec-make 14 77)))
+         (n1 (slot m1 6))
+         ((m2 !i64-vec) (sm/smtp-cmd-stream-validate-range b 2 e n1 0 m1)) (n2 (slot m2 6))
+         ((m3 !i64-vec) (sm/smtp-cmd-stream-validate-range b 2 e n2 0 m2)) (n3 (slot m3 6)) (k3 (slot m3 2))
+         ((m4 !i64-vec) (sm/smtp-cmd-stream-validate-range b 2 e n3 0 m3)))
+    (progn
+      (ck "stream first next" n1 14) (ck "stream second next" n2 28)
+      (ck "stream quit" k3 7) (ck "stream end" n3 e)
+      (ck "stream exhausted" (slot m4 0) 1) (ck "stream exhausted next" (slot m4 6) e)
+      (yes "stream exhausted reset" (and (mall? m4 2 6 -1) (mall? m4 7 12 -1)))
+      ;; A stream reads only its own line, so smuggling after a valid first
+      ;; command belongs to the next call, which then refuses it.
+      (let* ((x "QUIT\r\n.\n") (xb (bytes x))
+             ((a !i64-vec) (sm/smtp-cmd-stream-validate-range xb 0 (len x) 0 0 (i64-vec-make 14 77)))
+             (arc (slot a 0))
+             ((c !i64-vec) (sm/smtp-cmd-stream-validate-range xb 0 (len x) 6 0 a)))
+        (progn (ck "stream later rc" arc 0) (err-meta "stream bare" c -3 7)))
+      (err-meta "stream cap"
+        (sm/smtp-cmd-stream-validate-range (bytes (cat "NOOP " (rep "x" 600) "\r\nQUIT\r\n"))
+          0 613 0 0 (i64-vec-make 14 77)) -2 512)
+      (err-meta "stream pos"
+        (sm/smtp-cmd-stream-validate-range b 2 e 1 0 (i64-vec-make 14 77)) -1 -1)
+      (err-meta "stream pos past"
+        (sm/smtp-cmd-stream-validate-range b 2 e (fx+ e 1) 0 (i64-vec-make 14 77)) -1 -1)
+      0)))
+
+;; ============================================================================
+;; 4. Multi-line replies and iterator parity
+;; ============================================================================
+
+;; One accepted reply, checking the projected first and final line slots.
+(def- rok-at ((s str) (ml i64) (max-lines i64) (code i64) (ft i64) (te i64)
+              (lines i64) (sep i64) (last i64) (st i64)) -> i64
+  (let (((m !i64-vec) (sm/smtp-reply-validate-range (framed s st 45) st (fx+ st (len s))
+                                                    ml max-lines (i64-vec-make 14 77))))
+    (progn
+      (ck (cat "reply ok " s) (slot m 0) 0) (ck "reply off" (slot m 1) -1)
+      (ck "reply code" (slot m 2) code) (ck "reply start" (slot m 3) st)
+      (ck "reply first text" (slot m 4) (fx+ st ft)) (ck "reply text end" (slot m 5) (fx+ st te))
+      (ck "reply next" (slot m 6) (fx+ st (len s))) (ck "reply lines" (slot m 7) lines)
+      (ck "reply final" (slot m 8) 1) (ck "reply sep" (slot m 9) sep)
+      (ck "reply size" (slot m 10) (len s)) (ck "reply last" (slot m 11) (fx+ st last))
+      (ck "reply tail" (i64-vec-ref m 12) 77))))
+;; An accepted reply at zero and behind sentinels.
+(def- rok ((s str) (code i64) (ft i64) (te i64) (lines i64) (sep i64) (last i64)) -> i64
+  (progn (rok-at s 0 10 code ft te lines sep last 0)
+    (rok-at s 0 10 code ft te lines sep last 3)))
+;; Iterate a reply to its end or error; values rc, offset, count, code, next.
+;; Trailing bytes after a final line become -14, exactly as the whole-reply
+;; validator reports them, so the two paths can be compared directly.
+(def- parity-loop ((b &u8-vec) (s i64) (e i64) (pos i64) (ml i64) (code i64)
+                   (count i64) (max-lines i64) (m !i64-vec)) -> (values i64 i64 i64 i64 i64)
+  (let (((x !i64-vec) (sm/smtp-reply-line-next-range b s e pos ml code count max-lines m)))
+    (cond ((fx< (slot x 0) 0) (values (slot x 0) (slot x 1) count code pos))
+          ((fx= (slot x 8) 1)
+           (if (fx= (slot x 6) e) (values 0 -1 (slot x 7) (slot x 2) (slot x 6))
+             (values -14 (slot x 6) (slot x 7) (slot x 2) (slot x 6))))
+          (t (parity-loop b s e (slot x 6) ml (slot x 2) (slot x 7) max-lines x)))))
+;; The iterator and the validator agree on status, offset, count and code.
+(def- reply-parity ((s str) (ml i64) (max-lines i64)) -> i64
+  (let* ((b (framed s 3 10)) (e (fx+ 3 (len s)))
+         ((m !i64-vec) (sm/smtp-reply-validate-range b 3 e ml max-lines (i64-vec-make 14 77))))
+    (bind ((rc i64) (off i64) (count i64) (code i64) (nx i64))
+      (parity-loop b 3 e 3 ml -1 0 max-lines (sm/smtp-meta-new))
+      (progn
+        (ck (cat "parity rc " s) rc (slot m 0))
+        (ck "parity off" off (slot m 1))
+        (if (fx= rc 0)
+          (progn (ck "parity lines" count (slot m 7)) (ck "parity code" code (slot m 2))
+            (ck "parity next" nx (slot m 6))) 0)))))
+;; A refused reply, also checked against the iterator.
+(def- rbad ((s str) (ml i64) (max-lines i64) (rc i64) (off i64)) -> i64
+  (progn
+    (err-meta (cat "reply bad " s)
+      (sm/smtp-reply-validate-range (framed s 3 45) 3 (fx+ 3 (len s)) ml max-lines
+                                    (i64-vec-make 14 77))
+      rc (if (fx< off 0) -1 (fx+ 3 off)))
+    (reply-parity s ml max-lines)))
+
+;; Reply codes, separators, empty text and long greetings.
+(def- reply-accepts () -> i64
+  (progn
+    (rok "250 OK\r\n" 250 4 6 1 32 0)
+    (rok "250\r\n" 250 3 3 1 0 0)
+    (rok "250 \r\n" 250 4 4 1 32 0)
+    (rok "200 x\r\n" 200 4 5 1 32 0)
+    (rok "259 x\r\n" 259 4 5 1 32 0)
+    (rok "559 x\r\n" 559 4 5 1 32 0)
+    (rok "354 End with . on its own line\r\n" 354 4 30 1 32 0)
+    (rok "250-first\r\n250-second\r\n250 done\r\n" 250 4 31 3 32 23)
+    (rok "250-\r\n250\r\n" 250 4 9 2 0 6)
+    (rok "250-  spaces kept\r\n250  done\r\n" 250 4 28 2 32 19)
+    (rok (cat "250 a" (chr 9) "b\r\n") 250 4 7 1 32 0)
+    (rok (cat "250-" (chr 9) "\r\n250 " (chr 9) "done\r\n") 250 4 16 2 32 7)
+    (rok (cat "250-a" (chr 9) "b\r\n250 " (chr 9) "done\r\n") 250 4 18 2 32 9)
+    (reply-parity (cat "250 a" (chr 9) "b\r\n") 0 10)
+    (reply-parity (cat "250-a" (chr 9) "b\r\n250 " (chr 9) "done\r\n") 0 10)
+    (reply-parity "250-first\r\n250-second\r\n250 done\r\n" 0 10)
+    (reply-parity "250\r\n" 0 1)
+    (reply-parity "250-\r\n250\r\n" 0 2)
+    (rok-at (cat "250 " (rep "x" 506) "\r\n") 0 10 250 4 510 1 32 0 0)
+    (rok-at (cat (rep "250-x\r\n" 5000) "250 done\r\n") 0 10000 250 4 35008 5001 32 35000 0)
+    (reply-parity (cat (rep "250-x\r\n" 200) "250 done\r\n") 0 1000)
+    0))
+
+;; Bad codes, mismatches, budgets, framing and missing final lines.
+(def- reply-errors () -> i64
+  (progn
+    (rbad "" 0 10 -14 0) (rbad "25 OK\r\n" 0 10 -11 0)
+    (rbad "199 x\r\n" 0 10 -11 0) (rbad "150 x\r\n" 0 10 -11 0) (rbad "260 x\r\n" 0 10 -11 0)
+    (rbad "599 x\r\n" 0 10 -11 0) (rbad "600 x\r\n" 0 10 -11 0)
+    (rbad "2a0 x\r\n" 0 10 -11 0) (rbad "250Xx\r\n" 0 10 -11 3)
+    (rbad "250\tx\r\n" 0 10 -11 3)
+    (rbad (cat "250 a" (chr 8) "b\r\n") 0 10 -11 5)
+    (rbad (cat "250 a" (chr 11) "b\r\n") 0 10 -11 5)
+    (rbad (cat "250 a" (chr 31) "b\r\n") 0 10 -11 5)
+    (rbad (cat "250 a" (chr 127) "b\r\n") 0 10 -11 5)
+    (rbad (cat "250 a" (chr 200) "\r\n") 0 10 -11 5)
+    (rbad "250-a\r\n251 done\r\n" 0 10 -12 7)
+    (rbad "250-a\r\n250-b\r\n550 done\r\n" 0 10 -12 14)
+    (rbad "250-a\r\n" 0 10 -14 7) (rbad "250-a\r\n250-b\r\n" 0 10 -14 14)
+    (rbad "250 ok\r\n250 again\r\n" 0 10 -14 8)
+    (rbad "250 ok\n" 0 10 -3 6) (rbad "250 ok\r" 0 10 -3 6)
+    (rbad "250-a\n250 done\r\n" 0 10 -3 5)
+    (rbad (cat "250 a" (chr 0) "\r\n") 0 10 -3 5)
+    (rbad "250-a\r\n250 done\r\n" 0 1 -13 7)
+    (rbad "250-a\r\n250-b\r\n250 done\r\n" 0 2 -13 14)
+    (rbad (cat "250 " (rep "x" 507) "\r\n") 0 10 -2 512)
+    (rbad "250 long\r\n" 8 10 -2 8)
+    (rbad "250 done" 0 10 -3 8)
+    (rbad "\r\n" 0 10 -11 0)
+    ;; Incoherent iterator state is an argument error, never a guess.
+    (err-meta "iter state code"
+      (sm/smtp-reply-line-next-range (bytes "250 x\r\n") 0 7 0 0 250 0 10 (i64-vec-make 14 77)) -1 -1)
+    (err-meta "iter state count"
+      (sm/smtp-reply-line-next-range (bytes "250 x\r\n") 0 7 0 0 -1 1 10 (i64-vec-make 14 77)) -1 -1)
+    (err-meta "iter state bad code"
+      (sm/smtp-reply-line-next-range (bytes "250 x\r\n") 0 7 0 0 260 1 10 (i64-vec-make 14 77)) -1 -1)
+    (err-meta "iter lines"
+      (sm/smtp-reply-line-next-range (bytes "250 x\r\n") 0 7 0 0 -1 0 0 (i64-vec-make 14 77)) -1 -1)
+    0))
+
+;; ============================================================================
+;; 5. DATA blocks
+;; ============================================================================
+
+;; One accepted block, checking content, stuffed and empty lines.
+(def- dok-at ((s str) (ml i64) (max-lines i64) (lines i64) (stuffed i64)
+              (empty i64) (raw i64) (term i64) (st i64)) -> i64
+  (let (((m !i64-vec) (sm/smtp-data-validate-range (framed s st 46) st (fx+ st (len s))
+                                                   ml max-lines (i64-vec-make 14 77))))
+    (progn
+      (ck "data ok" (slot m 0) 0) (ck "data off" (slot m 1) -1) (ck "data kind" (slot m 2) 0)
+      (ck "data start" (slot m 3) st) (ck "data content" (slot m 4) st)
+      (ck "data term" (slot m 5) (fx+ st term)) (ck "data next" (slot m 6) (fx+ st (len s)))
+      (ck "data lines" (slot m 7) lines) (ck "data stuffed" (slot m 8) stuffed)
+      (ck "data empty" (slot m 9) empty) (ck "data raw" (slot m 10) raw)
+      (ck "data size" (slot m 11) (len s)) (ck "data tail" (i64-vec-ref m 12) 77))))
+;; An accepted block at zero and behind sentinels.
+(def- dok ((s str) (lines i64) (stuffed i64) (empty i64) (raw i64) (term i64)) -> i64
+  (progn (dok-at s 0 100 lines stuffed empty raw term 0)
+    (dok-at s 0 100 lines stuffed empty raw term 3)))
+;; A refused block with its exact offset.
+(def- dbad ((s str) (ml i64) (max-lines i64) (rc i64) (off i64)) -> i64
+  (err-meta "data bad"
+    (sm/smtp-data-validate-range (framed s 3 46) 3 (fx+ 3 (len s)) ml max-lines
+                                 (i64-vec-make 14 77))
+    rc (if (fx< off 0) -1 (fx+ 3 off))))
+
+;; Empty blocks, stuffed dots, tabs, 8-bit bytes and exact line caps.
+(def- data-accepts () -> i64
+  (progn
+    (dok ".\r\n" 0 0 0 0 0)
+    (dok "hello\r\n.\r\n" 1 0 0 7 7)
+    (dok "\r\n\r\n.\r\n" 2 0 2 4 4)
+    (dok "..dot\r\n...\r\n..\r\n.\r\n" 3 3 0 13 16)
+    (dok (cat "a" (chr 9) "b" (chr 200) (chr 255) "\r\n.\r\n") 1 0 0 7 7)
+    (dok "Subject: x\r\n\r\nbody . not at start\r\n.\r\n" 3 0 1 35 35)
+    (dok-at (cat (rep "x" 998) "\r\n.\r\n") 0 10 1 0 0 1000 1000 0)
+    ;; The stuffed dot is free: 998 logical payload bytes starting with a
+    ;; dot occupy 1001 wire bytes, with the terminator right behind them.
+    (dok-at (cat ".." (rep "x" 997) "\r\n.\r\n") 0 10 1 1 0 1000 1001 0)
+    (dok-at "..ab\r\n.\r\n" 5 10 1 1 0 5 6 0)
+    (dok-at (cat (rep "x\r\n" 5000) ".\r\n") 0 5000 5000 0 0 15000 15000 0)
+    (dok-at "x\r\n.\r\n" 3 1 1 0 0 3 3 0)
+    0))
+
+;; Smuggling endings, unstuffed dots, controls, caps and trailing bytes.
+(def- data-errors () -> i64
+  (progn
+    (dbad "" 0 10 -14 0) (dbad "hello\r\n" 0 10 -14 7)
+    (dbad "hello\n.\n" 0 10 -3 5) (dbad "hello\r\n.\n" 0 10 -3 8)
+    (dbad "hello\r.\r" 0 10 -3 5) (dbad "hello\r\n.\r" 0 10 -3 8)
+    (dbad "hello\n.\r\n" 0 10 -3 5) (dbad "hello\r\n.\nQUIT\r\n" 0 10 -3 8)
+    (dbad "a\r\n.b\r\n.\r\n" 0 10 -15 3) (dbad ".b\r\n.\r\n" 0 10 -15 0)
+    (dbad (cat "a" (chr 0) "\r\n.\r\n") 0 10 -3 1)
+    (dbad (cat "a" (chr 1) "\r\n.\r\n") 0 10 -15 1)
+    (dbad (cat "a" (chr 127) "\r\n.\r\n") 0 10 -15 1)
+    (dbad (cat "a" (chr 11) "\r\n.\r\n") 0 10 -15 1)
+    (dbad ".\r\nx" 0 10 -14 3) (dbad ".\r\n.\r\n" 0 10 -14 3)
+    (dbad "x\r\ny\r\n.\r\n" 0 1 -13 3)
+    (dbad (cat (rep "x" 999) "\r\n.\r\n") 0 10 -2 1000)
+    (dbad (cat ".." (rep "x" 998) "\r\n.\r\n") 0 10 -2 1001)
+    (dbad "..abc\r\n.\r\n" 5 10 -2 6)
+    (dbad "abcd\r\n.\r\n" 5 10 -2 5)
+    (dbad "hello" 0 10 -3 5)
+    (dbad "x\r\n.\r\n" 0 0 -1 -1)
+    0))
+
+;; ============================================================================
+;; 6. Emitters: exact bytes, and refusals that touch nothing
+;; ============================================================================
+
+;; An emitted span sits between untouched canaries, or the whole destination
+;; is still canary when the call refused.
+(def- emitted? ((o &u8-vec) (wp i64) (want str) (rc i64)) -> bool
+  (if (fx< rc 0) (all? o 0 (u8-vec-len o) 170)
+    (and (fx= (len want) rc) (text? o wp want 0) (all? o 0 wp 170)
+         (all? o (fx+ wp rc) (u8-vec-len o) 170))))
+;; Stuff raw lines at an offset, checking size, room and bytes together.
+(def- stuff-case ((src str) (ml i64) (max-lines i64) (room i64) (wp i64)
+                  (rc i64) (want str)) -> i64
+  (let* ((b (framed src 2 46)) (e (fx+ 2 (len src)))
+         ((o !u8-vec) (sm/smtp-data-stuff-into (u8-vec-make room 170) wp b 2 e ml max-lines)))
+    (progn
+      (ck "stuff check" (sm/smtp-data-stuff-check b 2 e ml max-lines room wp) rc)
+      (yes "stuff bytes" (emitted? o wp want rc)))))
+;; Unstuff a block at an offset, with the same checks.
+(def- unstuff-case ((src str) (ml i64) (max-lines i64) (room i64) (wp i64)
+                    (rc i64) (want str)) -> i64
+  (let* ((b (framed src 2 46)) (e (fx+ 2 (len src)))
+         ((o !u8-vec) (sm/smtp-data-unstuff-into (u8-vec-make room 170) wp b 2 e ml max-lines)))
+    (progn
+      (ck "unstuff check" (sm/smtp-data-unstuff-check b 2 e ml max-lines room wp) rc)
+      (yes "unstuff bytes" (emitted? o wp want rc)))))
+
+;; Stuffing and unstuffing are exact inverses, caps included.
+(def- data-emitters () -> i64
+  (progn
+    (stuff-case "" 0 10 8 2 3 ".\r\n")
+    (stuff-case "hello\r\n" 0 10 12 1 10 "hello\r\n.\r\n")
+    (stuff-case ".a\r\n\r\n..\r\nb\r\n" 0 10 24 3 18 "..a\r\n\r\n...\r\nb\r\n.\r\n")
+    (stuff-case ".\r\n" 0 10 8 0 7 "..\r\n.\r\n")
+    (stuff-case "x\r\n" 0 10 6 0 6 "x\r\n.\r\n")
+    (stuff-case "x\r\n" 0 10 5 0 -16 "")
+    (stuff-case ".x\r\n" 0 10 7 0 -16 "")
+    (stuff-case "hello\n" 0 10 20 0 -3 "")
+    (stuff-case "hello\r" 0 10 20 0 -3 "")
+    (stuff-case (cat "a" (chr 0) "\r\n") 0 10 20 0 -3 "")
+    (stuff-case (cat "a" (chr 1) "\r\n") 0 10 20 0 -15 "")
+    (stuff-case "x\r\ny\r\n" 0 1 20 0 -13 "")
+    (stuff-case ".ab\r\n" 5 10 20 0 9 "..ab\r\n.\r\n")
+    (stuff-case ".abc\r\n" 5 10 20 0 -2 "")
+    ;; Both sides of the default cap, dotted and plain. Refusals keep every
+    ;; canary byte, which the case helpers check across the whole buffer.
+    (stuff-case (cat "." (rep "x" 997) "\r\n") 0 10 1010 2 1004
+                (cat ".." (rep "x" 997) "\r\n.\r\n"))
+    (stuff-case (cat (rep "x" 998) "\r\n") 0 10 1010 2 1003
+                (cat (rep "x" 998) "\r\n.\r\n"))
+    (stuff-case (cat "." (rep "x" 998) "\r\n") 0 10 1010 2 -2 "")
+    (stuff-case (cat (rep "x" 999) "\r\n") 0 10 1010 2 -2 "")
+    (unstuff-case (cat ".." (rep "x" 997) "\r\n.\r\n") 0 10 1010 2 1000
+                  (cat "." (rep "x" 997) "\r\n"))
+    (unstuff-case (cat (rep "x" 998) "\r\n.\r\n") 0 10 1010 2 1000
+                  (cat (rep "x" 998) "\r\n"))
+    (unstuff-case (cat ".." (rep "x" 998) "\r\n.\r\n") 0 10 1010 2 -2 "")
+    (unstuff-case (cat (rep "x" 999) "\r\n.\r\n") 0 10 1010 2 -2 "")
+    (stuff-case "ab\r\n" 2 10 20 0 -2 "")
+    (unstuff-case ".\r\n" 0 10 4 2 0 "")
+    (unstuff-case "..a\r\n\r\n...\r\nb\r\n.\r\n" 0 10 20 2 13 ".a\r\n\r\n..\r\nb\r\n")
+    (unstuff-case "x\r\n.\r\n" 0 10 3 0 3 "x\r\n")
+    (unstuff-case "x\r\n.\r\n" 0 10 2 0 -16 "")
+    (unstuff-case ".x\r\n.\r\n" 0 10 20 0 -15 "")
+    (unstuff-case "x\n.\n" 0 10 20 0 -3 "")
+    (unstuff-case "x\r\n" 0 10 20 0 -14 "")
+    (ck "stuff size" (sm/smtp-data-stuff-size (bytes ".x\r\n") 0 4 0 10) 8)
+    (ck "unstuff size" (sm/smtp-data-unstuff-size (bytes "..x\r\n.\r\n") 0 8 0 10) 4)
+    ;; A stuffed block validates, and unstuffing it returns the source.
+    (let* ((src ".a\r\nplain\r\n..\r\n") (b (bytes src))
+           (n (sm/smtp-data-stuff-size b 0 (len src) 0 10))
+           ((o !u8-vec) (sm/smtp-data-stuff-into (u8-vec-make 40 170) 2 b 0 (len src) 0 10)))
+      (progn
+        (yes "roundtrip valid" (sm/smtp-data-valid? o 2 (fx+ 2 n) 0 10))
+        (yes "roundtrip bytes"
+          (emitted? (sm/smtp-data-unstuff-into (u8-vec-make 40 170) 1 o 2 (fx+ 2 n) 0 10)
+                    1 src (len src)))))
+    0))
+
+;; Emit command content, which may not carry framing of its own.
+(def- cmd-emit-case ((src str) (ml i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((b (framed src 2 46)) (e (fx+ 2 (len src)))
+         ((o !u8-vec) (sm/smtp-emit-cmd-into (u8-vec-make room 170) wp b 2 e ml)))
+    (progn
+      (ck "cmd emit check" (sm/smtp-emit-cmd-check b 2 e ml room wp) rc)
+      (yes "cmd emit bytes" (emitted? o wp want rc)))))
+;; Emit one reply line from a code, a continuation flag and text.
+(def- reply-emit-case ((code i64) (cont i64) (src str) (ml i64) (room i64)
+                       (wp i64) (rc i64) (want str)) -> i64
+  (let* ((b (framed src 2 46)) (e (fx+ 2 (len src)))
+         ((o !u8-vec) (sm/smtp-emit-reply-line-into (u8-vec-make room 170) wp code cont b 2 e ml)))
+    (progn
+      (ck "reply emit check" (sm/smtp-emit-reply-line-check code cont b 2 e ml room wp) rc)
+      (yes "reply emit bytes" (emitted? o wp want rc)))))
+
+;; Command and reply emission, exact fits and hostile text included.
+(def- line-emitters () -> i64
+  (progn
+    (cmd-emit-case "QUIT" 0 10 2 6 "QUIT\r\n")
+    (cmd-emit-case "MAIL FROM:<a@b> SIZE=9" 0 24 0 24 "MAIL FROM:<a@b> SIZE=9\r\n")
+    (cmd-emit-case "QUIT" 0 5 0 -16 "")
+    (cmd-emit-case "QUIT\r\n" 0 20 0 -3 "")
+    (cmd-emit-case "QUIT\n.\n" 0 20 0 -3 "")
+    (cmd-emit-case (cat "QU" (chr 0) "IT") 0 20 0 -3 "")
+    (cmd-emit-case "TURN" 0 20 0 -4 "")
+    (cmd-emit-case "DATA now" 0 20 0 -5 "")
+    (cmd-emit-case (cat "NOOP " (rep "x" 506)) 0 600 0 -2 "")
+    (cmd-emit-case "QUIT" 0 10 -1 -1 "")
+    (ck "cmd emit size" (sm/smtp-emit-cmd-size (bytes "BDAT 9 LAST") 0 11 0) 13)
+    (reply-emit-case 250 0 "OK" 0 12 2 8 "250 OK\r\n")
+    (reply-emit-case 250 0 "" 0 8 1 5 "250\r\n")
+    (reply-emit-case 250 1 "" 0 8 0 6 "250-\r\n")
+    (reply-emit-case 354 1 "more" 0 12 0 10 "354-more\r\n")
+    (reply-emit-case 559 0 "x" 0 7 0 7 "559 x\r\n")
+    (reply-emit-case 260 0 "x" 0 12 0 -11 "")
+    (reply-emit-case 99 0 "x" 0 12 0 -11 "")
+    (reply-emit-case 250 2 "x" 0 12 0 -1 "")
+    (reply-emit-case 250 0 "a\nb" 0 12 0 -3 "")
+    (reply-emit-case 250 0 (cat "a" (chr 9) "b") 0 12 1 9 (cat "250 a" (chr 9) "b\r\n"))
+    (reply-emit-case 250 1 (chr 9) 0 12 0 7 (cat "250-" (chr 9) "\r\n"))
+    (reply-emit-case 250 0 (cat "a" (chr 8) "b") 0 12 0 -11 "")
+    (reply-emit-case 250 0 (cat "a" (chr 127) "b") 0 12 0 -11 "")
+    (reply-emit-case 250 0 (cat "a" (chr 200) "b") 0 12 0 -11 "")
+    (reply-emit-case 250 0 "OK" 0 7 0 -16 "")
+    (reply-emit-case 250 0 (rep "x" 507) 0 600 0 -2 "")
+    (ck "reply emit size" (sm/smtp-emit-reply-line-size 250 1 (bytes "x") 0 1 0) 7)
+    ;; An emitted reply validates as the line the caller meant.
+    (let (((o !u8-vec) (sm/smtp-emit-reply-line-into (u8-vec-make 20 170) 0 250 1 (bytes "a") 0 1 0)))
+      (yes "emitted continuation"
+        (fx= (slot (sm/smtp-reply-line-next-range o 0 7 0 0 -1 0 10 (sm/smtp-meta-new)) 0) 0)))
+    0))
+
+;; ============================================================================
+;; 7. Arguments, constants and messages
+;; ============================================================================
+
+;; Short metadata clears, wrappers agree, and constants keep their values.
+(def- arguments () -> i64
+  (let ((b (bytes "QUIT\r\n")))
+    (progn
+      (yes "short cmd" (mall? (sm/smtp-cmd-validate-range b 0 6 0 (i64-vec-make 11 5)) 0 11 -1))
+      (yes "short reply" (mall? (sm/smtp-reply-validate-range b 0 6 0 10 (i64-vec-make 3 5)) 0 3 -1))
+      (yes "short data" (mall? (sm/smtp-data-validate-range b 0 6 0 10 (i64-vec-make 0 5)) 0 0 -1))
+      (ck "short get" (sm/smtp-meta-get (i64-vec-make 11 0) 0) -1)
+      (ck "get oob" (sm/smtp-meta-get (sm/smtp-meta-new) 12) -1)
+      (ck "get neg" (sm/smtp-meta-get (sm/smtp-meta-new) -1) -1)
+      (err-meta "bounds" (sm/smtp-cmd-validate-range b -1 6 0 (i64-vec-make 14 77)) -1 -1)
+      (err-meta "bounds reversed" (sm/smtp-cmd-validate-range b 4 2 0 (i64-vec-make 14 77)) -1 -1)
+      (err-meta "bounds past" (sm/smtp-cmd-validate-range b 0 7 0 (i64-vec-make 14 77)) -1 -1)
+      (err-meta "negative cap" (sm/smtp-cmd-validate-range b 0 6 -1 (i64-vec-make 14 77)) -1 -1)
+      (ck "emit bounds" (sm/smtp-emit-cmd-size b 0 99 0) -1)
+      (ck "stuff bounds" (sm/smtp-data-stuff-size b 0 6 0 0) -1)
+      (ck "check wp" (sm/smtp-data-stuff-check b 0 0 0 10 8 9) -1)
+      (yes "wrapper cmd" (sm/smtp-cmd-valid? b 0 6 0))
+      (yes "wrapper cmd bad" (not (sm/smtp-cmd-valid? (bytes "QUIT\n") 0 5 0)))
+      (yes "wrapper reply" (sm/smtp-reply-valid? (bytes "250 x\r\n") 0 7 0 10))
+      (yes "wrapper data" (sm/smtp-data-valid? (bytes ".\r\n") 0 3 0 10))
+      (ck "constants"
+        (fx+ (sm/SMTP-META-LEN) (fx+ (sm/SMTP-DEFAULT-LINE-LEN)
+          (fx+ (sm/SMTP-DEFAULT-DATA-LEN) (sm/SMTP-MAX-PARAMS)))) 1556)
+      (ck "verbs"
+        (fx+ (sm/SMTP-VERB-HELO) (fx+ (sm/SMTP-VERB-EHLO) (fx+ (sm/SMTP-VERB-MAIL)
+          (fx+ (sm/SMTP-VERB-RCPT) (fx+ (sm/SMTP-VERB-DATA) (fx+ (sm/SMTP-VERB-RSET)
+          (fx+ (sm/SMTP-VERB-QUIT) (fx+ (sm/SMTP-VERB-NOOP) (fx+ (sm/SMTP-VERB-VRFY)
+          (fx+ (sm/SMTP-VERB-EXPN) (fx+ (sm/SMTP-VERB-HELP) (fx+ (sm/SMTP-VERB-AUTH)
+          (fx+ (sm/SMTP-VERB-STARTTLS) (sm/SMTP-VERB-BDAT)))))))))))))) 105)
+      (yes "rc ok" (equal (sm/smtp-rc-name 0) "ok"))
+      (yes "rc exhausted" (equal (sm/smtp-rc-name 1) "exhausted"))
+      (yes "rc framing" (equal (sm/smtp-rc-name -3) "bare CR or LF, NUL, or missing CRLF"))
+      (yes "rc mismatch" (equal (sm/smtp-rc-name -12) "reply code mismatch"))
+      (yes "rc room" (equal (sm/smtp-rc-name -16) "destination too small"))
+      (yes "rc unknown" (equal (sm/smtp-rc-name -17) "unknown smtp error"))
+      (yes "rc unknown pos" (equal (sm/smtp-rc-name 2) "unknown smtp error"))
+      (messages -16)
+      0)))
+;; Every error code has its own non-empty message.
+(def- messages ((rc i64)) -> i64
+  (if (fx>= rc 0) 0
+    (progn (yes "rc message" (not (or (equal (sm/smtp-rc-name rc) "")
+                                      (equal (sm/smtp-rc-name rc) "unknown smtp error"))))
+      (messages (fx+ rc 1)))))
+
+;; Forged wide slots and scalars fail closed in the allocating wrappers too.
+(def- forged-checks () -> i64
+  (let ((b (bytes "QUIT\r\n")))
+    (progn
+      (ck "forged max" (sm/smtp-meta-get (i64-vec-make 12 9223372036854775807) 0) -1)
+      (ck "forged min" (sm/smtp-meta-get (i64-vec-make 12 -9223372036854775808) 5) -1)
+      (ck "forged 2^60" (sm/smtp-meta-get (i64-vec-make 12 1152921504606846976) 11) -1)
+      (ck "forged -2^60" (sm/smtp-meta-get (i64-vec-make 12 -1152921504606846976) 2) -1)
+      (yes "forged wrapper cmd" (not (sm/smtp-cmd-valid? b 9223372036854775807 6 0)))
+      (yes "forged wrapper reply" (not (sm/smtp-reply-valid? b 0 -9223372036854775808 0 10)))
+      (yes "forged wrapper data" (not (sm/smtp-data-valid? b 0 6 1152921504606846976 10)))
+      (yes "forged rc name" (equal (sm/smtp-rc-name 9223372036854775807) "unknown smtp error"))
+      0)))
+
+;; ============================================================================
+;; 8. Scaling shapes and constant-time refusals
+;; ============================================================================
+
+;; Validate a DATA block for the requested rounds, adding its line count.
+(def- scale-data ((b &u8-vec) (rounds i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (let* (((x !i64-vec) (sm/smtp-data-validate-range b 0 (u8-vec-len b) 0 1000000 m))
+           (v (slot x 7)))
+      (scale-data b (fx- rounds 1) x (fx+ acc v)))))
+;; Validate a reply for the requested rounds, adding its line count.
+(def- scale-reply ((b &u8-vec) (rounds i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (let* (((x !i64-vec) (sm/smtp-reply-validate-range b 0 (u8-vec-len b) 0 1000000 m))
+           (v (slot x 7)))
+      (scale-reply b (fx- rounds 1) x (fx+ acc v)))))
+;; Validate a long text command, adding its length each round.
+(def- scale-cmd ((b &u8-vec) (rounds i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (let* (((x !i64-vec) (sm/smtp-cmd-validate-range b 0 (u8-vec-len b) 1000000 m))
+           (v (slot x 10)))
+      (scale-cmd b (fx- rounds 1) x (fx+ acc v)))))
+;; Stuff and unstuff dotted lines, adding both exact sizes each round.
+(def- scale-stuff ((b &u8-vec) (d !u8-vec) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (let* ((n (sm/smtp-data-stuff-size b 0 (u8-vec-len b) 0 1000000))
+           ((o !u8-vec) (sm/smtp-data-stuff-into d 0 b 0 (u8-vec-len b) 0 1000000))
+           (r (sm/smtp-data-unstuff-size o 0 n 0 1000000)))
+      (scale-stuff b o (fx- rounds 1) (fx+ acc (fx+ n r))))))
+;; One accepted workload shape at a caller-chosen size. The runner times
+;; each shape at N and 4N interleaved, and the returned work makes a short
+;; loop as visible as a wrong answer.
+(def scale-probe ((kind i64) (n i64)) -> i64
+  (cond ((fx= kind 0)
+         (scale-data (bytes (cat (rep "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n" n) ".\r\n"))
+                     10 (sm/smtp-meta-new) 0))
+        ((fx= kind 1)
+         (scale-reply (bytes (cat (rep "250-xxxxxxxxxxxxxxxxxxxx\r\n" n) "250 done\r\n"))
+                      10 (sm/smtp-meta-new) 0))
+        ((fx= kind 2)
+         (scale-cmd (bytes (cat "NOOP " (rep "x" n) "\r\n")) 20 (sm/smtp-meta-new) 0))
+        (t (let ((b (bytes (rep ".aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n" n))))
+             (scale-stuff b (u8-vec-make (fx+ (u8-vec-len b) (fx+ n 3)) 0) 5 0)))))
+;; Count constant-time refusals of a hostile buffer: caps and known room
+;; are tested before any of its bytes are scanned.
+(def- early-loop ((b &u8-vec) (i i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx>= i 10000) acc
+    (let* ((n (u8-vec-len b))
+           ((x !i64-vec) (sm/smtp-cmd-validate-range b 0 n 0 m))
+           (ok (and (fx= (slot x 0) -2) (fx= (sm/smtp-emit-cmd-size b 0 n 0) -2)
+                    (fx= (sm/smtp-emit-cmd-check b 0 n 10000000 128 0) -16)
+                    (fx= (sm/smtp-data-stuff-check b 0 n 0 10 128 0) -16)
+                    (fx= (sm/smtp-emit-reply-line-size 250 0 b 0 n 0) -2))))
+      (early-loop b (fx+ i 1) x (if ok (fx+ acc 1) acc)))))
+;; Timed by the runner at two hostile sizes.
+(def early-probe ((n i64)) -> i64 (early-loop (u8-vec-make n 65) 0 (sm/smtp-meta-new) 0))
+
+;; ============================================================================
+;; 9. Zero-GC probes with real, distinct completed work
+;; ============================================================================
+
+;; Every reusable entry point in one round, adding the values it computed.
+;; The planted form adds one allocating predicate call and nothing else.
+(def- probe-loop ((n i64) (plant i64) (cmd &u8-vec) (reply &u8-vec) (data &u8-vec)
+                  (raw &u8-vec) (content &u8-vec) (text &u8-vec) (m !i64-vec)
+                  (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (sm/smtp-cmd-validate-range cmd 0 (u8-vec-len cmd) 0 m))
+           (a1 (fx+ (slot m1 2) (fx+ (slot m1 7) (slot m1 6))))
+           ((m2 !i64-vec) (sm/smtp-cmd-stream-validate-range cmd 0 (u8-vec-len cmd) 0 0 m1))
+           (a2 (fx+ (slot m2 11) (slot m2 10)))
+           ((m3 !i64-vec) (sm/smtp-reply-validate-range reply 0 (u8-vec-len reply) 0 10 m2))
+           (a3 (fx+ (slot m3 2) (slot m3 7)))
+           ((m4 !i64-vec) (sm/smtp-reply-line-next-range reply 0 (u8-vec-len reply) 0 0 -1 0 10 m3))
+           (nx (slot m4 6))
+           (code (slot m4 2))
+           (count (slot m4 7))
+           ((m5 !i64-vec) (sm/smtp-reply-line-next-range reply 0 (u8-vec-len reply) nx 0 code count 10 m4))
+           (a5 (fx+ (slot m5 7) (slot m5 8)))
+           ((m6 !i64-vec) (sm/smtp-data-validate-range data 0 (u8-vec-len data) 0 10 m5))
+           (a6 (fx+ (slot m6 7) (fx+ (slot m6 8) (slot m6 10))))
+           (sizes (fx+ (sm/smtp-data-stuff-size raw 0 (u8-vec-len raw) 0 10)
+                    (fx+ (sm/smtp-data-stuff-check raw 0 (u8-vec-len raw) 0 10 64 0)
+                    (fx+ (sm/smtp-data-unstuff-size data 0 (u8-vec-len data) 0 10)
+                    (fx+ (sm/smtp-data-unstuff-check data 0 (u8-vec-len data) 0 10 64 0)
+                    (fx+ (sm/smtp-emit-cmd-size content 0 (u8-vec-len content) 0)
+                    (fx+ (sm/smtp-emit-cmd-check content 0 (u8-vec-len content) 0 64 0)
+                    (fx+ (sm/smtp-emit-reply-line-size 250 1 text 0 (u8-vec-len text) 0)
+                         (sm/smtp-emit-reply-line-check 250 1 text 0 (u8-vec-len text) 0 64 0)))))))))
+           ((d1 !u8-vec) (sm/smtp-data-stuff-into d 0 raw 0 (u8-vec-len raw) 0 10))
+           (b1 (u8-vec-ref d1 1))
+           ((d2 !u8-vec) (sm/smtp-data-unstuff-into d1 0 data 0 (u8-vec-len data) 0 10))
+           (b2 (u8-vec-ref d2 0))
+           ((d3 !u8-vec) (sm/smtp-emit-cmd-into d2 0 content 0 (u8-vec-len content) 0))
+           (b3 (u8-vec-ref d3 5))
+           ((d4 !u8-vec) (sm/smtp-emit-reply-line-into d3 0 250 1 text 0 (u8-vec-len text) 0))
+           (b4 (u8-vec-ref d4 3))
+           (extra
+             (if (and (fx= plant 1)
+                   (sm/smtp-cmd-valid? cmd 0 (u8-vec-len cmd) 0))
+               7
+               0))
+           (work (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a5 (fx+ a6 (fx+ sizes
+                   (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 (fx+ extra
+                     (fx+ (len (sm/smtp-rc-name -3)) (sm/SMTP-META-LEN)))))))))))))))
+      (probe-loop (fx- n 1) plant cmd reply data raw content text m6 d4 (fx+ acc work)))))
+;; Identical setup for every ordinary and planted probe, so any allocation
+;; delta belongs to the rounds themselves.
+(def- probe-main ((n i64) (plant i64)) -> i64
+  (fx+ 1000000
+    (probe-loop n plant (bytes "MAIL FROM:<a@example.com> SIZE=123 BODY=8BITMIME\r\n")
+      (bytes "250-first\r\n250 done\r\n") (bytes "..a\r\nplain\r\n.\r\n")
+      (bytes ".a\r\nplain\r\n") (bytes "BDAT 123 LAST") (bytes "more")
+      (sm/smtp-meta-new) (u8-vec-make 64 170) 0)))
+
+;; Forged slots and wide scalars through every reusable entry point. Each
+;; call must fail closed, and the destination canary is read back each round.
+(def- forged-loop ((n i64) (b &u8-vec) (f1 &i64-vec) (f2 &i64-vec) (f3 &i64-vec)
+                   (f4 &i64-vec) (m !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (sm/smtp-cmd-validate-range b 9223372036854775807 6 0 m))
+           (a1 (slot m1 0))
+           ((m2 !i64-vec) (sm/smtp-cmd-stream-validate-range b 0 6 -1152921504606846976 0 m1))
+           (a2 (slot m2 0))
+           ((m3 !i64-vec) (sm/smtp-reply-validate-range b 0 6 0 1152921504606846976 m2))
+           (a3 (slot m3 0))
+           ((m4 !i64-vec) (sm/smtp-reply-line-next-range b 0 6 0 0 -9223372036854775808 1 10 m3))
+           (a4 (slot m4 0))
+           ((m5 !i64-vec) (sm/smtp-data-validate-range b 0 6 9223372036854775807 10 m4))
+           (a5 (slot m5 0))
+           (sizes (fx+ (sm/smtp-data-stuff-size b 0 6 0 9223372036854775807)
+                    (fx+ (sm/smtp-data-stuff-check b 0 6 0 10 -9223372036854775808 0)
+                    (fx+ (sm/smtp-data-unstuff-size b 1152921504606846976 6 0 10)
+                    (fx+ (sm/smtp-data-unstuff-check b 0 6 0 10 64 9223372036854775807)
+                    (fx+ (sm/smtp-emit-cmd-size b 0 6 -1152921504606846976)
+                    (fx+ (sm/smtp-emit-cmd-check b 0 6 0 1152921504606846976 0)
+                    (fx+ (sm/smtp-emit-reply-line-size 9223372036854775807 0 b 0 1 0)
+                         (sm/smtp-emit-reply-line-check 250 -9223372036854775808 b 0 1 0 64 0)))))))))
+           ((d1 !u8-vec) (sm/smtp-data-stuff-into d 9223372036854775807 b 0 0 0 10))
+           ((d2 !u8-vec) (sm/smtp-data-unstuff-into d1 0 b 0 6 0 1152921504606846976))
+           ((d3 !u8-vec) (sm/smtp-emit-cmd-into d2 -9223372036854775808 b 0 4 0))
+           ((d4 !u8-vec) (sm/smtp-emit-reply-line-into d3 0 1152921504606846976 0 b 0 1 0))
+           (slots (fx+ (sm/smtp-meta-get f1 0)
+                    (fx+ (sm/smtp-meta-get f2 5)
+                    (fx+ (sm/smtp-meta-get f3 11)
+                    (fx+ (sm/smtp-meta-get f4 2)
+                    (fx+ (sm/smtp-meta-get m5 9223372036854775807)
+                         (sm/smtp-meta-get m5 -1152921504606846976)))))))
+           (work (fx+ 300 (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a4 (fx+ a5 (fx+ sizes
+                   (fx+ slots (fx+ (u8-vec-ref d4 0)
+                     (len (sm/smtp-rc-name -9223372036854775808)))))))))))))
+      (forged-loop (fx- n 1) b f1 f2 f3 f4 m5 d4 (fx+ acc work)))))
+;; Identical forged setup at zero rounds and at five thousand.
+(def- probe-forged ((n i64)) -> i64
+  (fx+ 2000000
+    (forged-loop n (bytes "QUIT\r\n") (i64-vec-make 12 9223372036854775807)
+      (i64-vec-make 12 -9223372036854775808) (i64-vec-make 12 1152921504606846976)
+      (i64-vec-make 12 -1152921504606846976) (sm/smtp-meta-new)
+      (u8-vec-make 64 170) 0)))
+
+;; Setup only, as the ordinary allocation baseline.
+(def gc-probe-0 () -> i64 (probe-main 0 0))
+;; Ten thousand rounds of every reusable entry point.
+(def gc-probe-10000 () -> i64 (probe-main 10000 0))
+;; Setup only, as the forged-slot allocation baseline.
+(def gc-probe-forged-0 () -> i64 (probe-forged 0))
+;; Five thousand forged-slot and wide-scalar rounds.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+;; Positive control: two thousand rounds with one planted allocation each.
+(def gc-probe-planted () -> i64 (probe-main 2000 1))
+
+;; ============================================================================
+;; 10. Entry point
+;; ============================================================================
+
+;; Run every table, the stress shapes and a few probe rounds.
+(def main () -> str
+  (progn
+    (cmd-accepts) (cmd-limits) (cmd-framing) (cmd-bad-hosts) (cmd-bad-args) (cmd-stream)
+    (reply-accepts) (reply-errors) (data-accepts) (data-errors)
+    (data-emitters) (line-emitters) (arguments) (forged-checks)
+    (ck "scale data" (scale-probe 0 16) 160)
+    (ck "scale reply" (scale-probe 1 16) 170)
+    (ck "scale cmd" (scale-probe 2 100) 2140)
+    (yes "scale stuff" (fx> (scale-probe 3 16) 0))
+    (ck "early" (early-probe 65536) 10000)
+    (yes "probe work" (fx> (probe-main 3 0) (probe-main 0 0)))
+    (yes "forged work" (fx> (probe-forged 3) (probe-forged 0)))
+    (yes "planted work" (fx> (probe-main 3 1) (probe-main 3 0))))
+  "SMTP_CMD_CHECKED_OK ALL_TESTS_PASSED")
