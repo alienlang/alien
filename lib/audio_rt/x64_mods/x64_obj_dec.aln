@@ -139,21 +139,38 @@
 
   ;; ---- Section table parsing ----
 
-  ;; Validate `shnum` 64-byte section headers starting at `shoff`: every offset, size and flag word fits a fixnum and
-  ;; every non-NULL, non-NOBITS section lies within the `fl` file bytes. Returns "" or the first error.
-  (def- check-shdrs ((bs str) (shoff i64) (i i64) (shnum i64) (fl i64)) -> str
+  ;; Check a non-empty file range against previously claimed half-open ranges.
+  (def- overlaps-claimed ((off i64) (end i64) (claimed (list (pair i64 i64)))) -> bool
+    (and (not (null claimed))
+         (let ((span (car claimed)))
+           (or (and (fx< off (cdr span)) (fx< (car span) end))
+               (overlaps-claimed off end (cdr claimed))))))
+
+  ;; Validate section headers and claim their file bytes. The section-count cap bounds the span scan.
+  (def- check-shdrs ((bs str) (shoff i64) (i i64) (shnum i64) (fl i64)
+                     (claimed (list (pair i64 i64)))) -> str
     (if (fx>= i shnum) ""
       (let* ((o (fx+ shoff (fx* i 64)))
              (stype (_cu/rd-u32 bs (fx+ o 4)))
              (soff (rd-u64-safe bs (fx+ o 24)))
-             (ssz (rd-u64-safe bs (fx+ o 32))))
+             (ssz (rd-u64-safe bs (fx+ o 32)))
+             (entsize (rd-u64-safe bs (fx+ o 56)))
+             (backed (not (or (fx= stype 0) (fx= stype 8))))
+             (has-bytes (and backed (fx> ssz 0))))
         (cond
+          ((and (fx= i 0) (not (_cu/check-nul-pad bs o (fx+ o 64))))
+           "x64_obj_dec: section 0 must be all-zero SHT_NULL")
           ((or (fx< (rd-u64-safe bs (fx+ o 8)) 0) (fx< soff 0) (fx< ssz 0)
-               (fx< (rd-u64-safe bs (fx+ o 48)) 0) (fx< (rd-u64-safe bs (fx+ o 56)) 0))
+               (fx< (rd-u64-safe bs (fx+ o 48)) 0) (fx< entsize 0))
            (cat "x64_obj_dec: section header overflow at index " (str i)))
-          ((and (not (fx= stype 0)) (not (fx= stype 8)) (or (fx> soff fl) (fx> ssz (fx- fl soff))))
+          ((and (or (fx= stype 2) (fx= stype 4)) (not (fx= entsize 24)))
+           (cat "x64_obj_dec: incorrect sh_entsize for symbol/RELA table at index " (str i)))
+          ((and backed (or (fx> soff fl) (fx> ssz (fx- fl soff))))
            (cat "x64_obj_dec: section out of file bounds at index " (str i)))
-          (t (check-shdrs bs shoff (fx+ i 1) shnum fl))))))
+          ((and has-bytes (overlaps-claimed soff (fx+ soff ssz) claimed))
+           (cat "x64_obj_dec: overlapping section or header bytes at index " (str i)))
+          (t (check-shdrs bs shoff (fx+ i 1) shnum fl
+                          (if has-bytes (cons (cons soff (fx+ soff ssz)) claimed) claimed)))))))
 
   ;; Decode the validated section headers, resolving names in `shstr` with cached, budget-bounded string decoding.
   (def- parse-secs ((bs str) (shoff i64) (i i64) (shnum i64) (shstr str) (sc StrCache) (acc (list DecSec)))
@@ -210,6 +227,8 @@
              (stype (fxand st-info 15))
              (vis (fxand st-other 3)))
         (cond
+          ((and (fx= i 0) (not (_cu/check-nul-pad bs o (fx+ o 24))))
+           (res/Err "x64_obj_dec: symbol 0 must be all-zero STN_UNDEF"))
           ((or (fx< st-val 0) (fx< st-sz 0)) (res/Err (cat "x64_obj_dec: symbol value/size overflow at sym " (str i))))
           ((and (fx> i 0) (fx< i sh-info) (not (fx= bind 0)))
            (res/Err (cat "x64_obj_dec: non-local symbol before symtab sh_info at sym " (str i))))
@@ -232,8 +251,8 @@
   (def- build-sym-map ((syms (list DecSym)) (acc (map i64 DecSym))) -> (map i64 DecSym)
     (if (null syms) acc (build-sym-map (cdr syms) (map-put acc (DecSym-idx (car syms)) (car syms)))))
 
-  ;; Parse `.rela.text` entries in O(N) time.
-  (def- parse-relas ((bs str) (off i64) (i i64) (nrels i64) (smap (map i64 DecSym))
+  ;; Parse `.rela.text` in O(N), requiring each four-byte displacement to fit in `.text`.
+  (def- parse-relas ((bs str) (off i64) (i i64) (nrels i64) (text-size i64) (smap (map i64 DecSym))
                          (acc (list DecReloc))) -> (res/Result (list DecReloc) str)
     (if (fx>= i nrels) (res/Ok (reverse acc))
       (let* ((o (fx+ off (fx* i 24)))
@@ -243,9 +262,11 @@
              (r-add-p (rd-s64-s32 bs (fx+ o 16))))
         (cond
           ((fx< r-off 0) (res/Err (cat "x64_obj_dec: relocation offset overflow at rela " (str i))))
+          ((fx> r-off (fx- text-size 4))
+           (res/Err (cat "x64_obj_dec: relocation displacement out of .text bounds at rela " (str i))))
           ((not (car r-add-p)) (res/Err (cat "x64_obj_dec: relocation addend overflow at rela " (str i))))
           (t (if-some (sym (map-get smap r-sym))
-               (parse-relas bs off (fx+ i 1) nrels smap
+               (parse-relas bs off (fx+ i 1) nrels text-size smap
                                 (cons (make-DecReloc r-off r-type (cdr r-add-p) r-sym (DecSym-name sym) (DecSym-bind sym)
                                                      (DecSym-shndx sym) (DecSym-sec-name sym)
                                                      (DecSym-val sym) (DecSym-size sym))
@@ -284,14 +305,14 @@
 
   ;; Parse the `.rela.text` section `s` (the only SHT_RELA section after `validate-sec-uniqueness`; nil when absent)
   ;; under the relocation count ceiling.
-  (def- parse-text-relas ((bs str) (s (? DecSec)) (symtab-idx i64) (smap (map i64 DecSym)))
+  (def- parse-text-relas ((bs str) (s (? DecSec)) (symtab-idx i64) (text-size i64) (smap (map i64 DecSym)))
       -> (res/Result (list DecReloc) str)
     (cond
       ((null s) (res/Ok nil))
       ((not (fx= (DecSec-link s) symtab-idx)) (res/Err "x64_obj_dec: .rela.text sh_link does not reference .symtab"))
       ((not (fx= (mod (DecSec-size s) 24) 0)) (res/Err "x64_obj_dec: .rela.text size not a multiple of 24"))
       ((fx> (fx/ (DecSec-size s) 24) (MAX-RELS)) (res/Err "x64_obj_dec: .rela.text relocation count exceeds limit"))
-      (t (parse-relas bs (DecSec-off s) 0 (fx/ (DecSec-size s) 24) smap nil))))
+      (t (parse-relas bs (DecSec-off s) 0 (fx/ (DecSec-size s) 24) text-size smap nil))))
 
   ;; Validate ELF64 header and parse sections, `.symtab`, and `.rela.text` for an x86-64 `ET_REL` object.
   (def decode-x64-elf64 ((bs str)) -> (res/Result DecObj str)
@@ -316,7 +337,8 @@
            (if (or (fx< shoff 64) (fx<= shnum 1) (fx> shnum (MAX-SECS)) (fx>= shstrndx shnum)
                    (fx> shoff fl) (fx> (fx* shnum 64) (fx- fl shoff)))
              (res/Err "x64_obj_dec: section header table out of bounds or invalid shstrndx")
-             (let ((herr (check-shdrs bs shoff 0 shnum fl)))
+             (let* ((headers (list (cons 0 64) (cons shoff (fx+ shoff (fx* shnum 64)))))
+                    (herr (check-shdrs bs shoff 0 shnum fl headers)))
                (cond
                  ((not (equal herr "")) (res/Err herr))
                  ((not (fx= (_cu/rd-u32 bs (fx+ o 4)) 3)) (res/Err "x64_obj_dec: invalid .shstrtab section type"))
@@ -369,7 +391,7 @@
                      (let-ok-of ((syms (parse-syms bs (DecSec-off s-sym) 0 nsyms sh-info strtab svec shnum
                                                    (str-cache-new (len strtab)) nil))
                                  (rels (parse-text-relas bs (find-sec-type secs 4) (DecSec-idx s-sym)
-                                                         (build-sym-map syms (map)))))
+                                                         (DecSec-size s-text) (build-sym-map syms (map)))))
                        (res/Ok (make-DecObj secs syms rels (sec-bytes bs s-text)
                                             (if (null s-ro) "" (sec-bytes bs s-ro))
                                             (if (null s-ro) 0 (DecSec-align s-ro))

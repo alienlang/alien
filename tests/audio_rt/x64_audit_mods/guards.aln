@@ -18,7 +18,7 @@
   (def- mk-hostile-x64-elf ((nsyms i64) (strsz i64) (step i64) (extra-sh i64)) -> str
     (let* ((nul (bytes-byte 0))
            (shstr (cat nul ".text" nul ".symtab" nul ".strtab" nul ".shstrtab" nul))
-           (shstr-off 64) (shstr-len (len shstr))
+           (shstr-off 68) (shstr-len (len shstr))
            (str-off (fx+ shstr-off shstr-len)) (str-len (fx+ strsz 2))
            (sym-off (fx+ str-off str-len)) (sym-len (fx* nsyms 24))
            (sh-off (fx+ sym-off sym-len)) (shnum (fx+ 5 extra-sh))
@@ -28,7 +28,7 @@
            ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! s2 0) 0) sh-off))
            ((s4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s3 0) 64) 0) 0))
            ((s5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! s4 64) shnum) 4))
-           ((s6 !strbuf) (strbuf-push-str! s5 shstr))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-u32! s5 0) shstr))
            ((s7 !strbuf) (strbuf-push-byte! (push-repeat-byte! (strbuf-push-byte! s6 0) 65 strsz) 0))
            ((s8 !strbuf) (push-elf-symbols! s7 0 nsyms step))
            ((s9 !strbuf) (push-elf-section! s8 0 0 0 0 0 0 0 0 0))

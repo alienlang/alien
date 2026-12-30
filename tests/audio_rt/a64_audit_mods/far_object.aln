@@ -86,6 +86,10 @@
            ;; section_64 #1 (`__text`) starts at byte 104: reloff at +56, nreloc at +60, flags at +64
            (rel (lambda ((ty i64) (mask i64)) -> str (flip-macho-rel mb (u32-at mb 160) (u32-at mb 164) ty mask)))
            (sh-stk (elf-shdr-off eb ".note.GNU-stack"))
+           (sh-sym (elf-shdr-off eb ".symtab")) (info (fx+ sh-sym 44)) (first-global (u32-at eb info))
+           ;; Move the first global into the local partition so the auditor, not the decoder, rejects it.
+           (local-text (patch-byte (patch-u32 eb info (fx+ first-global 1))
+                                   (fx+ (u32-at eb (fx+ sh-sym 24)) (fx+ (fx* first-global 24) 4)) 2))
            ;; `r_addend` of `.rela.text` entry `i` (24 bytes each, addend at +16) becomes 16
            (addend (lambda ((i i64)) -> str (patch-u32 eb (fx+ (u32-at eb (fx+ (elf-shdr-off eb ".rela.text") 24)) (fx+ (fx* i 24) 16)) 16)))
            (pos (lambda ((delta i64) (rep str)) -> str (patch-bytes eb (sy "adsp_feat_a64_position" delta) rep)))
@@ -115,7 +119,8 @@
                        ((patch-u32 eb (sy "Lconst_ct64" 16) 32) ".rodata symbol size mismatch for Lconst_ct64")
                        ((patch-u32 eb (sy "Ltbl_def_0" 8) 48) ".rodata symbol offset mismatch for Ltbl_def_0")
                        ((patch-u32 eb (sy "Ltbl_def_0" 0) (u32-at eb (sy "Lconst_ct64" 0))) "duplicate .rodata symbol: Lconst_ct64")
-                       ((patch-byte eb (sy "adsp_feat_a64_process" 4) 2) "unexpected local .text symbol")
+                       ((patch-byte eb (sy "adsp_feat_a64_process" 4) 2) "at or after symtab sh_info")
+                       (local-text "unexpected local .text symbol")
                        ((patch-byte eb (sy "adsp_feat_a64_process" 4) 16) "must be STT_FUNC")
                        ((pos 6 (byte-str (fx/ (fx- sh-stk (u32-at eb 40)) 64) 1)) "symbol in unexpected section .note.GNU-stack") ((pos 6 (sub (u32-str 65521) 0 2)) "ABS or STAB symbol forbidden")
                        ((pos 0 (sub eb (sy "adsp_feat_a64_prefault" 0) (sy "adsp_feat_a64_prefault" 4))) "duplicate ABI symbol: adsp_feat_a64_prefault")

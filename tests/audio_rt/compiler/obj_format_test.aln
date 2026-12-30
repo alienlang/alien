@@ -1,0 +1,216 @@
+;;; Object format boundary tests. All fixtures stay in memory; no input or output object is executed.
+
+(import result :as res)
+(import audio_rt.a64_enc :as enc)
+(import audio_rt.a64_obj_dec :as ad)
+(import audio_rt.obj_common :as bin)
+(import audio_rt.obj_elf :as elf)
+(import audio_rt.obj_macho :as mach)
+(import audio_rt.x64_obj_coff :as coff)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import audio_rt.x64_obj_elf :as xe)
+(import audio_rt.x64_obj_dec :as xd)
+(import audio_rt_test_helpers :only (has))
+
+;; Emitters must first produce a usable control fixture.
+(def- unwrap ((r (res/Result str str))) -> str
+  (match r ((res/Ok bs) bs) ((res/Err m) (error m))))
+
+;; Overwrite one fixed-width little-endian field without shifting neighboring bytes.
+(def- field ((bs str) (off i64) (width i64) (value i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new width))
+         (le (strbuf-to-str (case width
+                            (2 (bin/push-u16! sb value))
+                            (4 (bin/push-u32! sb value))
+                            (else (bin/push-u64! sb value))))))
+    (cat (sub bs 0 off) le (sub bs (fx+ off width) (len bs)))))
+
+;; Record both the case name and whether the validator reported the intended invariant.
+(def- rejection ((label str) (r (res/Result a str)) (why str)) -> (pair str bool)
+  (cons label (match r ((res/Err m) (has m why)) ((res/Ok _) nil))))
+
+;; A small zero-filled region for parser-only fixtures.
+(def- zeros ((n i64)) -> str (strbuf-to-str (bin/push-zeros! (strbuf-new n) n)))
+
+;; Header of the `i`th section in these small ELF fixtures (all file offsets fit in u32).
+(def- shdr ((bs str) (i i64)) -> i64 (fx+ (bin/read-u32-le bs 40) (fx* i 64)))
+
+;; Find the header of the section with the given ELF type, independent of emitter ordering.
+(def- shdr-type ((bs str) (stype i64) (pos i64)) -> i64
+  (cond ((fx> (fx+ pos 64) (len bs)) (error (cat "missing section type " (str stype))))
+        ((fx= (bin/read-u32-le bs (fx+ pos 4)) stype) pos)
+        (t (shdr-type bs stype (fx+ pos 64)))))
+
+;; Check the x86-64 ELF64 null records, entry widths, independent section ranges and relocation extent.
+(def- x64-cases () -> (list (pair str bool))
+  (let* ((bs (unwrap (xe/emit-x64-elf64-reloc (zeros 16) (zeros 16) 16
+                     (list (xe/make-objsym "entry" (xe/SEC-TEXT) 0 16 t)
+                           (xe/make-objsym "data" (xe/SEC-RODATA) 0 16 nil))
+                     (list (xe/make-objreloc 12 "data" (xe/R-X86-64-PC32) -4)))))
+         (table (shdr bs 0)) (text (shdr bs 1)) (data (shdr bs 2))
+         (sym (shdr-type bs 2 table)) (rela (shdr-type bs 4 table))
+         (sym-off (bin/read-u32-le bs (fx+ sym 24))) (rela-off (bin/read-u32-le bs (fx+ rela 24)))
+         (text-off (bin/read-u32-le bs (fx+ text 24)))
+         (reject (lambda ((label str) (mut str) (why str)) -> (pair str bool)
+                   (rejection label (xd/decode-x64-elf64 mut) why))))
+    (list (cons "x64 ELF exact-fit relocation" (res/ok-p (xd/decode-x64-elf64 bs)))
+          (funcall reject "x64 section zero" (field bs (fx+ table 8) 8 1) "SHT_NULL")
+          (funcall reject "x64 symbol zero" (field bs (fx+ sym-off 8) 8 1) "STN_UNDEF")
+          (funcall reject "x64 SYMTAB entry width" (field bs (fx+ sym 56) 8 23) "sh_entsize")
+          (funcall reject "x64 RELA entry width" (field bs (fx+ rela 56) 8 25) "sh_entsize")
+          (funcall reject "x64 ELF header overlap" (field bs (fx+ data 24) 8 0) "overlapping section")
+          (funcall reject "x64 section table overlap" (field bs (fx+ data 24) 8 table) "overlapping section")
+          (funcall reject "x64 section overlap" (field bs (fx+ data 24) 8 text-off) "overlapping section")
+          (funcall reject "x64 relocation crosses section end" (field bs rela-off 8 13) "out of .text bounds"))))
+
+;; Minimal AArch64 code with an address pair for a local data symbol.
+(def- a64-text () -> str
+  (strbuf-to-str (enc/emit-insns! (strbuf-new 12)
+                 (list (enc/enc-adrp 9 0) (enc/enc-add-imm 1 9 9 0 0) (enc/enc-ret (enc/REG-LR))))))
+
+;; Symbols shared by the AArch64 ELF and Mach-O fixtures.
+(def- a64-syms () -> (list elf/ObjSym)
+  (list (elf/make-objsym "entry" (elf/SEC-TEXT) 0 12 t) (elf/make-objsym "data" (elf/SEC-RODATA) 0 16 nil)))
+
+;; Relocations for the adjacent instructions in `a64-text`.
+(def- a64-relocs () -> (list elf/ObjReloc)
+  (list (elf/make-objreloc 0 "data" (elf/R-AARCH64-ADR-PREL-PG-HI21) 0)
+        (elf/make-objreloc 4 "data" (elf/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+
+;; ELF gABI symbol partitions and file ownership, plus whole-record validation before linking.
+(def- a64-elf-cases () -> (list (pair str bool))
+  (let* ((bs (unwrap (elf/emit-elf64-reloc (a64-text) (zeros 16) 16 (a64-syms) (a64-relocs))))
+         (table (shdr bs 0)) (data (shdr bs 2)) (sym (shdr-type bs 2 table)) (rela (shdr-type bs 4 table))
+         (text-off (bin/read-u32-le bs (fx+ (shdr bs 1) 24))) (info (fx+ sym 44))
+         (sym-size (bin/read-u32-le bs (fx+ sym 32))) (rela-size (bin/read-u32-le bs (fx+ rela 32)))
+         (global (bin/read-u32-le bs info))
+         ;; Keep only STN_UNDEF for the sh_info endpoint tests, with no relocation references.
+         (null-only (field (field bs (fx+ sym 32) 8 24) (fx+ rela 32) 8 0))
+         (reject (lambda ((label str) (mut str) (why str)) -> (pair str bool)
+                   (rejection label (ad/decode-elf64-reloc mut) why))))
+    (list (cons "a64 ELF control" (res/ok-p (ad/decode-elf64-reloc bs)))
+          (cons "a64 ELF all-local partition" (res/ok-p (ad/decode-elf64-reloc (field null-only info 4 1))))
+          (funcall reject "a64 sh_info lower bound" (field null-only info 4 0) "invalid .symtab sh_info")
+          (funcall reject "a64 sh_info upper bound" (field null-only info 4 2) "invalid .symtab sh_info")
+          (funcall reject "a64 global in local partition" (field bs info 4 (fx+ global 1)) "before symtab sh_info")
+          (funcall reject "a64 local in global partition" (field bs info 4 (fx- global 1)) "at or after symtab sh_info")
+          (funcall reject "a64 ELF header overlap" (field bs (fx+ data 24) 8 0) "overlaps header")
+          (funcall reject "a64 section table overlap" (field bs (fx+ data 24) 8 table) "overlaps header")
+          (funcall reject "a64 section overlap" (field bs (fx+ data 24) 8 text-off) "overlaps header")
+          (cons "ELF link control" (res/ok-p (elf/link-elf64-exec (list bs) "entry")))
+          (rejection "ELF link partial SYMTAB record"
+                     (elf/link-elf64-exec (list (field bs (fx+ sym 32) 8 (fx+ sym-size 1))) "entry")
+                     "symtab size not a multiple of 24")
+          (rejection "ELF link partial RELA record"
+                     (elf/link-elf64-exec (list (field bs (fx+ rela 32) 8 (fx- rela-size 1))) "entry")
+                     "rela section size not a multiple of 24"))))
+
+;; Locate a command in the emitter's valid load command directory.
+(def- load-command ((bs str) (kind i64) (off i64) (left i64)) -> i64
+  (cond ((fx<= left 0) (error (cat "missing Mach-O load command " (str kind))))
+        ((fx= (bin/read-u32-le bs off) kind) off)
+        (t (load-command bs kind (fx+ off (bin/read-u32-le bs (fx+ off 4))) (fx- left 1)))))
+
+;; Mach-O metadata may not claim load commands and relocation sites must fit at their declared width.
+(def- macho-cases () -> (list (pair str bool))
+  (let* ((bs (unwrap (mach/emit-macho64-reloc (mach/PLAT-MACOS) (a64-text) (zeros 16) 16 (a64-syms) (a64-relocs))))
+         (empty (unwrap (mach/emit-macho64-reloc (mach/PLAT-MACOS) (a64-text) "" 16 nil nil)))
+         (cmd (load-command empty 2 32 (bin/read-u32-le empty 16)))
+         (cmd-end (fx+ 32 (bin/read-u32-le empty 20)))
+         (seg (load-command bs 25 32 (bin/read-u32-le bs 16)))
+         (rel (bin/read-u32-le bs (fx+ seg (fx+ 72 56))))
+         (word (fx+ rel 4)) (local-unsigned (fxshl 2 25))
+         ;; An ADDEND record with addend 4 precedes its paired PAGE21 at the same site.
+         (addend (field (field bs rel 4 (bin/read-u32-le bs (fx+ rel 8))) word 4
+                        (fx+ (fxshl 10 28) (fx+ local-unsigned 4))))
+         (reject (lambda ((label str) (mut str) (why str)) -> (pair str bool)
+                   (rejection label (ad/decode-macho64-reloc mut) why))))
+    (list (cons "Mach-O control" (res/ok-p (ad/decode-macho64-reloc bs)))
+          (cons "Mach-O empty symbols" (res/ok-p (ad/decode-macho64-reloc (field empty (fx+ cmd 8) 4 0))))
+          (cons "Mach-O zero string size exempts command overlap"
+                (res/ok-p (ad/decode-macho64-reloc (field (field empty (fx+ cmd 20) 4 0) (fx+ cmd 16) 4 0))))
+          (funcall reject "Mach-O symbols overlap commands"
+                   (field (field empty (fx+ cmd 8) 4 (fx- cmd-end 16)) (fx+ cmd 12) 4 1) "symbols overlap header")
+          (funcall reject "Mach-O strings overlap commands"
+                   (field empty (fx+ cmd 16) 4 (fx- cmd-end 1)) "strings overlap header")
+          (funcall reject "Mach-O relocation crosses section end" (field bs rel 4 9) "offset out of bounds")
+          (funcall reject "Mach-O eight-byte relocation crosses section end"
+                   (field (field bs rel 4 8) word 4 (fx+ (fxshl 3 25) 2)) "offset out of bounds")
+          (cons "Mach-O one-byte relocation exact fit"
+                (res/ok-p (ad/decode-macho64-reloc (field (field bs rel 4 11) word 4 2))))
+          (cons "Mach-O eight-byte relocation exact fit"
+                (res/ok-p (ad/decode-macho64-reloc (field (field bs rel 4 4) word 4 (fx+ (fxshl 3 25) 2)))))
+          (funcall reject "Mach-O invalid local ordinal" (field bs word 4 (fx+ local-unsigned 3)) "out-of-range sect")
+          (cons "Mach-O last local ordinal" (res/ok-p (ad/decode-macho64-reloc (field bs word 4 (fx+ local-unsigned 2)))))
+          (cons "Mach-O absolute ordinal" (res/ok-p (ad/decode-macho64-reloc (field bs word 4 local-unsigned))))
+          (cons "Mach-O addend is not a section ordinal" (res/ok-p (ad/decode-macho64-reloc addend))))))
+
+;; COFF writer rejects collisions with its own symbols and ambiguous unwind ranges before serialization.
+(def- coff-writer-cases () -> (list (pair str bool))
+  (let* ((text (zeros 16))
+         (syms (list (xe/make-objsym "first" (xe/SEC-TEXT) 0 8 t) (xe/make-objsym "second" (xe/SEC-TEXT) 8 8 t)))
+         (first (coff/make-coffunwind "first" 0 8 128 nil))
+         (write (lambda ((uw (list coff/CoffUnwind))) -> (res/Result str str)
+                  (coff/emit-x64-coff-reloc text "" 16 syms nil uw)))
+         (reserved (lambda ((nm str)) -> (pair str bool)
+                     (rejection (cat "COFF reserved " nm)
+                                (coff/emit-x64-coff-reloc text "" 16 (list (xe/make-objsym nm (xe/SEC-TEXT) 0 16 t)) nil nil)
+                                "collides with section symbol"))))
+    (list (funcall reserved ".text") (funcall reserved ".rdata") (funcall reserved ".pdata") (funcall reserved ".xdata")
+          (rejection "COFF overlapping unwind" (funcall write (list (coff/make-coffunwind "second" 7 16 64 nil) first))
+                       "overlapping unwind spans")
+            (cons "COFF adjacent unwind" (res/ok-p (cd/decode-x64-coff
+                   (unwrap (funcall write (list first (coff/make-coffunwind "second" 8 16 4080 t))))))))))
+
+;; Exercise duplicate tracking after both supported PC-relative encodings.
+(def- coff-duplicate-case ((addend i64)) -> (pair str bool)
+  (let* ((target (xe/make-objsym "data" (xe/SEC-RODATA) 0 8 nil))
+         (rel (xe/make-objreloc 0 "data" (xe/R-X86-64-PC32) addend)))
+    (rejection (cat "COFF duplicate after addend " (str addend))
+               (coff/emit-x64-coff-reloc (zeros 8) (zeros 8) 16 (list target) (list rel rel) nil)
+               "duplicate .text relocation")))
+
+;; Set a COFF section's relocation pointer and count (one record).
+(def- coff-reloc-at ((bs str) (sec i64) (off i64)) -> str
+  (field (field bs (fx+ sec 24) 4 off) (fx+ sec 32) 2 1))
+
+;; COFF readers must assign each header, table and section byte to at most one owner.
+(def- coff-reader-cases () -> (list (pair str bool))
+  (let* ((bs (unwrap (coff/emit-x64-coff-reloc (zeros 16) (zeros 16) 16
+                       (list (xe/make-objsym "long_fixture_constant_name" (xe/SEC-RODATA) 0 16 nil))
+                       (list (xe/make-objreloc 0 "long_fixture_constant_name" (xe/R-X86-64-PC32) -4)) nil)))
+         (empty (unwrap (coff/emit-x64-coff-reloc (zeros 16) "" 16 nil nil nil)))
+         (text 20) (data 60) (tx-off (bin/read-u32-le bs (fx+ text 20)))
+         (tx-rel (bin/read-u32-le bs (fx+ text 24))) (data-off (bin/read-u32-le bs (fx+ data 20)))
+         (sym (bin/read-u32-le bs 8)) (strings (fx+ sym (fx* (bin/read-u32-le bs 12) 18)))
+         ;; One inline metadata symbol overlapping unused fields of the last header, with its trailer in padding.
+         (in-hdr (field (field (field (field (field empty 8 4 164) 12 4 1) 164 8 120) 176 2 1) 182 4 4))
+         (reject (lambda ((label str) (mut str) (why str)) -> (pair str bool)
+                   (rejection label (cd/decode-x64-coff mut) why))))
+    (list (cons "COFF control" (res/ok-p (cd/decode-x64-coff bs)))
+          (funcall reject "COFF symbol table in headers" in-hdr "symbol table overlaps COFF headers")
+          (funcall reject "COFF raw data in symbols" (field bs (fx+ data 20) 4 sym) "overlapping section raw data")
+          (funcall reject "COFF raw data in strings" (field bs (fx+ data 20) 4 strings) "overlapping section raw data")
+          (funcall reject "COFF raw data in earlier relocations" (field bs (fx+ data 20) 4 tx-rel) "overlapping section raw data")
+          (funcall reject "COFF relocation in headers" (coff-reloc-at bs data (fx+ text 8)) "overlapping relocation table")
+          (funcall reject "COFF relocation in own raw data" (coff-reloc-at bs text tx-off) "overlapping relocation table")
+          (funcall reject "COFF relocation in earlier raw data" (coff-reloc-at bs data tx-off) "overlapping relocation table")
+          (funcall reject "COFF relocation in later raw data" (coff-reloc-at bs text data-off) "overlapping section raw data")
+          (funcall reject "COFF relocation in earlier relocations" (coff-reloc-at bs data tx-rel) "overlapping relocation table")
+          (funcall reject "COFF relocation in symbols" (coff-reloc-at bs data (fx+ sym 8)) "overlapping relocation table")
+          (funcall reject "COFF section -3" (field bs (fx+ sym 12) 2 65533) "symbol section number OOB")
+          (cons "COFF section -2" (res/ok-p (cd/decode-x64-coff (field bs (fx+ sym 12) 2 65534))))
+          (cons "COFF section -1" (res/ok-p (cd/decode-x64-coff (field bs (fx+ sym 12) 2 65535))))
+          (cons "COFF section 0" (res/ok-p (cd/decode-x64-coff (field bs (fx+ sym 12) 2 0)))))))
+
+;; Collect every failed case so a fault injection identifies the precise coverage that detected it.
+(def- failures ((cases (list (pair str bool))) (out str)) -> str
+  (if (null cases) out
+    (failures (cdr cases) (if (cdr (car cases)) out (cat out "\n" (car (car cases)))))))
+
+;; Run the independent format cases in the pure audio-rt test suite.
+(def main () -> i64
+  (let* ((cases (append (x64-cases) (a64-elf-cases) (macho-cases) (coff-writer-cases) (coff-reader-cases)
+                        (list (coff-duplicate-case -4) (coff-duplicate-case -5))))
+         (bad (failures cases "")))
+    (if (equal bad "") 0 (error (cat "object format tests failed:" bad)))))

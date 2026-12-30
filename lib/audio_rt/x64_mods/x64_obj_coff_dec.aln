@@ -155,7 +155,7 @@
 
   ;; ---- Section Table Parsing ----
 
-  ;; True when `[a0, a0 + alen)` overlaps any non-empty span `(b0 . b1)` recorded in `spans`.
+  ;; True when `[a0, a1)` overlaps any non-empty span in `spans`.
   (def- span-overlaps-any ((a0 i64) (a1 i64) (spans (list (pair i64 i64)))) -> bool
     (if (null spans)
       nil
@@ -164,9 +164,9 @@
           t
           (span-overlaps-any a0 a1 (cdr spans))))))
 
-  ;; Parse `nsec` 40-byte COFF section headers starting at byte offset `20`, rejecting overlapping raw/reloc spans.
+  ;; Claim raw and relocation bytes in one span set seeded with the headers and symbol/string tables.
   (def- parse-secs ((bs str) (i i64) (nsec i64) (fl i64) (strtab str) (sc od/StrCache)
-                    (raw-tot i64) (rel-tot i64) (raw-spans (list (pair i64 i64)))
+                    (raw-tot i64) (rel-tot i64) (claimed (list (pair i64 i64)))
                     (acc (list CoffDecSec))) -> (res/Result (pair (list CoffDecSec) od/StrCache) str)
     (if (fx>= i nsec) (res/Ok (cons (reverse acc) sc))
       (let* ((o (fx+ 20 (fx* i 40)))
@@ -181,24 +181,29 @@
           (let* ((nm (car np))
                  (is-bss (and (fx= rptr 0) (not (fx= (fxand ch 128) 0)) (fx= (fxand ch 96) 0)))
                  (has-raw (and (fx> rsz 0) (not is-bss)))
+                 (has-rel (fx> nrel 0))
+                 (raw-end (fx+ rptr rsz))
+                 (rel-end (fx+ relp (fx* nrel 10)))
                  (new-raw (if has-raw (fx+ raw-tot rsz) raw-tot))
-                 (new-rel (fx+ rel-tot nrel)))
+                 (new-rel (fx+ rel-tot nrel))
+                 (with-raw (if has-raw (cons (cons rptr raw-end) claimed) claimed)))
             (cond
               (has-ovfl (res/Err (cat "x64_obj_coff_dec: unsupported NRELOC_OVFL in section " nm)))
-              ((and has-raw (or (fx> rptr fl) (fx> rsz (fx- fl rptr))))
+              ((and has-raw (fx> raw-end fl))
                (res/Err (cat "x64_obj_coff_dec: raw data out of file bounds for section " nm)))
-              ((and has-raw (fx< rptr (fx+ 20 (fx* nsec 40))))
-               (res/Err (cat "x64_obj_coff_dec: overlapping section raw data (COFF headers) in section " nm)))
-              ((and has-raw (or (fx> new-raw fl) (span-overlaps-any rptr (fx+ rptr rsz) raw-spans)))
-               (res/Err (cat "x64_obj_coff_dec: overlapping section raw data in section " nm)))
-              ((and (fx> nrel 0) (or (fx> relp fl) (fx> (fx* nrel 10) (fx- fl relp))))
+              ((and has-raw (or (fx> new-raw fl) (span-overlaps-any rptr raw-end claimed)))
+               (res/Err (cat "x64_obj_coff_dec: overlapping section raw data"
+                             (if (fx< rptr (fx+ 20 (fx* nsec 40))) " (COFF headers)" "") " in section " nm)))
+              ((and has-rel (fx> rel-end fl))
                (res/Err (cat "x64_obj_coff_dec: relocations out of file bounds for section " nm)))
               ((or (fx> new-rel (od/MAX-RELS)) (fx> (fx* new-rel 10) fl))
                (res/Err (cat "x64_obj_coff_dec: total relocations exceed bounds at section " nm)))
+              ((and has-rel (span-overlaps-any relp rel-end with-raw))
+               (res/Err (cat "x64_obj_coff_dec: overlapping relocation table in section " nm)))
               (t
-               (let ((dat (if has-raw (sub bs rptr (fx+ rptr rsz)) ""))
-                     (spans2 (if has-raw (cons (cons rptr (fx+ rptr rsz)) raw-spans) raw-spans)))
-                 (parse-secs bs (fx+ i 1) nsec fl strtab (cdr np) new-raw new-rel spans2
+               (let ((dat (if has-raw (sub bs rptr raw-end) ""))
+                     (next (if has-rel (cons (cons relp rel-end) with-raw) with-raw)))
+                 (parse-secs bs (fx+ i 1) nsec fl strtab (cdr np) new-raw new-rel next
                              (cons (make-CoffDecSec (fx+ i 1) nm rsz rptr relp nrel ch al dat) acc))))))))))
 
   ;; Convert section list into a 0-based vector for O(1) section-number lookup during symbol decoding.
@@ -228,7 +233,7 @@
         (cond
           ((fx> (fx+ i (fx+ 1 aux)) nsyms)
            (res/Err (cat "x64_obj_coff_dec: auxiliary symbol count overflows symtab at sym " (str i))))
-          ((and (fx> snum 0) (fx> snum nsec))
+          ((or (fx< snum -2) (fx> snum nsec))
            (res/Err (cat "x64_obj_coff_dec: symbol section number OOB at sym " (str i))))
           (t
            (od/let-ok-of ((np (rd-sym-name bs o strtab sc)))
@@ -376,6 +381,8 @@
              ((not (fx= opt-sz 0)) (res/Err "x64_obj_coff_dec: non-zero SizeOfOptionalHeader"))
              ((or (fx<= nsec 0) (fx> nsec (od/MAX-SECS)) (fx> sh-end fl))
               (res/Err "x64_obj_coff_dec: section table out of bounds or exceeds limit"))
+             ((and (fx> sym-off 0) (fx< sym-off sh-end))
+              (res/Err "x64_obj_coff_dec: symbol table overlaps COFF headers"))
              ((or (fx= sym-off 0) (fx<= nsyms 0) (fx> nsyms (od/MAX-SYMS))
                   (fx> sym-off fl) (fx> (fx* nsyms 18) (fx- fl sym-off)))
               (res/Err "x64_obj_coff_dec: symbol table missing, out of bounds, or exceeds limit"))
@@ -384,8 +391,10 @@
               (let* ((st-sz (_cu/rd-u32 bs sym-end)))
                 (if (or (fx< st-sz 4) (fx> st-sz (fx- fl sym-end)))
                   (res/Err "x64_obj_coff_dec: COFF string table size out of bounds")
-                  (let ((strtab (sub bs sym-end (fx+ sym-end st-sz))))
-                    (od/let-ok-of ((sp-res (parse-secs bs 0 nsec fl strtab (od/str-cache-new st-sz) 0 0 nil nil))
+                  (let* ((st-end (fx+ sym-end st-sz))
+                         (strtab (sub bs sym-end st-end))
+                         (claimed (list (cons 0 sh-end) (cons sym-off st-end))))
+                    (od/let-ok-of ((sp-res (parse-secs bs 0 nsec fl strtab (od/str-cache-new st-sz) 0 0 claimed nil))
                                    (syms (parse-syms bs sym-off 0 nsyms nsec strtab
                                                      (secs-to-vec (car sp-res) (vec-make nsec (car (car sp-res))) 0)
                                                      (cdr sp-res) nil))

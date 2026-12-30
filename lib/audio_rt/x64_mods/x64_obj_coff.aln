@@ -80,12 +80,17 @@
 
   ;; ---- Validation helpers ----
 
-  ;; Check symbol names for validity, duplicates, and section bounds in O(n).
+  ;; These names are already installed as section symbols, including for empty sections.
+  (def- section-symbol-name-p ((nm str)) -> bool
+    (or (equal nm ".text") (equal nm ".rdata") (equal nm ".pdata") (equal nm ".xdata")))
+
+  ;; Check user symbol names for collisions and validity, then enforce section bounds in O(n).
   (def- check-syms ((syms (list oe/ObjSym)) (tlen i64) (rlen i64) (seen (map str bool))) -> (? str)
     (if (null syms) nil (let* ((s (car syms)) (nm (oe/objsym-name s))
              (sec (oe/objsym-sec s)) (off (oe/objsym-offset s)) (sz (oe/objsym-size s))
              (lim (cond ((fx= sec (oe/SEC-TEXT)) tlen) ((fx= sec (oe/SEC-RODATA)) rlen) (t -1))))
         (cond
+          ((section-symbol-name-p nm) (cat "x64_obj_coff: symbol collides with section symbol: " nm))
           ((not (oc/valid-sym-name-p nm)) (cat "x64_obj_coff: invalid symbol name: " nm))
           ((map-has seen nm) (cat "x64_obj_coff: duplicate symbol name: " nm))
           ((fx< lim 0) (cat "x64_obj_coff: unsupported section for symbol: " nm))
@@ -95,9 +100,14 @@
            (cat "x64_obj_coff: .rdata symbol must be local: " nm))
           (t (check-syms (cdr syms) tlen rlen (map-put seen nm t)))))))
 
-  ;; Validate unwind descriptors (`frame-sz <= 4080`, 16-byte aligned, in `.text` bounds) in O(n).
-  (def- check-unwinds ((uws (list CoffUnwind)) (tlen i64) (seen (map str bool))) -> (? str)
-    (if (null uws) nil (let* ((u (car uws)) (nm (CoffUnwind-name u))
+  ;; Validate individual unwind descriptors, then check the collected function extents in O(n log n).
+  (def- check-unwinds ((uws (list CoffUnwind)) (tlen i64) (seen (map str bool))
+                       (spans (list oc/SymSpan)) (idx i64)) -> (? str)
+    (if (null uws)
+      (if-some (overlap (oc/first-overlap-names (reverse spans)))
+        (cat "x64_obj_coff: overlapping unwind spans: " (car overlap) " and " (cdr overlap))
+        nil)
+      (let* ((u (car uws)) (nm (CoffUnwind-name u))
              (bg (CoffUnwind-begin u)) (en (CoffUnwind-end u))
              (fsz (CoffUnwind-frame-sz u)) (min-f (if (CoffUnwind-is-fp u) 224 64)))
         (cond
@@ -106,7 +116,8 @@
            (cat "x64_obj_coff: unwind span out of .text bounds: " nm))
           ((or (fx< fsz min-f) (fx> fsz 4080) (not (fx= (fxand fsz 15) 0)))
            (cat "x64_obj_coff: invalid Win64 frame size " (str fsz) " for " nm))
-          (t (check-unwinds (cdr uws) tlen (map-put seen nm t)))))))
+          (t (check-unwinds (cdr uws) tlen (map-put seen nm t)
+                            (cons (oc/make-symspan idx nm 1 bg (fx- en bg)) spans) (fx+ idx 1)))))))
 
   ;; ---- `.xdata` (`UNWIND_INFO` v1) & `.pdata` (`RUNTIME_FUNCTION`) Builders ----
 
@@ -180,22 +191,22 @@
   (def- index-coff-syms ((syms (list CoffSym)) (idx i64) (acc (map str i64))) -> (map str i64)
     (if (null syms) acc (index-coff-syms (cdr syms) (fx+ idx 1) (map-put acc (CoffSym-name (car syms)) idx))))
 
-  ;; Convert `ObjReloc`s to COFF `.text` relocations (`REL32` for addend `-4`, `REL32_1` for addend `-5`), verifying zero in-section PC bias (`disp32 == 0`) at every relocation site!
+  ;; Convert to COFF REL32/REL32_1 with zero inline displacements and unique sites in O(n).
   (def- convert-text-relocs ((rels (list oe/ObjReloc)) (text str) (smap (map str i64))
-                             (seen (list i64)) (acc (list CoffRel))) -> (res/Result (list CoffRel) str)
+                             (seen (map i64 bool)) (acc (list CoffRel))) -> (res/Result (list CoffRel) str)
     (if (null rels) (res/Ok (reverse acc)) (let* ((r (car rels))
              (off (oe/objreloc-offset r)) (ad (oe/objreloc-addend r))
              (nm (oe/objreloc-sym r)) (sidx (map-get smap nm)) (tlen (len text))) (cond
           ((or (fx< off 0) (fx< tlen 4) (fx> off (fx- tlen 4)))
            (res/Err (cat "x64_obj_coff: .text relocation out of bounds at " (str off))))
-          ((not (null (member off seen)))
+          ((map-has seen off)
            (res/Err (cat "x64_obj_coff: duplicate .text relocation at " (str off))))
           ((null sidx) (res/Err (cat "x64_obj_coff: relocation targets unknown symbol: " nm)))
           ((not (fx= (oc/read-u32-le text off) 0))
            (res/Err (cat "x64_obj_coff: non-zero in-section disp32 at " (str off) " (must be 0, never ELF -4/-5)")))
-          ((fx= ad -4) (convert-text-relocs (cdr rels) text smap (cons off seen)
+          ((fx= ad -4) (convert-text-relocs (cdr rels) text smap (map-put seen off t)
                                 (cons (make-CoffRel off sidx (IMAGE-REL-AMD64-REL32)) acc)))
-          ((fx= ad -5) (convert-text-relocs (cdr rels) text smap (cons off seen)
+          ((fx= ad -5) (convert-text-relocs (cdr rels) text smap (map-put seen off t)
                                 (cons (make-CoffRel off sidx (IMAGE-REL-AMD64-REL32-1)) acc)))
           (t (res/Err (cat "x64_obj_coff: unsupported relocation addend " (str ad) " at " (str off))))))))
 
@@ -244,7 +255,7 @@
     (let* ((tlen (len text)) (rlen (len rodata))
            (ro-al (if (fx< rodata-align 16) 16 rodata-align))
            (ro-af (coff-align-flag ro-al)) (sym-err (check-syms syms tlen rlen (map)))
-           (uw-err (if (null sym-err) (check-unwinds unwinds tlen (map)) nil))) (cond
+           (uw-err (if (null sym-err) (check-unwinds unwinds tlen (map) nil 0) nil))) (cond
         ((fx<= tlen 0) (res/Err "x64_obj_coff: empty .text section"))
         ((or (not (oc/pow2-p ro-al)) (fx< ro-af 0))
          (res/Err (cat "x64_obj_coff: unsupported .rdata alignment " (str ro-al))))
@@ -257,7 +268,7 @@
                                 (make-CoffSym ".xdata" 0 4 0 (IMAGE-SYM-CLASS-STATIC))))
                 (all-syms (append sec-syms (append (to-coff-syms (car sp) nil) (to-coff-syms (cdr sp) nil))))
                 (smap (index-coff-syms all-syms 0 (map))))
-           (match (convert-text-relocs rels text smap nil nil)
+           (match (convert-text-relocs rels text smap (map) nil)
              ((res/Err m) (res/Err m))
              ((res/Ok trels)
                (let* ((px (build-pdata-xdata unwinds (strbuf-new (fx* (len unwinds) 12)) (strbuf-new 256) nil))

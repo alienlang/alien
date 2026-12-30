@@ -480,6 +480,9 @@
               ((or (fx< fl 0) (fx< of 0) (fx< sz 0) (fx< al 0)
                    (and (not (fx= st 8)) (> (+ of-u sz-u) rlen)))
                (res/Err "ELF section extent out of file bounds"))
+              ((and (or (fx= st 2) (fx= st 4)) (not (fx= (mod sz 24) 0)))
+               (res/Err (if (fx= st 2) "ELF symtab size not a multiple of 24"
+                            "ELF rela section size not a multiple of 24")))
               ((and (fx= st 8) (not (fx= (fxand fl 2) 0)) (fx= (fxand fl 1) 0))
                (res/Err "ELF read-only SHT_NOBITS section not supported"))
               ((and alloc-pb (or (fx> ntot rlen) (lk-span-overlaps of (fx+ of sz) spans)))
