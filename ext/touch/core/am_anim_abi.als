@@ -464,8 +464,7 @@
 (def am_anim_s_spring_retarget ((eng (slice u8 mut)) (h i64) (target f64)) -> i64
   (let ((off i64 (call-leaf slot-at eng h 1)))
     (if (or (< off 0) (= (shr (shl (f64->bits target) 1) 53) 2047)) (return 0))
-    (slice-sub s eng off 112)
-    (put-f64! s 16 target)
+    (put-f64! eng (+ off 16) target)
     (return 1)))
 
 ;; Start a fling from pos at speed vel.
