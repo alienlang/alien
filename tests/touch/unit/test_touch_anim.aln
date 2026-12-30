@@ -356,7 +356,110 @@
              (cat label ": am_anim.h vs emitted header for " name ": " (str a) " vs " (str b)))
       (check-host-signatures label (cdr rows) host leaf))))
 
-;; Compare live animation declarations and layouts without linking the floating-point helpers.
+;; Independent Clang record-layout inventory for every record the animation engine reaches. Each row is the
+;; complete normalized block, so a new field in old padding fails just as a changed offset, type, size or
+;; alignment does. The engine's flattened slots[896] at 24 pins all 64 rows of 14 u64s, and the four-byte
+;; handle record stays the native pair on Wasm32, where the prototypes below pass it as one i64 instead.
+(def- emitted-anim-records () -> (list (list str))
+  '(("0 | struct amanimengine" "0 | uint64_t active_mask" "8 | uint64_t total_ticks" "16 | uint32_t next_gen"
+     "20 | uint32_t active_count" "24 | uint64_t[896] slots" "| [sizeof=7192, align=8]")
+    ("0 | struct amanimout" "0 | uint32_t node_id" "4 | uint8_t prop_kind" "5 | uint8_t value_format"
+     "6 | uint8_t settled" "7 | uint8_t slot_index" "8 | int32_t value" "| [sizeof=12, align=4]")
+    ("0 | struct amspringconfig" "0 | double stiffness" "8 | double damping" "16 | double mass"
+     "24 | double pos_eps" "32 | double vel_eps" "| [sizeof=40, align=8]")
+    ("0 | struct amanimhandle" "0 | uint16_t slot" "2 | uint16_t generation" "| [sizeof=4, align=2]")
+    ("0 | struct amdecayconfig" "0 | double decel_per_ms" "8 | double vel_eps" "16 | double min_bound"
+     "24 | double max_bound" "32 | double rubber_dim" "40 | double rubber_coeff" "48 | uint8_t has_bounds"
+     "49 | uint8_t bounce_back" "| [sizeof=56, align=8]")
+    ("0 | struct amherorect" "0 | float x" "4 | float y" "8 | float w" "12 | float h"
+     "16 | float radius" "20 | float opacity" "| [sizeof=24, align=4]")))
+
+;; Normalize whitespace in each layout-dump line, retaining offsets, declared types and the size summary.
+(def- normalized-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (normalized-lines (cdr lines) (cons (string-join (s/split-ws (car lines)) " ") acc))))
+
+;; Collect one record block through its size summary; a truncated block cannot equal a complete row.
+(def- record-through-size ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((next (cons (car lines) acc)))
+      (if (s/contains (car lines) "[sizeof=") (reverse next) (record-through-size (cdr lines) next)))))
+
+;; Find the complete record block that starts with the given heading, or nil when Clang did not dump it.
+(def- dump-record ((lines (list str)) (heading str)) -> (list str)
+  (cond ((null lines) nil)
+        ((equal (car lines) heading) (record-through-size lines nil))
+        (t (dump-record (cdr lines) heading))))
+
+;; Compare every emitted record block with the independent inventory, naming the first drifted record.
+(def- check-emitted-records ((label str) (lines (list str)) (rows (list (list str)))) -> i64
+  (if (null rows) 0
+    (let* ((row (car rows)) (got (dump-record lines (car row))))
+      (check (equal got row) (cat label " emitted " (car row) " is " (str got) ", expected " (str row)))
+      (check-emitted-records label lines (cdr rows)))))
+
+;; Whether an object really is for the requested target, read from the header Alien wrote. The shared
+;; audit decides Wasm32, because its magic alone can't tell a 32-bit memory from a 64-bit one and that
+;; audit rejects memory64 imports and memories beside pinning the exact hidden leaf set. A Mac host
+;; gets Mach-O64 for arm64, and the Linux targets differ in the ELF machine field.
+(def- object-target? ((target str) (bs str)) -> bool
+  (cond ((equal target "wasm32-none")
+         (= (oa/audit-wasm (vec "am_anim_" (entry-points (leaf-signatures))) bs) 0))
+        ((equal target "aarch64-apple-darwin")
+         (and (>= (len bs) 32) (= (oa/rd-u32 bs 0) 4277009103) (= (oa/rd-u32 bs 4) 16777228) (= (oa/rd-u32 bs 12) 1)))
+        (t (and (>= (len bs) 64) (= (byte bs 0) 127) (equal (sub bs 1 4) "ELF") (= (byte bs 4) 2) (= (byte bs 5) 1)
+                (= (oa/rd-u16 bs 16) 1)
+                (= (oa/rd-u16 bs 18) (if (s/starts-with target "aarch64") 183 62))))))
+
+;; The path of the joined header emitted for one animation target in the caller's scratch directory.
+(def- emitted-anim-header ((dir str) (label str)) -> str
+  (cat dir "/emitted_anim_" label ".h"))
+
+;; Emit am_anim_abi.als with its layouts and check the result on its own. Typed Alien-S has no imports, so
+;; compile_layout.aln joins am_layouts.als to the engine exactly as it does for the other layout leaves; the
+;; resulting header therefore carries the prototypes and the struct definitions in one translation unit.
+;; Clang inspects that header freestanding, and its own architecture macro proves the target it actually
+;; used, because the pointer width alone can't tell an x86-64 translation unit from an AArch64 one.
+(def- check-emitted-anim-target ((dir str) (cc str) (spec (tuple str str (list str) i64 str))) -> i64 (!fs-ro !exec)
+  (let* ((label (at spec 0)) (hdr (emitted-anim-header dir label)) (obj (cat hdr ".o")) (flags (at spec 2)))
+    (must (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/compile_layout.aln" "ext/touch/core/am_layouts.als"
+                "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" (at spec 1) "-O2" "--verify-ir"
+                "--file" (engine-src) "--emit-header" hdr "--emit-struct-defs" "--out-obj" obj)
+          (cat label " emitted animation header"))
+    (check (oa/outputs-written (list hdr obj)) (cat label " emitted animation header and object were written"))
+    (check (object-target? (at spec 1) (read-file obj)) (cat label " Alien object target " (at spec 1)))
+    (check-signatures (cat "emitted animation " label) (leaf-signatures) (read-file hdr))
+    (let ((macros (must (append (list cc "-dM" "-E" "-ffreestanding") flags (list "-x" "c" "/dev/null"))
+                        (cat label " freestanding macros"))))
+      (check (s/contains macros (cat "#define __SIZEOF_POINTER__ " (str (at spec 3)) "\n"))
+             (cat label " pointer width"))
+      (check (s/contains macros (cat "#define " (at spec 4) " 1\n"))
+             (cat label " architecture macro " (at spec 4))))
+    (check-emitted-records label
+                           (normalized-lines
+                             (s/split-lines
+                               (must (append (list cc "-std=c11" "-Wpedantic" "-Wall" "-Wextra" "-Werror" "-ffreestanding")
+                                             flags
+                                             (list "-include" hdr "-Xclang" "-fdump-record-layouts-complete"
+                                                   "-fsyntax-only" "-x" "c" "/dev/null"))
+                                     (cat label " emitted animation layouts"))) nil)
+                           (emitted-anim-records))))
+
+;; Run the emitted-header ABI check on the host, on AArch64 and on Wasm32 in every tree. This leg names no
+;; compatibility header at all, which is why deleting am_anim.h can't shrink the layout or prototype coverage.
+(def- check-emitted-anim ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let ((target (anim-host-target)))
+    (check-emitted-anim-target dir cc
+                               (vec "native" target nil 8 (if (s/starts-with target "aarch64") "__aarch64__" "__x86_64__"))))
+  (check-emitted-anim-target dir cc (vec "aarch64" "aarch64-linux" (list "--target=aarch64-linux-gnu") 8 "__aarch64__"))
+  (check-emitted-anim-target dir cc (vec "wasm32" "wasm32-none" (list "--target=wasm32") 4 "__wasm32__"))
+  (print "[PASS] emitted animation header: 20 prototypes and 6 exact records, freestanding on native, AArch64 and Wasm32")
+  0)
+
+;; Compare the driver table with the animation declarations and layouts, without linking the
+;; floating-point helpers. This runs in every tree, because the checker reads the compatibility header
+;; while it exists and the emitted header once it doesn't, and the driver-table comparisons it owns,
+;; meaning the whole native projection and the alien animation rows, have no second home here.
 (def- verify-animation-abi ((cc str)) -> i64 (!io !exec)
   (let ((out (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
                "animation header ABI")))
@@ -369,14 +472,15 @@
       (must (append (list cc "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core") (append (car flags) (list file))) file)
       (check-syntax cc (cdr flags) file))))
 
-;; Check the emitted declarations for each target at this optimization level.
+;; Check the emitted declarations for each target at this optimization level. The preprocessed compatibility
+;; text is nil once am_anim.h is gone, and the independent signature inventory still covers every target.
 (def- check-target-headers ((dir str) (cc str) (stem str) (specs (list (tuple str (list str) i64 i64)))
-                            (want (list (list str))) (host str) (wasm str)) -> i64 (!exec !fs-ro)
+                            (want (list (list str))) (host (? str)) (wasm (? str))) -> i64 (!exec !fs-ro)
   (if (null specs) 0
     (let* ((target (at (car specs) 0)) (hdr (cat dir "/" stem "_" target ".h")) (label (cat stem " " target))
-           (leaf (read-file hdr)))
+           (leaf (read-file hdr)) (compat (if (equal target "wasm32-none") wasm host)))
       (check-signatures label want leaf)
-      (check-host-signatures label (host-slots) (if (equal target "wasm32-none") wasm host) leaf)
+      (if (null compat) 0 (check-host-signatures label (host-slots) compat leaf))
       (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-x" "c")) hdr)
       (check-target-headers dir cc stem (cdr specs) want host wasm))))
 
@@ -385,25 +489,33 @@
   (if (null rows) nil (cons (car (car rows)) (entry-points (cdr rows)))))
 
 ;; Symbols, headers and reserved registers on the 8 shipped targets. Returns the number of skipped checks.
-(def- check-profile ((dir str) (cc str) (opt str) (host str) (wasm str)) -> i64 (!io !fs-ro !exec)
+(def- check-profile ((dir str) (cc str) (opt str) (host (? str)) (wasm (? str))) -> i64 (!io !fs-ro !exec)
   (let* ((specs (oa/target-specs)) (stem (cat "anim" opt)) (want (leaf-signatures)))
     (check (= (len want) 20) "animation ABI signature inventory")
     (check (= (oa/run-targets "build/alien" (vec (engine-src) stem (vec "am_anim_" (entry-points want))
                        (list opt "--allow-fp-simd" "--verify-ir")) dir specs 0) 0) (cat opt " engine objects"))
     (check-target-headers dir cc stem specs want host wasm)
-    (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets (6 live host matches)"))
+    (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets"
+                (if (null host) "" " (6 live host matches)")))
     (let ((r (oa/check-a64-regs dir stem))) (check (>= r 0) "reserved registers") r)))
 
-;; Check remaining native declarations and co-include the actual XCFramework and animation headers.
+;; Co-include the actual XCFramework header with the emitted animation header, and check the remaining
+;; native declarations. While am_anim.h still exists, the original co-include and the preprocessed native
+;; and Wasm32 parity text run unchanged beside that emitted check.
 (def- check-targets ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
-  (let ((hdr (cat dir "/am_core_leaf_s.h")))
+  (let ((hdr (cat dir "/am_core_leaf_s.h")) (compat (sh/file-p "ext/touch/core/am_anim.h")))
     (must (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/ios/build_leaf_xcframework.aln" "--headers-only" hdr)
           "XCFramework header generator")
-    (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" "am_anim.h" "-x" "c")) "/dev/null")
-    (print "[PASS] native animation C11 declarations; XCFramework and animation headers co-include")
+    (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" (emitted-anim-header dir "native") "-x" "c"))
+                  "/dev/null")
+    (if compat
+      (progn
+        (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" "am_anim.h" "-x" "c")) "/dev/null")
+        (print "[PASS] native animation C11 declarations; XCFramework and animation headers co-include"))
+      (print "[PASS] native animation C11 declarations; XCFramework and emitted animation headers co-include"))
     (let* ((argv (list cc "-E" "-P" "-ffreestanding" "-x" "c" "ext/touch/core/am_anim.h"))
-           (host (must argv "native am_anim.h"))
-           (wasm (must (append argv (list "--target=wasm32")) "Wasm32 am_anim.h")))
+           (host (if compat (must argv "native am_anim.h") nil))
+           (wasm (if compat (must (append argv (list "--target=wasm32")) "Wasm32 am_anim.h") nil)))
       (+ (check-profile dir cc "-O2" host wasm) (check-profile dir cc "-Os" host wasm) (verify-animation-abi cc)))))
 
 ;; ---- The same work on each target ----
@@ -666,8 +778,9 @@
     (if (or (null gcc) (s/contains (must (list gcc "--version") "GCC identification") "clang"))
       (skipped "animation C ABI GCC compile/link/run: GCC not found")
       (progn
+        (check-syntax gcc (list (list "-std=c11" "-Wpedantic" "-ffreestanding" "-x" "c")) (emitted-anim-header dir "native"))
         (check-native-bin gcc engine obj (cat dir "/test_anim_gcc") probes)
-        (print "[PASS] animation C ABI GCC compile, link and run")
+        (print "[PASS] animation C ABI GCC emitted header, compile, link and run")
         (verify-animation-abi gcc)))))
 
 ;; Run the host C ABI and platform suites in an isolated workspace.
@@ -684,6 +797,7 @@
             (must (list "build/alien" "--target" target "--no-macro-cache" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
                         "-O2" "--file" "tests/touch/c11/test_anim_engine.aln" "--out-obj" obj) "native suite object")
             (check-native-bin cc eng obj bin probes)
+            (check-emitted-anim dir cc)
             (+ (check-gcc dir eng obj probes) (check-targets dir cc) (check-mix dir cc) (check-vm dir bin))))))))
 
 ;; Entry point: verify pure-Alien lib/touch/runtime_mods/anim.aln and the native engine.

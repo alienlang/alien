@@ -312,30 +312,44 @@
      (sum-check (lambda ((r any)) -> i64
                   (same (cat "unique members of " (car r)) t (unique? (cddr (cdr r)) (map)))) (nth 0 tb) 0)))
 
-;; Exact baseline counts from preprocessing the former assertions, per active build.
-(def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
+;; Exact baseline counts from preprocessing the former assertions, per active build. The counts never
+;; shrink when a compatibility header goes away, because those rows move to the emitted header instead.
+;; Wasm32 is the one place the shape changes, since the C header spells the handle as a scalar with no
+;; members while the emitted record keeps the four-byte pair and the prototypes pass it as one i64.
+(def- expected-counts ((phase sym) (bits i64) (wasm bool) (anim bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 17))
-        ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
+        ((eq phase 'anim) (if (and wasm anim) '(5 24 0 6) '(5 26 0 6)))
         (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
   (if (null names) nil (cons "-include" (cons (car names) (includes (cdr names))))))
 
+;; Whether a compatibility header is still in the tree.
+(def- compat-header? ((name str)) -> bool !fs-ro
+  (sh/file-p (cat "ext/touch/core/" name)))
+
+;; The include for a compatibility header while it exists, and nothing once it's gone.
+(def- optional-header ((name str)) -> (list str) !fs-ro
+  (if (compat-header? name) (list name) nil))
+
 ;; Phase 0 puts am_aot_rt.h first, because emitted AOT C includes it alone and a fold that breaks that
 ;; property has to fail here. am_runtime.h then carries the memory declarations and the hidden arena prototypes in whatever
 ;; files they live, so no check names them. Animation stays standalone, and a missing runtime header
-;; fails closed instead of quietly checking less.
+;; fails closed instead of quietly checking less. The animation and primitive headers are the only
+;; conditional ones, and check-c reads their rows from the emitted header when either is absent. The
+;; standalone animation unit keeps stdint.h, which am_anim.h always included, because a pedantic empty
+;; translation unit would fail for a reason that has nothing to do with the ABI.
 (def- headers ((phase sym)) -> (list str) !fs-ro
   (cond
-    ((eq phase 'anim) (includes '("am_anim.h")))
-    ((sh/file-p "ext/touch/core/am_runtime.h")
-     (includes
-       (if (eq phase 'phase0)
-         '("am_aot_rt.h" "am_runtime.h")
-         '("am_aot_rt.h" "am_runtime.h" "am_layout_v2.h" "am_primitives.h"
-           "am_ios_reconciler.h" "am_anim.h"))))
-    (t (error "ext/touch/core/am_runtime.h not found"))))
+    ((not (sh/file-p "ext/touch/core/am_runtime.h"))
+     (error "ext/touch/core/am_runtime.h not found"))
+    ((eq phase 'anim) (includes (if (compat-header? "am_anim.h") '("am_anim.h") '("stdint.h"))))
+    ((eq phase 'phase0) (includes '("am_aot_rt.h" "am_runtime.h")))
+    (t (includes (append '("am_aot_rt.h" "am_runtime.h" "am_layout_v2.h")
+                         (optional-header "am_primitives.h")
+                         '("am_ios_reconciler.h")
+                         (optional-header "am_anim.h"))))))
 
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
 (def- drift-rows ((phase sym) (bits i64)) -> (list any)
@@ -442,39 +456,179 @@
 (def- wasm-handle-row ((r any)) -> any
   (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r))
 
-;; Read actual C declarations and compare the selected baseline. No generated C is compiled.
+;; A record belongs to the emitted header exactly when the compatibility header that declared it is gone.
+;; The primitive records appear both in the driver table and in the iOS pins, so one predicate serves both.
+(def- emitted-record? ((anim bool) (prim bool) (r any)) -> bool
+  (or (and (not anim) (anim-record? (car r)))
+      (and (not prim) (not (null (member (car r) '("AmPrimSection" "AmPrimPinned")))))))
+
+;; Keep the rows a predicate accepts, in table order.
+(def- rows-where ((f (fn (any) bool)) (rows (list any))) -> (list any)
+  (if (null rows) nil
+    (let ((tail (rows-where f (cdr rows))))
+      (if (funcall f (car rows)) (cons (car rows) tail) tail))))
+
+;; The Typed Alien-S target for this host, which the native layout check needs as well.
+(def- host-target () -> str !exec
+  (let ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") ""))))
+    (cond ((equal os "Darwin") "aarch64-apple-darwin")
+          ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux"))))
+
+;; Match the emitted layouts to the target the C compiler is actually using. The whole layout inventory
+;; comes along, pointer records included, so an x86-64 header in a Wasm32 translation unit wouldn't
+;; even compile, and the flags are the only honest place to learn the target from.
+(def- emitted-target ((flags (list str))) -> str !exec
+  (cond ((member "--target=wasm32" flags) "wasm32-none")
+        ((member "--target=aarch64-linux-gnu" flags) "aarch64-linux")
+        ((member "--target=arm64-apple-ios17.0" flags) "aarch64-apple-ios")
+        ((member "arm64" flags) "aarch64-apple-darwin")
+        (t (host-target))))
+
+;; Emit the animation engine with its layouts once per target. Typed Alien-S has no imports, so
+;; compile_layout.aln joins am_layouts.als to the engine exactly as it does for the other layout leaves,
+;; and one header then carries the primitive records, the animation records and every prototype.
+(def- emitted-anim-header ((dir str) (flags (list str))) -> str (!exec !fs-ro)
+  (let* ((target (emitted-target flags)) (hdr (cat dir "/emitted-" target ".h")))
+    (if (sh/file-p hdr) hdr
+      (progn
+        (probe/run (list "build/alien-run" "--lib-dir" "lib" "ext/touch/core/compile_layout.aln"
+                         "ext/touch/core/am_layouts.als" "build/alien" "--alien-s" "--hidden" "--allow-fp-simd"
+                         "--target" target "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als"
+                         "--emit-header" hdr "--emit-struct-defs" "--out-obj" (cat hdr ".o")) "")
+        (if (sh/file-p hdr) hdr (error (cat "emitted animation header is missing: " hdr)))))))
+
+;; Drop the am_anim.h include from a flag list, leaving every other flag in order.
+(def- without-anim-include ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((and (equal (car flags) "-include") (not (null (cdr flags))) (equal (cadr flags) "am_anim.h"))
+         (without-anim-include (cdr (cdr flags))))
+        (t (cons (car flags) (without-anim-include (cdr flags))))))
+
+;; Inspect the emitted header together with the retained headers, under the same build flags, so the dev,
+;; release, AOT-only, freestanding and iOS legs each get evidence from their own translation unit. The
+;; active compiler does the work, which means Clang's DWARF and AST and GCC's DWARF and auxiliary
+;; declarations are the evidence rather than any reading of the header as text. Co-including them also
+;; lets that compiler reject a moved symbol a retained header still declares with a different type,
+;; whatever kind of declaration it uses, and naming the emitted header as guarded keeps GCC's
+;; calling-convention rule on it, since GCC leaves conventions out of both kinds of evidence. The
+;; macro queries, the whole macro table and Clang's declaration names come along as well, because the
+;; combined unit owes the same constant and retired-name checks as the live one. The
+;; emitted header takes am_anim.h's place in this unit, because the two spellings of the engine
+;; prototypes can't coexist; the live unit already compiled the retained headers with am_anim.h
+;; whenever that file exists, so no conflict between retained headers goes unseen either way.
+(def- emitted-evidence ((dir str) (cc h/Compiler) (flags (list str)) (queries (list str)))
+  -> (tuple bool dw/Info (map str (list any)) (map str str) (map str str) (? (map str bool))) (!exec !fs-ro)
+  (let* ((hdr (emitted-anim-header dir flags)) (flags (append (without-anim-include flags) (list "-include" hdr))) (stem (cat dir "/emitted"))
+         (text (h/compile-info-guarded cc flags stem (not (h/compiler-clang cc)) hdr)))
+    (vec (not (null text)) (dw/read-info (or text "")) (h/prototypes cc flags stem)
+         (h/expanded-macros (h/compiler-path cc) flags queries) (h/macro-map (h/compiler-path cc) flags)
+         (h/declaration-names cc flags "AM_"))))
+
+;; The six host declarations the driver table spells with record pointers and the packed handle. Only
+;; these named slots may change, just as anim-alien-slots allows for the rows C never declared, and every
+;; unlisted scalar must match the emitted declaration exactly.
+(def- anim-host-slots () -> (list any)
+  '(("am_anim_s_init" (1 (* "AmAnimEngine") (* u8)))
+    ("am_anim_s_active_count" (1 (*c "AmAnimEngine") (*c u8)))
+    ("am_anim_s_cancel" (1 (* "AmAnimEngine") (* u8)) (3 "AmAnimHandle" i64))
+    ("am_anim_s_spring_start" (0 "AmAnimHandle" i64) (1 (* "AmAnimEngine") (* u8))
+      (9 (*c "AmSpringConfig") (*c u8)))
+    ("am_anim_s_spring_retarget" (1 (* "AmAnimEngine") (* u8)) (3 "AmAnimHandle" i64))
+    ("am_anim_s_tick" (1 (* "AmAnimEngine") (* u8)) (4 (* "AmAnimOut") (* u8)))))
+
+;; Check one driver-table animation row against the emitted declaration, including the result, the arity
+;; and every slot. A row with no substitution spec can't pass, which keeps a new table row from slipping
+;; in unchecked when a header disappears.
+(def- check-emitted-anim-fn ((decls (map str (list any))) (slots (list any)) (r any)) -> i64 !io
+  (let* ((name (car r)) (spec (assoc name slots)))
+    (if (null spec) (same (cat "emitted animation prototype spec " name) t nil)
+      (let* ((types (anim-adapt (cddr r) (cdr spec) 0))
+             (want (probe/each anim-spelling types)) (found (get-or decls name nil)))
+        (if (null found) (same (cat "emitted animation prototype " name) want nil)
+          (sum-check (lambda ((sig any)) -> i64
+                       (same (cat "emitted animation prototype " name) want
+                         (probe/each (lambda ((x str)) -> str (string-join (s/split-ws x) "")) (cons (car sig) (cadr sig)))))
+                     found 0))))))
+
+;; Every constant fact of one translation unit: the retired names stay absent, the selected values
+;; and pin values match, and each name keeps its kind, so an enumerator can't turn into a macro.
+;; check-c runs this on the live unit and again on the combined emitted one, because a shadow or a
+;; reintroduced retired constant in the emitted header is invisible in the live evidence alone.
+(def- check-unit-constants ((m (map str str)) (defs (map str str)) (ast (? (map str bool)))
+                            (decls (map str (list any))) (info dw/Info) (full bool) (ptr i64)
+                            (cs (list any)) (pins (list any))) -> i64 !io
+  (+ (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
+     (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
+     (sum-check (lambda ((r any)) -> i64 (if full (check-kind m r) 0)) (append cs pins) 0)
+     (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) pins 0)))
+
+;; A build must not declare a prototype its mode leaves out. The combined emitted unit owes the same
+;; check as the live one, since a dev-only declaration planted in the emitted header is invisible in
+;; live evidence under release. The animation leaves are the one exception there, because declaring
+;; them is the emitted header's whole job and their rows check in full against it.
+(def- check-inactive ((decls (map str (list any))) (tb any) (bits i64) (phase sym) (emitted bool)) -> i64 !io
+  (sum-check (lambda ((r any)) -> i64
+               (if (and (member (nth 1 r) '(dev vm both alien)) (not (built? (nth 1 r) bits phase))
+                        (not (and emitted (eq (nth 1 r) 'alien) (s/starts-with (car r) "am_anim_"))))
+                 (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0))
+
+;; Read actual C declarations and compare the selected baseline. No generated C is compiled. Rows whose
+;; compatibility header is gone come from the emitted header in this same build instead, and everything
+;; else, meaning the runtime records, both enums, the constants and the pins the leaves didn't take,
+;; stays on the live headers. Without a DWARF dumper the emitted records wait with the live ones, while
+;; the emitted prototypes still check in full, because their spellings never needed debug info.
 (def- check-c ((dir str) (cc h/Compiler) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
   -> i64 (!exec !fs-ro !io)
-  (let* ((flags (append flags (headers phase))) (stem (cat dir "/c"))
+  (let* ((anim (compat-header? "am_anim.h")) (prim (compat-header? "am_primitives.h"))
+         (flags (append flags (headers phase))) (stem (cat dir "/c"))
          (name (h/compiler-path cc)) (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
          (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
          (rs (selected (nth 0 tb) phase bits 'record)) (cs (selected (nth 1 tb) phase bits 'constant))
          (pins (if (eq phase 'full) (pin-consts) nil))
+         (pin-rs (if (eq phase 'full) (selected (pin-structs) phase bits 'record) nil))
          (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs pins))))
          (m (h/expanded-macros name flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
          (defs (h/macro-map name flags)) (ast (h/declaration-names cc flags "AM_"))
          (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
-         (rs (if wasm (probe/each wasm-handle-row rs) rs))
+         (rs (if (and wasm anim) (probe/each wasm-handle-row rs) rs))
+         (live-rs (rows-where (lambda ((r any)) -> bool (not (emitted-record? anim prim r))) rs))
+         (emitted-rs (rows-where (lambda ((r any)) -> bool (emitted-record? anim prim r)) rs))
+         (live-pins (rows-where (lambda ((r any)) -> bool (not (emitted-record? anim prim r))) pin-rs))
+         (emitted-pins (rows-where (lambda ((r any)) -> bool (emitted-record? anim prim r)) pin-rs))
+         (live-fns (rows-where (lambda ((r any)) -> bool (or anim (not (s/starts-with (car r) "am_anim_")))) fns))
+         (emitted-fns (rows-where (lambda ((r any)) -> bool (and (not anim) (s/starts-with (car r) "am_anim_"))) fns))
+         (evidence (if (or emitted-rs emitted-pins emitted-fns) (emitted-evidence dir cc flags queries) nil))
          (actual (counts rs cs fns enums))
-         (bad (+ (same (cat label " row counts") (expected-counts phase bits wasm) actual)
+         (bad (+ (same (cat label " row counts") (expected-counts phase bits wasm anim) actual)
                  (same (cat label " pointer width") (if wasm 4 8) ptr)
-                 (if (and wasm full)
+                 (if (and wasm full anim)
                    (same "Wasm32 AmAnimHandle scalar type" (dw/type-by-name info "int64_t")
                          (dw/value-type info (record-id info "AmAnimHandle"))) 0)
-                 (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
-                 (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) rs 0)
-                 (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
-                 (sum-check (lambda ((r any)) -> i64 (if full (check-kind m r) 0)) (append cs pins) 0)
-                 (sum-check (lambda ((r any)) -> i64 (if full 0 (check-macro m info r))) pins 0)
-                 (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) fns 0)
-                 (if (and full (eq phase 'full))
-                   (+ (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) (selected (pin-structs) phase bits 'record) 0)
-                      (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) pins 0)) 0)
+                 (check-unit-constants m defs ast decls info full ptr cs pins)
+                 (if evidence
+                   (check-unit-constants (at evidence 3) (at evidence 4) (at evidence 5) (at evidence 2)
+                                         (at evidence 1) (at evidence 0) ptr cs pins) 0)
+                 ;; The co-include in the emitted evidence makes the compiler reject a conflicting
+                 ;; declaration, and this catches an exact copy too, so the six moved symbols have
+                 ;; exactly one home once am_anim.h is gone.
+                 (if anim 0
+                   (sum-check (lambda ((spec any)) -> i64
+                                (same (cat "moved animation prototype absent from retained headers " (car spec))
+                                      nil (get decls (car spec)))) (anim-host-slots) 0))
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) live-rs 0)
+                 (if (and evidence (at evidence 0))
+                   (sum-check (lambda ((r any)) -> i64 (check-record (at evidence 1) ptr t r)) emitted-rs 0) 0)
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) live-fns 0)
+                 (if evidence
+                   (sum-check (lambda ((r any)) -> i64 (check-emitted-anim-fn (at evidence 2) (anim-host-slots) r)) emitted-fns 0) 0)
+                 (if (eq phase 'full)
+                   (+ (if full (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) live-pins 0) 0)
+                      (if (and evidence (at evidence 0))
+                        (sum-check (lambda ((r any)) -> i64 (check-record (at evidence 1) ptr t r)) emitted-pins 0) 0)) 0)
                  (if (or (not full) (= enums 0)) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
                  (if (eq phase 'full)
-                   (sum-check (lambda ((r any)) -> i64
-                     (if (and (member (nth 1 r) '(dev vm both alien)) (not (built? (nth 1 r) bits phase)))
-                       (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0) 0))))
+                   (+ (check-inactive decls tb bits phase nil)
+                      (if evidence (check-inactive (at evidence 2) tb bits phase t) 0)) 0))))
     (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " " label ": "
                 (if full (cat (str (apply + actual)) " rows (size/member/constant/prototype " (str actual) ")")
                   (cat "without debug info, " (str (len (macro-rows (append cs pins)))) " macros and " (str (len fns)) " declared names"))))
@@ -604,27 +758,18 @@
          (rows (anim-alien-rows (nth 2 tb))))
     (probe/run (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                      "--file" "ext/touch/core/am_anim_abi.als" "--emit-header" hdr "--out-obj" (cat stem "-leaf.o")) "")
-    (h/compile-info cc (list "-include" hdr) stem (not (h/compiler-clang cc)))
+    (h/compile-info-guarded cc (list "-include" hdr) stem (not (h/compiler-clang cc)) hdr)
     (let* ((decls (h/prototypes cc (list "-include" hdr) stem))
            (bad (+ (same "alien animation row count" 14 (len rows))
                    (sum-check (lambda ((spec any)) -> i64
                      (same (cat "alien animation row " (car spec)) t (not (null (assoc (car spec) rows))))) slots 0)
-                   (sum-check (lambda ((r any)) -> i64
-                     (let* ((name (car r)) (spec (assoc name slots))
-                            (types (anim-adapt (cddr r) (cdr spec) 0))
-                            (want (probe/each anim-spelling types)) (found (get-or decls name nil)))
-                       (if (null found) (same (cat "emitted animation prototype " name) want nil)
-                         (sum-check (lambda ((sig any)) -> i64
-                           (same (cat "emitted animation prototype " name) want
-                             (probe/each (lambda ((x str)) -> str (string-join (s/split-ws x) "")) (cons (car sig) (cadr sig))))) found 0)))) rows 0))))
+                   (sum-check (lambda ((r any)) -> i64 (check-emitted-anim-fn decls slots r)) rows 0))))
       (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") (h/compiler-path cc) ": all 14 alien animation rows vs am_anim_abi.als emitted signatures"))
       bad)))
 
 ;; Verify the entire duplicate driver projection, including nested and indexed members.
 (def- check-alien-layouts ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") "")))
-         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
+  (let* ((target (host-target))
          (hdr (probe/emit-layouts dir target))
          (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
          (bad (+ (same "Alien-only row counts" '(11 38 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))

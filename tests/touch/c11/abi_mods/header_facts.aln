@@ -5,7 +5,7 @@
   (import sjson :as j)
   (import abi_mods.debug_info :as dw)
   (import abi_mods.layout_probe :as probe)
-  (export Compiler make-compiler compiler-path compiler-clang compiler-dumper look-up compile-info preprocess prototypes declaration-names constant macro? macro-map expanded-macros)
+  (export Compiler make-compiler compiler-path compiler-clang compiler-dumper look-up compile-info compile-info-guarded preprocess prototypes declaration-names constant macro? macro-map expanded-macros)
 
   ;; One C compiler: its path, whether it is Clang, and the dumper for its debug info if the host has one.
   (defstruct Compiler (path str) (clang bool) (dumper (? str)))
@@ -38,32 +38,81 @@
       (if (and (null tool) (member (or (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") "") '("1" "true")))
         (error "Touch ABI: llvm-dwarfdump not found, but ALIEN_REQUIRE_HOST_COMPILERS is set") tool)))
 
+  ;; Decode the escaped filename in a preprocessor linemarker, starting just after its opening quote.
+  ;; The compiler writes a backslash and a quote as C string escapes, and stopping at the first quote
+  ;; character would truncate exactly the paths that contain one, which is how a scratch directory
+  ;; could otherwise slip a guarded header past the comparison below.
+  (def- linemarker-rest ((line str) (i i64) (acc str)) -> str
+    (cond ((>= i (len line)) (error (cat "unterminated preprocessor linemarker: " line)))
+          ((= (byte line i) 34) acc)
+          ((and (= (byte line i) 92) (< (+ i 1) (len line)) (member (byte line (+ i 1)) '(34 92)))
+           (linemarker-rest line (+ i 2) (cat acc (sub line (+ i 1) (+ i 2)))))
+          (t (linemarker-rest line (+ i 1) (cat acc (sub line i (+ i 1)))))))
+
+  ;; The raw filename a linemarker names, or "" when the line carries no quoted name.
+  (def- linemarker-file ((line str)) -> str
+    (let ((q (string-find line "\"" 0)))
+      (if (< q 0) "" (linemarker-rest line (+ q 1) ""))))
+
+  ;; Fold path segments lexically, keeping the kept ones reversed. Empty and dot segments go away, a
+  ;; dot-dot cancels a real segment before it, and only a relative path keeps a leading dot-dot it
+  ;; can't cancel. Nothing here touches the filesystem, so a symlink can't change the answer.
+  (def- path-segments ((segs (list str)) (absolute bool) (acc (list str))) -> (list str)
+    (if (null segs) (reverse acc)
+      (let ((seg (car segs)))
+        (cond ((or (equal seg "") (equal seg ".")) (path-segments (cdr segs) absolute acc))
+              ((equal seg "..")
+               (path-segments (cdr segs) absolute
+                              (cond ((and acc (not (equal (car acc) ".."))) (cdr acc))
+                                    (absolute acc)
+                                    (t (cons seg acc)))))
+              (t (path-segments (cdr segs) absolute (cons seg acc)))))))
+
+  ;; One spelling for a path, because the compiler and the caller don't have to agree on one. GCC writes
+  ;; a relative scratch directory with a leading ./ that the caller never put there, and either side may
+  ;; carry repeated slashes or interior dot segments, so comparing the raw strings would let exactly
+  ;; those directories slip a guarded header past the rule below.
+  (def- normalized-path ((path str)) -> str
+    (let* ((absolute (s/starts-with path "/"))
+           (joined (string-join (path-segments (s/split-str path "/") absolute nil) "/")))
+      (cond (absolute (cat "/" joined)) ((equal joined "") ".") (t joined))))
+
   ;; GCC omits calling conventions from both DWARF callbacks and auxiliary declarations.
   ;; Touch declarations use only visibility annotations. Refuse new annotations rather
-  ;; than silently treating a foreign calling convention as the default C ABI.
-  (def- gcc-default-abi ((lines (list str)) (header str)) -> bool
+  ;; than silently treating a foreign calling convention as the default C ABI. A caller
+  ;; names the emitted header it wants held to exactly the same rule, because that header
+  ;; lives in a scratch directory and the ext/touch/ test alone would wave it through.
+  (def- gcc-default-abi ((lines (list str)) (header str) (guarded (? str))) -> bool
     (if (null lines) t
-      (let* ((line (s/trim (car lines))) (file (if (s/starts-with line "# ") (dw/between line "\"" "\"") ""))
-             (touch (s/starts-with header "ext/touch/"))
+      (let* ((line (s/trim (car lines))) (file (if (s/starts-with line "# ") (linemarker-file line) ""))
+             (touch (let ((header (normalized-path header)))
+                      (or (s/starts-with header "ext/touch/") (and guarded (equal header guarded)))))
              (text (s/replace-all line "__attribute__((visibility(\"hidden\")))" "")))
-        (cond ((not (equal file "")) (gcc-default-abi (cdr lines) file))
+        (cond ((not (equal file "")) (gcc-default-abi (cdr lines) file guarded))
               ((and touch (or (s/contains text "__attribute") (s/contains text "__declspec")
                               (s/contains text "[[")
                               (and (s/starts-with text "#pragma")
                                    (not (member text '("#pragma GCC visibility push(hidden)" "#pragma GCC visibility pop"))))))
                (error (cat "GCC ABI evidence cannot establish the calling convention in " header ": " line)))
-              (t (gcc-default-abi (cdr lines) header))))))
+              (t (gcc-default-abi (cdr lines) header guarded))))))
 
   ;; Preserve unused types; GCC's auxiliary output lists declarations that never enter DWARF.
-  ;; Without a dumper the headers still have to compile, and the result is nil.
-  (def compile-info ((c Compiler) (flags (list str)) (stem str) (aux bool)) -> (? str) (!exec !fs-ro)
+  ;; Without a dumper the headers still have to compile, and the result is nil. The active
+  ;; compiler compiles the translation unit either way, so its DWARF and declarations are
+  ;; the evidence, and the annotation guard above covers what GCC leaves out of both.
+  (def compile-info-guarded ((c Compiler) (flags (list str)) (stem str) (aux bool) (guarded (? str)))
+    -> (? str) (!exec !fs-ro)
     (let ((obj (cat stem ".o")) (cc (compiler-path c)) (tool (compiler-dumper c)))
-      (if aux (gcc-default-abi (s/split-lines (preprocess cc flags nil)) "") nil)
+      (if aux (gcc-default-abi (s/split-lines (preprocess cc flags nil)) "" (if guarded (normalized-path guarded) nil)) nil)
       (probe/run (command cc flags
                    (append (list "-g" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-c" "-o" obj)
                      (if (compiler-clang c) (list "-fstandalone-debug") nil)
                      (if aux (list "-aux-info" (cat stem ".aux")) nil)) "/dev/null") "")
       (if (null tool) nil (probe/run (list tool "--debug-info" obj) ""))))
+
+  ;; The ordinary live-header compile, where the ext/touch/ rule covers every declaration.
+  (def compile-info ((c Compiler) (flags (list str)) (stem str) (aux bool)) -> (? str) (!exec !fs-ro)
+    (compile-info-guarded c flags stem aux nil))
 
   ;; Find the start of the final identifier, even in GCC's attached pointer spellings.
   (def- id-start ((x str) (end i64)) -> i64

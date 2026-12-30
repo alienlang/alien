@@ -196,14 +196,22 @@
          (fail-msg diag (cat "record size mismatch for " label ": expected sizeof=" (str size))))
         (t (all-present-diag ls fields (cat "record field " label) diag)))))
 
+  ;; Include a compatibility header only while it's still in the tree. The runtime stays unconditional
+  ;; below, so losing it still fails the Clang inspection closed.
+  (def- optional-core-header ((name str)) -> (list str) !fs-ro
+    (if (sh/file-p (cat "ext/touch/core/" name)) (list "-include" name) nil))
+
   ;; Force the same declarations as the former adapter into an empty translation unit. am_runtime.h comes
   ;; first and alone carries its chain, because that chain owns the memory, protocol, AOT and arena
-  ;; declarations in whatever files they live, and no header below it has to stand on its own.
-  (def- headers ((flags (list str))) -> (list str)
+  ;; declarations in whatever files they live, and no header below it has to stand on its own. Deleting
+  ;; am_anim.h or am_primitives.h only drops that header from the include list, because the emitted-header
+  ;; leg in inspect-anim-leaf now carries the animation and primitive records on its own.
+  (def- headers ((flags (list str))) -> (list str) !fs-ro
     (if (member "-DAM_TEST_ONLY_ANIM" flags)
-      '("-include" "am_anim.h")
+      (optional-core-header "am_anim.h")
       (append '("-include" "am_runtime.h"
-                "-include" "am_layout_v2.h" "-include" "am_primitives.h")
+                "-include" "am_layout_v2.h")
+        (optional-core-header "am_primitives.h")
         (if (member "-DAM_TEST_WITH_IOS" flags) '("-include" "am_ios_reconciler.h") nil)
         (if (member "-DAM_TEST_WITH_POSIX" flags) '("-D_GNU_SOURCE" "-include" "time.h") '("-D_POSIX_C_SOURCE=200809L")))))
 
@@ -216,7 +224,7 @@
           (progn (print-err (cat "[FAIL] live ABI header inspection: " (at r 2))) "")))))
 
   ;; Read the compatibility headers selected by the caller.
-  (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
+  (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !fs-ro !io)
     (inspect-headers cc (append flags (headers flags) options)))
 
   ;; Verify the envelope offsets and widths shared by the hosted drivers.
@@ -360,7 +368,7 @@
                                        (str want) ", got " (str ev)))))))))))
 
   ;; Fetch AST dump for a non-literal CLOCK_MONOTONIC alias (e.g. Darwin _CLOCK_MONOTONIC).
-  (def- fetch-clock-ast ((c str) (flags (list str)) (m str)) -> str (!exec !io)
+  (def- fetch-clock-ast ((c str) (flags (list str)) (m str)) -> str (!exec !fs-ro !io)
     (let ((rhs (macro-rhs m "CLOCK_MONOTONIC")))
       (cond
         ((null rhs) (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=CLOCK_MONOTONIC" "-fsyntax-only")))
@@ -782,29 +790,91 @@
           (and (fns-lines-ok host (list (cons name (cat (car types) " (" (string-join (cdr types) ", ") ")"))) "" t)
                (anim-host-fns-ok host leaf (cdr rows)))))))
 
-  ;; Bench declarations, retained host prototypes and decay storage are checked against their Alien-S owners.
+  ;; Independent Clang record-layout inventory for the animation and primitive records that am_anim.h and
+  ;; am_primitives.h used to spell out, plus the decay config. Each row is the complete normalized block,
+  ;; so a new field in old padding fails just as a changed offset, type, size or alignment does, and the
+  ;; engine's flattened slots[896] at 24 pins all 64 rows of 14 u64s.
+  (def- emitted-touch-records () -> (list (list str))
+    '(("0 | struct amanimengine" "0 | uint64_t active_mask" "8 | uint64_t total_ticks" "16 | uint32_t next_gen"
+       "20 | uint32_t active_count" "24 | uint64_t[896] slots" "| [sizeof=7192, align=8]")
+      ("0 | struct amanimhandle" "0 | uint16_t slot" "2 | uint16_t generation" "| [sizeof=4, align=2]")
+      ("0 | struct amspringconfig" "0 | double stiffness" "8 | double damping" "16 | double mass"
+       "24 | double pos_eps" "32 | double vel_eps" "| [sizeof=40, align=8]")
+      ("0 | struct amherorect" "0 | float x" "4 | float y" "8 | float w" "12 | float h"
+       "16 | float radius" "20 | float opacity" "| [sizeof=24, align=4]")
+      ("0 | struct amanimout" "0 | uint32_t node_id" "4 | uint8_t prop_kind" "5 | uint8_t value_format"
+       "6 | uint8_t settled" "7 | uint8_t slot_index" "8 | int32_t value" "| [sizeof=12, align=4]")
+      ("0 | struct amdecayconfig" "0 | double decel_per_ms" "8 | double vel_eps" "16 | double min_bound"
+       "24 | double max_bound" "32 | double rubber_dim" "40 | double rubber_coeff" "48 | uint8_t has_bounds"
+       "49 | uint8_t bounce_back" "| [sizeof=56, align=8]")
+      ("0 | struct amprimsection" "0 | int64_t id" "8 | int64_t top" "16 | int64_t height"
+       "| [sizeof=24, align=8]")
+      ("0 | struct amprimpinned" "0 | int64_t id" "8 | int64_t y" "| [sizeof=16, align=8]")))
+
+  ;; Collect one record block through its size summary; a truncated block can't equal a complete row.
+  (def- record-through-size ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc)
+      (let ((next (cons (car lines) acc)))
+        (if (has-sub (car lines) "[sizeof=") (reverse next) (record-through-size (cdr lines) next)))))
+
+  ;; Find the complete record block that starts with the given heading, or nil when Clang didn't dump it.
+  (def- dump-record ((lines (list str)) (heading str)) -> (list str)
+    (cond ((null lines) nil)
+          ((equal (car lines) heading) (record-through-size lines nil))
+          (t (dump-record (cdr lines) heading))))
+
+  ;; Compare every emitted record block with the independent inventory, naming the first drifted record.
+  ;; An empty dump fails here too, which is what makes a missing or unreadable emitted header fail closed.
+  (def- exact-records-ok ((lines (list str)) (rows (list (list str)))) -> bool !io
+    (if (null rows) t
+      (let* ((row (car rows)) (got (dump-record lines (car row))))
+        (and (or (equal got row)
+                 (fail-msg t (cat "emitted record mismatch: " (car row) " is " (str got) ", expected " (str row))))
+             (exact-records-ok lines (cdr rows))))))
+
+  ;; Bench declarations, retained host prototypes and the animation and primitive records are checked against
+  ;; their Alien-S owners. Typed Alien-S has no imports, so the layouts join the engine on stdin and one
+  ;; emitted header carries the prototypes and the struct definitions together. The host prototype parity
+  ;; runs only while am_anim.h exists, because that's the only leg that reads the compatibility header.
   (def- inspect-anim-leaf ((c str) (flags (list str)) (macros str) (protos (list (pair str str)))) -> bool (!io !exec !fs-ro)
     (let ((dir (sh/mktemp-dir "touch-bench-anim-abi")))
       (if (null dir) (fail-msg t "cannot create an animation ABI scratch directory")
-        (let* ((alien (host-alien)) (anim (cat dir "/anim.h")) (layouts (cat dir "/layouts.h"))
-               (src (cat (read-file "ext/touch/core/am_layouts.als")
-                         "\n(def bench_layout_probe () -> i64 (return (sizeof AmDecayConfig)))\n"))
+        (let* ((alien (host-alien)) (anim (cat dir "/anim.h")) (compat (sh/file-p "ext/touch/core/am_anim.h"))
+               (src (cat (read-file "ext/touch/core/am_layouts.als") "\n" (read-file "ext/touch/core/am_anim_abi.als")))
                (ast-opts '("-Xclang" "-ast-dump" "-fsyntax-only"))
                (ok (and (or (not (equal alien "")) (fail-msg t "alien compiler not found in build/ or PATH"))
-                        (emit-leaf-header alien anim "ext/touch/core/am_anim_abi.als" '("--hidden" "--allow-fp-simd" "--verify-ir") "")
-                        (emit-leaf-header alien layouts "/dev/stdin" '("--emit-struct-defs") src)
+                        (emit-leaf-header alien anim "/dev/stdin"
+                                          '("--hidden" "--allow-fp-simd" "--verify-ir" "--emit-struct-defs") src)
+                        (or (sh/file-p anim) (fail-msg t "emitted animation header is missing"))
                         (let ((leaf (split-lines (inspect-headers c (append flags (cons "-include" (cons anim ast-opts))))))
-                              (host (split-lines (dump c (cons "-DAM_TEST_ONLY_ANIM" flags) ast-opts))))
-                          (and (fns-lines-ok leaf protos macros t) (anim-host-fns-ok host leaf (anim-host-slots))))
-                        (record-ok (inspect-headers c (list "--target=x86_64-linux-gnu" "-ffreestanding" "-include" layouts
-                                                           "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"))
-                                   "struct amdecayconfig" 56
-                                   '("16 | double min_bound" "24 | double max_bound" "48 | uint8_t has_bounds" "49 | uint8_t bounce_back")
-                                   "AmDecayConfig" t)))
+                              (host (if compat (split-lines (dump c (cons "-DAM_TEST_ONLY_ANIM" flags) ast-opts)) nil)))
+                          (and (fns-lines-ok leaf protos macros t)
+                               (or (not compat) (anim-host-fns-ok host leaf (anim-host-slots)))))
+                        (exact-records-ok
+                          (normalize (split-lines (inspect-headers c (list "--target=x86_64-linux-gnu" "-ffreestanding" "-include" anim
+                                                                           "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"))) nil)
+                          (emitted-touch-records))))
                (clean (sh/rm-rf dir)))
           (and clean ok)))))
 
-  ;; Check live animation record fields, timespec, CLOCK_MONOTONIC, and live host extern declarations.
+  ;; While am_anim.h still exists, its records, format enum and slot count keep the exact checks they had
+  ;; before the records moved to the emitted header, so the header can't drift on its way out.
+  (def- compat-anim-header-ok ((d str) (m str) (e str)) -> bool (!fs-ro !io)
+    (and (not (equal e ""))
+         (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimEngine") 7192 nil "AmAnimEngine" t)
+         (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimHandle") 4
+           (list "0 | uint16_t slot" "2 | uint16_t generation") "AmAnimHandle" t)
+         (record-ok d (record-key "ext/touch/core/am_anim.h" "AmSpringConfig") 40
+           (list "24 | double pos_eps" "32 | double vel_eps") "AmSpringConfig" t)
+         (record-ok d (record-key "ext/touch/core/am_anim.h" "AmHeroRect") 24
+           (list "0 | float x" "4 | float y" "8 | float w" "12 | float h"
+                 "16 | float radius" "20 | float opacity") "AmHeroRect" t)
+         (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimOut") 12
+           (list "8 | int32_t value") "AmAnimOut" t)
+         (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
+         (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U") t)))
+
+  ;; Check the emitted animation records and declarations, timespec, CLOCK_MONOTONIC, and live host externs.
   (def inspect-anim ((c str) (want-clock i64)) -> bool (!io !exec !fs-ro)
     (progn
       (if (equal c "")
@@ -813,30 +883,21 @@
           (if (null protos)
             nil
             (let* ((posix '("-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "time.h"))
-                   (flags (cons "-DAM_TEST_ONLY_ANIM" posix))
+                   (flags (cons "-DAM_TEST_ONLY_ANIM" posix)) (compat (sh/file-p "ext/touch/core/am_anim.h"))
                    (d (dump c flags (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
                    (m (dump c flags (list "-dM" "-E")))
-                   (e (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
+                   ;; Nothing declares AM_ names once the compatibility header is gone, so that dump would
+                   ;; only come back empty; the clock and timespec facts still come from the POSIX headers.
+                   (e (if compat (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")) ""))
                    (ts-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=timespec" "-fsyntax-only")))
                    (clk-ast (dump c flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=clockid_t" "-fsyntax-only")))
                    (cm-ast (fetch-clock-ast c flags m)))
-              (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
+              (and (not (equal d "")) (not (equal m ""))
                    (not (equal ts-ast "")) (not (equal clk-ast ""))
                    (clock-monotonic-ok m cm-ast want-clock t)
                    (timespec-ok d ts-ast m t)
                    (clockid-ok clk-ast m t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimEngine") 7192 nil "AmAnimEngine" t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimHandle") 4
-                     (list "0 | uint16_t slot" "2 | uint16_t generation") "AmAnimHandle" t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmSpringConfig") 40
-                     (list "24 | double pos_eps" "32 | double vel_eps") "AmSpringConfig" t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmHeroRect") 24
-                     (list "0 | float x" "4 | float y" "8 | float w" "12 | float h"
-                           "16 | float radius" "20 | float opacity") "AmHeroRect" t)
-                   (record-ok d (record-key "ext/touch/core/am_anim.h" "AmAnimOut") 12
-                     (list "8 | int32_t value") "AmAnimOut" t)
-                   (enum-ok e "AM_ANIM_FMT_Q4" 0 t)
-                   (macros-ok m (list "#define AM_ANIM_MAX_SLOTS 64U") t)
+                   (or (not compat) (compat-anim-header-ok d m e))
                    (inspect-anim-leaf c posix m protos))))))))
 
   ;; Public entry points validate the exact caller driver; suites use inspect-* after resolving once.
