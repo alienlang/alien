@@ -300,8 +300,7 @@
     (cond
       ((or (fx< count 0) (fx> count 16777216)) (r/Err "parquet: invalid RLE count"))
       ((fx= count 0) (r/Ok (i64-vec-make 0 0)))
-      ((and (fx>= count 16384) (fx< (fx- end p) (fxshr count 3))
-            (not (hybrid-scan-ok? s p end wd mx count)))
+      ((and (fx>= count 16384) (not (hybrid-scan-ok? s p end wd mx count)))
        (r/Err "parquet: malformed RLE/bit-packed data"))
       (t (let ((v (hybrid-into s p end wd mx count (i64-vec-make count 0) 0)))
            (if (fx< (i64-vec-ref v 0) 0) (r/Err "parquet: malformed RLE/bit-packed data") (r/Ok v))))))

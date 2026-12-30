@@ -1,6 +1,7 @@
 ;;; Parquet claimed-count bounds: tiny files must refuse with a clean Err without taking
 ;;; vectors sized by their claims, while honest long RLE runs keep working.
 (import data.parquet :as pq)
+(import data.parquet_bits :as b)
 (import data.thrift_compact :as tc)
 (import data.columnar_wire :as w)
 (import result :as r)
@@ -122,12 +123,22 @@
 (def trunc-grouped-alloc () -> str
   (if (slab-trunc-parallel-ok?) "TRUNC_ALLOC_OK" "FAIL: alloc grouped"))
 
+;; Exported hybrid decoder: bad value late in a bit-packed run of >= count/8 bytes, 2M entries.
+(def- hybrid-claim-ok? () -> bool
+  (let* ((n 2000000)
+         (groups (fx/ n 8))
+         (stream (cat (w/uvar (fx+ (fx* 2 groups) 1)) (rep (bytes-byte 0) (fx- groups 1)) (bytes-byte 128))))
+    (match (b/hybrid stream 0 (len stream) 1 0 n)
+      ((r/Err e) (equal e "parquet: malformed RLE/bit-packed data"))
+      (_ nil))))
+
 (def checks-hostile () -> str
   (cond ((not (level-claim-ok?)) "FAIL: level claim")
         ((not (dict-claim-ok?)) "FAIL: dict claim")
         ((not (slab-claim-ok?)) "FAIL: slab claim")
         ((not (slab-trunc-serial-ok?)) "FAIL: slab trunc serial")
         ((not (slab-trunc-parallel-ok?)) "FAIL: slab trunc parallel")
+        ((not (hybrid-claim-ok?)) "FAIL: hybrid claim")
         (t "PARQUET_CLAIMS_HOSTILE_OK")))
 
 ;; Valid constant: 10M equal values from one RLE run.
