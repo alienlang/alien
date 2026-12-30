@@ -1,5 +1,23 @@
 ;;; Freestanding f32 DSP for x86-64 SSE2 and AArch64 AdvSIMD (including bare metal
-;;; with FP/SIMD enabled). Build with --allow-fp-simd --verify-ir.
+;;; with FP/SIMD enabled). Build with --allow-fp-simd --verify-ir and exactly one
+;;; target-matched --quoted-def selector: v128-sig-x64 for x86-64-linux and
+;;; x86-64-none, or v128-sig-a64 for aarch64-linux and aarch64-none. Typed
+;;; Alien-S has no architecture query, so the selector supplies the address
+;;; policy. Omitting it fails closed, because this file defines no unquoted leaves.
+;;;
+;;; The selector must match the target in production. A wrong selector still
+;;; compiles, and it misvalidates memory: v128-sig-x64 on AArch64 treats a tag
+;;; as address bits, so tagged null can look non-null and differently tagged
+;;; aliases of one buffer can look disjoint and then corrupt each other. The
+;;; reverse mismatch does not describe x86-64 memory either, and it exists in
+;;; the tests only to exercise AArch64 validation and untagged arithmetic.
+;;; On AArch64, validation untags (bit-and addr 0x00ffffffffffffff) before the
+;;; null, endpoint and overlap checks. Tagged null is refused even for empty
+;;; work, an endpoint may equal 2^56 but may not exceed it, and the same low
+;;; 56 bits are one buffer whatever the tag. Loads and stores keep the caller's
+;;; original tagged pointers; only the validation copies lose the top byte.
+;;; x86-64 keeps the original full 64-bit checks, byte for byte.
+;;;
 ;;; Pass the mode from v128_signal_init as the last argument to each kernel. Hosted
 ;;; callers can pass disable=1 for ALIEN_NO_SIMD=1; this leaf never reads the environment.
 ;;; Dimensions are in [0, 2^30]. Spans are implicit; callers supply live, possibly
@@ -8,6 +26,9 @@
 ;;; Use the default IEEE FP mode (nearest-even, gradual underflow). Dot products and
 ;;; biquads round each operation to f32. Pre-emphasis is single-rounded.
 
+;; Dispatch leaves precede the address policy, as they did before TBI.
+(def v128-sig-head ()
+  '(
 ;; Both supported architectures provide baseline 128-bit SIMD.
 (def v128_signal_has_simd () -> i64
   (return 1))
@@ -15,7 +36,12 @@
 ;; Returns a caller-owned policy value; there is no global initialization or cache.
 (def v128_signal_init ((disable i64)) -> i64
   (return (if (= disable 0) (call-leaf v128_signal_has_simd) 0)))
+))
 
+;; Original full 64-bit address validation for x86-64, in its original
+;; position before the kernels so the x86-64 object does not grow.
+(def v128-sig-x64-addr ()
+  '(
 ;; Tests the inclusive last byte, allowing a span to end exactly at UINT64_MAX.
 (def- signal-wraps ((base u64) (bytes u64)) -> i64
   (return (if (and (!= bytes 0) (u> (- bytes 1) (bit-not base))) 1 0)))
@@ -31,8 +57,38 @@
 (def- signal-intersects ((a u64) (an u64) (b u64) (bn u64)) -> i64
   (return (if (and (!= an 0) (!= bn 0)
                    (if (u<= a b) (u< (- b a) an) (u< (- a b) bn))) 1 0)))
+))
 
-;; Returns 1 for intersecting byte ranges or either wrapped nonempty range.
+;; AArch64 top-byte-ignore address validation, in the same position.
+(def v128-sig-a64-addr ()
+  '(
+;; A null base is invalid at any length, including zero. Subtraction from 2^56
+;; accepts an endpoint of exactly 2^56 and refuses 2^56 + 1 without overflow.
+(def- signal-wraps ((base u64) (bytes u64)) -> i64
+  (let ((x u64 (bit-and base 0x00ffffffffffffff)))
+    (return (if (or (= x 0) (u> bytes (- 0x0100000000000000 x))) 1 0))))
+
+;; Every kernel checks every operand here, so this also catches tagged null on
+;; empty spans that ptr-null? cannot see. Word counts stay unshifted until the
+;; comparison, which keeps the exact and one-byte-past endpoints distinct.
+(def- signal-words-wrap ((base u64) (words u64)) -> i64
+  (let ((x u64 (bit-and base 0x00ffffffffffffff)))
+    (return (if (or (= x 0) (u> words (shr (- 0x0100000000000000 x) 2))) 1 0))))
+
+;; Compares already-validated spans by their low 56 bits, so 0xb4 against 0xb5
+;; and 0xb4 against untagged aliases intersect exactly like untagged ones.
+(def- signal-intersects ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (let ((x u64 (bit-and a 0x00ffffffffffffff)) (y u64 (bit-and b 0x00ffffffffffffff)))
+    (return (if (and (!= an 0) (!= bn 0)
+                     (if (u<= x y) (u< (- y x) an) (u< (- x y) bn))) 1 0))))
+))
+
+;; Shared exports and kernels. They validate copies of the addresses, then
+;; load and store through the caller's original pointers.
+(def v128-sig-kernels ()
+  '(
+;; Returns 1 for intersecting byte ranges or either invalid range: a wrapped
+;; range, or (under TBI) an untagged null or a range ending above 2^56.
 (def v128_signal_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
   (if (or (= (call-leaf signal-wraps a an) 1) (= (call-leaf signal-wraps b bn) 1)) (return 1))
   (return (call-leaf signal-intersects a an b bn)))
@@ -205,3 +261,10 @@
     (if (and (>= n 9) (= (bit-and word 0x007fffff) 0) (> exp 0) (< exp 255) (= mode 1))
       (return (call-leaf signal-pre-wide out x n neg prev (- exp 127))))
     (return (call-leaf signal-pre-scalar out x 0 n (f32->f64 neg) prev))))
+))
+
+;; Full x86-64 module: dispatch, 64-bit validation, then the kernels.
+(def v128-sig-x64 () (append (v128-sig-head) (v128-sig-x64-addr) (v128-sig-kernels)))
+
+;; Full AArch64 module: dispatch, TBI validation, then the same kernels.
+(def v128-sig-a64 () (append (v128-sig-head) (v128-sig-a64-addr) (v128-sig-kernels)))

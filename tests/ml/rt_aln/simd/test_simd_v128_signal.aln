@@ -1,5 +1,8 @@
 ;;; Direct ABI tests for the portable signal kernels, with f64 equation oracles,
 ;;; raw IEEE words, real page guards, isolated FP traps and optional mutations/timing.
+;;; The matrix uses the selector matching each target, and the suite also builds
+;;; the AArch64 selector for this host (x86-64-linux on an x86-64 host) so the
+;;; top-byte-ignore validation and untagged DSP run natively in both modes.
 ;;; Run from the repository root: compile with --lib-dir lib -Os --link-exe <exe>
 ;;; --link-lib m --link-lib dl, then run <exe>. No generated C is used.
 
@@ -623,6 +626,305 @@
     (print (cat "[PASS] " (if (= (api-mode api) 1) "vector" "scalar") " dispatch: FIR, correlation, biquad, pre-emphasis"))
     0))
 
+;; Live real buffers stand in for whichever operands a TBI case does not make
+;; synthetic, so each case isolates one or two tagged addresses.
+(struct Tbi (o i64) (x i64) (h i64) (z1 i64) (z2 i64))
+
+;; Tag 0 is untagged, 1 is 0xb4 and 2 is 0xb5 in the top byte.
+(def- tbi-addr ((tag i64) (low int)) -> int
+  (u64+ (u64-shl (if (= tag 0) 0 (fx+ 179 tag)) 56) low))
+
+;; Every tag pairing matters: equal tags, 0xb4/0xb5 in both orders, and
+;; either tag against untagged in both orders.
+(def- tbi-tag-pairs () -> (list (list i64))
+  '((0 0) (1 1) (2 2) (1 2) (2 1) (1 0) (0 1) (2 0) (0 2)))
+
+;; Names exports 0..3 for failure labels.
+(def- tbi-name ((e i64)) -> str (nth e '("FIR" "correlation" "biquad" "pre-emphasis")))
+
+;; Pointer operand counts: out/x/h, out/x/z1/z2/h, then out/x.
+(def- tbi-ops ((e i64)) -> i64 (case e (2 5) (3 2) (else 3)))
+
+;; Declared words per operand. Shape 0 is fully empty except the five biquad
+;; coefficients, shape 1 declares nonzero input or state spans with no work,
+;; and shape 2 is large enough to take the vector path in SIMD mode.
+(def- tbi-words ((e i64) (shape i64) (op i64)) -> i64
+  (cond
+    ((< e 2) (nth op (case shape (0 '(0 0 0)) (1 '(0 4 0)) (else '(14 16 3)))))
+    ((= e 2) (nth op (case shape (0 '(0 0 0 0 5)) (1 '(0 0 9 9 5)) (else '(18 18 9 9 5)))))
+    (t (nth op (if (= shape 2) '(13 13) '(0 0))))))
+
+;; Returns a synthetic replacement when this operand is under test, else the
+;; real buffer.
+(def- tbi-pick ((idx i64) (orig i64) (a i64) (pa int) (b i64) (pb int)) -> int
+  (cond ((= idx a) pa) ((= idx b) pb) (t orig)))
+
+;; Calls one kernel with up to two synthetic operands (index -1 replaces none).
+(def- tbi-call ((api Api) (s Tbi) (e i64) (shape i64) (a i64) (pa int) (b i64) (pb int)) -> i64 !ffi
+  (case e
+    (2 (bank! api (tbi-pick 0 (tbi-o s) a pa b pb) (tbi-pick 1 (tbi-x s) a pa b pb)
+              (tbi-pick 2 (tbi-z1 s) a pa b pb) (tbi-pick 3 (tbi-z2 s) a pa b pb)
+              (tbi-pick 4 (tbi-h s) a pa b pb) (if (= shape 2) 2 0) (if (= shape 0) 0 9)))
+    (3 (pre! api (tbi-pick 0 (tbi-o s) a pa b pb) (tbi-pick 1 (tbi-x s) a pa b pb)
+             (if (= shape 2) 13 0) 0.5 -0.3125))
+    (else (dot! api (if (= e 0) (api-fir api) (api-xcorr api))
+                (tbi-pick 0 (tbi-o s) a pa b pb) (tbi-pick 1 (tbi-x s) a pa b pb)
+                (tbi-pick 2 (tbi-h s) a pa b pb)
+                (case shape (0 0) (1 4) (else 16)) (if (= shape 2) 3 0)))))
+
+;; Calls one kernel with every operand synthetic, disjoint and differently
+;; tagged. Empty work proves the joint case directly; live work runs in a
+;; child, where reaching the first access proves validation accepted it.
+(def- tbi-joint ((api Api) (e i64) (shape i64)) -> i64 !ffi
+  (case e
+    (2 (bank! api (tbi-addr 1 65536) (tbi-addr 2 131072) 196608 (tbi-addr 1 262144)
+              (tbi-addr 2 327680) (if (= shape 2) 2 0) 9))
+    (3 (pre! api (tbi-addr 1 65536) (tbi-addr 2 131072) (if (= shape 2) 13 0) 0.5 0.0))
+    (else (dot! api (if (= e 0) (api-fir api) (api-xcorr api)) (tbi-addr 1 65536)
+                (tbi-addr 2 131072) 196608 (if (= shape 2) 16 4) (if (= shape 2) 3 0)))))
+
+;; The byte-range export never dereferences, so both operands get the whole
+;; matrix directly: tagged null, exact 2^56 against one byte past it, and
+;; overlap at equal bases and one element of shift in either direction.
+(def- tbi-range! ((api Api)) -> i64 !ffi
+  (let ((top 72057594037927936))
+    (dotimes (tag 3)
+      (let ((null (tbi-addr tag 0)) (exact (tbi-addr tag (- top 8))) (cross (tbi-addr tag (- top 7))))
+        (must! (and (= (overlap api null 0 8192 4) 1) (= (overlap api 8192 4 null 0) 1)
+                    (= (overlap api null 4 8192 4) 1) (= (overlap api 8192 4 null 4) 1)
+                    (= (overlap api null 0 null 0) 1))
+               (cat "TBI range tagged null tag=" (str tag)))
+        (must! (and (= (overlap api exact 8 8192 4) 0) (= (overlap api 8192 4 exact 8) 0)
+                    (= (overlap api (tbi-addr tag (- top 16)) 8 exact 8) 0))
+               (cat "TBI range exact 2^56 tag=" (str tag)))
+        (must! (and (= (overlap api (tbi-addr tag 4096) (- top 4096) 8192 0) 0)
+                    (= (overlap api (tbi-addr tag 4096) (- top 4095) 8192 0) 1)
+                    (= (overlap api (tbi-addr tag 4096) 18446744073709551615 8192 0) 1))
+               (cat "TBI range crossing 2^56 huge tag=" (str tag)))
+        (must! (and (= (overlap api cross 8 8192 4) 1) (= (overlap api 8192 4 cross 8) 1))
+               (cat "TBI range crossing 2^56 tag=" (str tag)))))
+    (dolist (tags (tbi-tag-pairs))
+      (let ((a (car tags)) (b (cadr tags)))
+        (dolist (shift '(0 4 -4 1 -1))
+          (must! (= (overlap api (tbi-addr a 65536) 16 (tbi-addr b (fx+ 65536 shift)) 16) 1)
+                 (cat "TBI range overlap tags=" (str tags) " shift=" (str shift))))
+        (must! (= (overlap api (tbi-addr a (- top 8)) 8 (tbi-addr b (- top 12)) 8) 1)
+               (cat "TBI range overlap at 2^56 tags=" (str tags)))
+        (must! (and (= (overlap api (tbi-addr a 65536) 16 (tbi-addr b 65552) 16) 0)
+                    (= (overlap api (tbi-addr a 65536) 16 (tbi-addr b 65520) 16) 0)
+                    (= (overlap api (tbi-addr a 65536) 16 (tbi-addr b 65536) 0) 0))
+               (cat "TBI range disjoint tags=" (str tags)))))
+    0))
+
+;; Tagged null (and plain null) on every operand of every kernel, in the
+;; shape given. Empty shapes matter most here, because a zero-length span is
+;; where a missing null check would hide.
+(def- tbi-nulls! ((api Api) (s Tbi) (shape i64)) -> i64 !ffi
+  (dotimes (e 4)
+    (dotimes (op (tbi-ops e))
+      (dotimes (tag 3)
+        (must! (= (tbi-call api s e shape op (tbi-addr tag 0) -1 0) -1)
+               (cat (if (= shape 2) "TBI live tagged null " "TBI empty tagged null ")
+                    (tbi-name e) " operand=" (str op) " tag=" (str tag) " shape=" (str shape))))))
+  0)
+
+;; One side of 2^56 for every declared nonzero span in a shape: past=0 ends
+;; exactly at 2^56, past=1 ends at 2^56 + 1. Spans a shape leaves at zero
+;; words have no endpoint to place, so their live shape carries the check.
+(def- tbi-endpoints! ((api Api) (s Tbi) (shape i64) (past i64) (want i64) (label str)) -> i64 !ffi
+  (dotimes (e 4)
+    (dotimes (op (tbi-ops e))
+      (let ((words (tbi-words e shape op)))
+        (if (> words 0)
+          (dotimes (tag 3)
+            (let ((low (+ (- 72057594037927936 (* 4 words)) past)))
+              (must! (= (tbi-call api s e shape op (tbi-addr tag low) -1 0) want)
+                     (cat label (tbi-name e) " operand=" (str op) " tag=" (str tag)))))
+          0))))
+  0)
+
+;; Writable pairs per kernel, as operand indices. The biquad lists all nine:
+;; output against input and coefficients, state against state, and each state
+;; against output, input and coefficients.
+(def- tbi-pairs ((e i64)) -> (list (list i64))
+  (case e
+    (2 '((0 1) (0 4) (2 3) (2 0) (3 0) (2 1) (3 1) (2 4) (3 4)))
+    (3 '((0 1)))
+    (else '((0 1) (0 2)))))
+
+;; Refuses every writable alias a shape declares, under every tag pairing and
+;; at equal bases or one element of shift either way, before any access.
+(def- tbi-overlaps! ((api Api) (s Tbi) (shape i64)) -> i64 !ffi
+  (dotimes (e 4)
+    (dolist (pair (tbi-pairs e))
+      (let ((a (car pair)) (b (cadr pair)))
+        (if (and (> (tbi-words e shape a) 0) (> (tbi-words e shape b) 0))
+          (dolist (tags (tbi-tag-pairs))
+            (dolist (shift '(0 4 -4 1 -1))
+              (must! (= (tbi-call api s e shape a (tbi-addr (car tags) 65536)
+                                  b (tbi-addr (cadr tags) (fx+ 65536 shift))) -1)
+                     (cat "TBI overlap " (tbi-name e) " pair=" (str pair)
+                          " tags=" (str tags) " shift=" (str shift) " shape=" (str shape)))))
+          0))))
+  0)
+
+;; Disjoint retagged bases stay legal. Each operand takes each tag alone
+;; against real buffers, all operands move together, and the biquad state
+;; and coefficients also sit exactly adjacent under three different tags.
+(def- tbi-disjoint! ((api Api) (s Tbi)) -> i64 !ffi
+  (dotimes (e 4)
+    (must! (= (tbi-joint api e 1) 0) (cat "TBI disjoint joint " (tbi-name e)))
+    (dotimes (op (tbi-ops e))
+      (dotimes (tag 3)
+        (must! (= (tbi-call api s e 1 op (tbi-addr tag (fx+ 65536 (fx* op 131072))) -1 0) 0)
+               (cat "TBI disjoint " (tbi-name e) " operand=" (str op) " tag=" (str tag))))))
+  (must! (= (bank! api (tbi-addr 1 65536) (tbi-addr 2 131072) (tbi-addr 1 196608)
+                   (tbi-addr 2 196644) 196680 0 9) 0)
+         "TBI disjoint adjacent biquad state")
+  0)
+
+;; Read-only input and taps or coefficients may share memory under any tags.
+;; Empty work proves it directly; live work goes through the access probes.
+(def- tbi-read-read! ((api Api) (s Tbi)) -> i64 !ffi
+  (dolist (e '(0 1 2))
+    (dolist (tags (tbi-tag-pairs))
+      (dolist (shift '(0 4 -4 1 -1))
+        (must! (= (tbi-call api s e 1 1 (tbi-addr (car tags) 65536)
+                            (if (= e 2) 4 2) (tbi-addr (cadr tags) (fx+ 65536 shift))) 0)
+               (cat "TBI read-read empty " (tbi-name e) " tags=" (str tags)
+                    " shift=" (str shift))))))
+  0)
+
+;; A live synthetic span cannot be dereferenced safely, so acceptance is
+;; proved in a child: returning at all means validation refused the call,
+;; while SIGSEGV (11) means validation passed and the kernel reached memory.
+;; Core dumps are already off, and Memcheck skips these probes.
+(def- tbi-accepted! ((api Api) (s Tbi) (e i64) (joint bool) (a i64) (pa int)
+                      (b i64) (pb int) (label str)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (must! (not (= pid -1)) "TBI probe fork failed")
+    (if (= pid 0)
+      (progn (if joint (tbi-joint api e 2) (tbi-call api s e 2 a pa b pb))
+             (c-exit 91)
+             (error "_exit returned"))
+      (await! pid 11 label))))
+
+;; Live acceptance for every operand ending exactly at 2^56 under each tag,
+;; for jointly disjoint retagged operands, and for live read-read aliasing.
+(def- tbi-live-probes! ((api Api) (s Tbi)) -> i64 !ffi
+  (dotimes (e 4)
+    (tbi-accepted! api s e t -1 0 -1 0 (cat "TBI live disjoint joint " (tbi-name e)))
+    (dotimes (op (tbi-ops e))
+      (dotimes (tag 3)
+        (tbi-accepted! api s e nil op
+                       (tbi-addr tag (- 72057594037927936 (* 4 (tbi-words e 2 op))))
+                       -1 0
+                       (cat "TBI live exact 2^56 " (tbi-name e)
+                            " operand=" (str op) " tag=" (str tag))))))
+  (dolist (e '(0 1 2))
+    (dolist (tags (tbi-tag-pairs))
+      (dolist (shift '(0 4 -4 1 -1))
+        (tbi-accepted! api s e nil 1 (tbi-addr (car tags) 65536)
+                       (if (= e 2) 4 2) (tbi-addr (cadr tags) (fx+ 65536 shift))
+                       (cat "TBI read-read live " (tbi-name e) " tags=" (str tags)
+                            " shift=" (str shift))))))
+  0)
+
+;; Dimension caps make the largest declared spans 2^30 words, and a biquad
+;; product can reach 2^60 words. Both must meet 2^56 without the byte length
+;; or the product overflowing on the way to the comparison.
+(def- tbi-large! ((api Api) (s Tbi)) -> i64 !ffi
+  (let ((top 72057594037927936) (big 1073741824))
+    (dotimes (tag 3)
+      (dolist (e '(0 1))
+        (must! (and (= (dot! api (if (= e 0) (api-fir api) (api-xcorr api)) (tbi-o s)
+                             (tbi-addr tag (- top 4294967296)) (tbi-h s) big 0) 0)
+                    (= (dot! api (if (= e 0) (api-fir api) (api-xcorr api)) (tbi-o s)
+                             (tbi-addr tag (- top 4294967295)) (tbi-h s) big 0) -1))
+               (cat "TBI large dot span tag=" (str tag))))
+      (must! (and (= (bank! api (tbi-addr tag 65536) (tbi-addr tag 131072)
+                            (tbi-addr tag (- top 4294967296)) (tbi-addr tag 8589934592)
+                            (tbi-addr tag 12884901888) 0 big) 0)
+                  (= (bank! api (tbi-addr tag 65536) (tbi-addr tag 131072)
+                            (tbi-addr tag (- top 4294967295)) (tbi-addr tag 8589934592)
+                            (tbi-addr tag 12884901888) 0 big) -1)
+                  (= (bank! api (tbi-addr tag 65536) (tbi-addr tag 131072) (tbi-z1 s)
+                            (tbi-z2 s) (tbi-h s) big big) -1)
+                  (= (pre! api (tbi-o s) (tbi-addr tag (- top 4294967295)) big 0.5 0.0) -1))
+             (cat "TBI large bank and pre spans tag=" (str tag))))
+    0))
+
+;; The kernels promise unaligned memory, which element-sized offsets never
+;; prove. Byte offsets 1, 2, 3 and 5 put every operand off its natural
+;; alignment while the usual oracles check the answers.
+(def- unaligned! ((api Api)) -> i64 !ffi
+  (let* ((xb (buf 40)) (hb (buf 8)) (ob (buf 40)) (z1b (buf 16)) (z2b (buf 16)) (initial (buf 18))
+         (x (ffi-ptr-add xb 2)) (h (ffi-ptr-add hb 3)) (o (ffi-ptr-add ob 1))
+         (z1 (ffi-ptr-add z1b 3)) (z2 (ffi-ptr-add z2b 5)))
+    (fill! x 0 27 5 0.00591) (fill! h 0 3 110 0.000371)
+    (must! (= (dot! api (api-fir api) o x h 17 3) 0) "unaligned FIR status")
+    (close! (dot-gap o x h 0 15 3 t 0.0) "unaligned FIR")
+    (must! (= (dot! api (api-xcorr api) o x h 17 3) 0) "unaligned correlation status")
+    (close! (dot-gap o x h 0 15 3 nil 0.0) "unaligned correlation")
+    (must! (= (pre! api o x 17 0.5 -0.3125) 0) "unaligned pre-emphasis status")
+    (pre-exact! o x 17 0 0.5 -0.3125)
+    (coeffs! h) (fill! initial 0 18 81 0.001331)
+    (ffi-memcpy z1 initial 36) (ffi-memcpy z2 (at-ptr initial 9) 36)
+    (must! (= (bank! api o x z1 z2 h 3 9) 0) "unaligned biquad status")
+    (close! (bank-gap x o z1 z2 initial 0 9 27 0.0) "unaligned biquad")
+    (free-all! (list xb hb ob z1b z2b initial))))
+
+;; One dispatch mode of the AArch64 definitions: the full synthetic matrix,
+;; then real DSP on untagged buffers, covering the shape sweep, exact
+;; pre-emphasis, IEEE lanes, argument and end-overlap checks, and guarded
+;; pages. Untagged is the only live memory this host can offer the AArch64
+;; policy, and it proves the policy accepts ordinary kernel work.
+(def- tbi-mode! ((api Api) (arch str) (pg i64) (probes bool)) -> i64 (!io !ffi)
+  (no-core!)
+  (must! (= (call-c-fn (c-fn () -> i64) (api-has api)) 1) "TBI baseline SIMD capability")
+  (let ((s (make-tbi (buf 64) (buf 64) (buf 64) (buf 64) (buf 64))))
+    (fill! (tbi-x s) 0 64 5 0.00591) (coeffs! (tbi-h s))
+    (fill! (tbi-z1 s) 0 64 0 0.0) (fill! (tbi-z2 s) 0 64 0 0.0)
+    (put32! (tbi-o s) 0 -99.0) (put32! (tbi-z1 s) 0 -99.0) (put32! (tbi-z2 s) 0 -99.0)
+    (tbi-range! api)
+    (tbi-nulls! api s 0) (tbi-nulls! api s 1)
+    (tbi-endpoints! api s 1 0 0 "TBI empty exact 2^56 ")
+    (tbi-endpoints! api s 1 1 -1 "TBI empty crossing 2^56 ")
+    (tbi-large! api s) (tbi-disjoint! api s) (tbi-read-read! api s) (tbi-overlaps! api s 1)
+    (tbi-nulls! api s 2)
+    (tbi-endpoints! api s 2 1 -1 "TBI live crossing 2^56 ")
+    (tbi-overlaps! api s 2)
+    (if probes (tbi-live-probes! api s)
+      (print "[SKIP] TBI live access probes: Memcheck does not model synthetic-address faults"))
+    (must! (and (f64= (at32 (tbi-o s) 0) -99.0) (f64= (at32 (tbi-z1 s) 0) -99.0)
+                (f64= (at32 (tbi-z2 s) 0) -99.0))
+           "TBI refused or empty call wrote output or state")
+    (free-all! (list (tbi-o s) (tbi-x s) (tbi-h s) (tbi-z1 s) (tbi-z2 s))))
+  (let ((dims '(0 1 3 4 5 8 9 13 17 33 65)))
+    (sweep! api dims dims))
+  (pre-split! api) (ieee! api) (unaligned! api) (args! api) (end-overlaps! api nil) (end-overlaps! api t)
+  (guard-case! api pg 13 nil) (guard-case! api pg 15 t)
+  ;; FP flags and dispatch belong to the shared kernels, but the AArch64
+  ;; object should still prove them here rather than borrow the native arm.
+  (let ((mask (if (equal arch "x86-64-linux") 13 7)))
+    (cond
+      ((not probes) (print "[SKIP] TBI live FP traps: Memcheck does not model FP exception delivery"))
+      ((not (traps-supported? mask))
+       (print "[SKIP] TBI live FP traps: host does not support feenableexcept"))
+      (t (trap! api pg mask 0) (trap! api pg mask 1) (trap! api pg mask 2)
+         (dispatch-witness! api pg))))
+  0)
+
+;; Runs the AArch64 selector object in both dispatch modes, whatever mode the
+;; native arm selected.
+(def- tbi! ((wide Api) (scalar Api) (arch str) (probes bool)) -> i64 (!io !ffi)
+  (let ((pg (c-sysconf 30)))
+    (must! (>= pg 4096) "sysconf(_SC_PAGESIZE) failed")
+    (tbi-mode! wide arch pg probes)
+    (tbi-mode! scalar arch pg probes)
+    (print "[PASS] simd_v128_signal: TBI validation and DSP, SIMD and scalar")
+    0))
+
 ;; A timed operation owns all of its data; the state is reset for each bank call.
 (struct Timing (x i64) (h i64) (o i64) (z1 i64) (z2 i64) (initial i64) (ts i64)
                (width i64) (frames i64) (taps i64) (count i64) (reps i64) (op i64))
@@ -732,7 +1034,7 @@
       (must! (= (call-c-fn (c-fn (i64) -> i64) (api-init api) 0) 1) "init(0) must re-enable SIMD"))
     (must! (>= pg 4096) "sysconf(_SC_PAGESIZE) failed")
     (no-core!)
-    (sweep! api dims dims) (pre-split! api) (ieee! api)
+    (sweep! api dims dims) (pre-split! api) (ieee! api) (unaligned! api)
     (overlap! api) (wraps! api) (args! api) (end-overlaps! api nil) (end-overlaps! api t)
     (dotimes (i 21)
       (guard-case! api pg (fx+ i 1) nil)
@@ -757,6 +1059,8 @@
       (cond
         ((equal arm "memcheck") (exercise! wide arch t) (exercise! scalar arch t))
         ((equal arm "bench") (bench! wide scalar))
+        ((equal arm "tbi") (tbi! wide scalar arch t))
+        ((equal arm "tbi-memcheck") (tbi! wide scalar arch nil))
         ((equal arm "scalar") (exercise! scalar arch nil))
         ((equal arm "simd") (exercise! wide arch nil))
         (t (error (cat "unknown arm: " arm))))
@@ -770,11 +1074,16 @@
 ;; Single source of truth for both clean builds and function-scoped mutations.
 (def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_signal.als")
 
+;; The production selector for a target. Tests may name the AArch64 selector
+;; explicitly for the host target, which is the one deliberate mismatch.
+(def- selector ((target str)) -> str
+  (if (s/contains target "aarch64") "v128-sig-a64" "v128-sig-x64"))
+
 ;; Verifies the exact staged object independently, with no extern or static-mut allowances.
-(def- build! ((alien str) (verify str) (nm str) (src str) (target str) (opt str) (obj str)) -> i64 !exec
+(def- build! ((alien str) (verify str) (nm str) (src str) (target str) (defs str) (opt str) (obj str)) -> i64 !exec
   (let ((mir (cat obj ".mir")))
-    (step! (cat target " " opt " compile")
-      (sh/exec-cmd (list alien "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir"
+    (step! (cat target " " defs " " opt " compile")
+      (sh/exec-cmd (list alien "--file" src "--quoted-def" defs "--target" target opt "--allow-fp-simd" "--verify-ir"
                          "--ir-verify-bin" verify "--emit-mir" mir "--out-obj" obj) ""))
     (step! "independent strict verifier"
       (sh/exec-cmd (list verify "--air-file" mir "--obj-file" obj "--target" target "--strict-unpriv" "--allow-fp-simd") ""))
@@ -785,56 +1094,75 @@
   (step! "link signal" (sh/exec-cmd (list ld "-shared" "--no-undefined" "-z" "noexecstack" obj "-o" so) "")))
 
 ;; The replacement must occur exactly once in the named function, not file-wide.
-(def- mutate ((src str) (fn str) (old str) (new str)) -> str
-  (let* ((private (string-find src (cat "\n(def- " fn " ") 0))
-         (start (if (>= private 0) private (string-find src (cat "\n(def " fn " ") 0))))
+;; A scope names the quoted selector group first, because both address policies
+;; define the same helper names and a TBI fault must land in the AArch64 one.
+(def- mutate ((src str) (scope str) (fn str) (old str) (new str)) -> str
+  (let* ((from (if (equal scope "") 0 (string-find src (cat "\n(def " scope " ") 0)))
+         (private (string-find src (cat "\n(def- " fn " ") from))
+         (start (if (>= private 0) private (string-find src (cat "\n(def " fn " ") from))))
     (must! (>= start 0) (cat "missing mutation function " fn))
     (let* ((next (string-find src "\n(def" (fx+ start 1))) (end (if (< next 0) (len src) next))
            (body (sub src start end)) (parts (s/split-str body old)))
       (must! (= (len parts) 2) (cat "mutation anchor is not unique in " fn))
       (cat (sub src 0 start) (car parts) new (cadr parts) (sub src end (len src))))))
 
-;; The expected diagnostic must be a numerical oracle failure, not a compiler failure or signal.
-(struct Fault (name str) (fn str) (from str) (to str) (arm str) (why str))
+;; The expected diagnostic must be an oracle failure, not a compiler failure or signal.
+(struct Fault (name str) (scope str) (fn str) (from str) (to str) (arm str) (why str))
 
-;; Each change is confined to one function and changes a distinct numerical operation.
+;; Each change is confined to one function, in a named selector group when the
+;; function exists in both policies, and changes a distinct operation.
 (def- faults () -> (list Fault)
   (list
-    (make-fault "fir-direction" "v128_fir_valid_f32" "n k -1 mode" "n k 1 mode" "simd" "FIR n=")
-    (make-fault "xcorr-direction" "v128_xcorr_valid_f32" "n k 1 mode" "n k -1 mode" "simd" "correlation n=")
-    (make-fault "dot-scalar-acc" "signal-dot-scalar" "(f32+ sum" "(f32- sum" "scalar" "FIR n=")
-    (make-fault "dot-vector-acc" "signal-dot-wide" "(v128-f32x4-add sum" "(v128-f32x4-sub sum" "simd" "FIR n=")
-    (make-fault "dot-tail-tap" "signal-dot-wide" "m k first step i" "m k 0 1 i" "simd" "FIR n=")
-    (make-fault "bank-scalar-y" "signal-bank" "(f32+ (f32* b0 v)" "(f32- (f32* b0 v)" "scalar" "biquad ")
-    (make-fault "bank-vector-y" "signal-bank" "(v128-f32x4-add (v128-f32x4-mul vb0 v)" "(v128-f32x4-sub (v128-f32x4-mul vb0 v)" "simd" "biquad ")
-    (make-fault "bank-vector-z1" "signal-bank" "(v128-f32x4-mul vb1 v)" "(v128-f32x4-mul vb2 v)" "simd" "biquad ")
-    (make-fault "bank-vector-z2" "signal-bank" "(v128-f32x4-mul vb2 v)" "(v128-f32x4-mul vb1 v)" "simd" "biquad ")
-    (make-fault "pre-false-tie" "signal-pre-fused" "(bits->f64 (+ bits step))" "(bits->f64 bits)" "scalar" "pre-emphasis must not double round")
-    (make-fault "pre-negative-tie" "signal-pre-fused" "(= sum-neg err-neg)" "(= 0 err-neg)" "scalar" "pre-emphasis negative false tie")
-    (make-fault "pre-subnormal-tie" "signal-pre-fused" "(>= exp -150)" "(>= exp -126)" "scalar" "pre-emphasis subnormal false tie")
-    (make-fault "pre-inexact-scale" "signal-pre-wide"
+    (make-fault "fir-direction" "" "v128_fir_valid_f32" "n k -1 mode" "n k 1 mode" "simd" "FIR n=")
+    (make-fault "xcorr-direction" "" "v128_xcorr_valid_f32" "n k 1 mode" "n k -1 mode" "simd" "correlation n=")
+    (make-fault "dot-scalar-acc" "" "signal-dot-scalar" "(f32+ sum" "(f32- sum" "scalar" "FIR n=")
+    (make-fault "dot-vector-acc" "" "signal-dot-wide" "(v128-f32x4-add sum" "(v128-f32x4-sub sum" "simd" "FIR n=")
+    (make-fault "dot-tail-tap" "" "signal-dot-wide" "m k first step i" "m k 0 1 i" "simd" "FIR n=")
+    (make-fault "bank-scalar-y" "" "signal-bank" "(f32+ (f32* b0 v)" "(f32- (f32* b0 v)" "scalar" "biquad ")
+    (make-fault "bank-vector-y" "" "signal-bank" "(v128-f32x4-add (v128-f32x4-mul vb0 v)" "(v128-f32x4-sub (v128-f32x4-mul vb0 v)" "simd" "biquad ")
+    (make-fault "bank-vector-z1" "" "signal-bank" "(v128-f32x4-mul vb1 v)" "(v128-f32x4-mul vb2 v)" "simd" "biquad ")
+    (make-fault "bank-vector-z2" "" "signal-bank" "(v128-f32x4-mul vb2 v)" "(v128-f32x4-mul vb1 v)" "simd" "biquad ")
+    (make-fault "pre-false-tie" "" "signal-pre-fused" "(bits->f64 (+ bits step))" "(bits->f64 bits)" "scalar" "pre-emphasis must not double round")
+    (make-fault "pre-negative-tie" "" "signal-pre-fused" "(= sum-neg err-neg)" "(= 0 err-neg)" "scalar" "pre-emphasis negative false tie")
+    (make-fault "pre-subnormal-tie" "" "signal-pre-fused" "(>= exp -150)" "(>= exp -126)" "scalar" "pre-emphasis subnormal false tie")
+    (make-fault "pre-inexact-scale" "" "signal-pre-wide"
       "(call-leaf signal-pre-scalar out x i (+ i 4) d (load-f32 x (- i 1)))"
       "(put-v128-f32! out i (v128-f32x4-add (load-v128-f32 x i) (v128-f32x4-mul scale last)))"
       "simd" "pre-emphasis lower bound at")
-    (make-fault "pre-history" "signal-pre-wide" "(load-v128-f32 x (- i 1))" "(load-v128-f32 x i)" "simd" "pre-emphasis split bits")))
+    (make-fault "pre-history" "" "signal-pre-wide" "(load-v128-f32 x (- i 1))" "(load-v128-f32 x i)" "simd" "pre-emphasis split bits")
+    ;; AArch64 policy only: untagging, empty null, and both sides of 2^56 for
+    ;; the byte ranges and for the word spans every kernel operand passes.
+    (make-fault "tbi-range-null" "v128-sig-a64-addr" "signal-wraps" "(= x 0)" "(and (= x 0) (!= bytes 0))" "tbi" "TBI range tagged null")
+    (make-fault "tbi-range-exact" "v128-sig-a64-addr" "signal-wraps" "0x0100000000000000" "0x00ffffffffffffff" "tbi" "TBI range exact 2^56")
+    (make-fault "tbi-range-cross" "v128-sig-a64-addr" "signal-wraps" "0x0100000000000000" "0x0100000000000001" "tbi" "TBI range crossing 2^56")
+    (make-fault "tbi-overlap-untag" "v128-sig-a64-addr" "signal-intersects" "(bit-and b 0x00ffffffffffffff)" "b" "tbi" "TBI range overlap")
+    (make-fault "tbi-words-untag" "v128-sig-a64-addr" "signal-words-wrap" "(bit-and base 0x00ffffffffffffff)" "base" "tbi" "TBI empty tagged null")
+    (make-fault "tbi-empty-null" "v128-sig-a64-addr" "signal-words-wrap" "(= x 0)" "(and (= x 0) (!= words 0))" "tbi" "TBI empty tagged null")
+    (make-fault "tbi-words-exact" "v128-sig-a64-addr" "signal-words-wrap" "0x0100000000000000" "0x00ffffffffffffff" "tbi" "TBI empty exact 2^56")
+    (make-fault "tbi-words-cross" "v128-sig-a64-addr" "signal-words-wrap" "0x0100000000000000" "0x0100000000000001" "tbi" "TBI empty crossing 2^56")))
 
 ;; Builds a verified mutation in scratch and asserts an exact behavioral verdict.
 (def- fault! ((f Fault) (src str) (tools (tuple str str str str str)) (self str) (arch str) (dir str) (clean str)) -> i64 (!io !fs !exec)
-  (let* ((name (fault-name f)) (noop (equal name "noop")) (base (cat dir "/" name))
+  (let* ((name (fault-name f)) (noop (or (equal name "noop") (equal name "tbi-noop")))
+         (base (cat dir "/" name))
          (als (cat base ".als")) (obj (cat base ".o")) (so (cat base ".so")))
     (write-file als (if noop (cat src "\n;; Mutation control: no change to compiled code.\n")
-                     (mutate src (fault-fn f) (fault-from f) (fault-to f))))
-    (build! (at tools 0) (at tools 1) (at tools 2) als arch "-Os" obj)
+                     (mutate src (fault-scope f) (fault-fn f) (fault-from f) (fault-to f))))
+    (build! (at tools 0) (at tools 1) (at tools 2) als arch
+            (if (equal (fault-arm f) "tbi") "v128-sig-a64" (selector arch)) "-Os" obj)
     (must! (= (at (sh/exec-cmd (list (at tools 4) "-s" clean obj) "") 0) (if noop 0 1))
            (cat name " object identity"))
     (link! (at tools 3) obj so)
     (let* ((r (sh/exec-cmd (list self "--child" so arch (fault-arm f)) ""))
            (text (cat (at r 1) (at r 2))))
-      (must! (if noop (and (= (at r 0) 0) (s/contains text "[PASS] simd_v128_signal: SIMD"))
+      (must! (if noop (and (= (at r 0) 0)
+                           (s/contains text (if (equal (fault-arm f) "tbi")
+                                              "[PASS] simd_v128_signal: TBI"
+                                              "[PASS] simd_v128_signal: SIMD")))
                (and (= (at r 0) 1) (s/contains text (cat "simd_v128_signal: " (fault-why f)))
                     (not (s/contains text "[PASS] simd_v128_signal:"))))
              (cat "mutation verdict " name ": " (str (at r 0)) " " text))
-      (print (cat "[PASS] " name (if noop " survived" " caught by numerical oracle")))
+      (print (cat "[PASS] " name (if noop " survived" " caught")))
       0)))
 
 ;; No two non-noop faults may have identical object bytes.
@@ -848,21 +1176,37 @@
       (distinct-faults! cmp dir (cdr fs)))))
 
 ;; Matrix and native suite in a private temp directory. No environment changes in the parent.
+;; Each matrix target takes its matching selector, an omitted selector must
+;; fail, and the AArch64 selector then runs on this host target in both modes.
 (def- suite! ((self str) (arch str) (tools (tuple str str str str str)) (dir str)) -> i64 (!io !exec !fs !fs-ro !ffi)
-  (let ((src (kernel-path)) (obj (cat dir "/" arch "-Os.o")) (so (cat dir "/signal.so")))
+  (let ((src (kernel-path)) (obj (cat dir "/" arch "-Os.o")) (so (cat dir "/signal.so"))
+        (tbi-obj (cat dir "/tbi.o")) (tbi-so (cat dir "/tbi.so")))
     (dolist (target '("x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-none"))
       (dolist (opt '("-O1" "-O2" "-Os"))
-        (build! (at tools 0) (at tools 1) (at tools 2) src target opt (cat dir "/" target opt ".o"))))
+        (build! (at tools 0) (at tools 1) (at tools 2) src target (selector target) opt
+                (cat dir "/" target opt ".o"))))
     (print "[PASS] 12/12 verified objects, no undefined symbols")
+    (let ((r (sh/exec-cmd (list (at tools 0) "--file" src "--target" arch "-Os" "--allow-fp-simd"
+                                "--verify-ir" "--ir-verify-bin" (at tools 1)
+                                "--out-obj" (cat dir "/nosel.o")) "")))
+      (must! (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "zero leaf definitions"))
+             "omitted selector must fail closed"))
+    (print "[PASS] omitted selector refused")
     (link! (at tools 3) obj so)
     (let ((arm (if (equal (sh/getenv-or "ALIEN_NO_SIMD" "") "1") "scalar" "simd")))
       (print (s/trim (step! arm (sh/exec-cmd (list self "--child" so arch arm) "")))))
+    (build! (at tools 0) (at tools 1) (at tools 2) src arch "v128-sig-a64" "-Os" tbi-obj)
+    (link! (at tools 3) tbi-obj tbi-so)
+    (print (s/trim (step! "tbi" (sh/exec-cmd (list self "--child" tbi-so arch "tbi") ""))))
     (if (equal (sh/getenv-or "ALIEN_V128_SIGNAL_FAULTS" "") "1")
       (let ((source (read-file src)) (fs (faults)))
-        (dolist (f fs) (fault! f source tools self arch dir obj))
+        (dolist (f fs)
+          (fault! f source tools self arch dir (if (equal (fault-arm f) "tbi") tbi-obj obj)))
         (distinct-faults! (at tools 4) dir fs)
-        (fault! (make-fault "noop" "" "" "" "simd" "") source tools self arch dir obj)
-        (print (cat "[PASS] " (str (len fs)) "/" (str (len fs)) " numerical faults caught; noop survived"))) nil)
+        (fault! (make-fault "noop" "" "" "" "" "simd" "") source tools self arch dir obj)
+        (fault! (make-fault "tbi-noop" "" "" "" "" "tbi" "") source tools self arch dir tbi-obj)
+        (print (cat "[PASS] " (str (len fs)) "/" (str (len fs))
+                    " byte-distinct faults caught; both comment-only noops survived"))) nil)
     (if (equal (sh/getenv-or "ALIEN_V128_SIGNAL_BENCH" "") "1")
       (child! so arch "bench") 0)))
 
@@ -886,4 +1230,4 @@
     (match (cdr argv)
       ((list "--child" so arch arm) (child! so arch arm))
       (nil (parent! (car argv)))
-      (_ (error "usage: test_simd_v128_signal [--child library target {simd|scalar|memcheck|bench}]")))))
+      (_ (error "usage: test_simd_v128_signal [--child library target {simd|scalar|tbi|tbi-memcheck|memcheck|bench}]")))))
