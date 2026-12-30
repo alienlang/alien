@@ -80,13 +80,24 @@
 (def- core-c-sources () -> (list str)
   (list "am_runtime.c"))
 
+;; The core headers and Typed Alien-S leaves that exist under dir, in sorted order. Discovering them
+;; keeps the freshness signature honest when helpers move between headers or a header goes away: the
+;; file list itself is part of the hashed bytes, so an added, removed or edited input stales the GIF.
+(def- core-extra-loop ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) (reverse acc)
+    (let ((nm (car names)))
+      (core-extra-loop dir (cdr names)
+        (if (and (or (s/ends-with nm ".h") (s/ends-with nm ".als")) (sh/file-p (cat dir "/" nm)))
+          (cons nm acc) acc)))))
+
 ;; C build inputs remain in the freshness signature; Alien values come from the transitive touch.proto_ids import.
-(def- core-extra-files () -> (list str)
-  (list "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
-        "am_codec_leaf_s.als" "am_layouts.als" "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
-        "am_reload_s.als" "am_reload_leaf_s.als"
-        "am_mem.h" "am_protocol.h" "am_rt_leaf_s.als" "am_runtime_leaf_s.als"
-        "am_runtime.h" "am_vm_leaf_s.als"))
+;; The runtime header must be among them, so a wrong or empty directory fails closed instead of hashing less.
+(def- core-extra-files ((root str)) -> (list str) !fs-ro
+  (let* ((dir (cat root "/ext/touch/core"))
+         (names (core-extra-loop dir (s/sort-strings (sys-readdir dir)) nil)))
+    (need (not (null (member "am_runtime.h" names)))
+          (cat "no core runtime header under " dir))
+    names))
 
 ;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.
 (def- font-input-files () -> (list str)
@@ -208,7 +219,7 @@
          (lib-paths (discover-lib-dfs root (list ren-rel) (map) nil))
          (_lp (need (fx>= (len lib-paths) 10) "transitive lib import discovery returned too few files"))
          (lib-bytes (join-dir-files root lib-paths (strbuf-new 1048576)))
-         (core-all (append (core-c-sources) (core-extra-files)))
+         (core-all (append (core-c-sources) (core-extra-files root)))
          (core-bytes (cat (join-dir-files (cat root "/ext/touch/core") core-all (strbuf-new 524288))
                           (join-dir-files root (list "lib/touch/am_core_leaf_s.aln") (strbuf-new 32768))))
          (ah12 (sub (s/bytes-to-hex (sha256 app-bytes)) 0 12))

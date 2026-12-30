@@ -242,12 +242,20 @@
 (def- includes ((names (list str))) -> (list str)
   (if (null names) nil (cons "-include" (cons (car names) (includes (cdr names))))))
 
-;; Keep standalone Phase 0 and animation checks independent of the full runtime includes.
-(def- headers ((phase sym)) -> (list str)
-  (includes
-    (cond ((eq phase 'phase0) '("am_aot_rt.h" "am_arena.h")) ((eq phase 'anim) '("am_anim.h"))
-          (t '("am_aot_rt.h" "am_arena.h" "am_runtime.h" "am_layout_v2.h" "am_primitives.h"
-               "am_ios_reconciler.h" "am_anim.h")))))
+;; Phase 0 puts am_aot_rt.h first, because emitted AOT C includes it alone and a fold that breaks that
+;; property has to fail here. am_runtime.h then carries the memory and arena declarations in whatever
+;; files they live, so no check names them. Animation stays standalone, and a missing runtime header
+;; fails closed instead of quietly checking less.
+(def- headers ((phase sym)) -> (list str) !fs-ro
+  (cond
+    ((eq phase 'anim) (includes '("am_anim.h")))
+    ((sh/file-p "ext/touch/core/am_runtime.h")
+     (includes
+       (if (eq phase 'phase0)
+         '("am_aot_rt.h" "am_runtime.h")
+         '("am_aot_rt.h" "am_runtime.h" "am_layout_v2.h" "am_primitives.h"
+           "am_ios_reconciler.h" "am_anim.h"))))
+    (t (error "ext/touch/core/am_runtime.h not found"))))
 
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
 (def- drift-rows ((phase sym) (bits i64)) -> (list any)

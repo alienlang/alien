@@ -61,8 +61,25 @@
         (chk (and (car pr) (fx= val want))
              (cat "am_protocol.h mismatch " cname ": got=" (str val) " want=" (str want)))))))
 
+;; The active 2^58 bounds, straight from the preprocessor over am_runtime.h and the chain below it. The
+;; compiler removes comments and normalizes the spelling of a definition, so an old value left in a
+;; comment can't cover for a wrong one, wherever the bounds live. No C source is written here.
+(def- mob-bounds () -> i64 (!io !fs-ro !exec)
+  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] active AM_I_MOB bounds: clang or cc not found") 0)
+      (let* ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
+                                   "-include" "am_runtime.h" "-dM" "-E" "-x" "c" "/dev/null") ""))
+             (lines (s/split-lines (at r 1))))
+        (if (not (fx= (at r 0) 0))
+          (chk nil (cat "preprocessing am_runtime.h for the AM_I_MOB bounds:\n" (at r 2)))
+          (fx+ (chk (not (null (member "#define AM_I_MOB_MIN (-INT64_C(288230376151711744))" lines)))
+                    "the active AM_I_MOB_MIN is -2^58")
+               (chk (not (null (member "#define AM_I_MOB_MAX ( INT64_C(288230376151711743))" lines)))
+                    "the active AM_I_MOB_MAX is 2^58 - 1")))))))
+
 ;; touch.proto_ids owns the values. Keep this independent C mirror parity test while the header ships.
-(def- test-protocol-constants () -> i64 (!io !fs-ro)
+(def- test-protocol-constants () -> i64 (!io !fs-ro !exec)
   (let* ((hdr (read-file "ext/touch/core/am_protocol.h"))
          (checks
            (list
@@ -120,16 +137,12 @@
              (cons "AM_PROP_NATIVE_KIND" (p/AM-PROP-NATIVE-KIND))
              (cons "AM_PROP_NATIVE_CONFIG" (p/AM-PROP-NATIVE-CONFIG))
              (cons "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT))
-             (cons "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION))))
-         (mem-hdr (read-file "ext/touch/core/am_mem.h")))
+             (cons "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION)))))
     (fx+ (check-c-const-loop hdr checks
                              (chk (fx= (len checks) 55) "exact 55 protocol constant checks"))
-         (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MIN (-INT64_C(288230376151711744))")
-                   "am_mem.h defines AM_I_MOB_MIN == -2^58")
-              (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MAX ( INT64_C(288230376151711743))")
-                        "am_mem.h defines AM_I_MOB_MAX == 2^58 - 1")
-                   (fx+ (chk (fx= (p/AM-I-MOB-MIN) -288230376151711744) "AM-I-MOB-MIN == -2^58")
-                        (chk (fx= (p/AM-I-MOB-MAX) 288230376151711743) "AM-I-MOB-MAX == 2^58 - 1")))))))
+         (fx+ (mob-bounds)
+              (fx+ (chk (fx= (p/AM-I-MOB-MIN) -288230376151711744) "AM-I-MOB-MIN == -2^58")
+                   (chk (fx= (p/AM-I-MOB-MAX) 288230376151711743) "AM-I-MOB-MAX == 2^58 - 1"))))))
 
 ;; Fold check-c-const over a list of (cname . expected-value) pairs.
 (def- check-c-const-loop ((hdr str) (xs (list (pair str i64))) (fails i64)) -> i64 !io
@@ -721,7 +734,7 @@
          (fx+ (fx+ f-nav f-div) (fx+ f-bnd (fx+ f-gray f-chan))))))
 
 ;; Entrypoint executing all protocol, icon, chrome, slider, and WCAG checks.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((fails (fx+ (fx+ (test-protocol-constants) (chk (c-abi/check-metadata) "Clang metadata integer and delimiter parsing"))
                     (fx+ (test-icons-cross-check)
                          (fx+ (test-chrome-roles)

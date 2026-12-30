@@ -104,7 +104,10 @@
 ;; in the tree: the compiler emits the inline helpers as exported functions
 ;; from an empty input, and objcopy prefixes every symbol so one link carries
 ;; both the C helpers (c_*) and the Typed Alien-S adapters. The freestanding
-;; object keeps the am_mem.h byte loop; the hosted one takes the builtin path.
+;; object keeps the byte loop of the memory helpers; the hosted one takes the
+;; builtin path. am_runtime.h is the only forced include, because the core
+;; header chain below it owns the memory, protocol, AOT and arena helpers in
+;; whatever files they live, and it adds only its own tree accessors.
 (def- build-c-helpers ((clang str) (dir str) (free bool)) -> (? str) (!io !exec !fs !fs-ro)
   (let* ((tag (if free "freestanding" "hosted"))
          (raw (cat dir (if free "/c-helpers-free-raw.o" "/c-helpers-raw.o")))
@@ -115,7 +118,7 @@
          (c1 (run (cat "Phase 0 C helpers compile (" tag ")")
                  (append compile-flags
                    (list "-Dstatic=" "-Dinline=" "-Iext/touch/core"
-                         "-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_mem.h"
+                         "-include" "am_runtime.h"
                          "-x" "c" "-c" "/dev/null" "-o" raw))))
          (tool (if (= c1 0) (find-objcopy clang) nil)))
     (cond ((not (= c1 0)) nil)
@@ -179,7 +182,7 @@
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
                (t 1)))
          ;; Run the same cases with the C helpers compiled freestanding (-ffreestanding makes __STDC_HOSTED__ 0,
-         ;; and -fno-builtin keeps the loops): the hosted build above takes the am_mem.h compiler-builtin path, so
+         ;; and -fno-builtin keeps the loops): the hosted build above takes the compiler-builtin path of the memory helpers, so
          ;; only this leg exercises the real freestanding byte loops. The direct am_memset, am_memcpy and
          ;; am_memmove cases reach them, because the arena cases call the Typed Alien-S adapters in both legs.
          (free-bin (cat dir "/phase0-c-free"))

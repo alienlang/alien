@@ -24,12 +24,14 @@
     obj))
 
 ;; The contracts call the real C helpers too; build them from the headers alone
-;; next to the other objects, using the same objcopy as the Phase 0 suite.
+;; next to the other objects, using the same objcopy as the Phase 0 suite. The
+;; one forced include is am_runtime.h, whose chain owns the memory, protocol,
+;; AOT and arena helpers in whatever files they live.
 (def- c-helpers ((dir str) (cc str)) -> str (!fs-ro !exec)
   (let* ((raw (cat dir "/c-helpers-raw.o")) (pref (cat dir "/c-helpers-pref.o")) (out (cat dir "/c-helpers.o"))
          (objcopy (or (find-objcopy cc) (error "objcopy is required for this port gate"))))
     (must (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Dstatic=" "-Dinline=" "-Iext/touch/core"
-                   "-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_mem.h"
+                   "-include" "am_runtime.h"
                    "-x" "c" "-c" "/dev/null" "-o" raw))
     (must (list objcopy "--prefix-symbols=c_" raw pref))
     (must (list objcopy "--redefine-sym" "c_am_codec_s_sha256=am_codec_s_sha256"

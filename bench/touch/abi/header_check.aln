@@ -196,11 +196,13 @@
          (fail-msg diag (cat "record size mismatch for " label ": expected sizeof=" (str size))))
         (t (all-present-diag ls fields (cat "record field " label) diag)))))
 
-  ;; Force the same declarations as the former adapter into an empty translation unit.
+  ;; Force the same declarations as the former adapter into an empty translation unit. am_runtime.h comes
+  ;; first and alone carries its chain, because that chain owns the memory, protocol, AOT and arena
+  ;; declarations in whatever files they live, and no header below it has to stand on its own.
   (def- headers ((flags (list str))) -> (list str)
     (if (member "-DAM_TEST_ONLY_ANIM" flags)
       '("-include" "am_anim.h")
-      (append '("-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_runtime.h"
+      (append '("-include" "am_runtime.h"
                 "-include" "am_layout_v2.h" "-include" "am_primitives.h")
         (if (member "-DAM_TEST_WITH_IOS" flags) '("-include" "am_ios_reconciler.h") nil)
         (if (member "-DAM_TEST_WITH_POSIX" flags) '("-D_GNU_SOURCE" "-include" "time.h") '("-D_POSIX_C_SOURCE=200809L")))))

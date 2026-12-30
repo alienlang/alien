@@ -125,16 +125,33 @@
 ;; What only the current runtime prints: the original never left a full table.
 (def- current-trace () -> str "full tables: 0 0 no slot\nequal IDs: built 0, node 1\n")
 
-;; Historical C build inputs, not sources of Alien values. Keep the old header with the old C runtime for trace parity.
-(def- old-header-names () -> (list str)
-  (list "am_runtime.h" "am_val.h" "am_arena.h" "am_aot_rt.h" "am_bc_spec.h" "am_protocol.h" "am_mem.h" "am_rt_gc.h" "am_rt_slab.h"))
+;; The header names among the paths a revision lists under the core directory.
+(def- old-header-names-loop ((paths (list str)) (acc (list str))) -> (list str)
+  (if (null paths) (reverse acc)
+    (old-header-names-loop (cdr paths)
+      (if (s/ends-with (car paths) ".h") (cons (sh/basename (car paths)) acc) acc))))
 
-;; Copy headers of a revision to a directory. The original runtime uses its own, two of which have left the tree.
-(def- old-headers ((base str) (dir str) (names (list str))) -> str (!fs !exec)
+;; Historical C build inputs, not sources of Alien values. The revision itself names its headers, because
+;; the old runtime must keep the exact set it shipped with, whatever the current tree still holds. The
+;; runtime header must be there, and the compiler still fails closed on any declaration they don't carry.
+(def- old-header-names ((base str)) -> (list str) !exec
+  (let* ((listed (run-ok "list historical headers"
+                   (list "git" "ls-tree" "--name-only" base "ext/touch/core/")))
+         (names (old-header-names-loop (s/split-lines listed) nil)))
+    (if (null (member "am_runtime.h" names))
+      (error (cat "no core runtime header at " base))
+      names)))
+
+;; Copy every header of a revision to a directory. The original runtime uses its own, some of which have left the tree.
+(def- copy-old-headers ((base str) (dir str) (names (list str))) -> str (!fs !exec)
   (if (null names) dir
     (progn
       (write-file (cat dir "/" (car names)) (run-ok "read historical headers" (list "git" "show" (cat base ":ext/touch/core/" (car names)))))
-      (old-headers base dir (cdr names)))))
+      (copy-old-headers base dir (cdr names)))))
+
+;; The headers of a revision, copied to a directory under the names that revision gave them.
+(def- old-headers ((base str) (dir str)) -> str (!fs !exec)
+  (copy-old-headers base dir (old-header-names base)))
 
 ;; The paths other than one.
 (def- without ((paths (list str)) (path str)) -> (list str)
@@ -173,7 +190,7 @@
          (hdr (cat dir "/original_vm_headers")) (obj (cat dir "/original_vm.o"))
          (leaf-src (cat dir "/original_vm_leaf.als")) (leaf (cat dir "/original_vm_leaf.o"))
          (_ (sh/mkdir-p hdr))
-         (_hdr (old-headers base hdr (list "am_runtime.h" "am_arena.h" "am_aot_rt.h" "am_protocol.h" "am_mem.h")))
+         (_hdr (old-headers base hdr))
          (vm (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-I" hdr) (append defs (list "-x" "c" "-c" "-" "-o" obj)))
                           (run-ok "read the last am_vm.c" (list "git" "show" (cat core "am_vm.c"))))))
     (if (not (= (at vm 0) 0)) (error (cat "compile the last am_vm.c:\n" (at vm 2))))
@@ -202,7 +219,7 @@
         (build-leaf host "-O2" src obj nil)
         (build-leaf host "-O2" layout-src layout nil)
         (sh/mkdir-p headers)
-        (old-headers base headers (old-header-names))
+        (old-headers base headers)
         (print (cat "[INFO] Building the historical C runtime and reconciler from " base))
         (run-ok "historical C runtime"
           (build-probe cc "-O2" dir (cons (cat "-I" headers) defs)
