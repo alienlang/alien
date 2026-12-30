@@ -4,6 +4,9 @@
 ;;; every rel, including a second rel, counts toward rel-count/required-rel.
 ;;; RFC 8187 permits other registered charsets, but this codec accepts only
 ;;; UTF-8 and ISO-8859-1: title*=windows-1252''x is refused with -11.
+;;; An ext-value language is empty, or subtags of 1 to 8 letters or digits
+;;; joined by single hyphens, with letters only in the first subtag. The check
+;;; covers shape, not the language registry.
 ;;; Pure zero-import, fixnum-only O(n) scans, O(1) stack and storage.
 ;;; Bounds/config checks precede subtraction and every byte load. Limits are
 ;;; nonnegative fixnums; max-params is total across the field (per iterator call
@@ -66,6 +69,9 @@
   (def- ws? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
   ;; Fold only ASCII letters, leaving all punctuation and value bytes alone.
   (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+  ;; ASCII letters are the only bytes allowed in a first language subtag.
+  (def- alpha? ((c i64)) -> bool
+    (u64<= (fx- (lower c) 97) 25))
   ;; ASCII letters/digits are shared by token, attr-char and language.
   (def- alnum? ((c i64)) -> bool
     (or (and (fx>= c 48) (fx<= c 57))
@@ -140,11 +146,17 @@
     (decreases (fx- e i))
     (if (and (fx< i e) (not (fx= (u8-vec-ref b i) 39)))
       (charset-end b (fx+ i 1) e) i))
-  ;; Language accepts the RFC 5646 lexical alphabet; empty language is valid.
-  (def- lang-end ((b &u8-vec) (i i64) (e i64)) -> i64
+  ;; Scan an empty language or 1..8-byte subtags joined by single hyphens.
+  ;; Returns the closing apostrophe, or -1 minus the first bad offset.
+  (def- lang-scan ((b &u8-vec) (i i64) (e i64) (n i64) (first bool)) -> i64
     (decreases (fx- e i))
-    (if (and (fx< i e) (or (alnum? (u8-vec-ref b i)) (fx= (u8-vec-ref b i) 45)))
-      (lang-end b (fx+ i 1) e) i))
+    (if (fx>= i e) (fx- -1 i)
+      (let ((c (u8-vec-ref b i)))
+        (cond ((fx= c 39) (if (or first (fx> n 0)) i (fx- -1 i)))
+              ((and (fx= c 45) (fx> n 0)) (lang-scan b (fx+ i 1) e 0 nil))
+              ((and (fx< n 8) (if first (alpha? c) (alnum? c)))
+               (lang-scan b (fx+ i 1) e (fx+ n 1) first))
+              (t (fx- -1 i))))))
   ;; Percent-encoded ext-value bytes are opaque, not decoded or UTF-8 repaired.
   (def- ext-end ((b &u8-vec) (i i64) (e i64)) -> i64
     (decreases (fx- e i))
@@ -157,8 +169,8 @@
     (let ((a (charset-end b s e)))
       (cond ((not (or (same b s a "utf-8" 0) (same b s a "iso-8859-1" 0))) s)
             ((fx>= a e) a)
-            (t (let ((l (lang-end b (fx+ a 1) e)))
-                 (if (or (fx>= l e) (not (fx= (u8-vec-ref b l) 39))) l
+            (t (let ((l (lang-scan b (fx+ a 1) e 0 t)))
+                 (if (fx< l 0) (fx- -1 l)
                    (let ((v (ext-end b (fx+ l 1) e))) (if (fx= v e) -1 v))))))))
 
   ;; Choose final meta fields; failures never expose partial success counters.

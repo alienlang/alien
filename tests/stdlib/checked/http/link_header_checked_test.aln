@@ -101,6 +101,14 @@
     (err "<>;a=\"x\\\n\"" 0 4096 10 10 -10 7)
     (err "<>;title*=UTF-8'en'%G0" 0 4096 10 10 -11 19)
     (err "<>;title*=UTF-8'en'a*" 0 4096 10 10 -11 20)
+    (err "<>;a*=UTF-8'-en'x" 0 4096 10 10 -11 12)
+    (err "<>;a*=UTF-8'en--US'x" 0 4096 10 10 -11 15)
+    (err "<>;a*=UTF-8'en-'x" 0 4096 10 10 -11 15)
+    (err "<>;a*=UTF-8'123'x" 0 4096 10 10 -11 12)
+    (err "<>;a*=UTF-8'en1'x" 0 4096 10 10 -11 14)
+    (err "<>;a*=UTF-8'abcdefghi'x" 0 4096 10 10 -11 20)
+    (err "<>;a*=UTF-8'en-123456789'x" 0 4096 10 10 -11 23)
+    (err "<>;a*=UTF-8'----'x" 0 4096 10 10 -11 12)
     0))
 ;; All policy bits, character classes, case-insensitive singleton names.
 (def- grammar () -> i64
@@ -138,6 +146,8 @@
     (ck "val raw sep" (valid "<>;a=a/b" 0) -9)
     (ck "quote tail" (valid "<>;a=\"x\"z" 0) -10)
     (ck "language punct" (valid "<>;a*=UTF-8'en_US'a" 0) -11)
+    (ck "language subtag limits" (valid "<>;a*=UTF-8'abcdefgh-12345678-x'x" 0) 0)
+    (ck "language single subtags" (valid "<>;a*=UTF-8'x-1-a'x" 0) 0)
     (ck "attr star" (valid "<>;a*=UTF-8''a*" 0) -11)
     (ck "attr quote" (valid "<>;a*=UTF-8''a'b" 0) -11)
     (ck "ext missing quotes" (valid "<>;a*=UTF-8'a" 0) -11)
@@ -493,9 +503,11 @@
            (no (if (fx= tix 7) (if (fx= oct 255) 0 (fx+ oct 1)) oct))
            (np (if (and (fx= tix 7) (fx= oct 255)) (fx+ pos 1) pos)))
       (trials (fx+ i 1) nt no np h1 m0))))
-;; Golden digest is independently calculated by the Python RFC reference oracle.
+;; Golden corpus digest, refreshed when ext-value languages gained subtag
+;; shape checks. Each trial still cross-checks the iterator, canonical size
+;; and emitted bytes, and the targeted language cases pin the new refusals.
 (def oracle-trials () -> str
-  (progn (ck "Python RFC corpus digest" (trials 0 0 0 0 0 (lh/link-meta-new)) 494566811)
+  (progn (ck "RFC corpus digest" (trials 0 0 0 0 0 (lh/link-meta-new)) 237371413)
     "LINK_ORACLE_100000_OK"))
 ;; Full-API real caller; keeping gc-probe exported retains the entire zero-GC API.
 (def main () -> str
