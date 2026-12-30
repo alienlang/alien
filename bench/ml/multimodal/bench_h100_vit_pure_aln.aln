@@ -75,7 +75,7 @@
          (kl4 (load-k! sess kl3 "k_vit_h100_ln_bwd_red3_f32" bc-ptx 64 0))
          (kf0 (load-k! sess kl4 "k_vit_h100_attn_fwd_f32" fa-ptx 128 52224))
          (kf1 (load-k! sess kf0 "k_vit_h100_attn_delta_f32" fa-ptx 128 0))
-         (kf2 (load-k! sess kf1 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 104960))
+         (kf2 (load-k! sess kf1 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 (if is90 104960 70144)))
          (kf3 (load-k! sess kf2 "k_vit_h100_attn_reduce_dq_f32" fa-ptx 192 0)))
     (if is90
       (let* ((f-ptx (str (must (vptx/vit-h100-emit-sm90-ptx) "emit-sm90-fwd")))
@@ -143,7 +143,7 @@
        (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_f32") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
                (list (list "r" "f32" att) (list "r" "f32" datt) (list "w" "f32" delta) (list "s" "i32" b)))
              "launch:attn_delta_f32")
-       (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_5mm_f32") (list 4 (fx* b 12)) '(128) 104960 nil
+       (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_5mm_f32") (list 4 (fx* b 12)) '(128) (if (get ks "is90") 104960 70144) nil
                (list (list "r" "f32" qkv) (list "r" "f32" datt) (list "r" "f32" lse)
                      (list "r" "f32" delta) (list "w" "f32" dqkv) (list "w" "f32" awork) (list "s" "i32" b)))
              "launch:attn_bwd_5mm_f32")
@@ -152,12 +152,15 @@
              "launch:attn_reduce_dq_f32")))
     (t (vit! sess "VIT_ATTN_BWD" (list (str qkv) (str att) (str datt) (str lse) (str dqkv) (str awork) (str b))))))
 
-;; Launches Pure-Alien in-place 2D-grid zero-div FP32 Bias+GELU (16 rows/CTA, k_vit_h100_bias_gelu_ip_f32).
+;; Launches Pure-Alien in-place 2D-grid zero-div FP32 Bias+GELU (16 rows/CTA); on Ampere sm_80 small batches
+;; (B=1, m=197 -> only 39 CTAs on 108 SMs), falls back to VIT_BIAS_GELU for full SM occupancy (Hopper sm_90a unchanged).
 (def- vit-bias-gelu-ip-fast! ((sess rt/RtSession) (ks (map str any)) (y i64) (bias i64) (m i64) (n i64))
   -> any (!io !net !try)
-  (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_bias_gelu_ip_f32") (list (cdiv n 1024) (cdiv m 16)) '(256) 0 nil
-          (list (list "w" "f32" y) (list "r" "f32" bias) (list "s" "i32" m) (list "s" "i32" n)))
-        "launch:bias_gelu_ip_f32"))
+  (if (and (not (get ks "is90")) (fx< m 512))
+    (vit! sess "VIT_BIAS_GELU" (list (str y) (str bias) (str y) (str m) (str n)))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_bias_gelu_ip_f32") (list (cdiv n 1024) (cdiv m 16)) '(256) 0 nil
+            (list (list "w" "f32" y) (list "r" "f32" bias) (list "s" "i32" m) (list "s" "i32" n)))
+          "launch:bias_gelu_ip_f32")))
 
 ;; Launches Pure-Alien 2D-grid zero-div FP32 Bias+GELU (16 rows/CTA, k_vit_h100_bias_gelu_f32).
 (def- vit-bias-gelu-fast! ((sess rt/RtSession) (ks (map str any)) (y i64) (bias i64) (u i64) (m i64) (n i64))

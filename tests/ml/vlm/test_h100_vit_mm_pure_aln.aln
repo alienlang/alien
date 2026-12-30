@@ -275,6 +275,17 @@
     (print "[CERT] vit_bwd_core (8 kernels, M=257/513 N=132/264, uninit+val check): PASS")))
 
 ;; Exercises dual-arch FP32 FlashAttention-2 forward + 5-matmul backward + dQ reduce with nonuniform analytical Q/K/V/dO.
+;; Deterministic head/dim/token/batch-distinguishing fill for delta permutation verification.
+(def- fill-delta-perm! ((v !f32-vec) (n i64) (i i64) (is-do bool)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((row (fx/ i 768)) (c (fxmod i 768))
+           (bb (fx/ row 197)) (qq (fxmod row 197))
+           (hh (fx/ c 64)) (dd (fxmod c 64))
+           (val (if is-do
+                  (f64+ (f64 (fx+ bb 1)) (f64* (f64 qq) 0.01))
+                  (f64+ (f64* (f64 (fx+ hh 1)) 0.0625) (f64* (f64 (fx+ dd 1)) 0.001)))))
+      (fill-delta-perm! (f32-vec-set v i val) n (fx+ i 1) is-do))))
+
 (def- run-vit-f32-attn-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs !fs-ro !net !try)
   (must (rt/rt-epoch-push sess) "ep-fa")
   (let* ((b 2) (m (fx* b 197))
@@ -290,7 +301,8 @@
                   (list "s" "i32" b) (list "s" "i32" 1))) "attn_fwd_f32")
     (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_f32") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
             (list (list "r" "f32" out) (list "r" "f32" dout) (list "w" "f32" del) (list "s" "i32" b))) "attn_delta_f32")
-    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_5mm_f32") (list 4 (fx* b 12)) '(128) 104960 nil
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_5mm_f32") (list 4 (fx* b 12)) '(128)
+            (if (eq (rt/rt-session-arch sess) 'sm_90) 104960 70144) nil
             (list (list "r" "f32" qkv) (list "r" "f32" dout) (list "r" "f32" lse)
                   (list "r" "f32" del) (list "w" "f32" dqkv) (list "w" "f32" dqp) (list "s" "i32" b))) "attn_bwd_5mm_f32")
     (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_reduce_dq_f32") (list m 1) '(192) 0 nil
@@ -307,8 +319,37 @@
       (check-at! gv (list (fx+ 2304 768) (fx+ (fx* 195 2304) 768) (fx+ (fx* 392 2304) 831)) -0.01750186 0.00005 "fa_f32_dK_odd")
       (check-at! gv (list 1536 (fx+ (fx* 196 2304) 1536) (fx+ (fx* 393 2304) 2303)) 0.49559184 0.00005 "fa_f32_dV_even")
       (check-at! gv (list (fx+ 2304 1536) (fx+ (fx* 195 2304) 1536) (fx+ (fx* 392 2304) 1599)) 0.25445314 0.00005 "fa_f32_dV_odd"))
+    ;; Head/dim/token/batch-distinguishing test for BOTH k_vit_h100_attn_delta_f32 and k_vit_h100_attn_delta_bf16:
+    ;; O[row, h*64 + d] = (h+1)*0.0625 + (d+1)*0.001, dO[row, h*64 + d] = (b+1) + q*0.01 ->
+    ;; exact Delta[b, h, q] = ((b+1) + q*0.01) * (4.0*(h+1) + 2.08). Catches any head, dim, token, or batch permutation!
+    (let* ((o-fv (fill-delta-perm! (f32-vec-make (fx* m 768) 0.0) (fx* m 768) 0 nil))
+           (do-fv (fill-delta-perm! (f32-vec-make (fx* m 768) 0.0) (fx* m 768) 0 t))
+           (o-f32 (must (rt/rt-upload-f32 sess o-fv) "up-del-of32"))
+           (do-f32 (must (rt/rt-upload-f32 sess do-fv) "up-del-dof32"))
+           (del-f32 (uninit! sess "f32" (fx* b (fx* 12 197))))
+           (o-bf16 (must (rt/rt-upload-bf16 sess o-fv) "up-del-obf16"))
+           (do-bf16 (must (rt/rt-upload-bf16 sess do-fv) "up-del-dobf16"))
+           (del-bf16 (uninit! sess "f32" (fx* b (fx* 12 197)))))
+      (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_f32") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
+              (list (list "r" "f32" o-f32) (list "r" "f32" do-f32) (list "w" "f32" del-f32) (list "s" "i32" b))) "delta_perm_f32")
+      (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_bf16") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
+              (list (list "r" "bf16" o-bf16) (list "r" "bf16" do-bf16) (list "w" "f32" del-bf16) (list "s" "i32" b))) "delta_perm_bf16")
+      (must (rt/rt-sync sess) "sync-del-perm")
+      (let ((df (must (rt/rt-download-f32 sess del-f32) "dl:del_perm_f32"))
+            (db (must (rt/rt-download-f32 sess del-bf16) "dl:del_perm_bf16")))
+        ;; Check distinct (b, h, q): (0,0,0)=6.08, (0,5,17)=30.5136, (0,11,196)=148.2368, (1,3,42)=43.7536, (1,11,196)=198.3168
+        (check-at! df (list 0) 6.08 0.001 "del_f32_b0h0q0")
+        (check-at! df (list (fx+ (fx* 5 197) 17)) 30.5136 0.002 "del_f32_b0h5q17")
+        (check-at! df (list (fx+ (fx* 11 197) 196)) 148.2368 0.005 "del_f32_b0h11q196")
+        (check-at! df (list (fx+ (fx* 15 197) 42)) 43.7536 0.002 "del_f32_b1h3q42")
+        (check-at! df (list (fx+ (fx* 23 197) 196)) 198.3168 0.005 "del_f32_b1h11q196")
+        (check-at! db (list 0) 6.08 0.05 "del_bf16_b0h0q0")
+        (check-at! db (list (fx+ (fx* 5 197) 17)) 30.5136 0.2 "del_bf16_b0h5q17")
+        (check-at! db (list (fx+ (fx* 11 197) 196)) 148.2368 1.0 "del_bf16_b0h11q196")
+        (check-at! db (list (fx+ (fx* 15 197) 42)) 43.7536 0.3 "del_bf16_b1h3q42")
+        (check-at! db (list (fx+ (fx* 23 197) 196)) 198.3168 1.5 "del_bf16_b1h11q196")))
     (must (rt/rt-epoch-pop sess nil) "ep-fa-pop")
-    (print "[CERT] vit_f32_attn (4 kernels, B=2 nonuniform O/dQ/dK/dV + 5-token tails): PASS")))
+    (print "[CERT] vit_f32_attn (4 kernels, B=2 nonuniform O/dQ/dK/dV + 5-token tails + delta head/dim/batch perm): PASS")))
 
 ;; Exercises Hopper sm_90a WGMMA FA3 kernels (ViT nonuniform fwd/dQ/dKV + Flux D=128 & Qwen-VL D=72/80 at S=133/196).
 (def- run-sm90-wgmma-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs !fs-ro !net !try)
@@ -430,11 +471,12 @@
                    (list (list "r" "f32" qkv) (list "w" "f32" out) (list "w" "f32" lse)
                          (list "s" "i32" 1) (list "s" "i32" 1)))))
               ((fx= case-id 3)
-               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_bwd_5mm_f32" ptx 128 104960) "ld"))
+               (let* ((sm-req (if (eq (rt/rt-session-arch sess) 'sm_90) 104960 70144))
+                      (k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_bwd_5mm_f32" ptx 128 sm-req) "ld"))
                       (qkv (fill! sess 'f32 453888 0.1)) (do (fill! sess 'f32 151296 0.1))
                       (lse (fill! sess 'f32 2364 0.0)) (del (fill! sess 'f32 2364 0.0))
                       (dqkv (uninit! sess "f32" 453888)) (dqp (uninit! sess "f32" 605184)))
-                 (rt/rt-kernel-launch-smem sess k '(4 12) '(128) 4096 nil
+                 (rt/rt-kernel-launch-smem sess k '(4 12) '(128) (fx- sm-req 1) nil
                    (list (list "r" "f32" qkv) (list "r" "f32" do) (list "r" "f32" lse)
                          (list "r" "f32" del) (list "w" "f32" dqkv) (list "w" "f32" dqp) (list "s" "i32" 1)))))
               ((fx= case-id 4)
@@ -528,7 +570,7 @@
          (k15 (load-k! sess k14 "k_vit_h100_ln_bwd_red3_f32" bc-ptx 64 0))
          (k16 (load-k! sess k15 "k_vit_h100_attn_fwd_f32" fa-ptx 128 52224))
          (k17 (load-k! sess k16 "k_vit_h100_attn_delta_f32" fa-ptx 128 0))
-         (k18 (load-k! sess k17 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 104960))
+         (k18 (load-k! sess k17 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 (if is90 104960 70144)))
          (k19 (load-k! sess k18 "k_vit_h100_attn_reduce_dq_f32" fa-ptx 192 0))
          (ks (if is90
                (let* ((f-ptx (str (must (vptx/vit-h100-emit-sm90-ptx) "emit-sm90-fwd")))
