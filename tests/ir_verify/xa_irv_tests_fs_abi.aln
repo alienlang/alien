@@ -689,6 +689,23 @@
          (ev (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) calls) (list 'air-fn name))))
     (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (list (list name 0 16 mode code nil ev)) (list 'extern-c sym))))
 
+;; Paired raw x86-64 rows that only the late raw-policy refusal can reject: each dump passes MIR and Tier-2
+;; verification, then the same dump runs under strict tables with and without `--allow-extern-c`, so dropping
+;; either tail check (the `--allow-extern-c` arm or the plain one) lets a declared GC root and a runtime tail
+;; jump through and turns its row red.
+(def- xav-extc-raw-policy-rows ((rt-s list) (rt-ec list)) -> list
+  (let ((gc '(xa-air-mir-dump "x64-alien-s" nil nil
+               (("xfn:raw_gc" 1 32 t
+                 ((0 "xfn:raw_gc") (18 5) (1 5 4) (20 1) (12 4 24) (4 0 0) (1 4 5) (19 5) (21)) nil))))
+        (tail '(xa-air-mir-dump "x64-alien-s" nil nil
+                 (("xfn:raw_rt_tail" 0 0 t ((0 "xfn:raw_rt_tail") (7 "rt_b_not")) nil)))))
+    (list (list "x64-neg-raw-gc-root" "x64" gc rt-s nil "[x64-alien-s MIR] xfn:raw_gc: raw Alien-S forbids GC roots")
+          (list "x64-neg-raw-gc-root-extern-c" "x64" gc rt-ec nil "[x64-alien-s MIR] xfn:raw_gc: raw Alien-S forbids GC roots")
+          (list "x64-neg-raw-rt-tail" "x64" tail rt-s nil
+            "[x64-alien-s MIR] xfn:raw_rt_tail@1: raw Alien-S forbids instruction (7 \"rt_b_not\")")
+          (list "x64-neg-raw-rt-tail-extern-c" "x64" tail rt-ec nil
+            "[x64-alien-s MIR] xfn:raw_rt_tail@1: raw Alien-S forbids instruction (7 \"rt_b_not\")"))))
+
 ;; Self-test suite verifying positive and forged-MIR negative `extern-c` checks on both x86-64 and AArch64.
 (def xav-extc-selftests () -> (pair bool str)
   (let* ((rt-s (xav-make-rt-tables-opts t))
@@ -767,7 +784,8 @@
         (list "a64-neg-isr" "a64" a64-neg-isr rt-ec nil "isr")
         (list "a64-neg-neon" "a64" a64-neg-neon rt-ec-fp nil "call-clobbered NEON/FP")
         (list "a64-neg-q8" "a64" a64-neg-q8 rt-ec-fp nil "upper 64 bits")
-        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (append (xav-ln-rows) (xav-extc-r0-rows))))))
+        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-raw-policy-rows rt-s rt-ec)
+              (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (append (xav-ln-rows) (xav-extc-r0-rows)))))))
       0)))
 
 ;; Reserved prefixes, `:variadic` markers, `al`, and extra call forms `v@k` of the `extern-c` trailer.

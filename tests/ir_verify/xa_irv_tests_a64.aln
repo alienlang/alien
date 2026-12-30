@@ -2457,7 +2457,15 @@
 
 ;; P0 forged dumps (C4 4-piece 16-bit split/reassemble leak+write, C1 raw-gate parity, H2 unreachable jump-table).
 ;; Each case must be REFUSED; reverting its fix lets it PASS (except C1 priority variants that still refuse).
+;; The raw jump-table rows carry a valid bounded table, so MIR, Tier-2 and GC checks all accept the dispatch
+;; and only raw policy refuses the `br`: restoring the old raw jump-table exception, or dropping the late
+;; `--allow-extern-c` refusal, lets the matching row through.
 (def xav-a64-neg-c4-c1-h2-cases () -> list
+  (let ((raw-jtbl '(xa-air-a64-mir-dump "a64-alien-s" nil nil
+                     (("xfn_rawjt" 0 32 t
+                       ((lbl "xfn_rawjt") (and-bm 1 0 0 1) (adr-lbl 16 "xjtbl_raw") (ldr-rx 16 16 1 1) (br 16)
+                        (lbl "xjta_raw") (movz 0 7 0) (ret) (lbl "xjtd_raw") (movz 0 8 0) (ret))
+                       (("xjtbl_raw" "xjta_raw" "xjtd_raw" "xjtd_raw" "xjtd_raw")))))))
   (append
     (xav-a64-neg-rows "a64-neg-c4-" t "forbidden store through static code/data label address"
       '(("andbm-4piece-rodata-write" "xfn_c4_rw" (fr (adr-lbl 0 "xstr_0") (and-bm 1 0 0 15) (mov-rr 2 0) (ubfm 2 2 48 15) (and-bm 2 2 0 15) (mov-rr 3 0) (ubfm 3 3 32 15) (and-bm 3 3 0 15) (mov-rr 4 0) (ubfm 4 4 16 15) (and-bm 4 4 0 15) (ubfm 2 2 48 31) (ubfm 3 3 32 47) (ubfm 4 4 16 63) (orr-r 5 1 2) (orr-r 5 5 3) (orr-r 5 5 4) (movz 6 7 0) (str-x 6 5 0)))) nil)
@@ -2469,7 +2477,8 @@
       (list "a64-neg-h2-unreach-br" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h2" 0 32 t '((lbl "xfn_h2") (movz 0 7 0) (ret) (adr-lbl 16 "xjtbl_h2") (ldr-rx 16 16 0 1) (br 16))))) "raw Alien-S forbids instruction")
       (list "a64-neg-h1-dead-lbl-br" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h1d" 0 32 t '((lbl "xfn_h1d") (movz 0 7 0) (ret) (lbl "dead_h1") (adr-lbl 16 "xjtbl_h1d") (ldr-rx 16 16 0 1) (br 16))))) "raw Alien-S forbids instruction")
       (list "a64-neg-h3-verbose-pair" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h3raw" 0 32 t '((lbl "xfn_h3raw") (movz 28 0 0) (movz 0 7 0) (ret))) (list "xfn_h3inner" 0 32 t '((lbl "xfn_h3inner") (adr-lbl 0 "xstr_0") (movz 6 7 0) (str-x 6 0 0) (movz 0 7 0) (ret))))) "raw Alien-S forbids instruction (movz 28 0 0); ")
-      (list "a64-neg-allowext-br" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_br" 0 32 t '((lbl "xfn_ae_br") (br 0))))) "raw Alien-S forbids instruction")
+      (list "a64-neg-raw-jtbl" t raw-jtbl "[a64-alien-s A64-MIR] xfn_rawjt@4: raw Alien-S forbids instruction (br 16)")
+      (list "a64-neg-allowext-br" 'ec raw-jtbl "[a64-alien-s A64-MIR] xfn_rawjt@4: raw Alien-S forbids instruction (br 16)")
       (list "a64-neg-allowext-blr" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_blr" 0 32 t '((lbl "xfn_ae_blr") (blr 3))))) "raw Alien-S forbids instruction")
       (list "a64-neg-allowext-gcroot" 'ec (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_gc" 1 32 t '((lbl "xfn_ae_gc") (movz 0 7 0) (ret))))) "raw Alien-S forbids GC roots")
-      )));
+      ))));
