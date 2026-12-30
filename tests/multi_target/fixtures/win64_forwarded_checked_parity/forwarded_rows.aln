@@ -1,0 +1,940 @@
+;;; Print forwarded_checked validator, iterator, size and emitter rows.
+;;; Placed spans start at byte 3, and the span-checked rows also check the prefixes and
+;;; tails in observe. Some explicit-span rows put a completing byte just past the span.
+;;; The emitters run into destinations filled with 170 and with 85, bytes that differ
+;;; from the sampled output, and workspaces start at -777, so a sampled row shows the
+;;; whole destination or workspace either way.
+(import forwarded_checked :as l)
+(import observe :as o)
+(import str :as s)
+
+;; Hold n workspace slots at -777, a value the sampled records do not use.
+(def- fresh ((n i64)) -> !i64-vec (i64-vec-make n -777))
+
+;; Show the sixteen public slots through forwarded-ref, in order.
+(def- refs ((w &i64-vec)) -> str
+  (o/join "," (list (str (l/forwarded-ref w 0)) (str (l/forwarded-ref w 1)) (str (l/forwarded-ref w 2)) (str (l/forwarded-ref w 3))
+                    (str (l/forwarded-ref w 4)) (str (l/forwarded-ref w 5)) (str (l/forwarded-ref w 6)) (str (l/forwarded-ref w 7))
+                    (str (l/forwarded-ref w 8)) (str (l/forwarded-ref w 9)) (str (l/forwarded-ref w 10)) (str (l/forwarded-ref w 11))
+                    (str (l/forwarded-ref w 12)) (str (l/forwarded-ref w 13)) (str (l/forwarded-ref w 14)) (str (l/forwarded-ref w 15)))))
+
+;; Pairs p<a> through p<b>, joined by semicolons.
+(def- pairs ((a i64) (b i64)) -> str
+  (if (fx>= a b) (cat "p" (str a) "=1") (cat "p" (str a) "=1;" (pairs (fx+ a 1) b))))
+
+;; Elements x<a> through x<b>, joined by commas.
+(def- elems ((a i64) (b i64)) -> str
+  (if (fx>= a b) (cat "x" (str a) "=1") (cat "x" (str a) "=1," (elems (fx+ a 1) b))))
+
+;; Show a validation whole, then through forwarded-ref, since either alone could hide a bad slot.
+(def- v-text ((b &u8-vec) (s1 int) (e int) (f int) (ml int) (me int) (mp int) (w !i64-vec)) -> str
+  (let (((w2 !i64-vec) (l/forwarded-validate-range b s1 e f ml me mp w)))
+    (cat (o/ints w2) " r=" (refs w2))))
+
+;; Print one placed header under the given flags and budgets, with the span check.
+(def- vb ((name str) (src str) (f int) (ml int) (me int) (mp int)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml me mp (fresh 18))))))
+
+;; Print one placed header whose budgets sit far from the sampled input.
+(def- v ((name str) (src str) (f int)) -> nil !io (vb name src f 1000 100 32))
+
+;; Print one placed header into a workspace of n slots.
+(def- vm ((name str) (src str) (f int) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f 1000 100 32 (fresh n))))))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- xspan ((name str) (buf str) (s1 int) (e int) (f int) (ml int) (me int) (mp int) (n i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s1 e f ml me mp (fresh n)) " len=" (str (len buf)))))
+
+;; Validate two placed headers into one reused workspace.
+(def- vseq ((name str) (a str) (fa int) (b str) (fb int)) -> nil !io
+  (let* (((w1 !i64-vec) (l/forwarded-validate-range (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a)) fa 1000 100 32 (fresh 18)))
+         (first (o/ints w1))
+         ((w2 !i64-vec) (l/forwarded-validate-range (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) fb 1000 100 32 w1)))
+    (o/row name (cat first " then=" (o/ints w2) " r=" (refs w2)))))
+
+;; Follow the element iterator through one reused workspace until it reports done or an
+;; error, or the step cap runs out, showing each whole record.
+(def- echain ((b &u8-vec) (s1 i64) (e i64) (pos i64) (f int) (ml int) (me int) (mp int) (count i64) (n i64) (w !i64-vec) (acc str)) -> str
+  (if (fx<= n 0) (cat acc "cap")
+    (let* (((out !i64-vec) (l/forwarded-element-next-range b s1 e pos f ml me mp count w))
+           (text (cat acc (o/ints out))))
+      (if (fx= (i64-vec-ref out 0) 1)
+        (echain b s1 e (i64-vec-ref out 7) f ml me mp (i64-vec-ref out 8) (fx- n 1) out (cat text ";"))
+        text))))
+
+;; Print one placed header through the element chain, with the span check.
+(def- ib ((name str) (src str) (f int) (ml int) (me int) (mp int)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (echain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 3 f ml me mp 0 24 (fresh 18) "")))))
+
+;; Print one placed header through the element chain, with distant budgets.
+(def- ic ((name str) (src str) (f int)) -> nil !io (ib name src f 1000 100 32))
+
+;; Follow the parameter iterator through one reused workspace until it reports done or
+;; an error, or the step cap runs out, showing each whole record.
+(def- pchain ((b &u8-vec) (s1 i64) (e i64) (pos i64) (f int) (ml int) (mp int) (count i64) (mask i64) (n i64) (w !i64-vec) (acc str)) -> str
+  (if (fx<= n 0) (cat acc "cap")
+    (let* (((out !i64-vec) (l/forwarded-param-next-range b s1 e pos f ml mp count mask w))
+           (text (cat acc (o/ints out))))
+      (if (fx= (i64-vec-ref out 0) 1)
+        (pchain b s1 e (i64-vec-ref out 10) f ml mp (i64-vec-ref out 11) (i64-vec-ref out 12) (fx- n 1) out (cat text ";"))
+        text))))
+
+;; Print one placed element through the parameter chain, with the span check.
+(def- pb ((name str) (src str) (f int) (ml int) (mp int)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (pchain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 3 f ml mp 0 0 24 (fresh 18) "")))))
+
+;; Print one placed element through the parameter chain, with distant budgets.
+(def- pc ((name str) (src str) (f int)) -> nil !io (pb name src f 1000 32))
+
+;; Print one explicit element step, into a workspace of n slots.
+(def- ix ((name str) (buf str) (s1 int) (e int) (pos int) (f int) (ml int) (me int) (mp int) (count int) (n i64)) -> nil !io
+  (let (((w !i64-vec) (l/forwarded-element-next-range (o/vec-of buf) s1 e pos f ml me mp count (fresh n))))
+    (o/row name (cat (o/ints w) " r=" (refs w) " len=" (str (len buf))))))
+
+;; Print one explicit parameter step, into a workspace of n slots.
+(def- px ((name str) (buf str) (s1 int) (e int) (pos int) (f int) (ml int) (mp int) (count int) (mask int) (n i64)) -> nil !io
+  (let (((w !i64-vec) (l/forwarded-param-next-range (o/vec-of buf) s1 e pos f ml mp count mask (fresh n))))
+    (o/row name (cat (o/ints w) " r=" (refs w) " len=" (str (len buf))))))
+
+;; Print the size of one placed decoded value, with the span check.
+(def- vs ((name str) (src str) (f int)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (cat "size=" (str (l/forwarded-value-wire-size (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f)))))))
+
+;; Print the size of one explicit decoded value span.
+(def- vsx ((name str) (buf str) (s1 int) (e int) (f int)) -> nil !io
+  (o/row name (cat "size=" (str (l/forwarded-value-wire-size (o/vec-of buf) s1 e f)) " len=" (str (len buf)))))
+
+;; Show both sizes and the whole destination at both fills, for one decoded pair.
+(def- pair-text ((b &u8-vec) (ns int) (ne int) (vs1 int) (ve int) (f int) (wp int) (room int) (n i64)) -> str
+  (cat "vsize=" (str (l/forwarded-value-wire-size b vs1 ve f))
+       " psize=" (str (l/forwarded-pair-wire-size b ns ne vs1 ve f))
+       " dst-a=" (o/hex (l/forwarded-emit-pair-into (u8-vec-make n 170) wp room b ns ne vs1 ve f) 0 n)
+       " dst-b=" (o/hex (l/forwarded-emit-pair-into (u8-vec-make n 85) wp room b ns ne vs1 ve f) 0 n)))
+
+;; Emit a placed name and value whose neighbors could complete or spoil either span.
+(def- pr ((name str) (nm str) (val str) (f int) (wp int) (room int) (n i64)) -> nil !io
+  (let ((ne (fx+ 3 (len nm))))
+    (o/row name (pair-text (o/vec-of (cat "XYZ" nm "?" val "z")) 3 ne (fx+ ne 1) (fx+ (fx+ ne 1) (len val)) f wp room n))))
+
+;; Emit explicit name and value spans of an exact buffer.
+(def- prx ((name str) (buf str) (ns int) (ne int) (vs1 int) (ve int) (f int) (wp int) (room int) (n i64)) -> nil !io
+  (o/row name (pair-text (o/vec-of buf) ns ne vs1 ve f wp room n)))
+
+;; Show the size and the whole destination at both fills, for one element. Each call
+;; gets its own scratch, since the size and the emitter consume theirs.
+(def- el-text ((b &u8-vec) (s1 int) (e int) (f int) (ml int) (mp int) (wp int) (room int) (n i64) (wn i64)) -> str
+  (cat "size=" (str (l/forwarded-element-wire-size b s1 e f ml mp (fresh wn)))
+       " dst-a=" (o/hex (l/forwarded-emit-element-into (u8-vec-make n 170) wp room b s1 e f ml mp (fresh wn)) 0 n)
+       " dst-b=" (o/hex (l/forwarded-emit-element-into (u8-vec-make n 85) wp room b s1 e f ml mp (fresh wn)) 0 n)))
+
+;; Emit a placed element whose tail holds a whole extra element.
+(def- el ((name str) (src str) (f int) (ml int) (mp int) (wp int) (room int) (n i64)) -> nil !io
+  (o/row name (el-text (o/vec-of (cat "XYZ" src ",x=9")) 3 (fx+ 3 (len src)) f ml mp wp room n 16)))
+
+;; Emit an explicit element span of an exact buffer.
+(def- elx ((name str) (buf str) (s1 int) (e int) (f int) (ml int) (mp int) (wp int) (room int) (n i64)) -> nil !io
+  (o/row name (el-text (o/vec-of buf) s1 e f ml mp wp room n 16)))
+
+;; Emit a placed element with a scratch of wn slots.
+(def- elw ((name str) (src str) (wn i64)) -> nil !io
+  (o/row name (el-text (o/vec-of (cat "XYZ" src ",x=9")) 3 (fx+ 3 (len src)) 0 1000 32 2 20 24 wn)))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strs-from (cdr xs) (cons (str (car xs)) acc))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil))))))
+
+;; Print a fresh workspace whole.
+(def- crow ((name str) (w !i64-vec)) -> nil !io (o/row name (o/ints w)))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- mrow ((name str) (rc int)) -> nil !io (o/row name (o/shex (l/forwarded-err-msg rc))))
+
+;; Fill a vector from a list of slot values, wide words included.
+(def- ivec-from ((xs (list int)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Print every slot of a forged workspace through forwarded-ref.
+(def- rrow ((name str) (xs (list int))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (refs (ivec-from xs 0 (i64-vec-make (length xs) 0))))))
+
+;; Print the forwarded-ref answer for one slot index of a workspace holding 5s.
+(def- ridx ((name str) (x int)) -> nil !io (o/row name (str (l/forwarded-ref (i64-vec-make 16 5) x))))
+
+;; Print the same answer for a workspace of n slots, so indexes past the public
+;; sixteen name slots that really exist.
+(def- ridxn ((name str) (n i64) (x int)) -> nil !io (o/row name (str (l/forwarded-ref (i64-vec-make n 5) x))))
+
+;; The exported constants, a fresh workspace, every diagnostic message in
+;; the sampled range with values beside it, forged slots and slot indexes.
+(def- ctor-rows () -> nil !io
+  (nrow "fwd-consts" (list (l/FLAG-NONE) (l/FLAG-STRICT-NONEMPTY) (l/FLAG-ALLOW-OBS-TEXT) (l/MAX-PARAMS)))
+  (crow "fwd-workspace-new" (l/forwarded-workspace-new))
+  (mrow "msg-p1" 1)
+  (mrow "msg-0" 0)
+  (mrow "msg-m1" -1)
+  (mrow "msg-m2" -2)
+  (mrow "msg-m3" -3)
+  (mrow "msg-m4" -4)
+  (mrow "msg-m5" -5)
+  (mrow "msg-m6" -6)
+  (mrow "msg-m7" -7)
+  (mrow "msg-m8" -8)
+  (mrow "msg-m9" -9)
+  (mrow "msg-m10" -10)
+  (mrow "msg-m11" -11)
+  (mrow "msg-m12" -12)
+  (mrow "msg-m13" -13)
+  (mrow "msg-m14" -14)
+  (mrow "msg-2" 2)
+  (mrow "msg-m15" -15)
+  (mrow "msg-wide" 1152921504606846976)
+  (mrow "msg-wide-neg" -1152921504606846977)
+  (mrow "msg-i64-max" 9223372036854775807)
+  (mrow "msg-i64-min" -9223372036854775808)
+  (rrow "ref-codes" (list -14 -13 -12 -11 -10 -9 -8 -7 -6 -5 -4 -3 -2 -1 0 1))
+  (rrow "ref-low-edge" (list -14 -16 -17 -777 0 0 0 0 0 0 0 0 0 0 0 0))
+  (rrow "ref-high-edge" (list 72057594037927935 72057594037927936 72057594037927937 72057594037927938 0 0 0 0 0 0 0 0 0 0 0 0))
+  (rrow "ref-wide-slots" (list 1152921504606846976 -1152921504606846977 9223372036854775807 -9223372036854775808 1152921504606846975 -1152921504606846976 0 5 0 0 0 0 0 0 0 0))
+  (rrow "ref-short-15" (list 0 -1 3 7 1 2 1 1 2 3 4 109 3 -1 -1))
+  (rrow "ref-empty" (list))
+  (rrow "ref-extra-18" (list 1 -1 5 37 2 2 2 39 1 -1 -1 -1 -1 -1 -1 -1 77 88))
+  (rrow "ref-m15" (list -15 -14 -16 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (ridx "ref-idx-0" 0)
+  (ridx "ref-idx-15" 15)
+  (ridx "ref-idx-16" 16)
+  (ridx "ref-idx-neg" -1)
+  (ridx "ref-idx-wide" 1152921504606846976)
+  (ridx "ref-idx-wide-neg" -1152921504606846977)
+  (ridx "ref-idx-i64-max" 9223372036854775807)
+  (ridx "ref-idx-i64-min" -9223372036854775808)
+  (ridxn "ref-idx-15-of-18" 18 15)
+  (ridxn "ref-idx-16-of-18" 18 16)
+  (ridxn "ref-idx-17-of-18" 18 17)
+  )
+
+;; Sampled by and for values: dotted quads, bracketed addresses with and
+;; without a compressed run or an embedded quad, unknown, obfuscated nodes,
+;; numeric and obfuscated ports, and quoted spellings beside token ones.
+(def- node-rows () -> nil !io
+  (v "node-rfc-a" "for=192.0.2.60; proto=http; by=203.0.113.43" 0)
+  (v "node-rfc-b" "for=\"[2001:db8:cafe::17]:443\"" 0)
+  (v "node-all-standard" "by=203.0.113.43;for=192.0.2.60;host=example.com;proto=https" 0)
+  (v "node-standard-case" "BY=203.0.113.43;For=192.0.2.60;HOST=example.com;Proto=https" 0)
+  (v "node-ipv4-zero" "for=0.0.0.0" 0)
+  (v "node-ipv4-max" "for=255.255.255.255" 0)
+  (v "node-ipv4-edges" "by=255.0.255.0;for=0.255.0.255" 0)
+  (v "node-ipv4-quoted" "for=\"1.2.3.4\"" 0)
+  (v "node-ipv4-escaped-dot" "by=\"1.2.3\\.4\"" 0)
+  (v "node-port-zero" "for=\"1.2.3.4:0\"" 0)
+  (v "node-port-max" "for=\"1.2.3.4:65535\"" 0)
+  (v "node-port-00080" "for=\"1.2.3.4:00080\"" 0)
+  (v "node-port-00000" "for=\"1.2.3.4:00000\"" 0)
+  (v "node-port-obf" "for=\"1.2.3.4:_p-1.x\"" 0)
+  (v "node-port-obf-one" "for=\"1.2.3.4:_a\"" 0)
+  (v "node-unknown" "for=unknown" 0)
+  (v "node-unknown-port" "for=\"unknown:0\"" 0)
+  (v "node-unknown-obf-port" "for=\"unknown:_p-1.x\"" 0)
+  (v "node-unknown-escaped" "for=\"\\u\\nknown\"" 0)
+  (v "node-obf" "for=_hidden" 0)
+  (v "node-obf-mixed" "for=_a.B-9_x" 0)
+  (v "node-obf-one" "for=_a" 0)
+  (v "node-obf-dot" "for=_." 0)
+  (v "node-obf-port" "for=\"_a:_b\"" 0)
+  (v "node-obf-numeric-port" "for=\"_a:65535\"" 0)
+  (v "node-v6-unspec" "for=\"[::]\"" 0)
+  (v "node-v6-loopback" "for=\"[::1]\"" 0)
+  (v "node-v6-trail-dc" "for=\"[1::]\"" 0)
+  (v "node-v6-full" "for=\"[1:2:3:4:5:6:7:8]\"" 0)
+  (v "node-v6-dc-6" "for=\"[1:2:3:4:5:6::8]\"" 0)
+  (v "node-v6-dc-7" "for=\"[1:2:3:4:5:6:7::]\"" 0)
+  (v "node-v6-dc-lead-7" "for=\"[::2:3:4:5:6:7:8]\"" 0)
+  (v "node-v6-mapped" "for=\"[::ffff:1.2.3.4]\"" 0)
+  (v "node-v6-embedded-full" "for=\"[1:2:3:4:5:6:1.2.3.4]\"" 0)
+  (v "node-v6-embedded-dc" "for=\"[1:2:3:4:5::1.2.3.4]\"" 0)
+  (v "node-v6-embedded-max" "for=\"[::ffff:255.255.255.255]\"" 0)
+  (v "node-v6-port" "for=\"[2001:db8::1]:8443\"" 0)
+  (v "node-v6-obf-port" "for=\"[::1]:_p\"" 0)
+  (v "node-v6-escaped" "for=\"\\[::1\\]\"" 0)
+  )
+
+;; Sampled host and proto values: names with and without a root dot, labels
+;; and whole names at their sampled lengths, numeric-looking labels,
+;; addresses with ports, and schemes built from each sampled character.
+(def- host-proto-rows () -> nil !io
+  (v "host-name" "host=example.com" 0)
+  (v "host-root-dot" "host=example.com." 0)
+  (v "host-single" "host=a" 0)
+  (v "host-hyphen-in" "host=a-b.c-d" 0)
+  (v "host-digits-letter" "host=123abc.example" 0)
+  (v "host-999-name" "host=999.example" 0)
+  (v "host-hex-like-g" "host=0xgg" 0)
+  (v "host-label-123a" "host=a.123a" 0)
+  (v "host-leading-zero-name" "host=01.example" 0)
+  (v "host-ipv4" "host=1.2.3.4" 0)
+  (v "host-ipv4-port" "host=\"1.2.3.4:8080\"" 0)
+  (v "host-v6-port" "host=\"[2001:db8::1]:8443\"" 0)
+  (v "host-v6-mapped" "host=\"[::ffff:1.2.3.4]:443\"" 0)
+  (v "host-port-00080" "host=\"Example.COM:00080\"" 0)
+  (v "host-port-zero" "host=\"a.com:0\"" 0)
+  (v "host-port-max" "host=\"a.com:65535\"" 0)
+  (v "host-label-63" (cat "host=" (s/repeat "a" 63) ".com") 0)
+  (v "host-total-253" (cat "host=" (s/repeat "a" 63) "." (s/repeat "b" 63) "." (s/repeat "c" 63) "." (s/repeat "d" 61)) 0)
+  (v "host-total-253-dot" (cat "host=" (s/repeat "a" 63) "." (s/repeat "b" 63) "." (s/repeat "c" 63) "." (s/repeat "d" 61) ".") 0)
+  (v "proto-http" "proto=http" 0)
+  (v "proto-https-upper" "proto=HTTPS" 0)
+  (v "proto-one" "proto=x" 0)
+  (v "proto-mixed" "proto=a+b-c.1" 0)
+  (v "proto-dot-tail" "proto=a." 0)
+  (v "proto-hyphen-tail" "proto=a-" 0)
+  (v "proto-plus-tail" "proto=a+" 0)
+  (v "proto-quoted" "proto=\"https\"" 0)
+  )
+
+;; List shapes and extension pairs: spaces and tabs in sampled positions,
+;; empty comma and semicolon segments in both modes, near misses of the
+;; standard names, token punctuation, quoted bodies and high bytes.
+(def- grammar-rows () -> nil !io
+  (v "gram-ows-trail" "for=1.2.3.4 \t" 0)
+  (v "gram-ows-semi" "for=1.2.3.4 \t ; \t proto=http" 0)
+  (v "gram-ows-comma" "x=1 \t , \t y=2" 0)
+  (v "gram-ows-tabs" "\tx=1\t;\ty=2\t" 1)
+  (v "gram-empties" ",,; x=1 ;; , ;y=2;," 0)
+  (v "gram-empties-semi" ";;x=1;;" 0)
+  (v "gram-strict-clean" "x=1;y=2,z=3" 1)
+  (v "gram-strict-ows" " x=1 ; y=2 , z=3 " 1)
+  (v "gram-repeat-elements" "ext=1,ext=2,EXT=3" 0)
+  (v "gram-for-elements" "for=1.2.3.4,for=5.6.7.8,FOR=9.9.9.9" 0)
+  (v "gram-near-names" "byt=1;fo=1;forx=1;hos=1" 0)
+  (v "gram-near-names-b" "hostx=1;prot=1;protox=1;b=1" 0)
+  (v "gram-ext-empty-quoted" "x=\"\"" 0)
+  (v "gram-ext-quoted-seps" "x=\"a;b,c=d e\"" 0)
+  (v "gram-ext-escapes" "x=\"\\a\\\"\\\\\\;\\,\"" 0)
+  (v "gram-ext-tab-quoted" "x=\"a\tb\"" 0)
+  (v "gram-ext-escaped-tab" "x=\"a\\\tb\"" 0)
+  (v "gram-ext-brackets" "x=\"[::1]:80 @/?#<> ()\"" 0)
+  (v "gram-ext-token-punct" "x-1=!#$%&'*+-.^_`|~" 0)
+  (v "gram-obs-raw" (o/unhex "783d2280ff22") 2)
+  (v "gram-obs-escaped" (o/unhex "783d225cc822") 2)
+  (v "gram-many-elements" (elems 0 19) 0)
+  (v "gram-long-quoted" (cat "x=\"" (s/repeat "a;b " 25) "\"") 0)
+  (v "gram-rich" " for=192.0.2.60; proto=http; by=203.0.113.43, for=\"[2001:db8::1]:443\";host=\"Example.COM:8443\";x=\"a;b,c\" , x=1" 0)
+  (v "gram-name-punct-33" "a!=1" 0)
+  (v "gram-name-punct-35" "a#=1" 0)
+  (v "gram-name-punct-36" "a$=1" 0)
+  (v "gram-name-punct-37" "a%=1" 0)
+  (v "gram-name-punct-38" "a&=1" 0)
+  (v "gram-name-punct-39" "a'=1" 0)
+  (v "gram-name-punct-42" "a*=1" 0)
+  (v "gram-name-punct-43" "a+=1" 0)
+  (v "gram-name-punct-45" "a-=1" 0)
+  (v "gram-name-punct-46" "a.=1" 0)
+  (v "gram-name-punct-94" "a^=1" 0)
+  (v "gram-name-punct-95" "a_=1" 0)
+  (v "gram-name-punct-96" "a`=1" 0)
+  (v "gram-name-punct-124" "a|=1" 0)
+  (v "gram-name-punct-126" "a~=1" 0)
+  )
+
+;; Grammar faults in sampled positions: blank input, a missing name,
+;; equals sign or value, whitespace beside the equals sign, damaged quoted
+;; strings, control and high bytes, and separators where a pair starts or
+;; where a separator belongs.
+(def- error-rows () -> nil !io
+  (v "err-empty" "" 0)
+  (v "err-spaces" "   " 0)
+  (v "err-comma" "," 0)
+  (v "err-semi" ";" 0)
+  (v "err-no-value" "for=" 0)
+  (v "err-space-before-eq" "for =1.2.3.4" 0)
+  (v "err-space-after-eq" "for= 1.2.3.4" 0)
+  (v "err-tab-before-eq" "for\t=1" 0)
+  (v "err-tab-after-eq" "for=\t1" 0)
+  (v "err-eq-first" "=x" 0)
+  (v "err-double-eq" "x==y" 0)
+  (v "err-name-semi" "x=1;y" 0)
+  (v "err-unterminated" "x=\"abc" 0)
+  (v "err-unterminated-escape" "x=\"abc\\" 0)
+  (v "err-lone-quote" "x=\"" 0)
+  (v "err-quote-then-at" "x=\"a\"@" 0)
+  (v "err-quote-then-token" "x=\"a\" y" 0)
+  (v "err-missing-sep" "x=a b" 0)
+  (v "err-obs-strict-ascii" (o/unhex "783d228022") 0)
+  (v "err-obs-escaped-ascii" (o/unhex "783d225cff22") 0)
+  (v "err-obs-token" (o/unhex "783d61c8") 2)
+  (v "err-ctl-quoted-0" (o/unhex "783d2261006222") 0)
+  (v "err-ctl-escaped-0" (o/unhex "783d22615c006222") 0)
+  (v "err-ctl-quoted-10" (o/unhex "783d22610a6222") 0)
+  (v "err-ctl-escaped-10" (o/unhex "783d22615c0a6222") 0)
+  (v "err-ctl-quoted-13" (o/unhex "783d22610d6222") 0)
+  (v "err-ctl-escaped-13" (o/unhex "783d22615c0d6222") 0)
+  (v "err-ctl-quoted-127" (o/unhex "783d22617f6222") 0)
+  (v "err-ctl-escaped-127" (o/unhex "783d22615c7f6222") 0)
+  (v "err-ctl-quoted-128" (o/unhex "783d2261806222") 0)
+  (v "err-ctl-escaped-128" (o/unhex "783d22615c806222") 0)
+  (v "err-ctl-quoted-255" (o/unhex "783d2261ff6222") 0)
+  (v "err-ctl-escaped-255" (o/unhex "783d22615cff6222") 0)
+  (v "err-sep-name-34" "\"=1" 0)
+  (v "err-sep-after-34" "x=a\"b" 0)
+  (v "err-sep-name-47" "/=1" 0)
+  (v "err-sep-after-47" "x=a/b" 0)
+  (v "err-sep-name-58" ":=1" 0)
+  (v "err-sep-after-58" "x=a:b" 0)
+  (v "err-sep-name-64" "@=1" 0)
+  (v "err-sep-after-64" "x=a@b" 0)
+  (v "err-sep-name-91" "[=1" 0)
+  (v "err-sep-after-91" "x=a[b" 0)
+  (v "err-sep-name-92" "\\=1" 0)
+  (v "err-sep-after-92" "x=a\\b" 0)
+  (v "err-sep-name-93" "]=1" 0)
+  )
+
+;; Repeated names inside one element beside repeats across elements, the
+;; faults a repeat sits next to, strict empty segments in sampled
+;; positions, and every flag value on two sampled headers.
+(def- dup-strict-rows () -> nil !io
+  (v "dup-for" "for=1.2.3.4;FOR=5.6.7.8" 0)
+  (v "dup-by" "by=_a;By=_b" 0)
+  (v "dup-host" "host=a.com;HOST=b.com" 0)
+  (v "dup-proto" "proto=http;Proto=https" 0)
+  (v "dup-ext" "foo=1;foo=2" 0)
+  (v "dup-ext-case" "foo=1;FOO=2" 0)
+  (v "dup-ext-later" "ext=1;y=2;eXt=3" 0)
+  (v "dup-after-quoted-semi" "x=\"a;b\";X=2" 0)
+  (v "dup-empties-between" "x=1;;X=2" 0)
+  (v "dup-bad-eq" "x=1;X@y" 0)
+  (v "dup-bad-value" "x=1;X=@" 0)
+  (v "dup-standard-bad-value" "for=1.2.3.4;for=999.1.1.1" 0)
+  (v "dup-second-element" "x=1,y=2;Y=3" 0)
+  (v "dup-near-ok" "ext=1;ext2=2;ex=3" 0)
+  (v "dup-wire-fault-first" (o/unhex "666f723d223939392e312e312e310d6222") 0)
+  (v "strict-lead-comma" ",x=1" 1)
+  (v "strict-trail-comma" "x=1," 1)
+  (v "strict-double-comma" "x=1,,y=2" 1)
+  (v "strict-lead-semi" ";x=1" 1)
+  (v "strict-trail-semi" "x=1;" 1)
+  (v "strict-double-semi" "x=1;;y=2" 1)
+  (v "strict-semi-comma" "x=1;,y=2" 1)
+  (v "strict-comma-semi" "x=1,;y=2" 1)
+  (v "strict-blank" " \t" 1)
+  (v "strict-trail-semi-ows" "x=1; \t" 1)
+  (v "flags-empties-0" ",,x=1;;y=2," 0)
+  (v "flags-empties-1" ",,x=1;;y=2," 1)
+  (v "flags-empties-2" ",,x=1;;y=2," 2)
+  (v "flags-empties-3" ",,x=1;;y=2," 3)
+  (v "flags-obs-0" (o/unhex "783d2280ff223b793d32") 0)
+  (v "flags-obs-1" (o/unhex "783d2280ff223b793d32") 1)
+  (v "flags-obs-2" (o/unhex "783d2280ff223b793d32") 2)
+  (v "flags-obs-3" (o/unhex "783d2280ff223b793d32") 3)
+  )
+
+;; Damaged nodes and ports: leading zeros and large octets in sampled
+;; positions, short and long quads, unknown in other cases and lengths,
+;; obfuscated tails, bracketed shapes beside the sampled good ones, and
+;; ports beside their length and value edges.
+(def- node-error-rows () -> nil !io
+  (v "nerr-v4-zero-a" "for=01.2.3.4" 0)
+  (v "nerr-v4-zero-b" "for=1.02.3.4" 0)
+  (v "nerr-v4-zero-d" "for=1.2.3.04" 0)
+  (v "nerr-v4-256" "for=256.1.1.1" 0)
+  (v "nerr-v4-999" "for=999.1.1.1" 0)
+  (v "nerr-v4-short" "for=1.2.3" 0)
+  (v "nerr-v4-long" "for=1.2.3.4.5" 0)
+  (v "nerr-v4-double-dot" "for=1..2.3" 0)
+  (v "nerr-v4-trail-dot" "for=1.2.3." 0)
+  (v "nerr-v4-trail-x" "for=1.2.3.4x" 0)
+  (v "nerr-v4-hex" "for=0x7f000001" 0)
+  (v "nerr-v4-colon-short" "for=\"1.2.3:80\"" 0)
+  (v "nerr-v4-token-port" "for=1.2.3.4:80" 0)
+  (v "nerr-unknown-upper" "for=UNKNOWN" 0)
+  (v "nerr-unknown-last" "for=unknowN" 0)
+  (v "nerr-unknown-long" "for=unknownx" 0)
+  (v "nerr-unknown-short" "for=unknow" 0)
+  (v "nerr-node-word" "for=abc" 0)
+  (v "nerr-node-empty" "for=\"\"" 0)
+  (v "nerr-obf-empty" "for=_" 0)
+  (v "nerr-obf-percent" "for=_a%" 0)
+  (v "nerr-obf-colon-empty" "for=\"_a:\"" 0)
+  (v "nerr-v6-zone" "for=\"[::1%25eth0]\"" 0)
+  (v "nerr-v6-two-dc" "for=\"[1::2::3]\"" 0)
+  (v "nerr-v6-seven" "for=\"[1:2:3:4:5:6:7]\"" 0)
+  (v "nerr-v6-nine" "for=\"[1:2:3:4:5:6:7:8:9]\"" 0)
+  (v "nerr-v6-dc-eight" "for=\"[1:2:3:4:5:6:7::8]\"" 0)
+  (v "nerr-v6-dc-full" "for=\"[1:2:3:4::5:6:7:8]\"" 0)
+  (v "nerr-v6-embedded-zero" "for=\"[::ffff:01.2.3.4]\"" 0)
+  (v "nerr-v6-embedded-zero-b" "for=\"[::ffff:1.02.3.4]\"" 0)
+  (v "nerr-v6-embedded-zero-c" "for=\"[::ffff:1.2.03.4]\"" 0)
+  (v "nerr-v6-embedded-zero-d" "for=\"[::ffff:1.2.3.04]\"" 0)
+  (v "nerr-v6-embedded-256" "for=\"[::ffff:256.2.3.4]\"" 0)
+  (v "nerr-v6-hextet-long" "for=\"[12345::]\"" 0)
+  (v "nerr-v6-lead-colon" "for=\"[:1]\"" 0)
+  (v "nerr-v6-trail-colon" "for=\"[1:]\"" 0)
+  (v "nerr-v6-three-colons" "for=\"[:::]\"" 0)
+  (v "nerr-v6-empty" "for=\"[]\"" 0)
+  (v "nerr-v6-unclosed" "for=\"[::1\"" 0)
+  (v "nerr-v6-tail-x" "for=\"[::1]x\"" 0)
+  (v "nerr-v6-embedded-many" "for=\"[1:2:3:4:5:6:7:1.2.3.4]\"" 0)
+  (v "nerr-v6-embedded-dc-many" "for=\"[1:2:3:4:5::6:1.2.3.4]\"" 0)
+  (v "nerr-v6-embedded-short" "for=\"[::ffff:1.2.3]\"" 0)
+  (v "nerr-v6-embedded-long" "for=\"[::ffff:1.2.3.4.5]\"" 0)
+  (v "nerr-v6-bad-hex" "for=\"[g::]\"" 0)
+  (v "nerr-v6-unquoted" "for=[::1]" 0)
+  (v "nerr-port-65536" "for=\"1.2.3.4:65536\"" 0)
+  (v "nerr-port-six-digits" "for=\"1.2.3.4:000080\"" 0)
+  (v "nerr-port-empty" "for=\"1.2.3.4:\"" 0)
+  (v "nerr-port-obf-empty" "for=\"1.2.3.4:_\"" 0)
+  (v "nerr-port-tail-x" "for=\"1.2.3.4:80x\"" 0)
+  (v "nerr-port-negative" "for=\"1.2.3.4:-1\"" 0)
+  )
+
+;; Damaged hosts and schemes: empty and hyphen-edged labels, underscores
+;; and other sampled bytes, numeric-looking names, labels and whole names
+;; one past their sampled lengths, address faults, and scheme openings.
+(def- host-error-rows () -> nil !io
+  (v "herr-double-dot" "host=a..b" 0)
+  (v "herr-lead-hyphen" "host=-a.com" 0)
+  (v "herr-trail-hyphen" "host=a-.com" 0)
+  (v "herr-underscore" "host=a_b.com" 0)
+  (v "herr-three-numeric" "host=1.2.3" 0)
+  (v "herr-one-numeric" "host=123" 0)
+  (v "herr-zero" "host=0" 0)
+  (v "herr-hex" "host=0x7f000001" 0)
+  (v "herr-hex-empty" "host=0x" 0)
+  (v "herr-hex-label" "host=a.0x1" 0)
+  (v "herr-numeric-label" "host=a.123" 0)
+  (v "herr-ipv4-hex-tail" "host=1.2.3.0x4" 0)
+  (v "herr-999-quad" "host=999.1.2.3" 0)
+  (v "herr-leading-zero" "host=01.2.3.4" 0)
+  (v "herr-ipv4-root-dot" "host=1.2.3.4." 0)
+  (v "herr-five-numeric" "host=1.2.3.4.5" 0)
+  (v "herr-port-65536" "host=\"a.com:65536\"" 0)
+  (v "herr-port-obf" "host=\"a.com:_p\"" 0)
+  (v "herr-port-empty" "host=\"a.com:\"" 0)
+  (v "herr-port-tail" "host=\"a.com:80x\"" 0)
+  (v "herr-slash" "host=\"a.com/x\"" 0)
+  (v "herr-empty" "host=\"\"" 0)
+  (v "herr-lead-dot" "host=.a.com" 0)
+  (v "herr-two-root-dots" "host=a.com.." 0)
+  (v "herr-brackets-bad" "host=\"[1::2::3]\"" 0)
+  (v "herr-obs-name" (o/unhex "686f73743d22636166c3a92e636f6d22") 2)
+  (v "herr-label-64" (cat "host=" (s/repeat "a" 64)) 0)
+  (v "herr-total-over" (cat "host=" (s/repeat "a" 63) "." (s/repeat "b" 63) "." (s/repeat "c" 63) "." (s/repeat "d" 62)) 0)
+  (v "herr-total-dot-e" (cat "host=" (s/repeat "a" 63) "." (s/repeat "b" 63) "." (s/repeat "c" 63) "." (s/repeat "d" 61) ".e") 0)
+  (v "perr-digit-first" "proto=1http" 0)
+  (v "perr-empty" "proto=\"\"" 0)
+  (v "perr-space" "proto=\"ht tp\"" 0)
+  (v "perr-underscore" "proto=h_tt" 0)
+  (v "perr-dot-first" "proto=.a" 0)
+  (v "perr-plus-first" "proto=+a" 0)
+  (v "perr-hyphen-first" "proto=-a" 0)
+  (v "perr-obs" (o/unhex "70726f746f3d226874c87022") 2)
+  )
+
+;; Length, element and pair budgets below, at and above the sampled
+;; headers, empty segments and whitespace beside an excess item, faults
+;; that sit beside a budget, and a full element with its neighbors.
+(def- cap-rows () -> nil !io
+  (vb "cap-len-under" "for=1.2.3.4,proto=http" 0 21 100 32)
+  (vb "cap-len-exact" "for=1.2.3.4,proto=http" 0 22 100 32)
+  (vb "cap-len-over" "for=1.2.3.4,proto=http" 0 23 100 32)
+  (vb "cap-len-empty-zero" "" 0 0 0 0)
+  (vb "cap-len-ows-under" " x=1 " 0 4 100 32)
+  (vb "cap-len-ows-exact" " x=1 " 0 5 100 32)
+  (vb "cap-len-bad-header" "/bad, :worse" 0 5 100 32)
+  (vb "cap-elements-zero" "x=1" 0 1000 0 32)
+  (vb "cap-elements-one" "x=1" 0 1000 1 32)
+  (vb "cap-elements-one-over" "x=1,y=2" 0 1000 1 32)
+  (vb "cap-elements-empties-over" "x=1,, \t y=2" 0 1000 1 32)
+  (vb "cap-elements-bad-excess" "x=1,@@@" 0 1000 1 32)
+  (vb "cap-elements-strict-empty" "x=1,,y=2" 1 1000 1 32)
+  (vb "cap-elements-many-exact" (elems 0 19) 0 1000 20 32)
+  (vb "cap-elements-many-over" (elems 0 19) 0 1000 19 32)
+  (vb "cap-params-zero" "x=1" 0 1000 100 0)
+  (vb "cap-params-one-over" "x=1;y=2" 0 1000 100 1)
+  (vb "cap-params-empties-over" "x=1;; \t y=2" 0 1000 100 1)
+  (vb "cap-params-second" "x=1,y=2;z=3" 0 1000 100 1)
+  (vb "cap-params-bad-excess" "x=1;@@@" 0 1000 100 1)
+  (vb "cap-params-dup-excess" "x=1;X=2" 0 1000 100 1)
+  (vb "cap-params-31" (pairs 0 30) 0 1000 100 32)
+  (vb "cap-params-32" (pairs 0 31) 0 1000 100 32)
+  (vb "cap-params-33" (pairs 0 32) 0 1000 100 32)
+  (vb "cap-params-32-of-31" (pairs 0 31) 0 1000 100 31)
+  (vb "cap-params-dup-32nd" (cat (pairs 0 30) ";P0=2") 0 1000 100 32)
+  (vb "cap-all-exact" "x=1,y=2;z=3" 0 11 2 2)
+  (vb "cap-all-len-less" "x=1,y=2;z=3" 0 10 2 2)
+  (vb "cap-all-elements-less" "x=1,y=2;z=3" 0 11 1 2)
+  (vb "cap-mp-33" "x=1" 0 1000 100 33)
+  )
+
+;; Explicit spans whose completing byte sits just past the end, spans
+;; meeting either end of the buffer, bounds, wide scalars for each public
+;; argument, workspace sizes, and one workspace reused across calls.
+(def- span-rows () -> nil !io
+  (xspan "span-ipv4-dot-past" "XYZfor=1.2.3.4" 3 12 0 1000 100 32 18)
+  (xspan "span-ipv4-digit-past" "XYZfor=1.2.3.4" 3 13 0 1000 100 32 18)
+  (xspan "span-ipv4-full" "XYZfor=1.2.3.4" 3 14 0 1000 100 32 18)
+  (xspan "span-quote-past" "XYZx=\"abc\"y" 3 9 0 1000 100 32 18)
+  (xspan "span-quote-in" "XYZx=\"abc\"y" 3 10 0 1000 100 32 18)
+  (xspan "span-escape-past" "XYZx=\"a\\\"b\"" 3 8 0 1000 100 32 18)
+  (xspan "span-escape-full" "XYZx=\"a\\\"b\"" 3 11 0 1000 100 32 18)
+  (xspan "span-eq-past" "XYZfor=1.2.3.4" 3 6 0 1000 100 32 18)
+  (xspan "span-value-past" "XYZfor=1.2.3.4" 3 7 0 1000 100 32 18)
+  (xspan "span-comma-past" "XYZx=1,y=2" 3 6 0 1000 100 32 18)
+  (xspan "span-comma-in" "XYZx=1,y=2" 3 7 0 1000 100 32 18)
+  (xspan "span-semi-in" "XYZx=1;y=2" 3 7 0 1000 100 32 18)
+  (xspan "span-semi-strict" "XYZx=1;y=2" 3 7 1 1000 100 32 18)
+  (xspan "span-unknown-past" "XYZfor=unknown" 3 13 0 1000 100 32 18)
+  (xspan "span-unknown-full" "XYZfor=unknown" 3 14 0 1000 100 32 18)
+  (xspan "span-root-dot-past" "XYZhost=a.com." 3 13 0 1000 100 32 18)
+  (xspan "span-root-dot-in" "XYZhost=a.com." 3 14 0 1000 100 32 18)
+  (xspan "span-octet-cut" "XYZfor=1.2.3.255" 3 15 0 1000 100 32 18)
+  (xspan "span-octet-full" "XYZfor=1.2.3.255" 3 16 0 1000 100 32 18)
+  (xspan "span-bad-past" "XYZx=a/b" 3 6 0 1000 100 32 18)
+  (xspan "span-bad-in" "XYZx=a/b" 3 7 0 1000 100 32 18)
+  (xspan "span-ctl-past" (o/unhex "58595a783d617f") 3 6 0 1000 100 32 18)
+  (xspan "span-ctl-in" (o/unhex "58595a783d617f") 3 7 0 1000 100 32 18)
+  (xspan "span-ows-token-past" "XYZx=1 y=2" 3 7 0 1000 100 32 18)
+  (xspan "span-ows-token-in" "XYZx=1 y=2" 3 8 0 1000 100 32 18)
+  (xspan "span-dup-past" "XYZx=1;X=2" 3 7 0 1000 100 32 18)
+  (xspan "span-dup-in" "XYZx=1;X=2" 3 10 0 1000 100 32 18)
+  (xspan "span-obs-past" (o/unhex "58595a783d22618022") 3 7 2 1000 100 32 18)
+  (xspan "span-obs-in" (o/unhex "58595a783d22618022") 3 9 2 1000 100 32 18)
+  (xspan "span-mid-start" "XYZfor=1.2.3.4,proto=http" 15 25 0 1000 100 32 18)
+  (xspan "span-buffer-start" "for=1.2.3.4;proto=http" 0 22 0 1000 100 32 18)
+  (xspan "span-empty-at-end" "x=1" 3 3 0 1000 100 32 18)
+  (xspan "span-empty-buffer" "" 0 0 0 1000 100 32 18)
+  (xspan "span-len-vs-buffer" "XYZfor=1.2.3.4,proto=http" 3 14 0 11 100 32 18)
+  (xspan "args-neg-start" "for=1.2.3.4" -1 11 0 1000 100 32 18)
+  (xspan "args-neg-end" "for=1.2.3.4" 0 -1 0 1000 100 32 18)
+  (xspan "args-reversed" "for=1.2.3.4" 8 4 0 1000 100 32 18)
+  (xspan "args-end-past" "for=1.2.3.4" 0 12 0 1000 100 32 18)
+  (xspan "args-flags-neg" "for=1.2.3.4" 0 11 -1 1000 100 32 18)
+  (xspan "args-flags-4" "for=1.2.3.4" 0 11 4 1000 100 32 18)
+  (xspan "args-ml-neg" "for=1.2.3.4" 0 11 0 -1 100 32 18)
+  (xspan "args-me-neg" "for=1.2.3.4" 0 11 0 1000 -1 32 18)
+  (xspan "args-mp-neg" "for=1.2.3.4" 0 11 0 1000 100 -1 18)
+  (xspan "args-mp-33" "for=1.2.3.4" 0 11 0 1000 100 33 18)
+  (xspan "args-start-fix-max" "for=1.2.3.4" 1152921504606846975 11 0 1000 100 32 18)
+  (xspan "args-end-fix-max" "for=1.2.3.4" 0 1152921504606846975 0 1000 100 32 18)
+  (xspan "args-wide-start" "for=1.2.3.4" 1152921504606846976 11 0 1000 100 32 18)
+  (xspan "args-wide-end" "for=1.2.3.4" 0 1152921504606846976 0 1000 100 32 18)
+  (xspan "args-wide-flags" "for=1.2.3.4" 0 11 1152921504606846976 1000 100 32 18)
+  (xspan "args-wide-ml" "for=1.2.3.4" 0 11 0 1152921504606846976 100 32 18)
+  (xspan "args-wide-me" "for=1.2.3.4" 0 11 0 1000 1152921504606846976 32 18)
+  (xspan "args-wide-mp" "for=1.2.3.4" 0 11 0 1000 100 1152921504606846976 18)
+  (xspan "args-wide-neg-start" "for=1.2.3.4" -1152921504606846977 11 0 1000 100 32 18)
+  (xspan "args-i64-min-end" "for=1.2.3.4" 0 -9223372036854775808 0 1000 100 32 18)
+  (xspan "args-wide-short" "for=1.2.3.4" 1152921504606846976 11 0 1000 100 32 15)
+  (xspan "args-workspace-0" "for=1.2.3.4" 0 11 0 1000 100 32 0)
+  (vm "workspace-15" "for=1.2.3.4,proto=http" 0 15)
+  (vm "workspace-15-error" "/bad" 0 15)
+  (vm "workspace-16" "for=1.2.3.4,proto=http" 0 16)
+  (vseq "reuse-ok-then-err" "for=1.2.3.4;proto=http,x=1" 0 "/bad" 0)
+  (vseq "reuse-err-then-ok" "/bad" 0 "x=1" 0)
+  (vseq "reuse-rich-then-plain" "by=_a;for=unknown;host=a.com;proto=http,x=1" 0 "y=2" 0)
+  )
+
+;; Element and parameter iterator chains that run to done or to an error,
+;; including empty segments in both modes, quoted separators, repeats,
+;; budgets, errors after good items, and a comma inside an element span.
+(def- iter-rows () -> nil !io
+  (ic "iter-single" "for=1.2.3.4" 0)
+  (ic "iter-standard" "by=_a;for=1.2.3.4;host=a.com;proto=https" 0)
+  (ic "iter-empties" ",;FOR=\"1.2.3\\.4:00080\" ;; x=\"a\\;b\" , proto=https;" 0)
+  (ic "iter-ows" " \t x=1 \t ; \t y=2 \t , \t z=3 \t " 0)
+  (ic "iter-strict-clean" "x=1;y=2,z=3" 1)
+  (ic "iter-strict-trail-comma" "x=1,y=2," 1)
+  (ic "iter-strict-trail-semi" "x=1;,y=2" 1)
+  (ic "iter-blank" "" 0)
+  (ic "iter-commas" ",,;" 0)
+  (ic "iter-error-late" "x=1,y=2,for=999.1.1.1" 0)
+  (ic "iter-dup-second" "x=1,for=1.2.3.4;FOR=5.6.7.8" 0)
+  (ic "iter-quoted-seps" "x=\"a;b,c\",y=\"\\;\\,\"" 0)
+  (ic "iter-full-element" (pairs 0 31) 0)
+  (ic "iter-many" (elems 0 5) 0)
+  (ib "iter-budget-elements" "x=1,y=2,z=3" 0 1000 2 32)
+  (ib "iter-budget-params" "x=1,y=2;z=3" 0 1000 100 1)
+  (ib "iter-len-exact" "x=1,y=2" 0 7 100 32)
+  (ib "iter-len-under" "x=1,y=2" 0 6 100 32)
+  (ib "iter-budget-zero" "x=1" 0 1000 0 32)
+  (pc "piter-single" "for=1.2.3.4" 0)
+  (pc "piter-standard" "by=_a;FOR=\"[::1]:443\";host=\"a.com:80\";proto=https" 0)
+  (pc "piter-empties" ";;FOR=\"1.2.3\\.4:00080\" ;; x=\"a\\;b\" ;" 0)
+  (pc "piter-strict-clean" "x=1 ; y=2 ; z=3" 1)
+  (pc "piter-strict-trail" "x=1;" 1)
+  (pc "piter-strict-double" "x=1;;y=2" 1)
+  (pc "piter-semis" ";;;" 0)
+  (pc "piter-comma" "x=1,y=2" 0)
+  (pc "piter-comma-first" ",x=1" 0)
+  (pc "piter-dup-late" "a=1;b=2;A=3" 0)
+  (pc "piter-error-late" "x=1;host=0x7f000001" 0)
+  (pc "piter-quoted" "x=\"a;b,c=d\";y=\"\"" 0)
+  (pc "piter-kinds" "x=1;by=_a;y=2;for=unknown;host=a.com;proto=http" 0)
+  (pb "piter-budget" "a=1;b=2;c=3" 0 1000 2)
+  (pb "piter-budget-zero" "a=1" 0 1000 0)
+  (pb "piter-len-exact" "a=1;b=2" 0 7 32)
+  (pb "piter-len-under" "a=1;b=2" 0 6 32)
+  )
+
+;; Single iterator steps on explicit spans: completing bytes just past the
+;; end, done and pending cursors, cursor and state guards beside their
+;; neighbors, short workspaces, and wide scalars in sampled positions.
+(def- iter-span-rows () -> nil !io
+  (ix "ix-trail-past" "XYZx=1,y=2" 3 7 3 0 1000 100 32 0 18)
+  (ix "ix-trail-full" "XYZx=1,y=2" 3 10 3 0 1000 100 32 0 18)
+  (ix "ix-quote-past" "XYZx=\"abc\"y" 3 9 3 0 1000 100 32 0 18)
+  (ix "ix-done" "for=1.2.3.4;x=1" 0 15 16 0 1000 100 32 1 18)
+  (ix "ix-pending-default" "x=1," 0 4 4 0 1000 100 32 1 18)
+  (ix "ix-pending-strict" "x=1," 0 4 4 1 1000 100 32 1 18)
+  (ix "ix-pending-none" "," 0 1 1 0 1000 100 32 0 18)
+  (ix "ix-empty-buffer" "" 0 0 0 0 1000 100 32 0 18)
+  (ix "ix-out-0" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 32 0 0)
+  (ix "ix-out-15" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 32 0 15)
+  (ix "ix-out-16" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 32 0 16)
+  (ix "ix-pos-before" "for=1.2.3.4;x=1" 2 15 1 0 1000 100 32 0 18)
+  (ix "ix-pos-past" "for=1.2.3.4;x=1" 0 15 17 0 1000 100 32 0 18)
+  (ix "ix-neg-pos" "for=1.2.3.4;x=1" 0 15 -1 0 1000 100 32 0 18)
+  (ix "ix-count-past" "for=1.2.3.4;x=1" 0 15 0 0 1000 2 32 3 18)
+  (ix "ix-count-at-done" "for=1.2.3.4;x=1" 0 15 16 0 1000 1 32 1 18)
+  (ix "ix-flags-4" "for=1.2.3.4;x=1" 0 15 0 4 1000 100 32 0 18)
+  (ix "ix-mp-33" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 33 0 18)
+  (ix "ix-wide-start" "for=1.2.3.4;x=1" 1152921504606846976 15 0 0 1000 100 32 0 18)
+  (ix "ix-wide-end" "for=1.2.3.4;x=1" 0 1152921504606846976 0 0 1000 100 32 0 18)
+  (ix "ix-wide-pos" "for=1.2.3.4;x=1" 0 15 1152921504606846976 0 1000 100 32 0 18)
+  (ix "ix-wide-flags" "for=1.2.3.4;x=1" 0 15 0 1152921504606846976 1000 100 32 0 18)
+  (ix "ix-wide-ml" "for=1.2.3.4;x=1" 0 15 0 0 1152921504606846976 100 32 0 18)
+  (ix "ix-wide-me" "for=1.2.3.4;x=1" 0 15 0 0 1000 1152921504606846976 32 0 18)
+  (ix "ix-wide-mp" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 1152921504606846976 0 18)
+  (ix "ix-wide-count" "for=1.2.3.4;x=1" 0 15 0 0 1000 100 32 1152921504606846976 18)
+  (px "px-quote-past" "XYZx=\"abc\"y" 3 9 3 0 1000 32 0 0 18)
+  (px "px-semi-past" "XYZx=1;y=2" 3 6 3 0 1000 32 0 0 18)
+  (px "px-semi-in" "XYZx=1;y=2" 3 7 3 0 1000 32 0 0 18)
+  (px "px-done" "for=1.2.3.4;x=1" 0 15 16 0 1000 32 2 2 18)
+  (px "px-pending-default" "x=1;" 0 4 4 0 1000 32 1 0 18)
+  (px "px-pending-strict" "x=1;" 0 4 4 1 1000 32 1 0 18)
+  (px "px-pending-none" ";" 0 1 1 0 1000 32 0 0 18)
+  (px "px-mask-count-edge" "for=1.2.3.4;x=1" 0 15 16 0 1000 32 2 3 18)
+  (px "px-mask-count-over" "for=1.2.3.4;x=1" 0 15 16 0 1000 32 1 3 18)
+  (px "px-mask-15-done" "for=1.2.3.4;x=1" 0 15 16 0 1000 32 4 15 18)
+  (px "px-mask-16" "for=1.2.3.4;x=1" 0 15 0 0 1000 32 0 16 18)
+  (px "px-mask-neg" "for=1.2.3.4;x=1" 0 15 0 0 1000 32 0 -1 18)
+  (px "px-count-past" "for=1.2.3.4;x=1" 0 15 0 0 1000 2 3 0 18)
+  (px "px-count-at-done" "for=1.2.3.4;x=1" 0 15 16 0 1000 2 2 0 18)
+  (px "px-pos-before" "for=1.2.3.4;x=1" 2 15 1 0 1000 32 0 0 18)
+  (px "px-pos-past" "for=1.2.3.4;x=1" 0 15 17 0 1000 32 0 0 18)
+  (px "px-out-15" "for=1.2.3.4;x=1" 0 15 0 0 1000 32 0 0 15)
+  (px "px-flags-4" "for=1.2.3.4;x=1" 0 15 0 4 1000 32 0 0 18)
+  (px "px-mp-33" "for=1.2.3.4;x=1" 0 15 0 0 1000 33 0 0 18)
+  (px "px-wide-start" "for=1.2.3.4;x=1" 1152921504606846976 15 0 0 1000 32 0 0 18)
+  (px "px-wide-end" "for=1.2.3.4;x=1" 0 1152921504606846976 0 0 1000 32 0 0 18)
+  (px "px-wide-pos" "for=1.2.3.4;x=1" 0 15 1152921504606846976 0 1000 32 0 0 18)
+  (px "px-wide-flags" "for=1.2.3.4;x=1" 0 15 0 1152921504606846976 1000 32 0 0 18)
+  (px "px-wide-ml" "for=1.2.3.4;x=1" 0 15 0 0 1152921504606846976 32 0 0 18)
+  (px "px-wide-mp" "for=1.2.3.4;x=1" 0 15 0 0 1000 1152921504606846976 0 0 18)
+  (px "px-wide-count" "for=1.2.3.4;x=1" 0 15 0 0 1000 32 1152921504606846976 0 18)
+  (px "px-wide-mask" "for=1.2.3.4;x=1" 0 15 0 0 1000 32 0 1152921504606846976 18)
+  )
+
+;; Decoded value sizes for tokens, quoted shapes, escapes, high and
+;; control bytes and empty input, with explicit spans whose deciding byte
+;; sits just past the end and bad arguments beside them.
+(def- size-rows () -> nil !io
+  (vs "vsize-empty" "" 0)
+  (vs "vsize-token" "abc" 0)
+  (vs "vsize-space" "a b" 0)
+  (vs "vsize-quote" "a\"b" 0)
+  (vs "vsize-backslash" "a\\b" 0)
+  (vs "vsize-only-quote" "\"" 0)
+  (vs "vsize-tab" "a\tb" 0)
+  (vs "vsize-obs" (o/unhex "80ff") 2)
+  (vs "vsize-obs-ascii" (o/unhex "80") 0)
+  (vs "vsize-del" (o/unhex "617f62") 2)
+  (vs "vsize-long" (cat "" (s/repeat "a" 100)) 0)
+  (vsx "vsize-space-past" "XYZabc def" 3 6 0)
+  (vsx "vsize-space-in" "XYZabc def" 3 7 0)
+  (vsx "vsize-ctl-past" (o/unhex "58595a61626301") 3 6 0)
+  (vsx "vsize-ctl-in" (o/unhex "58595a61626301") 3 7 0)
+  (vsx "vsize-neg" "abc" -1 3 0)
+  (vsx "vsize-reversed" "abc" 3 1 0)
+  (vsx "vsize-past" "abc" 0 4 0)
+  (vsx "vsize-flags-4" "abc" 0 3 4)
+  (vsx "vsize-wide-start" "abc" 1152921504606846976 3 0)
+  (vsx "vsize-wide-end" "abc" 0 1152921504606846976 0)
+  (vsx "vsize-wide-flags" "abc" 0 3 1152921504606846976)
+  (vsx "vsize-i64-min" "abc" -9223372036854775808 3 0)
+  )
+
+;; Decoded pairs at exact room and one byte less, at a zero offset and at
+;; a nonzero offset, for standard values in both spellings, an empty
+;; extension, separators, escapes, token punctuation and high bytes.
+(def- pair-rows () -> nil !io
+  (pr "pair-ipv4-exact" "FOR" "1.2.3.4" 0 0 11 13)
+  (pr "pair-ipv4-one-less" "FOR" "1.2.3.4" 0 0 10 12)
+  (pr "pair-ipv4-offset-exact" "FOR" "1.2.3.4" 0 4 11 17)
+  (pr "pair-ipv4-offset-one-less" "FOR" "1.2.3.4" 0 4 10 16)
+  (pr "pair-v6-exact" "FOR" "[2001:db8::1]:443" 0 0 23 25)
+  (pr "pair-v6-one-less" "FOR" "[2001:db8::1]:443" 0 0 22 24)
+  (pr "pair-v6-offset-exact" "FOR" "[2001:db8::1]:443" 0 4 23 29)
+  (pr "pair-v6-offset-one-less" "FOR" "[2001:db8::1]:443" 0 4 22 28)
+  (pr "pair-host-port-exact" "host" "Example.COM:8443" 0 0 23 25)
+  (pr "pair-host-port-one-less" "host" "Example.COM:8443" 0 0 22 24)
+  (pr "pair-host-port-offset-exact" "host" "Example.COM:8443" 0 4 23 29)
+  (pr "pair-host-port-offset-one-less" "host" "Example.COM:8443" 0 4 22 28)
+  (pr "pair-unknown-exact" "for" "unknown:_p" 0 0 16 18)
+  (pr "pair-unknown-one-less" "for" "unknown:_p" 0 0 15 17)
+  (pr "pair-unknown-offset-exact" "for" "unknown:_p" 0 4 16 22)
+  (pr "pair-unknown-offset-one-less" "for" "unknown:_p" 0 4 15 21)
+  (pr "pair-empty-exact" "X-Trace" "" 0 0 10 12)
+  (pr "pair-empty-one-less" "X-Trace" "" 0 0 9 11)
+  (pr "pair-empty-offset-exact" "X-Trace" "" 0 4 10 16)
+  (pr "pair-empty-offset-one-less" "X-Trace" "" 0 4 9 15)
+  (pr "pair-seps-exact" "x" "a;b,c d" 0 0 11 13)
+  (pr "pair-seps-one-less" "x" "a;b,c d" 0 0 10 12)
+  (pr "pair-seps-offset-exact" "x" "a;b,c d" 0 4 11 17)
+  (pr "pair-seps-offset-one-less" "x" "a;b,c d" 0 4 10 16)
+  (pr "pair-escapes-exact" "x" "a\"b\\c" 0 0 11 13)
+  (pr "pair-escapes-one-less" "x" "a\"b\\c" 0 0 10 12)
+  (pr "pair-escapes-offset-exact" "x" "a\"b\\c" 0 4 11 17)
+  (pr "pair-escapes-offset-one-less" "x" "a\"b\\c" 0 4 10 16)
+  (pr "pair-punct-exact" "x" "!#$%&'*+-.^_`|~" 0 0 17 19)
+  (pr "pair-punct-one-less" "x" "!#$%&'*+-.^_`|~" 0 0 16 18)
+  (pr "pair-punct-offset-exact" "x" "!#$%&'*+-.^_`|~" 0 4 17 23)
+  (pr "pair-punct-offset-one-less" "x" "!#$%&'*+-.^_`|~" 0 4 16 22)
+  (pr "pair-obs-exact" "x" (o/unhex "c8") 2 0 5 7)
+  (pr "pair-obs-one-less" "x" (o/unhex "c8") 2 0 4 6)
+  (pr "pair-obs-offset-exact" "x" (o/unhex "c8") 2 4 5 11)
+  (pr "pair-obs-offset-one-less" "x" (o/unhex "c8") 2 4 4 10)
+  (pr "pair-bad-ipv4" "for" "999.1.1.1" 0 2 40 44)
+  (pr "pair-bad-v6" "for" "[1::2::3]" 0 2 40 44)
+  (pr "pair-bad-host" "host" "a..b" 0 2 40 44)
+  (pr "pair-bad-proto" "proto" "1http" 0 2 40 44)
+  (pr "pair-bad-port" "for" "1.2.3.4:65536" 0 2 40 44)
+  (pr "pair-bad-name" "bad name" "x" 0 2 40 44)
+  (pr "pair-bad-name-empty" "" "x" 0 2 40 44)
+  (pr "pair-bad-obs" "x" (o/unhex "c8") 0 2 40 44)
+  (pr "pair-bad-empty-standard" "for" "" 0 2 40 44)
+  )
+
+;; Canonical elements at exact room and one byte less, at a zero offset
+;; and at a nonzero offset, for quoted tokens, redundant escapes, empty
+;; segments, whitespace, an empty value and high bytes.
+(def- element-rows () -> nil !io
+  (el "elem-single-exact" " FOR=\"1.2.3.4\" " 0 1000 32 0 11 13)
+  (el "elem-single-one-less" " FOR=\"1.2.3.4\" " 0 1000 32 0 10 12)
+  (el "elem-single-offset-exact" " FOR=\"1.2.3.4\" " 0 1000 32 4 11 17)
+  (el "elem-single-offset-one-less" " FOR=\"1.2.3.4\" " 0 1000 32 4 10 16)
+  (el "elem-canonical-exact" ";;FOR=\"1.2.3\\.4:00080\" ;; X=\"\\a\\;\\\"\\\\\" ;" 0 1000 32 0 30 32)
+  (el "elem-canonical-one-less" ";;FOR=\"1.2.3\\.4:00080\" ;; X=\"\\a\\;\\\"\\\\\" ;" 0 1000 32 0 29 31)
+  (el "elem-canonical-offset-exact" ";;FOR=\"1.2.3\\.4:00080\" ;; X=\"\\a\\;\\\"\\\\\" ;" 0 1000 32 4 30 36)
+  (el "elem-canonical-offset-one-less" ";;FOR=\"1.2.3\\.4:00080\" ;; X=\"\\a\\;\\\"\\\\\" ;" 0 1000 32 4 29 35)
+  (el "elem-quoted-tokens-exact" "proto=\"https\";host=\"Example.COM\"" 0 1000 32 0 28 30)
+  (el "elem-quoted-tokens-one-less" "proto=\"https\";host=\"Example.COM\"" 0 1000 32 0 27 29)
+  (el "elem-quoted-tokens-offset-exact" "proto=\"https\";host=\"Example.COM\"" 0 1000 32 4 28 34)
+  (el "elem-quoted-tokens-offset-one-less" "proto=\"https\";host=\"Example.COM\"" 0 1000 32 4 27 33)
+  (el "elem-empty-value-exact" "x=\"\"" 0 1000 32 0 4 6)
+  (el "elem-empty-value-one-less" "x=\"\"" 0 1000 32 0 3 5)
+  (el "elem-empty-value-offset-exact" "x=\"\"" 0 1000 32 4 4 10)
+  (el "elem-empty-value-offset-one-less" "x=\"\"" 0 1000 32 4 3 9)
+  (el "elem-strict-ows-exact" "\tby=_a\t;\tfor=unknown\t" 1 1000 32 0 17 19)
+  (el "elem-strict-ows-one-less" "\tby=_a\t;\tfor=unknown\t" 1 1000 32 0 16 18)
+  (el "elem-strict-ows-offset-exact" "\tby=_a\t;\tfor=unknown\t" 1 1000 32 4 17 23)
+  (el "elem-strict-ows-offset-one-less" "\tby=_a\t;\tfor=unknown\t" 1 1000 32 4 16 22)
+  (el "elem-standard-exact" "by=_a;for=\"[::1]:443\";host=\"a.com:80\";proto=https;x=\"a;b\"" 0 1000 32 0 57 59)
+  (el "elem-standard-one-less" "by=_a;for=\"[::1]:443\";host=\"a.com:80\";proto=https;x=\"a;b\"" 0 1000 32 0 56 58)
+  (el "elem-standard-offset-exact" "by=_a;for=\"[::1]:443\";host=\"a.com:80\";proto=https;x=\"a;b\"" 0 1000 32 4 57 63)
+  (el "elem-standard-offset-one-less" "by=_a;for=\"[::1]:443\";host=\"a.com:80\";proto=https;x=\"a;b\"" 0 1000 32 4 56 62)
+  (el "elem-obs-exact" (o/unhex "783d2280c8223b793d32") 2 1000 32 0 10 12)
+  (el "elem-obs-one-less" (o/unhex "783d2280c8223b793d32") 2 1000 32 0 9 11)
+  (el "elem-obs-offset-exact" (o/unhex "783d2280c8223b793d32") 2 1000 32 4 10 16)
+  (el "elem-obs-offset-one-less" (o/unhex "783d2280c8223b793d32") 2 1000 32 4 9 15)
+  (el "elem-full" (pairs 0 31) 0 1000 32 2 200 204)
+  (el "elem-bad-comma" "x=1,y=2" 0 1000 32 2 40 44)
+  (el "elem-bad-dup" "for=1.2.3.4;FOR=5.6.7.8" 0 1000 32 2 40 44)
+  (el "elem-bad-dup-ext" "ext=1;EXT=2" 0 1000 32 2 40 44)
+  (el "elem-bad-ipv4" "for=999.1.1.1" 0 1000 32 2 40 44)
+  (el "elem-bad-strict" "x=1;;y=2" 1 1000 32 2 40 44)
+  (el "elem-bad-budget" "x=1;y=2" 0 1000 1 2 40 44)
+  (el "elem-bad-length" "x=1" 0 2 32 2 40 44)
+  (el "elem-bad-comma-first" ",;" 0 1000 32 2 40 44)
+  (el "elem-bad-late" "x=1;y=2;host=a..b" 0 1000 32 2 40 44)
+  (elw "elem-workspace-15" "x=1;y=2" 15)
+  (elw "elem-workspace-0" "x=1;y=2" 0)
+  )
+
+;; Explicit writer spans and destination windows: deciding bytes just
+;; past a source span, offsets and rooms at and past the end of the
+;; destination, and wide scalars in each sampled argument position.
+(def- writer-span-rows () -> nil !io
+  (prx "pairx-whole" "XYZfor?1.2.3.4z" 3 6 7 14 0 0 11 13)
+  (prx "pairx-value-cut" "XYZfor?unknownz" 3 6 7 13 0 2 30 34)
+  (prx "pairx-value-full" "XYZfor?unknownz" 3 6 7 14 0 0 11 13)
+  (prx "pairx-name-cut" "XYZhostx?1z" 3 7 9 10 0 2 30 34)
+  (prx "pairx-name-full" "XYZhostx?1z" 3 8 9 10 0 0 7 9)
+  (prx "pairx-bad-past" (o/unhex "58595a783f616263017a") 3 4 5 8 0 0 5 7)
+  (prx "pairx-bad-in" (o/unhex "58595a783f616263017a") 3 4 5 9 0 2 30 34)
+  (prx "pairx-wp-neg" "XYZfor?1.2.3.4z" 3 6 7 14 0 -1 20 20)
+  (prx "pairx-room-past" "XYZfor?1.2.3.4z" 3 6 7 14 0 2 19 20)
+  (prx "pairx-room-neg" "XYZfor?1.2.3.4z" 3 6 7 14 0 2 -1 20)
+  (prx "pairx-src-neg" "XYZfor?1.2.3.4z" -1 6 7 14 0 0 20 20)
+  (prx "pairx-src-past" "XYZfor?1.2.3.4z" 3 6 7 16 0 0 20 20)
+  (prx "pairx-flags-4" "XYZfor?1.2.3.4z" 3 6 7 14 4 0 20 20)
+  (prx "pairx-wide-wp" "XYZfor?1.2.3.4z" 3 6 7 14 0 1152921504606846976 20 20)
+  (prx "pairx-wide-room" "XYZfor?1.2.3.4z" 3 6 7 14 0 0 1152921504606846976 20)
+  (prx "pairx-wide-ns" "XYZfor?1.2.3.4z" 1152921504606846976 6 7 14 0 0 20 20)
+  (prx "pairx-wide-ne" "XYZfor?1.2.3.4z" 3 1152921504606846976 7 14 0 0 20 20)
+  (prx "pairx-wide-vs" "XYZfor?1.2.3.4z" 3 6 1152921504606846976 14 0 0 20 20)
+  (prx "pairx-wide-ve" "XYZfor?1.2.3.4z" 3 6 7 1152921504606846976 0 0 20 20)
+  (prx "pairx-wide-flags" "XYZfor?1.2.3.4z" 3 6 7 14 1152921504606846976 0 20 20)
+  (prx "pairx-i64-min-wp" "XYZfor?1.2.3.4z" 3 6 7 14 0 -9223372036854775808 20 20)
+  (elx "elemx-whole" "x=1;y=2" 0 7 0 1000 32 0 7 9)
+  (elx "elemx-quote-past" "XYZx=\"abc\"y" 3 9 0 1000 32 2 30 34)
+  (elx "elemx-quote-in" "XYZx=\"abc\"y" 3 10 0 1000 32 0 5 7)
+  (elx "elemx-semi-past" "XYZx=1;y=2" 3 6 0 1000 32 0 3 5)
+  (elx "elemx-semi-in" "XYZx=1;y=2" 3 7 0 1000 32 0 3 5)
+  (elx "elemx-src-neg" "x=1;y=2" -1 7 0 1000 32 0 20 20)
+  (elx "elemx-src-past" "x=1;y=2" 0 8 0 1000 32 0 20 20)
+  (elx "elemx-flags-4" "x=1;y=2" 0 7 4 1000 32 0 20 20)
+  (elx "elemx-ml-neg" "x=1;y=2" 0 7 0 -1 32 0 20 20)
+  (elx "elemx-mp-33" "x=1;y=2" 0 7 0 1000 33 0 20 20)
+  (elx "elemx-wp-at-end" "x=1;y=2" 0 7 0 1000 32 20 0 20)
+  (elx "elemx-room-past" "x=1;y=2" 0 7 0 1000 32 2 19 20)
+  (elx "elemx-wide-wp" "x=1;y=2" 0 7 0 1000 32 1152921504606846976 20 20)
+  (elx "elemx-wide-room" "x=1;y=2" 0 7 0 1000 32 0 1152921504606846976 20)
+  (elx "elemx-wide-start" "x=1;y=2" 1152921504606846976 7 0 1000 32 0 20 20)
+  (elx "elemx-wide-end" "x=1;y=2" 0 1152921504606846976 0 1000 32 0 20 20)
+  (elx "elemx-wide-flags" "x=1;y=2" 0 7 1152921504606846976 1000 32 0 20 20)
+  (elx "elemx-wide-ml" "x=1;y=2" 0 7 0 1152921504606846976 32 0 20 20)
+  (elx "elemx-wide-mp" "x=1;y=2" 0 7 0 1000 1152921504606846976 0 20 20)
+  (elx "elemx-i64-max-wp" "x=1;y=2" 0 7 0 1000 32 9223372036854775807 20 20)
+  )
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (node-rows)
+    (host-proto-rows)
+    (grammar-rows)
+    (error-rows)
+    (dup-strict-rows)
+    (node-error-rows)
+    (host-error-rows)
+    (cap-rows)
+    (span-rows)
+    (iter-rows)
+    (iter-span-rows)
+    (size-rows)
+    (pair-rows)
+    (element-rows)
+    (writer-span-rows)
+    (print "complete")
+    0))

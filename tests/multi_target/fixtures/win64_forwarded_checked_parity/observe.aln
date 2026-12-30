@@ -1,0 +1,73 @@
+;;; Shared observation helpers for the forwarded_checked parity fixture.
+(module observe
+  (export row vec-of ints hex shex unhex variants agree join)
+
+  (import str :as s)
+
+  ;; Print one named result on its own line.
+  (def row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+  ;; Copy the bytes of a string into out from its first byte.
+  (def- copy ((src str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len src)) out
+      (copy src (fx+ i 1) (u8-vec-set out i (byte src i)))))
+
+  ;; Hold exactly the bytes of a source string.
+  (def vec-of ((src str)) -> !u8-vec (copy src 0 (u8-vec-make (len src) 0)))
+
+  ;; Join fragments once, after callers collect them in order.
+  (def join ((sep str) (parts (list str))) -> str (string-join parts sep))
+
+  ;; Collect the numbers from index i to e, newest first.
+  (def- ints-from ((v &i64-vec) (i i64) (e i64) (acc (list str))) -> (list str)
+    (if (fx>= i e) acc
+      (ints-from v (fx+ i 1) e (cons (str (i64-vec-ref v i)) acc))))
+
+  ;; Show a count and each number of a vector in order.
+  (def ints ((v &i64-vec)) -> str
+    (cat (str (i64-vec-len v)) ":" (string-join (reverse (ints-from v 0 (i64-vec-len v) nil)) ",")))
+
+  ;; Collect the raw bytes from a into a string buffer.
+  (def- bytes-from ((b &u8-vec) (a i64) (e i64) (out !strbuf)) -> str
+    (if (fx>= a e) (strbuf-to-str out)
+      (bytes-from b (fx+ a 1) e (strbuf-push-byte! out (u8-vec-ref b a)))))
+
+  ;; Show a count and each byte from a to e as lowercase hex.
+  (def hex ((b &u8-vec) (a i64) (e i64)) -> str
+    (cat (str (fx- e a)) ":" (s/bytes-to-hex (bytes-from b a e (strbuf-new (fx- e a))))))
+
+  ;; Show a count and a string as lowercase hex.
+  (def shex ((src str)) -> str (cat (str (len src)) ":" (s/bytes-to-hex src)))
+
+  ;; Decode a hex fixture literal, refusing damaged text.
+  (def unhex ((text str)) -> str
+    (let ((v (s/hex-to-bytes text))) (if (null v) (error "damaged fixture hex") v)))
+
+  ;; Three-byte prefixes and tails placed beside a span. The tails sample a whole extra
+  ;; element and a whole extra pair, a digit, a quote, an equals sign, a port with its
+  ;; closing quote, whitespace before a pair, and control and high bytes, while names,
+  ;; separators and hostile bytes sample the prefixes on the other side.
+  (def variants () -> (list (pair str str))
+    (list (cons "XYZ" "")
+          (cons "a,b" ",x=9")
+          (cons "   " ";x=9")
+          (cons ",,;" "4")
+          (cons (unhex "3a00ff") "\"")
+          (cons "***" "=1")
+          (cons (unhex "000000") ":80\"")
+          (cons (unhex "ffffff") " \t x=9")
+          (cons "9:9" (unhex "097a"))
+          (cons "9,9" (unhex "007f"))
+          (cons "for" "=1.2.3.4")
+          (cons "x=\"" "\\\"")))
+
+  ;; True when f gives want for each remaining prefix and tail.
+  (def- same? ((f (fn (str str) str)) (want str) (vs (list (pair str str)))) -> bool
+    (if (null vs) t
+      (and (equal (funcall f (car (car vs)) (cdr (car vs))) want)
+           (same? f want (cdr vs)))))
+
+  ;; Show a result once, and tell whether the sampled neighbors leave it unchanged.
+  (def agree ((f (fn (str str) str))) -> str
+    (let* ((vs (variants)) (first (funcall f (car (car vs)) (cdr (car vs)))))
+      (cat first (if (same? f first (cdr vs)) " span=same" " span=differ")))))
