@@ -54,8 +54,8 @@ Alien's IR verifier ([`tools/ir_verify/`](../tools/ir_verify/)) includes constan
   hand-emitted crypto leaves (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64
   AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) from `-g` ELF executables and objects or from raw hex bytes, checking
   modeled opcodes, public addresses/branches, declared exceptions, and vector-register/stack-frame zeroization at `ret`
-  (`1,054` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
-  `715` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`, plus `123/123` leaf-audit
+  (`1,329` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
+  `990` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`, plus `123/123` leaf-audit
   unit tests in `alien-ir-verify --selftest`).
   - AEAD opens pinned by a reviewed SHA-256 must have exactly one accept/reject branch: the AArch64 GCM and
     ChaCha20-Poly1305 leaves, and the x86-64 short-message GCM (`_fast_`) and GCM-SIV leaves.
@@ -142,7 +142,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
   bounded chunked XOF reads and 32-bit carry seek, SLH-DSA-SHA2-128s, Argon2id/Argon2i with PHC,
   Bech32/Bech32m, and X.509 CRL) across native x86-64, `wasm32-web`, and `wasm32-wasi`
   (Node & Bun) with minimal `.wasm` name-section shaking and enforced default-build budgets
-  (`crypto_sha256` `25,263`/`25,497 B` vs `114,688 B` budget, `field25519` `74,741`/`74,979 B` vs
+  (`crypto_sha256` `25,263`/`25,497 B` vs `114,688 B` budget, `field25519` `74,741`/`74,990 B` vs
   `153,600 B` budget, HS256-only `webauth_hs256` `202,020`/`202,271 B` vs `245,760 B` budget with zero
   PQC/Argon2/Bech32/Ed25519/SHA-512/ECC symbols, and `full_crypto_driver` `1,398,858`/`1,399,189 B` vs
   `1,572,864 B` budget for `wasm32-web`/`wasm32-wasi`).
@@ -154,7 +154,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 4,232 CT-taint + 1,054 CT-leaf checks,
+# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 4,232 CT-taint + 1,329 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 

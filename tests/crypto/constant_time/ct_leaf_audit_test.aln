@@ -2765,12 +2765,14 @@
                 (let ((mut (patch-text-rela-m8 elf shoff shnum 0 want-off)))
                   (if (fx= (len mut) 0)
                     (cons (cat tag " rela entry not found") acc)
-                    (run-elf-patch ivf dir tag mut "xa_lf_fast_g_v6" "CT-LEAF FAIL aarch64 xa_lf_fast_g_v6" tag acc))))))
+                    (run-elf-patch ivf dir tag mut "xa_lf_fast_g_v6" "guarded C-ABI shim arity could not be verified" tag acc))))))
     (if (or (fx< pos 0) (not (fx= (cdr bld) 0)))
       (cons (cons (cat "GZ54_a64_bool_o setup failed: " (car bld)) f0) 3)
       (let* ((_wo (write-file obj elf))
              (r (run (list ivf "--ct-leaf" obj "--leaf" "xa_lf_fast_g_v6")))
-             (f1 (chk (and (fx= (cdr r) 0) (str-has (car r) "CT-LEAF PASS aarch64 xa_lf_fast_g_v6"))
+             ;; A `bool` argument is none that the compiler gives a guarded shim, so the path is refused for its form, after its
+             ;; arguments have been counted.
+             (f1 (chk (and (fx= (cdr r) 1) (str-has (car r) "is not the slow path that the compiler emits") (not (str-has (car r) "arity could not be verified")))
                    (cat "GZ54_a64_bool_o relocatable bool slow path verifies exactly six arguments: " (car r)) f0))
              (f2 (bad "GZ55_a64_bool_adrp_wrong_sym" (fx+ (at se 2) pos) f1))
              (f3 (bad "GZ56_a64_bool_ldr_wrong_sym" (fx+ (fx+ (at se 2) pos) 4) f2)))
@@ -2847,6 +2849,247 @@
                 nil)
           4)))))
 
+;; File offset of the k-th instruction word `w` in function `(offset . size)`, from the j-th on, or -1.
+(def- a64-word ((b str) (f (pair i64 i64)) (w i64) (k i64) (j i64)) -> i64
+  (let ((o (fx+ (car f) (fx* j 4))))
+    (cond ((or (fx< (car f) 0) (fx>= (fx* j 4) (cdr f))) -1) ((not (fx= (bytes-u32-at b o) w)) (a64-word b f w k (fx+ j 1))) ((fx= k 0) o) (t (a64-word b f w (fx- k 1) (fx+ j 1))))))
+
+;; File offset of the `bl` in function f that calls the function at file offset `to` of the same section, from word j on, or -1.
+(def- a64-bl-to ((b str) (f (pair i64 i64)) (to i64) (j i64)) -> i64
+  (let ((o (fx+ (car f) (fx* j 4))))
+    (cond ((or (fx< (car f) 0) (fx< to 0) (fx>= (fx* j 4) (cdr f))) -1)
+          ((fx= (bytes-u32-at b o) (fx+ 2483027968 (fxand (fxshr (fx- to o) 2) 67108863))) o)
+          (t (a64-bl-to b f to (fx+ j 1))))))
+
+;; One planted case: name, file offset, new bytes and the message to expect.
+(def- a64-row ((tag str) (o i64) (x str) (msg str)) -> (pair str (pair i64 (pair str str)))
+  (cons tag (cons o (cons x msg))))
+
+;; Run one planted object per `(tag offset bytes . message)` in `cs`: the guarded shim must be refused with the message. Returns the
+;; failures and the number of checks, counted from n.
+(def- a64-plants ((ivf str) (dir str) (pre str) (b str) (cs (list (pair str (pair i64 (pair str str))))) (n i64) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
+  (if (null cs) (cons fs n)
+    (let* ((c (car cs)) (tag (cat pre "_" (car c))) (o (car (cdr c))) (x (car (cdr (cdr c)))))
+      (a64-plants ivf dir pre b (cdr cs) (fx+ n 1)
+        (if (fx< o 0) (cons (cat tag " setup failed") fs)
+          (run-elf-patch ivf dir tag (cat (sub b 0 o) x (sub b (fx+ o (len x)) (len b))) "xa_lf_fast_g_v6" (cdr (cdr (cdr c))) tag fs))))))
+
+;; `b` has a `tc_rest` that only returns: an audit of the helper `x` by name must reach it and refuse.
+(def- a64-bad-rest ((ivf str) (dir str) (pre str) (b str) (x str) (fs (list str))) -> (list str) (!fs !exec)
+  (run-elf-patch ivf dir (cat pre "_" x "_bad_tc_rest") b (cat "__xa_a64_tramp_" x) "called helper __xa_a64_tramp_tc_rest failed" (cat pre "_" x "_bad_tc_rest") fs))
+
+;; True when an audit of `nm` of `obj` by name passes.
+(def- a64-by-name ((ivf str) (obj str) (nm str)) -> bool !exec (fx= (cdr (run (list ivf "--ct-leaf" obj "--leaf" nm))) 0))
+
+;; Shared trampoline helpers of guarded AArch64 shims (`GZ59`), at -O2 and -Os, with and without `--otel` and `--a64-lse`. The whole
+;; object must pass; `--leaf` on the shim must refuse each planted change of a helper that it calls, and of how it calls it.
+(def- check-a64-tramp ((alien str) (ivf str) (dir str) (mode str) (flags (list str))) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((pre (cat "GZ59_a64_tramp_" mode))
+         (src (cat dir "/" pre ".aln"))
+         (obj (cat dir "/" pre ".o"))
+         (os (equal (car flags) "-Os"))
+         (otel (not (null (member "--otel" flags))))
+         (_w (write-file src
+               (cat "(def g-v6 ((a int) (sp int) (op int) (ol int) (x5 int) (x6 int)) -> int !ffi\n"
+                    "  (if (and (fixnump a) (fixnump ol) (fx< a 5) (fx>= ol 1) (fx<= ol 32)) (ffi-hkdf-sha256-expand sp 32 0 0 op ol) -5))\n"
+                    "(export-c \"g_v6\" g-v6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n")))
+         (bo (run (append (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "gz_" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--file" src "--out-obj" obj) flags)))
+         (ro (run (list ivf "--ct-leaf" obj)))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "CT-LEAF PASS aarch64 xa_lf_fast_g_v6") (str-has (car ro) "all pass")) (cat pre " object passes: " (car bo) (car ro)) nil))
+         (b (if (fx= (cdr bo) 0) (read-file obj) ""))
+         (ok (fx> (len b) 64))
+         (sh (if ok (bytes-u64-at b 40) 0))
+         (sn (if ok (bytes-u16-at b 60) 0))
+         (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0))
+         (fn (lambda ((nm str)) -> (pair i64 i64) (if ok (find-elf-sym b sh sn so nm) (cons -1 0))))
+         (h (lambda ((nm str)) -> str (cat "__xa_a64_tramp_" nm)))
+         (names (if os '("enter_os" "exit_os" "catch_os") '("entry" "exit" "catch_f" "catch_r")))
+         (en (car names))
+         (ca (nth 2 names))
+         (cr (if os "catch_os" "catch_r"))
+         (slow (funcall fn "xa_lf_slow_g_v6"))
+         (rest (funcall fn (funcall h "tc_rest")))
+         ;; Change word w of helper nm to v.
+         (hp (lambda ((tag str) (nm str) (w i64) (v i64)) -> (pair str (pair i64 (pair str str))) (a64-row (cat nm "_" tag) (a64-word b (funcall fn (funcall h nm)) w 0 0) (bytes-u32 v) (cat "helper " (funcall h nm) " is not a reviewed build"))))
+         (ret (lambda ((nm str)) -> (pair str (pair i64 (pair str str))) (a64-row (cat nm "_ret") (car (funcall fn (funcall h nm))) (bytes-u32 3596551104) (cat "helper " (funcall h nm) " is not a reviewed build"))))
+         (form "is not the slow path that the compiler emits")
+         (nop 3573751839)
+         ;; Change the first word w of the slow path to v.
+         (sw (lambda ((tag str) (w i64) (v i64)) -> (pair str (pair i64 (pair str str))) (a64-row tag (a64-word b slow w 0 0) (bytes-u32 v) form)))
+         ;; Point the shim's call of nm at another function, take it out, rename the helper, and pass another save buffer.
+         (sp (lambda ((nm str)) -> (list (pair str (pair i64 (pair str str))))
+               (let ((o (a64-bl-to b slow (car (funcall fn (funcall h nm))) 0)) (n (string-find b (cat (funcall h nm) (bytes-byte 0)) 0)))
+                 (list (a64-row (cat nm "_other_fn") o (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car rest) o) 2) 67108863))) (if (equal nm en) "arity could not be verified" form)) (a64-row (cat nm "_no_call") o (bytes-u32 nop) (if (equal nm en) "arity could not be verified" form))
+                       (a64-row (cat nm "_missing") n "__xb" (if (equal nm en) "arity could not be verified" form)) (a64-row (cat nm "_other_buffer") (fx- o (if (equal nm en) (if os 12 20) 4)) (bytes-u32 (fx+ 2432697321 (fxshl 376 10))) "FAIL aarch64 xa_lf_fast_g_v6")))))
+         ;; The slow path with the frame size of the other mode, in the prologue and in the epilogue.
+         (sz (fxshl (if otel 544 528) 10))
+         (sz2 (fxshl (if otel 528 544) 10))
+         (fa (a64-word b slow (fx+ 3506439167 sz) 0 0))
+         (fz (a64-word b slow (fx+ 2432697343 sz) 0 0))
+         (frame (if (or (fx< fa 0) (fx< fz fa)) "" (cat (bytes-u32 (fx+ 3506439167 sz2)) (sub b (fx+ fa 4) fz) (bytes-u32 (fx+ 2432697343 sz2)))))
+         (pad (a64-bl-to b slow (car (funcall fn (funcall h en))) 0))
+         (e1 (a64-word b slow 2457865280 0 0)) (e2 (a64-word b slow 2457865280 1 0)) (e3 (if os e2 (a64-word b slow 2457865280 2 0)))
+         ;; The call of the program's function, right before `rt_ffi_val_to_i64`, pointed at `nm`.
+         (user (fx- (a64-bl-to b slow (car (funcall fn "rt_ffi_val_to_i64")) 0) 4))
+         (uc (lambda ((tag str) (nm str)) -> (pair str (pair i64 (pair str str)))
+               (a64-row tag (if (fx< (car (funcall fn nm)) 0) -1 user) (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car (funcall fn nm)) user) 2) 67108863))) form)))
+         (cs (append
+               (list (funcall ret en) (funcall ret (cadr names)) (funcall ret ca) (funcall ret "tc_rest")
+                     (funcall hp "save_dropped" en 4160815408 nop) (funcall hp "save_slot" en 4160815408 4160848176) (funcall hp "tc_offset" en 4181762960 4181763984)
+                     (funcall hp "arg_clobbered" en 4160815408 3531603968) (funcall hp "arg_saved" en 4160815408 4160815392)
+                     (funcall hp "chain_dropped" ca 4181739824 nop) (funcall hp "chain_slot" ca 4181739824 4181740848) (funcall hp "reg_clobbered" ca 3531604211 3531604215)
+                     (a64-row "other_frame" (if (equal frame "") -1 fa) frame (cat "helper " (funcall h en) " is not a reviewed build")))
+               (if os nil (list (funcall ret cr) (funcall hp "chain_dropped" cr 4181739824 nop) (funcall hp "chain_slot" cr 4181739824 4181740848) (funcall hp "reg_clobbered" cr 3531604211 3531604215)))
+               ;; The slow path itself: after the program's function, in a catch pad, in an error constant.
+               (list (funcall sw "exit_skipped" 4177590240 335544324) (funcall sw "result_dropped" 4181784544 nop) (funcall sw "pad_and_sp" 2432696863 2453668383)
+                     (funcall sw "pad_add_wsp" 2432696863 289406495) (funcall sw "pad_eor_sp" 2432696863 3530818079) (funcall sw "error_from_x28" 2457865280 2853962720)
+                     (a64-row "error_keeps_x0_in_every_copy" e1 (if (fx< e3 0) "" (cat (bytes-u32 4068474912) (sub b (fx+ e1 4) e2) (bytes-u32 4068474912) (if os "" (cat (sub b (fx+ e2 4) e3) (bytes-u32 4068474912))))) form)
+                     (a64-row "call_at_2" (if (fx< pad 0) -1 (fx+ (car slow) 8))
+                              (if (fx< pad 0) "" (cat (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car (funcall fn (funcall h en))) (fx+ (car slow) 8)) 2) 67108863))) (sub b (fx+ (car slow) 12) pad) (bytes-u32 nop)))
+                              "arity could not be verified")
+                     (funcall uc "call_rt_gc_run" "rt_gc_run") (funcall uc "call_rt_bad_ret" "rt_bad_ret") (funcall uc "call_own_export" "g_v6")
+                     (a64-row "err_active_size" (if ok (fx+ (at (find-elf-sym-rec b sh sn so "rt_lib_err_active") 0) 16) -1) (bytes-concat (list (bytes-u32 0) (bytes-u32 0))) "FAIL aarch64 xa_lf_fast_g_v6"))
+               (if otel
+                 (list (funcall hp "depth_1_tc_offset" en 4182185520 4182186544) (funcall hp "depth_2_tc_offset" en 4182187568 4182186544) (funcall hp "depth_1_slot" en 4177546544 4177548592)
+                       (funcall hp "depth_2_slot" en 4177547568 4177548592) (funcall hp "depth_1_dropped" en 4177546544 nop) (funcall hp "depth_2_dropped" en 4177547568 nop)
+                       (funcall hp "depth_clobbers_x0" en 4182185520 4182185504) (funcall hp "unwind_tc" ca 2853962721 2854159329) (funcall hp "depth_slot" cr 4181740834 4181741858))
+                 nil)
+               (append (funcall sp en) (funcall sp (cadr names)) (funcall sp ca) (if os nil (funcall sp cr)))))
+         (rel (if (fx< pad 0) "" (patch-text-rela-m8 b sh sn 0 (fx- (fx- pad 8) (fx- (car slow) (at (find-elf-sym-rec b sh sn so "xa_lf_slow_g_v6") 2))))))
+         (f2 (if (equal rel "") (cons (cat pre "_pad setup failed") f1) (run-elf-patch ivf dir (cat pre "_pad") rel "xa_lf_fast_g_v6" form (cat pre "_pad") f1)))
+         (f3 (if os (chk (and (a64-by-name ivf obj "__xa_a64_tramp_enter_os") (a64-by-name ivf obj "__xa_a64_tramp_exit_os") (a64-by-name ivf obj "__xa_a64_tramp_catch_os")) (cat pre " helpers pass by name") f2) f2))
+          (bad-rest (if (fx< (car rest) 0) "" (cat (sub b 0 (car rest)) (bytes-u32 3596551104) (sub b (fx+ (car rest) 4) (len b)))))
+          (f4 (if os (a64-bad-rest ivf dir pre bad-rest "exit_os" (a64-bad-rest ivf dir pre bad-rest "catch_os" f3)) f3)))
+    (a64-plants ivf dir pre b cs (if os 5 2) f4)))
+
+;; The guarded shim of a whole AArch64 object must pass for the pinned builds that GZ59 does not plant in, and when the program
+;; uses `ffi-handle-take` (`extra`), which makes the catch helpers call another runtime function.
+(def- check-a64-build ((alien str) (ivf str) (dir str) (mode str) (flags (list str)) (extra str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((pre (cat "GZ59_a64_build_" mode)) (src (cat dir "/" pre ".aln")) (obj (cat dir "/" pre ".o"))
+         (_w (write-file src
+               (cat "(def g-v6 ((a int) (sp int) (op int) (ol int) (x5 int) (x6 int)) -> int !ffi\n"
+                    "  (if (and (fixnump a) (fixnump ol) (fx< a 5) (fx>= ol 1) (fx<= ol 32)) (ffi-hkdf-sha256-expand sp 32 0 0 op ol) -5))\n"
+                    "(export-c \"g_v6\" g-v6 ((a i64) (sp c-ptr) (op c-ptr) (ol i64) (x5 i64) (x6 i64)) -> int :on-error -99)\n" extra)))
+         (bo (run (append (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "gz_" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--file" src "--out-obj" obj) flags)))
+         (ro (run (list ivf "--ct-leaf" obj)))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "CT-LEAF PASS aarch64 xa_lf_fast_g_v6") (str-has (car ro) "all pass")) (cat pre " object passes: " (car bo) (car ro)) nil))
+         (b (if (fx= (cdr bo) 0) (read-file obj) "")) (ok (fx> (len b) 64)) (sh (if ok (bytes-u64-at b 40) 0)) (sn (if ok (bytes-u16-at b 60) 0))
+         (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0))
+         (fn (lambda ((nm str)) -> (pair i64 i64) (if ok (find-elf-sym b sh sn so nm) (cons -1 0))))
+         (h (funcall fn (if (equal (car flags) "-Os") "__xa_a64_tramp_catch_os" "__xa_a64_tramp_catch_r")))
+         (plain (funcall fn "rt_ffi_set_last_err_val")) (o (a64-bl-to b h (car (funcall fn "rt_ffi_set_last_err_val_h")) 0)))
+    (cond ((equal extra "") (cons f1 1))
+          ((or (fx< o 0) (fx< (car plain) 0)) (cons (cons (cat pre " setup failed") f1) 2))
+          (t (cons (run-elf-patch ivf dir (cat pre "_plain_setter") (cat (sub b 0 o) (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car plain) o) 2) 67108863))) (sub b (fx+ o 4) (len b)))
+                     "xa_lf_fast_g_v6" "is not a reviewed build" (cat pre "_plain_setter") f1) 2)))))
+
+;; `b` with every instruction word `from` of function f, from word j on, changed to `to`.
+(def- a64-every ((b str) (f (pair i64 i64)) (from i64) (to i64) (j i64)) -> str
+  (let ((o (a64-word b f from 0 j)))
+    (if (fx< o 0) b (a64-every (cat (sub b 0 o) (bytes-u32 to) (sub b (fx+ o 4) (len b))) f from to (fx+ (fx/ (fx- o (car f)) 4) 1)))))
+
+;; A stock shim whose result spill (`str`/`ldr x0, [sp, #472]`) goes elsewhere, and whose buffer (`add x9, sp, #352`) may move:
+;; the shim must be refused with `need`.
+(def- a64-spill-plant ((ivf str) (dir str) (tag str) (b str) (f (pair i64 i64)) (buf i64) (st i64) (ld i64) (need str) (fs (list str))) -> (list str) (!fs !exec)
+  (let ((x (a64-every (a64-every (a64-every b f 2433057769 buf 0) f 4177588192 st 0) f 4181782496 ld 0)))
+    (if (equal x b) (cons (cat tag " setup failed") fs)
+      (run-elf-patch ivf dir tag x "xa_lf_slow_alien_sha256" need tag fs))))
+
+;; `b` with words of the function `f` replaced: each row is (word index, the word of the genuine build, the planted word). "" when a
+;; word of the build is not the expected one.
+(def- a64-patch ((b str) (f (pair i64 i64)) (rs (list (list i64)))) -> str
+  (if (null rs) b
+    (let* ((r (car rs)) (o (fx+ (car f) (fx* (nth 0 r) 4))))
+      (if (or (fx< (car f) 0) (fx>= (fx* (nth 0 r) 4) (cdr f)) (not (fx= (bytes-u32-at b o) (nth 1 r)))) ""
+        (a64-patch (cat (sub b 0 o) (bytes-u32 (nth 2 r)) (sub b (fx+ o 4) (len b))) f (cdr rs))))))
+
+;; Run each planted `--otel` stock shim in `cs`, as ((tag leaf refusal) . rows): the audit of the leaf must refuse it.
+(def- a64-stock-plants ((ivf str) (dir str) (b str) (sh i64) (sn i64) (so i64) (cs (list (pair (list str) (list (list i64))))) (n i64) (fs (list str))) -> (pair (list str) i64) (!fs !exec)
+  (if (null cs) (cons fs n)
+    (let* ((c (car cs))
+           (tag (cat "GZ60_otel_stock_" (nth 0 (car c))))
+           (leaf (nth 1 (car c)))
+           (x (a64-patch b (find-elf-sym b sh sn so leaf) (cdr c))))
+      (a64-stock-plants ivf dir b sh sn so (cdr cs) (fx+ n 1)
+        (if (equal x "") (cons (cat tag " setup failed") fs) (run-elf-patch ivf dir tag x leaf (nth 2 (car c)) tag fs))))))
+
+;; Stock slow shims of the -O2 --otel build whose helpers would save the OTel depths where the shim writes, or past its frame.
+;; `sha256` has a frame of 528 bytes, its save buffer at sp+352 and the depth slots at sp+504 and sp+512; `aes128_gcm_open` has
+;; 592, sp+416 and sp+568. The plants use the words of an argument's marshalling.
+(def- a64-stock-cases () -> (list (pair (list str) (list (list i64))))
+  (list
+    (cons (list "sp_shrunk" "xa_lf_slow_alien_sha256" "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry")
+      (quote ((14 3019900864 3019900000) (20 2432746493 2432754685) (32 3531604214 2432713727) (39 4165862368 4165796832) (42 4165895136 4165829600)
+              (45 4165927904 4165862368) (48 4165960672 335544323) (49 2483039283 2432713727) (50 4162683808 335544346)
+              (77 1833576424 1833510888) (78 1833644010 1833578474) (79 1833711596 1833646060) (80 1833779182 1833713646)
+              (81 2839837693 2839772157) (82 2839892979 2839827443) (83 2839960565 2839895029) (84 2840028151 2839962615)
+              (85 2840095737 2840030201) (86 2840163323 2840097787) (87 2433238015 2433221631))))
+    (cons (list "x9_recomputed" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433213417) (49 2483039283 4177527072) (50 4162683808 3573751839))))
+    (cons (list "x29_recomputed" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433164221) (49 2483039283 4177527712) (50 4162683808 3506906045))))
+    (cons (list "x23_slot_1" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433213431) (49 2483039283 4177527520) (50 4162683808 3573751839))))
+    (cons (list "x22_slot_2" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433221622) (49 2483039283 4177527488) (50 4162683808 3573751839))))
+    (cons (list "x24_offset" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433213432) (49 2483039283 4177528576) (50 4162683808 3573751839))))
+    (cons (list "stp_negative" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433229801) (49 2483039283 2839478560) (50 4162683808 3573751839))))
+    (cons (list "one_path" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((48 4165960672 2433213431) (49 2483039283 3019898944) (50 4162683808 4177527520))))
+    (cons (list "gcm_slot" "xa_lf_slow_alien_aes128_gcm_open" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((82 4181800928 2433278967) (83 2483040066 4177527520) (84 4162421664 3573751839))))
+    (cons (list "low_base" "xa_lf_slow_alien_sha256" "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch")
+      (quote ((0 3506979839 3506914303) (1 2835643389 2835381245) (2 2835698675 2835436531) (3 2835766261 2835504117)
+              (4 2835833847 2835571703) (5 2835901433 2835639289) (6 2835969019 2835706875) (7 1829382120 1829119976)
+              (8 1829449706 1829187562) (9 1829517292 1829255148) (10 1829584878 1829322734) (11 2836269024 2836006880)
+              (12 2836336610 2836074466) (20 2432746493 2432943101) (33 2433057769 2432992233) (39 4165862368 4165600224)
+              (42 4165895136 4165632992) (45 4165927904 4165665760) (48 4165960672 4177553312) (49 2483039283 3573751839)
+              (50 4162683808 3573751839) (57 4177588192 4177580000) (58 2433057769 2432992233) (60 4181782496 4181774304)
+              (65 2433057769 2432992233) (72 2433057769 2432992233) (77 1833576424 1833314280) (78 1833644010 1833381866)
+              (79 1833711596 1833449452) (80 1833779182 1833517038) (81 2839837693 2839575549) (82 2839892979 2839630835)
+              (83 2839960565 2839698421) (84 2840028151 2839766007) (85 2840095737 2839833593) (86 2840163323 2839901179)
+              (87 2433238015 2433172479))))))
+
+;; `--otel` stock shims (`GZ60`): the helpers of an `--otel` build save the OTel depths at `x9+152` and `x9+160`, so the audit of a
+;; slow shim holds 168 bytes at `x9` to its frame and to their contents. The object passes; it fails with the frame of one shim 16
+;; bytes smaller, with its buffer moved, with a store into a depth slot, and with an entry helper that is no reviewed build.
+(def- check-a64-stock-otel ((alien str) (ivf str) (repo str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((obj (cat dir "/GZ60_cabi_a64_otel.o"))
+         (bo (run (list alien "--target" "aarch64-linux" "-O2" "--otel" "--lib" "-g" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--lib-dir" (cat repo "/lib")
+                        "--file" (cat repo "/lib/secret_mods/crypto_cabi.aln") "--out-obj" obj)))
+         (ro (run (list ivf "--ct-leaf" obj)))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "all pass")) (cat "GZ60_otel_stock object passes: " (car bo) (car ro)) nil))
+         (b (if (fx= (cdr bo) 0) (read-file obj) ""))
+         (ok (fx> (len b) 64))
+         (sh (if ok (bytes-u64-at b 40) 0))
+         (sn (if ok (bytes-u16-at b 60) 0))
+         (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0))
+         (f (if ok (find-elf-sym b sh sn so "xa_lf_slow_alien_sha256") (cons -1 0)))
+         (h (if ok (find-elf-sym b sh sn so "__xa_a64_tramp_entry") (cons -1 0)))
+         ;; `sub sp, sp, #528` and `add sp, sp, #528`; `str x16, [x9, #152]` of the entry helper
+         (fa (a64-word b f 3506979839 0 0))
+         (fz (a64-word b f 2433238015 0 0))
+         (hs (a64-word b h 4177546544 0 0))
+         (at-entry "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry")
+         (at-exit "uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch"))
+    (if (or (fx< fa 0) (fx< fz fa) (fx< hs 0))
+      (cons (cons "GZ60_otel_stock setup failed" f1) 2)
+      ;; The buffer at sp+376, where the depth saves end past the frame; the spill into the first, then the second depth slot.
+      (a64-stock-plants ivf dir b sh sn so (a64-stock-cases) 6
+        (->>
+          (run-elf-patch ivf dir "GZ60_otel_stock_small_frame" (cat (sub b 0 fa) (bytes-u32 (fx- 3506979839 16384)) (sub b (fx+ fa 4) fz) (bytes-u32 (fx- 2433238015 16384)) (sub b (fx+ fz 4) (len b)))
+            "xa_lf_slow_alien_sha256" at-entry "GZ60_otel_stock_small_frame" f1)
+          (a64-spill-plant ivf dir "GZ60_otel_stock_high_buffer" b f 2433082345 4177574880 4181769184 at-entry)
+          (a64-spill-plant ivf dir "GZ60_otel_stock_depth_slot_1" b f 2433057769 4177592288 4181786592 at-exit)
+          (a64-spill-plant ivf dir "GZ60_otel_stock_depth_slot_2" b f 2433057769 4177593312 4181787616 at-exit)
+          (run-elf-patch ivf dir "GZ60_otel_stock_bad_entry" (cat (sub b 0 hs) (bytes-u32 4177548592) (sub b (fx+ hs 4) (len b)))
+            "xa_lf_slow_alien_sha256" "called helper __xa_a64_tramp_entry failed helper verification" "GZ60_otel_stock_bad_entry"))))))
+
+;; An export that takes a handle, beside the guarded one.
+(def- htake () -> str "(def h-take ((h int)) -> int !ffi (len (str (ffi-handle-take h))))\n(export-c \"h_take\" h-take ((h i64)) -> i64)\n")
+
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir "ct_leaf.XXXXXX" "ct_leaf_audit_test: failed to create temporary directory"
@@ -2870,6 +3113,12 @@
               (check-cabi-guarded-zc-elf alien ivf dir)
               (check-otel-saves alien ivf dir "gs" (list "--lib-tc=gs")) (check-otel-saves alien ivf dir "r15" (list "--lib-tc=r15"))
               (check-otel-saves alien ivf dir "a64" (list "--target" "aarch64-linux"))
+              (check-a64-tramp alien ivf dir "o2" (list "-O2")) (check-a64-tramp alien ivf dir "o2_otel" (list "-O2" "--otel")) (check-a64-tramp alien ivf dir "o1_lse_otel" (list "-O1" "--otel" "--a64-lse"))
+              (check-a64-tramp alien ivf dir "os_lse" (list "-Os" "--a64-lse")) (check-a64-tramp alien ivf dir "os_otel" (list "-Os" "--otel"))
+              (check-a64-build alien ivf dir "o2_lse" (list "-O2" "--a64-lse") "") (check-a64-build alien ivf dir "os" (list "-Os") "")
+              (check-a64-build alien ivf dir "os_otel_lse" (list "-Os" "--otel" "--a64-lse") "")
+              (check-a64-build alien ivf dir "o2_htake" (list "-O2") (htake)) (check-a64-build alien ivf dir "os_otel_htake" (list "-Os" "--otel") (htake))
+              (check-a64-stock-otel alien ivf repo dir)
               (check-outlined-swap alien ivf dir "gs" (list "--lib-tc=gs")) (check-outlined-swap alien ivf dir "r15" (list "--lib-tc=r15"))
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)

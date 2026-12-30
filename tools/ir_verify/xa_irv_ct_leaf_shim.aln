@@ -270,13 +270,13 @@
 ;; Clear bitmask `bits` from `m`.
 (def- xcl-bit-clr ((m i64) (bits i64)) -> i64 (fxand m (fxxor -1 bits)))
 
-;; Invalidate the active `'tramp-entry` save-buffer token in cell `-3` if `[lo, end)` overlaps `[blo, blo+120)` or `[blo+136, blo+152)`.
+;; Invalidate the save-buffer token `(blo, bhi)` in cell `-3` if `[lo, end)` overlaps `[blo, blo+120)` or `[blo+136, bhi)`.
 (def xcl-shim-inval-sb-tok (st (lo i64) (end i64))
   (let* ((bv3 (get-or (at st 1) -3 -1))
          (hit (and (fx= (xcl-k bv3) 5)
                    (let ((blo (xcl-splo bv3)))
                      (or (and (fx< lo (fx+ blo 120)) (fx> end blo))
-                         (and (fx< lo (fx+ blo 152)) (fx> end (fx+ blo 136))))))))
+                         (and (fx< lo (xcl-max (fx+ blo 152) (xcl-sphi bv3))) (fx> end (fx+ blo 136))))))))
     (if hit (vec (at st 0) (del (at st 1) -3)) st)))
 
 ;; Validate a load of width `w` at byte offset `d` from `TC_SAVE_BUF (35)` under `pol`, returning an error string or nil.
@@ -446,6 +446,9 @@
     ((and (equal arch "aarch64") (equal name "__xa_a64_tramp_exit")) (vec 8 0 'exit))
     ((and (equal arch "aarch64") (equal name "__xa_a64_tramp_catch_f")) (vec 8 0 'catch-f))
     ((and (equal arch "aarch64") (equal name "__xa_a64_tramp_catch_r")) (vec 8 0 'catch-r))
+    ;; The -Os helpers: the model does not follow them, so by name they pass only as reviewed builds.
+    ((and (equal arch "aarch64") (or (equal name "__xa_a64_tramp_enter_os") (equal name "__xa_a64_tramp_exit_os") (equal name "__xa_a64_tramp_catch_os")))
+     (vec 8 0 'os))
     ((and (fx> (len name) 11) (equal (sub name 0 11) "xa_lf_fast_"))
      (let ((row (xcl-shim-op-lookup (sub name 11 (len name)) smap)))
        (if (null row) nil (vec 5 0 row))))
@@ -1814,7 +1817,8 @@
 ;; Collect section-validated `STT_OBJECT` definitions for exact runtime gate counters `rt_lib_err_active` and
 ;; `rt_lib_leaf_gate` in strict worst-case `O(S)` time (fixed-length NUL-terminated match strictly inside `.strtab`;
 ;; zero unbounded rescans and zero per-symbol `PT_LOAD` scans). Validates `fixnump` numeric domains, writable
-;; non-executable `PROGBITS`/`NOBITS` sections, full 8-byte section bounds, and `SHT_PROGBITS` file extents.
+;; non-executable `PROGBITS`/`NOBITS` sections, a size of 8 or more (on AArch64 also 0 for `rt_lib_leaf_gate`, a `.bss`
+;; counter), full 8-byte section bounds, and `SHT_PROGBITS` file extents.
 (def- xcl-elf-gate-objs ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (str-end i64) (i i64) (n i64) acc)
   (if (fx>= i n)
     acc
@@ -1836,7 +1840,7 @@
                (sz (bytes-u64-at s (fx+ e 16)))
                (sec-ok
                  (and (fx= st-ty 1) (fx> shndx 0) (fx< shndx shnum)
-                      (fixnump val) (fixnump sz) (fx>= sz 8)
+                      (fixnump val) (fixnump sz) (or (fx>= sz 8) (and (fx= sz 0) (fx= (bytes-u16-at s 18) 183) (equal nm "rt_lib_leaf_gate")))
                       (fx>= val 0) (fx> (fx+ val 8) val)
                       (let* ((tsh (xcl-shdr s shoff shndx)) (tsty (at tsh 0))
                              (tflg (at tsh 1)) (tva (at tsh 2)) (toff (at tsh 3)) (tsz (at tsh 4)))
@@ -2097,7 +2101,7 @@
               (let ((tag (cond ((and (not a64) (fx= rt 2) (or (fx= op 12) (fx= op 1)))
                                  (cons 'data-pc32 (cons st-sh (fx+ (fx+ st-val addend) 4))))
                                 ((and a64 (fx= rt 275)) (cons 'data-adrp (cons st-sh (fx+ st-val addend))))
-                                ((and a64 (fx= rt 286)) (cons 'data-ldst64 (cons st-sh (fx+ st-val addend))))
+                                ((and a64 (or (fx= rt 277) (fx= rt 286))) (cons (if (fx= rt 277) 'data-lo12 'data-ldst64) (cons st-sh (fx+ st-val addend))))
                                 (t (cons 'other 0)))))
                 (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk allow-286 asym gobjs
                   (put cm ii tag) lset leaders errs))))))))))
@@ -2160,7 +2164,7 @@
        (let ((sub (if (fx> (len pol) 2) (at pol 2) nil)))
          (cond
            ((eq sub 'entry) nil)
-           ((and (equal tnm "__xa_a64_tramp_tc_rest") (or (eq sub 'exit) (eq sub 'catch-r))) 'tc-rest)
+           ((and (equal tnm "__xa_a64_tramp_tc_rest") (or (eq sub 'exit) (eq sub 'catch-r) (eq sub 'os))) 'tc-rest)
            ((and (or (equal tnm "rt_ffi_set_last_err_val") (equal tnm "rt_ffi_set_last_err_val_h")) (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-err)
            ((and (equal tnm "rt_arena_unwind_to_depth") (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-arena)
            ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
@@ -2309,21 +2313,22 @@
 (def- xcl-shim-del-cells (cm (c i64) (ce i64))
   (if (fx> c ce) cm (xcl-shim-del-cells (del cm c) (fx+ c 1) ce)))
 
-;; Clear all save-buffer cells `[lo, lo+120)` and `[lo+136, lo+152)`, then mark ONLY the 6 fast-path slots
+;; Clear all save-buffer cells `[lo, lo+120)` and `[lo+136, lo+size)`, then mark ONLY the 6 fast-path slots
 ;; `{16, 24, 80, 96, 136, 144}` with their exact `xcl-buf-load-val` provenance (plain scalar `1` for `buf[136]`
-;; in `pk == 6` callers so `pk == 8`-only `REENT_FLAG (38)` cannot prune edges), reset `st[85] = 0`, monotonically
-;; union `(ci-f, ci-r)` into `(st[86], st[88])` via `xcl-join-catch`, and record base token `-3`.
-(def- xcl-shim-tramp-entry-st (st (lo i64) (fpv i64) (sp i64) (ci-f i64) (ci-r i64))
+;; in `pk == 6` callers so `pk == 8`-only `REENT_FLAG (38)` cannot prune edges) and, when `size` is 168, the two
+;; OTel depths at `buf[152]` and `buf[160]` as public scalars. Reset `st[85] = 0`, monotonically union
+;; `(ci-f, ci-r)` into `(st[86], st[88])` via `xcl-join-catch`, and record the token `(lo, lo+size)` in cell `-3`.
+(def- xcl-shim-tramp-entry-st (st (lo i64) (size i64) (fpv i64) (sp i64) (ci-f i64) (ci-r i64))
   (let* ((cm0 (xcl-shim-del-cells (at st 1) (xcl-ckey lo) (xcl-ckey (fx+ lo 119))))
-         (cm1 (xcl-shim-del-cells cm0 (xcl-ckey (fx+ lo 136)) (xcl-ckey (fx+ lo 151))))
+         (cm1 (xcl-shim-del-cells cm0 (xcl-ckey (fx+ lo 136)) (xcl-ckey (fx+ lo (fx- size 1)))))
          (st-clr (vec (at st 0) cm1))
          (st0 (xav-list-fold
                 (lambda (acc (off i64))
                   (let ((a (fx+ lo off))
-                        (sv (if (fx= off 136) 1 (xcl-buf-load-val off 8 8))))
+                        (sv (if (or (fx= off 136) (fx>= off 152)) 1 (xcl-buf-load-val off 8 8))))
                     (xcl-cstore acc (xcl-ckey a) (xcl-ckey (fx+ a 7)) a (fx+ a 8) sv t)))
-                st-clr '(16 24 80 96 136 144)))
-         (st1 (xcl-cput (xcl-cput (xcl-cput st0 -1 fpv) -2 sp) -3 (xcl-spv lo lo)))
+                st-clr (if (fx> size 152) '(16 24 80 96 136 144 152 160) '(16 24 80 96 136 144))))
+         (st1 (xcl-cput (xcl-cput (xcl-cput st0 -1 fpv) -2 sp) -3 (xcl-spv lo (fx+ lo size))))
          (cp (xcl-join-catch (xcl-rv st1 86) (xcl-rv st1 88) ci-f ci-r)))
     (xcl-set (xcl-set (xcl-set st1 85 0) 86 (car cp)) 88 (cdr cp))))
 
@@ -2347,10 +2352,10 @@
          (cm2 (if (fx= (xcl-k v40) 5) (put cm1 -2 v40) (del cm1 -2))))
     (vec (at st 0) cm2)))
 
-;; True when `[lo, lo+120)` and `[lo+136, lo+152)` (excluding caller's `ret_off`/slot at `[lo+120, lo+136)`) match the
-;; active `'tramp-entry` token in cell `-3`, have all 6 fast-path slots public, and hold no secret/clobbered/verdict cells.
-(def- xcl-shim-tramp-exit-ok (st (lo i64)) -> bool
-  (and (fx= (get-or (at st 1) -3 -1) (xcl-spv lo lo))
+;; True when `[lo, lo+size)` but for the caller's slot at `[lo+120, lo+136)` matches the `'tramp-entry` token in cell `-3` (nothing
+;; was stored into it since), has all 6 fast-path slots public, and holds no secret/clobbered/verdict cells.
+(def- xcl-shim-tramp-exit-ok (st (lo i64) (size i64)) -> bool
+  (and (fx= (get-or (at st 1) -3 -1) (xcl-spv lo (fx+ lo size)))
        (xav-list-all-p
          (lambda ((off i64)) -> bool
            (let ((cj (xcl-cjoin-range st (xcl-ckey (fx+ lo off)) (xcl-ckey (fx+ lo (fx+ off 7))) 1)))
@@ -2360,7 +2365,7 @@
          (lambda ((ok bool) (c i64) (v i64)) -> bool
            (and ok
                 (if (or (and (fx>= c (xcl-ckey lo)) (fx<= c (xcl-ckey (fx+ lo 119))))
-                        (and (fx>= c (xcl-ckey (fx+ lo 136))) (fx<= c (xcl-ckey (fx+ lo 151)))))
+                        (and (fx>= c (xcl-ckey (fx+ lo 136))) (fx<= c (xcl-ckey (fx+ lo (fx- size 1))))))
                   (and (not (fx= v 2)) (not (fx= v 15)) (not (xcl-verdict-p v)))
                   t)))
          t (at st 1))))
@@ -2457,19 +2462,21 @@
        (let* ((sv (xcl-rv st 9)) (fpv (xcl-rv st 29)) (v11 (xcl-rv st 11)) (v12 (xcl-rv st 12))
               (ci-f (xcl-global-ci v11)) (ci-r (xcl-global-ci v12))
               (lo (if (fx= (xcl-k sv) 5) (xcl-splo sv) 1))
+              (size (xcl-shim-sb-size pol))
               (ok (and (fx= (xcl-rv st 28) 11) (fx= (xcl-k fpv) 5)
                        (fx= (xcl-k sv) 5) (fx= (xcl-splo sv) (xcl-sphi sv))
-                       sp-ok (fx>= lo sp-off) (fx<= (fx+ lo 152) 0) (fx= (fxand lo 7) 0)
+                       sp-ok (fx>= lo sp-off) (fx<= (fx+ lo size) 0) (fx= (fxand lo 7) 0)
                        (fx>= ci-f 0) (fx>= ci-r 0)))
               (e1 (if ok e0 (cons "invalid TCB/save-buf/catch-target args to __xa_a64_tramp_entry" e0)))
-              (st2 (if ok (xcl-shim-tramp-entry-st st-k lo fpv sp ci-f ci-r) st-k)))
+              (st2 (if ok (xcl-shim-tramp-entry-st st-k lo size fpv sp ci-f ci-r) st-k)))
          (cons (xcl-set (xcl-shim-clobber st2 '(9 10 11 12 16 17 30 80)) 81 -1) e1)))
       ((or (eq ck 'tramp-exit) (eq ck 'tramp-catch-f) (eq ck 'tramp-catch-r))
        (let* ((sv (xcl-rv st 9))
               (lo (if (fx= (xcl-k sv) 5) (xcl-splo sv) 1))
+              (size (xcl-shim-sb-size pol))
               (buf-ok (and (fx= (xcl-rv st 28) 11) (fx= (xcl-k sv) 5) (fx= (xcl-splo sv) (xcl-sphi sv))
-                           sp-ok (fx>= lo sp-off) (fx<= (fx+ lo 152) 0) (fx= (fxand lo 7) 0)
-                           (xcl-shim-tramp-exit-ok st-k lo)))
+                           sp-ok (fx>= lo sp-off) (fx<= (fx+ lo size) 0) (fx= (fxand lo 7) 0)
+                           (xcl-shim-tramp-exit-ok st-k lo size)))
               (arg-bad (and (not (eq ck 'tramp-exit)) (xcl-shim-arg-bad-p st '(0) nil)))
               (e1 (cond
                     ((not buf-ok) (cons "invalid TCB or uninitialized/corrupted save buffer passed to __xa_a64_tramp_exit/catch" e0))

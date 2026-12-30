@@ -349,8 +349,8 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   [`tests/crypto/constant_time/slhdsa_ct_taint_test.aln`](../tests/crypto/constant_time/slhdsa_ct_taint_test.aln) across x86-64 and
   AArch64 at `-O1` and `-O2`.
 - **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** reads the machine code of named functions.
-  **1,054** suite checks in
-  [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln) (`715` real `-g`
+  **1,329** suite checks in
+  [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln) (`990` real `-g`
   ELF/object/negative checks + `1` JIT ECC fuel check covering every x86-64 and AArch64 hardware crypto leaf
   including `rt_aead_aes256_cbc_hw`, all C-ABI zero-copy entry/fast/slow shims
   `alien_*`/`xa_lf_fast_alien_*`/`xa_lf_slow_alien_*`, and AArch64 outlined/TC trampoline helpers across
@@ -509,7 +509,7 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
   `xa-rt-aead-aes256-cbc-onto` in [`src/be/x64/xa_be_x64.aln`](../src/be/x64/xa_be_x64.aln)), and the C-ABI
   entry/fast/slow shims (`alien_*`, `xa_lf_fast_alien_*`, `xa_lf_slow_alien_*`) never pass through MIR, so
   [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their machine code directly
-  (`1,054` checks across x86-64 `--lib-tc=gs`/`r15` + AArch64). General-purpose register residue (outside ECC,
+  (`1,329` checks across x86-64 `--lib-tc=gs`/`r15` + AArch64). General-purpose register residue (outside ECC,
   ChaCha20, ModExp, and AArch64 `x30`/ECB/CBC key regs) and per-instruction latency beyond divides/bit-scans
   are not modeled.
 - **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`4,232` + `20`
@@ -715,6 +715,8 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 
 - **Allowlist:** Every byte must decode to a modeled opcode (legacy, SSE, VEX, EVEX, AArch64); unknown opcodes, inline data, indirect branches, divides, and secret bit-scans fail closed.
 - **Calls:** Hardware leaves may not call anything. The C-ABI shims and their trampoline helpers may call only the functions that the audit models for each kind of shim. For example, `xa_lf_slow_alien_aes128_gcm_open` passes with calls.
+- **AArch64 trampoline helpers:** the slow path of a guarded shim has no data-flow audit of its own. A guarded shim passes only if that path is, word for word, the trampoline that the compiler emits for its number of arguments, with its branches, and if each helper that it calls, and the save-restore helper below them, is a [reviewed build](../tools/ir_verify/xa_irv_ct_leaf_pin.aln) in the same file, for `--otel` when the frame is the `--otel` one. A reviewed build passes by its hash also where the data-flow rules cannot follow it (the `--otel` depth saves and the `--a64-lse` atomics). A hash says nothing about the bodies that a helper calls (`rt_ffi_cleanup_unwind`, `rt_otel_unwind_to_depth` and the other runtime functions): those are trusted by name.
+- **AArch64 stock slow shims:** the data-flow rules check these. At every call of a trampoline helper the save buffer that the shim passes in `x9` must lie inside its frame, and at exit and catch nothing may have been stored into it since the entry helper filled it, through any register and on any path. The buffer is 152 bytes, or 168 when the entry helper of the file is a reviewed `--otel` build, which keeps two OTel depths in the last 16. The reviewed `--otel` builds of the catch helpers pass only in such a file. A helper that the data-flow rules can follow passes them in either kind of file, so the audit does not check that the catch helpers of an `--otel` file restore the depths. This covers the stock shims of `-g` objects at `-O1` and `-O2`; those of a `-Os` object or of a shared library are refused.
 - **Branches:** Conditional branches must test public flags/registers. The [policy tables](../tools/ir_verify/xa_irv_ct_leaf.aln) allow two exceptions, the accept/reject branch of a hardware AEAD open and the input range gates of the AVX2 NTT/PQMul leaves:
   - **AEAD leaves pinned by SHA-256:** `rt_aead_aes128_gcm_fast_hw`, `rt_aead_aes256_gcm_fast_hw` and `rt_aead_aes256_gcm_siv_hw` on x86-64; `rt_aead_aes128_gcm_hw`, `rt_aead_aes256_gcm_hw` and the ChaCha20-Poly1305 leaf (symbol `rt_aead_chacha20_avx2`) on AArch64. The machine code of the leaf must match a [reviewed hash](../tools/ir_verify/xa_irv_ct_leaf_pin.aln) and must have exactly one such branch.
   - **AEAD leaves decided by shape:** `rt_aead_aes128_gcm_hw`, `rt_aead_aes256_gcm_hw`, `rt_aead_chacha20_avx2` and `rt_aead_chacha20_avx512` on x86-64. The leaf may have at most one branch on secret data, taken at most once on any path. It must be a `je` or `jne` directly after a 64-bit `or r1, r2` of two different registers, or after `ptest x, x` or `vptest x, x`. The audit checks this shape only, not what the registers hold, so it does not show that the branch tests the tag.
@@ -725,7 +727,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,054 checks
+build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_test.aln --run main   # 1,329 checks
 ```
 
 ---
@@ -761,7 +763,7 @@ build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_t
   `> 2 KiB` contexts, and high-offset seeks up to `2^60 - 1`), `diff_webauth_jwks_openssl.aln`,
   `diff_hpke_xwing.aln`, `diff_gcm_siv_openssl.aln`, and `diff_aes_gcm_any_iv_openssl.aln` (**0
   mismatches**).
-- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**4,232** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**1,054** checks: `715` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`; the 123 leaf-audit unit tests run separately inside `alien-ir-verify --selftest`).
+- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**4,232** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**1,329** checks: `990` ELF/object/negative + `1` JIT fuel + `338` synthetic `--ct-leaf-hex`; the 123 leaf-audit unit tests run separately inside `alien-ir-verify --selftest`).
 - **7. Post-Quantum ACR TLS 1.3 & QUIC:** Runs [`t63_acr_tls_aes256_mldsa_pq.aln`](../tests/acr/t63_acr_tls_aes256_mldsa_pq.aln) and [`t64_acr_quic_pq_hw_aead.aln`](../tests/acr/t64_acr_quic_pq_hw_aead.aln) on x86-64 (`-O1`, `-O2`) and AArch64 (`qemu-aarch64`) with live OpenSSL interop.
 - **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **18** repo-wide source footgun rules (**301** v2 self-test cases), **39** pure `--caps none` modules, and the Web Live import-size budget (`62,920 <= 819,200 B`); hello-world dead-stripping of `rt_zc_*` / `rt_aead_*` symbols on x86-64 and AArch64 ELFs is verified separately by [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln).
 

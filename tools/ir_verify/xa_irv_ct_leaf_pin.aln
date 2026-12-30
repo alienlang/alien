@@ -108,6 +108,250 @@
         (list (cat "+0x" (xcl-hex (xcl-max 0 (fx- o lo))) ": relocation inside a leaf that is pinned by hash (the linker would change reviewed code)"))
         (xcl-pin-rela-loop rs (fx+ i 1) lo hi arch)))))
 
+;;; AArch64 trampoline helpers
+
+;; SHA-256 of every reviewed build of a trampoline helper that AArch64 export shims share, in the form of `xcl-tramp-form`:
+;; without, then with `--a64-lse`, or one hash where that makes no difference. `otel`: the builds for `--otel`, which save the
+;; depths `TC[77352]` and `TC[77368]` at `x9+152` and `x9+160`. -O1 and -O2 emit the same code, -Os has its own helpers. After an
+;; intended change to a helper, read its new code and replace all its hashes; the refusal prints the new one. The builds are those
+;; of -O2 and of -Os, each with and without `--otel` and `--a64-lse`; GZ59 audits all eight.
+(def- xcl-reviewed-tramp ((nm str) (otel bool)) -> (list str)
+  (cond
+    ((equal nm "__xa_a64_tramp_entry")
+     (if otel (list "be7233ee7962f5ca014ef5cc1299d18c467a699984f75241afe8bbe72392c10c" "0a9eb9e7fbcd2cb00eb1aba514e635df7418c55f6116e2710ae944c53b75dd0e")
+       (list "1d3fd5c70ac167742f8cf558b96a4333d812ac2a7239c9d370fea4244592ba13" "61bc01b68e7773124d87d56f4c52dc2cba68f4b72dc2c8b0386d758914afc63b")))
+    ((equal nm "__xa_a64_tramp_exit")
+     (list "6e3cf09e0a0e03b336cad08fa2c20d34381e246731d5a410bd5fc630b38199d2" "ebacc38f9ca51c7986c94a1c9656f10485ff6eccc243d2b009ac16a35a043f97"))
+    ((equal nm "__xa_a64_tramp_catch_f")
+     (if otel (list "7a452681ade1abbe09e465034f4b967c9a4ff7549b680e82b8b2a0edf6a7a0c9")
+       (list "e304b54251b16ae79932ead2ce2bd11eedc663da559652ace05d6d9876dd01f8")))
+    ((equal nm "__xa_a64_tramp_catch_r")
+     (if otel (list "2d89efef1dd0269e517697977bb158f9b95637c22716604664b65222f84cae42")
+       (list "6e2dbb4cade1a1266d0777f0854b9b9167badbdea843141b36a4a08ba2de990b")))
+    ((equal nm "__xa_a64_tramp_tc_rest")
+     (list "3d7c4a5aef441660cc9889a914dca4ab1d81874d7abfe32bd9b079674f3c9c3d"))
+    ((equal nm "__xa_a64_tramp_enter_os")
+     (if otel (list "47e8bb74bb83320a667be16ff141a07dd14b420f0880d4c38e7bc633be710ef7" "57cb17003a7491cc0608ef46e6738c2a6d9bcf20ab4c3d514709d0fb6c49d4f9")
+       (list "2a96fc4d798f07f51da1a60c5069d77c20655024fa90d3596cc9fcb41020585e" "403dd3235e5707b819d7c949c28e7d840ad74df6fb55cff6dc576ab337584962")))
+    ((equal nm "__xa_a64_tramp_exit_os")
+     (list "de5244f2a7bb8e9bec2f5020a4a413685689f42f1638c554b3d092b43c4172f3" "88d3a080e4a208fff1733936dd5fe74294629111598242929c5f062689793cf7"))
+    ((equal nm "__xa_a64_tramp_catch_os")
+     (if otel (list "dd365d70f7c1af54d3e34244da96dde94240528d040239860c9893c6e935f28e")
+       (list "2e240245afd3775f13274cf9f4ee8783c9e04e938be247cfacf8ded935a22444")))
+    (t nil)))
+
+;; Name of what the `adrp` at index i, or the `add` right after an `adrp`, addresses in a helper: `rt_bad_ret` or one of the two
+;; error counters. Nil for anything else.
+(def- xcl-tramp-sym (im cm (i i64) (addr i64) (et-rel bool) gobjs asym)
+  (let* ((k (if (fx= (at (get im i) 1) 12) i (fx- i 1))) (a (get im k)) (b (get im (fx+ k 1))) (tag (if (null cm) nil (get cm i))) (ref (if (pairp tag) (cdr tag) nil))
+         (va (if (null b) -1 (fx+ (fx+ (fxand (fx+ addr (at a 11)) -4096) (at a 9)) (at b 9))))
+         (is (lambda ((nm str)) -> bool
+               (let ((o (if (null gobjs) nil (get gobjs nm))))
+                 (if et-rel (and (pairp ref) (xcl-sl-gate-obj-match-p o t (car ref) (cdr ref))) (xcl-sl-gate-obj-match-p o nil 0 va))))))
+    (cond ((or (null b) (not (equal (at b 6) "add")) (not (equal (at a 2) (at b 3)))) nil)
+          ((if et-rel (and (pairp tag) (eq (car tag) (if (fx= k i) 'adrp-br 'lo12-br))) (equal (get asym va) "rt_bad_ret")) "rt_bad_ret")
+          ((funcall is "rt_lib_err_active") "rt_lib_err_active")
+          ((funcall is "rt_lib_leaf_gate") "rt_lib_leaf_gate")
+          (t nil))))
+
+;; A program that uses `ffi-handle-take` has `rt_ffi_set_last_err_val_h` (`htake`), and every catch helper calls it in place of
+;; `rt_ffi_set_last_err_val`: there the pins take it for that name, and the plain function for no name.
+(def- xcl-tramp-callee (nm (htake bool))
+  (cond ((not (and htake (stringp nm))) nm)
+        ((equal nm "rt_ffi_set_last_err_val_h") "rt_ffi_set_last_err_val")
+        ((equal nm "rt_ffi_set_last_err_val") nil)
+        (t nm)))
+
+;; Helper code [p, p + n) as text that does not depend on where it is placed or whether it is linked: each instruction word in
+;; hex, but for a call or jump out of the helper and for an `adrp`/`add` pair the word without its address and the name of the
+;; symbol it reaches. Nil when a word reaches anything else.
+(def- xcl-tramp-form ((code str) (p i64) (n i64) (addr i64) im (ni i64) cm (et-rel bool) gobjs asym (htake bool) (i i64) acc)
+  (if (fx>= i ni) (if (fx= n (fx* ni 4)) (string-join (reverse acc) " ") nil)
+    (let* ((ins (get im i)) (op (at ins 1)) (w (bytes-u32-at code (fx+ p (fx* i 4)))) (tgt (at ins 5))
+           (out (and (or (fx= op 3) (fx= op 4) (fx= op 5) (fx= op 18)) (or (fx< tgt addr) (fx>= tgt (fx+ addr n)))))
+           (adr (or (fx= op 12) (and (fx> i 0) (fx= (at (get im (fx- i 1)) 1) 12))))
+           (nm (cond (out (if (or (fx= op 5) (fx= op 18)) (xcl-tramp-callee (get asym tgt) htake) nil)) (adr (xcl-tramp-sym im cm i addr et-rel gobjs asym)) (t "")))
+           (mask (cond (out 4227858432) ((not adr) 4294967295) ((fx= op 12) 2667577375) (t 4290774015))))
+      (if (or (not (stringp nm)) (and (not adr) (not (null cm)) (has cm i))) nil
+        (xcl-tramp-form code p n addr im ni cm et-rel gobjs asym htake (fx+ i 1) (cons (cat (xcl-hex (fxand w mask)) nm) acc))))))
+
+;; Nil when helper `nm` of the file is one of the builds in `ok`, else why not.
+(def- xcl-tramp-unreviewed ((s str) syms rel-info (et-rel bool) asym-all (nm str) (ok (list str)))
+  (let ((e (get syms nm)))
+    (if (not (vecp e)) (cat "helper " nm " is missing or defined twice")
+      (let* ((p (at e 0)) (addr (at e 1)) (n (at e 2)) (sh (if (fx> (len e) 3) (at e 3) -1)) (asym (if et-rel (get-or asym-all sh (map)) asym-all))
+             (d (if (fx<= n 4096) (xcl-dec-loop s p (fx+ p n) p addr "aarch64" 0 (map) (map) nil) (vec (map) (map) 0 '("too long"))))
+             (rc (xcl-shim-check-relas rel-info sh (at d 0) (at d 1) (at d 2) addr n "aarch64" 8 asym))
+             (gobjs (if (and (vecp rel-info) (fx> (len rel-info) 2)) (at rel-info 2) nil))
+             (form (if (null (at rc 2)) (xcl-tramp-form s p n addr (at d 0) (at d 2) (at rc 0) et-rel gobjs asym (not (null (get syms "rt_ffi_set_last_err_val_h"))) 0 nil) nil))
+             (hx (if (null form) "none, for it reaches an unknown symbol" (xcl-hex-bytes (sha256 form) 0 nil))))
+        (if (member hx ok) nil (cat "helper " nm " is not a reviewed build for this shim (SHA-256 " hx "; see xcl-reviewed-tramp)"))))))
+
+;; True when helper `nm` is a reviewed build of `mode`: `'plain`, `'otel`, or `'any` for an audit of the helper by name. The
+;; data-flow model follows neither the depth saves nor the `--a64-lse` atomics, so it accepts these builds as well.
+(def xcl-tramp-reviewed-p ((s str) syms rel-info (et-rel bool) asym-all (nm str) (mode sym)) -> bool
+  (and (not (eq mode 'none))
+       (null (xcl-tramp-unreviewed s syms rel-info et-rel asym-all nm
+               (cond ((eq mode 'any) (append (xcl-reviewed-tramp nm nil) (xcl-reviewed-tramp nm t))) (t (xcl-reviewed-tramp nm (eq mode 'otel))))))))
+
+
+;;; The slow path of a guarded AArch64 shim, word for word
+
+;; It is the compiler's C-ABI trampoline for `n` `i64` or `c-ptr` arguments, so its words are known up to the addresses in it and
+;; the `:on-error` constant. A list entry says what one word must be: `(w x)` exactly x, without a relocation; `(bl name...)` a
+;; call to one of these; `(user)` a call to a function of the program; `(adr rd k)` and `(add rd k)` the pair that puts the
+;; address of catch pad k into `x<rd>`; `(cbz)` the branch of a failed attach to the error return.
+(def- xcl-tx-w ((x i64)) (vec 'w x))
+;; `ldr`/`str` of `x<t>` at `[x<n>, #off]`: unscaled up to 255 bytes, scaled above, as the compiler encodes them.
+(def- xcl-tx-mem ((ld bool) (t i64) (n i64) (off i64))
+  (xcl-tx-w (fx+ (fx+ (fx* n 32) t)
+              (if (and (fx>= off -256) (fx<= off 255)) (fx+ (if ld 4164943872 4160749568) (fx* (fxand off 511) 4096))
+                (fx+ (if ld 4181721088 4177526784) (fx* (fxshr off 3) 1024))))))
+;; `stp`/`ldp` (first word `op`) of registers t1 and t2 at `[sp, #off]`.
+(def- xcl-tx-pair ((op i64) (t1 i64) (t2 i64) (off i64)) (xcl-tx-w (fx+ (fx+ op (fx* (fxshr off 3) 32768)) (fx+ (fx* t2 1024) t1))))
+(def- xcl-tx-addi ((d i64) (n i64) (imm i64)) (xcl-tx-w (fx+ (fx+ 2432696320 (fx* imm 1024)) (fx+ (fx* n 32) d))))
+(def- xcl-tx-movz ((d i64) (imm i64)) (xcl-tx-w (fx+ 3531603968 (fx+ (fx* imm 32) d))))
+
+;; The entries of `f` for i from lo to hi.
+(def- xcl-tx-for (f (lo i64) (hi i64)) (if (fx>= lo hi) nil (append (funcall f lo) (xcl-tx-for f (fx+ lo 1) hi))))
+
+;; Saves (`op` = `stp`) or restores (`ldp`) of `x29`, `x30`, `x19..x28` and `d8..d15`, in the order of the prologue.
+(def- xcl-tx-gprs ((op i64) (base i64))
+  (cons (xcl-tx-pair op 29 30 base) (xcl-tx-for (lambda ((k i64)) (list (xcl-tx-pair op (fx+ 19 (fx* 2 k)) (fx+ 20 (fx* 2 k)) (fx+ base (fx+ 16 (fx* 16 k)))))) 0 5)))
+(def- xcl-tx-fprs ((op i64) (base i64))
+  (xcl-tx-for (lambda ((k i64)) (list (xcl-tx-pair op (fx+ 8 (fx* 2 k)) (fx+ 9 (fx* 2 k)) (fx+ base (fx+ 96 (fx* 16 k)))))) 0 4))
+
+;; Everything before the call of the program's function.
+(def- xcl-tx-front ((n i64) (base i64) (fsz i64) (os bool))
+  (let ((m (if (fx< n 8) n 8)) (buf (fx+ base 288)) (slot (lambda ((j i64)) -> i64 (fx- -16 (fx* j 8))))
+        (pad (lambda ((rd i64) (k i64)) (list (vec 'adr rd k) (vec 'add rd k)))))
+    (append
+      (list (xcl-tx-w (fx+ 3506439167 (fx* fsz 1024))))
+      (append (xcl-tx-gprs 2835350496 base) (append (xcl-tx-fprs 1828717536 base)
+        (xcl-tx-for (lambda ((k i64)) (let ((j (fx* 2 k)) (at-j (fx+ base (fx+ 160 (fx* 16 k)))))
+                                        (list (if (fx< (fx+ j 1) m) (xcl-tx-pair 2835350496 j (fx+ j 1) at-j) (xcl-tx-mem nil j 31 at-j))))) 0 (fx/ (fx+ m 1) 2))))
+      ;; bl rt_lib_attach_tc; cbz x0; mov x28, x0; x27 and x26 from TC[70016] and TC[70024]; the frame of n nil slots
+      (list (vec 'bl "rt_lib_attach_tc") (vec 'cbz) (xcl-tx-w 2852127740)
+            (xcl-tx-w (fx+ 2436890624 (fx+ (fx* 17 1024) (fx+ (fx* 28 32) 27)))) (xcl-tx-mem t 27 27 384)
+            (xcl-tx-w (fx+ 2436890624 (fx+ (fx* 17 1024) (fx+ (fx* 28 32) 26)))) (xcl-tx-mem t 26 26 392)
+            (xcl-tx-addi 29 31 (fx- base 16)) (xcl-tx-w (fx+ 4177526784 (fx+ (fx* 29 32) 31)))
+            (xcl-tx-movz 16 n) (xcl-tx-mem nil 16 29 -8) (xcl-tx-movz 16 7))
+      (xcl-tx-for (lambda ((j i64)) (list (xcl-tx-mem nil 16 29 (funcall slot j)))) 0 n)
+      (list (xcl-tx-movz 19 7) (xcl-tx-movz 20 7) (xcl-tx-movz 21 7) (xcl-tx-movz 22 7) (xcl-tx-addi 9 31 buf))
+      (if os (append (funcall pad 11 0) (list (vec 'bl "__xa_a64_tramp_enter_os")))
+        (append (funcall pad 11 0) (append (funcall pad 12 1) (list (vec 'bl "__xa_a64_tramp_entry")))))
+      ;; the arguments into the slots, then into registers and TC[512..], their count above 8 into TC[200]
+      (xcl-tx-for (lambda ((j i64)) (list (xcl-tx-mem t 0 31 (if (fx< j 8) (fx+ base (fx+ 160 (fx* j 8))) (fx+ fsz (fx* (fx- j 8) 8))))
+                                          (vec 'bl "rt_ffi_i64_to_val" "rt_ffi_u64_to_val") (xcl-tx-mem nil 0 29 (funcall slot j)))) 0 n)
+      (xcl-tx-for (lambda ((j i64)) (if (fx< j 8) (list (xcl-tx-mem t j 29 (funcall slot j)))
+                                      (list (xcl-tx-mem t 16 29 (funcall slot j)) (xcl-tx-mem nil 16 28 (fx+ 512 (fx* (fx- j 8) 8))))))
+        0 n)
+      (if (fx> n 8) (list (xcl-tx-movz 16 (fx- n 8)) (xcl-tx-mem nil 16 28 200)) nil))))
+
+;; Everything from the call of the program's function, at index c: the result, the exit helper, the catch pads, the error return
+;; of a failed attach and the epilogue. `es` are the words of the error constant.
+(def- xcl-tx-back ((c i64) (base i64) (fsz i64) (os bool) es)
+  (let* ((buf (fx+ base 288)) (ne (length es)) (npads (if os 1 2)) (len-pad (fx+ 6 ne)) (epi (fx+ (fx+ c 7) (fx+ (fx* npads len-pad) ne)))
+         (b (lambda ((i i64)) (xcl-tx-w (fx+ 335544320 (fx- epi i))))) (err (xcl-mapl xcl-tx-w es))
+         (catch (if os '("__xa_a64_tramp_catch_os") '("__xa_a64_tramp_catch_f" "__xa_a64_tramp_catch_r"))))
+    (append
+      (list (vec 'user) (vec 'bl "rt_ffi_val_to_i64") (xcl-tx-mem nil 0 31 (fx+ base 408)) (xcl-tx-addi 9 31 buf)
+            (vec 'bl (if os "__xa_a64_tramp_exit_os" "__xa_a64_tramp_exit")) (xcl-tx-mem t 0 31 (fx+ base 408)) (funcall b (fx+ c 6)))
+      (append
+        (xcl-tx-for (lambda ((k i64))
+                      (append (list (xcl-tx-mem t 29 28 344) (xcl-tx-mem t 16 28 352) (xcl-tx-addi 31 16 0) (xcl-tx-addi 9 31 buf) (vec 'bl (nth k catch)))
+                        (append err (list (funcall b (fx+ (fx+ c 7) (fx+ (fx* k len-pad) (fx- len-pad 1)))))))) 0 npads)
+        (append err (append (xcl-tx-fprs 1832911840 base) (append (xcl-tx-gprs 2839544800 base)
+                                                            (list (xcl-tx-w (fx+ 2432697343 (fx* fsz 1024))) (xcl-tx-w 3596551104)))))))))
+
+;; True when `ins` calls a function of the program: a local function symbol that is neither the runtime's nor a shim's. The
+;; exports of the file are global.
+(def- xcl-tx-program-p (ins asym syms) -> bool
+  (and (xcl-sl-user-call-p ins asym syms)
+       (let* ((nm (get asym (at ins 5))) (e (get syms nm)))
+         (and (fx> (len e) 4) (fx= (at e 4) 0) (not (string-eq-at nm 0 "rt_")) (not (equal nm "xa_init_program"))))))
+
+;; True when the words of the slow path from index i are the entries `xs`. `pads` are the indices of the catch pads, `fail` that
+;; of the error return of a failed attach.
+(def- xcl-tx-ok ((code str) (p i64) (addr i64) im cm (et-rel bool) asym syms pads (fail i64) (i i64) xs) -> bool
+  (if (null xs) t
+    (let* ((x (car xs)) (k (at x 0)) (w (bytes-u32-at code (fx+ p (fx* i 4)))) (ins (get im i))
+           (plain (or (null cm) (not (has cm i))))
+           (ok (cond
+                 ((eq k 'w) (and plain (fx= w (at x 1))))
+                 ((eq k 'bl) (and plain (fx= (at ins 1) 18) (let ((nm (get asym (at ins 5)))) (and (stringp nm) (or (equal nm (at x 1)) (and (fx> (len x) 2) (equal nm (at x 2))))))))
+                 ((eq k 'user) (and plain (xcl-tx-program-p ins asym syms)))
+                 ((eq k 'cbz) (and plain (fx= w (fx+ 3019898880 (fx* (fx- fail i) 32)))))
+                 ((eq k 'adr)
+                  (let ((q (nth (at x 2) pads)) (next (get im (fx+ i 1))))
+                    (and (fx= (fxand w 2667577375) (fx+ 2415919104 (at x 1)))
+                         (if et-rel (and (not (null cm)) (equal (get cm i) (cons 'adrp q)) (equal (get cm (fx+ i 1)) (cons 'lo12 q)))
+                           (fx= (fx+ (fx+ (fxand (fx+ addr (at ins 11)) -4096) (at ins 9)) (at next 9)) (fx+ addr (fx* q 4)))))))
+                 (t (fx= (fxand w 4290774015) (fx+ 2432696320 (fx+ (fx* (at x 1) 32) (at x 1))))))))
+      (and ok (xcl-tx-ok code p addr im cm et-rel asym syms pads fail (fx+ i 1) (cdr xs))))))
+
+;; The words at [i, j) of the slow path, when they put a constant into `x0`: `movz`, `movn` or `orr` of `xzr`, then `movk`s. The
+;; compiler also repeats a chunk with `orr x0, x0, x0, lsl`, for constants such as 0x1234567812345678: a shim with such an
+;; `:on-error` is refused, as the arity count before this refuses it.
+(def- xcl-tx-const ((code str) (p i64) (i i64) (j i64) (first bool) acc)
+  (if (fx>= i j) (reverse acc)
+    (let* ((w (bytes-u32-at code (fx+ p (fx* i 4))))
+           (ok (if first (or (fx= (fxand w 4286578719) 3531603968) (fx= (fxand w 4286578719) 2457862144) (fx= (fxand w 4286579711) 2986345440))
+                 (fx= (fxand w 4286578719) 4068474880))))
+      (if ok (xcl-tx-const code p (fx+ i 1) j nil (cons w acc)) nil))))
+
+;; The number of words of [p, p + 4n) without the `nop`s that align the next function.
+(def- xcl-tx-trim ((code str) (p i64) (n i64)) -> i64
+  (if (and (fx> n 0) (fx= (bytes-u32-at code (fx+ p (fx* 4 (fx- n 1)))) 3573751839)) (xcl-tx-trim code p (fx- n 1)) n))
+
+;; Errors in the slow path of the guarded shim `base`, which has `nargs` arguments. Its own audit takes the path on trust, so it
+;; must be the compiler's trampoline word for word, and the helpers that it calls, with the save-restore helper below them, must be
+;; reviewed builds in the same file, for `--otel` exactly when the frame has the 16 bytes that the depth saves need.
+(def xcl-tramp-errs ((s str) syms rel-info (et-rel bool) asym-all (base str) (nargs i64)) -> (list str)
+  (let* ((nm (cat "xa_lf_slow_" base)) (e (get syms nm)))
+    (cond
+      ((fx< nargs 1) nil)
+      ((not (vecp e)) (list (cat nm ": missing or defined twice")))
+      (t
+       (let* ((p (at e 0)) (addr (at e 1)) (size (at e 2)) (sh (if (fx> (len e) 3) (at e 3) -1)) (asym (if et-rel (get-or asym-all sh (map)) asym-all))
+              (d (xcl-dec-loop s p (fx+ p size) p addr "aarch64" 0 (map) (map) nil)) (im (at d 0))
+              (rc (xcl-shim-check-relas-count rel-info sh im (at d 1) (at d 2) addr size "aarch64" 6 asym))
+              (n (xcl-tx-trim s p (fx/ size 4)))
+              (sbase (fx* 16 (fx/ (fx+ (fx* (fx+ nargs 3) 8) 15) 16)))
+              (fsz (if (fx> n 0) (fx- 0 (at (get im 0) 9)) 0)) (above (fx- fsz sbase))
+              (os (xcl-tx-calls-p im 0 (at d 2) asym "__xa_a64_tramp_enter_os"))
+              (front (xcl-tx-front nargs sbase fsz os)) (c (length front)) (npads (if os 1 2))
+              (body (fx- n (fx+ (fx+ c 19) (fx* 6 npads)))) (ne (fx/ body (fx+ npads 1))) (fail (fx- (fx- n 12) ne))
+              (es (if (and (fx>= ne 1) (fx<= ne 4) (fx= (fxmod body (fx+ npads 1)) 0)) (xcl-tx-const s p fail (fx- n 12) t nil) nil))
+              (pads (list (fx+ c 7) (fx+ (fx+ c 13) ne))))
+         (cond
+           ((not (and (fx= size (fx* 4 (at d 2))) (null (at rc 2)) (or (fx= above 448) (fx= above 464)) (not (null es))
+                      (xcl-tx-ok s p addr im (at rc 0) et-rel asym syms pads fail 0 (append front (xcl-tx-back c sbase fsz os es)))))
+            (list (cat nm ": is not the slow path that the compiler emits for this shim")))
+           (t (xcl-mapl (lambda ((x str)) -> str (cat nm ": " x))
+                (xcl-tramp-bad s syms rel-info et-rel asym-all
+                  (if os '("__xa_a64_tramp_enter_os" "__xa_a64_tramp_exit_os" "__xa_a64_tramp_catch_os" "__xa_a64_tramp_tc_rest")
+                    '("__xa_a64_tramp_entry" "__xa_a64_tramp_exit" "__xa_a64_tramp_catch_f" "__xa_a64_tramp_catch_r" "__xa_a64_tramp_tc_rest"))
+                  (fx= above 464) nil)))))))))
+
+;; True when instructions [i, n) call `nm`.
+(def- xcl-tx-calls-p (im (i i64) (n i64) asym (nm str)) -> bool
+  (cond ((fx>= i n) nil)
+        ((and (fx= (at (get im i) 1) 18) (equal (get asym (at (get im i) 5)) nm)) t)
+        (t (xcl-tx-calls-p im (fx+ i 1) n asym nm))))
+
+;; True when the entry helper of the file is a reviewed `--otel` build, which saves two depths at `x9+152` and `x9+160`. The
+;; data-flow audit of a stock slow shim then holds it to a save buffer of 168 bytes, not 152, and to the `--otel` builds of the
+;; helpers. Any other entry helper has to pass its own audit, which holds it to 152 bytes, or be a reviewed plain build.
+(def xcl-tramp-otel-p ((s str) syms rel-info (et-rel bool) asym-all) -> bool
+  (null (xcl-tramp-unreviewed s syms rel-info et-rel asym-all "__xa_a64_tramp_entry" (xcl-reviewed-tramp "__xa_a64_tramp_entry" t))))
+
+;; Refusals of the helpers `nms`.
+(def- xcl-tramp-bad ((s str) syms rel-info (et-rel bool) asym-all (nms (list str)) (otel bool) acc)
+  (if (null nms) (reverse acc)
+    (let ((x (xcl-tramp-unreviewed s syms rel-info et-rel asym-all (car nms) (xcl-reviewed-tramp (car nms) otel))))
+      (xcl-tramp-bad s syms rel-info et-rel asym-all (cdr nms) otel (if (null x) acc (cons x acc))))))
+
 ;;; Input range gates
 
 ;; Leaves that may branch on whether a secret input lane is out of range: for each, the b of every gate -2^b <= x < 2^b in

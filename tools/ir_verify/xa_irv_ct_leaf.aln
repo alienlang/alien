@@ -261,7 +261,6 @@
 (def xcl-call-join (st ks (acc i64)) -> i64
   (if (null ks) acc (xcl-call-join st (cdr ks) (xcl-join acc (xcl-cget st (car ks))))))
 
-
 ;; Closed-world TCB load allowlist (`sub == 11`, `TCB_HI`, or `%gs:`) at byte offset `off` with width `w`.
 ;; Only exact 8-byte aligned allowlisted scalar slots return `1` and exact 8-byte aligned pointer slots return their
 ;; unique per-slot provenance tag; every unlisted, narrow, misaligned, wide, or out-of-128KiB-bounds load returns `131`.
@@ -438,6 +437,10 @@
          (cm (at st1 1)))
     (vec (at st1 0) (map-fold (lambda (acc (c i64) (cv i64)) (put acc c (xcl-join cv v))) cm cm))))
 
+;; Bytes at `x9` that the trampoline helpers of a slow shim use: 152, or 168 when the entry helper also saves the two OTel depths.
+;; The fifth field of the policy holds the size; `xcl-shim-with-sb-size` sets it.
+(def xcl-shim-sb-size (pol) -> i64 (if (fx> (len pol) 4) (at pol 4) 152))
+(def xcl-shim-with-sb-size (pol (n i64)) (vec (at pol 0) (at pol 1) (at pol 2) nil n))
 
 ;; Policy-kind store variant.
 (def xcl-store-ex (st ea (w i64) (v i64) (sp i64) (pk i64))
@@ -703,7 +706,6 @@
        (let* ((c0 (xcl-ckey (at ea 1))) (v0 (xcl-cget st c0)))
          (and (xcl-cs-p v0) (fx= (xcl-cget st (fx+ c0 1)) 62)))))
 
-
 ;; Policy-aware masked-load variant.
 (def xcl-mload-ex (st ins (pubm bool) pol (arch str)) -> (pair i64 any)
   (let ((mem (at ins 4)))
@@ -766,7 +768,6 @@
               (t nil)))
       nil)))
 
-
 ;; Policy-aware add-immediate variant with strict provenance transitions for TCB/CATCH_REC/GLOBAL/TCB_HI.
 (def xcl-addi-v-ex ((v i64) (imm i64) (pk i64)) -> i64
   (cond
@@ -808,7 +809,6 @@
     ((and (fx= (xcl-k b) 5) (fx>= (xcl-ub a) 0)) (xcl-spv (xcl-splo b) (fx+ (xcl-sphi b) (xcl-ub a))))
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
     (t (xcl-norm (xcl-join a b)))))
-
 
 ;; Policy-aware effective-address variant.
 (def xcl-lea-v-ex (st mem (pk i64)) -> i64
@@ -1351,7 +1351,6 @@
                     (t nil))))
       (if (or (fx<= n 0) (fx> (fx+ p n) end)) (vec im om i (cons e errs))
         (xcl-dec-loop code (fx+ p n) end base addr arch (fx+ i 1) (put im i ins) (put om off i) (if (null e) errs (cons e errs)))))))
-
 
 ;; Where a composite AArch64 op (slot 10 lists its parts) is modeled in a leaf of `size` bytes and policy kind pk: a
 ;; post-index pair load (25) in HW leaves; a literal load (26) only in probes, only from the runtime's envp slot (the
@@ -2323,7 +2322,8 @@
                  (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff (fx+ hits 1)))
                 (t nil)))))))))
 
-;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size shndx), or 'bad/'dup fail-closed.
+;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size shndx binding), where binding is the ELF
+;; binding of `st_info` (0 local, 1 global, 2 weak), or 'bad/'dup fail-closed.
 ;; Rejects any symbol whose `st_name` falls outside `.strtab` `[stro, str-end)` before leaf discovery.
 (def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (str-end i64) (phoff i64) (phent i64) (phnum i64) (i i64) (n i64) acc)
   (if (fx>= i n) acc
@@ -2344,7 +2344,7 @@
                           (fx>= foff 0) (fx<= sz (fx- (len s) foff))
                           (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0))))
                (nm (if ok (xcl-cstr-end s nm-p str-end) ""))
-               (rec (if good (vec foff val sz shndx) 'bad))
+               (rec (if good (vec foff val sz shndx (fxshr (at s (fx+ e 4)) 4)) 'bad))
                (prev (if ok (get acc nm) nil))
                (next-v (cond
                          ((not good) 'bad)
@@ -2402,33 +2402,40 @@
         (xcl-print-all (at r 1))))
     (at r 0)))
 
+;; Audit symbol `e` named `nm`; a trampoline helper that the model cannot follow passes as a reviewed build.
+(def- xcl-audit-helper ((s str) e (arch str) (nm str) pol asym syms relas (et-rel bool) (sh i64) asym-all (mode sym))
+  (let ((r (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm pol asym relas sh)))
+    (if (and (not (at r 0)) (fx>= (at pol 0) 7) (xcl-tramp-reviewed-p s syms relas et-rel asym-all nm mode)) (vec t nil (at r 2) 0 (at r 4)) r)))
+
 ;; Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-;; transitively) before trusting its summary. On `ET_REL`, `asym-all` is the prebuilt `shndx -> asym` map (`O(1)` lookup).
-(def- xcl-check-tc-helpers ((s str) (arch str) syms relas (et-rel bool) (sym str) hs acc emap smap asym-all)
+;; transitively) before trusting its summary. `mode` says which reviewed builds `sym` may call. On `ET_REL`, `asym-all` is the prebuilt `shndx -> asym` map (`O(1)` lookup).
+(def- xcl-check-tc-helpers ((s str) (arch str) syms relas (et-rel bool) (sym str) hs acc emap smap asym-all (mode sym))
   (if (null hs)
     (reverse acc)
     (let* ((hnm (car hs)) (he (get syms hnm)) (hpol (xcl-policy-with arch hnm emap smap)))
       (cond
         ((or (null he) (not (vecp he)) (null hpol))
          (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs)
-           (cons (cat sym ": required helper " hnm " missing or invalid in ELF (cannot trust summary)") acc) emap smap asym-all))
+           (cons (cat sym ": required helper " hnm " missing or invalid in ELF (cannot trust summary)") acc) emap smap asym-all mode))
         (t
          (let* ((hsh (if (fx> (len he) 3) (at he 3) -1))
                 (hasym (if et-rel (get-or asym-all hsh (map)) asym-all))
-                (hr (xcl-audit-ex s (at he 0) (at he 2) (at he 1) arch hnm hpol hasym relas hsh))
+                (hr (xcl-audit-helper s he arch hnm hpol hasym syms relas et-rel hsh asym-all mode))
                 (sub (if (and (at hr 0) (fx> (len hr) 4) (pairp (at hr 4)))
-                       (xcl-check-tc-helpers s arch syms relas et-rel hnm (at hr 4) nil emap smap asym-all)
+                       (xcl-check-tc-helpers s arch syms relas et-rel hnm (at hr 4) nil emap smap asym-all 'none)
                        nil))
                 (acc1 (if (at hr 0)
                         (if (null sub) acc (cons (cat sym ": nested helper of " hnm " failed verification (fail closed)") acc))
                         (cons (cat sym ": called helper " hnm " failed helper verification (fail closed)") acc))))
-           (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1 emap smap asym-all)))))))
+           (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1 emap smap asym-all mode)))))))
 
 ;; Audit each name of names found in syms; missing names fail when required.
 ;; On `ET_REL`, `asym-all` is the single-pass prebuilt `shndx -> (addr -> nm | 'dup)` map (`O(1)` lookup per symbol).
 (def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64) emap smap asym-all) -> (pair bool i64) !io
-  (if (null names) (cons ok cnt)
-    (let* ((nm (car names)) (e (get syms (car names))))
+  (if (null names)
+    (cons ok cnt)
+    (let* ((nm (car names))
+           (e (get syms (car names))))
       (cond
         ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms relas et-rel (cdr names) req nil cnt emap smap asym-all))
                     (xcl-run-syms s arch syms relas et-rel (cdr names) req ok cnt emap smap asym-all)))
@@ -2436,15 +2443,24 @@
                        (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
         ((eq e 'bad) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol failed executable PT_LOAD/section validation"))
                        (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
-        (t (let* ((pol (let ((p (xcl-policy-with arch nm emap smap))) (if (null p) (vec 2 0) p)))
-                  (shndx (if (fx> (len e) 3) (at e 3) -1))
-                  (asym (if et-rel (get-or asym-all shndx (map)) asym-all))
-                  (r0 (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm pol asym relas shndx))
-                  (herrs (if (and (fx> (len r0) 4) (pairp (at r0 4)))
-                           (xcl-check-tc-helpers s arch syms relas et-rel nm (at r0 4) nil emap smap asym-all)
-                           nil))
-                  (r (if (null herrs) r0 (vec nil (xav-append-fast (at r0 1) herrs) (at r0 2) (at r0 3)))))
-             (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all)))))))
+        (t
+         (let* ((p0 (let ((p (xcl-policy-with arch nm emap smap))) (if (null p) (vec 2 0) p)))
+                (slow (and (equal arch "aarch64") (fx= (at p0 0) 6)))
+                (otel (and slow (xcl-tramp-otel-p s syms relas et-rel asym-all)))
+                (pol (if otel (xcl-shim-with-sb-size p0 168) p0))
+                (mode (cond (otel 'otel) (slow 'plain) (t 'none)))
+                (shndx (if (fx> (len e) 3) (at e 3) -1))
+                (asym (if et-rel (get-or asym-all shndx (map)) asym-all))
+                (r0 (xcl-audit-helper s e arch nm pol asym syms relas et-rel shndx asym-all 'any))
+                (herrs
+                  (cond
+                    ((and (fx> (len r0) 4) (pairp (at r0 4)))
+                     (xcl-check-tc-helpers s arch syms relas et-rel nm (at r0 4) nil emap smap asym-all mode))
+                    ((and (equal arch "aarch64") (xcl-shim-guarded-p pol))
+                     (xcl-tramp-errs s syms relas et-rel asym-all (nth 0 (at pol 2)) (xcl-shim-nargs pol)))
+                    (t nil)))
+                (r (if (null herrs) r0 (vec nil (xav-append-fast (at r0 1) herrs) (at r0 2) (at r0 3)))))
+           (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all)))))))
 
 ;; --ct-leaf <elf>: audit every known leaf and discovered guarded ZC crypto shim present (and every --leaf name,
 ;; which must be present). True on success.
