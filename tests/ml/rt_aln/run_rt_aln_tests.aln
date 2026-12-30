@@ -162,7 +162,7 @@
   (if (null exes)
     nil
     (let* ((x (car exes))
-           (child (if (equal (exe-name x) "p1_bridge_so_test") (cons (cons "ALIEN_RT_TEST_MODE" (exe-mode x)) env) env)))
+           (child (if (s/starts-with (exe-name x) "p1_bridge_so") (cons (cons "ALIEN_RT_TEST_MODE" (exe-mode x)) env) env)))
       (cons (vec (exe-label x) (list (exe-path x)) child nil 600) (run-specs (cdr exes) env)))))
 
 ;; Last line of xs that is not blank, or "".

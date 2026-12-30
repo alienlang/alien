@@ -24,6 +24,7 @@
   (extern-c c-message "ml_bridge_message" ((idx i64)) -> c-ptr)
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-malloc "malloc" ((size u64)) -> c-ptr)
+  (extern-c c-realloc "realloc" ((ptr c-ptr) (size u64)) -> c-ptr)
   (extern-c c-free "free" ((ptr c-ptr)) -> void)
   (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
   (extern-c c-strnlen "strnlen" ((ptr c-ptr) (n u64)) -> u64)
@@ -199,7 +200,8 @@
 
   ;; Session header: token, closed flag, pool cap, tensor count/bytes, next slot, free slot, session id.
   ;; Tensor records are 64 bytes: full generation-tagged handle, data pointer, element count,
-  ;; dtype, DLPack pin, owned DLManagedTensor, and an external flag at 48.
+  ;; dtype, DLPack pin, owned DLManagedTensor, and an external flag at 48. Slot zero never holds a
+  ;; tensor, so its first word heads the session's extension blocks (see free-extension-blocks).
   (def- create-session ((r int) (singleton bool)) -> int !ffi
     (let ((off (find-entry r 0 48))
           (sid (ffi-read-i64 r 16)))
@@ -299,7 +301,12 @@
   (def- drop-inherited ((r int) (off i64)) -> nil !ffi
     (if (or (fx>= off 560) (not (fx= (ffi-read-u32 r 0) 0))) nil
       (let ((st (ffi-read-ptr r off)))
-        (if (= st 0) nil (free-tensors st 1 (ffi-read-i64 st 40)))
+        (if (= st 0) nil
+          (progn
+            (free-tensors st 1 (ffi-read-i64 st 40))
+            (let ((lb (ffi-read-ptr st 112)))
+              (if (= lb 0) nil
+                (progn (c-free lb) (ffi-write-ptr st 112 0) (ffi-write-i64 st 120 0))))))
         (drop-inherited r (fx+ off 8)))))
 
   ;; Calls one imported descriptor's deleter if it still has one, reading it only now. Foreign
@@ -317,6 +324,16 @@
         (if (or (= mt 0) (fx= (ffi-read-i64 st (fx+ off 48)) 0)) nil (run-managed-deleter mt))
         (finish-destroy st (fx+ i 1) end))))
 
+  ;; Frees the extension blocks a sibling bridge module hung on slot zero. A node holds its
+  ;; successor and one owned payload in its first two words and whatever the sibling needs after
+  ;; them, so destroy needs to know nothing about pinned buffers or optimizer states.
+  (def- free-extension-blocks ((node int)) -> nil !ffi
+    (if (= node 0) nil
+      (let ((next (ffi-read-ptr node 0)) (payload (ffi-read-ptr node 8)))
+        (if (= payload 0) nil (c-free payload))
+        (c-free node)
+        (free-extension-blocks next))))
+
   ;; Revokes the token and returns the session to finish, or a negative status. Heap addresses
   ;; are positive, so the caller can tell the two apart without allocating a pair.
   (def- destroy-locked ((token int)) -> int !ffi
@@ -324,6 +341,9 @@
       (ffi-write-ptr r (find-entry r token 48) 0)
       (if (= st (ffi-read-ptr r 32)) (ffi-write-ptr r 32 0) nil)
       (free-tensors st 1 (ffi-read-i64 st 40))
+      (free-extension-blocks (ffi-read-ptr st 64))
+      (free-extension-blocks (ffi-read-ptr st 72))
+      (let ((lb (ffi-read-ptr st 112))) (if (= lb 0) nil (c-free lb)))
       st))
 
   ;; Destroys a session, then hands its imported tensors back outside the lock. A deleter that
@@ -383,19 +403,26 @@
       (ffi-write-i64 st (fx+ off 48) external)
       (ffi-write-i64 st 24 (fx+ (ffi-read-i64 st 24) 1))
       (ffi-write-i64 st 32 (fx+ (ffi-read-i64 st 32) bytes))
-      (ffi-write-u64 out 0 h)
-      0))
+      (if (= out 0) nil (ffi-write-u64 out 0 h))
+      h))
 
-  ;; Copies the caller's bytes only after checking the allocation limit and reserving a slot.
-  (def- upload-checked ((r int) (st int) (dtype i64) (src int) (n i64) (bytes i64) (out int)) -> i64 !ffi
+  ;; Copies the caller's bytes only after checking the allocation limit and reserving a slot,
+  ;; returning the status and the handle. A zero output keeps the handle private, which is how
+  ;; a kernel fills its tensor before any caller cell can overwrite an input.
+  (def- allocate-tensor ((r int) (st int) (dtype i64) (src int) (n i64) (bytes i64) (out int))
+    -> (pair i64 i64) !ffi
     (let* ((free (ffi-read-i64 st 48)) (i (if (fx= free 0) (ffi-read-i64 st 40) free))
            (gen (fx+ (ffi-read-i64 r 24) 1)))
-      (if (or (fx>= i 32768) (fx>= gen 35184372088832)) (status r -6)
+      (if (or (fx>= i 32768) (fx>= gen 35184372088832)) (cons (status r -6) 0)
         (let ((data (c-malloc (if (fx= bytes 0) 1 bytes))))
-          (if (= data 0) (status r -6)
+          (if (= data 0) (cons (status r -6) 0)
             (progn
-              (if (fx> bytes 0) (c-move data src bytes) 0)
-              (install-tensor r st i gen data dtype n bytes out 0 0)))))))
+              (if (and (fx> bytes 0) (not (= src 0))) (c-move data src bytes) 0)
+              (cons 0 (install-tensor r st i gen data dtype n bytes out 0 0))))))))
+
+  ;; The status alone, for uploads that publish their handle as they install it.
+  (def- upload-checked ((r int) (st int) (dtype i64) (src int) (n i64) (bytes i64) (out int)) -> i64 !ffi
+    (car (allocate-tensor r st dtype src n bytes out)))
 
   ;; Uploads one compact tensor; the caller's memory is not retained.
   (def- ffi-upload ((token int) (dtype i64) (src int) (n int) (out int)) -> i64 !ffi
@@ -444,21 +471,24 @@
   (def- ffi-download-f32 ((token int) (h int) (dst int) (cap int) (out int)) -> i64 !ffi
     (with-session (r st token nil) (download r st h dst cap out t)))
 
-  ;; Revokes the handle and returns its index to the freelist without reusing its generation.
-  ;; The result is an owned DLManagedTensor still owed its deleter, zero, or a negative status.
+  ;; Revokes one live record and returns its index to the freelist without reusing its
+  ;; generation. The result is an owned DLManagedTensor still owed its deleter, or zero.
+  (def- drop-record ((st int) (off i64)) -> int !ffi
+    (let* ((bytes (tensor-bytes st off)) (mt (ffi-read-ptr st (fx+ off 40)))
+           (external (ffi-read-i64 st (fx+ off 48))))
+      (if (fx= external 1) nil (release-owned st off bytes))
+      (ffi-memset (ffi-ptr-add st (fx+ off 8)) 0 56)
+      (ffi-write-i64 st off (ffi-read-i64 st 48))
+      (ffi-write-i64 st 48 (fx/ (fx- off 64) 64))
+      (ffi-write-i64 st 24 (fx- (ffi-read-i64 st 24) 1))
+      (ffi-write-i64 st 32 (fx- (ffi-read-i64 st 32) bytes))
+      mt))
+
+  ;; One tensor by handle, or a negative status when the handle is stale.
   (def- free-locked ((token int) (h int)) -> int !ffi
     (with-session (r st token nil)
       (let ((off (lookup-tensor st h)))
-        (if (fx= off 0) (status r -7)
-          (let* ((bytes (tensor-bytes st off)) (mt (ffi-read-ptr st (fx+ off 40)))
-                 (external (ffi-read-i64 st (fx+ off 48))))
-            (if (fx= external 1) nil (release-owned st off bytes))
-            (ffi-memset (ffi-ptr-add st (fx+ off 8)) 0 56)
-            (ffi-write-i64 st off (ffi-read-i64 st 48))
-            (ffi-write-i64 st 48 (fx/ (fx- off 64) 64))
-            (ffi-write-i64 st 24 (fx- (ffi-read-i64 st 24) 1))
-            (ffi-write-i64 st 32 (fx- (ffi-read-i64 st 32) bytes))
-            mt)))))
+        (if (fx= off 0) (status r -7) (drop-record st off)))))
 
   ;; Frees one tensor, then returns an imported descriptor to its owner outside the lock.
   ;; Borrowed memory is never released, and a detached export keeps its buffer exactly as is.
@@ -672,7 +702,7 @@
            (gen (fx+ (ffi-read-i64 r 24) 1))
            (owned (if (and (not (fx= take 0)) (not (= (ffi-read-ptr mt 56) 0))) mt 0)))
       (if (or (fx>= i 32768) (fx>= gen 35184372088832)) (status r -6)
-        (install-tensor r st i gen addr dtype n bytes out owned 1))))
+        (progn (install-tensor r st i gen addr dtype n bytes out owned 1) 0))))
 
   ;; Admits the data pointer of a checked descriptor. An empty buffer may sit anywhere, NULL
   ;; included, while a live one must be aligned where it starts and must end by the last byte
@@ -736,7 +766,8 @@
   ;; ABI versions are the published versions of the underlying C declarations.
   (def- abi-version () -> i64 1)
 
-  ;; Writes one reply, appending NUL only when it does not fill the caller's buffer.
+  ;; Writes one reply and nothing past it. Raw RPC owes the caller exactly the bytes its
+  ;; length names, so exec_cmd adds its terminator itself once the call has succeeded.
   ;; Phase routing matches C: pre-dispatch framing errors truncate the original line,
   ;; post-dispatch replies (OK and handler errors) overflow to the 46B fallback text,
   ;; truncated to cap when small.
@@ -753,10 +784,10 @@
         (let* ((m (len overflow))
                (k (if (and (fixnump cap) (fx< cap m)) (fx+ cap 0) m)))
           (ffi-write-bytes dst k (sub overflow 0 k))
-          (status r -4))
-        (progn (ffi-write-bytes dst n reply)
-          (if (> cap n) (ffi-write-u8 dst n 0) nil)
-          n))))
+          (status r -4)
+          ;; Callers that owe a length (rpc) recover k from this encoding; exec_cmd maps it to -4.
+          (fx- 0 (fx+ 1000 k)))
+        (progn (ffi-write-bytes dst n reply) n))))
   ;; Pre-dispatch framing errors truncate the original line (C ffi_text_reply path).
   (def- emit-truncated ((r int) (dst int) (cap int) (reply str)) -> i64 !ffi
     (emit-with-overflow r dst cap reply reply))
@@ -794,29 +825,244 @@
          (emit-dispatched r dst cap (cat "OK " (str req) "\n")))
         ((and (fx= (fx- end start) 8) (string-eq-at line start "SHUTDOWN"))
          (ffi-write-i64 st 8 1)
-         (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n")))
+         ;; A successful SHUTDOWN carries this mark, because rpc reports it apart from OK.
+         (let ((n (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n"))))
+           (if (fx>= n 0) (fx+ 1000000 n) n)))
         (t (emit-dispatched r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
 
   ;; Matches exec_cmd's exact recognition of an already-framed request.
   (def- explicit-v1? ((raw str)) -> bool
     (or (equal raw "V1") (s/starts-with raw "V1 ") (s/starts-with raw "V1\t")))
 
+  ;; Raw-byte forms for large lines, so an 8 MiB request never becomes an 8 MiB
+  ;; hosted string. Replies stay small hosted strings; only the request is raw.
+  (def- wb-b ((buf int) (len i64) (i i64) (space bool)) -> i64 !ffi
+    (if (fx>= i len) i
+      (let ((c (ffi-read-u8 buf i)))
+        (if (eq (or (fx= c 9) (fx= c 32)) space) (wb-b buf len (fx+ i 1) space) i))))
+
+  (def- explicit-v1-b ((buf int) (off i64) (len i64)) -> bool !ffi
+    (and (fx>= len 2)
+         (fx= (ffi-read-u8 buf off) 86)
+         (fx= (ffi-read-u8 buf (fx+ off 1)) 49)
+         (or (fx= len 2)
+             (let ((c (ffi-read-u8 buf (fx+ off 2))))
+               (or (fx= c 32) (fx= c 9))))))
+
+  (def- has-bad-b ((buf int) (off i64) (len i64) (i i64)) -> bool !ffi
+    (and (fx< i len)
+         (let ((c (ffi-read-u8 buf (fx+ off i))))
+           (or (fx= c 0) (fx= c 13) (fx= c 10) (has-bad-b buf off len (fx+ i 1))))))
+
+  (def- has-bad-kind-b ((buf int) (off i64) (len i64) (kind i64) (i i64)) -> bool !ffi
+    (and (fx< i len)
+         (let ((c (ffi-read-u8 buf (fx+ off i))))
+           (or (fx= c kind) (has-bad-kind-b buf off len kind (fx+ i 1))))))
+
+  (def- verb-eq-b-go ((base int) (a i64) (lit str) (i i64)) -> bool !ffi
+    (or (fx>= i (len lit))
+        (and (fx= (ffi-read-u8 base (fx+ a i)) (byte lit i))
+             (verb-eq-b-go base a lit (fx+ i 1)))))
+
+  (def- verb-eq-b ((base int) (a i64) (e i64) (lit str)) -> bool !ffi
+    (and (fx= (fx- e a) (len lit)) (verb-eq-b-go base a lit 0)))
+
+  ;; Skips leading '0' digits for a request id token, keeping at least one digit,
+  ;; so "000...07" parses like "7" and "0" stays 0, matching short lines and C.
+  (def- skip-zeros-b-go ((base int) (a i64) (e i64) (s i64)) -> i64 !ffi
+    (if (and (fx< s (fx- e 1)) (fx= (ffi-read-u8 base s) 48))
+      (skip-zeros-b-go base a e (fx+ s 1))
+      s))
+
+  ;; Request id from buf[a:e]. Leading zeros are skipped (keeping "0" as 0,
+  ;; rejecting overflow beyond u64 max), so >8192B lines match short lines and C.
+  (def- parse-req-b ((base int) (a i64) (e i64)) -> any !ffi
+    (let ((s (if (fx>= a e) a (skip-zeros-b-go base a e a))))
+      (if (fx> (fx- e s) 32) nil
+        (s/parse-uint (ffi-read-str (ffi-ptr-add base s) (fx- e s))))))
+
+  (def- dispatch-b ((r int) (st int) (base int) (len i64) (v1 bool) (dst int) (cap int)) -> i64 !ffi
+    (let* ((id-start (if v1 (wb-b base len 2 t) 0))
+           (id-end (if v1 (wb-b base len id-start nil) 0))
+           (start (wb-b base len id-end t))
+           (end (wb-b base len start nil))
+           (req (if v1 (parse-req-b base id-start id-end) 1)))
+      (cond
+        ((fx= start end) (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+        ((or (null req) (> req 18446744073709551615))
+         (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE invalid req_id\n"))
+        ((and (fx= (fx- end start) 4) (verb-eq-b base start end "PING"))
+         (emit-dispatched r dst cap (cat "OK " (str req) " PONG\n")))
+        ((and (fx= (fx- end start) 4) (verb-eq-b base start end "SYNC"))
+         (emit-dispatched r dst cap (cat "OK " (str req) "\n")))
+        ((and (fx= (fx- end start) 8) (verb-eq-b base start end "SHUTDOWN"))
+         (ffi-write-i64 st 8 1)
+         (let ((n (emit-dispatched r dst cap (cat "OK " (str req) " BYE\n"))))
+           (if (fx>= n 0) (fx+ 1000000 n) n)))
+        (t (emit-dispatched r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
+
+  ;; Raw framing path for lines past the hosted threshold. Mirrors the hosted
+  ;; path byte for byte but never copies the line into a hosted string.
+  (def- exec-large ((r int) (st int) (copy int) (n i64) (dst int) (cap int) (auto bool)) -> i64 !ffi
+    (let* ((whole (if (and (> n 0) (fx= (ffi-read-u8 copy (fx- n 1)) 10)) (fx- n 1) n))
+           (off (if auto 0 (wb-b copy whole 0 t)))
+           (len (fx- whole off))
+           (base (ffi-ptr-add copy off))
+           (v1 (if auto (explicit-v1-b copy 0 n) (explicit-v1-b copy off len))))
+      (cond
+        ((and auto (not v1) (fx> n 16777211)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
+        ((has-bad-kind-b base 0 len 0 0) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+        ((has-bad-kind-b base 0 len 13 0) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
+        ((has-bad-kind-b base 0 len 10 0) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+        ((and (not auto) (not v1))
+         (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+        (t (dispatch-b r st base len v1 dst cap)))))
+
+  ;; C's ffi_ensure_line keeps one grow-only buffer per session, doubling from
+  ;; 4096, so a 16 MiB line needs 32 MiB once and later calls reuse it without
+  ;; reallocating. On realloc failure the previous buffer and cap stay intact.
+  (def- line-cap ((need i64) (cap i64)) -> i64
+    (if (fx>= cap need) cap (line-cap need (fx* cap 2))))
+
+  (def- ensure-line ((st int) (need i64)) -> int !ffi
+    (let ((cur (ffi-read-ptr st 112)) (cap (ffi-read-i64 st 120)))
+      (if (fx<= need cap) cur
+        (let* ((ncap (line-cap need (if (fx> cap 0) cap 4096)))
+               (nb (c-realloc cur ncap)))
+          (if (= nb 0) 0
+            (progn
+              (ffi-write-ptr st 112 nb)
+              (ffi-write-i64 st 120 ncap)
+              nb))))))
+
   ;; Handles framing and small CPU control verbs without a transport or separate daemon.
-  ;; Framing errors below run before dispatch, so overflow truncates the original line.
-  (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
+  ;; Framing errors below run before dispatch, so overflow truncates the original line. Without
+  ;; auto the line must already carry its V1 frame, as rpc requires. The result is a length, a
+  ;; length plus 1000000 after SHUTDOWN, -(1000 + written) on overflow, or a plain status.
+  ;; Like C's ffi_rpc_locked, the implicit V1 prefix length bound runs before growing the
+  ;; session's grow-only line buffer so oversized bare lines always report ERR_PARSE instead
+  ;; of ERR_OOM. Lines past 8192 bytes parse on the raw bytes without building a hosted string.
+  (def- ffi-exec-mode ((token int) (cmd int) (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
     (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0))
       (fail-outside -1)
       (with-session (r st token nil)
-        (if (or (not (fixnump n)) (fx> n 16777216)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
-          (let* ((raw (if (= n 0) "" (ffi-read-str cmd n)))
-                 (v1 (explicit-v1? raw))
-                 (line (if (s/ends-with raw "\n") (sub raw 0 (fx- n 1)) raw)))
-            (cond
-              ((and (not v1) (fx> n 16777211)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
-              ((s/contains line (bytes-byte 0)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
-              ((s/contains line "\r") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
-              ((s/contains line "\n") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
-              (t (dispatch r st line v1 dst cap))))))))
+        (let* ((prepend (and auto (fixnump n) (fx> n 0) (not (explicit-v1-b cmd 0 n))))
+               (plen (if prepend 5 0)))
+          (if (or (not (fixnump n)) (fx> n (fx- 16777216 plen)))
+            (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
+            (let ((copy (ensure-line st (fx+ (fx+ n plen) 1))))
+              (if (= copy 0) (emit-truncated r dst cap "ERR 0 0 ERR_OOM failed to allocate line buffer\n")
+                (progn
+                  (if (fx> n 0) (c-move copy cmd n) 0)
+                  (if (fx> n 8192) (exec-large r st copy n dst cap auto)
+                    (let* ((raw (if (= n 0) "" (ffi-read-str copy n)))
+                           (whole (if (s/ends-with raw "\n") (sub raw 0 (fx- n 1)) raw))
+                           ;; C's header parser skips spaces and tabs, so raw RPC accepts them before
+                           ;; V1. exec_cmd decides whether to auto-frame from byte zero instead, and a
+                           ;; leading space there makes the whole line a bare command.
+                           (line (if auto whole (sub whole (word-boundary whole 0 t) (len whole))))
+                           (v1 (explicit-v1? (if auto raw line))))
+                      (cond
+                        ((and auto (not v1) (fx> n 16777211)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
+                        ((s/contains line (bytes-byte 0)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+                        ((s/contains line "\r") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
+                        ((s/contains line "\n") (emit-truncated r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+                        ((and (not auto) (not v1))
+                         (emit-dispatched r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+                        (t (dispatch r st line v1 dst cap)))))))))))))
+
+  ;; exec_cmd auto-frames a bare command and reports a plain length or status. It's also
+  ;; the only spelling that terminates the reply, and only after a success that left room.
+  (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
+    (let ((rc (ffi-exec-mode token cmd n dst cap t)))
+      (cond ((fx< rc -999) -4)
+            ((fx< rc 0) rc)
+            (t (let ((n (if (fx>= rc 1000000) (fx- rc 1000000) rc)))
+                 (if (> cap n) (ffi-write-u8 dst n 0) nil)
+                 n)))))
+
+  ;; ---- What a sibling bridge module needs ----
+  ;; The CPU module is the shared library's entry point and imports this one, so the core test
+  ;; still builds exactly the library above. These wrappers hand it the registry discipline
+  ;; without moving any of it. A sibling locks the registry around every session call, treats a
+  ;; token as bits until lookup validates it, and never runs foreign code under the lock.
+
+  ;; The process registry for this PID, or zero when the bridge is unavailable.
+  (def bridge-registry () -> int !ffi (registry))
+
+  ;; Takes the registry lock, yielding while another thread holds it.
+  (def bridge-lock ((r int)) -> nil !ffi (lock-registry r))
+
+  ;; Releases the registry lock.
+  (def bridge-unlock ((r int)) -> nil !ffi (unlock-registry r))
+
+  ;; Resolves a session token to its backing state, or zero.
+  (def bridge-lookup-session ((r int) (token int)) -> int !ffi (lookup-session r token))
+
+  ;; True when a validated session may run, honoring the SHUTDOWN rule the caller picked.
+  (def bridge-usable? ((st int) (allow-closed bool)) -> bool !ffi (usable-session? st allow-closed))
+
+  ;; One session table entry by index, for process-wide accounting.
+  (def bridge-session-at ((r int) (i i64)) -> int !ffi (ffi-read-ptr r (fx+ 48 (fx* i 8))))
+
+  ;; Records the diagnostic of an ABI status and returns that status.
+  (def bridge-status ((r int) (rc i64)) -> i64 !ffi (status r rc))
+
+  ;; Records a status for a call refused before any session is looked at.
+  (def bridge-fail-outside ((rc i64)) -> i64 !ffi (fail-outside rc))
+
+  ;; The byte offset of a live tensor record, or zero for a stale handle.
+  (def bridge-lookup-tensor ((st int) (h int)) -> i64 !ffi (lookup-tensor st h))
+
+  ;; Byte width for the ten public dtype codes, or zero for an unknown code.
+  (def bridge-dtype-size ((dtype i64)) -> i64 (dtype-size dtype))
+
+  ;; Copies checked caller bytes into a fresh tensor and writes its handle.
+  (def bridge-upload-checked ((r int) (st int) (dtype i64) (src int) (n i64) (bytes i64) (out int)) -> i64 !ffi
+    (upload-checked r st dtype src n bytes out))
+
+  ;; Copies one tensor out with the legacy count, overflow and dtype precedence.
+  (def bridge-download ((r int) (st int) (h int) (dst int) (cap int) (out int) (f32-only bool)) -> i64 !ffi
+    (download r st h dst cap out f32-only))
+
+  ;; Allocates an uninitialized tensor a kernel is about to fill completely, returning its
+  ;; data pointer and its still-private handle. The caller publishes the handle only after
+  ;; the kernel finishes, because the output cell may sit inside an input the kernel reads.
+  ;; A zero data pointer means the diagnostic already says why: bad dtype, or no room.
+  (def bridge-new-tensor ((r int) (st int) (dtype i64) (n i64)) -> (pair int i64) !ffi
+    (let ((width (dtype-size dtype)))
+      (cond
+        ((fx= width 0) (status r -8) (cons 0 0))
+        ((or (fx< n 0) (fx> n (fx/ 68719476736 width))) (status r -6) (cons 0 0))
+        (t (let ((made (allocate-tensor r st dtype 0 n (fx* n width) 0)))
+             (if (fx= (car made) 0)
+               (cons (ffi-read-ptr st (fx+ (lookup-tensor st (cdr made)) 8)) (cdr made))
+               (cons 0 0)))))))
+
+  ;; Drops a tensor this call just made, for rolling a batch back under the lock. Only owned
+  ;; records reach here, so no imported deleter can run while the registry is held.
+  (def bridge-drop-owned ((st int) (h int)) -> nil !ffi
+    (let ((off (lookup-tensor st h)))
+      (if (fx= off 0) nil (progn (drop-record st off) nil))))
+
+  ;; A fresh salted generation, so an extension handle can never name a tensor or another state.
+  (def bridge-next-generation ((r int)) -> i64 !ffi
+    (let ((gen (fx+ (ffi-read-i64 r 24) 1)))
+      (ffi-write-i64 r 24 gen)
+      gen))
+
+  ;; The line dispatcher with its length, SHUTDOWN and overflow encoding, for rpc.
+  (def bridge-exec-mode ((token int) (cmd int) (n int) (dst int) (cap int) (auto bool)) -> i64 !ffi
+    (ffi-exec-mode token cmd n dst cap auto))
+
+  ;; Grows and returns the session's shared libc line buffer, matching C's ffi_ensure_line.
+  (def bridge-ensure-line ((st int) (need i64)) -> int !ffi
+    (ensure-line st need))
+
+  (export bridge-registry bridge-lock bridge-unlock bridge-lookup-session bridge-usable?
+          bridge-session-at bridge-status bridge-fail-outside bridge-lookup-tensor bridge-dtype-size
+          bridge-upload-checked bridge-download bridge-new-tensor bridge-drop-owned
+          bridge-next-generation bridge-exec-mode bridge-ensure-line)
 
   (export-c "alien_ml_ffi_abi_version" abi-version () -> u32)
   (export-c "alien_ml_ffi_create" ffi-create ((backend c-ptr) (threads i32)) -> c-ptr)

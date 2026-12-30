@@ -123,9 +123,12 @@
              (t "number () -> i64"))
        ")\n"))
 
-;; Assemble a single fixture entry point without quadratic string concatenation.
+;; Assemble a single fixture entry point without quadratic string concatenation. The
+;; Shampoo diagnostic comes from the CPU storage leaf, just as it does in production.
 (def- bridge-source-lines ((names (list str)) (acc (list str))) -> (list str)
-  (if (null names) (reverse acc) (bridge-source-lines (cdr names) (cons (bridge-export (car names)) acc))))
+  (cond ((null names) (reverse acc))
+        ((equal (car names) "alien_ml_test_shampoo_reg_stats") (bridge-source-lines (cdr names) acc))
+        (t (bridge-source-lines (cdr names) (cons (bridge-export (car names)) acc)))))
 
 ;; The rebuild differs by one byte in a lib dependency of a nested runtime module.
 (def- lib-version ((version str)) -> str
@@ -145,7 +148,10 @@
       (cons "ext/ml/rt_aln/wire/cli_entry.aln" "(import rt_fixture :as f) (def main () -> i64 !io (print (f/text)) 0)\n")
       (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
         "(static-i64 cell 7 :atomic) (def fixture_load () -> i64 (return (static-atomic-load-acq cell)))\n")
-      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln"
+      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_storage.als"
+        (cat "(def fixture_shampoo_stats ((a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> void\n"
+             "  (attrs (visibility default) (link-name \"alien_ml_test_shampoo_reg_stats\"))\n  (return))\n"))
+      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln"
         (cat "(extern-c load-cell \"fixture_load\" () -> i64) (def load () -> i64 !ffi (load-cell))\n"
              "(def number () -> i64 42)\n"
              "(def dw_dense_ref () -> i64 1001)\n" "(def dw_hash_ref () -> i64 1002)\n"
@@ -243,7 +249,7 @@
           (check (cat kind ": old artifact remains visible while the compiler is paused") (at race 1))
           (check (cat kind ": two contenders reused one publication and one compile per object")
             (and (equal (at race 2) (str published)) (equal (at race 3) (str published))
-                 (fx= (len (sys-readdir witness)) (if (equal kind "shared") 3 2))))
+                 (fx= (len (sys-readdir witness)) (if (equal kind "shared") 4 2))))
           (check (cat kind ": rebuild changed the key and inode without rewriting pinned bytes")
             (and (not (equal (sub old-stamp 0 64) (sub (read-file (cat out ".pure.sha256")) 0 64)))
                  (not (equal old-ino published)) (fx= (fd-size fd) (len bytes))
@@ -638,7 +644,8 @@
 ;; The tiny fixture's complete sorted manifest. The legacy leaf is intentionally absent.
 (def- stamp-fixture-files () -> (list str)
   '("ext/ml/kernels/emit_core_mods/emit_fixture.aln"
-    "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln" "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
+    "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln" "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_storage.als"
+    "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
     "ext/ml/rt_aln/submods/nested/rt_fixture.aln" "ext/ml/rt_aln/wire/cli_entry.aln"
     "lib/TOPIC-FOLDERS" "lib/ptx_mods/build_fixture_lib.aln"))
 
@@ -791,7 +798,7 @@
 
 ;; The normal -z defs link must fail; the test linker alone is allowed to produce the unresolved .so.
 (def- inject-undefined ((root str)) -> nil (!io !fs !fs-ro !exec !try)
-  (let* ((rel "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln") (src (read-file (sh/path-join root rel))))
+  (let* ((rel "ext/ml/rt_aln/bridge/libalien_ml_rt_cpu_exports.aln") (src (read-file (sh/path-join root rel))))
     (put-file root rel (cat "(extern-c missing-import \"fixture_undefined_strong\" () -> i64)\n"
                            (s/replace-all src "(load-cell))" "(missing-import))")))
     (let ((built (rb/build-shared root)))

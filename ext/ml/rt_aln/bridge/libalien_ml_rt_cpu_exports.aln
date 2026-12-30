@@ -1,0 +1,2397 @@
+;;; The CPU half of libalien_ml_rt.so: tensor I/O, the typed CPU kernels and session state.
+;;;
+;;; This module is the library's entry point and imports the core bridge, which keeps the
+;;; registry, the session and tensor tables, DLPack and the line dispatcher. Nothing here
+;;; reaches a session except through that registry, under its lock, and no caller bits ever
+;;; become an address before a lookup has validated them.
+;;;
+;;; What runs here is everything the C bridge runs on a CPU session without the daemon.
+;;; Tensor I/O copies host memory, and AdamClippy, RowwiseAdagrad, Shampoo, INT8 quantized
+;;; matmul, SwishLN, grouped GEMM, jagged attention and the FP8 GEMM follow their CPU
+;;; reference paths: the same validation order, the same statuses, and arithmetic in the
+;;; same precision and order, so a result doesn't depend on the host's vector width.
+;;; [A] Bridge policy: work that only exists as a daemon verb stays unavailable, because the
+;;; dispatcher here has no verbs beyond the control ones. Paged attention and QGEMM steps,
+;;; compiled plans and extension batches therefore fail closed after their arguments and
+;;; session check out, exactly as the DLPack plan entries already do. CUDA graphs report
+;;; what a CPU session reports in C, and preparing a CUDA engine is a validated no-op.
+;;; Diagnostics keep the core bridge's rule of one static text per status.
+(module bridge.libalien_ml_rt_cpu_exports
+  (import bridge.libalien_ml_rt_exports :as b)
+  (import cuda_shampoo_core :as sc)
+  (import cuda_shampoo_math :as sm)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as mp)
+  (import str :as s)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((size u64)) -> c-ptr)
+  (extern-c c-free "free" ((ptr c-ptr)) -> void)
+  (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (size u64)) -> i32)
+  (extern-c c-strnlen "strnlen" ((ptr c-ptr) (n u64)) -> u64)
+
+  ;; Runs a body with the registry held, always unlocking on a managed trap.
+  (defmacro with-registry (r fallback &rest body)
+    `(let ((,r (b/bridge-registry)))
+       (if (= ,r 0) ,fallback
+         (progn (b/bridge-lock ,r)
+           (unwind-protect (progn ,@body) (b/bridge-unlock ,r))))))
+
+  ;; Executes a session operation with the lock held and clears this thread's diagnostic.
+  (defmacro with-session (session &rest body)
+    (let ((r (nth 0 session)) (st (nth 1 session)) (token (nth 2 session)))
+      `(with-registry ,r -12
+         (let ((,st (b/bridge-lookup-session ,r ,token)))
+           (if (not (b/bridge-usable? ,st nil))
+             (b/bridge-status ,r -3)
+             (progn (b/bridge-status ,r 0) ,@body))))))
+
+  ;; One validated tensor, or the absent tensor when an optional handle was zero. The record
+  ;; offset stays along so a kernel can tell an imported buffer from an owned one.
+  (struct Slot (off i64) (data int) (n i64) (dt i64) (h int))
+
+  ;; The absent optional operand.
+  (def- no-slot () -> Slot (make-slot 0 0 0 -1 0))
+
+  ;; True when an optional operand wasn't given.
+  (def- absent? ((x Slot)) -> bool (fx= (slot-off x) 0))
+
+  ;; Reads one validated record out of the session.
+  (def- slot-of ((st int) (off i64) (h int)) -> Slot !ffi
+    (make-slot off (ffi-read-ptr st (fx+ off 8)) (ffi-read-i64 st (fx+ off 16))
+               (ffi-read-i64 st (fx+ off 24)) h))
+
+  ;; One tensor by handle, or nil when the handle is stale.
+  (def- find-slot ((st int) (h int)) -> (? Slot) !ffi
+    (let ((off (b/bridge-lookup-tensor st h)))
+      (if (fx= off 0) nil (slot-of st off h))))
+
+  ;; Byte size of a validated tensor.
+  (def- slot-bytes ((x Slot)) -> i64 (fx* (slot-n x) (b/bridge-dtype-size (slot-dt x))))
+
+  ;; Optional output cells may be omitted by passing NULL.
+  (def- store-count ((out int) (value i64)) -> nil !ffi
+    (if (= out 0) nil (ffi-write-i64 out 0 value)))
+
+  ;; ---- Tensor I/O ----
+
+  ;; Uploads an f32 buffer through the core upload rules.
+  (def- upload-typed ((r int) (st int) (dtype i64) (src int) (n int) (out int)) -> i64 !ffi
+    (let ((width (b/bridge-dtype-size dtype)))
+      (cond
+        ((or (< n 0) (= out 0) (and (> n 0) (= src 0))) (b/bridge-status r -1))
+        ((fx= width 0) (b/bridge-status r -8))
+        ((> n (fx/ 68719476736 width))
+         (b/bridge-status r (if (> n (/ 18446744073709551615 width)) -1 -6)))
+        ((fixnump n) (b/bridge-upload-checked r st dtype src n (fx* n width) out))
+        (t (b/bridge-status r -1)))))
+
+  ;; The f32 spelling of the general upload.
+  (def- ffi-upload-f32 ((token int) (src int) (n int) (out int)) -> i64 !ffi
+    (with-session (r st token) (upload-typed r st 0 src n out)))
+
+  ;; Narrows doubles to f32 in place, one round-to-nearest-even step each.
+  (def- narrow-f64 ((dst int) (src int) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (ffi-write-f32 dst (fx* i 4) (ffi-read-f64 src (fx* i 8)))
+             (narrow-f64 dst src (fx+ i 1) n))))
+
+  ;; Uploads doubles as an f32 tensor. The buffer is the tensor's own, so a caller buffer
+  ;; that aliases runtime memory still converts element by element in order.
+  (def- ffi-upload-f32-from-f64 ((token int) (src int) (n int) (out int)) -> i64 !ffi
+    (with-session (r st token)
+      (cond
+        ((or (< n 0) (= out 0) (and (> n 0) (= src 0))) (b/bridge-status r -1))
+        ((> n 17179869184) (b/bridge-status r (if (> n 4611686018427387903) -1 -6)))
+        ((not (fixnump n)) (b/bridge-status r -1))
+        ;; The handle stays private until every double has been read, because the output
+        ;; cell may be the first eight bytes of the source itself, as in C.
+        (t (let ((made (b/bridge-new-tensor r st 0 n)))
+             (if (= (car made) 0) -6
+               (progn (narrow-f64 (car made) src 0 n) (ffi-write-u64 out 0 (cdr made)) 0)))))))
+
+  ;; Widens f32 elements to doubles exactly.
+  (def- widen-f32 ((dst int) (src int) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (ffi-write-f64 dst (fx* i 8) (ffi-read-f32 src (fx* i 4)))
+             (widen-f32 dst src (fx+ i 1) n))))
+
+  ;; Downloads an f32 tensor as doubles, with the typed download's own precedence: the
+  ;; required count is published before capacity or a NULL destination can refuse.
+  (def- ffi-download-f32-as-f64 ((token int) (h int) (dst int) (cap int) (out int)) -> i64 !ffi
+    (with-session (r st token)
+      (store-count out 0)
+      (let ((x (find-slot st h)))
+        (cond
+          ((null x) (b/bridge-status r -7))
+          ((not (fx= (slot-dt x) 0)) (b/bridge-status r -8))
+          (t (store-count out (slot-n x))
+             (cond
+               ((< cap (slot-n x)) (b/bridge-status r -4))
+               ((and (fx> (slot-n x) 0) (= dst 0)) (b/bridge-status r -1))
+               (t (widen-f32 dst (slot-data x) 0 (slot-n x)) 0)))))))
+
+  ;; Validates an in-place overwrite: stale first, then the exact byte size, then NULL.
+  (def- write-check ((r int) (st int) (h int) (src int) (nbytes int)) -> (pair i64 Slot) !ffi
+    (let ((x (find-slot st h)))
+      (cond
+        ((null x) (cons (b/bridge-status r -7) (no-slot)))
+        ((not (= nbytes (slot-bytes x))) (cons (b/bridge-status r -1) (no-slot)))
+        ((and (= src 0) (> nbytes 0)) (cons (b/bridge-status r -1) (no-slot)))
+        (t (cons 0 x)))))
+
+  ;; Overwrites a tensor in place. The copy is a memmove, since the source may be a view of
+  ;; this very tensor, and an imported buffer is written where its owner put it.
+  (def- ffi-write ((token int) (h int) (src int) (nbytes int)) -> i64 !ffi
+    (with-session (r st token)
+      (let ((checked (write-check r st h src nbytes)))
+        (if (not (fx= (car checked) 0)) (car checked)
+          (progn (if (> nbytes 0) (c-move (slot-data (cdr checked)) src nbytes) 0) 0)))))
+
+  ;; The direct and asynchronous spellings are the same synchronous host copy on CPU.
+  (def- ffi-download-async ((token int) (h int) (dst int) (cap int) (out int)) -> i64 !ffi
+    (with-session (r st token) (b/bridge-download r st h dst cap out nil)))
+
+  ;; Fills the 64-byte tensor view of rt_ffi_api.h, reserved word included. A NULL view
+  ;; fails before any session is looked at, as in C.
+  (def- ffi-tensor-view ((token int) (h int) (out int)) -> i64 !ffi
+    (if (= out 0) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (let ((x (find-slot st h)))
+          (if (null x) (b/bridge-status r -7)
+            (progn
+              (ffi-memset out 0 64)
+              (ffi-write-ptr out 0 (slot-data x))
+              (ffi-write-u64 out 16 h)
+              (ffi-write-i64 out 24 (slot-n x))
+              (ffi-write-u64 out 32 (slot-bytes x))
+              (ffi-write-i32 out 40 (slot-dt x))
+              (ffi-write-i32 out 44 (b/bridge-dtype-size (slot-dt x)))
+              (ffi-write-i32 out 48 1)
+              0))))))
+
+  ;; The read-only host pointer of a CPU tensor, which is every tensor here. An empty owned
+  ;; tensor still yields a pointer; an empty import yields whatever its owner gave.
+  (def- ffi-tensor-ptr ((token int) (h int) (out-dt int) (out-n int)) -> int !ffi
+    (with-registry r 0
+      (let ((st (b/bridge-lookup-session r token)))
+        (if (not (b/bridge-usable? st nil)) (progn (b/bridge-status r -3) 0)
+          (progn (b/bridge-status r 0)
+            (let ((x (find-slot st h)))
+              (if (null x) (progn (b/bridge-status r -7) 0)
+                (progn
+                  (if (= out-dt 0) nil (ffi-write-i32 out-dt 0 (slot-dt x)))
+                  (store-count out-n (slot-n x))
+                  (slot-data x)))))))))
+
+  ;; A sequentially consistent compare-and-swap on a caller word, or UINT32_MAX for NULL.
+  (def- ffi-scratch-cas ((word int) (expected i64) (desired i64)) -> i64 !ffi
+    (if (= word 0) 4294967295 (ffi-atomic-cas-u32! word 0 expected desired)))
+
+  ;; True when a batch count and its required arrays check out before the session.
+  (def- multi-args-ok? ((count i64) (a int) (c int) (d int) (e int) (need-e bool)) -> bool
+    (and (fx>= count 0) (fx<= count 4096)
+         (or (fx= count 0)
+             (and (not (= a 0)) (not (= c 0)) (not (= d 0)) (or (not need-e) (not (= e 0)))))))
+
+  ;; Zeroes count handle cells.
+  (def- clear-cells ((cells int) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (ffi-write-u64 cells (fx* i 8) 0) (clear-cells cells (fx+ i 1) n))))
+
+  ;; One eight-byte-cell section of a private batch snapshot: the three caller arrays, then the
+  ;; tensor data pointers and byte lengths validation resolved from them.
+  (def- batch-part ((copy int) (i i64) (n i64)) -> int !ffi (ffi-ptr-add copy (fx* (fx* i n) 8)))
+
+  ;; Copies a batch's caller arrays into memory only this call can reach, before any output cell
+  ;; or destination byte is written. The arrays may therefore name each other or a destination:
+  ;; a download whose first destination is the destination array itself still finds every later
+  ;; pointer intact, and an output array that is also a source array can't corrupt later entries.
+  ;; Tensor bytes themselves keep their in-order memmove meaning. Count is bounded above by 4096,
+  ;; so the five sections can't overflow the allocation size. Zero means the allocation failed.
+  (def- snapshot-batch ((a int) (a-width i64) (c int) (d int) (n i64)) -> int !ffi
+    (let ((copy (c-malloc (fx* n 40))))
+      (if (= copy 0) 0
+        (progn (c-move copy a (fx* n a-width))
+               (c-move (batch-part copy 1 n) c (fx* n 8))
+               (c-move (batch-part copy 2 n) d (fx* n 8))
+               copy))))
+
+  ;; Rolls back the handles a failed batch already made, then clears their cells.
+  (def- rollback ((st int) (cells int) (i i64)) -> nil !ffi
+    (if (fx<= i 0) nil
+      (progn (b/bridge-drop-owned st (ffi-read-u64 cells (fx* (fx- i 1) 8)))
+             (ffi-write-u64 cells (fx* (fx- i 1) 8) 0)
+             (rollback st cells (fx- i 1)))))
+
+  ;; Uploads a batch in order under one lock, leaving nothing behind on any failure. The arrays
+  ;; here are the private snapshot, which a handle written to the caller's output can't reach.
+  (def- upload-multi-go ((r int) (st int) (dts int) (ptrs int) (ns int) (out int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((rc (upload-typed r st (ffi-read-i32 dts (fx* i 4)) (ffi-read-ptr ptrs (fx* i 8))
+                              (ffi-read-i64 ns (fx* i 8)) (ffi-ptr-add out (fx* i 8)))))
+        (if (fx= rc 0) (upload-multi-go r st dts ptrs ns out (fx+ i 1) n)
+          (progn (rollback st out i) rc)))))
+
+  ;; Batched allocate and upload. Count and arrays fail before the session, the snapshot comes
+  ;; before the output is zeroed, and the zeroing still happens when the snapshot can't allocate.
+  (def- ffi-upload-multi ((token int) (count i64) (dts int) (ptrs int) (ns int) (out int)) -> i64 !ffi
+    (if (not (multi-args-ok? count dts ptrs ns out t)) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (if (fx= count 0) 0
+          (let ((copy (snapshot-batch dts 4 ptrs ns count)))
+            (clear-cells out 0 count)
+            (if (= copy 0) (b/bridge-status r -6)
+              (unwind-protect
+                (upload-multi-go r st copy (batch-part copy 1 count) (batch-part copy 2 count)
+                                 out 0 count)
+                (c-free copy))))))))
+
+  ;; Validates every in-place target before any byte moves, keeping each resolved data pointer in
+  ;; the snapshot so a copy can't redirect a later one by overwriting a tensor record or an array.
+  (def- into-check ((r int) (st int) (hs int) (ptrs int) (ns int) (data int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((checked (write-check r st (ffi-read-u64 hs (fx* i 8)) (ffi-read-ptr ptrs (fx* i 8))
+                                  (ffi-read-u64 ns (fx* i 8)))))
+        (if (not (fx= (car checked) 0)) (car checked)
+          (progn (ffi-write-ptr data (fx* i 8) (slot-data (cdr checked)))
+                 (into-check r st hs ptrs ns data (fx+ i 1) n))))))
+
+  ;; Copies a validated batch into the data pointers validation resolved, in order.
+  (def- into-go ((data int) (ptrs int) (ns int) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (let ((bytes (ffi-read-u64 ns (fx* i 8))))
+        (if (> bytes 0) (c-move (ffi-read-ptr data (fx* i 8)) (ffi-read-ptr ptrs (fx* i 8)) bytes) 0)
+        (into-go data ptrs ns (fx+ i 1) n))))
+
+  ;; Batched in-place upload, all-or-nothing on validation. Handles, sources and sizes come from
+  ;; the snapshot, so arrays living inside a tensor this batch overwrites keep their first meaning.
+  (def- ffi-upload-multi-into ((token int) (count i64) (hs int) (ptrs int) (ns int)) -> i64 !ffi
+    (if (not (multi-args-ok? count hs ptrs ns 0 nil)) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (if (fx= count 0) 0
+          (let ((copy (snapshot-batch hs 8 ptrs ns count)))
+            (if (= copy 0) (b/bridge-status r -6)
+              (unwind-protect
+                (let* ((data (batch-part copy 3 count))
+                       (rc (into-check r st copy (batch-part copy 1 count) (batch-part copy 2 count)
+                                       data 0 count)))
+                  (if (fx= rc 0)
+                    (progn (into-go data (batch-part copy 1 count) (batch-part copy 2 count) 0 count) 0)
+                    rc))
+                (c-free copy))))))))
+
+  ;; Validates a download batch, publishing each required size as it goes, in C's order of
+  ;; stale handle, then capacity, then a NULL destination. The resolved data pointer and length
+  ;; stay in the snapshot, because a published size or a copied tensor may land on caller arrays.
+  (def- down-check ((r int) (st int) (copy int) (out int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((x (find-slot st (ffi-read-u64 copy (fx* i 8)))))
+        (cond
+          ((null x) (b/bridge-status r -7))
+          (t (ffi-write-ptr (batch-part copy 3 n) (fx* i 8) (slot-data x))
+             (ffi-write-i64 (batch-part copy 4 n) (fx* i 8) (slot-bytes x))
+             (if (= out 0) nil (ffi-write-u64 out (fx* i 8) (slot-bytes x)))
+             (cond
+               ((< (ffi-read-u64 (batch-part copy 2 n) (fx* i 8)) (slot-bytes x)) (b/bridge-status r -4))
+               ((and (= (ffi-read-ptr (batch-part copy 1 n) (fx* i 8)) 0) (fx> (slot-bytes x) 0))
+                (b/bridge-status r -1))
+               (t (down-check r st copy out (fx+ i 1) n))))))))
+
+  ;; Copies a validated download batch out, from and to pointers no copy in the batch can change.
+  (def- down-go ((copy int) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (let ((bytes (ffi-read-i64-fx (batch-part copy 4 n) (fx* i 8))))
+        (if (fx> bytes 0)
+          (c-move (ffi-read-ptr (batch-part copy 1 n) (fx* i 8))
+                  (ffi-read-ptr (batch-part copy 3 n) (fx* i 8)) bytes)
+          0)
+        (down-go copy (fx+ i 1) n))))
+
+  ;; Batched download. The snapshot comes first; sizes are then zeroed before lookup when the
+  ;; caller wants them, including on a snapshot allocation failure, as the C scratch path does.
+  (def- ffi-download-multi ((token int) (count i64) (hs int) (dsts int) (caps int) (out int)) -> i64 !ffi
+    (if (not (multi-args-ok? count hs dsts caps 0 nil)) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (if (fx= count 0) 0
+          (let ((copy (snapshot-batch hs 8 dsts caps count)))
+            (if (= out 0) nil (clear-cells out 0 count))
+            (if (= copy 0) (b/bridge-status r -6)
+              (unwind-protect
+                (let ((rc (down-check r st copy out 0 count)))
+                  (if (fx= rc 0) (progn (down-go copy 0 count) 0) rc))
+                (c-free copy))))))))
+
+  ;; ---- Shampoo states, apart from pinned blocks, so create and destroy stay O(1) ----
+  ;; Pinned blocks head at st+64. Shampoo nodes head at st+72 with a per-session count
+  ;; at st+80, both in slot zero which never holds a tensor. Lookup and the live cap
+  ;; walk only this list and count, never a session's pinned blocks, even across
+  ;; sessions. Destroy frees both heads.
+
+  ;; Hangs a new Shampoo node on the session, returning its node or zero.
+  (def- shampoo-add ((st int) (payload int) (h i64)) -> int !ffi
+    (let ((node (c-calloc 1 32)))
+      (if (= node 0) 0
+        (progn
+          (ffi-write-ptr node 0 (ffi-read-ptr st 72))
+          (ffi-write-ptr node 8 payload)
+          (ffi-write-i64 node 24 h)
+          (ffi-write-ptr st 72 node)
+          (ffi-write-i64 st 80 (fx+ (ffi-read-i64 st 80) 1))
+          node))))
+
+  ;; Finds one Shampoo node by handle, returning the node and its predecessor.
+  (def- shampoo-find ((node int) (prev int) (key int)) -> (pair int int) !ffi
+    (cond
+      ((= node 0) (cons 0 0))
+      ((= (ffi-read-i64 node 24) key) (cons node prev))
+      (t (shampoo-find (ffi-read-ptr node 0) node key))))
+
+  ;; Unlinks and frees one Shampoo node with its payload.
+  (def- shampoo-drop ((st int) (found (pair int int))) -> nil !ffi
+    (let ((node (car found)) (prev (cdr found)))
+      (if (= prev 0) (ffi-write-ptr st 72 (ffi-read-ptr node 0))
+        (ffi-write-ptr prev 0 (ffi-read-ptr node 0)))
+      (c-free (ffi-read-ptr node 8))
+      (c-free node)
+      (ffi-write-i64 st 80 (fx- (ffi-read-i64 st 80) 1))
+      nil))
+
+  ;; ---- Extension blocks: pinned buffers ----
+  ;; A node holds its successor, one owned payload, a kind and a handle. Destroy frees the
+  ;; first two words of every node without knowing what they mean here.
+
+  ;; Hangs a new block on the session, returning its node or zero.
+  (def- add-block ((st int) (payload int) (kind i64) (h i64)) -> int !ffi
+    (let ((node (c-calloc 1 32)))
+      (if (= node 0) 0
+        (progn
+          (ffi-write-ptr node 0 (ffi-read-ptr st 64))
+          (ffi-write-ptr node 8 payload)
+          (ffi-write-i64 node 16 kind)
+          (ffi-write-i64 node 24 h)
+          (ffi-write-ptr st 64 node)
+          node))))
+
+  ;; Finds a block by kind and by payload or handle, returning the node and its predecessor.
+  (def- find-block ((node int) (prev int) (kind i64) (key int) (by-handle bool)) -> (pair int int) !ffi
+    (cond
+      ((= node 0) (cons 0 0))
+      ((and (fx= (ffi-read-i64 node 16) kind)
+            (= (if by-handle (ffi-read-i64 node 24) (ffi-read-ptr node 8)) key))
+       (cons node prev))
+      (t (find-block (ffi-read-ptr node 0) node kind key by-handle))))
+
+  ;; Unlinks and frees one block with its payload.
+  (def- drop-block ((st int) (found (pair int int))) -> nil !ffi
+    (let ((node (car found)) (prev (cdr found)))
+      (if (= prev 0) (ffi-write-ptr st 64 (ffi-read-ptr node 0))
+        (ffi-write-ptr prev 0 (ffi-read-ptr node 0)))
+      (c-free (ffi-read-ptr node 8))
+      (c-free node)
+      nil))
+
+  ;; Counts blocks of one kind in a session.
+  (def- count-blocks ((node int) (kind i64) (n i64)) -> i64 !ffi
+    (if (= node 0) n
+      (count-blocks (ffi-read-ptr node 0) kind
+                    (if (fx= (ffi-read-i64 node 16) kind) (fx+ n 1) n))))
+
+  ;; Allocates 64-byte aligned host memory the session owns until it's freed or destroyed.
+  (def- ffi-pinned-alloc ((token int) (nbytes int) (out int)) -> i64 !ffi
+    (if (or (= out 0) (= nbytes 0) (> nbytes 1099511627776)) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (ffi-write-ptr out 0 0)
+        (let ((cell (c-calloc 1 8)))
+          (if (= cell 0) (b/bridge-status r -6)
+            (let* ((rc (c-memalign cell 64 nbytes)) (ptr (ffi-read-ptr cell 0)))
+              (c-free cell)
+              (cond
+                ((or (not (fx= rc 0)) (= ptr 0)) (b/bridge-status r -6))
+                ((= (add-block st ptr 1 0) 0) (c-free ptr) (b/bridge-status r -6))
+                (t (ffi-write-ptr out 0 ptr) 0))))))))
+
+  ;; Frees a pinned buffer of this session. NULL is fine; a foreign pointer isn't touched.
+  (def- ffi-pinned-free ((token int) (ptr int)) -> i64 !ffi
+    (with-session (r st token)
+      (if (= ptr 0) 0
+        (let ((found (find-block (ffi-read-ptr st 64) 0 1 ptr nil)))
+          (if (= (car found) 0) (b/bridge-status r -1)
+            (progn (drop-block st found) 0))))))
+
+  ;; ---- The line protocol and the verbs that aren't here ----
+
+  ;; One V1 request line, byte for byte as exec_cmd answers it, with its length published
+  ;; only once the session was live and SHUTDOWN reported apart from OK.
+  (def- ffi-rpc ((token int) (cmd int) (n int) (dst int) (cap int) (out-len int)) -> i64 !ffi
+    (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0) (= out-len 0)) (b/bridge-fail-outside -1)
+      (let ((rc (b/bridge-exec-mode token cmd n dst cap nil)))
+        (cond
+          ((fx>= rc 1000000) (ffi-write-u64 out-len 0 (fx- rc 1000000)) 1)
+          ((fx>= rc 0) (ffi-write-u64 out-len 0 rc) 0)
+          ((fx< rc -999) (ffi-write-u64 out-len 0 (fx- (fx- 0 rc) 1000)) -4)
+          (t rc)))))
+
+  ;; First index at or after i, up to e, that isn't a space or tab.
+  (def- ext-skip-ws ((x str) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (let ((c (byte x i))) (or (fx= c 32) (fx= c 9))))
+      (ext-skip-ws x (fx+ i 1) e) i))
+
+  ;; End of the token or segment that starts at i, stopping at the given kind of separator.
+  (def- ext-scan ((x str) (i i64) (e i64) (semi bool)) -> i64
+    (if (and (fx< i e)
+             (let ((c (byte x i)))
+               (if semi (not (fx= c 59)) (and (not (fx= c 32)) (not (fx= c 9))))))
+      (ext-scan x (fx+ i 1) e semi) i))
+
+  ;; Tokens in one segment, capped once a 255th starts, as C's token table caps them.
+  (def- ext-tokens ((x str) (i i64) (e i64) (n i64)) -> i64
+    (let ((a (ext-skip-ws x i e)))
+      (cond ((fx>= a e) n) ((fx>= n 254) -1)
+            (t (ext-tokens x (ext-scan x a e nil) e (fx+ n 1))))))
+
+  ;; True when a verb's bytes from i on are letters, digits or underscores.
+  (def- ext-verb-rest? ((v str) (i i64)) -> bool
+    (or (fx>= i (len v))
+        (let ((c (byte v i)))
+          (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+               (ext-verb-rest? v (fx+ i 1))))))
+
+  ;; A wire verb: an uppercase letter, then letters, digits and underscores, at most 64
+  ;; bytes and never ending in an underscore. This is C's rt_verb_token_ok.
+  (def- ext-verb-ok? ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx> n 0) (fx<= n 64) (not (fx= (byte v (fx- n 1)) 95))
+           (fx>= (byte v 0) 65) (fx<= (byte v 0) 90) (ext-verb-rest? v 1))))
+
+  ;; The status of the first operation in a batch, or zero when every segment is empty.
+  ;; No handler owns a verb here, so that operation always decides the batch: C maps its
+  ;; parse refusals (too many tokens, a malformed or disallowed verb, and a verb that
+  ;; isn't an extension verb at all) to -5, while an in-process SHM_ verb stays -9.
+  (def- ext-first ((x str) (i i64)) -> i64
+    (if (fx>= i (len x)) 0
+      (let* ((e (ext-scan x i (len x) t)) (a (ext-skip-ws x i e)))
+        (if (fx>= a e) (ext-first x (fx+ e 1))
+          (let ((verb (sub x a (ext-scan x a e nil))))
+            (cond ((fx< (ext-tokens x i e 0) 0) -5)
+                  ((not (ext-verb-ok? verb)) -5)
+                  ((s/starts-with verb "SHM_") -9)
+                  (t -5)))))))
+
+  ;; Byte forms of the batch helpers, over a libc line buffer, so the line copy can
+  ;; fail with OOM instead of trapping the hosted heap.
+  (def- ext-skip-ws-b ((buf int) (i i64) (e i64)) -> i64 !ffi
+    (if (and (fx< i e) (let ((c (ffi-read-u8 buf i))) (or (fx= c 32) (fx= c 9))))
+      (ext-skip-ws-b buf (fx+ i 1) e) i))
+
+  ;; End of the token or segment that starts at i, stopping at the given separator.
+  (def- ext-scan-b ((buf int) (i i64) (e i64) (semi bool)) -> i64 !ffi
+    (if (and (fx< i e)
+             (let ((c (ffi-read-u8 buf i)))
+               (if semi (not (fx= c 59)) (and (not (fx= c 32)) (not (fx= c 9))))))
+      (ext-scan-b buf (fx+ i 1) e semi) i))
+
+  ;; Tokens in one segment, capped once a 255th starts, as C's token table caps them.
+  (def- ext-tokens-b ((buf int) (i i64) (e i64) (n i64)) -> i64 !ffi
+    (let ((a (ext-skip-ws-b buf i e)))
+      (cond ((fx>= a e) n) ((fx>= n 254) -1)
+            (t (ext-tokens-b buf (ext-scan-b buf a e nil) e (fx+ n 1))))))
+
+  ;; True when a verb's bytes from a on are letters, digits or underscores.
+  (def- ext-verb-rest-b ((buf int) (a i64) (e i64) (i i64)) -> bool !ffi
+    (or (fx>= i e)
+        (let ((c (ffi-read-u8 buf i)))
+          (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+               (ext-verb-rest-b buf a e (fx+ i 1))))))
+
+  ;; A wire verb in buf[a:e]: an uppercase letter, then letters, digits and
+  ;; underscores, at most 64 bytes and never ending in an underscore. This matches
+  ;; C's rt_verb_token_ok.
+  (def- ext-verb-ok-b ((buf int) (a i64) (e i64)) -> bool !ffi
+    (let ((n (fx- e a)))
+      (and (fx> n 0) (fx<= n 64) (not (fx= (ffi-read-u8 buf (fx- e 1)) 95))
+           (let ((c (ffi-read-u8 buf a)))
+             (and (fx>= c 65) (fx<= c 90) (ext-verb-rest-b buf a e (fx+ a 1)))))))
+
+  ;; The status of the first operation in a byte batch, or zero when every segment
+  ;; is empty. An in-process SHM_ verb stays -9, other refusals are -5, matching C.
+  (def- ext-first-b ((buf int) (len i64) (i i64)) -> i64 !ffi
+    (if (fx>= i len)
+      0
+      (let* ((e (ext-scan-b buf i len t))
+             (a (ext-skip-ws-b buf i e)))
+        (cond
+          ((fx>= a e) (ext-first-b buf len (fx+ e 1)))
+          ((fx< (ext-tokens-b buf i e 0) 0) -5)
+          ((not (let ((b (ext-scan-b buf a e nil)))
+                   (ext-verb-ok-b buf a b))) -5)
+          ((and (fx>= (ext-scan-b buf a e nil) (fx+ a 4))
+                (fx= (ffi-read-u8 buf a) 83)
+                (fx= (ffi-read-u8 buf (fx+ a 1)) 72)
+                (fx= (ffi-read-u8 buf (fx+ a 2)) 77)
+                (fx= (ffi-read-u8 buf (fx+ a 3)) 95)) -9)
+          (t -5)))))
+
+  ;; True when buf[0:len] holds a NUL, CR or embedded LF.
+  (def- line-bad-byte? ((buf int) (len i64) (i i64)) -> bool !ffi
+    (and (fx< i len)
+         (let ((c (ffi-read-u8 buf i)))
+           (or (fx= c 0) (fx= c 13) (fx= c 10) (line-bad-byte? buf len (fx+ i 1))))))
+
+  ;; Extension verbs belong to the daemon dispatcher, so a batch with no ops succeeds with
+  ;; zero and the first real op gets the dispatcher's own refusal status. Framing follows
+  ;; C: one trailing LF comes off first, and the count is cleared once the session is live.
+  ;; Shares the session's grow-only libc line buffer with rpc/exec_cmd, like C's ffi_ensure_line.
+  (def- ffi-ext-multi ((token int) (cmds int) (n int) (out int)) -> i64 !ffi
+    (if (and (= cmds 0) (> n 0)) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (if (= out 0) nil (ffi-write-i32 out 0 0))
+        (if (or (not (fixnump n)) (fx> n 16777216)) (b/bridge-status r -1)
+          (let ((copy (b/bridge-ensure-line st (fx+ n 1))))
+            (if (= copy 0) (b/bridge-status r -6)
+              (progn
+                (if (> n 0) (c-move copy cmds n) 0)
+                (let ((len (if (and (> n 0) (fx= (ffi-read-u8 copy (fx- n 1)) 10))
+                             (fx- n 1) n)))
+                  (if (line-bad-byte? copy len 0) (b/bridge-status r -1)
+                    (let ((rc (ext-first-b copy len 0)))
+                      (if (fx= rc 0) 0 (b/bridge-status r rc))))))))))))
+
+  ;; Argument rules of the plan entries, in the C validator's own terms: counts are read
+  ;; unsigned, a nonempty array may not be NULL, and flags stay inside the mask.
+  (def- count-ok? ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4096)))
+
+  ;; No compiled plan can exist here, whose plan verbs fail closed. A run through the wire
+  ;; spelling reports the dispatcher's own RPC status for an unknown plan.
+  (def- ffi-plan-run ((token int) (_plan int) (ins int) (n-in i64) (don int) (n-don i64)
+                      (outs int) (cap i64) (n-out int)) -> i64 !ffi
+    (if (or (not (count-ok? n-in)) (not (count-ok? n-don)) (fx< cap 0) (= n-out 0)
+            (and (fx> n-in 0) (= ins 0)) (and (fx> n-don 0) (= don 0)) (and (fx> cap 0) (= outs 0)))
+      (b/bridge-fail-outside -1)
+      (with-session (r st token) (ffi-write-i32 n-out 0 0) (b/bridge-status r -5))))
+
+  ;; The direct plan entries share their validation and then report an unknown plan.
+  (def- plan-args-ok? ((plan i64) (n-in i64) (max-out i64) (flags i64) (ins int) (outs int) (out-n int)) -> bool
+    (and (fx> plan 0) (count-ok? n-in) (count-ok? max-out) (fx= (fxand flags -8) 0)
+         (not (= out-n 0)) (or (fx= n-in 0) (not (= ins 0))) (or (fx= max-out 0) (not (= outs 0)))))
+
+  ;; Clears the output count of a live session, then refuses the unknown plan.
+  (def- plan-refuse ((token int) (out-n int)) -> i64 !ffi
+    (with-session (r st token) (ffi-write-i32 out-n 0 0) (b/bridge-status r -1)))
+
+  ;; Direct compiled-plan run.
+  (def- ffi-plan-run-handles ((token int) (plan i64) (ins int) (n-in i64) (outs int)
+                              (max-out i64) (out-n int) (flags i64)) -> i64 !ffi
+    (if (not (plan-args-ok? plan n-in max-out flags ins outs out-n)) (b/bridge-fail-outside -1)
+      (plan-refuse token out-n)))
+
+  ;; Repeated plan replay, whose step count and per-step flag have their own bounds.
+  (def- ffi-plan-run-repeat ((token int) (plan i64) (steps i64) (ins int) (n-in i64) (per i64)
+                             (outs int) (max-out i64) (out-n int) (flags i64)) -> i64 !ffi
+    (if (or (not (plan-args-ok? plan n-in max-out flags ins outs out-n))
+            (fx< steps 1) (fx> steps 1000000) (fx< per 0) (fx> per 1))
+      (b/bridge-fail-outside -1)
+      (plan-refuse token out-n)))
+
+  ;; Plan I/O in one call. Input pointers need their byte counts, outputs their capacities.
+  (def- ffi-plan-sync-io ((token int) (plan i64) (ins int) (in-ptrs int) (in-ns int) (n-in i64)
+                          (outs int) (out-ptrs int) (out-caps int) (_out-ns int) (max-out i64)
+                          (out-n int) (flags i64)) -> i64 !ffi
+    (if (or (not (plan-args-ok? plan n-in max-out flags ins outs out-n))
+            (and (fx> n-in 0) (not (= in-ptrs 0)) (= in-ns 0))
+            (and (fx> max-out 0) (not (= out-ptrs 0)) (= out-caps 0)))
+      (b/bridge-fail-outside -1)
+      (plan-refuse token out-n)))
+
+  ;; Paged attention is a daemon verb here. Its own arguments still fail first.
+  (def- ffi-paged-attn ((token int) (hs int) (new int) (_b int) (_h int) (_hkv int) (_mb int)
+                        (_causal i64) (_scale f64) (out int)) -> i64 !ffi
+    (if (or (= hs 0) (= out 0) (< new 0)) (b/bridge-fail-outside -1)
+      (with-session (r st token) (b/bridge-status r -9))))
+
+  ;; True when a QGEMM mode is 1..32 printable bytes without a control byte or a blank.
+  (def- qgemm-mode-ok? ((mode int)) -> bool !ffi
+    (let ((n (c-strnlen mode 33)))
+      (and (fx>= n 1) (fx<= n 32)
+           (let ((text (ffi-read-str mode n)))
+             (qgemm-bytes-ok? text 0)))))
+
+  ;; Mode bytes may not be controls, blanks or DEL.
+  (def- qgemm-bytes-ok? ((text str) (i i64)) -> bool
+    (or (fx>= i (len text))
+        (let ((c (byte text i))) (and (fx> c 32) (not (fx= c 127)) (qgemm-bytes-ok? text (fx+ i 1))))))
+
+  ;; QGEMM is a daemon verb here too; quantized matmul below is the typed CPU path.
+  (def- ffi-qgemm ((token int) (mode int) (_a int) (_qw int) (_s int) (_m int) (_n int) (_k int)
+                   (out int)) -> i64 !ffi
+    (if (or (= mode 0) (= out 0) (not (qgemm-mode-ok? mode))) (b/bridge-fail-outside -1)
+      (with-session (r st token) (b/bridge-status r -9))))
+
+  ;; ---- CUDA graphs on a CPU session ----
+
+  ;; Capture needs CUDA; ending, launching or freeing names no graph that could exist.
+  (def- ffi-cgraph-begin ((token int)) -> i64 !ffi
+    (with-session (r st token) (b/bridge-status r -9)))
+
+  ;; The graph id cell is cleared once the session is live, as in C.
+  (def- ffi-cgraph-end ((token int) (out int)) -> i64 !ffi
+    (if (= out 0) (b/bridge-fail-outside -1)
+      (with-session (r st token) (ffi-write-i32 out 0 0) (b/bridge-status r -1))))
+
+  ;; An unknown graph id, after the caller's own id check.
+  (def- cgraph-unknown ((token int) (id i64)) -> i64 !ffi
+    (if (fx<= id 0) (b/bridge-fail-outside -1)
+      (with-session (r st token) (b/bridge-status r -1))))
+
+  ;; Configurable launch validates sync and repeat before the session.
+  (def- ffi-cgraph-launch-ex ((token int) (id i64) (sync i64) (repeat i64)) -> i64 !ffi
+    (if (or (fx<= id 0) (fx<= repeat 0) (and (not (fx= sync 0)) (not (fx= sync 1))))
+      (b/bridge-fail-outside -1)
+      (cgraph-unknown token id)))
+
+  ;; Preparing a CUDA engine is a validated no-op on CPU.
+  (def- ffi-prepare ((token int)) -> i64 !ffi (with-session (r st token) 0))
+
+  ;; A scratch reservation may not be negative, even though CPU keeps none of it.
+  (def- ffi-prepare-n ((token int) (n int)) -> i64 !ffi
+    (if (< n 0) (b/bridge-fail-outside -1) (ffi-prepare token)))
+
+  ;; ---- Scalars and operand checks ----
+
+  ;; Rounds once to binary32, as a C float assignment does.
+  (def- r32 ((x f64)) -> f64 (f32-round x))
+
+  ;; Magnitude with the sign bit cleared, so NaN payloads survive.
+  (def- abs-f ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
+
+  ;; True for a finite f32 bit pattern.
+  (def- f32-finite? ((u i64)) -> bool (fx< (fxand u 2147483647) 2139095040))
+
+  ;; True for a finite, nonnegative f32 pattern, negative zero included.
+  (def- f32-nonneg? ((u i64)) -> bool
+    (and (f32-finite? u) (or (fx= (fxshr u 31) 0) (fx= (fxand u 2147483647) 0))))
+
+  ;; True for a finite positive f32 pattern.
+  (def- f32-positive? ((u i64)) -> bool (and (fx> u 0) (fx< u 2139095040)))
+
+  ;; One element of a float tensor, widened exactly. Kernels pass only f32, f16 or bf16.
+  (def- load-f ((x Slot) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= (slot-dt x) 0) (ffi-read-f32 (slot-data x) (fx* i 4)))
+      ((fx= (slot-dt x) 7) (bc/bits-to-f16 (ffi-read-u16 (slot-data x) (fx* i 2))))
+      (t (bc/bits-to-bf16 (ffi-read-u16 (slot-data x) (fx* i 2))))))
+
+  ;; Stores one element of a float tensor. A binary64 value narrows straight to the target,
+  ;; which is what the C references arrange with a round-to-odd step first.
+  (def- store-f ((x Slot) (i i64) (v f64)) -> nil !ffi
+    (cond
+      ((fx= (slot-dt x) 0) (ffi-write-f32 (slot-data x) (fx* i 4) v))
+      ((fx= (slot-dt x) 7) (ffi-write-u16 (slot-data x) (fx* i 2) (bc/f16-to-bits v)))
+      (t (ffi-write-u16 (slot-data x) (fx* i 2) (bc/bf16-to-bits v))))
+    nil)
+
+  ;; One signed byte of a quantized tensor.
+  (def- load-i8 ((data int) (i i64)) -> i64 !ffi
+    (let ((u (ffi-read-u8 data i))) (if (fx>= u 128) (fx- u 256) u)))
+
+  ;; OFP8 E4M3FN widened to f32 bits, with its one NaN pattern quieted.
+  (def- e4m3-bits ((b i64)) -> i64
+    (let ((sign (fxshl (fxand b 128) 24))
+          (e (fxshr (fxand b 120) 3))
+          (m (fxand b 7)))
+      (cond
+        ((and (fx= e 15) (fx= m 7)) 2143289344)
+        ((fx> e 0) (fxor sign (fxor (fxshl (fx+ e 120) 23) (fxshl m 20))))
+        ((fx= m 0) sign)
+        (t
+         (let ((sh
+                 (cond
+                   ((fx>= m 4) 1)
+                   ((fx>= m 2) 2)
+                   (t 3))))
+           (fxor sign (fxor (fxshl (fx- 121 sh) 23) (fxshl (fxand (fxshl m sh) 7) 20))))))))
+
+  ;; One OFP8 element. E5M2 is a binary16 pattern with its low byte cleared.
+  (def- load-fp8 ((data int) (i i64) (e5 bool)) -> f64 !ffi
+    (let ((b (ffi-read-u8 data i)))
+      (if e5 (bc/bits-to-f16 (fxshl b 8)) (f32-bits->f64 (e4m3-bits b)))))
+
+  ;; Saturating OFP8 encoding of f32 bits, round to nearest even, canonical NaN.
+  ;; The two formats differ only in where the subnormal and saturation boundaries sit.
+  (def- fp8-encode ((u i64) (e5 bool)) -> i64
+    (let ((sign (fxshr (fxand u 2147483648) 24)) (mag (fxand u 2147483647)))
+      (if (fx> mag 2139095040) 127
+        (let* ((exp (fxshr mag 23)) (frac (fxand mag 8388607))
+               (top (if e5 123 126)) (low (if e5 947912704 1015021568))
+               (emin (if e5 110 117)) (emax (if e5 143 136)) (bias (if e5 112 120))
+               (mb (if e5 2 3))
+               (dst (cond
+                      ((fx< mag low)
+                       (if (fx< exp emin) 0
+                         (let* ((sig (fxor frac 8388608)) (sh (fx- (if e5 134 141) exp))
+                                (rem (fxand (fxshl sig (fx- 32 sh)) 4294967295))
+                                (q (fxshr sig sh)))
+                           (if (or (fx> rem 2147483648)
+                                   (and (fx= rem 2147483648) (fx= (fxand q 1) 1)))
+                             (fx+ q 1) q))))
+                      ((fx>= exp emax) top)
+                      (t (let* ((keep (fx- 23 mb))
+                                (q (fxor (fxshl (fx- exp bias) mb) (fxshr frac keep)))
+                                (half (fxshl 1 (fx- keep 1))))
+                           (if (fx> (fx+ (fxand frac (fx- (fxshl 1 keep) 1)) (fxand q 1)) half)
+                             (fx+ q 1) q))))))
+          (fxor sign (if (fx> dst top) top dst))))))
+
+  ;; Stores one OFP8 element from a value the caller already scaled.
+  (def- store-fp8 ((data int) (i i64) (v f64) (e5 bool)) -> nil !ffi
+    (ffi-write-u8 data i (fp8-encode (fxand (f64->f32-bits v) 4294967295) e5))
+    nil)
+
+  ;; The reference sigmoid: NaN passes through, and anything below -88 is exactly zero.
+  (def- sigmoid ((h f64)) -> f64
+    (cond
+      ((not (f64= h h)) h)
+      ((f64< h -88.0) 0.0)
+      ((not (f64< h 0.0)) (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 h)))))
+      (t (let ((e (mp/exp h))) (f64/ e (f64+ 1.0 e))))))
+
+  ;; Resolves handles in order. A required zero is invalid, anything else stale is stale,
+  ;; and the first failure wins, which is the order every typed entry uses.
+  (def- lookup-all ((r int) (st int) (hs (list int)) (req i64) (zero i64) (i i64) (acc (list Slot)))
+    -> (pair i64 (list Slot)) !ffi
+    (if (null hs) (cons 0 (reverse acc))
+      (let ((h (car hs)) (required (fx= (fxand (fxshr req i) 1) 1)))
+        (cond
+          ((and (= h 0) required) (cons (b/bridge-status r zero) nil))
+          ((= h 0) (lookup-all r st (cdr hs) req zero (fx+ i 1) (cons (no-slot) acc)))
+          (t (let ((x (find-slot st h)))
+               (if (null x) (cons (b/bridge-status r -7) nil)
+                 (lookup-all r st (cdr hs) req zero (fx+ i 1) (cons x acc)))))))))
+
+  ;; Handles from a descriptor, read once so later caller writes cannot change the call.
+  (def- desc-handles ((desc int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx>= i n) nil (cons (ffi-read-u64 desc (fx* i 8)) (desc-handles desc (fx+ i 1) n))))
+
+  ;; True when two nonempty spans meet, counted from the later start so nothing wraps.
+  (def- spans-meet? ((a Slot) (c Slot)) -> bool
+    (and (fx> (slot-bytes a) 0) (fx> (slot-bytes c) 0)
+         (not (= (slot-data a) 0)) (not (= (slot-data c) 0))
+         (if (<= (slot-data a) (slot-data c))
+           (< (- (slot-data c) (slot-data a)) (slot-bytes a))
+           (< (- (slot-data a) (slot-data c)) (slot-bytes c)))))
+
+  ;; True when no writable operand shares a handle or a byte with another present operand.
+  ;; Empty tensors never alias, and one exact pair may be allowed (FP8 in-place C and D).
+  (def- disjoint? ((xs (list Slot)) (writes i64) (allow i64)) -> bool
+    (disjoint-from xs xs writes allow 0))
+
+  ;; Walks the first index of the disjointness check.
+  (def- disjoint-from ((all (list Slot)) (rest (list Slot)) (w i64) (allow i64) (i i64)) -> bool
+    (or (null rest)
+        (and (or (absent? (car rest)) (fx= (slot-bytes (car rest)) 0)
+                 (disjoint-one all (car rest) w allow i (fx+ i 1)))
+             (disjoint-from all (cdr rest) w allow (fx+ i 1)))))
+
+  ;; Compares one operand with the ones after it, skipping pairs nobody writes.
+  (def- disjoint-one ((all (list Slot)) (x Slot) (w i64) (allow i64) (i i64) (j i64)) -> bool
+    (or (fx>= j (len all))
+        (let ((y (nth j all)))
+          (and (or (absent? y) (fx= (slot-bytes y) 0)
+                   (fx= (fxand w (fxor (fxshl 1 i) (fxshl 1 j))) 0)
+                   (and (fx= allow (fx+ (fx* i 32) j))
+                        (or (= (slot-h x) (slot-h y))
+                            (and (= (slot-data x) (slot-data y))
+                                 (fx= (slot-bytes x) (slot-bytes y)))))
+                   (and (not (= (slot-h x) (slot-h y))) (not (spans-meet? x y))))
+               (disjoint-one all x w allow i (fx+ j 1))))))
+
+  ;; One operand rule: an absent slot passes, a wrong dtype is -8 and a wrong count is -1.
+  (def- slot-rule ((x Slot) (dts (list i64)) (n int)) -> i64
+    (cond
+      ((absent? x) 0)
+      ((null (member (slot-dt x) dts)) -8)
+      ((not (= (slot-n x) n)) -1)
+      (t 0)))
+
+  ;; The same rule where a wrong dtype is a shape error rather than a dtype one.
+  (def- shape-rule ((x Slot) (dts (list i64)) (n int)) -> i64
+    (if (fx= (slot-rule x dts n) -8) -1 (slot-rule x dts n)))
+
+  ;; The first refusal among operand rules already evaluated in order.
+  (def- first-bad ((codes (list i64))) -> i64
+    (cond ((null codes) 0) ((not (fx= (car codes) 0)) (car codes)) (t (first-bad (cdr codes)))))
+
+  ;; True when a product of nonnegative sizes fits int64.
+  (def- fits? ((a int) (c int)) -> bool (<= (* a c) 9223372036854775807))
+
+  ;; ---- AdamClippy and RowwiseAdagrad ----
+
+  ;; Operand rules for Adam: f32 state, f32 or bf16 gradient, one shared count, no aliasing.
+  (def- adam-check ((xs (list Slot))) -> i64
+    (let ((n (slot-n (nth 0 xs))))
+      (first-bad (list (if (fx= (slot-dt (nth 0 xs)) 0) 0 -8)
+                       (if (or (fx= (slot-dt (nth 1 xs)) 0) (fx= (slot-dt (nth 1 xs)) 8)) 0 -8)
+                       (if (and (fx= (slot-dt (nth 2 xs)) 0) (fx= (slot-dt (nth 3 xs)) 0)) 0 -8)
+                       (if (or (absent? (nth 4 xs)) (fx= (slot-dt (nth 4 xs)) 8)) 0 -8)
+                       (if (or (absent? (nth 5 xs)) (fx= (slot-dt (nth 5 xs)) 0)) 0 -8)
+                       (if (fx<= n 4294967295) 0 -1)
+                       (if (and (fx= (slot-n (nth 1 xs)) n) (fx= (slot-n (nth 2 xs)) n)
+                                (fx= (slot-n (nth 3 xs)) n)
+                                (or (absent? (nth 4 xs)) (fx= (slot-n (nth 4 xs)) n))
+                                (or (absent? (nth 5 xs)) (fx= (slot-n (nth 5 xs)) n))) 0 -1)
+                       (if (disjoint? xs 61 -1) 0 -1)))))
+
+  ;; What C checks even when the tensors are empty: one handle may not name two operands.
+  (def- distinct-handles? ((xs (list Slot)) (seen (list int))) -> bool
+    (or (null xs)
+        (and (or (absent? (car xs)) (null (member (slot-h (car xs)) seen)))
+             (distinct-handles? (cdr xs) (if (absent? (car xs)) seen (cons (slot-h (car xs)) seen))))))
+
+  ;; Adam constants, rounded once where the pure math rounded them per element.
+  (struct AdamK (b1 f64) (b2 f64) (c1 f64) (c2 f64) (bc1 f64) (bc2 f64)
+          (lr f64) (eps f64) (scale f64) (gamma1 f64) (gamma2 f64) (decay f64))
+
+  ;; Bias corrections and scales for one step, with cumulative beta2 kept cumulative.
+  (def- adam-constants ((a sc/Adam)) -> AdamK
+    (let* ((o (sc/Adam-options a)) (b1 (sc/f32 (sc/Options-beta1 o)))
+           (b2 (sc/f32 (sc/Options-beta2 o))))
+      (make-adamk b1 b2 (sc/f32 (f64- 1.0 b1))
+                  (if (f64= b2 1.0) 1.0 (sc/f32 (f64- 1.0 b2)))
+                  (sc/f32 (f64- 1.0 (sc/powi b1 (sc/Adam-step a))))
+                  (if (f64= b2 1.0) 1.0 (sc/f32 (f64- 1.0 (sc/powi b2 (sc/Adam-step a)))))
+                  (sc/f32 (sc/Options-lr o)) (sc/f32 (sc/Options-eps o))
+                  (sc/f32 (sc/Adam-scale a)) (sc/f32 (sc/Adam-gamma1 a))
+                  (sc/f32 (sc/Adam-gamma2 a)) (sc/f32 (sc/Options-decay o)))))
+
+  ;; One unclipped update from moments that are already stored. Tensorwise mode keeps
+  ;; double intermediates where elementwise mode rounds each float step, as C does.
+  (def- adam-d ((k AdamK) (a sc/Adam) (mi f64) (vv f64)) -> f64
+    (if (= (sc/Adam-flags a) 1)
+      (f64* (adamk-lr k)
+            (f64/ (f64/ mi (adamk-bc1 k))
+                  (f64+ (f64sqrt (f64/ vv (adamk-bc2 k))) (adamk-eps k))))
+      (sc/f32 (f64* (adamk-lr k)
+                (sc/f32 (f64/ (sc/f32 (f64/ mi (adamk-bc1 k)))
+                           (sc/f32 (f64+ (sc/f32 (f64sqrt (sc/f32 (f64/ vv (adamk-bc2 k)))))
+                                         (adamk-eps k)))))))))
+
+  ;; Updates moments in place over the raw tensors and returns the tensorwise clipping
+  ;; ratio. Nothing here allocates, however long the tensors are, and the second pass
+  ;; recomputes each update from the stored moments instead of keeping a copy of them.
+  (def- adam-moments ((w Slot) (g Slot) (m Slot) (v Slot) (vm Slot) (a sc/Adam) (k AdamK)
+                      (i i64) (ratio f64)) -> f64 !ffi
+    (if (fx>= i (slot-n w)) ratio
+      (let* ((gi (sc/f32 (f64* (adamk-scale k) (sc/f32 (load-f g i)))))
+             (mi (f32-fma (adamk-c1 k) gi
+                          (sc/f32 (f64* (adamk-b1 k) (sc/f32 (load-f m i))))))
+             (vi (f32-fma (adamk-c2 k) (sc/f32 (f64* gi gi))
+                          (sc/f32 (f64* (adamk-b2 k) (sc/f32 (load-f v i))))))
+             (vv (if (absent? vm) vi (sm/fmax (load-f vm i) vi))))
+        (ffi-write-f32 (slot-data m) (fx* i 4) mi)
+        (ffi-write-f32 (slot-data v) (fx* i 4) vi)
+        (if (absent? vm) nil (ffi-write-f32 (slot-data vm) (fx* i 4) vv))
+        (adam-moments w g m v vm a k (fx+ i 1)
+          (if (= (sc/Adam-flags a) 1)
+            (let* ((lim (f64+ (f64* (adamk-gamma1 k) (sc/absf (sc/f32 (load-f w i))))
+                              (adamk-gamma2 k)))
+                   (d (sc/absf (adam-d k a mi vv)))
+                   (here (if (f64= lim 0.0)
+                           (if (f64> d 0.0) (bits->f64 9218868437227405312) d)
+                           (f64/ d lim))))
+              (sm/fmax ratio here))
+            ratio)))))
+
+  ;; Applies clipping, decoupled decay and the bf16 shadow in place, element by element.
+  (def- adam-apply ((w Slot) (m Slot) (v Slot) (shadow Slot) (vm Slot) (a sc/Adam)
+                    (k AdamK) (scale f64) (i i64)) -> nil !ffi
+    (if (fx>= i (slot-n w)) nil
+      (let* ((wi (sc/f32 (load-f w i)))
+             (lim (f32-fma (adamk-gamma1 k) (sc/absf wi) (adamk-gamma2 k)))
+             (d (adam-d k a (load-f m i) (if (absent? vm) (load-f v i) (load-f vm i))))
+             (clipped (if (= (sc/Adam-flags a) 1) (sc/f32 (f64* scale d))
+                        (sm/fmax (f64* -1.0 lim) (sm/fmin lim d))))
+             (nd (f64* -1.0 (sc/f32 (f64* (adamk-lr k) (adamk-decay k)))))
+             (nw (sc/f32 (f64- (f32-fma nd wi wi) clipped))))
+        (ffi-write-f32 (slot-data w) (fx* i 4) nw)
+        (if (absent? shadow) nil (ffi-write-u16 (slot-data shadow) (fx* i 2) (sm/bf16 nw)))
+        (adam-apply w m v shadow vm a k scale (fx+ i 1)))))
+
+  ;; One Adam step in two raw passes. The registry lock still covers the tensors, but no
+  ;; pass can run the hosted heap out of memory, so an OOM trap can't strand that lock.
+  (def- adam-run ((xs (list Slot)) (a sc/Adam)) -> nil !ffi
+    (let* ((k (adam-constants a))
+           (ratio (adam-moments (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 5 xs)
+                                a k 0 0.0)))
+      (adam-apply (nth 0 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                  a k (sm/tensorwise-scale ratio) 0)))
+
+  ;; AdamClippy in either spelling. The session comes first, then the options pointer, then
+  ;; the handles, and only then the hyperparameters, so a stale handle hides bad options.
+  (def- adam-step ((token int) (w int) (shadow int) (g int) (m int) (v int) (vm int)
+                   (opts int) (v3 bool)) -> i64 !ffi
+    (with-session (r st token)
+      (if (= opts 0) (b/bridge-status r -1)
+        (let ((found (lookup-all r st (list w g m v shadow vm) 15 -7 0 nil)))
+          (if (not (fx= (car found) 0)) (car found)
+            (let* ((xs (cdr found)) (bad (adam-check xs))
+                   (a (sc/decode-adam (ffi-read-str opts (if v3 48 40)) v3)))
+              (cond
+                ((not (fx= bad 0)) (b/bridge-status r bad))
+                ((not (distinct-handles? xs nil)) (b/bridge-status r -1))
+                ((or (null a) (not (sc/adam-valid? a))) (b/bridge-status r -1))
+                ((fx= (slot-n (nth 0 xs)) 0) 0)
+                (t (adam-run xs a) 0))))))))
+
+  ;; Rowwise operand rules: typed weights and gradient, f32 accumulator, 32-bit indices.
+  (def- rowwise-check ((xs (list Slot)) (rows i64) (cols i64) (count i64)) -> i64
+    (let ((float-dt (lambda (x) (or (fx= (slot-dt x) 0) (fx= (slot-dt x) 7) (fx= (slot-dt x) 8)))))
+      (first-bad (list (if (float-dt (nth 0 xs)) 0 -8)
+                       (if (fx= (slot-dt (nth 1 xs)) 0) 0 -8)
+                       (if (or (fx= (slot-dt (nth 2 xs)) 2) (fx= (slot-dt (nth 2 xs)) 3)) 0 -8)
+                       (if (or (not (fx= (slot-dt (nth 2 xs)) 2)) (fx<= rows 2147483647)) 0 -1)
+                       (if (float-dt (nth 3 xs)) 0 -8)
+                       (if (or (fx= count 0) (fx> rows 0)) 0 -1)
+                       (if (and (fits? rows cols) (fits? count cols)
+                                (= (slot-n (nth 0 xs)) (* rows cols)) (fx= (slot-n (nth 1 xs)) rows)
+                                (fx= (slot-n (nth 2 xs)) count) (= (slot-n (nth 3 xs)) (* count cols))) 0 -1)
+                       (if (and (disjoint? xs 15 -1) (distinct-handles? xs nil)) 0 -1)))))
+
+  ;; The dtype code the pure rowwise loop takes: f32, bf16, then f16.
+  (def- shampoo-dt ((dt i64)) -> i64 (cond ((fx= dt 0) 0) ((fx= dt 8) 1) (t 2)))
+
+  ;; Mean square of one decayed gradient row, summed in double in column order.
+  (def- rowwise-sum ((xs (list Slot)) (wo i64) (go i64) (cols i64) (wd f64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i cols) acc
+      (let ((d (f32-fma wd (load-f (nth 0 xs) (fx+ wo i)) (load-f (nth 3 xs) (fx+ go i)))))
+        (rowwise-sum xs wo go cols wd (fx+ i 1) (f64+ acc (f64* d d))))))
+
+  ;; Applies one row's rate. The decayed gradient is recomputed, as C recomputes it.
+  (def- rowwise-apply ((xs (list Slot)) (wo i64) (go i64) (cols i64) (rate f64) (wd f64) (i i64)) -> nil !ffi
+    (if (fx>= i cols) nil
+      (let* ((old (load-f (nth 0 xs) (fx+ wo i)))
+             (d (f32-fma wd old (load-f (nth 3 xs) (fx+ go i)))))
+        (store-f (nth 0 xs) (fx+ wo i) (f32-fma rate d old))
+        (rowwise-apply xs wo go cols rate wd (fx+ i 1)))))
+
+  ;; One sparse update per index. An index outside the table is skipped, which is what the
+  ;; unsigned read in C does with a negative i32 too, and repeated rows see earlier updates.
+  (def- rowwise-go ((xs (list Slot)) (rows i64) (cols i64) (count i64)
+                    (lr f64) (eps f64) (wd f64) (j i64)) -> nil !ffi
+    (if (fx>= j count) nil
+      (progn
+        (let ((row (ffi-read-u32 (slot-data (nth 2 xs)) (fx* j 4))))
+          (if (fx>= row rows) nil
+            (let* ((wo (fx* row cols)) (go (fx* j cols))
+                   (mean (r32 (f64/ (rowwise-sum xs wo go cols wd 0 0.0) (f64 cols))))
+                   (nv (r32 (f64+ (ffi-read-f32 (slot-data (nth 1 xs)) (fx* row 4)) mean)))
+                   (rate (r32 (f64/ (f64* -1.0 lr) (r32 (f64+ (r32 (f64sqrt nv)) eps))))))
+              (rowwise-apply xs wo go cols rate wd 0)
+              (ffi-write-f32 (slot-data (nth 1 xs)) (fx* row 4) nv)
+              nil)))
+        (rowwise-go xs rows cols count lr eps wd (fx+ j 1)))))
+
+  ;; Indexed RowwiseAdagrad, with the C checks in their order.
+  (def- ffi-rowwise ((token int) (w int) (acc int) (ids int) (g int) (rows i64) (cols i64)
+                     (count i64) (lr f64) (eps f64) (wd f64)) -> i64 !ffi
+    (with-session (r st token)
+      (let ((found (lookup-all r st (list w acc ids g) 15 -7 0 nil)))
+        (if (not (fx= (car found) 0)) (car found)
+          (let* ((xs (cdr found)) (bad (rowwise-check xs rows cols count))
+                 (o (sc/make-Options lr 0.0 0.0 eps wd 0 0)))
+            (cond
+              ((not (fx= bad 0)) (b/bridge-status r bad))
+              ((or (fx= cols 0) (fx> count 2147483647) (not (sc/sparse-options-valid? o)))
+               (b/bridge-status r -1))
+              ((fx= count 0) 0)
+              (t (rowwise-go xs rows cols count lr eps wd 0) 0)))))))
+
+  ;; ---- Shampoo state ----
+  ;; One allocation holds a header and every tile as doubles, in plan order: both Gram
+  ;; factors, both graft moments and both cached inverse roots. The kernel below walks
+  ;; those bytes and the tensors directly, in the pure math's precision and order. Its
+  ;; only heap is one C scratch block sized by a single tile, checked before the first
+  ;; tile runs, so a large tensor can't exhaust the hosted heap under the registry lock.
+
+  ;; A planned dimension as a fixnum. Plans only come from checked session shapes.
+  (def- small ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; The shape a state header carries, with this rank's tile count.
+  (struct ShampooShape (rows i64) (cols i64) (eff i64) (rank i64) (world i64) (count i64))
+
+  ;; Where one tile sits in the tensors, and how large it is.
+  (struct TileGeom (index i64) (nr i64) (nc i64))
+
+  ;; This rank's shape and cyclic tile count from checked dimensions.
+  (def- shampoo-shape ((rows i64) (cols i64) (eff i64) (rank i64) (world i64)) -> ShampooShape
+    (let* ((br (fx/ (fx+ (fx- rows 1) eff) eff)) (bc (fx/ (fx+ (fx- cols 1) eff) eff))
+           (total (fx* br bc)))
+      (make-shampooshape rows cols eff rank world
+                         (if (fx< rank total) (fx+ 1 (fx/ (fx- (fx- total 1) rank) world)) 0))))
+
+  ;; Tile j of this rank, derived from its index rather than kept in a list the size of
+  ;; the state. Creating or stepping a million tiles therefore allocates no plan at all.
+  (def- tile-geom ((q ShampooShape) (j i64)) -> TileGeom
+    (let* ((eff (shampooshape-eff q)) (cols (shampooshape-cols q))
+           (bc (fx/ (fx+ (fx- cols 1) eff) eff))
+           (tile (fx+ (shampooshape-rank q) (fx* j (shampooshape-world q))))
+           (row (fx* (fx/ tile bc) eff)) (col (fx* (fxmod tile bc) eff))
+           (nr (if (fx< (fx- (shampooshape-rows q) row) eff) (fx- (shampooshape-rows q) row) eff))
+           (nc (if (fx< (fx- cols col) eff) (fx- cols col) eff)))
+      (make-tilegeom (fx+ (fx* row cols) col) nr nc)))
+
+  ;; Doubles one tile keeps.
+  (def- tile-elems ((g TileGeom)) -> i64
+    (let ((nr (tilegeom-nr g)) (nc (tilegeom-nc g)))
+      (fx+ (fx* 2 (fx+ (fx* nr nr) (fx* nc nc))) (fx* 2 (fx* nr nc)))))
+
+  ;; Extended Euclid, returning the gcd and both coefficients. Inputs are tile-grid
+  ;; widths, so the recursion is logarithmic and usually only a few steps.
+  (def- egcd ((a int) (c int)) -> (vec int)
+    (if (= c 0) (vec a 1 0)
+      (let ((d (egcd c (mod a c))))
+        (vec (at d 0) (at d 2) (- (at d 1) (* (/ a c) (at d 2)))))))
+
+  ;; How many of this rank's tiles fall in an ordinal interval.
+  (def- shampoo-selected ((q ShampooShape) (lo i64) (hi i64)) -> i64
+    (let* ((rank (shampooshape-rank q)) (world (shampooshape-world q))
+           (first (if (fx>= rank lo) rank
+                    (fx+ rank (fx* world (fx/ (fx+ (fx- lo rank) (fx- world 1)) world))))))
+      (if (fx>= first hi) 0 (fx+ 1 (fx/ (fx- (fx- hi 1) first) world)))))
+
+  ;; How many of this rank's tiles sit in the last column. Those ordinals satisfy two
+  ;; congruences at once, so the Chinese remainder step below counts them directly
+  ;; instead of walking a cycle that can hold billions of tiles.
+  (def- shampoo-last-col ((q ShampooShape) (bc i64) (total i64)) -> i64
+    (let* ((rank (shampooshape-rank q)) (world (shampooshape-world q))
+           (d (egcd world bc)) (g (at d 0)) (diff (- (- bc 1) rank)))
+      (if (not (= (mod diff g) 0)) 0
+        (let* ((step (/ bc g)) (k (mod (* (/ diff g) (at d 1)) step))
+               (first (+ rank (* world k))) (period (* world step)))
+          (if (>= first total) 0 (small (+ 1 (/ (- (- total 1) first) period))))))))
+
+  ;; Doubles a tile of a given size keeps.
+  (def- tile-size-elems ((nr i64) (nc i64)) -> i64
+    (fx+ (fx* 2 (fx+ (fx* nr nr) (fx* nc nc))) (fx* 2 (fx* nr nc))))
+
+  ;; Doubles every tile keeps, in bounded arithmetic. Tiles come in only four sizes --
+  ;; full, last row, last column and the corner -- so counting those categories gives
+  ;; the exact state size without a loop over tiles, however hostile the shape is.
+  ;; Zero tiles size to zero, and the checked shape bounds keep every product exact.
+  (def- state-elems ((q ShampooShape)) -> i64
+    (let* ((rows (shampooshape-rows q)) (cols (shampooshape-cols q))
+           (eff (shampooshape-eff q)) (br (fx/ (fx+ (fx- rows 1) eff) eff))
+           (bc (fx/ (fx+ (fx- cols 1) eff) eff)) (total (fx* br bc))
+           (last-row (shampoo-selected q (fx* (fx- br 1) bc) total))
+           (last-col (shampoo-last-col q bc total))
+           (corner (shampoo-selected q (fx- total 1) total))
+           (full (fx+ (fx- (fx- (shampooshape-count q) last-row) last-col) corner)))
+      (fx+ (fx* full (tile-size-elems eff eff))
+           (fx+ (fx* (fx- last-row corner)
+                     (tile-size-elems (fx- rows (fx* (fx- br 1) eff)) eff))
+                (fx+ (fx* (fx- last-col corner)
+                          (tile-size-elems eff (fx- cols (fx* (fx- bc 1) eff))))
+                     (fx* corner
+                          (tile-size-elems (fx- rows (fx* (fx- br 1) eff))
+                                           (fx- cols (fx* (fx- bc 1) eff)))))))))
+
+  ;; Writes an identity matrix into the root cache at an element offset.
+  (def- identity-go ((data int) (off i64) (n i64) (i i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (ffi-write-f64 data (fx* (fx+ off (fx+ (fx* i n) i)) 8) 1.0)
+             (identity-go data off n (fx+ i 1)))))
+
+  ;; Creates a session-scoped Shampoo state. The output cell is cleared before the session
+  ;; is looked at, this rank's cyclic tiles are the only ones that get storage, and the
+  ;; process-wide live-state cap is C's 4096. Tiles themselves have no cap, but one
+  ;; state allocation shares the tensor ceiling of 64 GiB, so a hostile shape refuses
+  ;; in bounded arithmetic rather than after minutes of seeding an overcommitted heap.
+  ;; Root caches start zeroed: the first step builds each root from an identity in
+  ;; scratch and publishes it, so creation has no per-tile work at all.
+  (def- ffi-shampoo-create ((token int) (rows i64) (cols i64) (block i64) (rank i64)
+                            (world i64) (out int)) -> i64 !ffi
+    (if (= out 0) (b/bridge-fail-outside -1)
+      (progn (ffi-write-u64 out 0 0)
+        ;; Shape and state size settle before the registry lock, in bounded arithmetic,
+        ;; so a shape with billions of tiles can't stall other sessions on its way to
+        ;; an allocation that was never going to succeed.
+        (let* ((eff (if (fx= block 0) 128 block))
+               (bad (or (fx<= rows 0) (fx<= cols 0) (fx<= world 0) (fx< rank 0)
+                        (fx>= rank world) (fx< eff 0) (fx> eff 1024)
+                        (> (* (* rows cols) 4) 68719476736)))
+               (q (if bad (make-shampooshape 1 1 1 0 1 0) (shampoo-shape rows cols eff rank world)))
+               (bytes (if bad 0 (fx+ 128 (fx* (state-elems q) 8)))))
+          (with-session (r st token)
+            (cond
+              (bad (b/bridge-status r -1))
+              ((or (fx> bytes 68719476736) (fx>= (shampoo-live r 0 0) 4096)) (b/bridge-status r -6))
+              (t (let ((data (c-calloc 1 bytes)))
+                   (if (= data 0) (b/bridge-status r -6)
+                     (let ((h (b/bridge-next-generation r)))
+                       (ffi-write-i64 data 0 rows)
+                       (ffi-write-i64 data 8 cols)
+                       (ffi-write-i64 data 16 eff)
+                       (ffi-write-i64 data 24 rank)
+                       (ffi-write-i64 data 32 world)
+                       (if (= (shampoo-add st data h) 0)
+                         (progn (c-free data) (b/bridge-status r -6))
+                         (progn (ffi-write-u64 out 0 h) 0))))))))))))
+
+  ;; One scratch section. Sections hold the gradient, both factors, both moments, both
+  ;; roots, the preconditioned gradient, a transpose, and the root iteration's matrices.
+  (def- scratch-part ((buf int) (pitch i64) (i i64)) -> int !ffi
+    (ffi-ptr-add buf (fx* (fx* i pitch) 8)))
+
+  ;; One matrix element.
+  (def- mat-at ((a int) (i i64)) -> f64 !ffi (ffi-read-f64 a (fx* i 8)))
+
+  ;; Stores one matrix element.
+  (def- mat-put ((a int) (i i64) (v f64)) -> nil !ffi (ffi-write-f64 a (fx* i 8) v) nil)
+
+  ;; Left-to-right dot order, with an f32 rounded FMA boundary when requested.
+  (def- mat-dot ((a int) (c int) (row i64) (col i64) (n i64) (k i64)
+                 (x i64) (acc f64) (single bool)) -> f64 !ffi
+    (if (fx>= x k) acc
+      (let ((u (mat-at a (fx+ (fx* row k) x))) (v (mat-at c (fx+ (fx* x n) col))))
+        (mat-dot a c row col n k (fx+ x 1)
+                 (if single (f32-fma u v acc) (f64+ acc (f64* u v))) single))))
+
+  ;; A rectangular product into its own section, one element at a time.
+  (def- mat-gemm ((a int) (c int) (out int) (m i64) (n i64) (k i64) (single bool) (i i64)) -> nil !ffi
+    (if (fx>= i (fx* m n)) nil
+      (progn (mat-put out i (mat-dot a c (fx/ i n) (fxmod i n) n k 0 0.0 single))
+             (mat-gemm a c out m n k single (fx+ i 1)))))
+
+  ;; The transpose of a rectangular matrix.
+  (def- mat-transpose ((a int) (out int) (m i64) (n i64) (i i64)) -> nil !ffi
+    (if (fx>= i (fx* m n)) nil
+      (progn (mat-put out i (mat-at a (fx+ (fx* (fxmod i m) n) (fx/ i m))))
+             (mat-transpose a out m n (fx+ i 1)))))
+
+  ;; Squared Frobenius norm in double, in element order.
+  (def- mat-norm ((a int) (n i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n) acc
+      (let ((v (mat-at a i))) (mat-norm a n (fx+ i 1) (f64+ acc (f64* v v))))))
+
+  ;; Folds a fresh Gram matrix into its factor. Beta2 of one is cumulative, not frozen.
+  (def- mat-combine ((old int) (new int) (beta f64) (n i64) (i i64)) -> nil !ffi
+    (if (fx>= i n) nil
+      (progn (mat-put new i
+               (f64+ (f64* (sc/f32 beta) (mat-at old i))
+                     (f64* (if (f64= (sc/f32 beta) 1.0) 1.0 (sc/f32 (f64- 1.0 (sc/f32 beta))))
+                           (mat-at new i))))
+             (mat-combine old new beta n (fx+ i 1)))))
+
+  ;; One Gram factor from the gathered gradient and its transpose in the spare section.
+  (def- shampoo-gram ((buf int) (pitch i64) (old int) (out int) (nr i64) (nc i64)
+                      (right bool) (beta f64)) -> nil !ffi
+    (let ((g (scratch-part buf pitch 0)) (gt (scratch-part buf pitch 8)))
+      (mat-transpose g gt nr nc 0)
+      (if right (mat-gemm gt g out nc nc nr nil 0) (mat-gemm g gt out nr nr nc nil 0))
+      (mat-combine old out beta (if right (fx* nc nc) (fx* nr nr)) 0)))
+
+  ;; Adds damping to the original diagonal before the norm is measured.
+  (def- mat-damp ((a int) (out int) (n i64) (eps f64) (i i64)) -> nil !ffi
+    (if (fx>= i (fx* n n)) nil
+      (progn (mat-put out i (if (fx= (fx/ i n) (fxmod i n)) (f64+ (mat-at a i) eps) (mat-at a i)))
+             (mat-damp a out n eps (fx+ i 1)))))
+
+  ;; The matrix scale multiplies the sum of transpose partners, not their average.
+  (def- mat-sym ((a int) (out int) (n i64) (scale f64) (single bool) (i i64)) -> nil !ffi
+    (if (fx>= i (fx* n n)) nil
+      (let ((x (f64* scale (f64+ (mat-at a i) (mat-at a (fx+ (fx* (fxmod i n) n) (fx/ i n)))))))
+        (mat-put out i (if single (sc/f32 x) x))
+        (mat-sym a out n scale single (fx+ i 1)))))
+
+  ;; The Newton polynomial for a fourth root, symmetrized to suppress roundoff.
+  (def- mat-poly ((a int) (out int) (n i64) (i i64)) -> nil !ffi
+    (if (fx>= i (fx* n n)) nil
+      (progn (mat-put out i
+               (f64- (if (fx= (fx/ i n) (fxmod i n)) (f64+ 1.0 (f64/ 1.0 4.0)) 0.0)
+                     (f64* (f64/ 0.5 4.0)
+                           (f64+ (mat-at a i) (mat-at a (fx+ (fx* (fxmod i n) n) (fx/ i n)))))))
+             (mat-poly a out n (fx+ i 1)))))
+
+  ;; Squared residual of the iterate against the identity.
+  (def- mat-residual ((a int) (n i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i (fx* n n)) acc
+      (let ((d (f64- (mat-at a i) (if (fx= (fx/ i n) (fxmod i n)) 1.0 0.0))))
+        (mat-residual a n (fx+ i 1) (f64+ acc (f64* d d))))))
+
+  ;; Coupled Newton iterations in fixed sections, copied back between rounds. A root
+  ;; that won't converge, or a nonfinite residual, is -5 exactly as the pure math said.
+  (def- shampoo-root-go ((buf int) (pitch i64) (out int) (n i64) (norm f64)
+                         (iter i64) (limit i64)) -> i64 !ffi
+    (if (fx> iter limit) -5
+      (let* ((a (scratch-part buf pitch 9)) (x (scratch-part buf pitch 10))
+             (poly (scratch-part buf pitch 11)) (xn (scratch-part buf pitch 12))
+             (s (scratch-part buf pitch 13)) (tmp (scratch-part buf pitch 14))
+             (mn (scratch-part buf pitch 15)))
+        (mat-poly a poly n 0)
+        (mat-gemm x poly xn n n n nil 0)
+        (mat-gemm poly poly s n n n nil 0)
+        (mat-gemm s a tmp n n n nil 0)
+        (mat-gemm tmp s mn n n n nil 0)
+        (let ((res (if (sc/residual-due? iter limit) (mat-residual mn n 0 0.0) 1.0)))
+          (cond
+            ((not (sc/finite? res)) -5)
+            ((and (sc/residual-due? iter limit) (sc/f64<= res (f64* (f64 n) 1.0e-20)))
+             (mat-sym xn out n (f64/ 0.5 (f64sqrt (f64sqrt norm))) t 0)
+             0)
+            (t (c-move a mn (fx* (fx* n n) 8))
+               (c-move x xn (fx* (fx* n n) 8))
+               (shampoo-root-go buf pitch out n norm (fx+ iter 1) limit)))))))
+
+  ;; The inverse fourth root of a damped factor, starting from the identity.
+  (def- shampoo-root ((buf int) (pitch i64) (a int) (out int) (n i64)
+                      (o sc/Options)) -> i64 !ffi
+    (let* ((damped (scratch-part buf pitch 8)) (scaled (scratch-part buf pitch 9))
+           (x (scratch-part buf pitch 10)))
+      (mat-damp a damped n (sc/f32 (sc/Options-eps o)) 0)
+      (let ((norm (f64sqrt (mat-norm damped (fx* n n) 0 0.0))))
+        (if (or (not (sc/finite? norm)) (not (f64> norm 0.0))) -5
+          (progn (mat-sym damped scaled n (f64/ 0.5 norm) nil 0)
+                 (ffi-memset x 0 (fx* (fx* n n) 8))
+                 (identity-go x 0 n 0)
+                 (shampoo-root-go buf pitch out n norm 1
+                                  (if (= (sc/Options-iterations o) 0) 64
+                                    (small (sc/Options-iterations o)))))))))
+
+  ;; Gathers one gradient tile as doubles. Weights stay where they are until publishing.
+  (def- shampoo-gather ((x Slot) (g TileGeom) (cols i64) (out int) (i i64)) -> nil !ffi
+    (let ((nc (tilegeom-nc g)))
+      (if (fx>= i (fx* (tilegeom-nr g) nc)) nil
+        (progn (mat-put out i (load-f x (fx+ (tilegeom-index g)
+                                             (fx+ (fx* (fx/ i nc) cols) (fxmod i nc)))))
+               (shampoo-gather x g cols out (fx+ i 1))))))
+
+  ;; Graft moments into their sections, returning the target norm. RMSProp grafting has
+  ;; no first-moment or variance bias correction, and every float boundary stays put.
+  (def- shampoo-moments-go ((buf int) (pitch i64) (old-m int) (old-v int) (n i64)
+                            (k AdamK) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n) acc
+      (let* ((gi (sc/f32 (mat-at (scratch-part buf pitch 0) i)))
+             (mi (f32-fma (adamk-c1 k) gi
+                          (sc/f32 (f64* (adamk-b1 k) (sc/f32 (mat-at old-m i))))))
+             (vi (f32-fma (adamk-c2 k) (sc/f32 (f64* gi gi))
+                          (sc/f32 (f64* (adamk-b2 k) (sc/f32 (mat-at old-v i))))))
+             (di (sc/f32 (f64/ (sc/f32 (f64/ mi (adamk-bc1 k)))
+                           (sc/f32 (f64+ (sc/f32 (f64sqrt (sc/f32 (f64/ vi (adamk-bc2 k)))))
+                                         (adamk-eps k)))))))
+        (mat-put (scratch-part buf pitch 3) i mi)
+        (mat-put (scratch-part buf pitch 4) i vi)
+        (shampoo-moments-go buf pitch old-m old-v n k (fx+ i 1) (f64+ acc (f64* di di))))))
+
+  ;; Moment constants for one tile, with grafting folded into the betas it changes.
+  (def- shampoo-moments ((buf int) (pitch i64) (old-m int) (old-v int) (n i64)
+                         (o sc/Options) (step i64)) -> f64 !ffi
+    (let* ((b1 (sc/f32 (if (= (sc/Options-graft o) 1) 0.0 (sc/Options-beta1 o))))
+           (b2 (sc/f32 (sc/Options-beta2 o)))
+           (k (make-adamk b1 b2 (sc/f32 (f64- 1.0 b1)) (sc/f32 (f64- 1.0 b2))
+                          (sc/f32 (f64- 1.0 (sc/powi b1 step)))
+                          (if (or (= (sc/Options-graft o) 1) (f64= b2 1.0)) 1.0
+                            (sc/f32 (f64- 1.0 (sc/powi b2 step))))
+                          0.0 (sc/f32 (sc/Options-eps o)) 0.0 0.0 0.0 0.0)))
+      (shampoo-moments-go buf pitch old-m old-v n k 0 0.0)))
+
+  ;; Computes one tile into scratch without touching the state or the weights, returning
+  ;; its status and graft rate for the caller to publish.
+  (def- shampoo-tile ((buf int) (pitch i64) (state int) (off i64) (g Slot)
+                      (geom TileGeom) (cols i64) (o sc/Options) (step i64)) -> (pair i64 f64) !ffi
+    (let* ((nr (tilegeom-nr geom)) (nc (tilegeom-nc geom)) (a (fx* nr nr)) (c (fx* nc nc))
+           (m (fx* nr nc)) (tile (ffi-ptr-add state (fx* off 8)))
+           (beta2 (sc/f32 (sc/Options-beta2 o))))
+      (shampoo-gather g geom cols (scratch-part buf pitch 0) 0)
+      (shampoo-gram buf pitch tile (scratch-part buf pitch 1) nr nc nil beta2)
+      (shampoo-gram buf pitch (ffi-ptr-add tile (fx* a 8)) (scratch-part buf pitch 2)
+                    nr nc t beta2)
+      (cond
+        ((not (fx= (shampoo-root buf pitch (scratch-part buf pitch 1)
+                                 (scratch-part buf pitch 5) nr o) 0)) (cons -5 0.0))
+        ((not (fx= (shampoo-root buf pitch (scratch-part buf pitch 2)
+                                 (scratch-part buf pitch 6) nc o) 0)) (cons -5 0.0))
+        (t (mat-gemm (scratch-part buf pitch 5) (scratch-part buf pitch 0)
+                     (scratch-part buf pitch 8) nr nc nr t 0)
+           (mat-gemm (scratch-part buf pitch 8) (scratch-part buf pitch 6)
+                     (scratch-part buf pitch 7) nr nc nc t 0)
+           (let* ((target (shampoo-moments buf pitch (ffi-ptr-add tile (fx* (fx+ a c) 8))
+                                           (ffi-ptr-add tile (fx* (fx+ (fx+ a c) m) 8))
+                                           m o step))
+                  (rate (sm/graft-rate target (mat-norm (scratch-part buf pitch 7) m 0 0.0)
+                                       (sc/Options-lr o) (sc/Options-eps o))))
+             (if (sc/finite? rate) (cons 0 rate) (cons -5 0.0)))))))
+
+  ;; Applies decoupled weight decay and the f32 preconditioned update to one tile.
+  (def- shampoo-weights ((w Slot) (geom TileGeom) (cols i64) (pre int)
+                         (rate f64) (decay f64) (i i64)) -> nil !ffi
+    (let ((nc (tilegeom-nc geom)))
+      (if (fx>= i (fx* (tilegeom-nr geom) nc)) nil
+        (let* ((at (fx+ (tilegeom-index geom) (fx+ (fx* (fx/ i nc) cols) (fxmod i nc))))
+               (x (load-f w at)) (wd (f32-fma (f64* -1.0 decay) x x)))
+          (ffi-write-f32 (slot-data w) (fx* at 4) (f32-fma rate (mat-at pre i) wd))
+          (shampoo-weights w geom cols pre rate decay (fx+ i 1))))))
+
+  ;; Publishes one computed tile and its weights together.
+  (def- shampoo-publish-tile ((buf int) (pitch i64) (state int) (off i64) (w Slot)
+                              (geom TileGeom) (cols i64) (o sc/Options) (rate f64)) -> nil !ffi
+    (let* ((nr (tilegeom-nr geom)) (nc (tilegeom-nc geom)) (a (fx* nr nr)) (c (fx* nc nc))
+           (m (fx* nr nc)) (tile (ffi-ptr-add state (fx* off 8))))
+      (c-move tile (scratch-part buf pitch 1) (fx* a 8))
+      (c-move (ffi-ptr-add tile (fx* a 8)) (scratch-part buf pitch 2) (fx* c 8))
+      (c-move (ffi-ptr-add tile (fx* (fx+ a c) 8)) (scratch-part buf pitch 3) (fx* m 8))
+      (c-move (ffi-ptr-add tile (fx* (fx+ (fx+ a c) m) 8)) (scratch-part buf pitch 4) (fx* m 8))
+      (c-move (ffi-ptr-add tile (fx* (fx+ (fx+ a c) (fx* 2 m)) 8))
+              (scratch-part buf pitch 5) (fx* a 8))
+      (c-move (ffi-ptr-add tile (fx* (fx+ (fx+ (fx* 2 a) c) (fx* 2 m)) 8))
+              (scratch-part buf pitch 6) (fx* c 8))
+      (shampoo-weights w geom cols (scratch-part buf pitch 7) rate
+                       (sc/f32 (f64* (sc/f32 (sc/Options-lr o)) (sc/f32 (sc/Options-decay o)))) 0)
+      nil))
+
+  ;; Every tile by index through one scratch block, published as it finishes. C stops at
+  ;; the first failure with earlier tiles already in, and a failing tile itself changes
+  ;; no weights, since its root and graft rate are settled in scratch first.
+  (def- shampoo-pass ((buf int) (pitch i64) (state int) (q ShampooShape) (w Slot) (g Slot)
+                      (o sc/Options) (step i64) (j i64) (off i64)) -> i64 !ffi
+    (if (fx>= j (shampooshape-count q)) 0
+      (let* ((geom (tile-geom q j))
+             (done (shampoo-tile buf pitch state off g geom (shampooshape-cols q) o step)))
+        (if (not (fx= (car done) 0)) (car done)
+          (progn
+            (shampoo-publish-tile buf pitch state off w geom (shampooshape-cols q) o (cdr done))
+            (shampoo-pass buf pitch state q w g o step (fx+ j 1)
+                          (fx+ off (tile-elems geom))))))))
+
+  ;; One Shampoo step. Betas and the graft mode stick after the first step, and a failed
+  ;; state has to be destroyed rather than stepped again.
+  (def- ffi-shampoo-step ((token int) (h int) (w int) (g int) (opts int)) -> i64 !ffi
+    (if (= opts 0) (b/bridge-fail-outside -1)
+      (with-session (r st token)
+        (let ((found (if (fixnump h) (shampoo-find (ffi-read-ptr st 72) 0 h) (cons 0 0))))
+          (if (= (car found) 0) (b/bridge-status r -7)
+            (let ((data (ffi-read-ptr (car found) 8)))
+              (if (fx= (ffi-read-i64 data 48) 1) (b/bridge-status r -1)
+                (shampoo-step-tensors r st data w g opts))))))))
+
+  ;; The tensor and option checks of a Shampoo step, in C's order. A valid rank with no
+  ;; local tiles still records the step and its options, as C's empty tile loop does.
+  (def- shampoo-step-tensors ((r int) (st int) (data int) (w int) (g int) (opts int)) -> i64 !ffi
+    (let ((found (lookup-all r st (list w g) 3 -7 0 nil)))
+      (if (not (fx= (car found) 0))
+        (car found)
+        (let* ((xs (cdr found))
+               (rows (ffi-read-i64 data 0))
+               (cols (ffi-read-i64 data 8))
+               (o (sc/decode-options (ffi-read-str opts 28)))
+               (step (fx+ (ffi-read-i64 data 40) 1)))
+          (cond
+            ((or (not (fx= (slot-dt (nth 0 xs)) 0)) (not (fx= (slot-dt (nth 1 xs)) 0)))
+             (b/bridge-status r -8))
+            ((or (not (= (slot-n (nth 0 xs)) (* rows cols)))
+                 (not (= (slot-n (nth 1 xs)) (* rows cols)))
+                 (not (disjoint? xs 1 -1)) (not (distinct-handles? xs nil))
+                 (null o) (> (sc/Options-graft o) 1))
+             (b/bridge-status r -1))
+            ((or (not (sc/options-valid? o))
+                 (and (fx> step 1)
+                      (or (not (f64= (sc/Options-beta1 o) (ffi-read-f64 data 56)))
+                          (not (f64= (sc/Options-beta2 o) (ffi-read-f64 data 64)))
+                          (not (= (sc/Options-graft o) (ffi-read-i64 data 72))))))
+             (b/bridge-status r -1))
+            (t
+             (let* ((q (shampoo-shape rows cols (ffi-read-i64 data 16)
+                                      (ffi-read-i64 data 24) (ffi-read-i64 data 32)))
+                    (md
+                      (cond
+                        ((fx< (shampooshape-eff q) (if (fx> rows cols) rows cols))
+                         (shampooshape-eff q))
+                        ((fx> rows cols) rows)
+                        (t cols)))
+                    (pitch (fx* md md))
+                    (buf (if (fx= (shampooshape-count q) 0) 0
+                           (c-malloc (fx* (fx* 16 pitch) 8)))))
+               (cond
+                 ((and (fx> (shampooshape-count q) 0) (= buf 0)) (b/bridge-status r -6))
+                 (t (let ((rc (if (fx= (shampooshape-count q) 0) 0
+                                (unwind-protect
+                                  (shampoo-pass buf pitch (ffi-ptr-add data 128) q
+                                                (nth 0 xs) (nth 1 xs) o step 0 0)
+                                  (c-free buf)))))
+                      (if (not (fx= rc 0))
+                        (progn (ffi-write-i64 data 48 1) (b/bridge-status r rc))
+                        (progn
+                          (ffi-write-i64 data 40 step)
+                          (ffi-write-f64 data 56 (sc/Options-beta1 o))
+                          (ffi-write-f64 data 64 (sc/Options-beta2 o))
+                          (ffi-write-i64 data 72 (sc/Options-graft o))
+                          0))))))))))))
+
+  ;; Destroys one state; a stale or foreign handle doesn't touch anything.
+  (def- ffi-shampoo-destroy ((token int) (h int)) -> i64 !ffi
+    (with-session (r st token)
+      (let ((found (if (fixnump h) (shampoo-find (ffi-read-ptr st 72) 0 h) (cons 0 0))))
+        (if (= (car found) 0) (b/bridge-status r -7)
+          (progn (shampoo-drop st found) 0)))))
+
+  ;; Live Shampoo states across every session, for the live-state cap. The teardown
+  ;; diagnostic itself is freestanding, in libalien_ml_rt_cpu_storage.als, so reading it
+  ;; never attaches this runtime.
+  (def- shampoo-live ((r int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i 64) n
+      (let ((st (b/bridge-session-at r i)))
+        (shampoo-live r (fx+ i 1) (if (= st 0) n (fx+ n (ffi-read-i64 st 80)))))))
+
+  ;; ---- INT8 quantized matmul ----
+
+  ;; Round to nearest even into [-127, 127], with NaN as zero.
+  (def- round-i8 ((x f64)) -> i64
+    (cond
+      ((not (f64= x x)) 0)
+      ((not (f64< x 127.0)) 127)
+      ((not (f64> x -127.0)) -127)
+      (t (let* ((fl (f64-floor x)) (i (int fl)) (d (f64- x fl)))
+           (if (or (f64> d 0.5) (and (f64= d 0.5) (fx= (fxand i 1) 1))) (fx+ i 1) i)))))
+
+  ;; Operand rules for quantized matmul. Shapes are invalid, the activation and output
+  ;; dtypes are dtype errors, matching the codes the C validator maps.
+  (def- quant-check ((xs (list Slot)) (mode i64) (m i64) (n i64) (k i64) (odt i64)) -> i64
+    (first-bad
+      (list (shape-rule (nth 1 xs) '(9) (* n k))
+            (shape-rule (nth 2 xs) '(0) n)
+            (shape-rule (nth 4 xs) '(0) n)
+            (if (and (= (slot-n (nth 0 xs)) (* m k))
+                     (if (fx= mode 1) (fx= (slot-dt (nth 0 xs)) 9)
+                       (or (fx= (slot-dt (nth 0 xs)) 0) (fx= (slot-dt (nth 0 xs)) 7)
+                           (fx= (slot-dt (nth 0 xs)) 8)))) 0 -8)
+            (if (or (fx= mode 1) (absent? (nth 3 xs))) 0 -1)
+            ;; A missing or misshapen static scale speaks before the output dtype, as in C.
+            (if (or (not (fx= mode 1))
+                    (and (not (absent? (nth 3 xs))) (fx= (slot-dt (nth 3 xs)) 0)
+                         (or (fx= (slot-n (nth 3 xs)) 1) (fx= (slot-n (nth 3 xs)) m)))) 0 -1)
+            (if (or (fx= odt 0) (fx= odt 8) (and (fx= mode 0) (fx= odt 7))) 0 -8))))
+
+  ;; The amax of one activation row. NaN wins over everything, as the native flag does.
+  (def- quant-amax ((x Slot) (off i64) (k i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i k) acc
+      (let ((v (load-f x (fx+ off i))))
+        (quant-amax x off k (fx+ i 1)
+                    (cond ((not (f64= acc acc)) acc) ((not (f64= v v)) v)
+                          ((f64> (abs-f v) acc) (abs-f v)) (t acc))))))
+
+  ;; One dynamic row's stored f32 scale and its reciprocal. A positive subnormal row
+  ;; floors the scale to the smallest f32, and a nonfinite row keeps its amax.
+  (def- quant-row-scale ((amax f64)) -> (pair f64 f64)
+    (cond
+      ((or (not (f64= amax amax)) (not (f64= (f64- amax amax) 0.0))) (cons amax 0.0))
+      ((f64= amax 0.0) (cons 1.0 0.0))
+      (t (let* ((raw (r32 (f64/ amax 127.0)))
+                (sc (if (f64= raw 0.0) (f32-bits->f64 1) raw)))
+           (cons sc (f64/ 1.0 sc))))))
+
+  ;; One W8A16 dot product, fused multiply-add in double in index order.
+  (def- quant-dot-f ((xs (list Slot)) (a-off i64) (w-off i64) (k i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j k) acc
+      (quant-dot-f xs a-off w-off k (fx+ j 1)
+                   (f64-fma (load-f (nth 0 xs) (fx+ a-off j))
+                            (f64 (load-i8 (slot-data (nth 1 xs)) (fx+ w-off j))) acc))))
+
+  ;; One integer dot product. Dynamic activations quantize on the fly against the stored
+  ;; scale, which gives the same bytes the C scratch buffer would have held.
+  (def- quant-dot-i ((xs (list Slot)) (mode i64) (inv f64) (a-off i64) (w-off i64)
+                     (k i64) (j i64) (acc i64)) -> i64 !ffi
+    (if (fx>= j k) acc
+      (let ((a (if (fx= mode 1) (load-i8 (slot-data (nth 0 xs)) (fx+ a-off j))
+                 (round-i8 (f64* (load-f (nth 0 xs) (fx+ a-off j)) inv)))))
+        (quant-dot-i xs mode inv a-off w-off k (fx+ j 1)
+                     (fx+ acc (fx* a (load-i8 (slot-data (nth 1 xs)) (fx+ w-off j))))))))
+
+  ;; One output row of quantized matmul, in the C reference's scaling order.
+  (def- quant-row ((xs (list Slot)) (out Slot) (mode i64) (n i64) (k i64)
+                   (row i64) (dyn (pair f64 f64)) (col i64)) -> nil !ffi
+    (if (fx>= col n) nil
+      (let* ((asc (cond ((fx= mode 1) (load-f (nth 3 xs) (if (fx= (slot-n (nth 3 xs)) 1) 0 row)))
+                        ((fx= mode 2) (car dyn)) (t 1.0)))
+             (dot (if (fx= mode 0) (quant-dot-f xs (fx* row k) (fx* col k) k 0 0.0)
+                    (f64 (quant-dot-i xs mode (cdr dyn) (fx* row k) (fx* col k) k 0 0))))
+             (scaled (f64* (if (fx= mode 0) dot (f64* dot asc)) (load-f (nth 2 xs) col)))
+             (v (f64+ scaled (if (absent? (nth 4 xs)) 0.0 (load-f (nth 4 xs) col)))))
+        (store-f out (fx+ (fx* row n) col) v)
+        (quant-row xs out mode n k row dyn (fx+ col 1)))))
+
+  ;; Every output row.
+  (def- quant-rows ((xs (list Slot)) (out Slot) (mode i64) (m i64) (n i64) (k i64) (row i64))
+    -> nil !ffi
+    (if (fx>= row m) nil
+      (progn (quant-row xs out mode n k row
+                        (if (fx= mode 2) (quant-row-scale (quant-amax (nth 0 xs) (fx* row k) k 0 0.0))
+                          (cons 1.0 0.0)) 0)
+                     (quant-rows xs out mode m n k (fx+ row 1)))))
+
+  ;; W8A16, W8A8 static and W8A8 dynamic. A NULL or unknown output dtype fails before the
+  ;; session, the output cell is cleared first, and a failure allocates no tensor.
+  (def- ffi-quant ((token int) (mode i64) (a int) (w int) (ws int) (as int) (bias int)
+                   (m int) (n int) (k int) (odt i64) (out int)) -> i64 !ffi
+    (cond
+      ((= out 0) (b/bridge-fail-outside -1))
+      (t (ffi-write-u64 out 0 0)
+         (if (or (fx< odt 0) (fx> odt 9)) (b/bridge-fail-outside -8)
+           (with-session (r st token)
+             (let ((found (lookup-all r st (list a w ws as bias) 7 -7 0 nil)))
+               (if (not (fx= (car found) 0)) (car found)
+                 (quant-checked r st (cdr found) mode m n k odt out))))))))
+
+  ;; Dimension and operand checks, then the kernel into a fresh tensor.
+  (def- quant-checked ((r int) (st int) (xs (list Slot)) (mode i64) (m int) (n int) (k int)
+                       (odt i64) (out int)) -> i64 !ffi
+    (cond
+      ((fx> mode 2) (b/bridge-status r -1))
+      ((or (<= m 0) (<= n 0) (<= k 0) (> m 1048560) (> n 1048560)
+           (> k (if (fx= mode 0) 1048576 131071))
+           (not (fits? m k)) (not (fits? n k)) (not (fits? m n)))
+       (b/bridge-status r -1))
+      ((not (and (fixnump m) (fixnump n) (fixnump k))) (b/bridge-status r -1))
+      (t (let ((bad (quant-check xs mode m n k odt)))
+           (if (not (fx= bad 0)) (b/bridge-status r bad)
+             (let ((made (b/bridge-new-tensor r st odt (fx* m n))))
+               (if (= (car made) 0) -6
+                 (progn (quant-rows xs (make-slot 1 (car made) (fx* m n) odt 0) mode m n k 0)
+                        (ffi-write-u64 out 0 (cdr made)) 0))))))))
+
+  ;; ---- SwishLN and RMSNorm ----
+  ;; Descriptors are read once into values, so a caller rewriting its own descriptor on
+  ;; another thread can't change a shape between the checks and the kernel.
+
+  ;; The forward descriptor of rt_ffi_api.h.
+  (struct SwishFwd (hs (list int)) (m int) (d int) (eps i64) (inv i64) (mode i64) (reserved i64))
+
+  ;; The backward descriptor, with its tile count still as the caller spelled it.
+  (struct SwishBwd (hs (list int)) (m int) (d int) (inv i64) (mode i64) (tiles i64) (reserved i64))
+
+  ;; One row's amax as f32 magnitude bits, which order like the magnitudes themselves.
+  (def- amax-bits ((v f64)) -> i64 (fxand (f64->f32-bits v) 2147483647))
+
+  ;; The dynamic row scale: amax clamped to FLT_MAX, floored, with its f32 reciprocal.
+  (def- swish-row-scale ((amax i64) (top f64)) -> (pair f64 f64)
+    (let* ((clamped (if (fx< amax 2139095039) amax 2139095039))
+           (raw (r32 (f64/ (f32-bits->f64 clamped) top)))
+           (sc (if (f64< raw (r32 1e-12)) (r32 1e-12) raw)))
+      (cons sc (r32 (f64/ 1.0 sc)))))
+
+  ;; Writes a dynamic FP8 row and its scale, when either was asked for.
+  (def- swish-dyn-row ((buf int) (fp8 Slot) (rsc Slot) (r i64) (d i64) (amax i64)
+                       (top f64) (e5 bool) (c i64)) -> nil !ffi
+    (let ((sc (swish-row-scale amax top)))
+      (if (absent? rsc) nil (ffi-write-f32 (slot-data rsc) (fx* r 4) (car sc)))
+      (if (or (absent? fp8) (fx>= c d)) nil
+        (progn (store-fp8 (slot-data fp8) (fx+ (fx* r d) c)
+                          (r32 (f64* (ffi-read-f32 buf (fx* c 4)) (cdr sc))) e5)
+               (swish-dyn-row buf fp8 (no-slot) r d amax top e5 (fx+ c 1))))))
+
+  ;; Merges a batch amax into the caller's cell, which only ever grows.
+  (def- amax-merge ((x Slot) (amax i64)) -> nil !ffi
+    (if (or (absent? x) (fx<= amax (ffi-read-u32 (slot-data x) 0))) nil
+      (progn (ffi-write-i32 (slot-data x) 0 amax) nil)))
+
+  ;; Gamma and beta rules shared by both directions: bf16 or f32, D long, matching.
+  (def- swish-wb-check ((gam Slot) (bet Slot) (d int)) -> i64
+    (first-bad (list (slot-rule gam '(0 8) d) (slot-rule bet '(0 8) d)
+                     (if (or (absent? gam) (absent? bet) (fx= (slot-dt gam) (slot-dt bet))) 0 -8))))
+
+  ;; The global amax cell: a 32-bit integer or f32, one element.
+  (def- amax-check ((x Slot)) -> i64 (slot-rule x '(0 2 3) 1))
+
+  ;; Forward operand rules in the C validator's order.
+  (def- swish-fwd-check ((xs (list Slot)) (m int) (d int)) -> i64
+    (let ((md (* m d)) (xdt (slot-dt (nth 0 xs))))
+      (first-bad
+        (list (if (or (fx= xdt 0) (fx= xdt 8)) 0 -8)
+              (if (= (slot-n (nth 0 xs)) md) 0 -1)
+              (slot-rule (nth 1 xs) (list xdt) md)
+              (slot-rule (nth 4 xs) (list xdt) md)
+              (slot-rule (nth 5 xs) (list xdt) md)
+              (slot-rule (nth 6 xs) '(9) md)
+              (swish-wb-check (nth 2 xs) (nth 3 xs) d)
+              (slot-rule (nth 7 xs) '(0) m)
+              (slot-rule (nth 8 xs) '(0) m)
+              (slot-rule (nth 9 xs) '(0) m)
+              (amax-check (nth 10 xs))
+              (if (disjoint? xs 2032 -1) 0 -1)))))
+
+  ;; One residual-added input, rounded to f32 as C adds floats.
+  (def- swish-input ((xs (list Slot)) (i i64)) -> f64 !ffi
+    (if (absent? (nth 1 xs)) (load-f (nth 0 xs) i)
+      (r32 (f64+ (load-f (nth 0 xs) i) (load-f (nth 1 xs) i)))))
+
+  ;; A row sum in double, in column order, publishing the residual row on the way when the
+  ;; caller asked for it and this pass is the one C writes it in.
+  (def- swish-sum ((xs (list Slot)) (base i64) (d i64) (mu f64) (center bool) (write bool)
+                   (c i64) (acc f64)) -> f64 !ffi
+    (if (fx>= c d) acc
+      (let ((v (swish-input xs (fx+ base c))))
+        (if (and write (not (absent? (nth 4 xs)))) (store-f (nth 4 xs) (fx+ base c) v) nil)
+        (swish-sum xs base d mu center write (fx+ c 1)
+                   (if center (let ((diff (f64- v mu))) (f64+ acc (f64* diff diff)))
+                     (f64+ acc v))))))
+
+  ;; One output row. Each float intermediate rounds where the C reference rounds it.
+  (def- swish-fwd-row ((xs (list Slot)) (f SwishFwd) (d i64) (buf int) (r i64) (mu f64) (rstd f64)
+                       (c i64) (amax i64)) -> i64 !ffi
+    (if (fx>= c d) amax
+      (let* ((i (fx+ (fx* r d) c)) (xv (swish-input xs i))
+             (xhat (r32 (f64* (r32 (f64- xv mu)) rstd)))
+             (gv (if (absent? (nth 2 xs)) 1.0 (load-f (nth 2 xs) c)))
+             (bv (if (absent? (nth 3 xs)) 0.0 (load-f (nth 3 xs) c)))
+             (h (r32 (f64+ (r32 (f64* xhat gv)) bv)))
+             (sig (r32 (sigmoid h)))
+             (y (r32 (f64* (if (fx= (fxand (swishfwd-mode f) 1) 1) xv h) sig)))
+             (inv (f32-bits->f64 (swishfwd-inv f))))
+        (if (absent? (nth 5 xs)) nil (store-f (nth 5 xs) i y))
+        (if (= buf 0) nil (ffi-write-f32 buf (fx* c 4) y))
+        (if (and (not (absent? (nth 6 xs))) (not (f64= inv 0.0)))
+          (store-fp8 (slot-data (nth 6 xs)) i (r32 (f64* y inv)) nil) nil)
+        (swish-fwd-row xs f d buf r mu rstd (fx+ c 1)
+                       (if (fx> (amax-bits y) amax) (amax-bits y) amax)))))
+
+  ;; Forward rows, with double statistics and a batch amax.
+  (def- swish-fwd-rows ((xs (list Slot)) (f SwishFwd) (m i64) (d i64) (buf int) (r i64) (batch i64)) -> i64 !ffi
+    (if (fx>= r m) batch
+      (let* ((base (fx* r d)) (rms (fx= (fxand (swishfwd-mode f) 2) 2))
+             (mu-d (if rms 0.0 (f64* (swish-sum xs base d 0.0 nil t 0 0.0) (f64/ 1.0 (f64 d)))))
+             (var (swish-sum xs base d mu-d t rms 0 0.0))
+             (mu (r32 mu-d))
+             (rstd (r32 (f64/ 1.0 (f64sqrt (f64+ (f64* var (f64/ 1.0 (f64 d)))
+                                                 (f32-bits->f64 (swishfwd-eps f)))))))
+             (amax (progn
+                     (if (absent? (nth 7 xs)) nil (ffi-write-f32 (slot-data (nth 7 xs)) (fx* r 4) mu))
+                     (if (absent? (nth 8 xs)) nil (ffi-write-f32 (slot-data (nth 8 xs)) (fx* r 4) rstd))
+                     (swish-fwd-row xs f d buf r mu rstd 0 0))))
+        (if (and (f64= (f32-bits->f64 (swishfwd-inv f)) 0.0)
+                 (or (not (absent? (nth 9 xs))) (not (absent? (nth 6 xs)))))
+          (swish-dyn-row buf (nth 6 xs) (nth 9 xs) r d amax 448.0 nil 0) nil)
+        (swish-fwd-rows xs f m d buf (fx+ r 1) (if (fx> amax batch) amax batch)))))
+
+  ;; SwishLN forward. The descriptor fails before the session, an empty shape still has its
+  ;; operands checked, and the row buffer is freed on every path.
+  (def- ffi-swish-fwd ((token int) (desc int)) -> i64 !ffi
+    (if (= desc 0) (b/bridge-fail-outside -1)
+      (let ((f (make-swishfwd (desc-handles desc 0 11) (ffi-read-i64 desc 88) (ffi-read-i64 desc 96)
+                              (ffi-read-u32 desc 104) (ffi-read-u32 desc 108)
+                              (ffi-read-u32 desc 112) (ffi-read-u32 desc 116))))
+        (if (or (not (fx= (swishfwd-reserved f) 0)) (fx> (swishfwd-mode f) 3)
+                (< (swishfwd-m f) 0) (< (swishfwd-d f) 0) (not (fits? (swishfwd-m f) (swishfwd-d f)))
+                (not (f32-positive? (swishfwd-eps f))) (not (f32-nonneg? (swishfwd-inv f))))
+          (b/bridge-fail-outside -1)
+          (with-session (r st token)
+            (let ((found (lookup-all r st (swishfwd-hs f) 1 -1 0 nil)))
+              (if (not (fx= (car found) 0)) (car found)
+                (let* ((xs (cdr found)) (bad (swish-fwd-check xs (swishfwd-m f) (swishfwd-d f))))
+                  (cond
+                    ((not (fx= bad 0)) (b/bridge-status r bad))
+                    ((or (= (swishfwd-m f) 0) (= (swishfwd-d f) 0)) 0)
+                    ((not (and (fixnump (swishfwd-m f)) (fixnump (swishfwd-d f)))) (b/bridge-status r -1))
+                    (t (let* ((need (and (f64= (f32-bits->f64 (swishfwd-inv f)) 0.0)
+                                         (or (not (absent? (nth 9 xs))) (not (absent? (nth 6 xs))))))
+                              (buf (if need (c-malloc (fx* (small (swishfwd-d f)) 4)) 0)))
+                         (if (and need (= buf 0)) (b/bridge-status r -6)
+                           (let ((batch (swish-fwd-rows xs f (small (swishfwd-m f)) (small (swishfwd-d f)) buf 0 0)))
+                             (amax-merge (nth 10 xs) batch)
+                             (if (= buf 0) nil (c-free buf))
+                             0)))))))))))))
+
+  ;; Backward operand rules. Partial buffers only need their size when the matching
+  ;; gradient was asked for, and dx and parameter gradients are independent requests.
+  (def- swish-bwd-check ((xs (list Slot)) (m int) (d int) (part int)) -> i64
+    (let ((md (* m d)) (xdt (slot-dt (nth 0 xs))))
+      (first-bad
+        (list (if (or (fx= xdt 0) (fx= xdt 8)) 0 -8)
+              (if (fx= (slot-dt (nth 1 xs)) xdt) 0 -8)
+              (if (and (= (slot-n (nth 0 xs)) md) (= (slot-n (nth 1 xs)) md)) 0 -1)
+              (slot-rule (nth 4 xs) '(0) m)
+              (slot-rule (nth 5 xs) '(0) m)
+              (swish-wb-check (nth 2 xs) (nth 3 xs) d)
+              (slot-rule (nth 6 xs) (list xdt) md)
+              (slot-rule (nth 7 xs) '(9) md)
+              (slot-rule (nth 8 xs) '(0) m)
+              (amax-check (nth 9 xs))
+              (slot-rule (nth 10 xs) '(0 8) d)
+              (slot-rule (nth 11 xs) '(0 8) d)
+              (if (or (absent? (nth 10 xs)) (absent? (nth 11 xs))
+                      (fx= (slot-dt (nth 10 xs)) (slot-dt (nth 11 xs)))) 0 -8)
+              (part-rule (nth 12 xs) (nth 10 xs) part)
+              (part-rule (nth 13 xs) (nth 11 xs) part)
+              (if (disjoint? xs 16320 -1) 0 -1)))))
+
+  ;; One partial-reduction buffer: f32, and long enough when its gradient exists.
+  (def- part-rule ((x Slot) (grad Slot) (part int)) -> i64
+    (cond
+      ((absent? x) 0)
+      ((not (fx= (slot-dt x) 0)) -8)
+      ((and (not (absent? grad)) (< (slot-n x) part)) -1)
+      (t 0)))
+
+  ;; One backward element: xhat, gamma, dy times sigmoid, and dh, rounded as C rounds.
+  (def- swish-bwd-elem ((xs (list Slot)) (i i64) (c i64) (mu f64) (rstd f64) (gated bool))
+    -> (vec f64) !ffi
+    (let* ((xv (load-f (nth 1 xs) i)) (dy (load-f (nth 0 xs) i))
+           (gv (if (absent? (nth 2 xs)) 1.0 (load-f (nth 2 xs) c)))
+           (bv (if (absent? (nth 3 xs)) 0.0 (load-f (nth 3 xs) c)))
+           (xhat (r32 (f64* (r32 (f64- xv mu)) rstd)))
+           (h (r32 (f64+ (r32 (f64* xhat gv)) bv)))
+           (sig (r32 (sigmoid h))) (om (r32 (f64- 1.0 sig)))
+           (dys (r32 (f64* dy sig)))
+           (dh (if gated (r32 (f64* (r32 (f64* dys xv)) om))
+                 (r32 (f64* dys (r32 (f64+ 1.0 (r32 (f64* h om)))))))))
+      (vec xhat gv dys dh)))
+
+  ;; Accumulates parameter gradients for one row and returns the two dx reductions.
+  (def- swish-bwd-sum ((xs (list Slot)) (acc int) (base i64) (d i64) (mu f64) (rstd f64)
+                       (gated bool) (rms bool) (need-dx bool) (c i64) (s1 f64) (s2 f64))
+    -> (pair f64 f64) !ffi
+    (if (fx>= c d) (cons s1 s2)
+      (let* ((e (swish-bwd-elem xs (fx+ base c) c mu rstd gated))
+             (dhg (f64* (at e 3) (at e 1))))
+        (if (= acc 0) nil
+          (progn
+            (ffi-write-f64 acc (fx* c 8) (f64+ (ffi-read-f64 acc (fx* c 8)) (f64* (at e 3) (at e 0))))
+            (ffi-write-f64 acc (fx* (fx+ d c) 8)
+                           (f64+ (ffi-read-f64 acc (fx* (fx+ d c) 8)) (at e 3)))))
+        (swish-bwd-sum xs acc base d mu rstd gated rms need-dx (fx+ c 1)
+                       (if (and need-dx (not rms)) (f64+ s1 dhg) s1)
+                       (if need-dx (f64+ s2 (f64* dhg (at e 0))) s2)))))
+
+  ;; One dx row, recomputing each element rather than keeping the row twice.
+  (def- swish-bwd-row ((xs (list Slot)) (f SwishBwd) (buf int) (r i64) (d i64) (mu f64) (rstd f64)
+                       (k1 f64) (k2 f64) (need-dx bool) (c i64) (amax i64)) -> i64 !ffi
+    (if (or (not need-dx) (fx>= c d)) amax
+      (let* ((gated (fx= (fxand (swishbwd-mode f) 1) 1))
+             (e (swish-bwd-elem xs (fx+ (fx* r d) c) c mu rstd gated))
+             (dx (r32 (f64- (f64- (f64+ (if gated (at e 2) 0.0)
+                                        (f64* (f64* (at e 3) (at e 1)) rstd)) k1)
+                            (f64* k2 (at e 0)))))
+             (inv (f32-bits->f64 (swishbwd-inv f))))
+        (if (absent? (nth 6 xs)) nil (store-f (nth 6 xs) (fx+ (fx* r d) c) dx))
+        (if (= buf 0) nil (ffi-write-f32 buf (fx* c 4) dx))
+        (if (and (not (absent? (nth 7 xs))) (not (f64= inv 0.0)))
+          (store-fp8 (slot-data (nth 7 xs)) (fx+ (fx* r d) c) (r32 (f64* dx inv)) t) nil)
+        (swish-bwd-row xs f buf r d mu rstd k1 k2 need-dx (fx+ c 1)
+                       (if (fx> (amax-bits dx) amax) (amax-bits dx) amax)))))
+
+  ;; Backward rows. Parameter gradients accumulate in double across the whole batch, which
+  ;; is what the CPU reference does instead of the GPU's tiled partials.
+  (def- swish-bwd-rows ((xs (list Slot)) (f SwishBwd) (m i64) (d i64) (buf int) (acc int)
+                        (need-dx bool) (r i64) (batch i64)) -> i64 !ffi
+    (if (fx>= r m) batch
+      (let* ((rms (fx= (fxand (swishbwd-mode f) 2) 2))
+             (mu (if (and (not rms) (not (absent? (nth 4 xs))))
+                   (ffi-read-f32 (slot-data (nth 4 xs)) (fx* r 4)) 0.0))
+             (rstd (ffi-read-f32 (slot-data (nth 5 xs)) (fx* r 4)))
+             (sums (swish-bwd-sum xs acc (fx* r d) d mu rstd
+                                  (fx= (fxand (swishbwd-mode f) 1) 1) rms need-dx 0 0.0 0.0))
+             (inv-d (f64/ 1.0 (f64 d)))
+             (amax (swish-bwd-row xs f buf r d mu rstd
+                                  (if rms 0.0 (f64* (f64* (car sums) inv-d) rstd))
+                                  (f64* (f64* (cdr sums) inv-d) rstd) need-dx 0 0)))
+        (if (and need-dx (f64= (f32-bits->f64 (swishbwd-inv f)) 0.0)
+                 (or (not (absent? (nth 8 xs))) (not (absent? (nth 7 xs)))))
+          (swish-dyn-row buf (nth 7 xs) (nth 8 xs) r d amax 57344.0 t 0) nil)
+        (swish-bwd-rows xs f m d buf acc need-dx (fx+ r 1) (if (fx> amax batch) amax batch)))))
+
+  ;; Publishes one accumulated parameter gradient, narrowed once.
+  (def- swish-grad-out ((x Slot) (acc int) (off i64) (d i64) (c i64)) -> nil !ffi
+    (if (or (absent? x) (fx>= c d)) nil
+      (progn (store-f x c (r32 (ffi-read-f64 acc (fx* (fx+ off c) 8))))
+             (swish-grad-out x acc off d (fx+ c 1)))))
+
+  ;; The tile count a descriptor runs with.
+  (def- swish-tiles ((f SwishBwd)) -> int
+    (if (not (fx= (swishbwd-tiles f) 0)) (swishbwd-tiles f)
+      (let ((n (/ (+ (swishbwd-m f) 7) 8)))
+        (cond ((< n 1) 1) ((> n 32) 32) (t n)))))
+
+  ;; SwishLN backward. Mean is required only for LayerNorm, zero rows zero the parameter
+  ;; gradients, and scratch is freed whether the kernel ran or refused.
+  (def- ffi-swish-bwd ((token int) (desc int)) -> i64 !ffi
+    (if (= desc 0) (b/bridge-fail-outside -1)
+      (let ((f (make-swishbwd (desc-handles desc 0 14) (ffi-read-i64 desc 112) (ffi-read-i64 desc 120)
+                              (ffi-read-u32 desc 128) (ffi-read-u32 desc 132)
+                              (ffi-read-u32 desc 136) (ffi-read-u32 desc 140))))
+        (if (or (not (fx= (swishbwd-reserved f) 0)) (fx> (swishbwd-mode f) 3)
+                (< (swishbwd-m f) 0) (< (swishbwd-d f) 0) (not (fits? (swishbwd-m f) (swishbwd-d f)))
+                (not (f32-nonneg? (swishbwd-inv f))) (fx> (swishbwd-tiles f) 65535)
+                (not (fits? (swish-tiles f) (swishbwd-d f))))
+          (b/bridge-fail-outside -1)
+          (with-session (r st token)
+            (let ((found (lookup-all r st (swishbwd-hs f)
+                                     (fxor 35 (if (fx= (fxand (swishbwd-mode f) 2) 0) 16 0)) -1 0 nil)))
+              (if (not (fx= (car found) 0)) (car found)
+                (swish-bwd-checked r (cdr found) f))))))))
+
+  ;; Operand checks and scratch for one backward call.
+  (def- swish-bwd-checked ((r int) (xs (list Slot)) (f SwishBwd)) -> i64 !ffi
+    (let* ((bad (swish-bwd-check xs (swishbwd-m f) (swishbwd-d f)
+                                 (* (swish-tiles f) (swishbwd-d f))))
+           (need-dx (or (not (absent? (nth 6 xs))) (not (absent? (nth 7 xs)))
+                        (not (absent? (nth 8 xs))) (not (absent? (nth 9 xs)))))
+           (need-dw (or (not (absent? (nth 10 xs))) (not (absent? (nth 11 xs))))))
+      (cond
+        ((not (fx= bad 0)) (b/bridge-status r bad))
+        ((or (= (swishbwd-d f) 0) (and (not need-dx) (not need-dw))) 0)
+        ((= (swishbwd-m f) 0)
+         (if (absent? (nth 10 xs)) nil (ffi-memset (slot-data (nth 10 xs)) 0 (slot-bytes (nth 10 xs))))
+         (if (absent? (nth 11 xs)) nil (ffi-memset (slot-data (nth 11 xs)) 0 (slot-bytes (nth 11 xs))))
+         0)
+        ((not (and (fixnump (swishbwd-m f)) (fixnump (swishbwd-d f)))) (b/bridge-status r -1))
+        (t (let* ((d (small (swishbwd-d f)))
+                  (need-buf (and need-dx (f64= (f32-bits->f64 (swishbwd-inv f)) 0.0)
+                                 (or (not (absent? (nth 8 xs))) (not (absent? (nth 7 xs))))))
+                  (buf (if need-buf (c-malloc (fx* d 4)) 0))
+                  (acc (if need-dw (c-calloc 1 (fx* d 16)) 0)))
+             (if (or (and need-buf (= buf 0)) (and need-dw (= acc 0)))
+               (progn (if (= buf 0) nil (c-free buf)) (if (= acc 0) nil (c-free acc))
+                      (b/bridge-status r -6))
+               (let ((batch (swish-bwd-rows xs f (small (swishbwd-m f)) d buf acc need-dx 0 0)))
+                 (amax-merge (nth 9 xs) batch)
+                 (if need-dw (progn (swish-grad-out (nth 10 xs) acc 0 d 0)
+                                    (swish-grad-out (nth 11 xs) acc d d 0)) nil)
+                 (if (= buf 0) nil (c-free buf))
+                 (if (= acc 0) nil (c-free acc))
+                 0)))))))
+
+  ;; ---- Grouped GEMM and jagged attention ----
+  ;; The names are Hopper ones, but both entries have exact double-precision CPU references
+  ;; and a CPU session gets those. Offsets clamp into range exactly as the references clamp
+  ;; them, which is also what keeps a hostile offset table inside its tensors.
+
+  ;; One element of a bf16, E4M3 or f32 operand, by the tensor's own dtype.
+  (def- load-wg ((x Slot) (i i64)) -> f64 !ffi
+    (if (fx= (slot-dt x) 9) (load-fp8 (slot-data x) i nil) (load-f x i)))
+
+  ;; Stores one such element, narrowed through f32 as the references do.
+  (def- store-wg ((x Slot) (i i64) (v f64)) -> nil !ffi
+    (if (fx= (slot-dt x) 9) (store-fp8 (slot-data x) i (r32 v) nil) (store-f x i (r32 v))))
+
+  ;; A clamped offset pair: start at least zero, end at least start, both at most total.
+  (def- clamp-pair ((x Slot) (i i64) (total i64)) -> (pair i64 i64) !ffi
+    (let* ((a (ffi-read-i32 (slot-data x) (fx* i 4)))
+           (s (if (fx< a 0) 0 a))
+           (c (ffi-read-i32 (slot-data x) (fx* (fx+ i 1) 4)))
+           (e (if (fx< c s) s c)))
+      (cons (if (fx> s total) total s) (if (fx> e total) total e))))
+
+  ;; The grouped GEMM descriptor.
+  (struct Grouped (hs (list int)) (g int) (m int) (k int) (n int)
+          (ab i64) (inv i64) (epi i64) (reserved i64))
+
+  ;; Grouped operand rules in the validator's order.
+  (def- grouped-check ((xs (list Slot)) (f Grouped)) -> i64
+    (let ((xdt (slot-dt (nth 0 xs))) (odt (slot-dt (nth 5 xs))))
+      (first-bad
+        (list (if (or (fx= xdt 8) (fx= xdt 9)) 0 -8)
+              (if (fx= (slot-dt (nth 1 xs)) xdt) 0 -8)
+              (if (fx= (slot-dt (nth 2 xs)) 2) 0 -8)
+              (if (or (fx= odt 0) (fx= odt 8) (and (fx= xdt 9) (fx= odt 9))) 0 -8)
+              (if (or (absent? (nth 3 xs)) (fx= (slot-dt (nth 3 xs)) 0) (fx= (slot-dt (nth 3 xs)) 8)) 0 -8)
+              (if (or (absent? (nth 4 xs)) (fx= (slot-dt (nth 4 xs)) 0)) 0 -8)
+              (if (= (slot-n (nth 0 xs)) (* (grouped-m f) (grouped-k f))) 0 -1)
+              (if (= (slot-n (nth 1 xs)) (* (* (grouped-g f) (grouped-n f)) (grouped-k f))) 0 -1)
+              (if (= (slot-n (nth 2 xs)) (+ (grouped-g f) 1)) 0 -1)
+              (slot-rule (nth 3 xs) '(0 8) (* (grouped-g f) (grouped-n f)))
+              (slot-rule (nth 4 xs) '(0) (grouped-g f))
+              (if (= (slot-n (nth 5 xs)) (* (grouped-m f) (grouped-n f))) 0 -1)
+              (if (disjoint? xs 32 -1) 0 -1)))))
+
+  ;; The grouped epilogue: none, ReLU, SiLU, or the sigmoid form of GELU.
+  (def- grouped-act ((y f64) (epi i64)) -> f64
+    (cond
+      ((fx= epi 0) y)
+      ((fx= epi 1) (if (or (f64> y 0.0) (not (f64= y y))) y 0.0))
+      ((fx= epi 2) (f64* y (sigmoid y)))
+      (t (f64* y (sigmoid (f64* 1.5957691216057308
+                                 (f64+ y (f64* 0.044715 (f64* (f64* y y) y)))))))))
+
+  ;; One dot product in double, in index order.
+  (def- wg-dot ((a Slot) (c Slot) (a-off i64) (c-off i64) (k i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j k) acc
+      (wg-dot a c a-off c-off k (fx+ j 1)
+              (f64+ acc (f64* (load-wg a (fx+ a-off j)) (load-wg c (fx+ c-off j)))))))
+
+  ;; One output row of one group. No bias means no addition, which keeps -0.0.
+  (def- grouped-row ((xs (list Slot)) (f Grouped) (g i64) (alpha f64) (row i64) (c i64)) -> nil !ffi
+    (if (fx>= c (small (grouped-n f))) nil
+      (let* ((n (small (grouped-n f))) (k (small (grouped-k f)))
+             (y (f64* (wg-dot (nth 0 xs) (nth 1 xs) (fx* row k)
+                              (fx+ (fx* (fx* g n) k) (fx* c k)) k 0 0.0) alpha))
+             (y (if (absent? (nth 3 xs)) y (f64+ y (load-f (nth 3 xs) (fx+ (fx* g n) c))))))
+        (store-wg (nth 5 xs) (fx+ (fx* row n) c)
+                  (f64* (grouped-act y (grouped-epi f)) (f32-bits->f64 (grouped-inv f))))
+        (grouped-row xs f g alpha row (fx+ c 1)))))
+
+  ;; The rows one group owns.
+  (def- grouped-rows ((xs (list Slot)) (f Grouped) (g i64) (alpha f64) (row i64) (end i64)) -> nil !ffi
+    (if (fx>= row end) nil
+      (progn (grouped-row xs f g alpha row 0) (grouped-rows xs f g alpha (fx+ row 1) end))))
+
+  ;; Every group, in order, so overlapping offset spans settle the way C settles them.
+  (def- grouped-go ((xs (list Slot)) (f Grouped) (g i64)) -> nil !ffi
+    (if (fx>= g (small (grouped-g f))) nil
+      (let ((span (clamp-pair (nth 2 xs) g (small (grouped-m f)))))
+        (grouped-rows xs f g
+                      (if (absent? (nth 4 xs)) (f32-bits->f64 (grouped-ab f))
+                        (load-f (nth 4 xs) g))
+                      (car span) (cdr span))
+        (grouped-go xs f (fx+ g 1)))))
+
+  ;; Persistent grouped GEMM on the CPU reference.
+  (def- ffi-grouped ((token int) (desc int)) -> i64 !ffi
+    (if (= desc 0) (b/bridge-fail-outside -1)
+      (let ((f (make-grouped (desc-handles desc 0 6) (ffi-read-i64 desc 48) (ffi-read-i64 desc 56)
+                             (ffi-read-i64 desc 64) (ffi-read-i64 desc 72) (ffi-read-u32 desc 80)
+                             (ffi-read-u32 desc 84) (ffi-read-u32 desc 88) (ffi-read-u32 desc 92))))
+        (if (or (not (fx= (grouped-reserved f) 0)) (fx> (grouped-epi f) 3)
+                (< (grouped-g f) 0) (< (grouped-m f) 0) (< (grouped-k f) 0) (< (grouped-n f) 0)
+                (not (f32-finite? (grouped-ab f))) (not (f32-finite? (grouped-inv f)))
+                (= (grouped-g f) 9223372036854775807)
+                (not (fits? (grouped-m f) (grouped-k f))) (not (fits? (grouped-g f) (grouped-n f)))
+                (not (fits? (grouped-m f) (grouped-n f)))
+                (not (fits? (* (grouped-g f) (grouped-n f)) (grouped-k f))))
+          (b/bridge-fail-outside -1)
+          (with-session (r st token)
+            (let ((found (lookup-all r st (grouped-hs f) 39 -1 0 nil)))
+              (if (not (fx= (car found) 0)) (car found)
+                (let* ((xs (cdr found)) (bad (grouped-check xs f)))
+                  (cond
+                    ((not (fx= bad 0)) (b/bridge-status r bad))
+                    ((or (= (grouped-g f) 0) (= (grouped-m f) 0) (= (grouped-n f) 0)) 0)
+                    ((not (and (fixnump (grouped-g f)) (fixnump (grouped-m f))
+                               (fixnump (grouped-k f)) (fixnump (grouped-n f))))
+                     (b/bridge-status r -1))
+                    (t (grouped-go xs f 0) 0))))))))))
+
+  ;; The jagged attention descriptor.
+  (struct Attn (hs (list int)) (b int) (tq int) (tk int) (mq int) (h int) (hkv int)
+          (dim i64) (mode i64) (eff i64) (out-sc i64) (reserved i64))
+
+  ;; Attention operand rules in the validator's order.
+  (def- attn-check ((xs (list Slot)) (f Attn)) -> i64
+    (let ((qdt (slot-dt (nth 0 xs))) (odt (slot-dt (nth 5 xs))))
+      (first-bad
+        (list (if (or (fx= qdt 8) (fx= qdt 9)) 0 -8)
+              (if (and (fx= (slot-dt (nth 1 xs)) qdt) (fx= (slot-dt (nth 2 xs)) qdt)) 0 -8)
+              (if (and (fx= (slot-dt (nth 3 xs)) 2) (fx= (slot-dt (nth 4 xs)) 2)) 0 -8)
+              (if (or (fx= odt 8) (and (fx= qdt 9) (fx= odt 9))) 0 -8)
+              (if (or (absent? (nth 6 xs)) (fx= (slot-dt (nth 6 xs)) 0)) 0 -8)
+              (if (and (= (slot-n (nth 0 xs)) (* (attn-tq f) (* (attn-h f) (attn-dim f))))
+                       (= (slot-n (nth 5 xs)) (* (attn-tq f) (* (attn-h f) (attn-dim f))))) 0 -1)
+              (if (and (= (slot-n (nth 1 xs)) (* (attn-tk f) (* (attn-hkv f) (attn-dim f))))
+                       (= (slot-n (nth 2 xs)) (* (attn-tk f) (* (attn-hkv f) (attn-dim f))))) 0 -1)
+              (if (and (= (slot-n (nth 3 xs)) (+ (attn-b f) 1))
+                       (= (slot-n (nth 4 xs)) (+ (attn-b f) 1))) 0 -1)
+              (slot-rule (nth 6 xs) '(0) (* (attn-h f) (attn-tq f)))
+              (if (disjoint? xs 96 -1) 0 -1)))))
+
+  ;; The visible key count for one query, causal spans included.
+  (def- attn-limit ((qi i64) (lq i64) (lk i64) (causal bool)) -> i64
+    (cond
+      ((or (fx<= lk 0) (fx< qi 0)) 0)
+      ((or (not causal) (fx>= qi lq)) lk)
+      (t (let ((n (fx+ (fx+ (fx- qi lq) lk) 1)))
+           (cond ((fx<= n 0) 0) ((fx< n lk) n) (t lk))))))
+
+  ;; One attention score.
+  (def- attn-score ((xs (list Slot)) (f Attn) (q-off i64) (kv i64)) -> f64 !ffi
+    (f64* (wg-dot (nth 0 xs) (nth 1 xs) q-off kv (attn-dim f) 0 0.0)
+          (f32-bits->f64 (attn-eff f))))
+
+  ;; Fills the score buffer for one query and returns the largest score. NaN takes over,
+  ;; as it does in the reference, and HSTU keeps the score itself for its own weight.
+  (def- attn-scores ((xs (list Slot)) (f Attn) (buf int) (q-off i64) (kv-base i64) (kvst i64)
+                     (lim i64) (ki i64) (acc f64)) -> f64 !ffi
+    (if (fx>= ki lim) acc
+      (let ((s (attn-score xs f q-off (fx+ kv-base (fx* ki kvst)))))
+        (ffi-write-f64 buf (fx* ki 8) s)
+        (attn-scores xs f buf q-off kv-base kvst lim (fx+ ki 1)
+                     (if (or (f64> s acc) (not (f64= s s))) s acc)))))
+
+  ;; Turns scores into weights in place and returns their sum, in key order.
+  (def- attn-weights ((f Attn) (buf int) (lim i64) (top f64) (ki i64) (acc f64)) -> f64 !ffi
+    (if (fx>= ki lim) acc
+      (let* ((s (ffi-read-f64 buf (fx* ki 8)))
+             (w (mp/exp (f64- s top))))
+        (ffi-write-f64 buf (fx* ki 8) w)
+        (attn-weights f buf lim top (fx+ ki 1) (f64+ acc w)))))
+
+  ;; One output element over the visible keys.
+  (def- attn-elem ((xs (list Slot)) (buf int) (kv-base i64) (kvst i64)
+                   (lim i64) (c i64) (ki i64) (acc f64)) -> f64 !ffi
+    (if (fx>= ki lim) acc
+      (attn-elem xs buf kv-base kvst lim c (fx+ ki 1)
+                 (f64+ acc (f64* (ffi-read-f64 buf (fx* ki 8))
+                                 (load-wg (nth 2 xs) (fx+ (fx+ kv-base (fx* ki kvst)) c)))))))
+
+  ;; Writes one output row, or zeros it when nothing is visible.
+  (def- attn-write ((xs (list Slot)) (f Attn) (buf int) (q-off i64) (kv-base i64) (kvst i64)
+                    (lim i64) (mul f64) (c i64)) -> nil !ffi
+    (if (fx>= c (attn-dim f)) nil
+      (progn (store-wg (nth 5 xs) (fx+ q-off c)
+                       (if (fx<= lim 0) 0.0
+                         (f64* (attn-elem xs buf kv-base kvst lim c 0 0.0) mul)))
+             (attn-write xs f buf q-off kv-base kvst lim mul (fx+ c 1)))))
+
+  ;; Publishes the log-sum-exp of a softmax row, when one was asked for.
+  (def- attn-lse ((xs (list Slot)) (idx i64) (bits i64)) -> nil !ffi
+    (if (absent? (nth 6 xs)) nil
+      (progn (ffi-write-i32 (slot-data (nth 6 xs)) (fx* idx 4) bits) nil)))
+
+  ;; Adds one key's HSTU-weighted values into the output accumulator.
+  (def- attn-hstu-add ((xs (list Slot)) (buf int) (kv i64) (w f64) (d i64) (c i64)) -> nil !ffi
+    (if (fx>= c d) nil
+      (progn (ffi-write-f64 buf (fx* c 8)
+               (f64+ (ffi-read-f64 buf (fx* c 8))
+                     (f64* w (load-wg (nth 2 xs) (fx+ kv c)))))
+             (attn-hstu-add xs buf kv w d (fx+ c 1)))))
+
+  ;; HSTU keys in order. Each score is used once and thrown away, so the only scratch a
+  ;; query needs is its own output row, however large the backing key tensor is.
+  (def- attn-hstu-keys ((xs (list Slot)) (f Attn) (buf int) (q-off i64) (kv-base i64)
+                        (kvst i64) (lim i64) (ki i64)) -> nil !ffi
+    (if (fx>= ki lim) nil
+      (let* ((kv (fx+ kv-base (fx* ki kvst))) (s (attn-score xs f q-off kv)))
+        (attn-hstu-add xs buf kv (f64* s (sigmoid s)) (attn-dim f) 0)
+        (attn-hstu-keys xs f buf q-off kv-base kvst lim (fx+ ki 1)))))
+
+  ;; Publishes an HSTU accumulator with the output scale.
+  (def- attn-hstu-write ((xs (list Slot)) (f Attn) (buf int) (q-off i64) (mul f64) (c i64)) -> nil !ffi
+    (if (fx>= c (attn-dim f)) nil
+      (progn (store-wg (nth 5 xs) (fx+ q-off c) (f64* (ffi-read-f64 buf (fx* c 8)) mul))
+             (attn-hstu-write xs f buf q-off mul (fx+ c 1)))))
+
+  ;; The largest clamped key span any sequence references. Softmax scratch follows this,
+  ;; not the backing tensor, so a million-key buffer holding one live key needs eight bytes.
+  (def- attn-max-lk ((xs (list Slot)) (f Attn) (seq i64) (acc i64)) -> i64 !ffi
+    (if (fx>= seq (small (attn-b f))) acc
+      (let* ((k (clamp-pair (nth 4 xs) seq (small (attn-tk f)))) (lk (fx- (cdr k) (car k))))
+        (attn-max-lk xs f (fx+ seq 1) (if (fx> lk acc) lk acc)))))
+
+  ;; One query. Every visible score at -inf gives a zero row and -inf LSE, matching the
+  ;; GPU mask sentinel, and a nonfinite softmax gives NaN rather than a quiet zero.
+  (def- attn-query ((xs (list Slot)) (f Attn) (buf int) (q-off i64) (kv-base i64) (kvst i64)
+                    (lim i64) (lse i64)) -> nil !ffi
+    (let ((hstu (fx= (fxand (attn-mode f) 2) 2)) (out-sc (f32-bits->f64 (attn-out-sc f))))
+      (cond
+        ((fx<= lim 0)
+         (attn-write xs f buf q-off kv-base kvst 0 0.0 0)
+         (if hstu nil (attn-lse xs lse 4286578688)))
+        (hstu (ffi-memset buf 0 (fx* (attn-dim f) 8))
+              (attn-hstu-keys xs f buf q-off kv-base kvst lim 0)
+              (attn-hstu-write xs f buf q-off out-sc 0))
+        (t (let ((top (attn-scores xs f buf q-off kv-base kvst lim 0 (bits->f64 18442240474082181120))))
+             (cond
+               ((= (f64->bits top) 18442240474082181120)
+                (attn-write xs f buf q-off kv-base kvst 0 0.0 0)
+                (attn-lse xs lse 4286578688))
+               (t (let* ((sum (attn-weights f buf lim top 0 0.0))
+                         (bad (or (not (f64= top top)) (not (f64= sum sum)))))
+                    (attn-lse xs lse (cond (bad 2143289344)
+                                           ((f64> sum 0.0)
+                                            (fxand (f64->f32-bits (f64+ top (mp/log sum))) 4294967295))
+                                           (t 4286578688)))
+                    (attn-write xs f buf q-off kv-base kvst lim
+                                (cond (bad (bits->f64 9221120237041090560))
+                                      ((f64> sum 0.0) (f64/ out-sc sum)) (t 0.0)) 0)))))))))
+
+  ;; The queries of one head of one sequence, capped at the rounded max_q the launch uses.
+  (def- attn-queries ((xs (list Slot)) (f Attn) (buf int) (qs i64) (ks i64) (lq i64) (lk i64)
+                      (run i64) (head i64) (qi i64)) -> nil !ffi
+    (if (fx>= qi run) nil
+      (let* ((d (attn-dim f)) (qst (fx* (small (attn-h f)) d))
+             (kvst (fx* (small (attn-hkv f)) d))
+             (hkv (fx/ head (fx/ (small (attn-h f)) (small (attn-hkv f)))))
+             (tok (fx+ qs qi)))
+        (attn-query xs f buf (fx+ (fx* tok qst) (fx* head d)) (fx+ (fx* ks kvst) (fx* hkv d)) kvst
+                    (attn-limit qi lq lk (fx= (fxand (attn-mode f) 1) 1))
+                    (fx+ (fx* head (small (attn-tq f))) tok))
+        (attn-queries xs f buf qs ks lq lk run head (fx+ qi 1)))))
+
+  ;; Every head of one sequence.
+  (def- attn-heads ((xs (list Slot)) (f Attn) (buf int) (qs i64) (ks i64) (lq i64) (lk i64)
+                    (run i64) (head i64)) -> nil !ffi
+    (if (fx>= head (small (attn-h f))) nil
+      (progn (attn-queries xs f buf qs ks lq lk run head 0)
+             (attn-heads xs f buf qs ks lq lk run (fx+ head 1)))))
+
+  ;; Every sequence, with its clamped spans.
+  (def- attn-go ((xs (list Slot)) (f Attn) (buf int) (seq i64)) -> nil !ffi
+    (if (fx>= seq (small (attn-b f))) nil
+      (let* ((q (clamp-pair (nth 3 xs) seq (small (attn-tq f))))
+             (k (clamp-pair (nth 4 xs) seq (small (attn-tk f))))
+             (lq (fx- (cdr q) (car q)))
+             (grid (fxshl (fxshr (fx+ (small (attn-mq f)) 63) 6) 6)))
+        (attn-heads xs f buf (car q) (car k) lq (fx- (cdr k) (car k))
+                    (if (fx< lq grid) lq grid) 0)
+        (attn-go xs f buf (fx+ seq 1)))))
+
+  ;; Jagged attention on the CPU reference, softmax and HSTU, full and causal.
+  (def- ffi-attn ((token int) (desc int)) -> i64 !ffi
+    (if (= desc 0) (b/bridge-fail-outside -1)
+      (let ((f (make-attn (desc-handles desc 0 7) (ffi-read-i64 desc 56) (ffi-read-i64 desc 64)
+                          (ffi-read-i64 desc 72) (ffi-read-i64 desc 80) (ffi-read-i64 desc 88)
+                          (ffi-read-i64 desc 96) (ffi-read-i32 desc 104) (ffi-read-u32 desc 108)
+                          (ffi-read-u32 desc 112) (ffi-read-u32 desc 116)
+                          (fxor (ffi-read-u32 desc 120) (ffi-read-u32 desc 124)))))
+        (if (or (not (fx= (attn-reserved f) 0))
+                (not (member (attn-dim f) '(64 128 192 256))) (fx> (attn-mode f) 3)
+                (< (attn-b f) 0) (< (attn-tq f) 0) (< (attn-tk f) 0) (< (attn-mq f) 0)
+                (<= (attn-h f) 0) (<= (attn-hkv f) 0) (not (= (mod (attn-h f) (attn-hkv f)) 0))
+                (not (f32-finite? (attn-eff f))) (not (f32-finite? (attn-out-sc f)))
+                (= (attn-b f) 9223372036854775807)
+                (not (fits? (attn-h f) (attn-dim f))) (not (fits? (attn-hkv f) (attn-dim f)))
+                (not (fits? (attn-tq f) (* (attn-h f) (attn-dim f))))
+                (not (fits? (attn-tk f) (* (attn-hkv f) (attn-dim f))))
+                (and (> (attn-b f) 0) (> (attn-tq f) 0) (> (attn-mq f) 0)
+                     (or (> (attn-mq f) 4194240) (> (* (attn-b f) (attn-h f)) 2147483647))))
+          (b/bridge-fail-outside -1)
+          (with-session (r st token)
+            (let ((found (lookup-all r st (attn-hs f) 63 -1 0 nil)))
+              (if (not (fx= (car found) 0)) (car found)
+                (let* ((xs (cdr found)) (bad (attn-check xs f)))
+                  (cond
+                    ((not (fx= bad 0)) (b/bridge-status r bad))
+                    ((or (= (attn-b f) 0) (= (attn-tq f) 0) (= (attn-mq f) 0)) 0)
+                    ((not (and (fixnump (attn-b f)) (fixnump (attn-tq f)) (fixnump (attn-tk f))
+                               (fixnump (attn-mq f)) (fixnump (attn-h f)) (fixnump (attn-hkv f))))
+                     (b/bridge-status r -1))
+                    ;; Softmax keeps one score per key in the largest referenced span;
+                    ;; HSTU streams its keys into one output row. Neither size follows
+                    ;; the backing tensor, and an empty span allocates nothing at all.
+                    (t (let* ((need (fx* (if (fx= (fxand (attn-mode f) 2) 2) (attn-dim f)
+                                                   (attn-max-lk xs f 0 0)) 8))
+                              (buf (if (fx> need 0) (c-malloc need) 0)))
+                         (if (and (fx> need 0) (= buf 0)) (b/bridge-status r -6)
+                           (progn (attn-go xs f buf 0)
+                                  (if (= buf 0) nil (c-free buf)) 0)))))))))))))
+
+  ;; ---- FP8 GEMM ----
+
+  ;; The FP8 descriptor, with its eleven handles and every scalar read once.
+  (struct Fp8 (hs (list int)) (m int) (n int) (k int) (alpha i64) (beta i64)
+          (a-dt i64) (b-dt i64) (d-dt i64) (bias-dt i64) (epi i64) (sm i64)
+          (ta i64) (tb i64) (fast i64) (reserved i64))
+
+  ;; The runtime dtype of an FP8 descriptor dtype.
+  (def- fp8-rt-dt ((dt i64)) -> i64
+    (cond ((or (fx= dt 0) (fx= dt 1)) 9) ((fx= dt 2) 8) ((fx= dt 3) 7) (t 0)))
+
+  ;; Descriptor rules before the session, returning the status rather than a reason code.
+  (def- fp8-desc-check ((f Fp8)) -> i64
+    (let ((biased (fx= (fxand (fp8-epi f) 1) 1))
+          (beta-nz (not (fx= (fxand (fp8-beta f) 2147483647) 0))))
+      (cond
+        ((not (fx= (fp8-reserved f) 0)) -1)
+        ((or (fx> (fp8-ta f) 1) (fx> (fp8-tb f) 1) (fx> (fp8-fast f) 1)) -1)
+        ((not (and (>= (fp8-m f) 1) (<= (fp8-m f) 2147483647) (>= (fp8-n f) 1)
+                   (<= (fp8-n f) 2147483647) (>= (fp8-k f) 1) (<= (fp8-k f) 2147483647))) -1)
+        ((not (and (f32-finite? (fp8-alpha f)) (f32-finite? (fp8-beta f)))) -1)
+        ((or (fx> (fp8-a-dt f) 1) (fx> (fp8-b-dt f) 1)
+             (and (fx= (fp8-a-dt f) 1) (fx= (fp8-b-dt f) 1)) (fx> (fp8-d-dt f) 4)) -8)
+        ((or (fx> (fp8-epi f) 7) (fx> (fp8-sm f) 2)) -1)
+        ((and biased (or (fx< (fp8-bias-dt f) 2) (fx> (fp8-bias-dt f) 4))) -8)
+        ((and (not biased) (not (= (nth 4 (fp8-hs f)) 0))) -1)
+        ((and (fx= (fp8-sm f) 0)
+              (or (not (= (nth 5 (fp8-hs f)) 0)) (not (= (nth 6 (fp8-hs f)) 0)))) -1)
+        ((and (fx> (fp8-d-dt f) 1)
+              (or (not (= (nth 7 (fp8-hs f)) 0)) (not (= (nth 8 (fp8-hs f)) 0)))) -1)
+        ((and (not beta-nz)
+              (or (not (= (nth 2 (fp8-hs f)) 0)) (not (= (nth 7 (fp8-hs f)) 0)))) -1)
+        ((not (and (fits? (fp8-m f) (fp8-k f)) (fits? (fp8-n f) (fp8-k f))
+                   (fits? (fp8-m f) (fp8-n f)))) -1)
+        (t 0))))
+
+  ;; Operand rules. Only an exact in-place C and D may share bytes.
+  (def- fp8-check ((xs (list Slot)) (f Fp8)) -> i64
+    (first-bad
+      (list (slot-rule (nth 0 xs) '(9) (* (fp8-m f) (fp8-k f)))
+            (slot-rule (nth 1 xs) '(9) (* (fp8-n f) (fp8-k f)))
+            (slot-rule (nth 3 xs) (list (fp8-rt-dt (fp8-d-dt f))) (* (fp8-m f) (fp8-n f)))
+            (slot-rule (nth 2 xs) (list (fp8-rt-dt (fp8-d-dt f))) (* (fp8-m f) (fp8-n f)))
+            (slot-rule (nth 4 xs) (list (fp8-rt-dt (fp8-bias-dt f))) (fp8-n f))
+            (slot-rule (nth 5 xs) '(0) (if (fx= (fp8-sm f) 2) (fp8-m f) 1))
+            (slot-rule (nth 6 xs) '(0) (if (fx= (fp8-sm f) 2) (fp8-n f) 1))
+            (slot-rule (nth 7 xs) '(0) 1)
+            (slot-rule (nth 8 xs) '(0) 1)
+            (slot-rule (nth 9 xs) '(0) 1)
+            (slot-rule (nth 10 xs) '(0) (fp8-m f))
+            (if (disjoint? xs 1544 67) 0 -1))))
+
+  ;; One element by descriptor dtype: E4M3, E5M2, bf16, f16 or f32.
+  (def- load-fp8-dt ((x Slot) (i i64) (dt i64)) -> f64 !ffi
+    (cond
+      ((fx<= dt 1) (load-fp8 (slot-data x) i (fx= dt 1)))
+      ((fx= dt 2) (bc/bits-to-bf16 (ffi-read-u16 (slot-data x) (fx* i 2))))
+      ((fx= dt 3) (bc/bits-to-f16 (ffi-read-u16 (slot-data x) (fx* i 2))))
+      (t (ffi-read-f32 (slot-data x) (fx* i 4)))))
+
+  ;; Stores one such element. FP8 outputs scale in f32 first, as the reference does.
+  (def- store-fp8-dt ((x Slot) (i i64) (dt i64) (v f64) (sc f64)) -> nil !ffi
+    (cond
+      ((fx<= dt 1) (store-fp8 (slot-data x) i (r32 (f64* v sc)) (fx= dt 1)))
+      ((fx= dt 2) (ffi-write-u16 (slot-data x) (fx* i 2) (bc/bf16-to-bits v)) nil)
+      ((fx= dt 3) (ffi-write-u16 (slot-data x) (fx* i 2) (bc/f16-to-bits v)) nil)
+      (t (ffi-write-f32 (slot-data x) (fx* i 4) v) nil)))
+
+  ;; Hyperbolic tangent for the GELU epilogue, saturating where the reference saturates.
+  (def- tanh-f ((u f64)) -> f64
+    (cond
+      ((not (f64= u u)) u)
+      ((f64> u 20.0) 1.0)
+      ((f64< u -20.0) -1.0)
+      ((and (f64> u -0.01) (f64< u 0.01))
+       (let ((u2 (f64* u u)))
+         (f64* u (f64+ 1.0 (f64* u2 (f64+ -0.3333333333333333 (f64* u2 0.13333333333333333)))))))
+      ((not (f64< u 0.0))
+       (let ((e (mp/exp (f64* -2.0 u)))) (f64/ (f64- 1.0 e) (f64+ 1.0 e))))
+      (t (let ((e (mp/exp (f64* 2.0 u)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
+
+  ;; The FP8 epilogue activation, whose GELU is the tanh form rather than the grouped one.
+  (def- fp8-act ((v f64) (epi i64)) -> f64
+    (let ((act (fxshr epi 1)))
+      (cond
+        ((or (fx= act 0) (not (f64= v v))) v)
+        ((fx= act 1) (if (f64< v 0.0) 0.0 v))
+        ((fx= act 2)
+         (cond ((f64< v -12.0) 0.0) ((f64> v 12.0) v)
+               (t (f64* (f64* 0.5 v)
+                        (f64+ 1.0 (tanh-f (f64* 0.7978845608028654
+                                                (f64+ v (f64* 0.044715 (f64* (f64* v v) v))))))))))
+        ;; Below -88 the sigmoid is zero, and the product would be -0.0; C keeps +0.0.
+        (t (if (f64< v -88.0) 0.0 (f64* v (sigmoid v)))))))
+
+  ;; One FP8 dot product in double, honoring both transposes.
+  (def- fp8-dot ((xs (list Slot)) (f Fp8) (r i64) (c i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j (small (fp8-k f))) acc
+      (let ((m (small (fp8-m f))) (n (small (fp8-n f))) (k (small (fp8-k f))))
+        (fp8-dot xs f r c (fx+ j 1)
+                 (f64+ acc (f64* (load-fp8-dt (nth 0 xs)
+                                              (if (fx= (fp8-ta f) 1) (fx+ (fx* j m) r) (fx+ (fx* r k) j))
+                                              (fp8-a-dt f))
+                                 (load-fp8-dt (nth 1 xs)
+                                              (if (fx= (fp8-tb f) 1) (fx+ (fx* c k) j) (fx+ (fx* j n) c))
+                                              (fp8-b-dt f))))))))
+
+  ;; A scalar scale when one was given, else one.
+  (def- scale-at ((x Slot) (i i64)) -> f64 !ffi (if (absent? x) 1.0 (load-f x i)))
+
+  ;; The row multiplier: alpha, then tensor scales, then this row's scale.
+  (def- fp8-row-mul ((xs (list Slot)) (f Fp8) (r i64)) -> f64 !ffi
+    (let ((a (f32-bits->f64 (fp8-alpha f))))
+      (cond
+        ((fx= (fp8-sm f) 1) (f64* (f64* a (scale-at (nth 5 xs) 0)) (scale-at (nth 6 xs) 0)))
+        ((fx= (fp8-sm f) 2) (f64* a (scale-at (nth 5 xs) r)))
+        (t a))))
+
+  ;; One output row, returning its amax bits with NaN canonicalized.
+  (def- fp8-row ((xs (list Slot)) (f Fp8) (r i64) (c i64) (amax i64)) -> i64 !ffi
+    (if (fx>= c (small (fp8-n f))) amax
+      (let* ((i (fx+ (fx* r (small (fp8-n f))) c))
+             (v (f64* (fp8-dot xs f r c 0 0.0) (fp8-row-mul xs f r)))
+             (v (if (fx= (fp8-sm f) 2) (f64* v (scale-at (nth 6 xs) c)) v))
+             (v (if (absent? (nth 2 xs)) v
+                  (let ((cv (load-fp8-dt (nth 2 xs) i (fp8-d-dt f))))
+                    (f64+ v (f64* (f32-bits->f64 (fp8-beta f))
+                                  (if (fx<= (fp8-d-dt f) 1) (f64* cv (scale-at (nth 7 xs) 0)) cv))))))
+             (v (if (absent? (nth 4 xs)) v
+                  (f64+ v (load-fp8-dt (nth 4 xs) c (fp8-bias-dt f)))))
+             (y (r32 (fp8-act v (fp8-epi f))))
+             (bits (amax-bits y))
+             (bits (if (fx> bits 2139095040) 2143289344 bits)))
+        (store-fp8-dt (nth 3 xs) i (fp8-d-dt f) y (scale-at (nth 8 xs) 0))
+        (fp8-row xs f r (fx+ c 1) (if (fx> bits amax) bits amax)))))
+
+  ;; Every row, publishing row maxima and returning the batch one. NaN bits sit above every
+  ;; finite magnitude, so a plain maximum propagates it.
+  (def- fp8-rows ((xs (list Slot)) (f Fp8) (r i64) (batch i64)) -> i64 !ffi
+    (if (fx>= r (small (fp8-m f))) batch
+      (let ((amax (fp8-row xs f r 0 0)))
+        (if (absent? (nth 10 xs)) nil (ffi-write-i32 (slot-data (nth 10 xs)) (fx* r 4) amax))
+        (fp8-rows xs f (fx+ r 1) (if (fx> amax batch) amax batch)))))
+
+  ;; FP8 GEMM with epilogues, tensorwise or rowwise scaling, and maxima.
+  (def- ffi-fp8 ((token int) (desc int)) -> i64 !ffi
+    (if (= desc 0) (b/bridge-fail-outside -1)
+      (let* ((f (make-fp8 (desc-handles desc 0 11) (ffi-read-i64 desc 88) (ffi-read-i64 desc 96)
+                          (ffi-read-i64 desc 104) (ffi-read-u32 desc 112) (ffi-read-u32 desc 116)
+                          (ffi-read-u32 desc 120) (ffi-read-u32 desc 124) (ffi-read-u32 desc 128)
+                          (ffi-read-u32 desc 132) (ffi-read-u32 desc 136) (ffi-read-u32 desc 140)
+                          (ffi-read-u32 desc 144) (ffi-read-u32 desc 148) (ffi-read-u32 desc 152)
+                          (ffi-read-u32 desc 156)))
+             (bad (fp8-desc-check f)))
+        (if (not (fx= bad 0)) (b/bridge-fail-outside bad)
+          (with-session (r st token)
+            (let ((found (lookup-all r st (fp8-hs f)
+                                     (fxor 11 (fxor (if (fx= (fxand (fp8-beta f) 2147483647) 0) 0 4)
+                                                    (fxor (if (fx= (fxand (fp8-epi f) 1) 1) 16 0)
+                                                          (if (fx= (fp8-sm f) 2) 96 0))))
+                                     -1 0 nil)))
+              (if (not (fx= (car found) 0)) (car found)
+                (let* ((xs (cdr found)) (bad (fp8-check xs f)))
+                  (if (not (fx= bad 0)) (b/bridge-status r bad)
+                    (let ((batch (fp8-rows xs f 0 0)))
+                      (if (absent? (nth 9 xs)) nil (ffi-write-i32 (slot-data (nth 9 xs)) 0 batch))
+                      0))))))))))
+
+  ;; AdamClippy without the V3 flags.
+  (def- adam-v1 ((token int) (w int) (shadow int) (g int) (m int) (v int) (vm int) (opts int))
+    -> i64 !ffi
+    (adam-step token w shadow g m v vm opts nil))
+
+  ;; AdamClippy with the tensorwise flag available.
+  (def- adam-v3 ((token int) (w int) (shadow int) (g int) (m int) (v int) (vm int) (opts int))
+    -> i64 !ffi
+    (adam-step token w shadow g m v vm opts t))
+
+  ;; ---- The C surface ----
+  ;; Signatures are rt_ffi_api.h's, in its order. A managed trap becomes the unavailable
+  ;; status rather than crossing the boundary, and the registry lock comes off either way.
+
+  (export-c "alien_ml_ffi_rpc" ffi-rpc ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_f32" ffi-upload-f32 ((st c-ptr) (src c-ptr) (n i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_f32_from_f64" ffi-upload-f32-from-f64 ((st c-ptr) (src c-ptr) (n i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_write" ffi-write ((st c-ptr) (h u64) (src c-ptr) (n u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_download_f32_as_f64" ffi-download-f32-as-f64 ((st c-ptr) (h u64) (dst c-ptr) (n i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_tensor_view" ffi-tensor-view ((st c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_tensor_ptr" ffi-tensor-ptr ((st c-ptr) (h u64) (dt c-ptr) (n c-ptr)) -> c-ptr :on-error 0)
+  (export-c "alien_ml_ffi_scratch_cas" ffi-scratch-cas ((word c-ptr) (expected u32) (desired u32)) -> u32)
+  (export-c "alien_ml_ffi_plan_run" ffi-plan-run ((st c-ptr) (plan i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32) (outs c-ptr) (cap i32) (n-out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_paged_attn_step" ffi-paged-attn ((st c-ptr) (hs c-ptr) (new i64) (b i64) (h i64) (hkv i64) (mb i64) (causal i32) (scale f64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_qgemm_step" ffi-qgemm ((st c-ptr) (mode c-ptr) (a u64) (qw u64) (s u64) (m i64) (n i64) (k i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_cgraph_begin" ffi-cgraph-begin ((st c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_cgraph_end" ffi-cgraph-end ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_cgraph_launch_fast" cgraph-unknown ((st c-ptr) (id i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_cgraph_launch_ex" ffi-cgraph-launch-ex ((st c-ptr) (id i32) (sync i32) (repeat i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_cgraph_free" cgraph-unknown ((st c-ptr) (id i32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_direct" ffi-write ((st c-ptr) (h u64) (src c-ptr) (n u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_async" ffi-write ((st c-ptr) (h u64) (src c-ptr) (n u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_download_async" ffi-download-async ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_multi" ffi-upload-multi ((st c-ptr) (count i32) (dts c-ptr) (ptrs c-ptr) (ns c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_upload_multi_into" ffi-upload-multi-into ((st c-ptr) (count i32) (hs c-ptr) (ptrs c-ptr) (ns c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_download_multi" ffi-download-multi ((st c-ptr) (count i32) (hs c-ptr) (dsts c-ptr) (caps c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_ext_multi" ffi-ext-multi ((st c-ptr) (cmds c-ptr) (n u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_plan_run_handles" ffi-plan-run-handles ((st c-ptr) (plan i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_plan_run_repeat" ffi-plan-run-repeat ((st c-ptr) (plan i32) (steps i32) (ins c-ptr) (n-in i32) (per i32) (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_pinned_alloc" ffi-pinned-alloc ((st c-ptr) (n u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_pinned_free" ffi-pinned-free ((st c-ptr) (ptr c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_plan_sync_io" ffi-plan-sync-io ((st c-ptr) (plan i32) (ins c-ptr) (in-ptrs c-ptr) (in-ns c-ptr) (n-in i32) (outs c-ptr) (out-ptrs c-ptr) (out-caps c-ptr) (out-ns c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_adam_clippy_step" adam-v1 ((st c-ptr) (w u64) (shadow u64) (g u64) (m u64) (v u64) (vm u64) (opts c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_adam_clippy_v3_step" adam-v3 ((st c-ptr) (w u64) (shadow u64) (g u64) (m u64) (v u64) (vm u64) (opts c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_shampoo_create" ffi-shampoo-create ((st c-ptr) (rows u32) (cols u32) (block u32) (rank u32) (world u32) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_shampoo_step" ffi-shampoo-step ((st c-ptr) (h u64) (w u64) (g u64) (opts c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_shampoo_destroy" ffi-shampoo-destroy ((st c-ptr) (h u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_rowwise_adagrad_step" ffi-rowwise ((st c-ptr) (w u64) (acc u64) (ids u64) (g u64) (rows u32) (cols u32) (count u32) (lr f32) (eps f32) (wd f32)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_quant_matmul" ffi-quant ((st c-ptr) (mode u32) (a u64) (w u64) (ws u64) (as u64) (bias u64) (m i64) (n i64) (k i64) (odt i32) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_swish_ln_prepare" ffi-prepare-n ((st c-ptr) (n i64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_swish_ln_fwd" ffi-swish-fwd ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_swish_ln_bwd" ffi-swish-bwd ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_wgmma_prepare" ffi-prepare ((st c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_wgmma_jagged_attn_fwd" ffi-attn ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_wgmma_grouped_gemm" ffi-grouped ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_fp8_lt_prepare" ffi-prepare-n ((st c-ptr) (n i64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_fp8_lt_gemm_ex" ffi-fp8 ((st c-ptr) (desc c-ptr)) -> i32 :on-error -12))
