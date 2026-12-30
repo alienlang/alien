@@ -1,6 +1,6 @@
 ;;; tests/stdlib/media/gif_group_engine.aln -- Direct-binary sharing for gif_webp_test alone.
 ;;; gif_webp_test.aln is built directly (unwrapped) at -O1 and -O2; each mode runs --call
-;;; main in its own OS process and the four budget rows reuse the -O2 binary. The -O2 build
+;;; main in its own OS process and the five budget rows reuse the -O2 binary. The -O2 build
 ;;; folds the modopt gate with an explicit --target on Linux x86_64. Hostile stays direct.
 
 (module stdlib.media.gif_group_engine

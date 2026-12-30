@@ -17,19 +17,37 @@
        (repeat-bmp-pal-bomb s (fx- k 1)))
       (t nil)))
 
+  ;; Builds an n-pixel RGBA image spanning >256 RGB444 buckets so quantization produces nonzero dither residuals.
+  ;; When trans is true, every 16th pixel is transparent (alpha = 0).
+  (def- fill-dither-px ((buf !u8-vec) (i i64) (n i64) (trans bool) (seed i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+             (r (fxand (fxshr s1 16) 255))
+             (g (fxand (fxshr s1 8) 255))
+             (b (fxand s1 255))
+             (a (if (and trans (fx= (fxand i 15) 0)) 0 255))
+             (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+        (fill-dither-px (u8-vec-set-u32 buf (fxshl i 2) px) (fx+ i 1) n trans s1))))
+
+  ;; Verifies w > n matches w = n bit-for-bit on a nonzero-residual raster and differs from direct mapping.
+  (def- dither-wide-ok? ((n i64) (wide-w i64) (trans bool)) -> bool
+    (let* ((raw (fill-dither-px (u8-vec-make (fxshl n 2) 0) 0 n trans 1))
+           (q-exact (gq/quantize raw n t))
+           (q-wide (gq/quantize raw wide-w t))
+           (q-direct (gq/quantize raw n nil)))
+      (and (equal (gq/quant-indices q-wide) (gq/quant-indices q-exact))
+           (not (equal (gq/quant-indices q-exact) (gq/quant-indices q-direct))))))
+
   ;; Regression: gif_quant/quantize must handle unaligned byte lengths and invalid widths without OOB, negative alloc,
-  ;; or infinite loops; bmp_rle must reject out-of-range palette indices before allocating w*h / 4*w*h buffers while
-  ;; ignoring the unused low nibble on odd-length RLE4 encoded runs.
+  ;; or infinite loops, and match w = n bit-for-bit when w > n with nonzero error diffusion; bmp_rle must reject
+  ;; out-of-range palette indices before allocating w*h / 4*w*h buffers while ignoring unused odd RLE4 low nibbles.
   (def crafted-gif-quant-and-bmp-rle-palette () -> bool
     (let* ((q1 (gq/quantize (u8-vec-make 5 0) 1 nil))
            (q2 (gq/quantize (u8-vec-make 0 0) -5 t))
            (q3 (gq/quantize (u8-vec-make 4 0) 0 t))
            (q4 (gq/quantize (u8-vec-make 4 0) 33554431 t))
            (q5 (gq/quantize (u8-vec-make 4 255) 33554430 t))
-           (raw4 (u8-vec-copy-str (u8-vec-make 16 0) 0 (cat (bytes-u32 4278190335) (bytes-u32 4278255360)
-                                                            (bytes-u32 4294901760) (bytes-u32 4286578816))))
-           (q4-exact (gq/quantize raw4 4 t))
-           (q4-wide (gq/quantize raw4 1000 t))
            (pal1 (bytes-u32 0))
            (rle8-bomb (make-bmp 4096 2048 8 1 1 pal1 (cat (bytes-byte 1) (bytes-byte 99) (bytes-byte 0) (bytes-byte 1))))
            (rle4-abs-bad (make-bmp 4096 2048 4 2 2 (cat pal1 pal1)
@@ -43,7 +61,8 @@
            (fx= (u8-vec-len (gq/quant-indices q3)) 1)
            (fx= (u8-vec-len (gq/quant-indices q4)) 1)
            (fx= (u8-vec-len (gq/quant-indices q5)) 1)
-           (equal (gq/quant-indices q4-wide) (gq/quant-indices q4-exact))
+           (dither-wide-ok? 512 2000 nil)
+           (dither-wide-ok? 512 2000 t)
            (repeat-bmp-pal-bomb rle8-bomb 8)
            (repeat-bmp-pal-bomb rle4-abs-bad 4)
            (repeat-bmp-pal-bomb rle4-enc-bad 4)
