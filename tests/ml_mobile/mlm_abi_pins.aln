@@ -9,7 +9,7 @@
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-rows step-facts
-          shader-records pool-facts leaf-facts pool-wasm-facts core-facts abi-facts)
+          shader-records pool-facts leaf-facts pool-wasm-facts core-facts abi-facts internal-facts)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The order
   ;; "ampk.h" states the runtime rows against the public header and ampk_rt_internal.h, and "kernels" states
@@ -806,6 +806,159 @@
   ;; The rows of one unit, judged against the header that the compiler wrote for it.
   (def core-facts ((unit str) (wasm bool)) -> (list str)
     (render (struct-rows (core-structs unit (if wasm 4 8)) (unit-fns unit wasm)) nil))
+
+  ;; One function with its exact type.
+  (def- fn-type ((name str) (ty str)) -> Row (FnTypes (list name) ty))
+
+  ;; The text operators of ampk_ops_text_s.als and the binary16 kernels beside them. Their unit names no C header,
+  ;; and the callers in ampk_text_call_s.als declare them as plain words, so no linker compares these types.
+  (def- text-fns () -> (list Row)
+    (list (fn-type "ampk_decode_op_rec" "size_t (*)(const float *, float *)")
+          (fn-type "ampk_tx_rope_head" "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_tx_q8_row" "int64_t (*)(const uint8_t *, int64_t, int64_t)")
+          (fn-type "ampk_tx_kv_row" "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_gemm_f32_rows"
+                   (cat "int64_t (*)(const float *, const float *, const uint8_t *, const uint8_t *, int64_t, " "int64_t, int64_t, int64_t)"))
+          (fn-type "ampk_tx_init"
+                   (cat "int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, " "int64_t, int64_t)"))
+          (fn-type "ampk_tx_next" "int64_t (*)(uint8_t *, int64_t)")
+          (fn-type "ampk_tx_start" "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_tx_work" "int64_t (*)(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t)")
+          (fn-type "ampk_tx_dot_f16" "float (*)(const uint8_t *, const uint8_t *, int64_t, float *)")))
+
+  ;; The kernel calls and the exec entries of ampk_text_call_s.als. A native unit dispatches through one call list;
+  ;; Wasm32 gives each list its own entry. The exec entries and the KV row store don't change type between them,
+  ;; because size_t already carries the pointer width.
+  (def- text-call-fns ((wasm bool)) -> (list Row)
+    (append
+      (if wasm
+        (list (fn-type "ampk_text_rg"
+                       (cat "void (*)(void (*)(size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t, " "size_t), const struct textcall *)"))
+              (fn-type "ampk_text_k4"
+                       (cat "void (*)(void (*)(size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t, " "size_t, size_t), const struct textcall *)"))
+              (fn-type "ampk_text_kmt"
+                       (cat "void (*)(size_t (*)(size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t), " "const struct textcall *, int64_t)"))
+              (fn-type "ampk_text_l1"
+                       (cat "void (*)(size_t (*)(size_t, size_t, size_t, size_t, size_t), const struct textcall *, " "int64_t)"))
+              (fn-type "ampk_text_mt"
+                       (cat "void (*)(size_t (*)(size_t, size_t, size_t, size_t, size_t, size_t), " "const struct textcall *, int64_t)"))
+              (fn-type "ampk_text_4r"
+                       (cat "void (*)(void (*)(size_t, size_t, size_t, size_t, size_t), const struct textcall *, " "int64_t)")))
+        (list (fn-type "ampk_text_call"
+                       (cat "void (*)(void (*)(size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t, " "size_t, size_t), int64_t, const struct textcall *)"))
+              (fn-type "ampk_text_kmt_native"
+                       (cat "void (*)(size_t (*)(size_t, size_t, size_t, size_t, size_t, size_t, size_t, size_t), " "const struct textcall *)"))))
+      (list (fn-type "ampk_text_quant" "int64_t (*)(size_t (*)(size_t, size_t, size_t), const struct textcall *)")
+            (fn-type "ampk_text_dots" "void (*)(float (*)(size_t, size_t, size_t), struct textcall *)")
+            (fn-type "ampk_exec_ops" "int32_t (*)(const struct textmodel *, const uint8_t *, uint32_t, uint32_t, int32_t)")
+            (fn-type "ampk_exec_step" "int32_t (*)(const struct textmodel *, uint32_t, uint32_t, int32_t)")
+            (fn-type "ampk_store_kv_row" "int32_t (*)(const struct textmodel *, size_t, size_t, uint32_t, uint32_t)"))))
+
+  ;; The pool task and the dispatch of ampk_text_host_s.als. Only the native callback can also be the pool runner,
+  ;; which is why its item bounds are words there and 32-bit counts on Wasm32.
+  (def- text-host-fns ((wasm bool)) -> (list Row)
+    (if wasm
+      (list (fn-type "ampk_text_job" "int32_t (*)(struct textrun *, struct textcall *, uint32_t, uint32_t, uint32_t)")
+            (fn-type "ampk_run_par"
+                     (cat "int32_t (*)(const struct textmodel *, uint32_t, int32_t (*)(size_t, uint32_t, uint32_t, " "uint32_t), size_t, int32_t)")))
+      (list (fn-type "ampk_text_job" "int32_t (*)(struct textrun *, struct textcall *, uint32_t, uint32_t, uint32_t)")
+            (fn-type "ampk_run_par"
+                     (cat "int32_t (*)(const struct textmodel *, uint32_t, int32_t (*)(size_t, uint32_t, size_t, " "size_t), size_t, int32_t)")))))
+
+  ;; The floating-point-environment bracket. The native register leaves return the word their helper produced, which
+  ;; a void C declaration simply ignores; Wasm32 has no register and its leaves return nothing.
+  (def- fenv-fns ((wasm bool)) -> (list Row)
+    (let ((ret (if wasm "void" "int64_t")))
+      (list (fn-type "ampk_fenv_enter" (cat ret " (*)(uint64_t *)"))
+            (fn-type "ampk_fenv_leave" (cat ret " (*)(const uint64_t *)"))
+            (fn-type "ampk_fenv_read" (cat ret " (*)(uint64_t *, uint64_t *)")))))
+
+  ;; The verified CPU policy and the tier choice over it. Native targets pass the two feature fields in one 64-bit
+  ;; register, while Wasm32 returns the record through a first pointer and offers no tier choice of its own.
+  ;; AArch64 detection still lives in ampk_cpu.c, so only the x86-64 leaf defines it natively.
+  (def- cpu-fns ((target str)) -> (list Row)
+    (append
+      (list (fn-type "ampk_cpu_from_hwcap_s" "int64_t (*)(int64_t, int64_t)")
+            (fn-type "ampk_find_tier_s" "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")
+            (fn-type "ampk_tier_supported_s" "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t)")
+            (fn-type "ampk_select_tier_s" "int64_t (*)(int64_t, int64_t, int64_t, int64_t)"))
+      (if (equal target "wasm32")
+        (list (fn-type "ampk_cpu_from_hwcap" "void (*)(uint32_t *, uint32_t, uint32_t)")
+              (fn-type "ampk_cpu_detect" "void (*)(uint32_t *)"))
+        (append
+          (list (fn-type "ampk_cpu_from_hwcap" "uint64_t (*)(uint64_t, uint64_t)")
+                (fn-type "ampk_find_tier" "void *(*)(const uint8_t *)")
+                (fn-type "ampk_select_tier" "void *(*)(uint64_t)")
+                (fn-type "ampk_tier_supported" "int32_t (*)(void *, uint64_t)"))
+          (if (equal target "host") (list (fn-type "ampk_cpu_detect" "uint64_t (*)(void)")) nil)))))
+
+  ;; The native pool: the scheduling entries of ampk_pool_s.als, then the host half that owns the operating-system
+  ;; calls. Signature symbols already guard a link, and these rows say what those hashes stand for.
+  (def- pool-fns () -> (list Row)
+    (list (fn-type "ampk_pool_record_s" "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_stack_s" "int64_t (*)(const uint8_t *, int64_t)")
+          (fn-type "ampk_pool_worker_s" "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_init_s"
+                   (cat "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint32_t *, " "int64_t)"))
+          (fn-type "ampk_pool_run_s" "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_destroy_s" "int64_t (*)(uint8_t *, int64_t, int64_t)")))
+
+  ;; The host half of the native pool.
+  (def- pool-host-fns () -> (list Row)
+    (list (fn-type "ampk_host_errno" "int64_t (*)(void)")
+          (fn-type "ampk_pool_host" "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_struct_bytes" "int64_t (*)(uint32_t)")
+          (fn-type "ampk_pool_init" "int32_t (*)(int64_t, uint32_t, int64_t, int32_t, int64_t)")
+          (fn-type "ampk_pool_run" "int32_t (*)(int64_t, uint32_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_run_dyn" "int32_t (*)(int64_t, uint32_t, int64_t, int64_t)")
+          (fn-type "ampk_pool_destroy" "void (*)(int64_t)")
+          (fn-type "ampk_pool_record_sp" "void (*)(int64_t, uint32_t, int64_t)")
+          (fn-type "ampk_pool_max_stack_used" "uint32_t (*)(int64_t)")))
+
+  ;; The speech operators, which also define ampk_fmax, and the Whisper grammar with the logit rules. Both units
+  ;; take the model as plain words, so a narrowed count would still link on every target.
+  (def- speech-fns () -> (list Row)
+    (list (fn-type "ampk_speech_e10_check_finite" "int64_t (*)(const float *, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_speech_e10_unary" "int64_t (*)(float *, int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_speech_e10_reflect_pad"
+                   (cat "int64_t (*)(float *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, " "int64_t)"))
+          (fn-type "ampk_speech_e10_magnitude" "int64_t (*)(float *, int64_t, int64_t, int64_t, int64_t)")
+          (fn-type "ampk_speech_e10_fill_twiddles400" "int64_t (*)(float *, int64_t)")
+          (fn-type "ampk_fmax" "float (*)(float, float)")
+          (fn-type "ampk_speech_e10_mel_max" "float (*)(const float *, int64_t, int64_t, int64_t, float)")
+          (fn-type "ampk_speech_e10_mel_scale" "int64_t (*)(float *, int64_t, int64_t, int64_t, float)")
+          (fn-type "ampk_speech_e10_stft_frame"
+                   (cat "int64_t (*)(float *, int64_t, const float *, int64_t, const float *, int64_t, float *, " "int64_t, int64_t, int64_t, int64_t, int64_t)"))
+          (fn-type "ampk_speech_e10_lstm_gates"
+                   (cat "int64_t (*)(float *, int64_t, const float *, int64_t, float *, int64_t, int64_t, int64_t, " "int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)"))
+          (fn-type "ampk_speech_next"
+                   (cat "int64_t (*)(uint8_t *, int64_t, const uint64_t *, const uint64_t *, const uint64_t *, " "const uint64_t *, float *, int64_t, const float *, int64_t, int64_t, int64_t)"))
+          (fn-type "ampk_speech_task"
+                   (cat "int64_t (*)(const uint8_t *, int64_t, uint64_t *, int64_t, float *, int64_t, " "const float *, int64_t, float *, int64_t, float *, int64_t, float *, int64_t, int64_t, int64_t)"))))
+
+  ;; The Whisper grammar and the logit rules.
+  (def- whisper-fns () -> (list Row)
+    (list (fn-type "ampk_whisper_meta_check" "ptrdiff_t (*)(const uint32_t *, const uint8_t *, int64_t, int64_t)")
+          (fn-type "ampk_whisper_grammar_step" "size_t (*)(const uint32_t *, size_t, size_t, size_t, uint32_t *, uint32_t *)")
+          (fn-type "ampk_whisper_grammar_state"
+                   (cat "size_t (*)(const uint32_t *, const uint32_t *, size_t, uint32_t *, " "uint32_t *)"))
+          (fn-type "ampk_whisper_grammar_accept"
+                   (cat "ptrdiff_t (*)(const uint32_t *, const uint32_t *, size_t, const uint32_t *, " "size_t)"))
+          (fn-type "ampk_whisper_admit" "int64_t (*)(const uint32_t *, const uint32_t *, int64_t)")
+          (fn-type "ampk_exec_logit_rules" "ptrdiff_t (*)(const uint32_t *, size_t)")))
+
+  ;; Every exported function of one internal unit for target, judged against the header that the compiler wrote
+  ;; for its production object. These are the prototypes that no public header declares: once the internal C
+  ;; headers go, this table and the definitions themselves are what's left to compare.
+  (def internal-facts ((unit str) (target str)) -> (list str)
+    (let ((wasm (equal target "wasm32")))
+      (render (cond ((equal unit "text") (text-fns)) ((equal unit "text-call") (text-call-fns wasm))
+                    ((equal unit "text-host") (text-host-fns wasm)) ((equal unit "fenv") (fenv-fns wasm))
+                    ((equal unit "fenv-call") (list (fn-type "ampk_fenv_call" "int32_t (*)(int32_t (*)(void *), void *)")))
+                    ((equal unit "cpu") (cpu-fns target)) ((equal unit "pool") (pool-fns))
+                    ((equal unit "pool-host") (pool-host-fns)) ((equal unit "speech") (speech-fns))
+                    (t (whisper-fns)))
+              nil)))
 
   ;; The table sizes as C expressions, with counts from Alien or the runtime headers.
   (def- table-terms ((ts (list (pair i64 str)))) -> str

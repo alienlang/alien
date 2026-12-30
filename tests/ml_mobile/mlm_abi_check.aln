@@ -221,10 +221,16 @@
   (def- judge-leaf ((cc str) (flags (list str)) (headers (list str)) (rows (list str)) (stem str)) -> str (!fs !exec)
     (judge-facts (list cc) flags headers rows stem))
 
+  ;; Why a command failed, never an empty string. The exit status comes first, since a compiler or build script
+  ;; can die without printing anything and an empty error would read as success to every caller here.
+  (def- failed-run ((r (vec any))) -> str
+    (let ((out (cat (at r 1) (at r 2))))
+      (cat "command exited " (str (at r 0)) (if (equal out "") " with no output" (cat ": " out)))))
+
   ;; The same for a compiler command, which an Apple probe needs so that it can drop SDKROOT.
   (def- judge-facts ((cc (list str)) (flags (list str)) (headers (list str)) (rows (list str)) (stem str)) -> str (!fs !exec)
     (let ((r (fact/judge cc "c" flags headers rows nil stem)))
-      (if (not (fx= (at r 0) 0)) (at r 2)
+      (if (not (fx= (at r 0) 0)) (failed-run r)
         (let ((n (fact/refused (fact/judge cc "c" (append flags (list "-ferror-limit=0")) headers rows t stem))))
           (if (fx= n (len rows)) "" (cat "the negated rows fail " (str n) " of " (str (len rows))))))))
 
@@ -614,7 +620,7 @@
                                    (cat "ext/ml_mobile/open/ampk_" (car names) ".als") "--emit-header" (cat stem ".h")
                                    "--out-obj" (cat stem ".o")) "")))
         (if (fx= (at r 0) 0) (cons (cat stem ".h") (write-prototypes (cdr names) dir))
-          (progn (print-err (cat (at r 1) (at r 2))) nil)))))
+          (progn (print-err (failed-run r)) nil)))))
 
   ;; Compare the step functions of the native open, and the parser that the pool host calls, with their pins. No C file
   ;; calls them, so this reads the prototypes that the compiler derives from the sources.
@@ -647,7 +653,7 @@
                                   (append (list "stdalign.h" "stddef.h" "stdint.h" "pthread.h" header)
                                           (cp/probes (list "pool-records" "pool-slab" "pool-tails") dir))
                                   (ap/pool-facts family) (cat dir "/pool_host"))
-                      (cat (at b 1) (at b 2)))))
+                      (failed-run b))))
           (if (equal bad "")
             (progn (print (cat "[PASS] " label ": native " family " slab, affinity offsets, pthread tails and compiled Pool/Job match; arm64 Linux and Darwin literals pinned")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
@@ -685,7 +691,7 @@
                (bad (if (fx= (at b 0) 0)
                       (judge-facts (compiler-argv cc c-target) (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "")
                                    (list abi) (ap/leaf-facts) stem)
-                      (cat (at b 1) (at b 2)))))
+                      (failed-run b))))
           (if (equal bad "")
             (progn (print (cat "[PASS] " label ": the Alien-S definition has the pinned type")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
@@ -701,7 +707,7 @@
                (bad (if (fx= (at b 0) 0)
                       (judge-facts (compiler-argv cc "wasm32") (probe-flags (ap/make-probe "wasm32" "c" "ampk.h" nil) "")
                                    (list abi) (ap/pool-wasm-facts) stem)
-                      (cat (at b 1) (at b 2)))))
+                      (failed-run b))))
           (if (equal bad "")
             (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
@@ -738,9 +744,124 @@
                                     (cons "hash" (cat d "/ampk_run_hash.h")) (cons "static" (cat d "/ampk_run_static.h")))
                               (if wasm nil (list (cons "backend" entries)))
                               (if (or wasm (s/contains tgt "-apple-")) nil (list (cons "emu" (cat d "/ampk_run_static.h"))))))
-               (errs (if (fx= (at b3 0) 0) (core-errors argv flags units wasm d) (cat (at b3 1) (at b3 2)))))
+               (errs (if (fx= (at b3 0) 0) (core-errors argv flags units wasm d) (failed-run b3))))
           (if (equal errs "")
             (progn (print (cat "[PASS] " label ": the shared records and the functions that C calls have the pinned layouts and widths")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " errs)) 1))))))
+
+  ;; The function a header line declares, or an empty string for any other line. Emitted headers put one prototype
+  ;; on a line of its own, beside defines, records and layout assertions.
+  (def- declared ((line str)) -> str
+    (let ((i (string-find line "ampk_" 0)))
+      (if (or (< i 0) (not (s/ends-with line ");")) (s/starts-with line "#") (s/contains line "_Static_assert")
+              (s/contains line "typedef"))
+        "" (sub line i (string-find line "(" i)))))
+
+  ;; The first declared function that the facts leave out, or an empty string. A pin for a function the header
+  ;; doesn't declare fails in Clang instead, so together they keep the table at exactly the exported surface.
+  (def- unpinned-fn ((lines (list str)) (facts str)) -> str
+    (if (null lines) ""
+      (let ((name (declared (car lines))))
+        (if (or (equal name "") (s/contains facts (cat "&" name ","))) (unpinned-fn (cdr lines) facts) name))))
+
+  ;; Compare the units with their pins, up to the first that differs. "" when all of them match.
+  (def- header-errors ((argv (list str)) (flags (list str)) (units (list (pair str str))) (target str) (dir str)) -> str
+    (!fs !fs-ro !exec)
+    (if (null units) ""
+      (let* ((unit (car (car units))) (header (cdr (car units))) (facts (ap/internal-facts unit target))
+             (miss (unpinned-fn (s/split-lines (read-file header)) (string-join facts "")))
+             (bad (if (equal miss "") (judge-facts argv flags (list header) facts (cat dir "/facts_" unit))
+                    (cat "no pin for " miss))))
+        (if (equal bad "") (header-errors argv flags (cdr units) target dir) (cat unit ": " bad)))))
+
+  ;; Run the builds in order, up to the first that fails.
+  (def- build-all ((cmds (list (list str)))) -> (vec any) !exec
+    (if (null cmds) (vec 0 "" "")
+      (let ((r (sh/exec-cmd (car cmds) ""))) (if (fx= (at r 0) 0) (build-all (cdr cmds)) r))))
+
+  ;; The Whisper source with the one exported parameter name a C header can spell, written to scratch. The
+  ;; production file stays untouched because its hash sits in a proof pin, and raw-len occurs only as that
+  ;; parameter and the matching one of its helper, so the copy differs in identifiers alone.
+  (def- whisper-src ((stem str)) -> str (!fs !fs-ro)
+    (let ((out (cat stem "_whisper.als")))
+      (write-file out (s/replace-all (read-file "ext/ml_mobile/ampk_whisper_s.als") "raw-len" "raw_len"))
+      out))
+
+  ;; A scratch root holding the production text-host build script, its call source, and the host source with
+  ;; spellable names for the two parameters Wasm32 doesn't use, or nil when it can't be made. The script reads
+  ;; its sources and calls build/alien by relative path, so it has to run in a root of its own. Everything but
+  ;; those two identifiers is the production text byte for byte, and a source the script starts reading later
+  ;; won't be here, which fails the build instead of quietly checking less.
+  (def- text-host-root ((stem str)) -> (? str) (!fs !fs-ro !exec)
+    (let* ((root (cat stem "_text-root")) (text (cat root "/ext/ml_mobile/text")))
+      (if (and (sh/mkdir-p text) (sh/mkdir-p (cat root "/build")) (sh/cp-file "build/alien" (cat root "/build/alien")))
+        (progn
+          (write-file (cat text "/build_text_host.aln") (read-file "ext/ml_mobile/text/build_text_host.aln"))
+          (write-file (cat text "/ampk_text_call_s.als") (read-file "ext/ml_mobile/text/ampk_text_call_s.als"))
+          (write-file (cat text "/ampk_text_host_s.als")
+            (s/replace-all (s/replace-all (read-file "ext/ml_mobile/text/ampk_text_host_s.als")
+                                          "((_m (ptr TextModel))" "((m (ptr TextModel))")
+                           "(_dyn i32)" "(dyn i32)"))
+          root)
+        nil)))
+
+  ;; A command that fails silently must still fail the check. Both paths that turn a run into an error string
+  ;; get one: the build runner of the internal leaves and the Clang helper every table goes through.
+  (def- check-exit-status ((dir str)) -> i64 (!io !fs !exec)
+    (let* ((silent (build-all (list (list "sh" "-c" "exit 4"))))
+           (clang (judge-facts (list "sh" "-c" "exit 3" "sh") nil nil (list (fact/expr "1")) (cat dir "/exit_status"))))
+      (if (and (fx= (at silent 0) 4) (equal (at silent 1) "") (equal (at silent 2) "")
+               (s/contains (failed-run silent) "exited 4") (s/contains clang "exited 3"))
+        (progn (print "[PASS] abi pins exit status: a command that exits nonzero with no output fails the check") 0)
+        (progn (print-err (cat "[FAIL] abi pins exit status: build " (failed-run silent) ", clang " clang)) 1))))
+
+  ;; Every prototype that no public header declares, for one target: the text operators with their kernel calls
+  ;; and dispatch, the floating-point bracket, the CPU tier choice, the speech operators and the Whisper grammar,
+  ;; plus the native pool where there is one. Each header comes from the production build of its unit, with a
+  ;; scratch copy only where an exported parameter name isn't one C can spell, since the definitions are the
+  ;; only side left once the internal C headers go. AArch64 detection is still C, so the cpu
+  ;; unit simply doesn't export it there.
+  (def- check-internal-leaves ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label (cat "abi pins internal leaves " c-target)) (stem (cat dir "/leaves_" c-target)))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((wasm (equal c-target "wasm32"))
+               (h (lambda ((u str)) -> str (cat stem "_" u ".h")))
+               (direct (lambda ((u str) (src str) (cap str)) -> (list str)
+                         (list "build/alien" "--alien-s" cap "--target" tgt "--hidden" "-Os" "--verify-ir" "--file" src
+                               "--emit-header" (h u) "--out-obj" (cat stem "_" u ".o"))))
+               (script (lambda ((u str) (scr str) (out str)) -> (list str)
+                         (list "build/alien-run" "--lib-dir" "lib" scr tgt (cat stem "_" out ".o") "--emit-header" (h u))))
+               (fenv (cat "ext/ml_mobile/runtime/ampk_fenv_" (cond (wasm "wasm") ((equal c-target "a64") "a64") (t "x64")) "_s.als"))
+               (root (text-host-root stem))
+               (b0 (if (null root) (vec 1 "" "cannot make the scratch root for the text host build")
+                     (build-all
+                    (append
+                      (list (script "text" "ext/ml_mobile/text/build_text.aln" "text")
+                            (script "text-call" "ext/ml_mobile/text/build_text_host.aln" "call")
+                            (direct "fenv" fenv "--allow-fp-simd")
+                            (direct "fenv-call" "ext/ml_mobile/runtime/ampk_fenv_call_s.als" "--allow-extern-c")
+                            (script "cpu" "ext/ml_mobile/runtime/build_cpu.aln" "cpu")
+                            (direct "speech" "ext/ml_mobile/ampk_ops_speech_s.als" "--allow-fp-simd")
+                            (direct "whisper" (whisper-src stem) "--allow-fp-simd"))
+                      (if wasm nil
+                        (list (script "pool" "ext/ml_mobile/runtime/build_pool.aln" "pool")
+                              (script "pool-host" "ext/ml_mobile/runtime/build_pool_host.aln" "pool-host")))))))
+               (b (if (fx= (at b0 0) 0)
+                    (sh/exec-in-dir root nil (list (absolute "build/alien-run") "--lib-dir" (absolute "lib")
+                                                   "ext/ml_mobile/text/build_text_host.aln" tgt (cat stem "_host.o")
+                                                   "--emit-header" (h "text-host")) "")
+                    b0))
+               (units (append (list (cons "text" (h "text")) (cons "text-call" (h "text-call"))
+                                    (cons "text-host" (h "text-host")) (cons "fenv" (h "fenv"))
+                                    (cons "fenv-call" (h "fenv-call")) (cons "cpu" (h "cpu"))
+                                    (cons "speech" (h "speech")) (cons "whisper" (h "whisper")))
+                              (if wasm nil (list (cons "pool" (h "pool")) (cons "pool-host" (h "pool-host"))))))
+               (errs (if (fx= (at b 0) 0)
+                       (header-errors (compiler-argv cc c-target)
+                                      (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "") units c-target dir)
+                       (failed-run b))))
+          (if (equal errs "")
+            (progn (print (cat "[PASS] " label ": every exported prototype has the pinned type, with nothing left unpinned")) 0)
             (progn (print-err (cat "[FAIL] " label ": " errs)) 1))))))
 
   ;; The source text of the top-level form that starts at i.
@@ -896,18 +1017,23 @@
               (h/worker-job exe root "core-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins runtime core host:")
               (h/worker-job exe root "core-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins runtime core ios:")
               (h/worker-job exe root "core-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins runtime core wasm32:")
+              (h/worker-job exe root "leaves-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins internal leaves host:")
+              (h/worker-job exe root "leaves-a64" (list (or cl "") "aarch64-none" "a64") 1 1 "abi pins internal leaves a64:")
+              (h/worker-job exe root "leaves-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins internal leaves wasm32:")
               (h/worker-job exe root "pool-wasm" (list (or wcl "")) 1 1 "abi pins pool wasm32:")
               (h/worker-job exe root "scalar-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins scalar leaf host:")
               (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
               (h/worker-job exe root "scalar-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins scalar leaf wasm32:")
               (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
-              (h/worker-job exe root "consumers" nil 1 1 "abi pins consumers:"))
+              (h/worker-job exe root "consumers" nil 1 1 "abi pins consumers:")
+              (h/worker-job exe root "exit-status" nil 1 1 "abi pins exit status:"))
         (append (bridge-specs exe root) (probe-specs (jobs root t t nil) exe root jni-dir 0)))))
 
   ;; Resolve one model, bridge or header probe and publish its verdict after the compiler checks.
   (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((r (cond
                ((and (equal id "consumers") (null args)) (check-consumers))
+               ((and (equal id "exit-status") (null args)) (check-exit-status dir))
                ((and (equal id "harness-jobs") (fx= (len args) 1))
                 (check-harness-jobs dir (car args)))
                ((and (member id (list "abi-host" "abi-a64" "abi-ios" "abi-macos" "abi-wasm32")) (fx= (len args) 3))
@@ -926,6 +1052,8 @@
                 (check-open-steps dir (if (equal (car args) "") nil (car args))))
                ((and (equal id "pool-host") (fx= (len args) 1))
                 (check-pool-host (absolute dir) (if (equal (car args) "") nil (car args))))
+               ((and (member id (list "leaves-host" "leaves-a64" "leaves-wasm32")) (fx= (len args) 3))
+                (check-internal-leaves (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "pool-wasm") (fx= (len args) 1))
                 (check-pool-wasm (absolute dir) (if (equal (car args) "") nil (car args))))
                ((and (equal id "sdkroot") (fx= (len args) 1))
