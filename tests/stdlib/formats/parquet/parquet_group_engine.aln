@@ -11,6 +11,7 @@
   (export run-parquet-shared run-parquet-oracle-shared)
 
   (import sh :as sh)
+  (import stdlib.pkg_compile_env :as ce)
   (import str :as s)
   (import testkit :as tk)
 
@@ -110,7 +111,7 @@
     (if (sh/file-p (pq-status-path root key))
       (vec 0 "" "")
       (let* ((_d (sh/exec-cmd (list "/bin/rm" "-f" "--" bin) ""))
-             (res (sh/exec-in-dir repo nil argv ""))
+             (res (ce/exec-compile repo nil argv ""))
              (ok (and (fx= (at res 0) 0) (sh/file-p bin))))
         (if ok nil (sh/exec-cmd (list "/bin/rm" "-f" "--" bin) ""))
         (pq-write-status root key ok key
@@ -202,7 +203,7 @@
   (def- pq-run-gates ((repo str) (alien str) (gates (list (list str)))) -> str (!io !exec)
     (if (null gates) ""
       (let* ((gate (car gates))
-             (res (sh/exec-in-dir repo nil
+             (res (ce/exec-compile repo nil
                     (list alien "--check-only" "--strict-types" "--caps" (nth 1 gate)
                           "--lib-dir" "lib" "--file" (nth 0 gate)) "")))
         (if (fx= (at res 0) 0)
@@ -321,7 +322,7 @@
              (tool (sh/path-join root "opt_targets"))
              (_w (write-file report (at res 1)))
              (_d (sh/exec-cmd (list "/bin/rm" "-f" "--" tool) ""))
-             (b (sh/exec-in-dir repo nil
+             (b (ce/exec-compile repo nil
                   (list alien "--lib-dir" "lib" "--file" "tests/tooling/pkg_run/opt_targets.aln"
                         "--bin" tool) ""))
              (v (cond ((not (fx= (at b 0) 0)) b)
@@ -359,7 +360,7 @@
       (if fold
         (pq-build-line root "o2" desc tally)
         (pq-check desc
-          (sh/exec-in-dir repo nil
+          (ce/exec-compile repo nil
             (append (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes"
                           "--fail-on-opt-fallback")
                     (append (pq-selector-flags (pq-opt-fns))
@@ -471,13 +472,13 @@
     (!io !fs !exec)
     (let* ((root (sh/path-join tmp "parquet_group")) (_p (pq-prepare repo alien root))
            (t1 (pq-check "parquet_write compiles with --caps none --strict-types -O2"
-                 (sh/exec-in-dir repo nil
+                 (ce/exec-compile repo nil
                    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
                          "--file" "lib/data/parquet_write.aln" "--bin" (sh/path-join root "parquet_core")) "")
                  nil nil tally))
            (t2 (pq-hot repo alien root (pq-fold-x86-p) t1))
            (t3 (pq-check "data.parquet_dump compiles with --caps none --strict-types --check-only"
-                 (sh/exec-in-dir repo nil
+                 (ce/exec-compile repo nil
                    (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib"
                          "--file" "lib/data/parquet_dump.aln" "--check-only") "")
                  nil nil t2))

@@ -1,0 +1,133 @@
+;;; tests/tooling/pkg_run/compile_env_test.aln -- A parallel package run caps only its compiles.
+;;;
+;;; Usage, from the checkout root: build/alien-run --lib-dir lib tests/tooling/pkg_run/compile_env_test.aln
+;;; Each case runs a copy of tests/run_pkg_test.aln whose graph and semver_checked sections are a small
+;;; probe, so the real parallel dispatch, job environment and build helpers carry the thread share. A
+;;; recording compiler logs the pool limit it got and writes a program that logs its own. The expected
+;;; share comes from this host's CPU count, so four jobs expect one thread on a four-CPU CI runner.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replaces the only occurrence of from in src, or raises: a copy without the probe must not pass.
+(def- swap ((src str) (from str) (to str)) -> str
+  (let ((i (s/index-of src from)))
+    (if (or (fx< i 0) (fx>= (s/index-of (sub src (fx+ i 1) (len src)) from) 0))
+      (error (cat "compile_env_test: not exactly one occurrence of " from))
+      (cat (sub src 0 i) to (sub src (fx+ i (len from)) (len src))))))
+
+;; The probe both sections run: a build through the shared helpers, the program it wrote, a check-only
+;; compile, a refusal-style compile, a timed compile, two calls that run a program, and a compile that
+;; chose its own limit.
+(def- probe () -> str
+  (cat "(def- probe-section (repo alien tmp tally) (!io !fs !exec)\n"
+       "  (let* ((bin (sh/path-join tmp \"probe\"))\n"
+       "         (t1 (run-marker-check repo \"probe compile\" (list alien \"--lib-dir\" \"lib\" \"--file\" \"lib/str.aln\" \"--bin\" bin) nil nil tally))\n"
+       "         (t2 (run-marker-check repo \"probe program\" (list bin \"--call\" \"main\") nil \"PROBE_OK\" t1))\n"
+       "         (t3 (run-marker-check repo \"probe check\" (list alien \"--check-only\" \"--lib-dir\" \"lib\" \"--file\" \"lib/str.aln\") nil nil t2))\n"
+       "         (t4 (check-exec-result \"probe refusal\" (ce/exec-compile repo nil (list alien \"--check-only\" \"--lib-dir\" \"lib\" \"--file\" \"lib/refusal.aln\") \"\") nil nil t3))\n"
+       "         (t5 (check-exec-result \"probe timed\" (exec-build-timeout 60 nil (list alien \"--check-only\" \"--lib-dir\" \"lib\" \"--file\" \"lib/timed.aln\") \"\") nil nil t4))\n"
+       "         (t6 (run-marker-check repo \"probe run\" (list alien \"--lib-dir\" \"lib\" \"--file\" \"lib/str.aln\" \"--run\" \"main\") nil \"PROBE_OK\" t5))\n"
+       "         (t7 (run-marker-check repo \"probe build and run\" (list alien \"--lib-dir\" \"lib\" \"--file\" \"lib/str.aln\" \"--bin\" (cat bin \"2\") \"--run\" \"main\") nil \"PROBE_OK\" t6)))\n"
+       "    (run-marker-check repo \"probe explicit\" (list alien \"--check-only\" \"--lib-dir\" \"lib\" \"--file\" \"lib/explicit.aln\")\n"
+       "      (list (cons \"ALIEN_POOL_MAX_WORKERS\" \"7\")) nil t7)))\n"
+       "(def- run-selected ("))
+
+;; The runner with the probe in both sections. A fault, when one is named, goes into the same copy.
+(def- runner-copy ((src str) (fault str)) -> str
+  (let ((copy (swap (swap (swap src "(sec \"graph\" run-graph)" "(sec \"graph\" probe-section)")
+                          "(sec \"semver_checked\" run-semver-checked)" "(sec \"semver_checked\" probe-section)")
+                    "(def- run-selected (" (probe))))
+    (if (equal fault "") copy (swap copy "(cons \"ALIEN_PKG_THREADS\" threads)" fault))))
+
+;; The recording compiler. It logs its pool limit and its arguments, writes a program that logs its own
+;; limit when the call names an output, and prints the probe marker either way.
+(def- compiler ((log str)) -> str
+  (cat "#!/bin/sh\n"
+       "printf 'alien pool=%s %s\\n' \"${ALIEN_POOL_MAX_WORKERS-unset}\" \"$*\" >> " log "\n"
+       "o=; p=\n"
+       "for a in \"$@\"; do case $p in --bin) o=$a;; esac; p=$a; done\n"
+       "if [ -n \"$o\" ]; then\n"
+       "  printf '%s\\n' '#!/bin/sh' \"printf 'program pool=%s %s\\\\n' \\\"\\${ALIEN_POOL_MAX_WORKERS-unset}\\\" \\\"\\$*\\\" >> " log "\" 'echo PROBE_OK' > \"$o\"\n"
+       "  chmod +x \"$o\"\n"
+       "fi\n"
+       "echo PROBE_OK\n"))
+
+;; Runs the copy in dir with jobs jobs and the pool variables of env, and returns (exit-code output log).
+(def- run-case ((dir str) (copy str) (alien str) (jobs str) env) -> (tuple i64 str str) (!io !fs !fs-ro !exec)
+  (let* ((log (sh/path-join dir "log"))
+         (_ (write-file log ""))
+         (_ (write-file (sh/path-join dir "runner.aln") copy))
+         (r (sh/exec-timeout 180
+              (append (list (cons "ALIEN_BIN" alien) (cons "ALIEN_PKG_FAST" nil)) env)
+              (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" (sh/path-join dir "runner.aln")
+                    "--jobs" jobs "graph" "semver_checked") "")))
+    (vec (at r 0) (cat (at r 1) (at r 2)) (read-file log))))
+
+;; The pool limit of one log line.
+(def- pool-of ((line str)) -> str
+  (let ((fields (s/split-char line " ")))
+    (if (fx>= (len fields) 2) (nth 1 fields) "")))
+
+;; One log line against the limits a case wants: a program and a call that runs one take other, the
+;; compile that chose seven takes seven, and every other compiler call takes compile.
+(def- line-ok-p ((line str) (compile str) (other str)) -> bool
+  (equal (pool-of line)
+         (cond ((s/contains line "lib/explicit.aln") "pool=7")
+               ((or (s/starts-with line "program ") (s/contains line " --run ")) other)
+               (t compile))))
+
+;; The lines of log that don't hold, counting a missing call as one of them. Two sections make eight
+;; calls each, so a section the dispatch lost can't leave a log that happens to look right.
+(def- log-faults ((lines (list str)) (compile str) (other str) (bad i64)) -> i64
+  (cond ((null lines) bad)
+        ((equal (car lines) "") (log-faults (cdr lines) compile other bad))
+        (t (log-faults (cdr lines) compile other
+             (if (line-ok-p (car lines) compile other) bad (fx+ bad 1))))))
+
+;; Prints one case and returns its failure count. The runner has to exit 0 with all 16 calls logged.
+(def- chk ((label str) (compile str) (other str) (seen (tuple i64 str str))) -> i64 !io
+  (let* ((lines (s/split-lines (at seen 2)))
+         (calls (len lines))
+         (bad (log-faults lines compile other 0))
+         (ok (and (fx= (at seen 0) 0) (fx= calls 16) (fx= bad 0))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label
+                (if ok "" (cat ": exit " (str (at seen 0)) ", " (str calls) " calls, " (str bad)
+                               " with the wrong limit\n" (at seen 2) (at seen 1)))))
+    (if ok 0 1)))
+
+;; The share jobs sections get on this host, as a log field.
+(def- share ((jobs i64)) -> str (!fs-ro !exec)
+  (let ((n (fx/ (sh/nproc) jobs))) (cat "pool=" (str (if (fx< n 1) 1 n)))))
+
+;; An environment with no pool variables at all, which is how CI starts the runner.
+(def- plain-env () -> (list any)
+  (list (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_PKG_THREADS" nil) (cons "ALIEN_PKG_COMPILER" nil)))
+
+;; All cases in the private directory dir. Returns the number of failures.
+(def- cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (read-file "tests/run_pkg_test.aln"))
+         (alien (sh/path-join dir "recording-alien"))
+         (_ (and (write-file alien (compiler (sh/path-join dir "log"))) (sh/chmod "0755" alien)))
+         (copy (runner-copy src ""))
+         (planted (runner-copy src "(cons \"ALIEN_PKG_THREADS\" nil)")))
+    (fx+ (chk "four jobs give a compile its share and a program none" (share 4) "pool=unset"
+              (run-case dir copy alien "4" (plain-env)))
+    (fx+ (chk "two jobs give a compile the larger share" (share 2) "pool=unset"
+              (run-case dir copy alien "2" (plain-env)))
+    (fx+ (chk "a pool limit the caller set wins over the share" "pool=1" "pool=1"
+              (run-case dir copy alien "2" (list (cons "ALIEN_POOL_MAX_WORKERS" "1")
+                                                 (cons "ALIEN_PKG_THREADS" nil) (cons "ALIEN_PKG_COMPILER" nil))))
+    (fx+ (chk "a serial run caps nothing, even with a share in its environment" "pool=unset" "pool=unset"
+              (run-case dir copy alien "1" (list (cons "ALIEN_POOL_MAX_WORKERS" nil)
+                                                 (cons "ALIEN_PKG_THREADS" "1") (cons "ALIEN_PKG_COMPILER" alien))))
+         (let ((seen (run-case dir planted alien "4" (plain-env))))
+           (if (fx> (log-faults (s/split-lines (at seen 2)) (share 4) "pool=unset" 0) 0)
+             (progn (print "[PASS] a job environment without the share doesn't pass") 0)
+             (progn (print (cat "[FAIL] the planted fault went unnoticed\n" (at seen 2))) 1)))))))))
+
+;; Entry point: 0 when every case holds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (sh/with-temp-dir "compile_env_test" cases)))
+    (print (if (fx= fails 0) "COMPILE_ENV_OK" (cat "[FAIL] compile_env_test: " (str fails) " check(s)")))
+    (if (fx= fails 0) 0 1)))

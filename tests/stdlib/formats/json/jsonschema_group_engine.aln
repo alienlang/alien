@@ -12,6 +12,7 @@
     run-jsonschema-group-regress)
 
   (import sh :as sh)
+  (import stdlib.pkg_compile_env :as ce)
   (import str :as s)
   (import sjson :as sj)
 
@@ -134,7 +135,7 @@
     -> (tuple str bool str) (!io !fs !exec)
     (let* ((bin (sh/path-join root (cat key opt)))
            (gone (fx= (at (sh/exec-cmd (list "/bin/rm" "-f" bin) "") 0) 0))
-           (res (sh/exec-in-dir repo nil
+           (res (ce/exec-compile repo nil
                   (append (list alien opt "--strict-types" "--caps" caps) (append extra
                     (list "--lib-dir" root "--lib-dir" "lib"
                           "--file" (sh/path-join root "host.aln") "--bin" bin))) ""))
@@ -235,7 +236,7 @@
 
   ;; The discovered flags of one module file (fail-closed if unreadable or empty).
   (def- js-discovered-one (repo alien file) (!exec)
-    (let* ((r (sh/exec-in-dir repo nil
+    (let* ((r (ce/exec-compile repo nil
               (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
                     "--lib-dir" "lib" "--file" file) ""))
            (notes (if (fx= (at r 0) 0) (js-report-notes (at r 1)) nil))
@@ -297,7 +298,7 @@
 
   ;; Silent explicit x86-64 check-only gate on non-x86 hosts (base-identical flags, no new line).
   (def- js-x86-check ((repo str) (alien str) (root str)) -> (pair bool str) (!io !exec)
-    (let* ((res (sh/exec-in-dir repo nil
+    (let* ((res (ce/exec-compile repo nil
                (append (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only") (js-o2opt-flags repo alien) (list "--lib-dir" root "--lib-dir" "lib" "--file" (sh/path-join root "host.aln"))) ""))
            (rc (at res 0))
            (out (cat (at res 1) (at res 2)))

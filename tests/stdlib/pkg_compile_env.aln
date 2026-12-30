@@ -1,0 +1,60 @@
+;;; tests/stdlib/pkg_compile_env.aln -- The compiler thread share of tests/run_pkg_test.aln.
+;;;
+;;; A parallel run of the package runner puts the share of one section in ALIEN_PKG_THREADS and the
+;;; compiler it resolved in ALIEN_PKG_COMPILER. The helpers that compile read the two variables and
+;;; set ALIEN_POOL_MAX_WORKERS on a call that only compiles, so four compiles beside each other do
+;;; not each start a thread per CPU. A call that runs a program never gets the variable, and neither
+;;; does a built program. The runner's group engines import this module because they build their
+;;; shared binaries themselves, and it lives with them under tests/stdlib because the make-test
+;;; coverage gate archives only lib, the runner and that tree when it lists the sections.
+
+(module stdlib.pkg_compile_env
+  (export compiler-pool-limit compile-env exec-compile)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; The pool limit includes the calling thread. Divide the CPUs among the sections that run beside
+  ;; each other rather than giving every compiler the whole machine. A value the caller set wins, and
+  ;; a serial run stays as it was. This copies compiler-pool-limit in the audio_rt runner.
+  (def compiler-pool-limit ((active i64)) -> (? str) (!fs-ro !exec)
+    (let ((v (sh/getenv "ALIEN_POOL_MAX_WORKERS")))
+      (if (or (not (null v)) (fx<= active 1)) nil
+        (let ((share (fx/ (sh/nproc) active)))
+          (str (if (fx< share 1) 1 share))))))
+
+  ;; True when argv holds one of the flags.
+  (def- any-flag-p ((flags (list str)) (argv (list str))) -> bool
+    (and (pairp flags) (or (if (member (car flags) argv) t nil) (any-flag-p (cdr flags) argv))))
+
+  ;; True when argv starts the compiler the runner resolved and only compiles. Anything that runs a
+  ;; program, --run included, is not a compile of this kind: the program reads the same variable and
+  ;; the suites that test the pool would get weaker. A built program, qemu, node and the other tools
+  ;; a section starts never match, because they are not that compiler.
+  (def- compile-only-p ((argv (list str))) -> bool !exec
+    (let ((alien (sh/getenv "ALIEN_PKG_COMPILER")))
+      (and (stringp alien) (fx> (len alien) 0) (pairp argv) (equal (car argv) alien)
+           (any-flag-p (list "--bin" "--out-elf" "--out-obj" "--check-only" "--emit-air-l" "--emit-air" "--out" "--link-exe") argv)
+           (not (any-flag-p (list "--run" "--call" "--eval-fast") argv)))))
+
+  ;; True when env already names ALIEN_POOL_MAX_WORKERS, to a value or to nil. A call that chose its
+  ;; own limit, or asked for none, keeps that choice.
+  (def- names-pool-p (env) -> bool
+    (and (pairp env)
+         (or (and (pairp (car env)) (equal (car (car env)) "ALIEN_POOL_MAX_WORKERS"))
+             (names-pool-p (cdr env)))))
+
+  ;; env with the section's thread share added when argv only compiles, and env itself otherwise. A
+  ;; share the runner didn't write, one that isn't a small count, and an ALIEN_POOL_MAX_WORKERS the
+  ;; caller set all leave the call as it was.
+  (def compile-env (env argv) !exec
+    (let* ((threads (sh/getenv "ALIEN_PKG_THREADS"))
+           (n (if (and (stringp threads) (fx<= (len threads) 3) (s/digits-p threads)) (s/parse-uint threads) nil)))
+      (if (and (not (null n)) (fx>= n 1) (fx<= n 256) (null (sh/getenv "ALIEN_POOL_MAX_WORKERS"))
+               (not (names-pool-p env)) (pairp argv) (compile-only-p argv))
+        (cons (cons "ALIEN_POOL_MAX_WORKERS" threads) env)
+        env)))
+
+  ;; sh/exec-in-dir for a compiler call, with the section's thread share.
+  (def exec-compile (repo env argv input) !exec
+    (sh/exec-in-dir repo (compile-env env argv) argv input)))

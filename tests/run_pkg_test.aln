@@ -3,7 +3,9 @@
 ;;; Usage: tests/run_pkg_test.aln [all|<section> ...]  (default: all)
 ;;;   Leading flags include --jobs N, --shard K N and repeatable --exclude SECTION. Exclusions apply
 ;;;   after sharding and select the same expanded sections at every job count. Use --list-sections
-;;;   to print the resulting section names, one per line, without running tests.
+;;;   to print the resulting section names, one per line, without running tests. A parallel run gives a
+;;;   call that only compiles its section's share of the CPUs (tests/stdlib/pkg_compile_env.aln); a
+;;;   program, and a call that runs one, keeps the pool the caller gave it.
 ;;;   Run 'tests/run_pkg_test.aln --help' or see valid-sections for all core sections.
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
@@ -793,6 +795,7 @@
 (import sh :as sh)
 (import shard_plan :as sp)
 (import testkit :as tk)
+(import stdlib.pkg_compile_env :as ce)
 (import stdlib.formats.markup.html5_group_engine :as hge)
 (import stdlib.formats.json.jsonschema_group_engine :as jse)
 (import stdlib.media.gif_group_engine :as gge)
@@ -928,8 +931,9 @@
 
 ;; sh/exec-in-dir and sh/exec-timeout for a compiler call (see fresh-build). A new builder has to use one of them: nothing reads
 ;; the source for one that doesn't. The exception is a check that wants a refusal, because it needs the compiler's own exit code.
-(def- exec-build (repo-dir env-pairs argv input) !exec (sh/exec-in-dir repo-dir env-pairs (fresh-build argv) input))
-(def- exec-build-timeout ((secs i64) env-pairs argv input) !exec (sh/exec-timeout secs env-pairs (fresh-build argv) input))
+;; A call that only compiles also gets this section's thread share (ce/compile-env). The runs that share these helpers don't.
+(def- exec-build (repo-dir env-pairs argv input) !exec (sh/exec-in-dir repo-dir (ce/compile-env env-pairs argv) (fresh-build argv) input))
+(def- exec-build-timeout ((secs i64) env-pairs argv input) !exec (sh/exec-timeout secs (ce/compile-env env-pairs argv) (fresh-build argv) input))
 
 ;; Scans from pos to the next ASCII space/tab or end of line ln.
 (def- line-token-end ((ln str) (pos i64) (n i64)) -> i64
@@ -1071,7 +1075,7 @@
 (def- module-opt-flags (repo-dir alien tmp-dir files) (!io !fs !fs-ro !exec !try)
   (if (null files) nil
     (let* ((file (car files))
-           (r (sh/exec-in-dir repo-dir nil
+           (r (exec-build repo-dir nil
                 (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
                       "--lib-dir" "lib" "--file" file) ""))
            (sel (if (fx= (at r 0) 0) (opt-report-tool repo-dir alien tmp-dir "selectors" (at r 1)) r)))
@@ -1114,7 +1118,7 @@
 ;; @opt-hot loop is present and active in target_status, so swapping files or moving markers cannot bypass the gate.
 (def- run-opt-hot-names ((repo-dir str) (alien str) (label str) (file str) (target str) (names (list str))
                          (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((res (sh/exec-in-dir repo-dir nil
+  (let* ((res (exec-build repo-dir nil
                 (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
                       "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file) ""))
          (miss (opt-hot-missing (at res 1) names))
@@ -1147,7 +1151,7 @@
 ;; functions, and marker must be in that report, which guards the annotations.
 (def- run-opt-fallback-dual-pinned ((repo-dir str) (alien str) (tmp-dir str) (label str) (file str) (x64-fns str) (a64-fns str)
                                     (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let* ((r (sh/exec-in-dir repo-dir nil
+  (let* ((r (exec-build repo-dir nil
               (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json" "--lib-dir" "lib" "--file" file) ""))
          (sel (if (fx= (at r 0) 0) (opt-report-tool repo-dir alien tmp-dir "selectors" (at r 1)) r))
          (hot (if (fx= (at sel 0) 0) (selector-flags (s/split-str (s/rstrip-nl (at sel 1)) "\n")) nil)))
@@ -1164,17 +1168,17 @@
          (fns "text.textidx_sais/build-phi,text.textidx_sais/classify-u8,text.textidx_sais/encode,text.textidx_sais/fill-i32-loop,text.textidx_sais/textidx-sort-positions")
          (checked (run-opt-fallback-dual-pinned repo alien tmp "text.textidx_sais (25 @opt-hot)" "lib/text/textidx_sais.aln"
                     fns fns "\"targets\":[\"text.textidx_sais/build-phi\",\"text.textidx_sais/classify-u8\"" tally))
-         (rx (sh/exec-in-dir repo nil
+         (rx (exec-build repo nil
                (list alien "-O2" "--no-shake" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only"
                      "--opt-notes" "--json" "--fail-on-opt-fallback" "--opt-notes-fn" fn-name "--opt-notes-pass" "loop_vec"
                      "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
-         (ra (sh/exec-in-dir repo nil
+         (ra (exec-build repo nil
                (list alien "-O2" "--no-shake" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
                      "--opt-notes" "--json" "--fail-on-opt-fallback" "--opt-notes-fn" fn-name "--opt-notes-pass" "loop_vec"
                      "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
          (ox (at rx 1)) (sx (string-find ox "\"notes\":[" 0))
          (oa (at ra 1)) (sa (string-find oa "\"notes\":[" 0))
-         (rm (sh/exec-in-dir repo nil (list alien "-O2" "--no-shake" "--strict-types" "--caps" "none" "--emit-air-l"
+         (rm (exec-build repo nil (list alien "-O2" "--no-shake" "--strict-types" "--caps" "none" "--emit-air-l"
                                             "--lib-dir" "lib" "--file" "lib/text/textidx_sais.aln") ""))
          (air (at rm 1)) (st (string-find air "(func text.textidx_sais/fill-i32-loop " 0))
          (en (if (fx>= st 0) (string-find air "(func " (fx+ st 1)) -1))
@@ -1664,12 +1668,13 @@
   (run-wasm32-compact-impl repo-dir alien tmp-dir name file extra-flags marker t tally))
 
 ;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle. It
-;; calls the compiler without exec-build, whose exit 1 for a missing output would look like a refusal.
+;; calls the compiler without exec-build, whose exit 1 for a missing output would look like a refusal. The thread
+;; share still applies, because ce/exec-compile only adds the environment.
 (def run-reject-check (repo-dir alien tmp-dir name desc src err-needle tally) (!io !fs !exec)
   (let* ((path (sh/path-join tmp-dir name))
          (_w (write-file path src))
          (out-bin (sh/path-join tmp-dir (cat name ".bin")))
-         (res (sh/exec-in-dir repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" path "--bin" out-bin) ""))
+         (res (ce/exec-compile repo-dir nil (list alien "-O1" "--lib-dir" "lib" "--file" path "--bin" out-bin) ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
@@ -4108,7 +4113,7 @@
 (def- run-crypto-strict-reject ((repo-dir str) (alien str) (tmp-dir str) (name str) (desc str) (src str) (err-needle str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((path (sh/path-join tmp-dir name))
          (_w (write-file path src))
-         (res (sh/exec-in-dir repo-dir nil (list alien "-O1" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" path) ""))
+         (res (ce/exec-compile repo-dir nil (list alien "-O1" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" path) ""))
          (rc (at res 0))
          (out (cat (at res 1) (at res 2)))
          (p-cnt (car tally))
@@ -9905,6 +9910,8 @@
     (rt run-startup-faults)
     (r run-line-check "no build passes on the binary of an earlier one"
       ("build/alien-run" "--lib-dir" "lib" "tests/tooling/pkg_run/stale_build_test.aln") nil "STALE_BUILD_OK")
+    (r run-line-check "a parallel run caps only its compiles"
+      ("build/alien-run" "--lib-dir" "lib" "tests/tooling/pkg_run/compile_env_test.aln") nil "COMPILE_ENV_OK")
     (r run-alone-test)
     (ra run-modes "best_within repeats a timed check only over its limit" "tests/core/best_within_test.aln" ("--caps" "io,fs,fs-ro,exec,try")
       "BEST_WITHIN_OK" (o1 o2 o2gc))
@@ -13321,12 +13328,19 @@
     sums))
 
 ;; Run the expanded sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
-;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed.
+;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed. The job environment carries
+;; each section's compiler thread share and the compiler this run resolved, or neither when the caller set a pool
+;; limit of their own or the compiler can't be found here. The helpers that compile apply the share; nothing else
+;; in a section reads the two variables.
 (def- run-parallel-sections ((sections (list str)) (excl (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (expanded (expand-sections-loop sections (map) nil))
          (alone (or (sh/mktemp-dir "pkg_alone") ""))
-         (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0")) (cons "ALIEN_PKG_ALONE_DIR" alone)))
+         (repo (resolve-repo-dir))
+         (alien (if (null repo) nil (resolve-alien-bin repo)))
+         (threads (if (null alien) nil (ce/compiler-pool-limit jobs)))
+         (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0")) (cons "ALIEN_PKG_ALONE_DIR" alone)
+                    (cons "ALIEN_PKG_THREADS" threads) (cons "ALIEN_PKG_COMPILER" (if (null threads) nil alien))))
          (cwd (or (sh/cwd) "."))
          (step-dir (or (sh/mktemp-dir "pkg_steps") ""))
          (job-list (build-par-jobs (car (sys-argv)) env cwd step-dir (section-timeout-s) expanded excl cmap nil))
@@ -13364,7 +13378,8 @@
          (inner-args (if (fx> cid 0)
                        (cons "--inner-chunk" (cons (str cid) tail))
                        (cons "--inner" tail)))
-         (h (proc-spawn (cons env-bin (cons flag-env (cons "ALIEN_PKG_ALONE_DIR=" (cons (car (sys-argv)) inner-args))))))
+         (h (proc-spawn (append (list env-bin "-u" "ALIEN_PKG_THREADS" "-u" "ALIEN_PKG_COMPILER" flag-env "ALIEN_PKG_ALONE_DIR=")
+                                (cons (car (sys-argv)) inner-args))))
          (res (stream-inner h (map) -1 0))
          (rc (proc-wait h)))
     (cond

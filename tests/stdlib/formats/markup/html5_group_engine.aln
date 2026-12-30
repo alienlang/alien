@@ -10,6 +10,7 @@
     run-html5-group-r72 run-html5-group-opt)
 
   (import sh :as sh)
+  (import stdlib.pkg_compile_env :as ce)
   (import str :as s)
 
   ;; The Alien CLI flags of a test mode (mirrors mode-flags in tests/run_pkg_test.aln).
@@ -88,7 +89,7 @@
     -> (tuple str bool str) (!io !fs !exec)
     (let* ((bin (sh/path-join root (cat key opt)))
            (gone (sh/rm-rf bin))
-           (res (sh/exec-in-dir repo nil
+           (res (ce/exec-compile repo nil
                   (append (list alien opt "--strict-types" "--caps" caps) (append extra
                     (list "--lib-dir" root "--lib-dir" "lib"
                           "--file" (sh/path-join root "host.aln") "--bin" bin))) ""))
@@ -101,7 +102,7 @@
   (def- group-gates ((repo str) (alien str) (gates (list (list any)))) -> str (!io !exec)
     (if (null gates) ""
       (let* ((gate (car gates))
-             (res (sh/exec-in-dir repo nil
+             (res (ce/exec-compile repo nil
                     (list alien "--check-only" "--strict-types" "--caps" (nth 1 gate)
                           "--lib-dir" "lib" "--file" (nth 0 gate)) "")))
         (if (fx= (at res 0) 0)
@@ -303,7 +304,7 @@
   ;; The exact base x86-64 hot-kernel gate, run explicitly (non-x86_64 hosts and shimmed targets).
   (def- group-opt-x64-explicit ((repo str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64)
     (!io !exec)
-    (let ((res (sh/exec-in-dir repo nil
+    (let ((res (ce/exec-compile repo nil
                  (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none"
                        "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
                        "--opt-notes-fn" (html5-opt-fns)
@@ -322,7 +323,7 @@
                  (group-build-line (nth 1 verdict) (nth 2 verdict)
                    "html5 hot kernels (ent, PTW, dom, tok) x86-64 -O2 --opt-notes --fail-on-opt-fallback"
                    tally)))
-           (res (sh/exec-in-dir repo nil
+           (res (ce/exec-compile repo nil
                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
                         "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
                         "--opt-notes-fn" (html5-opt-fns)

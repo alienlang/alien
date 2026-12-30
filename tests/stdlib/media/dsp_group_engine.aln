@@ -17,6 +17,7 @@
   (export run-dsp-compiles run-dsp-native run-dsp-hostile run-dsp-spectral-oracle)
 
   (import sh :as sh)
+  (import stdlib.pkg_compile_env :as ce)
   (import str :as s)
   (import testkit :as tk)
 
@@ -101,7 +102,7 @@
   ;; The old binary and status go first, and the new outcome lands in the status file either way.
   (def- group-build (repo bin status argv) (!io !fs !exec)
     (let* ((_rm (group-rm (list bin status)))
-           (res (sh/exec-in-dir repo nil argv ""))
+           (res (ce/exec-compile repo nil argv ""))
            (ok (and (fx= (at res 0) 0) (sh/file-p bin)))
            (diag (cat (at res 1) (at res 2)))
            (rc (if (and (fx= (at res 0) 0) (not ok)) 1 (at res 0))))
@@ -148,7 +149,7 @@
            (b (if (sh/file-p bin)
                 (vec 0 "" "")
                 (progn (group-rm (list bin))
-                       (sh/exec-in-dir repo nil
+                       (ce/exec-compile repo nil
                          (list alien "--lib-dir" "lib" "--file" "tests/tooling/pkg_run/opt_targets.aln"
                                "--bin" bin) "")))))
       (cond ((not (fx= (at b 0) 0)) b)
@@ -190,7 +191,7 @@
   ;; output goes to the report file first, so a failure diagnostic can still show it once.
   (def- group-opt-build (repo alien tmp root name bin status argv) (!io !fs !exec)
     (let* ((_rm (group-rm (list bin status)))
-           (res (sh/exec-in-dir repo nil argv ""))
+           (res (ce/exec-compile repo nil argv ""))
            (report (sh/path-join root (cat name ".json")))
            (_w (write-file report (at res 1)))
            (ok (and (fx= (at res 0) 0) (sh/file-p bin)))
@@ -211,7 +212,7 @@
            (t1 (group-module-check repo alien "num.dsp_core" "lib/num/dsp_core.aln" tally))
            (t2 (group-module-check repo alien "num.dsp_filter" "lib/num/dsp_filter.aln" t1))
            (t3 (group-module-check repo alien "num.dsp_spectral" "lib/num/dsp_spectral.aln" t2))
-           (res (sh/exec-in-dir repo nil
+           (res (ce/exec-compile repo nil
                   (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
                         "--lib-dir" "lib" "--file" "lib/num/dsp.aln") ""))
            (t4 (group-check "num.dsp compiles with --caps none --strict-types --check-only" res nil t3))
@@ -237,7 +238,7 @@
   ;; One plain zero-caps strict module check, exactly as run-pdf-compiles runs it.
   (def- group-module-check (repo alien name file tally) (!io !exec)
     (group-check (cat name " compiles with --caps none --strict-types --check-only")
-      (sh/exec-in-dir repo nil
+      (ce/exec-compile repo nil
         (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" file "--check-only") "")
       nil tally))
 
@@ -286,7 +287,7 @@
            (fold (group-fold-x86-p))
            (gate (if fold
                    (vec 0 "" "")
-                   (sh/exec-in-dir repo nil
+                   (ce/exec-compile repo nil
                      (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none"
                            "--check-only" "--opt-notes" "--fail-on-opt-fallback"
                            "--lib-dir" "lib" "--file" "lib/num/dsp.aln") ""))))
@@ -378,7 +379,7 @@
     (let* ((root (group-root tmp))
            (_m (sh/mkdir-p root))
            (bin (sh/path-join root "hostile_o2")) (status (sh/path-join root "hostile_o2.status"))
-           (gate (sh/exec-in-dir repo nil
+           (gate (ce/exec-compile repo nil
                    (list alien "--check-only" "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
                          "--file" "tests/stdlib/media/dsp_hostile_test.aln") ""))
            (staged (if (fx= (at gate 0) 0) (group-stage-hostile repo alien root) ""))

@@ -3047,6 +3047,7 @@
       "tests/tooling/perf_guard_multicore_test.aln"
       "tests/tooling/perf_guard_tradeoff_test.aln"
       "tests/tooling/pkg_alone_test.aln"
+      "tests/tooling/pkg_run/compile_env_test.aln"
       "tests/tooling/pkg_run/stale_build_test.aln"
       "tests/tooling/pkg_test.aln"
       "tests/tooling/prop_cli_test.aln"
