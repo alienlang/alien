@@ -180,8 +180,12 @@
       (same! tally (cat what " in a list") (v1/format-v1-ok 5 (list 1 (car vals))) bad)
       (formless! tally what (cdr vals)))))
 
+;; Formats a value, or says that a field accessor raised instead of the formatter refusing it.
+(def- reply-or-raise ((v any)) -> str !try
+  (let ((r (xa-try (lambda () (v1/format-v1-ok 5 v))))) (if (eq (at r 0) 'ok) (at r 1) "raised")))
+
 ;; Vectors that carry the tag of a runtime struct but not its fields. None may reach a field accessor.
-(def- forged-structs! ((tally i64) (st rt/RtState)) -> i64 !ffi
+(def- forged-structs! ((tally i64) (st rt/RtState)) -> i64 (!ffi !try)
   (let* ((slot (cdr (rt/rt-tensor-alloc! st (rt/DT-F32) (list 2) nil))) (h (rt/tensorslot-handle slot)) (ts (at slot 0))
          (meta (string-to-symbol "__struct_io.gguf/ggufmeta")) (arr (string-to-symbol "__struct_io.gguf/ggufarray"))
          (ten (string-to-symbol "__struct_io.gguf/gguftensor")) (err (at (cdr (rt/err-val "ERR_IO" "disk")) 0))
@@ -191,12 +195,21 @@
     (same! tally "slot with the largest handle" (payload (vec ts 1152921504606846975 0 2 8 (list 2) nil 0 0 nil nil)) "1152921504606846975")
     (same! tally "whole GGUF values" (payload (map "a" (vec meta 9 (vec arr 5 (list 1 2))))) "a=9:5[1,2]")
     (same! tally "whole GGUF tensor" (payload (vec ten "x y" (list 2 3) 0 32 24)) "name=x%20y type=0 offset=32 nbytes=24 dims=2x3")
+    ;; A scalar has no dimensions to join, and the C daemon spells that case s rather than leaving the field empty.
+    (same! tally "scalar GGUF tensor spells its dimensions s"
+           (payload (vec ten "x" nil 0 32 4)) "name=x type=0 offset=32 nbytes=4 dims=s")
     (same! tally "whole error" (v1/format-v1-reply 5 "GEMM" nil (cons 'err (vec err "ERR_IO" "disk"))) "ERR 5 0 ERR_IO disk\n")
     (formless! tally "forged slot"
       (list (vec ts) (vec ts h) (vec ts h 0 2 8 (list 2) nil 0 0 nil) (vec ts h 0 2 8 (list 2) nil 0 0 nil nil nil)
             (vec ts "1 2" 0 2 8 (list 2) nil 0 0 nil nil) (vec ts -1 0 2 8 (list 2) nil 0 0 nil nil)
             (vec ts 1152921504606846976 0 2 8 (list 2) nil 0 0 nil nil)))
     (formless! tally "forged GGUF value" (list (vec meta) (vec meta 4) (vec meta 4 7 7) (vec meta "4 x=1" 7) (vec arr) (vec arr 5) (vec arr "5" (list 1))))
+    ;; The items field must be a list or nil. A scalar there isn't a one-item array, whatever it could print as.
+    (same! tally "GGUF array whose items are a scalar has no V1 form"
+           (reply-or-raise (vec arr 5 7)) "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n")
+    (same! tally "GGUF array whose items are a scalar in a list has no V1 form"
+           (reply-or-raise (list 1 (vec arr 5 7))) "ERR 5 0 ERR_INTERNAL verb result has no V1 reply form\n")
+    (same! tally "GGUF array with listed items keeps them" (payload (vec arr 5 (list 7 8))) "5[7,8]")
     (formless! tally "forged GGUF tensor"
       (list (vec ten) (vec ten "x" (list 2) 0 0) (vec ten 1 (list 2) 0 0 8) (vec ten "x" 2 0 0 8) (vec ten "x" (list "2 a=1") 0 0 8)
             (vec ten "x" (list 2) 0 0 "8 a=1")))

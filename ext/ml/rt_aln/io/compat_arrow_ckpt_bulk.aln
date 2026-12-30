@@ -122,7 +122,7 @@
   (struct ArrowGroup (row i64) (rows i64) (off i64))
   ;; One column of the loaded batch, as byte offsets into its body. nulls is set when a value a client could read
   ;; is null, so an empty null list doesn't count.
-  (struct ArrowView (data i64) (dlen i64) (strs i64) (slen i64) (list i64) (llen i64) (count i64) (nulls bool))
+  (struct ArrowView (data i64) (strs i64) (list i64) (nulls bool))
   ;; An open file. The last batch read stays loaded, because clients walk a batch in small steps.
   (struct ArrowFile (fd i64) (size i64) (end i64) (cols (map i64 ArrowCol)) (ncols i64) (groups (map i64 ArrowGroup))
                     (ngroups i64) (rows i64) (meta i64) (loaded i64) (body i64) (bbytes i64)
@@ -273,7 +273,7 @@
       ns))
 
   ;; What the module needs to know about a file. kind is its type, 32768 for a regular file, or 0 when it's missing.
-  (struct FileInfo (kind i64) (uid i64) (ino int) (dev int) (size i64))
+  (struct FileInfo (kind i64) (uid i64) (ino int) (dev int))
 
   ;; Queries a file, giving nil when the kernel can't answer. flags 256 doesn't follow a final symlink, and 4096 with
   ;; an empty name asks about fd itself. The kernel must report STATX_TYPE, STATX_MODE, STATX_UID, STATX_INO and
@@ -283,11 +283,10 @@
       (if (fx<= buf 0) nil
         (let* ((rc (cio-statx fd name flags 779 buf))
                (info (cond
-                       ((not (fx= rc 0)) (if (fx= (ffi-read-i32 (cio-errno) 0) 2) (make-fileinfo 0 0 0 0 0) nil))
+                       ((not (fx= rc 0)) (if (fx= (ffi-read-i32 (cio-errno) 0) 2) (make-fileinfo 0 0 0 0) nil))
                        ((fx= (fxand (ffi-read-u32 buf 0) 779) 779)
                         (make-fileinfo (fxand (ffi-read-u16 buf 28) 61440) (ffi-read-u32 buf 20) (ffi-read-u64 buf 32)
-                                       (+ (* (ffi-read-u32 buf 136) 4294967296) (ffi-read-u32 buf 140))
-                                       (small (ffi-read-u64 buf 40))))
+                                       (+ (* (ffi-read-u32 buf 136) 4294967296) (ffi-read-u32 buf 140))))
                        (t nil))))
           (ffi-free-buf buf 256)
           info))))
@@ -918,8 +917,7 @@
                     (not (offsets-ok? (fx+ base (car strs)) (cdr strs) n (arrowcol-depth c) (cdr data)))
                     (fx> (fxshr (fx+ (fx* n (arrowcol-bits c)) 7) 3) (cdr data))))
             nil
-            (cons (car d) (make-arrowview (car data) (cdr data) (car strs) (cdr strs) (car lists) (cdr lists) n
-                                          (or hides (fx= state 1)))))))))
+            (cons (car d) (make-arrowview (car data) (car strs) (car lists) (or hides (fx= state 1)))))))))
 
   ;; Checks one column of a batch with rows rows. A null column has a node but no buffers, and no usable view.
   (def- arrow-column ((m str) (base i64) (size i64) (w0 ArrowWalk) (c ArrowCol) (rows i64))
@@ -948,7 +946,7 @@
           (cond
             ((fx< state 0) nil)
             ((not (arrowcol-null c)) (arrow-values m base size (car node) c n nulls lists (fx= state 1)))
-            ((fx= nulls n) (cons (car node) (make-arrowview 0 0 0 0 0 0 0 nil)))
+            ((fx= nulls n) (cons (car node) (make-arrowview 0 0 0 nil)))
             (t nil))))))
 
   ;; Checks every column, then that no node or buffer is left over. Returns the views, or nil.

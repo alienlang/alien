@@ -557,6 +557,12 @@
     (cons "ARROW_READ_BATCH $f 0 1 2,ids" (usage)) (cons "ARROW_READ_BATCH $f 0 1 2,xxh64,1,5" (usage))
     (cons "ARROW_READ_BATCH $f 0 1 0,prep,0,0,0,0,0,0,0" (usage))
     (cons "ARROW_READ_BATCH $f 0 1 0,prep,9218868437227405312,0,0,0,0,0,0,4607182418800017408" (usage))
+    ;; Prep refuses a clamp whose low end is above its high end, and makes no tensor for it.
+    ;; The same read with both ends at 2 clamps the 5 in row 1 to exactly 2.0.
+    (cons (cat "ARROW_READ_BATCH $f 1 1 0,prep," (prep-bits (list 0.0 3.0 2.0 0.0 0.0 0.0 1.0 1.0) nil)) (usage))
+    (cons "!live" "0")
+    (cons (cat "ARROW_READ_BATCH $f 1 1 0,prep," (prep-bits (list 0.0 2.0 2.0 0.0 0.0 0.0 1.0 1.0) nil)) "OK 1 %d 1")
+    (cons "!get $d" "0:1:00000040") (cons "FREE $d" "OK")
     (cons "ARROW_READ_BATCH $f 0 1 0,raw 9,raw" "ERR_UNSUPPORTED unsupported column type")
     (cons "ARROW_READ_BATCH $f 5 1 3,dense" "ERR_INVALID_ARG invalid column data, selected value or batch range")
     (cons "ARROW_READ_BATCH $f 5 1 0,raw 1,ids 3,dense" "ERR_INVALID_ARG invalid column data, selected value or batch range")
@@ -692,6 +698,10 @@
     (cons "!get $g" "4:2:0100000000000000ffffffffffffffff")
     (cons "CKPT_LOAD_SLICE 1 w $d" "ERR_INVALID_ARG CKPT_LOAD_SLICE: whole-tensor size mismatch for 'w'")
     (cons "CKPT_LOAD_SLICE 1 w $e 1" "ERR_INVALID_ARG CKPT_LOAD_SLICE: whole-tensor size mismatch for 'w'")
+    ;; A count of 0 means the whole tensor, so a source offset is a size mismatch too, not a slice bound.
+    ;; The destination holds the whole tensor from the read above and keeps every byte of it.
+    (cons "CKPT_LOAD_SLICE 1 w $e 0 1" "ERR_INVALID_ARG CKPT_LOAD_SLICE: whole-tensor size mismatch for 'w'")
+    (cons "!get $e" "0:3:0000803f0000004000004040")
     (cons "CKPT_LOAD_SLICE 1 w $d 3 0 2" "ERR_INVALID_ARG CKPT_LOAD_SLICE: slice bounds overflow for 'w'")
     (cons "CKPT_LOAD_SLICE 1 w $d 0 18446744073709551615 2" "ERR_INVALID_ARG CKPT_LOAD_SLICE: slice bounds overflow for 'w'")
     (cons "CKPT_LOAD_SLICE 1 w $g" "ERR_INVALID_ARG CKPT_LOAD_SLICE: dtype mismatch for 'w'")
@@ -1605,6 +1615,16 @@
     (cio/compat-io-open! st dir nil)
     (wants! st "UPLOAD_MULTI_RESERVE" (list "out") "OK ")
     (wants! st "UPLOAD_MULTI_RESERVE" (list "ulbuf") "OK 1")
+    ;; A plan that reports no outputs is outside the protocol. The count is checked before the
+    ;; upload is read, so y keeps its bytes and ticket 1 is still good for the real pipeline.
+    (put-shared! (cat dir "/bulk-ulbuf-1.bin") (cat (bytes-u64 1) (frame (cat "9:8:" (str y) ":3031323334353637"))))
+    (let ((r (cio/compat-io-call-with st "UL_RUN_DL" (list "pipe" "48" "1" "@1" "1" "0")
+               (lambda ((_s rt/RtState) (check bool) (_plan i64) (_in (list str)))
+                 (rt/ok-val (if check 0 (list y)))))))
+      (check! (equal (if (eq (car r) 'ok) (cdr r) (cat (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))
+                     "ERR_INVALID_ARG plan output count is outside the bulk protocol limits")
+              "a plan with no outputs is refused before its upload"))
+    (check! (equal (ffi-read-str (base st y) 8) "ABCDEFGH") "a plan with no outputs leaves its upload target untouched")
     (check! (equal (send 1 y) "0 0 0") "start a pipeline whose output is a view of x")
     (check! (equal (send 2 x) "ERR_INVALID_ARG upload target is a pending pipelined output") "refuse to upload into x")
     (check! (equal (ffi-read-str (base st x) 8) "abcdefgh") "x is unchanged")
