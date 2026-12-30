@@ -241,8 +241,10 @@
                            (if (fx> (len status-out) 0) (print (s/rstrip-nl status-out)) nil)
                            (cons (car tally) (fx+ (cdr tally) 1))))))
       (if (not ok)
-        (group-alloc-missing (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000)) built)
+        (group-alloc-missing (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000)
+                                   (list "quant" 4096)) built)
         (group-alloc-checks repo bin
-                            (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000))
+                            (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000)
+                                  (list "quant" 4096))
                             built))))
 )

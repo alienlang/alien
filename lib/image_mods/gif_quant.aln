@@ -263,6 +263,8 @@
       (bind ((pal i64-vec) (npal i64) (occ i32-vec) (m i64)) (compact-occ hist (i64-vec-make 4096 0) (i32-vec-make 4096 0) 0 0 first)
         (let* ((sn (fx- npal first))
                (can-dither (and diffuse (fx> n 0) (fx> w 0) (fx<= w 33554430)))
+               ;; A single-row image with w > n never wraps to row 1, so clamping avoids allocating w-sized error rows.
+               (eff-w (if (fx> w n) n w))
                (has-unmapped (fx< sn m))
                ;; Projection is useful only for unmapped direct pixels; dithered queries keep the original axis.
                (axis (if (and has-unmapped (not can-dither)) (palette-axis pal first npal 255 0 255 0 255 0) 0))
@@ -272,8 +274,8 @@
                        (i64-vec-make 0 0)))
                ((tab !i32-vec) (seed-reps pal (fx- npal 1) first (i32-vec-make 4096 -1)))
                (idx (if can-dither
-                      (dither (make-ditherctx s pal spal sn first n w) tab 0 1 0 0 0
-                              (i64-vec-make (fx+ w 2) 0) (i64-vec-make (fx+ w 2) 0) (u8-vec-make n 0))
+                      (dither (make-ditherctx s pal spal sn first n eff-w) tab 0 1 0 0 0
+                              (i64-vec-make (fx+ eff-w 2) 0) (i64-vec-make (fx+ eff-w 2) 0) (u8-vec-make n 0))
                       (let ((ftab (if has-unmapped (fill-occ-tab occ 0 m spal sn (fxor first (fxshl axis 9)) tab) tab)))
                         (if trans
                           (direct-trans s ftab 0 n (u8-vec-make n 0))

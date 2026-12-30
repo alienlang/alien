@@ -37,5 +37,9 @@
 (def webp-alloc-ctl-seq1 () -> str (a/webp-alloc-ctl-seq1))
 ;; Forwards the single-thread batch allocation guard.
 (def webp-alloc-seq1 () -> str (a/webp-alloc-seq1))
+;; Forwards the gif_quant dither row-buffer allocation control.
+(def webp-alloc-ctl-quant () -> str (a/webp-alloc-ctl-quant))
+;; Forwards the gif_quant dither row-buffer allocation guard.
+(def webp-alloc-quant () -> str (a/webp-alloc-quant))
 ;; Forwards the full suite while preserving its original check order.
 (def main () -> str (s/main))

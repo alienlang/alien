@@ -2,7 +2,8 @@
 
 (module gif_webp.allocations
   (export webp-alloc-ctl-pal webp-alloc-pal webp-alloc-ctl-abort webp-alloc-abort webp-alloc-ctl-cc webp-alloc-cc
-          webp-alloc-ctl-seq1 webp-alloc-seq1)
+          webp-alloc-ctl-seq1 webp-alloc-seq1 webp-alloc-ctl-quant webp-alloc-quant)
+  (import gif_quant :as gq)
   (import gif_webp.vp8l_w4b :only (alloc-case collide-512 photo-256 seq1-batch seq1-err-ok?))
 
   ;; Allocation cases (each run in its own process under --gc-stats; a control is the same image refused by the
@@ -28,4 +29,14 @@
     (let ((xs (seq1-batch)))
       (if (and (seq1-err-ok? xs 1) (seq1-err-ok? xs 0) (seq1-err-ok? xs -7))
         "WEBP_ALLOC_CASE_OK"
-        "WEBP_ALLOC_CASE_BAD_SEQ1"))))
+        "WEBP_ALLOC_CASE_BAD_SEQ1")))
+
+  ;; Dither row-buffer allocation control (1-pixel RGBA image at exact width 1).
+  (def webp-alloc-ctl-quant () -> str
+    (let ((q (gq/quantize (u8-vec-make 4 255) 1 t)))
+      (if (fx= (u8-vec-len (gq/quant-indices q)) 1) "WEBP_ALLOC_CASE_OK" "WEBP_ALLOC_CASE_BAD_CTL")))
+
+  ;; Dither row-buffer allocation guard: oversized width > n on a 1-pixel image must not allocate w-sized error rows.
+  (def webp-alloc-quant () -> str
+    (let ((q (gq/quantize (u8-vec-make 4 255) 100000 t)))
+      (if (fx= (u8-vec-len (gq/quant-indices q)) 1) "WEBP_ALLOC_CASE_OK" "WEBP_ALLOC_CASE_BAD_QUANT"))))
