@@ -3,6 +3,7 @@
 
 (module napi.napi_build
   (import abi.header_check :as hdr)
+  (import json :as json)
   (import sh :as sh)
   (import str :as s)
   (import touch.proto_ids :as p)
@@ -38,15 +39,120 @@
     (let ((r (sh/exec-cmd (cons clang (append (link-flags target unload) (append objs (list "-o" lib)))) nil)))
       (if (= (at r 0) 0) t (progn (print-err (cat "[addon] FAILED " lib ": " (at r 2))) nil))))
 
-  ;; The records of the engine that the addon reads and writes, as (header name size field...).
+  ;; The records of the engine that the addon reads and writes, as (name size field...).
   (def- engine-records () -> (list (list str))
-    '(("ext/touch/core/am_aot_rt.h" "AmPatchEnvelope" "72" "0 | uint64_t pending_token" "12 | uint32_t measure_env_gen"
+    '(("AmPatchEnvelope" "72" "0 | uint64_t pending_token" "12 | uint32_t measure_env_gen"
        "16 | const uint8_t * patch_bytes" "24 | uint32_t patch_len")
-      ("ext/touch/core/am_aot_rt.h" "AmMeasureEnvelope" "32" "0 | uint64_t pending_token" "8 | uint32_t measure_env_gen"
+      ("AmMeasureEnvelope" "32" "0 | uint64_t pending_token" "8 | uint32_t measure_env_gen"
        "12 | uint16_t round" "16 | const uint8_t * ammq_bytes" "24 | uint32_t ammq_len")
-      ("ext/touch/core/am_aot_rt.h" "AmAppStats" "32" "0 | uint32_t state_bytes_copied" "4 | uint32_t tree_bytes_copied"
+      ("AmAppStats" "32" "0 | uint32_t state_bytes_copied" "4 | uint32_t tree_bytes_copied"
        "8 | uint32_t frame_arena_peak" "12 | uint32_t last_patch_bytes" "16 | uint32_t last_patch_ops")
-      ("ext/touch/ios/am_ios_reconciler.h" "AMUIKitOps" "136")))
+      ("AMUIKitOps" "136")))
+
+  ;; The top-level declarations of Clang's JSON syntax tree `json`, from `pos` on, that contain `text`, each as its JSON.
+  (def- top-decls ((json str) (pos i64) (text str) (acc (list str))) -> (list str)
+    (let ((a (string-find json "\n    {\n" pos)))
+      (if (< a 0) (reverse acc)
+        (let* ((b (+ 6 (string-find json "\n    }" (+ a 6)))) (decl (sub json (+ a 1) b)))
+          (top-decls json b text (if (s/contains decl text) (cons decl acc) acc))))))
+
+  ;; The address of the record that type node `node` of the syntax tree names, or "". A qualified or derived type names none.
+  (def- type-record (node) -> str
+    (let ((kind (get node "kind")))
+      (cond ((equal kind "RecordType") (get (get node "decl") "id"))
+            ((or (equal kind "ElaboratedType") (equal kind "TypedefType")) (type-record (vec-ref (get node "inner") 0)))
+            (t ""))))
+
+  ;; The address of the one record that every declaration in `decls` of the typedef `name` refers to, or "".
+  (def- typedef-record ((decls (list str)) (name str) (found str)) -> str
+    (if (null decls) found
+      (let ((node (cdr (json/parse (car decls)))))
+        (if (not (and (equal (get node "kind") "TypedefDecl") (equal (get node "name") name)))
+          (typedef-record (cdr decls) name found)
+          (let ((id (type-record (vec-ref (get node "inner") 0))))
+            (if (or (equal id "") (not (or (equal found "") (equal found id)))) ""
+              (typedef-record (cdr decls) name id)))))))
+
+  ;; The fields "type name" of the record's members from `i` on, with every qualifier of each type.
+  (def- record-fields (members (i i64)) -> (list str)
+    (if (>= i (vec-len members)) nil
+      (let ((m (vec-ref members i)))
+        (if (equal (get m "kind") "FieldDecl")
+          (cons (normal (cat (get (get m "type") "qualType") " " (get m "name"))) (record-fields members (+ i 1)))
+          (record-fields members (+ i 1))))))
+
+  ;; `line` with each run of blanks as one space. The layout dump spells bool as _Bool.
+  (def- normal ((line str)) -> str (s/replace-all (string-join (s/split-ws line) " ") "_Bool" "bool"))
+
+  ;; The lines of a block of the layout dump that belong to the record itself: the fields of a nested record are indented more.
+  (def- own-fields ((lines (list str))) -> (list str)
+    (if (null lines) nil
+      (let* ((line (car lines)) (bar (string-find line "|   " 0)))
+        (if (and (>= bar 0) (< (+ bar 4) (len line)) (not (= (byte line (+ bar 4)) 32)))
+          (cons line (own-fields (cdr lines)))
+          (own-fields (cdr lines))))))
+
+  ;; The type and name of each field line of a layout block.
+  (def- layout-fields ((lines (list str))) -> (list str)
+    (if (null lines) nil
+      (cons (normal (sub (car lines) (+ 1 (string-find (car lines) "|" 0)) (len (car lines))))
+            (layout-fields (cdr lines)))))
+
+  ;; Check each block of the layout dump that can be the record with tag `tag`, or none, and the fields `fields`. The dump has no
+  ;; addresses, so a record that shares the tag, or is anonymous too, is told apart by its fields; one with the same fields has
+  ;; to pass as well. `seen` is true once a block has passed.
+  (def- blocks-ok ((diag bool) (blocks (list str)) (tag str) (fields (list str)) (row (list str)) (seen bool)) -> bool (!io !fs-ro)
+    (if (null blocks)
+      (if seen t (wrong diag (cat "no record layout for " (car row))))
+      (let* ((lines (filter-lines (s/split-lines (car blocks))))
+             (head (if (null lines) "" (normal (car lines))))
+             (own (own-fields lines)))
+        (if (not (and (if (equal tag "") (s/starts-with head "0 | struct (") (equal head (cat "0 | struct " tag)))
+                      (equal (layout-fields own) fields)))
+          (blocks-ok diag (cdr blocks) tag fields row seen)
+          (and (hdr/record-ok (string-join (cons (car lines) (append own (size-lines lines))) "\n") (car lines)
+                 (s/parse-int-strict (cadr row)) (cddr row) (car row) diag)
+               (blocks-ok diag (cdr blocks) tag fields row t))))))
+
+  ;; The lines that are not blank, and the lines with the size.
+  (def- filter-lines ((lines (list str))) -> (list str)
+    (cond ((null lines) nil) ((equal (s/trim (car lines)) "") (filter-lines (cdr lines)))
+          (t (cons (car lines) (filter-lines (cdr lines))))))
+  (def- size-lines ((lines (list str))) -> (list str)
+    (cond ((null lines) nil) ((s/contains (car lines) "[sizeof=") (list (car lines))) (t (size-lines (cdr lines)))))
+
+  ;; The names of the record's members from `i` on.
+  (def- field-names (members (i i64)) -> (list str)
+    (if (>= i (vec-len members)) nil
+      (let ((m (vec-ref members i)))
+        (if (equal (get m "kind") "FieldDecl")
+          (cons (get m "name") (field-names members (+ i 1)))
+          (field-names members (+ i 1))))))
+
+  ;; The first of `names` that a line of the macro table `lines` defines, or "". The layout above is what the typedef declares;
+  ;; after such a #define, C code that includes the header means something else by the name.
+  (def- redefined ((lines (list str)) (names (list str))) -> str
+    (if (null lines) ""
+      (let* ((line (car lines))
+             (name (if (s/starts-with line "#define ") (car (s/split-str (car (s/split-str (sub line 8 (len line)) " ")) "(")) "")))
+        (if (and (not (equal name "")) (member name names)) name (redefined (cdr lines) names)))))
+
+  ;; The same for rows (name size field...) of the engine. The syntax tree `json` leads from the typedef `name` to the one record
+  ;; that it refers to, by the record's address: active code of any header counts, so a record may move between headers, and a
+  ;; record that only shares the name or the tag is not it. No macro of the table `macros` may redefine the name, the tag or a
+  ;; field of the record.
+  (def- engine-records-ok ((diag bool) (json str) (blocks (list str)) (macros (list str)) (rows (list (list str))))
+    -> bool (!io !fs-ro)
+    (if (null rows) t
+      (let* ((name (car (car rows)))
+             (id (typedef-record (top-decls json 0 (cat "\n      \"name\": \"" name "\",\n") nil) name ""))
+             (found (if (equal id "") nil (top-decls json 0 (cat "\"id\": \"" id "\",\n      \"kind\": \"RecordDecl\",") nil))))
+        (if (null found) (wrong diag (cat "no C header defines an unqualified record " name))
+          (let* ((record (cdr (json/parse (car found)))) (members (get record "inner")) (tag (get record "name"))
+                 (macro (redefined macros (append (if (null tag) (list name) (list name tag)) (field-names members 0)))))
+            (if (not (equal macro "")) (wrong diag (cat "a macro redefines " macro ", which the record " name " uses"))
+              (and (blocks-ok diag blocks (if (null tag) "" tag) (record-fields members 0) (car rows) nil)
+                   (engine-records-ok diag json blocks macros (cdr rows)))))))))
 
   ;; Each field of the app's vtable: its offset, what the engine's AmAotVTable has there, and what the compiler makes of the Vtable
   ;; in am_napi_addon.als. AmVal is a uint64_t.
@@ -226,13 +332,14 @@
   (def- engine-ok ((diag bool) (cc str) (alien str) (target str) (src str) (work str) (lines (list str))) -> bool (!io !exec !fs-ro)
     (if (not (emit-vtable alien target src work))
       (wrong diag "the compiler writes no header for am_napi_addon.als")
-      (let ((v (facts cc (list "-DAM_TEST_WITH_IOS" "-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "string.h"
-                               "-include" "sched.h" "-include" (cat work "/napi_vtable.h")))))
+      (let* ((flags (list "-DAM_TEST_WITH_IOS" "-D_POSIX_C_SOURCE=200809L" "-include" "stdlib.h" "-include" "string.h"
+                          "-include" "sched.h" "-include" (cat work "/napi_vtable.h")))
+             (v (facts cc flags)))
         (if (null v) nil
           (let ((ast (s/split-lines (at v 2))))
-            (and (records-ok diag (at v 0) (engine-records))
-                 (records-ok diag (at v 0)
-                   (list (append (list "ext/touch/core/am_aot_rt.h" "AmAotVTable" "72") (vtable-facts (vtable-rows) 1))))
+            (and (engine-records-ok diag (hdr/dump (hdr/compiler cc) flags (list "-Xclang" "-ast-dump=json" "-fsyntax-only"))
+                   (s/split-str (at v 0) "*** Dumping AST Record Layout\n") (s/split-lines (at v 1))
+                   (cons (append (list "AmAotVTable" "72") (vtable-facts (vtable-rows) 1)) (engine-records)))
                  (hdr/record-ok (at v 0) "struct vtable\n" 72 (vtable-facts (vtable-rows) 2) "Vtable in am_napi_addon.als" diag)
                  (hdr/macros-ok (at v 1) (engine-macros) diag)
                  (if (= (p/AM-MAX-TREE-DEPTH) 256) t (wrong diag "AM_MAX_TREE_DEPTH is not 256 in touch.proto_ids"))
@@ -335,5 +442,4 @@
                         (string-join (uncovered lines (append (engine-prefixes) (append (node-prefixes) (uv-prefixes))) nil) ", ")
                         "; only running them tests these"))
                nil)
-             t))))
-)
+             t)))))

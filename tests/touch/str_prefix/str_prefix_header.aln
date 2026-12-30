@@ -4,6 +4,9 @@
 (import str :as s)
 (import touch.ui :as ui)
 
+;; The runtime header, which includes the core headers with the layout flags, their helpers and the value tags.
+(def- public-header () -> str "ext/touch/core/am_runtime.h")
+
 ;; Fail closed on compiler errors; label identifies the inspected header or stdin source.
 (def- inspect ((cc str) (label str) (flags (list str)) (input str)) -> str !exec
   (let ((r (sh/exec-timeout 300 nil (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-Iext/touch/core") flags) input)))
@@ -63,18 +66,21 @@
     ((funcall f (car xs)) (cons (car xs) (filter f (cdr xs))))
     (t (filter f (cdr xs)))))
 
-;; Locate the anonymous record through its live source location, not a pinned header line number.
-(def- layout-block ((src str) (dump str)) -> str
-  (let* ((end (string-find src "} AmLayoutStyle;" 0))
-         (start (if (< end 0) -1 (s/last-index-of (sub src 0 end) "typedef struct")))
-         (line (if (< start 0) 0 (+ 1 (len (s/split-lines (sub src 0 start))))))
-         (key (cat "struct (unnamed at ext/touch/core/am_aot_rt.h:" (str line) ":"))
-         (a (string-find dump key 0)) (b (if (< a 0) -1 (string-find dump "*** Dumping AST Record Layout" a))))
+;; The line that opens AmLayoutStyle, as "header:line:". Clang starts its syntax tree of that name alone with the full location,
+;; so comments and inactive code do not count.
+(def- record-line ((ast str)) -> str
+  (let* ((head (string-find ast "Dumping AmLayoutStyle:\n" 0)) (a (if (< head 0) -1 (string-find ast "<" head)))
+         (col (if (< a 0) -1 (string-find ast "," a))) (loc (if (< col 0) "" (sub ast (+ a 1) col))))
+    (if (equal loc "") (error "no header defines AmLayoutStyle") (sub loc 0 (+ 1 (s/last-index-of loc ":"))))))
+
+;; Extract the record at that line from the compiler's layout dump.
+(def- layout-block ((where str) (dump str)) -> str
+  (let* ((a (string-find dump (cat "struct (unnamed at " where) 0)) (b (if (< a 0) -1 (string-find dump "*** Dumping AST Record Layout" a))))
     (if (< a 0) (error "missing AmLayoutStyle layout") (sub dump a (if (< b 0) (len dump) b)))))
 
 ;; Read the compiler's size and unsigned-byte field offset; no hand-written layout is trusted.
-(def- layout-facts ((src str) (dump str) (ast str)) -> (list str)
-  (let* ((b (layout-block src dump)) (a (string-find b "[sizeof=" 0))
+(def- layout-facts ((where str) (dump str) (ast str)) -> (list str)
+  (let* ((b (layout-block where dump)) (a (string-find b "[sizeof=" 0))
          (e (if (< a 0) -1 (string-find b "," a)))
          (fields (filter (lambda ((l str)) -> bool (s/ends-with (s/trim l) " |   uint8_t layout_flags")) (s/split-lines b)))
          (types (filter (lambda ((l str)) -> bool (and (s/contains l "FieldDecl ") (s/contains l " layout_flags '"))) (s/split-lines ast))))
@@ -89,14 +95,16 @@
   (if (null xs) nil (cons (str (integer (car xs))) (constants (cdr xs)))))
 
 ;; Read the live macro and layout facts without compiling a separate C helper object.
-(def- header-facts ((cc str)) -> (list str) (!exec !fs-ro)
-  (let* ((hdr "ext/touch/core/am_aot_rt.h") (src (read-file hdr))
-         (ast (inspect cc "am_aot_rt.h AST dump" (list "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" hdr) ""))
-         (dump (inspect cc "am_aot_rt.h record layout" (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" hdr) ""))
-         (macros (s/split-lines (s/trim (inspect cc "am_aot_rt.h macro expansion" (list "-E" "-P" "-include" hdr "-x" "c" "-")
+(def- header-facts ((cc str)) -> (list str) !exec
+  (let* ((hdr (public-header))
+         (ast (inspect cc "AST dump" (list "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" hdr) ""))
+         (where (record-line (inspect cc "AmLayoutStyle" (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AmLayoutStyle"
+                                                               "-fsyntax-only" "-x" "c" hdr) "")))
+         (dump (inspect cc "record layout" (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" hdr) ""))
+         (macros (s/split-lines (s/trim (inspect cc "macro expansion" (list "-E" "-P" "-include" hdr "-x" "c" "-")
                                             "AM_TAG_MASK\nAM_NIL\nAM_FALSE\nAM_TRUE\nAM_OBJ_FLAG_FROZEN\n"))))
          (tail (reverse (first (reverse macros) 5))))
-    (append (constants tail) (layout-facts src dump ast))))
+    (append (constants tail) (layout-facts where dump ast))))
 
 ;; Check decoding of every byte, then test canonical packing and rejection against independent arithmetic.
 (def- check-byte ((f i64)) -> i64
@@ -116,11 +124,11 @@
 (def- check-object ((cc str) (flags (list str))) -> i64 !exec
   (progn
     (inspect cc "host header object"
-      (append flags (list "-O2" "-Dstatic=" "-Dinline=" "-include" "ext/touch/core/am_aot_rt.h"
+      (append flags (list "-O2" "-Dstatic=" "-Dinline=" "-include" (public-header)
                           "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
     (inspect cc "freestanding host header object"
       (append flags (list "-O2" "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-Dstatic=" "-Dinline="
-                          "-include" "ext/touch/core/am_aot_rt.h" "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
+                          "-include" (public-header) "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
     0))
 
 ;; gcc, unless that name starts Clang, as on macOS.

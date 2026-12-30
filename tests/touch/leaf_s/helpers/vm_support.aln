@@ -121,14 +121,6 @@
                                            "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
         (pins root cc triple h (offset-count cc triple h)) -1)))
 
-  ;; This header parity test stays while C callers remain: each remaining constant or predicate edit must fail AM_VM_PINS.
-  (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs !fs-ro)
-    (if (null ms) t
-      (let ((old (car (car ms))) (new (cdr (car ms))))
-        (if (not (= (len (s/split-str proto old)) 2)) (error (cat "protocol mutant needs one site: " old)))
-        (write-file (sh/path-join dir "am_protocol.h") (s/replace-all proto old new))
-        (and (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 1) (proto-pins-refused dir proto cc hdr n (cdr ms))))))
-
   ;; Mutation anchors name only live tokens, never their explanatory comments.
   (def- protocol-lines ((lines (list str))) -> (list str)
     (if (null lines) nil (cons (s/trim-right (car lines)) (protocol-lines (cdr lines)))))
@@ -137,13 +129,34 @@
   (def- protocol-text ((path str)) -> str !fs-ro
     (cat (s/join-nonempty (protocol-lines (s/split-lines (layout/c-live (read-file path)))) "\n") "\n"))
 
+  ;; The one header of `dir` whose live text contains `text`: an edit's site may move between headers, but not vanish or repeat.
+  (def- header-with ((dir str) (text str)) -> str !fs-ro (header-loop dir (sys-readdir dir) text ""))
+  (def- header-loop ((dir str) (names (list str)) (text str) (found str)) -> str !fs-ro
+    (cond ((null names) (if (equal found "") (error (cat "no header in " dir " has: " text)) found))
+          ((not (and (s/ends-with (car names) ".h") (s/contains (protocol-text (cat dir "/" (car names))) text)))
+           (header-loop dir (cdr names) text found))
+          ((equal found "") (header-loop dir (cdr names) text (cat dir "/" (car names))))
+          (t (error (cat found " and " (car names) " both have: " text)))))
+
+  ;; This header parity test stays while C callers remain: each remaining constant or predicate edit must fail AM_VM_PINS. The
+  ;; edit goes into the header of the copy `dir` that has its site. That copy without comments must pass first, and the header
+  ;; is restored after the mutant.
+  (def- proto-pins-refused ((dir str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs !fs-ro)
+    (if (null ms) t
+      (let* ((old (car (car ms))) (path (header-with dir old)) (original (read-file path)) (proto (protocol-text path)))
+        (if (not (= (len (s/split-str proto old)) 2)) (error (cat "protocol mutant needs one site: " old)))
+        (write-file path proto)
+        (if (not (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 0)) (error (cat "unedited header fails the pins: " path)))
+        (write-file path (s/replace-all proto old (cdr (car ms))))
+        (let ((rc (pins-in dir cc "x86_64-linux-gnu" hdr n)))
+          (write-file path original)
+          (and (= rc 1) (proto-pins-refused dir cc hdr n (cdr ms)))))))
+
   ;; Check protocol drifts only against private copies of the live core headers.
   (def- check-proto-pins ((root str) (wd str) (cc str) (hdr str) (n i64)) -> bool (!exec !fs !fs-ro)
-    (let* ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core"))
-           (proto (protocol-text (sh/path-join src "am_protocol.h"))))
+    (let ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core")))
       (and (null (first-failing (list (list "cp" "-r" src dir))))
-           (progn (write-file (sh/path-join dir "am_protocol.h") proto) (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 0))
-           (proto-pins-refused dir proto cc hdr n
+           (proto-pins-refused dir cc hdr n
              (list (cons "VIEW_NATIVE = 12" "VIEW_NATIVE = 11")
                    (cons "KIND_COUNT_UI = 13" "KIND_COUNT_UI = 12")
                    (cons "PROP_FOCUSED = 32" "PROP_FOCUSED = 33")

@@ -11,18 +11,244 @@
 (import touch_kit.media :as md)
 (import touch_kit.theme :as th)
 (import tk_c_abi :as c-abi)
+(import tk_native_harness :as harness)
+(import json :as json)
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_constants_assets: " msg)) 1)))
 
-;; Parse an integer token (optional leading '-', decimal digits, ignoring trailing U/L/LL) starting at pos.
-(def- parse-c-int-digits ((txt str) (i i64) (n i64) (acc i64) (any bool)) -> (pair bool i64)
-  (if (fx>= i n) (cons any acc)
-    (let ((b (byte txt i)))
-      (if (and (fx>= b 48) (fx<= b 57))
-        (parse-c-int-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t)
-        (cons any acc)))))
+;; The runtime header includes the core headers with these constants, so they may move between them.
+(def- runtime-header () -> str "ext/touch/core/am_runtime.h")
+
+;; Run Clang on that header itself. It reads only active code, after every #define and #undef, and -Werror refuses a #define
+;; that changes a macro.
+(def- inspect-header ((cc str) (opts (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Werror" "-Wno-unused-function" "-Iext/touch/core" "-x" "c")
+                                (append opts (list (runtime-header)))) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "test_constants_assets: inspect " (runtime-header) ":\n" (at r 2))))))
+
+;; The final definition of each macro, from the lines of -dM. A function-like macro has its parameters in its name.
+(def- macro-table ((lines (list str)) (out (map str str))) -> (map str str)
+  (if (null lines) out
+    (let* ((line (car lines)) (sp (if (s/starts-with line "#define ") (string-find line " " 8) -1)))
+      (macro-table (cdr lines) (if (fx< sp 0) out (put out (sub line 8 sp) (sub line (fx+ sp 1) (len line))))))))
+
+;; The value of the first constant expression among the nodes of `nodes` from `i` on, or "".
+(def- constant-expr (nodes (i i64)) -> str
+  (if (fx>= i (vec-len nodes)) ""
+    (let* ((node (vec-ref nodes i))
+           (v (cond ((equal (get node "kind") "ConstantExpr") (get node "value"))
+                    ((null (get node "inner")) "")
+                    (t (constant-expr (get node "inner") 0)))))
+      (if (equal v "") (constant-expr nodes (fx+ i 1)) v))))
+
+;; True when an enumerator with the child nodes `nodes`, from `i` on, has no initializer: only attributes and comments.
+(def- implicit-value? (nodes (i i64)) -> bool
+  (or (fx>= i (vec-len nodes))
+      (let ((kind (get (vec-ref nodes i) "kind")))
+        (and (or (s/ends-with kind "Attr") (s/ends-with kind "Comment")) (implicit-value? nodes (fx+ i 1))))))
+
+;; Add the enumerators of an EnumDecl from `i` on to `out`, each as (value . unsigned). The unsigned flag is that of the
+;; enumerator's own type in the syntax tree; `next` is the value of one that has no initializer.
+(def- add-enumerators (members (i i64) (next i64) (out (map str (pair i64 bool)))) -> (map str (pair i64 bool))
+  (if (fx>= i (vec-len members)) out
+    (let ((m (vec-ref members i)))
+      (if (not (equal (get m "kind") "EnumConstantDecl")) (add-enumerators members (fx+ i 1) next out)
+        (let* ((inner (get m "inner"))
+               (v (if (or (null inner) (implicit-value? inner 0)) next (s/parse-int-strict (constant-expr inner 0))))
+               (ty (get m "type"))
+               (name (if (null (get ty "desugaredQualType")) (get ty "qualType") (get ty "desugaredQualType"))))
+          (if (not (fixnump v)) (error (cat "test_constants_assets: no i64 value for enumerator " (get m "name"))))
+          (add-enumerators members (fx+ i 1) (fx+ v 1)
+            (put out (get m "name") (cons v (null (member name (list "int" "long" "long long")))))))))))
+
+;; The enumerators of every top-level enum of Clang's JSON syntax tree `tree`, from `pos` on.
+(def- enum-table ((tree str) (pos i64) (out (map str (pair i64 bool)))) -> (map str (pair i64 bool))
+  (let ((a (string-find tree "\n    {\n" pos)))
+    (if (fx< a 0) out
+      (let* ((b (fx+ 6 (string-find tree "\n    }" (fx+ a 6)))) (decl (sub tree (fx+ a 1) b)))
+        (enum-table tree b
+          (if (s/contains decl "\n      \"kind\": \"EnumDecl\",\n")
+            (add-enumerators (get (cdr (json/parse decl)) "inner") 0 0 out)
+            out))))))
+
+;; Drop the parentheses around all of `v`.
+(def- unparen ((v str)) -> str
+  (if (and (s/starts-with v "(") (s/ends-with v ")")) (unparen (s/trim (sub v 1 (fx- (len v) 1)))) v))
+
+;; Where the decimal digits of `v` from `i` on end.
+(def- digits-end ((v str) (i i64)) -> i64
+  (if (and (fx< i (len v)) (fx>= (byte v i) 48) (fx<= (byte v i) 57)) (digits-end v (fx+ i 1)) i))
+
+;; A decimal literal as (value . unsigned), or nil. A leading zero would make it octal.
+(def- literal-value ((v str)) -> (? (pair i64 bool))
+  (let* ((n (digits-end v 0)) (digits (sub v 0 n)) (suffix (sub v n (len v)))
+         (value (if (or (fx= n 0) (and (fx> n 1) (s/starts-with digits "0"))) nil (s/parse-int-strict digits))))
+    (cond ((not (fixnump value)) nil)
+          ((member suffix (list "" "l" "L" "ll" "LL")) (cons value nil))
+          ((member suffix (list "u" "U" "ul" "UL" "ull" "ULL")) (cons value t))
+          (t nil))))
+
+;; `name(arg)` for a <stdint.h> constant macro such as INT64_C, as (value . unsigned), or nil. The name gives the type, so how
+;; the libc or compiler spells the macro does not matter. UINT8_C and UINT16_C make an int, as C promotes their types. The
+;; argument must be a decimal literal without a suffix.
+(def- stdint-value ((name str) (arg str)) -> (? (pair i64 bool))
+  (let ((x (if (fx= (digits-end arg 0) (len arg)) (literal-value arg) nil)))
+    (cond ((null x) nil)
+          ((member name (list "INT8_C" "INT16_C" "INT32_C" "INT64_C" "INTMAX_C" "UINT8_C" "UINT16_C")) x)
+          ((member name (list "UINT32_C" "UINT64_C" "UINTMAX_C")) (cons (car x) t))
+          (t nil))))
+
+;; The text of a macro as (value . unsigned), or nil for anything but a signed or unsigned integer: a literal, one that a
+;; <stdint.h> constant macro makes, the name of another constant, or the negation of a signed one.
+(def- text-value ((text str) (macros (map str str)) (enums (map str (pair i64 bool))) (depth i64)) -> (? (pair i64 bool))
+  (let* ((v (unparen (s/trim text))) (open (string-find v "(" 0)))
+    (cond ((fx> depth 8) nil)
+          ;; C reads "--" as a decrement, not as two negations.
+          ((s/starts-with v "--") nil)
+          ((s/starts-with v "-")
+           (let ((x (text-value (sub v 1 (len v)) macros enums (fx+ depth 1))))
+             (if (or (null x) (cdr x)) nil (cons (fx- 0 (car x)) nil))))
+          ((and (fx> open 0) (s/ends-with v ")"))
+           (stdint-value (s/trim (sub v 0 open)) (s/trim (sub v (fx+ open 1) (fx- (len v) 1)))))
+          ((or (has macros v) (has enums v)) (constant-value v macros enums (fx+ depth 1)))
+          (t (literal-value v)))))
+
+;; What `name` stands for after the header: its macro, else its enumerator, or nil.
+(def- constant-value ((name str) (macros (map str str)) (enums (map str (pair i64 bool))) (depth i64)) -> (? (pair i64 bool))
+  (cond ((and (has macros name) (not (equal (get macros name) name))) (text-value (get macros name) macros enums depth))
+        ((has enums name) (get enums name))
+        (t nil)))
+
+;; The constants that the core headers define as unsigned. Every other one must be signed: with an unsigned type, C would
+;; compare a negative value or a bound as unsigned.
+(def- unsigned-constants () -> (list str)
+  (list "AM_CAP_TIMER" "AM_CAP_HAPTIC" "AM_CAP_NATIVE"))
+
+;; The active definition of `cname` in the core headers must have the value `want` and the signedness of the list above.
+(def- check-c-const ((macros (map str str)) (enums (map str (pair i64 bool))) (cname str) (want i64)) -> i64 !io
+  (let ((got (constant-value cname macros enums 0))
+        (unsigned (not (null (member cname (unsigned-constants))))))
+    (cond ((null got)
+           (chk nil (cat "no active integer definition of " cname " in the core headers"
+                         (if (has macros cname) (cat ", which define it as '" (get macros cname) "'") ""))))
+          (t (chk (and (fx= (car got) want) (if unsigned (cdr got) (not (cdr got))))
+                  (cat "core headers have " cname " as " (if (cdr got) "unsigned " "signed ") (str (car got))
+                       ", want " (if unsigned "unsigned " "signed ") (str want)))))))
+
+;; The first line of `want` that `have` lacks, or "".
+(def- first-missing ((want (list str)) (have (list str))) -> str
+  (cond ((null want) "")
+        ((null (member (car want) have)) (car want))
+        (t (first-missing (cdr want) have))))
+
+;; The core headers must leave every macro of <stdint.h> alone as the compiler has it: only then do INT64_C and the others
+;; mean what C says they do.
+(def- check-stdint-macros ((cc str) (lines (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list cc "-std=c11" "-dM" "-E" "-include" "stdint.h" "-x" "c" "/dev/null") "")))
+    (if (not (fx= (at r 0) 0)) (error (cat "test_constants_assets: inspect <stdint.h>:\n" (at r 2))))
+    (let ((lost (first-missing (s/split-lines (at r 1)) lines)))
+      (chk (equal lost "") (cat "the core headers change a macro of <stdint.h>: " lost)))))
+
+;; The protocol constants of touch.proto_ids that the core headers must match.
+(def- protocol-constants () -> (list (pair str i64))
+  (list
+    (cons "AM_OK" (p/AM-OK))
+    (cons "AM_ERR_INVALID" (p/AM-ERR-INVALID))
+    (cons "AM_ERR_CAP_DENIED" (p/AM-ERR-CAP-DENIED))
+    (cons "AM_Q4_COORD_MAX" (p/AM-Q4-COORD-MAX))
+    (cons "AM_VIEW_TEXT_FIELD" (p/AM-VIEW-TEXT-FIELD))
+    (cons "AM_VIEW_LAZY_LIST" (p/AM-VIEW-LAZY-LIST))
+    (cons "AM_VIEW_NATIVE" (p/AM-VIEW-NATIVE))
+    (cons "AM_EV_TAP" (p/AM-EV-TAP))
+    (cons "AM_EV_TEXT_CHANGE" (p/AM-EV-TEXT-CHANGE))
+    (cons "AM_EV_TOGGLE" (p/AM-EV-TOGGLE))
+    (cons "AM_EV_NAV_POP" (p/AM-EV-NAV-POP))
+    (cons "AM_EV_TIMER" (p/AM-EV-TIMER))
+    (cons "AM_EV_PINCH" (p/AM-EV-PINCH))
+    (cons "AM_EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP))
+    (cons "AM_EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT))
+    (cons "AM_EFF_TIMER" (p/AM-EFF-TIMER))
+    (cons "AM_EFF_HAPTIC" (p/AM-EFF-HAPTIC))
+    (cons "AM_EFF_NATIVE" (p/AM-EFF-NATIVE))
+    (cons "AM_CAP_TIMER" (p/AM-CAP-TIMER))
+    (cons "AM_CAP_HAPTIC" (p/AM-CAP-HAPTIC))
+    (cons "AM_CAP_NATIVE" (p/AM-CAP-NATIVE))
+    (cons "AM_PROP_BG_RGBA" (p/AM-PROP-BG-RGBA))
+    (cons "AM_PROP_FG_RGBA" (p/AM-PROP-FG-RGBA))
+    (cons "AM_PROP_TEXT_REV" (p/AM-PROP-TEXT-REV))
+    (cons "AM_PROP_ASSET_ID" (p/AM-PROP-ASSET-ID))
+    (cons "AM_PROP_A11Y_ROLE" (p/AM-PROP-A11Y-ROLE))
+    (cons "AM_PROP_IMAGE_URI" (p/AM-PROP-IMAGE-URI))
+    (cons "AM_PROP_NATIVE_KIND" (p/AM-PROP-NATIVE-KIND))))
+
+;; The protocol constants that the core headers no longer define, each with its value.
+(def- retired-constants () -> (list (vec any))
+  (list
+    (vec "AM_ERR_POLICY_DENIED" (p/AM-ERR-POLICY-DENIED) -25)
+    (vec "AM_ERR_DISPATCH_FAILED" (p/AM-ERR-DISPATCH-FAILED) -26)
+    (vec "AM_ERR_PAYLOAD_TOO_LARGE" (p/AM-ERR-PAYLOAD-TOO-LARGE) -27)
+    (vec "AM_MAX_PRESENT_DEPTH" (p/AM-MAX-PRESENT-DEPTH) 8)
+    (vec "AM_MAX_LAZY_TOTAL" (p/AM-MAX-LAZY-TOTAL) 16777216)
+    (vec "AM_MAX_LAZY_ROWS" (p/AM-MAX-LAZY-ROWS) 256)
+    (vec "AM_LAZY_ITEM_H_MIN" (p/AM-LAZY-ITEM-H-MIN) 16)
+    (vec "AM_LAZY_ITEM_H_MAX" (p/AM-LAZY-ITEM-H-MAX) 65536)
+    (vec "AM_NATIVE_EFF_BODY_MAX" (p/AM-NATIVE-EFF-BODY-MAX) 8192)
+    (vec "AM_NATIVE_EVENT_STR_MAX" (p/AM-NATIVE-EVENT-STR-MAX) 4096)
+    (vec "AM_PRES_NAV" (p/AM-PRES-NAV) 1)
+    (vec "AM_PRES_SHEET" (p/AM-PRES-SHEET) 2)
+    (vec "AM_PRES_ALERT" (p/AM-PRES-ALERT) 3)
+    (vec "AM_SHEET_DETENT_LARGE" (p/AM-SHEET-DETENT-LARGE) 0)
+    (vec "AM_SHEET_DETENT_MEDIUM" (p/AM-SHEET-DETENT-MEDIUM) 1)
+    (vec "AM_SHEET_DETENT_MEDIUM_AND_LARGE" (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE) 2)
+    (vec "AM_VIEW_BOX" (p/AM-VIEW-BOX) 0)
+    (vec "AM_VIEW_VSTACK" (p/AM-VIEW-VSTACK) 1)
+    (vec "AM_VIEW_HSTACK" (p/AM-VIEW-HSTACK) 2)
+    (vec "AM_VIEW_TEXT" (p/AM-VIEW-TEXT) 4)
+    (vec "AM_VIEW_BUTTON" (p/AM-VIEW-BUTTON) 5)
+    (vec "AM_VIEW_IMAGE" (p/AM-VIEW-IMAGE) 7)
+    (vec "AM_VIEW_TOGGLE" (p/AM-VIEW-TOGGLE) 10)
+    (vec "AM_PROP_FIELD_ID" (p/AM-PROP-FIELD-ID) 16)
+    (vec "AM_PROP_NATIVE_CONFIG" (p/AM-PROP-NATIVE-CONFIG) 109)
+    (vec "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT) 29)
+    (vec "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION) 21)))
+
+;; The two bounds of a fixnum, which the core headers must also match.
+(def- fixnum-bounds () -> (list (pair str i64))
+  (list (cons "AM_I_MOB_MIN" -288230376151711744) (cons "AM_I_MOB_MAX" 288230376151711743)))
+
+;; Fold check-c-const over a list of (cname . expected-value) pairs.
+(def- check-c-const-loop ((macros (map str str)) (enums (map str (pair i64 bool))) (xs (list (pair str i64))) (fails i64))
+  -> i64 !io
+  (if (null xs) fails
+    (check-c-const-loop macros enums (cdr xs) (fx+ fails (check-c-const macros enums (car (car xs)) (cdr (car xs)))))))
+
+;; Compare the constants of `xs` with what Clang reads in the core headers, or say that there is no Clang to ask.
+(def- check-header-constants ((xs (list (pair str i64)))) -> i64 (!io !fs-ro !exec)
+  (if-some (cc (harness/find-clang))
+    (let ((lines (s/split-lines (inspect-header cc (list "-dM" "-E")))))
+      (check-c-const-loop (macro-table lines (map))
+                          (enum-table (inspect-header cc (list "-Xclang" "-ast-dump=json" "-fsyntax-only")) 0 (map))
+                          xs (check-stdint-macros cc lines)))
+    (progn (print "[SKIP] test_constants_assets header constants: clang not found") 0)))
+
+;; The active 2^58 bounds, straight from the preprocessor over am_runtime.h and the chain below it. The
+;; compiler removes comments and normalizes the spelling of a definition, so an old value left in a
+;; comment can't cover for a wrong one, wherever the bounds live. No C source is written here.
+(def- mob-bounds () -> i64 (!io !fs-ro !exec)
+  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] active AM_I_MOB bounds: clang or cc not found") 0)
+      (let* ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
+                                   "-include" "am_runtime.h" "-dM" "-E" "-x" "c" "/dev/null") ""))
+             (lines (s/split-lines (at r 1))))
+        (if (not (fx= (at r 0) 0))
+          (chk nil (cat "preprocessing am_runtime.h for the AM_I_MOB bounds:\n" (at r 2)))
+          (fx+ (chk (not (null (member "#define AM_I_MOB_MIN (-INT64_C(288230376151711744))" lines)))
+                    "the active AM_I_MOB_MIN is -2^58")
+               (chk (not (null (member "#define AM_I_MOB_MAX ( INT64_C(288230376151711743))" lines)))
+                    "the active AM_I_MOB_MAX is 2^58 - 1")))))))
 
 ;; Skip horizontal ASCII spaces and tabs starting at i.
 (def- skip-ws ((txt str) (i i64) (n i64)) -> i64
@@ -46,39 +272,15 @@
           ((and (fx>= pos 8) (string-eq-at hdr (fx- pos 8) "#define ")) i0)
           (t (find-c-const-pos hdr cname (fx+ pos 1))))))))
 
-;; Extract a signed decimal constant from `NAME = VAL` or `#define NAME VAL` inside am_protocol.h.
-(def- check-c-const ((hdr str) (cname str) (want i64)) -> i64 !io
-  (let ((pos (find-c-const-pos hdr cname 0)))
-    (if (fx< pos 0)
-      (chk nil (cat "am_protocol.h missing constant " cname))
-      (let* ((n (len hdr))
-             (i0 (skip-ws hdr pos n))
-             (i0b (if (and (fx< i0 n) (fx= (byte hdr i0) 40)) (skip-ws hdr (fx+ i0 1) n) i0))
-             (neg (and (fx< i0b n) (fx= (byte hdr i0b) 45)))
-             (i1 (if neg (fx+ i0b 1) i0b))
-             (pr (parse-c-int-digits hdr i1 n 0 nil))
-             (val (if neg (fx- 0 (cdr pr)) (cdr pr))))
-        (chk (and (car pr) (fx= val want))
-             (cat "am_protocol.h mismatch " cname ": got=" (str val) " want=" (str want)))))))
+;; The text of every header of ext/touch/core, so that a retired constant is found in whichever one it comes back to.
+(def- core-header-text () -> str !fs-ro (header-texts (sys-readdir "ext/touch/core") ""))
+(def- header-texts ((names (list str)) (out str)) -> str !fs-ro
+  (cond ((null names) (if (equal out "") (error "test_constants_assets: no header in ext/touch/core") out))
+        ((s/ends-with (car names) ".h")
+         (header-texts (cdr names) (cat out "\n" (read-file (cat "ext/touch/core/" (car names))))))
+        (t (header-texts (cdr names) out))))
 
-;; The active 2^58 bounds, straight from the preprocessor over am_runtime.h and the chain below it. The
-;; compiler removes comments and normalizes the spelling of a definition, so an old value left in a
-;; comment can't cover for a wrong one, wherever the bounds live. No C source is written here.
-(def- mob-bounds () -> i64 (!io !fs-ro !exec)
-  (let ((cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
-    (if (null cc)
-      (progn (print "[SKIP] active AM_I_MOB bounds: clang or cc not found") 0)
-      (let* ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
-                                   "-include" "am_runtime.h" "-dM" "-E" "-x" "c" "/dev/null") ""))
-             (lines (s/split-lines (at r 1))))
-        (if (not (fx= (at r 0) 0))
-          (chk nil (cat "preprocessing am_runtime.h for the AM_I_MOB bounds:\n" (at r 2)))
-          (fx+ (chk (not (null (member "#define AM_I_MOB_MIN (-INT64_C(288230376151711744))" lines)))
-                    "the active AM_I_MOB_MIN is -2^58")
-               (chk (not (null (member "#define AM_I_MOB_MAX ( INT64_C(288230376151711743))" lines)))
-                    "the active AM_I_MOB_MAX is 2^58 - 1")))))))
-
-;; Retired C constants must stay absent from the header, and touch.proto_ids
+;; Retired C constants must stay absent from the headers, and touch.proto_ids
 ;; must still hold each independent value here.
 (def- check-retired-consts ((hdr str) (xs (list (vec any))) (fails i64)) -> i64 !io
   (if (null xs) fails
@@ -87,78 +289,15 @@
         (fx+ fails (fx+ (chk (fx= (at r 1) (at r 2)) (cat "canonical protocol constant " (at r 0)))
                         (chk (fx< (find-c-const-pos hdr (at r 0) 0) 0) (cat "retired C constant " (at r 0)))))))))
 
-;; touch.proto_ids owns the values. Keep this independent C mirror parity test while the header ships.
+;; touch.proto_ids owns the values. Keep this independent C mirror parity test while the core headers ship.
 (def- test-protocol-constants () -> i64 (!io !fs-ro !exec)
-  (let* ((hdr (read-file "ext/touch/core/am_protocol.h"))
-         (checks
-           (list
-             (cons "AM_OK" (p/AM-OK))
-             (cons "AM_ERR_INVALID" (p/AM-ERR-INVALID))
-             (cons "AM_ERR_CAP_DENIED" (p/AM-ERR-CAP-DENIED))
-             (cons "AM_Q4_COORD_MAX" (p/AM-Q4-COORD-MAX))
-             (cons "AM_VIEW_TEXT_FIELD" (p/AM-VIEW-TEXT-FIELD))
-             (cons "AM_VIEW_LAZY_LIST" (p/AM-VIEW-LAZY-LIST))
-             (cons "AM_VIEW_NATIVE" (p/AM-VIEW-NATIVE))
-             (cons "AM_EV_TAP" (p/AM-EV-TAP))
-             (cons "AM_EV_TEXT_CHANGE" (p/AM-EV-TEXT-CHANGE))
-             (cons "AM_EV_TOGGLE" (p/AM-EV-TOGGLE))
-             (cons "AM_EV_NAV_POP" (p/AM-EV-NAV-POP))
-             (cons "AM_EV_TIMER" (p/AM-EV-TIMER))
-             (cons "AM_EV_PINCH" (p/AM-EV-PINCH))
-             (cons "AM_EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP))
-             (cons "AM_EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT))
-             (cons "AM_EFF_TIMER" (p/AM-EFF-TIMER))
-             (cons "AM_EFF_HAPTIC" (p/AM-EFF-HAPTIC))
-             (cons "AM_EFF_NATIVE" (p/AM-EFF-NATIVE))
-             (cons "AM_CAP_TIMER" (p/AM-CAP-TIMER))
-             (cons "AM_CAP_HAPTIC" (p/AM-CAP-HAPTIC))
-             (cons "AM_CAP_NATIVE" (p/AM-CAP-NATIVE))
-             (cons "AM_PROP_BG_RGBA" (p/AM-PROP-BG-RGBA))
-             (cons "AM_PROP_FG_RGBA" (p/AM-PROP-FG-RGBA))
-             (cons "AM_PROP_TEXT_REV" (p/AM-PROP-TEXT-REV))
-             (cons "AM_PROP_ASSET_ID" (p/AM-PROP-ASSET-ID))
-             (cons "AM_PROP_A11Y_ROLE" (p/AM-PROP-A11Y-ROLE))
-             (cons "AM_PROP_IMAGE_URI" (p/AM-PROP-IMAGE-URI))
-             (cons "AM_PROP_NATIVE_KIND" (p/AM-PROP-NATIVE-KIND))))
-         (retired
-           (list
-             (vec "AM_ERR_POLICY_DENIED" (p/AM-ERR-POLICY-DENIED) -25)
-             (vec "AM_ERR_DISPATCH_FAILED" (p/AM-ERR-DISPATCH-FAILED) -26)
-             (vec "AM_ERR_PAYLOAD_TOO_LARGE" (p/AM-ERR-PAYLOAD-TOO-LARGE) -27)
-             (vec "AM_MAX_PRESENT_DEPTH" (p/AM-MAX-PRESENT-DEPTH) 8)
-             (vec "AM_MAX_LAZY_TOTAL" (p/AM-MAX-LAZY-TOTAL) 16777216)
-             (vec "AM_MAX_LAZY_ROWS" (p/AM-MAX-LAZY-ROWS) 256)
-             (vec "AM_LAZY_ITEM_H_MIN" (p/AM-LAZY-ITEM-H-MIN) 16)
-             (vec "AM_LAZY_ITEM_H_MAX" (p/AM-LAZY-ITEM-H-MAX) 65536)
-             (vec "AM_NATIVE_EFF_BODY_MAX" (p/AM-NATIVE-EFF-BODY-MAX) 8192)
-             (vec "AM_NATIVE_EVENT_STR_MAX" (p/AM-NATIVE-EVENT-STR-MAX) 4096)
-             (vec "AM_PRES_NAV" (p/AM-PRES-NAV) 1)
-             (vec "AM_PRES_SHEET" (p/AM-PRES-SHEET) 2)
-             (vec "AM_PRES_ALERT" (p/AM-PRES-ALERT) 3)
-             (vec "AM_SHEET_DETENT_LARGE" (p/AM-SHEET-DETENT-LARGE) 0)
-             (vec "AM_SHEET_DETENT_MEDIUM" (p/AM-SHEET-DETENT-MEDIUM) 1)
-             (vec "AM_SHEET_DETENT_MEDIUM_AND_LARGE" (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE) 2)
-             (vec "AM_VIEW_BOX" (p/AM-VIEW-BOX) 0)
-             (vec "AM_VIEW_VSTACK" (p/AM-VIEW-VSTACK) 1)
-             (vec "AM_VIEW_HSTACK" (p/AM-VIEW-HSTACK) 2)
-             (vec "AM_VIEW_TEXT" (p/AM-VIEW-TEXT) 4)
-             (vec "AM_VIEW_BUTTON" (p/AM-VIEW-BUTTON) 5)
-             (vec "AM_VIEW_IMAGE" (p/AM-VIEW-IMAGE) 7)
-             (vec "AM_VIEW_TOGGLE" (p/AM-VIEW-TOGGLE) 10)
-             (vec "AM_PROP_FIELD_ID" (p/AM-PROP-FIELD-ID) 16)
-             (vec "AM_PROP_NATIVE_CONFIG" (p/AM-PROP-NATIVE-CONFIG) 109)
-             (vec "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT) 29)
-             (vec "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION) 21))))
-    (fx+ (check-c-const-loop hdr checks
-                             (fx+ (chk (fx= (fx+ (len checks) (len retired)) 55) "exact 55 protocol constant checks") (check-retired-consts hdr retired 0)))
-         (fx+ (mob-bounds)
-              (fx+ (chk (fx= (p/AM-I-MOB-MIN) -288230376151711744) "AM-I-MOB-MIN == -2^58")
-                   (chk (fx= (p/AM-I-MOB-MAX) 288230376151711743) "AM-I-MOB-MAX == 2^58 - 1"))))))
-
-;; Fold check-c-const over a list of (cname . expected-value) pairs.
-(def- check-c-const-loop ((hdr str) (xs (list (pair str i64))) (fails i64)) -> i64 !io
-  (if (null xs) fails
-    (check-c-const-loop hdr (cdr xs) (fx+ fails (check-c-const hdr (car (car xs)) (cdr (car xs)))))))
+  (let ((checks (protocol-constants)) (retired (retired-constants)))
+    (fx+ (fx+ (chk (fx= (fx+ (len checks) (len retired)) 55) "exact 55 protocol constant checks")
+              (check-retired-consts (core-header-text) retired 0))
+         (fx+ (check-header-constants (append checks (fixnum-bounds)))
+              (fx+ (mob-bounds)
+                   (fx+ (chk (fx= (p/AM-I-MOB-MIN) -288230376151711744) "AM-I-MOB-MIN == -2^58")
+                        (chk (fx= (p/AM-I-MOB-MAX) 288230376151711743) "AM-I-MOB-MAX == 2^58 - 1")))))))
 
 ;; Replace '.' with '_' to form Android drawable XML filenames (e.g. heart.fill -> ic_heart_fill.xml).
 (def- icon-to-drawable ((name str) (i i64) (n i64) (sb !strbuf)) -> str

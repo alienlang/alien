@@ -22,12 +22,13 @@
             "--strict-types" "--caps" "ffi,io,actors,try" "-O2"
             "--file" (sh/path-join root "tests/touch/leaf_s/ios_scalar/ios_parity_driver.aln") "--out-obj" obj) ""))
 
-  ;; Keep live C property-default parity without emitting any C test source.
+  ;; Keep live C property-default parity without emitting any C test source. The compiler finds the defaults in the runtime
+  ;; header or in any core header that it includes.
   (def- header-object ((cc str) (root str) (obj str)) -> (tuple i64 str str) !exec
     (sh/exec-cmd
       (list cc "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
             "-x" "c" "-Dstatic=" "-Dinline=" "-ffunction-sections" "-c"
-            (sh/path-join root "ext/touch/core/am_protocol.h") "-o" obj) ""))
+            (sh/path-join root "ext/touch/core/am_runtime.h") "-o" obj) ""))
 
   ;; Do not wrap allocators in the sanitizer runtime itself.
   (def- wraps ((linux bool) (oom bool)) -> (list str)
