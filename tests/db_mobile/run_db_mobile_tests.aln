@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/ and its
 ;;; folders. The native suites of every folder share one pool, longest first, so no folder waits for the slowest suite of
-;;; the one before it. On a host with Bun the Web SDK suite runs by itself after the pool. The wasm32 pass still takes one
-;;; folder after another.
+;;; the one before it. On a host with Bun the Web SDK suite runs by itself after the pool. The wasm32 pass shares one
+;;; bounded pool for every folder as well, reusing the same ordering, thread limit and module cache.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
 ;;;        [--require-lean]
 ;;; The suite rules (pure versus shebang script suites, fail-closed result checks, skip accounting) live in
@@ -164,17 +164,6 @@
            (append flags (list "--lib-dir" here)))
           (t flags))))
 
-;; Run the pure suites of every folder in turn as wasm32 programs and return the first nonzero exit code (0 when all
-;; pass). A failing folder does not stop the later ones.
-(def- run-wasm-folders ((root str) (folders (list str)) (filt str) (jobs i64) (flags (list str)) (rc i64)) -> i64
-    (!io !fs !fs-ro !exec !actors !try)
-  (if (null folders)
-    rc
-    (let* ((sub (car folders))
-           (r (sr/run-wasm-suite-dir root (folder-dir sub) (cat (folder-label sub) " (wasm32)") filt jobs
-                                     (folder-flags root sub flags))))
-      (run-wasm-folders root (cdr folders) filt jobs flags (if (fx= rc 0) r rc)))))
-
 ;; ---------------------------------------------------------------------------
 ;; The native pass: one pool for every folder
 ;; ---------------------------------------------------------------------------
@@ -287,10 +276,12 @@
 (def- print-skips ((path str) (skips (list str))) -> i64 !io
   (if (null skips) 0 (progn (print (cat "  " (car skips) " (" path ")")) (print-skips path (cdr skips)))))
 
-;; Report one suite and return #(passed failed skipped-checks).
-(def- report-suite ((r SuiteResult)) -> (vec i64) !io
-  (let* ((path (printable (cat "tests/db_mobile/" (at r 0)))) (text (cat (at r 2) "\n" (at r 3)))
-         (why (sr/suite-check-output (at r 1) (at r 2) (at r 3))) (skips (sr/suite-skip-lines text)) (ms (str (at r 4))))
+;; Report one suite and return #(passed failed skipped-checks). The wasm32 pass only adds the marker and checks the
+;; wrapper's own output, so both passes share this one reporting path.
+(def- report-suite ((r SuiteResult) (wasm? bool)) -> (vec i64) !io
+  (let* ((path (printable (cat "tests/db_mobile/" (at r 0) (if wasm? " (wasm32)" "")))) (text (cat (at r 2) "\n" (at r 3)))
+         (why (if wasm? (sr/wasm-check-output (at r 1) (at r 2) (at r 3)) (sr/suite-check-output (at r 1) (at r 2) (at r 3))))
+         (skips (sr/suite-skip-lines text)) (ms (str (at r 4))))
     (if (equal why "")
       (progn (print (cat (if (null skips) "[PASS] " "[PASS-WITH-SKIPS] ") path " (" ms " ms)"))
              (print-skips path skips)
@@ -305,8 +296,8 @@
   (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2))))
 
 ;; Report the results in order and return their tally.
-(def- report-suites ((rs (list SuiteResult)) (tally (vec i64))) -> (vec i64) !io
-  (if (null rs) tally (report-suites (cdr rs) (tally+ tally (report-suite (car rs))))))
+(def- report-suites ((rs (list SuiteResult)) (tally (vec i64)) (wasm? bool)) -> (vec i64) !io
+  (if (null rs) tally (report-suites (cdr rs) (tally+ tally (report-suite (car rs) wasm?)) wasm?)))
 
 ;; Summed time of the results in milliseconds.
 (def- total-ms ((rs (list SuiteResult)) (acc i64)) -> i64
@@ -332,7 +323,7 @@
     -> (pair (vec i64) i64) !io
   (if (null folders)
     (cons total rc)
-    (let* ((sub (car folders)) (rs (in-folder sub paths results nil)) (tally (report-suites rs (vec 0 0 0)))
+    (let* ((sub (car folders)) (rs (in-folder sub paths results nil)) (tally (report-suites rs (vec 0 0 0) nil))
            (_ (print (sr/suite-summary-line (folder-label sub) tally (total-ms rs 0))))
            (r (if (fx= (at tally 1) 0) (check-folder (folder-shards (sharded-suites) sub) (children rs) 0) 1)))
       (report-folders (cdr folders) paths results (tally+ total tally) (if (fx= rc 0) r rc)))))
@@ -369,6 +360,67 @@
                (if (null tmp)
                  (progn (print-err "[FAIL] AlienDB Mobile: cannot create a job directory") 1)
                  (run-pool aroot tmp folders paths jobs flags)))))))))
+
+;; ---------------------------------------------------------------------------
+;; The wasm32 pass: one pool for every folder
+;; ---------------------------------------------------------------------------
+
+;; The non-shebang paths among paths, in order. Script suites are host scripts and never run as wasm32 programs.
+(def- wasm-pure ((root str) (paths (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (cond ((null paths) (reverse acc))
+        ((sr/suite-script-p (sh/read-file-or (sh/path-join root (cat "tests/db_mobile/" (car paths))) ""))
+         (wasm-pure root (cdr paths) acc))
+        (t (wasm-pure root (cdr paths) (cons (car paths) acc)))))
+
+;; The compiler flags of each path of paths, in order, using the same per-folder flags as the native pass.
+(def- wasm-flags-lists ((root str) (paths (list str)) (flags (list str)) (acc (list (list str)))) -> (list (list str)) (!fs-ro)
+  (if (null paths)
+    (reverse acc)
+    (wasm-flags-lists root (cdr paths) flags (cons (folder-flags root (folder-of (car paths)) flags) acc))))
+
+;; The folders that hold a wasm32 suite among paths, in order.
+(def- wasm-folders ((paths (list str))) -> (list str)
+  (s/sort-strings (map-keys (matching-folders paths "" (make-map)))))
+
+;; The results grouped by folder in one pass over paths, so reporting does not rescan every path per folder.
+(def- group-results ((paths (list str)) (results (map str SuiteResult)) (acc (map str (list SuiteResult))))
+    -> (map str (list SuiteResult))
+  (if (null paths)
+    acc
+    (let* ((sub (folder-of (car paths))) (item (get results (car paths)))
+           (xs (if (has acc sub) (get acc sub) nil)))
+      (group-results (cdr paths) results (put acc sub (cons item xs))))))
+
+;; Report each folder with a summary that adds up the time of its suites. Returns the tally of all folders and the first
+;; nonzero exit code.
+(def- report-wasm-folders ((folders (list str)) (buckets (map str (list SuiteResult))) (total (vec i64)) (rc i64))
+    -> (pair (vec i64) i64) !io
+  (if (null folders)
+    (cons total rc)
+    (let* ((sub (car folders)) (rs (reverse (if (has buckets sub) (get buckets sub) nil)))
+           (tally (report-suites rs (vec 0 0 0) t))
+           (_ (print (sr/suite-summary-line (cat (folder-label sub) " (wasm32)") tally (total-ms rs 0))))
+           (r (if (fx= (at tally 1) 0) 0 1)))
+      (report-wasm-folders (cdr folders) buckets (tally+ total tally) (if (fx= rc 0) r rc)))))
+
+;; The wasm32 pool runs at most four at once, since base already ran up to DB_MOBILE_TEST_JOBS (8 by default) wasm
+;; jobs per folder, so four never runs more at once than base did at default jobs. Native keeps its jobs unchanged.
+(def- wasm-jobs ((jobs i64)) -> i64
+  (if (fx< jobs 4) jobs 4))
+
+;; Run the pure suites of every folder in one bounded pool as wasm32 programs and report them by folder.
+(def- run-wasm-pool ((root str) (listed (list str)) (filt str) (jobs i64) (flags (list str))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((filtered (matching listed filt nil)) (pure (wasm-pure root filtered nil)) (ordered (start-order filtered))
+         (flists (wasm-flags-lists root ordered flags nil)) (start (sys-time-ns))
+         (wjobs (wasm-jobs jobs))
+         (res (sr/run-wasm-pool root "tests/db_mobile" "AlienDB Mobile (wasm32)" ordered flists filt wjobs)))
+    (if (null (cdr res))
+      (car res)
+      (let* ((rs (cdr res)) (by (by-path rs (make-map))) (buckets (group-results pure by (make-map)))
+             (r (report-wasm-folders (wasm-folders pure) buckets (vec 0 0 0) 0)))
+        (print (sr/suite-summary-line "AlienDB Mobile wasm32 pass" (car r) (fx/ (fx- (sys-time-ns) start) 1000000)))
+        (cdr r)))))
 
 ;; Value of the `KEY=digits` field in a summary line, or "" when it is missing or not a number.
 (def- field ((line str) (key str)) -> str
@@ -460,7 +512,7 @@
       ((or lean-only (null (sh/sys-which "timeout"))) 0)
       (native-only
        (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by " (if (get opts "fast") "--fast" "--no-wasm"))) 0))
-      (t (run-wasm-folders root folders filt jobs flags 0)))))
+      (t (run-wasm-pool root (car listing) filt jobs flags)))))
 
 ;; CLI entrypoint: resolve the checkout from the selected script first (the working directory only as a fallback).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

@@ -159,6 +159,8 @@
 ;; wasm-caps-mix passes mixed-case --caps FFI,IO --strict-types.
 (def- driver-source () -> str
   (cat "#!/usr/bin/env alien-run\n(import str :as s)\n(import suite_runner :as sr)\n"
+       "(def- rep ((n i64) (f (list str)) (acc (list (list str)))) -> (list (list str))\n"
+       "  (if (fx= n 0) (reverse acc) (rep (fx- n 1) f (cons f acc))))\n"
        "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)\n"
        "  (let* ((a (cdr (sys-argv)))\n"
        "         (m (nth 4 a))\n"
@@ -166,9 +168,12 @@
        "                      ((equal m \"wasm-io\") (list \"-O2\" \"--strict-types\"))\n"
        "                      ((equal m \"wasm-caps-mix\") (list \"-O2\" \"--caps\" \"FFI,IO\" \"--strict-types\"))\n"
        "                      (t (list \"-O2\" \"--caps\" \"none\" \"--strict-types\")))))\n"
-       "    (if (or (equal m \"wasm\") (equal m \"wasm-io\") (equal m \"wasm-caps-mix\"))\n"
-       "      (sr/run-wasm-suite-dir (nth 0 a) (nth 1 a) \"Fixture\" (nth 2 a) (or (s/parse-uint (nth 3 a)) 0) flags)\n"
-       "      (sr/run-suite-dir (nth 0 a) (nth 1 a) \"Fixture\" (nth 2 a) (or (s/parse-uint (nth 3 a)) 0) flags))))\n"))
+       "    (if (equal m \"wpool\")\n"
+       "      (let* ((paths (s/split-str (nth 5 a) \",\")) (flists (rep (len paths) flags nil)))\n"
+       "        (car (sr/run-wasm-pool (nth 0 a) (nth 1 a) \"Fixture\" paths flists (nth 2 a) (or (s/parse-uint (nth 3 a)) 0))))\n"
+       "      (if (or (equal m \"wasm\") (equal m \"wasm-io\") (equal m \"wasm-caps-mix\"))\n"
+       "        (sr/run-wasm-suite-dir (nth 0 a) (nth 1 a) \"Fixture\" (nth 2 a) (or (s/parse-uint (nth 3 a)) 0) flags)\n"
+       "        (sr/run-suite-dir (nth 0 a) (nth 1 a) \"Fixture\" (nth 2 a) (or (s/parse-uint (nth 3 a)) 0) flags)))))"))
 
 ;; Write every fixture under dir; true on success.
 (def- write-all ((dir str) (fs (list (pair str str)))) -> bool !fs
@@ -300,6 +305,7 @@
                     (and made (fx= (at r 0) 1) (contains-p (at r 1) "cases /a_test.aln (main returned 1"))))
              (cdpath-case root tmp drv fix)
              (wasm-case root tmp drv fix)
+             (wasm-pool-shim-cases root tmp drv)
              (runner-cli-cases root tmp drv fix)
              (hostile-cases root tmp drv)
              (let* ((dash (sh/path-join tmp "dash"))
@@ -398,6 +404,28 @@
 ;; Shell-safe single-quoting for paths embedded in generated /bin/sh shim scripts (handles apostrophes).
 (def- sh-quote ((s str)) -> str
   (cat "'" (s/replace-all s "'" "'\\''") "'"))
+
+;; True when the first E line follows at least two S lines, so two compiles truly overlapped.
+(def- trace-overlap ((lines (list str)) (s i64)) -> bool
+  (cond ((null lines) (fx>= s 2))
+        ((s/starts-with (car lines) "S ") (trace-overlap (cdr lines) (fx+ s 1)))
+        ((s/starts-with (car lines) "E ") (fx>= s 2))
+        (t (trace-overlap (cdr lines) s))))
+
+;; True when every S line carries the expected worker count and a run module cache path.
+(def- trace-env-ok-p ((lines (list str)) (want str) (cache (? str))) -> bool
+  (cond ((null lines) t)
+        ((not (s/starts-with (car lines) "S ")) (trace-env-ok-p (cdr lines) want cache))
+        (t (let* ((p (s/split-str (car lines) " ")))
+             (and (fx= (len p) 4) (equal (nth 2 p) want) (s/ends-with (nth 3 p) "/modcache")
+                  (or (null cache) (equal (nth 3 p) cache))
+                  (trace-env-ok-p (cdr lines) want (if (null cache) (nth 3 p) cache)))))))
+
+;; How many S lines the trace holds.
+(def- trace-s-count ((lines (list str)) (acc i64)) -> i64
+  (cond ((null lines) acc)
+        ((s/starts-with (car lines) "S ") (trace-s-count (cdr lines) (fx+ acc 1)))
+        (t (trace-s-count (cdr lines) acc))))
 
 ;; Wasm edge-case fixtures: 8 valid suites (plain, typed user `eq`, double-quoted form, `!dyn` under `--caps none`,
 ;; sibling module import, sibling `suite.aln` helper, dotted `pkg.peer` subdir import, `(def- main) + (export main)`)
@@ -646,9 +674,12 @@
                     (progn (print "[SKIP] suite_runner mount-namespace node checks: timeout not found") t))
                    (t (let* ((drv-args (list (sh/path-join root "build/alien-run") "--lib-dir"
                                              (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tools/scripts") drv root fix "a_pass" "2" "wasm"))
+                             (pool-args (list (sh/path-join root "build/alien-run") "--lib-dir"
+                                              (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tools/scripts") drv root fix "a_pass" "2" "wpool" "a_pass_test.aln"))
                              (r-old (run-ns h-old old-n "node" drv-args))
                              (r-bad (run-ns h-bad bad-n "node" drv-args))
-                             (r-term (run-ns h-term term-n "node" drv-args)))
+                             (r-term (run-ns h-term term-n "node" drv-args))
+                             (r-pool-old (run-ns h-old old-n "node" pool-args)))
                         (and (chk "old Node skips cleanly with [SKIP]"
                                   (and (fx= (at r-old 0) 0)
                                        (contains-p (at r-old 1) "[SKIP] Fixture: node >= 20 with node:wasi required")))
@@ -656,7 +687,10 @@
                                   (and (fx= (at r-bad 0) 1) (contains-p (at r-bad 2) "node probe failed (exit 1)")))
                              (chk "SIGTERM-ignoring node probe is hard-killed with exit 137"
                                   (and (fx= (at r-term 0) 1)
-                                       (contains-p (at r-term 2) "node probe failed (exit 137)")))))))))
+                                       (contains-p (at r-term 2) "node probe failed (exit 137)")))
+                             (chk "pooled old Node skips cleanly with [SKIP]"
+                                  (and (fx= (at r-pool-old 0) 0)
+                                       (contains-p (at r-pool-old 1) "[SKIP] Fixture: node >= 20 with node:wasi required")))))))))
            (and (chk "mount-namespace fixtures" made) to-ok node-ok))))))
 
 ;; The wasm mode over the fixtures: skips explicitly when --no-wasm (DB_MOBILE_NO_WASM=1) is set or node is absent or
@@ -952,6 +986,169 @@
                    (contains-p out "h/b\\n[FAIL] injected_test.aln:1:")
                    (contains-p out "AlienDB Mobile h summary: 1 passed, 1 failed"))))))
 
+;; Listing errors name the damaged file or folder, so a line break there must not start a line either. An empty folder
+;; with such a name is reported by the listing before anything runs.
+(def- listing-error-cases ((mini str) (mdir str) (argv (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((evil (sh/path-join mdir "bad\n[FAIL] forged"))
+         (made (sh/mkdir-p evil))
+         (r (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) (append argv (list "--filter" "a_ok")) nil))
+         (out (at r 1))
+         (gone (sh/rm-rf evil)))
+    (and (chk "listing error fixtures" (and made gone))
+         (chk "a hostile listing error fails the run" (fx= (at r 0) 1))
+         (chk "a line break in a listing error can't start a line"
+              (and (not (contains-p out "\n[FAIL] forged")) (not (contains-p out "\r"))))
+         (chk "listing errors are shown escaped"
+              (contains-p out "bad\\n[FAIL] forged: empty directory")))))
+
+;; The wasm32 pass takes the pure suites of all folders into one pool, each folder has its own summary, and script
+;; suites never run as wasm32.
+(def- wasm-pool-cases ((mini str) (mdir str) (wargv (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (cond ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
+         (progn (print "[SKIP] suite_runner wasm pool: skipped by --no-wasm") t))
+        (t (let* ((made (and (sh/mkdir-p (sh/path-join mdir "x")) (sh/mkdir-p (sh/path-join mdir "y"))
+                    (write-file (sh/path-join mdir "wpool_a_test.aln") "(def main () -> i64 0)\n")
+                    (write-file (sh/path-join mdir "x/wpool_b_test.aln") "(def main () -> i64 0)\n")
+                    (write-file (sh/path-join mdir "y/wpool_c_test.aln") "(def main () -> i64 0)\n")
+                    (write-file (sh/path-join mdir "x/wpool_script_test.aln") (script-suite "(progn (print 0) 0)"))))
+         (r (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil)
+                                      (cons "ALIEN_MOD_CACHE" nil))
+                                     (append wargv (list "--filter" "wpool_")) nil))
+         (out (at r 1))
+         (r8 (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil)
+                                       (cons "ALIEN_MOD_CACHE" nil))
+                                      (list (sh/path-join mini "build/alien-run") "--lib-dir" (sh/path-join mini "lib")
+                                            "--lib-dir" (sh/path-join mini "tools/scripts") (sh/path-join mdir "run_db_mobile_tests.aln")
+                                            "--filter" "wpool_" "--jobs" "8") nil))
+         (out8 (at r8 1))
+         (r2 (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" nil))
+                                      (list (sh/path-join mini "build/alien-run") "--lib-dir" (sh/path-join mini "lib") "--lib-dir" (sh/path-join mini "tools/scripts") (sh/path-join mdir "run_db_mobile_tests.aln") "--filter" "wpool_" "--jobs" "2") nil))
+         (o2 (at r2 1))
+         (r1 (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" nil))
+                                      (list (sh/path-join mini "build/alien-run") "--lib-dir" (sh/path-join mini "lib") "--lib-dir" (sh/path-join mini "tools/scripts") (sh/path-join mdir "run_db_mobile_tests.aln") "--filter" "wpool_" "--jobs" "1") nil))
+         (o1 (at r1 1))
+         (r3 (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" nil))
+                                      (list (sh/path-join mini "build/alien-run") "--lib-dir" (sh/path-join mini "lib") "--lib-dir" (sh/path-join mini "tools/scripts") (sh/path-join mdir "run_db_mobile_tests.aln") "--filter" "wpool_" "--jobs" "3") nil))
+         (o3 (at r3 1))
+         (gone (and (sh/rm-rf (sh/path-join mdir "x")) (sh/rm-rf (sh/path-join mdir "y"))
+                    (sys-unlink (sh/path-join mdir "wpool_a_test.aln")))))
+    (and (chk "wasm pool fixtures" (and made gone))
+         (if (or (contains-p out "AlienDB Mobile (wasm32): node not found")
+                 (contains-p out "AlienDB Mobile (wasm32): node >= 20"))
+           (progn (print "[SKIP] suite_runner wasm pool: node not found or old")
+                  (and (fx= (at r 0) 0) (contains-p out "AlienDB Mobile (wasm32): node")))
+           (and (chk "one wasm pool runs the suites of every folder"
+                     (and (fx= (at r 0) 0)
+                          (contains-p out "AlienDB Mobile (wasm32): running 3 suites (jobs=4)")
+                          (contains-p out "[PASS] tests/db_mobile/x/wpool_b_test.aln (wasm32)")
+                          (contains-p out "[PASS] tests/db_mobile/wpool_a_test.aln (wasm32)")
+                          (contains-p out "[PASS] tests/db_mobile/y/wpool_c_test.aln (wasm32)")))
+                (chk "script suites do not run as wasm32"
+                     (not (contains-p out "[PASS] tests/db_mobile/x/wpool_script_test.aln (wasm32)")))
+                (chk "each folder has its summary"
+                     (and (contains-p out "AlienDB Mobile (wasm32) summary: 1 passed, 0 failed")
+                          (contains-p out "AlienDB Mobile x (wasm32) summary: 1 passed, 0 failed")
+                          (contains-p out "AlienDB Mobile y (wasm32) summary: 1 passed, 0 failed")
+                          (contains-p out "AlienDB Mobile wasm32 pass summary: 3 passed, 0 failed")))
+                (chk "eight requested wasm jobs are capped to four beside other compiles"
+                     (contains-p out8 "AlienDB Mobile (wasm32): running 3 suites (jobs=4)"))
+                (chk "one requested wasm job stays one"
+                     (contains-p o1 "AlienDB Mobile (wasm32): running 3 suites (jobs=1)"))
+                (chk "two requested wasm jobs never grow to four"
+                     (contains-p o2 "AlienDB Mobile (wasm32): running 3 suites (jobs=2)"))
+                (chk "three requested wasm jobs stay three"
+                     (contains-p o3 "AlienDB Mobile (wasm32): running 3 suites (jobs=3)")))))))))
+
+;; A relative pool root must still find the compiler, and the compilers of a two-job pool must really run beside each
+;; other with the shared cache and the computed thread limit. A shim compiler records each invocation's environment
+;; and start/end, so a dropped assignment, a forced single worker, or a serial pool all fail here.
+(def- wasm-pool-shim-cases ((root str) (tmp str) (drv str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ln (sh/sys-which "ln")))
+    (cond
+      ((null ln) (progn (print "[SKIP] suite_runner wasm pool shim: ln not found") t))
+      ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
+       (progn (print "[SKIP] suite_runner wasm pool shim: skipped by --no-wasm") t))
+      ((null (sh/sys-which "node"))
+       (progn (print "[SKIP] suite_runner wasm pool shim: node not found") t))
+      (t (let* ((proot (sh/path-join tmp "pool-shim-root")) (pfix (sh/path-join tmp "pool-shim-fix"))
+                (trace (sh/path-join tmp "pool-trace.txt"))
+                (alien-q (sh-quote (sh/path-join root "build/alien"))) (trace-q (sh-quote trace))
+                (sh-alien (sh/path-join proot "build/alien")) (ar (sh/path-join root "build/alien-run"))
+                (ar-link (and (sh/mkdir-p (sh/path-join proot "build"))
+                              (fx= (at (sh/exec-cmd (list (or ln "") "-s" ar (sh/path-join proot "build/alien-run")) nil) 0) 0)))
+                (made (and (sh/mkdir-p (sh/path-join proot "build")) (sh/mkdir-p (sh/path-join proot "lib"))
+                           (sh/mkdir-p (sh/path-join pfix "x")) (sh/mkdir-p (sh/path-join pfix "y")) ar-link
+                           (write-file (sh/path-join pfix "a_test.aln") "(def main () -> i64 0)\n")
+                           (write-file (sh/path-join pfix "x/b_test.aln") "(def main () -> i64 0)\n")
+                           (write-file (sh/path-join pfix "y/c_test.aln") "(def main () -> i64 0)\n")
+                           (write-file sh-alien
+                                       (cat "#!/bin/sh\nprintf 'S %s %s %s\n' \"$$\" \"$ALIEN_POOL_MAX_WORKERS\" \"$ALIEN_MOD_CACHE\" >> " trace-q "\n"
+                                            "sleep 1\n" alien-q " \"$@\"\nrc=$?\nprintf 'E %s\n' \"$$\" >> " trace-q "\nexit $rc\n"))
+                           (sh/chmod "755" sh-alien)))
+                (r (sh/exec-in-dir proot (list (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" nil))
+                                    (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                                  "--lib-dir" (sh/path-join root "tools/scripts") drv)
+                                            (list "." pfix "" "2" "wpool" "a_test.aln,x/b_test.aln,y/c_test.aln")) nil))
+                (out (at r 1)) (lines (s/split-lines (sh/read-file-or trace "")))
+                (share (fx/ (sh/nproc) 2)) (want (str (if (fx< share 1) 1 share)))
+                (failfix (sh/path-join tmp "pool-fail-fix"))
+                (made2 (and (sh/mkdir-p (sh/path-join failfix "x"))
+                            (write-file (sh/path-join failfix "a_test.aln") "(def main () -> i64 0)\n")
+                            (write-file (sh/path-join failfix "x/b_test.aln") "(def main () -> i64 1)\n")))
+                (r2 (sh/exec-in-dir root (list (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" nil))
+                                      (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tools/scripts") drv)
+                                              (list root failfix "" "2" "wpool" "a_test.aln,x/b_test.aln")) nil)))
+            (and (chk "wasm pool shim fixtures" made)
+                 (if (or (contains-p out "Fixture: node not found")
+                         (contains-p out "Fixture: node >= 20 with node:wasi required"))
+                   (progn (print "[SKIP] suite_runner wasm pool shim: node not found or old")
+                          (and (fx= (at r 0) 0) (contains-p out "Fixture: node")))
+                   (and (chk "relative root pooled run passes"
+                             (and (fx= (at r 0) 0) (contains-p out "Fixture: running 3 suites (jobs=2)")))
+                        (chk "every wasm compile sees the shared cache and computed thread limit"
+                             (and (fx= (trace-s-count lines 0) 6) (trace-env-ok-p lines want nil)))
+                        (chk "two wasm compiles overlap in a two-job pool" (trace-overlap lines 0))
+                        (chk "a failing suite makes the pooled return non-zero"
+                             (and made2 (fx= (at r2 0) 1) (contains-p (at r2 1) "Fixture: running 2 suites (jobs=2)")))))))))))
+;; The pooled wasm32 failure paths: with every wasm compile failing under the shim the native pass still passes while
+;; the pooled pass must report failures and exit non-zero, and a request for eight jobs must run the pool with four.
+(def- wasm-pool-fail-cases ((root str) (mini str) (mdir str) (mlib str) (mtools str) (runner str) (ln str)) -> bool
+    (!io !fs !fs-ro !exec !try)
+  (cond ((equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
+         (progn (print "[SKIP] suite_runner wasm pool fail: skipped by --no-wasm") t))
+        ((null (sh/sys-which "node"))
+         (progn (print "[SKIP] suite_runner wasm pool fail: node not found") t))
+        (t (let* ((build (sh/path-join mini "build")) (bin (sh/path-join build "alien"))
+                  (made (and (sh/mkdir-p (sh/path-join mdir "x")) (sh/mkdir-p (sh/path-join mdir "y"))
+                             (write-file (sh/path-join mdir "wpool_a_test.aln") "(def main () -> i64 0)\n")
+                             (write-file (sh/path-join mdir "x/wpool_b_test.aln") "(def main () -> i64 0)\n")
+                             (write-file (sh/path-join mdir "y/wpool_c_test.aln") "(def main () -> i64 0)\n")
+                             (sys-unlink build) (sh/mkdir-p build)
+                             (fx= (at (sh/exec-cmd (list ln "-s" (sh/path-join root "build/alien-run")
+                                                        (sh/path-join build "alien-run")) nil) 0) 0)
+                             (write-file bin
+                                         (cat "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = wasm32-wasi ]; then printf 'shim: wasm compile failed\\n' >&2; exit 1; fi; done\n"
+                                              (sh-quote (sh/path-join root "build/alien")) " \"$@\"\n"))
+                             (sh/chmod "755" bin)))
+                  (r (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil)
+                                                  (cons "ALIEN_MOD_CACHE" nil))
+                                      (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
+                                            "--filter" "wpool_" "--jobs" "4") nil))
+                  (out (at r 1))
+                  (restored (and (sh/rm-rf build)
+                                 (fx= (at (sh/exec-cmd (list ln "-s" (sh/path-join root "build") build) nil) 0) 0)
+                                 (sh/rm-rf (sh/path-join mdir "x")) (sh/rm-rf (sh/path-join mdir "y"))
+                                 (sys-unlink (sh/path-join mdir "wpool_a_test.aln")))))
+             (and (chk "wasm pool fail fixtures" (and made restored))
+                  (if (or (contains-p out "AlienDB Mobile (wasm32): node not found")
+                          (contains-p out "AlienDB Mobile (wasm32): node >= 20"))
+                    (progn (print "[SKIP] suite_runner wasm pool fail: node not found or old")
+                           (and (fx= (at r 0) 0) (contains-p out "AlienDB Mobile (wasm32): node")))
+                    (and (chk "pooled wasm failures fail the run"
+                              (and (fx= (at r 0) 1) (contains-p out "[FAIL] tests/db_mobile/wpool_a_test.aln (wasm32)")
+                                   (contains-p out "AlienDB Mobile wasm32 pass summary: 0 passed, 3 failed")))
+                         (chk "pooled wasm failures are not reported as passes"
+                              (not (contains-p out "[PASS] tests/db_mobile/wpool_a_test.aln (wasm32)"))))))))))
 ;; Combined runner tests over a miniature checkout: --no-wasm sets DB_MOBILE_NO_WASM=1 for script suites and skips
 ;; the wasm32 pass with an explicit [SKIP] line; ambient DB_MOBILE_NO_WASM=1 is cleared when --no-wasm is omitted;
 ;; a native failure skips the wasm32 pass; and mount-namespace tests cover old/broken Node and missing timeout.
@@ -997,6 +1194,7 @@
              (r-fail (run-mini unset (list "--filter" "b_bad" "--jobs" "2")))
              (shard-args (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
                                "--no-wasm" "--jobs" "4"))
+             (wargv (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner "--jobs" "4"))
              (jni-args (append shard-args (list "--filter" "jni_leaf_s_")))
              (engine-args (append shard-args (list "--filter" "_test_")))
              ;; Four of these and 235 sum to 235 modulo 2^61.
@@ -1027,6 +1225,9 @@
              (engine-shard-cases mini engine-args)
              (pool-cases mini mdir shard-args)
              (hostile-name-cases mini mdir shard-args)
+             (listing-error-cases mini mdir shard-args)
+             (wasm-pool-cases mini mdir wargv)
+             (wasm-pool-fail-cases root mini mdir mlib mtools runner (or ln ""))
              (chk "native failure skips wasm pass"
                   (and (fx= (at r-fail 0) 1)
                        (contains-p (at r-fail 1) "AlienDB Mobile summary: 0 passed, 1 failed")

@@ -129,7 +129,13 @@
     (let ((m (names-of files ext (make-map))))
       (paths-of (s/sort-strings (map-keys m)) m)))
 
-  ;; Print each error of label as a [FAIL] line and return how many there are.
+  ;; Text with its line breaks written as \\n and \\r, so a file or folder name holding one can never start a line of
+  ;; its own (such as a forged [FAIL] marker) in a listing report.
+  (def- printable ((text str)) -> str
+    (s/replace-all (s/replace-all text "\n" "\\n") "\r" "\\r"))
+
+  ;; Print each error of label as a [FAIL] line and return how many there are. Both the label and the error text are
+  ;; escaped, since an error names the file or folder it is about.
   (def report ((label str) (errors (list str))) -> i64 !io
     (if (null errors) 0
-      (progn (print (cat "[FAIL] " label ": " (car errors))) (fx+ 1 (report label (cdr errors)))))))
+      (progn (print (cat "[FAIL] " (printable label) ": " (printable (car errors)))) (fx+ 1 (report label (cdr errors)))))))

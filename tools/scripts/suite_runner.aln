@@ -37,7 +37,7 @@
   (import str :as s)
   (import testkit :as tk)
   (export suite-script-p suite-flags-ok-p suite-check-output wasm-check-output suite-skip-lines suite-summary-line
-          dispatch-self-check-p run-suite-dir run-suite-dir-results run-wasm-suite-dir)
+          dispatch-self-check-p run-suite-dir run-suite-dir-results run-wasm-suite-dir run-wasm-pool)
 
   ;; How suites run: natively, or as wasm32 programs under Node `node`, WASI loader `mjs`, and wrapper script `wrap`.
   (struct Mode (wasm bool) (node str) (mjs str) (wrap str))
@@ -132,6 +132,13 @@
                   (c0 (if (not (null (member "io" parts))) (cons "io" c1) c1)))
              (join-cap-ann c0))))))
 
+  ;; The KEY=VAL arguments of env for the clean-environment shell of a wasm job, in order. The compiler reads its
+  ;; thread limit and module cache from the shell environment, so a shared run passes them here.
+  (def- env-args ((env (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null env)
+      (reverse acc)
+      (env-args (cdr env) (cons (cat (car (car env)) "=" (cdr (car env))) acc))))
+
   ;; Zero-import alien-run script written once per wasm run: reads the post-macro expanded suite `exp`, validates its
   ;; top-level forms with `try-parse-lisp` (rejecting parse errors, any top-level `xa-cli-main`, missing/macro/
   ;; non-zero-arg/unexported `main`, and any post-macro `(export ...)` omitting `main`, while allowing `(def- main)`
@@ -211,17 +218,19 @@
   ;; clean-environment shell expands the original file in place, validates and wraps it into `<jdir>/.wrapped.aln`,
   ;; compiles `<tmp>/out-<idx>.wasm`, and runs it under Node's WASI loader.
   (def- suite-argv ((root str) (dir str) (name str) (flags (list str)) (mode Mode) (tmp str) (idx i64) (jdir str)
-                    (path-env str)) -> ArgvRes (!fs-ro !try)
+                    (path-env str) (pool-env (list (pair str str)))) -> ArgvRes (!fs-ro !try)
     (let ((file (sh/path-join dir name)))
       (cond
         ((mode-wasm mode)
-         (cons (append (list "/usr/bin/env" "-i" (cat "PATH=" path-env) (cat "TMPDIR=" jdir) "/bin/sh" "-c"
+         (cons (append (append (list "/usr/bin/env" "-i" (cat "PATH=" path-env) (cat "TMPDIR=" jdir))
+                               (env-args pool-env nil))
+                       (append (list "/bin/sh" "-c"
                              (wasm-job-script) "_" (sh/path-join root "build/alien")
                              (sh/path-join root "build/alien-run") (sh/path-join root "lib") file
                              (sh/path-join jdir ".expanded.aln") (sh/path-join jdir ".wrapped.aln")
                              (sh/path-join tmp (cat "out-" (str idx) ".wasm")) (mode-node mode) (mode-mjs mode)
                              (mode-wrap mode) (wasm-wrapper-caps flags))
-                       flags)
+                       flags))
                ""))
         ((suite-script-p (sh/read-file-or file ""))
          (cons (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") file) ""))
@@ -231,16 +240,17 @@
 
   ;; Build one job: a private directory (named by the suite's index, so any valid filename fits) as cwd and TMPDIR,
   ;; and absolute paths. Returns (job . "") on success or (nil . reason) on failure.
-  (def- make-job ((root str) (dir str) (tmp str) (path-env str) (flags (list str)) (mode Mode) (idx i64) (name str))
+  (def- make-job ((root str) (dir str) (tmp str) (path-env str) (flags (list str)) (mode Mode) (idx i64) (name str)
+                   (pool-env (list (pair str str))))
       -> JobRes (!fs !fs-ro !try)
     (let ((jdir (sh/path-join tmp (str idx))))
       (if (not (sh/mkdir-p jdir))
         (cons nil "cannot create a job directory")
-        (let* ((ar (suite-argv root dir name flags mode tmp idx jdir path-env))
+        (let* ((ar (suite-argv root dir name flags mode tmp idx jdir path-env pool-env))
                (argv (car ar)))
           (if (null argv)
             (cons nil (cdr ar))
-            (cons (vec name argv (list (cons "PATH" path-env) (cons "TMPDIR" jdir)) jdir 300) ""))))))
+            (cons (vec name argv (append (list (cons "PATH" path-env) (cons "TMPDIR" jdir)) pool-env) jdir 300) ""))))))
 
   ;; The first matching suite name under dir that is not a readable regular file (a directory, FIFO or device, or a
   ;; file that cannot be read), or nil. Non-regular entries are never opened, so a FIFO cannot block discovery.
@@ -268,14 +278,26 @@
 
   ;; Build the job list for every discovered suite, returning (jobs . "") or (nil . reason) on failure.
   (def- build-jobs ((root str) (dir str) (tmp str) (path-env str) (flags (list str)) (mode Mode) (idx i64)
-                    (names (list str)) (acc (list SuiteJob))) -> JobsRes (!fs !fs-ro !try)
+                    (names (list str)) (pool-env (list (pair str str))) (acc (list SuiteJob))) -> JobsRes (!fs !fs-ro !try)
     (if (null names)
       (cons (reverse acc) "")
-      (let* ((jr (make-job root dir tmp path-env flags mode idx (car names)))
+      (let* ((jr (make-job root dir tmp path-env flags mode idx (car names) pool-env))
              (job (car jr)))
         (if (null job)
           (cons nil (cdr jr))
-          (build-jobs root dir tmp path-env flags mode (fx+ idx 1) (cdr names) (cons job acc))))))
+          (build-jobs root dir tmp path-env flags mode (fx+ idx 1) (cdr names) pool-env (cons job acc))))))
+
+  ;; Build the job list of one shared pool from cross-folder paths and their per-suite flags (two aligned lists).
+  (def- build-jobs-entries ((root str) (dir str) (tmp str) (path-env str) (mode Mode) (idx i64)
+                            (paths (list str)) (flags-lists (list (list str))) (pool-env (list (pair str str)))
+                            (acc (list SuiteJob))) -> JobsRes (!fs !fs-ro !try)
+    (if (null paths)
+      (cons (reverse acc) "")
+      (let* ((jr (make-job root dir tmp path-env (car flags-lists) mode idx (car paths) pool-env))
+             (job (car jr)))
+        (if (null job)
+          (cons nil (cdr jr))
+          (build-jobs-entries root dir tmp path-env mode (fx+ idx 1) (cdr paths) (cdr flags-lists) pool-env (cons job acc))))))
 
   ;; The non-shebang suites among names (the ones that run in wasm mode).
   (def- pure-suites ((dir str) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
@@ -454,6 +476,109 @@
       (!io !fs !fs-ro !exec !actors !try)
     (car (run-mode root dir raw-label filt jobs flags t)))
 
+  ;; Keep only the pool entries whose file name contains filt, dropping the others with their flag lists.
+  (def- filter-pool ((paths (list str)) (flags-lists (list (list str))) (filt str)
+                     (acc-p (list str)) (acc-f (list (list str)))) -> (pair (list str) (list (list str)))
+    (cond ((null paths) (cons (reverse acc-p) (reverse acc-f)))
+          ((or (equal filt "") (s/contains (sh/basename (car paths)) filt))
+           (filter-pool (cdr paths) (cdr flags-lists) filt (cons (car paths) acc-p) (cons (car flags-lists) acc-f)))
+          (t (filter-pool (cdr paths) (cdr flags-lists) filt acc-p acc-f))))
+
+  ;; True when every flag list of the pool is allowed.
+  (def- flags-pooled-ok-p ((flags-lists (list (list str)))) -> bool
+    (cond ((null flags-lists) t)
+          ((not (suite-flags-ok-p (car flags-lists))) nil)
+          (t (flags-pooled-ok-p (cdr flags-lists)))))
+
+  ;; The non-shebang entries of a pool, dropping script suites with their flag lists.
+  (def- pure-pool ((dir str) (paths (list str)) (flags-lists (list (list str)))
+                   (acc-p (list str)) (acc-f (list (list str)))) -> (pair (list str) (list (list str))) (!fs-ro !try)
+    (cond ((null paths) (cons (reverse acc-p) (reverse acc-f)))
+          ((suite-script-p (sh/read-file-or (sh/path-join dir (car paths)) "")) (pure-pool dir (cdr paths) (cdr flags-lists) acc-p acc-f))
+          (t (pure-pool dir (cdr paths) (cdr flags-lists) (cons (car paths) acc-p) (cons (car flags-lists) acc-f)))))
+
+  ;; Environment the compilers of a shared wasm pool get: a value the caller set for ALIEN_POOL_MAX_WORKERS or
+  ;; ALIEN_MOD_CACHE is kept, otherwise a per-job thread limit and the run's module cache, as in the native pool.
+  (def- pool-env-for ((tmp str) (active i64)) -> (list (pair str str)) (!fs-ro !exec)
+    (let* ((have (sh/getenv "ALIEN_POOL_MAX_WORKERS")) (share (fx/ (sh/nproc) active))
+           (workers (cond ((not (null have)) (list (cons "ALIEN_POOL_MAX_WORKERS" (or have ""))))
+                          ((fx<= active 1) nil)
+                          (t (list (cons "ALIEN_POOL_MAX_WORKERS" (str (if (fx< share 1) 1 share)))))))
+           (cache (or (sh/getenv "ALIEN_MOD_CACHE") (sh/path-join tmp "modcache"))))
+      (append workers (list (cons "ALIEN_MOD_CACHE" cache)))))
+
+  ;; True when one pooled wasm result fails by the same check the caller reports with.
+  (def- pool-failed-p ((results (list SuiteResult))) -> bool
+    (cond ((null results) nil)
+          ((not (equal (wasm-check-output (at (car results) 1) (at (car results) 2) (at (car results) 3)) "")) t)
+          (t (pool-failed-p (cdr results)))))
+
+  ;; Run one shared wasm32 pool for cross-folder suites: the caller gives every path below base (in start order) with
+  ;; its per-suite flags (two aligned lists), and this runs them all in one bounded sh/run-parallel pool sharing one
+  ;; module cache and one WASI loader. Returns (exit-code . results); exit-code is 0 or 1 when the pool ran (1 when a
+  ;; suite fails), 0 with no results on an explicit skip, and 1 or 2 on a setup failure the caller need not report
+  ;; again. The caller reports the results by folder with wasm-check-output.
+  (def run-wasm-pool ((root str) (base str) (raw-label str) (paths (list str)) (flags-lists (list (list str)))
+                      (filt str) (jobs i64)) -> (pair i64 (list SuiteResult)) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((label (printable raw-label)) (aroot (physical root))
+           (disp (if (equal base "") "." (strip-slashes base)))
+           (adir (if (null aroot) nil (physical (if (s/starts-with disp "/") disp (sh/path-join aroot disp))))))
+      (cond
+        ((not (dispatch-self-check-p)) (progn (print-err (cat "[FAIL] " label ": suite dispatch self-check failed")) (cons 1 nil)))
+        ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err (cat "[FAIL] " label ": --jobs must be 1..16")) (cons 2 nil)))
+        ((not (fx= (len paths) (len flags-lists))) (progn (print-err (cat "[FAIL] " label ": paths and flags do not match")) (cons 1 nil)))
+        ((or (null aroot) (not (sh/dir-p aroot)))
+         (progn (print-err (cat "[FAIL] " label ": cannot resolve the root " (printable root))) (cons 1 nil)))
+        ((or (null adir) (not (sh/dir-p adir)))
+         (progn (print-err (cat "[FAIL] " label ": no such directory: " (printable disp))) (cons 1 nil)))
+        (t (let* ((filtered (filter-pool paths flags-lists filt nil nil)) (fpaths (car filtered)) (fflags (cdr filtered))
+                  (bad (unreadable adir fpaths))
+                  (pure (if (null bad) (pure-pool adir fpaths fflags nil nil) (cons nil nil)))
+                  (pure-paths (car pure)) (pure-flags (cdr pure)) (flags-ok (flags-pooled-ok-p pure-flags))
+                  (timeout-exe (sh/sys-which "timeout")) (node (sh/sys-which "node"))
+                  (node-rc (if (and (null bad) (not (null node)) (not (null pure-paths)) (not (null timeout-exe)))
+                             (probe-node (or timeout-exe "") (or node "")) 0)))
+             (cond
+               ((null fpaths) (progn (print-err (cat "[FAIL] " label ": no matching suites in " (shown disp ""))) (cons 1 nil)))
+               ((not (null bad))
+                (progn (print-err (cat "[FAIL] " label ": not a readable regular file: " (shown disp bad))) (cons 1 nil)))
+               ((not flags-ok) (progn (print-err (cat "[FAIL] " label ": compiler flags not allowed")) (cons 2 nil)))
+               ((null pure-paths) (progn (print (cat label ": no non-shebang suites to run")) (cons 0 nil)))
+               ((null timeout-exe)
+                (progn (print (cat "[SKIP] " label ": timeout not found (" (str (len pure-paths)) " suites not run)")) (cons 0 nil)))
+               ((null node)
+                (progn (print (cat "[SKIP] " label ": node not found (" (str (len pure-paths)) " suites not run)")) (cons 0 nil)))
+               ((fx= node-rc 2)
+                (progn (print (cat "[SKIP] " label ": node >= 20 with node:wasi required (" (str (len pure-paths))
+                           " suites not run)"))
+                       (cons 0 nil)))
+               ((not (fx= node-rc 0))
+                (progn (print-err (cat "[FAIL] " label ": node probe failed (exit " (str node-rc) ")")) (cons 1 nil)))
+               (t
+                (sh/with-temp-dir "alien-suites"
+                  (lambda ((tmp-dir str)) -> (pair i64 (list SuiteResult))
+                    (let* ((tmp (physical tmp-dir))
+                           (mjs (if (null tmp) "" (sh/path-join tmp "wasi-loader.mjs")))
+                           (wrap (if (null tmp) "" (sh/path-join tmp "wasm-wrap.aln")))
+                           (mode (make-mode t (or node "") mjs wrap))
+                           (path-env (cat (sh/path-join aroot "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+                           (active (if (fx< (len pure-paths) jobs) (len pure-paths) jobs))
+                           (pool-env (pool-env-for (or tmp "") active))
+                           (loader-ok (and (not (null tmp)) (write-file-ok mjs (wasi-loader))))
+                           (wrap-ok (and loader-ok (write-file-ok wrap (wasm-wrap-script))))
+                           (jobs-res (if (and (not (null tmp)) wrap-ok)
+                                       (build-jobs-entries aroot adir (or tmp "") path-env mode 0 pure-paths pure-flags pool-env nil)
+                                       (cons nil "")))
+                           (job-list (car jobs-res)))
+                      (cond
+                        ((null tmp) (progn (print-err (cat "[FAIL] " label ": cannot create a job directory")) (cons 1 nil)))
+                        ((not loader-ok) (progn (print-err (cat "[FAIL] " label ": cannot write WASI loader")) (cons 1 nil)))
+                        ((not wrap-ok) (progn (print-err (cat "[FAIL] " label ": cannot write wasm wrapper script")) (cons 1 nil)))
+                        ((null job-list) (progn (print-err (cat "[FAIL] " label ": " (cdr jobs-res))) (cons 1 nil)))
+                        (t (let* ((_ (print (cat label ": running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
+                                   (results (sh/run-parallel jobs job-list)))
+                             (cons (if (pool-failed-p results) 1 0) results))))))))))))))
+
   ;; Each result as (name stdout).
   (def- result-outputs ((rs (list SuiteResult))) -> (list (vec str))
     (if (null rs) nil (cons (vec (at (car rs) 0) (at (car rs) 2)) (result-outputs (cdr rs)))))
@@ -558,7 +683,7 @@
                     (loader-ok (or (not wasm?) (and (not (null tmp)) (write-file-ok mjs (wasi-loader)))))
                     (wrap-ok (or (not wasm?) (and loader-ok (write-file-ok wrap (wasm-wrap-script)))))
                     (jobs-res (if (and (not (null tmp)) wrap-ok)
-                                (build-jobs root dir (or tmp "") path-env flags mode 0 files nil)
+                                (build-jobs root dir (or tmp "") path-env flags mode 0 files nil nil)
                                 (cons nil "")))
                     (job-list (car jobs-res)))
                (cond
