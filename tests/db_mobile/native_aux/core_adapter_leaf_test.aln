@@ -1,0 +1,169 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/core_adapter_leaf_test.aln -- The leaves that adm_core.c calls without a C adapter in between,
+;;; against the exact answers in core_adapter_leaf_driver.aln and one planted fault at a time.
+;;;
+;;; The driver links the three shipped leaf modules and nothing else of the project. Each mutant changes one site of one
+;;; module, and the runner pins the first check that it breaks, so a build failure or a fault that lands elsewhere is no kill.
+;;; Needs a Linux host with a C linker; prints [SKIP] without them.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/adm_core_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run argv; print a failure under label and return whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] core_adapter_leaf " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; The leaf modules: object name and source.
+(def- leaves () -> (list (pair str str))
+  (list (cons "core" "lib/db_mobile/adm_core_leaf_s.aln") (cons "store" "lib/db_mobile/adm_store_leaf_s.aln")
+        (cons "walk" "ext/db_mobile/core/adm_core_s.aln")))
+
+;; Faults of the hash index, the vector-import test and the checkpoint gates: the site, what stands there instead, and the
+;; number of the first check it must break. "trap" is a fault that ends the program at a null row table.
+(def- core-mutants () -> (list (vec str))
+  (list (vec "(and (slice-null? items) (> cnt 0))" "(and (slice-null? items) (>= cnt 0))" "2")
+        (vec "(and (slice-null? items) (> cnt 0))" "(and (slice-null? items) (> cnt 1))" "trap")
+        (vec "(<= ht_cap 0) (> ht_cap 536870912)" "(< ht_cap 0) (> ht_cap 536870912)" "2")
+        (vec "(if (or (ptr-null? ht) (< ilen 0) (< stride 64) (<= ht_cap 0)" "(if (or (< ilen 0) (< stride 64) (<= ht_cap 0)" "trap")
+        (vec "(while (< j ht_cap)" "(while (<= j ht_cap)" "2")
+        (vec "(ptr-put-u32! ht j 0)" "(ptr-put-u32! ht j 1)" "2")
+        (vec "(< cnt 0) (> cnt ht_cap)" "(< cnt 0) (>= cnt ht_cap)" "3")
+        (vec "(!= (umulh cnt stride) 0) (u> (* cnt stride) ilen)" "(!= (umulh cnt stride) 0) (u>= (* cnt stride) ilen)" "2")
+        (vec "(ptr-put-u32! ht slot (+ i 1))" "(ptr-put-u32! ht slot (+ i 2))" "3")
+        (vec "(u> (* cnt 224) slen)) (return (if (= any_vec 1) 0 -1)))" "(u> (* cnt 224) slen)) (return -1))" "4")
+        (vec "(u> (* cnt 224) slen)) (return (if (= any_vec 1) 0 -1)))" "(u>= (* cnt 224) slen)) (return (if (= any_vec 1) 0 -1)))" "4")
+        (vec "(if (or (= mk 1) (= mk 2))\n            (if (= any_vec 1)" "(if (= mk 2)\n            (if (= any_vec 1)" "4")
+        (vec "(if (or (= mk 1) (= mk 2))\n            (if (= any_vec 1)" "(if (= mk 1)\n            (if (= any_vec 1)" "4")
+        (vec "(if (or (= mk 1) (= mk 2))\n            (if (= any_vec 1)" "(if (>= mk 1)\n            (if (= any_vec 1)" "4")
+        (vec "(if (= mode 0) (return (bit-and (atomic-load-acq-u64 st 0) 1)))" "(if (= mode 0) (return (bit-and (atomic-load-acq-u64 st 0) 3)))" "5")
+        (vec "(while (!= (bit-and s 1) 0)" "(while (!= (bit-and s 3) 0)" "5")
+        (vec "(if (= prev s) (return 1)) (set! s prev)))\n      (return 0)))\n  (if (= mode 2)"
+             "(if (= prev s) (return 0)) (set! s prev)))\n      (return 0)))\n  (if (= mode 2)" "5")
+        (vec "(if (= prev s) (return 0)) (set! s prev))" "(if (= prev s) (return 1)) (set! s prev))" "5")
+        (vec "(atomic-cas-u64! st 0 s (bit-or s 2))" "(atomic-cas-u64! st 0 s (bit-or s 3))" "5")
+        (vec "(atomic-store-rel-u64! st 0 (+ (bit-and s -4) 4))" "(atomic-store-rel-u64! st 0 (+ s 4))" "5")
+        (vec "(while (and (= (bit-and s 3) 0)" "(while (and (= (bit-and s 1) 0)" "5")
+        (vec "(atomic-cas-u64! st 0 s (bit-or s 1))" "(atomic-cas-u64! st 0 s (bit-or s 5))" "5")))
+
+;; Faults of the status map and of the seal config check.
+(def- store-mutants () -> (list (vec str))
+  (list (vec "(and (= c 0) (u<= kind 1))" "(and (= c 0) (= kind 1))" "1")
+        (vec "((<= c 108) -20)" "((<= c 107) -20)" "1")
+        (vec "((or (= c 1) (= c 14)) -11)" "((= c 1) -11)" "1")
+        (vec "(and (>= c 201) (<= c 207))" "(and (>= c 201) (<= c 206))" "1")
+        (vec "((= c 914) -6)\n      (t -2)" "((= c 914) -6)\n      (t -6)" "1")
+        (vec "(if (or (= hd 0) (!= dl 32)" "(if (or (!= dl 32)" "6")
+        (vec "(= hd 0) (!= dl 32)" "(= hd 0) (< dl 32)" "6")
+        (vec "(= hd 0) (!= dl 32)" "(= hd 0) (> dl 32)" "6")
+        (vec "(= ha 0) (!= al 32)" "(!= al 32)" "6")
+        (vec "(= ha 0) (!= al 32)" "(= ha 0) (< al 32)" "6")
+        (vec "(= ha 0) (!= al 32)" "(= ha 0) (> al 32)" "6")
+        (vec "(u> gid 1152921504606846975)" "(> gid 1152921504606846975)" "6")
+        (vec "(u> gid 1152921504606846975)" "(u>= gid 1152921504606846975)" "6")
+        (vec "(u> mg 1152921504606846975)" "(> mg 1152921504606846975)" "6")
+        (vec "(u> mg 1152921504606846975)" "(u>= mg 1152921504606846975)" "6")
+        (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (!= sl 32) (< gid 0)))" "6")
+        (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (< sl 32) (< gid 1)))" "6")
+        (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (> sl 32) (< gid 1)))" "6")
+        (vec "(if (and (= hs 0) (!= sl 0)) (return -1))\n    (return 0)" "(return 0)" "6")))
+
+;; Faults of the engine file names.
+(def- walk-mutants () -> (list (vec str))
+  (list (vec "(if (= (at src i) 0) (return i))" "(if (= (at src i) 1) (return i))" "7")
+        (vec "(if (= mode 2) 65 63)" "(if (= mode 2) 65 31)" "7")
+        (vec "(< e 10) (> e 32)" "(< e 10) (> e 31)" "7")
+        (vec "(< e 10) (> e 32)" "(< e 10) (> e 33)" "7")
+        (vec "(< e 10) (> e 32)" "(< e 11) (> e 32)" "7")
+        (vec "(or (= c9 48) (= c9 49))" "(= c9 48)" "7")
+        (vec "(if (= mode 0) (return (if (= k 0) 0 1)))" "(if (= mode 0) (return (if (> k 0) 1 0)))" "7")
+        (vec "(return (if (u> acc 1152921504606846975) -1 acc))" "(return (if (u>= acc 1152921504606846975) -1 acc))" "7")
+        (vec "(if (u> d 9) (break))" "(if (> d 9) (break))" "8")
+        (vec "(if (u> acc 1152921504606846975) (return 0))" "(if (u>= acc 1152921504606846975) (return 0))" "8")
+        (vec "(> e (len src)) (!= (load-u32 src 0) 761753452)" "(> e (len src))" "8")
+        (vec "(if (= mode 2) 65 63)" "(if (= mode 2) 10 63)" "8")))
+
+;; Compile the leaf source at path to wd/<tag>.o.
+(def- leaf-argv ((root str) (wd str) (tgt str) (path str) (tag str)) -> (list str)
+  (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-O2" "--verify-ir" "--file" path
+        "--out-obj" (sh/path-join wd (cat tag ".o"))))
+
+;; Link the driver with the leaf objects of the shipped modules, but with object mut in place of module which, and run it.
+;; A failed link returns its own result, which no pinned check matches.
+(def- link-run ((wd str) (cc str) (which str) (mut str)) -> (tuple i64 str str) !exec
+  (let* ((exe (sh/path-join wd (cat mut "_exe")))
+         (o (lambda ((nm str)) -> str (sh/path-join wd (cat (if (equal nm which) mut nm) ".o"))))
+         (l (sh/exec-cmd (list cc (sh/path-join wd "driver.o") (funcall o "core") (funcall o "store") (funcall o "walk")
+                               "-lm" "-pthread" "-o" exe) "")))
+    (if (fx= (at l 0) 0) (sh/exec-cmd (list exe) "") l)))
+
+;; True iff run r broke check want first. A trap prints no line and ends by a signal, which exec-cmd reports above 128.
+(def- killed-p ((r (tuple i64 str str)) (want str)) -> bool
+  (if (equal want "trap")
+    (and (fx> (at r 0) 128) (equal (at r 1) ""))
+    (and (fx= (at r 0) 1) (equal (at r 1) (cat "adapter " want "\n")))))
+
+;; Every mutant of module nm, whose text is src, must break its pinned check first. A site that isn't unique fails here.
+(def- run-mutants ((root str) (wd str) (cc str) (tgt str) (nm str) (src str) (ms (list (vec str))) (i i64)) -> bool
+    (!io !fs !fs-ro !exec)
+  (if (null ms)
+    t
+    (let* ((m (car ms)) (pat (at m 0)) (tag (cat nm "_mut" (str i))) (aln (sh/path-join wd (cat tag ".aln"))))
+      (if (not (fx= (len (s/split-str src pat)) 2))
+        (progn (print-err (cat "[FAIL] core_adapter_leaf " tag " missing or ambiguous anchor: " pat)) nil)
+        (progn
+          (write-file aln (s/replace-all src pat (at m 1)))
+          (if (not (ok tag (leaf-argv root wd tgt aln tag)))
+            nil
+            (let ((r (link-run wd cc nm tag)))
+              (if (killed-p r (at m 2))
+                (run-mutants root wd cc tgt nm src (cdr ms) (fx+ i 1))
+                (progn (print-err (cat "[FAIL] core_adapter_leaf " tag " (" (at m 1) ") wanted " (at m 2) ", got exit "
+                                       (str (at r 0)) ":\n" (at r 1) (at r 2)))
+                       nil)))))))))
+
+;; Compile the shipped leaves.
+(def- ship ((root str) (wd str) (tgt str) (ls (list (pair str str)))) -> bool (!io !exec)
+  (or (null ls)
+      (and (ok (car (car ls)) (leaf-argv root wd tgt (sh/path-join root (cdr (car ls))) (car (car ls)))) (ship root wd tgt (cdr ls)))))
+
+;; Text of the source of leaf nm.
+(def- text-of ((root str) (nm str)) -> str !fs-ro
+  (let ((l (assoc nm (leaves)))) (if (null l) "" (read-file (sh/path-join root (cdr l))))))
+
+;; Build the driver and the leaves, run them as they ship, then plant the faults.
+(def- run ((root str) (wd str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))) (tgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (n (fx+ (len (core-mutants)) (fx+ (len (store-mutants)) (len (walk-mutants))))))
+    (and (ok "driver" (list (sh/path-join root "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                            "--file" (sh/path-join root "tests/db_mobile/native_aux/core_adapter_leaf_driver.aln")
+                            "--out-obj" (sh/path-join wd "driver.o")))
+         (ship root wd tgt (leaves))
+         (let ((r (link-run wd cc "core" "core")))
+           (or (and (fx= (at r 0) 0) (equal (at r 1) "adapter 0\n"))
+               (progn (print-err (cat "[FAIL] core_adapter_leaf base exit " (str (at r 0)) ":\n" (at r 1) (at r 2))) nil)))
+         (run-mutants root wd cc tgt "core" (text-of root "core") (core-mutants) 0)
+         (run-mutants root wd cc tgt "store" (text-of root "store") (store-mutants) 0)
+         (run-mutants root wd cc tgt "walk" (text-of root "walk") (walk-mutants) 0)
+         (progn (print (cat "[PASS] core_adapter_leaf: exact answers, " (str n) "/" (str n) " leaf mutants killed")) t))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (rc (cond
+               ((null root) (progn (print-err "[FAIL] core_adapter_leaf: run from the Alien checkout") 1))
+               ((not (equal os "Linux")) (progn (print (cat "[SKIP] core_adapter_leaf: Linux required (detected " os ")")) 0))
+               ((null cc) (progn (print "[SKIP] core_adapter_leaf: C linker not found") 0))
+               (t (sh/with-temp-dir "adm-core-adapter" (lambda ((wd str)) (if (run root wd cc) 0 1)))))))
+    (print rc)
+    rc))

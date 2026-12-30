@@ -1,0 +1,163 @@
+;;; tests/db_mobile/native_aux/core_adapter_leaf_driver.aln -- Exact answers of the leaves that adm_core.c calls directly since
+;;; its nine C adapters are gone: map_admr_status, obs_set_reindex, db_has_host_mapped_vec_locked, the four db_ckpt_* gates,
+;;; seal_validate_key_cfg and eng_name. Each check passes arguments the way adm_core.c now does: whole 64-byte name rows with
+;;; dirty bytes behind the NUL, a config struct read as eight words, and tables that may be null while they are empty.
+;;;
+;;; core_adapter_leaf_test.aln links this driver with the shipped leaves and with one planted fault at a time. The program
+;;; prints "adapter N", where N is the first check that failed, or 0 when every answer was exact.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-map "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+(extern-c c-reindex "adm_s_cstr64_ht_reindex" ((items c-ptr) (n i64) (cnt i64) (stride i64) (ht c-ptr) (cap i64)) -> i64)
+(extern-c c-probe "adm_s_cstr64_ht_probe" ((items c-ptr) (n i64) (ht c-ptr) (nm c-ptr) (nn i64) (cfg i64)) -> i64)
+(extern-c c-find-sid "adm_s_mapped_find_sid" ((segs c-ptr) (n i64) (cnt i64) (sid i64) (any i64)) -> i64)
+(extern-c c-gate "adm_s_ckpt_state_op" ((st c-ptr) (n i64) (mode i64)) -> i64)
+(extern-c c-key-cfg "adm_s_seal_key_cfg_check" ((cfg c-ptr)) -> i64)
+(extern-c c-eng-name "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+
+;; A zeroed block of n bytes, kept until the process ends.
+(def- block ((n i64)) -> int !ffi (c-calloc 1 n))
+
+;; Write the bytes of s at p and a NUL behind them.
+(def- put-cstr ((p int) (s str) (i i64)) -> i64 !ffi
+  (if (fx= i (len s)) (progn (ffi-write-u8 p i 0) 0) (progn (ffi-write-u8 p i (byte s i)) (put-cstr p s (fx+ i 1)))))
+
+;; A 64-byte name row. The bytes behind the NUL are digits, which a leaf that reads past the NUL would take for a name.
+(def- row! ((p int) (s str)) -> int !ffi (c-memset p 55 64) (put-cstr p s 0) p)
+
+;; ---- 1. ADMR statuses, as map_admr_status gave them. ----
+
+;; Rows (first last answer): every code of a row maps to its answer.
+(def- statuses () -> (list (vec i64))
+  (list (vec 0 0 0) (vec 1 1 -11) (vec 2 13 -2) (vec 14 14 -11) (vec 15 100 -2) (vec 101 102 -1) (vec 103 103 -3) (vec 104 104 -1)
+        (vec 105 105 -13) (vec 106 108 -20) (vec 109 109 -11) (vec 110 110 -10) (vec 111 111 -11) (vec 112 112 -6) (vec 113 113 -11)
+        (vec 114 114 -2) (vec 115 115 -17) (vec 116 200 -2) (vec 201 202 -1) (vec 203 205 -11) (vec 206 206 -20) (vec 207 207 -6)
+        (vec 903 903 -5) (vec 904 904 -17) (vec 905 905 -8) (vec 909 909 -13) (vec 911 911 -4) (vec 912 912 -3) (vec 913 913 -20)
+        (vec 914 914 -6) (vec 915 999 -2) (vec 2147483648 2147483648 -2) (vec 4294967295 4294967295 -2)))
+
+;; True iff the codes c to hi all map to want.
+(def- maps-to ((c i64) (hi i64) (want i64)) -> bool !ffi (or (fx> c hi) (and (fx= (c-map 0 c) want) (maps-to (fx+ c 1) hi want))))
+(def- check-statuses ((rs (list (vec i64)))) -> bool !ffi
+  (or (null rs) (and (maps-to (at (car rs) 0) (at (car rs) 1) (at (car rs) 2)) (check-statuses (cdr rs)))))
+
+;; ---- 2 and 3. The name index of an obsolete set. ----
+
+;; Rows i to n - 1 named "seg-<i>-0.adms".
+(def- fill-rows ((items int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (row! (ffi-ptr-add items (fx* i 64)) (cat "seg-" (str i) "-0.adms")) (fill-rows items (fx+ i 1) n))))
+
+;; Index of name s among the cnt rows by the hash table, or -1.
+(def- lookup ((items int) (cnt i64) (ht int) (cap i64) (s str)) -> i64 !ffi
+  (let ((p (block 64))) (put-cstr p s 0) (c-probe items (fx* cnt 64) ht p (len s) (fx+ (fx+ 281474976710656 (fx* 64 4294967296)) cap))))
+
+;; True iff rows i to n - 1 are found when they are below cnt, and not found from there on.
+(def- found-to ((items int) (cnt i64) (ht int) (cap i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n)
+      (and (fx= (lookup items cnt ht cap (cat "seg-" (str i) "-0.adms")) (if (fx< i cnt) i -1))
+           (found-to items cnt ht cap (fx+ i 1) n))))
+
+;; An empty set may have no rows yet, and its index is cleared. Rows that are counted but missing leave the table alone.
+(def- check-empty-set () -> bool !ffi
+  (let ((ht (block 32)))
+    (c-memset ht 204 32)
+    (and (fx= (c-reindex 0 0 0 64 ht 4) 1) (= (ffi-read-u64 ht 0) 0) (= (ffi-read-u64 ht 8) 0) (= (ffi-read-u64 ht 16) 14757395258967641292)
+         (progn (c-memset ht 204 32) (fx= (c-reindex 0 64 1 64 ht 4) 0)) (= (ffi-read-u64 ht 0) 14757395258967641292)
+         (fx= (c-reindex (block 64) 64 1 64 0 4) 0) (fx= (c-reindex (block 64) 64 1 64 ht 0) 0)
+         (fx= (c-reindex 0 0 0 64 ht 0) 0))))
+
+;; Growing keeps every row. A retry that keeps fewer rows forgets the others. A table may be as full as it is long.
+(def- check-reindex () -> bool !ffi
+  (let ((items (block 8192)) (ht (block 2048)))
+    (fill-rows items 0 128)
+    (and (fx= (c-reindex items 4096 64 64 ht 128) 1) (found-to items 64 ht 128 0 128)
+         (fx= (c-reindex items 8192 128 64 ht 256) 1) (found-to items 128 ht 256 0 128)
+         (fx= (c-reindex items 192 3 64 ht 256) 1) (found-to items 3 ht 256 0 128)
+         (fx= (c-reindex items 8192 128 64 ht 128) 1) (found-to items 128 ht 128 0 128)
+         (fx= (c-reindex items 8192 128 64 ht 64) 0) (fx= (c-reindex items 191 3 64 ht 256) 0))))
+
+;; ---- 4. The mapped vector imports that a raw request must not touch. ----
+
+;; Answer for a table of n rows of map kind 0 whose row i has kind k.
+(def- has-vec ((n i64) (i i64) (k i64)) -> i64 !ffi
+  (let ((segs (block (fx* (fx+ n 1) 224)))) (ffi-write-u8 segs (fx* i 224) k) (c-find-sid segs (fx* n 224) n 0 1)))
+
+;; Kinds 1 and 2 are vector imports, in the first and the last row. The row behind the count is not looked at.
+(def- check-mapped () -> bool !ffi
+  (and (fx= (c-find-sid 0 0 0 0 1) 0) (fx= (has-vec 1 0 0) 0) (fx= (has-vec 1 0 1) 1) (fx= (has-vec 1 0 2) 1) (fx= (has-vec 1 0 3) 0)
+       (fx= (has-vec 448 447 1) 1) (fx= (has-vec 448 447 2) 1) (fx= (has-vec 448 448 1) 0) (fx= (has-vec 448 0 2) 1)))
+
+;; ---- 5. The checkpoint gates. ----
+
+;; True iff mode on word w answers r and leaves w2.
+(def- gate ((w i64) (mode i64) (r i64) (w2 i64)) -> bool !ffi
+  (let ((p (block 16))) (ffi-write-i64 p 0 w) (ffi-write-i64 p 8 77) (and (fx= (c-gate p 8 mode) r) (= (ffi-read-i64 p 0) w2) (= (ffi-read-i64 p 8) 77))))
+
+;; Bit 0 is a cancel request, bit 1 a publication, and the rest counts finished attempts.
+(def- check-gates () -> bool !ffi
+  (and (gate 0 0 0 0) (gate 1 0 1 1) (gate 2 0 0 2) (gate 21 0 1 21)
+       (gate 0 1 0 0) (gate 1 1 1 4) (gate 2 1 0 2) (gate 20 1 0 20) (gate 21 1 1 24) (gate 23 1 1 24)
+       (gate 0 2 1 2) (gate 1 2 0 4) (gate 20 2 1 22) (gate 21 2 0 24)
+       (gate 2 3 0 4) (gate 22 3 0 24) (gate 23 3 0 24)
+       (gate 0 4 1 1) (gate 1 4 0 1) (gate 2 4 0 2) (gate 20 4 1 21) (gate 22 4 0 22)))
+
+;; ---- 6. The seal config. ----
+
+;; Answer for the config of eight words ws, in the order of AdmSealKeyConfig.
+(def- key-cfg ((ws (list i64))) -> i64 !ffi (let ((p (block 64))) (words! p ws 0) (c-key-cfg p)))
+(def- words! ((p int) (ws (list i64)) (i i64)) -> i64 !ffi
+  (if (null ws) 0 (progn (ffi-write-i64 p i (car ws)) (words! p (cdr ws) (fx+ i 8)))))
+
+;; A real pointer is any nonzero word, so one of them has no low 32 bits. A group id needs a sync key only from 1 on.
+(def- check-key-cfg () -> bool !ffi
+  (let ((a 140737488355328) (b 4294967296) (top 1152921504606846975))
+    (and (fx= (c-key-cfg 0) -1)
+         (fx= (key-cfg (list a 32 b 32 0 0 0 0)) 0) (fx= (key-cfg (list b 32 a 32 1 a 32 1)) 0) (fx= (key-cfg (list a 32 a 32 top b 32 top)) 0)
+         (fx= (key-cfg (list 0 32 b 32 0 0 0 0)) -1) (fx= (key-cfg (list a 32 0 32 0 0 0 0)) -1)
+         (fx= (key-cfg (list a 31 b 32 0 0 0 0)) -1) (fx= (key-cfg (list a 33 b 32 0 0 0 0)) -1)
+         (fx= (key-cfg (list a 32 b 31 0 0 0 0)) -1) (fx= (key-cfg (list a 32 b 33 0 0 0 0)) -1)
+         (fx= (key-cfg (list a 32 b 32 -1 0 0 0)) -1) (fx= (key-cfg (list a 32 b 32 0 0 0 -1)) -1)
+         (fx= (key-cfg (list a 32 b 32 0 b 32 0)) -1) (fx= (key-cfg (list a 32 b 32 1 b 31 0)) -1) (fx= (key-cfg (list a 32 b 32 1 b 33 0)) -1)
+         (fx= (key-cfg (list a 32 b 32 1 0 32 0)) -1)
+         (fx= (key-cfg-top 4) -1) (fx= (key-cfg-top 7) -1))))
+
+;; Answer when word i, the group id or the least generation, is 2^60, which is no fixnum.
+(def- key-cfg-top ((i i64)) -> i64 !ffi
+  (let ((p (block 64))) (words! p (list 1 32 1 32 1 1 32 0) 0) (ffi-write-u64 p (fx* i 8) 1152921504606846976) (c-key-cfg p)))
+
+;; ---- 7 and 8. Engine file names in 64-byte rows. ----
+
+(def- name-is ((mode i64) (s str)) -> int !ffi (c-eng-name mode (row! (block 64) s) 64 0 0))
+(def- all-names ((ns (list str)) (want i64)) -> bool !ffi (or (null ns) (and (= (name-is 0 (car ns)) want) (all-names (cdr ns) want))))
+
+;; Mode 0 accepts engine files only, up to 32 bytes. A missing name is none.
+(def- check-names () -> bool !ffi
+  (and (= (c-eng-name 0 0 64 0 0) 0)
+       (all-names (list "manifest.0" "manifest.1" "genesis.adms" "seg-1-0.adms" "log-1.adml" "log-1152921504606846975.adml"
+                        "seg-1234567890-123456789012.adms") 1)
+       (all-names (list "" "manifest.2" "genesis.adm" "seg-0-0.adms" "log-0.adml" "log-01.adml" "log-1.adms" "log-1152921504606846976.adml"
+                        "seg-1234567890-1234567890123.adms" "../manifest.0"
+                        "seg-1-000000000000000000000000000000000000000000000000000.adms") 0)))
+
+;; Mode 2 reads the number behind "log-" and stops at the NUL of the row, not at its dirty tail.
+(def- check-seqs () -> bool !ffi
+  (and (= (c-eng-name 2 0 64 0 0) 0) (= (name-is 2 "log-12.adml") 12) (= (name-is 2 "log-7") 7) (= (name-is 2 "log-007x") 7)
+       (= (name-is 2 "log-1152921504606846975.adml") 1152921504606846975) (= (name-is 2 "log-1152921504606846976.adml") 0)
+       (= (name-is 2 "log-") 0) (= (name-is 2 "seg-1-0.adms") 0) (= (name-is 2 "manifest.0") 0) (= (name-is 2 "") 0)
+       (= (name-is 2 "log-00000000000000000000000000000000000000000000000000000000005") 5)))
+
+;; Number of the first failed check, or 0.
+(def- first-failed () -> i64 !ffi
+  (cond ((not (check-statuses (statuses))) 1)
+        ((not (check-empty-set)) 2)
+        ((not (check-reindex)) 3)
+        ((not (check-mapped)) 4)
+        ((not (check-gates)) 5)
+        ((not (check-key-cfg)) 6)
+        ((not (check-names)) 7)
+        ((not (check-seqs)) 8)
+        (t 0)))
+
+;; Entry: the runner reads the line and the status.
+(def main () -> i64 (!io !ffi)
+  (let ((n (first-failed))) (print (cat "adapter " (str n))) (if (fx= n 0) 0 1)))

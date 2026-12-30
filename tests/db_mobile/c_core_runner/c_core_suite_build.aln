@@ -277,7 +277,7 @@
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (core-obj (sh/path-join wd "r2_mmap_whitebox_core.o"))
            (wb-objs (resolve-unit-srcs root wd "r2_mmap_whitebox_suite"
                                        (list "tests/db_mobile/c_core/r2_mmap_whitebox_suite.aln" "adm_test_state" "r2_mmap_whitebox_hooks")))
-           (err (objs/expose-statics root (c11-cmd cc core-dir (list "-g") nil) (list "map_admr_status" "db_ensure_mapped_cap") core-obj)))
+           (err (objs/expose-statics root (c11-cmd cc core-dir (list "-g") nil) (list "db_ensure_mapped_cap") core-obj)))
       (if (or (null wb-objs) (not (null err)))
         (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test objects: " (or err "see above"))) 1)
         (let* ((exe (sh/path-join wd "r2_mmap_whitebox_test"))

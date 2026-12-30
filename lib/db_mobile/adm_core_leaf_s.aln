@@ -465,7 +465,7 @@
 (def adm_s_cstr64_ht_reindex ((items (slice u8)) (cnt i64) (stride i64) (ht (ptr u32 mut)) (ht_cap i64)) -> i64
   (let ((ilen i64 (len items)))
     (if (or (ptr-null? ht) (< ilen 0) (< stride 64) (<= ht_cap 0) (> ht_cap 536870912)
-            (!= (bit-and ht_cap (- ht_cap 1)) 0) (< cnt 0) (> cnt ht_cap)
+            (!= (bit-and ht_cap (- ht_cap 1)) 0) (< cnt 0) (> cnt ht_cap) (and (slice-null? items) (> cnt 0))
             (!= (umulh cnt stride) 0) (u> (* cnt stride) ilen))
       (return 0))
     (let ((j i64 0))
