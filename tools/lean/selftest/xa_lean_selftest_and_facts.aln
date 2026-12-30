@@ -1,0 +1,116 @@
+;;; Which operands of an `and` get the bounds facts of those before them, and which are hypotheses in the Lean text. No Lean needed;
+;;; the programs that Lean checks stand with the types audit in xa_lean_selftest_core.aln.
+
+;; The texts (f "1") to (f "n").
+(def- xal-st-numbers (n f acc) (if (fx<= n 0) acc (xal-st-numbers (fx- n 1) f (cons (f (str n)) acc))))
+
+;; Facts of an `and` operand hold for the operands after it and nowhere else. Each body stands in
+;; `(def f ((v u8-vec) (w u8-vec) (i i64) (j i64)) -> any <body>)`; a refusal must name the reference.
+(def xal-st-and-facts () !io
+  (let* ((lo "(>= i 0)")
+         (hi "(< i (u8-vec-len v))")
+         (g (cat lo " " hi))
+         (ref "(= (u8-vec-ref v i) 0)")
+         ;; A divisor shows the same rule behind the bounds check: in the typed companion and in a contract.
+         (vop "(= (u8-vec-ref (u8-vec-make 1 7) 0) 7)")
+         (dv (cat "(and (not (= j 0)) (= (/ i j) 1) " vop ")"))
+         (src (lambda (ret body) (cat "(def f ((v u8-vec) (w u8-vec) (i i64) (j i64)) -> " ret " " body ")")))
+         (typed-p (lambda (body)
+                    (let ((p (xal-parse-lisp (src "bool" body))))
+                      (and (car p) (xal-st-translates-with-p (cdr p) "AndFacts" "def f_typed ")))))
+         (good (list (cat "(and " g " " ref ")")
+                     (cat "(and (and " g ") " ref ")")
+                     (cat "(and " lo " (and " hi " " ref "))")
+                     (cat "(and (not (< i 0)) (not (>= i (u8-vec-len v))) " ref ")")
+                     (cat "(not (and " g " " ref "))")
+                     (cat "(if (and " g " " ref ") " ref " nil)")
+                     (cat "(ensures (equal result (and " g " " ref "))) (and " g " " ref ")")
+                     "(requires (> (u8-vec-len v) 1)) (and (> (u8-vec-len w) (+ (u8-vec-ref (vec-tail v) 0) 1)) (= (u8-vec-ref (vec-tail w) 0) 0))"
+                     ;; refused only as a contract, not by the bounds check
+                     "(ensures (equal result (and (not (= j 0)) (= (/ i j) 1)))) (and (not (= j 0)) (= (/ i j) 1))"
+                     (cat "(ensures (equal result " dv ")) " dv)))
+         (bad (list (cat "(and " ref " " g ")")
+                    (cat "(and " lo " " ref " " hi ")")
+                    ;; after the `and`: a sibling argument, a later form, a later operand, the else branch
+                    (cat "(equal (and " g ") " ref ")")
+                    (cat "(progn (and " g ") " ref ")")
+                    (cat "(and (equal t (and " g ")) " ref ")")
+                    (cat "(if (equal t (and " g ")) " ref " nil)")
+                    (cat "(if (and " g " " ref ") nil " ref ")")
+                    ;; under `not` and `or`
+                    (cat "(and (not (and " g ")) " ref ")")
+                    (cat "(and " lo " (not " hi ") " ref ")")
+                    (cat "(or (and " g ") " ref ")")
+                    (cat "(or " lo " " hi " " ref ")")
+                    (cat "(and " lo " (or " hi " (= i 0)) " ref ")")
+                    ;; guards that do not bound this reference, and names bound again
+                    (cat "(and " lo " (<= i (u8-vec-len v)) " ref ")")
+                    (cat "(and " hi " " ref ")")
+                    (cat "(and " lo " (< i (u8-vec-len w)) " ref ")")
+                    (cat "(and (>= j 0) (< j (u8-vec-len v)) " ref ")")
+                    (cat "(and " g " (let ((i j)) " ref "))")
+                    (cat "(and " g " (let ((v w)) " ref "))")))
+         (untyped (list (cat "(and (= (/ i j) 1) (not (= j 0)) " vop ")")
+                        (cat "(or (not (= j 0)) (= (/ i j) 1) " vop ")")
+                        ;; the extractor takes these without the facts, so they get none and no companion, as before
+                        dv
+                        "(and (not (= j 0)) (= (/ i j) 1))"
+                        "(and (not (= j 0)) (= (/ i j) 1) (eq 'u8-vec-ref 'u8-vec-ref))"
+                        (cat "(and " vop " (not (= j 0)) (= (/ i j) 1))")))
+         (good-ok (xal-list-all-p typed-p good))
+         (bad-ok (xal-list-all-p
+                   (lambda (body) (xal-st-all-rejected-with-p (list (src "any" body)) "unsafe u8-vec-ref in f "))
+                   bad))
+         (untyped-ok (xal-list-all-p (lambda (body) (not (typed-p body))) untyped))
+         ;; With a contract these are refused in both forms: only operands after a guard get its facts, and only in an `and`.
+         (guards "(requires (and (>= i 0) (>= j 0))) ")
+         (contract-ok (xal-st-all-rejected-with-p
+                        (list (src "bool" (cat guards "(or (not (= j 0)) (= (/ i j) 1))"))
+                              (src "bool" (cat guards "(and (= (/ i j) 1) (not (= j 0)))"))
+                              (src "bool" (cat guards "(ensures (equal result (or (not (= j 0)) (= (/ i j) 1)))) t")))
+                        "cannot extract contract for f"))
+         ;; The form without these facts comes first. A function that the extractor takes in it keeps its flat text, whatever Lean
+         ;; says to it and whatever stands next to it; one that it refuses gets nested `if`s, but no hypothesis without need.
+         (text (lambda (src) (let ((p (xal-parse-lisp src))) (bind (ok code _d _l) (xal-translate-program (cdr p) "AndOrder") (if (null ok) "" code)))))
+         (after (lambda (src name) (let* ((c (text src)) (i (string-find c (cat "def " name "_typed ") 0))) (if (fx< i 0) "" (sub c i (string-find c "\n\n" i))))))
+         (linked "(def b ((v u8-vec) (w u8-vec)) -> bool (requires (> (u8-vec-len v) 1) (= (u8-vec-len v) (u8-vec-len w))) (and (> (u8-vec-len (vec-tail v)) 0) (> (u8-vec-len (vec-tail w)) 0)))")
+         (needs (cat "(def a ((v u8-vec) (i i64)) -> bool (and (> (u8-vec-len v) 1) (= (u8-vec-ref (vec-tail v) 0) 0) (> (u8-vec-len (vec-tail v)) 0)))"))
+         (dep-p (lambda (s) (xal-str-contains-p s "if _h :")))
+         (alone (after linked "b"))
+         (nested (after needs "a"))
+         (size "(def c ((v u8-vec)) -> bool (and (> (u8-vec-len v) 1) (> (u8-vec-len (vec-tail v)) 0)))")
+         (sized (after size "c"))
+         (call (after "(def g ((x i64)) -> bool (> x 3)) (def e ((x i64)) -> bool (and (and (> x 0) (< x 9)) (g x)))" "e"))
+         ;; Each operand is decided on its own: w is needed two places further on, so its operand is an `if`; u is not, so its operand
+         ;; is joined flat, although both hold the same proof.
+         (pick (lambda (and-e) (after (cat "(def p ((v u8-vec) (w u8-vec) (u u8-vec)) -> bool " and-e ")") "p")))
+         (gives (lambda (x k) (cat "(> (u8-vec-len " x ") (+ (u8-vec-ref (vec-tail v) 0) " k ")) ")))
+         (needs-w (cat "(and (> (u8-vec-len v) 1) " (gives "w" "1") (gives "u" "1") "(> (u8-vec-len v) 0) (= (u8-vec-ref w 0) 0) (= (u8-vec-ref (vec-tail v) 0) 0))"))
+         (in-order-p (lambda (s a b c)
+                       (let* ((i (string-find s a 0)) (j (string-find s b 0)) (k (string-find s c 0)))
+                         (and (fx>= i 0) (fx> j i) (fx> k j) (fx< (string-find s c (fx+ k 1)) 0)))))
+         ;; n operands that hold a proof give facts about n vectors, which only the last n need. The one about u before them isn't
+         ;; needed. It is joined flat while the look behind it is within its limit, and an `if` above that.
+         (each (lambda (n f) (string-join (xal-st-numbers n f nil) " ")))
+         (far (lambda (n)
+                (after (cat "(def p ((v u8-vec) (u u8-vec) " (each n (lambda (j) (cat "(w" j " u8-vec)"))) ") -> bool (and (> (u8-vec-len v) 1) " (gives "u" "1")
+                            (each n (lambda (j) (gives (cat "w" j) "1"))) " " (each n (lambda (j) (cat "(= (u8-vec-ref w" j " 0) 0)"))) "))")
+                  "p")))
+         (limit-ok (and (xal-str-contains-p (far 40) "((decide ((aU8VecLenTyped __xal_var_u)") (xal-str-contains-p (far 200) "(if _h : (aU8VecLenTyped __xal_var_u)")
+                        (not (xal-str-contains-p (far 200) " && "))))
+         (pick-ok (and limit-ok (in-order-p (pick needs-w) "(if _h : (aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_u)" " && ")
+                       (in-order-p (pick (cat "(requires " needs-w ") t")) "(if _h : (aU8VecLenTyped __xal_var_w)" "((aU8VecLenTyped __xal_var_u)" " ∧ ")
+                       ;; Two operands give the fact, so neither is needed.
+                       (in-order-p (pick (cat "(and (> (u8-vec-len v) 1) " (gives "w" "1") (gives "w" "2") "(= (u8-vec-ref w 0) 0) (= (u8-vec-ref (vec-tail v) 0) 0))"))
+                         "(if _h : (aU8VecLenTyped __xal_var_v)" "((decide ((aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_w) > ((aU8VecRefTyped (aVecTailChecked __xal_var_v) 0) + 2")))
+         (order-ok (and pick-ok (dep-p call) (xal-str-contains-p call " && ") (fx> (len alone) 0) (not (dep-p alone)) (equal (after (cat needs " " linked) "b") alone) (dep-p nested) (xal-str-contains-p nested " && ")
+                        (fx> (len sized) 0) (not (dep-p sized)) (equal (after (cat needs " " size) "c") sized)))
+         ;; A law and a top-level form are asked in both forms too.
+         (lawf (cat "(def g ((x i64)) -> i64 x) (law l (i) (if (and (>= i 0) (< i 2) (= (u8-vec-ref (u8-vec-make 2 0) i) 0)) 1 1) 1)"))
+         (law-ok (and (fx> (len (text lawf)) 0)
+                      (xal-st-all-rejected-with-p (list "(law l (i) (if (and (>= i 0) (< i 3) (= (u8-vec-ref (u8-vec-make 2 0) i) 0)) 1 1) 1)") "unsafe u8-vec-ref in law l ")))
+         (pass (and good-ok bad-ok untyped-ok contract-ok order-ok law-ok)))
+    (xal-st-report "and-operand-facts" pass
+      (if pass "bounds facts of an `and` operand reach later operands only"
+        (cat "good=" (if good-ok "t" "nil") " bad=" (if bad-ok "t" "nil") " untyped=" (if untyped-ok "t" "nil")
+             " contract=" (if contract-ok "t" "nil") " order=" (if order-ok "t" "nil") " law=" (if law-ok "t" "nil"))))))
