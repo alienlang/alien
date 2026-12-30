@@ -855,6 +855,15 @@
          (equal (uc/sentence-bounds "0123456.A!b?c") (res/Ok (list 0 8 10 12 13)))
          (equal (uc/sentence-bounds "0123456.a!b?c") (res/Ok (list 0 10 12 13)))
          (equal (uc/sentence-bounds "a.          b") (res/Ok (list 0 13)))
+         ;; Pin the run-state transitions for U+00A0 and a cased letter, each followed by an extending mark.
+         (equal (uc/sentence-bounds (cat (u (list 65 160 769)) ".BBBBBBBBB")) (res/Ok (list 0 6 15)))
+         (equal (uc/sentence-bounds (cat "1" (u (list 233 769)) ".BBBBBBBBB")) (res/Ok (list 0 15)))
+         ;; A four-byte scalar stops the run without losing the cased state before its terminator.
+         (equal (uc/sentence-bounds (cat "1" (u (list 233 69639)) ".  Bbbbbbbbbb")) (res/Ok (list 0 10 20)))
+         ;; These four-byte stops distinguish keeping, resetting and clearing the run state.
+         (equal (uc/sentence-bounds (cat "1" (u (list 233 917760)) ".BBBBBBBBB")) (res/Ok (list 0 17)))
+         (equal (uc/sentence-bounds (cat "1 " (u (list 233)) " " (u (list 69703)) " Bbbbbbbbbb")) (res/Ok (list 0 10 20)))
+         (equal (uc/sentence-bounds (cat "1" (u (list 233 69639)) ".Bbbbbbbbbbbb")) (res/Ok (list 0 8 20)))
          (equal (uc/word-bounds (cat "abcdefgh 12345678 " (u (list 20013 25991)))) (res/Ok (list 0 8 9 17 18 21 24))))))
 
 ;; Stops bulk sentence runs at each control, terminator or malformed UTF-8 lead, and preserves SB7/SB8 history.

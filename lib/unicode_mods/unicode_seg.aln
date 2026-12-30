@@ -50,20 +50,28 @@
                 ,body))
              (t (let* ((d# (code-slow ,s ,i ,n)) (,k (fxshr d# 3)) (,j (fx+ ,i (fxand d# 7)))) ,body)))))))
 
-  ;; Pads the rows of a transition table to 32 columns and joins them (a helper of the macro dfa).
-  (def- dfa-pad ((rows any) (acc str)) -> str
+  ;; Pads the rows of a transition table to mask + 1 columns and joins them (a helper of dfa and dfa16).
+  (def- dfa-pad ((rows any) (acc str) (mask i64)) -> str
     (if (null rows)
       acc
-      (dfa-pad (cdr rows) (cat acc (car rows) (sub "################################" 0 (fxand (fx- 0 (len (car rows))) 31))))))
+      (dfa-pad (cdr rows) (cat acc (car rows) (sub "################################" 0 (fxand (fx- 0 (len (car rows))) mask))) mask)))
 
   ;; One string literal holding a transition table: a row per state, a column per break class. An entry is the next
   ;; state plus 32 (no boundary before this scalar), 64 (boundary) or 96 (see w-dfa and s-dfa).
   (defmacro dfa (&rest rows)
-    (dfa-pad rows ""))
+    (dfa-pad rows "" 31))
+
+  ;; The same table in 16 columns, for the fifteen sentence classes.
+  (defmacro dfa16 (&rest rows)
+    (dfa-pad rows "" 15))
 
   ;; Entry of table tb for state st and the class code k, through the column map cm.
   (defmacro next-of (tb cm st k)
     `(byte ,tb (fx- (fx+ (fxshl ,st 5) (byte ,cm (fx- ,k 35))) 35)))
+
+  ;; Entry of a 16-column table tb for state st and the class code k, through the column map cm.
+  (defmacro next-of16 (tb cm st k)
+    `(byte ,tb (fx- (fx+ (fxshl ,st 4) (byte ,cm (fx- ,k 35))) 35)))
 
   ;; ---------------------------------------------------------------------------
   ;; Grapheme clusters (GB3..GB999)
@@ -432,7 +440,7 @@
   ;; SContinue, STerm, Close. SB5 keeps the state over Extend and Format. State 11 holds back the boundary after an
   ;; ATerm until a Lower drops it or another class that ends the SB8 scan confirms it (96).
   (def- s-dfa () -> str
-    (dfa
+    (dfa16
       " #$ $  !!  % & "  ; 0 no open SATerm
       " #$!$! !!  ' & "  ; 1 Upper or Lower
       "###############"  ; 2 unused
@@ -464,6 +472,9 @@
         (if (fx= m 0) (sb-ascii-skip s n (fx+ i 7)) (fx+ i (fxshr (i64-ctz m) 3))))))
 
   ;; Skips scalars from byte i that keep a text with no open SATerm (states 0 and 1) that way, returning (next state).
+  ;; Two-byte and three-byte scalars have separate arms, one scalar at a time. A four-byte or ill-formed
+  ;; sequence stops the run, as it did when the combined arm sent it through the STerm transition. The word
+  ;; patterns stay as masks here, because the split loop is otherwise too large for -Os to inline them.
   (def- s-run ((s str) (n i64) (i i64) (st i64)) -> (values i64 i64)
     (if (fx> (fx+ i 7) n)
       (values i st)
@@ -475,13 +486,15 @@
                (values i st)
                (let ((lo (fxor (byte s (fx- e 1)) 32)))
                  (s-run s n e (if (and (fx>= lo 97) (fx<= lo 122)) 1 0))))))
-          ((and (u/w3x2? w) (fx> (fxand (fxand (fxshr 7136 (fxand w 15)) (fxshr 7136 (fxand (fxshr w 24) 15))) 1) 0))
+          ((and (fx= (fxand w 211934905417968) 141291010687200) (fx> (fxand (fxand (fxshr 7136 (fxand w 15)) (fxshr 7136 (fxand (fxshr w 24) 15))) 1) 0))
            (s-run s n (fx+ i 6) 0))
-          (t
-           (let* ((l (if (u/w2? w) 2 3))
-                  (k (cond ((fx= l 2) (sd/seg-w2 w)) ((u/w3? w) (sd/seg-w3 w)) (t (sd/seg-bad))))
-                  (v (next-of (s-dfa) (sd/seg-scol) st k)))
-             (if (fx<= v 33) (s-run s n (fx+ i l) (fxand v 31)) (values i st))))))))
+          ((fx= (fxand w 49376) 32960)
+           (let ((v (next-of16 (s-dfa) (sd/seg-scol) st (sd/seg-w2 w))))
+             (if (fx<= v 33) (s-run s n (fx+ i 2) (fxand v 31)) (values i st))))
+          ((fx= (fxand w 12632304) 8421600)
+           (let ((v (next-of16 (s-dfa) (sd/seg-scol) st (sd/seg-w3 w))))
+             (if (fx<= v 33) (s-run s n (fx+ i 3) (fxand v 31)) (values i st))))
+          (t (values i st))))))
 
   ;; Walks the sentence boundaries from byte i (self-tail-recursive for O(1) Wasm32 stack); pend is the boundary
   ;; state 11 holds back.
@@ -489,7 +502,7 @@
     (if (fx>= i n)
       (res/Ok (cons n (if (fx= st 11) (cons pend acc) acc)))
       (with-code s i n k j
-        (let* ((v (next-of (s-dfa) (sd/seg-scol) st k)) (nx (fxand v 31)))
+        (let* ((v (next-of16 (s-dfa) (sd/seg-scol) st k)) (nx (fxand v 31)))
           (cond
             ((fx= k (sd/seg-bad)) (bad i))
             ;; s-run leaves a four-byte scalar to this loop.
