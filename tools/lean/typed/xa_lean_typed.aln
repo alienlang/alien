@@ -1981,7 +1981,16 @@
 ;; from rewriting what this proof is about. So it is one only when the operands after it need its facts. The answers stand in the
 ;; order of the spliced operands, and nil means that none is flat.
 (def xal-and-flats (args vt tsigs tenv)
-  (if (null (get vt 22)) nil (xal-and-flats-back (xal-and-walk args vt vt nil) nil t nil nil tsigs (xal-tenv-vmap tenv))))
+  (if (null (get vt 22))
+    nil
+    (let ((rev (xal-and-walk args vt vt nil)))
+      (xal-and-flats-back rev nil t nil nil (fx* (XAL-AND-LOOK) (xal-proper-list-len rev)) tsigs (xal-tenv-vmap tenv)))))
+
+;; The looks behind single operands may take this many steps for each operand of the `and`, all together. So the choice takes linear
+;; time, and an `and` with up to 129 operands never gets there. Without this limit, thousands of operands that hold a proof and give
+;; a fact that only one far behind needs would each walk that far. Above it, an operand that needs a look is a hypothesis: the safe
+;; choice, since Lean then has its facts, but not always the one with the fewest hypotheses.
+(def- XAL-AND-LOOK () -> i64 64)
 
 ;; The spliced operands, last one first, each as #(operand facts few holds-proof). facts are those of all operands before it, and few
 ;; those of the ones before it that hold no proof.
@@ -1994,28 +2003,35 @@
           (cons (vec e vt few proof) acc))))))
 
 ;; Goes from the last operand to the first. rest are those after the operand, each as #(operand facts admitted), where admitted says
-;; whether the bounds check admits it and all after it. few-ok says so of rest with the few facts alone: then no operand that holds a
-;; proof is needed, since a fact more never makes the check fail. call: does one of rest call a typed function?
-(def- xal-and-flats-back (rev rest few-ok call flats tsigs vmap)
+;; whether the bounds check admits it and all after it. few-ok says so of rest with the few facts alone. Then no operand that holds a
+;; proof is needed: Lean has these facts in any case, and more hypotheses take none away. That is about the context of Lean and not
+;; about vt, where a later length of a vector can overwrite an earlier one. call: does one of rest call a typed function? left: the
+;; steps that are left for looks.
+(def- xal-and-flats-back (rev rest few-ok call flats left tsigs vmap)
   (if (null rev)
     flats
     (let* ((x (car rev))
            (e (at x 0))
            (vt (at x 1))
-           (flat (and (at x 3) (not call) (or few-ok (xal-and-rest-ok-p rest vt vmap))))
+           (look (cond
+                   ((or call (not (at x 3))) (cons nil left))
+                   (few-ok (cons t left))
+                   (t (xal-and-rest-ok rest vt left vmap))))
            (few-ok1 (and few-ok (car (xal-check-i64vec-expr e (at x 2) "" vmap))))
            (ok (or few-ok1 (and (or (null rest) (at (car rest) 2)) (car (xal-check-i64vec-expr e vt "" vmap))))))
       (xal-and-flats-back (cdr rev) (cons (vec e vt ok) rest) few-ok1 (or call (xal-expr-has-tsigs-call-p (list e) tsigs))
-        (cons flat flats) tsigs vmap))))
+        (cons (car look) flats) (cdr look) tsigs vmap))))
 
-;; Does the bounds check admit the operands rest with the facts vt, which lack those of the operand before them? As soon as vt is what
-;; the first of them has anyway, its answer is known. For an operand that adds no fact that is so at once.
-(def- xal-and-rest-ok-p (rest vt vmap)
+;; Does the bounds check admit the operands rest with the facts vt, which lack those of the operand before them? Returns the answer
+;; and the steps that are left; without one left the answer is no. As soon as vt is what the first of them has anyway, its answer is
+;; known. For an operand that adds no fact that is so at once.
+(def- xal-and-rest-ok (rest vt left vmap)
   (cond
-    ((null rest) t)
-    ((equal vt (at (car rest) 1)) (at (car rest) 2))
-    ((not (car (xal-check-i64vec-expr (at (car rest) 0) vt "" vmap))) nil)
-    (t (xal-and-rest-ok-p (cdr rest) (xal-vt-add-nz-from-pred (at (car rest) 0) vt) vmap))))
+    ((null rest) (cons t left))
+    ((equal vt (at (car rest) 1)) (cons (at (car rest) 2) left))
+    ((fx<= left 0) (cons nil 0))
+    ((not (car (xal-check-i64vec-expr (at (car rest) 0) vt "" vmap))) (cons nil (fx- left 1)))
+    (t (xal-and-rest-ok (cdr rest) (xal-vt-add-nz-from-pred (at (car rest) 0) vt) (fx- left 1) vmap))))
 
 ;; Emits short-circuiting `and` via nested dependent `if _h :` expressions so later clauses receive earlier refinements.
 (def xal-typed-and-dep (args vt tsigs tenv)

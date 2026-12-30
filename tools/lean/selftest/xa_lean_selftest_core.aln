@@ -2348,6 +2348,9 @@
         (cat "r1=" (if r1 "t" "nil") " r2=" (if r2 "t" "nil")
              " r3=" (if r3 "t" "nil") " r4=" (if r4 "t" "nil"))))))
 
+;; The texts (f "1") to (f "n").
+(def- xal-st-numbers (n f acc) (if (fx<= n 0) acc (xal-st-numbers (fx- n 1) f (cons (f (str n)) acc))))
+
 ;; Facts of an `and` operand hold for the operands after it and nowhere else. Each body stands in
 ;; `(def f ((v u8-vec) (w u8-vec) (i i64) (j i64)) -> any <body>)`; a refusal must name the reference.
 (def xal-st-and-facts () !io
@@ -2433,7 +2436,16 @@
          (in-order-p (lambda (s a b c)
                        (let* ((i (string-find s a 0)) (j (string-find s b 0)) (k (string-find s c 0)))
                          (and (fx>= i 0) (fx> j i) (fx> k j) (fx< (string-find s c (fx+ k 1)) 0)))))
-         (pick-ok (and (in-order-p (pick needs-w) "(if _h : (aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_u)" " && ")
+         ;; n operands that hold a proof give facts about n vectors, which only the last n need. The one about u before them isn't
+         ;; needed. It is joined flat while the look behind it is within its limit, and an `if` above that.
+         (each (lambda (n f) (string-join (xal-st-numbers n f nil) " ")))
+         (far (lambda (n)
+                (after (cat "(def p ((v u8-vec) (u u8-vec) " (each n (lambda (j) (cat "(w" j " u8-vec)"))) ") -> bool (and (> (u8-vec-len v) 1) " (gives "u" "1")
+                            (each n (lambda (j) (gives (cat "w" j) "1"))) " " (each n (lambda (j) (cat "(= (u8-vec-ref w" j " 0) 0)"))) "))")
+                  "p")))
+         (limit-ok (and (xal-str-contains-p (far 40) "((decide ((aU8VecLenTyped __xal_var_u)") (xal-str-contains-p (far 200) "(if _h : (aU8VecLenTyped __xal_var_u)")
+                        (not (xal-str-contains-p (far 200) " && "))))
+         (pick-ok (and limit-ok (in-order-p (pick needs-w) "(if _h : (aU8VecLenTyped __xal_var_w)" "((decide ((aU8VecLenTyped __xal_var_u)" " && ")
                        (in-order-p (pick (cat "(requires " needs-w ") t")) "(if _h : (aU8VecLenTyped __xal_var_w)" "((aU8VecLenTyped __xal_var_u)" " ∧ ")
                        ;; Two operands give the fact, so neither is needed.
                        (in-order-p (pick (cat "(and (> (u8-vec-len v) 1) " (gives "w" "1") (gives "w" "2") "(= (u8-vec-ref w 0) 0) (= (u8-vec-ref (vec-tail v) 0) 0))"))
