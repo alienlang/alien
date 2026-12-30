@@ -316,23 +316,23 @@
   ;; Applies a unary rule with an inactive tangent skipped.
   (def dual-unary ((op sym) (x Dual)) -> Dual (dual-unary-i op x))
 
-  ;; Cold generic first-order binary chain rule for operators without a dedicated fast path.
-  (def- dual-binary-generic ((op sym) (x Dual) (y Dual)) -> Dual
+  ;; Checked addition or subtraction for generic dispatch: the + 0.0 terms keep the rule form's zero-seed normalization (a -0.0 lane contributes +0.0); unknown operators keep a NaN primal.
+  (def- dual-binary-linear ((op sym) (x Dual) (y Dual)) -> Dual
     (if (not (and (dual-valid? x) (dual-valid? y))) (dual-invalid)
-      (let ((p (r/binary-base op (dual-val x) (dual-val y))))
-        (make-dual (r/rule-v p) (f64+ (prod-f (r/rule-x p) (dual-dot x))
-                                      (prod-f (r/rule-y p) (dual-dot y)))))))
+      (let ((a (dual-val x)) (u (dual-dot x)) (b (dual-val y)) (v (dual-dot y)))
+        (cond ((eq op 'add) (make-dual (f64+ a b) (f64+ (f64+ u 0.0) (f64+ v 0.0))))
+          ((eq op 'sub) (make-dual (f64- a b) (f64+ (f64+ u 0.0) (f64+ (f64- 0.0 v) 0.0))))
+          (t (make-dual (bits->f64 9221120237041090560) (f64+ (prod-f 0.0 u) (prod-f 0.0 v))))))))
 
   ;; Applies a binary rule, including a checked fixed-exponent operation.
   (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual
     (cond
       ((eq op 'div) (dual-div x y))
       ((eq op 'mul) (if (and (dual-valid? x) (dual-valid? y)) (dual-mul x y) (dual-invalid)))
-      ((eq op 'atan2) (dual-atan2 x y))
-      ((eq op 'hypot) (dual-hypot x y))
-      ((eq op 'pow) (dual-pow x y))
+      ((eq op 'atan2) (dual-atan2 x y)) ((eq op 'hypot) (dual-hypot x y)) ((eq op 'pow) (dual-pow x y))
       ((eq op 'pow-const) (if (and (dual-valid? x) (dual-valid? y)) (dual-pow-const x (dual-val y)) (dual-invalid)))
-      (t (dual-binary-generic op x y))))
+      ((eq op 'min) (dual-min x y)) ((eq op 'max) (dual-max x y))
+      (t (dual-binary-linear op x y))))
 
   ;; Cold extended-exponent second-order quotient rule returning unboxed (q, q1, q2, q12) across invalid and extreme scales.
   (def- hyper-div-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
@@ -533,28 +533,25 @@
   ;; Propagates the first-order components and the mixed second derivative.
   (def hyper-unary ((op sym) (x HyperDual)) -> HyperDual (hyper-unary-i op x))
 
-  ;; Cold generic second-order binary chain rule for operators without a dedicated fast path.
-  (def- hyper-binary-generic ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+  ;; Checked addition or subtraction for generic dispatch, whose second partials are all zero; the + 0.0 terms keep the rule form's zero-seed normalization, and unknown operators keep a NaN primal.
+  (def- hyper-binary-linear ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
     (if (not (and (hyper-valid? x) (hyper-valid? y))) (hyper-invalid)
-      (let* ((p (r/binary-base op (hyperdual-v x) (hyperdual-v y)))
-             (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
-             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y))
-             (linear (f64+ (prod-f dx (hyperdual-d12 x)) (prod-f dy (hyperdual-d12 y)))))
-        (make-hyperdual (r/rule-v p) (f64+ (prod-f dx a) (prod-f dy c))
-          (f64+ (prod-f dx b) (prod-f dy d))
-          (f64+ (f64+ linear (mixed-f (r/rule-xx p) a b))
-                (f64+ (f64+ (mixed-f xy a d) (mixed-f xy c b)) (mixed-f (r/rule-yy p) c d)))))))
+      (let ((a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y)))
+        (cond ((eq op 'add) (make-hyperdual (f64+ (hyperdual-v x) (hyperdual-v y)) (f64+ (f64+ a 0.0) (f64+ c 0.0))
+             (f64+ (f64+ b 0.0) (f64+ d 0.0)) (f64+ (f64+ (hyperdual-d12 x) 0.0) (f64+ (hyperdual-d12 y) 0.0))))
+          ((eq op 'sub) (make-hyperdual (f64- (hyperdual-v x) (hyperdual-v y)) (f64+ (f64+ a 0.0) (f64+ (f64- 0.0 c) 0.0))
+             (f64+ (f64+ b 0.0) (f64+ (f64- 0.0 d) 0.0)) (f64+ (f64+ (hyperdual-d12 x) 0.0) (f64+ (f64- 0.0 (hyperdual-d12 y)) 0.0))))
+          (t (make-hyperdual (bits->f64 9221120237041090560) (f64+ (prod-f 0.0 a) (prod-f 0.0 c)) (f64+ (prod-f 0.0 b) (prod-f 0.0 d)) 0.0))))))
 
   ;; Applies the full two-argument second-order chain rule, without subtractive differencing.
   (def hyper-binary ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
     (cond
       ((eq op 'div) (hyper-div x y))
       ((eq op 'mul) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-mul x y) (hyper-invalid)))
-      ((eq op 'atan2) (hyper-atan2 x y))
-      ((eq op 'hypot) (hyper-hypot x y))
-      ((eq op 'pow) (hyper-pow x y))
+      ((eq op 'atan2) (hyper-atan2 x y)) ((eq op 'hypot) (hyper-hypot x y)) ((eq op 'pow) (hyper-pow x y))
       ((eq op 'pow-const) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-pow-const x (hyperdual-v y)) (hyper-invalid)))
-      (t (hyper-binary-generic op x y))))
+      ((eq op 'min) (hyper-min x y)) ((eq op 'max) (hyper-max x y))
+      (t (hyper-binary-linear op x y))))
 
   ;; Adds primal and tangent directly; IEEE arithmetic preserves nonfinite inputs.
   (def dual-add ((x Dual) (y Dual)) -> Dual
@@ -637,34 +634,11 @@
   (def dual-rsub-const ((c f64) (x Dual)) -> Dual
     (make-dual (f64- c (dual-val x)) (f64- 0.0 (dual-dot x))))
 
-  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 1 ULP, preserves -0.0).
-  (def- sincos-u ((x f64)) -> (values f64 f64)
-    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (cond
-        ((f64< ax 7.450580596923828e-9) (values x 1.0))
-        ((not (f64> ax 0.7853981633974483))
-         (let* ((z (f64* x x))
-                (v (f64* z x))
-                (z2 (f64* z z))
-                (p (f64+ (f64+ 0.008333333333333331 (f64* z -0.00019841269841265063))
-                     (f64* z2 (f64+ (f64+ 2.755731921933705e-06 (f64* z -2.505210623165715e-08))
-                                (f64* z2 (f64+ 1.6058531486513813e-10 (f64* z -7.586688955864934e-13)))))))
-                (s (f64+ x (f64+ (f64* v -0.16666666666666666) (f64* (f64* v z) p))))
-                (q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z))
-                     (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z))
-                             (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z)) z2))
-                       z2)))
-                (hz (f64* 0.5 z))
-                (w (f64- 1.0 hz))
-                (c (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* q z2)))))
-           (values s c)))
-        (t (values (math/sin x) (math/cos x))))))
-
-  ;; Unboxed dual sine/cosine using fused sincos-u.
+  ;; Unboxed dual sine/cosine using fused sincos.
   (def- dual-trig-i ((x Dual) (want-cos bool)) -> Dual
     (let ((a (dual-val x)) (d (dual-dot x)))
       (if (not (and (fin? a) (fin? d))) (dual-invalid)
-        (bind ((s f64) (c f64)) (sincos-u a)
+        (bind ((s f64) (c f64)) (r/sincos a)
           (if want-cos (make-dual c (prod-i (f64- 0.0 s) d)) (make-dual s (prod-i c d)))))))
 
   ;; Applies the sine chain rule.
@@ -845,18 +819,18 @@
   (def hyper-rsub-const ((c f64) (x HyperDual)) -> HyperDual
     (make-hyperdual (f64- c (hyperdual-v x)) (f64- 0.0 (hyperdual-d1 x))
       (f64- 0.0 (hyperdual-d2 x)) (f64- 0.0 (hyperdual-d12 x))))
-  ;; Uses the sine and cosine partials of the sine via fused unboxed sincos-u.
+  ;; Uses the sine and cosine partials of the sine via fused unboxed sincos.
   (def hyper-sin ((x HyperDual)) -> HyperDual
     (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
       (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
-        (bind ((s f64) (c f64)) (sincos-u v)
+        (bind ((s f64) (c f64)) (r/sincos v)
           (make-hyperdual s (prod-i c a) (prod-i c b)
             (f64+ (prod-i c ab) (mixed-f (f64- 0.0 s) a b)))))))
-  ;; Uses the sine and cosine partials of the cosine via fused unboxed sincos-u.
+  ;; Uses the sine and cosine partials of the cosine via fused unboxed sincos.
   (def hyper-cos ((x HyperDual)) -> HyperDual
     (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
       (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
-        (bind ((s f64) (c f64)) (sincos-u v)
+        (bind ((s f64) (c f64)) (r/sincos v)
           (make-hyperdual c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
             (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
   ;; Applies both tangent derivatives without differencing.
@@ -1385,7 +1359,7 @@
                     `(f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
                        (num.autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))))))))))
 
-  ;; Unboxed hyper-dual cosine with zero-tangent short-circuit and fused <= 1 ULP minimax sincos-u.
+  ;; Unboxed hyper-dual cosine with zero-tangent short-circuit and fused <= 1 ULP minimax sincos.
   (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
     (cond
       ((and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
@@ -1395,7 +1369,7 @@
       ((not (and (fin? v) (fin? a) (fin? b) (fin? ab)))
        (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
       (t
-       (bind ((s f64) (c f64)) (sincos-u v)
+       (bind ((s f64) (c f64)) (r/sincos v)
          (values c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
            (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
 

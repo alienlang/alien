@@ -382,30 +382,10 @@
           (fail tape "autodiff: invalid tape operand"))
         (fail-full tape))))
 
-  ;; Zero-alloc fused unboxed (sin x, cos x) for |x| <= pi/4 sharing x^2 (degree-15/16 minimax, <= 1 ULP, preserves -0.0).
-  (def- sincos-u ((x f64)) -> (values f64 f64)
-    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-      (cond
-        ((f64< ax 7.450580596923828e-9) (values x 1.0))
-        ((not (f64> ax 0.7853981633974483))
-         (let* ((z (f64* x x))
-                (v (f64* z x))
-                (z2 (f64* z z))
-                (p (f64+ (f64+ 0.008333333333333331 (f64* z -0.00019841269841265063))
-                     (f64* z2 (f64+ (f64+ 2.755731921933705e-06 (f64* z -2.505210623165715e-08))
-                                (f64* z2 (f64+ 1.6058531486513813e-10 (f64* z -7.586688955864934e-13)))))))
-                (s (f64+ x (f64+ (f64* v -0.16666666666666666) (f64* (f64* v z) p))))
-                (q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z))
-                     (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z))
-                             (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z)) z2))
-                       z2)))
-                (hz (f64* 0.5 z))
-                (w (f64- 1.0 hz))
-                (c (f64+ w (f64+ (f64- (f64- 1.0 w) hz) (f64* q z2)))))
-           (values s c)))
-        (t (values (math/sin x) (math/cos x))))))
+  ;; Tape sine/cosine through the shared fused kernel, kept as a call so recording does not spill around it.
+  (def- sincos-u ((x f64)) -> (values f64 f64) (r/sincos x))
 
-  ;; Shared sine/cosine recording kernel using fused unboxed sincos-u.
+  ;; Shared sine/cosine recording kernel using fused unboxed sincos.
   (def- tape-trig-go ((tape Tape) (a i64) (want-cos bool)) -> Tape
     (let* ((n (tape-n tape)) (h (tape-hdr tape)))
       (if (fx< n (tapehdr-cap h))
@@ -489,13 +469,27 @@
     (let ((n (tapehdr-inputs (tape-hdr tape))))
       (and (fx>= n 0) (fx>= id n) (leaf-op0? tape id))))
 
+  ;; Records atan2 (0), hypot (1), min (2) or max (3) from first-order partials alone. Tape primals are finite by construction and ties keep the left edge, so no rule record or finiteness rescan is needed.
+  (def- tape-pair-i ((tape Tape) (kind i64) (a i64) (b i64)) -> Tape
+    (let* ((n (tape-n tape)) (h (tape-hdr tape)))
+      (if (fx< n (tapehdr-cap h))
+        (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n))
+          (near-or tape h n a b ft (tape-pair-i ft kind a b)
+            (let ((x (node-v tape a)) (y (node-v tape b)))
+              (bind ((v f64) (dx f64) (dy f64))
+                (cond ((fx= kind 0) (r/angle1 x y)) ((fx= kind 1) (r/norm1 x y))
+                      ((if (fx= kind 3) (f64< x y) (f64> x y)) (values y 0.0 1.0)) (t (values x 1.0 0.0)))
+                (push-t2 tape h n (meta-pack 2 a b) v dx dy))))
+          (fail tape "autodiff: invalid tape operand"))
+        (fail-full tape))))
+
   ;; Records a binary primitive; shared children are accumulated twice in the sweep.
   (def- tape-binary-i ((tape Tape) (op sym) (a i64) (b i64)) -> Tape
     (case op
-      ((add) (ad-tape-add tape a b))
-      ((sub) (ad-tape-sub tape a b))
-      ((mul) (tape-mul-i tape a b))
-      ((div) (tape-div-i tape a b))
+      ((add) (ad-tape-add tape a b)) ((sub) (ad-tape-sub tape a b))
+      ((mul) (tape-mul-i tape a b)) ((div) (tape-div-i tape a b))
+      ((atan2) (tape-pair-i tape 0 a b)) ((hypot) (tape-pair-i tape 1 a b))
+      ((min) (tape-pair-i tape 2 a b)) ((max) (tape-pair-i tape 3 a b))
       (else
        (let* ((n (tape-n tape)) (h (tape-hdr tape)))
          (if (fx< n (tapehdr-cap h))
@@ -509,8 +503,7 @@
                    ((eq op 'pow)
                     (bind ((v f64) (dx f64) (dy f64) (_p f64) (_lx f64)) (r/pow1 x y)
                       (push-t2 tape h n (meta-pack 2 a b) v dx dy)))
-                   (t (let ((p (r/binary-base op x y)))
-                        (push-t2 tape h n (meta-pack 2 a b) (r/rule-v p) (r/rule-x p) (r/rule-y p)))))))
+                   (t (fail tape "autodiff: nonfinite tape primal or domain error")))))
              (fail tape "autodiff: invalid tape operand"))
            (fail-full tape))))))
 
@@ -551,15 +544,15 @@
   ;; Appends principal arctangent.
   (def ad-tape-atan ((tape Tape) (a i64)) -> Tape (tape-rule-i tape 'atan a))
   ;; Appends the two-argument angle in (y,x) order.
-  (def ad-tape-atan2 ((tape Tape) (y i64) (x i64)) -> Tape (tape-binary-i tape 'atan2 y x))
+  (def ad-tape-atan2 ((tape Tape) (y i64) (x i64)) -> Tape (tape-pair-i tape 0 y x))
   ;; Appends absolute value with a zero derivative at the cusp.
   (def ad-tape-abs ((tape Tape) (a i64)) -> Tape (tape-rule-i tape 'abs a))
   ;; Appends minimum, using the left edge at ties.
-  (def ad-tape-min ((tape Tape) (a i64) (b i64)) -> Tape (tape-binary-i tape 'min a b))
+  (def ad-tape-min ((tape Tape) (a i64) (b i64)) -> Tape (tape-pair-i tape 2 a b))
   ;; Appends maximum, using the left edge at ties.
-  (def ad-tape-max ((tape Tape) (a i64) (b i64)) -> Tape (tape-binary-i tape 'max a b))
+  (def ad-tape-max ((tape Tape) (a i64) (b i64)) -> Tape (tape-pair-i tape 3 a b))
   ;; Appends the scaled Euclidean norm with a zero derivative at the origin.
-  (def ad-tape-hypot ((tape Tape) (a i64) (b i64)) -> Tape (tape-binary-i tape 'hypot a b))
+  (def ad-tape-hypot ((tape Tape) (a i64) (b i64)) -> Tape (tape-pair-i tape 1 a b))
 
   ;; Records one weighted reduction term (a unary node of weight z), or a limit error when full.
   (def- weighted-term ((tape Tape) (x i64) (z f64)) -> Tape

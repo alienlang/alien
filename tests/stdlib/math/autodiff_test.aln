@@ -573,11 +573,161 @@
          ((v vt/VtapeVal) (vt/ad-vtape-val-sum (vt/ad-vtape-val-pow-const (vt/ad-vtape-val-input (vt/ad-vtape-new-val 64 l) m 0 (f64-vec-make 1 x)) m 1 e) m 2)))
     (if (vt/ad-vtape-val-ok? v) (vt/ad-vtape-val-at v m 2 0) (bits->f64 9221120237041090560))))
 
+;; Exact bit equality, including NaN payloads and signed zeros.
+(def- exact ((a f64) (b f64)) -> bool (u64= (f64->bits a) (f64->bits b)))
+
+;; Textbook first-order chain rule from the full exported rule, as the generic dispatch oracle.
+(def- linear-dual-ref ((op sym) (x ad/Dual) (y ad/Dual)) -> ad/Dual
+  (let ((p (rules/binary op (ad/dual-val x) (ad/dual-val y))))
+    (ad/make-dual (rules/rule-v p) (f64+ (seed* (rules/rule-x p) (ad/dual-dot x)) (seed* (rules/rule-y p) (ad/dual-dot y))))))
+
+;; Textbook second-order chain rule for the zero-curvature operators, from the full exported rule.
+(def- linear-hyper-ref ((op sym) (x ad/HyperDual) (y ad/HyperDual)) -> ad/HyperDual
+  (let ((p (rules/binary op (ad/hyperdual-v x) (ad/hyperdual-v y))))
+    (ad/make-hyperdual (rules/rule-v p)
+      (f64+ (seed* (rules/rule-x p) (ad/hyperdual-d1 x)) (seed* (rules/rule-y p) (ad/hyperdual-d1 y)))
+      (f64+ (seed* (rules/rule-x p) (ad/hyperdual-d2 x)) (seed* (rules/rule-y p) (ad/hyperdual-d2 y)))
+      (f64+ (seed* (rules/rule-x p) (ad/hyperdual-d12 x)) (seed* (rules/rule-y p) (ad/hyperdual-d12 y))))))
+
+;; Independent scaled angle partials in (y,x) order.
+(def- angle-ref ((y f64) (x f64)) -> (values f64 f64 f64)
+  (let* ((ay (if (f64> y 0.0) y (f64- 0.0 y))) (ax (if (f64> x 0.0) x (f64- 0.0 x))) (s (rm/f64-max ax ay)))
+    (if (f64= s 0.0) (values 0.0 0.0 0.0)
+      (let* ((u (f64/ y s)) (v (f64/ x s)) (q (f64+ (f64* u u) (f64* v v))))
+        (values (rules/atan2-val y x) (f64/ (f64/ v q) s) (f64/ (f64- 0.0 (f64/ u q)) s))))))
+
+;; Independent norm partials, with the subnormal direction taken from the pair scaled by 2^54.
+(def- norm-ref ((x f64) (y f64)) -> (values f64 f64 f64)
+  (let ((v (rm/f64-hypot x y)))
+    (cond ((f64= v 0.0) (values 0.0 0.0 0.0))
+          ((f64< v 2.2250738585072014e-308)
+           (let* ((k 18014398509481984.0) (xs (f64* x k)) (ys (f64* y k)) (w (rm/f64-hypot xs ys)))
+             (values v (f64/ xs w) (f64/ ys w))))
+          (t (values v (f64/ x v) (f64/ y v))))))
+
+;; Whether two unboxed triples agree bit for bit.
+(def- same3 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) -> bool
+  (and (exact a d) (exact b e) (exact c f)))
+
+;; Generic add/sub/min/max and the first-order angle and norm rules match their oracles on every finite edge pair.
+(def- linear-rule-loop ((i i64) (n i64)) -> bool
+  (or (fx= i (fx* n n))
+      (let* ((a (at (edge-args) (fx/ i n))) (c (at (edge-args) (fxmod i n)))
+             (fin (and (f64= (f64- a a) 0.0) (f64= (f64- c c) 0.0)))
+             (x (ad/make-dual a c)) (y (ad/make-dual c -0.0))
+             (h (ad/make-hyperdual a c -0.0 0.5)) (g (ad/make-hyperdual c -0.0 a -0.0)))
+        (and (or (not fin)
+                 (and (same-d (ad/dual-binary 'add x y) (linear-dual-ref 'add x y))
+                      (same-d (ad/dual-binary 'sub x y) (linear-dual-ref 'sub x y))
+                      (same-d (ad/dual-binary 'min x y) (linear-dual-ref 'min x y))
+                      (same-d (ad/dual-binary 'max x y) (linear-dual-ref 'max x y))
+                      (same-h (ad/hyper-binary 'add h g) (linear-hyper-ref 'add h g))
+                      (same-h (ad/hyper-binary 'sub h g) (linear-hyper-ref 'sub h g))
+                      (same-h (ad/hyper-binary 'min h g) (linear-hyper-ref 'min h g))
+                      (same-h (ad/hyper-binary 'max h g) (linear-hyper-ref 'max h g))
+                      (bind ((v f64) (dx f64) (dy f64)) (rules/angle1 a c)
+                        (bind ((rv f64) (rx f64) (ry f64)) (angle-ref a c) (same3 v dx dy rv rx ry)))
+                      (bind ((v f64) (dx f64) (dy f64)) (rules/norm1 a c)
+                        (bind ((rv f64) (rx f64) (ry f64)) (norm-ref a c) (same3 v dx dy rv rx ry)))))
+             (linear-rule-loop (fx+ i 1) n)))))
+
+;; Unknown and nonfinite generic operators keep their exact NaN primals and signed-zero tangents.
+(def- generic-failures () -> bool
+  (let* ((nan (bits->f64 9221120237041090560)) (inf (bits->f64 9218868437227405312))
+         (u (ad/dual-binary 'bogus (ad/make-dual 1.0 -2.0) (ad/make-dual 3.0 -4.0)))
+         (w (ad/hyper-binary 'bogus (ad/make-hyperdual 1.0 -2.0 3.0 -4.0) (ad/make-hyperdual 5.0 -6.0 -7.0 8.0)))
+         (z (ad/dual-binary 'add (ad/make-dual inf 1.0) (ad/make-dual 1.0 1.0)))
+         (q (ad/hyper-binary 'sub (ad/make-hyperdual 1.0 nan 0.0 0.0) (ad/make-hyperdual 1.0 0.0 0.0 0.0))))
+    (and (exact (ad/dual-val u) nan) (exact (ad/dual-dot u) -0.0) (exact (ad/hyperdual-v w) nan)
+         (exact (ad/hyperdual-d1 w) -0.0) (exact (ad/hyperdual-d2 w) 0.0) (exact (ad/hyperdual-d12 w) 0.0)
+         (exact (ad/dual-val z) nan) (exact (ad/dual-dot z) 0.0)
+         (exact (ad/hyperdual-v q) nan) (exact (ad/hyperdual-d1 q) 0.0)
+         (exact (ad/dual-dot (ad/dual-binary 'add (ad/make-dual 1.0 -0.0) (ad/make-dual 2.0 -0.0))) 0.0)
+         (exact (ad/dual-dot (ad/dual-binary 'sub (ad/make-dual 1.0 -0.0) (ad/make-dual 2.0 0.0))) 0.0))))
+
+;; Records one pair node on two constants and returns its value and adjoints, or the error text.
+(def- tape-pair-case ((kind i64) (a f64) (c f64)) -> str
+  (let* ((t1 (rev/ad-tape-const (rev/ad-tape-const (rev/ad-tape-new (ad/ad-limits)) a) c))
+         (t (case kind (0 (rev/ad-tape-atan2 t1 0 1)) (1 (rev/ad-tape-hypot t1 0 1))
+              (2 (rev/ad-tape-min t1 0 1)) (3 (rev/ad-tape-max t1 0 1)) (else (rev/ad-tape-binary t1 'bogus 0 1)))))
+    (match (rev/ad-tape-backward t (rev/ad-tape-last t))
+      ((res/Ok g) (cat (str (f64->bits (rev/ad-tape-value t 2))) " " (string-join (bits-loop g (fx- (len g) 1) nil) " ")))
+      ((res/Err e) e))))
+
+;; Expected transcript of a successful pair case from its first-order partials.
+(def- pair-expect ((v f64) (dx f64) (dy f64)) -> str
+  (cat (str (f64->bits v)) " " (str (f64->bits dx)) " " (str (f64->bits dy)) " " (str (f64->bits 1.0))))
+
+;; A chain of zero additions that pushes the first node far beyond the unflushed tail.
+(def- far-chain ((t0 rev/Tape) (i i64)) -> rev/Tape
+  (if (fx= i 300) t0 (far-chain (rev/ad-tape-add t0 (rev/ad-tape-last t0) 1) (fx+ i 1))))
+
+;; Tape atan2/hypot/min/max pin their partials, ties, subnormals, errors and the deep-tail flush.
+(def- tape-pair-tests () -> bool
+  (let* ((small (ad/make-adlimits 4 4 16 2))
+         (full (rev/ad-tape-const (rev/ad-tape-const (rev/ad-tape-new small) 3.0) 4.0))
+         (deep (far-chain (rev/ad-tape-add (rev/ad-tape-const (rev/ad-tape-const (rev/ad-tape-new (ad/ad-limits)) 0.45) 0.0) 0 1) 0))
+         (far (rev/ad-tape-hypot deep (rev/ad-tape-last deep) 0)))
+    (and (bind ((v f64) (dx f64) (dy f64)) (angle-ref -0.0 -1.0) (equal (tape-pair-case 0 -0.0 -1.0) (pair-expect v dx dy)))
+         (bind ((v f64) (dx f64) (dy f64)) (angle-ref 0.3 -0.7) (equal (tape-pair-case 0 0.3 -0.7) (pair-expect v dx dy)))
+         (equal (tape-pair-case 0 0.0 -0.0) (pair-expect 0.0 0.0 0.0))
+         (bind ((v f64) (dx f64) (dy f64)) (norm-ref 3.0 4.0) (equal (tape-pair-case 1 3.0 4.0) (pair-expect v dx dy)))
+         (bind ((v f64) (dx f64) (dy f64)) (norm-ref 5.0e-324 5.0e-324)
+           (and (equal (tape-pair-case 1 5.0e-324 5.0e-324) (pair-expect v dx dy)) (f64< dx 1.0)))
+         (equal (tape-pair-case 1 -0.0 0.0) (pair-expect 0.0 0.0 0.0))
+         (equal (tape-pair-case 2 -0.0 0.0) (pair-expect -0.0 1.0 0.0))
+         (equal (tape-pair-case 3 -0.0 0.0) (pair-expect -0.0 1.0 0.0))
+         (equal (tape-pair-case 2 2.0 2.0) (pair-expect 2.0 1.0 0.0))
+         (equal (tape-pair-case 2 2.0 -3.0) (pair-expect -3.0 0.0 1.0))
+         (equal (tape-pair-case 3 2.0 -3.0) (pair-expect 2.0 1.0 0.0))
+         (equal (tape-pair-case 4 1.0 2.0) "autodiff: nonfinite tape primal or domain error")
+         (match (rev/ad-tape-backward (rev/ad-tape-hypot full 0 1) 2)
+           ((res/Ok _g) nil) ((res/Err e) (equal e "autodiff: tape node limit reached")))
+         (match (rev/ad-tape-backward (rev/ad-tape-max full 0 9) 2)
+           ((res/Ok _g) nil) ((res/Err e) (equal e "autodiff: tape node limit reached")))
+         (let ((t (rev/ad-tape-const (rev/ad-tape-new (ad/ad-limits)) 1.0)))
+           (match (rev/ad-tape-backward (rev/ad-tape-atan2 t 0 3) 1)
+             ((res/Ok _g) nil) ((res/Err e) (equal e "autodiff: invalid tape operand"))))
+         (bind ((v f64) (dx f64) (dy f64)) (norm-ref 0.45 0.45)
+           (let ((g (ok (rev/ad-tape-backward far (rev/ad-tape-last far)))))
+             (and (exact (rev/ad-tape-value far (rev/ad-tape-last far)) v) (exact (at g 0) (f64+ dy dx))))))))
+
+;; The fused sincos and the packed atan series match the scalar kernels and pinned bits on a dense grid.
+(def- trig-grid ((i i64)) -> bool
+  (or (fx= i 4000)
+      (let ((a (f64- (f64* (f64 i) 0.00157079632679) 3.1415926535)))
+        (and (bind ((s f64) (c f64)) (rules/sincos a)
+               (and (exact s (math/sin a)) (exact c (math/cos a))
+                    (exact (ad/dual-val (ad/dual-tan (ad/make-dual a 1.0))) (f64/ s c))))
+             (trig-grid (fx+ i 1))))))
+
+;; Boundary and pinned-bit checks for the shared trigonometric kernels.
+(def- trig-tests () -> bool
+  (and (trig-grid 0)
+       (bind ((s f64) (c f64)) (rules/sincos 0.7853981633974483)
+         (and (exact s (math/sin 0.7853981633974483)) (exact c (math/cos 0.7853981633974483))))
+       (bind ((s f64) (c f64)) (rules/sincos -0.0) (and (exact s -0.0) (exact c 1.0)))
+       (bind ((s f64) (c f64)) (rules/sincos (bits->f64 9221120237041090560))
+         (and (exact s (math/sin (bits->f64 9221120237041090560))) (exact c (math/cos (bits->f64 9221120237041090560)))))
+       (u64= (f64->bits (rules/atan-val 0.41421356237309503)) 4600745857669934360)
+       (u64= (f64->bits (rules/atan-val 0.4142135623730951)) 4600745857669934361)
+       (u64= (f64->bits (rules/atan-val 0.5)) 4602023952714414927)
+       (u64= (f64->bits (rules/atan-val -2.5)) 13831411445401275816)
+       (u64= (f64->bits (rules/atan-val 1.0)) 4605249457297304856)
+       (u64= (f64->bits (rules/atan-val 5.0e-324)) 1)
+       (u64= (f64->bits (rules/atan-val 1.0e300)) 4609753056924675352)
+       (u64= (f64->bits (rules/atan2-val -0.0 -1.0)) 13837628693406821656)
+       (u64= (f64->bits (rules/atan2-val 0.3 -0.7)) 4613344921303126410)))
+
 ;; Direct operators, first-order powers, packed Jacobians, interior sweeps and power range checks.
 (def- direct-tests () -> str
   (progn
     (check (named-rule-loop 0 (len (edge-args))) "named operators against rules")
     (check (power-rule-loop 0 (len (edge-args))) "first-order powers against rules")
+    (check (linear-rule-loop 0 (len (edge-args))) "generic linear operators and first-order pair rules")
+    (check (generic-failures) "generic unknown and nonfinite operators")
+    (check (tape-pair-tests) "tape atan2 hypot min max")
+    (check (trig-tests) "fused sincos and packed atan")
     (check (bind ((v f64) (d f64)) (rules/powc1 0.0 0.5) (and (not (f64= v v)) (f64= d 0.0))) "singular fixed power at zero")
     (check (and (mesh-jacobian 5 12 3) (mesh-jacobian 5 200 40) (mesh-jacobian 5 251 9) (mesh-jacobian 5 512 12) (mesh-jacobian 5 1000 64)) "Jacobian rows against VJPs")
     (check (and (inner-sweep 5) (inner-sweep 256) (inner-sweep 511) (inner-sweep 700) (inner-sweep 901)) "interior reverse sweeps")
