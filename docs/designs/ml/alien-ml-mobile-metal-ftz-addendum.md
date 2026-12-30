@@ -105,7 +105,7 @@ Independent of the 5-tuple `(input_daz, tininess_rule, compare_daz, daz_sign, ft
     - Rounded `y_0^2` produces first-iteration exact FMA residuals on the `2^-49` lattice (`0` or `>= 2^-49 >> eta`).
     - Both Newton iterates stay strictly inside `[0.4991, 1.0001]` (with worst-case iterate `0x3EFF9120 = 0.49915409`) with residuals `>= 2^-49 >> eta`, and pre-clamp `s` stays in `[0.99, 2.01]`.
     - After clamping `s in [1, 2)`, every neighbor test `fma(-s, F(us +- 1), m)` lies on the `2^-46` lattice (`0` or `>= 2^-46 >> eta`) whose sign strictly determines exact RNE rounding (no binary32 `m` equals `(s + 0.5 ulp)^2`).
-    - Canonical qNaN (`0x7FC00000`), `-0.0f`, `+0.0f`, and `+Inf` match `ampk_math.h` bit for bit.
+    - Canonical qNaN (`0x7FC00000`), `-0.0f`, `+0.0f`, and `+Inf` match the CPU math leaves bit for bit.
 - **`EMBED`:** `F32` uses raw `uint` copy (Section 4 item 3); `F16`/`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K` have `f16` scales (`>= 2^-24 >> eta`) and integer quants -> zero subnormals possible.
 - **`QUANT_A8` (`A8_32` and `A8_256`):** unsigned-int `amax` (Section 4 item 2) and exact v38 Section 5.4 divisor `id = D(127.0f, amax)` (`|x * id| < 2^-101` for `A8_32`, `< 2^-39` for `A8_256`; `A8_256` traps strictly on `amax > 2^64`). Even if float loads flushed subnormals, `amax` could change only on an all-subnormal block, which emits the identical all-zero block (`h == 0` for `A8_32`, `amax < 2^-80` for `A8_256`) on both CPU and GPU.
 - **Unfused `KV_WRITE` (`F16` and `Q8_0`):** unfused `F16` uses raw `uint` transport into pure-integer `t16_u32` (Section 4 item 4); unfused `Q8_0` uses `A8_32` with integer `amax` (same all-subnormal zero-block invariance).

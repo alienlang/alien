@@ -591,7 +591,8 @@
                (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16))))))
 
   ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
-  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. Only ampk_run.c declares the F32 tiles.
+  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. Only ampk_run.c declares the F32 tiles
+  ;; and the logarithm.
   (def- fn-rows ((lang str)) -> (list Row)
     (let ((rows (list
             (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
@@ -599,12 +600,7 @@
             (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
             (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
             (FnTypes (list "ampk_f16_to_f32") "float (*)(uint16_t)")
-            (FnTypes (list "ampk_fmax" "ampk_math_e10_expdiff_f32") "float (*)(float, float)")
-            (FnTypes (list "ampk_math_e10_exp_f32" "ampk_math_e10_silu_f32") "float (*)(float)")
-            (FnTypes (list "ampk_dot_f16_f32") "float (*)(const uint8_t *, const float *, size_t)")
-            (FnTypes (list "ampk_tx_rope_head") "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)")
-            (FnTypes (list "ampk_tx_kv_row") "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
-            (FnTypes (list "ampk_tx_q8_row") "int64_t (*)(int64_t, int64_t, int64_t)")
+            (FnTypes (list "ampk_fmax") "float (*)(float, float)")
             (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
             (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)"))))
       (if (equal lang "c++") rows
@@ -732,7 +728,7 @@
                                    (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
                  (if linux (list "#ifdef __aarch64__\n#define MLM_ABI_AARCH64 1\n#else\n#define MLM_ABI_AARCH64 0\n#endif\n") nil))))
       (t
-      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h" "ampk_fenv.h" "ampk_rt_internal.h"))))
+      (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_fenv.h" "ampk_rt_internal.h"))))
         (if (equal (probe-lang p) "c++")
           (append (cons "extern \"C\" {\n" hs) (list "}\n"))
           (append hs

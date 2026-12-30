@@ -6,6 +6,7 @@
 # The shared hygiene checker validates the execution mappings, where .als rows list execution suites only.
 # source-checks: bench/ml_mobile/apple_footprint_gate.als fmt,size
 # source-checks: bench/verify/ml_mobile/native_bounds_seed_s.als fmt,size
+# source-checks: tests/ml_mobile/harness/rt_half_tiles.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_math_simd.als fmt,size
 # source-checks: tests/ml_mobile/harness/w7_wasm_timers.als fmt,size
 # source-checks: examples/ml_mobile/android/ampk_jni_s.als fmt,size
@@ -52,6 +53,7 @@
 # source-checks: ext/ml_mobile/wasm/ampk_wasm_fp_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_a64_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_s.als fmt,size
+# source-checks: ext/ml_mobile/text/ampk_half_scalar_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_half_x64_s.als fmt,size
 # source-checks: ext/ml_mobile/text/ampk_ops_text_s.als fmt,size
@@ -183,6 +185,7 @@ tests/ml_mobile/test_wasm.aln wasm,fmt,size
 tests/ml_mobile/wasm_protocol_test.aln wasm,fmt,size
 tests/ml_mobile/harness/wasm_protocol_shim.mjs wasm
 tests/ml_mobile/test_metal_emu.aln metal_emu,fmt,size
+tests/ml_mobile/harness/rt_half_tiles.als kernels
 tests/ml_mobile/harness/rt_math_simd.als kernels
 tests/ml_mobile/msl/msl_ftz.als metal_emu
 tests/ml_mobile/msl_instrument.aln metal_emu,fmt,size

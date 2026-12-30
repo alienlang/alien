@@ -299,7 +299,7 @@
                           ((equal etgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
              (qdef (nth 1 sp))
              (args (if (not (equal (joiner (car sp)) ""))
-                     (list "build/alien-run" "--lib-dir" "lib" (joiner (car sp)) etgt out)
+                     (list "build/alien-run" "--lib-dir" "lib" (joiner (car sp)) (if (equal qdef "") etgt qdef) out)
                      (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" etgt "--hidden"
                                    "--verify-ir" "--file" (car sp) "--out-obj" out)
                              (e10-opt-flags (car sp))
@@ -311,12 +311,21 @@
           (build-e10-loop (cdr specs) etgt dir pfx (cons out acc))
           (cons r nil)))))
 
+  ;; The specs with the text operators for a module whose C units have no SIMD128. A joined unit has no quoted definition, so
+  ;; that field carries its target.
+  (def- scalar-text-specs ((specs (list (list str)))) -> (list (list str))
+    (if (null specs) nil
+      (let* ((sp (car specs)) (text (equal (car sp) "ext/ml_mobile/text/ampk_ops_text_s.als")))
+        (cons (if text (list (car sp) "wasm32-scalar" (nth 2 sp)) sp) (scalar-text-specs (cdr specs))))))
+
   ;; Build Wave E10 FP/SIMD leaves with prefix pfx for target tgt and profile prof into dir; returns (rc-vec . objs).
+  ;; Target wasm32-scalar is wasm32-none with the scalar binary16 kernels.
   (def build-e10-leaves-pfx ((tgt str) (prof str) (dir str) (pfx str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
-    (let ((etgt (e10-target tgt)))
+    (let* ((scalar (equal tgt "wasm32-scalar")) (etgt (e10-target (if scalar "wasm32-none" tgt)))
+           (specs (append (e10-specs-for prof) (fenv-specs etgt))))
       (if (fx= (len etgt) 0)
         (cons (vec 1 "" (cat "unsupported E10 target: " tgt)) nil)
-        (build-e10-loop (append (e10-specs-for prof) (fenv-specs etgt)) etgt dir pfx nil))))
+        (build-e10-loop (if scalar (scalar-text-specs specs) specs) etgt dir pfx nil))))
 
   ;; Build Wave E10 FP/SIMD leaf objects for target tgt and profile prof into dir; returns (rc-vec . objs).
   (def build-e10-leaves ((tgt str) (prof str) (dir str)) -> (pair (vec any) (list str)) (!io !fs-ro !exec)

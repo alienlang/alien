@@ -7,7 +7,7 @@
 ;;; and ampk_tx_work when the next step needs a CPU tier kernel: it fills the call in its job, returns the kernel
 ;;; number, and resumes from the job on the next entry.
 ;;; Nor can a leaf test its target. text/build_text.aln appends half_dots and half_sums, the binary16 kernels of one
-;;; target, to this file. Each returns 16 when it is done, or on Wasm the number of a C kernel that returns to the job.
+;;; target, to this file.
 ;;; Addresses are plain i64 values taken from the C records below. Validation has already bounded every view.
 ;;; Operation numbers, META offsets and tensor types are those of lib/ml_mobile/ampk_defs.aln and ampk_run.c,
 ;;; and kernel numbers TX_ in ampk_ops_text.c. Results below 16 are AMPK_ERR_ codes: 5 is a value that is not finite.
@@ -942,7 +942,7 @@
           (set! i (+ i 1)))
         (if (= fn 16)
           (if (= dt 0) (call-leaf dot_rows wa ps g (- ya (* 16 (sizeof Cell))) m nb (+ ya 2048) 0)
-            (set! fn (call-leaf half_dots wa ps g m nb ya g)))))
+            (call-leaf half_dots wa ps g m nb ya g))))
       (return fn))))
 
 ;; Run a share of the items of up to three fused matrices, numbered in sequence.
@@ -1177,7 +1177,7 @@
          (kh i64 (udiv rest qpk)) (lane i64 (shl (* (+ rest h) hd) 2)) (tk i64 (field-get Job tk j 0))
          (vis i64 (if (= self 1) (+ (+ (field-get Tx pos c 0) row) 1) (call-leaf meta32 c 88)))
          (i i64 (field-get Job k j 0)) (phase i64 (field-get Job phase j 0))
-         (x0 i64 (field-get Job x0 j 0)) (rc i64 0) (q i64 0) (fn i64 16))
+         (x0 i64 (field-get Job x0 j 0)) (rc i64 0) (q i64 0))
         (cond
           ((<= left 0) (field-put! Job h j 0 0) (field-put! Job r j 0 (+ item 1)))
           ((< i qc)
@@ -1200,8 +1200,8 @@
                  (field-put! Job qs j 0 0) (field-put! Job g j 0 tlen) (field-put! Job ng j 0 1)
                  (field-put! Job m j 0 qc) (field-put! Job nb j 0 (if (= half 1) hd (shr hd 5)))
                  (field-put! Job hs j 0 64)
-                 (set! fn (if (= half 1) (call-leaf half_dots ko kv_row tlen qc hd ya 64) 31))
-                 (if (!= fn 16) (return fn))))
+                 (if (= half 0) (return 31))
+                 (call-leaf half_dots ko kv_row tlen qc hd ya 64)))
              (while (< q qc)
                (if (= phase 1)
                  (set! rc (bit-or rc
@@ -1217,8 +1217,7 @@
                (let ((lanes i64 (if (< (- hd x0) 64) (- hd x0) 64)) (vo i64 (+ ko (field-get KvRows side c kv))))
                  (field-put! Job phase j 0 2)
                  (if (= half 0) (call-leaf values_q8 (+ vo (* (shr x0 5) 34)) kv_row sca tlen qc (shr lanes 5) ya)
-                   (set! fn (call-leaf half_sums j (+ vo (shl x0 1)) kv_row sca tlen qc lanes ya)))
-                 (if (!= fn 16) (return fn))))))
+                   (call-leaf half_sums (+ vo (shl x0 1)) kv_row sca tlen qc lanes ya))))))
           (t
            ;; Divide by each sum to finish the online softmax. With no rows, both numerator and sum are 0.
            (if (= vis 0)

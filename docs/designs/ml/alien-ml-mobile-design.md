@@ -179,8 +179,8 @@ included.
       `ampk_run.c`.
       A leaf cannot test its target either, so `ext/ml_mobile/text/build_text.aln` appends the binary16 kernels of
       the target to the source: `ampk_half_s.als` with `ampk_half_a64_s.als` or `ampk_half_x64_s.als` on native
-      targets. On Wasm32 `ampk_half_wasm_s.als` asks `ampk_ops_text.c` for them, because v128 lacks the lane shifts and
-      integer sums that make widening fast in V8.
+      targets, and `ampk_half_wasm_s.als` on Wasm32. A Wasm32 module whose C units have no SIMD128 takes the smaller
+      `ampk_half_scalar_s.als`, under the target name `wasm32-scalar`.
       `CROSS_ATTN` needs no speech unit. Without an `ENCODER_KV` buffer it returns `AMPK_ERR_BACKEND` in every
       profile. Text packages can't contain it, because validation rejects it.
       `ampk_gemm_f32_rows` in the same leaf is the F32 GEMM of MEL_LOG, CONV1D, LSTM and PATCH_EMBED. `ampk_run.c` calls

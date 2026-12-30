@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/harness/rt_kernels_core.aln -- Shared Pure-Alien KHV1 bit-exact kernel harness core
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 31 KHV1 binary record
-;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The header-only operations of ampk_math.h are called
-;;; directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable. The
+;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The header-only operations of ampk_numerics.h are
+;;; called directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable. The
 ;;; QFIX, QFPS and QSUM records hold the quantizers to the fixed results in kernels_bitexact/quant_golden.aln.
 
 (module rt_kernels_core
@@ -22,6 +22,7 @@
   (extern-c c-fmin "hx_fmin" ((a i64) (b i64)) -> i64)
   (extern-c c-relu "hx_relu" ((x i64)) -> i64)
   (extern-c x-dot-f16 "hx_dot_f16_f32" ((w c-ptr) (x c-ptr) (n u32)) -> u32)
+  (extern-c x-half-check "hx_half_check" ((scratch u64)) -> i64)
   (extern-c x-sum "hx_sum_mode_f32" ((x c-ptr) (mean i64) (n i64) (op i64)) -> i64)
   (extern-c x-rescale "hx_attn_rescale_f32" ((x c-ptr) (y c-ptr) (a i64) (b i64) (n i64)) -> i64)
   (extern-c x-rope "ampk_tx_rope_head" ((x u64) (out u64) (c u64) (s u64) (hd i64) (mode i64)) -> i64)
@@ -59,6 +60,11 @@
       (let ((g (ffi-read-u32 out (fx* i 4))))
         (tagged-rescale-lanes out (fx+ i 1)
           (if (fx= g 1077936128) nf (report nf "0xb4 tagged rescale" i g 1077936128))))))
+
+  ;; The private binary16 tiles and sums of the text leaf (rt_half_tiles.als) must agree with one scalar loop per result.
+  (def- check-half ((p int) (nf i64)) -> i64 !ffi
+    (let ((g (x-half-check (u64 p))))
+      (if (fx= g 0) nf (report nf "binary16 tiles (10000 lanes + 1000 rows + result)" 0 g 0))))
 
   ;; The zero-fill leaf must write +0 into exactly n lanes, between one guard lane on each side, for each count.
   (def- check-zero ((p int) (counts (list i64)) (nf i64)) -> i64 !ffi
@@ -801,7 +807,7 @@
                           (nf1 (chk-empty-l1 tr bs (chk-empty-dots tr bs 0 (chk-lengths tr bs 1 (list 0 1 32 128 255 257 288) nf0))))
                           ;; An empty count must not touch out, even when it is null.
                           (_ (zero-f32 0 0))
-                          (nf-zero (check-q4k (KhBufs-aux0 bs) (q4k-rows) (check-zero (KhBufs-out-f bs) (list 0 1 3 4 7 8 31 62) nf1)))
+                          (nf-zero (check-half (KhBufs-xb bs) (check-q4k (KhBufs-aux0 bs) (q4k-rows) (check-zero (KhBufs-out-f bs) (list 0 1 3 4 7 8 31 62) nf1))))
                           (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0
                                  (check-tagged-rescale (KhBufs-out-f bs) (KhBufs-aux0 bs) nf-zero))))
                           (_ (fe/leave regs))
