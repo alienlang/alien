@@ -49,8 +49,8 @@
             (check (and (> m 0) (>= m lo) (<= m hi)) "clock bracket" i))))
 
       ;; Reuse one fixture after destroy returns the rack to an uninitialized state.
-      (def wrapper-main ((clock i64)) -> i64 (!io !ffi)
-        (wrapper-fifo) (wrapper-gates)
+      (def wrapper-main ((clock i64) (anon-shared i64)) -> i64 (!io !ffi)
+        (wrapper-fifo anon-shared) (wrapper-gates)
         (let* ((r (aligned 496)) (in (aligned 4096)) (out (aligned 4096))
                (ip (aligned 16)) (op (aligned 16)) (event (aligned 24))
                (v (vtable)) (ts (aligned 16)))

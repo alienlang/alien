@@ -107,10 +107,11 @@ lines, verified by `wc -l`) from
 given without a file name refer to the `.c` file of the pair:
 
 - **Native core (6 files, `1,113` lines):**
-  - [`ext/audio_rt/native/adsp_fifo.c`](../../../ext/audio_rt/native/adsp_fifo.c) (`50` lines) and
+  - `ext/audio_rt/native/adsp_fifo.c` (`50` lines, since replaced on every target by
+    [`adsp_fifo_leaf_s.als`](../../../ext/audio_rt/native/adsp_fifo_leaf_s.als)) and
     [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`103` lines): lock-free SPSC float32
     ring FIFO (`struct adsp_spsc_fifo`, `384` bytes, **128-byte aligned** via `_Alignas(128)` / `alignas(128)` with
-    `wr_idx @ 128` and `rd_idx @ 256`), 32-bit acquire/release atomics, and 6-argument calls to `adsp_s_fifo_plan`.
+    `wr_idx @ 128` and `rd_idx @ 256`) and 32-bit acquire/release atomics.
     Note: `adsp_fifo.h` is also included by Android (`adsp_aaudio_duplex.h`), Apple (`adsp_coreaudio_duplex.h`), and
     Windows (`adsp_wasapi.h`).
   - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`98` lines) and
@@ -1402,7 +1403,11 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
 
 - The default Windows build must keep compiling the existing C code until the matching phase passes the native gate under
   **both** `link.exe` and `lld-link`. No `_WIN32` fallback is deleted earlier.
-- The default-off `ADSP_USE_WIN64_COFF_OBJ` switch from Phase W1 is already in the five C files, and it is the only
+- **Exception: the FIFO.** At the maintainer's request, `adsp_fifo.c` and its inline leaf copies were deleted before that
+  gate. Every Windows build now links the COFF object of `adsp_fifo_leaf_s.als`. MinGW and `lld-link` link it, but
+  `link.exe` hasn't, and it hasn't run on Windows. `adsp_gate.c` stays, since it calls Win32 and the CRT, and Windows
+  leaves have neither `extern-c` nor `call-fn-ptr` yet.
+- The default-off `ADSP_USE_WIN64_COFF_OBJ` switch from Phase W1 is already in the C files, and it is the only
   change allowed before that point. A test builds without the define and checks that the preprocessed headers match
   the previous version.
 - `adsp_fifo.h` and `adsp_gate.h` stay until every Windows, Android, and Apple user has moved. The leaf headers are

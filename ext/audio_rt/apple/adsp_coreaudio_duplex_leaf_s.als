@@ -2,7 +2,7 @@
 ;;; below. There is no C file beside it. The public half enters and leaves the gate, calls the capture pull and the
 ;;; kernel, and moves both FIFOs. It reaches calloc and free only in init and destroy, so a callback allocates nothing.
 ;;; Build with --hidden --allow-extern-c --allow-fp-simd --verify-ir and the allowlist in ca-duplex-flags, and link
-;;; adsp_gate.c, adsp_fifo.c and the shared leaves. The adsp_s_cad_* leaves stay hidden.
+;;; adsp_gate.c, the FIFO leaf and the shared leaves. The adsp_s_cad_* leaves stay hidden.
 ;;; The layouts mirror adsp_coreaudio.h, adsp_coreaudio_duplex.h, adsp_fifo.h and adsp_gate.h, and the suite has a C
 ;;; compiler compare every size, offset and constant with them. The ThreadSanitizer build turns atomics into external
 ;;; calls, and the x86-64 verifier rejects a call to a private leaf that has one after any external call. So

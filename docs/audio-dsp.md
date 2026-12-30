@@ -282,6 +282,9 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_native_core_leaf_s.als \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
+# The FIFO is one leaf object on every target. For Windows, drop --hidden and use --target x86-64-windows.
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/native/adsp_fifo_leaf_s.als --out-obj <out>/adsp_fifo_leaf_s.o
 # The hot-swap rack is a leaf object too. It needs both leaves above and adsp_gate.c.
 build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_swap_rack_leaf_s.als --out-obj <out>/adsp_swap_rack_leaf_s.o
@@ -322,7 +325,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
 build/alien --lib-dir lib --lib-dir ext/audio_rt/linux -O2 --strict-types --verify-ir --caps ffi,io,actors,try \
   --target <linux-target> --file <driver>.aln --out-obj <out>/driver.o
 
-# For Android duplex, compile and link this leaf alongside the native, core and shim leaves above.
+# For Android duplex, compile and link this leaf alongside the native, core, shim and FIFO leaves above.
 duplex_externs=adsp_s_sh_aa_dup_xrun_step:2:gpr:0,adsp_s_sh_copy_u32:5:gpr:0,adsp_s_sh_aa_dup_cap_finish:8:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_cap_disconn:5:gpr:0,adsp_s_sh_deinterleave:4:gpr:0
 duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0,adsp_s_sh_zero_u32:3:gpr:0
@@ -354,8 +357,8 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -framework AVFoundation -framework Foundation -o <out>/libadsp_auv3.dylib
 ```
 
-The CoreAudio duplex engine is one Typed Alien-S object without a C file. It calls libc and the two native C files, so it
-needs `--allow-extern-c`. Link it with `adsp_gate.c`, `adsp_fifo.c` and the shared leaves. This builds the Apple Silicon
+The CoreAudio duplex engine is one Typed Alien-S object without a C file. It calls libc and the native C gate, so it
+needs `--allow-extern-c`. Link it with `adsp_gate.c`, the FIFO leaf object and the shared leaves. This builds the Apple Silicon
 macOS object. For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
 `--minos 17.0`.
 
@@ -406,13 +409,13 @@ ALIEN_REQUIRE_NDK=1 build/alien-run --lib-dir lib --lib-dir tools/scripts \
 strict mode, the suite reports that NDK check as `[SKIP]`, never as verified. The fake SDK contract still runs.
 
 Windows is the exception, because its shims still default to C copies of the leaves (the CLAP adapter uses native
-objects on every target). A default `_WIN32` build compiles no leaf object and needs no generated header. The FIFO,
-gate, hot-swap rack and WASAPI shim each define
+objects on every target). A default `_WIN32` build needs no generated header, and links just one leaf object, the FIFO,
+which has no C version. The gate, hot-swap rack and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
 `--target x86-64-windows` and without `--hidden`, which COFF doesn't have. For WASAPI, build this leaf next to the native and core leaves, then compile
-`adsp_wasapi.c` with `-DADSP_USE_WIN64_COFF_OBJ -I<out>` and link all three objects:
+`adsp_wasapi.c` with `-DADSP_USE_WIN64_COFF_OBJ -I<out>` and link these three objects and the FIFO:
 
 ```bash
 build/alien --alien-s -O2 --verify-ir --target x86-64-windows \
@@ -433,12 +436,13 @@ the allocation functions in C (roughly 1.9x the time), and 76 ns versus 68 ns fo
 timings are development measurements of a test tool.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
-  (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln` +
+  (`ext/audio_rt/native/adsp_{gate,swap_rack}.{h,c}` + `adsp_fifo.h` + `lib/audio_rt/adsp_native_leaf_s.aln` +
+  [`adsp_fifo_leaf_s.als`](../ext/audio_rt/native/adsp_fifo_leaf_s.als) +
   [`adsp_native_core_leaf_s.als`](../ext/audio_rt/native/adsp_native_core_leaf_s.als) +
   [`adsp_swap_rack_leaf_s.als`](../ext/audio_rt/native/adsp_swap_rack_leaf_s.als))**:
   single-word atomic `B | C | GAP` gate guaranteeing zero slab access after close-and-wait, single-producer
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
-  `C++17`). The core leaves own FIFO occupancy and publication, clock conversion, stats extremes,
+  `C++17`). The core leaves own clock conversion, stats extremes,
   producer admission and updates, gate wait steps, slot reuse, abort, event fanout, the real-time
   entry state machine, and the smoothstep crossfade blend. C handles vtable calls, allocation and
   OS waits. On POSIX/mobile targets, link `adsp_native_leaf_s.o` and `adsp_native_core_leaf_s.o`
@@ -457,17 +461,22 @@ timings are development measurements of a test tool.
   callbacks have no COFF support yet. The core suite runs 16,000 random operations on both and requires the
   same statuses, kernel calls, rack state and output bits.
 
-  The FIFO plan leaf acquires the peer index and computes up to two contiguous spans. C copies
-  the samples with `memcpy`, which lets AddressSanitizer and ThreadSanitizer see every byte. A
-  null pop destination discards the spans. The commit leaf then publishes the new owner index
-  with a release store. Tests relax the index ordering in each direction and move publication
-  before the copy, and require ThreadSanitizer to report races on the samples. ABI tests compare
-  the FIFO, stats, producer gate and vtable layouts against both generated leaf headers.
+  `adsp_fifo_leaf_s.o` is the whole FIFO. It exports the six functions of `adsp_fifo.h` with default
+  visibility and calls nothing, so Windows links the same source as every other target. A transfer
+  acquires the peer's index, copies up to two contiguous spans, and then publishes its own index with a
+  release store. A null pop destination discards the spans. AddressSanitizer and ThreadSanitizer don't see
+  the leaf's sample copies. `--tsan-atomics` shows ThreadSanitizer the index handshake, so races between the
+  caller's own accesses still show. Tests compare the order of every index access on AArch64, relax
+  each side of the handshake under ThreadSanitizer, and stop a copy halfway on a protected page to check that
+  the index hasn't moved. ABI tests compare the FIFO, stats, producer gate and vtable layouts against the
+  generated leaf headers.
 
-  A 512-frame stereo push plus pop took 1.015x to 1.037x the time of the previous C copy path
-  with Clang 21 `-O2` on x86-64. Across 21 interleaved, unpinned trials per ring offset, medians
-  were 99.8 vs 97.1 ns without wrapping, 100.5 vs 96.9 ns with an even split, and 115.6 vs
-  113.9 ns with a 13-frame first span. The blend comparison used fifteen interleaved unpinned
+  A push plus pop takes 1.0x to 1.9x the time of the C version with its `memcpy` (Clang 21 `-O2`,
+  medians of 201 interleaved, unpinned rounds on shared x86-64): 25 vs 22 ns for one stereo frame, 59 vs 37 ns
+  for 128, 179 vs 105 ns for 512, and 1.43 vs 1.45 us for 4,096. The copy moves 16 bytes at a time, where glibc's
+  `memcpy` uses wider vectors.
+
+  The blend comparison used fifteen interleaved unpinned
   rounds per size against the old C loop verbatim,
   post-fade assembly barrier and all, with channels on a 512-float stride. Weights are computed once in
   v128 registers for all channels instead of once per frame in scalar C, and the remainder under sixteen
@@ -490,7 +499,7 @@ timings are development measurements of a test tool.
   The duplex engine has no C file.
   [`adsp_coreaudio_duplex_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als) exports the three
   functions of that header with default visibility. It owns setup, allocation, gate entry and exit, admission, silencing,
-  bus assembly, and the capture and kernel calls, and it calls `adsp_fifo.c` and `adsp_gate.c` for the rest. Link its
+  bus assembly, and the capture and kernel calls, and it calls the FIFO leaf and `adsp_gate.c` for the rest. Link its
   object alongside the shared leaves, with `--emit-leaf-sigs` on the shim leaf. The channel tables are on the callback's
   stack, so a callback allocates nothing. `ADSP_USE_RT_INTERPOSE` doesn't reach the engine, because a leaf can't
   make a call conditional: a host that runs under the RT interposer calls `adsp_rt_enter_callback` and

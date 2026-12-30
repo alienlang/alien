@@ -46,7 +46,7 @@
   (checked (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2" "--allow-fp-simd" "--emit-leaf-sigs") target
                         (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln") obj tail)))
 
-;; What the leaf takes from libc, adsp_gate.c and adsp_fifo.c. The shared shim leaves provide everything else.
+;; What the leaf takes from libc, adsp_gate.c and the FIFO leaf. The shared shim leaves provide everything else.
 (def- c-imports () -> (list str)
   (list "_calloc" "_free" "_adsp_validate_kernel_vtable" "_adsp_shim_stats_record_frames" "_adsp_fifo_pop" "_adsp_fifo_push"))
 
@@ -262,7 +262,8 @@
                                            (list "--emit-header" (sh/path-join dir "adsp_coreaudio_duplex_leaf_s.h"))))
                (cons "native" (funcall dep-argv "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h"))
                (cons "native-core" (funcall dep-argv "ext/audio_rt/native/adsp_native_core_leaf_s.als" "native-core.o" "adsp_native_core_leaf_s.h"))))
-    (build-all (list (cons "gate" (funcall c-argv "native/adsp_gate.c" "gate.o")) (cons "fifo" (funcall c-argv "native/adsp_fifo.c" "fifo.o"))))))
+    (build-all (list (cons "gate" (funcall c-argv "native/adsp_gate.c" "gate.o"))
+                     (cons "fifo" (funcall dep-argv "ext/audio_rt/native/adsp_fifo_leaf_s.als" "fifo.o" "adsp_fifo_leaf_s.h"))))))
 
 ;; Drive the callback of one engine build with lists it must leave unread.
 (def- run-shell ((dir str) (cc str) (leaf str)) -> (tuple i64 str str) (!io !exec)

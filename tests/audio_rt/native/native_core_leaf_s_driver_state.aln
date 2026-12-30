@@ -57,9 +57,7 @@
 
   ;; Bind the exact flattened slice and pointer signatures from the generated header.
   (def driver-leaves () -> (list any)
-    '((extern-c fifo-avail "adsp_s_core_fifo_avail" ((p c-ptr) (n i64) (write i64)) -> i64)
-      (extern-c fifo-clear "adsp_s_core_fifo_clear" ((p c-ptr) (n i64) (release i64)) -> i64)
-      (extern-c clock-convert "adsp_s_core_monotonic_ns" ((a i64) (b i64) (qpc i64)) -> i64)
+    '((extern-c clock-convert "adsp_s_core_monotonic_ns" ((a i64) (b i64) (qpc i64)) -> i64)
       (extern-c stats-record "adsp_shim_stats_record_frames" ((p c-ptr) (nf u32)) -> void)
       (extern-c producer-enter "adsp_producer_try_enter" ((p c-ptr)) -> i32)
       (extern-c word-move "adsp_s_core_swap_u32_move" ((d c-ptr) (di i64) (s c-ptr) (si i64) (n i64)) -> i64)
@@ -72,31 +70,8 @@
 
   ;; Preserve the C ABI offsets independently of the production struct-layout declarations.
   (def driver-state-cases () -> (list any)
-    '((def- fifo-cases ((state int) (f int)) -> i64 !ffi
-        (let ((edge (vec 0 1 2 15 16 17 63 64 2147483647 2147483648 4294967294 4294967295)))
-          (dotimes (i 700)
-            (let* ((cap (fxshl 2 (mod (random32 state) 8)))
-                   (wr (if (< i 144) (at edge (mod i 12)) (random32 state)))
-                   (rd (cond ((< i 144) (at edge (fx/ i 12)))
-                             ((= (mod i 3) 0) (random32 state))
-                             (t (mod (- wr (mod (random32 state) (+ cap 3))) 4294967296))))
-                   (used (mod (- wr rd) 4294967296)))
-              (ffi-memset f 0 384)
-              (ffi-write-i32 f 8 cap)
-              (ffi-write-i32 f 12 (+ 1 (mod (random32 state) 32)))
-              (ffi-write-i32 f 16 (- cap 1))
-              (ffi-write-i32 f 128 wr)
-              (ffi-write-i32 f 256 rd)
-              (check (= (fifo-avail f 384 0) used) "fifo occupancy" i)
-              (check (= (fifo-avail f 384 1) (if (< used cap) (- cap used) 0)) "fifo free" i)
-              (check (= (fifo-avail f 383 0) 0) "fifo short slice" i)
-              (fifo-clear f 384 (mod i 2))
-              (check (and (= (ffi-read-u32 f 128) 0) (= (ffi-read-u32 f 256) 0)
-                          (= (ffi-read-u32 f 8) cap)) "fifo clear" i))))
-        0)
-
-      ;; Compare the QPC branch to an exact product before division, using bignums.
-      (def- qpc-case ((q int) (freq i64) (i i64)) -> i64 !ffi
+    ;; Compare the QPC branch to an exact product before division, using bignums.
+    '((def- qpc-case ((q int) (freq i64) (i i64)) -> i64 !ffi
         (let* ((modulus 18446744073709551616) (want (mod (/ (* q 1000000000) freq) modulus))
                (signed (if (< q 9223372036854775808) q (- q modulus))))
           (check (= (mod (clock-convert signed freq 1) modulus) want) "QPC conversion" i)))

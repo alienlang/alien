@@ -98,7 +98,7 @@
           (list (cons (cat "compile plugin_shim (" tag ")")
                       (append cc
                               (list header (obj "plugin_shim_driver.o") (obj "psb_bridge.o") (obj "audio_bridge_atomic.o") (obj "plg_leaf_win32.i")
-                                    (obj "adsp_auv3_render_leaf_s.o") (obj "adsp_wasapi_leaf_s.o") (src "native/adsp_fifo.c")
+                                    (obj "adsp_auv3_render_leaf_s.o") (obj "adsp_wasapi_leaf_s.o") (obj "adsp_fifo_leaf_s.o")
                                     (src "windows/adsp_wasapi.c"))
                               shared probe
                               ;; The bridge has no interposer build variant, so this mode wraps its render

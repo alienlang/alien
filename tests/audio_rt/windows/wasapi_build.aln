@@ -123,20 +123,21 @@
       (if (equal d "") (progn (print (cat "[OK] wasapi_leaf_s_test (" what ": C ABI trace matches the C-only shim)")) t)
         (error (cat "[FAIL] wasapi_leaf_s_test (" what "): " d)))))
 
-  ;; MinGW command that links the three C files and `extra` into `w`/`dll`.
+  ;; MinGW command that links the two C files, the FIFO and `extra` into `w`/`dll`.
   (def dll-command ((root str) (cc str) (w str) (extra (list str)) (dll str)) -> (list str)
     (c-cmd cc (append (list "-shared" "-O2" (cat "-I" w) (cat "-I" (sh/path-join root "ext/audio_rt")))
                       (in-dir (sh/path-join root "ext/audio_rt")
-                              (list "windows/adsp_wasapi.c" "native/adsp_fifo.c" "native/adsp_gate.c"))
-                      extra (list "-o" (sh/path-join w dll)))))
+                              (list "windows/adsp_wasapi.c" "native/adsp_gate.c"))
+                      (cons (sh/path-join w "fifo.o") extra) (list "-o" (sh/path-join w dll)))))
 
-  ;; The three leaves every full link shares, in the directory and target the caller chose.
+  ;; The four leaves every full link shares, in the directory and target the caller chose.
   (def build-leaves ((root str) (dir str) (tgt str)) -> bool !exec
     (each (lambda ((d (vec str))) -> bool
             (progn (compile-leaf root (sh/path-join root (at d 0)) tgt "-O2" (sh/path-join dir (at d 1))
                                  (sh/path-join dir (at d 2))) t))
           (list (vec "lib/audio_rt/adsp_native_leaf_s.aln" "native" "adsp_native_leaf_s.h")
                 (vec "ext/audio_rt/native/adsp_native_core_leaf_s.als" "core" "adsp_native_core_leaf_s.h")
+                (vec "ext/audio_rt/native/adsp_fifo_leaf_s.als" "fifo" "adsp_fifo_leaf_s.h")
                 (vec (leaf-src) "wasapi" "adsp_wasapi_leaf_s.h"))))
 
   ;; Clang parses the public C header on the same target as the C shim.
@@ -149,7 +150,7 @@
       (print "[OK] WASAPI public C prototypes match the Alien driver (1 prototype fault killed)")
       t))
 
-  ;; Real PE links with COFF leaves and C copies, plus a Clang Win64 compile against the same ABI.
+  ;; Real PE links with COFF leaves and with C copies of all but the FIFO, plus a Clang Win64 compile against the same ABI.
   (def check-windows-link ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
     (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
       (let* ((w (sh/path-join dir "win"))
@@ -175,17 +176,16 @@
           (must "link default Windows DLL" (link nil "default.dll"))
           (if (or (fx= (at miss 0) 0) (not (s/contains (at miss 2) "undefined reference to `adsp_s_wasapi_admit'")))
             (error (cat "[FAIL] wasapi_leaf_s_test: the COFF build does not import the leaves:\n" (at miss 2))))
-          (print "[OK] wasapi_leaf_s_test (Windows DLL links with COFF leaves and with the default C copies)")
+          (print "[OK] wasapi_leaf_s_test (Windows DLL links with COFF leaves, and with the default C copies and the COFF FIFO)")
           t))
       (progn (print "[SKIP] wasapi_leaf_s_test (Windows DLL link): x86_64-w64-mingw32-gcc not found") t)))
 
-  ;; Compile what every host link shares: the driver, the gate and FIFO, and their leaves.
+  ;; Compile what every host link shares: the driver, the gate and the leaves.
   (def build-host ((root str) (dir str) (cc str) (tgt str)) -> str !exec
     (must "compile driver"
           (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io")
                       tgt (sh/path-join root "tests/audio_rt/bridges/wasapi_leaf_driver.aln") (sh/path-join dir "driver.o")))
     (build-leaves root dir tgt)
     (compile-shim root dir cc (sh/path-join root "ext/audio_rt/native/adsp_gate.c") (sh/path-join dir "gate.o") nil)
-    (compile-shim root dir cc (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") (sh/path-join dir "fifo.o") nil)
     (compile-shim root dir cc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join dir "shim.o") nil)
     (compile-shim root dir cc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join dir "shim_copies.o") (list "-D_WIN32"))))

@@ -142,7 +142,7 @@
                 (= (fifo_plan f n 0 0 (pack32 1 1) plan) 0)) (fx+ code 7))
     0)
 
-  ;; Cross 0x7fffffff in the inline FIFO plan and inspect both halves of the packed result.
+  ;; Cross 0x7fffffff in the FIFO plan and inspect both halves of the packed result.
   (def fifo-sign-bit ((f int) (n i64) (ring int) (plan int)) -> i64 !ffi
     (pin (= (fifo_init f n ring 16 2) 0) 1)
     (pin (= (fifo_plan f n 2147483646 2147483646 4 plan) 1) 2)

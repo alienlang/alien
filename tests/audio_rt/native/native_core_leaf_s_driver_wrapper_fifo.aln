@@ -1,4 +1,4 @@
-;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper_fifo.aln -- FIFO model driver for native_core_leaf_s_test.aln.
+;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper_fifo.aln -- FIFO cases of the wrapper driver for native_core_leaf_s_test.aln.
 
 (module native.native_core_leaf_s_driver_wrapper_fifo
   (export driver-fifo-model)
@@ -31,11 +31,141 @@
             (check (= (fifo-write f) (- cap next)) "FIFO writable" i)
             (fifo-op state f input out model cap ch next (+ i 1)))))
 
+      ;; Write the five fields that a transfer checks, then both indices.
+      (def- set-fifo ((f int) (cap i64) (ch i64) (mask i64) (wr i64) (rd i64)) -> i64 !ffi
+        (ffi-write-i32 f 8 cap) (ffi-write-i32 f 12 ch) (ffi-write-i32 f 16 mask)
+        (ffi-write-i32 f 128 wr) (ffi-write-i32 f 256 rd)
+        0)
+
+      ;; Compare occupancy with modular arithmetic for any two indices, then clear them both ways.
+      (def- fifo-indices ((state int) (f int) (back int)) -> i64 !ffi
+        (let ((edge (vec 0 1 2 15 16 17 63 64 2147483647 2147483648 4294967294 4294967295)))
+          (dotimes (i 700)
+            (let* ((cap (fxshl 2 (mod (random32 state) 8)))
+                   (wr (if (< i 144) (at edge (mod i 12)) (random32 state)))
+                   (rd (cond ((< i 144) (at edge (fx/ i 12)))
+                             ((= (mod i 3) 0) (random32 state))
+                             (t (mod (- wr (mod (random32 state) (+ cap 3))) 4294967296))))
+                   (used (mod (- wr rd) 4294967296)))
+              (set-fifo f cap 1 (- cap 1) wr rd)
+              (check (= (fifo-read f) used) "fifo occupancy" i)
+              (check (= (fifo-write f) (if (< used cap) (- cap used) 0)) "fifo free" i)
+              (if (= (mod i 2) 0) (fifo-reset f) (check (= (fifo-init f back cap 1) 0) "fifo clear" i))
+              (check (and (= (ffi-read-u32 f 128) 0) (= (ffi-read-u32 f 256) 0) (= (ffi-read-u32 f 8) cap)) "fifo clear" i)))))
+
+      ;; Rejected setups leave every byte alone. The accepted ones store the largest capacity and channel count.
+      (def- fifo-setups ((f int) (back int) (copy int)) -> i64 !ffi
+        (ffi-memset f 165 384)
+        (ffi-memcpy copy f 384)
+        (dotimes (i 9)
+          (check (= (fifo-init f (if (= i 0) 0 back) (at (vec 16 0 1 3 6 4294967295 16 16 16) i) (at (vec 2 2 2 2 2 2 0 33 4294967295) i)) -1)
+                 "FIFO setup" i)
+          (check (= (c-cmp f copy 384) 0) "rejected FIFO setup" i))
+        (check (= (fifo-init 0 back 16 2) -1) "FIFO setup" 9)
+        (check (and (= (fifo-init f back 2147483648 32) 0) (= (ffi-read-ptr f 0) back) (= (ffi-read-u32 f 8) 2147483648)
+                    (= (ffi-read-u32 f 12) 32) (= (ffi-read-u32 f 16) 2147483647)) "FIFO setup" 10))
+
+      ;; Neither transfer moves an index or a sample of a FIFO whose fields disagree, or of none at all.
+      (def- fifo-rejections ((f int) (back int) (ext int) (copy int)) -> i64 !ffi
+        (ffi-memset back 90 1024)
+        (ffi-memset ext 60 256)
+        (dotimes (i 9)
+          (set-fifo f (at (vec 16 16 16 16 16 1 1 0 16) i) (at (vec 2 0 33 2 2 2 2 2 4294967295) i) (at (vec 15 15 15 31 15 0 0 0 15) i)
+                    (at (vec 4 4 4 20 33 0 1 0 4) i) (at (vec 0 0 0 16 0 0 0 0 0) i))
+          (ffi-write-ptr f 0 (if (= i 0) 0 back))
+          (ffi-memcpy copy f 384)
+          (check (and (= (fifo-push f ext 4) 0) (= (fifo-pop f ext 4) 0)) "inconsistent FIFO" i)
+          (check (and (= (c-cmp f copy 384) 0) (= (ffi-read-u32 back 0) 1515870810) (= (ffi-read-u32 ext 0) 1010580540)
+                      (= (c-cmp back (ffi-ptr-add back 4) 1020) 0) (= (c-cmp ext (ffi-ptr-add ext 4) 252) 0)) "inconsistent FIFO bytes" i))
+        (check (and (= (fifo-push 0 ext 4) 0) (= (fifo-pop 0 ext 4) 0) (= (fifo-read 0) 0) (= (fifo-write 0) 0)) "null FIFO" 0)
+        (fifo-reset 0)
+        0)
+
+      (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+      (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+      (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+      (extern-c c-fork "fork" () -> i32)
+      (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opt i32)) -> i32)
+      (extern-c c-close "close" ((fd i32)) -> i32)
+      (extern-c c-exit "_exit" ((rc i32)) -> void)
+
+      ;; A child dies on an unreadable or unwritable page halfway through a copy. The index of its side, in shared
+      ;; memory, must still have its old value, because the other side may use those frames once it moves.
+      (def- fifo-order ((anon-shared i64) (st int)) -> i64 !ffi
+        (let* ((page 65536) (f (c-mmap 0 (* 3 page) 3 anon-shared -1 0)) (back (ffi-ptr-add f 4096))
+               (ext (ffi-ptr-add f (- (* 2 page) 128))))
+          (check (= (c-mprotect (ffi-ptr-add f (* 2 page)) page 0) 0) "protect a page" 0)
+          (dotimes (pop 2)
+            (check (= (fifo-init f back 64 2) 0) "FIFO init" pop)
+            (if (= pop 1) (ffi-write-i32 f 128 32) nil)
+            (let ((pid (c-fork)))
+              (if (= pid 0)
+                  (progn (c-close 1) (c-close 2)
+                         (if (= pop 1) (fifo-pop f ext 32) (fifo-push f ext 32))
+                         (c-exit 0))
+                  (check (= (c-waitpid pid st 0) pid) "wait for a child" pop)))
+            (check (not (= (ffi-read-u32 st 0) 0)) "FIFO copy reaches the page" pop)
+            (check (and (= (ffi-read-u32 f 128) (* 32 pop)) (= (ffi-read-u32 f 256) 0)) "FIFO publication order" pop))
+          (check (= (c-munmap f (* 3 page)) 0) "unmap guard pages" 0)
+          0))
+
+      ;; M1: wrapped publication. Start at slot 56 of a 64-frame stereo ring and transfer 32 frames with only
+      ;; the first 128 external bytes before a guard page, so span 1 succeeds and span 2 faults. The child
+      ;; dies in span 2 and the own index must not move; a store between the copies would advance it.
+      (def- fifo-wrap-publish ((anon-shared i64) (st int)) -> i64 !ffi
+        (let* ((page 65536) (f (c-mmap 0 (* 3 page) 3 anon-shared -1 0)) (back (ffi-ptr-add f 4096))
+               (ext (ffi-ptr-add f (- (* 2 page) 128))))
+          (check (= (c-mprotect (ffi-ptr-add f (* 2 page)) page 0) 0) "protect a page" 0)
+          (dotimes (pop 2)
+            (check (= (fifo-init f back 64 2) 0) "FIFO init" pop)
+            (if (= pop 0) (progn (ffi-write-i32 f 128 56) (ffi-write-i32 f 256 24))
+                (progn (ffi-write-i32 f 128 88) (ffi-write-i32 f 256 56)))
+            (let ((pid (c-fork)))
+              (if (= pid 0)
+                  (progn (c-close 1) (c-close 2)
+                         (if (= pop 1) (fifo-pop f ext 32) (fifo-push f ext 32))
+                         (c-exit 0))
+                  (check (= (c-waitpid pid st 0) pid) "wait for a child" (+ pop 2))))
+            (check (not (= (ffi-read-u32 st 0) 0)) "FIFO wrapped copy reaches the page" pop)
+            (check (and (= (ffi-read-u32 f 128) (if (= pop 0) 56 88))
+                        (= (ffi-read-u32 f 256) (if (= pop 0) 24 56))) "FIFO wrapped publication" pop))
+          (check (= (c-munmap f (* 3 page)) 0) "unmap guard pages" 0)
+          0))
+
+      ;; M2: guard-page tail. Push and pop one mono frame with the external buffer in the last 4 readable
+      ;; bytes before a guard page. The production leaf copies each frame and returns its count; a
+      ;; 16-byte tail load reads past into the guard and the child dies with SIGSEGV. Cover 1, 2 and
+      ;; 3 frames so a 2-sample or 3-sample overread is caught at the same byte boundary.
+      (def- fifo-tail-guard ((anon-shared i64) (st int)) -> i64 !ffi
+        (let* ((page 65536) (f (c-mmap 0 (* 3 page) 3 anon-shared -1 0)) (back (ffi-ptr-add f 4096)))
+          (check (= (c-mprotect (ffi-ptr-add f (* 2 page)) page 0) 0) "protect a page" 0)
+          (dotimes (size-idx 3)
+            (let* ((size (+ size-idx 1)) (ext (ffi-ptr-add f (- (* 2 page) (* size 4)))))
+              (dotimes (pop 2)
+                (check (= (fifo-init f back 64 1) 0) "FIFO init" pop)
+                (if (= pop 1) (check (= (fifo-push f back size) size) "FIFO seed" pop) nil)
+                (dotimes (k size) (ffi-write-i32 ext (* k 4) (+ 1065353216 (* 131 (fx+ k pop)))))
+                (let ((pid (c-fork)))
+                  (if (= pid 0)
+                      (progn (c-close 1) (c-close 2)
+                             (if (= pop 1)
+                                 (if (= (fifo-pop f ext size) size) (c-exit 0) (c-exit 1))
+                                 (if (= (fifo-push f ext size) size) (c-exit 0) (c-exit 1))))
+                      (check (= (c-waitpid pid st 0) pid) "wait for a child" (+ (fx* size-idx 2) pop))))
+                (check (= (ffi-read-u32 st 0) 0) "FIFO tail guard" (+ (fx* size-idx 2) pop)))))
+          (check (= (c-munmap f (* 3 page)) 0) "unmap guard pages" 0)
+          0))
+
       ;; Sample the wrap paths over 40 rings and verify reset empties each one.
-      (def- wrapper-fifo () -> i64 !ffi
+      (def- wrapper-fifo ((anon-shared i64)) -> i64 !ffi
         (let* ((f (aligned 384)) (back (aligned 1024)) (input (aligned 1088))
                (out (aligned 1088)) (model (aligned 1024)) (state (aligned 128)))
           (ffi-write-i32 state 0 2654435769)
+          (fifo-setups f back input)
+          (fifo-indices state f back)
+          (fifo-rejections f back out input)
+          (fifo-order anon-shared out)
+          (fifo-tail-guard anon-shared out)
           (check (= (fifo-init f back 16 3) 0) "FIFO init" 0)
           (check (= (fifo-push f 0 4) 0) "null FIFO source" 0)
           (check (and (= (fifo-read f) 0) (= (fifo-write f) 16)) "FIFO initially empty" 0)
@@ -45,6 +175,7 @@
               (fifo-op state f input out model cap ch 0 0)
               (fifo-reset f)
               (check (= (fifo-read f) 0) "FIFO reset" i)))
+          (fifo-wrap-publish anon-shared out)
           (c-free state) (c-free model) (c-free out) (c-free input) (c-free back) (c-free f)
           0))))
 )

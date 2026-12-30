@@ -17,8 +17,7 @@
   ;; Compile the existing Windows headers as the translation unit for the Alien driver.
   (def- header-args ((cc str) (root str) (dialect str)) -> (list str)
     (append (windows-args cc dialect)
-            (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")
-                  "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
+            (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
 
   ;; A parity dialect to build, or a skip message when its compiler or the host can't support it.
   ;; Skips stay in the list, so the report keeps the serial order when a tool is missing.

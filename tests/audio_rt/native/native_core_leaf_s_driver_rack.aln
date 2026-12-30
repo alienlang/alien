@@ -126,7 +126,6 @@
                (o (aligned 16384)) (x (aligned 16384)) (ref (aligned 16384))
                (op (aligned 2048)) (xp (aligned 2048)))
           (ffi-write-i32 state 0 19088743)
-          (fifo-cases state fixture)
           (gate-cases state fixture)
           (move-cases state o x ref)
           (slot-cases state fixture)

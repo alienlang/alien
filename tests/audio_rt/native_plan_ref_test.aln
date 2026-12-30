@@ -1,12 +1,12 @@
 ;;; tests/audio_rt/native_plan_ref_test.aln -- Builds the shims' Alien-S leaves for the host and runs native_plan_driver.aln on them
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/native_plan_ref_test.aln --run main -O2
-;;; Queue plans, capture drift, host clock steps and channel copies are compared with whole-number references, and the queue once more in the
-;;; form that Windows builds take from the header. A second caller checks rejected arguments, bounded writes and parameter bits.
+;;; Queue plans, capture drift, host clock steps and channel copies are compared with whole-number references. A second caller checks
+;;; rejected arguments, bounded writes and parameter bits.
 ;;; Needs a host C compiler and ar. Prints [SKIP] without them and 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target expose-i64-inlines))
+(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target))
 
 ;; Render the embedded Alien caller as separate top-level forms.
 (def- render-forms (forms) -> str
@@ -32,7 +32,7 @@
     (extern-c c-au-in "adsp_s_plg_au_check_in" ((buf c-ptr) (n u64) (ch i64) (bytes u64)) -> i64)
     (extern-c c-au-out "adsp_s_plg_au_prep_out" ((buf c-ptr) (n u64) (ptrs c-ptr) (pn u64) (ch i64) (bytes u64)) -> i64)))
 
-;; Check metadata and plan boundaries against both FIFO implementations.
+;; Check metadata and plan boundaries of the FIFO leaves.
 (def- fifo-forms ()
   '(
     ;; Pack two unsigned ABI words without relying on fixnum width.
@@ -274,7 +274,7 @@
            (= (ffi-read-u64 buf 24) 8192) (fx= (ffi-read-i32 buf 20) 64)
            (= (ffi-read-u64 buf 40) 0) (fx= (ffi-read-i32 buf 36) 0)))))
 
-;; Emit the same strict boundary caller for each FIFO implementation.
+;; Emit the strict boundary caller.
 (def- bounds-driver () -> str
   (cat (render-forms (bounds-abi)) (render-forms (fifo-forms))
        (render-forms (shim-forms)) (render-forms (plugin-forms))
@@ -300,15 +300,6 @@
 (def- leaf ((root str) (dir str) (tgt str) (src str) (out str)) -> bool (!io !exec)
   (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out)) "")))
 
-;; Compile the shipped header's Windows fallback with just its two FIFO entry points made public.
-(def- windows-queue ((root str) (dir str)) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd (list "cc" "-std=gnu11" "-Wall" "-Werror" "-E" "-x" "c" "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES"
-                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")) "")))
-    (and (build-ok r)
-         (let ((src (expose-i64-inlines (at r 1) '("adsp_s_fifo_init" "adsp_s_fifo_plan"))))
-           (if (null src) (progn (print-err "[INVALID] native_plan_ref_test: missing or repeated Windows FIFO definition") nil)
-             (build-ok (sh/exec-cmd (list "cc" "-std=gnu11" "-x" "cpp-output" "-O2" "-Wall" "-Werror" "-Wno-unused-function"
-                                          "-c" "-" "-o" (sh/path-join dir "w.o")) src)))))))
 ;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
 ;; a crash, says nothing about the shims and is reported as invalid.
 (def- run-driver ((root str) (dir str) (name str) (src str) (groups (vec str))) -> i64 (!io !exec)
@@ -324,28 +315,21 @@
                                         ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
       2)))
 
-;; Exercise each FIFO implementation against the same reference and boundary drivers.
-(def- run-on ((root str) (dir str) (name str) (fifo-obj str) (bounds str)) -> i64 (!io !exec)
-  (if (build-ok (sh/exec-cmd (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))
-                                  (sh/path-join dir fifo-obj) (sh/path-join dir "b.o") (sh/path-join dir "c.o")) ""))
-    (let ((rc (run-driver root dir name (sh/path-join root "tests/audio_rt/native_plan_driver.aln")
-                          (vec "queue reference" "drift reference" "clock reference" "channel reference"))))
-      (if (fx= rc 0)
-        (run-driver root dir name bounds
-                    (vec "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds"
-                         "copy bounds" "parameter bounds" "AU buffer bounds"))
-        rc))
-    2))
-
-;; Compile the shipped leaves and fallback header once per run.
+;; Compile the shipped leaves once and exercise them against the reference and boundary drivers.
 (def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
-  (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
-           (windows-queue root dir))
-    (let ((bounds (sh/path-join dir "native_plan_bounds.aln")))
-      (write-file bounds (bounds-driver))
-      (let ((native (run-on root dir "leaves" "a.o" bounds)))
-        (if (fx= native 0) (run-on root dir "windows" "w.o" bounds) native)))
-    2))
+  (let ((bounds (sh/path-join dir "native_plan_bounds.aln")) (obj (lambda ((n str)) -> str (sh/path-join dir n))))
+    (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o")
+             (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
+             (build-ok (sh/exec-cmd (list "ar" "rcs" (obj "libleaves.a") (obj "a.o") (obj "b.o") (obj "c.o")) "")))
+      (let ((rc (run-driver root dir "leaves" (sh/path-join root "tests/audio_rt/native_plan_driver.aln")
+                            (vec "queue reference" "drift reference" "clock reference" "channel reference"))))
+        (write-file bounds (bounds-driver))
+        (if (fx= rc 0)
+          (run-driver root dir "leaves" bounds
+                      (vec "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds"
+                           "copy bounds" "parameter bounds" "AU buffer bounds"))
+          rc))
+      2)))
 
 ;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)

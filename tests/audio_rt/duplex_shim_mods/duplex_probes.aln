@@ -16,16 +16,11 @@
            (ndk (cond ((not (equal ndk1 "")) ndk1) ((sh/file-p ndk2) ndk2) (t ""))))
       (if (equal ndk "")
         (progn (print "[SKIP] duplex_shim_test (android-ndk-29): aarch64-linux-android29-clang not found") 0)
-        (let* ((o1 (sh/path-join tmp "fifo_a29.o"))
-               (o2 (sh/path-join tmp "aadup_a29.o"))
-               (r1 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                      "-c" (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" o1) ""))
-               (r2 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                      (cat "-I" tmp "/android")
-                                      "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" o2) "")))
-          (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-            (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_fifo + adsp_aaudio_duplex compiled clean") 0)
-            (progn (print-err (cat "[FAIL] android-ndk-29 duplex compile:\n" (at r1 2) "\n" (at r2 2))) 1))))))
+        (let ((r (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) (cat "-I" tmp "/android") "-c"
+                                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" (sh/path-join tmp "aadup_a29.o")) "")))
+          (if (fx= (at r 0) 0)
+            (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_aaudio_duplex compiled clean") 0)
+            (progn (print-err (cat "[FAIL] android-ndk-29 duplex compile:\n" (at r 2))) 1))))))
 
   ;; Extract disassembly body of `<sym>:` from `objdump -dr` lines (until next blank line or `>:` header).
   (def- extract-fn-disasm ((lines (list str)) (hdr str) (in-fn bool) (acc (list str))) -> (list str)

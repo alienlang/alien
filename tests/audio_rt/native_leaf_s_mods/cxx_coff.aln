@@ -42,23 +42,23 @@
           (print "[OK] native_leaf_s_test (public headers alone as C++17 with _WIN32)")
           0))))
 
-  ;; ADSP_USE_WIN64_COFF_OBJ must turn the FIFO's inline leaf copies off and leave undefined references
-  ;; to the generated leaves, or the future COFF build would silently keep the copies. The host
-  ;; compiler can show that linkage, so this check doesn't need a Windows toolchain.
+  ;; ADSP_USE_WIN64_COFF_OBJ must turn the rack's inline leaf copies off and leave undefined references
+  ;; to the generated leaves, or the COFF build would silently keep the copies. The host compiler can
+  ;; show that linkage, because the rack calls no Windows API.
   (def run-coff-switch-check ((root str) (cc str) (inc str) (wd str)) -> i64 (!io !exec)
     (if-some (nm (find-tool "nm"))
-      (let* ((obj (sh/path-join wd "adsp_fifo_coff_switch.o"))
+      (let* ((obj (sh/path-join wd "adsp_rack_coff_switch.o"))
              (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32=1"
                                    "-DADSP_USE_WIN64_COFF_OBJ" (cat "-I" inc) (cat "-I" wd) "-c"
-                                   (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" obj) ""))
+                                   (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" obj) ""))
              (u (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-u" obj) "") (list 1 "" ""))))
         (cond ((not (fx= (at r 0) 0))
-               (progn (print-err (cat "[FAIL] adsp_fifo.c with ADSP_USE_WIN64_COFF_OBJ:\n" (at r 2))) -1))
-              ((and (fx= (at u 0) 0) (s/contains (at u 1) "adsp_s_fifo_init")
-                    (s/contains (at u 1) "adsp_s_core_fifo_plan")
-                  (s/contains (at u 1) "adsp_s_core_fifo_commit"))
-             (progn (print "[OK] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ leaves FIFO init, plan and commit undefined)") 0))
-              (t (progn (print-err (cat "[FAIL] ADSP_USE_WIN64_COFF_OBJ lost its undefined adsp_s_fifo_* references:\n"
+               (progn (print-err (cat "[FAIL] adsp_swap_rack.c with ADSP_USE_WIN64_COFF_OBJ:\n" (at r 2))) -1))
+              ((and (fx= (at u 0) 0) (s/contains (at u 1) "adsp_s_swap_init_check")
+                    (s/contains (at u 1) "adsp_s_core_swap_proc_begin")
+                    (s/contains (at u 1) "adsp_s_core_swap_blend"))
+               (progn (print "[OK] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ leaves the rack's init check, entry and blend undefined)") 0))
+              (t (progn (print-err (cat "[FAIL] ADSP_USE_WIN64_COFF_OBJ lost its undefined adsp_s_*swap_* references:\n"
                                         (at u 1) (at u 2)))
                         -1))))
       (progn (print "[SKIP] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ): nm not found") 1)))

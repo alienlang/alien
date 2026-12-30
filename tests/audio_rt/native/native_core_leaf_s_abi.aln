@@ -5,12 +5,13 @@
   (import audio_rt_host_helpers :only (find-tool))
   (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
   (import bridges.leaf_suite_helpers :only (map-l))
+  (import native_leaf_s_mods.native_core_leaf_s_fifo :only (fifo-src))
   (import native.native_core_leaf_s_host :only (jobs-ok leaf-job plant-fault))
   (export check-abi)
 
   ;; Pair every field touched by the leaves with its public C declaration.
   (def- records () -> (list (tuple str str str (list str)))
-    (list (vec "nativefifo" "adspspscfifo" "adsp_spsc_fifo" (list "buf" "cap_frames" "chans" "mask" "wr_idx" "rd_idx"))
+    (list (vec "spscfifo" "adspspscfifo" "adsp_spsc_fifo" (list "buf" "cap_frames" "chans" "mask" "wr_idx" "rd_idx"))
           (vec "shimstats" "adspshimstats" "adsp_shim_stats" (list "callbacks_admitted" "callbacks_rejected_unready"
             "callbacks_rejected_closed" "callbacks_rejected_held" "callbacks_oversized" "callbacks_bad_buffers"
             "chunk_errors" "ts_discontinuities" "gap_frames_marked" "frames_rendered" "restarts"
@@ -64,8 +65,13 @@
           (cons "adsp_validate_kernel_vtable" "int (*)(const struct adsp_kernel_vtable *, uint32_t)")
           (cons "adsp_slab_alloc" "void *(*)(uint32_t, uint32_t, int *)")
           (cons "adsp_slab_free" "void (*)(void *, uint32_t, int)")
-          (cons "adsp_s_core_fifo_plan" "int64_t (*)(const uint8_t *, int64_t, const float *, uint32_t, uint32_t, int64_t *)")
-          (cons "adsp_s_core_fifo_commit" "void (*)(uint32_t *, uint32_t)")
+          ;; Windows leaves can't take a struct pointer, so the FIFO's take its words.
+          (cons "leaf_fifo_init" "int (*)(uint32_t *, float *, uint32_t, uint32_t)")
+          (cons "leaf_fifo_reset" "void (*)(uint32_t *)")
+          (cons "leaf_fifo_avail_read" "uint32_t (*)(const uint32_t *)")
+          (cons "leaf_fifo_avail_write" "uint32_t (*)(const uint32_t *)")
+          (cons "leaf_fifo_push" "uint32_t (*)(uint32_t *, const float *, uint32_t)")
+          (cons "leaf_fifo_pop" "uint32_t (*)(uint32_t *, float *, uint32_t)")
           (cons "adsp_s_core_wait_step" "int32_t (*)(uint32_t *, uint32_t, uint32_t, uint32_t)")))
 
   ;; Use C's type relation on declarations, preserving pointee and result types.
@@ -73,9 +79,17 @@
     (if (null xs) "" (cat (assertion (cat "__builtin_types_compatible_p(__typeof__(&" (car (car xs)) "), "
                                          (cdr (car xs)) ")")) (signatures (cdr xs)))))
 
+  ;; Include the generated FIFO header under other names, since its pointer types differ from the public ones.
+  (def- fifo-header ((names (list str)) (line (fn (str) str))) -> str
+    (if (null names) "" (cat (funcall line (car names)) (fifo-header (cdr names) line))))
+  (def- fifo-names () -> (list str) (list "init" "reset" "avail_read" "avail_write" "push" "pop"))
+
   ;; Source-derived record checks plus the original host ABI constants and alignments.
   (def- declarations () -> str
     (cat "#include \"adsp_fifo.h\"\n#include \"adsp_gate.h\"\n#include \"source_native.h\"\n"
+         (fifo-header (fifo-names) (lambda ((n str)) -> str (cat "#define adsp_fifo_" n " leaf_fifo_" n "\n")))
+         "#include \"adsp_fifo_leaf_s.h\"\n"
+         (fifo-header (fifo-names) (lambda ((n str)) -> str (cat "#undef adsp_fifo_" n "\n")))
          (layouts (records)) (signatures (prototypes))
          (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_kernel_vtable *)0)->abi_version), uint32_t (*)(void))")
          (assertion "_Alignof(struct adsp_spsc_fifo) == 128 && _Alignof(struct adsp_shim_stats) == 8")
@@ -138,11 +152,17 @@
 
   ;; The core module must preserve physical layout and C ABI signatures.
   (def- leaf-mutations () -> (list (pair str str))
-    (list (cons "(chans u32)" "(chans u64)") (cons "(mask u32)" "(mask i32)") (cons "(cap_frames u32)" "(cap_frames u64)")
-          (cons "(min_callback_frames u32)" "(min_callback_frames u64)")
+    (list (cons "(min_callback_frames u32)" "(min_callback_frames u64)")
           (cons "(max_callback_frames u32)" "(max_callback_frames u64)")
-          (cons "(word u32)" "(word u64)") (cons "(nf u32)" "(nf u64)")
-          (cons "(pop u32)" "(pop u64)") (cons "(set_bit u32)" "(set_bit u64)")))
+          (cons "(word u32)" "(word u64)") (cons "(set_bit u32)" "(set_bit u64)")))
+
+  ;; The FIFO's layout and each kind of parameter and result.
+  (def- fifo-mutations () -> (list (pair str str))
+    (list (cons "(chans u32) (mask u32)" "(chans u64) (mask u32)") (cons "(mask u32)" "(mask i32)")
+          (cons "(cap_frames u32) (chans u32) (mask" "(chans u32) (cap_frames u32) (mask")
+          (cons "(wr_idx u32 :align 128)" "(wr_idx u32 :align 64)") (cons "(chans u32)) -> i32" "(chans u64)) -> i32")
+          (cons "(backing (ptr f32 mut))" "(backing (ptr f32))") (cons "(src (ptr f32))" "(src (ptr f32 mut))")
+          (cons "(dst (ptr f32 mut)) (n_frames u32)) -> u32" "(dst (ptr f32 mut)) (n_frames u32)) -> i32")))
 
   ;; Pin each shared layout in the original native leaf as well.
   (def- native-mutations () -> (list (pair str str))
@@ -187,25 +207,29 @@
            (leaf-results xs (pool-run (map-l (lambda ((x (pair SubJob SubJob))) -> SubJob (cdr x)) stages))))
       nil)))
 
-  ;; Compile the production adapter with altered packing. Diagnose the layout assertion itself.
-  (def- check-packed-fifo ((root str) (dir str)) -> bool (!io !exec)
+  ;; Compile a standalone TU with only the public FIFO header, packed, so its own layout
+  ;; assertion must reject it and no test-TU assertion can cover for a missing header assert.
+  (def- check-packed-fifo ((dirs (list str)) (src str)) -> bool (!io !fs !exec)
     (if-some (clang (find-tool "clang"))
-      (let ((r (sh/exec-cmd (list clang "-std=c11" "-fpack-struct=16" (cat "-I" dir) "-fsyntax-only"
-                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")) "")))
+      (let* ((only (sh/path-join (sh/dirname src) "fifo_only.c"))
+             (r (progn (write-file only "#include \"adsp_fifo.h\"\n")
+                       (sh/exec-cmd (append (declarations-argv clang dirs only) (list "-fpack-struct=16")) ""))))
         (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "FIFO ABI mismatch"))
-            (progn (print-err (cat "[FAIL] packed FIFO missed production layout assertion:\n" (at r 2))) nil)))
+            (progn (print-err (cat "[FAIL] packed FIFO missed the layout assertion:\n" (at r 2))) nil)))
       (progn (print "[SKIP] native source ABI (packed FIFO): Clang not found") t)))
 
   ;; Compare both generated leaf headers with the C declarations and reject mutations.
   (def check-abi ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* ((inc (sh/path-join dir "abi/native")) (base (sh/path-join dir "abi"))
            (decl-dir (sh/path-join dir "abi_check")) (decl (sh/path-join decl-dir "declarations.c"))
-           (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")))
+           (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")) (fifo (fifo-src root)))
       (and (sh/mkdir-p inc) (sh/mkdir-p decl-dir)
            (jobs-ok (list (leaf-job root leaf tgt (list "--emit-struct-defs") (sh/path-join base "source_core.o")
                                     (sh/path-join base "adsp_native_core_leaf_s.h"))
                           (leaf-job root native tgt (list "--emit-struct-defs") (sh/path-join base "source_native.o")
-                                    (sh/path-join base "source_native.h"))))
+                                    (sh/path-join base "source_native.h"))
+                          (leaf-job root fifo tgt (list "--emit-struct-defs") (sh/path-join base "source_fifo.o")
+                                    (sh/path-join base "adsp_fifo_leaf_s.h"))))
            (progn
              (write-file decl (declarations))
              (write-file (sh/path-join base "adsp_abi.h") (read-file (sh/path-join root "ext/audio_rt/adsp_abi.h")))
@@ -216,5 +240,6 @@
            (reject-mutations cc root base inc decl (mutations))
            (reject-leaf-mutations cc root base inc tgt (read-file leaf) decl "adsp_native_core_leaf_s.h" (leaf-mutations))
            (reject-leaf-mutations cc root base inc tgt (read-file native) decl "source_native.h" (native-mutations))
-           (check-packed-fifo root dir)
-           (progn (print "[OK] native source ABI: 4 records and 38 fields in each leaf header; declaration and packing mutants rejected") t)))))
+           (reject-leaf-mutations cc root base inc tgt (read-file fifo) decl "adsp_fifo_leaf_s.h" (fifo-mutations))
+           (check-packed-fifo (list inc base) decl)
+           (progn (print "[OK] native source ABI: 4 records and 38 fields in the leaf headers; declaration and packing mutants rejected") t)))))

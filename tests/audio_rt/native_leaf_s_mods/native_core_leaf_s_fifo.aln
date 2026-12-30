@@ -1,0 +1,226 @@
+;;; tests/audio_rt/native_leaf_s_mods/native_core_leaf_s_fifo.aln -- FIFO leaf builds, faults, memory orders and races for
+;;; native_core_leaf_s_test.aln. The wrapper driver holds the FIFO cases, and native_core_leaf_s_abi.aln the ABI checks.
+
+(module native_leaf_s_mods.native_core_leaf_s_fifo
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (all-p bad map-l))
+  (import native.native_core_leaf_s_host :only (compile-driver driver-job jobs-ok leaf-job plant-fault plant-once))
+  (import native.native_core_leaf_s_driver_state :only (driver-common))
+  (import native.native_core_leaf_s_driver_wrapper :only (driver-fifo-abi))
+  (export fifo-src fifo-obj build-fifo fifo-mutants check-fifo-orders check-order)
+
+  ;; The FIFO's source, and the object of it that runs on this host.
+  (def fifo-src ((root str)) -> str (sh/path-join root "ext/audio_rt/native/adsp_fifo_leaf_s.als"))
+  (def fifo-obj ((dir str)) -> str (sh/path-join dir "fifo_host.o"))
+
+  ;; An object must export the six functions of adsp_fifo.h, and define and need no other global symbol.
+  (def- symbols-ok ((nm str) (dir str) (name str)) -> bool (!io !exec)
+    (let* ((run (lambda ((flag str)) -> (list str)
+                  (let ((r (sh/exec-cmd (list nm "-g" "-j" flag (sh/path-join dir name)) "")))
+                    (if (fx= (at r 0) 0) (s/split-ws (at r 1)) (list "nm failed")))))
+           (syms (run "--defined-only")) (und (run "--undefined-only")) (prefix (if (s/contains name "apple") "_" "")))
+      (or (and (null und) (fx= (len syms) 6)
+               (all-p (lambda ((f str)) -> bool (not (null (member (cat prefix "adsp_fifo_" f) syms))))
+                      (list "init" "reset" "avail_read" "avail_write" "push" "pop")))
+          (bad (cat "[FAIL] native_core_leaf_s_test FIFO symbols of " name ": " (str syms) ", undefined " (str und))))))
+
+  ;; Compile the FIFO for every target and check the symbols of each object.
+  (def build-fifo ((root str) (dir str) (tgt str)) -> bool (!io !fs-ro !exec !actors !try)
+    (let ((rows (list (vec "x86-64-linux" nil) (vec "aarch64-linux" nil) (vec "aarch64-linux-android" (list "--android-api" "29"))
+                      (vec "aarch64-apple-darwin" (list "--minos" "14.0")) (vec "aarch64-apple-ios" (list "--minos" "17.0"))
+                      (vec "x86-64-windows" nil)))
+          (build (lambda ((target str) (flags (list str)) (obj str)) -> SubJob
+                   (leaf-job root (fifo-src root) target flags obj (cat obj ".h")))))
+      (and (jobs-ok (cons (build tgt nil (fifo-obj dir))
+                          (map-l (lambda ((row (tuple str (list str)))) -> SubJob
+                                   (build (at row 0) (at row 1) (sh/path-join dir (cat "fifo_" (at row 0) ".o")))) rows)))
+           (if-some (nm (find-tool "llvm-nm"))
+             (and (all-p (lambda ((row (tuple str (list str)))) -> bool (symbols-ok nm dir (cat "fifo_" (at row 0) ".o"))) rows)
+                  (progn (print "[OK] native_core_leaf_s_test FIFO: 6 public symbols and nothing undefined on 6 targets") t))
+             (progn (print "[SKIP] native_core_leaf_s_test FIFO symbols: llvm-nm not found") t)))))
+
+  ;; Each row names the assertion of the wrapper driver that must reject it.
+  (def fifo-mutants () -> (list (vec str))
+    (list (vec "fifo-null-src" "null FIFO source" "fifo" "(if (ptr-null? src) (return 0))" "(if (ptr-null? src) (return n_frames))")
+          (vec "fifo-free-clamp" "fifo free" "fifo" "(if (>= used cap) 0 (- cap used))" "(if (> used cap) 0 (- (- cap used) 1))")
+          (vec "fifo-reset-one-index" "fifo clear" "fifo" "rd_idx) 2) 0 :release)" "wr_idx) 2) 0 :release)")
+          (vec "fifo-init-one-index" "fifo clear" "fifo" "rd_idx) 2) 0 :relaxed)" "wr_idx) 2) 0 :relaxed)")
+          (vec "fifo-init-any-capacity" "FIFO setup" "fifo" "(- cap_frames 1)) 0)" "(- cap_frames 1)) 2)")
+          (vec "fifo-init-33-channels" "FIFO setup" "fifo" "(> chans 32)" "(> chans 33)")
+          (vec "fifo-init-early-store" "rejected FIFO setup" "fifo" "  (if (or (ptr-null? f) (ptr-null? backing)"
+               "  (if (not (ptr-null? f)) (ptr-put-u32! f 5 0))\n  (if (or (ptr-null? f) (ptr-null? backing)")
+          (vec "fifo-one-frame-ring" "inconsistent FIFO" "fifo" "(< cap 2)" "(< cap 1)")
+          (vec "fifo-no-channels" "inconsistent FIFO" "fifo" "(< ch 1)" "(< ch 0)")
+          (vec "fifo-33-channels" "inconsistent FIFO" "fifo" "(> ch 32)" "(> ch 33)")
+          (vec "fifo-overfull" "inconsistent FIFO" "fifo" "(> used cap)" "(> used (+ cap 32))")
+          (vec "fifo-wide-mask" "inconsistent FIFO" "fifo" "(>= start cap)" "(> start (+ cap 32))")
+          (vec "fifo-copy-by-16" "FIFO samples" "fifo" "(ptr-put-v128-u8! to (+ i 12)" "(ptr-put-v128-u8! to (+ i 8)")
+          (vec "fifo-copy-by-4" "FIFO samples" "fifo" "(set! i (+ i 4))" "(set! i (+ i 5))")
+          (vec "fifo-copy-by-1" "FIFO samples" "fifo" "(while (< i n)" "(while (< i (- n 1))")
+          (vec "fifo-wrap-span" "FIFO samples" "fifo" "(rest i64 (- (* take ch) first))" "(rest i64 0)")
+          (vec "fifo-publish-first" "FIFO publication order" "fifo" "        (cond ((= is_pop 0) (call-leaf copy-samples ring"
+               (cat "        (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release)\n"
+                    "        (cond ((= is_pop 0) (call-leaf copy-samples ring"))
+          (vec "fifo-publish-mid" "FIFO wrapped publication" "fifo" "        (cond ((= is_pop 0) (call-leaf copy-samples ring ext first) (call-leaf copy-samples base tail rest))\n              ((!= ext 0) (call-leaf copy-samples ext ring first) (call-leaf copy-samples tail base rest)))\n        (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release)"
+               (cat "        (cond ((= is_pop 0) (call-leaf copy-samples ring ext first) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release) (call-leaf copy-samples base tail rest))\n"
+                    "              ((!= ext 0) (call-leaf copy-samples ext ring first) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release) (call-leaf copy-samples tail base rest)))\n"
+                    "        (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release)"))
+          (vec "fifo-tail-v128" "FIFO tail guard" "fifo" "(ptr-put-f32! to i (ptr-load-f32 from i))" "(ptr-put-v128-u8! to i (ptr-load-v128-u8 from i))")
+          (vec "fifo-tail-2" "FIFO tail guard" "fifo" "(ptr-put-f32! to i (ptr-load-f32 from i))" "(if (= n 2) (ptr-put-v128-u8! to i (ptr-load-v128-u8 from i)) (ptr-put-f32! to i (ptr-load-f32 from i)))")
+          (vec "fifo-tail-3" "FIFO tail guard" "fifo" "(ptr-put-f32! to i (ptr-load-f32 from i))" "(if (= n 3) (ptr-put-v128-u8! to i (ptr-load-v128-u8 from i)) (ptr-put-f32! to i (ptr-load-f32 from i)))")))
+
+  ;; Every acquire load and release store by function, with the last operand of the address computation before it.
+  (def- order-rows ((dump str) (obj str)) -> str !exec
+    (at (sh/exec-cmd
+      (list "sh" "-c" "\"$1\" -d --no-show-raw-insn \"$2\" | awk '/^[0-9a-f]+ </{f=$2; gsub(/[<>:]/,\"\",f)} $2==\"add\"{a=$NF} $2==\"ldar\"||$2==\"stlr\"||$2==\"dmb\"{o[f]=o[f] \" \" $2 a} END{for(k in o) print k o[k]}' | LC_ALL=C sort"
+            "_" dump obj) "") 1))
+
+  ;; The occupancy queries acquire the peer's index, wr_idx at 0x80 or rd_idx at 0x100. Transfers acquire the peer's
+  ;; and release their own, whose offset is in a register.
+  (def- orders () -> str
+    "adsp_fifo_avail_read ldar#0x80\nadsp_fifo_avail_write ldar#0x100\nadsp_fifo_reset stlr#0x80 stlr#0x100\nmove-frames ldar#2 stlr#2\n")
+
+  ;; One changed order in each function, both ways.
+  (def- order-mutants () -> (list (pair str str))
+    (list (cons "wr_idx) 2) :acquire)" "wr_idx) 2) :relaxed)") (cons "rd_idx) 2) :acquire)" "rd_idx) 2) :relaxed)")
+          (cons "wr_idx) 2) :relaxed)" "wr_idx) 2) :acquire)") (cons "rd_idx) 2) :relaxed)" "rd_idx) 2) :acquire)")
+          (cons "wr_idx) 2) 0 :release)" "wr_idx) 2) 0 :relaxed)") (cons "rd_idx) 2) 0 :release)" "rd_idx) 2) 0 :relaxed)")
+          (cons "wr_idx) 2) 0 :relaxed)" "wr_idx) 2) 0 :release)") (cons "rd_idx) 2) 0 :relaxed)" "rd_idx) 2) 0 :release)")
+          (cons "f peer_at :acquire)" "f peer_at :relaxed)") (cons "f own_at :relaxed)" "f own_at :acquire)")
+          (cons "4294967295) :release)" "4294967295) :relaxed)")))
+
+  ;; AArch64 has separate instructions for the orders, so read them from its object.
+  (def check-fifo-orders ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if-some (dump (find-tool "aarch64-linux-gnu-objdump"))
+      (let ((got (order-rows dump (sh/path-join dir "fifo_aarch64-linux.o"))) (src (read-file (fifo-src root)))
+            (path (lambda ((i i64)) -> str (sh/path-join dir (cat "fifo_order_" (str i))))))
+        (and (or (equal got (orders)) (bad (cat "[FAIL] native_core_leaf_s_test FIFO orders changed:\n" got)))
+             (write-orders src path (order-mutants) 0)
+             (jobs-ok (order-jobs root path (order-mutants) 0))
+             (orders-rejected dump path (order-mutants) 0)
+             (progn (print (cat "[OK] native_core_leaf_s_test FIFO orders, and " (str (len (order-mutants))) " changed orders rejected")) t)))
+      (progn (print "[SKIP] native_core_leaf_s_test FIFO orders: aarch64-linux-gnu-objdump not found") t)))
+
+  ;; Write each changed order to a source of its own, compile them all, and compare their rows.
+  (def- write-orders ((src str) (path (fn (i64) str)) (ms (list (pair str str))) (i i64)) -> bool (!io !fs)
+    (or (null ms)
+        (if-some (faulty (plant-once src (car (car ms)) (cdr (car ms))))
+          (progn (write-file (cat (funcall path i) ".als") faulty) (write-orders src path (cdr ms) (fx+ i 1)))
+          (bad (cat "[FAIL] native_core_leaf_s_test FIFO order anchor missing or not unique: " (car (car ms)))))))
+  (def- order-jobs ((root str) (path (fn (i64) str)) (ms (list (pair str str))) (i i64)) -> (list SubJob)
+    (if (null ms) nil
+      (let ((p (funcall path i)))
+        (cons (leaf-job root (cat p ".als") "aarch64-linux" nil (cat p ".o") (cat p ".h")) (order-jobs root path (cdr ms) (fx+ i 1))))))
+  (def- orders-rejected ((dump str) (path (fn (i64) str)) (ms (list (pair str str))) (i i64)) -> bool (!io !exec)
+    (cond ((null ms) t)
+          ((equal (order-rows dump (cat (funcall path i) ".o")) (orders))
+           (bad (cat "[FAIL] native_core_leaf_s_test FIFO order survived: " (cdr (car ms)))))
+          (t (orders-rejected dump path (cdr ms) (fx+ i 1)))))
+
+  ;; ThreadSanitizer can't see the leaf's own copies. Two pthreads therefore also pass a note with every block, through
+  ;; memcpy and memcmp, which it does see. Only the FIFO's indices order those accesses.
+  (def- driver-race () -> (list any)
+    '((extern-c c-create "pthread_create" ((handle c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+      (extern-c c-join "pthread_join" ((handle u64) (out c-ptr)) -> i32)
+      (extern-c c-copy "memcpy" ((d c-ptr) (s c-ptr) (bytes u64)) -> c-ptr)
+
+      ;; Each transfer fills the ring; the producer has to acquire the consumer's publication before reuse.
+      (def- push-block ((f int) (src int)) -> int !ffi
+        (if (= (fifo-push f src 64) 64) 0 (push-block f src)))
+
+      ;; Each read acquires the producer's publication before touching the note.
+      (def- pop-block ((f int) (dst int)) -> int !ffi
+        (if (= (fifo-pop f dst 64) 64) 0 (pop-block f dst)))
+
+      ;; With three notes, block i reuses the note of block i - 3. The consumer read that one before it popped block
+      ;; i - 2, and the producer has seen that pop, because block i - 1 needed the whole ring.
+      (def- note ((ctx int) (i i64)) -> int !ffi (ffi-ptr-add (ffi-read-ptr ctx 40) (* 512 (mod i 3))))
+      (def- produce ((ctx int)) -> int !ffi
+        (let ((f (ffi-read-ptr ctx 0)) (src (ffi-read-ptr ctx 8)))
+          (dotimes (i 1024) (progn (c-copy (note ctx i) src 512) (push-block f src)))
+          0))
+
+      ;; The consumer polls only the FIFO, so a test signal cannot hide ordering faults.
+      (def- consume ((ctx int)) -> int !ffi
+        (let ((f (ffi-read-ptr ctx 0)) (src (ffi-read-ptr ctx 8)) (dst (ffi-read-ptr ctx 16)))
+          (dotimes (i 1024)
+            (pop-block f dst)
+            (check (= (c-cmp (note ctx i) src 512) 0) "race note" i)
+            (check (= (c-cmp dst src 512) 0) "race sample bits" i))
+          0))
+
+      ;; Replay distinct sample bits to catch an incorrect transfer as well as TSan reports.
+      (def- race-case ((ctx int) (f int) (back int) (src int)) -> i64 !ffi
+        (check (= (fifo-init f back 64 2) 0) "race FIFO init" 0)
+        (dotimes (k 128) (ffi-write-i32 src (* k 4) (+ 1065353216 (* 131 k))))
+        (check (= (c-create (ffi-ptr-add ctx 24) 0 (ffi-callback consume ((ctx c-ptr)) -> c-ptr) ctx) 0) "start consumer" 0)
+        (check (= (c-create (ffi-ptr-add ctx 32) 0 (ffi-callback produce ((ctx c-ptr)) -> c-ptr) ctx) 0) "start producer" 0)
+        (check (= (c-join (ffi-read-u64 ctx 32) 0) 0) "join producer" 0)
+        (check (= (c-join (ffi-read-u64 ctx 24) 0) 0) "join consumer" 0))
+
+      ;; All shared state stays allocated until both threads have joined.
+      (def race-main () -> i64 (!ffi !io)
+        (let* ((ctx (aligned 48)) (f (aligned 384)) (back (aligned 512))
+               (src (aligned 512)) (dst (aligned 512)) (notes (aligned 1536)))
+          (ffi-write-ptr ctx 0 f) (ffi-write-ptr ctx 8 src) (ffi-write-ptr ctx 16 dst) (ffi-write-ptr ctx 40 notes)
+          (race-case ctx f back src)
+          (c-free notes) (c-free dst) (c-free src) (c-free back) (c-free f) (c-free ctx)
+          (print "native FIFO race ok")
+          0))
+      (export-c "adsp_test_race" race-main () -> i32)))
+
+  ;; Probe TSan with an Alien executable so the probe shares the driver's link path.
+  (def- tsan-ok-p ((clang str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)
+    (let ((bin (sh/path-join dir "tsan_probe")))
+      (and (compile-driver root dir tgt "tsan_probe" nil '((def main () -> i64 0)))
+           (fx= (at (sh/exec-cmd (list clang "-fsanitize=thread" (sh/path-join dir "tsan_probe.o") "-o" bin) "") 0) 0)
+           (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
+
+  ;; A faulty build must report a TSan data race; runtime startup failures cannot kill a mutant.
+  (def- race-results ((tags (list str)) (rs (list SubRes)) (fault bool)) -> bool !io
+    (or (null tags)
+        (let* ((r (car rs)) (tag (car tags))
+               (good (if (if fault (and (fx= (at r 1) 66) (s/contains (at r 3) "ThreadSanitizer: data race"))
+                           (and (fx= (at r 1) 0) (equal (s/trim (at r 2)) "native FIFO race ok")))
+                       (progn (print (cat "[OK] native_core_leaf_s_test " tag)) t)
+                       (bad (cat "[FAIL] native_core_leaf_s_test " tag ":\n" (at r 2) (at r 3))))))
+          (and (race-results (cdr tags) (cdr rs) t) good))))
+
+  ;; Weaken either half of the publication protocol. Both directions share each line.
+  (def- race-faults () -> (list (tuple str str str))
+    (list (vec "tsan_fifo_commit_relaxed" "4294967295) :release)" "4294967295) :relaxed)")
+          (vec "tsan_fifo_acquire_relaxed" "f peer_at :acquire)" "f peer_at :relaxed)")
+          (vec "tsan_fifo_push_commit_relaxed" "(atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release)"
+               "(if (= is_pop 0) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :relaxed) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release))")
+          (vec "tsan_fifo_pop_commit_relaxed" "(atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release)"
+               "(if (= is_pop 0) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :release) (atomic-store-u32! f own_at (bit-and (+ own take) 4294967295) :relaxed))")))
+
+  ;; Race the shipped FIFO and each fault. The probe runs first on its own, because everything skips without a
+  ;; runnable ThreadSanitizer.
+  (def check-order ((root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((clang (find-tool "clang")) (src (read-file (fifo-src root))) (path (lambda ((name str)) -> str (sh/path-join dir name)))
+           (tags (cons "tsan_fifo" (map-l (lambda ((m (tuple str str str))) -> str (at m 0)) (race-faults)))))
+      (if (or (null clang) (not (tsan-ok-p clang root dir tgt)))
+          (progn (print "[SKIP] native_core_leaf_s_test (FIFO races): no runnable clang ThreadSanitizer") t)
+          (progn
+            (write-file (path "tsan_fifo.als") src)
+            (and (all-p (lambda ((m (tuple str str str))) -> bool
+                          (plant-fault src (sh/path-join dir (cat (at m 0) ".als")) (at m 1) (at m 2) (at m 0))) (race-faults))
+                 (jobs-ok (append (list (driver-job root dir tgt "race_driver" (list "--lib" "--lib-prefix" "race_")
+                                                    (append (driver-common) (append (driver-fifo-abi) (driver-race))))
+                                        (driver-job root dir tgt "race_entry" nil
+                                                    '((extern-c race "adsp_test_race" () -> i32) (def main () -> i64 !ffi (race)))))
+                                  (map-l (lambda ((tag str)) -> SubJob
+                                           (leaf-job root (path (cat tag ".als")) tgt (list "--tsan-atomics") (path (cat tag ".o"))
+                                                     (path (cat tag ".h")))) tags)))
+                 (jobs-ok (map-l (lambda ((tag str)) -> SubJob
+                                   (job (cat "link " tag)
+                                        (list clang "-fsanitize=thread" (path "race_entry.o") (path "race_driver.o") (path (cat tag ".o"))
+                                              "-pthread" "-o" (path tag)) nil)) tags))
+                 (race-results tags
+                               (pool-run (map-l (lambda ((tag str)) -> SubJob
+                                                  (job (cat "run " tag) (list "env" "-u" "TSAN_OPTIONS" (path tag)) nil)) tags)) nil))))))
+)

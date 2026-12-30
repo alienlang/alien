@@ -185,6 +185,17 @@
           (list "sh" "-c" "mkdir -p \"$2/rt/windows\" && ln -s \"$1/native\" \"$1/adsp_abi.h\" \"$2/rt/\" && cp \"$1/windows/adsp_wasapi.c\" \"$1/windows/adsp_wasapi.h\" \"$2/rt/windows/\""
                 "sh" (sh/path-join root "ext/audio_rt") dir)))
 
+  ;; AddressSanitizer can't see the FIFO's own copies. Build a FIFO that calls memcpy for them, which it checks.
+  (def- build-checked-fifo ((root str) (dir str) (tgt str) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((text (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo_leaf_s.als"))) (src (sh/path-join dir "checked_fifo.als"))
+           (start (string-find text "(def- copy-samples" 0)) (end (string-find text "\n\n;; Set up an empty FIFO" start)))
+      (if (or (fx< start 0) (fx< end 0)) (error "[FAIL] wasapi_leaf_s_test: no copy-samples in the FIFO") nil)
+      (write-file src
+        (cat (sub text 0 start) "(extern-c c-memcpy ((dst u64) (src u64) (bytes u64)) -> u64 \"memcpy\")\n"
+             "(def- copy-samples ((dst i64) (src i64) (n i64)) -> void (c-memcpy dst src (shl n 2)))" (sub text end (len text))))
+      (must "compile the checked FIFO"
+            (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "--allow-extern-c" "-O2" "--verify-ir") tgt src obj nil))))
+
   ;; Check sample transfers and timed-out stop cleanup under AddressSanitizer, including their planted faults.
   (def check-asan ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !fs-ro !exec)
     (let* ((bin (sh/path-join dir "asan")) (src (sh/path-join dir "short.als")) (short (sh/path-join dir "short"))
@@ -192,13 +203,14 @@
            (leaf (sh/path-join dir "wasapi.o")) (run (list "env" "ASAN_OPTIONS=detect_leaks=1" bin))
            (link (lambda ((c-src str) (obj str)) -> (list str)
                    (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address" (cat "-I" dir) (cat "-I" rt) c-src)
-                           (in-dir rt (list "native/adsp_fifo.c" "native/adsp_gate.c"))
-                           (in-dir dir (list "driver.o" "native.o" "core.o")) (list obj "-lm" "-o" bin))))
+                           (in-dir rt (list "native/adsp_gate.c"))
+                           (in-dir dir (list "driver.o" "native.o" "core.o" "checked_fifo.o")) (list obj "-lm" "-o" bin))))
            (probe (sh/path-join dir "probe.c")))
       (write-file probe "int main(void) { return 0; }\n")
       (if (not (fx= (at (sh/exec-cmd (list cc "-fsanitize=address" probe "-o" bin) "") 0) 0))
         (progn (print "[SKIP] wasapi_leaf_s_test (AddressSanitizer): runtime not found") t)
         (progn
+          (build-checked-fifo root dir tgt (sh/path-join dir "checked_fifo.o"))
           (must "link AddressSanitizer trace" (link shim leaf))
           (check-trace "AddressSanitizer" (must "AddressSanitizer trace" run))
           (write-file src (plant text (vec "short block" "(return (+ ring_at (shl (* cap ci) 2)))" "(return (if (= ci 0) ring_at (+ ring_at 128)))")))

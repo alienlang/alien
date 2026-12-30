@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper.aln -- Public FIFO, rack and clock wrapper driver for native_core_leaf_s_test.aln.
-;; Facade: FIFO model lives in native_core_leaf_s_driver_wrapper_fifo.aln, mock kernel in
+;; Facade: FIFO cases live in native_core_leaf_s_driver_wrapper_fifo.aln, mock kernel in
 ;; native_core_leaf_s_driver_wrapper_kernel.aln, rack cases in native_core_leaf_s_driver_wrapper_rack.aln
 ;; and clock entry in native_core_leaf_s_driver_wrapper_clock.aln.
 
@@ -21,7 +21,7 @@
       (extern-c fifo-push "adsp_fifo_push" ((f c-ptr) (buf c-ptr) (n u32)) -> u32)
       (extern-c fifo-pop "adsp_fifo_pop" ((f c-ptr) (buf c-ptr) (n u32)) -> u32)))
 
-  ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin.
+  ;; CLOCK_MONOTONIC is 1 on Linux and 6 on Darwin, and MAP_SHARED | MAP_ANONYMOUS 33 and 4097.
   (def wrapper-driver ((tgt str)) -> (list any)
     (append (driver-common)
       (append (driver-fifo-abi)
@@ -29,4 +29,4 @@
           (append (driver-kernel)
             (append (driver-wrapper-rack)
               (append (driver-wrapper-main)
-                (list `(def main () -> i64 (!io !ffi) (wrapper-main ,(if (s/contains tgt "darwin") 6 1))))))))))))
+                (list `(def main () -> i64 (!io !ffi) (wrapper-main ,(if (s/contains tgt "darwin") 6 1) ,(if (s/contains tgt "darwin") 4097 33))))))))))))

@@ -67,7 +67,7 @@
     (let* ((lib (list "--lib-dir" (sh/path-join root "lib") "--strict-types"))
            (atomics (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln"))
            (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
-           (core "ext/audio_rt/native/adsp_native_core_leaf_s.als"))
+           (core "ext/audio_rt/native/adsp_native_core_leaf_s.als") (fifo "ext/audio_rt/native/adsp_fifo_leaf_s.als"))
       (list
         (alien-job root tmp target driver-src "duplex_shim_driver.o"
                    (append lib (list "--lib-dir" (sh/path-join root "tests/audio_rt") "--caps" "ffi,io")))
@@ -79,6 +79,8 @@
         (leaf-job root tmp target (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s_tsan" (cons "--tsan-atomics" (ca-duplex-flags)))
         (leaf-job root tmp target core "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
         (leaf-job root tmp target core "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
+        (leaf-job root tmp target fifo "adsp_fifo_leaf_s" (list "--allow-fp-simd"))
+        (leaf-job root tmp target fifo "adsp_fifo_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
         (leaf-job root tmp target "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list "--allow-fp-simd"))
         (leaf-job root tmp target "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
         (leaf-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
@@ -106,7 +108,7 @@
                             (list (obj "duplex_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
                                   (obj "adsp_aaudio_duplex_leaf_s.o") (obj "audio_test_cb_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
                                   (obj "dpb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
-                                  (src "native/adsp_gate.c") (src "native/adsp_fifo.c")
+                                  (src "native/adsp_gate.c") (obj (cat "adsp_fifo_leaf_s" tsan))
                                   (src "android/adsp_aaudio_duplex.c")
                                   (w9-obj tmp (if (or (equal tag "rt_interpose") (equal tag "valgrind")) "plain" tag))
                                   (or gate (obj "missing_gate_inlines.o")) "-ldl" "-pthread" "-lm" "-o" (obj (cat "dup_" tag)))))

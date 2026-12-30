@@ -1,16 +1,6 @@
-;;; Native audio state, atomic publication and FIFO planning in zero-GC Typed Alien-S.
+;;; Native audio state and atomic publication in zero-GC Typed Alien-S.
 ;;; Host boundaries retain OS/allocation/vtable calls and the objectless Windows fallback.
 ;;; native_core_leaf_s_test checks layouts, signatures, reference parity and mutation rejection.
-
-;; The public FIFO aligns each index to 128 bytes. Describe the padding explicitly
-;; so the plain-data layout can address those fields through the flattened slice ABI.
-(struct-layout FifoPadding
-  (p0 u64) (p1 u64) (p2 u64) (p3 u64) (p4 u64) (p5 u64) (p6 u64)
-  (p7 u64) (p8 u64) (p9 u64) (p10 u64) (p11 u64) (p12 u64))
-(struct-layout NativeFifo
-  (buf u64) (cap_frames u32) (chans u32) (mask u32) (pad u32) (head_padding FifoPadding)
-  (wr_idx u32) (pad_wr u32) (wr_padding FifoPadding) (wr_tail0 u64) (wr_tail1 u64)
-  (rd_idx u32) (pad_rd u32) (rd_padding FifoPadding) (rd_tail0 u64) (rd_tail1 u64))
 
 ;; Telemetry counters precede the relaxed callback-frame extrema.
 (struct-layout ShimStats
@@ -64,27 +54,6 @@
   (standby_ready i32) (failed u32) (xfade_total u32) (xfade_pos u32) (prod_gate ProducerGate)
   (swaps_completed u64) (swap_errors u64) (xfade_samples_rendered u64)
   (process_calls u64) (process_errors u64))
-
-;; Frames a FIFO (384 B) can read (is_write=0) or write. The acquire load is always the other
-;; thread's index -- wr_idx for a reader, rd_idx for a writer -- and the caller loads
-;; its own index relaxed, in that original order. Subtraction wraps modulo 2^32, matching the
-;; uint32_t arithmetic it replaces, and a write count clamps at zero past capacity.
-(def adsp_s_core_fifo_avail ((f (slice u8)) (is_write i64)) -> i64
-  (if (or (slice-null? f) (< (len f) (sizeof NativeFifo))) (return 0))
-  (let* ((wr i64 (if (= is_write 0) (atomic-load-u32 f (offsetof NativeFifo wr_idx) :acquire) (atomic-load-u32 f (offsetof NativeFifo wr_idx) :relaxed)))
-         (rd i64 (if (= is_write 0) (atomic-load-u32 f (offsetof NativeFifo rd_idx) :relaxed) (atomic-load-u32 f (offsetof NativeFifo rd_idx) :acquire)))
-         (used i64 (bit-and (- wr rd) 4294967295)) (cap i64 (field-get NativeFifo cap_frames f 0)))
-    (if (= is_write 0) (return used))
-    (return (if (>= used cap) 0 (- cap used)))))
-
-;; Clear both FIFO indices: relaxed while init still owns the ring, release on reset so a
-;; later producer or consumer can't observe the empty ring before the caller's quiescence.
-(def adsp_s_core_fifo_clear ((f (slice u8 mut)) (is_release i64)) -> i64
-  (if (or (slice-null? f) (< (len f) (sizeof NativeFifo))) (return 0))
-  (if (= is_release 0)
-    (progn (atomic-store-u32! f (offsetof NativeFifo wr_idx) 0 :relaxed) (atomic-store-u32! f (offsetof NativeFifo rd_idx) 0 :relaxed))
-    (progn (atomic-store-u32! f (offsetof NativeFifo wr_idx) 0 :release) (atomic-store-u32! f (offsetof NativeFifo rd_idx) 0 :release)))
-  (return 0))
 
 ;; Monotonic nanoseconds from a raw OS sample C just took. A QueryPerformanceCounter sample
 ;; (is_qpc=1) splits whole seconds from the remainder first, so the remainder product can't
@@ -349,32 +318,6 @@
             (progn (field-put! SwapRack xfade_total r 0 (field-get SwapRack req_xfade_frames r 0)) (field-put! SwapRack xfade_pos r 0 0) (set! st 2)))
           (set! st prev))))
     (return (bit-or st (shl act 32)))))
-
-;; Acquire the peer index and plan a transfer without touching sample memory.
-;; The ring wraps to offset zero in the second span; the external block advances by len0.
-(def adsp_s_core_fifo_plan ((f (slice u8)) (ext (ptr f32)) (nf u32) (pop u32) (spans (ptr i64 mut))) -> i64
-  (if (or (slice-null? f) (< (len f) (sizeof NativeFifo)) (= nf 0)
-          (and (= pop 0) (ptr-null? ext)) (ptr-null? spans)) (return 0))
-  (let* ((buf i64 (field-get NativeFifo buf f 0))
-         (wr i64 (if (= pop 0) (atomic-load-u32 f (offsetof NativeFifo wr_idx) :relaxed)
-                              (atomic-load-u32 f (offsetof NativeFifo wr_idx) :acquire)))
-         (rd i64 (if (= pop 0) (atomic-load-u32 f (offsetof NativeFifo rd_idx) :acquire)
-                              (atomic-load-u32 f (offsetof NativeFifo rd_idx) :relaxed)))
-         (cap i64 (field-get NativeFifo cap_frames f 0)) (ch i64 (field-get NativeFifo chans f 0))
-         (used i64 (bit-and (- wr rd) 4294967295))
-         (avail i64 (if (= pop 0) (- cap used) used))
-         (take i64 (if (< nf avail) nf avail)) (idx i64 (if (= pop 0) wr rd))
-         (start i64 (bit-and idx (field-get NativeFifo mask f 0))))
-    (if (or (= buf 0) (< cap 2) (< ch 1) (> ch 32) (> used cap) (= take 0) (>= start cap)) (return 0))
-    (let ((first i64 (if (< (- cap start) take) (- cap start) take)))
-      (ptr-put-i64! spans 0 (* start ch))
-      (ptr-put-i64! spans 1 (* first ch))
-      (ptr-put-i64! spans 2 (* (- take first) ch))
-      (return (bit-or take (shl (+ idx take) 32))))))
-
-;; Publish only after C has copied or discarded both spans.
-(def adsp_s_core_fifo_commit ((owner (ptr u32 mut)) (next u32)) -> void
-  (atomic-store-u32! owner 0 next :release))
 
 ;; Set the close/pause request once, then acquire-poll the active bit on later steps.
 (def adsp_s_core_wait_step ((word (ptr u32 mut)) (set_bit u32) (wait_bit u32) (first u32)) -> i32

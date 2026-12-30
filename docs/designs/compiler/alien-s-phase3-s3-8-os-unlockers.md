@@ -1155,7 +1155,7 @@ Conditions:
 
 **Also need Typed Alien-S objects for Windows x64, 10 files and `2,698` lines:**
 
-- `native/`: `adsp_fifo.c` (67), `adsp_fifo.h` (92), `adsp_gate.c` (138), `adsp_gate.h` (293),
+- `native/`: `adsp_fifo.c` (67, since deleted), `adsp_fifo.h` (92), `adsp_gate.c` (138), `adsp_gate.h` (293),
   `adsp_swap_rack.c` (232), and `adsp_swap_rack.h` (278).
 - `clap/`: `adsp_clap_adapter.c` (601) and `adsp_clap_adapter.h` (501).
 - `windows/`: `adsp_wasapi.c` (289) and `adsp_wasapi.h` (207).

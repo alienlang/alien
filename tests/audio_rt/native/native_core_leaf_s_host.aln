@@ -41,9 +41,7 @@
 
   ;; The leaves the core object has to define, all of them hidden.
   (def- core-syms () -> (list str)
-    (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_monotonic_ns"
-          "adsp_s_core_wait_step"
-          "adsp_s_core_fifo_plan" "adsp_s_core_fifo_commit" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
+    (list "adsp_s_core_monotonic_ns" "adsp_s_core_wait_step" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
           "adsp_s_core_swap_abort" "adsp_s_core_swap_push_fanout" "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin"))
 
   ;; Whether one readelf line defines `sym` as a global hidden symbol.

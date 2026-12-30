@@ -72,8 +72,7 @@
   (def- visibility-ok ((readelf str) (obj str)) -> bool !exec
     (and (equal (vis-syms readelf obj "DEFAULT") (public-syms))
          (equal (vis-syms readelf obj "HIDDEN")
-           (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_fifo_commit" "adsp_s_core_fifo_plan"
-                 "adsp_s_core_monotonic_ns" "adsp_s_core_swap_abort"
+           (list "adsp_s_core_monotonic_ns" "adsp_s_core_swap_abort"
                  "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin" "adsp_s_core_swap_push_fanout"
                  "adsp_s_core_swap_slot_begin" "adsp_s_core_swap_u32_move" "adsp_s_core_wait_step"))
          (null (vis-syms readelf obj "PROTECTED"))))
@@ -159,7 +158,7 @@
   (def- check-cross-symbols ((root str) (dir str)) -> bool (!io !exec)
     (if-some (nm (find-tool "llvm-nm"))
       (and (let ((r (sh/exec-cmd (list nm "-g" "--defined-only" "-j" (cat dir "/core_win64.o")) "")))
-             (need! (and (fx= (at r 0) 0) (= (len (s/split-ws (at r 1))) 18)
+             (need! (and (fx= (at r 0) 0) (= (len (s/split-ws (at r 1))) 14)
                          (all-p (lambda ((sym str)) -> bool (not (null (member sym (s/split-ws (at r 1)))))) (public-syms)))
                     (cat "COFF gate symbols changed:\n" (at r 1) (at r 2))) t)
            (if-some (clang (find-tool "clang"))

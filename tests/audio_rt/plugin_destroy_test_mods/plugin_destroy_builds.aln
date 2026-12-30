@@ -18,8 +18,8 @@
           ((equal mode "tsan") (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer"))
           (t nil)))
 
-  ;; Each leaf the shims call, with the header its C file includes. The gate waits through the core leaves, so those have a
-  ;; copy whose atomics ThreadSanitizer can see.
+  ;; Each leaf the shims call, with the header its C file includes. The gate waits through the core leaves, so those and the
+  ;; FIFO have a copy whose atomics ThreadSanitizer can see.
   (def- leaf-job ((root str) (dir str) (tgt str) (path str) (out str) (flags (list str))) -> Job
     (cons (cat "compile " out)
           (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir" "--emit-leaf-sigs") flags) tgt (sh/path-join root path)
@@ -37,6 +37,8 @@
     (list (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
           (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
           (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
+          (leaf-job root dir tgt "ext/audio_rt/native/adsp_fifo_leaf_s.als" "adsp_fifo_leaf_s" (list "--allow-fp-simd"))
+          (leaf-job root dir tgt "ext/audio_rt/native/adsp_fifo_leaf_s.als" "adsp_fifo_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
           (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" (list "--allow-fp-simd"))
           (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil)
           (leaf-job root dir tgt "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s" nil)
@@ -65,11 +67,11 @@
                             (list "-O2" "-pthread" "-Dcalloc=sd_calloc" "-Dposix_memalign=sd_posix_memalign" "-Dfree=sd_free"
                                   (cat "-I" (sh/path-join root inc)) (cat "-I" dir) "-c" src "-o" (sh/path-join dir obj))))))
 
-  ;; The four C files of a mode.
+  ;; The three C files of a mode.
   (def c-jobs ((cc str) (root str) (dir str) (mode str)) -> (list Job)
     (map-l (lambda ((r (pair str str))) -> Job
              (c-job cc root dir mode (sh/dirname (cdr r)) (sh/path-join root (cdr r)) (cat (car r) "-" mode ".o")))
-           (list (cons "gate" "ext/audio_rt/native/adsp_gate.c") (cons "fifo" "ext/audio_rt/native/adsp_fifo.c")
+           (list (cons "gate" "ext/audio_rt/native/adsp_gate.c")
                  (cons "clap" (shim-src "clap")) (cons "wasapi" (shim-src "wasapi")))))
 
   ;; Link the driver with the given CLAP and WASAPI objects.
@@ -77,7 +79,7 @@
     (let ((x (if (equal mode "tsan") "_tsan.o" ".o")))
       (cons (cat "link " bin)
             (append (cons cc (mode-flags mode))
-                    (in-dir dir (list "driver.o" "bridge.o" (cat "atomics" x) (cat "gate-" mode ".o") (cat "fifo-" mode ".o") clap wasapi
+                    (in-dir dir (list "driver.o" "bridge.o" (cat "atomics" x) (cat "gate-" mode ".o") (cat "adsp_fifo_leaf_s" x) clap wasapi
                                       "adsp_native_leaf_s.o" (cat "adsp_native_core_leaf_s" x) "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"
                                       (cat "adsp_clap_adapter_s" x) "adsp_wasapi_leaf_s.o"))
                     (list "-pthread" "-lm" "-o" (sh/path-join dir bin))))))

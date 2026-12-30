@@ -33,7 +33,7 @@
           (driver (lambda ((rel str) (out str)) -> Job (driver-job root tmp target rel out)))
           (atomics "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
           (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
-          (core "ext/audio_rt/native/adsp_native_core_leaf_s.als")
+          (core "ext/audio_rt/native/adsp_native_core_leaf_s.als") (fifo "ext/audio_rt/native/adsp_fifo_leaf_s.als")
           (rack "ext/audio_rt/native/adsp_swap_rack_leaf_s.als") (rack-flags (list "--allow-extern-c" "--allow-fp-simd"))
           (fp "--allow-fp-simd"))
       (append
@@ -54,6 +54,8 @@
           (leaf (ca-duplex-leaf) "adsp_coreaudio_duplex_leaf_s_tsan" (cons "--tsan-atomics" (ca-duplex-flags)))
           (leaf core "adsp_native_core_leaf_s" (list fp))
           (leaf core "adsp_native_core_leaf_s_tsan" (list fp "--tsan-atomics"))
+          (leaf fifo "adsp_fifo_leaf_s" (list fp))
+          (leaf fifo "adsp_fifo_leaf_s_tsan" (list fp "--tsan-atomics"))
           (leaf rack "adsp_swap_rack_leaf_s" rack-flags)
           (leaf rack "adsp_swap_rack_leaf_s_tsan" (cons "--tsan-atomics" rack-flags))
           (leaf "tests/audio_rt/rack_scope_mods/rack_scope_s.als" "rack_scope_s" (list "--allow-extern-c"))
