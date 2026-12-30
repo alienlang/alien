@@ -109,8 +109,15 @@
           "  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))\n"
           "         (s1 (np/netresult-state (np/net-register-app s0 \"app.w\" (np/CAP-NET-ALL) 4096 t (list \"*.example.com\"))))\n"
           "         (au (np/make-netauthpolicy nil nil nil \"app.w\" t \"app.w\" 10 t 1 1 1 \"salt\" \"digest\"))\n"
-          "         (rq (np/make-netconnectreq \"app.w\" (np/DIR-OUTBOUND) t nil 256 \"api.example.com\" 443 \"93.184.216.34\" 0)))\n"
-          "    (np/netauthresult-state (np/net-commit-with-auth s1 au rq))))\n"
+          "         (rq (np/make-netconnectreq \"app.w\" (np/DIR-OUTBOUND) t nil 256 \"api.example.com\" 443 \"93.184.216.34\" 0))\n"
+          ;; Another authority with the same grant can't charge the connection;
+          ;; the opener's own charge is the state the smoke and hashes count.
+          "         (cm (np/net-commit-with-auth s1 au rq))\n"
+          "         (bx (np/make-netauthpolicy nil nil nil \"app.w\" t \"app.w\" 10 t 1 1 1 \"salt-b\" \"digest-b\"))\n"
+          "         (cross (np/net-charge-conn (np/netauthresult-state cm) bx 1 \"app.w\" 64))\n"
+          "         (ch (np/net-charge-conn (np/netauthresult-state cm) (np/netauthresult-policy cm) 1 \"app.w\" 64)))\n"
+          "    (if (and (fx= (np/netauthresult-code cross) 38) (np/netauthresult-ok ch))\n"
+          "      (np/netauthresult-state ch) s1)))\n"
           ;; Two full 1,024-range entries merging to 2,048: the range merge has to
           ;; run in constant stack, and the smoke only counts when it did.
           "(def- ranges-step ((i i64) (start i64) (acc (list np/IdRange))) -> (list np/IdRange)\n"

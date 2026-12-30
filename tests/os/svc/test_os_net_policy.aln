@@ -161,7 +161,7 @@
                                        req-fg))
          (s-live (np/netauthresult-state cm2))
          (_ (need (= (np/net-active-conn-count s-live) 1) "second conn open"))
-         (s-b2 (np/net-sync-policy s-live nil nil nil "app.browser" 1 1 2
+         (s-b2 (np/net-sync-policy s-live nil nil nil "app.browser" 1 1 2 "salt" "digest"
                                    (list (np/make-netlivegrant "app.browser" 11 nil))))
          (_ (need (= (np/net-active-conn-count s-b2) 0) "barrier-gen advance tears down conns"))
          ;; net-revoke-all-conns latches revocation-pending and tears down all conns
@@ -201,14 +201,14 @@
                   "commit under grant-id=1 ok"))
          (sa (np/netauthresult-state cm))
          ;; Exact match (grant-id=1, once=nil) keeps conn 1 alive on sync, charge, and redirect
-         (sa-ok (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 1 nil))))
+         (sa-ok (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 "salt" "digest" (list (np/make-netlivegrant "app.a" 1 nil))))
          (_ (need (= (np/net-active-conn-count sa-ok) 1) "exact grant-id=1 sync preserves conn"))
          ;; [GPT H2] Same-epoch replacement grant (grant-id 1 -> 2 at identical session-epoch & focus-epoch)
-         (sa-rep (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 2 nil))))
+         (sa-rep (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 "salt" "digest" (list (np/make-netlivegrant "app.a" 2 nil))))
          (_ (need (= (np/net-active-conn-count sa-rep) 0)
                   "net-sync-policy tears down conn on same-epoch grant-id 1 -> 2"))
          ;; Lifetime mismatch (grant-id=1, grant-once=t vs once-bound=nil) tears down conn on sync
-         (sa-life (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 1 t))))
+         (sa-life (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 "salt" "digest" (list (np/make-netlivegrant "app.a" 1 t))))
          (_ (need (= (np/net-active-conn-count sa-life) 0)
                   "net-sync-policy tears down conn on grant-once lifetime mismatch"))
          ;; Charge & redirect with replacement grant-id=2 (same epochs) rejected and tear down conn 1
@@ -235,7 +235,7 @@
                        (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale)))
                   "stale barrier-gen=1 after net-revoke-all-conns fails closed with DENY-AUTH-REVOKED"))
          ;; Sync with stale barrier-gen=1 also refuses to clear revocation latch
-         (s-sync-stale (np/net-sync-policy s-rev nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 2 nil))))
+         (s-sync-stale (np/net-sync-policy s-rev nil nil nil "app.a" 1 1 1 "salt" "digest" (list (np/make-netlivegrant "app.a" 2 nil))))
          (_ (need (np/netpolicystate-auth-revocation-pending s-sync-stale)
                   "stale net-sync-policy cannot clear revocation latch"))
          ;; Fresh barrier-gen=2 clears revocation latch and admits new conn
@@ -262,7 +262,7 @@
                   "commit at barrier 5 ok"))
          (s5 (np/netauthresult-state cm5))
          ;; Case 1: net-sync-policy with rev=t at barrier 6 -> stale barrier 5 commit returns DENY-AUTH-REVOKED (26) with latch preserved
-         (s6-pend (np/net-sync-policy s5 nil t nil "app.a" 1 1 6 nil))
+         (s6-pend (np/net-sync-policy s5 nil t nil "app.a" 1 1 6 "salt" "digest" nil))
          (_ (need (and (np/netpolicystate-auth-revocation-pending s6-pend)
                        (= (np/netpolicystate-last-barrier-gen s6-pend) 6)
                        (= (np/net-active-conn-count s6-pend) 0))
@@ -273,7 +273,7 @@
                        (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale-pend)))
                   "stale barrier 5 after rev=t at barrier 6 returns DENY-AUTH-REVOKED with latch preserved"))
          ;; Case 2: revocation completes at barrier 6 with no live grants -> stale barrier 5 commit returns 26
-         (s6-done (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 6 nil))
+         (s6-done (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 6 "salt" "digest" nil))
          (_ (need (and (not (np/netpolicystate-auth-revocation-pending s6-done))
                        (= (np/netpolicystate-last-barrier-gen s6-done) 6)
                        (= (np/net-active-conn-count s6-done) 0))
@@ -284,7 +284,7 @@
                        (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale-done)))
                   "stale barrier 5 after barrier 6 completion returns DENY-AUTH-REVOKED"))
          ;; Stale barrier 5 on net-sync-policy also preserves revocation latch
-         (s-sync-reg (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 5 (list (np/make-netlivegrant "app.a" 50 nil))))
+         (s-sync-reg (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 5 "salt" "digest" (list (np/make-netlivegrant "app.a" 50 nil))))
          (_ (need (np/netpolicystate-auth-revocation-pending s-sync-reg)
                   "stale net-sync-policy at barrier 5 preserves revocation latch"))
          ;; Case 3: recovery at barrier 6 (rev=nil, valid grant) after pending sync succeeds
@@ -681,6 +681,141 @@
                   "a drop past 64 entries or 1024 ranges still keeps every number")))
     7))
 
+;; The cleared policy a one-shot commit hands back, for a named authority.
+(def- once-cleared ((salt str) (dig str)) -> np/NetAuthPolicy
+  (np/make-netauthpolicy nil nil nil "app.a" nil "" 0 nil 1 1 1 salt dig))
+
+;; A connection belongs to the authority that opened it. Another authority with
+;; the same grant number, epochs and barrier can't charge it, redirect it, or
+;; keep it through a sync or a commit for another app, and an unknown opener
+;; fails the same way. Replacing a connection touches only the one that was
+;; found, so a hand-built duplicate conn-id can't lose a one-shot number.
+(def- test-conn-authority-binding () -> i64
+  (let* ((s1 (np/netresult-state
+               (np/net-register-app (once-base) "app.b" (np/CAP-NET-ALL) 1000000 t
+                                    (list "*.example.com"))))
+         (sa (np/netauthresult-state
+               (np/net-commit-with-auth s1 (once-pol "salt-a" "digest-a" 9) (once-req))))
+         (ca (car (np/netpolicystate-active-conns sa)))
+         (ch-b (np/net-charge-conn sa (once-pol "salt-b" "digest-b" 9) 1 "app.a" 64))
+         (rd-b (np/net-redirect-conn sa (once-pol "salt-b" "digest-b" 9) 1 "app.a"
+                                     "cdn.example.com" 443 "93.184.216.35" 64))
+         (app-b (np/net-find-app (np/netauthresult-state ch-b) "app.a"))
+         (_ (need (and (= (np/netauthresult-code ch-b) 38)
+                       (= (np/netauthresult-code rd-b) 38)
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-b)) 0)
+                       (= (np/net-active-conn-count (np/netauthresult-state rd-b)) 0)
+                       (not (null app-b)) (= (np/appnetpolicy-quota-used-bytes app-b) 128))
+                  "another authority can't charge or redirect a connection, or keep it"))
+         (ch-a (np/net-charge-conn sa (once-cleared "salt-a" "digest-a") 1 "app.a" 64))
+         (rd-a (np/net-redirect-conn (np/netauthresult-state ch-a)
+                                     (once-cleared "salt-a" "digest-a") 1 "app.a"
+                                     "cdn.example.com" 443 "93.184.216.35" 64))
+         (_ (need (and (np/netauthresult-ok ch-a) (np/netauthresult-ok rd-a)
+                       (equal (np/activeconn-endpoint
+                                (car (np/netpolicystate-active-conns
+                                       (np/netauthresult-state rd-a))))
+                              "cdn.example.com"))
+                  "the opening authority still charges and redirects its connection"))
+         (_ (need (and (= (np/netauthresult-code
+                           (np/net-charge-conn sa (once-pol "salt-a" "digest-b" 9) 1 "app.a" 64)) 38)
+                       (= (np/netauthresult-code
+                           (np/net-charge-conn sa (once-pol "salt-b" "digest-a" 9) 1 "app.a" 64)) 38))
+                  "changing either half of the authority pair is another authority"))
+         (_ (need (= (np/netauthresult-code
+                      (np/net-charge-conn sa (once-cleared "salt-b" "digest-b") 1 "app.a" 64)) 38)
+                  "a cleared policy from another authority doesn't match a once-bound conn"))
+         (s-win (np/netauthresult-state
+                  (np/net-commit-with-auth
+                    s1 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 nil 1 1 1
+                                              "salt-a" "digest-a") (once-req))))
+         (_ (need (= (np/netauthresult-code
+                      (np/net-charge-conn
+                        s-win (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 nil 1 1 1
+                                                     "salt-b" "digest-b") 1 "app.a" 64)) 38)
+                  "a window grant doesn't carry a connection across authorities"))
+         ;; An unknown opener is refused by charge and redirect, and the sync
+         ;; inside each one records the number it pruned.
+         (s-unk (once-rebuild s1 (list (once-hand-conn 1 9 t)) nil nil 1))
+         (ch-unk (np/net-charge-conn s-unk (once-pol "salt-a" "digest-a" 9) 1 "app.a" 64))
+         (_ (need (and (= (np/netauthresult-code ch-unk) 38)
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-unk)) 0)
+                       (= (once-code (np/netauthresult-state ch-unk) "salt-z" "digest-z" 9) 28))
+                  "an unknown opener can't be charged and its number stays refused"))
+         (rd-unk (np/net-redirect-conn s-unk (once-pol "salt-a" "digest-a" 9) 1 "app.a"
+                                       "cdn.example.com" 443 "93.184.216.35" 64))
+         (_ (need (and (= (np/netauthresult-code rd-unk) 38)
+                       (= (np/net-active-conn-count (np/netauthresult-state rd-unk)) 0)
+                       (= (once-code (np/netauthresult-state rd-unk) "salt-z" "digest-z" 9) 28))
+                  "an unknown opener can't be redirected and its number stays refused"))
+         (live9 (list (np/make-netlivegrant "app.a" 9 t)))
+         (_ (need (and (= (np/net-active-conn-count
+                           (np/net-sync-authority sa (once-pol "salt-a" "digest-a" 9) live9)) 1)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-authority sa (once-pol "salt-b" "digest-b" 9) live9)) 0)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-authority s-unk (once-pol "salt-a" "digest-a" 9) live9)) 0))
+                  "a sync keeps only its own authority's connections"))
+         (s-sync-empty (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 "" "digest-a" live9))
+         (_ (need (and (= (np/net-active-conn-count
+                           (np/net-sync-policy sa nil nil nil "app.a" 1 1 1
+                                               "salt-a" "digest-a" live9)) 1)
+                       (= (np/net-active-conn-count
+                           (np/net-sync-policy sa nil nil nil "app.a" 1 1 1
+                                               "salt-b" "digest-b" live9)) 0)
+                       (np/netpolicystate-auth-revocation-pending s-sync-empty)
+                       (= (np/net-active-conn-count s-sync-empty) 0))
+                  "the explicit sync names its authority and an empty half latches revocation"))
+         ;; The sync inside a commit or a charge for another app is no softer:
+         ;; matching epochs and a positive grant number don't keep a foreign conn.
+         (pol-bb (np/make-netauthpolicy nil nil nil "app.a" t "app.b" 11 nil 1 1 1
+                                        "salt-b" "digest-b"))
+         (req-b (np/make-netconnectreq "app.b" 1 nil nil 128 "api.example.com" 443
+                                       "93.184.216.34" 0))
+         (cm-other (np/net-commit-with-auth sa pol-bb req-b))
+         (_ (need (and (np/netauthresult-ok cm-other)
+                       (= (np/net-active-conn-count (np/netauthresult-state cm-other)) 1)
+                       (equal (np/activeconn-app-id
+                                (car (np/netpolicystate-active-conns
+                                       (np/netauthresult-state cm-other))))
+                              "app.b"))
+                  "a commit for another app doesn't keep a foreign connection"))
+         (cb (car (np/netpolicystate-active-conns
+                    (np/netauthresult-state (np/net-commit-with-auth s1 pol-bb req-b)))))
+         (ch-mix (np/net-charge-conn (once-rebuild s1 (list cb ca) nil nil 1) pol-bb 1 "app.b" 64))
+         (_ (need (and (np/netauthresult-ok ch-mix)
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-mix)) 1))
+                  "a charge for another app doesn't keep a foreign connection"))
+         ;; Two of the opener's connections sharing a conn-id: the update lands
+         ;; on the one that was found and leaves the other exactly as it was.
+         (c10 (once-opened s1 "salt-a" "digest-a" 10))
+         (s-dup (once-rebuild s1 (list ca c10) nil nil 1))
+         (ch-dup (np/net-charge-conn s-dup (once-cleared "salt-a" "digest-a") 1 "app.a" 64))
+         (dup-conns (np/netpolicystate-active-conns (np/netauthresult-state ch-dup)))
+         (_ (need (and (np/netauthresult-ok ch-dup) (= (len dup-conns) 2)
+                       (= (np/activeconn-grant-id (car dup-conns)) 9)
+                       (= (np/activeconn-bytes-charged (car dup-conns)) 192)
+                       (= (np/activeconn-grant-id (cadr dup-conns)) 10)
+                       (= (np/activeconn-bytes-charged (cadr dup-conns)) 128)
+                       (= (once-code (np/netauthresult-state ch-dup) "salt-a" "digest-a" 10) 28))
+                  "a duplicate conn-id charge leaves the second connection and number intact"))
+         (rd-dup (np/net-redirect-conn s-dup (once-cleared "salt-a" "digest-a") 1 "app.a"
+                                       "cdn.example.com" 443 "93.184.216.35" 64))
+         (rd-conns (np/netpolicystate-active-conns (np/netauthresult-state rd-dup)))
+         (_ (need (and (np/netauthresult-ok rd-dup) (= (len rd-conns) 2)
+                       (equal (np/activeconn-endpoint (car rd-conns)) "cdn.example.com")
+                       (= (np/activeconn-grant-id (cadr rd-conns)) 10)
+                       (equal (np/activeconn-endpoint (cadr rd-conns)) "api.example.com")
+                       (= (once-code (np/netauthresult-state rd-dup) "salt-a" "digest-a" 10) 28))
+                  "a duplicate conn-id redirect leaves the second connection and number intact"))
+         (ch-dup-unk (np/net-charge-conn (once-rebuild s1 (list ca (once-hand-conn 1 10 t)) nil nil 1)
+                                         (once-cleared "salt-a" "digest-a") 1 "app.a" 64))
+         (_ (need (and (np/netauthresult-ok ch-dup-unk)
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-dup-unk)) 1)
+                       (= (once-code (np/netauthresult-state ch-dup-unk) "salt-a" "digest-a" 10) 28))
+                  "a pruned duplicate with an unknown opener leaves its number recorded")))
+    14))
+
 ;; Execute all os.net_policy headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-radios-and-power-sync))
@@ -690,8 +825,9 @@
          (e (test-monotonic-barrier-gen))
          (f (test-once-record-authority-scope))
          (g (test-once-record-growth))
-         (h (test-once-record-merge-and-bounds)))
+         (h (test-once-record-merge-and-bounds))
+         (i (test-conn-authority-binding)))
     (progn
-      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g h)))))))) " checks passed"))
+      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h i))))))))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))

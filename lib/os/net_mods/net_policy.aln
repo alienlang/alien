@@ -17,8 +17,12 @@
 ;;; the host can't use 15 alone to tell a missing identity from a fenced one. The
 ;;; state doesn't change either way. A connection
 ;;; this module opens carries the digest of the authority that opened it (an empty one on a
-;;; hand-built connection means the opener is unknown). While a once-bound connection is open,
-;;; its grant number is refused for every authority even when the record is empty. When such a
+;;; hand-built connection means the opener is unknown). Every authority check -- syncing,
+;;; committing, charging or redirecting -- keeps or uses a connection only when that digest
+;;; matches exactly, so an unknown opener is pruned there. Broker controls carry no authority:
+;;; closing, revoking, radios, power, app policy and firewall can end one, never charge or move it.
+;;; While a once-bound connection is open, its grant number is refused for every authority
+;;; even when the record is empty. When such a
 ;;; connection goes away by any route, a number that isn't already recorded for its opener joins
 ;;; the empty-digest entry, which only ever grows and refuses its numbers for every authority.
 ;;; Dropping connections and merging records aren't admission, so either may push the
@@ -537,9 +541,12 @@
     (or (fx= (len (netauthpolicy-auth-instance-salt auth)) 0)
         (fx= (len (netauthpolicy-auth-instance-digest auth)) 0)))
   ;; Raw 32-byte digest of the authority instance pair, length-prefixed so pairs never conflate.
+  (def- auth-pair-digest ((salt str) (dig str)) -> str
+    (cr/sha256 (cat "AM-NET-V1:AUTH-INST|" (lp salt) (lp dig))))
+  ;; The pair digest of the authority a policy names.
   (def- auth-instance-digest ((auth NetAuthPolicy)) -> str
-    (cr/sha256 (cat "AM-NET-V1:AUTH-INST|" (lp (netauthpolicy-auth-instance-salt auth))
-                    (lp (netauthpolicy-auth-instance-digest auth)))))
+    (auth-pair-digest (netauthpolicy-auth-instance-salt auth)
+                      (netauthpolicy-auth-instance-digest auth)))
   ;; True when gid falls inside any closed range.
   (def- ranges-contain? ((rs (list IdRange)) (gid i64)) -> bool
     (cond ((null rs) nil)
@@ -679,10 +686,14 @@
                           (and (fx= (netlivegrant-grant-id g) (activeconn-grant-id c))
                                (equal (netlivegrant-grant-once g) (activeconn-once-bound c))))))
       (t (conn-grant-loop (cdr xs) c seen matched))))
-  ;; True iff ActiveConn c matches single-app NetAuthPolicy grant-app-id, grant-id, and grant-once.
-  (def- conn-matches-auth? ((c ActiveConn) (auth NetAuthPolicy)) -> bool
+  ;; True only when dig names the authority that opened c; an empty dig matches nothing.
+  (def- conn-own-auth? ((c ActiveConn) (dig str)) -> bool
+    (and (fx> (len dig) 0) (equal (activeconn-auth-inst-digest c) dig)))
+  ;; True iff dig opened c and it matches the policy grant-app-id, grant-id, and grant-once.
+  (def- conn-matches-auth? ((c ActiveConn) (auth NetAuthPolicy) (dig str)) -> bool
     (let ((gid (activeconn-grant-id c)) (aid (activeconn-app-id c)))
       (cond
+        ((not (conn-own-auth? c dig)) nil)
         ((fx<= gid 0) nil)
         ((netauthpolicy-has-net-grant auth)
          (and (equal (netauthpolicy-grant-app-id auth) aid)
@@ -694,9 +705,10 @@
                   (equal (netauthpolicy-grant-app-id auth) aid))
               (fx= (netauthpolicy-grant-id auth) 0)
               (not (netauthpolicy-grant-once auth)))))))
-  ;; Shared fence latch + active connection pruning by epoch, barrier-gen, foreground, and grant predicate.
+  ;; Shared fence latch + connection pruning. A fenced sync tears everything down;
+  ;; otherwise only dig's own connections can stay, whatever the grant predicate says.
   (def- sync-fences-and-prune ((st NetPolicyState) (lck bool) (rev-in bool) (qnet bool)
-                               (fg-app str) (fep i64) (sep i64) (bgen i64)
+                               (fg-app str) (fep i64) (sep i64) (bgen i64) (dig str)
                                (grant-ok-fn (fn (ActiveConn) bool !pure))) -> NetPolicyState
     (let* ((eff-rev (or rev-in (barrier-stale? st bgen)))
            (st-f (upd-nps st :auth-locked lck :auth-revocation-pending eff-rev
@@ -707,39 +719,44 @@
         (apply-prune st-f
           (keep-if (netpolicystate-active-conns st-f)
             (lambda (c)
-              (and (fx= (activeconn-session-epoch c) sep)
+              (and (conn-own-auth? c dig)
+                   (fx= (activeconn-session-epoch c) sep)
                    (fx= (activeconn-focus-epoch c) fep)
                    (fx= (activeconn-auth-barrier-gen c) bgen)
                    (funcall grant-ok-fn c)
                    (or (not (activeconn-is-foreground c))
                        (equal fg-app (activeconn-app-id c))))))))))
-  ;; Synchronize latched authority fences and active conns against explicit policy and live-grants.
+  ;; Synchronize fences and conns against an explicit policy, its authority salt and
+  ;; digest, and that authority's live grants; an empty half latches revocation.
   (def net-sync-policy ((st NetPolicyState) (locked bool) (revocation-pending bool)
                         (svc-net-quarantined bool) (foreground-app str) (focus-epoch i64)
-                        (session-epoch i64) (barrier-gen i64)
+                        (session-epoch i64) (barrier-gen i64) (auth-salt str) (auth-digest str)
                         (live-grants (list NetLiveGrant))) -> NetPolicyState
-    (sync-fences-and-prune st locked revocation-pending svc-net-quarantined
-      foreground-app focus-epoch session-epoch barrier-gen
-      (lambda (c) (and (fx> (activeconn-grant-id c) 0) (conn-grant-loop live-grants c 0 nil)))))
+    (let ((empty (or (fx= (len auth-salt) 0) (fx= (len auth-digest) 0))))
+      (sync-fences-and-prune st locked (or revocation-pending empty) svc-net-quarantined
+        foreground-app focus-epoch session-epoch barrier-gen
+        (if empty "" (auth-pair-digest auth-salt auth-digest))
+        (lambda (c) (and (fx> (activeconn-grant-id c) 0) (conn-grant-loop live-grants c 0 nil))))))
   ;; Synchronize authority fence flags and active connections from a NetAuthPolicy struct.
   ;; Sync itself latches revocation and tears every connection down when the policy
   ;; doesn't name an authority; admission and existing connections refuse it instead.
   (def net-sync-authority ((st NetPolicyState) (auth NetAuthPolicy)
                            (live-grants (list NetLiveGrant))) -> NetPolicyState
-    (net-sync-policy st (netauthpolicy-locked auth)
-                     (or (netauthpolicy-revocation-pending auth) (auth-empty? auth))
+    (net-sync-policy st (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
                      (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
                      (netauthpolicy-focus-epoch auth) (netauthpolicy-session-epoch auth)
-                     (netauthpolicy-barrier-gen auth) live-grants))
+                     (netauthpolicy-barrier-gen auth) (netauthpolicy-auth-instance-salt auth)
+                     (netauthpolicy-auth-instance-digest auth) live-grants))
   ;; Sync fences, barrier watermarks, and connections for a single-app authority operation.
-  (def- sync-for-app-ctx ((st NetPolicyState) (auth NetAuthPolicy) (target-app str)) -> NetPolicyState
+  (def- sync-for-app-ctx ((st NetPolicyState) (auth NetAuthPolicy) (dig str)
+                          (target-app str)) -> NetPolicyState
     (sync-fences-and-prune st (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
       (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
       (netauthpolicy-focus-epoch auth) (netauthpolicy-session-epoch auth)
-      (netauthpolicy-barrier-gen auth)
+      (netauthpolicy-barrier-gen auth) dig
       (lambda (c)
         (if (equal (activeconn-app-id c) target-app)
-          (conn-matches-auth? c auth)
+          (conn-matches-auth? c auth dig)
           (fx> (activeconn-grant-id c) 0)))))
   ;; Latch revocation-pending, raise min-barrier-gen past last-barrier-gen, and tear down all conns.
   (def net-revoke-all-conns ((st NetPolicyState)) -> NetAuthResult
@@ -1186,13 +1203,15 @@
   ;; Lookup an ActiveConn by conn-id in st, returning nil if absent.
   (def net-find-conn ((st NetPolicyState) (conn-id i64)) -> (? ActiveConn)
     (find-conn-loop (netpolicystate-active-conns st) conn-id))
-  ;; Replace an existing ActiveConn matching conn-id in place, preserving list order.
-  (def- replace-conn-loop ((xs (list ActiveConn)) (upd ActiveConn) (acc (list ActiveConn))) -> (list ActiveConn)
+  ;; Replace the first conn-id match, the one the lookup found. A hand-built duplicate
+  ;; stays as it was, so an update can't remove a once-bound connection or its number.
+  (def- replace-conn-loop ((xs (list ActiveConn)) (upd ActiveConn) (done bool)
+                           (acc (list ActiveConn))) -> (list ActiveConn)
     (cond
       ((null xs) (reverse acc))
-      ((fx= (activeconn-conn-id (car xs)) (activeconn-conn-id upd))
-       (replace-conn-loop (cdr xs) upd (cons upd acc)))
-      (t (replace-conn-loop (cdr xs) upd (cons (car xs) acc)))))
+      ((and (not done) (fx= (activeconn-conn-id (car xs)) (activeconn-conn-id upd)))
+       (replace-conn-loop (cdr xs) upd t (cons upd acc)))
+      (t (replace-conn-loop (cdr xs) upd done (cons (car xs) acc)))))
   ;; Owner-checked explicit close of an active connection by conn-id.
   (def net-close-conn ((st NetPolicyState) (conn-id i64) (app-id str)) -> NetResult
     (let ((c (net-find-conn st conn-id)))
@@ -1433,7 +1452,7 @@
                           (req NetConnectReq)) -> NetAuthResult
     (let* ((aid (netconnectreq-app-id req))
            (dig (auth-instance-digest auth))
-           (st-s (sync-for-app-ctx st auth aid))
+           (st-s (sync-for-app-ctx st auth dig aid))
            (code (eval-with-auth-code st-s auth dig req)))
       (if (not (fx= code 0))
         (deny-auth-res st-s code auth)
@@ -1478,7 +1497,8 @@
   (def- update-authorized-conn ((st NetPolicyState) (auth NetAuthPolicy) (conn-id i64)
                                 (app-id str) (is-redir bool) (new-ep str) (new-port i64)
                                 (new-ip str) (bytes i64)) -> NetAuthResult
-    (let* ((st-s (sync-for-app-ctx st auth app-id))
+    (let* ((dig (auth-instance-digest auth))
+           (st-s (sync-for-app-ctx st auth dig app-id))
            (fence (live-rf-auth-fence-code st-s auth)))
       (cond
         ((not (fx= fence 0)) (deny-auth-res st-s fence auth))
@@ -1490,7 +1510,7 @@
          (let ((c (net-find-conn st-s conn-id)))
            (cond
              ((or (null c) (not (equal (activeconn-app-id c) app-id))) (deny-auth-res st-s 38 auth))
-             ((not (conn-matches-auth? c auth)) (deny-auth-res st-s 28 auth))
+             ((not (conn-matches-auth? c auth dig)) (deny-auth-res st-s 28 auth))
              ((not (fx= (activeconn-route-kind c) (net-active-route st-s))) (deny-auth-res st-s 2 auth))
              ((and (not is-redir) (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) (activeconn-port c))))
               (deny-auth-res st-s 31 auth))
@@ -1518,7 +1538,7 @@
                                       :bytes-charged (sat-add (activeconn-bytes-charged c) bytes)))
                              (st1 (upd-nps st-s
                                     :apps (upsert-app-sorted (netpolicystate-apps st-s) upd-a)
-                                    :active-conns (replace-conn-loop (netpolicystate-active-conns st-s) upd-c nil)
+                                    :active-conns (replace-conn-loop (netpolicystate-active-conns st-s) upd-c nil nil)
                                     :allowed-count (sat-add (netpolicystate-allowed-count st-s) 1))))
                         (make-NetAuthResult st1 t 0 (activeconn-conn-id c) bytes nil 0 auth)))))))))))))
   ;; Charge additional stream bytes strictly against an existing authorized ActiveConn.
