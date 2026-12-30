@@ -355,19 +355,23 @@
           (cons "(bit-or (bit-and reason 4294967295) (shl created 32))" "(bit-or reason (shl created 32))")
           (cons "(= (bit-and wmode 4294967295) 1)" "(= wmode 1)")
           (cons "(!= (bit-and (bit-or ios-on-mac (ptr-load-u64 env 3)) 4294967295) 0)"
-                "(!= (bit-or ios-on-mac (ptr-load-u64 env 3)) 0)")))
+                "(!= (bit-or ios-on-mac (ptr-load-u64 env 3)) 0)")
+          ;; The reason report and the hook state: the other error bits, the one-shot flag and the live device mock.
+          (cons "(return (if (= reason 0) 1 0))" "(return 1)")
+          (cons "(bit-and cmd (bit-xor -1 a))" "0")
+          (cons "(and (!= hit 0) (!= (shr cmd 32) 0))" "(!= hit 0)")
+          (cons "(bit-or (bit-and (ptr-load-u64 s 5) 4294967295) 4294967296)" "(bit-and (ptr-load-u64 s 5) 4294967295)")))
 
   ;; Mutants of the callers: the model fields behind the gates, the admission order, the hooks, and the init sequence.
   (def- c-mutations () -> (list (list str))
-    (let ((o "ext/ml_mobile/open/ampk_open_host_s.als") (r "ext/ml_mobile/ampk_run.c") (a "ext/ml_mobile/open/ampk_open_s.als"))
-      (list (list r "idx, 32," "idx, 31,")
-            (list r "m->pi.idx[AMPK_SEC_PLAN]].size" "m->pi.idx[AMPK_SEC_PLAN]].flags")
-            (list r "AMPK_M_MODEL_KIND))) bad" "AMPK_M_MODEL_KIND) + 1)) bad")
-            (list r "return reason == AMPK_MTL_OK; }" "return 1; }")
-            (list r "g_test_cmd_err_mask &= ~target" "g_test_cmd_err_mask = 0u")
-            (list r "if (hit && g_test_cmd_err_oneshot)" "if (hit)")
+    (let ((o "ext/ml_mobile/open/ampk_open_host_s.als") (r "ext/ml_mobile/ampk_run.c") (a "ext/ml_mobile/open/ampk_open_s.als")
+          (u "ext/ml_mobile/runtime/ampk_run_s.als"))
+      (list (list r "step_first_op), 32, a[2]" "step_first_op), 31, a[2]")
+            (list u "(put-u64! args 8 (load-u64 m (+ (+ pi 32)" "(put-u64! args 8 (load-u32 m (+ (+ pi 20)")
+            (list r "32, a[2])) bad" "32, a[2] + 1)) bad")
             (list r "if (oc) *oc = 1;" "")
-            (list r "io.mock = ampk_metal_test_get" "io.mock = !ampk_metal_test_get")
+            (list r "mtl_hook(13, 0, 0, &io);" "")
+            (list r "mtl_hook(14, 0, 0, &io);" "")
             (list r "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_MEMORY" "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_UNSUPPORTED")
             (list r "ctrl && !ampk_metal_test_consume_cmd_err(target)" "ctrl")
             (list a "(+ (+ at 2280) (* 88 metal))" "(+ at 2280)")
@@ -404,10 +408,10 @@
       (let* ((m (car ms)) (als (s/ends-with (nth 0 m) ".als")) (base (cat dir "/c_mut" (str n)))
              (src (cat base (if als ".als" ".c"))) (obj (cat base ".o"))
              (_ (write-file src (mutate (nth 0 m) (cons (nth 1 m) (nth 2 m)))))
-             (calls (s/ends-with (nth 0 m) "/ampk_open_host_s.als"))
+             (calls (s/ends-with (nth 0 m) "/ampk_open_host_s.als")) (file (sh/basename (nth 0 m)))
              (_ (if als (if calls (host-calls src obj) (host-leaf src "" obj))
                   (checked (cons cc (append flags (list "-w" "-c" src "-o" obj)))))))
-        (kill-linked cc (nth 1 m) base objs (if als (if calls "/ampk_open_host_s.o" "/ampk_open_s.o") (cat "_" (sh/basename (nth 0 m)) ".o")) obj args)
+        (kill-linked cc (nth 1 m) base objs (if als (cat "/" (sub file 0 (fx- (len file) 4)) ".o") (cat "_" file ".o")) obj args)
         (kill-c cc dir flags objs args (cdr ms) (fx+ n 1)))))
 
   ;; Kill each mutant of the shipped metadata source the same way, compiled with the shipping flags.
@@ -440,14 +444,31 @@
     (let ((real (or (sh/realpath ld) ld)))
       (if (equal (sh/basename real) "lld") (list real "-flavor" "gnu") (list ld))))
 
-  ;; The C caller must reach the leaves by their C names, and a shared image of the leaves must not export them.
+  ;; Every Metal leaf that ampk_run.c calls on a host without Apple Metal. The leaves behind them stay inside the object.
+  (def- caller-imports () -> (list str)
+    (list "ampk_mtl_begin_cmd" "ampk_mtl_hook" "ampk_mtl_init_next" "ampk_mtl_prefix_report" "ampk_mtl_sample_argmax"))
+
+  ;; The Metal names among the words of an nm listing, sorted.
+  (def- metal-names ((words (list str)) (acc (list str))) -> (list str)
+    (cond ((null words) (s/sort-strings acc))
+          ((or (s/starts-with (car words) "ampk_mtl_") (s/starts-with (car words) "ampk_metal_"))
+           (metal-names (cdr words) (cons (car words) acc)))
+          (t (metal-names (cdr words) acc))))
+
+  ;; Whether an nm listing defines every name in names as a function.
+  (def- defines-p ((syms str) (names (list str))) -> bool
+    (or (null names) (and (s/contains syms (cat " T " (car names) "\n")) (defines-p syms (cdr names)))))
+
+  ;; The C caller must import exactly those leaves, each defined by the gate object, which leads leaves. A shared image
+  ;; of the leaves must not export them.
   (def- shared-ok ((cc str) (ld str) (nm str) (triple str) (leaves (list str)) (base str)) -> bool !exec
     (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-Oz" "-Wall" "-Wextra" "-Werror"
                    "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_run.c" "-o" (cat base ".caller.o")))
     (checked (append (elf-driver ld) (append (list "-shared" "-z" "defs" "-o" (cat base ".so")) leaves)))
     (let ((dyn (checked (list nm "-D" (cat base ".so")))) (und (checked (list nm "-u" (cat base ".caller.o")))))
-      (and (s/contains und "ampk_mtl_plan_reason") (s/contains und "ampk_mtl_prefix_eligible")
-           (not (s/contains dyn "ampk_m")))))
+      (if (equal (metal-names (s/split-ws und) nil) (caller-imports)) nil
+        (error (cat "metal gate imports " triple ": " (string-join (metal-names (s/split-ws und) nil) " "))))
+      (and (defines-p (checked (list nm (car leaves))) (caller-imports)) (not (s/contains dyn "ampk_m")))))
 
   ;; Audit the leaf objects behind both C callers on one target. triple is "" for Mach-O, which the builds suite
   ;; links with -dead_strip.
@@ -461,6 +482,9 @@
       (and (equal (s/trim (checked (list nm "-u" gate))) "") (equal (s/trim (checked (list nm "-u" ledger))) "")
            (equal (s/trim (checked (list nm "-u" e3))) "")
            (s/contains (checked (list nm gate)) "ampk_mtl_plan_gate")
+           (s/contains (checked (list nm gate)) "ampk_metal_plan_eligible")
+           (s/contains (checked (list nm gate)) "ampk_mtl_hook")
+           (s/contains (checked (list nm gate)) "ampk_mtl_prefix_report")
            (s/contains (checked (list nm ledger)) "ampk_open_admit")
            (s/contains (checked (list nm ledger)) "ampk_open_layout")
            (s/contains (checked (list nm ledger)) "ampk_open_programs")

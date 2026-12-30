@@ -204,8 +204,7 @@
       (cond
         ((equal tag "run")
          (cons (cat (if apple "_" "") "ampk_open_vis_ws")
-               (map-prefix p (list "audio" "audio_end" "commit" "greedy" "init" "kv" "prefill" "profile" "ready" "reset"
-                                   "sizes" "vad" "vad_end" "vad_reset" "vocab"))))
+               (map-prefix p (list "hash" "init" "kv" "profile" "reset" "sizes" "step" "vad_reset" "vocab"))))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok")
          (append (map-prefix p (list "e9_build_vocab_idx" "e9_token_span" "e9_validate" "s_encode"))

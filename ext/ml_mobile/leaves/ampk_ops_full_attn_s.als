@@ -559,3 +559,73 @@
       (if (= (bit-and (ptr-load-u32 x i) 0x7f800000) 0x7f800000) (return 5))
       (set! i (+ i 1)))
     (return 0)))
+
+;; ---- Encoder dispatch ----
+
+;; The target folds this layout size to the native word width.
+(struct-layout EncWord (p c-ptr))
+
+;; fa_ctx in ampk_run.c: the model and spans for the pool callback, the attention geometry, its scale, and the
+;; row or work-item count of the call that ampk_enc_plan selects.
+(struct-layout EncCtx (m c-ptr) (v c-ptr) (g AmpkFullAttn) (scale u32) (n i64))
+
+;; A pointer field of ampk_model at its LP64 or ILP32 byte offset. mlm_abi_pins.aln pins both layouts.
+(def- enc_model_ptr ((m (ptr u32)) (lp i64) (il i64)) -> i64
+  (let ((i i64 (shr (if (= (sizeof EncWord) 8) lp il) 2)))
+    (return (if (= (sizeof EncWord) 8)
+              (bit-or (ptr-load-u32 m i) (shl (ptr-load-u32 m (+ i 1)) 32))
+              (ptr-load-u32 m i)))))
+
+;; Recover pointers stored in the model.
+(def- enc_bytes ((a i64)) -> (values (ptr u8) i64) (return (values a 0)))
+(def- enc_ints ((a i64)) -> (values (ptr u32) i64) (return (values a 0)))
+
+;; Resolve PLAN operator k of a model, whose sections and regions the leaf reads itself, and decode its
+;; record into an ampk_op_rec: the split first words, then the views, integers and f0 moved up by one word.
+(def ampk_enc_op ((m (ptr u32)) (k i64) (out (ptr u64 mut)) (r (ptr u32 mut))) -> c-ptr
+  (let-mv ((tensors (ptr u8)) (_t i64)) (call-leaf enc_bytes (call-leaf enc_model_ptr m 2120 2108))
+    (let-mv ((plan (ptr u64)) (_p i64)) (call-leaf enc_words (call-leaf enc_model_ptr m 2128 2112))
+      (let-mv ((mem (ptr u8)) (_m i64)) (call-leaf enc_bytes (call-leaf enc_model_ptr m 2136 2116))
+        (let-mv ((weights (ptr u8)) (_w i64)) (call-leaf enc_bytes (call-leaf enc_model_ptr m 48 48))
+          (let-mv ((r2 (ptr u8)) (_r i64)) (call-leaf enc_bytes (call-leaf enc_model_ptr m 2144 2120))
+            (let ((o i64 (call-leaf ampk_enc_spans tensors plan mem weights r2 k out)) (i i64 2))
+              (let-mv ((rec (ptr u32)) (_o i64)) (call-leaf enc_ints o)
+                (ptr-put-u32! r 0 (bit-and (ptr-load-u32 rec 0) 0xffff))
+                (ptr-put-u32! r 1 (shr (ptr-load-u32 rec 0) 16))
+                (ptr-put-u32! r 2 (bit-and (ptr-load-u32 rec 1) 255))
+                (while (< i 15)
+                  (ptr-put-u32! r (+ i 1) (ptr-load-u32 rec i))
+                  (set! i (+ i 1))))
+              (return o))))))))
+
+;; Plan one shared encoder operator, or full attention over rows query rows when rows is positive. The result
+;; is 1 for a text operator over the rows in the context, 2 for attention over its work items, and 0 for an
+;; operator the encoders do not share. MATMUL counts the rows of its second operand, and every u32 count wraps
+;; as it did in C.
+(def ampk_enc_plan ((c (slice u8 mut)) (m (ptr u32)) (r (ptr u32)) (v (ptr u64)) (rows i64)) -> i64
+  (if (!= (len c) (sizeof EncCtx)) (return 0))
+  (field-put! EncCtx m c 0 (ptr-addr m))
+  (field-put! EncCtx v c 0 (ptr-addr v))
+  (let ((op i64 (ptr-load-u32 r 0)) (g i64 (offsetof EncCtx g)))
+    (if (= rows 0)
+      (progn
+        (if (or (= op 3) (= op 5) (= op 6) (= op 7) (= op 11) (= op 17))
+          (progn
+            (field-put! EncCtx n c 0 (bit-and (ptr-load-u64 v (if (= op 6) 7 3)) 0xffffffff))
+            (return 1)))
+        (if (or (!= op 20) (!= (ptr-load-u32 r 10) 1)) (return 0))))
+    (let-mv ((meta (ptr u32)) (_m i64)) (call-leaf enc_ints (call-leaf enc_model_ptr m 672 672))
+      (let ((kvh i64 (ptr-load-u32 meta 14)) (t-src i64 (ptr-load-u32 meta 22)))
+        (if (= rows 0) (set! rows t-src))
+        (field-put! AmpkFullAttn q_stride c g (ptr-load-u64 v 2))
+        (field-put! AmpkFullAttn k_stride c g (ptr-load-u64 v 6))
+        (field-put! AmpkFullAttn v_stride c g (ptr-load-u64 v 10))
+        (field-put! AmpkFullAttn o_stride c g (ptr-load-u64 v 14))
+        (field-put! AmpkFullAttn rows c g rows)
+        (field-put! AmpkFullAttn heads c g (ptr-load-u32 meta 13))
+        (field-put! AmpkFullAttn kv_heads c g kvh)
+        (field-put! AmpkFullAttn head_dim c g (ptr-load-u32 meta 15))
+        (field-put! AmpkFullAttn t_src c g t-src)
+        (field-put! EncCtx scale c 0 (ptr-load-u32 r 15))
+        (field-put! EncCtx n c 0 (bit-and (* (shr (+ rows 3) 2) kvh) 0xffffffff))
+        (return 2)))))

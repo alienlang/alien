@@ -12,6 +12,8 @@
   (extern-c twiddles "ampk_speech_e10_fill_twiddles400" ((tw c-ptr) (n i64)) -> i64)
   (extern-c mel-max "ampk_speech_e10_mel_max" ((a c-ptr) (an i64) (o i64) (n i64) (cur f32)) -> f32)
   (extern-c mel-scale "ampk_speech_e10_mel_scale" ((a c-ptr) (an i64) (o i64) (n i64) (floor f32)) -> i64)
+  (extern-c log10-word "ampk_math_e10_log10_f32" ((x f32)) -> f32)
+  (extern-c log-tile "ampk_math_e10_log10_tile" ((tile c-ptr)) -> i64)
   (extern-c frame "ampk_speech_e10_stft_frame"
     ((a c-ptr) (an i64) (w c-ptr) (wn i64) (tw c-ptr) (tn i64) (tmp c-ptr) (sn i64)
      (fo i64) (ho i64) (oo i64) (n i64)) -> i64)
@@ -170,6 +172,42 @@
         (ffi-write-f32 a 0 -10.0)
         (sum (list scaled bits bad (expect "mel scale finite floor" (mel-scale a 1 0 1 -6.0) 0))))))
 
+  ;; One log-floor lane: its input word, and the word whose log10 it must publish.
+  (def- lanes () -> (list (pair i64 i64))
+    (let ((floor 786163455))
+      (list (cons 2143289344 2143289344) (cons 2143363908 2143363908) (cons 4290772992 4290772992) (cons 2139095041 2139095041)
+            (cons 0 floor) (cons 2147483648 floor) (cons 3212836864 floor) (cons 4286578688 floor) (cons 786163454 floor)
+            (cons floor floor) (cons 786163456 786163456) (cons 1120403456 1120403456) (cons 2139095040 2139095040))))
+
+  ;; Store the input words of both rows, or compare the published words with the log10 leaf bit for bit.
+  (def- lane-words ((row int) (name str) (xs (list (pair i64 i64))) (i i64) (check bool)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((word (car (car xs))) (at (fx* i 4)))
+        (fx+ (if check
+               (expect (cat "mel log floor " name " word " (str word)) (ffi-read-u32 row at)
+                       (f64->f32-bits (log10-word (f32-bits->f64 (cdr (car xs))))))
+               (progn (ffi-write-i32 row at word) 0))
+             (lane-words row name (cdr xs) (fx+ i 1) check)))))
+
+  ;; The first MEL_LOG pass raises a Tile to its floor and takes log10. As in ampk_fmax(x, floor), an unordered
+  ;; comparison keeps x, so every NaN stays a NaN and the second pass rejects it. A floor must never hide one.
+  ;; Two rows cover both output pointers, and a zero floor leaves the Tile alone.
+  (def- log-floor ((x int)) -> i64 (!io !ffi)
+    (let* ((tile x) (r0 (ffi-ptr-add x 1024)) (r1 (ffi-ptr-add x 1536)) (n (len (lanes))))
+      (ffi-memset x 0 2048)
+      (ffi-write-i32 tile 36 2) (ffi-write-i32 tile 40 n) (ffi-write-i32 tile 48 786163455)
+      (ffi-write-ptr tile 328 r0) (ffi-write-ptr tile 336 r1)
+      (lane-words r0 "row 0" (lanes) 0 nil) (lane-words r1 "row 1" (reverse (lanes)) 0 nil)
+      (ffi-write-i32 r0 (fx* n 4) 2143289344)
+      (let* ((rc (expect "mel log floor status" (log-tile tile) 0))
+             (a (lane-words r0 "row 0" (lanes) 0 t)) (b (lane-words r1 "row 1" (reverse (lanes)) 0 t))
+             (nan (expect "mel log floor NaN result" (ffi-read-u32 r0 0) 2143289344))
+             (end (expect "mel log floor past the row" (ffi-read-u32 r0 (fx* n 4)) 2143289344))
+             (second (expect "mel scale NaN lane" (mel-scale r0 1 0 1 -18.0) 5)))
+        (ffi-write-i32 tile 48 0) (ffi-write-i32 r0 0 0)
+        (sum (list rc a b nan end second (expect "mel log zero floor status" (log-tile tile) 0)
+                   (expect "mel log zero floor keeps the row" (ffi-read-u32 r0 0) 0))))))
+
   ;; Use disjoint backing regions inside the caller's 18432-byte allocation, with no hot-path allocation.
   (def check ((x int)) -> bool (!io !ffi)
     (let* ((a x) (w (ffi-ptr-add x 2432)) (tw (ffi-ptr-add x 4032)) (tmp (ffi-ptr-add x 7240))
@@ -178,6 +216,6 @@
            (bounds (frame-bounds a w tw tmp))
            (fft (impulses a w tw tmp)) (hop (hop-spectrum a w tw tmp))
            (numeric (frame-numerics a w tw tmp))
-           (empty (empty-spans a)) (mel (mel-numerics a))
-           (fails (sum (list init bounds fft hop numeric empty mel))))
-      (if (= fails 0) (progn (print "[PASS] speech frontend leaves: short spans, Hann impulses, subnormal/nonfinite PCM, overflow, empty ops and mel clamp") t) nil))))
+           (empty (empty-spans a)) (mel (mel-numerics a)) (logs (log-floor x))
+           (fails (sum (list init bounds fft hop numeric empty mel logs))))
+      (if (= fails 0) (progn (print "[PASS] speech frontend leaves: short spans, Hann impulses, subnormal/nonfinite PCM, overflow, empty ops, mel clamp and NaN through the log floor") t) nil))))

@@ -135,17 +135,17 @@
   (let ((v i64 (call-leaf view_rec (field-get Tx plan c 0) vid)))
     (return (call-leaf ten_data (call-leaf ten_rec (field-get Tx tensors c 0) v) v (field-get Tx weights c 0)))))
 
-;; Decode a 64-byte operation record into an ampk_op_rec for ampk_run.c and ampk_ops_text.c. The views, the integers and
-;; f0 move up by one word. Every word goes through an f32 lane, which keeps its bits.
+;; Decode a 64-byte operation record into an ampk_op_rec. The views, the integers and f0 move up by one
+;; word. Every word goes through an f32 lane, which keeps its bits. Production encoders decode in
+;; ampk_enc_op, beside the spans, so this scalar form serves the direct tests.
 (def ampk_decode_op_rec ((o (ptr f32)) (r (ptr f32 mut))) -> usize
-  (let ((head i64 (f32->bits (load-f32 o 0))))
+  (let ((head i64 (f32->bits (load-f32 o 0))) (i i64 2))
     (put-f32! r 0 (bits->f32 (bit-and head 0xffff)))
     (put-f32! r 1 (bits->f32 (shr head 16)))
     (put-f32! r 2 (bits->f32 (bit-and (f32->bits (load-f32 o 1)) 255)))
-    (put-v128-f32! r 3 (load-v128-f32 o 2))
-    (put-v128-f32! r 7 (load-v128-f32 o 6))
-    (put-v128-f32! r 11 (load-v128-f32 o 10))
-    (put-f32! r 15 (load-f32 o 14))
+    (while (< i 15)
+      (put-f32! r (+ i 1) (load-f32 o i))
+      (set! i (+ i 1)))
     (return 0)))
 
 ;; ---- Binary32 exponential ----
@@ -1537,3 +1537,16 @@
     (if (or (= op 6) (= op 21)) (return (call-leaf mat_work c j ya)))
     (if (>= op 20) (return (call-leaf attn_work c j ya)))
     (return (call-leaf row_work c j ya))))
+
+;; Run one Tile of ampk_run.c: output rows begin to end in groups of four, or every row when end is negative.
+;; The Tile header is 56 bytes, and its weight, bias, input and output pointers follow in that order.
+(def ampk_gemm_tile ((tile_ptr (ptr u8)) (begin i64) (end i64)) -> i64
+  (let* ((tile i64 (ptr-addr tile_ptr)) (outs i64 (call-leaf u32_at tile 10)) (at i64 (+ tile 56)) (w i64 (sizeof Cell)))
+    (let-mv ((weights (ptr f32 mut)) (bias (ptr f32 mut)))
+        (call-leaf run_ptrs (call-leaf cell_at at 0) (call-leaf cell_at at 1))
+        (let-mv ((xs (ptr u8 mut)) (_x i64)) (call-leaf u8_ptr (+ at (* 2 w)))
+          (let-mv ((ys (ptr u8 mut)) (_y i64)) (call-leaf u8_ptr (+ at (* 34 w)))
+            (return (call-leaf ampk_gemm_f32_rows weights bias xs ys
+                      (call-leaf u32_at tile 9) (call-leaf u32_at tile 11)
+                      (if (< end 0) 0 (* begin 4))
+                      (if (or (< end 0) (> (* end 4) outs)) outs (* end 4)))))))))

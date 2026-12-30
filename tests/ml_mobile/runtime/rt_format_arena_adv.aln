@@ -9,7 +9,8 @@
   ((lanes c-ptr) (ln i64) (body c-ptr) (bn i64) (data c-ptr) (dn i64)) -> i64)
 (extern-c xxh-final "ampk_xxh64_e11_final" ((s c-ptr) (n i64)) -> i64)
 (extern-c run-sizes "ampk_run_sizes"
-  ((pi c-ptr) (pn i64) (out c-ptr) (on i64) (region0 i64) (stack i64)) -> i64)
+  ((pi c-ptr) (pn i64) (out c-ptr) (on i64) (lay c-ptr) (ln i64) (region0 i64) (stack i64) (scratch i64)
+   (work i64)) -> i64)
 (extern-c layout "ampk_open_layout"
   ((l c-ptr) (ln i64) (s c-ptr) (sn i64) (m c-ptr) (mn i64) (o c-ptr) (on i64)
    (b c-ptr) (bn i64)) -> i64)
@@ -36,6 +37,10 @@
 ;; Every byte of a span holds the sentinel an untouched output started with.
 (def- sentinel-p ((p int) (n i64) (i i64)) -> bool !ffi
   (or (fx= i n) (and (fx= (ffi-read-u8 p i) 165) (sentinel-p p n (fx+ i 1)))))
+
+;; Every byte of a span is zero.
+(def- zero-p ((p int) (n i64) (i i64)) -> bool !ffi
+  (or (fx= i n) (and (fx= (ffi-read-u8 p i) 0) (zero-p p n (fx+ i 1)))))
 
 ;; Check a whole untouched span under one name.
 (def- untouched ((name str) (p int) (n i64)) -> i64 (!io !ffi)
@@ -128,37 +133,44 @@
 ;; the output, and the vocabulary index stops at the META cap. The index words right after
 ;; the table are bait here, because a count of 17 must not turn them into a section.
 (def- sizes-cases () -> i64 (!io !ffi)
-  (let* ((pi (x-guarded 640)) (meta (x-guarded-lead 256)) (raw (x-guarded 128)) (out (+ raw 8)))
-    (if (or (= pi 0) (= meta 0) (= raw 0))
+  (let* ((pi (x-guarded 640)) (meta (x-guarded-lead 256)) (raw (x-guarded 128)) (out (+ raw 8))
+         (lay (x-guarded 296)))
+    (if (or (= pi 0) (= meta 0) (= raw 0) (= lay 0))
       (progn (x-guarded-free pi 640 0) (x-guarded-free meta 256 1) (x-guarded-free raw 128 0)
+             (x-guarded-free lay 296 0)
              (check "sizes allocation" nil))
-      (let* ((_ (prefix pi meta 1)) (_ (ffi-memset raw 165 128))
-             (a (total (list (expect "sizes out 103 rc" (run-sizes pi 576 out 103 777 888) 0)
-                             (untouched "sizes out 103 untouched" raw 128))))
+      (let* ((_ (prefix pi meta 1)) (_ (ffi-memset raw 165 128)) (_ (ffi-memset lay 165 296))
+             (a (total (list (expect "sizes out 103 rc" (run-sizes pi 576 out 103 lay 296 777 888 999 1111) 0)
+                             (untouched "sizes out 103 untouched" raw 128)
+                             (untouched "sizes out 103 layout" lay 296))))
              ;; Kind 0 has no size word, and the sentinel before the output proves it stays that way.
              (_ (progn (section pi 0 0 12345) (ffi-memset raw 165 8) (ffi-memset out 0 104) 0))
-             (b (total (list (expect "sizes kind 0 rc" (run-sizes pi 576 out 104 777 888) 1)
+             (b (total (list (expect "sizes kind 0 rc" (run-sizes pi 576 out 104 lay 296 777 888 999 1111) 1)
                              (untouched "sizes kind 0 before output" raw 8)
                              (expect "sizes kind 0 meta" (ffi-read-u64 out 0) 0)
-                             (expect "sizes region0" (ffi-read-u64 out 48) 777))))
+                             (expect "sizes region0" (ffi-read-u64 out 48) 777)
+                             (expect "sizes scratch" (ffi-read-u64 out 56) 999)
+                             (expect "sizes work" (ffi-read-u64 out 64) 1111)
+                             (check "sizes layout cleared" (zero-p lay 296 0)))))
              (_ (progn (prefix pi meta 17) (unknown-slots pi 1)
                        (ffi-write-i32 pi 528 1) (ffi-write-u64 pi 544 9999)
                        (ffi-memset out 0 104) 0))
-             (c (total (list (expect "sizes count 17 rc" (run-sizes pi 576 out 104 777 888) 1)
+             (c (total (list (expect "sizes count 17 rc" (run-sizes pi 576 out 104 lay 296 777 888 999 1111) 1)
                              (expect "sizes count 17 meta" (ffi-read-u64 out 0) 512))))
              ;; A tokenizer section makes the cap observable, and the cap itself still gets an index.
              (_ (progn (prefix pi meta 2) (section pi 1 6 100)
                        (ffi-write-i32 meta 64 262144) (ffi-memset out 0 104) 0))
-             (d (total (list (expect "sizes vocab cap rc" (run-sizes pi 576 out 104 777 888) 1)
+             (d (total (list (expect "sizes vocab cap rc" (run-sizes pi 576 out 104 lay 296 777 888 999 1111) 1)
                              (expect "sizes vocab cap index" (ffi-read-u64 out 72) 1048576))))
              (_ (progn (ffi-write-i32 meta 64 262145) (ffi-memset out 0 104)
                        (ffi-memset (+ out 72) 165 8) 0))
-             (e (total (list (expect "sizes vocab over rc" (run-sizes pi 576 out 104 777 888) 1)
+             (e (total (list (expect "sizes vocab over rc" (run-sizes pi 576 out 104 lay 296 777 888 999 1111) 1)
                              (untouched "sizes vocab over untouched" (+ out 72) 8))))
              (_ (progn (ffi-write-i32 meta 64 100) (ffi-write-i32 meta 4 0)
                        (ffi-memset out 0 104) (ffi-memset (+ out 72) 165 8) 0))
-             (f (total (list (expect "sizes arch 0 rc" (run-sizes pi 576 out 104 777 888) 1)
+             (f (total (list (expect "sizes arch 0 rc" (run-sizes pi 576 out 104 lay 296 777 888 999 1111) 1)
                              (untouched "sizes arch 0 untouched" (+ out 72) 8)))))
+        (x-guarded-free lay 296 0)
         (x-guarded-free raw 128 0)
         (x-guarded-free meta 256 1)
         (x-guarded-free pi 640 0)

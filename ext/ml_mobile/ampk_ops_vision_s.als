@@ -171,10 +171,11 @@
       (set! c (+ c 1)))
     (return 0)))
 
-;; Gather one ps x ps x 3 CHW patch p0 from s x s x 3 CHW image into dst[0..3*ps*ps).
-(def ampk_vis_e10_patch_gather ((img (slice f32)) (dst (slice f32 mut)) (s i64) (ps i64) (p0 i64)) -> i64
-  (if (or (<= s 0) (> s 4096) (<= ps 0) (> ps s) (< p0 0) (< (len img) (* 3 (* s s)))
-          (< (len dst) (* 3 (* ps ps))) (> (len img) 268435456) (> (len dst) 268435456)) (return 0))
+;; Gather one ps x ps x 3 CHW patch p0 from s x s x 3 CHW image into dst at element offset at. The image
+;; may run past the pixels, to the end of its buffer.
+(def- vi_gather ((img (slice f32)) (dst (slice f32 mut)) (at i64) (s i64) (ps i64) (p0 i64)) -> i64
+  (if (or (<= s 0) (> s 4096) (<= ps 0) (> ps s) (< p0 0) (< at 0) (< (len img) (* 3 (* s s)))
+          (> (* 3 (* ps ps)) (- (len dst) at))) (return 0))
   (let* ((side i64 (udiv s ps))
          (py i64 (udiv p0 side))
          (px i64 (- p0 (* py side)))
@@ -183,7 +184,7 @@
     (while (< ch 3)
       (let ((ky i64 0))
         (while (< ky ps)
-          (let ((doff i64 (+ (* ch ps2) (* ky ps)))
+          (let ((doff i64 (+ at (+ (* ch ps2) (* ky ps))))
                 (soff i64 (+ (+ (* ch plane) (* (+ (* py ps) ky) s)) (* px ps))) (kx i64 0))
             (while (<= (+ kx 4) ps)
               (let ((di i64 (+ doff kx)) (si i64 (+ soff kx)))
@@ -196,6 +197,11 @@
           (set! ky (+ ky 1))))
       (set! ch (+ ch 1)))
     (return 1)))
+
+;; Gather one patch into dst[0..3*ps*ps), with the exact spans of the C boundary.
+(def ampk_vis_e10_patch_gather ((img (slice f32)) (dst (slice f32 mut)) (s i64) (ps i64) (p0 i64)) -> i64
+  (if (or (> (len img) 268435456) (> (len dst) 268435456)) (return 0))
+  (return (call-leaf vi_gather img dst 0 s ps p0)))
 
 ;; Pairwise 8-partial reduction helper.
 (def- vi_red8 ((p0 f32) (p1 f32) (p2 f32) (p3 f32) (p4 f32) (p5 f32) (p6 f32) (p7 f32)) -> f32
@@ -466,3 +472,134 @@
       ((= op 34)
        (return (if (or (u> (len x) 268435456) (> (shl (len x) 2) (len in))) 8 (call-leaf ampk_vis_e10_l2_norm x y)))))
     (return 4)))
+
+;; ---- Image requests and PATCH_EMBED batches ----
+
+;; vis_image in ampk_run.c: one admitted request, with the resize state, the workspace and roles that the
+;; program runs over, and the embedding it publishes.
+(struct-layout VisImage
+  (m c-ptr) (rgb c-ptr) (len i64) (st VisResize) (ws c-ptr) (rgb_in c-ptr) (emb c-ptr)
+  (ws_size i64) (emb_size i64) (dim i64) (n i64))
+
+;; A pointer, u32 or u64 field of ampk_model. Pointer-bearing tails move between LP64 and ILP32, and
+;; mlm_abi_pins.aln pins both layouts.
+(def- vi_model_ptr ((m (ptr u32)) (lp i64) (il i64)) -> i64
+  (let ((i i64 (shr (if (= (sizeof VisWord) 8) lp il) 2)))
+    (return (if (= (sizeof VisWord) 8)
+              (bit-or (ptr-load-u32 m i) (shl (ptr-load-u32 m (+ i 1)) 32))
+              (ptr-load-u32 m i)))))
+(def- vi_model_u32 ((m (ptr u32)) (lp i64) (il i64)) -> i64
+  (return (ptr-load-u32 m (shr (if (= (sizeof VisWord) 8) lp il) 2))))
+(def- vi_model_u64 ((m (ptr u32)) (off i64)) -> i64
+  (let ((i i64 (shr off 2)))
+    (return (bit-or (ptr-load-u32 m i) (shl (ptr-load-u32 m (+ i 1)) 32)))))
+(def- vi_role ((m (ptr u32)) (role i64)) -> i64
+  (let ((base i64 (if (= (sizeof VisWord) 8) 2176 2136)))
+    (return (call-leaf vi_model_ptr m (+ base (* role (sizeof VisWord))) (+ base (* role (sizeof VisWord)))))))
+(def- vi_ints ((a i64)) -> (values (ptr u32) i64) (return (values a 0)))
+
+;; Fill one image request and admit it. A missing model is -1, and every other result indexes the messages
+;; in ampk_run.c, with 0 for a request that may run. The length arrives as size_t bits, so a value past
+;; INT64_MAX clamps there. Wasm32, the four-byte word target, bounds the image by its ingress buffer.
+(def ampk_vis_request ((c (slice u8 mut)) (m (ptr u32)) (rgb_ptr (ptr u8)) (len i64) (w i64) (h i64) (stride i64)
+                       (outputs i64)) -> i64
+  (if (or (ptr-null? m) (!= (len c) (sizeof VisImage))) (return -1))
+  (let-mv ((meta (ptr u32)) (_m i64)) (call-leaf vi_ints (call-leaf vi_model_ptr m 672 672))
+    (let* ((s i64 (ptr-load-u32 meta 24)) (rgb-in i64 (call-leaf vi_role m 3)) (emb i64 (call-leaf vi_role m 5))
+           (ws-size i64 (call-leaf vi_model_u64 m 960)) (edge i64 4096) (gap i64 0) (cap i64 9223372036854775807)
+           (n i64 (if (< len 0) 9223372036854775807 len)))
+      (field-put! VisImage m c 0 (ptr-addr m))
+      (field-put! VisImage rgb c 0 (ptr-addr rgb_ptr))
+      (field-put! VisImage len c 0 n)
+      (let ((st i64 (offsetof VisImage st)))
+        (field-put! VisResize arch c st (ptr-load-u32 meta 1))
+        (field-put! VisResize s c st s)
+        (field-put! VisResize w c st (bit-and w 0xffffffff))
+        (field-put! VisResize h c st (bit-and h 0xffffffff))
+        (field-put! VisResize stride c st (bit-and stride 0xffffffff))
+        (field-put! VisResize min c st 0)
+        (field-put! VisResize pad c st 0)
+        (field-put! VisResize pad1 c st 0))
+      (field-put! VisImage ws c 0 (+ (call-leaf vi_model_ptr m 2160 2128) (call-leaf vi_model_u64 m 952)))
+      (field-put! VisImage rgb_in c 0 rgb-in)
+      (field-put! VisImage emb c 0 emb)
+      (field-put! VisImage ws_size c 0 ws-size)
+      (field-put! VisImage emb_size c 0
+        (call-leaf vi_model_u64 m (+ (if (= (sizeof VisWord) 8) 2288 2192) 40)))
+      (field-put! VisImage dim c 0 (ptr-load-u32 meta 25))
+      (field-put! VisImage n c 0 (* 3 (* s s)))
+      (if (= (sizeof VisWord) 4)
+        (let ((max-input i64 (call-leaf vi_model_u32 m 3636 3512)) (in i64 (call-leaf vi_model_ptr m 3624 3504)))
+          (set! edge (if (= max-input 0) 2048 max-input))
+          (set! cap (call-leaf vi_model_u32 m 3632 3508))
+          (set! gap (if (= in 0) -1 (- (ptr-addr rgb_ptr) in)))))
+      (return (call-leaf ampk_vis_admit
+                (if (and (= (ptr-load-u32 meta 0) 4) (!= (call-leaf vi_model_u32 m 2468 2352) 0)
+                         (!= rgb-in 0) (!= emb 0) (!= ws-size 0)) 1 0)
+                (if (= outputs 0) 0 w) h edge (if (ptr-null? rgb_ptr) 0 stride) n gap cap)))))
+
+;; How IMAGE_ENCODE runs one record: 1 PATCH_EMBED, 2 the attention probe of POOL mode 2, 3 a vision leaf
+;; operator, and 0 an operator shared with speech. A leaf operator's spans go in args, because C must form
+;; its slices: input, class token and output with their lengths, the strides, META and Region 4. The leaf
+;; checks the rows it needs against the room of its operands. One dense output has at most 2^28 floats, and
+;; the strided rows of CLS_PREPEND more.
+(def ampk_vis_action ((m (ptr u32)) (o (ptr u32)) (v (ptr u64)) (args (ptr u64 mut))) -> i64
+  (let ((op i64 (bit-and (ptr-load-u32 o 0) 0xffff)))
+    (cond ((= op 31) (return 1))
+          ((and (= op 33) (= (ptr-load-u32 o 8) 2)) (return 2))
+          ((< op 30) (return 0)))
+    (let* ((y i64 (if (= op 32) 8 4)) (outs i64 (shr (ptr-load-u64 v (+ y 1)) 2)))
+      (ptr-put-u64! args 0 (ptr-load-u64 v 0))
+      (ptr-put-u64! args 1 (ptr-load-u64 v 1))
+      (ptr-put-u64! args 2 (ptr-load-u32 o 8))
+      (ptr-put-u64! args 3 (ptr-load-u64 v 4))
+      (ptr-put-u64! args 4 (ptr-load-u64 v 5))
+      (ptr-put-u64! args 5 (ptr-load-u64 v y))
+      (ptr-put-u64! args 6 (if (and (!= op 32) (> outs 268435456)) 268435456 outs))
+      (ptr-put-u64! args 7 (ptr-load-u64 v 2))
+      (ptr-put-u64! args 8 (ptr-load-u64 v (+ y 2)))
+      (ptr-put-u64! args 9 (call-leaf vi_model_ptr m 672 672))
+      (ptr-put-u64! args 10 (call-leaf vi_model_ptr m 2160 2128))
+      (return 3))))
+
+;; Store pointer number k of a Tile, after its 56-byte header.
+(def- vi_place ((tile (ptr u64 mut)) (k i64) (addr i64)) -> i64
+  (if (= (sizeof VisWord) 4)
+    (let-mv ((slot (ptr u32)) (_s i64)) (call-leaf vi_ints (ptr-addr tile))
+      (let-mv ((mut (ptr u32 mut)) (_m i64)) (call-leaf vi_mut_ints (ptr-addr slot))
+        (ptr-put-u32! mut (+ 14 k) (bit-and addr 0xffffffff))))
+    (ptr-put-u64! tile (+ 7 k) addr))
+  (return 0))
+(def- vi_mut_ints ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+
+;; Gather the next batch of up to 32 patches into the larger of the vision workspace and one thread's
+;; scratch, and fill the Tile that the pool multiplies. The result is the pool's work items, 0 when every
+;; patch is done, or -8 when no patch fits or a gather fails. Open has already validated the image and
+;; patch sizes, and the scratch division stays total in internal callers too.
+(def ampk_vis_patch ((p (ptr u64 mut)) (tile (ptr u64 mut)) (m (ptr u32)) (o (ptr u32)) (v (ptr u64))
+                     (img (slice f32)) (r4 (slice f32 mut))) -> i64
+  (let-mv ((meta (ptr u32)) (_m i64)) (call-leaf vi_ints (call-leaf vi_model_ptr m 672 672))
+    (let* ((s i64 (ptr-load-u32 meta 24)) (ps i64 (ptr-load-u32 meta 39)) (n i64 (ptr-load-u32 o 8))
+           (k i64 (* 3 (* ps ps))) (ws-size i64 (call-leaf vi_model_u64 m 960))
+           (scratch i64 (call-leaf vi_model_u64 m 792)) (ws i64 (if (u> ws-size scratch) 1 0))
+           (off i64 (if (= ws 0) 0 (call-leaf vi_model_u64 m 952)))
+           (cap i64 (if (= k 0) 0 (udiv (if (= ws 0) scratch ws-size) (* 4 k))))
+           (at i64 (ptr-load-u64 p 0)) (outs i64 (ptr-load-u32 meta 11)))
+      (if (= cap 0) (return -8))
+      (if (u>= at n) (return 0))
+      (if (or (< (len img) (* 3 (* s s))) (u> (+ off (* 4 (* (if (u> cap 32) 32 cap) k))) (shl (len r4) 2)))
+        (return -8))
+      (let ((rows i64 (if (u> cap 32) 32 cap)) (j i64 0) (base i64 (+ (call-leaf vi_model_ptr m 2160 2128) off)))
+        (if (u> rows (- n at)) (set! rows (- n at)))
+        (ptr-put-u64! tile 4 (shl rows 32))
+        (ptr-put-u64! tile 5 (bit-or outs (shl k 32)))
+        (ptr-put-u64! tile 6 0)
+        (call-leaf vi_place tile 0 (ptr-load-u64 v 4))
+        (call-leaf vi_place tile 1 (if (= (bit-and (shr (ptr-load-u32 o 0) 16) 4) 0) 0 (ptr-load-u64 v 12)))
+        (while (< j rows)
+          (call-leaf vi_place tile (+ 2 j) (+ base (* 4 (* j k))))
+          (call-leaf vi_place tile (+ 34 j) (+ (ptr-load-u64 v 8) (* (+ at j) (ptr-load-u64 v 10))))
+          (if (= (call-leaf vi_gather img r4 (+ (shr off 2) (* j k)) s ps (+ at j)) 0) (return -8))
+          (set! j (+ j 1)))
+        (ptr-put-u64! p 0 (+ at rows))
+        (return (shr (+ outs 3) 2))))))

@@ -14,7 +14,7 @@
 ;;; uninstrumented compiled leaf code faults at once. No compiler sanitizer could see inside those
 ;;; objects. At least one accepted call in each pass hands over the full declared slice for the sampler
 ;;; logits, mask, history, scratch and parameters, the xxh64 state and update data, and the run prefix,
-;;; sizes and model; the raw output, error, text and meta pointers get exact mappings too. The one
+;;; sizes, layout and model; the raw output, error, text and meta pointers get exact mappings too. The one
 ;;; exception is the xxh64 update layout, whose lanes and body are interior slices of the state. Their
 ;;; trailing guard therefore covers the full 80-byte state, not the interior lanes or body slice end.
 
@@ -29,7 +29,8 @@
 (extern-c c-xxh-final "ampk_xxh64_e11_final" ((s c-ptr) (slen i64)) -> u64)
 (extern-c c-vis-ws "ampk_open_vis_ws" ((s i64)) -> i64)
 (extern-c c-run-sizes "ampk_run_sizes"
-  ((pi c-ptr) (pi-len i64) (out c-ptr) (out-len i64) (region0 i64) (stack i64)) -> i64)
+  ((pi c-ptr) (pi-len i64) (out c-ptr) (out-len i64) (lay c-ptr) (lay-len i64) (region0 i64) (stack i64)
+   (scratch i64) (work i64)) -> i64)
 (extern-c c-run-reset "ampk_run_reset" ((m c-ptr) (m-len i64) (keep i64)) -> i64)
 
 ;; Exact zeroed bytes from rt_io.aln: flush before a trailing guard page (lead 0), or flush after a
@@ -57,6 +58,13 @@
 
 ;; Meta prefix: AMPK_META_PREFIX_BYTES, since ampk_run_sizes reads meta words up to index 41.
 (def- adv-meta-bytes () -> i64 512)
+
+;; ampk_layout on LP64, which ampk_run_sizes clears to its last byte.
+(def- adv-layout-bytes () -> i64 296)
+
+;; Whether every byte from i to n is zero.
+(def- adv-zero-p ((p int) (n i64) (i i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 0) (adv-zero-p p n (fx+ i 1)))))
 
 ;; The order of sample_texts in ampk_run.c.
 (def- adv-texts () -> str
@@ -243,10 +251,10 @@
 ;; The same prefix under a text meta, kind 1, whose edge word at 96 still holds 224. The caller hands
 ;; ampk_run_sizes zeroed size words, and the vision workspace word has to stay 0 here; without the
 ;; kind-4 gate the leaf would size a 130432-byte workspace for a model that has no images.
-(def- fam-vis-text ((pi int) (meta int) (out int)) -> bool (!io !ffi)
+(def- fam-vis-text ((pi int) (meta int) (out int) (lay int)) -> bool (!io !ffi)
   (ffi-write-u64 out 80 0)
   (ffi-write-i32 meta 0 1)
-  (let ((r (c-run-sizes pi 576 out 104 424242 31337)))
+  (let ((r (c-run-sizes pi 576 out 104 lay (adv-layout-bytes) 424242 31337 5150 6160)))
     (if (and (fx= r 1) (fx= (ffi-read-i64 out 80) 0))
       t
       (progn (print-err (cat "[FAIL] adv run vis-ws: text meta sizes rc=" (str r)
@@ -254,8 +262,9 @@
 
 ;; Exact vision workspace sizes, including the km >= 5 clamp edge at 8192 (k = 3 clamps to 5,
 ;; which kills both the 4-tap and the 6-tap mutants), plus both sides of the kind-4 gate.
-(def- fam-vis ((pi int) (meta int) (out int)) -> bool (!io !ffi)
+(def- fam-vis ((pi int) (meta int) (out int) (lay int)) -> bool (!io !ffi)
   (adv-start "run vision workspace sizes")
+  (ffi-memset lay 165 (adv-layout-bytes))
   (ffi-write-u64 pi 8 0)
   (ffi-write-ptr pi 568 meta)
   (ffi-write-i32 meta 0 4)
@@ -267,18 +276,21 @@
         (ok4 (fx= (c-vis-ws 224) 130432))
         (ok5 (fx= (c-vis-ws 4000) 184384))
         (ok6 (fx= (c-vis-ws 8192) 364608))
-        (r (c-run-sizes pi 576 out 104 424242 31337))
+        (r (c-run-sizes pi 576 out 104 lay (adv-layout-bytes) 424242 31337 5150 6160))
         (vis (ffi-read-i64 out 80))
         (ok7 (fx= r 1))
         (ok8 (fx= vis 130432))
         (ok9 (fx= (ffi-read-i64 out 48) 424242))
-        (ok10 (fx= (ffi-read-i64 out 96) 31337)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10)
-      (fam-vis-text pi meta out)
+        (ok10 (fx= (ffi-read-i64 out 96) 31337))
+        (ok11 (and (fx= (ffi-read-i64 out 56) 5150) (fx= (ffi-read-i64 out 64) 6160)))
+        (ok12 (adv-zero-p lay (adv-layout-bytes) 0)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12)
+      (fam-vis-text pi meta out lay)
       (progn
         (print-err (cat "[FAIL] adv run vis-ws: s0 " (str (c-vis-ws 0)) " s1 " (str (c-vis-ws 1)) " s224 "
                         (str (c-vis-ws 224)) " s4000 " (str (c-vis-ws 4000)) " s8192 " (str (c-vis-ws 8192))
-                        " sizes " (str vis)))
+                        " sizes " (str vis) " scratch " (str (ffi-read-i64 out 56)) " work "
+                        (str (ffi-read-i64 out 64)) " layout cleared " (str ok12)))
         nil))))
 
 ;; One family's exit code, printing its PASS line only in the pass that reports. Both guard passes run
@@ -328,9 +340,9 @@
                    "states refused, trailing guard covers the full 80-byte state, not interior slices")))
 
 ;; Step 5: exact vision workspace sizes, and none for a text meta. The accepted sizes call hands the
-;; leaf the whole 576-byte prefix and 104-byte output, with an exact 512-byte meta behind the pointer.
-(def- adv-step5 ((pi int) (meta int) (sizes int) (show i64)) -> i64 (!io !ffi)
-  (adv-result (fam-vis pi meta sizes) show "[PASS] adv run vis-ws: exact vision workspace sizes, none for a text meta"))
+;; leaf the whole 576-byte prefix, 104-byte output and 296-byte layout, with an exact 512-byte meta behind the pointer.
+(def- adv-step5 ((pi int) (meta int) (sizes int) (lay int) (show i64)) -> i64 (!io !ffi)
+  (adv-result (fam-vis pi meta sizes lay) show "[PASS] adv run vis-ws: exact vision workspace sizes, none for a text meta"))
 
 ;; Reset on a text model clears the grammar caches with the valid word raised at wpg+16 (3572+16 on
 ;; LP64, as mlm_abi pins), and clears state with committed_pos at 0. Every cleared word starts from a
@@ -371,18 +383,18 @@
          (err (adv-alloc 16 lead)) (txt (adv-alloc txt-n lead)) (xxh (adv-alloc 80 lead))
          (d5 (adv-alloc 5 lead)) (d8 (adv-alloc 8 lead)) (hb (adv-alloc 8 lead))
          (pi (adv-alloc 576 lead)) (meta (adv-alloc (adv-meta-bytes) lead))
-         (sizes (adv-alloc 104 lead)) (model (adv-alloc 3792 lead))
+         (sizes (adv-alloc 104 lead)) (model (adv-alloc 3792 lead)) (lay (adv-alloc (adv-layout-bytes) lead))
          (ps (list (cons lg (adv-logit-bytes)) (cons msk 1) (cons hist 4) (cons sc (adv-scratch-bytes))
                    (cons s 48) (cons out 4) (cons err 16) (cons txt txt-n) (cons xxh 80) (cons d5 5)
                    (cons d8 8) (cons hb 8) (cons pi 576) (cons meta (adv-meta-bytes)) (cons sizes 104)
-                   (cons model 3792))))
+                   (cons model 3792) (cons lay (adv-layout-bytes)))))
     (if (not (adv-alloc-ok ps))
       (progn (adv-free-all ps lead) (print-err "[FAIL] adv alloc: guard-page mapping failed") 100)
       (progn
         (ffi-write-bytes txt txt-n (adv-texts))
         (let* ((f1 (adv-step1 lg msk sc s out err txt show)) (f2 (adv-step2 lg sc s out err txt show))
                (f3 (adv-step3 lg msk hist sc s out err txt show)) (f4 (adv-step4 xxh d5 d8 hb show))
-               (f5 (adv-step5 pi meta sizes show)) (f6 (adv-step6 model meta show)))
+               (f5 (adv-step5 pi meta sizes lay show)) (f6 (adv-step6 model meta show)))
           (adv-free-all ps lead)
           (fx+ (fx+ f1 f2) (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))))
 

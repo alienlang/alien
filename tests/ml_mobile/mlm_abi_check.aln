@@ -171,7 +171,7 @@
                      "logit_mask=role_ptr[13] role_size encoder_kv_size=role_size[8] vad_state_size=role_size[9] "
                      "vad_stage_size=role_size[10] tier record_sp step_first_op step_op_count audio_first_op audio_op_count "
                      "vad_first_op vad_op_count image_first_op image_op_count enc_state wm "
-                     "wpg wpg_tent wasm_ingress_ptr ffi_emb_dim metal_ctx metal_active metal_stats"))))
+                     "wpg wpg_tent wasm_ingress_ptr ffi_emb_dim metal_ctx metal_active metal_stats metal_exec_step metal_sample_argmax"))))
 
   ;; Read the ampk_model section of Clang's record layout. Direct and nested fields have 3 and 5 spaces after "|".
   (def- model-offsets ((lines (list str)) (active bool) (parent str) (acc (list (pair str i64)))) -> (list (pair str i64))

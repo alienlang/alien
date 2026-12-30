@@ -293,7 +293,7 @@
       (cond
         ((not (fx= (wasm-object-simd (append objs plain) 0) 0)) (print-err "[FAIL] scalar object audit") 1)
         ((or (null r) (not (fx= (at r 2) 0)) (not (fx= (at r 1) vectors)))
-         (print-err "[FAIL] scalar dispatch full link: invalid, relaxed or SIMD not accounted for by FP leaves") 1)
+         (print-err (cat "[FAIL] scalar dispatch full link: invalid, relaxed or SIMD not accounted for by FP leaves (linked=" (str (if (null r) -1 (at r 1))) ", leaves=" (str vectors) ", relaxed=" (str (if (null r) -1 (at r 2))) ")")) 1)
         ((not (fx= (at link 0) 0)) (print-err (cat "[FAIL] scalar isolation link: " (at link 2))) 1)
         (t (print (cat "[PASS] scalar dispatch full link: shared FP SIMD=" (str (at r 1)) ", relaxed=0"))
            (audit-wasm-opcodes scalar nil nil "scalar (shared vector leaves imported)")))))
