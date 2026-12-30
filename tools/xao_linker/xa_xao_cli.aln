@@ -10,8 +10,8 @@
     (bytes-concat (reverse acc))
     (let ((b (at s i)))
       (xal-hex-encode-loop s (fx+ i 1) n
-        (cons (xalj-hex-nibble (fxand b 15))
-          (cons (xalj-hex-nibble (fxand (fxshr b 4) 15)) acc))))))
+        (cons (xadj-hex-nibble (fxand b 15))
+          (cons (xadj-hex-nibble (fxand (fxshr b 4) 15)) acc))))))
 
 ;; True when `s` contains any ASCII control byte (< 32 or DEL) unsafe in `--debug-prefix-map`.
 (def- xal-dbg-ctrl-p ((s str) (i i64) (n i64)) -> bool
@@ -182,88 +182,9 @@
          (xal-parse-cli (cdr rem) (put o1 9 (cat (at o1 9) "+linkxao:" (xal-hex-encode-loop (car rem) 0 (len (car rem)) nil)))))))
     (t (values nil (cat "Unknown argument: " flag)))))
 
-;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
-(def xalj-hex-nibble ((v i64)) -> str
-  (if (fx< v 10)
-    (bytes-byte (fx+ 48 v))
-    (bytes-byte (fx+ 87 v))))
-
-;; Escape a special or invalid byte into its JSON string escape sequence.
-(def xalj-json-esc-char ((cc i64)) -> str
-  (cond
-    ((fx= cc 92) "\\\\")
-    ((fx= cc 34) "\\\"")
-    ((fx= cc 10) "\\n")
-    ((fx= cc 13) "\\r")
-    ((fx= cc 9) "\\t")
-    (t (cat "\\u00"
-            (xalj-hex-nibble (fxand (fxshr cc 4) 15))
-            (xalj-hex-nibble (fxand cc 15))))))
-
-;; Check whether byte i is in bounds and within the UTF-8 continuation range [lo, hi].
-(def xalj-cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-  (and (fx< i n)
-       (fx>= (at s i) lo)
-       (fx<= (at s i) hi)))
-
-;; Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
-;; byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
-;; surrogate, > U+10FFFF, truncated, lone continuation).
-(def xalj-utf8-len ((s str) (i i64) (n i64)) -> i64
-  (let ((c (at s i)))
-    (cond
-      ((and (fx>= c 194) (fx<= c 223))
-       (if (xalj-cont-at-p s (fx+ i 1) n 128 191) 2 0))
-      ((fx= c 224)
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 160 191)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((fx= c 237)
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 159)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((and (fx>= c 225) (fx<= c 239))
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 191)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((fx= c 240)
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 144 191)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)
-                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      ((fx= c 244)
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 143)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)
-                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      ((and (fx>= c 241) (fx<= c 243))
-       (if (and (xalj-cont-at-p s (fx+ i 1) n 128 191)
-                (xalj-cont-at-p s (fx+ i 2) n 128 191)
-                (xalj-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      (t 0))))
-
-;; Valid UTF-8 passes through unchanged; every byte of an invalid sequence
-;; becomes \u00XX; quote, backslash and controls are escaped.
-(def xalj-json-esc-loop ((s str) (i i64) (n i64) (seg i64) (acc xal-StrList)) -> str
-  (if (fx>= i n)
-    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-      (bytes-concat (reverse acc2)))
-    (let ((cc (at s i)))
-      (if (fx< cc 128)
-        (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32))
-          (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-            (xalj-json-esc-loop s (fx+ i 1) n (fx+ i 1)
-              (cons (xalj-json-esc-char cc) acc2)))
-          (xalj-json-esc-loop s (fx+ i 1) n seg acc))
-        (let ((ul (xalj-utf8-len s i n)))
-          (if (fx> ul 0)
-            (xalj-json-esc-loop s (fx+ i ul) n seg acc)
-            (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-              (xalj-json-esc-loop s (fx+ i 1) n (fx+ i 1)
-                (cons (xalj-json-esc-char cc) acc2)))))))))
-
-;; Wrapper delegating JSON string escaping to the UTF-8-aware xalj-json-esc-loop.
-(def xal-json-esc-loop ((s str) (i i64) (n i64) (acc xal-StrList)) -> str
-  (xalj-json-esc-loop s i n i acc))
-
 ;; Format a string as a double-quoted JSON string literal.
 (def xal-json-str ((s str)) -> str
-  (bytes-concat (list "\"" (xal-json-esc-loop s 0 (len s) nil) "\"")))
+  (bytes-concat (list "\"" (xadj-json-esc-loop s 0 (len s) 0 nil) "\"")))
 
 ;; Format a Lisp boolean as JSON 'true' or 'false'.
 (def xal-json-bool ((b bool)) -> str (if b "true" "false"))

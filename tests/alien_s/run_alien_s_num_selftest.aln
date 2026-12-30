@@ -83,6 +83,7 @@
         "lib/devtools/import_scan.aln"
         "lib/devtools_mods/diag_json.aln"
         "tools/common/xa_make_scan.aln"
+        "tools/common/xa_diag_json_escape.aln"
         "tools/alien_cli/xa_cli_core.aln"
         "tools/alien_cli/xa_cli_freestanding.aln"
         "tools/alien_cli/xa_cli_warn_unreach.aln"

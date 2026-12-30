@@ -140,81 +140,6 @@
 
 ;; JSON & Error Diagnostics Helpers (100% tail-recursive)
 
-;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
-(def xac-hex-nibble ((v i64)) -> str
-  (if (fx< v 10)
-    (bytes-byte (fx+ 48 v))
-    (bytes-byte (fx+ 87 v))))
-
-;; Escape a single special or invalid byte into its JSON string escape sequence.
-(def xac-json-esc-char ((cc i64)) -> str
-  (cond
-    ((fx= cc 92) "\\\\")
-    ((fx= cc 34) "\\\"")
-    ((fx= cc 10) "\\n")
-    ((fx= cc 13) "\\r")
-    ((fx= cc 9) "\\t")
-    (t (cat "\\u00"
-            (xac-hex-nibble (fxand (fxshr cc 4) 15))
-            (xac-hex-nibble (fxand cc 15))))))
-
-;; Check whether the byte at index i is in bounds and within the UTF-8 continuation range [lo, hi].
-(def xac-cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-  (and (fx< i n)
-       (fx>= (at s i) lo)
-       (fx<= (at s i) hi)))
-
-;; Length (2..4) of the strictly valid UTF-8 sequence starting at i whose lead
-;; byte is >= 128, or 0 when the bytes there are not valid UTF-8 (overlong,
-;; surrogate, > U+10FFFF, truncated, lone continuation).
-(def xac-utf8-len ((s str) (i i64) (n i64)) -> i64
-  (let ((c (at s i)))
-    (cond
-      ((and (fx>= c 194) (fx<= c 223))
-       (if (xac-cont-at-p s (fx+ i 1) n 128 191) 2 0))
-      ((fx= c 224)
-       (if (and (xac-cont-at-p s (fx+ i 1) n 160 191)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((fx= c 237)
-       (if (and (xac-cont-at-p s (fx+ i 1) n 128 159)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((and (fx>= c 225) (fx<= c 239))
-       (if (and (xac-cont-at-p s (fx+ i 1) n 128 191)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)) 3 0))
-      ((fx= c 240)
-       (if (and (xac-cont-at-p s (fx+ i 1) n 144 191)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)
-                (xac-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      ((fx= c 244)
-       (if (and (xac-cont-at-p s (fx+ i 1) n 128 143)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)
-                (xac-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      ((and (fx>= c 241) (fx<= c 243))
-       (if (and (xac-cont-at-p s (fx+ i 1) n 128 191)
-                (xac-cont-at-p s (fx+ i 2) n 128 191)
-                (xac-cont-at-p s (fx+ i 3) n 128 191)) 4 0))
-      (t 0))))
-
-;; Valid UTF-8 passes through unchanged; every byte of an invalid sequence
-;; becomes \u00XX; quote, backslash and controls are escaped.
-(def xac-json-esc-loop ((s str) (i i64) (n i64) (seg i64) (acc xac-StrList)) -> str
-  (if (fx>= i n)
-    (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-      (bytes-concat (reverse acc2)))
-    (let ((cc (at s i)))
-      (if (fx< cc 128)
-        (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32))
-          (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-            (xac-json-esc-loop s (fx+ i 1) n (fx+ i 1)
-              (cons (xac-json-esc-char cc) acc2)))
-          (xac-json-esc-loop s (fx+ i 1) n seg acc))
-        (let ((ul (xac-utf8-len s i n)))
-          (if (fx> ul 0)
-            (xac-json-esc-loop s (fx+ i ul) n seg acc)
-            (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-              (xac-json-esc-loop s (fx+ i 1) n (fx+ i 1)
-                (cons (xac-json-esc-char cc) acc2)))))))))
-
 ;; Escape an arbitrary byte string for safe inclusion inside a JSON string literal.
 (def xac-json-esc ((s any)) -> str
   (if (null s)
@@ -222,7 +147,7 @@
     (let ((n (len s)))
       (if (fx= n 0)
         ""
-        (xac-json-esc-loop s 0 n 0 nil)))))
+        (xadj-json-esc-loop s 0 n 0 nil)))))
 
 ;; Wrap a JSON-escaped string in double quotes.
 (def xac-json-str ((s any)) -> str
