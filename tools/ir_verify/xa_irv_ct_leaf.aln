@@ -2402,9 +2402,11 @@
         (xcl-print-all (at r 1))))
     (at r 0)))
 
-;; Audit symbol `e` named `nm`; a trampoline helper that the model cannot follow passes as a reviewed build.
+;; Audit symbol `e` named `nm` of a file; a trampoline helper that the model cannot follow passes as a reviewed build. Every ELF
+;; audit comes through here, by name, from a stock slow shim and below one, so this is where a catch helper is tied to the error
+;; setter of its file.
 (def- xcl-audit-helper ((s str) e (arch str) (nm str) pol asym syms relas (et-rel bool) (sh i64) asym-all (mode sym))
-  (let ((r (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm pol asym relas sh)))
+  (let ((r (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm (xcl-shim-with-err-setter pol syms) asym relas sh)))
     (if (and (not (at r 0)) (fx>= (at pol 0) 7) (xcl-tramp-reviewed-p s syms relas et-rel asym-all nm mode)) (vec t nil (at r 2) 0 (at r 4)) r)))
 
 ;; Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
@@ -2430,25 +2432,28 @@
            (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1 emap smap asym-all mode)))))))
 
 ;; Audit each name of names found in syms; missing names fail when required.
-;; On `ET_REL`, `asym-all` is the single-pass prebuilt `shndx -> (addr -> nm | 'dup)` map (`O(1)` lookup per symbol).
-(def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64) emap smap asym-all) -> (pair bool i64) !io
+;; On `ET_REL`, `asym-all` is the single-pass prebuilt `shndx -> (addr -> nm | 'dup)` map (`O(1)` lookup per symbol). `otel` is
+;; -1 until the first slow shim of the file, then whether its entry helper is a reviewed `--otel` build, as 0 or 1: that helper
+;; does not depend on the shim, so decoding and hashing it once per file gives every shim the answer it would get on its own.
+(def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64) emap smap asym-all (otel i64)) -> (pair bool i64) !io
   (if (null names)
     (cons ok cnt)
     (let* ((nm (car names))
            (e (get syms (car names))))
       (cond
-        ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms relas et-rel (cdr names) req nil cnt emap smap asym-all))
-                    (xcl-run-syms s arch syms relas et-rel (cdr names) req ok cnt emap smap asym-all)))
+        ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms relas et-rel (cdr names) req nil cnt emap smap asym-all otel))
+                    (xcl-run-syms s arch syms relas et-rel (cdr names) req ok cnt emap smap asym-all otel)))
         ((eq e 'dup) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": duplicate executable symbol definitions"))
-                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
+                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all otel)))
         ((eq e 'bad) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol failed executable PT_LOAD/section validation"))
-                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
+                       (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all otel)))
         (t
          (let* ((p0 (let ((p (xcl-policy-with arch nm emap smap))) (if (null p) (vec 2 0) p)))
                 (slow (and (equal arch "aarch64") (fx= (at p0 0) 6)))
-                (otel (and slow (xcl-tramp-otel-p s syms relas et-rel asym-all)))
-                (pol (if otel (xcl-shim-with-sb-size p0 168) p0))
-                (mode (cond (otel 'otel) (slow 'plain) (t 'none)))
+                (otel1 (if (and slow (fx< otel 0)) (if (xcl-tramp-otel-p s syms relas et-rel asym-all) 1 0) otel))
+                (otel-p (and slow (fx= otel1 1)))
+                (pol (if otel-p (xcl-shim-with-sb-size p0 168) p0))
+                (mode (cond (otel-p 'otel) (slow 'plain) (t 'none)))
                 (shndx (if (fx> (len e) 3) (at e 3) -1))
                 (asym (if et-rel (get-or asym-all shndx (map)) asym-all))
                 (r0 (xcl-audit-helper s e arch nm pol asym syms relas et-rel shndx asym-all 'any))
@@ -2460,7 +2465,7 @@
                      (xcl-tramp-errs s syms relas et-rel asym-all (nth 0 (at pol 2)) (xcl-shim-nargs pol)))
                     (t nil)))
                 (r (if (null herrs) r0 (vec nil (xav-append-fast (at r0 1) herrs) (at r0 2) (at r0 3)))))
-           (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all)))))))
+           (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all otel1)))))))
 
 ;; --ct-leaf <elf>: audit every known leaf and discovered guarded ZC crypto shim present (and every --leaf name,
 ;; which must be present). True on success.
@@ -2483,8 +2488,8 @@
                  (asym-arg (cond (et-rel sec-asym) ((null envp) asym-all) (t (put asym-all "envp" envp))))
                  (r (if (null want)
                       (xcl-run-syms s arch syms relas et-rel
-                        (xav-append-fast (xcl-known-leaves arch) dyn-names) nil t 0 emap smap asym-arg)
-                      (xcl-run-syms s arch syms relas et-rel want t t 0 emap smap asym-arg))))
+                        (xav-append-fast (xcl-known-leaves arch) dyn-names) nil t 0 emap smap asym-arg -1)
+                      (xcl-run-syms s arch syms relas et-rel want t t 0 emap smap asym-arg -1))))
             (print (cat "CT-LEAF SUMMARY " arch " " path ": " (str (cdr r)) " leaves audited, " (if (car r) "all pass" "FAIL")))
             (and (car r) (fx> (cdr r) 0))))))))
 

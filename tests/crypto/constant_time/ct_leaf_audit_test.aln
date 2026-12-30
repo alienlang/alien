@@ -2861,6 +2861,15 @@
           ((fx= (bytes-u32-at b o) (fx+ 2483027968 (fxand (fxshr (fx- to o) 2) 67108863))) o)
           (t (a64-bl-to b f to (fx+ j 1))))))
 
+;; `b` with the call of `rt_ffi_set_last_err_val_h` in helper `nm` pointed at the plain setter, or "" when the object does not
+;; hold that call or that setter. The ELF fields are those that the caller read from `b`.
+(def- a64-plain-setter ((b str) (sh i64) (sn i64) (so i64) (nm str)) -> str
+  (if (fx<= (len b) 64) ""
+    (let* ((plain (find-elf-sym b sh sn so "rt_ffi_set_last_err_val"))
+           (o (a64-bl-to b (find-elf-sym b sh sn so nm) (car (find-elf-sym b sh sn so "rt_ffi_set_last_err_val_h")) 0)))
+      (if (or (fx< o 0) (fx< (car plain) 0)) ""
+        (cat (sub b 0 o) (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car plain) o) 2) 67108863))) (sub b (fx+ o 4) (len b)))))))
+
 ;; One planted case: name, file offset, new bytes and the message to expect.
 (def- a64-row ((tag str) (o i64) (x str) (msg str)) -> (pair str (pair i64 (pair str str)))
   (cons tag (cons o (cons x msg))))
@@ -2963,7 +2972,9 @@
     (a64-plants ivf dir pre b cs (if os 5 2) f4)))
 
 ;; The guarded shim of a whole AArch64 object must pass for the pinned builds that GZ59 does not plant in, and when the program
-;; uses `ffi-handle-take` (`extra`), which makes the catch helpers call another runtime function.
+;; uses `ffi-handle-take` (`extra`), which makes the catch helpers call another runtime function. Such an object with the plain
+;; setter planted in a catch helper must be refused by the guarded shim and, except at -Os, by an audit of each catch helper by name
+;; too: the data-flow rules follow the plain -O1 and -O2 helpers, so the reviewed builds never get asked about them.
 (def- check-a64-build ((alien str) (ivf str) (dir str) (mode str) (flags (list str)) (extra str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (let* ((pre (cat "GZ59_a64_build_" mode)) (src (cat dir "/" pre ".aln")) (obj (cat dir "/" pre ".o"))
          (_w (write-file src
@@ -2975,13 +2986,16 @@
          (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "CT-LEAF PASS aarch64 xa_lf_fast_g_v6") (str-has (car ro) "all pass")) (cat pre " object passes: " (car bo) (car ro)) nil))
          (b (if (fx= (cdr bo) 0) (read-file obj) "")) (ok (fx> (len b) 64)) (sh (if ok (bytes-u64-at b 40) 0)) (sn (if ok (bytes-u16-at b 60) 0))
          (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0))
-         (fn (lambda ((nm str)) -> (pair i64 i64) (if ok (find-elf-sym b sh sn so nm) (cons -1 0))))
-         (h (funcall fn (if (equal (car flags) "-Os") "__xa_a64_tramp_catch_os" "__xa_a64_tramp_catch_r")))
-         (plain (funcall fn "rt_ffi_set_last_err_val")) (o (a64-bl-to b h (car (funcall fn "rt_ffi_set_last_err_val_h")) 0)))
+         (os (equal (car flags) "-Os"))
+         (pr (a64-plain-setter b sh sn so (if os "__xa_a64_tramp_catch_os" "__xa_a64_tramp_catch_r")))
+         (pf (if os "" (a64-plain-setter b sh sn so "__xa_a64_tramp_catch_f")))
+         (bad "unallowlisted call target rt_ffi_set_last_err_val"))
     (cond ((equal extra "") (cons f1 1))
-          ((or (fx< o 0) (fx< (car plain) 0)) (cons (cons (cat pre " setup failed") f1) 2))
-          (t (cons (run-elf-patch ivf dir (cat pre "_plain_setter") (cat (sub b 0 o) (bytes-u32 (fx+ 2483027968 (fxand (fxshr (fx- (car plain) o) 2) 67108863))) (sub b (fx+ o 4) (len b)))
-                     "xa_lf_fast_g_v6" "is not a reviewed build" (cat pre "_plain_setter") f1) 2)))))
+          ((or (equal pr "") (and (not os) (equal pf ""))) (cons (cons (cat pre " setup failed") f1) (if os 2 4)))
+          (os (cons (run-elf-patch ivf dir (cat pre "_plain_setter") pr "xa_lf_fast_g_v6" "is not a reviewed build" (cat pre "_plain_setter") f1) 2))
+          (t (cons (->> (run-elf-patch ivf dir (cat pre "_plain_setter") pr "xa_lf_fast_g_v6" "is not a reviewed build" (cat pre "_plain_setter") f1)
+                        (run-elf-patch ivf dir (cat pre "_catch_f_plain_setter") pf "__xa_a64_tramp_catch_f" bad (cat pre "_catch_f_plain_setter"))
+                        (run-elf-patch ivf dir (cat pre "_catch_r_plain_setter") pr "__xa_a64_tramp_catch_r" bad (cat pre "_catch_r_plain_setter"))) 4)))))
 
 ;; `b` with every instruction word `from` of function f, from word j on, changed to `to`.
 (def- a64-every ((b str) (f (pair i64 i64)) (from i64) (to i64) (j i64)) -> str
@@ -3090,6 +3104,26 @@
 ;; An export that takes a handle, beside the guarded one.
 (def- htake () -> str "(def h-take ((h int)) -> int !ffi (len (str (ffi-handle-take h))))\n(export-c \"h_take\" h-take ((h i64)) -> i64)\n")
 
+;; Stock slow shims of a -O2 object whose program also uses `ffi-handle-take` (`GZ61`). No guarded shim pins its helpers there, so
+;; the data-flow audit of a slow shim is the only thing between a catch helper and the plain setter. The whole object passes, and
+;; a slow shim is refused with the plain setter planted in either catch helper.
+(def- check-a64-stock-htake ((alien str) (ivf str) (repo str) (dir str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
+  (let* ((src (cat dir "/GZ61_stock_htake.aln")) (obj (cat dir "/GZ61_stock_htake.o"))
+         (_w (write-file src (cat (read-file (cat repo "/lib/secret_mods/crypto_cabi.aln")) (htake))))
+         (bo (run (list alien "--target" "aarch64-linux" "-O2" "--lib" "-g" "--strict-types" "--strict-c-abi" "--caps" "ffi" "--lib-dir" (cat repo "/lib")
+                        "--file" src "--out-obj" obj)))
+         (ro (run (list ivf "--ct-leaf" obj)))
+         (f1 (chk (and (fx= (cdr bo) 0) (fx= (cdr ro) 0) (str-has (car ro) "CT-LEAF PASS aarch64 xa_lf_slow_alien_sha256") (str-has (car ro) "all pass"))
+                  (cat "GZ61_stock_htake object passes: " (car bo) (car ro)) nil))
+         (b (if (fx= (cdr bo) 0) (read-file obj) "")) (ok (fx> (len b) 64)) (sh (if ok (bytes-u64-at b 40) 0)) (sn (if ok (bytes-u16-at b 60) 0))
+         (so (if ok (bytes-u64-at b (fx+ (fx+ sh (fx* (bytes-u16-at b 62) 64)) 24)) 0))
+         (pf (a64-plain-setter b sh sn so "__xa_a64_tramp_catch_f")) (pr (a64-plain-setter b sh sn so "__xa_a64_tramp_catch_r")))
+    (if (or (equal pf "") (equal pr "")) (cons (cons "GZ61_stock_htake setup failed" f1) 3)
+      (cons (->> (run-elf-patch ivf dir "GZ61_stock_catch_f_plain_setter" pf "xa_lf_slow_alien_sha256"
+                   "called helper __xa_a64_tramp_catch_f failed helper verification" "GZ61_stock_catch_f_plain_setter" f1)
+                 (run-elf-patch ivf dir "GZ61_stock_catch_r_plain_setter" pr "xa_lf_slow_alien_sha256"
+                   "called helper __xa_a64_tramp_catch_r failed helper verification" "GZ61_stock_catch_r_plain_setter")) 3))))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir "ct_leaf.XXXXXX" "ct_leaf_audit_test: failed to create temporary directory"
@@ -3117,8 +3151,9 @@
               (check-a64-tramp alien ivf dir "os_lse" (list "-Os" "--a64-lse")) (check-a64-tramp alien ivf dir "os_otel" (list "-Os" "--otel"))
               (check-a64-build alien ivf dir "o2_lse" (list "-O2" "--a64-lse") "") (check-a64-build alien ivf dir "os" (list "-Os") "")
               (check-a64-build alien ivf dir "os_otel_lse" (list "-Os" "--otel" "--a64-lse") "")
-              (check-a64-build alien ivf dir "o2_htake" (list "-O2") (htake)) (check-a64-build alien ivf dir "os_otel_htake" (list "-Os" "--otel") (htake))
-              (check-a64-stock-otel alien ivf repo dir)
+              (check-a64-build alien ivf dir "o2_htake" (list "-O2") (htake)) (check-a64-build alien ivf dir "o2_lse_htake" (list "-O2" "--a64-lse") (htake))
+              (check-a64-build alien ivf dir "o1_otel_lse_htake" (list "-O1" "--otel" "--a64-lse") (htake)) (check-a64-build alien ivf dir "os_otel_htake" (list "-Os" "--otel") (htake))
+              (check-a64-stock-otel alien ivf repo dir) (check-a64-stock-htake alien ivf repo dir)
               (check-outlined-swap alien ivf dir "gs" (list "--lib-tc=gs")) (check-outlined-swap alien ivf dir "r15" (list "--lib-tc=r15"))
               (check-hex ivf "x86-64" (x64-cases) nil 0)
               (check-hex ivf "x86-64" (x64-shim-hardening-cases) nil 0)

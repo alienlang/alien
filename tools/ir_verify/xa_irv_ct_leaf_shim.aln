@@ -1872,6 +1872,17 @@
        -3)
       (t -1))))
 
+;; Policy `pol` tied to the audited file, whose symbols are `syms`. A catch helper gets, as the sixth field, the one error
+;; setter that it may call: `rt_ffi_set_last_err_val_h` when the file has that symbol, for `ffi-handle-take`, and
+;; `rt_ffi_set_last_err_val` when it does not. The reviewed builds read the same fact from `syms` (`xcl-tramp-callee`), and a
+;; duplicate or invalid `_h` symbol is in `syms` too, so both paths refuse the plain setter there. The data-flow rules already
+;; require the cleanup call at every return, so allowlisting one setter is what requires a catch helper to call that one.
+(def xcl-shim-with-err-setter (pol syms)
+  (if (and (fx= (at pol 0) 8) (fx> (len pol) 2) (or (eq (at pol 2) 'catch-f) (eq (at pol 2) 'catch-r)))
+    (vec 8 (at pol 1) (at pol 2) nil 152
+      (if (not (null (get syms "rt_ffi_set_last_err_val_h"))) "rt_ffi_set_last_err_val_h" "rt_ffi_set_last_err_val"))
+    pol))
+
 ;; Check whether a direct `call`/`bl` to symbol `tnm` is exact-allowlisted for `pol`, returning its summary tag or nil.
 ;; Distinguishes AEAD `*_open` exports (`'export-open`), register-arg `<= 6` guarded ZC calls (`'rt-zc-reg`),
 ;; packed-ctx `> 6` ZC calls (`'rt-zc`), integer unboxing (`'ffi-unbox`), and AArch64 outlined helpers.
@@ -1889,7 +1900,8 @@
          (cond
            ((eq sub 'entry) nil)
            ((and (equal tnm "__xa_a64_tramp_tc_rest") (or (eq sub 'exit) (eq sub 'catch-r) (eq sub 'os))) 'tc-rest)
-           ((and (or (equal tnm "rt_ffi_set_last_err_val") (equal tnm "rt_ffi_set_last_err_val_h")) (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-err)
+           ;; Only the setter of the audited file; a policy that no file tied (`xcl-shim-with-err-setter`) allows neither.
+           ((and (fx> (len pol) 5) (equal tnm (at pol 5)) (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-err)
            ((and (equal tnm "rt_arena_unwind_to_depth") (or (eq sub 'catch-f) (eq sub 'catch-r))) 'cleanup-arena)
            ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
            ((and (equal tnm "rt_lib_exit_maybe_trim") (eq sub 'exit)) 'cleanup-trim)
