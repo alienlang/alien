@@ -6,7 +6,7 @@
   (import common_util :as cu)
   (import leaf_obj_audit :as oa)
   (import core_layout_header :as layout)
-  (export host-target probe-san without-readers check-readers join-paths layout-obj rec-obj stream-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr check-primitive-header need-run build-output)
+  (export host-target probe-san check-readers check-reader-storage join-paths layout-obj rec-obj stream-obj build-layout-leaf host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr check-primitive-header need-run build-output)
 
   ;; Preserve diagnostics and reject failed commands before returning output.
   (def need-run ((cmd (list str))) -> str (!io !exec)
@@ -314,47 +314,82 @@
     (let ((ast (need-run (append flags (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=am_prim_" "-x" "c" hdr)))))
       (check-primitive-types (read-file hdr) (s/split-lines ast) (primitive-types))))
 
-  ;; The legacy native C consumer spells the cursor and record pointers as size_t and AmBpOp. Normalize those two
-  ;; types only for the compatibility check, after pinning the actual emitted reader signatures.
-  (def- c-readers ((lines (list str))) -> (list str)
+  ;; The reader declarations in an emitted header, one to a line.
+  (def- reader-lines ((lines (list str))) -> (list str)
     (cond ((null lines) nil)
-          ((s/contains (car lines) " am_ambp_next_op")
-           (cons (s/replace-all (s/replace-all (car lines) "uint32_t *pos" "size_t *pos") "uint32_t *op" "AmBpOp *op")
-                 (c-readers (cdr lines))))
-          (t (c-readers (cdr lines)))))
+          ((s/contains (car lines) " am_ambp_next_op") (cons (car lines) (reader-lines (cdr lines))))
+          (t (reader-lines (cdr lines)))))
   ;; Keep the same target and macros, but let checked-header choose the preprocessing phase.
   (def- preprocess-flags ((flags (list str))) -> (list str)
     (cond ((null flags) nil)
           ((equal (car flags) "-fsyntax-only") (preprocess-flags (cdr flags)))
           (t (cons (car flags) (preprocess-flags (cdr flags))))))
 
-  ;; After the C runtime is retired the emitted header, not a second handwritten declaration, supplies the ABI.
-  (def check-readers ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs !fs-ro)
+  ;; True when one preprocessed emitted header declares exactly the two readers, with uint32_t * for both the
+  ;; cursor and the op. The storage check asks the header that also defines struct ambpop, so the declarations
+  ;; the migration guide gives a caller are matched against the prototypes they'll actually be passed to.
+  (def- reader-prototypes? ((text str)) -> bool
+    (and (= (len (reader-lines (s/split-lines text))) 2)
+         (layout/c-pin? text "int32_t am_ambp_next_op("
+           "int32_t am_ambp_next_op(const uint8_t *buf, size_t len, uint32_t *pos, uint32_t *op);")
+         (layout/c-pin? text "int32_t am_ambp_next_op_profile("
+           "int32_t am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len, uint32_t *pos, uint32_t *op);")))
+
+  ;; No C header declares the readers, so the emitted header, not a second handwritten declaration, supplies the ABI.
+  ;; It must also coexist with the production C consumer, on Wasm32 as well as native targets. The callers already
+  ;; compile that consumer with the emitted header first, so this puts am_runtime.h first instead.
+  (def check-readers ((flags (list str)) (root str) (hdr str)) -> str (!io !exec !fs-ro)
     (let* ((text (layout/checked-header (preprocess-flags flags) "" (read-file hdr)))
-           (decls (cat hdr ".readers.h")) (readers (c-readers (s/split-lines text)))
            (consumer (cat root "/ext/touch/core/am_runtime.c")))
-      (if (not (and (= (len readers) 2)
-                    (layout/c-pin? text "int32_t am_ambp_next_op("
-                      "int32_t am_ambp_next_op(const uint8_t *buf, size_t len, uint32_t *pos, uint32_t *op);")
-                    (layout/c-pin? text "int32_t am_ambp_next_op_profile("
-                      "int32_t am_ambp_next_op_profile(uint32_t profile, const uint8_t *buf, size_t len, uint32_t *pos, uint32_t *op);")))
+      (if (not (reader-prototypes? text))
         (error (cat "AMBP reader prototype drift in " hdr)))
       (need-run (append flags (list "-x" "c" hdr)))
-      (if (and (sh/file-p consumer) (not (member "--target=wasm32-unknown-unknown" flags)))
-        (progn
-          (oa/need-absent (list decls))
-          (write-file decls (s/join-nonempty readers "\n"))
-          (need-run (append flags (list "-include" consumer "-include" decls "-x" "c" "/dev/null"))))
+      (if (sh/file-p consumer)
+        (need-run (append flags (list "-include" (cat root "/ext/touch/core/am_runtime.h") "-include" hdr "-x" "c" consumer)))
         "")))
 
-  ;; Omit reader declarations only from the live header text.
-  (def- drop-readers ((lines (list str)) (out (list str))) -> (list str)
-    (if (null lines) (reverse out)
-      (drop-readers (cdr lines) (if (s/contains (car lines) " am_ambp_next_op") out (cons (car lines) out)))))
+  ;; True when one emitted header supports the migration guide's declarations exactly as written. Its prototypes
+  ;; take uint32_t * for the cursor and the op, its size_t is `cursor` bytes, and Clang lays its struct ambpop out
+  ;; in `words` uint32_t words at 8-byte alignment. A caller can therefore pass a uint32_t array of
+  ;; sizeof(size_t) / sizeof(uint32_t) words and the raw member of a union with struct ambpop, with no pointer
+  ;; cast on either width. Only that record's own block counts, because another record could share the size.
+  (def- reader-record? ((clang str) (root str) (wd str) (tgt str) (triple str) (words i64) (cursor i64))
+    -> bool (!io !exec !fs-ro)
+    (let* ((hdr (cat wd "/ambp_reader_" tgt ".h"))
+           (_ (need-run (list (cat root "/build/alien") "--alien-s" "--target" tgt "-O2" "--file"
+                              (cat root "/lib/touch/am_core_leaf_s.aln") "--emit-header" hdr "--emit-struct-defs"
+                              "--out-obj" (cat hdr ".o"))))
+           (text (layout/checked-header (list clang) triple (read-file hdr)))
+           (dump (need-run (list clang (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra"
+                                 "-Werror" "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete"
+                                 "-include" hdr "-x" "c" "/dev/null")))
+           (start (s/index-of dump " | struct ambpop\n"))
+           (end (if (< start 0) -1 (string-find dump "\n\n" start))))
+      (and (reader-prototypes? text)
+           (layout/c-pin? text "#define __SIZEOF_SIZE_T__" (cat "#define __SIZEOF_SIZE_T__ " (str cursor)))
+           (= (mod cursor 4) 0) (>= end 0)
+           (s/contains (sub dump start end) (cat "[sizeof=" (str (* words 4)) ", align=8]")))))
 
-  ;; A C file can't include either reader until it knows their types.
-  (def without-readers ((lines (list str))) -> (list str)
-    (drop-readers (s/split-lines (layout/c-live (s/join-nonempty lines "\n"))) nil))
+  ;; The emitted reader prototypes spell the cursor and the op as uint32_t *, so pin what really has to stand
+  ;; behind those pointers. A linked driver shows that a 64-bit call reads and writes the cursor's high word and
+  ;; fills a whole 136-byte record without touching the canary behind either one, and Clang pins the record at
+  ;; 136 bytes with 64-bit pointers and 120 on Wasm32, at 8-byte alignment on both.
+  (def check-reader-storage ((cc str) (root str) (wd str)) -> i64 (!io !exec !fs-ro)
+    (let* ((driver (build-output (list (cat root "/build/alien") "--target" (host-target) "--strict-types" "--caps" "ffi"
+                                       "-O2" "--file" (cat root "/tests/touch/leaf_s/helpers/ambp_reader_storage.aln"))
+                                 "--out-obj" (cat wd "/ambp_reader_storage.o")))
+           (bin (build-output (list cc "-O2" driver (cat wd "/am_core_leaf_s_" (host-target) ".o"))
+                              "-o" (cat wd "/ambp_reader_storage")))
+           (clang (oa/find-tool "clang")))
+      (need-run (list bin))
+      (if (null clang)
+        (progn (print "[SKIP] test_core_leaf_s (AMBP record size and alignment): clang not found") 1)
+        (progn
+          (if (not (and (reader-record? clang root wd "x86-64-linux" "x86_64-linux-gnu" 34 8)
+                        (reader-record? clang root wd "wasm32-none" "wasm32-unknown-unknown" 30 4)))
+            (error "the emitted readers don't take the documented uint32_t cursor and ambpop union on both widths"))
+          (print "[OK] test_core_leaf_s (AMBP readers: documented uint32_t cursor and ambpop union, 136/120 bytes at align=8)")
+          0))))
 
   ;; Compile the combined header alone and check it against the production C consumer.
   (def check-standalone-xcf-hdr ((cc str) (root str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str))
@@ -368,9 +403,7 @@
         (error "missing declaration in standalone XCFramework header"))
       (write-file hdr text)
       (need-run (append args (list "-Wpedantic" "-x" "c" hdr)))
-      (let ((checked (cat wd "/xcf_am_core_leaf_s_for_c.h")))
-        (write-file checked (s/join-nonempty (without-readers (s/split-lines text)) "\n"))
-        (need-run (append args (list "-include" checked (cat root "/ext/touch/core/am_runtime.c")))))
+      (need-run (append args (list "-include" hdr (cat root "/ext/touch/core/am_runtime.c"))))
       (check-readers args root hdr)
       (print "[OK] test_core_leaf_s (standalone XCFramework header compiles with the pinned reader ABI)")
       0)))

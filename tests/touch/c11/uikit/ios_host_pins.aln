@@ -1,5 +1,6 @@
 ;;; Layouts and constants that am_ios_leaf_s.aln and am_ios_host.als repeat as numbers.
-;;; Rows have the format of touch_abi.aln. touch_abi_check.aln checks them against live headers in every build mode.
+;;; Rows have the format of touch_abi.aln. touch_abi_check.aln checks them against live headers in every build mode,
+;;; and the record that only Alien-S declares against the emitted layouts.
 (module uikit.ios_host_pins
   (export pin-structs pin-consts)
 
@@ -9,7 +10,7 @@
        ("list_id" 0 u32) ("origin_scroll_gen" 4 u32) ("sample_seq" 8 u32))
       ("AmPrimSection" nil 24
        ("top" 8 i64) ("height" 16 i64))
-      ("AmBpOp" nil 136
+      ("AmBpOp" alien 136
        ("op" 0 u8) ("node_id" 4 u32) ("c" 16 u32) ("i32" 24 i32) ("x" 28 i32) ("y" 32 i32) ("w" 36 i32) ("h" 40 i32)
        ("a" 8 u32) ("b" 12 u32) ("list_id" 60 u32) ("total" 64 u32) ("first" 68 u32) ("end" 72 u32) ("scroll_gen" 76 u32)
        ("jump_seq" 80 u32) ("item_h" 84 i32) ("content_h" 88 i64) ("origin" 96 i64) ("restore" 104 i64) ("target" 112 i64)

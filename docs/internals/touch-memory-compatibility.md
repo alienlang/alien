@@ -69,18 +69,46 @@ linked symbols or wire formats.
   `am_pw_present_begin`, `am_pw_present_entry`, `am_pw_remove_child`, `am_pw_destroy`, `am_pw_move_child`,
   `am_pw_insert_child`, `am_pw_set_i32`, `am_pw_set_str`, `am_pw_unset`, `am_pw_bind`, `am_pw_frame`,
   `am_pw_list_window`, `am_pw_scroll_to`, `am_pw_scroll_restore`, `am_sd_index`, `am_amst_encode`,
-  `am_amst_header`, `am_amst_decode_direct`, `am_amst_decode_amstval`.
+  `am_amst_header`, `am_amst_decode_direct`, `am_amst_decode_amstval`, `am_ambp_parse_header`. That last one
+  spells its packet `const uint32_t *buf`, so a wire buffer cast from `const uint8_t *` needs 4-byte alignment.
+  Its `len` still counts bytes, not words.
 - `ext/touch/core/am_layouts.als` (joined to the codec for emission): `AmMKey`, `AmFlexItem`, `AmLazyIn`, `AmLazyOut`.
 - `ext/touch/core/am_reload_leaf_s.als`: `am_reload_s_base`, `am_reload_s_finish`, `am_reload_s_schema_hex`.
 - `lib/touch/am_core_reload_leaf_s.aln` (Typed Alien-S): `am_reload_s_next`, `am_reload_s_emit`, `am_reload_s_hash`,
   `am_reload_s_skip_name`, `am_reload_s_skip_texpr`, `am_reload_s_name_eq`, `am_reload_s_ctor`, `am_reload_s_heights`.
 - `lib/touch/am_core_leaf_s.aln` (Typed Alien-S): `am_core_s_rd_le`, `am_core_s_wr_le`, `am_core_s_utf8_at`,
   `am_core_s_prop_i32_valid`, `am_core_s_ambp_present`, `am_core_s_ambp_list_win`, `am_core_s_ambp_next_op`,
-  `am_core_s_wire_op`.
+  `am_core_s_wire_op`, `AmBpOp` (emitted as `ambpop`, with `--emit-struct-defs`), `am_ambp_next_op`,
+  `am_ambp_next_op_profile`. The two readers take `uint32_t *pos` and `uint32_t *op`, so give them `uint32_t`
+  storage of the right size rather than casting a `size_t *` or a `struct ambpop *`, neither of which matches
+  the emitted prototype:
+
+  ```c
+  uint32_t pos[sizeof(size_t) / sizeof(uint32_t)] = { (uint32_t)offset };
+  union { struct ambpop typed; uint32_t raw[sizeof(struct ambpop) / sizeof(uint32_t)]; } op;
+  int32_t rc = am_ambp_next_op(buf, len, pos, op.raw);
+  ```
+
+  The cursor array has two words on a 64-bit target, where the initializer leaves the high word zero, and one
+  word on Wasm32, where the leaf touches only that word. A bare `uint32_t` cursor would therefore be fine on
+  Wasm32 and wrong everywhere else, because a 64-bit call reads `pos[1]` and a successful one writes it too.
+  Read the next byte offset back from `pos[0]`. The union keeps the whole 136- or 120-byte record, 34 or 30
+  words, at its 8-byte alignment, and `op.typed` holds the decoded fields once the call returns 0.
 - `am_tree_find_prop` was a header-only search, not a linked leaf. Use `am_tree_props` and scan the node's
   `prop_count` entries for the property ID.
 
 The old `AM_AMST_CTOR_{NIL,BOOL,I59,UTF8,LIST,VEC,STRUCT,ADT}` constants are specified in the
 [AMSD and AMST grammar](touch-internals.md#amsd-and-amst-v1-wire-grammar). The private
 `AM_RELOAD_PLAN_WORDS` and `AM_RELOAD_PLAN_POS` constants now live as checked invariants at the 72-byte plan
-and word-14 cursor use sites. Public reload flags, report modes and protocol enum typedefs are unchanged.
+and word-14 cursor use sites. The AMDP header constants stay, because the Lean pins in
+`lib/touch/verify_touch_theorems.pins` read them from this header.
+
+`AmMEntry` stays in the header because `AmApp` points at the cache and C clears it, but C now sees only the
+slot's 40 bytes and its alignment. The header had already said that the layout leaf lays the slot out in its
+own way rather than by the old fields. `ext/touch/core/am_layouts.als` still declares those fields, and
+`tests/touch/unit/test_layout_offsets.aln` pins every one of them, along with every `AmBpOp` field, against
+fixed numbers on all nine targets.
+
+Public reload flags, report modes and protocol enum typedefs are unchanged. The reload handshake declarations
+stay too, because the iOS leaf XCFramework leaves that object out of its emitted header and points its
+consumers at this one.

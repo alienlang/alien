@@ -78,7 +78,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `am_pw_remove_child`, `am_pw_destroy`, `am_pw_move_child`, `am_pw_insert_child`, `am_pw_set_i32`,
     `am_pw_set_str`, `am_pw_unset`, `am_pw_bind`, `am_pw_frame`, `am_pw_list_window`, `am_pw_scroll_to`,
     `am_pw_scroll_restore`, `am_sd_index`, `am_amst_encode`, `am_amst_header`, `am_amst_decode_direct`,
-    `am_amst_decode_amstval`.
+    `am_amst_decode_amstval`, `am_ambp_parse_header`.
   - `ext/touch/core/am_layouts.als` (joined to the codec, with `--emit-struct-defs`): `AmMKey`, `AmFlexItem`,
     `AmLazyIn`, `AmLazyOut`.
   - `ext/touch/core/am_reload_leaf_s.als`: `am_reload_s_base`, `am_reload_s_finish`, `am_reload_s_schema_hex`.
@@ -86,9 +86,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `am_reload_s_skip_name`, `am_reload_s_skip_texpr`, `am_reload_s_name_eq`, `am_reload_s_ctor`, `am_reload_s_heights`.
   - `lib/touch/am_core_leaf_s.aln` (Typed Alien-S): `am_core_s_rd_le`, `am_core_s_wr_le`, `am_core_s_utf8_at`,
     `am_core_s_prop_i32_valid`, `am_core_s_ambp_present`, `am_core_s_ambp_list_win`, `am_core_s_ambp_next_op`,
-    `am_core_s_wire_op`.
+    `am_core_s_wire_op`, `AmBpOp` (emitted as `ambpop`, with `--emit-struct-defs`), `am_ambp_next_op`,
+    `am_ambp_next_op_profile`. The two readers take `uint32_t *pos` and `uint32_t *op`, so don't cast a
+    `size_t *` or a `struct ambpop *` at them. Declare `uint32_t pos[sizeof(size_t) / sizeof(uint32_t)] =
+    { (uint32_t)offset };`, which is two words with the high one zero on a 64-bit target and the single word the
+    leaf touches on Wasm32, and pass it with `op.raw` from `union { struct ambpop typed; uint32_t
+    raw[sizeof(struct ambpop) / sizeof(uint32_t)]; } op;`. The union holds the whole 136- or 120-byte record at
+    its 8-byte alignment. `am_ambp_parse_header` likewise spells its packet `const uint32_t *buf`, so a buffer
+    cast from `const uint8_t *` needs 4-byte alignment, while `len` still counts bytes.
   - The inline `am_tree_find_prop` has no leaf symbol; scan the node's `am_tree_props` as needed.
-  - The private AMST constructor and reload plan constants no longer have C names. Public protocol enum typedefs
+  - The private AMST constructor and reload plan constants no longer have C names, and C keeps the
+    40-byte measurement-cache slot `AmMEntry` opaque because it only reserves and clears it.
+    `ext/touch/core/am_layouts.als` still declares its fields. Public protocol enum typedefs
     and reload flags and modes remain. See [header migration details](internals/touch-memory-compatibility.md#removed-am_runtimeh-declarations)
     and the [AMSD and AMST v1 wire grammar](internals/touch-internals.md#amsd-and-amst-v1-wire-grammar).
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,

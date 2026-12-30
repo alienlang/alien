@@ -498,7 +498,8 @@
   (sub text (+ (s/last-index-of text " ") 1) (len text)))
 
 ;; Check each layout macro of the emitted header against that set, and return how many matched. clang lays out only the
-;; structs that am_runtime.c uses. test_layout_offsets.aln checks all of them on every target.
+;; structs that am_runtime.c uses. test_layout_offsets.aln checks all of them on every target, including the fields of
+;; the measurement-cache slot that C keeps opaque; here only its size can match.
 (def- match-layouts ((lines (list str)) (known (map str bool)) (n i64)) -> i64
   (if (null lines) n
     (let* ((words (s/split-str (car lines) " "))
@@ -508,7 +509,8 @@
            (row (cond ((>= off 0) (cat (sub name 0 off) " " (nth 2 words) " " (sub name (+ off 5) (len name))))
                       ((>= size 0) (cat (sub name 0 size) " sizeof " (nth 2 words)))
                       (t ""))))
-      (cond ((or (equal row "") (not (has known (sub row 0 (s/index-of row " "))))) (match-layouts (cdr lines) known n))
+      (cond ((or (equal row "") (and (s/starts-with row "ammentry ") (< size 0))
+                 (not (has known (sub row 0 (s/index-of row " "))))) (match-layouts (cdr lines) known n))
             ((has known row) (match-layouts (cdr lines) known (+ n 1)))
             (t (error (cat "am_layouts.als disagrees with am_runtime.h: " row)))))))
 

@@ -80,7 +80,7 @@
       ("AmDevTape" dev 197152
        ("ckpt_amst[0]" 0 u8) ("ckpt_len" 65536 u32) ("ckpt_schema_hash" 65544 u64) ("has_ckpt" 131092 bool)
        ("ev_off[0]" 196632 u32) ("ev_len[0]" 196888 u32) ("turn_count" 197144 u32))
-      ("AmBpOp" nil 136 ("prop_id" 20 u16) ("str" 48 (*c u8)) ("str_len" 56 u32) ("payload" 120 (*c u8)))
+      ("AmBpOp" alien 136 ("prop_id" 20 u16) ("str" 48 (*c u8)) ("str_len" 56 u32) ("payload" 120 (*c u8)))
       ("AmFlexItem" alien 32) ("AmLazyIn" alien 56) ("AmLazyOut" alien 56) ("AmBcView" nil 112)
       ("AmWave3EnvBlock" nil 16 ("safe_left" 0 i32) ("safe_right" 4 i32) ("keyboard_bot" 8 i32))
       ("AmMKey" alien 32 ("max_w_q4" 12 i32) ("text" 16 (*c u8)) ("text_len" 24 u16))
@@ -225,6 +225,7 @@
     '(("am_amev_write_header" nil i32 (* u8) size u16 u32 u32 u32)
       ("am_amef_add" nil i32 (* "AmEfWriter") u32 u8 (*c u8) u32)
       ("am_ammq_write_header" nil i32 (* u8) u16 u64 u32 u32)
+      ("am_ambp_parse_header" nil i32 (*c u8) size (* u16) (* u32) (* u32) (* u32))
       ("am_ammr_write_header" nil i32 (* u8) size u16 u64 u32 u32)
       ("am_pw_finish" nil void (* "AmPw") u16 u32 u32)
       ("am_pw_create" nil void (* "AmPw") u32 u8)

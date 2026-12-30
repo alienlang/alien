@@ -1,0 +1,55 @@
+;;; The AMBP readers' storage contract on a 64-bit host. Their emitted header spells the cursor and the op as
+;;; uint32_t *, but the cursor behind that spelling is a size_t and the op is a whole struct ambpop. This driver
+;;; calls the linked core leaf with a canary behind each object, so a call that treats either pointer as a bare
+;;; uint32_t, or that runs past the record, fails here instead of corrupting a host.
+
+(extern-c calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c next-op "am_ambp_next_op" ((buf c-ptr) (len u64) (pos c-ptr) (op c-ptr)) -> i32)
+(extern-c next-op-profile "am_ambp_next_op_profile" ((profile u32) (buf c-ptr) (len u64) (pos c-ptr) (op c-ptr)) -> i32)
+
+;; True when the bytes of `p` in [at, end) all still hold `want`.
+(def- bytes? ((p int) (at i64) (end i64) (want i64)) -> bool !ffi
+  (or (= at end) (and (= (ffi-read-u8 p at) want) (bytes? p (+ at 1) end want))))
+
+;; A CREATE op for node 7, kind 3, which every profile admits. It is 6 bytes, and its node id is the record's
+;; second word.
+(def- packet! ((b int)) -> i64 !ffi
+  (ffi-write-u8 b 0 1) (ffi-write-i32 b 1 7) (ffi-write-u8 b 5 3) 6)
+
+;; Refuse a cursor whose high word is set, advance a size_t cursor over a whole 136-byte record, and leave both
+;; canaries alone. The last call points the cursor at the record itself, where decoding puts node 7 in the
+;; cursor's high word; that's the one way to watch a successful call clear that word, because an ordinary call
+;; can't start with it set. It isn't a shape a host should copy.
+(def main () -> i64 !ffi
+  (let* ((b (calloc 1 6))
+         (pos (calloc 1 16))
+         (op (calloc 1 144))
+         (rc (cond
+               ((or (= b 0) (= pos 0) (= op 0)) 1)
+               (t (packet! b)
+                  (ffi-memset pos 165 16) (ffi-memset op 165 144)
+                  (ffi-write-i32 pos 0 0) (ffi-write-i32 pos 4 1)
+                  (cond
+                    ((not (and (= (next-op-profile 2 b 6 pos op) -1) (= (ffi-read-u32 pos 0) 0)
+                               (= (ffi-read-u32 pos 4) 1) (bytes? op 0 144 165))) 2)
+                    ((not (= (next-op b 6 pos op) -1)) 3)
+                    (t (ffi-write-i32 pos 4 0)
+                       (cond
+                         ((not (and (= (next-op-profile 2 b 6 pos op) 0) (= (ffi-read-u32 pos 0) 6)
+                                    (= (ffi-read-u32 pos 4) 0) (bytes? pos 8 16 165)
+                                    (= (ffi-read-u32 op 0) 1) (= (ffi-read-u32 op 4) 7)
+                                    (= (ffi-read-u32 op 8) 3) (= (ffi-read-u32 op 128) 5)
+                                    (bytes? op 132 136 0) (bytes? op 136 144 165))) 4)
+                         (t (ffi-write-i32 pos 0 0)
+                            (cond
+                              ((not (and (= (next-op b 6 pos op) 0) (= (ffi-read-u32 pos 0) 6)
+                                         (= (ffi-read-u32 pos 4) 0))) 5)
+                              (t (ffi-write-i32 op 0 0) (ffi-write-i32 op 4 0)
+                                 (if (and (= (next-op-profile 2 b 6 op op) 0) (= (ffi-read-u32 op 0) 6)
+                                          (= (ffi-read-u32 op 4) 0) (bytes? op 136 144 165))
+                                   0 6)))))))))))
+    (free b)
+    (free pos)
+    (free op)
+    rc))

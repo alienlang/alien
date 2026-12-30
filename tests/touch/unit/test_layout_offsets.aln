@@ -15,11 +15,11 @@
 (def- records () -> (list str)
   (list "amobjhdr" "ampairobj" "amarena" "amexecctx" "amaotvtable" "amevhdr" "amevrec"
         "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
-        "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
+        "amslabconfig" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
         "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
         "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth"
         "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
-        "ambpop" "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ambcview"
+        "amwave3envblock" "amtreehdr" "amtprop" "amtbind" "amtpresent" "ambcview"
         "amstructobj" "amlayoutstyle" "ampropentry" "ambindentry" "amvnodeobj" "nodeidx"
         "amherorect"))
 
@@ -31,10 +31,11 @@
 (def- native-headers () -> (list str)
   '("-include" "ext/touch/ios/am_ios_reconciler.h"))
 
-;; Records without a C declaration: heap headers, host and stream records, decay config, and codec/layout scratch records.
+;; Records without a C declaration: heap headers, host and stream records, decay config, codec/layout scratch records,
+;; the AMBP op, and the measurement-cache slot that C keeps opaque.
 (def- alien-records () -> (list str)
   '("amstrobj" "amvecobj" "amiosindexentry" "amnativeserviceargs" "amambpstreamreader" "amambshostgate"
-    "amdecayconfig" "ampw" "ammkey" "amflexitem" "amlazyin" "amlazyout"))
+    "amdecayconfig" "ampw" "ammkey" "amflexitem" "amlazyin" "amlazyout" "ammentry" "ambpop"))
 
 ;; Exact size and direct field inventory of the retired C codec and layout records.
 (def- scratch-rows ((w i64)) -> (list (tuple str i64 i64))
@@ -79,7 +80,21 @@
         (vec "amdecayconfig" -1 56) (vec "amdecayconfig.decel_per_ms" 0 8) (vec "amdecayconfig.vel_eps" 8 8)
         (vec "amdecayconfig.min_bound" 16 8) (vec "amdecayconfig.max_bound" 24 8)
         (vec "amdecayconfig.rubber_dim" 32 8) (vec "amdecayconfig.rubber_coeff" 40 8)
-        (vec "amdecayconfig.has_bounds" 48 1) (vec "amdecayconfig.bounce_back" 49 1)))
+        (vec "amdecayconfig.has_bounds" 48 1) (vec "amdecayconfig.bounce_back" 49 1)
+        (vec "ammentry" -1 40) (vec "ammentry.hash" 0 8) (vec "ammentry.str_off" 8 4) (vec "ammentry.str_len" 12 2)
+        (vec "ammentry.font_id" 14 2) (vec "ammentry.font_weight" 16 2) (vec "ammentry.max_lines" 18 2)
+        (vec "ammentry.font_size_q4" 20 4) (vec "ammentry.max_w_q4" 24 4) (vec "ammentry.w_q4" 28 4)
+        (vec "ammentry.h_q4" 32 4) (vec "ammentry.used" 36 4)
+        (vec "ambpop" -1 (if (= w 8) 136 120)) (vec "ambpop.op" 0 1) (vec "ambpop.node_id" 4 4) (vec "ambpop.a" 8 4)
+        (vec "ambpop.b" 12 4) (vec "ambpop.c" 16 4) (vec "ambpop.prop_id" 20 2) (vec "ambpop.i32" 24 4)
+        (vec "ambpop.x" 28 4) (vec "ambpop.y" 32 4) (vec "ambpop.w" 36 4) (vec "ambpop.h" 40 4)
+        (vec "ambpop.str" (+ 40 w) w) (vec "ambpop.str_len" (+ 40 (* 2 w)) 4) (vec "ambpop.list_id" (+ 44 (* 2 w)) 4)
+        (vec "ambpop.total" (+ 48 (* 2 w)) 4) (vec "ambpop.first" (+ 52 (* 2 w)) 4) (vec "ambpop.end" (+ 56 (* 2 w)) 4)
+        (vec "ambpop.scroll_gen" (+ 60 (* 2 w)) 4) (vec "ambpop.jump_seq" (+ 64 (* 2 w)) 4)
+        (vec "ambpop.item_h" (+ 68 (* 2 w)) 4) (vec "ambpop.content_h" (+ 72 (* 2 w)) 8)
+        (vec "ambpop.origin" (+ 80 (* 2 w)) 8) (vec "ambpop.restore" (+ 88 (* 2 w)) 8)
+        (vec "ambpop.target" (+ 96 (* 2 w)) 8) (vec "ambpop.payload" (+ 104 (* 2 w)) w)
+        (vec "ambpop.payload_len" (+ 104 (* 3 w)) 4)))
 
 ;; The same rows as the bit facts that `layout` reads from debug info.
 (def- alien-facts ((rows (list (tuple str i64 i64))) (m (map str i64))) -> (map str i64)

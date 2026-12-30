@@ -6,7 +6,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.object_audit :only (expected-leaf-names))
-  (import core_cases.host_links :only (host-target probe-san without-readers check-readers join-paths layout-obj rec-obj stream-obj build-layout-leaf
+  (import core_cases.host_links :only (host-target probe-san check-readers check-reader-storage join-paths layout-obj rec-obj stream-obj build-layout-leaf
     host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr
     check-primitive-header need-run build-output))
   (export run-host-checks check-gcc-overread check-core-profile)
@@ -82,10 +82,11 @@
             (if (not (and (oa/outputs-written (list vm codec delta rt runtime reload auth)) (= (build-layout-leaf root wd htgt) 0)
                           (= (check-standalone-xcf-hdr cc root wd hdr aot-hdr rl-hdr) 0)))
               -1
-              (let* ((so (check-shared-visibility cc root wd leaves rl delta))
+              (let* ((storage (check-reader-storage cc root wd))
+                     (so (check-shared-visibility cc root wd leaves rl delta))
                      (iso (if (>= so 0) (check-aot-only-isolation cc root wd leaves rl) -1))
                      (wasm (if (>= iso 0) (check-aot-wasm-gestures root wd) -1)))
-                (if (< wasm 0) -1 (+ so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta reload auth))))))))
+                (if (< wasm 0) -1 (+ storage so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta reload auth))))))))
           (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
 
   ;; Compile one C boundary with GCC array-bound and string-overread diagnostics as errors.
@@ -109,14 +110,12 @@
   (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null triples) 0
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
-             (checked (cat hdr ".checked.h"))
-             (_ (write-file checked (s/join-nonempty (without-readers (s/split-lines (read-file hdr))) "\n")))
              (flags (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
                           "-Wall" "-Wextra" "-Werror" "-fsyntax-only"))
-             (r (sh/exec-cmd (append flags (list "-include" checked)
+             (r (sh/exec-cmd (append flags (list "-include" hdr)
                                      (join-paths root (list "ext/touch/core/am_runtime.c"))) "")))
         (if (= (at r 0) 0)
-          (progn (check-primitive-header flags checked) (check-readers flags root hdr)
+          (progn (check-primitive-header flags hdr) (check-readers flags root hdr)
                  (check-core-headers cc root wd (cdr triples)))
           (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
 

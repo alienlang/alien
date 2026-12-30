@@ -672,6 +672,33 @@
           (and (not (equal d "")) (not (equal m "")) (not (equal e ""))
                (envelopes d) (wire m) (app-enums e))))))
 
+  ;; Prefer the checkout compiler as run_touch_bench does; resolve PATH before sys-exec.
+  (def- host-alien () -> str (!exec !fs-ro)
+    (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "")))
+
+  ;; Emit a real header; discard the object after the compiler facts have been inspected.
+  (def- emit-leaf-header ((alien str) (out str) (src str) (options (list str)) (input str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (append (list alien "--alien-s" "--target" "x86-64-linux" "-O2") options
+                                 (list "--file" src "--emit-header" out "--out-obj" (cat out ".o"))) input)))
+      (or (fx= (at r 0) 0) (fail-msg t (cat "leaf header emission: " (at r 2))))))
+
+  ;; The AMBP op belongs to the core leaf, so check the bench workspace fields in the header it emits.
+  (def- inspect-patch-op ((c str)) -> bool (!io !exec !fs-ro)
+    (let ((dir (sh/mktemp-dir "touch-bench-core-abi")))
+      (if (null dir) (fail-msg t "cannot create a core ABI scratch directory")
+        (let* ((alien (host-alien)) (hdr (cat dir "/core.h"))
+               (ok (and (or (not (equal alien "")) (fail-msg t "alien compiler not found in build/ or PATH"))
+                        (emit-leaf-header alien hdr "lib/touch/am_core_leaf_s.aln" '("--emit-struct-defs") "")
+                        (record-ok (inspect-headers c (list "--target=x86_64-linux-gnu" "-ffreestanding" "-include" hdr
+                                                           "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"))
+                                   "struct ambpop" 136
+                                   '("0 | uint8_t op" "4 | uint32_t node_id" "8 | uint32_t a" "12 | uint32_t b"
+                                     "60 | uint32_t list_id" "64 | uint32_t total" "68 | uint32_t first" "72 | uint32_t end"
+                                     "76 | uint32_t scroll_gen" "84 | int32_t item_h")
+                                   "AmBpOp" t)))
+               (clean (sh/rm-rf dir)))
+          (and clean ok)))))
+
   ;; Check all engine workspace fields, clock layout/value, and reload/engine constants.
   (def inspect-engine ((c str) (want-clock i64) (release bool)) -> bool (!io !exec !fs-ro)
     (progn
@@ -691,10 +718,7 @@
                (clock-monotonic-ok m cm-ast want-clock t)
                (timespec-ok d ts-ast m t)
                (clockid-ok clk-ast m t)
-               (record-ok d (record-key "ext/touch/core/am_runtime.h" "AmBpOp") 136
-                 (list "0 | uint8_t op" "4 | uint32_t node_id" "8 | uint32_t a" "12 | uint32_t b"
-                       "60 | uint32_t list_id" "64 | uint32_t total" "68 | uint32_t first" "72 | uint32_t end"
-                       "76 | uint32_t scroll_gen" "84 | int32_t item_h") "AmBpOp" t)
+               (inspect-patch-op c)
                (record-ok d (record-key "ext/touch/core/am_aot_rt.h" "AmAppStats") 32
                  (list "0 | uint32_t state_bytes_copied" "4 | uint32_t tree_bytes_copied"
                        "8 | uint32_t frame_arena_peak") "AmAppStats" t)
@@ -704,16 +728,6 @@
                (enum-ok e "AM_BP_BIND_EVENT" 11 t) (enum-ok e "AM_BP_LIST_WINDOW" 13 t)
                (or release (macros-ok m (list "#define AM_RELOAD_KEY_BYTES 32U" "#define AM_RELOAD_NONCE_BYTES 16U"
                                               "#define AM_RELOAD_REQ_HDR (16U + 8U + 4U + 32U)") t)))))))
-
-  ;; Prefer the checkout compiler as run_touch_bench does; resolve PATH before sys-exec.
-  (def- host-alien () -> str (!exec !fs-ro)
-    (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "")))
-
-  ;; Emit a real header; discard the object after the compiler facts have been inspected.
-  (def- emit-anim-header ((alien str) (out str) (src str) (options (list str)) (input str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (append (list alien "--alien-s" "--target" "x86-64-linux" "-O2") options
-                                 (list "--file" src "--emit-header" out "--out-obj" (cat out ".o"))) input)))
-      (or (fx= (at r 0) 0) (fail-msg t (cat "animation header emission: " (at r 2))))))
 
   ;; Translate only the exact emitted type at each listed result/argument slot (return = 0).
   (def- anim-host-slots () -> (list (list any))
@@ -763,8 +777,8 @@
                          "\n(def bench_layout_probe () -> i64 (return (sizeof AmDecayConfig)))\n"))
                (ast-opts '("-Xclang" "-ast-dump" "-fsyntax-only"))
                (ok (and (or (not (equal alien "")) (fail-msg t "alien compiler not found in build/ or PATH"))
-                        (emit-anim-header alien anim "ext/touch/core/am_anim_abi.als" '("--hidden" "--allow-fp-simd" "--verify-ir") "")
-                        (emit-anim-header alien layouts "/dev/stdin" '("--emit-struct-defs") src)
+                        (emit-leaf-header alien anim "ext/touch/core/am_anim_abi.als" '("--hidden" "--allow-fp-simd" "--verify-ir") "")
+                        (emit-leaf-header alien layouts "/dev/stdin" '("--emit-struct-defs") src)
                         (let ((leaf (split-lines (inspect-headers c (append flags (cons "-include" (cons anim ast-opts))))))
                               (host (split-lines (dump c (cons "-DAM_TEST_ONLY_ANIM" flags) ast-opts))))
                           (and (fns-lines-ok leaf protos macros t) (anim-host-fns-ok host leaf (anim-host-slots))))

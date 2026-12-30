@@ -3,7 +3,8 @@
 ;;; am_core_leaf_s.aln load and store several at a time still have the layout those leaves were written for.
 ;;;   A field of these that moved or changed its type would break a leaf, whatever its offset is called. clang prints each
 ;;;   complete struct for a 64-bit target and for wasm32, and one with exactly the fields below must be among them. After a
-;;;   change here, fix the leaf first. AmPw is leaf-owned and checked in the compiler-emitted codec header instead.
+;;;   change here, fix the leaf first. AmPw and AmBpOp are leaf-owned and checked in the compiler-emitted
+;;;   codec and core headers instead.
 ;;;   test_layout_offsets.aln checks the records that the leaves reach field by field.
 ;;; It also checks that native builds ship the codec at -Os, where it is up to twice as fast as at -O2.
 ;;; Usage: build/alien-run --lib-dir lib tests/touch/unit/test_codec_layouts.aln
@@ -26,21 +27,6 @@
                "32 int32_t arg3, 36 int32_t arg4, 40 uint32_t arg1_u, 44 uint32_t arg3_u, "
                "48 uint32_t arg4_u, 52 uint32_t aux_seq, 56 const uint8_t * str = 64")
           "")
-        (vec "AmBpOp"
-          (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
-               "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
-               "40 int32_t h, 48 const uint8_t * str, 56 uint32_t str_len, 60 uint32_t list_id, "
-               "64 uint32_t total, 68 uint32_t first, 72 uint32_t end, 76 uint32_t scroll_gen, "
-               "80 uint32_t jump_seq, 84 int32_t item_h, 88 int64_t content_h, 96 int64_t origin, "
-               "104 int64_t restore, 112 int64_t target, 120 const uint8_t * payload, "
-               "128 uint32_t payload_len = 136")
-          (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
-               "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
-               "40 int32_t h, 44 const uint8_t * str, 48 uint32_t str_len, 52 uint32_t list_id, "
-               "56 uint32_t total, 60 uint32_t first, 64 uint32_t end, 68 uint32_t scroll_gen, "
-               "72 uint32_t jump_seq, 76 int32_t item_h, 80 int64_t content_h, 88 int64_t origin, "
-               "96 int64_t restore, 104 int64_t target, 112 const uint8_t * payload, "
-               "116 uint32_t payload_len = 120"))
         (vec "AmObjHdr"
           "0 uint8_t kind_tag, 1 uint8_t arena_id, 2 uint16_t flags, 4 uint32_t payload_len = 8"
           "")
@@ -50,6 +36,24 @@
         (vec "AmPairObj"
           "0 AmObjHdr hdr, 8 AmVal car, 16 AmVal cdr = 24"
           "")))
+
+;; The AMBP op that only the core leaf declares, in the same format.
+(def- patch-op-layout () -> (tuple str str str)
+  (vec "AmBpOp"
+    (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
+         "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
+         "40 int32_t h, 48 const uint8_t * str, 56 uint32_t str_len, 60 uint32_t list_id, "
+         "64 uint32_t total, 68 uint32_t first, 72 uint32_t end, 76 uint32_t scroll_gen, "
+         "80 uint32_t jump_seq, 84 int32_t item_h, 88 int64_t content_h, 96 int64_t origin, "
+         "104 int64_t restore, 112 int64_t target, 120 const uint8_t * payload, "
+         "128 uint32_t payload_len = 136")
+    (cat "0 uint8_t op, 4 uint32_t node_id, 8 uint32_t a, 12 uint32_t b, 16 uint32_t c, "
+         "20 uint16_t prop_id, 24 int32_t i32, 28 int32_t x, 32 int32_t y, 36 int32_t w, "
+         "40 int32_t h, 44 const uint8_t * str, 48 uint32_t str_len, 52 uint32_t list_id, "
+         "56 uint32_t total, 60 uint32_t first, 64 uint32_t end, 68 uint32_t scroll_gen, "
+         "72 uint32_t jump_seq, 76 int32_t item_h, 80 int64_t content_h, 88 int64_t origin, "
+         "96 int64_t restore, 104 int64_t target, 112 const uint8_t * payload, "
+         "116 uint32_t payload_len = 120")))
 
 ;; Collect the layouts in a clang dump. A line of a struct's own field has 3 spaces after the bar, and one of a nested
 ;; struct has more. `now` is the text of the struct so far.
@@ -80,6 +84,12 @@
                                     "-Xclang" "-fdump-record-layouts-complete") inputs) "")))
     (if (= (at r 0) 0) (at r 1) (error (cat "clang cannot dump the layouts for " target ": " (at r 2))))))
 
+;; The one named struct in a dump of an emitted header, so another record with the same fields can't satisfy a row.
+(def- struct-layouts ((dump str) (name str)) -> (map str bool)
+  (let* ((start (s/index-of dump (cat " | struct " name "\n")))
+         (end (if (< start 0) -1 (string-find dump "\n\n" start))))
+    (if (< end 0) (map) (dumped (s/split-lines (sub dump start end)) "" (map)))))
+
 ;; Check the codec's actual AmPw layout against the widths, offsets and size its packed writes assume.
 (def- check-writer ((clang str) (target str) (wasm bool) (dir str)) -> i64 (!io !exec)
   (let* ((alien-target (if wasm "wasm32-none" "x86-64-linux")) (hdr (cat dir "/am_codec_leaf_s.h"))
@@ -88,19 +98,27 @@
                      "--emit-header" hdr "--emit-struct-defs" "--out-obj" (cat dir "/codec.o"))) ""))
          (_ (if (not (= (at r 0) 0)) (error (cat "cannot emit codec ABI for " alien-target ": " (at r 2)))))
          (dump (dump-layouts clang target (list "-include" hdr "-x" "c" "/dev/null")))
-         (start (s/index-of dump " | struct ampw\n"))
-         (end (if (< start 0) -1 (string-find dump "\n\n" start)))
-         (have (if (< end 0) (map) (dumped (s/split-lines (sub dump start end)) "" (map)))))
+         (have (struct-layouts dump "ampw")))
     (missing (list (vec "AmPw"
                    (cat "0 uint8_t * buf, 8 uint32_t cap, 12 uint32_t len, 16 uint32_t ops, 20 uint8_t count_only, "
                         "21 uint8_t overflow = 24")
                    (cat "0 uint8_t * buf, 4 uint32_t cap, 8 uint32_t len, 12 uint32_t ops, 16 uint8_t count_only, "
                         "17 uint8_t overflow = 20"))) wasm have)))
 
-;; Check the C-owned records separately from the emitted codec layout.
+;; Check the reader's actual AmBpOp layout in the header the core leaf emits.
+(def- check-reader ((clang str) (target str) (wasm bool) (dir str)) -> i64 (!io !exec)
+  (let* ((alien-target (if wasm "wasm32-none" "x86-64-linux")) (hdr (cat dir "/am_core_leaf_s.h"))
+         (r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" alien-target "-O2" "--file" "lib/touch/am_core_leaf_s.aln"
+                               "--emit-header" hdr "--emit-struct-defs" "--out-obj" (cat dir "/core.o")) ""))
+         (_ (if (not (= (at r 0) 0)) (error (cat "cannot emit core ABI for " alien-target ": " (at r 2)))))
+         (dump (dump-layouts clang target (list "-include" hdr "-x" "c" "/dev/null"))))
+    (missing (list (patch-op-layout)) wasm (struct-layouts dump "ambpop"))))
+
+;; Check the C-owned records separately from the emitted leaf layouts.
 (def- check ((clang str) (target str) (wasm bool) (dir str)) -> i64 (!io !exec)
   (let ((dump (dump-layouts clang target (list "-Iext/touch/core" "ext/touch/core/am_runtime.c"))))
-    (+ (missing (layouts) wasm (dumped (s/split-lines dump) "" (map))) (check-writer clang target wasm dir))))
+    (+ (missing (layouts) wasm (dumped (s/split-lines dump) "" (map))) (check-writer clang target wasm dir)
+       (check-reader clang target wasm dir))))
 
 ;; Count the native builds that do not take the codec's optimization level from layout_build.aln, or in CMake's case repeat
 ;; it. Each has the text that picks it.
