@@ -15,12 +15,14 @@
 (import jpeg.color_subsampled :only (test-cmyk-app14-inversion test-subsampled-422-440-411
         test-swing375-arm64-media-regressions))
 (import jpeg.parallel :only (test-jpeg-parallel-w3f5))
+(import jpeg.color_strip :only (test-color-strips))
 
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
     ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
     ((not (test-portable-parity)) "FAIL: test-portable-parity")
+    ((not (test-color-strips)) "FAIL: test-color-strips")
     ((not (test-cmyk-app14-inversion)) "FAIL: test-cmyk-app14-inversion")
     ((not (test-subsampled-422-440-411)) "FAIL: test-subsampled-422-440-411")
     ((not (test-swing375-arm64-media-regressions)) "FAIL: test-swing375-arm64-media-regressions")

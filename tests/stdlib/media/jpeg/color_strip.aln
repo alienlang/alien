@@ -1,0 +1,123 @@
+;;; Bit-exact 4:4:4, 4:2:2 and 4:2:0 strip checks against a per-sample reference that shares no code with the decoder.
+(module jpeg.color_strip
+  (export test-color-strips color-strip-case)
+
+  (import jpeg_color :as jc)
+
+  ;; Fills a component plane of s words per row so that every byte, row and seed differs.
+  (def- fill-plane ((v !i32-vec) (i i64) (n i64) (s i64) (seed i64)) -> i32-vec
+    (if (fx>= i n) v
+      (let* ((p (fx+ (fx* (fx/ i s) 1540483477) (fx* i 1299709)))
+             (x (fxand (fx+ (fxxor p (fxshl p 7)) seed) 4294967295)))
+        (fill-plane (i32-vec-set v i (if (fx>= x 2147483648) (fx- x 4294967296) x)) (fx+ i 1) n s seed))))
+
+  ;; Byte x of row y of a plane whose first row is base.
+  (def- px ((p i32-vec) (s i64) (base i64) (x i64) (y i64)) -> i64
+    (fxand (fxshr (i32-vec-ref p (fx+ (fx* (fx- y base) s) (fxshr x 2))) (fxshl (fxand x 3) 3)) 255))
+
+  ;; Neighbor of chroma sample i of n on the side of output sample v.
+  (def- near ((v i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx= (fxand v 1) 0) (if (fx> i 0) (fx- i 1) 0))
+      ((fx< (fx+ i 1) n) (fx+ i 1))
+      (t i)))
+
+  ;; Chroma sample at output pixel (x, y), upsampled as libjpeg does: h2v2 (mode 2), h2v1 (mode 7) or none.
+  (def- up ((mode i64) (p i32-vec) (s i64) (base i64) (cw i64) (ch i64) (x i64) (y i64)) -> i64
+    (let* ((cx (fxshr x 1)) (nx (near x cx cw)) (cy (fxshr y 1)) (ny (near y cy ch)) (odd (fxand x 1)))
+      (cond
+        ((fx= mode 1) (px p s base x y))
+        ((fx= mode 7) (fxshr (fx+ (fx+ (fx* 3 (px p s base cx y)) (px p s base nx y)) (fx+ 1 odd)) 2))
+        (t (fxshr (fx+ (fx+ (fx* 3 (fx+ (fx* 3 (px p s base cx cy)) (px p s base cx ny)))
+                            (fx+ (fx* 3 (px p s base nx cy)) (px p s base nx ny)))
+                       (fx- 8 odd))
+                  4)))))
+
+  ;; Limits v to 0..255.
+  (def- clamp ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+  ;; Checks pixels from x on in rows y..end of out, and that the padding after each row is still 0.
+  (def- rows-ok? ((out u8-vec) (mode i64) (py i32-vec) (pb i32-vec) (pr i32-vec) (g i64-vec) (yb i64-vec)
+                  (w i64) (drow i64) (o i64) (x i64) (y i64) (end i64)) -> bool
+    (cond
+      ((fx>= y end) (fx= (fx+ o y) (fx+ (u8-vec-len out) end)))
+      ((fx>= x drow) (rows-ok? out mode py pb pr g yb w drow (fx+ o drow) 0 (fx+ y 1) end))
+      ((fx>= x (fx* w 3)) (and (fx= (u8-vec-ref out (fx+ o x)) 0)
+                               (rows-ok? out mode py pb pr g yb w drow o (fx+ x 1) y end)))
+      (t
+       (let* ((i (fx/ x 3)) (cw (i64-vec-ref g 6)) (ch (i64-vec-ref g 7))
+              (l (px py (i64-vec-ref g 0) (i64-vec-ref yb 0) i y))
+              (u (fx- (up mode pb (i64-vec-ref g 5) (i64-vec-ref yb 1) cw ch i y) 128))
+              (v (fx- (up mode pr (i64-vec-ref g 10) (i64-vec-ref yb 2) cw ch i y) 128)))
+         (and (fx= (u8-vec-ref out (fx+ o x)) (clamp (fx+ l (fxshr (fx+ (fx* 91881 v) 32768) 16))))
+              (fx= (u8-vec-ref out (fx+ o (fx+ x 1)))
+                   (clamp (fx+ l (fxshr (fx+ (fx+ (fx* -22554 u) (fx* -46802 v)) 32768) 16))))
+              (fx= (u8-vec-ref out (fx+ o (fx+ x 2))) (clamp (fx+ l (fxshr (fx+ (fx* 116130 u) 32768) 16))))
+              (rows-ok? out mode py pb pr g yb w drow o (fx+ x 3) y end))))))
+
+  ;; Renders rows top..end of a w x h picture, with pad bytes after each row, and compares them with the reference. The planes
+  ;; start at different rows. Their strides differ, except that with tight set there is not a word more than the strip needs.
+  (def color-strip-case ((mode i64) (w i64) (h i64) (top i64) (end i64) (pad i64) (tight bool) (seed i64)) -> bool
+    (let* ((hs (if (fx= mode 1) 1 2))
+           (vs (if (fx= mode 2) 2 1))
+           (cw (fx/ (fx+ w (fx- hs 1)) hs))
+           (ch (fx/ (fx+ h (fx- vs 1)) vs))
+           (k (if tight 0 1))
+           (s (fx+ k (fxshr (fx+ w 3) 2)))
+           (sb (fx+ (fxshl k 1) (fxshr (fx+ cw 3) 2)))
+           (sr (fx+ (fx* k 3) sb))
+           (first (fx- (fx/ top vs) (fx- vs 1)))
+           (last (if (fx= vs 1) end (fx+ (fxshr end 1) 1)))
+           (hn (if tight end h))
+           (cn (if (and tight (fx< last ch)) last ch))
+           (yb
+             (cond
+               (tight top)
+               ((fx> top 0) (fx- top 1))
+               (t 0)))
+           (bb (if (fx> first 0) first 0))
+           (rb (if tight bb (fx/ bb 2)))
+           (yn (fx* s (fx- hn yb)))
+           (bn (fx* sb (fx- cn bb)))
+           (rn (fx* sr (fx- cn rb)))
+           (py (fill-plane (i32-vec-make yn 0) 0 yn s seed))
+           (pb (fill-plane (i32-vec-make bn 0) 0 bn sb (fx+ seed 49292123)))
+           (pr (fill-plane (i32-vec-make rn 0) 0 rn sr (fx- seed 173142363)))
+           (g (i64-vec-from-list (list s w h 1 1 sb cw ch hs vs sr cw ch hs vs)))
+           (bases (i64-vec-from-list (list yb bb rb)))
+           (drow (fx+ (fx* w 3) pad)))
+      (rows-ok? (jc/render-color-strip-u8 (vec py pb pr) g bases (jc/empty-ycc-tabs) mode w drow top end)
+                mode py pb pr g bases w drow 0 0 top end)))
+
+  ;; Single rows: the first, a middle and the last of a picture with odd height, and a picture of one row.
+  (def- single-rows-ok? ((mode i64) (w i64) (tight bool)) -> bool
+    (and (color-strip-case mode w 21 0 1 0 tight 11) (color-strip-case mode w 21 1 2 0 tight 13)
+         (color-strip-case mode w 21 10 11 2 tight 17) (color-strip-case mode w 21 20 21 0 tight 19)
+         (color-strip-case mode w 1 0 1 0 tight 23)))
+
+  ;; 4:2:0 strips on both sides of each limit between the two scratch layouts: 32 rows up to 1,024 pixels, then w / 8 rows.
+  (def- layouts-ok? () -> bool
+    (and (color-strip-case 2 64 40 0 31 0 t 173) (color-strip-case 2 64 40 1 33 0 t 293)
+         (color-strip-case 2 1024 40 0 31 0 nil 313) (color-strip-case 2 1024 40 0 32 0 t 317)
+         (color-strip-case 2 1032 130 0 128 0 nil 37) (color-strip-case 2 1032 130 0 129 0 t 41)))
+
+  ;; Covers rows taken in pairs (tall strips without padding) and one by one, first and last rows of either parity, widths of
+  ;; every remainder by 4, and the general renderer below 32 pixels.
+  (def test-color-strips () -> bool
+    (and (color-strip-case 2 31 9 0 9 0 nil 173)
+         (color-strip-case 2 32 63 0 63 5 nil 293)
+         (color-strip-case 2 33 65 7 41 0 t 353)
+         (color-strip-case 2 35 65 8 54 0 nil 953)
+         (color-strip-case 2 38 64 19 64 4 t 255)
+         (color-strip-case 2 193 69 9 56 0 nil 151)
+         (color-strip-case 2 641 24 12 14 2 nil 78)
+         (color-strip-case 2 1026 12 3 10 5 nil 113)
+         (color-strip-case 2 1029 12 4 12 0 t 419)
+         (color-strip-case 7 37 23 6 22 5 nil 653)
+         (color-strip-case 7 43 23 5 21 0 t 577)
+         (color-strip-case 1 39 21 5 20 4 nil 277)
+         (color-strip-case 1 64 9 0 9 0 t 73)
+         (single-rows-ok? 2 38 t) (single-rows-ok? 2 640 nil) (single-rows-ok? 7 45 t) (single-rows-ok? 7 98 nil)
+         (single-rows-ok? 1 39 t) (single-rows-ok? 1 64 nil)
+         (layouts-ok?))))
