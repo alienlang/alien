@@ -555,6 +555,8 @@
          "pool-trim! to a target")
     (chk c (and (err-is (dtrim p m -1) "ERR_INVALID_ARG" "negative") (ok-is (dtrim p m 1024) 0)) "pool-trim! arguments")
     (chk c (and (ok-is (dalloc p m 1 1024) g) (ok-is (dfree p m g) nil)) "a trimmed pool still works")
+    (chk c (and (ok-is (mp/pool-set-cap! p 0 (to-mock m)) 0) (fx= (mp/pool-cap-bytes p) 0) (bytes-are p 0 1024))
+         "cap 0 lifts the limit and releases nothing")
     (chk c (and (ok-is (mp/pool-set-cap! p 512 (to-mock m)) 1024) (fx= (mp/pool-cap-bytes p) 512) (bytes-are p 0 0)
                 (err-is (mp/pool-set-cap! p -1 (to-mock m)) "ERR_INVALID_ARG" "negative cap"))
          "pool-set-cap! trims at once")
@@ -582,6 +584,7 @@
     (chk c (and (ok-is (dfree p m b) nil) (ok-is (dfree p m big) nil) (bytes-are p 0 6144) (fx= (mget m (M-FREES)) 0))
          "a busy device keeps blocks idle")
     (chk c (and (err-is (dtrim p m 0) "ERR_CUDA" "busy") (bytes-are p 0 6144)) "failed trim keeps the blocks")
+    (chk c (and (err-is (ddestroy p m) "ERR_CUDA" "busy") (bytes-are p 0 6144)) "failed destroy keeps the pool")
     (let ((x (val-i64 (dalloc p m 1 512))))
       (chk c (err-is (dtrim p m 0) "ERR_CUDA" "busy") "failed trim with a block in use")
       (mock-busy! m nil)
@@ -617,6 +620,21 @@
         (dfree p m e1)
         (chk c (ok-is (mp/pool-drop-stream! p 1 (to-mock m)) nil) "that block does not keep its stream")
         (close-pool c p m nil 1)))))
+
+;; Checks that a successful pool-trim! ends the wait after a failed eviction, so the next free trims again.
+(def- test-pool-trim-wait ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 1024)))
+         (a (val-i64 (dalloc p m 1 1024)))
+         (b (val-i64 (dalloc p m 1 1024)))
+         (d (val-i64 (dalloc p m 1 1024))))
+    (dfree p m a)
+    (mock-busy! m t)
+    (dfree p m b)
+    (mock-busy! m nil)
+    (chk c (and (ok-is (dtrim p m 1024) 1024) (ok-is (dfree p m d) nil) (bytes-are p 0 0))
+         "a successful trim ends the wait")
+    (close-pool c p m nil 0)))
 
 ;; Checks that a full device makes the pool release idle blocks and retry once.
 (def- test-pool-oom ((c i64)) -> nil (!io !ffi)
@@ -870,6 +888,9 @@
            (big (val-i64 (mp/host-pool-alloc! p2 20000000))))
       (chk c (and (ok-is (mp/host-pool-free! p2 big) nil) (bytes-are p2 0 0))
            "the host pool keeps no block above 16 MiB")
+      (chk c (and (ok-is (mp/host-pool-free! p2 (val-i64 (mp/host-pool-alloc! p2 16777216))) nil) (bytes-are p2 0 16777216))
+           "the host pool keeps a block of exactly 16 MiB")
+      (chk c (err-is (mp/host-mem-alloc -1) "ERR_INVALID_ARG" "negative") "host-mem-alloc refuses a negative size")
       (mp/pool-destroy! p2 mp/host-mem-free))))
 
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
@@ -893,6 +914,7 @@
     (test-pool-cap c)
     (test-pool-busy c)
     (test-pool-backoff c)
+    (test-pool-trim-wait c)
     (test-pool-oom c)
     (test-scratch c)
     (test-scratch-faults c)

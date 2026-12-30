@@ -35,6 +35,7 @@
 (extern-c x-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
 (extern-c x-self "pthread_self" () -> u64)
 (extern-c x-getspecific "pthread_getspecific" ((key u32)) -> c-ptr)
+(extern-c x-setspecific "pthread_setspecific" ((key u32) (p c-ptr)) -> i32)
 (extern-c x-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
 (extern-c x-key-delete "pthread_key_delete" ((key u32)) -> i32)
 (extern-c x-uname "uname" ((p c-ptr)) -> i32)
@@ -304,9 +305,17 @@
     (same "report" (list (fg/report-error! g -5 "ERR_RPC x") (fg/last-error-text g)) '(-5 "ERR_RPC x"))
     (fg/report-error! g -5 (s/repeat "y" 600))
     (same "long text is cut" (fg/last-error-text g) (s/repeat "y" 511))
+    ;; No byte of the text room is 0 before this call, so the NUL at 511 can only come from the call itself.
+    (ffi-write-bytes (fg/last-error g) 512 (s/repeat "X" 512))
+    (fg/report-error! g -5 (s/repeat "z" 512))
+    (same "text one byte too long is cut" (ffi-read-str (fg/last-error g) 512) (cat (s/repeat "z" 511) (bytes-byte 0)))
     (fg/clear-error! g)
     (same "clear" (fg/last-error-text g) "")
     (same "bad pins" (list (fg/pin-new! g 0 0) (fg/last-error-text g) (fg/pin-delete! g 0)) '(0 "ERR_INVALID_ARG pinned buffer is NULL" 0))
+    (let ((tok (fg/session-create-begin! g nil)))
+      (same "a session value can't be the closed status -3"
+            (list (fg/session-create-finish! g tok -3 nil) (fg/last-error-text g) (free-locks g))
+            '(0 "ERR_INVALID_ARG session value must be positive" (0 0))))
     (same "a pin with free as its release" (fg/pin-delete! g (fg/pin-new! g (x-malloc 64) 0)) 1)))
 
 ;; An idle child, its idle child, and a second child of the same parent.
@@ -852,8 +861,25 @@
       (ok! "session for op-seq exhausted destroy check" (fx> h 0))
       (wr! g 80 18014398509481983)
       (same "create-begin refuses when op-seq exhausted" (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g)) (list -1 (exhausted) '(0 0)))
-      (same "destroy-begin refuses when op-seq exhausted" (list (fg/session-destroy-begin! g h) (fg/last-error-text g) (free-locks g)) (list -3 (exhausted) '(0 0))))
+      (same "destroy-begin refuses when op-seq exhausted" (list (fg/session-destroy-begin! g h) (fg/last-error-text g) (free-locks g)) (list -3 (exhausted) '(0 0)))
+      (wr! g 80 -1)
+      (same "create-begin refuses a negative op-seq" (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g)) (list -1 (exhausted) '(0 0)))
+      (same "destroy-begin refuses a negative op-seq" (list (fg/session-destroy-begin! g h) (fg/last-error-text g) (free-locks g)) (list -3 (exhausted) '(0 0))))
     0))
+
+;; Thread ids stop at their bound too, and a negative counter gives none. A thread that can't get one is refused with both
+;; locks free, in create and in destroy.
+(def- t-tid-bounds () -> i64 (!io !ffi)
+  (let ((g (fg/guard-open)))
+    (wr! g 112 9007199254740991)
+    (same "create past the last thread id refused" (list (fg/session-create! g 110 nil) (fg/last-error-text g) (free-locks g)) (list 0 (exhausted) '(0 0)))
+    (wr! g 112 -5)
+    (same "a negative thread id counter gives no id" (list (fg/session-create! g 112 nil) (fg/last-error-text g) (free-locks g) (tid-of g)) (list 0 (exhausted) '(0 0) 0))
+    (wr! g 112 9007199254740990)
+    (let ((h (fg/session-create! g 111 nil)))
+      (same "create with the last thread id" (list (fx> h 0) (tid-of g)) (list t 9007199254740991))
+      (same "take the thread id away" (x-setspecific (ffi-read-u32 g 104) 0) 0)
+      (same "destroy-begin without a thread id refused" (list (fg/session-destroy-begin! g h) (fg/last-error-text g) (free-locks g)) (list -3 (exhausted) '(0 0))))))
 
 ;; Every session that was created can be destroyed, however few operation numbers are left. left is how many there are, and
 ;; made is how many of tries sessions can be created.
@@ -984,7 +1010,7 @@
     (t-in-call) (t-unregistered) (t-vulkan) (t-no-child)
     (t-no-record "no memory for a record" 24) (t-no-record "record not installed" 40)
     (t-kept-record) (t-overlap) (t-texts "malloc fails" 24) (t-texts "setspecific fails" 40)
-    (t-nested-fork) (t-vulkan-window) (t-op-identity) (t-fallback-fork-clean) (t-seq-bounds)
+    (t-nested-fork) (t-vulkan-window) (t-op-identity) (t-fallback-fork-clean) (t-seq-bounds) (t-tid-bounds)
     (t-op-seq-reserve) (t-key-leak)
     (t-many-keys "many keys" t) (t-many-keys "many keys, no handlers" nil)
     (t-parent-text "parent with a text" t) (t-parent-text "parent with a text, no handlers" nil)
