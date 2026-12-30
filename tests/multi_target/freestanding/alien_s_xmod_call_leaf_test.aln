@@ -1362,10 +1362,14 @@
     ;; 3. Mode-gate, 4. Stack alignment, 5. Wrong `:ngpr`, 6. ISR, 7. Tail jmp, 8. Local-buf escape, 9. XMM liveness, 10-12. Callee-saved & A64 `.rodata`.
     (irv-cases! irv d "x86-64" ex1
       (:neg "x64-mode-gate" m-forb (cat "(xa-air-mir-dump-v2 \"air-m4b\" nil nil (\n" (mir-x64-fn t "f" 16 8 "(9 \"ext_ok\")" s0) "))\n"))
-      (:neg-ex "x64-nonraw-ngc1" ex9 m-forb (mir-dump-x64 t (list (mir-x64-fn-full t "f" 1 16 "t" 8 "(9 \"ext_9\")" "nil" s0))))
-      (:neg-ex "x64-nonraw-gs512" ex9 m-forb (funcall x64-1 16 8 "(70 7 512) (9 \"ext_9\")" s0))
-      (:neg "x64-nonraw-otherfn" m-forb
+      (:neg-ex "x64-nonraw-ngc1" ex9 "raw Alien-S forbids GC roots" (mir-dump-x64 t (list (mir-x64-fn-full t "f" 1 16 "t" 8 "(9 \"ext_9\")" "nil" s0))))
+      (:neg-ex "x64-nonraw-gs512" ex9 "raw Alien-S forbids instruction (70 7 512)" (funcall x64-1 16 8 "(70 7 512) (9 \"ext_9\")" s0))
+      (:neg "x64-nonraw-otherfn" "raw Alien-S forbids instruction (70 0 0)"
         (mir-dump-x64 t (list (mir-x64-fn t "g" 0 -1 "(70 0 0) (4 0 0)" s0) (mir-x64-fn t "f" 16 8 "(9 \"ext_ok\")" s0))))
+      ;; The same bodies in a dump that is not raw: the extern-leaf allowlist admits no call there.
+      (:neg-ex "x64-hosted-ngc1" ex9 m-forb (cat "(xa-air-mir-dump-v2 \"air-m4b\" nil nil (\n" (mir-x64-fn-full t "f" 1 16 "t" 8 "(9 \"ext_9\")" "nil" s0) "))\n"))
+      (:neg-ex "x64-hosted-gs512" ex9 m-forb (cat "(xa-air-mir-dump-v2 \"air-m4b\" nil nil (\n" (mir-x64-fn t "f" 16 8 "(70 7 512) (9 \"ext_9\")" s0) "))\n"))
+      (:neg "x64-hosted-otherfn" m-forb (cat "(xa-air-mir-dump-v2 \"air-m4b\" nil nil (\n" (mir-x64-fn t "g" 0 -1 "(70 0 0) (4 0 0)" s0) (mir-x64-fn t "f" 16 8 "(9 \"ext_ok\")" s0) "))\n"))
       (:neg "x64-unframed-align0" "unaligned rsp=0" (funcall x64-1 0 -1 "(9 \"ext_ok\")" s0))
       (:neg "x64-framed-align16" "unaligned rsp=-16" (funcall x64-1 16 0 "(9 \"ext_ok\")" s0))
       (:neg "x64-framed-align32" "unaligned rsp=-32" (funcall x64-1 32 16 "(9 \"ext_ok\")" s0))
@@ -1806,7 +1810,7 @@
          (c-m18 " (9 (call \"g\") 1) (14 (call \"ext1\") 1)"))
     (irv-cases! irv d "aarch64" ex1
       ;; Guard 1: dynamic-reload mask 18->2 (callee-returned adr-lbl bit 16 stored to local-buf, reloaded via ldr-rx).
-      (:neg "dyn-mask18" m-ex (funcall mk-lb (mir-a64-fn "g" 0 -1 "(adr-lbl 0 \"xbx_dr_fs_u_0\")" "" s1) b-m18 c-m18))
+      (:neg "dyn-mask18" "ret returns a read-only .rodata label address without --allow-extern-c" (funcall mk-lb (mir-a64-fn "g" 0 -1 "(adr-lbl 0 \"xbx_dr_fs_u_0\")" "" s1) b-m18 c-m18))
       (:neg "dyn-mask18-sink" m-ex (mir-dump-a64 (list (mir-a64-lbuf-f b-m18 c-m18 s1) (mir-a64-fn "g" 0 -1 "(adr-lbl 0 \"xbx_dr_fs_u_0\")" "" s1))))
       (:ok "r5-l1-dyn-mask18-ok" (funcall mk-lb (mir-a64-fn "g" 0 -1 "(movz 0 42 0)" "" s1) b-m18 c-m18))
       ;; Guard 2: dynamic-reload scale dropped (scaled ldr-rw idx 2/3 LSL 2 reads ptr at buf+8).

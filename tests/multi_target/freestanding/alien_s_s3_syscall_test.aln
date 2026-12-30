@@ -108,7 +108,7 @@
       (s3-fail "Apple iOS MIR" "supported Linux" (s3-irv mir "aarch64-apple-ios" t))
       (s3-mutant mir target "svc #1" "(svc 0)" "(svc 1)" "only svc #0")
       (s3-mutant mir target "AArch64 frame passed to svc" "(svc 0)" "(add-i 0 31 0) (svc 0)" "address passed to svc")
-      (s3-mutant mir target "x28 write with svc" "(svc 0)" "(mov-rr 28 0) (svc 0)" "no-TC")
+      (s3-mutant mir target "x28 write with svc" "(svc 0)" "(mov-rr 28 0) (svc 0)" "forbidden modification of TC register x28")
       (s3-live-mutants mir target t (if bare '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) '(1 2 3 4 5 8)))
       (s3-mutant mir target "explicit platform x18 write" "(svc 0)" "(svc 0) (movz 18 1 0)" "forbidden write to platform register x18"))
     (progn
@@ -131,7 +131,7 @@
       (s3-mutant mir target "standalone bsr then read dead dst" "(53)" "(53) (139 1 0) (1 0 1)" "read of syscall-clobbered GPR")
       (s3-mutant mir target "bsr with dead source" "(53)" "(53) (139 1 6)" "read of syscall-clobbered GPR")
       (s3-mutant mir target "bsr pair with dead cmove source" "(53)" "(53) (139 1 0) (76 \"e\" 1 2)" "read of syscall-clobbered GPR")
-      (s3-mutant mir target "gs write with syscall" "(53)" "(71 8 0) (53)" "no-TC")
+      (s3-mutant mir target "gs write with syscall" "(53)" "(71 8 0) (53)" "forbidden direct gs: write to private thread-context slot")
       ;; R2 Fix 1: unquoted symbol mode, unknown string mode, -O2, and hosted mode without --strict-unpriv --allow-syscall.
       (s3-r2-mode-negatives mir target nil)))
   (if a64 (s3-r2-mode-negatives mir target t) nil)
@@ -1117,13 +1117,25 @@
         "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil " (ev "h" "" "") ") "
         "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
         ") (syscall-abi \"a64-svc0\"))\n"))
-      (s3-fail "a64 callee returning raw adr-lbl passed to svc rejected" "address passed to svc"
+      (s3-fail "a64 callee returning raw adr-lbl passed to svc rejected" "ret returns a read-only .rodata label address without --allow-extern-c"
+        (s3-irv mir-b "aarch64-none" t))
+      (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+        "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ") "
+        "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil " (ev "h" "" "") ") "
+        ") (syscall-abi \"a64-svc0\"))\n"))
+      (s3-fail "a64 caller-first: callee returning raw adr-lbl passed to svc rejected" "address passed to svc"
         (s3-irv mir-b "aarch64-none" t))
       (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
         "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 1 \"f\") (and-bm 0 0 0 1) (ldr-rb 0 1 0 0) (ret)) nil " (ev "h" "" "") ") "
         "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
         ") (syscall-abi \"a64-svc0\"))\n"))
-      (s3-fail "a64 callee loading from code-label adr-lbl passed to svc rejected" "address passed to svc"
+      (s3-fail "a64 callee loading from code-label adr-lbl passed to svc rejected" "ret returns a read-only .rodata label address without --allow-extern-c"
+        (s3-irv mir-b "aarch64-none" t))
+      (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+        "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ") "
+        "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 1 \"f\") (and-bm 0 0 0 1) (ldr-rb 0 1 0 0) (ret)) nil " (ev "h" "" "") ") "
+        ") (syscall-abi \"a64-svc0\"))\n"))
+      (s3-fail "a64 caller-first: callee loading from code-label adr-lbl passed to svc rejected" "address passed to svc"
         (s3-irv mir-b "aarch64-none" t))))
   t)
 
@@ -1152,7 +1164,13 @@
       "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (ret)) nil " (ev "h" "" "") ") "
       "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
-    (s3-fail "a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (s3-fail "a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "ret returns a read-only .rodata label address without --allow-extern-c" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"xbx_dr_code\" 0 0 t ((lbl \"xbx_dr_code\") (movz 0 1 0) (ret)) nil " (ev "xbx_dr_code" "" "") ") "
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ") "
+      "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (ret)) nil " (ev "h" "" "") ") "
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 caller-first: summary-pass callee loading fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
     (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
       "(\"xbx_dr_code\" 0 16 t ((lbl \"xbx_dr_code\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "xbx_dr_code" "" "") ")"
       ") (syscall-abi \"a64-svc0\"))\n"))
