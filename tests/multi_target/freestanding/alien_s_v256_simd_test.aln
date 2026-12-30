@@ -557,18 +557,41 @@
        "\tvzeroupper\n\tleaq 3(%rdi), %rax\n\tret\n"
        "\t.globl h_cb_addr\n\t.type h_cb_addr, @function\nh_cb_addr:\n\tleaq h_cb(%rip), %rax\n\tret\n"
        "\t.section .note.GNU-stack,\"\",%progbits\n"))
-;; Compile one leaf module at `opt` and, when `cc` is present, run its host. The caller passes nil for `cc` whenever
-;; live execution is off (no compiler, or /proc/cpuinfo did not prove AVX2, FMA3 and F16C), so the compile and
-;; verify-ir checks still run at every level while no binary holding contract leaves, guard fault programs included,
-;; ever executes. Live hosts compile with `--caps ffi,io`, link with `cc` as linker only and `-pthread`, run through
-;; the guards on both dispatch paths, and prove every guard with `check-guard-faults` (the kernel host calls its
-;; checked-address leaves in bounds, so their guards are fault-checked too). Because cpuinfo proved the features,
-;; the plain run must take the AVX2 path: a dispatch that disagrees is a failure, not a skip.
-(def- v256-build-host ((alien str) (irv str) (cc (list str)) (d str) (name str) (opt str) (host-src str) (leaf-src str) (leaf-args (list str))) -> bool (!io !fs !exec)
+;; Compile one pure-Alien host. A host doesn't depend on the optimization level of the leaves it calls, so every
+;; caller builds it once and links that one object against each level.
+(def- v256-compile-host ((alien str) (lbl str) (host-src str) (host-o str)) -> bool (!io !exec)
+  (progn (run-ok (cat lbl ": compile host")
+           (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "ffi,io" "--target" "x86-64-linux" "--lib-dir" "lib" "--lib-dir" "tests/multi_target/freestanding/hosts_v256" "--file" host-src "--out-obj" host-o))
+         t))
+
+;; Build everything a live module shares across its levels, once: the host, its callee-saved guards and, for the
+;; ffi module, the clobber assembly. Returns the objects a link puts in front of the host, which is the clobber
+;; object for ffi and nothing else. A nil `cc` means live execution is off, so nothing builds.
+(def- v256-prepare-host ((alien str) (cc (list str)) (d str) (name str) (host-src str)) -> (list str) (!io !fs !exec)
+  (if (null cc)
+    nil
+    (progn (v256-compile-host alien name host-src (cat d "/" name "-host.o"))
+           (guard/build-guards cc "x86-64-linux" (guard/plain-guards (cdr (assoc name (host-mods)))) (cat d "/" name "-guards.o"))
+           (if (equal name "ffi")
+             (let ((o (cat d "/ffi-clobber.o")))
+               (write-file (cat d "/ffi-clobber.S") (ffi-clobber-asm))
+               (run-ok "ffi: assemble clobber" (append cc (list "-c" (cat d "/ffi-clobber.S") "-o" o)))
+               (list o))
+             nil))))
+
+;; Compile one leaf module at `opt` and, when `cc` is present, run it against the host that `v256-prepare-host`
+;; built. The caller passes nil for `cc` whenever live execution is off (no compiler, or /proc/cpuinfo did not
+;; prove AVX2, FMA3 and F16C), so the compile and verify-ir checks still run at every level while no binary
+;; holding contract leaves, guard fault programs included, ever executes. Live programs link with `cc` as linker
+;; only and `-pthread`, run through the guards on both dispatch paths, and prove every guard with
+;; `check-guard-faults` (the kernel host calls its checked-address leaves in bounds, so their guards are
+;; fault-checked too). Because cpuinfo proved the features, the plain run must take the AVX2 path: a dispatch that
+;; disagrees is a failure, not a skip.
+(def- v256-build-host ((alien str) (irv str) (cc (list str)) (d str) (name str) (opt str) (pre (list str)) (leaf-src str) (leaf-args (list str))) -> bool (!io !fs !exec)
   (let* ((base (cat d "/" name opt))
          (lbl (cat name " " opt))
          (leaf-o (cat base "-leaf.o"))
-         (host-o (cat base "-host.o"))
+         (host-o (cat d "/" name "-host.o"))
          (exe (cat base))
          (guards (guard/plain-guards (cdr (assoc name (host-mods)))))
          (gobj (cat d "/" name "-guards.o")))
@@ -577,33 +600,40 @@
         (append (list alien "--target" "x86-64-linux" opt "--allow-fp-simd" "--file" leaf-src "--out-obj" leaf-o "--emit-mir" (cat base ".mir") "--verify-ir" "--ir-verify-bin" irv) leaf-args))
       (if (null cc)
         nil
-        (progn
-          (run-ok (cat lbl ": compile host")
-            (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "ffi,io" "--target" "x86-64-linux" "--lib-dir" "lib" "--lib-dir" "tests/multi_target/freestanding/hosts_v256" "--file" host-src "--out-obj" host-o))
-          (guard/build-guards cc "x86-64-linux" guards gobj)
-          (let* ((asm-obj (if (equal name "ffi") (let ((o (cat d "/ffi-clobber.o"))) (write-file (cat d "/ffi-clobber.S") (ffi-clobber-asm)) (run-ok (cat lbl ": assemble clobber") (append cc (list "-c" (cat d "/ffi-clobber.S") "-o" o))) o) nil))
-                 (pre (if (null asm-obj) nil (list asm-obj)))
-                 (link-args (append pre (list host-o leaf-o gobj "-pthread")))
-                 (fault-link (append pre (list host-o leaf-o "-pthread")))
-                 (_l (run-ok (cat lbl ": link (cc as linker)") (append cc (append (list "-O2" "-o" exe) link-args))))
-                 (o1 (run-ok (cat lbl ": run") (list exe)))
-                 (o2 (run-ok (cat lbl ": run with ALIEN_NO_AVX2=1") (list "env" "ALIEN_NO_AVX2=1" exe)))
-                 (missed (guard/check-guard-faults cc "x86-64-linux" guards fault-link nil d)))
-            (progn
-              (ck (cat lbl ": guard faults missed=" missed) (equal missed ""))
-              (ck (cat lbl ": AVX2 path with 0 mismatches, scalar path under ALIEN_NO_AVX2=1")
-                  (and (s/contains o1 "path=avx2 bad=0") (s/contains o2 "path=scalar bad=0")))
-              t)))))))
+        (let* ((link-args (append pre (list host-o leaf-o gobj "-pthread")))
+               (fault-link (append pre (list host-o leaf-o "-pthread")))
+               (_l (run-ok (cat lbl ": link (cc as linker)") (append cc (append (list "-O2" "-o" exe) link-args))))
+               (o1 (run-ok (cat lbl ": run") (list exe)))
+               (o2 (run-ok (cat lbl ": run with ALIEN_NO_AVX2=1") (list "env" "ALIEN_NO_AVX2=1" exe)))
+               (missed (guard/check-guard-faults cc "x86-64-linux" guards fault-link nil d)))
+          (progn
+            (ck (cat lbl ": guard faults missed=" missed) (equal missed ""))
+            (ck (cat lbl ": AVX2 path with 0 mismatches, scalar path under ALIEN_NO_AVX2=1")
+                (and (s/contains o1 "path=avx2 bad=0") (s/contains o2 "path=scalar bad=0")))
+            t))))))
 
 (def- leaf-args ((name str)) -> (list str)
   (if (equal name "ffi") (list "--allow-extern-c") (list "--allow-bounded-recursion")))
+
+;; The suite traps hundreds of processes on purpose, so the core limit they run under decides whether it takes
+;; seconds or minutes. This checks the wrapper itself, starting from the 0 that a piped core dump handler
+;; ignores (soft only, since a plain `ulimit -c 0` also zeroes the hard limit): what comes out has to be 1 byte,
+;; unless a hard limit of 0 leaves no room to raise it.
+(def- check-no-core () -> bool (!io !fs-ro !exec)
+  (if (not (sh/exec-p "/usr/bin/prlimit"))
+    t
+    (let* ((inner (guard/no-core-argv (list "/bin/sh" "-c" "/usr/bin/prlimit --core --pid $$ --noheadings --output SOFT,HARD")))
+           (r (run-rc (append (list "/bin/sh" "-c" "ulimit -S -c 0; exec \"$@\"" "sh") inner)))
+           (w (s/split-ws (cdr r))))
+      (ck (cat "trapping programs run with a 1-byte core limit (got " (s/trim (cdr r)) ")")
+          (and (fx= (car r) 0) (fx= (len w) 2) (or (equal (nth 0 w) "1") (equal (nth 1 w) "0")))))))
 
 ;; Run the kernel bounds traps: each case runs in its own process and must die with SIGILL (status -4).
 (def- v256-run-bounds ((exe-prefix str) (cases i64) (i i64)) -> bool (!io !exec)
   (if (fx>= i cases)
     t
     (let* ((exe (cat exe-prefix))
-           (r (run-rc (list "env" (cat "V256_BOUND_CASE=" (str i)) exe)))
+           (r (run-rc (guard/no-core-argv (list "env" (cat "V256_BOUND_CASE=" (str i)) exe))))
            (rc (car r)))
       (ck (cat exe " bounds case " (str i) " traps (rc=" (str rc) ")") (fx= rc -4))
       (v256-run-bounds exe-prefix cases (fx+ i 1)))))
@@ -639,6 +669,14 @@
       (if (null (nth 4 r)) (run-ok (cat "accepts: " (nth 0 r)) argv) (run-fail (cat "rejects: " (nth 0 r)) (nth 4 r) argv))
       (run-cli-rows alien irv d (cdr rows)))))
 
+;; Build the inlined-loop host and its guards once, since all four variants at all three levels call the same
+;; two leaves through the same host. Nothing builds when live execution is off.
+(def- v256-prepare-loop ((alien str) (cc (list str)) (d str)) -> bool (!io !fs !exec)
+  (if (null cc)
+    nil
+    (progn (guard/build-guards cc "x86-64-linux" (guard/plain-guards (list "p_init" "f")) (cat d "/loop-guards.o"))
+           (v256-compile-host alien "inlined loop" "tests/multi_target/freestanding/hosts_v256/v256_loop_host.aln" (cat d "/loop-host.o")))))
+
 ;; Compile and verify the loop modules `ms` at `opt`, and run each one when `cc` is present, comparing every lane.
 ;; `cc` is nil whenever live execution is off, and the 512-bit module also needs /proc/cpuinfo to prove AVX-512
 ;; before its host runs; a zero first lane in a host that did run is a wrong result, never a skip.
@@ -651,8 +689,6 @@
             ((and (equal (nth 0 m) "v512") (not (equal (v256-cpu-state (v256-avx512-need)) "yes")))
              (v256-skip (cat lbl ": /proc/cpuinfo does not prove AVX-512 (state=" (v256-cpu-state (v256-avx512-need)) ")")))
             (t (progn
-                 (guard/build-guards cc "x86-64-linux" (guard/plain-guards (list "p_init" "f")) (cat d "/loop-guards.o"))
-                 (run-ok (cat lbl ": compile host") (list alien "-O2" "--verify-ir" "--strict-types" "--caps" "ffi,io" "--target" "x86-64-linux" "--lib-dir" "lib" "--lib-dir" "tests/multi_target/freestanding/hosts_v256" "--file" "tests/multi_target/freestanding/hosts_v256/v256_loop_host.aln" "--out-obj" (cat d "/loop-host.o")))
                  (run-ok (cat lbl ": link") (append cc (list "-O2" "-o" base (cat d "/loop-host.o") o (cat d "/loop-guards.o") "-pthread")))
                  (let ((out (run-ok (cat lbl ": run") (list base))))
                    (if (equal out (nth 2 m))
@@ -719,12 +755,14 @@
          (f (sub rest 0 (s/index-of rest "(\"xfn:"))) (n (count-in f "(105)" 0)))
     (ck (cat "kern -O2: exactly 1 vzeroupper in k_from_bf (got " (str n) ")") (fx= n 1))))
 
-;; One leaf module at -O1, -O2 and -Os, with live hosts only when `cc` is present.
+;; One leaf module at -O1, -O2 and -Os, against one host when `cc` is present.
 (def- v256-host-module ((alien str) (irv str) (cc (list str)) (d str) (name str)) -> bool (!io !fs !exec)
-  (let ((host (cat "tests/multi_target/freestanding/hosts_v256/" (host-file name))) (leaf (cat d "/" name ".als")))
-    (progn (v256-build-host alien irv cc d name "-O1" host leaf (leaf-args name))
-           (v256-build-host alien irv cc d name "-O2" host leaf (leaf-args name))
-           (v256-build-host alien irv cc d name "-Os" host leaf (leaf-args name))
+  (let* ((host (cat "tests/multi_target/freestanding/hosts_v256/" (host-file name)))
+         (leaf (cat d "/" name ".als"))
+         (pre (v256-prepare-host alien cc d name host)))
+    (progn (v256-build-host alien irv cc d name "-O1" pre leaf (leaf-args name))
+           (v256-build-host alien irv cc d name "-O2" pre leaf (leaf-args name))
+           (v256-build-host alien irv cc d name "-Os" pre leaf (leaf-args name))
            t)))
 
 ;; Run the whole suite. The CPU probe comes first, before any binary holding wide contract leaves can run: only a
@@ -742,6 +780,7 @@
       (if (equal cpu "yes") nil
         (v256-skip (cat "AVX2/FMA3/F16C live execution: /proc/cpuinfo state=" cpu " (no wide binary runs)")))
       (if (null live) nil (v256-probe-cc live))
+      (check-no-core)
       (sh/with-temp-dir "alien-s-v256-"
         (lambda ((d str))
           (progn (write-file (cat d "/ops.als") (ops-als))
@@ -761,6 +800,7 @@
                    (progn (v256-run-bounds (cat d "/kern-O1") (v256-bound-cases) 0)
                           (v256-run-bounds (cat d "/kern-O2") (v256-bound-cases) 0)
                           (v256-run-bounds (cat d "/kern-Os") (v256-bound-cases) 0)))
+                 (v256-prepare-loop alien live d)
                  (run-inlined alien irv live d "-O1")
                  (run-inlined alien irv live d "-O2")
                  (run-inlined alien irv live d "-Os")
