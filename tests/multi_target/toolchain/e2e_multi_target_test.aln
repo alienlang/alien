@@ -6,6 +6,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import testkit :as tk)
 (import mt_test_helpers :only (exec-argv file-nonempty-p probe-dirs tally-check tally-skip user-mt-tmpdir))
 
 ;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed only under explicit
@@ -620,27 +621,11 @@
          (st14 (tally-check st13 "P2-neg-ios-rejects-jit" (not (fx= (nth 0 r-ij) 0))))
          (st15 (tally-check st14 "P2-neg-ios-rejects-exec" (not (fx= (nth 0 r-ix) 0))))
          ;; --- 9. Unit regression checks: RT2-M1 (local x64-plt32 offset) & RT2-M2 (Apple svc fail-closed) ---
-         (unit-src (cat tmp "/rt2_unit.aln"))
-         (unit-bin (cat tmp "/rt2_unit_bin"))
-         (_wu (write-file unit-src
-                (cat (read-file "build/xa_compiler_all.aln")
-                     "\n(def main () (!io !try)\n"
-                     "  (let* ((local-m (put (map) \"loc_fn\" (xa-obj-mk-sym \"loc_fn\" 'text 64 0 'func)))\n"
-                     "         (r (xa-obj-mk-treloc 8 'x64-plt32 'text \"loc_fn\" 0 12))\n"
-                     "         (bs (reverse (xa-obj-elf-emit-x64-treloc r 128 local-m (map) nil)))\n"
-                     "         (add0 (nth 16 bs))\n"
-                     "         (_ok1 (if (fx= add0 60) t (error (cat \"RT2-M1 bad local plt32 addend: \" (str add0)))))\n"
-                     "         (td (xa-tgt-lookup \"aarch64-apple-darwin\"))\n"
-                     "         (tr (xa-try (lambda () (xa-be-a64-emit-obj-bundle (list (list 'lbl \"f\") (list 'svc 0)) nil 0 nil nil td nil))))\n"
-                     "         (_ok2 (if (and (eq (at tr 0) 'err) (fx>= (string-find (str (at tr 1)) \"svc\" 0) 0)) t\n"
-                     "                 (error (cat \"RT2-M2 expected Apple svc reject, got: \" (str tr))))))\n"
-                     "    (progn (print \"RT2_UNIT_CHECKS_OK\") 0)))\n")))
-         (r-uc (e2e-must-ok "rt2-unit-compile"
-                 (list alien "--no-typecheck" "--out-elf" unit-bin "--file" unit-src)))
-         (r-ur (e2e-must-ok "rt2-unit-run" (list unit-bin "--call" "main"))))
+         ;; The selftest compiler already holds the whole compiler, so these two calls run there instead of in a
+         ;; fresh compile of build/xa_compiler_all.aln with a tiny main appended.
+         (r-ur (e2e-must-ok "rt2-unit-run" (list (tk/resolve-selftest-compiler) "--call" "xa-rt2-obj-unit-selftest-cli"))))
     (tally-check st15 "RT2-M1-local-plt32-and-RT2-M2-apple-svc-reject"
-      (and (fx= (nth 0 r-uc) 0) (fx= (nth 0 r-ur) 0)
-           (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
+      (and (fx= (nth 0 r-ur) 0) (s/contains (nth 1 r-ur) "RT2_UNIT_CHECKS_OK")))))
 
 ;; Run all Phase 1 (x86-64 Linux live + AArch64 Linux ELF64 .o) and Phase 2 (Apple Mach-O) E2E tests.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

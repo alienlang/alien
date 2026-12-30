@@ -481,25 +481,40 @@
                      "--out-obj" (cat d "/repo" (str n) opt ".o") "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify") nil nil 60))))
       (nv-repo-jobs d opt (cdr files) (+ k 2) (cons (job "aarch64-linux" (+ k 1)) (cons (job "x86-64-linux" k) acc))))))
 
-;; Number of the paired results that verify at `-O2`, failing on one that verifies only at `-O1`. Modules that need more flags or
-;; other files fail at both levels, except the two in `must`.
+;; True when the `-O1` result decides a refused `-O2` build `b`. A build that `-O2` verifies cannot be one that `-O2`
+;; refuses, and an x86-64 module on AArch64 is outside the claim, so neither needs an `-O1` compile.
+(def- nv-repo-needs-o1? ((b any)) -> bool
+  (and (not (= (at b 1) 0)) (not (and (s/starts-with (at b 0) "aarch64-linux ") (s/ends-with (at b 0) "_x64_s.als")))))
+
+;; The `-O1` jobs of `jobs` whose `-O2` result in `r2` needs one, in the same order.
+(def- nv-repo-o1-jobs ((jobs (list any)) (r2 (list any)) (acc (list any))) -> (list any)
+  (if (null jobs) (reverse acc)
+    (nv-repo-o1-jobs (cdr jobs) (cdr r2) (if (nv-repo-needs-o1? (car r2)) (cons (car jobs) acc) acc))))
+
+;; Number of the results in `r2` that verify at `-O2`, failing on one that verifies only at `-O1`. `r1` holds exactly the
+;; `-O1` results that `nv-repo-needs-o1?` asks for, in order. Modules that need more flags or other files fail at both
+;; levels, except the two in `must`.
 (def- nv-repo-check ((r1 (list any)) (r2 (list any)) (must (list str)) (ok i64)) -> i64
-  (if (null r1) ok
-    (let* ((a (car r1)) (b (car r2)) (id (at a 0)))
-      (cond ((= (at b 1) 0) (nv-repo-check (cdr r1) (cdr r2) must (+ ok 1)))
-            ((and (s/starts-with id "aarch64-linux ") (s/ends-with id "_x64_s.als")) (nv-repo-check (cdr r1) (cdr r2) must ok))
-            ((or (= (at a 1) 0) (member id must)) (error (cat "-O2 --verify-ir refuses " id ": " (at b 2) (at b 3))))
-            (t (nv-repo-check (cdr r1) (cdr r2) must ok))))))
+  (cond ((null r2) (if (null r1) ok (error "-O1 results are left over after the -O2 results")))
+        ((= (at (car r2) 1) 0) (nv-repo-check r1 (cdr r2) must (+ ok 1)))
+        ((not (nv-repo-needs-o1? (car r2))) (nv-repo-check r1 (cdr r2) must ok))
+        ((null r1) (error (cat "no -O1 result for the refused -O2 build " (at (car r2) 0))))
+        (t (let* ((a (car r1)) (b (car r2)) (id (at b 0)))
+             (cond ((not (equal (at a 0) id)) (error (cat "-O1 result " (at a 0) " does not pair with -O2 result " id)))
+                   ((or (= (at a 1) 0) (member id must)) (error (cat "-O2 --verify-ir refuses " id ": " (at b 2) (at b 3))))
+                   (t (nv-repo-check (cdr r1) (cdr r2) must ok)))))))
 
 ;; `-O2` must verify every `ext/` module that `-O1` verifies. `swf32_rmsnorm` in `simd_wide_f32.als` and `ampk_exec_logit_rules`
-;; in `ampk_whisper_s.als` inline a vector reduction into a caller with other calls.
+;; in `ampk_whisper_s.als` inline a vector reduction into a caller with other calls. The `-O2` builds run first, because only
+;; a build they refuse can still fail the claim; `-O1` then decides those builds alone.
 (def- nv-repo-modules ((d str)) -> any (!io !exec !fs !actors !try)
   (let* ((files (s/split-lines (s/trim (nv-run (list "find" "ext" "-name" "*.als")))))
          (red '("ext/ml/rt_aln/cpu/simd_wide_f32.als" "ext/ml_mobile/ampk_whisper_s.als"))
-         (r1 (sh/run-parallel 8 (nv-repo-jobs d "-O1" files 0 nil))) (r2 (sh/run-parallel 8 (nv-repo-jobs d "-O2" files 0 nil)))
          (must (list (cat "x86-64-linux " (car red)) (cat "x86-64-linux " (cadr red)) (cat "aarch64-linux " (car red)) (cat "aarch64-linux " (cadr red)))))
     (if (and (member (car red) files) (member (cadr red) files)) nil (error (cat "ext/ modules not found: " (format-sexp files))))
-    (print (cat "[PASS] -O2 verifies " (str (nv-repo-check r1 r2 must 0)) " ext/ module builds and refuses none that -O1 accepts"))))
+    (let* ((r2 (sh/run-parallel 8 (nv-repo-jobs d "-O2" files 0 nil)))
+           (r1 (sh/run-parallel 8 (nv-repo-o1-jobs (nv-repo-jobs d "-O1" files 0 nil) r2 nil))))
+      (print (cat "[PASS] -O2 verifies " (str (nv-repo-check r1 r2 must 0)) " ext/ module builds and refuses none that -O1 accepts")))))
 
 ;;; ---- Contracts ----
 

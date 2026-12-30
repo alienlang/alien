@@ -4034,3 +4034,18 @@
                   (xa-bigint-imm-bitcast-ok-p) (xa-bigint-imm-leaf-ok-p big neg))))
     (print (if ok "[PASS] xa-bigint-imm-selftest-cli" "[FAIL] xa-bigint-imm-selftest-cli"))
     (if ok 0 1)))
+
+;; Unit regressions for the multi-target end-to-end suite: a local x86-64 PLT32 relocation gets the offset of the
+;; local symbol, and the AArch64 object bundle refuses a raw `svc` on Apple. They live here because the selftest
+;; compiler already holds the whole compiler, so the suite need not compile it again for these two calls.
+(def xa-rt2-obj-unit-selftest-cli () (!io !try)
+  (let* ((local-m (put (map) "loc_fn" (xa-obj-mk-sym "loc_fn" 'text 64 0 'func)))
+         (r (xa-obj-mk-treloc 8 'x64-plt32 'text "loc_fn" 0 12))
+         (bs (reverse (xa-obj-elf-emit-x64-treloc r 128 local-m (map) nil)))
+         (add0 (nth 16 bs))
+         (_ok1 (if (fx= add0 60) t (error (cat "RT2-M1 bad local plt32 addend: " (str add0)))))
+         (td (xa-tgt-lookup "aarch64-apple-darwin"))
+         (tr (xa-try (lambda () (xa-be-a64-emit-obj-bundle (list (list 'lbl "f") (list 'svc 0)) nil 0 nil nil td nil))))
+         (_ok2 (if (and (eq (at tr 0) 'err) (fx>= (string-find (str (at tr 1)) "svc" 0) 0)) t
+                 (error (cat "RT2-M2 expected Apple svc reject, got: " (str tr))))))
+    (print "RT2_UNIT_CHECKS_OK") 0))
