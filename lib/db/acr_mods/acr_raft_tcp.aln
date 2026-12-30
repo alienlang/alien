@@ -548,23 +548,32 @@
                                     (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx)))))
       (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 (len body))))))))
 
+  ;; Open file p for reading: its descriptor, -2 when there is none, or another error. Only a regular file is opened (flags
+  ;; 384 = NONBLOCK|REGONLY): a named pipe would hold the start up for ever. A link to nowhere isn't a missing file.
+  (def- open-regular ((p str)) -> i64 !fs
+    (let ((fd (fd-open p 384 0))) (if (and (fx= fd -2) (not (equal (fd-fstatat -100 p 1) -2))) -5 fd)))
+
+  ;; The first max + 1 bytes of file p, or all when it has fewer; nil when there is none. The byte more is for the check of the
+  ;; length: it refuses a longer file, whose size is never asked for and takes no memory. An error means that it can't be read.
+  (def- read-at-most ((p str) (max i64)) -> (res/Result (? str) str) (!fs !try)
+    (let ((fd (open-regular p)))
+      (cond ((fx= fd -2) (res/Ok nil))
+            ((fx< fd 0) (res/Err "open failed"))
+            (t (let* ((r (res/from-try (xa-try (lambda () -> (? str) (fd-pread fd (fx+ max 1) 0))))) (_ (fd-close fd))) r)))))
+
   ;; Load <dir>/raft_meta.bin returning #(term voted-for snap-idx snap-term applied-idx); initializes defaults only when
   ;; the file is absent and fails closed on truncated, unreadable or CRC-corrupt metadata.
-  (def- load-raft-meta ((dir str)) -> (res/Result (vec i64) str) (!fs-ro !try)
-    (let* ((p (cat dir "/raft_meta.bin")) (st (xa-try (lambda () (sys-stat p)))))
-      (if (and (vecp st) (eq (vec-ref st 0) 'ok) (null (vec-ref st 1)))
-        (res/Ok (vec 0 -1 0 0 0))
-        (let ((rd (xa-try (lambda () (read-file p)))))
-          (if (not (and (vecp rd) (eq (vec-ref rd 0) 'ok)))
-            (res/Err "raft_meta.bin read failed")
-            (let ((s (vec-ref rd 1)))
-              (if (and (fx= (len s) 48)
-                       (string-eq-at s 0 "RMET")
-                       (fx= (bytes-u32-at s 44) (crc-at s 0 44)))
-                (match (dec-i61s-loop s (list 4 12 20 28 36) nil)
-                  ((res/Err _) (res/Err "raft_meta.bin i61 out of range"))
-                  ((res/Ok vs) (res/Ok vs)))
-                (res/Err "raft_meta.bin corrupt or truncated"))))))))
+  (def- load-raft-meta ((dir str)) -> (res/Result (vec i64) str) (!fs !try)
+    (match (read-at-most (cat dir "/raft_meta.bin") 48)
+      ((res/Err _) (res/Err "raft_meta.bin read failed"))
+      ((res/Ok s)
+       (cond
+         ((null s) (res/Ok (vec 0 -1 0 0 0)))
+         ((and (fx= (len s) 48) (string-eq-at s 0 "RMET") (fx= (bytes-u32-at s 44) (crc-at s 0 44)))
+          (match (dec-i61s-loop s (list 4 12 20 28 36) nil)
+            ((res/Err _) (res/Err "raft_meta.bin i61 out of range"))
+            ((res/Ok vs) (res/Ok vs))))
+         (t (res/Err "raft_meta.bin corrupt or truncated"))))))
 
   ;; Cut the file fd back to n bytes and sync that; negative when either fails.
   (def- cut-back ((fd i64) (n i64)) -> i64 !fs (let ((rc (fd-ftruncate fd n))) (if (fx< rc 0) rc (fd-fdatasync fd))))
@@ -719,7 +728,7 @@
   ;; Read <dir>/raft_log.bin as #(log last-idx last-term) without changing it; a missing file is an empty log.
   (def- load-raft-log ((dir str) (sidx i64) (stm i64))
       -> (res/Result (tuple (map i64 RaftLogRec) i64 i64) str) (!fs !try)
-    (let ((fd (fd-open (cat dir "/raft_log.bin") 0 0)))
+    (let ((fd (open-regular (cat dir "/raft_log.bin"))))
       (cond
         ((fx= fd -2) (res/Ok (vec (map) sidx stm)))
         ((fx< fd 0) (res/Err "raft_log.bin can't be read"))
@@ -1360,9 +1369,10 @@
   ;; message. One that isn't newer than the last applied entry aidx is done: installing it would take back later entries.
   ;; Any other fault is an error, since rows of the snapshot may be in the row database already. A node saves the term of a
   ;; snapshot before the snapshot, so a lower tm means that the metadata is lost or old.
-  (def- load-snap ((dir str) (tm i64) (aidx i64)) -> (res/Result (? RaftTcpRpc) str) (!fs-ro !try)
-    (let ((p (cat dir "/raft_snap.bin")) (bad "raft_snap.bin, a snapshot that was being installed, can't be read"))
-      (match (res/from-try (xa-try (lambda () -> (? str) (if (null (sys-stat p)) nil (read-file p)))))
+  (def- load-snap ((dir str) (tm i64) (aidx i64)) -> (res/Result (? RaftTcpRpc) str) (!fs !try)
+    (let ((bad "raft_snap.bin, a snapshot that was being installed, can't be read"))
+      ;; A frame has 8 bytes around its payload.
+      (match (read-at-most (cat dir "/raft_snap.bin") (fx+ (RAFT-TCP-MAX-FRAME) 8))
         ((res/Err _) (res/Err bad))
         ((res/Ok s)
          (if (null s)

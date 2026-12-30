@@ -417,6 +417,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   On x86-64, the compiler also runs this analysis for packed-vector loops in modules above 2,048 functions with no
   write-proof proposals. A reverse-call worklist replaces repeated full-module scans for single-value call summaries.
 - The database design points to the known problems of change streams and rejoins.
+- **A TCP Raft node looks at the length of its metadata and of a stored snapshot before it reads them:** with a `raft_meta.bin` or
+  `raft_snap.bin` of 100 MB, `db.acr_raft_tcp` took 202 MB of memory before it refused to start. It now takes 1.6 and 3 MB. A named pipe in the place of these files or of
+  `raft_log.bin` no longer holds the start up for ever, and a link to nowhere no longer counts as a missing file: the node refuses both.
 - **A TCP Raft node that runs out of memory says so:** its ticker is an actor, and one that gets no memory ends before its first line. The
   node of `db.acr_raft_tcp` then stayed alive without elections or heartbeats, and printed nothing. It now ends with a message. A
   leader notices at its next heartbeat when a request to another node is lost this way; before, that cost an election. The

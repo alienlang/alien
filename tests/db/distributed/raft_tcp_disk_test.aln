@@ -1,7 +1,7 @@
 ;;; tests/db/distributed/raft_tcp_disk_test.aln -- Real Raft node processes on a disk that fails, or whose files are damaged
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
-;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it.
+;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it, as do two checks of how much is read.
 ;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
 ;;; To run single cases: build with --out-elf <file>, then <file> --call main -- --case <case> (or <case> <case>).
 
@@ -516,6 +516,48 @@
          (_g (progn (write-file m (meta-bytes 5000 0)) (write-file f good))) (n2 (must-start c 0)) (c9 (chk (cat "snapshot on the disk that is right: it is installed, " (seen p)) (and (eq a 'yes) (rows-p p 2) (equal (cdr (read-row p 98)) "snap") (null (sys-stat f))))) (_k2 (kill9 n2)))
     (and c1 c2 c3 c4 c5 c6 c6b c7 c8 c9)))
 
+;; A snapshot frame of the largest size, up to entry 3 of term 100, from a leader of term 5000. Its row 98 has as much text as fits.
+(def- largest-snap () -> str
+  (let* ((of (lambda ((n i64)) -> str (let ((rows (list (row-bytes 98 (sub (doubled "abcd" 20) 0 n))))) (snap-bytes-of 5000 3 100 (rtcp/raft-tcp-snap-rows-crc rows) rows)))) (n0 4000000))
+    (of (fx+ n0 (fx- (fx+ (rtcp/RAFT-TCP-MAX-FRAME) 8) (len (of n0)))))))
+
+;; A start of node 0 with file 100 MB long reads want bytes of it, no more and no fewer: the right ones are enough to refuse it.
+(def- reads-only ((c Ctx) (name str) (file str) (want i64)) -> bool (!io !fs-ro !exec !try)
+  (if (not (strace-p)) (progn (print (cat "[SKIP] " name " of 100 MB, how much of it is read: strace not found or cannot trace")) t)
+    (let* ((d (node-dir c 0)) (_t (must-sh (cat "truncate -s 100000000 \"$1/" file "\"") d)) (n (start-under c 0 (cat "strace -f -qq -o \"$D.trace\" -P \"$D/" file "\" -e trace=read,pread64,readv,preadv,mmap")))
+           (got (if (null n) (dec (must-sh "awk '$NF ~ /^[0-9]+$/ {n += $NF} /mmap/ {n += 100000000} END {print n + 0}' \"$1.trace\"" d)) (let ((_ (kill9 n))) -1))))
+      (chk (cat name " of 100 MB: " (str got) " bytes are read") (fx= got want)))))
+
+;; Metadata and a snapshot that are longer than they can ever be are refused for their length, without reading them whole: that
+;; took twice their size in memory. The largest snapshot that a leader can send is still installed.
+(def- case-too-long ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (d (node-dir c 0)) (f (cat d "/raft_snap.bin")) (m (cat d "/raft_meta.bin")) (a (ae p 3000 0 2 (recs 1 2 "x"))) (_k (kill9 n)) (meta (slurp m)) (long "raft_meta.bin corrupt or truncated") (max (fx+ (rtcp/RAFT-TCP-MAX-FRAME) 8))
+         (_1 (write-file m (cat meta "x"))) (c1 (chk "metadata with one byte more: the node refuses to start and changes no file" (and (eq a 'yes) (refuses-clean-p c long))))
+         (_2 (must-sh "truncate -s 3G \"$1\"" m)) (c2 (chk "metadata of 3 GiB: refused for their length" (refuses-p c 0 long))) (c3 (reads-only c "metadata" "raft_meta.bin" 49))
+         (big (largest-snap)) (_3 (progn (write-file m (meta-bytes 5000 2)) (write-file f (cat big "x")))) (c4 (chk "a snapshot of the largest size with one byte more: the node refuses to start and changes no file" (refuses-clean-p c (no-snap))))
+         (c5 (reads-only c "a snapshot" "raft_snap.bin" (fx+ max 1)))
+         (_4 (write-file f big)) (n2 (must-start c 0)) (c6 (chk (cat "a snapshot of the largest size, " (str (len big)) " bytes, is installed") (and (fx= (len big) max) (rows-p p 1) (null (sys-stat f))))) (_k2 (kill9 n2)))
+    (and c1 c2 c3 c4 c5 c6)))
+(def- no-snap () -> str "raft_snap.bin, a snapshot that was being installed, can't be read")
+
+;; Something else than a file under the name of one: a pipe, which held the start up for ever, a link to nowhere, which counted as no
+;; file at all, a directory, and a device. And a size of 2^60, which is no fixnum. The node refuses each and leaves it there.
+(def- case-odd-files ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 2 (recs 1 3 "x"))) (_k (kill9 n)) (c0 (chk "odd files: set up" (eq a 'yes))))
+    (and c0 (odd-file c "raft_meta.bin" "raft_meta.bin read failed" "raft_meta.bin corrupt or truncated") (odd-file c "raft_log.bin" "raft_log.bin can't be read" "raft_log.bin") (odd-file c "raft_snap.bin" (no-snap) (no-snap)))))
+(def- odd-file ((c Ctx) (file str) (why str) (why-long str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((path (cat (node-dir c 0) "/" file)) (_m (must-sh "[ ! -e \"$1\" ] || mv \"$1\" \"$1.kept\"" path))
+         (is (lambda ((name str) (cmd str) (why str) (kind str)) -> bool
+               (let* ((made (car (sh1 cmd path))) (r (and (fx= made 0) (refuses-in-time-p c why))) (there (car (sh1 (cat "[ " kind " \"$1\" ]") path))) (_r (must-sh "rm -rf \"$1\"" path)))
+                 (if (and (fx> made 0) (equal kind "-f")) (progn (print (cat "[SKIP] " file ", " name ": this file system has no file of that size")) t)
+                   (chk (cat file ", " name ": the node refuses to start and leaves it there") (and r (fx= there 0)))))))
+         (c1 (is "a pipe" "mkfifo \"$1\"" why "-p")) (c2 (is "a link to nowhere" "ln -s nowhere \"$1\"" why "-L")) (c3 (is "a directory" "mkdir \"$1\"" why "-d")) (c4 (is "a link to a device" "ln -s /dev/zero \"$1\"" why "-L"))
+         (c5 (is "2^60 bytes long" "truncate -s 1152921504606846976 \"$1\"" why-long "-f")) (_b (must-sh "[ ! -e \"$1.kept\" ] || mv \"$1.kept\" \"$1\"" path)))
+    (and c1 c2 c3 c4 c5)))
+
+;; refuses-p of node 0, which is killed after a minute, so that one that waits for ever is a failure and doesn't hold the suite up.
+(def- refuses-in-time-p ((c Ctx) (why str)) -> bool (!io !fs-ro !exec !try) (ends-under-p c 0 "timeout -s KILL 60" (cat "refuses to start: " why)))
+
 ;; What candidate cand hears in term tm: `yes`, `no`, or `late` when the node isn't in that term any more.
 (def- vote-in ((p i64) (tm i64) (cand i64)) -> sym !io
   (match (call p (rtcp/RVReq tm cand 1000 100)) ((rtcp/RVResp now g _) (cond ((not (fx= now tm)) 'late) (g 'yes) (t 'no))) (_ 'late)))
@@ -771,6 +813,8 @@
         (case-slot run-p base sel "snap-meta" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot without its metadata" "raft_meta.bin.tmp" "raft_meta.bin can't be written after a snapshot")))
         (case-slot run-p base sel "snap-refused" case-snap-refused)
         (case-slot run-p base sel "snap-checks" case-snap-checks)
+        (case-slot run-p base sel "too-long" case-too-long)
+        (case-slot run-p base sel "odd-files" case-odd-files)
         (case-slot run-p base sel "snap-vote" case-snap-vote)
         (case-slot run-p base sel "snap-kill" case-snap-kill)
         (case-slot run-p base sel "snap-file" case-snap-file)
