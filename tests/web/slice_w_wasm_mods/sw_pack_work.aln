@@ -1,0 +1,42 @@
+;;; Instruction budget for preparing the fixed-width search windows of a packed Wasm core.
+(module slice_w_wasm_mods.sw_pack_work
+  (import wasm_code :as c)
+  (import wasm_diet :as wd)
+  (import result :as r)
+  (import sh)
+  (import str :as s)
+  (export diet-window-fixture check-diet-window-work)
+
+  (def- section ((id i64) (data str)) -> str (cat (bytes-byte id) (c/uleb-str (len data)) data))
+
+  ;; A commutable add in every function. A custom section grows with the code so reading it once for each site is expensive.
+  (def- many-sites ((n i64)) -> str
+    (let ((count (c/uleb-str n)) (i32 (bytes-byte 127)))
+      (cat (cat (bytes-byte 0) "asm" (bytes-u32 1))
+           (section 1 (cat (bytes-byte 1) "`" (bytes-byte 2) i32 i32 (bytes-byte 1) i32))
+           (section 3 (cat count (s/repeat (bytes-byte 0) n)))
+           ;; Body: no locals, local.get 0, local.get 1, i32.add, end.
+           (section 10 (cat count (s/repeat (cat (bytes-byte 7) (bytes-byte 0) " " (bytes-byte 0) " " (bytes-byte 1) "j" (bytes-byte 11)) n)))
+           (section 0 (cat (bytes-byte 1) "x" (s/repeat "a" (* n 256)))))))
+
+  (def diet-window-fixture ((n i64)) -> i64 !io
+    (let ((src (many-sites n)))
+      (match (wd/wasm-diet src nil (lambda ((x str)) -> i64 (len x)))
+        ((r/Ok bytes) (if (equal bytes src) 0 1))
+        ((r/Err msg) (progn (print-err msg) 1)))))
+
+  (def- instructions ((vg str) (n str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" vg "--tool=callgrind" "--callgrind-out-file=/dev/null"
+                                (car (sys-argv)) "--diet-window-fixture" n) ""))
+           (err (at r 2)) (i (string-find err "Collected : " 0)))
+      (if (or (not (= (at r 0) 0)) (< i 0)) -1
+        (let* ((a (+ i 12)) (b (bytes-find-byte err a 10)))
+          (or (s/parse-int-strict (sub err a (if (< b 0) (len err) b))) -1)))))
+
+  (def check-diet-window-work () -> i64 (!io !exec !fs-ro)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) (progn (print "[SKIP] Wasm diet window instruction budget: no Valgrind") 0)
+        (let ((a (instructions vg "500")) (b (instructions vg "1000")))
+          (print (cat "Wasm diet window instructions (500, 1000): " (str a) ", " (str b)))
+          (if (and (> a 0) (> b a) (< a 120000000) (< b 230000000) (< (* b 10) (* a 25))) 0
+            (progn (print "[FAIL] Wasm diet window instruction budget at n and 2n") 1)))))))

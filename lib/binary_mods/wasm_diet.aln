@@ -94,10 +94,13 @@
       (let ((x (vec-ref bodies i))) (framed bodies (fx+ i 1) j (cons x (cons (c/uleb-str (len x)) acc))))))
   ;; Section id 10 (code) as a byte string.
   (def- code-id () -> str "\n")
-  ;; The module with these bodies.
+  ;; Code section contents and their module envelope.
+  (def- code-bytes ((bodies (vec str))) -> str
+    (bytes-concat (cons (c/uleb-str (len bodies)) (reverse (framed bodies 0 (len bodies) nil)))))
+  (def- code-header ((code-size i64)) -> str (cat (code-id) (c/uleb-str code-size)))
   (def- assemble ((m Mod) (bodies (vec str))) -> str
-    (let ((code (bytes-concat (cons (c/uleb-str (len bodies)) (reverse (framed bodies 0 (len bodies) nil))))))
-      (bytes-concat (list (mod-pre m) (cat (code-id) (c/uleb-str (len code))) code (mod-post m)))))
+    (let ((code (code-bytes bodies)))
+      (bytes-concat (list (mod-pre m) (code-header (len code)) code (mod-post m)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Passes
@@ -199,26 +202,30 @@
               (share-work m win kind size ids (fx+ k 1) work (cons 0 acc))
               (share-work m win kind size ids (fx+ k 1) (fx- rest (fx* n unit)) (cons n acc))))))))
 
+  ;; The exact serialized module for this round, and absolute offsets of the length-prefixed function bodies. The
+  ;; sentinel ends the last body before the sections following the code.
+  (struct RoundImage (bytes str) (starts i64-vec))
+  (def- frame-starts ((bs (vec str)) (i i64) (off i64) (acc (list i64))) -> i64-vec
+    (if (fx>= i (len bs)) (i64-vec-from-list (reverse (cons off acc)))
+      (let ((n (len (vec-ref bs i))))
+        (frame-starts bs (fx+ i 1) (fx+ (fx+ off n) (len (c/uleb-str n))) (cons off acc)))))
+
   ;; One round of at most tries tries over one function: kind -1 exchanges operands, d > 0 exchanges the names of locals up
   ;; to d apart.
-  (def- search-fun ((m Mod) (cost (fn (str) i64)) (win i64) (kind i64) (tries i64) (i i64)) -> (? Best)
+  (def- search-fun ((m Mod) (image RoundImage) (cost (fn (str) i64)) (win i64) (kind i64) (tries i64) (i i64)) -> (? Best)
     (let ((f (vec-ref (mod-funs m) i)))
       (if (or (null f) (fx<= tries 0))
         nil
-        (let* ((bodies (mod-bodies m)) (n (len bodies)) (body (vec-ref bodies i))
-               (pre (bytes-concat (cons (mod-pre m) (cons (cat (code-id) (c/uleb-str (code-len bodies)) (c/uleb-str n)) (reverse (framed bodies 0 i nil))))))
-               (post (bytes-concat (reverse (cons (mod-post m) (framed bodies (fx+ i 1) n nil)))))
-               (pre1 (if (fx> (len pre) win) (sub pre (fx- (len pre) win) (len pre)) pre))
-               (post1 (if (fx> (len post) win) (sub post 0 win) post))
+        (let* ((body (vec-ref (mod-bodies m) i)) (wire (roundimage-bytes image)) (starts (roundimage-starts image))
+               (p (i64-vec-ref starts i)) (q (i64-vec-ref starts (fx+ i 1)))
+               (pre1 (sub wire (if (fx> p win) (fx- p win) 0) p))
+               (post1 (sub wire q (if (fx> (fx- (len wire) q) win) (fx+ q win) (len wire))))
                (st (make-site (mod-src m) pre1 post1 cost))
                (b0 (make-best f body (funcall cost (bytes-concat (list pre1 (c/uleb-str (len body)) body post1))))))
           (if (fx< kind 0)
             (try-operands (mod-sigs m) st b0 (flow-of (mod-sigs m) f) (i64-vec-make (len (c/fun-w f)) 0) 1 tries
                           (/ (fx* (len (c/fun-w f)) (len (c/fun-types f))) (fx* 16 (try-work f body win))))
             (try-names st b0 (c/fun-np f) 1 kind tries))))))
-  ;; Bytes of the code section contents.
-  (def- code-len ((bodies (vec str))) -> i64 (len (bytes-concat (cons (c/uleb-str (len bodies)) (framed bodies 0 (len bodies) nil)))))
-
   ;; Takes over the results of one round for functions ids. Each was found against the module before the round and with a
   ;; window, so each is measured again with the whole module.
   (def- merge-round ((m Mod) (cost (fn (str) i64)) (size i64) (found (vec (? Best))) (ids (vec i64)) (k i64)) -> (values Mod i64)
@@ -232,15 +239,19 @@
               (merge-round (mod-with-funs (mod-with-bodies m bodies) (vec-set (mod-funs m) i (best-f x))) cost s found ids (fx+ k 1))
               (merge-round m cost size found ids (fx+ k 1))))))))
 
-  ;; Length of the module as it is now. The source would not do: a second run has another one.
-  (def- mod-len ((m Mod)) -> i64 (fx+ (fx+ (len (mod-pre m)) (len (mod-post m))) (code-len (mod-bodies m))))
   ;; One round over the functions ids; also returns the work that is left. All functions start from the same module and get
   ;; their share of the work beforehand, so the result does not depend on how many threads there are.
   (def- search-round ((m Mod) (cost (fn (str) i64)) (size i64) (win i64) (kind i64) (ids (vec i64)) (work i64)) -> (values Mod i64 i64)
-    (bind ((tries (vec i64)) (rest i64)) (share-work m win kind (mod-len m) ids 0 work nil)
-      (bind ((m2 Mod) (s2 i64))
-          (merge-round m cost size (pmap-vec (lambda ((k i64)) (search-fun m cost win kind (vec-ref tries k) (vec-ref ids k))) (iota (len ids) nil)) ids 0)
-        (values m2 s2 rest))))
+    (let* ((bs (mod-bodies m)) (code (code-bytes bs)) (header (code-header (len code))) (pre (mod-pre m)) (post (mod-post m))
+           ;; Keep the work charge unchanged, including its exclusion of the code section header.
+           (charge (fx+ (fx+ (len pre) (len post)) (len code))))
+      (bind ((tries (vec i64)) (rest i64)) (share-work m win kind charge ids 0 work nil)
+        (let ((image (make-roundimage (bytes-concat (list pre header code post))
+                         (frame-starts bs 0 (fx+ (fx+ (len pre) (len header)) (len (c/uleb-str (len bs)))) nil))))
+          (bind ((m2 Mod) (s2 i64))
+              (merge-round m cost size (pmap-vec (lambda ((k i64)) (search-fun m image cost win kind (vec-ref tries k) (vec-ref ids k)))
+                                          (iota (len ids) nil)) ids 0)
+            (values m2 s2 rest))))))
   ;; Vector 0 .. n-1.
   (def- iota ((n i64) (acc (list i64))) -> (vec i64) (if (fx= n 0) (apply vec acc) (iota (fx- n 1) (cons (fx- n 1) acc))))
   ;; Rounds given by a list: kind, window, kind, window and so on. A window is how many bytes on each side of a function

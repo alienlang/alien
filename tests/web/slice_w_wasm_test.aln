@@ -12,10 +12,19 @@
 (import slice_w_wasm_mods.sw_bridge :only (check-quick-dirs))
 (import slice_w_wasm_mods.sw_kit :only (chk-eq-s))
 (import slice_w_wasm_mods.sw_toolchain_parity :only (native-parity))
+(import slice_w_wasm_mods.sw_pack_work :as work)
 
-
-;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 native parity checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (= (len args) 2) (equal (car args) "--diet-window-fixture"))
+       (work/diet-window-fixture (or (s/parse-int-strict (cadr args)) 0)))
+      ((equal args (list "--diet-window-work")) (work/check-diet-window-work))
+      ((not (= (work/check-diet-window-work) 0)) 1)
+      (t (run-slice-suite)))))
+
+;; Release + dev Wasm ABI, audit, toolchain, and LP64 native parity checks.
+(def- run-slice-suite () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((node-bin (h/resolve-node-bin nil)))
     (if (null node-bin)
       (progn (print "[SKIP] slice_w_wasm_test: node not found") 0)
