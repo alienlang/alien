@@ -101,6 +101,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Native callers in the runtime, Android bridge, iOS reconciler header, emitted C11 apps and embedded-C
     examples keep every name they use. Tests pin all 117 retired values to the Alien registry, require their C
     absence, and still check every property default, property range and admission boundary.
+- **The Touch C protocol header drops its property-default table:** `am_protocol.h` loses another 51 of its
+  283 lines (18%), `size.ext_touch.loc` falls from 17,727 to the measured 17,676, and the release, dev and AOT-core Wasm modules stay byte-identical. `am_prop_i32_default`
+  had no C, Objective-C, C++ or emitted C11 caller, because the layout leaf decides which properties differ
+  from their defaults and the UIKit leaf seeds its own property state. C embedders that called it should
+  spell the six non-zero defaults themselves, or read `am-prop-i32-default` from `touch.proto_ids` in Alien.
+  See [Touch memory compatibility](internals/touch-memory-compatibility.md) for the values and for the
+  coverage that stayed, which now pins both Alien sides to the frozen defaults for every `uint16_t` ID.
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.

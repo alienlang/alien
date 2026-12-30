@@ -781,7 +781,7 @@
 ;; op 0 set: a repeated p 1..8 value (has bit and equal) -> 0, or 2 for bg (1) / opacity (8), which still re-apply
 ;; while a layer animation runs; a repeated z index (9, vs its default 0) -> 0; else store + set the has bit -> 1 (z:
 ;; | 4 when it was 0, | 8 when it becomes 0); p outside 1..32 -> 1, untouched. op 1 init: zero mask, values =
-;; am_prop_i32_default (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) except nav transition
+;; the normative defaults (fg 0xFF, font 224 / 400, opacity 255, enabled 1, scale 256, else 0) except nav transition
 ;; 21 = 2, the host default push slide (ui_unset re-sets it) -> 0. op 2 drops p's has bit -> 0. op 3 -> 1 when the
 ;; transform slots (23 scale, 24 tx, 25 ty, 26 rot) differ from identity, else 0. op 4 runs after the anim tick UIKit
 ;; write for p = am_uikit_s_anim_out act: 1 drops the opacity (8), 2 the radius (5), 4 both has bits; any other p is a

@@ -14,6 +14,3 @@
 
 ;; Binds every event.
 (def am_profile_event_bindable ((profile i64) (view i64) (ev i64)) -> i64 (return 1))
-
-;; Invents a property default.
-(def am_prop_i32_default ((prop i64)) -> i64 (return 7))

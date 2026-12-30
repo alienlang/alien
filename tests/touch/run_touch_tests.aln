@@ -1409,7 +1409,7 @@
       (if (> (+ f1 (car objs)) 0) (+ f1 (car objs))
         (let* ((f2 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
                (f3 (shared-names-missing
-                     (list "am_profile_event_admitted" "am_profile_event_bindable" "am_prop_i32_default")
+                     (list "am_profile_event_admitted" "am_profile_event_bindable")
                      (at (sh/exec-cmd (list "nm" lib) "") 1) 0))
                (f4 (run "Link the compact-slab suite into an app that owns the names"
                      (list cc slab-o app lib "-lm" "-o" slab-bin)))

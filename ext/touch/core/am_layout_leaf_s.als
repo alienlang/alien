@@ -877,7 +877,7 @@
               (set! a (if (= (sizeof Word) 8) (load-u64 slab (- p base)) (call-leaf word p)))
               (set! id (bit-and a 65535))
               (set! a (bit-and a -4278190081))
-              ;; Keep an integer other than its default, as in am_prop_i32_default, and a string that is not empty.
+              ;; Keep an integer other than its default, as the registry spells it, and a string that is not empty.
               ;; NAV_TRANSITION (21) and the FIELD_ID (16) and TEXT (100) of a text field always stay.
               (if (= (bit-and a 0xff0000) 0)
                 (if (or (= id (if (= kind 6) 16 21)) (= id 21)

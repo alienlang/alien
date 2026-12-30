@@ -225,57 +225,6 @@ enum {
     AM_BP_SCROLL_RESTORE = 0x0F
 };
 
-/* Property defaults. */
-
-#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-int32_t am_prop_i32_default(uint16_t prop_id);
-#else
-#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS)
-AM_OUT_LINK int32_t am_prop_i32_default(uint16_t prop_id) {
-    switch (prop_id) {
-        case AM_PROP_FG_RGBA:      return (int32_t)0x000000FFU;
-        case AM_PROP_FONT_SIZE_Q4: return 224;
-        case AM_PROP_FONT_WEIGHT:  return 400;
-        case AM_PROP_OPACITY_Q8:   return 255;
-        case AM_PROP_ENABLED:      return 1;
-        case AM_PROP_SCALE_Q8:     return 256;
-        default:                   return 0;
-    }
-}
-#else
-AM_SHARED(static inline, int32_t, am_prop_i32_default, (uint16_t prop_id)) {
-    static const int32_t k_def[] = {
-        0,                  /* 0: unused */
-        0,                  /* 1: BG_RGBA */
-        (int32_t)0x000000FFU, /* 2: FG_RGBA */
-        224,                /* 3: FONT_SIZE_Q4 (14 pt) */
-        400,                /* 4: FONT_WEIGHT */
-        0,                  /* 5: RADIUS_Q4 */
-        0,                  /* 6: BORDER_W_Q4 */
-        0,                  /* 7: BORDER_RGBA */
-        255,                /* 8: OPACITY_Q8 */
-        0,                  /* 9: Z_INDEX */
-        0,                  /* 10: CHECKED */
-        1,                  /* 11: ENABLED */
-        0, 0, 0,            /* 12-14: CLIP, TEXT_REV, MAX_LINES */
-        0, 0, 0,            /* 15-17: TEXT_ALIGN, FIELD_ID, SCROLL_CONTENT_H */
-        0, 0, 0,            /* 18-20: IMAGE_FIT, IMAGE_ASPECT_Q4, REFRESHING */
-        0, 0,               /* 21-22: NAV_TRANSITION, A11Y_TRAITS */
-        256,                /* 23: SCALE_Q8 (1.0x) */
-        0, 0, 0,            /* 24-26: TRANSLATE_X_Q4, TRANSLATE_Y_Q4, ROTATE_Q4 */
-        0, 0, 0,            /* 27-29: ANIM_DURATION_MS, ANIM_CURVE, SHEET_DETENT */
-        0, 0, 0             /* 30-32: INPUT_TYPE, RETURN_KEY, FOCUSED */
-    };
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
-    _Static_assert(sizeof(k_def) / sizeof(k_def[0]) == 33U, "k_def rows");
-    _Static_assert(AM_PROP_FOCUSED == 32, "k_def last id");
-#endif
-    return (prop_id < 33U) ? k_def[prop_id] : 0;
-}
-
-#endif
-#endif
-
 #ifdef __cplusplus
 }
 #endif

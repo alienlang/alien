@@ -123,10 +123,10 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 ## 3. Frozen Contracts & Binary Protocols
 
 All six wire and ABI specifications plus positive and negative golden byte vectors are frozen in:
-1. `ext/touch/core/am_protocol.h` (`AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, prop registry with per-kind defaults/ranges, LE byte helpers, UTF-8 validator, `OP_SCROLL_TO target_y_q4 >= 0` rule)
+1. `ext/touch/core/am_protocol.h` (`AMBP`, `AMEV`, `AMEF`, `AMMQ`/`AMMR`, `AMST`, prop registry, LE byte helpers, UTF-8 validator, `OP_SCROLL_TO target_y_q4 >= 0` rule)
 2. `ext/touch/core/am_vm_leaf_s.als` (36-opcode fixed-frame register ISA with per-opcode register/window operands, verifier and interpreter) and `ext/touch/core/am_runtime.h` (`AMBC v1` 48-byte header, tagged 12-byte constant pool, length-delimited `(offset, byte_len)` string table, `AmstVal` runtime ADT tag layout)
 3. `ext/touch/core/am_aot_rt.h` (`AmVal`, `AmArena`, `AmAotVTable`, unified C ABI, `AmstVal` struct/tag layout)
-4. `lib/touch/proto_ids.aln` (1-to-1 mirror of every enum ID, verified by automated schema-parity test)
+4. `lib/touch/proto_ids.aln` (every enum ID plus the normative property defaults and ranges, verified by automated schema-parity test)
 
 All wire reads use explicit little-endian byte assembly (no struct casts), check `remaining >= needed` before advancing, require exact packet consumption (`pos == packet_len`), reject reserved non-zero flags/padding, reject decoded `i64` outside `I_MOB`, and validate UTF-8 strictly.
 
@@ -189,7 +189,7 @@ Cross-role identity reuse (swapping a main root with a presentation root, or pro
   - **Semantics**: Set validated length-delimited UTF-8 prop (`text=100`, `placeholder=101`, `asset_id=102`, `a11y_label=103`, `a11y_role=104`, `test_id=105`). `len <= 65535`; invalid UTF-8 fails closed.
 - **`0x0A` `OP_UNSET_PROP`**
   - **Wire Payload (LE)**: `node_id:u32, prop_id:u16`
-  - **Semantics**: Reset `prop_id` on `node_id` to its normative default in `am_protocol.h`. **Forbidden for `PROP_TEXT` / `PROP_TEXT_REV` on `TEXT_FIELD`** (rejected fail-closed in Pass 1; clearing a `TEXT_FIELD` always emits an atomic `(PROP_TEXT="", PROP_TEXT_REV=odd_rev)` pair).
+  - **Semantics**: Reset `prop_id` on `node_id` to its normative default in `lib/touch/proto_ids.aln`, which the layout and UIKit leaves own at runtime. **Forbidden for `PROP_TEXT` / `PROP_TEXT_REV` on `TEXT_FIELD`** (rejected fail-closed in Pass 1; clearing a `TEXT_FIELD` always emits an atomic `(PROP_TEXT="", PROP_TEXT_REV=odd_rev)` pair).
 - **`0x0B` `OP_BIND_EVENT`**
   - **Wire Payload (LE)**: `node_id:u32, ev_kind:u8, handler_id:u32`
   - **Semantics**: Bind `(node_id, ev_kind) -> handler_id` (`0` unbinds).

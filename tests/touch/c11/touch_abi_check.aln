@@ -111,7 +111,7 @@
   (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_arena_init"
                  "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
                  "am_val_get_i64" "am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
-                 "am_profile_effect_admitted" "am_prop_i32_valid")))
+                 "am_profile_effect_admitted" "am_prop_i32_valid" "am_prop_i32_default")))
 
 ;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
 (def- codec-fns () -> (list any)
@@ -317,7 +317,7 @@
 ;; Wasm32 is the one place the shape changes, since the C header spells the handle as a scalar with no
 ;; members while the emitted record keeps the four-byte pair and the prototypes pass it as one i64.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool) (anim bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 17))
+  (cond ((eq phase 'phase0) '(2 7 42 16))
         ((eq phase 'anim) (if (and wasm anim) '(5 24 0 6) '(5 26 0 6)))
         (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
 
@@ -605,6 +605,8 @@
                    (same "Wasm32 AmAnimHandle scalar type" (dw/type-by-name info "int64_t")
                          (dw/value-type info (record-id info "AmAnimHandle"))) 0)
                  (check-unit-constants m defs ast decls info full ptr cs pins)
+                 (sum-check (lambda ((r any)) -> i64
+                   (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0)
                  (if evidence
                    (check-unit-constants (at evidence 3) (at evidence 4) (at evidence 5) (at evidence 2)
                                          (at evidence 1) (at evidence 0) ptr cs pins) 0)
@@ -655,6 +657,7 @@
                              ((member name '("am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
                                              "am_profile_effect_admitted")) '(i32 u32 u32))
                              ((equal name "am_prop_i32_valid") '(i32 u32 i32))
+                             ((equal name "am_prop_i32_default") '(i32 u32))
                              (t (cddr r)))))
            (cons (cons name (cons 'phase0 types)) (adapter-rows (cdr rows)))))
         (t (adapter-rows (cdr rows)))))
@@ -671,7 +674,7 @@
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "Phase 0 adapter prototype count" 16 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 17 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
                (drift-controls "Phase 0 adapter" info 8 nil (map) decls
@@ -680,7 +683,8 @@
                    (fn "am_arena_init" void (* u8) (* u8) size u8) (fn "am_wr_u32" void (* u8) u16)
                    (fn "am_arena_alloc_raw" (* void) (* void) u32) (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
                    (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32))
-                   (fn "am_profile_prop_i32_admitted" i32 u32 u16) (fn "am_prop_i32_valid" i32 u16 i32))) 0)))))
+                   (fn "am_profile_prop_i32_admitted" i32 u32 u16) (fn "am_prop_i32_valid" i32 u16 i32)
+                   (fn "am_prop_i32_default" i32 u16))) 0)))))
 
 ;; The driver inventory stays independent of the emitted prototype facts.
 (def- codec-fn-names ((rows (list any))) -> (list str)
@@ -808,7 +812,28 @@
               (same "freestanding headers match -nostdlibinc" t (and (not (equal (s/trim a) "")) (equal a b)))))
          (progn (print "[SKIP] freestanding AArch64 declarations: GCC checks the freestanding host ABI") 0))
        (check-c dir cc tb "freestanding full" flags 'full 2 nil)
-       (check-c dir cc tb "freestanding Phase 0" flags 'phase0 2 nil))))
+       (check-c dir cc tb "freestanding Phase 0" flags 'phase0 2 nil)
+       (if clang (+ (check-wasm-outline dir cc tb nil) (check-wasm-outline dir cc tb t)) 0))))
+
+;; The Wasm32 AOT outline build is where a retired helper could come back as a lone prototype or as the
+;; one outlined copy, and neither hosted nor freestanding AArch64 defines those macros. Check absence in
+;; both units, the one that imports the outlined helpers and the one that emits them.
+(def- check-wasm-outline ((dir str) (cc h/Compiler) (tb any) (impl bool)) -> i64 (!exec !fs-ro !io)
+  (let* ((flags (append (list "--target=wasm32" "-ffreestanding" "-fno-builtin" "-mbulk-memory"
+                              "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                              "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY")
+                        (if impl '("-DAM_WASM_OUTLINE_IMPL") nil) (headers 'phase0)))
+         (stem (cat dir (if impl "/wasm-outline-impl" "/wasm-outline")))
+         (name (h/compiler-path cc)) (text (h/compile-info cc flags stem nil)) (full (not (null text)))
+         (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
+         (defs (h/macro-map name flags)) (ast (h/declaration-names cc flags "AM_"))
+         (bad (+ (same "Wasm outline prototype control" t (has decls "am_profile_event_admitted"))
+                 (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
+                 (sum-check (lambda ((r any)) -> i64
+                   (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0))))
+    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " Wasm AOT outline"
+                (if impl " impl" "") ": retired names absent"))
+    bad))
 
 ;; Run the old dev/release/AOT matrix as well as standalone Phase 0 for each compiler.
 (def- hosted ((dir str) (cc h/Compiler) (tb any) (bits i64)) -> i64 (!exec !fs-ro !io)

@@ -43,8 +43,8 @@
 ;; them with -Dstatic= -Dinline= and prefixes every symbol with c_, so one
 ;; link carries both sides and each case below checks both. Helpers that later
 ;; header cleanups remove (add, sub, wire stores, i64 wire words, u16 writer, memcmp,
-;; codepoint count, HMAC, arena objects, fixnum decoding, retired admission and range
-;; helpers) have no C side and keep adapter-only coverage. The bump arenas and checked
+;; codepoint count, HMAC, arena objects, fixnum decoding, retired admission, range and
+;; property-default helpers) have no C side and keep adapter-only coverage. The bump arenas and checked
 ;; objects live in am_rt_leaf_s.als now, so the adapters above join the shipped bodies instead.
 (extern-c c-in-range "c_am_i_mob_in_range" ((x i64)) -> bool)
 (extern-c c-clamp "c_am_clamp_i64" ((x i64) (lo i64) (hi i64)) -> i64)
@@ -67,7 +67,6 @@
 (extern-c c-prof-ev "c_am_profile_event_admitted" ((p u32) (e u32)) -> bool)
 (extern-c c-prof-bind "c_am_profile_event_bindable" ((p u32) (k u32) (e u32)) -> bool)
 (extern-c c-prof-caps "c_am_profile_cap_mask" ((p u32)) -> u32)
-(extern-c c-prop-def "c_am_prop_i32_default" ((id u32)) -> i32)
 
 ;; Fail-closed assertion.
 (def- need! ((ok bool) (msg str)) -> i64 !io
@@ -718,19 +717,25 @@
                     (cat "admission " (str profile) " " (str id)))
              (check-admission-ids profile (fx+ id 1))))))
 
-;; The C helper and the Alien source of truth agree for the entire uint16_t domain, including unset IDs.
+;; The frozen defaults, spelled here so neither side below can move them: foreground and opacity 255,
+;; font 224 at weight 400, enabled 1 and scale 256. Every other ID, unset ones included, defaults to 0.
+(def- frozen-prop-default ((id i64)) -> i64
+  (cond ((or (= id 2) (= id 8)) 255) ((= id 3) 224) ((= id 4) 400) ((= id 11) 1) ((= id 23) 256) (t 0)))
+
+;; The test fixture adapter and the Alien source of truth both give the frozen default for the entire
+;; uint16_t domain, including unset IDs. The adapter table comes from touch.proto_ids, so checking the
+;; two against each other alone would prove nothing once the independent C table is gone.
 (def- check-prop-defaults ((id i64)) -> i64 (!io !ffi)
   (if (= id 65536) 0
     (progn
-      (need! (= (p0 "am_prop_i32_default" id) (p/am-prop-i32-default id)) (cat "property default " (str id)))
-      (need! (= (c-prop-def id) (p/am-prop-i32-default id)) (cat "property default C " (str id)))
+      (need! (= (p0 "am_prop_i32_default" id) (frozen-prop-default id)) (cat "property default " (str id)))
+      (need! (= (p/am-prop-i32-default id) (frozen-prop-default id)) (cat "property default registry " (str id)))
       (check-prop-defaults (+ id 1)))))
 
 ;; Verify protocol profile admission matrices and UI_V1 constants.
 (def- test-profiles-and-ui-v1 () -> i64 (!io !ffi)
   (progn
     (need! (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_SCALE_Q8")) 256) "scale default")
-    (need! (fx= (c-prop-def (abi-const "AM_PROP_SCALE_Q8")) 256) "scale default C")
     (need! (and (p0 "am_profile_valid" 0) (p0 "am_profile_valid" 1)
                 (p0 "am_profile_valid" 2) (not (p0 "am_profile_valid" 3))) "profile_valid")
     (need! (and (c-prof-valid 0) (c-prof-valid 1)
@@ -755,10 +760,6 @@
                 (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_RETURN_KEY")) 0)
                 (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_FOCUSED")) 0) (not (p0 "am_prop_i32_valid" 33 0)))
                 "defaults")
-    (need! (and (fx= (c-prop-def (abi-const "AM_PROP_INPUT_TYPE")) 0)
-                (fx= (c-prop-def (abi-const "AM_PROP_RETURN_KEY")) 0)
-                (fx= (c-prop-def (abi-const "AM_PROP_FOCUSED")) 0))
-                "defaults C")
     (need! (and (p0 "am_profile_prop_str_admitted" 0 105) (not (p0 "am_profile_prop_str_admitted" 0 106))
                 (p0 "am_profile_prop_str_admitted" 1 107) (not (p0 "am_profile_prop_str_admitted" 1 108))
                 (p0 "am_profile_prop_str_admitted" 2 109) (not (p0 "am_profile_prop_str_admitted" 2 110))) "prop_str")
