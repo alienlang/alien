@@ -695,9 +695,12 @@
   (let* ((st (rt/rt-state-new 1)) (sixteen (list 16))
          (borrow (lambda ((addr i64)) -> any (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) sixteen addr)))
          (high (must "high source" (borrow 4096))) (wrap (must "wrapping source" (borrow 4096)))
-         ;; This borrowed address (2^60 - 6) fits in host-ptr, but not every offset from it does.
-         (limit (must "fixnum-limit source" (borrow 1152921504606846970)))
+         ;; 2^60 - 6 itself fits in host-ptr, but 16 bytes there run past the fixnum range, so the borrowed
+         ;; allocator refuses that range now. The slot is written directly instead, as the negative sources
+         ;; below already do, and VIEW still has to check every offset from it on its own.
+         (limit (must "fixnum-limit source" (borrow 4096)))
          (xs (list (cons "high" high) (cons "wrap" wrap) (cons "limit" limit)))
+         (_limit (set-slot-address! st limit 0 1152921504606846970))
          (within (run-ok st xs "VIEW %limit u8 2 1")) (count (live st)))
     (check n (fx= (rt/tensorslot-host-ptr within) 1152921504606846972) "VIEW preserves an address just below 2^60")
     (check n (compat/compat-readonly-view? st (rt/tensorslot-handle within)) "a view of borrowed memory is read-only")

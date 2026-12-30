@@ -752,8 +752,8 @@
       (c-free base)
       (test-overlap (cdr pools) (fx+ acc (fx* 3 (length n)))))))
 
-;; CPU_MT_W8A8_GEMM with y borrowed from the same block as the other operands. Equal starts were the only overlap that
-;; the reference verb looks for.
+;; CPU_MT_W8A8_GEMM with y borrowed from the same block as the other operands. The verb compares whole byte ranges, so a
+;; y that starts inside another operand, or reaches into one from below, is refused as well as one that shares its start.
 (def- test-overlap-verb ((pool tp/CpuPool)) -> i64 (!actors !ffi !try !dyn)
   (let* ((st (rt/rt-state-new 8)) (reg (all-verbs pool)) (base (filled 4096 1)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8))
          (at (lambda ((off i64) (dt i64) (shape (list i64)))

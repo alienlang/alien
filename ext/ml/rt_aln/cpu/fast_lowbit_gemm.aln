@@ -765,7 +765,8 @@
              (rt/err-val "ERR_DTYPE" "fast FP8 GEMM output must be F32"))
             (t (run-fp8 st args rows n k (fx= (byte layout 0) 84) (fx= (byte layout 1) 84))))))))
 
-  ;; QUANT_W8A8_GEMM_FAST: validates every operand before writing y.
+  ;; QUANT_W8A8_GEMM_FAST: validates every operand before writing y. Borrowed tensors can be windows
+  ;; into one allocation, so y is compared by whole byte range, as the GGML verbs already do.
   (def- h-w8a8 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (m/let-ok ((_call (check-call st (fx= (length args) 8)))
                (rows (rt/arg-i64 args 5 "M")) (n (rt/arg-i64 args 6 "N")) (k (rt/arg-i64 args 7 "K"))
@@ -777,7 +778,10 @@
                (sw (shaped-ptr st args 3 "sw" (rt/DT-F32) (list n)))
                (y (shaped-ptr st args 4 "y" (rt/DT-F32) (list rows n))))
       (cond
-        ((member y (list a w sa sw)) (invalid "quantization output aliases another operand"))
+        ((not (let ((yn (fx* (fx* rows n) 4)))
+                (and (apart? y yn a (fx* rows k)) (apart? y yn w (fx* n k))
+                     (apart? y yn sa (fx* rows 4)) (apart? y yn sw (fx* n 4)))))
+         (invalid "quantization output aliases another operand"))
         ((not (and (scales-ok? sa 0 rows t) (scales-ok? sw 0 n t))) (invalid "invalid W8A8 scale"))
         (t (fast-w8a8-gemm! st rows n k a w sa sw y)))))
 
