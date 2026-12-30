@@ -166,6 +166,15 @@
          (f (craft (schema 6 1 nil) 6 (list n) (list (make-cchunk n 0 (page-v1 n 0 def) 0)))))
     (read-err-is? f "parquet: truncated PLAIN byte array")))
 
+;; Nullable PLAIN BYTE_ARRAY (300k nulls + 1 present, 4 payload bytes claiming length 9999):
+;; refused before allocating the offsets vector in plain-seg.
+(def- nullable-ba-badlen-ok? () -> bool
+  (let* ((k 300000) (n (fx+ k 1))
+         (def-s (cat (rle-run k 0 nil) (rle-run 1 1 nil)))
+         (def (cat (bytes-u32 (len def-s)) def-s))
+         (f (craft (schema 6 1 nil) 6 (list n) (list (make-cchunk n 0 (page-v1 n 0 (cat def (bytes-u32 9999))) 0)))))
+    (read-err-is? f "parquet: truncated PLAIN byte array")))
+
 (def checks-hostile () -> str
   (cond ((not (level-claim-ok?)) "FAIL: level claim")
         ((not (dict-claim-ok?)) "FAIL: dict claim")
@@ -176,6 +185,7 @@
         ((not (rle-bool-claim-ok?)) "FAIL: rle bool claim")
         ((not (nullable-dict-claim-ok?)) "FAIL: nullable dict claim")
         ((not (nullable-ba-empty-ok?)) "FAIL: nullable ba empty")
+        ((not (nullable-ba-badlen-ok?)) "FAIL: nullable ba badlen")
         (t "PARQUET_CLAIMS_HOSTILE_OK")))
 
 ;; Valid constant: 10M equal values from one RLE run.

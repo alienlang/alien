@@ -96,12 +96,26 @@
                (if (fx> q (fx+ end4 4)) (i64-vec-set out 0 -1)
                  (plain-offsets (i64-vec-set out (fx+ i 1) q) s q end4 defs mx base (fx+ i 1) n))))))
 
+  ;; Zero-allocation validator for nullable PLAIN byte-array streams before allocating offsets.
+  (def- plain-offsets-ok? ((s str) (p i64) (end i64) (defs i64-vec) (mx i64) (base i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= i n) t)
+      ((not (fx= (i64-vec-ref defs (fx+ base i)) mx))
+       (plain-offsets-ok? s p end defs mx base (fx+ i 1) n))
+      ((fx> 4 (fx- end p)) nil)
+      (t (let* ((q (fx+ p 4)) (blen (bytes-u32-at s p)))
+           (if (fx> blen (fx- end q)) nil
+             (plain-offsets-ok? s (fx+ q blen) end defs mx base (fx+ i 1) n))))))
+
   ;; Borrows a PLAIN BYTE_ARRAY page after checking its extent and every length. Dense pages need at least
-  ;; four bytes per value, checked before allocating offsets so a truncated count bomb cannot allocate them.
+  ;; four bytes per value, checked before allocating offsets so a truncated count bomb cannot allocate them;
+  ;; large nullable pages walk present lengths without allocating first.
   (def plain-seg ((s str) (p i64) (end i64) (base i64) (n i64) (defs i64-vec) (mx i64) (dense bool)) -> (r/Result Seg str)
     ;; Keep p > end in the nullable arm: the dense count bound implies it, and sharing it adds register tag shifts.
     (if (or (fx< (fxor p (fxor base n)) 0) (fx> n 33554431) (fx> end (len s))
-            (if dense (fx> n (fxshr (fx- end p) 2)) (or (fx> p end) (fx> n (fx- (len defs) base)))))
+            (if dense (fx> n (fxshr (fx- end p) 2))
+              (or (fx> p end) (fx> n (fx- (len defs) base))
+                  (and (fx>= n 16384) (not (plain-offsets-ok? s p end defs mx base 0 n))))))
       (r/Err "parquet: truncated PLAIN byte array")
       ;; Small pages use zero allocation fill and one direct seed, without entering the nonzero fill loop.
       ;; The dense and sparse offset loops overwrite every remaining lane unchanged.
