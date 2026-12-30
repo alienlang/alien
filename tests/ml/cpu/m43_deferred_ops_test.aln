@@ -9,6 +9,7 @@
 (import ml.autograd :as ag)
 (import ml.graph :as gr)
 (import graph_topology_checks :as topology)
+(import str :as s)
 
 ;; Applies an effectful callback so effectful closures escape and whole-program !dyn isolation applies.
 (def- apply-io (f x) (!io !dyn)
@@ -998,19 +999,66 @@
 (def- distinct-negs ((x ten/Tensor) (n i64) (acc any)) -> any
   (if (fx<= n 0) acc (distinct-negs x (fx- n 1) (cons (ops/t-neg x) acc))))
 
-;; Returns the best ml.tensor evaluation time for outs over i runs, or -1 on a wrong result length.
-(def- best-eval-ns ((outs any) (i i64) (best i64)) -> i64 !io
-  (if (fx<= i 0)
-    best
-    (let* ((t0 (sys-time-ns)) (rs (ten/ml-eval-pure outs)) (ns (fx- (sys-time-ns) t0)))
-      (if (fx= (len rs) (len outs))
-        (best-eval-ns outs (fx- i 1) (if (or (fx< best 0) (fx< ns best)) ns best))
-        -1))))
+;; The walks are synchronous. On Linux charge their running thread, not time waiting to be scheduled.
+;; Keep the same wall-clock checks on hosts without this kernel clock.
+(def- twin-cpu-clock-p () -> bool !fs-ro
+  (not (null (sys-lstat "/proc/thread-self/schedstat"))))
+
+;; Read the first schedstat field (running nanoseconds); reject invalid clock data.
+(def- twin-clock-ns ((cpu bool)) -> i64 (!io !fs-ro)
+  (if (not cpu) (sys-time-ns)
+    (let* ((fields (s/split-ws (read-file "/proc/thread-self/schedstat")))
+           (ns (if (pairp fields) (s/parse-int-strict (car fields)) nil)))
+      (if (and (fixnump ns) (fx>= ns 0)) ns (error "m43: invalid thread CPU clock")))))
+
+;; Run one entry point (0 primitive, 1 core, 2 full, 3 capture) and return its output count.
+(def- entry-output-count ((i i64) (outs any)) -> i64
+  (case i (0 (len (ten/ml-eval-pure outs))) (1 (len (ops/ml-eval-core outs)))
+         (2 (len (ops/ml-eval-pure outs)))
+         (else (let ((c (gr/ml-capture "m43_timed" 1 (lambda (_ps) outs) nil nil)))
+                 (if (eq (car c) 'ok) (len (gr/mlgraph-output-idxs (cdr c))) -1)))))
+
+;; schedstat can remain unchanged for an entire scheduler tick. Average a batch spanning at least
+;; 32 ms of thread CPU (eight 4 ms ticks), not a single rounded timestamp difference. Check every
+;; walk before keeping it and fail closed if the clock goes backwards or never advances enough.
+(def- cpu-entry-batch-ns ((i i64) (outs any) (want i64) (start i64) (prev i64) (runs i64)) -> i64 (!io !fs-ro)
+  (if (not (fx= (entry-output-count i outs) want)) -1
+    (let* ((now (twin-clock-ns t)) (ns (fx- now start)))
+      (cond ((fx< now prev) (error "m43: thread CPU clock moved backwards"))
+            ((fx>= ns 32000000) (fx/ ns runs))
+            ((fx>= runs 4096) (error "m43: thread CPU clock did not advance enough"))
+            (t (cpu-entry-batch-ns i outs want start now (fx+ runs 1)))))))
+
+;; Linux scaling samples are per-walk CPU means; the other timing guards still time one wall-clock walk.
+(def- time-entry-ns ((i i64) (outs any) (cpu bool)) -> i64 (!io !fs-ro)
+  (let* ((want (len outs)) (start (twin-clock-ns cpu)))
+    (if cpu (cpu-entry-batch-ns i outs want start start 1)
+      (let* ((n (entry-output-count i outs)) (ns (fx- (twin-clock-ns nil) start)))
+        (if (and (fx= n want) (fx> ns 0)) ns -1)))))
+
+;; Take three adjacent small/large pairs, reversing the order in the middle pair.
+;; Keep the best time per size as before, but no later sample can hide an incorrect result.
+(def- best-twin-pair ((i i64) (small any) (large any) (cpu bool) (r i64) (a i64) (b i64)) -> (pair i64 i64) (!io !fs-ro)
+  (if (fx= r 0) (cons a b)
+    (let* ((ab (not (fx= r 2)))
+           (first (time-entry-ns i (if ab small large) cpu))
+           (second (if (fx> first 0) (time-entry-ns i (if ab large small) cpu) -1))
+           (lo (if ab first second)) (hi (if ab second first)))
+      (if (and (fx> lo 0) (fx> hi 0))
+        (best-twin-pair i small large cpu (fx- r 1)
+          (if (or (fx= a 0) (fx< lo a)) lo a) (if (or (fx= b 0) (fx< hi b)) hi b))
+        (cons -1 -1)))))
+
+;; Keep the original 50 ms absolute cap and the caller's original ratio allowance.
+(def- check-twin-scale ((label str) (i i64) (small any) (large any) (cpu bool) (slack i64)) -> bool (!io !fs-ro)
+  (let* ((ns (best-twin-pair i small large cpu 3 0 0)) (lo (car ns)) (hi (cdr ns)))
+    (check (cat label ", entry " (str i) (if cpu ", CPU ns: " ", wall ns: ") (str lo) " -> " (str hi))
+           (and (fx> lo 0) (fx> hi 0) (fx< hi 50000000) (fx< hi (fx+ (fx* lo 3) slack))))))
 
 ;; Thousands of distinct unary twins are the opposite shape from the dense network. Remembering
 ;; every one made each new node scan all the earlier nodes, which is quadratic in the twin count,
 ;; while their only child is already canonical and nobody needs them remembered at all.
-(def- test-unary-twins () -> bool (!io !try)
+(def- test-unary-twins () -> bool (!io !try !fs-ro)
   (let* ((x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
          (outs (distinct-negs x 4000 nil))
          (expected '(1.0 -2.0 3.0 -4.0 5.0 -6.0)))
@@ -1033,13 +1081,9 @@
                   (ns (fx- (sys-time-ns) t0)) (idxs (gr/mlgraph-output-idxs (cdr cap))))
              (and (eq (car cap) 'ok) (fx< ns 50000000) (fx= (gr/graph-node-count (cdr cap)) 2)
                   (fx= (len idxs) 4000) (fx= (car idxs) (cadr idxs)) (fx= (car idxs) (nth 3999 idxs)))))
-    ;; Best of three, with slack for a busy host. A quadratic twin scan measured over 80 ms at
-    ;; k=8000 (about 3.8x its k=4000 time), so both bounds here reject it with room to spare.
-    (check "unary-twin evaluation scales linearly from k=4000 to k=8000"
-           (let* ((ns4 (best-eval-ns outs 3 -1))
-                  (ns8 (best-eval-ns (distinct-negs x 8000 nil) 3 -1)))
-             (and (fx> ns4 0) (fx> ns8 0) (fx< ns8 50000000)
-                  (fx< ns8 (fx+ (fx* ns4 3) 8000000)))))
+    ;; A quadratic twin scan exceeds the absolute cap at k=8000 even if the ratio is noisy.
+    (check-twin-scale "unary-twin evaluation scales linearly from k=4000 to k=8000" 0
+                      outs (distinct-negs x 8000 nil) (twin-cpu-clock-p) 8000000)
     ;; Skipping canonical children must not skip their descriptors. This twin's child carries the
     ;; canonical node itself under a forged shape, and a forged hint three levels down a cheap
     ;; chain has to fail too, remembered or not.
@@ -1710,39 +1754,23 @@
                       (cons (if (fx= kind 0) (ops/t-add x (ops/t-neg (ops/t-neg x)))
                               (ops/t-add (ops/t-neg x) (ops/t-abs x))) acc))))
 
-;; Times entry point i (0 primitive, 1 core, 2 full, 3 capture) over outs once, or -1 if capture errs.
-(def- time-entry-ns ((i i64) (outs any)) -> i64 !io
-  (let* ((t0 (sys-time-ns))
-         (n (case i (0 (len (ten/ml-eval-pure outs))) (1 (len (ops/ml-eval-core outs)))
-                  (2 (len (ops/ml-eval-pure outs)))
-                  (else (let ((c (gr/ml-capture "m43_timed" 1 (lambda (_ps) outs) nil nil)))
-                          (if (eq (car c) 'ok) (len (gr/mlgraph-output-idxs (cdr c))) -1)))))
-         (ns (fx- (sys-time-ns) t0)))
-    (if (and (fx= n (len outs)) (fx> ns 0)) ns -1)))
-
-;; Best of three timings for entry point i, so a busy host doesn't decide a linearity check.
-(def- best-entry-ns ((i i64) (outs any) (r i64) (b i64)) -> i64 !io
-  (if (fx<= r 0) b
-    (let ((ns (time-entry-ns i outs)))
-      (best-entry-ns i outs (fx- r 1) (if (or (fx< b 0) (fx< ns b)) ns b)))))
-
-;; True iff all four entry points finish outs within limit ns and capture holds exactly nodes nodes.
-(def- all-entries-ok-p ((outs any) (nodes i64) (limit i64)) -> bool !io
+;; True iff all four entry points finish outs within limit wall ns and capture holds exactly nodes nodes.
+(def- all-entries-ok-p ((outs any) (nodes i64) (limit i64)) -> bool (!io !fs-ro)
   (let ((cap (gr/ml-capture "m43_timed" 1 (lambda (_ps) outs) nil nil)))
     (and (eq (car cap) 'ok) (fx= (gr/graph-node-count (cdr cap)) nodes)
-         (fx< (time-entry-ns 0 outs) limit) (fx< (time-entry-ns 1 outs) limit)
-         (fx< (time-entry-ns 2 outs) limit) (fx< (time-entry-ns 3 outs) limit)
-         (fx> (time-entry-ns 0 outs) 0))))
+         (all-entries-within-p outs limit 0))))
 
-;; True iff doubling kind's distinct twins from 4000 to 8000 roughly doubles every entry point.
-;; A quadratic twin scan measured 75-117 ms at k=8000 against a few milliseconds here, so the
-;; absolute bound rejects it even when host noise makes the ratio hard to read.
-(def- shallow-linear-p ((kind i64) (x ten/Tensor) (i i64)) -> bool !io
+;; Require a valid timed result at each entry point as well as meeting the cap.
+(def- all-entries-within-p ((outs any) (limit i64) (i i64)) -> bool (!io !fs-ro)
   (or (fx> i 3)
-      (let ((ns4 (best-entry-ns i (distinct-shallow kind x 4000 nil) 3 -1))
-            (ns8 (best-entry-ns i (distinct-shallow kind x 8000 nil) 3 -1)))
-        (and (fx> ns4 0) (fx> ns8 0) (fx< ns8 50000000) (fx< ns8 (fx+ (fx* ns4 3) 10000000))
-             (shallow-linear-p kind x (fx+ i 1))))))
+      (let ((ns (time-entry-ns i outs nil)))
+        (and (fx> ns 0) (fx< ns limit) (all-entries-within-p outs limit (fx+ i 1))))))
+
+;; Require near-linear growth at each entry point independently.
+(def- shallow-linear-p ((label str) (small any) (large any) (cpu bool) (i i64)) -> bool (!io !fs-ro)
+  (or (fx> i 3)
+      (and (check-twin-scale label i small large cpu 10000000)
+           (shallow-linear-p label small large cpu (fx+ i 1)))))
 
 ;; Builds a chain of n five-input concats, each holding the previous link and four copies of one.
 (def- wide-concat-chain ((t ten/Tensor) (one ten/Tensor) (n i64)) -> ten/Tensor
@@ -1756,9 +1784,10 @@
 ;; make its parent branching or deep, which remembered thousands of twins and scanned them all.
 ;; The limits only reject those blowups (seconds, against tens or hundreds of milliseconds),
 ;; with room for -O1, a tiny GC, and a busy host.
-(def- test-wide-deep-shallow-twins () -> bool !io
+(def- test-wide-deep-shallow-twins () -> bool (!io !fs-ro)
   (let* ((one (ten/tensor-ones '(1) 'f32))
          (x (ten/tensor-from-f32-list '(2 3) '(-1.0 2.0 -3.0 4.0 -5.0 6.0)))
+         (cpu (twin-cpu-clock-p))
          (l1 (concat-layer (repeat-t one 256 nil) 256 nil)))
     (check "two layers of 256 concats stay fast at every entry point"
            (let ((outs (concat-layer l1 256 nil)))
@@ -1776,16 +1805,17 @@
            (let ((outs (with-last-repeats (wide-concat-chains one 66 1000 nil) 1000)))
              (and (fx= (len (ten/tensor-to-list (car (ten/ml-eval-pure outs)))) 4001)
                   (all-entries-ok-p outs 1001 1500000000))))
-    (check "add(x, neg(neg(x))) scales linearly from k=4000 to k=8000 everywhere"
-           (shallow-linear-p 0 x 0))
-    (check "add(neg(x), abs(x)) scales linearly from k=4000 to k=8000 everywhere"
-           (and (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (distinct-shallow 1 x 4 nil))))
-                            '(2.0 0.0 6.0 0.0 10.0 0.0) 0.0)
-                (shallow-linear-p 1 x 0)))
+    (shallow-linear-p "add(x, neg(neg(x))) scales linearly from k=4000 to k=8000"
+                      (distinct-shallow 0 x 4000 nil) (distinct-shallow 0 x 8000 nil) cpu 0)
+    (check "add(neg(x), abs(x)) evaluates to the expected values"
+           (close-loop (ten/tensor-to-list (car (ops/ml-eval-pure (distinct-shallow 1 x 4 nil))))
+                       '(2.0 0.0 6.0 0.0 10.0 0.0) 0.0))
+    (shallow-linear-p "add(neg(x), abs(x)) scales linearly from k=4000 to k=8000"
+                      (distinct-shallow 1 x 4000 nil) (distinct-shallow 1 x 8000 nil) cpu 0)
     t))
 
 ;; Runs the deferred-ops suite under whole-program !dyn isolation.
-(def main () -> i64 (!io !try !dyn)
+(def main () -> i64 (!io !try !dyn !fs-ro)
   (test-lazy-and-pure)
   (test-invalid-declarations)
   (test-invalid-convs)
