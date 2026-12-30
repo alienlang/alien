@@ -2663,6 +2663,87 @@
             (equal (flat-bad (ms-pd-map nil t) (ms-pd-map nil nil))
                    "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket gc_alloc"))))))
 
+;; The priced CI metric the ci_perf merge cases carry.
+(def- M-CI () -> str "ci.phase0_quick.insns")
+
+;; Builds a six-bucket pay-down map flat apart from the peak_rss and ci_perf bits given.
+(def- ms-pd6 ((peak bool) (ci bool)) -> str
+  (cat "{\"o2_compile_time\":false,\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":"
+       (if peak "true" "false") ",\"gc_alloc\":false,\"ci_perf\":" (if ci "true" "false") "}"))
+
+;; Builds the five rows before a ci_perf merge: both sides track the retired probe flat and the CI metric,
+;; and each tip takes the CI value its side reached, so a tip past +6% puts ci_perf in pay-down.
+(def- ms-ci-base ((ci1 str) (ci2 str)) -> (list str)
+  (let* ((coh (ms-coh (ms-tc-a)))
+         (row (lambda ((prev str) (day str) (sha str) (ci str)) -> str
+                (db-mem prev day sha "H" (jcat coh (cat "\"ci_metrics\":{\"" (M-CI) "\":" ci "}"))
+                        (mem2 "1000" "1000")))))
+    (list (row "" "01" "1" "1000") (row "1" "02" "2" "1000") (row "2" "03" "3" ci1)
+          (row "1" "04" "4" "1000") (row "4" "05" "5" ci2))))
+
+;; Builds a complete snapshot over the probe, mid_rss_kb and the CI metric, with current map pdm.
+(def- ms-ci-snap ((pdm str) (hist-field str)) -> str
+  (cat "\"reconciled\":{\"eff_best\":{\"" (M-RET) "\":1000.0,\"" (M-MID) "\":1000.0,\"" (M-CI) "\":1000.0}"
+       ",\"zero_locked\":{\"" (M-RET) "\":false,\"" (M-MID) "\":false,\"" (M-CI) "\":false}"
+       ",\"workload_shas\":{\"" (M-RET) "\":\"w111\",\"" (M-MID) "\":\"w111\",\"" (M-CI) "\":\"ci.phase0_quick\"}"
+       ",\"pay_down_mode\":" pdm hist-field ",\"applied_rebase_ids\":[]}"))
+
+;; Builds merge commit 6 carrying snapshot snap, the usual memory values and CI value ci ("" measures none).
+(def- ms-ci-merge ((snap str) (ci str)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" "06") "6" "live_run" "H" "w111" nil
+                (jcat (ms-coh (ms-tc-a))
+                      (jcat (ps2 "3" "5")
+                            (jcat snap (if (fx> (len ci) 0)
+                                         (cat "\"ci_metrics\":{\"" (M-CI) "\":" ci "}")
+                                         ""))))
+                "{}" "{}" (mem2 "1050" "1030") "{}"))
+
+;; The ci_perf bucket of a successful replay, or an empty map.
+(def- (ms-ci-bucket v) ((res (pair sym v))) -> (map str v)
+  (if (mapp (cdr res)) (j/jget-map (j/jget-map (cdr res) "buckets" (map)) "ci_perf" (map)) (map)))
+
+;; Tests ci_perf through both pay-down vectors. Its scope never changed, so the vectors must agree on it,
+;; while a merge row written before the bucket may still omit it from either map when nothing CI is active.
+(bh-deftest test-debt-bank-merge-ci-perf
+  (let* (;; One side put ci_perf in pay-down at +9%; the merge settles it at +3%, inside the band.
+         (base (ms-ci-base "1090" "1000"))
+         (writer (let ((res (bhd/synthesize-merge-reconciled (ms-decode-rows base nil) (s40 "3") (s40 "5"))))
+                   (if (eq (car res) 'ok) (cat "\"reconciled\":" (j/encode (cdr res))) "")))
+         (rows-w (append base (list (ms-ci-merge writer "1030"))))
+         (res-w (ms-compute rows-w))
+         (bad (lambda ((snap str) (ci str)) -> str (ms-err (ms-compute (append base (list (ms-ci-merge snap ci)))))))
+         ;; Flat CI parents, for the splits and omissions a pay-down parent would reject earlier.
+         (flat (ms-ci-base "1000" "1000"))
+         (flat-bad (lambda ((snap str)) -> str (ms-err (ms-compute (append flat (list (ms-ci-merge snap "1030")))))))
+         ;; No CI state anywhere in the parents: the merge row itself introduces the metric.
+         (plain (ms-base-rows (vec 1 1 nil nil)))
+         (intro (ms-err (ms-compute (append plain (list (ms-ci-merge (ms-snap-raw t (ms-pd-map nil nil)
+                                                                                  (ms-hist-field (ms-pd-map nil nil)))
+                                                                     "1030")))))))
+    (bh-checks fails
+      ("W3-84: the writer carries ci_perf in both vectors, so a merged CI pay-down survives at +3% and the cohort retires under the historical scope at +5.0%"
+       (and (fx> (len writer) 0) (eq (car res-w) 'ok)
+            (jtrue (ms-ci-bucket res-w) "pay_down_mode")
+            (jnear (ms-ci-bucket res-w) "drift_pct" 3.0 1e-6)
+            (jfalse (ms-peak res-w) "pay_down_mode")
+            (eq (car (ms-compute (append rows-w (list (ms-root-row t "5.0"))))) 'ok)))
+      ("W3-85: ci_perf may not split between the vectors, because its scope never changed"
+       (and (equal (flat-bad (ms-ci-snap (ms-pd6 nil nil) (ms-hist-field (ms-pd6 nil t))))
+                   "reconciled historical_pay_down_mode may differ from pay_down_mode only on bucket peak_rss, not ci_perf")
+            (equal (flat-bad (ms-ci-snap (ms-pd6 nil t) (ms-hist-field (ms-pd6 nil nil))))
+                   "reconciled historical_pay_down_mode cannot drop pay_down_mode on bucket ci_perf")
+            (equal (bad (ms-ci-snap (ms-pd6 nil nil) (ms-hist-field (ms-pd6 nil t))) "1030")
+                   "reconciled snapshot cannot clear active pay_down_mode on bucket ci_perf")))
+      ("W3-86: a five-flag map still replays only while no ci_perf state is active, in either map, and a merge row that introduces the CI metric makes it active"
+       (and (equal (bad (ms-ci-snap (ms-pd-map nil nil) (ms-hist-field (ms-pd6 nil t))) "1030")
+                   "reconciled pay_down_mode omitted required bucket ci_perf")
+            (equal (bad (ms-ci-snap (ms-pd6 nil t) (ms-hist-field (ms-pd-map nil nil))) "1030")
+                   "reconciled historical_pay_down_mode omitted required bucket ci_perf")
+            (equal intro "reconciled pay_down_mode omitted required bucket ci_perf")
+            (eq (car (ms-compute (append plain (list (ms-ci-merge (ms-snap-raw t (ms-pd-map nil nil)
+                                                                                (ms-hist-field (ms-pd-map nil nil)))
+                                                                   ""))))) 'ok))))))
+
 ;; Records rows one at a time onto the rows before them, returning how many recorded and the first error.
 ;; Over-cap rows are allowed here because --allow-over-cap is not persisted on an ordinary row, so the ledger
 ;; itself does not say which of its rows needed it; what this gate holds is that every row still records.
@@ -3227,6 +3308,7 @@
       test-debt-bank-retired-rss-history
       test-debt-bank-retired-rss-peak-rss
       test-debt-bank-merge-snapshot-states
+      test-debt-bank-merge-ci-perf
       test-debt-bank-live-replay-and-merge-record
       test-w32-volatile-filter
       test-w32-r2-seal
