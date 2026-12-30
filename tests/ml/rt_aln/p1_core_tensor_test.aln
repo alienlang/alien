@@ -456,6 +456,70 @@
     (chk c (ok-is (tt/tensor-free-all! tbl mp/host-mem-free) 500) "free the second round")
     (tt/tensor-table-destroy! tbl)))
 
+;; Checks host memory that a callback hands back dirty. The table asks for room for a spare element, zeroes exactly
+;; what it asked for, and leaves every byte after that alone.
+(def- test-callback-spare ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 37)))
+         (asked (val-i64 (mp/host-mem-alloc 8)))
+         (block (val-i64 (mp/host-mem-alloc 64)))
+         (_0 (ffi-memset block 255 64))
+         (h (val-i64 (tt/tensor-alloc! tbl (tt/DT-BF16) (list 7) nil
+                                       (lambda (n) (progn (ffi-write-i64 asked 0 n) (e/rt-ok block)))))))
+    (chk c (and (fx= (ffi-read-i64-fx asked 0) 16) (ok-is (tt/tensor-read-bytes tbl h) (zeros 14 nil))
+                (fx= (ffi-read-u16 block 14) 0) (all-ff? block 16 64))
+         "a callback host tensor asks for 16 bytes and zeroes just those")
+    (hfree tbl h)
+    (mp/host-mem-free asked)
+    (tt/tensor-table-destroy! tbl)
+    nil))
+
+;; Whether the bytes from i up to n still hold the 255 that the test wrote.
+(def- all-ff? ((p i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 255) (all-ff? p (fx+ i 1) n))))
+
+;; A tensor of four bytes with memory from mock m.
+(def- four-bytes ((tbl tt/TensorTable) (m i64)) -> i64 !ffi
+  (val-i64 (tt/tensor-alloc! tbl (tt/DT-U8) (list 4) t (from-mock m))))
+
+;; Checks free-all when the first and third of four blocks stay busy. It still asks for every block once, and the other two
+;; go, as in C. C drops the busy ones silently; this table keeps them and returns the first error, which is its own
+;; contract. A second free-all then asks for just these two.
+(def- test-free-all-errors ((c i64)) -> nil (!io !ffi)
+  (let* ((tbl (e/rt-val (tt/tensor-table-new 41)))
+         (m (mock-new 10))
+         (asked (val-i64 (mp/host-mem-alloc 8)))
+         (_0 (ffi-write-i64 asked 0 0))
+         (h1 (four-bytes tbl m)) (h2 (four-bytes tbl m)) (h3 (four-bytes tbl m)) (h4 (four-bytes tbl m))
+         (p1 (tt/tensorslot-dev-ptr (e/rt-val (tt/tensor-get tbl h1))))
+         (p2 (tt/tensorslot-dev-ptr (e/rt-val (tt/tensor-get tbl h2))))
+         (p3 (tt/tensorslot-dev-ptr (e/rt-val (tt/tensor-get tbl h3))))
+         (p4 (tt/tensorslot-dev-ptr (e/rt-val (tt/tensor-get tbl h4))))
+         (r (tt/tensor-free-all! tbl
+              (lambda (q)
+                (progn (ffi-write-i64 asked 0 (fx+ (fx* 10 (ffi-read-i64-fx asked 0))
+                                                   (cond ((fx= q p1) 1) ((fx= q p2) 2) ((fx= q p3) 3) ((fx= q p4) 4) (t 9))))
+                       (cond ((fx= q p1) (e/rt-err (e/ERR-CUDA) "first block busy"))
+                             ((fx= q p3) (e/rt-err (e/ERR-CUDA) "third block busy"))
+                             (t (e/rt-ok nil))))))))
+    (chk c (and (err-is r "ERR_CUDA" "first block busy") (fx= (ffi-read-i64-fx asked 0) 1234)
+                (e/rt-ok? (tt/tensor-get tbl h1)) (err-is (tt/tensor-get tbl h2) "ERR_STALE_HANDLE" "stale")
+                (e/rt-ok? (tt/tensor-get tbl h3)) (err-is (tt/tensor-get tbl h4) "ERR_STALE_HANDLE" "stale")
+                (fx= (tt/tensorstats-live (e/rt-val (tt/tensor-stats tbl))) 2))
+         "free-all asks for every block once and returns the first error")
+    (ffi-write-i64 asked 0 0)
+    (let ((r2 (tt/tensor-free-all! tbl
+                (lambda (q)
+                  (progn (ffi-write-i64 asked 0 (fx+ (fx* 10 (ffi-read-i64-fx asked 0))
+                                                     (cond ((fx= q p1) 1) ((fx= q p3) 3) (t 9))))
+                         (e/rt-ok nil))))))
+      (chk c (and (e/rt-ok? r2) (fx= (ffi-read-i64-fx asked 0) 13)
+                  (fx= (tt/tensorstats-live (e/rt-val (tt/tensor-stats tbl))) 0))
+           "free-all asks again for the blocks that were busy"))
+    (tt/tensor-table-destroy! tbl)
+    (mp/host-mem-free asked)
+    (mp/host-mem-free m)
+    nil))
+
 ;;; Memory pools
 
 ;; Checks block sizes: never below the request, always aligned, and with bounded waste.
@@ -909,6 +973,8 @@
     (test-mmap c)
     (test-callbacks c)
     (test-growth c)
+    (test-callback-spare c)
+    (test-free-all-errors c)
     (test-pool-reuse c)
     (test-pool-large c)
     (test-pool-cap c)
