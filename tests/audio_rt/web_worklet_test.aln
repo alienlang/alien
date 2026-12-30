@@ -2,8 +2,8 @@
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.5, 5.6, 8.3, 8.5, and 12).
 ;;; Runs under -O2 (effectful; invokes node and bun on live audited WasmBundle artifacts).
 ;;; Prints 0 on pass and preserves explicit [SKIP] lines for absent host runtimes or deferred browser runner:
-;;; - Emits 8 live audited wasm32 bundles (`gain_mix`, `gain_mix_r7`, `gain_mix_64`, `biquad8`, `whole_bank`,
-;;;   `synth64`, `two_bus`, and `duplex`) with explicit manifest `buses` through `audio_rt.manifest`;
+;;; - Emits 11 live audited wasm32 bundles (`gain_mix`, `gain_mix_r7`, `gain_mix_64`, `biquad8`, `whole_bank`,
+;;;   `synth64`, `two_bus`, `duplex`, `gain_mix_swap`, `gain_r_only`, and `gain_renamed`) with explicit manifest `buses`;
 ;;; - Runs the full functional, startup, setup-bounds, SharedRingProducer-vs-Wasm conformance, unshared
 ;;;   single-grant, retirement, and Section 8.5 capture-generation matrix on V8 (Node) and JSC (Bun);
 ;;; - Runs separate-process `node --trace-gc --max-semi-space-size=1` gates over 1,000,000 quanta
@@ -18,10 +18,10 @@
 (import audio_rt.manifest :as mf)
 (import audio_rt.sched :as sc)
 (import audio_rt.f32_exact :as fe)
-(import web_worklet_checks :only (run-functional-checks))
+(import web_worklet_checks :only (run-functional-checks run-swap-checks))
 (import audio_rt_lower_helpers :only (must-lower))
 (import audio_rt_host_helpers :only (repo-root))
-(import web.worklet_bundles :only (gain-mix-custom whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses))
+(import web.worklet_bundles :only (gain-mix-custom gain-mix-swapped gain-r-only gain-renamed whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses swap-driver-src))
 (import web.worklet_gc :only (check-gc-stat-cases run-node-gc-gates))
 (import web.worklet_main_parity :only (run-worklet-main-parity))
 
@@ -99,8 +99,13 @@
          (e8 (write-bundle-buses tdir model "duplex" (duplex-program)
                (list (mf/make-busspec "capture" 1) (mf/make-busspec "audio" 1) (mf/make-busspec "validity" 1))
                (list (mf/make-busspec "audio" 1) (mf/make-busspec "audio" 1))))
+         (e9 (write-bundle-buses tdir model "gain_mix_swap" (gain-mix-swapped) nil nil))
+         (e10 (write-bundle-buses tdir model "gain_r_only" (gain-r-only) nil nil))
+         (e11 (write-bundle-buses tdir model "gain_renamed" (gain-renamed) nil nil))
          (spec-path (sh/path-join tdir "worklet_spec.json"))
-         (_w (write-file spec-path (cat "{" e1 "," e2 "," e3 "," e4 "," e5 "," e6 "," e7 "," e8 "}\n")))
+         (_w (write-file spec-path (cat "{" e1 "," e2 "," e3 "," e4 "," e5 "," e6 "," e7 "," e8 "," e9 "," e10 "," e11 "}\n")))
+         (_drv (write-file (sh/path-join tdir "web_swap_driver.mjs") (swap-driver-src)))
+         (_s (run-swap-checks root tdir spec-path))
          (_n (run-functional-engine root spec-path "node"))
          (_b (run-functional-engine root spec-path "bun"))
          (_g (run-node-gc-gates root spec-path))

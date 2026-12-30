@@ -6,7 +6,7 @@
   (import audio_rt.graph :as gr)
   (import audio_rt.manifest :as mf)
   (import audio_rt_lower_helpers :only (must-lower))
-  (export gain-mix-custom whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses)
+  (export gain-mix-custom gain-mix-swapped gain-r-only gain-renamed whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses swap-driver-src)
 
   ;; Two-channel independent-gain kernel with configurable `max_frames` and `ring_log2`
   ;; (for layout-mismatch, 64-frame startup rejection, and EV_PARAM_GROUP multi-param tests).
@@ -16,6 +16,36 @@
            (n0 (gr/make-gnode 0 "gl" (gr/NGain 1 0) (list (gr/GIn 0))))
            (n1 (gr/make-gnode 1 "gr" (gr/NGain 1 1) (list (gr/GIn 1))))
            (g (gr/make-graph "adsp_gm_var" max-fr 2 2 (list 44100 48000) ring-log2 16 8 nil 32768
+                             ps nil (list n0 n1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0)))))
+      (must-lower g)))
+
+  ;; Two-channel independent-gain kernel with `gain_r` at id 0 and `gain_l` at id 1 (the permuted variant:
+  ;; same regions, so the same layout hash, but channel 0 now binds the other name's parameter).
+  (def gain-mix-swapped () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "gain_r" 0.0 2.0 1.0 0.0)
+                     (gr/make-gparam 1 "gain_l" 0.0 2.0 1.0 0.0)))
+           (n0 (gr/make-gnode 0 "gl" (gr/NGain 1 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "gr" (gr/NGain 1 1) (list (gr/GIn 1))))
+           (g (gr/make-graph "adsp_gm_swap" 128 2 2 (list 44100 48000) 6 16 8 nil 32768
+                             ps nil (list n0 n1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0)))))
+      (must-lower g)))
+
+  ;; Two-channel gain kernel with a single `gain_r` driving both channels (removed-parameter swap target).
+  (def gain-r-only () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "gain_r" 0.0 2.0 1.0 0.0)))
+           (n0 (gr/make-gnode 0 "gl" (gr/NGain 1 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "gr" (gr/NGain 1 0) (list (gr/GIn 1))))
+           (g (gr/make-graph "adsp_gm_r" 128 2 2 (list 44100 48000) 6 16 8 nil 32768
+                             ps nil (list n0 n1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0)))))
+      (must-lower g)))
+
+  ;; Two-channel gain kernel with `gain_x` at id 1 (renamed variant: same layout, different name).
+  (def gain-renamed () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "gain_l" 0.0 2.0 1.0 0.0)
+                     (gr/make-gparam 1 "gain_x" 0.0 2.0 1.0 0.0)))
+           (n0 (gr/make-gnode 0 "gl" (gr/NGain 1 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "gr" (gr/NGain 1 1) (list (gr/GIn 1))))
+           (g (gr/make-graph "adsp_gm_ren" 128 2 2 (list 44100 48000) 6 16 8 nil 32768
                              ps nil (list n0 n1) (list (gr/GNodePort 0 0) (gr/GNodePort 1 0)))))
       (must-lower g)))
 
@@ -74,6 +104,156 @@
            (g (gr/make-graph "adsp_duplex_probe" 128 3 2 (list 48000) 6 16 8 nil 32768 ps nil (list n0 n1 n2 n3)
                              (list (gr/GNodePort 2 0) (gr/GNodePort 3 0)))))
       (must-lower g)))
+
+  ;; JavaScript driver for the hot-swap parameter-mapping check, written to the scratch directory by
+  ;; `web_worklet_test` at run time (kept as a generated string so no committed non-Al source grows).
+  ;; It drives the real `adsp_processor` class: start `gain_mix` with distinct setup gains, then swap to
+  ;; the id-permuted `gain_mix_swap`, first with `params` deleted from the incoming manifest and then
+  ;; with names intact, and reports each accepted/rejected type plus the installed map and slot state.
+  ;; Accepted swaps are then rendered with unit inputs so the carried-over gains are checked as audio out,
+  ;; malformed `params` must reject as PARAMS, hostile getters may be read only once, and a bit-31
+  ;; latency must reject as RACK_LATENCY instead of truncating. H1 rows cover removed, added and renamed
+  ;; parameters in both memory modes with live param events.
+  (def swap-driver-src () -> str
+    (cat
+         "import fs from 'node:fs';\n"
+         "import { pathToFileURL } from 'node:url';\n"
+         "const specPath = process.argv[2];\n"
+         "const spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));\n"
+         "const loadB = (k) => ({ manifest: JSON.parse(fs.readFileSync(spec[k].manifest, 'utf8')), bytes: new Uint8Array(fs.readFileSync(spec[k].unshared)) });\n"
+         "const loadV = (k) => ({ manifest: JSON.parse(fs.readFileSync(spec[k].manifest, 'utf8')), unshared: new Uint8Array(fs.readFileSync(spec[k].unshared)), shared: new Uint8Array(fs.readFileSync(spec[k].shared)) });\n"
+         "const A = loadB('gain_mix'), B = loadB('gain_mix_swap');\n"
+         "const VA = loadV('gain_mix'), VR = loadV('gain_r_only'), VX = loadV('gain_renamed');\n"
+         "const ringUrl = new URL('./adsp_ring.mjs', pathToFileURL(process.argv[3]).href);\n"
+         "const { SharedRingProducer } = await import(ringUrl.href);\n"
+         "const Proc = (await import(pathToFileURL(process.argv[3]).href)).createAdspProcessorClass;\n"
+         "function mkPair() {\n"
+         "  let closed = false;\n"
+         "  const mk = (other) => {\n"
+         "    const q = []; let hd = 0, h = null, sch = false;\n"
+         "    const drain = () => { sch = false; while (!closed && h && hd < q.length) { const m = q[hd]; q[hd++] = undefined; if (hd === q.length) { q.length = 0; hd = 0; } h({ data: m }); } };\n"
+         "    return { get onmessage() { return h; }, set onmessage(fn) { h = fn; if (fn && hd < q.length && !sch) { sch = true; queueMicrotask(drain); } }, postMessage(d) { if (!closed) other()._e(d); }, _e(d) { if (!closed) { q.push(d); if (h && !sch) { sch = true; queueMicrotask(drain); } } }, close() { closed = true; q.length = 0; hd = 0; } };\n"
+         "  };\n"
+         "  let b; const a = mk(() => b); b = mk(() => a); return [a, b];\n"
+         "}\n"
+         "async function doSwap(mB, mA = A.manifest, bytesA = A.bytes, bytesB = B.bytes, variant = 'unshared', setup = [{ id: 0, value: 0.5 }, { id: 1, value: 1.5 }], hook = null) {\n"
+         "  const [mp, wp] = mkPair(), got = [];\n"
+         "  mp.onmessage = (ev) => got.push(ev.data);\n"
+         "  const PS = Proc(class { constructor() { this.port = wp; } }, () => 48000, () => 0);\n"
+         "  const proc = new PS({ processorOptions: { manifest: mA, variant, wasmModule: new WebAssembly.Module(bytesA), renderQuantumSize: 128, rackMode: true, setupParams: setup } });\n"
+         "  for (let i = 0; i < 10; i++) await Promise.resolve();\n"
+         "  if (hook) hook(proc);\n"
+         "  mp.postMessage({ type: 'swap', swapId: 9, manifest: mB, variant, wasmModule: new WebAssembly.Module(bytesB) });\n"
+         "  for (let i = 0; i < 10; i++) await Promise.resolve();\n"
+         "  const sm = got.find((m) => typeof m?.type === 'string' && m.type.startsWith('swap')) || {};\n"
+         "  const sb = proc._slotB;\n"
+         "  let rendered = [];\n"
+         "  const snap = { pMap: Array.from(proc._paramMapAtoB || []), slotVals: sb ? Array.from(sb.paramVals) : [], slotHas: sb ? Array.from(sb.paramHas) : [] };\n"
+         "  if (sm.type === 'swap_accepted' && sb) {\n"
+         "    const ins = [[new Float32Array(128).fill(1), new Float32Array(128).fill(1)]];\n"
+         "    const outs = [[new Float32Array(128), new Float32Array(128)]];\n"
+         "    for (let k = 0; k < 12; k++) proc.process(ins, outs, {});\n"
+         "    rendered = [outs[0][0][0], outs[0][1][0]];\n"
+         "  }\n"
+         "  const pp = proc._manifest?.params;\n"
+         "  const out = { swapType: sm.type || '', swapCode: sm.code || '', errCode: (got.find((m) => m.type === 'error') || {}).code || '', pMap: snap.pMap, slotVals: snap.slotVals, slotHas: snap.slotHas, rendered, activeVals: Array.from(proc._paramVals || []), activeHas: Array.from(proc._paramHas || []), rtShadow: proc._rtI32 ? proc._rtI32[2] : -1, latency: proc._manifest ? proc._manifest.latency_frames : -1, frozen: !!pp && Object.isFrozen(pp) && pp.every((q) => Object.isFrozen(q)) };\n"
+         "  mp.close();\n"
+         "  return out;\n"
+         "}\n"
+         "async function doH1(aV, bV, variant, setup, liveId, liveVal) {\n"
+         "  const bytesA = variant === 'shared' ? aV.shared : aV.unshared;\n"
+         "  const bytesB = variant === 'shared' ? bV.shared : bV.unshared;\n"
+         "  const [mp, wp] = mkPair(), got = [];\n"
+         "  mp.onmessage = (ev) => got.push(ev.data);\n"
+         "  const PS = Proc(class { constructor() { this.port = wp; } }, () => 48000, () => 0);\n"
+         "  const proc = new PS({ processorOptions: { manifest: aV.manifest, variant, wasmModule: new WebAssembly.Module(bytesA), renderQuantumSize: 128, rackMode: true, setupParams: setup } });\n"
+         "  for (let i = 0; i < 10; i++) await Promise.resolve();\n"
+         "  mp.postMessage({ type: 'swap', swapId: 9, manifest: structuredClone(bV.manifest), variant, wasmModule: new WebAssembly.Module(bytesB) });\n"
+         "  for (let i = 0; i < 10; i++) await Promise.resolve();\n"
+         "  const sm = got.find((m) => typeof m?.type === 'string' && m.type.startsWith('swap')) || {};\n"
+         "  const sb = proc._slotB;\n"
+         "  let rendered = [], liveRendered = [];\n"
+         "  const snap = { pMap: Array.from(proc._paramMapAtoB || []), slotVals: sb ? Array.from(sb.paramVals) : [], slotHas: sb ? Array.from(sb.paramHas) : [] };\n"
+         "  if (sm.type === 'swap_accepted' && sb) {\n"
+         "    if (variant === 'unshared') {\n"
+         "      proc._grantOut = true;\n"
+         "      proc._onMessage({ type: 'answer', events: [{ kind: 1, flags: 0, target: liveId, offset: 0, group: 0, value: liveVal }] });\n"
+         "    } else {\n"
+         "      const prod = new SharedRingProducer(proc._memBuf, aV.manifest);\n"
+         "      prod.pushBatch([{ kind: 1, flags: 0, target: liveId, when: 0, group: 0, value: liveVal }]);\n"
+         "    }\n"
+         "    const ins = [[new Float32Array(128).fill(1), new Float32Array(128).fill(1)]];\n"
+         "    const outs = [[new Float32Array(128), new Float32Array(128)]];\n"
+         "    for (let k = 0; k < 12; k++) proc.process(ins, outs, {});\n"
+         "    rendered = [outs[0][0][0], outs[0][1][0]];\n"
+         "    const snapLive = { slotValsLive: Array.from(sb.paramVals), slotHasLive: Array.from(sb.paramHas) };\n"
+         "    liveRendered = snapLive.slotValsLive;\n"
+         "    snap.slotValsLive = snapLive.slotValsLive;\n"
+         "    snap.slotHasLive = snapLive.slotHasLive;\n"
+         "  }\n"
+         "  const out = { swapType: sm.type || '', swapCode: sm.code || '', pMap: snap.pMap, slotVals: snap.slotVals, slotHas: snap.slotHas, slotValsLive: snap.slotValsLive || [], slotHasLive: snap.slotHasLive || [], rendered, liveRendered, activeVals: Array.from(proc._paramVals || []), activeHas: Array.from(proc._paramHas || []) };\n"
+         "  mp.close();\n"
+         "  return out;\n"
+         "}\n"
+         "const noParams = structuredClone(B.manifest); delete noParams.params;\n"
+         "const a = await doSwap(noParams);\n"
+         "const b = await doSwap(structuredClone(B.manifest));\n"
+         "const badObj = structuredClone(B.manifest); badObj.params = {};\n"
+         "const c = await doSwap(badObj);\n"
+         "const badDup = structuredClone(B.manifest); badDup.params = [{ id: 0, name: 'gain_r' }, { id: 1, name: 'gain_r' }];\n"
+         "const d = await doSwap(badDup);\n"
+         "const badDense = structuredClone(B.manifest); badDense.params = [{ id: 0, name: 'gain_r' }, { id: 2, name: 'gain_l' }];\n"
+         "const e = await doSwap(badDense);\n"
+         "const hiLat = structuredClone(B.manifest); hiLat.latency_frames = 2147483648;\n"
+         "const f = await doSwap(hiLat);\n"
+         "const sp = [B.manifest.params[0]]; sp.length = 2; const badSparse = structuredClone(B.manifest); badSparse.params = sp;\n"
+         "const g = await doSwap(badSparse);\n"
+         "const badLen = structuredClone(B.manifest); badLen.params = [{ id: 0, name: 'gain_r' }];\n"
+         "const h = await doSwap(badLen);\n"
+         "const badA = structuredClone(A.manifest); badA.params = [{ id: 0, name: 'gain_l' }, { id: 1, name: 'gain_l' }];\n"
+         "const i = await doSwap(structuredClone(B.manifest), badA);\n"
+         "const hiLat2 = structuredClone(B.manifest); hiLat2.latency_frames = 4294967306;\n"
+         "const j = await doSwap(hiLat2);\n"
+         "const k = await doH1(VA, VR, 'unshared', [{ id: 0, value: 0.25 }, { id: 1, value: 0.75 }], 0, 0.99);\n"
+         "const l = await doH1(VA, VR, 'shared', [{ id: 0, value: 0.25 }, { id: 1, value: 0.75 }], 0, 0.99);\n"
+         "const m = await doH1(VR, VA, 'unshared', [{ id: 0, value: 0.75 }], 0, 0.99);\n"
+         "const n = await doH1(VR, VA, 'shared', [{ id: 0, value: 0.75 }], 0, 0.99);\n"
+         "const o = await doH1(VA, VX, 'unshared', [{ id: 0, value: 0.25 }, { id: 1, value: 0.75 }], 1, 0.99);\n"
+         "const p = await doH1(VA, VX, 'shared', [{ id: 0, value: 0.25 }, { id: 1, value: 0.75 }], 1, 0.99);\n"
+         "const badB = async (f) => { const m = structuredClone(B.manifest); f(m); return doSwap(m); };\n"
+         "const q = await badB((m) => { const x = [m.params[0]]; x.length = 2; x.extra = 1; m.params = x; });\n"
+         "const r = await badB((m) => { m.params.extra = 1; });\n"
+         "const s2 = await badB((m) => { m.params = Object.assign(new (class extends Array {})(), m.params); m.params.length = 2; });\n"
+         "const t = await badB((m) => { m.params[0] = Object.assign(Object.create({}), m.params[0]); });\n"
+         "const u = await badB((m) => { m.params[0].extra = 1; });\n"
+         "const v = await badB((m) => { m.params[1].id = 0; });\n"
+         "const w = await badB((m) => { m.params[0].name = ''; });\n"
+         "const x = await badB((m) => { m.param_count = 2.5; });\n"
+         "const noA = structuredClone(A.manifest); delete noA.params;\n"
+         "const y = await doSwap(structuredClone(B.manifest), noA);\n"
+         "const z = await doSwap(noParams, structuredClone(noA));\n"
+         "const reads = [0, 0, 0, 0, 0, 0];\n"
+         "const once = (i, val) => () => { if (reads[i]++) throw new Error('reread'); return val; };\n"
+         "const ent = (i, id, name) => { const o = {}; Object.defineProperties(o, { id: { enumerable: true, get: once(i, id) }, name: { enumerable: true, get: once(i + 1, name) } }); return o; };\n"
+         "const hm = structuredClone(B.manifest); const hp = [];\n"
+         "Object.defineProperties(hp, { 0: { enumerable: true, get: once(4, ent(0, 0, 'gain_r')) }, 1: { enumerable: true, get: once(5, ent(2, 1, 'gain_l')) } });\n"
+         "hm.params = hp; const hg = await doSwap(hm); hg.reads = reads;\n"
+         "const mutA = structuredClone(A.manifest);\n"
+         "const mut = await doSwap(structuredClone(B.manifest), mutA, A.bytes, B.bytes, 'unshared', undefined,\n"
+         "  () => { mutA.params[0].name = 'gain_r'; mutA.params[1].name = 'gain_l'; mutA.params.reverse(); });\n"
+         "const th = await badB((m) => { Object.defineProperty(m.params[0], 'name', { enumerable: true, get() { throw new Error('no'); } }); });\n"
+         "Array.prototype[1] = { id: 1, name: 'gain_l' };\n"
+         "const pol = await badB((m) => { const x = [m.params[0]]; x.length = 2; x.extra = 1; m.params = x; });\n"
+         "delete Array.prototype[1];\n"
+         "// The keys were dense when listed, then entry 0's getter deletes entry 1. Reading on\n"
+         "// regardless would take Array.prototype[1] as a parameter the caller never declared.\n"
+         "const delM = structuredClone(B.manifest); const dp = [{ id: 0, name: 'gain_r' }, { id: 1, name: 'gain_l' }];\n"
+         "Object.defineProperty(dp, 0, { enumerable: true, configurable: true, get() { delete dp[1]; return { id: 0, name: 'gain_r' }; } });\n"
+         "delM.params = dp; Array.prototype[1] = { id: 1, name: 'proto_gain' }; const del = await doSwap(delM); delete Array.prototype[1];\n"
+         "const fnM = structuredClone(B.manifest); const fo = { id: 0, name: 'gain_r' };\n"
+         "Object.defineProperty(fo, 'id', { enumerable: true, configurable: true, get() { delete fo.name; Object.prototype.name = 'proto_name'; return 0; } });\n"
+          "fnM.params = [fo, { id: 1, name: 'gain_l' }]; const deln = await doSwap(fnM); delete Object.prototype.name;\n"
+         "process.stdout.write(JSON.stringify({ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s2, t, u, v, w, x, y, z, hg, mut, th, pol, del, deln }) + '\\n');\n"))
 
   ;; Emit an audited WasmBundle with explicit bus descriptors, write artifacts under `tdir`, and return JSON entry.
   (def write-bundle-buses ((tdir str) (model str) (key str) (p sc/Program)

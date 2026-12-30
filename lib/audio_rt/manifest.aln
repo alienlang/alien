@@ -21,7 +21,6 @@
   (import common_util :as _cu)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
-  (import audio_rt.work :as wk)
   (import audio_rt.sched :as sc)
   (import audio_rt.emit_c11 :as c11)
   (import audio_rt.wasm_layout :as wl)
@@ -295,11 +294,9 @@
       (kernel-program-base (sub name 0 (fx- (len name) 8)) nil name)
       (kernel-program-base name t name)))
 
-  ;; Compute the exact static call work bound of a validated Program (exact integer string).
-  (def- work-budget-str ((p sc/Program)) -> str
-    (let* ((k (sc/program-kernel p))
-           (c (sc/sched-template-costs p)))
-      (str (wk/call-bound k c (ir/kernel-max-frames k)))))
+  ;; Compute the certified static call work bound of a validated Program (exact integer string), including
+  ;; the segment splits of any crossfading bank.
+  (def- work-budget-str ((p sc/Program)) -> str (str (sc/program-call-bound p)))
 
   ;; Render one artifact entry `"<key>": { "file": "<file>", "sha256": "<sha>" }`.
   (def- artifact-entry ((key str) (fname str) (sha str)) -> str
@@ -473,6 +470,16 @@
                      ", \"stage_offset\": " (str (wl/wasm-table-stage-addr wml tid)) " }")
                 acc)))))
 
+  ;; JSON objects naming every parameter, in id order. The AudioWorklet hot-swap maps parameters between
+  ;; slots by these names, because the layout hash covers regions only and two programs whose parameter
+  ;; ids are permuted would otherwise look identical and get an identity map.
+  (def- param-objs ((ps (list sc/ParamSpec)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (param-objs (cdr ps)
+        (cons (cat "{ \"id\": " (str (sc/paramspec-id (car ps)))
+                   ", \"name\": " (json-str (sc/paramspec-name (car ps))) " }")
+              acc))))
+
   ;; JSON objects of bank metadata for the JavaScript AudioWorklet validator (section 5.6).
   (def- bank-objs ((bs (list sc/BankSpec)) (acc (list str))) -> (list str)
     (if (null bs) (reverse acc)
@@ -502,6 +509,10 @@
       (let* ((b (car bs)) (kd (busspec-kind b)) (w (busspec-width b)) (next (fx+ tot w)))
         (cond ((and (not in) (not (equal kd "audio"))) (cat "invalid output bus kind: " kd))
               ((fx<= w 0) (if in "bus width must be positive" "output bus width must be positive"))
+              ;; Bound each width by what's left before adding it, so huge widths can't wrap the total
+              ;; back onto the channel count and pass with negative offsets.
+              ((fx> w (fx- chans tot))
+               (if in "input bus widths do not sum to channels_in" "output bus widths do not sum to channels_out"))
               ((equal kd "audio") (check-buses (cdr bs) chans in next cap val))
               ((equal kd "capture") (if cap "duplicate capture bus" (check-buses (cdr bs) chans in next t val)))
               ((equal kd "validity")
@@ -541,6 +552,7 @@
              "    \"table_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-table-stages wml) nil)) ",\n"
              "    \"bank_stage\": " (json-ints (pair-snds (wl/wasmmemlayout-bank-stages wml) nil)) "\n"
              "  },\n"
+             "  \"params\": " (json-array (param-objs (sc/program-params p) nil)) ",\n"
              "  \"tables\": " (json-array (table-objs (sc/program-tables p) wml nil)) ",\n"
              "  \"banks\": " (json-array (bank-objs (sc/program-banks p) nil)) ",\n"
              "  \"event_kinds\": { \"param\": " (str (sc/EV-PARAM)) ", \"param_group\": " (str (sc/EV-PARAM-GROUP))

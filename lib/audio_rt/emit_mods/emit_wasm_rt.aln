@@ -560,6 +560,15 @@
            ((c3 !strbuf) (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-lget! c2 l-gr) l-sz) 1) l-ok)))
       (we/sb-end! (we/sb-end! (we/sb-end! c3)))))
 
+  ;; Point `l-sp` at event-stage record `l-staged + l-k`, leaving the enclosing copy block if that record
+  ;; isn't inside the stage. The drain invariants already keep it inside, and writing the guard down is
+  ;; what lets the flow audit prove the stores that follow instead of trusting the nominal region.
+  (def- emit-ev-stage-ptr! ((sb !strbuf) (evs i64) (cap i64) (l-staged i64) (l-k i64) (l-sp i64)) -> !strbuf
+    (let* (((s1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! sb l-staged) l-k) (we/OP-I32-ADD)) l-sp))
+           ((s2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-sp) cap) (we/OP-I32-GE-U)) 1)))
+      (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s2 l-sp) 5) (we/OP-I32-SHL)) evs)
+                              (we/OP-I32-ADD)) l-sp)))
+
   ;; Inline ring drain into `_adsp_ev_stage`, storing count of staged records in `l-staged`. Uses 9 i32 locals in `dls` (`prod cur rem budget last_fr avail k ok sz wh delta`) + `cls-ls` (12) + 2 i64 (`l-malf`, `l-late`).
   (def emit-drain! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)
                     (l-pos i64) (l-frames i64) (l-staged i64)
@@ -607,15 +616,7 @@
                      ring-addr)
                    (we/OP-I32-ADD))
                  l-rp))
-           ((c3 !strbuf) (we/sb-lset!
-                 (we/sb-op!
-                   (we/sb-i32-c!
-                     (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! c2 l-staged) l-k) (we/OP-I32-ADD))
-                                              5)
-                                (we/OP-I32-SHL))
-                     evs-addr)
-                   (we/OP-I32-ADD))
-                 l-sp))
+           ((c3 !strbuf) (emit-ev-stage-ptr! c2 evs-addr (fx+ eb gb) l-staged l-k l-sp))
            ;; copy 24 bytes (three 64-bit chunks: 0..7, 8..15, 16..23)
            ((c4 !strbuf) (we/sb-i64-st! (we/sb-i64-ld! (we/sb-lget! (we/sb-lget! c3 l-sp) l-rp) 3 0) 3 0))
            ((c5 !strbuf) (we/sb-i64-st! (we/sb-i64-ld! (we/sb-lget! (we/sb-lget! c4 l-sp) l-rp) 3 8) 3 8))
@@ -670,15 +671,7 @@
            ;; stamp fr (+24) and usz (+28) on k = 0..sz-1
            ((t0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! v8 0) l-k) (we/WT-VOID)) (we/WT-VOID)))
            ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-k) l-sz) (we/OP-I32-GE-U)) 1))
-           ((t2 !strbuf) (we/sb-lset!
-                 (we/sb-op!
-                   (we/sb-i32-c!
-                     (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-staged) l-k) (we/OP-I32-ADD))
-                                              5)
-                                (we/OP-I32-SHL))
-                     evs-addr)
-                   (we/OP-I32-ADD))
-                 l-sp))
+           ((t2 !strbuf) (emit-ev-stage-ptr! t1 evs-addr (fx+ eb gb) l-staged l-k l-sp))
            ((t3 !strbuf) (we/sb-i32-st! (we/sb-lget! (we/sb-lget! t2 l-sp) l-fr) 2 24))
            ((t4 !strbuf) (we/sb-i32-st!
                  (we/sb-select!

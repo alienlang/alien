@@ -3,7 +3,8 @@
 ;;; Verifies positive section 6.5/6.6 audits across all 4 Wave 1 unfused kernels (both unshared and shared)
 ;;; plus a division/SIMD kernel, WasmBundle SHA-256 manifest verification, single-mutation negative controls
 ;;; asserting exact rejection causes, and small decoded bodies whose complete refusal list is compared. Also checks the
-;;; data segment spans of audio_rt.wasm_layout and the parameter records of audio_rt.pack_common.
+;;; data segment spans of audio_rt.wasm_layout, the parameter records of audio_rt.pack_common, and the
+;;; WebAudio manifest boundary (parameter names, certified work, u32 latency, bus widths, declaration names).
 ;;; Runs under --caps none --strict-types; prints 0 on pass.
 
 (import result :as res)
@@ -25,6 +26,7 @@
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.emit_wasm_expr :as ex)
 (import audio_rt.manifest :as man)
+(import audio_rt.work :as wk)
 (import audio_rt_test_helpers :only (first-fail mini-model has any-has u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.fixture_bytes :only (push-repeat-byte!))
@@ -479,6 +481,23 @@
                                               (list 1.0 0.0 0.0 0.0 0.0) (list "st0") 0 0))
                       nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil (list (sc/make-constinit "kc" (zeros clen nil))) nil)))
 
+;; Build a kernel with one parameter, two tables (4 and 12 samples) and one 5-unit biquad bank, so a
+;; stage-mislabelled commit can be told apart from a sound one by exact staging intervals.
+(def- role-program2 () -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (reg (lambda ((nm str) (n i64) (kd ir/RKind) (owner str)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 kd owner)))
+         (regs (list (reg "pr" 1 (ir/KParam) "") (reg "tb0" 6 (ir/KTable) "") (reg "tb1" 14 (ir/KTable) "")
+                     (reg "ba" 5 (ir/KBank) "") (reg "bt" 5 (ir/KBank) "") (reg "bp" 5 (ir/KBank) "") (reg "bs" 5 (ir/KStage) "")
+                     (reg "st0" 8 (ir/KState) "n0") (reg "kc" 4 (ir/KConst) "")))
+         (st (ir/make-step "n0" (ir/SKFrame) 1 1
+               (list (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XLoad f32 "pr" (ir/IConst 0)))))))
+         (k (ir/make-kernel "adsp_role_v" 64 1 1 (list 48000) 4 8 8 nil 67108864 regs (list st))))
+    (sc/program-build k 0 (list (sc/make-paramspec 0 "g0" "pr" 0 -4.0 4.0 1.5 t 0.0))
+                      (list (sc/make-tablespec 0 "tb0" "tb0" 4 2 nil) (sc/make-tablespec 1 "tb1" "tb1" 12 2 nil))
+                      (list (sc/make-bankspec 0 "eq0" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t (list 4 3 2 1 0)
+                                              (list 1.0 0.0 0.0 0.0 0.0) (list "st0") 0 0))
+                      nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil (list (sc/make-constinit "kc" (zeros 4 nil))) nil)))
+
 ;; One-instruction bodies, joined with `append`. `w-load` drops its result, and `w-store` writes a zero.
 (def- w-con ((u i64)) -> (list wd/WInsn) (list (wd/WiI32Const u u)))
 (def- w-get ((k i64)) -> (list wd/WInsn) (list (wd/WiLocalGet k)))
@@ -502,8 +521,16 @@
 ;; `local.get 0; i32.const m; i32.and`: an offset proven to lie in `0..m`.
 (def- w-mask ((m i64)) -> (list wd/WInsn) (append (w-get 0) (w-con m) (w-op (we/OP-I32-AND))))
 
-;; Pointer `u + local 0`, whose provenance is the region based at `u`.
+;; Pointer `u + local 0`, whose offset isn't proven, so it never counts as the exact base `u`.
 (def- w-ptr ((u i64)) -> (list wd/WInsn) (append (w-con u) (w-get 0) (w-add)))
+
+;; `if (local 0 <u n) { body }`, the guard `apply_param` puts around its parameter id.
+(def- w-if-lt ((n i64) (body (list wd/WInsn))) -> (list wd/WInsn)
+  (append (w-get 0) (w-con n) (w-op (we/OP-I32-LT-U)) (w-if) body (w-end)))
+
+;; Record pointer `pm + (local 0 << 5)`, which is proven only inside a guard on the id.
+(def- w-record ((pm i64)) -> (list wd/WInsn)
+  (append (w-get 0) (w-con 5) (w-op (we/OP-I32-SHL)) (w-con pm) (w-add)))
 
 ;; Audit body `xs; i32.const 0; end` of entry `nm`, which has 4 locals.
 (def- flow-of ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (nm str) (xs (list wd/WInsn))) -> waf/FlowRes
@@ -713,9 +740,11 @@
         ;; A comparison with another local is no bound.
         ((append (w-block) (w-get 0) (w-get 3) (w-op (we/OP-I32-GE-U)) (w-brif 0) (w-get 0) as-ptr (w-end)) (unproven))
         ;; Only an exact 32-bit read at a record base gives the parameter destination.
-        ((append (w-ptr pm) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0)) nil)
-        ((append (w-ptr pm) (list (wd/WiMemLoad 47 1 0 2)) (w-store 0)) (unproven))
-        ((append (w-ptr pm) (list (wd/WiMemLoad 40 2 4 4)) (w-store 0)) (unproven)))
+        ((w-if-lt 1 (append (w-record pm) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0))) nil)
+        ((w-if-lt 1 (append (w-record pm) (list (wd/WiMemLoad 47 1 0 2)) (w-store 0))) (unproven))
+        ((w-if-lt 1 (append (w-record pm) (list (wd/WiMemLoad 40 2 4 4)) (w-store 0))) (unproven))
+        ;; The same read through `pm + local 0` proves nothing, because the offset isn't known.
+        ((append (w-ptr pm) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0)) (unproven)))
       (bool-cases opaque ((we/OP-I32-SUB)) ((we/OP-I32-DIV-S)) ((we/OP-I32-REM-S)) ((we/OP-I32-REM-U)) ((we/OP-I32-OR))
                          ((we/OP-I32-XOR)) ((we/OP-I32-SHR-S)) ((we/OP-I32-SHR-U)) ((we/OP-I32-EQ)))
       ;; No other comparison bounds the local.
@@ -823,12 +852,18 @@
 ;; Pointers with a region: extent, atomicity, entry permissions and host staging.
 (def- test-flow-pointers ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
   (let* ((ring (w-ptr (addr p wml (sc/program-ring p)))) (mb (w-ptr (wl/wasmmemlayout-mailbox-off wml)))
-         (pm (w-ptr (wl/wasmmemlayout-param-meta-off wml))) (dst (append pm (list (wd/WiMemLoad 40 2 0 4))))
+         (pm (w-ptr (wl/wasmmemlayout-param-meta-off wml)))
+         (dst (lambda ((tail (list wd/WInsn))) -> (list wd/WInsn)
+                (w-if-lt 1 (append (w-record (wl/wasmmemlayout-param-meta-off wml))
+                                   (list (wd/WiMemLoad 40 2 0 4)) tail))))
          (past (list "pointer access + offset exceeds target region bounds"))
          (is (lambda ((shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml shared nm xs want))))
     (bool-cases is
-      (nil "ring_push_n" (append ring (w-store 0)) nil)
-      (nil "param_set" (append ring (w-store 0)) (list "computed-pointer store outside permitted entry write regions"))
+      ;; The nominal region is the ring, but the unknown offset can stride or wrap anywhere, so no entry may store through it.
+      (nil "ring_push_n" (append ring (w-store 0))
+       (list "unbounded computed-pointer store is not proven inside permitted entry write regions"))
+      (nil "param_set" (append ring (w-store 0))
+       (list "unbounded computed-pointer store is not proven inside permitted entry write regions"))
       (nil "ring_push_n" (append mb (w-load 2 0 4)) nil)
       (nil "process" (append mb (w-load 2 0 4)) (list "process computed-pointer load reads host staging"))
       (nil "ring_push_n" (append ring (w-load 2 380 4)) nil)
@@ -838,10 +873,10 @@
       (nil "ring_push_n" (append (w-ptr (wl/wasmmemlayout-bank-meta-off wml)) (w-load 2 16 4)) past)
       (nil "ring_push_n" (append mb (w-load 2 (wl/wasmmemlayout-mailbox-bytes wml) 4)) past)
       (t "ring_push_n" (append ring (w-atomic 2 0)) (list "atomic access must use static base 0"))
-      (nil "param_set" (append dst (w-store 0)) nil)
-      (nil "param_set" (append dst (w-store 4)) (list "param_meta dst access must use offset 0"))
-      (nil "ring_push_n" (append dst (w-store 0)) (list "param_meta dst store disallowed in this entry"))
-      (t "param_set" (append dst (w-atomic 2 0)) (list "atomic access must use static base 0")))))
+      (nil "param_set" (funcall dst (w-store 0)) nil)
+      (nil "param_set" (funcall dst (w-store 4)) (list "param_meta dst access must use offset 0"))
+      (nil "ring_push_n" (funcall dst (w-store 0)) (list "param_meta dst store disallowed in this entry"))
+      (t "param_set" (funcall dst (w-atomic 2 0)) (list "atomic access must use static base 0")))))
 
 ;; Offsets with a proven bound: every byte that the bound allows is checked.
 (def- test-flow-bounds ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
@@ -939,12 +974,17 @@
       ((rd (fx+ sb (lay/HDR-POS-OFF))) 4) ((w-put (fx+ sb (lay/HDR-POS-OFF))) 5)
       ((rd (fx+ sb (lay/HDR-MAGIC-OFF))) 12) ((w-put (fx+ sb (lay/HDR-MAGIC-OFF))) 6)
       ((rd (fx+ sb (lay/HDR-INIT-OFF))) -1) ((w-put (fx+ sb (lay/HDR-INIT-OFF))) 7)
-      ((append (w-ptr (wl/wasmmemlayout-param-meta-off wml)) (w-load 2 0 4)) 8)
+      ((w-if-lt 1 (append (w-record (wl/wasmmemlayout-param-meta-off wml)) (w-load 2 0 4))) 8)
+      ((append (w-ptr (wl/wasmmemlayout-param-meta-off wml)) (w-load 2 0 4)) -1)
       ((rd (wl/wasm-table-stage-addr wml 0)) 9) ((rd (wl/wasm-bank-stage-addr wml 0)) 10) ((rd (wl/wasm-bank-l2p-addr wml 0)) 11)
-      ;; A biquad commit may read only the terms at 24 and 32 of its stage, and no other offset counts.
+      ;; A load completely inside a staging area touches it, whatever its width: the biquad stage is 40
+      ;; bytes, so +40 is its exclusive end and stays unattributed, and the 20-byte l2p ends at +20.
       ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 24)) 10) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 32)) 10)
-      ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 8)) -1) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 16)) -1)
+      ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 8)) 10) ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 16)) 10)
       ((rd (fx+ (wl/wasm-bank-stage-addr wml 0) 40)) -1)
+      ((append (w-con 0) (w-load 3 (fx+ (wl/wasm-bank-stage-addr wml 0) 16) 8)) 10)
+      ((append (w-con 0) (w-load 3 (fx+ (wl/wasm-bank-stage-addr wml 0) 40) 8)) -1)
+      ((rd (fx+ (wl/wasm-bank-l2p-addr wml 0) 16)) 11) ((rd (fx+ (wl/wasm-bank-l2p-addr wml 0) 20)) -1)
       ((rd (addr p wml "st0")) -1) ((w-put (addr p wml "st0")) -1))))
 
 ;; A comparison inside a loop must keep the next write in its own local's half-open write slice.
@@ -1374,6 +1414,9 @@
 
 ;; Raw static 32-bit load or store at `off`.
 (def- raw-ld ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-ld! 2 off) (we/sb-drop!))))
+;; Raw static 32-bit load of `i32.const base` with the memarg offset `off` (effective `base + off`).
+(def- raw-ld-base ((base i64) (off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! base) (we/sb-i32-ld! 2 off) (we/sb-drop!))))
+(def- raw-ld8 ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-f64-ld! 3 off) (we/sb-drop!))))
 (def- raw-st ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-c! 0) (we/sb-i32-st! 2 off))))
 
 ;; Concatenate `xs` except the item at `skip`.
@@ -1395,8 +1438,11 @@
          (prod (fx+ sb (lay/HDR-PROD-OFF))) (cons-w (fx+ sb (lay/HDR-CONS-OFF))) (pos (fx+ sb (lay/HDR-POS-OFF)))
          (ts (raw-ld (wl/wasm-table-stage-addr wml 0))) (bs (raw-ld (wl/wasm-bank-stage-addr wml 0)))
          (l2p (raw-ld (wl/wasm-bank-l2p-addr wml 0)))
-         (pm (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! (wl/wasmmemlayout-param-meta-off wml)) (we/sb-lget! 0)
-                                (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-ld! 2 0) (we/sb-drop!))))
+         ;; A guarded record read, as `apply_param` emits it; `pm + local 0` alone proves no record.
+         (pm (strbuf-to-str (-> (strbuf-new 32) (we/sb-lget! 0) (we/sb-i32-c! 1) (we/sb-op! (we/OP-I32-LT-U))
+                                (we/sb-if! (we/WT-VOID)) (we/sb-lget! 0) (we/sb-i32-c! 5) (we/sb-op! (we/OP-I32-SHL))
+                                (we/sb-i32-c! (wl/wasmmemlayout-param-meta-off wml)) (we/sb-op! (we/OP-I32-ADD))
+                                (we/sb-i32-ld! 2 0) (we/sb-drop!) (we/sb-end!))))
          (needs (lambda ((fidx i64) (need (list str)) (msg str)) -> bool
                   (and (null (audit-with p bin fidx (join-but need 0 -1))) (each-needed p bin fidx need 0 msg)))))
     (and
@@ -1414,6 +1460,189 @@
       (any-has (audit-with p bin 17 (cat magic bs l2p ts)) "bank_commit body does not match bank_stage commit role")
       ;; `table_commit` has two parameters and no other local here.
       (any-has (audit-with p bin 16 (bytes-of (list 32 2 26))) "table_commit: local.get index out of range"))))
+
+;; A required staging touch needs the whole interval inside the stage, while a forbidden one is refused
+;; for any overlap. A bank commit that additionally reads the table
+;; stage at any of +8/+24/+32 is refused, and a table commit may not pass on a doubled table interval (the load
+;; 108 bytes after table 0 is past every true staging end but inside a doubled table 1 interval). Splitting the
+;; same byte between base and memarg offset must agree with the unsplit address: `base=4096, offset=table0+4`
+;; lands outside every stage, and `table1+8` via an offset of 0 lands inside the table stage, so both are refused;
+;; a split that lands inside still passes, while a commit load from an unknown base that the bare offset would
+;; file as the table stage is refused outright. The geometry pins keep those offsets meaningful against drift.
+(def- test-stage-overlaps ((p sc/Program) (bin str) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (magic (raw-ld (fx+ sb (lay/HDR-MAGIC-OFF))))
+         (t0 (wl/wasm-table-stage-addr wml 0)) (t1 (wl/wasm-table-stage-addr wml 1))
+         (bs (raw-ld (wl/wasm-bank-stage-addr wml 0))) (l2p (raw-ld (wl/wasm-bank-l2p-addr wml 0)))
+         (bank-msg "bank_commit body does not match bank_stage commit role")
+         (tabl-msg "table_commit body does not match table_stage commit role"))
+    (and (fx= t1 (fx+ t0 16)) (fx= (wl/wasm-bank-stage-addr wml 0) (fx+ t0 64))
+         (null (audit-with p bin 17 (cat magic bs l2p)))
+         (any-has (audit-with p bin 17 (cat magic bs l2p (raw-ld8 (fx+ t0 24)))) bank-msg)
+         (any-has (audit-with p bin 17 (cat magic bs l2p (raw-ld8 (fx+ t0 32)))) bank-msg)
+         (any-has (audit-with p bin 17 (cat magic bs l2p (raw-ld8 (fx+ t0 8)))) bank-msg)
+         (any-has (audit-with p bin 16 (cat magic (raw-ld (fx+ t0 108)))) tabl-msg)
+         (null (audit-with p bin 16 (cat magic (raw-ld-base t0 0))))
+         (null (audit-with p bin 17 (cat magic (raw-ld-base (wl/wasm-bank-stage-addr wml 0) 0) (raw-ld-base (wl/wasm-bank-l2p-addr wml 0) 0))))
+         (any-has (audit-with p bin 16 (cat magic (raw-ld-base 4096 (fx+ t0 4)))) tabl-msg)
+         (any-has (audit-with p bin 17 (cat magic bs l2p (raw-ld-base (fx+ t1 8) 0))) bank-msg)
+         (flow-is p wml nil "table_commit" (append (w-get 0) (w-load 2 t0 4)) (list "commit memory access base is not proven bounded")))))
+
+;; Every commit access with an unknown base is refused, whatever its `off`.
+;; `table0 + local 0`, `9999 + local 0` with `off = table0 - 64`, a bare param,
+;; `table0 - 1` by `i32.sub`, and a `v128.load` all stay AOth, so the old
+;; bare-offset staging check passed them while they could write the live bank.
+;; A bounded span that only reaches a stage, and an 8-byte load starting before one, don't satisfy a
+;; required touch, although the same straddle is still refused where that stage is forbidden.
+(def- test-commit-unknown-base ((p sc/Program) (bin str) (wml wl/WasmMemLayout)) -> bool
+  (let* ((t0 (wl/wasm-table-stage-addr wml 0))
+         (b0 (wl/wasm-bank-stage-addr wml 0))
+         (l0 (wl/wasm-bank-l2p-addr wml 0))
+         (sb (wl/wasmmemlayout-slab-base wml))
+         (magic (raw-ld (fx+ sb (lay/HDR-MAGIC-OFF))))
+         (bs (raw-ld b0)) (l2p (raw-ld l0))
+         (cbm "commit memory access base is not proven bounded")
+         (flag (lambda ((xs (list wd/WInsn)) (want i64)) -> bool
+                 (only-flag (flags-of (flow-of p wml nil "init" xs)) 0 want))))
+    (and (flow-is p wml nil "table_commit" (append (w-con t0) (w-get 0) (w-add) (w-load 3 0 8)) (list cbm))
+         (flow-is p wml nil "table_commit" (append (w-con 9999) (w-get 0) (w-add) (w-load 3 (fx- t0 64) 8)) (list cbm))
+         (flow-is p wml nil "table_commit" (append (w-get 0) (w-load 2 0 4)) (list cbm))
+         (flow-is p wml nil "bank_commit" (append (w-get 0) (w-load 2 0 4)) (list cbm))
+         (flow-is p wml nil "table_commit"
+           (append (w-con t0) (w-con 1) (w-op (we/OP-I32-SUB)) (w-load 2 0 4)) (list cbm))
+         (flow-is p wml nil "table_commit"
+           (append (w-get 0) (list (wd/WiSimdLoad 4 0) (wd/WiDrop))) (list cbm))
+         (flow-is p wml nil "table_commit" (append (w-get 0) (w-load 2 b0 4)) (list cbm))
+         (flow-is p wml nil "table_commit" (append (w-get 0) (w-load 2 l0 4)) (list cbm))
+         (any-has (audit-with p bin 17 (cat magic bs l2p (raw-ld8 (fx- t0 4))))
+                  "bank_commit memory access overlaps table staging")
+         ;; Only a straddle of its own stage leaves a table commit short of its required touch.
+         (any-has (audit-with p bin 16 (cat magic (raw-ld8 (fx- t0 4))))
+                  "table_commit body does not match table_stage commit role")
+         (funcall flag (append (w-mask 8) (w-load 2 (fx- t0 4) 4)) -1)
+         (funcall flag (append (w-con 0) (w-load 3 (fx- t0 4) 8)) -1)
+         (funcall flag (append (w-mask 7) (w-load 2 t0 4)) 9))))
+
+;; A bank install is proven only when its `l2p` load reads one whole entry, and a base plus an unknown
+;; offset proves nothing at all. The straddling load at `l2p + 1` splices two permutation entries and an
+;; unscaled index walks bytes instead of entries, yet an interval-only check called both of them bounded
+;; indexes and accepted the bank store each one fed. Guards get the same treatment: an `if` bounds its
+;; local in the then-branch alone, and a loop that writes the local takes that bound away again.
+(def- test-flow-entry-soundness ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((l2p (wl/wasm-bank-l2p-addr wml 0)) (ba (addr p wml "ba")) (t0 (wl/wasm-table-stage-addr wml 0))
+         (b0 (wl/wasm-bank-stage-addr wml 0)) (pm (wl/wasmmemlayout-param-meta-off wml))
+         (ring (addr p wml (sc/program-ring p))) (cbm (list "commit memory access base is not proven bounded"))
+         (unb (list "unbounded computed-pointer store is not proven inside permitted entry write regions"))
+         (evs (addr p wml (sc/program-event-stage p))) (ptr (append (w-mask 7) (w-con (addr p wml "st0")) (w-add)))
+         (is (lambda ((nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil nm xs want)))
+         (shl (lambda ((k i64)) -> (list wd/WInsn) (append (w-con k) (w-op (we/OP-I32-SHL)))))
+         (bnd (lambda ((n i64) (body (list wd/WInsn))) -> (list wd/WInsn)
+                (append (w-block) (w-get 0) (w-con n) (w-op (we/OP-I32-GE-U)) (w-brif 0) body (w-end))))
+         ;; Load an index at `off` with opcode `op`, scale it, and store through it into the live bank.
+         (via (lambda ((op i64) (off i64)) -> (list wd/WInsn)
+                (append (list (wd/WiMemLoad op 0 off 4)) (funcall shl 2) (w-store ba))))
+         (idx (lambda ((k i64)) -> (list wd/WInsn) (append (w-get 0) (funcall shl k))))
+         (mul (lambda ((k i64)) -> (list wd/WInsn) (append (w-con k) (w-op (we/OP-I32-MUL)))))
+         (dst (append (w-record pm) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0)))
+         (bp (boundary-ok)) (bw (wl/wasm-layout-of bp)) (bpm (wl/wasmmemlayout-param-meta-off bw))
+         (bis (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is bp bw nil "param_set" xs want)))
+         ;; `pm + ((local 0 & 1) << k)`, a record only when `k` is 5.
+         (arm (lambda ((k i64)) -> (list wd/WInsn)
+                (append (w-mask 1) (funcall shl k) (w-con bpm) (w-add))))
+         (sel (lambda ((a (list wd/WInsn)) (b (list wd/WInsn))) -> (list wd/WInsn)
+                (append a b (w-get 0) (list (wd/WiSelect) (wd/WiMemLoad 40 2 0 4)) (w-store 0)))))
+    (and
+      (bool-cases is
+        ;; Genuine installs: a guarded index scaled by 4, by either spelling, and the last exact entry.
+        ("bank_commit" (funcall bnd 5 (append (funcall idx 2) (funcall via 40 l2p))) nil)
+        ("bank_commit" (funcall bnd 5 (append (w-get 0) (w-con 4) (w-op (we/OP-I32-MUL)) (funcall via 40 l2p))) nil)
+        ("bank_commit" (append (w-mask 3) (funcall shl 2) (funcall via 40 l2p)) nil)
+        ("bank_commit" (append (w-con 0) (funcall via 40 (fx+ l2p 16))) nil)
+        ;; Unscaled, half-scaled, straddling, past the end, and four float bytes all lose the bound.
+        ("bank_commit" (funcall bnd 5 (append (w-get 0) (funcall via 40 l2p))) cbm)
+        ("bank_commit" (funcall bnd 5 (append (funcall idx 1) (funcall via 40 l2p))) cbm)
+        ("bank_commit" (funcall bnd 4 (append (funcall idx 2) (funcall via 40 (fx+ l2p 1)))) cbm)
+        ("bank_commit" (append (w-con 0) (funcall via 40 (fx+ l2p 1))) cbm)
+        ("bank_commit" (append (w-con 0) (funcall via 40 (fx+ l2p 3))) cbm)
+        ("bank_commit" (funcall bnd 6 (append (funcall idx 2) (funcall via 40 l2p))) cbm)
+        ("bank_commit" (append (w-con 0) (funcall via 40 (fx+ l2p 20))) cbm)
+        ("bank_commit" (funcall bnd 5 (append (funcall idx 2) (funcall via 42 l2p))) cbm)
+        ;; A recognized base plus an unknown offset is unbounded in either order, and commits refuse it,
+        ;; just as they refuse a parameter destination even when that destination itself is proven.
+        ("bank_commit" (append (w-ptr ring) (w-load 2 0 4)) cbm)
+        ("table_commit" (append (w-get 0) (w-con ring) (w-add) (w-load 2 0 4)) cbm)
+        ("bank_commit" (append (w-ptr pm) (w-load 2 0 4)) cbm)
+        ("bank_commit" (w-if-lt 1 dst) cbm)
+        ("param_set" (append (w-get 0) (w-con pm) (w-add) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0)) (unproven))
+        ;; Outside commits too: `ring + local 0` in `ring_push_n` names the ring only nominally, and
+        ;; local 0 = l2p - ring (or a wrapping value) overwrites the trusted permutation the bank
+        ;; commit later trusts. Scalar and vector stores through any recognized base stay refused in
+        ;; every entry, while the same unbounded load writes nothing.
+        ("ring_push_n" (append (w-ptr ring) (w-store 0)) unb)
+        ("ring_push_n" (append (w-get 0) (w-con ring) (w-add) (w-store 0)) unb)
+        ("ring_push_n" (append (w-ptr ring) (list (wd/WiSimdConst) (wd/WiSimdStore 4 0))) unb)
+        ("ring_push_n" (append (w-ptr (wl/wasmmemlayout-mailbox-off wml)) (w-store 0)) unb)
+        ("process" (append (w-ptr evs) (w-store 0)) unb)
+        ("init" (append (w-ptr ring) (w-store 0)) unb)
+        ("param_set" (append (w-ptr pm) (w-store 0)) unb)
+        ("ring_push_n" (append (w-ptr ring) (w-load 2 0 4)) nil)
+        ;; The table starts where it starts: an aligned load one entry before `l2p`, exact or scaled
+        ;; and dynamic, reads the neighboring stage and mustn't inherit the permutation bound.
+        ("bank_commit" (append (w-con 0) (funcall via 40 l2p)) nil)
+        ("bank_commit" (append (w-con 0) (funcall via 40 (fx- l2p 4))) cbm)
+        ("bank_commit" (append (w-mask 3) (funcall shl 2) (funcall via 40 (fx- l2p 4))) cbm)
+        ;; Multiplication compounds the step it was given and keeps its caps at the boundary. Scaling
+        ;; by 2 twice is scaling by 4, a factor of 1 doesn't dilute a scaled index, and one past
+        ;; either cap (factor 65, bound 1048577) proves nothing even when the product would be zero.
+        ("bank_commit" (funcall bnd 5 (append (w-get 0) (funcall mul 2) (funcall mul 2) (funcall via 40 l2p))) nil)
+        ("bank_commit" (funcall bnd 5 (append (w-get 0) (funcall mul 4) (funcall mul 1) (funcall via 40 l2p))) nil)
+        ("bank_commit" (funcall bnd 5 (append (w-get 0) (funcall mul 2) (funcall mul 1) (funcall via 40 l2p))) cbm)
+        ("bank_commit" (append (w-mask 7) (funcall mul 0) (funcall via 40 l2p)) nil)
+        ("bank_commit" (append (w-mask 0) (funcall mul 64) (w-load 2 l2p 4)) nil)
+        ("bank_commit" (append (w-mask 0) (funcall mul 65) (w-load 2 l2p 4)) cbm)
+        ("bank_commit" (append (w-mask 1048576) (funcall mul 0) (w-load 2 l2p 4)) nil)
+        ("bank_commit" (append (w-mask 1048577) (funcall mul 0) (w-load 2 l2p 4)) cbm)
+        ;; Adding anything to a pointer loses it, in either order: a bounded pointer plus zero, an
+        ;; unknown or another pointer, an unbounded base plus zero, and a proven parameter
+        ;; destination plus zero all land back at an address with no proven origin.
+        ("process" (append ptr (w-con 0) (w-add) (w-store 0)) (unproven))
+        ("process" (append (w-con 0) ptr (w-add) (w-store 0)) (unproven))
+        ("process" (append ptr (w-get 0) (w-add) (w-store 0)) (unproven))
+        ("process" (append ptr ptr (w-add) (w-store 0)) (unproven))
+        ("process" (append (w-ptr ring) (w-con 0) (w-add) (w-store 0)) (unproven))
+        ("param_set" (w-if-lt 1 (append (w-record pm) (list (wd/WiMemLoad 40 2 0 4)) (w-con 0) (w-add) (w-store 0))) (unproven))
+        ;; The other kind of staging is forbidden byte by byte, through a static or a dynamic span.
+        ("table_commit" (append (w-con 0) (w-load 3 (fx- b0 4) 8))
+         (list "table_commit memory access overlaps bank staging"))
+        ("bank_commit" (append (w-mask 8) (w-load 2 (fx- t0 4) 4))
+         (list "bank_commit memory access overlaps table staging"))
+        ;; `le_u` bounds too. The else arm, the code after the `if`, a signed compare, a comparison that
+        ;; isn't the condition itself, and `<u 0` don't.
+        ("param_set" (append (w-get 0) (w-con 0) (w-op (we/OP-I32-LE-U)) (w-if) dst (w-end)) nil)
+        ("param_set" (append (w-get 0) (w-con 1) (w-op (we/OP-I32-LT-U)) (w-if) (w-else) dst (w-end)) (unproven))
+        ("param_set" (append (w-if-lt 1 nil) dst) (unproven))
+        ("param_set" (append (w-get 0) (w-con 1) (w-op (we/OP-I32-LT-S)) (w-if) dst (w-end)) (unproven))
+        ("param_set" (append (w-get 0) (w-con 1) (w-op (we/OP-I32-LT-U)) (list (wd/WiNop)) (w-if) dst (w-end))
+         (unproven))
+        ("param_set" (w-if-lt 0 dst) (unproven))
+        ;; A loop that writes the guarded local havocs its bound; one that leaves it alone keeps it.
+        ("process" (w-if-lt 1 (append (w-loop) dst (w-get 1) (w-set 0) (w-end))) (unproven))
+        ("process" (w-if-lt 1 (append (w-loop) dst (w-end))) nil))
+      ;; `select` keeps only the step both arms share, while an exact base doesn't dilute the other arm.
+      (bool-cases bis
+        ((funcall sel (funcall arm 5) (funcall arm 5)) nil)
+        ((funcall sel (funcall arm 5) (funcall arm 4)) (unproven))
+        ((funcall sel (funcall arm 4) (funcall arm 5)) (unproven))
+        ((funcall sel (w-con bpm) (funcall arm 5)) nil)
+        ((funcall sel (funcall arm 5) (w-con bpm)) nil)))))
+
+;; The latency getter's upper half is significant: a body flipped in bit 31 must be refused, and the exact
+;; body must pass. A checker that ignored bit 31 would accept the flipped one.
+(def- test-getter-bit31 ((p sc/Program) (bin str)) -> bool
+  (let* ((enc (lambda ((v int)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! v) (we/sb-end!)))))
+         (neg-bin (set-func-body bin 7 (enc -2147483648)))
+         (pos-bin (set-func-body bin 7 (enc 0))))
+    (and (any-has (wa/audit-wasm p nil neg-bin) "latency_frames' body does not match")
+         (null (wa/audit-wasm p nil pos-bin)))))
 
 ;; Encode data segments `ds` as a Data section.
 (def- data-sec ((ds (list we/WasmData))) -> str
@@ -1578,6 +1807,85 @@
   (must-ok (sc/check-program pf) (lambda ((cp sc/CheckedProgram)) -> bool
     (any-has (wa/audit-wasm-valid cp nil bs) "requires the unfused"))))
 
+;; A two-channel program with two parameters, tables and banks under caller-chosen names, so a test can
+;; permute the parameter ids or spoil one name while every region stays exactly where it was.
+(def- boundary-program ((p0 str) (p1 str) (t0 str) (t1 str) (b0 str) (b1 str)) -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (reg (lambda ((nm str) (n i64) (kd ir/RKind) (owner str)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 kd owner)))
+         (bank-regs (lambda ((pre str)) -> (list ir/Region)
+                      (list (reg (cat pre "a") 5 (ir/KBank) "") (reg (cat pre "t") 5 (ir/KBank) "")
+                            (reg (cat pre "p") 5 (ir/KBank) "") (reg (cat pre "s") 5 (ir/KStage) ""))))
+         (regs (append (list (reg "pr" 2 (ir/KParam) "") (reg "ta" 2 (ir/KTable) "") (reg "tb" 2 (ir/KTable) "")
+                             (reg "s0" 1 (ir/KState) "n0") (reg "s1" 1 (ir/KState) "n0"))
+                       (append (funcall bank-regs "x") (funcall bank-regs "y"))))
+         (gain (lambda ((c i64)) -> ir/Stmt
+                 (ir/SOut c (ir/XFBin (ir/FMul) f32 (ir/XIn c) (ir/XLoad f32 "pr" (ir/IConst c))))))
+         (k (ir/make-kernel "adsp_boundary_u" 128 2 2 (list 48000) 5 16 8 nil 67108864 regs
+              (list (ir/make-step "n0" (ir/SKFrame) 2 2 (list (funcall gain 0) (funcall gain 1))))))
+         (bank (lambda ((id i64) (nm str) (pre str) (st str)) -> sc/BankSpec
+                 (sc/make-bankspec id nm (cat pre "a") (cat pre "t") (cat pre "p") (cat pre "s") 5 5 t 10.0 0.0 nil
+                                   (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) (list st) 0 0))))
+    (sc/program-build k 0
+      (list (sc/make-paramspec 0 p0 "pr" 0 0.0 2.0 0.25 t 0.0)
+            (sc/make-paramspec 1 p1 "pr" 1 0.0 2.0 0.75 t 0.0))
+      (list (sc/make-tablespec 0 t0 "ta" 2 0 nil) (sc/make-tablespec 1 t1 "tb" 2 0 nil))
+      (list (funcall bank 0 b0 "x" "s0") (funcall bank 1 b1 "y" "s1"))
+      nil (list (list (sc/WireIn 0) (sc/WireIn 1))) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+;; The boundary program with its ordinary names, and the program `p`'s Wasm manifest.
+(def- boundary-ok () -> sc/Program (boundary-program "gain_l" "gain_r" "ta0" "tb0" "eq0" "eq1"))
+(def- manifest-of ((p sc/Program)) -> str
+  (match (man/build-wasm-bundle p (mini-model))
+    ((res/Ok b) (man/wbundle-manifest b)) ((res/Err m) (error m))))
+
+;; Whether building a bundle with these buses fails with exactly `msg`.
+(def- bus-refused ((p sc/Program) (ins (list man/BusSpec)) (outs (list man/BusSpec)) (msg str)) -> bool
+  (match (man/build-wasm-bundle-buses p (mini-model) ins outs)
+    ((res/Err got) (equal got msg)) ((res/Ok _) nil)))
+
+;; The manifest and audit contract the AudioWorklet runtime reads. Permuted parameter ids leave the layout
+;; hash untouched, so the manifest itself has to name them or a hot-swap cross-wires the channels; the work
+;; budget of a crossfading bank includes its segment splits; a u32 latency keeps its upper half; bus widths
+;; can't wrap onto the channel count; and declaration names stay unique C identifiers. The boundary program's
+;; two-sample tables also put a bank stage exactly 32 bytes after a table stage, which the flow audit used to
+;; read as that table's biquad term.
+(def- test-web-manifest-boundary ((bq sc/Program)) -> bool
+  (let* ((a (boundary-ok))
+         (b (boundary-program "gain_r" "gain_l" "ta0" "tb0" "eq0" "eq1"))
+         (ma (manifest-of a)) (mb (manifest-of b)) (mq (manifest-of bq))
+         (k (sc/program-kernel bq)) (fade (sc/bankspec-fade-len (car (sc/program-banks bq))))
+         (tm (sc/sched-template-costs bq)) (mf (ir/kernel-max-frames k))
+         (certified (wk/call-bound-with-xf k tm (list fade) mf))
+         (lat-hi (role-program 2147483648 16 4)) (lat-max (role-program 4294967295 16 4))
+         (huge (man/make-busspec "audio" 1152921504606846975))
+         (wrap (list huge huge (man/make-busspec "audio" 4)))
+         (audio2 (list (man/make-busspec "audio" 2)))
+         (bad-byte (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 8) "a") 128)))
+         (name-err "name must be a unique C identifier")
+         (bad-name (lambda ((p sc/Program) (want str)) -> bool
+                     (any-has (sc/program-violations p) (cat want name-err)))))
+    (and (null (sc/program-violations a)) (audit-ok a nil) (audit-ok a t)
+         (fx= (lay/layout-hash (sc/program-layout a)) (lay/layout-hash (sc/program-layout b)))
+         (has ma "\"params\": [{ \"id\": 0, \"name\": \"gain_l\" }, { \"id\": 1, \"name\": \"gain_r\" }],")
+         (has mb "\"params\": [{ \"id\": 0, \"name\": \"gain_r\" }, { \"id\": 1, \"name\": \"gain_l\" }],")
+         (has mq "\"params\": [],")
+         (fx> fade 0)
+         (not (= certified (wk/call-bound k tm mf)))
+         (has mq (cat "\"work_budget\": " (str certified) ","))
+         (audit-ok lat-hi nil) (audit-ok lat-hi t) (audit-ok lat-max nil) (audit-ok lat-max t)
+         (has (manifest-of lat-max) "\"latency_frames\": 4294967295,")
+         (neg-rejects lat-hi nil (must-emit lat-max nil) "latency_frames")
+         (bus-refused a wrap audio2 "invalid input buses: input bus widths do not sum to channels_in")
+         (bus-refused a audio2 wrap "invalid output buses: output bus widths do not sum to channels_out")
+         (bus-refused a (list (man/make-busspec "audio" 2) (man/make-busspec "audio" 1)) audio2
+                      "invalid input buses: input bus widths do not sum to channels_in")
+         (funcall bad-name (boundary-program "gain" "gain" "ta0" "tb0" "eq0" "eq1") "param 'gain': ")
+         (funcall bad-name (boundary-program "0gain" "gain_r" "ta0" "tb0" "eq0" "eq1") "param '0gain': ")
+         (funcall bad-name (boundary-program "gain_l" "gain_r" "t0" "t0" "eq0" "eq1") "table 't0': ")
+         (any-has (sc/program-violations (boundary-program "gain_l" "gain_r" bad-byte "tb0" "eq0" "eq1")) name-err)
+         (funcall bad-name (boundary-program "gain_l" "gain_r" "ta0" "tb0" "eq" "eq") "bank 'eq': ")
+         (funcall bad-name (boundary-program "gain_l" "gain_r" "ta0" "tb0" "eq 0" "eq1") "bank 'eq 0': "))))
+
 ;; Run all positive audits, negative controls, and WasmBundle checks.
 (def main () -> i64
   (let* ((gm (must-lower (kw1/w1-gain-mix-graph nil)))
@@ -1589,6 +1897,9 @@
          (rp (role-program 0 16 4))
          (rp-u (must-emit rp nil))
          (wml (wl/wasm-layout-of rp))
+         (p2 (role-program2))
+         (p2-u (must-emit p2 nil))
+         (wml2 (wl/wasm-layout-of p2))
          (dv-u (must-emit dv nil))
          (dv-s (must-emit dv t))
          (pat-div (bytes-of (list 32 1 32 2 109)))
@@ -1621,6 +1932,7 @@
         (test-wasm-dec-locals-bomb)
         (prefixes-refused dv dv-u (fx- (len dv-u) 1))
         (checked-profile-refused bq-f dv-u)
+        (test-web-manifest-boundary bq)
         (test-flow-frames rp wml)
         (test-flow-release rp wml)
         (test-flow-roles rp wml)
@@ -1640,6 +1952,10 @@
         (test-data-spans rp wml)
         (test-param-records rp)
         (test-entry-roles rp rp-u wml)
+        (test-stage-overlaps p2 p2-u wml2)
+        (test-commit-unknown-base p2 p2-u wml2)
+        (test-flow-entry-soundness p2 wml2)
+        (test-getter-bit31 rp rp-u)
         (test-module-shell rp rp-u wml)
         (test-exports rp rp-u)
         (test-getters rp rp-u wml)

@@ -145,10 +145,11 @@
               (stage-getter-p rest (cdr xs) (fx+ depth 1))))
         (_ nil))))
 
-  ;; Constant getters must contain exactly the typed constant and one end marker.
+  ;; Constant getters must contain exactly the typed constant and one end marker. An i32 getter compares
+  ;; bit patterns, because `latency_frames` is a u32 and its upper half decodes as a negative signed value.
   (def- const-getter-p ((ins (list wd/WInsn)) (want int) (wide bool)) -> bool
     (match ins
-      ((list (wd/WiI32Const v _) (wd/WiEnd)) (and (not wide) (= v want)))
+      ((list (wd/WiI32Const _ u) (wd/WiEnd)) (and (not wide) (= u (mod want 4294967296))))
       ((list (wd/WiI64Const v) (wd/WiEnd)) (and wide (= v want)))
       (_ nil)))
 

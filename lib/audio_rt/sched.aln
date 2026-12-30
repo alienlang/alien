@@ -15,7 +15,7 @@
     ABI-VERSION ADSP-OK ADSP-ERR-SLAB ADSP-ERR-ARG ADSP-ERR-FULL ADSP-ERR-MALFORMED ADSP-ERR-UNSTABLE
     EV-FLAG-SINGLE EV-FLAG-HEAD EV-FLAG-MEMBER EV-PARAM EV-PARAM-GROUP EV-BANK EV-BANK-COEF EV-CUSTOM-BASE
     STAT-REJECTED-CALLS STAT-MALFORMED-EVENTS STAT-LATE-EVENTS STAT-REJECTED-BANKS STAT-DROPPED-EVENTS STAT-COUNT
-    sched-template-costs
+    sched-template-costs program-call-bound
     Wire WireIn WireOut
     Event make-event event-kind event-flags event-target event-when event-group event-value
     ParamSpec make-paramspec paramspec-id paramspec-name paramspec-region paramspec-index paramspec-lo
@@ -240,6 +240,14 @@
            (ev-c (fx+ 48 (fx+ (fx* 4 (if (fx> gb 0) gb 1)) (fx+ (fx* 4 mbs) mrb))))
            (fix-c (+ (cdr (cdr xfc)) (fx+ 128 (fx* 4 (fx+ ci co))))))
       (wk/make-template a-seg k-seg ev-c fix-c)))
+
+  ;; The certified work bound of one `max_frames` call of `p`, including the segment splits that a
+  ;; crossfading bank adds. This is the bound `program-violations` holds against the ceiling and the
+  ;; Lean certificate proves, so manifests must report it rather than the crossfade-free bound.
+  (def program-call-bound ((p Program)) -> int
+    (let ((k (program-kernel p)))
+      (wk/call-bound-with-xf k (sched-template-costs p) (xf-fade-lens (program-banks p) nil)
+                             (ir/kernel-max-frames k))))
 
   ;; Signal wiring between kernel inputs, step ports, and kernel outputs.
   (data Wire (WireIn (ch i64)) (WireOut (step i64) (port i64)))
@@ -505,9 +513,16 @@
     (if (fx= id idx) (record-decl-error acc msg kind name)
       (cons (cat kind " id " (str id) " is not sequential") acc)))
 
-  ;; Violations of parameter declarations: dense ids 0..n-1, valid KParam region and element type, finite
-  ;; endpoints with lo <= def <= hi, rounded endpoints satisfying any stability limit, no duplicate slots.
-  (def- param-violations ((k ir/Kernel) (ps (list ParamSpec)) (idx i64) (used (list str)) (acc (list str))) -> (list str)
+  ;; True when a declaration name is a C identifier that no earlier declaration of its kind used. Names
+  ;; cross into JSON manifests and host name maps, where an invalid or repeated name would corrupt or
+  ;; cross-wire the mapping, so hand-built programs owe the same rule the graph checker enforces.
+  (def- decl-name-ok ((nm str) (seen (map str i64))) -> bool (and (c-ident-p nm) (not (map-has seen nm))))
+
+  ;; Violations of parameter declarations: dense ids 0..n-1, unique C-identifier names, valid KParam region
+  ;; and element type, finite endpoints with lo <= def <= hi, rounded endpoints satisfying any stability
+  ;; limit, no duplicate slots.
+  (def- param-violations ((k ir/Kernel) (ps (list ParamSpec)) (idx i64) (used (map str i64)) (seen (map str i64))
+                         (acc (list str))) -> (list str)
     (if (null ps) (reverse acc)
       (let* ((pr (car ps))
              (r (ir/kernel-find-region k (paramspec-region pr)))
@@ -522,28 +537,32 @@
                                (and (f64< (fe/f-abs rlo) sl) (f64< (fe/f-abs rhi) sl) (f64< (fe/f-abs rdf) sl)))))
              (v (cond
                   ((not (fx= (paramspec-id pr) idx)) "")
+                  ((not (decl-name-ok (paramspec-name pr) seen)) "name must be a unique C identifier")
                   ((null r) "unknown region")
                   ((not (equal (ir/region-kind r) (ir/KParam))) "region is not KParam")
                   ((not (equal (ir/region-elem r) (if (paramspec-f32-p pr) (ir/EF32) (ir/EF64))))
                    "region element type mismatch")
                   ((or (fx< (paramspec-index pr) 0) (fx>= (paramspec-index pr) (ir/region-count r)))
                    "index out of range")
-                  ((not (null (member slot used))) "duplicate storage slot")
+                  ((map-has used slot) "duplicate storage slot")
                   ((not (and (finite-p lo) (finite-p hi) (finite-p df) (finite-p rlo) (finite-p rhi) (finite-p rdf)))
                    "non-finite range or default")
                   ((not (and (f64<= lo df) (f64<= df hi) (f64<= rlo rdf) (f64<= rdf rhi)))
                    "default outside [lo, hi]")
                   ((not stab-ok) "rounded endpoint or default violates stability limit")
                   (t ""))))
-        (param-violations k (cdr ps) (fx+ idx 1) (cons slot used) (record-id-error acc v "param" (paramspec-name pr) (paramspec-id pr) idx)))))
+        (param-violations k (cdr ps) (fx+ idx 1) (map-put used slot 1) (map-put seen (paramspec-name pr) 1)
+                          (record-id-error acc v "param" (paramspec-name pr) (paramspec-id pr) idx)))))
 
   ;; Violations of table declarations.
-  (def- table-violations ((k ir/Kernel) (ts (list TableSpec)) (idx i64) (used (list str)) (acc (list str))) -> (list str)
+  (def- table-violations ((k ir/Kernel) (ts (list TableSpec)) (idx i64) (used (list str)) (seen (map str i64))
+                         (acc (list str))) -> (list str)
     (if (null ts) (reverse acc)
       (let* ((tb (car ts))
              (r (ir/kernel-find-region k (tablespec-region tb)))
              (v (cond
                   ((not (fx= (tablespec-id tb) idx)) "")
+                  ((not (decl-name-ok (tablespec-name tb) seen)) "name must be a unique C identifier")
                   ((null r) "unknown region")
                   ((not (equal (ir/region-kind r) (ir/KTable))) "region is not KTable")
                   ((not (equal (ir/region-elem r) (ir/EF32))) "region must hold f32")
@@ -555,7 +574,7 @@
                   ((not (or (null (tablespec-defaults tb)) (fx= (len (tablespec-defaults tb)) (tablespec-length tb))))
                    "defaults length must be 0 or length")
                   (t ""))))
-        (table-violations k (cdr ts) (fx+ idx 1) (cons (tablespec-region tb) used)
+        (table-violations k (cdr ts) (fx+ idx 1) (cons (tablespec-region tb) used) (map-put seen (tablespec-name tb) 1)
                           (record-id-error acc v "table" (tablespec-name tb) (tablespec-id tb) idx)))))
 
   ;; True when xs is a permutation of 0 .. n - 1.
@@ -650,7 +669,8 @@
 
   ;; Violations of coefficient-bank declarations, including compile-time bank validation and crossfade checks.
   (def- bank-violations ((k ir/Kernel) (rs (list ResetInit)) (bs (list BankSpec)) (idx i64)
-                         (used (list str)) (used-states (list str)) (used-steps (list i64)) (acc (list str)))
+                         (used (list str)) (used-states (list str)) (used-steps (list i64)) (seen (map str i64))
+                         (acc (list str)))
       -> (list str)
     (if (null bs) (reverse acc)
       (let* ((b (car bs))
@@ -663,6 +683,7 @@
              (si (if (fx> (bankspec-fade-len b) 0) (bank-xf-step-idx k b) -1))
              (v (cond
                   ((not (fx= (bankspec-id b) idx)) "")
+                  ((not (decl-name-ok (bankspec-name b) seen)) "name must be a unique C identifier")
                   ((or (fx<= sz 0) (fx<= us 0) (not (fx= (fxmod sz us) 0)))
                    "size must be a positive multiple of unit_size")
                   ((fx< (ir/kernel-group-g k) need-g)
@@ -688,7 +709,7 @@
                   ((not (equal xfe "")) xfe)
                   (t ""))))
         (bank-violations k rs (cdr bs) (fx+ idx 1) (append bregs used) (append sregs used-states)
-                         (if (fx>= si 0) (cons si used-steps) used-steps)
+                         (if (fx>= si 0) (cons si used-steps) used-steps) (map-put seen (bankspec-name b) 1)
                          (record-id-error acc v "bank" (bankspec-name b) (bankspec-id b) idx)))))
 
   ;; True when every name in `ns` is a KState region of `k` sharing one single non-`"_sched"` node owner.
@@ -1033,9 +1054,9 @@
               (chk/kernel-check-violations k)
               (wk/ceiling-violations-with-xf k (sched-template-costs p) (xf-fade-lens (program-banks p) nil))
               (tmpl-region-violations p)
-              (param-violations k (program-params p) 0 nil nil)
-              (table-violations k (program-tables p) 0 nil nil)
-              (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil nil)
+              (param-violations k (program-params p) 0 (map) (map) nil)
+              (table-violations k (program-tables p) 0 nil (map) nil)
+              (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil (map) nil)
               (delay-violations k (program-delays p) nil nil)
               (undeclared-delays refs (delay-names (program-delays p) nil) nil)
               (delay-order-violations delay-sts 0 nil)

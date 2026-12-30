@@ -3,7 +3,7 @@
 ;;; header atomics, unconditional release order, loop exit and a single terminating function end.
 (module audio_rt.wasm_audit_flow
   (export
-    AVal AConst ABound APtr AParamDst AOth
+    AVal AConst ABound APtr AUnb AParamDst AOth
     FlowRes make-flowres flowres-errs
     flowres-prod-ld flowres-prod-st flowres-cons-ld flowres-cons-st flowres-pos-ld flowres-pos-st
     flowres-saw-magic flowres-saw-init flowres-saw-pm flowres-saw-ts flowres-saw-bs flowres-saw-l2p
@@ -18,10 +18,11 @@
   (import audio_rt.wasm_layout :as wl)
   (import audio_rt.wasm_dec :as wd)
 
-  ;; Abstract stack/local provenance: exact unsigned 32-bit constant, proven non-negative bounded offset
-  ;; `0 <= v <= hi`, proven region pointer `[lo, hi)` with dynamic upper offset `dyn-hi`,
-  ;; proven read-only `param_meta[id].dst`, or unknown value.
-  (data AVal (AConst (u i64)) (ABound (hi i64)) (APtr (lo i64) (hi i64) (dyn-hi i64)) (AParamDst) (AOth))
+  ;; Abstract provenance: exact `u32`, bounded `0..hi` multiple of `step`, pointer `lo+d` in `[lo,hi)`,
+  ;; unbounded `AUnb`, `param_meta[id].dst`, or unknown.
+  (data AVal (AConst (u i64)) (ABound (hi i64) (step i64))
+             (APtr (lo i64) (hi i64) (dyn-hi i64) (dyn-step i64))
+             (AUnb (lo i64) (hi i64)) (AParamDst) (AOth))
 
   ;; Persistent leftist min-heap of `(next-write-pc, local-idx)` entries for O(N log N) loop-write havoc.
   (data WHeap (WHEmpty) (WHNode (rank i64) (w i64) (k i64) (l WHeap) (r WHeap)))
@@ -35,24 +36,19 @@
     (kind i64) (backs i64) (astk (list AVal)) (bt i64)
     (saved-lp LPState) (merge-lp (? LPState)) (saved-dead bool) (saved-low i64))
 
-  ;; O(1)-index, O(1)-stack control-frame stack. `low` is the lowest index of a non-loop frame that a branch inside the
-  ;; innermost frame targets (-1 for `return`), or the index of that frame when there is none below it; a loop has an exit
-  ;; when `low` is below its own index. Each frame saves the `low` of the enclosing one.
+  ;; O(1)-index, O(1)-stack frame stack. `low` is the lowest index a branch below targets, saved per frame.
   (struct CStk (frames (pvec CFrm)) (depth i64) (low i64))
 
-  ;; O(N) tables: `next[i]` is the matching end of a loop, or the next write of the local a write or `br_if` at `i`
-  ;; tracks (`n` if none); `writes[heads[k] .. heads[k + 1])` holds the ascending write PCs of local `k`.
+  ;; O(N) tables: `next[i]` is the loop end or next write PC; `writes[heads[k]..heads[k+1])` holds ascending PCs.
   (struct FlowTables (next i32-vec) (heads i32-vec) (writes i32-vec))
 
-  ;; Per-function constants: entry role, permitted writes, the end of the parameter records, and every pointer or
-  ;; interval the transfer rules consult.
+  ;; Per-function constants: entry role, permitted writes, param end, and every pointer or interval consulted.
   (struct FlowCtx
     (nm str) (role i64) (tot-locs i64) (shared bool) (wml wl/WasmMemLayout) (wivs (list (pair i64 i64)))
-    (pm-end i64) (bases (list AVal)) (regions (list (pair i64 i64))) (hists (list (pair i64 i64))) (tabs (? FlowTables)))
+    (pm-end i64) (bases (list AVal)) (regions (list (pair i64 i64))) (hists (list (pair i64 i64)))
+    (ts-ivs (vec (pair i64 i64))) (bs-ivs (vec (pair i64 i64))) (l2p-ivs (vec (pair i64 i64))) (tabs (? FlowTables)))
 
-  ;; Accumulated audit state. `run-flow` keeps the live stack and provenance in its own parameters, so `astk` and
-  ;; `lprov` here only carry the result of a control step back to it. `published` records the release store of the entry's
-  ;; role, and `seen` the observed accesses as bits.
+  ;; Accumulated audit state. `run-flow` threads live stack/provenance; `astk`/`lprov` carry step results.
   (struct FSt
     (astk (list AVal)) (lprov LPState) (cstk CStk) (dead bool) (drain-2back-used bool)
     (published bool) (seen i64) (errs (list str)))
@@ -179,8 +175,7 @@
     (if (null ks) acc
       (join-lp-keys (cdr ks) other (if (equal (map-get acc (car ks)) (map-get other (car ks))) acc (map-del acc (car ks))))))
 
-  ;; Sparse elementwise join of two local-provenance states (O(min(|a|,|b|) log max(|a|,|b|)), zero heap duplication).
-  ;; Branches that wrote no local still share one map, so their join is free.
+  ;; Sparse elementwise join of two provenance states; shared maps join for free, else differing keys drop.
   (def- join-lprov ((a LPState) (b LPState)) -> LPState
     (let ((ma (lpstate-lp a)) (mb (lpstate-lp b)))
       (if (eq ma mb) a
@@ -230,8 +225,8 @@
                     ((fx< w2 n) (havoc-loop-lp lp (wh-push rest w2 k) idx end-idx n ft))
                     (t (havoc-loop-lp lp rest idx end-idx n ft))))))))))))
 
-  ;; Return the local index narrowed by `br_if` at `idx` (`local.get k; i32.const c; i32.ge_u/gt_u`), or `-1`.
-  (def- brif-narrow-local ((v (vec wd/WInsn)) (idx i64)) -> i64
+  ;; Return the local a guard at `idx` compares (`local.get k; i32.const c; compare` before it), or `-1`.
+  (def- narrow-local ((v (vec wd/WInsn)) (idx i64)) -> i64
     (if (fx< idx 3) -1
       (match (at v (fx- idx 3))
         ((wd/WiLocalGet lk) lk)
@@ -241,8 +236,7 @@
   (def- has-loop-p ((v (vec wd/WInsn)) (i i64) (n i64)) -> bool
     (and (fx< i n) (or (match (at v i) ((wd/WiLoop _) t) (_ nil)) (has-loop-p v (fx+ i 1) n))))
 
-  ;; One backward O(N) scan: match loop ends through the stack `ends`, and link each write or `br_if` to the next
-  ;; write of its local through `heads` (which holds the first write seen so far; `n` when none).
+  ;; One backward O(N) scan linking each write/`br_if` to the next write of its local via `heads`.
   (def- link-writes ((v (vec wd/WInsn)) (i i64) (n i64) (tot i64) (ends (list i64)) (cnt i64)
                      (heads !i32-vec) (next !i32-vec)) -> FlowTables
     (if (fx< i 0)
@@ -256,16 +250,17 @@
            (link-writes v (fx- i 1) n tot ends cnt heads next)
            (let ((nw (i32-vec-ref heads k)))
              (link-writes v (fx- i 1) n tot ends (fx+ cnt 1) (i32-vec-set heads k i) (i32-vec-set next i nw)))))
-        ((wd/WiBrIf _)
-         (let ((k (brif-narrow-local v i)))
+        ((or (wd/WiBrIf _) (wd/WiIf _))
+         ;; A guard's bound needs its local's next write, or a loop that writes the local couldn't havoc it.
+         (let ((k (narrow-local v i)) (es (match (at v i) ((wd/WiIf _) (cdr ends)) (_ ends))))
            (if (or (fx< k 0) (fx>= k tot))
-             (link-writes v (fx- i 1) n tot ends cnt heads next)
+             (link-writes v (fx- i 1) n tot es cnt heads next)
              (let ((nw (i32-vec-ref heads k)))
-               (link-writes v (fx- i 1) n tot ends cnt heads (i32-vec-set next i nw))))))
+               (link-writes v (fx- i 1) n tot es cnt heads (i32-vec-set next i nw))))))
         ((wd/WiEnd) (link-writes v (fx- i 1) n tot (cons i ends) cnt heads next))
         ((wd/WiLoop _)
          (link-writes v (fx- i 1) n tot (cdr ends) cnt heads (if (null ends) next (i32-vec-set next i (car ends)))))
-        ((or (wd/WiBlock _) (wd/WiIf _)) (link-writes v (fx- i 1) n tot (cdr ends) cnt heads next))
+        ((wd/WiBlock _) (link-writes v (fx- i 1) n tot (cdr ends) cnt heads next))
         (_ (link-writes v (fx- i 1) n tot ends cnt heads next)))))
 
   ;; Follow each local's write chain once, packing its PCs into `writes` and replacing its head by its start offset.
@@ -326,18 +321,17 @@
     (let ((r (ir/kernel-find-region (sc/program-kernel p) rn)))
       (fx+ base (if (null r) 0 (ir/region-bytes r)))))
 
-  ;; The metadata, mailbox, ring and event-stage pointers that promote an unbounded addend.
-  ;; Priority matters if a layout gives more than one interval the same base.
+  ;; Metadata, mailbox, ring, and event-stage pointers promoting an unbounded addend.
   (def- base-ptrs ((p sc/Program) (wml wl/WasmMemLayout)) -> (list AVal)
     (let* ((bm (wl/wasmmemlayout-bank-meta-off wml)) (mb (wl/wasmmemlayout-mailbox-off wml))
            (ring (wl/wasm-region-addr p wml (sc/program-ring p)))
            (stage (wl/wasm-region-addr p wml (sc/program-event-stage p)))
-           (rest (list (APtr mb (fx+ mb (wl/wasmmemlayout-mailbox-bytes wml)) 0)
-                       (APtr ring (named-region-end p (sc/program-ring p) ring) 0)
-                       (APtr stage (named-region-end p (sc/program-event-stage p) stage) 0)))
-           (banks (if (fx< bm 0) rest (cons (APtr bm (fx+ bm (fx* (len (sc/program-banks p)) 16)) 0) rest)))
+           (rest (list (APtr mb (fx+ mb (wl/wasmmemlayout-mailbox-bytes wml)) 0 1)
+                       (APtr ring (named-region-end p (sc/program-ring p) ring) 0 1)
+                       (APtr stage (named-region-end p (sc/program-event-stage p) stage) 0 1)))
+           (banks (if (fx< bm 0) rest (cons (APtr bm (fx+ bm (fx* (len (sc/program-banks p)) 16)) 0 1) rest)))
            (pm (wl/wasmmemlayout-param-meta-off wml)))
-      (if (fx< pm 0) banks (cons (APtr pm (param-meta-end p pm) 0) banks))))
+      (if (fx< pm 0) banks (cons (APtr pm (param-meta-end p pm) 0 1) banks))))
 
   ;; Exclusive end of the 32-byte parameter records at `pm`.
   (def- param-meta-end ((p sc/Program) (pm i64)) -> i64 (fx+ pm (fx* (len (sc/program-params p)) 32)))
@@ -346,19 +340,26 @@
   (def- ptr-from-base ((u i64) (bases (list AVal))) -> AVal
     (if (null bases) (AOth)
       (match (car bases)
-        ((APtr lo _ _) (if (fx= lo u) (car bases) (ptr-from-base u (cdr bases))))
+        ((APtr lo _ _ _) (if (fx= lo u) (car bases) (ptr-from-base u (cdr bases))))
         (_ (ptr-from-base u (cdr bases))))))
 
-  ;; Keep the true region ceiling when attaching a proven upper bound to a pointer.
-  (def- bound-pointer ((lo i64) (hi i64) (bound i64)) -> AVal
-    (if (and (fx>= bound 0) (fx< (fx+ lo bound) hi)) (APtr lo hi bound) (AOth)))
+  ;; Keep the true region ceiling when attaching a proven upper bound and step to a pointer.
+  (def- bound-pointer ((lo i64) (hi i64) (bound i64) (step i64)) -> AVal
+    (if (and (fx>= bound 0) (fx< (fx+ lo bound) hi)) (APtr lo hi bound step) (AOth)))
 
   ;; A proven bound also admits other slab/constant regions, without widening their ceilings.
-  (def- ptr-from-base-bounded ((u i64) (hi i64) (c FlowCtx)) -> AVal
+  (def- ptr-from-base-bounded ((u i64) (hi i64) (step i64) (c FlowCtx)) -> AVal
     (match (ptr-from-base u (flowctx-bases c))
-      ((APtr lo rhi _) (bound-pointer lo rhi hi))
+      ((APtr lo rhi _ _) (bound-pointer lo rhi hi step))
       (_ (if-some (iv (find-region-iv (flowctx-regions c) u t))
-           (bound-pointer (car iv) (cdr iv) hi) (AOth)))))
+           (bound-pointer (car iv) (cdr iv) hi step) (AOth)))))
+
+  ;; A recognized base plus an unknown offset stays unbounded, so it can never pose as the exact base.
+  (def- unbounded-from-base ((u i64) (bases (list AVal))) -> AVal
+    (match (ptr-from-base u bases) ((APtr lo hi _ _) (AUnb lo hi)) (_ (AOth))))
+
+  ;; True when a dynamic span ending at `hi` only takes multiples of `d` (a zero span is just zero).
+  (def- step-mult-p ((hi i64) (step i64) (d i64)) -> bool (or (fx= hi 0) (fx= (fxmod step d) 0)))
 
   ;; Find the first region interval at the requested base or containing the requested byte.
   (def- find-region-iv ((ivs (list (pair i64 i64))) (u i64) (exact bool)) -> (? (pair i64 i64))
@@ -396,6 +397,26 @@
       (all-region-ivs (ir/kernel-regions (sc/program-kernel p))
                       (placed-addrs wml (lay/layout-placed (sc/program-layout p)) (map)) nil)))
 
+  ;; Copy sorted intervals into an O(1)-indexed vec for binary search.
+  (def- ivs-fill ((ivs (list (pair i64 i64))) (v (!vec (pair i64 i64))) (i i64)) -> (vec (pair i64 i64))
+    (if (null ivs) v (ivs-fill (cdr ivs) (vec-set v i (car ivs)) (fx+ i 1))))
+  ;; Sorted disjoint intervals as a vec.
+  (def- ivs-vec ((ivs (list (pair i64 i64)))) -> (vec (pair i64 i64)) (ivs-fill ivs (vec-make (len ivs) (cons 0 0)) 0))
+
+  ;; The exact interval of each table staging area (`f32[length]`), paired with its spec in layout order.
+  (def- table-stage-ivs ((ts (list sc/TableSpec)) (ps (list (pair i64 i64))) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (if (or (null ts) (null ps)) (reverse acc)
+      (let ((o (cdr (car ps))))
+        (table-stage-ivs (cdr ts) (cdr ps) (cons (cons o (fx+ o (fx* (sc/tablespec-length (car ts)) 4))) acc)))))
+
+  ;; The exact interval of each bank array of `width`-byte elements, paired with its spec in layout order.
+  (def- bank-stage-ivs ((bs (list sc/BankSpec)) (ps (list (pair i64 i64))) (width i64) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (if (or (null bs) (null ps)) (reverse acc)
+      (let ((o (cdr (car ps))))
+        (bank-stage-ivs (cdr bs) (cdr ps) width (cons (cons o (fx+ o (fx* (sc/bankspec-size (car bs)) width))) acc)))))
+
   ;; Build the per-function constants. Only a function with a loop needs write tables.
   (def- make-ctx ((facts (pair (list AVal) (list (pair i64 i64)))) (nm str) (v (vec wd/WInsn)) (n i64) (tot i64)
                    (p sc/Program) (wml wl/WasmMemLayout) (shared bool)) -> FlowCtx
@@ -404,6 +425,9 @@
         (param-meta-end p (wl/wasmmemlayout-param-meta-off wml))
         (car facts) (cdr facts)
         (if (fx= role (R-PROCESS)) (xf-hist-ivs p wml (sc/program-banks p)) nil)
+        (ivs-vec (table-stage-ivs (sc/program-tables p) (wl/wasmmemlayout-table-stages wml) nil))
+        (ivs-vec (bank-stage-ivs (sc/program-banks p) (wl/wasmmemlayout-bank-stages wml) 8 nil))
+        (ivs-vec (bank-stage-ivs (sc/program-banks p) (wl/wasmmemlayout-bank-l2p wml) 4 nil))
         (if (has-loop-p v 0 n)
           (link-writes v (fx- n 1) n tot nil 0 (i32-vec-make (fx+ tot 1) n) (i32-vec-make n n)) nil))))
 
@@ -484,7 +508,7 @@
                    (or (fx< eff sbase) (fx> eff-end (fx+ sbase (lay/HDR-BYTES)))))
               "position must only read slab header")
              (t ""))))
-        ((APtr lo hi dyn-hi)
+        ((APtr lo hi dyn-hi _)
          (let ((eff-lo (fx+ lo off))
                (eff-end (fx+ lo (fx+ dyn-hi (fx+ off w)))))
            (cond
@@ -498,6 +522,18 @@
              ((and (not is-st) (fx= role (R-PROCESS)) (fx> hi send))
               "process computed-pointer load reads host staging")
              (t ""))))
+        ;; An unbounded offset proves no interval: its effective address can wrap or stride from the
+        ;; nominal region into trusted tables, so every such store is refused, whatever the entry.
+        ((AUnb lo hi)
+         (cond
+           (is-at "atomic access must use static base 0")
+           (is-st "unbounded computed-pointer store is not proven inside permitted entry write regions")
+           ((or (fx< off 0) (fx> (fx+ lo (fx+ off w)) hi) (fx> hi mem-end))
+            "pointer access + offset exceeds target region bounds")
+           ((and shared (overlaps-hdr-atomics lo hi sbase))
+            "plain pointer access overlaps header atomic word in shared module")
+           ((and (fx= role (R-PROCESS)) (fx> hi send)) "process computed-pointer load reads host staging")
+           (t "")))
         ((AParamDst)
          (cond
            (is-at "atomic access must use static base 0")
@@ -505,7 +541,7 @@
            ((and is-st (not (or (fx= role (R-INIT)) (fx= role (R-PARAM)) (fx= role (R-PROCESS)))))
             "param_meta dst store disallowed in this entry")
            (t "")))
-        ((ABound hi)
+        ((ABound hi _)
          (let* ((eff-end (fx+ off (fx+ hi w)))
                 (reg-iv (if (and (fx>= off sbase) (fx< off send))
                           (find-region-iv (flowctx-regions c) off nil)
@@ -563,33 +599,83 @@
              (cat what " store must be unconditional at top level"))
             (t ""))))
 
-  ;; True when a provenance value is exactly the registered parameter-table base and ceiling.
+  ;; True for a proven 32-byte record base; only a bounded multiple of 32 lands on a record.
   (def- param-meta-p ((av AVal) (c FlowCtx)) -> bool
     (match av
-      ((APtr lo hi dyn-hi)
+      ((APtr lo hi dyn-hi step)
        (let ((pm (wl/wasmmemlayout-param-meta-off (flowctx-wml c))))
-         (and (fx>= pm 0) (fx= lo pm) (fx= dyn-hi 0) (fx= hi (flowctx-pm-end c)))))
+         (and (fx>= pm 0) (fx= lo pm) (fx= hi (flowctx-pm-end c)) (step-mult-p dyn-hi step 32))))
       (_ nil)))
 
-  ;; Named masks are ordered like the corresponding FlowRes fields (init has its own flag).
-  ;; Loads/stores of prod, cons, pos occupy paired bits; remaining bits mark magic and metadata.
-  ;; `o` is the static slab offset of the access, or -1.
-  (def- mem-observations ((c FlowCtx) (is-st bool) (o i64) (off i64) (av AVal) (seen i64)) -> i64
-    (let ((header (cond ((fx= o (lay/HDR-PROD-OFF)) (if is-st 2 1))
+  ;; Effective staging interval `[lo,lo+w')` from `av`, or lo=-1 when the offset is unproven.
+  (def- stage-lo ((av AVal) (off i64)) -> i64
+    (match av ((AConst u) (fx+ u off)) ((ABound _ _) off) ((APtr lo _ _ _) (fx+ lo off)) (_ -1)))
+
+  ;; Width of that effective interval: the proven dynamic span plus the natural access width.
+  (def- stage-w ((av AVal) (w i64)) -> i64
+    (match av ((ABound hi _) (fx+ hi w)) ((APtr _ _ d _) (fx+ d w)) (_ w)))
+
+  ;; True when the dynamic part of `av` is a proven multiple of `d`, as a scaled table index must be.
+  (def- dyn-mult-p ((av AVal) (d i64)) -> bool
+    (match av ((AConst _) t) ((ABound hi step) (step-mult-p hi step d))
+              ((APtr _ _ hi step) (step-mult-p hi step d)) (_ nil)))
+
+  ;; Last interval index with `lo <= eff` in sorted `v[lo..hi)`, or `lo-1` when none.
+  (def- iv-pred ((v (vec (pair i64 i64))) (eff i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) (fx- lo 1)
+      (let* ((m (fx+ lo (fxshr (fx- hi lo) 1))) (iv (at v m)))
+        (if (fx<= (car iv) eff) (iv-pred v eff (fx+ m 1) hi) (iv-pred v eff lo m)))))
+
+  ;; Bound of an `i32` loaded from one bank `l2p` entry, or -1. The proven interval must sit inside
+  ;; the table, start on a 4-byte entry, and scale its index by 4, or it splices no permutation.
+  (def- l2p-bound ((v (vec (pair i64 i64))) (eff i64) (ew i64) (scaled bool)) -> i64
+    (let ((n (len v)))
+      (cond
+        ((or (not scaled) (fx= n 0)) -1)
+        ((or (fx< eff (car (at v 0))) (fx>= eff (cdr (at v (fx- n 1))))) -1)
+        (t
+         (let* ((p (iv-pred v eff 0 n)) (iv (at v p)))
+           (if (and (fx<= (fx+ eff ew) (cdr iv)) (fx= (fxmod (fx- eff (car iv)) 4) 0))
+             (fx- (fx/ (fx- (cdr iv) (car iv)) 4) 1) -1))))))
+
+  ;; Every commit access without a proven interval is refused. Unknown, unbounded, and param bases
+  ;; decide no staging membership, so a split base could file a live-bank write as staging.
+  (def- commit-base-msg ((c FlowCtx) (off i64) (w i64) (av AVal)) -> str
+    (if (and (commit-p c) (match av ((or (AOth) (AUnb _ _) (AParamDst)) t) (_ nil)))
+      "commit memory access base is not proven bounded" ""))
+
+  ;; True for the two commit entries, which may only touch intervals the audit can decide exactly.
+  (def- commit-p ((c FlowCtx)) -> bool
+    (or (equal (flowctx-nm c) "table_commit") (equal (flowctx-nm c) "bank_commit")))
+
+  ;; A commit may not touch the other staging kind at all; required touches need full containment.
+  (def- commit-stage-msg ((c FlowCtx) (off i64) (w i64) (av AVal)) -> str
+    (let ((eff (stage-lo av off)) (ew (stage-w av w)))
+      (cond ((and (equal (flowctx-nm c) "table_commit") (fx>= eff 0)
+                  (stage-overlaps-p eff ew (flowctx-bs-ivs c)))
+             "table_commit memory access overlaps bank staging")
+            ((and (equal (flowctx-nm c) "bank_commit") (fx>= eff 0)
+                  (stage-overlaps-p eff ew (flowctx-ts-ivs c)))
+             "bank_commit memory access overlaps table staging")
+            (t ""))))
+
+  ;; Named masks follow FlowRes fields; `o` is static slab offset or -1, `off`/`w` memarg and width.
+  (def- mem-observations ((c FlowCtx) (is-st bool) (o i64) (off i64) (w i64) (av AVal) (seen i64)) -> i64
+    (let ((eff (stage-lo av off)) (ew (stage-w av w))
+          (header (cond ((fx= o (lay/HDR-PROD-OFF)) (if is-st 2 1))
                         ((fx= o (lay/HDR-CONS-OFF)) (if is-st 8 4))
                         ((fx= o (lay/HDR-POS-OFF)) (if is-st 32 16))
                         ((fx= o (lay/HDR-MAGIC-OFF)) (if is-st 64 2048)) (t 0)))
           (pm (if (and (not (seen-p seen 128)) (param-meta-p av c)) 128 0)))
       (if is-st (fxor header pm)
-        (let ((wml (flowctx-wml c)))
-          (fxor header (fxor pm
-            (fxor (stage-observation seen 256 off (wl/wasmmemlayout-table-stages wml))
-                  (fxor (stage-observation seen 512 off (wl/wasmmemlayout-bank-stages wml))
-                        (stage-observation seen 1024 off (wl/wasmmemlayout-bank-l2p wml))))))))))
+        (fxor header (fxor pm
+          (fxor (stage-observation seen 256 eff ew (flowctx-ts-ivs c))
+                (fxor (stage-observation seen 512 eff ew (flowctx-bs-ivs c))
+                      (stage-observation seen 1024 eff ew (flowctx-l2p-ivs c)))))))))
 
-  ;; Once a stage was observed, do not rescan its offsets.
-  (def- stage-observation ((seen i64) (mask i64) (off i64) (ps (list (pair i64 i64)))) -> i64
-    (if (and (not (seen-p seen mask)) (in-stage-offs off ps)) mask 0))
+  ;; Once observed, a stage never rescans; undecidable or partly-overlapping intervals never satisfy.
+  (def- stage-observation ((seen i64) (mask i64) (eff i64) (ew i64) (ps (vec (pair i64 i64)))) -> i64
+    (if (and (fx>= eff 0) (not (seen-p seen mask)) (stage-contained-p eff ew ps)) mask 0))
 
   ;; Violation of the store-after-release, alignment, atomicity and read-only-entry rules, which take priority over the
   ;; address rules.
@@ -609,53 +695,88 @@
   ;; Check one memory load/store against abstract address `addr-v`, alignment, bounds, atomicity, and entry permissions.
   ;; A valid access that shows nothing new returns `st` itself.
   (def- check-mem-op ((c FlowCtx) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal) (st FSt)) -> FSt
-    (let* ((base-err (mem-op-error c is-st is-at al w st))
+    (let* ((base-err (let* ((e (mem-op-error c is-st is-at al w st))
+                            (e1 (if (equal e "") (commit-base-msg c off w addr-v) e)))
+                       (if (equal e1 "") (commit-stage-msg c off w addr-v) e1)))
            (st1 (add-err c st (if (equal base-err "") (check-mem-addr c is-st is-at al off w addr-v) base-err)))
            (o (match addr-v ((AConst u) (fx- (fx+ u off) (wl/wasmmemlayout-slab-base (flowctx-wml c)))) (_ -1)))
            (st2 (if is-st (record-pub c o st1) st1))
            (seen (fst-seen st2))
-           (now (if (fst-dead st2) seen (fxor seen (mem-observations c is-st o off addr-v seen)))))
+           (now (if (fst-dead st2) seen (fxor seen (mem-observations c is-st o off w addr-v seen)))))
       (if (fx= now seen) st2 (fst-with-seen st2 now))))
 
-  ;; True when `off` equals any staging/l2p base offset in `ps` (or base+24/+32 for biquad stage checks).
-  (def- in-stage-offs ((off i64) (ps (list (pair i64 i64)))) -> bool
-    (if (null ps) nil
-      (let ((o (cdr (car ps))))
-        (or (fx= off o) (fx= off (fx+ o 24)) (fx= off (fx+ o 32)) (in-stage-offs off (cdr ps))))))
+  ;; True when `[eff,eff+ew)` lies inside one staging interval; reaching a stage is not enough.
+  (def- stage-contained-p ((eff i64) (ew i64) (v (vec (pair i64 i64)))) -> bool
+    (let ((n (len v)))
+      (cond
+        ((fx= n 0) nil)
+        ((or (fx< eff (car (at v 0))) (fx>= eff (cdr (at v (fx- n 1))))) nil)
+        (t (fx<= (fx+ eff ew) (cdr (at v (iv-pred v eff 0 n))))))))
+
+  ;; True when `[eff,eff+ew)` overlaps any staging interval; even one byte of a neighbor is refused.
+  (def- stage-overlaps-p ((eff i64) (ew i64) (v (vec (pair i64 i64)))) -> bool
+    (let ((n (len v)))
+      (cond
+        ((fx= n 0) nil)
+        ((or (fx<= (fx+ eff ew) (car (at v 0))) (fx>= eff (cdr (at v (fx- n 1)))))
+         nil)
+        (t
+         (let ((p (iv-pred v eff 0 n)))
+           (or (and (fx>= p 0) (iv-overlaps eff (fx+ eff ew) (car (at v p)) (cdr (at v p))))
+               (and (fx< (fx+ p 1) n) (iv-overlaps eff (fx+ eff ew) (car (at v (fx+ p 1))) (cdr (at v (fx+ p 1)))))))))))
+
+  ;; Greatest common divisor of two positive steps, which is the step both select arms still share.
+  (def- step-gcd ((a i64) (b i64)) -> i64 (if (fx= b 0) a (step-gcd b (fxmod a b))))
 
   ;; Merge abstract provenance across `select(v1, v2, cond)` without widening across distinct regions.
+  ;; A zero span contributes only the base, so the other arm's step survives it.
   (def- merge-select-val ((v1 AVal) (v2 AVal) (bases (list AVal))) -> AVal
     (let ((p1 (match v1 ((AConst a) (ptr-from-base a bases)) (_ v1)))
           (p2 (match v2 ((AConst b) (ptr-from-base b bases)) (_ v2))))
       (match p1
-        ((APtr l1 h1 d1)
+        ((APtr l1 h1 d1 s1)
          (match p2
-           ((APtr l2 h2 d2)
+           ((APtr l2 h2 d2 s2)
             (if (and (fx= l1 l2) (fx= h1 h2))
-              (APtr l1 h1 (if (fx> d1 d2) d1 d2))
+              (APtr l1 h1 (if (fx> d1 d2) d1 d2)
+                    (cond ((fx= d1 0) s2) ((fx= d2 0) s1) (t (step-gcd s1 s2))))
               (AOth)))
            (_ (AOth))))
         (_ (AOth)))))
 
-  ;; Narrow local provenance on br_if fall-through only for an unsigned comparison with a positive literal.
-  (def- narrow-brif-lp ((c FlowCtx) (v (vec wd/WInsn)) (idx i64) (n i64) (lp LPState) (dead bool)) -> LPState
+  ;; Bound a guard proves for its local, or -1. Falling through `br_if` negates `ge_u`/`gt_u`, while
+  ;; entering an `if` then-branch keeps `lt_u`/`le_u` as written, which is how `apply_param` bounds its id.
+  (def- guard-bound ((op i64) (u i64) (then-p bool)) -> i64
+    (cond ((and then-p (fx= op (we/OP-I32-LT-U)) (fx> u 0)) (fx- u 1))
+          ((and then-p (fx= op (we/OP-I32-LE-U))) u)
+          ((and (not then-p) (fx> u 0) (fx= op (we/OP-I32-GE-U))) (fx- u 1))
+          ((and (not then-p) (fx> u 0) (fx= op (we/OP-I32-GT-U))) u)
+          (t -1)))
+
+  ;; Narrow the local an unsigned guard at `idx` compares with a literal, and leave every other state alone.
+  ;; The three instructions right before the guard must be the comparison itself, so nothing can have
+  ;; rewritten the local or the condition between the compare and the branch that consumes it.
+  (def- narrow-guard-lp ((c FlowCtx) (v (vec wd/WInsn)) (idx i64) (n i64)
+                        (lp LPState) (dead bool) (then-p bool))
+      -> LPState
     (if dead lp
-      (let ((k (brif-narrow-local v idx)))
+      (let ((k (narrow-local v idx)))
         (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) lp
           (match (at v (fx- idx 2))
             ((wd/WiI32Const _ u)
-             (if (fx<= u 0) lp
-               (match (at v (fx- idx 1))
-                 ((wd/WiOp op)
-                  (cond ((fx= op (we/OP-I32-GE-U)) (lp-set lp k (ABound (fx- u 1)) idx (flowctx-tabs c) n))
-                        ((fx= op (we/OP-I32-GT-U)) (lp-set lp k (ABound u) idx (flowctx-tabs c) n))
-                        (t lp)))
-                 (_ lp))))
+             (match (at v (fx- idx 1))
+               ((wd/WiOp op)
+                (let ((b (guard-bound op u then-p)))
+                  (if (fx< b 0) lp (lp-set lp k (ABound b 1) idx (flowctx-tabs c) n))))
+               (_ lp)))
             (_ lp))))))
 
-  ;; Enter a block, loop or `if` (frame `kind` 1, 2 or 3) with stack `astk` and provenance `lps`.
-  (def- enter-frame ((st FSt) (kind i64) (astk (list AVal)) (bt i64) (lps LPState)) -> FSt
-    (make-fst astk lps (cstk-push (fst-cstk st) (make-cfrm kind 0 astk bt lps nil (fst-dead st) (cstk-low (fst-cstk st))))
+  ;; Enter a block, loop or `if` with live provenance `lps`, saving `saved` for the paths that skip it.
+  ;; They differ only for an `if`, whose guard bounds a local inside the then-branch and nowhere else.
+  (def- enter-frame ((st FSt) (kind i64) (astk (list AVal)) (bt i64) (lps LPState) (saved LPState)) -> FSt
+    (make-fst astk lps
+              (cstk-push (fst-cstk st)
+                         (make-cfrm kind 0 astk bt saved nil (fst-dead st) (cstk-low (fst-cstk st))))
               (fst-dead st) (fst-drain-2back-used st) (fst-published st) (fst-seen st) (fst-errs st)))
 
   ;; Handle structured control-flow instructions with sound local-provenance save/merge/havoc and unreachable tracking.
@@ -666,17 +787,17 @@
           (pub (fst-published st)) (seen (fst-seen st)) (errs (fst-errs st)))
       (match ins
         ((wd/WiBlock bt)
-         (enter-frame st 1 astk bt lprov))
+         (enter-frame st 1 astk bt lprov lprov))
         ((wd/WiLoop bt)
          (let ((lp-hav (if-some (ft (flowctx-tabs c))
                          (havoc-loop-lp (lpstate-lp lprov) (lpstate-wh lprov) idx (i32-vec-ref (flowtables-next ft) idx) n ft)
                          (make-lpstate (map) (WHEmpty)))))
            (add-err c
-             (enter-frame st 2 astk bt lp-hav)
+             (enter-frame st 2 astk bt lp-hav lp-hav)
              (if (or (fx= (flowctx-role c) (R-POSITION)) (fx= (flowctx-role c) (R-PARAM)))
                "loop disallowed in loop-free entry" ""))))
         ((wd/WiIf bt)
-         (enter-frame st 3 (cdr astk) bt lprov))
+         (enter-frame st 3 (cdr astk) bt (narrow-guard-lp c v idx n lprov dead t) lprov))
         ((wd/WiElse)
          (let ((top (cstk-top cstk)))
            (if (not (fx= (cfrm-kind top) 3))
@@ -708,35 +829,40 @@
            (bind ((cs1 CStk) (err str)) (mark-branch cstk d cond-p lprov dead)
              (add-err c
                (if cond-p
-                 (make-fst (cdr astk) (narrow-brif-lp c v idx n lprov dead) cs1 dead used2 pub seen errs)
+                 (make-fst (cdr astk) (narrow-guard-lp c v idx n lprov dead nil) cs1 dead used2 pub seen errs)
                  (make-fst astk lprov cs1 t used2 pub seen errs))
                err))))
         ;; The caller passes only control instructions, so `return` is left, which exits every loop.
         (_ (make-fst (cdr astk) lprov (cstk-with-low cstk -1) t used2 pub seen errs)))))
 
-  ;; Multiply a proven bounded offset by a small nonnegative constant without overflow.
-  (def- bounded-mul ((hi i64) (c i64)) -> AVal
-    (if (and (fx>= c 0) (fx<= c 64) (fx>= hi 0) (fx<= hi 1048576)) (ABound (fx* hi c)) (AOth)))
+  ;; Multiply a proven bounded offset by a small nonnegative constant without overflow. Scaling is the
+  ;; only way a step grows, so an unscaled index can never inherit the step of a scaled one.
+  (def- bounded-mul ((hi i64) (step i64) (c i64)) -> AVal
+    (if (and (fx>= c 0) (fx<= c 64) (fx>= hi 0) (fx<= hi 1048576))
+      (ABound (fx* hi c) (if (or (fx= c 0) (fx= hi 0)) 1 (fx* step c))) (AOth)))
 
   ;; Abstract multiplication preserves provenance only for two constants or constant times an explicit bound.
   (def- eval-i32-mul ((a AVal) (b AVal)) -> AVal
     (match a
-      ((ABound hi) (match b ((AConst c) (bounded-mul hi c)) (_ (AOth))))
-      ((AConst c) (match b ((ABound hi) (bounded-mul hi c))
+      ((ABound hi step) (match b ((AConst c) (bounded-mul hi step c)) (_ (AOth))))
+      ((AConst c) (match b ((ABound hi step) (bounded-mul hi step c))
                           ((AConst k) (AConst (fxand (fx* c k) 4294967295))) (_ (AOth))))
       (_ (AOth))))
 
-  ;; Abstract evaluation of `i32.add`: only promotes general slab regions when paired with a proven `ABound`.
+  ;; Abstract `i32.add`. A proven bound makes a bounded region pointer, while an unknown offset makes an
+  ;; unbounded one and anything else loses its origin, so no add ever yields the exact base it started from.
   (def- eval-i32-add ((a AVal) (b AVal) (c FlowCtx)) -> AVal
     (match a
       ((AConst u)
        (match b
          ((AConst k) (AConst (fxand (fx+ u k) 4294967295)))
-         ((ABound hi) (ptr-from-base-bounded u hi c))
-         (_ (ptr-from-base u (flowctx-bases c)))))
-      ((ABound hi)
-       (match b ((AConst u) (ptr-from-base-bounded u hi c)) (_ (AOth))))
-      (_ (match b ((AConst u) (ptr-from-base u (flowctx-bases c))) (_ (AOth))))))
+         ((ABound hi step) (ptr-from-base-bounded u hi step c))
+         ((AOth) (unbounded-from-base u (flowctx-bases c)))
+         (_ (AOth))))
+      ((ABound hi step)
+       (match b ((AConst u) (ptr-from-base-bounded u hi step c)) (_ (AOth))))
+      ((AOth) (match b ((AConst u) (unbounded-from-base u (flowctx-bases c))) (_ (AOth))))
+      (_ (AOth))))
 
   ;; Abstract `i32.and`: a constant operand can establish a nonnegative mask bound.
   (def- eval-i32-and ((a AVal) (b AVal)) -> AVal
@@ -745,14 +871,17 @@
       (_ (match b ((AConst y) (nonnegative-bound y)) (_ (AOth))))))
 
   ;; Refuse negative bounds instead of attaching arbitrary provenance.
-  (def- nonnegative-bound ((u i64)) -> AVal (if (fx>= u 0) (ABound u) (AOth)))
+  (def- nonnegative-bound ((u i64)) -> AVal (if (fx>= u 0) (ABound u 1) (AOth)))
 
-  ;; A shift propagates only representable bounds or the exact wrapped constant.
+  ;; A shift propagates only bounds that can't wrap past 32 bits, or the exact wrapped constant.
+  ;; Shifting by 5 is how a parameter id becomes a record offset, so the old cap of 4 can't stand.
   (def- eval-i32-shl ((a AVal) (b AVal)) -> AVal
     (match b
       ((AConst sh)
        (match a
-         ((ABound hi) (if (and (fx>= sh 0) (fx<= sh 4) (fx>= hi 0) (fx<= hi 33554432)) (ABound (fxshl hi sh)) (AOth)))
+         ((ABound hi step)
+          (if (and (fx>= sh 0) (fx<= sh 31) (fx>= hi 0) (fx<= hi (fxshr 4294967295 sh)))
+            (ABound (fxshl hi sh) (if (fx= hi 0) 1 (fxshl step sh))) (AOth)))
          ((AConst u) (if (and (fx>= sh 0) (fx<= sh 31)) (AConst (fxand (fxshl u sh) 4294967295)) (AOth)))
          (_ (AOth))))
       (_ (AOth))))
@@ -789,9 +918,20 @@
   ;; The step helpers below return the next stack, provenance or audit state and never call `run-flow` back: Wasm32
   ;; without tail calls turns only a self call into a loop, so a mutual walk would take a frame per instruction.
 
-  ;; Stack after a load. Only an exact scalar read of `param_meta[id].dst` has a known result.
-  (def- load-stk ((c FlowCtx) (astk (list AVal)) (is-at bool) (off i64) (w i64)) -> (list AVal)
-    (cons (if (and (fx= off 0) (fx= w 4) (not is-at) (param-meta-p (peek-val astk) c)) (AParamDst) (AOth)) (cdr astk)))
+  ;; Stack after a load of opcode `op` (-1 for SIMD and atomics). Only an exact `i32.load` of
+  ;; `param_meta[id].dst`, or of one proven `l2p` entry, has a known result.
+  (def- load-stk ((c FlowCtx) (astk (list AVal)) (op i64) (off i64) (w i64)) -> (list AVal)
+    (let* ((av (peek-val astk))
+           (eff (stage-lo av off))
+           (i32-p (and (fx= op 40) (fx= w 4)))
+           (b (if (and i32-p (fx>= eff 0))
+                (l2p-bound (flowctx-l2p-ivs c) eff (stage-w av w) (dyn-mult-p av 4)) -1)))
+      (cons
+        (cond
+          ((and i32-p (fx= off 0) (param-meta-p av c)) (AParamDst))
+          ((fx>= b 0) (ABound b 1))
+          (t (AOth)))
+        (cdr astk))))
 
   ;; Stack after replacing `np` operands by one unknown value; zero operands reject the instruction.
   (def- pure-stk ((astk (list AVal)) (np i64)) -> (list AVal)
@@ -841,16 +981,19 @@
            (let ((np (simd-op-pops sub))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
           ((wd/WiSimdLane sub lane)
            (let ((np (lane-op-pops sub lane))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
-          ((wd/WiMemLoad _ al off w)
-           (run-flow c v i1 n (load-stk c astk nil off w) lps (check-mem-op c nil nil al off w (peek-val astk) st)))
+          ((wd/WiMemLoad op al off w)
+           (run-flow c v i1 n (load-stk c astk op off w) lps
+                     (check-mem-op c nil nil al off w (peek-val astk) st)))
           ((wd/WiMemStore _ al off w)
            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off w (peek-val below) st))))
           ((wd/WiSimdLoad al off)
-           (run-flow c v i1 n (load-stk c astk nil off 16) lps (check-mem-op c nil nil al off 16 (peek-val astk) st)))
+           (run-flow c v i1 n (load-stk c astk -1 off 16) lps
+                     (check-mem-op c nil nil al off 16 (peek-val astk) st)))
           ((wd/WiSimdStore al off)
            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off 16 (peek-val below) st))))
           ((wd/WiAtomicLoad al off)
-           (run-flow c v i1 n (load-stk c astk t off 4) lps (check-mem-op c nil t al off 4 (peek-val astk) st)))
+           (run-flow c v i1 n (load-stk c astk -1 off 4) lps
+                     (check-mem-op c nil t al off 4 (peek-val astk) st)))
           ((wd/WiAtomicStore al off)
            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t t al off 4 (peek-val below) st))))
           ((or (wd/WiF32Const _) (wd/WiI64Const _) (wd/WiSimdConst) (wd/WiF64Const _))

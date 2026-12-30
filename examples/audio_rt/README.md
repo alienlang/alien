@@ -12,7 +12,7 @@ For target `wasm` (unfused profile only; every emitted binary is decoded and ver
 1. `<stem>.unshared.wasm` - direct `wasm32` SIMD128 module with fixed `ArrayBuffer` memory (`min == max` pages, zero imports/tables/calls).
 2. `<stem>.shared.wasm` - direct `wasm32` SIMD128 + Threads module with fixed `SharedArrayBuffer` memory and atomic header words.
 3. `<stem>.cert.lean` - standalone self-contained Lean 4 certificate.
-4. `<stem>.wasm.manifest.json` - written last (`adsp-wasm32-bundle-v1`), recording `wasm_pages`, `slab_offset`, `header_offsets`, `wasm_offsets` (`mailbox`, `ring`, `io_in`, `io_out`, `table_stage`, `bank_stage`), bank logical-to-physical metadata, and per-artifact SHA-256 digests.
+4. `<stem>.wasm.manifest.json` - written last (`adsp-wasm32-bundle-v1`), recording `wasm_pages`, `slab_offset`, `header_offsets`, `wasm_offsets` (`mailbox`, `ring`, `io_in`, `io_out`, `table_stage`, `bank_stage`), `params` (`id` and `name` for every parameter), bank logical-to-physical metadata, and per-artifact SHA-256 digests.
 
 For target `a64` (fused profile only; every emitted ELF64 and Mach-O relocatable object is independently decoded and verified by `audio_rt.a64_audit` against all section 6.5 object rules and decoded section 6.6 CFG, dominator, loop-nest, AAPCS64 frame, NZCV flag, interval-dataflow, ring-protocol, and access invariants):
 1. `<stem>.android.arm64.o` - freestanding AArch64 ELF64 (`ET_REL`) object for Android API 29+.
