@@ -917,6 +917,30 @@
      (check "limit grouped IVF scan at 32 queries" (and (equal (sizing "ANN_IVF_PLAN" '("32" "8" "2" "8")) (c/ann-ok "1 1 512"))
        (equal (sizing "ANN_IVF_PLAN" '("31" "8" "2" "8")) (c/ann-ok "0 2 992"))))))
 
+;; Planner caps and search options at their last accepted values, with the
+;; exact refusal (or the next check's refusal) one step past each one.
+(def- more-limit-checks ((m Mock) (reg rt/Registry)) -> i64 !fs
+  (let* ((mk (rt/ann-dispatch m reg 1 nil "ANN_CREATE" '("flat" "l2" "2"))) (h (value "limit-create" mk))
+         (add (rt/ann-dispatch m (rt/reply-registry mk) 1 nil "ANN_ADD" (list h "101" "3" "102")))
+         (r (rt/reply-registry add)) (q (make-mock '(1.0 1.0) '(5 9) "" "" nil))
+         (search (lambda ((opt str)) (rt/reply-result (rt/ann-dispatch q r 1 nil "ANN_SEARCH" (list h "103" "1" "2" opt)))))
+         (bad-topk (c/ann-err "ERR_INVALID_ARG" "ANN_TOPK_PLAN: invalid args"))
+         (bad-ivf (c/ann-err "ERR_INVALID_ARG" "ANN_IVF_PLAN: invalid args")))
+    (+ (check "limit top-k of 65535 queries" (and (equal (sizing "ANN_TOPK_PLAN" '("65535" "8192" "8")) (c/ann-ok "1 524280"))
+         (equal (sizing "ANN_TOPK_PLAN" '("65536" "8192" "8")) bad-topk)))
+       (check "limit top-k width of 128" (and (equal (sizing "ANN_TOPK_PLAN" '("4" "8192" "128")) (c/ann-ok "2 1024"))
+         (equal (sizing "ANN_TOPK_PLAN" '("4" "8192" "129")) bad-topk)))
+       (check "limit IVF lists of 65536" (and (equal (sizing "ANN_IVF_PLAN" '("8" "65536" "2" "8")) (c/ann-ok "0 4 512"))
+         (equal (sizing "ANN_IVF_PLAN" '("8" "65537" "2" "8")) bad-ivf)))
+       (check "limit IVF probes of 4095" (and (equal (sizing "ANN_IVF_PLAN" '("8" "65536" "4095" "8")) (c/ann-ok "0 1 262080"))
+         (equal (sizing "ANN_IVF_PLAN" '("8" "65536" "4096" "8")) bad-ivf)))
+       ;; A flat index ignores the probe count, so the same search still publishes
+       ;; the oracle scores at the cap and never reaches the query past it.
+       (check "limit nprobe of 1048576" (and (equal (search "nprobe=1048576") (c/ann-ok "201 202"))
+         (equal (search "nprobe=1048577") (c/ann-err "ERR_INVALID_ARG" "bad ANN_SEARCH option"))))
+       (check "limit rerank of 65536" (and (equal (search "rerank=65536") (c/ann-err "ERR_INVALID_ARG" "rerank only applies to ivf_pq"))
+         (equal (search "rerank=65537") (c/ann-err "ERR_INVALID_ARG" "bad ANN_SEARCH option")))))))
+
 ;; Test both ANN routers and return one count derived from assertions that all executed.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((m (make-mock nil nil "" "" nil)) (reg (rt/ann-registry 0))
@@ -932,5 +956,5 @@
                (check "unsupported-cpu-ann-on-cuda"
                  (equal (rt/reply-result (rt/ann-dispatch m reg 1 t "ANN_INFO" nil))
                    (c/ann-err "ERR_UNSUPPORTED" "ANN verbs require the cpu backend")))
-               (cpu-limit-checks m reg) (plan-limit-checks))))
+               (cpu-limit-checks m reg) (plan-limit-checks) (more-limit-checks m reg))))
     (progn (print (cat "PASS ANN: " (str n) " checks")) 0)))
