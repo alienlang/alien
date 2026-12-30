@@ -119,47 +119,123 @@
                     (cat "rc=" (str rc-kt) " err=" err-kt))))
           (fx+ f1 f2))))))
 
-;; Verify Swift/Kotlin escape bidi controls in string literals (Trojan-source
-;; safety, matching py/js/ts/rust) while passing other valid UTF-8 through.
+;; The 12 Unicode bidi controls as (raw swift-escape kotlin-escape) rows for Trojan-source checks.
+(def ws5a-bidi-table () -> (list (list str))
+  (list (list (cat (bytes-byte 216) (bytes-byte 156)) "\\u{061c}" "\\u061c")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142)) "\\u{200e}" "\\u200e")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 143)) "\\u{200f}" "\\u200f")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 170)) "\\u{202a}" "\\u202a")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 171)) "\\u{202b}" "\\u202b")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 172)) "\\u{202c}" "\\u202c")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 173)) "\\u{202d}" "\\u202d")
+        (list (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)) "\\u{202e}" "\\u202e")
+        (list (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166)) "\\u{2066}" "\\u2066")
+        (list (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 167)) "\\u{2067}" "\\u2067")
+        (list (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 168)) "\\u{2068}" "\\u2068")
+        (list (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 169)) "\\u{2069}" "\\u2069")))
+
+;; Build one `"a<ctl>b"` string def per bidi-table row, numbered `m-b00..m-b11`, plus a `main` entry.
+(def ws5a-bidi-src-loop ((rows (list (list str))) (i i64) (acc str)) -> str
+  (if (null rows)
+    (cat acc "(def main () (m-b00))\n")
+    (let ((nm (cat "m-b" (if (fx< i 10) "0" "") (str i))))
+      (ws5a-bidi-src-loop (cdr rows) (fx+ i 1)
+        (cat acc "(def " nm " () \"a" (car (car rows)) "b\")\n")))))
+
+;; True when every bidi-table escape is present and every raw control absent in `out` (`kti`=1 Kotlin).
+(def ws5a-bidi-check-loop ((rows (list (list str))) (out str) (kti i64)) -> bool
+  (if (null rows)
+    t
+    (let ((row (car rows)))
+      (and (has-substr-p out (if (fx= kti 1) (nth 2 row) (cadr row)))
+           (not (has-substr-p out (car row)))
+           (ws5a-bidi-check-loop (cdr rows) out kti)))))
+
+;; Verify Swift/Kotlin escape all 12 bidi controls in string literals (Trojan-source safety,
+;; matching py/js/ts/rust) while passing other valid UTF-8 through.
 (def ws5a-test-render-sk-bidi ((td str)) -> i64 (!io !fs !exec)
-  (let* ((rtl (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
-         (lrm (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 142)))
-         (arlm (cat (bytes-byte 216) (bytes-byte 156)))
+  (let* ((tbl (ws5a-bidi-table))
          (lsep (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
          (emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
-         (src (cat "(def m-bidi () \"a" rtl "b\")\n"
-                   "(def m-lrm () \"a" lrm "b\")\n"
-                   "(def m-arlm () \"a" arlm "b\")\n"
+         (src (cat (ws5a-bidi-src-loop tbl 0 "")
                    "(def m-lsep () \"a" lsep "b\")\n"
-                   "(def m-emoji () \"a" emoji "b\")\n"
-                   "(def main () (m-bidi))\n"))
+                   "(def m-emoji () \"a" emoji "b\")\n"))
          (p (cat td "/render_sk_bidi.aln")))
     (bytes-write-file src p 420)
     (bind (rc-sw out-sw err-sw) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
       (bind (rc-kt out-kt err-kt) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" p))
         (let ((f1 (chk-indented "alien-render swift escapes bidi controls in strings"
                     (and (fx= rc-sw 0)
-                         (has-substr-p out-sw "a\\u{202e}b")
-                         (has-substr-p out-sw "a\\u{200e}b")
-                         (has-substr-p out-sw "a\\u{061c}b")
-                         (not (has-substr-p out-sw rtl))
-                         (not (has-substr-p out-sw lrm))
-                         (not (has-substr-p out-sw arlm))
+                         (ws5a-bidi-check-loop tbl out-sw 0)
                          (has-substr-p out-sw lsep)
                          (has-substr-p out-sw emoji))
                     (cat "rc=" (str rc-sw) " err=" err-sw)))
               (f2 (chk-indented "alien-render kotlin escapes bidi controls in strings"
                     (and (fx= rc-kt 0)
-                         (has-substr-p out-kt "a\\u202eb")
-                         (has-substr-p out-kt "a\\u200eb")
-                         (has-substr-p out-kt "a\\u061cb")
-                         (not (has-substr-p out-kt rtl))
-                         (not (has-substr-p out-kt lrm))
-                         (not (has-substr-p out-kt arlm))
+                         (ws5a-bidi-check-loop tbl out-kt 1)
                          (has-substr-p out-kt lsep)
                          (has-substr-p out-kt emoji))
                     (cat "rc=" (str rc-kt) " err=" err-kt))))
           (fx+ f1 f2))))))
+
+;; Verify Swift/Kotlin `or` temps never capture top-level `def`/`defvar` names, nest with fresh
+;; names across 3+ operand chains, and bind (never duplicate) Kotlin class-backed nullary ADT
+;; constructors; also pins mixed bool/non-bool `or`/`and` and nil-first/last `eq`/`equal` of Bool.
+(def ws5a-test-render-sk-orhyg ((td str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat "(def get-maybe ((x i64)) (if (fx> x 0) x nil))\n"
+                   "(def __al_or () 42)\n"
+                   "(def m-or-collide () (or (get-maybe 0) (__al_or)))\n"
+                   "(def m-or-nest ((x i64)) (or (get-maybe x) (get-maybe 0) \"dflt\"))\n"
+                   "(def m-or-bool-str ((x i64)) (or (fx> x 0) \"x\"))\n"
+                   "(def m-and-str-bool ((x i64)) (and \"x\" (fx> x 0)))\n"
+                   "(def m-eq-nil-bool ((x i64)) (eq nil (fx> x 0)))\n"
+                   "(def m-equal-bool-nil ((x i64)) (equal (fx> x 0) nil))\n"
+                   "(data (Box a) (Empty) (Put (f (fn (a) a))))\n"
+                   "(def t-adt () (or Empty \"dflt\"))\n"
+                   "(def main () (m-or-collide))\n"))
+         (srcv (cat "(def get-maybe ((x i64)) (if (fx> x 0) x nil))\n"
+                    "(defvar __al_or 10)\n"
+                    "(def m-or-defvar () (or (get-maybe 0) __al_or))\n"
+                    "(def main () (m-or-defvar))\n"))
+         (p (cat td "/render_sk_orhyg.aln"))
+         (pv (cat td "/render_sk_ordefv.aln")))
+    (bytes-write-file src p 420)
+    (bytes-write-file srcv pv 420)
+    (bind (rc-sw out-sw err-sw) (ws5a-exec (list "./build/alien-render" "--lang" "swift" p))
+      (bind (rc-kt out-kt err-kt) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" p))
+        (bind (rc-sw2 out-sw2 err-sw2) (ws5a-exec (list "./build/alien-render" "--lang" "swift" pv))
+          (bind (rc-kt2 out-kt2 err-kt2) (ws5a-exec (list "./build/alien-render" "--lang" "kotlin" pv))
+            (let ((f1 (chk-indented "alien-render swift or-temp hygiene, chains, and ADT atoms"
+                            (and (fx= rc-sw 0)
+                                 (has-substr-p out-sw "func __al_or()")
+                                 (has-substr-p out-sw "{ let __al_or_2 = getMaybe(0); return (__al_or_2 != nil ? __al_or_2 : __al_or()) }()")
+                                 (not (has-substr-p out-sw "let __al_or ="))
+                                 (has-substr-p out-sw "__al_or_3")
+                                 (has-substr-p out-sw "(x > 0 ? true : \"x\")")
+                                 (has-substr-p out-sw "(\"x\" != nil ? (x > 0 ? true : nil) : nil)")
+                                 (has-substr-p out-sw "(x > 0) != true")
+                                 (has-substr-p out-sw "((Box.empty) != nil ? (Box.empty) : \"dflt\")"))
+                            (cat "rc=" (str rc-sw) " err=" err-sw)))
+                      (f2 (chk-indented "alien-render kotlin or-temp hygiene, chains, and ADT atoms"
+                            (and (fx= rc-kt 0)
+                                 (has-substr-p out-kt "fun __al_or()")
+                                 (has-substr-p out-kt "(getMaybe(0L)).let { __al_or_2 -> if (__al_or_2 != null) __al_or_2 else __al_or() }")
+                                 (not (has-substr-p out-kt "let { __al_or ->"))
+                                 (has-substr-p out-kt "__al_or_3")
+                                 (has-substr-p out-kt "(if (x > 0L) true else \"x\")")
+                                 (has-substr-p out-kt "(if (\"x\" != null) (if (x > 0L) true else null) else null)")
+                                 (has-substr-p out-kt "(x > 0L) != true")
+                                 (has-substr-p out-kt "(Box.Empty()).let { __al_or_2 -> if (__al_or_2 != null) __al_or_2 else \"dflt\" }")
+                                 (not (has-substr-p out-kt "(if (Box.Empty() != null) Box.Empty() else")))
+                            (cat "rc=" (str rc-kt) " err=" err-kt)))
+                      (f3 (chk-indented "alien-render swift/kotlin or-temp defvar hygiene"
+                            (and (fx= rc-sw2 0) (fx= rc-kt2 0)
+                                 (has-substr-p out-sw2 "var __al_or = 10")
+                                 (has-substr-p out-sw2 "{ let __al_or_2 = getMaybe(0); return (__al_or_2 != nil ? __al_or_2 : __al_or) }()")
+                                 (has-substr-p out-kt2 "var __al_or = 10L")
+                                 (has-substr-p out-kt2 "(getMaybe(0L)).let { __al_or_2 -> if (__al_or_2 != null) __al_or_2 else __al_or }"))
+                            (cat "rc-sw=" (str rc-sw2) " rc-kt=" (str rc-kt2) " errs=" err-sw2 err-kt2))))
+              (fx+ f1 (fx+ f2 f3)))))))))
 
 ;; Verify alien-lean and alien-verify preserve pure export-c proofs and reject pure calls to extern-c / ffi-*.
 (def ws5a-test-lean-verify ((td str)) -> i64 (!io !fs !exec)
@@ -319,9 +395,10 @@
                       (fx+ (ws5a-test-render td)
                            (fx+ (ws5a-test-render-sk-bool td)
                                 (fx+ (ws5a-test-render-sk-bidi td)
-                                     (fx+ (ws5a-test-lean-verify td)
-                                          (fx+ (ws5a-test-eval td)
-                                               (ws5a-test-air td)))))))))
+                                     (fx+ (ws5a-test-render-sk-orhyg td)
+                                          (fx+ (ws5a-test-lean-verify td)
+                                               (fx+ (ws5a-test-eval td)
+                                                    (ws5a-test-air td))))))))))
       (if (fx= fails 0)
         (progn
           (print "=== WS-5A Tools Parity: ALL PASSED ===")

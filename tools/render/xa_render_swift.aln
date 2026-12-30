@@ -297,19 +297,24 @@
                (kw (xar-env-kw env))
                (u1 (xar-sw-add-used-idents added kw (xar-env-used env))))
           (xar-env-with-mod (xar-env-with-used env u1) (xar-env-curmod env) al1 uq1))))))
-;; Seed top-level or module-local function names into the Swift rename map so calls resolve cleanly.
+;; Seed top-level or module-local function and `defvar` names into the Swift rename map so calls resolve cleanly.
 (def- xar-sw-seed-def-names (forms rmap kw)
   (if (null forms)
     rmap
     (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (fx>= (xar-proper-list-len f) 3)
-               (or (and (or (eq (car f) 'def) (eq (car f) 'defun)
-                            (eq (car f) 'def-) (eq (car f) 'defun-local))
-                        (xar-fn-hdr-p (cadr f)))
-                   (and (eq (car f) 'defmacro) (symbolp (cadr f)))))
-        (bind (_fsym raw _tps) (xar-split-fn-hdr (cadr f))
-          (xar-sw-seed-def-names (cdr forms) (put rmap raw (xar-sw-sanitize-ident raw kw)) kw))
-        (xar-sw-seed-def-names (cdr forms) rmap kw)))))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (fx>= (xar-proper-list-len f) 3)
+              (or (and (or (eq (car f) 'def) (eq (car f) 'defun)
+                           (eq (car f) 'def-) (eq (car f) 'defun-local))
+                       (xar-fn-hdr-p (cadr f)))
+                  (and (eq (car f) 'defmacro) (symbolp (cadr f)))))
+         (bind (_fsym raw _tps) (xar-split-fn-hdr (cadr f))
+           (xar-sw-seed-def-names (cdr forms) (put rmap raw (xar-sw-sanitize-ident raw kw)) kw)))
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'defvar)
+              (fx>= (xar-proper-list-len f) 2) (symbolp (cadr f)))
+         (let ((raw (str (cadr f))))
+           (xar-sw-seed-def-names (cdr forms) (put rmap raw (xar-sw-sanitize-ident raw kw)) kw)))
+        (t (xar-sw-seed-def-names (cdr forms) rmap kw))))))
 ;; Seed a Swift scope environment with definition names in the current top-level or module scope.
 (def xar-sw-env-seed-top-defs (forms env stbl)
   (let* ((kw (xar-env-kw env))
@@ -990,9 +995,20 @@
     ((not (pairp xs)) nil)
     ((not (xar-sw-bool-expr-p (car xs) env stbl)) nil)
     (t (xar-sw-all-bool-args-p (cdr xs) env stbl))))
+;; True when the bare symbol `raw` lowers to a Kotlin class-backed nullary ADT constructor call
+;; (`Owner.Variant()`, freshly allocated on every evaluation) rather than a plain value reference.
+(def- xar-sw-allocating-ctor-p ((raw str) env stbl) -> bool
+  (if (or (null (xar-sk-env-kt-p env)) (not (null (get (xar-env-rmap env) raw))))
+    nil
+    (let ((vinfo (xar-sw-prescan-lookup "__kt_adts" raw env stbl)))
+      (and (not (null vinfo)) (at vinfo 3) (null (at vinfo 4)) t))))
 ;; True when `x` is a side-effect-free atom (variable, literal, `t`, or nil) that is safe to render twice.
-(def- xar-sw-pure-atom-p (x) -> bool
-  (or (null x) (eq x t) (symbolp x) (numberp x) (f64p x) (stringp x)))
+(def- xar-sw-pure-atom-p (x env stbl) -> bool
+  (cond
+    ((or (null x) (eq x t) (numberp x) (f64p x) (stringp x)) t)
+    ((not (symbolp x)) nil)
+    ((not (null (get (xar-env-rmap env) (str x)))) t)
+    (t (not (xar-sw-allocating-ctor-p (str x) env stbl)))))
 ;; Render a statically boolean expression as a t/nil value: `(cond ? true : nil)`.
 (def- xar-sw-bool-ternary (x env stbl) -> str
   (let* ((kt (xar-sk-env-kt-p env))
@@ -1022,27 +1038,60 @@
     (if kt
       (cat "(if (" ca ") " rv " else " nil-s ")")
       (cat "(" ca " ? " rv " : " nil-s ")"))))
+;; True when rendered name `cand` is already claimed by a seeded top-level `def`/`defvar` in `rmap`.
+(def- xar-sw-rmap-rendered-p ((cand str) ks rmap) -> bool
+  (cond
+    ((null ks) nil)
+    ((equal (get rmap (car ks)) cand) t)
+    (t (xar-sw-rmap-rendered-p cand (cdr ks) rmap))))
+;; Pick the lowest unused `base_N` suffix avoiding locals, seeded top-level rendered names, and
+;; program-wide mangled names.
+(def- xar-sw-or-fresh-loop ((base str) (k i64) used rmap kw) -> str
+  (let ((cand (cat base "_" (str k))))
+    (if (or (has used cand)
+            (xar-sw-rmap-rendered-p cand (map-keys rmap) rmap)
+            (and (not (null kw)) (has kw (cat "out: " cand))))
+      (xar-sw-or-fresh-loop base (fx+ k 1) used rmap kw)
+      cand)))
+;; Allocate a hygienic `or` temp: unlike `xar-sw-env-alloc` (locals/imports only), the temp also
+;; avoids seeded top-level `def`/`defvar` rendered names and program-wide mangled names. The
+;; returned env extends only `used`, so nested scopes keep resolving user references via `rmap`.
+(def- xar-sw-or-temp-alloc (env)
+  (let* ((kw (xar-env-kw env))
+         (base (xar-sw-sanitize-ident "__al_or" kw))
+         (rmap (xar-env-rmap env))
+         (used (xar-env-used env))
+         (taken (or (has used base)
+                    (xar-sw-rmap-rendered-p base (map-keys rmap) rmap)
+                    (and (not (null kw)) (has kw (cat "out: " base)))))
+         (tmp (if taken
+                (xar-sw-or-fresh-loop (xar-sw-unquote-ident base) 2 used rmap kw)
+                base)))
+    (values tmp (vec rmap (put used tmp t) kw (xar-env-curmod env) (xar-env-aliases env)
+                 (xar-env-unqual env)))))
 ;; Render a mixed `or` chain with single evaluation: a boolean head tests to `true`, a pure atom
 ;; re-tests itself, and an effectful head binds a fresh temp inside an immediately-invoked closure.
 (def- xar-sw-render-or-value (xs env stbl) -> str
   (let* ((kt (xar-sk-env-kt-p env))
          (nil-s (if kt "null" "nil"))
-         (a (car xs))
-         (rv (xar-sw-render-logic-rest (cdr xs) "or" env stbl)))
+         (a (car xs)))
     (cond
       ((xar-sw-bool-expr-p a env stbl)
-       (let ((ca (xar-sw-render-cond a env stbl)))
+       (let ((ca (xar-sw-render-cond a env stbl))
+             (rv (xar-sw-render-logic-rest (cdr xs) "or" env stbl)))
          (if kt
            (cat "(if (" ca ") true else " rv ")")
            (cat "(" ca " ? true : " rv ")"))))
-      ((xar-sw-pure-atom-p a)
-       (let ((sa (xar-sw-render-expr a env stbl)))
+      ((xar-sw-pure-atom-p a env stbl)
+       (let ((sa (xar-sw-render-expr a env stbl))
+             (rv (xar-sw-render-logic-rest (cdr xs) "or" env stbl)))
          (if kt
            (cat "(if (" sa " != null) " sa " else " rv ")")
            (cat "((" sa ") != nil ? (" sa ") : " rv ")"))))
       (t
-       (bind (tmp _e2) (xar-sw-env-alloc '__al_or env)
-         (let ((sa (xar-sw-render-expr a env stbl)))
+       (bind (tmp e2) (xar-sw-or-temp-alloc env)
+         (let ((sa (xar-sw-render-expr a env stbl))
+               (rv (xar-sw-render-logic-rest (cdr xs) "or" e2 stbl)))
            (if kt
              (cat "(" sa ").let { " tmp " -> if (" tmp " != null) " tmp " else " rv " }")
              (cat "{ let " tmp " = " sa "; return (" tmp " != nil ? " tmp " : " rv ") }()"))))))))
