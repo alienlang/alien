@@ -1390,7 +1390,7 @@
                      acc
                      (cons (vec rel (append (list alien-bin "--alien-s" "--allow-fp-simd" "--file" (sh/path-join tree rel) "--out-obj"
                                                   (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".o")))
-                                            (if (alien-s-aln-p rel) (list "--allow-static-mut") nil)) nil tree nil) acc)))
+                                            (if (alien-s-aln-p rel) (list "--allow-static-mut" "--allow-extern-c") nil)) nil tree nil) acc)))
                  nil rels))))))
 
 ;; Words that may stand before another word in C or Objective-C, apart from type names.

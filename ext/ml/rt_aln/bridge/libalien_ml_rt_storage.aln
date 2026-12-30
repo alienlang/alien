@@ -1,5 +1,13 @@
 ;;; Hosted Typed Alien-S storage for the ML ABI bridge. Kept out of the moving heap.
+;;; The DLPack deleter and the public accounting entry live here too, since a consumer may
+;;; call either on any thread, before any session or after the hosted runtime has shut down.
+;;; They touch only atomics and, for the deleter, libc free.
 (static-i64 bridge-root 0 :atomic)
+(static-i64 dl-live 0 :atomic)
+(static-i64 dl-detached 0 :atomic)
+(static-i64 dl-detached-bytes 0 :atomic)
+(static-i64 dl-library-pinned 0 :atomic)
+(extern-c c-free ((p i64)) -> void "free")
 
 ;; Loads the registry address published by the hosted bridge, or zero before initialization.
 (def ml_bridge_root_load () -> i64
@@ -39,3 +47,70 @@
 ;; Returns a NUL-terminated diagnostic whose lifetime is independent of the registry.
 (def ml_bridge_message ((idx i64)) -> i64
   (return (table-ref messages idx)))
+
+;; Views one bridge heap block as words. A pin holds refs, data and bytes in words 0 to 2, while an
+;; exported descriptor block holds manager_ctx in word 6 and its pin in word 16, past the shape.
+(def- dl-words ((p c-ptr)) -> (ptr u64 mut)
+  (return (ptr-cast p (ptr u64 mut))))
+
+;; Drops one pin reference. The last reference frees a detached buffer and its pin, so this runs
+;; correctly from the registry lock, from a consumer thread, and after disposal or shutdown.
+(def- dl-unref ((pin c-ptr)) -> i64
+  (let ((w (ptr u64 mut) (call-leaf dl-words pin)))
+    (if (= (atomic-xadd-u64! w 0 -1) 1)
+      (progn
+        (c-free (ptr-load-u64 w 1))
+        (static-atomic-xadd! dl-detached -1)
+        (static-atomic-xadd! dl-detached-bytes (- 0 (ptr-load-u64 w 2)))
+        (c-free pin)
+        (return 0))
+      (return 0))))
+
+;; Drops the runtime's owner reference when a tensor with live exports leaves its session.
+(def ml_bridge_dl_unref ((pin c-ptr)) -> i64
+  (return (call-leaf dl-unref pin)))
+
+;; Frees one exported descriptor and drops its pin, as legacy DLPack asks its deleter to do.
+;; NULL is a no-op. The block never points back at a session, so nothing here can go stale.
+(def ml_bridge_dl_deleter ((mt c-ptr)) -> void
+  (if (!= mt 0)
+    (let* ((block c-ptr (ptr-load-u64 (call-leaf dl-words mt) 6))
+           (pin c-ptr (ptr-load-u64 (call-leaf dl-words block) 16)))
+      (c-free block)
+      (static-atomic-xadd! dl-live -1)
+      (if (!= pin 0) (call-leaf dl-unref pin)))))
+
+;; Returns the deleter address that every exported descriptor carries.
+(def ml_bridge_dl_deleter_addr () -> (c-fn ((mt c-ptr)) -> void)
+  (return (leaf-addr ml_bridge_dl_deleter)))
+
+;; Counts one descriptor whose deleter has escaped to a consumer.
+(def ml_bridge_dl_live_add () -> i64
+  (static-atomic-xadd! dl-live 1)
+  (return 0))
+
+;; Counts one buffer that only its live exports still keep, with the tensor's exact bytes.
+(def ml_bridge_dl_detached_add ((bytes i64)) -> i64
+  (static-atomic-xadd! dl-detached 1)
+  (static-atomic-xadd! dl-detached-bytes bytes)
+  (return 0))
+
+;; Writes one counter through its output cell, when the caller gave one.
+(def- dl-store ((out c-ptr) (value i64)) -> void
+  (if (!= out 0) (ptr-put-u64! (call-leaf dl-words out) 0 value)))
+
+;; Process-wide DLPack accounting, valid with no session and even after disposal. This is the
+;; library's one public freestanding entry, so it never attaches the hosted runtime: it answers
+;; even when pthread keys are exhausted, and alien_lib_shutdown still succeeds right after it
+;; with no thread to detach. C always returns OK here and leaves the diagnostic exactly as found.
+(def ml_bridge_dl_stats ((live c-ptr) (detached c-ptr) (bytes c-ptr)) -> i32
+  (attrs (visibility default) (link-name "alien_ml_ffi_dlpack_stats"))
+  (call-leaf dl-store live (static-atomic-load-acq dl-live))
+  (call-leaf dl-store detached (static-atomic-load-acq dl-detached))
+  (call-leaf dl-store bytes (static-atomic-load-acq dl-detached-bytes))
+  (return 0))
+
+;; Lets the first export alone pin the library in memory. The flag stays set even when that
+;; attempt cannot name the library, which matches the C bridge and avoids repeated lookups.
+(def ml_bridge_dl_pin_claim () -> i64
+  (return (static-atomic-xchg! dl-library-pinned 1)))

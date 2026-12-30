@@ -3,9 +3,17 @@
 ;;; No legacy runtime is linked. CUDA/Vulkan creation and unported V1 verbs fail closed.
 ;;; Quiesce hosted library calls before fork. A child starts with no live sessions.
 ;;; For unload, quiesce all callers, destroy sessions, then call alien_ml_bridge_dispose,
-;;; alien_lib_thread_detach, and alien_lib_shutdown before dlclose.
+;;; alien_lib_thread_detach, and alien_lib_shutdown before dlclose. Once a DLPack deleter has
+;;; escaped, the first export pins the library with RTLD_NODELETE, as in C. A detached buffer
+;;; then stays valid through destroy, disposal, shutdown and dlclose, and its last deleter
+;;; (freestanding code in the storage leaf) frees it on any thread. Pinning is terminal for
+;;; reload in the same process, though: after alien_lib_shutdown, loading the library again
+;;; does not start it fresh, and alien_lib_init returns -1. DLPack accounting also lives in
+;;; the storage leaf, so it never attaches the hosted runtime.
 ;;; Last error is a per-thread index into static text. Only an unknown backend name needs memory: a
 ;;; 128-byte buffer per thread, which libc free releases at thread exit, even after disposal or dlclose.
+;;; [A] Bridge policy: diagnostics are one static text per status, so the detailed DLPack
+;;; wording of C is not reproduced. Statuses, outputs and their precedence are the contract here.
 ;;; Disposal therefore keeps that buffer's pthread key. A load that reports an unknown name uses up one
 ;;; key for the life of the process, so reload loops must stay below PTHREAD_KEYS_MAX (1024 in glibc).
 (module bridge.libalien_ml_rt_exports
@@ -27,11 +35,19 @@
   (extern-c c-get-specific "pthread_getspecific" ((key u32)) -> c-ptr)
   (extern-c c-set-specific "pthread_setspecific" ((key u32) (value c-ptr)) -> i32)
   (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+  (extern-c c-dladdr "dladdr" ((addr c-ptr) (info c-ptr)) -> i32)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c dl-deleter-addr "ml_bridge_dl_deleter_addr" () -> c-ptr)
+  (extern-c dl-unref "ml_bridge_dl_unref" ((pin c-ptr)) -> i64)
+  (extern-c dl-live-add "ml_bridge_dl_live_add" () -> i64)
+  (extern-c dl-detached-add "ml_bridge_dl_detached_add" ((bytes i64)) -> i64)
+  (extern-c dl-pin-claim "ml_bridge_dl_pin_claim" () -> i64)
 
   ;; Registry: lock, index key, pid, buffer key, session id, tensor generation, singleton pointer,
-  ;; token salt, 64 session pointers, and at 560 a flag that is 1 once the buffer key exists.
-  ;; Fixed diagnostics live separately in the DSO's read-only storage.
-  (def- registry-size () -> i64 568)
+  ;; token salt, 64 session pointers, at 560 a flag that is 1 once the buffer key exists, at
+  ;; 568 room for the Dl_info that the first DLPack export fills, and at 600 one export shape.
+  ;; Both scratch areas live under the lock. Fixed diagnostics stay in read-only storage.
+  (def- registry-size () -> i64 664)
 
   ;; Creates the index key, which has no destructor because its values are not pointers. After a fork,
   ;; old is the parent's registry: the child keeps using its buffer key, so the surviving thread's
@@ -52,7 +68,8 @@
            (progn (ffi-write-i32 r 12 (ffi-read-u32 old 12)) (ffi-write-i32 r 560 1)))
          r))))
 
-  ;; Publishes an empty registry for this PID without taking an inherited lock or walking its sessions.
+  ;; Publishes an empty registry for this PID without taking an inherited lock. The winner then
+  ;; drops the child's inherited owner references when that lock was free at the fork.
   (def- registry-for ((pid i64)) -> int !ffi
     (let ((old (root-load)))
       (cond
@@ -64,8 +81,9 @@
              ((= r 0) 0)
              ((= (root-cas old r) old)
               (progn
-                ;; Only the winner retires the child's copy of the key. Racing readers can still see old.
-                (if (= old 0) nil (c-key-delete (ffi-read-u32 old 4)))
+                ;; Only the winner retires the child's copies. Racing readers can still see old,
+                ;; so its registry and sessions stay mapped; only their buffers change hands.
+                (if (= old 0) nil (progn (c-key-delete (ffi-read-u32 old 4)) (drop-inherited old 48)))
                 r))
              (t
               (progn (c-key-delete (ffi-read-u32 r 4)) (c-free r) (registry-for pid)))))))))
@@ -84,6 +102,12 @@
   (def- status ((r int) (rc i64)) -> i64 !ffi
     (note r (fx- 0 rc))
     rc)
+
+  ;; Records a status for a call that C refuses before it looks at any session, so argument
+  ;; checks keep their C precedence. Without a registry there is no thread slot, and last
+  ;; error keeps reporting that the bridge is unavailable.
+  (def- fail-outside ((rc i64)) -> i64 !ffi
+    (let ((r (registry))) (if (= r 0) rc (status r rc))))
 
   ;; Creates the buffer key on first use, under the registry lock. The flag is stored last, so a child
   ;; forked by another thread never inherits a half-made key. Message 16 is the symbol name "free".
@@ -174,7 +198,8 @@
         (t 15))))
 
   ;; Session header: token, closed flag, pool cap, tensor count/bytes, next slot, free slot, session id.
-  ;; Tensor records are (full generation-tagged handle, data pointer, element count, dtype).
+  ;; Tensor records are 64 bytes: full generation-tagged handle, data pointer, element count,
+  ;; dtype, DLPack pin, owned DLManagedTensor, and an external flag at 48.
   (def- create-session ((r int) (singleton bool)) -> int !ffi
     (let ((off (find-entry r 0 48))
           (sid (ffi-read-i64 r 16)))
@@ -182,7 +207,7 @@
         ((or (fx= off 0) (and singleton (not (= (ffi-read-ptr r 32) 0)))) (status r -2) 0)
         ((fx>= sid 137438953471) (status r -12) 0)
         (t
-         (let ((st (c-calloc 1 (fx+ 64 (fx* 32768 32))))
+         (let ((st (c-calloc 1 (fx+ 64 (fx* 32768 64))))
                (id (fx+ sid 1)))
            (if (= st 0) (progn (status r -6) 0)
              ;; The odd 60-bit token has a PID field and a salted 37-bit serial. A child cannot
@@ -232,22 +257,81 @@
         (c-message (if (fixnump idx) idx 0)))))
 
   ;; Returns the byte offset of one tensor record, never using unvalidated caller indices.
-  (def- tensor-offset ((i i64)) -> i64 (fx+ 64 (fx* i 32)))
+  (def- tensor-offset ((i i64)) -> i64 (fx+ 64 (fx* i 64)))
 
-  ;; Frees all live payloads, including on SHUTDOWN followed by destroy.
+  ;; Releases one owned buffer, or detaches it for its live exports. A pin whose only reference
+  ;; is the runtime's own takes the normal path, since no export can start under the lock.
+  ;; [A] Bridge policy: detached bytes are the tensor's exact bytes. C reports its pooled
+  ;; allocation class instead, so the two counts differ for most sizes.
+  (def- release-owned ((st int) (off i64) (bytes i64)) -> nil !ffi
+    (let ((pin (ffi-read-ptr st (fx+ off 32))))
+      (cond
+        ((= pin 0) (c-free (ffi-read-ptr st (fx+ off 8))))
+        ((= (ffi-atomic-load-acq-i64 pin 0) 1)
+         (c-free pin)
+         (c-free (ffi-read-ptr st (fx+ off 8))))
+        (t
+         (dl-detached-add bytes)
+         ;; The last export may have gone meanwhile, in which case this frees the buffer now.
+         (dl-unref pin)))
+      nil))
+
+  ;; Byte size of one live record, from the count and dtype that installation checked.
+  (def- tensor-bytes ((st int) (off i64)) -> i64 !ffi
+    (fx* (ffi-read-i64 st (fx+ off 16)) (dtype-size (ffi-read-i64 st (fx+ off 24)))))
+
+  ;; Releases every owned payload, including on SHUTDOWN followed by destroy. Imported records
+  ;; stay for their deleters, which must not run under the lock, and free slots hold no data.
   (def- free-tensors ((st int) (i i64) (end i64)) -> nil !ffi
     (if (fx>= i end) nil
-      (progn (c-free (ffi-read-ptr st (fx+ (tensor-offset i) 8)))
+      (let ((off (tensor-offset i)))
+        (if (or (= (ffi-read-ptr st (fx+ off 8)) 0) (fx= (ffi-read-i64 st (fx+ off 48)) 1)) nil
+          (release-owned st off (tensor-bytes st off)))
         (free-tensors st (fx+ i 1) end))))
 
-  ;; Revokes the token before releasing session memory; stale tokens cannot name future sessions.
-  (def- ffi-destroy ((token int)) -> i64 !ffi
+  ;; Drops a fork child's inherited owner reference on every owned buffer, as the C bridge does
+  ;; for its abandoned contexts. A buffer with live exports detaches for them, so an inherited
+  ;; deleter releases it cleanly and the accounting returns to zero instead of leaking the
+  ;; mapping. Imported deleters never run here, since foreign state may not survive a fork.
+  ;; A lock word left nonzero means another thread was inside a call when the fork happened,
+  ;; so the sessions may be half-updated and nothing here is safe to walk. The C bridge calls
+  ;; that child unusable for the same reason; this one simply leaves its copies alone.
+  (def- drop-inherited ((r int) (off i64)) -> nil !ffi
+    (if (or (fx>= off 560) (not (fx= (ffi-read-u32 r 0) 0))) nil
+      (let ((st (ffi-read-ptr r off)))
+        (if (= st 0) nil (free-tensors st 1 (ffi-read-i64 st 40)))
+        (drop-inherited r (fx+ off 8)))))
+
+  ;; Calls one imported descriptor's deleter if it still has one, reading it only now. Foreign
+  ;; code may call straight back into the bridge, so callers run this with no lock held.
+  (def- run-managed-deleter ((mt int)) -> nil !ffi
+    (let ((deleter (ffi-read-ptr mt 56)))
+      (if (= deleter 0) nil (call-c-fn (c-fn (c-ptr) -> void) deleter mt))
+      nil))
+
+  ;; Runs a destroyed session's imported deleters in slot order, then frees the session itself.
+  ;; Its token is already revoked, so the memory is private however a deleter calls back.
+  (def- finish-destroy ((st int) (i i64) (end i64)) -> nil !ffi
+    (if (fx>= i end) (progn (c-free st) nil)
+      (let* ((off (tensor-offset i)) (mt (ffi-read-ptr st (fx+ off 40))))
+        (if (or (= mt 0) (fx= (ffi-read-i64 st (fx+ off 48)) 0)) nil (run-managed-deleter mt))
+        (finish-destroy st (fx+ i 1) end))))
+
+  ;; Revokes the token and returns the session to finish, or a negative status. Heap addresses
+  ;; are positive, so the caller can tell the two apart without allocating a pair.
+  (def- destroy-locked ((token int)) -> int !ffi
     (with-session (r st token t)
       (ffi-write-ptr r (find-entry r token 48) 0)
       (if (= st (ffi-read-ptr r 32)) (ffi-write-ptr r 32 0) nil)
       (free-tensors st 1 (ffi-read-i64 st 40))
-      (c-free st)
-      0))
+      st))
+
+  ;; Destroys a session, then hands its imported tensors back outside the lock. A deleter that
+  ;; the caller has since cleared never runs, which matches the C trampoline.
+  (def- ffi-destroy ((token int)) -> i64 !ffi
+    (let ((done (destroy-locked token)))
+      (if (and (fixnump done) (fx< done 0)) done
+        (progn (finish-destroy done 1 (ffi-read-i64 done 40)) 0))))
 
   ;; Releases bridge-specific resources before the host detaches and shuts down Alien's native runtime.
   ;; The host must quiesce all threads first, and a live session prevents release. Disposal is terminal.
@@ -260,9 +344,11 @@
         ((= r 0) (root-cas 0 1) 0)
         ((and (registry-owned? r) (registry-live? r 48)) -2)
         (t
-         ;; After fork, inherited sessions are not live in this PID. Retire only the local
-         ;; copy of the registry and its index key; do not walk or destroy the parent's sessions.
+         ;; After fork, inherited sessions are not live in this PID. Drop the child's owner
+         ;; references, then retire its copy of the registry; an empty owned registry has no
+         ;; sessions to drop, and no imported deleter runs either way.
          (root-cas r 1)
+         (drop-inherited r 48)
          (c-key-delete (ffi-read-u32 r 4))
          (c-free r)
          0))))
@@ -282,7 +368,7 @@
       (t 0)))
 
   ;; Increments both live tensor counters while maintaining a session-local freelist.
-  (def- install-tensor ((r int) (st int) (i i64) (generation i64) (data int) (dtype i64) (n i64) (bytes i64) (out int)) -> i64 !ffi
+  (def- install-tensor ((r int) (st int) (i i64) (generation i64) (data int) (dtype i64) (n i64) (bytes i64) (out int) (mt int) (external i64)) -> i64 !ffi
     (let* ((off (tensor-offset i)) (h (fx+ (fx* generation 32768) i))
            (free (ffi-read-i64 st 48)))
       (if (fx= free 0) (ffi-write-i64 st 40 (fx+ i 1))
@@ -292,6 +378,9 @@
       (ffi-write-ptr st (fx+ off 8) data)
       (ffi-write-i64 st (fx+ off 16) n)
       (ffi-write-i64 st (fx+ off 24) dtype)
+      (ffi-write-ptr st (fx+ off 32) 0)
+      (ffi-write-ptr st (fx+ off 40) mt)
+      (ffi-write-i64 st (fx+ off 48) external)
       (ffi-write-i64 st 24 (fx+ (ffi-read-i64 st 24) 1))
       (ffi-write-i64 st 32 (fx+ (ffi-read-i64 st 32) bytes))
       (ffi-write-u64 out 0 h)
@@ -306,7 +395,7 @@
           (if (= data 0) (status r -6)
             (progn
               (if (fx> bytes 0) (c-move data src bytes) 0)
-              (install-tensor r st i gen data dtype n bytes out)))))))
+              (install-tensor r st i gen data dtype n bytes out 0 0)))))))
 
   ;; Uploads one compact tensor; the caller's memory is not retained.
   (def- ffi-upload ((token int) (dtype i64) (src int) (n int) (out int)) -> i64 !ffi
@@ -356,18 +445,26 @@
     (with-session (r st token nil) (download r st h dst cap out t)))
 
   ;; Revokes the handle and returns its index to the freelist without reusing its generation.
-  (def- ffi-free ((token int) (h int)) -> i64 !ffi
+  ;; The result is an owned DLManagedTensor still owed its deleter, zero, or a negative status.
+  (def- free-locked ((token int) (h int)) -> int !ffi
     (with-session (r st token nil)
       (let ((off (lookup-tensor st h)))
         (if (fx= off 0) (status r -7)
-          (let ((bytes (fx* (ffi-read-i64 st (fx+ off 16)) (dtype-size (ffi-read-i64 st (fx+ off 24))))))
-            (c-free (ffi-read-ptr st (fx+ off 8)))
-            (ffi-write-ptr st (fx+ off 8) 0)
+          (let* ((bytes (tensor-bytes st off)) (mt (ffi-read-ptr st (fx+ off 40)))
+                 (external (ffi-read-i64 st (fx+ off 48))))
+            (if (fx= external 1) nil (release-owned st off bytes))
+            (ffi-memset (ffi-ptr-add st (fx+ off 8)) 0 56)
             (ffi-write-i64 st off (ffi-read-i64 st 48))
-            (ffi-write-i64 st 48 (fx/ (fx- off 64) 32))
+            (ffi-write-i64 st 48 (fx/ (fx- off 64) 64))
             (ffi-write-i64 st 24 (fx- (ffi-read-i64 st 24) 1))
             (ffi-write-i64 st 32 (fx- (ffi-read-i64 st 32) bytes))
-            0)))))
+            mt)))))
+
+  ;; Frees one tensor, then returns an imported descriptor to its owner outside the lock.
+  ;; Borrowed memory is never released, and a detached export keeps its buffer exactly as is.
+  (def- ffi-free ((token int) (h int)) -> i64 !ffi
+    (let ((done (free-locked token h)))
+      (cond ((and (fixnump done) (fx< done 0)) done) ((= done 0) 0) (t (run-managed-deleter done) 0))))
 
   ;; Reports live tensors and bytes even after SHUTDOWN, until destroy revokes the session.
   (def- ffi-stats ((token int) (handles int) (bytes int) (blobs int)) -> i64 !ffi
@@ -385,7 +482,7 @@
 
   ;; The CPU context keeps the configured cap but owns no idle device blocks.
   (def- ctx-set-pool-cap ((token int) (mb int)) -> i64 !ffi
-    (if (or (not (fixnump mb)) (fx> mb 16777216)) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+    (if (or (not (fixnump mb)) (fx> mb 16777216)) (fail-outside -1)
       (with-session (r st token nil) (ffi-write-u64 st 16 (fx* mb 1048576)) 0)))
 
   ;; Mirrors the legacy API's zeroed optional trim count, including failure paths.
@@ -395,7 +492,7 @@
 
   ;; Writes the seven native uint64_t RtDlPoolStats fields, in declaration order.
   (def- ctx-pool-stats ((token int) (out int)) -> i64 !ffi
-    (if (= out 0) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+    (if (= out 0) (fail-outside -1)
       (with-session (r st token t)
         (ffi-memset out 0 56)
         (ffi-write-u64 out 8 (ffi-read-u64 st 16))
@@ -403,11 +500,238 @@
 
   ;; A CPU context always reports the default stream (0).
   (def- dlpack-get-stream ((token int) (out int)) -> i64 !ffi
-    (if (= out 0) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+    (if (= out 0) (fail-outside -1)
       (with-session (r st token t) (ffi-write-u64 out 0 0) 0)))
 
   ;; Stream selection is a no-op on CPU, including the unsigned restore sentinel.
   (def- dlpack-set-stream ((token int) (_stream int)) -> i64 !ffi (with-session (r st token nil) 0))
+
+  ;; Legacy DLPack type code for one runtime dtype: int, uint, float, bfloat or bool.
+  (def- dl-code ((dtype i64)) -> i64
+    (cond
+      ((or (fx= dtype 2) (fx= dtype 4)) 0)
+      ((or (fx= dtype 0) (fx= dtype 1) (fx= dtype 7)) 2)
+      ((fx= dtype 8) 4)
+      ((fx= dtype 6) 6)
+      (t 1)))
+
+  ;; Runtime dtype of an imported descriptor, or -1. Only single-lane types exist here, so the
+  ;; lane count is part of the identity rather than a check of its own.
+  (def- dl-dtype ((mt int)) -> i64 !ffi
+    (let ((code (ffi-read-u8 mt 20))
+          (bits (ffi-read-u8 mt 21)))
+      (cond
+        ((not (fx= (ffi-read-u16 mt 22) 1)) -1)
+        ((and (fx= code 2) (fx= bits 32)) 0)
+        ((and (fx= code 2) (fx= bits 64)) 1)
+        ((and (fx= code 0) (fx= bits 32)) 2)
+        ((and (fx= code 1) (fx= bits 32)) 3)
+        ((and (fx= code 0) (fx= bits 64)) 4)
+        ((and (fx= code 1) (fx= bits 64)) 5)
+        ((and (fx= code 6) (fx= bits 8)) 6)
+        ((and (fx= code 2) (fx= bits 16)) 7)
+        ((and (fx= code 4) (fx= bits 16)) 8)
+        ((and (fx= code 1) (fx= bits 8)) 9)
+        (t -1))))
+
+  ;; One dimension of an export shape. NULL shape reaches here only for a scalar or for [numel].
+  (def- export-dim ((shape int) (n i64) (i i64)) -> int !ffi
+    (if (= shape 0) n (ffi-read-i64 shape (fx* i 8))))
+
+  ;; Product of an export shape, or -1 for a negative dimension or a product past int64. A zero
+  ;; dimension keeps the product at zero, so a huge neighbour is still the strides check's call.
+  (def- export-product ((shape int) (ndim i64) (n i64) (i i64) (prod int)) -> int !ffi
+    (if (fx>= i ndim) prod
+      (let ((d (export-dim shape n i)))
+        (if (or (< d 0) (> (* prod d) 9223372036854775807)) -1
+          (export-product shape ndim n (fx+ i 1) (* prod d))))))
+
+  ;; True when every compact row-major byte stride fits in int64, counted with max(dim, 1) as
+  ;; NumPy and PyTorch do. Only a shape with a zero dimension can fail this and still match numel.
+  (def- export-strides-fit? ((shape int) (n i64) (k i64) (stride int)) -> bool !ffi
+    (or (fx<= k 0)
+      (let* ((d (export-dim shape n k)) (f (if (> d 1) d 1)))
+        (and (<= (* stride f) 9223372036854775807)
+             (export-strides-fit? shape n (fx- k 1) (* stride f))))))
+
+  ;; Copies shape words to dst. The caller shape is read once, into registry scratch, and the
+  ;; descriptor later takes that same snapshot rather than trusting caller memory a second time.
+  (def- export-shape-copy ((dst int) (off i64) (shape int) (ndim i64) (n i64) (i i64)) -> nil !ffi
+    (if (fx>= i ndim) nil
+      (progn (ffi-write-i64 dst (fx+ off (fx* i 8)) (export-dim shape n i))
+        (export-shape-copy dst off shape ndim n (fx+ i 1)))))
+
+  ;; Makes the library permanent on the first export, since a deleter may run after dlclose.
+  ;; RTLD_NOW, RTLD_NOLOAD and RTLD_NODELETE are 2, 4 and 4096 on Linux, and the reference this
+  ;; takes is deliberately never closed. A library linked into a program simply has no name here.
+  (def- pin-library ((r int)) -> nil !ffi
+    (if (not (fx= (dl-pin-claim) 0)) nil
+      (let ((info (ffi-ptr-add r 568)))
+        (if (fx= (c-dladdr (dl-deleter-addr) info) 0) nil
+          (let ((name (ffi-read-ptr info 0)))
+            (if (or (= name 0) (fx= (ffi-read-u8 name 0) 0)) nil (c-dlopen name 4102))
+            nil)))))
+
+  ;; Builds the descriptor block and pin for a checked export. The block is the 64-byte
+  ;; DLManagedTensor, eight shape words and the pin, so one free in the deleter covers both.
+  (def- dlpack-export-alloc ((r int) (st int) (off i64) (ndim i64) (shape int) (out int)) -> i64 !ffi
+    (let* ((n (ffi-read-i64 st (fx+ off 16))) (dtype (ffi-read-i64 st (fx+ off 24)))
+           (elem (dtype-size dtype)) (block (c-calloc 1 136))
+           (pin (if (or (= block 0) (not (= (ffi-read-ptr st (fx+ off 32)) 0))) (ffi-read-ptr st (fx+ off 32))
+                  (c-calloc 1 24))))
+      (cond
+        ((= block 0) (status r -6))
+        ((= pin 0) (c-free block) (status r -6))
+        (t
+         ;; A new pin starts with the runtime's owner reference and learns its buffer at birth,
+         ;; because bridge buffers never move. A deleter therefore never reads half-written words.
+         (if (not (= (ffi-read-ptr st (fx+ off 32)) 0)) nil
+           (progn
+             (ffi-write-i64 pin 0 1)
+             (ffi-write-ptr pin 8 (ffi-read-ptr st (fx+ off 8)))
+             (ffi-write-i64 pin 16 (fx* n elem))
+             (ffi-write-ptr st (fx+ off 32) pin)))
+         (ffi-atomic-xadd-i64! pin 0 1)
+         (ffi-write-ptr block 0 (ffi-read-ptr st (fx+ off 8)))
+         (ffi-write-i32 block 8 1)
+         (ffi-write-i32 block 16 ndim)
+         (ffi-write-u8 block 20 (dl-code dtype))
+         (ffi-write-u8 block 21 (fx* elem 8))
+         (ffi-write-u16 block 22 1)
+         (ffi-write-ptr block 24 (if (fx> ndim 0) (ffi-ptr-add block 64) 0))
+         (ffi-write-ptr block 48 block)
+         (ffi-write-ptr block 56 (dl-deleter-addr))
+         (ffi-write-ptr block 128 pin)
+         (export-shape-copy block 64 shape ndim n 0)
+         (dl-live-add)
+         (pin-library r)
+         (ffi-write-ptr out 0 block)
+         0))))
+
+  ;; Checks one live tensor for export in C's order: external memory cannot go back out, then the
+  ;; shape, then the live-export cap, and only then the compact strides. An external tensor is
+  ;; refused before the caller shape is read at all.
+  (def- dlpack-export-slot ((r int) (st int) (off i64) (ndim i64) (caller int) (out int)) -> i64 !ffi
+    (if (fx= (ffi-read-i64 st (fx+ off 48)) 1) (status r -9)
+      (let* ((n (ffi-read-i64 st (fx+ off 16))) (pin (ffi-read-ptr st (fx+ off 32)))
+             (shape (ffi-ptr-add r 600))
+             (prod (progn (export-shape-copy r 600 caller ndim n 0)
+                     (export-product shape ndim n 0 1))))
+        (cond
+          ((< prod 0) (status r -1))
+          ((not (= prod n)) (status r -1))
+          ((and (not (= pin 0)) (>= (ffi-atomic-load-acq-i64 pin 0) 4294967294)) (status r -4))
+          ((not (export-strides-fit? shape n (fx- ndim 1) (dtype-size (ffi-read-i64 st (fx+ off 24))))) (status r -1))
+          (t (dlpack-export-alloc r st off ndim shape out))))))
+
+  ;; Exports a tensor zero-copy as a legacy DLManagedTensor that holds its own reference. Bad
+  ;; arguments fail before any session is looked at, and *out is cleared only once one is live.
+  (def- ffi-dlpack-export ((token int) (h int) (ndim i64) (shape int) (out int)) -> i64 !ffi
+    (if (or (= out 0) (fx< ndim 0) (fx> ndim 8) (and (= shape 0) (fx> ndim 1)))
+      (fail-outside -1)
+      (with-session (r st token nil)
+        (ffi-write-ptr out 0 0)
+        (let ((off (lookup-tensor st h)))
+          (if (fx= off 0) (status r -7) (dlpack-export-slot r st off ndim shape out))))))
+
+  ;; Product of an imported shape, or -1 for a negative dimension or a product past int64.
+  ;; Its caller has already checked ndim and the shape pointer, and computes it only once.
+  (def- import-product ((shape int) (ndim i64) (i i64) (prod int)) -> int !ffi
+    (if (fx>= i ndim) prod
+      (let ((d (ffi-read-i64 shape (fx* i 8))))
+        (if (or (< d 0) (> (* prod d) 9223372036854775807)) -1
+          (import-product shape ndim (fx+ i 1) (* prod d))))))
+
+  ;; True when given strides are compact row-major. A dimension of one may carry any stride,
+  ;; since nothing is ever stepped along it, and an empty tensor skips the check entirely.
+  (def- import-strides-ok? ((shape int) (strides int) (i i64) (step int)) -> bool !ffi
+    (or (fx< i 0)
+      (let ((d (ffi-read-i64 shape (fx* i 8))))
+        (and (or (= d 1) (= (ffi-read-i64 strides (fx* i 8)) step))
+             (import-strides-ok? shape strides (fx- i 1) (* step d))))))
+
+  ;; Checks rank, dtype, shape and strides in C's order, before any session is looked at, and
+  ;; hands back the dtype and count from that same snapshot. The rank is read unsigned, so a
+  ;; negative ndim arrives as a huge one and fails the same bound.
+  (def- import-check ((mt int)) -> (values i64 i64 int) !ffi
+    (let* ((ndim (ffi-read-u32 mt 16)) (shape (ffi-read-ptr mt 24)) (strides (ffi-read-ptr mt 32)))
+      (if (or (fx> ndim 8) (and (fx> ndim 0) (= shape 0))) (values -1 0 0)
+        (let ((dtype (dl-dtype mt)))
+          (if (fx< dtype 0) (values -8 0 0)
+            (let ((n (import-product shape ndim 0 1)))
+              (cond
+                ((< n 0) (values -1 0 0))
+                ((and (not (= strides 0)) (> n 0)
+                      (not (import-strides-ok? shape strides (fx- ndim 1) 1))) (values -9 0 0))
+                (t (values 0 dtype n)))))))))
+
+  ;; Installs a checked external buffer without copying it. Only a full table or an exhausted
+  ;; generation can still fail, and an owned descriptor is never deleted on that path.
+  (def- import-commit ((r int) (st int) (mt int) (take i64) (out int) (addr int) (dtype i64) (n i64) (bytes i64)) -> i64 !ffi
+    (let* ((free (ffi-read-i64 st 48)) (i (if (fx= free 0) (ffi-read-i64 st 40) free))
+           (gen (fx+ (ffi-read-i64 r 24) 1))
+           (owned (if (and (not (fx= take 0)) (not (= (ffi-read-ptr mt 56) 0))) mt 0)))
+      (if (or (fx>= i 32768) (fx>= gen 35184372088832)) (status r -6)
+        (install-tensor r st i gen addr dtype n bytes out owned 1))))
+
+  ;; Admits the data pointer of a checked descriptor. An empty buffer may sit anywhere, NULL
+  ;; included, while a live one must be aligned where it starts and must end by the last byte
+  ;; of the address space. C refuses a buffer ending at 2^64 itself, so this does too.
+  (def- import-admit ((r int) (st int) (mt int) (take i64) (out int) (dtype i64) (n int)) -> i64 !ffi
+    (let* ((elem (dtype-size dtype))
+           (base (ffi-read-ptr mt 0)) (addr (+ base (ffi-read-u64 mt 40))))
+      (cond
+        ((and (> n 0) (= base 0)) (status r -1))
+        ((>= addr 18446744073709551616) (status r -1))
+        ((and (> n 0) (not (= (mod addr elem) 0))) (status r -1))
+        ((> n (fx/ 68719476736 elem)) (status r -1))
+        ((and (> n 0) (> (+ addr (* n elem)) 18446744073709551615)) (status r -1))
+        ((fixnump n) (import-commit r st mt take out addr dtype n (fx* n elem)))
+        (t (status r -1)))))
+
+  ;; Imports a compact row-major CPU descriptor zero-copy, as a borrow or with ownership taken.
+  ;; *out_h is cleared once the session is live, the CPU device id is ignored as in C, and taking
+  ;; ownership of a descriptor with no deleter borrows it instead.
+  (def- dlpack-from-dlpack ((token int) (mt int) (take i64) (out int)) -> i64 !ffi
+    (if (or (= mt 0) (= out 0)) (fail-outside -1)
+      ;; Dtype and count come from the checked snapshot, never from caller memory read again.
+      (bind ((rc i64) (dtype i64) n) (import-check mt)
+        (if (not (fx= rc 0)) (fail-outside rc)
+          (with-session (r st token nil)
+            (ffi-write-u64 out 0 0)
+            (if (not (fx= (ffi-read-i32 mt 8) 1)) (status r -9)
+              (import-admit r st mt take out dtype n)))))))
+
+  ;; Wrapping a device buffer needs a CUDA session. NULL output and an unknown dtype fail first,
+  ;; before the session, and *out_h is cleared only once a live session refuses the device.
+  (def- dlpack-wrap-cuda ((token int) (dtype i64) (_dev int) (_n int) (out int)) -> i64 !ffi
+    (cond
+      ((= out 0) (fail-outside -1))
+      ((fx= (dtype-size dtype) 0) (fail-outside -8))
+      (t (with-session (r st token nil) (ffi-write-u64 out 0 0) (status r -9)))))
+
+  ;; Rebinding needs a live session and a live handle, and no CPU tensor is a rebindable external
+  ;; CUDA slot. An imported descriptor holding a deleter gets the same refusal as an owned one.
+  (def- dlpack-rebind-cuda ((token int) (h int) (_dev int) (_n int)) -> i64 !ffi
+    (with-session (r st token nil)
+      (if (fx= (lookup-tensor st h) 0) (status r -7) (status r -1))))
+
+  ;; No compiled plan can exist in this bridge, whose plan verbs fail closed, so a run reports an
+  ;; unknown plan. Argument counts are still bounded before the session, as in C.
+  (def- dlpack-plan-run-ptrs ((token int) (_plan int) (_stream int) (n-in i64) (_ins int) (n-out i64) (_outs int) (_flags i64)) -> i64 !ffi
+    (if (or (fx< n-in 0) (fx> n-in 4096) (fx< n-out 0) (fx> n-out 4096)) (fail-outside -1)
+      (with-session (r st token nil) (status r -1))))
+
+  ;; Plan telemetry reads a session even after SHUTDOWN, then reports the plan as unknown.
+  (def- dlpack-plan-stats ((token int) (_plan int) (out int)) -> i64 !ffi
+    (if (= out 0) (fail-outside -1) (with-session (r st token t) (status r -1))))
+
+  ;; Loading PTX needs CUDA. Bad arguments fail before the session, *out_kid is cleared once one
+  ;; is live, and the diagnostic says how this bridge was built rather than blaming a driver.
+  (def- dlpack-load-ptx ((token int) (name int) (bx i64) (by i64) (bz i64) (_smem i64) (ptx int) (len int) (out int)) -> i64 !ffi
+    (if (or (= name 0) (= ptx 0) (= len 0) (= out 0) (fx= bx 0) (fx= by 0) (fx= bz 0))
+      (fail-outside -1)
+      (with-session (r st token nil) (ffi-write-i32 out 0 0) (note r 14) -9)))
 
   ;; ABI versions are the published versions of the underlying C declarations.
   (def- abi-version () -> i64 1)
@@ -481,7 +805,7 @@
   ;; Framing errors below run before dispatch, so overflow truncates the original line.
   (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
     (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0))
-      (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+      (fail-outside -1)
       (with-session (r st token nil)
         (if (or (not (fixnump n)) (fx> n 16777216)) (emit-truncated r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
           (let* ((raw (if (= n 0) "" (ffi-read-str cmd n)))
@@ -515,4 +839,12 @@
   (export-c "alien_ml_dlpack_abi_version" abi-version () -> u32)
   (export-c "alien_ml_dlpack_get_stream" dlpack-get-stream ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_dlpack_set_stream" dlpack-set-stream ((st c-ptr) (stream u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_dlpack_export" ffi-dlpack-export ((st c-ptr) (h u64) (ndim i32) (shape c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_from_dlpack" dlpack-from-dlpack ((st c-ptr) (mt c-ptr) (take i32) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_wrap_cuda" dlpack-wrap-cuda ((st c-ptr) (dtype i32) (dev u64) (numel i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_rebind_cuda" dlpack-rebind-cuda ((st c-ptr) (h u64) (dev u64) (numel i64)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_plan_run_ptrs" dlpack-plan-run-ptrs ((st c-ptr) (plan i64) (stream u64) (n-in i32) (ins c-ptr) (n-out i32) (outs c-ptr) (flags u32)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_plan_stats" dlpack-plan-stats ((st c-ptr) (plan i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_plan_patch_stats" dlpack-plan-stats ((st c-ptr) (plan i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_load_ptx" dlpack-load-ptx ((st c-ptr) (name c-ptr) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (len u64) (out c-ptr)) -> i32 :on-error -12)
   (export-c "alien_ml_bridge_dispose" ffi-bridge-dispose () -> i32 :on-error -12))

@@ -312,7 +312,7 @@
     (let* ((storage (sh/path-join stage "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"))
            (storage-o (sh/path-join stage "bridge-storage.o"))
            (extra (if (sh/file-p storage)
-                    (progn (run! "compile bridge storage" (append common (list "--alien-s" "--allow-static-mut" "--hidden"
+                    (progn (run! "compile bridge storage" (append common (list "--alien-s" "--allow-static-mut" "--allow-extern-c" "--hidden"
                              "--out-obj" storage-o "--file" storage))) (list storage-o)) nil))
            (exports (sh/path-join stage "exports.map")))
       (write-file exports (cat "{ global: " (string-join (shared-exports) "; ") "; local: *; };\n"))

@@ -41,7 +41,7 @@
 (def- build-bridge ((wd str) (alien str) (target str) (flags (list str))) -> str !exec
   (let* ((base "ext/ml/rt_aln/bridge/libalien_ml_rt_") (so (sh/path-join wd "libalien_ml_rt.so")))
     (checked-output
-      (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--hidden"
+      (list alien (car flags) "--alien-s" "--target" target "--allow-static-mut" "--allow-extern-c" "--hidden"
             "--out-obj" (sh/path-join wd "ml_bridge_storage.o") "--file" (cat base "storage.aln")))
     (checked-output
       (cons alien (append flags
@@ -75,17 +75,21 @@
 (def- count-ml-symbols ((xs (list str)) (n i64)) -> i64
   (if (null xs) n (count-ml-symbols (cdr xs) (if (s/starts-with (car xs) "alien_ml_") (fx+ n 1) n))))
 
-;; Pins all 21 ML ABI names, the bridge's disposal entry point, and hidden storage helpers.
+;; Pins all 30 ML ABI names, the bridge's disposal entry point, and hidden storage helpers.
 (def- check-symbols ((nm str) (so str) (lib int)) -> nil (!ffi !io !exec)
   (let* ((all (collect-symbols (s/split-lines (checked-output (list nm "-D" "--defined-only" "-P" so))) nil))
          (expected '("ffi_abi_version" "ffi_create" "ffi_gpu_create" "ffi_destroy" "ffi_session_id" "ffi_live_state"
                       "ffi_gpu_is_cuda" "ffi_last_error" "ffi_upload" "ffi_download" "ffi_download_f32" "ffi_free"
                       "ffi_stats" "ctx_pool_stats" "ctx_set_pool_cap_mb" "ctx_trim_pool" "ffi_exec_cmd" "ffi_cuda_sync"
-                      "dlpack_abi_version" "dlpack_get_stream" "dlpack_set_stream" "bridge_dispose")))
+                      "dlpack_abi_version" "dlpack_get_stream" "dlpack_set_stream" "ffi_dlpack_export"
+                      "ffi_dlpack_stats" "dlpack_from_dlpack" "dlpack_wrap_cuda" "dlpack_rebind_cuda"
+                      "dlpack_plan_run_ptrs" "dlpack_plan_stats" "dlpack_plan_patch_stats" "dlpack_load_ptx"
+                      "bridge_dispose")))
     (check (and (fx= (count-ml-symbols all 0) (len expected))
                 (not (member "ml_bridge_root_load" all)) (not (member "ml_bridge_root_cas" all))
+                (not (member "ml_bridge_dl_deleter" all)) (not (member "ml_bridge_dl_stat" all))
                 (not (member "ml_bridge_message" all)) (has-symbols? expected all))
-      "21 core dynamic exports and one bridge lifecycle helper; storage symbols are hidden")
+      "30 core dynamic exports and one bridge lifecycle helper; storage symbols are hidden")
     (resolve-symbols lib expected)
     (print (cat "Defined dynamic symbols: " (str (len all))))
     nil))
@@ -368,6 +372,8 @@
     ((eq mode 'no-memory) (fallback-status lib buf t))
     ((eq mode 'names) (inherited-name-status lib st))
     ((eq mode 'first-name) (first-name-status lib buf))
+    ((eq mode 'dl-stats-cold) (dl-stats-cold-status lib buf nil))
+    ((eq mode 'dl-stats-keys) (dl-stats-cold-status lib buf t))
     (t (fork-child-status lib st buf (eq mode 'live)))))
 
 ;; Fork only with the DSO quiescent. Reap the child and require a normal zero exit, not a signal.
@@ -842,8 +848,1293 @@
     (let ((joined (c-thread-join (ffi-read-u64 arg 16) (ffi-ptr-add arg 24))))
       (join-namers (ffi-ptr-add arg 128) (fx- left 1) (and (fx= joined 0) (= (ffi-read-ptr arg 24) 1) ok)))))
 
+;; Short wrappers for the DLPack entries, whose exact signatures run throughout the checks below.
+(def- dl-export ((lib int) (st int) (h int) (ndim i64) (shape int) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 i32 c-ptr c-ptr) -> i32) (sym lib "alien_ml_ffi_dlpack_export") st h ndim shape out))
+
+;; Imports one descriptor with or without ownership.
+(def- dl-import ((lib int) (st int) (mt int) (take i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr) -> i32) (sym lib "alien_ml_dlpack_from_dlpack") st mt take out))
+
+;; Uploads one compact tensor.
+(def- dl-upload ((lib int) (st int) (dtype i64) (src int) (n i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_ffi_upload") st dtype src n out))
+
+;; Frees one tensor handle.
+(def- dl-free ((lib int) (st int) (h int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> i32) (sym lib "alien_ml_ffi_free") st h))
+
+;; True when process-wide accounting reads exactly so. The cell holds its three int64 outputs.
+(def- dl-stats? ((lib int) (cell int) (live i64) (detached i64) (bytes i64)) -> bool !ffi
+  (ffi-memset cell 255 24)
+  (and (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (sym lib "alien_ml_ffi_dlpack_stats")
+              cell (ffi-ptr-add cell 8) (ffi-ptr-add cell 16)) 0)
+       (fx= (ffi-read-i64-fx cell 0) live) (fx= (ffi-read-i64-fx cell 8) detached)
+       (fx= (ffi-read-i64-fx cell 16) bytes)))
+
+;; Calls a descriptor's own deleter, exactly as a legacy DLPack consumer would.
+(def- dl-delete ((mt int)) -> nil !ffi
+  (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr mt 56) mt)
+  nil)
+
+;; Context for the test deleter: count, library, session, reenter flag, then upload cells.
+;; Mode 1 uploads from inside the deleter, which deadlocks at once if a bridge lock is held.
+(def- dl-test-deleter ((mt int)) -> nil !ffi
+  (let ((ctx (ffi-read-ptr mt 48)))
+    (ffi-write-i64 ctx 0 (fx+ (ffi-read-i64-fx ctx 0) 1))
+    (if (fx= (ffi-read-i64-fx ctx 24) 0) nil
+      (ffi-write-i64 ctx 48 (dl-upload (ffi-read-ptr ctx 8) (ffi-read-ptr ctx 16) 0 (ffi-ptr-add ctx 32) 1
+                              (ffi-ptr-add ctx 40))))
+    nil))
+
+(export-c "p1_bridge_dl_deleter" dl-test-deleter ((mt c-ptr)) -> void)
+
+;; Runs a plan with no plan, stream or flags, which is all a CPU bridge can be asked for.
+(def- dl-plan-run ((lib int) (st int) (n-in i64) (ins int) (n-out i64) (outs int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+    (sym lib "alien_ml_dlpack_plan_run_ptrs") st 0 0 n-in ins n-out outs 0))
+
+;; Loads PTX with pointer arguments throughout, so NULL rows need no second signature.
+(def- dl-load-ptx ((lib int) (st int) (name int) (bx i64) (by i64) (bz i64) (ptx int) (len i64) (out int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u32 u32 u32 u32 c-ptr u64 c-ptr) -> i32)
+    (sym lib "alien_ml_dlpack_load_ptx") st name bx by bz 0 ptx len out))
+
+;; Accounting before anything has touched the library. The counters start poisoned, so a
+;; hosted entry that cannot attach its runtime can't hide behind a default zero result, and
+;; each NULL position gets its own call.
+(def- dl-stats-cold-status ((lib int) (buf int) (keys bool)) -> i64 !ffi
+  (let ((stats-fn (sym lib "alien_ml_ffi_dlpack_stats")) (shutdown (sym lib "alien_lib_shutdown")))
+    (cond
+      ((and keys (not (exhaust-keys? (ffi-ptr-add buf 32) 4096))) 31)
+      (t
+       (ffi-memset buf 255 24)
+       (cond
+         ((not (and (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) stats-fn
+                           buf (ffi-ptr-add buf 8) (ffi-ptr-add buf 16)) 0)
+                    (fx= (ffi-read-i64-fx buf 0) 0) (fx= (ffi-read-i64-fx buf 8) 0)
+                    (fx= (ffi-read-i64-fx buf 16) 0))) 32)
+         ((not (and (progn (ffi-memset buf 255 24)
+                      (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) stats-fn 0 0 0) 0))
+                    (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) stats-fn buf 0 0) 0)
+                    (fx= (ffi-read-i64-fx buf 0) 0)
+                    (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) stats-fn 0 (ffi-ptr-add buf 8) 0) 0)
+                    (fx= (ffi-read-i64-fx buf 8) 0)
+                    (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) stats-fn 0 0 (ffi-ptr-add buf 16)) 0)
+                    (fx= (ffi-read-i64-fx buf 16) 0))) 33)
+         ;; Nothing attached, so shutdown needs no detach first and still succeeds.
+         ((and (not keys) (not (fx= (call-c-fn (c-fn () -> i32) shutdown) 0))) 34)
+         (t 0))))))
+
+;; Fills a fresh imported descriptor: CPU f32 [2, 2] over src, compact, with the counting deleter.
+;; The device id is 7 on purpose, since C ignores it for CPU tensors.
+(def- dl-descriptor ((mt int) (shape int) (src int) (ctx int) (deleter int)) -> nil !ffi
+  (ffi-memset mt 0 64)
+  (ffi-memset shape 0 64)
+  (ffi-write-ptr mt 0 src)
+  (ffi-write-i32 mt 8 1)
+  (ffi-write-i32 mt 12 7)
+  (ffi-write-i32 mt 16 2)
+  (ffi-write-u8 mt 20 2)
+  (ffi-write-u8 mt 21 32)
+  (ffi-write-u16 mt 22 1)
+  (ffi-write-ptr mt 24 shape)
+  (ffi-write-i64 shape 0 2)
+  (ffi-write-i64 shape 8 2)
+  (ffi-write-ptr mt 48 ctx)
+  (ffi-write-ptr mt 56 deleter)
+  nil)
+
+;; Argument checks that C runs before any session, plus accounting with nothing live at all.
+;; Output cells keep their canary through every one of these refusals.
+(def- check-dlpack-precedence ((lib int) (mem int)) -> nil (!ffi !io)
+  (let ((out mem) (shape (ffi-ptr-add mem 16)) (mt (ffi-ptr-add mem 272)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-u64 out 0 424242)
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+    (check (and (dl-stats? lib cell 0 0 0) (equal (last-error lib) "ERR_CLOSED session is not live")
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (sym lib "alien_ml_ffi_dlpack_stats") 0 0 0) 0))
+      "DLPack stats always succeed, take NULLs, and leave the diagnostic alone")
+    (check (and (fx= (dl-export lib 1 0 1 0 0) -1) (equal (last-error lib) "ERR_INVALID_ARG invalid argument")
+                (fx= (dl-export lib 1 0 9 0 out) -1) (fx= (dl-export lib 1 0 -1 0 out) -1)
+                (fx= (dl-export lib 1 0 2 0 out) -1) (= (ffi-read-u64 out 0) 424242)
+                (fx= (dl-export lib 1 0 1 0 out) -3) (= (ffi-read-u64 out 0) 424242)
+                (equal (last-error lib) "ERR_CLOSED session is not live"))
+      "export rejects bad rank and NULLs before the session, and touches no output for a closed one")
+    (ffi-memset shape 0 80)
+    (ffi-write-i64 shape 0 1) (ffi-write-i64 shape 8 1) (ffi-write-i64 shape 16 1) (ffi-write-i64 shape 24 1)
+    (ffi-write-i64 shape 32 1) (ffi-write-i64 shape 40 1) (ffi-write-i64 shape 48 1) (ffi-write-i64 shape 56 1)
+    (ffi-write-i64 shape 64 1)
+    (check (and (fx= (dl-export lib 1 0 9 shape out) -1) (= (ffi-read-u64 out 0) 424242)
+                (equal (last-error lib) "ERR_INVALID_ARG invalid argument"))
+      "rank 9 fails on its own even with a real nine-element shape, before the session")
+    (check (and (fx= (dl-import lib 1 0 0 out) -1) (fx= (dl-import lib 1 mt 0 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_wrap_cuda") 1 99 0 1 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_wrap_cuda") 1 99 0 1 out) -8)
+                (equal (last-error lib) "ERR_BAD_DTYPE unknown or mismatched dtype")
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "alien_ml_dlpack_get_stream") 1 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_stats") 1 0 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_run_ptrs") 1 0 0 4097 0 0 0 0) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_run_ptrs") 1 0 0 0 0 -1 0 0) -1)
+                (= (ffi-read-u64 out 0) 424242))
+      "import, wrap, stream and plan arguments fail before the session, in C's order")))
+
+;; One dtype out and back: the export names it in legacy terms, and the same words import again.
+(def- check-dl-dtype ((lib int) (st int) (mem int) (dtype i64) (code i64) (bits i64)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)))
+    (ffi-memset src 0 16)
+    (check (fx= (dl-upload lib st dtype src 3 out) 0) (cat "DLPack dtype setup " (str dtype)))
+    (let ((h (ffi-read-u64 out 0)))
+      (check (fx= (dl-export lib st h 1 0 out) 0) (cat "DLPack export of dtype " (str dtype)))
+      (let ((d (ffi-read-ptr out 0)))
+        (check (and (fx= (ffi-read-u8 d 20) code) (fx= (ffi-read-u8 d 21) bits) (fx= (ffi-read-u16 d 22) 1))
+          (cat "DLPack dtype " (str dtype) " is code " (str code) " with " (str bits) " bits"))
+        (dl-delete d))
+      (dl-free lib st h))
+    (dl-descriptor mt shape src ctx 0)
+    (ffi-write-u8 mt 20 code)
+    (ffi-write-u8 mt 21 bits)
+    (ffi-write-i32 mt 16 1)
+    (ffi-write-i64 shape 0 3)
+    (check (and (fx= (dl-import lib st mt 0 out) 0)
+                (stats lib st (ffi-ptr-add mem 400) 1 (fx* 3 (fx/ bits 8)))
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      (cat "DLPack import of dtype " (str dtype) " keeps its width"))))
+
+;; Export layout, sharing, rank limits, and every shape refusal on both sides of its bound.
+(def- check-dlpack-export ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (dst (ffi-ptr-add mem 208))
+         (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 1.5) (ffi-write-f32 src 4 -2.25) (ffi-write-f32 src 8 3.0) (ffi-write-f32 src 12 4.5)
+    (check (fx= (dl-upload lib st 0 src 4 out) 0) "DLPack export setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+      (check (and (fx= (dl-export lib st h 1 0 out) 0) (equal (last-error lib) "")) "NULL shape exports [numel] and clears the diagnostic")
+      (let ((d (ffi-read-ptr out 0)))
+        (check (and (not (= (ffi-read-ptr d 0) 0)) (fx= (ffi-read-i32 d 8) 1) (fx= (ffi-read-i32 d 12) 0)
+                    (fx= (ffi-read-i32 d 16) 1) (fx= (ffi-read-u8 d 20) 2) (fx= (ffi-read-u8 d 21) 32)
+                    (fx= (ffi-read-u16 d 22) 1) (= (ffi-read-i64 (ffi-read-ptr d 24) 0) 4)
+                    (= (ffi-read-ptr d 32) 0) (= (ffi-read-u64 d 40) 0) (= (ffi-read-ptr d 48) d)
+                    (not (= (ffi-read-ptr d 56) 0)) (f64= (ffi-read-f32 (ffi-read-ptr d 0) 4) -2.25))
+          "the descriptor has the exact legacy layout, compact strides and its own deleter")
+        (ffi-write-f32 (ffi-read-ptr d 0) 0 9.5)
+        (check (and (dl-stats? lib cell 1 0 0)
+                    (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                           (sym lib "alien_ml_ffi_download") st h dst 16 out) 0)
+                    (f64= (ffi-read-f32 dst 0) 9.5))
+          "while the handle lives, the consumer and the runtime share the memory")
+        (dl-delete d))
+      (ffi-memset shape 0 64)
+      (ffi-write-i64 shape 0 2) (ffi-write-i64 shape 8 2)
+      (check (fx= (dl-export lib st h 2 shape out) 0) "a [2, 2] export succeeds")
+      (let ((d (ffi-read-ptr out 0)))
+        (check (and (= (ffi-read-i64 (ffi-read-ptr d 24) 0) 2) (= (ffi-read-i64 (ffi-read-ptr d 24) 8) 2)
+                    (dl-stats? lib cell 1 0 0)) "the descriptor owns a copy of the shape")
+        (ffi-write-i64 shape 0 99)
+        (check (= (ffi-read-i64 (ffi-read-ptr d 24) 0) 2) "later caller writes cannot reach the exported shape")
+        (dl-delete d))
+      (ffi-memset shape 0 64)
+      (ffi-write-i64 shape 0 1) (ffi-write-i64 shape 8 1) (ffi-write-i64 shape 16 1) (ffi-write-i64 shape 24 1)
+      (ffi-write-i64 shape 32 1) (ffi-write-i64 shape 40 1) (ffi-write-i64 shape 48 2) (ffi-write-i64 shape 56 2)
+      (check (fx= (dl-export lib st h 8 shape out) 0) "rank 8 exports")
+      (dl-delete (ffi-read-ptr out 0))
+      (ffi-write-i64 shape 0 3)
+      (check (and (fx= (dl-export lib st h 1 shape out) -1) (= (ffi-read-ptr out 0) 0)
+                  (equal (last-error lib) "ERR_INVALID_ARG invalid argument"))
+        "a shape that does not match numel clears the output and fails")
+      (ffi-write-i64 shape 0 -4)
+      (check (fx= (dl-export lib st h 1 shape out) -1) "a negative dimension fails")
+      (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 4)
+      (check (fx= (dl-export lib st h 2 shape out) -1) "a shape product past int64 fails")
+      (check (and (fx= (dl-export lib st 0 1 0 out) -7) (fx= (dl-export lib st (+ h 32768) 1 0 out) -7)
+                  (equal (last-error lib) "ERR_STALE_HANDLE stale handle") (dl-stats? lib cell 0 0 0))
+        "unknown and stale-generation handles export nothing")
+      (dl-free lib st h)
+      (check (fx= (dl-export lib st h 1 0 out) -7) "a freed handle stays stale"))
+    (check (fx= (dl-upload lib st 2 src 1 out) 0) "scalar setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (fx= (dl-export lib st h 0 0 out) 0) "a scalar exports")
+      (let ((d (ffi-read-ptr out 0)))
+        (check (and (fx= (ffi-read-i32 d 16) 0) (= (ffi-read-ptr d 24) 0)) "a scalar carries no shape pointer")
+        (dl-delete d))
+      (dl-free lib st h))
+    (check (fx= (dl-upload lib st 0 0 0 out) 0) "empty setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-write-i64 shape 0 0) (ffi-write-i64 shape 8 1152921504606846976)
+      (check (fx= (dl-export lib st h 2 shape out) 0) "an empty shape whose strides fit exports")
+      (let ((d (ffi-read-ptr out 0)))
+        (check (not (= (ffi-read-ptr d 0) 0)) "an empty tensor still yields a non-NULL pointer")
+        (dl-delete d))
+      (ffi-write-i64 shape 8 4611686018427387904)
+      (check (fx= (dl-export lib st h 2 shape out) -1) "compact strides past int64 fail, zero dimension or not")
+      (dl-free lib st h))))
+
+;; The exact edges of an export shape, and the live-export cap that sits between the shape
+;; check and the strides check. A zero dimension late in the shape makes the product edges
+;; observable, since the buffer itself stays empty either way.
+(def- check-dlpack-export-bounds ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 1.0)
+    (check (fx= (dl-upload lib st 0 src 1 out) 0) "export bound setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-memset shape 0 80)
+      (ffi-write-i64 shape 0 1) (ffi-write-i64 shape 8 1) (ffi-write-i64 shape 16 1) (ffi-write-i64 shape 24 1)
+      (ffi-write-i64 shape 32 1) (ffi-write-i64 shape 40 1) (ffi-write-i64 shape 48 1) (ffi-write-i64 shape 56 1)
+      (ffi-write-i64 shape 64 1)
+      (ffi-write-u64 out 0 424242)
+      (check (and (fx= (dl-export lib st h 9 shape out) -1) (= (ffi-read-u64 out 0) 424242)
+                  (dl-stats? lib cell 0 0 0))
+        "a live rank 9 export with a matching nine-element shape still fails, and counts nothing")
+      (dl-free lib st h))
+    (check (fx= (dl-upload lib st 0 0 0 out) 0) "empty export bound setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 4) (ffi-write-i64 shape 16 0)
+      (check (fx= (dl-export lib st h 3 shape out) -1)
+        "a prefix product past int64 fails even though a later zero would erase it")
+      (ffi-write-i64 shape 0 9223372036854775807) (ffi-write-i64 shape 8 0)
+      (check (fx= (dl-export lib st h 2 shape out) 0) "a prefix product of exactly 2^63-1 still exports")
+      (let ((d (ffi-read-ptr out 0)))
+        (check (= (ffi-read-i64 (ffi-read-ptr d 24) 0) 9223372036854775807)
+          "the 2^63-1 dimension reaches the descriptor unchanged")
+        (dl-delete d))
+      (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 2) (ffi-write-i64 shape 16 0)
+      (check (fx= (dl-export lib st h 3 shape out) -1) "a prefix product of exactly 2^63 fails")
+      (ffi-write-i64 shape 0 0) (ffi-write-i64 shape 8 4611686018427387904) (ffi-write-i64 shape 16 0)
+      (check (fx= (dl-export lib st h 3 shape out) -1)
+        "a trailing zero counts as one for the strides, so it cannot zero them out")
+      ;; The pin sits past the descriptor's shape. Writing its count directly is the only way
+      ;; to reach a cap that no test could export its way to.
+      (ffi-write-i64 shape 0 0)
+      (check (fx= (dl-export lib st h 1 shape out) 0) "an empty export to take to the cap")
+      (let* ((d (ffi-read-ptr out 0)) (pin (ffi-read-ptr d 128)))
+        (check (and (not (= pin 0)) (= (ffi-read-i64 pin 0) 2)) "the owner and one export hold the pin")
+        (ffi-write-i64 pin 0 4294967293)
+        (check (fx= (dl-export lib st h 1 shape out) 0) "one reference below the cap still exports")
+        (dl-delete (ffi-read-ptr out 0))
+        (ffi-write-i64 pin 0 4294967294)
+        (check (and (fx= (dl-export lib st h 1 shape out) -4)
+                    (equal (last-error lib) "ERR_TOO_LARGE output buffer is too small"))
+          "the live-export cap refuses at exactly 2^32-2 references")
+        (ffi-write-i64 shape 0 0) (ffi-write-i64 shape 8 4611686018427387904)
+        (check (fx= (dl-export lib st h 2 shape out) -4)
+          "the cap speaks before strides that would also overflow")
+        (ffi-write-i64 shape 0 1)
+        (check (fx= (dl-export lib st h 1 shape out) -1)
+          "a shape that misses numel still speaks before the cap")
+        (ffi-write-i64 pin 0 2)
+        (dl-delete d)
+        (check (dl-stats? lib cell 0 0 0) "restoring the count lets the descriptor go cleanly"))
+      (dl-free lib st h))
+    (check (fx= (dl-upload lib st 9 0 0 out) 0) "stride bound setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-write-i64 shape 0 0) (ffi-write-i64 shape 8 9223372036854775807)
+      (check (fx= (dl-export lib st h 2 shape out) 0) "a byte stride of exactly 2^63-1 still exports")
+      (dl-delete (ffi-read-ptr out 0))
+      (ffi-write-i64 shape 8 4611686018427387904) (ffi-write-i64 shape 16 2)
+      (check (and (fx= (dl-export lib st h 3 shape out) -1) (dl-stats? lib cell 0 0 0))
+        "a byte stride of exactly 2^63 fails")
+      (dl-free lib st h))))
+
+;; Drains the C heap at one size, and then at every smaller size a pin could still use.
+(def- drain-size? ((n i64) (left i64)) -> bool !ffi
+  (and (fx> left 0) (or (= (c-calloc 1 n) 0) (drain-size? n (fx- left 1)))))
+
+;; The child leaves itself exactly one descriptor block. The pin allocation behind it then
+;; fails, which is the branch a plain exhausted heap never reaches, since there the
+;; descriptor itself already fails.
+(def- dl-pin-oom-child ((lib int) (mem int)) -> i64 !ffi
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)) (st (open-cpu lib)))
+    (cond
+      ((= st 0) 41)
+      ((not (fx= (dl-upload lib st 0 src 1 out) 0)) 42)
+      (t
+       (let* ((h (ffi-read-u64 out 0)) (target (c-calloc 1 136)) (guard (c-calloc 1 136)))
+         (cond
+           ((or (= target 0) (= guard 0)) 43)
+           ((not (and (exhaust-heap? (ffi-ptr-add mem 448)) (drain-size? 64 10000000)
+                      (drain-size? 32 10000000) (drain-size? 16 10000000) (drain-size? 1 10000000))) 44)
+           (t
+            (c-free target)
+            (let ((rc (dl-export lib st h 1 0 out)))
+              (cond
+                ((not (and (fx= rc -6) (= (ffi-read-ptr out 0) 0) (dl-stats? lib cell 0 0 0))) 45)
+                ;; The descriptor came back exactly once: its block is free to allocate again,
+                ;; and a second free would have tripped the allocator on the way through.
+                ((not (= (c-calloc 1 136) target)) 46)
+                ((not (equal (last-error lib) "ERR_OOM allocation failed or tensor table is full")) 47)
+                (t 0))))))))))
+
+;; Memcheck can't exhaust a heap this way, so only native runs take the pin allocation down.
+(def- check-dlpack-pin-oom ((lib int) (mem int)) -> nil (!ffi !io !fs-ro)
+  (if (under-memcheck?)
+    (print "[NOTE] native runs only: a pin allocation that fails behind a live descriptor")
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (c-exit (progn (c-alarm 30) (dl-pin-oom-child lib mem)))
+        (progn
+          (check (fx> pid 0) "fork: pin OOM child")
+          (check (fx= (c-waitpid pid mem 0) pid) "waitpid: pin OOM child")
+          (check (fx= (ffi-read-i32 mem 0) 0)
+            (cat "a pin allocation failure reports OOM, counts nothing, and frees the descriptor once; status "
+                 (str (ffi-read-i32 mem 0)))))))))
+
+;; 500 export and deleter cycles leave no descriptor, pin or slot behind.
+(def- dl-cycles ((lib int) (st int) (h int) (out int) (left i64)) -> bool !ffi
+  (or (fx= left 0)
+    (and (fx= (dl-export lib st h 1 0 out) 0)
+         (progn (dl-delete (ffi-read-ptr out 0)) (dl-cycles lib st h out (fx- left 1))))))
+
+;; Pins, detachment and reuse. The last deleter of a detached buffer is the one that frees it.
+(def- check-dlpack-lifetime ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (out2 (ffi-ptr-add mem 8)) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 1.25) (ffi-write-f32 src 4 2.5) (ffi-write-f32 src 8 5.0) (ffi-write-f32 src 12 10.0)
+    (check (fx= (dl-upload lib st 0 src 4 out) 0) "lifetime setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (and (dl-cycles lib st h out 500) (dl-stats? lib cell 0 0 0) (stats lib st cell 1 16))
+        "500 export and deleter cycles leak no descriptor and grow no slot")
+      (check (and (fx= (dl-export lib st h 1 0 out) 0) (fx= (dl-export lib st h 1 0 out2) 0)) "two exports of one tensor")
+      (let* ((a (ffi-read-ptr out 0)) (b (ffi-read-ptr out2 0)) (data (ffi-read-ptr a 0)) (deleter (ffi-read-ptr a 56)))
+        (check (and (not (= a b)) (= (ffi-read-ptr b 0) data) (dl-stats? lib cell 2 0 0)
+                    (fx= (dl-free lib st h) 0) (dl-stats? lib cell 2 1 16)
+                    (f64= (ffi-read-f32 data 12) 10.0) (stats lib st cell 0 0))
+          "freeing the handle detaches the buffer for both exports, with its exact bytes")
+        (check (fx= (dl-upload lib st 0 src 4 out) 0) "the freed slot takes a new tensor")
+        (let ((fresh (ffi-read-u64 out 0)))
+          (check (and (not (= fresh h)) (fx= (dl-export lib st fresh 1 0 out) 0)
+                      (not (= (ffi-read-ptr (ffi-read-ptr out 0) 0) data)))
+            "a detached buffer is never handed to another tensor")
+          (dl-delete (ffi-read-ptr out 0))
+          (dl-free lib st fresh))
+        (dl-delete a)
+        (check (and (dl-stats? lib cell 1 1 16) (f64= (ffi-read-f32 data 0) 1.25))
+          "one deleter leaves the other export's buffer exactly as it was")
+        (call-c-fn (c-fn (c-ptr) -> void) deleter 0)
+        (check (dl-stats? lib cell 1 1 16) "the deleter accepts NULL")
+        (dl-delete b)
+        (check (dl-stats? lib cell 0 0 0) "the last deleter releases the detached buffer")))))
+
+;; Borrowed and owned imports, byte offsets, and a deleter that calls straight back in.
+(def- check-dlpack-import ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (dst (ffi-ptr-add mem 208))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (deleter (sym worker "p1_bridge_dl_deleter")))
+    (ffi-memset ctx 0 64)
+    (ffi-write-ptr ctx 8 lib)
+    (ffi-write-ptr ctx 16 st)
+    (ffi-write-f32 src 0 1.5) (ffi-write-f32 src 4 -2.25) (ffi-write-f32 src 8 3.0) (ffi-write-f32 src 12 4.5)
+    (dl-descriptor mt shape src ctx deleter)
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (equal (last-error lib) "")
+                (stats lib st cell 1 16)) "a borrow succeeds, ignores the CPU device id, and clears the diagnostic")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-write-f32 src 0 8.5)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download") st h dst 16 out) 0)
+                  (f64= (ffi-read-f32 dst 0) 8.5) (f64= (ffi-read-f32 dst 12) 4.5))
+        "a borrow is zero-copy, so later caller writes are visible")
+      (check (and (fx= (dl-export lib st h 1 1 out) -9)
+                  (equal (last-error lib) "ERR_UNSUPPORTED backend unavailable in this bridge")
+                  (fx= (call-c-fn (c-fn (c-ptr u64 u64 i64) -> i32)
+                         (sym lib "alien_ml_dlpack_rebind_cuda") st h 0 1) -1))
+        "external memory cannot go back out, and no CPU tensor rebinds")
+      (check (and (fx= (dl-free lib st h) 0) (fx= (ffi-read-i64-fx ctx 0) 0) (f64= (ffi-read-f32 src 0) 8.5))
+        "freeing a borrow never calls its deleter and never releases the memory"))
+    (ffi-write-u64 mt 40 4)
+    (ffi-write-i32 mt 16 1)
+    (ffi-write-i64 shape 0 3)
+    (check (fx= (dl-import lib st mt 0 out) 0) "a byte offset imports")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr u64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download") st h dst 12 out) 0)
+                  (f64= (ffi-read-f32 dst 0) -2.25) (fx= (dl-free lib st h) 0))
+        "the offset moves the view, not the data"))
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-f32 (ffi-ptr-add ctx 32) 0 6.25)
+    (ffi-write-i64 ctx 24 1)
+    (c-alarm 30)
+    (check (fx= (dl-import lib st mt -1 out) 0) "any nonzero take flag takes ownership")
+    (check (and (fx= (dl-free lib st (ffi-read-u64 out 0)) 0) (fx= (ffi-read-i64-fx ctx 0) 1)
+                (fx= (ffi-read-i64-fx ctx 48) 0) (stats lib st cell 1 4))
+      "the deleter runs once, after the lock comes off, and its own upload lands")
+    (c-alarm 0)
+    (ffi-write-i64 ctx 24 0)
+    (check (fx= (dl-free lib st (ffi-read-u64 (ffi-ptr-add ctx 40) 0)) 0) "the deleter's tensor frees normally")
+    (dl-descriptor mt shape src ctx 0)
+    (check (and (fx= (dl-import lib st mt 1 out) 0) (fx= (dl-free lib st (ffi-read-u64 out 0)) 0)
+                (fx= (ffi-read-i64-fx ctx 0) 1))
+      "taking ownership with no deleter borrows instead")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 0)
+    (ffi-write-ptr mt 24 0)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 4)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0)) "a scalar descriptor imports as one element")))
+
+;; Every imported descriptor refusal, each paired with the nearest shape that still works.
+(def- check-dlpack-import-errors ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (strides (ffi-ptr-add mem 80)) (src (ffi-ptr-add mem 144))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (deleter (sym worker "p1_bridge_dl_deleter")))
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-u8 mt 21 24)
+    (check (and (fx= (dl-import lib 1 mt 1 out) -8) (fx= (ffi-read-i64-fx ctx 0) 1))
+      "an unknown dtype fails before the session, and an error never deletes the descriptor")
+    (ffi-write-u8 mt 21 32) (ffi-write-u16 mt 22 2)
+    (check (fx= (dl-import lib st mt 1 out) -8) "two lanes are not a runtime dtype")
+    (ffi-write-u16 mt 22 1) (ffi-write-i32 mt 16 9)
+    (check (fx= (dl-import lib st mt 1 out) -1) "rank 9 fails")
+    (ffi-write-i32 mt 16 -1)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a negative rank reads as a huge one and fails")
+    (ffi-write-i32 mt 16 2) (ffi-write-ptr mt 24 0)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a ranked descriptor needs its shape")
+    (ffi-write-i32 mt 16 1)
+    (check (fx= (dl-import lib st mt 1 out) -1)
+      "rank 1 is ranked too, so its NULL shape fails rather than reading through it")
+    (ffi-write-i32 mt 16 2) (ffi-write-ptr mt 24 shape) (ffi-write-i64 shape 0 -2)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a negative dimension fails")
+    (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 4)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a shape product past int64 fails")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i64 strides 0 3) (ffi-write-i64 strides 8 1) (ffi-write-ptr mt 32 strides)
+    (check (and (fx= (dl-import lib st mt 1 out) -9)
+                (equal (last-error lib) "ERR_UNSUPPORTED backend unavailable in this bridge"))
+      "non-contiguous strides fail closed")
+    (ffi-write-i64 strides 0 2)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "explicit compact strides import")
+    (ffi-write-i64 shape 0 1) (ffi-write-i64 shape 8 4) (ffi-write-i64 strides 0 999) (ffi-write-i64 strides 8 1)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "a dimension of one may carry any stride")
+    (ffi-write-i64 shape 0 0) (ffi-write-i64 strides 0 999) (ffi-write-i64 strides 8 999)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 0)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0)) "an empty tensor skips the stride check")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 8 2)
+    (ffi-write-u64 out 0 424242)
+    (check (and (fx= (dl-import lib st mt 1 out) -9) (= (ffi-read-u64 out 0) 0) (fx= (ffi-read-i64-fx ctx 0) 1))
+      "a CUDA descriptor clears the output, fails, and stays the caller's")
+    (ffi-write-i32 mt 8 5)
+    (check (fx= (dl-import lib st mt 1 out) -9) "an unknown device fails the same way")
+    (ffi-write-i32 mt 8 1) (ffi-write-ptr mt 0 0)
+    (check (fx= (dl-import lib st mt 1 out) -1) "NULL data with elements fails")
+    (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 0) (ffi-write-u64 mt 40 8)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "an empty buffer may sit anywhere, NULL and offset included")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-ptr mt 0 (ffi-ptr-add src 1))
+    (check (fx= (dl-import lib st mt 1 out) -1) "misaligned data fails")
+    (ffi-write-ptr mt 0 src) (ffi-write-u64 mt 40 18446744073709551612)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a byte offset that wraps the address space fails")
+    (ffi-write-u64 mt 40 0) (ffi-write-ptr mt 0 18446744073709551608) (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 4)
+    (check (fx= (dl-import lib st mt 1 out) -1) "a buffer that runs past the address space fails")
+    (ffi-write-ptr mt 0 src) (ffi-write-i64 shape 0 17179869185)
+    (check (fx= (dl-import lib st mt 1 out) -1) "one element past 64 GiB fails")
+    (ffi-write-i64 shape 0 17179869184)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 68719476736)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0) (fx= (ffi-read-i64-fx ctx 0) 1))
+      "exactly 64 GiB installs without touching the memory")))
+
+;; The exact edges of an import, each beside the nearest descriptor that still works. The
+;; typed download here reads borrowed memory through the f32 entry, which the raw rows
+;; can't vouch for, and no refusal below may run the producer's deleter.
+(def- check-dlpack-import-bounds ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (dst (ffi-ptr-add mem 208))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (deleter (sym worker "p1_bridge_dl_deleter")) (before (ffi-read-i64-fx ctx 0)))
+    (ffi-write-f32 src 0 2.5) (ffi-write-f32 src 4 -2.25) (ffi-write-f32 src 8 3.0) (ffi-write-f32 src 12 4.5)
+    (dl-descriptor mt shape src ctx deleter)
+    (check (fx= (dl-import lib st mt 0 out) 0) "an import for the typed download")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-memset dst 0 16)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download_f32") st h dst 4 out) 0)
+                  (= (ffi-read-i64 out 0) 4) (f64= (ffi-read-f32 dst 0) 2.5)
+                  (f64= (ffi-read-f32 dst 12) 4.5) (fx= (dl-free lib st h) 0))
+        "the typed download reads an imported tensor, exactly 2.5 first"))
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 8)
+    (ffi-write-i64 shape 0 1) (ffi-write-i64 shape 8 1) (ffi-write-i64 shape 16 1) (ffi-write-i64 shape 24 1)
+    (ffi-write-i64 shape 32 1) (ffi-write-i64 shape 40 1) (ffi-write-i64 shape 48 2) (ffi-write-i64 shape 56 2)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 16)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "a valid rank 8 descriptor imports, at the top of the rank range")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 3)
+    (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 4) (ffi-write-i64 shape 16 0)
+    (check (fx= (dl-import lib st mt 1 out) -1)
+      "an imported prefix product past int64 fails even though a later zero would erase it")
+    (ffi-write-i32 mt 16 2) (ffi-write-i64 shape 0 0) (ffi-write-i64 shape 8 -1)
+    (check (fx= (dl-import lib st mt 1 out) -1)
+      "a negative dimension after a zero still fails, rather than hiding behind it")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-u64 mt 40 2)
+    (check (fx= (dl-import lib st mt 1 out) -1)
+      "a byte offset of 2 misaligns an f32 view whose base was fine")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 0) (ffi-write-ptr mt 0 (ffi-ptr-add src 1))
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 0)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "an empty tensor needs no alignment, even one byte off")
+    (ffi-write-ptr mt 0 18446744073709551608) (ffi-write-u64 mt 40 8)
+    (check (fx= (dl-import lib st mt 1 out) -1)
+      "an empty tensor still can't carry a byte offset that wraps the address space")
+    ;; C calls a buffer ending at 2^64 an address range overflow, whatever its dtype or
+    ;; however its offset got it there. Ending one byte earlier is fine.
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-u8 mt 20 1) (ffi-write-u8 mt 21 8) (ffi-write-i32 mt 16 1)
+    (ffi-write-i64 shape 0 1) (ffi-write-ptr mt 0 18446744073709551615)
+    (ffi-write-u64 out 0 424242)
+    (check (and (fx= (dl-import lib st mt 1 out) -1) (= (ffi-read-u64 out 0) 0))
+      "one u8 at the very top ends at 2^64, fails, and clears out")
+    (ffi-write-ptr mt 0 18446744073709551614)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 1)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "a buffer ending at 2^64-1 imports without touching the memory")
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 1) (ffi-write-ptr mt 0 18446744073709551612)
+    (ffi-write-u64 out 0 424242)
+    (check (and (fx= (dl-import lib st mt 1 out) -1) (= (ffi-read-u64 out 0) 0))
+      "an f32 ending at 2^64 fails the same way and clears out")
+    (ffi-write-ptr mt 0 18446744073709551608) (ffi-write-u64 mt 40 4)
+    (ffi-write-u64 out 0 424242)
+    (check (and (fx= (dl-import lib st mt 1 out) -1) (= (ffi-read-u64 out 0) 0))
+      "a byte offset can't walk a buffer to 2^64 either, and clears out")
+    (ffi-write-u64 mt 40 0) (ffi-write-u8 mt 21 64) (ffi-write-i64 shape 0 2)
+    (ffi-write-ptr mt 0 18446744073709551600)
+    (ffi-write-u64 out 0 424242)
+    (check (and (fx= (dl-import lib st mt 1 out) -1) (= (ffi-read-u64 out 0) 0)
+                (fx= (ffi-read-i64-fx ctx 0) before))
+      "two f64 ending at 2^64 fail, clear out, and no refusal here deleted the descriptor")))
+
+;; The checked count and dtype have to survive the import's own output write. Each probe
+;; points that output at writable caller storage, so clearing it destroys the shape's first
+;; dimension in one row and the descriptor's rank and dtype in the next, and only a snapshot
+;; taken during the check can still install the right tensor.
+(def- check-dlpack-import-snapshot ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (dst (ffi-ptr-add mem 208))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (deleter (sym worker "p1_bridge_dl_deleter")))
+    (ffi-write-f32 src 0 2.5) (ffi-write-f32 src 4 -2.25) (ffi-write-f32 src 8 3.0) (ffi-write-f32 src 12 4.5)
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 4)
+    (check (fx= (dl-import lib st mt 0 shape) 0) "the handle output may alias the shape itself")
+    (let ((h (ffi-read-u64 shape 0)))
+      (ffi-memset dst 0 16)
+      (check (and (> h 0) (stats lib st cell 1 16)
+                  (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download_f32") st h dst 4 out) 0)
+                  (= (ffi-read-i64 out 0) 4) (f64= (ffi-read-f32 dst 0) 2.5)
+                  (fx= (dl-free lib st h) 0))
+        "clearing the aliased shape doesn't shrink the checked count"))
+    (dl-descriptor mt shape src ctx deleter)
+    ;; Eight bytes at 16 cover the rank and the whole dtype, and nothing else the import needs.
+    (check (fx= (dl-import lib st mt 0 (ffi-ptr-add mt 16)) 0)
+      "the handle output may alias the descriptor's rank and dtype")
+    (let ((h (ffi-read-u64 mt 16)))
+      (ffi-memset dst 0 16)
+      (check (and (> h 0) (stats lib st cell 1 16)
+                  (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download_f32") st h dst 4 out) 0)
+                  (= (ffi-read-i64 out 0) 4) (f64= (ffi-read-f32 dst 12) 4.5)
+                  (fx= (dl-free lib st h) 0))
+        "clearing the aliased descriptor doesn't change the checked dtype or count"))
+    ;; A late zero keeps the tensor empty, which is what makes both sides of the product
+    ;; cutoff observable without asking for an exabyte of memory.
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 2) (ffi-write-i64 shape 0 9223372036854775807) (ffi-write-i64 shape 8 0)
+    (check (and (fx= (dl-import lib st mt 0 out) 0) (stats lib st cell 1 0)
+                (fx= (dl-free lib st (ffi-read-u64 out 0)) 0))
+      "an imported prefix product of exactly 2^63-1 still imports")
+    (ffi-write-i32 mt 16 3)
+    (ffi-write-i64 shape 0 4611686018427387904) (ffi-write-i64 shape 8 2) (ffi-write-i64 shape 16 0)
+    (ffi-write-u64 out 0 424242)
+    (let ((del-before (ffi-read-i64-fx ctx 0)))
+      (check (and (fx= (dl-import lib st mt 1 out) -1) (= (ffi-read-u64 out 0) 424242)
+                  (fx= (ffi-read-i64-fx ctx 0) del-before))
+        "an imported prefix product of exactly 2^63 fails, leaves out untouched, and keeps ownership"))
+    (dl-descriptor mt shape src ctx deleter)
+    (ffi-write-i32 mt 16 1) (ffi-write-i64 shape 0 3)
+    (ffi-write-ptr mt 0 (ffi-ptr-add src 2)) (ffi-write-u64 mt 40 2)
+    (check (fx= (dl-import lib st mt 0 out) 0)
+      "only where the view starts needs alignment, not the raw base behind it")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-memset dst 0 16)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64 c-ptr i64 c-ptr) -> i32)
+                         (sym lib "alien_ml_ffi_download_f32") st h dst 3 out) 0)
+                  (= (ffi-read-i64 out 0) 3) (f64= (ffi-read-f32 dst 0) -2.25)
+                  (fx= (dl-free lib st h) 0))
+        "that view really starts at the second element"))))
+
+;; The CUDA and plan entries on a live CPU session, with their exact statuses and outputs.
+(def- check-dlpack-refusals ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let ((out mem) (src (ffi-ptr-add mem 144)))
+    (check (fx= (dl-upload lib st 0 src 1 out) 0) "refusal setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (ffi-write-u64 out 0 424242)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                         (sym lib "alien_ml_dlpack_wrap_cuda") st 0 4096 1 out) -9)
+                  (= (ffi-read-u64 out 0) 0)
+                  (equal (last-error lib) "ERR_UNSUPPORTED backend unavailable in this bridge"))
+        "wrap_cuda clears the handle and refuses on CPU")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64 u64 i64) -> i32)
+                         (sym lib "alien_ml_dlpack_rebind_cuda") st h 4096 1) -1)
+                  (fx= (call-c-fn (c-fn (c-ptr u64 u64 i64) -> i32)
+                         (sym lib "alien_ml_dlpack_rebind_cuda") st 0 4096 1) -7)
+                  (fx= (call-c-fn (c-fn (c-ptr u64 u64 i64) -> i32)
+                         (sym lib "alien_ml_dlpack_rebind_cuda") 1 h 4096 1) -3))
+        "rebind tells an owned tensor, a stale handle and a closed session apart")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                         (sym lib "alien_ml_dlpack_plan_run_ptrs") st 0 0 4096 0 4096 0 7) -1)
+                  (equal (last-error lib) "ERR_INVALID_ARG invalid argument")
+                  (fx= (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                         (sym lib "alien_ml_dlpack_plan_run_ptrs") 1 0 0 0 0 0 0 0) -3)
+                  (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_stats") st 0 out) -1)
+                  (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_patch_stats") st -5 out) -1)
+                  (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_stats") 1 0 out) -3))
+        "no plan can exist here, so runs and telemetry report it as unknown")
+      (ffi-write-i32 out 0 99)
+      (check (and (fx= (call-c-fn (c-fn (c-ptr c-str u32 u32 u32 u32 c-str u64 c-ptr) -> i32)
+                         (sym lib "alien_ml_dlpack_load_ptx") st "k" 1 1 1 0 "x" 1 out) -9)
+                  (fx= (ffi-read-i32 out 0) 0)
+                  (equal (last-error lib) "ERR_NO_CUDA this bridge is built for the CPU only")
+                  (fx= (call-c-fn (c-fn (c-ptr c-str u32 u32 u32 u32 c-str u64 c-ptr) -> i32)
+                         (sym lib "alien_ml_dlpack_load_ptx") 1 "k" 0 1 1 0 "x" 1 out) -1)
+                  (fx= (call-c-fn (c-fn (c-ptr c-str u32 u32 u32 u32 c-str u64 c-ptr) -> i32)
+                         (sym lib "alien_ml_dlpack_load_ptx") 1 "k" 1 1 1 0 "x" 0 out) -1))
+        "load_ptx clears the kernel id and says how the bridge was built")
+      (check (and (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (sym lib "alien_ml_dlpack_set_stream") 1 0) -3)
+                  (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "alien_ml_dlpack_get_stream") 1 out) -3)
+                  (fx= (dl-free lib st h) 0))
+        "streams still need a live session"))))
+
+;; Every plan and PTX argument bound against a closed handle, where the status alone says
+;; which side of the session check the refusal fell on. The output cell sits inside a
+;; poisoned span throughout, on the live rows too, so a stray write beside it can't hide.
+(def- check-dlpack-closed-refusals ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((buf (ffi-ptr-add mem 400)) (out (ffi-ptr-add buf 8))
+         (name (ffi-ptr-add mem 144)) (ptx (ffi-ptr-add mem 152)))
+    (ffi-memset name 0 16)
+    (ffi-write-u8 name 0 107)
+    (ffi-write-u8 ptx 0 120)
+    ;; The span guards eight bytes either side of a full 56-byte telemetry record, which is
+    ;; the widest output any of these entries could touch.
+    (ffi-memset buf 165 72)
+    (check (and (fx= (dl-plan-run lib 1 4096 buf 4096 buf) -3) (canary-ok? buf 0 72))
+      "4096 plan inputs and outputs are in range, so a closed handle is the only refusal left")
+    (check (and (fx= (dl-plan-run lib 1 4097 buf 0 buf) -1)
+                (fx= (dl-plan-run lib 1 0 buf 4097 buf) -1)
+                (fx= (dl-plan-run lib 1 -1 buf 0 buf) -1)
+                (fx= (dl-plan-run lib 1 0 buf -1 buf) -1) (canary-ok? buf 0 72)
+                (equal (last-error lib) "ERR_INVALID_ARG invalid argument"))
+      "each plan count fails on its own before the session, and writes nothing")
+    (check (and (fx= (dl-load-ptx lib 1 0 1 1 1 ptx 1 out) -1)
+                (fx= (dl-load-ptx lib 1 name 1 1 1 0 1 out) -1)
+                (fx= (dl-load-ptx lib 1 name 1 1 1 ptx 1 0) -1)
+                (fx= (dl-load-ptx lib 1 name 1 0 1 ptx 1 out) -1)
+                (fx= (dl-load-ptx lib 1 name 1 1 0 ptx 1 out) -1)
+                (fx= (dl-load-ptx lib 1 name 0 1 1 ptx 1 out) -1)
+                (fx= (dl-load-ptx lib 1 name 1 1 1 ptx 0 out) -1) (canary-ok? buf 0 72))
+      "every load_ptx argument fails on its own before the session, and writes nothing")
+    (check (and (fx= (dl-load-ptx lib 1 name 1 1 1 ptx 1 out) -3)
+                (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_stats") 1 0 out) -3)
+                (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_patch_stats") 1 0 out) -3)
+                (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_get_stream") 1 out) -3)
+                (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_wrap_cuda") 1 0 4096 1 out) -3)
+                (canary-ok? buf 0 72)
+                (equal (last-error lib) "ERR_CLOSED session is not live"))
+      "valid arguments on a closed handle reach the session check and still write nothing")
+    (check (and (fx= (dl-load-ptx lib 1 name 2147483648 1 1 ptx 1 out) -3)
+                (canary-ok? buf 0 72)
+                (fx= (dl-load-ptx lib st name 2147483648 1 1 ptx 1 out) -9)
+                (fx= (ffi-read-i32 out 0) 0) (canary-ok? buf 0 8) (canary-ok? buf 12 72))
+      "a grid of 2^31 is a large unsigned count, leaves out untouched on a closed handle, and clears it live")
+    (ffi-memset buf 165 72)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_wrap_cuda") st 0 4096 1 out) -9)
+                (= (ffi-read-u64 out 0) 0) (canary-ok? buf 0 8) (canary-ok? buf 16 72))
+      "a live wrap_cuda refusal clears its handle and nothing beside it")
+    (ffi-memset buf 165 72)
+    (check (and (fx= (dl-load-ptx lib st name 1 1 1 ptx 1 out) -9)
+                (fx= (ffi-read-i32 out 0) 0) (canary-ok? buf 0 8) (canary-ok? buf 12 72))
+      "a live load_ptx refusal clears its four-byte kernel id and nothing beside it")
+    (ffi-memset buf 165 72)
+    (check (and (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_stats") st 0 out) -1)
+                (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32)
+                       (sym lib "alien_ml_dlpack_plan_patch_stats") st 0 out) -1)
+                (fx= (dl-plan-run lib st 4096 buf 4096 buf) -1) (canary-ok? buf 0 72))
+      "unknown-plan refusals on a live session leave every output byte alone")))
+
+;; A foreign thread exports, waits while the main thread frees the handle, then deletes its
+;; detached descriptor. Its stale diagnostic must stay its own. Records hold the arguments,
+;; the descriptor cell, the pthread id and the join result.
+(def- dl-worker ((arg int)) -> int !ffi
+  (let* ((lib (ffi-read-ptr arg 0))
+         (st (ffi-read-ptr arg 8))
+         (h (ffi-read-u64 arg 16))
+         (bar (ffi-read-ptr arg 24))
+         (out (ffi-ptr-add arg 32))
+         (exported (fx= (dl-export lib st h 1 0 out) 0)))
+    (c-barrier-wait bar)
+    (c-barrier-wait bar)
+    (let* ((d (ffi-read-ptr out 0))
+           (kept (and exported (not (= d 0)) (f64= (ffi-read-f32 (ffi-read-ptr d 0) 0) 3.25))))
+      (if (= d 0) nil (dl-delete d))
+      (let ((own (and kept (fx= (dl-export lib st h 1 0 out) -7)
+                      (equal (last-error lib) "ERR_STALE_HANDLE stale handle"))))
+        (if (and own (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0)) 1 0)))))
+
+(export-c "p1_bridge_dl_worker" dl-worker ((arg c-ptr)) -> c-ptr)
+
+;; Starts the DLPack workers over one shared tensor.
+(def- start-dl-workers ((arg int) (left i64) (start int) (lib int) (st int) (h int) (bar int)) -> nil (!ffi !io)
+  (if (fx= left 0) nil
+    (progn
+      (ffi-write-ptr arg 0 lib) (ffi-write-ptr arg 8 st) (ffi-write-u64 arg 16 h) (ffi-write-ptr arg 24 bar)
+      (if (fx= (c-thread-start (ffi-ptr-add arg 40) 0 start arg) 0)
+        (start-dl-workers (ffi-ptr-add arg 64) (fx- left 1) start lib st h bar)
+        (error "pthread_create for DLPack workers")))))
+
+;; Joins every DLPack worker, even after one reports a failure.
+(def- join-dl-workers ((arg int) (left i64) (ok bool)) -> bool !ffi
+  (if (fx= left 0) ok
+    (let ((joined (c-thread-join (ffi-read-u64 arg 40) (ffi-ptr-add arg 48))))
+      (join-dl-workers (ffi-ptr-add arg 64) (fx- left 1) (and (fx= joined 0) (= (ffi-read-ptr arg 48) 1) ok)))))
+
+;; Four threads hold exports while the handle dies under them, then race their deleters.
+(def- check-dlpack-threads ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((n 4) (bar (ffi-ptr-add mem 512)) (records (ffi-ptr-add mem 576)) (out mem)
+         (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 3.25)
+    (check (and (fx= (dl-upload lib st 0 src 1 out) 0) (fx= (c-barrier-init bar 0 (fx+ n 1)) 0))
+      "set up DLPack threads")
+    (c-alarm 30)
+    (start-dl-workers records n (sym worker "p1_bridge_dl_worker") lib st (ffi-read-u64 out 0) bar)
+    (c-barrier-wait bar)
+    (check (and (dl-stats? lib cell 4 0 0) (fx= (dl-free lib st (ffi-read-u64 out 0)) 0)
+                (dl-stats? lib cell 4 1 4))
+      "one detached buffer backs all four thread exports")
+    (session-call lib "alien_ml_ffi_gpu_is_cuda" 1)
+    (c-barrier-wait bar)
+    (let ((ok (join-dl-workers records n t)))
+      (c-alarm 0)
+      (check (and ok (fx= (c-barrier-destroy bar) 0) (dl-stats? lib cell 0 0 0)
+                  (equal (last-error lib) "ERR_CLOSED session is not live"))
+        "racing deleters free the buffer once, and no thread's diagnostic reaches the main one"))))
+
+;; The child inherits the accounting and its copy of a detached descriptor, but no session.
+;; Distinct stages fold into one status, so a failure still names where the child stopped.
+(def- dl-fork-child ((lib int) (st int) (descriptor int) (mem int)) -> i64 !ffi
+  (let ((cell (ffi-ptr-add mem 400)) (out mem) (src (ffi-ptr-add mem 144)))
+    (cond
+      ((not (and (dl-stats? lib cell 1 1 4) (fx= (dl-export lib st 0 1 0 out) -3))) 21)
+      (t
+       (dl-delete descriptor)
+       (let ((own (open-cpu lib)))
+         (cond
+           ((not (and (dl-stats? lib cell 0 0 0) (not (= own 0)) (not (= own st)))) 22)
+           ((not (and (fx= (dl-upload lib own 0 src 1 out) 0)
+                      (fx= (dl-upload lib own 0 src 1 (ffi-ptr-add mem 8)) 0))) 23)
+           ((not (fx= (dl-export lib own (ffi-read-u64 out 0) 1 0 out) 0)) 24)
+           (t
+            (dl-delete (ffi-read-ptr out 0))
+            ;; With no address space left, an export reports OOM and counts nothing. The tensor
+            ;; it would have named is already there, since nothing can be uploaded by then.
+            (let ((h (ffi-read-u64 mem 8)))
+              (cond
+                ((not (exhaust-heap? (ffi-ptr-add mem 448))) 26)
+                ((not (and (fx= (dl-export lib own h 1 0 out) -6) (= (ffi-read-ptr out 0) 0)
+                           (equal (last-error lib) "ERR_OOM allocation failed or tensor table is full")
+                           (dl-stats? lib cell 0 0 0))) 27)
+                (t 0))))))))))
+
+;; Fork only while the bridge is quiescent. Memcheck skips this, since the child abandons its
+;; copy of the parent registry on purpose and that copy counts as a leak there.
+(def- check-dlpack-fork ((lib int) (st int) (mem int)) -> nil (!ffi !io !fs-ro)
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 7.75)
+    (check (fx= (dl-upload lib st 0 src 1 out) 0) "fork setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (and (fx= (dl-export lib st h 1 0 out) 0) (fx= (dl-free lib st h) 0)) "a detached export before fork")
+      (let ((descriptor (ffi-read-ptr out 0)))
+        (if (under-memcheck?)
+          (print "[NOTE] native runs only: a child deletes its copy of a detached DLPack descriptor")
+          (let ((pid (c-fork)))
+            (if (fx= pid 0)
+              (c-exit (progn (c-alarm 10) (dl-fork-child lib st descriptor mem)))
+              (progn
+                (check (fx> pid 0) "fork: DLPack child")
+                (check (fx= (c-waitpid pid out 0) pid) "waitpid: DLPack child")
+                (check (fx= (ffi-read-i32 out 0) 0)
+                  (cat "the child keeps no session, deletes its copy and starts clean; status "
+                       (str (ffi-read-i32 out 0))))))))
+        (check (and (dl-stats? lib cell 1 1 4) (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 7.75))
+          "the child leaves the parent's detached buffer and accounting intact")
+        (dl-delete descriptor)
+        (check (dl-stats? lib cell 0 0 0) "the parent still owns the last deleter")))))
+
+;; The child inherits a live export whose handle was still live at the fork. Accounting on
+;; its own replaces nothing, so the owner reference is still there to drop: creating a fresh
+;; session (or disposing) drops it, the buffer detaches for the descriptor, and the
+;; inherited deleter then brings every counter back to zero.
+(def- dl-fork-live-child ((lib int) (st int) (descriptor int) (mem int) (disposing bool)) -> i64 !ffi
+  (let ((cell (ffi-ptr-add mem 400)) (out mem) (src (ffi-ptr-add mem 144)))
+    (cond
+      ((not (dl-stats? lib cell 1 0 0)) 51)
+      (t
+       (let ((own (if disposing (dispose lib) (open-cpu lib))))
+         (cond
+           ((not (if disposing (= own 0) (and (not (= own 0)) (not (= own st))))) 52)
+           ((not (and (dl-stats? lib cell 1 1 4)
+                      (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 11.5))) 53)
+           (t
+            (dl-delete descriptor)
+            (cond
+              ((not (dl-stats? lib cell 0 0 0)) 54)
+              (disposing (if (= (open-cpu lib) 0) 0 55))
+              ((not (and (fx= (dl-export lib st 0 1 0 out) -3)
+                         (fx= (dl-upload lib own 0 src 1 out) 0)
+                         (fx= (dl-export lib own (ffi-read-u64 out 0) 1 0 out) 0))) 56)
+              (t
+               (dl-delete (ffi-read-ptr out 0))
+               (if (and (fx= (session-call lib "alien_ml_ffi_destroy" own) 0)
+                        (dl-stats? lib cell 0 0 0) (fx= (dispose lib) 0)) 0 57))))))))))
+
+;; Forks one live-export child and requires a normal zero exit.
+(def- check-dlpack-fork-live-one ((lib int) (st int) (descriptor int) (mem int) (disposing bool) (label str)) -> nil (!ffi !io)
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (c-exit (progn (c-alarm 10) (dl-fork-live-child lib st descriptor mem disposing)))
+      (progn
+        (check (fx> pid 0) (cat "fork: " label))
+        (check (fx= (c-waitpid pid mem 0) pid) (cat "waitpid: " label))
+        (check (fx= (ffi-read-i32 mem 0) 0) (cat label "; status " (str (ffi-read-i32 mem 0))))))))
+
+;; A live export across a fork, through both doors a child can take. Memcheck skips the
+;; children, since each abandons its copy of the parent registry on purpose.
+(def- check-dlpack-fork-live ((lib int) (st int) (mem int)) -> nil (!ffi !io !fs-ro)
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (ffi-write-f32 src 0 11.5)
+    (check (fx= (dl-upload lib st 0 src 1 out) 0) "live fork setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (fx= (dl-export lib st h 1 0 out) 0) "a live export, handle and all, before fork")
+      (let ((descriptor (ffi-read-ptr out 0)))
+        (if (under-memcheck?)
+          (print "[NOTE] native runs only: a child drops its inherited owner reference on a live export")
+          (progn
+            (check-dlpack-fork-live-one lib st descriptor mem nil
+              "creating a session drops the inherited owner reference, and the deleter zeroes the counters")
+            (check-dlpack-fork-live-one lib st descriptor mem t
+              "disposing first drops it just the same")))
+        (check (and (dl-stats? lib cell 1 0 0) (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 11.5)
+                    (stats lib st cell 1 4))
+          "the children leave the parent's live handle, buffer and accounting intact")
+        (check (and (fx= (dl-free lib st h) 0) (dl-stats? lib cell 1 1 4)) "the parent detaches it in the usual way")
+        (dl-delete descriptor)
+        (check (dl-stats? lib cell 0 0 0) "the parent still owns the last deleter")))))
+
+;; An owned import as a fresh session's very first tensor. Destroy has to start at slot 1,
+;; and a sweep that started one slot late would leave the producer's deleter uncalled.
+(def- check-dlpack-first-import ((lib int) (worker int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (st (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
+    (check (not (= st 0)) "a fresh session for the first import")
+    (ffi-memset ctx 0 64)
+    (ffi-write-ptr ctx 8 lib)
+    (ffi-write-ptr ctx 16 st)
+    (ffi-write-f32 src 0 6.5)
+    (dl-descriptor mt shape src ctx (sym worker "p1_bridge_dl_deleter"))
+    (check (and (fx= (dl-import lib st mt 1 out) 0) (= (mod (ffi-read-u64 out 0) 32768) 1)
+                (stats lib st cell 1 16))
+      "the owned import really is slot 1, with nothing before it")
+    (check (and (fx= (session-call lib "alien_ml_ffi_destroy" st) 0)
+                (fx= (ffi-read-i64-fx ctx 0) 1) (dl-stats? lib cell 0 0 0))
+      "destroy runs the slot 1 deleter exactly once")))
+
+;; A new independent CPU session, which several checks below need alongside the singleton.
+(def- dl-context ((lib int)) -> int !ffi
+  (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1))
+
+;; Detached bytes past 4 GiB. Nobody should allocate that much for an accounting row, so
+;; the test writes the count into the session record and the pin together, which is exactly
+;; the pair the free and the deleter read, and puts the session's own total back afterwards.
+(def- check-dlpack-large-bytes ((lib int) (st int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400))
+         (state (call-c-fn (c-fn () -> c-ptr) (sym lib "alien_ml_ffi_live_state"))))
+    (ffi-memset src 0 17)
+    (check (and (not (= state 0)) (fx= (dl-upload lib st 9 src 17 out) 0)) "large accounting setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (fx= (dl-export lib st h 1 0 out) 0) "a small export to inflate")
+      (let* ((d (ffi-read-ptr out 0)) (pin (ffi-read-ptr d 128))
+             (record (fx+ 64 (fx* (mod h 32768) 64))))
+        (ffi-write-i64 state (fx+ record 16) 4294967313)
+        (ffi-write-i64 pin 16 4294967313)
+        (check (and (fx= (dl-free lib st h) 0) (dl-stats? lib cell 1 1 4294967313))
+          "accounting carries all 64 bits of 2^32+17 detached bytes, not 17")
+        (dl-delete d)
+        (ffi-write-i64 state 32 0)
+        (check (and (dl-stats? lib cell 0 0 0) (stats lib st cell 0 0))
+          "the deleter subtracts the same wide count, and nothing is left over")))))
+
+;; Fills session slots from i up to 62 of the test's token array, on top of the singleton.
+(def- dl-fill-sessions ((lib int) (mem int) (i i64)) -> bool !ffi
+  (or (fx>= i 63)
+    (let ((st (dl-context lib)))
+      (and (not (= st 0))
+           (progn (ffi-write-ptr mem (fx+ 512 (fx* i 8)) st) (dl-fill-sessions lib mem (fx+ i 1)))))))
+
+;; Destroys every session the fill made, reporting whether they all went quietly.
+(def- dl-destroy-sessions ((lib int) (mem int) (i i64)) -> bool !ffi
+  (or (fx>= i 63)
+    (and (fx= (session-call lib "alien_ml_ffi_destroy" (ffi-read-ptr mem (fx+ 512 (fx* i 8)))) 0)
+         (dl-destroy-sessions lib mem (fx+ i 1)))))
+
+;; The child inherits a live export in the 64th session and nothing anywhere else.
+(def- dl-slot63-child ((lib int) (descriptor int) (mem int)) -> i64 !ffi
+  (let ((cell (ffi-ptr-add mem 400)))
+    (cond
+      ((not (dl-stats? lib cell 1 0 0)) 61)
+      (t
+       (let ((own (open-cpu lib)))
+         (cond
+           ((= own 0) 62)
+           ((not (and (dl-stats? lib cell 1 1 4)
+                      (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 15.5))) 63)
+           (t
+            (dl-delete descriptor)
+            (if (and (dl-stats? lib cell 0 0 0)
+                     (fx= (session-call lib "alien_ml_ffi_destroy" own) 0) (fx= (dispose lib) 0)) 0 64))))))))
+
+;; The last session slot, at offset 552 of the registry. Creation has to reach it, one more
+;; session has to bounce, and a fork child's sweep has to reach it too.
+(def- check-dlpack-slot63 ((lib int) (st int) (mem int)) -> nil (!ffi !io !fs-ro)
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)))
+    (check (dl-fill-sessions lib mem 0) "63 contexts fill the table behind the singleton")
+    (check (and (= (dl-context lib) 0) (s/starts-with (last-error lib) "ERR_BUSY"))
+      "a 65th session bounces off a full table")
+    (let ((last (ffi-read-ptr mem 1008)))
+      (ffi-write-f32 src 0 15.5)
+      (check (and (fx= (dl-upload lib last 0 src 1 out) 0)
+                  (fx= (dl-export lib last (ffi-read-u64 out 0) 1 0 out) 0))
+        "the 64th session holds tensors and exports like any other")
+      (let ((descriptor (ffi-read-ptr out 0)))
+        (if (under-memcheck?)
+          (print "[NOTE] native runs only: a child drops the owner reference in the 64th session")
+          (let ((pid (c-fork)))
+            (if (fx= pid 0)
+              (c-exit (progn (c-alarm 10) (dl-slot63-child lib descriptor mem)))
+              (progn
+                (check (fx> pid 0) "fork: slot 63 child")
+                (check (fx= (c-waitpid pid mem 0) pid) "waitpid: slot 63 child")
+                (check (fx= (ffi-read-i32 mem 0) 0)
+                  (cat "the child's sweep reaches offset 552, the last session; status "
+                       (str (ffi-read-i32 mem 0))))))))
+        (check (and (dl-stats? lib cell 1 0 0) (dl-destroy-sessions lib mem 0)
+                    (dl-stats? lib cell 1 1 4))
+          "destroying all 63 detaches the last session's export")
+        (dl-delete descriptor)
+        (check (and (dl-stats? lib cell 0 0 0) (stats lib st cell 0 0))
+          "the singleton is alone again, with nothing counted")))))
+
+;; Uploads one f32 and parks its export in the descriptor array at 512.
+(def- dl-park-export ((lib int) (st int) (mem int) (i i64) (value f64)) -> bool !ffi
+  (ffi-write-f32 (ffi-ptr-add mem 144) 0 value)
+  (and (fx= (dl-upload lib st 0 (ffi-ptr-add mem 144) 1 mem) 0)
+       (fx= (dl-export lib st (ffi-read-u64 mem 0) 1 0 mem) 0)
+       (progn (ffi-write-ptr mem (fx+ 512 (fx* i 8)) (ffi-read-ptr mem 0)) t)))
+
+;; Whether the four parked descriptors still read their own values, in order.
+(def- dl-parked? ((mem int) (i i64)) -> bool !ffi
+  (or (fx>= i 4)
+    (and (f64= (ffi-read-f32 (ffi-read-ptr (ffi-read-ptr mem (fx+ 512 (fx* i 8))) 0) 0)
+               (+ 11.5 (f64 i)))
+         (dl-parked? mem (fx+ i 1)))))
+
+;; Deletes the four parked descriptors, as the consumers holding them would.
+(def- dl-delete-parked ((mem int) (i i64)) -> nil !ffi
+  (if (fx>= i 4) nil
+    (progn (dl-delete (ffi-read-ptr mem (fx+ 512 (fx* i 8)))) (dl-delete-parked mem (fx+ i 1)))))
+
+;; The child inherits two live sessions behind a destroyed one, four live exports across
+;; their tensor slots, and an owned foreign import. Replacing or disposing the registry has
+;; to drop every owner reference in every session, straight past the empty first slot, and
+;; the foreign deleter still must not run here.
+(def- dl-fork-multi-child ((lib int) (a int) (mem int) (disposing bool)) -> i64 !ffi
+  (let ((cell (ffi-ptr-add mem 400)) (ctx (ffi-ptr-add mem 336)) (out mem) (src (ffi-ptr-add mem 144)))
+    (cond
+      ((not (and (dl-stats? lib cell 4 0 0) (fx= (ffi-read-i64-fx ctx 0) 0))) 71)
+      (t
+       (let ((own (if disposing (dispose lib) (open-cpu lib))))
+         (cond
+           ((not (if disposing (= own 0) (not (= own 0)))) 72)
+           ((not (and (dl-stats? lib cell 4 4 16) (dl-parked? mem 0)
+                      (fx= (ffi-read-i64-fx ctx 0) 0))) 73)
+           (t
+            (dl-delete-parked mem 0)
+            (cond
+              ((not (and (dl-stats? lib cell 0 0 0) (fx= (ffi-read-i64-fx ctx 0) 0))) 74)
+              (disposing (if (= (open-cpu lib) 0) 0 75))
+              ((not (and (fx= (dl-export lib a 0 1 0 out) -3)
+                         (fx= (dl-upload lib own 0 src 1 out) 0))) 76)
+              (t
+               (if (and (fx= (session-call lib "alien_ml_ffi_destroy" own) 0)
+                        (fx= (ffi-read-i64-fx ctx 0) 0) (fx= (dispose lib) 0)) 0 77))))))))))
+
+;; Forks one multi-session child and requires a normal zero exit.
+(def- check-dlpack-fork-multi-one ((lib int) (a int) (mem int) (disposing bool) (label str)) -> nil (!ffi !io)
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (c-exit (progn (c-alarm 10) (dl-fork-multi-child lib a mem disposing)))
+      (progn
+        (check (fx> pid 0) (cat "fork: " label))
+        (check (fx= (c-waitpid pid mem 0) pid) (cat "waitpid: " label))
+        (check (fx= (ffi-read-i32 mem 0) 0) (cat label "; status " (str (ffi-read-i32 mem 0))))))))
+
+;; Runs one huge PING after another, so the registry lock is held for nearly all of its
+;; life. Records hold the library, session, command, reply, stop and started flags, and
+;; the last reply length.
+(def- dl-lock-loop ((arg int) (cmd-fn int)) -> nil !ffi
+  (if (fx= (ffi-read-i64-fx arg 32) 1) nil
+    (progn
+      (ffi-write-i64 arg 48
+        (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) cmd-fn
+          (ffi-read-ptr arg 8) (ffi-read-ptr arg 16) 16777216 (ffi-read-ptr arg 24) 64))
+      (dl-lock-loop arg cmd-fn))))
+
+;; The foreign thread that holds the lock while the parent forks.
+(def- dl-lock-worker ((arg int)) -> int !ffi
+  (ffi-write-i64 arg 40 1)
+  (dl-lock-loop arg (sym (ffi-read-ptr arg 0) "alien_ml_ffi_exec_cmd"))
+  (if (fx= (call-c-fn (c-fn () -> i32) (sym (ffi-read-ptr arg 0) "alien_lib_thread_detach")) 0) 1 0))
+
+(export-c "p1_bridge_dl_lock_worker" dl-lock-worker ((arg c-ptr)) -> c-ptr)
+
+;; Waits for the lock worker to get going.
+(def- dl-wait-started ((arg int)) -> nil !ffi
+  (if (fx= (ffi-read-i64-fx arg 40) 1) nil (dl-wait-started arg)))
+
+;; Zero when this child caught the lock held and left the inherited sessions alone, two
+;; when the fork landed in the gap between calls and the sweep ran as usual.
+(def- dl-fork-lock-child ((lib int) (descriptor int) (mem int)) -> i64 !ffi
+  (let ((cell (ffi-ptr-add mem 400)))
+    (cond
+      ((not (dl-stats? lib cell 1 0 0)) 81)
+      (t
+       (let ((own (open-cpu lib)))
+         (cond
+           ((= own 0) 82)
+           ((dl-stats? lib cell 1 1 4) 2)
+           ((not (and (dl-stats? lib cell 1 0 0)
+                      (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 16.5))) 83)
+           (t (if (fx= (session-call lib "alien_ml_ffi_destroy" own) 0) 0 84))))))))
+
+;; Forks until a child lands while the lock is held. The worker spends its life inside one
+;; call or the next, so the gap is tiny, and any other child status is a real failure.
+(def- dl-fork-lock-attempts ((lib int) (descriptor int) (mem int) (left i64)) -> bool (!ffi !io)
+  (and (fx> left 0)
+    (let ((pid (c-fork)))
+      (if (fx= pid 0)
+        (c-exit (progn (c-alarm 10) (dl-fork-lock-child lib descriptor mem)))
+        (progn
+          (check (and (fx> pid 0) (fx= (c-waitpid pid mem 0) pid)) "fork: lock child")
+          (let ((status (ffi-read-i32 mem 0)))
+            (cond
+              ((fx= status 0) t)
+              ((fx= status 512) (dl-fork-lock-attempts lib descriptor mem (fx- left 1)))
+              (t (error (cat "lock child status " (str status)))))))))))
+
+;; A fork taken while another thread is inside a call. The inherited sessions may be
+;; half-updated, so the child must build its own registry without walking them at all,
+;; which the untouched accounting proves. Memcheck skips it, as it does the other forks.
+(def- check-dlpack-fork-lock ((lib int) (worker int) (st int) (mem int)) -> nil (!ffi !io !fs-ro)
+  (let* ((out mem) (src (ffi-ptr-add mem 144)) (cell (ffi-ptr-add mem 400)) (arg (ffi-ptr-add mem 512)))
+    (ffi-write-f32 src 0 16.5)
+    (check (fx= (dl-upload lib st 0 src 1 out) 0) "lock fork setup")
+    (let ((h (ffi-read-u64 out 0)))
+      (check (fx= (dl-export lib st h 1 0 out) 0) "a live export for the lock fork")
+      (let ((descriptor (ffi-read-ptr out 0)))
+      (if (under-memcheck?)
+        (print "[NOTE] native runs only: a fork taken while the registry lock is held")
+        (let ((cmd (c-calloc 1 16777216)))
+          (check (not (= cmd 0)) "16MiB command for the lock worker")
+          (ffi-memset cmd 32 16777216)
+          (ffi-write-bytes cmd 9 "V1 1 PING")
+          (ffi-memset arg 0 80)
+          (ffi-write-ptr arg 0 lib) (ffi-write-ptr arg 8 st)
+          (ffi-write-ptr arg 16 cmd) (ffi-write-ptr arg 24 (ffi-ptr-add mem 592))
+          (c-alarm 60)
+          (check (fx= (c-thread-start (ffi-ptr-add arg 56) 0 (sym worker "p1_bridge_dl_lock_worker") arg) 0)
+            "the lock worker starts")
+          (dl-wait-started arg)
+          (let ((seen (dl-fork-lock-attempts lib descriptor mem 64)))
+            (ffi-write-i64 arg 32 1)
+            (let ((joined (c-thread-join (ffi-read-u64 arg 56) (ffi-ptr-add arg 64))))
+              (c-alarm 0)
+              (c-free cmd)
+              (check (and seen (fx= joined 0) (= (ffi-read-ptr arg 64) 1)
+                          (fx= (ffi-read-i64-fx arg 48) 10))
+                "a child forked under the lock leaves the inherited sessions alone and still works")))))
+        (check (and (dl-stats? lib cell 1 0 0) (fx= (dl-free lib st h) 0))
+          "the lock fork leaves the parent's handle and accounting intact")
+        (dl-delete descriptor)
+        (check (dl-stats? lib cell 0 0 0) "nothing is left after the lock fork")))))
+
+;; Builds the inherited state above, runs both children through it, and hands back a fresh
+;; singleton. The old singleton has to die for slot 0 to stand empty in front of the two live
+;; sessions. Memcheck skips the children, since each abandons its copy of the registry.
+(def- check-dlpack-fork-multi ((lib int) (worker int) (st int) (mem int)) -> int (!ffi !io !fs-ro)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+         (a (dl-context lib)) (b (dl-context lib)))
+    (check (and (not (= a 0)) (not (= b 0))
+                (dl-park-export lib a mem 0 11.5) (dl-park-export lib a mem 1 12.5)
+                (dl-park-export lib b mem 2 13.5) (dl-park-export lib b mem 3 14.5))
+      "two sessions hold two live exports each, across their tensor slots")
+    (ffi-memset ctx 0 64)
+    (ffi-write-ptr ctx 8 lib)
+    (ffi-write-ptr ctx 16 b)
+    (dl-descriptor mt shape src ctx (sym worker "p1_bridge_dl_deleter"))
+    (check (and (fx= (dl-import lib b mt 1 out) 0)
+                (fx= (session-call lib "alien_ml_ffi_destroy" st) 0)
+                (dl-stats? lib cell 4 0 0) (stats lib a cell 2 8) (stats lib b cell 3 24))
+      "an owned import joins them, and the singleton dies to leave slot 0 empty")
+    (if (under-memcheck?)
+      (print "[NOTE] native runs only: a child drops every session behind an empty first slot")
+      (progn
+        (check-dlpack-fork-multi-one lib a mem nil
+          "creating a session drops all four exports and never touches the foreign deleter")
+        (check-dlpack-fork-multi-one lib a mem t
+          "disposing first drops them all just the same")))
+    (check (and (dl-stats? lib cell 4 0 0) (dl-parked? mem 0) (fx= (ffi-read-i64-fx ctx 0) 0))
+      "the children leave the parent's sessions, import and accounting intact")
+    (check (and (fx= (session-call lib "alien_ml_ffi_destroy" a) 0)
+                (fx= (session-call lib "alien_ml_ffi_destroy" b) 0)
+                (fx= (ffi-read-i64-fx ctx 0) 1) (dl-stats? lib cell 4 4 16))
+      "only the parent's destroy runs the foreign deleter, exactly once")
+    (dl-delete-parked mem 0)
+    (check (dl-stats? lib cell 0 0 0) "nothing is left after the multi-session fork")
+    (let ((fresh (open-cpu lib)))
+      (check (not (= fresh 0)) "a fresh singleton for the rest of the suite")
+      fresh)))
+
+;; Fills a session's tensor table with empty owned tensors through one resolved entry point.
+(def- dl-fill-table ((upload int) (st int) (out int) (left i64)) -> bool !ffi
+  (or (fx= left 0)
+    (and (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr i64 c-ptr) -> i32) upload st 9 0 0 out) 0)
+         (dl-fill-table upload st out (fx- left 1)))))
+
+;; A full table refuses an import without deleting its descriptor, and destroy still cleans up.
+(def- check-dlpack-full ((lib int) (worker int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144))
+         (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336))
+         (st (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
+    (check (and (not (= st 0)) (dl-fill-table (sym lib "alien_ml_ffi_upload") st out 32767)
+                (stats lib st (ffi-ptr-add mem 400) 32767 0)) "the tensor table holds 32767 tensors")
+    (dl-descriptor mt shape src ctx (sym worker "p1_bridge_dl_deleter"))
+    (let ((before (ffi-read-i64-fx ctx 0)))
+      (check (and (fx= (dl-import lib st mt 1 out) -6)
+                  (equal (last-error lib) "ERR_OOM allocation failed or tensor table is full")
+                  (= (ffi-read-u64 out 0) 0) (fx= (ffi-read-i64-fx ctx 0) before))
+        "a refused import keeps its descriptor, however full the table is"))
+    (check (fx= (session-call lib "alien_ml_ffi_destroy" st) 0) "destroy clears a full table")))
+
+;; SHUTDOWN closes the operations but not the readers, and destroy still detaches and deletes.
+(def- check-dlpack-shutdown ((lib int) (worker int) (mem int)) -> nil (!ffi !io)
+  (let* ((out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144)) (mt (ffi-ptr-add mem 272))
+         (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400)) (line (ffi-ptr-add mem 448))
+         (st (call-c-fn (c-fn (c-str i32 i32) -> c-ptr) (sym lib "alien_ml_ffi_gpu_create") "cpu" 0 1)))
+    (ffi-write-f32 src 0 5.5)
+    (ffi-write-ptr ctx 8 lib)
+    (ffi-write-ptr ctx 16 st)
+    (check (and (not (= st 0)) (fx= (dl-upload lib st 0 src 1 out) 0)) "shutdown setup")
+    (let ((h (ffi-read-u64 out 0)) (before (ffi-read-i64-fx ctx 0)))
+      (check (fx= (dl-export lib st h 1 0 out) 0) "an export before SHUTDOWN")
+      (let ((descriptor (ffi-read-ptr out 0)))
+        (dl-descriptor mt shape src ctx (sym worker "p1_bridge_dl_deleter"))
+        (check (fx= (dl-import lib st mt 1 out) 0) "an owned import before SHUTDOWN")
+        (ffi-write-bytes line 15 "V1 17 SHUTDOWN\n")
+        (check (fx= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr u64) -> i64) (sym lib "alien_ml_ffi_exec_cmd")
+                      st line 15 (ffi-ptr-add mem 480) 32) 10) "SHUTDOWN is acknowledged")
+        (check (and (fx= (dl-export lib st h 1 0 out) -3) (fx= (dl-import lib st mt 0 out) -3)
+                    (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (sym lib "alien_ml_dlpack_set_stream") st 0) -3)
+                    (fx= (call-c-fn (c-fn (c-ptr i32 u64 i64 c-ptr) -> i32)
+                           (sym lib "alien_ml_dlpack_wrap_cuda") st 0 0 1 out) -3)
+                    (fx= (call-c-fn (c-fn (c-ptr i64 u64 i32 c-ptr i32 c-ptr u32) -> i32)
+                           (sym lib "alien_ml_dlpack_plan_run_ptrs") st 0 0 0 0 0 0 0) -3)
+                    (fx= (call-c-fn (c-fn (c-ptr c-str u32 u32 u32 u32 c-str u64 c-ptr) -> i32)
+                           (sym lib "alien_ml_dlpack_load_ptx") st "k" 1 1 1 0 "x" 1 out) -3))
+          "SHUTDOWN closes every DLPack operation")
+        (check (and (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (sym lib "alien_ml_dlpack_get_stream") st out) 0)
+                    (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_stats") st 0 out) -1)
+                    (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i32) (sym lib "alien_ml_dlpack_plan_patch_stats") st 0 out) -1)
+                    (dl-stats? lib cell 1 0 0))
+          "the readers still answer after SHUTDOWN, exactly as they do in C")
+        (check (and (fx= (session-call lib "alien_ml_ffi_destroy" st) 0)
+                    (fx= (ffi-read-i64-fx ctx 0) (fx+ before 1)) (dl-stats? lib cell 1 1 4)
+                    (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 5.5))
+          "destroy after SHUTDOWN deletes the import once and detaches the export")
+        (dl-delete descriptor)
+        (check (dl-stats? lib cell 0 0 0) "nothing is left after the shutdown session")))))
+
+;; The whole DLPack surface on a fresh session. It returns one detached descriptor whose session
+;; is gone, so the unload checks can prove that the buffer outlives everything else.
+(def- check-dlpack ((lib int) (worker int)) -> int (!ffi !io !fs-ro)
+  (let ((mem (c-calloc 1 1024)))
+    (check (not (= mem 0)) "DLPack scratch")
+    (check-dlpack-precedence lib mem)
+    (let ((st (open-cpu lib)))
+      (check (not (= st 0)) "DLPack session")
+      (check-dl-dtype lib st mem 0 2 32) (check-dl-dtype lib st mem 1 2 64)
+      (check-dl-dtype lib st mem 2 0 32) (check-dl-dtype lib st mem 3 1 32)
+      (check-dl-dtype lib st mem 4 0 64) (check-dl-dtype lib st mem 5 1 64)
+      (check-dl-dtype lib st mem 6 6 8) (check-dl-dtype lib st mem 7 2 16)
+      (check-dl-dtype lib st mem 8 4 16) (check-dl-dtype lib st mem 9 1 8)
+      (check-dlpack-export lib st mem)
+      (check-dlpack-export-bounds lib st mem)
+      (check-dlpack-pin-oom lib mem)
+      (check-dlpack-lifetime lib st mem)
+      (check-dlpack-import lib worker st mem)
+      (check-dlpack-import-errors lib worker st mem)
+      (check-dlpack-import-bounds lib worker st mem)
+      (check-dlpack-import-snapshot lib worker st mem)
+      (check-dlpack-refusals lib st mem)
+      (check-dlpack-closed-refusals lib st mem)
+      (check-dlpack-threads lib worker st mem)
+      (check-dlpack-fork lib st mem)
+      (check-dlpack-fork-live lib st mem)
+      (check-dlpack-full lib worker mem)
+      (check-dlpack-shutdown lib worker mem)
+      (check-dlpack-first-import lib worker mem)
+      (check-dlpack-large-bytes lib st mem)
+      (check-dlpack-slot63 lib st mem)
+      (check-dlpack-fork-lock lib worker st mem)
+      (let* ((st (check-dlpack-fork-multi lib worker st mem))
+             (out mem) (shape (ffi-ptr-add mem 16)) (src (ffi-ptr-add mem 144))
+             (mt (ffi-ptr-add mem 272)) (ctx (ffi-ptr-add mem 336)) (cell (ffi-ptr-add mem 400))
+             (before (ffi-read-i64-fx ctx 0)))
+        (ffi-write-ptr ctx 8 lib)
+        (ffi-write-ptr ctx 16 st)
+        (ffi-write-f32 src 0 42.5) (ffi-write-f32 src 4 -1.0)
+        (check (and (fx= (dl-upload lib st 0 src 2 out) 0)
+                    (fx= (dl-export lib st (ffi-read-u64 out 0) 1 0 out) 0)) "the surviving export")
+        (let ((descriptor (ffi-read-ptr out 0)))
+          (dl-descriptor mt shape src ctx (sym worker "p1_bridge_dl_deleter"))
+          (check (and (fx= (dl-import lib st mt 1 out) 0) (fx= (session-call lib "alien_ml_ffi_destroy" st) 0)
+                      (fx= (ffi-read-i64-fx ctx 0) (fx+ before 1)) (dl-stats? lib cell 1 1 8)
+                      (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 42.5))
+            "destroy deletes the import and detaches the export, buffer and all")
+          (c-free mem)
+          descriptor)))))
+
 ;; Dispose, shut down and unload the bridge while other threads still hold buffers, then let them exit.
-(def- check-thread-buffers ((lib int) (worker int)) -> nil (!ffi !io)
+(def- check-thread-buffers ((lib int) (worker int) (descriptor int)) -> nil (!ffi !io)
   (let* ((n 4) (mem (c-calloc 1 (fx+ 64 (fx* n 128)))) (records (ffi-ptr-add mem 64)))
     (check (and (not (= mem 0)) (fx= (c-barrier-init mem 0 (fx+ n 1)) 0)) "set up backend name threads")
     (c-alarm 60)
@@ -864,11 +2155,19 @@
           "disposal gives back the index key and keeps the buffer key, so exiting threads still free their buffers"))
       (check (equal (ffi-read-cstr mine 128) (unknown-text "backend_of_main"))
         "the text of an unknown backend outlives disposal")
+      (check (and (dl-stats? lib (ffi-ptr-add mem 32) 1 1 8)
+                  (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 0) 42.5))
+        "DLPack accounting and the detached buffer both outlive disposal")
       (c-barrier-wait mem)
       (c-barrier-wait mem)
       (check (and (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_thread_detach")) 0)
                   (fx= (call-c-fn (c-fn () -> i32) (sym lib "alien_lib_shutdown")) 0)) "bridge and Alien runtime release cleanly")
       (check (fx= (c-close lib) 0) "dlclose succeeds for the bridge while 4 threads hold buffers")
+      ;; The first export pinned the library with RTLD_NODELETE, and the freestanding deleter
+      ;; needs no hosted runtime, so this is the C contract rather than a lucky address.
+      (check (f64= (ffi-read-f32 (ffi-read-ptr descriptor 0) 4) -1.0)
+        "a detached buffer stays valid through shutdown and dlclose")
+      (dl-delete descriptor)
       (c-barrier-wait mem)
       (check (join-namers records n t) "each thread's text outlives disposal and dlclose until that thread exits")
       (check (equal (ffi-read-cstr mine 128) (unknown-text "backend_of_main")) "other threads' exits leave this thread's text alone"))
@@ -878,6 +2177,11 @@
 
 ;; Exercise every requested symbol, then cleanly tear down both the bridge and its embedding runtime.
 (def- exercise ((lib int) (worker int) (buf int)) -> nil (!ffi !io !fs-ro !try)
+  ;; These children come first, while no call has touched the library at all.
+  (check-fork lib 0 buf 'dl-stats-cold
+    "DLPack stats before any session write every counter, take NULLs, and attach no runtime thread")
+  (check-native-fork lib 0 buf 'dl-stats-keys
+    "DLPack stats still answer with every pthread key exhausted")
   (check (and (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_ffi_abi_version")) 1)
               (= (call-c-fn (c-fn () -> u32) (sym lib "alien_ml_dlpack_abi_version")) 1)) "both ABI versions are 1")
   (check-fork lib 0 buf 'dispose "child with an uninitialized registry can dispose on its first call")
@@ -915,13 +2219,15 @@
                   (fx= (dispose lib) -2) (fx= (session-call lib "alien_ml_ffi_destroy" next) 0))
         "NULL backend defaults to auto; a stale token cannot affect a new session")
       (check-native-fork lib next buf 'idle "child can also initialize after the parent destroys all sessions")
-      (check-native-fork lib next buf 'dispose "child can dispose an inherited empty registry on its first call")))
+      (check-native-fork lib next buf 'dispose "child can dispose an inherited empty registry on its first call")
+      ))
+  (let ((descriptor (check-dlpack lib worker)))
   (if (under-memcheck?) (print "[NOTE] native runs only: buffer reuse, which Memcheck delays; its leak check covers exited threads")
     (let ((rec (c-calloc 1 128)))
       (check (and (not (= rec 0)) (buffer-reused? lib (sym worker "p1_bridge_once_worker") rec nil 64))
         "a thread's unknown-backend buffer is freed when the thread exits")
       (c-free rec)))
-  (check-thread-buffers lib worker))
+  (check-thread-buffers lib worker descriptor)))
 
 ;; Open with RTLD_NOW so missing imports cannot pass silently.
 (def- open-library ((path str)) -> int !ffi
@@ -939,8 +2245,25 @@
     (let* ((lib (open-library so)) (worker (open-library worker-so)) (buf (c-calloc 1 105)))
       (if (= buf 0) (error "test scratch allocation failed")
         (unwind-protect (progn (check-symbols nm so lib) (exercise lib worker buf)) (c-free buf)))
-      (check (and (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_worker_alien_lib_shutdown")) 0)
-                  (fx= (c-close worker) 0) (= (c-open so 6) 0)) "dlclose succeeds for the worker, and the bridge is gone"))))
+      ;; RTLD_NOLOAD finding it proves the pin kept the image. A real load after that gets
+      ;; the same image back, and init refuses it, so reload is terminal in this process.
+      (let ((pinned (c-open so 6)))
+        (check (and (not (= pinned 0)) (fx= (c-close pinned) 0)) "the bridge stays pinned as a deleter left it"))
+      (let ((again (c-open so 2)))
+        ;; Calling the worker's deleter attached this thread to its runtime, so detach first.
+        (check (and (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_worker_alien_lib_thread_detach")) 0)
+                    (fx= (call-c-fn (c-fn () -> i32) (sym worker "p1_worker_alien_lib_shutdown")) 0)
+                    (fx= (c-close worker) 0) (not (= again 0))
+                    (fx= (call-c-fn (c-fn () -> i32) (sym again "alien_lib_init")) -1)
+                    (fx= (c-close again) 0))
+          "dlclose succeeds for the worker, while the pinned bridge won't reload in this process")
+        ;; One reference remains, and it's the pin's. Closing that one too would unload a
+        ;; library that had merely leaked a reference, so only RTLD_NODELETE (4102, not the
+        ;; 6 of RTLD_NOW|RTLD_NOLOAD) leaves the image there for NOLOAD to find.
+        (check (fx= (c-close again) 0) "the pin's own reference closes too")
+        (let ((still (c-open so 6)))
+          (check (and (not (= still 0)) (fx= (c-close still) 0))
+            "RTLD_NODELETE keeps the image mapped with no references left at all"))))))
 
 ;; Run from the repository root; the outer suite preflights the hosted compiler and nm.
 (def main () -> i64 (!ffi !io !fs-ro !exec !try)
