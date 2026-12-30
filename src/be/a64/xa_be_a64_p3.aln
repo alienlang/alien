@@ -1546,7 +1546,12 @@
 ;; Fail-closed SP/FP write check (mirrors `xa-be-a64-sprel-writes-29-31-p`, failing closed on unknown/atomic/`adr-str-*` ops).
 (def- xa-be-a64-p3-mod-sp-fp-p (ins)
   (let ((op (car ins)))
-    (if (or (not (xa-be-a64-rcs-known-op-p op)) (xa-fs-a64-ord-atomic-p op))
+    ;; Frequent known non-atomic ops first; the full case is too large for dispatch and compares symbols one by one.
+    (case op ((mov-rr ldur-x movz and-bm add-i ubfm ldr-x sbfm sub-i add-r csel movk sub-r orr-r adr-ldr-x mul) (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))
+      ((bcond cmp-i stur-x lbl bl cmp-r stp-off str-x b tst-bm) nil) (else (xa-be-a64-p3-mod-sp-fp-cold-p ins op)))))
+;; Cold tail of `xa-be-a64-p3-mod-sp-fp-p` for every op outside its frequent set.
+(def- xa-be-a64-p3-mod-sp-fp-cold-p (ins op)
+  (if (or (not (xa-be-a64-rcs-known-op-p op)) (xa-fs-a64-ord-atomic-p op))
       t
       (case op
         ((lbl b b-far bcond bcond-far bl blr br ret nop brk
@@ -1580,7 +1585,7 @@
          (let ((r1 (nth 1 ins)) (r2 (nth 2 ins)) (b (nth 3 ins)))
            (or (equal r1 29) (equal r1 31) (equal r2 29) (equal r2 31) (equal b 29) (equal b 31))))
         ((stp-pre) (let ((b (nth 3 ins))) (or (equal b 29) (equal b 31))))
-        (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
+        (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31)))))))
 
 ;; Scan body after prologue verifying `sp == x29 - fsz` everywhere except canonical `mov sp,x29; ldp x29,x30; ret/ext-b`.
 (def- xa-be-a64-p3-sp-fixed-body-p (xs)
@@ -2540,13 +2545,15 @@
 (def- xa-be-a64-p3-ins-has-gpr-p (ins (r i64)) -> bool
   (let ((op (car ins)))
     (case op
-      ((lbl nop b b-far bcond bcond-far ret brk bl blr align8 align16 align16-pad align32 zeros bytes qs-chk
+      ((mov-rr ldur-x and-bm add-i ubfm ldr-x sbfm sub-i stur-x cmp-r str-x) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
+      ((movz cmp-i adr-ldr-x tst-bm) (equal (nth 1 ins) r)) ((bcond lbl bl b) nil)
+      ((nop b-far bcond-far ret brk blr align8 align16 align16-pad align32 zeros bytes qs-chk
         dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-sy dsb-ish dsb-ishst isb wfi wfe yield clrex msr-daifset msr-daifclr tlbi-vmalle1 tlbi-vmalle1is cnt-8b addv-8b) nil)
       ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q fmov-dx fmov-sx scvtf-dx) (equal (nth 2 ins) r))
       ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) (or (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (equal (nth 3 ins) r))
-      ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s movz movn movk cset adr-lbl adr-lbl-add adr-ldr-x cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far br mrs-cntvct mrs-tpidr msr-tpidr mrs-ctr-el0 mrs-sysreg msr-sysreg dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is) (equal (nth 1 ins) r))
-      ((mov-rr neg-r mvn-r mvn-w clz rbit rev rev32 ror-i32 ror-i64 add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm adr-str-x cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x str-x stur-x str-w stur-w str-h stur-h str-b stur-b ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
+      ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s movn movk cset adr-lbl adr-lbl-add cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far br mrs-cntvct mrs-tpidr msr-tpidr mrs-ctr-el0 mrs-sysreg msr-sysreg dc-cvau prfm dc-cvac dc-civac dc-ivac ic-ivau tlbi-vae1 tlbi-vae1is) (equal (nth 1 ins) r))
+      ((neg-r mvn-r mvn-w clz rbit rev rev32 ror-i32 ror-i64 add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 adr-str-x cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x str-w stur-w str-h stur-h str-b stur-b ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
        (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
       ((madd msub) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r) (equal (nth 4 ins) r)))
       (else (if (let ((s (str op))) (and (fx>= (len s) 2) (or (string-eq-at s 0 "v-") (string-eq-at s 0 "f")))) nil
@@ -2560,6 +2567,7 @@
 (def- xa-be-a64-p3-fpr-ud (ins)
   (let ((op (car ins)))
     (case op
+      ((mov-rr ldur-x movz bcond cmp-i stur-x lbl and-bm add-i ldp-off cmp-r stp-off str-x ubfm ldr-x sbfm sub-i add-r b tst-bm csel movk sub-r orr-r cbz mul cbnz ret) '(0 . 0))
       ((bl blr) '(255 . 4294902015))
       ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq fmov-dx fmov-sx scvtf-dx fmov-di fmov-si v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2) (cons 0 (xa-be-a64-p3-fbit (nth 1 ins))))
       ((ldp-d-off ldp-q-off) (cons 0 (fxor (xa-be-a64-p3-fbit (nth 1 ins)) (xa-be-a64-p3-fbit (nth 2 ins)))))
@@ -2591,8 +2599,11 @@
 (def- xa-be-a64-p3-x29-esc-ins-p (ins) -> bool
   (let ((op (car ins)))
     (cond
-      ((or (equal ins '(stp-pre 29 30 31 -2)) (equal ins '(ldp-post 29 30 31 2))
-           (equal ins '(mov-rr 29 31)) (equal ins '(mov-rr 31 29))) nil)
+      ((case op
+         (stp-pre (equal ins '(stp-pre 29 30 31 -2)))
+         (ldp-post (equal ins '(ldp-post 29 30 31 2)))
+         (mov-rr (or (equal ins '(mov-rr 29 31)) (equal ins '(mov-rr 31 29))))
+         (else nil)) nil)
       ((and (or (eq op 'sub-i) (eq op 'sub-i12) (eq op 'add-i) (eq op 'add-i12)) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)) nil)
       ((and (eq op 'cmp-sp) (equal (nth 1 ins) 31) (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))) nil)
       ((case op ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q stp-d-off ldp-d-off stp-q-off ldp-q-off) t) (else nil)) nil)
@@ -2809,6 +2820,7 @@
 ;; Packed `(lat << 2) | pipe` (`0`=Int ALU, `1`=Mem, `2`=FP/NEON) for Neoverse-V2 / Apple Silicon latency hiding.
 (def- xa-be-a64-p3-lat-pipe (op)
   (case op
+    ((mov-rr movz bcond cmp-i lbl and-bm add-i bl cmp-r ubfm sbfm sub-i add-r b tst-bm csel movk sub-r orr-r cbz cbnz ret) 4)
     ((fdiv-d fsqrt-d fdiv-s fsqrt-s v-fdiv v-fsqrt) 50) ((sdiv udiv udiv32) 48)
     ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldp-off adr-ldr-x ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off) 17)
     ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off) 5)
@@ -2827,6 +2839,7 @@
 ;; Memory descriptor `(list mk mb mlo mhi)` of `ins`.
 (def- xa-be-a64-p3-mem-desc (ins op sp-fsz)
   (case op
+    ((mov-rr movz bcond cmp-i lbl and-bm add-i bl cmp-r ubfm sbfm sub-i add-r b tst-bm csel movk sub-r orr-r cbz mul cbnz ret) '(0 -1 0 -1))
     ((ldr-x ldur-x ldr-d ldur-d str-x stur-x str-d stur-d) (xa-be-a64-p3-mk-mdesc (or (eq op 'str-x) (eq op 'stur-x) (eq op 'str-d) (eq op 'stur-d)) (nth 2 ins) (nth 3 ins) 8 sp-fsz))
     ((ldr-w ldur-w ldrsw-x ldursw-x ldr-s ldur-s str-w stur-w str-s stur-s) (xa-be-a64-p3-mk-mdesc (or (eq op 'str-w) (eq op 'stur-w) (eq op 'str-s) (eq op 'stur-s)) (nth 2 ins) (nth 3 ins) 4 sp-fsz))
     ((ldr-h ldur-h ldrsh-x ldursh-x str-h stur-h) (xa-be-a64-p3-mk-mdesc (or (eq op 'str-h) (eq op 'stur-h)) (nth 2 ins) (nth 3 ins) 2 sp-fsz))
