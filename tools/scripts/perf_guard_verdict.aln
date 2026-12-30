@@ -5,10 +5,16 @@
           build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test
-          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test vec-to-list jstr cov-listing-state cov-path-state cov-resolve-run cov-trusted-path)
+          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test vec-to-list jstr cov-listing-state cov-path-state cov-resolve-run cov-trusted-path all-give-p all-p none-p)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
+  ;; For self-tests with many cases: true when f gives `want` for every string of xs, a true value for all, or nil for all. Prints the first that fails.
+  (def all-give-p ((f any) (want any) (xs (list str))) -> bool !io (cases-p f xs (lambda (r) (equal r want)) (cat "does not give " (str want))))
+  (def all-p ((f any) (xs (list str))) -> bool !io (cases-p f xs (lambda (r) (not (null r))) "is not accepted"))
+  (def none-p ((f any) (xs (list str))) -> bool !io (cases-p f xs (lambda (r) (null r)) "is accepted"))
+  (def- cases-p ((f any) (xs (list str)) (good any) (say str)) -> bool !io
+    (cond ((null xs) t) ((good (f (car xs))) (cases-p f (cdr xs) good say)) (t (print (cat "  failing case: " (jstr (car xs)) " " say)) nil)))
   ;; ===========================================================================
   ;; Categories, tolerances and floors
   ;; ===========================================================================
@@ -989,13 +995,9 @@
            (rl (sh/exec-cmd (list "/usr/bin/env" "GIT_LITERAL_PATHSPECS=1" "/usr/bin/env" "-u" "GIT_LITERAL_PATHSPECS" "-u" "GIT_GLOB_PATHSPECS"
                                   "-u" "GIT_NOGLOB_PATHSPECS" "-u" "GIT_ICASE_PATHSPECS" "git" "-c" "core.hooksPath=/dev/null" "ls-files" "--" ":(glob)lib/*.aln") "")))
       (and (cov-any-trigger-p (list "docs/a.md" "bench/foo/a.aln"))
-           (cov-any-trigger-p (list "bench/perf_guard/coverage_manifest.sexp"))
-           (cov-any-trigger-p (list "tools/scripts/perf_guard/catalog.aln"))
-           (cov-any-trigger-p (list "tools/scripts/perf_guard/coverage.aln"))
-           (cov-any-trigger-p (list "tools/scripts/check_perf_guard_coverage.aln"))
-           (cov-any-trigger-p (list "tools/scripts/perf_guard_verdict.aln"))
-           (cov-any-trigger-p (list "examples/web/starter_api.aln"))
-           (cov-any-trigger-p (list "lib/db_mobile/profile_core_native.aln"))
+           (all-p (lambda ((x str)) -> bool (cov-any-trigger-p (list x))) (list "bench/perf_guard/coverage_manifest.sexp"
+               "tools/scripts/perf_guard/catalog.aln" "tools/scripts/perf_guard/coverage.aln" "tools/scripts/check_perf_guard_coverage.aln"
+               "tools/scripts/perf_guard_verdict.aln" "examples/web/starter_api.aln" "lib/db_mobile/profile_core_native.aln"))
            (not (cov-any-trigger-p (list "docs/a.md" "lib/str.aln" "tools/scripts/perf_guard/bloat.aln")))
            (null (cov-push-deletion-errs (list "bench/other/a.aln") nil))
            (fx= (len (cov-push-deletion-errs (cov-protected-paths) nil)) 4)
