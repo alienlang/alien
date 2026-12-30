@@ -98,6 +98,10 @@
   (def- (readable-eng r m) ((st (ss/CoreState r m))) -> (? en/Engine)
     (if (ss/phase-readable-p (ss/corestate-phase st)) (ss/corestate-eng st) nil))
 
+  ;; Snapshot identity of eng on st.
+  (def- (snap-id r m) ((st (ss/CoreState r m)) (eng en/Engine)) -> qr/SnapId
+    (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))
+
   ;; Fields of a body that is a list of exactly n items, or nil for any other body.
   (def- body-fields ((body pr/Mv) (n i64)) -> (? (vec pr/Mv))
     (let ((xs (sc/mv-as-list body))) (if (or (null xs) (not (fx= (vec-len xs) n))) nil xs)))
@@ -123,19 +127,18 @@
 
   ;; OP-POLL body: null or empty list. Returns dirty live-query IDs and handle status flags.
   (def (handle-poll r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((eng (ss/corestate-eng st))
+    (let* ((eng (ss/corestate-eng st)) (ph (ss/corestate-phase st))
            (dirty (lv/live-dirty-ids (ss/corestate-live st)))
-           (def? (fx= (ss/corestate-phase st) (ss/PHASE-READY-DEFERRED)))
-           (ro (if (or (null eng) def?) nil (en/engine-read-only eng)))
-           (pois (or (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
+           (ro (if (or (null eng) (fx= ph (ss/PHASE-READY-DEFERRED))) nil (en/engine-read-only eng)))
+           (pois (or (fx= ph (ss/PHASE-POISONED))
                      (and (not (null eng)) (en/engine-poisoned eng))))
            (fence (and (not (null eng)) (en/engine-rebuild-fence-pending eng))))
       (ss/core-ok-out st (pr/MvList (vec (sc/i64-list-to-mv dirty) (pr/MvBool pois) (pr/MvBool ro) (pr/MvBool fence))))))
 
   ;; OP-NEW-ID body: [csprng-8-bytes]. Derives a non-zero 60-bit random primary key (section 6.1).
   (def (handle-new-id r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let* ((xs (sc/mv-as-list body))
-           (bs (if (and (not (null xs)) (fx= (vec-len xs) 1)) (sc/mv-as-bytes (vec-ref xs 0)) nil)))
+    (let* ((xs (body-fields body 1))
+           (bs (if (null xs) nil (sc/mv-as-bytes (vec-ref xs 0)))))
       (if (or (null bs) (not (fx= (len bs) 8)))
         (bad-req st)
         (let* ((lo (bytes-u32-at bs 0))
@@ -206,34 +209,27 @@
   ;; Body of fast-get-body-vcache. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
   (def- (fast-get-body-vcache-w r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
       -> (pair (? (ss/CoreState r m)) (res/Result str i64))
-    (let ((eng (ss/corestate-eng st)))
-      (cond
-        ((or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
-         (cons nil (res/Err (sl/ADM-ABI-ERR-NOT-OPEN))))
-        ((en/engine-poisoned eng) (cons nil (res/Err (sl/ADM-ABI-ERR-POISONED))))
-        ((ss/core-state-table-quarantined-p st tid) (cons nil (res/Err (sl/ADM-ABI-ERR-CORRUPT))))
-        (t
-         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
-           (if (null ts)
-             (cons nil (res/Err (sl/ADM-ABI-ERR-NOT-FOUND)))
-             (let* ((pc (if (fx>= pk 0) (get-or (en/tablesnap-packed-chunks ts) (fxshr pk 6) nil) nil))
-                    (hit (if (null pc) nil
-                           (let* ((off (fxand pk 63)) (offs (cd/packedchunk-offs pc))
-                                  (o0 (i32-vec-ref offs off)) (o1 (i32-vec-ref offs (fx+ off 1))))
-                             (if (fx<= o1 o0) nil
-                               (let* (((sb0 !strbuf) (strbuf-new (fx+ 6 (fx- o1 o0))))
-                                      ((sb1 !strbuf) (strbuf-push-u32! sb0 519))
-                                      ((sb2 !strbuf) (strbuf-push-u16! sb1 512))
-                                      ((sb3 !strbuf) (strbuf-push-slice! sb2 (cd/packedchunk-data pc) o0 o1)))
-                                 (strbuf-to-str sb3)))))))
-               (if (not (null hit))
-                 (cons nil (res/Ok hit))
-                 (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
-                        (vr (en/tablesnap-get-row-vcache ts pk vc))
-                        (nst0 (read-state-change st vr)))
-                   (match (vv/vblkresult-val vr)
-                     ((res/Err ee) (cons nst0 (res/Err (abi-err-from-eng ee))))
-                     ((res/Ok r0) (cons nst0 (res/Ok (sc/encode-get-body r0))))))))))))))
+    (bind (ts err) (readable-table st tid)
+      (if (null ts)
+        (cons nil (res/Err err))
+        (let* ((pc (if (fx>= pk 0) (get-or (en/tablesnap-packed-chunks ts) (fxshr pk 6) nil) nil))
+                (hit (if (null pc) nil
+                       (let* ((off (fxand pk 63)) (offs (cd/packedchunk-offs pc))
+                              (o0 (i32-vec-ref offs off)) (o1 (i32-vec-ref offs (fx+ off 1))))
+                         (if (fx<= o1 o0) nil
+                           (let* (((sb0 !strbuf) (strbuf-new (fx+ 6 (fx- o1 o0))))
+                                  ((sb1 !strbuf) (strbuf-push-u32! sb0 519))
+                                  ((sb2 !strbuf) (strbuf-push-u16! sb1 512))
+                                  ((sb3 !strbuf) (strbuf-push-slice! sb2 (cd/packedchunk-data pc) o0 o1)))
+                             (strbuf-to-str sb3)))))))
+           (if (not (null hit))
+             (cons nil (res/Ok hit))
+             (let* ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
+                    (vr (en/tablesnap-get-row-vcache ts pk vc))
+                    (nst0 (read-state-change st vr)))
+               (match (vv/vblkresult-val vr)
+                 ((res/Err ee) (cons nst0 (res/Err (abi-err-from-eng ee))))
+                 ((res/Ok r0) (cons nst0 (res/Ok (sc/encode-get-body r0)))))))))))
 
   ;; Point and range fast paths report no state change on clean cache hits, but always propagate quarantine.
   (def- (read-state-change r m a) ((st (ss/CoreState r m)) (vr (vv/VblkResult a))) -> (? (ss/CoreState r m))
@@ -244,36 +240,40 @@
   (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (res/Result str i64)
     (cdr (fast-get-body-vcache st tid pk)))
 
+  ;; Table tid of a readable, unpoisoned handle, or the direct-read error that refuses it.
+  (def- (readable-table r m) ((st (ss/CoreState r m)) (tid i64)) -> (values (? en/TableSnap) i64)
+    (let ((eng (ss/corestate-eng st)))
+      (cond
+        ((or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
+         (values nil (sl/ADM-ABI-ERR-NOT-OPEN)))
+        ((en/engine-poisoned eng) (values nil (sl/ADM-ABI-ERR-POISONED)))
+        ((ss/core-state-table-quarantined-p st tid) (values nil (sl/ADM-ABI-ERR-CORRUPT)))
+        (t (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+             (values ts (if (null ts) (sl/ADM-ABI-ERR-NOT-FOUND) 0)))))))
+
   ;; Step 1 of zero-GC direct point lookup: verify blocks for lazy RowSegView outside with-arena (0 alloc on warm hit).
   ;; Returns (values new-st-or-nil status o0 o1): status=0 verified span [o0..o1), status=1 stateless emit, status<0 err.
   (def (fast-get-prepare-vcache r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
       -> (values (? (ss/CoreState r m)) i64 i64 i64)
-    (let ((eng (ss/corestate-eng st)))
-      (cond
-        ((or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
-         (values nil (sl/ADM-ABI-ERR-NOT-OPEN) 0 0))
-        ((en/engine-poisoned eng) (values nil (sl/ADM-ABI-ERR-POISONED) 0 0))
-        ((ss/core-state-table-quarantined-p st tid) (values nil (sl/ADM-ABI-ERR-CORRUPT) 0 0))
-        (t
-         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
-           (if (null ts)
-             (values nil (sl/ADM-ABI-ERR-NOT-FOUND) 0 0)
-             (let ((sv (en/tablesnap-seg-view ts)))
-               (cond
-                 ((or (null sv) (not (rsv/rowsegview-is-lazy-p sv))
-                      (cd/delta-has (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)
-                      (has (en/tablesnap-tombstones ts) pk))
-                  (values nil 1 0 0))
-                 (t
-                  (let ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                    (bind (idx o0 o1 ok vc1 d1 cid) (rsv/row-seg-prepare-get-vcache sv tid pk vc)
-                      (let ((nst (if (or d1 (not (null cid)))
-                                   (ss/core-state-commit-vcache st vc1 d1 cid)
-                                   nil)))
-                        (cond
-                          ((not ok) (values nst (sl/ADM-ABI-ERR-CORRUPT) 0 0))
-                          ((fx< idx 0) (values nst 2 0 0))
-                          (t (values nst 0 o0 o1)))))))))))))))
+    (bind (ts err) (readable-table st tid)
+      (if (null ts)
+        (values nil err 0 0)
+        (let ((sv (en/tablesnap-seg-view ts)))
+          (cond
+            ((or (null sv) (not (rsv/rowsegview-is-lazy-p sv))
+                 (cd/delta-has (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)
+                 (has (en/tablesnap-tombstones ts) pk))
+             (values nil 1 0 0))
+            (t
+             (let ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
+               (bind (idx o0 o1 ok vc1 d1 cid) (rsv/row-seg-prepare-get-vcache sv tid pk vc)
+                 (let ((nst (if (or d1 (not (null cid)))
+                              (ss/core-state-commit-vcache st vc1 d1 cid)
+                              nil)))
+                   (cond
+                     ((not ok) (values nst (sl/ADM-ABI-ERR-CORRUPT) 0 0))
+                     ((fx< idx 0) (values nst 2 0 0))
+                     (t (values nst 0 o0 o1))))))))))))
 
   ;; Step 2 of zero-GC direct point lookup (runs inside with-arena; zero state mutation).
   ;; status=0 decodes verified span [o0..o1), status=2 emits not-found, status=1 handles packed/delta/eager paths.
@@ -300,15 +300,10 @@
 
   ;; True iff direct range scan on tid cannot mutate VerifiedCache (no lazy RowSegView -> 100% safe in with-arena).
   (def (fast-range-is-stateless-p r m) ((st (ss/CoreState r m)) (tid i64)) -> bool
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng) (en/engine-poisoned eng)
-              (ss/core-state-table-quarantined-p st tid))
-        nil
-        (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
-          (if (null ts)
-            nil
-            (let ((sv (en/tablesnap-seg-view ts)))
-              (or (null sv) (not (rsv/rowsegview-is-lazy-p sv)))))))))
+    (bind (ts _) (readable-table st tid)
+      (and (not (null ts))
+           (let ((sv (en/tablesnap-seg-view ts)))
+             (or (null sv) (not (rsv/rowsegview-is-lazy-p sv)))))))
 
   ;; True iff schema cols is non-null 3-col (int, int, str) so chunk scan can inline all pushes without match-on-sb.
   (def- cols-iit-nonnull-p ((cols (list dbt/ColDef))) -> bool
@@ -316,34 +311,29 @@
       nil
       (let ((c0 (car cols)) (c1 (car (cdr cols))) (c2 (car (cdr (cdr cols)))))
         (and (not (dbt/coldef-nullable c0)) (not (dbt/coldef-nullable c1)) (not (dbt/coldef-nullable c2))
-             (or (eq (dbt/coldef-type c0) 'i64) (eq (dbt/coldef-type c0) 'int))
-             (or (eq (dbt/coldef-type c1) 'i64) (eq (dbt/coldef-type c1) 'int))
-             (or (eq (dbt/coldef-type c2) 'str) (eq (dbt/coldef-type c2) 'text))))))
+             (fx= (val/col-type-byte (dbt/coldef-type c0)) 1) (fx= (val/col-type-byte (dbt/coldef-type c1)) 1)
+             (fx= (val/col-type-byte (dbt/coldef-type c2)) 4)))))
 
   ;; Push one DbRow specialized for non-null (int, int, str) tables; falls back cleanly to push-dbrow-mv! on mismatch.
   (def- push-row-iit! ((sb !strbuf) (r dbt/DbRow)) -> !strbuf
     (let ((vs (dbt/dbrow-vals r)))
       (if (not (fx= (vec-len vs) 3))
         (sc/push-dbrow-mv! sb r)
-        (match (vec-ref vs 0)
-          ((dbt/DbInt v0)
-           (match (vec-ref vs 1)
-             ((dbt/DbInt v1)
-              (match (vec-ref vs 2)
-                ((dbt/DbText v2)
-                 (let* (((s1 !strbuf) (strbuf-push-u32! sb 519))
-                        ((s2 !strbuf) (strbuf-push-u16! s1 768))
-                        ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
-                        ((s4 !strbuf) (strbuf-push-u32! s3 775))
-                        ((s5 !strbuf) (strbuf-push-u16! s4 768))
-                        ((s6 !strbuf) (strbuf-push-u64! s5 v0))
-                        ((s7 !strbuf) (strbuf-push-u56! s6 (fxor 3 (fxshl (fxand v1 281474976710655) 8))))
-                        ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
-                                                                 (fxshl (len v2) 24)))))
-                   (strbuf-push-str! s8 v2)))
-                (_ (sc/push-dbrow-mv! sb r))))
-             (_ (sc/push-dbrow-mv! sb r))))
-          (_ (sc/push-dbrow-mv! sb r))))))
+        (let ((v0 (match (vec-ref vs 0) ((dbt/DbInt x) x) (_ nil)))
+              (v1 (match (vec-ref vs 1) ((dbt/DbInt x) x) (_ nil)))
+              (v2 (match (vec-ref vs 2) ((dbt/DbText x) x) (_ nil))))
+          (if (or (null v0) (null v1) (null v2))
+            (sc/push-dbrow-mv! sb r)
+            (let* (((s1 !strbuf) (strbuf-push-u32! sb 519))
+                   ((s2 !strbuf) (strbuf-push-u16! s1 768))
+                   ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
+                   ((s4 !strbuf) (strbuf-push-u32! s3 775))
+                   ((s5 !strbuf) (strbuf-push-u16! s4 768))
+                   ((s6 !strbuf) (strbuf-push-u64! s5 v0))
+                   ((s7 !strbuf) (strbuf-push-u56! s6 (fxor 3 (fxshl (fxand v1 281474976710655) 8))))
+                   ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
+                                                            (fxshl (len v2) 24)))))
+              (strbuf-push-str! s8 v2)))))))
 
   ;; Find smallest index j in [off..end] with cnts[j] - cnts[off] == need (used when lim truncates mid-chunk).
   (def- find-cnt-cutoff ((cnts u8-vec) (base-cnt i64) (j i64) (end i64) (need i64)) -> i64
@@ -451,7 +441,7 @@
                          (cons nst (res/Err (sl/ADM-ABI-ERR-WORK-LIMIT)))
                          (cons nst (finish-fast-range (car pr))))))))
                  (t
-                  (let* ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))
+                  (let* ((sid (snap-id st eng))
                          (vr (qr/qry-exec-vcache snap sid tid (qr/AccPkRange lo hi) (qr/QPredTrue) nil nil
                                                  (qr/PageAll lim) (qr/make-qrybudget 10000000 16777216 100000) vc))
                          (nst (read-state-change st vr)))
@@ -554,18 +544,17 @@
 
   ;; Encode a list of aggregate DbVals as the 1-row MvList [[0, [v0, ...]]] without list-to-vec.
   (def- dbval-list-row0-mv ((vs (list dbt/DbVal))) -> pr/Mv
-    (let* ((n (len vs))
-           (mvs (if (fx= n 0) (sc/mv-list-0) (pr/MvList (dbval-list-mv-loop vs 0 (vec-make n (pr/MvNull)))))))
-      (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0) mvs))))))
+    (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0)
+                                    (pr/MvList (dbval-list-mv-loop vs 0 (vec-make (len vs) (pr/MvNull)))))))))
 
   ;; Encode a list of GroupRow results into an MvList of [key-mv, [agg-vals...]].
   (def- encode-groups-loop ((gs (list qr/GroupRow)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
     (if (null gs)
       out
-      (let* ((g (car gs))
-             (mvs (dbval-list-row0-mv (qr/grouprow-values g))))
+      (let ((g (car gs)))
         (encode-groups-loop (cdr gs) (fx+ i 1)
-                            (vec-set out i (pr/MvList (vec (sc/dbval-to-mv (qr/grouprow-key g)) mvs)))))))
+                            (vec-set out i (pr/MvList (vec (sc/dbval-to-mv (qr/grouprow-key g))
+                                                           (dbval-list-row0-mv (qr/grouprow-values g)))))))))
 
   ;; Error of a verified read or decode with status code.
   (defmacro sl-vblk-err (vc d cid code) `(vv/vv-vblk-err ,vc ,d ,cid ,code ""))
@@ -580,10 +569,18 @@
   (defmacro with-query (name result body)
     `(match (vv/vblkresult-val ,result) ((res/Ok ,name) ,body) (_ (query-fail ,result))))
 
+  ;; The fields shared by all query specs, each nil when it does not decode. One decoder serves
+  ;; row specs and aggregate specs.
+  (def- query-head ((xs (vec pr/Mv)))
+      -> (values (? i64) (? qr/AccessPath) (? qr/QPred) (? qr/QryBudget))
+    ;; The never-taken self-call keeps one decoder for both spec kinds.
+    (if (fx< (vec-len xs) 0) (query-head xs)
+      (values (sc/mv-int-at xs 0) (sc/mv-to-access-path (vec-ref xs 1))
+              (sc/mv-to-pred (vec-ref xs 2) 1) (sc/mv-to-qry-budget (vec-ref xs 6)))))
+
   ;; Bind the fields shared by all query specs, or evaluate bad when one does not decode.
   (defmacro with-query-head (xs bad tid acc pred bud body)
-    `(let ((,tid (sc/mv-int-at ,xs 0)) (,acc (sc/mv-to-access-path (vec-ref ,xs 1)))
-           (,pred (sc/mv-to-pred (vec-ref ,xs 2) 1)) (,bud (sc/mv-to-qry-budget (vec-ref ,xs 6))))
+    `(bind (,tid ,acc ,pred ,bud) (query-head ,xs)
        (if (or (null ,tid) (null ,acc) (null ,pred) (null ,bud)) ,bad ,body)))
 
   ;; Decode and run a mode-0 row query spec xs, returning nil if any field fails to decode.
@@ -638,37 +635,43 @@
                ((res/Ok ops)
                 (cond
                   ((null gcol) (query-bad vc))
-                  ((fx= mode 1)
-                   (let ((vr (qr/qry-exec-agg-vcache snap sid tid acc pred ops bud vc)))
-                     (with-query r0 vr
-                       (items-out vr sid (dbval-list-row0-mv (qr/aggresult-values r0))
-                                  (qr/aggresult-work-charged r0) (qr/aggresult-heap-charged r0)))))
+                  ;; Ungrouped and grouped specs run the same aggregate driver; only the encoding of
+                  ;; its groups differs.
                   (t
-                   (let ((vr (qr/qry-exec-group-vcache snap sid tid acc pred gcol ops bud vc)))
+                   (let ((vr (qr/qry-exec-aggs snap tid acc pred (if (fx= mode 1) nil gcol) ops bud vc)))
                      (with-query r0 vr
-                       (let* ((gs (qr/groupresult-groups r0)) (gn (len gs))
-                              (gmv (if (fx= gn 0) (sc/mv-list-0)
-                                     (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull)))))))
-                         (items-out vr sid gmv (qr/groupresult-work-charged r0)
-                                    (qr/groupresult-heap-charged r0))))))))
+                       (items-out vr sid
+                         (if (fx= mode 1)
+                           (dbval-list-row0-mv (qr/aggresult-values r0))
+                           (let* ((gs (qr/groupresult-groups r0)) (gn (len gs)))
+                             (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull))))))
+                         (qr/groupresult-work-charged r0) (qr/groupresult-heap-charged r0)))))))
                (_ (query-bad vc))))))
         (t (query-bad vc)))))
 
-  ;; Bind xs to the list of the query spec mv, or fail on st when it is no list or its table is quarantined.
+  ;; The list of a query spec, or the status that refuses it: a bad request when it is no list,
+  ;; and corruption when its table is quarantined. The never-taken self-call keeps one check for
+  ;; queries, subscriptions and subscription results.
+  (def- (spec-fields r m) ((st (ss/CoreState r m)) (mv pr/Mv)) -> (values (? (vec pr/Mv)) i64)
+    (let ((xs (sc/mv-as-list mv)))
+      (cond
+        ((and (not (null xs)) (fx< (vec-len xs) 0)) (spec-fields st mv))
+        ((null xs) (values nil (sc/STATUS-BAD-REQUEST)))
+        (t (let ((tid (if (fx>= (vec-len xs) 1) (sc/mv-int-at xs 0) nil)))
+             (if (and (not (null tid)) (ss/core-state-table-quarantined-p st tid))
+               (values nil (sc/STATUS-CORRUPT))
+               (values xs 0)))))))
+
+  ;; Bind xs to the list of the query spec mv, or fail on st with the status that refuses it.
   (defmacro with-spec (xs st mv body)
-    `(let ((,xs (sc/mv-as-list ,mv)))
-       (if (null ,xs)
-         (bad-req ,st)
-         (let ((tid# (if (fx>= (vec-len ,xs) 1) (sc/mv-int-at ,xs 0) nil)))
-           (if (and (not (null tid#)) (ss/core-state-table-quarantined-p ,st tid#))
-             (ss/core-fail-code ,st (sc/STATUS-CORRUPT))
-             ,body)))))
+    `(bind (,xs err#) (spec-fields ,st ,mv)
+       (if (null ,xs) (ss/core-fail-code ,st err#) ,body)))
 
   ;; Run the query spec q of a subscription on the published snapshot of st.
   (def- (run-live-spec r m) ((st (ss/CoreState r m)) (eng en/Engine) (q (vec pr/Mv)))
       -> (vv/VblkResult (res/Result pr/Mv i64))
     (exec-query-spec-vc (en/engine-pub-snap eng)
-                        (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)) q
+                        (snap-id st eng) q
                         (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
 
   ;; Encode only what the app can see, for change detection: a row page (rows, has-more, next key), or values or groups.
@@ -678,7 +681,7 @@
     (match env
       ((pr/MvList xs)
        (let ((n (vec-len xs)))
-         (if (and (not (fx= n 7)) (not (fx= n 5)))
+         (if (not (or (fx= n 7) (fx= n 5)))
            (sc/mv-ok-resp env)
            (sc/mv-ok-resp (pr/MvList (if (fx= n 7)
                                        (vec (vec-ref xs 2) (vec-ref xs 3) (vec-ref xs 4))
@@ -691,9 +694,9 @@
       (if (null eng)
         (not-open st)
         (with-spec q st body
-          (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))
+          (let ((sid (snap-id st eng))
                 (snap (en/engine-pub-snap eng)) (vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-            (if (and (fx>= (vec-len q) 8) (fx<= (vec-len q) 10)
+            (if (and (let ((n (vec-len q))) (and (fx>= n 8) (fx<= n 10)))
                      (let ((mode (sc/mv-int-at q 7))) (and (not (null mode)) (fx= mode 0))))
               (let ((vr (run-row-query-vc snap sid q vc)))
                 (if (null vr)
@@ -712,16 +715,17 @@
         ((null eng) (not-open st))
         ((null xs) (bad-req st))
         (t
-         (with-spec q st (vec-ref xs 2)
-           (with-status tids st (sc/mv-to-i64-list (vec-ref xs 0))
-             (with-status structs st (sc/mv-to-i64-list (vec-ref xs 1))
-               (let* ((lsn (en/engine-published-lsn eng)) (vr (run-live-spec st eng q)) (st0 (ss/core-commit-vr st vr)))
-                 (with-status mv st0 (vv/vblkresult-val vr)
-                   (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn (live-visible-bytes mv))
-                     (let ((sub-id (lv/subresult-id sr)))
-                       (ss/core-ok-out (ss/core-state-with-live st0 (lv/subresult-registry sr)
-                                                                (put (ss/corestate-sub-specs st0) sub-id (vec-ref xs 2)))
-                                       (pr/MvList (vec (pr/MvInt sub-id) (pr/MvInt lsn) mv))))))))))))))
+         (let ((spec (vec-ref xs 2)))
+           (with-spec q st spec
+             (with-status tids st (sc/mv-to-i64-list (vec-ref xs 0))
+               (with-status structs st (sc/mv-to-i64-list (vec-ref xs 1))
+                 (let* ((lsn (en/engine-published-lsn eng)) (vr (run-live-spec st eng q)) (st0 (ss/core-commit-vr st vr)))
+                   (with-status mv st0 (vv/vblkresult-val vr)
+                     (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn (live-visible-bytes mv))
+                       (let ((sub-id (lv/subresult-id sr)))
+                         (ss/core-ok-out (ss/core-state-with-live st0 (lv/subresult-registry sr)
+                                                                  (put (ss/corestate-sub-specs st0) sub-id spec))
+                                         (pr/MvList (vec (pr/MvInt sub-id) (pr/MvInt lsn) mv)))))))))))))))
 
   ;; Reply [true] on st.
   (def- (true-out r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
@@ -740,7 +744,7 @@
 
   ;; OP-SUBSCRIPTION-RESULT body: [sub-id].
   (def (handle-sub-result r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (readable-eng st)) (sub-id (sc/mv-only-int body)))
+    (let ((eng (readable-eng st)) (sub-id (sc/mv-only-int body)) (specs0 (ss/corestate-sub-specs st)))
       (cond
         ((null eng) (not-open st))
         ;; A body that is not a list of one field is malformed; one whose field is not a number names no subscription.
@@ -748,10 +752,10 @@
          (let ((xs (sc/mv-as-list body)))
            (ss/core-fail-code st (if (or (null xs) (not (fx= (vec-len xs) 1))) (sc/STATUS-BAD-REQUEST)
                                    (sc/status-from-live (lv/LiveNotFound))))))
-        ((not (has (ss/corestate-sub-specs st) sub-id))
+        ((not (has specs0 sub-id))
          (ss/core-fail-code st (sc/status-from-live (lv/LiveNotFound))))
         (t
-         (with-spec q st (get (ss/corestate-sub-specs st) sub-id)
+         (with-spec q st (get specs0 sub-id)
            (let* ((lsn (en/engine-published-lsn eng)) (vr (run-live-spec st eng q)) (st0 (ss/core-commit-vr st vr)))
              (with-status mv st0 (vv/vblkresult-val vr)
                (let* ((enc (live-visible-bytes mv)) (specs (ss/corestate-sub-specs st0)))
@@ -884,12 +888,12 @@
   ;; Shared OP-MAINTAIN actions 2..7 and 30 (rotate, ckpt-abandon, abandoned-done, obs-deleted, close, set-seg-format).
   (def (handle-maintain-common r m) ((st (ss/CoreState r m)) (eng en/Engine) (act i64) (xs (vec pr/Mv)))
       -> (ss/StepOut (ss/CoreState r m))
-    (let* ((r2 (ss/corestate-r2 st)) (n (vec-len xs))
+    (let* ((r2 (ss/corestate-r2 st)) (n (vec-len xs)) (rotate? (or (fx= act 2) (fx= act 30)))
            (arg1 (if (fx>= n 2) (sc/mv-int-at xs 1) nil)))
       (cond
-        ((and (or (fx= act 2) (fx= act 30)) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
+        ((and rotate? (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
          (not-open st))
-        ((and (or (fx= act 2) (fx= act 30)) (fx= n 3) (ss/core-state-quarantined-p st))
+        ((and rotate? (fx= n 3) (ss/core-state-quarantined-p st))
          (ss/core-fail-code st (sc/STATUS-CORRUPT)))
         ((and (fx= act 2) (fx= n 3))
          (let ((nsalt (sc/mv-as-bytes (vec-ref xs 2))))

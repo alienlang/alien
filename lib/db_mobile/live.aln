@@ -27,13 +27,13 @@
   (def LIVE-MAX-TARGETS () -> i64 64)
 
   ;; Maximum raw input entries accepted in one target list before failing closed (prevents duplicate-flood DoS).
-  (def- LIVE-MAX-RAW-TARGETS () -> i64 1024)
+  (defmacro LIVE-MAX-RAW-TARGETS () 1024)
 
   ;; Maximum table ID accepted by the schema.
-  (def- LIVE-MAX-TABLE-ID () -> i64 2147483647)
+  (defmacro LIVE-MAX-TABLE-ID () 2147483647)
 
   ;; Maximum structure ID accepted by the manifest.
-  (def- LIVE-MAX-STRUCT-ID () -> i64 4294967295)
+  (defmacro LIVE-MAX-STRUCT-ID () 4294967295)
 
   ;; Typed live-query registry errors with constant messages and stable integer codes (1..5).
   (data LiveErr
@@ -92,7 +92,7 @@
 
   ;; Add each subscription to acc under its ID.
   (def- subs-by-id ((ss (list Subscription)) (acc (map i64 Subscription))) -> (map i64 Subscription)
-    (if (null ss) acc (subs-by-id (cdr ss) (put acc (subscription-id (car ss)) (car ss)))))
+    (if (null ss) acc (let ((x (car ss))) (subs-by-id (cdr ss) (put acc (subscription-id x) x)))))
 
   ;; Output of `live-subscribe`.
   (struct SubResult (registry LiveRegistry) (id i64) (snap-lsn i64))
@@ -117,8 +117,9 @@
       (let ((id (car ids)))
         (cond
           ((and (not (null left)) (fx>= (car left) id))
-           (if (fx= (car left) id) (insert-ids (cdr ids) left right room)
-             (insert-ids ids (cdr left) (cons (car left) right) room)))
+           (let ((l (car left)))
+             (if (fx= l id) (insert-ids (cdr ids) left right room)
+               (insert-ids ids (cdr left) (cons l right) room))))
           ((and (not (null right)) (fx<= (car right) id)) (insert-ids ids (cons (car right) left) (cdr right) room))
           (t (insert-ids (cdr ids) (cons id left) right (fx- room 1)))))))
 
@@ -145,9 +146,9 @@
     (make-liveregistry next (liveregistry-max-subs reg) phase live nil))
 
   ;; Copy reg with other subscriptions.
-  (def- reg-live ((reg LiveRegistry) (live (list Subscription)) (hashed (? (pair str str)))) -> LiveRegistry
-    (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg) (liveregistry-phase reg)
-                       live hashed))
+  (defmacro reg-live (reg live hashed)
+    `(let ((r# ,reg)) (make-liveregistry (liveregistry-next-id r#) (liveregistry-max-subs r#) (liveregistry-phase r#)
+                                         ,live ,hashed)))
 
   ;; True iff s has this ID.
   (def- sub-is-p ((s Subscription) (id i64)) -> bool (fx= (subscription-id s) id))
@@ -194,9 +195,9 @@
         (res/Ok (reg-live reg (sl/dbm-rev-append newer (cdr rest)) nil)))))
 
   ;; Preserve the targets when replacing the invalidation and delivery state.
-  (def- updated-sub ((s Subscription) (dirty bool) (since i64) (digest str) (lsn i64)) -> Subscription
-    (make-subscription (subscription-id s) (subscription-target-tids s) (subscription-target-structs s)
-                       dirty since digest lsn))
+  (defmacro updated-sub (s dirty since digest lsn)
+    `(let ((x# ,s)) (make-subscription (subscription-id x#) (subscription-target-tids x#) (subscription-target-structs x#)
+                                       ,dirty ,since ,digest ,lsn)))
 
   ;; Mark s dirty at pub-lsn when one of its targets is in ids. Return s itself when that changes nothing.
   (def- marked ((s Subscription) (pub-lsn i64) (ids (list i64)) (structs? bool)) -> Subscription
@@ -213,8 +214,8 @@
                   (acc (list Subscription)) (hit? bool)) -> (list Subscription)
     (if (null ss)
       (if hit? acc nil)
-      (let ((s (marked (car ss) pub-lsn ids structs?)))
-        (mark-all (cdr ss) pub-lsn ids structs? (cons s acc) (or hit? (not (eq s (car ss))))))))
+      (let* ((old (car ss)) (s (marked old pub-lsn ids structs?)))
+        (mark-all (cdr ss) pub-lsn ids structs? (cons s acc) (or hit? (not (eq s old)))))))
 
   ;; Conservative table invalidation on publication at pub-lsn (local commit or sync merge, section 6.12).
   (def live-invalidate-tables ((reg LiveRegistry) (pub-lsn i64) (written-tids (list i64))) -> LiveRegistry
@@ -285,13 +286,12 @@
   (def live-begin-close ((reg LiveRegistry)) -> (res/Result LiveRegistry LiveErr)
     (if (fx> (liveregistry-phase reg) 0)
       (res/Err (LiveInvalidState))
-      (res/Ok (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg) 1
-                                 (liveregistry-live reg) nil))))
+      (res/Ok (reg-with reg (liveregistry-next-id reg) 1 (liveregistry-live reg)))))
 
   ;; Only Closing can transition to Closed. Drop remaining subscriptions and return their sorted IDs.
   (def live-finish-close ((reg LiveRegistry)) -> (res/Result CloseResult LiveErr)
     (if (not (fx= (liveregistry-phase reg) 1))
       (res/Err (LiveInvalidState))
       (let* ((dropped (collect-ids (liveregistry-live reg) t nil))
-             (reg1 (make-liveregistry (liveregistry-next-id reg) (liveregistry-max-subs reg) 2 nil nil)))
+             (reg1 (reg-with reg (liveregistry-next-id reg) 2 nil)))
         (res/Ok (make-closeresult reg1 dropped))))))

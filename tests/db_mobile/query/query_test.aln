@@ -964,6 +964,37 @@
                (and (null (qr/groupresult-groups r)) (fx> (qr/groupresult-work-charged r) 0)
                     (fx> (qr/groupresult-heap-charged r) 0))))))))
 
+;; Verify each ordered group key and every aggregate value in its row.
+(def- groups-are ((gs (list qr/GroupRow)) (want (list (pair dbt/DbVal (list dbt/DbVal))))) -> bool
+  (if (null want) (null gs)
+    (and (not (null gs)) (equal (qr/grouprow-key (car gs)) (caar want))
+         (equal (qr/grouprow-values (car gs)) (cdar want))
+         (groups-are (cdr gs) (cdr want)))))
+
+;; Grouped COUNT(*) gives the exact size of every group, however often one query asks for it.
+;; The fixture groups hold one, three and two rows, and a NULL score separates COUNT(*) from
+;; COUNT(score) without changing either count. Empty grouped input has no group to count, while
+;; the one ungrouped group counts zero.
+(def- grouped-counts-p ((snap en/DbSnap)) -> bool
+  (let ((empty (items-snap nil)) (sid (qr/make-snapid 99 1)) (big (generous))
+        (ops (list (qr/AggCountStar) (qr/AggCountCol 2) (qr/AggSumInt 2)
+                   (qr/AggCountStar) (qr/AggCountStar))))
+    (and (not (null empty))
+         (with-ok ((r (qr/qry-exec-group snap sid 1 (qr/AccScan) (qr/QPredTrue) 1 ops big))
+                   (e (qr/qry-exec-group empty sid 1 (qr/AccScan) (qr/QPredTrue) 1 ops big))
+                   (f (qr/qry-exec-group snap sid 1 (qr/AccScan) (qr/QPredEq 0 (dbt/DbInt 99)) 1 ops big))
+                   (u (scan-agg empty sid 1 (qr/QPredTrue)
+                                (list (qr/AggCountStar) (qr/AggCountStar)) big)))
+           (and (groups-are (qr/groupresult-groups r)
+                            (list (cons (dbt/DbNull) (list (dbt/DbInt 1) (dbt/DbInt 1) (dbt/DbInt 20)
+                                                           (dbt/DbInt 1) (dbt/DbInt 1)))
+                                  (cons (dbt/DbText "a") (list (dbt/DbInt 3) (dbt/DbInt 3) (dbt/DbInt 70)
+                                                                (dbt/DbInt 3) (dbt/DbInt 3)))
+                                  (cons (dbt/DbText "b") (list (dbt/DbInt 2) (dbt/DbInt 1) (dbt/DbInt 30)
+                                                                (dbt/DbInt 2) (dbt/DbInt 2)))))
+                (null (qr/groupresult-groups e)) (null (qr/groupresult-groups f))
+                (equal (qr/aggresult-values u) (list (dbt/DbInt 0) (dbt/DbInt 0))))))))
+
 ;; Empty pages never invent a continuation key or advertise more rows, with or without projection.
 (def- empty-pages-p () -> bool
   (let ((empty (items-snap nil)) (sid (qr/make-snapid 99 1)) (big (generous)))
@@ -1033,17 +1064,29 @@
       (and (pks-are none nil) (pks-are all (list 1 2 3 4 5 6)) (pks-are unknown nil)))))
 
 ;; Raw aggregate constructors cannot bypass their numeric type check by lying about need or fn.
+;; Column 2 is an integer, so it satisfies every column requirement and only the shape itself can
+;; decide a case. The check walks every need from one below the range to one above it against
+;; every fn on the same span, on a populated and an empty table, for ungrouped and grouped calls.
+;; A shape outside the seven named pairs must fail with the plan status, and each named pair must
+;; succeed, which pins every bit of the table as well as both bounds.
 (def- aggregate-shapes-p ((snap en/DbSnap)) -> bool
-  (let ((sid (qr/make-snapid 99 1)) (big (generous)) (empty (items-snap nil)))
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)) (empty (items-snap nil))
+        ;; COUNT(*) and COUNT keep need 0, SUM takes an integer or numeric column, AVG a numeric
+        ;; one, and MIN and MAX any column at its own width.
+        (valid (list (cons 0 0) (cons 0 1) (cons 1 2) (cons 2 2) (cons 2 3) (cons 3 4) (cons 3 5))))
     (and (not (null empty))
          (all-cases-p (list snap empty)
            (lambda ((input en/DbSnap)) -> bool
-             (all-cases-p (list (qr/AggOn 1 0 2) (qr/AggOn 1 0 3) (qr/AggOn 1 0 4)
-                               (qr/AggOn 1 3 2) (qr/AggOn 1 3 3) (qr/AggOn 2 2 -1)
-                               (qr/AggOn 2 2 6) (qr/AggOn 2 -1 2) (qr/AggOn 2 4 2))
-               (lambda ((op qr/AggOp)) -> bool
-                 (and (code-is (scan-agg input sid 1 (qr/QPredTrue) (list op) big) 3)
-                      (code-is (qr/qry-exec-group input sid 1 (qr/AccScan) (qr/QPredTrue) 1 (list op) big) 3)))))))))
+             (all-cases-p (list -1 0 1 2 3 4)
+               (lambda ((need i64)) -> bool
+                 (all-cases-p (list -1 0 1 2 3 4 5 6)
+                   (lambda ((fn i64)) -> bool
+                     (let* ((op (qr/AggOn 2 need fn))
+                            (want (if (member (cons need fn) valid) 0 3)))
+                       (and (code-is (scan-agg input sid 1 (qr/QPredTrue) (list op) big) want)
+                            (code-is (qr/qry-exec-group input sid 1 (qr/AccScan) (qr/QPredTrue) 1
+                                                        (list op) big)
+                                     want))))))))))))
 
 ;; A connective that would spend the last plan-work unit fails for work before
 ;; its bad column is read, a sparse range may return exactly the row cap, and a
@@ -1133,12 +1176,13 @@
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
-      ((not (scan-tombstones-p)) 37)
+      ((not (scan-tombstones-p)) 100)
       ((not (error-contract-p)) 25)
       ((not (default-contract-p)) 26)
       ((not (boolean-comparisons-p)) 27)
       ((not (repeated-null-in-p snap)) 28)
       ((not (empty-groups-p snap)) 29)
+      ((not (grouped-counts-p snap)) 37)
       ((not (empty-pages-p)) 30)
       ((not (error-precedence-p snap)) 31)
       ((not (predicate-shapes-p snap)) 32)

@@ -94,9 +94,10 @@
 
   ;; Find the first non-ASCII byte within a validated span, or return an index at or past end.
   (def- ascii-stop ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx> (fx- end i) 16) (fx<= (fx- (len s) end) (fx- end i)))
-      (bytes-find-non-ascii s i)
-      (ascii-stop-words s i end)))
+    (let ((n (fx- end i)))
+      (if (and (fx> n 16) (fx<= (fx- (len s) end) n))
+        (bytes-find-non-ascii s i)
+        (ascii-stop-words s i end))))
 
   ;; Check a validated [i,end) field without copying. Bound the extra scan to one field length.
   (def dbm-ascii-span-p ((s str) (i i64) (end i64)) -> bool
