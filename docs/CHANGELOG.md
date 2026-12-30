@@ -517,8 +517,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **A private `WalDb` database and `wal_fast` log stay private:** each checkpoint made its files new with mode `0644`, so
   everybody could read a database with mode `0600` afterwards. New files now have the rights of those that they replace.
   **Check the rights of databases that you protected this way** ([details](db.md#3-tier-walwriter-durability-dbwal)).
-  - The group of a file can't be seen, so `0640` becomes `0600` at the next checkpoint. To share a database with a group, run
-    `chmod g+s` on its directory first. On Windows rights are not kept.
+  - **You have to act if a group reads or writes your database:** it loses that access at the next checkpoint. The group of a
+    file can't be seen, so `0640` and `0660` become `0600`, and `0664` becomes `0644`. This also hits a program with umask `0027`,
+    whose database files are `0640`. Set the rights again after each checkpoint, or let the group read through the program that
+    has the database open. On Windows rights are not kept.
   - **Source change:** `wal-db-create`, `wal-db-checkpoint` and `wal-db-checkpoint-checked` need the capability `!fs-ro` besides
     `!fs` and `!try`, and so does each function that calls them.
 - The database design points to the known problems of change streams and rejoins.

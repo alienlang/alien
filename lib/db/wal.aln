@@ -1472,17 +1472,17 @@
                              (wal-fsync-dir dir)))))
   (def- stage-mode ((dir str) (new bool) (old str)) -> i64 (!fs-ro) (if new -1 (wal-mode-like dir old)))
 
-  ;; The rights of a new file in dir that takes the place of the file old: those of old, and its owner can always read and
-  ;; write it. The new one belongs to whoever writes it, and to a group that can't be seen here. Only in a directory whose
-  ;; files get its group (setgid, 02000) can that be the group of old. Elsewhere the group gets no more than everybody has.
+  ;; The rights of a new file that takes the place of the file old: those of old, and its owner can always read and write it. The
+  ;; new one belongs to whoever writes it, and to a group that nothing here can tell (fd-fstat gives none), nor whether it is
+  ;; the group of old. So the group gets no more than everybody has, whatever the directory is: with the setgid bit its group
+  ;; can be another one than that of old, too. The directory of old is an argument for the day when the group can be told.
   ;; Unknown rights never widen: 0600 when old is missing or can't be looked at, or is no regular file. A link is never followed: it
   ;; can lead to a device that everybody may write, and what it leads to is not the file that is replaced. Whoever makes the
   ;; first files of a new database doesn't ask here and gives wal-open-new -1.
-  (def wal-mode-like ((dir str) (old str)) -> i64 (!fs-ro)
-    (let ((s (fd-fstatat -100 old 1)) (d (fd-fstatat -100 dir 0)))
+  (def wal-mode-like ((_dir str) (old str)) -> i64 (!fs-ro)
+    (let ((s (fd-fstatat -100 old 1)))
       (if (not (and (vecp s) (fx= (fxand (at s 3) 61440) 32768))) 384
-        (let ((m (fxor (fxand (at s 3) 511) 384)))
-          (if (and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m (fxand m (fxor 455 (fxshl (fxand m 7) 3))))))))
+        (let ((m (fxor (at s 3) 384))) (fxand m (fxor 455 (fxshl (fxand m 7) 3)))))))
 
   ;; A new file at path, open for reading and writing, or -errno. What has this name is removed first, and nothing that
   ;; appears there since is opened (-17). So a write never goes through a link, and never cuts a file with a second name. mode:

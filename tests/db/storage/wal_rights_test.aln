@@ -2,9 +2,9 @@
 ;;; tests/db/storage/wal_rights_test.aln -- db.wal and db.wal_fast: a new file has the rights of the one that it replaces, and never more.
 ;;; Run with: build/alien-run --lib-dir lib tests/db/storage/wal_rights_test.aln
 ;;;
-;;; wal-mode-like says which rights: the group of a file can't be seen, so it gets no more than everybody has, unless the folder
-;;; gives its group to new files (setgid). wal-open-new makes the file: exclusively, with 0600 first, and what had the name goes
-;;; before, so nothing is written through a link. Under strace: a failed fchmod leaves 0600, and a failed unlink is reported.
+;;; wal-mode-like says which rights: the group of a file can't be seen, so it gets no more than everybody has, also in a
+;;; folder that gives its group to new files (setgid). wal-open-new makes the file: exclusively, with 0600 first, and what
+;;; had the name goes before, so nothing is written through a link. Under strace: a failed fchmod leaves 0600, and a failed unlink is reported.
 ;;; A checkpoint of WalDb and of wal_fast made its files with 0644, so a private database (0600) could be read by everybody
 ;;; afterwards. Here each new file has the rights of the old one, whatever the umask is, and is made with 0600 (strace).
 ;;; Rights that aren't known never widen: an old file that is gone, or a link to nothing, gives 0600. The owner always keeps read and
@@ -43,9 +43,9 @@
     (say (cat "with " inject) (cond ((not (s/contains l "(INJECTED)")) "no call failed") ((not (equal (nth 1 r) want)) (cat "says " (nth 1 r))) ((and (s/contains l "O_CREAT") (not (s/contains l "O_CREAT|O_EXCL|O_CLOEXEC, 0600)"))) (cat "opened otherwise: " l)) (t "")))))
 
 (def- helper-part ((root str)) -> bool (!io !fs !fs-ro !exec)
-  (all-true (list (like root "0755" "0600" 384) (like root "0755" "0644" 420) (like root "0755" "0640" 384) (like root "0755" "0664" 420) (like root "0755" "0666" 438) (like root "0755" "0604" 388) (like root "02755" "0640" 416) (like root "02755" "0664" 436)
+  (all-true (list (like root "0755" "0600" 384) (like root "0755" "0644" 420) (like root "0755" "0640" 384) (like root "0755" "0664" 420) (like root "0755" "0666" 438) (like root "0755" "0604" 388) (like root "02755" "0640" 384) (like root "02755" "0664" 420)
                   (like-gone root "nothing" "true") (like-gone root "a link to nothing" "ln -s gone \"$1/old\"") (like-gone root "a link to /dev/null" "ln -s /dev/null \"$1/old\"") (like-gone root "a link to a file for everybody" "touch \"$1/f\" && chmod 666 \"$1/f\" && ln -s f \"$1/old\"") (like-gone root "a folder" "mkdir \"$1/old\" && chmod 755 \"$1/old\"") (like-gone root "a FIFO" "mkfifo -m 666 \"$1/old\"") (say "like a file that can't be looked at" (if (fx= (wal/wal-mode-like root "/dev/null/old") 384) "" "not 0600"))
-                  (like root "0755" "4640" 384) (like root "02755" "2640" 416) (like root "0755" "1640" 384) (like root "0755" "0000" 384) (like root "0755" "0400" 384) (like root "0755" "0444" 420) (like root "02755" "0040" 416)
+                  (like root "0755" "4640" 384) (like root "02755" "2640" 384) (like root "0755" "1640" 384) (like root "0755" "0000" 384) (like root "0755" "0400" 384) (like root "0755" "0444" 420) (like root "02755" "0040" 384)
                   (made root "nothing" "true" "022" -1 420) (made root "nothing" "true" "077" -1 384) (made root "a file" "echo old > new" "077" 420 420) (made root "a file" "echo old > new" "022" 384 384)
                   (made root "a link" "ln -s other new" "022" 384 384) (made root "a second name" "ln other new" "022" 420 420) (made root "a folder" "mkdir new" "022" 420 -21)
                   (failing root "fchmod:error=EIO" "384\n") (failing root "?unlink,?unlinkat:error=EIO" "-5\n"))))
@@ -164,7 +164,7 @@
                     (late-under root umask "log" "0600" "rm fast.adbw" (list 384)) (late-under root umask "log" "0600" "rm fast.adbw && ln -s /dev/null fast.adbw" (list 384))))))
 (def- umask-part ((root str)) -> bool (!io !fs !fs-ro !exec) (all-true (list (under root "0000" 420) (under root "0002" 420) (under root "0022" 420) (under root "0027" 416) (under root "0077" 384))))
 (def- store-part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
-  (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "0755" "0640" "022" "" 384) (kept root what "02755" "0640" "077" "" 416)
+  (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "0755" "0640" "022" "" 384) (kept root what "02755" "0640" "077" "" 384) (kept root what "02755" "0664" "002" "" 420)
                   (kept root what "0755" "0644" "022" "none" 420) (kept root what "0755" "0644" "022" "fchmod:error=EPERM" 384))))
 (def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
 
