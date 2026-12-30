@@ -1,0 +1,82 @@
+;;; Count window BCE's work on two AIR-L header widths; run via make test-aln-tools.
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (ci-tools-required-p host-arch))
+(import sbce_edge_fixture :only (build-edge-air))
+
+;; Produce a rooted symbolized ELF from the production compiler sources. No source locations
+;; are needed for Callgrind; omitting them avoids a second scan of the full compiler source.
+(def- build-probe ((compiler str) (dir str)) -> (? str) (!io !fs !exec)
+  (let* ((root (cat dir "/edge-export.aln")) (manifest (cat dir "/edge.manifest")) (bin (cat dir "/edge-probe"))
+         (_ (write-file root "(export xa-air-sbce-run-air-str)\n"))
+         (_ (write-file manifest (cat "build/xa_compiler_all.aln\n" root "\n")))
+         (r (sh/exec-env nil (list compiler "--call" "xa-compile-air-m4b-elf-dbg" "--aln-manifest" manifest
+                               "--args" "(\"all\" t nil t nil nil nil (\".\" nil nil nil \"\"))" "--out-elf" bin) nil)))
+    (if (and (fx= (at r 0) 0) (sh/exec-p bin)) bin
+      (progn (print (cat "[FAIL] SBCE padded edge work: could not build the symbolized pass probe\n" (at r 2))) nil))))
+
+;; Extract values of matching uncompressed Callgrind fields in reverse order.
+(def- report-fields ((lines (list str)) (name str) (fields (list str))) -> (list str)
+  (if (null lines) fields
+    (let ((line (car lines)))
+      (report-fields (cdr lines) name
+        (if (fx= (string-find line name 0) 0) (cons (s/trim (sub line (len name) (len line))) fields) fields)))))
+
+;; Accept only a positive Ir total attributed to the selected pass, without parsing, printing or GC.
+(def- read-ir-count ((report str)) -> i64
+  (let* ((lines (s/split-str report "\n"))
+         (summary (report-fields lines "summary:" nil))
+         (n (if (fx= (len summary) 1) (s/parse-int-strict (car summary)) nil)))
+    (if (and (equal (report-fields lines "events:" nil) (list "Ir"))
+             (equal summary (report-fields lines "totals:" nil))
+             (s/contains report "\nfn=xa-air-sbce-win-loop-fn\n")
+             (not (s/contains report "\nfn=xa-air-parse-str\n")) (not (s/contains report "\nfn=xa-air-print-fn\n"))
+             (not (s/contains report "fn=rt_gc_entry")) (not (s/contains report "fn=rt_w1s_gc_"))
+             (fixnump n) (fx> n 0) (fx< n 1000000000000)) n -1)))
+
+;; Count the exact instructions executed inside one window BCE pass and its callees. Both
+;; runs use a 256 MiB nursery, keeping collection out of the pass while Valgrind watches it.
+(def- count-edge ((valgrind str) (bin str) (dir str) (guards i64)) -> i64 (!io !fs !exec)
+  (let* ((id (str guards))
+         (air (cat dir "/edge-" id ".airl"))
+         (report (cat dir "/edge-" id ".count"))
+         (_ (write-file air (build-edge-air guards 16 nil)))
+         ;; The background arena prefault uses clone(CLONE_VM), unsupported under Valgrind.
+         (r (sh/exec-env (list (cons "ALIEN_NO_PREFAULT" "1") (cons "DEBUGINFOD_URLS" ""))
+              (list valgrind "--tool=callgrind" "--cache-sim=no" "--branch-sim=no" "--collect-atstart=no"
+                    "--toggle-collect=xa-air-sbce-win-loop-fn" "--compress-strings=no" (cat "--callgrind-out-file=" report)
+                    bin "--gc-size" "268435456" "--call" "xa-air-sbce-run-air-str" "--arg" "win" "--file-arg" air "--raw") nil))
+         (out (at r 1))
+         (fold (string-find out "sbce-wl" 0))
+         (n (if (and (fx= (at r 0) 0) (fx>= fold 0) (fx< (string-find out "sbce-wl" (fx+ fold 7)) 0) (sh/file-p report))
+                (read-ir-count (read-file report)) -1)))
+    (if (fx< n 0) (print (cat "[FAIL] " id " guarded candidates: missing pass-only Ir, counted GC, or missing single sbce-wl fold; exit "
+                             (str (at r 0)) "\n" (at r 2))) nil)
+    n))
+
+;; Missing tools fail in CI and strict mode; only local, non-strict runs can skip this check.
+(def- unavailable ((reason str)) -> i64 (!io !exec)
+  (let ((required (ci-tools-required-p)))
+    (print (cat (if required "[FAIL] " "[SKIP] ") "SBCE padded edge work: " reason))
+    (if required 1 0)))
+
+;; Compare two pass-only counts below the block cutoff, while retaining the single fold at each size.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((valgrind (sh/which "valgrind")) (override (sh/getenv "ALIEN_COMPILER")))
+    (cond
+      ((null valgrind) (unavailable "Valgrind is required in CI (not found)"))
+      ((not (equal (host-arch) "x86_64")) (unavailable "the instruction bound is calibrated on x86-64"))
+      (t
+       (let ((compiler (if (and (stringp override) (fx> (len override) 0)) override "build/alien-compiler")))
+         (sh/with-temp-dir "alien-sbce-edges"
+           (lambda ((dir str))
+             (let ((bin (build-probe compiler dir)))
+               (if (null bin) 1
+                 (let* ((lo (count-edge valgrind bin dir 140))
+                        (hi (count-edge valgrind bin dir 1120))
+                        ;; On x86-64 the pass grows about 9.2x, versus over 10.6x for either guarded-only rewalk.
+                        ;; The lower bound rejects identical or swapped fixtures.
+                        (ok (and (fx> lo 0) (fx> hi (fx* 6 lo)) (fx< hi (fx* 10 lo)))))
+                   (print (cat (if ok "[PASS] " "[FAIL] ") "SBCE padded preheader edges: 2240->17920 params, pass Ir="
+                               (str lo) " -> " (str hi) " (want 6x < growth < 10x, x86-64)"))
+                   (if ok 0 1)))))))))))
