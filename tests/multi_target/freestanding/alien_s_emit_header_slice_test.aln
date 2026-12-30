@@ -24,6 +24,11 @@
 ;;;      stdlib strlen/abs/fmaxf/fminf/sqrtf/fmaxl/cabsf/roundevenf/memcpy/malloc/free/exit/abort,
 ;;;      macros/types assert/INT_MAX/EOF/FILE, GNU linux/unix, C23 unreachable & keywords, a_
 ;;;      slice, s_base/s_len collisions, malformed slices) + 200-leaf header smoke.
+;;;   5. Public header declarations (`header-enum`, `header-define`, `opaque-struct`, `header-decl`, `c-int` and
+;;;      `(ptr c-char)` fields, nested out-parameter pointers, `--header-portable`, `--header-guard` and
+;;;      `--emit-modulemap --module-name`): exact C spellings, no object bytes, negatives, a live C11 consumer,
+;;;      and the AMPK header the compiler emits from ext/ml_mobile/ampk_public_abi_s.als, which clang has to read as the
+;;;      same declarations as the handwritten one before its JNI, freestanding Wasm32, module and cross-target consumers run.
 ;;;   Optional host tools (clang/clang++/gcc/g++ with working host headers, C23/C2x dialect,
 ;;;   qemu-aarch64) gracefully [SKIP] when absent/unusable and exit 0; 0 skips on full hosts.
 
@@ -42,18 +47,22 @@
 (def- eh-skip ((skips i64) (label str) (reason str)) -> i64 !io
   (progn (print (cat "[SKIP] " label ": " reason)) (fx+ skips 1)))
 
+;; The small C and C++ probes this suite feeds a compiler, named so the size check below covers them.
+(def- src-cc-probe-c () -> str "#include <stddef.h>\n#include <stdint.h>\nint eh_ok(void);\n")
+(def- src-cc-probe-cpp () -> str "#include <cstddef>\n#include <cstdint>\nint eh_ok();\n")
+(def- src-c23-probe () -> str
+  "#include <stddef.h>\n#ifndef unreachable\n#error \"no c23 unreachable\"\n#endif\nint eh_c23_probe(void);\n")
+
 ;; Probe whether compiler `cc` has working host C/C++ standard headers (`<stddef.h>`/`<stdint.h>`).
 (def- eh-cc-usable-p ((cc str) (is-cpp bool)) -> bool !exec
   (let* ((lang (if is-cpp "c++" "c"))
-         (src (if is-cpp
-                "#include <cstddef>\n#include <cstdint>\nint eh_ok();\n"
-                "#include <stddef.h>\n#include <stdint.h>\nint eh_ok(void);\n"))
+         (src (if is-cpp (src-cc-probe-cpp) (src-cc-probe-c)))
          (r (sys-exec (list cc "-fsyntax-only" "-x" lang "-") src)))
     (fx= (at r 0) 0)))
 
 ;; Probe whether C compiler `cc` supports C23 (`-std=c23`, falling back to `-std=c2x` on Clang 17) with `<stddef.h>` `unreachable`.
 (def- eh-probe-c23-std ((cc str)) -> (? str) !exec
-  (let* ((tu "#include <stddef.h>\n#ifndef unreachable\n#error \"no c23 unreachable\"\n#endif\nint eh_c23_probe(void);\n")
+  (let* ((tu (src-c23-probe))
          (r1 (sys-exec (list cc "-std=c23" "-fsyntax-only" "-x" "c" "-") tu)))
     (if (fx= (at r1 0) 0)
       "-std=c23"
@@ -283,8 +292,6 @@
     "#include <cassert>\n"
     "#include <climits>\n"
     "#include <cmath>\n"
-    "#include <cstddef>\n"
-    "#include <cstdint>\n"
     "#include <cstdio>\n"
     "#include <cstdlib>\n"
     "#include <cstring>\n"
@@ -651,6 +658,38 @@
                   (eh-skip sk1 "S3 --lib clang++ checks" "clang++ not found"))))
       sk2)))
 
+;; The hosted --lib C11 driver, which calls the slice, dedup and bool exports live.
+(def- src-lib-c-driver () -> str
+  (cat "#include <assert.h>\n#include <limits.h>\n#include <math.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"lib_sl.h\"\n"
+       "int main(void) {\n"
+       "  FILE *fp = NULL; (void)fp;\n"
+       "  assert(INT_MAX > 0 && EOF != 0 && fmaxf(1.0f, 2.0f) > 1.5f);\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  const uint8_t in[3] = {41u, 2u, 3u};\n"
+       "  uint8_t out[3] = {0u, 0u, 0u};\n"
+       "  int64_t r = lib_sl_op(in, sizeof(in), out, sizeof(out), in, sizeof(in), 10, 20, 30, 1, 2, 3);\n"
+       "  int64_t d = lib_sl_dedup(10, 20, in, sizeof(in), 5);\n"
+       "  bool ok = lib_sl_ok(r);\n"
+       "  (void)alien_lib_shutdown();\n"
+       "  return (r == 72 && d == 38 && out[0] == 42u && ok) ? 0 : 2;\n}\n"))
+
+;; The hosted --lib C++20 driver, which calls the same exports through vectors.
+(def- src-lib-cpp-driver () -> str
+  (cat "#include <cassert>\n#include <climits>\n#include <cmath>\n#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <vector>\n#include \"lib_sl.h\"\n"
+       "using namespace std;\n"
+       "int main() {\n"
+       "  FILE *fp = nullptr; (void)fp;\n"
+       "  assert(INT_MAX > 0 && EOF != 0 && std::fmaxf(1.0f, 2.0f) > 1.5f);\n"
+       "  if (alien_lib_init() != 0) return 1;\n"
+       "  const vector<uint8_t> in = {41u, 2u, 3u};\n"
+       "  vector<uint8_t> out(3u, 0u);\n"
+       "  int64_t r = lib_sl_op(in.data(), in.size(), out.data(), out.size(), in.data(),\n"
+       "                        in.size(), 10, 20, 30, 1, 2, 3);\n"
+       "  int64_t d = lib_sl_dedup(10, 20, in.data(), in.size(), 5);\n"
+       "  bool ok = lib_sl_ok(r);\n"
+       "  (void)alien_lib_shutdown();\n"
+       "  return (r == 72 && d == 38 && out[0] == 42u && ok) ? 0 : 2;\n}\n"))
+
 ;; Suite 3: Hosted `--lib` `export-c` `--emit-header` C11/C23/C++20 parity, dedup `__` pin, callback pin, and negatives.
 (def- run-suite-lib-export-c ((alien str) (d str) (skips i64)) -> i64 (!io !fs !exec)
   (let* ((src-ok (cat d "/lib_sl.aln")) (o-ok (cat d "/lib_sl.o")) (h-ok (cat d "/lib_sl.h"))
@@ -684,33 +723,8 @@
              (not (s/contains ht "p__bool"))
              (not (s/contains ht "a__1"))
              (not (s/contains ht "a__2")))))
-    (write-file c-drv
-      (cat "#include <assert.h>\n#include <limits.h>\n#include <math.h>\n#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"lib_sl.h\"\n"
-           "int main(void) {\n"
-           "  FILE *fp = NULL; (void)fp;\n"
-           "  assert(INT_MAX > 0 && EOF != 0 && fmaxf(1.0f, 2.0f) > 1.5f);\n"
-           "  if (alien_lib_init() != 0) return 1;\n"
-           "  const uint8_t in[3] = {41u, 2u, 3u};\n"
-           "  uint8_t out[3] = {0u, 0u, 0u};\n"
-           "  int64_t r = lib_sl_op(in, sizeof(in), out, sizeof(out), in, sizeof(in), 10, 20, 30, 1, 2, 3);\n"
-           "  int64_t d = lib_sl_dedup(10, 20, in, sizeof(in), 5);\n"
-           "  bool ok = lib_sl_ok(r);\n"
-           "  (void)alien_lib_shutdown();\n"
-           "  return (r == 72 && d == 38 && out[0] == 42u && ok) ? 0 : 2;\n}\n"))
-    (write-file cpp-drv
-      (cat "#include <cassert>\n#include <climits>\n#include <cmath>\n#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <vector>\n#include \"lib_sl.h\"\n"
-           "using namespace std;\n"
-           "int main() {\n"
-           "  FILE *fp = nullptr; (void)fp;\n"
-           "  assert(INT_MAX > 0 && EOF != 0 && std::fmaxf(1.0f, 2.0f) > 1.5f);\n"
-           "  if (alien_lib_init() != 0) return 1;\n"
-           "  const vector<uint8_t> in = {41u, 2u, 3u};\n"
-           "  vector<uint8_t> out(3u, 0u);\n"
-           "  int64_t r = lib_sl_op(in.data(), in.size(), out.data(), out.size(), in.data(), in.size(), 10, 20, 30, 1, 2, 3);\n"
-           "  int64_t d = lib_sl_dedup(10, 20, in.data(), in.size(), 5);\n"
-           "  bool ok = lib_sl_ok(r);\n"
-           "  (void)alien_lib_shutdown();\n"
-           "  return (r == 72 && d == 38 && out[0] == 42u && ok) ? 0 : 2;\n}\n"))
+    (write-file c-drv (src-lib-c-driver))
+    (write-file cpp-drv (src-lib-cpp-driver))
     ;; ffi-callback non-header label byte-identity pin (cb->body must preserve __alien_cb_0_cb__body)
     (write-file cb-src
       (cat "(def cb->body ((x i64)) -> i64 (fx+ x 1))\n"
@@ -841,12 +855,989 @@
                (s/contains ht "int64_t lf_199(const uint8_t *a_base, size_t a_len, uint8_t *b_base, size_t b_len);")))))
     t))
 
+
+;; ---------------------------------------------------------------------------
+;; Suite 5: public header declarations and the AMPK header they emit
+;; ---------------------------------------------------------------------------
+
+;; A small SDK surface the module does not define, beside one real leaf that reads a `c-int` field and an
+;; array of them. `decls` drops the declarations, which must leave the object byte for byte the same.
+(def- src-header-decls ((decls bool)) -> str
+  (cat
+    (if decls
+      (cat "(header-enum (\"XS_OK\" 0) (\"XS_MIN\" -2147483648))\n"
+           "(header-define \"XS_FLAG\" u32 1)\n"
+           "(header-define \"XS_BIG\" u64 5000000000)\n"
+           "(header-define \"XS_NEG\" i64 -5)\n")
+      "")
+    "(struct-layout xs_err (code c-int) (message (ptr c-char)) (codes (array c-int 4)))\n"
+    "(struct-layout xs_reader (read_at (c-fn ((ctx c-ptr) (dst (ptr u8 mut)) (n usize)) -> c-int)) (ctx c-ptr))\n"
+    (if decls
+      (cat "(opaque-struct xs_model)\n"
+           "(header-decl xs_open ((path (ptr c-char)) (r (ptr xs_reader)) (out (ptr (ptr xs_model mut) mut)) (e (ptr xs_err mut))) -> c-int)\n"
+           "(header-decl xs_bytes ((m (ptr xs_model)) (bytes (ptr (ptr u8) mut)) (kept (ptr (ptr u8 mut)))) -> c-int)\n"
+           "(header-decl \"xsCamel\" () -> (ptr u8 mut))\n")
+      "")
+    "(def xs_code ((e (ptr xs_err))) -> i64 (return (+ (field-get xs_err code e) (field-at xs_err codes e 1))))\n"))
+
+;; Negative declaration cases, each compiled with a header so the emitter's own checks run too.
+(def- run-header-decl-negatives ((alien str) (d str)) -> bool (!io !fs !exec)
+  (run-neg-hdr-loop alien d
+    (list
+      (list "S5 neg unknown struct in header-decl" "cannot point at"
+        "(header-decl f ((x (ptr nope))) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg three pointer levels" "at most two pointer levels"
+        "(header-decl f ((x (ptr (ptr (ptr u8 mut) mut) mut))) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg void parameter" "unsupported header-decl"
+        "(header-decl f ((x void)) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg struct by value" "unsupported header-decl"
+        "(struct-layout rec (n u32))\n(header-decl f ((x rec)) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg slice in header-decl" "unsupported header-decl"
+        "(header-decl f ((x (slice u8))) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg duplicate declaration" "name collision"
+        "(header-decl f () -> void)\n(header-decl f () -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg declaration collides with a leaf" "name collision"
+        "(header-decl g () -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg opaque collides with a struct" "name collision"
+        "(struct-layout rec (n u32))\n(opaque-struct rec)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg enum value out of int range" "does not fit c-int"
+        "(header-enum (\"XS_HUGE\" 2147483648))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg negative u32 define" "does not fit u32"
+        "(header-define \"XS_BAD\" u32 -1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define needs a literal" "integer literal"
+        "(header-define \"XS_BAD\" u32 nope)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg standard-library declaration" "standard-library symbol"
+        "(header-decl memcpy () -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg duplicate parameter" "duplicate parameter"
+        "(header-decl f ((x i32) (x i32)) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg struct declaration without struct definitions" "needs --emit-struct-defs"
+        "(struct-layout rec (n u32))\n(header-decl f ((x (ptr rec))) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg borrowed c-int callback parameter" ":borrowed"
+        "(struct-layout rec (f (c-fn ((x c-int :borrowed)) -> c-int)))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg scalar c-char field" "unknown struct-layout field type"
+        "(struct-layout rec (c c-char))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg three pointer levels through c-ptr" "at most two pointer levels"
+        "(header-decl f ((x (ptr (ptr c-ptr mut) mut))) -> void)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes a struct field name" "collides with a struct field"
+        "(struct-layout rec (code c-int))\n(header-define \"code\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes a c-struct field name" "collides with a struct field"
+        "(header-define \"alpha\" u32 1)\n(def g ((x i64)) -> (c-struct Out (alpha i64) (b i64) (c i64)) (return x x x))\n")
+      (list "S5 neg define takes v0 of a values result" "collides with a struct field"
+        "(header-define \"v0\" u32 1)\n(def g ((x i64)) -> (values i64 i64) (return (values x x)))\n")
+      (list "S5 neg define takes v1 of a values result" "collides with a struct field"
+        "(header-define \"v1\" u32 1)\n(def g ((x i64)) -> (values i64 i64) (return (values x x)))\n")
+      (list "S5 neg define takes the static-assert prelude macro" "collides with a struct field"
+        "(header-define \"ALIEN_S_STATIC_ASSERT\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes the alignas prelude macro" "collides with a struct field"
+        "(header-define \"ALIEN_S_ALIGNAS\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes the alignof prelude macro" "collides with a struct field"
+        "(header-define \"ALIEN_S_ALIGNOF\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg standard-library enum constant" "standard-library symbol"
+        "(header-enum (\"memcpy\" 0))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg standard-library define" "standard-library symbol"
+        "(header-define \"memcpy\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg u64 define above the range" "does not fit u64"
+        "(header-define \"XS_BIG\" u64 18446744073709551616)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg i64 define below the range" "does not fit i64"
+        "(header-define \"XS_SMALL\" i64 -9223372036854775809)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg i64 define above the range" "does not fit i64"
+        "(header-define \"XS_BIG\" i64 9223372036854775808)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg u32 hex define above the range" "does not fit u32"
+        "(header-define \"XS_BIG\" u32 0x100000000)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg negative hex u64 define" "does not fit u64"
+        "(header-define \"XS_BAD\" u64 -0x1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg wide hex c-int define doesn't wrap to -1" "does not fit c-int"
+        "(header-define \"A\" c-int 0xffffffffffffffff)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg wide hex enum constant doesn't wrap to -1" "does not fit c-int"
+        "(header-enum (\"XS_BAD\" 0xffffffffffffffff))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg i64 hex define at 2^63 doesn't wrap to the smallest value" "does not fit i64"
+        "(header-define \"XS_BAD\" i64 0x8000000000000000)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes push from the pack pragma" "collides with a struct field"
+        "(header-define \"push\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes pop from the pack pragma" "collides with a struct field"
+        "(header-define \"pop\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes pack from the pack pragma" "collides with a struct field"
+        "(header-define \"pack\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes defined" "collides with a struct field"
+        "(header-define \"defined\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes aligned from the alignment attribute" "collides with a struct field"
+        "(header-define \"aligned\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes visibility from the visibility attribute" "collides with a struct field"
+        "(header-define \"visibility\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg define takes the C99 assertion prefix" "collides with a struct field"
+        "(header-define \"alien_s_sa_rec_sizeof\" u32 1)\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg enum constant takes the C99 assertion prefix" "collides with a struct field"
+        "(header-enum (\"alien_s_sa_rec_sizeof\" 1))\n(def g ((x i64)) -> i64 (return x))\n")
+      (list "S5 neg standard-library opaque struct" "standard-library symbol"
+        "(opaque-struct \"memcpy\")\n(def g ((x i64)) -> i64 (return x))\n"))
+    100))
+
+;; A C11 consumer that defines and calls the declared surface.
+(def- src-decl-use () -> str
+  (cat "#include \"xs.h\"\n"
+       "struct xs_model { int n; };\n"
+       "int xs_open(const char *path, const xs_reader *r, xs_model **out, xs_err *e) {\n"
+       "  (void)path;\n"
+       "  (void)r;\n"
+       "  *out = 0;\n"
+       "  e->code = XS_FLAG;\n"
+       "  return XS_OK;\n"
+       "}\n"
+       "uint8_t *xsCamel(void) {\n"
+       "  return 0;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  xs_model *m = 0;\n"
+       "  xs_err e = {0};\n"
+       "  if (xs_open(\"p\", 0, &m, &e) != XS_OK) return 1;\n"
+       "  if (e.code != 1) return 2;\n"
+       "  if (xsCamel() != 0) return 3;\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; The generic clauses: exact spellings, no object bytes, portable layouts and both modulemap namings.
+(def- run-header-decls ((alien str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat d "/hdrdecl")) (_m (sh/mkdir-p dir))
+         (src (cat dir "/xs.als")) (bare (cat dir "/bare.als"))
+         (h (cat dir "/xs.h")) (mm (cat dir "/module.modulemap"))
+         (clang (eh-find-cc "clang")))
+    (write-file src (src-header-decls t))
+    (write-file bare (src-header-decls nil))
+    (eh-ok "S5 header declarations with a portable header, guard and modulemap"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--hidden" "--file" src
+            "--out-obj" (cat dir "/xs.o") "--emit-header" h "--emit-modulemap" mm
+            "--module-name" "Xs" "--header-guard" "XS_H" "--emit-struct-defs" "--header-portable"))
+    (eh-ok "S5 the same module without its declarations"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--hidden" "--file" bare
+            "--out-obj" (cat dir "/bare.o") "--emit-header" (cat dir "/bare.h")
+            "--emit-struct-defs" "--header-portable"))
+    (eh-ok "S5 the same module with target-specific layout assertions"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--file" src
+            "--out-obj" (cat dir "/pinned.o") "--emit-header" (cat dir "/pinned.h") "--emit-struct-defs"))
+    (eh-ok "S5 a modulemap that takes its name from the header stem"
+      (list alien "--alien-s" "--target" "aarch64-none" "--allow-fp-simd" "--file" src
+            "--out-obj" (cat dir "/a64.o") "--emit-header" (cat dir "/a64.h")
+            "--emit-modulemap" (cat dir "/a64.modulemap") "--emit-struct-defs" "--header-portable"))
+    (let ((ht (read-file h)) (pop (string-find (read-file h) "visibility pop" 0)))
+      (eh-check "S5 declarations generate no object bytes and no symbols"
+        (equal (read-file (cat dir "/xs.o")) (read-file (cat dir "/bare.o"))))
+      (eh-check "S5 the header spells C types, constants and out-parameters exactly"
+        (and (s/starts-with ht "#ifndef XS_H\n")
+             (s/contains ht "  XS_OK = 0,\n  XS_MIN = (-2147483647 - 1)\n")
+             (s/contains ht "#define XS_FLAG 1u\n")
+             (s/contains ht "#define XS_BIG 5000000000ULL\n")
+             (s/contains ht "#define XS_NEG (-5LL)\n")
+             (s/contains ht "typedef struct xs_model xs_model;\n")
+             (s/contains ht "  int code;\n  const char *message;\n  int codes[4];\n")
+             (s/contains ht "  int (*read_at)(void *, uint8_t *, size_t);\n")
+             (s/contains ht "int xs_open(const char *path, const xs_reader *r, xs_model **out, xs_err *e);\n")
+             (s/contains ht "int xs_bytes(const xs_model *m, const uint8_t **bytes, uint8_t * const *kept);\n")
+             (s/contains ht "uint8_t *xsCamel(void);\n")))
+      (eh-check "S5 declared prototypes stay outside the hidden-visibility pragma"
+        (and (fx>= pop 0) (fx> (string-find ht "int xs_open" 0) pop)))
+      (eh-check "S5 a portable header drops layout numbers, and a pinned one keeps them"
+        (and (not (s/contains ht "_SIZEOF")) (not (s/contains ht "STATIC_ASSERT"))
+             (s/contains (read-file (cat dir "/pinned.h")) "ALIEN_S_STATIC_ASSERT(sizeof(xs_err) == ")))
+      (eh-check "S5 modulemaps name the module and the header beside them"
+        (and (equal (read-file mm) "module Xs {\n  header \"xs.h\"\n  export *\n}\n")
+             (s/contains (read-file (cat dir "/a64.modulemap")) "module a64 {"))))
+    (eh-fail "S5 neg modulemap and header in different directories" "must share a directory"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" src "--out-obj" (cat dir "/n1.o")
+            "--emit-header" (cat dir "/n1.h") "--emit-modulemap" (cat d "/module.modulemap")))
+    (eh-fail "S5 neg invalid module name" "invalid --module-name"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" src "--out-obj" (cat dir "/n2.o")
+            "--emit-header" (cat dir "/n2.h") "--emit-modulemap" (cat dir "/n2.modulemap") "--module-name" "module"))
+    (eh-fail "S5 neg portable header without a header" "--header-portable requires --emit-header"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" src "--out-obj" (cat dir "/n3.o") "--header-portable"))
+    (eh-fail "S5 neg invalid include guard" "header guard"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" src "--out-obj" (cat dir "/n4.o")
+            "--emit-header" (cat dir "/n4.h") "--header-guard" "9BAD"))
+    (run-header-decl-negatives alien d)
+    (if (stringp clang)
+      (progn
+        (write-file (cat dir "/use.c") (src-decl-use))
+        (eh-ok "S5 a C11 consumer defines and calls the declared surface"
+          (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir (cat dir "/use.c") "-o" (cat dir "/use")))
+        (eh-ok "S5 that consumer runs" (list (cat dir "/use")))
+        skips)
+      (eh-skip skips "S5 C11 consumer" "clang not found"))))
+
+;; Callback and opaque spellings, wide constants, path spellings and the `c-int` bounds trap. A callback
+;; reaches leaf metadata as normalized kinds, so these cases are the ones that used to come back as
+;; `int32_t` and `const uint8_t *` even though the source said `int` and `const char *`.
+
+;; Lines in a generated smoke caller. Every one of them stays small and normally formatted, with one
+;; statement on a line, so a C file this suite writes is never a program of its own. Width counts too,
+;; because a caller can stay short by packing a long signature onto one line.
+(def- eh-lines ((s str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i (len s)) n) ((fx= (at s i) 10) (eh-lines s (fx+ i 1) (fx+ n 1))) (t (eh-lines s (fx+ i 1) n))))
+
+;; The widest line in `s`, where `cur` is the line being read and `best` the widest one finished.
+(def- eh-max-line-len ((s str) (i i64) (cur i64) (best i64)) -> i64
+  (cond
+    ((fx>= i (len s)) (if (fx> cur best) cur best))
+    ((fx= (at s i) 10) (eh-max-line-len s (fx+ i 1) 0 (if (fx> cur best) cur best)))
+    (t (eh-max-line-len s (fx+ i 1) (fx+ cur 1) best))))
+
+;; Check that every smoke caller in `ss` stays within 30 lines and 100 columns.
+(def- eh-smoke-lines ((label str) (ss (list str))) -> bool !io
+  (eh-check label (eh-smoke-lines-loop ss)))
+;; True when no smoke caller in `ss` runs past 30 lines or puts a line past 100 columns.
+(def- eh-smoke-lines-loop ((ss (list str))) -> bool
+  (or (null ss)
+      (and (fx<= (eh-lines (car ss) 0 0) 30) (fx<= (eh-max-line-len (car ss) 0 0 0) 100)
+           (eh-smoke-lines-loop (cdr ss)))))
+
+;; Every callback position the header can print, beside an opaque struct whose case only a string can carry.
+(def- src-callbacks () -> str
+  (cat
+    "(header-define \"XS_MIN64\" i64 -9223372036854775808)\n"
+    "(header-define \"XS_MAX64\" u64 18446744073709551615)\n"
+    "(header-define \"XS_HEX64\" u64 0xffffffffffffffff)\n"
+    "(header-define \"XS_NEGIN\" c-int -5)\n"
+    "(opaque-struct \"FooBar\")\n"
+    "(struct-layout hooks\n"
+    "  (flat (c-fn ((s (ptr c-char)) (n c-int)) -> c-int))\n"
+    "  (bare (c-fn ((ptr c-char) c-int) -> c-int))\n"
+    "  (bor (c-fn ((p (ptr u8) :borrowed) (s (ptr c-char)) (n c-int)) -> (ptr c-char)))\n"
+    "  (sl (c-fn ((b (slice u8)) (s (ptr c-char))) -> c-int))\n"
+    "  (nested (c-fn ((cb (c-fn ((s (ptr c-char)) (n c-int)) -> c-int)) (n c-int)) -> (c-fn ((s (ptr c-char))) -> c-int)))\n"
+    "  (model (ptr foobar))\n"
+    "  (models (array (ptr foobar mut) 2))\n"
+    "  (on_model (c-fn ((m (ptr foobar)) (n c-int)) -> c-int)))\n"
+    "(header-decl xs_open_foo ((out (ptr (ptr foobar mut) mut))) -> (ptr foobar))\n"
+    "(def install ((cb (c-fn ((s (ptr c-char)) (n c-int)) -> c-int))) -> i64 (return 0))\n"
+    "(def install_bor ((cb (c-fn ((p (ptr u8) :borrowed) (s (ptr c-char))) -> c-int))) -> i64 (return 0))\n"
+    "(def cur () -> (c-fn ((s (ptr c-char)) (n c-int)) -> c-int) (return (null-ptr)))\n"
+    "(def wrap ((cb (c-fn ((inner (c-fn ((s (ptr c-char))) -> c-int))) -> (c-fn ((s (ptr c-char)) (n c-int)) -> c-int)))) -> i64 (return 0))\n"
+    "(def take_model ((m (ptr foobar))) -> i64 (return 0))\n"))
+
+;; Real consumers for that header, each written once for C11 and C++17 and kept to one small question.
+;; Every assignment names a function whose type the source spelling describes exactly, so a normalized
+;; header wouldn't compile here at all.
+
+;; Wide constants as C11 and C++17 see them, types included where `_Generic` can say so (19 lines).
+(def- src-cb-constants () -> str
+  (cat
+    "#include <limits.h>\n"
+    "#include \"cb.h\"\n"
+    "#ifndef __cplusplus\n"
+    "_Static_assert(XS_MIN64 == INT64_MIN, \"\");\n"
+    "_Static_assert(_Generic((XS_MIN64), long long: 1, default: 0), \"\");\n"
+    "_Static_assert(XS_MAX64 == UINT64_MAX, \"\");\n"
+    "_Static_assert(_Generic((XS_MAX64), unsigned long long: 1, default: 0), \"\");\n"
+    "_Static_assert(XS_HEX64 == UINT64_MAX, \"\");\n"
+    "_Static_assert(_Generic((XS_HEX64), unsigned long long: 1, default: 0), \"\");\n"
+    "_Static_assert(_Generic((XS_NEGIN), int: 1, default: 0), \"\");\n"
+    "_Static_assert(XS_NEGIN + 5 == 0, \"\");\n"
+    "#else\n"
+    "static_assert(XS_MIN64 == INT64_MIN, \"\");\n"
+    "static_assert(XS_MAX64 == UINT64_MAX, \"\");\n"
+    "static_assert(XS_HEX64 == UINT64_MAX, \"\");\n"
+    "#endif\n"
+    "int main(void) {\n"
+    "  return XS_NEGIN + 5;\n"
+    "}\n"))
+
+;; Real functions in the flat, bare, borrowed and slice callback fields, then calls through them (21 lines).
+(def- src-cb-fields () -> str
+  (cat
+    "#include \"cb.h\"\n"
+    "static int cb(const char *s, int n) { return s[0] + n; }\n"
+    "static const char *bor_cb(const uint8_t *p, const char *s, int n) {\n"
+    "  (void)p;\n"
+    "  (void)n;\n"
+    "  return s;\n"
+    "}\n"
+    "static int sl_cb(const uint8_t *p, int64_t n, const char *s) { return (int)n + p[0] + s[0]; }\n"
+    "int main(void) {\n"
+    "  hooks h;\n"
+    "  const uint8_t b[2] = {1u, 2u};\n"
+    "  h.flat = cb;\n"
+    "  h.bare = cb;\n"
+    "  h.bor = bor_cb;\n"
+    "  h.sl = sl_cb;\n"
+    "  if (h.flat(\"a\", 1) != 'a' + 1) return 1;\n"
+    "  if (h.bare(\"a\", 2) != 'a' + 2) return 2;\n"
+    "  if (h.bor(b, \"z\", 0)[0] != 'z') return 3;\n"
+    "  if (h.sl(b, 2, \"a\") != 2 + 1 + 'a') return 4;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; A nested callback field beside the opaque struct, whose case the assignments have to match (23 lines).
+(def- src-cb-nested () -> str
+  (cat
+    "#include \"cb.h\"\n"
+    "static int cb(const char *s, int n) { return s[0] + n; }\n"
+    "static int one(const char *s) { return s[0]; }\n"
+    "static int (*nested_cb(int (*inner)(const char *, int), int n))(const char *) {\n"
+    "  (void)inner;\n"
+    "  (void)n;\n"
+    "  return one;\n"
+    "}\n"
+    "static int model_cb(const struct FooBar *m, int n) {\n"
+    "  (void)m;\n"
+    "  return n;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  hooks h;\n"
+    "  int x = 0;\n"
+    "  h.nested = nested_cb;\n"
+    "  h.model = (const struct FooBar *)&x;\n"
+    "  h.models[1] = (struct FooBar *)&x;\n"
+    "  h.on_model = model_cb;\n"
+    "  if (h.nested(cb, 1)(\"q\") != 'q') return 1;\n"
+    "  if (h.on_model(h.model, 7) != 7) return 2;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Leaf callbacks in parameters and in a result, called with functions of exactly those types (19 lines).
+(def- src-cb-leaves () -> str
+  (cat
+    "#include \"cb.h\"\n"
+    "static int cb(const char *s, int n) { return s[0] + n; }\n"
+    "static int bor2(const uint8_t *p, const char *s) {\n"
+    "  (void)p;\n"
+    "  return s[0];\n"
+    "}\n"
+    "static int (*wrap_cb(int (*inner)(const char *)))(const char *, int) {\n"
+    "  (void)inner;\n"
+    "  return cb;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  int (*got)(const char *, int) = cur();\n"
+    "  if (got != 0) return 1;\n"
+    "  if (install(cb) != 0) return 2;\n"
+    "  if (install_bor(bor2) != 0) return 3;\n"
+    "  if (wrap(wrap_cb) != 0) return 4;\n"
+    "  if (take_model(0) != 0) return 5;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; A `c-int` field and an `i32` one, each read through a slice and then used as a slice index. The signed
+;; spelling is the only thing that tells bounds analysis the value can be negative.
+(def- src-cint-trap () -> str
+  (cat
+    "(struct-layout rec (code c-int) (codes (array c-int 4)))\n"
+    "(struct-layout reci (code i32) (codes (array i32 4)))\n"
+    "(def put_code ((b (slice u8)) (s (slice u8 mut))) -> i64\n"
+    "  (let ((i i64 (field-get rec code b 0))) (put! s i 65) (return i)))\n"
+    "(def get_code ((b (slice u8)) (s (slice u8))) -> i64\n"
+    "  (let ((i i64 (field-get rec code b 0))) (return (at s i))))\n"
+    "(def put_at ((b (slice u8)) (s (slice u8 mut))) -> i64\n"
+    "  (let ((i i64 (field-at rec codes b 0 1))) (put! s i 65) (return i)))\n"
+    "(def get_at ((b (slice u8)) (s (slice u8))) -> i64\n"
+    "  (let ((i i64 (field-at rec codes b 0 1))) (return (at s i))))\n"
+    "(def put_code_i ((b (slice u8)) (s (slice u8 mut))) -> i64\n"
+    "  (let ((i i64 (field-get reci code b 0))) (put! s i 65) (return i)))\n"
+    "(def get_code_i ((b (slice u8)) (s (slice u8))) -> i64\n"
+    "  (let ((i i64 (field-get reci code b 0))) (return (at s i))))\n"
+    "(def put_at_i ((b (slice u8)) (s (slice u8 mut))) -> i64\n"
+    "  (let ((i i64 (field-at reci codes b 0 1))) (put! s i 65) (return i)))\n"
+    "(def get_at_i ((b (slice u8)) (s (slice u8))) -> i64\n"
+    "  (let ((i i64 (field-at reci codes b 0 1))) (return (at s i))))\n"))
+
+;; Good `c-int` indexes, which have to read and write inside the slice (15 lines).
+(def- src-cint-good () -> str
+  (cat
+    "#include <string.h>\n"
+    "#include \"trap.h\"\n"
+    "static uint8_t buf[64];\n"
+    "int main(void) {\n"
+    "  rec ok;\n"
+    "  memset(&ok, 0, sizeof ok);\n"
+    "  ok.code = 2;\n"
+    "  ok.codes[1] = 3;\n"
+    "  if (put_code((const uint8_t *)&ok, (int64_t)sizeof ok, buf + 16, 16) != 2) return 1;\n"
+    "  if (buf[18] != 65u) return 2;\n"
+    "  if (put_at((const uint8_t *)&ok, (int64_t)sizeof ok, buf + 16, 16) != 3) return 3;\n"
+    "  if (get_code((const uint8_t *)&ok, (int64_t)sizeof ok, buf + 16, 16) != 65) return 4;\n"
+    "  if (get_at((const uint8_t *)&ok, (int64_t)sizeof ok, buf + 16, 16) != 65) return 5;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; One unguarded trap case, so the process itself has to die by SIGILL. The slice sits inside a larger
+;; buffer, which means an index that escapes the bounds check reads or writes real memory and returns
+;; normally instead of faulting for an unrelated reason. `call` is the one leaf call under test (9 lines).
+(def- src-cint-trap-case ((call str)) -> str
+  (cat
+    "#include \"trap.h\"\n"
+    "static uint8_t buf[64];\n"
+    "static rec neg;\n"
+    "int main(void) {\n"
+    "  neg.code = -8;\n"
+    "  neg.codes[1] = -8;\n"
+    "  (void)" call "((const uint8_t *)&neg, (int64_t)sizeof neg, buf + 16, 16);\n"
+    "  return 3;\n"
+    "}\n"))
+
+;; Callback parameters whose names are type words. A leaf callback always writes `(name type)`, so
+;; `(ptr i64)` there is a parameter called `ptr`, while the bare flat field beside it reads the same entry
+;; as a pointer. The `f5` leaf calls through a parameter called `c-fn`, which used to crash the emitter.
+(def- src-named-callbacks () -> str
+  (cat
+    "(struct-layout rec (n u32) (f (c-fn ((slice u64) (n u32)) -> i32))\n"
+    "  (bare (c-fn ((ptr i64) c-int) -> c-int))\n"
+    "  (nest (c-fn ((cb (c-fn ((ptr i64) (slice f64)) -> i64)) (b (slice u8))) -> i64)))\n"
+    "(def r1 ((cb (c-fn ((ptr c-ptr) (n u64)) -> i64))) -> i64 (return 0))\n"
+    "(def r2 () -> (c-fn ((ptr i64) (n usize)) -> void) (return (null-ptr)))\n"
+    "(def r3 ((cb (c-fn ((slice f64) (array f32)) -> i64))) -> i64 (return 0))\n"
+    "(def r4 ((cb (c-fn ((ptr (ptr rec)) (n usize)) -> void))) -> i64 (return 0))\n"
+    "(def r5 ((cb (c-fn ((slice (slice u8)) (n usize)) -> void))) -> i64 (return 0))\n"
+    "(def r7 ((cb (c-fn ((inner (c-fn ((ptr i64) (slice f64)) -> i64)) (array c-int)) -> i64))) -> i64 (return 0))\n"
+    "(def r8 ((cb (c-fn ((c-fn i64) (n u32)) -> i64))) -> i64 (return 0))\n"
+    "(def f5 ((cb (c-fn ((c-fn i64)) -> i64))) -> i64 (return (call-fn-ptr cb 1)))\n"))
+
+;; Leaf callbacks whose parameters are called `ptr`, `slice`, `array` and `c-fn` (16 lines).
+(def- src-named-leaves () -> str
+  (cat
+    "#include \"named.h\"\n"
+    "static int64_t c1(void *p, uint64_t n) { return p ? (int64_t)n : 0; }\n"
+    "static int64_t c3(double a, float b) { return (int64_t)(a + (double)b); }\n"
+    "static void c4(const struct rec *r, size_t n) { (void)(r && n); }\n"
+    "static void c5(const uint8_t *p, int64_t n, size_t m) { (void)(p && n && m); }\n"
+    "static int64_t c9(int64_t x) { return x + 1; }\n"
+    "int main(void) {\n"
+    "  void (*got)(int64_t, size_t) = r2();\n"
+    "  if (got != 0) return 1;\n"
+    "  if (r1(c1) != 0) return 2;\n"
+    "  if (r3(c3) != 0) return 3;\n"
+    "  if (r4(c4) != 0) return 4;\n"
+    "  if (r5(c5) != 0) return 5;\n"
+    "  if (f5(c9) != 2) return 6;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; The named struct field and nested callbacks, beside a bare field that really is a pointer (24 lines).
+(def- src-named-fields () -> str
+  (cat
+    "#include \"named.h\"\n"
+    "static int64_t inner(int64_t a, double b) { return a + (int64_t)b; }\n"
+    "static int64_t c7(int64_t (*in)(int64_t, double), int n) { return in(1, 2.0) + n; }\n"
+    "static int64_t c8(int64_t a, uint32_t n) { return a + (int64_t)n; }\n"
+    "static int32_t fld(uint64_t a, uint32_t n) { return (int32_t)a + (int32_t)n; }\n"
+    "static int baref(const int64_t *p, int n) { return (int)p[0] + n; }\n"
+    "static int64_t nestf(int64_t (*in)(int64_t, double), const uint8_t *p,\n"
+    "                     int64_t n) {\n"
+    "  return in(p[0], (double)n);\n"
+    "}\n"
+    "int main(void) {\n"
+    "  rec r;\n"
+    "  const uint8_t b[2] = {3u, 4u};\n"
+    "  const int64_t v = 5;\n"
+    "  r.f = fld;\n"
+    "  r.bare = baref;\n"
+    "  r.nest = nestf;\n"
+    "  if (r.f(10, 2) != 12) return 1;\n"
+    "  if (r.bare(&v, 1) != 6) return 2;\n"
+    "  if (r.nest(inner, b, 2) != 5) return 3;\n"
+    "  if (r7(c7) != 0) return 4;\n"
+    "  if (r8(c8) != 0) return 5;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Compile and run smoke callers `cs`, each `(name source)`, as `std` against object `obj` in `dir`.
+(def- run-smoke-loop ((cc str) (std str) (ext str) (dir str) (obj str) (cs (list (list str)))) -> bool (!io !fs !exec)
+  (if (null cs)
+    t
+    (let* ((c (car cs)) (nm (nth 0 c)) (fp (cat dir "/" nm ext)) (exe (cat dir "/" nm (if (equal ext ".cpp") "pp" ""))))
+      (write-file fp (nth 1 c))
+      (eh-ok (cat "S5 " nm " compiles as " std)
+        (list cc (cat "-std=" std) "-Wall" "-Wextra" "-Werror" "-O2" "-I" dir fp obj "-o" exe))
+      (eh-ok (cat "S5 " nm " runs as " std) (list exe))
+      (run-smoke-loop cc std ext dir obj (cdr cs)))))
+
+;; Compile trap cases `cs`, each a leaf name, and require death by SIGILL rather than any nonzero exit.
+(def- run-cint-trap-loop ((clang str) (dir str) (cs (list str))) -> bool (!io !fs !exec)
+  (if (null cs)
+    t
+    (let* ((nm (car cs)) (fp (cat dir "/trap_" nm ".c")) (exe (cat dir "/trap_" nm)))
+      (write-file fp (src-cint-trap-case nm))
+      (eh-ok (cat "S5 the " nm " trap case links")
+        (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-I" dir fp (cat dir "/trap.o") "-o" exe))
+      (let ((r (sys-exec (list exe) "")))
+        (eh-check (cat "S5 a negative index in " nm " dies by SIGILL") (fx= (at r 0) -4)))
+      (run-cint-trap-loop clang dir (cdr cs)))))
+
+;; Run `argv` inside `dir`, expecting success when `ok-p` holds and the substring `need` when it doesn't.
+(def- eh-in-dir ((label str) (dir str) (argv (list str)) (ok-p bool) (need str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-in-dir dir nil argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((and ok-p (fx= rc 0)) (eh-check label t))
+      ((and (not ok-p) (not (fx= rc 0)) (s/contains out need)) (eh-check label t))
+      (t (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out))))))
+
+;; The modulemap's shared-directory rule, through the CLI and through the compiler itself. Both drivers have
+;; to accept the equivalent spellings, a relative one beside an absolute one included, and refuse the root
+;; and any paired `..`, because the CLI hands the compiler staged paths. A symlink makes the `..` case
+;; real: the directory `lnk/../t.h` names is the parent of wherever `lnk` points. A header on its own
+;; keeps its old freedom, since nothing has to agree with its directory.
+(def- run-header-paths ((alien str) (comp str) (d str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (cat d "/paths")) (_m (sh/mkdir-p (cat dir "/sub"))) (_r (sh/mkdir-p (cat dir "/real")))
+         (_i (sh/mkdir-p (cat d "/inc")))
+         (a (sh/abs-path alien)) (c (sh/abs-path comp))
+         (phys (s/trim (at (sh/exec-in-dir dir nil (list "pwd" "-P") "") 1))))
+    (write-file (cat dir "/g.als") "(def g ((x i64)) -> i64 (return x))\n")
+    (eh-ok "S5 a symlink for the .. path cases" (list "ln" "-s" "real" (cat dir "/lnk")))
+    (eh-in-dir "S5 the CLI pairs ./t.h with module.modulemap" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "./t.h" "--emit-modulemap" "module.modulemap") t "")
+    (eh-in-dir "S5 the CLI pairs ./sub/t.h with sub//module.modulemap" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "./sub/t.h" "--emit-modulemap" "sub//module.modulemap") t "")
+    (eh-in-dir "S5 the CLI pairs an absolute header with a relative modulemap" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" (cat phys "/sub/t.h") "--emit-modulemap" "sub/./module.modulemap") t "")
+    (eh-in-dir "S5 the CLI pairs a relative header with an absolute modulemap" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "sub/t.h" "--emit-modulemap" (cat phys "/sub/module.modulemap")) t "")
+    (eh-in-dir "S5 neg the CLI refuses lnk/../t.h behind a symlink" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "lnk/../t.h" "--emit-modulemap" "module.modulemap") nil "must not contain a '..' component")
+    (eh-in-dir "S5 neg the CLI refuses .. in the modulemap too" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "t.h" "--emit-modulemap" "lnk/../module.modulemap") nil "must not contain a '..' component")
+    (eh-in-dir "S5 the CLI emits a standalone ../inc/a.h" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "../inc/a.h") t "")
+    (eh-check "S5 that standalone CLI header landed in ../inc" (sh/file-p (cat d "/inc/a.h")))
+    (eh-in-dir "S5 neg the CLI refuses a paired ../inc/a.h" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "../inc/a.h" "--emit-modulemap" "../inc/module.modulemap")
+      nil "must not contain a '..' component with --emit-modulemap")
+    (eh-in-dir "S5 neg the CLI won't pair /t.h with module.modulemap" dir
+      (list a "--alien-s" "--target" "x86-64-none" "--file" "g.als" "--out-obj" "a.o"
+            "--emit-header" "/t.h" "--emit-modulemap" "module.modulemap") nil "must share a directory")
+    (eh-in-dir "S5 the compiler pairs ./c.h with c.modulemap" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "./c.h" "--emit-modulemap" "c.modulemap") t "")
+    (eh-in-dir "S5 the compiler pairs ./sub/c.h with sub//c.modulemap" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "./sub/c.h" "--emit-modulemap" "sub//c.modulemap") t "")
+    (eh-in-dir "S5 the compiler pairs an absolute header with a relative modulemap" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" (cat phys "/sub/c.h") "--emit-modulemap" "sub/c.modulemap") t "")
+    (eh-in-dir "S5 neg the compiler refuses lnk/../t.h behind a symlink" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "lnk/../t.h" "--emit-modulemap" "module.modulemap")
+      nil "must not contain a '..' component")
+    (eh-in-dir "S5 neg the compiler refuses .. in the modulemap too" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "t.h" "--emit-modulemap" "lnk/../module.modulemap")
+      nil "must not contain a '..' component")
+    (eh-in-dir "S5 neg the compiler won't pair /t.h with module.modulemap" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "/t.h" "--emit-modulemap" "module.modulemap")
+      nil "must share a directory")
+    (eh-in-dir "S5 the compiler emits a standalone ../inc/a.h" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "../inc/a.h") t "")
+    (eh-check "S5 that standalone compiler header landed in ../inc" (sh/file-p (cat d "/inc/a.h")))
+    (eh-in-dir "S5 neg the compiler refuses a paired ../inc/a.h" dir
+      (list c "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none" "--file" "g.als"
+            "--out-obj" "b.o" "--emit-header" "../inc/a.h"
+            "--emit-modulemap" "../inc/module.modulemap")
+      nil "must not contain a '..' component with --emit-modulemap")
+    (eh-check "S5 a modulemap still names the header beside it"
+      (and (s/contains (read-file (cat dir "/sub/module.modulemap")) "header \"t.h\"")
+           (s/contains (read-file (cat dir "/sub/c.modulemap")) "header \"c.h\"")))))
+
+;; Guards a header can't use, one `(label source guard)` case at a time.
+(def- run-guard-loop ((alien str) (d str) (cs (list (list str))) (idx i64)) -> bool (!io !fs !exec)
+  (if (null cs)
+    t
+    (let* ((c (car cs)) (fp (cat d "/gd_" (str idx) ".als")))
+      (write-file fp (nth 1 c))
+      (eh-fail (nth 0 c) "collides with a struct field"
+        (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--file" fp
+              "--out-obj" (cat d "/gd_" (str idx) ".o") "--emit-header" (cat d "/gd_" (str idx) ".h")
+              "--header-guard" (nth 2 c)))
+      (run-guard-loop alien d (cdr cs) (fx+ idx 1)))))
+
+;; Compile the callback header, hold its spellings exactly, and run the C11 and C++17 consumers when the host
+;; has them.
+(def- run-callback-header ((alien str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat d "/cb")) (_m (sh/mkdir-p dir)) (src (cat dir "/cb.als"))
+         (h (cat dir "/cb.h")) (clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++"))
+         (live (equal (host-arch) "x86_64")))
+    (write-file src (src-callbacks))
+    (eh-ok "S5 callbacks, an opaque struct and wide constants compile"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--file" src
+            "--out-obj" (cat dir "/cb.o") "--emit-header" h "--emit-struct-defs"))
+    (eh-ok "S5 the same module compiles without struct definitions"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--file" src
+            "--out-obj" (cat dir "/cb2.o") "--emit-header" (cat dir "/cb2.h")))
+    (let ((ht (read-file h)))
+      (eh-check "S5 wide constants keep their value, type and parentheses"
+        (and (s/contains ht "#define XS_MIN64 (-9223372036854775807LL - 1LL)\n")
+             (s/contains ht "#define XS_MAX64 18446744073709551615ULL\n")
+             (s/contains ht "#define XS_HEX64 18446744073709551615ULL\n")
+             (s/contains ht "#define XS_NEGIN (-5)\n")))
+      (eh-check "S5 every callback field keeps int and const char *"
+        (and (s/contains ht "  int (*flat)(const char *, int);\n")
+             (s/contains ht "  int (*bare)(const char *, int);\n")
+             (s/contains ht "  const char *(*bor)(const uint8_t *, const char *, int);\n")
+             (s/contains ht "  int (*sl)(const uint8_t *, int64_t, const char *);\n")
+             (s/contains ht "  int (*(*nested)(int (*)(const char *, int), int))(const char *);\n")
+             (not (s/contains ht "int32_t"))))
+      (eh-check "S5 leaf callbacks keep int and const char * in parameters and results"
+        (and (s/contains ht "int64_t install(int (*cb)(const char *, int));\n")
+             (s/contains ht "int64_t install_bor(int (*cb)(const uint8_t *, const char *));\n")
+             (s/contains ht "int (*cur(void))(const char *, int);\n")
+             (s/contains ht "int64_t wrap(int (*(*cb)(int (*)(const char *)))(const char *, int));\n")))
+      (eh-check "S5 an opaque struct keeps its case wherever a pointer names it"
+        (and (s/contains ht "typedef struct FooBar FooBar;\n")
+             (s/contains ht "  const struct FooBar *model;\n")
+             (s/contains ht "  struct FooBar *models[2];\n")
+             (s/contains ht "  int (*on_model)(const struct FooBar *, int);\n")
+             (s/contains ht "int64_t take_model(const struct FooBar *m);\n")
+             (s/contains ht "const FooBar *xs_open_foo(FooBar **out);\n")
+             (s/contains (read-file (cat dir "/cb2.h")) "int64_t take_model(const struct FooBar *m);\n"))))
+    (eh-smoke-lines "S5 the callback smoke callers stay within 30 lines and 100 columns"
+      (list (src-cb-constants) (src-cb-fields) (src-cb-nested) (src-cb-leaves)))
+    (let ((cs (list (list "cb_constants" (src-cb-constants)) (list "cb_fields" (src-cb-fields))
+                    (list "cb_nested" (src-cb-nested)) (list "cb_leaves" (src-cb-leaves)))))
+      (if (not (and (stringp clang) live))
+        (eh-skip skips "S5 callback consumers" "clang or an x86_64 host is missing")
+        (progn
+          (run-smoke-loop clang "c11" ".c" dir (cat dir "/cb.o") cs)
+          (if (stringp clangpp)
+            (progn (run-smoke-loop clangpp "c++17" ".cpp" dir (cat dir "/cb.o") cs) skips)
+            (eh-skip skips "S5 callback C++17 consumers" "clang++ not found")))))))
+
+;; Parameters called `ptr`, `array`, `slice` and `c-fn`, held to their exact C spellings and then called.
+(def- run-named-callbacks ((alien str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat d "/named")) (_m (sh/mkdir-p dir)) (src (cat dir "/named.als"))
+         (clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++"))
+         (cs (list (list "named_leaves" (src-named-leaves)) (list "named_fields" (src-named-fields)))))
+    (write-file src (src-named-callbacks))
+    (eh-ok "S5 callback parameters called ptr, array, slice and c-fn compile"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd" "--allow-extern-c" "--file" src
+            "--out-obj" (cat dir "/named.o") "--emit-header" (cat dir "/named.h") "--emit-struct-defs"))
+    (let ((ht (read-file (cat dir "/named.h"))))
+      (eh-check "S5 those names don't change the type beside them"
+        (and (s/contains ht "int64_t r1(int64_t (*cb)(void *, uint64_t));\n")
+             (s/contains ht "void (*r2(void))(int64_t, size_t);\n")
+             (s/contains ht "int64_t r3(int64_t (*cb)(double, float));\n")
+             (s/contains ht "int64_t r4(void (*cb)(const struct rec *, size_t));\n")
+             (s/contains ht "int64_t r5(void (*cb)(const uint8_t *, int64_t, size_t));\n")
+             (s/contains ht "  int32_t (*f)(uint64_t, uint32_t);\n")
+             (s/contains ht "int64_t f5(int64_t (*cb)(int64_t));\n")))
+      (eh-check "S5 a bare field still reads (ptr i64) as a pointer, and nested names stay names"
+        (and (s/contains ht "  int (*bare)(const int64_t *, int);\n")
+             (s/contains ht "  int64_t (*nest)(int64_t (*)(int64_t, double), const uint8_t *, int64_t);\n")
+             (s/contains ht "int64_t r7(int64_t (*cb)(int64_t (*)(int64_t, double), int));\n")
+             (s/contains ht "int64_t r8(int64_t (*cb)(int64_t, uint32_t));\n"))))
+    (eh-smoke-lines "S5 the named-parameter smoke callers stay within 30 lines and 100 columns"
+      (list (src-named-leaves) (src-named-fields)))
+    (if (not (and (stringp clang) (equal (host-arch) "x86_64")))
+      (eh-skip skips "S5 named-parameter consumers" "clang or an x86_64 host is missing")
+      (progn
+        (run-smoke-loop clang "c11" ".c" dir (cat dir "/named.o") cs)
+        (if (stringp clangpp)
+          (progn (run-smoke-loop clangpp "c++17" ".cpp" dir (cat dir "/named.o") cs) skips)
+          (eh-skip skips "S5 named-parameter C++17 consumers" "clang++ not found"))))))
+
+;; The bounds trap itself, compiled and executed, plus the guard and flag refusals around it.
+(def- run-header-spellings ((alien str) (comp str) (irv str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat d "/trap")) (_m (sh/mkdir-p dir)) (clang (eh-find-cc "clang")))
+    (write-file (cat dir "/trap.als") (src-cint-trap))
+    (eh-ok "S5 c-int and i32 index leaves compile"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/trap.als")
+            "--out-obj" (cat dir "/trap.o") "--emit-header" (cat dir "/trap.h") "--emit-struct-defs"))
+    (write-file (cat dir "/priv.als")
+      (cat "(header-decl helper () -> c-int)\n"
+           "(def- helper ((x i64)) -> i64 (return x))\n"
+           "(def g ((x i64)) -> i64 (return (call-leaf helper x)))\n"))
+    (eh-ok "S5 a declaration may reuse a private leaf's name"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/priv.als")
+            "--out-obj" (cat dir "/priv.o") "--emit-header" (cat dir "/priv.h")))
+    (run-guard-loop alien d
+      (list
+        (list "S5 neg guard takes a struct field name"
+          "(struct-layout rec (code c-int))\n(def g ((x i64)) -> i64 (return x))\n" "code")
+        (list "S5 neg guard takes a c-struct field name"
+          "(def g ((x i64)) -> (c-struct Out (alpha i64) (b i64) (c i64)) (return x x x))\n" "alpha")
+        (list "S5 neg guard takes v0 of a values result"
+          "(def g ((x i64)) -> (values i64 i64) (return (values x x)))\n" "v0")
+        (list "S5 neg guard takes v1 of a values result"
+          "(def g ((x i64)) -> (values i64 i64) (return (values x x)))\n" "v1")
+        (list "S5 neg guard takes a prelude macro"
+          "(def g ((x i64)) -> i64 (return x))\n" "ALIEN_S_ALIGNOF")
+        (list "S5 neg guard takes push from the pack pragma"
+          "(def g ((x i64)) -> i64 (return x))\n" "push")
+        (list "S5 neg guard takes pop from the pack pragma"
+          "(def g ((x i64)) -> i64 (return x))\n" "pop")
+        (list "S5 neg guard takes pack from the pack pragma"
+          "(def g ((x i64)) -> i64 (return x))\n" "pack")
+        (list "S5 neg guard takes defined"
+          "(def g ((x i64)) -> i64 (return x))\n" "defined")
+        (list "S5 neg guard takes aligned from the alignment attribute"
+          "(def g ((x i64)) -> i64 (return x))\n" "aligned")
+        (list "S5 neg guard takes visibility from the visibility attribute"
+          "(def g ((x i64)) -> i64 (return x))\n" "visibility"))
+      0)
+    (eh-fail "S5 neg a guard that names memcpy" "standard-library symbol"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/trap.als")
+            "--out-obj" (cat dir "/gm.o") "--emit-header" (cat dir "/gm.h") "--header-guard" "memcpy"))
+    ;; The preprocessor reads case, so WIDTH beside a width field and V0 beside v0 are both fine, and
+    ;; clang has to agree. The exact spellings stay refused above.
+    (write-file (cat dir "/case.als")
+      (cat "(header-define \"WIDTH\" u32 640)\n"
+           "(header-define \"V0\" u32 1)\n"
+           "(header-define \"CODE\" c-int -0x80000000)\n"
+           "(struct-layout rec (width u32) (code c-int))\n"
+           "(def g ((x i64)) -> (values i64 i64) (return (values x x)))\n"))
+    (eh-ok "S5 WIDTH and CODE sit beside width and code, and V0 beside v0"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/case.als")
+            "--out-obj" (cat dir "/case.o") "--emit-header" (cat dir "/case.h") "--emit-struct-defs"))
+    (let ((ht (read-file (cat dir "/case.h"))))
+      (eh-check "S5 that header keeps both cases and the smallest signed hex value"
+        (and (s/contains ht "#define WIDTH 640u\n") (s/contains ht "  uint32_t width;\n")
+             (s/contains ht "#define V0 1u\n") (s/contains ht "v0")
+             (s/contains ht "#define CODE (-2147483647 - 1)\n"))))
+    (if (stringp clang)
+      (eh-ok "S5 clang reads that case-sensitive header"
+        (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" (cat dir "/case.h")))
+      t)
+    ;; An opaque pointer has no size to describe, so --verify-ir must see no struct-pointer row for it.
+    ;; The mixed module keeps a sized struct and a slice beside it, which the verifier does follow.
+    (write-file (cat dir "/opaque.als")
+      (cat "(opaque-struct model)\n"
+           "(struct-layout rec (n u32) (vals (array u64 4)))\n"
+           "(def f ((m (ptr model))) -> i64 (return 0))\n"
+           "(def mix ((m (ptr model)) (r (ptr rec)) (s (slice u8))) -> i64\n"
+           "  (return (+ (field-at rec vals r 1) (at s 0))))\n"
+           "(def only_slice ((m (ptr model)) (s (slice u8))) -> i64 (return (at s 0)))\n"))
+    (eh-ok "S5 an opaque pointer verifies on x86-64"
+      (list alien "--alien-s" "--target" "x86-64-none" "--verify-ir" "--ir-verify-bin" irv
+            "--file" (cat dir "/opaque.als") "--out-obj" (cat dir "/opaque.o")
+            "--emit-header" (cat dir "/opaque.h") "--emit-struct-defs"))
+    (eh-ok "S5 an opaque pointer verifies on Android AArch64"
+      (list alien "--alien-s" "--target" "aarch64-linux-android" "--android-api" "28"
+            "--verify-ir" "--ir-verify-bin" irv "--file" (cat dir "/opaque.als")
+            "--out-obj" (cat dir "/opaque_a64.o")))
+    (write-file (cat dir "/model.als")
+      "(opaque-struct model)\n(struct-layout rec (model (ptr model)))\n(def g ((x i64)) -> i64 (return x))\n")
+    (eh-fail "S5 neg a field named for an opaque struct" "collides with struct type name"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/model.als")
+            "--out-obj" (cat dir "/model.o") "--emit-header" (cat dir "/model.h") "--emit-struct-defs"))
+    (eh-fail "S5 neg the CLI won't combine --header-portable with --header-size-t" "cannot be combined"
+      (list alien "--alien-s" "--target" "x86-64-none" "--file" (cat dir "/trap.als")
+            "--out-obj" (cat dir "/p.o") "--emit-header" (cat dir "/p.h")
+            "--header-portable" "--header-size-t"))
+    (eh-fail "S5 neg the compiler won't combine them either" "cannot be combined"
+      (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-none"
+            "--file" (cat dir "/trap.als") "--out-obj" (cat dir "/p2.o") "--emit-header" (cat dir "/p2.h")
+            "--header-portable" "--header-size-t"))
+    (run-header-paths alien comp d)
+    (let ((sk1 (if (and (stringp clang) (equal (host-arch) "x86_64"))
+                 (progn
+                   (eh-smoke-lines "S5 the c-int smoke callers stay within 30 lines and 100 columns"
+                     (list (src-cint-good) (src-cint-trap-case "put_code")))
+                   (run-smoke-loop clang "c11" ".c" dir (cat dir "/trap.o")
+                     (list (list "cint_good" (src-cint-good))))
+                   (run-cint-trap-loop clang dir
+                     (list "put_code" "get_code" "put_at" "get_at"
+                           "put_code_i" "get_code_i" "put_at_i" "get_at_i"))
+                   skips)
+                 (eh-skip skips "S5 c-int bounds exec" "clang or an x86_64 host is missing"))))
+      (run-named-callbacks alien d (run-callback-header alien d sk1)))))
+
+;; One JSON field of a clang AST node, as a string.
+(def- ast-str ((node any) (key str)) -> str
+  (let ((v (if (mapp node) (get node key) nil))) (if (stringp v) v "")))
+
+;; The children of a clang AST node.
+(def- ast-kids ((node any)) -> (vec any)
+  (let ((v (if (mapp node) (get node "inner") nil))) (if (vecp v) v (vec))))
+
+;; The type clang gives a declaration, with the struct tag spelled the way the typedef spells it. The
+;; handwritten header leaves its records anonymous, so clang names the same record differently in one field.
+(def- ast-type ((node any)) -> str
+  (s/replace-all (ast-str (get node "type") "qualType") "struct ampk_" "ampk_"))
+
+;; `name:type` for the children in `kids[i..n)` that have kind `kind`, with an enum value where there is one.
+(def- ast-members ((kids (vec any)) (i i64) (n i64) (kind str) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((k (at kids i)) (vals (ast-kids k))
+           (v (if (fx> (vec-len vals) 0) (ast-str (at vals 0) "value") "")))
+      (ast-members kids (fx+ i 1) n kind
+        (if (equal (ast-str k "kind") kind)
+          (cons (cat (ast-str k "name") ":" (ast-type k) (if (equal v "") "" (cat "=" v))) acc)
+          acc)))))
+
+;; True when any child of `kids[i..n)` has a name that starts with `pfx`.
+(def- ast-any-name ((kids (vec any)) (i i64) (n i64) (pfx str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((s/starts-with (ast-str (at kids i) "name") pfx) t)
+    (t (ast-any-name kids (fx+ i 1) n pfx))))
+
+;; One comparable line per declaration clang found in `kids[i..n)`: every AMPK enum, typedef and function,
+;; plus every complete record, whose fields carry their exact C types.
+(def- ast-lines ((kids (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (s/sort-strings (reverse acc))
+    (let* ((node (at kids i)) (kind (ast-str node "kind")) (nm (ast-str node "name"))
+           (cs (ast-kids node)) (cn (vec-len cs))
+           (line (cond
+                   ((and (equal kind "EnumDecl") (ast-any-name cs 0 cn "AMPK"))
+                    (cat "enum " (string-join (ast-members cs 0 cn "EnumConstantDecl" nil) " ")))
+                   ((and (equal kind "RecordDecl") (eq (get node "completeDefinition") 'json-true)
+                         (pairp (ast-members cs 0 cn "FieldDecl" nil)))
+                    (cat "record " (string-join (ast-members cs 0 cn "FieldDecl" nil) " ")))
+                   ((and (s/starts-with nm "ampk_")
+                         (or (equal kind "TypedefDecl") (equal kind "FunctionDecl")))
+                    (cat kind " " nm " " (ast-type node) " "
+                         (string-join (ast-members cs 0 cn "ParmVarDecl" nil) " ")))
+                   (t ""))))
+      (ast-lines kids (fx+ i 1) n (if (equal line "") acc (cons line acc))))))
+
+;; What clang says a header declares, sorted, because the two headers order their declarations differently.
+(def- ast-of ((clang str) (hdr str)) -> (list str) !exec
+  (let* ((r (sys-exec (list clang "-std=c11" "-Xclang" "-ast-dump=json" "-fsyntax-only" "-x" "c" hdr) ""))
+         (_ok (if (fx= (at r 0) 0) t (error (cat "[FAIL] S5 clang AST for " hdr ":\n" (at r 2)))))
+         (tu (cdr (json/parse (at r 1)))) (kids (ast-kids tu)))
+    (ast-lines kids 0 (vec-len kids) nil)))
+
+;; How many times `needle` appears in `s` from `i`, which counts compiler runs in Make's own output.
+(def- eh-count ((s str) (needle str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find s needle i)))
+    (if (fx< hit 0) n (eh-count s needle (fx+ hit (len needle)) (fx+ n 1)))))
+
+;; The AMPK value and type assertions, held against both headers.
+(def- src-ampk-values () -> str
+  (cat "_Static_assert(AMPK_TOK_PARSE_SPECIAL == 1u && sizeof(AMPK_TOK_PARSE_SPECIAL) == 4, \"\");\n"
+       "_Static_assert(AMPK_WASM_STAGE_BYTES == 8u * 1024u * 1024u, \"\");\n"
+       "_Static_assert(AMPK_WASM_MAX_REQ_BYTES == 64u * 1024u * 1024u, \"\");\n"
+       "_Static_assert(AMPK_WASM_MAX_READS == 128u && sizeof(ampk_wasm_reads) == 3080, \"\");\n"
+       "_Static_assert(_Generic((AMPK_TOK_PARSE_SPECIAL), unsigned int: 1, default: 0), \"\");\n"
+       "_Static_assert(_Generic((AMPK_WASM_STAGE_BYTES), unsigned int: 1, default: 0), \"\");\n"
+       "_Static_assert(_Generic((AMPK_WASM_MAX_REQ_BYTES), unsigned int: 1, default: 0), \"\");\n"
+       "_Static_assert(_Generic((AMPK_WASM_MAX_READS), unsigned int: 1, default: 0), \"\");\n"
+       "_Static_assert(sizeof(ampk_open_opts) == 64 && sizeof(ampk_budget_info) == 88, \"\");\n"
+       "int xs_values(void) { return 0; }\n"))
+
+;; The Objective-C consumer that imports the emitted modulemap.
+(def- src-ampk-mod () -> str "@import Ampk;\nint xs_mod(void) { return AMPK_OK; }\n")
+
+;; The Makefile rule itself. One compiler run writes both files, so asking for both in parallel must run
+;; the compiler once, and deleting only the modulemap while the header stays current has to recover it
+;; rather than fail an existence check. Asking read-only questions comes first, because Make runs a
+;; recipe that mentions a recursive invocation even under -n and -q, so a recovery written that way
+;; could delete or rewrite the header during a question that promised to change nothing. The rule names
+;; `build/alien`, so a tree without one skips this.
+(def- run-ampk-make ((d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sh/which "make")) (out (cat d "/mlm"))
+         (h (cat out "/include/ampk.h")) (mm (cat out "/include/module.modulemap")))
+    (if (not (and (stringp mk) (sh/file-p "build/alien")))
+      (eh-skip skips "S5 the AMPK Makefile rule" "make or build/alien is missing")
+      (progn
+        (let ((o1 (eh-ok "S5 Make builds ampk.h and module.modulemap together"
+                    (list mk "-j2" (cat "MLM_BUILD=" out) h mm))))
+          (eh-check "S5 that parallel build ran the compiler exactly once"
+            (and (fx= (eh-count o1 "--emit-modulemap" 0 0) 1) (sh/file-p h) (sh/file-p mm))))
+        (sys-unlink mm)
+        (let* ((ht (read-file h))
+               (rn (sys-exec (list mk "-n" (cat "MLM_BUILD=" out) mm) ""))
+               (_n (eh-check "S5 make -n leaves ampk.h untouched and the modulemap missing"
+                     (and (fx= (at rn 0) 0) (sh/file-p h) (equal (read-file h) ht) (not (sh/file-p mm)))))
+               (rq (sys-exec (list mk "-q" (cat "MLM_BUILD=" out) mm) "")))
+          (eh-check "S5 make -q reports the modulemap missing and still leaves ampk.h untouched"
+            (and (fx= (at rq 0) 1) (sh/file-p h) (equal (read-file h) ht) (not (sh/file-p mm)))))
+        (let ((o2 (eh-ok "S5 Make recovers a deleted modulemap beside a current header"
+                    (list mk (cat "MLM_BUILD=" out) mm))))
+          (eh-check "S5 the recovery reran the compiler once and restored both files"
+            (and (fx= (eh-count o2 "--emit-modulemap" 0 0) 1) (sh/file-p h) (sh/file-p mm)
+                 (equal (read-file mm) "module Ampk {\n  header \"ampk.h\"\n  export *\n}\n"))))
+        skips))))
+
+;; The AMPK header the compiler emits, held against the handwritten one and its real consumers.
+(def- run-ampk-header ((alien str) (d str) (skips i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat d "/ampk")) (_m (sh/mkdir-p dir))
+         (h (cat dir "/ampk.h")) (clang (eh-find-cc "clang")) (clangpp (eh-find-cc "clang++")))
+    (eh-ok "S5 the compiler emits ampk.h and module.modulemap from ampk_public_abi_s.als"
+      (list alien "--alien-s" "--target" "x86-64-none" "--allow-fp-simd"
+            "--file" "ext/ml_mobile/ampk_public_abi_s.als" "--out-obj" (cat dir "/ampk_abi.o")
+            "--emit-header" h "--emit-modulemap" (cat dir "/module.modulemap")
+            "--module-name" "Ampk" "--header-guard" "AMPK_H" "--emit-struct-defs" "--header-portable"))
+    (eh-check "S5 the modulemap is the one the Swift example imports"
+      (equal (read-file (cat dir "/module.modulemap"))
+             "module Ampk {\n  header \"ampk.h\"\n  export *\n}\n"))
+    (let ((skips (run-ampk-make d skips)))
+    (if (not (stringp clang))
+      (eh-skip skips "S5 AMPK header equivalence" "clang not found")
+      (progn
+        (eh-check "S5 clang reads the same enums, records, typedefs and functions from both headers"
+          (equal (ast-of clang "ext/ml_mobile/ampk.h") (ast-of clang h)))
+        (write-file (cat dir "/values.c") (src-ampk-values))
+        (eh-ok "S5 the defines keep their values and their types in the emitted header"
+          (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-include" h "-fsyntax-only" (cat dir "/values.c")))
+        (eh-ok "S5 the same values hold in the handwritten header"
+          (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-include" "ext/ml_mobile/ampk.h"
+                "-fsyntax-only" (cat dir "/values.c")))
+        (eh-ok "S5 the real JNI bridge compiles against the emitted header"
+          (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-Itests/ml_mobile/mock_jni"
+                "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" (cat dir "/jni.o")))
+        ;; ampk_numerics.h reaches ../ampk.h by relative path, so -I alone can't redirect it. Including the
+        ;; emitted header first defines AMPK_H, which leaves the handwritten one with nothing to declare.
+        (eh-ok "S5 the checked-in kernel header compiles for freestanding Wasm32 against the emitted header"
+          (list clang "--target=wasm32" "-ffreestanding" "-std=c11" "-Oz" "-ffp-contract=off"
+                "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                "-include" h "-I" dir "-Iext/ml_mobile/include" "-x" "c" "-c"
+                "ext/ml_mobile/include/ampk_kernels.h" "-o" (cat dir "/run.o")))
+        (write-file (cat dir "/mod.m") (src-ampk-mod))
+        (eh-ok "S5 clang imports the emitted modulemap as a module"
+          (list clang "-fmodules" (cat "-fmodules-cache-path=" dir "/modcache")
+                (cat "-fmodule-map-file=" dir "/module.modulemap")
+                "-I" dir "-fsyntax-only" (cat dir "/mod.m")))
+        (let ((sk1 (if (stringp clangpp)
+                     (progn
+                       (eh-ok "S5 the emitted header is clean C++17"
+                         (list clangpp "-std=c++17" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c++" h))
+                       skips)
+                     (eh-skip skips "S5 AMPK C++17 check" "clang++ not found"))))
+          ;; One portable header has to serve targets whose pointers are half as wide.
+          (eh-ok "S5 the same header compiles for wasm32"
+            (list clang "--target=wasm32" "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                  "-fsyntax-only" "-x" "c" h))
+          (eh-ok "S5 the same header compiles for aarch64 and armv7"
+            (list clang "--target=aarch64-none-elf" "-ffreestanding" "-std=c11" "-Wall" "-Wextra"
+                  "-Werror" "-fsyntax-only" "-x" "c" h))
+          (eh-ok "S5 and for armv7, where the layout assertions would not have held"
+            (list clang "--target=armv7-none-eabi" "-ffreestanding" "-std=c11" "-Wall" "-Wextra"
+                  "-Werror" "-fsyntax-only" "-x" "c" h))
+          sk1))))))
+
+;; Every C, C++ and Objective-C source this suite generates, in each spelling it actually generates.
+;; The per-suite checks above cover their own callers, and this list keeps the older drivers, the --lib
+;; drivers, the probes and the AMPK consumers under the same 30-line and 100-column rule.
+(def- eh-all-smoke-callers () -> (list str)
+  (list
+    (src-cc-probe-c) (src-cc-probe-cpp) (src-c23-probe)
+    (src-c11-i64-driver) (src-c11-szt-normal) (src-c11-szt-neg)
+    (src-cpp20-driver "sl_szt.h" "") (src-cpp20-driver "sl_hid.h" "pfx_")
+    (src-c11-hdr-before "sl_szt.h") (src-c11-hdr-before "lib_sl.h")
+    (src-cpp20-hdr-before "sl_szt.h") (src-cpp20-hdr-before "lib_sl.h")
+    (src-lib-c-driver) (src-lib-cpp-driver) (src-decl-use)
+    (src-cb-constants) (src-cb-fields) (src-cb-nested) (src-cb-leaves)
+    (src-cint-good) (src-named-leaves) (src-named-fields)
+    (src-cint-trap-case "put_code") (src-cint-trap-case "get_code")
+    (src-cint-trap-case "put_at") (src-cint-trap-case "get_at")
+    (src-cint-trap-case "put_code_i") (src-cint-trap-case "get_code_i")
+    (src-cint-trap-case "put_at_i") (src-cint-trap-case "get_at_i")
+    (src-ampk-values) (src-ampk-mod)))
+
 ;; Suite entrypoint: run every --emit-header and slice ABI check; return the exit code.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
          (comp (env-file-or "ALIEN_COMPILER_BIN" "build/alien-compiler"))
          (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
          (qemu (eh-find-qemu)))
+    (eh-smoke-lines "every generated C, C++ and Objective-C smoke caller stays within 30 lines and 100 columns"
+      (eh-all-smoke-callers))
     (sh/with-temp-dir "alien-s-hdr-slice-"
       (lambda ((d str)) -> i64
         (let* ((src-f (cat d "/slice_fix.aln"))
@@ -854,8 +1845,9 @@
                (sk1 (run-suite-x64 alien irv d src-f 0))
                (sk2 (run-suite-a64 alien irv qemu d src-f (cat d "/sl_szt.h") sk1))
                (sk3 (run-suite-lib-export-c alien d sk2))
-               (_s4 (run-suite-neg-and-scale alien comp d src-f)))
-          (if (fx= sk3 0)
+               (_s4 (run-suite-neg-and-scale alien comp d src-f))
+               (sk4 (run-ampk-header alien d (run-header-spellings alien comp irv d (run-header-decls alien d sk3)))))
+          (if (fx= sk4 0)
             (print "ALIEN_S_EMIT_HEADER_SLICE_TEST: ALL PASSED (0 SKIPS)")
-            (print (cat "ALIEN_S_EMIT_HEADER_SLICE_TEST: ALL PASSED (" (str sk3) " SKIP(S))")))
+            (print (cat "ALIEN_S_EMIT_HEADER_SLICE_TEST: ALL PASSED (" (str sk4) " SKIP(S))")))
           0)))))

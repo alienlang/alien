@@ -18,6 +18,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and `:weak` reads as 0 when that object wasn't linked. The 52 lines of `ext/ml_mobile/ampk_cpu.c` are gone because
   one CPU object now serves scalar, SIMD128 and relaxed modules, and native builds ask `getauxval` or `sysctlbyname`
   from Alien-S. The verifier holds each table relocation to a slot of its segment's width.
+- **The compiler can emit a whole public C header:** Typed Alien-S gains `header-enum`, `header-define`,
+  `opaque-struct` and `header-decl`, plus `c-int` and `(ptr c-char)` fields. `--header-portable` keeps
+  target-specific layout numbers out, `--header-guard` picks the guard, and `--emit-modulemap --module-name`
+  now works for Typed Alien-S too. The AMPK runtime API in
+  [`ampk_public_abi_s.als`](../ext/ml_mobile/ampk_public_abi_s.als) is the first user. Clang reads the emitted
+  `ampk.h` as the same declarations as the handwritten one. The JNI bridge compiles against it, as do the module import and
+  the checked-in [`ampk_kernels.h`](../ext/ml_mobile/include/ampk_kernels.h) for freestanding Wasm32. The handwritten header stays until the builds that name its directory move together.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
   now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
   `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved

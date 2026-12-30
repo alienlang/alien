@@ -2153,6 +2153,14 @@
   (let ((r1 (xa-fs-s3-ext-8a-pts pts om sm)))
     (xa-fs-s3-ext-8a-eos eos (car r1) (cdr r1))))
 
+;; True when parameter kind `pk` points at a struct-layout the verifier can size. An `opaque-struct` has
+;; no entry in `stbl`, because it has no size and no digest, so a leaf that only carries such a pointer
+;; around gets no struct-pointer row: the verifier has nothing to prove about memory it can't name, and a
+;; row claiming size 0 would be malformed rather than conservative.
+(def- xa-fs-s3-sized-ptr-p (pk stbl)
+  (and (pairp pk) (eq (car pk) 'ptr) (symbolp (nth 1 pk)) (xa-fs-p3-struct-elem-p (nth 1 pk))
+       (mapp stbl) (not (null (xa-sb-get (symbol-to-string (nth 1 pk)) stbl)))))
+
 ;; Format `(ptr-params ...)` entries for one leaf's `(ptr S [mut])` parameters.
 (def- xa-fs-s3-meta-pp-one (ps gi stbl acc)
   (if (null ps)
@@ -2162,8 +2170,7 @@
         ((or (eq pk 'f32) (eq pk 'f64)) (xa-fs-s3-meta-pp-one (cdr ps) gi stbl acc))
         ((or (eq pk 'slice-ro) (eq pk 'slice-mut) (and (pairp pk) (eq (car pk) 'slice)))
          (xa-fs-s3-meta-pp-one (cdr ps) (fx+ gi 2) stbl acc))
-        ((and (pairp pk) (eq (car pk) 'ptr) (symbolp (nth 1 pk))
-              (xa-fs-p3-struct-elem-p (nth 1 pk)))
+        ((xa-fs-s3-sized-ptr-p pk stbl)
          (let* ((snm (symbol-to-string (nth 1 pk)))
                 (se (xa-sb-get snm stbl))
                 (sz (if (null se) 0 (nth 0 (cdr se))))
@@ -2225,7 +2232,7 @@
            (stbl (if (vecp ext-i) (vec-ref ext-i 0) (xa-fs-structs-to-stbl structs (map))))
            (forms (if (vecp ext-i) (vec-ref ext-i 4) nil)))
       (->> (xa-fs-s3-meta-index-fns forms stbl (map) (map) (map))
-        (xa-fs-s3-meta-arr leaves prepped is-x64)
+        (xa-fs-s3-meta-arr leaves prepped is-x64 stbl)
         cdr))))
 
 ;;; Leaves with raw pointers. The struct-array verifier proves accesses to struct parameters, slices and arrays from their declared
@@ -2376,25 +2383,26 @@
        (and (pairp ins) (if is-x64 (equal (car ins) 15) (eq (car ins) 'adr-lbl)) (fx>= (xa-list-len ins) 3) (stringp (nth 2 ins)) (fx> (len (nth 2 ins)) 4)
             (let ((p (sub (nth 2 ins) 0 4))) (or (equal p "xeo_") (equal p "xpt_"))))) t)
     (t (xa-fs-s3-ir-8a-p (cdr ir) is-x64))))
-;; True when a parameter is a pointer to a struct. The verifier doesn't follow a pointer to a scalar, such as `(ptr u64)`.
-(def- xa-fs-s3-ptr-param-p (ps)
+;; True when a parameter points at a struct-layout. The verifier doesn't follow a pointer to a scalar, such
+;; as `(ptr u64)`, and it can't follow an opaque one either, so neither puts a leaf in the checked set.
+(def- xa-fs-s3-ptr-param-p (ps stbl)
   (cond ((null ps) nil)
-        ((let ((pk (nth 1 (car ps)))) (and (pairp pk) (eq (car pk) 'ptr) (symbolp (nth 1 pk)) (xa-fs-p3-struct-elem-p (nth 1 pk)))) t)
-        (t (xa-fs-s3-ptr-param-p (cdr ps)))))
+        ((xa-fs-s3-sized-ptr-p (nth 1 (car ps)) stbl) t)
+        (t (xa-fs-s3-ptr-param-p (cdr ps) stbl))))
 ;; Build `(cons arr-rows-list aa-fn-set)` over surviving `leaves` (preserving rows inlined from `def-` at `-Os`/`-O2`).
 ;; The set names every leaf the verifier checks: one with rows, a struct pointer parameter, or an S3-8a data label. Its
 ;; slice parameters are then described too, so an access through one is not taken for an unknown address.
-(def- xa-fs-s3-meta-arr-for-leaves (leaves prepped is-x64 rm cm pm acc aa-set)
+(def- xa-fs-s3-meta-arr-for-leaves (leaves prepped is-x64 rm cm pm stbl acc aa-set)
   (if (null leaves)
     (cons (reverse acc) aa-set)
     (let* ((lf (car leaves)) (raw (nth 0 lf)) (mnm (if is-x64 (cat "xfn:" raw) raw))
            (mir-cs (if (pairp prepped) (xa-fs-s3-mir-calls (cdr (car prepped)) is-x64 (map)) (map)))
            (rows (if (xa-fs-s3-raw-leaf-p lf) nil (xa-fs-s3-dedup-strs (xa-fs-s3-meta-collect-inl (list raw) rm cm pm mir-cs (map) nil) (map) nil)))
            (p-next (if (pairp prepped) (cdr prepped) nil)))
-      (xa-fs-s3-meta-arr-for-leaves (cdr leaves) p-next is-x64 rm cm pm
+      (xa-fs-s3-meta-arr-for-leaves (cdr leaves) p-next is-x64 rm cm pm stbl
         (if (null rows) acc
           (cons (bytes-concat (list "(" (xa-ir-sexp-esc mnm) " " (xa-fs-s3-join-sp rows "") ")")) acc))
-        (if (or (pairp rows) (xa-fs-s3-ptr-param-p (nth 2 lf)) (and (pairp prepped) (xa-fs-s3-ir-8a-p (cdr (car prepped)) is-x64))) (put aa-set mnm t) aa-set)))))
+        (if (or (pairp rows) (xa-fs-s3-ptr-param-p (nth 2 lf) stbl) (and (pairp prepped) (xa-fs-s3-ir-8a-p (cdr (car prepped)) is-x64))) (put aa-set mnm t) aa-set)))))
 
 ;; True when MIR `ir` reads a system register: `rdgsbase`, `rdmsr`, `str`, `mov r, cr`, or `mrs`.
 (def- xa-fs-s3-ir-sys-rd-p (ir)
@@ -2420,8 +2428,8 @@
 (def- xa-fs-s3-put-mnms (ks is-x64 m) (if (null ks) m (xa-fs-s3-put-mnms (cdr ks) is-x64 (put m (if is-x64 (cat "xfn:" (car ks)) (car ks)) t))))
 ;; `xa-fs-s3-meta-arr-for-leaves` over the index `ix`. Once the module has a leaf to check, the verifier also checks each
 ;; leaf that a system register's value can reach, because that value may be an address.
-(def- xa-fs-s3-meta-arr (leaves prepped is-x64 ix)
-  (let* ((r (xa-fs-s3-meta-arr-for-leaves leaves prepped is-x64 (nth 0 ix) (nth 1 ix) (nth 2 ix) nil (map)))
+(def- xa-fs-s3-meta-arr (leaves prepped is-x64 stbl ix)
+  (let* ((r (xa-fs-s3-meta-arr-for-leaves leaves prepped is-x64 (nth 0 ix) (nth 1 ix) (nth 2 ix) stbl nil (map)))
          (sy (if (fx= (map-len (cdr r)) 0) (map) (xa-fs-s3-sys-readers leaves prepped (map)))))
     (if (fx= (map-len sy) 0) r (cons (car r) (xa-fs-s3-put-mnms (map-keys (xa-fs-s3-sys-closure (map-keys sy) (xa-fs-s3-rev-calls leaves prepped is-x64 (map)) (map))) is-x64 (cdr r))))))
 
@@ -2521,7 +2529,7 @@
            (ro-off-m (if (and (pairp ro-pack) (fx>= (xa-list-len ro-pack) 3)) (nth 2 ro-pack) nil))
            (pp (xa-fs-s3-meta-ptr-params leaves is-x64 stbl nil))
            (ix (xa-fs-s3-meta-index-fns forms stbl (map) (map) (map)))
-           (ar (xa-fs-s3-meta-arr leaves prepped is-x64 ix))
+           (ar (xa-fs-s3-meta-arr leaves prepped is-x64 stbl ix))
            (aa (car ar))
            (sp (xa-fs-s3-meta-slice-params leaves is-x64 (cdr ar) nil))
            (pm (xa-fs-s3-meta-pts pts (if hosted-p ".data.rel.ro" ".rodata.ptrs") 0 lay-m ro-off-m nil))

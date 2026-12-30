@@ -240,6 +240,10 @@
          (t nil))))
     (t nil)))
 
+;; Executable element type behind a C declaration type: `c-char` bytes read as `u8` and `c-int` as `i32` (every target has a
+;; 32-bit `int`). The source spelling stays in the field or callback syntax, so `--emit-header` can write it back exactly.
+(def xa-fs-p3-c-elem-norm (el) (cond ((eq el 'c-char) 'u8) ((eq el 'c-int) 'i32) (t el)))
+
 ;; Validate C-ABI parameter list `((name ty) ...)` for `(c-fn ...)` supporting full unified GPR + FP ABI:
 ;; up to 16 GPR words + up to 16 FP scalars, total <= 32, outgoing SysV stack <= 256 B; variadic rejected.
 (def- xa-air-rt-s-parse-cabi-params (ps depth acc gpr fp)
@@ -257,8 +261,9 @@
         (error "Alien-S: expected (name type [:borrowed]) in c-fn parameter list")
         (let* ((_nm (xa-air-rt-s-name (car p)))
                (ty (nth 1 p))
-               (pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+               (pi0 (xa-air-rt-s-ptr-ty-info-ex ty)) (pi (if (null pi0) nil (cons (xa-fs-p3-c-elem-norm (car pi0)) (cdr pi0)))))
           (cond
+            ((and (eq ty 'c-int) (not bor-p)) (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons 'i32 acc) (fx+ gpr 1) fp))
             ((and bor-p (equal ty '(ptr c-ptr)))
              (xa-air-rt-s-parse-cabi-params (cdr ps) depth (cons '(borrowed-ptr c-ptr nil) acc) (fx+ gpr 1) fp))
             ((and bor-p (equal ty '(ptr c-ptr mut)))
@@ -288,8 +293,9 @@
 
 ;; Parse C-ABI return type (`void`, `i64..u8`, `f32`, `f64`, `(ptr ...)`, `c-ptr`, `(c-fn ...)`) at `depth`.
 (def- xa-air-rt-s-parse-cabi-ret (ty depth)
-  (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)))
+  (let* ((pi0 (xa-air-rt-s-ptr-ty-info-ex ty)) (pi (if (null pi0) nil (cons (xa-fs-p3-c-elem-norm (car pi0)) (cdr pi0)))))
     (cond
+      ((eq ty 'c-int) 'i32)
       ((xa-air-rt-in-list-p ty '(void i64 u64 i32 u32 i16 u16 i8 u8 usize isize f32 f64)) ty) ((not (null pi)) (list 'ptr (car pi) (cdr pi)))
       ((and (pairp ty) (eq (car ty) 'c-fn) (fx< depth 2)) (xa-air-rt-s-parse-cfn-ty ty (fx+ depth 1)))
       (t (error (cat "Alien-S: unsupported c-fn return type: " (format-sexp ty)))))))
@@ -321,7 +327,8 @@
     ((or (xa-air-rt-s-ptr-ast-p ty) (and (pairp ty) (eq (car ty) 'borrowed-ptr)))
      (let ((el (nth 1 ty)))
        (if (or (xa-air-rt-s-prim-elem-p el) (xa-air-rt-in-list-p el '(void c-ptr i8 i16 usize isize))
-               (and (symbolp el) (not (null (xa-sb-get (symbol-to-string el) stbl)))))
+               (and (symbolp el) (or (not (null (xa-sb-get (symbol-to-string el) stbl)))
+                                     (let ((om (xa-sb-get-val "*opaque*" stbl))) (and (mapp om) (has om (symbol-to-string el)))))))
          t
          (error (cat "Alien-S: unknown pointer target struct " (symbol-to-string el) " in " ctx)))))
     ((and (pairp ty) (eq (car ty) 'array)) (xa-air-rt-s-check-ty-refs (nth 1 ty) stbl ctx))
@@ -577,7 +584,7 @@
      (error "Alien-S: cannot load/store embedded nested struct field by value; use ptr-field or offsetof"))
     ((xa-air-rt-s-ptr-ast-p fty) (list fty ptr-w nil)) ((xa-air-rt-s-cfn-ty-p fty) (list fty ptr-w nil))
     ((eq fty 'c-fn) (error "Alien-S: a bare c-fn field is an opaque address; declare its signature to load or store a callback"))
-    ((eq fty 'i8) (list 'i64 1 t)) ((eq fty 'i16) (list 'i64 2 t)) ((eq fty 'i32) (list 'i64 4 t)) ((eq fty 'usize) (list 'i64 ptr-w nil)) ((eq fty 'isize) (list 'i64 ptr-w (fx< ptr-w 8)))
+    ((eq fty 'i8) (list 'i64 1 t)) ((eq fty 'i16) (list 'i64 2 t)) ((or (eq fty 'i32) (eq fty 'c-int)) (list 'i64 4 t)) ((eq fty 'usize) (list 'i64 ptr-w nil)) ((eq fty 'isize) (list 'i64 ptr-w (fx< ptr-w 8)))
     ((xa-air-rt-s-prim-elem-p fty) (list 'i64 (xa-air-rt-s-prim-width fty) nil))
     (t (error "Alien-S: unsupported field type in field-get/field-put!"))))
 
@@ -1054,7 +1061,7 @@
 ;; Format a C99/C++20 scalar/pointer/void type string for `c-fn` parameter or return position.
 (def- xa-fs-hdr-val-ctype (pk)
   (cond
-    ((eq pk 'void) "void ") ((eq pk 'i64) "int64_t ") ((eq pk 'u64) "uint64_t ") ((eq pk 'usize) "size_t ") ((eq pk 'isize) "ptrdiff_t ") ((eq pk 'i32) "int32_t ") ((eq pk 'u32) "uint32_t ")
+    ((eq pk 'void) "void ") ((eq pk 'i64) "int64_t ") ((eq pk 'u64) "uint64_t ") ((eq pk 'usize) "size_t ") ((eq pk 'isize) "ptrdiff_t ") ((eq pk 'i32) "int32_t ") ((eq pk 'c-int) "int ") ((eq pk 'u32) "uint32_t ")
     ((eq pk 'i16) "int16_t ") ((eq pk 'u16) "uint16_t ") ((eq pk 'i8) "int8_t ") ((eq pk 'u8) "uint8_t ") ((eq pk 'f32) "float ") ((eq pk 'f64) "double ")
     ((and (pairp pk) (or (eq (car pk) 'ptr) (eq (car pk) 'borrowed-ptr))) (xa-fs-hdr-ptr-ctype pk))
     (t "void *")))
@@ -1118,7 +1125,7 @@
   (cond
     ((and (pairp pk) (or (eq (car pk) 'ptr) (eq (car pk) 'borrowed-ptr)))
      (let ((el (nth 1 pk)))
-       (if (or (xa-air-rt-s-prim-elem-p el) (eq el 'void) (eq el 'c-ptr) (not (symbolp el)))
+       (if (or (xa-air-rt-s-prim-elem-p el) (xa-air-rt-in-list-p el '(void c-ptr i8 i16 usize isize c-int c-char)) (not (symbolp el)))
          (cons seen acc)
          (let ((snm (symbol-to-string el)))
            (if (has seen snm) (cons seen acc) (cons (put seen snm t) (cons snm acc)))))))

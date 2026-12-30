@@ -138,6 +138,10 @@
         ((equal a "--out-elf") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-elf" rest a)))
         ((equal a "--out-bin") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "out-bin" rest a)))
         ((equal a "--emit-header") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-header" rest a)))
+        ((equal a "--emit-modulemap") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "emit-modulemap" rest a)))
+        ((equal a "--module-name") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "module-name" rest a)))
+        ((equal a "--header-portable") (xa-fs-parse-cli rest (put opts "header-portable" t)))
+        ((equal a "--header-guard") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "header-guard" rest a)))
         ((equal a "--emit-struct-defs") (xa-fs-parse-cli rest (put opts "emit-struct-defs" t)))
         ((equal a "--header-size-t") (xa-fs-parse-cli rest (put opts "header-size-t" t)))
         ((equal a "--allow-bounded-recursion") (xa-fs-parse-cli rest (put opts "allow-bounded-recursion" t)))
@@ -1878,8 +1882,8 @@
 (def xa-fs-hdr-fn-set-pub (leaves m) (xa-fs-hdr-fn-set leaves m))
 (def xa-fs-pub-leaves-pub (leaves) (xa-fs-pub-leaves leaves nil))
 ;; Build complete freestanding C99/C11+C++20 `extern "C"` header text (delegates to `xa-fs-p3-build-header`).
-(def- xa-fs-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
-  (xa-fs-p3-build-header hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p))
+(def- xa-fs-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p items portable-p guard-opt)
+  (xa-fs-p3-build-header hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p items portable-p guard-opt))
 
 ;; Format leaf entries for S-expression `--emit-symmap`.
 (def- xa-fs-symmap-leaves-sexp (lay code-bytes acc)
@@ -2156,6 +2160,29 @@
                    (error "freestanding: --header-size-t requires --emit-header <path>"))
                   ((and (get opts "emit-struct-defs") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
                    (error "freestanding: --emit-struct-defs requires --emit-header <path>"))
+                  ((and (get opts "header-portable") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
+                   (error "freestanding: --header-portable requires --emit-header <path>"))
+                  ((and (get opts "header-portable") (get opts "header-size-t"))
+                   (error "freestanding: --header-portable cannot be combined with --header-size-t (--header-size-t asserts a 64-bit size_t)"))
+                  ((and (has opts "header-guard") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
+                   (error "freestanding: --header-guard requires --emit-header <path>"))
+                  ((and (has opts "emit-modulemap") (not (and (stringp (get opts "emit-header")) (fx> (len (get opts "emit-header")) 0))))
+                   (error "freestanding: --emit-modulemap requires --emit-header <path>"))
+                  ((and (has opts "module-name") (not (has opts "emit-modulemap")))
+                   (error "freestanding: --module-name requires --emit-modulemap <path>"))
+                  ((and (has opts "module-name") (not (xa-ffi-modulemap-name-valid-p (get opts "module-name"))))
+                   (error (cat "freestanding: invalid --module-name: " (str (get opts "module-name")))))
+                  ((and (has opts "emit-modulemap") (stringp (get opts "emit-header"))
+                        (xa-fs-p3-path-dotdot-p (get opts "emit-header")))
+                   (error "freestanding: --emit-header path must not contain a '..' component with --emit-modulemap (write the directory the header travels in)"))
+                  ((and (has opts "emit-modulemap") (stringp (get opts "emit-modulemap"))
+                        (xa-fs-p3-path-dotdot-p (get opts "emit-modulemap")))
+                   (error "freestanding: --emit-modulemap path must not contain a '..' component (write the directory the header travels in)"))
+                  ((and (has opts "emit-modulemap")
+                        (let ((cwd (xa-obj-safe-cwd)))
+                          (not (equal (xa-fs-p3-path-dir (get opts "emit-modulemap") cwd)
+                                      (xa-fs-p3-path-dir (get opts "emit-header") cwd)))))
+                   (error "freestanding: --emit-modulemap and --emit-header must share a directory"))
                   ((and is-wasm (get opts "header-size-t"))
                    (error "freestanding: --header-size-t is not supported on wasm32-none (requires 64-bit size_t)"))
                   ((and (get opts "smap") (not (and is-x64 fs-none-p (get opts "allow-priv-isa"))))
@@ -2182,7 +2209,8 @@
                    (xa-append-fast
                      (list (cons "--file" fpath) (cons "--out-obj" out-obj) (cons "--out-elf" out-elf)
                            (cons "--out-bin" out-bin) (cons "--emit-header" (get opts "emit-header"))
-                           (cons "--emit-symmap" (get opts "emit-symmap")) (cons "--emit-mir" (get opts "emit-mir")))
+                           (cons "--emit-symmap" (get opts "emit-symmap")) (cons "--emit-mir" (get opts "emit-mir"))
+                           (cons "--emit-modulemap" (get opts "emit-modulemap")))
                      (xa-fs-s3-blob-alias-pairs eb-specs nil))
                    (map) (map) cwd))
          (tname (xa-tgt-name td))
@@ -2203,7 +2231,8 @@
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
          (not (null (get opts "emit-leaf-sigs")))
          (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod")
-         (xa-fs-ec-validate-opt opts td has-obj has-elf has-bin) (xa-s3-neon-base-bits opts) (not (null (get opts "verify-ir"))))))
+         (xa-fs-ec-validate-opt opts td has-obj has-elf has-bin) (xa-s3-neon-base-bits opts) (not (null (get opts "verify-ir")))
+         (list (get opts "emit-modulemap") (get opts "module-name") (not (null (get opts "header-portable"))) (get opts "header-guard")))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2281,7 +2310,7 @@
 (def xa-fs-opt-lmod-pub (m0 o2-p opt-size is-x64 is-wasm) (xa-s3-v256-post-if is-x64 (xa-fs-opt-lmod-raw m0 o2-p opt-size is-x64 is-wasm)))
 
 ;; Assemble all requested output `(path . bytes)` pairs before any file is written.
-(def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack flat-ir total-sz ext-recs cbret-m ext-leaves ext-set sctx)
+(def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack flat-ir total-sz ext-recs cbret-m ext-leaves ext-set sctx items)
   (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2))
          (out-obj (vec-ref cfg 4)) (out-elf (vec-ref cfg 5)) (out-bin (vec-ref cfg 6))
          (emit-hdr (vec-ref cfg 7)) (emit-sym (vec-ref cfg 8)) (emit-mir (vec-ref cfg 9))
@@ -2329,7 +2358,8 @@
                       (list (nth 2 elf-pair) (nth 3 elf-pair)) (nth 1 elf-pair))))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64) items (nth 2 (vec-ref cfg 51)) (nth 3 (vec-ref cfg 51)))) outs) outs))
+         (outs (if (stringp (nth 0 (vec-ref cfg 51))) (cons (cons (nth 0 (vec-ref cfg 51)) (xa-fs-p3-modulemap (nth 1 (vec-ref cfg 51)) emit-hdr)) outs) outs))
          (outs (if (stringp emit-mir)
                  (let* ((apple (xa-tgt-apple-p td)) (exl (xa-fs-p3-pack-leaves ext-leaves apple))
                         (mlvs (xa-fs-s3-mask-raw-leaves (xa-fs-p3-pack-leaves leaves apple) sctx nil))
@@ -2446,7 +2476,7 @@
       (t (xa-fs-check-weak-refs forms weak)))))
 
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
-(def- xa-fs-build-wasm-outputs (cfg structs leaves wr)
+(def- xa-fs-build-wasm-outputs (cfg structs leaves wr items)
   (let* ((td (vec-ref cfg 0)) (out-obj (vec-ref cfg 4))
          (emit-hdr (vec-ref cfg 7)) (emit-sym (vec-ref cfg 8))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14)) (hidden-p (vec-ref cfg 24))
@@ -2455,7 +2485,8 @@
                  (cons (cons emit-sym (xa-fs-build-symmap emit-sym (xa-tgt-name td) "wasm32" "CODE" 1
                                         (nth 1 wr) (nth 2 wr) trap-mode trap-sym nil (nth 3 wr) (nth 4 wr) nil)) outs)
                  outs))
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p nil (vec-ref cfg 34) nil)) outs) outs)))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p nil (vec-ref cfg 34) nil items (nth 2 (vec-ref cfg 51)) (nth 3 (vec-ref cfg 51)))) outs) outs))
+         (outs (if (stringp (nth 0 (vec-ref cfg 51))) (cons (cons (nth 0 (vec-ref cfg 51)) (xa-fs-p3-modulemap (nth 1 (vec-ref cfg 51)) emit-hdr)) outs) outs)))
     (reverse outs)))
 
 ;; True when top-level `forms` declare an `extern-leaf`. Only then does scanning for them need the layout hashes of all structs.
@@ -2481,7 +2512,7 @@
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm allow-ec (if is-wasm (xa-sb-put "*ptr-w*" 4 (map)) (map)) nil nil (map)))
          (structs (nth 0 meta))
          (leaves (nth 1 meta))
-         (ext-m (nth 2 meta))
+         (ext-m (nth 2 meta)) (hdr-items (xa-fs-p3-header-decls forms structs leaves))
          (ext-cfg (cons allow-extc ext-m))
          (ext-leaves (if (xa-fs-any-extern-leaf-p forms) (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil) nil))
          (_exmod (xa-fs-s3-chk-ext-modules ext-leaves is-wasm))
@@ -2530,9 +2561,9 @@
              (is-wasm (xa-be-wasm-p3-certify-stack (xa-air-mod-funcs lmod) cg-info max-stk))
              (t (xa-fs-p3-certify-native-stack lmod (nth 0 cres) leaves-f cg-info is-x64 max-stk))))
          (outs (if is-wasm
-                 (xa-fs-build-wasm-outputs cfg structs leaves-f cres)
+                 (xa-fs-build-wasm-outputs cfg structs leaves-f cres hdr-items)
                  (xa-fs-build-outputs cfg structs leaves-f (xa-air-mod-funcs lmod) (nth 0 cres) (nth 1 cres) (nth 2 cres) (nth 3 cres) ro-pack (nth 4 cres) (nth 5 cres) ext-recs (nth 6 cres) ext-leaves (nth 7 cres)
-                   (xa-fs-s3-with-raw-leaves sctx routines))))
+                   (xa-fs-s3-with-raw-leaves sctx routines) hdr-items)))
          ;; `_srchk` has shown that there are none when it ran.
          (staged (xa-fs-stage-files (if (and (stringp (get opts "emit-mir")) (or allow-extc (null (get opts "verify-ir")))) (xa-fs-mir-mark-ptr-ops outs (get opts "emit-mir") routines) outs) (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
          (_pub (xa-fs-publish-staged staged)))

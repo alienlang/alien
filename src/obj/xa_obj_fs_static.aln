@@ -891,7 +891,9 @@
 ;; Format a Typed Alien-S pointer spec `(ptr elem mut)` or `(borrowed-ptr elem mut)` as its C99/C++20 pointer type prefix (scalars,
 ;; `void`, `c-ptr`, or `struct S`).
 (def xa-fs-hdr-ptr-ctype (pk)
-  (xa-fs-p3-field-ctype (if (nth 2 pk) (list 'ptr (nth 1 pk) 'mut) (list 'ptr (nth 1 pk)))))
+  ;; A string element is the exact C name of an `opaque-struct`, whose case a symbol cannot carry.
+  (if (stringp (nth 1 pk)) (cat (if (nth 2 pk) "struct " "const struct ") (cat (nth 1 pk) " *"))
+    (xa-fs-p3-field-ctype (if (nth 2 pk) (list 'ptr (nth 1 pk) 'mut) (list 'ptr (nth 1 pk))))))
 
 ;;; ============================================================================
 ;;; 6. Wasm32 stack frames, indirect calls and `extern-c` imports of freestanding objects

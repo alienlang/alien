@@ -280,7 +280,7 @@
     "ALIEN_S_STATIC_ASSERT(offsetof(s1_ws, sig_buf) == 76640, s1_ws_off_sig_buf);\n"
     "ALIEN_S_STATIC_ASSERT(offsetof(s1_ws, verify_buf) == 131936, s1_ws_off_verify_buf);\n"
     "ALIEN_S_STATIC_ASSERT(offsetof(s1_ws, ext) == 398184, s1_ws_off_ext);\ntypedef struct node {\nuint64_t val;\nstruct node *next;\n"
-    "int32_t (*cb)(uint64_t , void *);\n} node;\nALIEN_S_STATIC_ASSERT(sizeof(node) == 24, node_sizeof);\n"
+    "int32_t (*cb)(uint64_t, void *);\n} node;\nALIEN_S_STATIC_ASSERT(sizeof(node) == 24, node_sizeof);\n"
     "ALIEN_S_STATIC_ASSERT(ALIEN_S_ALIGNOF(node) == 8, node_alignof);\nALIEN_S_STATIC_ASSERT(offsetof(node, val) == 0, node_off_val);\n"
     "ALIEN_S_STATIC_ASSERT(offsetof(node, next) == 8, node_off_next);\nALIEN_S_STATIC_ASSERT(offsetof(node, cb) == 16, node_off_cb);\n"
     "#pragma pack(push, 1)\ntypedef struct pktarr {\nuint8_t tag;\nuint16_t lanes[3];\n} pktarr;\n#pragma pack(pop)\n"

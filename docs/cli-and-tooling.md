@@ -2182,7 +2182,30 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   observes the negative value and `(< i (len s))` loops run 0 times and return normally without trapping).
   Rejected without `--emit-header` and on hosted non-Alien-S targets.
 - **`--emit-struct-defs`:** Opt-in Typed Alien-S modifier for `--emit-header` that emits C99/C11/C++20 `typedef struct` definitions for module `struct-layout` declarations (`#pragma pack(push, 1)` for `:packed`, `struct <Nested>` C++20-safe nested field types, field/struct name collision rejection) together with language-guarded `sizeof` and per-field `offsetof` static assertions (`static_assert` in C++20, `_Static_assert` in C11, typedef-array fallback in C99). Rejected without `--emit-header`.
-- **`--emit-modulemap <path>`:** Emit a Clang/Swift `module.modulemap` for the `--emit-header` header.
+- **`--header-portable`:** Opt-in Typed Alien-S modifier for `--emit-header` that keeps target-specific
+  numbers out of the header, so one header serves targets whose pointers aren't the same width. It drops the
+  `<struct>_SIZEOF` and `<struct>_OFF_<field>` macros and the `sizeof`/`offsetof` assertions
+  `--emit-struct-defs` would otherwise write, while a field that asked for `:align` keeps its alignment. The
+  target that compiled the module still checks every layout it asserts elsewhere. Rejected without
+  `--emit-header`, and `--header-size-t` can't join it, because that flag asserts a 64-bit `size_t`.
+- **`--header-guard <NAME>`:** The include guard for a Typed Alien-S `--emit-header`, instead of the one the
+  compiler derives from the header name. The name has to pass the same C99/C11/C23/C++20/GNU identifier
+  denylist as every other header name, and it can't take a spelling the header needs for itself, such as a
+  struct field or `ALIEN_S_STATIC_ASSERT`. Rejected without `--emit-header`.
+- **`--emit-modulemap <path>`:** Emit a Clang/Swift `module.modulemap` for the `--emit-header` header. Typed
+  Alien-S builds take it too, and there the modulemap names the header by its basename, because Clang looks
+  for it beside the modulemap. The two paths therefore have to share a directory, and the comparison reads
+  each directory in one normalized form, so `./sub/t.h` pairs happily with `sub//module.modulemap`, and
+  a relative path pairs with the absolute spelling of the same directory because the driver reads it
+  against the working directory first. When the two flags travel together, neither path may carry a `..`
+  component, since cancelling one lexically would let `lnk/../t.h` hide where a symlink really leads. `/t.h`
+  therefore doesn't pair with `module.modulemap`, and a paired `lnk/../t.h` is refused outright. A header
+  on its own keeps the old freedom, because `--emit-header ../inc/t.h` without a modulemap has no directory
+  to agree with. Both `alien` and `alien-compiler` apply the same rule, and
+  a Typed Alien-S build rejects the flag without `--emit-header`.
+- **`--module-name <Name>`:** The module name a Typed Alien-S `--emit-modulemap` declares, for when the
+  header stem isn't the name consumers import (`--emit-header ampk.h --module-name Ampk`). Without it the
+  stem decides. Rejected without `--emit-modulemap`, and a name Clang wouldn't accept is rejected too.
 - **`--android-api <N>`:** Android API level (`21..99`, default `26`) for NDK linking.
 - **`--minos <ver>`:** Apple `LC_BUILD_VERSION.minos` (`<major>[.<minor>[.<patch>]]`, `major` `1..999`, `minor`/`patch` `0..255`, Apple targets only).
 - **`--sdk-version <ver>`:** Apple `LC_BUILD_VERSION.sdk` (`<major>[.<minor>[.<patch>]]`, `major` `1..999`, `minor`/`patch` `0..255`, Apple targets only).

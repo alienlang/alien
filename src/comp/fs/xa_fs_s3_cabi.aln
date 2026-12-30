@@ -189,34 +189,586 @@
     (let ((lf (car leaves)))
       (xa-fs-p3-hdr-leaves (cdr leaves) (if (and (nth 9 lf) (xa-ffi-c-stdlib-export-p (nth 1 lf))) acc (cons lf acc))))))
 
+;;; Public C declarations that a module does not define. `header-enum`, `header-define`, `opaque-struct` and
+;;; `header-decl` describe an SDK surface whose functions live in other objects, so `--emit-header` can write the
+;;; whole public header from Typed Alien-S declarations. They generate no code and no symbols, and the compiler
+;;; checks them in every build, with or without `--emit-header`. With `--header-portable` the header also drops
+;;; the target-specific layout macros and assertions, which is what lets one header serve 64-bit and Wasm32
+;;; consumers alike. The target that compiled the module still checks every layout it asserts elsewhere.
+
+;; True when top-level form `f` is a public header declaration.
+(def xa-fs-p3-hdr-decl-form-p (f)
+  (and (pairp f) (xa-air-rt-in-list-p (car f) '(header-enum header-define opaque-struct header-decl))))
+
+;; Add uppercase key of header name `nm` to `seen`, rejecting a collision with a struct, leaf or earlier name.
+(def- xa-fs-p3-hdr-claim (seen nm)
+  (let ((uk (xa-fs-upcase-pub nm)))
+    (if (has seen uk) (error (cat "Alien-S: header declaration name collision: " nm)) (put seen uk t))))
+
+;; Claim every struct name in `structs`, then every emitted public leaf name. A private leaf has no C name to
+;; protect, so a declaration may reuse one.
+(def- xa-fs-p3-hdr-seed (structs leaves seen)
+  (cond
+    ((pairp structs) (xa-fs-p3-hdr-seed (cdr structs) leaves (put seen (xa-fs-upcase-pub (nth 0 (car structs))) t)))
+    ((pairp leaves) (xa-fs-p3-hdr-seed nil (cdr leaves) (put seen (xa-fs-upcase-pub (nth 1 (car leaves))) t)))
+    (t seen)))
+
+;; Exact C name of one `opaque-struct` form. A string keeps its case, which a symbol cannot, and the built-in
+;; type check still reads the downcased spelling.
+(def- xa-fs-p3-hdr-opaque-name (f)
+  (if (xa-air-rt-s-form-p f 2)
+    (let* ((nm (if (stringp (nth 1 f)) (nth 1 f) (xa-air-rt-s-name (nth 1 f))))
+           (_bi (xa-fs-p3-check-struct-name (string-downcase nm)))
+           (_std (xa-fs-p3-hdr-std-ok nm "opaque struct")))
+      (xa-fs-check-c-ident-pub nm "opaque struct"))
+    (error "Alien-S: expected (opaque-struct Name)")))
+
+;; Downcased name to exact C name for every `opaque-struct` in `forms`. A reference is a symbol, so it can
+;; only ever spell the downcased name, and this map is what gives the case back.
+(def- xa-fs-p3-hdr-opaque-m (forms m)
+  (cond
+    ((null forms) m)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'opaque-struct))
+     (let ((nm (xa-fs-p3-hdr-opaque-name (car forms))))
+       (xa-fs-p3-hdr-opaque-m (cdr forms) (put m (string-downcase nm) nm))))
+    (t (xa-fs-p3-hdr-opaque-m (cdr forms) m))))
+
+;; `stbl` with the module's opaque structs beside the layouts, under a key no struct name can take. Module
+;; expansion needs them to accept a pointer field or parameter that names one, while every layout lookup
+;; still fails closed, because an opaque type has no size and no fields.
+(def xa-fs-p3-hdr-opaque-stbl (forms stbl) (xa-sb-put "*opaque*" (xa-fs-p3-hdr-opaque-m forms (map)) stbl))
+
+;; Struct and opaque names a declaration may point at, as a downcased name to `(cons kind exact-name)` map.
+(def- xa-fs-p3-hdr-refs (structs opaque-m m)
+  (if (pairp structs)
+    (xa-fs-p3-hdr-refs (cdr structs) opaque-m (put m (nth 0 (car structs)) (cons 'struct (nth 0 (car structs)))))
+    (map-fold (lambda (acc k exact) (put acc k (cons 'opaque exact))) m opaque-m)))
+
+;; Exact C name of a declaration. A symbol reads back downcased, so a constant or function whose case matters
+;; writes its name as a string, just as an `extern-c` link symbol does.
+(def- xa-fs-p3-hdr-name (x ctx) (xa-fs-check-c-ident-pub (if (stringp x) x (xa-air-rt-s-name x)) ctx))
+
+;; Reject a declaration name that the C standard library already owns, whatever kind of declaration it is.
+(def- xa-fs-p3-hdr-std-ok (nm ctx)
+  (if (xa-ffi-c-stdlib-export-p nm)
+    (error (cat "Alien-S: " (cat ctx (cat " collides with a C standard-library symbol: " nm))))
+    t))
+
+;; Integer value of literal `x` for a header constant of type `ty`, or an error naming `ctx`. A decimal
+;; keeps its whole value, which the general literal parser wouldn't, and a positive hex literal reads as
+;; its unsigned magnitude whatever the type is. Wrapping that magnitude to an `i64` first would let
+;; `0xffffffffffffffff` stand for -1 and slip past the range check of a signed type, so the range check
+;; below sees the value the source actually wrote. A negative hex literal stays negative.
+(def- xa-fs-p3-hdr-lit (_ty x ctx)
+  (cond
+    ((and (numberp x) (not (f64p x))) x)
+    ((and (symbolp x) (not (null x)) (not (eq x t)) (xa-air-rt-s-hex-str-p (symbol-to-string x)))
+     (xa-air-rt-s-parse-hex-sym x (not (fx= (char-code-at (symbol-to-string x) 0) 45))))
+    (t (error (cat "Alien-S: " (cat ctx (cat " needs an integer literal, got " (format-sexp x))))))))
+
+;; Check that constant `v` fits C type `ty`, whose spelling the emitter writes as a literal suffix.
+(def- xa-fs-p3-hdr-lit-range (ty v nm)
+  (let ((ok (cond
+              ((eq ty 'c-int) (and (>= v -2147483648) (<= v 2147483647)))
+              ((eq ty 'u32) (and (>= v 0) (<= v 4294967295)))
+              ((eq ty 'i64) (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+              ((eq ty 'u64) (and (>= v 0) (<= v 18446744073709551615)))
+              (t nil))))
+    (if ok v (error (cat "Alien-S: header constant " (cat nm (cat " does not fit " (symbol-to-string ty))))))))
+
+;; True when `nm` carries the `alien_s_sa_` prefix the C99 assertion fallback pastes onto its tags.
+(def- xa-fs-p3-hdr-sa-prefix-p (nm) (and (fx>= (len nm) 11) (string-eq-at nm 0 "alien_s_sa_")))
+
+;; Parse the `(NAME value)` rows of one `header-enum`, claiming each name in `seen`. Returns `(cons rows seen)`.
+(def- xa-fs-p3-hdr-enum-rows (rows seen acc)
+  (if (null rows)
+    (cons (reverse acc) seen)
+    (let* ((r (car rows))
+           (_sh (if (xa-air-rt-s-form-p r 2) t (error "Alien-S: expected (header-enum (NAME value) ...)")))
+           (nm (xa-fs-p3-hdr-name (car r) "header enum constant"))
+           (_std (xa-fs-p3-hdr-std-ok nm "header enum constant"))
+           (_sa (if (xa-fs-p3-hdr-sa-prefix-p nm)
+                  (error (cat "Alien-S: header enum constant " (cat nm " collides with a struct field or a macro the header emits")))
+                  t))
+           (v (xa-fs-p3-hdr-lit-range 'c-int (xa-fs-p3-hdr-lit 'c-int (nth 1 r) "header-enum") nm)))
+      (xa-fs-p3-hdr-enum-rows (cdr rows) (xa-fs-p3-hdr-claim seen nm) (cons (list nm v) acc)))))
+
+;; Base type a header pointer may name: a scalar, `c-char`, `void`, or a struct or opaque name in `refs`. An
+;; opaque name comes back as its exact C spelling, because a symbol cannot carry the case.
+(def- xa-fs-p3-hdr-base-ok (ty refs ctx)
+  (cond
+    ((xa-air-rt-in-list-p ty '(u8 i8 u16 i16 u32 i32 c-int c-char u64 i64 f32 f64 usize isize void)) ty)
+    ((and (symbolp ty) (not (null ty)) (not (eq ty t)) (has refs (symbol-to-string ty)))
+     (let ((r (get refs (symbol-to-string ty)))) (if (eq (car r) 'opaque) (cdr r) ty)))
+    (t (error (cat "Alien-S: " (cat ctx (cat " cannot point at " (format-sexp ty))))))))
+
+;; `ty` once its shape is `(ptr T [mut])`, else an error naming `ctx`.
+(def- xa-fs-p3-hdr-ptr-shape (ty ctx)
+  (let ((n (if (xa-air-proper-list-p ty) (xa-list-len ty) 0)))
+    (if (and (pairp ty) (eq (car ty) 'ptr) (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))) ty
+      (error (cat "Alien-S: " (cat ctx (cat " expects (ptr T [mut]), got " (format-sexp ty))))))))
+
+;; Pointer type `ty` over a checked `inner`, keeping its own mutability.
+(def- xa-fs-p3-hdr-ptr-over (ty inner) (if (fx= (xa-list-len ty) 3) (list 'ptr inner 'mut) (list 'ptr inner)))
+
+;; Check one header pointer type in a fixed two steps, because two levels is the whole limit: an out-parameter
+;; such as `(ptr (ptr Model mut) mut)` works, `(ptr c-ptr)` already spends both levels on `void **`, and
+;; anything under either of those fails closed.
+(def- xa-fs-p3-hdr-ptr-ok (ty refs ctx)
+  (let* ((_sh (xa-fs-p3-hdr-ptr-shape ty ctx)) (inner (nth 1 ty)))
+    (cond
+      ((eq inner 'c-ptr) ty)
+      ((and (pairp inner) (eq (car inner) 'ptr))
+       (let* ((_sh2 (xa-fs-p3-hdr-ptr-shape inner ctx)) (base (nth 1 inner)))
+         (if (or (eq base 'c-ptr) (and (pairp base) (eq (car base) 'ptr)))
+           (error (cat "Alien-S: " (cat ctx " allows at most two pointer levels")))
+           (xa-fs-p3-hdr-ptr-over ty (xa-fs-p3-hdr-ptr-over inner (xa-fs-p3-hdr-base-ok base refs ctx))))))
+      (t (xa-fs-p3-hdr-ptr-over ty (xa-fs-p3-hdr-base-ok inner refs ctx))))))
+
+;; Check a parameter or result type of `header-decl`. Structures travel by pointer, as they do in a leaf
+;; signature, and `void` is a result only.
+(def- xa-fs-p3-hdr-ty-ok (ty refs ctx ret-p)
+  (cond
+    ((and ret-p (eq ty 'void)) ty)
+    ((xa-air-rt-in-list-p ty '(u8 i8 u16 i16 u32 i32 c-int u64 i64 f32 f64 usize isize c-ptr)) ty)
+    ((and (pairp ty) (eq (car ty) 'ptr)) (xa-fs-p3-hdr-ptr-ok ty refs ctx))
+    (t (error (cat "Alien-S: unsupported " (cat ctx (cat " type " (format-sexp ty))))))))
+
+;; Parse the `((name type) ...)` parameters of one declaration, rejecting a repeated name.
+(def- xa-fs-p3-hdr-params (ps refs nm seen acc words)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps))
+           (_sh (if (xa-air-rt-s-form-p p 2) t
+                  (error (cat "Alien-S: expected (name type) parameter in header-decl " nm))))
+           (_n (if (fx< words 32) t (error (cat "Alien-S: header-decl " (cat nm " has more than 32 parameters")))))
+           (pnm (xa-fs-check-c-ident-pub (xa-air-rt-s-name (car p)) (cat "parameter of header-decl " nm)))
+           (uk (xa-fs-upcase-pub pnm))
+           (_dup (if (has seen uk)
+                   (error (cat "Alien-S: duplicate parameter " (cat pnm (cat " in header-decl " nm)))) t))
+           (ty (xa-fs-p3-hdr-ty-ok (nth 1 p) refs (cat "header-decl " nm) nil)))
+      (xa-fs-p3-hdr-params (cdr ps) refs nm (put seen uk t) (cons (list pnm ty) acc) (fx+ words 1)))))
+
+;; Parse one declaration form into `(cons item seen)`, where an item keeps the checked source types.
+(def- xa-fs-p3-hdr-item (f refs seen)
+  (cond
+    ((eq (car f) 'header-enum)
+     (if (or (not (xa-air-proper-list-p f)) (null (cdr f)))
+       (error "Alien-S: expected (header-enum (NAME value) ...)")
+       (let ((r (xa-fs-p3-hdr-enum-rows (cdr f) seen nil))) (cons (list 'enum (car r)) (cdr r)))))
+    ((eq (car f) 'header-define)
+     (let* ((_sh (if (xa-air-rt-s-form-p f 4) t (error "Alien-S: expected (header-define NAME c-int|u32|i64|u64 value)")))
+            (nm (xa-fs-p3-hdr-name (nth 1 f) "header define"))
+            (ty (nth 2 f))
+            (_ty (if (xa-air-rt-in-list-p ty '(c-int u32 i64 u64)) t
+                   (error (cat "Alien-S: header-define " (cat nm " needs c-int, u32, i64 or u64")))))
+            (_std (xa-fs-p3-hdr-std-ok nm "header define"))
+            (v (xa-fs-p3-hdr-lit-range ty (xa-fs-p3-hdr-lit ty (nth 3 f) "header-define") nm)))
+       (cons (list 'define nm ty v) (xa-fs-p3-hdr-claim seen nm))))
+    ((eq (car f) 'opaque-struct)
+     (let ((nm (xa-fs-p3-hdr-opaque-name f))) (cons (list 'opaque nm) (xa-fs-p3-hdr-claim seen nm))))
+    (t
+     (let* ((_sh (if (and (xa-air-rt-s-form-p f 5) (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->)) t
+                   (error "Alien-S: expected (header-decl name ((p ty) ...) -> ret-ty)")))
+            (nm (xa-fs-p3-hdr-name (nth 1 f) "header declaration"))
+            (_std (xa-fs-p3-hdr-std-ok nm "header declaration"))
+            (ps (xa-fs-p3-hdr-params (nth 2 f) refs nm (map) nil 0))
+            (ret (xa-fs-p3-hdr-ty-ok (nth 4 f) refs (cat "header-decl " nm) t)))
+       (cons (list 'decl nm ps ret) (xa-fs-p3-hdr-claim seen nm))))))
+
+;; Tail loop of `xa-fs-p3-header-decls`.
+(def- xa-fs-p3-hdr-items (forms refs seen acc)
+  (cond
+    ((null forms) (reverse acc))
+    ((xa-fs-p3-hdr-decl-form-p (car forms))
+     (let ((r (xa-fs-p3-hdr-item (car forms) refs seen)))
+       (xa-fs-p3-hdr-items (cdr forms) refs (cdr r) (cons (car r) acc))))
+    (t (xa-fs-p3-hdr-items (cdr forms) refs seen acc))))
+
+;; Add the exact field names of `fields` to the set of names no header macro may take. A layout field
+;; keeps its name first and so does a parsed `c-struct` field, which lets one walk serve both.
+(def- xa-fs-p3-hdr-ban-fields (fields m)
+  (if (null fields) m (xa-fs-p3-hdr-ban-fields (cdr fields) (put m (nth 0 (car fields)) t))))
+
+;; Add every `struct-layout` field name in `structs` to that set.
+(def- xa-fs-p3-hdr-ban-structs (structs m)
+  (if (null structs) m (xa-fs-p3-hdr-ban-structs (cdr structs) (xa-fs-p3-hdr-ban-fields (nth 2 (car structs)) m))))
+
+;; Add the result-struct field names of the public leaves: `v0` and `v1` for a `(values ...)` result, and the
+;; fields the source wrote for a `c-struct` one.
+(def- xa-fs-p3-hdr-ban-leaves (leaves m)
+  (if (null leaves)
+    m
+    (let ((lf (car leaves)) (rty (nth 6 (car leaves))))
+      (xa-fs-p3-hdr-ban-leaves (cdr leaves)
+        (cond
+          ((xa-fs-p3-values-ty-p rty) (put (put m "v0" t) "v1" t))
+          ((xa-fs-p3-sret-ty-p rty) (xa-fs-p3-hdr-ban-fields (nth 2 (xa-ffi-parse-c-struct-type rty (nth 1 lf))) m))
+          (t m))))))
+
+;; Add every name in `ns` to the set `m`.
+(def- xa-fs-p3-hdr-ban-add (ns m) (if (null ns) m (xa-fs-p3-hdr-ban-add (cdr ns) (put m (car ns) t))))
+
+;; Every name a header macro would break by expanding where the header meant an identifier: the fields of
+;; every struct it can emit, the macros and attribute words its own prelude writes (`aligned` and
+;; `visibility` sit inside `__attribute__((...))`, so they do expand), the words its pragmas carry, and
+;; `defined`, which C won't take as a macro name at all. The alternative spellings of the qualifiers a
+;; GNU header may use are here too, even though the identifier check already refuses most of them, so this
+;; set says the whole rule in one place. A `header-define` and the include guard are both macros, so both
+;; answer to it. The set is exact rather than upcased, because the C preprocessor is: `#define WIDTH 640`
+;; leaves a field called `width` alone, and a lowercase `v0` result isn't hurt by `V0`.
+(def- xa-fs-p3-hdr-macro-ban (structs pub)
+  (xa-fs-p3-hdr-ban-leaves pub
+    (xa-fs-p3-hdr-ban-structs structs
+      (xa-fs-p3-hdr-ban-add
+        (list "ALIEN_S_STATIC_ASSERT" "ALIEN_S_ALIGNAS" "ALIEN_S_ALIGNOF" "push" "pop" "pack" "defined"
+              "aligned" "visibility" "__attribute__" "__extension__" "inline" "__inline" "__inline__"
+              "restrict" "__restrict" "__restrict__")
+        (map)))))
+
+;; Reject macro name `nm` when the header needs that exact spelling as an identifier of its own. The
+;; C99 assertion fallback pastes `alien_s_sa_` onto a tag and rescans the result, so that prefix is the
+;; header's too, whatever tag follows it.
+(def- xa-fs-p3-hdr-macro-ok (nm ban ctx)
+  (if (or (has ban nm) (xa-fs-p3-hdr-sa-prefix-p nm))
+    (error (cat "Alien-S: " (cat ctx (cat " " (cat nm " collides with a struct field or a macro the header emits")))))
+    t))
+
+;; Check every `header-define` in `items` against the macro ban, which a build can do before it knows whether
+;; a header is even wanted.
+(def- xa-fs-p3-hdr-check-defines (items ban)
+  (cond
+    ((null items) t)
+    ((eq (car (car items)) 'define)
+     (let ((_ok (xa-fs-p3-hdr-macro-ok (nth 1 (car items)) ban "header define")))
+       (xa-fs-p3-hdr-check-defines (cdr items) ban)))
+    (t (xa-fs-p3-hdr-check-defines (cdr items) ban))))
+
+;; Source parameter list and result type of every leaf in `forms`, by raw leaf name. Leaf metadata keeps only
+;; normalized callback kinds, where `c-int` has become `i32` and `c-char` has become `u8`, so the header reads
+;; the spelling back from here instead of teaching the code generator a second set of types.
+(def- xa-fs-p3-hdr-leaf-src (forms m)
+  (cond
+    ((null forms) m)
+    ((and (pairp (car forms)) (or (eq (car (car forms)) 'def) (eq (car (car forms)) 'def-))
+          (xa-air-proper-list-p (car forms)) (fx>= (xa-list-len (car forms)) 6) (symbolp (nth 1 (car forms))))
+     (xa-fs-p3-hdr-leaf-src (cdr forms)
+       (put m (xa-air-rt-s-name (nth 1 (car forms))) (list (nth 2 (car forms)) (nth 4 (car forms))))))
+    (t (xa-fs-p3-hdr-leaf-src (cdr forms) m))))
+
+;; Everything `--emit-header` needs from the source: `(list items opaque-m leaf-src)`. The declarations in
+;; `items` are checked against the module's `structs` and public `leaves`. Names collide case-insensitively,
+;; as they do everywhere else in `--emit-header`, and `--sym-prefix` never touches a declaration, because the
+;; symbol it names already exists in another object.
+(def xa-fs-p3-header-decls (forms structs leaves)
+  (let* ((opaque-m (xa-fs-p3-hdr-opaque-m forms (map)))
+         (pub (xa-fs-p3-hdr-leaves (xa-fs-pub-leaves-pub leaves) nil))
+         (items (xa-fs-p3-hdr-items forms (xa-fs-p3-hdr-refs structs opaque-m (map))
+                  (xa-fs-p3-hdr-seed structs pub (map)) nil))
+         (_mac (xa-fs-p3-hdr-check-defines items (xa-fs-p3-hdr-macro-ban structs pub))))
+    (list items opaque-m (xa-fs-p3-hdr-leaf-src forms (map)))))
+
+;; A callback signature as the header should spell it. The kinds have the shape the shared declarator formatter
+;; already reads, but they come from the source type, so `c-int` stays `int` and `(ptr c-char)` stays
+;; `const char *` in a flat field, in a field with `:borrowed`, slice or nested callbacks, and in a leaf
+;; parameter or result alike. Validation happened where the type was parsed, so this walk only translates.
+
+;; Pointer element `el` with an opaque struct restored to its exact C name.
+(def- xa-fs-p3-hdr-elem (el opaque-m)
+  (if (and (symbolp el) (not (null el)) (not (eq el t)) (has opaque-m (symbol-to-string el)))
+    (get opaque-m (symbol-to-string el))
+    el))
+
+;; Header kind of callback parameter or result type `ty`, which is `:borrowed` when `bor-p` holds.
+(def- xa-fs-p3-hdr-cfn-kind (ty bor-p opaque-m)
+  (let ((pi (xa-air-rt-s-ptr-ty-info-ex ty)) (tag (if bor-p 'borrowed-ptr 'ptr)))
+    (cond
+      ((equal ty '(slice u8)) 'slice-ro)
+      ((equal ty '(slice u8 mut)) 'slice-mut)
+      ((equal ty '(ptr c-ptr)) (list tag 'c-ptr nil))
+      ((equal ty '(ptr c-ptr mut)) (list tag 'c-ptr t))
+      ((not (null pi)) (list tag (xa-fs-p3-hdr-elem (car pi) opaque-m) (cdr pi)))
+      ((and (pairp ty) (eq (car ty) 'c-fn)) (xa-fs-p3-hdr-cfn-ty ty opaque-m))
+      (t ty))))
+
+;; Header kinds of callback parameters `ps`. `xa-air-rt-s-parse-cabi-params` is the grammar here, and it
+;; takes `(name type [:borrowed])` and nothing else, in a leaf parameter, a leaf result and every nested
+;; callback alike. A parameter may therefore be called `ptr`, `array`, `slice` or `c-fn`, so this walk
+;; never looks at the name to decide what the type is. The one place bare types can appear is a flat
+;; struct field, and `xa-fs-p3-cfn-field-ty` has already named those by the time a field gets here.
+(def- xa-fs-p3-hdr-cfn-params (ps opaque-m acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (xa-fs-p3-hdr-cfn-params (cdr ps) opaque-m
+        (cons (xa-fs-p3-hdr-cfn-kind (nth 1 p) (xa-fs-p3-param-borrowed-p p) opaque-m) acc)))))
+
+;; Header `(c-fn kinds ret)` of source callback type `ty`.
+(def- xa-fs-p3-hdr-cfn-ty (ty opaque-m)
+  (list 'c-fn (xa-fs-p3-hdr-cfn-params (nth 1 ty) opaque-m nil) (xa-fs-p3-hdr-cfn-kind (nth 3 ty) nil opaque-m)))
+
+;; C declarator for a struct-field callback type `ty` under the name `pnm`. The field reaches the header
+;; through `xa-fs-p3-cfn-field-ty`, the same normalizer the typed-pointer path uses, so a flat field's
+;; bare `(ptr i64)` stays a pointer while a field that names its parameters keeps a parameter called
+;; `slice`. Anything nested inside it was parsed by the leaf grammar and is already named.
+(def xa-fs-p3-hdr-cfn-decl-src (pnm ty opaque-m)
+  (let ((k (xa-fs-p3-hdr-cfn-ty (xa-fs-p3-cfn-field-ty ty) opaque-m))) (xa-fs-hdr-cfn-decl pnm (nth 1 k) (nth 2 k))))
+
+;; C prefix of struct field type `ty`, with a pointer to an opaque struct spelled by its exact name.
+(def xa-fs-p3-hdr-field-ctype (ty opaque-m)
+  (let ((pi (xa-fs-p3-field-ptr-ty-info ty)))
+    (if (and (not (null pi)) (stringp (xa-fs-p3-hdr-elem (car pi) opaque-m)))
+      (xa-fs-hdr-ptr-ctype (list 'ptr (xa-fs-p3-hdr-elem (car pi) opaque-m) (cdr pi)))
+      (xa-fs-p3-field-ctype ty))))
+
+;; Header kind to print for leaf parameter kind `pk`, whose source type was `ty`. Only a callback and a
+;; pointer to an opaque struct lost anything on the way into leaf metadata, so the rest stands as it is.
+(def- xa-fs-p3-hdr-leaf-kind (pk ty opaque-m)
+  (cond
+    ((and (pairp pk) (eq (car pk) 'c-fn) (pairp ty) (eq (car ty) 'c-fn)) (xa-fs-p3-hdr-cfn-ty ty opaque-m))
+    ((and (pairp pk) (eq (car pk) 'ptr) (stringp (xa-fs-p3-hdr-elem (nth 1 pk) opaque-m)))
+     (cons 'ptr (cons (xa-fs-p3-hdr-elem (nth 1 pk) opaque-m) (cdr (cdr pk)))))
+    (t pk)))
+
+;; Leaf parameter specs `ps` beside their source parameters, with header kinds in place of normalized ones.
+(def- xa-fs-p3-hdr-leaf-params (ps src opaque-m acc)
+  (if (or (null ps) (null src))
+    (if (null ps) (reverse acc) (xa-append-fast (reverse acc) ps))
+    (xa-fs-p3-hdr-leaf-params (cdr ps) (cdr src) opaque-m
+      (cons (list (nth 0 (car ps)) (xa-fs-p3-hdr-leaf-kind (nth 1 (car ps)) (nth 1 (car src)) opaque-m)) acc))))
+
+;; Public leaves as the header should print them. A leaf the source does not describe, such as a generated
+;; probe, keeps its metadata untouched.
+(def- xa-fs-p3-hdr-print-leaves (leaves opaque-m src-m acc)
+  (if (null leaves)
+    (reverse acc)
+    (let* ((lf (car leaves)) (src (get src-m (nth 0 lf))))
+      (xa-fs-p3-hdr-print-leaves (cdr leaves) opaque-m src-m
+        (cons (if (null src)
+                lf
+                (xa-append-fast (list (nth 0 lf) (nth 1 lf) (xa-fs-p3-hdr-leaf-params (nth 2 lf) (nth 0 src) opaque-m nil)
+                                      (nth 3 lf) (nth 4 lf) (nth 5 lf)
+                                      (xa-fs-p3-hdr-leaf-kind (nth 6 lf) (nth 1 src) opaque-m))
+                  (cdr (cdr (cdr (cdr (cdr (cdr (cdr lf)))))))))
+          acc)))))
+
+;; C spelling of scalar or named base type `ty`, without a trailing space.
+(def- xa-fs-p3-hdr-base-c (ty)
+  (cond
+    ((eq ty 'u8) "uint8_t") ((eq ty 'i8) "int8_t") ((eq ty 'u16) "uint16_t") ((eq ty 'i16) "int16_t")
+    ((eq ty 'u32) "uint32_t") ((eq ty 'i32) "int32_t") ((eq ty 'c-int) "int") ((eq ty 'c-char) "char")
+    ((eq ty 'u64) "uint64_t") ((eq ty 'i64) "int64_t") ((eq ty 'f32) "float") ((eq ty 'f64) "double")
+    ((eq ty 'usize) "size_t") ((eq ty 'isize) "ptrdiff_t") ((eq ty 'void) "void")
+    ((stringp ty) ty)
+    (t (symbol-to-string ty))))
+
+;; Pointer prefix for one level over a base type. A read-only pointer puts `const` on what it points at.
+(def- xa-fs-p3-hdr-ptr1-c (ty)
+  (let ((mut-p (fx= (xa-list-len ty) 3)) (inner (nth 1 ty)))
+    (if (eq inner 'c-ptr)
+      (if mut-p "void **" "void * const *")
+      (cat (if mut-p "" "const ") (cat (xa-fs-p3-hdr-base-c inner) " *")))))
+
+;; Declaration prefix of a checked header type, ready to sit directly before a name.
+(def- xa-fs-p3-hdr-ty-c (ty)
+  (cond
+    ((eq ty 'c-ptr) "void *")
+    ((pairp ty)
+     (let ((inner (nth 1 ty)))
+       (if (and (pairp inner) (eq (car inner) 'ptr))
+         (cat (xa-fs-p3-hdr-ptr1-c inner) (if (fx= (xa-list-len ty) 3) "*" " const *"))
+         (xa-fs-p3-hdr-ptr1-c ty))))
+    (t (cat (xa-fs-p3-hdr-base-c ty) " "))))
+
+;; True when base type `ty` names a struct-layout rather than an opaque type.
+(def- xa-fs-p3-hdr-struct-ref-p (ty struct-m)
+  (and (pairp ty)
+       (let ((inner (nth 1 ty)))
+         (if (pairp inner)
+           (and (symbolp (nth 1 inner)) (has struct-m (symbol-to-string (nth 1 inner))))
+           (and (symbolp inner) (has struct-m (symbol-to-string inner)))))))
+
+;; Reject a declaration that needs a struct definition the header is not carrying. An opaque type needs none.
+(def- xa-fs-p3-hdr-check-sdefs (items struct-m sdefs-p)
+  (cond
+    ((or (null items) sdefs-p) t)
+    ((eq (car (car items)) 'decl)
+     (let* ((it (car items)) (_r (if (xa-fs-p3-hdr-struct-ref-p (nth 3 it) struct-m)
+                                   (error (cat "freestanding --emit-header: header-decl " (cat (nth 1 it) " needs --emit-struct-defs"))) t))
+            (_p (xa-fs-p3-hdr-params-sdefs (nth 2 it) struct-m (nth 1 it))))
+       (xa-fs-p3-hdr-check-sdefs (cdr items) struct-m sdefs-p)))
+    (t (xa-fs-p3-hdr-check-sdefs (cdr items) struct-m sdefs-p))))
+(def- xa-fs-p3-hdr-params-sdefs (ps struct-m nm)
+  (cond
+    ((null ps) t)
+    ((xa-fs-p3-hdr-struct-ref-p (nth 1 (car ps)) struct-m)
+     (error (cat "freestanding --emit-header: header-decl " (cat nm " needs --emit-struct-defs"))))
+    (t (xa-fs-p3-hdr-params-sdefs (cdr ps) struct-m nm))))
+
+;; Claim the enum constants in `rows` in header name map `m`.
+(def- xa-fs-p3-hdr-claim-rows (rows m)
+  (if (null rows) m (xa-fs-p3-hdr-claim-rows (cdr rows) (xa-fs-p3-hdr-claim m (car (car rows))))))
+
+;; Claim every top-level name in `items` in `m`, so no parameter can hide behind a macro or a constant.
+(def- xa-fs-p3-hdr-claim-items (items m)
+  (if (null items)
+    m
+    (let ((it (car items)))
+      (xa-fs-p3-hdr-claim-items (cdr items)
+        (if (eq (car it) 'enum) (xa-fs-p3-hdr-claim-rows (nth 1 it) m) (xa-fs-p3-hdr-claim m (nth 1 it)))))))
+
+;; C literal for constant `v` of type `ty`. Each smallest signed value needs an expression, because the plain
+;; literal before the minus sign already falls outside its own type, and a negative macro keeps its parentheses
+;; so a use like `XS_NEG + 1` cannot change meaning.
+(def- xa-fs-p3-hdr-lit-c (ty v)
+  (cond
+    ((and (eq ty 'c-int) (= v -2147483648)) "(-2147483647 - 1)")
+    ((and (eq ty 'i64) (= v -9223372036854775808)) "(-9223372036854775807LL - 1LL)")
+    (t (let ((lit (cond ((eq ty 'u32) (cat (str v) "u")) ((eq ty 'i64) (cat (str v) "LL"))
+                        ((eq ty 'u64) (cat (str v) "ULL")) (t (str v)))))
+         (if (< v 0) (cat "(" (cat lit ")")) lit)))))
+
+;; Lines of one anonymous enum, whose constants C and Swift both see as plain `int` values.
+(def- xa-fs-p3-hdr-enum-lines (rows acc)
+  (if (null rows)
+    (bytes-concat (list "enum {\n" (xa-fs-join (reverse acc) ",\n" nil) "\n};\n\n"))
+    (xa-fs-p3-hdr-enum-lines (cdr rows)
+      (cons (bytes-concat (list "  " (car (car rows)) " = " (xa-fs-p3-hdr-lit-c 'c-int (nth 1 (car rows))))) acc))))
+
+;; Constant and opaque lines in source order. Prototypes come later, after the struct definitions they use.
+(def- xa-fs-p3-hdr-const-lines (items acc)
+  (if (null items)
+    (reverse acc)
+    (let* ((it (car items)) (k (car it)))
+      (xa-fs-p3-hdr-const-lines (cdr items)
+        (cond
+          ((eq k 'enum) (cons (xa-fs-p3-hdr-enum-lines (nth 1 it) nil) acc))
+          ((eq k 'define)
+           (cons (bytes-concat (list "#define " (nth 1 it) " " (xa-fs-p3-hdr-lit-c (nth 2 it) (nth 3 it))
+                                     "\n")) acc))
+          ((eq k 'opaque)
+           (cons (bytes-concat (list "typedef struct " (nth 1 it) " " (nth 1 it) ";\n\n")) acc))
+          (t acc))))))
+
+;; Parameter list of one prototype. `names-m` holds every top-level header name, and `seen` this prototype's.
+(def- xa-fs-p3-hdr-proto-params (ps names-m seen acc)
+  (if (null ps)
+    (if (null acc) "void" (xa-fs-join (reverse acc) ", " nil))
+    (let* ((p (car ps)) (pnm (car p)) (uk (xa-fs-upcase-pub pnm))
+           (_dup (if (or (has names-m uk) (has seen uk))
+                   (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t)))
+      (xa-fs-p3-hdr-proto-params (cdr ps) names-m (put seen uk t)
+        (cons (cat (xa-fs-p3-hdr-ty-c (nth 1 p)) pnm) acc)))))
+
+;; Prototypes in source order. They stay outside any hidden-visibility pragma, because another object exports them.
+(def- xa-fs-p3-hdr-proto-lines (items names-m acc)
+  (if (null items)
+    (reverse acc)
+    (let ((it (car items)))
+      (xa-fs-p3-hdr-proto-lines (cdr items) names-m
+        (if (eq (car it) 'decl)
+          (cons (bytes-concat (list (xa-fs-p3-hdr-ty-c (nth 3 it)) (nth 1 it) "("
+                                    (xa-fs-p3-hdr-proto-params (nth 2 it) names-m (map) nil) ");\n")) acc)
+          acc)))))
+
+;; Text of a Clang and Swift modulemap for `hdr-path`. The header travels beside the modulemap, so the map
+;; names its basename and the driver refuses a pair that does not share a directory.
+(def xa-fs-p3-modulemap (mod-name hdr-path)
+  (let* ((sl (xa-obj-last-slash-loop hdr-path 0 -1))
+         (base (if (fx< sl 0) hdr-path (sub hdr-path (fx+ sl 1) (len hdr-path)))))
+    (xa-ffi-emit-modulemap (if (null mod-name) (xa-obj-modmap-name "" hdr-path) mod-name) base)))
+
+;; The directory a path names, spelled one way. Clang finds a modulemap's header beside the modulemap, so the
+;; driver compares the two directories, and a spelling such as `./sub/t.h`, `sub//module.modulemap` or
+;; `sub/./module.modulemap` must not change the answer. A relative path is read against the working
+;; directory first, so it pairs with the absolute spelling of the same directory, while `/t.h` still
+;; differs from `module.modulemap` unless the working directory really is the root. No header or
+;; modulemap path may carry a `..` component at all: cancelling one lexically is only sound when nothing
+;; before it is a symlink, and `lnk/../t.h` names the parent of wherever `lnk` points, not the directory
+;; that holds `lnk`. The `alien` CLI carries the same walk, so both drivers agree.
+
+;; Components of `s[i..n)` between slashes, in reverse, with `start` where the open component began.
+(def- xa-fs-p3-path-parts (s i n start acc)
+  (cond
+    ((fx> i n) acc)
+    ((or (fx= i n) (fx= (char-code-at s i) 47))
+     (xa-fs-p3-path-parts s (fx+ i 1) n (fx+ i 1) (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xa-fs-p3-path-parts s (fx+ i 1) n start acc))))
+
+;; Fold components into a reversed normal form. `.` drops out and nothing else moves: a `..` that some
+;; other output path still carries stays where it was written, because only the filesystem knows what a
+;; symlink before it points at.
+(def- xa-fs-p3-path-fold (parts acc)
+  (cond
+    ((null parts) acc)
+    ((equal (car parts) ".") (xa-fs-p3-path-fold (cdr parts) acc))
+    (t (xa-fs-p3-path-fold (cdr parts) (cons (car parts) acc)))))
+
+;; True when any component of path `p` is `..`, the file name itself included.
+(def xa-fs-p3-path-dotdot-p (p)
+  (xa-fs-p3-path-dotdot-loop (xa-fs-p3-path-parts p 0 (len p) 0 nil)))
+;; True when a component in `parts` is `..`.
+(def- xa-fs-p3-path-dotdot-loop (parts)
+  (cond ((null parts) nil) ((equal (car parts) "..") t) (t (xa-fs-p3-path-dotdot-loop (cdr parts)))))
+
+;; Join reversed components `parts` with slashes into `acc`, which grows leftwards.
+(def- xa-fs-p3-path-join (parts acc)
+  (cond ((null parts) acc) ((equal acc "") (xa-fs-p3-path-join (cdr parts) (car parts)))
+        (t (xa-fs-p3-path-join (cdr parts) (cat (car parts) (cat "/" acc))))))
+
+;; Normalized directory of path `p`, reading a relative path against working directory `cwd` when the
+;; driver could learn one. Without `cwd` a relative directory keeps its own form, so a mixed pair simply
+;; doesn't pair, which fails closed rather than guessing.
+(def xa-fs-p3-path-dir (p cwd)
+  (let* ((sl (xa-obj-last-slash-loop p 0 -1))
+         (own (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub p 0 sl))))
+         (dir
+           (cond
+             ((and (fx> (len own) 0) (fx= (char-code-at own 0) 47)) own)
+             ((and (stringp cwd) (fx> (len cwd) 0) (fx= (char-code-at cwd 0) 47))
+              (cat cwd (cat "/" own)))
+             (t own)))
+         (abs-p (and (fx> (len dir) 0) (fx= (char-code-at dir 0) 47)))
+         (parts (xa-fs-p3-path-fold (reverse (xa-fs-p3-path-parts dir 0 (len dir) 0 nil)) nil))
+         (joined (xa-fs-p3-path-join parts "")))
+    (cond (abs-p (cat "/" joined)) ((equal joined "") ".") (t joined))))
+
 ;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
-(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
-  (let* ((pub (xa-fs-p3-hdr-leaves (xa-fs-pub-leaves-pub leaves) nil))
-         (guard (xa-fs-check-c-ident-pub (xa-fs-header-guard-pub hdr-path) "header guard"))
-         (sr0 (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t)))
+(def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p ctx portable-p guard-opt)
+  (let* ((items (nth 0 ctx)) (opaque-m (nth 1 ctx))
+         (pub (xa-fs-p3-hdr-print-leaves (xa-fs-p3-hdr-leaves (xa-fs-pub-leaves-pub leaves) nil) opaque-m (nth 2 ctx) nil))
+         (guard (xa-fs-check-c-ident-pub (if (null guard-opt) (xa-fs-header-guard-pub hdr-path) guard-opt) "header guard"))
+         (_gs (xa-fs-p3-hdr-std-ok guard "header guard"))
+         (_gd (xa-fs-p3-hdr-macro-ok guard (xa-fs-p3-hdr-macro-ban structs pub) "header guard"))
+         (_sd (xa-fs-p3-hdr-check-sdefs items (xa-fs-p3-hdr-refs structs opaque-m (map)) emit-sdefs-p))
+         (sr0 (if portable-p (cons (put (map) (xa-fs-upcase-pub guard) t) nil)
+                (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t))))
          (macro-m0 (car sr0))
          (macro-lines (reverse (cdr sr0)))
          (sdef-r (if (and emit-sdefs-p (pairp structs))
-                   (xa-fs-p3-hdr-struct-defs structs macro-m0 nil)
+                   (xa-fs-p3-hdr-struct-defs structs macro-m0 portable-p opaque-m nil)
                    (cons macro-m0 nil)))
          (macro-m (car sdef-r))
          (has-align-p (and emit-sdefs-p (xa-fs-p3-structs-have-align-p structs)))
          (sdef-undef (if has-align-p
                        "#undef ALIEN_S_STATIC_ASSERT\n#undef ALIEN_S_ALIGNAS\n#undef ALIEN_S_ALIGNOF\n\n"
                        "#undef ALIEN_S_STATIC_ASSERT\n\n"))
-         (sdef-lines (if (and emit-sdefs-p (pairp structs))
-                       (cons (xa-fs-p3-hdr-sa-prelude-ex has-align-p)
-                             (xa-append-fast (reverse (cdr sdef-r)) (list sdef-undef)))
-                       nil))
+         (sdef-lines (cond
+                       ((not (and emit-sdefs-p (pairp structs))) nil)
+                       ((and portable-p (not has-align-p)) (reverse (cdr sdef-r)))
+                       (t (cons (xa-fs-p3-hdr-sa-prelude-ex has-align-p)
+                            (xa-append-fast (reverse (cdr sdef-r)) (list sdef-undef))))))
+         (names-m (xa-fs-p3-hdr-claim-items items macro-m))
          (fwd-lines (if (and emit-sdefs-p (pairp structs)) nil (xa-fs-hdr-fwd-decls-pub pub (map) nil)))
-         (all-fn-m (xa-fs-hdr-fn-set-pub pub macro-m))
+         (all-fn-m (xa-fs-hdr-fn-set-pub pub names-m))
          (vis-push (if hidden-p
                      (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
                      nil))
          (vis-pop (if hidden-p
                     "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
                     "\n"))
-         (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p a64-p nil)))
+         (proto-lines (xa-fs-p3-hdr-protos pub names-m all-fn-m names-m size-t-p a64-p nil))
+         (decl-lines (xa-fs-p3-hdr-proto-lines items all-fn-m nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n#include <stddef.h>\n"
@@ -224,12 +776,15 @@
               (xa-fs-slice-szt-hdr-assert pub size-t-p)
               "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
               (xa-fs-ptr-hdr-note pub) (xa-fs-slice-szt-hdr-note pub size-t-p))
-        (xa-append-fast macro-lines
+        (xa-append-fast (xa-fs-p3-hdr-const-lines items nil)
+         (xa-append-fast macro-lines
           (xa-append-fast sdef-lines
             (xa-append-fast fwd-lines
               (xa-append-fast vis-push
                 (xa-append-fast proto-lines
-                  (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))))))))))
+                  (xa-append-fast (list vis-pop)
+                    (xa-append-fast decl-lines
+                      (list (if (pairp decl-lines) "\n" "") "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n")))))))))))))
 
 ;; Whether a C aggregate header needs C99's bool definition.
 (def- xa-fs-p3-sret-bool-p (fields)

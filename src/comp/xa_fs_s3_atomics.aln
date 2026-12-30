@@ -701,7 +701,7 @@
 
 ;; True when struct field type `fty` is a scalar/pointer/`c-fn` accessible via `field-get`/`field-put!` (not FP/array/struct).
 (def xa-fs-s3-scalar-field-ok-p (fty)
-  (or (xa-air-rt-in-list-p fty '(u8 i8 u16 i16 u32 i32 u64 i64 usize isize c-ptr))
+  (or (xa-air-rt-in-list-p fty '(u8 i8 u16 i16 u32 i32 c-int u64 i64 usize isize c-ptr))
       (not (null (xa-fs-p3-field-ptr-ty-info fty)))
       (xa-fs-p3-c-fn-ty-p fty)))
 
@@ -729,7 +729,7 @@
 
 ;; True when field/element type `ty` of byte width `w` requires signed narrow sign-extension / range checking.
 (def- xa-fs-s3-signed-narrow-p (ty w)
-  (and (fx< w 8) (or (eq ty 'i8) (eq ty 'i16) (eq ty 'i32) (eq ty 'isize))))
+  (and (fx< w 8) (or (eq ty 'i8) (eq ty 'i16) (eq ty 'i32) (eq ty 'c-int) (eq ty 'isize))))
 
 ;; Resolve constant integer value of `idx-src` (integer literal or struct const query) or `nil`.
 (def- xa-fs-s3-const-idx (idx-src env)

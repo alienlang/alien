@@ -777,7 +777,7 @@
 ;; True when `ty` is a valid scalar or `c-ptr` type inside a `c-fn` signature (plus `void` when `allow-void`).
 (def- xa-fs-p3-cfn-atom-ok-p (ty allow-void)
   (or (and allow-void (eq ty 'void))
-      (xa-air-rt-in-list-p ty '(u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 usize isize c-ptr))
+      (xa-air-rt-in-list-p ty '(u8 i8 u16 i16 u32 i32 c-int u64 i64 f32 f64 usize isize c-ptr))
       (not (null (xa-fs-p3-field-ptr-ty-info ty)))))
 
 ;; Validate parameter type list `ps` of `(c-fn (ty ...) -> ret-ty)` (accepts bare types or `(name ty)` pairs).
@@ -824,6 +824,14 @@
       (xa-fs-p3-cfn-name-ps (cdr ps)
         (cons (if (and (pairp p) (xa-air-rt-s-form-p p 2) (not (eq (car p) 'ptr))) p (list 'p p)) acc)))))
 
+;; A struct-field callback as `xa-air-rt-s-parse-cfn-ty` reads it. Only a flat field may write bare
+;; parameter types, and naming those is the one place that decides which entries were bare: `(ptr i64)`
+;; in a flat field is a pointer, while the same entry in a leaf callback names a parameter `ptr` of type
+;; `i64`, because the leaf grammar always writes `(name type [:borrowed])`. Code generation and
+;; `--emit-header` both come through here, so the two can't read one field two ways.
+(def xa-fs-p3-cfn-field-ty (ty)
+  (if (xa-fs-p3-cfn-flat-p ty) (list 'c-fn (xa-fs-p3-cfn-name-ps (nth 1 ty) nil) '-> (nth 3 ty)) ty))
+
 ;; Type of a struct field as a typed pointer sees it: `(struct S)`, `(array T)` with a normalized `T`, `(ptr elem mut)`, a parsed
 ;; `(c-fn kinds ret)`, or the scalar itself. A bare `c-fn` stays opaque. No array element is an array.
 (def xa-fs-p3-field-val-ty (ty)
@@ -832,9 +840,10 @@
   (let ((pi (xa-fs-p3-field-ptr-ty-info ty)))
     (cond
       ((eq ty 'c-ptr) '(ptr void t))
-      ((not (null pi)) (list 'ptr (car pi) (cdr pi)))
+      ((not (null pi)) (list 'ptr (xa-fs-p3-c-elem-norm (car pi)) (cdr pi)))
+      ((eq ty 'c-int) 'i32)
       ((and (pairp ty) (eq (car ty) 'c-fn))
-       (xa-air-rt-s-parse-cfn-ty (if (xa-fs-p3-cfn-flat-p ty) (list 'c-fn (xa-fs-p3-cfn-name-ps (nth 1 ty) nil) '-> (nth 3 ty)) ty) 0))
+       (xa-air-rt-s-parse-cfn-ty (xa-fs-p3-cfn-field-ty ty) 0))
       ((xa-air-rt-in-list-p ty '(u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64 c-fn)) ty)
       (t (list 'struct ty)))))
 
@@ -855,7 +864,7 @@
   (cond
     ((or (eq ty 'u8) (eq ty 'i8)) (cons 1 1))
     ((or (eq ty 'u16) (eq ty 'i16)) (cons 2 2))
-    ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'f32)) (cons 4 4))
+    ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'c-int) (eq ty 'f32)) (cons 4 4))
     ((or (eq ty 'u64) (eq ty 'i64) (eq ty 'f64)) (cons 8 8))
     ((or (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr)) (cons ptr-bytes ptr-bytes))
     ((not (null (xa-fs-p3-field-ptr-ty-info ty))) (cons ptr-bytes ptr-bytes))
@@ -934,7 +943,7 @@
 
 ;; Reject built-in scalar/type keywords as `struct-layout` names.
 (def xa-fs-p3-check-struct-name (snm)
-  (if (xa-set-has snm " u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 usize isize c-ptr c-fn void bool ptr slice array ")
+  (if (xa-set-has snm " u8 i8 u16 i16 u32 i32 c-int c-char u64 i64 f32 f64 usize isize c-ptr c-fn void bool ptr slice array ")
     (error (cat "Alien-S: struct-layout cannot use built-in type name: " snm))
     snm))
 
@@ -1008,7 +1017,7 @@
                             ((eq e 'u32) "uint32_t *") ((eq e 'i32) "int32_t *")
                             ((eq e 'u64) "uint64_t *") ((eq e 'i64) "int64_t *")
                             ((eq e 'f32) "float *") ((eq e 'f64) "double *")
-                            ((eq e 'usize) "size_t *") ((eq e 'isize) "ptrdiff_t *")
+                            ((eq e 'usize) "size_t *") ((eq e 'isize) "ptrdiff_t *") ((eq e 'c-char) "char *") ((eq e 'c-int) "int *")
                             (t (let ((_ok (xa-fs-check-c-ident-pub (symbol-to-string e) "struct pointer field type")))
                                  (cat "struct " (cat (symbol-to-string e) " *")))))))
               (if mut-p pt (cat "const " pt)))))))
@@ -1018,38 +1027,25 @@
       ((eq ty 'u64) "uint64_t ") ((eq ty 'i64) "int64_t ")
       ((eq ty 'f32) "float ") ((eq ty 'f64) "double ")
       ((eq ty 'usize) "size_t ") ((eq ty 'isize) "ptrdiff_t ")
-      ((eq ty 'c-ptr) "void *") ((eq ty 'void) "void ")
+      ((eq ty 'c-ptr) "void *") ((eq ty 'void) "void ") ((eq ty 'c-int) "int ")
       ((symbolp ty)
        (let ((_ok (xa-fs-check-c-ident-pub (symbol-to-string ty) "nested struct field type")))
          (cat "struct " (cat (symbol-to-string ty) " "))))
       (t "uint64_t "))))
 
-;; Format a `c-fn` parameter list as a C99/C11/C++20 prototype parameter string.
-(def- xa-fs-p3-cfn-cparams (ps acc)
-  (if (null ps)
-    (if (null acc) "void" (bytes-concat (reverse acc)))
-    (let* ((p (car ps))
-           (pty (if (and (pairp p) (xa-air-rt-s-form-p p 2) (symbolp (car p))
-                         (not (eq (car p) 'ptr)) (not (eq (car p) 'c-fn)))
-                  (nth 1 p) p))
-           (s (xa-fs-p3-field-ctype pty)))
-      (xa-fs-p3-cfn-cparams (cdr ps) (if (null acc) (cons s acc) (cons s (cons ", " acc)))))))
-
 ;; Format one C99/C11/C++20 struct member declaration (supporting scalars, pointers, `c-fn`, nested structs, arrays, `:align`).
-(def- xa-fs-p3-hdr-member-decl (fty fnm cnt al-opt)
+;; A callback prints from its source type through the shared declarator formatter, flat or not, so `c-int` and
+;; `(ptr c-char)` keep their C spelling and no parameter leaves a stray space before the closing parenthesis.
+(def- xa-fs-p3-hdr-member-decl (fty fnm cnt al-opt opaque-m)
   (let* ((al-pfx (if (null al-opt) "" (cat "ALIEN_S_ALIGNAS(" (cat (str al-opt) ") "))))
          (ety (if (null cnt) fty (nth 1 fty)))
          (arr-sfx (if (null cnt) "" (cat "[" (cat (str cnt) "]")))))
     (cond
       ((eq ety 'c-fn)
        (bytes-concat (list "  " al-pfx "void (*" fnm arr-sfx ")(void);\n")))
-      ((and (pairp ety) (eq (car ety) 'c-fn) (not (xa-fs-p3-cfn-flat-p ety)))
-       (let ((vt (xa-fs-p3-field-val-ty ety)))
-         (bytes-concat (list "  " al-pfx (xa-fs-hdr-cfn-decl-pub (cat fnm arr-sfx) (nth 1 vt) (nth 2 vt)) ";\n"))))
       ((and (pairp ety) (eq (car ety) 'c-fn))
-       (bytes-concat (list "  " al-pfx (xa-fs-p3-field-ctype (nth 3 ety)) "(*" fnm arr-sfx ")("
-                           (xa-fs-p3-cfn-cparams (nth 1 ety) nil) ");\n")))
-      (t (bytes-concat (list "  " al-pfx (xa-fs-p3-field-ctype ety) fnm arr-sfx ";\n"))))))
+       (bytes-concat (list "  " al-pfx (xa-fs-p3-hdr-cfn-decl-src (cat fnm arr-sfx) ety opaque-m) ";\n")))
+      (t (bytes-concat (list "  " al-pfx (xa-fs-p3-hdr-field-ctype ety opaque-m) fnm arr-sfx ";\n"))))))
 
 ;; Parse struct-layout metadata fields `(fnm off w fty count stride align-opt)` into `(list tot maxa fields digest)`.
 (def xa-fs-p3-parse-struct-meta (fs packed-p off maxa stbl ptr-bytes acc)
@@ -1114,7 +1110,7 @@
 (def- xa-fs-p3-hdr-sa-prelude () (xa-fs-p3-hdr-sa-prelude-ex nil))
 
 ;; Emit C struct member lines and per-field `offsetof` static assertions for one struct, rejecting field/struct name collisions (C++20 safety).
-(def- xa-fs-p3-hdr-sdef-fields (snm fields seen-f struct-m mlines alines)
+(def- xa-fs-p3-hdr-sdef-fields (snm fields seen-f struct-m opaque-m mlines alines)
   (if (null fields)
     (cons (reverse mlines) (reverse alines))
     (let* ((fd (car fields)) (fnm (nth 0 fd)) (off (nth 1 fd)) (fty (nth 3 fd))
@@ -1124,20 +1120,20 @@
            (_dup (if (has seen-f fnm) (error (cat "freestanding --emit-header: duplicate field " fnm)) t))
            (_col (if (has struct-m fnm)
                    (error (cat "freestanding --emit-header: struct field name collides with struct type name (C++20): " fnm)) t))
-           (ml (xa-fs-p3-hdr-member-decl fty fnm cnt al-opt))
+           (ml (xa-fs-p3-hdr-member-decl fty fnm cnt al-opt opaque-m))
            (al (bytes-concat (list "ALIEN_S_STATIC_ASSERT(offsetof(" snm ", " fnm ") == "
                                    (str off) ", " snm "_off_" fnm ");\n"))))
-      (xa-fs-p3-hdr-sdef-fields snm (cdr fields) (put seen-f fnm t) struct-m (cons ml mlines) (cons al alines)))))
+      (xa-fs-p3-hdr-sdef-fields snm (cdr fields) (put seen-f fnm t) struct-m opaque-m (cons ml mlines) (cons al alines)))))
 
 ;; Collect all struct names from `structs` into set `m`.
 (def- xa-fs-p3-struct-name-set (structs m)
   (if (null structs) m (xa-fs-p3-struct-name-set (cdr structs) (put m (nth 0 (car structs)) t))))
 
 ;; Emit all language-guarded `--emit-struct-defs` C struct typedefs and layout assertions, returning `(cons macro-m lines-rev)`.
-(def- xa-fs-p3-hdr-struct-defs (structs macro-m lines-acc)
-  (xa-fs-p3-hdr-struct-defs-loop structs macro-m (xa-fs-p3-struct-name-set structs (map)) (xa-fs-p3-structs-have-align-p structs) lines-acc))
+(def- xa-fs-p3-hdr-struct-defs (structs macro-m portable-p opaque-m lines-acc)
+  (xa-fs-p3-hdr-struct-defs-loop structs macro-m (map-fold (lambda (acc k exact) (put acc k t)) (xa-fs-p3-struct-name-set structs (map)) opaque-m) (xa-fs-p3-structs-have-align-p structs) portable-p opaque-m lines-acc))
 
-(def- xa-fs-p3-hdr-struct-defs-loop (structs macro-m struct-m has-align-p lines-acc)
+(def- xa-fs-p3-hdr-struct-defs-loop (structs macro-m struct-m has-align-p portable-p opaque-m lines-acc)
   (if (null structs)
     (cons macro-m lines-acc)
     (let* ((st (car structs)) (snm (nth 0 st)) (sz (nth 1 st)) (fields (nth 2 st))
@@ -1146,19 +1142,19 @@
            (_ok (xa-fs-check-c-ident-pub snm "struct typedef"))
            (uk (xa-fs-upcase-pub snm))
            (_dup (if (has macro-m uk) (error (cat "freestanding --emit-header: struct typedef collision " snm)) t))
-           (fr (xa-fs-p3-hdr-sdef-fields snm fields (map) struct-m nil nil))
+           (fr (xa-fs-p3-hdr-sdef-fields snm fields (map) struct-m opaque-m nil nil))
            (body (bytes-concat (car fr)))
-           (asserts (bytes-concat (cdr fr)))
-           (al-asrt (if (and has-align-p (not (null st-al)))
+           (asserts (if portable-p "" (bytes-concat (cdr fr))))
+           (al-asrt (if (and has-align-p (not portable-p) (not (null st-al)))
                       (bytes-concat (list "ALIEN_S_STATIC_ASSERT(ALIEN_S_ALIGNOF(" snm ") == " (str st-al) ", " snm "_alignof);\n"))
                       ""))
            (sdef (bytes-concat
                    (list (if packed-p "#pragma pack(push, 1)\n" "")
                          "typedef struct " snm " {\n" body "} " snm ";\n"
                          (if packed-p "#pragma pack(pop)\n" "")
-                         "ALIEN_S_STATIC_ASSERT(sizeof(" snm ") == " (str sz) ", " snm "_sizeof);\n"
+                         (if portable-p "" (cat "ALIEN_S_STATIC_ASSERT(sizeof(" snm ") == " (str sz) ", " snm "_sizeof);\n"))
                          al-asrt asserts "\n"))))
-      (xa-fs-p3-hdr-struct-defs-loop (cdr structs) (put macro-m uk t) struct-m has-align-p (cons sdef lines-acc)))))
+      (xa-fs-p3-hdr-struct-defs-loop (cdr structs) (put macro-m uk t) struct-m has-align-p portable-p opaque-m (cons sdef lines-acc)))))
 
 ;; Format a scalar or pointer type `ty` as a C99/C++20 struct field/return type prefix.
 (def xa-fs-p3-hdr-any-ctype (ty)

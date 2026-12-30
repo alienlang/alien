@@ -574,7 +574,7 @@
                  (s/contains htxt "uint8_t *mut_buf;")
                  (s/contains htxt "struct node *next;")
                  (s/contains htxt "const uint8_t *entries[4];")
-                 (s/contains htxt "int64_t (*fns[4])(int64_t );")
+                 (s/contains htxt "int64_t (*fns[4])(int64_t);")
                  (s/contains htxt "void *ps[4];")
                  (s/contains htxt "int64_t psf_ext(struct node *s, int64_t k);"))
           (progn (psf-check (cat tgt " " opt " compile + header parity") t) failures)

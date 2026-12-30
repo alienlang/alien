@@ -3090,6 +3090,27 @@ check-ampk-host:
 
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
+# The public header and its modulemap, emitted by the compiler from the Typed Alien-S declarations rather
+# than written by hand. --header-portable keeps target-specific layout numbers out, so this one header
+# serves the native, Apple, Android and Wasm32 consumers, and --header-guard AMPK_H lets it stand in for
+# the handwritten header wherever an include path puts it first. The header rule is the only recipe, because
+# one compiler run writes both files, and the anchor object it has to produce stays out of the include
+# directory. The modulemap depends on the header, so asking Make for both in parallel still runs the
+# compiler once. Its recipe also covers a modulemap that someone deleted while the header stayed current,
+# where a bare existence check could only fail: it reruns the same compiler command directly. The recipe
+# names no recursive Make and deletes nothing, because Make runs a recipe that mentions a recursive
+# invocation even under -n and -q, and a read-only question must never touch the header. The shell
+# prints the recovery command itself, so the build log shows a compiler run only when one happens.
+MLM_AMPK_HEADER_CMD = build/alien --alien-s --target x86-64-none --allow-fp-simd \
+	--file $(MLM_DIR)/ampk_public_abi_s.als --out-obj $(MLM_BUILD)/ampk_public_abi_s.o \
+	--emit-header $(MLM_BUILD)/include/ampk.h --emit-modulemap $(MLM_BUILD)/include/module.modulemap \
+	--module-name Ampk --header-guard AMPK_H --emit-struct-defs --header-portable
+$(MLM_BUILD)/include/ampk.h: $(MLM_DIR)/ampk_public_abi_s.als build/alien Makefile
+	mkdir -p $(MLM_BUILD)/include
+	$(MLM_AMPK_HEADER_CMD)
+$(MLM_BUILD)/include/module.modulemap: $(MLM_BUILD)/include/ampk.h
+	@if [ ! -f "$@" ]; then set -x; mkdir -p $(MLM_BUILD)/include; $(MLM_AMPK_HEADER_CMD); fi
+
 # Audit the combined validator module before adding it to the runtime archive.
 $(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
