@@ -187,11 +187,11 @@
 (def- range-keys ((n i64)) -> str
   (strbuf-to-str (push-keys! (strbuf-new (fx* n 8)) 0 n)))
 
-;; Group 6: across a 64 KiB block boundary (8194 keys in two blocks) a valid exact hit on either
-;; side succeeds, while a forged neighbor on the other side is refused. The left forge is an
-;; unreadable word at the last slot of block 0; the right forge is a small key at the first
-;; slot of block 1. An order-violating large left would miss cleanly instead of refusing, so
-;; the left uses the unreadable word that fails closed at the pivot.
+;; Group 6: a lookup reads PKs on both sides of a 64 KiB block boundary (8194 keys in two blocks).
+;; - Forged left: the last word of block 0 is no i61. It is a pivot of the search for 8193, so the
+;;   search fails there, before it can check a neighbor. A key above 8193 there would be a clean miss.
+;; - Forged right: the first key of block 1 is 0. It is the right neighbor of the hit 8192, so the
+;;   neighbor check fails. The checksums match in both files; group 7 damages them.
 (def- g-cross-block () -> bool
   (let* ((valid (range-keys 8194))
          (forge-left (cat (sub valid 0 65528) (non-i61-word) (sub valid 65536 (len valid))))
@@ -199,5 +199,40 @@
     (and (pk-search-p valid nil 8192 8191) (pk-search-p valid nil 8193 8192)
          (pk-search-p forge-left nil 8193 nil) (pk-search-p forge-right nil 8192 nil))))
 
+;; Xor payload byte i of a segment with mask, so that the checksum of its block is wrong.
+(def- flip-payload ((raw str) (i i64) (mask i64)) -> str
+  (let ((p (fx+ (sg/ADMS-HEADER-BYTES) i)))
+    (cat (sub raw 0 p) (bytes-byte (fxxor (at raw p) mask)) (sub raw (fx+ p 1) (len raw)))))
+
+;; Outcome of a cold exact search for target in keys 1..n of a segment with the metadata checksum crc:
+;; the index of a hit, -1 for a miss, -2 for a refusal that names the segment, and -3 for anything else.
+(def- exact-in ((raw str) (crc i64) (n i64) (target i64)) -> i64
+  (match (vv/vv-open-lazy (ext-bytes-from-str raw) "pks" crc (vv/vv-cache-new 1))
+    ((res/Ok entry)
+     (let ((v (car (cdr entry))))
+       (bind (idx ok _ dirty cid) (vv/vv-bsearch-exact-i61 v (cdr (cdr entry)) 0 n target)
+         (cond ((not dirty) -3) (ok (if (null cid) idx -3)) ((and (fx= idx -1) (equal cid (vv/vv-id v))) -2) (t -3)))))
+    (_ -3)))
+
+;; Group 7: a hit is refused when its neighbor is in another block with a wrong checksum, even if the
+;; damaged neighbor still keeps the key order. Each search hits before any pivot in the damaged block,
+;; so only the neighbor check reads that block.
+;; - Right: the hit 8192 is the last key of block 0. One bit turns the first key of block 1 from 8193
+;;   to 8449.
+;; - Left: the hit 8193 is the first key of block 1. One bit turns the last key of block 0 from 8192
+;;   to 0.
+(def- g-neighbor-checksum () -> bool
+  (let ((pair (lambda ((n i64) (i i64) (mask i64) (target i64) (hit i64)) -> bool
+                (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef"
+                             1 0 0 1 (fx* n 8) 1)))
+                  (match (sg/adms-encode-v2 hdr (range-keys n))
+                    ((res/Ok raw)
+                     (and (fx= (exact-in raw (seg-crc raw) n target) hit)
+                          (fx= (exact-in (flip-payload raw i mask) (seg-crc raw) n target) -2)))
+                    (_ nil))))))
+    (and (pair 8194 65545 1 8192 8191) (pair 16385 65529 32 8193 8192))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
-(def main () -> i64 (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block) 1))
+(def main () -> i64
+  (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block
+                    g-neighbor-checksum) 1))
