@@ -553,12 +553,18 @@
       ((equal t0 "inf") (if kt "Double.POSITIVE_INFINITY" "Double.infinity"))
       ((equal t0 "-inf") (if kt "Double.NEGATIVE_INFINITY" "-Double.infinity"))
       (t t0))))
+;; Tail-recursively assemble nested Swift 2-tuple or Kotlin `Pair(...)` fragments in O(N).
+(def- xar-sk-fold-cons-loop ((opn str) ritems (tail-str str) (pfxs xar-StrList) (sfxs xar-StrList)) -> str
+  (if (null ritems)
+    (bytes-concat (xar-append-fast pfxs (cons tail-str sfxs)))
+    (xar-sk-fold-cons-loop opn (cdr ritems) tail-str
+      (cons opn (cons (car ritems) (cons ", " pfxs)))
+      (cons ")" sfxs))))
 ;; Fold reversed element expressions into nested Swift 2-tuples or Kotlin `Pair(...)` calls.
 (def- xar-sk-fold-cons (ritems tail-str (kt bool)) -> str
   (if (null ritems)
     tail-str
-    (xar-sk-fold-cons (cdr ritems)
-      (cat (if kt "Pair(" "(") (car ritems) ", " tail-str ")") kt)))
+    (xar-sk-fold-cons-loop (if kt "Pair(" "(") ritems tail-str nil nil)))
 ;; Render a scalar quoted Alien datum into Swift or Kotlin syntax.
 (def- xar-sk-render-quote-atom (q (kt bool)) -> str
   (cond

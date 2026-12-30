@@ -106,49 +106,77 @@
 (def- tp-num-seq ((i i64) (acc (list str))) -> str
   (if (fx<= i 0) (bytes-concat acc) (tp-num-seq (fx- i 1) (cons " " (cons (str i) acc)))))
 
-;; Verify O(N) left-folding of helper calls (`alDiv`) on an 8000-arg division chain.
-(def- tp-render-helper-fold ((render str) (dir str)) -> bool (!io !fs !exec)
-  (let* ((path (sh/path-join dir "div_chain.aln"))
-         (src (cat "(def f () (/" (tp-num-seq 8000 nil) "))\n"))
-         (_w (write-file path src))
-         (t0 (sys-time-ns))
-         (r (sh/exec-cmd (list render "--lang" "go" path) ""))
+;; Tail-recursively prepend reversed list elements onto `tail` without stack growth.
+(def- tp-rev-append ((rxs (list str)) (tail (list str))) -> (list str)
+  (if (null rxs) tail (tp-rev-append (cdr rxs) (cons (car rxs) tail))))
+
+;; Build an exact left-folded binary nest in O(N), e.g. `alDiv(alDiv(1, 2), 3)` or `((1 + 2) + 3)`.
+(def- tp-expect-left-fold ((pfx str) (sep str) (n i64) (i i64) (pfxs (list str)) (rsfx (list str))) -> str
+  (if (fx> i n)
+    (bytes-concat (tp-rev-append pfxs (cons "1" (reverse rsfx))))
+    (tp-expect-left-fold pfx sep n (fx+ i 1)
+      (cons pfx pfxs)
+      (cons ")" (cons (str i) (cons sep rsfx))))))
+
+;; Build an exact right-folded dotted cons nest in O(N), matching each target's integer literal syntax.
+(def- tp-expect-cons-fold ((opn str) (npfx str) (nsfx str) (tail str) (n i64) (i i64)
+                           (rpfxs (list str)) (sfxs (list str))) -> str
+  (if (fx> i n)
+    (bytes-concat (tp-rev-append rpfxs (cons tail sfxs)))
+    (tp-expect-cons-fold opn npfx nsfx tail n (fx+ i 1)
+      (cons ", " (cons nsfx (cons (str i) (cons npfx (cons opn rpfxs)))))
+      (cons ")" sfxs))))
+
+;; Verify one rendered fold case checks exit 0, exact emitted expression, and linear timing under 60 ms.
+(def- tp-render-fold-case ((render str) (lang str) (path str) (needle str) (label str)) -> bool (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sh/exec-cmd (list render "--lang" lang path) ""))
          (dt-ms (/ (- (sys-time-ns) t0) 1000000))
-         (out (at r 1))
-         (ok-out (and (fx= (at r 0) 0)
-                      (s/contains out "alDiv(alDiv(1, 2), 3), 4)")
-                      (s/contains out "7999), 8000)\n")))
-         (ok-fast (fx< dt-ms 40)))
-    (tp-result (and ok-out ok-fast)
-      (cat "render helper fold: 8000-arg / chain must emit exact alDiv nest in <40 ms, got "
-           (str dt-ms) " ms")
+         (ok (and (fx= (at r 0) 0)
+                  (equal (at r 2) "")
+                  (s/contains (at r 1) needle)
+                  (fx< dt-ms 60))))
+    (tp-result ok
+      (cat label ": must emit exact 16000-elem nest in <60 ms, got " (str dt-ms) " ms")
       r)))
 
-;; Verify O(N) left-folding of Erlang binary ops and Go/C++ dotted quasiquote cons chains.
+;; Verify O(N) left-folding of helper calls (`alDiv`) on a 16000-arg division chain.
+(def- tp-render-helper-fold ((render str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((n 16000)
+         (path (sh/path-join dir "div_chain.aln"))
+         (_w (write-file path (cat "(def f () (/" (tp-num-seq n nil) "))\n")))
+         (want (cat "\treturn " (tp-expect-left-fold "alDiv(" ", " n 2 nil nil) "\n")))
+    (tp-render-fold-case render "go" path want "render helper fold (go alDiv)")))
+
+;; Verify O(N) folding of Erlang infix ops and dotted quasiquote cons chains across all 8 cons-folding targets.
 (def- tp-render-erl-go-folds ((render str) (dir str)) -> bool (!io !fs !exec)
-  (let* ((nums (tp-num-seq 8000 nil))
+  (let* ((n 16000)
+         (nums (tp-num-seq n nil))
          (epath (sh/path-join dir "add_chain.aln"))
-         (gpath (sh/path-join dir "dot_qq.aln"))
+         (qpath (sh/path-join dir "dot_qq.aln"))
          (_we (write-file epath (cat "(def f () (+" nums "))\n")))
-         (_wg (write-file gpath (cat "(def f () `(" nums " . 99))\n")))
-         (te0 (sys-time-ns))
-         (re (sh/exec-cmd (list render "--lang" "erl" epath) ""))
-         (ed-ms (/ (- (sys-time-ns) te0) 1000000))
-         (tg0 (sys-time-ns))
-         (rg (sh/exec-cmd (list render "--lang" "go" gpath) ""))
-         (gd-ms (/ (- (sys-time-ns) tg0) 1000000))
-         (eout (at re 1))
-         (gout (at rg 1))
-         (ok-e (and (fx= (at re 0) 0)
-                    (s/contains eout "((1 + 2) + 3) + 4)")
-                    (s/contains eout "+ 7999) + 8000)")
-                    (fx< ed-ms 40)))
-         (ok-g (and (fx= (at rg 0) 0)
-                    (s/contains gout "alCons(1, alCons(2, alCons(3, ")
-                    (s/contains gout "alCons(8000, 99)))")
-                    (fx< gd-ms 40))))
-    (and (tp-result ok-e (cat "render erl bin fold: 8000-arg + chain must finish in <40 ms, got " (str ed-ms) " ms") re)
-         (tp-result ok-g (cat "render go cons fold: 8000-elem dotted qq must finish in <40 ms, got " (str gd-ms) " ms") rg))))
+         (_wq (write-file qpath (cat "(def f () `(" nums " . 99))\n")))
+         (ewant (cat "    " (tp-expect-left-fold "(" " + " n 2 nil nil) ".\n"))
+         (eok (tp-render-fold-case render "erl" epath ewant "render erl bin fold"))
+         (gok (tp-render-fold-case render "go" qpath
+                (cat "\treturn alQuasiquote(" (tp-expect-cons-fold "alCons(" "" "" "99" n 1 nil nil) ")\n")
+                "render go cons fold"))
+         (cok (tp-render-fold-case render "cpp" qpath
+                (cat "  return al_quasiquote(" (tp-expect-cons-fold "al_cons(" "int64_t{" "}" "int64_t{99}" n 1 nil nil) ");\n")
+                "render cpp cons fold"))
+         (py-want (tp-expect-cons-fold "cons(" "" "" "99" n 1 nil nil))
+         (js-want (tp-expect-cons-fold "cons(" "" "n" "99n" n 1 nil nil))
+         (pok (tp-render-fold-case render "py" qpath (cat "    return " py-want "\n") "render py cons fold"))
+         (jok (tp-render-fold-case render "js" qpath (cat "  return " js-want ";\n") "render js cons fold"))
+         (tok (tp-render-fold-case render "ts" qpath (cat "  return " js-want ";\n") "render ts cons fold"))
+         (rok (tp-render-fold-case render "rust" qpath (cat "    " py-want "\n") "render rust cons fold"))
+         (swok (tp-render-fold-case render "swift" qpath
+                 (cat "    return " (tp-expect-cons-fold "(" "" "" "99" n 1 nil nil) "\n")
+                 "render swift cons fold"))
+         (ktok (tp-render-fold-case render "kotlin" qpath
+                 (cat "    return " (tp-expect-cons-fold "Pair(" "" "L" "99L" n 1 nil nil) "\n")
+                 "render kotlin cons fold")))
+    (and eok gok cok pok jok tok rok swok ktok)))
 
 ;; Verify streaming per-form formatting handles clean >4KB files, dirty >4KB files, and syntax errors identically.
 (def- tp-fmt-stream-pad ((i i64) (acc str)) -> str
@@ -293,8 +321,8 @@
           (progn (print-err "[FAIL] could not create scratch directory") 1)
           (let* ((f (tp-check (tp-fmt fmt dir) "formatter preserves quote and dotted-tail trivia while rewriting"))
                  (v (tp-check (tp-render render dir) "renderer preserves live matches, quoted data, casing and UTF-8"))
-                 (hf (tp-check (tp-render-helper-fold render dir) "renderer folds 8000-arg helper call chain in O(N)"))
-                 (eg (tp-check (tp-render-erl-go-folds render dir) "renderer folds 8000-elem Erlang infix and Go/C++ dotted cons chains in O(N)"))
+                 (hf (tp-check (tp-render-helper-fold render dir) "renderer folds 16000-arg helper call chain in O(N)"))
+                 (eg (tp-check (tp-render-erl-go-folds render dir) "renderer folds 16000-elem Erlang infix and all 8 dotted qq cons chains in O(N)"))
                  (r (tp-check (tp-import run dir) "runner invalidates transitive cache for mixed-case and escaped import"))
                  (x (tp-check (tp-stream-eval-checks fmt render eval-bin air-bin dir) "streaming fmt, Tensor forward declarations, eval shadowing and AIR-eval hot loop"))
                  (a (tp-check (tp-cache-reader-checks fmt run dir) "dotted-tail module cache, quoted dotted fmt parity and linear escaped scan"))

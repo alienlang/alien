@@ -596,13 +596,19 @@
      (let* ((rhead (xar-render-quote xs lang))
             (rrev acc))
        (xar-fold-cons-pair rrev rhead)))))
+;; Tail-recursively assemble nested `cons(head, tail)` fragments in O(N).
+(def- xar-fold-cons-pair-loop (ritems (tail-str str) (pfxs xar-StrList) (sfxs xar-StrList)) -> str
+  (if (null ritems)
+    (bytes-concat (xar-append-fast pfxs (cons tail-str sfxs)))
+    (xar-fold-cons-pair-loop (cdr ritems) tail-str
+      (cons "cons(" (cons (car ritems) (cons ", " pfxs)))
+      (cons ")" sfxs))))
 ;; Fold reversed leading elements of a dotted pair onto a rendered tail string via nested `cons(head,
 ;; tail)`.
 (def xar-fold-cons-pair (ritems tail-str)
   (if (null ritems)
     tail-str
-    (xar-fold-cons-pair (cdr ritems)
-      (cat "cons(" (car ritems) ", " tail-str ")"))))
+    (xar-fold-cons-pair-loop ritems tail-str nil nil)))
 ;; Render a scalar quoted Alien datum into Py/JS/TS/Rust syntax.
 (def- xar-render-quote-atom (q lang) -> str
   (cond
