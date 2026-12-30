@@ -301,10 +301,19 @@
        "@[simp] theorem lemma_a : two = 2 := by rfl\nnamespace N\n@[scoped simp] theorem lemma_b : plain = 4 := by rfl\nend N\n"
        "theorem lvl.{u, v} (a : Sort u) (b : Sort v) : a = a /\\ b = b := by simp\ntheorem uses : two = 2 := by unfold two; rfl\n"
        "theorem far (n : Nat) (h : n < 2) : n < 5 := by omega\ndef half : Nat -> Nat\n  | 0 => 0\n  | 1 => 0\n  | n + 2 => half n + 1\n"
-       "theorem ind (n : Nat) : half n <= n := by fun_induction half n <;> omega\n"))
+       "theorem ind (n : Nat) : half n <= n := by fun_induction half n <;> omega\n"
+       (walk-text) "theorem walk._unary.induct : 7 = 7 := by rfl\n"))
+;; A function of two arguments, for which Lean makes more names with `_unary` in them, and a theorem by induction over it.
+(def- walk-text () -> str
+  (cat "def walk (i n : Nat) : Nat := if i < n then walk (i + 1) n else i\ntermination_by n - i\n"
+       "theorem walk_ge (i n : Nat) : i <= walk i n := by fun_induction walk i n <;> omega\n"))
 ;; What to replace, with what, and what the comparison must say, or "" for a copy that is right.
 (def- compare-cases () -> (list (tuple str str str))
   (list (vec "theorem cut : two = 2 := by rfl" "theorem cut : two = 2 := sorry" "") (vec "by fun_induction half n <;> omega" "sorry" "")
+        (vec "by fun_induction walk i n <;> omega" "sorry" "")
+        (vec (walk-text) "def walk (i n : Nat) : Nat := max i n\ntheorem walk_ge (i n : Nat) : i <= walk i n := by unfold walk; omega\n"
+             "walk._unary._proof_1 is missing")
+        (vec "theorem walk._unary.induct : 7 = 7 := by rfl\n" "\n" "walk._unary.induct is missing")
         (vec "n < 5 := by omega" "n < 5 := Nat.lt_of_lt_of_le h (by decide)" "far._proof_1_1 is missing")
         (vec "def two : Nat := 2" "def two : Nat := 1 + 1" "two is another one") (vec "def plain" "abbrev plain" "plain is another one")
         (vec "def spare" "@[irreducible] def spare" "other entries for reducibilityCore")
@@ -321,6 +330,21 @@
     (if (not (sh/write-atomic f text 420)) "no file"
       (let ((r (sh/exec-timeout 120 nil (append (list lean "--run" (sh/path-join dir "trim_proofs.lean") "trim" f (sh/path-join dir name)) thms) "")))
         (s/trim (cat (at r 1) (at r 2)))))))
+;; Texts behind `walk-text`, and what the program says about a copy for `goal`. A copy may not name a part that `compare` lets be
+;; missing. The first `goal` would lose its last way out in the copy, and a mutant would seem killed.
+(def- unary-files () -> (list (tuple str str str))
+  (let ((no "goal whole: it names a part that Lean made for a recursive function") (goal "theorem goal : 1 = 1 := by rfl\n"))
+    (list (vec "a target that names `_unary`"
+               "theorem goal : 1 = 1 := by\n  first\n  | have _h := @walk._unary.induct_unfolding\n    rfl\n  | rfl\n" no)
+          (vec "a definition that names `_unary`" (cat "def d : Prop := @walk._unary = @walk._unary\n" goal) no)
+          (vec "a statement that names `_unary`" (cat "theorem l : @walk._unary = @walk._unary := by exact rfl\n" goal) no)
+          (vec "an open `_unary`" (cat "open walk._unary\n" goal) no)
+          (vec "a word `_mutual`" (cat "-- walk._mutual\n" goal) no)
+          (vec "`_unary` only in a proof that goes" (cat "theorem l : 1 = 1 := by have _h := @walk._unary; rfl\n" goal) "goal trimmed: 2 proofs"))))
+(def- check-unary ((dir str) (lean str) (cs (list (tuple str str str))) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null cs) n
+    (check-unary dir lean (cdr cs) (fx+ n (st-whole dir lean (at (car cs) 0) (cat "import Init\n" (walk-text) (at (car cs) 1)) (at (car cs) 2))))))
+
 ;; Check the answer want for the theorem `goal` of a short proof file.
 (def- st-whole ((dir str) (lean str) (label str) (text str) (want str)) -> i64 (!io !fs !exec !try)
   (let ((got (run-trim dir lean "Whole" text (list "goal")))) (st-check (cat "copy of a file with " label ", got " got) (equal got want))))
@@ -394,12 +418,13 @@
     (fx+ (check-refused dir lean (refused-files) 0)
     (fx+ (check-imports dir lean prog)
     (fx+ (st-whole dir lean "a hole and an index" "import Init\ntheorem goal (x : Array Nat) : x[0]? = x[0]? := by refine ?_; exact (rfl : _ = _)\n" "goal trimmed: 0 proofs")
-         (self-test-compare dir lean prog)))))))))
+    (fx+ (check-unary dir lean (unary-files) 0)
+         (self-test-compare dir lean prog))))))))))
 
 ;; Compile text as module Cmp in dir/name, which may be there already. Returns what Lean printed.
 (def- compile-cmp ((dir str) (name str) (text str) (lean str)) -> str (!fs !exec !try)
   (let* ((d (sh/path-join dir name)) (f (sh/path-join d "Cmp.lean")))
-    (if (not (and (sh/mkdir-p d) (sh/write-atomic f text 420) (sh/write-atomic (sh/path-join d "stubs") "cut\nind" 420))) "no file"
+    (if (not (and (sh/mkdir-p d) (sh/write-atomic f text 420) (sh/write-atomic (sh/path-join d "stubs") "cut\nind\nwalk_ge" 420))) "no file"
       (let ((r (sh/exec-timeout 120 nil (list lean "-Dwarn.sorry=false" "-R" d "-o" (sh/path-join d "Cmp.olean") f) ""))) (s/trim (cat (at r 1) (at r 2)))))))
 
 ;; Compare one copy for each of `compare-cases` with the clean file.
