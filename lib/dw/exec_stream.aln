@@ -480,6 +480,9 @@
   (def- WORKER-GO () -> i64 2)
   (def- WORKER-SEND () -> i64 1)
   (def- WORKER-STOP () -> i64 0)
+  ;; A worker that is not told to start within this many ms ends. It has read nothing. Spawning all workers takes far less, so this is
+  ;; for a caller that raised before it could tell them.
+  (def- WORKER-GO-WAIT () -> i64 60000)
   ;; Tell each of the workers ps. nil: the send to one of them at least raised.
   (def- worker-tell ((ps (list (pid i64))) (what i64) (all bool)) -> bool (!actors !try)
     (if (null ps)
@@ -508,7 +511,7 @@
                (xa-try (lambda () -> (pid i64)
                          (spawn (lambda ((wid i64)) -> i64
                                   (let ((_m (monitor me)))
-                                    (if (recv-match (2 t) (0 nil) ((list 'down _ _) nil))
+                                    (if (recv-match (2 t) (0 nil) ((list 'down _ _) nil) ((:after (WORKER-GO-WAIT)) nil))
                                       (let ((r (funcall work wid)))
                                         (if (recv-match (1 t) (0 nil) ((list 'down _ _) nil))
                                           (worker-reply me (make-workermsg (self) r) 200)
