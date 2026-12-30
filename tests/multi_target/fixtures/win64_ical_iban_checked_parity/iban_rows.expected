@@ -1,0 +1,362 @@
+consts=10,15,34,0,1,2,4 meta=10:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+known-de=12:22,17477,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+known-de-print=12:22,17477,89,18,5,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+known-de-lower=12:22,17477,89,18,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+known-gb=12:22,18242,29,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=29 e=22 p=27 span=same
+known-gb-print=12:22,18242,29,18,5,0,1,1,0,-1,77,77 rc=0 ok=1 cd=29 e=22 p=27 span=same
+known-gb-lower=12:22,18242,29,18,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=29 e=22 p=27 span=same
+known-fr=12:27,18002,14,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=14 e=27 p=33 span=same
+known-fr-print=12:27,18002,14,23,6,0,1,1,0,-1,77,77 rc=0 ok=1 cd=14 e=27 p=33 span=same
+known-fr-lower=12:27,18002,14,23,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=14 e=27 p=33 span=same
+known-no=12:15,20047,93,11,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=93 e=15 p=18 span=same
+known-no-print=12:15,20047,93,11,3,0,1,1,0,-1,77,77 rc=0 ok=1 cd=93 e=15 p=18 span=same
+known-no-lower=12:15,20047,93,11,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=93 e=15 p=18 span=same
+known-be=12:16,16965,68,12,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=68 e=16 p=19 span=same
+known-be-print=12:16,16965,68,12,3,0,1,1,0,-1,77,77 rc=0 ok=1 cd=68 e=16 p=19 span=same
+known-be-lower=12:16,16965,68,12,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=68 e=16 p=19 span=same
+de-spaces-each=12:22,17477,89,18,21,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+de-space-country=12:22,17477,89,18,1,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+de-space-check=12:22,17477,89,18,1,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+de-space-before-last=12:22,17477,89,18,1,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+de-lower-country=12:22,17477,89,18,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+gb-lower-bban=12:22,18242,29,18,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=29 e=22 p=27 span=same
+gb-mixed=12:22,18242,29,18,0,1,1,2,0,-1,77,77 rc=0 ok=1 cd=29 e=22 p=27 span=same
+flags-0=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+flags-1=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+flags-2=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,7,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+flags-3=12:22,17477,89,18,5,1,1,3,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+flags-4=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+flags-5=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+flags-6=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,7,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+flags-7=12:22,17477,89,18,5,1,1,7,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+all-letters-bban=12:22,17477,6,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=6 e=22 p=27 span=same
+all-digits-bban=12:22,17477,43,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=43 e=22 p=27 span=same
+ru-33=12:33,21077,23,29,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=23 e=33 p=41 span=same
+lc-32=12:32,19523,19,28,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=19 e=32 p=39 span=same
+unknown-15=12:15,22616,50,11,0,0,0,4,0,-1,77,77 rc=0 ok=1 cd=50 e=15 p=18 span=same
+unknown-22=12:22,22616,64,18,0,0,0,4,0,-1,77,77 rc=0 ok=1 cd=64 e=22 p=27 span=same
+unknown-34=12:34,22616,65,30,0,0,0,4,0,-1,77,77 rc=0 ok=1 cd=65 e=34 p=42 span=same
+unknown-no-flag=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 cd=-6 e=-6 p=-6 span=same
+unknown-us=12:22,21843,9,18,0,0,0,4,0,-1,77,77 rc=0 ok=1 cd=9 e=22 p=27 span=same
+unknown-lower-spaces=12:22,22616,64,18,5,1,0,7,0,-1,77,77 rc=0 ok=1 cd=64 e=22 p=27 span=same
+clen-AD=24
+clen-AE=23
+clen-AL=28
+clen-AT=20
+clen-AZ=28
+clen-BA=20
+clen-BE=16
+clen-BG=22
+clen-BH=22
+clen-BI=27
+clen-BR=29
+clen-BY=28
+clen-CH=21
+clen-CR=22
+clen-CY=28
+clen-CZ=24
+clen-DE=22
+clen-DJ=27
+clen-DK=18
+clen-DO=28
+clen-EE=20
+clen-EG=29
+clen-ES=24
+clen-FI=18
+clen-FK=18
+clen-FO=18
+clen-FR=27
+clen-GB=22
+clen-GE=22
+clen-GI=23
+clen-GL=18
+clen-GR=27
+clen-GT=28
+clen-HR=21
+clen-HU=28
+clen-IE=22
+clen-IL=23
+clen-IQ=23
+clen-IS=26
+clen-IT=27
+clen-JO=30
+clen-KW=30
+clen-KZ=20
+clen-LB=28
+clen-LC=32
+clen-LI=21
+clen-LT=20
+clen-LU=20
+clen-LV=21
+clen-LY=25
+clen-MC=27
+clen-MD=24
+clen-ME=22
+clen-MK=19
+clen-MN=20
+clen-MR=27
+clen-MT=31
+clen-MU=30
+clen-NI=28
+clen-NL=18
+clen-NO=15
+clen-OM=23
+clen-PK=24
+clen-PL=28
+clen-PS=29
+clen-PT=25
+clen-QA=29
+clen-RO=24
+clen-RS=22
+clen-RU=33
+clen-SA=24
+clen-SC=31
+clen-SD=18
+clen-SE=24
+clen-SI=19
+clen-SK=24
+clen-SM=27
+clen-SO=23
+clen-ST=25
+clen-SV=28
+clen-TL=23
+clen-TN=24
+clen-TR=26
+clen-UA=29
+clen-VA=22
+clen-VG=24
+clen-XK=20
+clen-YE=30
+clen-xx=-1
+clen-zz=-1
+clen-us=-1
+clen-cn=-1
+clen-at-a=-1
+clen-a-bracket=-1
+clen-lower=-1
+clen-a-at=-1
+clen-bracket-a=-1
+clen-nul=-1
+clen-ff-a=-1
+clen-a-ff=-1
+clen-neg=-1
+clen-huge=-1
+valid-AD=12:24,16708,7,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=7 e=24 p=29 span=same
+valid-AE=12:23,16709,94,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=94 e=23 p=28 span=same
+valid-AL=12:28,16716,78,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=78 e=28 p=34 span=same
+valid-AT=12:20,16724,65,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=65 e=20 p=24 span=same
+valid-AZ=12:28,16730,36,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=36 e=28 p=34 span=same
+valid-BA=12:20,16961,16,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=16 e=20 p=24 span=same
+valid-BE=12:16,16965,14,12,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=14 e=16 p=19 span=same
+valid-BG=12:22,16967,22,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=22 e=22 p=27 span=same
+valid-BH=12:22,16968,19,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=19 e=22 p=27 span=same
+valid-BI=12:27,16969,58,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=58 e=27 p=33 span=same
+valid-BR=12:29,16978,3,25,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=3 e=29 p=36 span=same
+valid-BY=12:28,16985,30,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=30 e=28 p=34 span=same
+valid-CH=12:21,17224,69,17,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=69 e=21 p=26 span=same
+valid-CR=12:22,17234,77,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=77 e=22 p=27 span=same
+valid-CY=12:28,17241,21,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=21 e=28 p=34 span=same
+valid-CZ=12:24,17242,20,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=20 e=24 p=29 span=same
+valid-DE=12:22,17477,10,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=10 e=22 p=27 span=same
+valid-DJ=12:27,17482,37,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=37 e=27 p=33 span=same
+valid-DK=12:18,17483,50,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=50 e=18 p=22 span=same
+valid-DO=12:28,17487,42,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=42 e=28 p=34 span=same
+valid-EE=12:20,17733,74,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=74 e=20 p=24 span=same
+valid-EG=12:29,17735,9,25,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=9 e=29 p=36 span=same
+valid-ES=12:24,17747,23,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=23 e=24 p=29 span=same
+valid-FI=12:18,17993,38,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=38 e=18 p=22 span=same
+valid-FK=12:18,17995,32,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=32 e=18 p=22 span=same
+valid-FO=12:18,17999,20,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=20 e=18 p=22 span=same
+valid-FR=12:27,18002,92,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=92 e=27 p=33 span=same
+valid-GB=12:22,18242,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+valid-GE=12:22,18245,80,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=80 e=22 p=27 span=same
+valid-GI=12:23,18249,28,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=28 e=23 p=28 span=same
+valid-GL=12:18,18252,20,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=20 e=18 p=22 span=same
+valid-GR=12:27,18258,83,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=83 e=27 p=33 span=same
+valid-GT=12:28,18260,97,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=97 e=28 p=34 span=same
+valid-HR=12:21,18514,91,17,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=91 e=21 p=26 span=same
+valid-HU=12:28,18517,85,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=85 e=28 p=34 span=same
+valid-IE=12:22,18757,62,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=62 e=22 p=27 span=same
+valid-IL=12:23,18764,98,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=98 e=23 p=28 span=same
+valid-IQ=12:23,18769,83,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=83 e=23 p=28 span=same
+valid-IS=12:26,18771,53,22,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=53 e=26 p=32 span=same
+valid-IT=12:27,18772,59,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=59 e=27 p=33 span=same
+valid-JO=12:30,19023,71,26,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=71 e=30 p=37 span=same
+valid-KW=12:30,19287,38,26,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=38 e=30 p=37 span=same
+valid-KZ=12:20,19290,54,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=54 e=20 p=24 span=same
+valid-LB=12:28,19522,9,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=9 e=28 p=34 span=same
+valid-LC=12:32,19523,19,28,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=19 e=32 p=39 span=same
+valid-LI=12:21,19529,82,17,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=82 e=21 p=26 span=same
+valid-LT=12:20,19540,63,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=63 e=20 p=24 span=same
+valid-LU=12:20,19541,60,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=60 e=20 p=24 span=same
+valid-LV=12:21,19542,43,17,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=43 e=21 p=26 span=same
+valid-LY=12:25,19545,63,21,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=63 e=25 p=31 span=same
+valid-MC=12:27,19779,74,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=74 e=27 p=33 span=same
+valid-MD=12:24,19780,93,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=93 e=24 p=29 span=same
+valid-ME=12:22,19781,26,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=26 e=22 p=27 span=same
+valid-MK=12:19,19787,41,15,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=41 e=19 p=23 span=same
+valid-MN=12:20,19790,72,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=72 e=20 p=24 span=same
+valid-MR=12:27,19794,29,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=29 e=27 p=33 span=same
+valid-MT=12:31,19796,22,27,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=22 e=31 p=38 span=same
+valid-MU=12:30,19797,26,26,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=26 e=30 p=37 span=same
+valid-NI=12:28,20041,67,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=67 e=28 p=34 span=same
+valid-NL=12:18,20044,54,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=54 e=18 p=22 span=same
+valid-NO=12:15,20047,70,11,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=70 e=15 p=18 span=same
+valid-OM=12:23,20301,41,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=41 e=23 p=28 span=same
+valid-PK=12:24,20555,45,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=45 e=24 p=29 span=same
+valid-PL=12:28,20556,40,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=40 e=28 p=34 span=same
+valid-PS=12:29,20563,68,25,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=68 e=29 p=36 span=same
+valid-PT=12:25,20564,42,21,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=42 e=25 p=31 span=same
+valid-QA=12:29,20801,16,25,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=16 e=29 p=36 span=same
+valid-RO=12:24,21071,15,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=15 e=24 p=29 span=same
+valid-RS=12:22,21075,36,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=36 e=22 p=27 span=same
+valid-RU=12:33,21077,23,29,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=23 e=33 p=41 span=same
+valid-SA=12:24,21313,48,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=48 e=24 p=29 span=same
+valid-SC=12:31,21315,19,27,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=19 e=31 p=38 span=same
+valid-SD=12:18,21316,33,14,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=33 e=18 p=22 span=same
+valid-SE=12:24,21317,36,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=36 e=24 p=29 span=same
+valid-SI=12:19,21321,90,15,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=90 e=19 p=23 span=same
+valid-SK=12:24,21323,18,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=18 e=24 p=29 span=same
+valid-SM=12:27,21325,87,23,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=87 e=27 p=33 span=same
+valid-SO=12:23,21327,96,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=96 e=23 p=28 span=same
+valid-ST=12:25,21332,15,21,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=15 e=25 p=31 span=same
+valid-SV=12:28,21334,80,24,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=80 e=28 p=34 span=same
+valid-TL=12:23,21580,96,19,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=96 e=23 p=28 span=same
+valid-TN=12:24,21582,97,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=97 e=24 p=29 span=same
+valid-TR=12:26,21586,54,22,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=54 e=26 p=32 span=same
+valid-UA=12:29,21825,77,25,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=77 e=29 p=36 span=same
+valid-VA=12:22,22081,54,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=54 e=22 p=27 span=same
+valid-VG=12:24,22087,3,20,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=3 e=24 p=29 span=same
+valid-XK=12:20,22603,79,16,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=79 e=20 p=24 span=same
+valid-YE=12:30,22853,63,26,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=63 e=30 p=37 span=same
+cd-02=12:22,17477,2,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=2 e=22 p=27 span=same
+cd-03=12:22,17477,3,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=3 e=22 p=27 span=same
+cd-97=12:22,17477,97,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=97 e=22 p=27 span=same
+cd-98=12:22,17477,98,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=98 e=22 p=27 span=same
+cd-bad-00=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 cd=89 e=-5 p=-5 span=same
+cd-bad-01=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 cd=89 e=-5 p=-5 span=same
+cd-bad-99=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 cd=89 e=-5 p=-5 span=same
+cd-placeholder-xx=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 cd=64 e=-5 p=-5 span=same
+cd-letter-first=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,5,77,77 rc=-5 ok=0 cd=-5 e=-5 p=-5 span=same
+cd-letter-second=12:-1,-1,-1,-1,-1,-1,-1,-1,-5,6,77,77 rc=-5 ok=0 cd=-5 e=-5 p=-5 span=same
+cd-space-disallowed=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,5,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+checksum-typo-digit=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=62 e=-10 p=-10 span=same
+checksum-typo-letter=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=95 e=-10 p=-10 span=same
+checksum-transpose=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=22 e=-10 p=-10 span=same
+checksum-cd-plus=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=89 e=-10 p=-10 span=same
+checksum-unknown=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=80 e=-10 p=-10 span=same
+checksum-spaces-offset=12:-1,-1,-1,-1,-1,-1,-1,-1,-10,5,77,77 rc=-10 ok=0 cd=62 e=-10 p=-10 span=same
+err-empty=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,3,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-one=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,4,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-two=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,5,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-three=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,6,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-four=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,7,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-14=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,17,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-35=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,37,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-35-after-space=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,38,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+err-34-trailing-space=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,37,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+err-35-invalid-char=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,37,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+err-short-spaces=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,20,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 span=same
+be-15=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,18,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+be-17=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,20,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+de-21-valid-sum=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,24,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+de-21-unknown-flag=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,24,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+de-23=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,26,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+no-16=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,19,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+ru-34=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,37,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+mismatch-before-checksum=12:-1,-1,-1,-1,-1,-1,-1,-1,-7,24,77,77 rc=-7 ok=0 cd=-7 e=-7 p=-7 span=same
+unknown-before-checksum=12:-1,-1,-1,-1,-1,-1,-1,-1,-6,3,77,77 rc=-6 ok=0 cd=-6 e=-6 p=-6 span=same
+trailing-before-mismatch=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,24,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+country-digit=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-digit-first=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-lower-no-flag=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-hyphen=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-nul=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-ff=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,3,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+country-del=12:-1,-1,-1,-1,-1,-1,-1,-1,-4,4,77,77 rc=-4 ok=0 cd=-4 e=-4 p=-4 span=same
+bban-hyphen=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-dot=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-nul=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-ff=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-del=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-tab=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-slash=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,13,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+bban-lower-no-flag=12:-1,-1,-1,-1,-1,-1,-1,-1,-8,7,77,77 rc=-8 ok=0 cd=-8 e=-8 p=-8 span=same
+space-disallowed=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,7,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-leading=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,3,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-trailing=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,25,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-double=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,8,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-only=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,3,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-trailing-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,7,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+space-leading-bad-country=12:-1,-1,-1,-1,-1,-1,-1,-1,-9,3,77,77 rc=-9 ok=0 cd=-9 e=-9 p=-9 span=same
+ml-exact=12:22,17477,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+ml-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-2,24,77,77 rc=-2 ok=0 cd=-2 e=-2 p=-2 span=same
+ml-zero=12:-1,-1,-1,-1,-1,-1,-1,-1,-2,3,77,77 rc=-2 ok=0 cd=-2 e=-2 p=-2 span=same
+ml-before-syntax=12:-1,-1,-1,-1,-1,-1,-1,-1,-2,13,77,77 rc=-2 ok=0 cd=-2 e=-2 p=-2 span=same
+ml-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 span=same
+ml-huge=12:22,17477,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 span=same
+flags-8=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 span=same
+flags-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 span=same
+flags-100=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 span=same
+span-whole=12:22,17477,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 len=22
+span-inner=12:22,17477,89,18,0,0,1,0,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 len=26
+span-empty-inside=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,2,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 len=6
+span-empty-end=12:-1,-1,-1,-1,-1,-1,-1,-1,-3,6,77,77 rc=-3 ok=0 cd=-3 e=-3 p=-3 len=6
+span-reversed=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 len=22
+span-past-len=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 len=22
+span-neg-start=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 len=22
+span-neg-end=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 cd=-1 e=-1 p=-1 len=22
+span-spaces=12:22,17477,89,18,5,0,1,1,0,-1,77,77 rc=0 ok=1 cd=89 e=22 p=27 len=31
+short-meta-0=0:
+short-meta-1=1:77
+short-meta-9=9:77,77,77,77,77,77,77,77,77
+short-meta-10=10:22,17477,89,18,0,0,1,0,0,-1
+short-meta-11=11:22,17477,89,18,0,0,1,0,0,-1,77
+mrc-ok=0
+mrc-neg10=-10
+mrc-neg11=-1
+mrc-1=-1
+mrc-huge=-1
+mrc-neg-top=-1
+mrc-short=-1
+mrc-long=-7
+emit-de-exact-print=e=22 edst=27:44453839333730343030343430353332303133303030ffffffffff p=27 pdst=27:444538392033373034203030343420303533322030313330203030 span=same
+emit-de-electronic-room=e=22 edst=22:44453839333730343030343430353332303133303030 p=-11 pdst=22:ffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-de-short-21=e=-11 edst=21:ffffffffffffffffffffffffffffffffffffffffff p=-11 pdst=21:ffffffffffffffffffffffffffffffffffffffffff span=same
+emit-de-short-26=e=22 edst=26:44453839333730343030343430353332303133303030ffffffff p=-11 pdst=26:ffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-de-wp=e=22 edst=30:ffffff44453839333730343030343430353332303133303030ffffffffff p=27 pdst=30:ffffff444538392033373034203030343420303533322030313330203030 span=same
+emit-de-wp-short=e=22 edst=29:ffffff44453839333730343030343430353332303133303030ffffffff p=-11 pdst=29:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-no=e=15 edst=18:4e4f39333836303131313137393437ffffff p=18 pdst=18:4e4f39332038363031203131313720393437 span=same
+emit-no-short=e=15 edst=17:4e4f39333836303131313137393437ffff p=-11 pdst=17:ffffffffffffffffffffffffffffffffff span=same
+emit-unknown-34=e=34 edst=42:5858363531413242334334443545364637473848394a304b314c324d334e34503551ffffffffffffffff p=42 pdst=42:58583635203141324220334334442035453646203747384820394a304b20314c324d20334e3450203551 span=same
+emit-unknown-34-short=e=34 edst=41:5858363531413242334334443545364637473848394a304b314c324d334e34503551ffffffffffffff p=-11 pdst=41:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-lower-spaces=e=22 edst=27:474232394e57424b3630313631333331393236383139ffffffffff p=27 pdst=27:47423239204e57424b203630313620313333312039323638203139 span=same
+emit-spaces-each=e=22 edst=27:44453839333730343030343430353332303133303030ffffffffff p=27 pdst=27:444538392033373034203030343420303533322030313330203030 span=same
+emit-zero=e=-11 edst=0: p=-11 pdst=0: span=same
+emit-wp-end=e=-11 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-11 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-wp-past=e=-1 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-1 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-wp-neg=e=-1 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-1 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-error-untouched=e=-10 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-10 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-mismatch-untouched=e=-7 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-7 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-ml-untouched=e=-2 edst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff p=-2 pdst=27:ffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+check-neg-dlen=e=-1 p=-1 span=same
+check-bounds-before-ml=e=-1 p=-1 span=same
+check-huge=e=22 p=27 span=same
+check-unknown=e=-6 p=-6 span=same
+msg--12=18:756e6b6e6f776e204942414e206572726f72
+msg--11=28:4942414e206f75747075742062756666657220746f6f20736d616c6c
+msg--10=35:696e76616c69642049534f2037303634204d6f642d39372d313020636865636b73756d
+msg--9=27:696e76616c696420415343494920737061636520696e204942414e
+msg--8=27:696e76616c6964204942414e204242414e20636861726163746572
+msg--7=37:4942414e206c656e677468206d69736d6174636820666f7220636f756e74727920636f6465
+msg--6=25:756e6b6e6f776e204942414e20636f756e74727920636f6465
+msg--5=25:696e76616c6964204942414e20636865636b20646967697473
+msg--4=25:696e76616c6964204942414e20636f756e74727920636f6465
+msg--3=27:696e76616c6964204942414e20636f6d70616374206c656e677468
+msg--2=40:4942414e20696e707574206c656e6774682065786365656473206d61782d6c656e20627564676574
+msg--1=53:696e76616c6964204942414e20617267756d656e74732c20626f756e64732c20666c6167732c206f72206d65746120627566666572
+msg-0=2:6f6b
+msg-1=18:756e6b6e6f776e204942414e206572726f72
+msg-2=18:756e6b6e6f776e204942414e206572726f72
+msg-100=18:756e6b6e6f776e204942414e206572726f72
+complete

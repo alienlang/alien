@@ -1,0 +1,562 @@
+;;; Print RFC 5545 content-line validator, cursor and emitter rows for parity.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes
+;;; and tails in observe, so a one-byte overread on either side shows up.
+(import ical_line_checked :as ic)
+(import observe :as o)
+
+;; Show the documented flags and a fresh metadata record.
+(def- consts-row () -> nil !io
+  (o/row "consts"
+    (cat (o/join "," (list (str (ic/FLAG-NONE)) (str (ic/FLAG-ALLOW-LF))
+                           (str (ic/FLAG-ALLOW-GROUP)) (str (ic/FLAG-ENFORCE-75))
+                           (str (ic/FLAG-STRICT-DUP-PARAM))))
+         " meta=" (o/ints (ic/ical-meta-new)))))
+
+;; Read a metadata record back through each accessor, in slot order.
+(def- acc ((m &i64-vec)) -> str
+  (o/join "," (list (str (ic/ical-meta-rc m)) (str (ic/ical-meta-err-off m))
+                    (str (ic/ical-meta-name-start m)) (str (ic/ical-meta-name-end m))
+                    (str (ic/ical-meta-group-start m)) (str (ic/ical-meta-group-end m))
+                    (str (ic/ical-meta-param-count m)) (str (ic/ical-meta-value-start m))
+                    (str (ic/ical-meta-value-end m)) (str (ic/ical-meta-unfold-len m))
+                    (str (ic/ical-meta-fold-count m)) (str (ic/ical-meta-flags-seen m)))))
+
+;; Show a 14-slot meta, whose last two slots are 77 canaries, with the predicate.
+(def- v-text ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64)) -> str
+  (let (((m !i64-vec) (ic/ical-validate-into b s e f ml mp (i64-vec-make 14 77))))
+    (cat (o/ints m) " acc=" (acc m) " ok=" (o/flag (ic/ical-valid? b s e f ml mp)))))
+
+;; Print one placed line with explicit budgets and the span check.
+(def- vb ((name str) (src str) (f i64) (ml i64) (mp i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml mp)))))
+
+;; Print one placed line whose budgets do not bind.
+(def- v ((name str) (src str) (f i64)) -> nil !io (vb name src f 100000 1024))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- vspan ((name str) (buf str) (s i64) (e i64) (f i64) (ml i64) (mp i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s e f ml mp) " len=" (str (len buf)))))
+
+;; Show the scratch validator on one span, with a scratch of n slots.
+(def- sc-text ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (n i64)) -> str
+  (let (((m !i64-vec) (ic/ical-validate-with-scratch-into b s e f ml mp
+                                                           (i64-vec-make 14 77) (i64-vec-make n 66))))
+    (cat (o/ints m) " acc=" (acc m))))
+
+;; Print one placed scratch case with the span check.
+(def- scb ((name str) (src str) (f i64) (ml i64) (mp i64) (n i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (sc-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml mp n)))))
+
+;; Print a validate record of one exact length, filled with 77 first.
+(def- shortv ((name str) (src str) (n i64)) -> nil !io
+  (o/row name
+    (o/ints (ic/ical-validate-into (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) 0 100000 1024
+                                   (i64-vec-make n 77)))))
+
+;; Print a scratch validate record of one exact length, filled with 77 first.
+(def- shortsc ((name str) (src str) (n i64)) -> nil !io
+  (o/row name
+    (o/ints (ic/ical-validate-with-scratch-into (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src))
+                                                8 100000 4 (i64-vec-make n 77) (i64-vec-make 8 66)))))
+
+;; Collect line records newest first, with a step bound a stuck cursor hits.
+(def- stream-from ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mp i64)
+                   (left i64) (acc2 (list str))) -> (list str)
+  (if (fx<= left 0) acc2
+    (let* (((m !i64-vec) (ic/ical-line-next-into b s e pos f ml mp (i64-vec-make 14 77)))
+           (next (cons (o/ints m) acc2)))
+      (if (fx= (i64-vec-ref m 0) 1)
+        (stream-from b s e (i64-vec-ref m 1) f ml mp (fx- left 1) next)
+        next))))
+
+;; Print a count and each line record through exhaustion or the first error.
+(def- srow ((name str) (src str) (f i64) (ml i64) (mp i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (let ((out (reverse (stream-from (o/vec-of (cat pre src tail)) 3
+                                                (fx+ 3 (len src)) 3 f ml mp 12 nil))))
+                 (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Print one line-cursor call on an exact buffer, with a record of one length.
+(def- lone ((name str) (buf str) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mp i64) (n i64)) -> nil !io
+  (o/row name (o/ints (ic/ical-line-next-into (o/vec-of buf) s e pos f ml mp (i64-vec-make n 77)))))
+
+;; Collect parameter records newest first, with a step bound a stuck cursor hits.
+(def- params-from ((b &u8-vec) (ps i64) (pe i64) (pos i64) (f i64) (mp i64)
+                   (left i64) (acc2 (list str))) -> (list str)
+  (if (fx<= left 0) acc2
+    (let* (((m !i64-vec) (ic/ical-param-next-into b ps pe pos f mp (i64-vec-make 10 77)))
+           (next (cons (o/ints m) acc2)))
+      (if (fx= (i64-vec-ref m 0) 1)
+        (params-from b ps pe (i64-vec-ref m 1) f mp (fx- left 1) next)
+        next))))
+
+;; Print a parameter walk over offsets relative to a placed line.
+(def- prow ((name str) (src str) (ps i64) (pe i64) (f i64) (mp i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (let ((out (reverse (params-from (o/vec-of (cat pre src tail)) (fx+ 3 ps)
+                                                (fx+ 3 pe) (fx+ 3 ps) f mp 24 nil))))
+                 (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Print one parameter-cursor call on an exact buffer.
+(def- pone ((name str) (buf str) (ps i64) (pe i64) (pos i64) (f i64) (mp i64) (n i64)) -> nil !io
+  (o/row name (o/ints (ic/ical-param-next-into (o/vec-of buf) ps pe pos f mp (i64-vec-make n 77)))))
+
+;; Show both emitter checks and 255-filled destinations of one exact length.
+(def- e-text ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> str
+  (let* (((u !u8-vec) (ic/ical-unfold-into b s e f ml mp (u8-vec-make dlen 255) wp))
+         ((g !u8-vec) (ic/ical-fold-into b s e f ml mp (u8-vec-make dlen 255) wp)))
+    (cat "u=" (str (ic/ical-unfold-check b s e f ml mp dlen wp)) " udst=" (o/hex u 0 (u8-vec-len u))
+         " f=" (str (ic/ical-fold-check b s e f ml mp dlen wp)) " fdst=" (o/hex g 0 (u8-vec-len g)))))
+
+;; Print one placed emitter case with the span check.
+(def- erow ((name str) (src str) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (e-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml mp dlen wp)))))
+
+;; Print both emitter checks with a destination no buffer here can hold.
+(def- echeck ((name str) (src str) (f i64) (ml i64) (mp i64) (dlen i64) (wp i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (let ((b (o/vec-of (cat pre src tail))))
+                 (cat "u=" (str (ic/ical-unfold-check b 3 (fx+ 3 (len src)) f ml mp dlen wp))
+                      " f=" (str (ic/ical-fold-check b 3 (fx+ 3 (len src)) f ml mp dlen wp))))))))
+
+;; Print the accessors of a hand-filled record.
+(def- arow ((name str) (xs (list i64))) -> nil !io (o/row name (acc (o/ivec xs))))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- rcrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (ic/ical-err-msg rc))))
+
+;; Collect distinct parameter chunks newest first.
+(def- pnames ((i i64) (n i64) (acc2 (list str))) -> (list str)
+  (if (fx>= i n) acc2 (pnames (fx+ i 1) n (cons (cat ";P" (str i) "=1") acc2))))
+
+;; Hold a line with n distinct parameters, named from zero.
+(def- pline ((n i64)) -> str (cat "A" (o/join "" (reverse (pnames 0 n nil))) ":x"))
+
+;; Hold that line with one more parameter repeating the first name.
+(def- pline-dup ((n i64)) -> str (cat "A" (o/join "" (reverse (pnames 0 n nil))) ";p0=2:x"))
+
+
+;; Plain lines, parameters, groups and quoted values.
+(def- basic-rows () -> nil !io
+  (consts-row)
+  (v "simple" "SUMMARY:Hello" 0)
+  (v "crlf" "SUMMARY:Hello\r\n" 0)
+  (v "empty-value" "A:" 0)
+  (v "empty-crlf" "A:\r\n" 0)
+  (v "name-mixed" "x-1-a:v" 0)
+  (v "name-digits" "123:v" 0)
+  (v "name-hyphens" "--:v" 0)
+  (v "value-punct" "A:a:b;c,d=e\"f\\g" 0)
+  (v "value-tab-spaces" "A:\t x  " 0)
+  (v "param-tzid" "DTSTART;TZID=Europe/Berlin:20260101T120000" 0)
+  (v "params-multi" "A;P=1,2,3;Q=x:v" 0)
+  (v "param-empty" "A;P=:v" 0)
+  (v "param-empty-two" "A;P=,;Q=:v" 0)
+  (v "param-empty-three" "A;P=,,:v" 0)
+  (v "quoted-seps" "A;P=\"a;: ,b\":v" 0)
+  (v "quoted-empty" "A;P=\"\":v" 0)
+  (v "quoted-and-plain" "A;P=\"q\",r;Q=s,\"t u\":v" 0)
+  (v "safe-chars" "A;P=!#$%&'()*+-./012<=>?@[\\]^_`{|}~:v" 0)
+  (v "param-space-tab" "A;P=a b\tc:v" 0)
+  (v "group" "home.EMAIL:x" 2)
+  (v "group-no-flag" "home.EMAIL:x" 0)
+  (v "group-digits" "1-2.A-3:x" 2)
+  (v "flags-seen-15" "g.A;P=\"q\":x\n" 3)
+  (v "lf-term" "A:x\n" 1)
+  (v "lf-no-flag" "A:x\n" 0)
+  (v "crlf-flag-lf" "A:x\r\n" 1)
+  (v "value-utf8" (o/unhex "413a636166c3a920e282ac20f09f9982") 0)
+  (v "param-utf8" (o/unhex "413b503dc280dfbfe0a080efbfbff0908080f48fbfbf3a78") 0)
+  (v "quoted-utf8" (o/unhex "413b503d22c29fe282ac223a78") 0)
+  (v "value-delim-only" "A::::;;;;,,," 0)
+  (v "begin" "BEGIN:VCALENDAR\r\n" 0)
+  (v "rrule" "RRULE:FREQ=DAILY;COUNT=10;BYDAY=MO,TU" 0)
+  (v "flags-0" "g.A;P=\"q\";P=2:x\n" 0)
+  (v "flags-1" "g.A;P=\"q\";P=2:x\n" 1)
+  (v "flags-2" "g.A;P=\"q\";P=2:x\n" 2)
+  (v "flags-3" "g.A;P=\"q\";P=2:x\n" 3)
+  (v "flags-4" "g.A;P=\"q\";P=2:x\n" 4)
+  (v "flags-5" "g.A;P=\"q\";P=2:x\n" 5)
+  (v "flags-6" "g.A;P=\"q\";P=2:x\n" 6)
+  (v "flags-7" "g.A;P=\"q\";P=2:x\n" 7)
+  (v "flags-8" "g.A;P=\"q\";P=2:x\n" 8)
+  (v "flags-9" "g.A;P=\"q\";P=2:x\n" 9)
+  (v "flags-10" "g.A;P=\"q\";P=2:x\n" 10)
+  (v "flags-11" "g.A;P=\"q\";P=2:x\n" 11)
+  (v "flags-12" "g.A;P=\"q\";P=2:x\n" 12)
+  (v "flags-13" "g.A;P=\"q\";P=2:x\n" 13)
+  (v "flags-14" "g.A;P=\"q\";P=2:x\n" 14)
+  (v "flags-15" "g.A;P=\"q\";P=2:x\n" 15))
+
+;; Physical folds in each span, including folds inside a codepoint.
+(def- fold-rows () -> nil !io
+  (v "fold-sp" "A:ab\r\n cd" 0)
+  (v "fold-tab" "A:ab\r\n\tcd" 0)
+  (v "fold-lf-sp" "A:ab\n cd" 1)
+  (v "fold-lf-tab" "A:ab\n\tcd" 1)
+  (v "fold-lf-no-flag" "A:ab\n cd" 0)
+  (v "fold-name" "SU\r\n MMARY:x" 0)
+  (v "fold-before-colon" "A\r\n :x" 0)
+  (v "fold-after-colon" "A:\r\n x" 0)
+  (v "fold-trailing" "A:x\r\n " 0)
+  (v "fold-trailing-term" "A:x\r\n \r\n" 0)
+  (v "fold-leading" "\r\n A:x" 0)
+  (v "fold-leading-two" "\r\n \r\n\tA:x" 0)
+  (v "fold-group" "g\r\n 1.A:x" 2)
+  (v "fold-before-dot" "g\r\n .A:x" 2)
+  (v "fold-after-dot" "g.\r\n A:x" 2)
+  (v "fold-before-semi" "A\r\n ;P=1:x" 0)
+  (v "fold-after-semi" "A;\r\n P=1:x" 0)
+  (v "fold-before-eq" "A;P\r\n =1:x" 0)
+  (v "fold-after-eq" "A;P=\r\n 1:x" 0)
+  (v "fold-param-trailing" "A;P=1\r\n :x" 0)
+  (v "fold-after-comma" "A;P=1,\r\n 2:x" 0)
+  (v "fold-before-comma" "A;P=1\r\n ,2:x" 0)
+  (v "fold-quoted" "A;P=\"a\r\n b\":x" 0)
+  (v "fold-after-quote" "A;P=\"\r\n a\":x" 0)
+  (v "fold-before-close" "A;P=\"a\r\n \":x" 0)
+  (v "fold-consecutive" "A:x\r\n \r\n\ty" 0)
+  (v "fold-empty-param" "A;P=\r\n ;Q=1:x" 0)
+  (v "fold-utf8-2" (o/unhex "413ac30d0a20a9") 0)
+  (v "fold-utf8-3a" (o/unhex "413ae20d0a2082ac") 0)
+  (v "fold-utf8-3b" (o/unhex "413ae2820d0a20ac") 0)
+  (v "fold-utf8-4a" (o/unhex "413af00d0a209f9982") 0)
+  (v "fold-utf8-4c" (o/unhex "413af09f990d0a2082") 0)
+  (v "fold-param-utf8" (o/unhex "413b503dc30d0a20a93a78") 0)
+  (v "fold-quoted-utf8" (o/unhex "413b503d22e20d0a2082ac223a78") 0)
+  (v "fold-lf-utf8" (o/unhex "413ac30a20a90a") 1)
+  (v "fold-name-then-bad" "A\r\n _B:x" 0)
+  (v "fold-only-value" "A:\r\n " 0)
+  (v "fold-at-end-semi" "A;P=1\r\n " 0))
+
+;; Name, parameter, value and framing refusals with their offsets.
+(def- grammar-rows () -> nil !io
+  (v "err-empty" "" 0)
+  (v "err-only-fold" "\r\n " 0)
+  (v "err-colon-start" ":x" 0)
+  (v "err-semi-start" ";P=1:x" 0)
+  (v "err-dot-start" ".A:x" 2)
+  (v "err-space-start" " A:x" 0)
+  (v "err-underscore-start" "_A:x" 0)
+  (v "err-underscore-name" "A_B:x" 0)
+  (v "err-space-name" "A B:x" 0)
+  (v "err-no-colon" "ABC" 0)
+  (v "err-semi-end" "A;" 0)
+  (v "err-param-end" "A;P" 0)
+  (v "err-param-colon" "A;P:x" 0)
+  (v "err-param-eq-end" "A;P=" 0)
+  (v "err-param-no-colon" "A;P=1" 0)
+  (v "err-eq-name" "A=1:x" 0)
+  (v "err-dot-dot" "A..B:x" 2)
+  (v "err-group-empty-name" "g.:x" 2)
+  (v "err-group-end" "g." 2)
+  (v "err-two-dots" "g.A.B:x" 2)
+  (v "err-name-high" (o/unhex "41803a78") 0)
+  (v "err-name-del" (o/unhex "417f3a78") 0)
+  (v "err-param-empty-name" "A;=1:x" 0)
+  (v "err-param-underscore" "A;_P=1:x" 0)
+  (v "err-param-mid-underscore" "A;P_1=1:x" 0)
+  (v "err-param-space" "A;P 1=1:x" 0)
+  (v "err-unquoted-quote" "A;P=a\"b:x" 0)
+  (v "err-unquoted-del" (o/unhex "413b503d617f3a78") 0)
+  (v "err-unquoted-nul" (o/unhex "413b503d61003a78") 0)
+  (v "err-unquoted-ctl" (o/unhex "413b503d611f3a78") 0)
+  (v "err-unquoted-cr" "A;P=a\rb:x" 0)
+  (v "err-unquoted-lf" "A;P=a\nb:x" 1)
+  (v "err-param-utf8-80" (o/unhex "413b503d803a78") 0)
+  (v "err-value-utf8-80" (o/unhex "413a80") 0)
+  (v "err-param-utf8-c0" (o/unhex "413b503dc0803a78") 0)
+  (v "err-value-utf8-c0" (o/unhex "413ac080") 0)
+  (v "err-param-utf8-c1" (o/unhex "413b503dc1bf3a78") 0)
+  (v "err-value-utf8-c1" (o/unhex "413ac1bf") 0)
+  (v "err-param-utf8-f5" (o/unhex "413b503df58080803a78") 0)
+  (v "err-value-utf8-f5" (o/unhex "413af5808080") 0)
+  (v "err-param-utf8-ff" (o/unhex "413b503dff3a78") 0)
+  (v "err-value-utf8-ff" (o/unhex "413aff") 0)
+  (v "err-param-utf8-over3" (o/unhex "413b503de080803a78") 0)
+  (v "err-value-utf8-over3" (o/unhex "413ae08080") 0)
+  (v "err-param-utf8-over4" (o/unhex "413b503df08080803a78") 0)
+  (v "err-value-utf8-over4" (o/unhex "413af0808080") 0)
+  (v "err-param-utf8-surr" (o/unhex "413b503deda0803a78") 0)
+  (v "err-value-utf8-surr" (o/unhex "413aeda080") 0)
+  (v "err-param-utf8-surr-hi" (o/unhex "413b503dedbfbf3a78") 0)
+  (v "err-value-utf8-surr-hi" (o/unhex "413aedbfbf") 0)
+  (v "err-param-utf8-toobig" (o/unhex "413b503df49080803a78") 0)
+  (v "err-value-utf8-toobig" (o/unhex "413af4908080") 0)
+  (v "err-param-utf8-badcont" (o/unhex "413b503de241ac3a78") 0)
+  (v "err-value-utf8-badcont" (o/unhex "413ae241ac") 0)
+  (v "err-param-utf8-badcont2" (o/unhex "413b503de282413a78") 0)
+  (v "err-value-utf8-badcont2" (o/unhex "413ae28241") 0)
+  (v "err-param-trunc-colon" (o/unhex "413b503dc33a78") 0)
+  (v "err-param-trunc-end" (o/unhex "413b503dc3") 0)
+  (v "err-quoted-unterminated" "A;P=\"abc:x" 0)
+  (v "err-quoted-end" "A;P=\"abc" 0)
+  (v "err-quoted-ctl" (o/unhex "413b503d22610162223a78") 0)
+  (v "err-quoted-del" (o/unhex "413b503d22617f62223a78") 0)
+  (v "err-quoted-cr" "A;P=\"a\rb\":x" 0)
+  (v "err-quoted-lf" "A;P=\"a\nb\":x" 1)
+  (v "err-quoted-surr" (o/unhex "413b503d22eda080223a78") 0)
+  (v "err-quoted-trunc" (o/unhex "413b503d22c3223a78") 0)
+  (v "err-quoted-junk" "A;P=\"a\"b:x" 0)
+  (v "err-quoted-eq" "A;P=\"a\"=1:x" 0)
+  (v "err-value-nul" (o/unhex "413a780079") 0)
+  (v "err-value-ctl1" (o/unhex "413a780179") 0)
+  (v "err-value-ctl31" (o/unhex "413a781f79") 0)
+  (v "err-value-del" (o/unhex "413a787f79") 0)
+  (v "err-value-trunc-end" (o/unhex "413ac3") 0)
+  (v "err-value-trunc-crlf" (o/unhex "413ac30d0a") 0)
+  (v "err-value-trunc-lf" (o/unhex "413ac30a") 1)
+  (v "err-value-trunc-fold" (o/unhex "413ac30d0a20") 0)
+  (v "err-bare-cr" "A:x\ry" 0)
+  (v "err-cr-end" "A:x\r" 0)
+  (v "err-after-crlf" "A:x\r\nB:y" 0)
+  (v "err-after-lf" "A:x\nB:y" 1))
+
+;; Name, parameter, value and framing refusals with their offsets.
+(def- grammar-rows-2 () -> nil !io
+  (v "err-extra-crlf" "A:x\r\n\r\n" 0)
+  (v "err-after-term-space" "A:x\r\n " 0)
+  (v "err-cr-cr" "A:x\r\ry" 0)
+  (v "err-name-cr" "A\rB:x" 0))
+
+;; Budgets, the 75-octet rule and which refusal comes first.
+(def- limit-rows () -> nil !io
+  (vb "ml-exact" "ABC:xy" 0 6 1024)
+  (vb "ml-short" "ABC:xy" 0 5 1024)
+  (vb "ml-zero" "A:x" 0 0 1024)
+  (vb "ml-before-grammar" (o/unhex "413a010101") 0 3 1024)
+  (vb "flags-before-ml" "A:xyz" 16 1 1024)
+  (v "flags-16" "A:x" 16)
+  (v "flags-neg" "A:x" -1)
+  (vb "ml-neg" "A:x" 0 -1 1024)
+  (vb "ml-top" "A:x" 0 1152921504606846975 1024)
+  (vb "ml-neg-top" "A:x" 0 -1152921504606846976 1024)
+  (vb "mp-zero-none" "A:x" 0 100000 0)
+  (vb "mp-zero-one" "A;P=1:x" 0 100000 0)
+  (vb "mp-one" "A;P=1:x" 0 100000 1)
+  (vb "mp-one-two" "A;P=1;Q=2:x" 0 100000 1)
+  (vb "mp-cap-before-bad" "A;P=1;_bad:x" 0 100000 1)
+  (vb "mp-1025-arg" "A:x" 0 100000 1025)
+  (vb "mp-neg" "A:x" 0 100000 -1)
+  (v "params-1024" (pline 1024) 0)
+  (v "params-1025" (pline 1025) 0)
+  (v "strict-64" (pline 64) 8)
+  (v "strict-65" (pline 65) 8)
+  (v "strict-64-dup65" (pline-dup 64) 8)
+  (v "line-75" (cat "A:" (o/rep "x" 73)) 4)
+  (v "line-76" (cat "A:" (o/rep "x" 74)) 4)
+  (v "line-76-no-flag" (cat "A:" (o/rep "x" 74)) 0)
+  (v "cont-74" (cat "A:" (o/rep "x" 73) "\r\n " (o/rep "y" 74)) 4)
+  (v "cont-75" (cat "A:" (o/rep "x" 73) "\r\n " (o/rep "y" 75)) 4)
+  (v "cont-tab-76" (cat "A:x\r\n\t" (o/rep "y" 75)) 4)
+  (v "line-75-utf8" (cat "A:" (o/rep (o/unhex "c3a9") 36) "x") 4)
+  (v "line-76-utf8" (cat "A:" (o/rep (o/unhex "c3a9") 36) "xy") 4)
+  (v "line-76-ctl-first" (cat "A:" (o/rep "x" 73) (o/unhex "01")) 4)
+  (v "line-76-before-trailing" (cat "A:" (o/rep "x" 74) "\r\nB:y") 4)
+  (v "lf-cont-75" (cat "A:" (o/rep "x" 73) "\n " (o/rep "y" 74)) 5)
+  (v "line-75-term" (cat "A:" (o/rep "x" 73) "\r\n") 4))
+
+;; Duplicate names, the scratch sort and its workspace rules.
+(def- dup-rows () -> nil !io
+  (v "dup-exact" "A;P=1;P=2:x" 8)
+  (v "dup-case" "A;TZID=1;tzid=2:x" 8)
+  (v "dup-folded" "A;P\r\n 1=1;p1=2:x" 8)
+  (v "dup-no-strict" "A;P=1;P=2:x" 0)
+  (v "dup-triple" "A;B=1;C=2;C=3;B=4:x" 8)
+  (v "dup-prefix" "A;P=1;P1=2:x" 8)
+  (v "dup-prefix2" "A;P1=1;P=2:x" 8)
+  (v "dup-bad-value-first" (o/unhex "413b503d313b503d013a78") 8)
+  (v "dup-before-ctl" (o/unhex "413b503d313b503d323a01") 8)
+  (v "dup-before-trailing" "A;P=1;P=2:x\r\nB:y" 8)
+  (scb "scratch-dup" "A;P=1;P=2:x" 8 100000 1024 2048)
+  (scb "scratch-dup-case-fold" "A;P\r\n 1=1;Q=9;p1=2:x" 8 100000 1024 2048)
+  (scb "scratch-dup-triple" "A;B=1;C=2;C=3;B=4:x" 8 100000 1024 2048)
+  (scb "scratch-dup-ctl-first" (o/unhex "413b503d313b503d323a01") 8 100000 1024 2048)
+  (scb "scratch-dup-trailing-first" "A;P=1;P=2:x\r\nB:y" 8 100000 1024 2048)
+  (scb "scratch-clean-reverse" "A;Z=1;M=2;A=3;m1=4:x" 8 100000 1024 2048)
+  (scb "scratch-65" (pline 65) 8 100000 1024 2048)
+  (scb "scratch-65-dup" (pline-dup 64) 8 100000 1024 2048)
+  (scb "scratch-1024" (pline 1024) 8 100000 1024 2048)
+  (scb "scratch-exact-room" "A;P=1;Q=2:x" 8 100000 2 4)
+  (scb "scratch-short-room" "A;P=1;Q=2:x" 8 100000 2 3)
+  (scb "scratch-mp0" "A:x" 8 100000 0 0)
+  (scb "scratch-2047" "A:x" 8 100000 1024 2047)
+  (scb "scratch-2048" "A:x" 8 100000 1024 2048)
+  (scb "scratch-ml-first" "A:xyz" 8 2 4 0)
+  (scb "scratch-no-strict" "A;P=1;P=2:x" 0 100000 4 8)
+  (scb "scratch-group-lf" "g.A;P=\"q\":x\n" 11 100000 4 8)
+  (scb "scratch-75" "A:P=1" 4 100000 4 8))
+
+;; Exact windows, short records and guarded accessors.
+(def- window-rows () -> nil !io
+  (vspan "span-whole" "A;P=1:x" 0 7 0 100000 1024)
+  (vspan "span-inner" "QQA;P=1:xZZ" 2 9 0 100000 1024)
+  (vspan "span-empty-inside" "ABCDEF" 2 2 0 100000 1024)
+  (vspan "span-empty-end" "ABCDEF" 6 6 0 100000 1024)
+  (vspan "span-reversed" "A:x" 2 1 0 100000 1024)
+  (vspan "span-past-len" "A:x" 0 4 0 100000 1024)
+  (vspan "span-neg-start" "A:x" -1 3 0 100000 1024)
+  (vspan "span-neg-end" "A:x" 0 -1 0 100000 1024)
+  (vspan "span-huge-start" "A:x" 1099511627776 1099511627776 0 100000 1024)
+  (vspan "span-top-start" "A:x" 1099511627775 1099511627775 0 100000 1024)
+  (shortv "short-meta-0" "A:P=1" 0)
+  (shortv "short-meta-1" "A:P=1" 1)
+  (shortv "short-meta-11" "A:P=1" 11)
+  (shortv "short-meta-12" "A:P=1" 12)
+  (shortv "short-meta-13" "A:P=1" 13)
+  (shortsc "short-scratch-0" "A;P=1;P=2:x" 0)
+  (shortsc "short-scratch-11" "A;P=1;P=2:x" 11)
+  (shortsc "short-scratch-12" "A;P=1;P=2:x" 12)
+  (arow "acc-valid" (list 0 10 3 4 -1 -1 2 8 9 7 1 12))
+  (arow "acc-rc-1" (list 1 10 3 4 3 4 0 6 9 9 0 15))
+  (arow "acc-rc-2" (list 2 10 3 4 -1 -1 0 6 9 9 0 0))
+  (arow "acc-rc-neg15" (list -15 7 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (arow "acc-rc-neg16" (list -16 7 3 4 -1 -1 0 6 9 9 0 16))
+  (arow "acc-huge" (list 1099511627776 1099511627775 1099511627776 -2 0 5 1024 9 10 11 16777215 15))
+  (arow "acc-flags-16" (list 0 0 0 0 0 0 0 0 0 0 0 16))
+  (arow "acc-neg-slots" (list 0 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -1))
+  (arow "acc-short" (list 0 1 2 3 4 5 6 7 8 9 10))
+  (arow "acc-long" (list 0 10 3 4 -1 -1 2 8 9 7 1 12 99 99)))
+
+;; The line cursor over streams, errors and bad positions.
+(def- stream-rows () -> nil !io
+  (srow "stream-three" "A:1\r\nB;P=2:two\r\nC:3\r\n" 0 100000 1024)
+  (srow "stream-no-final-term" "A:1\r\nB:2" 0 100000 1024)
+  (srow "stream-empty" "" 0 100000 1024)
+  (srow "stream-lf-mixed" "A:1\nB:2\r\nC:3\n" 1 100000 1024)
+  (srow "stream-error-second" (o/unhex "413a310d0a423a010d0a433a330d0a") 0 100000 1024)
+  (srow "stream-folded" "A:ab\r\n cd\r\nB;P=\"q;x\":2\r\n" 0 100000 1024)
+  (srow "stream-blank-line" "A:x\r\n\r\nB:y\r\n" 0 100000 1024)
+  (srow "stream-group" "g.A:1\r\nh.B;P=1:2\r\n" 2 100000 1024)
+  (srow "stream-same-param" "A;P=1:x\r\nB;P=2:y\r\n" 8 100000 1024)
+  (srow "stream-ml-whole" "A:1\r\nB:2\r\n" 0 9 1024)
+  (srow "stream-ml-exact" "A:1\r\nB:2\r\n" 0 10 1024)
+  (srow "stream-mp" "A;P=1;Q=2:x\r\n" 0 100000 1)
+  (srow "stream-75" "A:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nB:y" 4 100000 1024)
+  (srow "stream-one" "A:x" 0 100000 1024)
+  (srow "stream-leading-fold" "\r\n A:1\r\nB:2\r\n" 0 100000 1024)
+  (lone "line-pos-before" "QQA:x" 2 5 1 0 100000 1024 14)
+  (lone "line-pos-past" "QQA:x" 2 5 6 0 100000 1024 14)
+  (lone "line-pos-neg" "A:x" 0 3 -1 0 100000 1024 14)
+  (lone "line-pos-end" "QQA:x" 2 5 5 0 100000 1024 14)
+  (lone "line-short-meta" "A:x" 0 3 0 0 100000 1024 11)
+  (lone "line-meta-12" "A:x" 0 3 0 0 100000 1024 12)
+  (lone "line-bad-flags" "A:x" 0 3 0 16 100000 1024 14))
+
+;; The parameter cursor, its spans and its refusals.
+(def- param-rows () -> nil !io
+  (prow "params-walk" "A;P=1,2,\"q;x\";Q=;R=z:value" 1 20 0 1024)
+  (prow "params-walk-past-colon" "A;P=1,2,\"q;x\";Q=;R=z:value" 1 26 0 1024)
+  (prow "params-none-colon" "A:value" 1 1 0 1024)
+  (prow "params-none-value" "A:value" 1 7 0 1024)
+  (prow "params-fold-spans" "A;P=\r\n ;Q=1\r\n ;R=\r\n 2:x" 1 23 0 1024)
+  (prow "params-empties" "A;P=,,;Q=\"\",a:x" 1 15 0 1024)
+  (prow "params-folded-name" "A;P\r\n 1=a\r\n b,Q=2:x" 1 19 0 1024)
+  (prow "params-mp0" "A;P=1:x" 1 7 0 0)
+  (prow "params-bad-value" (o/unhex "413b503d013a78") 1 7 0 1024)
+  (prow "params-quoted-late" "A;P=a,b,\"c;d\":x" 1 15 0 1024)
+  (prow "params-values-262143" (cat "A;P=" (o/rep "," 262142) "b:x") 1 262149 0 1024)
+  (prow "params-values-saturated" (cat "A;P=" (o/rep "," 262143) "b:x") 1 262150 0 1024)
+  (pone "param-not-semi" "A;P=1:x" 1 7 2 0 1024 10)
+  (pone "param-colon" "A;P=1:x" 1 7 5 0 1024 10)
+  (pone "param-folds-to-end" "A;\r\n " 1 5 2 0 1024 10)
+  (pone "param-bad-flags" "A;P=1:x" 1 7 1 16 1024 10)
+  (pone "param-mp-1025" "A;P=1:x" 1 7 1 0 1025 10)
+  (pone "param-reversed" "A;P=1:x" 5 1 5 0 1024 10)
+  (pone "param-pe-past" "A;P=1:x" 1 99 1 0 1024 10)
+  (pone "param-pos-before" "A;P=1:x" 1 7 0 0 1024 10)
+  (pone "param-pos-past" "A;P=1:x" 1 7 8 0 1024 10)
+  (pone "param-neg" "A;P=1:x" -1 7 1 0 1024 10)
+  (pone "param-short-meta" "A;P=1:x" 1 7 1 0 1024 7)
+  (pone "param-meta-8" "A;P=1:x" 1 7 1 0 1024 8)
+  (pone "param-bad-name" "A;_P=1:x" 1 8 1 0 1024 10)
+  (pone "param-no-eq" "A;P:x" 1 5 1 0 1024 10)
+  (pone "param-pe-cuts-value" "A;P=abcdef:x" 1 6 1 0 1024 10)
+  (pone "param-pe-cuts-quote" "A;P=\"abcdef\":x" 1 8 1 0 1024 10))
+
+;; Unfolding, refolding at codepoint boundaries and destination room.
+(def- emit-rows () -> nil !io
+  (erow "emit-simple" "SUMMARY:Hello" 0 100000 1024 13 0)
+  (erow "emit-simple-short" "SUMMARY:Hello" 0 100000 1024 12 0)
+  (erow "emit-wp" "SUMMARY:Hello" 0 100000 1024 16 3)
+  (erow "emit-wp-short" "SUMMARY:Hello" 0 100000 1024 15 3)
+  (erow "emit-folded-input" "A:ab\r\n cd\r\n" 0 100000 1024 7 0)
+  (erow "emit-leading-fold" "\r\n A:x\r\n" 0 100000 1024 3 0)
+  (erow "emit-lf-input" "A:ab\n cd\n" 1 100000 1024 7 0)
+  (erow "emit-75" (cat "A:" (o/rep "x" 73)) 0 100000 1024 75 0)
+  (erow "emit-76-exact" (cat "A:" (o/rep "x" 74)) 0 100000 1024 79 0)
+  (erow "emit-76-short" (cat "A:" (o/rep "x" 74)) 0 100000 1024 78 0)
+  (erow "emit-76-unfold-room" (cat "A:" (o/rep "x" 74)) 0 100000 1024 76 0)
+  (erow "emit-149" (cat "A:" (o/rep "x" 147)) 0 100000 1024 152 0)
+  (erow "emit-150" (cat "A:" (o/rep "x" 148)) 0 100000 1024 156 0)
+  (erow "emit-cp-73" (cat "A:" (o/rep "x" 71) (o/unhex "c3a9")) 0 100000 1024 75 0)
+  (erow "emit-cp-74" (cat "A:" (o/rep "x" 72) (o/unhex "c3a9")) 0 100000 1024 79 0)
+  (erow "emit-emoji-71" (cat "A:" (o/rep "x" 69) (o/unhex "f09f9982")) 0 100000 1024 75 0)
+  (erow "emit-emoji-72" (cat "A:" (o/rep "x" 70) (o/unhex "f09f9982")) 0 100000 1024 79 0)
+  (erow "emit-cp-split-input" (cat "A:" (o/rep "x" 72) (o/unhex "c30d0a20a9") "y") 0 100000 1024 82 0)
+  (erow "emit-refold" (cat "A:ab\r\n " (o/rep "x" 80)) 0 100000 1024 90 0)
+  (erow "emit-quoted-long" (cat "A;P=\"" (o/rep "q" 80) "\":x") 0 100000 1024 92 0)
+  (erow "emit-empty" "A:" 0 100000 1024 2 0)
+  (erow "emit-group" "g.A;P=1:x\r\n" 2 100000 1024 9 0)
+  (erow "emit-zero-dst" "A:x" 0 100000 1024 0 0)
+  (erow "emit-wp-end" "A:x" 0 100000 1024 3 3)
+  (erow "emit-error-untouched" (o/unhex "413a01") 0 100000 1024 10 0)
+  (erow "emit-trailing-untouched" "A:x\r\nB:y" 0 100000 1024 10 0)
+  (erow "emit-ml-untouched" "A:xyz" 0 2 1024 10 0)
+  (erow "emit-75-flag-untouched" (cat "A:" (o/rep "x" 74)) 4 100000 1024 90 0)
+  (echeck "check-wp-past" "A:x" 0 100000 1024 3 4)
+  (echeck "check-neg-dlen" "A:x" 0 100000 1024 -1 0)
+  (echeck "check-neg-wp" "A:x" 0 100000 1024 10 -1)
+  (echeck "check-dlen-top" "A:x" 0 100000 1024 1152921504606846975 0)
+  (echeck "check-dlen-neg-top" "A:x" 0 100000 1024 -1152921504606846976 0)
+  (echeck "check-zero-before-grammar" (o/unhex "413a01") 0 100000 1024 0 0)
+  (echeck "check-mp0" "A;P=1:x" 0 100000 0 20 0))
+
+;; Each diagnostic message by its exact bytes.
+(def- message-rows () -> nil !io
+  (rcrow "msg--16" -16)
+  (rcrow "msg--15" -15)
+  (rcrow "msg--14" -14)
+  (rcrow "msg--13" -13)
+  (rcrow "msg--12" -12)
+  (rcrow "msg--11" -11)
+  (rcrow "msg--10" -10)
+  (rcrow "msg--9" -9)
+  (rcrow "msg--8" -8)
+  (rcrow "msg--7" -7)
+  (rcrow "msg--6" -6)
+  (rcrow "msg--5" -5)
+  (rcrow "msg--4" -4)
+  (rcrow "msg--3" -3)
+  (rcrow "msg--2" -2)
+  (rcrow "msg--1" -1)
+  (rcrow "msg-0" 0)
+  (rcrow "msg-1" 1)
+  (rcrow "msg-2" 2)
+  (rcrow "msg-100" 100))
+
+;; Entry point that prints each iCalendar data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (basic-rows)
+    (fold-rows)
+    (grammar-rows)
+    (grammar-rows-2)
+    (limit-rows)
+    (dup-rows)
+    (window-rows)
+    (stream-rows)
+    (param-rows)
+    (emit-rows)
+    (message-rows)
+    (print "complete")
+    0))
