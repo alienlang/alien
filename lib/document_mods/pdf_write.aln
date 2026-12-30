@@ -200,9 +200,10 @@
                             i size (writer-y w) (writer-leading w) (wdoc-with-bt-tf (writer-doc w) (fmt-bt-tf i size)))))))
   ;; The 256 code widths (1/1000 em) of a standard font index.
   (def font-width-table ((i i64) (w Writer)) -> i64-vec (at (wcfg-widths (w-cfg w)) (if (and (fx>= i 0) (fx< i 14)) i 4)))
-  ;; Converts UTF-8 text to the byte encoding of a font: WinAnsi for the 12 Latin fonts, Latin-1 code points as raw codes for Symbol and ZapfDingbats.
+  ;; Converts UTF-8 text to the byte encoding of a font: WinAnsi for the 12 Latin fonts and out-of-range indices
+  ;; (matching font-width-table's Helvetica fallback), Latin-1 code points as raw codes for Symbol and ZapfDingbats.
   (def winansi ((font i64) (s str)) -> str
-    (cond ((fx< font 12) (pe/utf8-to-winansi s))
+    (cond ((or (fx< font 12) (fx>= font 14)) (pe/utf8-to-winansi s))
           ((fx= (bytes-find-non-ascii s 0) (len s)) s)
           (t (strbuf-to-str (raw-codes s 0 (strbuf-new (len s)))))))
   ;; Code points below 256 as bytes ('?' otherwise).
