@@ -13,7 +13,8 @@
     V3Spec make-v3spec v3spec-ipv6 v3spec-tcp-srvs v3spec-vault-v2
     v3spec-clip-doms v3spec-store-doms v3spec-media-slots v3spec-anchor-mode v3spec-anchor-digest
     v3-parse-spec v3-audit-inventory v3-canonical-spec v3-spec-digest-hex
-    v3-tcp-srv-dom-p v3-tcp-srv-doms-lean v3-manifest-cert-thms)
+    v3-tcp-srv-dom-p v3-tcp-srv-doms-lean v3-manifest-cert-thms v3-row-count v3-net-witness-defs
+    v3-row-idx-pf v3-net-str-chunks v3-fs-within-p v3-ui-within-p v3-dev-within-p v3-ks-within-p)
 
   (import result :as res)
   (import str :as s)
@@ -527,20 +528,40 @@
     (cat "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 " (str v6-en) " " (str d)
          " 16777232 1 " (str fm) " " (str rfb) " " (str bz) " 0 0 " (str ml) " 0 0 0 0 = true"))
 
-  ;; Tail-recursive builder for Lean Root 35 BIND conjuncts (O(1) stack on Wasm32).
-  (def- srv-cert-conj-loop ((v6-en i64) (rs (list (list i64))) (acc (list str))) -> str
+  ;; Collect Lean Root 35 BIND conjunct terms in sorted order (tail-recursive, O(1) stack on Wasm32).
+  (def- srv-cert-terms ((v6-en i64) (rs (list (list i64))) (acc (list str))) -> (list str)
     (if (null rs)
-      (if (null acc) "True" (string-join (reverse acc) " /\\\n    "))
-      (let* ((r (car rs)) (d (nth-i r 0)) (fm (nth-i r 1)) (bz (nth-i r 2)) (ml (nth-i r 3))
-             (term (cond
-                     ((fx= fm 3) (cat (srv-cert-term v6-en d fm 1 bz ml) " /\\\n    " (srv-cert-term v6-en d fm 2 bz ml)))
-                     ((not (fx= (fxand fm 1) 0)) (srv-cert-term v6-en d fm 1 bz ml))
-                     (t (srv-cert-term v6-en d fm 2 bz ml)))))
-        (srv-cert-conj-loop v6-en (cdr rs) (cons term acc)))))
+      (reverse acc)
+      (let* ((r (car rs)) (d (nth-i r 0)) (fm (nth-i r 1)) (bz (nth-i r 2)) (ml (nth-i r 3)))
+        (cond
+          ((fx= fm 3)
+           (srv-cert-terms v6-en (cdr rs)
+                           (cons (srv-cert-term v6-en d fm 2 bz ml) (cons (srv-cert-term v6-en d fm 1 bz ml) acc))))
+          ((not (fx= (fxand fm 1) 0))
+           (srv-cert-terms v6-en (cdr rs) (cons (srv-cert-term v6-en d fm 1 bz ml) acc)))
+          (t (srv-cert-terms v6-en (cdr rs) (cons (srv-cert-term v6-en d fm 2 bz ml) acc)))))))
 
-  ;; Lean conjuncts verifying every declared tcp-srv-cap row clears Root 35 BIND (op=1) for every enabled family bit.
-  (def- srv-cert-conj ((v6-en i64) (rs (list (list i64)))) -> str
-    (srv-cert-conj-loop v6-en rs nil))
+  ;; First n elements of xs.
+  (def- take-s ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-s (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drop first n elements of xs.
+  (def- drop-s ((xs (list str)) (n i64)) -> (list str)
+    (if (or (fx<= n 0) (null xs)) xs (drop-s (cdr xs) (fx- n 1))))
+
+  ;; Balanced binary conjunction of non-empty term list (O(log N) AST depth for Lean elaboration).
+  (def- bal-conj ((xs (list str)) (n i64)) -> str
+    (if (fx<= n 1)
+      (car xs)
+      (let ((m (fx/ n 2)))
+        (cat "(" (bal-conj (take-s xs m nil) m) " /\\\n    " (bal-conj (drop-s xs m) (fx- n m)) ")"))))
+
+  ;; Matching balanced binary And.intro proof tree (O(log N) depth, each leaf proved independently by decide).
+  (def- bal-decide ((n i64)) -> str
+    (if (fx<= n 1)
+      "(by decide)"
+      (let ((m (fx/ n 2)))
+        (cat "And.intro (" (bal-decide m) ") (" (bal-decide (fx- n m)) ")"))))
 
   ;; Emit deterministic Lean 4 V3 theorems for a manifest-mode AOSW3 certificate using the whole-manifest aosw3_digest.
   ;; Fails closed on non-hex digests or out-of-range anchor modes so callers cannot inject raw Lean tokens.
@@ -548,7 +569,11 @@
     (let* ((am (v3spec-anchor-mode sp))
            (ad (v3spec-anchor-digest sp))
            (v6-en (nth-i (v3spec-ipv6 sp) 0))
-           (srvs (sort-srvs (v3spec-tcp-srvs sp) nil)))
+           (srvs (sort-srvs (v3spec-tcp-srvs sp) nil))
+           (terms (srv-cert-terms v6-en srvs nil))
+           (nterms (len terms))
+           (srv-stmt (if (fx= nterms 0) "True" (bal-conj terms nterms)))
+           (srv-pf (if (fx<= nterms 1) "by\n  decide" (bal-decide nterms))))
       (if (or (not (nonzero-hex64-p whole-dig3))
               (not (in-p am 0 2))
               (and (not (equal ad "")) (not (nonzero-hex64-p ad))))
@@ -559,4 +584,235 @@
              "theorem wos_v3_digest_and_anchor_pinned :\n"
              "    aosw3Digest = \"" whole-dig3 "\" /\\ aosw3AnchorMode = " (str am)
              " /\\ aosw3AnchorDigest = \"" ad "\" /\\ aosw3AnchorDigest.length = " (str (len ad)) " := by\n  decide\n\n"
-             "theorem wos_v3_tcp_srv_policy_sound :\n    " (srv-cert-conj v6-en srvs) " := by\n  decide\n\n")))))
+             "theorem wos_v3_tcp_srv_policy_sound :\n    " srv-stmt " :=\n  " srv-pf "\n\n"))))
+
+  ;; Total V3 extension grant/table rows counted toward the manifest 512-row scale bound.
+  (def v3-row-count ((sp V3Spec)) -> i64
+    (fx+ (len (v3spec-tcp-srvs sp)) (fx+ (len (v3spec-clip-doms sp)) (len (v3spec-store-doms sp)))))
+
+  ;; Private O(N) witness helpers (part 1: getFast + V1/V2 net witness lemmas).
+  (def- v3-net-witness-core () -> str
+    (cat "private def drop8 {A : Type} : List A -> List A\n"
+         "  | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: tl => tl\n"
+         "  | _ => []\n\n"
+         "private theorem drop8_eq {A : Type} : forall xs : List A, drop8 xs = xs.drop 8\n"
+         "  | [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] | [_, _, _, _, _] | [_, _, _, _, _, _] | [_, _, _, _, _, _, _]\n"
+         "  | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ :: _ => rfl\n\n"
+         "private def drop64 {A : Type} (xs : List A) : List A :=\n"
+         "  drop8 (drop8 (drop8 (drop8 (drop8 (drop8 (drop8 (drop8 xs)))))))\n\n"
+         "private theorem drop64_eq {A : Type} (xs : List A) : drop64 xs = xs.drop 64 := by\n"
+         "  simp only [drop64, drop8_eq, List.drop_drop]\n\n"
+         "private def getFast {A : Type} : Nat -> List A -> Nat -> Option A\n"
+         "  | 0, xs, j => if j >= 8 then (drop8 xs)[j - 8]? else xs[j]?\n"
+         "  | f + 1, xs, j => if j >= 64 then getFast f (drop64 xs) (j - 64) else if j >= 8 then getFast f (drop8 xs) (j - 8) else xs[j]?\n\n"
+         "private theorem getFast_eq {A : Type} (f : Nat) (xs : List A) (j : Nat) : getFast f xs j = xs[j]? := by\n"
+         "  induction f generalizing xs j with\n"
+         "  | zero =>\n"
+         "    simp only [getFast]\n"
+         "    split\n"
+         "    . rename_i h; rw [drop8_eq, List.getElem?_drop]; congr 1; omega\n"
+         "    . rfl\n"
+         "  | succ f ih =>\n"
+         "    simp only [getFast]\n"
+         "    split\n"
+         "    . rename_i h; rw [ih, drop64_eq, List.getElem?_drop]; congr 1; omega\n"
+         "    . split\n"
+         "      . rename_i h; rw [ih, drop8_eq, List.getElem?_drop]; congr 1; omega\n"
+         "      . rfl\n\n"
+         "private theorem str_beq_self (s : String) : (s == s) = true := by simp\n\n"
+         "private def netNumOk (c : WosNetCap) (k : WosNetCeil) : Bool :=\n"
+         "  k.dom == c.dom &&\n"
+         "  os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls\n"
+         "    c.meta_mask c.pmin c.pmax c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls\n"
+         "    k.meta_mask k.pmin k.pmax k.conns k.redir k.req k.resp k.flow\n\n"
+         "private def netCeilPair (ks : List WosNetCeil) (j : Nat) : Prod String String :=\n"
+         "  match getFast 16 ks j with\n"
+         "  | some k => (k.host, k.path)\n"
+         "  | none => (\"\", \"\")\n\n"
+         "private def netCheckNum (ks : List WosNetCeil) (cs : List WosNetCap) (js : List Nat) : Bool :=\n"
+         "  match cs, js with\n"
+         "  | [], [] => true\n"
+         "  | c :: cs', j :: js' =>\n"
+         "    match ks[j]? with\n"
+         "    | some k => netNumOk c k && netCheckNum ks cs' js'\n"
+         "    | none => false\n"
+         "  | _, _ => false\n\n"
+         "private theorem netStrSplit {ks : List WosNetCeil} {cs : List WosNetCap} {js : List Nat} (k : Nat)\n"
+         "    (h1 : (cs.take k).map (fun c => (c.host, c.path)) = (js.take k).map (netCeilPair ks))\n"
+         "    (h2 : (cs.drop k).map (fun c => (c.host, c.path)) = (js.drop k).map (netCeilPair ks)) :\n"
+         "    cs.map (fun c => (c.host, c.path)) = js.map (netCeilPair ks) := by\n"
+         "  rw [Eq.symm (List.take_append_drop k cs), Eq.symm (List.take_append_drop k js), List.map_append, List.map_append, h1, h2]\n\n"
+         "private theorem net_all_of_idxs (ks : List WosNetCeil) (cs : List WosNetCap) (js : List Nat)\n"
+         "    (hstr : cs.map (fun c => (c.host, c.path)) = js.map (netCeilPair ks))\n"
+         "    (hnum : netCheckNum ks cs js = true) :\n"
+         "    (cs.all fun c => ks.any fun k => k.dom == c.dom && k.host == c.host &&\n"
+         "      k.path == c.path && os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls\n"
+         "        c.meta_mask c.pmin c.pmax c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls\n"
+         "        k.meta_mask k.pmin k.pmax k.conns k.redir k.req k.resp k.flow) = true := by\n"
+         "  induction cs generalizing js with\n"
+         "  | nil => rfl\n"
+         "  | cons c cs ih =>\n"
+         "    cases js with\n"
+         "    | nil => simp [netCheckNum] at hnum\n"
+         "    | cons j js =>\n"
+         "      simp only [List.map_cons, List.cons.injEq] at hstr\n"
+         "      cases hstr with\n"
+         "      | intro hpair hrest =>\n"
+         "        simp only [netCheckNum] at hnum\n"
+         "        cases hget : ks[j]? with\n"
+         "        | none => simp [hget] at hnum\n"
+         "        | some k =>\n"
+         "          simp only [hget, Bool.and_eq_true] at hnum\n"
+         "          cases hnum with\n"
+         "          | intro hn hnum' =>\n"
+         "            simp only [netCeilPair, getFast_eq, hget, Prod.mk.injEq] at hpair\n"
+         "            cases hpair with\n"
+         "            | intro hh hp =>\n"
+         "              simp only [List.all_cons, Bool.and_eq_true]\n"
+         "              refine And.intro (List.any_eq_true.mpr (Exists.intro k (And.intro (List.mem_of_getElem? hget) ?_))) (ih js hrest hnum')\n"
+         "              simp only [netNumOk, Bool.and_eq_true] at hn\n"
+         "              rw [Eq.symm hh, Eq.symm hp, str_beq_self, str_beq_self, hn.1, hn.2]\n"
+         "              rfl\n\n"))
+
+  ;; Private O(N) witness helpers (part 2: V3 net + generic non-net indexed witness lemmas).
+  (def- v3-net-witness-ext () -> str
+    (cat "private def netCapPairV3 (c : WosNetCap) (oj : Option Nat) : Prod String String :=\n"
+         "  match oj with\n"
+         "  | some _ => (c.host, c.path)\n"
+         "  | none => (\"\", \"\")\n\n"
+         "private def netCeilPairV3 (ks : List WosNetCeil) (oj : Option Nat) : Prod String String :=\n"
+         "  match oj with\n"
+         "  | some j => netCeilPair ks j\n"
+         "  | none => (\"\", \"\")\n\n"
+         "private def netCheckNumV3 (srvDoms : List Int) (ks : List WosNetCeil) (cs : List WosNetCap) (js : List (Option Nat)) : Bool :=\n"
+         "  match cs, js with\n"
+         "  | [], [] => true\n"
+         "  | c :: cs', none :: js' => (c.kind == 1 && srvDoms.contains c.dom) && netCheckNumV3 srvDoms ks cs' js'\n"
+         "  | c :: cs', some j :: js' =>\n"
+         "    match ks[j]? with\n"
+         "    | some k => netNumOk c k && netCheckNumV3 srvDoms ks cs' js'\n"
+         "    | none => false\n"
+         "  | _, _ => false\n\n"
+         "private theorem netStrSplitV3 {ks : List WosNetCeil} {cs : List WosNetCap} {js : List (Option Nat)} (k : Nat)\n"
+         "    (hlen : (cs.take k).length = (js.take k).length)\n"
+         "    (h1 : List.zipWith netCapPairV3 (cs.take k) (js.take k) = (js.take k).map (netCeilPairV3 ks))\n"
+         "    (h2 : List.zipWith netCapPairV3 (cs.drop k) (js.drop k) = (js.drop k).map (netCeilPairV3 ks)) :\n"
+         "    List.zipWith netCapPairV3 cs js = js.map (netCeilPairV3 ks) := by\n"
+         "  rw [Eq.symm (List.take_append_drop k cs), Eq.symm (List.take_append_drop k js), List.map_append, List.zipWith_append hlen, h1, h2]\n\n"
+         "private theorem net_all_of_idxs_v3 (srvDoms : List Int) (ks : List WosNetCeil) (cs : List WosNetCap) (js : List (Option Nat))\n"
+         "    (hstr : List.zipWith netCapPairV3 cs js = js.map (netCeilPairV3 ks))\n"
+         "    (hnum : netCheckNumV3 srvDoms ks cs js = true) :\n"
+         "    (cs.all fun c => if c.kind == 1 && srvDoms.contains c.dom then true else ks.any fun k => k.dom == c.dom && k.host == c.host &&\n"
+         "      k.path == c.path && os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls\n"
+         "        c.meta_mask c.pmin c.pmax c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls\n"
+         "        k.meta_mask k.pmin k.pmax k.conns k.redir k.req k.resp k.flow) = true := by\n"
+         "  induction cs generalizing js with\n"
+         "  | nil => rfl\n"
+         "  | cons c cs ih =>\n"
+         "    cases js with\n"
+         "    | nil => simp [netCheckNumV3] at hnum\n"
+         "    | cons oj js =>\n"
+         "      simp only [List.zipWith_cons_cons, List.map_cons, List.cons.injEq] at hstr\n"
+         "      cases hstr with\n"
+         "      | intro hpair hrest =>\n"
+         "        cases oj with\n"
+         "        | none =>\n"
+         "          simp only [netCheckNumV3] at hnum\n"
+         "          rw [Bool.and_eq_true] at hnum\n"
+         "          rw [List.all_cons, Bool.and_eq_true]\n"
+         "          exact And.intro (by simp only [hnum.1, ite_true]) (ih js hrest hnum.2)\n"
+         "        | some j =>\n"
+         "          simp only [netCheckNumV3] at hnum\n"
+         "          cases hget : ks[j]? with\n"
+         "          | none => simp [hget] at hnum\n"
+         "          | some k =>\n"
+         "            simp only [hget] at hnum\n"
+         "            rw [Bool.and_eq_true] at hnum\n"
+         "            cases hnum with\n"
+         "            | intro hn hnum' =>\n"
+         "              simp only [netCapPairV3, netCeilPairV3, netCeilPair, getFast_eq, hget, Prod.mk.injEq] at hpair\n"
+         "              cases hpair with\n"
+         "              | intro hh hp =>\n"
+         "                rw [List.all_cons, Bool.and_eq_true]\n"
+         "                refine And.intro ?_ (ih js hrest hnum')\n"
+         "                by_cases hsrv : (c.kind == 1 && srvDoms.contains c.dom) = true\n"
+         "                . simp only [hsrv, ite_true]\n"
+         "                . simp only [hsrv]\n"
+         "                  refine List.any_eq_true.mpr (Exists.intro k (And.intro (List.mem_of_getElem? hget) ?_))\n"
+         "                  simp only [netNumOk, Bool.and_eq_true] at hn\n"
+         "                  rw [Eq.symm hh, Eq.symm hp, str_beq_self, str_beq_self, hn.1, hn.2]\n"
+         "                  rfl\n\n"
+         "private def checkIdxs {A B : Type} (p : A -> B -> Bool) (bs : List B) : List A -> List Nat -> Bool\n"
+         "  | [], [] => true\n"
+         "  | a :: as, j :: js =>\n"
+         "    match getFast 16 bs j with\n"
+         "    | some b => p a b && checkIdxs p bs as js\n"
+         "    | none => false\n"
+         "  | _, _ => false\n\n"
+         "private theorem all_any_of_idxs {A B : Type} (p : A -> B -> Bool) (bs : List B) (as : List A) (js : List Nat)\n"
+         "    (h : checkIdxs p bs as js = true) :\n"
+         "    (as.all fun a => bs.any fun b => p a b) = true := by\n"
+         "  induction as generalizing js with\n"
+         "  | nil => rfl\n"
+         "  | cons a as ih =>\n"
+         "    cases js with\n"
+         "    | nil => simp [checkIdxs] at h\n"
+         "    | cons j js =>\n"
+         "      simp only [checkIdxs] at h\n"
+         "      cases hget : getFast 16 bs j with\n"
+         "      | none => simp [hget] at h\n"
+         "      | some b =>\n"
+         "        simp only [hget, Bool.and_eq_true] at h\n"
+         "        rw [getFast_eq] at hget\n"
+         "        simp only [List.all_cons, Bool.and_eq_true]\n"
+         "        exact And.intro (List.any_eq_true.mpr (Exists.intro b (And.intro (List.mem_of_getElem? hget) h.1))) (ih js h.2)\n\n"))
+
+  ;; Combined private O(N) manifest-mode indexed witness helpers.
+  (def v3-net-witness-defs () -> str
+    (cat (v3-net-witness-core) (v3-net-witness-ext)))
+
+  ;; First index in ks satisfying (ok-p c k), or -1.
+  (def- v3-find-row-idx ((c (list i64)) (ks (list (list i64))) (ok-p (fn ((list i64) (list i64)) bool)) (i i64)) -> i64
+    (cond ((null ks) -1) ((funcall ok-p c (car ks)) i) (t (v3-find-row-idx c (cdr ks) ok-p (fx+ i 1)))))
+
+  ;; Witness ceiling indices for one domain's sorted cap rows against its sorted ceiling rows at offset off.
+  (def- v3-dom-row-idxs ((cs (list (list i64))) (ks (list (list i64))) (ok-p (fn ((list i64) (list i64)) bool))
+                          (off i64) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc)
+      (let ((idx (v3-find-row-idx (car cs) ks ok-p 0)))
+        (v3-dom-row-idxs (cdr cs) ks ok-p off (cons (str (if (fx< idx 0) 0 (fx+ off idx))) acc)))))
+
+  ;; Witness indices across ordered (caps . ceils) domain groups.
+  (def- v3-rows-idxs-loop ((gs (list (pair (list (list i64)) (list (list i64)))))
+                           (ok-p (fn ((list i64) (list i64)) bool)) (off i64) (acc (list str))) -> (list str)
+    (if (null gs) acc
+      (let* ((cs (car (car gs))) (ks (cdr (car gs))))
+        (v3-rows-idxs-loop (cdr gs) ok-p (fx+ off (len ks)) (append acc (v3-dom-row-idxs cs ks ok-p off nil))))))
+
+  ;; Lean Nat-list literal of matching ceiling indices for ordered (sorted-caps . sorted-ceils) groups.
+  (def- v3-rows-idxs ((gs (list (pair (list (list i64)) (list (list i64)))))
+                      (ok-p (fn ((list i64) (list i64)) bool))) -> str
+    (cat "[" (string-join (v3-rows-idxs-loop gs ok-p 0 nil) ", ") "]"))
+
+  ;; Indexed witness proof term for a non-net cap table in manifest mode (decide +kernel in canonical mode).
+  (def v3-row-idx-pf ((man-p bool) (cn str) (kn str) (gs (list (pair (list (list i64)) (list (list i64)))))
+                      (ok-p (fn ((list i64) (list i64)) bool))) -> str
+    (if man-p (cat "all_any_of_idxs _ " kn " " cn " " (v3-rows-idxs gs ok-p) " (by decide +kernel)") "by decide +kernel"))
+
+  ;; Chunked 32-row rfl proof tree for net host/path witness equality.
+  (def v3-net-str-chunks ((n i64) (v3-p bool)) -> str
+    (cond ((fx<= n 32) "rfl") (v3-p (cat "(netStrSplitV3 32 rfl rfl " (v3-net-str-chunks (fx- n 32) t) ")"))
+          (t (cat "(netStrSplit 32 rfl " (v3-net-str-chunks (fx- n 32) nil) ")"))))
+
+  ;; Within-ceiling row predicates for witness index discovery (mirroring cert-global-thms).
+  (def v3-fs-within-p ((c (list i64)) (k (list i64))) -> bool
+    (wc/os-wc-fs-within-p (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) (at c 7)
+                          (at k 0) (at k 1) (at k 2) (at k 3) (at k 4) (at k 5) (at k 6)))
+  (def v3-ui-within-p ((c (list i64)) (k (list i64))) -> bool
+    (wc/os-wc-ui-within-p (at c 1) (at c 2) (at k 0) (at k 1) (at k 2) (at k 3)))
+  (def v3-dev-within-p ((c (list i64)) (k (list i64))) -> bool
+    (wc/os-wc-dev-within-p (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6)
+                           (at k 0) (at k 1) (at k 2) (at k 3) (at k 4) (at k 5)))
+  (def v3-ks-within-p ((c (list i64)) (k (list i64))) -> bool
+    (fx= (fxand (at c 2) (at k 0)) (at c 2)))
+)

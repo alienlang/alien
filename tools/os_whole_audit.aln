@@ -398,8 +398,9 @@
          (checks
            (list (cons (and (id-p (app-dom a)) (in-p (app-tc a) 1 8) (in-p (app-untr a) 0 1) (in-p (app-holder a) 0 4))
                        "identity fields out of range")
-                 (cons (and (print-p (app-name a) 0) (net-strs-ok (append (app-netceil a) (app-netcap a))))
-                       "string field outside printable ASCII") (cons (uirow-ok (app-uirow a)) "ui-row out of range")
+                 (cons (and (print-p (app-name a) 0) (fx<= (len (app-name a)) 128)
+                            (net-strs-ok (append (app-netceil a) (app-netcap a))))
+                       "string field outside printable ASCII or size limit") (cons (uirow-ok (app-uirow a)) "ui-row out of range")
                  (cons (launch-ok (app-launch a)) "launch row out of range")
                  (cons (all-rows fs-ceil-ok (app-fsceil a)) "fs ceiling out of range")
                  (cons (net-rows-ok (app-netceil a) nil) "net ceiling out of range")
@@ -436,15 +437,32 @@
 (def- net-rows-ok ((rs (list NetRow)) (cap-p bool)) -> bool (or (null rs)
       (and (if cap-p (net-cap-ok (car rs)) (net-fields-ok 0 (netrow-v (car rs)))) (net-rows-ok (cdr rs) cap-p))))
 
-;; Every host and path string of rs is printable ASCII.
+;; Every host and path string of rs is printable ASCII within the OS/certificate bounds (host <= 253, path <= 256).
 (def- net-strs-ok ((rs (list NetRow))) -> bool
-  (or (null rs) (and (print-p (netrow-host (car rs)) 0) (print-p (netrow-path (car rs)) 0) (net-strs-ok (cdr rs)))))
+  (or (null rs)
+      (and (print-p (netrow-host (car rs)) 0) (print-p (netrow-path (car rs)) 0)
+           (fx<= (len (netrow-host (car rs))) 253) (fx<= (len (netrow-path (car rs))) 256)
+           (net-strs-ok (cdr rs)))))
+
+;; Total capability and ceiling rows of one app, all apps, all principals, and whole manifest (V1+V2+V3).
+(def- app-row-count ((a App)) -> i64
+  (fx+ (fx+ (len (app-fscap a)) (len (app-fsceil a)))
+       (fx+ (fx+ (len (app-netcap a)) (len (app-netceil a)))
+            (fx+ (fx+ (len (app-uicap a)) (len (app-uiceil a)))
+                 (fx+ (fx+ (len (app-devcap a)) (len (app-devceil a))) (fx+ (len (app-kscap a)) (len (app-ksceil a))))))))
+(def- apps-row-count ((as (list App)) (acc i64)) -> i64 (if (null as) acc (apps-row-count (cdr as) (fx+ acc (app-row-count (car as))))))
+(def- prins-row-count ((ps (list Prin)) (acc i64)) -> i64 (if (null ps) acc (prins-row-count (cdr ps) (fx+ acc (fx+ (len (prin-caps (car ps))) (len (prin-ceils (car ps))))))))
+(def- man-row-count ((m Man)) -> i64
+  (let* ((sp2 (man-v2 m)) (sp3 (man-v3 m))
+         (c2 (if (null sp2) 0 (fx+ (len (v2/v2spec-wl-caps sp2)) (fx+ (len (v2/v2spec-vlt-caps sp2)) (len (v2/v2spec-wl-drivers sp2))))))
+         (c3 (if (null sp3) 0 (v3/v3-row-count sp3))))
+    (fx+ (apps-row-count (man-apps m) 0) (fx+ (prins-row-count (man-prins m) 0) (fx+ c2 c3)))))
 
 ;; The id fields of net cap rows as one-element rows.
 (def- net-ids ((rs (list NetRow)) (acc (list (list i64)))) -> (list (list i64))
   (if (null rs) acc (net-ids (cdr rs) (cons (list (car (netrow-v (car rs)))) acc))))
 
-;; Item 1 over the whole manifest.
+;; Item 1 over the whole manifest (including domain <= 256 and total cap/ceiling row <= 512 bounds).
 (def- arg-findings ((m Man)) -> (list Finding)
   (let* ((ver-ok (cond ((not (null (man-v3 m))) (fx= (man-version m) 3))
                        ((not (null (man-v2 m))) (fx= (man-version m) 2)) (t (fx= (man-version m) 1))))
@@ -452,8 +470,12 @@
                    (member-i (man-arch m) (list 1 2 4 8 16)))) (pf (prin-arg-findings (man-prins m) nil))
          (af (apps-arg-findings m (man-apps m) nil))
          (hf (if hdr nil (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "header field out of range"))))
-         (ef (if (null (man-apps m)) (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "empty manifest")) nil)))
-    (append hf ef pf af)))
+         (ef (if (null (man-apps m)) (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "empty manifest")) nil))
+         (df (if (fx<= (fx+ (len (man-apps m)) (len (man-prins m))) 256)
+               nil (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "manifest domain count exceeds 256"))))
+         (rf (if (fx<= (man-row-count m) 512)
+               nil (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "manifest capability/ceiling row count exceeds 512")))))
+    (append hf (append ef (append df (append rf (append pf af)))))))
 
 ;; Item 1 over every app.
 (def- apps-arg-findings ((m Man) (as (list App)) (acc (list Finding))) -> (list Finding)
@@ -606,11 +628,14 @@
      (net-ceil-findings a (cdr rs) v3-srv acc))
     (t (net-ceil-findings a (cdr rs) v3-srv (cons (fnd a 6 (car (netrow-v (car rs))) "ERR_WOS_NET_CEIL" "net cap outside every ceiling row") acc)))))
 
+;; True when ceiling row k admits net cap c (scalar Root 18 and exact host and path strings).
+(def- net-within-one ((c NetRow) (k NetRow)) -> bool
+  (and (equal (netrow-host c) (netrow-host k)) (equal (netrow-path c) (netrow-path k))
+       (apply wc/os-wc-net-within-p (append (list (wa-nth (netrow-v c) 1)) (net-cap-shared (netrow-v c)) (netrow-v k)))))
+
 ;; Some ceiling row admits net cap c (scalar Root 18 and exact host and path strings).
-(def- net-within-any ((c NetRow) (ks (list NetRow))) -> bool (and (not (null ks))
-       (or (and (equal (netrow-host c) (netrow-host (car ks))) (equal (netrow-path c) (netrow-path (car ks)))
-                (apply wc/os-wc-net-within-p (append (list (wa-nth (netrow-v c) 1)) (net-cap-shared (netrow-v c))
-                                                     (netrow-v (car ks))))) (net-within-any c (cdr ks)))))
+(def- net-within-any ((c NetRow) (ks (list NetRow))) -> bool
+  (and (not (null ks)) (or (net-within-one c (car ks)) (net-within-any c (cdr ks)))))
 
 ;; UI caps: Root 19 against a declared UI ceiling and the SURFACE layer table; when the optional ui-row is present,
 ;; every declared ceiling also lies within the ceiling the canonical formula derives from it.
@@ -1407,15 +1432,50 @@
     ((not (null (member (car xs) vars))) (cons (cat "h_" (car xs)) (hyp-args (cdr xs) vars)))
     (t (cons "(by unfold OsWholeSystemSafety.inFix61; decide)" (hyp-args (cdr xs) vars)))))
 
+;; Net-ceiling witness index collection (aligned with netCaps/netCeils emission order).
+(def- find-net-ceil-idx ((c NetRow) (ks (list NetRow)) (i i64)) -> i64
+  (cond ((null ks) -1) ((net-within-one c (car ks)) i) (t (find-net-ceil-idx c (cdr ks) (fx+ i 1)))))
+(def- app-net-idxs ((cs (list NetRow)) (ks (list NetRow)) (off i64) (v3-p bool) (v3-srv bool) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc)
+    (let* ((c (car cs)) (srv-skip (and v3-p v3-srv (fx= (wa-nth (netrow-v c) 1) 1)))
+           (idx (if srv-skip -1 (find-net-ceil-idx c ks 0)))
+           (lit (cond (srv-skip "none") ((fx< idx 0) (if v3-p "none" "0")) (v3-p (cat "some " (str (fx+ off idx)))) (t (str (fx+ off idx))))))
+      (app-net-idxs (cdr cs) ks off v3-p v3-srv (cons lit acc)))))
+(def- collect-net-idxs ((as (list App)) (sp3 (? v3/V3Spec)) (off i64) (acc (list str))) -> (list str)
+  (if (null as) acc
+    (let* ((a (car as)) (ks (net-sort (app-netceil a) nil)) (cs (net-sort (app-netcap a) nil))
+           (v3-p (not (null sp3))) (v3-srv (if (null sp3) nil (v3/v3-tcp-srv-dom-p sp3 (app-dom a)))))
+      (collect-net-idxs (cdr as) sp3 (fx+ off (len ks)) (append acc (app-net-idxs cs ks off v3-p v3-srv nil))))))
+(def- app-row-groups ((as (list App)) (gc (fn (App) (list (list i64)))) (gk (fn (App) (list (list i64))))
+                       (acc (list (pair (list (list i64)) (list (list i64)))))) -> (list (pair (list (list i64)) (list (list i64))))
+  (if (null as) (reverse acc)
+    (app-row-groups (cdr as) gc gk (cons (cons (row-sort (funcall gc (car as)) nil) (row-sort (funcall gk (car as)) nil)) acc))))
+(def- prin-ks-groups ((ps (list Prin)) (acc (list (pair (list (list i64)) (list (list i64))))))
+                      -> (list (pair (list (list i64)) (list (list i64))))
+  (if (null ps) (reverse acc)
+    (prin-ks-groups (cdr ps) (cons (cons (row-sort (prin-caps (car ps)) nil) (row-sort (prin-ceils (car ps)) nil)) acc))))
+
 ;; The global theorems of one tier.
-(def- cert-global-thms ((m Man)) -> str (let* ((bs (man-binds m)) (sp3 (man-v3 m))
-         (net-pre (if (null sp3) "" (cat "if c.kind == 1 && " (v3/v3-tcp-srv-doms-lean sp3) ".contains c.dom then true else "))))
+(def- cert-global-thms ((m Man) (as (list App))) -> str (let* ((bs (man-binds m)) (sp3 (man-v3 m))
+         (v3-p (not (null sp3))) (man-p (not (fx= (man-mode m) 0)))
+         (srv-doms (if (null sp3) "[]" (v3/v3-tcp-srv-doms-lean sp3)))
+         (net-pre (if v3-p (cat "if c.kind == 1 && " srv-doms ".contains c.dom then true else ") ""))
+         (nidxs (collect-net-idxs as sp3 0 nil)) (nlit (cat "[" (string-join nidxs ", ") "]"))
+         (npf (cond ((not man-p) "by decide +kernel")
+                    (v3-p (cat "net_all_of_idxs_v3 " srv-doms " netCeils netCaps " nlit " " (v3/v3-net-str-chunks (len nidxs) t) " (by decide +kernel)"))
+                    (t (cat "net_all_of_idxs netCeils netCaps " nlit " " (v3/v3-net-str-chunks (len nidxs) nil) " (by decide +kernel)"))))
+         (fpf (v3/v3-row-idx-pf man-p "fsCaps" "fsCeils" (app-row-groups as app-fscap app-fsceil nil) v3/v3-fs-within-p))
+         (upf (v3/v3-row-idx-pf man-p "uiCaps" "uiCeils" (app-row-groups as app-uicap app-uiceil nil) v3/v3-ui-within-p))
+         (dpf (v3/v3-row-idx-pf man-p "devCaps" "devCeils" (app-row-groups as app-devcap app-devceil nil) v3/v3-dev-within-p))
+         (kpf (v3/v3-row-idx-pf man-p "ksCaps" "ksCeils"
+                (append (prin-ks-groups (sort-prins (man-prins m) nil) nil) (app-row-groups as app-kscap app-ksceil nil))
+                v3/v3-ks-within-p)))
     (cat "theorem wos_aosw1_digest_pinned : aosw1_digest = " (lstr (aosw1-digest m)) " := rfl\n\n"
          "theorem wos_profile_digests_pinned :\n    aosp1_digest = " (lopt (at bs 0)) " /\\ aosn1_digest = " (lopt (at bs 1))
          " /\\\n    aosd1_digest = " (lopt (at bs 2)) " /\\ aosh1_digest = " (lopt (at bs 3)) " :=\n  And.intro rfl (And.intro rfl (And.intro rfl rfl))\n\n"
          "theorem wos_all_launch_rows_consistent :\n    (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok\n"
          "      r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified\n"
-         "      r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by\n  decide\n\n"
+         "      r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by\n  decide +kernel\n\n"
          "theorem wos_all_caps_within_ceilings :\n" "    (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&\n"
          "      os_whole_access_os_wc_fs_within_p_typed c.kind c.space c.ops c.types c.sinks c.meta_mask c.max_cls k.space\n"
          "        k.kinds k.ops k.types k.sinks k.meta_mask k.max_cls) = true /\\\n"
@@ -1429,9 +1489,10 @@
          "      os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off\n"
          "        k.len k.irqs) = true /\\\n"
          "    (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=\n"
-         "  " (and-intro (rep-s "by decide" 5 nil)) "\n\n" "theorem wos_no_app_holds_priv_authority :\n"
+         "  " (and-intro (list fpf npf upf dpf kpf)) "\n\n"
+         "theorem wos_no_app_holds_priv_authority :\n"
          "    (apps.all fun a => aFxAndInt a.held\n"
-         "      (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by\n  decide\n\n"
+         "      (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by\n  decide +kernel\n\n"
          "def heldOf (d : Int) : Int := orAll (\n"
          "  (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++\n"
          "  (fsCeils.filter (fun k => k.dom == d)).map (fun k => fsKindsHeld k.kinds) ++\n"
@@ -1443,17 +1504,18 @@
          "  (devCeils.filter (fun k => k.dom == d)).map (fun k => devKindsHeld k.kinds) ++\n"
          "  (ksCaps.filter (fun c => c.dom == d)).map (fun c => ksHeld c.ops) ++\n"
          "  (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))\n\n"
-         "theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by\n  decide\n\n")))
+         "theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by\n  decide +kernel\n\n")))
 
 ;; The held-authority projection functions shared by every tier (Section 6.2 held(app)).
-(def- cert-held-defs () -> str (cat "def orAll (xs : List Int) : Int := xs.foldl aFxOrInt 0\n\n"
+(def- cert-held-defs ((canonical bool)) -> str (cat "def orAll (xs : List Int) : Int := xs.foldl aFxOrInt 0\n\n"
        "def fsKindsHeld (k : Int) : Int :=\n  aFxOrInt (if aFxAndInt k 1 == 1 then 7 else 0)\n"
        "    (aFxOrInt (if aFxAndInt k 2 == 2 then 6 else 0) (if aFxAndInt k 4 == 4 then 4 else 0))\n\n"
        "def netKindHeld (k : Int) : Int := if k == 0 then 8 else if k == 1 then 16 else if k == 2 then 32 else 0\n\n"
        "def devKindHeld (k : Int) : Int :=\n  if k == 0 then 4096 else if k == 2 then 8192 else if k == 3 then 16384 else if k == 4 then 32768 else 0\n\n"
        "def devKindsHeld (k : Int) : Int :=\n  aFxOrInt (aFxOrInt (if aFxAndInt k 1 == 1 then 4096 else 0) (if aFxAndInt k 4 == 4 then 8192 else 0))\n"
        "    (aFxOrInt (if aFxAndInt k 8 == 8 then 16384 else 0) (if aFxAndInt k 16 == 16 then 32768 else 0))\n\n"
-       "def ksHeld (o : Int) : Int :=\n  aFxOrInt (if aFxAndInt o 7 == 0 then 0 else 65536) (if aFxAndInt o 56 == 0 then 0 else 131072)\n\n"))
+       "def ksHeld (o : Int) : Int :=\n  aFxOrInt (if aFxAndInt o 7 == 0 then 0 else 65536) (if aFxAndInt o 56 == 0 then 0 else 131072)\n\n"
+       (if canonical "" (v3/v3-net-witness-defs))))
 
 ;; The theorem names of cert-global-thms.
 (def- global-thm-names () -> (list str)
@@ -1550,7 +1612,7 @@
 
 ;; AlienBrowser (dom 5): containment and boot-table absence of an FS grant.
 (def- browser-thms ((h i64)) -> str (cat (gate-thm "wos_browser_contained" 5 h (list 1 2 3 5 6 7 8 9) (list 4))
-       "theorem wos_browser_no_boot_fs_grant : (fsCaps.all fun c => c.dom != 5) = true := by\n  decide\n\n"))
+       "theorem wos_browser_no_boot_fs_grant : (fsCaps.all fun c => c.dom != 5) = true := by\n  decide +kernel\n\n"))
 
 ;; Counter (dom 9, T1): its grant is within its ceiling and it holds no UI or device authority.
 (def- counter-thms () -> str
@@ -1558,8 +1620,15 @@
        "    (netCaps.all fun c => c.dom != 9 || netCeils.any fun k => k.dom == 9 && k.host == c.host && k.path == c.path &&\n"
        "      os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls c.meta_mask c.pmin c.pmax\n"
        "        c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls k.meta_mask k.pmin k.pmax k.conns\n"
-       "        k.redir k.req k.resp k.flow) = true :=\n  And.intro (by decide) (by decide)\n\n"
-       "theorem wos_counter_no_ui_no_devices :\n    (apps.any fun a => a.dom_id == 9 && a.held == 8 && aFxAndInt a.held 65472 == 0) = true := by\n  decide\n\n"))
+       "        k.redir k.req k.resp k.flow) = true :=\n"
+       "  And.intro (by decide +kernel) (List.all_eq_true.mpr fun c hc => by\n"
+       "    by_cases h9 : (c.dom == 9) = true\n"
+       "    . have h := List.all_eq_true.mp wos_all_caps_within_ceilings.2.1 c hc\n"
+       "      have hd : c.dom = 9 := beq_iff_eq.mp h9\n"
+       "      rw [hd] at h\n"
+       "      simp [h]\n"
+       "    . simp [bne, h9])\n\n"
+       "theorem wos_counter_no_ui_no_devices :\n    (apps.any fun a => a.dom_id == 9 && a.held == 8 && aFxAndInt a.held 65472 == 0) = true := by\n  decide +kernel\n\n"))
 
 ;; AlienPic (dom 6, T2): the consented upload witness bound to the emitted FLOW grant row.
 (def- pic-upload-thm () -> str
@@ -1595,7 +1664,7 @@
            " -> (aFxAndInt r_sinks r.mic_sinks = r_sinks \\/ aFxAndInt obj_sinks r.mic_sinks = obj_sinks) ->\n"
            "      2 <= path -> path <= 5 ->\n      ")
       (cat "refine And.intro (by decide) ?_\n  have hrow : forall r, List.Mem r uiRows -> r.dom_id = " d " -> r.mic_sinks = " ms
-           " := by decide\n  intro " (sp ns) "\n    " (sp hn) " r hr hd hs _ _\n  rw [hrow r hr hd] at hs\n"
+           " := by decide +kernel\n  intro " (sp ns) "\n    " (sp hn) " r hr hd hs _ _\n  rw [hrow r hr hd] at hs\n"
            "  cases hs with\n  | inl hs =>\n    " (t2-call-in "transfer_denied_of_rsinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")
            "  | inr hs =>\n    " (t2-call-in "transfer_denied_of_osinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")))))
 
@@ -1708,7 +1777,7 @@
          (v2-nms (if (or (fx= (man-mode m) 0) (not (null mv2))) (list "wos_v2_wl_profile_matrix_ok" "wos_v2_vlt_profile_matrix_ok") nil))
          (v3-nms (if (or (null mv2) (null mv3)) nil (list "wos_v3_digest_and_anchor_pinned" "wos_v3_tcp_srv_policy_sound")))
          (names (append (global-thm-names) (append v2-nms (append v3-nms (cdr at))))))
-    (cons (cat "namespace " ns "\n\n" (cert-data m as) (cert-global-thms m) v2-txt v3-txt (car at) "end " ns "\n\n") (qualify (cat top "." ns ".") names nil))))
+    (cons (cat "namespace " ns "\n\n" (cert-data m as) (cert-global-thms m as) v2-txt v3-txt (car at) "end " ns "\n\n") (qualify (cat top "." ns ".") names nil))))
 
 ;; The apps named app (all apps when app is "").
 (def- filter-apps ((as (list App)) (app str) (acc (list App))) -> (list App) (cond ((null as) (reverse acc))
@@ -1735,9 +1804,8 @@
                    "import AlienPrelude\nimport OsWholeSystemExtracted\nimport OsWholeSystemSafety\nimport OsAccessExtracted\n"
                    "import OsNetAccessExtracted\nimport OsUiAccessExtracted\nimport OsDevAccessExtracted\nimport OsBootAccessExtracted\n"
                    "open AlienPrelude\n\n"
-                   "namespace " top "\n\nopen OsWholeSystemExtracted\n\nset_option linter.unusedVariables false\n"
-                   "set_option maxRecDepth 100000\n\n")))
-    (cat hdr (cert-structs) (cert-held-defs) (car secs) "end " top "\n\n" (string-join (axiom-lines (cdr secs) nil) ""))))
+                   "namespace " top "\n\nopen OsWholeSystemExtracted\n\nset_option linter.unusedVariables false\n\n")))
+    (cat hdr (cert-structs) (cert-held-defs canonical) (car secs) "end " top "\n\n" (string-join (axiom-lines (cdr secs) nil) ""))))
 
 ;; Concatenate the sections of every manifest.
 (def- cert-sections ((top str) (ms (list Man)) (app str) (whole-d3 str) (txt (list str)) (names (list str))) -> (pair str (list str))

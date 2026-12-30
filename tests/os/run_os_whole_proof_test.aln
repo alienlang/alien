@@ -504,10 +504,149 @@
     ((and (symbolp (car e)) (equal (str (car e)) "host") (pairp (cdr e)) (stringp (car (cdr e)))) (cons (car (cdr e)) acc))
     (t (host-strings (cdr e) (host-strings (car e) acc)))))
 
+;; Repeat a single-line cap row with ids lo..hi inclusive, replacing `pat` with `(id <n>)`.
+(def- repeat-cap-ids ((row str) (pat str) (lo i64) (hi i64) (acc (list str))) -> (list str)
+  (if (fx> lo hi)
+    (reverse acc)
+    (repeat-cap-ids row pat (fx+ lo 1) hi (cons (s/replace-all row pat (cat "(id " (str lo) ")")) acc))))
+
+;; Repeat the single app form of `mic_fixture.aosw1` n times with distinct names and dom ids 64, 101..100+n-1.
+(def- repeat-mic-apps ((app-form str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((b (if (fx= i 0)
+               app-form
+               (s/replace-all (s/replace-all app-form "(name \"mic-fixture\")" (cat "(name \"app-" (str i) "\")"))
+                              "(dom 64)" (cat "(dom " (str (fx+ 100 i)) ")")))))
+      (repeat-mic-apps app-form (fx+ i 1) n (cons b acc)))))
+
+;; Pad a 4-digit decimal index for distinct long-string stress rows.
+(def- pad4 ((i i64)) -> str
+  (cond ((fx< i 10) (cat "000" (str i))) ((fx< i 100) (cat "00" (str i))) ((fx< i 1000) (cat "0" (str i))) (t (str i))))
+
+;; Build n apps (doms 100..100+n-1), each with a distinct 253-byte host and 256-byte path net ceiling + cap.
+(def- rep-long-net-apps ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s56 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (tag (pad4 i))
+           (host (cat s56 tag "." s56 "aaaa." s56 "aaaa." s56 "aaaa.bcdefghij"))
+           (path (cat "/" s56 s56 s56 s56 "ppppppppppppppppppppppppppp" tag)))
+      (rep-long-net-apps (fx+ i 1) n
+        (cons (cat "  (app (name \"a" (str i) "\") (dom " (str (fx+ 100 i)) ") (trust-class 2) (untrusted 0) (holder 3)\n"
+                   "       (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                   "               (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127)\n"
+                   "               (install-classes 15))\n"
+                   "       (ceil (net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 1)\n"
+                   "                  (redir 0) (req 65536) (resp 65536) (flow 0) (host \"" host "\") (path \"" path "\")))\n"
+                   "       (caps (net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443)\n"
+                   "                  (pmax 443) (conns 1) (redir 0) (req 65536) (resp 65536) (flow 0) (host \"" host "\") (path \"" path "\"))))")
+              acc)))))
+
+;; Build n empty-cap ordinary apps (doms 100..100+n-1) for V4 256-domain stress.
+(def- rep-v4-empty-apps ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (rep-v4-empty-apps (fx+ i 1) n
+      (cons (cat "  (app (name \"probe" (str i) "\") (dom " (str (fx+ 100 i)) ") (trust-class 1) (untrusted 0) (holder 3)\n"
+                 "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 2) (app-floor 2) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                 "    (ceil ) (caps ))")
+            acc))))
+
+;; Build n dual-family V3 tcp-srv-cap rows (doms 100..100+n-1).
+(def- rep-v3-srv-caps ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (rep-v3-srv-caps (fx+ i 1) n
+      (cons (cat "  (tcp-srv-cap (dom " (str (fx+ 100 i)) ") (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))")
+            acc))))
+
+;; Build n matching V3 listener apps (doms 100..100+n-1).
+(def- rep-v3-srv-apps ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (rep-v3-srv-apps (fx+ i 1) n
+      (cons (cat "  (app (name \"srv" (str i) "\") (dom " (str (fx+ 100 i)) ") (trust-class 1) (untrusted 0) (holder 3)\n"
+                 "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 2) (app-floor 2) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                 "    (ceil )\n"
+                 "    (caps (net (id 1) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))))")
+            acc))))
+
+;; Build n dev ceiling rows for classes 1..n (256 rows -> last-match scan stress).
+(def- rep-dev-ceils ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> i n)
+    (reverse acc)
+    (rep-dev-ceils (fx+ i 1) n
+      (cons (cat "(dev (kinds 8) (class " (str i) ") (ops 7) (off 268435456) (len 67108864) (irqs 0))") acc))))
+
+;; Build n kind-3 dev cap rows all naming class cls (matching only the final ceiling row).
+(def- rep-dev-caps ((i i64) (n i64) (cls i64) (acc (list str))) -> (list str)
+  (if (fx> i n)
+    (reverse acc)
+    (rep-dev-caps (fx+ i 1) n cls
+      (cons (cat "(dev (id " (str i) ") (kind 3) (class " (str cls) ") (ops 7) (off 268435456) (len 67108864) (irqs 0))") acc))))
+
+;; Write 9 scale-stress manifests into dir (65 UI caps, exact 512 cap/ceiling rows, 16 FS caps,
+;; 253-char host / 256-char path, 128 mic apps, 256-domain V1 long-string net, 256x256 dev last-match,
+;; 40-listener V3, and 256-domain V4) so default ambient Lean recursion depth and heartbeat budgets stay covered across V1, V3, and V4.
+(def- write-stress-manifests ((root str) (dir str)) -> (list (list any)) (!fs !try)
+  (let* ((mic (read-file (sh/path-join root "tests/fixtures/os_whole/mic_fixture.aosw1")))
+         (he (read-file (sh/path-join root "tests/fixtures/os_whole/host_escape.aosw1")))
+         (v3s (s/trim-right (read-file (sh/path-join root "tests/fixtures/os_whole/v3_tcp_srv.aosw3"))))
+         (v4s (s/trim-right (read-file (sh/path-join root "tests/fixtures/os_whole/v4_full_os.aosw4"))))
+         (ui-row "(ui (id 2) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1))")
+         (ui-man (s/replace-all mic ui-row (string-join (repeat-cap-ids ui-row "(id 2)" 2 65 nil) "\n             ")))
+         (cap512-man (s/replace-all mic ui-row (string-join (repeat-cap-ids ui-row "(id 2)" 2 511 nil) "\n             ")))
+         (fs-row "(fs (id 1) (kind 0) (space 2) (ops 1) (types 32) (sinks 3) (meta 0) (max-cls 1) (flags 4))")
+         (fs-man (s/replace-all he fs-row (string-join (repeat-cap-ids fs-row "(id 1)" 1 16 nil) "\n             ")))
+         (seg60 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (host253 (cat seg60 "." seg60 "." seg60 "." seg60 ".bcdefghij"))
+         (path256 (cat "/" seg60 seg60 seg60 seg60 "ppppppppppppppp"))
+         (host-man (s/replace-all (s/replace-all he "cdn.example" host253) "(path \"\")" (cat "(path \"" path256 "\")")))
+         (idx (s/index-of mic "  (app "))
+         (hdr (sub mic 0 idx))
+         (tail (s/trim-right (sub mic idx (len mic))))
+         (single-app (sub tail 0 (fx- (len tail) 1)))
+         (apps-man (cat hdr (string-join (repeat-mic-apps single-app 0 128 nil) "\n") ")\n"))
+         (v1net-man (cat hdr (string-join (rep-long-net-apps 0 256 nil) "\n") ")\n"))
+         (dev-man (cat hdr "  (app (name \"blk_drv\") (dom 40) (trust-class 1) (untrusted 1) (holder 3)\n"
+                       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                       "    (ceil " (string-join (rep-dev-ceils 1 256 nil) "\n          ") ")\n"
+                       "    (caps " (string-join (rep-dev-caps 1 256 256 nil) "\n          ") ")))\n"))
+         (v3-cap-anchor "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))")
+         (v3-with-caps (s/replace-all (sub v3s 0 (fx- (len v3s) 1)) v3-cap-anchor
+                                      (cat v3-cap-anchor "\n" (string-join (rep-v3-srv-caps 0 40 nil) "\n"))))
+         (v3srv-man (cat v3-with-caps "\n" (string-join (rep-v3-srv-apps 0 40 nil) "\n") ")\n"))
+         (v4dom-man (cat (sub v4s 0 (fx- (len v4s) 1)) "\n" (string-join (rep-v4-empty-apps 0 247 nil) "\n") ")\n"))
+         (p-ui (sh/path-join dir "stress_ui_65.aosw1"))
+         (p-c512 (sh/path-join dir "stress_cap_512.aosw1"))
+         (p-fs (sh/path-join dir "stress_fs_16.aosw1"))
+         (p-host (sh/path-join dir "stress_host_253.aosw1"))
+         (p-apps (sh/path-join dir "stress_apps_128.aosw1"))
+         (p-v1net (sh/path-join dir "stress_v1_net_256.aosw1"))
+         (p-dev (sh/path-join dir "stress_dev_256.aosw1"))
+         (p-v3srv (sh/path-join dir "stress_v3_srv_40.aosw3"))
+         (p-v4dom (sh/path-join dir "stress_v4_dom_256.aosw4"))
+         (_ (write-file p-ui ui-man)) (_ (write-file p-c512 cap512-man))
+         (_ (write-file p-fs fs-man)) (_ (write-file p-host host-man)) (_ (write-file p-apps apps-man))
+         (_ (write-file p-v1net v1net-man)) (_ (write-file p-dev dev-man))
+         (_ (write-file p-v3srv v3srv-man)) (_ (write-file p-v4dom v4dom-man)))
+    (list (list "StressUi65Cert" (list "--manifest" p-ui) "wos_held_matches_rows")
+          (list "StressCap512Cert" (list "--manifest" p-c512) "wos_held_matches_rows")
+          (list "StressFs16Cert" (list "--manifest" p-fs) "wos_held_matches_rows")
+          (list "StressHost253Cert" (list "--manifest" p-host) "wos_all_caps_within_ceilings")
+          (list "StressApps128Cert" (list "--manifest" p-apps) "wos_app127_audio_stays_local")
+          (list "StressV1Net256Cert" (list "--manifest" p-v1net) "wos_all_caps_within_ceilings")
+          (list "StressDev256Cert" (list "--manifest" p-dev) "wos_all_caps_within_ceilings")
+          (list "StressV3Srv40Cert" (list "--manifest" p-v3srv "--require-v3") "wos_v3_tcp_srv_policy_sound")
+          (list "StressV4Dom256Cert" (list "--manifest" p-v4dom "--require-v4") "wos_v4_domains_all_closed"))))
+
 ;; Compile every emitted certificate against the control Safety and V4 extraction (in parallel), then the round-trip
 ;; check; each must compile under -DwarningAsError=true with every #print axioms report within propext/Classical.choice/Quot.sound.
 (def- test-emitted ((root str) (lean-bin str) (tdir str) (ctl str) (ctl-v4 str) (base str) (batch-n i64)) -> bool (!io !fs !exec !try)
-  (let* ((dir (sh/path-join tdir "emitted")) (_ (sh/mkdir-p dir)) (es (emitted)) (ok (emit-all root dir es t))
+  (let* ((dir (sh/path-join tdir "emitted")) (_ (sh/mkdir-p dir))
+         (es (append (emitted) (write-stress-manifests root dir))) (ok (emit-all root dir es t))
          (lp (cat dir ":" ctl ":" ctl-v4 ":" base))
          (_ (run-jobs tdir batch-n (lmap-s (lambda ((e (list any))) -> str
                                              (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin) " -DwarningAsError=true -R . -o "
@@ -518,7 +657,7 @@
          (rt (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin "-DwarningAsError=true" (sh/path-join dir "RoundTrip.lean")) "")))
     (if (chk (and (fx= (at rt 0) 0) (s/contains (slurp (sh/path-join dir "RoundTrip.lean")) "by decide"))
              (cat "the host_escape certificate's compiled host literals equal the manifest bytes: " (at rt 1)) ok)
-      (progn (print (cat "[OK] os_whole_proof: " (str (len es)) " emitted certificates (MicFixture, 4 per-app, host escape, V3, V4) compile with "
+      (progn (print (cat "[OK] os_whole_proof: " (str (len es)) " emitted certificates (8 fixtures + 9 scale stress: 65 UI, 512 rows, 16 FS, 253/256 net, 128 apps, 256 V1 long-net, 256x256 dev, 40-srv V3, 256-dom V4) compile with "
                          "audited axioms; host literals round-trip"))
              t)
       nil)))
@@ -816,7 +955,7 @@
              (lg (cond (no-lean 0) (v4-only (test-lean-v4-only root req)) (t (test-lean root req)))))
         (if (and ok1 (fx>= lg 0))
           (progn (print (cond ((and v4-only (fx= lg 1)) "[PASS] run_os_whole_proof_test: structure, V4 Lean modules, V4 cert and 8 V4 mutations OK")
-                              ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 8 verified Lean modules (V1+V2+V3+V4), 8 emitted certificates and 20 mutations (12 V1-V3 + 8 V4) OK")
+                              ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 8 verified Lean modules (V1+V2+V3+V4), 17 emitted certificates (8 fixtures + 9 scale stress) and 20 mutations (12 V1-V3 + 8 V4) OK")
                               (no-lean "[PASS] run_os_whole_proof_test: structure OK (Lean-free subset, --no-lean: Lean not invoked)")
                               (t "[PASS] run_os_whole_proof_test: structure OK (Lean gate SKIPPED)")))
                  0)

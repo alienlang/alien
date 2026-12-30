@@ -200,7 +200,94 @@
          (ok (chk (and (fx= (at mc 0) 0) (s/contains mct "theorem wos_micfixture_d64_audio_stays_local :")
                        (s/contains mct "theorem wos_micfixture_d65_audio_stays_local :"))
                   "colliding mic names (mic-fixture, micfixture) emit collision-free _d<dom> theorems" ok))
-         (ok (test-canonical-mat root tdir ok)))
+         (ok (test-canonical-mat root tdir ok))
+         (ok (test-scale-bounds root tdir ok)))
+    ok))
+
+;; Repeat a cap row with ids lo..hi inclusive, replacing pat with (id <n>).
+(def- rep-cap-rows ((row str) (pat str) (lo i64) (hi i64) (acc (list str))) -> (list str)
+  (if (fx> lo hi)
+    (reverse acc)
+    (rep-cap-rows row pat (fx+ lo 1) hi (cons (s/replace-all row pat (cat "(id " (str lo) ")")) acc))))
+
+;; Repeat a minimal empty-cap app form n times with distinct names and doms 100..100+n-1.
+(def- rep-empty-apps ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (rep-empty-apps (fx+ i 1) n
+                    (cons (cat "  (app (name \"app-" (str i) "\") (dom " (str (fx+ 100 i))
+                               ") (trust-class 2) (untrusted 0) (holder 3)\n"
+                               "       (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                               "               (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127)\n"
+                               "               (install-classes 15))\n"
+                               "       (ceil ) (caps ))")
+                          acc))))
+
+;; Check that an oversized manifest is rejected with singleton ERR_WOS_ARG and writes no Lean certificate.
+(def- check-bound-reject ((root str) (tdir str) (tag str) (src str) (label str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((mp (sh/path-join tdir (cat "bound_" tag ".aosw1")))
+         (lp (sh/path-join tdir (cat "Bound_" tag ".lean")))
+         (_ (write-file mp src))
+         (r (audit root (list "--manifest" mp "--emit-lean" lp))))
+    (chk (and (fx= (at r 0) 1) (equal (codes (at r 1)) (list "ERR_WOS_ARG")) (not (sh/file-p lp)))
+         (cat label " (rc=" (str (at r 0)) " codes=" (string-join (codes (at r 1)) ",") ")") ok)))
+
+;; Manifest size bounds (domains <= 256, total cap/ceiling rows <= 512, host <= 253, path <= 256) fail closed
+;; with ERR_WOS_ARG before Lean emission while exact boundary sizes pass.
+(def- test-scale-bounds ((root str) (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((mic (read-file (sh/path-join root "tests/fixtures/os_whole/mic_fixture.aosw1")))
+         (he (read-file (sh/path-join root "tests/fixtures/os_whole/host_escape.aosw1")))
+         (ui-row "(ui (id 2) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1))")
+         (seg60 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (host253 (cat seg60 "." seg60 "." seg60 "." seg60 ".bcdefghij"))
+         (host254 (cat host253 "k"))
+         (host2000 (cat seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60
+                        seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60
+                        seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60 seg60
+                        seg60 seg60 seg60 "aaaaaaaaaaaaaaaaaaaa"))
+         (path256 (cat "/" seg60 seg60 seg60 seg60 "ppppppppppppppp"))
+         (path257 (cat path256 "q"))
+         (hdr "(aosw1\n  (version 1)\n  (mode consistency)\n  (tier-code 5)\n  (live (boot 7) (os-svn 1) (arch-bit 4))\n")
+         ;; Exact 512 rows, 253-char host, 256-char path pass
+         (p512 (sh/path-join tdir "bound_ok_512.aosw1"))
+         (_ (write-file p512 (s/replace-all mic ui-row (string-join (rep-cap-rows ui-row "(id 2)" 2 511 nil) "\n             "))))
+         (ok (chk (fx= (at (audit root (list "--manifest" p512)) 0) 0)
+                  "exact 512 cap/ceiling rows accepted" ok))
+         (p253 (sh/path-join tdir "bound_ok_253.aosw1"))
+         (_ (write-file p253 (s/replace-all (s/replace-all he "cdn.example" host253) "(path \"\")" (cat "(path \"" path256 "\")"))))
+         (ok (chk (fx= (at (audit root (list "--manifest" p253)) 0) 0)
+                  "exact 253-byte host and 256-byte path accepted" ok))
+         ;; Oversized manifests fail closed with singleton ERR_WOS_ARG and write no certificate
+         (ok (check-bound-reject root tdir "rows513"
+               (s/replace-all mic ui-row (string-join (rep-cap-rows ui-row "(id 2)" 2 512 nil) "\n             "))
+               "513 cap/ceiling rows rejected with ERR_WOS_ARG and no certificate" ok))
+         (ok (check-bound-reject root tdir "rows1000"
+               (s/replace-all mic ui-row (string-join (rep-cap-rows ui-row "(id 2)" 2 1000 nil) "\n             "))
+               "1000 UI caps rejected with ERR_WOS_ARG and no certificate" ok))
+         (ok (check-bound-reject root tdir "host254"
+               (s/replace-all he "cdn.example" host254)
+               "254-byte net host rejected with ERR_WOS_ARG and no certificate" ok))
+         (ok (check-bound-reject root tdir "host2000"
+               (s/replace-all he "cdn.example" host2000)
+               "2000-byte net host rejected with ERR_WOS_ARG and no certificate" ok))
+         (ok (check-bound-reject root tdir "path257"
+               (s/replace-all he "(path \"\")" (cat "(path \"" path257 "\")"))
+               "257-byte net path rejected with ERR_WOS_ARG and no certificate" ok))
+         (ok (check-bound-reject root tdir "doms257"
+               (cat hdr (string-join (rep-empty-apps 0 257 nil) "\n") ")\n")
+               "257 manifest domains rejected with ERR_WOS_ARG and no certificate" ok))
+         ;; Extension tables (V2 wlcap/vltcap/wl-driver + V3 tcp-srv-cap/clip/store) count toward the 512-row bound.
+         (v3-src (read-file (sh/path-join root "tests/fixtures/os_whole/v3_tcp_srv.aosw3")))
+         (v3-net "(net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+         (v3-over (s/replace-all v3-src v3-net
+                                 (cat v3-net "\n          " (string-join (rep-cap-rows v3-net "(id 1)" 3 505 nil) "\n          "))))
+         (ok (check-bound-reject root tdir "v3ext" v3-over
+               "V3 manifest with 512 V1 rows plus V2/V3 extension rows rejected with ERR_WOS_ARG and no certificate" ok))
+         ;; V4 257 domains rejected fail-closed with ERR_WOS_ARG and no certificate.
+         (v4-src (s/trim-right (read-file (sh/path-join root "tests/fixtures/os_whole/v4_full_os.aosw4"))))
+         (v4-over (cat (sub v4-src 0 (fx- (len v4-src) 1)) "\n" (string-join (rep-empty-apps 0 248 nil) "\n") ")\n"))
+         (ok (check-bound-reject root tdir "v4dom257" v4-over
+               "V4 manifest with 257 domains rejected with ERR_WOS_ARG and no certificate" ok)))
     ok))
 
 ;; Keyword-named output paths emit keyword-proof WosCert_<name> namespaces cleanly.

@@ -21,7 +21,6 @@ namespace AlienOsWholeSystemCert
 open OsWholeSystemExtracted
 
 set_option linter.unusedVariables false
-set_option maxRecDepth 100000
 
 structure WosAppRec where
   dom_id : Int
@@ -262,7 +261,7 @@ theorem wos_all_launch_rows_consistent :
     (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok
       r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified
       r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by
-  decide
+  decide +kernel
 
 theorem wos_all_caps_within_ceilings :
     (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&
@@ -278,16 +277,16 @@ theorem wos_all_caps_within_ceilings :
       os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off
         k.len k.irqs) = true /\
     (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=
-  And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (by decide))))
+  And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (by decide +kernel))))
 
 theorem wos_no_app_holds_priv_authority :
     (apps.all fun a => aFxAndInt a.held
       (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by
-  decide
+  decide +kernel
 
 def heldOf (d : Int) : Int := orAll (
   (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++
@@ -302,7 +301,7 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
-  decide
+  decide +kernel
 
 def aoswl1Digest : String := ""
 def aosvp1Digest : String := ""
@@ -321,11 +320,17 @@ theorem wos_counter_t1_within_manifest :
       os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls c.meta_mask c.pmin c.pmax
         c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls k.meta_mask k.pmin k.pmax k.conns
         k.redir k.req k.resp k.flow) = true :=
-  And.intro (by decide) (by decide)
+  And.intro (by decide +kernel) (List.all_eq_true.mpr fun c hc => by
+    by_cases h9 : (c.dom == 9) = true
+    . have h := List.all_eq_true.mp wos_all_caps_within_ceilings.2.1 c hc
+      have hd : c.dom = 9 := beq_iff_eq.mp h9
+      rw [hd] at h
+      simp [h]
+    . simp [bne, h9])
 
 theorem wos_counter_no_ui_no_devices :
     (apps.any fun a => a.dom_id == 9 && a.held == 8 && aFxAndInt a.held 65472 == 0) = true := by
-  decide
+  decide +kernel
 
 end T1
 
@@ -398,7 +403,7 @@ theorem wos_all_launch_rows_consistent :
     (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok
       r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified
       r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by
-  decide
+  decide +kernel
 
 theorem wos_all_caps_within_ceilings :
     (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&
@@ -414,16 +419,16 @@ theorem wos_all_caps_within_ceilings :
       os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off
         k.len k.irqs) = true /\
     (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=
-  And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (by decide))))
+  And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (by decide +kernel))))
 
 theorem wos_no_app_holds_priv_authority :
     (apps.all fun a => aFxAndInt a.held
       (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by
-  decide
+  decide +kernel
 
 def heldOf (d : Int) : Int := orAll (
   (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++
@@ -438,7 +443,7 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
-  decide
+  decide +kernel
 
 def aoswl1Digest : String := ""
 def aosvp1Digest : String := ""
@@ -531,7 +536,7 @@ theorem wos_all_launch_rows_consistent :
     (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok
       r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified
       r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by
-  decide
+  decide +kernel
 
 theorem wos_all_caps_within_ceilings :
     (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&
@@ -547,16 +552,16 @@ theorem wos_all_caps_within_ceilings :
       os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off
         k.len k.irqs) = true /\
     (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=
-  And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (by decide))))
+  And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (by decide +kernel))))
 
 theorem wos_no_app_holds_priv_authority :
     (apps.all fun a => aFxAndInt a.held
       (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by
-  decide
+  decide +kernel
 
 def heldOf (d : Int) : Int := orAll (
   (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++
@@ -571,7 +576,7 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
-  decide
+  decide +kernel
 
 def aoswl1Digest : String := ""
 def aosvp1Digest : String := "900add2d8f590a201d2b7f2ead951f42fd01a0ac11c140392d5852fb5b54f205"
@@ -696,7 +701,7 @@ theorem wos_all_launch_rows_consistent :
     (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok
       r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified
       r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by
-  decide
+  decide +kernel
 
 theorem wos_all_caps_within_ceilings :
     (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&
@@ -712,16 +717,16 @@ theorem wos_all_caps_within_ceilings :
       os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off
         k.len k.irqs) = true /\
     (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=
-  And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (by decide))))
+  And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (by decide +kernel))))
 
 theorem wos_no_app_holds_priv_authority :
     (apps.all fun a => aFxAndInt a.held
       (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by
-  decide
+  decide +kernel
 
 def heldOf (d : Int) : Int := orAll (
   (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++
@@ -736,7 +741,7 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
-  decide
+  decide +kernel
 
 def aoswl1Digest : String := ""
 def aosvp1Digest : String := "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7"
@@ -1042,7 +1047,7 @@ theorem wos_browser_contained :
     (by decide)))))))))
 
 theorem wos_browser_no_boot_fs_grant : (fsCaps.all fun c => c.dom != 5) = true := by
-  decide
+  decide +kernel
 
 theorem wos_inspector_no_network_no_devices :
     (apps.any fun a => a.dom_id == 11 && a.held == 448) = true /\
@@ -1146,7 +1151,7 @@ theorem wos_all_launch_rows_consistent :
     (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok
       r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified
       r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by
-  decide
+  decide +kernel
 
 theorem wos_all_caps_within_ceilings :
     (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&
@@ -1162,16 +1167,16 @@ theorem wos_all_caps_within_ceilings :
       os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off
         k.len k.irqs) = true /\
     (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=
-  And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (And.intro (by decide)
-    (by decide))))
+  And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (And.intro (by decide +kernel)
+    (by decide +kernel))))
 
 theorem wos_no_app_holds_priv_authority :
     (apps.all fun a => aFxAndInt a.held
       (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by
-  decide
+  decide +kernel
 
 def heldOf (d : Int) : Int := orAll (
   (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++
@@ -1186,7 +1191,7 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
-  decide
+  decide +kernel
 
 def aoswl1Digest : String := "f50fd756831d70cbbf4a5d500c5ef5c6cae8de88f9d311d67c2c47c1accf7949"
 def aosvp1Digest : String := "e0355855ad192d64aa2cc01a035f1934b5020b90a28f40d26cfaa06729e0ab76"
