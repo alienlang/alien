@@ -966,6 +966,46 @@
                 (not (is-52-err (pf-run (fx- m52 1) 1 2 sp1))))))
     (if (and ok-delta-st ok-delta-sp ok-pf-ctrs) 0 1)))
 
+;; Scale regressions for the string sort behind blob inventories and label listing. A non-T1 store
+;; admits 1,000,000 blobs, so the sort must neither spend stack per key nor rescan keys it has placed.
+(def- scale-key ((i i64)) -> str
+  (let ((s (str i))) (cat (sub "00000000" 0 (fx- 8 (len s))) s)))
+
+;; Keys n-1 down to 0, which adversarial labels can hand the sort through the label listing path.
+(def- scale-keys-desc ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (scale-keys-desc (fx+ i 1) n (cons (scale-key i) acc))))
+
+;; Time one sort of xs, failing loudly if it drops or repeats a key.
+(def- sort-ns ((xs (list str)) (n i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (got (len (os-fs-sort-str xs))) (ns (fx- (sys-time-ns) t0)))
+    (if (fx= got n) ns (error "string sort lost or repeated a key"))))
+
+;; Best paired samples for two sizes. Each sample times both back to back, so a busy host slows both.
+(def- best-sort-ns ((few (list str)) (many (list str)) (tries i64) (a i64) (b i64)) -> (pair i64 i64) !io
+  (if (fx= tries 0) (cons a b)
+    (let ((x (sort-ns few 2000)) (y (sort-ns many 16000)))
+      (best-sort-ns few many (fx- tries 1) (if (fx< x a) x a) (if (fx< y b) y b)))))
+
+;; Last key of a non-empty list, walked in constant stack.
+(def- scale-last ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (scale-last (cdr xs))))
+
+;; The sort keeps byte order and duplicates, scales near-linearly, and survives a store-sized input.
+(def- check-string-sort-scale () -> i64 !io
+  (let* ((few (scale-keys-desc 0 2000 nil)) (many (scale-keys-desc 0 16000 nil))
+         (ns (best-sort-ns few many 5 1000000000000 1000000000000))
+         (big (os-fs-sort-str (reverse (scale-keys-desc 0 400000 nil))))
+         (ok (and (equal (os-fs-sort-str many) (reverse many))
+                  (equal (os-fs-sort-str (list "b" "" "a" "aa" "a" (bytes-byte 255)))
+                         (list "" "a" "a" "aa" "b" (bytes-byte 255)))
+                  (fx= (len big) 400000) (equal (car big) (scale-key 0))
+                  (equal (scale-last big) (scale-key 399999))
+                  ;; 8x the keys: a merge sort needs about 10x (more under a tiny nursery), while insertion needs about 64x.
+                  (fx< (cdr ns) (fx* 40 (car ns))))))
+    (print (cat (if ok "[PASS]" "[FAIL]") " string sort scale: ns_2000=" (str (car ns))
+                " ns_16000=" (str (cdr ns)) " 400k ascending keys sorted"))
+    (if ok 0 1)))
+
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((f1 (run-wire-fuzz-suite))
          (f2 (run-cow-crash-oracle))
@@ -976,7 +1016,7 @@
          (f5c (check-flush-and-delta-budgets))
          (f5d (fx+ (check-hardened-sim-and-wire) (fx+ (check-hardened-budgets-and-preflight) (check-hardened-52bit-counters))))
          (f5 (fx+ f5a (fx+ f5b (fx+ f5c f5d))))
-         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (check-string-sort-scale))))))))
     (if (fx= f5 0)
       (print "[PASS] fast-path audit regressions: wire/sim parity, AOSB cache pu=0/geom/sb-seq, empty flush error, guard bump, multi-space/snap delta, hardened wrap/OOB/budget/52-bit guards")
       (print-err (cat "[FAIL] fast-path audit regressions: wire_sim=" (str f5a) " aosb_cache=" (str f5b) " flush_delta=" (str f5c) " hardened=" (str f5d))))

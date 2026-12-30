@@ -457,20 +457,20 @@
   (def- str-lt ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))
   ;; Merge two ascending i64 lists in O(N) time and O(1) stack.
   (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond ((null a) (if (null b) (reverse acc) (merge-i64s nil (cdr b) (cons (car b) acc))))
-          ((null b) (merge-i64s (cdr a) nil (cons (car a) acc)))
-          ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
-          (t (merge-i64s a (cdr b) (cons (car b) acc)))))
-  ;; Split i64 list into two halves by alternating elements in O(N) time and O(1) stack.
-  (def- split-i64 ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64)) (if (null xs) (cons a b) (split-i64 (cdr xs) b (cons (car xs) a))))
+    (cond ((null a) (if (null b) (reverse acc) (merge-i64s nil (cdr b) (cons (car b) acc)))) ((null b) (merge-i64s (cdr a) nil (cons (car a) acc)))
+          ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc))) (t (merge-i64s a (cdr b) (cons (car b) acc)))))
+  ;; Split a list into two halves by alternating elements in O(N) time and O(1) stack.
+  (def- (split-list a) ((xs (list a)) (x (list a)) (y (list a))) -> (pair (list a) (list a)) (if (null xs) (cons x y) (split-list (cdr xs) y (cons (car xs) x))))
   ;; Sort i64 list ascending in O(N log N) time and O(log N) stack via merge sort.
   (def os-fs-sort-i64 ((xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs))) xs
-      (let ((p (split-i64 xs nil nil))) (merge-i64s (os-fs-sort-i64 (car p)) (os-fs-sort-i64 (cdr p)) nil))))
-  ;; Insert string x into byte-lexicographically sorted list xs.
-  (def- ins-str ((x str) (xs (list str))) -> (list str) (cond ((null xs) (list x)) ((not (str-lt (car xs) x)) (cons x xs)) (t (cons (car xs) (ins-str x (cdr xs))))))
-  ;; Sort short bounded string list (e.g. tags <= 16) in ascending byte-lexicographic order.
-  (def os-fs-sort-str ((xs (list str))) -> (list str) (if (null xs) nil (ins-str (car xs) (os-fs-sort-str (cdr xs)))))
+    (if (or (null xs) (null (cdr xs))) xs (let ((p (split-list xs nil nil))) (merge-i64s (os-fs-sort-i64 (car p)) (os-fs-sort-i64 (cdr p)) nil))))
+  ;; Merge two byte-lexicographically ascending string lists in O(N) time and O(1) stack.
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond ((null a) (if (null b) (reverse acc) (merge-strs nil (cdr b) (cons (car b) acc)))) ((null b) (merge-strs (cdr a) nil (cons (car a) acc)))
+          ((str-lt (car b) (car a)) (merge-strs a (cdr b) (cons (car b) acc))) (t (merge-strs (cdr a) b (cons (car a) acc)))))
+  ;; Sort strings in ascending byte order in O(N log N) time and O(log N) stack; callers pass whole blob inventories, not just tags.
+  (def os-fs-sort-str ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) xs (let ((p (split-list xs nil nil))) (merge-strs (os-fs-sort-str (car p)) (os-fs-sort-str (cdr p)) nil))))
   ;; ---------------------------------------------------------------------------
   ;; 3. 64-ary Merkle BlobRef, Incremental Radix-16 Tries & SpaceRoot Hashing
   ;; ---------------------------------------------------------------------------
