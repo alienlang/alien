@@ -1285,19 +1285,15 @@
 (def xae-has-trait-p (forms) -> bool
   (cond
     ((not (pairp forms)) nil)
-    ((let ((h (xae-top-head (xae-unwrap-mod-top (car forms))))) (or (equal h "trait") (equal h "impl"))) t)
+    ((let ((h (xasc-form-head (xae-unwrap-mod-top (car forms))))) (or (equal h "trait") (equal h "impl"))) t)
     (t (xae-has-trait-p (cdr forms)))))
-
-;; Lowercase head name of a top-level form, or "" when it is not a symbol-headed list.
-(def xae-top-head (f) -> str
-  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) ""))
 
 ;; Partitions top-level forms into type declarations, traits, and everything else, each kept in source order.
 (def xae-trait-order-loop (forms decls traits rest)
   (if (not (pairp forms))
     (append (reverse decls) (append (xae-trait-topo (reverse traits)) (reverse rest)))
     (let* ((f (car forms))
-           (h (xae-top-head f)))
+           (h (xasc-form-head f)))
       (cond
         ((or (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "type"))
          (xae-trait-order-loop (cdr forms) (cons f decls) traits rest))
@@ -1425,7 +1421,7 @@
     (let ((p (car stk)))
       (cond
         ((symbolp p) (progn (xae-xat-bind-chk p) (xae-xat-chk-pat (cdr stk))))
-        ((and (pairp p) (let ((ph (xae-top-head p))) (or (equal ph "quote") (equal ph "quasiquote"))))
+        ((and (pairp p) (let ((ph (xasc-form-head p))) (or (equal ph "quote") (equal ph "quasiquote"))))
          (xae-xat-chk-pat (cdr stk)))
         ((pairp p) (xae-xat-chk-pat (cons (car p) (cons (cdr p) (cdr stk)))))
         (t (xae-xat-chk-pat (cdr stk)))))))
@@ -1466,7 +1462,7 @@
           (rem (cdr stk)))
       (if (not (pairp f))
         (xae-xat-chk-locals rem)
-        (let* ((h (xae-top-head f))
+        (let* ((h (xasc-form-head f))
                (args (if (xae-case-proper-p f) (cdr f) nil)))
           (cond
             ((or (equal h "quote") (equal h "quasiquote")) (xae-xat-chk-locals rem))
@@ -1492,7 +1488,7 @@
   (if (not (pairp forms))
     acc
     (let ((f (xae-unwrap-mod-top (car forms))))
-      (if (and (equal (xae-top-head f) "defmacro") (pairp (cdr f)) (symbolp (cadr f))
+      (if (and (equal (xasc-form-head f) "defmacro") (pairp (cdr f)) (symbolp (cadr f))
                (not (null (cadr f))))
         (xae-trait-macro-names (cdr forms) (put acc (string-downcase (str (cadr f))) t))
         (xae-trait-macro-names (cdr forms) acc)))))
@@ -1517,7 +1513,7 @@
   (if (not (pairp forms))
     t
     (let ((f (xae-unwrap-mod-top (car forms))))
-      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+      (if (and (equal (xasc-form-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
                (symbolp (car (cadr f))))
         (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) mset)))
           (if (null hit)
@@ -1531,7 +1527,7 @@
   (if (or (not (pairp forms)) (fx= (len unqual) 0))
     t
     (let ((f (xae-unwrap-mod-top (car forms))))
-      (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
+      (if (and (equal (xasc-form-head f) "trait") (pairp (cdr f)) (pairp (cadr f))
                (symbolp (car (cadr f))))
         (let ((hit (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) unqual)))
           (if (null hit)
@@ -1540,18 +1536,6 @@
               (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit) " collides with imported "
                               qn " in this unit")))))
         (xae-trait-chk-unqual-imports (cdr forms) unqual)))))
-
-;; Every lowercase symbol of a work list of forms (vectors included), as a set (the compiler's `xa-mpm-sym-set-loop`).
-(def xae-sym-set-loop ((stk (list any)) (acc xae-str-set)) -> xae-str-set
-  (if (null stk)
-    acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((symbolp x) (xae-sym-set-loop rem (if (null x) acc (put acc (string-downcase (str x)) t))))
-        ((pairp x) (xae-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
-        ((vecp x) (xae-sym-set-loop (xae-push-vec-work x (fx- (len x) 1) rem) acc))
-        (t (xae-sym-set-loop rem acc))))))
 
 ;; Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 ;; compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.

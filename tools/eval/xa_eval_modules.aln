@@ -2004,7 +2004,7 @@
         ((pairp x)
          (xae-mod-chk-priv-stk (cons (car x) (cons (cdr x) rem)) privmap ownmod))
         ((vecp x)
-         (xae-mod-chk-priv-stk (xae-push-vec-work x (fx- (len x) 1) rem) privmap ownmod))
+         (xae-mod-chk-priv-stk (xasc-vec-onto x (fx- (len x) 1) rem) privmap ownmod))
         (t (xae-mod-chk-priv-stk rem privmap ownmod))))))
 
 ;; Generated-name collision guard (twin of the compiler's xa-mod-chk-gen-collisions). Macro output in a `__xa_mod_top`
@@ -2287,7 +2287,7 @@
                (xae-mod-gen-canon rem (cons (cons "g" (cat (sub s 0 (car sp)) "__mg_c" (str k) (sub s (cdr sp) (len s)))) acc)
                  (if (has idmap id) idmap (put idmap id k)) (if (has idmap id) nid (fx+ nid 1)) pins)))))
         ((pairp x) (xae-mod-gen-canon (cons (car x) (cons (cdr x) rem)) (cons (cons "p" nil) acc) idmap nid pins))
-        ((vecp x) (xae-mod-gen-canon (xae-push-vec-work x (fx- (len x) 1) rem) (cons (cons "v" (len x)) acc) idmap nid pins))
+        ((vecp x) (xae-mod-gen-canon (xasc-vec-onto x (fx- (len x) 1) rem) (cons (cons "v" (len x)) acc) idmap nid pins))
         (t (xae-mod-gen-canon rem (cons (cons "a" x) acc) idmap nid pins))))))
 
 ;; The gensym-bearing (`__mg_`) names (lowercase set) that `xae-mod-gen-same-p` must compare exactly, over the top-level

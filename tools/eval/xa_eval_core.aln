@@ -1043,12 +1043,6 @@
       ((fx>= (car b) 64) tab)
       (t (put tab h (cons (fx+ (car b) 1) (cons (cons x v) (cdr b))))))))
 
-;; Pushes vector elements onto an iterative work stack.
-(def (xae-push-vec-work a) ((v (vec a)) (idx i64) (stk (list a))) -> (list a)
-  (if (fx< idx 0)
-    stk
-    (xae-push-vec-work v (fx- idx 1) (cons (at v idx) stk))))
-
 ;; Pushes map keys and values onto an iterative work stack.
 (def (xae-push-map-work k v) ((m (map k v)) (ks (list k)) (stk (list any))) -> (list any)
   (if (null ks)
@@ -1091,7 +1085,7 @@
                        (s2 (xae-push-map-work base (map-keys base) s1)))
                   (xae-pure-loop s2 ns)))
                ((vecp item)
-                (xae-pure-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+                (xae-pure-loop (xasc-vec-onto item (fx- (len item) 1) rem) ns))
                (t
                 (xae-pure-loop (xae-push-map-work item (map-keys item) rem) ns))))))
         (t nil)))))
@@ -1120,7 +1114,7 @@
            (let ((ns (xae-eqt-add seen item)))
              (cond
                ((vecp item)
-                (xae-wire-needs-pack-loop (xae-push-vec-work item (fx- (len item) 1) rem) ns))
+                (xae-wire-needs-pack-loop (xasc-vec-onto item (fx- (len item) 1) rem) ns))
                ((pairp item)
                 (xae-wire-needs-pack-loop (cons (car item) (cons (cdr item) rem)) ns))
                (t

@@ -1,0 +1,276 @@
+;;; Scope-call collection shared by alien-eval and alien-link.
+;;; Each tool keeps its own binding/ownership policy; this shard only walks Alien forms.
+
+;; Lowercase symbols of a work list of forms (vectors included) added to `acc`.
+(def xasc-sym-set-loop ((stk (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null stk)
+    acc
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp x) (xasc-sym-set-loop rem (if (null x) acc (put acc (string-downcase (str x)) t))))
+        ((pairp x) (xasc-sym-set-loop (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xasc-sym-set-loop (xasc-vec-onto x (fx- (len x) 1) rem) acc))
+        (t (xasc-sym-set-loop rem acc))))))
+
+;; Elements `0..i` of vector `v` prepended in order onto `rem`.
+(def (xasc-vec-onto a) ((v (vec a)) (i i64) (rem (list a))) -> (list a)
+  (if (fx< i 0) rem (xasc-vec-onto v (fx- i 1) (cons (at v i) rem))))
+
+;; Lowercase head name of a symbol-headed form, or "".
+(def xasc-form-head (f) -> str
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) ""))
+
+;; True when `hn` is one of the two names.
+(def xasc-head2-p ((hn str) (a str) (b str)) -> bool
+  (or (equal hn a) (equal hn b)))
+
+;; Tail of `x` after `n` elements, or nil when the structure runs out (improper lists included).
+(def xasc-list-tail (x (n i64)) -> any
+  (cond
+    ((not (pairp x)) nil)
+    ((fx<= n 0) x)
+    (t (xasc-list-tail (cdr x) (fx- n 1)))))
+
+;; Element `n` of `x`, or nil when `x` is shorter or improper.
+(def xasc-list-nth (x (n i64)) -> any
+  (let ((tl (xasc-list-tail x n)))
+    (if (pairp tl) (car tl) nil)))
+
+;; Adds the lowercase names a `let`-style binding list binds to `bnd`, typed binders `((name T) init)` included.
+(def xasc-bind-names (bs (bnd (map str bool))) -> (map str bool)
+  (if (not (pairp bs))
+    bnd
+    (xasc-bind-names (cdr bs) (xasc-bind-one (xasc-bind-name (car bs)) bnd))))
+
+;; The name one binding pair binds, plain `(name init)` or typed `((name T) init)`, or nil.
+(def xasc-bind-name (b) -> any
+  (if (not (pairp b))
+    nil
+    (let ((h (car b)))
+      (cond
+        ((and (symbolp h) (not (null h))) h)
+        ((and (pairp h) (symbolp (car h)) (not (null (car h)))) (car h))
+        (t nil)))))
+
+;; Adds one binder name to `bnd`.
+(def xasc-bind-one (nm (bnd (map str bool))) -> (map str bool)
+  (if (null nm) bnd (put bnd (string-downcase (str nm)) t)))
+
+;; Pushes each element of `xs` onto the call-head work stack under binder set `bnd`.
+(def xasc-uses-push (xs (bnd (map str bool)) (stk (list any))) -> (list any)
+  (if (not (pairp xs))
+    stk
+    (xasc-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
+
+;; Pushes each clause body of a `match` (`patp`: under the pattern's variables, never its constructor head) or of a
+;; `case` (its keys are data, and bind nothing).
+(def xasc-uses-clauses (cs (bnd (map str bool)) (patp bool) (stk (list any))) -> (list any)
+  (if (not (pairp cs))
+    stk
+    (xasc-uses-clauses (cdr cs) bnd patp
+      (let ((c (car cs)))
+        (if (not (pairp c))
+          stk
+          (xasc-uses-push (xasc-list-tail c 1)
+            (if patp (xasc-sym-set-loop (xasc-pat-vars (car c)) bnd) bnd)
+            stk))))))
+
+;; The variable positions of a match pattern: every element but a constructor head, which names a data variant.
+(def xasc-pat-vars (p) -> any
+  (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (xasc-list-tail p 1) (list p)))
+
+;; Lowercase names called in head position, as the compiler's `xa-mod-uses-loop` collects them: lexically bound names
+;; (parameters, `let` / `bind` / `lambda` / `match` binders) and quoted data never count, while threading steps and
+;; the unquoted parts of a quasiquote template do.
+(def xasc-uses-loop ((stk (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null stk)
+    acc
+    (let* ((it (car stk))
+           (x (car it))
+           (bnd (cdr it))
+           (rem (cdr stk))
+           (hn (if (pairp x) (xasc-form-head x) "")))
+      (cond
+        ((not (pairp x)) (xasc-uses-loop rem acc))
+        ((xasc-head2-p hn "quote" "__xa_vec_lit") (xasc-uses-loop rem acc))
+        ((equal hn "quasiquote")
+         (xasc-uses-loop (xasc-uses-unquotes (list (cons (xasc-list-nth x 1) 0)) bnd rem) acc))
+        ((or (xasc-head2-p hn "let" "let*") (equal hn "par-let")) (xasc-uses-loop (xasc-uses-let x hn bnd rem) acc))
+        ((or (xasc-head2-p hn "lambda" "bind") (equal hn "mv-let"))
+         (xasc-uses-loop
+           (xasc-uses-push (xasc-list-tail x (if (equal hn "lambda") 2 3))
+             (xasc-sym-set-loop (list (xasc-list-nth x 1)) bnd)
+             (if (equal hn "lambda") rem (xasc-uses-push (list (xasc-list-nth x 2)) bnd rem)))
+           acc))
+        ((xasc-head2-p hn "match" "recv-match")
+         (xasc-uses-loop
+           (xasc-uses-clauses (xasc-list-tail x 2) bnd t (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
+           acc))
+        ((equal hn "case")
+         (xasc-uses-loop
+           (xasc-uses-clauses (xasc-list-tail x 2) bnd nil (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
+           acc))
+        ((equal hn "cond") (xasc-uses-loop (xasc-uses-cond-clauses (xasc-list-tail x 1) bnd rem) acc))
+        ((xasc-head2-p hn "->>" "->") (xasc-uses-loop (xasc-uses-steps (xasc-list-tail x 1) bnd rem) acc))
+        (t
+         (let* ((h (car x))
+                (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
+                (acc2 (if (or (null nm) (has bnd nm)) acc (put acc nm t))))
+           (xasc-uses-loop (xasc-uses-push (if (pairp h) x (xasc-list-tail x 1)) bnd rem) acc2)))))))
+
+;; Pushes a `let` family form: the body sees every binder, while a `let*` initializer sees only the binders before
+;; it and a `let` or `par-let` initializer only the outer ones.
+(def xasc-uses-let (x (hn str) (bnd (map str bool)) (rem (list any))) -> (list any)
+  (let* ((bs (xasc-list-nth x 1))
+         (nb (xasc-bind-names bs bnd)))
+    (xasc-uses-let-inits bs (equal hn "let*") bnd (xasc-uses-push (xasc-list-tail x 2) nb rem))))
+
+;; Pushes each initializer of a binding list under the binders in scope for it.
+(def xasc-uses-let-inits (bs (seq bool) (bnd (map str bool)) (stk (list any))) -> (list any)
+  (if (not (pairp bs))
+    stk
+    (xasc-uses-let-inits (cdr bs) seq
+      (if seq (xasc-bind-one (xasc-bind-name (car bs)) bnd) bnd)
+      (xasc-uses-push (xasc-list-tail (car bs) 1) bnd stk))))
+
+;; Pushes vector template elements at the current quote depth rather than interpreting their list spine as syntax.
+(def xasc-uses-qq-elems (xs (depth i64) (stk (list any))) -> (list any)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xasc-uses-qq-elems (cdr xs) depth (cons (cons (car xs) depth) stk)))
+    (t (cons (cons xs depth) stk))))
+
+;; Pushes vector template elements without first copying the vector to a list.
+(def- xasc-qq-vec-onto ((v vec) (i i64) (depth i64) (stk (list any))) -> (list any)
+  (if (fx< i 0)
+    stk
+    (xasc-qq-vec-onto v (fx- i 1) depth (cons (cons (at v i) depth) stk))))
+
+;; Pushes only live, depth-zero unquotes onto the call-head stack under the surrounding lexical bindings.
+(def xasc-uses-unquotes ((stk (list any)) (bnd (map str bool)) (acc (list any))) -> (list any)
+  (if (null stk)
+    acc
+    (let* ((it (car stk))
+           (x (car it))
+           (depth (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((vecp x)
+         (xasc-uses-unquotes (xasc-qq-vec-onto x (fx- (len x) 1) depth rem) bnd acc))
+        ((not (pairp x)) (xasc-uses-unquotes rem bnd acc))
+        (t
+         (let* ((hn (xasc-form-head x))
+                (args (cdr x))
+                (unary (and (pairp args) (null (cdr args)))))
+           (cond
+             ((equal hn "__xa_vec_lit") (xasc-uses-unquotes (xasc-uses-qq-elems args depth rem) bnd acc))
+             ((and unary (equal hn "quasiquote"))
+              (xasc-uses-unquotes (cons (cons (car args) (fx+ depth 1)) rem) bnd acc))
+             ((and unary (xasc-head2-p hn "unquote" "unquote-splicing"))
+              (if (fx= depth 0)
+                (xasc-uses-unquotes rem bnd (cons (cons (car args) bnd) acc))
+                (xasc-uses-unquotes (cons (cons (car args) (fx- depth 1)) rem) bnd acc)))
+             (t (xasc-uses-unquotes (cons (cons (car x) depth) (cons (cons args depth) rem)) bnd acc)))))))))
+
+;; Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
+(def xasc-uses-steps (xs (bnd (map str bool)) (stk (list any))) -> (list any)
+  (if (not (pairp xs))
+    stk
+    (xasc-uses-steps (cdr xs) bnd
+      (if (and (symbolp (car xs)) (not (null (car xs))))
+        (cons (cons (list (car xs)) bnd) stk)
+        (cons (cons (car xs) bnd) stk)))))
+
+;; Pushes every element of each `cond` clause: a clause is a test plus body forms, never a call.
+(def xasc-uses-cond-clauses (cs (bnd (map str bool)) (stk (list any))) -> (list any)
+  (if (not (pairp cs))
+    stk
+    (xasc-uses-cond-clauses (cdr cs) bnd (if (pairp (car cs)) (xasc-uses-push (car cs) bnd stk) stk))))
+
+;; Body forms of a definition: the `-> <type>` return annotation and the effect tags after it name types and effects,
+;; not calls, so the scanner starts after them.
+(def xasc-def-body (rest) -> any
+  (cond
+    ((not (pairp rest)) nil)
+    ((and (symbolp (car rest)) (equal (str (car rest)) "->")) (xasc-def-body (xasc-list-tail rest 2)))
+    ((xasc-eff-form-p (car rest)) (xasc-def-body (cdr rest)))
+    (t rest)))
+
+;; Whether a form is an effect tag (`!io`) or a list of them.
+(def xasc-eff-form-p (x) -> bool
+  (cond
+    ((and (symbolp x) (not (null x))) (xasc-bang-name-p (str x)))
+    ((and (pairp x) (symbolp (car x)) (not (null (car x)))) (xasc-bang-name-p (str (car x))))
+    (t nil)))
+
+;; Whether a symbol name starts with `!`.
+(def xasc-bang-name-p ((s str)) -> bool
+  (and (fx> (len s) 1) (equal (sub s 0 1) "!")))
+
+;; Adds the lowercase parameter names of a definition header's parameter list to `bnd`.
+(def xasc-param-names (ps (bnd (map str bool))) -> (map str bool)
+  (if (not (pairp ps))
+    bnd
+    (xasc-param-names (cdr ps)
+      (let ((p (car ps)))
+        (cond
+          ((and (symbolp p) (not (null p))) (put bnd (string-downcase (str p)) t))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (put bnd (string-downcase (str (car p))) t))
+          (t bnd))))))
+
+;; Call heads of one module-body form (see the compiler's `xa-mod-form-uses`): a definition's body under its
+;; parameter names, an impl block's methods, a `defmacro` body raw, or a top-level expression.
+(def xasc-form-uses (f (acc (map str bool))) -> (map str bool)
+  (let ((hn (xasc-form-head f)))
+    (cond
+      ((or (xasc-head2-p hn "import" "export") (equal hn "type")) acc)
+      ((xasc-head2-p hn "struct" "defstruct")
+       (xasc-uses-loop (xasc-uses-specs (xasc-list-tail f 2) (map) nil) acc))
+      ((equal hn "data") (xasc-uses-loop (xasc-uses-variant-specs (xasc-list-tail f 2) nil) acc))
+      ((equal hn "trait") (xasc-trait-uses (xasc-list-tail f 2) acc))
+      ((and (equal hn "defmacro") (pairp (cdr f))) (xasc-sym-set-loop (list (xasc-list-tail f 2)) acc))
+      ((and (or (xasc-head2-p hn "def" "def-") (xasc-head2-p hn "defun" "defun-local")) (pairp (cdr f)))
+       (let ((bnd (xasc-param-names (xasc-list-nth f 2) (map))))
+         (xasc-uses-loop
+           (xasc-uses-push (xasc-def-body (xasc-list-tail f 3)) bnd (xasc-uses-specs (xasc-list-nth f 2) bnd nil))
+           acc)))
+      ((and (equal hn "impl") (pairp (cdr f))) (xasc-impl-uses (xasc-list-tail f 2) acc))
+      (t (xasc-uses-loop (list (cons f (map))) acc)))))
+
+;; Pushes the refinement predicate of each `(name type pred ...)` spec: a predicate is code, a type is not.
+(def xasc-uses-specs (ps (bnd (map str bool)) (stk (list any))) -> (list any)
+  (if (not (pairp ps))
+    stk
+    (xasc-uses-specs (cdr ps) bnd
+      (if (pairp (car ps)) (xasc-uses-push (xasc-list-tail (car ps) 2) bnd stk) stk))))
+
+;; Pushes the refinement predicates of every variant's fields in a `data` declaration.
+(def xasc-uses-variant-specs (vs (stk (list any))) -> (list any)
+  (if (not (pairp vs))
+    stk
+    (xasc-uses-variant-specs (cdr vs)
+      (if (pairp (car vs)) (xasc-uses-specs (xasc-list-tail (car vs) 1) (map) stk) stk))))
+
+;; Call heads of the default method bodies a trait declaration carries; its signatures declare no calls.
+(def xasc-trait-uses (ms (acc (map str bool))) -> (map str bool)
+  (if (not (pairp ms))
+    acc
+    (xasc-trait-uses (cdr ms)
+      (if (and (pairp (car ms)) (symbolp (car (car ms)))
+               (let ((h (string-downcase (str (car (car ms))))))
+                 (or (xasc-head2-p h "def" "def-") (xasc-head2-p h "defun" "defun-local"))))
+        (xasc-form-uses (car ms) acc)
+        acc))))
+
+;; Call heads of an impl block's method definitions.
+(def xasc-impl-uses (ms (acc (map str bool))) -> (map str bool)
+  (if (not (pairp ms))
+    acc
+    (xasc-impl-uses (cdr ms) (if (pairp (car ms)) (xasc-form-uses (car ms) acc) acc))))
+
+;; Call heads of a whole module body.
+(def xasc-mod-body-uses (body (acc (map str bool))) -> (map str bool)
+  (if (not (pairp body))
+    acc
+    (xasc-mod-body-uses (cdr body) (xasc-form-uses (car body) acc))))

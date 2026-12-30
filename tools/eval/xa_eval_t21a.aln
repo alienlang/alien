@@ -989,7 +989,7 @@
     ((not (pairp forms)) nil)
     ((let ((f (xae-unwrap-mod-top (car forms))))
        (and (pairp f)
-            (or (and (equal (xae-top-head f) "impl") (xae-t15-impl-par-form-p (cdr f)))
+            (or (and (equal (xasc-form-head f) "impl") (xae-t15-impl-par-form-p (cdr f)))
                 (and (xae-impl-def-head-p (car f)) (pairp (cdr f)) (pairp (cadr f)) (pairp (cdr (cadr f)))))))
      t)
     (t (xae-t21n-need-p (cdr forms)))))
@@ -1001,7 +1001,7 @@
     ((not (pairp forms)) nil)
     ((let* ((f (xae-unwrap-mod-top (car forms)))
             (args (if (pairp f) (cdr f) nil))
-            (hdr (if (and (equal (xae-top-head f) "impl") (xae-t15-impl-par-form-p args)) (cadr args) nil))
+            (hdr (if (and (equal (xasc-form-head f) "impl") (xae-t15-impl-par-form-p args)) (cadr args) nil))
             (tg (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))) (cadr hdr) nil)))
        (and (pairp tg) (symbolp (car tg)) (not (null (car tg))) (equal (str (car tg)) "?")))
      t)
@@ -1040,7 +1040,7 @@
     acc
     (let* ((f (xae-unwrap-mod-top (car forms)))
            (args (if (pairp f) (cdr f) nil))
-           (hdr (if (and (equal (xae-top-head f) "impl") (xae-t15-impl-par-form-p args)) (cadr args) nil))
+           (hdr (if (and (equal (xasc-form-head f) "impl") (xae-t15-impl-par-form-p args)) (cadr args) nil))
            (tg (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))) (cadr hdr) nil)))
       (xae-t21n-bimpls (cdr forms)
         (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (pairp tg) (symbolp (car tg)) (not (null (car tg))))
@@ -1055,7 +1055,7 @@
 ;; Rewrites one top-level form; declarations other than definitions and impls are kept verbatim. A parameterized impl's
 ;; methods are rewritten under the impl's abstract context (xae-t21n-impl-cx).
 (def xae-t21n-top (f cx)
-  (let ((h (xae-top-head f)))
+  (let ((h (xasc-form-head f)))
     (cond
       ((xae-impl-def-head-p (if (pairp f) (car f) nil)) (xae-t21n-def f cx))
       ((and (equal h "impl") (xae-case-proper-p f) (pairp (cdr f)))
@@ -2254,7 +2254,7 @@
     acc
     (let* ((f (xae-unwrap-mod-top (car forms)))
            (args (if (pairp f) (cdr f) nil))
-           (hdr (if (and (equal (xae-top-head f) "impl") (pairp args) (not (xae-t15-impl-par-form-p args))) (car args) nil))
+           (hdr (if (and (equal (xasc-form-head f) "impl") (pairp args) (not (xae-t15-impl-par-form-p args))) (car args) nil))
            (tnm (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))) ""))
            (tg (if (and (pairp hdr) (pairp (cdr hdr)) (null (cddr hdr))) (cadr hdr) nil))
            (tr (if (equal tnm "") nil (get (at (at cx 0) 1) tnm))))

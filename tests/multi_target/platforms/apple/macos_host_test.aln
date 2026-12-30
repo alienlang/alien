@@ -134,7 +134,7 @@
 
 ;; The evaluator shards in EVAL_MODULES concatenation order, so a Make-free run assembles the same unit.
 (def mh-eval-shards () -> (list str)
-  (list "tools/eval/xa_eval_scope.aln" "tools/eval/xa_eval_core.aln" "tools/eval/xa_eval_control.aln"
+  (list "tools/common/xa_scope_scan.aln" "tools/eval/xa_eval_scope.aln" "tools/eval/xa_eval_core.aln" "tools/eval/xa_eval_control.aln"
         "tools/eval/xa_eval_types.aln" "tools/eval/xa_eval_traits.aln" "tools/eval/xa_eval_hot.aln"
         "tools/eval/xa_eval_builtins.aln" "tools/eval/xa_eval_modules.aln" "tools/eval/xa_eval_validate.aln"
         "tools/eval/xa_eval_match.aln" "tools/eval/xa_eval_dispatch.aln" "tests/tools/eval/xa_eval_tests_a.aln"
