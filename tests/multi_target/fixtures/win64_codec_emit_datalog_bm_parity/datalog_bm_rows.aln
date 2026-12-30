@@ -1,0 +1,258 @@
+;;; Row emitter exercising pure query.datalog_bm SCC transitive closure and 3-way chain bitmatrix fast paths.
+(import query.datalog_bm :as bm)
+(import query.datalog_arena :as ar)
+(import query.datalog_ast :as ast)
+(import observe :as obs)
+
+;; Construct a fresh arena with 2 binary predicates (0="h", 1="e") and custom limits.
+(def- mk-arena2 ((dom i64) (mtup i64) (msteps i64)) -> !i32-vec
+  (let* ((preds (vec (ast/make-dlpredmeta 0 "h" 2) (ast/make-dlpredmeta 1 "e" 2)))
+         (lim (ast/make-dataloglimits 4096 64 64 8 8 mtup 10000 msteps (fx+ dom 16))))
+    (ar/arena-init-atoms (ar/arena-new preds (vec) lim) dom)))
+
+;; Construct a fresh arena with 3 binary predicates (0="h", 1="u", 2="d") and custom limits.
+(def- mk-arena3 ((dom i64) (mtup i64) (msteps i64)) -> !i32-vec
+  (let* ((preds (vec (ast/make-dlpredmeta 0 "h" 2) (ast/make-dlpredmeta 1 "u" 2) (ast/make-dlpredmeta 2 "d" 2)))
+         (lim (ast/make-dataloglimits 4096 64 64 8 8 mtup 10000 msteps (fx+ dom 16))))
+    (ar/arena-init-atoms (ar/arena-new preds (vec) lim) dom)))
+
+;; Insert a list of (a . b) pairs into predicate p of arena m.
+(def- ins-pairs ((m !i32-vec) (p i64) (ps (list (pair i64 i64)))) -> !i32-vec
+  (if (null ps) m
+    (let ((ab (car ps)))
+      (ins-pairs (ar/rel-insert-full-2 m p (car ab) (cdr ab)) p (cdr ps)))))
+
+;; Encode a pair (a . b) as an integer key a*4096 + b for deterministic sorting.
+(def- pair-key ((p (pair i64 i64))) -> i64
+  (fx+ (fx* (car p) 4096) (cdr p)))
+
+;; Insert (a . b) into a sorted list ordered by pair-key.
+(def- insert-sorted ((x (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null xs) (list x))
+    ((fx<= (pair-key x) (pair-key (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Sort a list of (a . b) pairs lexicographically.
+(def- sort-pairs ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs) acc (sort-pairs (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Read all tuples of predicate p from arena tuple slab into a list.
+(def- read-tups ((m &i32-vec) (off i64) (i i64) (cnt i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i cnt) acc
+    (let ((p (fx+ off (fxshl i 1))))
+      (read-tups m off (fx+ i 1) cnt (cons (cons (i32-vec-ref m p) (i32-vec-ref m (fx+ p 1))) acc)))))
+
+;; Render sorted pairs as "a,b;..." using tail recursion.
+(def- fmt-pairs ((ps (list (pair i64 i64))) (acc str)) -> str
+  (if (null ps) acc
+    (let ((p (car ps)))
+      (fmt-pairs (cdr ps) (cat acc (str (car p)) "," (str (cdr p)) ";")))))
+
+;; Digest a canonical string as len:fnv:djb2:crc.
+(def- digest-str ((s str)) -> str
+  (let ((n (len s)))
+    (cat (str n) ":"
+         (obs/hex-u32 (obs/fnv1a32-range s 0 n 2166136261)) ":"
+         (obs/hex-u32 (obs/djb2-range s 0 n 5381)) ":"
+         (obs/hex-u32 (obs/crc32-range s 0 n 4294967295)))))
+
+;; Verify every emitted tuple has its corresponding bit set in the arena bitmatrix when allocated.
+(def- bm-matches-tups? ((m &i32-vec) (boff i64) (stride i64) (ps (list (pair i64 i64)))) -> bool
+  (cond
+    ((fx< boff 0) t)
+    ((null ps) t)
+    (t (let* ((p (car ps))
+              (wp (fx+ boff (fx+ (fx* (car p) stride) (fxshr (cdr p) 5))))
+              (bit (fxand (fxshr (i32-vec-ref m wp) (fxand (cdr p) 31)) 1)))
+         (if (fx= bit 0) nil (bm-matches-tups? m boff stride (cdr ps)))))))
+
+;; Print a single summary row for predicate 0 after calling try-tc-scc or try-chain3-bm.
+(def- report-rel ((tag str) (id str) (m &i32-vec) (msteps0 i64)) -> str !io
+  (let* ((ret (i32-vec-ref m (ar/h-ret)))
+         (iters (i32-vec-ref m (ar/h-iters)))
+         (steps-used (fx- msteps0 (i32-vec-ref m (ar/h-steps))))
+         (tot (i32-vec-ref m (ar/h-tot)))
+         (hd (ar/rdesc m 0))
+         (cnt (i32-vec-ref m (fx+ hd 1)))
+         (tups (i32-vec-ref m (fx+ hd 3)))
+         (boff (i32-vec-ref m (fx+ hd 9)))
+         (stride (i32-vec-ref m (fx+ hd 12)))
+         (ps (sort-pairs (read-tups m tups 0 cnt nil) nil))
+         (bmok (bm-matches-tups? m boff stride ps))
+         (canon (fmt-pairs ps "")))
+    (print (cat tag "=" id "," (str ret) "," (str cnt) "," (str iters) ","
+                (str steps-used) "," (str tot) "," (obs/flag bmok) "," (digest-str canon)))))
+
+;; Run one try-tc-scc case and print its canonical digest row.
+(def- run-tc-case ((id str) (dom i64) (base (list (pair i64 i64))) (edges (list (pair i64 i64)))
+                   (ekcol i64) (swap bool) (max-iters i64) (mtup i64) (msteps i64)) -> str !io
+  (let* (((m0 !i32-vec) (ins-pairs (ins-pairs (mk-arena2 dom mtup msteps) 0 base) 1 edges))
+         (m1 (bm/try-tc-scc m0 0 1 ekcol swap max-iters)))
+    (report-rel "tc" id m1 msteps)))
+
+;; Run a try-tc-scc reuse case (run once, insert one more edge, run again).
+(def- run-tc-reuse () -> str !io
+  (let* ((base (list (cons 0 1)))
+         (edges1 (list (cons 1 2) (cons 2 3)))
+         (msteps 50000)
+         ((m0 !i32-vec) (ins-pairs (ins-pairs (mk-arena2 6 1000 msteps) 0 base) 1 edges1))
+         ((m1 !i32-vec) (bm/try-tc-scc m0 0 1 0 nil 100))
+         ((m2 !i32-vec) (ar/rel-insert-full-2 m1 1 3 4))
+         (m3 (bm/try-tc-scc m2 0 1 0 nil 100)))
+    (report-rel "tc" "reuse" m3 msteps)))
+
+;; Run all try-tc-scc rows covering guards, empty relations, SCC cycles, modes, bit 31, and budgets.
+(def- run-tc () -> i64 !io
+  (let ((chain-b (list (cons 0 1)))
+        (chain-e (list (cons 1 2) (cons 2 3) (cons 3 4)))
+        (cyc-b (list (cons 0 1)))
+        (cyc-e (list (cons 1 2) (cons 2 1) (cons 2 3)))
+        (self-b (list (cons 0 0)))
+        (self-e (list (cons 0 0) (cons 0 1)))
+        (multi-b (list (cons 0 1) (cons 4 5)))
+        (multi-e (list (cons 1 2) (cons 2 3) (cons 3 1) (cons 3 4) (cons 5 6) (cons 6 5) (cons 6 7)))
+        (b32-b (list (cons 0 30) (cons 31 0)))
+        (b32-e (list (cons 30 31) (cons 31 29) (cons 29 30)))
+        (b33-b (list (cons 0 31)))
+        (b33-e (list (cons 31 32) (cons 32 0)))
+        (b64-b (list (cons 0 62)))
+        (b64-e (list (cons 62 63) (cons 63 31) (cons 31 62))))
+    ;; Guard & empty cases.
+    (run-tc-case "dom0" 0 nil nil 0 nil 100 1000 50000)
+    (run-tc-case "dom1_ok" 1 (list (cons 0 0)) (list (cons 0 0)) 0 nil 10 1000 50000)
+    (run-tc-case "dom2_ok" 2 (list (cons 0 1)) (list (cons 1 0)) 0 nil 10 1000 50000)
+    (run-tc-case "dom4_ok" 4 (list (cons 3 3)) (list (cons 3 2)) 0 nil 10 1000 50000)
+    (run-tc-case "dom2049" 2049 chain-b chain-e 0 nil 2100 1000 50000)
+    (run-tc-case "dom2048_empty" 2048 nil chain-e 0 nil 2100 1000 50000)
+    (run-tc-case "empty_base" 8 nil chain-e 0 nil 100 1000 50000)
+    (run-tc-case "empty_edge" 8 chain-b nil 0 nil 100 1000 50000)
+    (run-tc-case "mi_eq" 6 chain-b chain-e 0 nil 7 1000 50000)
+    (run-tc-case "mi_ok" 6 chain-b chain-e 0 nil 8 1000 50000)
+    (run-tc-case "oob_ba_neg" 6 (list (cons -1 1)) chain-e 0 nil 100 1000 50000)
+    (run-tc-case "oob_ba_dom" 6 (list (cons 6 1)) chain-e 0 nil 100 1000 50000)
+    (run-tc-case "oob_bb_neg" 6 (list (cons 0 -1)) chain-e 0 nil 100 1000 50000)
+    (run-tc-case "oob_bb_dom" 6 (list (cons 0 6)) chain-e 0 nil 100 1000 50000)
+    (run-tc-case "oob_ea_neg" 6 chain-b (list (cons -1 1)) 0 nil 100 1000 50000)
+    (run-tc-case "oob_ea_dom" 6 chain-b (list (cons 6 1)) 0 nil 100 1000 50000)
+    (run-tc-case "oob_eb_neg" 6 chain-b (list (cons 1 -1)) 0 nil 100 1000 50000)
+    (run-tc-case "oob_eb_dom" 6 chain-b (list (cons 1 6)) 0 nil 100 1000 50000)
+    (run-tc-case "end_base_a" 6 (list (cons 5 0)) (list (cons 0 1)) 0 nil 100 1000 50000)
+    (run-tc-case "end_base_b" 6 (list (cons 0 5)) (list (cons 5 4)) 0 nil 100 1000 50000)
+    ;; chain-b + chain-e: cnt0=1, ecnt=3, tot-h=4, max-deg=1 -> old-tot=4, new-tot=7, est-steps=4*1+6+1=11.
+    (run-tc-case "mtup_eq" 6 chain-b chain-e 0 nil 100 7 50000)
+    (run-tc-case "mtup_short" 6 chain-b chain-e 0 nil 100 6 50000)
+    (run-tc-case "step_eq" 6 chain-b chain-e 0 nil 100 1000 11)
+    (run-tc-case "step_short" 6 chain-b chain-e 0 nil 100 1000 10)
+    ;; Reachability, cycles, modes, and multi-word sign-bit cases.
+    (run-tc-case "chain_dir" 6 chain-b chain-e 0 nil 100 1000 50000)
+    (run-tc-case "chain_rev" 6 (list (cons 0 4)) chain-e 1 nil 100 1000 50000)
+    (run-tc-case "chain_swp" 6 (list (cons 1 0)) chain-e 0 t 100 1000 50000)
+    (run-tc-case "chain_rev_swp" 6 (list (cons 4 0)) chain-e 1 t 100 1000 50000)
+    (run-tc-case "self_loop" 4 self-b self-e 0 nil 100 1000 50000)
+    (run-tc-case "cycle2" 5 cyc-b cyc-e 0 nil 100 1000 50000)
+    (run-tc-case "cycle2_swp" 5 (list (cons 1 0)) cyc-e 0 t 100 1000 50000)
+    (run-tc-case "multi_scc" 8 multi-b multi-e 0 nil 100 1000 50000)
+    (run-tc-case "multi_scc_rev" 8 (list (cons 0 7)) multi-e 1 nil 100 1000 50000)
+    (run-tc-case "diamond" 6 (list (cons 0 1)) (list (cons 1 2) (cons 1 3) (cons 2 4) (cons 3 4) (cons 4 5)) 0 nil 100 1000 50000)
+    (run-tc-case "disconn" 6 (list (cons 0 1) (cons 3 4)) (list (cons 1 2) (cons 4 5)) 0 nil 100 1000 50000)
+    (run-tc-case "bit31_32" 32 b32-b b32-e 0 nil 100 1000 50000)
+    (run-tc-case "bit31_33" 33 b33-b b33-e 0 nil 100 1000 50000)
+    (run-tc-case "bit63_64" 64 b64-b b64-e 0 nil 100 1000 50000)
+    (run-tc-reuse)
+    0))
+
+;; Run one try-chain3-bm case and print its canonical digest row.
+(def- run-c3-case ((id str) (dom i64) (base (list (pair i64 i64)))
+                   (us (list (pair i64 i64))) (ukcol i64)
+                   (ds (list (pair i64 i64))) (dkcol i64)
+                   (swap-dh bool) (max-iters i64) (mtup i64) (msteps i64)) -> str !io
+  (let* (((m0 !i32-vec) (ins-pairs (ins-pairs (ins-pairs (mk-arena3 dom mtup msteps) 0 base) 1 us) 2 ds))
+         (m1 (bm/try-chain3-bm m0 0 1 ukcol 2 dkcol swap-dh max-iters)))
+    (report-rel "c3" id m1 msteps)))
+
+;; Run all try-chain3-bm rows covering guards, empties, masked/full-stride, swap-dh, key cols, and budgets.
+(def- run-c3 () -> i64 !io
+  (let ((b1 (list (cons 3 4)))
+        (u1 (list (cons 3 2) (cons 2 1) (cons 1 0)))
+        (d1 (list (cons 4 5) (cons 5 6) (cons 6 7)))
+        ;; With b1={(3,4)}, u1={(3,2),(2,1),(1,0)}, d1={(4,5),(5,6),(6,7)}:
+        ;; iter 1 adds (2,5), iter 2 adds (1,6), iter 3 adds (0,7), iter 4 converges (ndh=0).
+        (u-sw (list (cons 2 3) (cons 1 2) (cons 0 1)))
+        (d-sw (list (cons 5 4) (cons 6 5) (cons 7 6)))
+        (b2 (list (cons 1 2) (cons 4 4)))
+        (u2 (list (cons 1 0) (cons 0 1) (cons 4 3) (cons 3 4)))
+        (d2 (list (cons 2 3) (cons 3 2) (cons 4 5) (cons 5 4)))
+        (b32 (list (cons 15 16)))
+        (u32 (list (cons 15 0) (cons 0 31)))
+        (d32 (list (cons 16 31) (cons 31 0)))
+        (b64 (list (cons 31 32)))
+        (u64 (list (cons 31 63) (cons 63 0)))
+        (d64 (list (cons 32 63) (cons 63 31)))
+        (b960 (list (cons 10 20)))
+        (u960 (list (cons 10 959)))
+        (d960 (list (cons 20 959)))
+        (b961 (list (cons 10 20)))
+        (u961 (list (cons 10 960)))
+        (d961 (list (cons 20 960))))
+    ;; Guard & empty cases.
+    (run-c3-case "dom0" 0 nil nil 0 nil 0 nil 100 1000 50000)
+    (run-c3-case "dom1_ok" 1 (list (cons 0 0)) (list (cons 0 0)) 0 (list (cons 0 0)) 0 nil 2 1000 50000)
+    (run-c3-case "dom2_ok" 2 (list (cons 0 1)) (list (cons 0 1)) 0 (list (cons 1 0)) 0 nil 10 1000 50000)
+    (run-c3-case "dom4_ok" 4 (list (cons 3 2)) (list (cons 3 1)) 0 (list (cons 2 3)) 0 nil 10 1000 50000)
+    (run-c3-case "dom2049" 2049 b1 u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "dom2048_empty" 2048 nil u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "empty_b" 8 nil u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "empty_u" 8 b1 nil 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "empty_d" 8 b1 u1 0 nil 0 nil 100 1000 50000)
+    (run-c3-case "mi_1" 8 b1 u1 0 d1 0 nil 1 1000 50000)
+    (run-c3-case "mi_1_isolated" 8 b1 (list (cons 3 3)) 0 (list (cons 4 4)) 0 nil 1 1000 50000)
+    (run-c3-case "mi_2_ok" 8 b1 (list (cons 3 2)) 0 (list (cons 4 5)) 0 nil 2 1000 50000)
+    (run-c3-case "mi_2_short" 8 b1 u1 0 d1 0 nil 2 1000 50000)
+    (run-c3-case "mi_3_short" 8 b1 u1 0 d1 0 nil 3 1000 50000)
+    (run-c3-case "mi_4_ok" 8 b1 u1 0 d1 0 nil 4 1000 50000)
+    (run-c3-case "add0_mtup_eq" 8 b1 (list (cons 3 3)) 0 (list (cons 4 4)) 0 nil 100 3 50000)
+    (run-c3-case "add0_step0" 8 b1 (list (cons 3 3)) 0 (list (cons 4 4)) 0 nil 100 1000 5)
+    (run-c3-case "oob_ba_neg" 8 (list (cons -1 4)) u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_ba_dom" 8 (list (cons 8 4)) u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_bb_neg" 8 (list (cons 3 -1)) u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_bb_dom" 8 (list (cons 3 8)) u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_ua_neg" 8 b1 (list (cons -1 2)) 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_ub_dom" 8 b1 (list (cons 3 8)) 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "oob_da_neg" 8 b1 u1 0 (list (cons -1 5)) 0 nil 100 1000 50000)
+    (run-c3-case "oob_db_dom" 8 b1 u1 0 (list (cons 4 8)) 0 nil 100 1000 50000)
+    (run-c3-case "end_base_ab" 8 (list (cons 7 7)) (list (cons 7 6)) 0 (list (cons 7 6)) 0 nil 100 1000 50000)
+    (run-c3-case "end_ud_b" 8 (list (cons 1 2)) (list (cons 1 7)) 0 (list (cons 2 7)) 0 nil 100 1000 50000)
+    ;; Budgets: cnt0=1, ucnt=3, dcnt=3, added=3, mdu=1, mdd=1 -> old-tot=7, new-tot=10.
+    ;; step-lim = (rem - 7) / 2 - 1; rem=15 -> step-lim=3 (ok); rem=14 -> step-lim=2 (refuse); rem=8 -> step-lim=-1.
+    (run-c3-case "mtup_eq" 8 b1 u1 0 d1 0 nil 100 10 50000)
+    (run-c3-case "mtup_short" 8 b1 u1 0 d1 0 nil 100 9 50000)
+    (run-c3-case "step_eq" 8 b1 u1 0 d1 0 nil 100 1000 15)
+    (run-c3-case "step_short" 8 b1 u1 0 d1 0 nil 100 1000 14)
+    (run-c3-case "step_neg" 8 b1 u1 0 d1 0 nil 100 1000 8)
+    ;; Functional cases: key cols, swap-dh, cycles, bit 31, stride 30 (masked), stride 31 (full-stride).
+    (run-c3-case "chain_uk0_dk0" 8 b1 u1 0 d1 0 nil 100 1000 50000)
+    (run-c3-case "chain_uk1_dk0" 8 b1 u-sw 1 d1 0 nil 100 1000 50000)
+    (run-c3-case "chain_uk0_dk1" 8 b1 u1 0 d-sw 1 nil 100 1000 50000)
+    (run-c3-case "chain_uk1_dk1" 8 b1 u-sw 1 d-sw 1 nil 100 1000 50000)
+    (run-c3-case "chain_swp_dh" 8 (list (cons 4 3)) d1 0 u1 0 t 100 1000 50000)
+    (run-c3-case "chain_swp_rev" 8 (list (cons 4 3)) d-sw 1 u-sw 1 t 100 1000 50000)
+    (run-c3-case "swp_dh_masked" 8 (list (cons 4 3)) (list (cons 3 2) (cons 5 6)) 0 (list (cons 4 5) (cons 2 7)) 0 t 100 1000 50000)
+    (run-c3-case "swp_dh_rev" 8 (list (cons 4 3)) (list (cons 2 3) (cons 6 5)) 1 (list (cons 5 4) (cons 7 2)) 1 t 100 1000 50000)
+    (run-c3-case "swp_dh_masked_3hop" 8 (list (cons 4 3)) (list (cons 3 2) (cons 5 6) (cons 7 0)) 0 (list (cons 4 5) (cons 2 7) (cons 6 1)) 0 t 100 1000 50000)
+    (run-c3-case "swp_dh_rev_3hop" 8 (list (cons 4 3)) (list (cons 2 3) (cons 6 5) (cons 0 7)) 1 (list (cons 5 4) (cons 7 2) (cons 1 6)) 1 t 100 1000 50000)
+    (run-c3-case "swp_dh_mword" 64 (list (cons 36 3)) (list (cons 3 34) (cons 5 38)) 0 (list (cons 36 5) (cons 34 39)) 0 t 100 1000 50000)
+    (run-c3-case "cycle_ud" 8 b2 u2 0 d2 0 nil 100 1000 50000)
+    (run-c3-case "bit31_32" 32 b32 u32 0 d32 0 nil 100 1000 50000)
+    (run-c3-case "bit63_64" 64 b64 u64 0 d64 0 nil 100 1000 50000)
+    (run-c3-case "stride30_960" 960 b960 u960 0 d960 0 nil 100 1000 50000)
+    (run-c3-case "stride31_961" 961 b961 u961 0 d961 0 nil 100 1000 50000)
+    (run-c3-case "stride31_swp" 961 (list (cons 20 10)) (list (cons 10 959) (cons 958 960)) 0 (list (cons 20 958) (cons 959 957)) 0 t 100 1000 50000)
+    0))
+
+;; Run every datalog_bm row group and close with complete.
+(def xa-cli-main () -> i64 !io
+  (run-tc)
+  (run-c3)
+  (print "complete")
+  0)
