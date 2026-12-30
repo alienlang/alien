@@ -213,9 +213,21 @@
       ((fx= (at s pos) ch) pos)
       (t (dec-delim s (fx+ pos 1) n ch))))
 
+  ;; True when s[i..d) holds only decimal digits.
+  (def- dec-digits-p ((s str) (i i64) (d i64)) -> bool
+    (or (fx>= i d) (and (fx>= (at s i) 48) (fx<= (at s i) 57) (dec-digits-p s (fx+ i 1) d))))
+
+  ;; True when s[pos..d) spells an integer the way the encoder does: an optional minus, then either
+  ;; zero or a non-zero digit and up to 18 more. string-to-number alone would accept a prefix, so it
+  ;; only runs once the spelling is exact, and the digit cap keeps it away from frame-sized numerals.
+  (def- dec-canon-int-p ((s str) (pos i64) (d i64)) -> bool
+    (let* ((neg (and (fx< pos d) (fx= (at s pos) 45))) (b (if neg (fx+ pos 1) pos)) (k (fx- d b)))
+      (and (fx>= k 1) (fx<= k 19) (dec-digits-p s b d)
+           (if (fx= (at s b) 48) (and (not neg) (fx= k 1)) t))))
+
   (def- dec-i64-until ((s str) (pos i64) (n i64) (ch i64)) -> (res/Result (pair i64 i64) str)
     (let ((d (dec-delim s pos n ch)))
-      (if (or (fx< d 0) (fx= d pos))
+      (if (or (fx< d 0) (not (dec-canon-int-p s pos d)))
         (res/Err "ERR_CORRUPT: bad integer in reply frame")
         (let ((v (string-to-number (sub s pos d))))
           (if (fixnump v) (res/Ok (cons v (fx+ d 1))) (res/Err "ERR_CORRUPT: non-fixnum integer"))))))
@@ -227,16 +239,25 @@
         (if (res/err-p r) (res/Err (res/err-err r))
           (dec-list-n s (cdr (res/ok-val r)) n (fx- rem 1) depth (cons (car (res/ok-val r)) acc))))))
 
-  (def- dec-map-n ((s str) (pos i64) (n i64) (rem i64) (depth i64) (acc (map str str))) -> (res/Result (pair (map str str) i64) str)
+  ;; Byte order between a and b from i onward: negative, zero, or positive.
+  (def- dec-key-cmp ((a str) (b str) (i i64)) -> i64
+    (cond ((and (fx>= i (len a)) (fx>= i (len b))) 0) ((fx>= i (len a)) -1) ((fx>= i (len b)) 1)
+          ((fx= (at a i) (at b i)) (dec-key-cmp a b (fx+ i 1))) (t (fx- (at a i) (at b i)))))
+
+  ;; Decode rem map pairs whose keys must strictly ascend, as the encoder emits them. Without this a
+  ;; repeated key overwrites its earlier value, so the frame would decode to fewer pairs than it declares.
+  (def- dec-map-n ((s str) (pos i64) (n i64) (rem i64) (depth i64) (prev (? str))
+                   (acc (map str str))) -> (res/Result (pair (map str str) i64) str)
     (if (fx<= rem 0)
       (res/Ok (cons acc pos))
       (let ((rk (dec-val-at s pos n (fx- depth 1))))
-        (if (or (res/err-p rk) (not (stringp (car (res/ok-val rk)))))
+        (if (or (res/err-p rk) (not (stringp (car (res/ok-val rk))))
+                (and (not (null prev)) (fx<= (dec-key-cmp (car (res/ok-val rk)) prev 0) 0)))
           (res/Err "ERR_CORRUPT: bad map key")
           (let ((rv (dec-val-at s (cdr (res/ok-val rk)) n (fx- depth 1))))
             (if (or (res/err-p rv) (not (stringp (car (res/ok-val rv)))))
               (res/Err "ERR_CORRUPT: bad map val")
-              (dec-map-n s (cdr (res/ok-val rv)) n (fx- rem 1) depth
+              (dec-map-n s (cdr (res/ok-val rv)) n (fx- rem 1) depth (car (res/ok-val rk))
                          (put acc (car (res/ok-val rk)) (car (res/ok-val rv))))))))))
 
   (def- dec-n-seq ((s str) (pos i64) (n i64) (k i64) (depth i64) (acc (list any))) -> (res/Result (pair (list any) i64) str)
@@ -342,7 +363,7 @@
             (let ((rc (dec-i64-until s p1 n 59)))
               (if (or (res/err-p rc) (fx< (car (res/ok-val rc)) 0))
                 (res/Err "ERR_CORRUPT: bad map count")
-                (let ((rm (dec-map-n s (cdr (res/ok-val rc)) n (car (res/ok-val rc)) depth (map)))) (if (res/err-p rm) (res/Err (res/err-err rm)) (dec-ok (car (res/ok-val rm)) (cdr (res/ok-val rm))))))))
+                (let ((rm (dec-map-n s (cdr (res/ok-val rc)) n (car (res/ok-val rc)) depth nil (map)))) (if (res/err-p rm) (res/Err (res/err-err rm)) (dec-ok (car (res/ok-val rm)) (cdr (res/ok-val rm))))))))
            ((fx= tag 80)
             (let ((ra (dec-val-at s p1 n (fx- depth 1))))
               (if (res/err-p ra) ra
@@ -352,11 +373,12 @@
            (t (res/Err "ERR_CORRUPT: unknown canonical tag")))))))
 
   (def os-fs-svc-decode-val ((enc str)) -> (res/Result any str)
+    (if (fx> (len enc) (MAX-RPC-FRAME-BYTES)) (res/Err "ERR_LIMIT: reply exceeds MAX-RPC-FRAME-BYTES")
     (let ((r (dec-val-at enc 0 (len enc) 16)))
       (cond
         ((res/err-p r) (res/Err (res/err-err r)))
         ((not (fx= (cdr (res/ok-val r)) (len enc))) (res/Err "ERR_CORRUPT: trailing bytes in reply frame"))
-        (t (res/Ok (car (res/ok-val r)))))))
+        (t (res/Ok (car (res/ok-val r))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Runtime Validators, Lease & Emergency-Quarantine Helpers

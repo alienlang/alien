@@ -23,6 +23,7 @@
 (import os.fs_core)
 (import os.fs_sync)
 (import os.fs_net_sync)
+(import os.fs_service)
 (import os.hal_types :as ht)
 (import os.hal_sim_flash :as sf)
 (import os.hal_flash_ej :as ej)
@@ -1006,6 +1007,27 @@
                 " ns_16000=" (str (cdr ns)) " 400k ascending keys sorted"))
     (if ok 0 1)))
 
+;; True when the reply decoder refuses every frame in xs.
+(def- reply-errs-p ((xs (list str))) -> bool
+  (or (null xs) (and (res/err-p (os-fs-svc-decode-val (car xs))) (reply-errs-p (cdr xs)))))
+
+;; The canonical reply codec must refuse spellings its encoder can't emit. A prefix integer parse
+;; once read "0x10" as 0 and "5abc" as 5, while a repeated map key silently dropped the earlier value.
+(def- check-canonical-reply-decoder () -> i64
+  (let* ((om (make-objectmeta 5 (sha256 "cid") 1 0 0 1 0 1 3 10 100 100 1 "lbl" (list "t1")
+                              (put (put (map) "b" "2") "a" "1")))
+         (vals (list 0 1152921504606846975 -1152921504606846976 "a;b:c" om))
+         (round (os-fs-svc-decode-val (res/ok-val (os-fs-svc-canon-val vals))))
+         (ok (and (res/ok-p round) (equal (res/ok-val round) vals)
+                  (res/ok-p (os-fs-svc-decode-val "H2;S1:a;S1:1;S1:b;S1:2;"))
+                  (reply-errs-p
+                    (list "I+5;" "I05;" "I-0;" "I 5;" "I5 ;" "I5abc;" "I0x10;" "I-;"
+                          "I1152921504606846976;" "I-1152921504606846977;"
+                          "S03:abc;" "S2x:ab;" "S-1:a;" "L1x;I1;" "L01;I1;" "V1x;I1;" "H01;S1:a;S1:1;"
+                          "H2;S1:a;S1:1;S1:a;S1:2;" "H2;S1:b;S1:1;S1:a;S1:2;"
+                          (cat "S131072:" (os-fs-fill-byte 97 131072) ";"))))))
+    (if ok 0 1)))
+
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((f1 (run-wire-fuzz-suite))
          (f2 (run-cow-crash-oracle))
@@ -1016,7 +1038,7 @@
          (f5c (check-flush-and-delta-budgets))
          (f5d (fx+ (check-hardened-sim-and-wire) (fx+ (check-hardened-budgets-and-preflight) (check-hardened-52bit-counters))))
          (f5 (fx+ f5a (fx+ f5b (fx+ f5c f5d))))
-         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (check-string-sort-scale))))))))
+         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ (check-string-sort-scale) (check-canonical-reply-decoder)))))))))
     (if (fx= f5 0)
       (print "[PASS] fast-path audit regressions: wire/sim parity, AOSB cache pu=0/geom/sb-seq, empty flush error, guard bump, multi-space/snap delta, hardened wrap/OOB/budget/52-bit guards")
       (print-err (cat "[FAIL] fast-path audit regressions: wire_sim=" (str f5a) " aosb_cache=" (str f5b) " flush_delta=" (str f5c) " hardened=" (str f5d))))
