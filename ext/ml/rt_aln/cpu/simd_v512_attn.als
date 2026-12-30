@@ -19,20 +19,23 @@
 ;;; So the f32x16 path never drops a weight, and how the keys are split into tiles, pages or calls does not matter
 ;;; beyond rounding. Both paths agree on special values.
 ;;;
-;;; Accuracy: an f64 row computes in f64 and rounds each result to f32 once. For an f32x16 row that sees n keys, let S
-;;; be the sum of |q| times the largest |k| times |scale|, and B the largest |bias|. Both are below 2^8. Let
-;;;   E = 2^-24 * (2 * (d / 16 + 18) * S + 2 * B + 2 * n + 220).
-;;; While E is below 0.01, an output is within 1.01 * E times the weighted mean of |v|, plus n * 2^-149 for underflow,
-;;; of the exact result. Both ways to score a key meet this: each product takes part in at most d / 16 + 16 roundings.
-;;; The bound is for the worst case and for round-to-nearest. Random operands stay below 3e-6 in the test.
-;;;
-;;; Rounding: both paths work in all four rounding modes, with the same special values and flags. A directed mode
-;;; doubles E, because each rounding can then be off by a whole unit in the last place. For the same reason it can move
-;;; a score by one unit in the last place of f64, which only matters next to a bias or product of 2^50 or more.
-;;;
-;;; Floating-point flags: finite operands never raise the invalid, overflow or divide-by-zero flag. Integer checks keep
-;;; operands that could raise them out of f32, before any arithmetic. The underflow and inexact flags are not part of
-;;; the contract: tiny products or weighted values may raise them, and the two paths may differ in that.
+;;; Scope: the accuracy bound below applies to default IEEE-754 round-to-nearest-even with FTZ and DAZ off;
+;;; the kernels neither check nor change MXCSR, and directed rounding modes are outside the accuracy contract
+;;; (special values and the flag rules below still hold). An f64 row computes in f64 and rounds each result to
+;;; f32 once. For an f32x16 row that sees n keys, the bound depends on head width d because a wider dot product
+;;; rounds more terms before cancellation: let B be the largest |bias| and S the f32 sum of |q| times the largest
+;;; |k| times |scale| (both below 2^8). Since every key tile has at least one key (covering 64-key tiles, 32-key
+;;; tiles for 128 < d <= 256, and page-split tiles in paged decode), T <= n and n + 2 * T <= 3 * n, giving
+;;;   E = 2^-24 * (2 * (d / 16 + 18) * S + 2 * B + 3 * n + 220).
+;;; While E is below 0.01 (which very wide heads can miss when S is near 2^8), an output is within 1.01 * E times
+;;; the weighted mean of |v|, plus n * 2^-149 for underflow, of the exact result. Both ways to score a key meet
+;;; this, since each product takes part in at most d / 16 + 16 roundings. The bound is for the worst case; random
+;;; operands stay below 3e-6 in the test.
+;;; Finite operands never raise the invalid, overflow or divide-by-zero flag, because integer checks keep operands
+;;; that could raise them out of f32 before any arithmetic. Non-finite operands sit outside that promise, so
+;;; infinities and a visible signaling NaN may raise invalid in the usual IEEE ways, such as an infinite value
+;;; meeting one of the other sign. The underflow and inexact flags are not part of the contract: tiny products or
+;;; weighted values may raise them, and the two paths may differ in that.
 ;;;
 ;;; Calling convention:
 ;;;   - Arrays are dense and row-major. Pointers need no alignment. No access leaves an operand: the last 1 to 15
@@ -51,8 +54,16 @@
 ;;;   - No visible key, or only scores of -inf, gives +0 in the whole row. Another -inf score has weight 0.
 ;;;   - Weights are relative to the largest one of the row. Those below e^-708 are 0 on both paths. A NaN or infinite
 ;;;     value counts only if its weight is not 0.
-;;;   - A mean of finite values stays finite, up to the largest f32. NaN and infinite values stay in their own column.
-;;;   - Keys and values that a causal mask hides do not affect the result, whatever they hold.
+;;;   - A mean of finite values stays finite, up to the largest f32. The f64 quotient can land a few units past
+;;;     +-FLT_MAX when every value is that large, and it clamps back to exactly +-FLT_MAX rather than becoming an
+;;;     infinity, while a value that really is +-inf stays +-inf and is never clamped. NaN and infinite values stay
+;;;     in their own column.
+;;;   - A signaling NaN counts as a NaN wherever a quiet one would in the values above. A visible one may still
+;;;     raise invalid when the f64 row converts it, which is the usual IEEE behavior and outside the finite flag
+;;;     promise; a hidden or zero-weight one is never converted at all.
+;;;   - Keys, values and bias entries that a causal mask hides do not affect a row at all, whatever they hold. The
+;;;     prescans decide a row by the prefix of keys and the bias entries that it actually sees, so a NaN, an infinity
+;;;     or a 1e20 spike past the mask leaves every byte of the row unchanged.
 
 ;; ---- Arguments ----
 
@@ -187,7 +198,8 @@
 
 ;; ---- Scalar f64 path ----
 
-;; e^x for x <= 0, with relative error below 2^-45. Below -708 the result is 0. NaN stays NaN.
+;; e^x for x <= 0, with relative error below 2^-45. The x < -708 test comes first, so -inf and anything below -708
+;; return exactly +0.0 and never reach the polynomial, while NaN falls through and stays NaN.
 (def- v5a-exp ((x f64)) -> f64
   (if (= (f64-lt x -708.0) 1) (return 0.0))
   (let* ((s f64 (f64+ (f64* x 1.4426950408889634) 6755399441055744.0)) (k f64 (f64- s 6755399441055744.0))
@@ -213,7 +225,9 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Stores the f64 scores of n keys from ko in s and returns their largest, or qNaN if any is NaN. bias may be NULL.
+;; Stores the f64 scores of n keys from ko in s and returns their largest, or qNaN if any is NaN. The NaN flag is
+;; separate from the running maximum, so a NaN followed only by -inf scores still wins: folding it into the maximum
+;; would lose it to the -inf that comes after it and turn an all-NaN row into +0. bias may be NULL.
 (def- v5a-scores-f64 ((s (ptr f64 mut)) (n i64) (q (ptr f32)) (qo i64) (k (ptr f32)) (ko i64) (d i64) (bias (ptr f32))
                       (bo i64) (scale f64)) -> f64
   (let ((j i64 0) (top f64 (call-leaf v5a-f64-ninf)) (has-nan i64 0))

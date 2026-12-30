@@ -12,6 +12,12 @@
 ;;;     and infinite values of keys whose weight falls to 0 in a later tile. Each must match the reference and leave
 ;;;     the invalid, overflow and divide-by-zero flags clear
 ;;;   - The same extremes, one to 34 keys and exact results for one key, with MXCSR rounding down, up and to zero
+;;;   - Attention edge-case rows, exact by bits: [NaN, -inf], [5, NaN, -inf], 32 keys with NaN at 30 and -inf at 31, and the
+;;;     same pair past a 64-key tile, through the bias, the keys and the paged step at one row and at packed widths.
+;;;     Values at +-FLT_MAX clamp to exactly +-FLT_MAX, infinite values stay infinite, hidden bias entries leave every
+;;;     byte alone under NaN, signaling NaN, infinity and +-1e20 spikes, and zero-weight keys never touch their values
+;;;   - Live feenableexcept traps for invalid, divide-by-zero and overflow, resolved through dlsym. Clean work runs in
+;;;     a forked child, and two controls that break the rules on purpose have to die with SIGFPE. Valgrind skips them
 ;;;   - Small products next to a large one, for one query and for eight, against the error bound of the kernel header
 ;;;   - Scores 80 to 100 apart, which must give the same result however the keys are split into pages
 ;;;   - Every rejected argument, also for empty work, and every kind of overlap, also for a bias of 2^46 bytes and for
@@ -52,6 +58,12 @@
 (extern-c c-feclear "feclearexcept" ((flags i32)) -> i32)
 (extern-c c-fetest "fetestexcept" ((flags i32)) -> i32)
 (extern-c c-feround "fesetround" ((mode i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
 
 ;; Entry points of one loaded library. wide is true on the AVX-512 path.
 (struct Api (name str) (lib i64) (wide bool) (overlap i64) (ws-len i64) (sdpa i64) (paged i64))
@@ -787,6 +799,330 @@
   (print (cat "[PASS] " (api-name api) " H1 cancellation, H2 fetestexcept==0, H3 zero-weight NaN/Inf"))
   0)
 
+;; ---- Attention edge-case: exact extreme attention edge-case rows ----
+
+;; Special values from their bits, so building a case never does the division that (nan) and (inf) do. That matters
+;; in the trap child below, where invalid and divide-by-zero are live before the case even starts.
+(def- a-nan () -> f64 (f32-bits->f64 2143289344))
+(def- a-inf () -> f64 (f32-bits->f64 2139095040))
+(def- a-ninf () -> f64 (f32-bits->f64 4286578688))
+
+;; n copies of x.
+(def- audit-repeat ((n i64) (x f64)) -> (list f64) (if (fx<= n 0) nil (cons x (audit-repeat (fx- n 1) x))))
+
+;; Scores 0, 1, ... 6, 0, 1, ... for keys [i, n), so a long row has no two neighboring weights alike.
+(def- audit-ramp ((i i64) (n i64)) -> (list f64)
+  (if (fx>= i n) nil (cons (f64 (fxmod i 7)) (audit-ramp (fx+ i 1) n))))
+
+;; One exact audit call in guarded buffers. The operands start at zero, setup fills q, k, v and the bias, and check
+;; sees the output together with the invalid, divide-by-zero and overflow flags the call left behind. The workspace
+;; starts as all ones, so nothing can quietly depend on what a caller left there. With paged set, sq counts heads and
+;; every key sits in a block of its own, which is the split that gives the online softmax the most chances to lose a
+;; weight or a NaN.
+(def- audit-one! ((api Api) (sq i64) (sk i64) (d i64) (causal i64) (use-bias bool) (paged bool) (scale f64)
+                  (setup (fn (i64 i64 i64 i64) i64 (!ffi !dyn))) (check (fn (i64 i64) i64 (!ffi !dyn)))) -> i64
+    (!ffi !dyn)
+  (let* ((q (buf (fx* (fx* sq d) 4) nil)) (k (buf (fx* (fx* sk d) 4) nil)) (v (buf (fx* (fx* sk d) 4) nil))
+         (o (buf (fx* (fx* sq d) 4) nil)) (b (buf (fx* (fx* sq sk) 4) nil)) (bt (buf (fx* sk 4) nil))
+         (wn (ws-len api d)) (ws (buf (fx* wn 4) nil)))
+    (set-all! (buf-p q) 0 (fx* sq d) 0.0)
+    (set-all! (buf-p k) 0 (fx* sk d) 0.0)
+    (set-all! (buf-p v) 0 (fx* sk d) 0.0)
+    (set-all! (buf-p b) 0 (fx* sq sk) 0.0)
+    (set-all! (buf-p o) 0 (fx* sq d) (a-nan))
+    (identity! (buf-p bt) 0 sk)
+    (setup (buf-p q) (buf-p k) (buf-p v) (buf-p b))
+    (ffi-memset (buf-p ws) 255 (fx* wn 4))
+    (fe-clear!)
+    (let* ((rc (if paged
+                 (call-raw (api-paged api)
+                           (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (buf-p bt) sq 1 0 sq d 1 sk sk (buf-p ws) wn)
+                           scale)
+                 (call-raw (api-sdpa api)
+                           (list (buf-p o) (buf-p q) (buf-p k) (buf-p v) (if use-bias (buf-p b) 0) (if use-bias sk 0)
+                                 1 1 1 sq sk d causal (buf-p ws) wn)
+                           scale)))
+           (fe (fe-bad)))
+      (must! (fx= rc 0) (cat (api-name api) " audit call was rejected"))
+      (check (buf-p o) fe))
+    (free-all! (list q k v o b bt ws))))
+
+;; Writes xs at p from element i on.
+(def- audit-list! ((p i64) (xs (list f64)) (i i64)) -> i64 (!ffi !dyn)
+  (if (null xs) 0 (progn (f32! p i (car xs)) (audit-list! p (cdr xs) (fx+ i 1)))))
+
+;; Gives every bias row in [i, sq) the same scores.
+(def- audit-bias-rows! ((b i64) (scores (list f64)) (i i64) (sq i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i sq) 0
+    (progn (audit-list! (elem b (fx* i (len scores))) scores 0) (audit-bias-rows! b scores (fx+ i 1) sq))))
+
+;; Puts each score in the first column of its key, from key j on.
+(def- audit-key-scores! ((k i64) (scores (list f64)) (d i64) (j i64)) -> i64 (!ffi !dyn)
+  (if (null scores) 0 (progn (f32! k (fx* j d) (car scores)) (audit-key-scores! k (cdr scores) d (fx+ j 1)))))
+
+;; Sets the first element of queries [i, sq) to 1, so a key score is just its first column.
+(def- audit-one-hot! ((q i64) (i i64) (sq i64) (d i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i sq) 0 (progn (f32! q (fx* i d) 1.0) (audit-one-hot! q (fx+ i 1) sq d))))
+
+;; One row of exact scores, through the bias or through the keys, whose whole output must be the quiet NaN. A NaN
+;; followed only by -inf is the row that matters here: a softmax that folds the NaN into its running maximum loses
+;; it to the -inf after it and answers +0 for a row that should be all NaN. Values of 1 leave nothing else for a
+;; wrong row to hide behind.
+(def- audit-nan-scores! ((api Api) (scores (list f64)) (sq i64) (d i64) (use-bias bool) (paged bool)) -> i64
+    (!ffi !dyn)
+  (audit-one! api sq (len scores) d 0 use-bias paged 1.0
+    (lambda ((q i64) (k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 (fx* (len scores) d) 1.0)
+      (if use-bias (audit-bias-rows! b scores 0 sq)
+        (progn (audit-one-hot! q 0 sq d) (audit-key-scores! k scores d 0))))
+    (lambda ((o i64) (_fe i64)) -> i64
+      (must! (all-bits? o 0 (fx* sq d) 2143289344)
+             (cat (api-name api) " a NaN score before only -inf must give the quiet NaN, not +0: sq=" (str sq) " sk="
+                  (str (len scores)) " d=" (str d) " bias=" (if use-bias "1" "0") " paged=" (if paged "1" "0")
+                  " got bits " (str (bits@ o 0)))))))
+
+;; The same bad scores in one row of nine, with finite neighbors on both sides. Packed rows share a tile, so this is
+;; where a NaN could leak into a neighbor, or a neighbor's finite maximum could wash the NaN row out.
+(def- audit-nan-mixed! ((api Api)) -> i64 (!ffi !dyn)
+  (audit-one! api 9 3 5 0 t nil 1.0
+    (lambda ((_q i64) (_k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 15 1.0)
+      (audit-list! (elem b 9) (list 5.0 (a-nan) (a-ninf)) 0))
+    (lambda ((o i64) (_fe i64)) -> i64
+      (must! (and (all-bits? o 0 15 1065353216) (all-bits? o 15 20 2143289344) (all-bits? o 20 45 1065353216))
+             (cat (api-name api) " [5, NaN, -inf] in row 3 of 9 must poison that row and no other")))))
+
+;; Every value at +-FLT_MAX under scores that really differ, so the f64 accumulation is far past the f32 range and
+;; only the clamp on the quotient brings it back. The answer has to be exactly +-FLT_MAX with clean flags: an
+;; infinity would mean the clamp never ran, and a zero would mean it clamped to something like DBL_MAX first.
+(def- audit-clamp! ((api Api) (scores (list f64)) (sq i64) (d i64) (value f64) (want i64) (paged bool)) -> i64
+    (!ffi !dyn)
+  (audit-one! api sq (len scores) d 0 (not paged) paged 1.0
+    (lambda ((q i64) (k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 (fx* (len scores) d) value)
+      (if paged (progn (audit-one-hot! q 0 sq d) (audit-key-scores! k scores d 0))
+        (audit-bias-rows! b scores 0 sq)))
+    (lambda ((o i64) (fe i64)) -> i64
+      (must! (and (fx= fe 0) (all-bits? o 0 (fx* sq d) want))
+             (cat (api-name api) " finite values at the f32 limit must clamp to exactly +-FLT_MAX: sq=" (str sq)
+                  " sk=" (str (len scores)) " d=" (str d) " paged=" (if paged "1" "0") " flags=" (str fe)
+                  " got bits " (str (bits@ o 0)) " want " (str want))))))
+
+;; Rows [i, sq) of the infinite-value case: the infinite column keeps its infinity and the rest average 1 and 2.
+(def- audit-inf-rows? ((o i64) (i i64) (sq i64) (d i64) (want i64)) -> bool (!ffi !dyn)
+  (or (fx>= i sq)
+      (and (fx= (bits@ o (fx* i d)) want) (all-bits? o (fx+ (fx* i d) 1) (fx* (fx+ i 1) d) 1069547520)
+           (audit-inf-rows? o (fx+ i 1) sq d want))))
+
+;; One infinite value of each sign under a real weight. This is the other side of the clamp above, because a clamp
+;; that does not check for an infinity first turns this case into FLT_MAX and still looks plausible.
+(def- audit-inf-value! ((api Api) (sq i64) (d i64) (value f64) (want i64) (paged bool)) -> i64 (!ffi !dyn)
+  (audit-one! api sq 2 d 0 nil paged 1.0
+    (lambda ((_q i64) (_k i64) (v i64) (_b i64)) -> i64
+      (set-all! v 0 d 1.0)
+      (set-all! v d (fx* 2 d) 2.0)
+      (f32! v 0 value))
+    (lambda ((o i64) (_fe i64)) -> i64
+      (must! (audit-inf-rows? o 0 sq d want)
+             (cat (api-name api) " an infinite value must stay infinite, never clamp: sq=" (str sq) " d=" (str d)
+                  " paged=" (if paged "1" "0") " got bits " (str (bits@ o 0)) " want " (str want))))))
+
+;; A causal bias whose hidden entries all hold one bit pattern. Visible entries tilt along the keys, so the f32 and
+;; f64 rows do not agree byte for byte by luck, and a prescan that reads past the mask would show up here even when
+;; the values it reroutes to are still accurate.
+(def- audit-bias-cell! ((b i64) (i i64) (j i64) (spike i64)) -> i64 (!ffi !dyn)
+  (cond
+    ((fx>= i 9) 0)
+    ((fx>= j 9) (audit-bias-cell! b (fx+ i 1) 0 spike))
+    (t (progn
+         (if (fx<= j i) (f32! b (fx+ (fx* i 9) j) (f64- (f64* 0.25 (f64 j)) (f64* 0.1 (f64 i))))
+           (ffi-write-i32 b (fx* (fx+ (fx* i 9) j) 4) spike))
+         (audit-bias-cell! b i (fx+ j 1) spike)))))
+
+;; Runs that causal call and either saves its bytes in want or requires them back exactly, flags included.
+(def- audit-hidden-bias! ((api Api) (spike i64) (want i64) (save bool)) -> i64 (!ffi !dyn)
+  (audit-one! api 9 9 5 1 t nil 0.4
+    (lambda ((q i64) (k i64) (v i64) (b i64)) -> i64
+      (fill! q 0 45 11 1.5 0.0 1)
+      (fill! k 0 45 7001 1.5 0.0 1)
+      (fill! v 0 45 90001 3.0 0.0 1)
+      (audit-bias-cell! b 0 0 spike))
+    (lambda ((o i64) (fe i64)) -> i64
+      (if save (progn (ffi-memcpy want o 180) 0)
+        (must! (and (fx= fe 0) (ffi-memeq want 0 o 0 180))
+               (cat (api-name api) " a hidden bias entry changed a causal row: spike bits " (str spike)
+                    " flags=" (str fe)))))))
+
+;; Hidden bias entries at every spike the mask has to shrug off, a signaling NaN included. None of them may move a
+;; byte or raise a flag, because a row never reads an entry past its own keys.
+(def- audit-hidden-bias-all! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((want (buf 180 nil)))
+    (audit-hidden-bias! api 0 (buf-p want) t)
+    (audit-hidden-bias! api 2143289344 (buf-p want) nil)
+    (audit-hidden-bias! api 2139095041 (buf-p want) nil)
+    (audit-hidden-bias! api 2139095040 (buf-p want) nil)
+    (audit-hidden-bias! api 4286578688 (buf-p want) nil)
+    (audit-hidden-bias! api (f64->f32-bits 1.0e20) (buf-p want) nil)
+    (audit-hidden-bias! api (f64->f32-bits -1.0e20) (buf-p want) nil)
+    (free-all! (list want))))
+
+;; Two keys whose second weight is exactly zero, or so far past the f32 exp range that only the f64 row can hold it.
+;; The values make the distinction visible in the output itself rather than in a tolerance.
+(def- audit-far! ((api Api)) -> i64 (!ffi !dyn)
+  ;; exp(-inf) and exp(-1000) are exactly +0.0, so an infinite or signaling-NaN value behind them counts for nothing.
+  (audit-one! api 8 2 3 0 t nil 1.0
+    (lambda ((_q i64) (_k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 3 2.0) (set-all! v 3 6 (a-inf)) (audit-bias-rows! b (list 0.0 (a-ninf)) 0 8))
+    (lambda ((o i64) (fe i64)) -> i64
+      (must! (and (fx= fe 0) (all-bits? o 0 24 1073741824))
+             (cat (api-name api) " a -inf score has weight exactly 0, infinite value or not"))))
+  (audit-one! api 1 2 3 0 t nil 1.0
+    (lambda ((_q i64) (_k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 3 2.0) (ffi-write-i32 v 12 2139095041) (audit-bias-rows! b (list 0.0 -1000.0) 0 1))
+    (lambda ((o i64) (fe i64)) -> i64
+      (must! (and (fx= fe 0) (all-bits? o 0 3 1073741824))
+             (cat (api-name api) " a key 1000 below the maximum is never converted, signaling NaN or not"))))
+  ;; Only -inf scores give +0.0, with the sign bit clear, even over infinite values.
+  (audit-one! api 8 3 5 0 t nil 1.0
+    (lambda ((_q i64) (_k i64) (v i64) (b i64)) -> i64
+      (set-all! v 0 15 (a-inf)) (audit-bias-rows! b (audit-repeat 3 (a-ninf)) 0 8))
+    (lambda ((o i64) (_fe i64)) -> i64
+      (must! (all-bits? o 0 40 0) (cat (api-name api) " only -inf scores must give +0.0 in every column"))))
+  ;; A span of 100 is outside what f32 weights can hold, so the row reroutes and the far key still contributes its
+  ;; e^-100 share of 1e30. Dropping it, or clamping the exponent, would move the answer by orders of magnitude.
+  (audit-one! api 8 2 1 0 nil nil 1.0
+    (lambda ((q i64) (k i64) (v i64) (_b i64)) -> i64
+      (audit-one-hot! q 0 8 1) (f32! k 1 -100.0) (f32! v 1 1.0e30))
+    (lambda ((o i64) (fe i64)) -> i64
+      (must! (and (fx= fe 0) (f64> (f32@ o 0) 3.7e-14) (f64< (f32@ o 0) 3.73e-14))
+             (cat (api-name api) " scores 100 apart must keep the far weight: got " (str (f32@ o 0))))))
+  0)
+
+;; Finite work of every shape the traps have to let through, plus the reroutes above. Nothing here builds a special
+;; value by dividing, since the child arms the traps before it calls this.
+(def- audit-trap-work! ((api Api)) -> i64 (!ffi !dyn)
+  (audit-one! api 9 70 20 1 t nil 0.2
+    (lambda ((q i64) (k i64) (v i64) (b i64)) -> i64
+      (fill! q 0 180 11 1.5 0.0 1) (fill! k 0 1400 7001 1.5 0.0 1)
+      (fill! v 0 1400 90001 3.0 0.0 1) (fill! b 0 630 555 1.0 0.0 1))
+    (lambda ((_o i64) (fe i64)) -> i64 (must! (fx= fe 0) "trapped causal SDPA raised a flag")))
+  (audit-one! api 4 130 17 0 nil t 0.25
+    (lambda ((q i64) (k i64) (v i64) (_b i64)) -> i64
+      (fill! q 0 68 17 1.5 0.0 1) (fill! k 0 2210 31 1.5 0.0 1) (fill! v 0 2210 97 3.0 0.0 1))
+    (lambda ((_o i64) (fe i64)) -> i64 (must! (fx= fe 0) "trapped paged decode raised a flag")))
+  (audit-clamp! api (audit-ramp 0 130) 8 17 (fmax) 2139095039 nil)
+  (audit-hidden-bias-all! api)
+  (audit-far! api))
+
+;; The deliberate fault a control child commits: 0 times an infinity, or a product past the f64 range. Both operands
+;; come out of memory, so no folding can erase the operation that has to trap.
+(def- audit-blow! ((kind i64)) -> i64 (!ffi !dyn)
+  (let ((a (buf 16 nil)))
+    (f64! (buf-p a) 0 (if (fx= kind 0) 0.0 1.0e308))
+    (if (fx= kind 0) (ffi-write-i64 (buf-p a) 8 9218868437227405312) (f64! (buf-p a) 1 1.0e308))
+    (let ((x (f64* (f64@ (buf-p a) 0) (f64@ (buf-p a) 1))))
+      (c-exit (if (f64= x 12345.0) 11 12))
+      0)))
+
+;; Runs f in a forked child with the FP traps armed through the feenableexcept symbol resolved at runtime.
+;; Checks feenableexcept >= 0 (exits 7 if unsupported) and exits cleanly via c-exit without unwinding parent state.
+(def- audit-trap-child! ((enable i64) (getex i64) (f (fn () i64 (!ffi !dyn)))) -> i64 (!ffi !dyn !try)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) -1)
+      ((fx= pid 0)
+       (progn
+         (let ((lim (buf 16 nil)))
+           (ffi-write-i64 (buf-p lim) 0 0)
+           (ffi-write-i64 (buf-p lim) 8 0)
+           (c-setrlimit 4 (buf-p lim)))
+         (c-prctl 4 0 0 0 0)
+         (c-alarm 60)
+         (fe-clear!)
+         (cond
+           ((fx< (call-c-fn (c-fn (i32) -> i32) enable 13) 0) (c-exit 7))
+           ((and (not (= getex 0)) (not (fx= (fxand (call-c-fn (c-fn () -> i32) getex) 13) 13)))
+            (c-exit 8))
+           (t
+            (let ((res (xa-try (lambda () (f)))))
+              (c-exit (if (eq (at res 0) 'ok) 0 9)))))
+         0))
+      (t (let* ((st (buf 8 nil)) (got (c-waitpid pid (buf-p st) 0)) (status (ffi-read-i32 (buf-p st) 0)))
+           (free-all! (list st))
+           (if (fx= got pid) status -1))))))
+
+;; True under Valgrind, which emulates no FP traps and must never see a deliberate one.
+(def- audit-under-vg? () -> bool !fs-ro (s/contains (read-file "/proc/self/maps") "vgpreload"))
+
+;; Live traps for invalid, divide-by-zero and overflow, resolved through dlsym. Verifies fegetexcept()
+;; armed all 3 bits (mask 13) and skips ONLY when trap support is demonstrably absent (both controls
+;; report unsupported exit 7 or both run to end exit 12 without a trap, as under qemu-x86_64). Any
+;; partial trap, missing mask bit (exit 8), other signal, or fork/wait error fails the suite.
+(def- audit-traps! ((api Api)) -> i64 (!io !ffi !fs-ro !dyn !try)
+  (let ((enable (c-dlsym 0 "feenableexcept")) (getex (c-dlsym 0 "fegetexcept")))
+    (cond
+      ((audit-under-vg?) (print (cat "[SKIP] " (api-name api) " live FP traps: Valgrind cannot deliver SIGFPE")) 0)
+      ((= enable 0) (print (cat "[SKIP] " (api-name api) " live FP traps: feenableexcept not found")) 0)
+      (t (let* ((bad (audit-trap-child! enable getex (lambda () -> i64 (audit-blow! 0))))
+                (over (audit-trap-child! enable getex (lambda () -> i64 (audit-blow! 1))))
+                (both-unsupported (and (fx= bad 1792) (fx= over 1792)))
+                (both-no-trap (and (fx= bad 3072) (fx= over 3072)))
+                (both-sigfpe (and (fx= (fxand bad 127) 8) (fx= (fxand over 127) 8))))
+           (cond
+             ((or both-unsupported both-no-trap)
+              (print (cat "[SKIP] " (api-name api)
+                          " live FP traps: unsupported or not delivered (invalid=" (str bad) " overflow=" (str over) ")"))
+              0)
+             (both-sigfpe
+              (let ((clean (audit-trap-child! enable getex (lambda () -> i64 (audit-trap-work! api)))))
+                (must! (fx= clean 0)
+                       (cat (api-name api) " finite work failed or died under live FP traps, wait status " (str clean)))
+                (print (cat "[PASS] " (api-name api)
+                            " live feenableexcept traps: clean work ran, both controls died with SIGFPE"))
+                0))
+             (t
+              (must! nil
+                     (cat (api-name api) " inconsistent or broken FP trap controls: invalid=" (str bad) " overflow=" (str over)))
+              0)))))))
+
+;; Every exact audit row on one library, on the packed shapes and the ones that stay unpacked, then the live traps.
+;; Runs exact-bit NaN/-Inf, clamp, hidden-bias, zero-weight, and live trap checks on one library.
+(def- audit! ((api Api)) -> i64 (!io !ffi !fs-ro !dyn !try)
+  (let ((rows (list (list (a-nan) (a-ninf))
+                    (list 5.0 (a-nan) (a-ninf))
+                    (append (audit-repeat 30 1.0) (list (a-nan) (a-ninf)))
+                    (append (audit-repeat 64 0.0) (list (a-nan) (a-ninf))))))
+    (audit-nan-all! api rows))
+  (audit-nan-mixed! api)
+  (audit-clamp! api '(0.0 1.0 2.0 3.0 0.5 -1.0 0.25) 1 17 (fmax) 2139095039 nil)
+  (audit-clamp! api '(0.0 1.0 2.0 3.0 0.5 -1.0 0.25) 1 17 (f64- 0.0 (fmax)) 4286578687 nil)
+  (audit-clamp! api (audit-ramp 0 130) 8 17 (fmax) 2139095039 nil)
+  (audit-clamp! api (audit-ramp 0 130) 9 5 (f64- 0.0 (fmax)) 4286578687 nil)
+  (audit-clamp! api '(0.0 1.0 2.0 3.0) 1 17 (fmax) 2139095039 t)
+  (audit-clamp! api '(0.0 1.0 2.0 3.0) 1 17 (f64- 0.0 (fmax)) 4286578687 t)
+  (audit-inf-value! api 1 17 (a-inf) 2139095040 nil)
+  (audit-inf-value! api 8 17 (a-inf) 2139095040 nil)
+  (audit-inf-value! api 9 17 (a-ninf) 4286578688 nil)
+  (audit-inf-value! api 1 17 (a-ninf) 4286578688 nil)
+  (audit-inf-value! api 2 17 (a-inf) 2139095040 t)
+  (audit-hidden-bias-all! api)
+  (audit-far! api)
+  (print (cat "[PASS] " (api-name api)
+              " attention edge-case: NaN before -inf, +-FLT_MAX clamp, infinite values, hidden bias, zero weights"))
+  (audit-traps! api))
+
+;; Each bad score row through the bias at one row and at eight, then through the keys and the paged step.
+(def- audit-nan-all! ((api Api) (rows (list (list f64)))) -> i64 (!ffi !dyn)
+  (if (null rows) 0
+    (progn
+      (audit-nan-scores! api (car rows) 1 3 t nil)
+      (audit-nan-scores! api (car rows) 8 3 t nil)
+      (audit-nan-scores! api (car rows) 9 17 t nil)
+      (audit-nan-scores! api (car rows) 1 3 nil nil)
+      (audit-nan-scores! api (car rows) 8 3 nil nil)
+      (audit-nan-scores! api (car rows) 1 3 nil t)
+      (audit-nan-all! api (cdr rows)))))
+
 ;; Runs the requested M1 and M2 regression checks for paged full-range overlap and bias 2^58 overflow.
 (def- m1-m2-args! ((api Api)) -> i64 (!ffi !dyn)
   (let* ((bytes 32768) (m (buf bytes nil)) (c (buf bytes nil)) (p (buf-p m)) (e (lambda ((i i64)) -> i64 (elem p i)))
@@ -993,6 +1329,8 @@
             (run-sdpa api x nil)
             (ffi-memcpy (buf-p c) (sdpa-out x) n)
             (hidden-key! api x j 1.0e30 1.0 (buf-p c) n)
+            (hidden-key! api x j 1.0e20 1.0e20 (buf-p c) n)
+            (hidden-key! api x j -1.0e20 -1.0e20 (buf-p c) n)
             (hidden-key! api x j 1.0 (fmax) (buf-p c) n)
             (hidden-key! api x j (nan) (inf) (buf-p c) n)
             (hidden-key! api x j (inf) (nan) (buf-p c) n)
@@ -1006,7 +1344,7 @@
 ;; largest |k| times |scale|.
 (def- stated-bound ((d i64) (sum f64) (bias f64) (n i64)) -> f64
   (f64* (f64/ 1.01 16777216.0)
-        (f64+ (f64* (f64* 2.0 (f64 (fx+ (fx/ d 16) 18))) sum) (f64+ (f64* 2.0 bias) (f64 (fx+ (fx* 2 n) 220))))))
+        (f64+ (f64* (f64* 2.0 (f64 (fx+ (fx/ d 16) 18))) sum) (f64+ (f64* 2.0 bias) (f64 (fx+ (fx* 3 n) 220))))))
 
 ;; Sets queries [i, sq) to 1 followed by d - 1 times tiny.
 (def- tiny-tail! ((x Sdpa) (tiny f64) (i i64)) -> i64 (!ffi !dyn)
@@ -1875,6 +2213,27 @@
           "(v512-set1-f32 12582912.0)"
           "(v512-set1-i32 -1024)"
           "(v512-set1-i32 -1)")
+    (list "audit: a NaN before only -inf scores is lost to the maximum"
+          "    (if (= has-nan 1) (return (call-leaf v5a-f64-qnan)))\n"
+          "")
+    (list "audit: the finite clamp eats infinite and NaN values too"
+          "(and (> a 5183643170566569984) (< a 9218868437227405312))"
+          "(> a 5183643170566569984)")
+    (list "audit: the finite clamp loses the sign of -FLT_MAX"
+          "(+ (- b a) 5183643170566569984)"
+          "5183643170566569984")
+    (list "audit: the bias prescan reads entries a causal row cannot see"
+          "(call-leaf v5a-max-exp bias (* i ldb) (call-leaf v5a-seen i off sk))"
+          "(call-leaf v5a-max-exp bias (* i ldb) sk)")
+    (list "audit: exp gives up at -80 instead of -708"
+          "(f64-lt x -708.0)"
+          "(f64-lt x -80.0)")
+    (list "audit: a -inf score reaches the weighted sum"
+          "(if (= (f64-gt x ninf) 1)"
+          "(if (= (f64-ge x ninf) 1)")
+    (list "audit: only -inf scores give -0.0"
+          "(call-leaf v5a-fill out o d 0.0)"
+          "(call-leaf v5a-fill out o d (bits->f32 -2147483648))")
     (list "f64: a mean of the largest values rounds to infinity"
           "(call-leaf v5a-mean-f32 (f64/ (ptr-load-f64 acc i) l))"
           "(f64->f32 (f64/ (ptr-load-f64 acc i) l))")
@@ -2086,7 +2445,7 @@
   0)
 
 ;; Runs every check on one library.
-(def- check-all! ((api Api)) -> i64 (!io !ffi !dyn)
+(def- check-all! ((api Api)) -> i64 (!io !ffi !fs-ro !dyn !try)
   (let* ((widths (list 1 2 3 4 7 8 15 16 17 31 32 33 47 48 49 63 64 65 80 97 128 129 200 256 257 300))
          (shapes '((1 . 1) (1 . 17) (3 . 5) (4 . 64) (7 . 33) (8 . 1) (8 . 64) (9 . 65) (13 . 31) (16 . 70) (30 . 130)
                    (5 . 3) (40 . 20)
@@ -2103,6 +2462,7 @@
     (bias-empty! api)
     (print (cat "[PASS] " (api-name api) " rejected arguments, overlaps and empty calls"))
     (regressions! api)
+    (audit! api)
     (rounding! api)
     (pass! api "finite extremes and infinite values of weight 0, flags clear"
            (extreme-shapes api 0 '((1 3 3) (8 9 16) (9 70 5) (3 67 64) (1 130 64) (9 130 64) (9 66 200) (1 70 300)
