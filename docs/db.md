@@ -305,6 +305,10 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 **Whoever can write the directory of a store is trusted.** AlienDB doesn't defend against a program that removes, replaces
 or renames files there: it can destroy the data in any case. Protect the directory (`chmod 700`).
 
+**A process that forks by itself must neither use nor close an open handle in the child**, whichever store it is
+(`db.pager`, `WalDb`, `db.wal_fast`, `db.storage`, AlienDW): parent and child share the lock, so the child can let another
+process in beside the parent. Programs started with `sys-exec` are safe.
+
 ### Opening, Transacting, Group Commit & Fencing
 
 ```lisp
@@ -450,6 +454,9 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 
 - **Layout**: one directory per table holds `pager.db` / `pager.wal` (a single [`db.pager`](../lib/db/pager.aln) B+Tree, so the primary index and every secondary index commit atomically through one WAL).
   - Row payloads live in `heap.dat` (append-only 4 KiB pages of `[u32 len][u32 CRC32C][i64 pk][row bytes]` records) and `schema.aps` (columns and indexes, written atomically). A new index keeps the rights of `schema.aps`. When a file of a table is missing and an open makes it again, it gets the tightest rights that the other files have, under the [rules of `WalDb`](#3-tier-walwriter-durability-dbwal); when only `schema.aps` is left, it gets `0600`. A `heap.dat` that is a link to nothing is refused with `PS-ERR-IO`. An open that fails removes no file. An empty one that it made stays, and the next open uses it, provided that its owner may read and write it; give it these rights first (`chmod u+rw`) if a umask took them.
+- **One handle at a time**: a second open is refused as locked (`PG-ERR-LOCKED`). Under load with `io_uring` that can also
+  happen, very rarely, to an open right after a close in the same process: the kernel still holds the file for some
+  milliseconds. Wait a moment and open again.
 - **Columns**: `i64`, `f64`, `str`, `bool` and `jsonb`, all nullable, encoded as compact tagged values.
 - **Up to 7 disk secondary indexes** (`pschema-idx-create`, `pschema-idx-lookup`, `pschema-idx-range`):
   - Each entry is keyed by slot, a 26-bit order-preserving prefix of the value and the pk, and maps to the row location.

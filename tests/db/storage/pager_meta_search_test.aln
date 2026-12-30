@@ -23,6 +23,12 @@
 
 ;; Error register.
 (def- er ((s &i64-vec)) -> i64 (i64-vec-ref s (pg/pager-ix-err)))
+;; Open, and once more after 20 ms if it is locked: right after a close that can happen under load (docs/db.md).
+(def- open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!io !fs !fs-ro !try)
+  (let* (((s !i64-vec) (pg/pager-open dir cap sync)))
+    (if (not (fx= (er s) (pg/PG-ERR-LOCKED))) s
+      (let* ((_c (pg/pager-crash-close s)) (_w (pause (fx+ (sys-time-ns) 20000000)))) (pg/pager-open dir cap sync)))))
+(def- pause ((end i64)) -> i64 !io (if (fx>= (sys-time-ns) end) 0 (pause end)))
 
 ;; Put the keys k..n-1 with the value v + key; delete them.
 (def- puts ((s !i64-vec) (k i64) (n i64) (v i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx>= k n) s (puts (pg/pager-put s k (fx+ v k)) (fx+ k 1) n v)))
@@ -48,12 +54,12 @@
 (def- mdel ((m (map i64 i64)) (k i64) (n i64)) -> (map i64 i64) (if (fx>= k n) m (mdel (del m k) (fx+ k 1) n)))
 
 ;; Do step o on the pager, and on the model.
-(def- step ((dir str) (cap i64) (sync i64) (s !i64-vec) (h H) (o i64)) -> !i64-vec (!fs !fs-ro !try)
+(def- step ((dir str) (cap i64) (sync i64) (s !i64-vec) (h H) (o i64)) -> !i64-vec (!io !fs !fs-ro !try)
   (let ((v (h-v h)) (top (h-top h)))
     (cond ((fx= o 0) (pg/pager-commit (puts s top (fx+ top 130) v))) ((fx= o 1) (pg/pager-commit (puts s 0 3 v))) ((fx= o 2) (pg/pager-commit (dels s 0 60))) ((fx= o 3) (pg/pager-commit (dels s 0 top)))
       ((fx= o 4) (if (fx= (len (h-m h)) 0) (let ((k (i64-vec-from-list (rng 0 300 nil)))) (pg/pager-commit (pg/pager-bulk-load s k (i64-vec-from-list (rng v 300 nil))))) (pg/pager-commit s)))
       ((fx= o 5) (pg/pager-checkpoint s)) ((fx= o 6) (pg/pager-nowal s (if (h-nw h) 0 1))) ((fx= o 7) (pv/pager-vacuum s))
-      ((fx= o 8) (let* (((s1 !i64-vec) (if (h-nw h) (pg/pager-checkpoint s) s)) (_c (pg/pager-crash-close s1))) (pg/pager-open dir cap sync))) (t (pg/pager-commit (pg/pager-put s top (fx+ v top)))))))
+      ((fx= o 8) (let* (((s1 !i64-vec) (if (h-nw h) (pg/pager-checkpoint s) s)) (_c (pg/pager-crash-close s1))) (open dir cap sync))) (t (pg/pager-commit (pg/pager-put s top (fx+ v top)))))))
 (def- model ((h H) (o i64)) -> H
   (let ((m (h-m h)) (v (h-v h)) (top (h-top h)))
     (cond ((fx= o 0) (make-h (mput m top (fx+ top 130) v) (fx+ v 10000) (fx+ top 130) (h-nw h))) ((fx= o 1) (make-h (mput m 0 3 v) (fx+ v 10000) (if (fx< top 3) 3 top) (h-nw h))) ((fx= o 2) (make-h (mdel m 0 60) (fx+ v 10000) top (h-nw h)))
@@ -62,7 +68,7 @@
 
 ;; A history: the model at its end and the images of pager.db after each step. ok is nil when a step isn't possible.
 (struct Run (h H) (seen (list str)) (ok bool))
-(def- steps ((dir str) (cap i64) (sync i64) (s !i64-vec) (h H) (os (list i64)) (seen (list str)) (end i64)) -> Run (!fs !fs-ro !try)
+(def- steps ((dir str) (cap i64) (sync i64) (s !i64-vec) (h H) (os (list i64)) (seen (list str)) (end i64)) -> Run (!io !fs !fs-ro !try)
   (let ((f (whole (cat dir "/pager.db"))))
     (if (null os) (let ((e (if (fx= end 0) (pg/pager-close s) (let* (((s1 !i64-vec) (if (h-nw h) (pg/pager-checkpoint s) s)) (x (er s1)) (_c (pg/pager-crash-close s1))) x)))) (make-run h (cons (whole (cat dir "/pager.db")) (cons f seen)) (fx= e 0)))
       (let* (((s1 !i64-vec) (step dir cap sync s h (car os))) (e (er s1))) (if (fx= e 0) (steps dir cap sync s1 (model h (car os)) (cdr os) (cons f seen) end) (let ((_c (pg/pager-crash-close s1))) (make-run h nil nil)))))))
@@ -79,15 +85,15 @@
   (if (null ks) (i64-vec-set s (pg/pager-ix-scan-n) n) (let* (((s1 !i64-vec) (pg/pager-get s (car ks))) (g (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (get-or m (car ks) -1))))) (hits s1 (cdr ks) m (if g (fx+ n 1) n)))))
 
 ;; Open, read all, close without a write: error, row count, height, rows read, hash, error of the reads, value register.
-(def- look ((dir str) (sync i64)) -> (list i64) (!fs !fs-ro !try)
-  (let* (((s !i64-vec) (pg/pager-open dir 8 sync)) (e (er s)) (r (i64-vec-ref s (pg/pager-ix-rows))) (h (i64-vec-ref s (pg/pager-ix-height))) (v (i64-vec-ref s (pg/pager-ix-val))))
+(def- look ((dir str) (sync i64)) -> (list i64) (!io !fs !fs-ro !try)
+  (let* (((s !i64-vec) (open dir 8 sync)) (e (er s)) (r (i64-vec-ref s (pg/pager-ix-rows))) (h (i64-vec-ref s (pg/pager-ix-height))) (v (i64-vec-ref s (pg/pager-ix-val))))
     (if (not (fx= e 0)) (let ((_c (pg/pager-crash-close s))) (list e 0 0 0 0 0 v))
       (let* (((s1 !i64-vec) (scan-all s -5 0 7)) (n (i64-vec-ref s1 (pg/pager-ix-scan-key 0))) (z (i64-vec-ref s1 (pg/pager-ix-scan-key 1))) (e1 (er s1)) (_c (pg/pager-crash-close s1))) (list 0 r h n z e1 v)))))
 
 ;; One more row, a crash, and every row again. "" when all is as it has to be.
-(def- use ((dir str) (sync i64) (m (map i64 i64)) (ks (list i64))) -> str (!fs !fs-ro !try)
-  (let* (((s !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-put (pg/pager-open dir 8 sync) 5 55) 7000 77))) (e (er s)) (_c (pg/pager-crash-close s)) (m1 (put (put m 5 55) 7000 77)) (k1 (map-keys-asc m1))
-         ((s1 !i64-vec) (hits (pg/pager-open dir 8 sync) k1 m1 0)) (e1 (er s1)) (g (i64-vec-ref s1 (pg/pager-ix-scan-n))) (r (i64-vec-ref s1 (pg/pager-ix-rows))) (_d (pg/pager-crash-close s1)))
+(def- use ((dir str) (sync i64) (m (map i64 i64)) (ks (list i64))) -> str (!io !fs !fs-ro !try)
+  (let* (((s !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-put (open dir 8 sync) 5 55) 7000 77))) (e (er s)) (_c (pg/pager-crash-close s)) (m1 (put (put m 5 55) 7000 77)) (k1 (map-keys-asc m1))
+         ((s1 !i64-vec) (hits (open dir 8 sync) k1 m1 0)) (e1 (er s1)) (g (i64-vec-ref s1 (pg/pager-ix-scan-n))) (r (i64-vec-ref s1 (pg/pager-ix-rows))) (_d (pg/pager-crash-close s1)))
     (if (and (fx= e 0) (fx= e1 0) (fx= g (len k1)) (fx= r (len k1))) "" (cat "use: errors " (str e) " " (str e1) ", found " (str g) " of " (str (len k1)) ", count " (str r)))))
 (def- map-keys-asc ((m (map i64 i64))) -> (list i64) (msort (map-keys m)))
 (def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec (let ((o (wb/pager-batch-order v))) (i64-vec-from-list (pick v o 0 n nil))))
@@ -128,7 +134,7 @@
   (let ((n (len (s-ks x)))) (and (fx= (nth 1 r) n) (fx= (nth 3 r) n) (fx= (nth 4 r) (s-mh x)) (fx= (nth 5 r) 0) (fx= (nth 2 r) (s-ht x)))))
 
 ;; One faulty file, meta page slot damaged besides xs. "" when all is well, else what is wrong.
-(def- judge ((dir str) (x S) (slot i64) (xs (list F))) -> str (!fs !fs-ro !try)
+(def- judge ((dir str) (x S) (slot i64) (xs (list F))) -> str (!io !fs !fs-ro !try)
   (let* ((db (cat dir "/pager.db")) (wl (cat dir "/pager.wal")) (f1 (appl (s-db x) xs)) (l1 (logl (s-log x) xs)) (bad (with-page f1 slot (hurt-meta (page f1 slot))))
          (_a (store db bad)) (_b (store wl l1)) (r (look dir 1)) (f2 (whole db)) (l2 (whole wl)))
     (cond ((not (fx= (nth 0 r) 0)) (if (and (equal f2 bad) (equal l2 l1)) (after dir x f2 bad xs l1) "refused, but a file changed"))
@@ -140,7 +146,7 @@
              ((hascut xs) "") (t (after dir x f2 bad xs l2))))))))
 
 ;; The pages are put back and the file is opened again. After a cut log only the count has to fit the rows.
-(def- after ((dir str) (x S) (f2 str) (bad str) (xs (list F)) (l2 str)) -> str (!fs !fs-ro !try)
+(def- after ((dir str) (x S) (f2 str) (bad str) (xs (list F)) (l2 str)) -> str (!io !fs !fs-ro !try)
   (let* ((_a (store (cat dir "/pager.db") (undo f2 bad (s-db x) xs))) (_b (store (cat dir "/pager.wal") l2)) (r (look dir 1)))
     (cond ((not (fx= (nth 0 r) 0)) "") ((exact-p x r) (use dir 1 (s-m x) (s-ks x)))
       ((and (hascut xs) (fx= (nth 1 r) (nth 3 r)) (fx= (nth 5 r) 0)) "") (t (cat "page put back: " (str r))))))
@@ -155,8 +161,8 @@
          (_a (if (and ba (fx< (sum-bad c) 20)) (print (cat "FOUND " (s-tag x) " newer meta page" (names xs) ": " a)) nil)) (_b (if (and bb (fx< (sum-bad c) 20)) (print (cat "FOUND " (s-tag x) " older meta page" (names xs) ": " b)) nil)))
     (make-sum (fx+ (sum-files c) 2) (fx+ (sum-bad c) (fx+ (if ba 1 0) (if bb 1 0))) (fx+ (sum-blind c) (if blind 1 0)) (fx+ (sum-older c) (if o2 1 0)) (fx+ (sum-newer c) (if o1 1 0)))))
 ;; With only a meta page damaged: whether the file was opened, so that use has written its row.
-(def- opens-p ((dir str) (a str) (xs (list F))) -> bool (!fs !fs-ro !try)
-  (and (null xs) (equal a "") (let* (((s !i64-vec) (pg/pager-get (pg/pager-open dir 8 1) 7000)) (f (i64-vec-ref s (pg/pager-ix-found))) (_c (pg/pager-crash-close s))) (fx= f 1))))
+(def- opens-p ((dir str) (a str) (xs (list F))) -> bool (!io !fs !fs-ro !try)
+  (and (null xs) (equal a "") (let* (((s !i64-vec) (pg/pager-get (open dir 8 1) 7000)) (f (i64-vec-ref s (pg/pager-ix-found))) (_c (pg/pager-crash-close s))) (fx= f 1))))
 
 ;; Every fault of fs, alone and with each later one on another page.
 (def- singles ((dir str) (x S) (fs (list F)) (c Sum)) -> Sum (!io !fs !fs-ro !try)
@@ -168,7 +174,7 @@
 ;; History k: its l decimal digits are the steps, end 0 closes, 1 crashes.
 (def- digits ((k i64) (l i64) (acc (list i64))) -> (list i64) (if (fx<= l 0) acc (digits (fx/ k 10) (fx- l 1) (cons (fxmod k 10) acc))))
 (def- history ((dir str) (k i64) (l i64) (end i64) (c Sum)) -> Sum (!io !fs !fs-ro !try)
-  (let* ((os (digits k l nil)) (_1 (store (cat dir "/pager.db") "")) (_2 (store (cat dir "/pager.wal") "")) (cap (if (member 6 os) 512 8)) (r (steps dir cap 1 (pg/pager-open dir cap 1) (make-h (map) 10000 0 nil) os nil end)))
+  (let* ((os (digits k l nil)) (_1 (store (cat dir "/pager.db") "")) (_2 (store (cat dir "/pager.wal") "")) (cap (if (member 6 os) 512 8)) (r (steps dir cap 1 (open dir cap 1) (make-h (map) 10000 0 nil) os nil end)))
     (if (not (run-ok r)) (error (cat "history " (str os)))
       (let* ((m (h-m (run-h r))) (ks (map-keys-asc m)) (db (whole (cat dir "/pager.db"))) (log (whole (cat dir "/pager.wal"))) (q (look dir 1)) (x (make-s (cat (str os) (if (fx= end 0) " close" " crash")) db log m ks (mhash ks m 7) (nth 2 q))))
         (if (not (and (fx= (nth 0 q) 0) (exact-p x q))) (error (cat "sound file of history " (s-tag x) ": " (str q)))
