@@ -585,6 +585,73 @@
            (cos-hits-exact? (vec-ref b q) qs (fx* q d) data n d 0 -1.0 -1)
            (cos-batch-exact? b qs data n d k (fx+ q 1)))))
 
+;; Tie-heavy corpus lane for row r: kind 0 is binary, 1 repeats 5 distinct rows, 2 grows with the row id at a scale only
+;; the f64 scan accepts (dot distances descend, so every row enters the top k), 3 pairs up such rows, 4 is one row,
+;; 5 is random at that scale.
+(def- tie-lane ((kind i64) (r i64) (j i64) (u i64)) -> f64
+  (case kind
+    (0 (f64 (fxmod u 2)))
+    (1 (f64 (fxmod (fx* (fxmod r 5) (fx+ j 3)) 7)))
+    (2 (f64* 1.0e14 (f64 (fx+ r 1))))
+    (3 (f64* 1.0e14 (f64 (fx+ (fxshr r 1) 1))))
+    (5 (f64* 1.0e14 (f64 (fxmod u 1000))))
+    (else 0.5)))
+
+;; Fills tot lanes (rows of d) of a tie-heavy corpus.
+(def- fill-ties! ((kind i64) (d i64) (i i64) (tot i64) (s i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i tot) out
+    (let ((st (rng-step s)))
+      (fill-ties! kind d (fx+ i 1) tot (car st) (f32-vec-set out i (tie-lane kind (fx/ i d) (fxmod i d) (cdr st)))))))
+
+;; Naive exact distance of query row qo to data row i for metric met.
+(def- naive-dist ((met ann/AnnMetric) (q f32-vec) (qo i64) (data f32-vec) (i i64) (d i64)) -> f64
+  (case met
+    (l2 (naive-l2 q qo data (fx* i d) 0 d 0.0))
+    (cosine (naive-cos q qo data (fx* i d) d))
+    (else (f64- 0.0 (naive-dot q qo data (fx* i d) 0 d 0.0)))))
+
+;; Counts rows [i..n) whose (distance, id) precedes (kd, kid).
+(def- dist-rank ((met ann/AnnMetric) (q f32-vec) (qo i64) (data f32-vec) (i i64) (n i64) (d i64) (kd f64) (kid i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (dist-rank met q qo data (fx+ i 1) n d kd kid
+      (if (pair-lt? (naive-dist met q qo data i d) i kd kid) (fx+ acc 1) acc))))
+
+;; True iff hs[i..) have naive distances bit for bit in strict (dist, id) order and the last one ranks len-1.
+(def- tie-hits-exact? ((met ann/AnnMetric) (hs (vec ann/AnnHit)) (q f32-vec) (qo i64) (data f32-vec) (n i64) (d i64) (i i64) (pd f64) (pid i64)) -> bool
+  (if (fx>= i (len hs))
+    (fx= (dist-rank met q qo data 0 n d pd pid 0) (fx- (len hs) 1))
+    (let* ((h (vec-ref hs i)) (dist (ann/annhit-dist h)) (raw (ann/annhit-id h)) (id (if (fixnump raw) raw 0)))
+      (and (= (f64->bits dist) (f64->bits (naive-dist met q qo data id d)))
+           (pair-lt? pd pid dist id)
+           (tie-hits-exact? met hs q qo data n d (fx+ i 1) dist id)))))
+
+;; Checks every query of one exact batch against the naive top-k.
+(def- check-tie-batch ((met ann/AnnMetric) (b (vec (vec ann/AnnHit))) (qs f32-vec) (data f32-vec) (n i64) (d i64) (k i64) (q i64)) -> bool
+  (or (fx>= q (len b))
+      (and (check! (fx= (len (vec-ref b q)) (if (fx< k n) k n)) "tie top-k length")
+           (check! (tie-hits-exact? met (vec-ref b q) qs (fx* q d) data n d 0 -1.0e300 -1) (cat "tie top-k n=" (str n) " k=" (str k)))
+           (check-tie-batch met b qs data n d k (fx+ q 1)))))
+
+;; Runs one tie corpus for all metrics and each k in ks, on 1 and 2 threads.
+(def- check-ties ((kind i64) (n i64) (d i64) (ks (list i64)) (lim ann/AnnLimits)) -> bool
+  (or (null ks)
+      (let* ((k (car ks)) (data (fill-ties! kind d 0 (fx* n d) (fx+ 77 n) (f32-vec-make (fx* n d) 0.0)))
+             (qs (fill-ties! (if (fx= kind 0) 0 1) d 0 (fx* 3 d) (fx+ 991 k) (f32-vec-make (fx* 3 d) 0.0)))
+             (one (lambda ((met ann/AnnMetric)) -> bool
+                    (let ((b (must-ok "ties" (ann/ann-exact-topk-batch data d qs k met lim))))
+                      (and (check-tie-batch met b qs data n d k 0)
+                           (check! (batch-bit-eq? b (must-ok "ties-par" (ann/ann-exact-topk-batch-par data d qs k met lim 2)) 0) "ties par"))))))
+        (and (funcall one 'l2) (funcall one 'cosine) (funcall one 'dot) (check-ties kind n d (cdr ks) lim)))))
+
+;; Exact top-k on ties: the insertion scan (k <= 16), the block scan (k >= 17) with none, one and many cuts of its
+;; 2k + 64 pairs, the in-place beam rescore (k >= 30) and the wider retry, under default and tight lane limits.
+(def- test-exact-ties () -> bool
+  (let ((lim (ann/default-ann-limits)) (tight (ann/ann-limits 1000000 4096 300 64 4096 67108864)))
+    (and (check-ties 0 1 3 (list 1 5) lim) (check-ties 1 17 2 (list 1 16 17 40) lim) (check-ties 3 64 2 (list 15 16 17 63 64) lim)
+         (check-ties 0 700 6 (list 1 10 16 17 40 120) lim) (check-ties 1 300 5 (list 3 17 60 300) lim)
+         (check-ties 2 500 2 (list 1 16 17 33 218 500) lim) (check-ties 3 99 2 (list 16 17 18 98 99) lim)
+         (check-ties 4 400 3 (list 10 17 90) lim) (check-ties 5 600 2 (list 16 17 18 40 90) lim) (check-ties 0 400 4 (list 9 31 70) tight))))
+
 ;; Row multiplier for one corpus kind: 1 mixes safe scales with zero rows, 2 loses f32 squares to underflow, 3 mixes huge and subnormal rows, 5 is small but safe for raw dots, 6 has subnormal rows only, 7 has huge rows only.
 (def- cos-row-scale ((kind i64) (r i64)) -> f64
   (case (fx+ (fx* kind 10) (fxmod r 5))
@@ -793,5 +860,6 @@
          (_4 (test-codebook-oracles))
          (_5 (test-insert-and-rescore))
          (_6 (test-exact-cosine-scales))
-         (_7 (test-exact-cosine-edges)))
+         (_7 (test-exact-cosine-edges))
+         (_8 (test-exact-ties)))
     "ANN_FASTPATH_OK ALL_TESTS_PASSED"))
