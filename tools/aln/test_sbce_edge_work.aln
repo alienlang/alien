@@ -8,7 +8,9 @@
 ;; are needed for Callgrind; omitting them avoids a second scan of the full compiler source.
 (def- build-probe ((compiler str) (dir str)) -> (? str) (!io !fs !exec)
   (let* ((root (cat dir "/edge-export.aln")) (manifest (cat dir "/edge.manifest")) (bin (cat dir "/edge-probe"))
-         (_ (write-file root "(export xa-air-sbce-run-air-str)\n"))
+         ;; Wrap under a probe-local export so `macos_host_test`'s `tools/**/*.aln` `--call xa-*`
+         ;; scanner does not mistake this custom probe call for a `build/alien-compiler` entry.
+         (_ (write-file root "(def sbce-edge-probe ((mode str) (src str)) -> str (xa-air-sbce-run-air-str mode src))\n(export sbce-edge-probe)\n"))
          (_ (write-file manifest (cat "build/xa_compiler_all.aln\n" root "\n")))
          (r (sh/exec-env nil (list compiler "--call" "xa-compile-air-m4b-elf-dbg" "--aln-manifest" manifest
                                "--args" "(\"all\" t nil t nil nil nil (\".\" nil nil nil \"\"))" "--out-elf" bin) nil)))
@@ -45,7 +47,7 @@
          (r (sh/exec-env (list (cons "ALIEN_NO_PREFAULT" "1") (cons "DEBUGINFOD_URLS" ""))
               (list valgrind "--tool=callgrind" "--cache-sim=no" "--branch-sim=no" "--collect-atstart=no"
                     "--toggle-collect=xa-air-sbce-win-loop-fn" "--compress-strings=no" (cat "--callgrind-out-file=" report)
-                    bin "--gc-size" "268435456" "--call" "xa-air-sbce-run-air-str" "--arg" "win" "--file-arg" air "--raw") nil))
+                    bin "--gc-size" "268435456" "--call" "sbce-edge-probe" "--arg" "win" "--file-arg" air "--raw") nil))
          (out (at r 1))
          (fold (string-find out "sbce-wl" 0))
          (n (if (and (fx= (at r 0) 0) (fx>= fold 0) (fx< (string-find out "sbce-wl" (fx+ fold 7)) 0) (sh/file-p report))
