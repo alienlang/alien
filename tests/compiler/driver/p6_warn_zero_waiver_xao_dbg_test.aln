@@ -401,6 +401,7 @@
   (let* ((f-ms (cat tmp "/w_mstr.aln"))
          (f-sh (cat tmp "/w_sh2.aln"))
          (f-im (cat tmp "/w_imp2.aln"))
+         (f-pe (cat tmp "/w_pipe_esc.aln"))
          (out (cat tmp "/w_loc_out")))
     (bytes-write-file
       (cat "(def main () -> i64\n"
@@ -420,16 +421,32 @@
            "(import str :as unused_s)\n"
            "(def main () -> i64 (helper \"hi\"))\n")
       f-im 384)
+    (bytes-write-file
+      (cat "(def- |a\\nb| () 1)\n"
+           "(def- |a\\tb| () 2)\n"
+           "(def- |a\\rb| () 3)\n"
+           "(def main () (let ((|l\\nx| 4) (|l\\ty| 5) (|l\\rz| 6)) 0))\n")
+      f-pe 384)
     (let* ((r-ms (run-alien f-ms out (list "--warn=unused" "--diag-format=plain")))
            (r-sh (run-alien f-sh out (list "--warn=shadow" "--diag-format=plain")))
            (r-im (run-alien f-im out (list "--warn=unused" "--diag-format=plain")))
+           (r-pe (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--diag-format=plain" "--file" f-pe) ""))
+           (pe-err (nth 2 r-pe))
            (f0 (report (and (fx= (at r-ms 0) 0) (has-sub (at r-ms 2) ":3:10: warning[unused]:"))
                  "warn: multiline string preserves exact line:col (3:10) for following binding" (at r-ms 2)))
            (f1 (report (and (fx= (at r-sh 0) 0) (has-sub (at r-sh 2) ":3:10: warning[shadow]:"))
                  "warn: untyped 2nd-param shadow locates inside target-fn (3:10, not later-fn)" (at r-sh 2)))
            (f2 (report (and (fx= (at r-im 0) 0) (has-sub (at r-im 2) ":2:9: warning[unused]:"))
-                 "warn: unused import locates at (import ...) (2:9, not earlier type str)" (at r-im 2))))
-      (fx+ f0 (fx+ f1 f2)))))
+                 "warn: unused import locates at (import ...) (2:9, not earlier type str)" (at r-im 2)))
+           (f3 (report (and (fx= (car r-pe) 0)
+                            (has-sub pe-err ":1:7: warning[unused]: unused private function 'a\nb'")
+                            (has-sub pe-err ":2:7: warning[unused]: unused private function 'a\tb'")
+                            (has-sub pe-err ":3:7: warning[unused]: unused private function 'a\rb'")
+                            (has-sub pe-err ":4:21: warning[unused]: unused variable 'l\nx' in let")
+                            (has-sub pe-err ":4:32: warning[unused]: unused variable 'l\ty' in let")
+                            (has-sub pe-err ":4:43: warning[unused]: unused variable 'l\rz' in let"))
+                 "warn: escaped \\n, \\t, and \\r in |symbol| keep exact line:col for def- and let" pe-err)))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
 
 ;; Verify Deliverable 3d: alien-link -g post-delimiter flags (--verify-ir, --fp-contract=fast, --acr, a64 LSE/dotprod) and ctrl rejection.
 (def- test-alien-link-dbg-flags ((tmp str)) -> i64 (!io !fs !exec !try)
