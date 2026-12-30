@@ -165,26 +165,26 @@
         (xa-air-sroa-add-alloc-roots (map-keys (nth 1 st)) allocs st acc)))))
 ;;; Aliases: h.refine / h.check results and uniform block parameters
 ;; Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
-(def- xa-air-sroa-edges (ops inc)
+(def- xa-air-sroa-edges (ops (inc !map)) -> !map
   (if (null ops) inc (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (xa-air-sroa-edges (cdr ops) (put inc (nth 1 op) (cons (nth 2 op) (get inc (nth 1 op))))))
         ((eq tag 'sw-arm) (xa-air-sroa-edges (cons (nth 2 op) (cdr ops)) inc))
         (t (xa-air-sroa-edges (cdr ops) inc))))))
 ;; Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
-(def- xa-air-sroa-inst-targets (insts i n badt)
+(def- xa-air-sroa-inst-targets (insts i n (badt !map)) -> !map
   (if (fx>= i n) badt
     (xa-air-sroa-inst-targets insts (fx+ i 1) n (xa-air-sroa-mark-edge-targets (xa-air-inst-args (vec-ref insts i)) badt))))
 ;; Adds every block-reference target name of `ops` to the set `badt`.
-(def- xa-air-sroa-mark-edge-targets (ops badt)
+(def- xa-air-sroa-mark-edge-targets (ops (badt !map)) -> !map
   (if (null ops) badt (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (xa-air-sroa-mark-edge-targets (cdr ops) (put badt (nth 1 op) t)))
         ((eq tag 'sw-arm) (xa-air-sroa-mark-edge-targets (cons (nth 2 op) (cdr ops)) badt))
         (t (xa-air-sroa-mark-edge-targets (cdr ops) badt))))))
 ;; Builds `(inc . badt)`: the terminator edges into each block and the blocks whose parameters may not alias (entry,
 ;; handler blocks and instruction-level targets).
-(def xa-air-sroa-cfg-loop (blocks b nb inc badt)
+(def xa-air-sroa-cfg-loop (blocks b nb (inc !map) (badt !map))
   (if (fx>= b nb) (cons inc badt) (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-           (badt1 (if (or (fx= b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+           ((badt1 !map) (if (or (fx= b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                     (put badt (xa-air-blk-name blk) t) badt)))
       (xa-air-sroa-cfg-loop blocks (fx+ b 1) nb (xa-air-sroa-edges (xa-air-term-args (xa-air-blk-term blk)) inc)
         (xa-air-sroa-inst-targets insts 0 (vec-len insts) badt1)))))
@@ -624,7 +624,7 @@
                        nterm (xa-air-blk-attrs blk))))
           (xa-air-sroa-rw-blocks blocks (fx+ b 1) nb reach cb tbl (cons nblk acc)))))))
 ;; Block-name index of a block vector, rebuilt here because an inliner may leave the function's own index stale.
-(def xa-air-sroa-blkidx (blocks b nb idx)
+(def xa-air-sroa-blkidx (blocks b nb (idx !map)) -> !map
   (if (fx>= b nb) idx (xa-air-sroa-blkidx blocks (fx+ b 1) nb (put idx (xa-air-blk-name (vec-ref blocks b)) b))))
 ;; One SROA round over a function, computing `disc`/`cfg`/`af0` once and reusing them in `version-try` when `entry-split` is a no-op.
 (def- xa-air-sroa-round (fn tails-ok)
@@ -667,14 +667,14 @@
     (xa-air-sroa-spec-params (cdr specs) (cons (list (nth 2 (car specs)) (nth 1 (car specs)) nil) acc))))
 ;;; Loop-carried phi groups
 ;; Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
-(def- xa-air-sroa-cv-insts (insts i n cvm)
+(def- xa-air-sroa-cv-insts (insts i n (cvm !map)) -> !map
   (if (fx>= i n) cvm (let* ((ins (vec-ref insts i)) (d0 (xa-air-sroa-dst1 ins)) (args (vec-ref ins 3))
            (a0 (if (pairp args) (car args) nil))
            (ok (and (not (null d0)) (equal (str (vec-ref ins 2)) "h.const") (pairp a0)
                     (or (eq (car a0) 'imm-sym) (not (null (xa-air-sroa-imm-int a0)))))))
       (xa-air-sroa-cv-insts insts (fx+ i 1) n (if ok (put cvm d0 a0) cvm)))))
 ;; Symbol and fixnum constants of every `h.const` destination of a function.
-(def xa-air-sroa-cv-scan (blocks b nb cvm)
+(def xa-air-sroa-cv-scan (blocks b nb (cvm !map)) -> !map
   (if (fx>= b nb) cvm (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
       (xa-air-sroa-cv-scan blocks (fx+ b 1) nb (xa-air-sroa-cv-insts insts 0 (vec-len insts) cvm)))))
 ;; Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
@@ -694,25 +694,25 @@
       (xa-air-sroa-defnames blocks (fx+ b 1) nb
         (xa-air-sroa-defs-insts insts 0 (vec-len insts) (xa-air-sroa-defs-dsts (xa-air-blk-params blk) s))))))
 ;; Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
-(def- xa-air-sroa-inc-edges (ops b inc)
+(def- xa-air-sroa-inc-edges (ops b (inc !map)) -> !map
   (if (null ops) inc (let* ((op (car ops)) (tag (if (pairp op) (car op) nil))) (cond
         ((eq tag 'blk-ref) (let ((tnm (str (nth 1 op)))) (xa-air-sroa-inc-edges (cdr ops) b (put inc tnm (cons (cons b (nth 2 op)) (get inc tnm))))))
         ((eq tag 'sw-arm) (xa-air-sroa-inc-edges (cons (nth 2 op) (cdr ops)) b inc))
         (t (xa-air-sroa-inc-edges (cdr ops) b inc))))))
 ;; Terminator edges into every block with their source block index.
-(def xa-air-sroa-inc-src (blocks b nb inc)
+(def xa-air-sroa-inc-src (blocks b nb (inc !map)) -> !map
   (if (fx>= b nb) inc
     (xa-air-sroa-inc-src blocks (fx+ b 1) nb (xa-air-sroa-inc-edges (xa-air-term-args (vec-ref (vec-ref blocks b) 5)) b inc))))
 ;; True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
 (def- xa-air-sroa-src-lens-p (es n)
   (cond ((null es) t) ((not (fx= (xa-list-len (cdr (car es))) n)) nil) (t (xa-air-sroa-src-lens-p (cdr es) n))))
 ;; Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
-(def- xa-air-sroa-gc-params (ps j bname alias cand)
+(def- xa-air-sroa-gc-params (ps j bname alias (cand !map)) -> !map
   (if (null ps) cand (let ((nm (xa-air-v-param-name (car ps))))
       (xa-air-sroa-gc-params (cdr ps) (fx+ j 1) bname alias
         (if (and (equal (str (xa-air-v-param-type (car ps))) "val") (not (has alias nm))) (put cand nm (cons bname j)) cand)))))
 ;; Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
-(def- xa-air-sroa-gc-blocks (blocks b nb inc badt alias cand)
+(def- xa-air-sroa-gc-blocks (blocks b nb inc badt alias (cand !map)) -> !map
   (if (fx>= b nb) cand (let* ((blk (vec-ref blocks b)) (bname (xa-air-blk-name blk))
            (ps (xa-air-blk-params blk)) (es (get inc bname)))
       (xa-air-sroa-gc-blocks blocks (fx+ b 1) nb inc badt alias
