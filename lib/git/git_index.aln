@@ -6,6 +6,7 @@
 (module git.git_index
   (import result :as res)
   (import crypto_hash :as ch)
+  (import common_util :as _cu)
   (import git.git_obj :as obj)
   (export GitIndexEntry make-gitindexentry
           gitindexentry-ctime-sec gitindexentry-ctime-nsec gitindexentry-mtime-sec gitindexentry-mtime-nsec
@@ -310,8 +311,7 @@
 
   ;; Parse a Git DIRC index v2 or v3 binary buffer under lim, verifying its trailing SHA-1 when enabled and present.
   (def index-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIndex str)
-    (let ((n (len raw))
-          (cl (obj/clamp-limits lim)))
+    (let ((n (len raw)))
       (cond
         ((fx< n 32) (res/Err "git: truncated index file"))
         ((not (bytes-span-eq raw 0 "DIRC")) (res/Err "git: bad index magic"))
@@ -322,9 +322,9 @@
                (sha (sub raw (fx- n 20) n)))
            (cond
              ((and (not (fx= ver 2)) (not (fx= ver 3))) (res/Err "git: unsupported index version"))
-             ((fx> cnt (obj/gitlimits-max-index-entries cl)) (res/Err "git: index exceeds max-index-entries"))
+             ((fx> cnt (_cu/clamp-cap (obj/gitlimits-max-index-entries lim) 10000000)) (res/Err "git: index exceeds max-index-entries"))
              ((fx> cnt (fxshr (fx- data-end 12) 6)) (res/Err "git: index entry count exceeds file size"))
-             ((and (obj/gitlimits-verify-checksums cl)
+             ((and (obj/gitlimits-verify-checksums lim)
                    (not (zero-trailer? sha))
                    (not (equal (ch/sha1-span raw 0 data-end) sha)))
               (res/Err "git: index sha1 checksum mismatch"))

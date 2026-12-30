@@ -179,7 +179,7 @@
 
   ;; Parse and validate a Git pack index v2 buffer under lim, verifying its SHA-1 trailer when enabled.
   (def idx-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIdx str)
-    (let ((n (len raw)) (cl (obj/clamp-limits lim)))
+    (let ((n (len raw)))
       (cond
         ((fx< n 1072) (res/Err "git: truncated idx file"))
         ((not (fx= (bytes-u32be-at raw 0) 4285812579)) (res/Err "git: bad idx magic"))
@@ -192,7 +192,7 @@
                ((fx> cnt (fx/ avail 28)) (res/Err "git: idx table exceeds file size"))
                ((not (fx= (fxand rem 7) 0)) (res/Err "git: misaligned idx 64-bit offset table"))
                (t (let ((pack-sha (sub raw (fx- n 40) (fx- n 20))) (idx-sha (sub raw (fx- n 20) n)))
-                    (if (and (obj/gitlimits-verify-checksums cl) (not (equal (ch/sha1-span raw 0 (fx- n 20)) idx-sha)))
+                    (if (and (obj/gitlimits-verify-checksums lim) (not (equal (ch/sha1-span raw 0 (fx- n 20)) idx-sha)))
                       (res/Err "git: idx sha1 checksum mismatch")
                       (let ((fok (fx< cnt 2147483648)) (o32 (fx+ 1032 (fx* cnt 24))))
                         (mv-let (ht hmask hcomp) (build-idx-ht raw fan cnt 1032 o32 fok)
@@ -602,8 +602,7 @@
 
   ;; Parse a Git packfile v2 header under lim, optionally validating its trailing 20-byte SHA-1 checksum.
   (def pack-parse-header-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitPackHeader str)
-    (let ((n (len raw))
-          (cl (obj/clamp-limits lim)))
+    (let ((n (len raw)))
       (cond
         ((fx< n 32) (res/Err "git: truncated packfile"))
         ((not (bytes-span-eq raw 0 "PACK")) (res/Err "git: bad pack magic"))
@@ -613,7 +612,7 @@
                (sha (sub raw (fx- n 20) n)))
            (cond
              ((fx> cnt (fxshr (fx- n 32) 3)) (res/Err "git: pack object count exceeds file size"))
-             ((and (obj/gitlimits-verify-checksums cl)
+             ((and (obj/gitlimits-verify-checksums lim)
                    (not (equal (ch/sha1-span raw 0 (fx- n 20)) sha)))
               (res/Err "git: packfile sha1 checksum mismatch"))
              (t (res/Ok (make-gitpackheader 2 cnt sha)))))))))

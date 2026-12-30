@@ -127,11 +127,18 @@
   (def obj-type-name ((kind GitObjType)) -> str
     (match kind ((GitBlob) "blob") ((GitTree) "tree") ((GitCommit) "commit") ((GitTag) "tag")))
 
+  ;; Decode the object type named by s[start..end) in place, or nil when the span names no type.
+  (def- obj-type-at ((s str) (start i64) (end i64)) -> (? GitObjType)
+    (case (fx- end start)
+      (6 (if (and (fx= (bytes-u32-at s start) 1835888483) (fx= (bytes-u16-at s (fx+ start 4)) 29801)) (GitCommit) nil))
+      (4 (let ((w (bytes-u32-at s start))) (cond ((fx= w 1651469410) (GitBlob)) ((fx= w 1701147252) (GitTree)) (t nil))))
+      (3 (if (and (fx= (bytes-u16-at s start) 24948) (fx= (byte s (fx+ start 2)) 103)) (GitTag) nil))
+      (else nil)))
+
   ;; Parse a lowercase Git object type name into GitObjType.
   (def obj-type-from-name ((name str)) -> (res/Result GitObjType str)
-    (cond ((equal name "blob") (res/Ok (GitBlob))) ((equal name "tree") (res/Ok (GitTree)))
-          ((equal name "commit") (res/Ok (GitCommit))) ((equal name "tag") (res/Ok (GitTag)))
-          (t (res/Err "git: unknown object type"))))
+    (let ((k (obj-type-at name 0 (len name))))
+      (if (null k) (res/Err "git: unknown object type") (res/Ok k))))
 
   ;; Return the packfile type code (1=commit, 2=tree, 3=blob, 4=tag) for kind.
   (def obj-type-code ((kind GitObjType)) -> i64
@@ -420,8 +427,7 @@
 
   ;; Parse an uncompressed Git object buffer ("<type> <size>\0<body>"), enforcing limits and optional SHA-1 check.
   (def parse-object-raw ((raw str) (expected-oid (? str)) (lim GitLimits)) -> (res/Result GitObject str)
-    (let* ((cl (clamp-limits lim))
-           (n (len raw))
+    (let* ((n (len raw))
            (hdr-end (if (fx< n 64) n 64))
            (nul (bytes-find-byte-in raw 0 hdr-end 0)))
       (if (fx< nul 0)
@@ -429,10 +435,9 @@
         (let ((sp (bytes-find-byte-in raw 0 nul 32)))
           (if (fx<= sp 0)
             (res/Err "git: malformed object header")
-            (match (obj-type-from-name (sub raw 0 sp))
-              ((res/Err m) (res/Err m))
-              ((res/Ok kind)
-                (let ((max-obj (gitlimits-max-object-bytes cl)))
+            (let ((kind (obj-type-at raw 0 sp)))
+              (if (null kind) (res/Err "git: unknown object type")
+                (let ((max-obj (_cu/clamp-cap (gitlimits-max-object-bytes lim) (max-string-bytes))))
                   (match (parse-obj-size raw (fx+ sp 1) nul max-obj)
                     ((res/Err m) (res/Err m))
                     ((res/Ok decl-sz)
@@ -440,7 +445,7 @@
                             (actual-sz (fx- n (fx+ nul 1))))
                         (if (not (fx= decl-sz actual-sz))
                           (res/Err "git: object size mismatch")
-                          (let* ((need-hash (or (gitlimits-verify-checksums cl) (null expected-oid)))
+                          (let* ((need-hash (or (gitlimits-verify-checksums lim) (null expected-oid)))
                                  (oid
                                    (cond
                                      (need-hash (ch/sha1 raw))
@@ -449,20 +454,19 @@
                             (cond
                               ((and (not (null expected-oid)) (not (fx= (len expected-oid) 20)))
                                (res/Err "git: expected oid must be 20 bytes"))
-                              ((and (not (null expected-oid)) (gitlimits-verify-checksums cl) (not (equal oid expected-oid)))
+                              ((and (not (null expected-oid)) (gitlimits-verify-checksums lim) (not (equal oid expected-oid)))
                                (res/Err "git: loose object sha1 mismatch"))
                               (t (res/Ok (make-gitobject kind oid actual-sz (sub raw body-start n))))))))))))))))))
 
   ;; Decompress and parse a zlib-compressed Git loose object under lim, verifying expected-oid if given.
   (def parse-loose-object-with ((compressed str) (expected-oid (? str)) (lim GitLimits)) -> (res/Result GitObject str)
-    (let* ((cl (clamp-limits lim))
-           (cap-obj (fx+ (gitlimits-max-object-bytes cl) 64))
-           (cap-dec (gitlimits-max-decompressed-bytes cl))
+    (let* ((cap-obj (fx+ (_cu/clamp-cap (gitlimits-max-object-bytes lim) (max-string-bytes)) 64))
+           (cap-dec (_cu/clamp-cap (gitlimits-max-decompressed-bytes lim) 536870912))
            (cap0 (if (fx< cap-obj cap-dec) cap-obj cap-dec))
            (cap (if (fx> cap0 (max-string-bytes)) (max-string-bytes) cap0)))
       (match (zlib/zlib-decompress-limit compressed cap)
         ((res/Err m) (res/Err (cat "git: loose object " m)))
-        ((res/Ok raw) (parse-object-raw raw expected-oid cl)))))
+        ((res/Ok raw) (parse-object-raw raw expected-oid lim)))))
 
   ;; Decompress and parse a zlib-compressed Git loose object using default-limits.
   (def parse-loose-object ((compressed str)) -> (res/Result GitObject str)
@@ -947,8 +951,7 @@
 
   ;; Parse a raw Git tree payload under lim, returning entries in exact on-disk order.
   (def parse-tree-with ((data str) (lim GitLimits)) -> (res/Result (list GitTreeEntry) str)
-    (let ((cl (clamp-limits lim)))
-      (tree-loop data 0 (len data) (gitlimits-max-tree-entries cl) nil)))
+    (tree-loop data 0 (len data) (_cu/clamp-cap (gitlimits-max-tree-entries lim) 10000000) nil))
 
   ;; Parse a raw Git tree payload using default-limits (fast-path: 262144 is pre-clamped, zero GitLimits alloc!).
   (def parse-tree ((data str)) -> (res/Result (list GitTreeEntry) str)
@@ -1021,19 +1024,19 @@
                   ((and (fx= klen 6) (bytes-span-eq data pos "object"))
                    (if (not (fx= (fx- eol vstart) 40))
                      (res/Err "git: invalid tag target oid")
-                     (match (oid-from-hex-span data vstart)
-                       ((res/Err m) (res/Err m))
-                       ((res/Ok toid) (tag-loop oid data nxt n toid ttype tname has-name tagger)))))
+                     (let ((toid (oid-from-hex-raw data vstart)))
+                       (if (fx= (len toid) 20) (tag-loop oid data nxt n toid ttype tname has-name tagger)
+                         (res/Err "git: invalid hex oid")))))
                   ((and (fx= klen 4) (bytes-span-eq data pos "type"))
-                   (match (obj-type-from-name (sub data vstart eol))
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok k) (tag-loop oid data nxt n target k tname has-name tagger))))
+                   (let ((k (obj-type-at data vstart eol)))
+                     (if (null k) (res/Err "git: unknown object type")
+                       (tag-loop oid data nxt n target k tname has-name tagger))))
                   ((and (fx= klen 3) (bytes-span-eq data pos "tag"))
                    (tag-loop oid data nxt n target ttype (sub data vstart eol) t tagger))
                   ((and (fx= klen 6) (bytes-span-eq data pos "tagger"))
-                   (match (parse-ident data vstart eol)
-                     ((res/Err m) (res/Err m))
-                     ((res/Ok id) (tag-loop oid data nxt n target ttype tname has-name id))))
+                   (mv-let (id err) (parse-ident-v data vstart eol)
+                     (if (null id) (res/Err (ident-err-msg err nil))
+                       (tag-loop oid data nxt n target ttype tname has-name id))))
                   (t (tag-loop oid data (skip-cont-lines data nxt n) n target ttype tname has-name tagger))))))))))
 
   ;; Parse raw annotated tag payload bytes into a GitTagData record.

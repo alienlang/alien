@@ -74,48 +74,48 @@
   (def format-rev-list-all ((oids (list str))) -> str
     (fmt-rev-all-loop oids (strbuf-new 8192)))
 
+  ;; Revwalk commit cap of lim, clamped as clamp-limits clamps it without building a whole limits record.
+  (def- revwalk-cap ((lim obj/GitLimits)) -> i64
+    (let ((v (obj/gitlimits-max-revwalk-commits lim)))
+      (cond ((fx< v 0) 0) ((fx> v 10000000) 10000000) (t v))))
+
   ;; Queued commit, ordered by descending committer timestamp ts, breaking ties FIFO by push number ctr; id finds the
   ;; flag word of a merge-base search (0 in other walks).
   (struct PQItem (ts i64) (ctr i64) (id i64) (oid str) (parents (list str)))
 
-  ;; Pure functional leftist heap guaranteeing strict O(log N) worst-case merge/push/pop depth and time.
-  (data PQHeap (PQEmpty) (PQNode (rank i64) (item PQItem) (left PQHeap) (right PQHeap)))
+  ;; Pure functional pairing heap: a push links two roots in O(1), and a pop merges the children of
+  ;; the old root in pairs, which keeps pops at O(log N) amortized without rebuilding a spine per push.
+  (data PQHeap (PQEmpty) (PQNode (item PQItem) (kids (list PQHeap))))
 
-  ;; Return true iff PQItem a has strictly higher priority than b (newer timestamp, or earlier ctr).
-  (def- pq-better? ((a PQItem) (b PQItem)) -> bool
-    (let ((ta (pqitem-ts a))
-          (tb (pqitem-ts b)))
-      (or (fx> ta tb) (and (fx= ta tb) (fx< (pqitem-ctr a) (pqitem-ctr b))))))
-
-  ;; Return the right-spine rank of leftist heap h (0 for empty).
-  (def- pq-rank ((h PQHeap)) -> i64
-    (match h
-      ((PQEmpty) 0)
-      ((PQNode rk _ _ _) rk)))
-
-  ;; Construct a leftist heap node maintaining rank(left) >= rank(right).
-  (def- pq-make-node ((it PQItem) (a PQHeap) (b PQHeap)) -> PQHeap
-    (let ((ra (pq-rank a))
-          (rb (pq-rank b)))
-      (if (fx>= ra rb)
-        (PQNode (fx+ rb 1) it a b)
-        (PQNode (fx+ ra 1) it b a))))
-
-  ;; Merge two leftist heaps in strict O(log N) time and stack depth.
-  (def- pq-merge ((a PQHeap) (b PQHeap)) -> PQHeap
+  ;; Link two heaps, hanging the root with the lower priority under the other root. Callers pass
+  ;; n = 0; the impossible self call keeps one shared copy out of line instead of inlining it per walk.
+  (def- pq-link ((a PQHeap) (b PQHeap) (n i64)) -> PQHeap
+    (if (fx< n -1) (pq-link a b 0)
     (match a
       ((PQEmpty) b)
-      ((PQNode _ ia la ra)
+      ((PQNode ia ka)
        (match b
          ((PQEmpty) a)
-         ((PQNode _ ib lb rb)
-          (if (pq-better? ia ib)
-            (pq-make-node ia la (pq-merge ra b))
-            (pq-make-node ib lb (pq-merge a rb))))))))
+         ((PQNode ib kb)
+          (let ((ta (pqitem-ts ia)) (tb (pqitem-ts ib)))
+            (if (or (fx> ta tb) (and (fx= ta tb) (fx< (pqitem-ctr ia) (pqitem-ctr ib))))
+              (PQNode ia (cons b ka))
+              (PQNode ib (cons a kb))))))))))
 
   ;; Insert one PQItem into heap.
   (def- pq-push ((h PQHeap) (it PQItem)) -> PQHeap
-    (pq-merge h (PQNode 1 it (PQEmpty) (PQEmpty))))
+    (pq-link h (PQNode it nil) 0))
+
+  ;; Merge the children of a popped root back into one heap: link neighbours into acc, then fold acc into h.
+  (def- pq-merge-go ((kids (list PQHeap)) (acc (list PQHeap)) (h PQHeap)) -> PQHeap
+    (cond
+      ((null kids) (if (null acc) h (pq-merge-go nil (cdr acc) (pq-link h (car acc) 0))))
+      ((null (cdr kids)) (pq-merge-go nil (cons (car kids) acc) h))
+      (t (pq-merge-go (cdr (cdr kids)) (cons (pq-link (car kids) (car (cdr kids)) 0) acc) h))))
+
+  ;; Merge the children of a popped root back into one heap.
+  (def- pq-merge-kids ((kids (list PQHeap))) -> PQHeap
+    (cond ((null kids) (PQEmpty)) ((null (cdr kids)) (car kids)) (t (pq-merge-go kids nil (PQEmpty)))))
 
   ;; Build the queue entry of commit cm with push number ctr and flag word id.
   (def- pq-item ((ctr i64) (id i64) (cm obj/GitCommitMeta)) -> PQItem
@@ -234,7 +234,7 @@
     (if (null parents)
       (match heap
         ((PQEmpty) (res/Ok (cons (reverse acc) st)))
-        ((PQNode _ top l r)
+        ((PQNode top hks)
          (bind ((_id i64) (oid str) (ps (list str))) (pq-parts top)
            (cond
              ((and (stringp target) (equal oid target)) (res/Ok (cons (list oid) st)))
@@ -243,7 +243,7 @@
                          "git: revwalk exceeds max-revwalk-commits"
                          "git: ancestor check exceeds max-revwalk-commits")))
              (t
-              (date-loop st ps (pq-merge l r) seen ctr (fx+ cnt 1) max-c target (if (null target) (cons oid acc) nil)
+              (date-loop st ps (pq-merge-kids hks) seen ctr (fx+ cnt 1) max-c target (if (null target) (cons oid acc) nil)
                          loader))))))
       (let ((poid (car parents)))
         (if (has seen poid)
@@ -278,7 +278,7 @@
     ((st s) (tips (list str)) (lim obj/GitLimits)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair (list str) s) str) !e
-    (seed-revwalk st tips (PQEmpty) (map) 0 (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) loader))
+    (seed-revwalk st tips (PQEmpty) (map) 0 (revwalk-cap lim) loader))
 
   ;; Return true iff anc-oid is an ancestor of (or equal to) desc-oid in the commit graph.
   (def (is-ancestor-with s !e)
@@ -296,7 +296,7 @@
               (if (equal anc desc)
                 (res/Ok (cons t (cdr pd)))
                 (match (date-loop (cdr pd) nil (pq-push (PQEmpty) (pq-item 0 0 (car pd))) (put (map) desc t) 1 0
-                                  (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) anc nil loader)
+                                  (revwalk-cap lim) anc nil loader)
                   ((res/Err m) (res/Err m))
                   ((res/Ok pr) (res/Ok (cons (pairp (car pr)) (cdr pr)))))))))))))
 
@@ -343,9 +343,9 @@
          (if (fx= left 0)
            (res/Ok (cons (reverse acc) st))
            (res/Err "git: cycle detected in commit graph")))
-        ((PQNode _ top l r)
+        ((PQNode top hks)
          (bind ((_id i64) (oid str) (ps (list str))) (pq-parts top)
-           (topo-emit st ps (pq-merge l r) recs kids cms ctr (fx- left 1) (cons oid acc)))))
+           (topo-emit st ps (pq-merge-kids hks) recs kids cms ctr (fx- left 1) (cons oid acc)))))
       (let* ((r (get-or recs (car parents) 0))
              (k (vec-ref kids r))
              ((kids1 (!vec i64)) (vec-set kids r (fx- k 1))))
@@ -374,7 +374,7 @@
     ((st s) (tips (list str)) (lim obj/GitLimits)
      (loader (fn (s str) (res/Result (pair obj/GitObject s) str) !e)))
     -> (res/Result (pair (list str) s) str) !e
-    (topo-tips st tips (map) nil (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) loader))
+    (topo-tips st tips (map) nil (revwalk-cap lim) loader))
 
   ;; ---------------------------------------------------------------------------
   ;; Merge-Base Queries (Git Paint Algorithm)
@@ -410,7 +410,7 @@
   (def- pq-drain ((heap PQHeap) (acc (list PQItem))) -> (list PQItem)
     (match heap
       ((PQEmpty) (reverse acc))
-      ((PQNode _ top l r) (pq-drain (pq-merge l r) (cons top acc)))))
+      ((PQNode top hks) (pq-drain (pq-merge-kids hks) (cons top acc)))))
 
   ;; Return the OIDs of the candidates that are not a strict ancestor of another one, in order.
   (def- mb-bases ((cands (list PQItem)) (nodes (&map str PQItem)) (flags (&vec i64)) (acc (list str))) -> (list str)
@@ -439,7 +439,7 @@
     -> (res/Result (pair (list str) s) str) !e
     (if (null parents)
       (match heap
-        ((PQNode _ top l r)
+        ((PQNode top hks)
          (cond
            ((fx= open 0) (mb-finish st cands nodes flags max-steps loader))
            ((fx>= steps max-steps) (res/Err "git: merge-base exceeds max-revwalk-commits"))
@@ -451,7 +451,7 @@
                      (open1 (if (fx= (fxand w 8) 0) open (fx- open 1)))
                      ((nodes1 (!map str PQItem)) (if (fx< id 0) (mb-keep! nodes top w1) nodes))
                      ((flags1 (!vec i64)) (if (fx< id 0) flags (vec-set flags id w1))))
-                (mb-loop st ps (fxand (if base 7 w) 7) (pq-merge l r) nodes1 flags1 open1
+                (mb-loop st ps (fxand (if base 7 w) 7) (pq-merge-kids hks) nodes1 flags1 open1
                          (if (and base (fx= (fxand w 16) 0)) (cons top cands) cands) ctr (fx+ steps 1) max-steps
                          loader))))))
         (_ (mb-finish st cands nodes flags max-steps loader)))
@@ -550,7 +550,7 @@
               (res/Ok (cons (list ida) (cdr pb)))
               (mb-loop (cdr pb) nil 0 (pq-push (pq-push (PQEmpty) ia) ib) (put (put (map) ida ia) idb ib)
                        (vec-set (vec-make 64 10) 0 9) 2 nil 2 0
-                       (fx* (obj/gitlimits-max-revwalk-commits (obj/clamp-limits lim)) 4) loader))))))))
+                       (fx* (revwalk-cap lim) 4) loader))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tree Listing (`ls-tree` and `ls-tree -r`) and Tree-to-Tree Diff
