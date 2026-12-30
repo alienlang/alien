@@ -2,14 +2,14 @@
 ;;; All state lives in a caller-owned block of rbs-words 32-bit words, so the host can hold one block per
 ;;; peer and stage it into linear memory around each call. Ring slot and rollback target math come from the
 ;;; Lean-verified lib/game/rollback.aln; this module adds peer input merging, authoritative and predicted
-;;; input rings, the confirmed/prune/desync state machine and resimulation input planning. The host
-;;; sanitizes inputs before staging them.
+;;; input rings, the confirmed/prune/desync state machine and resimulation input planning.
 ;;; Ticks are unsigned 32-bit and stop at 0xfffffffe (0xffffffff means none; 2.27 years at 60 Hz).
 ;;; An input record is 5 words: keys-down, keys-pressed, ptr-x, ptr-y, ptr-flags.
 
 (module game.rollback_session
   (import game.rollback :as rb)
-  (export rbs-words rbs-init rbs-advance rbs-prune
+  (import game.web_mem :only (fin? fmin fmax js-round f64-low))
+  (export rbs-words rbs-init rbs-advance rbs-prune rbs-input
           rbs-begin rbs-end rbs-accept rbs-fail rbs-rewind rbs-resim)
 
   ;; State block word offsets (the JS shell mirrors 0-9):
@@ -209,6 +209,15 @@
     (sw in 2 x) (sw in 3 y) (sw in 4 flags)
     in)
 
+  ;; Pointer coordinate v rounded within [-1e6, 1e6], or dflt when it is not finite (scratch: two words at in).
+  (def- coord ((in int) (v f64) (dflt i64)) -> i64 !ffi
+    (if (fin? v) (f64-low in 0 (js-round (fmax -1000000.0 (fmin 1000000.0 v)))) dflt))
+
+  ;; Stage an untrusted input. A bad pointer coordinate falls back to the 360x640 rest position.
+  (def rbs-input ((in int) (down i64) (pressed i64) (x f64) (y f64) (flags i64)) -> int !ffi
+    (let* ((px (coord in x 180)) (py (coord in y 480)))
+      (w-pack-input in down pressed px py flags)))
+
   ;; Accept a packet and fold its mismatch into the earliest tick in the bundle (-1 on the wire means none).
   (def- w-accept-earliest ((st int) (tick i64) (in int) (earliest i64)) -> i64 !ffi
     (let ((t32 (u32 tick)))
@@ -234,6 +243,7 @@
   (export-c "ag_wc_rbs_end" rbs-end ((st c-ptr)) -> i32)
   (export-c "ag_wc_rbs_accept" w-accept ((st c-ptr) (tick i32) (in c-ptr)) -> i32)
   (export-c "ag_wc_rbs_pack_input" w-pack-input ((in c-ptr) (down i32) (pressed i32) (x i32) (y i32) (flags i32)) -> c-ptr)
+  (export-c "ag_wc_rbs_input" rbs-input ((in c-ptr) (down i32) (pressed i32) (x f64) (y f64) (flags i32)) -> c-ptr)
   (export-c "ag_wc_rbs_accept_earliest" w-accept-earliest ((st c-ptr) (tick i32) (in c-ptr) (earliest i32)) -> i32)
   (export-c "ag_wc_rbs_bundle_target" w-bundle-target ((st c-ptr) (earliest i32)) -> i32)
   (export-c "ag_wc_rbs_finish" rbs-finish ((st c-ptr)) -> i32)

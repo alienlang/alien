@@ -7,10 +7,11 @@
   (import e2e_mods.e2e_support :only (chk))
   (import e2e_mods.e2e_web_reg_core_a :only (r2-js-a))
   (import e2e_mods.e2e_web_reg_core_b :only (r2-js-b))
+  (import e2e_mods.e2e_web_reg_core_shell :only (r2-js-shell))
 
-  ;; Run webCore loader, rollback (u32 + 10k dropped-tick-0 + failed restore), and Canvas2D radix checks.
+  ;; Run webCore loader, rollback (u32 + 10k dropped-tick-0 + failed restore), shell value and Canvas2D radix checks.
   (def run-r2-web-core-and-rollback ((node-bin str)) -> bool (!io !exec)
-    (let* ((js (cat (r2-js-a) (r2-js-b)))
+    (let* ((js (cat (r2-js-a) (r2-js-shell) (r2-js-b)))
            (r (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) "")))
       (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "OK_R2_CORE"))
            (cat "R2/R5 webCore/rollback/radix regression failed: " (at r 2)))

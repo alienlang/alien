@@ -37,9 +37,23 @@
     0
     (u32-to-i32 (fnv1a-mem-loop ptr 0 n 2166136261))))
 
+;; Continue 32-bit FNV-1a hash h over the next part ptr[0..n) of a message (start with h = 2166136261).
+(def- w-fnv1a-more ((ptr int) (n i64) (h i64)) -> i64 !ffi
+  (u32-to-i32 (fnv1a-mem-loop ptr 0 n (fxand h 4294967295))))
+
 ;; Return AGDL v1 command record byte size for 32-bit header word, or 0 if invalid.
 (def- w-agdl-rec-bytes ((hdr i64)) -> i64
   (wc/wc-agdl-rec-bytes hdr))
+
+;; Offset after the next op=10 sound record (20 bytes) of AGDL stream ptr[0..n) from off on, or 0 when there is none.
+(def- w-next-sound ((ptr int) (off i64) (n i64)) -> i64 !ffi
+  (if (fx> (fx+ off 8) n)
+    0
+    (let* ((hdr (ffi-read-u32 ptr off)) (end (fx+ off (wc/wc-agdl-rec-bytes hdr))))
+      (cond
+        ((or (fx= end off) (fx> end n)) 0)
+        ((fx= (fxand hdr 255) 10) end)
+        (t (w-next-sound ptr end n))))))
 
 ;; Check slots k=1..6 of an AGDL command record in linear memory against shared wc-agdl-cmd-mask.
 (def- check-mem-slots ((ptr int) (off i64) (mask i64) (k i64)) -> bool !ffi
@@ -90,7 +104,9 @@
 (export-c "ag_wc_rb_slot" w-rb-slot ((tick i32)) -> i32)
 (export-c "ag_wc_rb_target" w-rb-target ((confirmed i32) (current i32) (mispred i32)) -> i32)
 (export-c "ag_wc_fnv1a" w-fnv1a ((ptr c-ptr) (n i32)) -> i32)
+(export-c "ag_wc_fnv1a_more" w-fnv1a-more ((ptr c-ptr) (n i32) (h i32)) -> i32)
 (export-c "ag_wc_agdl_rec_bytes" w-agdl-rec-bytes ((hdr i32)) -> i32)
+(export-c "ag_wc_next_sound" w-next-sound ((ptr c-ptr) (off i32) (n i32)) -> i32)
 (export-c "ag_wc_validate_agdl" w-validate-agdl ((ptr c-ptr) (n i32)) -> i32)
 (export-c "ag_wc_cue_freq" w-cue-freq ((id i32)) -> f64)
 (export-c "ag_wc_cue_dur" w-cue-dur ((id i32)) -> f64)
@@ -307,6 +323,7 @@
 (export-c "ag_wc_agin" cd/cd-agin ((out c-ptr) (flags i32) (down i32) (pressed i32) (x f64) (y f64) (ptr-flags i32)
                                 (vw i32) (vh i32) (dpr i32) (touches i32)) -> i32)
 (export-c "ag_wc_agin_touch" cd/cd-agin-touch ((out c-ptr) (i i32) (id i32) (phase i32) (x f64) (y f64)) -> i32)
+(export-c "ag_wc_pad" cd/cd-pad ((x f64) (y f64) (held i32)) -> i32)
 (export-c "ag_wc_agov" cd/cd-agov ((p c-ptr) (gen i32) (out c-ptr)) -> i32)
 (export-c "ag_wc_agpc" cd/cd-agpc ((p c-ptr)) -> i32)
 (export-c "ag_wc_b64_encode" cd/cd-b64-encode ((p c-ptr) (n i32)) -> i32)
@@ -327,3 +344,5 @@
 (export-c "ag_wc_syn_patch" sy/sy-patch ((st c-ptr) (bpm f64) (cutoff f64) (res f64) (transpose f64) (sub f64)) -> i32)
 (export-c "ag_wc_syn_tick" sy/sy-tick ((st c-ptr) (frames i32)) -> i32)
 (export-c "ag_wc_syn_render_cue" sy/sy-render-cue ((st c-ptr) (id i32) (pitch f64) (sr f64)) -> i32)
+(export-c "ag_wc_syn_plan_cue" sy/sy-plan-cue ((st c-ptr) (id i32) (pitch f64) (sr f64) (limit f64)) -> i32)
+(export-c "ag_wc_osc" sy/sy-osc ((out c-ptr) (id i32) (pitch f64) (gain f64) (pan f64)) -> i32)

@@ -3,17 +3,13 @@ const TAIL_CALL_WASM = new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0
 
 export async function probeStorageBackend(env = globalThis) {
   const probe = { opfs: false, webLocks: false, wasmTailCalls: false, localStorage: false, selected: 'memory', reason: 'no-persistent-web-storage' };
-  try { probe.wasmTailCalls = !!(env.WebAssembly?.validate?.(TAIL_CALL_WASM)); } catch (_) {}
-  try { probe.webLocks = typeof env.navigator?.locks?.request === 'function'; } catch (_) {}
-  try {
-    if (typeof env.navigator?.storage?.getDirectory === 'function') {
-      const root = await env.navigator.storage.getDirectory();
-      probe.opfs = typeof root?.getFileHandle === 'function';
-    }
-  } catch (_) {}
-  try {
-    if (env.localStorage) { env.localStorage.setItem('__alien_games_probe__', '1'); env.localStorage.removeItem('__alien_games_probe__'); probe.localStorage = true; }
-  } catch (_) {}
+  const works = async (check) => { try { return !!(await check()); } catch (_) { return false; } };
+  probe.wasmTailCalls = await works(() => env.WebAssembly.validate(TAIL_CALL_WASM));
+  probe.webLocks = await works(() => typeof env.navigator.locks.request === 'function');
+  probe.opfs = await works(async () => typeof (await env.navigator.storage.getDirectory()).getFileHandle === 'function');
+  probe.localStorage = await works(() => {
+    env.localStorage.setItem('__alien_games_probe__', '1'); env.localStorage.removeItem('__alien_games_probe__'); return true;
+  });
   if (probe.opfs && probe.webLocks && probe.wasmTailCalls) { probe.selected = 'opfs'; probe.reason = 'opfs+weblocks+tailcalls'; }
   else if (probe.localStorage) { probe.selected = 'localStorage'; probe.reason = probe.opfs ? 'opfs-missing-weblocks-or-tailcalls' : 'localStorage-fallback'; }
   return probe;
@@ -37,19 +33,15 @@ export class AlienGameStore {
   _key(k) { return `${this.ns}:${k}`; }
 
   async getJson(key, fallback = null) {
-    const sk = this._safeKey(key);
+    const sk = this._safeKey(key), stored = async (read) => { try { return JSON.parse(await read()); } catch (_) { return null; } };
+    let v = null;
     if (this.backend === 'memory' && this.mem.has(sk)) return this.mem.get(sk);
     if (this.backend === 'opfs' && this.opfsDir) {
-      try {
-        const p = JSON.parse(await (await (await this.opfsDir.getFileHandle(`${sk}.json`)).getFile()).text());
-        if (p !== null && p !== undefined) return p;
-      } catch (_) {}
-      if (this.mem.has(sk)) return this.mem.get(sk);
+      v = await stored(async () => (await (await this.opfsDir.getFileHandle(`${sk}.json`)).getFile()).text());
+      if (v === null && this.mem.has(sk)) return this.mem.get(sk);
     }
-    if (this.backend === 'localStorage' || this.probe?.localStorage) {
-      try { const raw = this.env.localStorage.getItem(this._key(sk)); if (raw !== null) { const p = JSON.parse(raw); if (p !== null && p !== undefined) return p; } } catch (_) {}
-    }
-    return this.mem.has(sk) ? this.mem.get(sk) : fallback;
+    if (this.backend === 'localStorage' || this.probe?.localStorage) v ??= await stored(() => this.env.localStorage.getItem(this._key(sk)));
+    return v ?? (this.mem.has(sk) ? this.mem.get(sk) : fallback);
   }
 
   async setJson(key, value) {
@@ -79,10 +71,8 @@ export class AlienGameStore {
   async recordHighScore(gameId, score, meta = {}) {
     const rp = await this.getJson(`hi_${gameId}`, null);
     const prev = (rp && typeof rp === 'object' && !Array.isArray(rp)) ? rp : { bestScore: 0, runs: 0, updatedAt: 0 };
-    const s = Math.max(0, Math.floor(Number.isFinite(score) ? score : 0));
-    const pb = Math.max(0, Number.isFinite(prev.bestScore) ? Math.floor(prev.bestScore) : 0);
-    const pr = Math.max(0, Number.isFinite(prev.runs) ? Math.floor(prev.runs) : 0);
-    const next = { bestScore: Math.max(pb, s), runs: pr + 1, lastScore: s, meta, updatedAt: Date.now() };
+    const count = (v) => Math.max(0, Number.isFinite(v) ? Math.floor(v) : 0), s = count(score);
+    const next = { bestScore: Math.max(count(prev.bestScore), s), runs: count(prev.runs) + 1, lastScore: s, meta, updatedAt: Date.now() };
     await this.setJson(`hi_${gameId}`, next);
     return next;
   }

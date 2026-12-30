@@ -1,9 +1,9 @@
-// ext/game/web/game_rollback_net.mjs -- Thin rollback netcode & WebRTC P2P shell. Input merging, frame-sync
+// ext/game/web/game_rollback_net.mjs -- Thin rollback netcode & WebRTC P2P shell. Input checks and merging, frame-sync
 // rings and the confirmed/prune/desync state machine run in Pure-Alien (lib/game/rollback_session.aln
-// inside alien_games_web_core.wasm); this shell owns JS input coercion, the host, snapshots and transport.
+// inside alien_games_web_core.wasm); this shell owns the host, snapshots and transport.
 import { encodeAgin, webCore as core } from './alien_game_host.mjs';
 function wc() {
-  if (typeof core?.ex?.ag_wc_rbs_bundle_target !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
+  if (typeof core?.ex?.ag_wc_rbs_input !== 'function') throw new Error('AlienGames rollback requires a current alien_games_web_core.wasm');
   return core;
 }
 
@@ -16,17 +16,10 @@ const toU32 = (v) => (Number.isFinite(v) && v > 0 ? Math.min(0xffffffff, Math.fl
 const inPtr = (i) => wc().bufPtr + ST_WORDS * 4 + i * 20; // 5 words per record
 const readInput = (w) => ({ keysDown: w[0] >>> 0, keysPressed: w[1] >>> 0, ptrX: w[2], ptrY: w[3], ptrFlags: w[4] >>> 0 });
 const readAt = (p) => readInput(new Int32Array(core.ex.memory.buffer, p, 5));
+// The kernel coerces an input it cannot trust and leaves the record at inPtr(0).
 export function sanitizeInput(raw) {
-  const s = raw && typeof raw === 'object' ? raw : {}, px = Number(s.ptrX), py = Number(s.ptrY);
-  return {
-    keysDown: (s.keysDown | 0) >>> 0, keysPressed: (s.keysPressed | 0) >>> 0,
-    ptrX: Number.isFinite(px) ? Math.round(Math.max(-1e6, Math.min(1e6, px))) : 180,
-    ptrY: Number.isFinite(py) ? Math.round(Math.max(-1e6, Math.min(1e6, py))) : 480,
-    ptrFlags: (s.ptrFlags | 0) >>> 0,
-  };
-}
-function packInput({ keysDown, keysPressed, ptrX, ptrY, ptrFlags }) {
-  return core.ex.ag_wc_rbs_pack_input(inPtr(0), keysDown, keysPressed, ptrX, ptrY, ptrFlags);
+  const s = raw && typeof raw === 'object' ? raw : {};
+  return readAt(wc().ex.ag_wc_rbs_input(inPtr(0), s.keysDown, s.keysPressed, Number(s.ptrX), Number(s.ptrY), s.ptrFlags));
 }
 const mergedAt = (p) => ({ ...readAt(p), vw: 360, vh: 640, touches: [] });
 // Stage a session state block, run one kernel step and copy the block back (synchronous, so peers never interleave).
@@ -44,17 +37,22 @@ export function rbTargetClamped(confirmed, current, mispred) {
   return wc().ex.ag_wc_rb_target(toU32(confirmed) | 0, toU32(current) | 0, toU32(mispred) | 0) >>> 0;
 }
 export function hashBytes32(bytes) {
-  if (!bytes || !bytes.length) return 0;
-  const { ex, bufPtr, bufCap } = wc();
-  if (bytes.length > bufCap) { let h = 0x811c9dc5; for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0; return h; }
-  new Uint8Array(ex.memory.buffer, bufPtr, bytes.length).set(bytes);
-  return ex.ag_wc_fnv1a(bufPtr, bytes.length) >>> 0;
+  if (!bytes?.length) return 0;
+  const { ex, bufPtr, bufCap } = wc(), own = bytes.buffer === ex.memory.buffer; // a view that staging could overwrite
+  const all = bytes.subarray && !own ? bytes : new Uint8Array(bytes), kept = own && new Uint8Array(ex.memory.buffer, bufPtr, bufCap).slice();
+  let h = 0x811c9dc5;
+  for (let off = 0; off < all.length; off += bufCap) {
+    const part = all.subarray(off, off + bufCap);
+    new Uint8Array(ex.memory.buffer, bufPtr, part.length).set(part);
+    h = ex.ag_wc_fnv1a_more(bufPtr, part.length, h);
+  }
+  if (kept) new Uint8Array(ex.memory.buffer, bufPtr, bufCap).set(kept);
+  return h >>> 0;
 }
 export class AlienRollbackSession {
   constructor(host, peerId = 0) {
     this.host = host; this.peerId = peerId; this.st = new Int32Array(ST_WORDS); step(this.st, 'ag_wc_rbs_init');
-    this.snapRing = new Array(RB_MAX_WINDOW).fill(null);
-    this.snapTicks = new Uint32Array(RB_MAX_WINDOW); this.snapValid = new Uint8Array(RB_MAX_WINDOW);
+    this.snapRing = []; // [tick, snapshot] by ring slot
     this.rollbackCount = 0; this.totalResimSteps = 0; this.maxResimSteps = 0;
     this.lastFrame = null; this.lastStateHash = 0; this._opChain = Promise.resolve();
   }
@@ -64,8 +62,8 @@ export class AlienRollbackSession {
   get lastKnownRemote() { return readInput(this.st.subarray(9, 14)); }
   _enqueue(fn) { const run = this._opChain.then(fn, fn); this._opChain = run.catch(() => {}); return run; }
   _saveSnap(tick) {
-    const slot = rbSlot(tick), snap = this.host.snapshot();
-    if (snap) { this.snapRing[slot] = snap; this.snapTicks[slot] = tick >>> 0; this.snapValid[slot] = 1; }
+    const snap = this.host.snapshot();
+    if (snap) this.snapRing[rbSlot(tick)] = [tick >>> 0, snap];
     return snap;
   }
   _rehash() { const snap = this.host.snapshot(); if (snap) this.lastStateHash = hashBytes32(snap); }
@@ -79,7 +77,7 @@ export class AlienRollbackSession {
     if (t >= RB_MAX_TICK) throw new RangeError('rollback tick space exhausted'); // before touching the snapshot ring
     this._saveSnap(t);
     const input = sanitizeInput(localInput);
-    step(this.st, 'ag_wc_rbs_begin', packInput(input), inPtr(1));
+    step(this.st, 'ag_wc_rbs_begin', inPtr(0), inPtr(1));
     this.lastFrame = await this.host.stepAndRender(mergedAt(inPtr(1)), 16667);
     step(this.st, 'ag_wc_rbs_end');
     this._rehash();
@@ -92,14 +90,13 @@ export class AlienRollbackSession {
     for (let bi = 0; bi < Math.min(bundle.length, RB_MAX_WINDOW * 2); bi++) {
       const pkt = bundle[bi], t = pkt?.tick;
       if (!Number.isInteger(t) || t < 0 || t > RB_MAX_TICK || !pkt.input || typeof pkt.input !== 'object') continue;
-      let remote;
-      try { remote = sanitizeInput(pkt.input); } catch (_) { continue; } // a hostile packet must not drop its bundle
-      earliest = step(this.st, 'ag_wc_rbs_accept_earliest', t | 0, packInput(remote), earliest);
+      try { sanitizeInput(pkt.input); } catch (_) { continue; } // a hostile packet must not drop its bundle
+      earliest = step(this.st, 'ag_wc_rbs_accept_earliest', t | 0, inPtr(0), earliest);
     }
     const plan = step(this.st, 'ag_wc_rbs_bundle_target', earliest);
     if (plan === -1) return 0;
-    const target = plan >>> 0, tSlot = rbSlot(target), snap = this.snapRing[tSlot];
-    if (!snap || !this.snapValid[tSlot] || this.snapTicks[tSlot] !== (target >>> 0) || this.host.restore(snap) !== 0) {
+    const target = plan >>> 0, [tick, snap] = this.snapRing[rbSlot(target)] ?? [];
+    if (tick !== target || this.host.restore(snap) !== 0) {
       step(this.st, 'ag_wc_rbs_fail', target | 0);
       return 0;
     }
@@ -149,9 +146,9 @@ export class SimulatedNetworkLink {
     return true;
   }
   deliver(nowTick) {
-    const ready = [], remain = [];
-    for (const item of this.queue) (item.deliverAt <= nowTick ? ready.push(item.bundle) : remain.push(item));
-    this.queue = remain; return ready;
+    const due = [], keep = [];
+    for (const x of this.queue) if (x.deliverAt <= nowTick) due.push(x.bundle); else keep.push(x);
+    this.queue = keep; return due;
   }
   flushAll() {
     const all = this.queue.map((x) => x.bundle); this.queue = [];

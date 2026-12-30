@@ -5,6 +5,7 @@ const WC_EXPORTS = [
   'alien_wasm_alloc', 'ag_wc_rb_slot', 'ag_wc_rb_target', 'ag_wc_fnv1a',
   'ag_wc_agdl_rec_bytes', 'ag_wc_validate_agdl', 'ag_wc_cue_freq', 'ag_wc_cue_dur',
   'ag_wc_cue_svfg', 'ag_wc_cue_svfk', 'ag_wc_cue_rel', 'ag_wc_cue_gain', 'ag_wc_canvas_next', 'ag_wc_agin', 'ag_wc_fp_stats', 'ag_wc_syn_tick',
+  'ag_wc_fnv1a_more', 'ag_wc_next_sound', 'ag_wc_osc', 'ag_wc_pad', 'ag_wc_rbs_input', 'ag_wc_syn_plan_cue',
 ];
 
 const WC_MAX_BYTES = 262144;
@@ -17,41 +18,33 @@ function stopReader(rd) {
   try { rd.releaseLock?.(); } catch (_) {}
 }
 
-async function readBoundedBytes(r, maxBytes, pastDeadline = () => false, onReader = () => {}) {
-  const clStr = r.headers?.get?.('content-length')?.trim();
-  const cl = (clStr && /^\d+$/.test(clStr)) ? parseInt(clStr, 10) : NaN;
-  if (Number.isFinite(cl) && cl > maxBytes) return null;
-  if (r.body && typeof r.body.getReader === 'function') {
-    const rd = r.body.getReader(), chunks = [];
-    let total = 0;
-    onReader(rd);
-    try {
-      for (;;) {
-        if (pastDeadline()) { stopReader(rd); return null; }
-        const { done, value } = await rd.read();
-        if (pastDeadline()) { stopReader(rd); return null; }
-        if (done) break;
-        if (!value || !value.byteLength) continue;
-        total += value.byteLength;
-        if (total > maxBytes) { stopReader(rd); return null; }
-        chunks.push(value);
-      }
-    } finally { onReader(null); try { rd.releaseLock?.(); } catch (_) {} }
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
-    return out;
-  }
-  if (!Number.isFinite(cl) || cl < 64 || cl > maxBytes || pastDeadline()) return null;
-  const ab = await r.arrayBuffer();
-  return (!pastDeadline() && ab.byteLength <= maxBytes) ? new Uint8Array(ab) : null;
+// Body of response r, or null when it is too long or its length is unknown. inTime() throws once the load is late.
+async function readBoundedBytes(r, maxBytes, inTime, onReader) {
+  const clStr = r.headers?.get?.('content-length')?.trim(), cl = /^\d+$/.test(clStr ?? '') ? parseInt(clStr, 10) : NaN;
+  if (cl > maxBytes) return null;
+  if (typeof r.body?.getReader !== 'function') return cl >= 64 ? new Uint8Array(inTime(await r.arrayBuffer())) : null;
+  const rd = r.body.getReader(), out = new Uint8Array(maxBytes);
+  let total = 0;
+  onReader(rd);
+  try {
+    for (;;) {
+      const { done, value } = inTime(await rd.read());
+      if (done) break;
+      if (!value?.byteLength) continue;
+      if (total + value.byteLength > maxBytes) throw new RangeError('web core too long');
+      out.set(value, total); total += value.byteLength;
+    }
+    rd.releaseLock?.();
+  } catch (err) { stopReader(rd); throw err; } finally { onReader(null); }
+  return out.slice(0, total);
 }
 
 export async function loadWebCoreWith({ fetchFn = null, timeoutMs = 2000, compileFn = WebAssembly.compile, instantiateFn = WebAssembly.instantiate, allowNodeFs = true } = {}) {
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
   const deadlineAt = nowMs() + timeoutMs;
   let tid = 0, expired = false, activeReader = null;
-  const pastDeadline = () => expired || nowMs() >= deadlineAt;
+  // Pass v on, or end the load when the deadline has passed.
+  const inTime = (v) => { if (expired || nowMs() >= deadlineAt) throw new Error('web core load timed out'); return v; };
   // On expiry, cancel and release the active body reader immediately without waiting for read() or cancel().
   const deadline = new Promise((resolve) => {
     tid = setTimeout(() => {
@@ -64,31 +57,21 @@ export async function loadWebCoreWith({ fetchFn = null, timeoutMs = 2000, compil
     let bytes = null;
     if (allowNodeFs && !fetchFn && typeof process !== 'undefined' && process.versions?.node) {
       if (process.env.ALIEN_DISABLE_WEB_CORE === '1') return null;
-      const { readFileSync } = await import('node:fs');
-      if (pastDeadline()) return null;
+      const { readFileSync } = inTime(await import('node:fs'));
       for (const rel of ['./alien_games_web_core.wasm', '../../../build/games/alien_games_web_core.wasm']) {
         try { bytes = new Uint8Array(readFileSync(new URL(rel, import.meta.url))); break; } catch (_) {}
       }
     } else {
       const fn = fetchFn || (typeof fetch === 'function' ? fetch : null);
-      if (fn) {
-        const r = await fn(new URL('./alien_games_web_core.wasm', import.meta.url), ac ? { signal: ac.signal } : undefined);
-        if (pastDeadline()) return null;
-        if (r && r.ok) bytes = await readBoundedBytes(r, WC_MAX_BYTES, pastDeadline, (rd) => { activeReader = rd; });
-        if (pastDeadline()) return null;
-      }
+      const r = inTime(await fn?.(new URL('./alien_games_web_core.wasm', import.meta.url), ac ? { signal: ac.signal } : undefined));
+      if (r?.ok) bytes = await readBoundedBytes(r, WC_MAX_BYTES, inTime, (rd) => { activeReader = rd; });
     }
-    if (pastDeadline() || !bytes || bytes.byteLength < 64 || bytes.byteLength > WC_MAX_BYTES) return null;
+    if (!inTime(bytes) || bytes.byteLength < 64 || bytes.byteLength > WC_MAX_BYTES) return null;
     const mod = await compileFn(bytes);
-    if (pastDeadline()) return null;
     if (WebAssembly.Module.imports(mod).length !== 0) return null;
-    const expMap = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));
-    if (expMap.get('memory') !== 'memory') return null;
-    for (const k of WC_EXPORTS) if (expMap.get(k) !== 'function') return null;
-    if (pastDeadline()) return null;
-    const inst = await instantiateFn(mod, {});
-    if (pastDeadline()) return null;
-    const ex = inst.exports || inst;
+    const kinds = new Map(WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]));
+    if (kinds.get('memory') !== 'memory' || WC_EXPORTS.some((k) => kinds.get(k) !== 'function')) return null;
+    const inst = inTime(await instantiateFn(inTime(mod), {})), ex = inst.exports || inst;
     if (!(ex.memory instanceof WebAssembly.Memory)) return null;
     if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
     const bufCap = WC_MAX_BYTES, bufPtr = ex.alien_wasm_alloc(bufCap) >>> 0;
@@ -128,10 +111,7 @@ export function rgbaCss(u) {
   return `rgba(${(u >>> 24) & 255},${(u >>> 16) & 255},${(u >>> 8) & 255},${((u & 255) / 255).toFixed(3)})`;
 }
 
-const SFX_OSC = {
-  1: ['sine', 520, 880, 0.07], 2: ['square', 260, 180, 0.05], 3: ['sawtooth', 240, 640, 0.14],
-  4: ['sine', 440, 1046, 0.16], 5: ['triangle', 392, 1175, 0.28], 6: ['sawtooth', 220, 72, 0.26],
-};
+const WAVES = ['sine', 'square', 'sawtooth', 'triangle']; // as numbered by ag_wc_osc
 
 export class AlienAudio {
   constructor() { this.ctx = null; this.muted = false; }
@@ -143,18 +123,17 @@ export class AlienAudio {
   }
   trigger(sfxId, pitch = 1, gain = 0.5, pan = 0) {
     if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
-    if (!Number.isFinite(pitch) || !Number.isFinite(gain) || !Number.isFinite(pan)) return;
+    if (![pitch, gain, pan].every(Number.isFinite)) return;
+    const { ex, bufPtr } = core(), id = /^[1-6]$/.test(sfxId) ? Number(sfxId) : 0; // a Wasm i32 would turn 1.5 or true into 1
+    const wave = ex.ag_wc_osc(bufPtr, id, pitch, gain, pan);
+    const [f0, f1, dur, vol, side] = new Float64Array(ex.memory.buffer, bufPtr, 5);
     const now = this.ctx.currentTime, osc = this.ctx.createOscillator(), amp = this.ctx.createGain();
-    const g = Math.min(0.35, Math.max(0.01, gain * 0.25)), p = Math.min(3, Math.max(0.25, pitch));
-    const [type, b0, b1, dur] = SFX_OSC[sfxId] || ['triangle', 330, 220, 0.08];
-    osc.type = type;
-    osc.frequency.setValueAtTime(b0 * p, now);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(40, b1 * p), now + dur);
-    amp.gain.setValueAtTime(g, now);
-    amp.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    osc.type = WAVES[wave];
+    osc.frequency.setValueAtTime(f0, now); osc.frequency.exponentialRampToValueAtTime(f1, now + dur);
+    amp.gain.setValueAtTime(vol, now); amp.gain.exponentialRampToValueAtTime(0.0008, now + dur);
     if (typeof this.ctx.createStereoPanner === 'function') {
       const pn = this.ctx.createStereoPanner();
-      pn.pan.setValueAtTime(Math.max(-1, Math.min(1, pan)), now);
+      pn.pan.setValueAtTime(side, now);
       osc.connect(amp).connect(pn).connect(this.ctx.destination);
     } else osc.connect(amp).connect(this.ctx.destination);
     osc.start(now); osc.stop(now + dur + 0.01);
@@ -220,16 +199,13 @@ export function decodeReplayFromLocation(search) {
 }
 export function pollGamepadMask() {
   try {
-    const pads = navigator?.getGamepads?.(); if (!pads) return 0;
+    const pads = navigator?.getGamepads?.(), { ex } = core();
     let mask = 0;
-    for (let i = 0; i < Math.min(pads.length | 0, 16); i++) {
+    for (let i = 0; i < Math.min(pads?.length | 0, 16); i++) {
       const p = pads[i]; if (!p?.connected) continue;
-      const ax0 = p.axes?.[0] || 0, ax1 = p.axes?.[1] || 0, b = p.buttons || [];
-      if (ax1 < -0.35 || b[12]?.pressed) mask |= 1;
-      if (ax1 > 0.35 || b[13]?.pressed) mask |= 2;
-      if (ax0 < -0.35 || b[14]?.pressed) mask |= 4;
-      if (ax0 > 0.35 || b[15]?.pressed) mask |= 8;
-      if (b[0]?.pressed || b[1]?.pressed || b[2]?.pressed || b[7]?.pressed) mask |= 16;
+      let held = 0;
+      for (let k = 0; k < 16; k++) if (p.buttons?.[k]?.pressed) held |= 1 << k;
+      mask |= ex.ag_wc_pad(p.axes?.[0] || 0, p.axes?.[1] || 0, held);
     }
     return mask;
   } catch (_) { return 0; }

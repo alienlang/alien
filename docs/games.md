@@ -60,17 +60,17 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `AGDL v1` ([`lib/game/agdl_frame.aln`](../lib/game/agdl_frame.aln), [`lib/game/draw.aln`](../lib/game/draw.aln)): Flat 4-byte-aligned draw list (`40 B` header with `tick`, `commit_seq`, `alpha_q16`, and `active_mutator_gen`, followed by compact drawing, starfield, glow-ring, text, SFX, and haptic opcodes).
   - `AGST v1` ([`lib/game/agst_frame.aln`](../lib/game/agst_frame.aln), [`lib/game/schema_hash.aln`](../lib/game/schema_hash.aln)): Self-verifying binary snapshot envelope bound by a mechanical SHA-256 schema hash, IEEE CRC-32 trailer, and full game-state domain checks on restore.
 - **Zero-Dependency Web Host (`ext/game/web/`):**
-  - [`alien_game_host.mjs`](../ext/game/web/alien_game_host.mjs) (`~7.0 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, unified `AlienCompositeRenderer` (WebGL2 HDR Bloom + Canvas2D HUD + Ghost overlay), boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, zero-server `?agmp=` / `?replay=` URL sharing, and opt-in replay ring log.
-  - `alien_games_web_core.wasm` ([`lib/game/web_core_wasm.aln`](../lib/game/web_core_wasm.aln), `14.1 KiB`
+  - [`alien_game_host.mjs`](../ext/game/web/alien_game_host.mjs) (`~7.2 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, unified `AlienCompositeRenderer` (WebGL2 HDR Bloom + Canvas2D HUD + Ghost overlay), boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, zero-server `?agmp=` / `?replay=` URL sharing, and opt-in replay ring log.
+  - `alien_games_web_core.wasm` ([`lib/game/web_core_wasm.aln`](../lib/game/web_core_wasm.aln), `14.7 KiB`
     gzip-9, 0 imports, zero GC): Shared Pure-Alien kernel that every page needs. It validates and decodes
-    `AGDL v1`, plans all Canvas2D drawing ([`web_canvas.aln`](../lib/game/web_mods/web_canvas.aln)), encodes input and
-    override packets, share links and frame statistics ([`web_codec.aln`](../lib/game/web_mods/web_codec.aln)),
+    `AGDL v1`, plans all Canvas2D drawing ([`web_canvas.aln`](../lib/game/web_mods/web_canvas.aln)), reads gamepads,
+    encodes input and override packets, share links and frame statistics ([`web_codec.aln`](../lib/game/web_mods/web_codec.aln)),
     sequences the synth ([`web_synth.aln`](../lib/game/web_mods/web_synth.aln)) and runs rollback
     ([`rollback_session.aln`](../lib/game/rollback_session.aln)). The `.mjs` files are browser shells
     without a JavaScript copy of these kernels: if the module does not load after a second try, or with
     `ALIEN_DISABLE_WEB_CORE=1`, a game refuses to boot and its page shows an error that
     names it.
-  - [`game_render_gl.mjs`](../ext/game/web/game_render_gl.mjs) (`~7.8 KiB` gzip-9): Thin WebGL2 HDR-Bloom +
+  - [`game_render_gl.mjs`](../ext/game/web/game_render_gl.mjs) (`~7.9 KiB` gzip-9): Thin WebGL2 HDR-Bloom +
     3D-Triangle + Instanced-SDF `AGDL v1` draw shell supporting world-theme aurora backdrops (`op=12`),
     barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian
     HDR bloom, and automatic Canvas2D fallback when WebGL2 is missing. The web core packs the instance,

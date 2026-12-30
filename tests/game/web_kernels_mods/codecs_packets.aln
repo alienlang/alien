@@ -1,4 +1,5 @@
-;;; tests/game/web_kernels_mods/codecs_packets.aln -- AGIN, AGOV and AGPC packet layouts and field bounds.
+;;; tests/game/web_kernels_mods/codecs_packets.aln -- AGIN, AGOV and AGPC packet layouts and field bounds, gamepad keys and
+;;; coordinate rounding.
 
 (module web_kernels_mods.codecs_packets
   (import game.web_codec :as cd)
@@ -13,8 +14,25 @@
     (m/wd p 1520 lo) (m/wd p 1528 hi) (m/wd p 1536 start)
     (cd/cd-agpc p))
 
-  ;; AGIN, AGOV and AGPC packets.
+  ;; Gamepad keys for each held button alone, from button k on.
+  (def- pad-buttons ((k i64)) -> (list any)
+    (if (fx= k 17) nil (cons (cd/cd-pad 0.0 0.0 (fxshl 1 k)) (pad-buttons (fx+ k 1)))))
+
+  ;; Gamepad keys for each stick position, x and y in turn.
+  (def- pad-sticks ((vs (list f64))) -> (list any)
+    (if (null vs) nil (cons (cd/cd-pad (car vs) 0.0 0) (cons (cd/cd-pad 0.0 (car vs) 0) (pad-sticks (cdr vs))))))
+
+  ;; Each value rounded and stored as an unsigned 32-bit word.
+  (def- rounded ((p int) (vs (list f64))) -> (list any) !ffi
+    (if (null vs) nil (let ((w (m/f64-low p 0 (m/js-round (car vs))))) (cons w (rounded p (cdr vs))))))
+
+  ;; AGIN, AGOV and AGPC packets, gamepad keys and coordinate rounding.
   (def test-packets ((p int)) -> i64 (!ffi !try)
+    (chk-eq "halves round up" (rounded p (list 0.4 0.5 1.5 1.6 2.5 999999.5)) (list 0 1 2 2 3 1000000))
+    (chk-eq "halves below 0 round up" (rounded p (list -0.4 -0.5 -0.6 -1.5 -1.6 -999999.5)) (list 0 0 4294967295 4294967295 4294967294 4293967297))
+    (chk-eq "gamepad buttons" (pad-buttons 0) (list 16 16 16 0 0 0 0 16 0 0 0 0 1 2 4 8 0))
+    (chk-eq "gamepad sticks" (pad-sticks (list -1.0 -0.36 -0.35 0.35 0.36 (nan))) (list 4 1 4 1 0 0 0 0 8 2 0 0))
+    (chk-eq "gamepad keys together" (list (cd/cd-pad -1.0 1.0 0) (cd/cd-pad 1.0 -1.0 65535) (cd/cd-pad 1.0 0.0 32768)) (list 6 31 8))
     (chk-eq "AGIN" (list (cd/cd-agin p 0 5 6 7.5 -8.0 2 360 640 65536 0) (bytes-at p 0 64)) (list 64 (gh/agin 5 6 7.5 -8.0 2)))
     (cd/cd-agin p 0 1 2 3.0 4.0 1 360 640 0 1)
     (cd/cd-agin-touch p 0 1 6 9.0 (nan))

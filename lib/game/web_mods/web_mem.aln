@@ -2,7 +2,7 @@
 ;;; Each accessor is the single FFI site of its kind, which keeps the Wasm32 core compact.
 
 (module game.web_mem
-  (export ru wi wf wd rd rf zero-words fin? fmin fmax js-round js-fmod chan)
+  (export ru wi wf wd rd rf zero-words fin? fmin fmax js-round f64-low js-fmod chan)
 
   ;; Load unsigned 32-bit little-endian word at p[o..o+4).
   (def ru ((p int) (o i64)) -> i64 !ffi
@@ -51,6 +51,12 @@
   (def js-round ((x f64)) -> f64
     (let ((f (f64-floor x)))
       (if (f64< (f64- x f) 0.5) f (f64+ f 1.0))))
+
+  ;; Low 32 bits of the integral f64 v in two's complement, using p[o..o+8) as scratch. f64->int would pull the
+  ;; BigInt runtime into the core.
+  (def f64-low ((p int) (o i64) (v f64)) -> i64 !ffi
+    (wd p o (f64+ v 6755399441055744.0))
+    (ru p o))
 
   ;; Exact |x| mod y for finite x >= y >= 1 via descending power-of-two subtraction (Sterbenz-exact).
   (def- fmod-down ((ax f64) (d f64) (y f64)) -> f64
