@@ -216,7 +216,19 @@
                    "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
          (pk-ctx-uv (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
                       "https://bank.example" "" nil t t t nil 77 "bank.example" chal t t 0))
+         (pk-ctx-hid (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                       "https://bank.example" "" nil t t nil nil 77 "bank.example" chal t nil 0))
+         (pk-ctx-xsite (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "evil.example"
+                         "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 0))
+         (pk-ctx-redir (vbr/make-vaultbrowserctx 20 1 1 1 0 0 0 "https://bank.example" "bank.example"
+                         "https://bank.example" "" nil t t t nil 77 "bank.example" chal t nil 1))
+         (pk-ctx-swap (vbr/make-vaultbrowserctx 20 2 1 1 0 0 0 "https://evil.example" "evil.example"
+                        "https://evil.example" "/evil" nil t t nil nil 99 "evil.example" chal t t 9))
          (pk-uv-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-uv pk-ctx-uv 21000 id-b rng))
+         (pk-hid-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-hid pk-ctx-hid 21000 id-b rng))
+         (pk-xsite-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-xsite pk-ctx-xsite 21000 id-b rng))
+         (pk-redir-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx-redir pk-ctx-redir 21000 id-b rng))
+         (pk-swap-err (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx-swap 21000 id-b rng))
          (pk-ok (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000 id-b rng))
          ;; Store turning STORE-UNCERTAIN between Phase 2 and Phase 3 blocks delivery of the signed assertion.
          (pk-unc (bv17/vlt-v17-passkey-get b4 lid-pk 13 pk-ctx pk-ctx 21000
@@ -225,6 +237,10 @@
                                           (vb/vaultbroker-session bb) nil t)) rng))
          (pk-out (if (res/ok-p pk-ok) (cdr (res/ok-val pk-ok)) nil))
          (t3 (chk t2 (and (res/err-p pk-uv-err)
+                          (res/err-p pk-hid-err)
+                          (res/err-p pk-xsite-err)
+                          (res/err-p pk-redir-err)
+                          (res/err-p pk-swap-err)
                           (res/ok-p pk-ok)
                           (res/err-p pk-unc)
                           (not (null pk-out))
@@ -232,7 +248,7 @@
                           (fx= (len (bv17/vaultv17passkeygetout-signature pk-out)) 64)
                           ;; Replay on spent SCOPE-ONCE Passkey lease fails closed!
                           (res/err-p (bv17/vlt-v17-passkey-get (car (res/ok-val pk-ok)) lid-pk 13 pk-ctx pk-ctx 21500 id-b rng)))
-                  "PREREQ-BROWSER-V17: opt-in Passkey get emits sign_count=1 Ed25519 sig, blocks UV=req & replay")))
+                  "PREREQ-BROWSER-V17: opt-in Passkey get emits sign_count=1 Ed25519 sig, blocks UV=req, hidden/xsite/redir/swap & replay")))
     t3))
 
 ;; 3. PREREQ-KS (Hardware TPM 2.0 KeystoreCap + Monotonic Anti-Rollback Anchor) tests!
