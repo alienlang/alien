@@ -1,0 +1,112 @@
+;;; tests/tv/tv_wasm_cases.aln -- Hand-built Wasm32 modules at the validator's name and boundary edges.
+;;; tv_suite_test writes each case out and checks it through build/alien-tv --check-wasm-bin, so the
+;;; bytes here stay literal: deriving them from the compiler would let a shared encoder mistake hide.
+
+(module tv_wasm_cases
+  (export wasm-validator-cases)
+
+  ;; One case: its name, whether a correct validator accepts the module, and the exact module bytes.
+  (type WasmCase (tuple str bool str))
+
+  ;; Bytes of a list of byte values, in order.
+  (def- bs-loop ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (bs-loop (cdr xs) (strbuf-push-byte! out (car xs)))))
+  (def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (len xs))))
+
+  ;; n zero bytes.
+  (def- zeros ((n i64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out) (zeros (fx- n 1) (strbuf-push-byte! out 0))))
+
+  ;; A section whose payload fits a one-byte length, which covers every case below.
+  (def- sec ((id i64) (payload str)) -> str (cat (bs (list id (len payload))) payload))
+
+  ;; Wasm32 magic and version 1.
+  (def- hdr () -> str (bs (list 0 97 115 109 1 0 0 0)))
+
+  ;; A custom section carrying the given raw name bytes and one payload byte.
+  (def- custom ((name (list i64))) -> str
+    (cat (hdr) (sec 0 (cat (bs (list (len name))) (bs name) (bs (list 120))))))
+
+  ;; One void function type, one function of that type, and its empty body.
+  (def- typ () -> str (sec 1 (bs (list 1 96 0 0))))
+  (def- fun () -> str (sec 3 (bs (list 1 0))))
+  (def- code-of ((body str)) -> str (sec 10 (cat (bs (list 1 (len body))) body)))
+  (def- empty-code () -> str (code-of (bs (list 0 11))))
+
+  ;; A void function exported under the given raw name bytes.
+  (def- exported ((name (list i64))) -> str
+    (cat (hdr) (typ) (fun)
+         (sec 7 (cat (bs (list 1 (len name))) (bs name) (bs (list 0 0))))
+         (empty-code)))
+
+  ;; A memory of the Wasm32 maximum 65536 pages, plus one active data segment.
+  (def- data-at ((offset i64) (n i64)) -> str
+    (cat (hdr)
+         (sec 5 (bs (list 1 0 128 128 4)))
+         (sec 11 (cat (bs (list 1 0 65 offset 11 n)) (zeros n (strbuf-new n))))))
+
+  ;; A table holding 4294967295 funcrefs, plus one active element segment naming function 0.
+  ;; The offset is a signed i32.const byte, so 127 means -1 and 126 means -2.
+  (def- elem-at ((offset i64)) -> str
+    (cat (hdr) (typ) (fun)
+         (sec 4 (bs (list 1 112 0 255 255 255 255 15)))
+         (sec 9 (bs (list 1 0 65 offset 11 1 0)))
+         (empty-code)))
+
+  ;; A body exercising every memory instruction with padded, non-minimal memidx encodings.
+  ;; A memidx is a u32 LEB128, so 128 0 names memory 0 just as a single zero byte does.
+  (def- padded-memidx () -> str
+    (let ((body (bs (list 0
+                          63 128 0 26
+                          65 0 64 128 0 26
+                          65 0 65 0 65 0 252 10 128 0 128 0
+                          65 0 65 0 65 0 252 11 128 0
+                          65 0 65 0 65 0 252 8 0 128 0
+                          252 9 0 11))))
+      (cat (hdr) (typ) (fun)
+           (sec 5 (bs (list 1 0 1)))
+           (sec 12 (bs (list 1)))
+           (code-of body)
+           (sec 11 (bs (list 1 0 65 0 11 1 65))))))
+
+  ;; Cases the validator must accept or reject, in report order.
+  (def wasm-validator-cases () -> (list WasmCase)
+    (list
+      ;; Names are UTF-8, in custom sections and in exports alike.
+      (vec "custom-name-ff" nil (custom (list 255)))
+      (vec "custom-name-overlong" nil (custom (list 192 128)))
+      (vec "custom-name-surrogate" nil (custom (list 237 160 128)))
+      (vec "custom-name-too-high" nil (custom (list 244 144 128 128)))
+      (vec "custom-name-truncated" nil (custom (list 226 130)))
+      (vec "custom-name-five-byte" nil (custom (list 248 136 128 128 128)))
+      (vec "custom-name-continuation-only" nil (custom (list 128)))
+      (vec "custom-name-bad-continuation" nil (custom (list 226 65 130)))
+      (vec "custom-name-unicode" t (custom (list 240 159 152 128)))
+      (vec "custom-name-max" t (custom (list 244 143 191 191)))
+      (vec "custom-name-empty" t (custom nil))
+      (vec "export-name-ff" nil (exported (list 255)))
+      (vec "export-name-overlong-slash" nil (exported (list 192 175)))
+      (vec "export-name-unicode" t (exported (list 226 130 172)))
+      ;; An empty memory section declares no memory rather than a malformed one.
+      (vec "memory-section-empty" t (cat (hdr) (sec 5 (bs (list 0)))))
+      (vec "memory-section-empty-trailing" nil (cat (hdr) (sec 5 (bs (list 0 0)))))
+      ;; Segment offsets are u32: -1 is the last byte of a full memory, not a negative offset.
+      (vec "data-last-byte-of-full-memory" t (data-at 127 1))
+      (vec "data-past-full-memory" nil (data-at 127 2))
+      (vec "elem-last-slot-of-full-table" t (elem-at 126))
+      (vec "elem-past-full-table" nil (elem-at 127))
+      ;; Globals can hold the constant forms of every value type the validator admits.
+      (vec "global-v128" t
+           (cat (hdr) (sec 6 (cat (bs (list 1 123 0 253 12)) (zeros 16 (strbuf-new 16)) (bs (list 11))))))
+      (vec "global-v128-truncated" nil
+           (cat (hdr) (sec 6 (cat (bs (list 1 123 0 253 12)) (zeros 15 (strbuf-new 15)) (bs (list 11))))))
+      (vec "global-ref-null" t
+           (cat (hdr) (sec 6 (bs (list 2 112 0 208 112 11 111 1 208 111 11)))))
+      (vec "global-ref-null-mismatch" nil
+           (cat (hdr) (sec 6 (bs (list 1 112 0 208 111 11)))))
+      (vec "global-ref-null-unknown-heap" nil
+           (cat (hdr) (sec 6 (bs (list 1 112 0 208 113 11)))))
+      ;; Padded memidx encodings name memory 0, while memory 1 still does not exist.
+      (vec "padded-memidx" t (padded-memidx))
+      (vec "memidx-one" nil
+           (cat (hdr) (typ) (fun) (sec 5 (bs (list 1 0 1))) (code-of (bs (list 0 63 1 26 11))))))))

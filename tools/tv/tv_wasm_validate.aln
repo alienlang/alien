@@ -53,6 +53,47 @@
     (let ((r (rd-sleb32 bs pos lim)))
       (if (or (null r) (and (fx< (car r) 0) (not (fx= (cdr r) (fx+ pos 1))))) nil r)))
 
+  ;; True iff `bs[pos..pos+n)` are all UTF-8 continuation bytes.
+  (def- utf8-tail-p ((bs str) (pos i64) (n i64)) -> bool
+    (or (fx<= n 0)
+        (and (fx>= (byte bs pos) 128) (fx<= (byte bs pos) 191) (utf8-tail-p bs (fx+ pos 1) (fx- n 1)))))
+
+  ;; True iff an n-byte UTF-8 sequence starting at pos fits before lim, its second byte lies in
+  ;; [lo, hi], and the rest are continuations. The second-byte range is what rules out overlong
+  ;; forms, surrogates and code points past U+10FFFF, so callers pass it per lead byte.
+  (def- utf8-seq-p ((bs str) (pos i64) (lim i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx<= (fx+ pos n) lim)
+         (fx>= (byte bs (fx+ pos 1)) lo)
+         (fx<= (byte bs (fx+ pos 1)) hi)
+         (utf8-tail-p bs (fx+ pos 2) (fx- n 2))))
+
+  ;; Length of the UTF-8 sequence at pos, or 0 when no valid sequence starts there.
+  (def- utf8-step ((bs str) (pos i64) (lim i64)) -> i64
+    (let ((b (byte bs pos)))
+      (cond
+        ((fx< b 128) 1)
+        ((and (fx>= b 194) (fx<= b 223)) (if (utf8-seq-p bs pos lim 2 128 191) 2 0))
+        ((fx= b 224) (if (utf8-seq-p bs pos lim 3 160 191) 3 0))
+        ((fx= b 237) (if (utf8-seq-p bs pos lim 3 128 159) 3 0))
+        ((and (fx>= b 225) (fx<= b 239)) (if (utf8-seq-p bs pos lim 3 128 191) 3 0))
+        ((fx= b 240) (if (utf8-seq-p bs pos lim 4 144 191) 4 0))
+        ((fx= b 244) (if (utf8-seq-p bs pos lim 4 128 143) 4 0))
+        ((and (fx>= b 241) (fx<= b 243)) (if (utf8-seq-p bs pos lim 4 128 191) 4 0))
+        (t 0))))
+
+  ;; True iff `bs[pos..lim)` is exactly a sequence of UTF-8 code points, which is what a Wasm
+  ;; name must be in a custom section and in an export alike.
+  (def- utf8-valid-p ((bs str) (pos i64) (lim i64)) -> bool
+    (if (fx>= pos lim) (fx= pos lim)
+      (let ((n (utf8-step bs pos lim)))
+        (and (fx> n 0) (utf8-valid-p bs (fx+ pos n) lim)))))
+
+  ;; Read a memidx that must name memory 0, returning the next position or nil. A memidx is a
+  ;; u32 LEB128 rather than a reserved byte, so a padded encoding of zero counts.
+  (def- rd-memidx ((bs str) (pos i64) (lim i64)) -> any
+    (let ((r (rd-uleb32 bs pos lim)))
+      (if (and (pairp r) (fx= (car r) 0)) (cdr r) nil)))
+
   (def- valid-vt-p ((b i64)) -> bool
     (or (fx= b 127) (fx= b 126) (fx= b 125) (fx= b 124) (fx= b 123) (fx= b 112) (fx= b 111)))
 
@@ -103,7 +144,19 @@
            (if (and (fx< (fx+ pos 5) lim) (fx= (byte bs (fx+ pos 5)) 11)) (cons (cons 125 0) (fx+ pos 6)) nil))
           ((fx= op 68)
            (if (and (fx< (fx+ pos 9) lim) (fx= (byte bs (fx+ pos 9)) 11)) (cons (cons 124 0) (fx+ pos 10)) nil))
+          ((fx= op 253)
+           (let ((r (rd-uleb32 bs (fx+ pos 1) lim)))
+             (if (and (pairp r) (fx= (car r) 12) (fx< (fx+ (cdr r) 16) lim) (fx= (byte bs (fx+ (cdr r) 16)) 11))
+               (cons (cons 123 0) (fx+ (cdr r) 17)) nil)))
+          ((fx= op 208)
+           (if (and (fx< (fx+ pos 2) lim) (or (fx= (byte bs (fx+ pos 1)) 112) (fx= (byte bs (fx+ pos 1)) 111))
+                    (fx= (byte bs (fx+ pos 2)) 11))
+             (cons (cons (byte bs (fx+ pos 1)) 0) (fx+ pos 3)) nil))
           (t nil)))))
+
+  ;; The u32 a segment offset names. The constant is signed on the wire, so -1 is the last
+  ;; byte of a full memory or table rather than a negative offset.
+  (def- i32-u32 ((v i64)) -> i64 (if (fx< v 0) (fx+ v 4294967296) v))
 
   ;; Parse Section 6 (Global): returns vector of `(vt . mut)` or nil.
   (def- parse-globals-loop ((bs str) (pos i64) (lim i64) (cnt i64) (acc (list any))) -> any
@@ -132,7 +185,7 @@
         (if (or (null nl) (fx> (fx+ (cdr nl) (car nl)) lim)) nil
           (let* ((nm (sub bs (cdr nl) (fx+ (cdr nl) (car nl))))
                  (p1 (fx+ (cdr nl) (car nl))))
-            (if (or (fx>= p1 lim) (has seen nm)) nil
+            (if (or (fx>= p1 lim) (has seen nm) (not (utf8-valid-p bs (cdr nl) p1))) nil
               (let ((kd (byte bs p1)) (iv (rd-uleb32 bs (fx+ p1 1) lim)))
                 (if (or (null iv) (fx> kd 3)) nil
                   (let ((ok (cond ((fx= kd 0) (fx< (car iv) nfns))
@@ -150,9 +203,9 @@
        (let ((fl (rd-uleb32 bs pos lim)))
          (if (or (null fl) (not (fx= (car fl) 0))) nil
            (let ((ce (parse-const-expr bs (cdr fl) lim)))
-             (if (or (null ce) (not (fx= (car (car ce)) 127)) (fx< (cdr (car ce)) 0)) nil
+             (if (or (null ce) (not (fx= (car (car ce)) 127))) nil
                (let ((nc (rd-uleb32 bs (cdr ce) lim)))
-                 (if (or (null nc) (fx> (fx+ (cdr (car ce)) (car nc)) tlim)) nil
+                 (if (or (null nc) (fx> (fx+ (i32-u32 (cdr (car ce))) (car nc)) tlim)) nil
                    (let ((p2 (parse-uleb-vec bs (cdr nc) lim (car nc) nfns nil)))
                      (if (null p2) nil (parse-elems bs (cdr p2) lim (fx- cnt 1) ntabs tlim nfns))))))))))))
 
@@ -164,9 +217,9 @@
        (let ((fl (rd-uleb32 bs pos lim)))
          (if (or (null fl) (not (fx= (car fl) 0))) nil
            (let ((ce (parse-const-expr bs (cdr fl) lim)))
-             (if (or (null ce) (not (fx= (car (car ce)) 127)) (fx< (cdr (car ce)) 0)) nil
+             (if (or (null ce) (not (fx= (car (car ce)) 127))) nil
                (let ((dl (rd-uleb32 bs (cdr ce) lim)))
-                 (if (or (null dl) (fx> (fx+ (cdr dl) (car dl)) lim) (fx> (fx+ (cdr (car ce)) (car dl)) mbytes)) nil
+                 (if (or (null dl) (fx> (fx+ (cdr dl) (car dl)) lim) (fx> (fx+ (i32-u32 (cdr (car ce))) (car dl)) mbytes)) nil
                    (parse-datas bs (fx+ (cdr dl) (car dl)) lim (fx- cnt 1) nmems mbytes))))))))))
 
   ;; Full Linear-Time O(I) Operand-Stack & Control-Frame Type Validator!
@@ -643,10 +696,12 @@
                    (let ((s1 (pop-vts stk slen fr (list 127 (car info)))))
                      (if (null s1) nil (list (cdr o) (car s1) (cdr s1))))))))))
         ((fx= op 63)
-         (if (and (fx> nmems 0) (fx< p lim) (fx= (byte bs p) 0)) (list (fx+ p 1) (cons 127 stk) (fx+ slen 1)) nil))
+         (let ((np (if (fx> nmems 0) (rd-memidx bs p lim) nil)))
+           (if (null np) nil (list np (cons 127 stk) (fx+ slen 1)))))
         ((fx= op 64)
-         (if (and (fx> nmems 0) (fx< p lim) (fx= (byte bs p) 0))
-           (let ((r (pop-vt stk slen fr 127))) (if (null r) nil (list (fx+ p 1) (cons 127 (cdr (car r))) (fx+ (cdr r) 1)))) nil))
+         (let ((np (if (fx> nmems 0) (rd-memidx bs p lim) nil)))
+           (if (null np) nil
+             (let ((r (pop-vt stk slen fr 127))) (if (null r) nil (list np (cons 127 (cdr (car r))) (fx+ (cdr r) 1)))))))
         ((fx= op 65) (let ((r (rd-sleb32 bs p lim))) (if (null r) nil (list (cdr r) (cons 127 stk) (fx+ slen 1)))))
         ((fx= op 66) (let ((r (rd-sleb64 bs p lim))) (if (null r) nil (list (cdr r) (cons 126 stk) (fx+ slen 1)))))
         ((fx= op 67) (if (fx<= (fx+ p 4) lim) (list (fx+ p 4) (cons 125 stk) (fx+ slen 1)) nil))
@@ -668,16 +723,21 @@
                  ((fx= subop 8)
                   (if (fx<= nmems 0) nil
                     (let ((di (rd-uleb32 bs p1 lim)))
-                      (if (or (null di) (fx>= (car di) ndatas) (fx>= (cdr di) lim) (not (fx= (byte bs (cdr di)) 0))) nil
-                        (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ (cdr di) 1) (car s1) (cdr s1))))))))
+                      (if (or (null di) (fx>= (car di) ndatas)) nil
+                        (let ((np (rd-memidx bs (cdr di) lim)))
+                          (if (null np) nil
+                            (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list np (car s1) (cdr s1))))))))))
                  ((fx= subop 9)
                   (let ((di (rd-uleb32 bs p1 lim))) (if (or (null di) (fx>= (car di) ndatas)) nil (list (cdr di) stk slen))))
                  ((fx= subop 10)
-                  (if (and (fx> nmems 0) (fx<= (fx+ p1 2) lim) (fx= (byte bs p1) 0) (fx= (byte bs (fx+ p1 1)) 0))
-                    (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ p1 2) (car s1) (cdr s1)))) nil))
+                  (let* ((q1 (if (fx> nmems 0) (rd-memidx bs p1 lim) nil))
+                         (np (if (null q1) nil (rd-memidx bs q1 lim))))
+                    (if (null np) nil
+                      (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list np (car s1) (cdr s1)))))))
                  ((fx= subop 11)
-                  (if (and (fx> nmems 0) (fx<= (fx+ p1 1) lim) (fx= (byte bs p1) 0))
-                    (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list (fx+ p1 1) (car s1) (cdr s1)))) nil))
+                  (let ((np (if (fx> nmems 0) (rd-memidx bs p1 lim) nil)))
+                    (if (null np) nil
+                      (let ((s1 (pop-vts stk slen fr (list 127 127 127)))) (if (null s1) nil (list np (car s1) (cdr s1)))))))
                  (t nil))))))
         ((fx= op 253)
          (let ((so (rd-uleb32 bs p lim)))
@@ -752,7 +812,8 @@
                  (send (fx+ (cdr sl) (car sl))))
              (if (fx= sid 0)
                (let ((nl (rd-uleb32 bs sstart send)))
-                 (if (and (pairp nl) (fx<= (fx+ (cdr nl) (car nl)) send))
+                 (if (and (pairp nl) (fx<= (fx+ (cdr nl) (car nl)) send)
+                          (utf8-valid-p bs (cdr nl) (fx+ (cdr nl) (car nl))))
                    (walk-secs bs send n prev types ftypes tlim ntabs mpages nmems globs tags ncodes dc ndatas)
                    (cons nil "malformed Wasm Section 0 (Custom)")))
                (let ((rk (sec-rank sid)))
@@ -797,7 +858,10 @@
                         (t (cons nil "malformed Wasm Section 4 (Table elemtype != 0x70)")))))
                    ((fx= sid 5)
                     (let ((c (rd-uleb32 bs sstart send)))
-                      (if (and (pairp c) (fx= (car c) 1) (fx< (cdr c) send))
+                      (cond
+                        ((and (pairp c) (fx= (car c) 0) (fx= (cdr c) send))
+                         (walk-secs bs send n rk types ftypes tlim ntabs 0 0 globs tags ncodes dc ndatas))
+                        ((and (pairp c) (fx= (car c) 1) (fx< (cdr c) send))
                         (let* ((lk (byte bs (cdr c)))
                                (mn (rd-uleb32 bs (fx+ (cdr c) 1) send)))
                           (if (null mn)
@@ -811,8 +875,8 @@
                                            (and (pairp mx) (fx<= (car mn) (car mx)) (fx<= (car mx) 65536) (fx= (cdr mx) send))))
                                         (t nil)))))
                               (if ok (walk-secs bs send n rk types ftypes tlim ntabs (car mn) 1 globs tags ncodes dc ndatas)
-                                (cons nil "malformed Wasm Section 5 (Memory) limits (Wasm32 max 65536 pages)")))))
-                        (cons nil "malformed Wasm Section 5 (Memory)"))))
+                                (cons nil "malformed Wasm Section 5 (Memory) limits (Wasm32 max 65536 pages)"))))))
+                        (t (cons nil "malformed Wasm Section 5 (Memory)")))))
                    ((fx= sid 13)
                     (let* ((c (rd-uleb32 bs sstart send))
                            (tgv (if (pairp c) (parse-tags-loop bs (cdr c) send (car c) types nil) nil)))

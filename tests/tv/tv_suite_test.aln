@@ -9,6 +9,7 @@
 (import str :as s)
 (import crypto :as cr)
 (import tv_test_helpers :only (find-on-path))
+(import tv_wasm_cases :as wc)
 
 (def- fail ((msg str)) -> i64 (!io)
   (progn (print-err (cat "FAIL: " msg)) 1))
@@ -39,6 +40,17 @@
     (write-file bp (strbuf-to-str bs))
     (expect-rc "Wasm32 typed validator rejects stack-underflow empty i64 body -> exit 1" 1
       (list "build/alien-tv" "--check-wasm-bin" bp))))
+
+;; Check every hand-built name and boundary module in tv_wasm_cases through --check-wasm-bin.
+;; The cases matter in both directions: a name that isn't UTF-8 must not pass as a validated
+;; candidate, and a segment in the last byte of a full memory must not fail a good one.
+(def- test-wasm-cases ((tdir str) (xs (list any))) -> bool (!io !fs !exec !try)
+  (if (null xs) t
+    (let* ((c (car xs)) (bp (sh/path-join tdir (cat (at c 0) ".wasm"))))
+      (write-file bp (at c 2))
+      (and (expect-rc (cat "Wasm32 validator case " (at c 0)) (if (at c 1) 0 1)
+             (list "build/alien-tv" "--check-wasm-bin" bp))
+           (test-wasm-cases tdir (cdr xs))))))
 
 (def- expect-rc-sub ((name str) (want i64) (needle str) (cmd (list str))) -> bool (!io !exec !try)
   (let* ((r (sh/exec-cmd cmd "")) (got (at r 0)) (comb (cat (at r 2) (at r 1))))
@@ -299,6 +311,7 @@
       ;; 1. Pinned TCB closure check + Wasm32 typed validator check
       (expect-rc "TCB closure check" 0 (list "build/alien-tv" "--check-tcb-closure"))
       (test-wasm-type-bad tdir)
+      (test-wasm-cases tdir (wc/wasm-validator-cases))
 
       ;; 2. Full x86-64, AArch64, Wasm32 --verify-compile + --tv-emit-cert + Section 2.1 flags
       (expect-rc "x86-64 --verify-compile -O1 --tv-emit-cert" 0
