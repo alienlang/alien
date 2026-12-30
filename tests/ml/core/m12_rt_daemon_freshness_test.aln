@@ -64,9 +64,15 @@
     (let ((q (bytes-byte 34)))
       (cons (cat q (car xs) q) (quote-all (cdr xs))))))
 
-;; Quoted daemon paths forbidden in EVERY covered ML test (unverified build/ paths and private rt-build-daemon caches).
+;; Quoted daemon paths forbidden in EVERY covered ML test (unverified build/ paths and private rt-build-daemon caches,
+;; including keyed ext/ml/build/alien-ml-rt-{native,asan}-<hash> prefixes/globs).
 (def- always-stale-paths () -> (list str)
-  (quote-all (always-stale-raw)))
+  (let ((q (bytes-byte 34)))
+    (append (quote-all (always-stale-raw))
+            (list (cat q "ext/ml/build/alien-ml-rt-native-")
+                  (cat q "./ext/ml/build/alien-ml-rt-native-")
+                  (cat q "ext/ml/build/alien-ml-rt-asan-")
+                  (cat q "./ext/ml/build/alien-ml-rt-asan-")))))
 
 ;; Quoted make ml-runtime packed binary paths forbidden in daemon-running tests.
 (def- packed-rt-paths () -> (list str)
@@ -172,8 +178,12 @@
         (equal np "build/alien-ml-rt")
         (equal np "ext/ml/build/alien-ml-rt-native")
         (s/ends-with np "/ext/ml/build/alien-ml-rt-native")
+        (s/starts-with np "ext/ml/build/alien-ml-rt-native-")
+        (s/contains np "/ext/ml/build/alien-ml-rt-native-")
         (equal np "ext/ml/build/alien-ml-rt-asan")
         (s/ends-with np "/ext/ml/build/alien-ml-rt-asan")
+        (s/starts-with np "ext/ml/build/alien-ml-rt-asan-")
+        (s/contains np "/ext/ml/build/alien-ml-rt-asan-")
         (equal np "ext/ml/build/alien-ml-rt-pure")
         (s/ends-with np "/ext/ml/build/alien-ml-rt-pure")
         (equal np "ext/ml/build/alien-ml-rt-m11-native-pure")
@@ -2628,6 +2638,9 @@
     (check "detects a flag default" (offending-line-p (cat "(cli-flag-or argv " q "--rt" q " " q "build/alien-ml-rt" q ")")))
     (check "ignores comment lines" (not (offending-line-p (cat "  ;; default " q "build/alien-ml-rt" q))))
     (check "detects the rt-build-daemon cache opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-native" q ")")))
+    (check "detects a keyed native cache path opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-native-deadbeef" q ")")))
+    (check "detects a keyed native cache glob opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-native-*" q ")")))
+    (check "detects a keyed ASan cache path opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-asan-deadbeef" q ")")))
     (check "detects the make ml-runtime binary opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt" q ")")))
     (check "detects the ASan cache opened directly" (offending-line-p (cat q "ext/ml/build/alien-ml-rt-asan" q)))
     (check "detects the ./ ASan cache opened directly"

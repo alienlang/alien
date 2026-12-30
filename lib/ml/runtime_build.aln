@@ -9,7 +9,8 @@
   (import sh :as sh)
   (import san_probe :as sp)
   (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash kernel-source-files rt-lib-inputs cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+          build-c1-leaf-objs c1-leaf-flags compute-rt-src-hash kernel-source-files rt-lib-inputs repo-daemon-path repo-sidecar-path
+          cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
 
   ;; True iff directory entry e is a runtime *.{c,h,m} source.
   (def- c-source-ext-p ((e str)) -> bool
@@ -27,17 +28,53 @@
       (let ((e (hash-file-entry (cat pfx (car files)) (sh/path-join base-dir (car files)))))
         (hash-rt-sources-loop base-dir pfx (cdr files) (if (stringp e) (cons (str e) acc) acc)))))
 
-  ;; Library files whose content is part of the daemon key, by logical path.
+  ;; True iff path is readable by the effective user (zero-fork fast path when world-readable bit 0004 is set).
+  (def- user-read-p ((path str) (mode i64)) -> bool (!fs-ro !exec)
+    (or (not (fx= (fxand mode 4) 0))
+        (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "unset -f test 2>/dev/null; test -f \"$1\" && test -r \"$1\"" "--" path) "") 0) 0)))
+
+  ;; Safely reads a regular file up to 256 MiB without raising on unreadable (e.g. execute-only 0111) or oversized files.
+  ;; When nofollow-p is true, refuses symlinks via sys-lstat.
+  (def- safe-read-file ((fpath str) (nofollow-p bool)) -> (? str) (!fs-ro !exec)
+    (let ((st (if nofollow-p (sys-lstat fpath) (sys-stat fpath))))
+      (if (or (null st)
+              (not (fx= (fxand (nth 2 st) 61440) 32768))
+              (fx< (nth 0 st) 0)
+              (fx> (nth 0 st) 268435456)
+              (not (user-read-p fpath (nth 2 st))))
+        nil
+        (read-file fpath))))
+
+  ;; Safely hashes a file up to 256 MiB into "key:len:sha256", returning a stat-based fallback on unreadable/oversized
+  ;; files so execute-only or huge unused tools never crash a warm cache lookup. Returns nil if the file is absent.
+  (def- safe-hash-file-entry ((key str) (fpath str)) -> (? str) (!fs-ro !exec)
+    (let ((st (sys-stat fpath)))
+      (cond
+        ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))) nil)
+        ((fx> (nth 0 st) 268435456)
+         (string-join (list key "oversized" (str (nth 0 st)) (str (nth 1 st))) ":"))
+        (t
+         (let ((c (safe-read-file fpath nil)))
+           (if (stringp c)
+             (string-join (list key (str (len (str c))) (s/bytes-to-hex (sha256 (str c)))) ":")
+             (string-join (list key "unreadable" (str (nth 0 st)) (str (nth 1 st)) (str (nth 2 st))) ":")))))))
+
+  ;; Library files whose content is part of the daemon key, by logical path (complete transitive closure of
+  ;; ext/ml/kernels/, lib/ml/runtime_build.aln, and lib/audit_mods/san_probe.aln).
   (def rt-lib-inputs ((gen-ptx-p bool)) -> (list str)
     (append
-      (list "lib/common_util.aln" "lib/ml/math_pure.aln" "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln")
+      (list "lib/audit_mods/san_probe.aln" "lib/common_util.aln" "lib/devtools/mod_path.aln"
+            "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/math_pure.aln"
+            "lib/ml/runtime_build.aln" "lib/sh.aln" "lib/str.aln")
       (if gen-ptx-p
         (list "lib/crypto.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_hash.aln"
-              "lib/crypto_scalar25519.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln" "lib/ml/gpu_ir.aln"
-              "lib/ml/gpu_verify_v2.aln" "lib/ml/ptx_emit.aln" "lib/ml/ptx_emit_sm80.aln" "lib/ml/ptx_opt.aln"
-              "lib/ml/ptx_parse.aln" "lib/ml/ptx_verify_isa.aln" "lib/ml/ptx_verify_o2.aln" "lib/ml/gpu_math.aln"
-              "lib/ptx_emit_cabi.aln" "lib/ptx_emit_cabi_sm100.aln" "lib/ptx_emit_cabi_verify.aln" "lib/result.aln"
-              "lib/sh.aln" "lib/str.aln")
+              "lib/crypto_scalar25519.aln" "lib/gpu_bank_sm90a.aln" "lib/gpu_join_sm90a.aln" "lib/gpu_o2_sm90a.aln"
+              "lib/gpu_verify_sm90a.aln" "lib/ml/bin_codec.aln" "lib/ml/cuda_hopper_sm90a_isa.aln"
+              "lib/ml/gpu_bank_check.aln" "lib/ml/gpu_ir.aln" "lib/ml/gpu_math.aln" "lib/ml/gpu_verify_v2.aln"
+              "lib/ml/num.aln" "lib/ml/ptx_emit.aln" "lib/ml/ptx_emit_sm80.aln" "lib/ml/ptx_opt.aln"
+              "lib/ml/ptx_parse.aln" "lib/ml/ptx_verify_isa.aln" "lib/ml/ptx_verify_o2.aln"
+              "lib/ml/verify_gpu.aln" "lib/ptx_emit_cabi.aln" "lib/ptx_emit_cabi_sm100.aln"
+              "lib/ptx_emit_cabi_verify.aln" "lib/ptx_emit_sm90a.aln" "lib/result.aln")
         nil)))
 
   ;; Hashes library inputs under their logical path, wherever their topic folder is. A missing input is an error, because
@@ -95,9 +132,9 @@
         (probe-bin-names "" names)
         (probe-bin-names (sh/path-join repo-root "build") names)))
 
-  ;; Prepends a hashed manifest entry for p under key k to acc when p is an existing file.
-  (def- cons-tool-entry ((k str) (p (? str)) (acc (list str))) -> (list str) !fs-ro
-    (let ((e (if (stringp p) (hash-file-entry k (str p)) nil)))
+  ;; Prepends a safely-hashed manifest entry for p under key k to acc when p is an existing file.
+  (def- cons-tool-entry ((k str) (p (? str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (let ((e (if (stringp p) (safe-hash-file-entry k (str p)) nil)))
       (if (stringp e) (cons (str e) acc) acc)))
 
   ;; Resolves the real leaf toolchain of repo-root ONCE (symlinks followed, parent dirs canonicalized) as
@@ -113,14 +150,15 @@
       (vec rar ral rvf rc)))
 
   ;; Hashes the resolved leaf toolchain tc (alien-run, alien, sibling/PATH/verifier-sibling compiler, verifier).
-  (def- leaf-tool-entries ((tc any)) -> (list str) !fs-ro
+  (def- leaf-tool-entries ((tc any)) -> (list str) (!fs-ro !exec)
     (cons-tool-entry "tool:alien-run" (at tc 0)
       (cons-tool-entry "tool:alien" (at tc 1) (cons-tool-entry "tool:compiler" (at tc 3) (cons-tool-entry "tool:verifier" (at tc 2) nil)))))
 
   ;; True when environment variable k is set to "1".
   (def- env-opt-out-p ((k str)) -> bool (!fs-ro !exec) (equal (sh/getenv-or k "") "1"))
 
-  ;; Resolves alien-run for Pure-Alien PTX/leaf builds (ALIEN_RUN, repo build/alien-run, ./build/alien-run, strict $PATH).
+  ;; Resolves alien-run for Pure-Alien PTX/leaf builds (ALIEN_RUN, repo-root/build/alien-run, ./build/alien-run, strict $PATH).
+  ;; Shared by both leaf-toolchain (key hashing) and execution so a CWD ./build/alien-run fallback is always hashed too.
   (def- find-alien-run ((repo-root str)) -> (? str) (!fs-ro !exec)
     (let ((env-ar (sh/getenv-or "ALIEN_RUN" "")) (local-ar (sh/path-join repo-root "build/alien-run")))
       (cond ((user-exec-p env-ar) env-ar) ((user-exec-p local-ar) local-ar)
@@ -151,13 +189,17 @@
       (let ((line (list-head-or (keep-if flag-line-p (s/split-lines (read-file "/proc/cpuinfo")) nil) "")))
         (s/split-ws line))))
 
-  ;; Fingerprints the host's ISA extensions, from the first cpuinfo line listing CPU flags (x86 "flags", AArch64 "Features"),
-  ;; to avoid reusing a native daemon that could SIGILL.
-  (def- host-isa-tag () -> str !fs-ro
-    (if (not (sh/file-p "/proc/cpuinfo"))
-      "isa=unknown"
+  ;; Fingerprints the host's ISA extensions: on Linux from the first /proc/cpuinfo flags/Features line; on Darwin or
+  ;; non-Linux hosts from uname -sm plus sysctl CPU feature flags (when present) so builds never collapse to "unknown".
+  (def- host-isa-tag () -> str (!fs-ro !exec)
+    (if (sh/file-p "/proc/cpuinfo")
       (let ((isa (s/sort-strings (keep-if isa-flag-p (host-cpuinfo-flags) nil))))
-        (cat "isa=" (string-join isa ",")))))
+        (cat "isa=" (string-join isa ",")))
+      (let* ((u (sh/exec-cmd (list "uname" "-sm") ""))
+             (um (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
+             (sc (sh/exec-cmd (list "sysctl" "-n" "machdep.cpu.features" "hw.optional.arm64") ""))
+             (sf (if (fx= (at sc 0) 0) (s/trim (at sc 1)) "")))
+        (cat "isa=" um (if (fx> (len sf) 0) (cat ":" sf) "")))))
 
   ;; True iff compiler cc with isa-flags predefines both __AVX512F__ and __AVX512BF16__.
   (def- cc-defines-bf16-p ((cc str) (isa-flags (list str))) -> bool !exec
@@ -194,8 +236,155 @@
   (def kernel-source-files ((kdir str)) -> (list str) !fs-ro
     (if (sh/dir-p kdir) (s/sort-strings (keep-if mp/alien-source-p (mp/library-files kdir) nil)) nil))
 
-  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, the ext/ml/kernels sources and their topic folders, emitter lib
-  ;; deps, resolved leaf tools, mode, the W1C CPU leaf recipe (a leaf flag change rebuilds the daemon that links the leaf), and host ISA.
+  ;; Resolves an explicit compiler env var with the exact safe-executable rule san_probe uses:
+  ;; bare names via sh/which (safe system/PATH lookup), paths via sh/abs-path + sh/safe-exe-p.
+  (def- resolve-safe-cc ((v str)) -> (? str) (!fs-ro !exec)
+    (cond
+      ((fx= (len v) 0) nil)
+      ((not (s/contains v "/")) (sh/which v))
+      (t (let ((ap (sh/abs-path v)))
+           (if (and (stringp ap) (sh/safe-exe-p ap)) ap nil)))))
+
+  ;; Keeps the first candidate per (realpath, basename) key, matching san_probe.aln's deduplication rule.
+  (def- dedup-by-real-and-name ((cands (list (? str))) (seen (list str)) (acc (list str))) -> (list str) !exec
+    (if (null cands) (reverse acc)
+      (let ((c (car cands)))
+        (if (not (stringp c)) (dedup-by-real-and-name (cdr cands) seen acc)
+          (let* ((rp (sh/realpath c)) (k (cat (if (stringp rp) rp c) "|" (sh/basename c))))
+            (if (not (null (member k seen))) (dedup-by-real-and-name (cdr cands) seen acc)
+              (dedup-by-real-and-name (cdr cands) (cons k seen) (cons c acc))))))))
+
+  ;; Candidate C compilers matching the exact discovery order of select-compilers (plain vs san_probe ASan).
+  (def- active-cc-candidates ((asan-p bool)) -> (list str) (!fs-ro !exec)
+    (if asan-p
+      (let* ((pinned (list (resolve-safe-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
+                           (resolve-safe-cc (sh/getenv-or "ALIEN_ML_SANITIZER_CC" ""))))
+             (all (if (equal (sh/getenv-or "ALIEN_ML_SAN_CC_ONLY" "") "1")
+                    pinned
+                    (append pinned (list (sh/which "clang") (sh/which "gcc") (sh/which "cc"))))))
+        (dedup-by-real-and-name all nil nil))
+      (find-c-compilers)))
+
+  ;; Records inherited compiler/linker environment variables that alter headers, libraries, sysroot, or flags.
+  (def- cc-env-entries-loop ((vars (list str)) (acc (list str))) -> (list str) !exec
+    (if (null vars) (reverse acc)
+      (let* ((k (car vars)) (v (sh/getenv k)))
+        (cc-env-entries-loop (cdr vars) (cons (cat "env:" k "=" (if (stringp v) (str v) "<unset>")) acc)))))
+
+  (def- cc-env-entries () -> (list str) !exec
+    (cc-env-entries-loop
+      (list "CPATH" "C_INCLUDE_PATH" "OBJC_INCLUDE_PATH" "LIBRARY_PATH" "SDKROOT"
+            "MACOSX_DEPLOYMENT_TARGET" "DEVELOPER_DIR" "APPLE_SDK_VERSION_OVERRIDE" "IPHONEOS_DEPLOYMENT_TARGET"
+            "COMPILER_PATH" "GCC_EXEC_PREFIX" "LD_LIBRARY_PATH" "CFLAGS" "CPPFLAGS" "LDFLAGS"
+            "ALIEN_ML_SAN_CC_ONLY")
+      nil))
+
+  ;; Probes a compiler subtool path (e.g. -print-prog-name=cc1 or -print-file-name=libasan.so) and hashes it if absolute.
+  (def- cc-subtool-entry ((tag str) (cc str) (flag str)) -> (? str) (!fs-ro !exec)
+    (let ((r (sh/exec-cmd (list cc flag) "")))
+      (if (not (fx= (at r 0) 0))
+        nil
+        (let ((p (s/trim (at r 1))))
+          (cond
+            ((and (fx> (len p) 0) (fx= (byte p 0) 47))
+             (let ((real (or (sh/realpath p) p)))
+               (safe-hash-file-entry (cat tag ":" real) real)))
+            ((fx> (len p) 0) (cat tag ":name:" p))
+            (t nil))))))
+
+  ;; Probes cc -v (or cc --version fallback) to capture version, target, configured-with, sysroot, and LTO wrapper.
+  (def- cc-version-entry ((tag str) (cc str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list cc "-v") "")))
+      (if (fx= (at r 0) 0)
+        (cat tag ":" (s/bytes-to-hex (sha256 (cat (at r 1) "\n" (at r 2)))))
+        (let ((r2 (sh/exec-cmd (list cc "--version") "")))
+          (if (fx= (at r2 0) 0)
+            (cat tag ":" (s/bytes-to-hex (sha256 (cat (at r2 1) "\n" (at r2 2)))))
+            nil)))))
+
+  ;; Prepends entry e to acc when e is a string.
+  (def- cons-opt-str ((e (? str)) (acc (list str))) -> (list str)
+    (if (stringp e) (cons (str e) acc) acc))
+
+  ;; Probes a list of compiler flags (e.g. -print-prog-name=* / -print-file-name=* / -print-sysroot) and appends
+  ;; hashed entries for each resolved path.
+  (def- cc-probe-flags-loop ((cc str) (si str) (probes (list (pair str str))) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null probes)
+      acc
+      (let ((p (car probes)))
+        (cc-probe-flags-loop cc si (cdr probes)
+                             (cons-opt-str (cc-subtool-entry (cat (car p) ":" si) cc (cdr p)) acc)))))
+
+  ;; Hashes each active compiler candidate: driver bytes, cc -v/--version, sysroot, backend subtools (cc1/as/ld/collect2),
+  ;; startup/libc/header files (crt1.o/crti.o/crtn.o/libc.so/libc.so.6/limits.h/stddef.h), and ASan/UBSan/Clang/Darwin runtimes.
+  (def- host-cc-entries-loop ((ccs (list str)) (asan-p bool) (idx i64) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null ccs)
+      (if (null acc) (list "cc:none") (reverse acc))
+      (let* ((cc (car ccs))
+             (real (or (sh/realpath cc) cc))
+             (si (str idx))
+             (pfx (cat "cc:" si ":" (sh/basename cc) ":" real))
+             (drv (safe-hash-file-entry pfx real))
+             (acc1 (cons (if (stringp drv) (str drv) (cat pfx ":missing")) acc))
+             (acc2 (cons-opt-str (cc-version-entry (cat "ccv:" si) cc) acc1))
+             (base-probes (list (cons "sysroot" "-print-sysroot")
+                                (cons "cc1" "-print-prog-name=cc1")
+                                (cons "ccas" "-print-prog-name=as")
+                                (cons "ccld" "-print-prog-name=ld")
+                                (cons "ccc2" "-print-prog-name=collect2")
+                                (cons "crt1" "-print-file-name=crt1.o")
+                                (cons "crti" "-print-file-name=crti.o")
+                                (cons "crtn" "-print-file-name=crtn.o")
+                                (cons "libc" "-print-file-name=libc.so")
+                                (cons "libc6" "-print-file-name=libc.so.6")
+                                (cons "hlim" "-print-file-name=include/limits.h")
+                                (cons "hstd" "-print-file-name=include/stddef.h")))
+             (san-probes (list (cons "asan" "-print-file-name=libasan.so")
+                               (cons "ubsan" "-print-file-name=libubsan.so")
+                               (cons "casan64" "-print-file-name=libclang_rt.asan-x86_64.a")
+                               (cons "casana64" "-print-file-name=libclang_rt.asan-aarch64.a")
+                               (cons "cubsan64" "-print-file-name=libclang_rt.ubsan_standalone-x86_64.a")
+                               (cons "dasan" "-print-file-name=libclang_rt.asan_osx_dynamic.dylib")
+                               (cons "dubsan" "-print-file-name=libclang_rt.ubsan_osx_dynamic.dylib")))
+             (acc3 (cc-probe-flags-loop cc si base-probes acc2))
+             (acc4 (if asan-p (cc-probe-flags-loop cc si san-probes acc3) acc3)))
+        (host-cc-entries-loop (cdr ccs) asan-p (fx+ idx 1) acc4))))
+
+  ;; Hashes sentinel system libc / kernel headers when present so glibc-devel or kernel-headers upgrades invalidate the key
+  ;; even when the compiler binary itself is unchanged.
+  (def- host-sys-header-entries-loop ((paths (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null paths) (reverse acc)
+      (let* ((p (car paths))
+             (e (if (sh/file-p p) (safe-hash-file-entry (cat "syshdr:" p) p) nil)))
+        (host-sys-header-entries-loop (cdr paths) (cons-opt-str e acc)))))
+
+  (def- host-sys-header-entries () -> (list str) (!fs-ro !exec)
+    (host-sys-header-entries-loop
+      (list "/usr/include/features.h" "/usr/include/gnu/libc-version.h" "/usr/include/linux/version.h") nil))
+
+  ;; Hashes one named host binutils tool resolved via both strict $PATH (what cc searches when -print-prog-name is bare)
+  ;; and sh/which, so changing either PATH's tool or system tool invalidates the key.
+  (def- host-binutil-entries ((name str)) -> (list str) (!fs-ro !exec)
+    (let* ((p1 (which-in-path name))
+           (p2 (sh/which name))
+           (r1 (if (stringp p1) (or (sh/realpath (str p1)) (str p1)) ""))
+           (r2 (if (stringp p2) (or (sh/realpath (str p2)) (str p2)) ""))
+           (e1 (if (fx> (len r1) 0) (safe-hash-file-entry (cat name ":path:" r1) r1) nil))
+           (e2 (if (and (fx> (len r2) 0) (not (equal r2 r1))) (safe-hash-file-entry (cat name ":sys:" r2) r2) nil))
+           (out (cons-opt-str e1 (cons-opt-str e2 nil))))
+      (if (null out) (list (cat name ":none")) out)))
+
+  ;; Hashes the host linker, assembler, system headers, active compilers, and compile env vars.
+  (def- host-toolchain-entries ((asan-p bool)) -> (list str) (!fs-ro !exec)
+    (append (cc-env-entries)
+            (host-sys-header-entries)
+            (host-binutil-entries "ld")
+            (host-binutil-entries "as")
+            (host-cc-entries-loop (active-cc-candidates asan-p) asan-p 0 nil)))
+
+  ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, the ext/ml/kernels sources and their topic folders, complete
+  ;; emitter/builder lib deps, resolved leaf tools, safe-discovered host C compilers + subtools + env, mode, the W1C
+  ;; CPU leaf recipe, and host ISA.
   (def compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
                             (gen-spirv-p bool) (gen-msl-p bool)) -> str (!fs-ro !exec)
     (let* ((entries (sys-readdir src-dir))
@@ -205,8 +394,8 @@
            (k-files (kernel-source-files kdir))
            (lib-deps (rt-lib-inputs gen-ptx-p))
            (mode-tag (cat (if asan-p
-                            "rt-v7:asan=1:no-recover:-march=native-ffp-contract=off"
-                            "rt-v7:asan=0:-O3-march=native-ffp-contract=off")
+                            "rt-v9:asan=1:no-recover:-march=native-ffp-contract=off"
+                            "rt-v9:asan=0:-O3-march=native-ffp-contract=off")
                           (if gen-ptx-p ":gen_ptx=1" ":gen_ptx=0")
                           (if gen-spirv-p ":gen_spirv=1" ":gen_spirv=0")
                           (if gen-msl-p ":gen_msl=1:" ":gen_msl=0:")
@@ -215,7 +404,8 @@
                         (append (hash-rt-sources-loop src-dir "" c-h-files nil)
                                 (hash-rt-sources-loop kdir "kernels/" k-files nil)
                                 (hash-lib-deps repo-root lib-deps)
-                                (leaf-tool-entries (leaf-toolchain repo-root))))))
+                                (leaf-tool-entries (leaf-toolchain repo-root))
+                                (host-toolchain-entries asan-p)))))
       (s/bytes-to-hex (sha256 (string-join parts "\n")))))
 
   ;; Sanitizer flags of an ASan build (UBSan reports fatal), shared by the daemon and rt_metal_ops.m.
@@ -281,10 +471,9 @@
             (if (fx= (at res 0) 0) (cons 'ok out-path)
               (try-compile-pass (cdr ccs) src-path out-path asan-p native-p o3-p ptx-flags (at res 2))))))))
 
-  ;; Resolves ALIEN_ML_SAN_CC like a command name (effective X_OK); nil when unset or unusable.
+  ;; Resolves ALIEN_ML_SAN_CC through the same safe-executable rule san_probe uses; nil when unset or rejected.
   (def- env-san-cc () -> (? str) (!fs-ro !exec)
-    (let ((env (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
-      (cond ((fx= (len env) 0) nil) ((s/contains env "/") (if (user-exec-p env) env nil)) (t (sh/which env)))))
+    (resolve-safe-cc (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
 
   ;; Collects the distinct C11 compilers for a plain build (gcc, cc, clang, then the resolved ALIEN_ML_SAN_CC), keeping
   ;; the first of each realpath so an alias (cc -> gcc) never repeats a failing multi-second compile.
@@ -316,28 +505,87 @@
       (let ((ccs (find-c-compilers)))
         (if (null ccs) (cons 'no-cc "rt-build-daemon: no C11 compiler found") (cons 'ok ccs)))))
 
-  ;; Removes stale sibling temp regular files (<base>.tmp.*) older than 1 hour relative to ref-mtime.
-  (def- sweep-stale-tmps-loop ((dir str) (entries (list str)) (p1 str) (p2 str) (ref-mtime i64)) -> bool (!fs !fs-ro)
+  ;; Removes stale sibling temp regular files older than max-age-s relative to ref-mtime.
+  ;; When broad-p is true (repo cache dir), sweeps .tmp.* for every keyed alien-ml-rt-{native,asan}-* prefix too.
+  (def- sweep-stale-tmps-loop ((dir str) (entries (list str)) (p1 str) (p2 str) (broad-p bool) (ref-mtime i64)
+                               (max-age i64)) -> bool (!fs !fs-ro)
     (if (null entries) t
-      (let ((e (car entries)))
-        (if (or (s/starts-with e p1) (s/starts-with e p2))
+      (let* ((e (car entries))
+             (match (or (s/starts-with e p1) (s/starts-with e p2)
+                        (and broad-p (s/contains e ".tmp.")
+                             (or (s/starts-with e "alien-ml-rt-native-") (s/starts-with e "alien-ml-rt-asan-"))))))
+        (if match
           (let* ((full (sh/path-join dir e)) (st (sys-lstat full)))
-            (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx> (fx- ref-mtime (nth 1 st)) 3600))
+            (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx> (fx- ref-mtime (nth 1 st)) max-age))
               (sys-unlink full) nil))
           nil)
-        (sweep-stale-tmps-loop dir (cdr entries) p1 p2 ref-mtime))))
+        (sweep-stale-tmps-loop dir (cdr entries) p1 p2 broad-p ref-mtime max-age))))
 
   ;; Sweeps stale sibling temp files in out-path's directory using the newly published binary's mtime as reference.
-  (def- sweep-stale-tmps ((out-path str) (sidecar-path str)) -> bool (!fs !fs-ro)
-    (let ((st (sys-stat out-path)))
+  (def- sweep-stale-tmps ((out-path str) (sidecar-path str) (broad-p bool)) -> bool (!fs !fs-ro)
+    (let ((st (sys-lstat out-path)))
       (if (null st) nil
         (sweep-stale-tmps-loop (sh/dirname out-path) (sys-readdir (sh/dirname out-path))
-          (cat (sh/basename out-path) ".tmp.") (cat (sh/basename sidecar-path) ".tmp.") (nth 1 st)))))
+          (cat (sh/basename out-path) ".tmp.") (cat (sh/basename sidecar-path) ".tmp.") broad-p
+          (nth 1 st) (if broad-p 300 3600)))))
 
-  ;; Writes content to path via a unique sibling temp file and atomic rename (safe under parallel callers).
-  (def- write-sidecar-atomic ((path str) (content str)) -> bool !fs
-    (let* ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8)))) (_w (write-file tmp content)))
-      (if (sys-rename tmp path) t (progn (sys-unlink tmp) nil))))
+  ;; True iff s consists solely of lowercase hex digits.
+  (def- hex-str-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+          (hex-str-p s (fx+ i 1)) nil))))
+
+  ;; True iff entry name is a keyed repo daemon executable for the requested mode (asan-p).
+  (def- keyed-daemon-name-for-p ((nm str) (asan-p bool)) -> bool
+    (if asan-p
+      (and (s/starts-with nm "alien-ml-rt-asan-") (fx= (len nm) 81) (hex-str-p (sub nm 17 81) 0))
+      (and (s/starts-with nm "alien-ml-rt-native-") (fx= (len nm) 83) (hex-str-p (sub nm 19 83) 0))))
+
+  ;; Inserts (mtime . name) into a list sorted descending by mtime (newest first).
+  (def- insert-desc-mtime ((item (pair i64 str)) (xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (or (null xs) (fx>= (car item) (car (car xs))))
+      (cons item xs)
+      (cons (car xs) (insert-desc-mtime item (cdr xs)))))
+
+  ;; Collects keyed repo daemon entries of the given mode in dir sorted newest-first by mtime.
+  (def- list-keyed-daemons ((dir str) (entries (list str)) (asan-p bool) (acc (list (pair i64 str)))) -> (list (pair i64 str)) !fs-ro
+    (if (null entries) acc
+      (let ((nm (car entries)))
+        (if (not (keyed-daemon-name-for-p nm asan-p))
+          (list-keyed-daemons dir (cdr entries) asan-p acc)
+          (let ((st (sys-lstat (sh/path-join dir nm))))
+            (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+              (list-keyed-daemons dir (cdr entries) asan-p (insert-desc-mtime (cons (nth 1 st) nm) acc))
+              (list-keyed-daemons dir (cdr entries) asan-p acc)))))))
+
+  ;; Keeps the keep-n newest keyed repo daemons of this mode plus anything younger than 300s, pruning older
+  ;; (bin, .sha256) pairs while holding the mode's exclusive cache lock (never unlinks any .lock file).
+  (def- prune-keyed-loop ((dir str) (items (list (pair i64 str))) (keep-nm str) (idx i64) (keep-n i64)
+                         (ref-mtime i64)) -> nil (!fs !fs-ro)
+    (if (null items) nil
+      (let* ((it (car items)) (mt (car it)) (nm (cdr it)))
+        (if (and (fx>= idx keep-n) (not (equal nm keep-nm)) (fx> (fx- ref-mtime mt) 300))
+          (let ((bin (sh/path-join dir nm)))
+            (sys-unlink bin) (sys-unlink (cat bin ".sha256")) nil)
+          nil)
+        (prune-keyed-loop dir (cdr items) keep-nm (fx+ idx 1) keep-n ref-mtime))))
+
+  (def- prune-old-repo-daemons ((bdir str) (keep-out str) (asan-p bool)) -> nil (!fs !fs-ro)
+    (let ((st (sys-lstat keep-out)))
+      (if (null st) nil
+        (prune-keyed-loop bdir (list-keyed-daemons bdir (sys-readdir bdir) asan-p nil)
+                          (sh/basename keep-out) 0 8 (nth 1 st)))))
+
+  ;; Writes content to a unique sibling temp file via O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (334) without raising on
+  ;; I/O errors; returns the temp path or nil.
+  (def- stage-sidecar-tmp ((path str) (content str)) -> (? str) !fs
+    (let* ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8))))
+           (fd (fd-open tmp 334 420)))
+      (if (fx< fd 0)
+        nil
+        (let* ((wrote (fd-write-append fd content)) (_c (fd-close fd)))
+          (if (fx= wrote (len content)) tmp (progn (sys-unlink tmp) nil))))))
 
   ;; Walks end index backwards past trailing '/' and '/.' segments in O(N) (preserving "/" and ".").
   (def- strip-trail-end ((p str) (n i64)) -> i64
@@ -365,10 +613,12 @@
   (def- overlay-headers-regular-p ((dir str) (names (list str))) -> bool !fs-ro
     (null (keep-if (lambda ((n str)) -> bool (and (s/ends-with n ".h") (not (regular-file-p (sh/path-join dir n))))) names nil)))
 
-  ;; Finds a leaf toolchain binary in repo-root/build/ or strictly on $PATH (effective X_OK).
+  ;; Finds a leaf toolchain binary in repo-root/build/, ./build/, or strictly on $PATH (effective X_OK).
+  ;; Shared by both leaf-toolchain (key hashing) and run-leaf-builder (execution) so executed and hashed binaries match identically.
   (def- find-leaf-tool ((repo-root str) (name str)) -> (? str) (!fs-ro !exec)
-    (let ((local (sh/path-join (sh/path-join repo-root "build") name)))
-      (if (user-exec-p local) local (which-in-path name))))
+    (let ((local (sh/path-join (sh/path-join repo-root "build") name))
+          (cwd-local (sh/path-join "./build" name)))
+      (cond ((user-exec-p local) local) ((user-exec-p cwd-local) cwd-local) (t (which-in-path name)))))
 
   ;; Runs build_fs_leaf_obj.aln (hidden visibility) with exactly alien-run ar, alien al and verifier vf, all already
   ;; resolved; returns (ok . stdout) or (err . "<what> build failed: <stderr>").
@@ -380,14 +630,13 @@
            (res (sh/exec-env (list (cons "TMPDIR" ptx-dir)) cmd "")))
       (if (fx= (at res 0) 0) (cons 'ok (at res 1)) (cons 'err (cat what " build failed: " (at res 2))))))
 
-  ;; Runs the leaf builder for an overlay with the alien/verifier tools of repo-root; returns (ok . stdout) or (err . msg).
-  (def- run-leaf-builder ((repo-root str) (ar str) (lib-dir str) (ptx-dir str) (args (list str)) (tag str)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((al (or (find-leaf-tool repo-root "alien") (if (user-exec-p "./build/alien") "./build/alien" nil)))
-           (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
-           (vf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))))
-      (if (or (null ral) (null vf))
-        (cons 'err (cat "emit-ptx-overlays: alien and alien-ir-verify required for " tag))
-        (exec-leaf-builder repo-root lib-dir ptx-dir args (cat "emit-ptx-overlays: " tag) ar (str ral) (str vf)))))
+  ;; Runs the leaf builder for an overlay with the exact resolved leaf toolchain tc of repo-root (so executed and
+  ;; hashed binaries can never diverge); returns (ok . stdout) or (err . msg).
+  (def- run-leaf-builder ((repo-root str) (tc any) (lib-dir str) (ptx-dir str) (args (list str)) (tag str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((ar (at tc 0)) (ral (at tc 1)) (vf (at tc 2)))
+      (if (or (null ar) (null ral) (null vf))
+        (cons 'err (cat "emit-ptx-overlays: alien-run, alien and alien-ir-verify required for " tag))
+        (exec-leaf-builder repo-root lib-dir ptx-dir args (cat "emit-ptx-overlays: " tag) (str ar) (str ral) (str vf)))))
 
   ;; Computes preprocessor + leaf link flags for overlay selector only inside ptx-dir.
   (def- overlay-flags ((only str) (ptx-dir str) (spv-o (? str)) (w2-flags (list str))) -> (list str)
@@ -432,7 +681,8 @@
            (w4-only (not (null (member only (list "w4a" "w4b" "w4b-leaves" "w4c" "w4c-leaves" "w4-batch1")))))
            (leaf-only-p (or w4-only (not (null (member only (list "w2" "w2only" "w2+w4" "w2b1" "w2b2" "w1b" "fs-leaves" "neon-gemm" "qdecode" "w2c" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a" "w3" "w3a" "w3b" "w3c" "w3d" "w4" "w4d" "w4e" "w4-leaves" "w7a" "w7b" "w7c" "w9b" "cuda-kv" "w9a" "cpu-bf16" "c7c" "vk-ops" "w6-plan" "w7-cpufused" "w7" "w7-cuda-ops" "w7rt" "w7-tbe-ann" "w9c" "cuda-recsys-fast" "w8b-cuda-core" "w8a-cublas" "w8c-dist" "c9e" "dist-llm" "w8f" "w8e-io-ckpt" "w7-dlpack-feat" "w10" "w10-hopper-flash" "c7b" "c7b-interact" "c7b-recsys" "w8d-nccl-tp-ep" "w11" "w11-cuda-dist-graph" "w10a-plan-p2" "w10b-path-cluster" "w10c-cuda-attn-opt" "w10d-shampoo-cg" "c7a" "c7a-rt-lib" "c8b"))))))
            (subset-p (and leaf-only-p (null (member only (list "w2" "w2+w4")))))
-           (ar (find-alien-run repo-root)))
+           (tc (leaf-toolchain repo-root))
+           (ar (at tc 0)))
       (cond
         ((and (not leaf-only-p) (not (sh/file-p emit-script)))
          (cons 'err (cat "emit-ptx-overlays: missing Pure-Alien PTX emitter: " emit-script)))
@@ -449,7 +699,7 @@
                     (bargs (append (list (if w4-only "--batch" "--batch-w2") mode
                                          "--repo-root" repo-root "--out-dir" ptx-dir)
                                    seed-args))
-                    (lf (run-leaf-builder repo-root (str ar) lib-dir ptx-dir bargs "ML leaves")))
+                    (lf (run-leaf-builder repo-root tc lib-dir ptx-dir bargs "ML leaves")))
                (if (not (eq (car lf) 'ok))
                  lf
                  (let* ((cpu (if subset-p (cons 'ok nil) (cpu-leaf-link-flags repo-root)))
@@ -479,7 +729,7 @@
                            (let* ((spv-rel "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln")
                                   (spv-src (sh/path-join repo-root spv-rel))
                                   (lo (if (null spv-o) (cons 'ok nil)
-                                        (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
+                                        (run-leaf-builder repo-root tc lib-dir ptx-dir
                                           (append (list "--src" spv-src "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                                         "--out" (str spv-o))
                                                   seed-args)
@@ -900,14 +1150,89 @@
                         (if (equal sel "w2") ""
                             " (set ALIEN_ML_NO_GEN_PTX=1, ALIEN_ML_NO_GEN_SPIRV=1, and/or ALIEN_ML_NO_GEN_MSL=1 to opt out)"))))))
 
-  ;; Computes the lowercase SHA-256 hex digest of an existing file on disk.
-  (def- file-sha256-hex ((path str)) -> str !fs-ro (s/bytes-to-hex (sha256 (read-file path))))
+  ;; Computes the lowercase SHA-256 hex digest of an existing non-symlink regular file, returning nil on read error or >256 MiB.
+  (def- safe-file-sha256-hex ((path str)) -> (? str) (!fs-ro !exec)
+    (let ((c (safe-read-file path t)))
+      (if (stringp c) (s/bytes-to-hex (sha256 (str c))) nil)))
+
+  ;; True iff path is a real non-symlink regular file that is not world-writable.
+  (def- safe-cache-file-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-lstat path)))
+      (and (not (null st))
+           (fx= (fxand (nth 2 st) 61440) 32768)
+           (fx= (fxand (nth 2 st) 2) 0))))
+
+  ;; True iff path is a real non-symlink directory that is not unsticky world-writable.
+  (def- safe-cache-dir-p ((path str)) -> bool !fs-ro
+    (let ((st (sys-lstat path)))
+      (and (not (null st))
+           (fx= (fxand (nth 2 st) 61440) 16384)
+           (or (fx= (fxand (nth 2 st) 2) 0) (not (fx= (fxand (nth 2 st) 512) 0))))))
+
+  ;; Keyed immutable output path for a repo-dir daemon build (full 64-hex SHA-256 tag eliminates truncation collisions
+  ;; and matches check-ml-phase3-cutover's alien-ml-rt* build-output allowlist).
+  (def repo-daemon-path ((bdir str) (asan-p bool) (src-hash str)) -> str
+    (sh/path-join bdir (cat (if asan-p "alien-ml-rt-asan-" "alien-ml-rt-native-") src-hash)))
+
+  ;; Keyed sidecar path paired with repo-daemon-path (<daemon>.sha256, accepted by check-ml-phase3-cutover).
+  (def repo-sidecar-path ((bdir str) (asan-p bool) (src-hash str)) -> str
+    (cat (repo-daemon-path bdir asan-p src-hash) ".sha256"))
+
+  ;; Per-mode lock file path (alien-ml-rt-native.lock / alien-ml-rt-asan.lock, accepted by check-ml-phase3-cutover).
+  ;; Never unlinked, so parallel builders and pruners of the same mode serialize on one stable inode with zero unlink race.
+  (def- repo-lock-path ((bdir str) (asan-p bool)) -> str
+    (sh/path-join bdir (if asan-p "alien-ml-rt-asan.lock" "alien-ml-rt-native.lock")))
+
+  ;; Verifies cache hit ownership and parent-directory safety with pinned PATH=/usr/bin:/bin:
+  ;; - Both out-path and sidecar-path are regular non-symlink files owned by effective user ([ -O ]) and not world-writable,
+  ;;   and out-path is executable ([ -x ]).
+  ;; - Parent directory is a real non-symlink directory that is either sticky (e.g. /tmp 1777, where sticky prevents other
+  ;;   users from replacing our owned files) OR non-world-writable, owned by effective user or root, and not writable by a
+  ;;   non-UPG group (preventing another group member from rename-replacing files).
+  ;; - Ancestors above parent obey the same sticky-or-non-shared rule.
+  (def- cache-entry-owned-safe-p ((out-path str) (sidecar-path str)) -> bool (!fs-ro !exec)
+    (let* ((script
+             (cat "IFS=' \t\n';set -f;unset -f '[' test ls id getent uname 2>/dev/null;P=/usr/bin:/bin;"
+                  "chk_os=;ls_l(){ PATH=$P ls -ld -- \"$1\" 2>/dev/null;};"
+                  "upg_ok(){ [ -n \"$chk_os\" ]||chk_os=$(unset UNAME_s UNAME_SYSNAME;PATH=$P uname -s 2>/dev/null)||return 1;"
+                  "if [ \"$chk_os\" = Darwin ];then st=$(PATH=$P ls -ldn -- \"$1\" 2>/dev/null)||return 1;set -- \"$1\" $st;[ \"$5\" = 80 ]&&{ [ \"$4\" = 0 ]||[ -O \"$1\" ]; };"
+                  "else u=$(PATH=$P id -un 2>/dev/null)||return 1;[ \"$2\" = \"$u\" ]||return 1;e=$(PATH=$P getent group \"$2\" 2>/dev/null)||return 1;"
+                  "case \"$e\" in *:*:*:*)e=${e##*:};;*)return 1;;esac;[ -z \"$e\" ]||[ \"$e\" = \"$u\" ];fi;};"
+                  "file_ok(){ [ ! -L \"$1\" ]&&[ -f \"$1\" ]&&[ -O \"$1\" ]||return 1;m=$(ls_l \"$1\")||return 1;"
+                  "case \"$m\" in ????????w*)return 1;;?????w*)set -- \"$1\" $m;upg_ok \"$1\" \"$5\"||return 1;;esac;return 0;};"
+                  "dir_ok(){ [ ! -L \"$1\" ]&&[ -d \"$1\" ]||return 1;m=$(ls_l \"$1\")||return 1;"
+                  "case \"$m\" in ????????w[tT]*)return 0;;????????w*)return 1;;"
+                  "?????w*)set -- \"$1\" $m;upg_ok \"$1\" \"$5\"||return 1;;esac;"
+                  "[ -O \"$1\" ]||{ st=$(PATH=$P ls -ldn -- \"$1\" 2>/dev/null)||return 1;set -- $st;[ \"$3\" = 0 ];};};"
+                  "anc_ok(){ d=$1;while :;do m=$(PATH=$P ls -ldL -- \"$d\" 2>/dev/null)||return 1;"
+                  "case \"$m\" in ????????w[tT]*);;????????w*)return 1;;?????w*)set -- \"$d\" $m;upg_ok \"$d\" \"$5\"||return 1;d=$1;;esac;"
+                  "[ \"$d\" = / ]&&return 0;d=${d%/*};d=${d:-/};done;};"
+                  "file_ok \"$1\"&&[ -x \"$1\" ]&&file_ok \"$2\"||exit 1;"
+                  "hd=${1%/*};hd=${hd:-/};dir_ok \"$hd\"&&anc_ok \"$hd\""))
+           (r (sh/exec-cmd (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" out-path sidecar-path) "")))
+      (fx= (at r 0) 0)))
+
+  ;; True iff out-path and sidecar-path are euid-owned safe non-symlink regular files in a safe parent directory
+  ;; and sidecar-path binds src-hash to out-path's exact SHA-256.
+  (def- daemon-cache-hit-p ((out-path str) (sidecar-path str) (src-hash str)) -> bool (!fs-ro !exec)
+    (if (not (and (safe-cache-file-p out-path) (safe-cache-file-p sidecar-path)))
+      nil
+      (let ((ap (sh/abs-path out-path)) (sp (sh/abs-path sidecar-path)))
+        (if (not (and (stringp ap) (stringp sp) (cache-entry-owned-safe-p (str ap) (str sp))))
+          nil
+          (let* ((sc (safe-read-file sidecar-path t))
+                 (bin-h (if (stringp sc) (safe-file-sha256-hex out-path) nil)))
+            (and (stringp sc) (stringp bin-h)
+                 (equal (s/trim (str sc)) (cat src-hash ":" (str bin-h)))))))))
 
   ;; Atomically compiles and publishes out-path + sidecar-path via unique sibling temp paths so parallel
-  ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY. Sidecar binds both
-  ;; src-hash and binary SHA-256 so an externally overwritten binary never hits cache.
+  ;; rt-build-daemon callers never observe a truncated binary or race on ETXTBSY. Re-verifies src-hash right before
+  ;; publishing so mid-build source/compiler edits never poison the cache key, stages and renames the sidecar before
+  ;; the binary (unlinking both on failure so no orphaned binary without a sidecar is left behind), and only writes a
+  ;; permanent canonical cache sidecar when the canonical pass (-O3 -march=native or ASan native) succeeded.
   (def- build-and-publish ((ccs (list str)) (repo-root str) (src-dir str) (src-path str) (out-path str)
-                            (sidecar-path str) (src-hash str) (asan-p bool) (gen-ptx-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
+                            (sidecar-path str) (src-hash str) (asan-p bool) (gen-ptx-p bool)
+                            (gen-spirv-p bool) (gen-msl-p bool) (is-repo bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let ((ov (prepare-ptx-overlays repo-root src-dir gen-ptx-p)))
       (if (not (eq (car ov) 'ok))
         ov
@@ -917,7 +1242,8 @@
                (tmp-out (cat out-path ".tmp." tok))
                (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
                (r1 (try-compile-pass ccs src-path tmp-out asan-p t t ptx-flags "no compiler succeeded"))
-               (r2 (if (or (eq (car r1) 'ok) asan-p) r1
+               (canonical-p (eq (car r1) 'ok))
+               (r2 (if (or canonical-p asan-p) r1
                      (try-compile-pass ccs src-path tmp-out asan-p t nil ptx-flags (str (cdr r1)))))
                (res (if (eq (car r2) 'ok) r2
                       (try-compile-pass ccs src-path tmp-out asan-p nil nil ptx-flags (str (cdr r2)))))
@@ -926,44 +1252,101 @@
           (cond
             ((not (eq (car res) 'ok)) (sys-unlink tmp-out) res)
             (t
-             (let ((bin-hash (file-sha256-hex tmp-out)))
-               (if (sys-rename tmp-out out-path)
-                 (let* ((_wr (write-sidecar-atomic sidecar-path (cat src-hash ":" bin-hash "\n")))
-                        (_sw (sweep-stale-tmps out-path sidecar-path)))
-                   (cons 'ok out-path))
-                 (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))))))))
+             (let ((post-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p)))
+               (if (not (equal post-hash src-hash))
+                 (progn (sys-unlink tmp-out)
+                        (cons 'err "rt-build-daemon: sources or compiler changed during build; refusing to publish mixed-version daemon"))
+                 (let ((bin-hash (safe-file-sha256-hex tmp-out)))
+                   (cond
+                     ((not (stringp bin-hash))
+                      (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: cannot hash built binary " tmp-out))))
+                     ((not canonical-p)
+                      ;; Fallback portable/-O2 pass: publish binary for this run without writing a permanent canonical sidecar
+                      ;; so a transient -O3/-march=native failure never poisons the cache key permanently.
+                      (if (sys-rename tmp-out out-path)
+                        (progn (sys-unlink sidecar-path) (cons 'ok out-path))
+                        (progn (sys-unlink tmp-out) (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))))
+                     (t
+                      (let ((tmp-sc (stage-sidecar-tmp sidecar-path (cat src-hash ":" (str bin-hash) "\n"))))
+                        (cond
+                          ((not (stringp tmp-sc))
+                           (sys-unlink tmp-out)
+                           (cons 'err (cat "rt-build-daemon: failed to stage sidecar " sidecar-path)))
+                          ((not (sys-rename (str tmp-sc) sidecar-path))
+                           (sys-unlink (str tmp-sc)) (sys-unlink tmp-out)
+                           (cons 'err (cat "rt-build-daemon: atomic sidecar rename failed for " sidecar-path)))
+                          ((not (sys-rename tmp-out out-path))
+                           (sys-unlink tmp-out) (sys-unlink sidecar-path)
+                           (cons 'err (cat "rt-build-daemon: atomic rename failed for " out-path)))
+                          (t
+                           (sweep-stale-tmps out-path sidecar-path is-repo)
+                           (if is-repo (prune-old-repo-daemons (sh/dirname out-path) out-path asan-p) nil)
+                           (cons 'ok out-path)))))))))))))))
 
-  ;; Compiles ext/ml/alien_ml_rt.c (a repo build to alien-ml-rt-native, never over make's packed alien-ml-rt), reusing a binary
-  ;; whose source hash and SHA-256 match the sidecar. Returns `(ok . path)`, `(no-cc|no-sanitizer . reason)`, or `(err . msg)`.
+  ;; Verifies target cache directory exists and is a safe non-symlink directory (for repo builds, also checks ext/ and
+  ;; ext/ml/ are not symlinks). Returns "" on success or an error diagnostic.
+  (def- ensure-safe-cache-dir ((is-repo bool) (repo-root str) (bdir str) (out-path str)) -> str (!fs !fs-ro)
+    (let ((dir (if is-repo bdir (let ((d (sh/dirname out-path))) (if (fx> (len d) 0) d ".")))))
+      (cond
+        ((and is-repo (or (not (safe-cache-dir-p (sh/path-join repo-root "ext")))
+                          (not (safe-cache-dir-p (sh/path-join repo-root "ext/ml")))))
+         (cat "rt-build-daemon: unsafe or symlinked ext/ml directory under " repo-root))
+        (t
+         (let ((_mk (sh/mkdir-p dir)))
+           (if (safe-cache-dir-p dir) ""
+             (cat "rt-build-daemon: cache directory is missing, symlinked, or unsafe: " dir)))))))
+
+  ;; Single-flight miss path: holds an exclusive O_NOFOLLOW/CLOEXEC flock on lock-path (mode 0666 masked by umask so
+  ;; group-writable checkouts cooperate cleanly), rechecks src-hash and cache under lock, selects compilers under lock,
+  ;; and publishes atomically, releasing fd via unwind-protect even on exception.
+  (def- build-daemon-locked ((repo-root str) (src-dir str) (src-path str) (out-path str)
+                             (sidecar-path str) (lock-path str) (src-hash str) (asan-p bool)
+                             (gen-ptx-p bool) (gen-spirv-p bool) (gen-msl-p bool) (is-repo bool))
+    -> (pair sym any) (!fs !fs-ro !exec)
+    (let ((fd (fd-open lock-path 454 438)))
+      (if (fx< fd 0)
+        (cons 'err (cat "rt-build-daemon: cannot lock daemon cache (symlinked, unwritable, or not a regular file): " lock-path))
+        (unwind-protect
+          (cond
+            ((not (flock-within-p fd 6000))
+             (cons 'err (cat "rt-build-daemon: timed out waiting for daemon cache lock: " lock-path)))
+            ((not (equal (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p) src-hash))
+             (cons 'err "rt-build-daemon: sources or compiler changed while waiting for daemon cache lock"))
+            ((daemon-cache-hit-p out-path sidecar-path src-hash) (cons 'ok out-path))
+            (t
+             (let ((sel (select-compilers asan-p)))
+               (if (not (eq (car sel) 'ok))
+                 sel
+                 (build-and-publish (cdr sel) repo-root src-dir src-path out-path sidecar-path
+                                    src-hash asan-p gen-ptx-p gen-spirv-p gen-msl-p is-repo)))))
+          (fd-close fd)))))
+
+  ;; Compiles ext/ml/alien_ml_rt.c (a repo build to a key-scoped alien-ml-rt-native-<64hex> / alien-ml-rt-asan-<64hex>,
+  ;; never over make's packed alien-ml-rt), reusing a verified safe binary whose source hash and SHA-256 match its
+  ;; sidecar and serializing same-mode cold builds via flock. Returns `(ok . path)`, `(no-cc|no-sanitizer . reason)`, or `(err . msg)`.
   (def- legacy-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((is-repo (and (sh/dir-p out-or-repo) (rt-repo-root-p out-or-repo)))
            (repo-root (if is-repo out-or-repo "."))
            (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
            (src-path (sh/path-join src-dir "alien_ml_rt.c"))
            (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
-           (out-path (if is-repo
-                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt-native"))
-                       out-or-repo))
-           (sidecar-path (if is-repo
-                           (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
-                           (cat out-or-repo ".rt_src.sha256")))
            (gen-ptx-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_PTX")))
            (gen-spirv-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_SPIRV")))
            (gen-msl-p (not (env-opt-out-p "ALIEN_ML_NO_GEN_MSL"))))
       (if (not (sh/file-p src-path))
         (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
-        (let ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p)))
-          (if (and (user-exec-p out-path)
-                   (sh/file-p sidecar-path)
-                   (equal (s/trim (read-file sidecar-path))
-                          (cat src-hash ":" (file-sha256-hex out-path))))
+        (let* ((src-hash (compute-rt-src-hash repo-root src-dir asan-p gen-ptx-p gen-spirv-p gen-msl-p))
+               (out-path (if is-repo (repo-daemon-path bdir asan-p src-hash) out-or-repo))
+               (sidecar-path (if is-repo (repo-sidecar-path bdir asan-p src-hash) (cat out-or-repo ".rt_src.sha256")))
+               (lock-path (if is-repo (repo-lock-path bdir asan-p) (cat out-or-repo ".rt_src.lock"))))
+          (if (and (or (not is-repo) (safe-cache-dir-p bdir))
+                   (daemon-cache-hit-p out-path sidecar-path src-hash))
             (cons 'ok out-path)
-            (let ((sel (select-compilers asan-p)))
-              (if (not (eq (car sel) 'ok))
-                sel
-                (let ((_mk (if is-repo (sh/mkdir-p bdir) nil)))
-                  (build-and-publish (cdr sel) repo-root src-dir src-path out-path
-                                     sidecar-path src-hash asan-p gen-ptx-p)))))))))
+            (let ((dir-err (ensure-safe-cache-dir is-repo repo-root bdir out-path)))
+              (if (fx> (len dir-err) 0)
+                (cons 'err dir-err)
+                (build-daemon-locked repo-root src-dir src-path out-path sidecar-path lock-path
+                                     src-hash asan-p gen-ptx-p gen-spirv-p gen-msl-p is-repo))))))))
 
   ;; Invoke the existing builder without changing cwd: local build/ and relative overrides still
   ;; belong to the caller, and bare ALIEN_CC names still use the builder's PATH lookup.

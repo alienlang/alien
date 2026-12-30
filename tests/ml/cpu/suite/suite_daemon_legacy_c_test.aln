@@ -17,13 +17,82 @@
 (def- check ((name str) (got any) (want any)) -> bool
   (if (equal got want) t (error (cat name ": " (format-sexp got) " instead of " (format-sexp want)))))
 
+;; Stage a minimal legacy repo fixture in root with a copy of lib/ and plain-text placeholder inputs (zero C source;
+;; the stub compiler never parses them).
+(def- make-fixture-repo ((root str)) -> bool (!fs !fs-ro !exec)
+  (sh/mkdir-p (sh/path-join root "ext/ml/kernels"))
+  (check "copy lib into fixture" (at (sh/exec-cmd (list "cp" "-R" "--" "lib" (sh/path-join root "lib")) "") 0) 0)
+  (write-file (sh/path-join root "ext/ml/kernels/build_fs_leaf_obj.aln") "(def xa-cli-main () -> i64 0)\n")
+  (write-file (sh/path-join root "ext/ml/kernels/emit_ml_ptx.aln") "(def xa-cli-main () -> i64 0)\n")
+  (write-file (sh/path-join root "ext/ml/kernels/emit_shaders_cli.aln") "(def xa-cli-main () -> i64 0)\n")
+  (write-file (sh/path-join root (cat "ext/ml/alien" "_ml_rt.c")) "Legacy runtime placeholder input.\n")
+  (write-file (sh/path-join root "ext/ml/rt_vulkan_dispatch.c") "Legacy dispatch placeholder input.\n")
+  (write-file (sh/path-join root "ext/ml/rt_vulkan_ops.c") "Legacy ops placeholder input.\n")
+  t)
+
+;; Write a stub compiler script that fails on -v / -print-* probes, optionally touches started-file and waits for
+;; go-file (barrier for deterministic concurrency/mid-build tests), logs each compile, and emits a script printing tag.
+(def- write-stub-cc ((path str) (log-file str) (started-file str) (go-file str) (tag str)) -> bool (!fs !exec)
+  (write-file path
+    (cat "#!/bin/sh\n"
+         "out=; prev=\n"
+         "for a in \"$@\"; do\n"
+         "  case \"$a\" in -v|-print-*) exit 1;; esac\n"
+         "  if [ \"$prev\" = -o ]; then out=$a; fi\n"
+         "  prev=$a\n"
+         "done\n"
+         "if [ -z \"$out\" ]; then exit 1; fi\n"
+         (if (fx> (len started-file) 0) (cat "echo started > '" started-file "'\n") "")
+         (if (fx> (len go-file) 0)
+           (cat "i=0; while [ ! -f '" go-file "' ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n")
+           "")
+         "echo compile >> '" log-file "'\n"
+         "printf '#!/bin/sh\\necho " tag "\\n' > \"$out\"\n"
+         "chmod 755 \"$out\"\n"))
+  (check "chmod stub cc" (at (sh/exec-cmd (list "chmod" "755" path) "") 0) 0))
+
+;; Build a tiny worker binary that computes compute-rt-src-hash in its own environment.
+;; Args: asan (0|1) [gen-ptx (0|1) gen-spirv (0|1) gen-msl (0|1)] (default 1 1 1).
+(def- build-hash-probe ((dir str) (root str) (src str)) -> str (!fs !fs-ro !exec)
+  (let* ((probe (sh/path-join dir "hash_probe.aln"))
+         (_wp (write-file probe
+                (cat "(import ml.runtime_build :as rb)\n"
+                     "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
+                     "  (let* ((av (sys-argv))\n"
+                     "         (asan (equal (nth 1 av) \"1\"))\n"
+                     "         (ptx (if (fx> (len av) 2) (equal (nth 2 av) \"1\") t))\n"
+                     "         (spv (if (fx> (len av) 3) (equal (nth 3 av) \"1\") t))\n"
+                     "         (msl (if (fx> (len av) 4) (equal (nth 4 av) \"1\") t)))\n"
+                     "    (print (rb/compute-rt-src-hash \"" root "\" \"" src "\" asan ptx spv msl)) 0))\n")))
+         (pb (sh/exec-cmd (list "build/alien-run" "--build-only" "--lib-dir" "lib" probe) "")))
+    (check (cat "compile hash_probe.aln: " (at pb 2)) (at pb 0) 0)
+    (s/trim (at pb 1))))
+
+;; Build a tiny worker binary that runs rb/build-daemon on root in its own environment.
+(def- build-daemon-worker ((dir str) (root str)) -> str (!fs !fs-ro !exec)
+  (let* ((worker (sh/path-join dir "build_worker.aln"))
+         (_ww (write-file worker
+                (cat "(import ml.runtime_build :as rb)\n"
+                     "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)\n"
+                     "  (let ((r (rb/build-daemon \"" root "\" nil)))\n"
+                     "    (if (eq (car r) 'ok) (progn (print (str (cdr r))) 0) (progn (print-err (str (cdr r))) 1))))\n")))
+         (b (sh/exec-cmd (list "build/alien-run" "--build-only" "--lib-dir" "lib" worker) "")))
+    (check (cat "compile build_worker.aln: " (at b 2)) (at b 0) 0)
+    (s/trim (at b 1))))
+
 ;; The real m18 starts the daemon in the folder that run_ml_tests.aln names, when that fits the sources. Here it is a script that
 ;; notes its start and ends. ALIEN_ML_SAN_CC names a file that does not exist, which must not matter.
 (def- daemon-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin (sh/path-join dir "alien-ml-rt")) (log (sh/path-join dir "log")) (body (cat "#!/bin/sh\necho started >>'" log "'\nexit 1\n"))
+         (probe (build-hash-probe dir "." "ext/ml"))
+         (hr (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil))
+               (list probe "0") ""))
+         (_hc (check "hash probe for m18" (at hr 0) 0))
          (_1 (write-file bin body)) (_2 (sh/exec-cmd (list "chmod" "755" bin) ""))
-         (_3 (write-file (cat bin ".rt_src.sha256") (cat (build/compute-rt-src-hash "." "ext/ml" nil t t t) ":" (s/bytes-to-hex (sha256 body)) "\n")))
-         (r (sh/exec-env (list (cons "ALIEN_ML_RT_DIR" dir) (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none")) (cons "ALIEN_ML_RT_BIN" nil)
+         (_3 (write-file (cat bin ".rt_src.sha256") (cat (s/trim (at hr 1)) ":" (s/bytes-to-hex (sha256 body)) "\n")))
+         (r (sh/exec-env (list (cons "ALIEN_ML_RT_DIR" dir) (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none"))
+                               (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                               (cons "ALIEN_ML_RT_BIN" nil)
                                (cons "ALIEN_ML_NO_GEN_PTX" nil) (cons "ALIEN_ML_NO_GEN_SPIRV" nil) (cons "ALIEN_ML_NO_GEN_MSL" nil))
               (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--file" "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln"
                     "--run" "main") "")))
@@ -33,11 +102,281 @@
         (check (cat "daemon that m18 starts, after it said " (at r 1) (at r 2)) (sh/read-file-or log "") "started\n")
         (print "[PASS] m18 starts the daemon of its run")))))
 
+;; Regressions 1 & 2:
+;; - Complete transitive lib/ closure: editing lib/ptx_mods/ptx_emit_sm90a.aln, lib/devtools/mod_path.aln, AND
+;;   lib/ml/runtime_build.aln each invalidate compute-rt-src-hash.
+;; - Host compiler, ASan candidate, execute-only unreadable tool, and CPATH env invalidation:
+;;   * Two distinct safe-owned compilers with IDENTICAL bytes produce distinct hashes (path/realpath covered).
+;;   * Editing bytes at the SAME path produces a distinct hash (bytes covered).
+;;   * Changing CPATH produces a distinct hash.
+;;   * Changing ALIEN_ML_SANITIZER_CC changes the ASan hash without affecting a plain build.
+;;   * An execute-only (0111) compiler never crashes compute-rt-src-hash.
+(def- cache-key-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join dir "key-repo"))
+         (_f (make-fixture-repo root))
+         (inputs-all (build/rt-lib-inputs t))
+         (inputs-noptx (build/rt-lib-inputs nil))
+         (_m1 (check "rt-lib-inputs includes lib/ptx_emit_sm90a.aln" (not (null (member "lib/ptx_emit_sm90a.aln" inputs-all))) t))
+         (_m2 (check "rt-lib-inputs always includes lib/devtools/mod_path.aln" (not (null (member "lib/devtools/mod_path.aln" inputs-noptx))) t))
+         (_m3 (check "rt-lib-inputs always includes lib/ml/runtime_build.aln" (not (null (member "lib/ml/runtime_build.aln" inputs-noptx))) t))
+         (_m4 (check "rt-lib-inputs always includes lib/audit_mods/san_probe.aln" (not (null (member "lib/audit_mods/san_probe.aln" inputs-noptx))) t))
+         (src (sh/path-join root "ext/ml"))
+         (h0 (build/compute-rt-src-hash root src nil t t t))
+         (f-sm90 (sh/path-join root "lib/ptx_mods/ptx_emit_sm90a.aln"))
+         (_e1 (write-file f-sm90 (cat (read-file f-sm90) "\n;; probe sm90\n")))
+         (h1 (build/compute-rt-src-hash root src nil t t t))
+         (f-mp (sh/path-join root "lib/devtools/mod_path.aln"))
+         (_e2 (write-file f-mp (cat (read-file f-mp) "\n;; probe mod_path\n")))
+         (h2 (build/compute-rt-src-hash root src nil t t t))
+         (f-rb (sh/path-join root "lib/ml/runtime_build.aln"))
+         (_e3 (write-file f-rb (cat (read-file f-rb) "\n;; probe runtime_build\n")))
+         (h3 (build/compute-rt-src-hash root src nil t t t))
+         (_c1 (check "editing ptx_emit_sm90a.aln invalidates hash" (equal h0 h1) nil))
+         (_c2 (check "editing devtools/mod_path.aln invalidates hash" (equal h1 h2) nil))
+         (_c3 (check "editing ml/runtime_build.aln invalidates hash" (equal h2 h3) nil))
+         (pbin (build-hash-probe dir root src))
+         (cc-a (sh/path-join dir "stub-cc-a"))
+         (cc-b (sh/path-join dir "stub-cc-b"))
+         (cc-xo (sh/path-join dir "stub-cc-exec-only"))
+         (_wa (write-stub-cc cc-a (sh/path-join dir "u.log") "" "" "same-bytes"))
+         (_wb (write-stub-cc cc-b (sh/path-join dir "u.log") "" "" "same-bytes"))
+         (_wx (write-stub-cc cc-xo (sh/path-join dir "u.log") "" "" "exec-only"))
+         (_chx (check "chmod 0111 exec-only stub" (at (sh/exec-cmd (list "chmod" "111" cc-xo) "") 0) 0))
+         (ra (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-a) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil) (cons "CPATH" nil)) (list pbin "0") ""))
+         (rb (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-b) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil) (cons "CPATH" nil)) (list pbin "0") ""))
+         (rcp (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-a) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil) (cons "CPATH" "/opt/custom/include")) (list pbin "0") ""))
+         (_wa2 (write-stub-cc cc-a (sh/path-join dir "u.log") "" "" "updated-bytes"))
+         (ra2 (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-a) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil) (cons "CPATH" nil)) (list pbin "0") ""))
+         (rxo (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-xo) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)) (list pbin "0") ""))
+         (rs1 (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_SANITIZER_CC" cc-a) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) (list pbin "1") ""))
+         (rs2 (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_SANITIZER_CC" cc-b) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) (list pbin "1") "")))
+    (check "probe cc-a exit 0" (at ra 0) 0)
+    (check "probe cc-b exit 0" (at rb 0) 0)
+    (check "probe CPATH exit 0" (at rcp 0) 0)
+    (check "probe cc-a edited exit 0" (at ra2 0) 0)
+    (check "probe execute-only compiler exit 0 (never crashes)" (at rxo 0) 0)
+    (check "probe ASan cc-a exit 0" (at rs1 0) 0)
+    (check "probe ASan cc-b exit 0" (at rs2 0) 0)
+    (check "byte-identical compilers at different paths yield distinct hashes" (equal (s/trim (at ra 1)) (s/trim (at rb 1))) nil)
+    (check "editing compiler bytes at same path invalidates hash" (equal (s/trim (at ra 1)) (s/trim (at ra2 1))) nil)
+    (check "changing CPATH invalidates hash" (equal (s/trim (at ra 1)) (s/trim (at rcp 1))) nil)
+    (check "changing ALIEN_ML_SANITIZER_CC invalidates ASan hash" (equal (s/trim (at rs1 1)) (s/trim (at rs2 1))) nil)
+    (print "[PASS] daemon cache key covers transitive lib closure, host compilers, ASan pin, CPATH, and execute-only tools")
+    t))
+
+;; Regressions 3, 4, 5, 6:
+;; - Barrier-synchronized concurrent same-key build: Caller 1 enters stub cc and pauses before publishing while out-path
+;;   still does not exist; harness verifies out-path is absent, spawns Caller 2 (guaranteed cache miss!), releases barrier,
+;;   and proves both return the same 64-hex keyed path while stub cc ran EXACTLY ONCE under flock.
+;; - Concurrent distinct modes (ALIEN_ML_NO_GEN_PTX=1 vs 0) build distinct keyed executables and BOTH execute with their
+;;   own mode's output afterwards (zero cross-mode overwrite).
+;; - Mid-build source edit: editing ptx_emit_sm90a.aln while stub cc is paused causes build-daemon to refuse publication
+;;   and leave no binary or sidecar at the old key.
+;; - Symlinked lock & symlinked cache entry rejection: symlinked lock fails closed; symlinked binary is never a cache hit.
+(def- concurrency-safety-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join dir "race-repo"))
+         (_f (make-fixture-repo root))
+         (wbin (build-daemon-worker dir root))
+         (pbin (build-hash-probe dir root (sh/path-join root "ext/ml")))
+         (log (sh/path-join dir "compile-count.log"))
+         (started (sh/path-join dir "cc.started"))
+         (go-file (sh/path-join dir "cc.go"))
+         (cc-bar (sh/path-join dir "barrier-cc"))
+         (_lg (write-file log ""))
+         (_wb (write-stub-cc cc-bar log started go-file "mode-noptx"))
+         (env-base (list (cons "ALIEN_ML_PURE_RT" "0") (cons "ALIEN_ML_SAN_CC" cc-bar)
+                         (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                         (cons "ALIEN_ML_NO_GEN_SPIRV" "1") (cons "ALIEN_ML_NO_GEN_MSL" "1")))
+         (bdir (sh/path-join root "ext/ml/build"))
+         (b-hr (sh/exec-env (append env-base (list (cons "ALIEN_ML_NO_GEN_PTX" "1"))) (list pbin "0" "0" "0" "0") ""))
+         (_bhc (check "barrier hash probe exit 0" (at b-hr 0) 0))
+         (exp-bin (build/repo-daemon-path bdir nil (s/trim (at b-hr 1))))
+         (lk-path (sh/path-join bdir "alien-ml-rt-native.lock"))
+         (out1 (sh/path-join dir "w1.out"))
+         (out2 (sh/path-join dir "w2.out"))
+         ;; Barrier script: launch Caller 1, wait until cc writes started, confirm the EXACT target binary AND sidecar
+         ;; do NOT exist yet, launch Caller 2 (guaranteed cold miss), wait until Caller 2 has opened the lock file
+         ;; (via /proc/$p2/fd) and is still blocked on flock, then touch go-file!
+         (race (sh/exec-env (append env-base (list (cons "ALIEN_ML_NO_GEN_PTX" "1")))
+                 (list "/bin/sh" "-ec"
+                       (cat "\"$1\" > \"$2\" & p1=$!; "
+                            "i=0; while [ ! -f \"$4\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done; "
+                            "test -f \"$4\"; "
+                            "if [ -e \"$6\" ] || [ -e \"$6.sha256\" ]; then exit 99; fi; "
+                            "\"$1\" > \"$3\" & p2=$!; "
+                            "j=0; locked=0; "
+                            "while [ \"$j\" -lt 200 ]; do "
+                            "  if [ -d \"/proc/$p2/fd\" ] && ls -l \"/proc/$p2/fd\" 2>/dev/null | grep -Fq \"$7\"; then locked=1; break; fi; "
+                            "  sleep 0.05; j=$((j+1)); "
+                            "done; "
+                            "test \"$locked\" -eq 1 && kill -0 \"$p2\"; "
+                            ": > \"$5\"; "
+                            "wait \"$p1\"; r1=$?; wait \"$p2\"; r2=$?; "
+                            "test \"$r1\" -eq 0 && test \"$r2\" -eq 0")
+                       "sh" wbin out1 out2 started go-file exp-bin lk-path) ""))
+         (_rc (check (cat "barrier concurrent callers both succeed: " (at race 2)) (at race 0) 0))
+         (p1 (s/trim (read-file out1)))
+         (p2 (s/trim (read-file out2)))
+         (compiles (s/split-lines (s/trim (read-file log))))
+         (_exact (check "barrier target matches exact probe path" p1 exp-bin))
+         (_same (check "barrier concurrent callers return identical keyed path" p1 p2))
+         (_once (check "barrier concurrent callers compile exactly once under flock" (len compiles) 1))
+         ;; Distinct mode (NO_GEN_PTX=0 vs 1) with the EXACT SAME stub compiler (only mode changes!)
+         (r-ptx (sh/exec-env (append env-base (list (cons "ALIEN_ML_NO_GEN_PTX" "0"))) (list wbin) ""))
+         (_rp (check (cat "distinct mode build succeeds: " (at r-ptx 2)) (at r-ptx 0) 0))
+         (p3 (s/trim (at r-ptx 1)))
+         (_diff (check "distinct modes publish distinct 64-hex keyed paths with identical compiler" (equal p1 p3) nil))
+         (_c2 (check "second distinct mode ran one additional compile" (len (s/split-lines (s/trim (read-file log)))) 2))
+         (_run1 (check "first mode executable still runs" (s/trim (at (sh/exec-cmd (list p1) "") 1)) "mode-noptx"))
+         (_run3 (check "second mode executable runs" (s/trim (at (sh/exec-cmd (list p3) "") 1)) "mode-noptx"))
+         ;; Symlinked cached binary rejection: move valid p3 to a real backing file and plant a symlink at p3 ->
+         ;; warm lookup MUST refuse the symlink and rebuild a regular non-symlink binary!
+         (sym-bak (sh/path-join dir "real-p3-backing"))
+         (_mv (check "move p3 to backing file" (at (sh/exec-cmd (list "mv" p3 sym-bak) "") 0) 0))
+         (_ln (check "replace p3 with symlink to backing file" (at (sh/exec-cmd (list "ln" "-s" sym-bak p3) "") 0) 0))
+         (r-symbin (sh/exec-env (append env-base (list (cons "ALIEN_ML_NO_GEN_PTX" "0"))) (list wbin) ""))
+         (_rsb (check (cat "symlinked binary rebuild succeeds: " (at r-symbin 2)) (at r-symbin 0) 0))
+         (_c3 (check "symlinked cached binary was NOT a hit (compile count rose to 3)" (len (s/split-lines (s/trim (read-file log)))) 3))
+         (_notlink (check "rebuilt binary is no longer a symlink" (at (sh/exec-cmd (list "/bin/sh" "-c" "test ! -L \"$1\" && test -f \"$1\"" "sh" p3) "") 0) 0))
+         ;; Mid-build source edit: pause inside stub cc, edit ptx_emit_sm90a.aln, release -> MUST refuse publish!
+         (m-started (sh/path-join dir "mid.started"))
+         (m-go (sh/path-join dir "mid.go"))
+         (cc-mid (sh/path-join dir "mid-cc"))
+         (_wm (write-stub-cc cc-mid (sh/path-join dir "mid.log") m-started m-go "mixed-bad"))
+         (sm90 (sh/path-join root "lib/ptx_mods/ptx_emit_sm90a.aln"))
+         (m-hr (sh/exec-env (list (cons "ALIEN_ML_SAN_CC" cc-mid) (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)) (list pbin "0") ""))
+         (m-old-bin (build/repo-daemon-path bdir nil (s/trim (at m-hr 1))))
+         (mid-r (sh/exec-env (list (cons "ALIEN_ML_PURE_RT" "0") (cons "ALIEN_ML_SAN_CC" cc-mid)
+                                   (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                                   (cons "ALIEN_ML_NO_GEN_PTX" "0") (cons "ALIEN_ML_NO_GEN_SPIRV" "0")
+                                   (cons "ALIEN_ML_NO_GEN_MSL" "0"))
+                  (list "/bin/sh" "-ec"
+                        (cat "\"$1\" >\"$5.out\" 2>\"$5.err\" & p=$!; "
+                             "i=0; while [ ! -f \"$2\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done; "
+                             "test -f \"$2\"; "
+                             "printf '\\n;; mid-build edit\\n' >> \"$4\"; "
+                             ": > \"$3\"; "
+                             "if wait \"$p\"; then exit 0; else exit 1; fi")
+                        "sh" wbin m-started m-go sm90 (sh/path-join dir "mid")) ""))
+         (_mc (check "mid-build source edit fails closed" (fx= (at mid-r 0) 0) nil))
+         (_me (check "mid-build diagnostic mentions changed during build"
+                     (s/contains (read-file (sh/path-join dir "mid.err")) "changed during build") t))
+         (_mn (check "mid-build edit published no binary at old key" (sh/exists-p m-old-bin) nil))
+         ;; Symlinked lock rejection: replace the mode lock with a symlink -> build-daemon MUST refuse!
+         (s-lk (sh/path-join bdir "alien-ml-rt-native.lock"))
+         (_rml (sys-unlink s-lk))
+         (_sl (check "plant symlinked lock" (at (sh/exec-cmd (list "ln" "-s" (sh/path-join dir "sym-target") s-lk) "") 0) 0))
+         (sr (sh/exec-env (list (cons "ALIEN_ML_PURE_RT" "0") (cons "ALIEN_ML_SAN_CC" cc-mid)
+                                (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                                (cons "ALIEN_ML_NO_GEN_PTX" "0") (cons "ALIEN_ML_NO_GEN_SPIRV" "0")
+                                (cons "ALIEN_ML_NO_GEN_MSL" "0"))
+               (list wbin) "")))
+    (check "symlinked lock fails closed" (fx= (at sr 0) 0) nil)
+    (check "symlinked lock diagnostic mentions cannot lock" (s/contains (at sr 2) "cannot lock daemon cache") t)
+    (check "symlinked lock target was never created" (sh/exists-p (sh/path-join dir "sym-target")) nil)
+    (sys-unlink s-lk)
+    (print "[PASS] barrier flock single-flight, mode isolation, mid-build drift guard, and symlink lock defense verified")
+    t))
+
+;; Verifies H1 (per-mode pruning retains newest 8 + untouched opposite mode + stable lock), H2 (PATH as/ld
+;; changes invalidate compute-rt-src-hash), and H4 (sticky 1777 parent cache hits for owned files).
+(def- r3-hardening-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/path-join dir "repo-r3"))
+         (src (sh/path-join root "ext/ml"))
+         (bdir (sh/path-join root "ext/ml/build"))
+         (cc-r3 (sh/path-join dir "r3-cc"))
+         (r3-log (sh/path-join dir "r3.log"))
+         (asan-old (sh/path-join bdir (cat "alien-ml-rt-asan-" (s/repeat "a" 64))))
+         (nat-old-0 (sh/path-join bdir (cat "alien-ml-rt-native-" (s/repeat "0" 64))))
+         (nat-old-9 (sh/path-join bdir (cat "alien-ml-rt-native-" (s/repeat "9" 64))))
+         (path-dir (sh/path-join dir "bin-path"))
+         (sticky-dir (sh/path-join dir "sticky-tmp"))
+         (sticky-out (sh/path-join sticky-dir "explicit-daemon"))
+         (sticky-log (sh/path-join dir "sticky.log"))
+         (sticky-cc (sh/path-join dir "sticky-cc"))
+         (_r (make-fixture-repo root))
+         (_mp1 (sh/mkdir-p (sh/path-join dir "r3-p")))
+         (_mp2 (sh/mkdir-p (sh/path-join dir "r3-w")))
+         (_mp3 (sh/mkdir-p (sh/path-join dir "r3-s")))
+         (pbin (build-hash-probe (sh/path-join dir "r3-p") root src))
+         (wbin (build-daemon-worker (sh/path-join dir "r3-w") root))
+         (sticky-wbin (build-daemon-worker (sh/path-join dir "r3-s") sticky-out))
+         (_lg (write-file r3-log ""))
+         (_slg (write-file sticky-log ""))
+         (_wc (write-stub-cc cc-r3 r3-log "" "" "r3-ok"))
+         (_ws (write-stub-cc sticky-cc sticky-log "" "" "sticky-ok"))
+         (_mp (sh/mkdir-p bdir))
+         (_mb (sh/mkdir-p path-dir))
+         (_ms (sh/mkdir-p sticky-dir))
+         (_ch (sh/exec-cmd (list "chmod" "1777" sticky-dir) ""))
+         ;; H2: PATH ld/as change invalidates compute-rt-src-hash
+         (base-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
+         (h-p0 (sh/exec-env (list (cons "PATH" base-path)) (list pbin "0") ""))
+         (_wld (write-file (sh/path-join path-dir "ld") "#!/bin/sh\nexit 0\n"))
+         (_cld (sh/exec-cmd (list "chmod" "755" (sh/path-join path-dir "ld")) ""))
+         (h-p1 (sh/exec-env (list (cons "PATH" (cat path-dir ":" base-path))) (list pbin "0") ""))
+         (_was (write-file (sh/path-join path-dir "as") "#!/bin/sh\nexit 0\n"))
+         (_cas (sh/exec-cmd (list "chmod" "755" (sh/path-join path-dir "as")) ""))
+         (h-p2 (sh/exec-env (list (cons "PATH" (cat path-dir ":" base-path))) (list pbin "0") ""))
+         (_chk-h2-ld (check "H2: custom PATH ld changes daemon cache key" (equal (s/trim (at h-p0 1)) (s/trim (at h-p1 1))) nil))
+         (_chk-h2-as (check "H2: custom PATH as changes daemon cache key" (equal (s/trim (at h-p1 1)) (s/trim (at h-p2 1))) nil))
+         ;; M-1: Darwin deployment env vars (MACOSX_DEPLOYMENT_TARGET / DEVELOPER_DIR) invalidate daemon cache key
+         (h-mac (sh/exec-env (list (cons "PATH" base-path) (cons "MACOSX_DEPLOYMENT_TARGET" "14.0")) (list pbin "0") ""))
+         (h-dev (sh/exec-env (list (cons "PATH" base-path) (cons "DEVELOPER_DIR" "/Applications/Xcode.app/Contents/Developer")) (list pbin "0") ""))
+         (_chk-m1-mac (check "M1: MACOSX_DEPLOYMENT_TARGET changes daemon cache key" (equal (s/trim (at h-p0 1)) (s/trim (at h-mac 1))) nil))
+         (_chk-m1-dev (check "M1: DEVELOPER_DIR changes daemon cache key" (equal (s/trim (at h-p0 1)) (s/trim (at h-dev 1))) nil))
+         ;; H1: plant 10 old native + 1 old ASan keyed binaries (mtime 600s old), run native build -> prunes native to 8, keeps ASan
+         (_seed (sh/exec-cmd
+                  (list "/bin/sh" "-ec"
+                        (cat "d=\"$1\"; as=\"$2\"; "
+                             "printf x > \"$as\"; printf y > \"$as.sha256\"; touch -d '10 minutes ago' \"$as\" \"$as.sha256\"; "
+                             "for c in 0 1 2 3 4 5 6 7 8 9; do "
+                             "  h=$(printf \"%064d\" 0 | tr 0 \"$c\"); "
+                             "  f=\"$d/alien-ml-rt-native-$h\"; printf x > \"$f\"; printf y > \"$f.sha256\"; "
+                             "  touch -d \"$((20 - c)) minutes ago\" \"$f\" \"$f.sha256\"; "
+                             "done")
+                        "sh" bdir asan-old) ""))
+         (env-r3 (list (cons "ALIEN_ML_PURE_RT" "0") (cons "ALIEN_ML_SAN_CC" cc-r3)
+                       (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                       (cons "ALIEN_ML_NO_GEN_PTX" "1") (cons "ALIEN_ML_NO_GEN_SPIRV" "1")
+                       (cons "ALIEN_ML_NO_GEN_MSL" "1")))
+         (rb (sh/exec-env env-r3 (list wbin) ""))
+         (_rbo (check (cat "H1: native build with old entries succeeds: " (at rb 2)) (at rb 0) 0))
+         (_h1-pruned (check "H1: oldest native entry (0) pruned beyond keep-8" (sh/exists-p nat-old-0) nil))
+         (_h1-kept (check "H1: newer native entry (9) retained within keep-8" (sh/exists-p nat-old-9) t))
+         (_h1-asan (check "H1: opposite-mode ASan entry untouched by native prune" (sh/exists-p asan-old) t))
+         (_h1-lock (check "H1: per-mode lock remains intact after prune" (sh/exists-p (sh/path-join bdir "alien-ml-rt-native.lock")) t))
+         ;; H4: explicit output inside sticky 1777 dir compiles once and hits cache on second call (run from fixture root),
+         ;; while making the binary world-writable (0777) forces cache miss / rebuild.
+         (b-abs (sh/abs-path "build"))
+         (env-st (list (cons "ALIEN_ML_PURE_RT" "0") (cons "ALIEN_ML_SAN_CC" sticky-cc)
+                       (cons "PATH" (cat (if (stringp b-abs) (str b-abs) "") ":" base-path))
+                       (cons "ALIEN_ML_SANITIZER_CC" nil) (cons "ALIEN_ML_SAN_CC_ONLY" nil)
+                       (cons "ALIEN_ML_NO_GEN_PTX" "1") (cons "ALIEN_ML_NO_GEN_SPIRV" "1")
+                       (cons "ALIEN_ML_NO_GEN_MSL" "1")))
+         (s1 (sh/exec-env env-st (list "/bin/sh" "-ec" "cd \"$1\" && exec \"$2\"" "sh" root sticky-wbin) ""))
+         (s2 (sh/exec-env env-st (list "/bin/sh" "-ec" "cd \"$1\" && exec \"$2\"" "sh" root sticky-wbin) ""))
+         (sc (s/split-lines (s/trim (read-file sticky-log))))
+         (_ww (sh/exec-cmd (list "chmod" "777" sticky-out) ""))
+         (s3 (sh/exec-env env-st (list "/bin/sh" "-ec" "cd \"$1\" && exec \"$2\"" "sh" root sticky-wbin) ""))
+         (sc3 (s/split-lines (s/trim (read-file sticky-log)))))
+    (check (cat "H4: sticky-1777 cold build ok: " (at s1 2)) (at s1 0) 0)
+    (check (cat "H4: sticky-1777 warm build ok: " (at s2 2)) (at s2 0) 0)
+    (check "H4: sticky-1777 warm build hits cache (1 total compile)" (len sc) 1)
+    (check (cat "H4: world-writable binary forces rebuild ok: " (at s3 2)) (at s3 0) 0)
+    (check "H4: world-writable binary is refused as cache hit (2 total compiles)" (len sc3) 2)
+    (print "[PASS] H1 per-mode pruning, H2 PATH as/ld hashing, and H4 sticky-1777 owned cache hits verified")
+    t))
 
 ;; Entry point for the legacy daemon-cache check.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (check "run from the repo root (ext/ml/alien_ml_rt.c not found)"
          (sh/file-p "ext/ml/alien_ml_rt.c") t)
-  (sh/with-temp-dir "ml-suite" (lambda (dir) (daemon-checks dir)))
+  (sh/with-temp-dir "ml-suite"
+    (lambda (dir)
+      (daemon-checks dir)
+      (cache-key-checks dir)
+      (concurrency-safety-checks dir)
+      (r3-hardening-checks dir)))
   (print "ML_SUITE_DAEMON_LEGACY_C_OK")
   0)

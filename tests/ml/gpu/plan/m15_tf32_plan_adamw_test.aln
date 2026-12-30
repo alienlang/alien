@@ -741,7 +741,7 @@
     (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_ML_RT" "")))
            (bin (if (fx> (len env-bin) 0)
                   env-bin
-                  (ok! "build-rt" (rt/rt-build-daemon "/tmp/alien_ml_rt_m15_tf32" nil))))
+                  (ok! "build-rt" (rt/rt-build-daemon "." nil))))
            (sess (ok! "start-cuda" (rt/rt-start bin "cuda"))))
       (test-tf32-contract-and-speed! sess)
       (test-adamw-multi-parity! sess)

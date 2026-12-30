@@ -421,13 +421,19 @@
            (equal (read-file witness)
                   (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_dispatch.c\next/ml/rt_vulkan_ops.c\n"))))
     (sys-unlink witness)
-    (let ((asan (sh/path-join root "ext/ml/build/alien-ml-rt-asan")))
-      (check "auto sanitizer build publishes the legacy daemon and its own sidecar, entry present or not"
+    (let* ((aenv (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
+           (ahash (s/trim (worker self cwd aenv "auto" (list "--legacy-hash-asan" root))))
+           (bdir (sh/path-join root "ext/ml/build"))
+           (asan (rb/repo-daemon-path bdir t ahash))
+           (asidecar (rb/repo-sidecar-path bdir t ahash)))
+      (check "auto sanitizer build publishes the 64-hex keyed legacy daemon and <daemon>.sha256 sidecar"
         (and (not (sh/file-p asan))
-             (equal (build self cwd (clean-env (cat bin ":/usr/bin:/bin") (driver-name)) "auto" "--build-asan" root)
-                    (ok-line asan))
+             (fx= (len ahash) 64)
+             (s/ends-with asan (cat "/alien-ml-rt-asan-" ahash))
+             (equal asidecar (cat asan ".sha256"))
+             (equal (build self cwd aenv "auto" "--build-asan" root) (ok-line asan))
              (equal (run! (list asan)) "Legacy fixture\n")
-             (sh/file-p (sh/path-join root "ext/ml/build/.rt_src_asan.sha256"))
+             (sh/file-p asidecar)
              (equal (read-file witness)
                     (cat root "/ext/ml/alien" "_ml_rt.c\n" root "/ext/ml/rt_vulkan_dispatch.c\n"
                          root "/ext/ml/rt_vulkan_ops.c\n")))))))
@@ -435,11 +441,14 @@
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
 (def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (sys-unlink (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
-  (let* ((out (sh/path-join root "ext/ml/build/alien-ml-rt-native"))
-         (env (clean-env (cat bin ":/usr/bin:/bin") (driver-name))))
-    (seed-legacy! self cwd env "auto" bin root out (sh/path-join root "ext/ml/build/.rt_src.sha256"))
+  (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
+         (phash (s/trim (worker self cwd env "auto" (list "--legacy-hash" root))))
+         (bdir (sh/path-join root "ext/ml/build"))
+         (out (rb/repo-daemon-path bdir nil phash))
+         (sidecar (rb/repo-sidecar-path bdir nil phash)))
+    (seed-legacy! self cwd env "auto" bin root out sidecar)
     (let ((before (ino out)))
-      (check "auto with no Pure-Alien entry selects and runs the default legacy daemon"
+      (check "auto with no Pure-Alien entry selects and runs the keyed legacy daemon"
         (and (equal (build self cwd env "auto" "--build" root) (ok-line out))
              (equal before (ino out)) (equal (run! (list out)) "Legacy fixture\n"))))))
 
@@ -461,18 +470,18 @@
     (print "[PASS] P3_LIBML_RT_SWITCH")
     0))
 
-;; Ask the builder for its plain source hash in the build's own cwd and environment,
+;; Ask the builder for its source hash in the build's own cwd and environment,
 ;; because that hash covers the toolchain they discover.
-(def- legacy-hash ((repo str)) -> str (!fs-ro !exec)
+(def- legacy-hash ((repo str) (asan-p bool)) -> str (!fs-ro !exec)
   (let ((gen (lambda ((name str)) -> bool (not (equal (sh/getenv-or name "") "1")))))
-    (rb/compute-rt-src-hash repo (if (equal repo ".") "ext/ml" (sh/path-join repo "ext/ml")) nil
+    (rb/compute-rt-src-hash repo (if (equal repo ".") "ext/ml" (sh/path-join repo "ext/ml")) asan-p
                             (gen "ALIEN_ML_NO_GEN_PTX") (gen "ALIEN_ML_NO_GEN_SPIRV")
                             (gen "ALIEN_ML_NO_GEN_MSL"))))
 
 ;; Publish the legacy cache exactly as a finished legacy build leaves it: the daemon bytes
 ;; plus a sidecar binding the builder's own source hash to those bytes.
 (def- seed-legacy ((repo str) (out str) (sidecar str) (daemon str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((hash (legacy-hash repo)))
+  (let ((hash (legacy-hash repo nil)))
     (sh/mkdir-p (sh/dirname out))
     (write-file out (read-file daemon))
     (run! (list "chmod" "+x" "--" out))
@@ -488,7 +497,8 @@
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((argv (sys-argv)) (args (worker-args (cdr argv))) (mode (car args)) (ld (sh/which "ld")))
     (cond
-      ((equal mode "--legacy-hash") (print (legacy-hash (nth 1 args))) 0)
+      ((equal mode "--legacy-hash") (print (legacy-hash (nth 1 args) nil)) 0)
+      ((equal mode "--legacy-hash-asan") (print (legacy-hash (nth 1 args) t)) 0)
       ((equal mode "--seed-legacy") (seed-legacy (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
       ((or (equal mode "--build") (equal mode "--build-asan"))
        (let ((r (rb/build-daemon (nth 1 args) (equal mode "--build-asan"))))

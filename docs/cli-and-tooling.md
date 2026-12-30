@@ -3647,8 +3647,8 @@ All major subsystem and formal-verification runners support parallel execution a
     other `run_ml_tests.aln` section name works too), `ML_TEST_TAIL=1` (`0` skips `test-ml-w6` and the 5 trailing checks on non-final CI
     shards so they run once)
   - **Runtime binaries:** builds `make ml-runtime` first (when a C compiler is present). Tests that need a daemon tuned
-    to the host get `ext/ml/build/alien-ml-rt-native` from `rt-build-daemon`, which leaves the packed
-    `ext/ml/build/alien-ml-rt` alone
+    to the host get a mode-and-source-keyed `ext/ml/build/alien-ml-rt-native-<sha256>` from `rt-build-daemon`, which
+    leaves the packed `ext/ml/build/alien-ml-rt` alone
 - **`make test-ml-mobile`:**
   - **Runner / Behavior:** `tests/ml_mobile/run_ml_mobile_tests.aln --full --jobs 4 SCRATCH_DIR`
     or `--suite manifest,pure,fmt,size --jobs 2` for a subset with private temporary directories.

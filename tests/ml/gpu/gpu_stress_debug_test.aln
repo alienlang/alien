@@ -943,7 +943,7 @@
                     (s/parse-int-strict (cli-get args "--port" "30100")))
       (let* ((_h (print "=== S7 GPU stress/debug regression suite (A100-80GB) ==="))
              (rt-arg (cli-get args "--rt" ""))
-             (rt-bin (if (fx> (len rt-arg) 0) rt-arg (must (rt/rt-build-daemon "/tmp/out_bin_s7_gsd_rt" nil) "build alien-ml-rt")))
+             (rt-bin (if (fx> (len rt-arg) 0) rt-arg (must (rt/rt-build-daemon "." nil) "build alien-ml-rt")))
              (sess0 (must (rt/rt-start-device rt-bin "cuda" 0) "start cuda session"))
              (vram-total (info-i! sess0 "vram_total"))
              (_st (rt/rt-stop sess0))

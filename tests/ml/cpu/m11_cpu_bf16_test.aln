@@ -997,7 +997,7 @@
     (if (and (stringp env-b) (fx> (len env-b) 0))
       env-b
       (let ((out (if (and (sh/dir-p "ext/ml/build") (writable-dir-p "ext/ml/build"))
-                   "ext/ml/build/alien-ml-rt-m11-native"
+                   "."
                    (sh/path-join tmpdir "alien-ml-rt"))))
         (assert-ok "build daemon" (rt/rt-build-daemon out nil))))))
 
