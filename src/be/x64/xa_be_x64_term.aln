@@ -2302,72 +2302,72 @@
         ((or (< op 0) (> op 478) (and (> op 454) (< op 464)) (and (> op 471) (< op 476)) (fx= op 149) (fx= op 182))
          (cons (cat "opcode out of range 0..454, 464..471, 476..478 at #" (str idx)) errs))
         ((xa-s3-v512-mir-op-p op) (if (xa-s3-v512-mir-shape-p ins) errs (cons (cat "invalid masked, VNNI or BF16 EVEX operand at #" (str idx)) errs)))
-        ((or (fx= op 191) (fx= op 267))
+        (t (case op
+        ((191 267)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
                       (<= (nth 1 ins) (if (fx= op 267) 63 31))))
            errs
            (cons (cat "invalid align padding at #" (str idx)) errs)))
-        ((fx= op 186)
+        (186
          (let ((kind (nth 1 ins)))
            (if (and (pairp (cdr ins)) (null (cdr (cdr ins))) (numberp kind) (not (f64p kind)) (>= kind 0) (<= kind 2))
              errs
              (cons (cat "invalid fence kind (0..2) at #" (str idx)) errs))))
-        ((or (fx= op 177) (fx= op 178))
+        ((177 178)
          (if (xa-be-x64-chk-reg-p (nth 1 ins)) errs (cons (cat "invalid rdgsbase/wrgsbase reg at #" (str idx)) errs)))
-        ((fx= op 0) (if (null (nth 1 ins)) (cons (cat "missing label name at #" (str idx)) errs) errs))
-        ((or (fx= op 7) (fx= op 8) (fx= op 9))
+        (0 (if (null (nth 1 ins)) (cons (cat "missing label name at #" (str idx)) errs) errs))
+        ((7 8 9)
          (if (null (nth 1 ins)) (cons (cat "missing jump/call target at #" (str idx)) errs) errs))
-        ((or (fx= op 5) (fx= op 6))
+        ((5 6)
          (if (and (xa-be-x64-chk-cc-p (nth 1 ins)) (not (null (nth 2 ins))))
            errs
            (cons (cat "invalid jcc operand at #" (str idx)) errs)))
-        ((fx= op 4)
+        (4
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)))
            errs
            (cons (cat "invalid mov-ri operand at #" (str idx)) errs)))
-        ((or (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 266))
+        ((10 11 12 13 31 32 33 266)
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins)))
            errs
            (cons (cat "invalid reg-imm32 operand at #" (str idx)) errs)))
-        ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 137) (fx= op 183) (fx= op 285) (fx= op 286))
+        ((34 35 36 137 183 285 286)
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins))
                   (>= (nth 2 ins) (if (or (fx= op 285) (fx= op 286)) 1 0))
                   (<= (nth 2 ins) (if (or (fx= op 137) (fx= op 285) (fx= op 286)) 31 63)))
            errs
            (cons (cat "invalid shift/rot imm operand at #" (str idx)) errs)))
-        ((or (fx= op 15) (fx= op 16) (fx= op 180) (fx= op 420))
+        ((15 16 180 420)
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (not (null (nth 2 ins)))
                   (or (not (fx= op 420)) (and (fx= (xa-list-len ins) 4) (or (equal (nth 3 ins) 0) (equal (nth 3 ins) 1)))))
            errs
            (cons (cat "invalid rip load operand at #" (str idx)) errs)))
-        ((fx= op 17)
+        (17
          (if (and (not (null (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)))
            errs
            (cons (cat "invalid rip store operand at #" (str idx)) errs)))
-        ((or (fx= op 18) (fx= op 19) (fx= op 57) (fx= op 58) (fx= op 59) (fx= op 60) (fx= op 61) (fx= op 62)
-             (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67) (fx= op 138) (fx= op 207) (fx= op 238))
+        ((18 19 57 58 59 60 61 62 63 64 65 66 67 138 207 238)
          (if (xa-be-x64-chk-reg-p (nth 1 ins))
            errs
            (cons (cat "invalid unary/shift reg operand at #" (str idx)) errs)))
-        ((fx= op 20)
+        (20
          (if (and (numberp (nth 1 ins)) (xa-be-x64-i32-fits (nth 1 ins)))
            errs
            (cons (cat "invalid push-i operand at #" (str idx)) errs)))
-        ((fx= op 70)
+        (70
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins)))
            errs
            (cons (cat "invalid mov-rgs operand at #" (str idx)) errs)))
-        ((fx= op 71)
+        (71
          (if (and (numberp (nth 1 ins)) (xa-be-x64-i32-fits (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
            errs
            (cons (cat "invalid mov-gsr operand at #" (str idx)) errs)))
-        ((or (fx= op 77) (fx= op 284))
+        ((77 284)
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
                   (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins)))
            errs
            (cons (cat "invalid imul-rri operand at #" (str idx)) errs)))
-        (t (xa-be-x64-chk-one-inst-ext ins op idx errs))))))
+          (else (xa-be-x64-chk-one-inst-ext ins op idx errs))))))))
 
 ;; Second-tier opcode validation for `xa-be-x64-chk-one-inst` (reg-reg, mem-load/store, setcc, SIB, AVX, cmovcc).
 (def- xa-be-x64-chk-one-inst-ext (ins op idx errs)
@@ -2555,9 +2555,9 @@
     (let* ((ins (car xs))
            (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 478)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
-           (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
-           (hpr (or has-push-rbp (equal ins (list 18 5))))
-           (hmr (or has-mov-rbp (equal ins (list 1 5 4))))
+           (hg1 (or has-guard (and (fx= op 70) (xa-be-x64-chk-guard-at-p xs min-frame))))
+           (hpr (or has-push-rbp (and (fx= op 18) (equal ins '(18 5)))))
+           (hmr (or has-mov-rbp (and (fx= op 1) (equal ins '(1 5 4)))))
            (unr (or uses-neg-rbp (xa-be-x64-chk-neg-rbp-p ins)))
            (piv (if (and (null push-i-val) (fx= op 20) (pairp (cdr ins))) (nth 1 ins) push-i-val))
            (dl1 (if (fx= op 0) (put defined-lbls (nth 1 ins) t) defined-lbls))
