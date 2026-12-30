@@ -2499,11 +2499,13 @@ jobs:
           make -o build/alien-compiler -o build/alien -o build/alien-run test-multicore | tee multicore.txt
           grep -q '^\[PASS\] multicore parity: ' multicore.txt
 
-      # The generator is built for the host that runs it, and its x86-64 templates have to be the committed ones.
+      # The generator is built for the host that runs it, and its x86-64 templates have to be the committed ones. The tools have the
+      # installed layout (bin/ + VERSION), so an alien-run without --lib-dir takes lib/ beside bin/. It refuses a symlink there.
       - name: make templates-check (template generator built for ARM64)
         shell: bash
         run: |
           set -euo pipefail
+          cp -R lib ci-artifacts/arm-host/lib
           make -o build/alien-compiler -o build/alien -o build/alien-run templates-check | tee templates.txt
           grep -q '^\[OK\] air-m4b runtime templates are up to date' templates.txt
 
