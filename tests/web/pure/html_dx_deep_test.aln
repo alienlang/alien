@@ -1,0 +1,93 @@
+;;; tests/web/pure/html_dx_deep_test.aln -- Deep-body plan compile regression suite for lib/web/html direct programs.
+;;; One repeat around 1, 1,000 and 100,000 operations, and 128 nested repeats around 1,000 operations, must
+;;; compile with tail loops (constant stack) and render byte-identically: the rendered output is compared
+;;; against the straight expected string, so escaping and repeat skips are checked end to end.
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/pure/html_dx_deep_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/pure/html_dx_deep_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -Os --file tests/web/pure/html_dx_deep_test.aln --run main
+(import web.html :as html)
+
+;; Fail immediately with a clear diagnostic when a check does not hold.
+(def- chk ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL html_dx_deep_test: " name))))
+
+;; Build a d-level nested empty-body repeat direct program wrapped in <div>...</div>.
+(def- dx-dag-prog ((d i64) (h0 str) (inner str)) -> str
+  (if (fx<= d 0) inner (dx-dag-prog (fx- d 1) h0 (cat "[" h0 inner "]"))))
+
+;; Build an int-operand list of n copies of v.
+(def- repeat-ints ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-ints (fx- n 1) v (cons v acc))))
+
+;; Build a list of n copies of string s (tail-recursive so large row counts use O(1) stack).
+(def- repeat-str ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str (fx- n 1) s (cons s acc))))
+
+;; Append n copies of the 11 byte string "<div>x</div>" to sb (expected repeat output).
+(def- cfill ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (cfill (strbuf-push-str! sb "<div>x</div>") (fx- n 1))))
+
+;; Append n copies of one <div>txt</div> element (so the repeat body stays valid nesting) to sb.
+(def- rep-t-op ((sb !strbuf) (ufrag str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (rep-t-op (strbuf-push-str! sb ufrag) ufrag (fx- n 1))))
+
+;; One repeat with reps copies of a body of ops element units, inside an outer div.
+(def- dx-deep-1 ((ops i64) (h0 str) (div-c str) (reps i64)) -> str
+  (let* ((ufrag (cat "o" div-c "t" h0 "c"))
+        (prog (cat "o" div-c "[" h0 (strbuf-to-str (rep-t-op (strbuf-new (fx* (len ufrag) ops)) ufrag ops)) "]" "c")))
+    (html/safehtml-bytes (html/html-dx-exec-compiled (html/html-dx-compile-flat prog) (repeat-str (fx* ops reps) "x" nil) (list reps) nil 4096))))
+
+;; Deep-body compile lane: one repeat around 1, 1,000 and 100,000 operations and 128 nested repeats around 1,000
+;; operations compile with tail loops and render byte-identically (no stack overflow, exact escaping).
+(def- test-dx-deep-body () -> bool
+  (let* ((div-c (html/html-prog-char (html/html-prog-tag-code (quote div))))
+         (h0 (html/html-prog-char 0))
+         (ufrag (cat "o" div-c "t" h0 "c"))
+         (d1 (dx-deep-1 1 h0 div-c 3))
+         (d1000 (dx-deep-1 1000 h0 div-c 2))
+         (d100k (dx-deep-1 100000 h0 div-c 1))
+         (body1k (strbuf-to-str (rep-t-op (strbuf-new (fx* (len ufrag) 1000)) ufrag 1000)))
+         (prog128 (cat "o" div-c (dx-dag-prog 128 h0 body1k) "c"))
+         (d128 (html/safehtml-bytes (html/html-dx-exec-compiled (html/html-dx-compile-flat prog128) (repeat-str 1000 "x" nil) (repeat-ints 128 1 nil) nil 4096)))
+         (esc-prog (cat "o" div-c "[" h0 ufrag "]" "c"))
+         (esc (html/safehtml-bytes (html/html-dx-exec-compiled (html/html-dx-compile-flat esc-prog) (repeat-str 3 "a<b" nil) (list 3) nil 4096)))
+         (zero-prog (cat "o" div-c "[" h0 ufrag "]" "t" h0 "c"))
+         (ones-prog (cat "o" div-c "[" h0 ufrag "]" "t" h0 "c"))
+         (zero (html/safehtml-bytes (html/html-dx-exec-compiled (html/html-dx-compile-flat zero-prog) (repeat-str 2 "z" nil) (list 0) nil 4096)))
+         (twice (html/safehtml-bytes (html/html-dx-exec-compiled (html/html-dx-compile-flat ones-prog) (repeat-str 3 "z" nil) (list 2) nil 4096))))
+    (and
+      (chk "nx-deep-1-op" (equal d1 "<div><div>x</div><div>x</div><div>x</div></div>"))
+      (chk "nx-deep-1k-ops" (equal d1000 (cat "<div>" (strbuf-to-str (cfill (strbuf-new 24000) 2000)) "</div>")))
+      (chk "nx-deep-100k-ops" (equal d100k (cat "<div>" (strbuf-to-str (cfill (strbuf-new 1200000) 100000)) "</div>")))
+      (chk "nx-deep-128x1k" (equal d128 (cat "<div>" (strbuf-to-str (cfill (strbuf-new 12000) 1000)) "</div>")))
+      (chk "nx-deep-esc" (equal esc "<div><div>a&lt;b</div><div>a&lt;b</div><div>a&lt;b</div></div>"))
+      (chk "nx-deep-0" (equal zero "<div>z</div>"))
+      (chk "nx-deep-2" (equal twice "<div><div>z</div><div>z</div>z</div>")))))
+
+;; One rendering of prog with its own operand lists.
+(def- render-2 ((prog str) (strs (list str)) (ints (list i64))) -> str
+  (html/safehtml-bytes (html/html-dx-render-flat prog strs ints nil 4096)))
+
+;; Each place that adds segments while a repeat body is planned, rendered once with a repeat that does
+;; not run (where a wrong segment count changes the output) and each followed by visible text.
+(def- test-dx-segcount-sites () -> bool
+  (let ((z2 (list "a" "b")) (z3 (list "a" "b" "c")))
+    (and
+      (chk "nx-six-close" (equal (render-2 "o#[#[#t#]]x#$zc" z2 (list 0)) "<div>z</div>"))
+      (chk "nx-six-open" (equal (render-2 "o#[#x#$a[#t#]]x#$zc" z2 (list 0)) "<div>z</div>"))
+      (chk "nx-six-root" (equal (render-2 "[#oVc]x#$z" z2 (list 0)) "z"))
+      (chk "nx-six-attr" (equal (render-2 "o#[#o#x#$aa%#c]" z3 (list 0)) "<div></div>"))
+      (chk "nx-six-embed" (equal (render-2 "o#[#x#$am$]x#$zc" z2 (list 0)) "<div>z</div>")))))
+
+(def- test-dx-segcount-cut () -> bool
+  ; The DxIf of the packed-attribute cut path and the DxIf of the embed seal, each with a repeat that does
+  ; not run, followed by visible text.
+  (and
+    (chk "nx-six-cut" (equal (render-2 "o#[#o#m$s##$vc]x#$zc" nil (list 0)) "<div>z</div>"))
+    (chk "nx-six-cut2" (equal (render-2 "o#[#o#m#s###c]x#$zc" nil (list 0)) "<div>z</div>"))
+    (chk "nx-six-seal" (equal (render-2 "o#[#o#m$c]x#$zc" nil (list 0)) "<div>z</div>"))
+    (chk "nx-six-seal2" (equal (render-2 "o#[#o#m#c]x#$zc" nil (list 0)) "<div>z</div>"))))
+
+(def main () -> i64
+  (if (and (test-dx-deep-body) (test-dx-segcount-sites) (test-dx-segcount-cut)) 42 1))

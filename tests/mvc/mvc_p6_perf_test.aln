@@ -306,7 +306,6 @@
 
 ;; Append n copies of "x" to sb.
 (def- cb-fill ((sb !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) sb (cb-fill (strbuf-push-byte! sb 120) (fx- n 1))))
-
 ;; Verify ReadCache key collision resistance, tx-id invalidation, and entry/byte bounds.
 (def- test-read-cache-pure () -> bool
   (let* ((k1 (rf/read-cache-key-index-eq 10 "a:b" (dbt/DbText "c") 10))

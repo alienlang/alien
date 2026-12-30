@@ -176,6 +176,8 @@
     ;; 5. AlienWeb (pure + offline loopback ACR HTTP/WS/SSE/ALNR/client/webhook)
     (aln-job root alien env "web/pure_web_test" (list "--strict-types" "--caps" "none" "-O1")
              "tests/web/pure/pure_web_test.aln" "main" "42" 120)
+    (aln-job root alien env "web/html_dx_deep_test" (list "--strict-types" "--caps" "none" "-O1")
+             "tests/web/pure/html_dx_deep_test.aln" "main" "42" 120)
     (aln-job root alien env "web/auth_test" (list "--strict-types" "--caps" "none" "-O1")
              "tests/web/pure/auth_test.aln" "main" "0" 120)
     (aln-job root alien env "web/fuzz_ws_html_builder_test" (list "--acr" "--strict-types" "-O1")

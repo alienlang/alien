@@ -69,7 +69,7 @@
   (list "server/w8_compress_acr_test.aln" "server/w8_compress_acr_test.aln -O1"))
 
 ;; Number of suites of each mode. Change it together with the lists below: a suite that disappears by mistake stops the run.
-(def- suite-count ((full bool)) -> i64 (if full 119 111))
+(def- suite-count ((full bool)) -> i64 (if full 120 112))
 
 ;; Files run with both the default nursery and a 64 KiB nursery, in separate processes of the same -O2 program.
 (def- gc64k-files () -> (list str)
@@ -160,6 +160,7 @@
         (aln-job root "pure/upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
         (aln-job root "pure/am_web_ref_test" (list "--caps" "fs-ro,io") "main" "[PASS] am_web_ref_test:" nil 120)
         (pure-job root "pure/html_perf_test" "42")
+        (pure-job root "pure/html_dx_deep_test" "42")
         (aln-job root "pure/wh_guard_width_test" (list "--lib-dir" "examples/alienpic/playground" "--caps" "none") "main" "PASS wh_guard_width_test 35 checks" nil 120)
         (aln-job-opt root "pure/wh_guard_width_test" "-O1" (list "--lib-dir" "examples/alienpic/playground" "--caps" "none") "main" "PASS wh_guard_width_test 35 checks" nil 120)
         (pure-job root "pure/static_bundle_range_test" "0")
