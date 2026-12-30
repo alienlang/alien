@@ -43,16 +43,45 @@
     (forms-text (cdr forms) (cons (format-sexp (car forms)) acc))))
 
 ;; Source of the tiny Pure Alien driver, kept as forms so it reads as the program it is.
-;; The driver accepts exactly two shapes and refuses everything else, which keeps a builder
-;; change from hiding behind a permissive mock. A pure link carries one Alien object and no
-;; source inputs, and the driver really links that object with ld and the glibc startup files.
-;; A legacy compile carries either the one sanitizer probe source or the runtime's three
-;; legacy inputs, whose names the driver records in driver-witness beside itself before
-;; publishing the prebuilt Pure Alien legacy daemon.
+;; The driver accepts only the exact builder shapes and refuses everything else, which keeps
+;; a builder change from hiding behind a permissive mock. A pure link carries one Alien object
+;; and no source inputs, and the driver really links that object with ld and the glibc startup
+;; files. A legacy compile carries either one of san_probe's two sanitizer probe calls (C
+;; header preprocessing of one .h file with -x c -E -P, or assembly linking of one .s file
+;; with -x assembler) or the runtime's three legacy .c inputs, whose names the driver records
+;; in driver-witness beside itself before publishing the prebuilt Pure Alien legacy daemon.
 (def- driver-source () -> str
   (forms-text
     '((def- ends? ((x str) (y str)) -> bool
         (and (fx>= (len x) (len y)) (equal (sub x (fx- (len x) (len y)) (len x)) y)))
+      (def- starts? ((x str) (y str)) -> bool
+        (and (fx>= (len x) (len y)) (equal (sub x 0 (len y)) y)))
+      (def- digits? ((x str) (i i64) (j i64)) -> bool
+        (and (fx< i j)
+             (let ((c (byte x i)))
+               (and (fx>= c 48) (fx<= c 57) (or (fx= (fx+ i 1) j) (digits? x (fx+ i 1) j))))))
+      (def- reg-file? ((p str)) -> bool !fs-ro
+        (let ((st (sys-lstat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
+      (def- probe-dir? ((dir str)) -> bool !fs-ro
+        (let* ((st (sys-lstat dir)) (s (last-slash dir 0 0)) (base (sub dir (fx+ s 1) (len dir))))
+          (and (fx> (len dir) 1) (fx= (byte dir 0) 47) (not (null st))
+               (fx= (fxand (nth 2 st) 61951) 16832) (starts? base "san-probe"))))
+      (def- probe-input? ((p str) (suffix str)) -> bool !fs-ro
+        (let* ((s (last-slash p 0 0)) (dir (sub p 0 s)) (base (sub p (fx+ s 1) (len p)))
+               (pre "san_probe_") (plen (len pre)) (slen (len suffix)) (blen (len base)))
+          (and (fx> s 0) (probe-dir? dir) (reg-file? p)
+               (starts? base pre) (ends? base suffix) (digits? base plen (fx- blen slen)))))
+      (def- expand-hdr-loop ((text str) (i i64) (n i64) (acc str)) -> (? str)
+        (if (fx>= i n) acc
+          (let* ((j (next-nl text i n)) (line (sub text i j)) (next (if (fx< j n) (fx+ j 1) n)))
+            (cond
+              ((fx= (len line) 0) (expand-hdr-loop text next n acc))
+              ((equal line "#include <stddef.h>") (expand-hdr-loop text next n (cat acc "size_t\n")))
+              ((equal line "#include <sanitizer/asan_interface.h>")
+               (expand-hdr-loop text next n (cat acc "__asan_\n")))
+              (t nil)))))
+      (def- next-nl ((text str) (i i64) (n i64)) -> i64
+        (cond ((fx>= i n) n) ((fx= (byte text i) 10) i) (t (next-nl text (fx+ i 1) n))))
       (def- with-suffix ((args (list str)) (y str) (acc (list str))) -> (list str)
         (if (null args) (reverse acc)
           (with-suffix (cdr args) y (if (ends? (car args) y) (cons (car args) acc) acc))))
@@ -112,20 +141,53 @@
                                      (string-join sources "\n") "\n")) nil)
           (write-file out (read-file (cat bin "/legacy-daemon")))
           (run (list "chmod" "+x" "--" out))))
+      (def- probe-pp ((args (list str))) -> i64 (!io !fs !fs-ro)
+        (let* ((hdr (nth 5 args)) (out (nth 9 args))
+               (want-out (if (ends? hdr ".h") (cat (sub hdr 0 (fx- (len hdr) 2)) ".out") "")))
+          (if (not (and (equal (nth 0 args) "-std=c11")
+                        (equal (nth 1 args) "-fsanitize=address,undefined")
+                        (equal (nth 2 args) "-fno-sanitize-recover=undefined")
+                        (equal (nth 3 args) "-x") (equal (nth 4 args) "c")
+                        (equal (nth 6 args) "-E") (equal (nth 7 args) "-P")
+                        (equal (nth 8 args) "-o")
+                        (equal (nth 10 args) "-Wno-unused-command-line-argument")
+                        (probe-input? hdr "_hdr.h")
+                        (equal out want-out) (null (sys-lstat out))))
+            (fail (cat "unexpected sanitizer header probe: " (format-sexp args)))
+            (let ((expanded (expand-hdr-loop (read-file hdr) 0 (len (read-file hdr)) "")))
+              (if (null expanded)
+                (fail (cat "unexpected sanitizer probe header content: " hdr))
+                (progn (write-file out expanded) 0))))))
+      (def- probe-asm ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+        (let* ((src (nth 5 args)) (out (nth 7 args))
+               (want-out (if (ends? src ".s") (sub src 0 (fx- (len src) 2)) "")))
+          (if (not (and (equal (nth 0 args) "-std=c11")
+                        (equal (nth 1 args) "-fsanitize=address,undefined")
+                        (equal (nth 2 args) "-fno-sanitize-recover=undefined")
+                        (equal (nth 3 args) "-x") (equal (nth 4 args) "assembler")
+                        (equal (nth 6 args) "-o")
+                        (equal (nth 8 args) "-Wno-unused-command-line-argument")
+                        (probe-input? src ".s") (fx> (len (read-file src)) 0)
+                        (equal out want-out) (null (sys-lstat out))))
+            (fail (cat "unexpected sanitizer assembly probe: " (format-sexp args)))
+            (publish-legacy (list src) out nil))))
       (def- legacy ((args (list str)) (sources (list str)) (out str)) -> i64 (!io !fs !fs-ro !exec)
-        (cond
-          ((not (and (fx> (len out) 0) (all-files? sources)))
-           (fail (cat "unexpected legacy compile: " (format-sexp args))))
-          ((and (fx= (len sources) 1) (member "-fsanitize=address,undefined" args))
-           (publish-legacy sources out nil))
-          ((and (fx= (len sources) 3) (member "-DALIEN_ML_WITH_VULKAN" args))
-           (publish-legacy sources out t))
-          (t (fail (cat "unexpected legacy sources: " (format-sexp args))))))
+        (let ((n (len args)) (hdrs (with-suffix args ".h" nil)) (asms (with-suffix args ".s" nil)))
+          (cond
+            ((and (fx= n 11) (null sources) (null asms) (fx= (len hdrs) 1))
+             (probe-pp args))
+            ((and (fx= n 9) (null sources) (null hdrs) (fx= (len asms) 1))
+             (probe-asm args))
+            ((and (fx> (len out) 0) (fx= (len sources) 3) (null hdrs) (null asms) (all-files? sources)
+                  (not (member "-E" args)) (member "-DALIEN_ML_WITH_VULKAN" args))
+             (publish-legacy sources out t))
+            (t (fail (cat "unexpected legacy sources: " (format-sexp args)))))))
       (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
         (let* ((args (cdr (sys-argv))) (out (out-path args)) (sources (with-suffix args ".c" nil)))
           (cond ((member "-dM" args) (fail "this fixture driver predefines no macros"))
                 ((member "-std=c11" args) (legacy args sources out))
-                ((not (null sources))
+                ((or (not (null sources)) (not (null (with-suffix args ".h" nil)))
+                     (not (null (with-suffix args ".s" nil))))
                  (fail (cat "source inputs outside the legacy compile: " (format-sexp args))))
                 (t (link-daemon args (with-suffix args ".o" nil) out))))))
     nil))

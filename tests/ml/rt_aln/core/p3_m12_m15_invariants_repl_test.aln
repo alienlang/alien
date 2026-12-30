@@ -397,8 +397,8 @@
 ;; call need not take the named path as its argument; this lint only requires that some verified
 ;; build-daemon call is present. New entries need the same review.
 (def- builder-tests () -> (list str)
-  '("tests/ml/rt_aln/builder/p3_libml_rt_switch_test.aln" "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln" "tests/ml/rt_aln/wire/p3_wire_cli_entry_uds_test.aln"
-              "tests/ml/rt_aln/wire/p3_verb_dispatch_parity_test.aln"))
+  '("tests/ml/rt_aln/builder/p3_libml_rt_switch_test.aln" "tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln" "tests/ml/rt_aln/core/p3_m12_m15_invariants_repl_test.aln" "tests/ml/rt_aln/wire/p3_daemon_runtime_e2e_test.aln"
+              "tests/ml/rt_aln/wire/p3_wire_cli_entry_uds_test.aln" "tests/ml/rt_aln/wire/p3_verb_dispatch_parity_test.aln"))
 
 ;; True when a component of a path is a daemon file name. "." and ".." need no special case because any component counts.
 (def- daemon-part? ((parts (list str))) -> bool
@@ -1416,7 +1416,7 @@
          (n (fx+ n (group "m7 skipped steps" (check-skips))))
          (n (fx+ n (group "m7 master weights and 10-step training" (fx+ (fx+ (check-master 'bf16) (check-master 'f16))
                         (fx+ (check-training (mp/make-bf16-policy)) (check-training (mp/make-f16-policy))))))))
-    (same "checks without real builds" n 496)
+    (same "checks without real builds" n 501)
     (if (fx= (cdr built) 0) 0 (same "real build checks" (cdr built) 23))
     (print (cat "P3_M12_M15_INVARIANTS_PASSED " (str (fx+ n (cdr built))) " checks"))
     0))
