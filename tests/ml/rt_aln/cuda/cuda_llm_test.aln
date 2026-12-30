@@ -2712,11 +2712,46 @@
 ;; Elements of xs that m has no entry for, each after pre.
 (def- absent ((xs list) (m map) (pre str)) -> list
   (cond ((null xs) nil) ((has m (cat pre (car xs))) (absent (cdr xs) m pre)) (t (cons (car xs) (absent (cdr xs) m pre)))))
+
+;; Exact planner limits, driven through the pure planner with fake slot sizes. Each check holds the result at the
+;; limit and the refusal or the other route one step past it, so moving the comparison fails on the named check.
+(def- t-exact-limits () -> bool
+  (let* ((slot (lambda ((dt i64) (n int) (ptr int)) (p/mk-slot dt n ptr)))
+         (smp (lambda ((v int))
+                (let ((x (p/smp-plan-topk (slot 0 v 1048576) (slot 2 1 1099511627776) (slot 4 1 2199023255552) 1 v 1 1065353216 nil nil nil)))
+                  (list (get x 'mode) (get x 'k) (get x 'c) (get x 'l) (get x 't0) (get x 'dyn) (get x 'segsh)))))
+         (rep (lambda ((h int))
+                (let ((x (p/smp-plan-rep (slot 0 128 1048576) (slot 2 h 1099511627776) 1 128 h 1065353216 0 0)))
+                  (if (integerp x) x (list (get x 'dti) (get x 'gx) (get x 'gy))))))
+         (sym (p/sym-plan 0 4194240 64 64 nil nil 64 64 64 0))
+         (pool (vec (slot 0 134217728 1048576) (slot 0 34359738368 1099511627776) (slot 2 1 2199023255552)
+                    (slot 0 8 3298534883328) nil))
+         (sgmv (lambda ((w int))
+                 (let ((x (p/lora-plan-sgmv nil 1 32 w 8 pool nil 1065353216)))
+                   (if (integerp x) x (let ((m (car x))) (list (get m 'kind) (get m 'fn) (get m 'gx) (get m 'gy) (get m 'bx))))))))
+    (progn
+      (same "limit/first-pass-vocab-4096" (list (smp 4095) (smp 4096))
+            '((0 1 2 2048 nil 80 9) (0 1 1 4096 t 72 9)))
+      (same "limit/chunked-vocab-end" (list (smp 16777215) (smp 16777216))
+            '((0 1 4096 4096 t 32832 15) (-1 0 1 16777216 nil 64 15)))
+      (same "limit/history-width" (list (rep 2147483392) (rep 2147483393)) '((0 1 1) -13))
+      (same "limit/symbolic-grid-y"
+            (list (if sym (list (get sym 'fn) (get sym 'gx) (get sym 'gy) (get sym 'block)) nil)
+                  (p/sym-plan 0 4194241 64 64 nil nil 64 64 64 0))
+            '((2 1 65535 256) nil))
+      (same "limit/lora-scratch-118mib"
+            (list (p/lora-scratch-policy t nil 123731968 0) (p/lora-scratch-policy t nil 123731968 123731968)
+                  (p/lora-scratch-policy t nil 123731969 0))
+            '(2 1 0))
+      (same "limit/lora-pool-32g" (list (sgmv 134217728) (sgmv 134217729)) '((kernel 7 2 1 128) -2))
+      (same "limit/w4-chunk-8-rows" (list (p/rl-w4-chunk 1) (p/rl-w4-chunk 8) (p/rl-w4-chunk 9)) '((3 . 1) (4 . 8) (5 . 9))))))
+
 ;; Runs every group and merges what they covered; the first broken expectation raises.
 (def- groups ((sigs map)) -> map
   (progn
     (t-numbers)
     (t-long-numbers)
+    (t-exact-limits)
     (t-sampling-errors sigs)
     (t-sampling-bounds sigs)
     (t-argmax-overlap sigs)
