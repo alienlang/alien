@@ -1,4 +1,4 @@
-;;; tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_pcm.aln -- PCM sample bounds, MD5 lane clamping, bit conversion, and integer mixdown.
+;;; tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_pcm.aln -- PCM sample bounds, MD5 lane clamping, bit conversion, and mixdown and linear resampling.
 
 (module audio_regress.bounds_mods.pcm_and_wave_pcm
   (export check-h5 check-w5)
@@ -48,7 +48,12 @@
                    (cons (equal nar16 (list 32767 -32768 32767 -32768))
                          "convert-bits 32->16 narrowing wrapped near 61-bit max")))))
 
-  ;; Regression: integer mixdown (stereo and multi-channel) must not wrap 61-bit fixnums at FX_MAX/FX_MIN.
+  ;; Writes one stereo frame into a fixture buffer.
+  (def- put2 ((v !f64-vec) (f i64) (x f64) (y f64)) -> !f64-vec
+    (f64-vec-set (f64-vec-set v (fxshl f 1) x) (fx+ (fxshl f 1) 1) y))
+
+  ;; Regression: mixdown must not wrap 61-bit fixnums or overflow finite floats, and linear
+  ;; resampling must stay finite between opposite-sign finite endpoints near the float maximum.
   (def check-w5 () -> str
     (let* ((fxmax 1152921504606846975)
            (fxmin -1152921504606846976)
@@ -60,7 +65,51 @@
            (m3 (pcm/pcm-samples (audio/mixdown p3)))
            (p4 (match (pcm/pcm-int 48000 4 16 (i64-vec-from-list (list fxmax fxmax fxmax fxmax 5 -3 0 0 -5 3 0 0)))
                  ((res/Ok p) p) ((res/Err e) (error e))))
-           (m4 (pcm/pcm-samples (audio/mixdown p4))))
+           (m4 (pcm/pcm-samples (audio/mixdown p4)))
+           (big 1.0e308)
+           (nbig (f64- 0.0 big))
+           (fmax 1.7976931348623157e308)
+           (inf (f64 "inf"))
+           (ninf (f64- 0.0 inf))
+           (tiny 4.9406564584124654e-324)
+           (nan (f64 "nan"))
+           (pf2 (match (pcm/pcm-float-new 48000 2 64
+                         (f64-vec-from-list (list big big nbig nbig fmax fmax inf 1.0 nan 1.0 0.1 0.2)))
+                  ((res/Ok p) p) ((res/Err e) (error e))))
+           (mf2 (pcm/pcm-fsamples (audio/mixdown pf2)))
+           (pf3 (match (pcm/pcm-float-new 48000 3 64
+                         (f64-vec-from-list (list big big big big big nbig fmax fmax fmax
+                                                  nbig nbig big inf 1.0 1.0 0.1 0.2 0.3
+                                                  big big ninf ninf big big nbig nbig inf
+                                                  inf nbig nbig inf ninf 1.0 nan big big)))
+                  ((res/Ok p) p) ((res/Err e) (error e))))
+           (mf3 (pcm/pcm-fsamples (audio/mixdown pf3)))
+           (pl (match (pcm/pcm-float-new 48000 1 64 (f64-vec-from-list (list big nbig big inf nbig)))
+                 ((res/Ok p) p) ((res/Err e) (error e))))
+           (pf4 (match (pcm/pcm-float-new 48000 4 64
+                         (f64-vec-from-list (list big big big ninf nbig nbig nbig inf big big big big)))
+                  ((res/Ok p) p) ((res/Err e) (error e))))
+           (mf4 (pcm/pcm-fsamples (audio/mixdown pf4)))
+           (pf5 (match (pcm/pcm-float-new 48000 5 64
+                         (f64-vec-from-list (list big big big big big big big big nbig 0.0
+                                                  fmax fmax fmax fmax fmax big big big big ninf
+                                                  0.1 0.2 0.3 0.4 0.5)))
+                  ((res/Ok p) p) ((res/Err e) (error e))))
+           (mf5 (pcm/pcm-fsamples (audio/mixdown pf5)))
+           (pf6 (match (pcm/pcm-float-new 48000 6 64
+                         (f64-vec-from-list (list big big big big big ninf big big big big big big
+                                                  0.1 0.2 0.3 0.4 0.5 0.6)))
+                  ((res/Ok p) p) ((res/Err e) (error e))))
+           (mf6 (pcm/pcm-fsamples (audio/mixdown pf6)))
+           ((vb !f64-vec) (put2 (put2 (put2 (f64-vec-make 260 0.25) 64 big big) 65 tiny tiny) 129 nbig nbig))
+           (pb (match (pcm/pcm-float-new 48000 2 64 vb) ((res/Ok p) p) ((res/Err e) (error e))))
+           (mb (pcm/pcm-fsamples (audio/mixdown pb)))
+           (ml (match (audio/resample-linear pl 96000)
+                 ((res/Ok p) (pcm/pcm-fsamples p)) ((res/Err e) (error e))))
+           ((vl !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 130 0.25) 100 big) 101 nbig))
+           (plb (match (pcm/pcm-float-new 48000 1 64 vl) ((res/Ok p) p) ((res/Err e) (error e))))
+           (mlb (match (audio/resample-linear plb 96000)
+                  ((res/Ok p) (pcm/pcm-fsamples p)) ((res/Err e) (error e)))))
       (fails (list (cons (fx= (i64-vec-ref m2 0) fxmax) "w5 stereo FX_MAX mixdown wrapped")
                    (cons (fx= (i64-vec-ref m2 1) fxmin) "w5 stereo FX_MIN mixdown wrapped")
                    (cons (fx= (i64-vec-ref m2 2) -1) "w5 stereo (FX_MAX, FX_MIN) rounding mismatch")
@@ -71,5 +120,43 @@
                    (cons (fx= (i64-vec-ref m3 3) fxmax) "w5 3ch all-FX_MAX mismatch")
                    (cons (fx= (i64-vec-ref m4 0) fxmax) "w5 4ch all-FX_MAX wrapped")
                    (cons (fx= (i64-vec-ref m4 1) 1) "w5 4ch mixed-sign +0.5 mismatch")
-                   (cons (fx= (i64-vec-ref m4 2) -1) "w5 4ch mixed-sign -0.5 mismatch")))))
+                   (cons (fx= (i64-vec-ref m4 2) -1) "w5 4ch mixed-sign -0.5 mismatch")
+                   (cons (f64= (f64-vec-ref mf2 0) big) "w5 stereo finite float mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf2 1) nbig) "w5 stereo negative finite float mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf2 2) fmax) "w5 stereo all-maximum float mixdown mismatch")
+                   (cons (f64= (f64-vec-ref mf2 3) inf) "w5 stereo genuine infinity did not propagate")
+                   (cons (not (f64= (f64-vec-ref mf2 4) (f64-vec-ref mf2 4))) "w5 stereo NaN did not propagate")
+                   (cons (f64= (f64-vec-ref mf2 5) 0.15000000000000002) "w5 stereo ordinary float rounding changed")
+                   (cons (f64= (f64-vec-ref mf3 0) big) "w5 3ch finite float mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf3 1) 3.333333333333333e307) "w5 3ch finite cancellation mixdown mismatch")
+                   (cons (f64= (f64-vec-ref mf3 2) fmax) "w5 3ch all-maximum float mixdown mismatch")
+                   (cons (f64= (f64-vec-ref mf3 3) (f64- 0.0 3.333333333333333e307)) "w5 3ch negative cancellation mismatch")
+                   (cons (f64= (f64-vec-ref mf3 4) inf) "w5 3ch genuine infinity did not propagate")
+                   (cons (f64= (f64-vec-ref mf3 5) 0.20000000000000004) "w5 3ch ordinary float rounding changed")
+                   (cons (f64= (f64-vec-ref ml 1) 0.0) "w5 linear midpoint overflowed to -inf")
+                   (cons (f64= (f64-vec-ref ml 3) 0.0) "w5 linear rising midpoint overflowed to inf")
+                   (cons (f64= (f64-vec-ref mf3 6) ninf) "w5 3ch finite overflow hid a genuine -inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf3 7) ninf) "w5 3ch leading genuine -inf mismatch")
+                   (cons (f64= (f64-vec-ref mf3 8) inf) "w5 3ch negative finite overflow hid a genuine +inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf3 9) inf) "w5 3ch leading genuine +inf mismatch")
+                   (cons (not (f64= (f64-vec-ref mf3 10) (f64-vec-ref mf3 10))) "w5 3ch genuine opposite infinities weren't NaN")
+                   (cons (not (f64= (f64-vec-ref mf3 11) (f64-vec-ref mf3 11))) "w5 3ch NaN did not propagate")
+                   (cons (f64= (f64-vec-ref mf4 0) ninf) "w5 4ch finite overflow hid a genuine -inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf4 1) inf) "w5 4ch negative finite overflow hid a genuine +inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf4 2) big) "w5 4ch finite float mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf5 0) big) "w5 5ch non-power-of-two finite mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf5 1) 4.0e307) "w5 5ch finite cancellation mixdown mismatch")
+                   (cons (f64= (f64- (f64-vec-ref mf5 2) (f64-vec-ref mf5 2)) 0.0) "w5 5ch all-maximum mixdown wasn't finite")
+                   (cons (f64= (f64-vec-ref mf5 3) ninf) "w5 5ch finite overflow hid a genuine -inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf5 4) 0.3) "w5 5ch ordinary float rounding changed")
+                   (cons (f64= (f64-vec-ref mf6 0) ninf) "w5 6ch finite overflow hid a genuine -inf behind NaN")
+                   (cons (f64= (f64-vec-ref mf6 1) big) "w5 6ch finite float mixdown overflowed")
+                   (cons (f64= (f64-vec-ref mf6 2) 0.35000000000000003) "w5 6ch ordinary float rounding changed")
+                   (cons (and (f64= (f64-vec-ref mb 63) 0.25) (f64= (f64-vec-ref mb 64) big))
+                         "w5 mixdown overflow in a later block disturbed its neighbour")
+                   (cons (f64= (f64-vec-ref mb 65) tiny) "w5 subnormal frame in a cold block lost its exact rounding")
+                   (cons (f64= (f64-vec-ref mb 129) nbig) "w5 mixdown overflow in the final partial block mismatch")
+                   (cons (f64= (f64-vec-ref ml 5) inf) "w5 linear genuine infinity did not propagate")
+                   (cons (and (f64= (f64-vec-ref mlb 198) 0.25) (f64= (f64-vec-ref mlb 201) 0.0))
+                         "w5 linear overflow in a later block mismatch")))))
 )
