@@ -189,7 +189,8 @@
 
 ;; Shrink weights scale by base size and saturate in the unsigned domain.
 (def- flex-weight ((items (ptr i64)) (off i64) (positive i64)) -> i64
-  (let ((factor i64 (call-leaf flex-factor items off positive)))
+  (let* ((pair i64 (ptr-load-i64 items (+ (bit-and off 0x3fffffffc) 3)))
+         (factor i64 (if (> positive 0) (sar (shl pair 32) 32) (sar pair 32))))
     (if (<= factor 0) (return 0))
     (if (> positive 0) (return factor))
     (let ((base i64 (ptr-load-i64 items (bit-and off 0x3fffffffc))))
@@ -211,48 +212,6 @@
         (if (or (u< rem add) (u>= rem sum))
           (progn (set! rem (- rem sum)) (set! q (+ q 1))))))
     (return q)))
-
-;; Add the item's share of rem to its base size, saturating. A share is at most 2^63, which only a negative one reaches.
-(def- flex-target ((items (ptr i64)) (off i64) (rem i64) (sum i64)) -> i64
-  (let ((d i64 (call-leaf flex-muldiv (if (> rem 0) rem (neg rem)) (call-leaf flex-weight items off rem) sum)))
-    (return (call-leaf sat-add (ptr-load-i64 items (bit-and off 0x3fffffffc)) (if (> rem 0) d (neg d))))))
-
-;; Replace the transient violation bits with final flags, or compact the survivors.
-;; Positive/negative clipping use bits 2/3; bit 1 marks slack for a zero-violation pass.
-(def- flex-finish ((flags (ptr u8 mut)) (indices (ptr u32 mut)) (un i64) (viol i64)) -> i64
-  (let ((k i64 0) (result i64 0) (freeze i64 (if (> viol 0) 4 8)) (lim i64 (bit-and un 0xffffffff)))
-    (while (u< k lim)
-      (let* ((i i64 (ptr-load-u32 indices k)) (f i64 (ptr-load-u8 flags i))
-             (slack i64 (bit-and f 2))
-             (final i64 (if (= viol 0) (+ slack 1) (if (= (bit-and f freeze) 0) 0 1))))
-        (ptr-put-u8! flags i final)
-        (if (= viol 0)
-          (set! result (bit-or result slack))
-          (if (= final 0)
-            (progn (ptr-put-u32! indices result i) (set! result (+ result 1))))))
-      (set! k (+ k 1)))
-    (return result)))
-
-;; Spend integer rounding remainder in index order, charging each full scan.
-(def- flex-round ((items (ptr i64)) (n i64) (space i64) (sizes (ptr i64 mut))
-                  (flags (ptr u8)) (work (ptr i64 mut))) -> i64
-  (let ((rem i64 space) (i i64 0) (lim i64 (bit-and n 0xffffffff)))
-    (while (u< i lim)
-      (set! rem (call-leaf sat-sub rem (ptr-load-i64 sizes i)))
-      (set! i (+ i 1)))
-    (while (!= rem 0)
-      (if (!= (call-leaf flex-charge work n) 0) (return -5))
-      (let ((start i64 rem) (d i64 (bit-or (sar rem 63) 1))
-            (bound i64 (if (> rem 0) 2 1)))
-        (set! i 0)
-        (while (and (< i n) (!= rem 0))
-          (if (= (ptr-load-u8 flags i) 3)
-            (let* ((idx i64 (bit-and i 0xffffffff)) (v i64 (ptr-load-i64 sizes idx)))
-              (if (!= v (ptr-load-i64 items (+ (shl idx 2) bound)))
-                (progn (ptr-put-i64! sizes idx (+ v d)) (set! rem (- rem d))))))
-          (set! i (+ i 1)))
-        (if (= rem start) (return 0)))))
-  (return 0))
 
 ;; Resolve main-axis grow/shrink against clamped bounds. `items`, `sizes`, `flags`,
 ;; and `indices` hold n entries (0..UINT32_MAX); `work` may be null. Keep the
@@ -277,7 +236,7 @@
           (if (or (= free 0) (<= (call-leaf flex-factor items off free) 0)
                   (<= (ptr-load-i64 items (+ off 2)) (ptr-load-i64 items (+ off 1))))
             (ptr-put-u8! flags i 1)
-            (progn (ptr-put-u32! indices (bit-and un 0xffffffff) i) (set! un (+ un 1)))))
+            (progn (ptr-put-u32! indices (bit-and un 0xffffffff) (bit-and i 0xffffffff)) (set! un (+ un 1)))))
         (set! i (+ i 1)))
       (while (and (< iter n) (> un 0))
         (if (!= (call-leaf flex-charge work un) 0) (return -5))
@@ -300,7 +259,8 @@
           (set! k 0)
           (while (u< k lim)
             (let* ((j i64 (ptr-load-u32 indices k)) (off i64 (shl j 2))
-                   (target i64 (call-leaf flex-target items off rem sum))
+                   (d i64 (call-leaf flex-muldiv (if (> rem 0) rem (neg rem)) (call-leaf flex-weight items off rem) sum))
+                   (target i64 (call-leaf sat-add (ptr-load-i64 items (bit-and off 0x3fffffffc)) (if (> rem 0) d (neg d))))
                    (mn i64 (ptr-load-i64 items (+ off 1))) (mx i64 (ptr-load-i64 items (+ off 2)))
                    (v i64 (call-leaf flex-cap target mn mx))
                    (d i64 (call-leaf sat-sub v target)))
@@ -309,9 +269,40 @@
                                           (if (if (> rem 0) (< v mx) (> v mn)) 2 0)))
               (set! viol (call-leaf sat-add viol d)))
             (set! k (+ k 1)))
-          (set! un (call-leaf flex-finish flags indices un viol))
+          ;; Replace the transient violation bits with final flags, or compact the survivors. Positive or
+          ;; negative clipping use bits 2 and 3; bit 1 marks slack for a zero-violation pass.
+          (let ((k i64 0) (result i64 0) (freeze i64 (if (> viol 0) 4 8)) (lim i64 (bit-and un 0xffffffff)))
+            (while (u< k lim)
+              (let* ((i i64 (ptr-load-u32 indices k)) (f i64 (ptr-load-u8 flags i))
+                     (slack i64 (bit-and f 2))
+                     (final i64 (if (= viol 0) (+ slack 1) (if (= (bit-and f freeze) 0) 0 1))))
+                (ptr-put-u8! flags i final)
+                (if (= viol 0)
+                  (set! result (bit-or result slack))
+                  (if (= final 0)
+                    (progn (ptr-put-u32! indices result i) (set! result (+ result 1))))))
+              (set! k (+ k 1)))
+            (set! un result))
           (if (= viol 0)
-            (if (= un 0) (return 0) (return (call-leaf flex-round items n space sizes flags work)))))
+            (if (= un 0) (return 0) (progn
+              ;; Spend the integer rounding remainder in index order, charging each full scan.
+              (let ((rem i64 space) (i i64 0) (lim i64 (bit-and n 0xffffffff)))
+                (while (u< i lim)
+                  (set! rem (call-leaf sat-sub rem (ptr-load-i64 sizes i)))
+                  (set! i (+ i 1)))
+                (while (!= rem 0)
+                  (if (!= (call-leaf flex-charge work n) 0) (return -5))
+                  (let ((start i64 rem) (d i64 (bit-or (sar rem 63) 1))
+                        (bound i64 (if (> rem 0) 2 1)))
+                    (set! i 0)
+                    (while (and (< i n) (!= rem 0))
+                      (if (= (ptr-load-u8 flags i) 3)
+                        (let* ((idx i64 (bit-and i 0xffffffff)) (v i64 (ptr-load-i64 sizes idx)))
+                          (if (!= v (ptr-load-i64 items (+ (shl idx 2) bound)))
+                            (progn (ptr-put-i64! sizes idx (+ v d)) (set! rem (- rem d))))))
+                      (set! i (+ i 1)))
+                    (if (= rem start) (return 0)))))
+              (return 0)))))
         (set! iter (+ iter 1))))
     (let ((k i64 0) (lim i64 (bit-and un 0xffffffff)))
       (while (u< k lim)
@@ -387,7 +378,7 @@
             (if (!= justify 0) (set! at (ptr-load-i64 pos b)))
             (set! used (+ used (+ size gap)))
             ;; Saturate past the coordinate limit, so that am_layout_s_place still sees the overflow.
-            (put-u32! slab (+ q 44) (if (u> at 0x3fffffff) 0x3fffffff at)))
+            (put-u32! slab (+ q 44) (bit-and (if (u> at 0x3fffffff) 0x3fffffff at) 0xffffffff)))
           ;; nodes-new clears the records, so a single line is already 0.
           (if (> mode 1) (put-u32! slab (+ a 20) (bit-and line 0xffffffff)))
           (set! q (+ q 144))
@@ -572,8 +563,8 @@
 ;;   12 whether the app renders rows, 13 the current list, -1 before the first, 14 number of nodes in the views
 ;;   15 number of roots that wait for their sizes, 16 next pass, 17 work left before its measuring pass, 18 before pass 0
 ;;   24 to 31 a list's window
-;; The scratch holds the records, 2,048 bytes for the properties of the view that is filled and later for the table of
-;; `request`, and then the free part.
+;; The scratch holds the records, 2,048 bytes for the properties of the view that is filled and later for the request table in
+;; `measure`, and then the free part.
 ;;
 ;; Everything from here on is a slab offset, which each access checks against the slab, unless a comment says address. An
 ;; address may have a tag in its top byte, as on Android, so its sign means nothing: compare addresses unsigned. Wasm
@@ -601,69 +592,34 @@
     (if (and (= (sizeof Word) 8) (>= n 48))
       (progn
         (slice-sub to slab p n)
-        (while (u<= i (- (len to) 48))
-          (put-u64! to i 0)
-          (put-u64! to (+ i 8) 0)
-          (put-u64! to (+ i 16) 0)
-          (put-u64! to (+ i 24) 0)
-          (put-u64! to (+ i 32) 0)
-          (put-u64! to (+ i 40) 0)
-          (set! i (+ i 48)))))
+        (while (u<= i (- (len to) 32))
+          (slice-sub c to i 32)
+          (put-u64! c 0 0)
+          (put-u64! c 8 0)
+          (put-u64! c 16 0)
+          (put-u64! c 24 0)
+          (set! i (+ i 32)))))
     (while (< i n)
       (put-u64! slab (+ p i) 0)
       (set! i (+ i 8))))
   (return))
 
-;; Copy n bytes to a disjoint place.
+;; Copy n bytes to a disjoint place. The last word of a long copy covers its tail.
 (def- copy ((slab (slice u8 mut)) (to i64) (from i64) (n i64)) -> void
   (let ((i i64 0))
     (if (and (= (sizeof Word) 8) (>= n 8))
       (progn
         (slice-sub in slab from n)
         (slice-sub out slab to n)
-        (while (u<= i (- (len in) 8))
+        (while (u< i (- (len in) 8))
           (put-u64! out i (load-u64 in i))
-          (set! i (+ i 8)))))
-    (if (and (= (sizeof Word) 8) (<= (+ i 4) n))
-      (progn
-        (put-u32! slab (+ to i) (load-u32 slab (+ from i)))
-        (set! i (+ i 4))))
+          (set! i (+ i 8)))
+        (put-u64! out (- n 8) (load-u64 in (- n 8)))
+        (set! i n)))
     (while (< i n)
       (put! slab (+ to i) (at slab (+ from i)))
       (set! i (+ i 1))))
   (return))
-
-;; Add the text at slab offset `from` to the batch unless an equal one is there. A full batch leaves the request to the
-;; next round. The app counts the requests and the used bytes of the AMMQ buffer. An open-addressed table of 1,024 u16
-;; request numbers finds an equal request in O(1). It takes the 2,048 bytes of the property list, which only `fill` uses.
-;; The low ten bits of the hash pick the first slot, and the bits above them the odd number of slots from one probe to the
-;; next. So the probes reach every slot, and texts that share a first slot go separate ways after it.
-(def- request ((slab (slice u8 mut)) (job (ptr i64 mut)) (h i64) (k0 i64) (k1 i64) (from i64)) -> i64
-  (if (< (len slab) (sizeof AmApp)) (return -1))
-  (let* ((base i64 (field-get AmApp slab slab 0)) (queue i64 (- (field-get AmApp mmq_buf slab 0) base))
-         (used i64 (field-get AmApp mmq_len slab 0)) (count i64 (field-get AmApp mreq_count slab 0))
-         (table i64 (- (- (ptr-load-i64 job 3) base) 2048)) (slot i64 table) (i i64 h) (n i64 1)
-         (e i64 (+ (offsetof AmApp mreqs) (* 40 count))) (end i64 (+ (+ used 20) (shr k1 48))))
-    (ptr-put-i64! job 7 1)
-    (if (= count 0) (call-leaf zero slab table 2048))
-    (while (!= n 0)
-      (set! slot (+ table (shl (bit-and i 1023) 1)))
-      (set! n (load-u16 slab slot))
-      (if (and (!= n 0) (!= (call-leaf entry-same slab (+ (- (offsetof AmApp mreqs) 40) (* 40 n)) queue h k0 k1 from) 0))
-        (return 0))
-      (set! i (+ i (bit-or 1 (shr h 10)))))
-    (if (or (>= count 512) (< (field-get AmSlabConfig mmq_buf_bytes slab (offsetof AmApp cfg)) end)) (return 0))
-    (field-put! AmApp mmq_len slab 0 (bit-and end 0xffffffff))
-    (field-put! AmApp mreq_count slab 0 (bit-and (+ count 1) 0xffffffff))
-    (put-u16! slab slot (bit-and (+ count 1) 0xffff))
-    ;; An AMMQ record starts like the entry and ends with the text. Offset 16 is written first, and the key covers it.
-    (call-leaf pair (+ (+ e base) 16) (shl (+ used 20) 32) h)
-    (call-leaf pair (+ (+ e base) 4) k0 k1)
-    (put-u32! slab e (bit-and (+ (field-get AmTurn next_req_id slab (offsetof AmApp turn)) count) 0xffffffff))
-    (set! queue (+ queue used))
-    (call-leaf copy slab queue e 20)
-    (call-leaf copy slab (+ queue 20) from (shr k1 48))
-    (return 0)))
 
 ;; Measure the text with its record at r and its tree node at q in the width that a measuring pass leaves it: any in pass
 ;; 0, and in pass 2 the content width. A single line that already fits keeps its height. Store the height, and in pass 0
@@ -683,24 +639,39 @@
     (let* ((k0 i64 (load-u64 rec 40))
            (k1 i64 (bit-or limit (shl (load-u32 rec 28) 32))))
       (let-mv ((e i64) (h i64)) (call-leaf entry-find slab k0 k1 from)
-        (if (<= e 0) (return (call-leaf request slab job h k0 k1 from)))
+        (if (<= e 0) (progn
+          ;; Add the text at slab offset `from` to the batch unless an equal one is there. A full batch leaves the request to the
+          ;; next round. The app counts the requests and the used bytes of the AMMQ buffer. An open-addressed table of 1,024 u16
+          ;; request numbers finds an equal request in O(1). It takes the 2,048 bytes of the property list, which only `fill` uses.
+          ;; The low ten bits of the hash pick the first slot, and the bits above them the odd number of slots from one probe to the
+          ;; next. So the probes reach every slot, and texts that share a first slot go separate ways after it.
+          (let* ((base i64 (field-get AmApp slab slab 0)) (queue i64 (- (field-get AmApp mmq_buf slab 0) base))
+                 (used i64 (load-u64 slab (offsetof AmApp mreq_count))) (count i64 (bit-and used 0xffffffff)) (used i64 (shr used 32))
+                 (table i64 (- (- (ptr-load-i64 job 3) base) 2048)) (slot i64 table) (i i64 h) (n i64 1)
+                 (e i64 (+ (offsetof AmApp mreqs) (* 40 count))) (end i64 (+ (+ used 20) (shr k1 48))))
+            (ptr-put-i64! job 7 1)
+            (if (= count 0) (call-leaf zero slab table 2048))
+            (while (!= n 0)
+              (set! slot (+ table (shl (bit-and i 1023) 1)))
+              (set! n (load-u16 slab slot))
+              (if (and (!= n 0) (!= (call-leaf entry-same slab (+ (- (offsetof AmApp mreqs) 40) (* 40 n)) queue h k0 k1 from) 0))
+                (return 0))
+              (set! i (+ i (bit-or 1 (shr h 10)))))
+            (if (or (>= count 512) (< (field-get AmSlabConfig mmq_buf_bytes slab (offsetof AmApp cfg)) end)) (return 0))
+            (put-u64! slab (offsetof AmApp mreq_count) (bit-or (+ count 1) (shl end 32)))
+            (put-u16! slab slot (bit-and (+ count 1) 0xffff))
+            ;; An AMMQ record starts like the entry and ends with the text. Offset 16 is written first, and the key covers it.
+            (call-leaf pair (+ (+ e base) 16) (shl (+ used 20) 32) h)
+            (call-leaf pair (+ (+ e base) 4) k0 k1)
+            (put-u32! slab e (bit-and (+ (field-get AmTurn next_req_id slab (offsetof AmApp turn)) count) 0xffffffff))
+            (set! queue (+ queue used))
+            (call-leaf copy slab queue e 20)
+            (call-leaf copy slab (+ queue 20) from (shr k1 48))
+            (return 0))))
         (put-u32! slab (+ (offsetof AmApp stats) 24) (bit-and (+ (load-u32 slab (+ (offsetof AmApp stats) 24)) 1) 0xffffffff))
         (set! e (load-u64 slab (+ e 32)))
-        (if (= pass 0) (put-u32! rec 12 (bit-and e 0xffffffff)))
-        (put-u32! rec 16 (shr e 32))
+        (if (= pass 0) (put-u64! rec 12 e) (put-u32! rec 16 (bit-and (shr e 32) 0xffffffff)))
         (return 0)))))
-
-;; Lend the free scratch to am_layout_s_flex: the 32-byte flex items, sizes, offsets, indices and flags of one stack, 53
-;; bytes per child.
-(def- stack ((slab (slice u8 mut)) (job (ptr i64)) (work (ptr i64 mut)) (tmp (ptr i64 mut)) (q i64) (r i64) (n i64)
-             (inner i64) (gap i64) (justify i64) (mode i64)) -> i64
-  (if (> (* n 53) (ptr-load-i64 job 4)) (return -7))
-  (let-mv ((sizes (ptr i64 mut)) (pos (ptr i64 mut)))
-    (call-leaf longs (+ (ptr-addr tmp) (* n 32)) (+ (ptr-addr tmp) (* n 40)))
-    (let-mv ((indices (ptr u32 mut)) (flags (ptr u8 mut)))
-      (call-leaf ptrs (+ (ptr-addr tmp) (* n 48)) (+ (ptr-addr tmp) (* n 52)))
-      (return (call-leaf am_layout_s_flex slab (field-get AmApp slab slab 0) q r n tmp sizes pos indices flags work
-                         inner gap justify mode)))))
 
 ;; Place the children of the node at q with its record at r in pass 1 (widths) or 3 (heights and positions). Returns 0, an
 ;; error, or the index of a misplaced child, which fails the layout only after its subtree, so an earlier work error in
@@ -710,7 +681,7 @@
   (if (or (< (len slab) (sizeof AmApp)) (< r 0) (> r (- (len slab) 48)) (< q 0) (> q (- (len slab) 144))) (return -1))
   (slice-sub rec slab r 48)
   (slice-sub nd slab q 144)
-  (let* ((s i64 (load-u32 rec 0)) (first i64 (load-u32 nd 16)) (n i64 (load-u32 nd 20))
+  (let* ((s i64 (load-u32 rec 0)) (first i64 (load-u64 nd 16)) (n i64 (shr first 32)) (first i64 (bit-and first 0xffffffff))
          (kind i64 (at rec 36))
          (cq i64 (+ (ptr-load-i64 job 0) (* first 144))) (cr i64 (+ (ptr-load-i64 job 1) (* first 48)))
          (column i64 (if (= kind 1) 1 0)) (rc i64 0) (lines i64 0) (wrap i64 0))
@@ -728,8 +699,15 @@
         (set! wrap (bit-and (shr bits 24) 3)))
       ;; Rows (2) resolve their main axis in pass 1, and columns (1) in pass 3.
       (if (= (* 2 kind) (- 5 pass))
-        (set! rc (call-leaf stack slab job work tmp cq cr n (if (= column 0) w h) gap (bit-and (shr bits 8) 255)
-                            (+ column (* 2 wrap))))
+        (progn
+          ;; The free scratch holds 32-byte flex items, sizes, offsets, indices and flags: 53 bytes per child.
+          (if (> (* n 53) (ptr-load-i64 job 4)) (return -7))
+          (let-mv ((sizes (ptr i64 mut)) (pos (ptr i64 mut)))
+            (call-leaf longs (+ (ptr-addr tmp) (* n 32)) (+ (ptr-addr tmp) (* n 40)))
+            (let-mv ((indices (ptr u32 mut)) (flags (ptr u8 mut)))
+              (call-leaf ptrs (+ (ptr-addr tmp) (* n 48)) (+ (ptr-addr tmp) (* n 52)))
+              (set! rc (call-leaf am_layout_s_flex slab (field-get AmApp slab slab 0) cq cr n tmp sizes pos indices flags work
+                                  (if (= column 0) w h) gap (bit-and (shr bits 8) 255) (+ column (* 2 wrap)))))))
         (if (= pass 1) (set! rc (call-leaf am_layout_s_widths slab cq cr n w (bit-and bits 255)))))
       (if (or (!= rc 0) (= pass 1)) (return rc))
       (if (!= wrap 0)
@@ -765,9 +743,8 @@
     (if (= kind 10) (set! size (- 816 (* 160 pass))))
     (set! size (call-leaf am_layout_s_size slab (load-u32 ar 0) pass size))
     (if (< size 0) (return size))
-    (put-u32! ar 4 (shr size 32))
+    (put-u64! ar 4 (bit-or (shl size 32) (shr size 32)))
     (set! size (bit-and size 0xffffffff))
-    (put-u32! ar 8 size)
     (if (= p 0) (return 0))
     (slice-sub pr slab p 48)
     (let ((k i64 (at pr 36)) (first i64 (bit-and kids 0xffffffff)) (sum i64 (load-u32 pr 4)) (most i64 0)
@@ -787,7 +764,7 @@
              (if (!= line before)
                (progn (set! sum (+ sum (+ most (if (= before 0) 0 gap)))) (set! most 0)))
              (set! most (if (> size most) size most))
-             (put-u32! pr 8 most)
+             (put-u32! pr 8 (bit-and most 0xffffffff))
              (if (= (+ i 1) (+ first (shr kids 32)))
                (set! sum (+ sum (+ most (if (= line 0) 0 gap)))))))))
       (put-u32! pr 4 (bit-and sum 0xffffffff))
@@ -834,22 +811,18 @@
       (set! rec (+ rec 48)))
     (return first)))
 
-;; Take n bytes at the back of the tree buffer, rounded up to words. Returns their offset in it, or -8.
-(def- back-new ((slab (slice u8 mut)) (job (ptr i64)) (n i64)) -> i64
-  (slice-sub tree slab (ptr-load-i64 job 2) 64)
-  (let* ((back i64 (+ (load-u32 tree 24) (bit-and (+ n 7) -8))) (off i64 (- (load-u32 tree 28) back)))
-    (if (> (+ 64 (* (load-u32 tree 4) 144)) off) (return -8))
-    (put-u32! tree 24 (bit-and back 0xffffffff))
-    (return off)))
-
-;; Append a copy of the n bytes at slab offset `from` to the back of the tree buffer. Returns its offset and length as
-;; AmTProp has them, 0 for an empty string, or -8.
-(def- text-new ((slab (slice u8 mut)) (job (ptr i64)) (from i64) (n i64)) -> i64
-  (if (= n 0) (return 0))
-  (let ((off i64 (call-leaf back-new slab job n)))
-    (if (< off 0) (return off))
-    (call-leaf copy slab (+ (ptr-load-i64 job 2) off) from n)
-    (return (bit-or off (shl n 32)))))
+;; Take n bytes at the back of the tree buffer, rounded up to words, and return their offset in it, or -8. With a
+;; nonnegative `from`, copy the n bytes there instead and return offset and length as AmTProp has them, 0 if empty.
+(def- back-new ((slab (slice u8 mut)) (job (ptr i64)) (from i64) (n i64)) -> i64
+  (if (and (= n 0) (>= from 0)) (return 0))
+  (let ((at i64 (ptr-load-i64 job 2)))
+    (slice-sub tree slab at 64)
+    (let* ((back i64 (+ (load-u32 tree 24) (bit-and (+ n 7) -8))) (off i64 (- (load-u32 tree 28) back)))
+      (if (> (+ 64 (* (load-u32 tree 4) 144)) off) (return -8))
+      (put-u32! tree 24 (bit-and back 0xffffffff))
+      (if (< from 0) (return off))
+      (call-leaf copy slab (+ at off) from n)
+      (return (bit-or off (shl n 32))))))
 
 ;; Fill node i, whose record is at r, from its view, which waits in the record at +40. Lists and native views may not be in
 ;; a row. Returns 0 or an error.
@@ -900,7 +873,7 @@
       (put-u64! nd 128 (load-u64 vn 48))
       (put-u32! nd 136 (load-u32 vn 56))
       (put-u32! rec 0 (bit-and (+ v 64) 0xffffffff))
-      (put-u32! rec 36 kind)
+      (put-u32! rec 36 (bit-and kind 255))
       (put-u64! rec 40 0xe001900000)
       ;; `own` is the next property to add, and `then` the one after it.
       (if (= kind 6)
@@ -941,7 +914,7 @@
                       (if (and (= id 108) (!= n 0))
                         (let ((j i64 (+ s n)))
                           ;; A native view needs no text size. Its place shows below that the view has a kind.
-                          (put-u32! rec 44 kind)
+                          (put-u32! rec 44 (bit-and kind 255))
                           ;; From dash to z, without slash (47), the bytes from : to ^, and backquote (96).
                           (while (> j s)
                             (let ((c i64 (at slab (+ j 7))))
@@ -963,7 +936,7 @@
         (set! p (+ p 16)))
       (if (and (= kind 12) (!= (load-u32 rec 44) 12)) (return -1))
       (set! end to)
-      (set! out (call-leaf back-new slab job (+ (- end list) binds)))
+      (set! out (call-leaf back-new slab job -1 (+ (- end list) binds)))
       (if (< out 0) (return out))
       (put-u64! nd 24 (bit-or out (bit-or (shl (- end list) 28) (shl binds 45))))
       (set! to (+ tree out))
@@ -974,7 +947,7 @@
                (id i64 (bit-and a 65535)))
           (if (!= b 0)
             (progn
-              (set! b (call-leaf text-new slab job (bit-and b 0xffffffff) (shr b 32)))
+              (set! b (call-leaf back-new slab job (bit-and b 0xffffffff) (shr b 32)))
               (if (< b 0) (return b))))
           ;; 64-bit code first drops the ids below 64 that are none of these.
           (if (or (= (sizeof Word) 4) (> id 63) (!= (bit-and (shr 0x24018 (bit-and id 63)) 1) 0))
@@ -982,7 +955,7 @@
               (if (and (= (load-u32 slab (+ r 12)) 0) (= id 17)) (put-u32! rec 12 (bit-and (- to tree) 0xffffffff)))
               (if (> id 101) (set! more 0))
               (if (!= more 0)
-                (cond ((= id 3) (put-u32! rec 44 (shr a 32)))
+                (cond ((= id 3) (put-u32! rec 44 (bit-and (shr a 32) 0xffffffff)))
                       ((= id 4) (put-u16! rec 42 (bit-and (shr a 32) 65535)))
                       ((= id 14) (put-u16! rec 28 (bit-and (shr a 32) 65535)))
                       ((= id 100) (set! text b))
@@ -997,9 +970,9 @@
         (progn
           (set! kids (call-leaf nodes-new slab job (+ i 1) count (field-get AmVNodeObj children vn 0)))
           (if (< kids 0) (return kids))
-          (put-u64! nd 16 (bit-or kids (shl count 32)))))
+          (set! kids (bit-or kids (shl count 32))) (put-u64! nd 16 kids)))
       (if (u> (- kind 4) 2)
-        (if (= (sizeof Word) 8) (put-u64! rec 24 (bit-or kids (shl count 32))))
+        (if (= (sizeof Word) 8) (put-u64! rec 24 kids))
         (progn
           (if (and (= text 0) (= kind 6)) (set! text hint))
           (put-u32! rec 24 (bit-and text 0xffffffff))
@@ -1007,11 +980,11 @@
           ;; Only the sweep uses the chain of texts, and it skips the children that a forged text can have.
           (if (= (sizeof Word) 8)
             (let ((last i64 (ptr-load-i64 job 9)))
-              (if (!= count 0) (ptr-put-i64! job 11 1))
-              (if (= last 0) (ptr-put-i64! job 8 (+ i 1))
+              (set! i (+ i 1)) (if (!= count 0) (ptr-put-i64! job 11 1))
+              (if (= last 0) (ptr-put-i64! job 8 i)
                 (let ((l i64 (+ (- (ptr-load-i64 job 1) 12) (* last 48))))
-                  (put-u32! slab l (bit-and (+ (load-u32 slab l) (shl (+ i 1) 8)) 0xffffffff))))
-              (ptr-put-i64! job 9 (+ i 1))))))
+                  (put-u32! slab l (bit-and (+ (load-u32 slab l) (shl i 8)) 0xffffffff))))
+              (ptr-put-i64! job 9 i)))))
       (return 0))))
 
 ;; One pass over the tree below `root` in pre-order. Pass -1 fills the nodes. A measuring pass (0 or 2) charges each
@@ -1020,9 +993,9 @@
 ;; root already has its position and size. Returns 0 or an error.
 (def- walk ((slab (slice u8 mut)) (job (ptr i64 mut)) (work (ptr i64 mut)) (tmp (ptr i64 mut)) (root i64) (pass i64)) -> i64
   (if (< (len slab) 48) (return -1))
-  (let ((recs i64 (ptr-load-i64 job 1)) (i i64 root) (stop i64 -1) (rc i64 0))
+  (let ((nodes i64 (ptr-load-i64 job 0)) (recs i64 (ptr-load-i64 job 1)) (i i64 root) (stop i64 -1) (rc i64 0))
     (while (>= i 0)
-      (let ((r i64 (+ recs (* i 48))) (q i64 (+ (ptr-load-i64 job 0) (* i 144))))
+      (let ((r i64 (+ recs (* i 48))) (q i64 (+ nodes (* i 144))))
         (if (< pass 0) (set! rc (call-leaf fill slab job work i r)))
         (if (u> r (- (len slab) 48)) (return -1))
         (let ((kids i64 (load-u64 slab (+ q 16))))
@@ -1043,7 +1016,7 @@
                 (let ((a i64 (+ recs (* from 48))))
                   (if (u> a (- (len slab) 48)) (return -1))
                   (let* ((up i64 (- (load-u32 slab (+ a 32)) 1)) (p i64 (if (= from root) 0 (+ recs (* up 48)))))
-                    (set! kids (load-u64 slab (+ (+ (ptr-load-i64 job 0) (* up 144)) 16)))
+                    (set! kids (load-u64 slab (+ (+ nodes (* up 144)) 16)))
                     (if (= (bit-or (bit-and pass 1) (ptr-load-i64 job 7)) 0)
                       (progn
                         (set! rc (call-leaf finish slab a p from pass kids))
@@ -1061,15 +1034,19 @@
 ;; after a failure: then the caller restores the work and walks, because the order decides which error comes first.
 (def- sweep ((slab (slice u8 mut)) (job (ptr i64 mut)) (work (ptr i64 mut)) (tmp (ptr i64 mut)) (lo i64) (high i64)
              (pass i64)) -> i64
+  ;; Only 64-bit code sweeps; the guard lets Wasm32 drop the body it never calls.
+  (if (!= (sizeof Word) 8) (return 1))
   (if (< (len slab) (sizeof AmApp)) (return 1))
   (let ((nodes i64 (ptr-load-i64 job 0)) (recs i64 (ptr-load-i64 job 1)) (rc i64 0))
     (if (!= (bit-and pass 1) 0)
       (let ((i i64 lo) (r i64 (+ recs (* lo 48))))
+        (set! nodes (+ nodes (* lo 144)))
         (while (and (< i high) (= rc 0))
           (if (u> r (- (len slab) 48)) (return 1))
           (let ((kind i64 (at slab (+ r 36))))
             (if (and (u> (- kind 4) 2) (or (!= (load-u32 slab (+ r 28)) 0) (and (= pass 3) (= kind 8))))
-              (set! rc (call-leaf arrange slab job work tmp r (+ nodes (* i 144)) pass))))
+              (set! rc (call-leaf arrange slab job work tmp r nodes pass))))
+          (set! nodes (+ nodes 144))
           (set! r (+ r 48))
           (set! i (+ i 1)))
         (return (if (= rc 0) 0 1))))
@@ -1098,9 +1075,8 @@
       (if (= rc 0) (return 0))
       ;; Forget the hits and requests, of which there were none before.
       (ptr-put-i64! job 7 0)
-      (put-u32! slab (+ (offsetof AmApp stats) 24) hits)
-      (field-put! AmApp mmq_len slab 0 24)
-      (field-put! AmApp mreq_count slab 0 0)))
+      (put-u32! slab (+ (offsetof AmApp stats) 24) (bit-and hits 0xffffffff))
+      (put-u64! slab (offsetof AmApp mreq_count) (shl 24 32))))
   (return 1))
 
 ;; Window a fixed-height list (TOUCH 4.2 steps 1-4): take a newer jump or keep the offset, clamp it, then add overscan
@@ -1144,16 +1120,15 @@
         (ptr-put-i64! job 31 (+ end down)))))
   (return 0))
 
-;; Add a root, or take row node i >= 0, and fill it from the view v. Then give it its place and size. Returns its index
-;; plus one, or an error.
+;; Add a root, or take row node i >= 0, and fill it from the view v. Then give it its place and size. Both callers
+;; have already checked that the slab holds an app. Returns its index plus one, or an error.
 (def- root-new ((slab (slice u8 mut)) (job (ptr i64 mut)) (work (ptr i64 mut)) (v i64) (row i64) (place i64)
                 (size i64)) -> i64
-  (if (< (len slab) (sizeof AmApp)) (return -1))
-  (let ((i i64 row) (rc i64 0))
+  (let ((i i64 row) (rc i64 0) (base i64 (field-get AmApp slab slab 0)))
     ;; The slab's address stands in for the place of a view that is only known here.
     (if (< i 0)
       (progn
-        (set! i (call-leaf nodes-new slab job 0 1 (field-get AmApp slab slab 0)))
+        (set! i (call-leaf nodes-new slab job 0 1 base))
         (ptr-put-i64! job 15 (+ (ptr-load-i64 job 15) 1))))
     (if (< i 0) (return i))
     (put-u64! slab (+ (+ (ptr-load-i64 job 1) (* i 48)) 40) v)
@@ -1180,9 +1155,9 @@
           ;; A list without an old node reads its own window, which is still zeros. Refuse a number that no node of the
           ;; committed tree or no scroll event of this turn has.
           ;; The committed tree, if there is one, is in the other one of the two buffers.
-          (let ((old i64 (- (- (+ (field-get Word bits slab (offsetof AmApp tree_buf))
+          (let* ((base i64 (field-get AmApp slab slab 0)) (old i64 (- (- (+ (field-get Word bits slab (offsetof AmApp tree_buf))
                                   (field-get Word bits slab (+ (offsetof AmApp tree_buf) (sizeof Word))))
-                               (* 2 (field-get AmApp slab slab 0)))
+                               (* 2 base))
                             (ptr-load-i64 job 2)))
                 (index i64 (bit-and v 0xffffffff)) (event i64 (shr v 32)) (total i64 (load-u32 lnd 68))
                 (over i64 (load-u32 lnd 76)) (velocity i64 0))
@@ -1208,8 +1183,9 @@
               (if (!= rows 0) (return rows))
               (set! old (ptr-load-i64 job 30))
               (ptr-put-i64! job 6 old)
-              (set! rows (- (ptr-load-i64 job 31) old))
-              (put-u64! lnd 80 (bit-or old (shl (ptr-load-i64 job 31) 32)))
+              (set! over (ptr-load-i64 job 31))
+              (set! rows (- over old))
+              (put-u64! lnd 80 (bit-or old (shl over 32)))
               (put-u32! lnd 92 (bit-and sample 0xffffffff))
               (put-u64! lnd 96 (bit-or (ptr-load-i64 job 26) (shl velocity 32)))
               (put-u64! slab (+ q 104) (ptr-load-i64 job 25))
@@ -1222,7 +1198,7 @@
               (if (!= rows 0)
                 (progn
                   (ptr-put-i64! job 15 (+ (ptr-load-i64 job 15) rows))
-                  (set! old (call-leaf nodes-new slab job (+ i 1) rows (field-get AmApp slab slab 0)))
+                  (set! old (call-leaf nodes-new slab job (+ i 1) rows base))
                   (if (< old 0) (return old))
                   (put-u64! slab (+ q 16) (bit-or old (shl rows 32)))))))
           ;; Put the row below the others, and mark it as one.
@@ -1236,13 +1212,14 @@
             (put! slab (+ p 33) 8)
             (ptr-put-i64! job 6 (+ row 1))))
         (if (< (ptr-load-i64 job 6) (load-u32 slab (+ q 84))) (return 2))))
-    (while (< i (- (ptr-load-i64 job 14) 1))
+    (set! nodes (ptr-load-i64 job 14))
+    (while (< i (- nodes 1))
       (set! i (+ i 1))
       (set! q (+ q 144))
       (if (u> q (- (len slab) 144)) (return -1))
       (if (= (at slab (+ q 32)) 9)
-        (progn (ptr-put-i64! job 13 i) (ptr-put-i64! job 5 (load-u32 slab (+ q 40))) (return 3)))))
-  (ptr-put-i64! job 13 (ptr-load-i64 job 14))
+        (progn (ptr-put-i64! job 13 i) (ptr-put-i64! job 5 (load-u32 slab (+ q 40))) (return 3))))
+    (ptr-put-i64! job 13 nodes))
   (return 0))
 
 ;; Run the remaining passes over the nodes from lo on: the views (lo = 0) or the list rows, whose parents precede lo. Each
@@ -1253,11 +1230,11 @@
   (let-mv ((tmp (ptr i64 mut)) (z (ptr i64 mut))) (call-leaf longs (ptr-load-i64 job 3) (ptr-addr job))
     (let ((seen i64 -1) (rc i64 0))
       (while (< (ptr-load-i64 job 16) 4)
-        (let ((pass i64 (ptr-load-i64 job 16)) (go i64 1) (i i64 lo) (k i64 0))
-          (if (= (bit-and pass 1) 0) (ptr-put-i64! job 17 (ptr-load-i64 work 0)))
-          (if (and (= (sizeof Word) 8) (= pass 0)) (ptr-put-i64! job 18 (ptr-load-i64 work 0)))
+        (let ((pass i64 (ptr-load-i64 job 16)) (go i64 1) (i i64 lo) (k i64 0) (left i64 (ptr-load-i64 work 0)))
+          (if (= (bit-and pass 1) 0) (ptr-put-i64! job 17 left))
+          (if (and (= (sizeof Word) 8) (= pass 0)) (ptr-put-i64! job 18 left))
           (if (and (= (sizeof Word) 8) (< seen 0) (= (ptr-load-i64 job 11) 0))
-            (let ((mark i64 (ptr-load-i64 work 0)))
+            (let ((mark i64 left))
               (set! go (call-leaf sweep slab job work tmp lo (load-u32 slab (+ (ptr-load-i64 job 2) 4)) pass))
               (if (!= go 0)
                 (progn
@@ -1273,7 +1250,7 @@
               (progn
                 (set! rc (call-leaf walk slab job work tmp i pass))
                 (if (!= rc 0)
-                  (progn (if (>= seen 0) (put-u32! slab (+ (offsetof AmApp stats) 24) seen))
+                  (progn (if (>= seen 0) (put-u32! slab (+ (offsetof AmApp stats) 24) (bit-and seen 0xffffffff)))
                          (return rc)))
                 (set! k (+ k 1))))
             (set! i (+ i 1)))
@@ -1290,8 +1267,7 @@
   (if (!= (field-get AmApp mcache_count slab 0) 0)
     (call-leaf zero slab (- (field-get AmApp mcache slab 0) (field-get AmApp slab slab 0))
                (* 40 (+ (field-get AmApp mcache_mask slab 0) 1))))
-  (field-put! AmApp mcache_pool_used slab 0 0)
-  (field-put! AmApp mcache_count slab 0 0)
+  (put-u64! slab (offsetof AmApp mcache_pool_used) 0)
   (field-put! AmApp mcache_env_gen slab 0 (bit-and gen 0xffffffff))
   (return 0))
 
@@ -1303,14 +1279,13 @@
   (let ((n i64 (shr k1 48)) (base i64 (field-get AmApp slab slab 0)))
     ;; The second round either has room or fails, because the first one set the flag.
     (while (>= n 0)
-      (let ((used i64 (field-get AmApp mcache_pool_used slab 0)) (count i64 (field-get AmApp mcache_count slab 0)))
+      (let* ((used i64 (load-u64 slab (offsetof AmApp mcache_pool_used))) (count i64 (shr used 32)) (used i64 (bit-and used 0xffffffff)))
         (let-mv ((e i64) (hash i64)) (call-leaf entry-find slab k0 k1 from)
           (if (> e 0) (return 0))
           (if (and (<= (+ used n) (field-get AmSlabConfig mcache_pool_bytes slab (offsetof AmApp cfg)))
                    (> (field-get AmSlabConfig mcache_max_entries slab (offsetof AmApp cfg)) count))
             (progn
-              (field-put! AmApp mcache_count slab 0 (+ count 1))
-              (field-put! AmApp mcache_pool_used slab 0 (+ used n))
+              (put-u64! slab (offsetof AmApp mcache_pool_used) (bit-or (+ used n) (shl (+ count 1) 32)))
               (set! e (- base e))
               ;; Each pair covers the second word of the one before.
               (call-leaf pair (+ e 24) hash (bit-or w (shl h 32)))
@@ -1331,14 +1306,15 @@
 ;; or an error.
 (def- start ((slab (slice u8 mut)) (job (ptr i64 mut)) (work (ptr i64 mut)) (render i64)) -> i64
   (if (< (len slab) (sizeof AmApp)) (return -1))
-  (let* ((base i64 (field-get AmApp slab slab 0)) (w i64 (field-get AmTurn w slab (offsetof AmApp turn)))
-         (h i64 (field-get AmTurn h slab (offsetof AmApp turn)))
-         (y i64 (field-get AmTurn safe_top slab (offsetof AmApp turn)))
-         (low i64 (field-get AmTurn safe_bot slab (offsetof AmApp turn)))
-         (x i64 (field-get AmTurn safe_left slab (offsetof AmApp turn)))
-         (right i64 (field-get AmTurn safe_right slab (offsetof AmApp turn)))
-         (keys i64 (field-get AmTurn keyboard_bot slab (offsetof AmApp turn))) (sides i64 (bit-or x (bit-or right keys)))
-         (gen i64 (field-get AmTurn measure_env_gen slab (offsetof AmApp turn)))
+  (slice-sub turn slab (offsetof AmApp turn) (sizeof AmTurn))
+  (let* ((base i64 (field-get AmApp slab slab 0)) (w i64 (field-get AmTurn w turn 0))
+         (h i64 (field-get AmTurn h turn 0))
+         (y i64 (field-get AmTurn safe_top turn 0))
+         (low i64 (field-get AmTurn safe_bot turn 0))
+         (x i64 (field-get AmTurn safe_left turn 0))
+         (right i64 (field-get AmTurn safe_right turn 0))
+         (keys i64 (field-get AmTurn keyboard_bot turn 0)) (sides i64 (bit-or x (bit-or right keys)))
+         (gen i64 (field-get AmTurn measure_env_gen turn 0))
          (profile i64 (field-get AmApp profile slab 0))
          (cap i64 (bit-and (field-get AmSlabConfig tree_snapshot_bytes slab (offsetof AmApp cfg)) 0xfffffff8))
          ;; A record for each node that fits, 48 * ((cap - 64) / 144), and the property list. The factor is 2^33 / 9,
@@ -1349,14 +1325,14 @@
          (tree i64 (if (= (field-get AmApp tree_active slab 0) 0)
                        (field-get Word bits slab (+ (offsetof AmApp tree_buf) (sizeof Word)))
                      (field-get Word bits slab (offsetof AmApp tree_buf))))
-         (i i64 (- tree base)) (view i64 (field-get AmTurn view_root slab (offsetof AmApp turn))) (v i64 view) (p i64 0)
+         (i i64 (- tree base)) (view i64 (field-get AmTurn view_root turn 0)) (v i64 view) (p i64 0)
          (end i64 0) (table i64 0))
     ;; Lengths up to 2^29 - 1, and a scale from 16 to 128.
-    (if (or (u> (- (field-get AmTurn scale slab (offsetof AmApp turn)) 16) 112)
+    (if (or (u> (- (field-get AmTurn scale turn 0) 16) 112)
             (u> (bit-or w (bit-or h (bit-or y (bit-or low sides)))) 536870911)) (return -1))
-    (field-put! AmArena used slab (offsetof AmApp frame) (field-get AmTurn frame_mark slab (offsetof AmApp turn)))
-    (field-put! AmExecCtx fuel slab (offsetof AmApp ctx) (field-get AmTurn fuel_mark slab (offsetof AmApp turn)))
-    (ptr-put-i64! work 0 (field-get AmTurn work_mark slab (offsetof AmApp turn)))
+    (field-put! AmArena used slab (offsetof AmApp frame) (field-get AmTurn frame_mark turn 0))
+    (field-put! AmExecCtx fuel slab (offsetof AmApp ctx) (field-get AmTurn fuel_mark turn 0))
+    (ptr-put-i64! work 0 (field-get AmTurn work_mark turn 0))
     (if (!= (field-get AmApp mcache_env_gen slab 0) gen) (call-leaf am_layout_s_flush slab gen))
     (ptr-put-i64! job 0 (+ i 64))
     (ptr-put-i64! job 1 (- scratch base))
@@ -1365,7 +1341,6 @@
     (ptr-put-i64! job 4 room)
     (ptr-put-i64! job 12 render)
     (ptr-put-i64! job 13 -1)
-    (field-put! AmApp mmq_len slab 0 24)
     ;; The header: "AMTS", the capacity, then the measuring environment, viewport, top and bottom areas and scale.
     (call-leaf zero slab i 64)
     (call-leaf pair tree 0x53544d41 0)
@@ -1376,7 +1351,7 @@
     ;; The side areas and the keyboard, with the profiles that have them.
     (if (or (= profile 1) (and (= profile 2) (!= sides 0)))
       (progn
-        (set! i (call-leaf back-new slab job 16))
+        (set! i (call-leaf back-new slab job -1 16))
         (if (< i 0) (return i))
         (call-leaf pair (+ tree 56) i 0)
         (call-leaf pair (+ tree i) (bit-or x (shl right 32)) keys)
@@ -1407,7 +1382,7 @@
         (if (< i 0) (return i))))
     (if (> end 0)
       (progn
-        (set! table (call-leaf back-new slab job (* 2 end)))
+        (set! table (call-leaf back-new slab job -1 (* 2 end)))
         (if (< table 0) (return table))))
     (call-leaf pair (+ tree 8) (shl i 32) (bit-or (shr end 3) (shl table 32)))
     (set! table (+ table tree))
@@ -1430,7 +1405,7 @@
           (while (u< j y)
             (if (= (bit-and (call-leaf word j) 0xffffffff) id) (return -13))
             (set! j (+ j 16)))
-          (set! title (call-leaf text-new slab job (+ title 8) n))
+          (set! title (call-leaf back-new slab job (+ title 8) n))
           (if (< title 0) (return title))
           (set! i (call-leaf root-new slab job work root -1 x (if (= kind 16) h low)))
           (if (< i 0) (return i))
@@ -1451,12 +1426,12 @@
   (let ((out i64 (if (< rc 0) rc 0)) (next i64 rc) (n i64 0) (queue i64 0))
     (if (= rc 1)
       (progn
-        (field-put! AmApp mreq_count slab 0 0)
+        ;; No requests yet, and the AMMQ buffer holds only its 24-byte header. `start` relies on this too.
+        (put-u64! slab (offsetof AmApp mreq_count) (shl 24 32))
         (if (and (= (field-get AmApp turn_state slab 0) 1)
                  (= (field-get AmTurn mcache_evicted slab (offsetof AmApp turn)) 0))
           (progn
             (ptr-put-i64! job 7 0)
-            (field-put! AmApp mmq_len slab 0 24)
             (ptr-put-i64! work 0 (ptr-load-i64 job 17)))
           (progn
             (call-leaf zero slab (offsetof AmApp ev_recs) 256)
@@ -1482,13 +1457,13 @@
                 (bit-and (+ (field-get AmTurn next_req_id slab (offsetof AmApp turn)) n) 0xffffffff))
     (put-u32! slab (+ (offsetof AmApp stats) 28) (bit-and (+ (load-u32 slab (+ (offsetof AmApp stats) 28)) n) 0xffffffff))
     (if (!= out 1)
-      (field-put! AmApp mmq_len slab 0 0)
+      (put-u64! slab (offsetof AmApp mreq_count) n)
       (let ((misses i64 (+ (field-get AmTurn measure_misses slab (offsetof AmApp turn)) n))
             (round i64 (shr (+ 2 (ptr-load-i64 job 16)) 1)))
         (if (> misses 4096) (return -14))
         (if (= n 0) (return -7))
-        (field-put! AmTurn measure_misses slab (offsetof AmApp turn) (bit-and misses 0xffffffff))
-        (field-put! AmTurn measure_round slab (offsetof AmApp turn) (bit-and round 0xffffffff))
+        (put-u64! slab (+ (offsetof AmApp turn) (offsetof AmTurn measure_round))
+                  (bit-or (bit-and round 0xffffffff) (shl misses 32)))
         (set! queue (field-get AmApp mmq_buf slab 0))
         (set! misses (field-get AmTurn token slab (offsetof AmApp turn)))
         (call-leaf pair queue (bit-or 0x1514d4d41 (shl round 48)) misses)
