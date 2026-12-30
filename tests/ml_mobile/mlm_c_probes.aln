@@ -54,51 +54,45 @@
           "    f(q, s, a, m, nb, out);"
           "}"))
 
-  ;; ampk_numerics.h with its functions made external, then the binary16 dot product, which the text leaf's ampk_tx_dot_f16
-  ;; computes and no C header declares. The system headers come first and keep their static functions. ampk_numerics.h has no
-  ;; static object, so only the linkage changes.
+  ;; The binary16 dot product, which the text leaf's ampk_tx_dot_f16 computes and no C header declares. Nothing
+  ;; imported the header inlines that this probe once made external, so it needs no production header at all.
   (def- math-lines () -> (list str)
-    (list "#include <float.h>"
-          "#include <stddef.h>"
+    (list "#include <stddef.h>"
           "#include <stdint.h>"
-          "#pragma GCC diagnostic ignored \"-Wattributes\""
-          "#define static"
-          "#define inline"
-          "#include \"ampk_numerics.h\""
-          "#undef static"
-          "#undef inline"
           "float ampk_tx_dot_f16(const uint8_t *w, const void *xs, int64_t n, float *tmp);"
           "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n) {"
           "    float tmp[12];"
           "    return ampk_tx_dot_f16(w, &x, (int64_t)n, tmp);"
           "}"))
 
-  ;; An entry on binary32 words for the four math leaves, the two leaves that ampk_numerics.h declares and the binary16 dot
-  ;; product of the math probe: Alien would convert a float to an f64, which quiets a signaling NaN. A different three
-  ;; (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als. No C header declares the leaves or the
-  ;; dot product, so this probe does.
+  ;; An entry on binary32 words for the four math leaves, the scalar binary16 decoder, the speech leaf's fmax and the
+  ;; binary16 dot product of the math probe: Alien would convert a float to an f64, which quiets a signaling NaN. The
+  ;; bit casts and a different three (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als,
+  ;; which every link of this probe already carries. No C header declares the leaves, so this probe does, in the
+  ;; widths their Alien-S definitions spell (mlm_abi_check.aln pins the binary16 decoder against its emitted header).
   (def- words-lines () -> (list str)
     (list "#include <stddef.h>"
-          "#include \"ampk_numerics.h\""
-          "float ampk_math_e10_log_f32(float), ampk_math_e10_log10_f32(float);"
-          "float ampk_math_e10_sqrt_f32(float), ampk_math_e10_exp_f32(float);"
-          "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n);"
+          "#include <stdint.h>"
+          "float ampk_math_e10_log_f32(float), ampk_math_e10_log10_f32(float), ampk_fmax(float, float);"
+          "float ampk_math_e10_sqrt_f32(float), ampk_math_e10_exp_f32(float), ampk_f16_to_f32(uint32_t);"
+          "float ampk_dot_f16_f32(const uint8_t *w, const float *x, size_t n), hx_bits_f32(uint32_t);"
+          "uint32_t hx_f32_bits(float);"
           "#define UNARY(NAME) \\"
           "    uint32_t hx_##NAME(uint32_t x) { \\"
-          "        return ampk_f32_bits(ampk_##NAME(ampk_bits_f32(x))); \\"
+          "        return hx_f32_bits(ampk_##NAME(hx_bits_f32(x))); \\"
           "    }"
           "UNARY(math_e10_log_f32)"
           "UNARY(math_e10_log10_f32)"
           "UNARY(math_e10_sqrt_f32)"
           "UNARY(math_e10_exp_f32)"
           "uint32_t hx_f16_to_f32(uint16_t h) {"
-          "    return ampk_f32_bits(ampk_f16_to_f32(h));"
+          "    return hx_f32_bits(ampk_f16_to_f32(h));"
           "}"
           "uint32_t hx_fmax(uint32_t a, uint32_t b) {"
-          "    return ampk_f32_bits(ampk_fmax(ampk_bits_f32(a), ampk_bits_f32(b)));"
+          "    return hx_f32_bits(ampk_fmax(hx_bits_f32(a), hx_bits_f32(b)));"
           "}"
           "uint32_t hx_dot_f16_f32(const uint8_t *w, const float *x, uint32_t n) {"
-          "    return ampk_f32_bits(ampk_dot_f16_f32(w, x, n));"
+          "    return hx_f32_bits(ampk_dot_f16_f32(w, x, n));"
           "}"))
 
   ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
@@ -170,7 +164,6 @@
           "extern \"C\" {"
           "#include <ampk.h>"
           "#include <ampk_kernels.h>"
-          "#include <ampk_numerics.h>"
           "#include <ampk_rt_internal.h>"
           "}"
           "#define CHECK(E) static_assert(WANT(E), #E);"

@@ -1,8 +1,16 @@
 ;;; tests/ml_mobile/harness/rt_numerics_scalar.als -- Bit-exact scalar binary16 conversion,
 ;;; comparison and Q4_K scale leaves for the test harnesses, holding the retired ampk_f32_to_f16,
-;;; ampk_fmin, ampk_relu and ampk_q4_k_decode_sc_m bodies from ext/ml_mobile/include/ampk_numerics.h.
-;;; The shipped kernels unpack Q4_K scales inline, so only the MSL emulator needs that decoder.
-;;; Every float word crosses as its binary32 bits in an i64.
+;;; ampk_fmin, ampk_relu and ampk_q4_k_decode_sc_m bodies. The shipped kernels unpack Q4_K scales
+;;; inline, so only the MSL emulator needs that decoder. The bit casts below let the word entries and
+;;; the lowered shader cross a float as its binary32 word without any C header, signaling NaNs included.
+
+;; The binary32 word of a float, unchanged, so a signaling NaN keeps its payload.
+(def hx_f32_bits ((x f32)) -> u32
+  (return (f32->bits x)))
+
+;; The float of a binary32 word, unchanged.
+(def hx_bits_f32 ((u u32)) -> f32
+  (return (bits->f32 u)))
 
 ;; Binary32 bits to IEEE binary16 bits with round-to-nearest-even, canonical 0x7E00 for every NaN and
 ;; a preserved sign on underflow to zero, matching the retired C body branch for branch.

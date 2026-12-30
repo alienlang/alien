@@ -15,7 +15,7 @@
           quant-a8-32 quant-a8-256 dot-q8-0-a8-32 dot-q4-0-a8-32
           dot-q4-k-a8-256 dot-q6-k-a8-256 dot-f32
           dot8-f32v dot8-f32v-into! dot8-4row-into! reduce8-v reduce8-at dot-q8-u8v list->f32v-at mat->f32v mat-pack-checked! mat-pack-new)
-  ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
+  ;; Success status, shared with ext/ml_mobile/ampk.h (AMPK_OK).
   (def err-ok () -> i64 0)
   ;; Status of an input length that is not a multiple of the block size (AMPK_ERR_ARG).
   (def err-arg () -> i64 1)

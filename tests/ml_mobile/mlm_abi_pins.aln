@@ -11,11 +11,9 @@
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-rows step-facts
           shader-records pool-facts leaf-facts pool-wasm-facts core-facts)
 
-  ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The status
-  ;; codes are defined only in ampk.h and ampk_numerics.h includes ../ampk.h, so order names which header is first:
-  ;; "ampk.h" states every row, "ampk_numerics.h" the status rows. The ampk.h
-  ;; probe includes ampk_numerics.h directly as well as via ampk_kernels.h, while the ampk_numerics.h probe includes only
-  ;; ampk_numerics.h. The order "os" states the values and functions of the operating system that target
+  ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The order
+  ;; "ampk.h" states every row; the remaining C headers reach it through ampk_kernels.h, exactly as the C units do,
+  ;; so no probe includes one of them on its own. The order "os" states the values and functions of the operating system that target
   ;; names, "Linux", "Darwin" or "iOS", and "sdk" those of Metal and the Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
@@ -106,14 +104,15 @@
             (check "sizeof(futex_pool)" "futex" "pool-bytes") (check "sizeof(posix_pool)" posix "pool-bytes")
             (check "sizeof(pthread_mutex_t)" posix "mutex-bytes") (check "sizeof(pthread_cond_t)" "common" "cond-bytes"))))
 
-  ;; Status codes, defined only in ampk.h (ampk_numerics.h includes ../ampk.h).
+  ;; Status codes, defined only in ampk.h.
   (def- status-consts () -> (list str)
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
           "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))
 
-  ;; Kernel block sizes.
+  ;; Kernel block sizes that a C unit still spells. The Q8_0 block is Alien-S alone now, and the bit-exact
+  ;; kernel records hold its 34 bytes.
   (def- format-consts () -> (list str)
-    (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q8_0_BYTES 34 AMPK_Q4_0_BYTES 18"
+    (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q4_0_BYTES 18"
           "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
           "AMPK_Q6_K_HDR_BYTES 18 AMPK_Q6_K_Q_BYTES 192"))
 
@@ -321,8 +320,8 @@
     (list (FnTypes (list "ampk_zero_f32") "void (*)(float *, size_t)")))
 
   ;; The binary16 decoder of the same leaf, as its Alien-S definition spells it. Alien-S has no u16
-  ;; parameter, so the leaf takes a uint32_t where the C header declares a uint16_t, and its masks
-  ;; drop anything a caller left above the encoding. fn-rows pins the header side of that pair.
+  ;; parameter, so the leaf takes a uint32_t, and its masks drop anything a caller left above the encoding.
+  ;; No C unit calls it; the word entries of mlm_c_probes.aln declare this same width.
   (def- scalar-leaf-rows () -> (list Row)
     (cons (FnTypes (list "ampk_f16_to_f32") "float (*)(uint32_t)") (leaf-rows)))
 
@@ -535,8 +534,6 @@
           (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
           (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
           (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
-          (FnTypes (list "ampk_f16_to_f32") "float (*)(uint16_t)")
-          (FnTypes (list "ampk_fmax") "float (*)(float, float)")
           (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
           (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)")))
 
@@ -581,7 +578,6 @@
     (let* ((wasm (equal (probe-target p) "wasm32")) (w (if (or wasm (equal (probe-target p) "armv7")) 4 8))
            (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond
-        ((equal (probe-order p) "ampk_numerics.h") status)
         ((equal (probe-order p) "os") (os-rows (probe-target p)))
         ((equal (probe-order p) "sdk") (sdk-rows))
         (t
@@ -733,7 +729,6 @@
   ;; also include implementation files for their private ABI facts. The C++ consumer includes the ampk headers itself.
   (def- order-headers ((p Probe)) -> (list str)
     (cond
-      ((equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h"))
       ((equal (probe-order p) "sdk") (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h"))
       ((equal (probe-order p) "os")
        (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "time.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
@@ -743,7 +738,7 @@
                      ((equal (probe-target p) "Darwin") (list "sys/resource.h" "libproc.h"))
                      (t nil))))
       ((equal (probe-lang p) "c++") nil)
-      (t (append (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_rt_internal.h")
+      (t (append (list "ampk.h" "ampk_kernels.h" "ampk_rt_internal.h")
                  (if (equal (probe-target p) "wasm32") (list "ampk_wasm.c") nil)))))
 
   ;; The C types of the shader's scalar types.

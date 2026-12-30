@@ -27,23 +27,20 @@
            (cc (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/" arch "-linux-android29-clang")))
       (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
 
-  ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
-  ;; first. ampk_numerics.h includes ../ampk.h and the status codes are defined only in ampk.h;
-  ;; the ampk.h probe includes ampk_numerics.h directly as well as via ampk_kernels.h, while the ampk_numerics.h probe
-  ;; includes only ampk_numerics.h. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
+  ;; Every compiler run. Each C target compiles all rows with ampk.h first, reaching the remaining C headers
+  ;; through ampk_kernels.h as the C units do. A second order once restated the status rows alone, which this
+  ;; probe already states on every target. Apps include the headers from C++ too, so with cxx both C++
+  ;; compilers state the host rows.
   (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
                (make-job name cc (ap/make-probe target "c" order j)))))
       (append
-        (list (c "clang" cl "host" "ampk.h" jni) (c "clang" cl "host" "ampk_numerics.h" nil)
-              (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
+        (list (c "clang" cl "host" "ampk.h" jni) (c "gcc" gc "host" "ampk.h" jni)
               (c "clang" cl (car (tc/host-os-arch)) "os" nil) (c "gcc" gc (car (tc/host-os-arch)) "os" nil)
-              (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
-              (c "clang" cl "ios" "ampk.h" nil) (c "clang" cl "ios" "ampk_numerics.h" nil)
-              (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "macos" "ampk_numerics.h" nil)
-              (c "clang" cl "armv7" "ampk.h" nil)
-              (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
+              (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "ios" "ampk.h" nil)
+              (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "armv7" "ampk.h" nil)
+              (c "clang" wcl "wasm32" "ampk.h" nil))
         (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)
               (c "clang-android-a64" (android-clang "aarch64") "Android" "os" nil)
               (c "clang-android-x64" (android-clang "x86_64") "Android" "os" nil))
@@ -760,7 +757,7 @@
     (h/worker-job exe root (cat kind "-" c-target) (list (or cc "") tgt c-target) 1 1
       (cat "abi pins " (if (equal kind "model") "model leaves " "text leaf ") c-target ":")))
 
-  ;; Model layout probes and both include orders are independent compiler jobs.
+  ;; Model layout probes and the header probes are independent compiler jobs.
   (def check-specs ((exe str) (root str) (jni-dir str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-clang)) (wcl (tc/find-wasm-clang root)))
       (append

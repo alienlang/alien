@@ -1,4 +1,6 @@
-/* AMPK numerics: binary16 conversions, RNE and comparison helpers (Section 5; zero libm calls). */
+/* AMPK numerics for the remaining C tiers (Section 5; zero libm calls): the strict FP guards below, slice and
+ * visibility macros, quantized block sizes, and bit and load helpers. Only ampk_kernels.h includes it, for
+ * ampk_wasm.c, ampk_cpu.c, ampk_tier_i8mm.c and ampk_tier_wasm.c; no test does. */
 #ifndef AMPK_NUMERICS_H
 #define AMPK_NUMERICS_H
 #include <float.h>
@@ -36,7 +38,6 @@
 #endif
 #define AMPK_A8_32_BYTES 36u
 #define AMPK_A8_256_BYTES 276u
-#define AMPK_Q8_0_BYTES 34u
 #define AMPK_Q4_0_BYTES 18u
 #define AMPK_Q4_K_BYTES 144u
 #define AMPK_Q4_K_HDR_BYTES 16u
@@ -48,8 +49,4 @@ static inline uint32_t ampk_f32_bits(float f) { uint32_t u; AMPK_MEMCPY(&u, &f, 
 static inline float ampk_bits_f32(uint32_t u) { float f; AMPK_MEMCPY(&f, &u, 4); return f; }
 static inline uint16_t ampk_load_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
 static inline uint32_t ampk_load_u32(const uint8_t *p) { return (uint32_t)ampk_load_u16(p) | ((uint32_t)ampk_load_u16(p + 2) << 16); }
-/* Leaves of ampk_scalar_s.als and ampk_ops_speech_s.als, the second of which only the kernel
- * tests call. The loads and bit casts above stay inline, being one instruction each. */
-AMPK_INTERNAL float ampk_f16_to_f32(uint16_t h);
-AMPK_INTERNAL float ampk_fmax(float a, float b);
 #endif /* AMPK_NUMERICS_H */

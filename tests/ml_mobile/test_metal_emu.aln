@@ -383,13 +383,17 @@
                 (compile-msl-leaf (input-of "ftz-leaf") (cat dir "/msl_ftz_native.o")
                                   (cat dir "/msl_ftz_native.h") (list "--emit-leaf-sigs"))
                 barrier))
-         (lane (if (fx= (at ftz 0) 0)
+         (numerics (if (fx= (at ftz 0) 0)
+                     (compile-msl-leaf (input-of "numerics-leaf") (cat dir "/msl_numerics_native.o")
+                                       (cat dir "/msl_numerics_native.h") (list "--hidden" "--emit-leaf-sigs"))
+                     ftz))
+         (lane (if (fx= (at numerics 0) 0)
                  (compile-msl-leaf (input-of "lane-leaf") (cat dir "/msl_lane_native.o") (cat dir "/msl_lane_native.h")
                    (list "--allow-static-mut" "--allow-extern-leaf"
                      (cat "msl_barrier_arrive,msl_barrier_status,msl_barrier_exit,msl_ftz_transport,msl_tg_sum,"
                           "msl_tg_copy,msl_tg_fill,msl_tg_mma,msl_ftz_fma_input,msl_ftz_fma_result,"
                           (string-join (import-names (host-imports)) ","))))
-                 ftz)))
+                 numerics)))
     (cond
       ((not (fx= (at lane 0) 0)) (print-err (cat "[FAIL] MSL native leaves: " (at lane 2))) 1)
       ((not (posix-slots-p (read-file (cat dir "/msl_lane_native.h"))))
@@ -624,7 +628,8 @@
            (progn (print-err (cat "[FAIL] MSL shader lowering: " (str (at r 1)))) 1)))))))
 
 ;; Build one Pure-Alien harness (dir/bin_TAG) around a lowered shader with one C compiler; returns the build result
-;; #(rc out err). The lowered shader only needs standard headers, the runtime headers and the emitted leaf headers.
+;; #(rc out err). The lowered shader only needs standard headers, ampk.h and the emitted leaf headers; its
+;; bit casts are the Alien-S leaves of rt_numerics_scalar.als, and the flags below already turn contraction off.
 ;; It links the Metal runtime object that run-dump-audit left in dir.
 (def- build-msl-bin ((cc str) (aln-o str) (extra (list str)) (kpath str) (dir str) (tag str))
   -> (vec any) (!io !fs !fs-ro !exec)
@@ -635,7 +640,7 @@
          (bin (cat dir (cat "/bin_" tag)))
          (darwin (equal (car (tc/host-os-arch)) "Darwin"))
          (headers (list "-include" "stdbool.h" "-include" "stdatomic.h" "-include" "math.h"
-                        "-include" "ampk.h" "-include" "ampk_numerics.h"
+                        "-include" "ampk.h" "-include" (cat dir "/msl_numerics_native.h")
                         "-include" (cat dir "/msl_ftz_native.h") "-include" (cat dir "/msl_lane_native.h")))
          (shader (cat dir "/shader_" tag ".o"))
          (flags (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
@@ -646,7 +651,7 @@
                leaves))
          (tail (append (cp/probes (list "math" "words") dir)
                        (list shader aln-o (cat dir "/ampk_metal_s.o") barrier ftz (cat dir "/msl_lane_native.o")
-                             (tc/leaf-obj (input-of "numerics-leaf") (tc/host-alien-target) dir (list "--allow-fp-simd")))
+                             (cat dir "/msl_numerics_native.o"))
                        (signature-flags darwin (host-imports))
                        (if (fx= (at leaves 0) 0)
                          (shader/with-cpu-objects (tc/host-alien-target) "" dir (cdr e10r)
@@ -956,10 +961,11 @@
     ((fx= (at (sh/exec-cmd (cons "cp" (append srcs (list dir))) "") 0) 0) 0)
     (t 1)))
 
-;; The six shared native leaf files below base, in build order.
+;; The eight shared native leaf files below base, in build order.
 (def- leaf-srcs ((base str)) -> (list str)
   (list (cat base "/msl_barrier_native.o") (cat base "/msl_barrier_native.h")
         (cat base "/msl_ftz_native.o") (cat base "/msl_ftz_native.h")
+        (cat base "/msl_numerics_native.o") (cat base "/msl_numerics_native.h")
         (cat base "/msl_lane_native.o") (cat base "/msl_lane_native.h")))
 
 ;; Copy the shared native leaves into dir, returning 0 on success (without printing).
@@ -989,6 +995,7 @@
          (ok-gc (or (null gc) (and (sh/file-p (cat base "/k_gc.c")) (sh/file-p (cat base "/k_ftz_gc.c")))))
          (ok-leaves (and (sh/file-p (cat base "/msl_barrier_native.o")) (sh/file-p (cat base "/msl_barrier_native.h"))
                          (sh/file-p (cat base "/msl_ftz_native.o")) (sh/file-p (cat base "/msl_ftz_native.h"))
+                         (sh/file-p (cat base "/msl_numerics_native.o")) (sh/file-p (cat base "/msl_numerics_native.h"))
                          (sh/file-p (cat base "/msl_lane_native.o")) (sh/file-p (cat base "/msl_lane_native.h")))))
     (cond
       ((not (and ok-cl ok-gc ok-leaves))

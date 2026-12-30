@@ -1,7 +1,7 @@
 ;;; tests/ml_mobile/harness/rt_kernels_core.aln -- Shared Pure-Alien KHV1 bit-exact kernel harness core
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2). Decodes and replays all 31 KHV1 binary record
-;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The header-only operations of ampk_numerics.h are
-;;; called directly: the "math" probe of mlm_c_probes.aln makes those static inline functions linkable. The
+;;; tags across hosted x86-64, freestanding AArch64, and Wasm32. The numeric leaves come from the
+;;; shipping Typed Alien-S objects, through word entries that keep signaling NaNs exact. The
 ;;; QFIX, QFPS and QSUM records hold the quantizers to the fixed results in kernels_bitexact/quant_golden.aln.
 
 (module rt_kernels_core

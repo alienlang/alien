@@ -28,7 +28,7 @@
   (def k-dt-f16 () -> i64 (ad/dt-f16))
   ;; AMPK_DT_Q8_0 data type id.
   (def k-dt-q8-0 () -> i64 (ad/dt-q8-0))
-  ;; AMPK_A8_32_BYTES row-block byte size (36) from ext/ml_mobile/include/ampk_numerics.h.
+  ;; The A8_32 row-block byte size. mlm_abi_pins.aln pins the C spelling of it.
   (def k-a8-32-bytes () -> i64 36)
   ;; AMPK_KIND_VISION model kind.
   (def k-kind-vision () -> i64 (ad/kind-vision))
