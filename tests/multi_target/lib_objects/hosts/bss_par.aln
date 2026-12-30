@@ -1,0 +1,65 @@
+;;; tests/multi_target/lib_objects/hosts/bss_par.aln -- Pure Alien C-ABI host for the
+;;; actor+future leg of lib_bss_gc_cap_test.aln (part A).
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_ --verify-ir`
+;;; (r15 thread context, while the library under test keeps its context in %gs) and links the resulting object statically against
+;;; the real `par --lib` object with `-Wl,--defsym=main=h_main` (+ `-rdynamic` so
+;;; the library's default-visible exports resolve through `dlsym`). Every call
+;;; into the library under test goes through the `lh_call` callee-saved probe of
+;;; `tests/multi_target/fixtures/leaf_cabi/cs_x64.S` (via `lib_host_util`), so
+;;; clobbered `rbx, rbp, r12-r15` trap loudly.
+;;;
+;;; Calls `alien_lib_init`, runs `par_actor_sum(10)` and `par_actor_sum(20)` on
+;;; two threads (expecting 150 + 60 == 210), then `alien_lib_shutdown`
+;;; (expecting 0); prints `210:0`. The workers do not detach, because only the
+;;; main thread shuts down. Their library calls use the same `lh_call`
+;;; callee-saved probe as the lifecycle calls, so a worker call that loses
+;;; rbx, rbp or r12-r15 traps instead of returning a plausible sum.
+
+(import lib_host_util :as u)
+
+(extern-c h-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c lh-fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+;; Address of `name` in this process, or an error naming it.
+(def- hsym ((name str)) -> int !ffi
+  (let ((p (h-dlsym 0 (u/cstr name))))
+    (if (= p 0) (error (cat "bss_par: missing symbol " name)) p)))
+
+;; Worker block layout: +0 pthread_t, +8 n, +16 result, +24 par_actor_sum.
+(def- worker ((b int)) -> int !ffi
+  (let ((r (u/call1 (ffi-read-ptr b 24) (ffi-read-i64 b 8))))
+    (ffi-write-i64 b 16 r)
+    0))
+
+;; Store n and the export address in blocks i..1.
+(def- set-blocks ((bs int) (i i64) (par-addr int)) -> bool !ffi
+  (if (fx>= i 2)
+    t
+    (let ((b (ffi-ptr-add bs (fx* i 32))))
+      (ffi-write-i64 b 8 (if (fx= i 0) 10 20))
+      (ffi-write-i64 b 16 0)
+      (ffi-write-ptr b 24 par-addr)
+      (set-blocks bs (fx+ i 1) par-addr))))
+
+(def- do-check () -> i64 (!io !ffi)
+  (u/prepare 4)
+  (let* ((init-addr (hsym "alien_lib_init"))
+         (par-addr (hsym "par_actor_sum"))
+         (sd-addr (hsym "alien_lib_shutdown")))
+    (if (not (fx= (u/life init-addr) 0))
+      1
+      (let ((bs (u/alloc 64)))
+        (set-blocks bs 0 par-addr)
+        (cond
+          ((not (u/start-all (lh-fn-addr (ffi-callback worker ((a c-ptr)) -> c-ptr)) bs 32 2))
+           1)
+          ((not (u/join-all bs 32 2)) 2)
+          (t
+           (let ((sum (fx+ (ffi-read-i64 bs 16) (ffi-read-i64 (ffi-ptr-add bs 32) 16)))
+                 (s (u/life sd-addr)))
+             (print (cat (str sum) ":" (str s)))
+             (if (and (= sum 210) (fx= s 0)) (if (= (u/open-calls) 0) 0 3) 2))))))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !try) (u/run "BSSPAR" (= (do-check) 0)))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

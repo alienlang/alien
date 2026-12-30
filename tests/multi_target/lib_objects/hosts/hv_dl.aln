@@ -1,0 +1,54 @@
+;;; tests/multi_target/lib_objects/hosts/hv_dl.aln -- Pure Alien dlopen/dlsym auditor
+;;; for the `--hidden` shared-object legs of hidden_visibility_test.aln.
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_ --verify-ir`
+;;; and links it with `-Wl,--defsym=main=h_main`; the `.so` under test is dlopened
+;;; at run time. The hidden symbol must be absent from dynamic view (`dlsym`
+;;; returns NULL) while the default-visible wrapper must call through with the
+;;; expected value; the wrapper call goes through the `lh_call` callee-saved probe
+;;; (via `lib_host_util`).
+;;;
+;;; Usage: hv_dl <lib.so> <wrap-sym> <hidden-sym> <a> <b> <want>. Prints HV_DL_OK.
+
+(import lib_host_util :as u)
+
+(extern-c h-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+
+;; Address of `name` in the dlopen handle `h`, or an error naming it.
+(def- hsym ((h int) (name str)) -> int !ffi
+  (let ((p (h-dlsym h (u/cstr name))))
+    (if (= p 0) (error (cat "hv_dl: missing symbol " name)) p)))
+
+;; Decimal value of the digit prefix of s.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code-at s i)))
+      (if (or (fx< c 48) (fx> c 57)) acc (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))))))
+
+(def- do-check ((argc i64) (argv int)) -> bool (!io !ffi !fs-ro)
+  (let* ((so (u/arg argc argv 1 ""))
+         (wrap-nm (u/arg argc argv 2 ""))
+         (hid-nm (u/arg argc argv 3 ""))
+         (a (parse-dec (u/arg argc argv 4 "0") 0 0))
+         (b (parse-dec (u/arg argc argv 5 "0") 0 0))
+         (want (parse-dec (u/arg argc argv 6 "0") 0 0)))
+    (if (or (equal so "") (equal wrap-nm "") (equal hid-nm ""))
+      nil
+      (let ((h (u/open-lib "HVDL" so)))
+        (if (= h 0)
+          (error "hv_dl: dlopen failed")
+          (progn
+            (if (not (= (h-dlsym h (u/cstr hid-nm)) 0))
+              (error (cat "hv_dl: hidden symbol leaked to dlsym: " hid-nm))
+              nil)
+            (let ((r (u/call (hsym h wrap-nm) a b 0)))
+              (u/close-lib h)
+              (if (not (= r want))
+                (error (cat "hv_dl: got " (str r) " want " (str want)))
+                (progn (print "HV_DL_OK") t)))))))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx< argc 7) (u/run "HVDL" nil) (u/run "HVDL" (do-check argc argv))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

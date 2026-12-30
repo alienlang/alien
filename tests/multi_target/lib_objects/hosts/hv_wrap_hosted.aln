@@ -1,0 +1,29 @@
+;;; tests/multi_target/lib_objects/hosts/hv_wrap_hosted.aln -- Pure Alien
+;;; default-visibility wrapper for the hosted `--hidden` .so leg of
+;;; hidden_visibility_test.aln.
+;;;
+;;; The suite compiles this file WITHOUT
+;;; `--hidden` (so `wrap_call` stays default-visible) with `--lib --lib-prefix w_`
+;;; and links the resulting object with the real `--hidden` library object into a
+;;; `-shared` `.so`: the hidden symbols stay out of `.dynsym` while `wrap_call`
+;;; remains callable. The wrapper calls the library directly, and the dynamic
+;;; caller side is guarded by the `lh_call` probe in hv_dl.aln.
+;;;
+;;; `wrap_call(a, b)` runs hosted_alien_lib_init -> hv_hosted_calc(a, b) ->
+;;; hosted_alien_lib_thread_detach -> hosted_alien_lib_shutdown, returning the value (or a
+;;; negative lifecycle step on failure).
+
+(extern-c hv-init "hosted_alien_lib_init" () -> i32)
+(extern-c hv-calc "hv_hosted_calc" ((a i64) (b i64)) -> i64)
+(extern-c hv-detach "hosted_alien_lib_thread_detach" () -> i32)
+(extern-c hv-shutdown "hosted_alien_lib_shutdown" () -> i32)
+
+(def wrap-call ((a i64) (b i64)) -> i64 !ffi
+  (if (not (fx= (hv-init) 0))
+    -1
+    (let ((r (hv-calc a b)))
+      (cond
+        ((not (fx= (hv-detach) 0)) -2)
+        ((not (fx= (hv-shutdown) 0)) -3)
+        (t r)))))
+(export-c "wrap_call" wrap-call ((a i64) (b i64)) -> i64 :on-error -4)

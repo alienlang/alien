@@ -1,0 +1,220 @@
+;;; tests/multi_target/lib_objects/hosts/csr_cold.aln -- Pure Alien C-ABI host for the
+;;; cold-start leg of lib_cold_start_rss_test.aln.
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_
+;;; --verify-ir` and links the resulting object with `-Wl,--defsym=main=h_main`.
+;;; The real library `.so` is dlopened after the first measurement, so
+;;; constructor initialization stays inside the measured window. Every call into the library under test goes
+;;; through `u/open-lib` / `u/sym` plus the `lh_call` callee-saved probe of
+;;; `tests/multi_target/fixtures/leaf_cabi/cs_x64.S` (via `lib_host_util`), so
+;;; clobbered `rbx, rbp, r12-r15` trap loudly.
+;;;
+;;; The host reads VmSize from /proc/self/statm and anonymous RSS from
+;;; /proc/self/smaps_rollup. Those figures cover this Alien host, the dynamic
+;;; loader, and the library together, which the suite header explains in full;
+;;; only deltas across the measured window are asserted. It calls
+;;; cold_add/cold_const/cold_sum/cold_grow (and resolves cold_alloc),
+;;; enforce the cold (<64 KiB RSS, <=1 MiB VmSize) and view (<64 KiB RSS,
+;;; <=5 MiB VmSize) deltas, run 4 pthreads (ids 0..3, id 3 also runs cold_large),
+;;; detach and shut down. Prints COLD_OK on success.
+;;; Exit codes (read by the suite): 0 with COLD_OK passes, 77 (/proc unreadable) skips, and any other code fails with that code naming the step (8 and 9 are setup/usage, 10 is dlopen, 12 onward are check steps).
+
+(import lib_host_util :as u)
+(import str :as s)
+
+(extern-c lh-fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; Decimal value of s from i on.
+(def- dec-prefix ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code-at s i)))
+      (if (or (fx< c 48) (fx> c 57)) acc (dec-prefix s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))))))
+
+;; Nth whitespace token of a line, decoded as decimal pages (0 when absent).
+(def- page-tok-loop ((ws (list str)) (want i64) (i i64)) -> i64
+  (cond
+    ((null ws) 0)
+    ((fx= i want) (dec-prefix (car ws) 0 0))
+    (t (page-tok-loop (cdr ws) want (fx+ i 1)))))
+
+(def- page-tok ((line str) (want i64)) -> i64
+  (page-tok-loop (s/split-ws line) want 0))
+
+;; VmSize KiB from the single-line /proc/self/statm, or nil when unreadable.
+(def- vm-kib () -> (? i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/statm")))))
+    (if (eq (at r 0) 'ok)
+      (fx* (page-tok (car (s/split-lines (at r 1))) 0) 4)
+      nil)))
+(def- find-anon ((lines (list str))) -> (? i64)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "Anonymous:") (page-tok (car lines) 1))
+    (t (find-anon (cdr lines)))))
+
+
+;; Anonymous Rss KiB from /proc/self/smaps_rollup (kernel-computed), or nil
+;; when unreadable. The rollup runs to about 20 lines, so measuring allocates
+;; almost nothing, and file-backed faults stay out of this figure.
+(def- rss-kib () -> (? i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/smaps_rollup")))))
+    (if (eq (at r 0) 'ok) (find-anon (s/split-lines (at r 1))) nil)))
+
+
+;; (VmSize-KiB . AnonRss-KiB) for this whole process, or nil when either source
+;; cannot be read. Only deltas are asserted. The anonymous-RSS delta includes
+;; pages that the host and the dynamic loader touch in the window, and the
+;; VmSize delta also includes the file mappings that dlopen adds for the `.so`,
+;; so neither delta is the library's own footprint.
+(def- measure () -> (? (pair i64 i64)) (!fs-ro !try)
+  (let ((vm (vm-kib)) (rss (rss-kib)))
+    (if (or (null vm) (null rss)) nil (cons vm rss))))
+
+;; Allocate ~2 MiB of short-lived strings so the host runtime maps its nursery
+;; and malloc arenas BEFORE the first measurement; in-window allocation then
+;; reuses mapped memory and cannot perturb the cold-start deltas.
+(def- warmup ((i i64) (s str)) -> str
+  (if (fx>= i 21) s (warmup (fx+ i 1) (cat s s))))
+
+;; Thread block layout: +0 pthread_t, +8 id, +16 result, +24 add, +32 trim,
+;; +40 const, +48 sum, +56 grow, +64 arena, +72 large, +80 detach.
+(def- thr ((b int)) -> int !ffi
+  (let* ((id (ffi-read-i64 b 8))
+         (add (ffi-read-ptr b 24))
+         (trim (ffi-read-ptr b 32))
+         (cst (ffi-read-ptr b 40))
+         (sum (ffi-read-ptr b 48))
+         (grow (ffi-read-ptr b 56))
+         (arena (ffi-read-ptr b 64))
+         (large (ffi-read-ptr b 72))
+         (det (ffi-read-ptr b 80)))
+    (if (not (= (u/call add id 10 0) (fx+ id 10)))
+      1
+      (progn
+        (u/life trim)
+        (cond
+          ((fx= id 3) (if (not (= (u/call1 large 200000) 20000100007)) 4 0))
+          ((not (= (u/call1 arena 200) 20100)) 2)
+          ((not (= (u/call1 grow 5000) 12502500)) 3)
+          (t 0))))))
+
+(def- worker ((b int)) -> int !ffi
+  (let ((rc (thr b)))
+    (ffi-write-i64 b 16 rc)
+    (u/life (ffi-read-ptr b 80))
+    0))
+
+;; Store the library addresses in blocks i..3.
+(def- set-addrs ((bs int) (i i64) (add int) (trim int) (cst int) (sum int) (grow int) (arena int)
+                 (large int) (det int))
+  -> bool (!io !ffi !fs-ro !try)
+  (if (fx>= i 4)
+    t
+    (let ((b (ffi-ptr-add bs (fx* i 96))))
+      (ffi-write-i64 b 8 i)
+      (ffi-write-i64 b 16 0)
+      (ffi-write-ptr b 24 add)
+      (ffi-write-ptr b 32 trim)
+      (ffi-write-ptr b 40 cst)
+      (ffi-write-ptr b 48 sum)
+      (ffi-write-ptr b 56 grow)
+      (ffi-write-ptr b 64 arena)
+      (ffi-write-ptr b 72 large)
+      (ffi-write-ptr b 80 det)
+      (set-addrs bs (fx+ i 1) add trim cst sum grow arena large det))))
+
+;; Thread results of blocks i..3: 0 when all passed, else 10 + first failing step.
+(def- thr-rc ((bs int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4)
+    0
+    (let ((rc (ffi-read-i64 (ffi-ptr-add bs (fx* i 96)) 16)))
+      (if (fx= rc 0) (thr-rc bs (fx+ i 1)) (fx+ 10 rc)))))
+(def- fill16 ((buf int) (i i64)) -> int !ffi
+  (if (fx>= i 16) buf (progn (ffi-write-u8 buf i (fx+ i 1)) (fill16 buf (fx+ i 1)))))
+
+
+;; Body; returns the process exit code directly (0, 77, or 10 + step). The
+;; library is dlopened after the first measurement, so constructor
+;; initialization stays inside the measured window.
+(def- do-check ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/prepare 4)
+  (let ((so (u/arg argc argv 1 "")))
+      (if (equal so "")
+        9
+        (let ((waste (warmup 0 "x")))
+          (if (fx< (len waste) 1000000)
+            8
+            (let ((m0 (measure)))
+              (if (null m0)
+                77
+                (let ((h (u/open-lib "COLD" so)))
+                  (if (= h 0)
+                    10
+                    (let* ((add (u/sym h "cold_add"))
+                           (cst (u/sym h "cold_const"))
+                           (sum (u/sym h "cold_sum"))
+                           (grow (u/sym h "cold_grow"))
+                           (trim (u/sym h "alien_lib_thread_trim"))
+                           (det (u/sym h "alien_lib_thread_detach"))
+                           (sd (u/sym h "alien_lib_shutdown"))
+                           (_presence (u/sym h "cold_alloc"))
+                           (arena (u/sym h "cold_arena"))
+                           (large (u/sym h "cold_large")))
+          (if (not (= (u/call add 19 23 0) 42))
+            12
+            (progn
+              (u/life trim)
+              (if (not (= (u/call cst 0 0 0) 10))
+                13
+                (let ((m1 (measure)))
+                  (if (null m1)
+                    77
+                    (let ((dvm (fx- (car m1) (car m0)))
+                          (drss (fx- (cdr m1) (cdr m0))))
+                      (cond
+                        ((fx> dvm 1024) 14)
+                        ((fx>= drss 64) 15)
+                        (t
+                         (let* ((buf (u/alloc 16))
+                                (_f (fill16 buf 0)))
+                           (if (not (= (u/call sum buf 16 0) 136))
+                             16
+                             (let ((m2 (measure)))
+                               (if (null m2)
+                                 77
+                                 (let ((dvm2 (fx- (car m2) (car m0)))
+                                       (drss2 (fx- (cdr m2) (cdr m0))))
+                                   (cond
+                                     ((fx> dvm2 5120) 17)
+                                     ((fx>= drss2 64) 18)
+                                     ((not (= (u/call1 grow 200000) 20000100000)) 19)
+                                     ((not (= (u/call1 grow 8000) 32004000)) 20)
+                                     (t
+                                      (let* ((bs (u/alloc 384))
+                                             (_s (set-addrs bs 0 add trim cst sum grow arena large det))
+                                             (started (u/start-all
+                                                        (lh-fn-addr
+                                                          (ffi-callback worker ((a c-ptr)) -> c-ptr))
+                                                        bs 96 4)))
+                                        (cond
+                                          ((not started) 21)
+                                          ((not (u/join-all bs 96 4)) 22)
+                                          (t
+                                           (let ((trc (thr-rc bs 0)))
+                                             (if (not (fx= trc 0))
+                                               trc
+                                               (progn
+                                                 (u/life det)
+                                                 (cond
+                                                   ((not (fx= (u/life sd) 0))
+                                                    23)
+                                                   ((= (u/open-calls) 0)
+                                                    (progn (u/close-lib h) (print "COLD_OK") 0))
+                                                   (t 24)))))))))))))))))))))))))))))))))
+;; Fill 16 bytes with 1..16.
+
+;; Linked as main; no image argument is a usage error, never a pass.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx< argc 2) 9 (do-check argc argv)))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

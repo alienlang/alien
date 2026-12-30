@@ -21,8 +21,19 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import runner_fixtures :only (safe-home-exe))
-(import mt_test_helpers :only (all-substrs-p cstr rd-u16 rd-u32 rd-u64))
+(import mt_test_helpers :only (all-substrs-p cstr lib-host-link rd-u16 rd-u32 rd-u64))
+
+;; True when a missing optional tool must fail this suite: --no-skip,
+;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set (not "0"). Plain CI=true/CI=1
+;; prints [SKIP] and counts it.
+(def- w125a-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
 
 ;; State pair `(fail . skip)` helpers.
 (def- st-fail ((st (pair i64 i64))) -> i64 (car st))
@@ -54,15 +65,102 @@
       ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
       (t (safe-home-exe (list "bin/qemu-aarch64"))))))
 
-;; Preflight all optional external tools into a map of tool-name -> path|nil.
+;; Preflight optional external tools into a map of tool-name -> path|nil. C
+;; compilers are resolved separately below, because several legs need a named
+;; compiler rather than whichever one CC happens to hold.
 (def- preflight-tools () -> map (!fs-ro !exec)
-  (put (put (put (put (put (put (map)
+  (put (put (put (map)
     "readelf" (find-tool "readelf"))
-    "clang" (find-tool "clang"))
-    "clang++" (find-tool "clang++"))
-    "gcc" (find-tool "gcc"))
     "ld.lld" (find-tool "ld.lld"))
     "qemu-aarch64" (find-qemu)))
+
+;; True when the resolved C compiler identifies as Clang via `CC --version`
+;; (never by path substring); only Clang accepts `-Wreserved-identifier`.
+(def- is-clang ((cc (list str))) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+    (and (fx= (at r 0) 0)
+         (or (s/contains (at r 1) "clang") (s/contains (at r 2) "clang")))))
+
+;; True when a compiler command identifies as GCC via `--version`. Clang also
+;; mentions GCC in some banners, so a Clang command never counts here.
+(def- is-gcc ((cc (list str))) -> bool (!fs-ro !exec)
+  (if (or (null cc) (is-clang cc))
+    nil
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (and (fx= (at r 0) 0)
+           (or (s/contains (at r 1) "gcc") (s/contains (at r 1) "GCC"))))))
+
+;; The compilers this suite needs, each probed on its own. Probing only CC
+;; would skip the Clang legs on a machine that has both compilers but sets
+;; CC=gcc, and skip the GCC leg when CC=clang, so each named compiler comes
+;; from its own variable or PATH entry. An explicit CC (or CXX) that already
+;; is that compiler fills the slot when PATH has no such name, and every
+;; explicit variable fails loudly when it names nothing executable. The
+;; general linker command stays `ch/cc-command`, because host and .so links
+;; should honor CC exactly as the user wrote it.
+(def- resolve-clang ((cc (list str))) -> (list str) (!fs-ro !exec !try)
+  (let ((named (ch/compiler-command "CLANG" (list "clang"))))
+    (cond ((not (null named)) named) ((and (not (null cc)) (is-clang cc)) cc) (t nil))))
+
+(def- resolve-gcc ((cc (list str))) -> (list str) (!fs-ro !exec !try)
+  (let ((named (ch/compiler-command "GCC" (list "gcc"))))
+    (cond ((not (null named)) named) ((is-gcc cc) cc) (t nil))))
+
+(def- resolve-clangxx () -> (list str) (!fs-ro !exec !try)
+  (let* ((cxx (ch/compiler-command "CXX" nil))
+         (clxx (ch/compiler-command "CLANGXX" (list "clang++"))))
+    (if (and (not (null cxx)) (is-clang cxx)) cxx clxx)))
+
+;; C source that includes one emitted header and calls every lifecycle, error
+;; and user declaration in it, so a declaration with the wrong name, argument
+;; or result type stops the C compiler. It only has to compile; the live call
+;; goes through the Pure Alien wrapper, so no assertion lives in C.
+(def- header-probe-src ((hdr str) (sym str) (pfx str)) -> str
+  (cat "#include \"" hdr "\"\n"
+       "int64_t hv_header_probe(int64_t a, int64_t b) {\n"
+       "  if (" pfx "alien_lib_init() != 0) return -1;\n"
+       "  int64_t r = " sym "(a, b);\n"
+       "  if (" pfx "alien_last_error() != NULL) r += 1;\n"
+       "  r += (int64_t)" pfx "alien_abi_version();\n"
+       "  r += " pfx "alien_lib_thread_trim();\n"
+       "  if (" pfx "alien_lib_thread_detach() != 0) return -2;\n"
+       "  if (" pfx "alien_lib_shutdown() != 0) return -3;\n"
+       "  return r;\n}\n"))
+
+;; Build the Pure Alien dlopen auditor once per directory (reused by every .so leg).
+;; Without a C linker the link is deferred (legs skip); a real build failure raises.
+(def- hv-dl-exe ((d str) (cc (list str))) -> str (!io !fs !exec)
+  (let* ((obj (cat d "/hv_dl.o"))
+         (exe (cat d "/hv_dl")))
+    (cond
+      ((and (sh/file-p exe) (sh/file-p obj)) exe)
+      ((null cc) "")
+      (t
+       (let* ((b (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-prefix" "h_" "--verify-ir"
+                                      "--lib-dir" "lib" "--lib-dir" "tests/multi_target/fixtures"
+                                      "--target" "x86-64-linux"
+                                      "--file" "tests/multi_target/lib_objects/hosts/hv_dl.aln"
+                                      "--out-obj" obj) "")))
+         (if (not (fx= (at b 0) 0))
+           (error (cat "hv_dl host build failed: " (at b 1) (at b 2)))
+           (let ((l (sh/exec-cmd (lib-host-link cc "x86-64-linux" obj (list "-ldl" "-lpthread") exe) "")))
+             (if (and (fx= (at l 0) 0) (sh/file-p exe))
+               exe
+               (error (cat "hv_dl host link failed: " (at l 1) (at l 2)))))))))))
+
+;; Build one Pure Alien wrapper (default visibility, w_ prefix, r15 TC) for `kind`.
+(def- hv-wrap-exe-obj ((d str) (kind str) (tgt str)) -> str (!io !fs !exec)
+  (let* ((obj (cat d (cat "/hv_wrap_" (cat kind (cat "_" (cat (if (equal tgt "x86-64-linux") "x64" "a64") ".o")))))))
+    (if (sh/file-p obj)
+      obj
+      (let* ((tc (if (equal tgt "x86-64-linux") (list "--lib-tc=r15") nil))
+             (b (sh/exec-cmd (append (list "build/alien" "-O2" "--lib" "--lib-prefix" "w_" "--verify-ir"
+                                            "--lib-dir" "lib" "--target" tgt
+                                            "--file" (cat "tests/multi_target/lib_objects/hosts/hv_wrap_" (cat kind ".aln"))
+                                            "--out-obj" obj) tc) "")))
+        (if (and (fx= (at b 0) 0) (sh/file-p obj))
+          obj
+          (error (cat "hv_wrap_" kind " build failed: " (at b 1) (at b 2))))))))
 
 ;; Locate ELF64 section header index with `sh_type == want-ty`, or -1 if absent.
 (def- elf-find-sh-by-type ((b str) (shoff i64) (shent i64) (i i64) (n i64) (want-ty i64)) -> i64
@@ -274,55 +372,47 @@
     "(def s_pub_byte ((buf (slice u8)) (idx i64)) -> i64\n"
     "  (return (at buf idx)))\n"))
 
-;; Link an x86-64 `--hidden` `.o` into a real `-shared` `.so`, audit `.dynsym`, and run live `dlopen`/`dlsym` NULL check.
-(def- link-and-run-x64-so ((d str) (tag str) (obj str) (hdr str) (sym str) (pfx str) (want-v i64)
-                           (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let ((cl (get tools "clang")))
-    (if (null cl)
-      (rec-skip (cat "x64 " tag ": clang -shared + dlopen/dlsym") "clang" st0)
-      (let* ((wc (cat d "/" tag "_wrap.c"))
-             (so (cat d "/lib" tag ".so"))
-             (drv-c (cat d "/" tag "_drv.c"))
-             (drv (cat d "/" tag "_drv"))
-             (_w1 (write-file wc
-                    (cat "#include \"" hdr "\"\n"
-                         "__attribute__((visibility(\"default\"))) int64_t wrap_call(int64_t a, int64_t b) {\n"
-                         "  if (" pfx "alien_lib_init() != 0) return -1;\n"
-                         "  int64_t r = " sym "(a, b);\n"
-                         "  if (" pfx "alien_lib_thread_detach() != 0) return -2;\n"
-                         "  if (" pfx "alien_lib_shutdown() != 0) return -3;\n"
-                         "  return r;\n}\n")))
-             (sr (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11" "-fPIC" "-shared"
-                                 wc obj "-o" so "-lpthread" "-lm" "-ldl") ""))
-             (st (chk (fx= (at sr 0) 0) (cat "x64 " tag ": clang -shared lib" tag ".so") (cat (at sr 1) (at sr 2)) st0))
-             (forbid (list sym (cat pfx "alien_lib_init") (cat pfx "alien_lib_shutdown") (cat pfx "alien_abi_version")))
-             (st (check-dynsym (cat "x64 " tag ": .dynsym exports wrap_call and ZERO hidden Alien symbols")
-                   so (list "wrap_call") forbid tools st))
-             (_w2 (write-file drv-c
-                    (cat "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-                         "int main(void) {\n"
-                         "  void *h = dlopen(\"" so "\", RTLD_NOW);\n"
-                         "  if (!h) { fprintf(stderr, \"dlopen failed: %s\\n\", dlerror()); return 2; }\n"
-                         "  if (dlsym(h, \"" sym "\") != NULL) { fprintf(stderr, \"hidden sym leaked to dlsym\\n\"); return 3; }\n"
-                         "  int64_t (*fn)(int64_t, int64_t) = (int64_t (*)(int64_t, int64_t))dlsym(h, \"wrap_call\");\n"
-                         "  if (!fn) { fprintf(stderr, \"wrap_call missing\\n\"); return 4; }\n"
-                         "  int64_t v = fn(10, 3);\n"
-                         "  dlclose(h);\n"
-                         "  if (v != " (str want-v) ") { fprintf(stderr, \"got %lld want " (str want-v) "\\n\", (long long)v); return 5; }\n"
-                         "  return 0;\n}\n")))
-             (cr (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-std=c11" drv-c "-o" drv "-ldl") ""))
-             (st (chk (fx= (at cr 0) 0) (cat "x64 " tag ": build dlopen driver") (cat (at cr 1) (at cr 2)) st))
-             (rr (sys-exec (list drv) ""))
-             (st (chk (fx= (at rr 0) 0) (cat "x64 " tag ": live .so call + dlsym NULL check (got " (str want-v) ")")
-                   (cat (at rr 1) (at rr 2)) st)))
-        st))))
+;; Compile one emitted x86-64 header with a C compiler, then link the hidden
+;; `.o` with the Pure Alien wrapper into a real `-shared` `.so`, audit
+;; `.dynsym`, and run the Pure Alien dlopen auditor. Clang compiles the header
+;; when it's present, because only Clang has `-Wreserved-identifier`; without
+;; Clang the general CC still compiles it, so the header check never depends
+;; on one vendor being installed.
+(def- link-and-run-x64-so ((d str) (tag str) (obj str) (hdr str) (wrap-obj str) (sym str) (pfx str) (want-v i64)
+                           (cc (list str)) (clang (list str)) (dl-exe str) (tools map) (st0 (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !exec)
+  (if (or (null cc) (equal dl-exe ""))
+    (rec-skip (cat "x64 " tag ": header compile + -shared + dlopen auditor") "C linker" st0)
+    (let* ((probe-c (cat d "/" tag "_hdr.c"))
+           (_wp (write-file probe-c (header-probe-src hdr sym pfx)))
+           (hdr-cc (if (null clang) cc clang))
+           (hdr-flags (append (list "-Wall" "-Wextra" "-Werror")
+                              (append (if (null clang) nil (list "-Wreserved-identifier"))
+                                      (list "-std=c11" "-fPIC" "-c" probe-c "-o" (cat d "/" tag "_hdr.o")))))
+           (hr (sh/exec-cmd (append hdr-cc hdr-flags) ""))
+           (st (chk (fx= (at hr 0) 0)
+                 (cat "x64 " tag ": emitted header compiles in C11, exercising init/" sym "/error/abi/trim/detach/shutdown")
+                 (cat (at hr 1) (at hr 2)) st0))
+           (so (cat d "/lib" tag ".so"))
+           (sr (sh/exec-cmd (append cc (list "-shared" "-fPIC" wrap-obj obj "-o" so "-lpthread" "-lm")) ""))
+           (st (chk (fx= (at sr 0) 0) (cat "x64 " tag ": -shared lib" tag ".so") (cat (at sr 1) (at sr 2)) st))
+           (forbid (list sym (cat pfx "alien_lib_init") (cat pfx "alien_lib_shutdown") (cat pfx "alien_abi_version")))
+           (st (check-dynsym (cat "x64 " tag ": .dynsym exports wrap_call and ZERO hidden Alien symbols")
+                 so (list "wrap_call") forbid tools st))
+           (rr (sh/exec-cmd (list dl-exe so "wrap_call" sym "10" "3" (str want-v)) ""))
+           (st (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "HV_DL_OK"))
+                 (cat "x64 " tag ": live .so call + dlsym NULL check (got " (str want-v) ")")
+                 (cat (at rr 1) (at rr 2)) st)))
+      st)))
 
-;; Build one x86-64 `--lib --out-obj --hidden` variant, audit ELF .symtab, link `.so`, check `.dynsym` & live exec + dlsym.
-(def- test-x64-so-one ((alien str) (d str) (src str) (tag str) (extra (list str)) (sym str) (want-v i64)
-                       (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+;; Build one x86-64 `--lib --out-obj --hidden` variant (one prefix per library kind
+;; so emitted headers keep unique guards; one Pure Alien wrapper per kind serves
+;; every opt variant), audit ELF .symtab, link `.so`, check `.dynsym` & live exec.
+(def- test-x64-so-one ((alien str) (d str) (src str) (tag str) (extra (list str)) (sym str) (want-v i64) (pfx str)
+                       (wrap-obj str) (cc (list str)) (clang (list str)) (dl-exe str) (tools map) (st0 (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !exec)
   (let* ((obj (cat d "/" tag ".o"))
          (hdr (cat d "/" tag ".h"))
-         (pfx (cat tag "_"))
          (base-args (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" pfx "--hidden"
                           "--file" src "--out-obj" obj "--emit-header" hdr))
          (br (sys-exec (append base-args extra) ""))
@@ -330,72 +420,97 @@
          (want-g (list sym (cat pfx "alien_lib_init") (cat pfx "alien_lib_shutdown")))
          (st (audit-elf-vis (cat "x64 " tag ": ELF64 GLOBAL HIDDEN / LOCAL DEFAULT / UND DEFAULT")
                obj t want-g nil nil tools st)))
-    (link-and-run-x64-so d tag obj hdr sym pfx want-v tools st)))
+    (link-and-run-x64-so d tag obj hdr wrap-obj sym pfx want-v cc clang dl-exe tools st)))
 
 ;; Suite 1: x86-64 ELF64 (`--lib`, `--lib --freestanding`, `--acr --lib`, -O1/-O2/-Os, `--function-sections`, `-g`).
-(def- test-suite-x64 ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def- test-suite-x64 ((alien str) (d str) (cc (list str)) (clang (list str)) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((f-host (cat d "/hosted.aln"))
          (f-fs (cat d "/fs.aln"))
          (f-acr (cat d "/acr.aln"))
          (_w1 (write-file f-host (hosted-lib-src)))
          (_w2 (write-file f-fs (fs-lib-src)))
          (_w3 (write-file f-acr (acr-lib-src)))
+         (w-hosted (hv-wrap-exe-obj d "hosted" "x86-64-linux"))
+         (w-fs (hv-wrap-exe-obj d "fs" "x86-64-linux"))
+         (w-acr (hv-wrap-exe-obj d "acr" "x86-64-linux"))
+         (dl-exe (hv-dl-exe d cc))
          (st st0)
-         (st (test-x64-so-one alien d f-host "hosted_o1" (list "-O1") "hv_hosted_calc" 60 tools st))
-         (st (test-x64-so-one alien d f-host "hosted_o2" (list "-O2") "hv_hosted_calc" 60 tools st))
-         (st (test-x64-so-one alien d f-host "hosted_os" (list "-Os") "hv_hosted_calc" 60 tools st))
-         (st (test-x64-so-one alien d f-host "hosted_gc" (list "-O2" "--function-sections") "hv_hosted_calc" 60 tools st))
-         (st (test-x64-so-one alien d f-host "hosted_dbg" (list "-O1" "-g") "hv_hosted_calc" 60 tools st))
-         (st (test-x64-so-one alien d f-fs "fs_o1" (list "-O1" "--freestanding") "hv_fs_calc" 90 tools st))
-         (st (test-x64-so-one alien d f-fs "fs_o2" (list "-O2" "--freestanding") "hv_fs_calc" 90 tools st))
-         (st (test-x64-so-one alien d f-fs "fs_os" (list "-Os" "--freestanding") "hv_fs_calc" 90 tools st))
-         (st (test-x64-so-one alien d f-acr "hv_acr_x64" (list "-O2" "--acr") "hv_acr_calc" 63 tools st)))
+         (st (test-x64-so-one alien d f-host "hosted_o1" (list "-O1") "hv_hosted_calc" 60 "hosted_" w-hosted cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-host "hosted_o2" (list "-O2") "hv_hosted_calc" 60 "hosted_" w-hosted cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-host "hosted_os" (list "-Os") "hv_hosted_calc" 60 "hosted_" w-hosted cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-host "hosted_gc" (list "-O2" "--function-sections") "hv_hosted_calc" 60 "hosted_" w-hosted cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-host "hosted_dbg" (list "-O1" "-g") "hv_hosted_calc" 60 "hosted_" w-hosted cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-fs "fs_o1" (list "-O1" "--freestanding") "hv_fs_calc" 90 "fs_" w-fs cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-fs "fs_o2" (list "-O2" "--freestanding") "hv_fs_calc" 90 "fs_" w-fs cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-fs "fs_os" (list "-Os" "--freestanding") "hv_fs_calc" 90 "fs_" w-fs cc clang dl-exe tools st))
+         (st (test-x64-so-one alien d f-acr "hv_acr_x64" (list "-O2" "--acr") "hv_acr_calc" 63 "hac_" w-acr cc clang dl-exe tools st)))
     st))
 
-;; Link AArch64 `.so` and nostdlib static ELF calling hidden `hv_fs_calc(10,3)==90` under `qemu-aarch64`.
-(def- test-a64-link-and-qemu ((d str) (o-lin str) (h-lin str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let ((cl (get tools "clang")) (lld (get tools "ld.lld")) (qemu (get tools "qemu-aarch64")))
+;; Compile the AArch64 emitted header, link its `.so` (Pure Alien wrapper plus
+;; hidden library, through ld.lld), and run a nostdlib static ELF under
+;; `qemu-aarch64`. The `_start` driver is a small C program because a raw
+;; freestanding entry point and svc exit can't be expressed in Pure Alien, but
+;; it asserts nothing: it prints the init return code and the value it got, and
+;; this suite compares that output with what it expects.
+(def- test-a64-link-and-qemu ((d str) (o-lin str) (h-lin str) (wrap-a64 str) (clang (list str))
+                              (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((lld (get tools "ld.lld")) (qemu (get tools "qemu-aarch64")))
     (cond
-      ((null cl) (rec-skip "a64: clang + ld.lld -shared + qemu-aarch64" "clang" st0))
+      ((null clang) (rec-skip "a64: clang + ld.lld -shared + qemu-aarch64" "clang" st0))
       ((null lld) (rec-skip "a64: ld.lld -shared + qemu-aarch64" "ld.lld" st0))
       (t
-       (let* ((wc (cat d "/a64_wrap.c"))
-              (wo (cat d "/a64_wrap.o"))
+       (let* ((probe-c (cat d "/a64_hdr.c"))
+              (_wp (write-file probe-c (header-probe-src h-lin "hv_fs_calc" "fs_")))
+              (c1 (sh/exec-cmd (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-Wall" "-Wextra"
+                                                   "-Werror" "-Wreserved-identifier" "-std=c11" "-fPIC" "-c"
+                                                   probe-c "-o" (cat d "/a64_hdr.o"))) ""))
+              (st (chk (fx= (at c1 0) 0)
+                    "a64: emitted header compiles for aarch64-linux-gnu, exercising init/hv_fs_calc/error/abi/trim/detach/shutdown"
+                    (cat (at c1 1) (at c1 2)) st0))
               (so (cat d "/liba64_hid.so"))
-              (_w1 (write-file wc (cat "#include \"" h-lin "\"\n"
-                                       "__attribute__((visibility(\"default\"))) int64_t a64_pub_wrap(int64_t a, int64_t b) {\n"
-                                       "  if (alien_lib_init() != 0) return -1;\n"
-                                       "  return hv_fs_calc(a, b);\n}\n")))
-              (c1 (sys-exec (list cl "--target=aarch64-linux-gnu" "-ffreestanding" "-Wall" "-Wextra" "-Werror"
-                                  "-Wreserved-identifier" "-std=c11" "-fPIC" "-c" wc "-o" wo) ""))
-              (st (chk (fx= (at c1 0) 0) "a64: compile C wrapper targeting aarch64-linux-gnu" (cat (at c1 1) (at c1 2)) st0))
-              (l1 (sys-exec (list lld "-shared" wo o-lin "-o" so) ""))
+              (l1 (sys-exec (list lld "-shared" wrap-a64 o-lin "-o" so) ""))
               (st (chk (fx= (at l1 0) 0) "a64: ld.lld -shared liba64_hid.so" (cat (at l1 1) (at l1 2)) st))
-              (st (check-dynsym "a64: .dynsym exports a64_pub_wrap and ZERO hidden hv_fs_calc"
-                    so (list "a64_pub_wrap") (list "hv_fs_calc" "alien_lib_init") tools st))
+              (st (check-dynsym "a64: .dynsym exports wrap_call and ZERO hidden hv_fs_calc"
+                    so (list "wrap_call") (list "hv_fs_calc" "fs_alien_lib_init") tools st))
               (st-c (cat d "/a64_start.c"))
               (st-o (cat d "/a64_start.o"))
               (st-e (cat d "/a64_start.elf"))
               (_w2 (write-file st-c
                      (cat "#include \"" h-lin "\"\n"
+                          "static int fmt(char *p, int64_t v) {\n"
+                          "  char t[24]; int n = 0; int neg = v < 0;\n"
+                          "  uint64_t u = neg ? -(uint64_t)v : (uint64_t)v;\n"
+                          "  if (u == 0) t[n++] = '0';\n"
+                          "  while (u) { t[n++] = (char)('0' + u % 10); u /= 10; }\n"
+                          "  int k = 0; if (neg) p[k++] = '-';\n"
+                          "  while (n) p[k++] = t[--n];\n"
+                          "  return k;\n}\n"
                           "void _start(void) {\n"
-                          "  int64_t ok = (alien_lib_init() == 0 && hv_fs_calc(10, 3) == 90) ? 0 : 1;\n"
-                          "  register long x0 __asm__(\"x0\") = ok;\n"
-                          "  register long x8 __asm__(\"x8\") = 94;\n"
+                          "  int64_t rc = fs_alien_lib_init();\n"
+                          "  int64_t v = hv_fs_calc(10, 3);\n"
+                          "  char buf[64]; int n = fmt(buf, rc); buf[n++] = ' ';\n"
+                          "  n += fmt(buf + n, v); buf[n++] = '\\n';\n"
+                          "  register long x0 __asm__(\"x0\") = 1;\n"
+                          "  register long x1 __asm__(\"x1\") = (long)buf;\n"
+                          "  register long x2 __asm__(\"x2\") = n;\n"
+                          "  register long x8 __asm__(\"x8\") = 64;\n"
+                          "  __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x1), \"r\"(x2), \"r\"(x8));\n"
+                          "  x0 = 0; x8 = 94;\n"
                           "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n"
                           "  __builtin_unreachable();\n}\n")))
-              (c2 (sys-exec (list cl "--target=aarch64-linux-gnu" "-ffreestanding" "-O2" "-c" st-c "-o" st-o) ""))
+              (c2 (sh/exec-cmd (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-O2" "-c" st-c "-o" st-o)) ""))
               (st (chk (fx= (at c2 0) 0) "a64: compile nostdlib _start driver" (cat (at c2 1) (at c2 2)) st))
               (l2 (sys-exec (list lld "-static" st-o o-lin "-o" st-e) ""))
               (st (chk (fx= (at l2 0) 0) "a64: ld.lld -static a64_start.elf" (cat (at l2 1) (at l2 2)) st)))
          (if (null qemu)
            (rec-skip "a64: live qemu-aarch64 call to hidden hv_fs_calc(10,3)==90" "qemu-aarch64" st)
            (let ((qr (sys-exec (list qemu st-e) "")))
-             (chk (fx= (at qr 0) 0) "a64: live qemu-aarch64 call to hidden hv_fs_calc(10,3)==90"
-               (cat (at qr 1) (at qr 2)) st))))))))
+             (chk (and (fx= (at qr 0) 0) (equal (s/trim (at qr 1)) "0 90"))
+               "a64: live qemu-aarch64 call to hidden hv_fs_calc(10,3)==90 (driver prints init rc and value)"
+               (cat "stdout=" (at qr 1) " stderr=" (at qr 2)) st))))))))
 
 ;; Suite 2: AArch64 Linux & Android ELF64 (`--lib --freestanding --hidden`, `--lib --hidden`, `--acr --lib --hidden`).
-(def- test-suite-a64 ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+(def- test-suite-a64 ((alien str) (d str) (clang (list str)) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((f-fs (cat d "/fs.aln"))
          (f-host (cat d "/hosted.aln"))
          (f-acr (cat d "/acr.aln"))
@@ -404,20 +519,22 @@
          (o-and (cat d "/a64_and_fs.o"))
          (o-and-h (cat d "/a64_and_host.o"))
          (o-acr (cat d "/a64_lin_acr.o"))
-         (r1 (sys-exec (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden" "-O2"
+         (w-a64 (hv-wrap-exe-obj d "fs" "aarch64-linux"))
+         (st st0)
+         (r1 (sys-exec (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "fs_" "--freestanding" "--hidden" "-O2"
                              "--file" f-fs "--out-obj" o-lin "--emit-header" h-lin) ""))
-         (st (chk (fx= (at r1 0) 0) "a64-linux: build --lib --freestanding --hidden" (cat (at r1 1) (at r1 2)) st0))
-         (st (audit-elf-vis "a64-linux: ELF64 GLOBAL HIDDEN" o-lin t (list "hv_fs_calc") nil nil tools st))
-         (r2 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--freestanding" "--hidden" "-O2"
+         (st (chk (fx= (at r1 0) 0) "a64-linux: build --lib --freestanding --hidden" (cat (at r1 1) (at r1 2)) st))
+         (st (audit-elf-vis "a64-linux: ELF64 GLOBAL HIDDEN" o-lin t (list "hv_fs_calc" "fs_alien_lib_init") nil nil tools st))
+         (r2 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--lib-prefix" "fs_" "--freestanding" "--hidden" "-O2"
                              "--file" f-fs "--out-obj" o-and) ""))
          (st (chk (fx= (at r2 0) 0) "a64-android: build --lib --freestanding --hidden" (cat (at r2 1) (at r2 2)) st))
-         (st (audit-elf-vis "a64-android: ELF64 GLOBAL HIDDEN" o-and t (list "hv_fs_calc") nil nil tools st))
-         (r3 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--hidden" "-O2"
+         (st (audit-elf-vis "a64-android: ELF64 GLOBAL HIDDEN" o-and t (list "hv_fs_calc" "fs_alien_lib_init") nil nil tools st))
+         (r3 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--lib-prefix" "hosted_" "--hidden" "-O2"
                              "--file" f-host "--out-obj" o-and-h) ""))
          (st (chk (fx= (at r3 0) 0) "a64-android: build hosted --lib --hidden" (cat (at r3 1) (at r3 2)) st))
          (st (audit-elf-vis "a64-android hosted: ELF64 GLOBAL HIDDEN" o-and-h t
-               (list "hv_hosted_calc" "alien_lib_init") nil nil tools st))
-         (r4 (sys-exec (list alien "--target" "aarch64-linux" "--acr" "--lib" "--hidden" "-O2"
+               (list "hv_hosted_calc" "hosted_alien_lib_init") nil nil tools st))
+         (r4 (sys-exec (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "hac_" "--acr" "--hidden" "-O2"
                              "--file" f-acr "--out-obj" o-acr) "")))
     (->> st
       (chk (fx= (at r4 0) 0)
@@ -427,11 +544,11 @@
         "a64-linux ACR: ELF64 GLOBAL HIDDEN (preserved across target rewrite)"
         o-acr
         t
-        (list "hv_acr_calc" "alien_lib_init" "alien_lib_shutdown")
+        (list "hv_acr_calc" "hac_alien_lib_init" "hac_alien_lib_shutdown")
         nil
         nil
         tools)
-      (test-a64-link-and-qemu d o-lin h-lin tools))))
+      (test-a64-link-and-qemu d o-lin h-lin w-a64 clang tools))))
 
 ;; Suite 3: Typed Alien-S (`x86-64-none`, `aarch64-none`, `def`/`def-`, `--verify-ir`, `--trap-mode extern`, `--lean --alien-s`).
 (def- test-suite-alien-s ((alien str) (irv str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -510,7 +627,13 @@
     st))
 
 ;; Verify `(export-c "ALIEN_VIS_HIDDEN" ...)` and host `#define ALIEN_VIS_HIDDEN 42` preservation across clang/clang++/gcc.
-(def- test-header-collision-free ((alien str) (d str) (h-fs str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+;; The two small C probes test that the generated header compiles, and this
+;; suite reads pass or fail from the compiler's exit code. Each leg uses the
+;; compiler it names, so an installed Clang and an installed GCC both run here
+;; whatever CC holds.
+(def- test-header-collision-free ((alien str) (d str) (h-fs str) (clang (list str)) (gcc (list str))
+                                  (clangxx (list str)) (tools map) (st0 (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !exec)
   (let* ((f-col (cat d "/col.aln"))
          (o-col (cat d "/col.o"))
          (h-col (cat d "/col.h"))
@@ -526,102 +649,92 @@
                        (not (s/contains ht "#undef ALIEN_VIS_HIDDEN"))
                        (s/contains ht "int64_t ALIEN_VIS_HIDDEN("))
                "header collision: emits pragma push/pop with zero ALIEN_VIS_HIDDEN macro" ht st))
-         (cc (cat d "/col_use.c"))
+         (use-c (cat d "/col_use.c"))
          (hm (cat d "/host_macro.c"))
-         (_w1 (write-file cc (cat "#include \"" h-col "\"\n"
+         (_w1 (write-file use-c (cat "#include \"" h-col "\"\n"
                                   "int64_t call_col(int64_t a, int64_t b) { return ALIEN_VIS_HIDDEN(a, b); }\n")))
          (_w2 (write-file hm (cat "#define ALIEN_VIS_HIDDEN 42\n#include \"" h-fs "\"\n"
                                   "int64_t use_host_macro(int64_t b) { return hv_fs_calc(ALIEN_VIS_HIDDEN, b); }\n")))
-         (cl (get tools "clang")) (clpp (get tools "clang++")) (gc (get tools "gcc"))
-         (st (if (null cl)
-               (rec-skip "header collision: clang C11 -Wreserved-identifier" "clang" st)
-               (let* ((r1 (sys-exec (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
-                                          cc "-o" (cat d "/col_c11.o")) ""))
+         (st (if (null clang)
+               (rec-skip "header collision: clang C11 -Wreserved-identifier" "Clang C compiler" st)
+               (let* ((r1 (sh/exec-cmd (append clang (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
+                                                         use-c "-o" (cat d "/col_c11.o"))) ""))
                       (st1 (chk (fx= (at r1 0) 0) "header collision: clang C11 -Wreserved-identifier on export-c ALIEN_VIS_HIDDEN"
                              (cat (at r1 1) (at r1 2)) st))
-                      (r2 (sys-exec (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
-                                          hm "-o" (cat d "/hm_c11.o")) "")))
+                      (r2 (sh/exec-cmd (append clang (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
+                                                         hm "-o" (cat d "/hm_c11.o"))) "")))
                  (chk (fx= (at r2 0) 0) "header collision: host #define ALIEN_VIS_HIDDEN 42 preserved across include"
                    (cat (at r2 1) (at r2 2)) st1))))
-         (st (if (null clpp)
-               (rec-skip "header collision: clang++ C++20 -Wreserved-identifier" "clang++" st)
-               (let ((r3 (sys-exec (list clpp "-std=c++20" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier"
-                                         "-fPIC" "-x" "c++" "-c" cc "-o" (cat d "/col_cpp20.o")) "")))
+         (st (if (null clangxx)
+               (rec-skip "header collision: clang++ C++20 -Wreserved-identifier" "Clang C++ compiler" st)
+               (let ((r3 (sh/exec-cmd (append clangxx (list "-std=c++20" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier"
+                                                        "-fPIC" "-x" "c++" "-c" use-c "-o" (cat d "/col_cpp20.o"))) "")))
                  (chk (fx= (at r3 0) 0) "header collision: clang++ C++20 -Wreserved-identifier on export-c ALIEN_VIS_HIDDEN"
                    (cat (at r3 1) (at r3 2)) st))))
-         (st (if (null gc)
+         (st (if (null gcc)
                (rec-skip "header collision: gcc C11 -Wall -Wextra -Werror" "gcc" st)
-               (let ((r4 (sys-exec (list gc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-c"
-                                         cc "-o" (cat d "/col_gcc.o")) "")))
+               (let ((r4 (sh/exec-cmd (append gcc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-c"
+                                                        use-c "-o" (cat d "/col_gcc.o"))) "")))
                  (chk (fx= (at r4 0) 0) "header collision: gcc C11 -Wall -Wextra -Werror on export-c ALIEN_VIS_HIDDEN"
                    (cat (at r4 1) (at r4 2)) st)))))
     st))
 
 ;; Suite 5: `--hidden --emit-header` strict C11 + C++20 compilation, collision checks, and live C++20 `.so` execution.
-(def- test-suite-headers ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+;; The header probes are small C and C++ programs, because compiling a header
+;; is the thing under test, while the live C++20 call goes through the Pure
+;; Alien hv_dl auditor.
+(def- test-suite-headers ((alien str) (d str) (clang (list str)) (gcc (list str)) (clangxx (list str))
+                          (dl-exe str) (tools map) (st0 (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !exec)
   (let* ((h-host (cat d "/hosted_o2.h"))
          (h-fs (cat d "/fs_o2.h"))
          (h-s (cat d "/s_x64.h"))
          (o-fs (cat d "/fs_o2.o"))
          (o-s (cat d "/s_x64.o"))
-         (st (test-header-collision-free alien d h-fs tools st0))
-         (cl (get tools "clang")) (clpp (get tools "clang++"))
+         (st (test-header-collision-free alien d h-fs clang gcc clangxx tools st0))
          (c11 (cat d "/chk_c11.c"))
          (cpp (cat d "/chk_cpp20.cpp"))
          (so (cat d "/libcpp20_hid.so"))
-         (drv (cat d "/cpp20_drv.c"))
-         (bin (cat d "/cpp20_drv"))
          (_w1 (write-file c11
                 (cat "#include \"" h-host "\"\n#include \"" h-fs "\"\n#include \"" h-s "\"\n"
                      "int64_t c11_check(int64_t a, int64_t b) {\n"
                      "  return hv_fs_calc(a, b) + s_pub_calc(a, b);\n}\n")))
-         (st (if (null cl)
-               (rec-skip "header C11 compilation" "clang" st)
-               (let* ((r1 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
-                                          "-fvisibility=hidden" "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_hid.o")) ""))
+         (st (if (null clang)
+               (rec-skip "header C11 compilation" "Clang C compiler" st)
+               (let* ((r1 (sh/exec-cmd (append clang (list "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
+                                                         "-fvisibility=hidden" "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_hid.o"))) ""))
                       (st1 (chk (fx= (at r1 0) 0) "header C11 -fvisibility=hidden -Wall -Wextra -Werror -Wreserved-identifier"
                              (cat (at r1 1) (at r1 2)) st))
-                      (r2 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
-                                          "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_def.o")) "")))
+                      (r2 (sh/exec-cmd (append clang (list "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
+                                                         "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_def.o"))) "")))
                  (chk (fx= (at r2 0) 0) "header C11 default visibility -Wall -Wextra -Werror -Wreserved-identifier"
                    (cat (at r2 1) (at r2 2)) st1))))
          (_w2 (write-file cpp
                 (cat "#include \"" h-host "\"\n#include \"" h-fs "\"\n#include \"" h-s "\"\n"
                      "extern \"C\" __attribute__((visibility(\"default\"))) int64_t cpp20_wrap(int64_t a, int64_t b) {\n"
-                     "  if (fs_o2_alien_lib_init() != 0) return -1;\n"
+                     "  if (fs_alien_lib_init() != 0) return -1;\n"
                      "  int64_t r = hv_fs_calc(a, b) + s_pub_calc(a, b);\n"
-                     "  if (fs_o2_alien_lib_thread_detach() != 0) return -2;\n"
-                     "  if (fs_o2_alien_lib_shutdown() != 0) return -3;\n"
+                     "  if (fs_alien_lib_thread_detach() != 0) return -2;\n"
+                     "  if (fs_alien_lib_shutdown() != 0) return -3;\n"
                      "  return r;\n}\n")))
-         (st (if (null clpp)
-               (rec-skip "header C++20 compilation + -shared link" "clang++" st)
-               (let* ((r3 (sys-exec (list clpp "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
-                                          "-fvisibility=hidden" "-fPIC" "-c" cpp "-o" (cat d "/chk_cpp_hid.o")) ""))
+         (st (if (null clangxx)
+               (rec-skip "header C++20 compilation + -shared link" "Clang C++ compiler" st)
+               (let* ((r3 (sh/exec-cmd (append clangxx (list "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
+                                                         "-fvisibility=hidden" "-fPIC" "-c" cpp "-o" (cat d "/chk_cpp_hid.o"))) ""))
                       (st1 (chk (fx= (at r3 0) 0) "header C++20 -fvisibility=hidden -Wall -Wextra -Werror -Wreserved-identifier"
                              (cat (at r3 1) (at r3 2)) st))
-                      (r4 (sys-exec (list clpp "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
-                                          "-fPIC" "-shared" cpp o-fs o-s "-o" so) ""))
+                      (r4 (sh/exec-cmd (append clangxx (list "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
+                                                         "-fPIC" "-shared" cpp o-fs o-s "-o" so)) ""))
                       (st2 (chk (fx= (at r4 0) 0) "header C++20 -shared link against --hidden .o files"
                              (cat (at r4 1) (at r4 2)) st1))
                       (st3 (check-dynsym "header C++20 .so: exports cpp20_wrap and ZERO hidden Alien symbols"
-                             so (list "cpp20_wrap") (list "hv_fs_calc" "s_pub_calc" "s_pub_byte") tools st2)))
-                 (if (null cl)
-                   (rec-skip "header C++20 live driver build" "clang" st3)
-                   (let* ((_w3 (write-file drv
-                                 (cat "#include <dlfcn.h>\n#include <stdint.h>\n"
-                                      "int main(void) {\n"
-                                      "  void *h = dlopen(\"" so "\", RTLD_NOW);\n"
-                                      "  if (!h) return 2;\n"
-                                      "  int64_t (*fn)(int64_t, int64_t) = (int64_t (*)(int64_t, int64_t))dlsym(h, \"cpp20_wrap\");\n"
-                                      "  if (!fn) return 3;\n"
-                                      "  int64_t v = fn(10, 3);\n"
-                                      "  dlclose(h);\n"
-                                      "  return (v == 133) ? 0 : 4;\n}\n")))
-                          (r5 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-std=c11" drv "-o" bin "-ldl") ""))
-                          (st4 (chk (fx= (at r5 0) 0) "header C++20 live driver build" (cat (at r5 1) (at r5 2)) st3))
-                          (r6 (sys-exec (list bin) "")))
-                     (chk (fx= (at r6 0) 0) "header C++20 live .so call (90 + 43 == 133)"
-                       (cat (at r6 1) (at r6 2)) st4)))))))
+                             so (list "cpp20_wrap") (list "hv_fs_calc" "s_pub_calc" "s_pub_byte") tools st2))
+                      (r6 (if (equal dl-exe "")
+                             (vec 1 "" "hv_dl host missing")
+                             (sh/exec-cmd (list dl-exe so "cpp20_wrap" "hv_fs_calc" "10" "3" "133") "")))
+                      (st4 (chk (and (fx= (at r6 0) 0) (s/contains (at r6 1) "HV_DL_OK"))
+                             "header C++20 live .so call (90 + 43 == 133)" (cat (at r6 1) (at r6 2)) st3)))
+                 st4))))
     st))
 
 ;; Suite 6: Negative fail-closed rejections (incl. direct ACR compiler CLI) + default STV_DEFAULT / 0x0f preservation.
@@ -684,18 +797,28 @@
     (print "=== P1 Hidden Symbol Visibility (--hidden) Multi-Target Suite ===")
     (sh/with-temp-dir "alien-hidden-vis-"
       (lambda (d)
-        (let* ((s1 (test-suite-x64 alien d tools (cons 0 0)))
-               (s2 (test-suite-a64 alien d tools s1))
+        ;; An invalid explicit CC, CXX, CLANG, GCC or CLANGXX fails loudly here.
+        ;; Each named compiler is probed on its own, so a leg skips only when the
+        ;; compiler it needs really isn't installed, and skips fail only under
+        ;; --no-skip or ALIEN_NO_SKIP=1 (plain CI=true/CI=1 prints [SKIP]).
+        (let* ((cc (ch/cc-command))
+               (clang (resolve-clang cc))
+               (gcc (resolve-gcc cc))
+               (clangxx (resolve-clangxx))
+               (dl-exe (hv-dl-exe d cc))
+               (s1 (test-suite-x64 alien d cc clang tools (cons 0 0)))
+               (s2 (test-suite-a64 alien d clang tools s1))
                (s3 (test-suite-alien-s alien irv d tools s2))
                (s4 (test-suite-macho alien irv d s3))
-               (s5 (test-suite-headers alien d tools s4))
+               (s5 (test-suite-headers alien d clang gcc clangxx dl-exe tools s4))
                (s6 (test-suite-neg-and-default alien comp d tools s5))
                (nf (st-fail s6))
-               (ns (st-skip s6)))
+               (ns (st-skip s6))
+               (fail (fx+ nf (if (w125a-no-skip-strict-p) ns 0))))
           (print (cat "=== hidden_visibility_test: "
                    (cond
                      ((and (fx= nf 0) (fx= ns 0)) "ALL PASSED (0 failures, 0 skips)")
                      ((fx= nf 0) (cat "PASSED-WITH-SKIPS (0 failures, " (str ns) " skips)"))
                      (t (cat (str nf) " FAILURES, " (str ns) " skips")))
                    " ==="))
-          (if (fx= nf 0) 0 1))))))
+          (if (fx= fail 0) 0 1))))))

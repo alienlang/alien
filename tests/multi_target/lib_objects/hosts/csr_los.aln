@@ -1,0 +1,212 @@
+;;; tests/multi_target/lib_objects/hosts/csr_los.aln -- Pure Alien C-ABI host for the
+;;; lazy-LOS leg of lib_cold_start_rss_test.aln.
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_
+;;; --verify-ir` and links the resulting
+;;; object with `-Wl,--defsym=main=h_main`; the real library `.so` is dlopened by
+;;; path argument. Every call into the library under test goes through `u/open-lib`
+;;; / `u/sym` plus the `lh_call` callee-saved probe of
+;;; `tests/multi_target/fixtures/leaf_cabi/cs_x64.S` (via `lib_host_util`), so
+;;; clobbered `rbx, rbp, r12-r15` trap loudly.
+;;;
+;;; One worker thread registers a lazy
+;;; receiver, reports RSS, receives 40 x 1 MiB LOS messages (trimming every 10th),
+;;; checks dead-LOS RSS did not leak, holds 40 handles, receives 16 more, checks
+;;; the held handles, frees them, checks RSS dropped, detaches; the main thread
+;;; starts the two sender bursts in the phase gaps, then detaches and shuts down.
+;;; Anonymous RSS comes from /proc/self/smaps_rollup, and it covers this Alien
+;;; host and the library together. Only deltas are asserted, so the host's own
+;;; steady footprint doesn't enter the thresholds, although anything the host
+;;; allocates or frees inside a window still does.
+;;; Prints LOS_OK on success.
+;;; Exit codes (read by the suite): 0 with LOS_OK passes, 77 (/proc unreadable) skips, and any other code fails with that code naming the step (9 is usage, 10 is dlopen or thread-create, 11/12 are senders, 20+ is worker/wait, 30 is shutdown).
+
+(import lib_host_util :as u)
+(import str :as s)
+
+(extern-c h-usleep "usleep" ((us u32)) -> i32)
+(extern-c lh-fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; Decimal value of s from i on.
+(def- dec-prefix ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code-at s i)))
+      (if (or (fx< c 48) (fx> c 57)) acc (dec-prefix s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))))))
+
+;; Nth whitespace token of a line as decimal (0 when absent).
+(def- page-tok-loop ((ws (list str)) (want i64) (i i64)) -> i64
+  (cond
+    ((null ws) 0)
+    ((fx= i want) (dec-prefix (car ws) 0 0))
+    (t (page-tok-loop (cdr ws) want (fx+ i 1)))))
+
+(def- page-tok ((line str) (want i64)) -> i64
+  (page-tok-loop (s/split-ws line) want 0))
+
+(def- find-anon ((lines (list str))) -> (? i64)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "Anonymous:") (page-tok (car lines) 1))
+    (t (find-anon (cdr lines)))))
+
+;; Anonymous Rss KiB, or nil when /proc/self/smaps_rollup cannot be read.
+(def- rss-kib () -> (? i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/smaps_rollup")))))
+    (if (eq (at r 0) 'ok) (find-anon (s/split-lines (at r 1))) nil)))
+
+;; Worker block layout: +0 pthread_t, +8 phase, +16 result, +24 start, +32 reg,
+;; +40 recv_len, +48 recv_hold, +56 check_hold, +64 free_hold, +72 trim, +80 detach.
+(def- trim-at-p ((i i64)) -> bool
+  (or (fx= i 9) (fx= i 19) (fx= i 29) (fx= i 39)))
+
+(def- recvn ((b int) (i i64) (n i64) (len-addr int) (trim-addr int)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((not (= (u/call1 len-addr 0) 1048576)) 2)
+    (t
+     (progn
+       (if (and (fx= n 40) (trim-at-p i)) (u/life trim-addr) nil)
+       (recvn b (fx+ i 1) n len-addr trim-addr)))))
+
+;; Receive 40 handles into hs, or step 4 on the first bad one.
+(def- recv-holds ((hs int) (i i64) (hold-addr int)) -> i64 !ffi
+  (if (fx>= i 40)
+    0
+    (let ((hv (u/call1 hold-addr 0)))
+      (if (<= hv 0)
+        4
+        (progn (ffi-write-i64 hs (fx* 8 i) hv) (recv-holds hs (fx+ i 1) hold-addr))))))
+
+;; Check the 40 held handles, or step 6 on the first corrupted one.
+(def- check-holds ((hs int) (i i64) (chk-addr int)) -> i64 !ffi
+  (if (fx>= i 40)
+    0
+    (let ((v (u/call1 chk-addr (ffi-read-i64 hs (fx* 8 i)))))
+      (if (or (< v (fx+ 1048576 33)) (> v (fx+ 1048576 96))) 6 (check-holds hs (fx+ i 1) chk-addr)))))
+
+;; Free the 40 held handles, or step 7 on the first failure.
+(def- free-holds ((hs int) (i i64) (free-addr int)) -> i64 !ffi
+  (cond
+    ((fx>= i 40) 0)
+    ((not (= (u/call1 free-addr (ffi-read-i64 hs (fx* 8 i))) 1)) 7)
+    (t (free-holds hs (fx+ i 1) free-addr))))
+
+(def- wkr ((b int)) -> i64 (!io !ffi !fs-ro !try)
+  (let* ((reg (ffi-read-ptr b 32))
+         (len-addr (ffi-read-ptr b 40))
+         (hold-addr (ffi-read-ptr b 48))
+         (chk-addr (ffi-read-ptr b 56))
+         (free-addr (ffi-read-ptr b 64))
+         (trim-addr (ffi-read-ptr b 72))
+         (det (ffi-read-ptr b 80)))
+    (if (not (= (u/call1 reg 0) 1))
+      1
+      (let ((r0 (rss-kib)))
+        (if (null r0)
+          77
+          (progn
+            (ffi-write-i64 b 8 1)
+            (let ((rc1 (recvn b 0 40 len-addr trim-addr)))
+              (if (not (fx= rc1 0))
+                rc1
+                (let ((r-dead (rss-kib)))
+                  (cond
+                    ((null r-dead) 77)
+                    ((fx> (fx- r-dead r0) 20480) 3)
+                    (t
+                     (progn
+                       (ffi-write-i64 b 8 2)
+                       (let* ((hs (u/alloc 320))
+                              (rc4 (recv-holds hs 0 hold-addr)))
+                         (if (not (fx= rc4 0))
+                           rc4
+                           (let ((rc5 (recvn b 0 16 len-addr trim-addr)))
+                             (if (not (fx= rc5 0))
+                               5
+                               (progn
+                                 (u/life trim-addr)
+                                 (let ((rc6 (check-holds hs 0 chk-addr)))
+                                   (if (not (fx= rc6 0))
+                                     rc6
+                                     (let ((r-held (rss-kib)))
+                                       (if (null r-held)
+                                         77
+                                         (let ((rc7 (free-holds hs 0 free-addr)))
+                                           (if (not (fx= rc7 0))
+                                             rc7
+                                             (progn
+                                               (u/life trim-addr)
+                                               (let ((r-freed (rss-kib)))
+                                                 (cond
+                                                   ((null r-freed) 77)
+                                                   ((fx< (fx- r-held r-freed) 30720)
+                                                    8)
+                                                   (t (progn (u/life det) 0))))))))))))))))))))))))))))
+
+(def- worker ((b int)) -> int (!io !ffi !fs-ro !try)
+  (let ((rc (wkr b)))
+    (ffi-write-i64 b 16 rc)
+    (if (fx= rc 0) nil (ffi-write-i64 b 8 99))
+    0))
+
+;; Wait until phase >= want (or 99 = worker error); t when the wanted phase arrived.
+(def- wait-phase ((b int) (want i64)) -> bool !ffi
+  (let ((p (ffi-read-i64 b 8)))
+    (cond
+      ((fx>= p want) t)
+      ((fx= p 99) nil)
+      (t (progn (h-usleep 10000) (wait-phase b want))))))
+
+;; Body; returns the process exit code directly.
+(def- do-check ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/prepare 4)
+  (let ((so (u/arg argc argv 1 "")))
+    (if (equal so "")
+      9
+      (let ((h (u/open-lib "LOS" so)))
+        (if (= h 0)
+          10
+          (let* ((start (u/sym h "llos_start"))
+                 (reg (u/sym h "llos_reg"))
+                 (len-addr (u/sym h "llos_recv_len"))
+                 (hold-addr (u/sym h "llos_recv_hold"))
+                 (chk-addr (u/sym h "llos_check_hold"))
+                 (free-addr (u/sym h "llos_free_hold"))
+                 (trim-addr (u/sym h "alien_lib_thread_trim"))
+                 (det (u/sym h "alien_lib_thread_detach"))
+                 (sd (u/sym h "alien_lib_shutdown"))
+                 (b (u/alloc 96)))
+            (ffi-write-i64 b 8 0)
+            (ffi-write-i64 b 16 0)
+            (ffi-write-ptr b 32 reg)
+            (ffi-write-ptr b 40 len-addr)
+            (ffi-write-ptr b 48 hold-addr)
+            (ffi-write-ptr b 56 chk-addr)
+            (ffi-write-ptr b 64 free-addr)
+            (ffi-write-ptr b 72 trim-addr)
+            (ffi-write-ptr b 80 det)
+            (cond
+              ((not (u/start-all (lh-fn-addr (ffi-callback worker ((a c-ptr)) -> c-ptr)) b 96 1))
+               10)
+              ((not (wait-phase b 1)) 20)
+              ((not (= (u/call start 2 40 7) 1)) 11)
+              ((not (wait-phase b 2)) 20)
+              ((not (= (u/call start 2 56 17) 1)) 12)
+              ((not (u/join-all b 96 1)) 20)
+              (t
+               (let ((wrc (ffi-read-i64 b 16)))
+                 (if (not (fx= wrc 0))
+                   (fx+ 20 wrc)
+                   (progn
+                     (u/life det)
+                     (cond
+                       ((not (fx= (u/life sd) 0)) 30)
+                       ((= (u/open-calls) 0)
+                        (progn (u/close-lib h) (print "LOS_OK") 0))
+                       (t 31)))))))))))))
+
+;; Linked as main; no image argument is a usage error, never a pass.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx< argc 2) 9 (do-check argc argv)))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

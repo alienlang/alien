@@ -1,0 +1,50 @@
+;;; tests/multi_target/lib_objects/hosts/bss_io.aln -- Pure Alien C-ABI host for the
+;;; AF_UNIX leg of lib_bss_gc_cap_test.aln (part A).
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_
+;;; --verify-ir` (r15 thread context, while the library under test keeps its
+;;; context in %gs) and links the resulting object statically against
+;;; the real `io --lib` object with `-Wl,--defsym=main=h_main` (+ `-rdynamic` so
+;;; the library's default-visible exports resolve through `dlsym`). Every call
+;;; into the library under test goes through the `lh_call` callee-saved probe of
+;;; `tests/multi_target/fixtures/leaf_cabi/cs_x64.S` (via `lib_host_util`), so
+;;; clobbered `rbx, rbp, r12-r15` trap loudly.
+;;;
+;;; Usage: bss_io <sock-path>: unlinks the path, calls `alien_lib_init`,
+;;; `ux_roundtrip(path)` (expecting 1), unlinks the path again,
+;;; `alien_lib_thread_detach`, `alien_lib_shutdown` (expecting 0); prints `1:0`.
+
+(import lib_host_util :as u)
+
+(extern-c h-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c h-unlink "unlink" ((path c-ptr)) -> i32)
+
+;; Address of `name` in this process, or an error naming it.
+(def- hsym ((name str)) -> int !ffi
+  (let ((p (h-dlsym 0 (u/cstr name))))
+    (if (= p 0) (error (cat "bss_io: missing symbol " name)) p)))
+
+(def- do-check ((argc i64) (argv int)) -> bool (!io !ffi)
+  (u/prepare 4)
+  (let* ((sock (u/arg argc argv 1 ""))
+         (init-addr (hsym "alien_lib_init"))
+         (ux-addr (hsym "ux_roundtrip"))
+         (det-addr (hsym "alien_lib_thread_detach"))
+         (sd-addr (hsym "alien_lib_shutdown")))
+    (if (equal sock "")
+      nil
+      (progn
+        (h-unlink (u/cstr sock))
+        (if (not (fx= (u/life init-addr) 0))
+          nil
+          (let ((r (u/call1 ux-addr (u/cstr sock))))
+            (h-unlink (u/cstr sock))
+            (u/life det-addr)
+            (let ((s (u/life sd-addr)))
+              (print (cat (str r) ":" (str s)))
+              (and (= r 1) (fx= s 0) (= (u/open-calls) 0)))))))))
+
+;; Linked as main; no socket path is a usage error, never a pass.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !try)
+  (if (fx< argc 2) (u/run "BSSIO" nil) (u/run "BSSIO" (do-check argc argv))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

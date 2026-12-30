@@ -3,13 +3,43 @@
 ;; GC allocation, 4 MiB demand-paged nursery on first alloc) and 64 KiB first --lib perm
 ;; slab, keeping cold-start anonymous RSS < 64 KiB and VmSize < 1 MiB, plus lazy-TC
 ;; LOS/shared-binary GC sweep and freed FFI-handle shared-binary reclamation.
-;; Covers: x86-64 Linux (live C harness with /proc/self/smaps check, multi-thread
-;; attach/detach, cold alien_lib_thread_trim on lazy TC, with-arena before first alloc,
-;; heavy allocation + growth, lazy-TC LOS/shared-binary sweep + 40-handle live/free
-;; retention, and shutdown), plus cross-target --verify-ir (AArch64, Win64).
+;; Covers: x86-64 Linux (live Pure Alien hosts `hosts/csr_cold.aln` + `hosts/csr_los.aln`
+;; with /proc/self/statm + smaps_rollup checks, multi-thread attach/detach, cold
+;; alien_lib_thread_trim on lazy TC, with-arena before first alloc, heavy allocation +
+;; growth, lazy-TC LOS/shared-binary sweep + 40-handle live/free retention, and
+;; shutdown), plus cross-target --verify-ir (AArch64, Win64).
+;; The hosts are Pure Alien drivers, compiled `--lib --lib-prefix h_
+;; --verify-ir` and linked `-Wl,--defsym=main=h_main`. They open the real
+;; library `.so` at run time and make every library call through the lh_call
+;; callee-saved probe, while the linker command comes from
+;; `ml.cabi_harness/cc-command`. No C source is written or compiled here.
+;;
+;; What the numbers include: the measured process holds the Alien host as well
+;; as the library, so neither RSS nor VmSize is the library alone. The cold legs
+;; only assert deltas across the window that starts just before dlopen, and the
+;; host warms its nursery and malloc arenas first so its own allocations in that
+;; window reuse mapped memory. The anonymous-RSS delta still includes whatever
+;; the host and the dynamic loader touch, and the VmSize delta also includes the
+;; file mappings that dlopen adds for the `.so` itself. Both effects make the
+;; deltas larger than the library's own anonymous footprint, so passing these
+;; thresholds is a stronger statement than the thresholds alone suggest, but
+;; the deltas shouldn't be quoted as the library's footprint. The LOS legs
+;; likewise assert anonymous-RSS deltas for the whole host process.
 
 (import sh :as sh)
-(import mt_test_helpers :only (resolve-cmd))
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import mt_test_helpers :only (lib-host-link tally3-check tally3-skip))
+
+;; True when a missing optional tool must fail this suite: --no-skip,
+;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set (not "0"). Plain CI=true/CI=1
+;; prints [SKIP] and counts it.
+(def- w125a-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
 
 (def- must-run ((argv list) (label str)) -> str (!io !exec)
   (let* ((r (sh/exec-cmd argv ""))
@@ -17,9 +47,6 @@
     (if (not (= rc 0))
       (error (cat label (cat " failed (rc=" (cat (number-to-string rc) (cat "): " (cat (vec-ref r 1) (vec-ref r 2)))))))
       (vec-ref r 1))))
-
-(def- assert-true ((cond-val bool) (msg str)) -> nil
-  (if (not cond-val) (error (cat "ASSERT FAILED: " msg)) nil))
 
 (def- cold-lib-aln-src () -> str
   (string-join
@@ -53,105 +80,54 @@
       "(export-c \"cold_large\" large-first ((n i64)) -> i64)")
     "\n"))
 
-(def- cold-main-c-src () -> str
-  (string-join
-    (list
-      "#include <stdint.h>"
-      "#include <stddef.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#include <dlfcn.h>"
-      "#include <pthread.h>"
-      "static int read_anon_kib(long *out_vm, long *out_rss) {"
-      "  FILE *f = fopen(\"/proc/self/smaps\", \"r\");"
-      "  if (!f) return 0;"
-      "  char hdr[512] = \"\", line[256];"
-      "  long sz = 0, rss = 0, vm_tot = 0, rss_tot = 0;"
-      "  int have = 0;"
-      "  while (fgets(line, sizeof(line), f)) {"
-      "    unsigned long a, b;"
-      "    if (sscanf(line, \"%lx-%lx \", &a, &b) == 2) {"
-      "      if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
-      "        vm_tot += sz; rss_tot += rss;"
-      "      }"
-      "      strncpy(hdr, line, sizeof(hdr) - 1); hdr[sizeof(hdr) - 1] = 0;"
-      "      sz = rss = 0; have = 1;"
-      "    } else if (sscanf(line, \"Size: %ld kB\", &sz) == 1) {}"
-      "    else if (sscanf(line, \"Rss: %ld kB\", &rss) == 1) {}"
-      "  }"
-      "  if (have && !strchr(hdr, '/') && !strchr(hdr, '[') && sz >= 64) {"
-      "    vm_tot += sz; rss_tot += rss;"
-      "  }"
-      "  fclose(f);"
-      "  *out_vm = vm_tot; *out_rss = rss_tot;"
-      "  return 1;"
-      "}"
-      "typedef int64_t (*fn_i64_i64)(int64_t, int64_t);"
-      "typedef int64_t (*fn_i64_v)(void);"
-      "typedef int64_t (*fn_i64_1)(int64_t);"
-      "typedef int64_t (*fn_view)(const uint8_t *, size_t);"
-      "typedef void (*fn_v)(void);"
-      "static fn_i64_i64 g_add; static fn_i64_1 g_arena; static fn_i64_1 g_grow; static fn_i64_1 g_large; static fn_v g_detach; static fn_i64_v g_trim;"
-      "static void *thr_fn(void *arg) {"
-      "  int id = (int)(intptr_t)arg;"
-      "  if (g_add(id, 10) != id + 10) return (void *)1;"
-      "  if (g_trim) g_trim();"
-      "  if (id == 3) { if (g_large(200000) != 20000100007LL) return (void *)4; }"
-      "  else { if (g_arena(200) != 20100) return (void *)2; if (g_grow(5000) != 12502500) return (void *)3; }"
-      "  if (g_detach) g_detach();"
-      "  return NULL;"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  long vm0 = 0, rss0 = 0, vm1 = 0, rss1 = 0, vm2 = 0, rss2 = 0;"
-      "  if (!read_anon_kib(&vm0, &rss0)) return 77;"
-      "  void *h = dlopen(argv[1], RTLD_NOW);"
-      "  if (!h) return 10;"
-      "  g_add = (fn_i64_i64)dlsym(h, \"cold_add\");"
-      "  fn_i64_v f_const = (fn_i64_v)dlsym(h, \"cold_const\");"
-      "  fn_view f_sum = (fn_view)dlsym(h, \"cold_sum\");"
-      "  fn_i64_i64 f_alloc = (fn_i64_i64)dlsym(h, \"cold_alloc\");"
-      "  g_grow = (fn_i64_1)dlsym(h, \"cold_grow\");"
-      "  g_arena = (fn_i64_1)dlsym(h, \"cold_arena\");"
-      "  g_large = (fn_i64_1)dlsym(h, \"cold_large\");"
-      "  g_trim = (fn_i64_v)dlsym(h, \"alien_lib_thread_trim\");"
-      "  g_detach = (fn_v)dlsym(h, \"alien_lib_thread_detach\");"
-      "  fn_i64_v f_shut = (fn_i64_v)dlsym(h, \"alien_lib_shutdown\");"
-      "  if (!g_add || !f_const || !f_sum || !f_alloc || !g_grow || !g_arena || !g_large) return 11;"
-      "  if (g_add(19, 23) != 42) return 12;"
-      "  if (g_trim) g_trim();"
-      "  if (f_const() != 10) return 13;"
-      "  if (read_anon_kib(&vm1, &rss1)) {"
-      "    long dvm = vm1 - vm0, drss = rss1 - rss0;"
-      "    if (dvm > 1024) { fprintf(stderr, \"cold VmSize delta=%ld KiB > 1024\\n\", dvm); return 14; }"
-      "    if (drss >= 64) { fprintf(stderr, \"cold RSS delta=%ld KiB >= 64\\n\", drss); return 15; }"
-      "  }"
-      "  uint8_t buf[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};"
-      "  if (f_sum(buf, 16) != 136) return 16;"
-      "  if (read_anon_kib(&vm2, &rss2)) {"
-      "    long dvm = vm2 - vm0, drss = rss2 - rss0;"
-      "    if (dvm > 5120) { fprintf(stderr, \"view VmSize delta=%ld KiB > 5120\\n\", dvm); return 17; }"
-      "    if (drss >= 64) { fprintf(stderr, \"view RSS delta=%ld KiB >= 64\\n\", drss); return 18; }"
-      "  }"
-      "  if (g_grow(200000) != 20000100000LL) return 19;"
-      "  if (g_grow(8000) != 32004000) return 20;"
-      "  pthread_t th[4];"
-      "  for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, thr_fn, (void *)(intptr_t)i) != 0) return 21;"
-      "  for (int i = 0; i < 4; i++) { void *ret = NULL; pthread_join(th[i], &ret); if (ret != NULL) return 22; }"
-      "  if (g_detach) g_detach();"
-      "  if (f_shut && f_shut() != 0) return 23;"
-      "  return 0;"
-      "}")
-    "\n"))
+;; Compile the Pure Alien host `name` from tests/multi_target/lib_objects/hosts/
+;; (`--lib --lib-prefix h_ --verify-ir`, r15 thread context so host and gs library
+;; never share a thread-context register); returns the object path or "".
+(def- build-host ((tmp str) (name str)) -> str (!io !exec !fs !fs-ro)
+  (let* ((obj (cat tmp (cat "/" (cat name ".o"))))
+         (r (sh/exec-cmd (list "./build/alien" "-O2" "--lib" "--lib-prefix" "h_" "--verify-ir" "--lib-tc=r15"
+                               "--lib-dir" "lib" "--lib-dir" "tests/multi_target/fixtures"
+                               "--target" "x86-64-linux"
+                               "--file" (cat "tests/multi_target/lib_objects/hosts/" (cat name ".aln"))
+                               "--out-obj" obj) "")))
+    (if (and (fx= (at r 0) 0) (sh/file-p obj))
+      obj
+      (progn (print-err (cat "host build failed (" name "): " (at r 1) (at r 2))) ""))))
 
-(def- run-suite ((tmp str)) -> str (!io !exec !fs)
+;; Link the Pure Alien host object into an executable (callee-saved probe object
+;; plus `-Wl,--defsym=main=h_main` via lib-host-link, C linker from cabi_harness);
+;; the real library `.so` is dlopened at run time. Returns the path or "".
+(def- link-host ((tmp str) (cc (list str)) (tag str) (host-obj str)) -> str (!io !exec !fs !fs-ro)
+  (let* ((exe (cat tmp (cat "/" (cat tag "_host"))))
+         (cmd (lib-host-link cc "x86-64-linux" host-obj (list "-ldl" "-lpthread") exe))
+         (r (sh/exec-cmd cmd "")))
+    (if (and (fx= (at r 0) 0) (sh/file-p exe))
+      exe
+      (progn (print-err (cat "host link failed (" tag "): " (at r 1) (at r 2))) ""))))
+
+;; Run one linked host against its `.so`, folding its exit code into the tally:
+;; 0 with the OK marker passes, 77 (no /proc) skips, anything else fails loudly.
+;; On failure the exit code (the host step, e.g. 14 VmSize delta, 15 RSS delta)
+;; and the host output are printed, like the base C harness did.
+(def- run-host ((st (list i64)) (label str) (ok-mark str) (exe str) (so str)) -> (list i64) (!io !exec)
+  (let* ((rr (sh/exec-cmd (list exe so) ""))
+         (rrc (vec-ref rr 0))
+         (out (cat (vec-ref rr 1) (vec-ref rr 2))))
+    (cond
+      ((and (fx= rrc 0) (s/contains out ok-mark))
+       (tally3-check st label t))
+      ((fx= rrc 77)
+       (tally3-skip st label "/proc/self/statm or smaps_rollup"))
+      (t
+       (progn (print-err (cat "  detail: " label " exit=" (str rrc) " out=" (s/trunc out 400 "...")))
+              (tally3-check st label nil))))))
+(def- run-suite ((tmp str) (cc (list str)) (st (list i64))) -> (list i64) (!io !exec !fs !fs-ro)
   (let* ((src (cat tmp "/cold_lib.aln"))
          (hdr (cat tmp "/cold_lib.h"))
          (ox64 (cat tmp "/cold_x64.o"))
          (oa64 (cat tmp "/cold_a64.o"))
          (owin (cat tmp "/cold_win.obj"))
          (sox64 (cat tmp "/libcold.so"))
-         (csrc (cat tmp "/cold_main.c"))
-         (cbin (cat tmp "/cold_main"))
          (_ws (write-file src (cold-lib-aln-src)))
          (_bx (must-run (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
                               "--verify-ir" "--emit-header" hdr "--file" src "--out-obj" ox64) "x64 compile"))
@@ -159,24 +135,18 @@
                               "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" oa64) "a64 compile"))
          (_bw (must-run (list "./build/alien" "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
                               "--verify-ir" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" owin) "win64 compile"))
-         (gcc-bin (resolve-cmd "gcc"))
-         (_crun
-           (if (> (string-length gcc-bin) 0)
-             (let* ((_so (must-run (list gcc-bin "-shared" "-o" sox64 ox64 "-lpthread") "link .so"))
-                    (_wc (write-file csrc (cold-main-c-src)))
-                    (_cc (must-run (list gcc-bin "-O2" csrc "-ldl" "-lpthread" "-o" cbin) "gcc harness"))
-                    (rr (sh/exec-cmd (list cbin sox64) ""))
-                    (rrc (vec-ref rr 0)))
-               (cond
-                 ((= rrc 77)
-                  "[SKIP] lib_cold_start_rss: /proc/self/smaps unavailable")
-                 ((= rrc 0) "")
-                 (t
-                  (error (cat "run cold-start RSS harness failed (rc="
-                              (cat (number-to-string rrc) (cat "): " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))
-             "[SKIP] lib_cold_start_rss: gcc not found")))
-    (assert-true t "lib_cold_start_rss_test")
-    _crun))
+         (st0 (tally3-check st "cold lib objects build (x64 + aarch64 + win64 --verify-ir)" t)))
+    (if (null cc)
+      (tally3-skip st0 "cold-start RSS live Pure Alien host" "C linker (cc/gcc/clang)")
+      (let ((host-obj (build-host tmp "csr_cold")))
+        (if (equal host-obj "")
+          (tally3-check st0 "Pure Alien cold host builds (--lib h_ --verify-ir)" nil)
+          (let* ((_so (must-run (append cc (list "-shared" ox64 "-lpthread" "-o" sox64)) "link .so"))
+                 (exe (link-host tmp cc "cold" host-obj)))
+            (if (equal exe "")
+              (tally3-check st0 "cold host links against the real library object" nil)
+              (run-host st0 "cold-start RSS live run (anon <64 KiB RSS, <1 MiB VmSize, 4 threads, shutdown)"
+                        "COLD_OK" exe sox64))))))))
 
 (def- lazy-los-aln-src () -> str
   (string-join
@@ -213,139 +183,41 @@
       "(export-c \"llos_free_hold\" free-hold ((h i64)) -> i64)")
     "\n"))
 
-(def- lazy-los-c-src () -> str
-  (string-join
-    (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#include <pthread.h>"
-      "extern int64_t llos_start(int64_t tid, int32_t n, int32_t tag);"
-      "extern int64_t llos_reg(void);"
-      "extern int64_t llos_recv_len(void);"
-      "extern int64_t llos_recv_hold(void);"
-      "extern int64_t llos_check_hold(int64_t h);"
-      "extern int64_t llos_free_hold(int64_t h);"
-      "extern int64_t alien_lib_thread_trim(void);"
-      "extern void alien_lib_thread_detach(void);"
-      "extern int64_t alien_lib_shutdown(void);"
-      "static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;"
-      "static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;"
-      "static int g_phase = 0;"
-      "static void set_phase(int p) {"
-      "  pthread_mutex_lock(&g_mu); g_phase = p; pthread_cond_signal(&g_cv); pthread_mutex_unlock(&g_mu);"
-      "}"
-      "static int wait_phase(int want) {"
-      "  pthread_mutex_lock(&g_mu);"
-      "  while (g_phase < want) pthread_cond_wait(&g_cv, &g_mu);"
-      "  int p = g_phase;"
-      "  pthread_mutex_unlock(&g_mu);"
-      "  return p;"
-      "}"
-      "static long read_rss_kib(void) {"
-      "  FILE *f = fopen(\"/proc/self/status\", \"r\");"
-      "  if (!f) return -1;"
-      "  char line[256]; long rss = -1;"
-      "  while (fgets(line, sizeof(line), f)) {"
-      "    if (sscanf(line, \"VmRSS: %ld kB\", &rss) == 1) break;"
-      "  }"
-      "  fclose(f);"
-      "  return rss;"
-      "}"
-      "static void *lazy_worker(void *arg) {"
-      "  (void)arg;"
-      "  if (llos_reg() != 1) { set_phase(99); return (void *)1; }"
-      "  long r0 = read_rss_kib();"
-      "  if (r0 < 0) { set_phase(99); return (void *)77; }"
-      "  set_phase(1);"
-      "  for (int i = 0; i < 40; i++) {"
-      "    if (llos_recv_len() != 1048576) { set_phase(99); return (void *)2; }"
-      "    if ((i % 10) == 9) alien_lib_thread_trim();"
-      "  }"
-      "  long r_dead = read_rss_kib();"
-      "  if (r_dead - r0 > 20480) {"
-      "    fprintf(stderr, \"lazy-TC dead LOS leaked RSS delta=%ld KiB (>20480)\\n\", r_dead - r0);"
-      "    set_phase(99); return (void *)3;"
-      "  }"
-      "  set_phase(2);"
-      "  int64_t hs[40];"
-      "  for (int i = 0; i < 40; i++) {"
-      "    hs[i] = llos_recv_hold();"
-      "    if (hs[i] <= 0) return (void *)4;"
-      "  }"
-      "  for (int i = 0; i < 16; i++) {"
-      "    if (llos_recv_len() != 1048576) return (void *)5;"
-      "  }"
-      "  alien_lib_thread_trim();"
-      "  for (int i = 0; i < 40; i++) {"
-      "    int64_t v = llos_check_hold(hs[i]);"
-      "    if (v < 1048576 + 33 || v > 1048576 + 96) {"
-      "      fprintf(stderr, \"live LOS handle %d corrupted: %lld\\n\", i, (long long)v);"
-      "      return (void *)6;"
-      "    }"
-      "  }"
-      "  long r_held = read_rss_kib();"
-      "  for (int i = 0; i < 40; i++) {"
-      "    if (llos_free_hold(hs[i]) != 1) return (void *)7;"
-      "  }"
-      "  alien_lib_thread_trim();"
-      "  long r_freed = read_rss_kib();"
-      "  if (r_held - r_freed < 30720) {"
-      "    fprintf(stderr, \"freed sub=144 handles not reclaimed: held=%ld freed=%ld drop=%ld KiB (<30720)\\n\","
-      "            r_held, r_freed, r_held - r_freed);"
-      "    return (void *)8;"
-      "  }"
-      "  alien_lib_thread_detach();"
-      "  return NULL;"
-      "}"
-      "int main(void) {"
-      "  pthread_t th; void *ret = NULL;"
-      "  if (pthread_create(&th, NULL, lazy_worker, NULL) != 0) return 10;"
-      "  if (wait_phase(1) == 1 && llos_start(2, 40, 7) != 1) return 11;"
-      "  if (wait_phase(2) == 2 && llos_start(2, 56, 17) != 1) return 12;"
-      "  pthread_join(th, &ret);"
-      "  if (ret == (void *)77) return 77;"
-      "  if (ret != NULL) return 20 + (int)(intptr_t)ret;"
-      "  alien_lib_thread_detach();"
-      "  if (alien_lib_shutdown() != 0) return 30;"
-      "  return 0;"
-      "}")
-    "\n"))
-
-(def- run-lazy-los-suite ((tmp str)) -> str (!io !exec !fs)
+(def- run-lazy-los-suite ((tmp str) (cc (list str)) (st (list i64))) -> (list i64) (!io !exec !fs !fs-ro)
   (let* ((src (cat tmp "/lazy_los.aln"))
          (ox64 (cat tmp "/lazy_los_x64.o"))
          (oa64 (cat tmp "/lazy_los_a64.o"))
-         (csrc (cat tmp "/lazy_los_main.c"))
-         (cbin (cat tmp "/lazy_los_main"))
+         (sox64 (cat tmp "/liblos.so"))
          (_ws (write-file src (lazy-los-aln-src)))
          (_bx (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi,actors,net"
                               "--verify-ir" "--file" src "--out-obj" ox64) "lazy-los x64 compile"))
          (_ba (must-run (list "./build/alien" "-O2" "--lib" "--caps" "ffi,actors,net"
                               "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" oa64)
                         "lazy-los a64 compile"))
-         (gcc-bin (resolve-cmd "gcc")))
-    (if (> (string-length gcc-bin) 0)
-      (let* ((_wc (write-file csrc (lazy-los-c-src)))
-             (_cc (must-run (list gcc-bin "-O2" csrc ox64 "-lpthread" "-o" cbin) "gcc lazy-los harness"))
-             (rr (sh/exec-cmd (list cbin) ""))
-             (rrc (vec-ref rr 0)))
-        (cond
-          ((= rrc 77)
-           "[SKIP] lib_cold_start_rss: /proc/self/status unavailable")
-          ((= rrc 0) "")
-          (t
-           (error (cat "run lazy-los harness failed (rc="
-                       (cat (number-to-string rrc) (cat "): " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))
-      "[SKIP] lib_cold_start_rss: gcc not found")))
+         (st0 (tally3-check st "lazy-los lib objects build (x64 + aarch64 --verify-ir)" t)))
+    (if (null cc)
+      (tally3-skip st0 "lazy-los live Pure Alien host" "C linker (cc/gcc/clang)")
+      (let ((host-obj (build-host tmp "csr_los")))
+        (if (equal host-obj "")
+          (tally3-check st0 "Pure Alien los host builds (--lib h_ --verify-ir)" nil)
+          (let* ((_so (must-run (append cc (list "-shared" ox64 "-lpthread" "-o" sox64)) "link los .so"))
+                 (exe (link-host tmp cc "los" host-obj)))
+            (if (equal exe "")
+              (tally3-check st0 "los host links against the real library object" nil)
+              (run-host st0 "lazy-los live run (40-handle retention, RSS reclaim, shutdown)"
+                        "LOS_OK" exe sox64))))))))
 
-(def xa-cli-main () -> int (!io !exec !fs)
-  (let* ((tmp-raw (must-run (list "mktemp" "-d") "mktemp"))
-         (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
-         (skip1 (run-suite tmp))
-         (skip2 (if (> (string-length skip1) 0) skip1 (run-lazy-los-suite tmp)))
-         (_rm (sh/exec-cmd (list "rm" "-rf" tmp) "")))
-    (if (> (string-length skip2) 0)
-      (print skip2)
-      (print "PASS: lib_cold_start_rss_test"))
-    0))
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "alien_cold_start_rss"
+    (lambda ((tmp str))
+      ;; Invalid explicit CC fails loudly here; an absent compiler skips only
+      ;; the legs that need a linker, and those skips fail only under --no-skip
+      ;; or ALIEN_NO_SKIP=1 (plain CI=true/CI=1 prints [SKIP]).
+      (let* ((cc (ch/cc-command))
+             (st (run-lazy-los-suite tmp cc (run-suite tmp cc (list 0 0 0))))
+             (nf (nth 1 st))
+             (ns (nth 2 st))
+             (fail (fx+ nf (if (w125a-no-skip-strict-p) ns 0))))
+        (print (cat "=== lib_cold_start_rss_test: PASS=" (str (nth 0 st))
+                    " FAIL=" (str nf) " SKIP=" (str ns) " ==="))
+        (if (fx= fail 0) 0 1)))))

@@ -1,0 +1,153 @@
+;;; tests/multi_target/lib_objects/hosts/ld_host.aln -- Pure Alien C-ABI host for the
+;;; native leg of lib_defer_cleanup_test.aln.
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_ --verify-ir`
+;;; (r15 thread context, matching the gs library under test) and links the
+;;; resulting object statically against the real `defer_lib.o` with
+;;; `-Wl,--defsym=main=h_main` (+ `-rdynamic` so the library's default-visible
+;;; exports resolve through `dlsym`). Every call into the library under test goes
+;;; through the `lh_call` callee-saved probe of
+;;; `tests/multi_target/fixtures/leaf_cabi/cs_x64.S` (via `lib_host_util`), so
+;;; clobbered `rbx, rbp, r12-r15` trap loudly -- including across `export-c
+;;; :on-error` trap unwinding (the probe frames carry CFI, like the C frames the
+;;; unwinder already crosses).
+;;;
+;;; Runs 13 `export-c :on-error` defer cases (normal LIFO,
+;;; deep/trap/div0/oob errors, cleanup-trap, partial acquisition, GC churn during
+;;; cleanup on trap and on normal return, arena unwind, 20-deep LIFO, nested
+;;; xa-try in cleanup, early return-val, post-trap recovery), then detaches and
+;;; shuts down. Prints LIB_DEFER_NATIVE_ALL_OK on success.
+
+(import lib_host_util :as u)
+
+(extern-c h-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+
+;; Address of `name` in this process, or an error naming it.
+(def- hsym ((name str)) -> int !ffi
+  (let ((p (h-dlsym 0 (u/cstr name))))
+    (if (= p 0) (error (cat "ld_host: missing symbol " name)) p)))
+
+;; True when buf holds the sequence (n, want...): buf[0] == n and buf[1+i] == want[i].
+(def- seq-eq ((buf int) (n i64) (want (list i64))) -> bool !ffi
+  (if (not (fx= (ffi-read-i64 buf 0) n))
+    nil
+    (seq-loop buf want 1)))
+
+(def- seq-loop ((buf int) (want (list i64)) (i i64)) -> bool !ffi
+  (cond
+    ((null want) t)
+    ((not (fx= (ffi-read-i64 buf (fx* 8 i)) (car want))) nil)
+    (t (seq-loop buf (cdr want) (fx+ i 1)))))
+
+;; Raw `alien_last_error()` pointer: 0 is NULL, and an empty string is a
+;; different (nonzero) pointer, so success checks compare this value directly.
+(def- last-err-ptr ((err-addr int)) -> int !ffi
+  (u/call err-addr 0 0 0))
+
+;; Last-error text, or "" only when the raw pointer is NULL.
+(def- last-err ((err-addr int)) -> str !ffi
+  (let ((p (last-err-ptr err-addr)))
+    (if (= p 0) "" (u/text p))))
+
+;; Require `ok`, or stop with an error naming the failed case.
+(def- need ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "ld_host: " what))))
+
+;; Zero the 64-word slot buffer.
+(def- clr ((buf int)) -> int !ffi
+  (clr-loop buf 0))
+
+(def- clr-loop ((buf int) (i i64)) -> int !ffi
+  (if (fx>= i 64) buf (progn (ffi-write-i64 buf (fx* 8 i) 0) (clr-loop buf (fx+ i 1)))))
+
+(def- do-check () -> bool (!io !ffi)
+  (u/prepare 4)
+  (let* ((run-addr (hsym "lib_run"))
+         (deep-addr (hsym "lib_deep"))
+         (tic-addr (hsym "lib_tic"))
+         (early-addr (hsym "lib_early"))
+         (err-addr (hsym "alien_last_error"))
+         (det-addr (hsym "alien_lib_thread_detach"))
+         (sd-addr (hsym "alien_lib_shutdown"))
+         (buf (u/alloc 512)))
+    ;; 1. Normal exit LIFO. Nobody has initialized the library, so this
+    ;; first `lib_run` is also the lazy-initialization check.
+    (clr buf)
+    (need (= (u/call run-addr buf 0 0) 40) "normal ret")
+    (need (= (last-err-ptr err-addr) 0) "normal no err (raw NULL)")
+    (need (seq-eq buf 3 (list 12 11 21)) "normal LIFO")
+    ;; 2. Deep user error -> nested cleanups -> :on-error -99.
+    (clr buf)
+    (need (= (u/call run-addr buf 1 0) -99) "deep err sentinel")
+    (need (fx>= (string-find (last-err err-addr) "lib-deep-boom" 0) 0) "deep err msg")
+    (need (seq-eq buf 3 (list 12 11 21)) "deep err LIFO")
+    ;; 3. Div-by-zero trap -> nested cleanups -> :on-error -99.
+    (clr buf)
+    (need (= (u/call run-addr buf 2 0) -99) "div0 sentinel")
+    (need (fx>= (string-find (last-err err-addr) "Division by zero" 0) 0) "div0 msg")
+    (need (seq-eq buf 3 (list 12 11 21)) "div0 LIFO")
+    ;; 4. OOB vec-ref trap -> nested cleanups -> :on-error -99.
+    (clr buf)
+    (need (= (u/call run-addr buf 3 0) -99) "oob sentinel")
+    (need (not (= (last-err-ptr err-addr) 0)) "oob msg (raw non-NULL)")
+    (need (seq-eq buf 3 (list 12 11 21)) "oob LIFO")
+    ;; 5. Cleanup handler that itself traps.
+    (clr buf)
+    (need (= (u/call run-addr buf 4 0) -99) "cln-trap sentinel")
+    (need (fx>= (string-find (last-err err-addr) "lib-cln-boom" 0) 0) "cln-trap msg")
+    (need (seq-eq buf 4 (list 13 12 11 21)) "cln-trap LIFO")
+    ;; 6. Partial acquisition.
+    (clr buf)
+    (need (= (u/call run-addr buf 5 0) -99) "partial sentinel")
+    (need (fx>= (string-find (last-err err-addr) "lib-partial-boom" 0) 0) "partial msg")
+    (need (seq-eq buf 2 (list 11 21)) "partial LIFO")
+    ;; 7. Real GC churn during cleanup on trap unwind.
+    (clr buf)
+    (need (= (u/call run-addr buf 6 0) -99) "gc-trap sentinel")
+    (need (fx>= (string-find (last-err err-addr) "gc-trap-888" 0) 0) "gc-trap msg")
+    (need (seq-eq buf 4 (list 16 12 11 21)) "gc-trap LIFO")
+    ;; 8. Real GC churn during cleanup on normal return.
+    (clr buf)
+    (need (= (u/call run-addr buf 7 0) 777) "gc-normal ret")
+    (need (= (last-err-ptr err-addr) 0) "gc-normal no err (raw NULL)")
+    (need (seq-eq buf 4 (list 9 12 11 21)) "gc-normal LIFO")
+    ;; 9. with-arena trap unwinds arena before running outer cleanups.
+    (clr buf)
+    (need (= (u/call run-addr buf 8 0) -99) "arena-trap sentinel")
+    (need (fx>= (string-find (last-err err-addr) "arena-lib:ar-55" 0) 0) "arena-trap msg")
+    (need (seq-eq buf 3 (list 12 11 21)) "arena-trap LIFO")
+    ;; 10. 20-deep recursive defer chain unwinds in exact LIFO 1..20 order.
+    (clr buf)
+    (need (= (u/call deep-addr buf 20 0) -88) "deep20 sentinel")
+    (need (fx>= (string-find (last-err err-addr) "lib-depth-boom" 0) 0) "deep20 msg")
+    (need (fx= (ffi-read-i64 buf 0) 20) "deep20 count")
+    (need (deep-order-p buf 0) "deep20 order")
+    ;; 11. Nested xa-try inside cleanup.
+    (clr buf)
+    (need (= (u/call1 tic-addr buf) -77) "tic sentinel")
+    (need (fx>= (string-find (last-err err-addr) "lib-tic-orig" 0) 0) "tic msg")
+    (need (seq-eq buf 2 (list 32 31)) "tic LIFO")
+    ;; 12. Cross-function early return-val.
+    (clr buf)
+    (need (= (u/call early-addr buf 1 0) 88) "early ret 88")
+    (need (= (last-err-ptr err-addr) 0) "early no err (raw NULL)")
+    (need (seq-eq buf 3 (list 42 41 43)) "early LIFO")
+    ;; 13. Clean recovery on subsequent call after traps.
+    (clr buf)
+    (need (= (u/call run-addr buf 0 0) 40) "post-trap recovery")
+    (need (= (last-err-ptr err-addr) 0) "post-trap no err (raw NULL)")
+    (need (fx= (u/life det-addr) 0) "detach")
+    (need (fx= (u/life sd-addr) 0) "shutdown")
+    (print "LIB_DEFER_NATIVE_ALL_OK")
+    t))
+
+;; True when buf[1+i] == i+1 for i in 0..19.
+(def- deep-order-p ((buf int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 20) t)
+    ((not (fx= (ffi-read-i64 buf (fx* 8 (fx+ i 1))) (fx+ i 1))) nil)
+    (t (deep-order-p buf (fx+ i 1)))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !try) (u/run "LDHOST" (do-check)))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

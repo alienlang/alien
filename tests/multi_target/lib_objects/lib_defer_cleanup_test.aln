@@ -5,15 +5,69 @@
 ;;; interaction, nested `xa-try` inside cleanup, 20-deep LIFO recursion, capability-free execution (no `!try`),
 ;;; compile-time rejects, x86-64 Linux/Win64/Android, AArch64 Linux (`qemu-aarch64`)/Darwin, Wasm32 (`node` EH
 ;;; and `--wasm-no-eh`), and `alien-air-eval`.
+;;; The native live leg runs the Pure Alien host `hosts/ld_host.aln`, compiled
+;;; `--lib --lib-prefix h_ --verify-ir` and linked `-Wl,--defsym=main=h_main`
+;;; against the real library object, with every library call going through the
+;;; lh_call callee-saved probe. Its first call reaches a library nobody has
+;;; initialized, so that call also covers lazy initialization. The only C in
+;;; the suite is the small program that compiles the emitted header, since
+;;; compiling that header is the thing under test.
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import runner_fixtures :only (safe-home-exe))
-(import mt_test_helpers :only (chk-err exec-argv out-nl-err))
+(import mt_test_helpers :only (chk-err exec-argv lib-host-link out-nl-err))
+
+;; True when a missing optional tool must fail this suite: --no-skip,
+;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set (not "0"). Plain CI=true/CI=1
+;; prints [SKIP] and counts it.
+(def- w125a-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
 
 ;; Locate `qemu-aarch64` via `sh/find-qemu-aarch64` or a vetted `$HOME/bin`.
 (def- ld-find-qemu () -> any (!exec !fs-ro)
   (let ((q0 (sh/find-qemu-aarch64)))
     (if (stringp q0) q0 (safe-home-exe (list "bin/qemu-aarch64")))))
+
+;; Record one skipped check: write a marker (counted by the entrypoint) and keep the
+;; failure tally; under --no-skip or ALIEN_NO_SKIP=1 the skip becomes a failure (plain CI=true/CI=1 prints [SKIP]).
+(def- ld-skip ((fail i64) (dir str) (tag str) (label str) (tool str)) -> i64 (!io !fs !exec)
+  (if (w125a-no-skip-strict-p)
+    (progn (print-err (cat "  [FAIL] " label " (--no-skip): " tool " not found")) (fx+ fail 1))
+    (progn (write-file (cat dir (cat "/skip-" tag)) "")
+           (print (cat "  [SKIP] " label ": " tool " not found"))
+           fail)))
+
+;; Build the Pure Alien host object and link it statically against the real library
+;; object (callee-saved probe plus `-Wl,--defsym=main=h_main` via lib-host-link);
+;; returns the executable path or "".
+(def- ld-link-host ((dir str) (cc (list str)) (tag str) (lib-obj str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((host-obj (cat dir "/ld_host.o"))
+         (bh (exec-argv (list "./build/alien" "--lib" "-O2" "--lib-prefix" "h_" "--verify-ir" "--lib-tc=r15"
+                              "--lib-dir" "lib" "--lib-dir" "tests/multi_target/fixtures"
+                              "--target" "x86-64-linux"
+                              "--file" "tests/multi_target/lib_objects/hosts/ld_host.aln"
+                              "--out-obj" host-obj)))
+         (exe (cat dir (cat "/ld_host_" tag))))
+    (if (not (= (at bh 0) 0))
+      ""
+      (let ((lr (exec-argv (lib-host-link cc "x86-64-linux" host-obj
+                             (list lib-obj "-lpthread" "-ldl" "-rdynamic") exe))))
+        (if (and (= (at lr 0) 0) (sh/file-p exe)) exe "")))))
+
+;; Number of skip markers in `dir`.
+(def- ld-skip-count ((dir str)) -> i64 (!io !fs-ro)
+  (ld-skip-loop (sys-readdir dir) 0))
+
+(def- ld-skip-loop ((names (list str)) (acc i64)) -> i64
+  (cond
+    ((null names) acc)
+    ((s/starts-with (car names) "skip-") (ld-skip-loop (cdr names) (fx+ acc 1)))
+    (t (ld-skip-loop (cdr names) acc))))
 
 ;; Locate an objdump binary capable of disassembling x86-64 and AArch64 objects.
 (def- ld-find-objdump () -> any (!exec !fs-ro)
@@ -261,89 +315,6 @@
        "(export-c \"lib_deep\" deep-lib ((slot c-ptr) (n i64)) -> i64 :on-error -88)\n"
        "(export-c \"lib_tic\" try-in-cln-lib ((slot c-ptr)) -> i64 :on-error -77)\n"))
 
-;; Return the native C99 host exercising `--lib` `export-c :on-error` cleanups without any C trampoline.
-(def- ld-native-host-c () -> str
-  (cat "#include <stdio.h>\n"
-       "#include <stdint.h>\n"
-       "#include <string.h>\n"
-       "#include \"defer_lib.h\"\n"
-       "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"FAIL: %s\\n\", msg); return 1; } } while (0)\n"
-       "static int seq_eq(const int64_t *buf, int n, const int64_t *want) {\n"
-       "  if (buf[0] != n) return 0;\n"
-       "  for (int i = 0; i < n; i++) if (buf[i + 1] != want[i]) return 0;\n"
-       "  return 1;\n"
-       "}\n"
-       "int main(void) {\n"
-       "  int64_t buf[64];\n"
-       "  /* 1. Normal exit LIFO */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 0) == 40, \"normal ret\");\n"
-       "  CHK(alien_last_error() == NULL, \"normal no err\");\n"
-       "  { int64_t w[] = {12, 11, 21}; CHK(seq_eq(buf, 3, w), \"normal LIFO\"); }\n"
-       "  /* 2. Deep user error -> nested cleanups -> :on-error -99 (no C trampoline!) */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 1) == -99, \"deep err sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"lib-deep-boom\"), \"deep err msg\"); }\n"
-       "  { int64_t w[] = {12, 11, 21}; CHK(seq_eq(buf, 3, w), \"deep err LIFO\"); }\n"
-       "  /* 3. Div-by-zero trap -> nested cleanups -> :on-error -99 */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 2) == -99, \"div0 sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"Division by zero\"), \"div0 msg\"); }\n"
-       "  { int64_t w[] = {12, 11, 21}; CHK(seq_eq(buf, 3, w), \"div0 LIFO\"); }\n"
-       "  /* 4. OOB vec-ref trap -> nested cleanups -> :on-error -99 */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 3) == -99, \"oob sentinel\");\n"
-       "  CHK(alien_last_error() != NULL, \"oob msg\");\n"
-       "  { int64_t w[] = {12, 11, 21}; CHK(seq_eq(buf, 3, w), \"oob LIFO\"); }\n"
-       "  /* 5. Cleanup handler that itself traps -> outer cleanups still run, no loop/double-run */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 4) == -99, \"cln-trap sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"lib-cln-boom\"), \"cln-trap msg\"); }\n"
-       "  { int64_t w[] = {13, 12, 11, 21}; CHK(seq_eq(buf, 4, w), \"cln-trap LIFO\"); }\n"
-       "  /* 6. Partial acquisition: trap before 2nd defer runs ONLY 1st + outer */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 5) == -99, \"partial sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"lib-partial-boom\"), \"partial msg\"); }\n"
-       "  { int64_t w[] = {11, 21}; CHK(seq_eq(buf, 2, w), \"partial LIFO\"); }\n"
-       "  /* 7. Real GC churn during cleanup on trap unwind preserves dynamic error string */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 6) == -99, \"gc-trap sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"gc-trap-888\"), \"gc-trap msg\"); }\n"
-       "  { int64_t w[] = {16, 12, 11, 21}; CHK(seq_eq(buf, 4, w), \"gc-trap LIFO\"); }\n"
-       "  /* 8. Real GC churn during cleanup on normal return preserves returned heap string */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 7) == 777, \"gc-normal ret\");\n"
-       "  CHK(alien_last_error() == NULL, \"gc-normal no err\");\n"
-       "  { int64_t w[] = {9, 12, 11, 21}; CHK(seq_eq(buf, 4, w), \"gc-normal LIFO\"); }\n"
-       "  /* 9. with-arena trap unwinds arena before running outer cleanups */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 8) == -99, \"arena-trap sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"arena-lib:ar-55\"), \"arena-trap msg\"); }\n"
-       "  { int64_t w[] = {12, 11, 21}; CHK(seq_eq(buf, 3, w), \"arena-trap LIFO\"); }\n"
-       "  /* 10. 20-deep recursive defer chain unwinds in exact LIFO 1..20 order */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_deep(buf, 20) == -88, \"deep20 sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"lib-depth-boom\"), \"deep20 msg\"); }\n"
-       "  CHK(buf[0] == 20, \"deep20 count\");\n"
-       "  for (int i = 0; i < 20; i++) CHK(buf[i + 1] == i + 1, \"deep20 order\");\n"
-       "  /* 11. Nested xa-try inside cleanup catches inner error while original error propagates */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_tic(buf) == -77, \"tic sentinel\");\n"
-       "  { const char *e = alien_last_error(); CHK(e && strstr(e, \"lib-tic-orig\"), \"tic msg\"); }\n"
-       "  { int64_t w[] = {32, 31}; CHK(seq_eq(buf, 2, w), \"tic LIFO\"); }\n"
-       "  /* 12. Cross-function early return-val runs nested cleanups in LIFO order */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_early(buf, 1) == 88, \"early ret 88\");\n"
-       "  CHK(alien_last_error() == NULL, \"early no err\");\n"
-       "  { int64_t w[] = {42, 41, 43}; CHK(seq_eq(buf, 3, w), \"early LIFO\"); }\n"
-       "  /* 13. Clean recovery on subsequent call after traps */\n"
-       "  memset(buf, 0, sizeof(buf));\n"
-       "  CHK(lib_run(buf, 0) == 40 && alien_last_error() == NULL, \"post-trap recovery\");\n"
-       "  CHK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0, \"clean shutdown\");\n"
-       "  puts(\"LIB_DEFER_NATIVE_ALL_OK\");\n"
-       "  return 0;\n"
-       "}\n"))
-
 ;; Return the Node.js Wasm32 `--lib` test harness covering EH (all 11 cases + live GC stats) and `--wasm-no-eh`.
 (def- ld-wasm-eh-js () -> str
   (cat "const fs = require('fs');\n"
@@ -506,6 +477,7 @@
 
 ;; Build and execute standalone ELF suite on x86-64 and AArch64 (`qemu-aarch64`) across -O1/-O2 --verify-ir/-Os.
 (def- ld-test-standalone ((st0 i64) (dir str) (qemu any)) -> i64 (!io !fs !exec)
+  ;; qemu-aarch64 legs skip (counted) when the emulator is absent, and fail under --no-skip.
   (let* ((src (cat dir "/standalone.aln"))
          (_w (write-file src (ld-standalone-src)))
          (ex1 (cat dir "/sa_x64_o1"))
@@ -526,50 +498,84 @@
          (ea1 (cat dir "/sa_a64_o1"))
          (ba1 (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O1" "--out-elf" ea1)))
          (ra1 (if (and (= (at ba1 0) 0) (stringp qemu)) (exec-argv (list (str qemu) ea1)) ba1))
-         (st4 (chk-err st3 "aarch64 standalone -O1 live qemu-aarch64 defer/unwind-protect suite"
-                (and (stringp qemu) (= (at ra1 0) 0) (ld-check-standalone-out (str (at ra1 1)))) (s/trim (out-nl-err ra1))))
+         (st4 (if (stringp qemu)
+                  (chk-err st3 "aarch64 standalone -O1 live qemu-aarch64 defer/unwind-protect suite"
+                    (and (= (at ra1 0) 0) (ld-check-standalone-out (str (at ra1 1)))) (s/trim (out-nl-err ra1)))
+                  (ld-skip st3 dir "standalone-a64o1" "aarch64 standalone -O1 live qemu-aarch64 suite" "qemu-aarch64")))
          (ea2 (cat dir "/sa_a64_o2"))
          (ba2 (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--out-elf" ea2)))
          (ra2 (if (and (= (at ba2 0) 0) (stringp qemu)) (exec-argv (list (str qemu) ea2)) ba2))
-         (st5 (chk-err st4 "aarch64 standalone -O2 --verify-ir live qemu-aarch64 defer/unwind-protect suite"
-                (and (stringp qemu) (= (at ra2 0) 0) (ld-check-standalone-out (str (at ra2 1)))) (s/trim (out-nl-err ra2))))
+         (st5 (if (stringp qemu)
+                  (chk-err st4 "aarch64 standalone -O2 --verify-ir live qemu-aarch64 defer/unwind-protect suite"
+                    (and (= (at ra2 0) 0) (ld-check-standalone-out (str (at ra2 1)))) (s/trim (out-nl-err ra2)))
+                  (ld-skip st4 dir "standalone-a64o2" "aarch64 standalone -O2 live qemu-aarch64 suite" "qemu-aarch64")))
          (eas (cat dir "/sa_a64_os"))
          (bas (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" src "-Os" "--out-elf" eas)))
          (ras (if (and (= (at bas 0) 0) (stringp qemu)) (exec-argv (list (str qemu) eas)) bas)))
-    (chk-err st5 "aarch64 standalone -Os live qemu-aarch64 defer/unwind-protect suite"
-      (and (stringp qemu) (= (at ras 0) 0) (ld-check-standalone-out (str (at ras 1)))) (s/trim (out-nl-err ras)))))
+    (if (stringp qemu)
+      (chk-err st5 "aarch64 standalone -Os live qemu-aarch64 defer/unwind-protect suite"
+        (and (= (at ras 0) 0) (ld-check-standalone-out (str (at ras 1)))) (s/trim (out-nl-err ras)))
+      (ld-skip st5 dir "standalone-a64os" "aarch64 standalone -Os live qemu-aarch64 suite" "qemu-aarch64"))))
 
-;; Build and execute `--lib` C host on x86-64 (-O1/-O2 --verify-ir/-Os) plus Win64/Android/AArch64/Darwin objects.
-(def- ld-test-native-lib ((st0 i64) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+;; Build and execute the `--lib` Pure Alien host on x86-64 (-O1/-O2 --verify-ir/-Os), and build the Win64, Android, AArch64 and Darwin objects.
+(def- ld-test-native-lib ((st0 i64) (dir str) (cc (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/defer_lib.aln"))
          (hdr (cat dir "/defer_lib.h"))
-         (host-c (cat dir "/host.c"))
          (_w1 (write-file src (ld-lib-src t)))
-         (_w2 (write-file host-c (ld-native-host-c)))
          (o1 (cat dir "/lib_x64_o1.o"))
-         (e1 (cat dir "/host_o1"))
          (b1 (exec-argv (list "./build/alien" "--lib" "-O1" "--file" src "--out-obj" o1 "--emit-header" hdr)))
-         (l1 (if (= (at b1 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o1 "-o" e1)) b1))
-         (x1 (if (= (at l1 0) 0) (exec-argv (list e1)) l1))
-         (st1 (chk-err st0 "x86-64 --lib -O1 live C host (all 13 export-c :on-error defer cases)"
-                (and (= (at x1 0) 0) (s/contains (str (at x1 1)) "LIB_DEFER_NATIVE_ALL_OK")) (s/trim (out-nl-err x1))))
+         (st0b (chk-err st0 "x86-64 --lib -O1 library and header build (compiler exit 0)"
+                  (= (at b1 0) 0) (s/trim (out-nl-err b1))))
+         (st1 (if (null cc)
+                  (ld-skip st0b dir "native-o1" "x86-64 --lib -O1 live Pure Alien host" "C linker")
+                  (let* ((e1 (if (= (at b1 0) 0) (ld-link-host dir cc "o1" o1) ""))
+                         (x1 (if (equal e1 "") (list 1 "" "host link failed") (exec-argv (list e1)))))
+                    (chk-err st0b "x86-64 --lib -O1 live Pure Alien host (all 13 export-c :on-error defer cases)"
+                      (and (= (at b1 0) 0) (= (at x1 0) 0) (s/contains (str (at x1 1)) "LIB_DEFER_NATIVE_ALL_OK"))
+                      (s/trim (out-nl-err x1))))))
          (o2 (cat dir "/lib_x64_o2.o"))
-         (e2 (cat dir "/host_o2"))
          (b2 (exec-argv (list "./build/alien" "--lib" "-O2" "--verify-ir" "--file" src "--out-obj" o2)))
-         (l2 (if (= (at b2 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c o2 "-o" e2)) b2))
-         (x2 (if (= (at l2 0) 0) (exec-argv (list e2)) l2))
-         (st2 (chk-err st1 "x86-64 --lib -O2 --verify-ir live C host (all 13 export-c :on-error defer cases)"
-                (and (= (at x2 0) 0) (s/contains (str (at x2 1)) "LIB_DEFER_NATIVE_ALL_OK")) (s/trim (out-nl-err x2))))
+         (st1b (chk-err st1 "x86-64 --lib -O2 --verify-ir library build (compiler exit 0)"
+                  (= (at b2 0) 0) (s/trim (out-nl-err b2))))
+         (st2 (if (null cc)
+                  (ld-skip st1b dir "native-o2" "x86-64 --lib -O2 --verify-ir live Pure Alien host" "C linker")
+                  (let* ((e2 (if (= (at b2 0) 0) (ld-link-host dir cc "o2" o2) ""))
+                         (x2 (if (equal e2 "") (list 1 "" "host link failed") (exec-argv (list e2)))))
+                    (chk-err st1b "x86-64 --lib -O2 --verify-ir live Pure Alien host (all 13 export-c :on-error defer cases)"
+                      (and (= (at b2 0) 0) (= (at x2 0) 0) (s/contains (str (at x2 1)) "LIB_DEFER_NATIVE_ALL_OK"))
+                      (s/trim (out-nl-err x2))))))
          (os (cat dir "/lib_x64_os.o"))
-         (es (cat dir "/host_os"))
          (bs (exec-argv (list "./build/alien" "--lib" "-Os" "--file" src "--out-obj" os)))
-         (ls (if (= (at bs 0) 0) (exec-argv (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir "-O2" "-pthread" host-c os "-o" es)) bs))
-         (xs (if (= (at ls 0) 0) (exec-argv (list es)) ls))
-         (st3 (chk-err st2 "x86-64 --lib -Os live C host (all 13 export-c :on-error defer cases)"
-                (and (= (at xs 0) 0) (s/contains (str (at xs 1)) "LIB_DEFER_NATIVE_ALL_OK")) (s/trim (out-nl-err xs))))
+         (st2b (chk-err st2 "x86-64 --lib -Os library build (compiler exit 0)"
+                  (= (at bs 0) 0) (s/trim (out-nl-err bs))))
+         (st3 (if (null cc)
+                  (ld-skip st2b dir "native-os" "x86-64 --lib -Os live Pure Alien host" "C linker")
+                  (let* ((es (if (= (at bs 0) 0) (ld-link-host dir cc "os" os) ""))
+                         (xs (if (equal es "") (list 1 "" "host link failed") (exec-argv (list es)))))
+                    (chk-err st2b "x86-64 --lib -Os live Pure Alien host (all 13 export-c :on-error defer cases)"
+                      (and (= (at bs 0) 0) (= (at xs 0) 0) (s/contains (str (at xs 1)) "LIB_DEFER_NATIVE_ALL_OK"))
+                      (s/trim (out-nl-err xs))))))
+         (st3b (if (null cc)
+                   (ld-skip st3 dir "native-hdr" "emitted C header compiles under C99" "C linker")
+                   (let* ((smoke-c (cat dir "/hdr_smoke.c"))
+                          (_ws (write-file smoke-c
+                                 (cat "#include \"defer_lib.h\"\n"
+                                      "int64_t hdr_probe(int64_t *p, int64_t m) {\n"
+                                      "  if (alien_lib_init() != 0) return -1;\n"
+                                      "  int64_t r = lib_run(p, m) + lib_deep(p, m) + lib_tic(p) + lib_early(p, m);\n"
+                                      "  const char *e = alien_last_error();\n"
+                                      "  if (e != NULL) r += (int64_t)e[0];\n"
+                                      "  r += (int64_t)alien_abi_version() + alien_lib_thread_trim();\n"
+                                      "  if (alien_lib_thread_detach() != 0) return -2;\n"
+                                      "  if (alien_lib_shutdown() != 0) return -3;\n"
+                                      "  return r;\n}\n")))
+                          (rs (exec-argv (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" dir
+                                                               "-fvisibility=hidden" "-fPIC" "-c" smoke-c "-o" (cat dir "/hdr_smoke.o"))))))
+                     (chk-err st3 "emitted C header compiles under C99, exercising init/lib_*/error/abi/trim/detach/shutdown"
+                       (and (= (at b1 0) 0) (= (at rs 0) 0)) (s/trim (out-nl-err rs))))))
          (oa (cat dir "/lib_a64_o2.o"))
          (ra (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--verify-ir" "--file" src "--out-obj" oa)))
-         (st4 (chk-err st3 "aarch64-linux --lib -O2 --verify-ir defer object compiles"
+         (st4 (chk-err st3b "aarch64-linux --lib -O2 --verify-ir defer object compiles"
                 (= (at ra 0) 0) (s/trim (out-nl-err ra))))
          (od-dar (cat dir "/lib_dar.o"))
          (rdar (exec-argv (list "./build/alien" "--target" "aarch64-apple-darwin" "--lib" "-O2" "--file" src "--out-obj" od-dar)))
@@ -585,11 +591,14 @@
                 (= (at rwin 0) 0) (s/trim (out-nl-err rwin))))
          (od (ld-find-objdump)))
     (if (null od)
-      (chk-err st7 "objdump present for cross-target trampoline verification" nil "objdump not found")
+      (ld-skip st7 dir "native-objdump" "cross-target trampoline disassembly" "objdump")
       (let* ((da (exec-argv (list (str od) "-d" oa)))
              (dw (exec-argv (list (str od) "-d" owin)))
-             (st8 (chk-err st7 "aarch64-linux --lib contains rt_b_unwind_protect trampoline"
-                    (and (= (at da 0) 0) (s/contains (str (at da 1)) "<rt_b_unwind_protect>:")) (s/trim (out-nl-err da)))))
+             (da-out (cat (str (at da 1)) (str (at da 2))))
+             (st8 (if (or (s/contains da-out "can't disassemble") (s/contains da-out "UNKNOWN"))
+                     (ld-skip st7 dir "native-a64dis" "aarch64-linux rt_b_unwind_protect trampoline" "aarch64-capable objdump")
+                     (chk-err st7 "aarch64-linux --lib contains rt_b_unwind_protect trampoline"
+                       (and (= (at da 0) 0) (s/contains (str (at da 1)) "<rt_b_unwind_protect>:")) (s/trim (out-nl-err da))))))
         (chk-err st8 "x86-64-windows --lib contains rt_b_unwind_protect with zero %gs:"
           (and (= (at dw 0) 0)
                (s/contains (str (at dw 1)) "<rt_b_unwind_protect>:")
@@ -597,8 +606,15 @@
           (s/trim (out-nl-err dw)))))))
 
 ;; Build and execute Wasm32 `--lib` (EH across -O1/-O2/-Os + `--wasm-no-eh`) live under Node.js.
-(def- ld-test-wasm-lib ((st0 i64) (dir str) (node str)) -> i64 (!io !fs !exec)
-  (let* ((src (cat dir "/defer_wasm.aln"))
+(def- ld-test-wasm-lib ((st0 i64) (dir str) (node any)) -> i64 (!io !fs !exec)
+  (if (null node)
+    (let* ((s1 (ld-skip st0 dir "wasm-eho1" "wasm32 --lib EH -O1 live Node" "node"))
+           (s2 (ld-skip s1 dir "wasm-eho2" "wasm32 --lib EH -O2 live Node" "node"))
+           (s3 (ld-skip s2 dir "wasm-ehos" "wasm32 --lib EH -Os live Node" "node"))
+           (s4 (ld-skip s3 dir "wasm-noeh" "wasm32 --lib --wasm-no-eh live Node" "node"))
+           (s5 (ld-skip s4 dir "wasm-initfail" "wasm32 sticky init failure live Node" "node")))
+      s5)
+    (let* ((src (cat dir "/defer_wasm.aln"))
          (js-eh (cat dir "/check_eh.cjs"))
          (src-ne (cat dir "/defer_noeh.aln"))
          (js-ne (cat dir "/check_noeh.cjs"))
@@ -663,7 +679,7 @@
            (= (at rf2 0) 0) (s/contains (str (at rf2 1)) "WASM_INIT_FAIL_STICKY_OK")
            (= (at rfc 0) 0) (s/contains (str (at rfc 1)) "WASM_INIT_FAIL_STICKY_OK")
            (= (at rfe 0) 0) (s/contains (str (at rfe 1)) "WASM_INIT_FAIL_STICKY_OK"))
-      (cat (s/trim (out-nl-err rf1)) " | " (s/trim (out-nl-err rf2)) " | " (s/trim (out-nl-err rfc)) " | " (s/trim (out-nl-err rfe))))))
+      (cat (s/trim (out-nl-err rf1)) " | " (s/trim (out-nl-err rf2)) " | " (s/trim (out-nl-err rfc)) " | " (s/trim (out-nl-err rfe)))))))
 
 ;; Balanced-paren AIR `(h.clo.new (sym fn) cap1 ... capK)` parser returning `(cons closure_sites total_capture_slots)`.
 (def- ld-skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -825,11 +841,13 @@
          (sca-bin (cat dir "/sc_a64"))
          (sca-b (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--lib-dir" "lib" "--stdlib-cache" (cat dir "/sc_cache_a64") "--file" sc-src "-O2" "--out-elf" sca-bin)))
          (sca-r (if (and (= (at sca-b 0) 0) (stringp qemu)) (exec-argv (list (str qemu) sca-bin)) sca-b))
-         (st3 (chk-err st2 "aarch64 --stdlib-cache runs defer cleanup on trap under qemu-aarch64"
-                (and (stringp qemu) (= (at sca-b 0) 0) (not (= (at sca-r 0) 0))
-                     (s/contains (str (at sca-r 1)) "SC_DEFER_CLEANUP_OK")
-                     (s/contains (out-nl-err sca-r) "sc-boom"))
-                (cat (s/trim (out-nl-err sca-b)) " | " (s/trim (out-nl-err sca-r)))))
+         (st3 (if (stringp qemu)
+                  (chk-err st2 "aarch64 --stdlib-cache runs defer cleanup on trap under qemu-aarch64"
+                    (and (= (at sca-b 0) 0) (not (= (at sca-r 0) 0))
+                         (s/contains (str (at sca-r 1)) "SC_DEFER_CLEANUP_OK")
+                         (s/contains (out-nl-err sca-r) "sc-boom"))
+                    (cat (s/trim (out-nl-err sca-b)) " | " (s/trim (out-nl-err sca-r))))
+                  (ld-skip st2 dir "r3-a64" "aarch64 --stdlib-cache defer cleanup under qemu-aarch64" "qemu-aarch64")))
          (evf-src (cat dir "/ev_flat1200.aln"))
          (_wevf (write-file evf-src
                   (cat "(def flat1200 () " (ld-mk-flat-defers 1200 "42") ")\n"
@@ -883,8 +901,10 @@
                        ".then(({instance})=>wasi.start(instance));"))
          (ts (cat dir "/w_try_only.aln"))
          (_wt (write-file ts "(print (str (xa-try (lambda () (error \"boom\")))))\n"))
-         (tw1 (cat dir "/tw_o1.wasm")) (tws (cat dir "/tw_os.wasm"))
-         (twn (cat dir "/tw_noeh.wasm")) (twu (cat dir "/tw_unk.wasm"))
+         (tw1 (cat dir "/tw_o1.wasm"))
+         (tws (cat dir "/tw_os.wasm"))
+         (twn (cat dir "/tw_noeh.wasm"))
+         (twu (cat dir "/tw_unk.wasm"))
          (bt1 (exec-argv (list "./build/alien" "--target" "wasm32-wasi" "-O1" "--file" ts "--out-obj" tw1)))
          (bts (exec-argv (list "./build/alien" "--target" "wasm32-wasi" "-Os" "--file" ts "--out-obj" tws)))
          (btn (exec-argv (list "./build/alien" "--target" "wasm32-wasi" "--wasm-no-eh" "-O2" "--file" ts "--out-obj" twn)))
@@ -892,12 +912,15 @@
          (rt1 (if (and (= (at bt1 0) 0) (stringp node)) (exec-argv (list (str node) "-e" wasi-js tw1)) bt1))
          (rts (if (and (= (at bts 0) 0) (stringp node)) (exec-argv (list (str node) "-e" wasi-js tws)) bts))
          (rtn (if (and (= (at btn 0) 0) (stringp node)) (exec-argv (list (str node) "-e" wasi-js twn)) btn))
-         (st1 (chk-err st0 "wasm32 standalone xa-try without defer (EH O1/Os, no-EH O2, unk O2) live Node WASI"
-                (and (= (at rt1 0) 0) (s/contains (str (at rt1 1)) "boom")
-                     (= (at rts 0) 0) (s/contains (str (at rts 1)) "boom")
-                     (= (at rtn 0) 0) (s/contains (str (at rtn 1)) "boom")
-                     (= (at btu 0) 0))
-                (cat (s/trim (out-nl-err rt1)) " | " (s/trim (out-nl-err rts)) " | " (s/trim (out-nl-err rtn)) " | " (s/trim (out-nl-err btu)))))
+         (st1a (chk-err st0 "wasm32 standalone xa-try without defer (unk O2) builds"
+                  (= (at btu 0) 0) (s/trim (out-nl-err btu))))
+         (st1 (if (stringp node)
+                  (chk-err st1a "wasm32 standalone xa-try without defer (EH O1/Os, no-EH O2) live Node WASI"
+                    (and (= (at rt1 0) 0) (s/contains (str (at rt1 1)) "boom")
+                         (= (at rts 0) 0) (s/contains (str (at rts 1)) "boom")
+                         (= (at rtn 0) 0) (s/contains (str (at rtn 1)) "boom"))
+                    (cat (s/trim (out-nl-err rt1)) " | " (s/trim (out-nl-err rts)) " | " (s/trim (out-nl-err rtn))))
+                  (ld-skip st1a dir "r4-wasi" "wasm32 standalone xa-try without defer live Node WASI" "node")))
          (tls (cat dir "/w_try_lib.aln"))
          (_wtl (write-file tls
                  (cat "(def f ((m i64)) -> i64 !try\n"
@@ -905,7 +928,8 @@
                       "        ((= m 1) (let ((r (xa-try (lambda () (error \"inner-boom\"))))) (if (eq (at r 0) 'err) 99 -1)))\n"
                       "        (t (error \"outer-boom\"))))\n"
                       "(export-c \"run_try\" f ((m i64)) -> i64 :on-error -73)\n")))
-         (tle (cat dir "/tl_eh.wasm")) (tln (cat dir "/tl_noeh.wasm"))
+         (tle (cat dir "/tl_eh.wasm"))
+         (tln (cat dir "/tl_noeh.wasm"))
          (bte (exec-argv (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--file" tls "--out-obj" tle)))
          (btl (exec-argv (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-no-eh" "-O1" "--file" tls "--out-obj" tln)))
          (tl-js-eh (cat "const fs=require('fs');"
@@ -922,10 +946,12 @@
                         "console.log('TRY_LIB_NOEH_OK');"))
          (rte (if (and (= (at bte 0) 0) (stringp node)) (exec-argv (list (str node) "-e" tl-js-eh tle)) bte))
          (rtl (if (and (= (at btl 0) 0) (stringp node)) (exec-argv (list (str node) "-e" tl-js-ne tln)) btl))
-         (st2 (chk-err st1 "wasm32 --lib xa-try without defer (EH O2 sentinel + --wasm-no-eh O1 trap) live Node"
-                (and (= (at rte 0) 0) (s/contains (str (at rte 1)) "TRY_LIB_OK")
-                     (= (at rtl 0) 0) (s/contains (str (at rtl 1)) "TRY_LIB_NOEH_OK"))
-                (cat (s/trim (out-nl-err rte)) " | " (s/trim (out-nl-err rtl)))))
+         (st2 (if (stringp node)
+                  (chk-err st1 "wasm32 --lib xa-try without defer (EH O2 sentinel + --wasm-no-eh O1 trap) live Node"
+                    (and (= (at rte 0) 0) (s/contains (str (at rte 1)) "TRY_LIB_OK")
+                         (= (at rtl 0) 0) (s/contains (str (at rtl 1)) "TRY_LIB_NOEH_OK"))
+                    (cat (s/trim (out-nl-err rte)) " | " (s/trim (out-nl-err rtl))))
+                  (ld-skip st1 dir "r4-trylib" "wasm32 --lib xa-try without defer live Node" "node")))
          (rms (cat dir "/recv_guard.aln"))
          (_wrm (write-file rms
                  (cat "(def f () -> i64 (!io !actors)\n"
@@ -940,7 +966,9 @@
                       "  (recv-match ((:after (progn (defer (print \"AFTER-TMO\")) 1)) (defer (print \"AFTER-BODY\")) 77)))\n"
                       "(print (cat \"R1=\" (str (f)) \" R2=\" (str (g)) \" R3=\" (str (h))))\n")))
          (rm-exp "RECV-GUARD\nG2\nOK-ARM\nOUTER\nAFTER-TMO\nAFTER-BODY\nR1=99 R2=109 R3=77")
-         (rmx1 (cat dir "/rm_x64_o1")) (rmx2 (cat dir "/rm_x64_o2")) (rma2 (cat dir "/rm_a64_o2"))
+         (rmx1 (cat dir "/rm_x64_o1"))
+         (rmx2 (cat dir "/rm_x64_o2"))
+         (rma2 (cat dir "/rm_a64_o2"))
          (brmx1 (exec-argv (list "./build/alien" "--file" rms "-O1" "--out-elf" rmx1)))
          (rrmx1 (if (= (at brmx1 0) 0) (exec-argv (list rmx1)) brmx1))
          (brmx2 (exec-argv (list "./build/alien" "--file" rms "-O2" "--out-elf" rmx2)))
@@ -948,19 +976,26 @@
          (brma2 (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" rms "-O2" "--out-elf" rma2)))
          (rrma2 (if (and (= (at brma2 0) 0) (stringp qemu)) (exec-argv (list (str qemu) rma2)) brma2))
          (rrmev (exec-argv (list "./build/alien-eval" "--eval-file" rms)))
-         (st3 (chk-err st2 "recv-match bare :when (defer ...) + :after guard parity (x86-64 O1/O2, aarch64 O2, alien-eval)"
-                (and (= (at rrmx1 0) 0) (s/contains (str (at rrmx1 1)) rm-exp) (not (s/contains (str (at rrmx1 1)) "WRONG"))
-                     (= (at rrmx2 0) 0) (s/contains (str (at rrmx2 1)) rm-exp) (not (s/contains (str (at rrmx2 1)) "WRONG"))
-                     (stringp qemu) (= (at rrma2 0) 0) (s/contains (str (at rrma2 1)) rm-exp) (not (s/contains (str (at rrma2 1)) "WRONG"))
-                     (= (at rrmev 0) 0) (s/contains (str (at rrmev 1)) rm-exp) (not (s/contains (str (at rrmev 1)) "WRONG")))
-                (cat (s/trim (out-nl-err rrmx2)) " | " (s/trim (out-nl-err rrma2)) " | " (s/trim (out-nl-err rrmev)))))
+         (st3a (chk-err st2 "recv-match bare :when (defer ...) + :after guard parity (x86-64 O1/O2, alien-eval)"
+                  (and (= (at rrmx1 0) 0) (s/contains (str (at rrmx1 1)) rm-exp) (not (s/contains (str (at rrmx1 1)) "WRONG"))
+                       (= (at rrmx2 0) 0) (s/contains (str (at rrmx2 1)) rm-exp) (not (s/contains (str (at rrmx2 1)) "WRONG"))
+                       (= (at rrmev 0) 0) (s/contains (str (at rrmev 1)) rm-exp) (not (s/contains (str (at rrmev 1)) "WRONG")))
+                  (cat (s/trim (out-nl-err rrmx2)) " | " (s/trim (out-nl-err rrmev)))))
+         (st3 (if (stringp qemu)
+                  (chk-err st3a "recv-match guard parity (aarch64 O2 qemu)"
+                    (and (= (at rrma2 0) 0) (s/contains (str (at rrma2 1)) rm-exp) (not (s/contains (str (at rrma2 1)) "WRONG")))
+                    (s/trim (out-nl-err rrma2)))
+                  (ld-skip st3a dir "r4-rma64" "recv-match guard parity (aarch64 O2 qemu)" "qemu-aarch64")))
          (mgs (cat dir "/match_guard_5.aln"))
          (_wmg (write-file mgs
                  (cat "(def run-m ((x i64)) -> i64 !io\n"
                       "  (match x (v :when (defer (write-stdout \"MG\\n\")) (write-stdout \"WRONG\\n\") (+ v 1)) (_ 99)))\n"
                       "(def main () -> i64 !io (write-stdout (cat \"M=\" (str (run-m 9)) \"\\n\")) 0)\n"
                       "(main)\n")))
-         (mgx (cat dir "/mg_x64")) (mga (cat dir "/mg_a64")) (mgw (cat dir "/mg.wasm")) (mgair (cat dir "/mg.air"))
+         (mgx (cat dir "/mg_x64"))
+         (mga (cat dir "/mg_a64"))
+         (mgw (cat dir "/mg.wasm"))
+         (mgair (cat dir "/mg.air"))
          (bmgx (exec-argv (list "./build/alien" "--file" mgs "-O2" "--out-elf" mgx)))
          (rmgx (if (= (at bmgx 0) 0) (exec-argv (list mgx)) bmgx))
          (bmga (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" mgs "-O2" "--out-elf" mga)))
@@ -969,14 +1004,23 @@
          (rmgw (if (and (= (at bmgw 0) 0) (stringp node)) (exec-argv (list (str node) "-e" wasi-js mgw)) bmgw))
          (bmgai (exec-argv (list "./build/alien" "--file" mgs "--emit-air" "--out" mgair)))
          (rmgai (if (= (at bmgai 0) 0) (exec-argv (list "./build/alien-air-eval" "--check-facts" "--file" mgair "--call" "main")) bmgai))
-         (rmgev (exec-argv (list "./build/alien-eval" "--eval-file" mgs))))
-    (chk-err st3 "match bare :when (defer ...) guard parity across all 5 engines (x86-64, aarch64, wasm32, air-eval, eval)"
-      (and (= (at rmgx 0) 0) (s/contains (str (at rmgx 1)) "MG\nM=99") (not (s/contains (str (at rmgx 1)) "WRONG"))
-           (stringp qemu) (= (at rmga 0) 0) (s/contains (str (at rmga 1)) "MG\nM=99")
-           (= (at rmgw 0) 0) (s/contains (str (at rmgw 1)) "MG\nM=99")
-           (= (at rmgai 0) 0) (s/contains (str (at rmgai 1)) "MG\nM=99")
-           (= (at rmgev 0) 0) (s/contains (str (at rmgev 1)) "MG\nM=99"))
-      (cat (s/trim (out-nl-err rmgx)) " | " (s/trim (out-nl-err rmgw)) " | " (s/trim (out-nl-err rmgai)) " | " (s/trim (out-nl-err rmgev))))))
+         (rmgev (exec-argv (list "./build/alien-eval" "--eval-file" mgs)))
+         (st4a (chk-err st3 "match bare :when (defer ...) guard parity (x86-64, air-eval, eval)"
+                   (and (= (at rmgx 0) 0) (s/contains (str (at rmgx 1)) "MG\nM=99") (not (s/contains (str (at rmgx 1)) "WRONG"))
+                        (= (at rmgai 0) 0) (s/contains (str (at rmgai 1)) "MG\nM=99")
+                        (= (at rmgev 0) 0) (s/contains (str (at rmgev 1)) "MG\nM=99"))
+                   (cat (s/trim (out-nl-err rmgx)) " | " (s/trim (out-nl-err rmgai)) " | " (s/trim (out-nl-err rmgev)))))
+         (st4b (if (stringp qemu)
+                   (chk-err st4a "match guard parity (aarch64 qemu)"
+                     (and (= (at rmga 0) 0) (s/contains (str (at rmga 1)) "MG\nM=99"))
+                     (s/trim (out-nl-err rmga)))
+                   (ld-skip st4a dir "r4-mga64" "match guard parity (aarch64 qemu)" "qemu-aarch64")))
+         (st4c (if (stringp node)
+                   (chk-err st4b "match guard parity (wasm32 node)"
+                     (and (= (at rmgw 0) 0) (s/contains (str (at rmgw 1)) "MG\nM=99"))
+                     (s/trim (out-nl-err rmgw)))
+                   (ld-skip st4b dir "r4-mgwasm" "match guard parity (wasm32 node)" "node"))))
+    st4c))
 
 ;; Verify R4 static rejection of bare `return-val` in evaluated record-pattern defaults (plus positive controls)
 ;; and consistent module-scope `defmacro`/`def` rejection for `defer`/`unwind-protect` across compiler and `alien-eval`.
@@ -1043,18 +1087,22 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-lib-defer"
     (lambda ((dir str))
-      (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+      ;; Invalid explicit CC fails loudly here; an absent compiler skips only the
+      ;; legs that need a linker, and those skips fail only under --no-skip
+      ;; or ALIEN_NO_SKIP=1 (plain CI=true/CI=1 prints [SKIP]).
+      (let* ((cc (ch/cc-command))
              (node (sh/which "node"))
              (qemu (ld-find-qemu))
              (st1 (ld-test-validation 0 dir))
              (st2 (ld-test-standalone st1 dir qemu))
-             (st3 (if (stringp cc) (ld-test-native-lib st2 dir (str cc)) (chk-err st2 "C compiler present" nil "cc not found")))
-             (st4 (if (stringp node) (ld-test-wasm-lib st3 dir (str node)) (chk-err st3 "node present" nil "node not found")))
+             (st3 (ld-test-native-lib st2 dir cc))
+             (st4 (ld-test-wasm-lib st3 dir node))
              (st5 (ld-test-air-eval st4 dir))
              (st6 (ld-test-r3-seals st5 dir qemu))
              (st7 (ld-test-r4-wasm-and-guards st6 dir node qemu))
-             (st8 (ld-test-r4-rec-and-mod st7 dir)))
+             (st8 (ld-test-r4-rec-and-mod st7 dir))
+             (skips (ld-skip-count dir)))
         (if (= st8 0)
-          (print "=== lib_defer_cleanup_test: ALL PASSED (0 skips) ===")
-          (print-err (cat "=== lib_defer_cleanup_test: " (str st8) " FAILED ===")))
+          (print (cat "=== lib_defer_cleanup_test: ALL PASSED (" (str skips) " skips) ==="))
+          (print-err (cat "=== lib_defer_cleanup_test: " (str st8) " FAILED (" (str skips) " skips) ===")))
         st8))))

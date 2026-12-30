@@ -1,0 +1,120 @@
+;;; tests/multi_target/lib_objects/hosts/cf_host.aln -- Pure Alien C-ABI host for lib_cpu_features_test.aln.
+;;;
+;;; The suite compiles this file with `build/alien --lib --lib-prefix h_ --verify-ir`
+;;; (plus `--lib-tc=r15` when the library under test keeps its thread context in
+;;; `%gs`) and links the resulting object with `-Wl,--defsym=main=h_main`. The
+;;; library under test is a real `.so` built from the suite's fixture source, with
+;;; `rt_has_sha_ni` and `rt_has_sse41` made visible by `objcopy --globalize-symbol`.
+;;; Main-thread calls into it go through `u/open-lib` and `u/sym` plus the `lh_call`
+;;; callee-saved probe, so clobbered `rbx, rbp, r12-r15` trap loudly.
+;;;
+;;; Usage: cf_host <lib.so> [retry]
+;;;   With `retry`, the host first calls that same image's `alien_lib_init` on a
+;;;   256 KiB `sigaltstack` `SA_ONSTACK` signal stack. It prints the return code
+;;;   that the handler captured as `FIRST <rc>`, sets `ALIEN_NO_SHA_NI=1`, and
+;;;   then retries initialization on the main thread against the identical open
+;;;   image and process. This matters because a second copy could not show a
+;;;   library that stayed broken after one failure, or one that reported success
+;;;   while failing. Prints `FLAGS <sha> <sse41>` and `HMAC <n>` after the
+;;;   successful initialization.
+
+(import lib_host_util :as u)
+
+(extern-c h-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c h-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c h-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c h-setenv "setenv" ((name c-ptr) (val c-ptr) (ow i32)) -> i32)
+(extern-c h-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c h-sigaltstack "sigaltstack" ((ss c-ptr) (old c-ptr)) -> i32)
+(extern-c h-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c h-raise "raise" ((sig i32)) -> i32)
+(extern-c cf-set-init "cf_set_init" ((f c-ptr)) -> i64)
+(extern-c cf-handler-addr "cf_handler_addr" () -> c-ptr)
+(extern-c cf-first-rc "cf_first_rc" () -> i64)
+(extern-c cf-ran "cf_ran" () -> i64)
+
+;; Address of `name` in the dlopen handle `h`, or an error naming it.
+(def- hsym ((h int) (name str)) -> int !ffi
+  (let ((p (h-dlsym h (u/cstr name))))
+    (if (= p 0) (error (cat "cf_host: missing symbol " name)) p)))
+
+;; Run the full init -> flags -> kernel -> detach -> shutdown sequence against the
+;; already-open library `h` and print its FLAGS/HMAC lines; t on success.
+(def- run-against ((h int)) -> bool (!io !ffi)
+  (let* ((init-addr (hsym h "alien_lib_init"))
+         (hmac-addr (hsym h "al_hmac"))
+         (det-addr (hsym h "alien_lib_thread_detach"))
+         (sd-addr (hsym h "alien_lib_shutdown"))
+         (sha-addr (hsym h "rt_has_sha_ni"))
+         (sse-addr (hsym h "rt_has_sse41")))
+    (if (not (fx= (u/life init-addr) 0))
+      (error "cf_host: init failed")
+      (let* ((hh (u/call1 hmac-addr 300))
+             (sha (ffi-read-i64 sha-addr 0))
+             (sse (ffi-read-i64 sse-addr 0)))
+        (print (cat "FLAGS " (str sha) " " (str sse)))
+        (print (cat "HMAC " (str hh)))
+        (if (not (fx= (u/life det-addr) 0)) (error "cf_host: detach failed") nil)
+        (if (not (fx= (u/life sd-addr) 0)) (error "cf_host: shutdown failed") nil)
+        t))))
+
+;; Run one `retry` first attempt on a 256 KiB alternate stack and return the
+;; exact `alien_lib_init` return code. The signal handler is the Typed Alien-S
+;; leaf `cf_handler.als` that the suite links beside this host (`cf_on_usr1`):
+;; a hosted Alien callback cannot enter its runtime from a foreign stack, so
+;; the leaf stores the dlopen-resolved init address as a typed
+;; `(c-fn () -> i32)` and calls it with `call-fn-ptr`, keeping its exact
+;; return value. Installing `alien_lib_init` itself as the handler would lose
+;; that value, and `alien_last_error` is no substitute, because a failing init
+;; that wrongly returns 0 may still set an error. Both this host and the leaf
+;; build with `--verify-ir` on x86-64 (the host resolves every library symbol
+;; with a literal name through `hsym`).
+(def- run-alt-attempt ((h int)) -> i64 (!io !ffi)
+  (let* ((init-addr (hsym h "alien_lib_init"))
+         (sm (h-mmap 0 262144 3 34 -1 0))
+         (ss (u/alloc 24))
+         (sa (u/alloc 152)))
+    (if (= sm -1)
+      (error "cf_host: mmap for sigaltstack failed")
+      (progn
+        (cf-set-init init-addr)
+        (ffi-memset ss 0 24)
+        (ffi-write-ptr ss 0 sm)
+        (ffi-write-i32 ss 8 0)
+        (ffi-write-i64 ss 16 262144)
+        (if (not (fx= (h-sigaltstack ss 0) 0)) (error "cf_host: sigaltstack failed") nil)
+        (ffi-memset sa 0 152)
+        (ffi-write-ptr sa 0 (cf-handler-addr))
+        (ffi-write-i32 sa 136 134217728)
+        (if (not (fx= (h-sigaction 10 sa 0) 0)) (error "cf_host: sigaction failed") nil)
+        (if (not (fx= (h-raise 10) 0)) (error "cf_host: raise failed") nil)
+        (if (not (fx= (cf-ran) 1))
+          (error "cf_host: alternate-stack handler did not run")
+          (cf-first-rc))))))
+
+;; Body: open the image once, optionally make the failing first attempt against
+;; it, and then initialize that identical image on the main thread.
+(def- do-check ((argc i64) (argv int)) -> bool (!io !ffi !fs-ro)
+  (let* ((so (u/arg argc argv 1 ""))
+         (retry (equal (u/arg argc argv 2 "") "retry")))
+    (if (equal so "")
+      nil
+      (let ((h (u/open-lib "CF" so)))
+        (if (= h 0)
+          (error "cf_host: dlopen failed")
+          (progn
+            (if retry
+              (let ((first (run-alt-attempt h)))
+                (print (cat "FIRST " (str first)))
+                (if (not (fx= (h-setenv (u/cstr "ALIEN_NO_SHA_NI") (u/cstr "1") 1) 0))
+                  (error "cf_host: setenv failed")
+                  nil))
+              nil)
+            (let ((ok (run-against h)))
+              (u/close-lib h)
+              ok)))))))
+
+;; Linked as main; no image argument is a usage error, never a pass.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx< argc 2) (u/run "CF" nil) (u/run "CF" (do-check argc argv))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
