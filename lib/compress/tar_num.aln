@@ -203,13 +203,9 @@
 
   ;; Splits an ASCII path of length 101..255 into (prefix . name) for USTAR headers, or returns nil when PAX is needed.
   (def tar-ustar-split ((wire-path str)) -> (? (pair str str))
-    (let* ((n (len wire-path))
-           (hi (if (fx< 155 (fx- n 2)) 155 (fx- n 2)))
-           (lo (if (fx> 1 (fx- n 101)) 1 (fx- n 101)))
+    (let* ((n (len wire-path)) (hi (if (fx< 155 (fx- n 2)) 155 (fx- n 2))) (lo (if (fx> 1 (fx- n 101)) 1 (fx- n 101)))
            (k (tar-find-split wire-path hi lo)))
-      (if (fx< k 0)
-        nil
-        (cons (sub wire-path 0 k) (sub wire-path (fx+ k 1) n)))))
+      (if (fx< k 0) nil (cons (sub wire-path 0 k) (sub wire-path (fx+ k 1) n)))))
 
   ;; Converts wire-path into a safe <= 100 B ASCII-only fallback string for the USTAR header under a PAX header.
   (def ascii-fallback-loop ((s str) (i i64) (lim i64) (sb !strbuf)) -> str
@@ -225,11 +221,13 @@
           (or (fx= b 46) (fx= b 47) (fx= b 58) (and (fx= b 32) (win-stem-end? p (fx+ i 1) n))))))
 
   ;; True when p[i .. n) finishes a COM or LPT name: a digit 0..9 or a superscript 1, 2 or 3 (C2 B9, C2 B2, C2 B3).
-  (def- win-port-tail? ((p str) (i i64) (n i64)) -> bool
-    (and (fx< i n)
-         (let ((b (byte p i)) (c (if (fx< (fx+ i 1) n) (byte p (fx+ i 1)) 0)))
-           (or (and (fx>= b 48) (fx<= b 57) (win-stem-end? p (fx+ i 1) n))
-               (and (fx= b 194) (or (fx= c 185) (fx= c 178) (fx= c 179)) (win-stem-end? p (fx+ i 2) n))))))
+  (defmacro win-port-tail? (p i n)
+    `(and (fx< ,i ,n)
+          (let ((b# (byte ,p ,i)))
+            (or (and (fx>= b# 48) (fx<= b# 57) (win-stem-end? ,p (fx+ ,i 1) ,n))
+                (and (fx= b# 194) (fx< (fx+ ,i 1) ,n)
+                     (let ((c# (byte ,p (fx+ ,i 1))))
+                       (and (or (fx= c# 185) (fx= c# 178) (fx= c# 179)) (win-stem-end? ,p (fx+ ,i 2) ,n))))))))
 
   ;; True when p[i .. n) finishes a console name: the lowercase letters in low, matched without case, then '$'.
   (def- win-console-tail? ((p str) (i i64) (n i64) (low str)) -> bool
@@ -241,13 +239,14 @@
   (def win-device-seg? ((p str) (s i64) (n i64)) -> bool
     (let ((i (fx+ s 3)))
       (and (fx<= i n)
-           (let ((w (fxor 2105376 (fxor (fxshl (byte p s) 16) (fxor (fxshl (byte p (fx+ s 1)) 8) (byte p (fx+ s 2)))))))
+           (let ((w (fxor 2105376 (if (fx< i (len p)) (fxand (bytes-u32-at p s) 16777215)
+                                    (fxor (byte p s) (fxor (fxshl (byte p (fx+ s 1)) 8) (fxshl (byte p (fx+ s 2)) 16)))))))
              (cond
-               ((or (fx= w 6516589) (fx= w 7106676)) (win-port-tail? p i n))
-               ((fx= w 6516590)
+               ((or (fx= w 7171939) (fx= w 7630956)) (win-port-tail? p i n))
+               ((fx= w 7237475)
                 (or (win-stem-end? p i n) (win-console-tail? p i n "in") (win-console-tail? p i n "out")))
-               ((or (fx= w 7369326) (fx= w 6387064) (fx= w 7239020)) (win-stem-end? p i n))
-               ((fx= w 6515823) (win-console-tail? p i n "ck"))
+               ((or (fx= w 7238256) (fx= w 7894369) (fx= w 7107950)) (win-stem-end? p i n))
+               ((fx= w 7302243) (win-console-tail? p i n "ck"))
                (t nil))))))
 
   ;; True when any '/'-separated component of p[s .. n) is a Windows device name.
