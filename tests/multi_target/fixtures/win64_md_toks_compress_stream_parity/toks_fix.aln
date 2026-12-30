@@ -1,0 +1,403 @@
+;;; Markdown toks parity probe: InlineTok variants, BrkEntry, trail-sp, closers, pending, text, commit, reverse and macros.
+;;; Covers every exported symbol of doc.markdown_toks with non-empty distinct payloads.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import doc.markdown_toks :as mt)
+(import doc.markdown_toks :only (rebuild scan-next-of))
+(import toks_show :as w)
+
+;; Repeat string body n times starting from acc.
+(def- rep ((body str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep body (fx- n 1) (cat acc body))))
+
+;; String of n spaces.
+(def- spaces ((n i64)) -> str (rep " " n ""))
+
+;; String of n copies of one byte.
+(def- bytes-rep ((b i64) (n i64)) -> str (rep (bytes-byte b) n ""))
+
+;; Single token info.
+(def- one ((t mt/InlineTok)) -> str (w/tok-info t))
+
+;; Tail of s from i, for non-zero offsets.
+(def- suffix ((s str) (i i64)) -> str (sub s i (len s)))
+
+;; Backslash byte string.
+(def- bs ((n i64)) -> str (bytes-rep 92 n))
+
+;; One BrkEntry info.
+(def- b-info ((e mt/BrkEntry)) -> str (w/brk-info e))
+
+;; List of BrkEntry info.
+(def- b-list ((xs (list mt/BrkEntry))) -> str (w/brks-info xs))
+
+;; First row block: InlineTok variants with distinct payloads.
+(def- emit-toks () -> i64 !io
+  (progn
+    (w/emit "toks.text.a" (one (mt/ITokText "hello")))
+    (w/emit "toks.text.empty" (one (mt/ITokText "")))
+    (w/emit "toks.text.esc" (one (mt/ITokText (cat "a]b" (bytes-byte 92) "c"))))
+    (w/emit "toks.code.a" (one (mt/ITokCode "x <&>")))
+    (w/emit "toks.code.empty" (one (mt/ITokCode "")))
+    (w/emit "toks.hb" (one (mt/ITokHardBreak)))
+    (w/emit "toks.sb" (one (mt/ITokSoftBreak)))
+    (w/emit "toks.delim.a" (one (mt/ITokDelim 42 2 t nil)))
+    (w/emit "toks.delim.b" (one (mt/ITokDelim 95 0 nil t)))
+    (w/emit "toks.delim.c" (one (mt/ITokDelim 126 5 t t)))
+    (w/emit "toks.linkopen.a" (one (mt/ITokLinkOpen "http://x" "title")))
+    (w/emit "toks.linkopen.empty" (one (mt/ITokLinkOpen "" "")))
+    (w/emit "toks.linkclose" (one (mt/ITokLinkClose)))
+    (w/emit "toks.imgopen.a" (one (mt/ITokImgOpen "img.png" "t2")))
+    (w/emit "toks.imgopen.empty" (one (mt/ITokImgOpen "" "t")))
+    (w/emit "toks.simple.a" (one (mt/ITokSimpleLink "http://y" "ti" "lab")))
+    (w/emit "toks.simple.empty" (one (mt/ITokSimpleLink "" "" "")))
+    0))
+
+;; BrkEntry rows with distinct fields including pending and committed.
+(def- emit-brk () -> i64 !io
+  (progn
+    (w/emit "brk.a" (b-info (mt/make-brkentry -1 0 nil 0)))
+    (w/emit "brk.b" (b-info (mt/make-brkentry -2 5 t 7)))
+    (w/emit "brk.c" (b-info (mt/make-brkentry 0 10 nil 3)))
+    (w/emit "brk.d" (b-info (mt/make-brkentry 4 0 t 99)))
+    (w/emit "brk.e" (b-info (mt/make-brkentry -100 200 nil 5)))
+    0))
+
+;; trail-sp rows: lo/i/acc boundaries and space counts.
+(def- emit-trail () -> i64 !io
+  (progn
+    (w/emit "trail.a" (str (mt/trail-sp "ab   " 0 5 0)))
+    (w/emit "trail.b" (str (mt/trail-sp "ab" 0 2 0)))
+    (w/emit "trail.c" (str (mt/trail-sp "a" 0 1 7)))
+    (w/emit "trail.eq" (str (mt/trail-sp "ab   " 5 5 9)))
+    (w/emit "trail.one" (str (mt/trail-sp "x " 0 2 0)))
+    (w/emit "trail.tab" (str (mt/trail-sp (cat "a" (bytes-byte 9)) 0 2 0)))
+    (w/emit "trail.lo2" (str (mt/trail-sp "zzab   " 2 7 0)))
+    (w/emit "trail.lo-at" (str (mt/trail-sp "zzab   " 4 4 3)))
+    (w/emit "trail.lo-below" (str (mt/trail-sp "zzab   " 4 7 0)))
+    (w/emit "trail.acc" (str (mt/trail-sp "a  " 0 3 10)))
+    (w/emit "trail.empty" (str (mt/trail-sp "" 0 0 4)))
+    (w/emit "trail.mid" (str (mt/trail-sp "ab   " 0 4 0)))
+    (w/emit "trail.mid2" (str (mt/trail-sp "ab   " 0 3 0)))
+    (w/emit "trail.nonzero" (str (mt/trail-sp "ab     " 5 7 0)))
+    (w/emit "trail.lo-above" (str (mt/trail-sp "ab   " 5 3 7)))
+    0))
+
+;; closer-p rows: next byte and near-open rules.
+(def- emit-closer () -> i64 !io
+  (progn
+    (w/emit "closer.paren" (w/b01 (mt/closer-p "a](" 1 3 nil)))
+    (w/emit "closer.brack" (w/b01 (mt/closer-p "a][" 1 3 nil)))
+    (w/emit "closer.other-norefs" (w/b01 (mt/closer-p "a xb" 1 4 nil)))
+    (w/emit "closer.other-refs-open" (w/b01 (mt/closer-p "[a xb" 2 5 t)))
+    (w/emit "closer.other-refs-noopen" (w/b01 (mt/closer-p "zz xb" 3 5 t)))
+    (w/emit "closer.end" (w/b01 (mt/closer-p "ab]" 2 3 nil)))
+    (w/emit "closer.end-refs" (w/b01 (mt/closer-p "[ab]" 3 4 t)))
+    (w/emit "closer.q0" (w/b01 (mt/closer-p "]( z" 0 4 nil)))
+    (w/emit "closer.blocked" (w/b01 (mt/closer-p "[a] xb" 2 6 t)))
+    (w/emit "closer.open-after-esc" (w/b01 (mt/closer-p (cat "[a]b] (") 4 7 nil)))
+    (w/emit "closer.blocked2" (w/b01 (mt/closer-p "[a]b] x" 4 7 t)))
+    (w/emit "closer.open-before-block" (w/b01 (mt/closer-p "[abc x" 3 6 t)))
+    0))
+
+;; count-closers rows: unescaped counts and closer counts with accumulators.
+(def- cc-info ((s str) (q i64) (n i64) (refs bool) (pops i64) (closers i64)) -> str
+  (w/pair-info (mt/count-closers s q n refs pops closers)))
+
+;; count-closers emit.
+(def- emit-count () -> i64 !io
+  (progn
+    (w/emit "count.none" (cc-info "a" -1 1 nil 0 0))
+    (w/emit "count.one" (cc-info "a]( b" 1 5 nil 0 0))
+    (w/emit "count.two" (cc-info "a]b]c" 1 5 nil 0 0))
+    (w/emit "count.acc" (cc-info "a]b" 1 4 nil 5 7))
+    (w/emit "count.esc1" (cc-info (cat "a" (bytes-byte 92) "]b]c") 1 5 nil 0 0))
+    (w/emit "count.esc2" (cc-info (cat "a" (bytes-byte 92) (bytes-byte 92) "]b]c") 1 5 nil 0 0))
+    (w/emit "count.esc-paren" (cc-info (cat "a" (bytes-byte 92) "](b]c") 1 7 nil 0 0))
+    (w/emit "count.refs" (cc-info "[a]b" 2 5 t 0 0))
+    (w/emit "count.norefs" (cc-info "[a]b" 2 5 nil 0 0))
+    (w/emit "count.bound" (cc-info "a]b]c]d" 1 5 nil 0 0))
+    (w/emit "count.q0" (cc-info "]a]b" 0 4 nil 0 0))
+    (w/emit "count.empty" (cc-info "" -1 0 t 2 3))
+    (w/emit "count.paren" (cc-info "a](b]c" 1 5 nil 0 0))
+    (w/emit "count.brack" (cc-info "a][b" 1 4 nil 0 0))
+    (w/emit "count.leading-esc" (cc-info (cat (bytes-byte 92) "]]") 1 3 nil 0 0))
+    (w/emit "count.adjacent" (cc-info "a]]b" 1 4 nil 0 0))
+    (w/emit "count.leading-two" (cc-info (cat (bytes-byte 92) (bytes-byte 92) "]b]") 2 5 nil 0 0))
+    0))
+
+;; pending-p rows.
+(def- pp-info ((xs (list mt/BrkEntry))) -> str (w/b01 (mt/pending-p xs)))
+
+;; pending-p emit.
+(def- emit-pending () -> i64 !io
+  (progn
+    (w/emit "pend.nil" (pp-info nil))
+    (w/emit "pend.p1" (pp-info (list (mt/make-brkentry -1 0 nil 0))))
+    (w/emit "pend.c1" (pp-info (list (mt/make-brkentry 0 0 nil 0))))
+    (w/emit "pend.deep" (pp-info (list (mt/make-brkentry 3 0 nil 0) (mt/make-brkentry -5 1 t 1))))
+    (w/emit "pend.headpend" (pp-info (list (mt/make-brkentry -2 0 t 2) (mt/make-brkentry 4 1 nil 3))))
+    (w/emit "pend.neg" (pp-info (list (mt/make-brkentry -100 9 nil 8))))
+    0))
+
+;; text-tok rows.
+(def- emit-text () -> i64 !io
+  (progn
+    (w/emit "text.whole" (one (mt/text-tok "hello" 0 5)))
+    (w/emit "text.slice" (one (mt/text-tok "hello" 1 4)))
+    (w/emit "text.empty" (one (mt/text-tok "hello" 2 2)))
+    (w/emit "text.tail" (one (mt/text-tok "hello" 3 5)))
+    (w/emit "text.head" (one (mt/text-tok "hello" 0 2)))
+    (w/emit "text.suffix" (one (mt/text-tok "abcdef" 2 6)))
+    (w/emit "text.prefix" (one (mt/text-tok "abcdef" 0 4)))
+    (w/emit "text.emptyall" (one (mt/text-tok "" 0 0)))
+    0))
+
+;; pend-commit rows, with real [ and ![ bytes at every pending offset. Helper prints toks, tlen and done brks.
+(def- pend-info ((toks (list mt/InlineTok)) (tlen i64) (done (list mt/BrkEntry))) -> str
+  (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info done)))
+
+;; pend-commit emit.
+(def- emit-pend-commit () -> i64 !io
+  (progn
+    (bind (toks tlen done) (mt/pend-commit nil 0 "abcdef" 0 6 nil)
+      (w/emit "pendc.none" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "abcdef" 2 4 nil)
+      (w/emit "pendc.slice" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "abcdef" 3 3 nil)
+      (w/emit "pendc.empty" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "[bcdef" 0 6 (list (mt/make-brkentry -1 0 nil 0)))
+      (w/emit "pendc.link" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "a![def" 0 6 (list (mt/make-brkentry -2 1 t 5)))
+      (w/emit "pendc.img" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "[x![yz" 0 6 (list (mt/make-brkentry -3 4 t 2) (mt/make-brkentry -1 2 nil 1)))
+      (w/emit "pendc.two" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit (list (mt/ITokText "z")) 1 "abcdef" 0 6 nil)
+      (w/emit "pendc.pre" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "he[lo" 2 5 (list (mt/make-brkentry -1 0 nil 0)))
+      (w/emit "pendc.base2" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "[bcdef" 0 6 (list (mt/make-brkentry 0 0 nil 0) (mt/make-brkentry -1 1 nil 1)))
+      (w/emit "pendc.head-committed" (pend-info toks tlen done)))
+    (bind (toks tlen done) (mt/pend-commit nil 0 "abcdef" 0 6 (list (mt/make-brkentry 0 9 t 9)))
+      (w/emit "pendc.head0" (pend-info toks tlen done)))
+    0))
+
+;; close-commit helpers.
+(def- patches-info ((patches (? (map i64 mt/InlineTok))) (keys (list i64))) -> str
+  (if (null patches) "nil"
+    (patches-map-info patches keys (str (map-len patches)))))
+
+;; Map patch entries for known keys.
+(def- patches-map-info ((m (map i64 mt/InlineTok)) (keys (list i64)) (acc str)) -> str
+  (if (null keys) acc
+    (patches-map-info m (cdr keys)
+      (cat acc ":" (str (car keys)) ":" (if (has m (car keys)) (w/tok-info (get m (car keys))) "missing")))))
+
+;; close-commit emit: committed and pending branches, with real [ and ![ bytes at pending offsets.
+(def- emit-close-commit () -> i64 !io
+  (progn
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "abcdef" 0 6 (mt/make-brkentry 3 0 nil 7) nil "http://x" "tt")
+      (w/emit "closec.committed" (cat (str tlen) ":" (w/toks-info toks) ":" (patches-info patches (list 3)) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "abcdef" 3 3 (mt/make-brkentry 2 0 t 8) nil "http://y" "")
+      (w/emit "closec.committed-empty" (cat (str tlen) ":" (w/toks-info toks) ":" (patches-info patches (list 2)) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "[bcdef" 0 6 (mt/make-brkentry -1 0 nil 7) nil "http://y" "")
+      (w/emit "closec.pending-link" (cat (str tlen) ":" (w/toks-info toks) ":" (patches-info patches nil) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "a![def" 0 6 (mt/make-brkentry -2 1 t 5) nil "img.png" "it")
+      (w/emit "closec.pending-img" (cat (str tlen) ":" (w/toks-info toks) ":" (patches-info patches nil) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "[bcdef" 0 2 (mt/make-brkentry -1 0 nil 7) nil "http://z" "")
+      (w/emit "closec.pending-body-end" (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "a[cdef" 1 1 (mt/make-brkentry -1 0 nil 7) nil "http://w" "")
+      (w/emit "closec.pending-base-eq" (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "a[bc[d" 0 6 (mt/make-brkentry -5 4 nil 7) (list (mt/make-brkentry -2 1 nil 6)) "http://v" "")
+      (w/emit "closec.pending-rest" (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "[bcdef" 0 6 (mt/make-brkentry -1 0 nil 7) (list (mt/make-brkentry 4 2 nil 9)) "http://u" "")
+      (w/emit "closec.pending-rest-committed" (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info rest))))
+    (bind (toks tlen patches rest) (mt/close-commit nil 0 nil "![" 0 2 (mt/make-brkentry -1 0 t 7) nil "http://q" "")
+      (w/emit "closec.body-eq" (cat (str tlen) ":" (w/toks-info toks) ":" (w/brks-info rest))))
+    0))
+
+;; rev-apply rows.
+(def- emit-rev () -> i64 !io
+  (progn
+    (w/emit "rev.plain" (w/toks-info (mt/rev-apply-toks (list (mt/ITokText "c") (mt/ITokText "b") (mt/ITokText "a")) 3 nil)))
+    (w/emit "rev.empty" (w/toks-info (mt/rev-apply-toks nil 0 nil)))
+    (w/emit "rev.single" (w/toks-info (mt/rev-apply-toks (list (mt/ITokHardBreak)) 1 nil)))
+    (bind (rtoks rtlen patches rest) (mt/close-commit nil 0 nil "abcdef" 0 6 (mt/make-brkentry 0 0 nil 7) nil "http://x" "tt")
+      (let ((fwd (mt/rev-apply-toks rtoks rtlen patches)))
+        (w/emit "rev.patched" (w/toks-info fwd))))
+    (bind (rtoks rtlen patches rest) (mt/close-commit (list (mt/ITokText "z")) 1 nil "abcdef" 0 6 (mt/make-brkentry 0 0 t 8) nil "img2" "ti2")
+      (let ((fwd (mt/rev-apply-toks rtoks rtlen patches)))
+        (w/emit "rev.patched-img" (w/toks-info fwd))))
+    (w/emit "rev.emptymap" (w/toks-info (mt/rev-apply-toks (list (mt/ITokText "b") (mt/ITokText "a")) 2 (map))))
+    0))
+
+;; rebuild rows via a positional decode (each slot has its own weight, so swapping
+;; any two of the 3 arguments changes the printed number).
+(def- pos3 ((x i64) (y i64) (z i64)) -> i64 (fx+ (fx* x 100) (fx+ (fx* y 10) z)))
+
+;; First rebuild case: no overrides.
+(def- rb-none () -> i64
+  (rebuild pos3 nil (x 1) (y 2) (z 3)))
+
+;; One override.
+(def- rb-one () -> i64
+  (rebuild pos3 ((x 10)) (x 1) (y 2) (z 3)))
+
+;; Two overrides.
+(def- rb-two () -> i64
+  (rebuild pos3 ((y 20) (z 30)) (x 1) (y 2) (z 3)))
+
+;; Override with non-zero defaults and distinct order.
+(def- rb-order () -> i64
+  (rebuild pos3 ((z 100) (x 200)) (x 1) (y 2) (z 3)))
+
+;; rebuild emit.
+(def- emit-rebuild () -> i64 !io
+  (progn
+    (w/emit "rebuild.none" (str (rb-none)))
+    (w/emit "rebuild.one" (str (rb-one)))
+    (w/emit "rebuild.two" (str (rb-two)))
+    (w/emit "rebuild.order" (str (rb-order)))
+    0))
+
+;; Scanner state observable with the pending buffer content (hex), so flushed
+;; bytes are checked, not only their length.
+(def- scan-visible ((pos i64) (tlen i64) (last-sp i64) (plo i64) (phi i64) (pend-str str) (tok any)) -> str
+  (cat (str pos) ":" (str tlen) ":" (str last-sp) ":" (str plo) ":" (str phi) ":"
+    (str (len pend-str)) ":" (w/hexs pend-str) ":"
+    (if (null tok) "no-tok" (w/tok-info tok))))
+
+;; Scanner that advances on pos 0 via scan-next-of, else reports state.
+(def- scan-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-probe (pos 10))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that pushes one token then advances.
+(def- scan-push-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-push-probe (pos 11) (push (mt/ITokHardBreak)))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that pushes a delimiter then advances.
+(def- scan-push2-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-push2-probe (pos 12) (push (mt/ITokDelim 42 3 t nil)))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that commits text with trailing spaces then advances.
+(def- scan-text-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-text-probe (pos 13) (text "xy  "))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that commits a slice with a trailing space then advances.
+(def- scan-slice-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-slice-probe (pos 14) (slice 2 5))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that commits a slice whose last byte is not a space then advances.
+(def- scan-slice2-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-slice2-probe (pos 15) (slice 1 4))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner that commits all-space text then advances (trail-sp lo boundary).
+(def- scan-text2-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-text2-probe (pos 16) (text "   "))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner for slice with phi equal to slice start and pending start.
+(def- scan-slice3-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-slice3-probe (pos 17) (slice 2 5))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; Scanner for slice whose last byte is a space.
+(def- scan-slice4-probe ((s str) (pos i64) (n i64) (bt-map any) (last-rp i64) (last-gt i64)
+  (refs any) (toks any) (tlen i64) (patches any) (brks any) (next-id i64)
+  (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk any) (last-rv any)
+  (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64)
+  (pend !strbuf) (tok any)) -> str
+  (if (fx= pos 0)
+    (scan-next-of scan-slice4-probe (pos 18) (slice 0 3))
+    (scan-visible pos tlen last-sp plo phi (strbuf-to-str pend) tok)))
+
+;; scan-next-of emit: pos override plus push/text/slice families.
+(def- emit-scan () -> i64 !io
+  (progn
+    (w/emit "scan.pos" (scan-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 2 0 0 (strbuf-new 8) nil))
+    (w/emit "scan.push" (scan-push-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 2 0 0 (strbuf-new 8) nil))
+    (w/emit "scan.push-delim" (scan-push2-probe "abcdef" 0 6 nil 0 0 nil nil 7 nil nil 1 0 1 t nil nil 2 1 1 0 1 1 (strbuf-new 8) nil))
+    (w/emit "scan.text" (scan-text-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 0 1 4 (strbuf-new 16) nil))
+    (w/emit "scan.slice" (scan-slice-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 0 0 0 (strbuf-new 16) nil))
+    (w/emit "scan.slice-nospace" (scan-slice2-probe "abcdef" 0 6 nil 0 0 nil nil 6 nil nil 0 0 0 nil nil nil 0 0 0 0 1 3 (strbuf-new 16) nil))
+    (w/emit "scan.text-spaces" (scan-text2-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 0 2 5 (strbuf-new 16) nil))
+    (w/emit "scan.slice-eq" (scan-slice3-probe "abcdef" 0 6 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 0 2 2 (strbuf-new 16) nil))
+    (w/emit "scan.slice-space" (scan-slice4-probe "ab cd" 0 5 nil 0 0 nil nil 5 nil nil 0 0 0 nil nil nil 0 0 0 0 0 0 (strbuf-new 16) nil))
+    0))
+
+;; drop-dead rows.
+(def- emit-drop () -> i64 !io
+  (progn
+    (w/emit "drop.k0" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 0 0 nil 0) (mt/make-brkentry 1 1 t 1)) 0 nil)))
+    (w/emit "drop.kneg" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 0 0 nil 0)) -1 nil)))
+    (w/emit "drop.k1" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 0 0 nil 0) (mt/make-brkentry 1 1 t 1) (mt/make-brkentry 2 2 nil 2)) 1 nil)))
+    (w/emit "drop.k2" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 0 0 nil 0) (mt/make-brkentry 1 1 t 1) (mt/make-brkentry 2 2 nil 2)) 2 nil)))
+    (w/emit "drop.kover" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 0 0 nil 0) (mt/make-brkentry 1 1 t 1)) 10 nil)))
+    (w/emit "drop.acc" (b-list (mt/drop-dead-brks (list (mt/make-brkentry 5 5 t 5)) 2 (list (mt/make-brkentry 9 9 nil 9)))))
+    (w/emit "drop.empty" (b-list (mt/drop-dead-brks nil 3 nil)))
+    (w/emit "drop.emptyacc" (b-list (mt/drop-dead-brks nil 0 (list (mt/make-brkentry 7 7 t 7)))))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-toks)
+    (emit-brk)
+    (emit-trail)
+    (emit-closer)
+    (emit-count)
+    (emit-pending)
+    (emit-text)
+    (emit-pend-commit)
+    (emit-close-commit)
+    (emit-rev)
+    (emit-rebuild)
+    (emit-scan)
+    (emit-drop)
+    (print "complete")
+    0))

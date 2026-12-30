@@ -1,0 +1,499 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 versus Linux parity for doc.markdown_toks and web.compress_stream:
+;;; 126 toks rows plus 93 compress rows, values from an own Python program,
+;;; compared at -O1 and -O2 on both systems.
+;;; Rules held by rows:
+;;;   trail-sp: trailing spaces with lo below/at/above i and nonzero acc
+;;;   closer-p: paren/bracket/next byte, refs with near open, blocked
+;;;   count-closers: escaped brackets (one before paren), refs on/off, bounds
+;;;   pending-p: pending head versus committed head versus empty
+;;;   text-tok: whole/slice/empty/tail/head bytes
+;;;   pend-commit: empty/slice/link/image/two-entry/pre/base heads, real [ and ![ offsets
+;;;   close-commit: committed patch, pending link/image, body ends, rest, real opener bytes
+;;;   rev-apply-toks: plain/patched/empty-map order
+;;;   rebuild: positional order of 3 args, swaps change the number
+;;;   scan-next-of: pos/push/text/slice arms with pending bytes shown
+;;;   drop-dead-brks: k zero/negative/exact/over with acc
+;;;   cstream-new/init: level 0 stored, 1/2/6/9 pushes compress below stored size, bad refused
+;;;   level-0 wires: gzip/zlib hello/empty/abcd/pat100/one exact bytes
+;;;   cstream-push: too-large/finished/closed refused, max-size digest
+;;;   cstream-finish: trailer round trip, finish-on-finished refused
+;;;   http-chunk-frame: 0/1/9/10/15/16/255/256/1000 sizes with exact headers, plus last
+;;;   sidecar: header/hex/max-size bounds, digest splits
+;;;   compress-stream-decide: policy/size/mime/method/encoded/private/identity/floor
+;;; Only sampled: text-tok string reuse (the rows print bytes, not identity) and
+;;; all other rules of these modules; a fault in them can pass.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext3/win64_md_toks_compress_stream_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset so the harness owns and cleans up its private
+;;; Wine prefix. With no Windows tools the suite still checks Linux
+;;; rows and skips only Windows work.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and the number of LABEL=VALUE lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "toks_fix" 126) (cons "compress_fix" 93)))
+
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Label of one transcript line, the text before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Split text on newline, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; True when the ordered expected rows have no duplicate label, in order.
+(def- expected-ok? ((rows (list (pair str str))) (seen (map str bool))) -> bool
+  (cond ((null rows) t)
+    ((has seen (car (car rows))) nil)
+    (t (expected-ok? (cdr rows) (put seen (car (car rows)) t)))))
+
+;; Split one LABEL=VALUE line into its label and value.
+(def- parse-row ((line str)) -> (pair str str)
+  (let ((eq (string-find line "=" 0)))
+    (if (fx<= eq 0) (cons line "")
+      (cons (sub line 0 eq) (sub line (fx+ eq 1) (len line))))))
+
+;; True when every actual label is expected, with no duplicate, in exact expected order; else the fault.
+;; Returns "" when every row matches at its exact position, or an explicit failure message.
+(def- check-ordered ((actual (list str)) (want (map str str)) (want-order (list (pair str str))) (seen (map str bool)) (i i64)) -> str
+  (cond ((null actual)
+         (if (fx>= i (len want-order)) ""
+           (cat "missing rows: got " (str i) " expected " (str (len want-order)))))
+    ((null want-order) (cat "unknown row: " (first-word (car actual))))
+    (t
+      (let* ((line (car actual)) (eq (string-find line "=" 0)) (p (parse-row line)) (k (car p)) (v (cdr p)) (e (car want-order)))
+        (cond
+          ((fx<= eq 0) (cat "row without =: " line))
+          ((has seen k) (cat "duplicate row: " k))
+          ((not (has want k)) (cat "unknown row: " k))
+          ((not (equal k (car e))) (cat "order mismatch at " (str i) ": got " k " want " (car e)))
+          ((not (equal v (cdr e))) (cat "wrong value for " k ": got=" v " want=" (cdr e)))
+          (t (check-ordered (cdr actual) want (cdr want-order) (put seen k t) (fx+ i 1))))))))
+
+;; First label that appears twice in lines, or "" when every label is once.
+(def- find-duplicate ((lines (list str)) (seen (map str bool))) -> str
+  (cond ((null lines) "")
+    ((has seen (first-word (car lines))) (first-word (car lines)))
+    (t (find-duplicate (cdr lines) (put seen (first-word (car lines)) t)))))
+
+;; Strict ordered row checker entry: returns "" when valid, or an explicit failure message.
+;; Length mismatch fails, a duplicate in the expected table fails, and every position must match.
+(def- check-rows ((text str) (want-rows (list (pair str str)))) -> str
+  (cond
+    ((not (expected-ok? want-rows (map))) "duplicate label in expected table")
+    ((not (s/ends-with text "\ncomplete\n")) "missing trailing complete line")
+    (t
+     (let* ((lines (split-lines (sub text 0 (fx- (len text) 9))))
+            (want (want-map want-rows (map)))
+            (dup (find-duplicate lines (map))))
+       (cond
+         ((not (equal dup "")) (cat "duplicate row: " dup))
+         ((fx< (len lines) (len want-rows))
+          (cat "missing rows: got " (str (len lines)) " expected " (str (len want-rows))))
+         ((fx> (len lines) (len want-rows))
+          (cat "unknown row: " (first-word (nth (len want-rows) lines))))
+         (t (check-ordered lines want want-rows (map) 0)))))))
+
+;; Parse expected rows into a (label -> value) map for fast lookup.
+(def- want-map ((rows (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null rows) acc (want-map (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; Expected LABEL=VALUE tables kept in this file (not imported by the fixtures).
+(def- expected-toks () -> (list (pair str str))
+  (list
+      (cons "toks.text.a" "T:5:68656c6c6f:1335831723")
+      (cons "toks.text.empty" "T:0::2166136261")
+      (cons "toks.text.esc" "T:5:615d625c63:1202810010")
+      (cons "toks.code.a" "C:5:78203c263e:769826107")
+      (cons "toks.code.empty" "C:0::2166136261")
+      (cons "toks.hb" "B:h")
+      (cons "toks.sb" "B:s")
+      (cons "toks.delim.a" "D:42:2:1:0")
+      (cons "toks.delim.b" "D:95:0:0:1")
+      (cons "toks.delim.c" "D:126:5:1:1")
+      (cons "toks.linkopen.a" "LO:u:8:687474703a2f2f78:2082422601:t:5:7469746c65:2556802313")
+      (cons "toks.linkopen.empty" "LO:u:0::2166136261:t:0::2166136261")
+      (cons "toks.linkclose" "LC")
+      (cons "toks.imgopen.a" "IO:u:7:696d672e706e67:470800753:t:2:7432:121957187")
+      (cons "toks.imgopen.empty" "IO:u:0::2166136261:t:1:74:4044111267")
+      (cons "toks.simple.a" "SL:u:8:687474703a2f2f79:2065644982:t:2:7469:1078281470:l:3:6c6162:1650496244")
+      (cons "toks.simple.empty" "SL:u:0::2166136261:t:0::2166136261:l:0::2166136261")
+      (cons "brk.a" "-1:0:0:0")
+      (cons "brk.b" "-2:5:1:7")
+      (cons "brk.c" "0:10:0:3")
+      (cons "brk.d" "4:0:1:99")
+      (cons "brk.e" "-100:200:0:5")
+      (cons "trail.a" "3")
+      (cons "trail.b" "0")
+      (cons "trail.c" "7")
+      (cons "trail.eq" "9")
+      (cons "trail.one" "1")
+      (cons "trail.tab" "0")
+      (cons "trail.lo2" "3")
+      (cons "trail.lo-at" "3")
+      (cons "trail.lo-below" "3")
+      (cons "trail.acc" "12")
+      (cons "trail.empty" "4")
+      (cons "trail.mid" "2")
+      (cons "trail.mid2" "1")
+      (cons "trail.nonzero" "2")
+      (cons "trail.lo-above" "7")
+      (cons "closer.paren" "1")
+      (cons "closer.brack" "1")
+      (cons "closer.other-norefs" "0")
+      (cons "closer.other-refs-open" "1")
+      (cons "closer.other-refs-noopen" "0")
+      (cons "closer.end" "0")
+      (cons "closer.end-refs" "1")
+      (cons "closer.q0" "1")
+      (cons "closer.blocked" "1")
+      (cons "closer.open-after-esc" "0")
+      (cons "closer.blocked2" "0")
+      (cons "closer.open-before-block" "1")
+      (cons "count.none" "0:0")
+      (cons "count.one" "1:1")
+      (cons "count.two" "2:0")
+      (cons "count.acc" "6:7")
+      (cons "count.esc1" "2:0")
+      (cons "count.esc2" "2:0")
+      (cons "count.esc-paren" "2:0")
+      (cons "count.refs" "1:1")
+      (cons "count.norefs" "1:0")
+      (cons "count.bound" "2:0")
+      (cons "count.q0" "2:0")
+      (cons "count.empty" "2:3")
+      (cons "count.paren" "2:1")
+      (cons "count.brack" "1:1")
+      (cons "count.leading-esc" "1:0")
+      (cons "count.adjacent" "2:0")
+      (cons "count.leading-two" "2:0")
+      (cons "pend.nil" "0")
+      (cons "pend.p1" "1")
+      (cons "pend.c1" "0")
+      (cons "pend.deep" "0")
+      (cons "pend.headpend" "1")
+      (cons "pend.neg" "1")
+      (cons "text.whole" "T:5:68656c6c6f:1335831723")
+      (cons "text.slice" "T:3:656c6c:1585992344")
+      (cons "text.empty" "T:0::2166136261")
+      (cons "text.tail" "T:2:6c6f:1110556780")
+      (cons "text.head" "T:2:6865:1547363254")
+      (cons "text.suffix" "T:4:63646566:3522769017")
+      (cons "text.prefix" "T:4:61626364:3459545533")
+      (cons "text.emptyall" "T:0::2166136261")
+      (cons "pendc.none" "1:T:6:616263646566:4282878506:")
+      (cons "pendc.slice" "1:T:2:6364:1529452802:")
+      (cons "pendc.empty" "0::")
+      (cons "pendc.link" "2:T:5:6263646566:3414035609;T:1:5b:3725336506:0:0:0:0")
+      (cons "pendc.img" "3:T:3:646566:3310976652;T:2:215b:1992496917;T:1:61:3826002220:1:1:1:5")
+      (cons "pendc.two" "4:T:2:797a:1432332682;T:2:215b:1992496917;T:1:78:4245442695;T:1:5b:3725336506:2:4:1:2;0:2:0:1")
+      (cons "pendc.pre" "2:T:6:616263646566:4282878506;T:1:7a:4278997933:")
+      (cons "pendc.base2" "2:T:2:6c6f:1110556780;T:1:5b:3725336506:0:0:0:0")
+      (cons "pendc.head-committed" "1:T:6:5b6263646566:420373928:0:0:0:0;-1:1:0:1")
+      (cons "pendc.head0" "1:T:6:616263646566:4282878506:0:9:1:9")
+      (cons "closec.committed" "1:T:6:616263646566:4282878506:1:3:LO:u:8:687474703a2f2f78:2082422601:t:2:7474:1296390517:")
+      (cons "closec.committed-empty" "0::1:2:IO:u:8:687474703a2f2f79:2065644982:t:0::2166136261:")
+      (cons "closec.pending-link" "2:T:5:6263646566:3414035609;LO:u:8:687474703a2f2f79:2065644982:t:0::2166136261:nil:")
+      (cons "closec.pending-img" "3:T:3:646566:3310976652;IO:u:7:696d672e706e67:470800753:t:2:6974:1194886160;T:1:61:3826002220:nil:")
+      (cons "closec.pending-body-end" "2:T:1:62:3876335077;LO:u:8:687474703a2f2f7a:2048867363:t:0::2166136261:")
+      (cons "closec.pending-base-eq" "1:LO:u:8:687474703a2f2f77:2233421172:t:0::2166136261:")
+      (cons "closec.pending-rest" "5:T:1:64:3775669363;LO:u:8:687474703a2f2f76:2250198791:t:0::2166136261;T:2:6263:1043048946;T:1:5b:3725336506;T:1:61:3826002220:1:1:0:6")
+      (cons "closec.pending-rest-committed" "2:T:5:6263646566:3414035609;LO:u:8:687474703a2f2f75:2266976410:t:0::2166136261:4:2:0:9")
+      (cons "closec.body-eq" "1:IO:u:8:687474703a2f2f71:2199865934:t:0::2166136261:")
+      (cons "rev.plain" "T:1:61:3826002220;T:1:62:3876335077;T:1:63:3859557458")
+      (cons "rev.empty" "")
+      (cons "rev.single" "B:h")
+      (cons "rev.patched" "LO:u:8:687474703a2f2f78:2082422601:t:2:7474:1296390517")
+      (cons "rev.patched-img" "IO:u:4:696d6732:1843368962:t:3:746932:4178267428;T:6:616263646566:4282878506")
+      (cons "rev.emptymap" "T:1:61:3826002220;T:1:62:3876335077")
+      (cons "rebuild.none" "123")
+      (cons "rebuild.one" "1023")
+      (cons "rebuild.two" "330")
+      (cons "rebuild.order" "20120")
+      (cons "scan.pos" "10:5:2:0:0:0::no-tok")
+      (cons "scan.push" "11:5:2:0:0:0::B:h")
+      (cons "scan.push-delim" "12:7:0:1:1:0::D:42:3:1:0")
+      (cons "scan.text" "13:5:2:1:1:7:62636478792020:no-tok")
+      (cons "scan.slice" "14:5:0:2:5:0::no-tok")
+      (cons "scan.slice-nospace" "15:6:0:1:4:2:6263:no-tok")
+      (cons "scan.text-spaces" "16:5:3:2:2:6:636465202020:no-tok")
+      (cons "scan.slice-eq" "17:5:0:2:5:0::no-tok")
+      (cons "scan.slice-space" "18:5:1:0:3:0::no-tok")
+      (cons "drop.k0" "")
+      (cons "drop.kneg" "")
+      (cons "drop.k1" "0:0:0:0")
+      (cons "drop.k2" "0:0:0:0;1:1:1:1")
+      (cons "drop.kover" "0:0:0:0;1:1:1:1")
+      (cons "drop.acc" "9:9:0:9;5:5:1:5")
+      (cons "drop.empty" "")
+      (cons "drop.emptyacc" "7:7:1:7")
+  ))
+
+;; Expected compress LABEL=VALUE table.
+(def- expected-compress () -> (list (pair str str))
+  (list
+      (cons "new.gz0" "ok:0::tot=0:fin=0")
+      (cons "new.gz9" "ok:0::tot=0:fin=0")
+      (cons "new.zl0" "ok:0::tot=0:fin=0")
+      (cons "new.zl6" "ok:0::tot=0:fin=0")
+      (cons "new.neg" "err:compress-stream: level must be 0..9:tot=0:fin=1")
+      (cons "new.over" "err:compress-stream: level must be 0..9:tot=0:fin=1")
+      (cons "init.gz1" "ok:0::tot=0:fin=0")
+      (cons "init.zl2" "ok:0::tot=0:fin=0")
+      (cons "init.bad" "err:compress-stream: level must be 0..9:tot=0:fin=1")
+      (cons "init.gz1-push" "25:35:1:1:68656c6c6f20776f726c642068656c6c6f20776f726c642068656c6c6f20776f726c64")
+      (cons "init.zl2-push" "17:35:1:1:68656c6c6f20776f726c642068656c6c6f20776f726c642068656c6c6f20776f726c64")
+      (cons "new.zl6-push" "17:35:1:1:68656c6c6f20776f726c642068656c6c6f20776f726c642068656c6c6f20776f726c64")
+      (cons "new.gz9-push" "25:35:1:1:68656c6c6f20776f726c642068656c6c6f20776f726c642068656c6c6f20776f726c64")
+      (cons "gz0.push-hello" "ok:20:1f8b08000000000000ff000500faff68656c6c6f")
+      (cons "gz0.tot-hello" "5")
+      (cons "gz0.fin-hello" "ok:10:030086a6103605000000")
+      (cons "gz0.fin-empty" "ok:20:1f8b08000000000000ff03000000000000000000")
+      (cons "gz0.push-empty" "ok:0:")
+      (cons "gz0.push-cd" "ok:7:000200fdff6364")
+      (cons "gz0.fin-abcd" "ok:10:030011cd82ed04000000")
+      (cons "gz0.push-pat100" "ok:115:1f8b08000000000000ff0064009bff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263")
+      (cons "gz0.fin-pat100" "ok:10:0300f532c95864000000")
+      (cons "gz0.push-one" "ok:16:1f8b08000000000000ff000100feff78")
+      (cons "gz0.fin-one" "ok:10:03008316dc8c01000000")
+      (cons "zl0.push-hello" "ok:12:789c000500faff68656c6c6f")
+      (cons "zl0.fin-hello" "ok:6:0300062c0215")
+      (cons "zl0.fin-empty" "ok:8:789c030000000001")
+      (cons "zl0.push-abcd2" "ok:7:000200fdff6364")
+      (cons "zl0.fin-abcd" "ok:6:030003d8018b")
+      (cons "push.too-large" "err:chunk-too-large")
+      (cons "push.too-large-tot" "0")
+      (cons "push.max-ok" "1f8b08000000000000ff:d141e9dac0280527f9c4f5ad8816dc3c3bff3906abf2a7edcab6bc857d42d694:65550:65535")
+      (cons "push.max-fin" "ok:10:03004b57bcb8ffff0000:tot=65535:fin=1")
+      (cons "push.finished" "err:finished")
+      (cons "fin.finished" "err:finished")
+      (cons "push.closed" "err:finished")
+      (cons "gz6.head-tail" "1f8b08000000000000ff:bbfe420f23000000")
+      (cons "gz6.tot" "35")
+      (cons "gz6.decomp" "1:68656c6c6f20776f726c642068656c6c6f20776f726c642068656c6c6f20776f726c64")
+      (cons "zl9.head-tail" "789c:0adb02bd")
+      (cons "zl9.decomp" "1:61626364656667")
+      (cons "chunk.empty" "")
+      (cons "chunk.one" "310d0a410d0a")
+      (cons "chunk.abc" "330d0a6162630d0a")
+      (cons "chunk.9" "390d0a4545454545454545450d0a")
+      (cons "chunk.10" "610d0a464646464646464646460d0a")
+      (cons "chunk.15" "660d0a4141414141414141414141414141410d0a")
+      (cons "chunk.16" "31300d0a424242424242424242424242424242420d0a")
+      (cons "chunk.255" "261:66660d0a434343434343")
+      (cons "chunk.256" "263:3130300d0a4444444444")
+      (cons "chunk.1000-len" "1007:3365380d0a00010203040506:f1f2f3f4f5f60d0a")
+      (cons "chunk.last" "300d0a0d0a")
+      (cons "sidecar.header" "1f8b08000000000000ff")
+      (cons "sidecar.hex-header" "1f8b08000000000000ff")
+      (cons "sidecar.hex-empty" "")
+      (cons "sidecar.hex-00" "00")
+      (cons "sidecar.hex-ff" "ff")
+      (cons "sidecar.hex-seq" "000f10ff")
+      (cons "sidecar.max-0" "82")
+      (cons "sidecar.max-neg" "82")
+      (cons "sidecar.max-1" "89")
+      (cons "sidecar.max-65535" "65623")
+      (cons "sidecar.max-65536" "65630")
+      (cons "sidecar.max-100000" "100094")
+      (cons "sidecar.max-131070" "131164")
+      (cons "sidecar.max-131071" "131171")
+      (cons "sidecar.max-huge" "1152921504606846975")
+      (cons "sidecar.max-huge-m1" "1152921504606846975")
+      (cons "sidecar.max-bnd-good" "1152921504606846975")
+      (cons "sidecar.max-bnd-bad" "1152921504606846975")
+      (cons "digest.empty" "df26c43800256f24f3d721bd0b097b1b35bef7f0d139bf4750dd8e7667e054dc")
+      (cons "digest.hello" "13fae6be0d9cbf4208799af6188753f47dbdc4d0b44b4e8d4ebdd590493dc095")
+      (cons "digest.pat100" "6112094b34565261ed2a258ba219c8a3caeeb7c80949fd973b21fb4a296e955e")
+      (cons "digest.65535" "c5db77cc3c2677f33daa003ea5d9ba578e2125369f85c6946093f273556542b6")
+      (cons "digest.65536" "a55766298aa0ab17be5a187e9b7d1ed41bee17f516f2ba0ab74fac5dfaae867c")
+      (cons "digest.65537" "131572592a36c20d1b4cd24e6fe12d9aaec3a136c1ffd0099da1cb2b368a3c2b")
+      (cons "digest.131072" "4c6653218ae4c17fa6d62e885f9ccf87741ff378b53fe9a56f013f4771f84525")
+      (cons "digest.hex-new" "df26c43800256f24f3d721bd0b097b1b35bef7f0d139bf4750dd8e7667e054dc")
+      (cons "digest.finish-new" "df26c43800256f24f3d721bd0b097b1b35bef7f0d139bf4750dd8e7667e054dc")
+      (cons "digest.split" "13fae6be0d9cbf4208799af6188753f47dbdc4d0b44b4e8d4ebdd590493dc095")
+      (cons "digest.split-pat" "4e9752654bd3a1cc7f0c1d12965a79e9d5e82c2c4aa9fa62f315277063937dbc")
+      (cons "digest.split-65535-1" "11a9c5d91b978dcd2c737d7dd631764756c47912f9835511fe32f7f7c6f3e881")
+      (cons "digest.split-1-65535" "eeed9a9de315d78ab52e34db04599ccdae1d6747b9b13da1c42969983d2edc42")
+      (cons "decide.never" "skip:policy:0")
+      (cons "decide.explicit" "skip:policy:0")
+      (cons "decide.public-apply" "apply:gzip")
+      (cons "decide.public-size" "skip:size:0")
+      (cons "decide.public-mime" "skip:mime:0")
+      (cons "decide.public-method" "skip:method-range:0")
+      (cons "decide.public-encoded" "skip:encoded:0")
+      (cons "decide.public-private" "skip:private:0")
+      (cons "decide.public-identity" "skip:identity:1")
+      (cons "decide.public-floor" "skip:floor:0")
+  ))
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "toks_fix") (expected-toks))
+    ((equal name "compress_fix") (expected-compress))
+    (t nil)))
+
+;; Labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "toks_fix") (s/sort-strings (list "brk.a" "brk.b" "brk.c" "brk.d" "brk.e" "closec.body-eq" "closec.committed" "closec.committed-empty" "closec.pending-base-eq" "closec.pending-body-end" "closec.pending-img" "closec.pending-link" "closec.pending-rest" "closec.pending-rest-committed" "closer.blocked" "closer.blocked2" "closer.brack" "closer.end" "closer.end-refs" "closer.open-after-esc" "closer.open-before-block" "closer.other-norefs" "closer.other-refs-noopen" "closer.other-refs-open" "closer.paren" "closer.q0" "count.acc" "count.adjacent" "count.bound" "count.brack" "count.empty" "count.esc1" "count.esc2" "count.esc-paren" "count.leading-esc" "count.leading-two" "count.none" "count.norefs" "count.one" "count.paren" "count.q0" "count.refs" "count.two" "drop.acc" "drop.empty" "drop.emptyacc" "drop.k0" "drop.k1" "drop.k2" "drop.kneg" "drop.kover" "pend.c1" "pend.deep" "pend.headpend" "pend.neg" "pend.nil" "pend.p1" "pendc.base2" "pendc.empty" "pendc.head-committed" "pendc.head0" "pendc.img" "pendc.link" "pendc.none" "pendc.pre" "pendc.slice" "pendc.two" "rebuild.none" "rebuild.one" "rebuild.order" "rebuild.two" "rev.empty" "rev.emptymap" "rev.patched" "rev.patched-img" "rev.plain" "rev.single" "scan.pos" "scan.push" "scan.push-delim" "scan.slice" "scan.slice-eq" "scan.slice-nospace" "scan.slice-space" "scan.text" "scan.text-spaces" "text.empty" "text.emptyall" "text.head" "text.prefix" "text.slice" "text.suffix" "text.tail" "text.whole" "toks.code.a" "toks.code.empty" "toks.delim.a" "toks.delim.b" "toks.delim.c" "toks.hb" "toks.imgopen.a" "toks.imgopen.empty" "toks.linkclose" "toks.linkopen.a" "toks.linkopen.empty" "toks.sb" "toks.simple.a" "toks.simple.empty" "toks.text.a" "toks.text.empty" "toks.text.esc" "trail.a" "trail.acc" "trail.b" "trail.c" "trail.empty" "trail.eq" "trail.lo-at" "trail.lo-below" "trail.lo2" "trail.mid" "trail.mid2" "trail.nonzero" "trail.one" "trail.tab" "trail.lo-above")))
+    ((equal name "compress_fix") (s/sort-strings (list "chunk.10" "chunk.1000-len" "chunk.15" "chunk.16" "chunk.255" "chunk.256" "chunk.9" "chunk.abc" "chunk.empty" "chunk.last" "chunk.one" "decide.explicit" "decide.never" "decide.public-apply" "decide.public-encoded" "decide.public-floor" "decide.public-identity" "decide.public-method" "decide.public-mime" "decide.public-private" "decide.public-size" "digest.131072" "digest.65535" "digest.65536" "digest.65537" "digest.empty" "digest.finish-new" "digest.hello" "digest.hex-new" "digest.pat100" "digest.split" "digest.split-1-65535" "digest.split-65535-1" "digest.split-pat" "fin.finished" "gz0.fin-abcd" "gz0.fin-empty" "gz0.fin-hello" "gz0.fin-one" "gz0.fin-pat100" "gz0.push-cd" "gz0.push-empty" "gz0.push-hello" "gz0.push-one" "gz0.push-pat100" "gz0.tot-hello" "gz6.decomp" "gz6.head-tail" "gz6.tot" "init.bad" "init.gz1" "init.zl2" "new.gz0" "new.gz9" "new.neg" "new.over" "new.zl0" "new.zl6" "push.closed" "push.finished" "push.max-fin" "push.max-ok" "push.too-large" "push.too-large-tot" "sidecar.header" "sidecar.hex-00" "sidecar.hex-empty" "sidecar.hex-ff" "sidecar.hex-header" "sidecar.hex-seq" "sidecar.max-0" "sidecar.max-1" "sidecar.max-100000" "sidecar.max-131070" "sidecar.max-131071" "sidecar.max-65535" "sidecar.max-65536" "sidecar.max-bnd-bad" "sidecar.max-bnd-good" "sidecar.max-huge" "sidecar.max-huge-m1" "sidecar.max-neg" "zl0.fin-abcd" "zl0.fin-empty" "zl0.fin-hello" "zl0.push-abcd2" "zl0.push-hello" "zl9.decomp" "zl9.head-tail" "init.gz1-push" "init.zl2-push" "new.zl6-push" "new.gz9-push")))
+    (t nil)))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 180 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One run validated against the strict ordered row checker, the reference, and tampering controls.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (clean-output b r))
+         (row-err (check-rows got (expected-for (h/title b))))
+         (rows-ok (and (not (equal got "")) (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s1 (tally3-check st (cat tag " matches all expected rows strictly") rows-ok))
+         (s2 (tally3-check s1 (cat tag claim) same-ok)))
+    (if (not (equal row-err "")) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering")
+      (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep the Linux -O1 reference output by title after checking its line count, labels and rows. An empty output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (clean-output b r))
+           (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines")
+                 (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (s2 (references-st st s1 b r out refs)))
+      (references s2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Validate the reference run with check-one against its own transcript.
+(def- references-st ((st (list i64)) (s1 (list i64)) (b h/Build) (r h/Run) (out str) (refs (map str str))) -> (list i64) !io
+  (if (equal out "") s1 (check-one s1 b r out " gives complete known answers")))
+
+;; Every other build must print the bytes of its reference.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (check-one st b (vec 0 out "") (get refs key) " prints the same bytes")
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference (row checks included).
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Negative checks proving the ordered row checker rejects each fault.
+;; Duplicate rows are rejected.
+(def- neg-dup? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-rows "a=1\na=1\nb=2\ncomplete\n" want) "duplicate row:")))
+;; Missing rows are rejected.
+(def- neg-missing? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-rows "a=1\ncomplete\n" want) "missing rows:")))
+;; Unknown rows are rejected.
+(def- neg-unknown? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-rows "a=1\nc=3\ncomplete\n" want) "unknown row:")))
+;; Wrong values are rejected.
+(def- neg-wrong? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-rows "a=1\nb=9\ncomplete\n" want) "wrong value for b:")))
+;; Reordered rows are rejected.
+(def- neg-order? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-rows "b=2\na=1\ncomplete\n" want) "order mismatch at")))
+;; Rows without `=` are rejected (an empty value still needs its `=`).
+(def- neg-no-eq? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" ""))))
+    (s/starts-with (check-rows "a=1\nb\ncomplete\n" want) "row without =:")))
+
+;; Compile all 8 builds and run Linux -O1, -O2, then Windows -O1/-O2 against it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "ordered row checker rejects duplicate rows" (neg-dup?)))
+         (s0 (tally3-check s0 "ordered row checker rejects missing rows" (neg-missing?)))
+         (s0 (tally3-check s0 "ordered row checker rejects unknown rows" (neg-unknown?)))
+         (s0 (tally3-check s0 "ordered row checker rejects wrong values" (neg-wrong?)))
+         (s0 (tally3-check s0 "ordered row checker rejects reordered rows" (neg-order?)))
+         (s0 (tally3-check s0 "ordered row checker rejects rows without =" (neg-no-eq?)))
+         (names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_md_toks_compress_stream_parity")
+         (built (h/check-compiled s0 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_md_toks_compress_stream_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_md_toks_compress_stream_parity: unset WINEPREFIX for private Wine cleanup") 1)))

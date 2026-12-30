@@ -1,0 +1,67 @@
+;;; Shared display helpers for the markdown toks parity fixture.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(module toks_show
+  (import doc.markdown_toks :as mt)
+  (import str :as s)
+  (export fnv-step fnv-str-from fnv-str fnv-tok hexs b01 tok-info toks-info brk-info
+    brks-info emit pair-info)
+
+  ;; FNV-1a 32-bit step over one byte.
+  (def- fnv-step ((h i64) (b i64)) -> i64
+    (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+
+  ;; FNV-1a 32 of a string from index i.
+  (def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+  ;; FNV-1a 32 of raw string bytes.
+  (def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+  ;; Fold one token string field with length and hash.
+  (def- fnv-tok ((tag str) (txt str)) -> str
+    (cat tag ":" (str (len txt)) ":" (s/bytes-to-hex txt) ":" (str (fnv-str txt))))
+
+  ;; Hex of raw string bytes.
+  (def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+  ;; One boolean as 1 or 0.
+  (def- b01 ((b bool)) -> str (if b "1" "0"))
+
+  ;; Token fields joined with tag and every payload field.
+  (def- tok-info ((t mt/InlineTok)) -> str
+    (match t
+      ((mt/ITokText txt) (cat "T:" (str (len txt)) ":" (hexs txt) ":" (str (fnv-str txt))))
+      ((mt/ITokCode txt) (cat "C:" (str (len txt)) ":" (hexs txt) ":" (str (fnv-str txt))))
+      ((mt/ITokHardBreak) "B:h")
+      ((mt/ITokSoftBreak) "B:s")
+      ((mt/ITokDelim ch orig co cc)
+        (cat "D:" (str ch) ":" (str orig) ":" (b01 co) ":" (b01 cc)))
+      ((mt/ITokLinkOpen u ti) (cat "LO:" (fnv-tok "u" u) ":" (fnv-tok "t" ti)))
+      ((mt/ITokLinkClose) "LC")
+      ((mt/ITokImgOpen u ti) (cat "IO:" (fnv-tok "u" u) ":" (fnv-tok "t" ti)))
+      ((mt/ITokSimpleLink u ti lb) (cat "SL:" (fnv-tok "u" u) ":" (fnv-tok "t" ti) ":" (fnv-tok "l" lb)))))
+
+  ;; Token list joined with semicolons.
+  (def- toks-info ((xs (list mt/InlineTok))) -> str
+    (if (null xs) ""
+      (cat (tok-info (car xs))
+        (if (null (cdr xs)) "" (cat ";" (toks-info (cdr xs)))))))
+
+  ;; Bracket entry fields joined.
+  (def- brk-info ((e mt/BrkEntry)) -> str
+    (cat (str (mt/brkentry-tok-idx e)) ":" (str (mt/brkentry-raw-start e))
+      ":" (b01 (mt/brkentry-is-image e)) ":" (str (mt/brkentry-id e))))
+
+  ;; Bracket list joined with semicolons.
+  (def- brks-info ((xs (list mt/BrkEntry))) -> str
+    (if (null xs) ""
+      (cat (brk-info (car xs))
+        (if (null (cdr xs)) "" (cat ";" (brks-info (cdr xs)))))))
+
+  ;; Pair fields joined.
+  (def- pair-info ((p (pair i64 i64))) -> str
+    (cat (str (car p)) ":" (str (cdr p))))
+
+  ;; Print one row.
+  (def- emit ((label str) (val str)) -> i64 !io
+    (progn (print (cat label "=" val)) 0)))

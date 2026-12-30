@@ -1,0 +1,22 @@
+;;; Shared display helpers for the compress stream parity fixture.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(module compress_show
+  (import result :as res)
+  (import str :as s)
+  (export hexs emit out-info b01)
+
+  ;; Hex of raw string bytes.
+  (def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+  ;; One boolean as 1 or 0.
+  (def- b01 ((b bool)) -> str (if b "1" "0"))
+
+  ;; Result bytes as ok:length:hex or err:message.
+  (def- out-info ((r (res/Result str str))) -> str
+    (match r
+      ((res/Ok b) (cat "ok:" (str (len b)) ":" (hexs b)))
+      ((res/Err e) (cat "err:" e))))
+
+  ;; Print one row.
+  (def- emit ((label str) (val str)) -> i64 !io
+    (progn (print (cat label "=" val)) 0)))
