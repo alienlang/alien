@@ -593,6 +593,171 @@
       (and (fx= (nth 0 r-d) 0) (has-substr-p (nth 1 r-d) "(air-module") (fx= (nth 0 r-r) 0)
            (equal (nth 1 r-d) (nth 1 r-r))))))
 
+;; Lines of `src` from `pos`, in order. The stage0 scan works a line at a time because it recognizes one
+;; exact shape, and a shape it cannot see whole is a shape it does not exclude.
+(def- mh-src-lines ((src str) (pos i64) (acc (list str))) -> (list str)
+  (if (fx>= pos (len src)) (reverse acc)
+    (let* ((nl (string-find src "\n" pos)) (eol (if (fx< nl 0) (len src) nl)))
+      (mh-src-lines src (if (fx< nl 0) (len src) (fx+ eol 1)) (cons (sub src pos eol) acc)))))
+
+;; True when `ln` is one plain angle-bracket include and nothing else: no comment, no continuation, no
+;; trailing tokens. Anything richer keeps its whole block in the scan.
+(def- mh-plain-include-p ((ln str)) -> bool
+  (and (fx> (len ln) 11) (equal (sub ln 0 10) "#include <") (fx= (char-code-at ln (fx- (len ln) 1)) 62)
+       (not (has-substr-p (sub ln 9 (len ln)) " ")) (not (has-substr-p ln "/*")) (not (has-substr-p ln "*/")) (not (has-substr-p ln "//"))
+       (not (has-substr-p ln "\\")) (not (has-substr-p ln "\t")) (not (has-substr-p ln "> ")) (fx= (string-find ln ">" 0) (fx- (len ln) 1))))
+
+;; True when `prev` ends in a backslash. A carriage return can't reach this test, since the plain-source
+;; gate already refuses every file that holds one.
+(def- mh-splices-p ((prev str)) -> bool
+  (and (fx> (len prev) 0) (fx= (char-code-at prev (fx- (len prev) 1)) 92)))
+
+;; The end of `ln` without its trailing spaces and tabs.
+(def- mh-blank-end ((ln str) (n i64)) -> i64
+  (if (and (fx> n 0) (let ((c (char-code-at ln (fx- n 1)))) (or (fx= c 32) (fx= c 9))))
+    (mh-blank-end ln (fx- n 1))
+    n))
+
+;; `lines` after translation phase 2, with each splice joined into one logical line. Compilers accept
+;; blanks between the backslash and the newline, so the join has to accept them too. `cur` holds the
+;; logical line built so far, and a splice at the end of the file simply ends it.
+(def- mh-logical-lines ((lines (list str)) (cur str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse (if (equal cur "") acc (cons cur acc)))
+    (let* ((ln (car lines)) (n (mh-blank-end ln (len ln))))
+      (if (and (fx> n 0) (fx= (char-code-at ln (fx- n 1)) 92) (pairp (cdr lines)))
+        (mh-logical-lines (cdr lines) (cat cur (sub ln 0 (fx- n 1))) acc)
+        (mh-logical-lines (cdr lines) "" (cons (cat cur ln) acc))))))
+
+;; True when every byte of `src` is printable ASCII, a tab or a line feed.
+(def- mh-plain-bytes-p ((src str) (i i64)) -> bool
+  (or (fx>= i (len src))
+      (let ((c (char-code-at src i)))
+        (and (or (fx= c 9) (fx= c 10) (and (fx>= c 32) (fx<= c 126))) (mh-plain-bytes-p src (fx+ i 1))))))
+
+;; True when `_WIN32` appears only on exact `#ifdef _WIN32` or `#ifndef _WIN32` logical lines. That one
+;; rule covers every spelling of a definition, including spaced, commented, digraph forms and a splice
+;; through the token itself, because each of them puts it somewhere else once phase 2 has run.
+(def- mh-win32-lines-p ((lines (list str))) -> bool
+  (or (null lines)
+      (and (or (not (has-substr-p (car lines) "_WIN32"))
+               (equal (car lines) "#ifdef _WIN32") (equal (car lines) "#ifndef _WIN32"))
+           (mh-win32-lines-p (cdr lines)))))
+
+;; True when `src` is plain enough for the scan to exclude anything at all: printable ASCII with tabs
+;; and line feeds, no trigraph or digraph, and `_WIN32` only on exact conditional lines. Line splices
+;; elsewhere are fine, since stage0 needs them for macros and the region rule already refuses a splice
+;; into a candidate block, while a spliced definition puts `_WIN32` on a line this gate rejects.
+(def- mh-plain-source-p ((src str) (lines (list str))) -> bool
+  (and (mh-plain-bytes-p src 0) (not (has-substr-p src "??")) (not (has-substr-p src "%:"))
+       (mh-win32-lines-p (mh-logical-lines lines "" nil))))
+
+;; A one-element list of the lines after a plain Windows include block that starts `lines`, or nil when
+;; `lines` does not start
+;; one. The block is an exact `#ifdef _WIN32`, one or more plain includes, then an exact `#else` or
+;; `#endif`, and the line before it (`prev`) may not splice into it with a trailing backslash. That is the
+;; only shape the scan excludes, because it is the only one it can recognize without reading C: comments,
+;; continuations, operators, nesting and every other spelling stay in the scan and fail closed.
+(def- mh-win32-include-tail ((lines (list str)) (prev str)) -> any
+  (if (or (null lines) (not (equal (car lines) "#ifdef _WIN32"))
+          (mh-splices-p prev))
+    nil
+    (let ((tail (mh-win32-includes (cdr lines) 0))) (if (null tail) nil (list (cdr tail))))))
+
+;; The lines from the exact `#else` or `#endif` that ends the plain includes of `lines`, or nil when
+;; there is no include or the block ends any other way.
+(def- mh-win32-includes ((lines (list str)) (n i64)) -> any
+  (cond
+    ((null lines) nil)
+    ((mh-plain-include-p (car lines)) (mh-win32-includes (cdr lines) (fx+ n 1)))
+    ((and (fx> n 0) (or (equal (car lines) "#else") (equal (car lines) "#endif"))) lines)
+    (t nil)))
+
+;; `acc` plus every banned substring that line `ln` holds and `acc` does not already name.
+(def- mh-banned-line ((ln str) (bs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null bs) acc)
+    ((and (has-substr-p ln (car bs)) (not (member (car bs) acc))) (mh-banned-line ln (cdr bs) (cons (car bs) acc)))
+    (t (mh-banned-line ln (cdr bs) acc))))
+
+;; Banned substrings in `lines`, skipping only plain Windows include blocks. `prev` is the line before
+;; `lines`, and it resets after a skipped block because the exact terminator cannot splice onward.
+(def- mh-banned-walk ((lines (list str)) (prev str) (bs (list str)) (acc (list str)) (skip-p bool)) -> (list str)
+  (if (null lines) acc
+    (let ((tail (if skip-p (mh-win32-include-tail lines prev) nil)))
+      (if (pairp tail)
+        (mh-banned-walk (car tail) "" bs acc skip-p)
+        (mh-banned-walk (cdr lines) (car lines) bs (mh-banned-line (car lines) bs acc) skip-p)))))
+
+;; Banned substrings in `src`, outside plain Windows include blocks. The scan does not read C, so it
+;; excludes the one exact shape stage0 uses for its Windows headers and treats everything else as code
+;; macOS may compile, including comments, continuations and guards it does not understand.
+(def mh-banned-hits ((src str) (bs (list str)) (acc (list str))) -> (list str)
+  (let ((lines (mh-src-lines src 0 nil)))
+    (mh-banned-walk lines "" bs acc (mh-plain-source-p src lines))))
+
+;; True when the stage0 scan excludes only the plain Windows include block. Every other case holds the
+;; banned include in a spelling a conditional walker would have to read C to place, so each one must
+;; still be reported: inline and multiline comments, comments and punctuators after a keyword, spliced
+;; keywords, `?:` and comma conditions, `defined_WIN32`, redefined platform macros and form feeds.
+(def- mh-cpp-scope-ok-p () -> bool
+  (let ((cases (list
+                 (list "#ifdef _WIN32\n#include <io.h>\n#include <malloc.h>\n#else\n#include <poll.h>\n#endif\n" nil)
+                 (list "#ifdef _WIN32\n#include <malloc.h>\n#endif\n" nil)
+                 (list "#ifdef _WIN32\n#include <malloc.h>\n#endif" nil)
+                 (list "#ifdef __linux__\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifndef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\nint w;\n#include <malloc.h>\n#else\nint m;\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#include <malloc.h>\n#ifdef S0_FEATURE\n#endif\n#endif\n" t)
+                 (list "#ifdef _WIN32 /* Windows */\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#include <malloc.h> /* Windows */\n#endif\n" t)
+                 (list "  #ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "int x = 1 \\\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if defined(__APPLE__) /* macOS */ && 0\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if defined(__APPLE__) /* macOS */ && defined(S0_FEAT)\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#else/*x*/\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#else//x\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#elif(defined(__APPLE__))\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#elif!defined(_WIN32)\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#el\\\nse\n#include <malloc.h>\n#endif\n" t)
+                 (list "/*\n#ifdef _WIN32\n*/\n#include <malloc.h>\n/*\n#endif\n*/\n" t)
+                 (list "#if 1 ? 1 : 0 && 0\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if 1 ? 0 : 0 || 1\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if 0 && 0, 1\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if 1 || 0, 0\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if 0 && \\\n  0, 1\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if defined(__APPLE__) || \\\n  0, 0\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define defined_WIN32 1\n#if defined_WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#if defined__APPLE__\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define linux 1\n#ifdef linux\n#include <malloc.h>\n#endif\n" t)
+                 (list "#undef __APPLE__\n#ifdef __APPLE__\nint a;\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list (cat "#ifdef _WIN32\n" (bytes-byte 12) "#else\n#include <malloc.h>\n#endif\n") t)
+                 (list "#ifdef _WIN32\n#else\n#else\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#include <malloc.h>\n" t)
+                 (list "// c \\\r\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "/*\n#ifdef _WIN32\n#include <a*/x>\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "# define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#/*x*/define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list (cat "#" (bytes-byte 12) "define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n") t)
+                 (list "%:define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "??=define _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define \\\n_WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#def/*x*/ine _WIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#ifdef _WIN32\n#include <malloc.h>\r\n#endif\n" t)
+                 (list "#ifdef _WIN32\r\n#include <malloc.h>\n#endif\n" t)
+                 (list "int x; /* _WIN32 */\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define _WI\\\nN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define _WI\\  \t\nN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#define _\\\nWIN32 1\n#ifdef _WIN32\n#include <malloc.h>\n#endif\n" t)
+                 (list "#include <malloc.h>\n" t))))
+    (mh-cpp-scope-cases cases)))
+
+;; True when every `(source hit-p)` case scans to the verdict it names for `<malloc.h>`.
+(def- mh-cpp-scope-cases ((cases (list any))) -> bool
+  (or (null cases)
+      (and (equal (not (null (mh-banned-hits (nth 0 (car cases)) (list "<malloc.h>") nil))) (nth 1 (car cases)))
+           (mh-cpp-scope-cases (cdr cases)))))
+
 ;; tools/bootstrap/stage0_vm.c portability: no Linux-only headers/APIs, and a clean -Wall -Wextra -Werror build.
 (def mh-stage0 ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
   (let* ((src (read-file "tools/bootstrap/stage0_vm.c"))
@@ -600,7 +765,9 @@
                        "MAP_ANONYMOUS" "st_mtim." "getrandom(" "pipe2(" "accept4(" "/proc/self"))
          (hits (mh-banned-hits src banned nil))
          (_p (if (null hits) nil (print-err (cat "  [LINUX-ONLY] " (str hits)))))
-         (st1 (tally3-check st0 "stage0_vm.c uses no Linux-only headers or APIs and opts into _DARWIN_C_SOURCE on __APPLE__"
+         (st0b (tally3-check st0 "the stage0 scan excludes only a plain Windows include block"
+                 (mh-cpp-scope-ok-p)))
+         (st1 (tally3-check st0b "stage0_vm.c uses no Linux-only headers or APIs outside its Windows includes and opts into _DARWIN_C_SOURCE on __APPLE__"
                 (and (null hits) (has-substr-p src "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)")
                      (has-substr-p src "#define _DARWIN_C_SOURCE 1"))))
          ;; The resolved compiler command, so $CC may carry flags and a $CC that does not work fails here
@@ -612,13 +779,6 @@
              (r (exec-argv (append cc (list "-O1" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" bin "tools/bootstrap/stage0_vm.c" "-lm")))))
         (if (fx= (nth 0 r) 0) nil (print-err (nth 2 r)))
         (tally3-check st1 "stage0_vm.c builds with cc -std=c11 -Wall -Wextra -Werror" (fx= (nth 0 r) 0))))))
-
-;; Banned substrings present in src.
-(def mh-banned-hits ((src str) (bs (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null bs) acc)
-    ((has-substr-p src (car bs)) (mh-banned-hits src (cdr bs) (cons (car bs) acc)))
-    (t (mh-banned-hits src (cdr bs) acc))))
 
 ;; Native macOS Apple Silicon toolchain checks (the coordinator's live Mac run).
 (def mh-macos ((tmp str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
