@@ -21,95 +21,156 @@
   ;; One label of a series.
   (struct Label (name str) (value str))
 
-  ;; Bytewise comparison of a and b from index i: negative, zero or positive.
-  (def- str-cmp-at ((a str) (b str) (i i64)) -> i64
+  ;; Resolves bytewise order (-1 or 1) of two unequal little-endian u32 words via i64-ctz.
+  (def- w4-cmp ((wa i64) (wb i64)) -> i64
+    (let ((sh (fxand (i64-ctz (fxxor wa wb)) -8)))
+      (if (fx< (fxand (fxshr wa sh) 255) (fxand (fxshr wb sh) 255)) -1 1)))
+
+  ;; Canonical 4-byte word equality scan from i = 9 for strings matching on bytes 0..8 (m4 = m - 4 >= 5).
+  (def- scmp-w4 ((a str) (b str) (i i64) (m4 i64) (d i64)) -> i64
+    (if (fx<= i m4)
+      (let ((wa (bytes-u32-at a i)) (wb (bytes-u32-at b i)))
+        (if (fx= wa wb)
+          (scmp-w4 a b (fx+ i 4) m4 d)
+          (w4-cmp wa wb)))
+      (let ((wa (bytes-u32-at a m4)) (wb (bytes-u32-at b m4)))
+        (if (fx= wa wb)
+          (cond ((fx< d 0) -1) ((fx> d 0) 1) (t 0))
+          (w4-cmp wa wb)))))
+
+  ;; Enters 4-byte word scan at offset 9 (only reached when both strings have len >= 9 and match on 0..8).
+  (def- scmp-9 ((a str) (b str)) -> i64
+    (if (eq a b) 0
+      (let ((na (string-length a)) (nb (string-length b)))
+        (scmp-w4 a b 9 (fx- (if (fx< na nb) na nb) 4) (fx- na nb)))))
+
+  ;; Zero-frame bytewise scan for i <= 8, tail-jumping to scmp-9 only after 9 matching bytes.
+  (def- scmp-1 ((a str) (b str) (i i64)) -> i64
     (cond
       ((fx>= i (len a)) (if (fx>= i (len b)) 0 -1))
       ((fx>= i (len b)) 1)
-      ((fx< (byte a i) (byte b i)) -1)
-      ((fx> (byte a i) (byte b i)) 1)
-      (t (str-cmp-at a b (fx+ i 1)))))
+      (t (let ((ca (byte a i)) (cb (byte b i)))
+           (cond
+             ((fx< ca cb) -1)
+             ((fx> ca cb) 1)
+             ((fx= i 8) (scmp-9 a b))
+             (t (scmp-1 a b (fx+ i 1))))))))
 
   ;; Bytewise comparison of two strings: negative, zero or positive.
   (def str-cmp ((a str) (b str)) -> i64
-    (str-cmp-at a b 0))
+    (scmp-1 a b 0))
+
+  ;; Fast label-name comparison: first-byte check, then 4-byte word scan when both names have len >= 5.
+  (def- lbl-cmp ((a str) (b str)) -> i64
+    (let ((d0 (fx- (byte a 0) (byte b 0))))
+      (cond
+        ((not (fx= d0 0)) d0)
+        ((eq a b) 0)
+        (t
+         (let* ((na (string-length a)) (nb (string-length b)) (m (if (fx< na nb) na nb)))
+           (if (fx>= m 5)
+             (scmp-w4 a b 0 (fx- m 4) (fx- na nb))
+             (scmp-1 a b 0)))))))
 
   ;; True when byte c may start a label name ([A-Za-z_]); digits also qualify when rest is true.
   (def- name-byte-p ((c i64) (rest bool)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95) (and rest (fx>= c 48) (fx<= c 57))))
+    (let ((u (fxor c 32)))
+      (or (and (fx>= u 97) (fx<= u 122)) (fx= c 95) (and rest (fx>= c 48) (fx<= c 57)))))
 
-  ;; True when s[i..] continues a label name.
-  (def- name-rest-p ((s str) (i i64)) -> bool
-    (cond ((fx>= i (len s)) t) ((name-byte-p (byte s i) t) (name-rest-p s (fx+ i 1))) (t nil)))
+  ;; True when s[i..] are all valid continuation bytes [A-Za-z0-9_].
+  (def- nm-rest ((s str) (i i64)) -> bool
+    (or (fx>= i (string-length s))
+        (and (name-byte-p (byte s i) t) (nm-rest s (fx+ i 1)))))
+
+  ;; Validates s[i..] in 4-byte SWAR steps ([A-Za-z0-9_]) while i <= n4 = len(s) - 4, then <= 3 tail bytes.
+  (def- nm-swar ((s str) (i i64) (n4 i64)) -> bool
+    (if (fx> i n4)
+      (nm-rest s i)
+      (let ((w (bytes-u32-at s i)))
+        (and (fx= (fxand w 2155905152) 0)
+             (let* ((u (fxor w 538976288))
+                    (alpha (fxand (fx+ u 522133279) (fxxor (fx+ u 84215045) -1)))
+                    (digit (fxand (fx+ w 1347440720) (fxxor (fx+ w 1179010630) -1)))
+                    (under (fxxor (fx+ (fxxor w 1600085855) 2139062143) -1)))
+               (fx= (fxand (fxor alpha (fxor digit under)) 2155905152) 2155905152))
+             (nm-swar s (fx+ i 4) n4)))))
 
   ;; True when s is a valid label name: [A-Za-z_][A-Za-z0-9_]*.
-  (def- label-name-p ((s str)) -> bool
-    (and (fx> (len s) 0) (name-byte-p (byte s 0) nil) (name-rest-p s 1)))
+  (def- nm-ok ((s str)) -> bool
+    (let ((n (string-length s)))
+      (and (fx> n 0) (fx>= (byte s 0) 65) (nm-swar s 0 (fx- n 4)))))
 
   ;; Reverses xs onto acc in O(1) stack.
-  (def- rev-labels-onto ((xs (list Label)) (acc (list Label))) -> (list Label)
-    (if (null xs) acc (rev-labels-onto (cdr xs) (cons (car xs) acc))))
+  (def- rev-lbls ((xs (list Label)) (acc (list Label))) -> (list Label)
+    (if (null xs) acc (rev-lbls (cdr xs) (cons (car xs) acc))))
 
-  ;; Merges two name-sorted label lists tail-recursively in O(1) stack.
-  (def- merge-label-pair ((a (list Label)) (b (list Label)) (acc (list Label))) -> (list Label)
+  ;; Merges two strictly ascending label lists in O(1) stack, returning nil on any duplicate label name.
+  (def- mrg-pair ((a (list Label)) (b (list Label)) (acc (list Label))) -> (? (list Label))
     (cond
-      ((null a) (rev-labels-onto acc b))
-      ((null b) (rev-labels-onto acc a))
-      ((fx<= (str-cmp (label-name (car a)) (label-name (car b))) 0)
-       (merge-label-pair (cdr a) b (cons (car a) acc)))
-      (t (merge-label-pair a (cdr b) (cons (car b) acc)))))
+      ((null a) (rev-lbls acc b))
+      ((null b) (rev-lbls acc a))
+      (t (let ((c (lbl-cmp (label-name (car a)) (label-name (car b)))))
+           (cond
+             ((fx< c 0) (mrg-pair (cdr a) b (cons (car a) acc)))
+             ((fx> c 0) (mrg-pair a (cdr b) (cons (car b) acc)))
+             (t nil))))))
 
-  ;; Wraps each label into a singleton sorted run for bottom-up merge sort.
-  (def- label-runs ((xs (list Label)) (acc (list (list Label)))) -> (list (list Label))
-    (if (null xs) acc (label-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merges adjacent pairs of sorted runs in one O(1)-stack pass.
-  (def- merge-label-pass ((runs (list (list Label))) (acc (list (list Label)))) -> (list (list Label))
+  ;; Merges adjacent pairs of strictly ascending runs in one O(1)-stack pass (nil on duplicate).
+  (def- mrg-pass ((runs (list (list Label))) (acc (list (list Label)))) -> (? (list (list Label)))
     (cond
       ((null runs) acc)
       ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-label-pass (cdr (cdr runs)) (cons (merge-label-pair (car runs) (car (cdr runs)) nil) acc)))))
+      (t (let ((m (mrg-pair (car runs) (cadr runs) nil)))
+           (if (null m) nil (mrg-pass (cddr runs) (cons m acc)))))))
 
-  ;; Reduces sorted runs bottom-up until a single sorted label list remains (O(N log N) time, O(1) Wasm32 stack).
-  (def- merge-label-runs ((runs (list (list Label)))) -> (list Label)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-label-runs (merge-label-pass runs nil)))))
+  ;; Reduces strictly ascending runs bottom-up in O(N log R) time and O(1) stack (nil on duplicate).
+  (def- mrg-runs ((runs (list (list Label)))) -> (? (list Label))
+    (if (null (cdr runs))
+      (car runs)
+      (let ((next (mrg-pass runs nil)))
+        (if (null next) nil (mrg-runs next)))))
 
-  ;; Validates the raw pairs, dropping empty values, into an unsorted label list (Err on a bad name or size).
-  (def- check-pairs ((ps (list (pair str str))) (max-bytes i64) (acc (list Label))) -> (r/Result (list Label) str)
-    (if (null ps) (r/Ok acc)
-      (let ((nm (car (car ps))) (v (cdr (car ps))))
+  ;; Finalizes natural runs at end of input (mode 0 empty, 1..2 ascending cur, 3 descending cur, 4 duplicate).
+  (def- fin-runs ((mode i64) (cur (list Label)) (runs (list (list Label)))) -> (r/Result (list Label) str)
+    (if (fx= mode 0)
+      (r/Err "tsdb: empty label set")
+      (let ((m
+              (if (fx= mode 4)
+                nil
+                (let ((r (if (fx= mode 3) (rev-lbls cur nil) cur)))
+                  (cond
+                    ((null runs) r)
+                    ((null (cdr runs)) (mrg-pair r (car runs) nil))
+                    (t (mrg-runs (cons r runs))))))))
+        (if (null m) (r/Err "tsdb: duplicate label name") (r/Ok m)))))
+
+  ;; Validates pairs and builds strictly ascending natural runs in one O(1)-stack pass.
+  (def- mk-runs ((ps (list (pair str str))) (max-bytes i64)
+                 (mode i64) (cur (list Label)) (runs (list (list Label)))) -> (r/Result (list Label) str)
+    (if (null ps)
+      (fin-runs mode cur runs)
+      (let* ((p (car ps)) ((nm str) (car p)) ((v str) (cdr p)) (vn (string-length v)) (rest (cdr ps)))
         (cond
-          ((not (label-name-p nm)) (r/Err "tsdb: invalid label name"))
-          ((or (fx> (len nm) max-bytes) (fx> (len v) max-bytes)) (r/Err "tsdb: label exceeds byte limit"))
-          ((fx= (len v) 0) (check-pairs (cdr ps) max-bytes acc))
-          (t (check-pairs (cdr ps) max-bytes (cons (make-label nm v) acc)))))))
-
-  ;; Sorts xs by name in O(N log N) time and O(1) call stack.
-  (def- sort-labels ((xs (list Label))) -> (list Label)
-    (merge-label-runs (label-runs xs nil)))
-
-  ;; True when the sorted list has two labels with one name.
-  (def- dup-names-p ((xs (list Label))) -> bool
-    (cond
-      ((or (null xs) (null (cdr xs))) nil)
-      ((equal (label-name (car xs)) (label-name (cadr xs))) t)
-      (t (dup-names-p (cdr xs)))))
+          ((not (nm-ok nm)) (r/Err "tsdb: invalid label name"))
+          ((or (fx> (string-length nm) max-bytes) (fx> vn max-bytes)) (r/Err "tsdb: label exceeds byte limit"))
+          ((or (fx= vn 0) (fx= mode 4)) (mk-runs rest max-bytes mode cur runs))
+          (t (let ((c (if (fx= mode 0) 1 (lbl-cmp nm (label-name (car cur))))))
+               (if (fx= c 0)
+                 (mk-runs rest max-bytes 4 nil nil)
+                 (let ((lbl (make-label nm v)))
+                   (if (and (not (fx= mode 0)) (or (fx= mode 1) (if (fx= mode 2) (fx< c 0) (fx> c 0))))
+                     (mk-runs rest max-bytes (if (fx= mode 1) (if (fx< c 0) 2 3) mode) (cons lbl cur) runs)
+                     (mk-runs rest max-bytes 1 (list lbl)
+                              (if (fx= mode 0)
+                                runs
+                                (cons (if (fx= mode 3) (rev-lbls cur nil) cur) runs))))))))))))
 
   ;; The canonical label set of raw (name . value) pairs: names validated, empty values dropped, sorted by
   ;; name; Err on an invalid or duplicate name, an oversized label, too many labels or an empty set.
   (def labels-canonical ((ps (list (pair str str))) (max-labels i64) (max-bytes i64)) -> (r/Result (list Label) str)
-    (if (fx> (length ps) max-labels) (r/Err "tsdb: too many labels")
-      (match (check-pairs ps max-bytes nil)
-        ((r/Err e) (r/Err e))
-        ((r/Ok xs)
-         (let ((sorted (sort-labels xs)))
-           (cond
-             ((null sorted) (r/Err "tsdb: empty label set"))
-             ((dup-names-p sorted) (r/Err "tsdb: duplicate label name"))
-             (t (r/Ok sorted))))))))
+    (if (fx> (length ps) max-labels)
+      (r/Err "tsdb: too many labels")
+      (mk-runs ps max-bytes 0 nil nil)))
 
   ;; Appends the length-prefixed names and values of xs.
   (def- key-loop ((xs (list Label)) (sb !strbuf)) -> str
@@ -207,40 +268,31 @@
   (def- literal-run-p ((s str) (i i64) (end i64)) -> bool
     (cond ((fx>= i end) t) ((meta-byte-p (byte s i)) nil) (t (literal-run-p s (fx+ i 1) end))))
 
-  ;; The plain matcher equivalent to an anchored pattern that is a literal ("abc") or a literal prefix
-  ;; ("abc.*"), else nil (negated when neg).
-  (def- simple-re ((name str) (pat str) (neg bool)) -> (? Matcher)
-    (let ((n (len pat)))
+  ;; The plain matcher result equivalent to an anchored literal ("abc") or literal prefix ("abc.*"), else nil.
+  (def- simple-re ((name str) (pat str) (neg bool)) -> (? (r/Result Matcher str))
+    (let ((n (string-length pat)))
       (cond
-        ((literal-run-p pat 0 n) (if neg (MNeq name pat) (MEq name pat)))
+        ((literal-run-p pat 0 n) (r/Ok (if neg (MNeq name pat) (MEq name pat))))
         ((and (not neg) (fx>= n 2) (string-eq-at pat (fx- n 2) ".*") (literal-run-p pat 0 (fx- n 2)))
-         (MPrefix name (sub pat 0 (fx- n 2))))
+         (r/Ok (MPrefix name (sub pat 0 (fx- n 2)))))
         (t nil))))
+
+  ;; Compiles a PromQL anchored dot-all regex matcher, negated when neg.
+  (def- build-re ((name str) (pat str) (neg bool)) -> (r/Result Matcher str)
+    (let ((s (simple-re name pat neg)))
+      (if (not (null s))
+        s
+        (match (rx/regex-compile (cat "(?s)" pat))
+          ((r/Err e) (r/Err (cat "tsdb: bad regex: " e)))
+          ((r/Ok re) (r/Ok (if neg (MNre name pat re) (MRe name pat re))))))))
 
   ;; name =~ pat (fully anchored); Err for a malformed or oversized pattern.
   (def matcher-re ((name str) (pat str)) -> (r/Result Matcher str)
-    (let ((s (simple-re name pat nil)))
-      (if (not (null s)) (r/Ok s)
-        (match (compile-dotall pat)
-          ((r/Err e) (r/Err e))
-          ((r/Ok re) (r/Ok (MRe name pat re)))))))
-
-  ;; Compiles a matcher pattern as PromQL does: fully anchored (the matchers use full-match mode) and dot-all,
-  ;; so . also matches a newline inside a label value and =~ and !~ are exact complements of each other and of
-  ;; the literal prefix rewrite. The inline (?s) flag applies to the whole pattern without adding a closing
-  ;; parenthesis, so a pattern that does not compile alone does not compile here either.
-  (def- compile-dotall ((pat str)) -> (r/Result rx/Regex str)
-    (match (rx/regex-compile (cat "(?s)" pat))
-      ((r/Err e) (r/Err (cat "tsdb: bad regex: " e)))
-      ((r/Ok re) (r/Ok re))))
+    (build-re name pat nil))
 
   ;; name !~ pat (fully anchored); Err for a malformed or oversized pattern.
   (def matcher-nre ((name str) (pat str)) -> (r/Result Matcher str)
-    (let ((s (simple-re name pat t)))
-      (if (not (null s)) (r/Ok s)
-        (match (compile-dotall pat)
-          ((r/Err e) (r/Err e))
-          ((r/Ok re) (r/Ok (MNre name pat re)))))))
+    (build-re name pat t))
 
   ;; Glob match of p[i..] against s[j..] with the last star at (si, sj) for backtracking (si < 0: none).
   (def- glob-loop ((p str) (s str) (i i64) (j i64) (si i64) (sj i64)) -> bool
@@ -261,11 +313,11 @@
   ;; True when label value v (absent labels read as "") satisfies m.
   (def- value-match-p ((m Matcher) (v str)) -> bool
     (match m
-      ((MEq _ x) (and (fx= (len v) (len x)) (string-eq-at v 0 x)))
-      ((MNeq _ x) (not (and (fx= (len v) (len x)) (string-eq-at v 0 x))))
+      ((MEq _ x) (and (fx= (string-length v) (string-length x)) (string-eq-at v 0 x)))
+      ((MNeq _ x) (not (and (fx= (string-length v) (string-length x)) (string-eq-at v 0 x))))
       ((MRe _ _ re) (rx/regex-full-match-p re v))
       ((MNre _ _ re) (not (rx/regex-full-match-p re v)))
-      ((MPrefix _ x) (and (fx>= (len v) (len x)) (string-eq-at v 0 x)))
+      ((MPrefix _ x) (and (fx>= (string-length v) (string-length x)) (string-eq-at v 0 x)))
       ((MGlob _ x) (glob-match-p x v))))
 
   ;; True when the label set xs satisfies m.
@@ -355,13 +407,13 @@
   ;; name becomes __name__ = metric). Values are double- or single-quoted with \n \t \r \\ \" \' escapes.
   (def parse-selector ((s str)) -> (r/Result (list Matcher) str)
     (if (fx> (len s) 65536) (r/Err "tsdb: selector too long")
-      (let* ((a (skip-ws s 0)) (e (ident-end s a t t)) (b (skip-ws s e))
-             (head (if (fx> e a) (list (MEq "__name__" (sub s a e))) nil)))
+      (let* ((a (skip-ws s 0)) (e (ident-end s a t t)) (b (skip-ws s e)) (has-m (fx> e a)))
         (cond
-          ((fx= b (len s)) (if (null head) (r/Err "tsdb: empty selector") (r/Ok head)))
-          ((fx= (byte s b) 123) (match (parse-matchers s (fx+ b 1) nil 0 4096)
-                                  ((r/Err x) (r/Err x))
-                                  ((r/Ok ms) (r/Ok (append head ms)))))
+          ((fx= b (len s)) (if has-m (r/Ok (list (MEq "__name__" (sub s a e)))) (r/Err "tsdb: empty selector")))
+          ((fx= (byte s b) 123)
+           (match (parse-matchers s (fx+ b 1) nil 0 4096)
+             ((r/Err x) (r/Err x))
+             ((r/Ok ms) (r/Ok (if has-m (cons (MEq "__name__" (sub s a e)) ms) ms)))))
           (t (r/Err "tsdb: expected {"))))))
 
   ;; ---------------------------------------------------------------------------
@@ -410,8 +462,8 @@
   ;; One pass of pairwise merges over a list of ascending id lists.
   (def- merge-pairs ((ls (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
     (cond
-      ((null ls) (reverse acc))
-      ((null (cdr ls)) (reverse (cons (car ls) acc)))
+      ((null ls) acc)
+      ((null (cdr ls)) (cons (car ls) acc))
       (t (merge-pairs (cddr ls) (cons (merge-ids (car ls) (cadr ls) nil) acc)))))
 
   ;; The ascending union of disjoint ascending id lists (a merge tree: O(n log k)).
@@ -578,12 +630,17 @@
       (t (bind ((ids2 (list i64)) (n2 i64)) (intersect-list-pvec ids nids (cdr (car pvs)))
            (intersect-all-pvecs ids2 n2 (cdr pvs) cnt)))))
 
+  ;; Reverses (len . pvec) pairs onto acc in O(1) stack.
+  (def- rev-pv ((xs (list (pair i64 (pvec i64)))) (acc (list (pair i64 (pvec i64)))))
+      -> (list (pair i64 (pvec i64)))
+    (if (null xs) acc (rev-pv (cdr xs) (cons (car xs) acc))))
+
   ;; Merges two ascending-length lists of (len . pvec) pairs in O(|a| + |b|) time, O(1) stack.
   (def- merge-pv-two ((a (list (pair i64 (pvec i64)))) (b (list (pair i64 (pvec i64))))
                       (acc (list (pair i64 (pvec i64))))) -> (list (pair i64 (pvec i64)))
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (rev-pv acc b))
+      ((null b) (rev-pv acc a))
       ((fx<= (car (car a)) (car (car b))) (merge-pv-two (cdr a) b (cons (car a) acc)))
       (t (merge-pv-two a (cdr b) (cons (car b) acc)))))
 
@@ -591,8 +648,8 @@
   (def- merge-pv-pairs ((rs (list (list (pair i64 (pvec i64))))) (acc (list (list (pair i64 (pvec i64))))))
       -> (list (list (pair i64 (pvec i64))))
     (cond
-      ((null rs) (reverse acc))
-      ((null (cdr rs)) (reverse (cons (car rs) acc)))
+      ((null rs) acc)
+      ((null (cdr rs)) (cons (car rs) acc))
       (t (merge-pv-pairs (cddr rs) (cons (merge-pv-two (car rs) (cadr rs) nil) acc)))))
 
   ;; Repeatedly merges adjacent runs until one sorted list remains (O(M log M) time, O(1) stack).
