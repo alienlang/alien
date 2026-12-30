@@ -38,7 +38,8 @@
         "tests/os/hal/run_alienhal_auth_rng_test.aln" "tests/os/hal/run_alienhal_drivers_test.aln"
         "tests/os/hal/run_alienhal_platform_test.aln" "tests/os/hal/run_alienhal_flash_test.aln"
         "tests/os/hal/run_os_hal_freestanding_t0_test.aln" "tests/os/hal/run_alienhal_rot_test.aln"
-        "tests/os/hal/run_os_hal_core_test.aln" "tests/os/linux/test_linux_sys.aln"))
+        "tests/os/hal/run_os_hal_core_test.aln" "tests/os/linux/test_linux_sys.aln"
+        "tests/os/run_os_linux_a64_static_test.aln"))
 
 ;; The suite of stage 3.
 (def- modularity-suite () -> str
@@ -54,6 +55,7 @@
 (def- suite-argv ((p str) (a64 (list str))) -> (list str)
   (let ((base (list "build/alien-run" "--lib-dir" "lib")))
     (cond ((equal p "bench/alien_os/alienhal_bench.aln") (append base (list p "--check")))
+          ((equal p "tests/os/run_os_linux_a64_static_test.aln") (append base (list p "--tls-only")))
           ((or (equal p "tests/os/hal/run_os_hal_leaf_test.aln") (equal p "tests/os/hal/run_os_hal_core_test.aln"))
            (append base (list p)))
           ((or (equal p "tests/os/hal/run_os_hal_capstone_a64_test.aln") (equal p "tests/os/linux/test_linux_sys.aln"))

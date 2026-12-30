@@ -162,7 +162,9 @@
         (if (< nul 0) (error "elf_link_static: unterminated string table entry") (sub raw start nul)))))
 
   ;; Classify an input ELF64 section header into bucket 0=.text, 1=.rodata, 2=.data, 3=.bss, or -1=skip.
-  (def- classify-section ((mach i64) (sh-type i64) (flags int) (name str)) -> i64
+  ;; The only TLS section it skips is an empty NOBITS .tbss, which abi_thunks puts in an object that
+  ;; asks for no thread-local storage.
+  (def- classify-section ((mach i64) (sh-type i64) (flags int) (sz i64) (name str)) -> i64
     (let* ((lo (mask-u32 flags))
            (alloc (not (= (fxand lo 2) 0)))
            (write (not (= (fxand lo 1) 0)))
@@ -176,6 +178,8 @@
          (error (cat "elf_link_static: init section needs runtime support the image cannot provide: " name)))
         ((and (or write exec) (member name (list ".eh_frame" ".eh_frame_hdr")))
          (error (cat "elf_link_static: unwind section must be read-only: " name)))
+        ;; SHF_TLS set, with neither SHF_COMPRESSED nor SHF_EXECINSTR.
+        ((and (= (fxand lo 3076) 1024) (= sh-type 8) (= sz 0) (equal name ".tbss")) -1)
         ((not (= (fxand lo 3072) 0))
          (error (cat "elf_link_static: TLS or compressed input section rejected: " name)))
         ((= sh-type 1879048193)
@@ -209,7 +213,7 @@
              (al (read-u64-small raw (+ o 48) "sh_addralign"))
              (es (read-u64-small raw (+ o 56) "sh_entsize"))
              (nm (if (= i 0) "" (read-cstr raw shstr-off shstr-sz nm-off)))
-             (bkt (if (= i 0) -1 (classify-section mach sh-type flags nm)))
+             (bkt (if (= i 0) -1 (classify-section mach sh-type flags sz nm)))
              (al1 (if (= al 0) 1 al)))
         (if (and (not (= sh-type 0)) (not (= sh-type 8)) (or (< off 0) (< sz 0) (> (+ off sz) (len raw))))
           (error (cat "elf_link_static: section out of file bounds: " nm)))
@@ -229,8 +233,18 @@
             (error (cat "elf_link_static: duplicate section of type " (str want-type))))
           (find-unique-sec-by-type secs want-type (+ i 1) found)))))
 
-  ;; Parse one ELF64 .symtab section into a vector of InSym.
-  (def- parse-symtab ((raw str) (sym-sec InSec) (str-sec InSec) (i i64) (n i64) (acc (list InSym))) -> (vec InSym)
+  ;; True for the empty .tbss that classify-section skips: no other allocated TLS section gets past it.
+  ;; Refused are any symbol defined in it except its own local section symbol, any RELA section that
+  ;; targets it, and any relocation using its section symbol when the relocated target section is
+  ;; allocated (RELA sections whose target section is non-allocated, such as .debug_info, are dropped
+  ;; before symbol resolution and never enter the image).
+  (def- skipped-tls-p ((sc InSec)) -> bool
+    (= (fxand (mask-u32 (insec-flags sc)) 1026) 1026))
+
+  ;; Parse one ELF64 .symtab section into a vector of InSym, rejecting any symbol defined in a skipped
+  ;; .tbss except its own local section symbol (st_info 3), which resolve-sym-va rejects if any
+  ;; relocation targeting an allocated section uses it.
+  (def- parse-symtab ((raw str) (secs (vec InSec)) (sym-sec InSec) (str-sec InSec) (i i64) (n i64) (acc (list InSym))) -> (vec InSym)
     (if (>= i n)
       (list-to-vec (reverse acc))
       (let* ((o (+ (insec-offset sym-sec) (* i 24)))
@@ -242,7 +256,9 @@
              (bind (fxshr info 4))
              (stype (fxand info 15))
              (nm (if (= nm-off 0) "" (read-cstr raw (insec-offset str-sec) (insec-size str-sec) nm-off))))
-        (parse-symtab raw sym-sec str-sec (+ i 1) n
+        (if (and (< shndx (len secs)) (not (= info 3)) (skipped-tls-p (at secs shndx)))
+          (error (cat "elf_link_static: symbol defined in empty TLS section: " nm)))
+        (parse-symtab raw secs sym-sec str-sec (+ i 1) n
           (cons (make-insym i nm bind stype shndx val sz) acc)))))
 
   ;; Parse one SHT_RELA section's entries targeting `target-shndx` onto `acc`.
@@ -270,6 +286,8 @@
            (let ((tgt (insec-info sc)))
              (if (or (< tgt 0) (>= tgt (len secs)))
                (error (cat "elf_link_static: RELA targets invalid section index: " (insec-name sc))))
+             (if (skipped-tls-p (at secs tgt))
+               (error (cat "elf_link_static: RELA targets empty TLS section: " (insec-name sc))))
              (if (>= (insec-bucket (at secs tgt)) 0)
                (progn
                  (if (not (= (insec-link sc) sym-shndx))
@@ -316,7 +334,7 @@
                 (let ((str-sec (at secs slink)))
                   (if (not (= (insec-sh-type str-sec) 3))
                     (error (cat "elf_link_static: .symtab sh_link is not SHT_STRTAB in " path)))
-                  (let* ((syms (parse-symtab raw sym-sec str-sec 0 (/ (insec-size sym-sec) 24) nil))
+                  (let* ((syms (parse-symtab raw secs sym-sec str-sec 0 (/ (insec-size sym-sec) 24) nil))
                          (relas (parse-all-relas raw secs (insec-idx sym-sec) 0 nil)))
                     (make-objfile path raw mach secs syms relas))))))))))
 
@@ -546,7 +564,7 @@
                   (sv (insym-val sy))
                   (sz (insym-size sy)))
              (if (< bkt 0)
-               (error (cat "elf_link_static: relocation targets non-alloc section: " (insec-name sc)))
+               (error (cat "elf_link_static: relocation targets skipped section: " (insec-name sc)))
                (progn
                  (if (= (insym-sym-type sy) 3)
                    (if (or (not (= sv 0)) (< sz 0) (> sz (insec-size sc)))
