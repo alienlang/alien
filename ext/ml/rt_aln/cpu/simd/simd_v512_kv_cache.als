@@ -109,9 +109,15 @@
       (set! base (+ base dim))))
   (return 0))
 
-;; Unit-weight per-head RMSNorm on [T,H,D]. Epsilon must be ordered and strictly positive.
+;; Unit-weight per-head RMSNorm on [T,H,D]. Screen epsilon by bits so non-positive, infinite, NaN and subnormal
+;; values return -1 without raising FE_INVALID on signaling NaN. Only normal finite positive f64 is accepted
+;; (0x0010000000000000 <= ebits < 0x7ff0000000000000); subnormal and zero eps are refused so the kernel is immune
+;; to DAZ/FTZ flushing of tiny epsilon to zero under live FP traps.
 (def v512_qk_rmsnorm_f32 ((out (ptr f32 mut)) (src (ptr f32)) (tokens i64) (heads i64) (dim i64) (eps f64)) -> i64
-  (if (or (= (call-leaf kv-shape-ok tokens heads dim) 0) (!= (f64-gt eps 0.0) 1)) (return -1))
+  (let ((ebits u64 (f64->bits eps)))
+    (if (or (= (call-leaf kv-shape-ok tokens heads dim) 0)
+            (u< ebits 0x0010000000000000) (u>= ebits 0x7ff0000000000000))
+      (return -1)))
   (let* ((count i64 (* tokens heads)) (bytes i64 (call-leaf kv-bytes count dim 4)))
     (if (= (call-leaf kv-transform-ok (ptr-addr out) (ptr-addr src) bytes) 0) (return -1))
     (if (= tokens 0) (return 0))
