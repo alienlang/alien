@@ -560,7 +560,7 @@
            (bench-adamw! sess arch dd "adamw_bf16_clip_bf16_fp8_40m"    'bf16 t   t   t  41943040 warm reps trials)
            (bench-adamw! sess arch dd "adamw_bf16_noclip_bf16sh_16m"    'bf16 t   nil nil 16777216 warm reps trials)
            (bench-adamw! sess arch dd "adamw_f32_clip_bf16sh_16m"       'f32  t   nil t  16777216 warm reps trials)
-           (bench-adamw! sess arch dd "adamw_bf16_clip_bf16_fp8_64m"    'bf16 t   t   t  67108864 warm 5    trials)
+           (bench-adamw! sess arch dd "adamw_bf16_clip_bf16_fp8_64m"    'bf16 t   t   t  67108864 warm reps trials)
            ;; SparseEmb (7 cells)
            (bench-emb! sess arch dd "dlrm_t26_b512_d64_bf16_fwd"    'bf16 'sum  nil 512  26 4096 8 64  warm reps trials)
            (bench-emb! sess arch dd "dlrm_t26_b4096_d64_bf16_fwd"   'bf16 'sum  nil 4096 26 4096 8 64  warm reps trials)
