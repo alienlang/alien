@@ -350,24 +350,66 @@
              (f64- 1.0 c))))
         (t (f64- 0.0 (h/ann-exact-dot-at q qoff data doff 0 dim 0.0))))))
 
-  ;; Full-precision f64 brute-force scan over all n rows (used for n <= 64 or whenever certificate fails).
-  (def- exact-f64-scan ((mc i64) (data f32-vec) (dnorms f64-vec) (n i64) (dim i64)
-                        (q f32-vec) (qoff i64) (qn2 f64) (i i64) (acc (list AnnHit))) -> (list AnnHit)
-    (if (fx>= i n)
-      acc
-      (let ((d (exact-dist-raw mc q qoff qn2 data dnorms i dim)))
-        (exact-f64-scan mc data dnorms n dim q qoff qn2 (fx+ i 1) (cons (h/make-annhit i d) acc)))))
+  ;; The hit stored as the (dist, id) pair at lane o of s.
+  (defmacro pair-hit (s o)
+    `(h/make-annhit (f64->int (f64-vec-ref ,s (fx+ ,o 1))) (f64-vec-ref ,s ,o)))
 
-  ;; Takes the first ki elements of a sorted AnnHit vector.
-  (def- take-hits ((v (vec AnnHit)) (i i64) (ki i64) (acc (list AnnHit))) -> (vec AnnHit)
-    (if (fx>= i ki) (apply vec (reverse acc)) (take-hits v (fx+ i 1) ki (cons (vec-ref v i) acc))))
+  ;; Fills out[j..cnt) from the (dist, id) pairs of s from lane o on.
+  (def- fill-hits ((s &f64-vec) (o i64) (j i64) (cnt i64) (out (!vec AnnHit))) -> (vec AnnHit)
+    (if (fx>= j cnt) out (fill-hits s (fx+ o 2) (fx+ j 1) cnt (vec-set out j (pair-hit s o)))))
 
-  ;; Exact f64 top-k for query i (norm2 qn2).
+  ;; Materializes cnt sorted (dist, id) pairs from s[o..o+2*cnt) into a canonical (vec AnnHit).
+  (def- pairs-to-hits ((s &f64-vec) (o i64) (cnt i64)) -> (vec AnnHit)
+    (fill-hits s (fx+ o 2) 1 cnt (vec-make cnt (pair-hit s o))))
+
+  ;; Inserts one exact (dist, id) pair into sorted scratch slice s[2..2+2*p) in canonical (dist asc, id asc) order.
+  (def- insert-exact-pair! ((s !f64-vec) (p i64) (dist f64) (id i64)) -> !f64-vec
+    (if (fx<= p 0)
+      (f64-vec-set (f64-vec-set s 2 dist) 3 (f64 id))
+      (let* ((po (fx+ 2 (fxshl (fx- p 1) 1)))
+             (dp (f64-vec-ref s po))
+             (ip (f64->int (f64-vec-ref s (fx+ po 1))))
+             (before (or (f64< dist dp) (and (f64= dist dp) (fx< id ip)))))
+        (if before
+          (insert-exact-pair! (f64-vec-set (f64-vec-set s (fx+ po 2) dp) (fx+ po 3) (f64 ip))
+            (fx- p 1) dist id)
+          (f64-vec-set (f64-vec-set s (fx+ po 2) dist) (fx+ po 3) (f64 id))))))
+
+  ;; Exact f64 distance of row i to the query at lane qoff of q (norm2 qn2).
+  (defmacro row-dist (ctx q qoff qn2 i)
+    `(let ((c# ,ctx)) (exact-dist-raw (exactctx-mc c#) ,q ,qoff ,qn2 (exactctx-data c#) (exactctx-dnorms c#) ,i (exactctx-dim c#))))
+
+  ;; Full-precision f64 scan of rows [i..n) for small ki: keeps the j best pairs so far sorted in s[2..2+2*j). Ids ascend,
+  ;; so once ki pairs are held a row at or beyond the last distance can never enter.
+  (def- exact-f64-insert! ((s !f64-vec) (ctx ExactCtx) (q f32-vec) (qoff i64) (qn2 f64) (i i64) (j i64)) -> !f64-vec
+    (if (fx>= i (exactctx-n ctx)) s
+      (let* ((d (row-dist ctx q qoff qn2 i)) (ki (exactctx-ki ctx)) (more (fx< j ki)))
+        (if (or more (f64< d (f64-vec-ref s (fxshl ki 1))))
+          (let ((p (if more j (fx- ki 1))))
+            (exact-f64-insert! (insert-exact-pair! s p d i) ctx q qoff qn2 (fx+ i 1) (fx+ p 1)))
+          (exact-f64-insert! s ctx q qoff qn2 (fx+ i 1) j)))))
+
+  ;; The same scan for larger ki: fills the j-th pair of beam block s (its capacity is in lane 0). A full block is cut
+  ;; to its ki best pairs, and w is then the ki-th distance. Ends with the ki best pairs sorted from lane 4.
+  (def- exact-f64-scan! ((s !f64-vec) (ctx ExactCtx) (q f32-vec) (qoff i64) (qn2 f64) (i i64) (j i64) (w f64)) -> !f64-vec
+    (let ((done (fx>= i (exactctx-n ctx))))
+      (if (or done (not (f64< (f64 j) (f64-vec-ref s 0))))
+        (let* ((ki (exactctx-ki ctx)) ((s1 !f64-vec) (f64-beam-sort (f64-vec-set s 3 (f64 j)) 0 ki))
+               (wk (f64-vec-ref s1 (fx+ 2 (fxshl ki 1)))))
+          (if done s1 (exact-f64-scan! s1 ctx q qoff qn2 i ki wk)))
+        (let ((d (row-dist ctx q qoff qn2 i)) (o (fx+ 4 (fxshl j 1))))
+          (if (f64< d w)
+            (exact-f64-scan! (f64-vec-set (f64-vec-set s o d) (fx+ o 1) (f64 i)) ctx q qoff qn2 (fx+ i 1) (fx+ j 1) w)
+            (exact-f64-scan! s ctx q qoff qn2 (fx+ i 1) j w))))))
+
+  ;; Exact f64 top-k for query i (norm2 qn2), in O(k) scratch lanes.
   (def- exact-one-f64 ((ctx ExactCtx) (queries f32-vec) (i i64) (qn2 f64)) -> (vec AnnHit)
-    (let* ((d (exactctx-dim ctx))
-           (sorted (h/ann-sort-hits (exact-f64-scan (exactctx-mc ctx) (exactctx-data ctx) (exactctx-dnorms ctx)
-                                      (exactctx-n ctx) d queries (fx* i d) qn2 0 nil))))
-      (take-hits sorted 0 (_cu/imin (exactctx-ki ctx) (len sorted)) nil)))
+    (let ((ki (exactctx-ki ctx)) (qoff (fx* i (exactctx-dim ctx))))
+      (if (fx<= ki 16)
+        (pairs-to-hits (exact-f64-insert! (f64-vec-make (fx+ 2 (fxshl ki 1)) 0.0) ctx queries qoff qn2 0 0) 2 ki)
+        (let* ((cap (_cu/imin (exactctx-n ctx) (fx+ 64 (fxshl ki 1))))
+               ((s !f64-vec) (f64-vec-set (f64-vec-make (fx+ 4 (fxshl cap 1)) 0.0) 0 (f64 cap))))
+          (pairs-to-hits (exact-f64-scan! s ctx queries qoff qn2 0 0 1.0e308) 4 ki)))))
 
   ;; Exact cosine hits for a zero query vector (all ids have cosine distance 1.0, ordered 0..ki-1).
   (def- zero-cosine-hits ((i i64) (ki i64) (acc (list AnnHit))) -> (vec AnnHit)
@@ -857,28 +899,25 @@
                 (lb (f64- kw delta)))
            (and (h/ann-finite? lb) (f64> lb dk)))))))
 
-  ;; Extracts and certifies top-k exact hits for query i from borrowed beam s at offset boff (strictly self-tail).
-  ;; When certification fails, returns empty (vec): finish-qtile! then batch-retries with wider kcand2 on the fast
-  ;; AVX2/subspace path, and finish-retry-sub! falls back to exact-one-f64 (seals H2 at 0.0% pass-1 cost!).
-  (def- exact-cert-extract ((s &f64-vec) (boff i64) (ctx ExactCtx) (queries f32-vec) (qn2 f64)
-                            (i i64) (qn2-eff f64) (kw f64) (j i64) (hacc (list AnnHit))) -> (vec AnnHit)
-    (let ((kcand (exactctx-kcand ctx)))
-      (if (fx>= j kcand)
-        (let* ((sorted (h/ann-sort-hits hacc))
-               (ki (exactctx-ki ctx))
-               (dk (if (fx>= (len sorted) ki) (h/annhit-dist (vec-ref sorted (fx- ki 1))) 1.0e308)))
-          (if (cert-passes? ctx qn2-eff kw dk) (take-hits sorted 0 (_cu/imin ki (len sorted)) nil) (vec)))
-        (let ((key (f64-vec-ref s (fx+ boff (fx+ 4 (fx* 2 j))))))
-          (if (not (f64< key 1.0e299))
-            (let* ((sorted (h/ann-sort-hits hacc))
-                   (ki (exactctx-ki ctx)))
-              (take-hits sorted 0 (_cu/imin ki (len sorted)) nil))
-            (let* ((id (f64->int (f64-vec-ref s (fx+ boff (fx+ 5 (fx* 2 j))))))
-                   (d (exactctx-dim ctx))
-                   (dist (exact-dist-raw (exactctx-mc ctx) queries (fx* i d) qn2
-                           (exactctx-data ctx) (exactctx-dnorms ctx) id d)))
-              (exact-cert-extract s boff ctx queries qn2 i qn2-eff kw (fx+ j 1)
-                (cons (h/make-annhit id dist) hacc))))))))
+  ;; Replaces the keys of beam s at boff (sorted, kcand results) by exact f64 distances from pair j on, then sorts the
+  ;; pairs again in (dist asc, id asc) order; stores the number of rescored pairs in scratch lane s[0].
+  (def- rescore-beam! ((s !f64-vec) (boff i64) (ctx ExactCtx) (queries f32-vec) (qn2 f64) (i i64) (j i64)) -> !f64-vec
+    (let ((o (fx+ boff (fx+ 4 (fxshl j 1)))) (kcand (exactctx-kcand ctx)))
+      (if (or (fx>= j kcand) (not (f64< (f64-vec-ref s o) 1.0e299)))
+        (f64-beam-sort (f64-vec-set s 0 (f64 j)) boff kcand)
+        (let ((id (f64->int (f64-vec-ref s (fx+ o 1)))))
+          (rescore-beam! (f64-vec-set s o (row-dist ctx queries (fx* i (exactctx-dim ctx)) qn2 id))
+            boff ctx queries qn2 i (fx+ j 1))))))
+
+  ;; Top-k hits from the s[0] exactly rescored pairs sorted from lane o, or an empty (vec) when certification fails:
+  ;; finish-qtile! then batch-retries with wider kcand2 on the fast AVX2/subspace path, and finish-retry-sub! falls
+  ;; back to exact-one-f64 (seals H2 at 0.0% pass-1 cost!).
+  (def- certified-hits ((s &f64-vec) (o i64) (ctx ExactCtx) (qn2-eff f64) (kw f64)) -> (vec AnnHit)
+    (let* ((got (f64->int (f64-vec-ref s 0))) (ki (exactctx-ki ctx)) (take (_cu/imin ki got))
+           (dk (if (fx>= got ki) (f64-vec-ref s (fx+ o (fxshl (fx- ki 1) 1))) 1.0e308)))
+      (if (or (fx< got (exactctx-kcand ctx)) (cert-passes? ctx qn2-eff kw dk))
+        (pairs-to-hits s o take)
+        (vec))))
 
   ;; In-place 5-param auto-vectorizable add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
   (def- add-norms-off! ((s !f64-vec) (norms &f64-vec) (row0 i64) (j i64) (cnt i64)) -> !f64-vec
@@ -1465,11 +1504,12 @@
              (boff (fx+ b0 (fx* q bstr))) (kcand2 (exactctx-kcand ctx2))
              ((s1 !f64-vec) (f64-beam-sort s boff kcand2))
              (kw (f64-vec-ref s1 (fx+ boff (fx+ 4 (fx* 2 (fx- kcand2 1))))))
-             (res-i (exact-cert-extract s1 boff ctx2 queries qn2 idx eff kw 0 nil)))
+             ((s2 !f64-vec) (rescore-beam! s1 boff ctx2 queries qn2 idx 0))
+             (res-i (certified-hits s2 (fx+ boff 4) ctx2 eff kw)))
         (if (fx> (len res-i) 0)
-          (finish-retry-sub! s1 ctx2 queries qns qeff gids b0 bstr (fx+ q 1) m (cons res-i acc))
+          (finish-retry-sub! s2 ctx2 queries qns qeff gids b0 bstr (fx+ q 1) m (cons res-i acc))
           (let ((c (with-exact-norms ctx2)))
-            (finish-retry-sub! s1 c queries qns qeff gids b0 bstr (fx+ q 1) m
+            (finish-retry-sub! s2 c queries qns qeff gids b0 bstr (fx+ q 1) m
               (cons (exact-one-f64 c queries idx qn2) acc)))))))
 
   ;; Falls back to exact-one-f64 for failed queries when kcand2 cannot be widened within AnnLimits.
@@ -1535,19 +1575,6 @@
         (let ((rdesc (fallback-failed-f64 f-asc lo ctx queries (at pq 3) nil)))
           (splice-retry-acc acc (fx- m 1) fdesc rdesc nil)))))
 
-  ;; Inserts one exact (dist, id) pair into sorted scratch slice s[2..2+2*p) in canonical (dist asc, id asc) order.
-  (def- insert-exact-pair! ((s !f64-vec) (p i64) (dist f64) (id i64)) -> !f64-vec
-    (if (fx<= p 0)
-      (f64-vec-set (f64-vec-set s 2 dist) 3 (f64 id))
-      (let* ((po (fx+ 2 (fxshl (fx- p 1) 1)))
-             (dp (f64-vec-ref s po))
-             (ip (f64->int (f64-vec-ref s (fx+ po 1))))
-             (before (or (f64< dist dp) (and (f64= dist dp) (fx< id ip)))))
-        (if before
-          (insert-exact-pair! (f64-vec-set (f64-vec-set s (fx+ po 2) dp) (fx+ po 3) (f64 ip))
-            (fx- p 1) dist id)
-          (f64-vec-set (f64-vec-set s (fx+ po 2) dist) (fx+ po 3) (f64 id))))))
-
   ;; Rescores up to kcand beam candidates into sorted s[2..2+2*got) in exact (dist asc, id asc) order; stores got in s[0].
   (def- rescore-insert-loop! ((s !f64-vec) (boff i64) (ctx ExactCtx) (queries f32-vec) (qn2 f64)
                               (i i64) (j i64) (kcand i64)) -> !f64-vec
@@ -1555,17 +1582,9 @@
       (let ((key (f64-vec-ref s (fx+ boff (fx+ 4 (fx* 2 j))))))
         (if (not (f64< key 1.0e299)) (f64-vec-set s 0 (f64 j))
           (let* ((id (f64->int (f64-vec-ref s (fx+ boff (fx+ 5 (fx* 2 j))))))
-                 (d (exactctx-dim ctx))
-                 (dist (exact-dist-raw (exactctx-mc ctx) queries (fx* i d) qn2 (exactctx-data ctx) (exactctx-dnorms ctx) id d))
+                 (dist (row-dist ctx queries (fx* i (exactctx-dim ctx)) qn2 id))
                  ((s1 !f64-vec) (insert-exact-pair! s j dist id)))
             (rescore-insert-loop! s1 boff ctx queries qn2 i (fx+ j 1) kcand))))))
-
-  ;; Materializes cnt sorted (dist, id) pairs from s[2..2+2*cnt) into a canonical (vec AnnHit).
-  (def- pairs-to-hits ((s &f64-vec) (j i64) (cnt i64) (out (!vec AnnHit))) -> (vec AnnHit)
-    (if (fx>= j cnt) out
-      (let ((o (fx+ 2 (fxshl j 1))))
-        (pairs-to-hits s (fx+ j 1) cnt
-          (vec-set out j (h/make-annhit (f64->int (f64-vec-ref s (fx+ o 1))) (f64-vec-ref s o)))))))
 
   ;; Returns maximum row count across all ProjChunks so Stage-2 scratch never overlaps query beams.
   (def- max-pchunk-cnt ((pchunks (vec ProjChunk)) (i i64) (nc i64) (mx i64)) -> i64
@@ -1584,30 +1603,24 @@
         acc
         (retry-failed-qtile failed lo m ctx queries pq blk b0 max-l ei eu acc))
       (let* ((idx (fx+ lo q)) (eff (f64-vec-ref (at pq 2) q)) (qn2 (f64-vec-ref (at pq 3) q))
-             (boff (fx+ b0 (fx* q bstr))) (kcand (exactctx-kcand ctx)) (ki (exactctx-ki ctx)))
+             (boff (fx+ b0 (fx* q bstr))) (kcand (exactctx-kcand ctx)))
         (cond
           ((f64= eff -1.0)
            (finish-qtile! s ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu failed
-             (cons (zero-cosine-hits 0 ki nil) acc)))
+             (cons (zero-cosine-hits 0 (exactctx-ki ctx) nil) acc)))
           ((f64< eff 0.0)
            (let ((c (with-exact-norms ctx)))
              (finish-qtile! s c queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu failed
                (cons (exact-one-f64 c queries idx qn2) acc))))
           (t
            (let* (((s1 !f64-vec) (f64-beam-sort s boff kcand))
-                  (kw (f64-vec-ref s1 (fx+ boff (fx+ 4 (fx* 2 (fx- kcand 1)))))))
-             (if (and (fx<= kcand 32) (fx<= (fx+ 2 (fx* 2 kcand)) b0))
-               (let* (((s2 !f64-vec) (rescore-insert-loop! s1 boff ctx queries qn2 idx 0 kcand))
-                      (got (f64->int (f64-vec-ref s2 0)))
-                      (dk (if (fx>= got ki) (f64-vec-ref s2 (fx+ 2 (fxshl (fx- ki 1) 1))) 1.0e308))
-                      (ok (or (fx< got kcand) (cert-passes? ctx eff kw dk)))
-                      (take (_cu/imin ki got))
-                      (res-i (if ok (pairs-to-hits s2 0 take (vec-make take (h/make-annhit 0 0.0))) (vec)))
-                      (f1 (if ok failed (cons q failed))))
-                 (finish-qtile! s2 ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu f1 (cons res-i acc)))
-               (let* ((res-i (exact-cert-extract s1 boff ctx queries qn2 idx eff kw 0 nil))
-                      (f1 (if (fx= (len res-i) 0) (cons q failed) failed)))
-                 (finish-qtile! s1 ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu f1 (cons res-i acc))))))))))
+                  (kw (f64-vec-ref s1 (fx+ boff (fx+ 4 (fx* 2 (fx- kcand 1))))))
+                  (ins (and (fx<= kcand 32) (fx<= (fx+ 2 (fx* 2 kcand)) b0)))
+                  ((s2 !f64-vec) (if ins (rescore-insert-loop! s1 boff ctx queries qn2 idx 0 kcand)
+                                   (rescore-beam! s1 boff ctx queries qn2 idx 0)))
+                  (res-i (certified-hits s2 (if ins 2 (fx+ boff 4)) ctx eff kw))
+                  (f1 (if (fx= (len res-i) 0) (cons q failed) failed)))
+             (finish-qtile! s2 ctx queries pq lo blk b0 bstr (fx+ q 1) m max-l ei eu f1 (cons res-i acc))))))))
 
   ;; Runs L2-tiled certified AVX2 exact top-k over queries[i..hi) in tiles up to 256 queries (single corpus pass).
   (def- exact-tiled-chunk ((ctx ExactCtx) (queries f32-vec)
