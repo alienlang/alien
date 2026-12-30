@@ -89,9 +89,10 @@
   (def- cstr-end ((b str) (p i64) (lim i64)) -> i64
     (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
 
-  ;; NUL-terminated C string at `off` in `b`, bounded by `lim`.
+  ;; NUL-terminated C string at `off` in `b`, bounded by `lim` clamped to the buffer length (never traps).
   (def cstr ((b str) (off i64) (lim i64)) -> str
-    (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+    (let ((lim2 (if (fx> lim (len b)) (len b) lim)))
+      (if (or (fx< off 0) (fx>= off lim2)) "" (sub b off (cstr-end b off lim2)))))
 
   ;; Little-endian unsigned 16-bit integer at `p` in `b`.
   (def rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
@@ -154,12 +155,23 @@
     (append (a64-load-imm 11 want)
             (list 3943366687 1409286272 (a64-movz-masked 0 code 0) (a64-movz-masked 8 94 0) 3556769793)))
 
-  ;; ELF64 section index matching type `wty` (> 0) or name `wnm`, or -1.
+  ;; ELF64 section index matching type `wty` (> 0) or name `wnm`, or -1; malformed tables and offsets fail closed without wraparound.
   (def elf-find-sec ((b str) (shoff i64) (shnum i64) (sto i64) (ste i64) (wty i64) (wnm str) (i i64)) -> i64
-    (if (fx>= i shnum) -1
-      (let* ((h (fx+ shoff (fx* i 64))) (ty (rd-u32 b (fx+ h 4))) (nm (cstr b (fx+ sto (rd-u32 b h)) ste)))
-        (if (or (and (fx> wty 0) (fx= ty wty)) (and (fx> (len wnm) 0) (equal nm wnm))) i
-          (elf-find-sec b shoff shnum sto ste wty wnm (fx+ i 1))))))
+    (let ((n (len b)))
+      (cond
+        ((or (fx< n 64) (fx< shoff 0) (fx> shoff (fx- n 64)) (fx< i 0) (fx>= i shnum))
+         -1)
+        ((fx> i (fxshr (fx- (fx- n shoff) 64) 6)) -1)
+        (t
+         (let* ((h (fx+ shoff (fx* i 64)))
+                (ty (rd-u32 b (fx+ h 4)))
+                (ty-ok (and (fx> wty 0) (fx= ty wty)))
+                (nm-ok (and (not ty-ok) (fx> (len wnm) 0) (fx>= sto 0) (fx< sto n) (fx>= ste sto)
+                            (let ((shnm (rd-u32 b h)))
+                              (and (fx< shnm (fx- n sto))
+                                   (equal (cstr b (fx+ sto shnm) ste) wnm))))))
+           (if (or ty-ok nm-ok) i
+             (elf-find-sec b shoff shnum sto ste wty wnm (fx+ i 1))))))))
 
   ;; ---- Alien hosts for libraries under test (fixtures/lib_host_util.aln) ----
 

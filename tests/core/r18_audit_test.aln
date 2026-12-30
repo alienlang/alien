@@ -11,6 +11,7 @@
 
 (import sh :as sh)
 (import testkit :as tk)
+(import mt_fs_helpers :as mth)
 
 ;; Folds one named check into the running (passed . failed) tally, printing a diagnostic on failure.
 (def check (label ok acc) !io
@@ -228,6 +229,46 @@
            (and (fx= (len rows) 64000) (fx< elapsed 5000000000))
            a2)))
 
+
+;; One 64-byte ELF64 section header with sh_name nm-off and sh_type ty, rest zero.
+(def mk-elf-sec (nm-off ty)
+  (cat (bytes-u32 nm-off) (bytes-u32 ty) (mth/zero-bytes 56)))
+
+;; Verifies mt_fs_helpers cstr and elf-find-sec fail closed on truncated buffers, fixnum wraparound, and invalid string tables.
+(def test-mt-fs-helpers (acc) !io
+  (let* ((shstr (cat ".text" (bytes-byte 0)))
+         (buf (cat (mk-elf-sec 0 1) shstr))
+         (buf128 (cat (mk-elf-sec 0 1) (mth/zero-bytes 64)))
+         (buf-negsto (cat (mk-elf-sec 100 1) shstr))
+         (a1 (check "mth cstr normal" (equal (mth/cstr "abc" 0 3) "abc") acc))
+         (a2 (check "mth cstr lim beyond buffer clamps" (equal (mth/cstr "abc" 0 100) "abc") a1))
+         (a3 (check "mth cstr off beyond buffer empty" (equal (mth/cstr "abc" 5 10) "") a2))
+         (a4 (check "mth cstr off at lim empty" (equal (mth/cstr "abc" 3 3) "") a3))
+         (a5 (check "mth cstr negative off empty" (equal (mth/cstr "abc" -2 3) "") a4))
+         (a6 (check "mth cstr empty buffer empty" (equal (mth/cstr "" 0 0) "") a5))
+         (a7 (check "mth elf find name" (fx= (mth/elf-find-sec buf 0 1 64 70 0 ".text" 0) 0) a6))
+         (a8 (check "mth elf find type with zero sto/ste" (fx= (mth/elf-find-sec buf 0 1 0 0 1 "" 0) 0) a7))
+         (a9 (check "mth elf miss returns -1" (fx= (mth/elf-find-sec buf 0 1 64 70 0 ".rodata" 0) -1) a8))
+         (a10 (check "mth elf short buffer -1" (fx= (mth/elf-find-sec "short" 1000 5 0 10 0 ".text" 0) -1) a9))
+         (a11 (check "mth elf shoff beyond buffer -1" (fx= (mth/elf-find-sec buf 1000 5 0 10 0 ".text" 0) -1) a10))
+         (a12 (check "mth elf truncated table -1" (fx= (mth/elf-find-sec buf 0 5 64 70 0 ".rodata" 0) -1) a11))
+         (a13 (check "mth elf empty shnum -1" (fx= (mth/elf-find-sec buf 0 0 64 70 0 ".text" 0) -1) a12))
+         (a14 (check "mth elf shstr lim beyond buffer clamps" (fx= (mth/elf-find-sec buf 0 1 64 10000 0 ".text" 0) 0) a13))
+         (a15 (check "mth elf i=2^54-2 wrap does not trap"
+                     (fx= (mth/elf-find-sec buf128 99 18014398509481983 0 0 1 "" 18014398509481982) -1) a14))
+         (a16 (check "mth elf i=2^54-1 wrap does not trap"
+                     (fx= (mth/elf-find-sec buf 0 18014398509481984 0 0 1 "" 18014398509481983) -1) a15))
+         (a17 (check "mth elf i=2^56 wrap does not false-match"
+                     (fx= (mth/elf-find-sec buf 0 72057594037927937 64 70 0 ".text" 72057594037927936) -1) a16))
+         (a18 (check "mth elf i=2^56-1 shoff=64 wrap does not false-match"
+                     (fx= (mth/elf-find-sec buf 64 72057594037927936 64 70 0 ".text" 72057594037927935) -1) a17))
+         (a19 (check "mth elf i=2^58 wrap does not false-match"
+                     (fx= (mth/elf-find-sec buf 0 288230376151711745 0 0 1 "" 288230376151711744) -1) a18))
+         (a20 (check "mth elf negative sto compensating sh_name rejected"
+                     (fx= (mth/elf-find-sec buf-negsto 0 1 -36 70 0 ".text" 0) -1) a19)))
+    (check "mth elf ste < sto rejected for name match"
+           (fx= (mth/elf-find-sec buf 0 1 64 60 0 ".text" 0) -1) a20)))
+
 ;; Builds the fixtures, runs every group, cleans up, and prints ALL_TESTS_PASSED or raises on any failure.
 (def main () (!io !fs !exec !actors !try)
   (let ((td (sh/mktemp-dir "alien_r18_audit")))
@@ -241,7 +282,7 @@
              (a1 (test-eloop td a0))
              (a2 (test-eacces td a1))
              (a3 (test-env-order td a2))
-             (a4 (test-skip-scan (test-sh-bad-args td a3)))
+             (a4 (test-mt-fs-helpers (test-skip-scan (test-sh-bad-args td a3))))
              (_ch (sh/exec-cmd (list "chmod" "-R" "u+rwx" "--" td) ""))
              (_rm (sh/rm-rf td)))
         (print (cat "EXP_R18_AUDIT_TEST: " (str (car a4)) " passed, " (str (cdr a4)) " failed"))
