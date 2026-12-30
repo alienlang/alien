@@ -1,5 +1,6 @@
 ;;; Standalone Phase-3A ELF export, lifetime flag, and on-disk size gate.
-;;; Verify a stable candidate against the headers in a trusted source checkout.
+;;; Verify a stable candidate against the 93 production exports: the headers of a trusted
+;;; source checkout, which declare 90 of them, plus the three bridge names beside them.
 ;;; This checks link metadata without loading the candidate or checking C signatures.
 
 (module builder.so_contract_gate
@@ -176,7 +177,14 @@
            (if (fx= (len names) count) (r/Ok names)
              (r/Err (cat rel ": expected " (str count) " declarations, found " (str (len names))))))))))
 
+  ;; Three production names live outside the frozen headers: the bridge disposal entry, the
+  ;; live-state query, and the shampoo registry test hook. They are required, not merely allowed,
+  ;; because runtime_build_pure's shared-exports freezes the library at exactly these 93 names.
+  (def- bridge-exports () -> (list str)
+    '("alien_ml_bridge_dispose" "alien_ml_ffi_live_state" "alien_ml_test_shampoo_reg_stats"))
+
   ;; The DW ABI resides in ext/ml/rt_dw_stream.h, which declares the public rt_dw_* C functions.
+  ;; The 90 header names plus the three bridge names make the exact 93-symbol production surface.
   (def required-exports ((root str)) -> (r/Result (list str) str) (!fs-ro !try)
     (match (read-exports root "ext/ml/rt_ffi_api.h" "alien_ml_ffi_" 66)
       ((r/Err msg) (r/Err msg))
@@ -187,9 +195,10 @@
           (match (read-exports root "ext/ml/rt_dw_stream.h" "rt_dw_" 11)
             ((r/Err msg) (r/Err msg))
             ((r/Ok dw)
-             (let ((names (s/sort-strings (append ffi (append dlpack dw)))))
+             ;; A header that later claims a bridge name duplicates it here and fails closed.
+             (let ((names (s/sort-strings (append (bridge-exports) (append ffi (append dlpack dw))))))
                (if (fx= (len (s/uniq-sorted names)) (len names)) (r/Ok names)
-                 (r/Err "duplicate ABI name across headers"))))))))))
+                 (r/Err "duplicate ABI name across headers and bridge exports"))))))))))
 
   ;; Use the running Linux ELF's machine, never a subprocess or the candidate itself.
   (def- native-machine () -> i64 !fs-ro
@@ -365,7 +374,7 @@
   (def- name-set ((names (list str)) (index (map str bool))) -> (map str bool)
     (if (null names) index (name-set (cdr names) (put index (car names) t))))
 
-  ;; Preserve header-name order for missing exports and sort the unexpected names separately.
+  ;; Preserve the sorted contract order for missing exports and sort the unexpected names separately.
   (def- missing-errors ((names (list str)) (found (map str bool)) (acc (list str))) -> (list str)
     (cond ((null names) (reverse acc))
           ((has found (car names)) (missing-errors (cdr names) found acc))

@@ -23,6 +23,11 @@
     ((r/Ok bytes) bytes)
     ((r/Err errs) errs)))
 
+;; The three production names the headers don't declare, spelled here independently of the gate
+;; so a typo or a dropped name on either side shows up as a mismatch instead of agreeing silently.
+(def- bridge-names () -> (list str)
+  '("alien_ml_bridge_dispose" "alien_ml_ffi_live_state" "alien_ml_test_shampoo_reg_stats"))
+
 ;; Check the frozen header counts and that the scanner ignores nondeclaration text.
 (def- check-headers ((ffi (list str)) (names (list str))) -> i64 !io
   (let ((lex (gate/header-exports
@@ -38,7 +43,14 @@
       (expect "frozen FFI count" 66 (len ffi))
       (expect "first FFI declaration" "alien_ml_ffi_abi_version" (car ffi))
       (expect "last FFI declaration" "alien_ml_ffi_fp8_lt_gemm_ex" (car (reverse ffi)))
-      (expect "FFI plus DLPack/context and DW count" 90 (len names))
+      (expect "90 header names plus the three bridge names" 93 (len names))
+      (expect "every bridge name is required" '(t t t)
+              (list (not (null (member "alien_ml_bridge_dispose" names)))
+                    (not (null (member "alien_ml_ffi_live_state" names)))
+                    (not (null (member "alien_ml_test_shampoo_reg_stats" names)))))
+      (expect "the unscripted gate helpers aren't public ABI" '(nil nil)
+              (list (member "alien_ml_ffi_pure_abi_version" names)
+                    (member "alien_ml_ffi_pure_symbol_gate" names)))
       (expect "DLPack declaration present" t (not (null (member "alien_ml_dlpack_load_ptx" names))))
       (expect "DW declaration present" t (not (null (member "rt_dw_stream_destroy" names))))
       (expect "header scanner" '("alien_ml_real") (unwrap-exports lex))
@@ -357,6 +369,10 @@
              '("ELF segment span is out of bounds"))
         (vec "PT_DYNAMIC file and virtual mappings must agree" (fx+ dyn-ph 8) (bytes-u64 64)
              '("PT_DYNAMIC does not match its PT_LOAD mapping"))
+        ;; 24 bytes clears the 16-byte floor and the segment span, so only the requirement that
+        ;; the size cover whole 16-byte dynamic entries can refuse this image.
+        (vec "PT_DYNAMIC size of 24 bytes isn't whole dynamic entries" (fx+ dyn-ph 32) (bytes-u64 24)
+             '("invalid PT_DYNAMIC size"))
         (vec "duplicate PT_DYNAMIC rejected" stack (sub image dyn-ph (fx+ dyn-ph 56)) '("duplicate PT_DYNAMIC"))
         (vec "duplicate contract dynamic tag rejected" (find-null image dyn)
              (bytes-concat (list (bytes-u64 11) (bytes-u64 24)))
@@ -500,6 +516,15 @@
       (write-file file text)
       (expect header (list (cat rel ": expected " (str n) " declarations, found " (str (fx+ n 1)))) got))))
 
+;; Rename one FFI declaration to a bridge name, which keeps every count, so only the duplicate
+;; check across the headers and the bridge list can refuse the checkout. Restore the header after.
+(def- bridge-name-in-header ((dir str) (path str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((file (cat dir "/ext/ml/rt_ffi_api.h")) (text (read-file file)))
+    (write-file file (s/replace-all text "alien_ml_ffi_abi_version(void)" "alien_ml_ffi_live_state(void)"))
+    (let ((got (outcome (gate/verify dir path))))
+      (write-file file text)
+      (expect "a header claiming a bridge name" '("duplicate ABI name across headers and bridge exports") got))))
+
 ;; Check each frozen declaration count against an otherwise valid three-header source checkout.
 (def- check-header-counts ((root str) (dir str) (path str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((rel "ext/ml/"))
@@ -510,7 +535,20 @@
     (len (list
       (wrong-header-count dir path "rt_ffi_api.h" "alien_ml_ffi_" 66)
       (wrong-header-count dir path "rt_dlpack.h" "alien_ml_" 13)
-      (wrong-header-count dir path "rt_dw_stream.h" "rt_dw_" 11)))))
+      (wrong-header-count dir path "rt_dw_stream.h" "rt_dw_" 11)
+      (bridge-name-in-header dir path)))))
+
+;; Drop each bridge name from the linker script in turn. A library holding the other 92 names
+;; and NODELETE still isn't the production surface, so each one has to be missed by name.
+(def- check-missing-bridge ((root str) (dir str) (obj str) (names (list str)) (flags (list str))
+                            (bridge (list str)))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null bridge) 0
+    (let* ((name (car bridge))
+           (so (fixture-so dir obj (cat "missing-" name) "" (without-name names name nil) flags)))
+      (fx+ (expect (cat "bridge symbol missing from .dynsym: " name)
+                   (list (cat "missing required export: " name)) (outcome (gate/verify root so)))
+           (check-missing-bridge root dir obj names flags (cdr bridge))))))
 
 ;; Exercise the real gate on freestanding DSOs without loading or executing the artifacts.
 (def- check-dsos ((root str) (alien str) (names (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -532,13 +570,14 @@
          (raw (read-file ok)) (plain (read-file unversioned))
          (not-elf (cat dir "/not-elf.so")) (bytes (car (sys-stat ok))))
     (write-file not-elf "NODELETE is not an ELF header\n")
-    (fx+ (fx+ (fx+ (fx+ (fx+ (check-elf-mutations root dir plain missing-name)
-                             (check-boundary-images root dir plain missing-name))
+    (fx+ (check-missing-bridge root dir obj names nodelete (bridge-names))
+      (fx+ (fx+ (fx+ (fx+ (fx+ (check-elf-mutations root dir plain missing-name)
+                               (check-boundary-images root dir plain missing-name))
                         (check-loader-exports root dir plain missing-name leaked leaked-name))
                    (check-versions root dir raw missing-name versioned-sysv))
                (fx+ (check-sysv root dir sysv missing-name) (fx+ (check-packed-sizes root dir raw) (check-header-counts root dir ok))))
       (expect-linked root dir ok unversioned no-flags now-only missing missing-name leaked leaked-name name-with-space
-                     no-exports both raw not-elf bytes))))
+                     no-exports both raw not-elf bytes)))))
 
 ;; Keep normal linker output and file-adapter checks separate from byte-level mutations.
 (def- expect-linked ((root str) (dir str) (ok str) (unversioned str) (no-flags str) (now-only str) (missing str)

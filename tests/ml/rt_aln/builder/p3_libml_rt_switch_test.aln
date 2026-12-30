@@ -1,5 +1,15 @@
-;;; Exercise the library switch with the real builder CLI and compiler/linker, without GPU kernels.
+;;; Exercise the library switch with the real builder CLI and compiler, without GPU kernels.
 ;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln.
+;;; A tiny Pure Alien fixture driver stands in for the native driver both builders select: it
+;;; links the pure daemon's real Alien object with ld, and it publishes fresh legacy builds
+;;; after checking the exact legacy inputs the builder handed it. The pure path never reaches
+;;; a system C compiler, and no case writes C source for anything to compile.
+;;; Most plain legacy cases start from the builder's own cache, because plain compiler
+;;; discovery searches system directories for the usual compiler names before it ever reaches
+;;; an override, so repeating fresh plain compiles would keep asking those compilers to fail
+;;; on the fixture's plain-text inputs. One cold plain case pays that price on purpose: the
+;;; system candidates can't build plain text, the fixture driver is the last candidate, and
+;;; the case proves the builder writes a sidecar the next build accepts as a cache hit.
 
 (import ml.runtime_build :as rb)
 (import sh :as sh)
@@ -23,12 +33,135 @@
     (if (sh/mkdir-p (sh/dirname path)) (progn (write-file path content) path)
       (error (cat "cannot create fixture for " path)))))
 
-;; Run the public build in a fresh process so nil and the empty string exercise the actual environment.
-(def- build ((self str) (cwd str) (env (list any)) (mode (? str)) (opt str) (arg str)) -> str !exec
-  (let* ((cmd (list self "--call" "main" "--" opt arg))
+;; The fixture driver's bare name. System directories don't carry it, so the builders can
+;; only find it through the PATH or the relative override a case installs.
+(def- driver-name () -> str "alien-switch-driver")
+
+;; Print quoted fixture forms as source, one definition per line.
+(def- forms-text ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (cat (string-join (reverse acc) "\n") "\n")
+    (forms-text (cdr forms) (cons (format-sexp (car forms)) acc))))
+
+;; Source of the tiny Pure Alien driver, kept as forms so it reads as the program it is.
+;; The driver accepts exactly two shapes and refuses everything else, which keeps a builder
+;; change from hiding behind a permissive mock. A pure link carries one Alien object and no
+;; source inputs, and the driver really links that object with ld and the glibc startup files.
+;; A legacy compile carries either the one sanitizer probe source or the runtime's three
+;; legacy inputs, whose names the driver records in driver-witness beside itself before
+;; publishing the prebuilt Pure Alien legacy daemon.
+(def- driver-source () -> str
+  (forms-text
+    '((def- ends? ((x str) (y str)) -> bool
+        (and (fx>= (len x) (len y)) (equal (sub x (fx- (len x) (len y)) (len x)) y)))
+      (def- with-suffix ((args (list str)) (y str) (acc (list str))) -> (list str)
+        (if (null args) (reverse acc)
+          (with-suffix (cdr args) y (if (ends? (car args) y) (cons (car args) acc) acc))))
+      (def- out-path ((args (list str))) -> str
+        (cond ((or (null args) (null (cdr args))) "")
+              ((equal (car args) "-o") (cadr args))
+              (t (out-path (cdr args)))))
+      (def- last-slash ((x str) (i i64) (found i64)) -> i64
+        (if (fx>= i (len x)) found
+          (last-slash x (fx+ i 1) (if (fx= (byte x i) 47) i found))))
+      (def- here () -> str !fs-ro
+        (let ((p (sys-readlink "/proc/self/exe")))
+          (if (stringp p) (sub p 0 (last-slash p 0 0)) "")))
+      (def- fail ((why str)) -> i64 !io (print-err (cat "alien-switch-driver: " why)) 1)
+      (def- run ((argv (list str))) -> i64 (!io !exec)
+        (let ((r (sys-exec argv "")))
+          (if (fx= (car r) 0) 0 (fail (cat (car argv) ": " (cadr r) (nth 2 r))))))
+      (def- all-files? ((paths (list str))) -> bool !fs-ro
+        (or (null paths) (and (not (null (sys-lstat (car paths)))) (all-files? (cdr paths)))))
+      (def- first-file ((paths (list str))) -> str !fs-ro
+        (cond ((null paths) "")
+              ((not (null (sys-lstat (car paths)))) (car paths))
+              (t (first-file (cdr paths)))))
+      (def- crt-dir ((dirs (list str))) -> str !fs-ro
+        (cond ((null dirs) "")
+              ((all-files? (list (cat (car dirs) "/Scrt1.o") (cat (car dirs) "/crti.o")
+                                 (cat (car dirs) "/crtn.o"))) (car dirs))
+              (t (crt-dir (cdr dirs)))))
+      ;; Read the absolute ld the suite's preflight resolved, since a bare name here would
+      ;; search only fixed system directories and miss an ld that lives on a custom PATH.
+      (def- ld-path () -> str !fs-ro (read-file (cat (here) "/ld-path")))
+      ;; Link the builder's own object as a position-independent executable. Startup files
+      ;; and the dynamic linker come from the host's glibc, chosen by the running machine.
+      (def- link-daemon ((args (list str)) (objs (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+        (let* ((machine (bytes-u16-at (read-file "/proc/self/exe") 18))
+               (arm (fx= machine 183))
+               (dir (crt-dir (if arm '("/usr/lib/aarch64-linux-gnu" "/usr/lib64" "/lib64" "/usr/lib" "/lib")
+                               '("/usr/lib/x86_64-linux-gnu" "/usr/lib64" "/lib64" "/usr/lib" "/lib"))))
+               (interp (first-file
+                         (if arm '("/lib/ld-linux-aarch64.so.1" "/lib64/ld-linux-aarch64.so.1"
+                                   "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")
+                           '("/lib64/ld-linux-x86-64.so.2" "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+                             "/usr/lib64/ld-linux-x86-64.so.2")))))
+          (cond
+            ((not (and (fx= (len objs) 1) (fx> (len out) 0) (member "-pthread" args)
+                       (member "-ldl" args) (member "-lm" args)))
+             (fail (cat "unexpected pure link: " (format-sexp args))))
+            ((or (equal dir "") (equal interp "") (not (or arm (fx= machine 62))))
+             (fail "no glibc startup files or dynamic linker for this machine"))
+            (t (run (list (ld-path) "-pie" "--dynamic-linker" interp (cat "-L" dir) "-o" out
+                          (cat dir "/Scrt1.o") (cat dir "/crti.o") (car objs)
+                          "-lpthread" "-ldl" "-lm" "-lc" (cat dir "/crtn.o")))))))
+      (def- publish-legacy ((sources (list str)) (out str) (record bool)) -> i64 (!io !fs !fs-ro !exec)
+        (let* ((bin (here)) (witness (cat bin "/driver-witness")))
+          (if record
+            (write-file witness (cat (if (null (sys-lstat witness)) "" (read-file witness))
+                                     (string-join sources "\n") "\n")) nil)
+          (write-file out (read-file (cat bin "/legacy-daemon")))
+          (run (list "chmod" "+x" "--" out))))
+      (def- legacy ((args (list str)) (sources (list str)) (out str)) -> i64 (!io !fs !fs-ro !exec)
+        (cond
+          ((not (and (fx> (len out) 0) (all-files? sources)))
+           (fail (cat "unexpected legacy compile: " (format-sexp args))))
+          ((and (fx= (len sources) 1) (member "-fsanitize=address,undefined" args))
+           (publish-legacy sources out nil))
+          ((and (fx= (len sources) 3) (member "-DALIEN_ML_WITH_VULKAN" args))
+           (publish-legacy sources out t))
+          (t (fail (cat "unexpected legacy sources: " (format-sexp args))))))
+      (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+        (let* ((args (cdr (sys-argv))) (out (out-path args)) (sources (with-suffix args ".c" nil)))
+          (cond ((member "-dM" args) (fail "this fixture driver predefines no macros"))
+                ((member "-std=c11" args) (legacy args sources out))
+                ((not (null sources))
+                 (fail (cat "source inputs outside the legacy compile: " (format-sexp args))))
+                (t (link-daemon args (with-suffix args ".o" nil) out))))))
+    nil))
+
+;; Build the fixture driver and the legacy daemon it publishes, both as direct Alien
+;; executables. The bin directory carries no Alien tools, so putting it on PATH doesn't
+;; answer any builder's toolchain discovery for it.
+(def- install-driver ((cwd str) (tmp str) (ld str)) -> str (!fs !exec)
+  (let ((bin (sh/path-join tmp "bin")) (alien (sh/path-join cwd "build/alien")))
+    (sh/mkdir-p bin)
+    (write-file (sh/path-join bin "ld-path") ld)
+    (run! (list alien "-Os" "--out-elf" (sh/path-join bin (driver-name))
+                "--file" (put-file tmp "driver.aln" (driver-source))))
+    (run! (list alien "-Os" "--out-elf" (sh/path-join bin "legacy-daemon")
+                "--file" (put-file tmp "legacy_daemon.aln"
+                           "(def xa-cli-main () -> i64 !io (print \"Legacy fixture\") 0)\n")))
+    bin))
+
+;; Run this test as a worker in a fresh process with an exact environment.
+(def- worker ((self str) (cwd str) (env (list any)) (mode (? str)) (args (list str))) -> str !exec
+  (let* ((cmd (append (list self "--call" "main" "--") args))
          (text (stdout! cmd (sh/exec-in-dir cwd (cons (cons "ALIEN_ML_PURE_RT" mode) env) cmd ""))))
     ;; The non-hosted --run binary also prints its integer return value.
     (if (s/ends-with text "\n0\n") (sub text 0 (fx- (len text) 2)) text)))
+
+;; Run the public build in a fresh process so nil and the empty string exercise the actual environment.
+(def- build ((self str) (cwd str) (env (list any)) (mode (? str)) (opt str) (arg str)) -> str !exec
+  (worker self cwd env mode (list opt arg)))
+
+;; Seed the legacy builder's cache in the same cwd and environment as the build that follows,
+;; because the cache key hashes the toolchain that environment discovers.
+(def- seed-legacy! ((self str) (cwd str) (env (list any)) (mode (? str)) (bin str)
+                    (repo str) (out str) (sidecar str)) -> nil !exec
+  (let ((got (worker self cwd env mode
+                     (list "--seed-legacy" repo out sidecar (sh/path-join bin "legacy-daemon")))))
+    (if (equal got (cat "ok: " out "\n")) nil (error got))))
 
 ;; Full worker success output for one path.
 (def- ok-line ((out str)) -> str (cat "ok: " out "\n"))
@@ -54,23 +187,25 @@
   (put-file root "ext/ml/rt_aln/submods/nested/switch_fixture.aln"
     "(module switch_fixture (export text) (def text () -> str \"Pure Alien fixture\"))\n")
   (put-file root "ext/ml/kernels/build_fs_leaf_obj.aln" "(def xa-cli-main () -> i64 0)\n")
-  (put-file root (cat "ext/ml/alien" "_ml_rt.c")
-    "#include <stdio.h>\nint main(void) { puts(\"Legacy C fixture\"); return 0; }\n")
-  (put-file root "ext/ml/rt_vulkan_dispatch.c" "/* No Vulkan dispatch in this fixture. */\n")
-  (put-file root "ext/ml/rt_vulkan_ops.c" "/* No Vulkan operations in this fixture. */\n")
+  ;; The legacy builder hardcodes these three input names and hashes their bytes, so the
+  ;; fixture keeps the names while the contents stay plain text that nothing compiles.
+  (put-file root (cat "ext/ml/alien" "_ml_rt.c") "Legacy runtime input for the switch fixture.\n")
+  (put-file root "ext/ml/rt_vulkan_dispatch.c" "Legacy dispatch input for the switch fixture.\n")
+  (put-file root "ext/ml/rt_vulkan_ops.c" "Legacy operations input for the switch fixture.\n")
   nil)
 
-;; Clean discovery inputs; only a bare native driver override is installed.
-(def- clean-env ((path str) (cc str)) -> (list any)
+;; Clean discovery inputs. Both native-driver overrides name the fixture driver, and the
+;; sanitizer pin keeps that driver as the only sanitizer candidate a case can reach.
+(def- clean-env ((path str) (driver str)) -> (list any)
   (list (cons "PATH" path) (cons "ALIEN_BIN" nil) (cons "ALIEN_COMPILER" nil) (cons "ALIEN_RUN" nil)
-        (cons "ALIEN_CC" cc) (cons "ALIEN_ML_SAN_CC" nil) (cons "ALIEN_ML_SANITIZER_CC" nil)
+        (cons "ALIEN_CC" driver) (cons "ALIEN_ML_SAN_CC" driver) (cons "ALIEN_ML_SANITIZER_CC" nil)
         (cons "ALIEN_ML_SAN_CC_ONLY" "1")
         (cons "ALIEN_ML_NO_GEN_PTX" "1")
         (cons "ALIEN_ML_NO_GEN_SPIRV" "1") (cons "ALIEN_ML_NO_GEN_MSL" "1")))
 
-;; Exercise early refusals and legacy sanitizer selection without a native compiler.
+;; Exercise early refusals and legacy sanitizer selection with no driver on PATH.
 (def- refusal-tests ((self str) (cwd str) (root str)) -> nil (!io !exec)
-  (let* ((env (clean-env "/nonexistent" "cc"))
+  (let* ((env (clean-env "/nonexistent" (driver-name)))
          (bad (build self cwd env "yes" "--build" root))
          (other (build self cwd env "2" "--build" root))
          (missing (build self cwd env "1" "--build" root)))
@@ -85,20 +220,20 @@
       (s/contains (build self cwd env "1" "--build-asan" root) "refusing the legacy C build"))))
 
 ;; Build another checkout through a symlink-before-dotdot path; the checkout has no toolchain of its own.
-(def- foreign-tests ((self str) (cwd str) (root str) (tmp str) (out str)) -> nil (!io !fs !fs-ro !exec)
-  (let* ((env (clean-env "/usr/bin:/bin" "cc")) (link (sh/path-join tmp "a/link")))
+(def- foreign-tests ((self str) (cwd str) (root str) (tmp str) (bin str) (out str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((env (clean-env (cat bin ":/usr/bin:/bin") (driver-name))) (link (sh/path-join tmp "a/link")))
     (sh/mkdir-p (sh/dirname link))
     (sh/mkdir-p (sh/path-join tmp "b/inside"))
     (run! (list "ln" "-s" (sh/path-join tmp "b/inside") link))
     (check "foreign checkout has no build directory or PATH Alien tools"
-      (and (not (sh/dir-p (sh/path-join root "build")))
+      (and (not (sh/dir-p (sh/path-join root "build"))) (not (sh/file-p (sh/path-join bin "alien")))
            (not (sh/file-p "/usr/bin/alien")) (not (sh/file-p "/bin/alien"))))
-    (check "mode 1 with ALIEN_CC=cc uses caller tools and resolves symlink before dotdot"
+    (check "mode 1 with a bare fixture driver uses caller tools and resolves symlink before dotdot"
       (equal (build self cwd env "1" "--build" (cat link "/../checkout")) (ok-line out)))
     (check "Pure-Alien daemon executes and its stamp binds its bytes"
       (and (pure-stamp-ok? out) (equal (run! (list out)) "Pure Alien fixture\n")))
     (let ((before (ino out)) (stamp (read-file (cat out ".pure.sha256"))))
-      (check "auto with bare ALIEN_CC=cc reuses mode 1's inode and stamp"
+      (check "auto with the bare fixture driver reuses mode 1's inode and stamp"
         (and (equal (build self cwd env "auto" "--build" root) (ok-line out))
              (equal before (ino out)) (equal stamp (read-file (cat out ".pure.sha256")))))
       (write-file (cat out ".pure.sha256") "deadbeef:00\n")
@@ -107,18 +242,19 @@
              (not (equal before (ino out))) (pure-stamp-ok? out))))))
 
 ;; Install relative tool aliases so a cwd change would break each explicit override.
-(def- relative-tools ((cwd str) (root str)) -> nil (!fs !exec)
-  (let ((bin (sh/path-join root "tools")))
-    (sh/mkdir-p bin)
-    (run! (list "ln" "-s" (sh/path-join cwd "build/alien") (sh/path-join bin "alien")))
-    (run! (list "ln" "-s" (sh/path-join cwd "build/alien-compiler") (sh/path-join bin "alien-compiler")))
-    (run! (list "ln" "-s" (sh/path-join cwd "build/alien-run") (sh/path-join bin "alien-run")))
+(def- relative-tools ((cwd str) (root str) (bin str)) -> nil (!fs !exec)
+  (let ((tools (sh/path-join root "tools")))
+    (sh/mkdir-p tools)
+    (run! (list "ln" "-s" (sh/path-join cwd "build/alien") (sh/path-join tools "alien")))
+    (run! (list "ln" "-s" (sh/path-join cwd "build/alien-compiler") (sh/path-join tools "alien-compiler")))
+    (run! (list "ln" "-s" (sh/path-join cwd "build/alien-run") (sh/path-join tools "alien-run")))
+    (run! (list "ln" "-s" (sh/path-join bin (driver-name)) (sh/path-join tools (driver-name))))
     nil))
 
-;; Mode 1 and auto propagate actual builder failures, even though the legacy daemon can build here.
-(def- builder-error-tests ((self str) (cwd str) (root str)) -> nil (!io !fs-ro !exec)
+;; Mode 1 and auto propagate actual builder failures, even though the legacy inputs are here.
+(def- builder-error-tests ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs-ro !exec)
   (let* ((env (cons (cons "ALIEN_BIN" "/nonexistent/alien")
-                   (cdr (cdr (clean-env "/usr/bin:/bin" "cc")))))
+                   (cdr (cdr (clean-env (cat bin ":/usr/bin:/bin") (driver-name))))))
          (one (build self cwd env "1" "--build" root))
          (auto (build self cwd env "auto" "--build" root)))
     (check "actual builder failure is an error in mode 1 and auto, not a C fallback"
@@ -126,38 +262,40 @@
            (s/starts-with auto "err: rt-build-daemon: ALIEN_ML_PURE_RT=auto: Pure-Alien builder failed")
            (not (sh/file-p (sh/path-join root "ext/ml/build/alien-ml-rt-native")))))))
 
-;; Each default case builds and runs a fresh C executable while Pure-Alien is available.
-(def- default-test ((self str) (root str) (env (list any)) (mode (? str)) (name str)) -> nil (!io !fs-ro !exec)
-  (let* ((out (sh/path-join root name)) (result (build self root env mode "--build" out)))
-    (check (cat name " builds and runs the legacy daemon rather than auto-selecting Pure-Alien")
-      (and (equal result (ok-line out)) (equal (run! (list out)) "Legacy C fixture\n")
-           (sh/file-p (cat out ".rt_src.sha256")) (not (sh/file-p (cat out "-pure")))))))
+;; Each default case selects the legacy cache while Pure-Alien is available, and the
+;; unchanged inode shows that no fresh compile, pure or legacy, replaced the daemon.
+(def- default-test ((self str) (root str) (bin str) (env (list any)) (mode (? str)) (name str)) -> nil (!io !fs-ro !exec)
+  (let ((out (sh/path-join root name)))
+    (seed-legacy! self root env mode bin "." out (cat out ".rt_src.sha256"))
+    (let* ((before (ino out)) (result (build self root env mode "--build" out)))
+      (check (cat name " selects and runs the legacy daemon rather than auto-selecting Pure-Alien")
+        (and (equal result (ok-line out)) (equal (run! (list out)) "Legacy fixture\n")
+             (equal before (ino out))
+             (sh/file-p (cat out ".rt_src.sha256")) (not (sh/file-p (cat out "-pure"))))))))
 
 ;; Both modes get the exact same caller argument, including a space.
-(def- explicit-test ((self str) (cwd str) (root str)) -> nil (!io !fs !fs-ro !exec)
+(def- explicit-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (let* ((arg "local output") (legacy (sh/path-join root arg)) (pure (cat legacy "-pure"))
-         (path (cat (sh/path-join cwd "build") ":/usr/bin:/bin"))
-         (env (clean-env path "cc")) (cc (sh/which "cc"))
-         (driver (put-file root "tools/cc" (cat "#!/bin/sh\nfor arg in \"$@\"; do\n"
-                    "case \"$arg\" in *.c|*.cu|*.m) printf '%s\\n' \"$arg\" >> \"$CC_WITNESS\" ;; esac\ndone\n"
-                    "exec \"$CC_REAL\" \"$@\"\n")))
-         (witness (sh/path-join root "cc-witness"))
+         (path (cat (sh/path-join cwd "build") ":" bin ":/usr/bin:/bin"))
+         (env (clean-env path (driver-name)))
+         (witness (sh/path-join bin "driver-witness"))
          (relative (list (cons "ALIEN_BIN" "tools/alien") (cons "ALIEN_COMPILER" "tools/alien-compiler")
-                         (cons "ALIEN_RUN" "tools/alien-run") (cons "ALIEN_CC" "tools/cc")
-                         (cons "CC_WITNESS" witness) (cons "CC_REAL" cc))))
-    (relative-tools cwd root)
-    (run! (list "chmod" "+x" driver))
-    (check "mode 1 builds an explicit output with relative tool overrides and no C source compilation"
+                         (cons "ALIEN_RUN" "tools/alien-run")
+                         (cons "ALIEN_CC" (cat "tools/" (driver-name))))))
+    (relative-tools cwd root bin)
+    (sys-unlink witness)
+    (check "mode 1 builds an explicit output with relative tool overrides and no legacy source inputs"
       (and (equal (build self root relative "1" "--build" arg) (ok-line pure))
            (not (sh/file-p witness)) (not (sh/file-p legacy)) (pure-stamp-ok? pure)))
     (check "auto selects the same namespaced explicit output as mode 1"
       (equal (build self root relative "auto" "--build" arg) (ok-line pure)))
+    (seed-legacy! self root env "0" bin "." arg (cat arg ".rt_src.sha256"))
     (let* ((before (ino pure)) (bytes (read-file pure)) (stamp (read-file (cat pure ".pure.sha256")))
-           (built (build self root env "0" "--build" arg)))
+           (legacy-ino (ino legacy)) (built (build self root env "0" "--build" arg)))
       (if (not (equal built (ok-line arg))) (error built) nil)
-      (check "mode 0 builds at the unsuffixed caller path and leaves mode 1's executable and stamp intact"
-        (and (sh/file-p legacy)
-             (equal (run! (list legacy)) "Legacy C fixture\n") (equal (run! (list pure)) "Pure Alien fixture\n")
+      (check "mode 0 selects the unsuffixed caller path and leaves mode 1's executable and stamp intact"
+        (and (sh/file-p legacy) (equal legacy-ino (ino legacy))
+             (equal (run! (list legacy)) "Legacy fixture\n") (equal (run! (list pure)) "Pure Alien fixture\n")
              (equal before (ino pure)) (equal bytes (read-file pure)) (equal stamp (read-file (cat pure ".pure.sha256"))))))
     (check "mode 1 returned path is launched, not the requested arg"
       (equal (run! (list pure)) "Pure Alien fixture\n"))
@@ -169,15 +307,15 @@
              (equal before-pure (ino pure)) (equal bytes-pure (read-file pure))
              (equal stamp-pure (read-file (cat pure ".pure.sha256")))
              (equal (run! (list pure)) "Pure Alien fixture\n"))))
-    (default-test self root env nil "default-unset")
-    (default-test self root env "" "default-empty")))
+    (default-test self root bin env nil "default-unset")
+    (default-test self root bin env "" "default-empty")))
 
 ;; Use the shipped CLI from a different cwd, exercising exact output spelling and the parser directly.
-(def- cli-tests ((cwd str) (root str) (tmp str)) -> nil (!io !fs-ro !exec)
+(def- cli-tests ((cwd str) (root str) (tmp str) (bin str)) -> nil (!io !fs-ro !exec)
   (let* ((cmd (list (sh/path-join cwd "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                     "--lib-dir" (sh/path-join root "ext/ml/rt_aln")
                     (sh/path-join root "ext/ml/rt_aln/builder/runtime_build.aln") "--repo" root "--out"))
-         (out (sh/path-join tmp "cli output ")) (env (clean-env "/usr/bin:/bin" "cc"))
+         (out (sh/path-join tmp "cli output ")) (env (clean-env (cat bin ":/usr/bin:/bin") (driver-name)))
          (cmd-ok (append cmd (list out "--kind" "daemon")))
          (bad (sh/exec-env env (append cmd '("--kind" "--kind" "daemon")) ""))
          (missing (sh/exec-env env (append cmd '("--kind" "daemon")) "")))
@@ -188,28 +326,96 @@
       (and (equal (stdout! cmd-ok (sh/exec-env env cmd-ok "")) (cat "[PASS] runtime build: " out "\n"))
            (equal (run! (list out)) "Pure Alien fixture\n")))))
 
+;; Fresh legacy artifacts, which the seeded cache cases can't show. The cold plain case is
+;; the only one where production discovery may try and fail on system compiler names first,
+;; since they outrank every override; the fixture driver publishes, and the witness names the
+;; exact inputs each accepted compile received.
+(def- legacy-publish-tests ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((witness (sh/path-join bin "driver-witness")) (arg "legacy sanitizer")
+         (out (sh/path-join root arg))
+         (env (clean-env (cat (sh/path-join cwd "build") ":" bin ":/usr/bin:/bin") (driver-name))))
+    (sys-unlink witness)
+    (let* ((cold-arg "legacy cold") (cold (sh/path-join root cold-arg))
+           (sidecar (cat cold ".rt_src.sha256")))
+      (check "mode 0 cold plain cache miss publishes the daemon and a sidecar binding its hashes"
+        (and (not (sh/file-p cold)) (not (sh/file-p sidecar))
+             (equal (build self root env "0" "--build" cold-arg) (ok-line cold-arg))
+             (equal (run! (list cold)) "Legacy fixture\n") (sh/file-p sidecar)
+             (equal (read-file sidecar)
+                    (cat (s/trim (worker self root env "0" (list "--legacy-hash" ".")))
+                         ":" (s/bytes-to-hex (sha256 (read-file cold))) "\n"))
+             (not (sh/file-p (cat cold "-pure")))
+             (equal (read-file witness)
+                    (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_dispatch.c\next/ml/rt_vulkan_ops.c\n"))))
+      (let ((before (ino cold)))
+        (check "the sidecar from the cold plain build makes the next plain build a cache hit"
+          (and (equal (build self root env "0" "--build" cold-arg) (ok-line cold-arg))
+               (equal before (ino cold))))))
+    (sys-unlink witness)
+    (check "mode 0 publishes a fresh legacy sanitizer daemon at the explicit path"
+      (and (not (sh/file-p out)) (equal (build self root env "0" "--build-asan" arg) (ok-line arg))
+           (equal (run! (list out)) "Legacy fixture\n") (sh/file-p (cat out ".rt_src.sha256"))
+           (not (sh/file-p (cat out "-pure")))
+           (equal (read-file witness)
+                  (cat "ext/ml/alien" "_ml_rt.c\next/ml/rt_vulkan_dispatch.c\next/ml/rt_vulkan_ops.c\n"))))
+    (sys-unlink witness)
+    (let ((asan (sh/path-join root "ext/ml/build/alien-ml-rt-asan")))
+      (check "auto sanitizer build publishes the legacy daemon and its own sidecar, entry present or not"
+        (and (not (sh/file-p asan))
+             (equal (build self cwd (clean-env (cat bin ":/usr/bin:/bin") (driver-name)) "auto" "--build-asan" root)
+                    (ok-line asan))
+             (equal (run! (list asan)) "Legacy fixture\n")
+             (sh/file-p (sh/path-join root "ext/ml/build/.rt_src_asan.sha256"))
+             (equal (read-file witness)
+                    (cat root "/ext/ml/alien" "_ml_rt.c\n" root "/ext/ml/rt_vulkan_dispatch.c\n"
+                         root "/ext/ml/rt_vulkan_ops.c\n")))))))
+
 ;; Auto falls back when the advertised Pure-Alien entry is absent, not when a selected build fails.
-(def- fallback-test ((self str) (cwd str) (root str)) -> nil (!io !fs !exec)
+(def- fallback-test ((self str) (cwd str) (root str) (bin str)) -> nil (!io !fs !fs-ro !exec)
   (sys-unlink (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln"))
-  (let ((out (sh/path-join root "ext/ml/build/alien-ml-rt-native")))
-    (check "auto with no Pure-Alien entry builds and runs the default legacy daemon"
-      (and (equal (build self cwd (clean-env "/usr/bin:/bin" "cc") "auto" "--build" root) (ok-line out))
-           (equal (run! (list out)) "Legacy C fixture\n")))))
+  (let* ((out (sh/path-join root "ext/ml/build/alien-ml-rt-native"))
+         (env (clean-env (cat bin ":/usr/bin:/bin") (driver-name))))
+    (seed-legacy! self cwd env "auto" bin root out (sh/path-join root "ext/ml/build/.rt_src.sha256"))
+    (let ((before (ino out)))
+      (check "auto with no Pure-Alien entry selects and runs the default legacy daemon"
+        (and (equal (build self cwd env "auto" "--build" root) (ok-line out))
+             (equal before (ino out)) (equal (run! (list out)) "Legacy fixture\n"))))))
 
 ;; Reuse a single foreign checkout and its script/artifact caches across checks.
-(def- suite ((self str) (cwd str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((root (sh/path-join tmp "b/checkout")) (out (sh/path-join root "ext/ml/build/alien-ml-rt-pure")))
+(def- suite ((self str) (cwd str) (tmp str) (ld str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "b/checkout")) (out (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
+         (bin (install-driver cwd tmp ld)))
     (fixture root)
     (let ((entry (sh/path-join root "ext/ml/rt_aln/wire/cli_entry.aln")))
       (run! (list "mv" entry (cat entry ".hold")))
       (refusal-tests self cwd root)
       (run! (list "mv" (cat entry ".hold") entry)))
-    (builder-error-tests self cwd root)
-    (foreign-tests self cwd root tmp out)
-    (explicit-test self cwd root)
-    (cli-tests cwd root tmp)
-    (fallback-test self cwd root)
+    (builder-error-tests self cwd root bin)
+    (foreign-tests self cwd root tmp bin out)
+    (explicit-test self cwd root bin)
+    (legacy-publish-tests self cwd root bin)
+    (cli-tests cwd root tmp bin)
+    (fallback-test self cwd root bin)
     (print "[PASS] P3_LIBML_RT_SWITCH")
+    0))
+
+;; Ask the builder for its plain source hash in the build's own cwd and environment,
+;; because that hash covers the toolchain they discover.
+(def- legacy-hash ((repo str)) -> str (!fs-ro !exec)
+  (let ((gen (lambda ((name str)) -> bool (not (equal (sh/getenv-or name "") "1")))))
+    (rb/compute-rt-src-hash repo (if (equal repo ".") "ext/ml" (sh/path-join repo "ext/ml")) nil
+                            (gen "ALIEN_ML_NO_GEN_PTX") (gen "ALIEN_ML_NO_GEN_SPIRV")
+                            (gen "ALIEN_ML_NO_GEN_MSL"))))
+
+;; Publish the legacy cache exactly as a finished legacy build leaves it: the daemon bytes
+;; plus a sidecar binding the builder's own source hash to those bytes.
+(def- seed-legacy ((repo str) (out str) (sidecar str) (daemon str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((hash (legacy-hash repo)))
+    (sh/mkdir-p (sh/dirname out))
+    (write-file out (read-file daemon))
+    (run! (list "chmod" "+x" "--" out))
+    (write-file sidecar (cat hash ":" (s/bytes-to-hex (sha256 (read-file out))) "\n"))
+    (print (cat "ok: " out))
     0))
 
 ;; Find the worker separator in both direct and hosted invocations.
@@ -218,14 +424,16 @@
 
 ;; Run the public builder in a worker, or launch the isolated regression suite.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((argv (sys-argv)) (args (worker-args (cdr argv))) (mode (car args)))
+  (let* ((argv (sys-argv)) (args (worker-args (cdr argv))) (mode (car args)) (ld (sh/which "ld")))
     (cond
+      ((equal mode "--legacy-hash") (print (legacy-hash (nth 1 args))) 0)
+      ((equal mode "--seed-legacy") (seed-legacy (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args)))
       ((or (equal mode "--build") (equal mode "--build-asan"))
        (let ((r (rb/build-daemon (nth 1 args) (equal mode "--build-asan"))))
          (print (cat (str (car r)) ": " (str (cdr r)))) 0))
-      ((null (sh/which "cc")) (print "[SKIP-SUITE] runtime switch: cc not found") 0)
+      ((not (stringp ld)) (print "[SKIP-SUITE] runtime switch: ld not found") 0)
       ((null (sh/which "strip")) (print "[SKIP-SUITE] runtime switch: strip not found") 0)
       (t (let ((self (sh/realpath-existing (car argv))) (cwd (sh/cwd)))
            (if (and (stringp self) (stringp cwd))
-             (sh/with-temp-dir "libml-rt-switch" (lambda ((tmp str)) (suite (str self) (str cwd) tmp)))
+             (sh/with-temp-dir "libml-rt-switch" (lambda ((tmp str)) (suite (str self) (str cwd) tmp ld)))
              (error "runtime switch: cannot resolve test executable or working directory")))))))
