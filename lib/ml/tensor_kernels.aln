@@ -225,49 +225,77 @@
   (def- eval-j2p-loop ((vpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any (eval-jp t vpv opv b bsz ml d l dst))
   ;; Loops batches for padded-to-jagged pure evaluation.
   (def- eval-p2j-loop ((dpv any) (opv any) (b i64) (bsz i64) (ml i64) (d i64) (l i64) (dst any)) -> any (eval-jp nil dpv opv b bsz ml d l dst))
-  ;; Compares two (val . idx) pairs for stable argsort (NaN last in asc, first in desc; BigInt-safe for i64).
-  (def- eval-less-p ((a any) (b any) (dt sym) (desc-p bool)) -> bool
-    (let ((va (car a)) (vb (car b)) (ia (cdr a)) (ib (cdr b)))
-      (if (or (eq dt 'i32) (eq dt 'i64))
-        (cond ((and (fixnump va) (fixnump vb)) (if (not (fx= va vb)) (if desc-p (fx> va vb) (fx< va vb)) (fx< ia ib)))
-              ((not (= va vb)) (if desc-p (> va vb) (< va vb))) (t (fx< ia ib)))
-        (let* ((fa (to-f64 va)) (fb (to-f64 vb)) (na (num/f64-nan-p fa)) (nb (num/f64-nan-p fb)))
-          (cond ((not (eq na nb)) (if desc-p na (not na)))
-                ((and (not na) (not (f64= fa fb))) (if desc-p (f64> fa fb) (f64< fa fb))) (t (fx< ia ib)))))))
-  ;; Prepends reversed prefix rev onto tail in O(1) stack.
-  (def- eval-rev ((rev (list any)) (tail (list any))) -> (list any)
-    (if (null rev) tail (eval-rev (cdr rev) (cons (car rev) tail))))
-  ;; Tail-recursive stable merge of two sorted (val . idx) runs under eval-less-p.
-  (def- eval-merge ((a (list any)) (b (list any)) (dt sym) (desc-p bool) (acc (list any))) -> (list any)
-    (cond ((null a) (eval-rev acc b)) ((null b) (eval-rev acc a))
-          ((eval-less-p (car a) (car b) dt desc-p) (eval-merge (cdr a) b dt desc-p (cons (car a) acc)))
-          (t (eval-merge a (cdr b) dt desc-p (cons (car b) acc)))))
-  ;; Seeds bottom-up merge sort with 2-element ordered runs in O(1) stack.
-  (def- eval-sort-runs ((xs (list any)) (dt sym) (desc-p bool) (acc (list (list any)))) -> (list (list any))
-    (cond ((null xs) acc) ((null (cdr xs)) (cons xs acc))
-          (t (let ((a (car xs)) (b (car (cdr xs))))
-               (eval-sort-runs (cdr (cdr xs)) dt desc-p (cons (if (eval-less-p a b dt desc-p) (list a b) (list b a)) acc))))))
-  ;; Pairwise merges adjacent sorted runs in one bottom-up pass (O(1) stack).
-  (def- eval-merge-pass ((runs (list (list any))) (dt sym) (desc-p bool) (acc (list (list any)))) -> (list (list any))
-    (cond ((null runs) acc) ((null (cdr runs)) (cons (car runs) acc))
-          (t (eval-merge-pass (cdr (cdr runs)) dt desc-p (cons (eval-merge (car runs) (car (cdr runs)) dt desc-p nil) acc)))))
-  ;; Bottom-up merge sort over (val . idx) runs (strictly O(1) call stack under --wasm-no-tail-call).
-  (def- eval-merge-all ((runs (list (list any))) (dt sym) (desc-p bool)) -> (list any)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (eval-merge-all (eval-merge-pass runs dt desc-p nil) dt desc-p))))
-  ;; Collects axis slice items (val . idx) and sorts them stably in O(N log N) time and O(1) stack.
-  (def- eval-argsort-s ((pv any) (pos i64) (a i64) (alen i64) (inner i64) (dt sym) (desc-p bool) (acc (list any))) -> (list any)
-    (if (fx>= a alen)
-      (let ((items (reverse acc))) (if (or (null items) (null (cdr items))) items (eval-merge-all (eval-sort-runs items dt desc-p nil) dt desc-p)))
-      (eval-argsort-s pv (fx+ pos inner) (fx+ a 1) alen inner dt desc-p (cons (cons (pure-buf-ref pv pos) a) acc))))
-  ;; Writes sorted axis indices back into dst.
-  (def- eval-argsort-w ((sorted (list any)) (pos i64) (inner i64) (dst any)) -> any
-    (if (null sorted) dst (eval-argsort-w (cdr sorted) (fx+ pos inner) inner (pvec-set dst pos (cdr (car sorted))))))
-  ;; Loops outer/inner coordinates for stable argsort.
-  (def- eval-argsort-loop ((pv any) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (dt sym) (desc-p bool) (dst any)) -> any
-    (cond ((fx>= o outer) dst) ((fx>= inr inner) (eval-argsort-loop pv (fx+ o 1) outer 0 inner alen dt desc-p dst))
+  ;; Copies index slice src[i..end) into dst[k..].
+  (def- eval-idx-cp! ((src &i64-vec) (dst !i64-vec) (i i64) (end i64) (k i64)) -> !i64-vec (if (fx>= i end) dst (eval-idx-cp! src (i64-vec-set dst k (i64-vec-ref src i)) (fx+ i 1) end (fx+ k 1))))
+  ;; Packs an integer pure-buf into !i64-vec if all elements are fixnums, else returns nil (BigInt fallback).
+  (def- eval-pv->i64v ((pv any) (i i64) (n i64) (dst !i64-vec)) -> any (if (fx>= i n) dst (let ((v (pure-buf-ref pv i))) (if (fixnump v) (eval-pv->i64v pv (fx+ i 1) n (i64-vec-set dst i (fx+ v 0))) nil))))
+  ;; Compares two (int . idx) pairs stably (fixnum fast path, BigInt exact).
+  (def- eval-pair-lt ((a any) (b any) (desc bool)) -> bool
+    (cond
+      ((and (fixnump (car a)) (fixnump (car b)))
+       (if (not (fx= (car a) (car b))) (if desc (fx> (car a) (car b)) (fx< (car a) (car b))) (fx< (cdr a) (cdr b))))
+      ((not (= (car a) (car b)))
+       (if desc (> (car a) (car b)) (< (car a) (car b))))
+      (t (fx< (cdr a) (cdr b)))))
+  ;; Reverses rev onto tail in O(1) stack.
+  (def- eval-rev ((rev (list any)) (tail (list any))) -> (list any) (if (null rev) tail (eval-rev (cdr rev) (cons (car rev) tail))))
+  ;; Merges two sorted (int . idx) lists stably in O(1) stack.
+  (def- eval-bm ((a (list any)) (b (list any)) (desc bool) (acc (list any))) -> (list any) (cond ((null a) (eval-rev acc b)) ((null b) (eval-rev acc a)) ((eval-pair-lt (car a) (car b) desc) (eval-bm (cdr a) b desc (cons (car a) acc))) (t (eval-bm a (cdr b) desc (cons (car b) acc)))))
+  ;; Bottom-up pairwise merge sort over (int . idx) runs (O(1) stack).
+  (def- eval-bs-all ((runs (list (list any))) (desc bool) (acc (list (list any)))) -> (list any) (cond ((null runs) (if (null (cdr acc)) (car acc) (eval-bs-all acc desc nil))) ((null (cdr runs)) (if (null acc) (car runs) (eval-bs-all (cons (car runs) acc) desc nil))) (t (eval-bs-all (cdr (cdr runs)) desc (cons (eval-bm (car runs) (car (cdr runs)) desc nil) acc)))))
+  ;; Builds singleton runs from integer pure-buf slice [pos..pos+alen*inner) (1 read/elem).
+  (def- eval-bruns ((pv any) (pos i64) (a i64) (alen i64) (inner i64) (acc (list (list any)))) -> (list (list any)) (if (fx>= a alen) acc (eval-bruns pv (fx+ pos inner) (fx+ a 1) alen inner (cons (list (cons (pure-buf-ref pv pos) a)) acc))))
+  ;; BigInt fallback loop sorting each integer slice once via (int . idx) runs into flat !i64-vec out.
+  (def- eval-big-run ((pv any) (desc bool) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (xs (list any)) (pos i64) (out !i64-vec)) -> !i64-vec
+    (cond ((fx>= o outer) out) ((fx>= inr inner) (eval-big-run pv desc (fx+ o 1) outer 0 inner alen nil 0 out))
+          ((not (null xs)) (eval-big-run pv desc o outer inr inner alen (cdr xs) (if (null (cdr xs)) -1 (fx+ pos inner)) (i64-vec-set out pos (cdr (car xs)))))
+          ((fx< pos 0) (eval-big-run pv desc o outer (fx+ inr 1) inner alen nil 0 out))
           (t (let ((base (fx+ (fx* (fx* o alen) inner) inr)))
-               (eval-argsort-loop pv o outer (fx+ inr 1) inner alen dt desc-p
-                 (eval-argsort-w (eval-argsort-s pv base 0 alen inner dt desc-p '()) base inner dst))))))
+               (eval-big-run pv desc o outer inr inner alen (eval-bs-all (eval-bruns pv base 0 alen inner nil) desc nil) base out)))))
+  ;; Stably merges float index runs src[i..mid) and src[j..hi) over &f64-vec fv into dst[k..] (NaN last asc, first desc).
+  (def- eval-fm! ((fv &f64-vec) (base i64) (inner i64) (desc bool) (src &i64-vec) (dst !i64-vec) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !i64-vec
+    (cond ((fx>= i mid) (eval-idx-cp! src dst j hi k)) ((fx>= j hi) (eval-idx-cp! src dst i mid k))
+          (t (let* ((ia (i64-vec-ref src i)) (ib (i64-vec-ref src j)) (fa (f64-vec-ref fv (fx+ base (fx* ia inner)))) (fb (f64-vec-ref fv (fx+ base (fx* ib inner))))
+                    (lt (cond ((f64< fa fb) (not desc)) ((f64> fa fb) desc) ((f64= fa fb) (fx< ia ib)) ((eq (f64= fa fa) (f64= fb fb)) (fx< ia ib)) (desc (not (f64= fa fa))) (t (f64= fa fa)))))
+               (eval-fm! fv base inner desc src (i64-vec-set dst k (if lt ia ib)) (if lt (fx+ i 1) i) mid (if lt j (fx+ j 1)) hi (fx+ k 1))))))
+  ;; Stably merges fixnum index runs src[i..mid) and src[j..hi) over &i64-vec iv into dst[k..].
+  (def- eval-im! ((iv &i64-vec) (base i64) (inner i64) (desc bool) (src &i64-vec) (dst !i64-vec) (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !i64-vec
+    (cond ((fx>= i mid) (eval-idx-cp! src dst j hi k)) ((fx>= j hi) (eval-idx-cp! src dst i mid k))
+          (t (let* ((ia (i64-vec-ref src i)) (ib (i64-vec-ref src j)) (va (i64-vec-ref iv (fx+ base (fx* ia inner)))) (vb (i64-vec-ref iv (fx+ base (fx* ib inner))))
+                    (lt (if (not (fx= va vb)) (if desc (fx> va vb) (fx< va vb)) (fx< ia ib))))
+               (eval-im! iv base inner desc src (i64-vec-set dst k (if lt ia ib)) (if lt (fx+ i 1) i) mid (if lt j (fx+ j 1)) hi (fx+ k 1))))))
+  ;; Runs one bottom-up merge pass of width w, dispatching once per run on vals type.
+  (def- eval-idx-pass! ((vals any) (base i64) (inner i64) (desc bool) (src &i64-vec) (dst !i64-vec) (lo i64) (w i64) (alen i64)) -> !i64-vec
+    (if (fx>= lo alen) dst
+      (let* ((mid (fx+ lo w)) (hi0 (fx+ mid w)) (hi (if (fx< hi0 alen) hi0 alen))
+             ((d1 !i64-vec) (cond ((fx>= mid alen) (eval-idx-cp! src dst lo alen lo)) ((f64-vecp vals) (eval-fm! vals base inner desc src dst lo mid mid hi lo))
+                                  (t (eval-im! vals base inner desc src dst lo mid mid hi lo)))))
+        (eval-idx-pass! vals base inner desc src d1 hi w alen))))
+  ;; Ping-pongs bottom-up merge passes over !i64-vec src/dst and returns sorted index vector (O(1) stack).
+  (def- eval-idx-sort! ((vals any) (base i64) (inner i64) (desc bool) (src !i64-vec) (dst !i64-vec) (w i64) (alen i64)) -> !i64-vec (if (fx>= w alen) src (let (((d1 !i64-vec) (eval-idx-pass! vals base inner desc src dst 0 w alen))) (eval-idx-sort! vals base inner desc d1 src (fxshl w 1) alen))))
+  ;; Materializes flat i64-vec[0..n) into a pvec via sequential pvec-push (zero pvec-set node copies).
+  (def- eval-i64v->pv ((v &i64-vec) (i i64) (n i64) (pv any)) -> any (if (fx>= i n) pv (eval-i64v->pv v (fx+ i 1) n (pvec-push pv (i64-vec-ref v i)))))
+  ;; Loops outer/inner coordinates filling identity indices and scattering sorted indices into flat !i64-vec out.
+  (def- eval-argsort-run ((vals any) (desc bool) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (i i64) (p0 !i64-vec) (out !i64-vec)) -> !i64-vec
+    (cond ((fx>= o outer) out) ((fx>= inr inner) (eval-argsort-run vals desc (fx+ o 1) outer 0 inner alen 0 p0 out))
+          ((fx< i alen) (eval-argsort-run vals desc o outer inr inner alen (fx+ i 1) (i64-vec-set p0 i i) out))
+          ((fx= i alen) (eval-argsort-run vals desc o outer inr inner alen (fx+ i 1) (eval-idx-sort! vals (fx+ (fx* (fx* o alen) inner) inr) inner desc p0 (i64-vec-make alen 0) 1 alen) out))
+          ((fx<= i (fxshl alen 1)) (let ((j (fx- (fx- i alen) 1)) (idx (i64-vec-ref p0 (fx- (fx- i alen) 1))))
+                                     (eval-argsort-run vals desc o outer inr inner alen (fx+ i 1) p0 (i64-vec-set out (fx+ (fx+ (fx* (fx* o alen) inner) inr) (fx* j inner)) idx))))
+          (t (eval-argsort-run vals desc o outer (fx+ inr 1) inner alen 0 (i64-vec-make alen 0) out))))
+  ;; Copies sorted indices written for slices (o, inr)..(outer, inner) from out into dst via pvec-set.
+  (def- eval-cp-res ((out &i64-vec) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (j i64) (dst any)) -> any (cond ((fx>= o outer) dst) ((fx>= inr inner) (eval-cp-res out (fx+ o 1) outer 0 inner alen 0 dst)) ((fx>= j alen) (eval-cp-res out o outer (fx+ inr 1) inner alen 0 dst)) (t (let ((p (fx+ (fx* (fx+ (fx* o alen) j) inner) inr))) (eval-cp-res out o outer inr inner alen (fx+ j 1) (pvec-set dst p (i64-vec-ref out p)))))))
+  ;; Loops outer/inner coordinates for stable argsort (flat f64-vec/i64-vec fast paths, BigInt pair-run fallback).
+  (def- eval-argsort-loop ((pv any) (o i64) (outer i64) (inr i64) (inner i64) (alen i64) (dt sym) (desc-p bool) (dst any)) -> any
+    (let ((tot (fx* (fx* outer alen) inner)) (full (and (fx= o 0) (fx= inr 0))))
+      (cond ((or (fx>= o outer) (fx<= tot 0)) dst)
+            ((and full (fx<= alen 1) (fx<= (pure-buf-len dst) tot)) (fill-pvec-loop tot 0 (empty-pv "")))
+            (t (let* ((out (if (or (eq dt 'i32) (eq dt 'i64))
+                             (let ((iv (eval-pv->i64v pv 0 tot (i64-vec-make tot 0))))
+                               (if (null iv) (eval-big-run pv desc-p o outer inr inner alen nil 0 (i64-vec-make tot 0))
+                                 (eval-argsort-run iv desc-p o outer inr inner alen 0 (i64-vec-make alen 0) (i64-vec-make tot 0))))
+                             (eval-argsort-run (if (f64-vecp pv) pv (pvec->f64-vec pv)) desc-p o outer inr inner alen 0 (i64-vec-make alen 0) (i64-vec-make tot 0)))))
+                 (if (and full (fx<= (pure-buf-len dst) tot)) (eval-i64v->pv out 0 tot (empty-pv "")) (eval-cp-res out o outer inr inner alen 0 dst)))))))
   ;; Binary search bucket index for one scalar x against sorted boundaries bpv (negated float compares match torch NaN semantics).
   (def- eval-bs ((x any) (bpv any) (lo i64) (hi i64) (dt sym) (right-p bool)) -> i64
     (if (fx>= lo hi) lo
@@ -1960,10 +1988,9 @@
         (argsort
          (let* ((ash (k-at shapes 0))
                 (res (sh/shape-reduce ash (k-at attrs 0) nil))
-                ((info any) (if (eq (car res) 'ok) (cdr res) (error (cat "eval-argsort: " (str (cdr res))))))
-                (init (fill-pvec-loop (sh/shape-numel ash) 0 (empty-pv ""))))
+                ((info any) (if (eq (car res) 'ok) (cdr res) (error (cat "eval-argsort: " (str (cdr res)))))))
            (eval-argsort-loop (k-at pvs 0) 0 (k-at info 2) 0 (k-at info 4) (k-at info 3)
-                              (k-at dtypes 0) (k-at attrs 1) init)))
+                              (k-at dtypes 0) (k-at attrs 1) (empty-pv ""))))
         (bucketize
          (eval-bucketize-loop (k-at pvs 0) (k-at pvs 1) 0 (sh/shape-numel (k-at shapes 0))
                               (sh/shape-numel (k-at shapes 1)) (k-at dtypes 0) (k-at attrs 0) (empty-pv "")))
