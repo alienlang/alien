@@ -1,5 +1,6 @@
 ;;; Wave-8J differential, carry-free SWAR, 0-idiv, wrap-free bounds, and O(1)-stack Wasm32 parity test for pdf_filter.
 
+(import deflate :as z)
 (import pdf_filter :as pf)
 (import pdf_obj :as po)
 (import result :as r)
@@ -771,7 +772,28 @@
                        "w10 a85 ws6 mid-stream"))
          ;; Row-0 and row-1 bad PNG filter errors
          (_ (assert-eq (equal (pf/png-unpredict (cat (bytes-byte 0) "abcdefgh" (bytes-byte 9) "abcdefgh") 8 1 8 100)
-                              (r/Err "pdf: unsupported PNG predictor filter")) "w10 png row1 bad filter")))
+                              (r/Err "pdf: unsupported PNG predictor filter")) "w10 png row1 bad filter"))
+         ;; Raw DEFLATE streams ending in NUL/SP/LF/CR must not be truncated by rstrip-len before fallback inflate
+         (raw-nul (z/deflate-compress "testing raw deflate stream for PDF"))
+         (_ (assert-eq (fx= (byte raw-nul (fx- (len raw-nul) 1)) 0) "raw deflate fixture ends in NUL"))
+         (_ (assert-eq (equal (pf/flate-decode raw-nul 100) (r/Ok "testing raw deflate stream for PDF"))
+                       "raw deflate ending in NUL"))
+         (_ (assert-eq (equal (pf/flate-decode (cat raw-nul "\r\n") 100) (r/Ok "testing raw deflate stream for PDF"))
+                       "raw deflate ending in NUL plus CRLF"))
+         (_ (assert-eq (equal (pf/flate-decode (cat raw-nul " ") 100) (r/Ok "testing raw deflate stream for PDF"))
+                       "raw deflate ending in NUL plus space"))
+         (stored-sp (bytes-concat (list (bytes-byte 1) (bytes-byte 6) (bytes-byte 0) (bytes-byte 249) (bytes-byte 255) "hello ")))
+         (stored-nl (bytes-concat (list (bytes-byte 1) (bytes-byte 6) (bytes-byte 0) (bytes-byte 249) (bytes-byte 255) "hello\n")))
+         (stored-cr (bytes-concat (list (bytes-byte 1) (bytes-byte 6) (bytes-byte 0) (bytes-byte 249) (bytes-byte 255) "hello\r")))
+         (_ (assert-eq (equal (pf/flate-decode stored-sp 100) (r/Ok "hello ")) "raw stored block ending in space"))
+         (_ (assert-eq (equal (pf/flate-decode stored-nl 100) (r/Ok "hello\n")) "raw stored block ending in LF"))
+         (_ (assert-eq (equal (pf/flate-decode stored-cr 100) (r/Ok "hello\r")) "raw stored block ending in CR"))
+         (raw-png (z/deflate-compress (cat (bytes-byte 0) "ABC" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1))))
+         (png-p (po/PDict (list (cons "Predictor" (po/PInt 12)) (cons "Columns" (po/PInt 3)))))
+         (_ (assert-eq (equal (pf/decode-chain raw-png (list (cons "FlateDecode" png-p)) 1000) (r/Ok "ABCBCD"))
+                       "decode-chain raw deflate ending in NUL with PNG Up predictor"))
+         (_ (assert-eq (match (pf/flate-decode (cat raw-nul "1234567890") 100) ((r/Err _) t) ((r/Ok _) nil))
+                       "raw deflate with >4 trailing non-ws bytes still rejected")))
     t))
 
 ;; Runs all Wave-10 fast-path boundary, tie-breaking, fallback, and exact-cap regression tests.
