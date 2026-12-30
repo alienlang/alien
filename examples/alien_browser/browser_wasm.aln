@@ -149,7 +149,7 @@
 ;; Convert physical row `r` to CSS pixels at Q4 DPR `dq`.
 (def- row-css ((r i64) (dq i64)) -> i64 (fx/ (fx* r 16) dq))
 
-;; Static status JSON header shared by `browser_os_status_json` and `browser_web_status_json`.
+;; Static status JSON header for `browser_web_status_json` (the OS status reads its counts from the live manifest).
 (def- status-head () -> str
   ",\"version\":\"18.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12")
 
@@ -234,19 +234,148 @@
           ((res/Ok su) (res/Ok (jdone (jkq (jkq (ok-sb) ",\"canonical\":" (u/safeurl-canonical su)) ",\"origin\":" (u/origin-to-str (u/safeurl-origin su)))))))
         out-buf out-cap))))
 
-;; Boot the live 20-domain AlienOS browser manifest in Wasm, perform a DRAIN_SLOT recycle, and report JSON metrics.
+;; Count the untrusted pool-slot domains in manifest domain rows `ds[i..n)`.
+(def- os-pool-slots ((ds any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (os-pool-slots ds (fx+ i 1) n (if (equal (get (at ds i) "role") "untrusted") (fx+ acc 1) acc))))
+
+;; The compact manifest check below mirrors the ceilings and structural rules `os.ref` applies at boot, without importing the kernel that enforces them at runtime.
+;; True when every key in `ks` appears in `allowed`.
+(def- mf-keys-ok? ((ks (list str)) (allowed (list str))) -> bool
+  (or (null ks) (and (not (null (member (car ks) allowed))) (mf-keys-ok? (cdr ks) allowed))))
+
+;; True when `x[i..]` uses only the manifest name bytes `[A-Za-z0-9._-]`.
+(def- mf-name-go? ((x str) (i i64)) -> bool
+  (or (fx>= i (len x))
+      (let ((b (byte x i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 46) (fx= b 95) (fx= b 45))
+             (mf-name-go? x (fx+ i 1))))))
+
+;; True when `x` is a 1..64 byte manifest name.
+(def- mf-name? ((x any)) -> bool (and (stringp x) (fx>= (len x) 1) (fx<= (len x) 64) (mf-name-go? x 0)))
+
+;; Optional bounded counter `k` from row `m`, or -1 when it is present but out of range.
+(def- mf-int ((m any) (k str) (defv i64) (hi i64)) -> i64
+  (let ((x (get-or m k nil))) (cond ((null x) defv) ((and (fixnump x) (fx>= x 0) (fx<= x hi)) x) (t -1))))
+
+;; Build the domain table from rows `rows[i..n)`, or nil on an invalid or duplicate row.
+(def- mf-doms ((rows any) (i i64) (n i64) (acc (map str any))) -> (? (map str any))
+  (if (fx>= i n) acc
+    (let ((r (at rows i)))
+      (if (and (mapp r) (mf-keys-ok? (map-keys r) '("name" "sup" "role")) (mf-name? (get-or r "name" nil))
+               (stringp (get-or r "sup" nil)) (fx<= (len (get r "sup")) 64) (mf-name? (get-or r "role" nil))
+               (not (has acc (get r "name"))))
+        (mf-doms rows (fx+ i 1) n (put acc (get r "name") r)) nil))))
+
+;; True when supervisors lead `name` to `kernel` within `budget` steps, with no cycle or dangling parent.
+(def- mf-sup-chain? ((doms (map str any)) (name str) (budget i64)) -> bool
+  (cond ((equal name "kernel") t)
+        ((fx<= budget 0) nil)
+        (t (let ((d (get-or doms name nil)))
+             (and (mapp d) (not (equal (get d "sup") "")) (has doms (get d "sup"))
+                  (mf-sup-chain? doms (get d "sup") (fx- budget 1)))))))
+
+;; True when every domain in `ks` reaches `kernel`.
+(def- mf-sups? ((ks (list str)) (doms (map str any))) -> bool
+  (or (null ks) (and (mf-sup-chain? doms (car ks) (map-len doms)) (mf-sups? (cdr ks) doms))))
+
+;; True when a path segment is non-empty and is not `.` or `..` (longer dot-only names are valid).
+(def- mf-seg-ok? ((size i64) (dots i64)) -> bool (and (fx> size 0) (or (fx= dots 0) (fx> size 2))))
+
+;; Validate printable ASCII, segment length and depth in `p[i..n)` in one pass.
+(def- mf-canon-go? ((p str) (i i64) (n i64) (depth i64) (size i64) (dots i64)) -> bool
+  (if (fx>= i n) (mf-seg-ok? size dots)
+    (let ((b (byte p i)))
+      (cond ((fx= b 47) (and (fx< depth 32) (mf-seg-ok? size dots) (mf-canon-go? p (fx+ i 1) n (fx+ depth 1) 0 1)))
+            ((and (fx< size 255) (fx>= b 32) (fx<= b 126) (not (fx= b 92)))
+             (mf-canon-go? p (fx+ i 1) n depth (fx+ size 1) (if (and (fx= dots 1) (fx= b 46)) 1 0)))
+            (t nil)))))
+
+;; True for `/` or `/seg(/seg)*` within 1024 bytes and 32 segments, matching the VFS canonical form.
+(def- mf-canon? ((p any)) -> bool
+  (and (stringp p) (fx>= (len p) 1) (fx<= (len p) 1024) (fx= (byte p 0) 47)
+       (or (fx= (len p) 1) (mf-canon-go? p 1 (len p) 1 0 1))))
+
+;; True when `xs[i..n)` names only known domains.
+(def- mf-dsts? ((xs any) (i i64) (n i64) (doms (map str any))) -> bool
+  (or (fx>= i n) (and (stringp (at xs i)) (has doms (at xs i)) (mf-dsts? xs (fx+ i 1) n doms))))
+
+;; Build the object table from rows `rows[i..n)`, or nil on an invalid row or a dangling owner or destination.
+(def- mf-objs ((rows any) (i i64) (n i64) (doms (map str any)) (acc (map str any))) -> (? (map str any))
+  (if (fx>= i n) acc
+    (let* ((r (at rows i)) (dsts (if (mapp r) (get-or r "allowed_dst" (vec)) nil)))
+      (if (and (mapp r) (mf-keys-ok? (map-keys r) '("id" "kind" "name" "owner" "allowed_dst" "max_bytes"))
+               (mf-name? (get-or r "id" nil)) (not (has acc (get r "id")))
+               (not (null (member (get-or r "kind" "") '("vfs" "ipc-chan" "uart" "irq" "sysinfo" "dma" "clock"))))
+               (mf-name? (get-or r "name" nil)) (has doms (get-or r "owner" ""))
+               (vecp dsts) (fx<= (len dsts) 64) (mf-dsts? dsts 0 (len dsts) doms)
+               (fx>= (mf-int r "max_bytes" 4096 4096) 1))
+        (mf-objs rows (fx+ i 1) n doms (put acc (get r "id") r)) nil))))
+
+;; True when default-cap rows `rows[i..n)` reference known domains and objects with rights in 1..255 and a prefix that fits the object kind.
+(def- mf-caps? ((rows any) (i i64) (n i64) (doms (map str any)) (objs (map str any))) -> bool
+  (or (fx>= i n)
+      (let* ((r (at rows i)) (pfx (if (mapp r) (get-or r "prefix" "") nil))
+             (kind (if (and (mapp r) (has objs (get-or r "obj" ""))) (get (get objs (get r "obj")) "kind") "")))
+        (and (mapp r) (mf-keys-ok? (map-keys r) '("obj" "owner" "rights" "prefix"))
+             (has objs (get-or r "obj" "")) (has doms (get-or r "owner" ""))
+             (let ((x (get-or r "rights" nil))) (and (fixnump x) (fx>= x 1) (fx<= x 255)))
+             (stringp pfx) (if (equal kind "vfs") (or (equal pfx "") (mf-canon? pfx)) (equal pfx ""))
+             (mf-caps? rows (fx+ i 1) n doms objs)))))
+
+;; True when `xs[i..n)` holds only canonical non-root immutable prefixes.
+(def- mf-imm? ((xs any) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (mf-canon? (at xs i)) (not (equal (at xs i) "/")) (mf-imm? xs (fx+ i 1) n))))
+
+;; True when a proper ancestor of `p` is itself an initial file, which can't serve as a directory.
+(def- mf-parent-file? ((init (map str any)) (p str) (i i64)) -> bool
+  (let ((sl (bytes-find-byte p i 47)))
+    (and (fx> sl 0) (or (has init (sub p 0 sl)) (mf-parent-file? init p (fx+ sl 1))))))
+
+;; True when initial files `ks` have canonical non-root paths, string contents within the file and total quotas, and no file as a directory.
+(def- mf-files? ((init (map str any)) (ks (list str)) (qfile i64) (qrem i64)) -> bool
+  (or (null ks)
+      (let* ((p (car ks)) (v (get init p)))
+        (and (mf-canon? p) (fx>= (len p) 2) (stringp v) (fx<= (len v) qfile) (fx<= (len v) qrem)
+             (not (mf-parent-file? init p 1)) (mf-files? init (cdr ks) qfile (fx- qrem (len v)))))))
+
+;; Boot-style error for manifest `mf`, or "" when it satisfies the ceilings and structural rules.
+;; The topology must hold 1..64 domains and objects and 1..256 default caps, with unique IDs, a supervision forest rooted at `kernel`, known cap owners and objects, and at least one untrusted pool slot.
+(def- mf-manifest-err ((mf (map str any))) -> str
+  (if (not (mf-keys-ok? (map-keys mf) '("domains" "objects" "default_caps" "immutable_prefixes" "initial_vfs" "framed_ro" "quota_file" "quota_total" "max_files" "restart_budget")))
+    "ERR_ARG: invalid boot id or manifest keys"
+    (let* ((drows (get-or mf "domains" nil)) (orows (get-or mf "objects" nil)) (crows (get-or mf "default_caps" nil))
+           (doms (if (and (vecp drows) (fx>= (len drows) 1) (fx<= (len drows) 64)) (mf-doms drows 0 (len drows) (map)) nil))
+           (objs (if (and (not (null doms)) (vecp orows) (fx>= (len orows) 1) (fx<= (len orows) 64)) (mf-objs orows 0 (len orows) doms (map)) nil))
+           (pools (if (null doms) 0 (os-pool-slots drows 0 (len drows) 0))))
+      (cond
+        ((or (null doms) (null objs) (not (has doms "kernel")) (not (has doms "init"))
+             (not (equal (get (get doms "kernel") "sup") "")) (not (mf-sups? (map-keys doms) doms))
+             (not (vecp crows)) (fx< (len crows) 1) (fx> (len crows) 256)
+             (not (mf-caps? crows 0 (len crows) doms objs)) (fx< pools 1))
+         "ERR_ARG: invalid manifest topology")
+        ((not (let ((x (get-or mf "framed_ro" nil))) (or (eq x t) (null x) (json/json-bool-p x))))
+         "ERR_ARG: manifest framed_ro must be boolean")
+        (t (let* ((qf (mf-int mf "quota_file" 65536 65536)) (qt (mf-int mf "quota_total" 1048576 4194304))
+                  (mfiles (mf-int mf "max_files" 256 256)) (rb (mf-int mf "restart_budget" 8 1000000))
+                  (imm (get-or mf "immutable_prefixes" (vec))) (init (get-or mf "initial_vfs" (map))))
+             (if (and (vecp imm) (fx<= (len imm) 16) (mf-imm? imm 0 (len imm)) (mapp init)
+                      (fx>= qf 0) (fx>= qt 0) (fx>= mfiles 0) (fx>= rb 0) (fx<= (map-len init) mfiles)
+                      (mf-files? init (map-keys init) qf qt))
+               "" "ERR_ARG: invalid manifest VFS or quotas")))))))
+
+;; Report AlienOS status JSON with counts from the live v2 manifest after validating it, without booting a kernel (that pulled the whole `os.ref*` boot and slot-recycle closure into the unified module, while the lazy media profile still performs the live boot and `DRAIN_SLOT` recycle).
+;; The response says so plainly through `status_mode` and `kernel_booted`, and a manifest that breaks a boot ceiling or structural rule returns the boot-style error instead of counts.
 (def browser-os-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0) -1
     (with-arena
-      (res-out
-        (match (osb/browser-os-boot-v2 1 "wasm-playground")
-          ((res/Err e) (res/Err e))
-          ((res/Ok bs0)
-           (match (osb/os-browser-recycle-slot bs0 "tab-0")
-             ((res/Err e) (res/Err e))
-             ((res/Ok bs1)
-              (res/Ok (jdone (jkr (jkr (wp/pjki (jkr (ok-sb) "" (status-head)) ",\"recycled_slot\":\"tab-0\",\"next_nav_id\":" (osb/browserosstate-next-nav-id bs1)) "" (status-tail)) ",\"codecs\":" "[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]")))))))
-        out-buf out-cap))))
+      (let* ((mf (osb/browser-os-manifest-v2)) (err (mf-manifest-err mf)))
+        (if (not (equal err "")) (err-out err out-buf out-cap)
+          (let* ((ds (get mf "domains")) (objs (len (get mf "objects"))))
+            (write-out
+              (jdone (jkr (jkr (wp/pjki (wp/pjki (wp/pjki (wp/pjki (wp/pjki (ok-sb) ",\"version\":\"18.0\",\"domains\":" (len ds)) ",\"objects\":" objs) ",\"objects_v2\":" objs) ",\"caps_v2\":" (len (get mf "default_caps"))) ",\"pool_slots\":" (os-pool-slots ds 0 (len ds) 0))
+                          ",\"status_mode\":\"manifest-only\",\"kernel_booted\":false" (status-tail))
+                       ",\"codecs\":" "[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]"))
+              out-buf out-cap)))))))
 
 ;; Return full-profile runtime capability & security metadata JSON.
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
