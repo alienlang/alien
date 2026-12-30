@@ -11,29 +11,42 @@
 ;;;   - v512_fp8_e4m3_gemm_f32 and v512_fp8_e5m2_gemm_f32: OCP FP8 inputs, with an optional scale per block of K.
 ;;;
 ;;; Dispatch: INT8 uses AVX-512 VNNI and FP8 uses AVX-512F, both checked at run time. Other CPUs, and runs with
-;;; ALIEN_NO_AVX512=1, use SSE2 tiles that return the same bits; only the sign and payload of a NaN can differ.
+;;; ALIEN_NO_AVX512=1, use SSE2 tiles that return the same bits; only the sign and payload of a NaN can differ. There is
+;;; no init call; the runtime CPU probe caches its result in 32 B of .bss. `v512_fp8_isa` reports the path the CPU and environment select.
+;;;
+;;; Floating-point scope: the results below assume the default IEEE-754 state, round-to-nearest-even with FTZ and DAZ
+;;; off. The kernels do not read or change that state, and they never clear the sticky exception flags, so callers must
+;;; not treat flags from arithmetic that C needs as part of the result contract. The spare-lane promise below is the
+;;; exception to that sentence, and the kernels keep it with traps on as well as off.
 ;;;
 ;;; Numerics:
 ;;;   - INT8: VPDPBUSD takes unsigned by signed bytes, so A is stored as a + 128 and the tile subtracts 128 * sum(b) for
 ;;;     its column. All of it is arithmetic modulo 2^32 on a sum that fits, so the result is exact.
-;;;   - FP8: decoding is exact, and so is each f32 product, because the significands have at most four bits. That makes
+;;;   - FP8: decoding is exact. E4M3FN has no infinity, stops at 448.0 and keeps 0x7f and 0xff for NaN, while E5M2
+;;;     stops at 57,344.0 and has the usual infinities and NaNs. Both formats keep subnormals and signed zeros. This file
+;;;     has no encoder, so nothing here saturates an out-of-range value into FP8. Each f32 product is exact too, because
+;;;     the significands have at most four bits. That makes
 ;;;     a fused step equal a multiply and an add. Runs of at most 256 steps sum in f32 and then join an f64 total,
 ;;;     which keeps the error of a result within about 2^-16 of the sum of the magnitudes for every k.
 ;;;   - Scales are multiplied in f64, where the product of two f32 values is exact and cannot leave the range. A pair
 ;;;     such as 2^-80 and 2^80 keeps full accuracy, and 0 * (2^100 * 2^100) is 0, not NaN. Each result rounds to f32
-;;;     once. A zero sum gives +0 whatever the signs of its scales.
+;;;     once, ties to even and subnormals included. A zero total gives +0 whatever the signs of its finite scales, and
+;;;     an infinite total or one past the f32 overflow threshold stores an infinity (values just above FLT_MAX still round to FLT_MAX).
 ;;;   - Tiles are always 6 x 32. Where C has fewer rows or columns left, spare ones repeat rows of the tile and the
 ;;;     first column of the panel, with its scale. Every lane then does arithmetic that C needs anyway, so spare lanes
 ;;;     raise no floating-point exception, even with traps on. No kernel reads workspace bytes that it did not write.
 ;;;
 ;;; Calling convention:
-;;;   - Dimensions and strides count elements and are at most 2^30. ws needs the bytes that the *_ws_len leaf returns;
-;;;     it needs no alignment.
+;;;   - Dimensions and strides count elements and are at most 2^30, and bs has the same bound. ws needs the bytes that
+;;;     the *_ws_len leaf returns. There is no separate cap on the workspace length, since the FP8 kernels need more than
+;;;     2^62 bytes when n and k both reach 2^30. No operand needs any alignment.
 ;;;   - sa has one scale per row of A and sb one per column of B. With bs > 0, FP8 takes sa[i][p / bs] and sb[j][p / bs]
 ;;;     instead, both row-major with ceil(k / bs) columns.
 ;;;   - Every argument is checked first, even when a dimension is 0. A NULL pointer, bad size or short workspace returns
 ;;;     -1 before any write, and so does a C or workspace that overlaps an input or each other. The check covers the
-;;;     whole byte range of an operand, with the gaps between its rows.
+;;;     whole byte range of an operand, with the gaps between its rows, so byte inputs and four-byte scales or outputs
+;;;     compare by address rather than by element. Inputs may share memory with each other. A nonempty range that ends
+;;;     at or past 2^64 counts as wrapping and gets rejected, because its end address would no longer describe it.
 ;;;   - Success returns 0. Empty C stays untouched, and k = 0 stores zeros. Gaps between rows of C are never written.
 
 ;; ---- FP8 decoding ----
@@ -153,10 +166,12 @@
 ;; is wrong. need is the workspace size, or -1 if a dimension is bad. A negative bs means that the call has no scales.
 (def- vf8-check ((m i64) (n i64) (k i64) (a i64) (lda i64) (b i64) (ldb i64) (sa i64) (sb i64) (bs i64) (c i64)
                  (ldc i64) (ws i64) (wl i64) (need i64)) -> i64
+  ;; need comes from a *_ws_len leaf, so this also settles m, n, k and bs before any span or byte length multiplies them.
+  (if (< need 0) (return -1))
   (let* ((an i64 (call-leaf vf8-span m k lda)) (bn i64 (call-leaf vf8-span k n ldb))
          (cn i64 (call-leaf vf8-span m n ldc)) (blocks i64 (if (< bs 0) 0 (call-leaf vf8-blocks k bs)))
          (sn i64 (* (* m blocks) 4)) (tn i64 (* (* n blocks) 4)))
-    (if (or (< (bit-or (bit-or an bn) (bit-or cn need)) 0) (< wl need) (> wl 4611686018427387904)) (return -1))
+    (if (or (< (bit-or (bit-or an bn) cn) 0) (< wl need)) (return -1))
     (if (or (= a 0) (= b 0) (= c 0) (= ws 0)) (return -1))
     (if (and (>= bs 0) (or (= sa 0) (= sb 0))) (return -1))
     (set! cn (* cn 4))
