@@ -521,21 +521,30 @@
            ((res/Err msg) (let ((_s (worker-tell (list p) (WORKER-STOP) t))) (cons ps msg)))
            ((res/Ok _) (worker-spawn (fx+ w 1) nw work me (cons p ps))))))))
 
-  ;; Monitor each of ps once more, and add it to due, which has one entry for each down notice that is to come.
-  (def- worker-watch ((ps (list (pid i64))) (due (list (pid i64)))) -> (list (pid i64)) (!actors !try)
-    (if (null ps)
-      due
-      (worker-watch (cdr ps)
-        (if (res/ok-p (res/from-try (xa-try (lambda () -> bool (let ((_m (monitor (car ps)))) t))))) (cons (car ps) due) due))))
+  ;; Monitor each of ps once more. Returns due with one more entry for each down notice that is to come, and ok: nil when a monitor failed.
+  (def- worker-watch ((ps (list (pid i64))) (due (list (pid i64))) (ok bool)) -> (pair (list (pid i64)) bool) (!actors !try)
+    (cond
+      ((null ps) (cons due ok))
+      ((res/ok-p (res/from-try (xa-try (lambda () -> bool (let ((_m (monitor (car ps)))) t)))))
+       (worker-watch (cdr ps) (cons (car ps) due) ok))
+      (t (worker-watch (cdr ps) due nil))))
 
   ;; Wait for the reply of the worker p, or for its end without one. A notice can get lost when memory runs short, so after wait ms
-  ;; of silence p is monitored once more, and wait doubles. Returns due, whether the end of p is shown, and the reply or an error.
-  (def- (worker-await a) ((p (pid i64)) (due (list (pid i64))) (wait i64)) -> (tuple (list (pid i64)) bool (res/Result a s/DwErr)) (!actors !try)
+  ;; of silence p is monitored once more, and wait doubles. A live worker is waited for as long as it takes. tries is what is left of
+  ;; the monitors that may fail: without one, nothing may ever come. Returns due, whether the end of p is shown, and the reply or an
+  ;; error.
+  (def- (worker-await a) ((p (pid i64)) (due (list (pid i64))) (wait i64) (tries i64))
+                         -> (tuple (list (pid i64)) bool (res/Result a s/DwErr)) (!actors !try)
     (recv-match
       ((WorkerMsg q r) :when (equal q p) (vec due nil r))
       ((list 'down q _) :when (and (pidp q) (equal q p))
        (vec (pid-remove-one p due) t (res/Err (s/DwErrIo "stream worker exited abnormally"))))
-      ((:after wait) (worker-await p (worker-watch (list p) due) (fx* wait 2)))))
+      ((:after wait)
+       (let ((w (worker-watch (list p) due t)))
+         (cond
+           ((cdr w) (worker-await p (car w) (fx* wait 2) tries))
+           ((fx<= tries 1) (vec (car w) nil (res/Err (s/DwErrIo "stream worker can't be monitored"))))
+           (t (worker-await p (car w) 200 (fx- tries 1))))))))
 
   ;; Ask the workers ps for their replies and add them up (acc = nil: none yet). ahead are those that are not asked yet: with each
   ;; reply one more is asked, so only two are on their way. Returns the workers whose end is not shown, due, and the sum or the first
@@ -548,7 +557,7 @@
       ((not (worker-tell (if (null ahead) nil (list (car ahead))) (WORKER-SEND) t))
        (vec live due (res/Err (s/DwErrIo "stream worker can't be asked for its reply"))))
       (t
-       (let* ((x (worker-await (car ps) due 200))
+       (let* ((x (worker-await (car ps) due 200 16))
               (live1 (if (at x 1) (pid-remove-one (car ps) live) live)))
          (match (at x 2)
            ((res/Err e) (vec live1 (at x 0) (res/Err e)))
@@ -556,8 +565,8 @@
             (worker-collect (cdr ps) (if (null ahead) nil (cdr ahead)) live1 (at x 0) (if (null acc) v (funcall add acc v)) add)))))))
 
   ;; Wait until the end of all workers live is shown, and drop what the workers all send. After wait ms of silence those in live are
-  ;; told to stop and monitored once more, and wait doubles. tries is what is left of the receives that may raise and the words to stop
-  ;; that can't be sent. nil: the end of a worker is not shown.
+  ;; told to stop and monitored once more, and wait doubles. tries is what is left of the receives that may raise and of the rounds in
+  ;; which a word to stop can't be sent or a monitor fails. nil: the end of a worker is not shown.
   (def- (worker-end a) ((me (pid (WorkerMsg a))) (all (list (pid i64))) (live (list (pid i64))) (due (list (pid i64))) (wait i64) (tries i64))
                        -> bool (!actors !try)
     (cond
@@ -568,22 +577,25 @@
                 (xa-try (lambda () -> (tuple (list (pid i64)) (list (pid i64)) i64 bool)
                           (recv-match
                             ((WorkerMsg q _) :when (pid-in-list-p q all) (vec live due wait t))
-                            ((list 'down q _) :when (and (pidp q) (pid-in-list-p q due))
+                            ((list 'down q _) :when (and (pidp q) (pid-in-list-p q all))
                              (vec (pid-remove-one q live) (pid-remove-one q due) wait t))
                             ((:after wait)
-                             (let ((told (worker-tell live (WORKER-STOP) t)))
-                               (vec live (worker-watch live due) (if told (fx* wait 2) 200) told)))))))
+                             (let* ((told (worker-tell live (WORKER-STOP) t))
+                                    (w (worker-watch live due t))
+                                    (ok (and told (cdr w))))
+                               (vec live (car w) (if ok (fx* wait 2) 200) ok)))))))
          ((res/Ok x) (worker-end me all (at x 0) (at x 1) (at x 2) (if (at x 3) tries (fx- tries 1))))
          ((res/Err _) (worker-end me all live due wait (fx- tries 1)))))))
 
   ;; All have ended, so what they sent is in the mailbox. Of the notices in due only those of a second look can still be on their way:
-  ;; they are taken as they come, and after rounds times 200 ms of silence the rest counts as lost. Returns t.
+  ;; they are taken as they come, and after rounds times 200 ms of silence the rest counts as lost. Every notice of a worker is
+  ;; dropped, also one that due has no entry for, as after a raise that lost count. Returns t.
   (def- (worker-drain a) ((me (pid (WorkerMsg a))) (all (list (pid i64))) (due (list (pid i64))) (rounds i64)) -> bool (!actors !try)
     (match (res/from-try
              (xa-try (lambda () -> (tuple (list (pid i64)) i64 bool)
                        (recv-match
                          ((WorkerMsg q _) :when (pid-in-list-p q all) (vec due rounds nil))
-                         ((list 'down q _) :when (and (pidp q) (pid-in-list-p q due)) (vec (pid-remove-one q due) rounds nil))
+                         ((list 'down q _) :when (and (pidp q) (pid-in-list-p q all)) (vec (pid-remove-one q due) rounds nil))
                          ((:after (if (null due) 0 200)) (vec due (fx- rounds 1) (null due)))))))
       ((res/Ok x) (if (or (at x 2) (fx<= (at x 1) 0)) t (worker-drain me all (at x 0) (at x 1))))
       ((res/Err _) (if (fx<= rounds 1) t (worker-drain me all due (fx- rounds 1))))))
