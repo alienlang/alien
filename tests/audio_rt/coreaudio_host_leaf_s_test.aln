@@ -4,6 +4,7 @@
 ;;; the generated CoreAudio header and <AudioToolbox/AudioToolbox.h>.
 
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import str :as s)
 (import bridges.leaf_abi_build :as probe)
 (import bridges.leaf_suite_helpers :only (map-l plant! cmd-must alien-s-cmd minos host-target each))
@@ -127,7 +128,7 @@
 ;; Compile the contract file against the generated header, the leaf header in dir and an SDK. The
 ;; leaf header in dir comes first, so a planted one wins over the host copy beside the generated header.
 (def- contract-cmd ((c Suite) (cc (list str)) (dir str) (sdk (list str))) -> (list str)
-  (append cc (append (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir "-I" (suite-tmp c))
+  (append cc (append (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" (in-tmp c "include-relative") "-I" dir "-I" (suite-tmp c))
                      (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt") (in-tmp c "src/contract.c"))))))
 
 ;; Mutated SDK aliases must fail the same contract.c, even when SDK prototypes use the aliases too.
@@ -289,6 +290,7 @@
        (if-some (cc (sh/which "cc"))
          (sh/with-temp-dir "adsp-coreaudio-host"
            (lambda ((tmp str)) -> i64
+             (stage-adsp-abi-header root tmp)
              (let* ((c (make-suite root tmp cc host)) (text (read-file (module-path c "host"))))
                (check-objects c text)
                (check-contract c text)

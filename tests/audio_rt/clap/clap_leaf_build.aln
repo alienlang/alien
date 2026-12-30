@@ -54,13 +54,13 @@
   ;; Compile the header's `_WIN32` copies as they are, dropping `static inline` for the leaf symbol names.
   (def copies-job ((cc str) (inc str) (out str)) -> SubJob
     (job (cat "compile _WIN32 header copies " out)
-         (c-cmd cc (list "-O2" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline=" (cat "-I" inc)
-                         "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out)) nil))
+         (c-cmd cc (list "-O2" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1" "-Dstatic=" "-Dinline=" (cat "-I" (sh/dirname out) "/include-relative")
+                         (cat "-I" inc) (cat "-I" (sh/dirname out)) "-include" "clap/adsp_clap_adapter.h" "-x" "c" "-c" "/dev/null" "-o" out)) nil))
 
   ;; The generated leaf header must compile as strict C11 beside the public one, as the adapter includes them.
   (def header-job ((cc str) (inc str) (dir str)) -> SubJob
     (job "compile generated header"
-         (c-cmd cc (list (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h" "-include" "clap/adsp_clap_adapter.h"
+         (c-cmd cc (list (cat "-I" dir "/include-relative") (cat "-I" inc) (cat "-I" dir) "-include" "adsp_clap_leaf_s.h" "-include" "clap/adsp_clap_adapter.h"
                          "-fsyntax-only" "-x" "c" "/dev/null")) nil))
 
   ;; Link the driver with one form of the leaves, bringing the plugin module only for a Typed Alien-S object.
@@ -77,8 +77,9 @@
           (t (macro-text (cdr lines) prefix))))
 
   ;; The extension names the public header defines, in leaf id order, or nil when one is missing.
-  (def header-names ((cc str) (root str)) -> (list str) (!io !exec)
-    (let* ((r (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" (cat "-I" (sh/path-join root "ext/audio_rt"))
+  (def header-names ((cc str) (root str) (dir str)) -> (list str) (!io !exec)
+    (let* ((r (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" (cat "-I" dir "/include-relative") (cat "-I" dir)
+                                 (cat "-I" (sh/path-join root "ext/audio_rt"))
                                  "-include" "clap/adsp_clap_adapter.h" "-x" "c" "/dev/null") ""))
            (lines (s/split-lines (at r 1)))
            (names (map-l (lambda ((n str)) -> str (macro-text lines (cat "#define CLAP_EXT_" n " \"")))

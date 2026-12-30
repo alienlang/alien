@@ -293,7 +293,7 @@
          (compile-checked (core-root c) tgt (core-src c (core-leaf-file c)) (sh/path-join dir "leaf.o")
                           (core-leaf-flags c)
                           (append (minos tgt) (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h"))))
-         (run-ok (append (list (core-cc c) (cat "-I" dir)) (core-flags c)
+         (run-ok (append (list (core-cc c) (cat "-I" (core-dir c) "/include-relative") (cat "-I" dir)) (core-flags c)
                          (list "-Werror" "-c" (core-src c ".c") "-o" (sh/path-join dir "shell.o"))))
          (check-header-contract c dir (header-contract-src) clang-tgt))))
 

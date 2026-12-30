@@ -5,7 +5,7 @@
 
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool))
+  (import audio_rt_host_helpers :only (find-tool stage-adsp-abi-header))
   (import plugin_shim.native_checks :as native)
 
   ;; Check whether `nm -u` output contains any forbidden RT/ObjC/heap/lock/atomic-libcall symbol.
@@ -36,6 +36,7 @@
     (if-some (xc (find-tool "xcrun"))
       (sh/with-temp-dir "adsp-auv3-objc-probe"
         (lambda ((tmp str)) -> i64
+          (stage-adsp-abi-header root tmp)
           (let* ((leaf (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
                                           "--target" "aarch64-apple-darwin" "--minos" "14.0" "--hidden"
                                           "--emit-header" (sh/path-join tmp "adsp_auv3_objc_leaf_s.h")
@@ -43,7 +44,7 @@
                                           "--out-obj" (sh/path-join tmp "adsp_auv3_objc_leaf_s.o")) ""))
                  (r (if (fx= (at leaf 0) 0)
                       (sh/exec-cmd (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                                         (cat "-I" tmp) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                         (cat "-I" tmp "/include-relative") (cat "-I" tmp) (cat "-I" (sh/path-join root "ext/audio_rt"))
                                          (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")) "")
                       leaf)))
             (if (fx= (at r 0) 0)

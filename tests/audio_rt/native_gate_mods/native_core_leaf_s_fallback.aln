@@ -22,7 +22,7 @@
   ;; Build the real gate once for the Windows inline-header parity driver.
   (def compile-fallback ((cc str) (root str) (dir str)) -> bool (!io !fs !exec)
     (write-file (cat dir "/windows.h") (os-header))
-    (ok "compile Windows gate" (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32" "-I" dir
+    (ok "compile Windows gate" (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32" "-I" (cat dir "/include-relative") "-I" dir
       "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c") "-o" (cat dir "/fallback_gate.o"))))
 
   ;; Exercise missing public definitions and weakened atomics independently.
@@ -40,10 +40,10 @@
   (def- command ((cc str) (root str) (dir str) (src str)) -> (list str)
     (list "sh" "-c"
       (cat "set -eu; cc=$1; root=$2; dir=$3; src=$4; "
-           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir\" -I\"$root/ext/audio_rt/native\" -S -emit-llvm \"$src\" -o \"$dir/fallback.ll\" || exit 1; "
+           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir/include-relative\" -I\"$dir\" -I\"$root/ext/audio_rt/native\" -S -emit-llvm \"$src\" -o \"$dir/fallback.ll\" || exit 1; "
            "for pair in 'adsp_producer_gate_init store.atomic monotonic' 'adsp_producer_try_enter cmpxchg acquire' 'adsp_producer_leave atomicrmw release' 'adsp_producer_resume atomicrmw release'; do "
            "set -- $pair; awk -v f=\"$1\" '/^define /{on=index($0,\"@\" f \"(\")>0} on{print} /^}/{on=0}' \"$dir/fallback.ll\" | grep -Eq \"$2.* $3([, ]|$)\" || { echo \"missing $3 $2 in $1\" >&2; exit 1; }; done; "
-           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir\" -I\"$root/ext/audio_rt/native\" \"$src\" \"$dir/gate_driver.o\" -o \"$dir/fallback\" || exit 1; "
+           "\"$cc\" -std=c11 -O2 -Wall -Wextra -Werror -D_WIN32 -DADSP_WIN32_INLINE_LEAVES -I\"$dir/include-relative\" -I\"$dir\" -I\"$root/ext/audio_rt/native\" \"$src\" \"$dir/gate_driver.o\" -o \"$dir/fallback\" || exit 1; "
            "\"$dir/fallback\" || exit 1")
       "_" cc root dir src))
 

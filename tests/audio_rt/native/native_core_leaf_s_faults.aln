@@ -54,7 +54,7 @@
   (def wrapper-job ((cc str) (root str) (dir str) (tag str) (srcs (list str)) (expected str)) -> DriverJob
     (vec cc tag
          (append (list "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                       (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native")))
+                       (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native")))
                  (append srcs (list (sh/path-join dir "wrap_driver.o") (sh/path-join dir "native_host.o") "-pthread" "-lm")))
          expected))
 

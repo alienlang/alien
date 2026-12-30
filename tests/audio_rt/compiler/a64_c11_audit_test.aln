@@ -20,7 +20,7 @@
 
 ;; Entry point: test CLI `a64` bundle + 5-triple Clang C11 section 6.5 positive and negative audits.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi.h"))
+  (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi_gen.aln"))
          (inc-dir (sh/path-join root "ext/audio_rt")))
     (sh/with-temp-dir "adsp-c11-a64-audit"
       (lambda ((tmp str)) -> i64

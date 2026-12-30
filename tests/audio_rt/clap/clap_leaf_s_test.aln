@@ -6,7 +6,7 @@
 ;; Facade: leaf builds and header probes live in clap_leaf_build.aln and planted faults in clap_leaf_faults.aln.
 
 (import sh :as sh)
-(import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
 (import bridges.leaf_suite_helpers :only (host-target))
 (import audio_rt_pool_helpers :only (job pool-run))
 (import clap.clap_leaf_build :only (copies-job driver-job header-job header-names jobs-ok leaf-job link-job no-und plugin-leaf-job run-driver-result))
@@ -14,11 +14,12 @@
 
 ;; Compile both architectures, run the driver on the object and on the header copies, then the faults.
 (def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (stage-adsp-abi-header root dir)
   (let* ((src-p (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln"))
          (inc (sh/path-join root "ext/audio_rt"))
          (host (sh/path-join dir "clap_host.o")) (x64 (sh/path-join dir "clap_x64.o"))
          (a64 (sh/path-join dir "clap_a64.o")) (win (sh/path-join dir "clap_win32.o"))
-         (nm (find-tool "nm")) (names (header-names cc root)))
+         (nm (find-tool "nm")) (names (header-names cc root dir)))
     (if (and (not (null names))
              (jobs-ok (list (leaf-job root src-p host tgt (sh/path-join dir "adsp_clap_leaf_s.h"))
                             (leaf-job root src-p x64 "x86-64-linux" "")

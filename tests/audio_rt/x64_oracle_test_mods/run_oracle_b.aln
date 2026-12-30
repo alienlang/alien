@@ -83,7 +83,7 @@
     (vec tag
          (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
                "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
-               (cat "-I" root "/ext/audio_rt") (cat dir "/" tag ".c") "-o" (cat dir "/" tag ".o"))
+               (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" root "/ext/audio_rt") (cat dir "/" tag ".c") "-o" (cat dir "/" tag ".o"))
          nil nil nil))
 
   ;; Report every pooled RNN compile failure with the serial message, or "" when every compile passed.
@@ -191,14 +191,14 @@
                      (cbq-o (cat dir "/cbq.o"))
                      (_ (write-file cbq-c (match (c11/emit-c11 p-cbq) ((res/Ok x) x) ((res/Err m) (error m)))))
                      (r-cbq (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
-                                               (cat "-I" root "/ext/audio_rt") cbq-c "-o" cbq-o) ""))
+                                               (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" root "/ext/audio_rt") cbq-c "-o" cbq-o) ""))
                      (drv-objs (build-x64-driver p-bq p-ops p-go dir root))
                      (drv-bin (cat dir "/oracle_bin"))
                      (r-lnk (if (null drv-objs)
                               (vec -1 "" "Alien driver build failed")
                               (sh/exec-cmd
                                 (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIE" "-pie"
-                                              (cat "-I" root "/ext/audio_rt"))
+                                              (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" root "/ext/audio_rt"))
                                         direct-objs (list o-wrap (cat dir "/gm_c11.o") cbq-o)
                                         drv-objs o-p2 o-race o-rnn (list "-lpthread" "-lm" "-o" drv-bin)) ""))))
                 (cond

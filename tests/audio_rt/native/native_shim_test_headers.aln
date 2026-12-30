@@ -9,7 +9,7 @@
   ;; data can be checked against the offsets and signatures used by Alien FFI.
   (def- header-flags ((root str) (tmp str)) -> (list str)
     (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_POSIX_C_SOURCE=200809L"
-          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android")
+          (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android")
           "-include" "pthread.h" "-include" "apple/adsp_coreaudio_duplex.h"
           "-include" "android/adsp_aaudio_duplex.h" "-include" "native/adsp_fifo.h"
           "-include" "native/adsp_swap_rack.h" "-include" "audio_test_cb_s.h"))

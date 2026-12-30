@@ -71,7 +71,7 @@
   ;; Compile one caller stub per gate entry and require its only undefined symbol to be `old`.
   (def- check-gate-link-one ((cc str) (root str) (dir str) (old str) (new str)) -> bool !exec
     (let* ((obj (sh/path-join dir (cat "rack-link-" new ".o")))
-           (r (sh/exec-cmd (list cc (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+           (r (sh/exec-cmd (list cc (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
                                  "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")
                                  "-include" "adsp_native_core_leaf_s.h"
                                  "-x" "c" "-c" "-" "-o" obj)
@@ -97,7 +97,7 @@
   ;; Check the gate renames against the real headers: macro map plus one compiled caller per
   ;; gate entry whose only undefined symbol must be the source symbol, under this `cc`.
   (def- check-gate-links ((cc str) (root str) (dir str)) -> bool (!exec)
-    (let* ((flags (list (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+    (let* ((flags (list (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
                         "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")
                         "-include" "adsp_native_core_leaf_s.h"))
            (defines (layout/read-defines cc "/dev/null" "" flags)))
@@ -224,7 +224,7 @@
   ;; Compile the probe of `names` against the real headers with extra `flags`. Returns (exit stdout stderr).
   (def- probe ((cc str) (flags (list str)) (root str) (dir str) (obj str) (names (list str))) -> (tuple i64 str str) !exec
     (sh/exec-cmd
-      (append (list "env" "LC_ALL=C" cc "-g" "-fno-eliminate-unused-debug-types" (cat "-I" dir)
+      (append (list "env" "LC_ALL=C" cc "-g" "-fno-eliminate-unused-debug-types" (cat "-I" dir "/include-relative") (cat "-I" dir)
                     "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h") "-include" "adsp_native_leaf_s.h"
                     "-include" "adsp_native_core_leaf_s.h" "-include" "stdlib.h" "-include" "string.h")
               (append flags (list "-x" "c" "-c" "-" "-o" obj)))

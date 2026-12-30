@@ -63,7 +63,7 @@
   (def- san-kernel-spec ((clang str) (root str) (dir str) (tag str) (flags (list str)) (k str) (i i64)) -> SubJob !exec
     (vec k
          (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
-                       "-fno-math-errno" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
+                       "-fno-math-errno" (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                  (append flags (list "-c" (sh/path-join dir (cat k ".c")) "-o"
                                      (sh/path-join dir (cat tag "_k" (str i) ".o")))))
          nil nil nil))
@@ -100,7 +100,7 @@
   ;; Build a separate sanitized artifact from C sources and check its complete bit-exact trace.
   (def run-x64-sanitized ((clang str) (root str) (dir str) (tag str) (flags (list str)) (expected (list str)))
       -> str (!io !fs-ro !exec !actors !try)
-    (let* ((extra (append (list "-fno-math-errno" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)) flags))
+    (let* ((extra (append (list "-fno-math-errno" (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)) flags))
            (ks (oracle-kernels))
            (rs (pool-results (san-kernel-specs clang root dir tag flags ks 0)))
            (kerr (first-failed-link-err rs)))

@@ -3,7 +3,7 @@
   (export check-auv3-dwarf check-auv3-matrix check-lifecycle-declarations)
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (check-clang-layouts clang-header-type shim-common-layout-pins))
+  (import audio_rt_host_helpers :only (check-clang-layouts clang-header-type shim-common-layout-pins stage-adsp-abi-header adsp-abi-includes))
   (import bridges.c_header_layout :as dwarf)
   (import bridges.leaf_suite_helpers :only (each cmd-must plant!))
   (import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
@@ -36,9 +36,10 @@
 
   ;; GCC and Clang retain all header records in the ELF debug object; read back every field without an SDK.
   (def check-auv3-dwarf ((root str) (dir str) (cc str)) -> bool !exec
+    (stage-adsp-abi-header root dir)
     (let* ((object (dwarf/compile-object cc "/dev/null" (sh/path-join dir "auv3-decls.o")
-                                    (list "-std=c11" "-x" "c" "-fno-eliminate-unused-debug-types"
-                                          "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))))
+                                    (append (adsp-abi-includes dir) (list "-std=c11" "-x" "c" "-fno-eliminate-unused-debug-types"
+                                          "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h")))))
            (data (dwarf/read-layouts object)))
       (each (lambda ((row (list any))) -> bool
               (let ((name (car row)))
@@ -67,8 +68,9 @@
   ;; Clang checks the two headers in one translation unit. A wrong pointee, qualifier, arity,
   ;; return type or C++ linkage fails here, not just in an ABI-width comparison.
   (def check-lifecycle-declarations ((cc str) (dir str) (root str) (flags (list str))) -> bool !exec
-    (let* ((emitted (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h"))
-           (cc-argv (append (list cc "-Wall" "-Wextra" "-Werror") flags))
+    (let* ((includes (stage-adsp-abi-header root dir))
+           (emitted (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h"))
+           (cc-argv (append (cons cc includes) (list "-Wall" "-Wextra" "-Werror") flags))
            (decls (cmd-must "Preprocess emitted AUv3 lifecycle declarations: "
                     (append cc-argv (list "-E" "-P" "-include" emitted "/dev/null")))))
       (cmd-must "Public and emitted AUv3 lifecycle declarations disagree: "
@@ -113,7 +115,7 @@
       (write-file path (plant! "AUv3 enter visibility" (read-file header) " __attribute__((visibility(\"hidden\")))" ""))
       (let ((lines (s/split-lines (cmd-must "AUv3 visibility mutant must parse: "
                      (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-nostdlibinc" "-x" "c"
-                           "-I" apple "-include" path "-fsyntax-only" "-Xclang" "-ast-dump"
+                           "-I" (sh/path-join dir "include-relative") "-I" dir "-I" apple "-include" path "-fsyntax-only" "-Xclang" "-ast-dump"
                            "-Xclang" "-ast-dump-filter=adsp_auv3_enter" "/dev/null")))))
         (if (and (enter-type-ok? lines) (not (hidden-enter? lines)))
           (progn (print "[OK] AUv3 header mutant missing adsp_auv3_enter visibility: expected Hidden") t)
@@ -124,7 +126,7 @@
     (let* ((lang (if (equal std "c11") "c" "c++"))
            (where (cat target " " std (if rt-only " RT-only" " full")))
            (flags (list (cat "--target=" target) (cat "-std=" std) "-ffreestanding" "-nostdlibinc" "-x" lang))
-           (prefix (append (cons cc flags)
+           (prefix (append (cons cc flags) (adsp-abi-includes dir)
                      (if rt-only (list "-DADSP_AUV3_RENDER_ONLY=1") nil)
                      (list "-Wall" "-Wextra" "-Werror" "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))))
            (dump (cmd-must (cat "AUv3 layout " where ": ")
@@ -150,6 +152,7 @@
 
   ;; All five 64-bit ABIs, each in C11, C++11 and C++17 with and without RT-only declarations.
   (def check-auv3-matrix ((root str) (dir str) (clang str)) -> bool (!io !fs !fs-ro !exec)
+    (stage-adsp-abi-header root dir)
     (and (each (lambda ((targets (pair str str))) -> bool
                  (cmd-must "AUv3 cross-target declaration build: "
                    (lifecycle-argv root (car targets) (lifecycle-source root) (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.o")

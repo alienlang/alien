@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Generate the public C11 and C++17 AAudio duplex ABI beside the generated adsp_aaudio.h.
 ;;; Run from the repository root with build/alien-run ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln
-;;; <out>/android/adsp_aaudio_duplex.h. Compile with -Iext/audio_rt -I<out> -I<out>/android.
+;;; <out>/android/adsp_aaudio_duplex.h. Generate the shared ABI with ext/audio_rt/adsp_abi_gen.aln <out>.
+;;; Compile with -I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android (anchor first).
 ;;; The 64-bit pins come from the original C ABI. adsp_aaudio_duplex.c and aaudio_duplex_leaf_s_test
 ;;; also cross-check the layout against adsp_aaudio_duplex_leaf_s.als.
 

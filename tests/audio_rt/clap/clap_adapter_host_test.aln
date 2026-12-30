@@ -6,7 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
 (import bridges.clap_host_layout :only (check-clap-layout))
 (import clap.clap_adapter_build :only (adapter-command adapter-source))
 (import clap.clap_adapter_faults :only (faults abi-faults plant-fault))
@@ -77,13 +77,13 @@
 ;; The adapter's own directory stays on the include path for the private fault copies.
 (def- adapter-job ((cc str) (root str) (dir str) (adapter str) (obj str)) -> Job
   (cons (cat "compile adapter " adapter)
-        (c-cmd cc (list "-O2" "-g" "-fno-eliminate-unused-debug-types" "-I" (sh/path-join root "ext/audio_rt/clap")
-                        "-I" dir "-c" adapter "-o" obj))))
+        (c-cmd cc (list "-O2" "-g" "-fno-eliminate-unused-debug-types" "-I" (sh/path-join dir "include-relative")
+                        "-I" (sh/path-join root "ext/audio_rt/clap") "-I" dir "-c" adapter "-o" obj))))
 
 ;; Link the same object whose layout was checked, or a compiled private fault copy.
 (def- link-job ((cc str) (root str) (dir str) (obj str) (policy str) (bin str)) -> Job
   (cons (cat "link host " bin)
-        (append (list cc "-I" dir obj policy (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
+        (append (list cc "-I" (sh/path-join dir "include-relative") "-I" dir obj policy (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
                 (in-dir dir (list "host.o" "slot.o" "adsp_native_leaf_s.o" "adsp_native_core_leaf_s.o"
                                   "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"))
                 (list "-lm" "-pthread" "-o" bin))))
@@ -178,7 +178,7 @@
       (and (sh/mkdir-p out) (all-ok jobs)
         (all-ok (map-l (lambda ((mode str)) -> Job
           (cons (cat "link MinGW " mode)
-            (c-cmd cc (append (list "-O2" "-I" out)
+            (c-cmd cc (append (list "-O2" "-I" (sh/path-join dir "include-relative") "-I" out "-I" dir)
               (if (equal mode "coff") (list "-DADSP_USE_WIN64_COFF_OBJ") nil)
               (list adapter (sh/path-join root "ext/audio_rt/native/adsp_gate.c") policy)
               (in-dir out (append (if (equal mode "coff") (list "adsp_native_core_leaf_s.o") nil)
@@ -191,6 +191,7 @@
 
 ;; Check ABI layout before running any host callback, then test the exact object that was checked.
 (def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (stage-adsp-abi-header root dir)
   (let ((adapter (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c"))
         (obj (sh/path-join dir "adapter.o")) (bin (sh/path-join dir "host"))
         (policy (sh/path-join dir "policy.o")))

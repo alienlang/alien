@@ -2,6 +2,7 @@
 
 (module windows.wasapi_build
   (import sh :as sh)
+  (import audio_rt_host_helpers :only (stage-adsp-abi-header))
   (import str :as s)
   (import windows.wasapi_abi :as abi)
   (import audio_rt_host_helpers :only (find-tool))
@@ -90,7 +91,7 @@
   ;; Compile the C shim to `obj`. `shim` may be a private copy, whose own folder supplies its header.
   (def compile-shim ((root str) (dir str) (cc str) (shim str) (obj str) (flags (list str))) -> str !exec
     (must (cat "compile " obj)
-          (c-cmd cc (append (list "-O2" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))) flags
+          (c-cmd cc (append (list "-O2" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))) flags
                             (list "-c" shim "-o" obj)))))
 
   ;; Link the driver with a shim object and `leaf` ("" for the C copies), run it, and return the trace.
@@ -125,7 +126,7 @@
 
   ;; MinGW command that links the two C files, the FIFO and `extra` into `w`/`dll`.
   (def dll-command ((root str) (cc str) (w str) (extra (list str)) (dll str)) -> (list str)
-    (c-cmd cc (append (list "-shared" "-O2" (cat "-I" w) (cat "-I" (sh/path-join root "ext/audio_rt")))
+    (c-cmd cc (append (list "-shared" "-O2" (cat "-I" w "/include-relative") (cat "-I" w) (cat "-I" (sh/path-join root "ext/audio_rt")))
                       (in-dir (sh/path-join root "ext/audio_rt")
                               (list "windows/adsp_wasapi.c" "native/adsp_gate.c"))
                       (cons (sh/path-join w "fifo.o") extra) (list "-o" (sh/path-join w dll)))))
@@ -141,11 +142,11 @@
                 (vec (leaf-src) "wasapi" "adsp_wasapi_leaf_s.h"))))
 
   ;; Clang parses the public C header on the same target as the C shim.
-  (def- check-public-abi ((root str) (clang (list str))) -> bool (!io !fs-ro !exec)
-    (let* ((src (abi/driver-signatures root)) (drift (abi/check-driver-abi root clang src))
+  (def- check-public-abi ((root str) (dir str) (clang (list str))) -> bool (!io !fs-ro !exec)
+    (let* ((src (abi/driver-signatures root)) (drift (abi/check-driver-abi root dir clang src))
            (fault (plant! "[FAIL] WASAPI driver prototype fault anchor" src "(sr u32)) -> i32" "(sr i32)) -> i32")))
       (if (not (equal drift "")) (error (cat "[FAIL] WASAPI public ABI: " drift)) nil)
-      (if (not (s/contains (abi/check-driver-abi root clang fault) "WASAPI driver prototype adsp_wasapi_start"))
+      (if (not (s/contains (abi/check-driver-abi root dir clang fault) "WASAPI driver prototype adsp_wasapi_start"))
         (error "[FAIL] WASAPI ABI: a public prototype drift went unnoticed") nil)
       (print "[OK] WASAPI public C prototypes match the Alien driver (1 prototype fault killed)")
       t))
@@ -156,18 +157,20 @@
       (let* ((w (sh/path-join dir "win"))
              (link (lambda ((extra (list str)) (dll str)) -> (list str) (dll-command root cc w extra dll))))
         (sh/mkdir-p w)
+        (stage-adsp-abi-header root w)
         (build-leaves root w "x86-64-windows")
         (let ((r (abi/compile-abi root w (list cc) (read-file (sh/path-join root (leaf-src))))))
           (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI MinGW ABI: " (at r 2))) nil))
         (if-some (clang (find-tool "clang"))
           (let* ((target "--target=x86_64-w64-windows-gnu") (shim (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c"))
                  (obj (sh/path-join w "clang-shim.obj"))
-                 (r (abi/compile-abi root w (list clang target) (read-file (sh/path-join root (leaf-src))))))
+                 ;; Use Clang's target-width integer declarations, not a hosted Linux stdint.h on an LLP64 target.
+                 (r (abi/compile-abi root w (list clang target "-ffreestanding") (read-file (sh/path-join root (leaf-src))))))
             (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI Clang Win64 ABI: " (at r 2))) nil)
-            (check-public-abi root (list clang target))
-            (compile-shim root w clang shim obj (list target "-DADSP_USE_WIN64_COFF_OBJ"))
+            (check-public-abi root dir (list clang target "-ffreestanding"))
+            (compile-shim root w clang shim obj (list target "-ffreestanding" "-DADSP_USE_WIN64_COFF_OBJ"))
             (if (not (fx= (u16 (read-file obj) 0) 34404)) (error "[FAIL] Clang shim is not x86-64 COFF") nil)
-            (compile-shim root w clang shim obj (list target))
+            (compile-shim root w clang shim obj (list target "-ffreestanding"))
             (print "[OK] WASAPI Clang Win64 compiles the COFF-leaf adapter and the standalone C path"))
           (print "[SKIP] WASAPI Clang Win64 compile: clang not found"))
         (let* ((some (list "-DADSP_USE_WIN64_COFF_OBJ" (sh/path-join w "native.o") (sh/path-join w "core.o")))

@@ -2,6 +2,7 @@
 ;;; Verify production objects on both Linux targets, then run parity and isolated semantic mutations.
 ;;; The suite body lives in tests/audio_rt/linux_periodic_leaf_s_test_mods/.
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import str :as s)
 (import linux_periodic_leaf_s_test_mods.periodic_leaf_build :only (checked))
 (import linux_periodic_leaf_s_test_mods.periodic_leaf_suite :only (run-suite))
@@ -28,4 +29,4 @@
       (t
        (let ((root (find-root (if (null env-root) (if (null script) (sh/cwd) (sh/dirname script)) env-root))))
          (sh/with-temp-dir "audio_rt_periodic_leaf"
-           (lambda ((tmp str)) -> i64 (run-suite root tmp cc arch))))))))
+           (lambda ((tmp str)) -> i64 (stage-adsp-abi-header root tmp) (run-suite root tmp cc arch))))))))

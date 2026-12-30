@@ -1,0 +1,178 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Structural source of the shared audio kernel C11/C++17 ABI. No implementation is emitted.
+;;; Run: build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out_dir>
+
+(import sh :as sh)
+
+;; A constant group carries its contract comment and name/value rows.
+(struct AbiConstants (doc str) (rows (list (pair str str))))
+;; A field carries its C type, identifier, byte offset and immutable contract comment separately.
+(struct AbiField (type str) (name str) (offset i64) (doc str))
+;; A record carries its independent size/alignment pins and optional shared-definition guard.
+(struct AbiRecord (name str) (size i64) (align i64) (guard str) (doc str) (fields (list AbiField)))
+;; Kernel declarations are result type, suffix, parameter declarations and function documentation.
+(struct AbiFunction (result str) (suffix str) (args (list str)) (doc str))
+
+;; All public macro values are data, grouped by their ABI purpose.
+(def- abi-constants () -> (list AbiConstants)
+  (list
+    (make-AbiConstants "Shared C11 ABI types, constants, and declarations for audio_rt kernels (design sections 5.5 and 5.6)."
+      '(("ADSP_ABI_VERSION_V1" . "1u")))
+    (make-AbiConstants "Kernel return codes."
+      '(("ADSP_OK" . "0") ("ADSP_ERR_SLAB" . "-1") ("ADSP_ERR_ARG" . "-2")
+        ("ADSP_ERR_FULL" . "-3") ("ADSP_ERR_MALFORMED" . "-4") ("ADSP_ERR_UNSTABLE" . "-5")))
+    (make-AbiConstants "Event grouping flags."
+      '(("ADSP_EV_FLAG_SINGLE" . "0u") ("ADSP_EV_FLAG_GROUP_HEAD" . "1u") ("ADSP_EV_FLAG_GROUP_MEMBER" . "2u")))
+    (make-AbiConstants "Event kinds; custom kinds start at ADSP_EV_CUSTOM_BASE."
+      '(("ADSP_EV_PARAM" . "1u") ("ADSP_EV_PARAM_GROUP" . "2u") ("ADSP_EV_BANK" . "3u")
+        ("ADSP_EV_BANK_COEF" . "4u") ("ADSP_EV_CUSTOM_BASE" . "16u")))
+    (make-AbiConstants "Kernel statistic slots."
+      '(("ADSP_STAT_REJECTED_CALLS" . "0u") ("ADSP_STAT_MALFORMED_EVENTS" . "1u") ("ADSP_STAT_LATE_EVENTS" . "2u")
+        ("ADSP_STAT_REJECTED_BANKS" . "3u") ("ADSP_STAT_DROPPED_EVENTS" . "4u") ("ADSP_STAT_COUNT" . "5u")))
+    (make-AbiConstants "---- Phase 3 section 4.2: Immutable Plugin Metadata Descriptor (CLAP / AUv3) ----"
+      '(("ADSP_MAX_PARAMS" . "64u") ("ADSP_MAX_VOICES" . "64u") ("ADSP_PARAM_NONE" . "UINT32_MAX")
+        ("ADSP_PITCH_HZ" . "0u") ("ADSP_PITCH_DT_NORM" . "1u")))))
+
+;; LP64/LLP64 record rows preserve every field contract of the retired hand-written header.
+(def- abi-records () -> (list AbiRecord)
+  (list
+    (make-AbiRecord "adsp_event" 24 8 "ADSP_EVENT_DEFINED" "Shared event record, including compiler-emitted event definitions."
+      (list (make-AbiField "uint16_t" "kind" 0 "") (make-AbiField "uint16_t" "flags" 2 "")
+            (make-AbiField "uint32_t" "target" 4 "") (make-AbiField "uint32_t" "when" 8 "")
+            (make-AbiField "uint32_t" "group" 12 "") (make-AbiField "double" "value" 16 "")))
+    (make-AbiRecord "adsp_param_desc" 40 8 "" "Immutable parameter metadata."
+      (list (make-AbiField "uint32_t" "id" 0 "Arbitrary kernel parameter ID (decoupled from descriptor slot index 0..param_count-1).")
+            (make-AbiField "const char *" "name" 8 "Immutable NUL-terminated ASCII parameter name.")
+            (make-AbiField "double" "min_val" 16 "Lower bound (inclusive).")
+            (make-AbiField "double" "max_val" 24 "Upper bound (inclusive).")
+            (make-AbiField "double" "default_val" 32 "Default value in [min_val, max_val].")))
+    (make-AbiRecord "adsp_note_map" 28 4 "" "Optional polyphonic parameter mapping."
+      (list (make-AbiField "uint32_t" "voice_count" 0 "<= ADSP_MAX_VOICES (64).")
+            (make-AbiField "uint32_t" "base_param_id" 4 "Base kernel param ID for voice 0.")
+            (make-AbiField "uint32_t" "param_stride" 8 "Kernel param ID stride per voice (1 for W3_synth64).")
+            (make-AbiField "uint32_t" "gate_off" 12 "Gate param offset: id = base + v * stride + gate_off.")
+            (make-AbiField "uint32_t" "freq_off" 16 "Pitch param offset: id = base + v * stride + freq_off.")
+            (make-AbiField "uint32_t" "vel_off" 20 "Velocity param offset, or ADSP_PARAM_NONE when absent.")
+            (make-AbiField "uint32_t" "pitch_unit" 24 "ADSP_PITCH_HZ or ADSP_PITCH_DT_NORM (freq_hz / sample_rate).")))
+    (make-AbiRecord "adsp_plugin_desc" 56 8 "" "Immutable plugin descriptor."
+      (list (make-AbiField "uint32_t" "abi_version" 0 "Must equal ADSP_ABI_VERSION_V1.")
+            (make-AbiField "const char *" "id" 8 "Reverse-DNS unique plugin identifier.")
+            (make-AbiField "const char *" "name" 16 "Human-readable plugin name.")
+            (make-AbiField "uint32_t" "param_count" 24 "<= ADSP_MAX_PARAMS (64).")
+            (make-AbiField "const struct adsp_param_desc *" "params" 32 "Immutable array of param_count entries (indexed by slot_idx).")
+            (make-AbiField "const struct adsp_note_map *" "note_map" 40 "Optional polyphonic note map (NULL for non-instrument FX).")
+            (make-AbiField "uint32_t" "state_version" 48 "Version tag for host state save/load serialization.")))))
+
+;; The complete 18-entry kernel declaration contract, in vtable order.
+(def- abi-functions () -> (list AbiFunction)
+  (list
+    (make-AbiFunction "uint32_t" "abi_version" '("void") "ABI version query.")
+    (make-AbiFunction "uint64_t" "layout_hash" '("void") "Slab layout hash query.")
+    (make-AbiFunction "uint32_t" "slab_bytes" '("void") "Slab byte count query.")
+    (make-AbiFunction "uint32_t" "slab_align" '("void") "Slab alignment query.")
+    (make-AbiFunction "uint32_t" "max_frames" '("void") "Maximum block frame count query.")
+    (make-AbiFunction "uint32_t" "channels_in" '("void") "Input channel count query.")
+    (make-AbiFunction "uint32_t" "channels_out" '("void") "Output channel count query.")
+    (make-AbiFunction "uint32_t" "latency_frames" '("void") "Kernel latency query.")
+    (make-AbiFunction "uint32_t" "ring_capacity" '("void") "Event ring capacity query.")
+    (make-AbiFunction "int32_t" "init" '("void *slab" "uint32_t sample_rate") "Initialize the kernel slab.")
+    (make-AbiFunction "int32_t" "param_set" '("void *slab" "uint32_t id" "double value") "Set a kernel parameter by ID.")
+    (make-AbiFunction "int32_t" "table_set" '("void *slab" "uint32_t table_id" "const float *data" "uint32_t n") "Set a float table.")
+    (make-AbiFunction "int32_t" "bank_set" '("void *slab" "uint32_t bank_id" "const double *coeffs" "uint32_t n") "Set a coefficient bank.")
+    (make-AbiFunction "int32_t" "prefault" '("const void *slab") "Prefault the slab.")
+    (make-AbiFunction "int32_t" "position" '("const void *slab" "uint32_t *pos") "Read the kernel position.")
+    (make-AbiFunction "int32_t" "ring_push_n" '("void *slab" "const struct adsp_event *evs" "uint32_t n") "Push an event batch.")
+    (make-AbiFunction "int32_t" "process" '("void *slab" "const float *const *in" "float *const *out" "uint32_t frames") "Process planar audio.")
+    (make-AbiFunction "int32_t" "process_interleaved" '("void *slab" "const float *in" "float *out" "uint32_t frames") "Process interleaved audio.")))
+
+;; Render a documentation row without duplicating empty comments.
+(def- abi-doc ((doc str)) -> str (if (equal doc "") "" (cat "/* " doc " */\n")))
+
+;; Render each bounded row once, concatenating all fragments only at the end.
+(def- (abi-each a) ((f (fn (a) str)) (rows (list a))) -> str
+  (abi-collect f rows nil))
+
+;; Tail-collect the bounded row fragments, avoiding growing-prefix concatenation.
+(def- (abi-collect a) ((f (fn (a) str)) (rows (list a)) (acc (list str))) -> str
+  (if (null rows) (bytes-concat (reverse acc))
+    (abi-collect f (cdr rows) (cons (f (car rows)) acc))))
+
+;; Render one named constant independently of its value's C spelling.
+(def- abi-constant ((row (pair str str))) -> str (cat "#define " (car row) " " (cdr row) "\n"))
+
+;; Render a group comment and its constant rows.
+(def- abi-group ((group AbiConstants)) -> str
+  (cat (abi-doc (AbiConstants-doc group)) (abi-each abi-constant (AbiConstants-rows group)) "\n"))
+
+;; Render one field and its complete contract documentation.
+(def- abi-field ((field AbiField)) -> str
+  (cat (abi-doc (AbiField-doc field)) "  " (AbiField-type field) " " (AbiField-name field) ";\n"))
+
+;; Render an independent offset assertion, in either supported source language.
+(def- abi-offset ((tag str) (field AbiField) (assert str)) -> str
+  (cat assert "(offsetof(struct " tag ", " (AbiField-name field) ") == " (str (AbiField-offset field))
+       ", \"struct " tag "." (AbiField-name field) " ABI offset mismatch\");\n"))
+
+;; Pin sizes and offsets on every target; the pointer-free event follows the target's double alignment.
+(def- abi-pins ((record AbiRecord) (cpp bool)) -> str
+  (let ((tag (AbiRecord-name record)) (assert (if cpp "static_assert" "_Static_assert"))
+        (align (if cpp "alignof" "_Alignof")))
+    (cat assert "(sizeof(struct " tag ") == " (str (AbiRecord-size record)) ", \"struct " tag " ABI size mismatch\");\n"
+         assert "(" align "(struct " tag ") == " (if (equal tag "adsp_event")
+                   (cat "(UINTPTR_MAX == UINT64_MAX ? " (str (AbiRecord-align record)) " : " align "(double))")
+                   (str (AbiRecord-align record))) ", \"struct " tag " ABI alignment mismatch\");\n"
+         (abi-each (lambda ((field AbiField)) -> str (abi-offset tag field assert)) (AbiRecord-fields record)))))
+
+;; Detect pointer-width-dependent layouts from the structured field types, not a separate record-name list.
+(def- abi-has-pointer ((fields (list AbiField))) -> bool
+  (and (not (null fields))
+       (or (fx>= (string-find (AbiField-type (car fields)) "*" 0) 0) (abi-has-pointer (cdr fields)))))
+
+;; Only pointer-bearing records need the 64-bit guard; event and note-map pins stay active on 32-bit targets.
+(def- abi-record ((record AbiRecord)) -> str
+  (let ((guard (AbiRecord-guard record))
+        (pointer (abi-has-pointer (AbiRecord-fields record))))
+    (cat (abi-doc (AbiRecord-doc record))
+         (if (equal guard "") "" (cat "#ifndef " guard "\n#define " guard "\n"))
+         "struct " (AbiRecord-name record) " {\n" (abi-each abi-field (AbiRecord-fields record)) "};\n"
+         (if (equal guard "") "" "#endif\n")
+         (if pointer "#if UINTPTR_MAX == UINT64_MAX\n" "")
+         "#ifdef __cplusplus\n" (abi-pins record t)
+         "#else\n" (abi-pins record nil) "#endif\n" (if pointer "#endif\n" "") "\n")))
+
+;; Render one declaration macro member from its function row, preserving the final semicolon convention.
+(def- abi-function-lines ((rows (list AbiFunction)) (acc (list str))) -> str
+  (if (null rows) (bytes-concat (reverse acc))
+    (let ((row (car rows)))
+      (abi-function-lines (cdr rows)
+        (cons (cat "  " (AbiFunction-result row) " p##_" (AbiFunction-suffix row) "("
+                   (string-join (AbiFunction-args row) ", ") ")" (if (null (cdr rows)) "\n" "; \\\n")) acc)))))
+
+;; Assemble the declaration-only header from structured ABI data.
+(def- abi-header () -> str
+  (cat "/* Generated by adsp_abi_gen.aln; do not edit. */\n"
+       "#ifndef ALIEN_AUDIO_RT_ADSP_ABI_H\n#define ALIEN_AUDIO_RT_ADSP_ABI_H\n\n"
+       "#include <stdint.h>\n#include <stddef.h>\n\n"
+       (abi-each abi-group (abi-constants)) (abi-each abi-record (abi-records))
+       (abi-each (lambda ((row AbiFunction)) -> str (abi-doc (cat (AbiFunction-suffix row) ": " (AbiFunction-doc row))))
+                 (abi-functions))
+       "#define ADSP_DECLARE_KERNEL(p) \\\n" (abi-function-lines (abi-functions) nil) "\n#endif\n"))
+
+;; Report false returns and raised I/O errors with the actual directory or file that failed.
+(def- abi-io-ok ((path str) (result (vec any))) -> bool !io
+  (if (and (equal (at result 0) 'ok) (at result 1)) t
+    (progn (print-err (cat "adsp_abi_gen: cannot create or write " path ": " (str (at result 1)))) nil)))
+
+;; Create only an empty relative-include anchor and the atomically generated header, never a checkout copy.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (not (fx= (len args) 1)) (equal (car args) "") (fx= (byte (car args) 0) 45))
+      (progn (print-err "Usage: adsp_abi_gen.aln <out_dir>") 2)
+      (let* ((path (sh/path-join (car args) "adsp_abi.h"))
+             (relative (sh/path-join (car args) "include-relative"))
+             (mkdir (xa-try (lambda () -> bool (sh/mkdir-p relative)))))
+        (cond
+          ((not (abi-io-ok relative mkdir)) 1)
+          ((abi-io-ok path (xa-try (lambda () -> bool (sh/write-atomic path (abi-header) 420))))
+           0)
+          (t 1))))))

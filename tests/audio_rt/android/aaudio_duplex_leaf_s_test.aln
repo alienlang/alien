@@ -3,7 +3,7 @@
 ;;; From the repository root:
 ;;; build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/android/aaudio_duplex_leaf_s_test.aln --run main -O2
 
-(import audio_rt_host_helpers :only (compile-aa-duplex-leaf emit-aaudio-header find-tool repo-root aa-duplex-allow))
+(import audio_rt_host_helpers :only (compile-aa-duplex-leaf emit-aaudio-header find-tool repo-root aa-duplex-allow stage-adsp-abi-header))
 (import sh :as sh)
 (import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
 (import str :as s)
@@ -191,6 +191,7 @@
 
 ;; Audit both Linux targets and execute differential and mutation cases on the host.
 (def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (stage-adsp-abi-header root dir)
   (let* ((leaf (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als"))
          (shim (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (driver (sh/path-join root "tests/audio_rt/bridges/aaudio_duplex_leaf_driver.aln"))
@@ -422,7 +423,7 @@
   (let* ((src (sh/path-join dir "layout.c")) (obj (sh/path-join dir "layout-c.o"))
          (mutant (sh/path-join dir "adsp_aaudio_duplex.h"))
          (android (sh/path-join dir "android"))
-         (flags (list "-I" android "-I" dir "-I" (sh/path-join root "ext/audio_rt"))))
+         (flags (list "-I" (sh/path-join dir "include-relative") "-I" dir "-I" android "-I" (sh/path-join root "ext/audio_rt"))))
     (write-file src "#include <adsp_aaudio_duplex.h>\n#include <adsp_aaudio_duplex_layout.h>\n")
     (and (emit-aaudio-header root dir)
          (command-ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--emit-struct-defs") host leaf (sh/path-join dir "layout.o")
@@ -435,7 +436,7 @@
                   (check-cxx-abi cxx dir flags original mutant))
                 (if have-readelf
                   (and (check-layout-facts (layout/read-layouts compiled) (layout/read-defines cc src "" flags))
-                       (kill-layout-faults cc src obj (append (list "-I" dir) flags) original mutant)
+                       (kill-layout-faults cc src obj flags original mutant)
                        (progn (print "[OK] duplex leaf DWARF layouts match the C structs (4 layout mutation kills)") t))
                   (progn (print "[SKIP] aaudio_duplex_leaf_s_test (DWARF layout and its 4 mutants): readelf not found") t)))))))
 

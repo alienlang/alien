@@ -5,7 +5,7 @@
           compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args stage-coreaudio-headers)
   (import sh :as sh)
   (import str :as s)
-  (import plugin_shim.host_helpers_probe :only (host-alien-target))
+  (import plugin_shim.host_helpers_probe :only (host-alien-target generate-abi))
 
   ;; Compile a strict, verified host test driver, optionally supplied on stdin.
   (def compile-driver-object ((root str) (src str) (input str) (obj str) (libs (list str))) -> (? str) (!io !exec)
@@ -80,8 +80,9 @@
 
   ;; Generate the CoreAudio C views into `dir` with the production emitter, so the C shells find
   ;; "adsp_coreaudio.h" there and drivers find apple/adsp_coreaudio_duplex.h under it. The emitter
-  ;; holds the ABI tables, and nothing it writes is checked in.
+  ;; holds the ABI tables; also stage the shared ABI and anchor for every generated view's nested includes.
   (def stage-coreaudio-headers ((root str) (dir str)) -> bool (!io !exec)
+    (generate-abi root dir)
     (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                 (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_abi.aln") dir) "")))
       (or (fx= (at r 0) 0)

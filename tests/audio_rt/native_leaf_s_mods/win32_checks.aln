@@ -57,7 +57,7 @@ int main(void)
                  (let ((build (sh/exec-cmd (list gcc "-std=c11" "-O2" "-fstrict-aliasing"
                                                 "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error"
                                                 "-Wall" "-Wextra" "-Werror" "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES=1"
-                                                (cat "-I" inc) src "-o" bin) "")))
+                                                (cat "-I" wd "/include-relative") (cat "-I" inc) (cat "-I" wd) src "-o" bin) "")))
                    (if (not (fx= (at build 0) 0))
                      (progn (print-err (cat "[FAIL] _WIN32 strict-aliasing smoke build:\n" (at build 2))) -1)
                      (let ((run (sh/exec-cmd (list bin) "")))

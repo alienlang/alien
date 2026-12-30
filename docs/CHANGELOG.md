@@ -84,12 +84,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   copy on the include path can't follow the tables.
 - **The AAudio shim ships no checked-in public header:** [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln)
   now writes `adsp_aaudio.h` from its constant, record and prototype tables. C11 and C++ see the same declarations,
-  macros and layouts as before. An embedder generates it to `<out>/android/adsp_aaudio.h`, adds `-I<out> -I<out>/android`
-  beside `-Iext/audio_rt`, and ships it with the native library; [the audio guide](audio-dsp.md) has the command. The
+  macros and layouts as before. An embedder generates it to `<out>/android/adsp_aaudio.h`, generates the shared ABI to
+  `<out>`, and adds `-I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android` (anchor FIRST).
+  Ship both generated headers with the native library; [the audio guide](audio-dsp.md) has the command. The
   suites generate it into their own directories and still pin every record size, field offset and constant.
 - **The AAudio duplex header is generated:** [`emit_adsp_aaudio_duplex_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln)
   now writes `<out>/android/adsp_aaudio_duplex.h`. If you overlay `ext/audio_rt` onto an older tree, delete any stale
   checked-in `ext/audio_rt/android/adsp_aaudio_duplex.h`: quoted includes would otherwise find it before the generated header.
+- **The shared audio ABI header is generated:** `ext/audio_rt/adsp_abi.h` is no longer checked in.
+  [`adsp_abi_gen.aln`](../ext/audio_rt/adsp_abi_gen.aln) emits its constants, records and kernel declarations into each
+  build's include root. Put `-I<out>/include-relative` before every other `-I` option so relative includes cannot
+  pick up a stale parent header. Overlay users must delete any stale checked-in `ext/audio_rt/adsp_abi.h`;
+  [the audio guide](audio-dsp.md) shows the generation and compile commands.
 - **Three audio C headers are gone:** The AlienOS media gate's header now comes from `--emit-header` with
   `--emit-struct-defs`, which also works in C++17. C embedders that included `adsp_os_media_gate.h` see six header-level
   API breaks (object ABI unchanged): no `ADSP_OS_MEDIA_*` constants, plain `uint64_t` instead of `_Atomic` fields,

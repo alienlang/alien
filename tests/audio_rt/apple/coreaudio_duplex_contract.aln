@@ -76,7 +76,7 @@
 
   ;; Read the contract from standard input without output.
   (def- agrees? ((cc (list str)) (root str) (dir str) (src str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (c-cmd (car cc) (append (cdr cc) (list "-ffreestanding" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
+    (sh/exec-cmd (c-cmd (car cc) (append (cdr cc) (list "-ffreestanding" (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
                                                         "-fsyntax-only" "-x" "c" "-"))) (cat src "\n")))
 
   ;; Require the contract for one compiler and target.

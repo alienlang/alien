@@ -170,6 +170,7 @@
                      (append (cons (sh/path-join root "build/alien") libs) (list "--file" fpath "--run" "main" "-O2"))))
          (tcmd (append (list "/bin/sh" "-c" (suite-wrapper) "_" tbin "300")
                        (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types")))))
+         ;; Supply the real checkout, not a copy. Each effect suite generates ABI includes inside its own temp directory.
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
                     (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "ALIEN_AUDIO_RT_JOBS" (str jobs))))
          (env (if (null pool-limit) env (cons (cons "ALIEN_POOL_MAX_WORKERS" pool-limit) env)))

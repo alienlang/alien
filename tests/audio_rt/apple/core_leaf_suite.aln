@@ -7,7 +7,7 @@
           core-leaf-file core-leaf-flags core-verify-flags)
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool repo-root))
+  (import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
   (import bridges.leaf_suite_helpers :only (cmd-ok host-target alien-s-cmd verify-obj-cmd plant-once all-p count-p bad))
   (import bridges.core_header_pins :only (check-pins readelf-c compile-header-probe))
   (import bridges.core_driver_boundary
@@ -155,7 +155,7 @@
   ;; Use the same compiler flags for the production shell and each mutated copy.
   (def core-flags ((c Core)) -> (list str)
     (let ((rt (sh/path-join (core-root c) "ext/audio_rt")))
-      (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" rt) (cat "-I" (sh/path-join rt (core-folder c))) (cat "-I" (core-dir c)))))
+      (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" (core-dir c) "/include-relative") (cat "-I" rt) (cat "-I" (sh/path-join rt (core-folder c))) (cat "-I" (core-dir c)))))
 
   ;; Read one freestanding C11 header contract from standard input, first with the host compiler and
   ;; then, separately, with Clang for `clang-tgt`. `dir` comes first on the include path, so a leaf
@@ -165,7 +165,7 @@
   (def check-header-contract ((c Core) (dir str) (src str) (clang-tgt str)) -> bool (!exec !io)
     (let ((probe (lambda ((cc (list str))) -> bool
                    (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffreestanding"
-                                                          (cat "-I" dir) (cat "-I" (core-dir c))
+                                                          (cat "-I" (core-dir c) "/include-relative") (cat "-I" dir) (cat "-I" (core-dir c))
                                                           (cat "-I" (sh/path-join (core-root c) "ext/audio_rt"))
                                                           "-fsyntax-only" "-x" "c" "-")) (cat src "\n"))))
                      (or (fx= (at r 0) 0)
@@ -192,7 +192,7 @@
            (compile-driver root target (cat (core-stem c) "_core_adapter_driver.aln") (core-obj c "adapter"))
            (build-guards cc target (core-calls c) (core-obj c "adapter-guard"))
            (compile-context-slot root target (core-obj c "slot"))
-           (build-gate-inlines cc (cat "-I" (sh/path-join root "ext/audio_rt")) (core-obj c "gate-inlines"))
+           (build-gate-inlines cc (core-flags c) (core-obj c "gate-inlines"))
            (if (core-shell c)
              (and (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" shell "-o" obj)))
                   (check-pins cc shell obj flags target (core-pins c)))
@@ -283,6 +283,7 @@
                (c (make-core (repo-root) dir target cc name folder stem leaves calls pins parity-ok parity-bad
                          leaf-file leaf-flags shell verify-flags))
                (why (cond ((equal target "") "unsupported host target") ((equal cc "") "cc not found") (t ""))))
+          (stage-adsp-abi-header (core-root c) dir)
           (if (and (audits c) (if (equal why "") (tests c) (skip (cat name " core parity, adapter and mutants: " why)))) 0 1)))))
   ;; A core whose C shell still owns the public API, or one whose leaf owns it outright.
   (def run-suite ((name str) (folder str) (stem str) (leaves (list str)) (calls (list str)) (pins (list (list str)))

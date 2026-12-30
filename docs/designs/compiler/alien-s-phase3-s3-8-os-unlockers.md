@@ -1125,8 +1125,8 @@ One file here needs nothing from S3-8, and it stays C on purpose.
   Alien-S leaves run the embedder's hooks and kernel themselves, and `--emit-struct-defs` writes its header. The leaf
   headers that used to sit here are gone already, because each build generates them with `--emit-header` beside the
   object it links.
-- Shared headers: `adsp_abi.h` (109). `adsp_oracle_x64.h` and `adsp_fp_a64.h` are gone, since both FP
-  wrappers are encoded objects now, so neither needed S3-8d.
+- Shared headers: `adsp_abi.h` is generated structurally by [`adsp_abi_gen.aln`](../../../ext/audio_rt/adsp_abi_gen.aln).
+  `adsp_oracle_x64.h` and `adsp_fp_a64.h` are gone, since both FP wrappers are encoded objects now, so neither needed S3-8d.
 
 Conditions:
 

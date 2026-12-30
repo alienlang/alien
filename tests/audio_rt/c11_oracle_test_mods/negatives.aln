@@ -1,19 +1,13 @@
 ;;; tests/audio_rt/c11_oracle_test_mods/negatives.aln -- negatives checks for c11_oracle_test.aln.
 
 (module c11_oracle_test_mods.negatives
-  (export find-root-up run-audit-suite)
+  (export run-audit-suite)
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
   (import c11_oracle_test_mods.oracle_support :only (first-error))
   (import c11_oracle_test_mods.audits_a :only (build-freestanding freestanding-argv oracle-kernels))
   (import c11_oracle_test_mods.audits_b :only (audit-kernels audit-object AuditTgt audittgt-tag audittgt-triple audittgt-extra audittgt-is-elf audittgt-is-a64 find-tool-ok make-audittgt make-tools Tools tools-nm tools-od-elf tools-od-macho tools-readelf))
-
-  ;; Walk parent directories looking for `ext/audio_rt/adsp_abi.h`.
-  (def find-root-up ((d str)) -> str !fs-ro
-    (cond ((or (equal d "") (equal d "/")) "")
-          ((sh/file-p (sh/path-join d "ext/audio_rt/adsp_abi.h")) d)
-          (t (find-root-up (sh/dirname d)))))
 
   ;; Generate the exact 18-symbol Clang fixture for the single-mutation audits.
   (def- stub18-c ((extra-decls str) (process-vis str) (process-body str) (alias-entry bool)) -> str

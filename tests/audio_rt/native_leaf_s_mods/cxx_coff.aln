@@ -25,7 +25,8 @@
   ;; The two generated AAudio headers and the generated CoreAudio duplex header are included
   ;; individually, like the checked-in headers. They're staged in directories of their own, so the leaf headers stay out.
   (def run-cxx-header-check ((root str) (wd str)) -> i64 (!io !exec !actors !try)
-    (let* ((inc (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "public")) (cat "-I" (sh/path-join wd "coreaudio"))))
+    (let* ((inc (list (cat "-I" wd "/include-relative") (cat "-I" wd)
+                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "public")) (cat "-I" (sh/path-join wd "coreaudio"))))
            (headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                           "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
                           "android/adsp_aaudio.h" "android/adsp_aaudio_duplex.h"))
@@ -51,7 +52,7 @@
     (if-some (nm (find-tool "nm"))
       (let* ((obj (sh/path-join wd "adsp_rack_coff_switch.o"))
              (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32=1"
-                                   "-DADSP_USE_WIN64_COFF_OBJ" (cat "-I" inc) (cat "-I" wd) "-c"
+                                   "-DADSP_USE_WIN64_COFF_OBJ" (cat "-I" wd "/include-relative") (cat "-I" inc) (cat "-I" wd) "-c"
                                    (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" obj) ""))
              (u (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-u" obj) "") (list 1 "" ""))))
         (cond ((not (fx= (at r 0) 0))

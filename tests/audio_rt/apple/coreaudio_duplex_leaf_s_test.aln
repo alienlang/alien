@@ -7,7 +7,7 @@
 (import apple.macho_audit :as ma)
 (import apple.coreaudio_abi_checks :only (check-emitter))
 (import apple.coreaudio_duplex_contract :only (check-contract))
-(import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags stage-coreaudio-headers))
+(import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags stage-coreaudio-headers stage-adsp-abi-header))
 (import bridges.leaf_suite_helpers :only (host-target minos cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count count-p each map-l need! in-dir))
 (import audio_rt_pool_helpers :only (SubJob Out out-of job pool-run pool-check))
 
@@ -271,7 +271,7 @@
                      (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2" "--allow-fp-simd") target
                                   (sh/path-join root s) (sh/path-join dir o) (list "--emit-header" (sh/path-join dir h)))))
          (c-argv (lambda ((s str) (o str)) -> (list str)
-                   (c-cmd cc (list "-O2" (cat "-I" inc) (cat "-I" dir) "-c" (sh/path-join inc s) "-o" (sh/path-join dir o))))))
+                   (c-cmd cc (list "-O2" (cat "-I" dir "/include-relative") (cat "-I" inc) (cat "-I" dir) "-c" (sh/path-join inc s) "-o" (sh/path-join dir o))))))
     (build-all (list (cons "header" (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target src (sh/path-join dir "header.o")
                                            (list "--emit-header" (sh/path-join dir "adsp_coreaudio_duplex_leaf_s.h"))))
                (cons "native" (funcall dep-argv "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h"))
@@ -379,4 +379,4 @@
   (let ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) ".")) (target (host-target nil)))
     (if (equal target "")
         (progn (print "[SKIP] coreaudio_duplex_leaf_s_test: needs x86-64 or AArch64 Linux") 0)
-        (sh/with-temp-dir "coreaudio-duplex-leaf" (lambda ((dir str)) -> i64 (run-suite root target dir))))))
+        (sh/with-temp-dir "coreaudio-duplex-leaf" (lambda ((dir str)) -> i64 (stage-adsp-abi-header root dir) (run-suite root target dir))))))

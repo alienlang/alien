@@ -4,7 +4,7 @@
 (module native.native_core_leaf_s_rack
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool tok-at))
+  (import audio_rt_host_helpers :only (find-tool tok-at stage-adsp-abi-header))
   (import audio_rt_pool_helpers :only (Done Job SubJob SubRes all-passed job pool-by-label pool-run result-of))
   (import native.native_core_leaf_s_host :only (ok driver-job jobs-ok leaf-job plant-once))
   (import native.native_core_leaf_s_driver_trace :only (trace-driver))
@@ -78,7 +78,8 @@
   ;; Compile the Windows C file at `src` with its inline leaves. It calls no Windows API, so a host compiler can.
   (def- fallback-argv ((cc str) (root str) (src str) (obj str)) -> (list str)
     (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-D_WIN32"
-          (cat "-I" (sh/path-join root "ext/audio_rt/native")) "-c" src "-o" obj))
+          (cat "-I" (sh/dirname obj) "/include-relative")
+          (cat "-I" (sh/path-join root "ext/audio_rt/native")) (cat "-I" (sh/dirname obj)) "-c" src "-o" obj))
 
   ;; Build the Windows rack on its own.
   (def build-fallback ((cc str) (root str) (src str) (obj str)) -> bool (!io !exec)
@@ -101,10 +102,10 @@
                           (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "x86-64-windows"
                                 "--file" (sh/path-join root src) "--out-obj" obj "--emit-header" (sh/path-join w hdr)) nil)))
              (link (lambda ((extra (list str)) (dll str)) -> (list str)
-                     (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-shared" (cat "-I" w) (cat "-I" inc)
+                     (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-shared" (cat "-I" w "/include-relative") (cat "-I" w) (cat "-I" inc)
                                    (sh/path-join inc "adsp_swap_rack.c") (sh/path-join inc "adsp_gate.c"))
                              extra (list "-o" (sh/path-join w dll))))))
-        (sh/mkdir-p w)
+        (stage-adsp-abi-header root w)
         (and
           (jobs-ok (list (job "adsp_swap_rack.c MinGW" (link nil "default.dll") nil)
                          (leaf "lib/audio_rt/adsp_native_leaf_s.aln" native "adsp_native_leaf_s.h")
@@ -127,7 +128,7 @@
   ;; Link the trace driver with one rack into its own binary.
   (def- trace-link-job ((cc str) (root str) (dir str) (rack str) (name str)) -> SubJob
     (job (cat "link the rack trace " name)
-         (list cc "-std=c11" "-O2" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+         (list cc "-std=c11" "-O2" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
                (sh/path-join root "ext/audio_rt/native/adsp_gate.c") rack (sh/path-join dir "trace_driver.o")
                (sh/path-join dir "core_host.o") (sh/path-join dir "native_host.o") "-lm"
                "-o" (sh/path-join dir (cat "rack_trace_" name))) nil))
@@ -222,7 +223,7 @@
       (write-file (case-src dir "hooked") (spied-source shipped shipped))
       (and (jobs-ok (list (driver-job root dir tgt "cases_driver" nil (cases-driver shipped))
                           (job "compile adsp_gate.c"
-                               (list cc "-std=c11" "-O2" (cat "-I" dir) "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                               (list cc "-std=c11" "-O2" (cat "-I" dir "/include-relative") (cat "-I" dir) "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                      "-o" (sh/path-join dir "rack_gate.o")) nil)))
            (if-some (faults (write-faults dir shipped (rack-mutants) nil))
              (let* ((names (append good faults))

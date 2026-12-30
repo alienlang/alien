@@ -73,7 +73,7 @@
 
   ;; The flags that the headers behind the periodic harness compile with.
   (def- abi-flags ((root str) (tdir str)) -> (list str)
-    (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
+    (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
             (periodic-headers)))
 
   ;; The object that holds their debug info under the compiler called `name`.
@@ -111,7 +111,7 @@
   ;; pool.
   (def check-kernel-types ((root str) (clang str) (tdir str) (kernels (list str))) -> i64 (!io !fs-ro !exec !actors !try)
     (let ((src-of (lambda ((k str)) -> str (sh/path-join tdir (cat "emitted/" k ".c"))))
-          (inc (list "-std=c11" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))))
+          (inc (list "-std=c11" (cat "-I" tdir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))))
       (pool-check (lambda ((k str)) -> SubJob (debug-job k clang (src-of k) (sh/path-join tdir (cat k ".debug.o")) inc))
                   (lambda ((k str) (r Out)) -> i64 (check-debug (src-of k) r))
                   kernels)

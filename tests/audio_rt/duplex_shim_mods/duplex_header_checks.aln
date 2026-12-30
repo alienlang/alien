@@ -128,7 +128,7 @@
   ;; Parse the real C11 headers for matching sizes, offsets and callback prototypes.
   (def check-headers ((clang str) (root str) (tmp str) (w9-source str)) -> bool (!io !exec)
     (let* ((cc (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_GNU_SOURCE"
-                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android")))
+                    (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android")))
            (ast (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter"))
            (r (sh/exec-cmd (append cc (append (duplex-headers)
                  (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" "/dev/null"))) ""))

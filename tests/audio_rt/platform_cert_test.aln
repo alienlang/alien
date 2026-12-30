@@ -28,7 +28,7 @@
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
 (import apple.auv3_lifecycle_abi :only (check-auv3-matrix))
-(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root stage-coreaudio-headers))
+(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root stage-coreaudio-headers stage-adsp-abi-header))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
@@ -320,7 +320,8 @@
 ;; generated ones in `dir`, named by path so the leaf headers beside them stay out of the check.
 (def- shim-layout-fault ((root str) (dir str) (clang str) (target str)) -> str !exec
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-std=c11" "-ffreestanding" "-nostdlibinc" "-Wall" "-Wextra" "-Werror"
-                              (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" (sh/path-join dir "apple/adsp_coreaudio.h")
+                              (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                              "-include" (sh/path-join dir "apple/adsp_coreaudio.h")
                               "-include" (sh/path-join dir "android/adsp_aaudio_duplex.h") "-Xclang" "-fdump-record-layouts-complete"
                               "-fsyntax-only" "-x" "c" "/dev/null") "")))
     (if (not (fx= (at r 0) 0)) (at r 2)
@@ -858,7 +859,7 @@
 
 ;; Include path of the adapters' own headers and of the generated ones in `dir`.
 (def- audio-includes ((root str) (dir str)) -> (list str)
-  (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)))
+  (list (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)))
 
 ;; The native gate and its three leaves for platform `tag`.
 (def- gate-inputs ((root str) (dir str) (tag str)) -> (list str)
@@ -976,8 +977,9 @@
                     (append (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                   (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o"))
                             (coreaudio-host-objs tmp "qemu" (fx= (at v 2) 5))))))
-    (sh/exec-cmd (append (cons cc (qemu-cflags)) (list "-static" (entry-flag nil) (cat "-I" (sh/path-join tmp "sdk")))
-                         (audio-includes root dir) (gate-inputs root dir "android") (smoke-inputs dir "android" boundary driver)
+    (sh/exec-cmd (append (cons cc (qemu-cflags)) (audio-includes root dir)
+                         (list "-static" (entry-flag nil) (cat "-I" (sh/path-join tmp "sdk")))
+                         (gate-inputs root dir "android") (smoke-inputs dir "android" boundary driver)
                          (suffixed dir (kernel-names) "_android.o") (at v 1) platform (list "-lm" "-o" bin)) "")))
 
 ;; Run `bin` behind the command prefix `runner`, with the W3 symbol size that the macOS backtrace needs when
@@ -1425,7 +1427,10 @@
                  (sh/mktemp-dir "adsp_pcert"))))
     (if (equal work "")
       (progn (print-err "[FAIL] mktemp-dir failed") 1)
-      (let* ((r-emit (emit-all-kernels root work))
+      (let* ((abi (xa-try (lambda () (stage-adsp-abi-header root work))))
+             (_ (if (eq (at abi 0) 'ok) nil
+                    (progn (if (not is-export) (sh/rm-rf work) nil) (error (str (at abi 1))))))
+             (r-emit (emit-all-kernels root work))
              (re (or (find-tool "llvm-readelf") (find-tool "readelf")))
              (r-elf (if-some (re-p re)
                       (check-elf-objs re-p (suffixed work (kernel-names) "_android.o"))

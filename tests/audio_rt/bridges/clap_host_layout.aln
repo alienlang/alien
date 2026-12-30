@@ -296,13 +296,13 @@
 
   ;; Inspect the linked object in a fixed locale. The moved pin proves offset drift is rejected.
   (def check-clap-layout ((cc str) (root str) (target str) (obj str)) -> bool (!io !exec)
-    (let ((readelf (find-tool "readelf")))
+    (let ((readelf (find-tool "readelf")) (dir (sh/dirname obj)))
       (cond
         ((not (s/ends-with target "-linux")) (progn (print "[SKIP] CLAP DWARF layout: requires an ELF host") t))
         ((null readelf) (progn (print "[SKIP] CLAP DWARF layout: readelf not found") t))
         (t
          (let* ((dump (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" readelf "-W" "--debug-dump=info" obj) ""))
-                (macros (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" "-include"
+                (macros (sh/exec-cmd (list cc "-std=c11" "-E" "-dM" (cat "-I" dir "/include-relative") (cat "-I" dir) "-include"
                                            (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h") "-x" "c" "/dev/null") "")))
            (if (not (and (fx= (at dump 0) 0) (fx= (at macros 0) 0)))
              (progn (print-err (cat "[FAIL] CLAP header inspection\n" (at dump 2) (at macros 2))) nil)

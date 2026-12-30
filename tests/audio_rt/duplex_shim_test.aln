@@ -18,6 +18,7 @@
 (import duplex_shim_mods.duplex_run_matrix :only (run-suite))
 (import result :as res)
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
 
@@ -31,7 +32,8 @@
       (t
        (sh/with-temp-dir "adsp_dup_shim"
          (lambda ((tmp str)) -> i64
-           (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/native/adsp_fifo.h"))
+           (let* ((root (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi_gen.aln"))
+                  (_abi (stage-adsp-abi-header root tmp))
                   (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
                                ((res/Ok source) source)
                                ((res/Err msg) (error msg))))

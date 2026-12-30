@@ -3,6 +3,7 @@
 (module c11_oracle_test_mods.headers_x64
   (export check-all-headers x64-vtable-object kernel-files link-run-x64 run-x64-audited)
   (import sh :as sh)
+  (import audio_rt_host_helpers :only (generate-abi))
   (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
   (import bridges.oracle_elf_table :as elftab)
   (import compiler.oracle_helpers :only (abi-suffixes oracle-symbols))
@@ -56,7 +57,7 @@
     (vec triple
          (append (list clang (cat "--target=" triple) "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
                        "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
-                       (cat "-I" (sh/path-join root "ext/audio_rt")))
+                       (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")))
                  (append shared
                          (append (header-include-args dir (oracle-kernels)) (list "-x" "c" "/dev/null"))))
          nil nil nil))
@@ -65,7 +66,8 @@
   ;; since both FP wrappers are encoded objects, so the shared ABI and the kernel declarations
   ;; are the whole C surface on each.
   (def check-all-headers ((clang str) (root str) (dir str)) -> str (!io !fs-ro !exec !actors !try)
-    (let ((rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" (list "-include" "adsp_abi.h"))
+    (let* ((_ (generate-abi root dir))
+           (rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" (list "-include" "adsp_abi.h"))
                                   (header-spec clang root dir "aarch64-linux-gnu" (list "-include" "adsp_abi.h"))))))
       (cond
         ((null rs) "clang pool failed for headers")

@@ -5,7 +5,7 @@
 (import str :as s)
 (import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_macho :as om)
-(import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
 (import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
 (import apple.auv3_lifecycle_teardown :only (check-teardown instrument-allocators))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
@@ -429,6 +429,7 @@
 
 ;; Cross-target verification stays separate from native execution.
 (def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (stage-adsp-abi-header root dir)
   (let* ((transfer (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als"))
          (machine (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln"))
          (probed (sh/path-join dir "probed.als"))
@@ -441,7 +442,7 @@
          (kill (lambda ((kind str) (faults (list (vec str)))) -> bool
                  (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s" kind
                                (cat "AUv3 " kind " mismatch at case ") faults)))
-         (cc-low (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" dir "-I" audio
+         (cc-low (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" (sh/path-join dir "include-relative") "-I" dir "-I" audio
                                   "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o")))))
     (write-file probed probed-src)
     (write-file (sh/path-join dir "pool.aln") (pool-probe))

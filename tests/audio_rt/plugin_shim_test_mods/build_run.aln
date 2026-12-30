@@ -17,7 +17,8 @@
 
   ;; Preprocess the shipped Win32 inlines and export them beside the Alien leaves.
   (def- write-win32-fallback ((clang str) (root str) (out str)) -> bool (!io !fs !exec)
-    (let* ((r (sh/exec-cmd (list clang "-E" "-x" "c" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1"
+    (let* ((dir (sh/dirname out))
+           (r (sh/exec-cmd (list clang (cat "-I" dir "/include-relative") (cat "-I" dir) "-E" "-x" "c" "-D_WIN32=1" "-DADSP_WIN32_INLINE_LEAVES=1"
                                 "-Dadsp_s_plg_clap_ev_decode=w32_call_ev_decode" "-Dadsp_s_plg_clap_sr=w32_call_clap_sr"
                                 "-include" (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h") "/dev/null") ""))
            (source (if (fx= (at r 0) 0) (expose-i64-inlines (at r 1) '("w32_call_ev_decode" "w32_call_clap_sr")) nil)))

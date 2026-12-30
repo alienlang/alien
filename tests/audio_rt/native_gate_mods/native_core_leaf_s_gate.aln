@@ -144,7 +144,7 @@
              "_" nm leaf) "")))
       (and (ok (cat target " C caller")
                (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                     "-I" dir "-include" (sh/path-join root "ext/audio_rt/native/adsp_gate.h")
+                     "-I" (sh/path-join dir "include-relative") "-I" dir "-include" (sh/path-join root "ext/audio_rt/native/adsp_gate.h")
                      "-c" (cat dir "/gate_contract.c") "-o" caller))
            (let* ((refs (sh/exec-cmd (list "sh" "-c" "\"$1\" -u -j \"$2\" | LC_ALL=C sort" "_" nm caller) ""))
                   (names (s/split-ws (at refs 1))))
@@ -182,11 +182,11 @@
                  (all-p (lambda ((dialect str)) -> bool
                    (all-p (lambda ((first bool)) -> bool
                      (ok "both include orders" (list cc (cat "-std=" dialect) "-Wall" "-Wextra" "-Werror"
-                       "-I" dir "-include" (if first generated public) "-include" (if first public generated)
+                       "-I" (sh/path-join dir "include-relative") "-I" dir "-include" (if first generated public) "-include" (if first public generated)
                        "-x" (if (equal dialect "c11") "c" "c++") "-fsyntax-only" path))) (list nil t)))
                    (list "c11" "c++17")))) (list "adsp_gate.h" "adsp_swap_rack.h"))
            (progn (print "[OK] native_core_leaf_s_test header contract: both include orders, C11/C++17, gate/rack (8/8)") t)
-           (ok "hidden plugin with public gate exports" (list cc "-shared" "-fPIC" "-fvisibility=hidden" "-I" dir
+           (ok "hidden plugin with public gate exports" (list cc "-shared" "-fPIC" "-fvisibility=hidden" "-I" (sh/path-join dir "include-relative") "-I" dir
              "-include" (sh/path-join root "ext/audio_rt/native/adsp_gate.h") path (cat dir "/core_host.o")
              "-o" (cat dir "/gate_plugin.so")))
            (let ((re (find-tool "readelf")))
@@ -242,7 +242,7 @@
                  (let ((contract (cat dir "/contract")))
                    (sh/mkdir-p contract)
                    (and (compile-leaf root (plant src path m 1) "x86-64-linux" nil obj (cat contract "/adsp_native_core_leaf_s.h"))
-                     (let ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" contract "-I" dir "-fsyntax-only"
+                     (let ((r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" (sh/path-join dir "include-relative") "-I" contract "-I" dir "-fsyntax-only"
                                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")) "")))
                        (need! (and (not (fx= (at r 0) 0))
                                    (or (s/contains (at r 2) "adsp_gate ABI mismatch") (s/contains (at r 2) "conflicting types")))

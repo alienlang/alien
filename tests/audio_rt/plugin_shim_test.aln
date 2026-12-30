@@ -17,7 +17,7 @@
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w4 :as kw4)
-(import audio_rt_host_helpers :only (find-root-at find-tool))
+(import audio_rt_host_helpers :only (find-root-at find-tool stage-adsp-abi-header))
 (import plugin_shim.native_checks :as native)
 (import plugin_shim_test_mods.kernel_emit :only (w3-synth64-for-shim write-kernel))
 (import plugin_shim_test_mods.symbol_audit :only (run-off-linux))
@@ -25,13 +25,14 @@
 
 ;; Entry point: emit W1/W3/W5 C11, then build, run and check the native and web suites.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((root (find-root-at (sh/cwd) "ext/audio_rt/clap/adsp_clap_adapter.h"))
+  (let ((root (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi_gen.aln"))
         (tgt (native/host-alien-target)))
     (if (not (s/ends-with tgt "-linux"))
       (run-off-linux root)
       (if-some (clang (find-tool "clang"))
         (sh/with-temp-dir "adsp-plugin-shim"
           (lambda ((dir str)) -> i64
+            (stage-adsp-abi-header root dir)
             (let ((tmp (if (s/starts-with dir "/") dir (sh/path-join (or (sh/cwd) ".") dir))))
               (if (and (write-kernel tmp "adsp_w1_biquad8" (c11/emit-c11 (kw1/w1-biquad8 t)))
                        (write-kernel tmp "adsp_w3_synth64" (c11/emit-c11 (w3-synth64-for-shim)))

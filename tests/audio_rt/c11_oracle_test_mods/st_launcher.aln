@@ -11,7 +11,7 @@
   (import compiler.oracle_helpers :as oh)
   (import c11_oracle_test_mods.audits_a :only (oracle-kernels))
   (import c11_oracle_test_mods.audits_b :only (A64Branch A64Fault A64Fpcr A64Fpsr A64Label A64Part A64Words))
-  (import c11_oracle_test_mods.negatives :only (find-root-up))
+  (import audio_rt_host_helpers :only (find-root-at))
 
   ;; Reserve one page in the static linker for the entry instructions and the kernel pointer table.
   (def st-entry-size () -> i64 4096)
@@ -176,10 +176,7 @@
       (t (cat label ": mismatch for " (sub (car exp) 0 (if (fx< (len (car exp)) 24) (len (car exp)) 24))
               "\n  expected: " (car exp) "\n  got lines: " (s/trim (string-join lines " | "))))))
 
-  ;; Locate repo root from ALIEN_AUDIO_RT_ROOT or cwd.
+  ;; Locate the repo root from ALIEN_AUDIO_RT_ROOT or the structural ABI source marker.
   (def find-repo-root () -> str (!fs-ro !exec)
-    (let ((env-r (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") "")))
-      (if (and (not (equal env-r "")) (sh/file-p (sh/path-join env-r "ext/audio_rt/adsp_abi.h")))
-        env-r
-        (find-root-up (or (sh/cwd) "")))))
+    (find-root-at (sh/cwd) "ext/audio_rt/adsp_abi_gen.aln"))
 )

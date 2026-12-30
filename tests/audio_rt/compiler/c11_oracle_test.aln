@@ -5,6 +5,7 @@
 ;;; Implementation lives by topic under tests/audio_rt/c11_oracle_test_mods/; this file keeps the original entry point.
 
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import result :as res)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
@@ -194,6 +195,7 @@
       ((equal clang "") (progn (print "[SKIP] C11 backend audits and differential oracle: clang not found") 0))
       (t (sh/with-temp-dir "adsp-c11-oracle"
            (lambda ((dir str)) -> i64
+             (stage-adsp-abi-header root dir)
              (let* ((e0 (run-sqrt-canon-check clang gcc root dir))
                     (e (if (equal e0 "") (run-oracles clang root dir ps) e0)))
                (if (equal e "") 0 (progn (print-err (cat "[FAIL] " e)) 1)))))))))

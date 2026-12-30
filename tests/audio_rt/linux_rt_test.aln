@@ -6,6 +6,7 @@
 ;;; 4.1, 6.4, 6.7, and 8.4).
 
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import str :as s)
 (import linux_rt_mods.rt_common :only (find-root))
 (import linux_rt_mods.abi_checks :only (run-abi-checks))
@@ -38,6 +39,7 @@
       (t (sh/with-temp-dir "audio_rt_linux"
            (lambda ((tdir str)) -> i64
              (progn
+               (stage-adsp-abi-header root tdir)
                (run-abi-checks root clang gcc tdir)
                (if (null clang)
                  (progn (print "[SKIP] linux_rt_test: clang not found in PATH; only the ABI checks ran") 0)

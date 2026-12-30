@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/plugin_shim/host_helpers_probe.aln -- Host probe and tool-location helpers for audio_rt_host_helpers.aln.
 
 (module plugin_shim.host_helpers_probe
-  (export fmt-f32-line repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines)
+  (export fmt-f32-line repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
+          generate-abi)
   (import sh :as sh)
   (import str :as s)
   (import audio_rt.f32_exact :as fe)
@@ -15,7 +16,18 @@
   (def fmt-f32-line ((tag str) (xs (list f64))) -> str
     (s/join-nonempty (cons tag (fmt-words xs nil)) " "))
 
-  ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else the current directory.
+  ;; Generate the shared declaration-only ABI in the caller's build/include directory.
+  (def generate-abi ((root str) (dir str)) -> str !exec
+    (let* ((path (sh/path-join dir "adsp_abi.h"))
+           (stale (sh/path-join root "ext/audio_rt/adsp_abi.h"))
+           (check (sh/exec-cmd (list "test" "-e" stale) ""))
+           (_ (cond ((fx= (at check 0) 0) (error (cat "stale checkout ABI header: " stale)))
+                    ((not (fx= (at check 0) 1)) (error (cat "cannot check checkout ABI header: " stale))) (t nil)))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                 (sh/path-join root "ext/audio_rt/adsp_abi_gen.aln") dir) "")))
+      (if (fx= (at r 0) 0) path (error (cat "generate ABI " path ": " (at r 1) (at r 2))))))
+
+  ;; Resolve the actual checkout root only; each C/C++ suite owns and cleans its generated include directory.
   (def repo-root () -> str (!fs-ro !exec)
     (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
       (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))

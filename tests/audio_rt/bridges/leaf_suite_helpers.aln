@@ -148,7 +148,7 @@
   ;; Export the real static inlines from Clang's unoptimized IR, preserving instrumentation.
   (def compile-gate-inlines ((clang str) (inc str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
     (let* ((obj (sh/path-join tmp (cat "gate_inlines_" tag ".o")))
-           (r (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-g" (cat "-I" inc)
+           (r (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-g" (cat "-I" tmp "/include-relative") (cat "-I" inc) (cat "-I" tmp)
                                         "-include" "native/adsp_gate.h" "-Xclang" "-femit-all-decls"
                                         "-Xclang" "-disable-llvm-passes")
                                  (append flags (list "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-"))) ""))

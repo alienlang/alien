@@ -48,7 +48,7 @@
 ;; Kernels run W1 biquad8, W2 svf16, W3 synth64, W6 comp_lim. Each gets an init at 48000 and
 ;; four 128-frame blocks, and W1 also gets the 999-frame error call between them, so the error
 ;; exit faces the same callee-saved and hostile-FP checks as the success exits. Expected codes
-;; are ADSP_OK (0) and ADSP_ERR_ARG (-2) of ext/audio_rt/adsp_abi.h.
+;; are ADSP_OK (0) and ADSP_ERR_ARG (-2) of ext/audio_rt/adsp_abi_gen.aln.
 (def adsp_s_smoke_plan ((p (slice u8 mut))) -> i64
   (if (< (len p) 1344) (return -1))
   (let ((e i64 0) (ki i64 0) (nd i64 0))

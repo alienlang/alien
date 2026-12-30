@@ -58,9 +58,9 @@
           (vec "adsp_au_buffer_list" "" 16
                (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))))
 
-  ;; C11 include path for the portable AUv3 header, so its quoted includes resolve from the checkout.
-  (def portable-flags ((root str)) -> (list str)
-    (list "-std=c11" "-iquote" (sh/path-join root "ext/audio_rt/apple")))
+  ;; The portable header stays in the checkout; both ABI include paths point to the suite's fresh temporary output.
+  (def portable-flags ((root str) (dir str)) -> (list str)
+    (list "-std=c11" (cat "-I" dir "/include-relative") (cat "-I" dir) "-iquote" (sh/path-join root "ext/audio_rt/apple")))
 
   ;; The status is a parenthesized signed literal; reuse the layout reader for its magnitude.
   (def check-param-code ((defines (map str str))) -> bool
@@ -80,7 +80,7 @@
   (def check-portable-dwarf ((root str) (dir str) (cc str) (header str)) -> bool !exec
     (let ((object (layout/read-layouts
                     (layout/compile-object cc header (sh/path-join dir "portable.o")
-                      (append (portable-flags root) (list "-fno-eliminate-unused-debug-types" "-x" "c"))))))
+                      (append (portable-flags root dir) (list "-fno-eliminate-unused-debug-types" "-x" "c"))))))
       (each (lambda ((pin record-pin)) -> bool
               (let ((record (at pin 0)))
                 (layout/assert-struct-size object record (at pin 2))
@@ -92,14 +92,14 @@
 
   ;; Read the portable status, channel cap and layout from the C toolchain.
   (def check-portable-layout ((root str) (dir str) (cc str) (target str) (header str)) -> i64 (!io !exec)
-    (let ((defines (layout/read-defines cc header "" (portable-flags root))))
+    (let ((defines (layout/read-defines cc header "" (portable-flags root dir))))
       (layout/assert-define-int defines "__SIZEOF_FLOAT__" 4)
       (layout/assert-define-int defines "__SIZEOF_POINTER__" 8)
       (check-param-code defines)
       (layout/assert-define-int defines "ADSP_AU_MAX_CHANS" 32)
       (cond
         ((equal target "aarch64-apple-darwin")
-         (let* ((dump (run! (list cc "-std=c11" "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete" "-x" "c" header)))
+         (let* ((dump (run! (append (list cc) (portable-flags root dir) (list "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete" "-x" "c" header))))
                 (rows (map-l (lambda ((pin record-pin)) -> (list any)
                          (cons (at pin 0)
                            (cons (list "sizeof" (str (at pin 2)))

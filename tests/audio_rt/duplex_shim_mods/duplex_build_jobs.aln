@@ -36,7 +36,7 @@
   ;; Strict C11 compile command shared by the C shims and the W9 kernel.
   (def- c11-cmd ((cc str) (root str) (tmp str) (flags (list str))) -> (list str)
     (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-D_GNU_SOURCE"
-                  (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android"))
+                  (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) (cat "-I" tmp "/android"))
             flags))
 
   ;; The W9 object with one set of flags. The interposer and Valgrind modes share `plain`.

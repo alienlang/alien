@@ -2,7 +2,7 @@
 (module native.native_core_leaf_s_abi
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool))
+  (import audio_rt_host_helpers :only (find-tool generate-abi))
   (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
   (import bridges.leaf_suite_helpers :only (map-l))
   (import native_leaf_s_mods.native_core_leaf_s_fifo :only (fifo-src))
@@ -97,12 +97,13 @@
          (assertion "ADSP_ABI_VERSION_V1 == 1 && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096 && ADSP_DEFAULT_H_MAX == 4096 && ADSP_PROD_ACTIVE == 1 && ADSP_PROD_PAUSE_REQ == 2")
          (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_spsc_fifo *)0)->buf), float *)")))
 
-  ;; Compile the declarations file against include directories in order, so a mutant directory listed
-  ;; first shadows exactly the header it carries and nothing else. The file sits in its own directory,
-  ;; because a quoted include would otherwise find the unmutated headers beside it.
+  ;; Put the ABI anchor (last directory in incs) first, then preserve mutant-header precedence among other roots.
+  ;; The source sits separately so quoted includes cannot find unmutated headers beside it.
   (def- declarations-argv ((cc str) (incs (list str)) (src str)) -> (list str)
-    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror")
-            (append (map-l (lambda ((d str)) -> str (cat "-I" d)) incs) (list "-fsyntax-only" src))))
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror"
+                  (cat "-I" (car (reverse incs)) "/include-relative"))
+            (append (map-l (lambda ((d str)) -> str (cat "-I" d)) incs)
+                    (list "-fsyntax-only" src))))
 
   ;; Independent changes to real C declarations must fail for an ABI assertion.
   (def- mutations () -> (list (tuple str str str))
@@ -232,7 +233,7 @@
                                     (sh/path-join base "adsp_fifo_leaf_s.h"))))
            (progn
              (write-file decl (declarations))
-             (write-file (sh/path-join base "adsp_abi.h") (read-file (sh/path-join root "ext/audio_rt/adsp_abi.h")))
+             (generate-abi root base)
              (write-file (sh/path-join inc "adsp_gate.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_gate.h")))
              (write-file (sh/path-join inc "adsp_fifo.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")))
              (let ((r (sh/exec-cmd (declarations-argv cc (list inc base) decl) "")))

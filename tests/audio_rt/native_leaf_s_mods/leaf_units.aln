@@ -57,7 +57,7 @@
   ;; Sanitizers instrument the real C translation units in this link.
   (def posix-link-job ((cc str) (inc str) (wd str) (inputs (list str)) (flags (list str)) (bin str)) -> SubJob
     (job (if (null flags) "POSIX unit link" "ASan + UBSan unit link")
-         (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
+         (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" wd "/include-relative") (cat "-I" inc) (cat "-I" wd))
                  flags inputs (list "-pthread" "-lm" "-o" bin)) nil))
 
   ;; Keep the exact-fixture policy for each POSIX runtime mode.

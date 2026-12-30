@@ -12,7 +12,7 @@
   (def- link-rt-job ((root str) (clang str) (tdir str) (objs (list str)) (extra (list str)) (out str)) -> SubJob
     (let ((emit-dir (sh/path-join tdir "emitted")))
       (job out (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                             (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" emit-dir))
+                             (cat "-I" tdir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" emit-dir))
                        extra objs
                        (list (sh/path-join emit-dir "adsp_w1_gain_mix.c") (sh/path-join emit-dir "adsp_w1_biquad8.c")
                              (sh/path-join emit-dir "adsp_w2_svf16.c") (sh/path-join emit-dir "adsp_w1_delay.c")

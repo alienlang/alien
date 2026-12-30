@@ -6,7 +6,7 @@
   (import str :as s)
   (import audio_rt.obj_elf :as oe)
   (import bridges.leaf_suite_helpers :only (map-l))
-  (import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts))
+  (import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts generate-abi))
   (import fuzz_ir_mods.fuzz_contracts :only (check-bounds-contract check-conv-float-positions check-cvt-huge-contract check-ir-contract check-layout-contract check-step-contract check-store-contract))
   (import fuzz_ir_mods.fuzz_emit :only (FuzzGen boundary-source compile-driver fuzz-js-drv gen-all-loop fuzzgen-a64 fuzzgen-c11 fuzzgen-wf fuzzgen-wu stimuli))
   (export run-in)
@@ -67,10 +67,10 @@
                  (progn (print-err "[FAIL] fuzz a64 chmod") 1)))))))))
 
   ;; Check the shipped event layout used by the packed native stimulus.
-  (def- check-event-abi ((root str) (cc str) (flags (list str))) -> bool (!io !exec)
+  (def- check-event-abi ((root str) (dir str) (cc str) (flags (list str))) -> bool (!io !exec)
     (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-ffreestanding" "-fsyntax-only"
                                      "-Xclang" "-fdump-record-layouts-complete"
-                                     "-include" (sh/path-join root "ext/audio_rt/adsp_abi.h"))
+                                     "-include" (generate-abi root dir))
                                flags (list "-x" "c" "/dev/null")) "")))
       (if (fx= (at r 0) 0)
         (check-clang-layouts (s/split-lines (at r 1))
@@ -100,7 +100,7 @@
            ;; 1. x86-64 C11 0-ULP check (fused, only on x86_64 with FMA + clang)
            (ran-c11 (and has-cc has-fma))
            (r-c11 (if ran-c11
-                    (let ((r (xa-try (lambda () (if (check-event-abi root (or cc "") nil)
+                    (let ((r (xa-try (lambda () (if (check-event-abi root tdir (or cc "") nil)
                                                     (check-c11 root tdir fpath (or cc "") n gen) 1)))))
                       (if (eq (at r 0) 'ok) (at r 1)
                         (progn (print-err (cat "[FAIL] fuzz x64 C11 lane: " (str (at r 1)))) 1)))
@@ -109,7 +109,7 @@
            (qemu (find-qemu))
            (ran-a64 (and has-cc (not (null qemu))))
            (r-a64 (if ran-a64
-                    (let ((r (xa-try (lambda () (if (check-event-abi root (or cc "") (list "--target=aarch64-linux-gnu"))
+                    (let ((r (xa-try (lambda () (if (check-event-abi root tdir (or cc "") (list "--target=aarch64-linux-gnu"))
                                                     (check-a64 root tdir fpath (or cc "") (or qemu "") n gen) 1)))))
                       (if (eq (at r 0) 'ok) (at r 1)
                         (progn (print-err (cat "[FAIL] fuzz a64 lane: " (str (at r 1)))) 1)))

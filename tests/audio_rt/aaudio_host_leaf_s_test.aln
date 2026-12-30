@@ -5,7 +5,7 @@
 (import cli :as cli)
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (emit-aaudio-header))
+(import audio_rt_host_helpers :only (emit-aaudio-header stage-adsp-abi-header))
 (import bridges.leaf_abi_build :as probe)
 (import bridges.leaf_suite_helpers :only (map-l plant! kill-count cmd-must alien-s-cmd))
 (import bridges.aaudio_host_cases :only (cases answers))
@@ -90,7 +90,7 @@
 
 ;; Compile the contract file against the generated public header, the leaf header in dir and an AAudio header.
 (def- contract-cmd ((c Suite) (cc str) (dir str) (sdk (list str))) -> (list str)
-  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir)
+  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" (in-tmp c "include-relative") "-I" dir "-I" (suite-tmp c))
           (append sdk (list "-I" (in-tmp c "android") "-I" (sh/path-join (suite-root c) "ext/audio_rt") (in-tmp c "src/contract.c")))))
 
 ;; Flags that make a host compiler see the fake SDK as Android's.
@@ -225,6 +225,7 @@
        (if-some (cc (sh/which "cc"))
          (sh/with-temp-dir "aaudio-host-leaf"
            (lambda ((tmp str)) -> i64
+             (stage-adsp-abi-header root tmp)
              (let* ((c (make-suite root tmp cc host)) (text (read-file (source-path c))))
                (check-objects c text)
                (if (fx= (check-contract c text ndk) 0) (check-behavior c text) 1))))

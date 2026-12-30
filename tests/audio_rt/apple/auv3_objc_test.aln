@@ -2,6 +2,7 @@
 ;;; Execute the shipped AUv3 trampoline on Linux and mutate its source wiring.
 ;;; SDK stand-ins test control flow, not Apple SDK ABI or Objective-C object execution.
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import str :as s)
 (import apple.auv3_objc_contracts :only (kill-contracts))
 (import apple.auv3_lifecycle_build :only (build-host-lifecycle!))
@@ -55,7 +56,7 @@ struct AdspAuTestBlock { void *isa; int flags, reserved; void *invoke, *descript
   (let ((file (sh/path-join dir "trampoline.m")) (obj (sh/path-join dir "trampoline.o")))
     (write-file file (translation-unit src))
     (cmd-must "AUv3 trampoline compile" (list cc "-fblocks" "-std=c11" "-D_POSIX_C_SOURCE=200809L" "-O2" "-g" "-fno-eliminate-unused-debug-types"
-      "-Wall" "-Wextra" "-Werror" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/apple")) "-c" file "-o" obj))
+      "-Wall" "-Wextra" "-Werror" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/apple")) "-c" file "-o" obj))
     obj))
 
 ;; Pin every raw fixture offset against the object compiled from the shipped C header.
@@ -229,4 +230,4 @@ struct AdspAuTestBlock { void *isa; int flags, reserved; void *invoke, *descript
           ((null cc) (print "[SKIP] auv3_objc_test native trampoline: clang not found") 0)
           ((null (sh/which "readelf")) (print "[SKIP] auv3_objc_test native trampoline: readelf not found") 0)
           ((null (sh/which "timeout")) (print "[SKIP] auv3_objc_test native trampoline: timeout not found") 0)
-          (t (sh/with-temp-dir "auv3-objc" (lambda ((dir str)) -> i64 (run-suite root dir cc src target)))))))
+          (t (sh/with-temp-dir "auv3-objc" (lambda ((dir str)) -> i64 (stage-adsp-abi-header root dir) (run-suite root dir cc src target)))))))

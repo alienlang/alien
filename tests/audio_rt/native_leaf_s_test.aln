@@ -2,7 +2,7 @@
 ;;; header parity gate, validation precedence checks, and ASan/UBSan concurrency regression suite for
 ;;; `lib/audio_rt/adsp_native_leaf_s.aln` (Wave 3C Typed Alien-S C11 retirement).
 
-(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target))
+(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target stage-adsp-abi-header))
 (import sh :as sh)
 (import str :as s)
 (import native_leaf_s_mods.checked_jobs :only (checked-jobs))
@@ -40,6 +40,7 @@
     (if (null lnm) (print "[INFO] native_leaf_s_test: checking Mach-O undefined symbols directly in nlist"))
     (sh/with-temp-dir "adsp-leaf-s"
       (lambda ((tmp str)) -> i64
+        (stage-adsp-abi-header root tmp)
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "adsp_native_leaf_s.h"))
                (ordered (host-first target specs nil))

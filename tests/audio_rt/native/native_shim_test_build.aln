@@ -40,7 +40,7 @@
         (cons (cons (cat "native shim header inlines (" tag ")")
                     (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                   "-ffunction-sections" "-Dinline=inline __attribute__((used))"
-                                  (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                  (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
                                   "-include" (if (or (equal tag "capture") (equal tag "oboe")) "native/adsp_gate.h" "native/adsp_swap_rack.h")
                                   "-x" "c" "-c" "/dev/null" "-o" (inlines-obj tmp tag))
                             (cdr (car rows))))
@@ -127,9 +127,9 @@
       (let ((r (check-shim linked done (car (car modes))))) (fx+ r (check-shims linked done (cdr modes))))))
 
   ;; Compile the public header as strict C++17 and check both getter declarations.
-  (def check-swap-rack-cxx17 ((clangxx str) (root str)) -> i64 (!io !exec)
+  (def check-swap-rack-cxx17 ((clangxx str) (root str) (tmp str)) -> i64 (!io !exec)
     (if-some (ast (run-out (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                                 (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "native/adsp_swap_rack.h" "-x" "c++" "/dev/null"
+                                 (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) "-include" "native/adsp_swap_rack.h" "-x" "c++" "/dev/null"
                                  "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_swap_rack_") "adsp_swap_rack.h C++17"))
       (let ((type " 'uint32_t (const struct adsp_swap_rack *)'"))
         (if (and (s/contains ast (cat "adsp_swap_rack_state" type)) (s/contains ast (cat "adsp_swap_rack_active_idx" type)))

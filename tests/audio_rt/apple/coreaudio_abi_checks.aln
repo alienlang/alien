@@ -23,6 +23,7 @@
   (export core-field-types all-field-types check-emitter)
   (import sh :as sh)
   (import str :as s)
+  (import audio_rt_host_helpers :only (stage-adsp-abi-header adsp-abi-includes))
   (import bridges.leaf_suite_helpers :only (c-cmd each need! plant!))
 
   ;; The one assertion shape. Taking the field's address keeps its top-level qualifiers in the
@@ -225,8 +226,9 @@
   ;; Read one C11 probe from standard input against the headers in `dir`. `platform` says whether
   ;; the probe sees __APPLE__, rather than leaving that to whichever host runs the suite.
   (def- c-probe ((root str) (dir str) (cc str) (platform str) (src str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (c-cmd cc (list (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")) platform
-                                 "-fsyntax-only" "-x" "c" "-")) src))
+    (sh/exec-cmd (c-cmd cc (append (stage-adsp-abi-header root dir)
+                                 (list (cat "-I" (sh/path-join root "ext/audio_rt")) platform
+                                       "-fsyntax-only" "-x" "c" "-"))) src))
 
   ;; A probe tail that refuses a header which leaves either assertion helper defined behind it.
   (def- no-leaked-helpers () -> str
@@ -318,7 +320,7 @@
   ;; and no __APPLE__ from the host.
   (def- cxx-cmd ((root str) (dir str) (cxx str) (tail (list str))) -> (list str)
     (append (list cxx "-std=c++17" "-nostdinc++" "-Wall" "-Wextra" "-Werror" "-Wold-style-cast" "-U__APPLE__"
-                  (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))) tail))
+                  (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))) tail))
 
   ;; Every entry point the two headers declare on every platform.
   (def- cxx-caller-names () -> (list str)
@@ -389,6 +391,7 @@
 
   ;; Check the staged headers' comments, guards and C++ probes, then the emitter itself in a directory of its own.
   (def check-emitter ((root str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (stage-adsp-abi-header root dir)
     (check-comments dir)
     (check-header-scope root dir cc)
     (check-cxx root dir)

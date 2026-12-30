@@ -121,7 +121,7 @@
   ;; Probe both public header modes without a C main. The separate <=30-line GCC -O2
   ;; -fstrict-aliasing C caller checks adsp_s_swap_finish_init and adsp_s_clap_init_scratch.
   (def header-flags ((inc str) (wd str) (inline bool)) -> (list str)
-    (let ((includes (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd)
+    (let ((includes (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" wd "/include-relative") (cat "-I" inc) (cat "-I" wd)
                          "-include" "native/adsp_fifo.h" "-include" "native/adsp_swap_rack.h"
                          "-include" "clap/adsp_clap_adapter.h")))
       (append (if inline (list "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES=1")

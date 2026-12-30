@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Generate adsp_aaudio.h, the public C11 and C++ header of the Android AAudio shim, into a build directory.
 ;;; Run from the repository root with build/alien-run ext/audio_rt/android/emit_adsp_aaudio_h.aln <out>/android/adsp_aaudio.h
-;;; and compile with -Iext/audio_rt -I<out> -I<out>/android. The first finds native/adsp_gate.h, the second
-;;; "android/adsp_aaudio.h", and the third the plain "adsp_aaudio.h" of adsp_aaudio_duplex.h and adsp_oboe_host.hpp.
+;;; First run build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>.
+;;; Compile with -I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android: the empty relative anchor
+;;; resolves native/adsp_gate.h's ../adsp_abi.h; the Android directory supplies the plain adsp_aaudio.h.
 ;;; The tables below are declarations only. aaudio_core_leaf_s_test compares every record size, field offset,
 ;;; constant and core prototype with adsp_aaudio_core_leaf_s.als, and aaudio_host_leaf_s_test does the same for
 ;;; the NDK values and the two Android functions, so a drifted table fails there.

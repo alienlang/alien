@@ -23,9 +23,9 @@
 
   ;; Build the static inline gate functions of adsp_gate.h as ordinary symbols. The object holds
   ;; the production header's code, so the drivers don't carry a second copy of the gate protocol.
-  (def build-gate-inlines ((cc str) (include str) (obj str)) -> bool (!exec !io)
-    (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Dstatic=" "-Dinline=" include
-                  "-include" "native/adsp_gate.h" "-x" "c" "-c" "/dev/null" "-o" obj) ""))
+  (def build-gate-inlines ((cc str) (includes (list str)) (obj str)) -> bool (!exec !io)
+    (run-ok (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Dstatic=" "-Dinline=")
+                    includes (list "-include" "native/adsp_gate.h" "-x" "c" "-c" "/dev/null" "-o" obj)) ""))
 
   ;; Join one rendered line per register number.
   (def- lines ((regs (list i64)) (line (fn (i64) str))) -> str

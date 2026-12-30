@@ -3,7 +3,7 @@
   (export check-teardown instrument-allocators)
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (compile-sanitizer-main find-tool probe-sanitizer))
+  (import audio_rt_host_helpers :only (compile-sanitizer-main find-tool probe-sanitizer stage-adsp-abi-header))
   (import apple.auv3_lifecycle_build :only (lifecycle-argv lifecycle-source))
   (import bridges.leaf_suite_helpers :only (alien-s-cmd c-cmd all-p bad in-dir plant!))
 
@@ -21,11 +21,12 @@
   ;; The C header object exports the remaining gate inlines for the driver, not the AUv3 lifecycle.
   ;; The render bridge, lifecycle, core and driver atomics must all be instrumented for TSan.
   (def- build-teardown ((root str) (dir str) (target str) (cc str) (flags (list str)) (leaves (list str)) (src str)) -> bool (!io !fs !exec)
-    (let* ((audio (sh/path-join root "ext/audio_rt")) (path (sh/path-join dir "teardown_life.als"))
+    (let* ((includes (stage-adsp-abi-header root dir))
+           (audio (sh/path-join root "ext/audio_rt")) (path (sh/path-join dir "teardown_life.als"))
            (obj (sh/path-join dir "teardown_life.o")) (gate (sh/path-join dir "teardown_inline.o"))
            (atomics (if (member "-fsanitize=thread" flags) (list "--tsan-atomics") nil))
-           (cmd (append (c-cmd cc flags) (list "-g" "-Dcalloc=auv3_busy_calloc" "-Dfree=auv3_busy_free"
-                       "-Dposix_memalign=auv3_busy_memalign" "-I" dir "-I" audio))))
+           (cmd (append (c-cmd cc flags) includes (list "-g" "-Dcalloc=auv3_busy_calloc" "-Dfree=auv3_busy_free"
+                       "-Dposix_memalign=auv3_busy_memalign" "-I" audio))))
       (write-file path (instrument-allocators src "auv3_busy"))
       (and (ok (lifecycle-argv root target path obj atomics))
            (ok (append cmd (list "-Dstatic=" "-Dinline=" "-include" "native/adsp_gate.h" "-x" "c" "-c" "/dev/null" "-o" gate)))

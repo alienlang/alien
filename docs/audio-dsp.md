@@ -280,6 +280,8 @@ out-of-line symbol with hidden visibility, not a `static inline` function. The l
 `--hidden`, but the five `adsp_auv3_adapter_*` entry points explicitly use default symbol visibility.
 
 ```bash
+# Generate the shared ABI and its empty relative-include anchor in the same output directory.
+build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>
 # One output directory per build. <target> is x86-64-linux, aarch64-linux, aarch64-linux-android
 # (with --android-api 29), aarch64-apple-darwin (with --minos 14.0), aarch64-apple-ios or
 # aarch64-apple-ios-sim (both with --minos 17.0). Build only the modules the shim links.
@@ -357,16 +359,17 @@ build/alien-run ext/audio_rt/android/emit_adsp_aaudio_h.aln <out>/android/adsp_a
 build/alien-run ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln <out>/android/adsp_aaudio_duplex.h
 
 # Then compile the shim against those headers, for example the Android duplex core:
-aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> -I<out>/android \
+aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror \
+  -I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android \
   -c ext/audio_rt/android/adsp_aaudio_duplex.c -o <out>/adsp_aaudio_duplex.o
 # Compile the macOS arm64 AUv3 wrapper with its generated header.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
-  -fobjc-arc -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
+  -fobjc-arc -O2 -Wall -Wextra -Werror -I<out>/include-relative -I<out> -Iext/audio_rt \
   -c ext/audio_rt/apple/adsp_auv3.m -o <out>/adsp_auv3.o
 
 # Link the wrapper, callback gate, and AUv3 leaves.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
-  -dynamiclib -O2 -Iext/audio_rt -I<out> \
+  -dynamiclib -O2 -I<out>/include-relative -I<out> -Iext/audio_rt \
   <out>/adsp_auv3.o \
   ext/audio_rt/native/adsp_gate.c <out>/adsp_native_leaf_s.o <out>/adsp_native_core_leaf_s.o \
   <out>/adsp_plugin_leaf_s.o <out>/adsp_auv3_render_leaf_s.o \
@@ -385,6 +388,7 @@ mkdir -p "$out"
 # The CoreAudio ABI tables are Alien data. This writes adsp_coreaudio.h and
 # adsp_coreaudio_duplex.h into "$out" and "$out/apple"; nothing generated is checked in.
 build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_coreaudio_abi.aln "$out"
+build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln "$out"
 ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_val_fill:3:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
@@ -395,9 +399,40 @@ build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir 
   --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o"
 ```
 
-Compile the CoreAudio core shell and any C caller with `-I<out> -Iext/audio_rt`. The generated views include the gate and FIFO
-headers as `"native/..."`, so they don't depend on where a build staged them, and each view asserts every
-constant, struct size, alignment and field offset from the tables.
+Compile the CoreAudio core shell and any C caller with `-I<out>/include-relative -I<out> -Iext/audio_rt`.
+The generated views include the gate and FIFO headers as `"native/..."`, so they don't depend on where a build
+staged them, and each view asserts every constant, struct size, alignment and field offset from the tables.
+
+The shared kernel and plugin ABI is emitted from structured constant, record, field and function rows in
+[`adsp_abi_gen.aln`](../ext/audio_rt/adsp_abi_gen.aln), not a checked-in C header. Generate it into a private include
+root before compiling any audio C/C++ shim:
+
+```bash
+build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>
+```
+
+Pass `-I<out>/include-relative` FIRST, before `-I<out>`, `-Iext/audio_rt` and every other `-I` directory,
+to every C/C++ shim compile. The emitter creates the anchor as an empty directory: an unchanged
+`../adsp_abi.h` include resolves through it to `<out>/adsp_abi.h`, while `-include adsp_abi.h` resolves
+through `<out>`. A later anchor lets a stale header in another include directory's parent win instead.
+Delete any stale checked-in `ext/audio_rt/adsp_abi.h` from overlay checkouts; quoted includes beside it
+search the source directory before any `-I` option. No public headers or checkout trees need copying.
+The emitter preserves the metadata contracts and pins every record's size, alignment and member offsets for
+C11 and C++17 on 64-bit targets. Pointer-free event and note-map pins remain active on 32-bit targets
+(the event alignment follows `double`); only pointer-bearing metadata records have 64-bit-only pins.
+Directory and file write failures fail closed and name the target. Every standalone suite freshly generates its own header and
+anchor inside its existing temporary directory, whose cleanup removes both.
+
+For an out-of-tree C11 or C++17 include check without any platform SDK:
+
+```bash
+out=build/audio-abi
+build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln "$out"
+cc -std=c11 -fsyntax-only -I"$out/include-relative" -I"$out" -Iext/audio_rt \
+  -include native/adsp_gate.h -x c /dev/null
+clang -std=c++17 -fsyntax-only -I"$out/include-relative" -I"$out" -Iext/audio_rt \
+  -include native/adsp_gate.h -x c++ /dev/null
+```
 
 `--hidden` matters. Without it the generated header drops the hidden-visibility pragma, and a shared plugin
 grows PLT entries for leaves that should stay private. The shims include the generated headers with angle
@@ -433,18 +468,25 @@ ALIEN_REQUIRE_NDK=1 build/alien-run --lib-dir lib --lib-dir tools/scripts \
 strict mode, the suite reports that NDK check as `[SKIP]`, never as verified. The fake SDK contract still runs.
 
 Windows is the exception, because its shims still default to C copies of the leaves (the CLAP adapter uses native
-objects on every target). A default `_WIN32` build needs no generated header, and links just one leaf object, the FIFO,
-which has no C version. The gate, hot-swap rack and WASAPI shim each define
+objects on every target). A default `_WIN32` build needs no generated leaf header, but still generates the shared ABI
+and links one leaf object, the FIFO, which has no C version. The gate, hot-swap rack and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
 `--target x86-64-windows` and without `--hidden`, which COFF doesn't have. For WASAPI, build this leaf next to the native and core leaves, then compile
-`adsp_wasapi.c` with `-DADSP_USE_WIN64_COFF_OBJ -I<out>` and link these three objects and the FIFO:
+`adsp_wasapi.c` with `-DADSP_USE_WIN64_COFF_OBJ -I<out>/include-relative -I<out> -Iext/audio_rt`
+(the anchor must be the first `-I` option) and link these three objects and the FIFO:
 
 ```bash
 build/alien --alien-s -O2 --verify-ir --target x86-64-windows \
   --file ext/audio_rt/windows/adsp_wasapi_leaf_s.als \
   --out-obj <out>/adsp_wasapi_leaf_s.o --emit-header <out>/adsp_wasapi_leaf_s.h
+# Generate adsp_native_leaf_s.h and adsp_native_core_leaf_s.h with their objects above,
+# using x86-64-windows without --hidden; then compile the shim against all three.
+build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>
+x86_64-w64-mingw32-gcc -std=c11 -O2 -DADSP_USE_WIN64_COFF_OBJ \
+  -I<out>/include-relative -I<out> -Iext/audio_rt \
+  -c ext/audio_rt/windows/adsp_wasapi.c -o <out>/adsp_wasapi.o
 ```
 
 The C file compares each layout offset the leaf uses with that header, so a moved field stops the build. A
@@ -570,9 +612,10 @@ timings are development measurements of a test tool.
     --out-obj <out>/adsp_coreaudio_core_leaf_s.o --emit-header <out>/adsp_coreaudio_core_leaf_s.h
   ```
 
-  Replace the target and drop `--minos` for Linux. Generate the CoreAudio views into the same directory,
-  add it and `ext/audio_rt` to the C include path,
-  and link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
+  Replace the target and drop `--minos` for Linux. Generate the CoreAudio views into the same directory
+  and the shared ABI with `build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>`. Pass
+  `-I<out>/include-relative -I<out>` before every other include directory, including `ext/audio_rt`, to the C compiler.
+  Link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
   and no BSS. Its callback leaves allocate nothing. The shell makes three leaf calls per callback, one more
   before each kernel call and a last one that ends the loop. With a kernel that does nothing, a callback of 64
   to 512 frames takes between 7 ns less and 3 ns more (-1.7% to +4.1%) than in the earlier C shell on x86-64.
@@ -583,11 +626,14 @@ timings are development measurements of a test tool.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio_duplex.c`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and a full-duplex paired input/output restart unit with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln) and
   [`emit_adsp_aaudio_duplex_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_duplex_h.aln) write `adsp_aaudio.h`
-  and `adsp_aaudio_duplex.h` to `<out>/android/`. Compile with `-Iext/audio_rt` for `native/` dependencies, `-I<out>`
-  for `android/` includes, and `-I<out>/android` for bare header names in the duplex C shell and Oboe host.
+  and `adsp_aaudio_duplex.h` to `<out>/android/`. Generate the shared ABI with
+  `build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>`, and compile with
+  `-I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android` (anchor first): `-I<out>` resolves `android/`
+  includes, `-Iext/audio_rt` resolves `native/` dependencies, and `-I<out>/android` resolves bare header names
+  in the duplex C shell and Oboe host.
   The duplex header's size, alignment and field-offset assertions are 64-bit only. Its C++17 type checks live
   in the test suite, so the public header does not require C++ standard library headers.
-  If you ship the native library, ship both public headers with it.
+  If you ship the native library, ship both public AAudio headers and the generated shared ABI header with it.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
   link the object into the same executable or shared library as the adapter. The AAudio core now lives

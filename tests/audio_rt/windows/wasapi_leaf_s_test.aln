@@ -7,7 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool repo-root))
+(import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
 (import bridges.leaf_suite_helpers :only (each host-target))
 (import windows.wasapi_build :only (leaf-src must check-a64-atomics build-target check-trace trace build-host check-windows-link))
 (import windows.wasapi_faults :only (leaf-faults copy-faults shim-faults check-layout-pins kill-leaf-faults private-tree kill-copy-faults check-asan))
@@ -54,7 +54,7 @@
                  (list clang "--target=aarch64-linux-gnu" "-march=armv8-a" "-mno-outline-atomics" "-O2"
                        "-std=c11" "-Wall" "-Werror" "-ffreestanding" "-nostdlibinc"
                        "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES" "-UADSP_USE_WIN64_COFF_OBJ"
-                       "-I" probe "-I" (sh/path-join root "ext/audio_rt") "-c" src "-o" obj))
+                       "-I" (sh/path-join dir "include-relative") "-I" probe "-I" dir "-I" (sh/path-join root "ext/audio_rt") "-c" src "-o" obj))
            (check-a64-atomics obj "C fallback" "wasapi_c_" objdump (if llvm "--disassemble-symbols=" "--disassemble="))
            (print "[OK] wasapi_leaf_s_test (AArch64 C fallbacks: publish stlr, acquire ldar, detach ldaxr/stlxr)")
            t))))
@@ -65,6 +65,7 @@
     (sh/with-temp-dir "adsp-wasapi-leaf"
       (lambda ((tmp str)) -> i64
         (let ((dir (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp))) (nm (find-tool "nm")))
+          (stage-adsp-abi-header root dir)
           (each (lambda ((t0 str)) -> bool (build-target root dir t0 nm)) (list "x86-64-linux" "aarch64-linux" "x86-64-windows"))
           (check-c-atomics root dir)
           (check-windows-link root dir)

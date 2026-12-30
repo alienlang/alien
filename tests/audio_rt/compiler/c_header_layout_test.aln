@@ -81,7 +81,7 @@
                                                                      ((equal stem "adsp_aaudio_core")
                                                                       (list "-x" "c" "-fno-eliminate-unused-debug-types"))
                                                                      (t nil))
-                                                               (list "-std=c11" "-fPIC" (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt"))))))
+                                                               (list "-std=c11" "-fPIC" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt"))))))
                                       acc)))))
 
 ;; Link specs for the four audio objects.
@@ -435,12 +435,128 @@
       (layout/assert-field-offset object name (car (car fields)) (cdr (car fields)))
       (chl-check-offsets object name (cdr fields)))))
 
+;; Pin all 26 value constants independently; the two guards and declaration macro complete the original 29 defines.
+(def- chl-public-constants () -> (list (pair str str))
+  '(("ADSP_ABI_VERSION_V1" . "1u") ("ADSP_OK" . "0") ("ADSP_ERR_SLAB" . "-1")
+    ("ADSP_ERR_ARG" . "-2") ("ADSP_ERR_FULL" . "-3") ("ADSP_ERR_MALFORMED" . "-4") ("ADSP_ERR_UNSTABLE" . "-5")
+    ("ADSP_EV_FLAG_SINGLE" . "0u") ("ADSP_EV_FLAG_GROUP_HEAD" . "1u") ("ADSP_EV_FLAG_GROUP_MEMBER" . "2u")
+    ("ADSP_EV_PARAM" . "1u") ("ADSP_EV_PARAM_GROUP" . "2u") ("ADSP_EV_BANK" . "3u")
+    ("ADSP_EV_BANK_COEF" . "4u") ("ADSP_EV_CUSTOM_BASE" . "16u")
+    ("ADSP_STAT_REJECTED_CALLS" . "0u") ("ADSP_STAT_MALFORMED_EVENTS" . "1u") ("ADSP_STAT_LATE_EVENTS" . "2u")
+    ("ADSP_STAT_REJECTED_BANKS" . "3u") ("ADSP_STAT_DROPPED_EVENTS" . "4u") ("ADSP_STAT_COUNT" . "5u")
+    ("ADSP_MAX_PARAMS" . "64u") ("ADSP_MAX_VOICES" . "64u") ("ADSP_PARAM_NONE" . "UINT32_MAX")
+    ("ADSP_PITCH_HZ" . "0u") ("ADSP_PITCH_DT_NORM" . "1u")))
+
+;; Reject any changed constant, including signed return codes and the custom event range.
+(def- chl-pin-constants ((defines (map str str)) (rows (list (pair str str)))) -> bool
+  (if (null rows) t
+    (progn (chl-assert-equal (car (car rows)) (get-or defines (car (car rows)) "missing") (cdr (car rows)))
+           (chl-pin-constants defines (cdr rows)))))
+
+;; Compile freestanding 32-bit targets with Clang, so pointer-sized layout assertions cannot reject supported headers.
+(def- chl-check-32-bit ((cc str) (header str) (defines (map str str))) -> bool (!io !fs-ro !exec)
+  (if (not (has defines "__clang__"))
+    (progn (print (cat "[SKIP] c_header_layout_test (32-bit Clang cross-target pins): " cc " is not Clang")) t)
+    (chl-check-32-targets cc header '("wasm32-unknown-unknown" "armv7a-none-eabi" "i686-linux-gnu"))))
+
+;; Pointer-free size faults must hit active assertions on every 32-bit target and in both languages.
+(def- chl-check-32-faults ((cmd (list str)) (text str) (rows (list (pair str str)))) -> bool !exec
+  (if (null rows) t
+    (let* ((record (car rows)) (old (cat "sizeof(struct " (car record) ") == " (cdr record)))
+           (bad (chl-str/replace-all text old (cat "sizeof(struct " (car record) ") == 32")))
+           (fault (chl-sh/exec-cmd cmd bad)))
+      (chl-assert-equal "32-bit fault site present" (not (equal text bad)) t)
+      (chl-assert-equal (cat "32-bit pointer-free assertion " (car record))
+        (and (not (fx= (at fault 0) 0)) (chl-str/contains (at fault 2) (cat (car record) " ABI size mismatch"))) t)
+      (chl-check-32-faults cmd text (cdr rows)))))
+
+;; Keep valid pointer-bearing declarations compilable while testing the pointer-free assertions.
+(def- chl-check-32-dialects ((cc str) (header str) (target str) (cpps (list bool))) -> bool (!fs-ro !exec)
+  (if (null cpps) t
+    (let* ((cpp (car cpps))
+           (cmd (list cc (cat "--target=" target) (if cpp "-std=c++17" "-std=c11")
+                      "-ffreestanding" "-Werror" "-fsyntax-only" "-x" (if cpp "c++" "c") "-"))
+           (text (cat (read-file header) "\nADSP_DECLARE_KERNEL(adsp_abi_32_probe);\n"))
+           (r (chl-sh/exec-cmd cmd text)))
+      (chl-assert-equal (cat target " ABI header: " (at r 2)) (at r 0) 0)
+      (chl-check-32-faults cmd text '(("adsp_event" . "24") ("adsp_note_map" . "28")))
+      (chl-check-32-dialects cc header target (cdr cpps)))))
+
+;; Compile and fault-check both languages on every supported freestanding 32-bit target.
+(def- chl-check-32-targets ((cc str) (header str) (targets (list str))) -> bool (!fs-ro !exec)
+  (if (null targets) t
+    (progn (chl-check-32-dialects cc header (car targets) (list nil t))
+           (chl-check-32-targets cc header (cdr targets)))))
+
+;; Invalid output arguments must report usage before creating a header or anchor in the working directory.
+(def- chl-check-generator-args ((root str) (dir str) (rows (list (list str)))) -> bool (!fs-ro !exec)
+  (if (null rows) t
+    (let ((r (chl-sh/exec-in-dir dir nil
+               (append (list (chl-sh/path-join root "build/alien-run") "--lib-dir" (chl-sh/path-join root "lib")
+                             (chl-sh/path-join root "ext/audio_rt/adsp_abi_gen.aln")) (car rows)) "")))
+      (chl-assert-equal "ABI generator usage exit" (at r 0) 2)
+      (chl-assert-equal "ABI generator usage diagnostic" (at r 2) "Usage: adsp_abi_gen.aln <out_dir>\n")
+      (chl-assert-equal "invalid ABI output creates no header" (chl-sh/exists-p (chl-sh/path-join dir "adsp_abi.h")) nil)
+      (chl-assert-equal "invalid ABI output creates no anchor" (chl-sh/exists-p (chl-sh/path-join dir "include-relative")) nil)
+      (chl-check-generator-args root dir (cdr rows)))))
+
+;; A leftover checkout header must be rejected before any attempt to run that checkout's generator.
+(def- chl-check-stale-checkout ((dir str)) -> bool (!fs !exec !try)
+  (let* ((root (chl-sh/path-join dir "stale-checkout"))
+         (audio (chl-sh/path-join root "ext/audio_rt")))
+    (or (chl-sh/mkdir-p audio) (error (cat "cannot create stale-header fixture: " audio)))
+    (write-file (chl-sh/path-join audio "adsp_abi.h") "stale checkout header\n")
+    (chl-reject (xa-try (lambda () (chl-host/generate-abi root dir))) "stale checkout ABI header")))
+
+;; A poisoned parent must lose to the anchor, while a bad generated header must still fail beside a good stale parent.
+(def- chl-check-stale-parent ((cc str) (root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((parent (chl-sh/path-join dir "stale-parent")) (out (chl-sh/path-join parent "out"))
+         (header (chl-host/generate-abi root out)) (text (read-file header))
+         (stale (chl-sh/path-join parent "adsp_abi.h"))
+         (includes (append (chl-host/adsp-abi-includes out) (list (cat "-I" (chl-sh/path-join root "ext/audio_rt")))))
+         (cmd (append (list cc "-std=c11" "-D_WIN32" "-Werror" "-fsyntax-only")
+                      includes (list "-include" "native/adsp_gate.h" "-x" "c" "/dev/null"))))
+    (write-file stale "#error poisoned parent ABI header\n")
+    (let ((good (chl-sh/exec-cmd cmd ""))
+          (old (chl-sh/exec-cmd (append (list cc (cat "-I" out)) (cdr cmd)) "")))
+      (chl-assert-equal (cat "anchor-first poisoned parent: " (at good 2)) (at good 0) 0)
+      (chl-assert-equal "old include order must hit poisoned parent"
+        (and (not (fx= (at old 0) 0)) (chl-str/contains (at old 2) "poisoned parent ABI header")) t))
+    (write-file stale text)
+    (let ((bad (chl-str/replace-all text "sizeof(struct adsp_event) == 24" "sizeof(struct adsp_event) == 32")))
+      (chl-assert-equal "parent fault site present" (not (equal text bad)) t)
+      (write-file header bad)
+      (let ((fault (chl-sh/exec-cmd cmd "")))
+        (chl-assert-equal "good stale parent cannot hide generated ABI fault"
+          (and (not (fx= (at fault 0) 0)) (chl-str/contains (at fault 2) "adsp_event ABI size mismatch")) t)))
+    (write-file header text)
+    (chl-assert-equal "restored header beside stale parent" (at (chl-sh/exec-cmd cmd "") 0) 0)
+    (print "c_header_layout stale parent: anchor-first PASS, old-order FAIL, generated-fault FAIL, restored PASS")
+    t))
+
 ;; Pin the public event and metadata layouts using the widths and alignment of their declared ABI types.
-(def- chl-check-public-abi ((cc str) (root str) (dir str)) -> bool !exec
-  (let* ((header (chl-sh/path-join root "ext/audio_rt/adsp_abi.h"))
+(def- chl-check-public-abi ((cc str) (root str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (chl-check-generator-args root dir (list nil (list "") (list "-") (list "--output") (list dir dir)))
+  (let* ((_ (write-file (chl-sh/path-join dir "adsp_abi.h") "stale generated header must be replaced\n"))
+         (header (chl-host/generate-abi root dir))
          (obj (chl-sh/path-join dir "public-abi.o"))
          (_ (layout/compile-object cc header obj '("-x" "c" "-fno-eliminate-unused-debug-types")))
          (abi (layout/read-layouts obj)))
+    ;; All 29 macro contracts are independent of the emitter: 26 values, two guards and the compiled function macro.
+    (let ((defines (layout/read-defines cc header "" '("-std=c11"))))
+      (chl-pin-constants defines (chl-public-constants))
+      (chl-assert-equal "ABI include guard" (has defines "ALIEN_AUDIO_RT_ADSP_ABI_H") t)
+      (chl-assert-equal "event definition guard" (has defines "ADSP_EVENT_DEFINED") t)
+      (chl-check-32-bit cc header defines))
+    ;; Both assertion spellings and the complete declaration macro must compile for real C and C++ callers.
+    (let ((decl "ADSP_DECLARE_KERNEL(adsp_abi_probe);\n"))
+      (let ((c (chl-sh/exec-cmd (list cc "-std=c11" "-ffreestanding" "-Werror" "-fsyntax-only" "-include" header "-x" "c" "-") decl))
+            (cpp (chl-sh/exec-cmd (list cc "-std=c++17" "-ffreestanding" "-Werror" "-fsyntax-only" "-include" header "-x" "c++" "-") decl)))
+        (chl-assert-equal (cat "C ABI declaration macro: " (at c 2)) (at c 0) 0)
+        (chl-assert-equal (cat "C++ ABI declaration macro: " (at cpp 2)) (at cpp 0) 0)))
+    (chl-check-stale-checkout dir)
+    (chl-check-stale-parent cc root dir)
+    (layout/assert-struct-size abi "adsp_event" 24)
     ;; Two 16-bit fields followed by three 32-bit fields occupy 16 bytes before the double.
     (chl-check-offsets abi "adsp_event" '(("kind" . 0) ("flags" . 2) ("target" . 4)
                                          ("when" . 8) ("group" . 12) ("value" . 16)))
@@ -467,6 +583,7 @@
 
 ;; Pin real audio records, including a nested callback and an array of inline structs.
 (def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (chl-check-public-abi cc root dir)
   (if (not (chl-host/stage-coreaudio-headers root dir)) (error "cannot generate the CoreAudio headers"))
   (build-host-lifecycle! root dir (host-target nil))
   (check-lifecycle-declarations cc dir root (list "-std=c11" "-x" "c"))
@@ -481,7 +598,7 @@
                                         (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))
          (aa (nth 0 objects)) (ca (nth 1 objects)) (gate (nth 2 objects)) (rack (nth 3 objects))
          (aa-source (chl-aaudio-header dir))
-         (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt")))))
+         (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (chl-sh/path-join root "ext/audio_rt")))))
          (producer (if (has defines "__clang__") "clang" "gcc")))
     (chl-assert-equal "AAudio compiler" (layout/compiler aa) producer)
     (chl-assert-equal "CoreAudio compiler" (layout/compiler ca) producer)
@@ -507,7 +624,6 @@
     (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
     (print (cat "c_header_layout swap rack (" producer "): leaf matches the C headers, "
                 (str (check-rack-abi cc root dir)) " planted declaration faults refused"))
-    (chl-check-public-abi cc root dir)
     (chl-check-dwarf-fixtures cc dir)
     (chl-check-packed-bitfield cc dir producer)
     (chl-check-bit-offset-forms cc dir)

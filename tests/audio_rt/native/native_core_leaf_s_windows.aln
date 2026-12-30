@@ -15,9 +15,10 @@
           "-x" (if (equal dialect "c++17") "c++" "c")))
 
   ;; Compile the existing Windows headers as the translation unit for the Alien driver.
-  (def- header-args ((cc str) (root str) (dialect str)) -> (list str)
+  (def- header-args ((cc str) (root str) (dir str) (dialect str)) -> (list str)
     (append (windows-args cc dialect)
-            (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
+            (list (cat "-I" dir "/include-relative") (cat "-I" dir)
+                  "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
 
   ;; A parity dialect to build, or a skip message when its compiler or the host can't support it.
   ;; Skips stay in the list, so the report keeps the serial order when a tool is missing.
@@ -27,7 +28,7 @@
   ;; objectless Windows gate with that same compiler.
   (def- parity-job ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (tag str) (tgt str)) -> ParityJob
     (let* ((obj (sh/path-join dir (cat tag ".o")))
-           (argv (append (header-args cc root dialect)
+           (argv (append (header-args cc root dir dialect)
                          (append flags (list "-Dstatic=" "-Dinline=" "-O2" "-Wall" "-Wextra" "-Werror"
                                              "-fstrict-aliasing" "-ffunction-sections" "-c" "/dev/null" "-o" obj))))
            (driver (vec cc tag (list (if (s/contains tgt "darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")
@@ -87,8 +88,8 @@
 
   ;; Use Clang's AST to pin the pragma scope and LLVM IR to pin byte-based access to float storage
   ;; and arrays of float pointers. These checks exercise the actual header under strict aliasing.
-  (def- header-audit ((clang str) (root str)) -> bool (!io !fs-ro !exec !actors !try)
-    (let* ((args (header-args clang root "c11"))
+  (def- header-audit ((clang str) (root str) (dir str)) -> bool (!io !fs-ro !exec !actors !try)
+    (let* ((args (header-args clang root dir "c11"))
            (rs (pool-run (list (job "Windows header AST" (append args (list "-ffp-contract=off" "-fsyntax-only" "-Xclang" "-ast-dump" "/dev/null")) nil)
                                (job "Windows header LLVM IR" (append args (list "-Dstatic=" "-Dinline=" "-O2" "-fstrict-aliasing" "-S" "-emit-llvm" "/dev/null" "-o" "-")) nil))))
            (ast (car rs)) (ir (nth 1 rs))
@@ -154,9 +155,9 @@
            (version (sh/exec-cmd (list cc "--version") ""))
            (fp-flags (if (s/contains (at version 1) "clang") nil (list "-ffp-contract=off"))))
       (vec (vec bin tag
-                (append (windows-args cc dialect)
+                (append (append (windows-args cc dialect) (list (cat "-I" dir "/include-relative")))
                         (append (append flags fp-flags) (list "-O2" "-fstrict-aliasing" "-Wall" "-Wextra" "-Werror"
-                                            "-pedantic-errors" (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+                                            "-pedantic-errors" (cat "-I" (sh/path-join root "ext/audio_rt/native")) (cat "-I" dir)
                                             (sh/path-join dir "header_smoke.c") "-o" bin)))
                 expected)
            "")))
@@ -255,7 +256,7 @@
            (check-header-smoke cc root dir fma)
            (check-header-mutants clang gcc root dir tgt fma)
            (run-parities dir (list (parity-job cc root dir "c11" (list "-ffp-contract=off") "windows_c11" tgt)))
-           (if clang (header-audit clang root)
+           (if clang (header-audit clang root dir)
                (progn (print "[SKIP] native_core_leaf_s_test Windows header scope and alias audit: clang not found") t))
            (run-parities dir
              (append (list (if (and clang fma) (parity-job clang root dir "c11" (list "-mfma") "windows_clang_fma" tgt)

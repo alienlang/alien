@@ -208,7 +208,7 @@
     (sh/exec-cmd
       (append (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
                     "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
-                    (cat "-I" (sh/path-join root "ext/audio_rt")))
+                    (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")))
               (append extra (append (header-args dir prefixes) (list "-x" "c" "/dev/null")))) ""))
 
   ;; Run the exact linked image under QEMU with a bound on execution time.

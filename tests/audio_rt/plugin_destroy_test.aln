@@ -11,7 +11,7 @@
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target))
+(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target stage-adsp-abi-header))
 (import plugin_destroy_test_mods.plugin_destroy_checks :only (live-rounds run-in))
 
 ;; Entry point: 0 on pass.
@@ -25,4 +25,5 @@
        (print "[SKIP] plugin_destroy_test: needs a Linux host with clang or gcc") 0)
       (t (sh/with-temp-dir "adsp-plugin-destroy"
         (lambda ((tmp str)) -> i64
+          (stage-adsp-abi-header (repo-root) tmp)
           (run-in (repo-root) (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)) cc tgt rounds)))))))

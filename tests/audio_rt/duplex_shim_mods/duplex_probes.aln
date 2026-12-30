@@ -16,7 +16,7 @@
            (ndk (cond ((not (equal ndk1 "")) ndk1) ((sh/file-p ndk2) ndk2) (t ""))))
       (if (equal ndk "")
         (progn (print "[SKIP] duplex_shim_test (android-ndk-29): aarch64-linux-android29-clang not found") 0)
-        (let ((r (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) (cat "-I" tmp "/android") "-c"
+        (let ((r (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" tmp "/include-relative") (cat "-I" inc) (cat "-I" tmp) (cat "-I" tmp "/android") "-c"
                                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" (sh/path-join tmp "aadup_a29.o")) "")))
           (if (fx= (at r 0) 0)
             (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_aaudio_duplex compiled clean") 0)
@@ -36,7 +36,7 @@
   (def check-callback-relocs ((clang str) (root str) (tmp str)) -> i64 (!io !exec)
     (let* ((inc (sh/path-join root "ext/audio_rt"))
            (aa-o (sh/path-join tmp "adsp_aaudio_duplex_pic.o"))
-           (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
+           (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" tmp "/include-relative") (cat "-I" inc) (cat "-I" tmp)
                                      (cat "-I" tmp "/android") "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
            (r-plt (if (not (fx= (at r-pic 0) 0))
                     (progn (print-err (cat "[FAIL] compile adsp_aaudio_duplex -fPIC:\n" (at r-pic 2))) 1)
@@ -66,8 +66,8 @@
              (_staged (or (stage-coreaudio-headers root (sh/path-join tmp "coreaudio"))
                           (error "the CoreAudio headers were not generated")))
              (cr (sh/exec-cmd
-                  (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                (cat "-I" tmp "/public") (cat "-I" tmp "/coreaudio"))
+                  (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" tmp "/include-relative") (cat "-I" tmp)
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp "/public") (cat "-I" tmp "/coreaudio"))
                           (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
         (if (fx= (at cr 0) 0)
           (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)

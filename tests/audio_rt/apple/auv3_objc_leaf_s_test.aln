@@ -3,6 +3,7 @@
 ;;; The leaf build and layout checks live in auv3_objc_leaf.aln and the mutation kills in auv3_objc_faults.aln beside this file.
 
 (import sh :as sh)
+(import audio_rt_host_helpers :only (stage-adsp-abi-header))
 (import str :as s)
 (import apple.auv3_lifecycle_build :only (build-host-lifecycle!))
 (import apple.auv3_lifecycle_abi :only (check-lifecycle-declarations))
@@ -17,7 +18,7 @@
       (progn (print "[SKIP] auv3_objc_leaf_s_test (Apple SDK adsp_auv3.m): xcrun not found") 0)
       (progn
         (run! (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                    (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                    (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
                     (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")))
         (print "[OK] Apple SDK syntax check for adsp_auv3.m with the generated leaf header")
         0))))
@@ -64,4 +65,4 @@
   (let ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) "."))) (target (host-target t)) (cc (sh/which "cc")))
     (cond ((equal target "") (print "[SKIP] auv3_objc_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
           ((null cc) (print "[SKIP] auv3_objc_leaf_s_test: cc not found") 0)
-          (t (sh/with-temp-dir "adsp-auv3-objc" (lambda (dir) (check-leaf root dir cc target)))))))
+          (t (sh/with-temp-dir "adsp-auv3-objc" (lambda (dir) (stage-adsp-abi-header root dir) (check-leaf root dir cc target)))))))

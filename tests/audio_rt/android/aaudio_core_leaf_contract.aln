@@ -99,6 +99,7 @@
   ;; Compile the contract without output, for one compiler and its target flags.
   (def- contract-cmd ((cc (list str)) (c cs/Core) (src str)) -> (list str)
     (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding"
+                     (cat "-I" (cs/core-dir c) "/include-relative")
                      (cat "-I" (sh/path-join (cs/core-root c) "ext/audio_rt")) (cat "-I" (cs/core-dir c))
                      "-fsyntax-only" src)))
 
