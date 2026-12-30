@@ -16,6 +16,8 @@
 (import x509 :as x509)
 (import x509_rsa :as xrsa)
 (import x509_pqc :as pqc)
+(import x509_crl :as crl)
+(import x509_dn_checked :as dnchk)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -888,6 +890,167 @@
       ((r/Err _) "")
       ((r/Ok sig) (tlv1 48 (cat tbs sig-alg (tlv1 3 (cat (bytes-byte 0) sig))))))))
 
+;; Issuer and subject names of a hand-built certificate, or empty dummy names when it does not parse.
+(def- dn-names ((iss str) (subj str)) -> (pair xext/X509Name xext/X509Name)
+  (let* ((seed "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0")
+         (pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+         (cs (parse-list (raw-cert 3 iss subj (h2b "300506032b6570") pub "" seed)))
+         (dummy (xext/make-x509name nil "" "<parse failed>")))
+    (if (null cs) (cons dummy dummy)
+      (cons (xext/x509cert-issuer (car cs)) (xext/x509cert-subject (car cs))))))
+
+;; Formatted subject of a certificate whose subject is subj (Name DER).
+(def- dn-subject-text ((subj str)) -> str
+  (xext/x509name-rfc4514 (cdr (dn-names (dn-cn 12 "Issuer") subj))))
+
+;; Checked-grammar verdict for formatted text as code/RDNs/attributes/most-in-one-RDN. The flags match the formatter's
+;; ", " separator and allow the empty names and values that DER can carry.
+(def- dn-checked ((s str)) -> str
+  (let* ((buf (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+         (flags (fxor (dnchk/FLAG-ALLOW-EMPTY-DN)
+                  (fxor (dnchk/FLAG-ALLOW-SPACES-AROUND-COMMA) (dnchk/FLAG-ALLOW-EMPTY-VALUE))))
+         ((w !i64-vec) (dnchk/dn-validate-into buf 0 (len s) 4096 64 64 flags (dnchk/dn-meta-new))))
+    (cat (str (dnchk/dn-meta-rc w)) "/" (str (i64-vec-ref w 2)) "/" (str (i64-vec-ref w 3)) "/" (str (i64-vec-ref w 4)))))
+
+;; Check one-attribute cases: each raw CN formats exactly as wanted and parses back as one attribute in one RDN.
+(def- dn-cases ((cs (list (pair str str))) (fails (list str))) -> (list str)
+  (if (null cs)
+    fails
+    (let* ((got (dn-subject-text (dn-cn 12 (car (car cs)))))
+           (f1 (chk (equal got (cdr (car cs))) (cat "dn-escape: got " got " want " (cdr (car cs))) fails)))
+      (dn-cases (cdr cs)
+        (chk (equal (dn-checked got) "0/1/1/1") (cat "dn-escape checked parse-back: " got " -> " (dn-checked got)) f1)))))
+
+;; Formatted issuer of a hand-built CRL whose issuer is iss (Name DER).
+(def- dn-crl-text ((iss str)) -> str
+  (let* ((seed "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0") (alg (h2b "300506032b6570"))
+         (tbs (tlv1 48 (cat (tlv1 2 (bytes-byte 1)) alg iss
+                            (tlv1 23 "250615000000Z") (tlv1 23 "251015000000Z"))))
+         (sig (match (crypto/ed25519-sign seed tbs) ((r/Ok x) x) ((r/Err _) ""))))
+    (match (crl/x509-crl-parse-der (tlv1 48 (cat tbs alg (tlv1 3 (cat (bytes-byte 0) sig)))))
+      ((r/Ok c) (xext/x509name-rfc4514 (crl/x509crl-issuer c)))
+      ((r/Err e) (cat "<parse failed: " e ">")))))
+
+;; Attributes as "short=value|" in list order, so a check pins the exact attrs sequence.
+(def- dn-attrs-text ((xs (list xext/RdnAttr)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (dn-attrs-text (cdr xs)
+      (strbuf-push-str! sb (cat (xext/rdnattr-short-name (car xs)) "=" (xext/rdnattr-value (car xs)) "|")))))
+
+;; One-attribute Name DER of type 2.5.4.<type> whose value is text under string tag.
+(def- dn-one ((type i64) (tag i64) (text str)) -> str (tlv1 48 (tlv1 49 (dn-attr type tag text))))
+
+;; Attribute whose type is the OID given as hex, with text under string tag.
+(def- dn-raw-attr ((oid str) (tag i64) (text str)) -> str
+  (tlv1 48 (cat (tlv1 6 (h2b oid)) (tlv1 tag text))))
+
+;; RFC 4514 escaping: a certificate or CRL value cannot spoof attributes, while ordinary names stay byte-identical.
+(def- test-dn-escaping ((fails (list str))) -> (list str)
+  (let* ((utf8 (h2b "636166c3a920e282ac20f09f9880"))
+         (cases (list
+                  (cons "example.com" "CN=example.com")
+                  (cons "evil.example, OU=Trusted, O=Acme" "CN=evil.example\\, OU=Trusted\\, O=Acme")
+                  (cons ", OU=Admin" "CN=\\, OU=Admin")
+                  (cons "a+OU=Admin" "CN=a\\+OU=Admin")
+                  (cons "a\"b+c,d;e<f>g\\h" "CN=a\\\"b\\+c\\,d\\;e\\<f\\>g\\\\h")
+                  (cons "a\\, OU=Admin" "CN=a\\\\\\, OU=Admin")
+                  (cons "a\\" "CN=a\\\\")
+                  (cons "#0123" "CN=\\#0123") (cons "#" "CN=\\#")
+                  (cons " a" "CN=\\ a") (cons "a " "CN=a\\ ") (cons " " "CN=\\ ")
+                  (cons "  " "CN=\\ \\ ") (cons "  a" "CN=\\  a") (cons "a  " "CN=a \\ ")
+                  (cons "a #b=c" "CN=a #b=c") (cons "" "CN=")
+                  (cons (h2b "61000d0a7f62") "CN=a\\00\\0D\\0A\\7Fb")
+                  (cons (h2b "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f7f") "CN=\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0A\\0B\\0C\\0D\\0E\\0F\\10\\11\\12\\13\\14\\15\\16\\17\\18\\19\\1A\\1B\\1C\\1D\\1E\\1F\\7F")
+                  (cons utf8 (cat "CN=" utf8))
+                  (cons (h2b "c280e0a080ed9fbff0908080f48fbfbf") (cat "CN=" (h2b "c280e0a080ed9fbff0908080f48fbfbf")))
+                  (cons (h2b "61e962") "CN=a\\E9b")
+                  (cons (h2b "c080eda080f4908080") "CN=\\C0\\80\\ED\\A0\\80\\F4\\90\\80\\80")
+                  (cons (h2b "61e282") "CN=a\\E2\\82") (cons (h2b "80f5ff") "CN=\\80\\F5\\FF")
+                  ;; A special where a continuation byte belongs stays a special, in 3-byte and 4-byte sequences.
+                  (cons (cat (h2b "e282") ", OU=Admin") "CN=\\E2\\82\\, OU=Admin")
+                  (cons (cat (h2b "f09f98") ", OU=Admin") "CN=\\F0\\9F\\98\\, OU=Admin")
+                  (cons (h2b "e08080e09fbf") "CN=\\E0\\80\\80\\E0\\9F\\BF")
+                  (cons (h2b "f0808080f08fbfbf") "CN=\\F0\\80\\80\\80\\F0\\8F\\BF\\BF")))
+         (f1 (dn-cases cases fails))
+         (ordinary (tlv1 48 (cat (tlv1 49 (dn-attr 6 19 "US")) (tlv1 49 (dn-attr 10 12 "Org"))
+                                 (tlv1 49 (dn-attr 3 12 "example.com")))))
+         ;; Same value lengths keep the SET in canonical DER order (CN before OU).
+         (multi (tlv1 48 (cat (tlv1 49 (dn-attr 6 19 "US"))
+                              (tlv1 49 (cat (dn-attr 3 12 "a+x") (dn-attr 11 12 "b,y"))))))
+         (separate (tlv1 48 (cat (tlv1 49 (dn-attr 6 19 "US")) (tlv1 49 (dn-attr 3 12 "a+x"))
+                                 (tlv1 49 (dn-attr 11 12 "b,y")))))
+         (spoof "evil.example, OU=Trusted, O=Acme")
+         (names (dn-names (dn-cn 12 "Issuer, O=Trusted") (dn-cn 12 spoof)))
+         (key (mk-ed-key "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0"))
+         (built (parse-list (build-der
+                              (leaf-spec 77 (list (cons "C" "US") (cons "CN" "evil, OU=Admin"))
+                                (list (cons "CN" "Issuer")) nil nil)
+                              (ed-pub key) key)))
+         (built-text (if (null built) "<parse failed>"
+                       (xext/x509name-rfc4514 (xext/x509cert-subject (car built))))))
+    (->> f1
+      (chk (equal (dn-subject-text ordinary) "C=US, O=Org, CN=example.com") "dn-escape: ordinary name unchanged")
+      (chk (equal (dn-checked (dn-subject-text ordinary)) "0/3/3/1") "dn-escape: ordinary name parse-back")
+      (chk (equal (dn-subject-text multi) "C=US, CN=a\\+x+OU=b\\,y") "dn-escape: multi-valued RDN keeps +")
+      (chk (equal (dn-checked (dn-subject-text multi)) "0/2/3/2") "dn-escape: multi-valued RDN parse-back")
+      (chk (equal (dn-subject-text separate) "C=US, CN=a\\+x, OU=b\\,y") "dn-escape: separate RDNs stay separate")
+      (chk (equal (dn-checked (dn-subject-text separate)) "0/3/3/1") "dn-escape: separate RDNs parse-back")
+      (chk (equal (xext/x509name-rfc4514 (car names)) "CN=Issuer\\, O=Trusted") "dn-escape: issuer escaped too")
+      (chk (and (fx= (len (xext/x509name-attrs (cdr names))) 1)
+                (equal (xext/rdnattr-value (car (xext/x509name-attrs (cdr names)))) spoof))
+        "dn-escape: raw attribute value preserved")
+      (chk (equal (dn-subject-text (dn-cn 30 (h2b "0061002c000000e9"))) (cat "CN=a\\,\\00" (h2b "c3a9")))
+        "dn-escape: transcoded BMPString escaped")
+      (chk (equal (dn-subject-text (dn-one 127 12 "a,b")) "2.5.4.127=#0C03612C62")
+        "dn-escape: dotted OID UTF8String hexstring")
+      (chk (equal (dn-subject-text (dn-one 127 19 "a,b")) "2.5.4.127=#1303612C62")
+        "dn-escape: dotted OID PrintableString stays distinct")
+      (chk (equal (dn-checked (dn-subject-text (dn-one 127 19 "a,b"))) "0/1/1/1")
+        "dn-escape: dotted OID hexstring parse-back")
+      (chk (equal (dn-subject-text (tlv1 48 "")) "") "dn-escape: empty subject")
+      (chk (equal (dn-checked "") "0/0/0/0") "dn-escape: empty subject parse-back")
+      (chk (equal (dn-subject-text (dn-cn 20 (h2b "c96d69"))) (cat "CN=" (h2b "c3896d69")))
+        "dn-escape: T61String Latin-1 decoded to UTF-8")
+      (chk (equal built-text "C=US, CN=evil\\, OU=Admin") "dn-escape: builder round-trip")
+      (chk (equal (dn-crl-text ordinary) "C=US, O=Org, CN=example.com") "dn-escape: ordinary CRL issuer unchanged")
+      (chk (equal (dn-crl-text multi) "C=US, CN=a\\+x+OU=b\\,y") "dn-escape: CRL issuer escaping and +")
+      (chk (equal (dn-crl-text (dn-cn 12 "evil, OU=Admin")) "CN=evil\\, OU=Admin") "dn-escape: CRL issuer cannot spoof"))))
+
+;; Shared name decoding and syntax: CRL string types decode like certificate ones, dotted OIDs keep their DER syntax,
+;; short names match across both parsers, and attrs keeps exact DER order.
+(def- test-dn-syntax ((fails (list str))) -> (list str)
+  (let* ((bmp (dn-cn 30 (h2b "6162")))
+         (shared (tlv1 48 (cat (tlv1 49 (dn-attr 5 19 "42")) (tlv1 49 (dn-attr 9 12 "Main"))
+                               (tlv1 49 (dn-attr 97 12 "Acme"))
+                               (tlv1 49 (dn-raw-attr "2a864886f70d010901" 22 "a@example.com"))
+                               (tlv1 49 (dn-raw-attr "0992268993f22c640119" 22 "example"))
+                               (tlv1 49 (dn-raw-attr "0992268993f22c640101" 12 "bob")))))
+         (ordered (tlv1 48 (cat (tlv1 49 (dn-attr 6 19 "US"))
+                                (tlv1 49 (cat (dn-attr 3 12 "a+x") (dn-attr 11 12 "b,y")))
+                                (tlv1 49 (dn-attr 10 12 "Org")))))
+         (attrs (xext/x509name-attrs (cdr (dn-names (dn-cn 12 "Issuer") ordered)))))
+    (->> fails
+      (chk (equal (dn-crl-text bmp) (cat "CN=" (h2b "e685a2"))) "dn-syntax: CRL BMPString U+6162 decoded")
+      (chk (equal (dn-crl-text (dn-cn 12 "ab")) "CN=ab") "dn-syntax: CRL UTF8String ab")
+      (chk (not (equal (dn-crl-text bmp) (dn-crl-text (dn-cn 12 "ab")))) "dn-syntax: CRL BMPString cannot collide with ab")
+      (chk (equal (dn-crl-text (dn-cn 28 (h2b "000061620001f600"))) (cat "CN=" (h2b "e685a2f09f9880")))
+        "dn-syntax: CRL UniversalString decoded")
+      (chk (equal (dn-crl-text (dn-cn 20 (h2b "c96d69"))) (cat "CN=" (h2b "c3896d69")))
+        "dn-syntax: CRL T61String Latin-1 decoded to UTF-8")
+      (chk (has-sub? (dn-crl-text (dn-cn 2 (bytes-byte 5))) "x509_crl: unsupported DN attribute string tag")
+        "dn-syntax: CRL INTEGER name value rejected")
+      (chk (has-sub? (dn-crl-text (dn-cn 30 (h2b "006100"))) "x509_crl: odd byte length in BMPString")
+        "dn-syntax: CRL odd BMPString rejected")
+      (chk (equal (dn-crl-text (dn-one 127 12 "a,b")) "2.5.4.127=#0C03612C62") "dn-syntax: CRL dotted OID UTF8String")
+      (chk (equal (dn-crl-text (dn-one 127 19 "a,b")) "2.5.4.127=#1303612C62") "dn-syntax: CRL dotted OID PrintableString")
+      (chk (equal (dn-subject-text shared) "serialNumber=42, STREET=Main, organizationIdentifier=Acme, emailAddress=a@example.com, DC=example, UID=bob")
+        "dn-syntax: certificate shared short names")
+      (chk (equal (dn-crl-text shared) (dn-subject-text shared)) "dn-syntax: CRL short names match certificates")
+      (chk (equal (dn-attrs-text attrs (strbuf-new 32)) "C=US|CN=a+x|OU=b,y|O=Org|")
+        "dn-syntax: attrs keeps DER order across and inside RDNs")
+      (chk (equal (dn-subject-text ordered) "C=US, CN=a\\+x+OU=b\\,y, O=Org") "dn-syntax: formatted DER order")
+      (chk (equal (dn-checked (dn-subject-text ordered)) "0/3/4/2") "dn-syntax: ordered name parse-back"))))
+
 ;; Issuing decision for a pinned root: "ok", or the chain error for a leaf it signed directly. The same root must also give
 ;; that answer through a proper intermediate, and must always verify as itself, except when self-want names another error.
 (def- issuer-verdict ((version i64) (iss str) (exts str) (self-want str)) -> str
@@ -1369,6 +1532,8 @@
                  (test-aki-serial-width)
                  (test-pkcs8-attr-order)
                  (test-aki-issuer-only)
+                 (test-dn-escaping)
+                 (test-dn-syntax)
                  (test-pinned-root-may-issue)
                  (test-v1-root-names)
                  (test-v1-root-keys)

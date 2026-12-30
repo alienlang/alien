@@ -444,17 +444,9 @@
                 ((r/Ok pp) (r/Ok (xext/make-sigalg oid 'rsa-pss pp))))))
            (t (r/Err (cat "x509_crl: unsupported signature algorithm OID: " oid))))))))
 
-  ;; Map common DN OIDs to RFC 4514 short names.
-  (def- dn-short ((oid str)) -> str
-    (cond
-      ((equal oid "2.5.4.3") "CN") ((equal oid "2.5.4.6") "C")
-      ((equal oid "2.5.4.7") "L") ((equal oid "2.5.4.8") "ST")
-      ((equal oid "2.5.4.10") "O") ((equal oid "2.5.4.11") "OU")
-      (t oid)))
-
   ;; Parse AttributeTypeAndValue items inside one RDN SET.
-  (def- parse-rdn-atvs ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr)))
-                       -> (r/Result (pair (list xext/RdnAttr) i64) str)
+  (def- parse-rdn-atvs ((s str) (p i64) (end i64) (left i64) (acc (list xext/DnAva)))
+                       -> (r/Result (pair (list xext/DnAva) i64) str)
     (cond
       ((fx= p end) (r/Ok (cons acc left)))
       ((fx<= left 0) (r/Err "x509_crl: issuer RDN count exceeds limit"))
@@ -475,20 +467,19 @@
                     ((r/Ok val-tlv)
                      (if (or (not (fx= (tlv-class val-tlv) 0)) (tlv-constructed val-tlv))
                        (r/Err "x509_crl: DN value must be primitive universal string")
-                       (parse-rdn-atvs s (tlv-next atv) end (fx- left 1)
-                         (cons (xext/make-rdnattr oid (dn-short oid)
-                                 (sub s (tlv-val-start val-tlv) (tlv-val-end val-tlv))) acc)))))))))))))))
+                       (match (xext/x509-decode-dn-value s (tlv-tag val-tlv) (tlv-val-start val-tlv)
+                                (tlv-val-end val-tlv) "x509_crl")
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok txt)
+                          (let ((short (xext/x509-dn-short-name oid)))
+                            (parse-rdn-atvs s (tlv-next atv) end (fx- left 1)
+                              (cons (cons (xext/make-rdnattr oid short txt)
+                                      (if (equal short oid) (sub s (tlv-tlv-start val-tlv) (tlv-next val-tlv)) ""))
+                                acc))))))))))))))))))
 
-  ;; Format parsed RdnAttr list as RFC 4514 style string.
-  (def- format-dn ((xs (list xext/RdnAttr)) (first bool) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (let* ((a (car xs))
-             ((s1 !strbuf) (if first sb (strbuf-push-str! sb ", ")))
-             ((s2 !strbuf) (strbuf-push-str! s1 (cat (xext/rdnattr-short-name a) "=" (xext/rdnattr-value a)))))
-        (format-dn (cdr xs) nil s2))))
-
-  ;; Walk all RDN SETs inside an Issuer Name SEQUENCE.
-  (def- parse-name-rdns ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr))) -> (r/Result (list xext/RdnAttr) str)
+  ;; Walk all RDN SETs inside an Issuer Name SEQUENCE, keeping each SET as its own group for formatting.
+  (def- parse-name-rdns ((s str) (p i64) (end i64) (left i64) (acc (list (list xext/DnAva))))
+                        -> (r/Result (list (list xext/DnAva)) str)
     (cond
       ((fx= p end) (r/Ok (reverse acc)))
       ((fx<= left 0) (r/Err "x509_crl: issuer RDN count exceeds limit"))
@@ -498,9 +489,9 @@
          ((r/Ok rdn)
           (if (or (not (tlv-is? rdn 0 t 17)) (fx= (tlv-val-start rdn) (tlv-val-end rdn)))
             (r/Err "x509_crl: issuer RDN must be non-empty SET")
-            (match (parse-rdn-atvs s (tlv-val-start rdn) (tlv-val-end rdn) left acc)
+            (match (parse-rdn-atvs s (tlv-val-start rdn) (tlv-val-end rdn) left nil)
               ((r/Err e) (r/Err e))
-              ((r/Ok pr) (parse-name-rdns s (tlv-next rdn) end (cdr pr) (car pr))))))))))
+              ((r/Ok pr) (parse-name-rdns s (tlv-next rdn) end (cdr pr) (cons (reverse (car pr)) acc))))))))))
 
   ;; Parse an Issuer Name SEQUENCE into X509Name with exact raw DER bytes.
   (def- parse-name ((s str) (tlv Tlv) (max-rdns i64)) -> (r/Result xext/X509Name str)
@@ -508,9 +499,8 @@
       (r/Err "x509_crl: issuer Name must be non-empty SEQUENCE")
       (match (parse-name-rdns s (tlv-val-start tlv) (tlv-val-end tlv) max-rdns nil)
         ((r/Err e) (r/Err e))
-        ((r/Ok attrs)
-         (r/Ok (xext/make-x509name attrs (sub s (tlv-tlv-start tlv) (tlv-next tlv))
-                 (format-dn attrs t (strbuf-new 64))))))))
+        ((r/Ok rdns)
+         (r/Ok (xext/x509-name-from-rdns rdns (sub s (tlv-tlv-start tlv) (tlv-next tlv))))))))
 
   ;; 4. CRL Entry & CRL-Level Extension Parsers (RFC 5280 Sections 5.2 & 5.3)
 

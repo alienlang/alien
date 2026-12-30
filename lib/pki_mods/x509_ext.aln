@@ -19,7 +19,7 @@
           x509limits-min-rsa-bits x509-default-limits x509limits-valid?
           RdnAttr make-rdnattr rdnattr-oid rdnattr-short-name rdnattr-value
           X509Name make-x509name x509name-attrs x509name-raw-der x509name-rfc4514
-          x509-name-first-attr x509-name-cn
+          x509-name-first-attr x509-name-cn x509-name-from-rdns DnAva x509-dn-short-name x509-decode-dn-value
           X509PublicKey PkEd25519 PkEcdsa PkRsa PkRsaPss PkMldsa PkUnknown
           PssParams make-pssparams pssparams-hash-alg pssparams-mgf-hash pssparams-salt-len
           SigAlg make-sigalg sigalg-oid sigalg-kind sigalg-pss
@@ -296,6 +296,157 @@
   ;; Return the most-specific (last) Common Name attribute of an X509Name, or nil if absent.
   (def x509-name-cn ((nm X509Name)) -> (? str)
     (find-attr-last (x509name-attrs nm) "CN" nil))
+
+  ;; Map common X.520 and PKCS#9 DN attribute OIDs to the short names both name parsers share. Any other OID comes back
+  ;; dotted, which is how the formatter knows its value needs the RFC 4514 hexstring form.
+  (def x509-dn-short-name ((oid str)) -> str
+    (cond
+      ((equal oid "2.5.4.3") "CN")
+      ((equal oid "2.5.4.6") "C")
+      ((equal oid "2.5.4.7") "L")
+      ((equal oid "2.5.4.8") "ST")
+      ((equal oid "2.5.4.9") "STREET")
+      ((equal oid "2.5.4.10") "O")
+      ((equal oid "2.5.4.11") "OU")
+      ((equal oid "2.5.4.5") "serialNumber")
+      ((equal oid "2.5.4.97") "organizationIdentifier")
+      ((equal oid "1.2.840.113549.1.9.1") "emailAddress")
+      ((equal oid "0.9.2342.19200300.100.1.25") "DC")
+      ((equal oid "0.9.2342.19200300.100.1.1") "UID")
+      (t oid)))
+
+  ;; Encode one Unicode scalar value into UTF-8 bytes inside sb.
+  (def- push-utf8-cp ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6))) (fx+ 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12)))
+           (fx+ 128 (fxand (fxshr cp 6) 63)))
+         (fx+ 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18)))
+             (fx+ 128 (fxand (fxshr cp 12) 63)))
+           (fx+ 128 (fxand (fxshr cp 6) 63)))
+         (fx+ 128 (fxand cp 63))))))
+
+  ;; Transcode Latin-1 (width=1, T61String), UTF-16BE (width=2, BMPString) or UTF-32BE (width=4) scalars to UTF-8.
+  (def- transcode-wide ((s str) (i i64) (end i64) (width i64) (who str) (sb !strbuf)) -> (r/Result str str)
+    (if (fx>= i end)
+      (r/Ok (strbuf-to-str sb))
+      (let ((cp (case width (1 (byte s i)) (2 (bytes-u16be-at s i)) (else (bytes-u32be-at s i)))))
+        (if (or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
+          (r/Err (cat who ": invalid Unicode scalar in wide DirectoryString"))
+          (transcode-wide s (fx+ i width) end width who (push-utf8-cp sb cp))))))
+
+  ;; Decode a primitive universal DN string span to UTF-8 text, or reject its tag. Certificates and CRLs share this
+  ;; decoder, so the same name can't decode two ways; T61String bytes use the Latin-1 fallback, as OpenSSL does.
+  (def x509-decode-dn-value ((s str) (tag i64) (vs i64) (ve i64) (who str)) -> (r/Result str str)
+    (let ((n (fx- ve vs)))
+      (case tag
+        ((12 18 19 22 26) (r/Ok (sub s vs ve)))
+        (20 (transcode-wide s vs ve 1 who (strbuf-new n)))
+        (30 (if (fx= (fxand n 1) 0)
+              (transcode-wide s vs ve 2 who (strbuf-new n))
+              (r/Err (cat who ": odd byte length in BMPString"))))
+        (28 (if (fx= (fxand n 3) 0)
+              (transcode-wide s vs ve 4 who (strbuf-new n))
+              (r/Err (cat who ": misaligned byte length in UniversalString"))))
+        (else (r/Err (cat who ": unsupported DN attribute string tag"))))))
+
+  ;; One parsed attribute with the raw DER value TLV a dotted OID needs for its hexstring ("" for a known type). The public
+  ;; X509Name keeps only the RdnAttr, so attrs and its callers don't change.
+  (type DnAva (pair RdnAttr str))
+
+  ;; Append two uppercase hex digits for byte b.
+  (def- push-hex! ((sb !strbuf) (b i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789ABCDEF" (fxshr b 4)))
+      (byte "0123456789ABCDEF" (fxand b 15))))
+
+  ;; Append s[i..n) as uppercase hex, the body of an RFC 4514 hexstring.
+  (def- push-dn-hex! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (push-dn-hex! s (fx+ i 1) n (push-hex! sb (byte s i)))))
+
+  ;; Length of the valid RFC 3629 sequence at s[i] within s[..n), or 0 when there is none. The second-byte bounds
+  ;; exclude overlong forms, surrogates and scalars above U+10FFFF, matching the checked DN grammar.
+  (def- dn-utf8-len ((s str) (i i64) (n i64)) -> i64
+    (let* ((b (byte s i)) (k (cond ((fx< b 224) 2) ((fx< b 240) 3) (t 4))))
+      (if (or (fx< b 194) (fx> b 244) (fx> (fx+ i k) n))
+        0
+        (let ((c (byte s (fx+ i 1))))
+          (cond
+            ((or (fx< c (case b (224 160) (240 144) (else 128)))
+                 (fx> c (case b (237 159) (244 143) (else 191)))) 0)
+            ((fx= k 2) k)
+            ((not (fx= (fxand (byte s (fx+ i 2)) 192) 128)) 0)
+            ((fx= k 3) k)
+            ((fx= (fxand (byte s (fx+ i 3)) 192) 128) k)
+            (t 0))))))
+
+  ;; Append s[i..n) with RFC 4514 section 2.4 escaping, so a value can never inject another attribute. Controls, DEL and
+  ;; bytes outside valid UTF-8 become uppercase \XX; valid UTF-8 and an inner space, '#' or '=' stay untouched.
+  (def- push-dn-escaped! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte s i)) (k (if (fx>= b 128) (dn-utf8-len s i n) 0)))
+        (if (fx> k 0)
+          (push-dn-escaped! s (fx+ i k) n (strbuf-push-slice! sb s i (fx+ i k)))
+          (push-dn-escaped! s (fx+ i 1) n
+            (cond
+              ((or (fx< b 32) (fx= b 127) (fx>= b 128))
+               (push-hex! (strbuf-push-byte! sb 92) b))
+              ((or (case b ((34 43 44 59 60 62 92) t) (else nil))
+                   (and (fx= i 0) (or (fx= b 32) (fx= b 35)))
+                   (and (fx= b 32) (fx= i (fx- n 1))))
+               (strbuf-push-byte! (strbuf-push-byte! sb 92) b))
+              (t (strbuf-push-byte! sb b))))))))
+
+  ;; True iff s[i..n) is printable ASCII without a special. Most real names take this path and copy in one push
+  ;; instead of a byte at a time, once dn-plain? has cleared the edges.
+  (def- dn-plain-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (and (fx>= b 32) (fx< b 127) (not (case b ((34 43 44 59 60 62 92) t) (else nil)))
+             (dn-plain-loop s (fx+ i 1) n)))))
+
+  ;; True iff a value needs no escaping at all, edges included.
+  (def- dn-plain? ((s str) (n i64)) -> bool
+    (or (fx= n 0)
+        (and (not (or (fx= (byte s 0) 32) (fx= (byte s 0) 35) (fx= (byte s (fx- n 1)) 32)))
+             (dn-plain-loop s 0 n))))
+
+  ;; Format RDNs in DER order with ", " between them and "+" inside a multi-valued RDN. A known type gets escaped text,
+  ;; while a dotted OID gets # plus the hex of its whole DER value TLV (RFC 4514 section 2.3), keeping syntaxes distinct.
+  (def- format-dn-loop ((rdns (list (list DnAva))) (avas (list DnAva)) (sep str) (sb !strbuf)) -> str
+    (cond
+      ((not (null avas))
+       (let* ((a (car (car avas))) (v (rdnattr-value a)) (raw (cdr (car avas)))
+              (nv (len v)) (nr (len raw)) (dotted? (equal (rdnattr-short-name a) (rdnattr-oid a)))
+              (plain? (and (not dotted?) (dn-plain? v nv)))
+              ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb sep) (rdnattr-short-name a)) 61)))
+         (format-dn-loop rdns (cdr avas) "+"
+           (if dotted?
+             (push-dn-hex! raw 0 nr (strbuf-push-byte! s1 35))
+             (if plain? (strbuf-push-str! s1 v) (push-dn-escaped! v 0 nv s1))))))
+      ((null rdns) (strbuf-to-str sb))
+      (t (format-dn-loop (cdr rdns) (car rdns) (if (equal sep "") "" ", ") sb))))
+
+  ;; Attributes of RDNs and the current RDN in reverse order, before acc.
+  (def- dn-attrs-rev ((rdns (list (list DnAva))) (avas (list DnAva)) (acc (list RdnAttr))) -> (list RdnAttr)
+    (cond
+      ((not (null avas)) (dn-attrs-rev rdns (cdr avas) (cons (car (car avas)) acc)))
+      ((null rdns) acc)
+      (t (dn-attrs-rev (cdr rdns) (car rdns) acc))))
+
+  ;; Build an X509Name from RDNs in DER order (each inner list one SET), keeping the decoded values in attrs and
+  ;; escaping only the formatted text. Preserving the groups keeps CN=a+OU=b distinct from the same attributes as two RDNs.
+  (def x509-name-from-rdns ((rdns (list (list DnAva))) (raw str)) -> X509Name
+    (make-x509name (reverse (dn-attrs-rev rdns nil nil)) raw (format-dn-loop rdns nil "" (strbuf-new 64))))
 
   ;; 2. Bounded Raw DER TLV Scanner Helpers for Extension Decoding
 

@@ -45,11 +45,12 @@
           (let (((sb1 !strbuf) (if pending (strbuf-push-byte! sb 32) sb)))
             (fold-loop s (fx+ i 1) latin? t nil (push-folded sb1 c latin?)))))))
 
-  ;; Comparison key of one attribute from its type OID bytes, value tag and decoded text. NumericString is not folded.
+  ;; Comparison key of one attribute from its type OID bytes, value tag and decoded text. NumericString is not folded,
+  ;; and T61String needs no Latin-1 step here because the name decoder already turned it into UTF-8.
   (def- attr-key ((oid str) (tag i64) (text str)) -> str
     (let ((folded? (case tag ((12 19 20 22 26 28 30) t) (else nil))))
       (cat (str (len oid)) ":" oid (if folded? "=" (cat "#" (str tag) "="))
-        (if folded? (fold-loop text 0 (case tag ((19 20 22 26) t) (else nil)) nil nil (strbuf-new (len text))) text))))
+        (if folded? (fold-loop text 0 (case tag ((19 22 26) t) (else nil)) nil nil (strbuf-new (len text))) text))))
 
   ;; Keys of one name: a list with one list of attribute keys per RDN, or nil when raw DER and decoded attributes disagree.
   ;; rdn-end is the end of the current RDN and cur its keys so far.

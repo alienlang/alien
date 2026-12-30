@@ -223,23 +223,6 @@
 
   ;; 2. Distinguished Name (RFC 5280 / RFC 4514) and Validity Time Decoders
 
-  ;; Map common X.520 and PKCS#9 DN attribute OIDs to canonical short names.
-  (def- dn-oid->short ((oid str)) -> str
-    (cond
-      ((equal oid "2.5.4.3") "CN")
-      ((equal oid "2.5.4.6") "C")
-      ((equal oid "2.5.4.7") "L")
-      ((equal oid "2.5.4.8") "ST")
-      ((equal oid "2.5.4.9") "STREET")
-      ((equal oid "2.5.4.10") "O")
-      ((equal oid "2.5.4.11") "OU")
-      ((equal oid "2.5.4.5") "serialNumber")
-      ((equal oid "2.5.4.97") "organizationIdentifier")
-      ((equal oid "1.2.840.113549.1.9.1") "emailAddress")
-      ((equal oid "0.9.2342.19200300.100.1.25") "DC")
-      ((equal oid "0.9.2342.19200300.100.1.1") "UID")
-      (t oid)))
-
   ;; Map a DN short name or dotted OID back to its canonical OID string for certificate building.
   (def- dn-short->oid ((name str)) -> str
     (cond
@@ -257,52 +240,9 @@
       ((equal name "UID") "0.9.2342.19200300.100.1.1")
       (t name)))
 
-  ;; Encode one Unicode scalar value into UTF-8 bytes inside sb.
-  (def- push-utf8-cp ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048)
-       (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6))) (fx+ 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (strbuf-push-byte!
-         (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12)))
-           (fx+ 128 (fxand (fxshr cp 6) 63)))
-         (fx+ 128 (fxand cp 63))))
-      (t
-       (strbuf-push-byte!
-         (strbuf-push-byte!
-           (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18)))
-             (fx+ 128 (fxand (fxshr cp 12) 63)))
-           (fx+ 128 (fxand (fxshr cp 6) 63)))
-         (fx+ 128 (fxand cp 63))))))
-
-  ;; Transcode big-endian UTF-16 (width=2, BMPString) or UTF-32 (width=4, UniversalString) to UTF-8.
-  (def- transcode-wide ((s str) (i i64) (end i64) (width i64) (sb !strbuf)) -> (r/Result str str)
-    (if (fx>= i end)
-      (r/Ok (strbuf-to-str sb))
-      (let ((cp (if (fx= width 2) (bytes-u16be-at s i) (bytes-u32be-at s i))))
-        (if (or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
-          (r/Err "x509: invalid Unicode scalar in wide DirectoryString")
-          (transcode-wide s (fx+ i width) end width (push-utf8-cp sb cp))))))
-
-  ;; Decode an X.509 DirectoryString / IA5String attribute value TLV to UTF-8 text.
-  (def- decode-dn-value ((s str) (tlv Tlv)) -> (r/Result str str)
-    (if (or (not (fx= (tlv-class tlv) 0)) (tlv-constructed tlv))
-      (r/Err "x509: DN attribute value must be primitive universal string")
-      (let* ((vs (tlv-val-start tlv)) (ve (tlv-val-end tlv)) (n (fx- ve vs)))
-        (case (tlv-tag tlv)
-          ((12 18 19 20 22 26) (r/Ok (sub s vs ve)))
-          (30 (if (fx= (fxand n 1) 0)
-                (transcode-wide s vs ve 2 (strbuf-new n))
-                (r/Err "x509: odd byte length in BMPString")))
-          (28 (if (fx= (fxand n 3) 0)
-                (transcode-wide s vs ve 4 (strbuf-new n))
-                (r/Err "x509: misaligned byte length in UniversalString")))
-          (else (r/Err "x509: unsupported DN attribute string tag"))))))
-
   ;; Parse AttributeTypeAndValue items inside one RDN SET.
-  (def- parse-rdn-atvs ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr)))
-                       -> (r/Result (pair (list xext/RdnAttr) i64) str)
+  (def- parse-rdn-atvs ((s str) (p i64) (end i64) (left i64) (acc (list xext/DnAva)))
+                       -> (r/Result (pair (list xext/DnAva) i64) str)
     (cond
       ((fx= p end) (r/Ok (cons acc left)))
       ((fx<= left 0) (r/Err "x509: RDN attribute count exceeds max-rdns"))
@@ -321,26 +261,21 @@
                   (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end atv))
                     ((r/Err e) (r/Err e))
                     ((r/Ok val-tlv)
-                     (match (decode-dn-value s val-tlv)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok txt)
-                        (parse-rdn-atvs s (tlv-next atv) end (fx- left 1)
-                          (cons (xext/make-rdnattr oid (dn-oid->short oid) txt) acc))))))))))))))))
+                     (if (or (not (fx= (tlv-class val-tlv) 0)) (tlv-constructed val-tlv))
+                       (r/Err "x509: DN attribute value must be primitive universal string")
+                       (match (xext/x509-decode-dn-value s (tlv-tag val-tlv) (tlv-val-start val-tlv)
+                                (tlv-val-end val-tlv) "x509")
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok txt)
+                          (let ((short (xext/x509-dn-short-name oid)))
+                            (parse-rdn-atvs s (tlv-next atv) end (fx- left 1)
+                              (cons (cons (xext/make-rdnattr oid short txt)
+                                      (if (equal short oid) (sub s (tlv-tlv-start val-tlv) (tlv-next val-tlv)) ""))
+                                acc))))))))))))))))))
 
-  ;; Format a parsed RdnAttr list as a compact RFC 4514 style string (e.g. "C=US, O=Org, CN=example.com").
-  (def- format-dn-loop ((xs (list xext/RdnAttr)) (first bool) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let* ((a (car xs))
-             ((s1 !strbuf) (if first sb (strbuf-push-str! sb ", ")))
-             ((s2 !strbuf) (strbuf-push-str! s1 (xext/rdnattr-short-name a)))
-             ((s3 !strbuf) (strbuf-push-byte! s2 61))
-             ((s4 !strbuf) (strbuf-push-str! s3 (xext/rdnattr-value a))))
-        (format-dn-loop (cdr xs) nil s4))))
-
-  ;; Walk all RDN SETs inside a Name SEQUENCE.
-  (def- parse-name-rdns ((s str) (p i64) (end i64) (left i64) (acc (list xext/RdnAttr)))
-                        -> (r/Result (list xext/RdnAttr) str)
+  ;; Walk all RDN SETs inside a Name SEQUENCE, keeping each SET as its own group for formatting.
+  (def- parse-name-rdns ((s str) (p i64) (end i64) (left i64) (acc (list (list xext/DnAva))))
+                        -> (r/Result (list (list xext/DnAva)) str)
     (cond
       ((fx= p end) (r/Ok (reverse acc)))
       ((fx<= left 0) (r/Err "x509: Name RDN count exceeds max-rdns"))
@@ -350,10 +285,10 @@
          ((r/Ok rdn)
           (if (or (not (tlv-is? rdn 0 t 17)) (fx= (tlv-val-start rdn) (tlv-val-end rdn)))
             (r/Err "x509: RDN must be non-empty SET")
-            (match (parse-rdn-atvs s (tlv-val-start rdn) (tlv-val-end rdn) left acc)
+            (match (parse-rdn-atvs s (tlv-val-start rdn) (tlv-val-end rdn) left nil)
               ((r/Err e) (r/Err e))
               ((r/Ok pair)
-               (parse-name-rdns s (tlv-next rdn) end (cdr pair) (car pair))))))))))
+               (parse-name-rdns s (tlv-next rdn) end (cdr pair) (cons (reverse (car pair)) acc))))))))))
 
   ;; Parse an X.509 Name SEQUENCE TLV into an X509Name carrying raw DER bytes and RFC 4514 text.
   (def- parse-name ((s str) (tlv Tlv) (max-rdns i64)) -> (r/Result xext/X509Name str)
@@ -361,10 +296,8 @@
       (r/Err "x509: Name must be SEQUENCE")
       (match (parse-name-rdns s (tlv-val-start tlv) (tlv-val-end tlv) max-rdns nil)
         ((r/Err e) (r/Err e))
-        ((r/Ok attrs)
-         (let ((raw (sub s (tlv-tlv-start tlv) (tlv-next tlv)))
-               (txt (format-dn-loop attrs t (strbuf-new 64))))
-           (r/Ok (xext/make-x509name attrs raw txt)))))))
+        ((r/Ok rdns)
+         (r/Ok (xext/x509-name-from-rdns rdns (sub s (tlv-tlv-start tlv) (tlv-next tlv))))))))
 
   ;; Parse two ASCII decimal digits at s[i..i+2), returning -1 on non-digits.
   (def- parse-2dig ((s str) (i i64)) -> i64
