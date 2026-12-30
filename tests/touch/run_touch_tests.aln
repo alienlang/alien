@@ -84,7 +84,8 @@
                     (run "emit ui_v1_native_fixture.ambc"
                       (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))))
 
-;; The Phase 0 development HMAC probe uses the real reload handshake with the test's runtime stub.
+;; The Phase 0 development HMAC probe uses the real reload handshake with the test's runtime stub. Phase 0 takes it at -O2 as
+;; a control; the size build has the level of a release, -Os.
 (def- build-phase0-auth ((opt str) (auth str) (stub str)) -> i64 (!io !exec)
   (let ((base (list "build/alien" "--hidden" "--target" (dbm-host-alien-target) opt "--verify-ir" "--file")))
     (+ (run "Phase 0 reload stub compile" (append base (list "tests/touch/c11/reload/reload_stub.als" "--out-obj" stub)))
@@ -1374,45 +1375,44 @@
        (print-err (cat "[FAIL] size build does not share " (car names) " under a private link name"))
        (shared-names-missing (cdr names) syms (+ fails 1))))))
 
-;; Link -Os archives into apps that own strong functions named like the shared helpers. The helper
-;; contracts and the compact-slab suite (`slab-o`, `args`) must still get the engine's own copies.
+;; Link the -Os archive into an app that owns strong functions named like the shared helpers. The compact-slab suite
+;; (`slab-o`, `args`) must still get the engine's own copies.
 (def- app-symbol-gate ((dir str) (cc str) (srcs (list str)) (slab-o str) (args (list str))) -> i64 (!io !exec !fs !fs-ro)
-  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")) (not (equal (c-helpers-lack cc) "")))
-    (progn (print "[SKIP] Size-build archive with app-owned helper names: needs ar, nm, objcopy and an ELF host") 0)
-    (let* ((pre (cat dir "/app-names-"))
-           (app (cat pre "leaf.o"))
-           (p0-o (cat pre "phase0.o"))
-           (p0-auth (cat pre "phase0-auth.o"))
-           (p0-stub (cat pre "phase0-stub.o"))
-           (p0-lib (cat pre "phase0.a"))
-           (lib (cat pre "engine.a"))
-           (p0-bin (cat pre "phase0"))
-           (slab-bin (cat pre "slab"))
+  (if (or (null (sh/sys-which "ar")) (null (sh/sys-which "nm")))
+    (progn (print "[SKIP] Size-build archive with app-owned helper names: ar or nm not found") 0)
+    (let* ((pre (cat dir "/app-names-")) (app (cat pre "leaf.o")) (lib (cat pre "engine.a")) (slab-bin (cat pre "slab"))
            (f1 (run "Compile app-owned helper names"
                  (list "build/alien" "--alien-s" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
                        "--file" "tests/touch/c11/app_symbols.als" "--out-obj" app)))
-           (f2 (build-aln-obj "Size-build helper contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o))
-           (objs (size-objs cc srcs pre 0 0 nil))
-           (helpers (if (= f2 0) (build-c-helpers cc dir nil) nil))
-           (built (+ f1 f2 (build-phase0-auth "-Os" p0-auth p0-stub) (car objs))))
-      (cond ((> built 0) built)
-            ((null helpers) 1)
-            (t
-             (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
-                    (f5 (run "Archive the Phase 0 bridge"
-                          (append (list "ar" "rcs" p0-lib p0-auth p0-stub helpers)
-                            (abi/objects-opt '("phase0") (dbm-host-alien-target) dir "-Os"))))
-               (f6 (shared-names-missing
+           (objs (size-objs cc srcs pre 0 0 nil)) (lack (c-helpers-lack cc)))
+      (if (> (+ f1 (car objs)) 0) (+ f1 (car objs))
+        (let* ((f2 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
+               (f3 (shared-names-missing
                      (list "am_val_obj" "am_profile_event_admitted"
                            "am_profile_event_bindable" "am_prop_i32_default")
                      (at (sh/exec-cmd (list "nm" lib) "") 1) 0))
-               (f7 (run "Link helper contracts into an app that owns the names"
-                     (list cc p0-o app p0-lib "-o" p0-bin)))
-               (f8 (if (= f7 0) (run "Helper contracts beside app-owned names" (list p0-bin)) 1))
-               (f9 (run "Link the compact-slab suite into an app that owns the names"
+               (f4 (run "Link the compact-slab suite into an app that owns the names"
                      (list cc slab-o app lib "-lm" "-o" slab-bin)))
-               (f10 (if (= f9 0) (run "Compact-slab suite beside app-owned names" (cons slab-bin args)) 1)))
-          (+ f4 f5 f6 f7 f8 f9 f10)))))))
+               (f5 (if (= f4 0) (run "Compact-slab suite beside app-owned names" (cons slab-bin args)) 1))
+               (f6 (if (equal lack "") (helper-symbol-gate dir cc pre app)
+                     (progn (print (cat "[SKIP] Phase 0 helper contracts beside app-owned names: " lack)) 0))))
+          (+ f2 f3 f4 f5 f6))))))
+
+;; The same for the C helper contracts of Phase 0, from an archive of their own.
+(def- helper-symbol-gate ((dir str) (cc str) (pre str) (app str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((p0-o (cat pre "phase0.o")) (p0-auth (cat pre "phase0-auth.o")) (p0-stub (cat pre "phase0-stub.o"))
+         (p0-lib (cat pre "phase0.a")) (p0-bin (cat pre "phase0"))
+         (f1 (build-aln-obj "Size-build helper contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o))
+         (f2 (build-phase0-auth "-Os" p0-auth p0-stub))
+         (helpers (if (= (+ f1 f2) 0) (build-c-helpers cc dir nil) nil)))
+    (if (null helpers) 1
+      (let* ((f3 (run "Archive the Phase 0 bridge"
+                   (append (list "ar" "rcs" p0-lib p0-auth p0-stub helpers)
+                     (abi/objects-opt '("phase0") (dbm-host-alien-target) dir "-Os"))))
+             (f4 (run "Link helper contracts into an app that owns the names"
+                   (list cc p0-o app p0-lib "-o" p0-bin)))
+             (f5 (if (= f4 0) (run "Helper contracts beside app-owned names" (list p0-bin)) 1)))
+        (+ f3 f4 f5)))))
 
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.

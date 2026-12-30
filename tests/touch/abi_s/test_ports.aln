@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Native controls, Memcheck, and isolated fault variants for the two test ABI ports.
 (import sh :as sh)
+(import str :as s)
 (import valgrind_support :as vgs)
 (import abi_objs :as bridge)
-(import touch_native_support :only (find-objcopy))
+(import touch_native_support :only (find-objcopy pid-namespace dbm-host-alien-target))
 
 ;; Execute one build or baseline and retain its diagnostics, never mistaking a failed build for a caught fault.
 (def- must ((args (list str))) -> i64 !exec
@@ -43,7 +44,7 @@
 
 ;; Every executable has the same contracts and dependencies; only one adapter object changes.
 (def- phase-codec-bin ((dir str) (cc str) (name str) (abi str) (dev str) (codec str)) -> str (!fs-ro !exec)
-  (let ((bin (cat dir "/" name)) (helpers (c-helpers dir cc)))
+  (let ((bin (cat dir "/" name)) (helpers (cat dir "/c-helpers.o")))
     (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") codec abi helpers)
                   (if (equal dev "") nil (list dev)) (list "-o" bin)))
     bin))
@@ -151,15 +152,37 @@
                 "--file" "tests/touch/abi_s/test_probe_native.aln" "--out-obj" (cat dir "/probe-test.o")))
     0))
 
-;; Usage: test_ports.aln SCRATCH CC, where CC is the explicit native Clang executable.
+;; What this gate lacks on the host, or "". Its objects are x86-64 ELF, and it plants faults that may signal a process.
+(def- lack ((cc str)) -> str (!fs-ro !exec)
+  (cond ((not (equal (dbm-host-alien-target) "x86-64-linux")) "an x86-64 Linux host")
+        ((not (clang? cc)) (cat "Clang at \"" cc "\""))
+        ((null (find-objcopy cc)) "llvm-objcopy or objcopy")
+        ((null (sh/which "valgrind")) "valgrind")
+        ((or (null (sh/find-qemu-aarch64)) (null (sh/which "ld.lld"))) "qemu-aarch64 and ld.lld")
+        ((null (pid-namespace)) "a user and PID namespace")
+        (t "")))
+
+;; True when cc runs and says that it is Clang.
+(def- clang? ((cc str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list cc "--version") ""))) (and (= (at r 0) 0) (s/contains (at r 1) "clang"))))
+
+;; Usage: test_ports.aln SCRATCH CC, where CC is the explicit native Clang executable. 77 means that the host lacks something.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (dir (car args)) (cc (nth 1 args)) (_ (bridge/start-at-root "test_ports.aln")) (_ (sh/mkdir-p dir))
+  (let ((args (cdr (sys-argv))))
+    (if (or (not (= (len args) 2)) (member "" args)) (progn (print-err "usage: test_ports.aln SCRATCH CC") 2)
+      (let ((need (lack (nth 1 args))))
+        (if (equal need "") (gate (car args) (nth 1 args))
+          (progn (print (cat "[SKIP] test ABI ports: this host lacks " need)) 77))))))
+
+(def- gate ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_ (bridge/start-at-root "test_ports.aln")) (_ (sh/mkdir-p dir))
          (_ (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/abi_s/test_modes.aln")))
          (_ (build dir))
          (objects (bridge/objects '("phase0") "x86-64-linux" dir))
          (abi (nth 0 objects)) (dev (nth 2 objects)))
     (must (list "cp" (nth 1 objects) (cat dir "/codec.o")))
     (must (list "cp" (nth 3 objects) (cat dir "/core_codec.o")))
+    (c-helpers dir cc)
     (controls dir cc abi dev)
     (+ (phase-faults dir cc dev)
        (codec-faults dir cc abi dev

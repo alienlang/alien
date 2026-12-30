@@ -28,6 +28,8 @@ retain the callers' ABI.
 
 `test_ports.aln SCRATCH CLANG` checks independent Phase 0 contracts, Memcheck,
 floating-point ASan/UBSan controls, AArch64 QEMU and isolated faults.
+On a host that is not x86-64 Linux, or without one of its tools, it builds
+nothing, prints `[SKIP]` with the reason and ends with 77.
 `test_modes.aln` checks refusals, exclusions and failed-build cleanup.
 The core and iOS suites also run direct helper tables. Live header facts check
 types, constants, layouts and build exclusions. These checks replace the old-C
