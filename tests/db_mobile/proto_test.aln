@@ -512,6 +512,33 @@
              (eq (sl/dbm-utf8-valid-p long) (cdr row))
              (eq (sl/dbm-utf8-range-p long 16 20) (cdr row)))))))
 
+;; Group 25: exact request size, an unencodable value, heap reservations and non-finite bits.
+;; Sixteen mentions of one shared blob reach the request limit without allocating it sixteen
+;; times. The values beside each limit show that the limit itself is the turning point.
+(def- g-exact-size-and-charge () -> bool
+  (let* ((bad (p/MvReal (f64/ 0.0 0.0)))
+         (blob (p/MvBytes (xs 1000000))) (fill (xs 777102))
+         (body (lambda ((k i64)) -> p/Mv
+                 (p/MvList (vec (p/MvList (vec-make 16 blob)) (p/MvBytes (sub fill 0 k))))))
+         (one-blob (p/MvList (vec (p/MvBytes "x")))))
+    (and (fx= (p/mv-encoded-size (body 777100)) 16777195)
+         (fx= (p/mv-encoded-size (body 777101)) 16777196)
+         (fx= (p/mv-encoded-size (body 777102)) -2)
+         (fx= (p/mv-encoded-size (p/MvInt 1152921504606846975)) 9)
+         (fx= (p/mv-encoded-size bad) -1)
+         (fx= (p/mv-encoded-size (p/MvList (vec bad (p/MvNull)))) -1)
+         (fx= (p/mv-encoded-size (p/MvList (vec (p/MvNull) bad))) -1)
+         ;; The list and blob slots use all 160 bytes, so the blob payload still needs eight more.
+         (fx= (p/mv-heap-charge one-blob 160) 161)
+         (fx= (p/mv-heap-charge one-blob 168) 168)
+         (fx= (p/mv-heap-charge (p/MvNull) -1) 64) (fx= (p/mv-heap-charge (p/MvNull) 0) 1)
+         (fx= (p/admq-wasm-budget -1 500) 0) (fx= (p/admq-wasm-budget 1000 -1) 0)
+         (fx= (p/admq-wasm-budget 0 500) 500) (fx= (p/admq-wasm-budget 1000 0) 0)
+         ;; A NaN whose high mantissa word is one past the exponent mask isn't finite.
+         (q-fails (sealed-q (word-body 4 0 2146435073)) 10)
+         (match (p/admq-decode (sealed-q (word-body 4 4294967295 2146435071)) (big))
+           ((res/Ok _) t) (_ nil)))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group. Group
 ;; 18 runs first all the same, because its full response doesn't fit the wasm32 heap beside the
 ;; 16 MiB fixtures of groups 7 and 11, even after those groups drop them.
@@ -521,4 +548,4 @@
                                g-response-size g-bits g-shared g-ceilings g-utf8-range
                                g-blob-budget-and-sibling-reservation g-smallest-and-u60 g-mutation-gaps
                                g-ascii-scaling g-l435-mutation-gaps) 1)))
-      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps g-utf8-neighbor-leads g-finite-bits g-utf8-four-byte-top) 19) i))))
+      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps g-utf8-neighbor-leads g-finite-bits g-utf8-four-byte-top g-exact-size-and-charge) 19) i))))

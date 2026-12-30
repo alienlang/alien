@@ -7,8 +7,8 @@
 (import result :as res)
 (import db_mobile.segment :as sg)
 (import db_mobile.store :as st)
-(import step_cases.store_kit :only (steps chk ed1 create open-rw open-any destroy seed drop pend dur
-    destroying err=))
+(import step_cases.store_kit :only (steps chk ed1 create open-rw open-any open-ro destroy seed drop pend dur
+    destroying err= perr= created stable ok-str quar1))
 (import step_cases.store_lows :only (g-store-boundaries))
 (import step_cases.store_records :only (g-errors-validators g-records g-record-boundaries))
 (import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps
@@ -144,9 +144,87 @@
   (and (equal (st/store-err-msg (st/StoreNotFound)) "adms: database not found")
        (equal (st/store-err-msg (st/StoreDurabilityDegraded)) "adms: durability degraded")))
 
+;; True when byte c occurs in s at or after i. The literal alphabets below are the fixture, so
+;; the validators don't get to define their own expected ranges.
+(def- byte-in-p ((s str) (c i64) (i i64)) -> bool
+  (cond ((fx>= i (len s)) nil) ((fx= (byte s i) c) t) (t (byte-in-p s c (fx+ i 1)))))
+
+;; Check every byte as a name, an escape, a name prefix, a boot ID tail and an edition head.
+(def- byte-alphabets-ok ((c i64)) -> bool
+  (if (fx> c 255)
+    t
+    (let* ((one (bytes-byte c))
+           (lower (byte-in-p "abcdefghijklmnopqrstuvwxyz" c 0))
+           (name (byte-in-p "abcdefghijklmnopqrstuvwxyz0123456789_-" c 0))
+           (boot (byte-in-p "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-" c 0))
+           (hex (byte-in-p "0123456789abcdef" c 0)))
+      (and (eq (st/enc-name-valid-p one) name)
+           (eq (st/enc-name-valid-p (cat "+" one)) lower)
+           (eq (st/enc-name-valid-p (cat one "a")) (or name (fx= c 43)))
+           (eq (st/boot-id-valid-p (cat "a" one)) boot)
+           (eq (st/edition-id-valid-p (cat one "123456789abcdef")) hex)
+           (byte-alphabets-ok (fx+ c 1))))))
+
+;; The name, boot and edition alphabets are exact at every byte, and an edition directory
+;; validates its last hex digit too.
+(def- g-byte-alphabets () -> bool
+  (and (byte-alphabets-ok 0)
+       (st/edition-dir-valid-p "ed-0123456789abcdef")
+       (not (st/edition-dir-valid-p "ed-0123456789abcdeg"))
+       (not (st/edition-dir-valid-p "ed-g123456789abcdef"))))
+
+;; Log names carry a canonical positive u60 sequence: no empty sequence, no letter hiding in
+;; a long one, and the largest sequences turn on their last digit.
+(def- g-log-sequence-ends () -> bool
+  (and (st/engine-file-name-p "log-1.adml")
+       (not (st/engine-file-name-p "log-.adml"))
+       (not (st/engine-file-name-p "log-1a00000000000000000.adml"))
+       (st/engine-file-name-p "log-1152921504606846969.adml")
+       (st/engine-file-name-p "log-1152921504606846975.adml")
+       (not (st/engine-file-name-p "log-1152921504606846976.adml"))))
+
+;; Creation records that disagree on mode or class are corrupt rather than stable. A heap
+;; budget of one is valid, record owners need both strings, and a gate keeps the stronger mode.
+(def- g-record-and-gate-ends () -> bool
+  (let* ((ed (ed1)) (a (st/ReadAbsent))
+         (state (lambda ((cre str) (stb str)) -> i64
+                  (st/ed-state-code (st/classify-edition ed "notes" a (st/ReadOk cre) (st/ReadOk stb)
+                                                         a a (st/StatAbsent) (st/ListOk nil)))))
+         (one (st/make-creationrec 2 2 1 ed "notes"))
+         (gate (st/destroy-gate-class ed "notes" 2 2 a (st/ReadOk (created "notes" ed 2 2))
+                                      (st/ReadOk (stable "notes" ed 1 2)) (st/ReadUnreadable) a)))
+    (and (fx= (state (created "notes" ed 2 2) (stable "notes" ed 2 2)) 3)
+         (fx= (state (created "notes" ed 1 2) (stable "notes" ed 2 2)) 5)
+         (fx= (state (created "notes" ed 2 1) (stable "notes" ed 2 2)) 5)
+         (fx= (state (created "notes" ed 2 2) (stable "notes" ed 1 2)) 5)
+         (match (st/admk-decode (ok-str (st/admk-encode one)) ed "notes")
+           ((res/Ok rec) (fx= (st/creationrec-heap-budget rec) 1)) (_ nil))
+         (err= (st/admk-encode (st/make-creationrec 2 2 0 ed "notes")) 1)
+         (err= (st/admd-encode (st/make-destroyrec 2 2 ed "Bad")) 1)
+         (err= (st/admd-encode (st/make-destroyrec 2 2 "g123456789abcdef" "notes")) 1)
+         (err= (st/admd-encode (st/make-destroyrec 2 2 ed "notes")) 0)
+         (match gate ((res/Ok g) (and (fx= (st/gatespec-mode g) 2) (fx= (st/gatespec-cls g) 2))) (_ nil)))))
+
+;; Open arguments fail on either fault alone, a quarantined read-only open says it's degraded,
+;; and the edition scan ignores a bad first digit and an overlong edition component.
+(def- g-open-and-scan-ends () -> bool
+  (let* ((ed (ed1)) (fs0 (st/sim-fs-new 2 2 nil t "boot-1"))
+         (scanned (st/sim-put-raw (st/sim-put-raw (st/sim-put-raw fs0 "mat" ed "a" "x" t)
+                                                  "mat" "g123456789abcdef" "a" "x" t)
+                                  "mat" "1123456789abcdef." "a" "x" t)))
+    (and (perr= (st/sim-open-name fs0 "Bad" nil nil) 1)
+         (perr= (st/sim-open-name fs0 "notes" t t) 1)
+         (perr= (st/sim-open-name fs0 "notes" t nil) 3)
+         (equal (st/sim-editions-for-name scanned "mat") (list ed))
+         (steps ((n1 (create fs0 "notes" ed 2 2)) (clean (open-ro n1 "notes"))
+                 (held (open-ro (st/sim-set-data-quar n1 (quar1 "notes")) "notes")))
+           (and (not (st/simopenres-writable clean)) (not (st/simopenres-degraded clean))
+                (not (st/simopenres-writable held)) (st/simopenres-degraded held))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
                     g-crash-matrix g-record-boundaries g-mutation-gaps
                     g-lifecycle-mutation-gaps g-sibling-editions g-store-crash-fault-gaps
-                    g-name-endpoints g-gate-argument-priority g-store-error-messages) 1))
+                    g-name-endpoints g-gate-argument-priority g-store-error-messages g-byte-alphabets
+                    g-log-sequence-ends g-record-and-gate-ends g-open-and-scan-ends) 1))

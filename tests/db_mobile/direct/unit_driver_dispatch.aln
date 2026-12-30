@@ -6,6 +6,7 @@
   (import direct_vector :as vx)
   (import direct_dispatch :as dd)
   (import direct_files :as df)
+  (import direct_state :as ds)
   (import direct_reply :as rp)
   (import unit_driver_support :only (want))
   (import unit_driver_fixtures :only (ml))
@@ -22,11 +23,65 @@
                                          (res/Ok (dd/make-answer 0 "published" body))))))
       (match (dd/exec-durable op d) ((res/Ok r) r) ((res/Err e) (str e)))))
 
+  ;; Admission needs the right call, transport and owner together. A seal that's absent or
+  ;; trapped doesn't stop a plain call, and only a worker's keyed or seal call waits for traps.
+  (def- admit-ends-ok () -> bool
+    (let ((admit (lambda ((k dd/CallKind) (tr dd/Transport) (seal dd/SealRun) (owner bool) (down bool)) -> i64
+                   (match (dd/call-admit k tr seal owner down nil)
+                     ((res/Ok w) (if w 1 0)) ((res/Err e) e)))))
+      (and (fx= (admit (dd/CallPlain) (dd/OnWorker) (dd/SealAbsent) t nil) 0)
+           (fx= (admit (dd/CallPlain) (dd/OnWorker) (dd/SealTrapped) t nil) 0)
+           (fx= (admit (dd/CallSeal) (dd/OnWorker) (dd/SealAbsent) t nil) -17)
+           (fx= (admit (dd/CallSeal) (dd/OnWorker) (dd/SealTrapped) t nil) -13)
+           (fx= (admit (dd/CallPlain) (dd/OnWorker) (dd/SealReady) nil nil) 0)
+           (fx= (admit (dd/CallPlain) (dd/OnOwner) (dd/SealReady) nil nil) -5)
+           (fx= (admit (dd/CallPlain) (dd/OnOwner) (dd/SealReady) t t) -14)
+           (fx= (admit (dd/CallSeal) (dd/OnOwner) (dd/SealReady) t t) 0)
+           (fx= (admit (dd/CallPoint) (dd/OnWorker) (dd/SealReady) t nil) 1)
+           (fx= (admit (dd/CallSeal) (dd/OnWorker) (dd/SealReady) t nil) 1)
+           (fx= (admit (dd/CallPlain) (dd/OnWorker) (dd/SealReady) t nil) 0))))
+
+  ;; Only a shutdown may finish without a reply, and a trapped keyring fails its own call alone.
+  (def- finish-ends-ok () -> bool
+    (and (fx= (dd/call-finish (dd/CallPlain) nil nil nil) 0)
+         (fx= (dd/call-finish (dd/CallPlain) t nil nil) 0)
+         (fx= (dd/call-finish (dd/CallSeal) t nil nil) -13)
+         (fx= (dd/call-finish (dd/CallSeal) t nil t) -13)
+         (fx= (dd/call-finish (dd/CallPlain) nil nil t) -14)
+         (fx= (dd/call-finish (dd/CallPlain) nil t nil) -14)
+         (fx= (dd/call-finish (dd/CallShutdown) nil t nil) 0)
+         (fx= (dd/call-finish (dd/CallShutdown) nil nil t) -14)))
+
+  ;; Range, vector and sealed-sync arguments include both ends of every bound. Changing any
+  ;; one argument past its bound, while the rest stay valid, makes the whole call unusable.
+  (def- args-ends-ok () -> bool
+    (and (dd/range-args-ok-p 5 5 0) (dd/range-args-ok-p -5 5 1)
+         (not (dd/range-args-ok-p 6 5 1)) (not (dd/range-args-ok-p 5 5 -1))
+         (dd/vector-args-ok-p 1 0 1 0) (dd/vector-args-ok-p 1 0 1 3)
+         (not (dd/vector-args-ok-p 0 0 1 0)) (not (dd/vector-args-ok-p 1 -1 1 0))
+         (not (dd/vector-args-ok-p 1 0 0 0)) (not (dd/vector-args-ok-p 1 0 1 -1))
+         (not (dd/vector-args-ok-p 1 0 1 4))
+         (dd/sync-seal-args-ok-p 0 1 0 0) (dd/sync-seal-args-ok-p 1 3670016 0 0)
+         (not (dd/sync-seal-args-ok-p 2 1 0 0)) (not (dd/sync-seal-args-ok-p -1 1 0 0))
+         (not (dd/sync-seal-args-ok-p 0 0 0 0)) (not (dd/sync-seal-args-ok-p 0 3670017 0 0))
+         (not (dd/sync-seal-args-ok-p 0 1 -1 0)) (not (dd/sync-seal-args-ok-p 0 1 0 -1))))
+
+  ;; Both ranges in each status family include their first and last codes. Codes just outside
+  ;; a range, with no special case of their own, stay bad records.
+  (def- status-ends-ok () -> bool
+    (and (fx= (ds/admr->adm 501) -1) (fx= (ds/admr->adm 514) -1)
+         (fx= (ds/admr->adm 701) -1) (fx= (ds/admr->adm 704) -1)
+         (fx= (ds/admr->adm 402) -6) (fx= (ds/admr->adm 411) -6)
+         (fx= (ds/admr->adm 652) -6) (fx= (ds/admr->adm 663) -6)
+         (fx= (ds/admr->adm 500) -2) (fx= (ds/admr->adm 700) -2)
+         (fx= (ds/admr->adm 664) -2) (fx= (ds/admr->adm 0) 0)))
+
   ;; Calls, writes, and store tables.
   (def dispatch-ok () -> bool
     (let ((admit (lambda ((k dd/CallKind) (tr dd/Transport) (down bool)) -> i64
                    (match (dd/call-admit k tr (dd/SealReady) t down nil) ((res/Ok w) (if w 1 0)) ((res/Err e) e)))))
-      (and (want "a write answers with its publish" (equal (write-st 16 0 nil 0 5) "published"))
+      (and (admit-ends-ok) (finish-ends-ok) (args-ends-ok) (status-ends-ok)
+        (want "a write answers with its publish" (equal (write-st 16 0 nil 0 5) "published"))
         (want "a write without a frame is a bad reply" (equal (write-st 16 0 nil 0 0) "-2"))
         (want "a refusal is the answer" (equal (write-st 16 914 nil 0 5) "engine"))
            (want "a full log that can't rotate ends the write"

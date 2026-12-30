@@ -430,9 +430,31 @@
          (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 2 ids)) (list 1))
          (eq (lv/live-invalidate-tables r 2 (reverse (mk-id-range 2 2000 nil))) r))))
 
+;; Group 17: an open registry isn't closing, before or after it takes a subscription, and a
+;; subscription accepts a reevaluation or another delivery at the LSN it last delivered.
+;; Only a snapshot below that LSN is stale.
+(def- g-open-and-same-lsn () -> bool
+  (let* ((r0 (must (lv/live-empty 2)))
+         (s1 (must (lv/live-subscribe r0 (list 1) nil 1 "a")))
+         (r1 (lv/subresult-registry s1))
+         (sent (must (lv/live-deliver r1 1 5 "b"))))
+    (and (not (lv/liveregistry-closing r0)) (not (lv/liveregistry-closed r0))
+         (not (lv/liveregistry-closing r1)) (not (lv/liveregistry-closing sent))
+         (err= (lv/live-reeval-check sent 1 4 "b") 1)
+         (match (lv/live-reeval-check sent 1 5 "b")
+           ((res/Ok checked)
+            (and (not (lv/reevalresult-changed checked))
+                 (fx= (lv/subscription-last-snap-lsn (sub-of (lv/reevalresult-registry checked) 1)) 5)))
+           (_ nil))
+         (err= (lv/live-deliver sent 1 5 "b") 0)
+         (match (lv/live-reeval-check sent 1 5 "c")
+           ((res/Ok checked) (lv/reevalresult-changed checked))
+           (_ nil)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
                     g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds
-                    g-pending-digest g-independent-target-budgets g-last-during-drain g-very-wide-write) 1))
+                    g-pending-digest g-independent-target-budgets g-last-during-drain g-very-wide-write
+                    g-open-and-same-lsn) 1))
