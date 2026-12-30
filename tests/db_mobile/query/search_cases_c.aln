@@ -10,6 +10,7 @@
   (import db_mobile.search_seg :as sseg)
   (import db_mobile.search_view :as sv)
   (import db_mobile.search_attach :as sa)
+  (import db_mobile.hybrid_search :as hs)
   (import search_common :as h)
   (import search_cases_a :as a)
   (import search_cases_b :as b)
@@ -90,9 +91,99 @@
            (norm-counts-p two (list (cons -1 0) (cons -2 0) (cons 2 0) (cons 0 3) (cons 1 3)))
            (fx= (len (sv/cseg-doc-terms-list two 0)) 3) (sv/cseg-doc-has-prefix-p two 1 "d"))))
 
-  ;; Group 11 covers ordinal bounds, BM25 limits, and encoded size after deletes.
+  ;; Group 11 covers ordinal bounds, BM25 limits, encoded size after deletes, and compact-segment mutation pins.
   (def g-compactseg-bounds-and-upper-bound () -> bool
-    (and (fast-compact-p) (general-compact-p) (compact-price-p 3 "" 3 3) (compact-price-p 4 "a" 10 9)))
+    (and (fast-compact-p) (general-compact-p) (compact-price-p 3 "" 3 3) (compact-price-p 4 "a" 10 9)
+         (tf-boundary-pins-p) (srank-depleted-pin-p) (p3-tie-break-pin-p)))
+
+  ;; Build n space-separated copies of token "a" in O(n) time without quadratic concatenation.
+  (def- rep-tok-a ((n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= n 0) (strbuf-to-str sb))
+      ((fx= n 1) (strbuf-to-str (strbuf-push-byte! sb 97)))
+      (t (rep-tok-a (fx- n 1) (strbuf-push-byte! (strbuf-push-byte! sb 97) 32)))))
+
+  ;; Build a one-doc two-field compact segment with n copies of "a" in field f0 (0 or 1).
+  (def- single-tf-cseg ((id i64) (n i64) (f0 i64)) -> (? sv/CompactSeg)
+    (let ((txt (rep-tok-a n (strbuf-new (fx* n 2)))))
+      (compact-fixture id 2 (list (compact-row 10 (if (fx= f0 0) txt "") (if (fx= f0 1) txt "") 10)))))
+
+  ;; Extract the ADMF postings section (s3) of a compact segment.
+  (def- cseg-post-bytes ((cs sv/CompactSeg)) -> str
+    (bind (_s0 _s1 _s2 s3 _s4 _s5) (sv/cseg-encode-sections cs) s3))
+
+  ;; Pin fast-tf2 14-bit TF unpacking/scoring (8191 vs 8192) and 1-byte vs 2-byte fast2 posting encoding (128 vs 129).
+  (def- tf-boundary-pins-p () -> bool
+    (let ((c8191 (single-tf-cseg 7 8191 0)) (c8192 (single-tf-cseg 8 8192 0))
+          (f0-128 (single-tf-cseg 9 128 0)) (f0-129 (single-tf-cseg 10 129 0))
+          (f1-128 (single-tf-cseg 11 128 1)) (f1-129 (single-tf-cseg 12 129 1))
+          (fws (f64-vec-set (f64-vec-make 2 1.0) 0 1.0))
+          (avgs (f64-vec-set (f64-vec-make 2 1.0) 0 8192.0))
+          (b0 (bytes-byte 0)) (b1 (bytes-byte 1)) (b2 (bytes-byte 2))
+          (b127 (bytes-byte 127)) (b128 (bytes-byte 128)))
+      (and (not (null c8191)) (not (null c8192))
+           (not (null f0-128)) (not (null f0-129))
+           (not (null f1-128)) (not (null f1-129))
+           (sv/compactseg-fast-tf2 c8192)
+           (fx= (i32-vec-ref (sv/compactseg-field-min-dl c8191) 1) 1)
+           (fx= (vec-ref (sv/cseg-posting-tfs-at c8191 0) 0) 8191)
+           (fx= (vec-ref (sv/cseg-posting-tfs-at c8192 0) 0) 8192)
+           (let ((h8 (sv/cseg-bm25-exact-single c8192 1 "a" fws avgs t t 1)))
+             (and (fx= (len h8) 1) (f64> (cdr (car h8)) 0.0)))
+           (equal (cseg-post-bytes f0-128) (cat b0 b1 b127))
+           (equal (cseg-post-bytes f0-129) (cat b0 b1 b128 b1))
+           (equal (cseg-post-bytes f1-128) (cat b0 b2 b127))
+           (equal (cseg-post-bytes f1-129) (cat b0 b2 b128 b1)))))
+
+  ;; Pin cseg-srank-p12 non-depleted flag when plen < 200 and cnt < k.
+  (def- srank-depleted-pin-p () -> bool
+    (let ((cs (compact-fixture 13 2
+                               (list (compact-row 10 "mars red" "" 900)
+                                     (compact-row 20 "mars ice" "" 800)
+                                     (compact-row 30 "europa" "" 700)))))
+      (and (not (null cs))
+           (let ((r5 (sv/cseg-srank-p12 cs "m" 5)) (r1 (sv/cseg-srank-p12 cs "m" 1)))
+             (and (cdr r5) (fx= (len (car r5)) 2) (cdr r1) (fx= (len (car r1)) 1))))))
+
+  ;; Pin cseg-bm25-two-tok-p3 keeping equal-UB expansion when its PK tie-break beats the full top-k worst entry.
+  (def- p3-tie-break-pin-p () -> bool
+    (let ((cs (compact-fixture 14 2
+                               (list (compact-row 10 "common alpa" "" 10)
+                                     (compact-row 20 "common alpb" "" 10))))
+          (fws (f64-vec-make 2 1.0)) (avgs (f64-vec-make 2 2.0)))
+      (and (not (null cs))
+           (let ((h1 (car (sv/cseg-bm25-two-tok-p3 cs 2 "common" "alp" 0 (sv/compactseg-nt cs) fws avgs t t 1)))
+                 (h2 (car (sv/cseg-bm25-two-tok-p3 cs 2 "common" "alp" 0 (sv/compactseg-nt cs) fws avgs t t 2))))
+             (and (fx= (len h1) 1) (fx= (car (car h1)) 10)
+                  (fx= (len h2) 2) (fx= (car (car h2)) 10) (fx= (car (car (cdr h2))) 20))))))
+
+  ;; Pin hybrid-merge keeping regular local rows (deduplicated) when remote is empty and limit > 0.
+  (def- hybrid-empty-remote-p () -> bool
+    (let* ((q (hs/make-hybridquery 3 "q" "s" 0))
+           (a1 (hs/make-hybridhit "a" 1 nil)) (b2 (hs/make-hybridhit "b" 2 nil))
+           (a3 (hs/make-hybridhit "a" 3 nil)) (r9 (hs/make-hybridhit "r" 9 nil))
+           (p-empty (hs/hybrid-merge q q (list a1 b2 a3) nil 2))
+           (p-ctrl (hs/hybrid-merge q q (list a1 b2 a3) (list r9) 2)))
+      (and (not (null p-empty)) (equal (hs/hybridpage-hits p-empty) (list a1 b2))
+           (null (hs/hybridpage-hydrate p-empty)) (null (hs/hybridpage-overflow p-empty))
+           (not (null p-ctrl)) (equal (hs/hybridpage-hits p-ctrl) (list r9 a1))
+           (equal (hs/hybridpage-hydrate p-ctrl) (list r9)))))
+
+  ;; Pin search-merge-done-p at exact max-docs == 1 boundary on a dirty single-live-doc segment.
+  (def- merge-done-one-p () -> bool
+    (h/with-ok ((e (sr/search-index-new (h/mk-sdef nil nil))))
+      (let* ((i0 (sr/search-delete (flush-docs-2-pk e 1 2) 1)))
+        (and (fx= (sr/search-index-live-n i0) 1)
+             (not (smg/search-merge-done-p i0 1))
+             (smg/search-merge-done-p i0 0)))))
+
+  ;; Flush two docs with PKs p1 and p2 into one segment.
+  (def- flush-docs-2-pk ((idx sr/SearchIndex) (p1 i64) (p2 i64)) -> sr/SearchIndex
+    (match (sr/search-put idx p1 (h/mk-doc p1 (dbt/DbText "alpha") (dbt/DbNull) (dbt/DbNull)) t)
+      ((res/Ok x1) (match (sr/search-put x1 p2 (h/mk-doc p2 (dbt/DbText "beta") (dbt/DbNull) (dbt/DbNull)) t)
+                     ((res/Ok x2) (sr/search-flush-delta x2))
+                     ((res/Err _) idx)))
+      ((res/Err _) idx)))
   ;; Unique ~1 MiB token for doc i: `base` followed by the base-24 letters of i (lowercase ASCII, one token).
   (def- big-tok-rows ((base str) (i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
     -> (list (pair i64 (vec dbt/DbVal)))
@@ -197,7 +288,8 @@
              (fx= (total-seg-docs (sr/search-index-segs d0) 0) 30) (fx= (total-seg-docs (sr/search-index-segs d1) 0) 29)
              (same-answers-p d1 d0) (idle-p d1 d2) (equal (seg-ids (sr/search-index-segs d1)) (list 4 3 1))
              (fx= (sr/search-index-seg-count z1) 2)
-             (fx= (sr/search-index-next-seg-id z1) (sr/search-index-next-seg-id z0)) (same-answers-p z1 z0)))))
+             (fx= (sr/search-index-next-seg-id z1) (sr/search-index-next-seg-id z0)) (same-answers-p z1 z0)
+             (hybrid-empty-remote-p) (merge-done-one-p)))))
 
   ;; Segment IDs of segs in order.
   (def- seg-ids ((segs (list sr/SearchSeg))) -> (list i64)

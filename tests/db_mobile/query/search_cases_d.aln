@@ -45,7 +45,16 @@
                                   (and (not (null price)) (fx= (smg/mergeprice-bytes price) (cdr row))))))
                (let ((below (c/price-of sg 2097152)) (above (c/price-of sg 2097153)))
                  (and (not (null below)) (not (null above)) (not (over-p below)) (over-p above)))
+               (df2-gap-price-ok-p sd e)
                (corrupt-price-ok-p (sa/searchsegattached-view att)))))))
+
+  ;; Pin multi-posting 2-byte gap pricing at docs = 257 vs 258 (df = 2 adds one byte in terms and one in pref12).
+  (def- df2-gap-price-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+    (let ((sg (c/remap-seg sd (car (sr/search-index-segs (c/flush-docs e 1 3 "x"))))))
+      (and (not (null sg))
+           (let ((p257 (c/price-of sg 257)) (p258 (c/price-of sg 258)))
+             (and (not (null p257)) (not (null p258))
+                  (fx= (fx+ (smg/mergeprice-bytes p257) 2) (smg/mergeprice-bytes p258)))))))
   ;; A price over the 64 MiB budget excludes the segment from every batch.
   (def- over-p ((p smg/MergePrice)) -> bool (fx> (smg/mergeprice-bytes p) 67108772))
 
@@ -94,7 +103,8 @@
   ;; Exercise document and shared-prefix caps, clean partners, and fully deleted segments.
   (def g-merge-picks () -> bool
     (let ((cap 67108772))
-      (h/all-cases-p
+      (and
+        (h/all-cases-p
         (list (make-PickCase nil 10 nil) (make-PickCase (list (mk-price 1 1 nil)) 10 nil)
               (make-PickCase (list (mk-price 6 1 nil) (mk-price 5 1 nil) (mk-price 9 1 nil)) 10 nil)
               (make-PickCase (list (mk-price 10 1 nil) (mk-price 6 1 nil) (mk-price 5 1 nil) (mk-price 4 1 nil)) 10 (list nil t nil t))
@@ -111,9 +121,24 @@
               (make-PickCase (list (blk-price 16 (fx- cap 200) 60 60) (blk-price 17 100 40 40)) 9 (list t t))
               (make-PickCase (list (blk-price 16 (fx- cap 199) 60 60) (blk-price 17 100 40 40)) 9 nil)
               (make-PickCase (list (smg/make-mergeprice 1 1 2000001 1 1 0 0 nil) (smg/make-mergeprice 1 1 2000000 1 1 0 0 nil)) 9 nil)
-              (make-PickCase (list (smg/make-mergeprice 1 1 1 500001 1 0 0 nil) (smg/make-mergeprice 1 1 1 500000 1 0 0 nil)) 9 nil))
+              (make-PickCase (list (smg/make-mergeprice 1 1 2000000 1 1 0 0 nil) (smg/make-mergeprice 1 1 2000000 1 1 0 0 nil)) 9 (list t t))
+              (make-PickCase (list (smg/make-mergeprice 1 1 1 500001 1 0 0 nil) (smg/make-mergeprice 1 1 1 500000 1 0 0 nil)) 9 nil)
+              (make-PickCase (list (smg/make-mergeprice 1 1 1 500000 1 0 0 nil) (smg/make-mergeprice 1 1 1 500000 1 0 0 nil)) 9 (list t t))
+              ;; 32 terms need exactly two 16-term blocks (200 bytes), not three (300 bytes).
+              (make-PickCase (list (blk-price 16 (fx- cap 300) 450 100) (blk-price 16 100 450 60)) 9 (list t t))
+              (make-PickCase (list (blk-price 16 (fx- cap 299) 450 100) (blk-price 16 100 450 60)) 9 nil))
         (lambda ((row PickCase)) -> bool
-          (equal (choose (PickCase-prices row) (PickCase-limit row)) (PickCase-expected row))))))
+          (equal (choose (PickCase-prices row) (PickCase-limit row)) (PickCase-expected row))))
+        (merge-tries-pin-p cap))))
+
+  ;; Pin merge-picks decrementing false-start tries one at a time instead of exhausting them after the first failure.
+  (def- merge-tries-pin-p ((cap i64)) -> bool
+    (let ((ps (list (id-price 6 5 (fx- cap 5)) (id-price 5 5 (fx- cap 5))
+                    (id-price 4 4 10) (id-price 3 4 10)
+                    (id-price 2 9 1) (id-price 1 1 cap)))
+          (dead (map)))
+      (and (fx= (len (smg/merge-picks ps 9 dead 8)) 2)
+           (fx= (len (smg/merge-picks ps 9 dead 1)) 0))))
 
   ;; n prices of 5 docs and 34,000,000 bytes with IDs n+4..5 in front of tail.
   (def- same-prices ((k i64) (n i64) (tail (list smg/MergePrice))) -> (list smg/MergePrice)
@@ -368,7 +393,50 @@
   (def g-torn-entries () -> bool
     (let ((sd (h/mk-sdef t t)))
       (h/with-ok ((e (sr/search-index-new sd)))
-        (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-ok-p sd e) (long-term-ok-p sd e)))))
+        (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-ok-p sd e) (long-term-ok-p sd e)
+             (measure-boundary-pins-p sd e)))))
+
+  ;; Pin search_measure boundaries: exact 1 MiB mapped term, zero-length term, 3-field mask, and ord == nd.
+  (def- measure-boundary-pins-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+    (and (mapped-max-term-ok-p sd e)
+         (read-entry-corrupt-pins-p (h/one-field 1 0 1.0))
+         (three-field-small-mask-ok-p)))
+
+  ;; A mapped segment with a term of exact length 1,048,576 (HALF) must measure cleanly.
+  (def- mapped-max-term-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
+    (let* ((sg (car (sr/search-index-segs (flush-docs-2 e (h/repeat-a 1048576)))))
+           (m (c/remap-seg sd sg)))
+      (and (not (null m)) (measured-ok-p sd m nil))))
+
+  ;; Pin read-entry! rejecting zero-length term (n == 0) and collect-loop! rejecting ord == nd.
+  (def- read-entry-corrupt-pins-p ((sd sr/SearchDef)) -> bool
+    (h/with-ok ((e (sr/search-index-new sd)))
+      (let* ((sg (c/remap-seg sd (car (sr/search-index-segs (c/flush-docs e 1 2 "x")))))
+             (att (if (null sg) nil (sr/searchseg-mapped sg))))
+        (if (or (null sg) (null att))
+          nil
+          (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v))
+                 (s (ext-bytes-to-str raw 0 (ext-bytes-len raw)))
+                 (tb (sa/searchsegview-term-blocks-off v)) (bi (sa/searchsegview-block-index-off v))
+                 (po (sa/searchsegview-postings-off v))
+                 (ok-st (sme/read-entry! v 0 (entry-start v)))
+                 (zero-v (view-over v (ext-bytes-from-str (splice s tb (bytes-byte 0))) bi))
+                 (zero-st (sme/read-entry! zero-v 0 (entry-start zero-v)))
+                 (bad-ord (splice s po (bytes-byte 1)))
+                 (good (size-over sd sg s nil)) (bad (size-over sd sg bad-ord nil)))
+            (and (fx= (i64-vec-ref ok-st 0) 0)
+                 (fx= (i64-vec-ref zero-st 0) -2)
+                 (fx> good 0) (fx< good 67108773) (fx= bad 67108773)))))))
+
+  ;; A 3-field posting (mask = 7, 3 set bits) must NOT take the 2-field small fast path in collect-loop!.
+  (def- three-field-small-mask-ok-p () -> bool
+    (let ((sd (sr/make-searchdef 1 1
+                                 (vec (sr/make-fieldspec 0 1.0) (sr/make-fieldspec 1 1.0) (sr/make-fieldspec 2 1.0))
+                                 (sr/make-staticrankspec nil 0 nil))))
+      (h/with-ok ((e (sr/search-index-new sd))
+                  (x1 (sr/search-put e 1 (vec (dbt/DbText "x") (dbt/DbText "x") (dbt/DbText "x")) t)))
+        (let ((sg (c/remap-seg sd (car (sr/search-index-segs (sr/search-flush-delta x1))))))
+          (and (not (null sg)) (measured-ok-p sd sg nil))))))
 
   ;; The view v over other bytes of the same length, with the end of its term blocks at `blk-end`.
   (def view-over ((v sa/SearchSegView) (raw ext-bytes) (blk-end i64)) -> sa/SearchSegView
