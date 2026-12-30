@@ -1,0 +1,407 @@
+consts=1,2,4,8,16,10 meta=10:0,0,0,0,0,0,0,0,0,0 row=10:0,0,0,0,0,0,0,0,0,0 field=10:0,0,0,0,0,0,0,0,0,0
+empty=check=0 m=12:0,3,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=3 g9=0 span=same
+one=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+word=check=0 m=12:0,8,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=8 g9=0 span=same
+one-lf=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+lone-lf=check=0 m=12:0,4,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=4 g9=1 span=same
+two-lf=check=0 m=12:0,5,2,1,1,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+three-lf=check=0 m=12:0,6,3,1,1,3,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+blank-between=check=0 m=12:0,8,3,1,1,3,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=8 g9=1 span=same
+blank-first=check=0 m=12:0,8,2,1,2,3,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=8 g9=1 span=same
+blank-last=check=0 m=12:0,6,2,1,1,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+two-fields=check=0 m=12:0,6,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+tab-only=check=0 m=12:0,4,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+two-tabs=check=0 m=12:0,5,1,3,3,3,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+trailing-tab=check=0 m=12:0,5,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+leading-tab=check=0 m=12:0,5,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+tab-lf=check=0 m=12:0,6,1,2,2,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+grid=check=0 m=12:0,21,3,3,3,9,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=21 g9=1 span=same
+ragged=check=0 m=12:0,14,3,1,3,6,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=14 g9=0 span=same
+ragged-down=check=0 m=12:0,15,3,3,3,6,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=15 g9=1 span=same
+spaces=check=0 m=12:0,13,1,2,2,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=13 g9=1 span=same
+punct=check=0 m=12:0,35,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=35 g9=0 span=same
+controls=check=0 m=12:0,10,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=10 g9=0 span=same
+del-field=check=0 m=12:0,7,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+digits=check=0 m=12:0,16,1,4,4,4,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=16 g9=1 span=same
+long-field=check=0 m=12:0,83,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=83 g9=0 span=same
+many-fields=check=0 m=12:0,112,1,30,30,30,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=112 g9=0 span=same
+many-rows=check=0 m=12:0,123,20,2,2,40,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=123 g9=1 span=same
+crlf=check=0 m=12:0,6,1,1,1,1,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+crlf-no-flag=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+lone-crlf=check=0 m=12:0,5,1,1,1,1,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+crlf-rows=check=0 m=12:0,13,2,2,2,4,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=13 g9=1 span=same
+mixed-endings=check=0 m=12:0,10,3,1,1,3,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=10 g9=1 span=same
+mixed-ends-bare=check=0 m=12:0,9,3,1,1,3,0,0,1,0,77,77 rc=0 ok=1 grc=0 goff=9 g9=0 span=same
+crlf-blank=check=0 m=12:0,7,2,1,1,2,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=7 g9=1 span=same
+bare-cr=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+bare-cr-no-flag=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+cr-eof=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+cr-only=check=0 m=12:-5,3,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=3 g9=0 span=same
+cr-cr-lf=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+cr-tab=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+crlf-trailing-tab=check=0 m=12:0,7,1,2,2,2,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=7 g9=1 span=same
+nul=check=0 m=12:-4,4,0,0,0,0,0,0,0,0,77,77 rc=-4 ok=0 grc=-4 goff=4 g9=0 span=same
+nul-allowed=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+nul-only=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+nul-fields=check=0 m=12:0,7,1,2,2,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=7 g9=1 span=same
+nul-raw=check=0 m=12:-4,4,0,0,0,0,0,0,0,0,77,77 rc=-4 ok=0 grc=-4 goff=4 g9=0 span=same
+nul-raw-allowed=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+nul-blank-row=check=0 m=12:0,6,2,1,1,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+backslash-literal=check=0 m=12:0,12,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=12 g9=0 span=same
+backslash-final=check=0 m=12:0,5,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+strict-ok=check=0 m=12:0,11,2,2,2,4,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=11 g9=1 span=same
+strict-blank-first=check=0 m=12:0,5,2,1,1,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+strict-blank-mismatch=check=0 m=12:-6,4,0,0,0,0,0,0,0,0,77,77 rc=-6 ok=0 grc=-6 goff=4 g9=0 span=same
+u2-low=check=0 m=12:0,5,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+u2-high=check=0 m=12:0,5,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+u2-e9=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-e0-low=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-e0-high=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-e1=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-ec=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-ed-low=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-d7ff=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-ee=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-ef=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u3-euro=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+u4-low=check=0 m=12:0,7,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+u4-f1=check=0 m=12:0,7,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+u4-f3=check=0 m=12:0,7,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+u4-high=check=0 m=12:0,7,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+u4-emoji=check=0 m=12:0,7,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+u-mixed=check=0 m=12:0,16,1,2,2,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=16 g9=1 span=same
+u-repeated=check=0 m=12:0,40,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=40 g9=1 span=same
+u-cont=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-bf=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-c0=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-c1=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-c2-alone=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-c2-space=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-c2-c2=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-e0-overlong=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-e0-9f=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-e0-short=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-e0-bad-third=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-surrogate-low=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-surrogate-high=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-ee-short=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f0-overlong=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f0-8f=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f0-short=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f4-high=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f5=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-f8=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-fe=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-ff=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-truncated-after-a=check=0 m=12:-3,4,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=4 g9=0 span=same
+u-truncated-tab=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-truncated-lf=check=0 m=12:-3,3,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=3 g9=0 span=same
+u-bad-second-row=check=0 m=12:-3,6,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=6 g9=0 span=same
+u-bad-after-tab=check=0 m=12:-3,5,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=5 g9=0 span=same
+raw-ff=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+raw-lead=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+raw-fields=check=0 m=12:0,8,2,2,2,3,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=8 g9=0 span=same
+raw-crlf=check=0 m=12:0,9,2,1,1,2,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=9 g9=1 span=same
+raw-escape-bad=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+raw-escape-ok=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+raw-bare-cr=check=0 m=12:-5,4,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=4 g9=0 span=same
+raw-controls=check=0 m=12:0,8,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=8 g9=0 span=same
+esc-116=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-110=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-114=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-92=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-98=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-102=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+esc-118=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+null-whole=check=0 m=12:0,5,1,1,1,1,1,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+null-row=check=0 m=12:0,6,1,1,1,1,1,0,0,1,77,77 rc=0 ok=1 grc=0 goff=6 g9=1 span=same
+null-fields=check=0 m=12:0,12,1,3,3,3,3,0,0,1,77,77 rc=0 ok=1 grc=0 goff=12 g9=1 span=same
+null-embedded=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+null-double=check=0 m=12:0,7,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=7 g9=0 span=same
+null-then-n=check=0 m=12:0,6,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+n-then-null=check=0 m=12:0,6,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+null-literal-no-flag=check=0 m=12:0,5,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 span=same
+esc-combined=check=0 m=12:0,17,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=17 g9=0 span=same
+esc-counts=check=0 m=12:0,22,2,4,4,6,2,3,0,1,77,77 rc=0 ok=1 grc=0 goff=22 g9=1 span=same
+esc-unknown-x=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-dot=check=0 m=12:-9,4,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=4 g9=0 span=same
+esc-dot-line=check=0 m=12:-9,6,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=6 g9=0 span=same
+esc-zero=check=0 m=12:-9,4,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=4 g9=0 span=same
+esc-a=check=0 m=12:-9,4,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=4 g9=0 span=same
+esc-space=check=0 m=12:-9,4,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=4 g9=0 span=same
+esc-lf=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-tab-byte=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-lone-eof=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-lone-only=check=0 m=12:-9,3,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=3 g9=0 span=same
+esc-nul=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-cr=check=0 m=12:-9,5,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=5 g9=0 span=same
+esc-after-null=check=0 m=12:-9,7,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=7 g9=0 span=same
+esc-raw-unknown=check=0 m=12:-9,4,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=4 g9=0 span=same
+esc-utf8=check=0 m=12:0,10,1,1,1,1,0,1,0,0,77,77 rc=0 ok=1 grc=0 goff=10 g9=0 span=same
+esc-strict=check=0 m=12:0,15,2,2,2,4,2,2,0,1,77,77 rc=0 ok=1 grc=0 goff=15 g9=1 span=same
+max-len-exact=check=0 m=12:0,6,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=6 g9=0 span=same
+max-len-short=check=0 m=12:-2,5,0,0,0,0,0,0,0,0,77,77 rc=-2 ok=0 grc=-2 goff=5 g9=0 span=same
+max-len-zero-empty=check=0 m=12:0,3,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=3 g9=0 span=same
+max-len-zero=check=0 m=12:-2,3,0,0,0,0,0,0,0,0,77,77 rc=-2 ok=0 grc=-2 goff=3 g9=0 span=same
+max-len-beats-bad=check=0 m=12:-2,5,0,0,0,0,0,0,0,0,77,77 rc=-2 ok=0 grc=-2 goff=5 g9=0 span=same
+max-rows-exact=check=0 m=12:0,7,2,1,1,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=7 g9=1 span=same
+max-rows-short=check=0 m=12:-7,5,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=5 g9=0 span=same
+max-rows-eof=check=0 m=12:-7,5,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=5 g9=0 span=same
+max-rows-crlf=check=0 m=12:-7,6,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=6 g9=0 span=same
+max-rows-zero=check=0 m=12:-7,3,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=3 g9=0 span=same
+max-rows-zero-empty=check=0 m=12:0,3,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=3 g9=0 span=same
+max-rows-zero-blank=check=0 m=12:-7,3,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=3 g9=0 span=same
+max-cols-exact=check=0 m=12:0,8,1,3,3,3,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=8 g9=0 span=same
+max-cols-tab=check=0 m=12:-8,7,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=7 g9=0 span=same
+max-cols-final=check=0 m=12:-8,6,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=6 g9=0 span=same
+max-cols-documented=check=0 m=12:-8,9,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=9 g9=0 span=same
+max-cols-zero=check=0 m=12:-8,3,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=3 g9=0 span=same
+max-cols-zero-tab=check=0 m=12:-8,3,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=3 g9=0 span=same
+max-cols-blank=check=0 m=12:-8,3,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=3 g9=0 span=same
+strict-mismatch-lf=check=0 m=12:-6,7,0,0,0,0,0,0,0,0,77,77 rc=-6 ok=0 grc=-6 goff=7 g9=0 span=same
+strict-mismatch-eof=check=0 m=12:-6,7,0,0,0,0,0,0,0,0,77,77 rc=-6 ok=0 grc=-6 goff=7 g9=0 span=same
+strict-mismatch-crlf=check=0 m=12:-6,8,0,0,0,0,0,0,0,0,77,77 rc=-6 ok=0 grc=-6 goff=8 g9=0 span=same
+bad-byte-beats-rows=check=0 m=12:-3,6,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=6 g9=0 span=same
+bad-byte-beats-strict=check=0 m=12:-3,7,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=7 g9=0 span=same
+nul-beats-rows=check=0 m=12:-4,5,0,0,0,0,0,0,0,0,77,77 rc=-4 ok=0 grc=-4 goff=5 g9=0 span=same
+escape-beats-strict=check=0 m=12:-9,8,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=8 g9=0 span=same
+rows-before-cols-strict=check=0 m=12:-7,7,0,0,0,0,0,0,0,0,77,77 rc=-7 ok=0 grc=-7 goff=7 g9=0 span=same
+cols-before-strict=check=0 m=12:-8,11,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=11 g9=0 span=same
+tab-cols-beats-bad=check=0 m=12:-8,5,0,0,0,0,0,0,0,0,77,77 rc=-8 ok=0 grc=-8 goff=5 g9=0 span=same
+first-fault-wins=check=0 m=12:-4,4,0,0,0,0,0,0,0,0,77,77 rc=-4 ok=0 grc=-4 goff=4 g9=0 span=same
+first-fault-utf8=check=0 m=12:-3,4,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=4 g9=0 span=same
+budget-max-len-big=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+budget-max-rows-big=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+budget-max-cols-big=check=0 m=12:0,4,1,1,1,1,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=4 g9=0 span=same
+budget-max-len-negative=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+budget-max-rows-negative=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+budget-max-cols-negative=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+caller-beats-max-len=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+flags-0=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-1=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-2=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-3=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-4=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-5=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-6=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-7=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-8=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-9=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-10=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-11=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-12=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-13=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-14=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-15=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-16=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-17=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-18=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-19=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-20=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-21=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-22=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-23=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-24=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-25=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-26=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-27=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-28=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-29=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-30=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-31=check=0 m=12:0,5,1,1,1,1,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=5 g9=1 span=same
+flags-bad-neg=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+flags-bad-32=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+flags-bad-33=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+flags-bad-64=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 span=same
+span-whole=check=0 m=12:0,4,1,2,2,2,0,0,0,1,77,77 rc=0 ok=1 grc=0 goff=4 g9=1 len=4
+span-middle=check=0 m=12:0,5,1,2,2,2,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=5 g9=0 len=7
+span-empty-middle=check=0 m=12:0,3,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=3 g9=0 len=6
+span-empty-start=check=0 m=12:0,0,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=0 g9=0 len=3
+span-empty-end=check=0 m=12:0,3,0,0,0,0,0,0,0,0,77,77 rc=0 ok=1 grc=0 goff=3 g9=0 len=3
+span-reversed=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 len=3
+span-past-end=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 len=3
+span-negative-start=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 len=3
+span-negative-end=check=-1 m=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 ok=0 grc=-1 goff=77 g9=77 len=3
+span-cr-before-lf=check=0 m=12:-5,1,0,0,0,0,0,0,0,0,77,77 rc=-5 ok=0 grc=-5 goff=1 g9=0 len=4
+span-lf-tail=check=0 m=12:0,3,1,1,1,1,0,0,1,1,77,77 rc=0 ok=1 grc=0 goff=3 g9=1 len=3
+span-truncated-utf8=check=0 m=12:-3,1,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=1 g9=0 len=5
+span-trunc-utf8-2=check=0 m=12:-3,1,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=1 g9=0 len=4
+span-trunc-utf8-3=check=0 m=12:-3,1,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=1 g9=0 len=5
+span-trunc-utf8-4=check=0 m=12:-3,1,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=1 g9=0 len=6
+span-trunc-utf8-4-max=check=0 m=12:-3,1,0,0,0,0,0,0,0,0,77,77 rc=-3 ok=0 grc=-3 goff=1 g9=0 len=6
+span-lone-escape=check=0 m=12:-9,1,0,0,0,0,0,0,0,0,77,77 rc=-9 ok=0 grc=-9 goff=1 g9=0 len=4
+span-meta-9=check=-1 m=9:77,77,77,77,77,77,77,77,77 rc=0 ok=1 grc=-1 goff=-1 g9=-1 len=2
+span-meta-10=check=0 m=10:0,2,1,1,1,1,0,0,0,1 rc=0 ok=1 grc=0 goff=2 g9=1 len=2
+span-meta-0=check=-1 m=0: rc=0 ok=1 grc=-1 goff=-1 g9=-1 len=2
+span-meta-1=check=-1 m=1:77 rc=0 ok=1 grc=-1 goff=-1 g9=-1 len=2
+row-first=check=0 o=12:3,6,2,0,0,0,7,0,0,9,77,77 rc=0 span=same
+row-second=check=0 o=12:7,8,1,1,0,0,9,0,0,9,77,77 rc=0 span=same
+row-eof=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,1,5,77,77 rc=1 span=same
+row-empty=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,1,3,77,77 rc=1 span=same
+row-blank=check=0 o=12:3,3,1,0,0,0,4,0,0,5,77,77 rc=0 span=same
+row-blank-second=check=0 o=12:4,4,1,1,0,0,5,0,0,5,77,77 rc=0 span=same
+row-no-final-lf=check=0 o=12:3,6,2,7,0,0,6,0,0,6,77,77 rc=0 span=same
+row-crlf=check=0 o=12:3,6,2,0,0,0,8,1,0,11,77,77 rc=0 span=same
+row-crlf-blank=check=0 o=12:3,3,1,0,0,0,5,1,0,5,77,77 rc=0 span=same
+row-cr-eof=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,1,-5,4,77,77 rc=-5 span=same
+row-bare-cr=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,1,-5,4,77,77 rc=-5 span=same
+row-nul=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,-4,4,77,77 rc=-4 span=same
+row-nul-ok=check=0 o=12:3,6,1,0,0,0,7,2,0,7,77,77 rc=0 span=same
+row-bad-utf8=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,-3,4,77,77 rc=-3 span=same
+row-raw=check=0 o=12:3,7,2,0,0,0,8,16,0,8,77,77 rc=0 span=same
+row-escape=check=0 o=12:3,7,2,3,0,1,8,8,0,8,77,77 rc=0 span=same
+row-null-marker=check=0 o=12:3,5,1,0,0,1,6,8,0,6,77,77 rc=0 span=same
+row-bad-escape=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,8,-9,5,77,77 rc=-9 span=same
+row-lone-escape=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,8,-9,4,77,77 rc=-9 span=same
+row-tabs=check=0 o=12:3,6,4,0,0,0,7,0,0,7,77,77 rc=0 span=same
+row-trailing-tab=check=0 o=12:3,5,2,0,0,0,6,0,0,6,77,77 rc=0 span=same
+row-flags-echo=check=0 o=12:3,4,1,2,0,0,5,31,0,5,77,77 rc=0 span=same
+row-strict-ignored=check=0 o=12:3,8,3,0,0,0,9,4,0,9,77,77 rc=0 span=same
+row-utf8=check=0 o=12:3,12,2,0,0,0,13,0,0,13,77,77 rc=0 span=same
+row-after-error-byte=check=0 o=12:5,6,1,1,0,0,7,0,0,7,77,77 rc=0 span=same
+row-span-reversed=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=3
+row-span-past=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=3
+row-span-negative=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=3
+row-index-negative=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=2
+row-index-max=check=0 o=12:0,1,1,1152921504606846975,0,0,2,0,0,2,77,77 rc=0 len=2
+row-flags-32=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=2
+row-record-9=check=-1 o=9:77,77,77,77,77,77,77,77,77 rc=-1 len=2
+row-record-10=check=0 o=10:0,1,1,0,0,0,2,0,0,2 rc=0 len=2
+field-first=check=0 o=12:3,4,0,0,0,0,5,0,0,8,77,77 rc=0 span=same
+field-middle=check=0 o=12:5,6,1,0,0,0,7,0,0,8,77,77 rc=0 span=same
+field-last=check=0 o=12:7,8,2,0,0,0,8,0,0,8,77,77 rc=0 span=same
+field-empty=check=0 o=12:5,5,1,1,0,0,6,0,0,7,77,77 rc=0 span=same
+field-final-empty=check=0 o=12:5,5,1,0,0,0,5,0,0,5,77,77 rc=0 span=same
+field-empty-span=check=0 o=12:3,3,0,0,0,0,3,0,0,3,77,77 rc=0 span=same
+field-null=check=0 o=12:3,5,0,2,1,0,6,8,0,7,77,77 rc=0 span=same
+field-null-embedded=check=0 o=12:3,7,0,0,0,1,8,8,0,9,77,77 rc=0 span=same
+field-escape=check=0 o=12:3,7,0,0,0,1,8,8,0,9,77,77 rc=0 span=same
+field-lf=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,-5,4,77,77 rc=-5 span=same
+field-cr=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,1,-5,4,77,77 rc=-5 span=same
+field-crlf=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,1,-5,4,77,77 rc=-5 span=same
+field-nul=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,-4,4,77,77 rc=-4 span=same
+field-nul-ok=check=0 o=12:3,5,0,0,0,0,6,2,0,7,77,77 rc=0 span=same
+field-bad-utf8=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,0,-3,3,77,77 rc=-3 span=same
+field-raw=check=0 o=12:3,5,0,0,0,0,6,16,0,7,77,77 rc=0 span=same
+field-bad-escape=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,8,-9,4,77,77 rc=-9 span=same
+field-lone-escape=check=0 o=12:-1,-1,-1,-1,-1,-1,-1,8,-9,4,77,77 rc=-9 span=same
+field-flags-echo=check=0 o=12:3,4,6,4,0,0,4,31,0,4,77,77 rc=0 span=same
+field-utf8=check=0 o=12:3,7,0,0,0,0,8,0,0,9,77,77 rc=0 span=same
+field-span-reversed=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=3
+field-span-past=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=3
+field-row-negative=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=1
+field-col-negative=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=1
+field-col-max=check=0 o=12:0,1,1152921504606846975,0,0,0,1,0,0,1,77,77 rc=0 len=1
+field-flags-32=check=-1 o=12:77,77,77,77,77,77,77,77,77,77,77,77 rc=-1 len=1
+field-record-9=check=-1 o=9:77,77,77,77,77,77,77,77,77 rc=-1 len=1
+walk-doc=5;10:3,6,2,0,0,0,7,0,0,15;10:7,7,1,1,0,0,8,0,0,15;10:8,13,3,2,0,0,14,0,0,15;10:14,15,1,3,0,0,15,0,0,15;10:-1,-1,-1,-1,-1,-1,-1,0,1,15 span=same
+walk-crlf=4;10:3,4,1,0,0,0,6,1,0,13;10:6,6,1,1,0,0,8,1,0,13;10:8,11,2,2,0,0,13,1,0,13;10:-1,-1,-1,-1,-1,-1,-1,1,1,13 span=same
+walk-empty=1;10:-1,-1,-1,-1,-1,-1,-1,0,1,3 span=same
+walk-blank=2;10:3,3,1,0,0,0,4,0,0,4;10:-1,-1,-1,-1,-1,-1,-1,0,1,4 span=same
+walk-trailing=3;10:3,4,1,0,0,0,5,0,0,7;10:5,6,1,1,0,0,7,0,0,7;10:-1,-1,-1,-1,-1,-1,-1,0,1,7 span=same
+walk-pg=3;10:3,8,2,0,0,1,9,8,0,14;10:9,13,2,1,0,1,14,8,0,14;10:-1,-1,-1,-1,-1,-1,-1,8,1,14 span=same
+walk-error-middle=2;10:3,4,1,0,0,0,5,0,0,9;10:-1,-1,-1,-1,-1,-1,-1,0,-3,5 span=same
+walk-error-escape=2;10:3,4,1,0,0,0,5,8,0,8;10:-1,-1,-1,-1,-1,-1,-1,8,-9,6 span=same
+walk-many=9;10:3,7,2,0,0,0,8,0,0,43;10:8,12,2,1,0,0,13,0,0,43;10:13,17,2,2,0,0,18,0,0,43;10:18,22,2,3,0,0,23,0,0,43;10:23,27,2,4,0,0,28,0,0,43;10:28,32,2,5,0,0,33,0,0,43;10:33,37,2,6,0,0,38,0,0,43;10:38,42,2,7,0,0,43,0,0,43;10:-1,-1,-1,-1,-1,-1,-1,0,1,43 span=same
+walk-fields=4;10:3,4,0,5,0,0,5,0,0,8;10:5,5,1,5,0,0,6,0,0,8;10:6,7,2,5,0,0,8,0,0,8;10:8,8,3,5,0,0,8,0,0,8 span=same
+walk-fields-pg=4;10:3,5,0,5,1,0,6,8,0,14;10:6,8,1,5,0,1,9,8,0,14;10:9,13,2,5,0,1,14,8,0,14;10:14,14,3,5,0,0,14,8,0,14 span=same
+walk-fields-empty=1;10:3,3,0,5,0,0,3,0,0,3 span=same
+walk-fields-null=1;10:3,5,0,5,1,0,5,8,0,5 span=same
+walk-fields-error=2;10:3,4,0,5,0,0,5,0,0,8;10:-1,-1,-1,-1,-1,-1,-1,0,-3,5 span=same
+walk-fields-lf=2;10:3,4,0,5,0,0,5,0,0,7;10:-1,-1,-1,-1,-1,-1,-1,0,-5,6 span=same
+u-plain=size=5 check=0 dst=8:68656c6c6fffffff alt=8:68656c6c6f000000 span=same
+u-plain-offset=size=2 check=0 dst=6:ffff6869ffff alt=6:000068690000 span=same
+u-verbatim=size=7 check=0 dst=10:ff6100ff090a5c78ffff alt=10:006100ff090a5c780000 span=same
+u-escapes=size=7 check=0 dst=7:090a0d5c080c0b alt=7:090a0d5c080c0b span=same
+u-escapes-offset=size=3 check=0 dst=7:ffff780979ffff alt=7:00007809790000 span=same
+u-null=size=0 check=0 dst=4:ffffffff alt=4:00000000 span=same
+u-null-embedded=size=3 check=0 dst=3:614e62 alt=3:614e62 span=same
+u-null-double=size=2 check=0 dst=2:4e4e alt=2:4e4e span=same
+u-null-then-n=size=2 check=0 dst=2:4e4e alt=2:4e4e span=same
+u-unknown=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+u-dot=size=-1 check=-1 dst=4:ffffffff alt=4:00000000 span=same
+u-lone=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+u-exact=size=3 check=0 dst=3:090a0d alt=3:090a0d span=same
+u-short=size=3 check=-1 dst=2:ffff alt=2:0000 span=same
+u-exact-offset=size=2 check=0 dst=4:ffff6162 alt=4:00006162 span=same
+u-short-offset=size=2 check=-1 dst=3:ffffff alt=3:000000 span=same
+u-empty=size=0 check=0 dst=3:ffffff alt=3:000000 span=same
+u-flags-32=size=-1 check=-1 dst=4:ffffffff alt=4:00000000 span=same
+u-utf8=size=7 check=0 dst=9:ffe282acf09f9982ff alt=9:00e282acf09f998200 span=same
+u-wp-past=size=1 check=-1 dst=2:ffff alt=2:0000 span=same
+u-wp-negative=size=1 check=-1 dst=4:ffffffff alt=4:00000000 span=same
+u-zero-dst=size=0 check=0 dst=0: alt=0: span=same
+u-zero-dst-short=size=1 check=-1 dst=0: alt=0: span=same
+e-plain=size=5 check=0 dst=8:68656c6c6fffffff alt=8:68656c6c6f000000 span=same
+e-offset=size=2 check=0 dst=6:ffff6869ffff alt=6:000068690000 span=same
+e-structural-pg=size=10 check=0 dst=12:615c74625c6e635c7264ffff alt=12:615c74625c6e635c72640000 span=same
+e-controls-pg=size=8 check=0 dst=8:5c625c765c665c5c alt=8:5c625c765c665c5c span=same
+e-each-escape=size=14 check=0 dst=14:5c625c745c6e5c765c665c725c5c alt=14:5c625c745c6e5c765c665c725c5c span=same
+e-tab-iana=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-lf-iana=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-cr-iana=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-backslash-iana=size=4 check=0 dst=6:615c4e62ffff alt=6:615c4e620000 span=same
+e-backslash-n-pg=size=3 check=0 dst=5:ff5c5c4eff alt=5:005c5c4e00 span=same
+e-nul=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-nul-allowed=size=3 check=0 dst=5:ff610062ff alt=5:0061006200 span=same
+e-raw=size=3 check=0 dst=5:ffff80c2ff alt=5:00ff80c200 span=same
+e-raw-pg=size=7 check=0 dst=10:ff5c625c765c5cffffff alt=10:ff5c625c765c5c000000 span=same
+e-utf8=size=9 check=0 dst=11:ffc3a9e282acf09f9982ff alt=11:00c3a9e282acf09f998200 span=same
+e-bad-utf8=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-surrogate=size=-1 check=-1 dst=6:ffffffffffff alt=6:000000000000 span=same
+e-exact=size=4 check=0 dst=4:615c7462 alt=4:615c7462 span=same
+e-short=size=4 check=-1 dst=3:ffffff alt=3:000000 span=same
+e-exact-offset=size=3 check=0 dst=5:ffff615c74 alt=5:0000615c74 span=same
+e-short-offset=size=3 check=-1 dst=4:ffffffff alt=4:00000000 span=same
+e-empty=size=0 check=0 dst=3:ffffff alt=3:000000 span=same
+e-flags-32=size=-1 check=-1 dst=4:ffffffff alt=4:00000000 span=same
+e-controls-iana=size=4 check=0 dst=4:080b0c5c alt=4:080b0c5c span=same
+n-exact=check=0 dst=2:5c4e alt=2:5c4e
+n-short=check=-1 dst=1:ff alt=1:00
+n-offset=check=0 dst=5:ffff5c4eff alt=5:00005c4e00
+n-offset-short=check=-1 dst=4:ffffffff alt=4:00000000
+n-no-flag=check=-1 dst=4:ffffffff alt=4:00000000
+n-other-flags=check=0 dst=4:ff5c4eff alt=4:005c4e00
+n-flags-32=check=-1 dst=4:ffffffff alt=4:00000000
+n-wp-negative=check=-1 dst=4:ffffffff alt=4:00000000
+n-wp-past=check=-1 dst=2:ffff alt=2:0000
+ck-plain=u-size=3 u-check=0 e-size=3 e-check=0
+ck-bad-span=u-size=-1 u-check=-1 e-size=-1 e-check=-1
+ck-past=u-size=-1 u-check=-1 e-size=-1 e-check=-1
+ck-negative=u-size=-1 u-check=-1 e-size=-1 e-check=-1
+ck-olen-big=u-size=2 u-check=0 e-size=3 e-check=0
+ck-olen-negative=u-size=1 u-check=-1 e-size=1 e-check=-1
+ck-wp-big=u-size=1 u-check=0 e-size=1 e-check=0
+ck-wp-at-olen=u-size=0 u-check=0 e-size=0 e-check=0
+ck-empty=u-size=0 u-check=0 e-size=0 e-check=0
+acc-ok=rc=0 off=9 scan=0 get=1
+acc-error=rc=-9 off=4 scan=0 get=-9
+acc-rc--10=rc=-10 off=4 scan=1 get=0
+acc-rc--11=rc=-1 off=4 scan=-1 get=0
+acc-rc-1=rc=-1 off=4 scan=-10 get=-10
+acc-off--1=rc=0 off=-1 scan=0 get=-1
+acc-off--2=rc=0 off=-1 scan=0 get=-2
+acc-off-max=rc=0 off=1152921504606846975 scan=0 get=1152921504606846975
+acc-slot-10=rc=0 off=1 scan=-1 get=-1
+acc-slot-negative=rc=0 off=1 scan=-1 get=-1
+acc-forged-neg=rc=0 off=1 scan=0 get=-1
+acc-short=rc=-1 off=-1 scan=-1 get=-1
+acc-empty=rc=-1 off=-1 scan=-1 get=-1
+acc-scan-eof=rc=-1 off=-1 scan=1 get=0
+msg--12=25:756e6b6e6f776e207473765f636865636b6564206572726f72
+msg--11=25:756e6b6e6f776e207473765f636865636b6564206572726f72
+msg--10=18:656d69747465722077697265206572726f72
+msg--9=21:62616420506f737467726553514c20657363617065
+msg--8=24:6d61782d636f6c7320627564676574206578636565646564
+msg--7=24:6d61782d726f777320627564676574206578636565646564
+msg--6=21:636f6c756d6e20636f756e74206d69736d61746368
+msg--5=15:626164206c696e6520656e64696e67
+msg--4=13:4e554c20666f7262696464656e
+msg--3=13:696e76616c6964205554462d38
+msg--2=23:6d61782d6c656e20627564676574206578636565646564
+msg--1=20:6261642063616c6c657220617267756d656e7473
+msg-0=2:6f6b
+msg-1=25:756e6b6e6f776e207473765f636865636b6564206572726f72
+msg-2=25:756e6b6e6f776e207473765f636865636b6564206572726f72
+msg-100=25:756e6b6e6f776e207473765f636865636b6564206572726f72
+complete

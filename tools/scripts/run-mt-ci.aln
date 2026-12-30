@@ -227,6 +227,7 @@
     "win64_permissions_policy_rfc3339_parity_test.aln"
     "win64_utf8_netstring_parity_test.aln"
     "win64_acr_crdt_common_util_parity_test.aln"
+    "win64_tsv_pgwire_checked_parity_test.aln"
     "win64_accept_lang_glob_parity_test.aln"
     "win64_cose_tar_parity_test.aln"
     "win64_unicode_seg_case_parity_test.aln"

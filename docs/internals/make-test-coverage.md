@@ -5,7 +5,7 @@ target, that runs `build/alien-run` with safe flags and the test file as its las
 adds where it finds qemu-aarch64). It follows no runner, script or compiled program, and reads no CI workflow.
 
 This page names each test file, fixture folder and library section that `tools/ci/make_test_allowlist.sexp` lists as
-`optional`: 2944 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
+`optional`: 2946 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
 listing only says that the gate cannot prove it, so it is no evidence that they run or pass. The usage line of a
 file, or the runner in its folder, says how to run it.
 
@@ -2060,6 +2060,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/multi_target/win64_parity_ext3/win64_site_gen_verify_sec_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_toml_deflate_huff_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_triton_pat_hstu_ptx_parity_test.aln`
+- `tests/multi_target/win64_parity_ext3/win64_tsv_pgwire_checked_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_ui_hw_sm_boot_access_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_unicode_seg_case_parity_test.aln`
 - `tests/multi_target/win64_parity_ext3/win64_utf8_netstring_parity_test.aln`

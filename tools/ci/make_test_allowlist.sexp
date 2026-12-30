@@ -2267,6 +2267,7 @@
       "tests/multi_target/win64_parity_ext3/win64_site_gen_verify_sec_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_toml_deflate_huff_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_triton_pat_hstu_ptx_parity_test.aln"
+      "tests/multi_target/win64_parity_ext3/win64_tsv_pgwire_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_ui_hw_sm_boot_access_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_unicode_seg_case_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_utf8_netstring_parity_test.aln"

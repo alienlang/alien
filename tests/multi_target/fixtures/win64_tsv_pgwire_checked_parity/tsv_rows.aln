@@ -1,0 +1,627 @@
+;;; Print tab-separated values validator, iterator and emitter rows for parity.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes
+;;; and tails in observe. That catches an overread only when an adjacent
+;;; byte would change that row. Explicit spans therefore put completing
+;;; UTF-8, CR and escape bytes just past a span end.
+;;; Byte inputs are hex literals, which keeps control bytes exact and ASCII.
+(import tsv_checked :as t)
+(import observe :as o)
+
+;; Show the documented flags, the slot count and fresh zeroed records.
+(def- consts-row () -> nil !io
+  (o/row "consts"
+    (cat (o/join "," (list (str (t/FLAG-ALLOW-CRLF)) (str (t/FLAG-ALLOW-NUL))
+                           (str (t/FLAG-STRICT-COLUMNS)) (str (t/FLAG-PG-ESCAPES))
+                           (str (t/FLAG-ALLOW-RAW)) (str (t/tsv-meta-len))))
+         " meta=" (o/ints (t/tsv-meta-new)) " row=" (o/ints (t/tsv-row-new))
+         " field=" (o/ints (t/tsv-field-new)))))
+
+;; Show a metadata record of n slots, which starts as 77s, with each scalar.
+(def- v-text ((b &u8-vec) (s i64) (e i64) (ml i64) (mr i64) (mc i64) (f i64) (n i64)) -> str
+  (let (((m !i64-vec) (t/tsv-validate-into b s e ml mr mc f (i64-vec-make n 77))))
+    (cat "check=" (str (t/tsv-validate-check b s e ml mr mc f n)) " m=" (o/ints m)
+         " rc=" (str (t/tsv-validate b s e ml mr mc f))
+         " ok=" (o/flag (t/tsv-valid? b s e ml mr mc f))
+         " grc=" (str (t/tsv-meta-rc m)) " goff=" (str (t/tsv-meta-err-off m))
+         " g9=" (str (t/tsv-meta-get m 9)))))
+
+;; Print one placed document with explicit budgets and the span check.
+(def- vb ((name str) (hx str) (ml i64) (mr i64) (mc i64) (f i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml mr mc f 12))))))
+
+;; Print one placed document whose budgets do not bind.
+(def- v ((name str) (hx str) (f i64)) -> nil !io (vb name hx 1000 100 100 f))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- vspan ((name str) (hx str) (s i64) (e i64) (ml i64) (mr i64) (mc i64) (f i64) (n i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name (cat (v-text (o/vec-of src) s e ml mr mc f n) " len=" (str (len src))))))
+
+;; Show a row record of n slots, which starts as 77s, with its check and status.
+(def- r-text ((b &u8-vec) (pos i64) (e i64) (row i64) (f i64) (n i64)) -> str
+  (let (((r !i64-vec) (t/tsv-next-row-into b pos e row f (i64-vec-make n 77))))
+    (cat "check=" (str (t/tsv-next-row-check b pos e row f n)) " o=" (o/ints r)
+         " rc=" (str (t/tsv-scan-rc r)))))
+
+;; Print one placed row cursor, counted from the start of the document.
+(def- rrow ((name str) (hx str) (rel i64) (row i64) (f i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (r-text (o/vec-of (cat pre src tail)) (fx+ 3 rel) (fx+ 3 (len src)) row f 12))))))
+
+;; Print one explicit row cursor in an exact buffer.
+(def- rspan ((name str) (hx str) (pos i64) (e i64) (row i64) (f i64) (n i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name (cat (r-text (o/vec-of src) pos e row f n) " len=" (str (len src))))))
+
+;; Show a field record of n slots, which starts as 77s, with its check and status.
+(def- f-text ((b &u8-vec) (pos i64) (e i64) (row i64) (col i64) (f i64) (n i64)) -> str
+  (let (((r !i64-vec) (t/tsv-next-field-into b pos e row col f (i64-vec-make n 77))))
+    (cat "check=" (str (t/tsv-next-field-check b pos e row col f n)) " o=" (o/ints r)
+         " rc=" (str (t/tsv-scan-rc r)))))
+
+;; Print one placed field cursor, counted from the start of the span.
+(def- frow ((name str) (hx str) (rel i64) (row i64) (col i64) (f i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (f-text (o/vec-of (cat pre src tail)) (fx+ 3 rel) (fx+ 3 (len src)) row col f 12))))))
+
+;; Print one explicit field cursor in an exact buffer.
+(def- fspan ((name str) (hx str) (pos i64) (e i64) (row i64) (col i64) (f i64) (n i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name (cat (f-text (o/vec-of src) pos e row col f n) " len=" (str (len src))))))
+
+;; Collect row records newest first, following next-cursor until a nonzero status.
+(def- walk-rows ((b &u8-vec) (pos i64) (e i64) (row i64) (f i64) (acc (list str)) (fuel i64)) -> (list str)
+  (if (fx<= fuel 0) (cons "fuel" acc)
+    (let* (((r !i64-vec) (t/tsv-next-row-into b pos e row f (i64-vec-make 10 77)))
+           (next (i64-vec-ref r 6)) (seen (cons (o/ints r) acc)))
+      (if (fx= (i64-vec-ref r 8) 0) (walk-rows b next e (fx+ row 1) f seen (fx- fuel 1)) seen))))
+
+;; Collect field records newest first, stopping after the field that reaches the end.
+(def- walk-fields ((b &u8-vec) (pos i64) (e i64) (col i64) (f i64) (acc (list str)) (fuel i64)) -> (list str)
+  (if (fx<= fuel 0) (cons "fuel" acc)
+    (let* (((r !i64-vec) (t/tsv-next-field-into b pos e 5 col f (i64-vec-make 10 77)))
+           (next (i64-vec-ref r 6)) (seen (cons (o/ints r) acc)))
+      (if (and (fx= (i64-vec-ref r 8) 0) (fx< (i64-vec-ref r 1) e))
+        (walk-fields b next e (fx+ col 1) f seen (fx- fuel 1)) seen))))
+
+;; Show a record count and each record in the order the walk produced it.
+(def- walked ((parts (list str))) -> str
+  (let ((xs (reverse parts))) (cat (str (length xs)) ";" (o/join ";" xs))))
+
+;; Print a full row walk over one placed document.
+(def- walkr ((name str) (hx str) (f i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (walked (walk-rows (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 0 f nil 40)))))))
+
+;; Print a full field walk over one placed row span.
+(def- walkf ((name str) (hx str) (f i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (walked (walk-fields (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 0 f nil 40)))))))
+
+;; Show the unescaper size and check over two destination fills. No written byte equals both 255 and 0, so a dropped
+;; store shows in at least one destination, and a refusal must leave both fills untouched.
+(def- u-text ((b &u8-vec) (s i64) (e i64) (f i64) (dlen i64) (wp i64)) -> str
+  (let (((d !u8-vec) (t/tsv-unescape-field-into (u8-vec-make dlen 255) wp b s e f))
+        ((z !u8-vec) (t/tsv-unescape-field-into (u8-vec-make dlen 0) wp b s e f)))
+    (cat "size=" (str (t/tsv-unescaped-size b s e f))
+         " check=" (str (t/tsv-unescape-check dlen wp b s e f))
+         " dst=" (o/hex d 0 (u8-vec-len d)) " alt=" (o/hex z 0 (u8-vec-len z)))))
+
+;; Print one placed unescape case with the span check.
+(def- urow ((name str) (hx str) (f i64) (dlen i64) (wp i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (u-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f dlen wp))))))
+
+;; Show the emitter size and check over the same two fills as the unescaper, for the same reason.
+(def- e-text ((b &u8-vec) (s i64) (e i64) (f i64) (dlen i64) (wp i64)) -> str
+  (let (((d !u8-vec) (t/tsv-emit-field-into (u8-vec-make dlen 255) wp b s e f))
+        ((z !u8-vec) (t/tsv-emit-field-into (u8-vec-make dlen 0) wp b s e f)))
+    (cat "size=" (str (t/tsv-field-wire-size b s e f))
+         " check=" (str (t/tsv-emit-field-check dlen wp b s e f))
+         " dst=" (o/hex d 0 (u8-vec-len d)) " alt=" (o/hex z 0 (u8-vec-len z)))))
+
+;; Print one placed emitter case with the span check.
+(def- erow ((name str) (hx str) (f i64) (dlen i64) (wp i64)) -> nil !io
+  (let ((src (o/unhex hx)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (e-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f dlen wp))))))
+
+;; Print both size functions and both checks for an explicit, maybe bad, span.
+(def- ckrow ((name str) (hx str) (s i64) (e i64) (f i64) (olen i64) (wp i64)) -> nil !io
+  (let ((b (o/vec-of (o/unhex hx))))
+    (o/row name
+      (cat "u-size=" (str (t/tsv-unescaped-size b s e f))
+           " u-check=" (str (t/tsv-unescape-check olen wp b s e f))
+           " e-size=" (str (t/tsv-field-wire-size b s e f))
+           " e-check=" (str (t/tsv-emit-field-check olen wp b s e f))))))
+
+;; Print the NULL marker check over the same two destination fills.
+(def- nrow ((name str) (f i64) (dlen i64) (wp i64)) -> nil !io
+  (let (((d !u8-vec) (t/tsv-emit-null-into (u8-vec-make dlen 255) wp f))
+        ((z !u8-vec) (t/tsv-emit-null-into (u8-vec-make dlen 0) wp f)))
+    (o/row name (cat "check=" (str (t/tsv-emit-null-check dlen wp f))
+                     " dst=" (o/hex d 0 (u8-vec-len d)) " alt=" (o/hex z 0 (u8-vec-len z))))))
+
+;; Print the guarded accessors of a hand-filled record.
+(def- arow ((name str) (xs (list i64)) (slot i64)) -> nil !io
+  (let ((m (o/ivec xs)))
+    (o/row name (cat "rc=" (str (t/tsv-meta-rc m)) " off=" (str (t/tsv-meta-err-off m))
+                     " scan=" (str (t/tsv-scan-rc m)) " get=" (str (t/tsv-meta-get m slot))))))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- msgrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (t/tsv-err-msg rc))))
+
+
+;; Records, fields, blank lines and line endings.
+(def- basic-rows () -> nil !io
+  (consts-row)
+  (v "empty" "" 0)
+  (v "one" "61" 0)
+  (v "word" "68656c6c6f" 0)
+  (v "one-lf" "610a" 0)
+  (v "lone-lf" "0a" 0)
+  (v "two-lf" "0a0a" 0)
+  (v "three-lf" "0a0a0a" 0)
+  (v "blank-between" "610a0a620a" 0)
+  (v "blank-first" "0a6109620a" 0)
+  (v "blank-last" "610a0a" 0)
+  (v "two-fields" "610962" 0)
+  (v "tab-only" "09" 0)
+  (v "two-tabs" "0909" 0)
+  (v "trailing-tab" "6109" 0)
+  (v "leading-tab" "0961" 0)
+  (v "tab-lf" "61090a" 0)
+  (v "grid" "61096209630a64096509660a67096809690a" 0)
+  (v "ragged" "610a6209630a6409650966" 0)
+  (v "ragged-down" "61096209630a6409650a660a" 0)
+  (v "spaces" "2020612020092062200a" 0)
+  (v "punct" "2122232425262728292a2b2c2d2e2f3a3b3c3d3e3f405b5c5d5e5f607b7c7d7e" 0)
+  (v "controls" "01080b0c1b1f7f" 0)
+  (v "del-field" "617f097f" 0)
+  (v "digits" "30092d3109332e35093165390a" 0)
+  (v "long-field" "7878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878" 0)
+  (v "many-fields" "66300966310966320966330966340966350966360966370966380966390966313009663131096631320966313309663134096631350966313609663137096631380966313909663230096632310966323209663233096632340966323509663236096632370966323809663239" 0)
+  (v "many-rows" "723009300a723109310a723209320a723309330a723409340a723509350a723609360a723709370a723809380a723909390a7231300931300a7231310931310a7231320931320a7231330931330a7231340931340a7231350931350a7231360931360a7231370931370a7231380931380a7231390931390a" 0)
+  (v "crlf" "610d0a" 1)
+  (v "crlf-no-flag" "610d0a" 0)
+  (v "lone-crlf" "0d0a" 1)
+  (v "crlf-rows" "6109620d0a6309640d0a" 1)
+  (v "mixed-endings" "610a620d0a630a" 1)
+  (v "mixed-ends-bare" "610a620d0a63" 1)
+  (v "crlf-blank" "0d0a0d0a" 1)
+  (v "bare-cr" "610d62" 1)
+  (v "bare-cr-no-flag" "610d62" 0)
+  (v "cr-eof" "610d" 1)
+  (v "cr-only" "0d" 1)
+  (v "cr-cr-lf" "610d0d0a" 1)
+  (v "cr-tab" "610d0962" 1)
+  (v "crlf-trailing-tab" "61090d0a" 1)
+  (v "nul" "610062" 0)
+  (v "nul-allowed" "610062" 2)
+  (v "nul-only" "00" 2)
+  (v "nul-fields" "0009000a" 2)
+  (v "nul-raw" "6100ff" 16)
+  (v "nul-raw-allowed" "6100ff" 18)
+  (v "nul-blank-row" "0a000a" 2)
+  (v "backslash-literal" "433a5c74656d705c78" 0)
+  (v "backslash-final" "615c" 0)
+  (v "strict-ok" "6109620a6309640a" 4)
+  (v "strict-blank-first" "0a0a" 4)
+  (v "strict-blank-mismatch" "0a6109620a" 4))
+
+;; UTF-8 widths, range edges, truncation and raw bytes.
+(def- utf8-rows () -> nil !io
+  (v "u2-low" "c280" 0)
+  (v "u2-high" "dfbf" 0)
+  (v "u2-e9" "63c3a9" 0)
+  (v "u3-e0-low" "e0a080" 0)
+  (v "u3-e0-high" "e0bfbf" 0)
+  (v "u3-e1" "e18080" 0)
+  (v "u3-ec" "ecbfbf" 0)
+  (v "u3-ed-low" "ed8080" 0)
+  (v "u3-d7ff" "ed9fbf" 0)
+  (v "u3-ee" "ee8080" 0)
+  (v "u3-ef" "efbfbf" 0)
+  (v "u3-euro" "e282ac" 0)
+  (v "u4-low" "f0908080" 0)
+  (v "u4-f1" "f1808080" 0)
+  (v "u4-f3" "f3bfbfbf" 0)
+  (v "u4-high" "f48fbfbf" 0)
+  (v "u4-emoji" "f09f9982" 0)
+  (v "u-mixed" "61c3a9e282acf09f998209620a" 0)
+  (v "u-repeated" "e282ace282ace282ace282ace282ace282ace282ace282ace282ace282ace282ace282ac0a" 0)
+  (v "u-cont" "80" 0)
+  (v "u-bf" "bf" 0)
+  (v "u-c0" "c080" 0)
+  (v "u-c1" "c1bf" 0)
+  (v "u-c2-alone" "c2" 0)
+  (v "u-c2-space" "c220" 0)
+  (v "u-c2-c2" "c2c2" 0)
+  (v "u-e0-overlong" "e08080" 0)
+  (v "u-e0-9f" "e09fbf" 0)
+  (v "u-e0-short" "e0a0" 0)
+  (v "u-e0-bad-third" "e0a020" 0)
+  (v "u-surrogate-low" "eda080" 0)
+  (v "u-surrogate-high" "edbfbf" 0)
+  (v "u-ee-short" "ee80" 0)
+  (v "u-f0-overlong" "f0808080" 0)
+  (v "u-f0-8f" "f08fbfbf" 0)
+  (v "u-f0-short" "f09080" 0)
+  (v "u-f4-high" "f4908080" 0)
+  (v "u-f5" "f5808080" 0)
+  (v "u-f8" "f888808080" 0)
+  (v "u-fe" "fe" 0)
+  (v "u-ff" "ff" 0)
+  (v "u-truncated-after-a" "61e282" 0)
+  (v "u-truncated-tab" "c20962" 0)
+  (v "u-truncated-lf" "e2820a" 0)
+  (v "u-bad-second-row" "610a62ff0a" 0)
+  (v "u-bad-after-tab" "6109ff" 0)
+  (v "raw-ff" "fffe80" 16)
+  (v "raw-lead" "c2" 16)
+  (v "raw-fields" "ff09800ac2" 16)
+  (v "raw-crlf" "ff0d0a800d0a" 17)
+  (v "raw-escape-bad" "ff5c78" 24)
+  (v "raw-escape-ok" "ff5c7480" 24)
+  (v "raw-bare-cr" "ff0d80" 17)
+  (v "raw-controls" "011f7f80ff" 16))
+
+;; PostgreSQL escapes, the NULL marker and counts.
+(def- escape-rows () -> nil !io
+  (v "esc-116" "615c7462" 8)
+  (v "esc-110" "615c6e62" 8)
+  (v "esc-114" "615c7262" 8)
+  (v "esc-92" "615c5c62" 8)
+  (v "esc-98" "615c6262" 8)
+  (v "esc-102" "615c6662" 8)
+  (v "esc-118" "615c7662" 8)
+  (v "null-whole" "5c4e" 8)
+  (v "null-row" "5c4e0a" 8)
+  (v "null-fields" "5c4e095c4e095c4e0a" 8)
+  (v "null-embedded" "615c4e62" 8)
+  (v "null-double" "5c4e5c4e" 8)
+  (v "null-then-n" "5c4e4e" 8)
+  (v "n-then-null" "4e5c4e" 8)
+  (v "null-literal-no-flag" "5c4e" 0)
+  (v "esc-combined" "5c745c6e5c725c5c5c625c665c76" 8)
+  (v "esc-counts" "5c4e095c740961095c4e0a5c6e09625c4e630a" 8)
+  (v "esc-unknown-x" "615c7862" 8)
+  (v "esc-dot" "5c2e" 8)
+  (v "esc-dot-line" "610a5c2e0a" 8)
+  (v "esc-zero" "5c30" 8)
+  (v "esc-a" "5c61" 8)
+  (v "esc-space" "5c20" 8)
+  (v "esc-lf" "615c0a62" 8)
+  (v "esc-tab-byte" "615c0962" 8)
+  (v "esc-lone-eof" "61625c" 8)
+  (v "esc-lone-only" "5c" 8)
+  (v "esc-nul" "615c0062" 10)
+  (v "esc-cr" "615c0d0a62" 9)
+  (v "esc-after-null" "5c4e095c78" 8)
+  (v "esc-raw-unknown" "5c71ff" 24)
+  (v "esc-utf8" "5c74e282ac5c6e" 8)
+  (v "esc-strict" "5c74095c4e0a5c6e095c4e0a" 12))
+
+;; Budgets, strict columns, precedence and flag masks. (part 1)
+(def- budget-rows-1 () -> nil !io
+  (vb "max-len-exact" "616263" 3 100 100 0)
+  (vb "max-len-short" "616263" 2 100 100 0)
+  (vb "max-len-zero-empty" "" 0 100 100 0)
+  (vb "max-len-zero" "61" 0 100 100 0)
+  (vb "max-len-beats-bad" "ffffff" 2 100 100 0)
+  (vb "max-rows-exact" "610a620a" 1000 2 100 0)
+  (vb "max-rows-short" "610a620a" 1000 1 100 0)
+  (vb "max-rows-eof" "610a62" 1000 1 100 0)
+  (vb "max-rows-crlf" "610d0a620d0a" 1000 1 100 1)
+  (vb "max-rows-zero" "61" 1000 0 100 0)
+  (vb "max-rows-zero-empty" "" 1000 0 100 0)
+  (vb "max-rows-zero-blank" "0a" 1000 0 100 0)
+  (vb "max-cols-exact" "6109620963" 1000 100 3 0)
+  (vb "max-cols-tab" "6109620963" 1000 100 2 0)
+  (vb "max-cols-final" "616209630a" 1000 100 1 0)
+  (vb "max-cols-documented" "7a7a0a616209630a" 1000 100 1 0)
+  (vb "max-cols-zero" "61" 1000 100 0 0)
+  (vb "max-cols-zero-tab" "610962" 1000 100 0 0)
+  (vb "max-cols-blank" "0a" 1000 100 0 0)
+  (vb "strict-mismatch-lf" "6109620a630a" 1000 100 100 4)
+  (vb "strict-mismatch-eof" "6109620a6309640965" 1000 100 100 4)
+  (vb "strict-mismatch-crlf" "6109620d0a630d0a" 1000 100 100 5)
+  (vb "bad-byte-beats-rows" "610a62ff" 1000 1 100 0)
+  (vb "bad-byte-beats-strict" "6109620aff" 1000 100 100 4)
+  (vb "nul-beats-rows" "610a00" 1000 1 100 0)
+  (vb "escape-beats-strict" "6109620a5c78" 1000 100 100 12)
+  (vb "rows-before-cols-strict" "6109620a63096409650a" 1000 1 2 4)
+  (vb "cols-before-strict" "6109620a63096409650a" 1000 100 2 4)
+  (vb "tab-cols-beats-bad" "61096209ff" 1000 100 1 0)
+  (vb "first-fault-wins" "6100ff" 1000 100 100 0)
+  (vb "first-fault-utf8" "61ff00" 1000 100 100 0)
+  (vb "budget-max-len-big" "61" 1152921504606846975 100 100 0)
+  (vb "budget-max-rows-big" "61" 1000 1152921504606846975 100 0)
+  (vb "budget-max-cols-big" "61" 1000 100 1152921504606846975 0)
+  (vb "budget-max-len-negative" "61" -1 100 100 0)
+  (vb "budget-max-rows-negative" "61" 1000 -1 100 0)
+  (vb "budget-max-cols-negative" "61" 1000 100 -1 0)
+  (vb "caller-beats-max-len" "616263646566" 2 100 100 32)
+  (v "flags-0" "610a" 0)
+  (v "flags-1" "610a" 1)
+  (v "flags-2" "610a" 2)
+  (v "flags-3" "610a" 3)
+  (v "flags-4" "610a" 4)
+  (v "flags-5" "610a" 5)
+  (v "flags-6" "610a" 6)
+  (v "flags-7" "610a" 7)
+  (v "flags-8" "610a" 8)
+  (v "flags-9" "610a" 9)
+  (v "flags-10" "610a" 10)
+  (v "flags-11" "610a" 11)
+  (v "flags-12" "610a" 12)
+  (v "flags-13" "610a" 13)
+  (v "flags-14" "610a" 14)
+  (v "flags-15" "610a" 15)
+  (v "flags-16" "610a" 16)
+  (v "flags-17" "610a" 17)
+  (v "flags-18" "610a" 18)
+  (v "flags-19" "610a" 19)
+  (v "flags-20" "610a" 20)
+  (v "flags-21" "610a" 21)
+  (v "flags-22" "610a" 22)
+  (v "flags-23" "610a" 23)
+  (v "flags-24" "610a" 24)
+  (v "flags-25" "610a" 25)
+  (v "flags-26" "610a" 26)
+  (v "flags-27" "610a" 27)
+  (v "flags-28" "610a" 28)
+  (v "flags-29" "610a" 29)
+  (v "flags-30" "610a" 30)
+  (v "flags-31" "610a" 31))
+
+;; Budgets, strict columns, precedence and flag masks. (part 2)
+(def- budget-rows-2 () -> nil !io
+  (v "flags-bad-neg" "610a" -1)
+  (v "flags-bad-32" "610a" 32)
+  (v "flags-bad-33" "610a" 33)
+  (v "flags-bad-64" "610a" 64))
+
+;; Explicit windows, bad callers and short records.
+(def- span-rows () -> nil !io
+  (vspan "span-whole" "6109620a" 0 4 1000 100 100 0 12)
+  (vspan "span-middle" "5a5a6109625959" 2 5 1000 100 100 0 12)
+  (vspan "span-empty-middle" "616263646566" 3 3 1000 100 100 0 12)
+  (vspan "span-empty-start" "616263" 0 0 1000 100 100 0 12)
+  (vspan "span-empty-end" "616263" 3 3 1000 100 100 0 12)
+  (vspan "span-reversed" "616263" 2 1 1000 100 100 0 12)
+  (vspan "span-past-end" "616263" 0 4 1000 100 100 0 12)
+  (vspan "span-negative-start" "616263" -1 2 1000 100 100 0 12)
+  (vspan "span-negative-end" "616263" 0 -1 1000 100 100 0 12)
+  (vspan "span-cr-before-lf" "610d0a62" 0 2 1000 100 100 1 12)
+  (vspan "span-lf-tail" "610d0a" 0 3 1000 100 100 1 12)
+  (vspan "span-truncated-utf8" "61e282ac62" 0 3 1000 100 100 0 12)
+  (vspan "span-trunc-utf8-2" "61c3a962" 0 2 1000 100 100 0 12)
+  (vspan "span-trunc-utf8-3" "61ed9fbf62" 0 3 1000 100 100 0 12)
+  (vspan "span-trunc-utf8-4" "61f180808062" 0 4 1000 100 100 0 12)
+  (vspan "span-trunc-utf8-4-max" "61f48fbfbf62" 0 4 1000 100 100 0 12)
+  (vspan "span-lone-escape" "615c6e62" 0 2 1000 100 100 8 12)
+  (vspan "span-meta-9" "610a" 0 2 1000 100 100 0 9)
+  (vspan "span-meta-10" "610a" 0 2 1000 100 100 0 10)
+  (vspan "span-meta-0" "610a" 0 2 1000 100 100 0 0)
+  (vspan "span-meta-1" "610a" 0 2 1000 100 100 0 1))
+
+;; Row cursors and their refusals.
+(def- row-rows () -> nil !io
+  (rrow "row-first" "6109620a630a" 0 0 0)
+  (rrow "row-second" "6109620a630a" 4 1 0)
+  (rrow "row-eof" "610a" 2 1 0)
+  (rrow "row-empty" "" 0 0 0)
+  (rrow "row-blank" "0a0a" 0 0 0)
+  (rrow "row-blank-second" "0a0a" 1 1 0)
+  (rrow "row-no-final-lf" "610962" 0 7 0)
+  (rrow "row-crlf" "6109620d0a630d0a" 0 0 1)
+  (rrow "row-crlf-blank" "0d0a" 0 0 1)
+  (rrow "row-cr-eof" "610d" 0 0 1)
+  (rrow "row-bare-cr" "610d620a" 0 0 1)
+  (rrow "row-nul" "6100620a" 0 0 0)
+  (rrow "row-nul-ok" "6100620a" 0 0 2)
+  (rrow "row-bad-utf8" "61ff0a" 0 0 0)
+  (rrow "row-raw" "61ff09800a" 0 0 16)
+  (rrow "row-escape" "5c7409620a" 0 3 8)
+  (rrow "row-null-marker" "5c4e0a" 0 0 8)
+  (rrow "row-bad-escape" "615c780a" 0 0 8)
+  (rrow "row-lone-escape" "615c" 0 0 8)
+  (rrow "row-tabs" "0909090a" 0 0 0)
+  (rrow "row-trailing-tab" "61090a" 0 0 0)
+  (rrow "row-flags-echo" "610a" 0 2 31)
+  (rrow "row-strict-ignored" "61096209630a" 0 0 4)
+  (rrow "row-utf8" "e282acf09f998209610a" 0 0 0)
+  (rrow "row-after-error-byte" "ff0a610a" 2 1 0)
+  (rspan "row-span-reversed" "616263" 2 1 0 0 12)
+  (rspan "row-span-past" "616263" 0 4 0 0 12)
+  (rspan "row-span-negative" "616263" -1 2 0 0 12)
+  (rspan "row-index-negative" "610a" 0 2 -1 0 12)
+  (rspan "row-index-max" "610a" 0 2 1152921504606846975 0 12)
+  (rspan "row-flags-32" "610a" 0 2 0 32 12)
+  (rspan "row-record-9" "610a" 0 2 0 0 9)
+  (rspan "row-record-10" "610a" 0 2 0 0 10))
+
+;; Field cursors and their refusals.
+(def- field-rows () -> nil !io
+  (frow "field-first" "6109620963" 0 0 0 0)
+  (frow "field-middle" "6109620963" 2 0 1 0)
+  (frow "field-last" "6109620963" 4 0 2 0)
+  (frow "field-empty" "61090963" 2 1 1 0)
+  (frow "field-final-empty" "6109" 2 0 1 0)
+  (frow "field-empty-span" "" 0 0 0 0)
+  (frow "field-null" "5c4e0962" 0 2 0 8)
+  (frow "field-null-embedded" "615c4e620963" 0 0 0 8)
+  (frow "field-escape" "5c745c6e0962" 0 0 0 8)
+  (frow "field-lf" "610a62" 0 0 0 0)
+  (frow "field-cr" "610d62" 0 0 0 1)
+  (frow "field-crlf" "610d0a62" 0 0 0 1)
+  (frow "field-nul" "61000962" 0 0 0 0)
+  (frow "field-nul-ok" "61000962" 0 0 0 2)
+  (frow "field-bad-utf8" "ff0962" 0 0 0 0)
+  (frow "field-raw" "ff800962" 0 0 0 16)
+  (frow "field-bad-escape" "5c710962" 0 0 0 8)
+  (frow "field-lone-escape" "615c" 0 0 0 8)
+  (frow "field-flags-echo" "61" 0 4 6 31)
+  (frow "field-utf8" "f09f99820962" 0 0 0 0)
+  (fspan "field-span-reversed" "616263" 2 1 0 0 0 12)
+  (fspan "field-span-past" "616263" 0 4 0 0 0 12)
+  (fspan "field-row-negative" "61" 0 1 -1 0 0 12)
+  (fspan "field-col-negative" "61" 0 1 0 -1 0 12)
+  (fspan "field-col-max" "61" 0 1 0 1152921504606846975 0 12)
+  (fspan "field-flags-32" "61" 0 1 0 0 32 12)
+  (fspan "field-record-9" "61" 0 1 0 0 0 9))
+
+;; Full cursor walks, including a walk that stops on an error.
+(def- cursor-walk-rows () -> nil !io
+  (walkr "walk-doc" "6109620a0a63096409650a66" 0)
+  (walkr "walk-crlf" "610d0a0d0a6209630d0a" 1)
+  (walkr "walk-empty" "" 0)
+  (walkr "walk-blank" "0a" 0)
+  (walkr "walk-trailing" "610a620a" 0)
+  (walkr "walk-pg" "5c4e095c740a5c6e09620a" 8)
+  (walkr "walk-error-middle" "610aff0a630a" 0)
+  (walkr "walk-error-escape" "610a5c780a" 8)
+  (walkr "walk-many" "723009300a723109310a723209320a723309330a723409340a723509350a723609360a723709370a" 0)
+  (walkf "walk-fields" "6109096309" 0)
+  (walkf "walk-fields-pg" "5c4e095c7409615c4e6209" 8)
+  (walkf "walk-fields-empty" "" 0)
+  (walkf "walk-fields-null" "5c4e" 8)
+  (walkf "walk-fields-error" "6109ff0963" 0)
+  (walkf "walk-fields-lf" "6109620a" 0))
+
+;; Decoding, exact room and untouched destinations.
+(def- unescape-rows () -> nil !io
+  (urow "u-plain" "68656c6c6f" 0 8 0)
+  (urow "u-plain-offset" "6869" 0 6 2)
+  (urow "u-verbatim" "6100ff090a5c78" 0 10 1)
+  (urow "u-escapes" "5c745c6e5c725c5c5c625c665c76" 8 7 0)
+  (urow "u-escapes-offset" "785c7479" 8 7 2)
+  (urow "u-null" "5c4e" 8 4 1)
+  (urow "u-null-embedded" "615c4e62" 8 3 0)
+  (urow "u-null-double" "5c4e5c4e" 8 2 0)
+  (urow "u-null-then-n" "5c4e4e" 8 2 0)
+  (urow "u-unknown" "615c78" 8 6 0)
+  (urow "u-dot" "5c2e" 8 4 0)
+  (urow "u-lone" "61625c" 8 6 0)
+  (urow "u-exact" "5c745c6e5c72" 8 3 0)
+  (urow "u-short" "5c745c6e5c72" 8 2 0)
+  (urow "u-exact-offset" "6162" 0 4 2)
+  (urow "u-short-offset" "6162" 0 3 2)
+  (urow "u-empty" "" 8 3 3)
+  (urow "u-flags-32" "61" 32 4 0)
+  (urow "u-utf8" "e282acf09f9982" 0 9 1)
+  (urow "u-wp-past" "61" 0 2 3)
+  (urow "u-wp-negative" "61" 0 4 -1)
+  (urow "u-zero-dst" "" 0 0 0)
+  (urow "u-zero-dst-short" "61" 0 0 0))
+
+;; Field emission, the NULL marker and size checks.
+(def- emit-rows () -> nil !io
+  (erow "e-plain" "68656c6c6f" 0 8 0)
+  (erow "e-offset" "6869" 0 6 2)
+  (erow "e-structural-pg" "6109620a630d64" 8 12 0)
+  (erow "e-controls-pg" "080b0c5c" 8 8 0)
+  (erow "e-each-escape" "08090a0b0c0d5c" 8 14 0)
+  (erow "e-tab-iana" "610962" 0 6 0)
+  (erow "e-lf-iana" "610a62" 0 6 0)
+  (erow "e-cr-iana" "610d62" 1 6 0)
+  (erow "e-backslash-iana" "615c4e62" 0 6 0)
+  (erow "e-backslash-n-pg" "5c4e" 8 5 1)
+  (erow "e-nul" "610062" 0 6 0)
+  (erow "e-nul-allowed" "610062" 2 5 1)
+  (erow "e-raw" "ff80c2" 16 5 1)
+  (erow "e-raw-pg" "ff080b5c" 24 10 0)
+  (erow "e-utf8" "c3a9e282acf09f9982" 0 11 1)
+  (erow "e-bad-utf8" "61ff" 0 6 0)
+  (erow "e-surrogate" "eda080" 0 6 0)
+  (erow "e-exact" "610962" 8 4 0)
+  (erow "e-short" "610962" 8 3 0)
+  (erow "e-exact-offset" "6109" 8 5 2)
+  (erow "e-short-offset" "6109" 8 4 2)
+  (erow "e-empty" "" 0 3 3)
+  (erow "e-flags-32" "61" 32 4 0)
+  (erow "e-controls-iana" "080b0c5c" 0 4 0)
+  (nrow "n-exact" 8 2 0)
+  (nrow "n-short" 8 1 0)
+  (nrow "n-offset" 8 5 2)
+  (nrow "n-offset-short" 8 4 3)
+  (nrow "n-no-flag" 0 4 0)
+  (nrow "n-other-flags" 31 4 1)
+  (nrow "n-flags-32" 40 4 0)
+  (nrow "n-wp-negative" 8 4 -1)
+  (nrow "n-wp-past" 8 2 3)
+  (ckrow "ck-plain" "616263" 0 3 0 3 0)
+  (ckrow "ck-bad-span" "616263" 2 1 0 9 0)
+  (ckrow "ck-past" "616263" 0 4 0 9 0)
+  (ckrow "ck-negative" "616263" -1 2 0 9 0)
+  (ckrow "ck-olen-big" "6109" 0 2 8 1152921504606846975 0)
+  (ckrow "ck-olen-negative" "61" 0 1 0 -1 0)
+  (ckrow "ck-wp-big" "61" 0 1 0 1152921504606846975 1152921504606846974)
+  (ckrow "ck-wp-at-olen" "" 0 0 0 5 5)
+  (ckrow "ck-empty" "" 0 0 31 0 0))
+
+;; Guarded record accessors and diagnostics.
+(def- accessor-rows () -> nil !io
+  (arow "acc-ok" (list 0 9 2 1 1 2 0 0 0 1) 9)
+  (arow "acc-error" (list -9 4 0 0 0 0 0 0 0 0) 0)
+  (arow "acc-rc--10" (list -10 4 0 0 0 0 0 0 1 0) 2)
+  (arow "acc-rc--11" (list -11 4 0 0 0 0 0 0 2 0) 2)
+  (arow "acc-rc-1" (list 1 4 0 0 0 0 0 0 -10 0) 8)
+  (arow "acc-off--1" (list 0 -1 0 0 0 0 0 0 0 0) 1)
+  (arow "acc-off--2" (list 0 -2 0 0 0 0 0 0 0 0) 1)
+  (arow "acc-off-max" (list 0 1152921504606846975 0 0 0 0 0 0 0 0) 1)
+  (arow "acc-slot-10" (list 0 1 2 3 4 5 6 7 8 9) 10)
+  (arow "acc-slot-negative" (list 0 1 2 3 4 5 6 7 8 9) -1)
+  (arow "acc-forged-neg" (list 0 1 -11 0 0 0 0 0 0 0) 2)
+  (arow "acc-short" (list 0 1 2) 0)
+  (arow "acc-empty" nil 0)
+  (arow "acc-scan-eof" (list -1 -1 -1 -1 -1 -1 -1 0 1 5) 7)
+  (msgrow "msg--12" -12)
+  (msgrow "msg--11" -11)
+  (msgrow "msg--10" -10)
+  (msgrow "msg--9" -9)
+  (msgrow "msg--8" -8)
+  (msgrow "msg--7" -7)
+  (msgrow "msg--6" -6)
+  (msgrow "msg--5" -5)
+  (msgrow "msg--4" -4)
+  (msgrow "msg--3" -3)
+  (msgrow "msg--2" -2)
+  (msgrow "msg--1" -1)
+  (msgrow "msg-0" 0)
+  (msgrow "msg-1" 1)
+  (msgrow "msg-2" 2)
+  (msgrow "msg-100" 100))
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (basic-rows)
+    (utf8-rows)
+    (escape-rows)
+    (budget-rows-1)
+    (budget-rows-2)
+    (span-rows)
+    (row-rows)
+    (field-rows)
+    (cursor-walk-rows)
+    (unescape-rows)
+    (emit-rows)
+    (accessor-rows)
+    (print "complete")
+    0))
