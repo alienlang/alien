@@ -855,6 +855,119 @@
       (check "handle-more-than-2^20-allocations" t (> n 1048576))
       (check "dummy-physical" 16 (c/slot-physical (c/resolve-dummy a))))))
 
+;; Boundary storage can return exactly the requested bytes, or one byte too many.
+(struct Edge (long bool))
+
+;; The long-read mode is the fault injection; every other native call simply succeeds.
+(impl (c/GpuMemory Edge)
+  (def gpu-new-native ((d Edge) (dev i64) (n i64) (phys i64)) -> (pair i64 int) (cons 0 1))
+  (def gpu-free-native ((d Edge) (dev i64) (buf int)) -> bool t)
+  (def gpu-read-native ((d Edge) (dev i64) (buf int) (n i64)) -> (? str) (edge-bytes (if (edge-long d) (+ n 1) n)))
+  (def gpu-write-native ((d Edge) (dev i64) (buf int) (s str)) -> i64 0)
+  (def gpu-zero-native ((d Edge) (dev i64) (buf int) (n i64)) -> i64 0))
+
+;; Build a transfer payload of exactly n bytes, so an off-by-one bound cannot hide.
+(def- edge-bytes ((n i64)) -> str (if (= n 0) "" (cat "x" (edge-bytes (- n 1)))))
+
+;; Reduce a download to its status and byte count, which keeps failure messages readable.
+(def- edge-read ((r (pair c/Session (pair i64 str)))) -> (list i64) (list (car (cdr r)) (len (cdr (cdr r)))))
+
+;; Poison every transfer after device loss, accept exact extents, and recycle every freed slot.
+;; The free and transfer refusals on a lost session are stricter than the C leaves, which only stop
+;; allocation and dispatch there. This core hardens that boundary on purpose, so close alone releases.
+(def- test-boundary-core () -> i64
+  (let* ((d (make-edge nil)) (long (make-edge t))
+         (a (c/alloc-buffer d (c/new-session 11 nil 21 100 #() 256 256 4096 nil) 17))
+         (s (car a)) (h (cdr a)) (lost (car (c/record-error s -8 nil)))
+         (chain0 (c/new-session 12 nil 21 100 #() 256 256 4096 nil))
+         (c1 (c/alloc-buffer d chain0 8)) (c2 (c/alloc-buffer d (car c1) 8)) (c3 (c/alloc-buffer d (car c2) 8))
+         (cf1 (c/free-buffer d (car c3) (cdr c1))) (cf2 (c/free-buffer d (car cf1) (cdr c2)))
+         (cr1 (c/alloc-buffer d (car cf2) 8)) (cr2 (c/alloc-buffer d (car cr1) 8)) (cr3 (c/alloc-buffer d (car cr2) 8))
+         (metal (c/new-session 13 t 22 100 #() 0 0 4096 nil))
+         (closed (c/close-session (c/configure (c/new-session 14 t 22 100 #(1 2) 7 3 4096 nil) t 4))))
+    (+ (check "b-poison-alloc" -5 (cdr (c/alloc-buffer d lost 16)))
+      (check "b-poison-free" -5 (cdr (c/free-buffer d lost h)))
+      (check "b-poison-upload" -5 (cdr (c/upload d lost h "x")))
+      (check "b-poison-download" '(-5 0) (edge-read (c/download d lost h 4)))
+      ;; 17 logical bytes sit in a 32-byte slot, so a physical-size bound lets byte 18 through.
+      (check "b-exact-upload" 0 (cdr (c/upload d s h (edge-bytes 17))))
+      (check "b-exact-download" '(0 17) (edge-read (c/download d s h 17)))
+      (check "b-past-logical-upload" -2 (cdr (c/upload d s h (edge-bytes 18))))
+      (check "b-past-logical-download" '(-2 0) (edge-read (c/download d s h 18)))
+      (check "b-long-read" '(-5 0) (edge-read (c/download long s h 4)))
+      (check "b-free-list-chain" '(0 1 3)
+        (let ((x (mod (cdr cr1) 4096)) (y (mod (cdr cr2) 4096)))
+          (list (if (< x y) x y) (if (< x y) y x) (mod (cdr cr3) 4096))))
+      (check "b-session-id-max" '(t nil) (list (c/valid-session-id? 536870911) (c/valid-session-id? 536870912)))
+      (check "b-ordinal-trailing-colon" -2 (m/mtl-ordinal "metal::"))
+      (check "b-configure-poison" -5 (cdr (m/mtl-configure (car (c/record-error metal -8 nil)) nil 2)))
+      (check "b-close-clears-session" '(0 0 0 0 0 -6 0)
+        (list (c/session-device closed) (c/session-dummy closed) (c/session-gx closed) (c/session-gy closed)
+          (c/session-split closed) (c/session-state closed) (len (c/session-pipelines closed)))))))
+
+;; Pin exact arity and the inclusive planner caps the broad shape matrix only crossed.
+;; A cap that is one too small turns a C-accepted shape into an overflow or a short-buffer error.
+(def- test-boundary-plan () -> i64
+  (let* ((d (make-edge nil))
+         (va (allocate-four d (c/new-session 21 nil 21 100 #() 256 256 4096 nil) 4096 nil))
+         (hs (cdr va)) (vin (c/alloc-buffer d (car va) 28)) (vout (c/alloc-buffer d (car vin) 14))
+         (v (car vout)) (h3 (take 3 hs)) (h2 (take 2 hs))
+         (flags (p/plan-op v 'gemm h3 '(2 2 2 7 9))))
+    (+ (check "b-extra-handles" -2 (p/plan-code (p/plan-op v 'add hs '(1))))
+      (check "b-extra-params" -2 (p/plan-code (p/plan-op v 'add h3 '(1 1))))
+      (check "b-flag-nonzero" '(0 1 1)
+        (list (p/plan-code flags) (bytes-u32-at (p/plan-bytes flags) 12) (bytes-u32-at (p/plan-bytes flags) 16)))
+      (check "b-copy-wide-field" -2 (p/plan-code (p/plan-op v 'copy h2 '(1 1 4294967296 0 0 0 0 0 0))))
+      (check "b-cast-physical-exact" 0 (p/plan-code (p/plan-op v 'f32-f16 (list (cdr vin) (cdr vout)) '(7))))
+      (check "b-cast-up-physical-exact" 0 (p/plan-code (p/plan-op v 'f16-f32 (list (cdr vout) (cdr vin)) '(7))))
+      (check "b-embed-second-id" nil (p/embed-ids-ok? (cat (bytes-u32 1) (bytes-u32 8)) 2 8 0 0))
+      (check "b-copy-row-exact" 0 (p/plan-code (p/plan-op v 'copy h2 '(1 2 3 0 0 3 0 0 3))))
+      (check "b-copy-total-exact" -2 (p/plan-code (p/plan-op v 'copy h2 '(2147483647 1 1 0 0 0 0 0 0))))
+      (check "b-copy-src-end-exact" -2 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1 2147483647 0 0 0 0 0))))
+      (check "b-copy-dst-end-exact" -2 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1 0 0 0 2147483647 0 0))))
+      ;; One element past the limit earns the overflow refusal. The limit itself cannot dispatch here,
+      ;; because a f32 buffer that wide is past the Vulkan allocation limit, so it stops at the buffer.
+      (check "b-copy-src-end-past" -7 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1 2147483648 0 0 0 0 0))))
+      (check "b-copy-dst-end-past" -7 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1 0 0 0 2147483648 0 0))))
+      ;; Ends that land exactly on both buffers do dispatch, while one element more on either side cannot.
+      (check "b-copy-ends-at-buffer" 0 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1024 0 0 0 0 0 0))))
+      (check "b-copy-src-past-buffer" -2 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1024 1 0 0 0 0 0))))
+      (check "b-copy-dst-past-buffer" -2 (p/plan-code (p/plan-op v 'copy h2 '(1 1 1024 0 0 0 1 0 0)))))))
+
+;; Reject the other backend's session without a driver call, and keep cleanup failures visible.
+;; An embed readback failure is an execution error, because the ids were never actually inspected.
+(def- test-boundary-drivers ((file str) (raw str)) -> i64 (!fs !fs-ro)
+  (let* ((d (tape/make-tape file "custom.so" 'ok raw)) (_reset (tape/reset-tape file))
+         (vs (opened (vk/vk-open d 31 "custom.so"))) (va (allocate-four (vk/vk-memory d) vs 64 nil))
+         (v (car va)) (vh (take 3 (cdr va))) (_clear (write-file file ""))
+         (cross-run (m/mtl-run d v 'add vh '(1)))
+         (cross-run-tape (check-tape d "b-mtl-run-vk-tape" ""))
+         (cross-close (m/mtl-close d v)) (cross-close-tape (check-tape d "b-mtl-close-vk-tape" ""))
+         (embed (vk/vk-run (tape/make-tape file "custom.so" 'ok "") v 'embed vh '(1 1 1 0)))
+         (embed-tape (check-tape d "b-embed-read-fail-tape" (tape/event-line 'vk-read '(21 102 4))))
+         (closed (vk/vk-close (tape/make-tape file "custom.so" 'vk-quiesce raw) v))
+         (closed-log (read-file file)) (_reset2 (tape/reset-tape file))
+         (ms (opened (m/mtl-open d 32 "metal"))) (ma (allocate-four (m/mtl-memory d) ms 64 nil))
+         (mm (car ma)) (mh (take 3 (cdr ma))) (_clear2 (write-file file ""))
+         (mcross-run (vk/vk-run d mm 'add mh '(1)))
+         (mcross-run-tape (check-tape d "b-vk-run-metal-tape" ""))
+         (mcross-close (vk/vk-close d mm)) (mcross-close-tape (check-tape d "b-vk-close-metal-tape" "")))
+    (+ cross-run-tape cross-close-tape embed-tape mcross-run-tape mcross-close-tape
+      (check "b-mtl-run-vk" -2 (cdr cross-run))
+      (check "b-mtl-close-vk" '(nil 0) (list (cdr cross-close) (c/session-state (car cross-close))))
+      (check "b-embed-read-fail" -5 (cdr embed))
+      (check "b-vk-close-cleanup-error" '(nil -5 -6)
+        (list (cdr closed) (c/session-first-error (car closed)) (c/session-state (car closed))))
+      ;; The whole teardown still runs in order, since a failed quiesce must not strand any release.
+      (check "b-vk-close-cleanup-continues"
+        (cat (tape/event-line 'vk-quiesce '(21)) (release-pipes 'vk-free 21 101 105)
+          (tape/event-line 'vk-free '(21 100)) (release-pipes 'vk-destroy-pipe 21 200 215)
+          (tape/event-line 'vk-destroy '(21)))
+        closed-log)
+      (check "b-vk-run-metal" -2 (cdr mcross-run))
+      (check "b-vk-close-metal" '(nil 0) (list (cdr mcross-close) (c/session-state (car mcross-close))))
+      (check "b-metal-owner-close" t (cdr (m/mtl-close d mm))))))
+
 ;; Run isolated fault tapes and the C parity matrix for both backends.
 (def- test-round-two ((file str) (raw str)) -> i64 (!fs !fs-ro)
   (let* ((d (tape/make-tape file "custom.so" 'ok raw))
@@ -884,7 +997,8 @@
                            (tape/reset-tape file)
                            (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges)
                               (test-msl-source) (test-plan-limits)
-                             (test-round-two file raw)
+                             (test-round-two file raw) (test-boundary-core) (test-boundary-plan)
+                             (test-boundary-drivers file raw)
                              (check "m-default" 0 (m/mtl-ordinal "metal"))
                            (check "m-ordinal-leading-zero" 12 (m/mtl-ordinal "metal:0012"))
                            (check "m-ordinal-empty" -2 (m/mtl-ordinal "metal:"))
