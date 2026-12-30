@@ -278,8 +278,11 @@
     ("xao-pure-expr-loop-ctx" "575061c63c4a8e6bec6d9138ef39b6b6c2284bd818254889a6fda9e719bbb518")
     ("xao-pure-expr-sh-ctx-p" "4fb8221d6410f2eafd5202e4627c507f7bf829182f23391e28a88cfc71576dde"))
   (production "tools/opt/xa_opt_rewrite.aln"
-    ("xao-egraph-optimize-single-k-ctx" "4e82ddfea15701fd8b2b5e2cfd4d38914af7b8983752a03a1fdd8adc95a00124")
+    ("xao-depth-push-vec" "c7dbb7b20529b96736ef3614b6e576a94888637857bf651190100b5987b998a6")
+    ("xao-egraph-optimize-single-k-ctx" "05f53ff3361661117abfc18b3cb924a55e47a068fcb4d08cf0a357d244e666f4")
     ("xao-expr-has-relevant-op-loop" "bc62cf0799bf92f574528aba3a21c9f29cb92af4e4a30443a1040d721099b037")
+    ("xao-expr-too-deep-p" "97d32f6dad856122ba62cb7372f067c841cc3a34ecdfe20744142e726940560e")
+    ("xao-expr-too-deep-work" "2aecb2ab1ffcb5c5a39f9a2362770bedd8827943c4b668ed6e5c3afeacacf180")
     ("xao-lambda-moved-p" "e1895c07392ead954c4921097cad4757aca5cf01f19e5e9d6a953b089fa1da4a")
     ("xao-vec-tag-created-p" "c966dbf9136253b5f37bee27533dc5a5766cb74f8978567841c12c4b1002c8aa"))
   (production "src/comp/macro/xa_comp_mac_expand_b.aln"

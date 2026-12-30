@@ -2,6 +2,7 @@
 ;;; Keep entries in submission order. The driver supplies the environment and executes the jobs.
 ;;; alien-fmt checks every .aln and .als file below tests/. The runner finds them itself, so a new test file needs no entry
 ;;; here; do not add a list of test files again. A file that must stay unformatted goes into xrt-fmt-exceptions.
+;;; A file that is formatted with its own --no-* flags goes into xrt-fmt-flagged, never into the exceptions.
 
 (module xa_run_tests_lib
   (import devtools.mod_path :as mp)
@@ -10,7 +11,7 @@
   (import testkit :as tk)
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-safe-home-p xrt-augment-path xrt-detect-affinity-cpus
-          xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files xrt-fmt-exceptions
+          xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files xrt-fmt-exceptions XrtFmtFlagged xrt-fmt-flagged
           xrt-fmt-job xrt-fmt-self-test xrt-stage0-probe-root
           xrt-quick-checks xrt-quick-problem xrt-quick-limit xrt-quick-jobs xrt-quick-gap xrt-jobs-named xrt-quick-self-test
           xrt-quick-stand-in xrt-quick-log xrt-quick-meet xrt-quick-empty-repo xrt-quick-failed
@@ -18,6 +19,9 @@
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
+
+  ;; A source that alien-fmt checks with its own --no-* flattening toggles, and those toggles.
+  (type XrtFmtFlagged (tuple str (list str)))
 
   ;; Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
   (def xrt-safe-home-p (home)
@@ -189,6 +193,14 @@
       "tests/regress/t11/int_arithmetic/t11_tr_prim_int_num_ok.aln"
       "tests/regress/t9c/generic_functions/t9c_generic_multi_constraint_ok.aln"))
 
+  ;; Sources that alien-fmt checks with their own flags instead of the default ones. The codec emitter is extracted
+  ;; to Lean with its proofs: --no-and keeps the bounds guard of bytes-match-at? apart from the byte equality that
+  ;; the guard protects, and --no-cond keeps the nested if forms that the extraction was built on. Reformatting it with
+  ;; either flattening pass on makes CodecEmitExtracted.lean stale, so the file stays as it is. Its layout and the
+  ;; flattening passes that remain still apply. A file that the default formatter accepts must not be here.
+  (def xrt-fmt-flagged () -> (list XrtFmtFlagged)
+    (list (vec "lib/algorithms_mods/codec_emit.aln" (list "--no-and" "--no-cond"))))
+
   ;; Sort the names `es` of directory `dir` into sources (`acc`) and directories (`work`), without the hidden ones.
   ;; Only the lower-case endings .aln and .als are sources. A symlink raises, or what is behind it would go unchecked.
   (def- fmt-tree-entries ((repo str) (dir str) (es (list str)) (work (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
@@ -238,9 +250,9 @@
   (def- split-at ((xs (list str)) (n i64) (acc (list str))) -> (tuple (list str) (list str))
     (if (or (null xs) (fx= n 0)) (vec (reverse acc) xs) (split-at (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
-  ;; Run alien-fmt --check on `files` in directory `dir`, or here if nil: #(rc output).
-  (def- run-fmt ((files (list str)) envp dir) -> (tuple i64 str) !exec
-    (let* ((argv (cons "build/alien-fmt" (cons "--check" files)))
+  ;; Run alien-fmt --check with `flags` on `files` in directory `dir`, or here if nil: #(rc output).
+  (def- run-fmt ((flags (list str)) (files (list str)) envp dir) -> (tuple i64 str) !exec
+    (let* ((argv (cons "build/alien-fmt" (cons "--check" (append flags files))))
            (r (if (null dir) (sh/exec-env envp argv "") (sh/exec-in-dir dir envp argv ""))))
       (vec (at r 0) (cat (at r 1) (at r 2)))))
 
@@ -248,7 +260,7 @@
   ;; crash or a missing tool: it ends the job and is its result.
   (def- fmt-batches ((files (list str)) (n i64) envp dir (rc i64) (out str)) -> (tuple i64 str) !exec
     (if (null files) (vec rc out)
-      (let* ((b (split-at files n nil)) (r (run-fmt (at b 0) envp dir)) (out2 (cat out (at r 1))))
+      (let* ((b (split-at files n nil)) (r (run-fmt nil (at b 0) envp dir)) (out2 (cat out (at r 1))))
         (cond
           ((fx= (at r 0) 0) (fmt-batches (at b 1) n envp dir rc out2))
           ((fx= (at r 0) 1) (fmt-batches (at b 1) n envp dir 1 out2))
@@ -260,26 +272,80 @@
     (and (fx= (at r 0) 1)
          (or (s/starts-with (at r 1) (cat "[DIFF] " p "\n")) (s/starts-with (at r 1) (cat "alien-fmt parse error in " p ": ")))))
 
-  ;; Fail for each exception that alien-fmt accepts, so that the list keeps only what needs it, and for each that it cannot
-  ;; judge. A crash or a missing tool ends the job as in `fmt-batches`.
-  (def- fmt-stale ((ps (list str)) envp dir (rc i64) (out str)) -> (tuple i64 str) !exec
+  ;; Fail for each path of `where` that the default alien-fmt accepts, so that the list keeps only what needs it, and
+  ;; for each that it cannot judge. A crash or a missing tool ends the job as in `fmt-batches`.
+  (def- fmt-stale ((ps (list str)) (what str) (where str) envp dir (rc i64) (out str)) -> (tuple i64 str) !exec
     (if (null ps) (vec rc out)
-      (let* ((p (car ps)) (r (run-fmt (list p) envp dir)))
+      (let* ((p (car ps)) (r (run-fmt nil (list p) envp dir)))
         (cond
-          ((fmt-refused-p r p) (fmt-stale (cdr ps) envp dir rc out))
+          ((fmt-refused-p r p) (fmt-stale (cdr ps) what where envp dir rc out))
           ((fx= (at r 0) 0)
-           (fmt-stale (cdr ps) envp dir 1
-             (cat out "alien-fmt accepts " p ": take it off xrt-fmt-exceptions in tools/xa_run_tests_lib.aln\n")))
+           (fmt-stale (cdr ps) what where envp dir 1
+             (cat out "alien-fmt accepts " p ": take it off " where " in tools/xa_run_tests_lib.aln\n")))
           (t
-           (let ((out2 (cat out (at r 1) "alien-fmt failed on the exception " p " with exit code " (str (at r 0)) "\n")))
-             (if (fx= (at r 0) 1) (fmt-stale (cdr ps) envp dir 1 out2) (vec (at r 0) out2))))))))
+           (let ((out2 (cat out (at r 1) "alien-fmt failed on the " what " " p " with exit code " (str (at r 0)) "\n")))
+             (if (fx= (at r 0) 1) (fmt-stale (cdr ps) what where envp dir 1 out2) (vec (at r 0) out2))))))))
 
-  ;; The runner's job `alien-fmt --check`: it accepts every one of `files` and refuses each of `exceptions`. Returns
-  ;; #(rc out err).
-  (def xrt-fmt-job ((files (list str)) (exceptions (list str)) envp dir) -> (tuple i64 str str) !exec
-    (let* ((a (fmt-batches files 100 envp dir 0 ""))
-           (b (if (fx> (at a 0) 1) a (fmt-stale exceptions envp dir (at a 0) (at a 1)))))
-      (vec (at b 0) (at b 1) "")))
+  ;; How often each path comes up in `files`.
+  (def- fmt-counts ((files (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null files) acc (fmt-counts (cdr files) (put acc (car files) (fx+ (get-or acc (car files) 0) 1)))))
+
+  ;; True when every flag is a --no-* flattening toggle and none comes twice. No other alien-fmt mode can get in here.
+  (def- fmt-flags-ok-p ((flags (list str))) -> bool
+    (or (null flags)
+        (and (or (equal (car flags) "--no-letstar") (equal (car flags) "--no-thread")
+                 (equal (car flags) "--no-cond") (equal (car flags) "--no-and"))
+             (null (member (car flags) (cdr flags)))
+             (fmt-flags-ok-p (cdr flags)))))
+
+  ;; Why a flagged row cannot be taken off a file list with these `counts` and `exceptions`, or "". A row must name
+  ;; one file of the list exactly once, it must not name an exception, and it must turn off at least one pass.
+  (def- fmt-flagged-problem ((rows (list XrtFmtFlagged)) (counts (map str i64)) (exceptions (map str bool))
+                             (seen (map str bool))) -> str
+    (if (null rows) ""
+      (let* ((p (at (car rows) 0)) (flags (at (car rows) 1)))
+        (cond
+          ((has seen p) (cat "xrt-fmt-flagged names " p " twice\n"))
+          ((not (and (pairp flags) (fmt-flags-ok-p flags)))
+           (cat "xrt-fmt-flagged gives " p " flags that are not distinct --no-* flattening toggles\n"))
+          ((has exceptions p) (cat "xrt-fmt-flagged names the exception " p "\n"))
+          ((not (fx= (get-or counts p 0) 1))
+           (cat "xrt-fmt-flagged names " p ", which the file list holds " (str (get-or counts p 0)) " time(s), not once\n"))
+          (t (fmt-flagged-problem (cdr rows) counts exceptions (put seen p t)))))))
+
+  ;; Paths of the flagged rows, in row order.
+  (def- fmt-flagged-paths ((rows (list XrtFmtFlagged)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (fmt-flagged-paths (cdr rows) (cons (at (car rows) 0) acc))))
+
+  ;; `files` without the paths in `skip`, in list order.
+  (def- fmt-without-set ((files (list str)) (skip (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null files) (reverse acc))
+      ((has skip (car files)) (fmt-without-set (cdr files) skip acc))
+      (t (fmt-without-set (cdr files) skip (cons (car files) acc)))))
+
+  ;; Check each flagged source with its own flags. A crash or a missing tool ends the job as in `fmt-batches`.
+  (def- fmt-flagged-checks ((rows (list XrtFmtFlagged)) envp dir (rc i64) (out str)) -> (tuple i64 str) !exec
+    (if (null rows) (vec rc out)
+      (let* ((p (at (car rows) 0)) (r (run-fmt (at (car rows) 1) (list p) envp dir)) (out2 (cat out (at r 1))))
+        (cond
+          ((fx= (at r 0) 0) (fmt-flagged-checks (cdr rows) envp dir rc out2))
+          ((fx= (at r 0) 1) (fmt-flagged-checks (cdr rows) envp dir 1 out2))
+          (t (vec (at r 0) (cat out2 "alien-fmt ended with exit code " (str (at r 0)) " on the flagged file " p "\n")))))))
+
+  ;; The runner's job `alien-fmt --check`. The default formatter accepts every file but the flagged ones, each flagged
+  ;; file passes with its own flags, and the default formatter still refuses every flagged file and exception, so
+  ;; neither list can keep a file that no longer needs it. Returns #(rc out err).
+  (def xrt-fmt-job ((files (list str)) (flagged (list XrtFmtFlagged)) (exceptions (list str)) envp dir)
+      -> (tuple i64 str str) !exec
+    (let ((problem (fmt-flagged-problem flagged (fmt-counts files (map)) (path-set exceptions (map)) (map))))
+      (if (not (equal problem "")) (vec 1 problem "")
+        (let* ((paths (fmt-flagged-paths flagged nil))
+               (a (fmt-batches (fmt-without-set files (path-set paths (map)) nil) 100 envp dir 0 ""))
+               (b (if (fx> (at a 0) 1) a (fmt-flagged-checks flagged envp dir (at a 0) (at a 1))))
+               (c (if (fx> (at b 0) 1) b (fmt-stale paths "flagged file" "xrt-fmt-flagged" envp dir (at b 0) (at b 1))))
+               (d (if (fx> (at c 0) 1) c (fmt-stale exceptions "exception" "xrt-fmt-exceptions" envp dir (at c 0) (at c 1)))))
+          (vec (at d 0) (at d 1) "")))))
 
   (def- st ((ok bool) (what str) (acc (list str))) -> (list str) !io
     (if ok acc (progn (print (cat "[FAIL] formatter job self-test: " what)) (cons what acc))))
@@ -310,7 +376,8 @@
   (def- st-write ((root str) (text str) (ps (list str))) -> i64 !fs
     (if (null ps) 0 (progn (write-file (sh/path-join root (car ps)) text) (st-write root text (cdr ps)))))
 
-  ;; Lay a small tree with a stand-in for alien-fmt that does what the text of a file says. The files in odd/ are not on the
+  ;; Lay a small tree with a stand-in for alien-fmt that does what the text of a file says: a flagged file passes only
+  ;; under exactly --no-and --no-cond, and a diff file under no flags at all. The files in odd/ are not on the
   ;; list, and odd/ has no tests/ of its own.
   (def- st-lay ((root str)) -> i64 (!fs !exec)
     (progn
@@ -324,18 +391,31 @@
       (st-write root "torn" (list "odd/torn.aln"))
       (st-write root "crash" (list "odd/crash.aln"))
       (st-write root "locked" (list "odd/locked.aln"))
+      (st-write root "flagged" (list "odd/flagged.aln"))
       (write-file (sh/path-join root "build/alien-fmt")
-        (cat "#!/bin/sh\nshift\nrc=0\nfor f; do case $(cat \"$f\") in\n"
+        (cat "#!/bin/sh\nshift\ng=\"\"\n"
+             "while case \"${1-}\" in --*) true;; *) false;; esac; do g=\"$g $1\"; shift; done\n"
+             "rc=0\nfor f; do case $(cat \"$f\") in\n"
              "ok) ;;\ndiff) echo \"[DIFF] $f\"; rc=1;;\n"
+             "flagged) if [ \"$g\" = \" --no-and --no-cond\" ]; then :; else echo \"[DIFF] $f\"; rc=1; fi;;\n"
              "torn) echo \"alien-fmt parse error in $f: Unexpected ')'\" >&2; exit 1;;\n"
              "crash) echo \"at work on $f\"; kill -SEGV $$;;\n"
              "*) echo \"alien-fmt: cannot read $f: File I/O error\" >&2; exit 1;;\nesac; done\nexit $rc\n"))
       (at (sh/exec-cmd (list "chmod" "755" (sh/path-join root "build/alien-fmt")) "") 0)))
 
-  ;; True if the job on `files` and `exceptions` in tree `root` ends with code `rc` and its output has `yes` and not `no`.
-  (def- st-job ((root str) (files (list str)) (exceptions (list str)) (rc i64) (yes str) (no str)) -> bool !exec
-    (let ((r (xrt-fmt-job files exceptions nil root)))
+  ;; One flagged row for the self-test.
+  (def- st-row ((p str) (flags (list str))) -> (list XrtFmtFlagged) (list (vec p flags)))
+
+  ;; True if the job on `files`, `flagged` and `exceptions` in tree `root` ends with code `rc`, with `yes` in its output
+  ;; and no `no`.
+  (def- st-job-rows ((root str) (files (list str)) (flagged (list XrtFmtFlagged)) (exceptions (list str)) (rc i64)
+                     (yes str) (no str)) -> bool !exec
+    (let ((r (xrt-fmt-job files flagged exceptions nil root)))
       (and (fx= (at r 0) rc) (s/contains (at r 1) yes) (not (s/contains (at r 1) no)))))
+
+  ;; The same, with no flagged file.
+  (def- st-job ((root str) (files (list str)) (exceptions (list str)) (rc i64) (yes str) (no str)) -> bool !exec
+    (st-job-rows root files nil exceptions rc yes no))
 
   ;; What the walk and the exceptions get wrong in the tree `root` of `st-lay`.
   (def- st-walk ((root str) (bad (list str)) (good (list str))) -> (list str) (!io !fs !fs-ro !exec !try)
@@ -366,6 +446,7 @@
   (def xrt-fmt-self-test ((root str)) -> (list str) (!io !fs !fs-ro !exec !try)
     (let* ((_l (st-lay root)) (bad (list "tests/a/b/bad.aln")) (good (list "tests/a/b/deep.aln" "tests/a/leaf.als" "tests/top.aln"))
            (crash (list "odd/crash.aln")) (diff "[DIFF] tests/a/b/bad.aln\n") (none "accepts")
+           (fpath "odd/flagged.aln") (fflags (list "--no-and" "--no-cond")) (frow (st-row fpath fflags))
            (b1 (fmt-batches (append good bad) 2 nil root 0 "")) (b2 (fmt-batches (append bad good) 2 nil root 0 ""))
            (b3 (fmt-batches (append bad (append crash bad)) 1 nil root 0 ""))
            (e1 (st-walk root bad good))
@@ -379,8 +460,27 @@
            (e9 (st (and (fx= (at b2 0) 1) (s/contains (at b2 1) diff)) "an unformatted file in the first batch passed" e8))
            (e10 (st (and (fx= (at b3 0) 139) (s/starts-with (at b3 1) (cat diff "at work on odd/crash.aln\nalien-fmt ended with")))
                   "a crash between two unformatted files lost its code or the output before it" e9))
+           (e11 (st (st-job-rows root (cons fpath good) frow bad 0 "" none) "a file checked with its own flags failed" e10))
+           (e12 (st (st-job-rows root (cons fpath good) (st-row fpath (list "--no-and")) bad 1 "[DIFF] odd/flagged.aln" none)
+                  "the flagged file passed without every flag of its row" e11))
+           (e13 (st (st-job-rows root (append bad good) (st-row (car bad) fflags) nil 1 diff none)
+                  "an unformatted flagged file passed, or its name was lost" e12))
+           (e14 (st (st-job-rows root good (st-row (car good) fflags) nil 1 "accepts tests/a/b/deep.aln: take it off xrt-fmt-flagged" "failed on")
+                  "a flagged file that the default alien-fmt accepts was kept" e13))
+           (e15 (st (and (st-job-rows root good frow nil 1 "holds 0 time(s)" none)
+                         (st-job-rows root (cons fpath (cons fpath good)) frow nil 1 "holds 2 time(s)" none)
+                         (st-job-rows root (cons fpath good) (append frow frow) nil 1 "names odd/flagged.aln twice" none)
+                         (st-job-rows root (cons fpath good) frow (list fpath) 1 "names the exception odd/flagged.aln" none))
+                  "a flagged row for a missing, doubled or excepted file was accepted" e14))
+           (e16 (st (and (st-job-rows root (cons fpath good) (st-row fpath (list "--fold-macros")) nil 1 "not distinct" none)
+                         (st-job-rows root (cons fpath good) (st-row fpath nil) nil 1 "not distinct" none)
+                         (st-job-rows root (cons fpath good) (st-row fpath (list "--no-and" "--no-and")) nil 1 "not distinct" none))
+                  "a flagged row with another alien-fmt mode, no flag or a doubled flag was accepted" e15))
+           (e17 (st (st-job-rows root crash (st-row (car crash) fflags) good 139 "at work on odd/crash.aln" none)
+                  "a crash on a flagged file passed, or did not end the job" e16))
            (_r (sh/exec-cmd (list "rm" (sh/path-join root "build/alien-fmt")) "")))
-      (st (and (st-job root good bad 127 "exit code 127" none) (st-job root nil bad 127 "exit code 127" none)) "a missing alien-fmt passed" e10)))
+      (st (and (st-job root good bad 127 "exit code 127" none) (st-job root nil bad 127 "exit code 127" none)
+               (st-job-rows root (list fpath) frow nil 127 "exit code 127" none)) "a missing alien-fmt passed" e17)))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

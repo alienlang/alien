@@ -1282,7 +1282,7 @@
                 ((eq kind 'assemble-atomicity)
                  (xrt-assemble-atomicity-check (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'fmt-check)
-                 (exp-manifest/xrt-fmt-job (at pay 0) (at pay 3) (at pay 1) (at pay 2)))
+                 (exp-manifest/xrt-fmt-job (at pay 0) (at pay 4) (at pay 3) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-selftest)
                  (xrt-verify-summary-selftest (at pay 0) (at pay 1) (at pay 2)))
                 ((eq kind 'verify-cmd)
@@ -1979,7 +1979,7 @@
       (xrt-cmd-job "loop-bce-eq-ct-o2 (a64)" "" ct-a64-cmd env-s wd nil)
     (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
     (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
-    (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd (exp-manifest/xrt-fmt-exceptions)))
+    (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec fmt-files env-s wd (exp-manifest/xrt-fmt-exceptions) (exp-manifest/xrt-fmt-flagged)))
     (xrt-cmd-job "run_sanitizers_test" "" (xrt-aln-script repo "tests/tooling/run_sanitizers_test.aln" nil) env-s wd 600)
     (xrt-cmd-job "fuzz_opt_parity (bounded)" "" (xrt-aln-script repo "tests/air/fuzz_opt_parity.aln" (list "--per-area" "2" "--batch" "2")) env-s wd 300)
     (xrt-cmd-job "with_arena_vec_make_pin_test" "" (xrt-aln-script repo "tests/multi_target/runtime/with_arena_vec_make_pin_test.aln" nil) env-s wd 120)
@@ -2059,7 +2059,7 @@
         (xrt-cmd-job "alien-lean --self-test" lean-log (list "build/alien-lean" "--self-test" "--jobs" "4") envp wd nil)
         (xrt-cmd-job "check-test-hygiene" ""
           (xrt-aln-script repo "tools/scripts/check-test-hygiene.aln" nil) envp wd nil)
-        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd (exp-manifest/xrt-fmt-exceptions)))
+        (xrt-mk-job 'fmt-check "alien-fmt --check" "" (vec (xrt-fmt-check-files repo) envp wd (exp-manifest/xrt-fmt-exceptions) (exp-manifest/xrt-fmt-flagged)))
         (xrt-cmd-job "sync-doc-links --check" ""
           (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) envp wd nil)
         (xrt-cmd-job "update-bench-docs --check" ""

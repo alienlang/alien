@@ -280,7 +280,7 @@
       (production "tools/opt/xa_opt_pure.aln"
        "3e7d9c8f4d671dbfb2fcafb557e4a1315cf88e86e58182031d37c6b69dcc7076")
       (production "tools/opt/xa_opt_rewrite.aln"
-       "c81525fe60798779d919cc2ea225656b41cc2584b5fc656c51cd7f7647f160c2")
+       "06b5c802b120422b8a5a1850e8e6be921878cd445b7e93fabb23c3c83f5338aa")
       (production "src/comp/macro/xa_comp_mac_expand_b.aln"
        "c6db828479ffda88c35982a32e70af208749678aabc9894243bd37bea716d4c1")
       (production "src/comp/macro/xa_comp_mac_module.aln"

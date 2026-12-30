@@ -356,6 +356,21 @@
                 (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) " st0 268435456)" " st0 268435457)"))
                        "xa-umac-fast-exec-wave:"))))))
 
+;; The depth guard decides whether the pinned optimizer entry rewrites at all, and the comparison inputs are
+;; shallow, so its helpers are pinned rather than listed: a raised threshold would change no compared result.
+(def- depth-pin-test (root) (!io !fs-ro !try)
+  (let* ((path "tools/opt/xa_opt_rewrite.aln")
+         (ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp"))))))
+    (fx+ (fx+ (check "dropping the depth guard moves the optimizer entry pin"
+                (equal (after root ps path "          (xao-expr-too-deep-p expr))" "          nil)")
+                  "xao-egraph-optimize-single-k-ctx:"))
+              (check "raising the depth threshold past the equal trap moves its pin"
+                (equal (after root ps path "(fx>= d 448)" "(fx>= d 513)") "xao-expr-too-deep-work:")))
+         (fx+ (check "starting the depth scan below the expression moves its pin"
+                (equal (after root ps path "(list (cons expr 0))" "(list (cons expr -64))") "xao-expr-too-deep-p:"))
+              (check "a depth scan that never pushes vector elements moves its pin"
+                (equal (after root ps path "(cons (cons (at v i) d) stk)" "stk") "xao-depth-push-vec:"))))))
+
 ;; Decisions about the host. A failed trivial filter means blocked. Any other status is an error, not a skip.
 (def- rule-tests () (!io !try)
   (let ((fails (lambda (r) (not (eq (at r 0) 'ok)))))
@@ -415,7 +430,7 @@
 ;; Run everything. A part that this host cannot run is a skip, and a failure where the environment forbids skips.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((root (sys-getcwd)) (lean (sh/find-lean))
-         (n (fx+ (fx+ (fx+ (pin-tests root) (string-test root)) (fuel-pin-test root))
+         (n (fx+ (fx+ (fx+ (pin-tests root) (string-test root)) (fx+ (fuel-pin-test root) (depth-pin-test root)))
                (fx+ (fx+ (fx+ (manifest-tests root) (gap-tests root))
              (registry-tests root)) (rule-tests))))
          (m (if lean (branch-tests root lean)
