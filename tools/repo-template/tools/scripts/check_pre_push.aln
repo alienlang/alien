@@ -117,7 +117,7 @@
                 (got (if (fx> sp1 0) (sub hdr 0 sp1) "")))
            (if (or (fx< sp2 0) (not (equal got req))) (vec nil (map))
              (let ((sz (rgc/parse-nonneg (sub hdr (fx+ sp2 1) (len hdr)))))
-               (if (or (fx< sz 0) (fx> (fx+ (fx+ nl 1) sz) n)) (vec nil (map))
+               (if (or (fx< sz 0) (fx> sz (fx- n (fx+ nl 1)))) (vec nil (map))
                  (let* ((d0 (fx+ nl 1)) (d1 (fx+ d0 sz))
                         (nxt (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)))
                    (parse-sha-batch (cdr pairs) out nxt n (put m p (sub out d0 d1)))))))))))))

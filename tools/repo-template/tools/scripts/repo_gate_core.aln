@@ -62,12 +62,16 @@
   (def equal-any-p ((p str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal p (car xs)) t) (t (equal-any-p p (cdr xs)))))
 
-  ;; Tail-recursive non-negative base-10 integer parser returning -1 on invalid input.
+  ;; Tail-recursive non-negative base-10 integer parser returning -1 on invalid input or 61-bit fixnum overflow.
   (def- parse-nonneg-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((b (at s0 i)))
         (if (and (fx>= b 48) (fx<= b 57))
-          (parse-nonneg-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          (let ((d (fx- b 48)))
+            (if (or (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              -1
+              (parse-nonneg-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) d))))
           -1))))
 
   ;; Parses a non-negative integer string, returning -1 on empty or non-digits.
@@ -811,9 +815,13 @@
                (let ((v (fx+ (fx* (fx- c 48) 64)
                              (fx+ (fx* (fx- (at s0 (fx+ i 2)) 48) 8) (fx- (at s0 (fx+ i 3)) 48)))))
                  (unquote-git-loop s0 (fx+ i 4) n (strbuf-push-byte! sb (fxand v 255)))))
+              ((fx= c 97) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 7)))
+              ((fx= c 98) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 8)))
+              ((fx= c 102) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 12)))
               ((fx= c 116) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 9)))
               ((fx= c 110) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 10)))
               ((fx= c 114) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 13)))
+              ((fx= c 118) (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb 11)))
               (t (unquote-git-loop s0 (fx+ i 2) n (strbuf-push-byte! sb c)))))
           (unquote-git-loop s0 (fx+ i 1) n (strbuf-push-byte! sb b))))))
 
@@ -1082,5 +1090,16 @@
                                (equal (parse-numstat-z (list "-\t-\tsrc/x.aln" "1\t0\ta.aln") nil) (list "src/x.aln"))
                                (symlink-forbidden-p "any/link")
                                (binary-blob-p "app.wasm") (binary-blob-p "out.jar") (binary-blob-p "x.pyc"))
-                 "directory fan-out ratchet, redaction, numstat binary detection, symlink, and binary blob guards" f4)))
-      f5)))
+                 "directory fan-out ratchet, redaction, numstat binary detection, symlink, and binary blob guards" f4))
+           (bad-diff (cat "+bad" em-dash))
+           (f6 (st-assert (and (fx= (parse-nonneg "1152921504606846975") 1152921504606846975)
+                               (fx= (parse-nonneg "000000000000000000000123") 123)
+                               (fx= (parse-nonneg "1152921504606846976") -1)
+                               (fx= (parse-nonneg "2305843009213693957") -1)
+                               (fx= (parse-nonneg "9999999999999999999999999999999") -1)
+                               (s/contains (car (scan-unified-diff (list "diff --git a/x b/x" "+++ \"b/x\\ay.md\"" "@@ -0,0 +1 @@" bad-diff) "" nil nil nil nil pats nil nil)) "<redacted-path>")
+                               (s/contains (car (scan-unified-diff (list "diff --git a/x b/x" "+++ \"b/x\\by.md\"" "@@ -0,0 +1 @@" bad-diff) "" nil nil nil nil pats nil nil)) "<redacted-path>")
+                               (s/contains (car (scan-unified-diff (list "diff --git a/x b/x" "+++ \"b/x\\fy.md\"" "@@ -0,0 +1 @@" bad-diff) "" nil nil nil nil pats nil nil)) "<redacted-path>")
+                               (s/contains (car (scan-unified-diff (list "diff --git a/x b/x" "+++ \"b/x\\vy.md\"" "@@ -0,0 +1 @@" bad-diff) "" nil nil nil nil pats nil nil)) "<redacted-path>"))
+                 "parse-nonneg overflow rejection and Git C-quote \\a/\\b/\\f/\\v control-byte decoding" f5)))
+      f6)))
