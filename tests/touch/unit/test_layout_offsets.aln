@@ -2,7 +2,6 @@
 ;;; Compare the engine's records in am_layouts.als with Clang's target-specific debug layout.
 ;;; Alien-S emits a header with static assertions for its own offsets and record
 ;;; sizes. Clang checks those assertions and reports field sizes for both headers.
-;;; No C header declares the two AMBS records, so the C side of those is the literal table ambs-rows.
 ;;; Usage: build/alien-run --lib-dir lib tests/touch/unit/test_layout_offsets.aln [CLANG]
 
 (import sh :as sh)
@@ -22,8 +21,8 @@
 
 ;; Force inclusion of the C headers that own the bridge records and constants.
 (def- web-headers () -> (list str)
-  (list "-include" "ext/touch/core/am_anim.h" "-include" "ext/touch/core/am_layout_v2.h"
-        "-include" "ext/touch/core/am_primitives.h"))
+  (list "-include" "ext/touch/core/am_ambp_stream.h" "-include" "ext/touch/core/am_anim.h"
+        "-include" "ext/touch/core/am_layout_v2.h" "-include" "ext/touch/core/am_primitives.h"))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str
@@ -92,30 +91,6 @@
 ;; The C side always scans all names, so unexpectedly present release records fail too.
 (def- read-dump ((text str) (wanted (list str))) -> (map str i64)
   (let ((lines (s/split-lines text))) (layout lines (scopes lines wanted (map)) (map))))
-
-;; Independent layouts of the AMBS records, in bytes: offset and size with 8-byte pointers, then with 4-byte ones.
-;; A record itself has offset -1.
-(def- ambs-rows () -> (list (tuple str i64 i64 i64 i64))
-  (list (vec "amambpstreamreader" -1 40 -1 32) (vec "amambpstreamreader.dst" 0 8 0 4)
-        (vec "amambpstreamreader.dst_cap" 8 4 4 4) (vec "amambpstreamreader.dst_used" 12 4 8 4)
-        (vec "amambpstreamreader.view_epoch" 16 4 12 4) (vec "amambpstreamreader.frame_seq" 20 4 16 4)
-        (vec "amambpstreamreader.total_ops" 24 4 20 4) (vec "amambpstreamreader.expected_idx" 28 2 24 2)
-        (vec "amambpstreamreader.total_chunks" 30 2 26 2) (vec "amambpstreamreader.started" 32 1 28 1)
-        (vec "amambpstreamreader.complete" 33 1 29 1) (vec "amambpstreamreader.aborted" 34 1 30 1)
-        (vec "amambpstreamreader.full_reset" 35 1 31 1)
-        (vec "amambshostgate" -1 72 -1 60) (vec "amambshostgate.reader" 0 40 0 32) (vec "amambshostgate.dst" 40 8 32 4)
-        (vec "amambshostgate.dst_cap" 48 4 36 4) (vec "amambshostgate.applied_epoch" 52 4 40 4)
-        (vec "amambshostgate.applied_seq" 56 4 44 4) (vec "amambshostgate.inflight_epoch" 60 4 48 4)
-        (vec "amambshostgate.inflight_seq" 64 4 52 4) (vec "amambshostgate.has_applied" 68 1 56 1)
-        (vec "amambshostgate.has_inflight" 69 1 57 1) (vec "amambshostgate.chunk0_full_reset" 70 1 58 1)
-        (vec "amambshostgate._pad" 71 1 59 1)))
-
-;; Add those rows, in bits, to the inventory that Clang reports for the C headers.
-(def- with-ambs ((rows (list (tuple str i64 i64 i64 i64))) (web bool) (m (map str i64))) -> (map str i64)
-  (if (null rows) m
-    (let* ((row (car rows)) (name (at row 0)) (off (if web (at row 3) (at row 1))) (size (if web (at row 4) (at row 2)))
-           (sized (put m (cat name ".size") (* 8 size))))
-      (with-ambs (cdr rows) web (if (< off 0) sized (put sized (cat name ".offset") (* 8 off)))))))
 
 ;; Fail even when both dumps are empty or omit the same record.
 (def- complete? ((xs (list str)) (m (map str i64))) -> bool
@@ -209,9 +184,8 @@
              (dump (clang-dump clang ct "ext/touch/core/am_runtime.c" c-flags))
              (release (member "-DALIEN_TOUCH_RELEASE" flags))
              (wanted (if release (release-records (records)) (records)))
-             (web (equal atgt "wasm32-none"))
-             (c (with-ambs (ambs-rows) web (read-dump dump (records))))
-             (alien (read-dump (clang-dump clang ct header nil) wanted)))
+             (c (read-dump dump (records))) (alien (read-dump (clang-dump clang ct header nil) wanted))
+             (web (equal atgt "wasm32-none")))
         (if (not (and (complete? wanted c) (complete? wanted alien)))
           (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
           (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)

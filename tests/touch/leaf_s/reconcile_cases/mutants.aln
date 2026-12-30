@@ -6,7 +6,7 @@
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.mutant_table :as mt)
   (import reconcile_cases.abi :only (layouts drift stream-drift))
-  (import reconcile_cases.support :only (source stream-source run records host-path host-header stream-records codec gc-flag skip))
+  (import reconcile_cases.support :only (source stream-source run records stream-records codec gc-flag skip))
   (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
@@ -142,7 +142,7 @@
                   "[PASS] reconcile exact-exit mutants: 194/194 reconciler"))
          (if clang 0 (skip "reconcile AMBS mutants" "clang"))))))
 
-  ;; One job for sh/run-parallel: plant a fault in a copy of the leaf, the C core or am_layouts.als and print the layouts of both
+  ;; One job for sh/run-parallel: plant a fault in a copy of the leaf or of the C core and print the layouts of both
   ;; sides, with the other as it is. The runtime has assertions of its own, so Clang may exit with 1.
   (def- fault-job ((clang (list str)) (dir str) (tgt str) (f (tuple str str str str)) (idx i64))
     -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro !exec)
@@ -151,16 +151,15 @@
       (if (not (and (sh/mkdir-p d) (= (len (s/split-str src (at f 1))) 2))) (error (cat "fault anchor: " (at f 1))))
       (if leaf 0 (progn (sh/exec-cmd (list "sh" "-c" (cat "cp " core "*.[ch] " d)) "") 0))
       (write-file (cat d "/" file) (s/replace-all src (at f 1) (at f 2)))
-      (let ((host (if (equal file "am_layouts.als") (host-header d d tgt) (host-path dir tgt))))
-        (vec (at f 3)
-             (list "sh" "-c"
-                   (cat (if (not leaf) ""
-                          (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
-                               " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
-                        (s/join-nonempty (records clang tgt input h) " ")
-                        " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }; "
-                        (s/join-nonempty (stream-records clang tgt host (stream-header dir tgt)) " ") " >> " d "/layouts"))
-             nil (or (sh/cwd) ".") 30))))
+      (vec (at f 3)
+           (list "sh" "-c"
+                 (cat (if (not leaf) ""
+                        (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
+                             " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
+                      (s/join-nonempty (records clang tgt input h) " ")
+                      " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }; "
+                      (s/join-nonempty (stream-records clang tgt input (stream-header dir tgt)) " ") " >> " d "/layouts"))
+           nil (or (sh/cwd) ".") 30)))
 
   ;; The header of the leaf that a fault job uses: its own if the fault is in the leaf.
   (def- fault-header ((dir str) (tgt str) (f (tuple str str str str)) (idx i64)) -> str
@@ -190,7 +189,7 @@
   ;; Canonical emitted stream declarations for jobs that mutate another record.
   (def- stream-header ((dir str) (tgt str)) -> str (cat dir "/am_ambp_stream_" tgt ".h"))
 
-  ;; Plant each leaf-side stream layout fault and demand a named mismatch with the unmodified am_layouts.als.
+  ;; Plant each leaf-side stream layout fault and demand a named mismatch with the unmodified C header.
   (def- plant-stream ((clang (list str)) (dir str) (tgt str) (src str) (fs (list (tuple str str str)))) -> i64
         (!io !exec !fs !fs-ro)
     (if (null fs) 0
@@ -199,7 +198,7 @@
         (write-file (cat stem ".als") (s/replace-all src (at f 0) (at f 1)))
         (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--emit-struct-defs"
                    "--emit-header" h "--file" (cat stem ".als") "--out-obj" (cat stem ".o")) 0)
-        (let* ((abi (layouts (run (stream-records clang tgt (host-path dir tgt) h) 0)))
+        (let* ((abi (layouts (run (stream-records clang tgt "ext/touch/core" h) 0)))
                (bad (stream-drift abi (read-file h) tgt)))
           (if (not (member (at f 2) bad))
             (error (cat "stream layout fault not rejected on " tgt ": " (at f 0) "\n" (s/join-nonempty bad ", ")))))
