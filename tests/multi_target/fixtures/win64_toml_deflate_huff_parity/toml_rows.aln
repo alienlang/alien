@@ -1,0 +1,200 @@
+;;; Parity fixture for checked_mods.toml_checked. Prints one LABEL=VALUE row per case, then `complete`.
+(import toml_checked :as tc)
+(import observe :as obs)
+
+;; Print one integer value row.
+(def- nrow ((tag str) (n i64)) -> nil !io (obs/row tag (str n)))
+
+;; Print one boolean row as 1 or 0.
+(def- brow ((tag str) (b bool)) -> nil !io (obs/row tag (obs/flag b)))
+
+;; Print one diagnostic row.
+(def- srow ((tag str) (s str)) -> nil !io (obs/row tag s))
+
+;; UTF-8 check over an interior slice of a string buffer.
+(def- urow ((tag str) (wire str) (start i64) (end i64)) -> nil !io
+  (brow tag (tc/toml-utf8-valid? (obs/input wire) start end)))
+
+;; UTF-8 check over fixed bytes.
+(def- ubrow ((tag str) (bs (vec i64)) (start i64) (end i64)) -> nil !io
+  (brow tag (tc/toml-utf8-valid? (obs/from-bytes bs) start end)))
+
+;; Bare-key check over an interior slice of a string buffer.
+(def- krow ((tag str) (wire str) (start i64) (end i64)) -> nil !io
+  (brow tag (tc/toml-bare-key? (obs/input wire) start end)))
+
+;; Basic-string wire size over fixed bytes.
+(def- swrow ((tag str) (bs (vec i64))) -> nil !io
+  (nrow tag (tc/toml-str-wire-size (obs/from-bytes bs) 0 (len bs))))
+
+;; Key wire size over a string slice.
+(def- kwrow ((tag str) (wire str)) -> nil !io
+  (nrow tag (tc/toml-key-wire-size (obs/input wire) 0 (len wire))))
+
+;; KV wire size over two string slices.
+(def- kvrow ((tag str) (kstr str) (vstr str)) -> nil !io
+  (nrow tag (tc/toml-kv-wire-size (obs/input kstr) 0 (len kstr) (obs/input vstr) 0 (len vstr))))
+
+;; KV wire size over fixed byte buffers.
+(def- kvrow-bytes ((tag str) (kbs (vec i64)) (vbs (vec i64))) -> nil !io
+  (nrow tag (tc/toml-kv-wire-size (obs/from-bytes kbs) 0 (len kbs) (obs/from-bytes vbs) 0 (len vbs))))
+
+;; Emit string preflight over fixed bytes.
+(def- echeck-s ((tag str) (bs (vec i64)) (dst-len i64) (wp i64)) -> nil !io
+  (nrow tag (tc/toml-emit-str-check (obs/from-bytes bs) 0 (len bs) dst-len wp)))
+
+;; Emit key preflight over a string slice.
+(def- echeck-k ((tag str) (wire str) (dst-len i64) (wp i64)) -> nil !io
+  (nrow tag (tc/toml-emit-key-check (obs/input wire) 0 (len wire) dst-len wp)))
+
+;; Emit key preflight over fixed bytes.
+(def- echeck-k-bytes ((tag str) (bs (vec i64)) (dst-len i64) (wp i64)) -> nil !io
+  (nrow tag (tc/toml-emit-key-check (obs/from-bytes bs) 0 (len bs) dst-len wp)))
+
+;; Emit KV preflight over two string slices.
+(def- echeck-kv ((tag str) (kstr str) (vstr str) (dst-len i64) (wp i64)) -> nil !io
+  (nrow tag (tc/toml-emit-kv-check (obs/input kstr) 0 (len kstr) (obs/input vstr) 0 (len vstr) dst-len wp)))
+
+;; Emit KV preflight over fixed byte buffers.
+(def- echeck-kv-bytes ((tag str) (kbs (vec i64)) (vbs (vec i64)) (dst-len i64) (wp i64)) -> nil !io
+  (nrow tag (tc/toml-emit-kv-check (obs/from-bytes kbs) 0 (len kbs) (obs/from-bytes vbs) 0 (len vbs) dst-len wp)))
+
+;; Emit a basic string and print the guarded destination in hex.
+(def- estr-hex ((tag str) (bs (vec i64)) (dst-len i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-str-checked (obs/from-bytes bs) 0 (len bs) (u8-vec-make dst-len 165) 0)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Emit a key and print the guarded destination in hex.
+(def- ekey-hex ((tag str) (wire str) (dst-len i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-key-checked (obs/input wire) 0 (len wire) (u8-vec-make dst-len 165) 0)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Emit a key from fixed bytes and print the guarded destination in hex.
+(def- ekey-hex-bytes ((tag str) (bs (vec i64)) (dst-len i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-key-checked (obs/from-bytes bs) 0 (len bs) (u8-vec-make dst-len 165) 0)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Emit a key from explicit bounds and print the guarded destination in hex.
+(def- ekey-hex-range ((tag str) (wire str) (start i64) (end i64) (dst-len i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-key-checked (obs/input wire) start end (u8-vec-make dst-len 165) 0)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Emit a KV pair at a nonzero write position and print the guarded destination in hex.
+(def- ekv-hex-wp ((tag str) (kstr str) (vstr str) (dst-len i64) (wp i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-kv-checked (obs/input kstr) 0 (len kstr) (obs/input vstr) 0 (len vstr) (u8-vec-make dst-len 165) wp)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Emit a KV pair and print the guarded destination in hex.
+(def- ekv-hex ((tag str) (kstr str) (vstr str) (dst-len i64)) -> nil !io
+  (let (((dst !u8-vec) (tc/toml-emit-kv-checked (obs/input kstr) 0 (len kstr) (obs/input vstr) 0 (len vstr) (u8-vec-make dst-len 165) 0)))
+    (obs/row tag (obs/buffer-hex dst 0 (strbuf-new dst-len)))))
+
+;; Run the toml_checked fixture in the same order on each target.
+(def xa-cli-main () -> i64 !io
+  (progn
+  ;; Metadata length windows and status reads.
+  (nrow "meta-len-zero" (tc/toml-meta-len 0))
+  (nrow "meta-len-one" (tc/toml-meta-len 1))
+  (nrow "meta-len-max" (tc/toml-meta-len 1024))
+  (nrow "meta-len-over" (tc/toml-meta-len 1025))
+  (nrow "meta-len-neg" (tc/toml-meta-len -1))
+  (nrow "meta-rc-short" (tc/toml-meta-rc (i64-vec-make 0 -1)))
+  (nrow "meta-rc-seven" (tc/toml-meta-rc (i64-vec-make 7 9)))
+  (nrow "meta-rc-zero" (tc/toml-meta-rc (i64-vec-make 8 0)))
+  (nrow "meta-rc-five" (tc/toml-meta-rc (i64-vec-make 8 5)))
+  (nrow "meta-rc-neg" (tc/toml-meta-rc (i64-vec-make 8 -9)))
+  (nrow "meta-new-len-four" (i64-vec-len (tc/toml-meta-new 4)))
+  (nrow "meta-new-rc-four" (tc/toml-meta-rc (tc/toml-meta-new 4)))
+  (nrow "meta-new-len-bad" (i64-vec-len (tc/toml-meta-new 0)))
+  ;; UTF-8 windows: accepted widths with refused overlong, surrogate and high forms.
+  (urow "utf8-ascii" "abc" 0 3)
+  (urow "utf8-empty" "" 0 0)
+  (ubrow "utf8-2ok" #(194 169) 0 2)
+  (ubrow "utf8-overlong" #(192 128) 0 2)
+  (ubrow "utf8-surrogate" #(237 160 128) 0 3)
+  (ubrow "utf8-3ok" #(226 130 172) 0 3)
+  (ubrow "utf8-4ok" #(240 144 128 128) 0 4)
+  (ubrow "utf8-toohigh" #(244 144 128 128) 0 4)
+  (ubrow "utf8-trunc" #(194) 0 1)
+  (ubrow "utf8-partial" #(192 97 98 99 192) 1 4)
+  (urow "utf8-oob-swapped" "abc" 3 2)
+  (urow "utf8-oob-end" "abc" 0 9)
+  (urow "utf8-oob-same" "abc" 9 9)
+  ;; Bare keys: accepted classes with refused separators and gaps.
+  (krow "bare-abc" "abc" 0 3)
+  (krow "bare-mix" "Az0_-" 0 5)
+  (krow "bare-empty" "" 0 0)
+  (krow "bare-space" "a b" 0 3)
+  (krow "bare-dot" "a.b" 0 3)
+  (krow "bare-hash" "a#b" 0 3)
+  (krow "bare-digit" "9" 0 1)
+  (krow "bare-under" "_" 0 1)
+  (krow "bare-oob" "abc" 0 9)
+  (krow "bare-partial" "!abc!" 1 4)
+  (krow "bare-Z" "AZaz09_-" 0 8)
+  ;; Wire sizes: quoted escapes, controls, multibyte and refusals.
+  (swrow "str-empty" #())
+  (swrow "str-a" #(97))
+  (swrow "str-quote" #(34))
+  (swrow "str-backslash" #(92))
+  (swrow "str-nl" #(10))
+  (swrow "str-ctl1" #(1))
+  (swrow "str-del" #(127))
+  (swrow "str-utf8" #(195 169))
+  (swrow "str-bad" #(192 128))
+  (nrow "str-oob" (tc/toml-str-wire-size (obs/input "abc") 0 9))
+  (nrow "str-neg" (tc/toml-str-wire-size (obs/input "abc") -1 1))
+  (kwrow "key-bare" "abc")
+  (kwrow "key-quoted" "a b")
+  (kwrow "key-empty" "")
+  (nrow "key-bad" (tc/toml-key-wire-size (obs/from-bytes #(192 128)) 0 2))
+  ;; KV sizes with an out-of-range key.
+  (kvrow "kv-basic" "k" "v")
+  (kvrow "kv-empty" "" "")
+  (nrow "kv-oob" (tc/toml-kv-wire-size (obs/input "abc") 0 9 (obs/input "v") 0 1))
+  (kvrow-bytes "kv-bad-key" #(192 128) #(118))
+  (kvrow-bytes "kv-bad-val" #(107) #(192 128))
+  ;; Emit preflights at exact room and one byte short.
+  (echeck-s "estr-check-at" #(97 98) 4 0)
+  (echeck-s "estr-check-short" #(97 98) 3 0)
+  (echeck-s "estr-check-bad" #(192 128) 16 0)
+  (echeck-s "estr-check-wp" #(97 98) 4 3)
+  (echeck-k "ekey-check-at" "abc" 3 0)
+  (echeck-k "ekey-check-short" "abc" 2 0)
+  (echeck-k "ekey-check-wp" "abc" 3 1)
+  (echeck-k-bytes "ekey-check-bad" #(192 128) 16 0)
+  (echeck-kv "ekv-check-at" "k" "v" 8 0)
+  (echeck-kv "ekv-check-short" "k" "v" 7 0)
+  (echeck-kv "ekv-check-wp" "k" "v" 8 1)
+  (echeck-kv-bytes "ekv-check-bad-key" #(192 128) #(118) 16 0)
+  (echeck-kv-bytes "ekv-check-bad-val" #(107) #(192 128) 16 0)
+  ;; Guarded emits with sentinels on success and refusal.
+  (estr-hex "emit-str-ok" #(97 10) 10)
+  (estr-hex "emit-str-short" #(97 10) 4)
+  (ekey-hex "emit-key-bare" "abc" 6)
+  (ekey-hex "emit-key-quoted" "a b" 7)
+  (ekv-hex "emit-kv" "k" "v" 10)
+  (ekv-hex-wp "emit-kv-wp2" "k" "v" 10 2)
+  (ekv-hex "emit-kv-short" "k" "v" 7)
+  (ekey-hex "emit-key-short" "abc" 2)
+  (ekey-hex-bytes "emit-key-bad" #(192 128) 6)
+  (ekey-hex-range "emit-key-oob" "abc" 0 9 6)
+  ;; Diagnostics for known and unknown codes.
+  (srow "err-ok" (tc/toml-err-msg 0))
+  (srow "err-neg1" (tc/toml-err-msg -1))
+  (srow "err-neg2" (tc/toml-err-msg -2))
+  (srow "err-neg3" (tc/toml-err-msg -3))
+  (srow "err-neg4" (tc/toml-err-msg -4))
+  (srow "err-neg5" (tc/toml-err-msg -5))
+  (srow "err-neg6" (tc/toml-err-msg -6))
+  (srow "err-neg7" (tc/toml-err-msg -7))
+  (srow "err-neg8" (tc/toml-err-msg -8))
+  (srow "err-neg9" (tc/toml-err-msg -9))
+  (srow "err-neg10" (tc/toml-err-msg -10))
+  (srow "err-neg11" (tc/toml-err-msg -11))
+  (srow "err-neg12" (tc/toml-err-msg -12))
+  (srow "err-neg13" (tc/toml-err-msg -13))
+  (srow "err-neg14" (tc/toml-err-msg -14))
+  (srow "err-pos" (tc/toml-err-msg 5))
+  (print "complete")
+  0))
