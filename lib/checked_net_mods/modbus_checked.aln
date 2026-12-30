@@ -8,10 +8,13 @@
 ;;; Slave 0..247 under strict-addr; 248..255 refused under that flag.
 ;;; CRC is CRC-16/MODBUS poly 0xA001 reflected init 0xFFFF, verified in a
 ;;; zero-GC bit loop over address plus PDU only.
-;;; PDU direction is the response flag; exception PDU is exactly 2 bytes with
-;;; function code at or above 0x80 and exception code next; under strict-exc the
-;;; code is 1..11. Standard function codes 0x01 0x02 0x03 0x04 0x05 0x06 0x0F
-;;; 0x10 0x16 0x17 keep exact length and range grammar described in code.
+;;; PDU direction is the response flag. An exception PDU belongs only to a
+;;; response: it is exactly 2 bytes with function code at or above 0x80 and
+;;; exception code next; under strict-exc the code is 1..11. The same function
+;;; code in a request is -8, after strict-known-fc has had its say on an
+;;; unknown base function. Standard function codes 0x01 0x02 0x03 0x04 0x05
+;;; 0x06 0x0F 0x10 0x16 0x17 keep exact length and range grammar described
+;;; in code.
 ;;; Unknown function code including 0x00 is -7 under strict-known-fc, else
 ;;; length-bounded 1..253 with no further grammar.
 ;;; Flags: 1 response direction, 2 strict-proto, 4 strict-addr, 8 strict-known-fc,
@@ -180,9 +183,10 @@
           ((not (fx= bc (fx* wqty 2))) -8)
           ((not (fx= len (fx+ 10 bc))) -8) (t 0))))))
 
-  ;; Exception PDU: unknown base first, exact length second, code range last.
+  ;; Exception PDU: unknown base first, then response direction, exact length and code range.
   (def- pdu-exception ((b &u8-vec) (ps i64) (pe i64) (len i64) (fc i64) (f i64)) -> i64
     (cond ((and (bit? f (MODBUS-FLAG-STRICT-KNOWN-FC)) (not (known? (fx- fc 128)))) -7)
+      ((not (bit? f (MODBUS-FLAG-RESPONSE))) -8)
       ((not (fx= len 2)) -8)
       ((and (bit? f (MODBUS-FLAG-STRICT-EXC))
             (not (between? (u8-vec-ref b (fx+ ps 1)) 1 11))) -9)
@@ -483,6 +487,7 @@
         ((or (fx< len 1) (fx> len 253)) ps)
         ((fx>= fc 128)
          (cond
+           ((not (bit? f (MODBUS-FLAG-RESPONSE))) ps)
            ((fx= len 2) (fx+ ps 1))
            ((fx< len 2) pe)
            (t (fx+ ps 2))))
