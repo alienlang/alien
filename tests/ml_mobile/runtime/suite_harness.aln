@@ -10,7 +10,7 @@
   (import mlm_test_common :as tc)
   (export build-runtime-objects build-runtime-variant build-guard-acr run-guard-acr
           build-a64-e2e check-runtime-constants check-tail-mirror check-state-hot-negatives
-          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks run-math-text run-open-adv run-ops-text run-format-arena-adv count-failed-runs extract-sig
+          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks run-math-text run-open-adv run-ops-text run-format-arena-adv run-math-ffi count-failed-runs extract-sig
           run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence cgroup-scope memfd-missing-p
           run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe run-open-apple)
 
@@ -413,6 +413,22 @@
           (let* ((bin (build-alien-rt-harness-in cc "-O2" nil nil nil obj open-dir dir "format_arena_adv"))
                  (r (if (car bin) (run-expect-marker "format arena adversarial" "[PASS] format arena adversarial:" (list (cdr bin)))
                       bin)))
+            (if (car r) (progn (print (cdr r)) 0) 1))))))
+
+  ;; Link the direct math, hash and handle test with only the three leaves it calls, so cc serves as the linker alone.
+  ;; A missing object target or linker is a skip; compile, link and test failures all fail the worker.
+  (def run-math-ffi ((src str) (cc str) (tgt str) (open-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (if (or (equal tgt "") (equal cc ""))
+      (tc/skip (cat "math/FFI adversarial: " (if (equal cc "") "clang or cc not found" "unsupported host target for Alien native object link")))
+      (let ((obj (compile-alien-obj "math/FFI adversarial" "ffi,io" src (cat dir "/math_ffi.o") tgt)))
+        (if (equal obj "") 1
+          (let* ((bin (cat dir "/math_ffi"))
+                 (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+                 (leaves (list (cat open-dir "/math_e10_native.o") (cat open-dir "/xxh64_native.o")
+                               (cat open-dir "/ampk_ffi_state_s.o")))
+                 (l (sh/exec-cmd (append (list cc obj) leaves (list gc) (tc/host-link-libs) (list "-o" bin)) ""))
+                 (r (if (fx= (at l 0) 0) (run-expect-marker "math/FFI adversarial" "[PASS] math/FFI adversarial:" (list bin))
+                      (progn (print-err (cat "[FAIL] math/FFI adversarial link: " (at l 1) (at l 2))) (cons nil "")))))
             (if (car r) (progn (print (cdr r)) 0) 1))))))
 
   ;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
