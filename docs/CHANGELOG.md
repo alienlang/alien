@@ -523,6 +523,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     has the database open. On Windows rights are not kept.
   - **Source change:** `wal-db-create`, `wal-db-checkpoint` and `wal-db-checkpoint-checked` need the capability `!fs-ro` besides
     `!fs` and `!try`, and so does each function that calls them.
+  - A `LOCK` of `WalDb` or `wal_fast` that is a link, or no regular file, is refused now.
 - The database design points to the known problems of change streams and rejoins.
 - **A TCP Raft node looks at the length of its metadata and of a stored snapshot before it reads them:** with a `raft_meta.bin` or
   `raft_snap.bin` of 100 MB, `db.acr_raft_tcp` took 202 MB of memory before it refused to start. It now takes 1.6 and 3 MB. A named pipe in the place of these files or of
