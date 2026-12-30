@@ -1,8 +1,9 @@
 ;;; tests/touch/c11/test_r79_aot_branch_work_c.aln -- Pure-Alien Round 79 VM == AOT branch metering parity probe.
 ;;; Compiled via build/alien --obj and linked with generated r79_*.c AOT modules + the shared test ABI objects
-;;; (vtables with the eight r79 branch tables) + ext/touch/core/am_*.c.
+;;; (branch and sticky-trap vtables) + the shipped Touch runtime.
 
 (import touch_ffi_core :as fc)
+(import touch_abi :only (abi-size abi-field call-member))
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
 
@@ -34,7 +35,23 @@
         (fc/xfree ambc)
         (if ok 0 1)))))
 
-;; Main entrypoint: SCRATCH_DIR -> verify all 8 R79 branch work fixtures.
+;; Direct vtable calls must preserve the first trap and output on failure, unwinding every entered level.
+(def- check-sticky ((idx i64) (code i64) (prior i64)) -> i64 (!io !ffi)
+  (let* ((ctx (fc/xalloc (abi-size "AmExecCtx"))) (out (fc/xalloc 8))
+         (vt (c-vtable idx)))
+    (fc/c-ctx-init ctx 0 0 0 0 0 0 0 1000000 1000000 0)
+    (fc/c-ctx-set-trap ctx prior)
+    (ffi-write-u64 out 0 123)
+    (let* ((rc (call-member "AmAotVTable" "fn_init" (abi-field "AmAotVTable" "fn_init" vt) ctx out))
+           (trap (fc/c-ctx-get-trap ctx))
+           (ok (and (fx= rc code) (fx= trap (if (fx= prior 0) code prior))
+                    (fx= (fc/c-ctx-get-depth ctx) 0) (= (ffi-read-u64 out 0) 123))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "direct sticky trap idx=" (str idx)
+                  " prior=" (str prior) " rc=" (str rc) " trap=" (str trap)))
+      (fc/xfree out) (fc/xfree ctx)
+      (if ok 0 1))))
+
+;; Main entrypoint: SCRATCH_DIR -> verify branch work and fresh/preexisting generated-code traps.
 (def main () -> i64 (!io !fs-ro !ffi)
   (let ((args (cdr (sys-argv))))
     (if (not (= (len args) 1))
@@ -47,7 +64,11 @@
                        (check-one dir "match_work_ctl" 4 0 20047)
                        (check-one dir "pred_work" 5 -5 0)
                        (check-one dir "pred_work_ctl" 6 0 47)
-                       (check-one dir "branch_shapes" 7 0 76))))
+                       (check-one dir "branch_shapes" 7 0 76)
+                       (check-one dir "sticky_overflow" 8 -2 0)
+                       (check-one dir "sticky_divzero" 9 -3 0)
+                       (check-sticky 8 -2 0) (check-sticky 8 -2 -7)
+                       (check-sticky 9 -3 0) (check-sticky 9 -3 -7))))
         (if (= fails 0)
           (progn (print "R79_ALL_PASS") 0)
           1)))))

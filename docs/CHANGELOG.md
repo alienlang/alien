@@ -5,6 +5,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+- **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
+  `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
+  Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.
   [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als) export 46 system calls under the same `als_linux_*` names.
   The leaves cover calls from `mount`, `clone` and `capset` through `sendmsg` with `SCM_RIGHTS`, `signalfd4` and `mmap`.
   The module [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln) wraps them for Alien programs, also on the `alienos` targets.

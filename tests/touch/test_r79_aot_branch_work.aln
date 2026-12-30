@@ -75,7 +75,9 @@
         (cons "match_work_ctl" (src-match 46))
         (cons "pred_work" (src-pred 48))
         (cons "pred_work_ctl" (src-pred 47))
-        (cons "branch_shapes" (src-shapes))))
+        (cons "branch_shapes" (src-shapes))
+        (cons "sticky_overflow" (cat (prelude 1) "(def init () -> i64 (+ 288230376151711743 1))\n"))
+        (cons "sticky_divzero" (cat (prelude 1) "(def- divide ((n i64)) -> i64 (/ 1 n))\n(def init () -> i64 (divide 0))\n"))))
 
 ;; Emit one fixture's AMBC and AOT C11 into dir; returns 0 on success.
 (def- emit-one ((dir str) (name str) (src str)) -> i64 (!io !fs)
@@ -114,7 +116,8 @@
          (rc0 (tp/compile-probe-and-leaves (cat label " Alien .o") "tests/touch/c11/test_r79_aot_branch_work_c.aln"
                 obj core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o t nil))
          (modes (list "vtables" "vtable:r79_case_reset" "vtable:r79_case_reset_ctl" "vtable:r79_case_direct" "vtable:r79_match_work"
-                        "vtable:r79_match_work_ctl" "vtable:r79_pred_work" "vtable:r79_pred_work_ctl" "vtable:r79_branch_shapes"))
+                        "vtable:r79_match_work_ctl" "vtable:r79_pred_work" "vtable:r79_pred_work_ctl" "vtable:r79_branch_shapes"
+                        "vtable:r79_sticky_overflow" "vtable:r79_sticky_divzero"))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core")
                        (append flags (append (abi/objects modes (abi/host-target) dir)
                                              (append (list obj core-o aot-o rl-o lay-o rec-o
@@ -124,7 +127,7 @@
          (rc (if (= rc0 0) (tp/run-labeled (cat label " build") argv) 1)))
     (if (= rc 0) (tp/run-labeled (cat label " run") (append wrap (list bin dir))) 1)))
 
-;; Native -O2 run, trapping-UBSan run (clang) and a Valgrind run; missing tools print [SKIP].
+;; Native -O2, trapping UBSan, ASan+UBSan and Valgrind runs; missing tools print [SKIP].
 (def- run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((f0 (emit-all dir (fixtures) 0))
          (f1 (if (= f0 0) (build-run "r79 probe -O2" "cc" (list "-O2") nil dir (cat dir "/probe")) 1))
@@ -135,8 +138,11 @@
                                dir (cat dir "/probe-ubsan"))
                     (progn (print "[SKIP] r79 probe UBSan-trap: clang not found") 0))
                1))
-         (f3 (if (= f1 0) (tp/run-valgrind "r79 probe valgrind" (cat dir "/probe") dir) 0)))
-    (+ f0 (+ f1 (+ f2 f3)))))
+         (f3 (if (= f1 0) (tp/run-valgrind "r79 probe valgrind" (cat dir "/probe") dir) 0))
+         (f4 (if-some (clang (sh/which "clang"))
+               (build-run "r79 probe ASan+UBSan" clang (list "-O2" "-fsanitize=address,undefined") nil dir (cat dir "/probe-asan"))
+               (progn (print "[SKIP] r79 probe ASan+UBSan: clang not found") 0))))
+    (+ f0 f1 f2 f3 f4)))
 
 ;; CLI entrypoint. Usage: test_r79_aot_branch_work.aln SCRATCH_DIR (from the repository root).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)

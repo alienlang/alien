@@ -8,7 +8,7 @@
 
 ## Emitted C11
 
-Generated apps include `am_arena.h`, which obtains this header through `am_aot_rt.h` and `am_protocol.h`. The separate memory include was redundant.
+Generated apps include only `am_aot_rt.h`, which obtains the memory helpers through `am_protocol.h`. Fuel, depth and scalar equality are metered inline using the public execution context; arena allocation and deep equality remain runtime calls.
 
 The emitted arithmetic dependency closure is:
 

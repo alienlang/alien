@@ -5,7 +5,6 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_c11_emit
-  (import touch.proto_ids :as p)
   (import touch.fe :as fe)
   (import result :as res)
   (export EmitSt make-emitst emitst-sym-prefix emitst-fns emitst-stmts emitst-next-tmp
@@ -13,11 +12,11 @@
          LowRes LowOk LowErr d join cat-all cu32 cu64 ci64 byte-hex emit-byte-array-loop
          emit-byte-array mangle-loop c-comment-loop c-comment-text param-cname
          runtime-struct-tag schema-hash-c-literal byte-hex-raw str-pool-lookup intern-str
-         fresh-tmp indent-str emit-line indent+1 indent-1 with-self-tail emit-err-check
-         env-lookup fresh-cname emit-i64-get case-arms-have-self-tail?
+         fresh-tmp indent-str emit-line indent+1 indent-1 with-self-tail
+         env-lookup fresh-cname case-arms-have-self-tail?
          match-arms-have-self-tail? progn-has-self-tail? expr-has-self-tail? expr-max-depth init-env
          fn-param-decls emit-const-str-decls pool-arena-bytes emit-vtable-wrappers emit-void-fns
-         emit-tail-sections any-fn-has-self-tail? emit-metering-helpers emit-forward-decls
+         emit-tail-sections emit-metering-helpers emit-forward-decls
          c-ident-ok? c-ident-ok-loop)
 
   (def d ((i i64)) -> str (str i))
@@ -230,12 +229,6 @@
   ;; Set the in-self-tail flag for the current call context.
   (def with-self-tail ((st EmitSt) (f bool)) -> EmitSt (emitst-with-in-self-tail st f))
 
-  ;; Emit a check that propagates runtime helper errors and returns from the
-  ;; current C function. Every am_rt_* helper sets *err alongside ctx->trap on
-  ;; failure via rt_err(), and emit-fn retains a final ctx->trap guard at exit.
-  (def emit-err-check ((st EmitSt)) -> EmitSt
-    (emit-line st "if (err != 0) { am_aot_leave_fn(ctx); return err; }"))
-
   ;; ---------------------------------------------------------------------------
   ;; Inline per-expression lowering into a (st, c-expr-string) pair
   ;; ---------------------------------------------------------------------------
@@ -265,24 +258,6 @@
   (def fresh-cname ((st EmitSt) (base str)) -> (pair EmitSt str)
     (let ((n (emitst-next-tmp st)))
       (cons (emitst-with-next-tmp st (+ n 1)) (cat "v_" base "_" (d n)))))
-
-  ;; Emit an `am_val_get_i64(val-expr, &tn-name)` extraction into a freshly
-  ;; declared `int64_t tn-name = 0`. On any non-fixnum input (raw arena heap
-  ;; pointer, pair, str, vec, struct, bool, nil) traps AM_ERR_INVALID and
-  ;; cleanly unwinds the current C function. Callers must use `tn-name` as an
-  ;; `int64_t`, never as an `AmVal`.
-  (def emit-i64-get ((val-expr str) (tn-name str) (st EmitSt)) -> EmitSt
-    (let* ((st1 (emit-line st (cat "int64_t " tn-name " = 0;")))
-           (st2 (emit-line st1 (cat "if (!am_val_get_i64(" val-expr ", &" tn-name
-                                    ")) { err = " (d (p/AM-ERR-INVALID))
-                                    "; am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }"))))
-      st2))
-
-  ;; Two-phase integer operand: IntRaw holds a raw int64_t C expression
-  ;; already guaranteed to be in I_MOB (validated literal or unboxed int op);
-  ;; IntBoxed holds an evaluated AmVal C expression whose am_val_get_i64 check
-  ;; is deferred until all sibling operands have finished evaluating left to
-  ;; right, preserving exact VM == AOT trap ordering.
 
   ;; Prepend case-arm bodies onto work (O(1) stack helper).
   (def- push-case-bodies ((arms (list fe/MirCaseArm)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
@@ -408,8 +383,8 @@
   ;; VTable wrapper functions for fn_init/fn_update/fn_view/fn_render_row/fn_migrate
   ;; ---------------------------------------------------------------------------
 
-  ;; Arena bytes am_rt_const_str interns pool into: am_arena_alloc_obj charges each literal an 8-byte header plus
-  ;; its 8-aligned payload, exactly as am_vm_load_slot allocates a VM string table of the same literals.
+  ;; The runtime charges each interned literal an 8-byte header plus its 8-aligned payload,
+  ;; exactly as for a VM string table of the same literals.
   (def pool-arena-bytes ((pool (list (pair str i64))) (acc i64)) -> i64
     (if (null pool) acc (pool-arena-bytes (cdr pool) (+ acc 8 (* 8 (/ (+ (len (car (car pool))) 7) 8))))))
 
@@ -507,42 +482,41 @@
   ;; Top-level entrypoints
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff any function in fns contains a tail-position self-tail call.
-  (def any-fn-has-self-tail? ((fns (list fe/MirFn))) -> bool
-    (cond
-      ((null fns) nil)
-      ((expr-has-self-tail? (fe/mirfn-body (car fns))) t)
-      (t (any-fn-has-self-tail? (cdr fns)))))
-
-  ;; Emit inlined fuel/depth metering helpers matching am_rt_enter_fn /
-  ;; am_rt_leave_fn / am_rt_charge_fuel, omitting unused helpers so
-  ;; `-Wall -Wextra -Werror` never triggers `-Wunused-function` in .c files.
+  ;; Inline only public context metering and scalar equality; the runtime still validates and compares heap objects.
   (def emit-metering-helpers ((fns (list fe/MirFn))) -> (list str)
-    (if (null fns)
-      nil
-      (append
-        (list
-          "/* Inlined fuel/depth metering helpers matching am_rt_enter_fn / leave_fn / charge_fuel. */"
-          "static inline int am_aot_enter_fn(AmExecCtx *ctx) {"
-          "    if (--ctx->fuel <= 0) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
-          "    if (++ctx->depth > AM_MAX_CALL_DEPTH) { ctx->depth -= 1U; return am_ctx_fail(ctx, AM_ERR_STACK); }"
-          "    return AM_OK;"
-          "}"
-          "static inline void am_aot_leave_fn(AmExecCtx *ctx) {"
-          "    if (ctx->depth > 0U) ctx->depth -= 1U;"
-          "}")
-        (if (any-fn-has-self-tail? fns)
-          (list
-            "static inline int am_aot_charge_fuel(AmExecCtx *ctx, int64_t units) {"
-            "    if (ctx->fuel <= units) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
-            "    ctx->fuel -= units;"
-            "    return AM_OK;"
-            "}"
-            "")
-          (list "")))))
+    (if (null fns) nil
+      (list
+        "static inline uint64_t am_c11_i64_to_u64(int64_t x) { return (uint64_t)x; }"
+        "static inline int am_c11_fail(AmExecCtx *ctx, int code) {"
+        "    if (ctx != NULL && ctx->trap == 0) ctx->trap = code;"
+        "    return code;"
+        "}"
+        "static inline int am_c11_charge_work(AmExecCtx *ctx, int64_t units) {"
+        "    if (units < 0) units = 0;"
+        "    if (ctx->work < units) { ctx->work = 0; return am_c11_fail(ctx, AM_ERR_FUEL); }"
+        "    ctx->work -= units; return AM_OK;"
+        "}"
+        "static inline int am_c11_charge_fuel(AmExecCtx *ctx, int64_t units) {"
+        "    if (ctx->fuel <= units) { ctx->fuel = 0; return am_c11_fail(ctx, AM_ERR_FUEL); }"
+        "    ctx->fuel -= units; return AM_OK;"
+        "}"
+        "static inline int am_c11_enter_fn(AmExecCtx *ctx) {"
+        "    if (--ctx->fuel <= 0) { ctx->fuel = 0; return am_c11_fail(ctx, AM_ERR_FUEL); }"
+        "    if (++ctx->depth > AM_MAX_CALL_DEPTH) { ctx->depth -= 1U; return am_c11_fail(ctx, AM_ERR_STACK); }"
+        "    return AM_OK;"
+        "}"
+        "static inline void am_c11_leave_fn(AmExecCtx *ctx) {"
+        "    if (ctx->depth > 0U) ctx->depth -= 1U;"
+        "}"
+        "static inline bool am_c11_val_eq_fast(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {"
+        "    if (((a | b) & UINT64_C(6)) == 0 && ctx->work > 0) {"
+        "        ctx->work -= 1; *err = 0; return a == b;"
+        "    }"
+        "    return am_rt_val_eq(ctx, a, b, err);"
+        "}"
+        "")))
 
-  ;; Emit a freestanding C11 translation unit for the given MirMod + sym-prefix.
-
+  ;; Emit forward declarations in MIR order.
   (def emit-forward-decls ((fns (list fe/MirFn)) (sym-prefix str)
                             (acc (list str))) -> (list str)
     (if (null fns)

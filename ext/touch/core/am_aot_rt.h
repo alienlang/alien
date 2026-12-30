@@ -183,6 +183,20 @@ typedef struct {
 
 typedef struct AmApp AmApp;
 typedef struct AmExecCtx AmExecCtx;
+#define AM_CTX_MAX_SPACES 8U
+
+struct AmExecCtx {
+    AmApp         *app;
+    AmArena       *arena;                       /* allocation target */
+    const AmArena *spaces[AM_CTX_MAX_SPACES];   /* dereferenceable spaces */
+    uint32_t       nspaces;
+    uint32_t       depth;
+    int64_t        fuel;                        /* remaining instr/ticks */
+    int64_t        work;                        /* remaining work units */
+    uint32_t       cap_mask;                    /* module capability mask */
+    int            trap;                        /* first sticky error */
+    void          *code_slot;                   /* cached active AmCodeSlot* */
+};
 
 typedef struct {
     uint8_t  kind;       /* AM_EV_TIMER or AM_EV_EFFECT_RESULT */
@@ -291,7 +305,7 @@ AmVal am_rt_mk_effect(AmExecCtx *ctx, int64_t kind, AmVal payload_str, int *err)
 bool  am_rt_val_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err);
 
-/* C runtime adapter declarations, not used by emitted C11. */
+/* C adapters; emitted C11 meters context fields inline. */
 int   am_rt_enter_fn(AmExecCtx *ctx);
 AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
 /* The remaining adapter definitions require prototypes even without C callers. */

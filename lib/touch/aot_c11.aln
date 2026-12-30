@@ -94,13 +94,13 @@
   (def- def-call ((st ce/EmitSt) (ty str) (f str) (args str)) -> ce/LowRes
     (call-tmp st (ce/emitst-stmts st) (ce/emitst-next-tmp st) ty f args))
 
-  ;; Record trap `code` and leave when the C condition holds.
+  ;; Record the first sticky trap, returning this operation's code through the common exit.
   (def- trap-if ((st ce/EmitSt) (c str) (code str)) -> ce/EmitSt
-    (put st "if (" c (cat ") { rc = am_ctx_fail(ctx, " code "); goto fail; }")))
+    (put st "if (" c (cat ") { rc = am_c11_fail(ctx, " code "); goto fail; }")))
 
-  ;; Charge `units` of work, leaving with AM_ERR_FUEL exactly where the VM does.
+  ;; Charge VM work inline; exact-budget comparisons succeed and underflow traps.
   (def- charge-work ((st ce/EmitSt) (units str)) -> ce/EmitSt
-    (put st "if ((rc = am_ctx_charge_work(ctx, " units ")) != 0) goto fail;"))
+    (put st "if ((rc = am_c11_charge_work(ctx, " units ")) != 0) goto fail;"))
 
   ;; Join the reversed list xs with ", " in front of the fragments acc.
   (def- commas ((xs (list str)) (acc (list str))) -> str
@@ -118,7 +118,7 @@
     (let-low st ex r (def-tmp st "AmVal " (cat "am_val_from_bool(" ex ")"))))
 
   ;; Box a raw I_MOB expression as a fixnum: the low 61 bits of x above a zero tag.
-  (def- box-int ((x str)) -> str (cat "(am_i64_to_u64(" x ") << 3)"))
+  (def- box-int ((x str)) -> str (cat "(am_c11_i64_to_u64(" x ") << 3)"))
 
   ;; True iff C expression x is a raw int64_t, a literal of ce/ci64 or an `__iN` temp, rather than an AmVal.
   (def- raw-int? ((x str)) -> bool
@@ -257,7 +257,7 @@
 
   ;; Combine two's complement operand bits; I_MOB is closed under & | ^.
   (def- emit-bit-op ((bop str) (an str) (bn str) (st ce/EmitSt)) -> ce/LowRes
-    (def-tmp st "int64_t " (cat "am_u64_to_i64(am_i64_to_u64(" an ")" bop "am_i64_to_u64(" bn "))")))
+    (def-tmp st "int64_t " (cat "am_u64_to_i64(am_c11_i64_to_u64(" an ")" bop "am_c11_i64_to_u64(" bn "))")))
 
   ;; Call an am_mob_* helper that returns its own trap code.
   (def- emit-rc-op ((f str) (an str) (bn str) (st ce/EmitSt)) -> ce/LowRes
@@ -267,11 +267,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Condition lowering: C boolean expressions
   ;; ---------------------------------------------------------------------------
-
-  ;; True iff AmVal expression x is an immediate, neither a parameter nor a temp, so am_rt_val_eq
-  ;; reduces to one work unit and a word compare.
-  (def- immediate? ((x str)) -> bool
-    (let ((b (byte x 0))) (not (or (= b 95) (= b 118)))))
 
   ;; True iff op is a tag predicate, which costs no work and cannot trap.
   (def- pred-op? ((op str)) -> bool
@@ -314,17 +309,20 @@
   (def- lower-truthy ((e fe/MirExpr) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (let-low st1 ex (lower-expr e env st nil) (ce/LowOk st1 (cat "am_val_truthy(" ex ")"))))
 
-  ;; Lower polymorphic `=`; an immediate operand makes it one work unit and a word compare.
+  ;; Literals force word equality; dynamic values use the inline fast path before deep equality.
   (def- lower-eq ((lhs fe/MirExpr) (rhs fe/MirExpr) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (let-low st1 l (lower-expr lhs env st nil)
       (let-low st2 r (lower-expr rhs env st1 nil)
         (if (or (immediate? r) (immediate? l))
           (ce/LowOk (charge-work st2 "1") (cmp-text l "==" r))
-          (def-call st2 "bool " "am_rt_val_eq(ctx, " (cat l ", " r))))))
+          (def-call st2 "bool " "am_c11_val_eq_fast(ctx, " (cat l ", " r))))))
 
-  ;; Lower MEStructPred like the VM: a non-struct is false at no cost, while a
-  ;; struct pays CMP_EQ's work unit before its exact type_tag (cid >= 0) or
-  ;; type_id (cid < 0) is compared, trapping FUEL where the VM does.
+  ;; Literal expressions cannot name heap values; parameters and temporaries can.
+  (def- immediate? ((x str)) -> bool
+    (let ((b (byte x 0))) (not (or (= b 95) (= b 118)))))
+
+  ;; Lower MEStructPred like the VM: non-structs cost nothing, while comparing a struct's
+  ;; full tag (cid >= 0) or its type ID (cid < 0) costs one work unit.
   (def- lower-struct-pred ((obj fe/MirExpr) (tidx i64) (cid i64)
                            (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (let-low st1 ox (lower-expr obj env st nil)
@@ -455,14 +453,13 @@
         (let-low st3 _ (lower-into tn te env (open-if st2 t c) in-tail)
           (lower-else nil tn ee env st3 in-tail)))))
 
-  ;; Emit `int hk = test1 ? 1 : test2 ? 2 : ... : n+1;` and charge the work units the VM spends on the
-  ;; tests it runs up to and including the hit; one charge of k units traps exactly like k charges of one.
+  ;; Pure word/tag tests have no effects: charge exactly the comparisons through the first hit, or all on miss.
   (def- emit-hit ((tests (list str)) (st ce/EmitSt)) -> ce/LowRes
     (let ((n (len tests)))
       (let-low st1 hk (def-tmp st "int " (hit-expr tests 1 nil))
         (ce/LowOk (charge-work st1 (if (= n 1) "1" (cat hk " - (" hk " > " (ce/d n) ")"))) hk))))
 
-  ;; Join the tests of emit-hit into one first-match conditional expression.
+  ;; Join the tests into a first-match conditional expression.
   (def- hit-expr ((tests (list str)) (i i64) (acc (list str))) -> str
     (if (null tests)
       (bytes-concat (reverse (cons (ce/d i) acc)))
@@ -700,7 +697,7 @@
        (if loop?
          (let* ((pnames (param-cnames env (- (len env) (len args)) nil))
                 (staged (stage-self-tail-args (reverse (cdr pr)) pnames pnames (car pr) nil))
-                (st1 (put (car staged) "if ((rc = am_aot_charge_fuel(ctx, " "1" ")) != 0) goto fail;")))
+                (st1 (put (car staged) "if ((rc = am_c11_charge_fuel(ctx, 1)) != 0) goto fail;" "" "")))
            (ce/LowOk (put (rebind-self-tail-params (cdr staged) pnames st1) "continue;" "" "") "AM_NIL"))
          (let-low st1 tn (def-tmp (car pr) "AmVal " "AM_NIL")
            (ce/LowOk (put st1 (cat "if ((rc = " (ce/emitst-sym-prefix st1) "_fn_" (ce/d fn-idx) "(ctx, ")
@@ -756,7 +753,8 @@
            (env (ce/init-env params 0 nil))
            (loop? (ce/expr-has-self-tail? body))
            (head (cat "\n" (sub decl 0 (- (len decl) 1)) " {\n    /* " (ce/c-comment-text (fe/mirfn-name f)) "/" (ce/d (len params))
-                      " */\n    int rc = am_aot_enter_fn(ctx);\n    if (rc != 0) return rc;\n    int err = 0; (void)err;"))
+                      " */\n    int rc = am_c11_enter_fn(ctx);\n    if (rc != 0) return rc;\n    int err = 0; (void)err;"
+                      "\n    (void)am_c11_charge_work; (void)am_c11_charge_fuel; (void)am_c11_val_eq_fast; (void)am_c11_i64_to_u64;"))
            (stmts (void-params env (list head)))
            (st1 (with-stmts st (if loop? (cons "\n    for (;;) {" stmts) stmts) 0 (if loop? 2 1))))
       (if (> (ce/expr-max-depth body) 32)
@@ -765,7 +763,7 @@
           ((ce/LowErr c m) (ce/LowErr c (cat (fe/mirfn-name f) ": " m)))
           ((ce/LowOk st2 ex)
            (let* ((nl (if loop? "\n        " "\n    "))
-                  (end (cat nl "if ((rc = ctx->trap) != 0) goto fail;" nl "*out = " ex ";" nl "fail: am_aot_leave_fn(ctx);"
+                  (end (cat nl "if ((rc = ctx->trap) != 0) goto fail;" nl "*out = " ex ";" nl "fail: am_c11_leave_fn(ctx);"
                             nl "return rc;" (if loop? "\n    }\n}\n" "\n}\n"))))
              (ce/LowOk (with-stmts st2 (cons (bytes-concat (reverse (cons end (ce/emitst-stmts st2)))) (ce/emitst-stmts st)) 0 0)
                        "")))))))
@@ -802,7 +800,6 @@
                            "/* Auto-generated freestanding ISO C11 AOT module (touch aot_c11.aln). */"
                            "/* Do not edit: regenerate from source .aln via aot-emit-c11. */"
                            "#include \"am_aot_rt.h\""
-                           "#include \"am_arena.h\""
                            "")
                          (ce/emit-metering-helpers fns)
                          (cons (cat "/* Forward declarations for " (ce/d (len fns)) " user functions. */") decls)

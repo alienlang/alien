@@ -114,21 +114,6 @@ static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_ta
 /* Execution context and provenance-checked AmVal access                     */
 /* ========================================================================= */
 
-#define AM_CTX_MAX_SPACES 8U
-
-struct AmExecCtx {
-    AmApp         *app;
-    AmArena       *arena;                       /* allocation target */
-    const AmArena *spaces[AM_CTX_MAX_SPACES];   /* dereferenceable spaces */
-    uint32_t       nspaces;
-    uint32_t       depth;
-    int64_t        fuel;                        /* remaining instr/ticks */
-    int64_t        work;                        /* remaining work units */
-    uint32_t       cap_mask;                    /* module capability mask */
-    int            trap;                        /* first sticky error */
-    void          *code_slot;                   /* cached active AmCodeSlot* */
-};
-
 static inline int am_ctx_fail(AmExecCtx *ctx, int err) {
     if (ctx != NULL && ctx->trap == 0) ctx->trap = err;
     return err;

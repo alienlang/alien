@@ -214,7 +214,7 @@
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 28))
         ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
-        (t (nth bits '((48 343 56 59) (44 333 54 41) (48 343 56 50) (44 333 54 40))))))
+        (t (nth bits '((48 343 56 84) (44 333 54 66) (48 343 56 75) (44 333 54 65))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
