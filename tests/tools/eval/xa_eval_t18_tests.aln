@@ -10,7 +10,8 @@
        (xae-test-t18-typed-matches)
        (xae-test-t18-binding-forms)
        (xae-test-t18-diagnostics-a)
-       (xae-test-t18-diagnostics-b)))
+       (xae-test-t18-diagnostics-b)
+       (xae-test-t18-scope-capture)))
 
 ;; Suite 20 part 1: all Contract Section 7 worked examples (exact values and Match failure cases).
 (def xae-test-t18-contract-examples () (!io !fs !net !exec !actors !jit !try)
@@ -447,3 +448,61 @@
       "(def f (e) (when-match x e))"
       "when-match: expected (when-match pattern expr body ...)"
       (xae-make-env))))
+
+;; Suite 20 part 8: the shared scope scanner behind the trait-capture check reads binding forms,
+;; record defaults and `recv-match` timeouts the way the compiler does. A call the scanner misses
+;; lets a module definition capture a trait method silently, and a binder it doesn't recognize
+;; rejects a program the compiler accepts, so the cases come in both directions.
+(def xae-test-t18-scope-capture () (!io !fs !net !exec !actors !jit !try)
+  (let ((tr "(trait (S b) (helper ((x b)) -> i64)) ")
+        (cap "Trait error: method helper of trait s collides with the definition of helper in module m"))
+    (and
+      (xae-assert-err-msg "t18-scope-recv-timeout-capture"
+        (cat tr "(module m (export f) (def helper () -> i64 5)"
+             " (def f () !actors (recv-match (_ 1) ((:after (helper)) 0)))) 1")
+        cap
+        (xae-make-env))
+      (xae-assert-err-msg "t18-scope-record-default-capture"
+        (cat tr "(module m (export f) (def helper () -> i64 5)"
+             " (def f (r) (match r ((record (:a :opt x (helper)) &open) x) (_ 0)))) 1")
+        cap
+        (xae-make-env))
+      (xae-assert-err-msg "t18-scope-quoted-pattern-capture"
+        (cat tr "(module m (export f) (def helper () -> i64 5)"
+             " (def f (r) (match r ((list 'helper) (helper)) (_ 0)))) 1")
+        cap
+        (xae-make-env))
+      (xae-assert-err-msg "t18-scope-if-some-else-capture"
+        (cat tr "(module m (export f) (def helper () -> i64 5)"
+             " (def f (g) (if-some (helper g) 1 (helper)))) 1")
+        cap
+        (xae-make-env))
+      ;; The shadow direction is checked on the scanner itself, because that's the shared code
+      ;; both tools rely on and it keeps the cases free of unrelated trait resolution. Each body
+      ;; calls `helper` once, and only the free calls may appear in the result.
+      (xae-assert-ok "t18-scope-binders-and-free-calls"
+        (xae-t18-scope-helper-uses
+          (list
+            '((def f () (recv-match ((Mk helper) (helper 1)) ((:after 1) 0))))
+            '((def f (r) (if-match (Mk helper) r (helper 1) 0)))
+            '((def f (r) (when-match (Mk helper) r (helper 1))))
+            '((def f (g) (if-some (helper g) (helper 1) 0)))
+            '((def f (g) (when-some ((x g) (helper x)) (helper 1))))
+            '((def f (r) (match r ((record (:helper) &open) (helper 1)) (_ 0))))
+            '((def f (r) (match r ((: helper any) (helper 1)) (_ 0))))
+            '((def f () (recv-match (_ 1) ((:after (helper)) 0))))
+            '((def f (r) (match r ((record (:a :opt x (helper)) &open) x) (_ 0))))
+            '((def f (r) (match r ((list (record (:a :opt x (helper)) &open)) x) (_ 0))))
+            '((def f (r) (match r ((list (quote helper)) (helper)) (_ 0))))
+            '((def f (g) (if-some (helper g) 1 (helper))))
+            '((def f (r) (if-match (Mk helper) r 1 (helper))))
+            '((def f (g) (if-some ((x g) (y (helper x))) y 0)))
+            '((def f (p) (call-c-fn (c-fn (i64) -> i64) (helper p))))) nil)
+        (list nil nil nil nil nil nil nil t t t t t t t t)))))
+
+;; For each module body, whether the shared scope scanner counts a free call of `helper`.
+(def- xae-t18-scope-helper-uses (bodies acc)
+  (if (null bodies)
+    (reverse acc)
+    (xae-t18-scope-helper-uses (cdr bodies)
+      (cons (has (xasc-mod-body-uses (car bodies) (map)) "helper") acc))))

@@ -63,25 +63,175 @@
     stk
     (xasc-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
 
-;; Pushes each clause body of a `match` (`patp`: under the pattern's variables, never its constructor head) or of a
-;; `case` (its keys are data, and bind nothing).
-(def xasc-uses-clauses (cs (bnd (map str bool)) (patp bool) (stk (list any))) -> (list any)
+;; Length of a proper list, or -1 when it ends in a dotted tail.
+(def- xasc-proper-len-loop (xs (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((pairp xs) (xasc-proper-len-loop (cdr xs) (fx+ n 1)))
+    (t -1)))
+
+;; Pushes every element of `xs`, a dotted tail included, onto a pattern worklist.
+(def- xasc-pat-push-any (xs (stk (list any))) -> (list any)
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xasc-pat-push-any (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; Whether every byte of a record key from `i` is printable and not a reader delimiter, which is
+;; what lets the key survive a round trip through the printer.
+(def- xasc-rec-key-ok-p ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let ((c (at s i)))
+      (and (fx> c 32) (fx< c 127) (not (fx= c 40)) (not (fx= c 41)) (not (fx= c 124))
+           (not (fx= c 34)) (not (fx= c 39)) (not (fx= c 59)) (not (fx= c 96)) (not (fx= c 92))
+           (xasc-rec-key-ok-p s (fx+ i 1))))))
+
+;; Print name of a keyword symbol usable as a record key (`:host`), else nil.
+(def- xasc-rec-kw-name (x) -> any
+  (if (and (symbolp x) (not (null x)) (not (eq x t)))
+    (let ((s (str x)))
+      (if (and (fx>= (len s) 2) (fx= (at s 0) 58) (xasc-rec-key-ok-p s 1)) s nil))
+    nil))
+
+;; Queues the sub-patterns of record field items `fs` and adds their pun binders to `bnd`,
+;; returning `(stk . bnd)`. A malformed item binds nothing rather than throwing, because the
+;; scanner also runs over code the checker hasn't accepted yet.
+(def- xasc-pat-rec-fields (fs (stk (list any)) (bnd (map str bool))) -> any
+  (if (not (pairp fs))
+    (cons stk bnd)
+    (let* ((it (car fs))
+           (n (if (pairp it) (xasc-proper-len-loop it 0) -1)))
+      (cond
+        ((fx= n 1)
+         (let ((ks (xasc-rec-kw-name (car it))))
+           (if (null ks)
+             (xasc-pat-rec-fields (cdr fs) stk bnd)
+             (let ((nm (string-downcase (sub ks 1 (len ks)))))
+               (xasc-pat-rec-fields (cdr fs) stk
+                 (if (or (equal nm "_") (equal nm "nil") (equal nm "t")) bnd (put bnd nm t)))))))
+        ((fx= n 2) (xasc-pat-rec-fields (cdr fs) (cons (nth 1 it) stk) bnd))
+        ((or (fx= n 3) (fx= n 4)) (xasc-pat-rec-fields (cdr fs) (cons (nth 2 it) stk) bnd))
+        (t (xasc-pat-rec-fields (cdr fs) stk bnd))))))
+
+;; Binder names of the patterns on `stk`, added to `bnd` under an explicit stack. Constructor
+;; heads name variants at every depth, quoted data and the type of a `(: p T)` pattern bind
+;; nothing, and a record contributes its puns and sub-patterns but never its keys or defaults.
+(def- xasc-pat-bind-loop ((stk (list any)) (bnd (map str bool))) -> (map str bool)
+  (if (null stk)
+    bnd
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null p) (eq p t) (numberp p) (stringp p)) (xasc-pat-bind-loop rem bnd))
+        ((symbolp p)
+         (let ((sn (string-downcase (str p))))
+           (xasc-pat-bind-loop rem
+             (if (or (equal sn "_") (equal sn "nil") (equal sn "t")) bnd (put bnd sn t)))))
+        ((pairp p)
+         (let ((hn (xasc-form-head p)))
+           (cond
+             ((xasc-head2-p hn "quote" "__xa_vec_lit") (xasc-pat-bind-loop rem bnd))
+             ((equal hn ":")
+              (xasc-pat-bind-loop (if (pairp (cdr p)) (cons (nth 1 p) rem) rem) bnd))
+             ((equal hn "record")
+              (let ((pr (xasc-pat-rec-fields (cdr p) rem bnd)))
+                (xasc-pat-bind-loop (car pr) (cdr pr))))
+             (t (xasc-pat-bind-loop (xasc-pat-push-any (cdr p) rem) bnd)))))
+        (t (xasc-pat-bind-loop rem bnd))))))
+
+;; Binder names of one clause pattern, where a bare `else` is a catch-all that binds nothing.
+(def- xasc-clause-pat-bind (pat (bnd (map str bool))) -> (map str bool)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    bnd
+    (xasc-pat-bind-loop (list pat) bnd)))
+
+;; Pushes `xs` as `(item . fieldp)` frames, so the default walk can tell a record field from
+;; the sub-pattern inside it.
+(def- xasc-pat-push-frames (xs (fieldp bool) (stk (list any))) -> (list any)
+  (if (not (pairp xs))
+    stk
+    (xasc-pat-push-frames (cdr xs) fieldp (cons (cons (car xs) fieldp) stk))))
+
+;; Record field defaults under the pattern frames on `stk`, collected into `acc`. Only a
+;; four-element field carries one, and quoted data and type positions hold no defaults.
+(def- xasc-pat-dflts-loop ((stk (list any)) (acc (list any))) -> (list any)
+  (if (null stk)
+    acc
+    (let* ((top (car stk))
+           (rem (cdr stk))
+           (p (car top)))
+      (if (cdr top)
+        (let ((n (if (pairp p) (xasc-proper-len-loop p 0) -1)))
+          (cond
+            ((fx= n 4) (xasc-pat-dflts-loop rem (cons (nth 3 p) acc)))
+            ((fx= n 3) (xasc-pat-dflts-loop (cons (cons (nth 2 p) nil) rem) acc))
+            ((fx= n 2) (xasc-pat-dflts-loop (cons (cons (nth 1 p) nil) rem) acc))
+            (t (xasc-pat-dflts-loop rem acc))))
+        (let ((hn (xasc-form-head p)))
+          (cond
+            ((or (equal hn "") (xasc-head2-p hn "quote" "__xa_vec_lit") (fx< (xasc-proper-len-loop p 0) 0))
+             (xasc-pat-dflts-loop rem acc))
+            ((equal hn ":")
+             (xasc-pat-dflts-loop
+               (if (fx= (xasc-proper-len-loop p 0) 3) (cons (cons (nth 1 p) nil) rem) rem) acc))
+            ((equal hn "record") (xasc-pat-dflts-loop (xasc-pat-push-frames (cdr p) t rem) acc))
+            (t (xasc-pat-dflts-loop (xasc-pat-push-frames (cdr p) nil rem) acc))))))))
+
+;; Default expressions of a pattern's record fields. Each one is ordinary code in the scope
+;; enclosing the match, unlike the keys and types around it.
+(def- xasc-pat-dflt-exprs (p) -> (list any)
+  (xasc-pat-dflts-loop (list (cons p nil)) nil))
+
+;; Pushes each clause body of a `match`, `recv-match` or `case`. A pattern's variables cover its
+;; own body, while a record default and a `(:after ms)` timeout run in the enclosing scope, so
+;; neither sees them. Case keys are data and bind nothing.
+(def xasc-uses-clauses (cs (bnd (map str bool)) (patp bool) (isrecv bool) (stk (list any))) -> (list any)
   (if (not (pairp cs))
     stk
-    (xasc-uses-clauses (cdr cs) bnd patp
+    (xasc-uses-clauses (cdr cs) bnd patp isrecv
       (let ((c (car cs)))
-        (if (not (pairp c))
-          stk
-          (xasc-uses-push (xasc-list-tail c 1)
-            (if patp (xasc-sym-set-loop (xasc-pat-vars (car c)) bnd) bnd)
-            stk))))))
+        (cond
+          ((not (pairp c)) stk)
+          ((and isrecv (pairp (car c)) (symbolp (car (car c)))
+                (equal (string-downcase (str (car (car c)))) ":after") (pairp (cdr (car c))))
+           (xasc-uses-push (xasc-list-tail c 1) bnd (cons (cons (nth 1 (car c)) bnd) stk)))
+          (t
+           (xasc-uses-push (xasc-list-tail c 1)
+             (if patp (xasc-clause-pat-bind (car c) bnd) bnd)
+             (if patp (xasc-uses-push (xasc-pat-dflt-exprs (car c)) bnd stk) stk))))))))
 
-;; The variable positions of a match pattern: every element but a constructor head, which names a data variant.
-(def xasc-pat-vars (p) -> any
-  (if (and (pairp p) (symbolp (car p)) (not (null (car p)))) (xasc-list-tail p 1) (list p)))
+;; Pushes the branches of an `if-` or `when-` binding form: the then branch or body sees the
+;; new binders in `nb`, while an else branch runs in the enclosing scope `bnd`.
+(def- xasc-uses-branches ((is-if bool) rest (nb (map str bool)) (bnd (map str bool)) (rem (list any))) -> (list any)
+  (if is-if
+    (let ((s1 (if (and (pairp rest) (pairp (cdr rest))) (cons (cons (nth 1 rest) bnd) rem) rem)))
+      (if (pairp rest) (cons (cons (car rest) nb) s1) s1))
+    (xasc-uses-push rest nb rem)))
+
+;; Pushes `if-some` and `when-some`. Their binders are sequential, so a later initializer sees
+;; the earlier names, and an `if-some` else branch sees none of them.
+(def- xasc-uses-some (x (hn str) (bnd (map str bool)) (rem (list any))) -> (list any)
+  (let* ((spec (xasc-list-nth x 1))
+         (bs (if (and (pairp spec) (symbolp (car spec))) (list spec) spec))
+         (nb (xasc-bind-names bs bnd))
+         (rest (xasc-list-tail x 2))
+         (s0 (xasc-uses-branches (equal hn "if-some") rest nb bnd rem)))
+    (xasc-uses-let-inits bs t bnd s0)))
+
+;; Pushes `if-match` and `when-match`: the scrutinee and any record defaults run in the
+;; enclosing scope, the pattern's variables cover the then branch or body, and an else
+;; branch sees none of them.
+(def- xasc-uses-ifmatch (x (hn str) (bnd (map str bool)) (rem (list any))) -> (list any)
+  (let* ((pat (xasc-list-nth x 1))
+         (rest (xasc-list-tail x 3))
+         (nb (xasc-pat-bind-loop (list pat) bnd))
+         (s0 (xasc-uses-branches (equal hn "if-match") rest nb bnd rem)))
+    (cons (cons (xasc-list-nth x 2) bnd) (xasc-uses-push (xasc-pat-dflt-exprs pat) bnd s0))))
 
 ;; Lowercase names called in head position, as the compiler's `xa-mod-uses-loop` collects them: lexically bound names
-;; (parameters, `let` / `bind` / `lambda` / `match` binders) and quoted data never count, while threading steps and
+;; (parameters, `let` / `bind` / `lambda` / `match` / `if-some` / `if-match` binders) and quoted data never count,
+;; while threading steps, record defaults, `recv-match` timeouts and
 ;; the unquoted parts of a quasiquote template do.
 (def xasc-uses-loop ((stk (list any)) (acc (map str bool))) -> (map str bool)
   (if (null stk)
@@ -103,16 +253,23 @@
              (xasc-sym-set-loop (list (xasc-list-nth x 1)) bnd)
              (if (equal hn "lambda") rem (xasc-uses-push (list (xasc-list-nth x 2)) bnd rem)))
            acc))
-        ((xasc-head2-p hn "match" "recv-match")
+        ((equal hn "match")
          (xasc-uses-loop
-           (xasc-uses-clauses (xasc-list-tail x 2) bnd t (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
+           (xasc-uses-clauses (xasc-list-tail x 2) bnd t nil (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
            acc))
+        ;; A `recv-match` holds clauses where a `match` holds its scrutinee, so it starts one
+        ;; element earlier and its timeouts are code in the enclosing scope.
+        ((equal hn "recv-match")
+         (xasc-uses-loop (xasc-uses-clauses (xasc-list-tail x 1) bnd t t rem) acc))
+        ((xasc-head2-p hn "if-some" "when-some") (xasc-uses-loop (xasc-uses-some x hn bnd rem) acc))
+        ((xasc-head2-p hn "if-match" "when-match") (xasc-uses-loop (xasc-uses-ifmatch x hn bnd rem) acc))
         ((equal hn "case")
          (xasc-uses-loop
-           (xasc-uses-clauses (xasc-list-tail x 2) bnd nil (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
+           (xasc-uses-clauses (xasc-list-tail x 2) bnd nil nil (xasc-uses-push (list (xasc-list-nth x 1)) bnd rem))
            acc))
         ((equal hn "cond") (xasc-uses-loop (xasc-uses-cond-clauses (xasc-list-tail x 1) bnd rem) acc))
         ((xasc-head2-p hn "->>" "->") (xasc-uses-loop (xasc-uses-steps (xasc-list-tail x 1) bnd rem) acc))
+        ((equal hn "call-c-fn") (xasc-uses-loop (xasc-uses-push (xasc-list-tail x 2) bnd rem) acc))
         (t
          (let* ((h (car x))
                 (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
