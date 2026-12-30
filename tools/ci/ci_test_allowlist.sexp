@@ -30,4 +30,5 @@
     (target "test-media" subset-covered-by:test-lib "Default fast tier partitioned exactly by the media_suites_a, media_wasm_a, media_suites_b, media_wasm_b and media_sdk sections of sharded make test-lib, each under ALIEN_STRICT_CI=1, which requires both pinned wasm runtimes; run_pkg_test.aln fails every dispatch if that mapping drops a part, and MEDIA_TIER=full stays a local target")
     (target "test-mvc-fast" subset-covered-by:test-mvc "Fast -O2 subset of full make test-mvc invoked in CI")
     (target "test-ml-w6" subset-covered-by:test-ml-cpu "Vision benchmark CLI suite run as a prerequisite of make test-ml-cpu in CI")
+    (target "test-quick-without-db" subset-covered-by:test-quick "The same recipe as make test-quick without the AlienDB runner")
     (target "test-touch-kit" subset-covered-by:test-touch "Directly invoked as a sub-step of make test-touch in CI")))

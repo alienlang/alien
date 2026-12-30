@@ -4,7 +4,7 @@
 ;;; `--network=none` container (loopback 127.0.0.1 only, zero external network/DNS dependencies).
 ;;; Covers core compiler/runtime self-tests, core libraries, the C++20 renderer, AlienDB (full runner), AlienDW,
 ;;; AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet.
-;;; Usage: build/alien-run --lib-dir lib tests/run_quick_tests.aln [--jobs N]
+;;; Usage: build/alien-run --lib-dir lib tests/run_quick_tests.aln [--jobs N] [--skip-db-suite]
 
 (import cli :as cli)
 (import sh :as sh)
@@ -19,6 +19,7 @@
 ;; Declare CLI options for the offline quick suite runner.
 (def- quick-options ()
   (list (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16; default 4 for bounded RAM)")
+        (list "skip-db-suite" 'flag nil nil "Leave the AlienDB runner to make test-db, which CI runs in another job")
         (list "help" 'flag "-h" nil "Show usage")))
 
 ;; Locate the Alien checkout root from candidate directories.
@@ -209,8 +210,15 @@
     (aln-job root alien env "net/run_os_net_v2_transports_test" (list "--acr" "-O1")
              "tests/os/net/run_os_net_v2_transports_test.aln" "main" "[PASS] run_os_net_v2_transports_test:" 120)))
 
-;; Execute all quick-suite jobs plus the full AlienDB runner and return exit code.
-(def- run-quick-suite ((root-in str) (jobs i64)) -> i64 (!io !fs-ro !exec !actors !try)
+;; The full AlienDB runner without its Lean mutants, as the only job of a list.
+(def- db-jobs ((root str) (runner str) (env quick-env) (jobs i64)) -> (list quick-job)
+  (list (vec (vec "db/run_all_db_tests" (list "AlienDB summary:" " passed, 0 failed, "))
+             (list runner "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/db/run_all_db_tests.aln" "--jobs" (str jobs)
+                   "--skip-lean-mutants")
+             env root 180)))
+
+;; Execute all quick-suite jobs, plus the full AlienDB runner unless `skip-db`, and return exit code.
+(def- run-quick-suite ((root-in str) (jobs i64) (skip-db bool)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (root (or (sh/abs-path root-in) root-in))
          (alien (sh/path-join root "build/alien"))
@@ -225,14 +233,12 @@
                         (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")
                         (cons "PATH" (cat (sh/path-join root "build") ":" cur-path))))
              (job-list (quick-jobs root alien runner at-bin env))
-             (expected (fx+ (len job-list) 1))
-             (_ (print (cat "Alien test-quick: running " (str (len job-list)) " cross-pillar suites + AlienDB runner (jobs=" (str jobs) ")")))
+             (db-job (if skip-db nil (db-jobs root runner env jobs)))
+             (expected (fx+ (len job-list) (len db-job)))
+             (_ (print (cat "Alien test-quick: running " (str (len job-list)) " cross-pillar suites" (if skip-db "" " + AlienDB runner") " (jobs=" (str jobs) ")")))
+             (_s (if skip-db (print-err "[NOT RUN HERE] db/run_all_db_tests (--skip-db-suite): make test-db runs the same suites") nil))
              (results (sh/run-parallel jobs job-list))
              (tally1 (report-results results 0 0 0))
-             (db-job (list (vec (vec "db/run_all_db_tests" (list "AlienDB summary:" " passed, 0 failed, "))
-                                (list runner "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/db/run_all_db_tests.aln" "--jobs" (str jobs)
-                                      "--skip-lean-mutants")
-                                env root 180)))
              (db-res (sh/run-parallel 1 db-job))
              (tally2 (report-results db-res (at tally1 0) (at tally1 1) (at tally1 2)))
              (passed (at tally2 0))
@@ -264,7 +270,7 @@
           ((get opts "help")
            (print (cli/format-usage "run_quick_tests.aln" "Offline-safe bounded-RAM quick test suite" specs)) 0)
           ((or (fx< jobs 1) (fx> jobs 16))
-           (print-err "Usage: run_quick_tests.aln [--jobs N(1..16)]") 2)
+           (print-err "Usage: run_quick_tests.aln [--jobs N(1..16)] [--skip-db-suite]") 2)
           ((null root)
            (print-err "[FAIL] test-quick: run from the Alien checkout") 1)
-          (t (run-quick-suite root jobs)))))))
+          (t (run-quick-suite root jobs (get opts "skip-db-suite"))))))))

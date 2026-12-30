@@ -42,7 +42,7 @@
     split-hws strip-unquoted-comment strip-grouped-amp join-mk-cont-loop find-mk-rule-colon mk-directive-line-p mk-define-start-p
     mk-conditional-depth leading-spaces find-yaml-kv-colon yaml-block-scalar-p unquote-yaml-scalar wf-st scan-workflow-yaml
     collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum
-    check-parts-once job-pin-errs whole-job-text
+    check-parts-once job-pin-errs whole-job-text check-shard-form
     ;; For ci_acr_jobs.aln, with some of the above.
     cut-entries number-lines)
 
@@ -2078,7 +2078,7 @@
             errs)))))
 
   ;; Check strict form in O(N) and return its errors and reachable invocation counts.
-  (def- check-shard-form ((yml str)) -> (pair (list str) (map str i64))
+  (def check-shard-form ((yml str)) -> (pair (list str) (map str i64))
     (let* ((lines (number-lines (s/split-char yml 10) 1 nil))
            (tops (cut-entries lines 0 nil nil))
            (errs (check-outside-lines (car tops) nil (check-exclusion-lines lines nil))))
@@ -2087,7 +2087,7 @@
   ;; Accepted SHA-256 digests of the whole job `linux-domain-suites`, comments included. The pre-push gate judges a commit
   ;; with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop the old pin.
   (def- shard-job-pins () -> (list str)
-    (list "acd9ac3df1bfb8cc7bc3520302d6d04ddc82e19fe607d72e94e7d9c06195f1fe"))
+    (list "acd9ac3df1bfb8cc7bc3520302d6d04ddc82e19fe607d72e94e7d9c06195f1fe" "8fb4b6899ed62d0a9ce90391300d93dc9cd96a83b8fc0ef54cf4b7cf23ff9ffe"))
 
   ;; The lines `ls` without their numbers, each ended by a line feed.
   (def- line-texts ((ls (list (pair i64 str))) (sb !strbuf)) -> str

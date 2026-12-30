@@ -1,0 +1,87 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/ci
+;;; tests/tooling/runner/ci_db_once_test.aln -- The rule of tools/ci/ci_required.aln that CI runs the AlienDB suites once and whole
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/ci tests/tooling/runner/ci_db_once_test.aln
+;;; Each case edits the real workflow and asks that rule alone, not the digest of the job, which would report every edit.
+
+(import ci_required :as req)
+(import str :as s)
+
+;; Print the result of one check and return 1 for a failure, else 0.
+(def- check ((what str) (ok bool)) -> i64 !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") what)) (if ok 0 1)))
+
+;; The line of the shard case that runs the command `cmd` of make under the label `label`.
+(def- arm-line ((cmd str) (label str)) -> str (cat "              if ! " cmd "; then FAILED+=(\"" label "\"); fi\n"))
+
+(def- db-line () -> str (arm-line "make test-db DB_TEST_JOBS=4" "test-db"))
+(def- quick-line () -> str (arm-line "make test-quick-without-db QUICK_TEST_JOBS=4" "test-quick"))
+
+;; `txt` with its only `from` replaced by `to`, or "" when it has none or more than one.
+(def- swap ((txt str) (from str) (to str)) -> str
+  (let* ((i (s/index-of txt from)) (e (fx+ i (len from))))
+    (if (or (fx< i 0) (s/contains (sub txt e (len txt)) from)) "" (cat (sub txt 0 i) to (sub txt e (len txt))))))
+
+;; Run `edits` in turn, each a pair (from . to).
+(def- swaps ((txt str) (edits (list (pair str str)))) -> str
+  (if (null edits) txt (swaps (swap txt (car (car edits)) (cdr (car edits))) (cdr edits))))
+
+;; A step that runs the command `cmd`, with the key lines `keys` before its script.
+(def- step ((keys str) (cmd str)) -> str (cat "      - name: Moved\n" keys "        shell: bash\n        run: |\n          set -euo pipefail\n          " cmd "\n"))
+
+;; Edits that move, skip, narrow or mask the run `cmd`, whose line is `line`, each as (label edits). `at-step` starts the sharded step.
+(def- run-rows ((cmd str) (line str) (at-step str)) -> (list any)
+  (let* ((instead (lambda ((label str) (to str)) -> any (list label (list (cons line to)))))
+         (moved (lambda ((label str) (keys str) (c str)) -> any (list label (list (cons line "") (cons at-step (cat (step keys c) at-step))))))
+         (as (lambda ((c str)) -> str (arm-line c "x"))))
+    (list
+      (instead "gone" "") (instead "in a comment" (cat "              # " (s/trim-left line))) (instead "echoed" (cat "              echo \"" cmd "\"\n"))
+      (instead "twice" (cat line line)) (instead "|| echo" (cat "              " cmd " || echo no\n")) (instead "|| true" (as (cat cmd " || true")))
+      (instead "in a condition of the shell" (cat "              if [ \"$GITHUB_EVENT_NAME\" = schedule ]; then\n" line "              fi\n"))
+      (instead "behind if false" (cat "              if false; then\n" line "              fi\n")) (instead "behind exit" (cat "              exit 0\n" line))
+      (instead "behind set +e" (cat "              set +e\n" line)) (instead "in a function" (cat "              f() {\n" line "              }\n"))
+      (instead "make -n" (as (s/replace-all cmd "make " "make -n "))) (instead "MAKEFLAGS in front" (as (cat "MAKEFLAGS=-n " cmd))) (instead "a setting in front" (as (cat "ALIEN_X=1 " cmd)))
+      (instead "exported MAKEFLAGS" (cat "              export MAKEFLAGS=-n\n" line)) (instead "a second setting" (as (cat cmd " DB_TEST_ARGS=x")))
+      (instead "another option in the number of jobs" (as (s/replace-all cmd "=4" "=\"4 --filter pager\""))) (instead "no number of jobs" (as (s/replace-all cmd "=4" "=")))
+      (moved "in a step of its own" "" cmd) (moved "in a step for schedules" "        if: github.event_name == 'schedule'\n" cmd) (moved "in a step after failures" "        if: failure()\n" cmd)
+      (moved "in a step that may fail" "        continue-on-error: true\n" cmd) (moved "in a step with MAKEFLAGS" "        env:\n          MAKEFLAGS: -n\n" cmd)
+      (moved "masked in a step of its own" "" (cat cmd " || echo no")))))
+
+;; Edits of the sharded job or of ci-summary, which concern both runs.
+(def- job-rows ((at-step str)) -> (list any)
+  (let ((job "  linux-domain-suites:\n") (shell "        shell: bash\n"))
+    (list
+      (list "the sharded step only for schedules" (list (cons (cat at-step shell) (cat at-step "        if: github.event_name == 'schedule'\n" shell))))
+      (list "the sharded step may fail" (list (cons (cat at-step shell) (cat at-step "        continue-on-error: true\n" shell))))
+      (list "the sharded step has MAKEFLAGS" (list (cons (cat at-step shell) (cat at-step "        env:\n          MAKEFLAGS: -n\n" shell))))
+      (list "the job only for schedules" (list (cons job (cat job "    if: github.event_name == 'schedule'\n")))) (list "the job never" (list (cons job (cat job "    if: false\n"))))
+      (list "the job may fail" (list (cons job (cat job "    continue-on-error: true\n")))) (list "the job has MAKEFLAGS" (list (cons job (cat job "    env:\n      MAKEFLAGS: -n\n"))))
+      (list "MAKEFLAGS for the whole workflow" (list (cons "\njobs:\n" "\nenv:\n  MAKEFLAGS: -n\n\njobs:\n")))
+      (list "MAKEFLAGS written for later steps" (list (cons at-step (cat (step "" "echo MAKEFLAGS=-n >> \"$GITHUB_ENV\"") at-step))))
+      (list "ci-summary does not read the result" (list (cons "${{ needs.linux-domain-suites.result }}" "success"))))))
+
+;; Number of `rows` whose edits do not apply or that the rule does not report as an error about `tgt`.
+(def- fault-cases ((rows (list any)) (yml str) (tgt str) (fails i64)) -> i64 !io
+  (if (null rows)
+    fails
+    (let* ((bad (swaps yml (nth 1 (car rows)))) (errs (if (equal bad "") nil (req/db-errs bad))))
+      (fault-cases (cdr rows) yml tgt
+        (fx+ fails (check (cat tgt ": " (nth 0 (car rows))) (and (pairp errs) (s/contains (string-join errs "\n") (cat "must run `make " tgt " ")))))))))
+
+;; CLI entrypoint. The workflow either calls test-quick-without-db or does so after one edit.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((txt (read-file ".github/workflows/multi-target.yml")) (db "make test-db DB_TEST_JOBS=4") (quick "make test-quick-without-db QUICK_TEST_JOBS=4")
+         (yml (s/replace-all txt "if ! make test-quick QUICK_TEST_JOBS=4;" (cat "if ! " quick ";")))
+         (step-name "      - name: Run CPU domain suites (shard ${{ matrix.shard }}/14)\n")
+         (off (swap (s/replace-all yml "test-quick-without-db" "test-quick") (db-line) ""))
+         (bad (->> (check "the workflow of this checkout passes" (null (req/db-errs txt)))
+                (fx+ (check "each suite once passes" (null (req/db-errs yml))))
+                (fx+ (check "another number of jobs passes" (null (req/db-errs (swap yml db "make test-db DB_TEST_JOBS=2")))))
+                (fx+ (check "a full make test-quick asks nothing of test-db" (and (not (equal off "")) (null (req/db-errs off)))))
+                (fx+ (check "the runner's own option instead of the target is refused"
+                       (pairp (req/db-errs (s/replace-all off "make test-quick QUICK_TEST_JOBS=4" "build/alien-run --lib-dir lib tests/run_quick_tests.aln --skip-db-suite")))))
+                (fx+ (check "check-ci-coverage uses the rule"
+                       (s/contains (string-join (req/check-required (read-file "Makefile") (swap yml (db-line) "")) "\n") "must run `make test-db ")))))
+         (bad2 (fault-cases (append (run-rows db (db-line) step-name) (job-rows step-name)) yml "test-db" bad))
+         ;; Without its line, no name is left that this rule looks for. Then the allowlist entry of test-quick fails.
+         (bad3 (fault-cases (append (cdr (run-rows quick (quick-line) step-name)) (job-rows step-name)) yml "test-quick-without-db" bad2)))
+    (print (if (fx= bad3 0) "[PASS] ci_db_once_test" (cat "[FAIL] ci_db_once_test: " (str bad3) " failed")))
+    (if (fx= bad3 0) 0 1)))

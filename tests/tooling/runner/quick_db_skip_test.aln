@@ -1,0 +1,108 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/runner/quick_db_skip_test.aln -- Who runs `make test-quick` without the AlienDB suites: test-quick-without-db only
+;;; Usage: build/alien-run --lib-dir lib tests/tooling/runner/quick_db_skip_test.aln
+;;; CI runs the AlienDB suites once, in `make test-db`, so it calls `make test-quick-without-db`. Everybody else gets them, whatever is in
+;;; the environment. This asks make what each target would run, and runs the real runner in a checkout whose tools are stubs that
+;;; note their command and print every text the runner looks for.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print the result of one check and return 1 for a failure, else 0.
+(def- check ((what str) (ok bool)) -> i64 !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") what)) (if ok 0 1)))
+
+;; The string literals of the runner's text parts, split at its quotes, one per line. Its own failure texts are left out.
+(def- literals ((parts (list str)) (inside bool) (acc (list str))) -> str
+  (cond ((null parts) (string-join (reverse acc) "\n"))
+        ((and inside (not (s/contains (car parts) "FAIL]")) (not (s/contains (car parts) "LispError")) (not (s/contains (car parts) "SKIP")))
+         (literals (cdr parts) nil (cons (car parts) acc)))
+        (t (literals (cdr parts) (not inside) acc))))
+
+;; Text of a stub tool in dir: it notes its command in `calls` and prints `said`. The AlienDB runner ends with db-code.
+(def- stub ((dir str) (db-code i64)) -> str
+  (cat "#!/bin/sh\necho \"$*\" >> '" dir "/calls'\ncat '" dir "/said'\ncase \"$*\" in *run_all_db_tests.aln*) exit " (str db-code) ";; esac\n"))
+
+;; Write the stub checkout into dir, with an AlienDB runner that ends with db-code.
+(def- write-checkout ((dir str) (src str) (db-code i64)) -> bool (!io !fs !exec !try)
+  (let ((put-file (lambda ((p str) (txt str)) -> bool (sh/write-atomic (sh/path-join dir p) txt nil))))
+    (and (sh/mkdir-p (sh/path-join dir "build")) (sh/mkdir-p (sh/path-join dir "tests/db"))
+         (put-file "Makefile" "") (put-file "tests/db/run_all_db_tests.aln" "")
+         (put-file "said" (cat (literals (s/split-char src 34) nil nil) "\nSKIPPED-PHASES=0 FAIL=0\nAlienDB summary: 1 passed, 0 failed, 0 skipped\n"))
+         (put-file "build/alien" (stub dir db-code)) (put-file "build/alien-run" (stub dir db-code)) (put-file "build/alien-test" (stub dir db-code))
+         (fx= (at (sh/exec-cmd (list "chmod" "755" (cat dir "/build/alien") (cat dir "/build/alien-run") (cat dir "/build/alien-test")) "") 0) 0))))
+
+;; Exit code, output, error text and noted commands of the real runner with args in the checkout dir.
+(def- run-quick ((root str) (dir str) (args str)) -> (tuple i64 str str (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((_ (sh/write-atomic (cat dir "/calls") "" nil))
+         (r (sh/exec-cmd (list "sh" "-c" (cat "cd '" dir "' && exec '" root "/build/alien-run' --lib-dir '" root "/lib' '" root "/tests/run_quick_tests.aln' --jobs 4 " args)) "")))
+    (vec (at r 0) (at r 1) (at r 2) (s/split-lines (s/trim (read-file (cat dir "/calls")))))))
+
+;; The lines of ls that hold x.
+(def- with-text ((ls (list str)) (x str)) -> (list str)
+  (cond ((null ls) nil) ((s/contains (car ls) x) (cons (car ls) (with-text (cdr ls) x))) (t (with-text (cdr ls) x))))
+
+;; All checks. The two runs must differ in the AlienDB runner and in nothing else.
+(def- cases ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "tests/run_quick_tests.aln")) (db "tests/db/run_all_db_tests.aln")
+         (ok (write-checkout dir src 0))
+         (full (run-quick root dir "")) (less (run-quick root dir "--skip-db-suite"))
+         (n (length (at full 3))) (note "[NOT RUN HERE] db/run_all_db_tests (--skip-db-suite): make test-db")
+         (others (lambda ((ls (list str))) -> (list str) (s/sort-strings (with-text ls "--"))))
+         (ok2 (write-checkout dir src 1))
+         (red (run-quick root dir "")) (red-less (run-quick root dir "--skip-db-suite")))
+    (->> (check "the stub checkout is there" (and ok ok2))
+      (fx+ (check "without the flag every suite passes, the AlienDB runner among them"
+             (and (fx= (at full 0) 0) (fx> n 30) (s/contains (at full 1) "[PASS] db/run_all_db_tests") (s/contains (at full 1) (cat "summary: " (str n) " passed, 0 failed"))
+                  (not (s/contains (at full 2) "NOT RUN HERE")))))
+      (fx+ (check "without the flag the AlienDB runner gets all its suites but the Lean mutants"
+             (equal (with-text (at full 3) db) (list (cat "--lib-dir lib --lib-dir tools/scripts " db " --jobs 4 --skip-lean-mutants")))))
+      (fx+ (check "with it the runner starts all the same suites but that one"
+             (and (fx= (at less 0) 0) (fx= (length (at less 3)) (fx- n 1)) (null (with-text (at less 3) db))
+                  (equal (others (append (with-text (at full 3) db) (at less 3))) (others (at full 3))) (s/contains (at less 1) (cat "summary: " (str (fx- n 1)) " passed, 0 failed")))))
+      (fx+ (check "with it the runner says who runs them" (and (s/contains (at less 2) note) (not (s/contains (at less 1) "+ AlienDB runner")))))
+      (fx+ (check "a red AlienDB runner fails the run without the flag only" (and (fx= (at red 0) 1) (fx= (at red-less 0) 0)))))))
+
+;; Exit code, output and error text of cmd for `sh`. The make around this test hands nothing on.
+(def- run-make ((cmd str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (list "sh" "-c" (cat "unset MAKEFLAGS MFLAGS MAKELEVEL MAKEOVERRIDES GNUMAKEFLAGS QUICK_TEST_JOBS; " cmd)) ""))
+
+;; What `sh` does with cmd, which starts one make, in the root of the checkout: its exit code and the end of its lines that start
+;; the runner, from `--jobs` on.
+(def- plan ((cmd str)) -> (pair i64 (list str)) (!fs-ro !exec)
+  (let ((r (run-make cmd)) (mark "tests/run_quick_tests.aln "))
+    (cons (at r 0) (plan-ends (with-text (s/split-lines (at r 1)) mark) mark nil))))
+(def- plan-ends ((ls (list str)) (mark str) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (plan-ends (cdr ls) mark (cons (sub (car ls) (fx+ (s/index-of (car ls) mark) (len mark)) (len (car ls))) acc))))
+
+;; Number of cmds for which make does not plan the runner once with the arguments want, or for want "" does not stop with an error.
+(def- plan-cases ((cmds (list str)) (want str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null cmds) fails
+    (let ((p (plan (car cmds))))
+      (plan-cases (cdr cmds) want
+        (fx+ fails (check (cat (if (equal want "") "refused: " (cat want ": ")) (car cmds))
+                     (if (equal want "") (and (fx> (car p) 0) (null (cdr p))) (and (fx= (car p) 0) (equal (cdr p) (list want))))))))))
+
+;; Neither the environment nor a make around it takes the AlienDB suites from `make test-quick`. outer is a makefile that calls it.
+(def- make-cases ((outer str)) -> i64 (!io !fs-ro !exec)
+  (let ((skip "--skip-db-suite"))
+    (->> (check "a target in MAKEFLAGS, which some versions of make take, runs beside test-quick and not in its place"
+           (pairp (member "--jobs 4" (cdr (plan "MAKEFLAGS='-- test-quick-without-db' make -n test-quick")))))
+      (plan-cases (list "make -n test-quick" (cat "QUICK_TEST_ARGS=" skip " make -n test-quick") (cat "QUICK_TEST_ARGS=" skip " MAKEFLAGS=-e make -n test-quick")
+                       (cat "MAKEFLAGS='-- QUICK_TEST_ARGS=" skip "' make -n test-quick") (cat "make -n test-quick QUICK_TEST_ARGS=" skip)
+                       "MAKEFLAGS='-- @=test-quick-without-db' make -e -n test-quick" "MAKECMDGOALS=test-quick-without-db make -e -n test-quick"
+                       "MAKEFLAGS='-- MAKECMDGOALS=test-quick-without-db' make -n test-quick" (cat "make -n -f '" outer "' x QUICK_TEST_ARGS=" skip)) "--jobs 4")
+      (plan-cases (list "make -n test-quick-without-db") "--jobs 4 --skip-db-suite")
+      (fx+ (check "the two targets do the same but for that option"
+             (equal (s/replace-all (at (run-make "make -n test-quick-without-db") 1) (cat " " skip) "") (at (run-make "make -n test-quick") 1)))) (plan-cases (list "QUICK_TEST_JOBS=16 make -n test-quick") "--jobs 16")
+      (plan-cases (list (cat "QUICK_TEST_JOBS='4 " skip "' make -n test-quick") (cat "make -n test-quick QUICK_TEST_JOBS='4 " skip "'") (cat "MAKEFLAGS='-- QUICK_TEST_JOBS=4\\ " skip "' make -n test-quick")
+                    "QUICK_TEST_JOBS= make -n test-quick" "QUICK_TEST_JOBS=17 make -n test-quick" "QUICK_TEST_JOBS='4;true' make -n test-quick" "QUICK_TEST_JOBS='4 4' make -n test-quick") ""))))
+
+;; CLI entrypoint: run the checks in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((bad (sh/with-temp-dir "quick-db-skip" (lambda ((dir str)) -> i64
+                                                   (let ((root (or (sh/abs-path ".") ".")) (outer (cat dir "/outer.mk")))
+                                                     (sh/write-atomic outer (cat "x:\n\t$(MAKE) -C '" root "' -f Makefile test-quick\n") nil)
+                                                     (fx+ (make-cases outer) (cases root dir)))))))
+    (print (if (fx= bad 0) "[PASS] quick_db_skip_test" (cat "[FAIL] quick_db_skip_test: " (str bad) " failed")))
+    (if (fx= bad 0) 0 1)))

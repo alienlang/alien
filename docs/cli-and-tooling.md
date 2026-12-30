@@ -131,7 +131,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `u64` ALU exact-integer oracle, core `alien-test` phases, core `lib/` suites, the C++20 renderer regression, the full AlienDB runner, AlienDW,
   AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback
   `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3
-  minutes wall time and ~1.5 GiB peak process RSS).
+  minutes wall time and ~1.5 GiB peak process RSS). `make test-quick-without-db` leaves the
+  AlienDB suites to `make test-db` and says so. It is for CI, where `check-ci-coverage` accepts it only while another
+  shard runs `make test-db` once and whole.
 - **`make windows-host`:** Cross-builds the native Windows x64 tools into `build/windows-host` ([host guide](multi-target.md#native-windows-x64-host-build)).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
 - **`make test-umac-batch-image`:** Runs the [Layer-A structural memo regression](../tests/compiler/macros/macro_memo_soundness_test.aln):
