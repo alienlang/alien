@@ -2,7 +2,8 @@
 
 (module w5_camera.cases_a_mods.lut_cube
   (import w5_camera.cases_a_mods.lut_cube_cases :as cases)
+  (import w5_camera.cases_a_mods.lut_cube_exact :as exact)
   (export test-lut-and-cube)
 
   ;; Tests LUT N=2..65 identity (ALL 64 sizes), 6-tetrahedra non-identity oracle, and exact .cube validation.
-  (def test-lut-and-cube ((errs (list str))) -> (list str) (cases/test-lut-and-cube errs)))
+  (def test-lut-and-cube ((errs (list str))) -> (list str) (exact/test-cube-exact (cases/test-lut-and-cube errs))))

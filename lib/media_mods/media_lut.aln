@@ -1,4 +1,4 @@
-;;; lib/media_mods/media_lut.aln -- 3D tetrahedral LUT (N in 2..65, Q8 i32-vec), exact 44-slot base-10
+;;; lib/media_mods/media_lut.aln -- 3D tetrahedral LUT (N in 2..65, Q8 i32-vec), exact base-10
 ;;; .cube parser, G5 reference 33-point LUT, and proved P8 tetrahedral interpolation (Wave 5).
 
 (module media_lut
@@ -242,7 +242,8 @@
              (p0 (cube/skip-ws s pos le)))
         (if (or (fx>= p0 le) (fx= (byte s p0) 35))
           (parse-cube-loop s next slen plim n tot got v)
-          (let ((e0 (cube/scan-tok-end s p0 le)))
+          ;; A keyword starts with a letter, so a data line needs no token end.
+          (let ((e0 (if (fx< (byte s p0) 65) p0 (cube/scan-tok-end s p0 le))))
             (cond
               ((cube/kw-eq? s p0 e0 "TITLE") (parse-cube-loop s next slen plim n tot got v))
               ((cube/kw-eq? s p0 e0 "LUT_1D_SIZE") (mf/media-err "media: 1D .cube LUTs are not supported"))
@@ -285,7 +286,7 @@
                          ((v2 !i32-vec) (i32-vec-set v1 (fx+ idx 2) (fxand (fxshr pk 34) 131071))))
                     (parse-cube-loop s next slen plim n tot (fx+ got 1) v2)))))))))))
 
-  ;; Parses a .cube 3D LUT text under PipelineLimits with exact 44-slot base-10 rounding.
+  ;; Parses a .cube 3D LUT text under PipelineLimits with exact half-even base-10 rounding.
   (def lut-parse-cube ((text str) (plim mf/PipelineLimits)) -> (res/Result Lut3D str)
     (let* ((slen (len text))
            (w0 (mf/sat-work-add 64 (mf/sat-work-mul 4 slen))))

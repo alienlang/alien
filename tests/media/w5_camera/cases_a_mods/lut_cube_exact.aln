@@ -1,0 +1,134 @@
+;;; tests/media/w5_camera/cases_a_mods/lut_cube_exact.aln -- .cube token rounding, grammar and error order.
+
+(module w5_camera.cases_a_mods.lut_cube_exact
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_lut :as mlut)
+  (import media_lut_cube :as cube)
+  (import w5_camera.common :as h)
+  (export test-cube-exact)
+
+  ;; Appends v as exactly w decimal digits; p is 10^(w-1).
+  (def- push-digits ((sb !strbuf) (v i64) (p i64)) -> !strbuf
+    (if (fx= p 0) sb
+      (push-digits (strbuf-push-byte! sb (fx+ 48 (fxmod (fx/ v p) 10))) v (fx/ p 10))))
+
+  ;; One line of 12 decimals three times: n1, n1 + up and n1. Plain tokens like these take the short path.
+  (def- plain-line ((n1 i64) (up i64)) -> str
+    (let* ((p 100000000000)
+           ((s1 !strbuf) (push-digits (strbuf-push-str! (strbuf-new 48) "0.") n1 p))
+           ((s2 !strbuf) (push-digits (strbuf-push-str! s1 " 0.") (fx+ n1 up) p)))
+      (strbuf-to-str (push-digits (strbuf-push-str! s2 " 0.") n1 p))))
+
+  ;; One line with a value as 12 decimals n1, as 29 decimals n1 n2 n3, and as 12 digits, '.', 12 digits and e-12.
+  ;; up adds one unit in the last place of the last two forms.
+  (def- long-line ((n1 i64) (n2 i64) (n3 i64) (up i64)) -> str
+    (let* ((p 100000000000)
+           ((s1 !strbuf) (push-digits (strbuf-push-str! (strbuf-new 96) "0.") n1 p))
+           ((s2 !strbuf) (push-digits (push-digits (strbuf-push-str! s1 " 0.") n1 p) n2 p))
+           ((s3 !strbuf) (push-digits (strbuf-push-byte! (push-digits s2 (fx+ n3 up) 10000) 32) n1 p)))
+      (strbuf-to-str (strbuf-push-str! (push-digits (strbuf-push-byte! s3 46) (fx+ n2 up) p) "e-12"))))
+
+  ;; Packs three values as parse-rgb-triple does.
+  (def- pack3 ((r i64) (g i64) (b i64)) -> i64 (fxor r (fxor (fxshl g 17) (fxshl b 34))))
+
+  ;; True iff the line parses to the packed value want.
+  (def- parses-to? ((line str) (want i64)) -> bool
+    (match (cube/parse-rgb-triple line 0 (len line)) ((res/Ok v) (fx= v want)) ((res/Err _) nil)))
+
+  ;; Checks both sides of every rounding boundary (2k + 1) / 130560, whose digits come from long division. The cut-off
+  ;; digits lie below the boundary and round to k, except for the 256 exact ties, which go to the even side; one unit
+  ;; more in the last place rounds to k + 1.
+  (def- boundaries-ok? ((k i64)) -> bool
+    (if (fx>= k 65280) t
+      (let* ((e12 1000000000000) (x1 (fx* (fx+ (fx* 2 k) 1) e12))
+             (n1 (fx/ x1 130560)) (x2 (fx* (fxmod x1 130560) e12))
+             (n2 (fx/ x2 130560)) (x3 (fx* (fxmod x2 130560) 100000)) (n3 (fx/ x3 130560))
+             (tie (fx= (fxmod x1 130560) 0))
+             (lo (if tie (fx+ k (fxand k 1)) k)) (hi (fx+ k 1)))
+        (if (and (parses-to? (plain-line n1 0) (pack3 lo lo lo)) (parses-to? (plain-line n1 1) (pack3 lo hi lo))
+                 (parses-to? (long-line n1 n2 n3 0) (pack3 lo lo lo)) (parses-to? (long-line n1 n2 n3 1) (pack3 lo hi hi)))
+          (boundaries-ok? (fx+ k 1))
+          nil))))
+
+  ;; The three values of a line, or its error.
+  (def- line-text ((line str)) -> str
+    (match (cube/parse-rgb-triple line 0 (len line))
+      ((res/Ok v) (cat (str (fxand v 131071)) " " (str (fxand (fxshr v 17) 131071)) " " (str (fxshr v 34))))
+      ((res/Err e) e)))
+
+  ;; Returns the first line whose text differs from the expected text that follows it, or "".
+  (def- first-bad ((xs (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((equal (line-text (car xs)) (cadr xs)) (first-bad (cddr xs)))
+      (t (cat (car xs) " -> " (line-text (car xs))))))
+
+  ;; Lines with their three values or their error. The first error of a line is reported, after the token count.
+  (def- token-table () -> (list str)
+    (let ((bad "media: invalid .cube float token") (ex "media: invalid .cube exponent")
+          (n3 "media: .cube data line must have exactly 3 values") (ln "media: .cube token length out of 1..32"))
+      (list "0 1 2" "0 65280 65280"
+            "0.0 1.0 9.9" "0 65280 65280"
+            "0.5\t0.25 \r 0.75 \t\r" "32640 16320 48960"
+            "0.123456789012 0.1234567890123 0.12345678901234567890" "8059 8059 8059"
+            "0.999999999999 0.9999999999999 0.99999" "65280 65280 65279"
+            "0.12345678901234 0.12345678901234 0.12345678901234" "8059 8059 8059"
+            "0.9999999999999 0.9999999999999 0.9999999999999" "65280 65280 65280"
+            "0.99999999999999 0.99999999999999 0.99999999999999" "65280 65280 65280"
+            "1.5 1.000000000001 0.0000076594" "65280 65280 1"
+            "+1.5 1.5e0 15e-1" "65280 65280 65280"
+            "01 00.5 10" "65280 32640 65280"
+            "+0.5 -0.5 -0" "32640 0 0"
+            "5e-1 0.05E+1 500.0e-03" "32640 32640 32640"
+            "1e-6 9.9e-7 7.7e-6" "0 0 1"
+            "0.000000000001 1e-999 1e999" "0 0 65280"
+            "00000000000000000000000000000000 0 0" "0 0 0"
+            "000000000000000000000000000000000 0 0" ln
+            "0 0.0000000000000000000000000000001 0" ln
+            "1. 0 0" bad ".5 0 0" bad "0 1.x 0" bad "0 0.5x 0" bad "0 0 0x" bad "0.1.2 0 0" bad "- 0 0" bad "0 0 +" bad
+            "1.e2 0 0" bad "0..5 0 0" bad "/ 0 0" bad ": 0 0" bad "0:5 0 0" bad "0 0 0.12345678901234x" bad
+            "1e 0 0" ex "1e+ 0 0" ex "0 1e1234 0" ex "0 0 1e-x" ex "0.5e1.0 0 0" ex
+            "1. 1e 0" bad "0.1 1e 1." ex "1. 1e" n3 "0.1 0.2" n3 "0.1 0.2 0.3 0.4" n3 "0.1 0.2 1. 0" n3 "" n3 "0.1" n3 "0.1 " n3
+            "01 0" n3 "0.1234567890121 0" n3)))
+
+  ;; Result text of one domain line.
+  (def- domain-text ((line str) (want i64)) -> str
+    (match (cube/check-domain-line line 0 (len line) want) ((res/Ok _) "ok") ((res/Err e) e)))
+
+  ;; Checks exact zero and one in every spelling, their neighbours, and the domain error order.
+  (def- domains-ok? () -> bool
+    (let ((no "media: .cube only supports [0, 1] domain"))
+      (and (equal (domain-text "0 -0.000 0e999" 0) "ok") (equal (domain-text "1 001.0 +100e-2" 1) "ok")
+           (equal (domain-text "0.1e1 0.010E+2 1.0000000000000000000000000000" 1) "ok")
+           (equal (domain-text "0 0 0.0000000000000000000000000001" 0) no)
+           (equal (domain-text "1 1 1.0000000000000000000000000001" 1) no)
+           (equal (domain-text "1 -1 1" 1) no) (equal (domain-text "1 11e-1 1" 1) no) (equal (domain-text "0 1 1" 1) no)
+           (equal (domain-text "2 1 1" 1) no) (equal (domain-text "10 1 1" 1) no) (equal (domain-text "0.1 1 1" 1) no)
+           (equal (domain-text "0 - x" 0) "media: invalid .cube domain token")
+           (equal (domain-text "0 .5 1e" 0) "media: invalid .cube float token")
+           (equal (domain-text "0 1e -" 0) "media: invalid .cube exponent")
+           (equal (domain-text "0 0" 0) "media: invalid .cube domain line")
+           (equal (domain-text "0 0 0 1." 0) "media: invalid .cube domain line"))))
+
+  ;; Checks which lines of a whole file count as keywords, comments and data.
+  (def- files-ok? () -> bool
+    (let* ((pl (mf/pipeline-default-limits)) (z "0 0 0\n") (z7 (cat z z z z z z z)) (bad "media: invalid .cube float token"))
+      (and (match (mlut/lut-parse-cube (cat "LUT_3D_SIZE 2\r\n" z7 "\t+0.5 0.25\t1e-1") pl)
+             ((res/Ok l) (let ((es (mlut/lut-entries l)))
+                            (and (fx= (i32-vec-ref es 20) 0) (fx= (i32-vec-ref es 21) 32640)
+                                 (fx= (i32-vec-ref es 22) 16320) (fx= (i32-vec-ref es 23) 6528))))
+             ((res/Err _) nil))
+           (h/err-eq? (mlut/lut-parse-cube (cat "LUT_3D_SIZE 2\n@ 0 0\n" z7) pl) bad)
+           (h/err-eq? (mlut/lut-parse-cube (cat "LUT_3D_SIZE 2\nTITLES 0 0\n" z7) pl) bad)
+           (h/err-eq? (mlut/lut-parse-cube (cat "LUT_3D_SIZE 2\nA 0 0\n" z7) pl) bad)
+           (h/err-eq? (mlut/lut-parse-cube "0 0 0\nLUT_3D_SIZE 2\n" pl) "media: .cube data appeared before LUT_3D_SIZE")
+           (h/err-eq? (mlut/lut-parse-cube (cat "LUT_3D_SIZE 2\nLUT_1D_SIZE 2\n" z7) pl) "media: 1D .cube LUTs are not supported"))))
+
+  ;; Runs the exact .cube checks.
+  (def test-cube-exact ((errs (list str))) -> (list str)
+    (let* ((bad (first-bad (token-table)))
+           (e0 (h/chk (equal bad "") (cat "cube-token-table: " bad) errs))
+           (e1 (h/chk (boundaries-ok? 0) "cube-every-rounding-boundary" e0))
+           (e2 (h/chk (domains-ok?) "cube-domain-lines" e1)))
+      (h/chk (files-ok?) "cube-file-lines" e2))))
