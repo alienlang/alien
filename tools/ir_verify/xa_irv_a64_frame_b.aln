@@ -2000,6 +2000,24 @@
                (put s2 15 m2)))
             ((and (at st0 1) is-fp (fx= w 0) (fx>= rd 0) (fx< rd 31)) (put s2 15 (put (at s2 15) 152 rd)))
             (t s2)))))))
+;; Flag-held tag test after a binary GPR operation that doesn't write NZCV, as `(values cfxm cinv)`. The flags
+;; still describe the same test, so every tested register the operation didn't overwrite stays proven on the
+;; same outcome. The destination joins them when both inputs are fixnums on that outcome, because an OR, XOR,
+;; AND, product, sum or difference of two tag-000 words is itself tag-000; that covers a loop that tests a lane,
+;; folds it into a proven accumulator, and only then selects -1 on the failing arm. Alloc-derived and reserved
+;; registers never take part, matching `xav-a64-gc-refine-fx`, and a GPR-held test (`cinv >= 0`) stays with
+;; `xav-a64-gc-upd-gpr`.
+(def- xav-a64-gc-nzcv-bin-ci ((st0 vec) (rd i64) (r1 i64) (r2 i64)) -> (values i64 i64)
+  (let* ((cfxm0 (at st0 12)) (cinv0 (at st0 13)) (om (at st0 15)))
+    (if (or (fx>= cinv0 0) (fx= cinv0 -2) (fx= cfxm0 0) (fx< rd 0) (fx>= rd 31)) (values 0 -2)
+      (let* ((rm1 (xav-a64-gc-expand-copies om cfxm0 cfxm0))
+          (fxm (fxand (xav-a64-gc-expand-copies om rm1 rm1) (fxxor (fxor (at st0 6) 2080374784) -1)))
+          (ok (lambda ((r i64)) -> bool
+              (or (fx= r 31) (and (fx>= r 0) (fx< r 26) (fx= (fxand (at st0 6) (xav-bit r)) 0)
+                  (or (xav-a64-gc-reg-pfix-p r (at st0 14)) (not (fx= (fxand fxm (xav-bit r)) 0)))))))
+          (base (fxand cfxm0 (fxxor (xav-bit rd) -1)))
+          (ncfxm (if (and (fx< rd 26) (funcall ok r1) (funcall ok r2)) (fxor base (xav-bit rd)) base)))
+        (if (fx= ncfxm 0) (values 0 -2) (values ncfxm cinv0))))))
 ;; Step arithmetic/bitwise/load GPR updates for AArch64 R1-R4 verification (companion of `xav-a64-gc-step-gpr`).
 (def- xav-a64-gc-step-gpr-alu ((ins list) (st0 vec)) -> vec (let ((op (car ins)) (rr (at st0 4)) (nfx (at st0 5))
       (am (at st0 6)) (cs (at st0 9)) (pfix (at st0 14)) (om (at st0 15)))
@@ -2038,7 +2056,8 @@
                (t2 (if (and (fx>= r2 0) (fx< r2 31)) (get-or om (fx+ 700 r2) 0) 0))
                (tm0 (if (and (not (fx= t1 0)) (not (fx= t2 0))) (fxor t1 t2) 0))
                (tm (if (and (fx>= rd 0) (fx< rd 31)) (fxand tm0 (fxxor (xav-bit rd) -1)) tm0))
-               (s1 (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2))
+               (s1 (bind (ncfxm ncinv) (xav-a64-gc-nzcv-bin-ci st0 rd r1 r2)
+                   (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil ncfxm ncinv)))
                (om1 (if (and (fx>= rd 0) (fx< rd 31) (not (fx= inm 0))) (put (at s1 15) rd inm) (at s1 15)))
                (om2 (if (and (fx>= rd 0) (fx< rd 31) (not (fx= tm 0))) (put om1 (fx+ 700 rd) tm) om1)))
              (if (eq om2 (at s1 15)) s1 (put s1 15 om2))))))
@@ -2058,7 +2077,10 @@
                (both-pf (and (not (eq op 'adc)) (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix)))
                (is-pf (or zero-id both-pf (and (or (eq op 'and-r) (eq op 'mul)) one-pf)))
                (fxv-addr (and (eq op 'add-r) (xav-a64-gc-fxv-addr-p om r1 r2)))
-               (s1 (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil (if zero-id 0 nil) 0 -2))
+               (s1 (if (member op '(add-r sub-r eor-r and-r mul))
+                   (bind (ncfxm ncinv) (xav-a64-gc-nzcv-bin-ci st0 rd r1 r2)
+                     (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil (if zero-id 0 nil) ncfxm ncinv))
+                   (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil (if zero-id 0 nil) 0 -2)))
                (s2 (if (and fxv-addr (fx>= rd 0) (fx< rd 31)) (put s1 15 (put (at s1 15) (fx+ 600 rd) 3)) s1))
                (s3 (if (eq op 'and-r) (xav-a64-gc-set-ub s2 rd (xav-a64-gc-andr-ub om cs r1 r2)) s2)))
              (if (or (eq op 'adds-r) (eq op 'subs-r)) (put s3 15 (xav-a64-gc-kill-nzcv-om (at s3 15))) s3)))))

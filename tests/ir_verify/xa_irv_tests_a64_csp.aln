@@ -271,7 +271,16 @@
           (gc2 (tst-bm 0 0 2) (movz 2 0 0) (csel 0 0 2 "eq") (add-i 19 0 8) (bl "rt_b_cons")))
         ;; R672 positive: zero-based `(orr-bm 16 31 61 51)` (`0x003ffffffffffff8`) is `tag0` safe in GC slot `[x29-24]`.
         ("r672-pos-orrbm-tag0-gcslot" "xfn_r672p3" 2
-          (gc2 (orr-bm 16 31 61 51) (stur-x 16 29 -24) (bl "rt_b_cons")))) nil)
+          (gc2 (orr-bm 16 31 61 51) (stur-x 16 29 -24) (bl "rt_b_cons")))
+        ;; A lane fold tests `x0`, ORs it into a proven accumulator, then selects -1 only on the failing arm.
+        ;; `orr-r` doesn't write NZCV, so the accumulator is a fixnum on exactly the outcome the select keeps it.
+        ("r14-pos-tst-orr-csel-pfix" "xfn_tstorrp1" 2
+          (gc2 (movz 2 0 0) (tst-bm 0 0 2) (movn 16 7 0) (orr-r 2 2 0) (csel 2 16 2 "ne")
+            (stur-x 2 29 -24) (bl "rt_b_cons")))
+        ;; The same conditional proof reaches a branch, and a sum carries it just as an OR does.
+        ("r14-pos-tst-add-bcond-pfix" "xfn_tstorrp2" 2
+          (gc2s (movz 2 8 0) (tst-bm 0 0 2) (add-r 2 2 0) (bcond "ne" ".Lskip")
+            (stur-x 2 29 -24) (bl "rt_b_cons")))) nil)
     (list
       ;; Positive: 128-bit `(v-dup-gpr d2 ...)` nil splat preserved across `v-mov` and `stur-q` into both 64-bit lanes.
       (list "a64-csp-pos-vdup-d2-vmov-sturq-nil" nil
@@ -999,7 +1008,21 @@
           (gc2s (stur-x 0 29 -24) (ldur-x 1 29 -24) (movz 5 5 0) (stur-x 5 29 -24)
             (tst-bm 1 0 2) (bcond "ne" ".Lskip") (bl "rt_b_cons")) r1-slot)
         ("csel-wrong-cc-raw" "xfn_r672n2" 2
-          (gc2 (tst-bm 0 0 2) (movz 2 0 0) (csel 0 0 2 "ne") (add-i 19 0 8) (bl "rt_b_cons")))) nil)
+          (gc2 (tst-bm 0 0 2) (movz 2 0 0) (csel 0 0 2 "ne") (add-i 19 0 8) (bl "rt_b_cons")))
+        ;; Keeping the folded accumulator on the failing arm, folding into an unproven accumulator, writing
+        ;; the flags with `adds-r`, and folding an alloc-derived word must all stay raw.
+        ("tst-orr-csel-wrong-cc" "xfn_tstorrn1" 2
+          (gc2 (movz 2 0 0) (tst-bm 0 0 2) (movn 16 7 0) (orr-r 2 2 0) (csel 2 16 2 "eq")
+            (add-i 19 2 8) (bl "rt_b_cons")))
+        ("tst-orr-raw-acc" "xfn_tstorrn2" 2
+          (gc2 (tst-bm 0 0 2) (movn 16 7 0) (orr-r 2 1 0) (csel 2 16 2 "ne")
+            (add-i 19 2 8) (bl "rt_b_cons")))
+        ("tst-adds-clobs-flags" "xfn_tstorrn3" 2
+          (gc2 (movz 2 0 0) (tst-bm 0 0 2) (movn 16 7 0) (adds-r 2 2 0) (csel 2 16 2 "ne")
+            (add-i 19 2 8) (bl "rt_b_cons")))
+        ("tst-orr-alloc" "xfn_tstorrn4" 2
+          (gc2 (bl "rt_alloc") (movz 2 0 0) (tst-bm 0 0 2) (movn 16 7 0) (orr-r 2 2 0)
+            (csel 2 16 2 "ne") (add-i 19 2 8) (movz 1 7 0) (bl "rt_b_cons")))) nil)
     (xav-csp-neg-rows nil "a64-r672-neg-" nil "stur-x stores the raw constant 4503599627370495 into a GC slot"
       '(("orrbm-tag7-gcslot" "xfn_r672n3" 2 (gc2 (orr-bm 16 31 0 51) (stur-x 16 29 -24) (bl "rt_b_cons")))) nil)
     (xav-csp-neg-rows t "a64-r14-neg-" nil 'r1-x19
