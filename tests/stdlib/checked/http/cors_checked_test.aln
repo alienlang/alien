@@ -1,0 +1,1145 @@
+;;; WHATWG Fetch CORS headers codec tests: exact vectors, full 256-byte, port, octet and
+;;; IPv6 group sweeps, slice boundaries, Fetch policy invariants, corrupt raw slots,
+;;; 5000-item constant-stack stress, 1 MiB O(1) refusals, scaling and per-export gc-probe.
+;;; Zero capabilities.
+(import cors_checked :as c)
+
+;; Fail with assertion name and both values.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0
+    (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Fail with assertion name when ok is false.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+;; Copy s[i..) into b at p.
+(def- fill ((s str) (i i64) (b !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b (fx+ p i) (byte s i)) p)))
+;; Place s at offset p with sentinel g on both sides (or exact length if g = 0).
+(def- framed ((s str) (p i64) (g i64)) -> u8-vec
+  (fill s 0 (u8-vec-make (fx+ (fx+ p (len s)) (if (fx= g 0) 0 3)) g) p))
+;; Exact byte vector for s.
+(def- exact ((s str)) -> u8-vec (fill s 0 (u8-vec-make (len s) 0) 0))
+;; Repeat s n times.
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (rep s (fx- n 1) (cat acc s))))
+;; Verify slots i..n hold want.
+(def- slots ((name str) (m &i64-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0
+    (progn (eqn name (i64-vec-ref m i) want) (slots name m (fx+ i 1) n want))))
+;; Verify bytes i..n hold want.
+(def- canary ((name str) (b &u8-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0
+    (progn (eqn name (u8-vec-ref b i) want) (canary name b (fx+ i 1) n want))))
+;; Verify b[p..) begins with s.
+(def- same ((name str) (b &u8-vec) (p i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) 0
+    (progn (eqn (cat name " byte " (str i)) (u8-vec-ref b (fx+ p i)) (byte s i))
+      (same name b p s (fx+ i 1)))))
+
+;; Walk a #token list until rc != 0. Verifies final rc, next offset and tail slots.
+(def- walk ((name str) (b &u8-vec) (pos i64) (end i64) (f i64) (rc i64) (off i64)
+            (n i64) (o !i64-vec)) -> i64
+  (let (((it !i64-vec) (c/cors-next-token-into b pos end f o)))
+    (if (fx= (c/cors-item-rc it) 0)
+      (walk name b (c/cors-item-next it) end f rc off (fx+ n 1) it)
+      (progn
+        (eqn (cat name " walk rc") (c/cors-item-rc it) rc)
+        (eqn (cat name " walk off") (c/cors-item-next it) off)
+        (eqn (cat name " walk off slot") (c/cors-item-off it) -1)
+        (eqn (cat name " walk len slot") (c/cors-item-span-len it) 0)
+        (eqn (cat name " walk wild slot") (c/cors-item-wildcard it) 0)
+        (slots (cat name " walk tail") it 5 7 77)
+        n))))
+
+;; Check origin acceptance, meta slots, canonical emission and idempotence across sentinels.
+(def- orig-ok-at ((s str) (p i64) (g i64) (f i64) (kind i64) (port i64) (slen i64)
+                  (ho i64) (hl i64) (seen i64) (canon str)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (n (len canon))
+         ((m !i64-vec) (c/cors-validate-origin-into b p e f (len s) (i64-vec-make 12 77)))
+         ((d !u8-vec) (c/cors-emit-origin-into b p e f (len s) n
+                        (u8-vec-make (fx+ n 2) 170) 1))
+         ((r !u8-vec) (c/cors-emit-origin-into b p e f (len s) n
+                        (u8-vec-make n 170) 1))
+         ((w !u8-vec) (c/cors-emit-origin-into b p e f (len s) (fx+ n 1)
+                        (u8-vec-make (fx+ n 1) 170) 0))
+         ((mc !i64-vec) (c/cors-validate-origin-into d 1 (fx+ 1 n) f n (c/cors-meta-new))))
+    (progn
+      (eqn (cat "orig ok rc " s) (c/cors-meta-rc m) 0)
+      (eqn "orig ok err-off" (c/cors-meta-err-off m) -1)
+      (eqn "orig ok kind" (c/cors-meta-kind m) kind)
+      (eqn "orig ok cnt" (c/cors-meta-item-count m) 1)
+      (eqn "orig ok port" (c/cors-meta-value m) port)
+      (eqn "orig ok slen" (c/cors-meta-scheme-len m) slen)
+      (eqn "orig ok hoff" (c/cors-meta-host-off m) (if (fx< ho 0) -1 (fx+ p ho)))
+      (eqn "orig ok hlen" (c/cors-meta-host-len m) hl)
+      (eqn "orig ok clen" (c/cors-meta-canon-len m) n)
+      (eqn (cat "orig ok seen " s) (c/cors-meta-flags-seen m) seen)
+      (slots "orig ok tail" m 10 12 77)
+      (eqn "orig check" (c/cors-origin-check b p e f (len s)) 0)
+      (eqn "orig size" (c/cors-origin-canonical-size b p e f (len s)) n)
+      (eqn "orig emit check" (c/cors-emit-origin-check b p e f (len s) n (fx+ n 2) 1) n)
+      (eqn "orig emit room-1" (c/cors-emit-origin-check b p e f (len s) n n 1) -18)
+      (eqn "orig emit bad-size" (c/cors-emit-origin-check b p e f (len s) (fx+ n 1) (fx+ n 1) 0) -1)
+      (eqn "orig left canary" (u8-vec-ref d 0) 170)
+      (eqn "orig right canary" (u8-vec-ref d (fx+ n 1)) 170)
+      (same "orig emit" d 1 canon 0)
+      (canary "orig room-1 untouched" r 0 n 170)
+      (canary "orig bad-size untouched" w 0 (fx+ n 1) 170)
+      (eqn "orig idem rc" (c/cors-meta-rc mc) 0)
+      (eqn "orig idem clen" (c/cors-meta-canon-len mc) n)
+      (eqn "orig vary" (c/cors-policy-needs-vary-origin b p e f (len s))
+        (if (fx= kind 1) 0 1)))))
+
+;; Test an accepted origin at start 0 and start > 0 with continuation sentinels.
+(def- orig-ok ((s str) (f i64) (kind i64) (port i64) (slen i64) (ho i64) (hl i64)
+               (seen i64) (canon str)) -> i64
+  (progn
+    (orig-ok-at s 0 0 f kind port slen ho hl seen canon)
+    (orig-ok-at s 0 255 f kind port slen ho hl seen canon)
+    (orig-ok-at s 3 97 f kind port slen ho hl seen canon)
+    (orig-ok-at s 2 48 f kind port slen ho hl seen canon)
+    (orig-ok-at s 4 47 f kind port slen ho hl seen canon)
+    (orig-ok-at s 1 58 f kind port slen ho hl seen canon)
+    (orig-ok-at s 5 32 f kind port slen ho hl seen canon)))
+
+;; Check origin rejection at start p with sentinel g.
+(def- orig-bad-at ((s str) (p i64) (g i64) (f i64) (ml i64) (rc i64) (off i64)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (at (if (fx< off 0) -1 (fx+ p off)))
+         ((m !i64-vec) (c/cors-validate-origin-into b p e f ml (i64-vec-make 12 77))))
+    (progn
+      (eqn (cat "orig bad rc " s) (c/cors-meta-rc m) rc)
+      (eqn (cat "orig bad off " s) (c/cors-meta-err-off m) at)
+      (slots "orig bad zero" m 2 6 0)
+      (eqn "orig bad hoff" (c/cors-meta-host-off m) -1)
+      (slots "orig bad rest" m 7 10 0)
+      (slots "orig bad tail" m 10 12 77)
+      (eqn "orig bad check" (c/cors-origin-check b p e f ml) rc)
+      (eqn "orig bad size" (c/cors-origin-canonical-size b p e f ml) rc)
+      (eqn "orig bad vary" (c/cors-policy-needs-vary-origin b p e f ml) rc)
+      (eqn "orig bad emit chk" (c/cors-emit-origin-check b p e f ml 4 8 0) rc)
+      (canary "orig bad emit" (c/cors-emit-origin-into b p e f ml 4 (u8-vec-make 8 170) 0) 0 8 170))))
+
+;; Reject origin at start 0 and start 3 before continuation sentinels.
+(def- orig-bad-each ((s str) (f i64) (rc i64) (off i64) (gs (list i64))) -> i64
+  (if (null gs) 0
+    (progn
+      (orig-bad-at s 0 (car gs) f 999 rc off)
+      (orig-bad-at s 3 (car gs) f 999 rc off)
+      (orig-bad-each s f rc off (cdr gs)))))
+;; Reject origin across standard sentinels.
+(def- orig-bad ((s str) (f i64) (rc i64) (off i64)) -> i64
+  (orig-bad-each s f rc off (list 0 255 97 48 47 58 93 46 32)))
+
+;; Check every single-letter flip and length mismatch of each default-port scheme.
+(def- scheme-port-keep ((sch str) (port i64)) -> i64
+  (let* ((s (cat sch "://a.test:" (str port)))
+         (slen (len sch)))
+    (orig-ok s 0 3 port slen (fx+ slen 3) 6 16 s)))
+(def- test-default-port-scheme-flips () -> i64
+  (progn
+    (scheme-port-keep "attp" 80) (scheme-port-keep "hxtp" 80)
+    (scheme-port-keep "htxp" 80) (scheme-port-keep "httx" 80)
+    (scheme-port-keep "httpp" 80) (scheme-port-keep "htt" 80)
+    (scheme-port-keep "attps" 443) (scheme-port-keep "hxtps" 443)
+    (scheme-port-keep "htxps" 443) (scheme-port-keep "httxs" 443)
+    (scheme-port-keep "httpx" 443) (scheme-port-keep "httpss" 443)
+    (scheme-port-keep "http" 443)
+    (scheme-port-keep "as" 80) (scheme-port-keep "wx" 80)
+    (scheme-port-keep "wsa" 80) (scheme-port-keep "w" 80)
+    (scheme-port-keep "ass" 443) (scheme-port-keep "wxs" 443)
+    (scheme-port-keep "wsx" 443) (scheme-port-keep "wssa" 443)
+    (scheme-port-keep "ws" 443)
+    (scheme-port-keep "atp" 21) (scheme-port-keep "fxp" 21)
+    (scheme-port-keep "ftx" 21) (scheme-port-keep "ftpp" 21)
+    (scheme-port-keep "ft" 21)))
+
+;; Accepted and rejected origin vectors.
+(def- test-origins () -> i64
+  (progn
+    (orig-ok "*" 0 1 -1 0 -1 0 2 "*")
+    (orig-ok "  *\t " 0 1 -1 0 -1 0 34 "*")
+    (orig-ok "null" 1 2 -1 0 -1 0 4 "null")
+    (orig-ok "\tnull  " 5 2 -1 0 -1 0 36 "null")
+    (orig-ok "http://example.com" 0 3 -1 4 7 11 0 "http://example.com")
+    (orig-ok "  https://a.test " 0 3 -1 5 10 6 32 "https://a.test")
+    (orig-ok "http://a.test:80" 0 3 80 4 7 6 48 "http://a.test")
+    (orig-ok "https://a.test:443" 0 3 443 5 8 6 48 "https://a.test")
+    (orig-ok "ws://a.test:80" 0 3 80 2 5 6 48 "ws://a.test")
+    (orig-ok "wss://a.test:443" 0 3 443 3 6 6 48 "wss://a.test")
+    (orig-ok "ftp://a.test:21" 0 3 21 3 6 6 48 "ftp://a.test")
+    (orig-ok "ftp://A.TEST:21" 0 3 21 3 6 6 48 "ftp://a.test")
+    (orig-ok "ftp://[::1]:21" 0 3 21 3 6 5 56 "ftp://[::1]")
+    (orig-ok "https://A.TEST:443" 0 3 443 5 8 6 48 "https://a.test")
+    (orig-ok "http://a.test:443" 0 3 443 4 7 6 16 "http://a.test:443")
+    (orig-ok "http://a.test:21" 0 3 21 4 7 6 16 "http://a.test:21")
+    (orig-ok "https://a.test:80" 0 3 80 5 8 6 16 "https://a.test:80")
+    (orig-ok "https://a.test:21" 0 3 21 5 8 6 16 "https://a.test:21")
+    (orig-ok "ws://a.test:443" 0 3 443 2 5 6 16 "ws://a.test:443")
+    (orig-ok "ws://a.test:21" 0 3 21 2 5 6 16 "ws://a.test:21")
+    (orig-ok "wss://a.test:80" 0 3 80 3 6 6 16 "wss://a.test:80")
+    (orig-ok "wss://a.test:21" 0 3 21 3 6 6 16 "wss://a.test:21")
+    (orig-ok "ftp://a.test:80" 0 3 80 3 6 6 16 "ftp://a.test:80")
+    (orig-ok "ftp://a.test:443" 0 3 443 3 6 6 16 "ftp://a.test:443")
+    (orig-ok "null://a.test" 0 3 -1 4 7 6 0 "null://a.test")
+    (test-default-port-scheme-flips)
+    (orig-ok "  https://Example.COM:8443\t" 0 3 8443 5 10 11 48 "https://example.com:8443")
+    (orig-ok "https://example.com:0" 0 3 0 5 8 11 16 "https://example.com:0")
+    (orig-ok "https://example.com:65535" 0 3 65535 5 8 11 16 "https://example.com:65535")
+    (orig-ok "http://127.0.0.1:8080" 0 3 8080 4 7 9 16 "http://127.0.0.1:8080")
+    (orig-ok "http://10.100.10.100:10" 0 3 10 4 7 13 16 "http://10.100.10.100:10")
+    (orig-ok "http://100.10.100.10:100" 0 3 100 4 7 13 16 "http://100.10.100.10:100")
+    (orig-ok "https://[::10.100.10.100]" 0 3 -1 5 8 17 40 "https://[::a64:a64]")
+    (orig-ok "https://[::100.10.100.10]" 0 3 -1 5 8 17 40 "https://[::640a:640a]")
+    (orig-ok "http://0.0.0.0" 0 3 -1 4 7 7 0 "http://0.0.0.0")
+    (orig-ok "https://[::1]:8080" 0 3 8080 5 8 5 24 "https://[::1]:8080")
+    (orig-ok "https://[::1]:0" 0 3 0 5 8 5 24 "https://[::1]:0")
+    (orig-ok "https://[::1]" 0 3 -1 5 8 5 8 "https://[::1]")
+    (orig-ok "https://[0:0:0:0:0:0:0:1]" 0 3 -1 5 8 17 40 "https://[::1]")
+    (orig-ok "https://[0:0:0:0:0:0:0:1]:443" 0 3 443 5 8 17 56 "https://[::1]")
+    (orig-ok "https://[0:0:0:0:0:0:0:1]:8443" 0 3 8443 5 8 17 56 "https://[::1]:8443")
+    (orig-ok "https://[0:0:0:0:0:0:0:0]" 0 3 -1 5 8 17 40 "https://[::]")
+    (orig-ok "https://[::0.0.0.0]" 0 3 -1 5 8 11 40 "https://[::]")
+    (orig-ok "https://[::0.0.0.1]" 0 3 -1 5 8 11 40 "https://[::1]")
+    (orig-ok "https://[2001:DB8::1]" 0 3 -1 5 8 13 40 "https://[2001:db8::1]")
+    (orig-ok "https://[2001:0db8:0000:0000:0000:0000:0000:0001]" 0 3 -1 5 8 41 40 "https://[2001:db8::1]")
+    (orig-ok "https://[2001:db8:0:1:1:1:1:1]" 0 3 -1 5 8 22 8 "https://[2001:db8:0:1:1:1:1:1]")
+    (orig-ok "https://[2001:db8:0:0:1:0:0:1]" 0 3 -1 5 8 22 40 "https://[2001:db8::1:0:0:1]")
+    (orig-ok "https://[2001:db8:0:1:0:0:0:1]" 0 3 -1 5 8 22 40 "https://[2001:db8:0:1::1]")
+    (orig-ok "https://[1:0:0:2:3::4]" 0 3 -1 5 8 14 40 "https://[1::2:3:0:0:4]")
+    (orig-ok "https://[1::2:3:0:0:4]" 0 3 -1 5 8 14 8 "https://[1::2:3:0:0:4]")
+    (orig-ok "https://[1:0:0:2:3:4:0:0]" 0 3 -1 5 8 17 40 "https://[1::2:3:4:0:0]")
+    (orig-ok "https://[1::2:3:4:0:0]" 0 3 -1 5 8 14 8 "https://[1::2:3:4:0:0]")
+    (orig-ok "https://[1:0:0:2:3:4::]" 0 3 -1 5 8 15 40 "https://[1::2:3:4:0:0]")
+    (orig-ok "https://[0:0:1:2:3:4:0:0]" 0 3 -1 5 8 17 40 "https://[::1:2:3:4:0:0]")
+    (orig-ok "https://[1:2:0:0:3:4:0:0]" 0 3 -1 5 8 17 40 "https://[1:2::3:4:0:0]")
+    (orig-ok "https://[1:0:0:0:2:0:0:0]" 0 3 -1 5 8 17 40 "https://[1::2:0:0:0]")
+    (orig-ok "https://[2001:db8:0:0::]" 0 3 -1 5 8 16 40 "https://[2001:db8::]")
+    (orig-ok "https://[1:2:3:4:5:6:7:8]" 0 3 -1 5 8 17 8 "https://[1:2:3:4:5:6:7:8]")
+    (orig-ok "https://[1::]" 0 3 -1 5 8 5 8 "https://[1::]")
+    (orig-ok "https://[::ffff:192.0.2.128]" 0 3 -1 5 8 20 40 "https://[::ffff:c000:280]")
+    (orig-ok "https://[::ffff:c000:280]" 0 3 -1 5 8 17 8 "https://[::ffff:c000:280]")
+    (orig-ok "https://[1:2:3:4:5:6:1.2.3.4]" 0 3 -1 5 8 21 40 "https://[1:2:3:4:5:6:102:304]")
+    (orig-ok "a1+.-://01.example.com" 0 3 -1 5 8 14 0 "a1+.-://01.example.com")
+    (orig-ok "https://1.2.3.4a" 0 3 -1 5 8 8 0 "https://1.2.3.4a")
+    (orig-ok "https://0x7f.example.com" 0 3 -1 5 8 16 0 "https://0x7f.example.com")
+    (orig-ok "https://0x1g" 0 3 -1 5 8 4 0 "https://0x1g")
+    (orig-ok "https://a-b.c-d" 0 3 -1 5 8 7 0 "https://a-b.c-d")
+    (test-origins-bad)))
+
+;; Rejected origin vectors and DNS length boundaries.
+(def- test-origins-bad () -> i64
+  (progn
+    (orig-bad "" 0 -4 0)
+    (orig-bad "   \t " 0 -4 5)
+    (orig-bad "*" 4 -13 0)
+    (orig-bad "  *" 4 -13 2)
+    (orig-bad "* /" 0 -4 2)
+    (orig-bad "* /" 4 -4 2)
+    (orig-bad "*  /" 0 -4 3)
+    (orig-bad "*\t/" 0 -4 2)
+    (orig-bad "*a" 0 -5 0)
+    (orig-bad "*foo" 0 -5 0)
+    (orig-bad "*bar" 4 -5 0)
+    (orig-bad "null" 0 -12 0)
+    (orig-bad " null " 4 -12 1)
+    (orig-bad "null/" 1 -4 4)
+    (orig-bad "null x" 0 -4 5)
+    (orig-bad "null x" 1 -4 5)
+    (orig-bad "null  x" 1 -4 6)
+    (orig-bad "null\tx" 1 -4 5)
+    (orig-bad "nul" 1 -4 3)
+    (orig-bad "nulX" 1 -5 3)
+    (orig-bad "NULL" 1 -5 0)
+    (orig-bad "Null" 1 -5 0)
+    (orig-bad "HTTP://example.com" 0 -5 0)
+    (orig-bad "HTTPS://a.test" 0 -5 0)
+    (orig-bad "hTTp://example.com" 0 -5 1)
+    (orig-bad "1abc://example.com" 0 -5 0)
+    (orig-bad "://example.com" 0 -5 0)
+    (orig-bad "http:/x" 0 -4 6)
+    (orig-bad-at "http:/x" 1 97 0 99 -4 6)
+    (orig-bad "http:/" 0 -4 6)
+    (orig-bad-at "http:/" 1 97 0 99 -4 6)
+    (orig-bad "http:x" 0 -4 5)
+    (orig-bad-at "http:x" 1 97 0 99 -4 5)
+    (orig-bad "http:" 0 -4 5)
+    (orig-bad "http" 0 -4 4)
+    (orig-bad "http:/example.com" 0 -4 6)
+    (orig-bad "http:example.com" 0 -4 5)
+    (orig-bad "http//example.com" 0 -4 4)
+    (orig-bad "https://example.com/" 0 -4 19)
+    (orig-bad "https://example.com/path" 0 -4 19)
+    (orig-bad "https://example.com?q=1" 0 -4 19)
+    (orig-bad "https://example.com#frag" 0 -4 19)
+    (orig-bad "https://example.com:443/x" 0 -4 23)
+    (orig-bad "https://example.com:443 foo" 0 -4 24)
+    (orig-bad "https://example.com:443foo" 0 -4 23)
+    (orig-bad "https://user@example.com" 0 -6 12)
+    (orig-bad "https://user:pass@example.com" 0 -8 13)
+    (orig-bad "https://" 0 -6 8)
+    (orig-bad "https:// " 0 -6 8)
+    (orig-bad "https://:80" 0 -6 8)
+    (orig-bad "https://exa_mple.com" 0 -6 11)
+    (orig-bad "https://-example.com" 0 -6 8)
+    (orig-bad "https://example-.com" 0 -6 16)
+    (orig-bad "https://example-" 0 -6 16)
+    (orig-bad "https://.example.com" 0 -6 8)
+    (orig-bad "https://example.com." 0 -6 20)
+    (orig-bad "https://a..b" 0 -6 10)
+    (orig-bad "https://999.0.0.1" 0 -6 17)
+    (orig-bad "https://01.2.3.4" 0 -6 16)
+    (orig-bad "https://1.2.3" 0 -6 13)
+    (orig-bad "https://1.2.3.4.5" 0 -6 17)
+    (orig-bad "https://12345" 0 -6 13)
+    (orig-bad "https://2130706433" 0 -6 18)
+    (orig-bad "https://0x7f.1" 0 -6 14)
+    (orig-bad "https://0x7f000001" 0 -6 18)
+    (orig-bad "https://0X7F000001" 0 -6 18)
+    (orig-bad "https://foo.0x1" 0 -6 15)
+    (orig-bad "https://foo.0X1" 0 -6 15)
+    (orig-bad "https://0x1" 0 -6 11)
+    (orig-bad "https://0X1" 0 -6 11)
+    (orig-bad "https://foo.0x0" 0 -6 15)
+    (orig-bad "https://foo.0X0" 0 -6 15)
+    (orig-bad "https://foo.0xa" 0 -6 15)
+    (orig-bad "https://foo.0XA" 0 -6 15)
+    (orig-bad "https://foo.0XFF" 0 -6 16)
+    (orig-ok "https://foo.0xg" 0 3 -1 5 8 7 0 "https://foo.0xg")
+    (orig-ok "https://foo.0Xg" 0 3 -1 5 8 7 32 "https://foo.0xg")
+    (orig-ok "https://0X1g" 0 3 -1 5 8 4 32 "https://0x1g")
+    (orig-bad "https://0x" 0 -6 10)
+    (orig-bad "https://1.2.3.0x4" 0 -6 17)
+    (orig-bad "https://example.0" 0 -6 17)
+    (orig-bad "https://[" 0 -7 9)
+    (orig-bad "https://[:::]" 0 -7 11)
+    (orig-bad "https://[1:2:3:4:5:6:7]" 0 -7 22)
+    (orig-bad "https://[::1::2]" 0 -7 13)
+    (orig-bad "https://[fe80::1%25eth0]" 0 -7 16)
+    (orig-bad "https://[v1.fe80::a]" 0 -7 9)
+    (orig-bad "https://[1:2:3:4:5:6::1.2.3.4]" 0 -7 23)
+    (orig-bad "https://[12345::1]" 0 -7 13)
+    (orig-bad "https://[00001::1]" 0 -7 13)
+    (orig-bad "https://[::01.2.3.4]" 0 -7 13)
+    (orig-bad "https://[::256.0.0.1]" 0 -7 14)
+    (orig-bad "https://example.com:" 0 -8 20)
+    (orig-bad "https://example.com:00" 0 -8 21)
+    (orig-bad "https://example.com:080" 0 -8 21)
+    (orig-bad "https://example.com:010" 0 -8 21)
+    (orig-bad "https://example.com:0100" 0 -8 21)
+    (orig-bad "https://example.com:65536" 0 -8 24)
+    (orig-bad "https://example.com:999999999" 0 -8 24)
+    (orig-bad-at "https://example.com" 3 47 0 5 -2 5)
+    (let* ((l63 (rep "a" 63 "")) (l61 (rep "b" 61 ""))
+           (n253 (cat l63 "." l63 "." l63 "." l61)))
+      (progn
+        (orig-ok (cat "https://" l63) 0 3 -1 5 8 63 0 (cat "https://" l63))
+        (orig-ok (cat "https://" n253) 0 3 -1 5 8 253 0 (cat "https://" n253))
+        (orig-ok (cat "https://" n253 ":65535") 0 3 65535 5 8 253 16
+          (cat "https://" n253 ":65535"))
+        (orig-bad (cat "https://" l63 "a") 0 -6 71)
+        (orig-bad (cat "https://" n253 "b") 0 -6 261)
+        (orig-bad (cat "https://" n253 ".") 0 -6 261)))))
+
+;; Pin all 10 metadata slots on error (plus tail 10..12 untouched).
+(def- meta-fail-pin ((name str) (m &i64-vec) (rc i64) (at i64)) -> i64
+  (progn
+    (eqn (cat name " rc") (c/cors-meta-rc m) rc)
+    (eqn (cat name " err-off") (c/cors-meta-err-off m) at)
+    (slots (cat name " zero 2..6") m 2 6 0)
+    (eqn (cat name " hoff") (c/cors-meta-host-off m) -1)
+    (slots (cat name " zero 7..10") m 7 10 0)
+    (slots (cat name " tail") m 10 12 77)))
+;; Pin all 10 metadata slots on success for non-origin headers.
+(def- meta-ok-pin ((name str) (m &i64-vec) (kind i64) (cnt i64) (val i64)
+                   (clen i64) (seen i64)) -> i64
+  (progn
+    (eqn (cat name " rc") (c/cors-meta-rc m) 0)
+    (eqn (cat name " err-off") (c/cors-meta-err-off m) -1)
+    (eqn (cat name " kind") (c/cors-meta-kind m) kind)
+    (eqn (cat name " cnt") (c/cors-meta-item-count m) cnt)
+    (eqn (cat name " val") (c/cors-meta-value m) val)
+    (eqn (cat name " slen") (c/cors-meta-scheme-len m) 0)
+    (eqn (cat name " hoff") (c/cors-meta-host-off m) -1)
+    (eqn (cat name " hlen") (c/cors-meta-host-len m) 0)
+    (eqn (cat name " clen") (c/cors-meta-canon-len m) clen)
+    (eqn (cat name " seen") (c/cors-meta-flags-seen m) seen)
+    (slots (cat name " tail") m 10 12 77)))
+;; Reject one Access-Control-Allow-Credentials vector at start p with sentinel g.
+(def- cred-bad ((s str) (p i64) (g i64) (off i64)) -> i64
+  (let* ((x (framed s p g)) (e (fx+ p (len s)))
+         ((mx !i64-vec) (c/cors-validate-credentials-into x p e 99 (i64-vec-make 12 77))))
+    (progn
+      (meta-fail-pin (cat "cred bad " s) mx -9 (fx+ p off))
+      (eqn "cred bad chk" (c/cors-credentials-check x p e 99) -9)
+      (eqn "cred bad sz" (c/cors-credentials-canonical-size x p e 99) -9)
+      (canary "cred bad emit"
+        (c/cors-emit-credentials-into x p e 99 4 (u8-vec-make 6 170) 0) 0 6 170))))
+;; Test Access-Control-Allow-Credentials accepted and rejected cases.
+(def- test-creds () -> i64
+  (let* ((b (framed "  true\t " 3 120))
+         (c0 (exact "true"))
+         (c1 (framed " true " 2 120))
+         ((m !i64-vec) (c/cors-validate-credentials-into b 3 11 16 (i64-vec-make 12 77)))
+         ((m0 !i64-vec) (c/cors-validate-credentials-into c0 0 4 16 (i64-vec-make 12 77)))
+         ((m1 !i64-vec) (c/cors-validate-credentials-into c1 2 8 16 (i64-vec-make 12 77)))
+         ((d !u8-vec) (c/cors-emit-credentials-into b 3 11 16 4 (u8-vec-make 6 170) 1))
+         ((r !u8-vec) (c/cors-emit-credentials-into b 3 11 16 4 (u8-vec-make 4 170) 1)))
+    (progn
+      (meta-ok-pin "cred ok ows" m 1 1 0 4 32)
+      (meta-ok-pin "cred ok exact" m0 1 1 0 4 0)
+      (meta-ok-pin "cred ok sp" m1 1 1 0 4 32)
+      (eqn "cred ok sz" (c/cors-credentials-canonical-size b 3 11 16) 4)
+      (eqn "cred emit chk" (c/cors-emit-credentials-check b 3 11 16 4 6 1) 4)
+      (eqn "cred room-1" (c/cors-emit-credentials-check b 3 11 16 4 4 1) -18)
+      (eqn "cred bad-size" (c/cors-emit-credentials-check b 3 11 16 5 8 0) -1)
+      (same "cred emit" d 1 "true" 0)
+      (eqn "cred left" (u8-vec-ref d 0) 170) (eqn "cred right" (u8-vec-ref d 5) 170)
+      (canary "cred room-1 untouch" r 0 4 170)
+      (cred-bad "True" 0 0 0) (cred-bad "True" 3 101 0)
+      (cred-bad "TRUE" 0 0 0) (cred-bad "false" 2 101 0)
+      (cred-bad "trXe" 0 0 2) (cred-bad "trXe" 1 101 2) (cred-bad "trXe" 3 116 2)
+      (cred-bad "  trXe" 0 0 4)
+      (cred-bad "tru" 0 0 3) (cred-bad "tru" 1 101 3) (cred-bad "tru" 3 116 3)
+      (cred-bad "  tru" 0 0 5)
+      (cred-bad "1" 1 116 0) (cred-bad "true1" 0 0 4)
+      (cred-bad "true x" 2 101 5) (cred-bad "" 0 116 0) (cred-bad "   " 3 116 3)
+      (eqn "cred max-len eq" (c/cors-credentials-check b 3 11 8) 0)
+      (eqn "cred max-len" (c/cors-credentials-check b 3 11 3) -2)
+      (meta-fail-pin "cred max-len meta"
+        (c/cors-validate-credentials-into b 3 11 3 (i64-vec-make 12 77)) -2 6))))
+
+;; Test Access-Control-Max-Age accepted, normalized, capped and rejected cases.
+(def- age-ok ((s str) (p i64) (val i64) (cap i64) (seen i64) (canon str)) -> i64
+  (let* ((b (framed s p 57)) (e (fx+ p (len s))) (n (len canon))
+         ((m !i64-vec) (c/cors-validate-max-age-into b p e 999 cap (i64-vec-make 12 77)))
+         ((d !u8-vec) (c/cors-emit-max-age-into b p e 999 cap n (u8-vec-make (fx+ n 2) 170) 1))
+         ((r !u8-vec) (c/cors-emit-max-age-into b p e 999 cap n (u8-vec-make n 170) 1)))
+    (progn
+      (meta-ok-pin (cat "age ok " s) m 1 1 val n seen)
+      (eqn "age sz" (c/cors-max-age-canonical-size b p e 999 cap) n)
+      (eqn "age chk" (c/cors-max-age-check b p e 999 cap) 0)
+      (eqn "age emit chk" (c/cors-emit-max-age-check b p e 999 cap n (fx+ n 2) 1) n)
+      (eqn "age room-1" (c/cors-emit-max-age-check b p e 999 cap n n 1) -18)
+      (eqn "age bad-sz" (c/cors-emit-max-age-check b p e 999 cap (fx+ n 1) 99 0) -1)
+      (same "age emit" d 1 canon 0)
+      (canary "age room-1 untouch" r 0 n 170))))
+
+;; Test Max-Age rejections.
+(def- age-bad ((s str) (p i64) (cap i64) (rc i64) (off i64)) -> i64
+  (let* ((b (framed s p 57)) (e (fx+ p (len s)))
+         ((m !i64-vec) (c/cors-validate-max-age-into b p e 999 cap (i64-vec-make 12 77))))
+    (progn
+      (meta-fail-pin (cat "age bad " s) m rc (fx+ p off))
+      (eqn "age bad chk" (c/cors-max-age-check b p e 999 cap) rc)
+      (eqn "age bad sz" (c/cors-max-age-canonical-size b p e 999 cap) rc)
+      (canary "age bad emit"
+        (c/cors-emit-max-age-into b p e 999 cap 1 (u8-vec-make 5 170) 0) 0 5 170))))
+
+(def- test-max-age () -> i64
+  (let ((maxfx 1152921504606846975))
+    (progn
+      (age-ok "0" 0 0 86400 0 "0")
+      (age-ok "000" 3 0 86400 32 "0")
+      (age-ok " 60 " 1 60 86400 32 "60")
+      (age-ok "  005\t" 2 5 86400 32 "5")
+      (age-ok "86400" 0 86400 86400 0 "86400")
+      (age-ok "1152921504606846975" 4 maxfx maxfx 0 "1152921504606846975")
+      (age-ok (cat (rep "0" 40 "") "1") 0 1 60 32 "1")
+      (age-bad "" 0 86400 -10 0)
+      (age-bad "   " 3 86400 -10 3)
+      (age-bad "-1" 0 86400 -10 0)
+      (age-bad "+1" 2 86400 -10 0)
+      (age-bad "12a" 0 86400 -10 2)
+      (age-bad "12 34" 3 86400 -10 3)
+      (age-bad "86401" 0 86400 -11 4)
+      (age-bad "86401" 3 86400 -11 4)
+      (age-bad "123x" 0 10 -11 1)
+      (age-bad "1152921504606846976" 0 maxfx -11 18)
+      (age-bad "99999999999999999999999" 2 maxfx -11 18)
+      (eqn "age max-len eq" (c/cors-max-age-check (exact "1234") 0 4 4 9999) 0)
+      (eqn "age max-len" (c/cors-max-age-check (exact "1234") 0 4 3 9999) -2)
+      (eqn "age bad cap" (c/cors-max-age-check (exact "1") 0 1 9 -1) -1)
+      (eqn "age bad cap sz" (c/cors-max-age-canonical-size (exact "1") 0 1 9 -1) -1)
+      (eqn "age bad cap emit chk" (c/cors-emit-max-age-check (exact "1") 0 1 9 -1 1 4 0) -1)
+      (meta-fail-pin "age bad cap meta"
+        (c/cors-validate-max-age-into (exact "1") 0 1 9 -1 (i64-vec-make 12 77)) -1 -1)
+      (canary "age bad cap emit"
+        (c/cors-emit-max-age-into (exact "1") 0 1 9 -1 1 (u8-vec-make 4 170) 0) 0 4 170))))
+
+;; Reject one Access-Control-Request-Method vector at start p with sentinel g.
+(def- rm-bad ((s str) (p i64) (g i64) (rc i64) (off i64)) -> i64
+  (let* ((x (framed s p g)) (xe (fx+ p (len s)))
+         ((mx !i64-vec) (c/cors-validate-request-method-into x p xe 99 (i64-vec-make 12 77))))
+    (progn
+      (meta-fail-pin (cat "rm bad " s) mx rc (fx+ p off))
+      (eqn "rm bad chk" (c/cors-request-method-check x p xe 99) rc)
+      (eqn "rm bad sz" (c/cors-request-method-canonical-size x p xe 99) rc)
+      (canary "rm bad emit"
+        (c/cors-emit-request-method-into x p xe 99 3 (u8-vec-make 5 170) 0) 0 5 170))))
+;; Test Access-Control-Request-Method accepted and rejected cases.
+(def- test-req-method () -> i64
+  (let* ((all-non-star "!#$%&'+-.^_`|~09AZaz")
+         (b (framed (cat "  " all-non-star "\t") 3 65))
+         (e (fx+ 3 (fx+ 3 (len all-non-star))))
+         (b0 (exact "GET"))
+         ((m !i64-vec) (c/cors-validate-request-method-into b 3 e 99 (i64-vec-make 12 77)))
+         ((m0 !i64-vec) (c/cors-validate-request-method-into b0 0 3 99 (i64-vec-make 12 77)))
+         ((d !u8-vec) (c/cors-emit-request-method-into b 3 e 99 (len all-non-star)
+                        (u8-vec-make (fx+ (len all-non-star) 2) 170) 1)))
+    (progn
+      (meta-ok-pin "rm ok ows" m 1 1 0 (len all-non-star) 32)
+      (meta-ok-pin "rm ok exact" m0 1 1 0 3 0)
+      (eqn "rm ok sz" (c/cors-request-method-canonical-size b 3 e 99) (len all-non-star))
+      (same "rm emit" d 1 all-non-star 0)
+      (eqn "rm room-1" (c/cors-emit-request-method-check b 3 e 99 (len all-non-star) (len all-non-star) 1) -18)
+      (rm-bad "*" 0 0 -13 0) (rm-bad "*" 3 65 -13 0)
+      (rm-bad "  * " 2 65 -13 2) (rm-bad "*a" 0 0 -13 0)
+      (rm-bad "*foo" 0 0 -13 0) (rm-bad "*bar" 3 65 -13 0)
+      (rm-bad "a*" 2 65 -13 1) (rm-bad "GET *" 0 0 -13 4)
+      (rm-bad "" 0 65 -14 0) (rm-bad "  " 3 65 -14 2)
+      (rm-bad "GET POST" 2 65 -14 4) (rm-bad "GET/1" 0 0 -14 3)
+      (eqn "rm max-len eq" (c/cors-request-method-check (exact "GET") 0 3 3) 0)
+      (eqn "rm max-len" (c/cors-request-method-check (exact "GET") 0 3 2) -2))))
+
+;; Check list acceptance, canonical emission, iterator parity and idempotence.
+(def- list-ok ((s str) (f i64) (cnt i64) (wild i64) (seen i64) (canon str)) -> i64
+  (let* ((b (framed s 3 44)) (e (fx+ 3 (len s))) (n (len canon))
+         ((m !i64-vec) (c/cors-validate-list-into b 3 e f (len s) (fx+ cnt 1) (i64-vec-make 12 77)))
+         ((d !u8-vec) (c/cors-emit-list-into b 3 e f (len s) (fx+ cnt 1) n
+                        (u8-vec-make (fx+ n 2) 170) 1))
+         ((r !u8-vec) (c/cors-emit-list-into b 3 e f (len s) (fx+ cnt 1) n
+                        (u8-vec-make n 170) 1)))
+    (progn
+      (meta-ok-pin (cat "list ok " s) m wild cnt 0 n seen)
+      (eqn "list chk" (c/cors-list-check b 3 e f (len s) cnt) 0)
+      (eqn "list sz" (c/cors-list-canonical-size b 3 e f (len s) cnt) n)
+      (eqn "list emit chk" (c/cors-emit-list-check b 3 e f (len s) cnt n (fx+ n 2) 1) n)
+      (same "list emit" d 1 canon 0)
+      (eqn "list left" (u8-vec-ref d 0) 170) (eqn "list right" (u8-vec-ref d (fx+ n 1)) 170)
+      (if (fx= n 0) 0 (canary "list room-1" r 0 n 170))
+      (eqn "list walk" (walk s b 3 e f 1 (fx+ e 1) 0 (i64-vec-make 7 77)) cnt)
+      (eqn "list idem" (c/cors-list-check d 1 (fx+ 1 n) f n cnt) (if (and (fx= cnt 0) (fx= (fxand f 2) 0)) -15 0)))))
+
+;; Check list refusal at start 0 and start 3 with continuation sentinels.
+(def- list-bad ((s str) (f i64) (mi i64) (rc i64) (off i64)) -> i64
+  (let* ((b0 (framed s 0 97)) (b3 (framed s 3 44)) (e0 (len s)) (e3 (fx+ 3 (len s)))
+         ((m0 !i64-vec) (c/cors-validate-list-into b0 0 e0 f 999 mi (i64-vec-make 12 77)))
+         ((m3 !i64-vec) (c/cors-validate-list-into b3 3 e3 f 999 mi (i64-vec-make 12 77))))
+    (progn
+      (meta-fail-pin (cat "list bad0 " s) m0 rc off)
+      (meta-fail-pin (cat "list bad3 " s) m3 rc (fx+ 3 off))
+      (eqn "list bad chk" (c/cors-list-check b3 3 e3 f 999 mi) rc)
+      (eqn "list bad sz" (c/cors-list-canonical-size b3 3 e3 f 999 mi) rc)
+      (canary "list bad emit" (c/cors-emit-list-into b3 3 e3 f 999 mi 2 (u8-vec-make 6 170) 0) 0 6 170)
+      (if (fx< rc -3) (walk s b3 3 e3 f rc (fx+ 3 off) 0 (i64-vec-make 7 77)) 0))))
+
+(def- test-lists () -> i64
+  (progn
+    (list-ok "GET" 0 1 0 0 "GET")
+    (list-ok "a,b" 0 2 0 32 "a, b")
+    (list-ok "a, b" 0 2 0 0 "a, b")
+    (list-ok "a , b" 0 2 0 32 "a, b")
+    (list-ok "a,\tb" 0 2 0 32 "a, b")
+    (list-ok "a,  b" 0 2 0 32 "a, b")
+    (list-ok " a, b" 0 2 0 32 "a, b")
+    (list-ok "a, b " 0 2 0 32 "a, b")
+    (list-ok "  GET , POST ,\tDELETE " 0 3 0 32 "GET, POST, DELETE")
+    (list-ok "*" 0 1 1 2 "*")
+    (list-ok "GET, *" 0 2 1 2 "GET, *")
+    (list-ok "" 2 0 0 1 "")
+    (list-ok "   " 2 0 0 33 "")
+    (list-ok ",,," 2 0 0 33 "")
+    (list-ok ",a" 2 1 0 33 "a")
+    (list-ok "a," 2 1 0 33 "a")
+    (list-ok "a, " 2 1 0 33 "a")
+    (list-ok ", GET , , POST ," 2 2 0 33 "GET, POST")
+    (list-ok "GET, POST" 4 2 0 0 "GET, POST")
+    (list-ok "*foo" 4 1 0 0 "*foo")
+    (list-ok "*bar, GET" 4 2 0 0 "*bar, GET")
+    (list-bad "" 0 9 -15 0)
+    (list-bad "   " 0 9 -15 3)
+    (list-bad ",GET" 0 9 -15 0)
+    (list-bad "GET," 0 9 -15 4)
+    (list-bad "GET, " 0 9 -15 5)
+    (list-bad "GET,,POST" 0 9 -15 4)
+    (list-bad "GET, ,POST" 0 9 -15 5)
+    (list-bad "*" 4 9 -13 0)
+    (list-bad "GET, *" 4 9 -13 5)
+    (list-bad "GET, POST" 0 1 -3 5)
+    (list-bad "GET POST" 0 9 -14 4)
+    (list-bad "a:b" 0 9 -14 1)
+    (list-bad "GET, a@b" 0 9 -14 6)
+    ;; Pin wildcard item slot directly.
+    (let (((it !i64-vec) (c/cors-next-token-into (framed "*" 3 44) 3 4 0 (i64-vec-make 7 77))))
+      (progn
+        (eqn "wild item off" (c/cors-item-off it) 3)
+        (eqn "wild item len" (c/cors-item-span-len it) 1)
+        (eqn "wild item flag" (c/cors-item-wildcard it) 1)
+        (eqn "wild item next" (c/cors-item-next it) 5)
+        (eqn "wild item rc" (c/cors-item-rc it) 0)
+        (slots "wild item tail" it 5 7 77)))
+    ;; Non-standalone token starting with '*' is not a wildcard.
+    (let (((it2 !i64-vec) (c/cors-next-token-into (framed "*foo" 3 44) 3 7 4 (i64-vec-make 7 77))))
+      (progn
+        (eqn "star-prefix item off" (c/cors-item-off it2) 3)
+        (eqn "star-prefix item len" (c/cors-item-span-len it2) 4)
+        (eqn "star-prefix item flag" (c/cors-item-wildcard it2) 0)
+        (eqn "star-prefix item rc" (c/cors-item-rc it2) 0)))
+    ;; Request-Headers always forbids "*" regardless of whether caller sets bit 2.
+    (eqn "reqhdr f0 *" (c/cors-request-headers-check (exact "*") 0 1 0 99 9) -13)
+    (eqn "reqhdr f2 *" (c/cors-request-headers-check (exact "*") 0 1 2 99 9) -13)
+    (eqn "reqhdr f4 *" (c/cors-request-headers-check (exact "*") 0 1 4 99 9) -13)
+    (eqn "reqhdr f6 *" (c/cors-request-headers-check (exact "*") 0 1 6 99 9) -13)
+    (eqn "reqhdr f4 ok" (c/cors-request-headers-check (exact "X-A, X-B") 0 8 4 99 9) 0)
+    (eqn "reqhdr f8 bad" (c/cors-request-headers-check (exact "X-A") 0 3 8 99 9) -1)
+    (meta-ok-pin "reqhdr meta ok"
+      (c/cors-validate-request-headers-into (exact "X-A, X-B") 0 8 0 99 9 (i64-vec-make 12 77))
+      0 2 0 8 0)
+    (meta-fail-pin "reqhdr meta f0 *"
+      (c/cors-validate-request-headers-into (exact "*") 0 1 0 99 9 (i64-vec-make 12 77)) -13 0)
+    (meta-fail-pin "reqhdr meta f2 *"
+      (c/cors-validate-request-headers-into (exact "*") 0 1 2 99 9 (i64-vec-make 12 77)) -13 0)
+    (meta-fail-pin "reqhdr meta f4 *"
+      (c/cors-validate-request-headers-into (exact "*") 0 1 4 99 9 (i64-vec-make 12 77)) -13 0)
+    (meta-fail-pin "reqhdr meta f6 *"
+      (c/cors-validate-request-headers-into (exact "*") 0 1 6 99 9 (i64-vec-make 12 77)) -13 0)
+    (meta-fail-pin "reqhdr meta f8 bad"
+      (c/cors-validate-request-headers-into (exact "X-A") 0 3 8 99 9 (i64-vec-make 12 77)) -1 -1)))
+
+;; Check every single-char flip, case flip, and length neighbor of "Authorization".
+(def- auth-flip-sweep ((hwild &u8-vec) (i i64)) -> i64
+  (if (fx= i 13) 0
+    (let* ((base "authorization")
+           (bad (u8-vec-set (framed base 3 65) (fx+ 3 i) (if (fx= (byte base i) 120) 121 120)))
+           (up (u8-vec-set (framed base 3 65) (fx+ 3 i) (fx- (byte base i) 32))))
+      (progn
+        (eqn (cat "auth flip " (str i))
+          (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 bad 3 16) 1)
+        (eqn (cat "auth case " (str i))
+          (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 up 3 16) 0)
+        (auth-flip-sweep hwild (fx+ i 1))))))
+
+;; Check null-origin policy matrix across flags 1, 3, 5, 7 and policy-flags 0..3.
+(def- null-policy-flags ((acao-null &u8-vec) (acac-true &u8-vec) (acac-false &u8-vec)
+                         (acac-up &u8-vec) (acac-ext &u8-vec) (empty &u8-vec) (f i64)) -> i64
+  (progn
+    (eqn "pol null p0" (c/cors-check-response-policy acao-null 0 4 1 acac-true 0 4 f 0 99) -17)
+    (eqn "pol null p1" (c/cors-check-response-policy acao-null 0 4 1 acac-true 0 4 f 1 99) 0)
+    (eqn "pol null p2" (c/cors-check-response-policy acao-null 0 4 1 acac-true 0 4 f 2 99) -17)
+    (eqn "pol null p3" (c/cors-check-response-policy acao-null 0 4 1 acac-true 0 4 f 3 99) 0)
+    (eqn "pol null bad false p0" (c/cors-check-response-policy acao-null 0 4 1 acac-false 0 5 f 0 99) -9)
+    (eqn "pol null bad false p1" (c/cors-check-response-policy acao-null 0 4 1 acac-false 0 5 f 1 99) -9)
+    (eqn "pol null bad false p2" (c/cors-check-response-policy acao-null 0 4 1 acac-false 0 5 f 2 99) -9)
+    (eqn "pol null bad false p3" (c/cors-check-response-policy acao-null 0 4 1 acac-false 0 5 f 3 99) -9)
+    (eqn "pol null bad TRUE p1" (c/cors-check-response-policy acao-null 0 4 1 acac-up 0 4 f 1 99) -9)
+    (eqn "pol null bad true1 p1" (c/cors-check-response-policy acao-null 0 4 1 acac-ext 0 5 f 1 99) -9)
+    (eqn "pol null bad empty p1" (c/cors-check-response-policy acao-null 0 4 1 empty 0 0 f 1 99) -9)
+    (eqn "pol null nocred p0" (c/cors-check-response-policy acao-null 0 4 0 empty 0 0 f 0 99) 0)
+    (eqn "pol null nocred p2" (c/cors-check-response-policy acao-null 0 4 0 empty 0 0 f 2 99) -9)))
+
+;; Check membership edge cases: empty elements, forbid-wildcard, star prefixes, continuation bytes behind end.
+(def- test-membership-faults () -> i64
+  (let ((methods (framed "GET, POST" 3 88))
+        (m-emp-tr (framed "GET, " 3 88)) (m-emp-ld (framed ", GET" 3 88))
+        (m-emp-md (framed "GET,,POST" 3 88)) (m-wild (framed "*" 3 88))
+        (m-wild-l (framed "GET, *" 3 88)) (m-star-p (framed "*foo, GET" 3 88))
+        (m-cont (exact "xGET, POST, DELETEy"))
+        (h-emp-tr (framed "X-A, " 3 88)) (h-emp-ld (framed ", X-A" 3 88))
+        (h-emp-md (framed "X-A,,X-B" 3 88)) (h-wild (framed "*" 3 88))
+        (h-wild-l (framed "X-A, *" 3 88)) (h-star-p (framed "*bar, X-A" 3 88))
+        (h-list (framed "X-Foo, Accept" 3 88)) (empty (exact ""))
+        (tgt-get (exact "xxxGETxxx")) (tgt-xfoo (exact "xxxX-Fooxxx"))
+        (tgt-auth (exact "xxxAuthorizationsxxx")))
+    (progn
+      ;; Empty list element without flag=2: refused BOTH when target IS found AND NOT found.
+      (eqn "m emp tr hit" (c/cors-list-contains-method-check m-emp-tr 3 8 0 99 9 0 (exact "GET") 0 3) -15)
+      (eqn "m emp tr miss" (c/cors-list-contains-method-check m-emp-tr 3 8 0 99 9 0 (exact "DELETE") 0 6) -15)
+      (eqn "m emp ld hit" (c/cors-list-contains-method-check m-emp-ld 3 8 0 99 9 0 (exact "GET") 0 3) -15)
+      (eqn "m emp ld miss" (c/cors-list-contains-method-check m-emp-ld 3 8 0 99 9 0 (exact "DELETE") 0 6) -15)
+      (eqn "m emp md hit" (c/cors-list-contains-method-check m-emp-md 3 12 0 99 9 0 (exact "GET") 0 3) -15)
+      (eqn "m emp md miss" (c/cors-list-contains-method-check m-emp-md 3 12 0 99 9 0 (exact "DELETE") 0 6) -15)
+      (eqn "m empty list" (c/cors-list-contains-method-check empty 0 0 0 99 9 0 (exact "GET") 0 3) -15)
+      (yes "m emp tr ? nil" (not (c/cors-list-contains-method? m-emp-tr 3 8 0 99 9 0 (exact "GET") 0 3)))
+      (eqn "m emp tr allow" (c/cors-list-contains-method-check m-emp-tr 3 8 2 99 9 0 (exact "GET") 0 3) 1)
+      (eqn "m emp tr allow miss" (c/cors-list-contains-method-check m-emp-tr 3 8 2 99 9 0 (exact "DELETE") 0 6) 0)
+      (eqn "h emp tr hit" (c/cors-list-contains-header-check h-emp-tr 3 8 0 99 9 0 (exact "x-a") 0 3) -15)
+      (eqn "h emp tr miss" (c/cors-list-contains-header-check h-emp-tr 3 8 0 99 9 0 (exact "x-z") 0 3) -15)
+      (eqn "h emp ld hit" (c/cors-list-contains-header-check h-emp-ld 3 8 0 99 9 0 (exact "x-a") 0 3) -15)
+      (eqn "h emp ld miss" (c/cors-list-contains-header-check h-emp-ld 3 8 0 99 9 0 (exact "x-z") 0 3) -15)
+      (eqn "h emp md hit" (c/cors-list-contains-header-check h-emp-md 3 11 0 99 9 0 (exact "x-a") 0 3) -15)
+      (eqn "h emp md miss" (c/cors-list-contains-header-check h-emp-md 3 11 0 99 9 0 (exact "x-z") 0 3) -15)
+      (eqn "h empty list" (c/cors-list-contains-header-check empty 0 0 0 99 9 0 (exact "x-a") 0 3) -15)
+      (yes "h emp tr ? nil" (not (c/cors-list-contains-header? h-emp-tr 3 8 0 99 9 0 (exact "x-a") 0 3)))
+      (eqn "h emp tr allow" (c/cors-list-contains-header-check h-emp-tr 3 8 2 99 9 0 (exact "x-a") 0 3) 1)
+      (eqn "h emp tr allow miss" (c/cors-list-contains-header-check h-emp-tr 3 8 2 99 9 0 (exact "x-z") 0 3) 0)
+      ;; Words starting with '*' are NOT wildcards.
+      (eqn "m *foo miss" (c/cors-list-contains-method-check m-star-p 3 12 0 99 9 0 (exact "DELETE") 0 6) 0)
+      (eqn "m *foo hit" (c/cors-list-contains-method-check m-star-p 3 12 0 99 9 0 (exact "GET") 0 3) 1)
+      (eqn "h *bar miss" (c/cors-list-contains-header-check h-star-p 3 12 0 99 9 0 (exact "X-Other") 0 7) 0)
+      (eqn "h *bar lit" (c/cors-list-contains-header-check h-star-p 3 12 0 99 9 0 (exact "*bar") 0 4) 1)
+      ;; FORBID-WILDCARD (flag=4 and flag=6) inside list membership checks.
+      (eqn "m forb * f4 hit" (c/cors-list-contains-method-check m-wild 3 4 4 99 9 0 (exact "GET") 0 3) -13)
+      (eqn "m forb * f4 cred" (c/cors-list-contains-method-check m-wild 3 4 4 99 9 1 (exact "GET") 0 3) -13)
+      (eqn "m forb *, f6" (c/cors-list-contains-method-check m-wild-l 3 9 6 99 9 0 (exact "GET") 0 3) -13)
+      (yes "m forb * ? nil" (not (c/cors-list-contains-method? m-wild 3 4 4 99 9 0 (exact "GET") 0 3)))
+      (eqn "h forb * f4 hit" (c/cors-list-contains-header-check h-wild 3 4 4 99 9 0 (exact "X-A") 0 3) -13)
+      (eqn "h forb * f4 cred" (c/cors-list-contains-header-check h-wild 3 4 4 99 9 1 (exact "X-A") 0 3) -13)
+      (eqn "h forb *, f6" (c/cors-list-contains-header-check h-wild-l 3 9 6 99 9 0 (exact "X-A") 0 3) -13)
+      (yes "h forb * ? nil" (not (c/cors-list-contains-header? h-wild 3 4 4 99 9 0 (exact "X-A") 0 3)))
+      ;; Continuation bytes behind target end and list end.
+      (eqn "m cont tgt GE" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 tgt-get 3 5) 0)
+      (eqn "m cont tgt GET" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 tgt-get 3 6) 1)
+      (eqn "m cont list" (c/cors-list-contains-method-check m-cont 1 10 0 99 9 0 (exact "DELETE") 0 6) 0)
+      (eqn "h cont tgt X-Fo" (c/cors-list-contains-header-check h-list 3 16 0 99 9 0 tgt-xfoo 3 7) 0)
+      (eqn "h cont tgt X-Foo" (c/cors-list-contains-header-check h-list 3 16 0 99 9 0 tgt-xfoo 3 8) 1)
+      ;; Authorization exact length and every single-character/case flip.
+      (eqn "h * Authorizatio" (c/cors-list-contains-header-check h-wild 3 4 0 99 9 0 tgt-auth 3 15) 1)
+      (eqn "h * Authorization" (c/cors-list-contains-header-check h-wild 3 4 0 99 9 0 tgt-auth 3 16) 0)
+      (eqn "h * Authorizations" (c/cors-list-contains-header-check h-wild 3 4 0 99 9 0 tgt-auth 3 17) 1)
+      (auth-flip-sweep h-wild 0))))
+
+;; Check response-policy slices starting at > 0 with differing bytes before start and valid continuation after end.
+(def- test-policy-slices () -> i64
+  (let ((ao-ok (exact "zzhttps://a.test:443/bad"))
+        (ao-star (exact "zz*https://a.test"))
+        (ao-null (exact "zznull://a.test"))
+        (ac-true (exact "yytrue1"))
+        (ac-false (exact "yyfalse1"))
+        (empty (exact "")))
+    (progn
+      (eqn "pol slice ok p0" (c/cors-check-response-policy ao-ok 2 16 1 ac-true 2 6 0 0 99) 0)
+      (eqn "pol slice ok p2" (c/cors-check-response-policy ao-ok 2 16 1 ac-true 2 6 0 2 99) 0)
+      (eqn "pol slice ok no-acac p2" (c/cors-check-response-policy ao-ok 2 16 0 empty 0 0 0 2 99) -9)
+      (eqn "pol slice ok bad-acac" (c/cors-check-response-policy ao-ok 2 16 1 ac-false 2 7 0 0 99) -9)
+      (eqn "pol slice ok ml eq" (c/cors-check-response-policy ao-ok 2 16 1 ac-true 2 6 0 0 14) 0)
+      (eqn "pol slice ok ml-1" (c/cors-check-response-policy ao-ok 2 16 1 ac-true 2 6 0 0 13) -2)
+      (eqn "pol slice * + true" (c/cors-check-response-policy ao-star 2 3 1 ac-true 2 6 0 0 99) -16)
+      (eqn "pol slice * p2" (c/cors-check-response-policy ao-star 2 3 0 empty 0 0 0 2 99) -16)
+      (eqn "pol slice * p0" (c/cors-check-response-policy ao-star 2 3 0 empty 0 0 0 0 99) 0)
+      (eqn "pol slice * forb" (c/cors-check-response-policy ao-star 2 3 1 ac-true 2 6 4 0 99) -13)
+      (eqn "pol slice * acac ml" (c/cors-check-response-policy ao-star 2 3 1 ac-true 2 6 0 0 3) -2)
+      (eqn "pol slice null f0" (c/cors-check-response-policy ao-null 2 6 1 ac-true 2 6 0 0 99) -12)
+      (eqn "pol slice null p0" (c/cors-check-response-policy ao-null 2 6 1 ac-true 2 6 1 0 99) -17)
+      (eqn "pol slice null p1" (c/cors-check-response-policy ao-null 2 6 1 ac-true 2 6 1 1 99) 0)
+      (eqn "pol slice null bad-acac p1" (c/cors-check-response-policy ao-null 2 6 1 ac-false 2 7 1 1 99) -9)
+      (eqn "pol slice acao bounds" (c/cors-check-response-policy ao-ok 2 25 0 empty 0 0 0 0 99) -1)
+      (eqn "pol slice acac bounds" (c/cors-check-response-policy ao-ok 2 16 1 ac-true 2 8 0 0 99) -1)
+      (eqn "vary slice *" (c/cors-policy-needs-vary-origin ao-star 2 3 0 99) 0)
+      (eqn "vary slice ok" (c/cors-policy-needs-vary-origin ao-ok 2 16 0 99) 1)
+      (eqn "vary slice null" (c/cors-policy-needs-vary-origin ao-null 2 6 1 99) 1))))
+;; Full 256-byte case-insensitive and case-sensitive byte-pair sweep (catches ^ vs ~).
+(def- ci-pair-sweep ((b i64)) -> i64
+  (if (fx= b 128) 0
+    (let ((b2 (fx+ b 32)))
+      (if (and (ref-tchar? b) (not (fx= b 42)) (ref-tchar? b2) (not (fx= b2 42)))
+        (let ((lst (u8-vec-set (framed "X-a" 3 44) 5 b))
+              (tgt (u8-vec-set (framed "X-a" 4 88) 6 b2))
+              (want-ci (if (and (fx>= b 65) (fx<= b 90)) 1 0)))
+          (progn
+            (eqn (cat "ci pair " (str b))
+              (c/cors-list-contains-header-check lst 3 6 0 99 9 0 tgt 4 7) want-ci)
+            (eqn (cat "cs pair " (str b))
+              (c/cors-list-contains-method-check lst 3 6 0 99 9 0 tgt 4 7) 0)
+            (ci-pair-sweep (fx+ b 1))))
+        (ci-pair-sweep (fx+ b 1))))))
+;; Membership and combined Fetch response policy invariants.
+(def- test-security-policy () -> i64
+  (let ((methods (framed "GET, POST" 3 88)) (mwild (framed "*" 3 88)) (mbad (exact "GET, bad@hdr"))
+        (hwild (framed "*" 3 88)) (hauth (framed "*, Authorization" 3 88)) (hbad (exact "X-A, bad hdr"))
+        (hlist (framed "X-Foo, Content-Type" 3 88)) (hextra (exact "*, X-A, X-B"))
+        (acao-star (exact "*")) (acao-null (exact "null")) (acao-ok (exact "https://app.example"))
+        (acao-bad-sch (exact "HTTP://x")) (creds-long (exact "true     "))
+        (acac-true (exact "true")) (acac-false (exact "false"))
+        (acac-up (exact "TRUE")) (acac-ext (exact "true1")) (empty (exact "")))
+    (progn
+      ;; Method membership: case-sensitive, non-zero offsets, length mismatch, credentialed "*".
+      (eqn "meth GET" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 (framed "GET" 4 71) 4 7) 1)
+      (yes "meth GET?" (c/cors-list-contains-method? methods 3 12 0 99 9 0 (framed "GET" 4 71) 4 7))
+      (eqn "meth get cs" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 (framed "get" 4 71) 4 7) 0)
+      (eqn "meth longer GETX" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 (framed "GETX" 4 71) 4 8) 0)
+      (eqn "meth shorter GE" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 (framed "GE" 4 71) 4 6) 0)
+      (eqn "meth * nocred" (c/cors-list-contains-method-check mwild 3 4 0 99 9 0 (framed "DELETE" 4 68) 4 10) 1)
+      (eqn "meth * cred" (c/cors-list-contains-method-check mwild 3 4 0 99 9 1 (framed "DELETE" 4 68) 4 10) 0)
+      (eqn "meth fail-closed" (c/cors-list-contains-method-check mbad 0 12 0 99 9 0 (framed "GET" 4 71) 4 7) -14)
+      (eqn "meth bad cred-mode" (c/cors-list-contains-method-check methods 3 12 0 99 9 2 (exact "GET") 0 3) -1)
+      (eqn "meth bad tgt *" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 (exact "*") 0 1) -1)
+      (eqn "meth bad tgt empty" (c/cors-list-contains-method-check methods 3 12 0 99 9 0 empty 0 0) -1)
+      ;; Header membership: case-insensitive, non-zero offsets, length mismatch, Auth exclusion, credentialed "*".
+      (eqn "hdr ci" (c/cors-list-contains-header-check hlist 3 22 0 99 9 0 (framed "x-foo" 4 88) 4 9) 1)
+      (yes "hdr ci?" (c/cors-list-contains-header? hlist 3 22 0 99 9 1 (framed "content-type" 4 67) 4 16))
+      (eqn "hdr longer X-Foo-Bar" (c/cors-list-contains-header-check hlist 3 22 0 99 9 0 (framed "X-Foo-Bar" 4 88) 4 13) 0)
+      (eqn "hdr shorter X-Fo" (c/cors-list-contains-header-check hlist 3 22 0 99 9 0 (framed "X-Fo" 4 88) 4 8) 0)
+      (eqn "hdr ^ vs ~" (c/cors-list-contains-header-check (framed "X-^" 3 88) 3 6 0 99 9 0 (framed "X-~" 4 88) 4 7) 0)
+      (eqn "hdr * nocred X-Key" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (framed "X-Key" 4 88) 4 9) 1)
+      (eqn "hdr * nocred Auth" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (framed "Authorization" 4 65) 4 17) 0)
+      (eqn "hdr * nocred auth" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (framed "authorization" 4 97) 4 17) 0)
+      (eqn "hdr * nocred AUTH" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (framed "AUTHORIZATION" 4 65) 4 17) 0)
+      (eqn "hdr explicit Auth" (c/cors-list-contains-header-check hauth 3 19 0 99 9 0 (framed "authorization" 4 97) 4 17) 1)
+      (eqn "hdr * cred X-Key" (c/cors-list-contains-header-check hwild 3 4 0 99 9 1 (framed "X-Key" 4 88) 4 9) 0)
+      (eqn "hdr * cred Auth" (c/cors-list-contains-header-check hauth 3 19 0 99 9 1 (framed "Authorization" 4 65) 4 17) 1)
+      (eqn "hdr fail-closed" (c/cors-list-contains-header-check hbad 0 12 0 99 9 0 (exact "X-A") 0 3) -14)
+      (eqn "hdr max-items fc" (c/cors-list-contains-header-check hextra 0 11 0 99 2 0 (exact "X-A") 0 3) -3)
+      (eqn "hdr bad cred-mode 2" (c/cors-list-contains-header-check hlist 3 22 0 99 9 2 (exact "X-Foo") 0 5) -1)
+      (eqn "hdr bad cred-mode -1" (c/cors-list-contains-header-check hlist 3 22 0 99 9 -1 (exact "X-Foo") 0 5) -1)
+      (yes "hdr bad cred-mode 2 ?" (not (c/cors-list-contains-header? hlist 3 22 0 99 9 2 (exact "X-Foo") 0 5)))
+      (eqn "meth bad cred-mode -1" (c/cors-list-contains-method-check methods 3 12 0 99 9 -1 (exact "GET") 0 3) -1)
+      (yes "meth bad cred-mode 2 ?" (not (c/cors-list-contains-method? methods 3 12 0 99 9 2 (exact "GET") 0 3)))
+      (eqn "hdr bad tgt *" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (exact "*") 0 1) -1)
+      (eqn "hdr bad tgt empty" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 empty 0 0) -1)
+      (eqn "hdr bad tgt comma" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (exact "a,b") 0 3) -1)
+      (eqn "hdr bad tgt @" (c/cors-list-contains-header-check hwild 3 4 0 99 9 0 (exact "X-@") 0 3) -1)
+      (test-membership-faults)
+      (test-policy-slices)
+      (ci-pair-sweep 0)
+      ;; Combined response policy checker incl. credentialed request and max-len ordering.
+      (eqn "pol * no-cred p0" (c/cors-check-response-policy acao-star 0 1 0 empty 0 0 0 0 99) 0)
+      (eqn "pol * no-cred p1" (c/cors-check-response-policy acao-star 0 1 0 empty 0 0 0 1 99) 0)
+      (eqn "pol * req-cred no-acac p2" (c/cors-check-response-policy acao-star 0 1 0 empty 0 0 0 2 99) -16)
+      (eqn "pol * req-cred no-acac p3" (c/cors-check-response-policy acao-star 0 1 0 empty 0 0 0 3 99) -16)
+      (eqn "pol * forb req-cred" (c/cors-check-response-policy acao-star 0 1 0 empty 0 0 4 2 99) -13)
+      (eqn "pol ok req-cred no-acac" (c/cors-check-response-policy acao-ok 0 19 0 empty 0 0 0 2 99) -9)
+      (eqn "pol ok req-cred + true" (c/cors-check-response-policy acao-ok 0 19 1 acac-true 0 4 0 2 99) 0)
+      (eqn "pol * + true" (c/cors-check-response-policy acao-star 0 1 1 acac-true 0 4 0 0 99) -16)
+      (eqn "pol * + true p1" (c/cors-check-response-policy acao-star 0 1 1 acac-true 0 4 0 1 99) -16)
+      (eqn "pol * + true p2" (c/cors-check-response-policy acao-star 0 1 1 acac-true 0 4 0 2 99) -16)
+      (eqn "pol * + false" (c/cors-check-response-policy acao-star 0 1 1 acac-false 0 5 0 0 99) -9)
+      (eqn "pol * + TRUE" (c/cors-check-response-policy acao-star 0 1 1 acac-up 0 4 0 0 99) -9)
+      (eqn "pol * + true1" (c/cors-check-response-policy acao-star 0 1 1 acac-ext 0 5 0 0 99) -9)
+      (eqn "pol * forb + true" (c/cors-check-response-policy acao-star 0 1 1 acac-true 0 4 4 0 99) -13)
+      (eqn "pol null no-flag" (c/cors-check-response-policy acao-null 0 4 1 acac-true 0 4 0 0 99) -12)
+      (null-policy-flags acao-null acac-true acac-false acac-up acac-ext empty 1)
+      (null-policy-flags acao-null acac-true acac-false acac-up acac-ext empty 3)
+      (null-policy-flags acao-null acac-true acac-false acac-up acac-ext empty 5)
+      (null-policy-flags acao-null acac-true acac-false acac-up acac-ext empty 7)
+      (eqn "pol ok + true" (c/cors-check-response-policy acao-ok 0 19 1 acac-true 0 4 0 0 99) 0)
+      (eqn "pol ok + false" (c/cors-check-response-policy acao-ok 0 19 1 acac-false 0 5 0 0 99) -9)
+      (eqn "pol ok acac max-len" (c/cors-check-response-policy acao-ok 0 19 1 acac-true 0 4 0 0 3) -2)
+      (eqn "pol HTTP://x + overlong creds" (c/cors-check-response-policy acao-bad-sch 0 8 1 creds-long 0 9 0 0 8) -2)
+      (eqn "pol HTTP://x + short creds" (c/cors-check-response-policy acao-bad-sch 0 8 1 acac-false 0 5 0 0 8) -5)
+      (eqn "pol HTTP://x + absent creds" (c/cors-check-response-policy acao-bad-sch 0 8 0 creds-long 0 9 0 0 8) -5)
+      (eqn "pol acao max-len" (c/cors-check-response-policy acao-ok 0 19 0 empty 0 0 0 0 5) -2)
+      (eqn "pol bad present" (c/cors-check-response-policy acao-ok 0 19 2 empty 0 0 0 0 99) -1)
+      (eqn "pol bad pflags 4" (c/cors-check-response-policy acao-ok 0 19 0 empty 0 0 0 4 99) -1)
+      (eqn "pol bad pflags -1" (c/cors-check-response-policy acao-ok 0 19 0 empty 0 0 0 -1 99) -1)
+      (eqn "pol bad flags 8" (c/cors-check-response-policy acao-bad-sch 0 8 1 creds-long 0 9 8 0 8) -1)
+      (eqn "pol bad ml -1" (c/cors-check-response-policy acao-bad-sch 0 8 1 creds-long 0 9 0 0 -1) -1)
+      (eqn "vary *" (c/cors-policy-needs-vary-origin acao-star 0 1 0 99) 0)
+      (eqn "vary ok" (c/cors-policy-needs-vary-origin acao-ok 0 19 0 99) 1)
+      (eqn "vary null" (c/cors-policy-needs-vary-origin acao-null 0 4 1 99) 1))))
+
+;; Argument validation, short vectors, raw corrupt slots and message uniqueness.
+(def- meta-accessor ((k i64) (m &i64-vec)) -> i64
+  (case k
+    (0 (c/cors-meta-rc m)) (1 (c/cors-meta-err-off m)) (2 (c/cors-meta-kind m))
+    (3 (c/cors-meta-item-count m)) (4 (c/cors-meta-value m)) (5 (c/cors-meta-scheme-len m))
+    (6 (c/cors-meta-host-off m)) (7 (c/cors-meta-host-len m)) (8 (c/cors-meta-canon-len m))
+    (else (c/cors-meta-flags-seen m))))
+(def- item-accessor ((k i64) (o &i64-vec)) -> i64
+  (case k
+    (0 (c/cors-item-off o)) (1 (c/cors-item-span-len o)) (2 (c/cors-item-wildcard o))
+    (3 (c/cors-item-next o)) (else (c/cors-item-rc o))))
+(def- test-slots-and-args () -> i64
+  (let ((b (exact "https://a.test"))
+        (hi (i64-vec-make 10 9223372036854775807))
+        (lo (i64-vec-make 10 -9223372036854775808))
+        (big (i64-vec-make 10 1152921504606846976))
+        (negbig (i64-vec-make 10 -1152921504606846977))
+        (neg2 (i64-vec-make 10 -2))
+        (neg18 (i64-vec-make 10 -18))
+        (maxfx (i64-vec-make 10 1152921504606846975))
+        (v777 (i64-vec-make 10 777))
+        (rcbad (i64-vec-make 10 -19))
+        (shortm (i64-vec-make 9 77))
+        (shortm0 (i64-vec-make 9 0))
+        (shorto (i64-vec-make 4 77))
+        (shorto0 (i64-vec-make 4 0)))
+    (progn
+      ;; Pin every exported constant and constructor default.
+      (eqn "const FLAG-NONE" (c/FLAG-NONE) 0)
+      (eqn "const FLAG-ALLOW-NULL-ORIGIN" (c/FLAG-ALLOW-NULL-ORIGIN) 1)
+      (eqn "const FLAG-ALLOW-EMPTY-ELEMENTS" (c/FLAG-ALLOW-EMPTY-ELEMENTS) 2)
+      (eqn "const FLAG-FORBID-WILDCARD" (c/FLAG-FORBID-WILDCARD) 4)
+      (eqn "const ORIGIN-KIND-WILDCARD" (c/ORIGIN-KIND-WILDCARD) 1)
+      (eqn "const ORIGIN-KIND-NULL" (c/ORIGIN-KIND-NULL) 2)
+      (eqn "const ORIGIN-KIND-TUPLE" (c/ORIGIN-KIND-TUPLE) 3)
+      (eqn "const POLICY-NONE" (c/POLICY-NONE) 0)
+      (eqn "const POLICY-ALLOW-NULL-WITH-CREDENTIALS" (c/POLICY-ALLOW-NULL-WITH-CREDENTIALS) 1)
+      (eqn "const POLICY-CREDENTIALED-REQUEST" (c/POLICY-CREDENTIALED-REQUEST) 2)
+      (eqn "const cors-meta-len" (c/cors-meta-len) 10)
+      (eqn "const cors-item-len" (c/cors-item-len) 5)
+      (slots "meta-new init" (c/cors-meta-new) 0 10 -1)
+      (slots "item-new init" (c/cors-item-new) 0 5 -1)
+      (eqn "arg neg start" (c/cors-origin-check b -1 5 0 99) -1)
+      (eqn "arg start>end" (c/cors-origin-check b 6 5 0 99) -1)
+      (eqn "arg end>len" (c/cors-origin-check b 0 99 0 99) -1)
+      (eqn "arg flags 8" (c/cors-origin-check b 0 14 8 99) -1)
+      (eqn "arg flags -1" (c/cors-origin-check b 0 14 -1 99) -1)
+      (eqn "arg neg ml" (c/cors-origin-check b 0 14 0 -1) -1)
+      (eqn "arg neg mi" (c/cors-list-check b 0 1 0 99 -1) -1)
+      (eqn "arg neg wp" (c/cors-emit-origin-check b 0 14 0 99 14 20 -1) -1)
+      (eqn "arg wp>dlen" (c/cors-emit-origin-check b 0 14 0 99 14 20 21) -1)
+      (eqn "arg neg size" (c/cors-emit-origin-check b 0 14 0 99 -1 20 0) -1)
+      (slots "short meta untouched" (c/cors-validate-origin-into b 0 14 0 99 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short cred untouched" (c/cors-validate-credentials-into (exact "true") 0 4 99 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short age untouched" (c/cors-validate-max-age-into (exact "60") 0 2 99 999 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short rm untouched" (c/cors-validate-request-method-into (exact "GET") 0 3 99 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short list untouched" (c/cors-validate-list-into (exact "GET") 0 3 0 99 9 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short reqhdr untouched" (c/cors-validate-request-headers-into (exact "X-A") 0 3 0 99 9 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short reqhdr f8 untouched" (c/cors-validate-request-headers-into (exact "X-A") 0 3 8 99 9 (i64-vec-make 9 77)) 0 9 77)
+      (slots "short item untouched" (c/cors-next-token-into b 0 14 0 (i64-vec-make 4 77)) 0 4 77)
+      (eqn "short meta rc 0" (c/cors-meta-rc shortm0) -1)
+      (eqn "short item rc 0" (c/cors-item-rc shorto0) -1)
+      (eqn "foreign wild 777" (c/cors-item-wildcard v777) 777)
+      (check-raw-meta 0 hi lo big negbig neg2 neg18 maxfx rcbad shortm)
+      (check-raw-item 0 hi lo big negbig neg2 neg18 maxfx rcbad shorto)
+      (check-msgs 0 ""))))
+(def- check-raw-meta ((k i64) (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (negbig &i64-vec)
+                      (neg2 &i64-vec) (neg18 &i64-vec) (maxfx &i64-vec) (rcbad &i64-vec)
+                      (shortm &i64-vec)) -> i64
+  (if (fx= k 10) 0
+    (progn
+      (eqn "raw m hi" (meta-accessor k hi) -1)
+      (eqn "raw m lo" (meta-accessor k lo) -1)
+      (eqn "raw m big" (meta-accessor k big) -1)
+      (eqn "raw m negbig" (meta-accessor k negbig) -1)
+      (eqn "raw m neg2" (meta-accessor k neg2) (if (fx= k 0) -2 -1))
+      (eqn "raw m neg18" (meta-accessor k neg18) (if (fx= k 0) -18 -1))
+      (eqn "raw m maxfx" (meta-accessor k maxfx) (if (fx= k 0) -1 1152921504606846975))
+      (eqn "raw m rcbad" (meta-accessor k rcbad) -1)
+      (eqn "raw m short" (meta-accessor k shortm) -1)
+      (check-raw-meta (fx+ k 1) hi lo big negbig neg2 neg18 maxfx rcbad shortm))))
+(def- check-raw-item ((k i64) (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (negbig &i64-vec)
+                      (neg2 &i64-vec) (neg18 &i64-vec) (maxfx &i64-vec) (rcbad &i64-vec)
+                      (shorto &i64-vec)) -> i64
+  (if (fx= k 5) 0
+    (progn
+      (eqn "raw i hi" (item-accessor k hi) -1)
+      (eqn "raw i lo" (item-accessor k lo) -1)
+      (eqn "raw i big" (item-accessor k big) -1)
+      (eqn "raw i negbig" (item-accessor k negbig) -1)
+      (eqn "raw i neg2" (item-accessor k neg2) (if (fx= k 4) -2 -1))
+      (eqn "raw i neg18" (item-accessor k neg18) (if (fx= k 4) -18 -1))
+      (eqn "raw i maxfx" (item-accessor k maxfx) (if (fx= k 4) -1 1152921504606846975))
+      (eqn "raw i rcbad" (item-accessor k rcbad) -1)
+      (eqn "raw i short" (item-accessor k shorto) -1)
+      (check-raw-item (fx+ k 1) hi lo big negbig neg2 neg18 maxfx rcbad shorto))))
+(def- contains-line? ((text str) (s str) (i i64)) -> bool
+  (cond ((fx> (fx+ i (len s)) (len text)) nil)
+    ((equal (sub text i (fx+ i (len s))) s) t)
+    (t (contains-line? text s (fx+ i 1)))))
+(def- check-msgs ((rc i64) (seen str)) -> i64
+  (if (fx= rc -20) 0
+    (let ((s (c/cors-err-msg rc)))
+      (progn
+        (yes "msg prefix unique" (and (equal (sub s 0 6) "cors: ") (not (contains-line? seen s 0))))
+        (check-msgs (fx- rc 1) (cat seen s "\n"))))))
+
+;; Independent character-class helpers for full 256-byte sweeps.
+(def- ref-tchar? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+    (case b ((33 35 36 37 38 39 42 43 45 46 94 95 96 124 126) t) (else nil))))
+(def- ref-alnum? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+(def- ref-hex? ((b i64)) -> bool
+  (case b ((48 49 50 51 52 53 54 55 56 57 65 66 67 68 69 70 97 98 99 100 101 102) t) (else nil)))
+(def- ref-ows? ((b i64)) -> bool (or (fx= b 9) (fx= b 32)))
+(def- ref-scheme? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 43) (fx= b 45) (fx= b 46)))
+(def- ref-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+;; Test every byte 0..255 in each lexical position.
+(def- byte-sweep ((b i64)) -> i64
+  (if (fx= b 256) 0
+    (let ((w-sch (u8-vec-set (exact "a?://x.y") 1 b))
+          (w-hst (u8-vec-set (exact "http://a?b") 8 b))
+          (w-ip6 (u8-vec-set (exact "http://[::?]") 10 b))
+          (w-prt (u8-vec-set (exact "http://a:?") 9 b))
+          (w-rm  (u8-vec-set (exact "A?B") 1 b))
+          (w-lst (u8-vec-set (exact "A?B") 1 b))
+          (w-age (u8-vec-set (exact "1?2") 1 b)))
+      (progn
+        (eqn "sw sch" (c/cors-origin-check w-sch 0 8 0 99)
+          (cond ((ref-scheme? b) 0) ((and (fx>= b 65) (fx<= b 90)) -5) (t -4)))
+        (eqn "sw hst" (c/cors-origin-check w-hst 0 10 0 99)
+          (cond ((or (ref-alnum? b) (fx= b 45) (fx= b 46)) 0)
+            ((fx= b 58) -8) ((or (fx= b 47) (fx= b 63) (fx= b 35) (ref-ows? b)) -4) (t -6)))
+        (eqn "sw ip6" (c/cors-origin-check w-ip6 0 12 0 99)
+          (cond ((ref-hex? b) 0) ((fx= b 93) -4) (t -7)))
+        (eqn "sw prt" (c/cors-origin-check w-prt 0 10 0 99)
+          (if (ref-digit? b) 0 -8))
+        (eqn "sw rm" (c/cors-request-method-check w-rm 0 3 99)
+          (cond ((and (ref-tchar? b) (not (fx= b 42))) 0) ((fx= b 42) -13) (t -14)))
+        (eqn "sw lst" (c/cors-list-check w-lst 0 3 0 99 9)
+          (cond ((ref-tchar? b) 0) ((fx= b 44) 0) (t -14)))
+        (eqn "sw age" (c/cors-max-age-check w-age 0 3 99 9999)
+          (if (ref-digit? b) 0 -10))
+        (byte-sweep (fx+ b 1))))))
+
+;; Exhaustive port sweep 0..70000 and IPv4 octet sweep 0..1100.
+(def- port-sweep ((n i64)) -> i64
+  (if (fx= n 70000) 0
+    (let ((s (cat "https://a:" (str n))))
+      (progn
+        (eqn (cat "port " (str n)) (c/cors-origin-check (exact s) 0 (len s) 0 99)
+          (if (fx< n 65536) 0 -8))
+        (if (fx= (mod n 97) 0)
+          (let ((z (cat "https://a:0" (str n))))
+            (eqn "port lead0" (c/cors-origin-check (exact z) 0 (len z) 0 99) -8)) 0)
+        (port-sweep (fx+ n 1))))))
+(def- octet-sweep ((n i64)) -> i64
+  (if (fx= n 1100) 0
+    (let ((s (str n)) (ok (fx< n 256)))
+      (progn
+        (eqn "oct1" (c/cors-origin-check (exact (cat "http://" s ".0.1.2")) 0 (fx+ 13 (len s)) 0 99) (if ok 0 -6))
+        (eqn "oct4" (c/cors-origin-check (exact (cat "http://0.1.2." s)) 0 (fx+ 13 (len s)) 0 99) (if ok 0 -6))
+        (eqn "tail1" (c/cors-origin-check (exact (cat "http://[::" s ".0.1.2]")) 0 (fx+ 17 (len s)) 0 99) (if ok 0 -7))
+        (eqn "tail4" (c/cors-origin-check (exact (cat "http://[::0.1.2." s "]")) 0 (fx+ 17 (len s)) 0 99) (if ok 0 -7))
+        (octet-sweep (fx+ n 1))))))
+;; Exhaustive IPv6 (a, b) group-count sweep.
+(def- group-sweep ((a i64) (b i64)) -> i64
+  (cond ((fx= a 10) 0) ((fx= b 10) (group-sweep (fx+ a 1) 0))
+    (t
+     (let* ((l (if (fx= a 0) "" (cat (rep "9:" (fx- a 1) "") "beef")))
+            (r (if (fx= b 0) "" (cat (rep "0:" (fx- b 1) "") "1")))
+            (tail (cat (rep "a:" b "") "1.2.3.4"))
+            (s1 (cat "http://[" l "::" r "]"))
+            (s2 (cat "http://[" l "::" tail "]"))
+            (s3 (cat "http://[" l "]"))
+            (s4 (cat "http://[" tail "]")))
+       (progn
+         (eqn "g1" (c/cors-origin-check (exact s1) 0 (len s1) 0 99) (if (fx<= (fx+ a b) 7) 0 -7))
+         (eqn "g2" (c/cors-origin-check (exact s2) 0 (len s2) 0 99) (if (fx<= (fx+ a b) 5) 0 -7))
+         (eqn "g3" (c/cors-origin-check (exact s3) 0 (len s3) 0 99) (if (fx= a 8) 0 -7))
+         (eqn "g4" (c/cors-origin-check (exact s4) 0 (len s4) 0 99) (if (fx= b 6) 0 -7))
+         (group-sweep a (fx+ b 1)))))))
+
+;; Build n copies of "X-Hdr-A," inside b.
+(def- fill-items ((b !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b (fill-items (fill "X-Hdr-A," 0 b (fx* i 8)) (fx+ i 1) n)))
+;; 5000-item stress test for constant-stack Wasm32 compact execution.
+(def- stress () -> i64
+  (let* ((n 5000) (e (fx- (fx* n 8) 1)) (b (fill-items (u8-vec-make (fx* n 8) 0) 0 n))
+         ((m !i64-vec) (c/cors-validate-list-into b 0 e 0 (fx* n 8) n (c/cors-meta-new)))
+         (sz (c/cors-list-canonical-size b 0 e 0 (fx* n 8) n))
+         ((d !u8-vec) (c/cors-emit-list-into b 0 e 0 (fx* n 8) n sz (u8-vec-make sz 170) 0))
+         (want-sz (fx+ (fx* n 7) (fx* (fx- n 1) 2))))
+    (progn
+      (eqn "stress rc" (c/cors-meta-rc m) 0)
+      (eqn "stress cnt" (c/cors-meta-item-count m) n)
+      (eqn "stress sz" sz want-sz)
+      (eqn "stress clen" (c/cors-meta-canon-len m) want-sz)
+      (eqn "stress walk" (walk "stress" b 0 e 0 1 (fx+ e 1) 0 (i64-vec-make 7 77)) n)
+      (eqn "stress contains" (c/cors-list-contains-header-check b 0 e 0 (fx* n 8) n 0 (exact "x-hdr-a") 0 7) 1)
+      (eqn "stress limit" (c/cors-list-check b 0 e 0 (fx* n 8) 4999) -3)
+      (same "stress head" d 0 "X-Hdr-A, X-Hdr-A" 0)
+      (same "stress tail" d (fx- want-sz 7) "X-Hdr-A" 0)
+      (eqn "stress blanks" (c/cors-list-check (u8-vec-make 50000 32) 0 50000 2 50000 n) 0)
+      (eqn "stress commas" (c/cors-list-check (u8-vec-make 50000 44) 0 50000 2 50000 n) 0))))
+
+;; 10000 O(1) early refusals on 1 MiB of ASCII spaces with max-len = 0.
+(def- refuse-loop ((b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= n 0) (progn (eqn "early rc" (c/cors-meta-rc m) -2) (canary "early dst" d 0 8 170) acc)
+    (let* (((m1 !i64-vec) (c/cors-validate-origin-into b 0 1048576 0 0 m))
+           (r1 (c/cors-list-check b 0 1048576 0 0 9))
+           (r2 (c/cors-emit-list-check b 0 1048576 0 1048576 9 1048576 8 0))
+           ((d1 !u8-vec) (c/cors-emit-origin-into b 0 1048576 0 1048576 1048576 d 0)))
+      (refuse-loop b (fx- n 1) m1 d1 (fx+ acc (fx+ r1 r2))))))
+;; Exported entry point for timed 1 MiB O(1) refusal probe.
+(def early-refusals () -> str
+  (let ((sum (refuse-loop (u8-vec-make 1048576 32) 10000 (c/cors-meta-new) (u8-vec-make 8 170) 0)))
+    (progn (eqn "early sum" sum -200000) "CORS_EARLY_REFUSALS_OK")))
+
+;; Exported entry point for linear scaling timing on two accepted inputs (bytes = 65536 or 262144).
+(def scaling-probe ((bytes i64) (iters i64)) -> i64
+  (let* ((n (fx/ bytes 8)) (e (fx- (fx* n 8) 1)) (b (fill-items (u8-vec-make (fx* n 8) 0) 0 n)))
+    (scale-loop b e n iters 0)))
+(def- scale-loop ((b &u8-vec) (e i64) (n i64) (iters i64) (acc i64)) -> i64
+  (if (fx= iters 0) acc
+    (scale-loop b e n (fx- iters 1)
+      (fx+ acc (c/cors-list-canonical-size b 0 e 0 (fx+ e 1) n)))))
+
+;; Non-constant allocation probe across all zero-allocation exports.
+(def- probe-scalar ((k i64) (orig &u8-vec) (cred &u8-vec) (age &u8-vec) (meth &u8-vec)
+                    (lst &u8-vec) (tgt &u8-vec)
+                    (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (negbig &i64-vec)) -> i64
+  (case k
+    (0 (c/cors-meta-rc hi)) (1 (c/cors-meta-err-off lo)) (2 (c/cors-meta-kind big))
+    (3 (c/cors-meta-item-count negbig)) (4 (c/cors-meta-value hi))
+    (5 (c/cors-meta-scheme-len lo)) (6 (c/cors-meta-host-off big))
+    (7 (c/cors-meta-host-len negbig)) (8 (c/cors-meta-canon-len hi))
+    (9 (c/cors-meta-flags-seen lo))
+    (10 (c/cors-item-off hi)) (11 (c/cors-item-span-len lo))
+    (12 (c/cors-item-wildcard big)) (13 (c/cors-item-next negbig))
+    (14 (c/cors-item-rc hi))
+    (16 (c/cors-origin-check orig 0 24 0 99))
+    (17 (c/cors-origin-canonical-size orig 0 24 0 99))
+    (19 (c/cors-credentials-check cred 0 4 99))
+    (20 (c/cors-credentials-canonical-size cred 0 4 99))
+    (22 (c/cors-max-age-check age 0 5 99 99999))
+    (23 (c/cors-max-age-canonical-size age 0 5 99 99999))
+    (25 (c/cors-request-method-check meth 0 4 99))
+    (26 (c/cors-request-method-canonical-size meth 0 4 99))
+    (28 (c/cors-list-check lst 0 13 0 99 9))
+    (29 (c/cors-list-canonical-size lst 0 13 0 99 9))
+    (31 (c/cors-request-headers-check lst 0 13 0 99 9))
+    (33 (c/cors-list-contains-method-check lst 0 13 0 99 9 0 meth 0 4))
+    (34 (if (c/cors-list-contains-method? lst 0 13 0 99 9 0 meth 0 4) 1 0))
+    (35 (c/cors-list-contains-header-check lst 0 13 0 99 9 0 tgt 0 5))
+    (36 (if (c/cors-list-contains-header? lst 0 13 0 99 9 0 tgt 0 5) 1 0))
+    (37 (c/cors-check-response-policy orig 0 24 1 cred 0 4 0 0 99))
+    (38 (c/cors-policy-needs-vary-origin orig 0 24 0 99))
+    (39 (c/cors-emit-origin-check orig 0 24 0 99 24 40 0))
+    (41 (c/cors-emit-credentials-check cred 0 4 99 4 40 0))
+    (43 (c/cors-emit-max-age-check age 0 5 99 99999 3 40 0))
+    (45 (c/cors-emit-request-method-check meth 0 4 99 4 40 0))
+    (47 (c/cors-emit-list-check lst 0 13 0 99 9 13 40 0))
+    (else (len (c/cors-err-msg -16)))))
+(def- probe-loop ((k i64) (n i64) (plant bool) (orig &u8-vec) (cred &u8-vec) (age &u8-vec)
+                  (meth &u8-vec) (lst &u8-vec) (tgt &u8-vec)
+                  (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (negbig &i64-vec)
+                  (m !i64-vec) (it !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let* ((x (if plant (i64-vec-ref (i64-vec-make 12 n) 3) n))
+           ((m1 !i64-vec)
+            (cond
+              ((fx= k 15) (c/cors-validate-origin-into orig 0 24 0 99 m))
+              ((fx= k 18) (c/cors-validate-credentials-into cred 0 4 99 m))
+              ((fx= k 21) (c/cors-validate-max-age-into age 0 5 99 99999 m))
+              ((fx= k 24) (c/cors-validate-request-method-into meth 0 4 99 m))
+              ((fx= k 27) (c/cors-validate-list-into lst 0 13 0 99 9 m))
+              ((fx= k 30) (c/cors-validate-request-headers-into lst 0 13 0 99 9 m))
+              (t m)))
+           ((it1 !i64-vec)
+            (if (fx= k 32) (c/cors-next-token-into lst 0 13 0 it) it))
+           ((d1 !u8-vec)
+            (cond
+              ((fx= k 40) (c/cors-emit-origin-into orig 0 24 0 99 24 d 0))
+              ((fx= k 42) (c/cors-emit-credentials-into cred 0 4 99 4 d 0))
+              ((fx= k 44) (c/cors-emit-max-age-into age 0 5 99 99999 3 d 0))
+              ((fx= k 46) (c/cors-emit-request-method-into meth 0 4 99 4 d 0))
+              ((fx= k 48) (c/cors-emit-list-into lst 0 13 0 99 9 13 d 0))
+              (t d)))
+           (v (cond
+                ((or (fx= k 15) (fx= k 18) (fx= k 21) (fx= k 24) (fx= k 27) (fx= k 30))
+                 (i64-vec-ref m1 0))
+                ((fx= k 32) (i64-vec-ref it1 4))
+                ((or (fx= k 40) (fx= k 42) (fx= k 44) (fx= k 46) (fx= k 48))
+                 (u8-vec-ref d1 0))
+                (t (probe-scalar k orig cred age meth lst tgt hi lo big negbig)))))
+      (probe-loop k (fx- n 1) plant orig cred age meth lst tgt hi lo big negbig m1 it1 d1
+        (fxand (fx+ (fx* acc 31) (fx+ v (fxand x 1))) 1073741823)))))
+;; Exported allocation probe: k in 0..49, n rounds, plant in {0, 1}. Returns low 3 bits of
+;; a non-constant rolling checksum so result printing allocates the same byte count for any n.
+(def gc-probe ((k i64) (n i64) (plant i64)) -> i64
+  (fxand (probe-loop k n (fx= plant 1) (exact "https://[2001:DB8::1]:90") (exact "true")
+    (exact "00600") (exact "POST") (exact "X-Key, Accept") (exact "x-key")
+    (i64-vec-make 10 9223372036854775807) (i64-vec-make 10 -9223372036854775808)
+    (i64-vec-make 10 1152921504606846976) (i64-vec-make 10 -1152921504606846977)
+    (c/cors-meta-new) (c/cors-item-new) (u8-vec-make 40 170) 0) 7))
+
+;; Conformance suite for every optimization mode and target.
+(def main () -> str
+  (progn
+    (test-origins) (test-creds) (test-max-age) (test-req-method)
+    (test-lists) (test-security-policy) (test-slots-and-args)
+    (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (stress)
+    "CORS_CHECKED_OK ALL_TESTS_PASSED"))

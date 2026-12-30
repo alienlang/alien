@@ -1,0 +1,1319 @@
+;;; WHATWG Fetch CORS headers, strict zero-GC wire codec: validator, preflight/response
+;;; policy checker, streaming list iterator, membership checks, and canonical emitters.
+;;; Zero imports, fixnum-only arithmetic, linear time and constant stack.
+;;; Every recursive loop calls only itself, so compact Wasm without tail calls keeps a
+;;; constant stack.
+;;;
+;;; Grammar (WHATWG Fetch section 3.2.5 / 4.9, RFC 9110 section 5.5 / 5.6.2):
+;;;   Access-Control-Allow-Origin      = OWS ( "*" / "null" / serialized-origin ) OWS
+;;;     serialized-origin = scheme "://" host [ ":" port ]
+;;;     scheme = 1 lowercase [a-z] followed by *[a-z0-9+.-] (uppercase rejected).
+;;;     host   = DNS name (LDH labels 1..63, no edge hyphen, total <= 253, no trailing dot;
+;;;              if last label is all digits, must be dotted IPv4 quad without leading zeros;
+;;;              "0x"/"0X" + *HEXDIG last label is rejected as ambiguous numeric host),
+;;;              dotted IPv4 quad, or bracketed RFC 4291 IPv6 address (no zone ID / IPvFuture).
+;;;     port   = 0..65535 without leading zeros ("0" valid; "00", "080" rejected).
+;;;     Zero path, query, fragment, userinfo, or trailing slash allowed.
+;;;     "null" origin is rejected by default (sandbox/data-URI footgun) unless
+;;;     FLAG-ALLOW-NULL-ORIGIN is set.
+;;;   Access-Control-Allow-Credentials = OWS "true" OWS  (exact case-sensitive "true" only).
+;;;   Access-Control-Max-Age           = OWS 1*DIGIT OWS (non-negative, <= max-age-cap and
+;;;     <= max fixnum 2^60-1; no sign or non-digits; canonical form strips leading zeros).
+;;;   Access-Control-Request-Method    = OWS method-token OWS (RFC 9110 tchar excluding '*').
+;;;   CORS lists (Allow-Methods, Request-Headers, Allow-Headers, Expose-Headers):
+;;;     #( token ) where standalone "*" is wildcard (gated by FLAG-FORBID-WILDCARD).
+;;;     Empty elements require FLAG-ALLOW-EMPTY-ELEMENTS. Request-Headers helpers always
+;;;     forbid standalone "*".
+;;;   OWS = *( SP / HTAB ). OWS around any value is accepted and stripped in canonical form.
+;;;
+;;; Security caller notes:
+;;;   - Reflect a request Origin ONLY against an explicit allowlist. Never blindly echo it.
+;;;   - Always send Vary: Origin whenever Access-Control-Allow-Origin is not "*".
+;;;   - Fail closed on any parse error (rc < 0): deny the cross-origin/preflight request.
+;;;   - Do not enable FLAG-ALLOW-NULL-ORIGIN or POLICY-ALLOW-NULL-WITH-CREDENTIALS unless
+;;;     explicitly required; sandboxed iframes, data: URLs, and redirects serialize to null.
+;;;   - Wildcard "*" in Allow-Headers NEVER matches Authorization (any ASCII case).
+;;;   - Wildcard "*" in Allow-Methods, Allow-Headers, and Expose-Headers is treated as a
+;;;     literal "*" (NOT a wildcard) when the Fetch request credentials mode is
+;;;     "include" (cred-mode = 1).
+;;;   - The Authorization wildcard exclusion applies ONLY to Access-Control-Allow-Headers.
+;;;     In Access-Control-Expose-Headers: *, Authorization IS exposed; forbidden response
+;;;     headers (Set-Cookie, Set-Cookie2) are NEVER exposed regardless of list contents.
+;;;   - Safelisted methods (GET, HEAD, POST) and CORS-safelisted request headers are the
+;;;     caller's responsibility (for example, GET is not matched in Allow-Methods: PUT).
+;;;   - A list MUST be validated (cors-validate-list-into or cors-list-check) before trusting
+;;;     the streaming iterator (cors-next-token-into), which stops at each item and cannot
+;;;     enforce max-len, max-items, or later syntax errors ahead of iteration.
+;;;   - What cors-check-response-policy returning 0 guarantees: ACAO is syntactically valid
+;;;     under flags; ACAC (when present, or required when POLICY-CREDENTIALED-REQUEST is
+;;;     set) is exact "true"; ACAO "*" is not combined with ACAC "true" or with
+;;;     POLICY-CREDENTIALED-REQUEST; and ACAO "null" is not combined with ACAC "true"
+;;;     unless POLICY-ALLOW-NULL-WITH-CREDENTIALS is set. Callers MUST still verify:
+;;;       (1) ACAO matches the received request Origin value byte-for-byte (not the
+;;;           canonicalized form), or "*" when request credentials mode is not "include";
+;;;       (2) only one Access-Control-Allow-Origin header was present on the wire;
+;;;       (3) Vary: Origin is sent whenever cors-policy-needs-vary-origin returns 1;
+;;;       (4) safelisted methods/headers and cred-mode = 1 on membership checks;
+;;;       (5) POLICY-CREDENTIALED-REQUEST is set whenever the Fetch request credentials
+;;;           mode is "include".
+;;;   - Zero-allocation requires caller-supplied writable in-place dst/meta/item vectors.
+;;;
+;;; Strict codec rule note:
+;;;   - Returning -16 for ACAO "*" + ACAC "true" even without POLICY-CREDENTIALED-REQUEST
+;;;     is this codec's strict rule (Fetch permits it when credentials mode is not
+;;;     "include"). Returning -9 for invalid/non-"true" ACAC (which Fetch treats as
+;;;     absent/false), -17 for ACAO "null" + ACAC "true" without explicit opt-in (which
+;;;     Fetch permits for a "null" request origin), and -1 for out-of-range flags or
+;;;     policy arguments are likewise stricter than Fetch.
+;;;
+;;; Comparison with sibling modules:
+;;;   - lib/browser/cors.aln: high-level Fetch client gate (CorsReq, CorsDecision, safelist
+;;;     classification, CORP, SRI) using allocated strings/lists and browser.sec_url.
+;;;   - lib/web/mw.aln: server-side HTTP middleware (CorsCfg, mw-cors, WebResp) emitting
+;;;     CORS response headers and stripping downstream CORS headers on denied origins.
+;;;   - lib/checked_mods/url_checked.aln: generic RFC 3986 URI validator with path, query,
+;;;     fragment, userinfo, IPvFuture, empty-port allowance, no normalization, 18-slot meta.
+;;;   - cors_checked: zero-import, zero-GC wire codec strictly for CORS headers with
+;;;     syntactic origin normalization (default ports stripped for http/ws:80,
+;;;     https/wss:443, ftp:21; non-special/custom schemes are normalized as
+;;;     scheme://host[:port] rather than treated as WHATWG opaque origins; Punycode/IDNA
+;;;     xn-- validity is not verified), Fetch policy checks, and 10-slot metadata.
+;;;
+;;; Flags (0..7; bits outside 0..7 fail closed with -1):
+;;;   0 none, 1 allow "null" origin, 2 allow empty list elements, 4 forbid wildcard "*".
+;;; Policy flags (0..3; bits outside 0..3 fail closed with -1):
+;;;   0 none, 1 allow ACAO "null" with ACAC "true" (still requires FLAG-ALLOW-NULL-ORIGIN),
+;;;   2 Fetch request credentials mode is "include" (refuses ACAO "*" even when ACAC is
+;;;     absent, requires ACAC "true", and callers must pass cred-mode = 1 to
+;;;     cors-list-contains-*).
+;;;
+;;; Fixnum range note:
+;;;   - Inputs and limits are 61-bit signed Alien fixnums (-2^60 .. 2^60-1). Arguments
+;;;     outside the fixnum range may raise/box at the caller boundary. The unboxed slot
+;;;     accessors cors-meta-* and cors-item-* DO safely accept arbitrary raw 64-bit values.
+;;;
+;;; Errors:
+;;;   0 ok; -1 bad bounds, flags, limits, size, target or destination window;
+;;;   -2 value exceeds max-len; -3 item count exceeds max-items; -4 invalid origin syntax;
+;;;   -5 invalid origin scheme; -6 invalid origin host; -7 invalid origin IPv6 address;
+;;;   -8 invalid origin port; -9 invalid allow-credentials; -10 invalid max-age;
+;;;   -11 max-age exceeds limit; -12 null origin forbidden; -13 wildcard forbidden;
+;;;   -14 invalid token; -15 empty list element;
+;;;   -16 wildcard origin with credentials forbidden;
+;;;   -17 null origin with credentials forbidden; -18 insufficient destination room.
+;;;
+;;; Bounds, flags, limits, and max-len are checked in O(1) before end - start and before
+;;; any byte is read. After that the first fault from left to right wins at an absolute
+;;; byte offset (end at end of input).
+;;;
+;;; Meta[0..9]:
+;;;   0 rc (0 or -1..-18); 1 err-off (-1 on ok and -1); 2 kind (ACAO: 1 wildcard, 2 null,
+;;;   3 tuple; single header: 1; list: 1 if wildcard seen else 0); 3 item-count (1 single,
+;;;   0..N list); 4 value (max-age seconds, ACAO port 0..65535 or -1 if none, else 0);
+;;;   5 scheme-len (ACAO tuple); 6 host-off (ACAO tuple, -1 if none); 7 host-len (ACAO
+;;;   tuple); 8 canon-len; 9 flags-seen (1 empty elem, 2 wildcard, 4 null origin, 8 IPv6
+;;;   host, 16 explicit port, 32 canonical emitted bytes differ from raw input slice).
+;;;   Slots from 10 on and vectors shorter than 10 are untouched.
+;;;
+;;; Item[0..4]:
+;;;   0 offset (-1 on end/error); 1 length; 2 is-wildcard (1 standalone "*", else 0);
+;;;   3 next position (end + 1 when exhausted, error offset on error); 4 rc (0 item,
+;;;   1 exhausted, or negative error code). Slots from 5 on and vectors < 5 are untouched.
+;;;
+;;; Unboxed foreign-slot note: metadata and item accessors test raw i64-vec-ref values
+;;; with u64< (and u64+ for slots that may hold -1) before any value can be boxed, so
+;;; corrupt 64-bit values (INT64_MAX, INT64_MIN, 2^60, -2^60-1) and short vectors return
+;;; -1 with 0 B allocation at -O1, -O2, and -Os. cors-meta-rc accepts 0 or -1..-18;
+;;; cors-item-rc accepts 0, 1, or -1..-18; optional slots (err-off, value, host-off,
+;;; item-off, item-next) accept -1..2^60-1; the remaining slots accept only 0..2^60-1
+;;; (so negative values return -1) and do not validate narrower semantic ranges (for
+;;; example, a foreign slot holding 777 reads as 777).
+;;;
+;;; Canonical form:
+;;;   - ACAO: OWS stripped; host ASCII-lowercased (scheme must already be lowercase);
+;;;     default ports stripped for http:80, https:443, ws:80, wss:443, and ftp:21 only; non-special/custom schemes
+;;;     are syntactically normalized as scheme://host[:port] rather than treated as WHATWG
+;;;     opaque origins; Punycode/IDNA xn-- validity is not verified; IPv6 emitted in
+;;;     WHATWG URL / RFC 5952 section 4.1-4.3 lowercase compressed colon-hex form
+;;;     (including embedded IPv4 tails, e.g. [0:0:0:0:0:0:0:1] -> [::1],
+;;;     [::ffff:192.0.2.128] -> [::ffff:c000:280]).
+;;;   - ACAC: "true" (len 4).
+;;;   - Max-Age: OWS and leading zeros stripped ("0" for all zeros).
+;;;   - Request-Method: OWS stripped; token bytes and case preserved.
+;;;   - Lists: ", " between items, no empty elements; token bytes and case preserved.
+;;;
+;;; Emitters require the exact canonical size from cors-*-canonical-size; wrong size or
+;;; any error leaves dst strictly untouched.
+;;;
+;;; Allocation: 0 B at -O1, -O2, and -Os except cors-meta-new and cors-item-new.
+(module cors_checked
+  (export FLAG-NONE FLAG-ALLOW-NULL-ORIGIN FLAG-ALLOW-EMPTY-ELEMENTS FLAG-FORBID-WILDCARD
+          ORIGIN-KIND-WILDCARD ORIGIN-KIND-NULL ORIGIN-KIND-TUPLE
+          POLICY-NONE POLICY-ALLOW-NULL-WITH-CREDENTIALS POLICY-CREDENTIALED-REQUEST
+          cors-meta-len cors-meta-new cors-item-len cors-item-new
+          cors-meta-rc cors-meta-err-off cors-meta-kind cors-meta-item-count
+          cors-meta-value cors-meta-scheme-len cors-meta-host-off cors-meta-host-len
+          cors-meta-canon-len cors-meta-flags-seen
+          cors-item-off cors-item-span-len cors-item-wildcard cors-item-next cors-item-rc
+          cors-validate-origin-into cors-origin-check cors-origin-canonical-size
+          cors-validate-credentials-into cors-credentials-check cors-credentials-canonical-size
+          cors-validate-max-age-into cors-max-age-check cors-max-age-canonical-size
+          cors-validate-request-method-into cors-request-method-check
+          cors-request-method-canonical-size
+          cors-validate-list-into cors-list-check cors-list-canonical-size
+          cors-validate-request-headers-into cors-request-headers-check
+          cors-next-token-into
+          cors-list-contains-method-check cors-list-contains-method?
+          cors-list-contains-header-check cors-list-contains-header?
+          cors-check-response-policy cors-policy-needs-vary-origin
+          cors-emit-origin-check cors-emit-origin-into
+          cors-emit-credentials-check cors-emit-credentials-into
+          cors-emit-max-age-check cors-emit-max-age-into
+          cors-emit-request-method-check cors-emit-request-method-into
+          cors-emit-list-check cors-emit-list-into
+          cors-err-msg)
+
+  ;; Default policy: no null origin, no empty list elements, wildcard allowed.
+  (def FLAG-NONE () -> i64 0)
+  ;; Permit exact lowercase "null" in Access-Control-Allow-Origin.
+  (def FLAG-ALLOW-NULL-ORIGIN () -> i64 1)
+  ;; Permit empty elements in comma-separated token lists (matches legacy HTTP list rule).
+  (def FLAG-ALLOW-EMPTY-ELEMENTS () -> i64 2)
+  ;; Reject standalone "*" in ACAO and token lists.
+  (def FLAG-FORBID-WILDCARD () -> i64 4)
+  ;; Origin kind tag for "*".
+  (def ORIGIN-KIND-WILDCARD () -> i64 1)
+  ;; Origin kind tag for "null".
+  (def ORIGIN-KIND-NULL () -> i64 2)
+  ;; Origin kind tag for scheme://host[:port].
+  (def ORIGIN-KIND-TUPLE () -> i64 3)
+  ;; Default response policy: reject ACAO "*" or "null" when ACAC is "true".
+  (def POLICY-NONE () -> i64 0)
+  ;; Explicitly opt in to ACAO "null" combined with ACAC "true".
+  (def POLICY-ALLOW-NULL-WITH-CREDENTIALS () -> i64 1)
+  ;; Fetch request credentials mode is "include": reject ACAO "*" even without ACAC, require ACAC "true".
+  (def POLICY-CREDENTIALED-REQUEST () -> i64 2)
+  ;; Number of slots used in a metadata vector.
+  (def cors-meta-len () -> i64 10)
+  ;; Allocate one reusable metadata vector.
+  (def cors-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Number of slots used in an iterator item vector.
+  (def cors-item-len () -> i64 5)
+  ;; Allocate one reusable iterator item vector.
+  (def cors-item-new () -> !i64-vec (i64-vec-make 5 -1))
+
+  ;; Unboxed nonnegative fixnum reader for meta[0..9].
+  (def- mslot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (u64< (i64-vec-ref m i) 1152921504606846976))
+      (i64-vec-ref m i) -1))
+  ;; Unboxed optional fixnum reader (-1..2^60-1) for meta[0..9].
+  (def- mslot-opt ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10)
+             (u64< (u64+ (i64-vec-ref m i) 1) 1152921504606846977))
+      (i64-vec-ref m i) -1))
+  ;; Status 0 or -1..-18. Any other raw value reads as -1.
+  (def cors-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -19 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Absolute error offset, or -1 on success / argument error.
+  (def cors-meta-err-off ((m &i64-vec)) -> i64 (mslot-opt m 1))
+  ;; Kind tag: origin kind (1/2/3), 1 for single headers, or 1 if list has wildcard.
+  (def cors-meta-kind ((m &i64-vec)) -> i64 (mslot m 2))
+  ;; Item count (1 for single-value headers, 0..N for lists, 0 on error).
+  (def cors-meta-item-count ((m &i64-vec)) -> i64 (mslot m 3))
+  ;; Parsed max-age value, origin port (0..65535 or -1 if absent), or 0.
+  (def cors-meta-value ((m &i64-vec)) -> i64 (mslot-opt m 4))
+  ;; Scheme byte length for tuple origin, or 0.
+  (def cors-meta-scheme-len ((m &i64-vec)) -> i64 (mslot m 5))
+  ;; Host start offset (including brackets for IPv6) for tuple origin, or -1.
+  (def cors-meta-host-off ((m &i64-vec)) -> i64 (mslot-opt m 6))
+  ;; Host byte length (including brackets for IPv6) for tuple origin, or 0.
+  (def cors-meta-host-len ((m &i64-vec)) -> i64 (mslot m 7))
+  ;; Exact canonical emitted byte length.
+  (def cors-meta-canon-len ((m &i64-vec)) -> i64 (mslot m 8))
+  ;; Observed feature bitmask (1 empty, 2 wildcard, 4 null, 8 IPv6, 16 port, 32 normalized).
+  (def cors-meta-flags-seen ((m &i64-vec)) -> i64 (mslot m 9))
+
+  ;; Unboxed nonnegative fixnum reader for item[0..4].
+  (def- islot ((o &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len o) 5) (u64< (i64-vec-ref o i) 1152921504606846976))
+      (i64-vec-ref o i) -1))
+  ;; Unboxed optional fixnum reader (-1..2^60-1) for item[0..4].
+  (def- islot-opt ((o &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len o) 5)
+             (u64< (u64+ (i64-vec-ref o i) 1) 1152921504606846977))
+      (i64-vec-ref o i) -1))
+  ;; Item byte offset, or -1 on end/error.
+  (def cors-item-off ((o &i64-vec)) -> i64 (islot-opt o 0))
+  ;; Item byte length, or 0 on end/error.
+  (def cors-item-span-len ((o &i64-vec)) -> i64 (islot o 1))
+  ;; Wildcard slot value (1 for "*", 0 otherwise); checks only vector length and 0..2^60-1.
+  (def cors-item-wildcard ((o &i64-vec)) -> i64 (islot o 2))
+  ;; Next cursor position (end + 1 when exhausted), or error offset on error.
+  (def cors-item-next ((o &i64-vec)) -> i64 (islot-opt o 3))
+  ;; Item status: 0 item, 1 exhausted, or -1..-18 error code.
+  (def cors-item-rc ((o &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len o) 5)
+             (or (u64< (i64-vec-ref o 4) 2) (u64< -19 (i64-vec-ref o 4))))
+      (i64-vec-ref o 4) -1))
+
+  ;; Write all ten metadata slots. Callers have verified length >= 10.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (kind i64) (cnt i64) (val i64)
+                    (slen i64) (hoff i64) (hlen i64) (clen i64) (seen i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        m 0 rc) 1 off) 2 kind) 3 cnt) 4 val) 5 slen) 6 hoff) 7 hlen) 8 clen) 9 seen))
+  ;; Record an error and zero out all counts.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off 0 0 0 0 -1 0 0 0))
+
+  ;; True for a nonnegative fixnum, tested raw to avoid boxing.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+  ;; O(1) window check before any subtraction or byte load.
+  (def- win? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (and (size? start) (fx<= start end) (fx<= end (u8-vec-len buf))))
+  ;; O(1) admission for single-value header with max-len.
+  (def- admit-len ((buf &u8-vec) (start i64) (end i64) (ml i64)) -> i64
+    (cond ((or (not (win? buf start end)) (not (size? ml))) -1)
+      ((fx> (fx- end start) ml) -2)
+      (t 0)))
+  ;; O(1) admission with flags (0..7) and max-len.
+  (def- admit-flags ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64)) -> i64
+    (cond ((or (not (win? buf start end)) (not (u64< flags 8)) (not (size? ml))) -1)
+      ((fx> (fx- end start) ml) -2)
+      (t 0)))
+  ;; O(1) admission for list headers with flags (0..7), max-len, and max-items.
+  (def- admit-list ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64)
+                    (mi i64)) -> i64
+    (cond ((or (not (win? buf start end)) (not (u64< flags 8))
+               (not (size? ml)) (not (size? mi))) -1)
+      ((fx> (fx- end start) ml) -2)
+      (t 0)))
+
+  ;; SP or HTAB.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; ASCII digit '0'..'9'.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+  ;; ASCII lowercase 'a'..'z'.
+  (def- lower-alpha? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+  ;; ASCII uppercase 'A'..'Z'.
+  (def- upper-alpha? ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+  ;; ASCII lowercase mapping for a byte.
+  (def- lower ((b i64)) -> i64 (if (upper-alpha? b) (fx+ b 32) b))
+  ;; RFC 9110 tchar as two 47-bit masks over 33..79 and 80..126.
+  (def- tchar? ((b i64)) -> bool
+    (cond ((fx< b 33) nil)
+      ((fx< b 80) (fx= (fxand (fxshr 140733226923645 (fx- b 33)) 1) 1))
+      ((fx< b 127) (fx= (fxand (fxshr 96757023229951 (fx- b 80)) 1) 1))
+      (t nil)))
+  ;; Request method tchar: RFC 9110 tchar excluding '*' (42).
+  (def- method-tchar? ((b i64)) -> bool (and (tchar? b) (not (fx= b 42))))
+  ;; Lowercase RFC 3986 scheme continuation byte: [a-z0-9+.-].
+  (def- scheme-char? ((b i64)) -> bool
+    (or (lower-alpha? b) (digit? b) (fx= b 43) (fx= b 45) (fx= b 46)))
+  ;; True at end of input or at comma ','.
+  (def- done? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (fx= (u8-vec-ref buf i) 44)))
+  ;; First byte at or after i that is not OWS.
+  (def- skip ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (skip buf (fx+ i 1) end) i))
+  ;; End of a token run starting at i.
+  (def- token-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (tchar? (u8-vec-ref buf i))) (token-end buf (fx+ i 1) end) i))
+  ;; End of a method token run (excluding '*') starting at i.
+  (def- method-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (method-tchar? (u8-vec-ref buf i)))
+      (method-end buf (fx+ i 1) end) i))
+  ;; End of a lowercase scheme run starting at i.
+  (def- scheme-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (scheme-char? (u8-vec-ref buf i)))
+      (scheme-end buf (fx+ i 1) end) i))
+
+  ;; Decimal octet step: 256 marks leading zero or > 255, -1 marks non-digit. Both sticky.
+  (def- octet ((v i64) (n i64) (b i64)) -> i64
+    (if (or (fx< v 0) (not (digit? b))) -1
+      (let ((x (fx+ (fx* v 10) (fx- b 48))))
+        (if (or (fx> x 255) (and (fx> n 0) (fx= v 0))) 256 x))))
+  ;; Pack DNS quad count (-1..4, clamped at 4) and uppercase flag (bit 0).
+  (def- pack-qu ((quads i64) (up i64)) -> i64
+    (fxor (fxshl (fx+ (if (fx> quads 4) 4 quads) 1) 1) up))
+  ;; True if byte is an ASCII hex digit [0-9a-fA-F].
+  (def- hex-digit? ((b i64)) -> bool
+    (or (digit? b) (and (fx>= (lower b) 97) (fx<= (lower b) 102))))
+  ;; True if buf[i..end) consists solely of ASCII hex digits.
+  (def- all-hex? ((buf &u8-vec) (i i64) (end i64)) -> bool
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx= i end) t)
+      ((hex-digit? (u8-vec-ref buf i)) (all-hex? buf (fx+ i 1) end))
+      (t nil)))
+  ;; Start of the last dot-separated label in buf[e..i).
+  (def- last-label-start ((buf &u8-vec) (i i64) (e i64)) -> i64
+    (requires (fx>= i 0)) (decreases i)
+    (cond ((fx<= i e) e)
+      ((fx= (u8-vec-ref buf (fx- i 1)) 46) i)
+      (t (last-label-start buf (fx- i 1) e))))
+  ;; True if the last label of DNS host buf[hs..he) is a "0x"/"0X" hex numeric label.
+  (def- hex-last-label? ((buf &u8-vec) (hs i64) (he i64)) -> bool
+    (let ((ls (last-label-start buf he hs)))
+      (and (fx<= (fx+ ls 2) he)
+           (fx= (u8-vec-ref buf ls) 48)
+           (fx= (lower (u8-vec-ref buf (fx+ ls 1))) 120)
+           (all-hex? buf (fx+ ls 2) he))))
+  ;; Scan a DNS/IPv4 host starting at s, stopping at ':', '/', OWS, or end.
+  ;; Returns end position, status (0 ok, -6 invalid host), and 1 if uppercase seen.
+  (def- host-name-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (n i64) (v i64)
+                        (qu i64)) -> (values i64 i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) 0)))
+      (cond
+        ((or (fx>= i end) (fx= b 58) (fx= b 47) (fx= b 63) (fx= b 35) (ows? b))
+         (if (or (fx= i s) (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45)
+                 (and (fx>= v 0) (or (fx> v 255) (not (fx= (fx- (fxshr qu 1) 1) 3))))
+                 (hex-last-label? buf s i))
+           (values i -6 (fxand qu 1)) (values i 0 (fxand qu 1))))
+        ((fx>= (fx- i s) 253) (values i -6 (fxand qu 1)))
+        ((fx= b 46)
+         (if (or (fx= n 0) (fx= (u8-vec-ref buf (fx- i 1)) 45))
+           (values i -6 (fxand qu 1))
+           (let ((quads (fx- (fxshr qu 1) 1)))
+             (host-name-loop buf (fx+ i 1) end s 0 0
+               (pack-qu (if (and (fx>= quads 0) (fx>= v 0) (fx<= v 255))
+                          (fx+ quads 1) -1)
+                        (fxand qu 1))))))
+        ((or (fx>= n 63)
+             (not (or (digit? b) (lower-alpha? b) (upper-alpha? b)
+                      (and (fx= b 45) (fx> n 0)))))
+         (values i -6 (fxand qu 1)))
+        (t (host-name-loop buf (fx+ i 1) end s (fx+ n 1) (octet v n b)
+             (if (upper-alpha? b) (fxor qu 1) qu))))))
+
+  ;; Scan the IPv4 tail of a bracketed IPv6 address after its first dot.
+  (def- ip4-loop ((buf &u8-vec) (i i64) (end i64) (oct i64) (n i64) (v i64))
+                  -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (nv (octet v n b)))
+      (cond
+        ((and (fx>= nv 0) (fx<= nv 255)) (ip4-loop buf (fx+ i 1) end oct (fx+ n 1) nv))
+        ((and (fx= b 46) (fx> n 0) (fx< oct 3))
+         (ip4-loop buf (fx+ i 1) end (fx+ oct 1) 0 0))
+        ((and (fx= b 93) (fx> n 0) (fx= oct 3)) (values (fx+ i 1) 0))
+        (t (values i -7)))))
+  ;; True if w (hex digits after leading 1) is a valid decimal octet with no leading zero.
+  (def- quad-head? ((w i64)) -> bool
+    (and (fx> w 1) (fx<= w 4693) (fx<= (fxand w 15) 9) (fx<= (fxand w 240) 144)
+         (not (fx= (fxshr w 4) 16)) (not (fx= (fxshr w 8) 16))))
+  ;; Scan a bracketed RFC 4291 IPv6 address after '['.
+  ;; Returns position after ']' and rc (0 or -7).
+  (def- ip6-loop ((buf &u8-vec) (i i64) (end i64) (k i64) (w i64))
+                  -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let* ((b (if (fx< i end) (u8-vec-ref buf i) 0)) (c (lower b)))
+      (cond
+        ((and (or (digit? b) (and (fx>= c 97) (fx<= c 102)))
+              (fx< w 65536) (fx< k 30) (not (fx= k 1)))
+         (ip6-loop buf (fx+ i 1) end (fxand k 30)
+           (fx+ (fx* w 16) (fx- c (if (digit? b) 48 87)))))
+        ((and (fx= b 58) (if (fx> w 1) (fx< k 26) (fx= (fxand k 2) 0)))
+         (ip6-loop buf (fx+ i 1) end (fx+ k (if (fx> w 1) 5 1)) 1))
+        ((and (fx= b 93)
+              (if (fx= w 1) (fx= (fxand k 3) 2)
+                (or (fx= k 28) (fx= (fxand k 2) 2))))
+         (values (fx+ i 1) 0))
+        ((and (fx= b 46) (quad-head? w)
+              (or (fx= k 24) (and (fx< k 24) (fx= (fxand k 2) 2))))
+         (ip4-loop buf (fx+ i 1) end 1 0 0))
+        (t (values i -7)))))
+  ;; True if port is the default port for lowercase scheme (http/ws:80, https/wss:443, ftp:21).
+  (def- default-port? ((buf &u8-vec) (s i64) (slen i64) (port i64)) -> bool
+    (cond
+      ((fx= port 21)
+       (and (fx= slen 3)
+            (fx= (u8-vec-ref buf s) 102) (fx= (u8-vec-ref buf (fx+ s 1)) 116)
+            (fx= (u8-vec-ref buf (fx+ s 2)) 112)))
+      ((fx= port 80)
+       (or (and (fx= slen 4)
+                (fx= (u8-vec-ref buf s) 104) (fx= (u8-vec-ref buf (fx+ s 1)) 116)
+                (fx= (u8-vec-ref buf (fx+ s 2)) 116) (fx= (u8-vec-ref buf (fx+ s 3)) 112))
+           (and (fx= slen 2)
+                (fx= (u8-vec-ref buf s) 119) (fx= (u8-vec-ref buf (fx+ s 1)) 115))))
+      ((fx= port 443)
+       (or (and (fx= slen 5)
+                (fx= (u8-vec-ref buf s) 104) (fx= (u8-vec-ref buf (fx+ s 1)) 116)
+                (fx= (u8-vec-ref buf (fx+ s 2)) 116) (fx= (u8-vec-ref buf (fx+ s 3)) 112)
+                (fx= (u8-vec-ref buf (fx+ s 4)) 115))
+           (and (fx= slen 3)
+                (fx= (u8-vec-ref buf s) 119) (fx= (u8-vec-ref buf (fx+ s 1)) 115)
+                (fx= (u8-vec-ref buf (fx+ s 2)) 115))))
+      (t nil)))
+  ;; Store 16-bit IPv6 group val at index idx (0..7) inside three 48-bit fixnum words.
+  (def- ip6-pack ((p0 i64) (p1 i64) (p2 i64) (idx i64) (val i64))
+                  -> (values i64 i64 i64)
+    (cond
+      ((fx< idx 3) (values (fxor p0 (fxshl val (fx* idx 16))) p1 p2))
+      ((fx< idx 6) (values p0 (fxor p1 (fxshl val (fx* (fx- idx 3) 16))) p2))
+      (t (values p0 p1 (fxor p2 (fxshl val (fx* (fx- idx 6) 16)))))))
+  ;; Read 16-bit IPv6 group idx (0..7) from three 48-bit fixnum words.
+  (def- ip6-grp ((p0 i64) (p1 i64) (p2 i64) (idx i64)) -> i64
+    (cond
+      ((fx< idx 3) (fxand (fxshr p0 (fx* idx 16)) 65535))
+      ((fx< idx 6) (fxand (fxshr p1 (fx* (fx- idx 3) 16)) 65535))
+      (t (fxand (fxshr p2 (fx* (fx- idx 6) 16)) 65535))))
+  ;; Parse a validated 4-octet decimal IPv4 tail into two 16-bit groups (g0, g1).
+  (def- ip4-parse-tail ((buf &u8-vec) (i i64) (end i64) (oct i64) (cur i64)
+                        (g0 i64) (g1 i64)) -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) 0)))
+      (cond
+        ((digit? b)
+         (ip4-parse-tail buf (fx+ i 1) end oct (fx+ (fx* cur 10) (fx- b 48)) g0 g1))
+        ((fx= b 46)
+         (cond
+           ((fx= oct 0) (ip4-parse-tail buf (fx+ i 1) end 1 0 (fxshl cur 8) g1))
+           ((fx= oct 1) (ip4-parse-tail buf (fx+ i 1) end 2 0 (fxor g0 cur) g1))
+           (t (ip4-parse-tail buf (fx+ i 1) end 3 0 g0 (fxshl cur 8)))))
+        (t (values g0 (fxor g1 cur))))))
+  ;; Read one validated hex group starting at i. Returns (val, next-pos, stop-byte).
+  ;; stop-byte is 58 (':'), 46 ('.'), or 0 (end).
+  (def- ip6-read-grp ((buf &u8-vec) (i i64) (end i64) (cur i64))
+                      -> (values i64 i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) (values cur i 0)
+      (let ((b (u8-vec-ref buf i)))
+        (if (or (fx= b 58) (fx= b 46)) (values cur i b)
+          (let ((c (lower b)))
+            (ip6-read-grp buf (fx+ i 1) end
+              (fx+ (fx* cur 16) (fx- c (if (digit? b) 48 87)))))))))
+  ;; Parse one side (before or after "::") of a validated IPv6 body in buf[i..end).
+  ;; Returns (p0, p1, p2, count, next-pos). next-pos < end means "::" starts there.
+  (def- ip6-parse-side ((buf &u8-vec) (i i64) (end i64) (cnt i64)
+                        (p0 i64) (p1 i64) (p2 i64))
+                        -> (values i64 i64 i64 i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (cond
+      ((fx= i end) (values p0 p1 p2 cnt end))
+      ((fx= (u8-vec-ref buf i) 58) (values p0 p1 p2 cnt i))
+      (t
+       (bind (val ni sep) (ip6-read-grp buf i end 0)
+         (cond
+           ((fx= sep 46)
+            (bind (g0 g1) (ip4-parse-tail buf i end 0 0 0 0)
+              (bind (m0 m1 m2) (ip6-pack p0 p1 p2 cnt g0)
+                (bind (n0 n1 n2) (ip6-pack m0 m1 m2 (fx+ cnt 1) g1)
+                  (values n0 n1 n2 (fx+ cnt 2) end)))))
+           (t
+            (bind (n0 n1 n2) (ip6-pack p0 p1 p2 cnt val)
+              (if (or (fx= sep 0)
+                      (and (fx< (fx+ ni 1) end)
+                           (fx= (u8-vec-ref buf (fx+ ni 1)) 58)))
+                (values n0 n1 n2 (fx+ cnt 1) ni)
+                (ip6-parse-side buf (fx+ ni 1) end (fx+ cnt 1) n0 n1 n2)))))))))
+  ;; Copy rc right-side IPv6 groups into indices 8-rc..7 of left words (l0, l1, l2).
+  (def- ip6-merge ((l0 i64) (l1 i64) (l2 i64) (r0 i64) (r1 i64) (r2 i64)
+                   (i i64) (rc i64)) -> (values i64 i64 i64)
+    (requires (fx<= i rc)) (decreases (fx- rc i))
+    (if (fx= i rc) (values l0 l1 l2)
+      (bind (n0 n1 n2) (ip6-pack l0 l1 l2 (fx+ (fx- 8 rc) i) (ip6-grp r0 r1 r2 i))
+        (ip6-merge n0 n1 n2 r0 r1 r2 (fx+ i 1) rc))))
+  ;; Parse a validated bracketed IPv6 literal buf[hs..he) into (p0, p1, p2).
+  (def- ip6-parse ((buf &u8-vec) (hs i64) (he i64)) -> (values i64 i64 i64)
+    (let ((end (fx- he 1)))
+      (bind (l0 l1 l2 _lc next) (ip6-parse-side buf (fx+ hs 1) end 0 0 0 0)
+        (if (fx= next end) (values l0 l1 l2)
+          (bind (r0 r1 r2 rc _e) (ip6-parse-side buf (fx+ next 2) end 0 0 0 0)
+            (ip6-merge l0 l1 l2 r0 r1 r2 0 rc))))))
+  ;; RFC 5952 longest leftmost zero run of length >= 2; returns (8, 1) if none.
+  (def- ip6-best-run ((p0 i64) (p1 i64) (p2 i64) (i i64) (cs i64) (cl i64)
+                      (bs i64) (bl i64)) -> (values i64 i64)
+    (requires (fx<= i 8)) (decreases (fx- 8 i))
+    (cond
+      ((fx= i 8) (if (fx> cl bl) (values cs cl) (values bs bl)))
+      ((fx= (ip6-grp p0 p1 p2 i) 0)
+       (ip6-best-run p0 p1 p2 (fx+ i 1) (if (fx= cl 0) i cs) (fx+ cl 1) bs bl))
+      ((fx> cl bl) (ip6-best-run p0 p1 p2 (fx+ i 1) 8 0 cs cl))
+      (t (ip6-best-run p0 p1 p2 (fx+ i 1) 8 0 bs bl))))
+  ;; Number of lowercase hex digits for a 16-bit value (1..4).
+  (def- hex-len ((v i64)) -> i64
+    (cond ((fx>= v 4096) 4) ((fx>= v 256) 3) ((fx>= v 16) 2) (t 1)))
+  ;; Lowercase ASCII hex digit for nibble 0..15.
+  (def- hex-ch ((n i64)) -> i64 (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
+  ;; Canonical byte length of bracketed IPv6 literal (including '[' and ']').
+  (def- ip6-clen-loop ((p0 i64) (p1 i64) (p2 i64) (i i64) (bs i64) (bl i64)
+                       (acc i64)) -> i64
+    (requires (fx<= i 8)) (decreases (fx- 8 i))
+    (cond
+      ((fx= i 8) acc)
+      ((fx= i bs) (ip6-clen-loop p0 p1 p2 (fx+ bs bl) bs bl (fx+ acc 2)))
+      (t (let ((sep (if (and (fx> i 0) (not (fx= i (fx+ bs bl)))) 1 0)))
+           (ip6-clen-loop p0 p1 p2 (fx+ i 1) bs bl
+             (fx+ acc (fx+ sep (hex-len (ip6-grp p0 p1 p2 i)))))))))
+  ;; Compare lowercase hex digits of v (at shift sh) against buf[p..). Returns next p or -1.
+  (def- match-hex ((buf &u8-vec) (p i64) (end i64) (v i64) (sh i64)) -> i64
+    (requires (fx>= sh -4))
+    (decreases (fx+ sh 4))
+    (cond
+      ((fx< sh 0) p)
+      ((or (fx>= p end)
+           (not (fx= (u8-vec-ref buf p) (hex-ch (fxand (fxshr v sh) 15)))))
+       -1)
+      (t (match-hex buf (fx+ p 1) end v (fx- sh 4)))))
+  ;; True iff buf[hs..he) equals canonical RFC 5952 IPv6 serialization byte-for-byte.
+  (def- ip6-same-loop ((buf &u8-vec) (p i64) (end i64) (p0 i64) (p1 i64) (p2 i64)
+                       (i i64) (bs i64) (bl i64)) -> bool
+    (requires (fx<= i 8)) (decreases (fx- 8 i))
+    (cond
+      ((fx= i 8) (and (fx< p end) (fx= (u8-vec-ref buf p) 93) (fx= (fx+ p 1) end)))
+      ((fx= i bs)
+       (if (and (fx<= (fx+ p 2) end) (fx= (u8-vec-ref buf p) 58)
+                (fx= (u8-vec-ref buf (fx+ p 1)) 58))
+         (ip6-same-loop buf (fx+ p 2) end p0 p1 p2 (fx+ bs bl) bs bl) nil))
+      (t
+       (let* ((sep (and (fx> i 0) (not (fx= i (fx+ bs bl)))))
+              (p1s (if sep (if (and (fx< p end) (fx= (u8-vec-ref buf p) 58))
+                             (fx+ p 1) -1) p)))
+         (if (fx< p1s 0) nil
+           (let* ((v (ip6-grp p0 p1 p2 i))
+                  (np (match-hex buf p1s end v (fx* (fx- (hex-len v) 1) 4))))
+             (if (fx< np 0) nil
+               (ip6-same-loop buf np end p0 p1 p2 (fx+ i 1) bs bl))))))))
+  ;; Write lowercase hex digits of v (at shift sh) into dst[wp..).
+  (def- put-hex ((dst !u8-vec) (wp i64) (v i64) (sh i64)) -> !u8-vec
+    (requires (fx>= sh -4)) (decreases (fx+ sh 4))
+    (if (fx< sh 0) dst
+      (put-hex (u8-vec-set dst wp (hex-ch (fxand (fxshr v sh) 15)))
+        (fx+ wp 1) v (fx- sh 4))))
+  ;; Emit canonical RFC 5952 IPv6 groups (without brackets) into dst[wp..).
+  (def- ip6-emit-loop ((dst !u8-vec) (wp i64) (p0 i64) (p1 i64) (p2 i64)
+                       (i i64) (bs i64) (bl i64)) -> !u8-vec
+    (requires (fx<= i 8)) (decreases (fx- 8 i))
+    (cond
+      ((fx= i 8) dst)
+      ((fx= i bs)
+       (ip6-emit-loop (u8-vec-set (u8-vec-set dst wp 58) (fx+ wp 1) 58)
+         (fx+ wp 2) p0 p1 p2 (fx+ bs bl) bs bl))
+      (t
+       (let* ((sep (and (fx> i 0) (not (fx= i (fx+ bs bl)))))
+              ((d0 !u8-vec) (if sep (u8-vec-set dst wp 58) dst))
+              (w0 (if sep (fx+ wp 1) wp))
+              (v (ip6-grp p0 p1 p2 i))
+              (hlen (hex-len v)))
+         (ip6-emit-loop (put-hex d0 w0 v (fx* (fx- hlen 1) 4))
+           (fx+ w0 hlen) p0 p1 p2 (fx+ i 1) bs bl)))))
+  ;; Emit canonical bracketed IPv6 literal buf[hs..he) into dst[wp..wp+hclen).
+  (def- emit-ip6 ((dst !u8-vec) (wp i64) (buf &u8-vec) (hs i64) (he i64)) -> !u8-vec
+    (bind (p0 p1 p2) (ip6-parse buf hs he)
+      (bind (bs bl) (ip6-best-run p0 p1 p2 0 8 0 8 1)
+        (let ((hclen (ip6-clen-loop p0 p1 p2 0 bs bl 2)))
+          (u8-vec-set (ip6-emit-loop (u8-vec-set dst wp 91) (fx+ wp 1) p0 p1 p2 0 bs bl)
+            (fx+ wp (fx- hclen 1)) 93)))))
+  ;; Compute canonical byte length and changed flag (0/1) for validated IPv6 buf[hs..he).
+  (def- ip6-canon-info ((buf &u8-vec) (hs i64) (he i64)) -> (values i64 i64)
+    (bind (p0 p1 p2) (ip6-parse buf hs he)
+      (bind (bs bl) (ip6-best-run p0 p1 p2 0 8 0 8 1)
+        (let ((clen (ip6-clen-loop p0 p1 p2 0 bs bl 2))
+              (same (and (fx= (fx- he hs) (ip6-clen-loop p0 p1 p2 0 bs bl 2))
+                         (ip6-same-loop buf (fx+ hs 1) he p0 p1 p2 0 bs bl))))
+          (values clen (if same 0 1))))))
+  ;; First offset in [s..s+3) where buf does not match "://", or -1 if it matches.
+  (def- match-sep-off ((buf &u8-vec) (s i64) (end i64)) -> i64
+    (cond
+      ((or (fx>= s end) (not (fx= (u8-vec-ref buf s) 58))) s)
+      ((or (fx>= (fx+ s 1) end) (not (fx= (u8-vec-ref buf (fx+ s 1)) 47))) (fx+ s 1))
+      ((or (fx>= (fx+ s 2) end) (not (fx= (u8-vec-ref buf (fx+ s 2)) 47))) (fx+ s 2))
+      (t -1)))
+  ;; First offset in [s..s+4) where buf does not match "true", or -1 if it matches.
+  (def- match-true-off ((buf &u8-vec) (s i64) (end i64)) -> i64
+    (cond
+      ((or (fx>= s end) (not (fx= (u8-vec-ref buf s) 116))) s)
+      ((or (fx>= (fx+ s 1) end) (not (fx= (u8-vec-ref buf (fx+ s 1)) 114))) (fx+ s 1))
+      ((or (fx>= (fx+ s 2) end) (not (fx= (u8-vec-ref buf (fx+ s 2)) 117))) (fx+ s 2))
+      ((or (fx>= (fx+ s 3) end) (not (fx= (u8-vec-ref buf (fx+ s 3)) 101))) (fx+ s 3))
+      (t -1)))
+
+  ;; Scan port digits 0..65535 without leading zeros ("0" valid; "00", "080" rejected).
+  (def- port-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (v i64))
+                   -> (values i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (let ((b (if (fx< i end) (u8-vec-ref buf i) 0)))
+      (cond
+        ((or (fx>= i end) (not (digit? b)))
+         (values i (if (fx= i s) -8 v)))
+        ((and (fx> i s) (fx= v 0)) (values i -8))
+        (t
+         (let ((x (fx+ (fx* v 10) (fx- b 48))))
+           (if (fx> x 65535) (values i -8)
+             (port-loop buf (fx+ i 1) end s x)))))))
+
+  ;; Match literal "null" prefix at s..s+4.
+  (def- is-null-prefix? ((buf &u8-vec) (s i64) (end i64)) -> bool
+    (and (fx<= (fx+ s 4) end)
+         (fx= (u8-vec-ref buf s) 110)
+         (fx= (u8-vec-ref buf (fx+ s 1)) 117)
+         (fx= (u8-vec-ref buf (fx+ s 2)) 108)
+         (fx= (u8-vec-ref buf (fx+ s 3)) 108)))
+  ;; For "*" or "null" followed by OWS or end, return first byte after OWS (or end); else -1.
+  (def- single-origin-q ((buf &u8-vec) (s i64) (end i64)) -> i64
+    (cond
+      ((fx= (u8-vec-ref buf s) 42)
+       (let ((q (skip buf (fx+ s 1) end)))
+         (if (or (fx= q end) (fx> q (fx+ s 1))) q -1)))
+      ((is-null-prefix? buf s end)
+       (let ((q (skip buf (fx+ s 4) end)))
+         (if (or (fx= q end) (fx> q (fx+ s 4))) q -1)))
+      (t -1)))
+  ;; Pack origin kind (bits 0..1), flags-seen (bits 2..7), and port+1 (bits 8..24).
+  (def- pack-origin-info ((kind i64) (seen i64) (port i64)) -> i64
+    (fxor kind (fxor (fxshl seen 2) (fxshl (fx+ port 1) 8))))
+  ;; Parse Access-Control-Allow-Origin in buf[start..end) assuming admitted.
+  ;; Returns rc, err-off, packed-info, scheme-len, host-off, host-len, canon-len, start.
+  (def- parse-origin ((buf &u8-vec) (start i64) (end i64) (flags i64))
+                      -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((s (skip buf start end)))
+      (if (fx= s end) (values -4 end 0 0 -1 0 0 s)
+        (let ((sq (single-origin-q buf s end)))
+          (cond
+            ((fx>= sq 0)
+             (cond
+               ((fx< sq end) (values -4 sq 0 0 -1 0 0 s))
+               ((fx= (u8-vec-ref buf s) 42)
+                (if (fx> (fxand flags 4) 0)
+                  (values -13 s 0 0 -1 0 0 s)
+                  (values 0 -1 (pack-origin-info 1 (fxor 2 (if (fx= (fx- end start) 1) 0 32)) -1)
+                    0 -1 0 1 s)))
+               (t
+                (if (fx= (fxand flags 1) 0)
+                  (values -12 s 0 0 -1 0 0 s)
+                  (values 0 -1 (pack-origin-info 2 (fxor 4 (if (fx= (fx- end start) 4) 0 32)) -1)
+                    0 -1 0 4 s)))))
+            ((not (lower-alpha? (u8-vec-ref buf s)))
+             (values -5 s 0 0 -1 0 0 s))
+            (t
+             (let ((se (scheme-end buf (fx+ s 1) end)))
+               (cond
+                 ((and (fx< se end) (upper-alpha? (u8-vec-ref buf se)))
+                  (values -5 se 0 0 -1 0 0 s))
+                 ((fx>= (match-sep-off buf se end) 0)
+                  (values -4 (match-sep-off buf se end) 0 0 -1 0 0 s))
+                 (t
+                  (let* ((hs (fx+ se 3))
+                         (ipv6 (and (fx< hs end) (fx= (u8-vec-ref buf hs) 91))))
+                    (bind (he hrc hup)
+                      (if ipv6
+                        (bind (qe qrc) (ip6-loop buf (fx+ hs 1) end 0 1)
+                          (values qe qrc 0))
+                        (host-name-loop buf hs end hs 0 0 2))
+                      (if (fx< hrc 0)
+                        (values hrc he 0 0 -1 0 0 s)
+                        (let ((has-port (and (fx< he end) (fx= (u8-vec-ref buf he) 58))))
+                          (bind (pe prc)
+                            (if has-port (port-loop buf (fx+ he 1) end (fx+ he 1) 0)
+                              (values he -1))
+                            (if (and has-port (fx< prc 0))
+                              (values prc pe 0 0 -1 0 0 s)
+                              (let ((q (skip buf pe end)))
+                                (if (fx< q end)
+                                  (values -4 q 0 0 -1 0 0 s)
+                                  (let* ((slen (fx- se s))
+                                         (strip-port (and has-port (default-port? buf s slen prc)))
+                                         (plen (if (and has-port (not strip-port)) (fx- pe he) 0)))
+                                    (bind (hclen hchg)
+                                      (if ipv6 (ip6-canon-info buf hs he)
+                                        (values (fx- he hs) hup))
+                                      (let* ((clen (fx+ (fx+ slen 3) (fx+ hclen plen)))
+                                             (changed (or (fx> hchg 0) (not (fx= clen (fx- end start)))))
+                                             (seen (fxor (if ipv6 8 0)
+                                                     (fxor (if has-port 16 0)
+                                                           (if changed 32 0)))))
+                                        (values 0 -1
+                                          (pack-origin-info 3 seen (if has-port prc -1))
+                                          slen hs (fx- he hs) clen s)))))))))))))))))))))
+
+  ;; Validate Access-Control-Allow-Origin into caller metadata.
+  (def cors-validate-origin-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                  (max-len i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((adm (admit-flags buf start end flags max-len)))
+        (if (fx< adm 0) (fail m adm (if (fx= adm -1) -1 (fx+ start max-len)))
+          (bind (rc off info slen hoff hlen clen _s)
+            (parse-origin buf start end flags)
+            (if (fx< rc 0) (fail m rc off)
+              (meta-write m 0 -1 (fxand info 3) 1 (fx- (fxshr info 8) 1)
+                slen hoff hlen clen (fxand (fxshr info 2) 63))))))))
+  ;; Status of Access-Control-Allow-Origin: 0 or negative error code.
+  (def cors-origin-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                          (max-len i64)) -> i64
+    (let ((adm (admit-flags buf start end flags max-len)))
+      (if (fx< adm 0) adm
+        (bind (rc _o _i _sl _ho _hl _cl _s) (parse-origin buf start end flags) rc))))
+  ;; Exact canonical length of Access-Control-Allow-Origin, or negative error code.
+  (def cors-origin-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                   (max-len i64)) -> i64
+    (let ((adm (admit-flags buf start end flags max-len)))
+      (if (fx< adm 0) adm
+        (bind (rc _o _i _sl _ho _hl clen _s) (parse-origin buf start end flags)
+          (if (fx< rc 0) rc clen)))))
+
+  ;; Parse Access-Control-Allow-Credentials (exact case-sensitive "true" with OWS).
+  (def- parse-creds ((buf &u8-vec) (start i64) (end i64)) -> (values i64 i64)
+    (let* ((s (skip buf start end)) (moff (match-true-off buf s end)))
+      (if (fx>= moff 0) (values -9 moff)
+        (let ((q (skip buf (fx+ s 4) end)))
+          (if (fx< q end) (values -9 q) (values 0 -1))))))
+  ;; Validate Access-Control-Allow-Credentials into caller metadata.
+  (def cors-validate-credentials-into ((buf &u8-vec) (start i64) (end i64)
+                                       (max-len i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((adm (admit-len buf start end max-len)))
+        (if (fx< adm 0) (fail m adm (if (fx= adm -1) -1 (fx+ start max-len)))
+          (bind (rc off) (parse-creds buf start end)
+            (if (fx< rc 0) (fail m rc off)
+              (meta-write m 0 -1 1 1 0 0 -1 0 4 (if (fx= (fx- end start) 4) 0 32))))))))
+  ;; Status of Access-Control-Allow-Credentials: 0, -1, -2, or -9.
+  (def cors-credentials-check ((buf &u8-vec) (start i64) (end i64) (max-len i64)) -> i64
+    (let ((adm (admit-len buf start end max-len)))
+      (if (fx< adm 0) adm (bind (rc _o) (parse-creds buf start end) rc))))
+  ;; Exact canonical length of Access-Control-Allow-Credentials (4), or error code.
+  (def cors-credentials-canonical-size ((buf &u8-vec) (start i64) (end i64)
+                                        (max-len i64)) -> i64
+    (let ((rc (cors-credentials-check buf start end max-len))) (if (fx< rc 0) rc 4)))
+
+  ;; Scan 1*DIGIT for Max-Age with overflow check before multiply and cap check.
+  ;; Returns rc, err-off, value, first-nonzero offset (-1 if all zeros), digit-end.
+  (def- age-loop ((buf &u8-vec) (i i64) (end i64) (s i64) (cap i64) (v i64)
+                  (fnz i64)) -> (values i64 i64 i64 i64 i64)
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (or (fx>= i end) (not (digit? (u8-vec-ref buf i))))
+      (if (fx= i s) (values -10 i 0 -1 i)
+        (let ((q (skip buf i end)))
+          (if (fx< q end) (values -10 q 0 -1 i)
+            (values 0 -1 v fnz i))))
+      (let ((d (fx- (u8-vec-ref buf i) 48)))
+        (if (or (fx> v 115292150460684697)
+                (and (fx= v 115292150460684697) (fx> d 5)))
+          (values -11 i 0 -1 i)
+          (let ((nv (fx+ (fx* v 10) d)))
+            (if (fx> nv cap) (values -11 i 0 -1 i)
+              (age-loop buf (fx+ i 1) end s cap nv
+                (if (and (fx< fnz 0) (fx> d 0)) i fnz))))))))
+  ;; Parse Access-Control-Max-Age after admission.
+  (def- parse-age ((buf &u8-vec) (start i64) (end i64) (cap i64))
+                   -> (values i64 i64 i64 i64 i64 i64)
+    (let ((s (skip buf start end)))
+      (bind (rc off val fnz pe) (age-loop buf s end s cap 0 -1)
+        (if (fx< rc 0) (values rc off 0 0 0 0)
+          (let ((clen (if (fx< fnz 0) 1 (fx- pe fnz))))
+            (values 0 -1 val clen (if (fx= clen (fx- end start)) 0 32)
+              (if (fx< fnz 0) (fx- pe 1) fnz)))))))
+  ;; Validate Access-Control-Max-Age into caller metadata.
+  (def cors-validate-max-age-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                   (max-age-cap i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((adm (if (not (size? max-age-cap)) -1 (admit-len buf start end max-len))))
+        (if (fx< adm 0) (fail m adm (if (fx= adm -1) -1 (fx+ start max-len)))
+          (bind (rc off val clen norm _fs) (parse-age buf start end max-age-cap)
+            (if (fx< rc 0) (fail m rc off)
+              (meta-write m 0 -1 1 1 val 0 -1 0 clen norm)))))))
+  ;; Status of Access-Control-Max-Age: 0, -1, -2, -10, or -11.
+  (def cors-max-age-check ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                           (max-age-cap i64)) -> i64
+    (if (not (size? max-age-cap)) -1
+      (let ((adm (admit-len buf start end max-len)))
+        (if (fx< adm 0) adm
+          (bind (rc _o _v _cl _n _fs) (parse-age buf start end max-age-cap) rc)))))
+  ;; Exact canonical length of Access-Control-Max-Age (leading zeros stripped), or error.
+  (def cors-max-age-canonical-size ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                    (max-age-cap i64)) -> i64
+    (if (not (size? max-age-cap)) -1
+      (let ((adm (admit-len buf start end max-len)))
+        (if (fx< adm 0) adm
+          (bind (rc _o _v clen _n _fs) (parse-age buf start end max-age-cap)
+            (if (fx< rc 0) rc clen))))))
+
+  ;; Parse Access-Control-Request-Method (strict RFC 9110 token excluding '*').
+  (def- parse-method ((buf &u8-vec) (start i64) (end i64))
+                      -> (values i64 i64 i64 i64)
+    (let* ((s (skip buf start end)) (e (method-end buf s end)))
+      (cond
+        ((and (fx= e s) (fx< s end) (fx= (u8-vec-ref buf s) 42)) (values -13 s s 0))
+        ((fx= e s) (values -14 s s 0))
+        (t
+         (let ((q (skip buf e end)))
+           (cond
+             ((fx= q end) (values 0 -1 s (fx- e s)))
+             ((fx= (u8-vec-ref buf q) 42) (values -13 q s 0))
+             (t (values -14 q s 0))))))))
+  ;; Validate Access-Control-Request-Method into caller metadata.
+  (def cors-validate-request-method-into ((buf &u8-vec) (start i64) (end i64)
+                                          (max-len i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((adm (admit-len buf start end max-len)))
+        (if (fx< adm 0) (fail m adm (if (fx= adm -1) -1 (fx+ start max-len)))
+          (bind (rc off _s mlen) (parse-method buf start end)
+            (if (fx< rc 0) (fail m rc off)
+              (meta-write m 0 -1 1 1 0 0 -1 0 mlen
+                (if (fx= mlen (fx- end start)) 0 32))))))))
+  ;; Status of Access-Control-Request-Method: 0, -1, -2, -13, or -14.
+  (def cors-request-method-check ((buf &u8-vec) (start i64) (end i64)
+                                  (max-len i64)) -> i64
+    (let ((adm (admit-len buf start end max-len)))
+      (if (fx< adm 0) adm (bind (rc _o _s _ml) (parse-method buf start end) rc))))
+  ;; Exact canonical length of Access-Control-Request-Method, or error code.
+  (def cors-request-method-canonical-size ((buf &u8-vec) (start i64) (end i64)
+                                           (max-len i64)) -> i64
+    (let ((adm (admit-len buf start end max-len)))
+      (if (fx< adm 0) adm
+        (bind (rc _o _s mlen) (parse-method buf start end)
+          (if (fx< rc 0) rc mlen)))))
+
+  ;; Advance past empty elements when FLAG-ALLOW-EMPTY-ELEMENTS is set.
+  (def- elem-start ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (if (and (fx< p end) (fx= (u8-vec-ref buf p) 44) (fx> (fxand flags 2) 0))
+        (elem-start buf (fx+ p 1) end flags) p)))
+  ;; Parse one list token starting at p. Returns item end, stop pos, is-wild (0/1), or rc.
+  (def- list-item ((buf &u8-vec) (p i64) (end i64) (flags i64))
+                   -> (values i64 i64 i64)
+    (let ((te (token-end buf p end)))
+      (if (fx= te p) (values p p -14)
+        (let ((wild (and (fx= (fx- te p) 1) (fx= (u8-vec-ref buf p) 42))))
+          (if (and wild (fx> (fxand flags 4) 0))
+            (values p p -13)
+            (let ((q (skip buf te end)))
+              (if (done? buf q end) (values te q (if wild 1 0))
+                (values q q -14))))))))
+
+  ;; Validate a #token list into caller metadata in a single tail-recursive pass.
+  ;; Tracks bit 32 whenever emitted canonical bytes differ from buf[start..end).
+  (def- list-val-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mi i64)
+                       (cnt i64) (clen i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (cond
+        ((done? buf p end)
+         (cond
+           ((fx= (fxand flags 2) 0) (fail m -15 p))
+           ((fx= p end)
+            (let ((chg (if (or (fx> cnt 0) (fx> p pos) (fx> (fxand seen 1) 0)) 32 0)))
+              (meta-write m 0 -1 (if (fx> (fxand seen 2) 0) 1 0) cnt 0 0 -1 0
+                clen (fxor seen (fxor 1 chg)))))
+           (t (list-val-loop buf (fx+ p 1) end flags mi cnt clen (fxor seen 33) m))))
+        ((fx>= cnt mi) (fail m -3 p))
+        (t
+         (bind (te q w) (list-item buf p end flags)
+           (if (fx< w 0) (fail m w q)
+             (let* ((c1 (fx+ cnt 1))
+                    (n1 (fx+ (fx+ clen (fx- te p)) (if (fx= cnt 0) 0 2)))
+                    (sep-ok (if (fx= cnt 0) (fx= p pos)
+                              (and (fx= p (fx+ pos 1)) (fx= (u8-vec-ref buf pos) 32))))
+                    (end-ok (fx= q te))
+                    (s1 (fxor seen (fxor (if (fx= w 1) 2 0)
+                                     (if (and sep-ok end-ok) 0 32)))))
+               (if (fx= q end)
+                 (meta-write m 0 -1 (if (fx> (fxand s1 2) 0) 1 0) c1 0 0 -1 0 n1 s1)
+                 (list-val-loop buf (fx+ q 1) end flags mi c1 n1 s1 m)))))))))
+  ;; Validate a CORS #token list into caller metadata.
+  (def cors-validate-list-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                (max-len i64) (max-items i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) m
+      (let ((adm (admit-list buf start end flags max-len max-items)))
+        (if (fx< adm 0) (fail m adm (if (fx= adm -1) -1 (fx+ start max-len)))
+          (list-val-loop buf start end flags max-items 0 0 0 m)))))
+  ;; Compute canonical size of a #token list without metadata.
+  (def- list-size-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mi i64)
+                        (cnt i64) (clen i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (elem-start buf pos end flags)))
+      (cond
+        ((done? buf p end) (if (fx= (fxand flags 2) 0) -15 clen))
+        ((fx>= cnt mi) -3)
+        (t
+         (bind (te q w) (list-item buf p end flags)
+           (if (fx< w 0) w
+             (let ((n1 (fx+ (fx+ clen (fx- te p)) (if (fx= cnt 0) 0 2))))
+               (if (fx= q end) n1
+                 (list-size-loop buf (fx+ q 1) end flags mi (fx+ cnt 1) n1)))))))))
+  ;; Status of a CORS #token list: 0 or negative error code.
+  (def cors-list-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64)
+                        (max-items i64)) -> i64
+    (let ((adm (admit-list buf start end flags max-len max-items)))
+      (if (fx< adm 0) adm
+        (let ((n (list-size-loop buf start end flags max-items 0 0)))
+          (if (fx< n 0) n 0)))))
+  ;; Exact canonical length of a CORS #token list, or negative error code.
+  (def cors-list-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                 (max-len i64) (max-items i64)) -> i64
+    (let ((adm (admit-list buf start end flags max-len max-items)))
+      (if (fx< adm 0) adm (list-size-loop buf start end flags max-items 0 0))))
+  ;; Validate Access-Control-Request-Headers (always forbids standalone "*").
+  (def cors-validate-request-headers-into ((buf &u8-vec) (start i64) (end i64)
+                                           (flags i64) (max-len i64) (max-items i64)
+                                           (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 10) m)
+      ((not (u64< flags 8)) (fail m -1 -1))
+      (t
+       (cors-validate-list-into buf start end (fxor flags 4) max-len max-items m))))
+  ;; Status of Access-Control-Request-Headers (always forbids standalone "*").
+  (def cors-request-headers-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                   (max-len i64) (max-items i64)) -> i64
+    (if (not (u64< flags 8)) -1
+      (cors-list-check buf start end (fxor flags 4) max-len max-items)))
+
+  ;; Write all five iterator item slots. Callers have verified length >= 5.
+  (def- item-write ((o !i64-vec) (off i64) (ilen i64) (wild i64) (next i64)
+                    (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      o 0 off) 1 ilen) 2 wild) 3 next) 4 rc))
+  ;; Clear item span on end or error.
+  (def- item-none ((o !i64-vec) (next i64) (rc i64)) -> !i64-vec
+    (item-write o -1 0 0 next rc))
+  ;; Streaming iterator over a CORS #token list. Start at start, then pass cors-item-next
+  ;; until cors-item-rc != 0. pos = end + 1 is exhausted. Matches validator on empty elems.
+  (def cors-next-token-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                             (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 5) out)
+      ((and (size? end) (fx<= end (u8-vec-len buf)) (fx= pos (fx+ end 1)) (u64< flags 8))
+       (item-none out pos 1))
+      ((or (not (win? buf pos end)) (not (u64< flags 8))) (item-none out -1 -1))
+      (t
+       (let ((p (elem-start buf pos end flags)))
+         (if (done? buf p end)
+           (if (fx= (fxand flags 2) 0) (item-none out p -15)
+             (item-none out (fx+ end 1) 1))
+           (bind (te q w) (list-item buf p end flags)
+             (if (fx< w 0) (item-none out q w)
+               (let* ((n (if (fx= q end) end (elem-start buf (fx+ q 1) end flags)))
+                      (stop (done? buf n end)))
+                 (if (and stop (fx< q end) (fx= (fxand flags 2) 0))
+                   (item-none out n -15)
+                   (item-write out p (fx- te p) w (if stop (fx+ end 1) n) 0))))))))))
+
+  ;; Exact byte equality between a[i..e) and b[i+d..e+d).
+  (def- same-cs? ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (d i64)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (cond ((fx= i e) t)
+      ((fx= (u8-vec-ref a i) (u8-vec-ref b (fx+ i d))) (same-cs? a (fx+ i 1) e b d))
+      (t nil)))
+  ;; ASCII case-insensitive equality between a[i..e) and b[i+d..e+d).
+  (def- same-ci? ((a &u8-vec) (i i64) (e i64) (b &u8-vec) (d i64)) -> bool
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) t
+      (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b (fx+ i d))))
+        (if (or (fx= x y)
+                (and (fx= (fxor x 32) (fxor y 32))
+                     (fx>= (fxor x 32) 97) (fx<= (fxor x 32) 122)))
+          (same-ci? a (fx+ i 1) e b d) nil))))
+  ;; True if target[ts..te) is ASCII case-insensitively "authorization".
+  (def- is-auth-hdr? ((tbuf &u8-vec) (ts i64) (te i64)) -> bool
+    (and (fx= (fx- te ts) 13)
+         (fx= (lower (u8-vec-ref tbuf ts)) 97)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 1))) 117)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 2))) 116)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 3))) 104)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 4))) 111)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 5))) 114)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 6))) 105)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 7))) 122)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 8))) 97)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 9))) 116)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 10))) 105)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 11))) 111)
+         (fx= (lower (u8-vec-ref tbuf (fx+ ts 12))) 110)))
+  ;; Check that target[ts..te) is a valid non-empty method token (no '*').
+  (def- valid-target-method? ((tbuf &u8-vec) (ts i64) (te i64)) -> bool
+    (and (win? tbuf ts te) (fx< ts te) (fx= (method-end tbuf ts te) te)))
+  ;; Check that target[ts..te) is a valid non-empty header token (not standalone '*').
+  (def- valid-target-header? ((tbuf &u8-vec) (ts i64) (te i64)) -> bool
+    (and (win? tbuf ts te) (fx< ts te) (fx= (token-end tbuf ts te) te)
+         (not (and (fx= (fx- te ts) 1) (fx= (u8-vec-ref tbuf ts) 42)))))
+
+  ;; Full fail-closed scan for method (ci=nil) or header (ci=t) membership.
+  ;; Never returns 1 before validating the rest of the list and max-items.
+  (def- contains-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mi i64) (cnt i64)
+                       (ci bool) (allow-wild bool) (tgt &u8-vec) (ts i64) (tlen i64)
+                       (found i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (elem-start buf pos end flags)))
+      (cond
+        ((done? buf p end) (if (fx= (fxand flags 2) 0) -15 found))
+        ((fx>= cnt mi) -3)
+        (t
+         (bind (te q w) (list-item buf p end flags)
+           (if (fx< w 0) w
+             (let* ((hit (or (and allow-wild (fx= w 1))
+                             (and (fx= (fx- te p) tlen)
+                                  (if ci (same-ci? buf p te tgt (fx- ts p))
+                                    (same-cs? buf p te tgt (fx- ts p))))))
+                    (f1 (if hit 1 found)))
+               (if (fx= q end) f1
+                 (contains-loop buf (fx+ q 1) end flags mi (fx+ cnt 1)
+                   ci allow-wild tgt ts tlen f1)))))))))
+  ;; Case-sensitive method membership check with Fetch credentialed wildcard semantics.
+  ;; Returns 1 found, 0 not found, or negative error code. Fails closed on later errors.
+  (def cors-list-contains-method-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                        (max-len i64) (max-items i64) (cred-mode i64)
+                                        (target &u8-vec) (t-start i64)
+                                        (t-end i64)) -> i64
+    (let ((adm (admit-list buf start end flags max-len max-items)))
+      (cond
+        ((fx< adm 0) adm)
+        ((or (not (u64< cred-mode 2))
+             (not (valid-target-method? target t-start t-end))) -1)
+        (t (contains-loop buf start end flags max-items 0 nil (fx= cred-mode 0)
+             target t-start (fx- t-end t-start) 0)))))
+  ;; True iff cors-list-contains-method-check returns 1 (fails closed to nil on error).
+  (def cors-list-contains-method? ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                   (max-len i64) (max-items i64) (cred-mode i64)
+                                   (target &u8-vec) (t-start i64)
+                                   (t-end i64)) -> bool
+    (fx= (cors-list-contains-method-check buf start end flags max-len max-items
+           cred-mode target t-start t-end) 1))
+  ;; Case-insensitive Access-Control-Allow-Headers membership check. Per Fetch spec,
+  ;; "*" NEVER matches Authorization (any case) and NEVER acts as wildcard when
+  ;; cred-mode = 1. Does NOT implement Access-Control-Expose-Headers rules.
+  ;; Returns 1 found, 0 not found, or negative error code. Fails closed on later errors.
+  (def cors-list-contains-header-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                        (max-len i64) (max-items i64) (cred-mode i64)
+                                        (target &u8-vec) (t-start i64)
+                                        (t-end i64)) -> i64
+    (let ((adm (admit-list buf start end flags max-len max-items)))
+      (cond
+        ((fx< adm 0) adm)
+        ((or (not (u64< cred-mode 2))
+             (not (valid-target-header? target t-start t-end))) -1)
+        (t (contains-loop buf start end flags max-items 0 t
+             (and (fx= cred-mode 0) (not (is-auth-hdr? target t-start t-end)))
+             target t-start (fx- t-end t-start) 0)))))
+  ;; True iff cors-list-contains-header-check returns 1 (fails closed to nil on error).
+  (def cors-list-contains-header? ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                   (max-len i64) (max-items i64) (cred-mode i64)
+                                   (target &u8-vec) (t-start i64)
+                                   (t-end i64)) -> bool
+    (fx= (cors-list-contains-header-check buf start end flags max-len max-items
+           cred-mode target t-start t-end) 1))
+
+  ;; Combined WHATWG Fetch response security policy check:
+  ;;   - Argument bounds and max-len on BOTH ACAO and ACAC (when present) checked first.
+  ;;   - ACAO "*" + ACAC "true" => -16 (strict codec rule; Fetch permits without creds).
+  ;;   - POLICY-CREDENTIALED-REQUEST (bit 1): ACAO "*" => -16 even if ACAC absent;
+  ;;     missing ACAC => -9 (ACAC "true" required).
+  ;;   - ACAO "null" + ACAC "true" => -17 unless POLICY-ALLOW-NULL-WITH-CREDENTIALS (bit 0).
+  ;;   - acac-present must be 0 or 1; policy-flags must be 0..3.
+  (def cors-check-response-policy ((acao-buf &u8-vec) (acao-start i64) (acao-end i64)
+                                   (acac-present i64) (acac-buf &u8-vec)
+                                   (acac-start i64) (acac-end i64) (flags i64)
+                                   (policy-flags i64) (max-len i64)) -> i64
+    (cond
+      ((or (not (u64< acac-present 2)) (not (u64< policy-flags 4))
+           (not (u64< flags 8)) (not (size? max-len))
+           (not (win? acao-buf acao-start acao-end))
+           (not (win? acac-buf acac-start acac-end))) -1)
+      ((or (fx> (fx- acao-end acao-start) max-len)
+           (and (fx= acac-present 1) (fx> (fx- acac-end acac-start) max-len))) -2)
+      (t
+       (bind (orc _oo oinfo _osl _oho _ohl _ocl _os)
+         (parse-origin acao-buf acao-start acao-end flags)
+         (let ((kind (fxand oinfo 3))
+               (allow-null (fx> (fxand policy-flags 1) 0))
+               (req-cred (fx> (fxand policy-flags 2) 0)))
+           (cond
+             ((fx< orc 0) orc)
+             ((fx= acac-present 0)
+              (cond ((not req-cred) 0) ((fx= kind 1) -16) (t -9)))
+             (t
+              (bind (crc _co) (parse-creds acac-buf acac-start acac-end)
+                (cond
+                  ((fx< crc 0) crc)
+                  ((fx= kind 1) -16)
+                  ((and (fx= kind 2) (not allow-null)) -17)
+                  (t 0))))))))))
+  ;; Returns 1 if ACAO is valid and requires Vary: Origin (non-"*"), 0 if valid "*",
+  ;; or a negative error code on invalid input.
+  (def cors-policy-needs-vary-origin ((acao-buf &u8-vec) (acao-start i64)
+                                      (acao-end i64) (flags i64) (max-len i64)) -> i64
+    (let ((adm (admit-flags acao-buf acao-start acao-end flags max-len)))
+      (if (fx< adm 0) adm
+        (bind (rc _o info _sl _ho _hl _cl _s)
+          (parse-origin acao-buf acao-start acao-end flags)
+          (cond ((fx< rc 0) rc) ((fx= (fxand info 3) 1) 0) (t 1))))))
+
+  ;; Copy buf[i..e) to dst[wp..), preserving bytes.
+  (def- copy-bytes ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) dst
+      (copy-bytes (u8-vec-set dst wp (u8-vec-ref buf i)) (fx+ wp 1) buf (fx+ i 1) e)))
+  ;; Copy buf[i..e) to dst[wp..), ASCII-lowercasing uppercase letters.
+  (def- copy-lower ((dst !u8-vec) (wp i64) (buf &u8-vec) (i i64) (e i64)) -> !u8-vec
+    (requires (fx<= i e)) (decreases (fx- e i))
+    (if (fx= i e) dst
+      (copy-lower (u8-vec-set dst wp (lower (u8-vec-ref buf i)))
+        (fx+ wp 1) buf (fx+ i 1) e)))
+  ;; Shared emitter room and size check: O(1) bounds/window/max-len/room before match.
+  (def- room-check ((adm i64) (size i64) (dlen i64) (wp i64)) -> i64
+    (cond
+      ((not (and (size? size) (size? wp) (fx<= wp dlen))) -1)
+      ((fx< adm 0) adm)
+      ((fx> size (fx- dlen wp)) -18)
+      (t 0)))
+
+  ;; Preflight for cors-emit-origin-into: canonical size or error code.
+  (def cors-emit-origin-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                               (max-len i64) (size i64) (dlen i64) (wp i64)) -> i64
+    (let ((rc (room-check (admit-flags buf start end flags max-len) size dlen wp)))
+      (if (fx< rc 0) rc
+        (bind (prc _o _i _sl _ho _hl clen _s)
+          (parse-origin buf start end flags)
+          (cond ((fx< prc 0) prc) ((fx= clen size) clen) (t -1))))))
+  ;; Emit canonical Access-Control-Allow-Origin at dst[wp..wp+size). dst untouched on error.
+  (def cors-emit-origin-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                              (max-len i64) (size i64) (dst !u8-vec)
+                              (wp i64)) -> !u8-vec
+    (let ((rc (room-check (admit-flags buf start end flags max-len)
+                size (u8-vec-len dst) wp)))
+      (if (fx< rc 0) dst
+        (bind (prc _o info slen hoff hlen clen s)
+          (parse-origin buf start end flags)
+          (if (or (fx< prc 0) (not (fx= clen size))) dst
+            (let ((kind (fxand info 3))
+                  (ipv6 (fx> (fxand (fxshr info 2) 8) 0))
+                  (port (fx- (fxshr info 8) 1)))
+              (if (not (fx= kind 3))
+                (copy-lower dst wp buf s (fx+ s clen))
+                (let* (((d0 !u8-vec) (copy-bytes dst wp buf s (fx+ s slen)))
+                       (w0 (fx+ wp slen))
+                       ((d1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d0 w0 58)
+                                       (fx+ w0 1) 47) (fx+ w0 2) 47))
+                       (w1 (fx+ w0 3))
+                       (keep-port (and (fx>= port 0) (not (default-port? buf s slen port))))
+                       (ps (fx+ hoff hlen))
+                       (pe (if keep-port (skip-port-end buf ps end) ps))
+                       (plen (fx- pe ps))
+                       (w2 (fx- (fx+ wp clen) plen))
+                       ((d2 !u8-vec)
+                        (if ipv6
+                          (emit-ip6 d1 w1 buf hoff ps)
+                          (copy-lower d1 w1 buf hoff ps))))
+                  (if (not keep-port) d2
+                    (copy-bytes d2 w2 buf ps pe))))))))))
+  ;; End of a validated ":port" suffix starting at ps (':' byte).
+  (def- skip-port-end ((buf &u8-vec) (ps i64) (end i64)) -> i64
+    (port-digits-end buf (fx+ ps 1) end))
+  ;; End of contiguous ASCII digits starting at i.
+  (def- port-digits-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (digit? (u8-vec-ref buf i)))
+      (port-digits-end buf (fx+ i 1) end) i))
+
+  ;; Preflight for cors-emit-credentials-into: 4 or error code.
+  (def cors-emit-credentials-check ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                    (size i64) (dlen i64) (wp i64)) -> i64
+    (let ((rc (room-check (admit-len buf start end max-len) size dlen wp)))
+      (if (fx< rc 0) rc
+        (bind (prc _o) (parse-creds buf start end)
+          (cond ((fx< prc 0) prc) ((fx= size 4) 4) (t -1))))))
+  ;; Emit canonical "true" at dst[wp..wp+4). dst untouched on error.
+  (def cors-emit-credentials-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                   (size i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (cors-emit-credentials-check buf start end max-len size
+               (u8-vec-len dst) wp) 0) dst
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp 116)
+        (fx+ wp 1) 114) (fx+ wp 2) 117) (fx+ wp 3) 101)))
+
+  ;; Preflight for cors-emit-max-age-into: canonical size or error code.
+  (def cors-emit-max-age-check ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                (max-age-cap i64) (size i64) (dlen i64)
+                                (wp i64)) -> i64
+    (let* ((adm (if (not (size? max-age-cap)) -1 (admit-len buf start end max-len)))
+           (rc (room-check adm size dlen wp)))
+      (if (fx< rc 0) rc
+        (bind (prc _o _v clen _n _fs) (parse-age buf start end max-age-cap)
+          (cond ((fx< prc 0) prc) ((fx= clen size) clen) (t -1))))))
+  ;; Emit canonical Access-Control-Max-Age (no leading zeros). dst untouched on error.
+  (def cors-emit-max-age-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                               (max-age-cap i64) (size i64) (dst !u8-vec)
+                               (wp i64)) -> !u8-vec
+    (let ((adm (if (not (size? max-age-cap)) -1 (admit-len buf start end max-len))))
+      (if (fx< (room-check adm size (u8-vec-len dst) wp) 0) dst
+        (bind (prc _o _v clen _n fs) (parse-age buf start end max-age-cap)
+          (if (or (fx< prc 0) (not (fx= clen size))) dst
+            (copy-bytes dst wp buf fs (fx+ fs clen)))))))
+
+  ;; Preflight for cors-emit-request-method-into: canonical size or error code.
+  (def cors-emit-request-method-check ((buf &u8-vec) (start i64) (end i64)
+                                       (max-len i64) (size i64) (dlen i64)
+                                       (wp i64)) -> i64
+    (let ((rc (room-check (admit-len buf start end max-len) size dlen wp)))
+      (if (fx< rc 0) rc
+        (bind (prc _o _s mlen) (parse-method buf start end)
+          (cond ((fx< prc 0) prc) ((fx= mlen size) mlen) (t -1))))))
+  ;; Emit canonical Access-Control-Request-Method. dst untouched on error.
+  (def cors-emit-request-method-into ((buf &u8-vec) (start i64) (end i64)
+                                      (max-len i64) (size i64) (dst !u8-vec)
+                                      (wp i64)) -> !u8-vec
+    (let ((rc (room-check (admit-len buf start end max-len)
+                size (u8-vec-len dst) wp)))
+      (if (fx< rc 0) dst
+        (bind (prc _o s mlen) (parse-method buf start end)
+          (if (or (fx< prc 0) (not (fx= mlen size))) dst
+            (copy-bytes dst wp buf s (fx+ s mlen)))))))
+
+  ;; Preflight for cors-emit-list-into: canonical size or error code.
+  (def cors-emit-list-check ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                             (max-len i64) (max-items i64) (size i64) (dlen i64)
+                             (wp i64)) -> i64
+    (let ((rc (room-check (admit-list buf start end flags max-len max-items)
+                size dlen wp)))
+      (if (fx< rc 0) rc
+        (let ((n (list-size-loop buf start end flags max-items 0 0)))
+          (cond ((fx< n 0) n) ((fx= n size) n) (t -1))))))
+  ;; Write every item of a validated #token list separated by ", ".
+  (def- emit-list-loop ((dst !u8-vec) (wp i64) (buf &u8-vec) (pos i64) (end i64)
+                        (flags i64) (first bool)) -> !u8-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (elem-start buf pos end flags)))
+      (if (fx= p end) dst
+        (bind (te q _w) (list-item buf p end flags)
+          (let* (((d0 !u8-vec) (if first dst
+                                 (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+                 (w0 (if first wp (fx+ wp 2)))
+                 ((d1 !u8-vec) (copy-bytes d0 w0 buf p te))
+                 (w1 (fx+ w0 (fx- te p))))
+            (if (fx= q end) d1
+              (emit-list-loop d1 w1 buf (fx+ q 1) end flags nil)))))))
+  ;; Emit canonical CORS #token list at dst[wp..wp+size). dst untouched on error.
+  (def cors-emit-list-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                            (max-len i64) (max-items i64) (size i64) (dst !u8-vec)
+                            (wp i64)) -> !u8-vec
+    (if (fx< (cors-emit-list-check buf start end flags max-len max-items size
+               (u8-vec-len dst) wp) 0) dst
+      (emit-list-loop dst wp buf start end flags t)))
+
+  ;; Constant diagnostic text for a status code.
+  (def cors-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "cors: ok")
+      (-1 "cors: bad bounds, flags, limits, size, target or destination window")
+      (-2 "cors: value exceeds max-len")
+      (-3 "cors: item count exceeds max-items")
+      (-4 "cors: invalid origin")
+      (-5 "cors: invalid origin scheme")
+      (-6 "cors: invalid origin host")
+      (-7 "cors: invalid origin IPv6 address")
+      (-8 "cors: invalid origin port")
+      (-9 "cors: invalid allow-credentials")
+      (-10 "cors: invalid max-age")
+      (-11 "cors: max-age exceeds limit")
+      (-12 "cors: null origin forbidden")
+      (-13 "cors: wildcard forbidden")
+      (-14 "cors: invalid token")
+      (-15 "cors: empty list element")
+      (-16 "cors: wildcard origin with credentials forbidden")
+      (-17 "cors: null origin with credentials forbidden")
+      (-18 "cors: insufficient destination room")
+      (else "cors: unknown status"))))
