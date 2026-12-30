@@ -1,0 +1,480 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/fpu_x64.aln -- Live-silicon x86-64 callers for the cached FPU profile and FP control words.
+;;;
+;;; These drivers set xmm registers, push doubles on the x87 stack and write
+;;; MXCSR themselves, because the state being saved and restored has to come
+;;; from somewhere the compiler doesn't control. Each trap case runs as its
+;;; own process and calls the leaf directly, which is stricter than the old
+;;; in-process signal handler: a trap nobody expected can't pass as one
+;;; somebody did, and a leaf that returns instead of trapping fails loudly.
+
+(module hosts_fpu_static.fpu_x64
+  (import hosts_fpu_static.common :as c)
+  (import hosts_fpu_static.guards :as g)
+  (export cached-host cached-guards fpenv-host fpenv-guards)
+
+  ;; The probe and the two saves keep MXCSR, while each restore rightly
+  ;; replaces the whole FPU state, so its guard holds the general registers.
+  (def cached-guards () -> (list (list str))
+    (list (list "probe_fpu" "plain") (list "fx_save" "plain") (list "fx_restore" "xfer")
+          (list "xs_save" "plain") (list "xs_restore" "xfer")))
+
+  ;; Compute and loop must give MXCSR back; leave-only sets it from the buffer.
+  (def fpenv-guards () -> (list (list str))
+    (list (list "fpe_compute" "plain") (list "fpe_loop_barrier" "plain") (list "fpe_leave_only" "xfer")))
+
+  ;; Probe, FXSAVE, every legal XSAVE mask over x87 and xmm6, and a two-domain preemption, plus six direct trap cases.
+  (def cached-host () -> str
+    (cat (cat (c/x64-trap) (c/x64-prelude)) (cached-host-1) (cached-host-2) (cached-host-3)))
+
+  ;; Part 1 of cached-host, split only to stay under the function line cap.
+  (def- cached-host-1 () -> str
+    "
+  .bss
+  .p2align 6
+.Lfx: .skip 512
+.Lxs: .skip 65536
+.LdomA: .skip 65536
+.LdomB: .skip 65536
+.Lgot: .skip 16
+.Lg0: .skip 8
+.Lg1: .skip 8
+  .section .rodata
+  .p2align 4
+.Lv0: .long 0xddeeff00, 0x99aabbcc, 0x55667788, 0x11223344
+.Lv1: .long 0xeeff0011, 0xaabbccdd, 0x66778899, 0x22334455
+.Lzero: .skip 16
+.Lx87a: .double 1.5
+.Lx87b: .double -2.25
+.Lcands: .quad 1, 2, 3, 5, 6, 7, 0xe3, 0xe7, 0xe5, 0xe6
+.Lok: .ascii \"X64_CACHED_FPU_OK masks=\"
+.Lnl: .ascii \"\\n\"
+  .text
+# The XSAVE area this CPU enables can pass 8 KiB with AMX, so the size comes
+# from CPUID(13,0) and the buffers stay far above anything it can name. r14
+# keeps the rounded size for the whole run.
+.Larea:
+  movl $13, %eax
+  xorl %ecx, %ecx
+  cpuid
+  movl %ebx, %eax
+  cmpl $65536, %eax
+  ja 1f
+  cmpl $4096, %eax
+  jbe 2f
+  addl $63, %eax
+  andl $-64, %eax
+  ret
+2:
+  movl $4096, %eax
+  ret
+1:
+  xorl %eax, %eax
+  ret
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  pushq %r15
+  subq $72, %rsp
+  movq %rsi, (%rsp)
+  movl %edi, %r12d
+  call .Larea
+  movq (%rsp), %rbx
+  testq %rax, %rax
+  jne 1f
+  FAIL 9
+1:
+  movq %rax, %r14
+  cmpl $1, %r12d
+  jle .Lnormal
+# One trap case per process, called directly, so a SIGILL can only be the
+# leaf refusing the buffer or the forged image. The old driver caught these
+# with sigsetjmp in one process, which also meant a trap nobody expected
+# could be mistaken for one somebody did.
+  movq 8(%rbx), %rax
+  movzbl (%rax), %eax
+  cmpl $112, %eax
+  je .Ltp
+  call guard_probe_fpu
+  EQI 1, 11
+  movq 8(%rbx), %rax
+  movzbl (%rax), %eax
+  cmpl $115, %eax
+  je .Lts
+  cmpl $97, %eax
+  je .Lta
+  cmpl $120, %eax
+  je .Ltx
+  cmpl $109, %eax
+  je .Ltm
+  cmpl $99, %eax
+  je .Ltc
+  xorl %eax, %eax
+  jmp .Lout
+.Ltp:
+  leaq .Lfx(%rip), %rdi
+  movq $512, %rsi
+  call fx_save
+  jmp .Ltrapped
+.Lts:
+  leaq .Lfx(%rip), %rdi
+  movq $511, %rsi
+")
+
+  ;; Part 2 of cached-host, split only to stay under the function line cap.
+  (def- cached-host-2 () -> str
+    "  call fx_save
+  jmp .Ltrapped
+.Lta:
+  leaq (.Lfx+8)(%rip), %rdi
+  movq $512, %rsi
+  call fx_save
+  jmp .Ltrapped
+.Ltx:
+  leaq (.Lxs+16)(%rip), %rdi
+  movq %r14, %rsi
+  movq $3, %rdx
+  call xs_save
+  jmp .Ltrapped
+.Ltm:
+  leaq .Lfx(%rip), %rdi
+  movq $512, %rsi
+  call guard_fx_save
+  movl $0x80001f80, (.Lfx+24)(%rip)
+  leaq .Lfx(%rip), %rdi
+  movq $512, %rsi
+  call fx_restore
+  jmp .Ltrapped
+.Ltc:
+  leaq .Lxs(%rip), %rdi
+  movq %r14, %rsi
+  movq $3, %rdx
+  call guard_xs_save
+  movabsq $0x8000000000000000, %rax
+  movq %rax, (.Lxs+520)(%rip)
+  leaq .Lxs(%rip), %rdi
+  movq %r14, %rsi
+  movq $3, %rdx
+  call xs_restore
+.Ltrapped:
+  xorl %eax, %eax
+  jmp .Lout
+.Lnormal:
+  call guard_probe_fpu
+  EQI 1, 11
+  movdqa .Lv0(%rip), %xmm7
+  leaq .Lfx(%rip), %rdi
+  movq $512, %rsi
+  call guard_fx_save
+  EQI 0, 14
+  movdqa .Lzero(%rip), %xmm7
+  leaq .Lfx(%rip), %rdi
+  movq $512, %rsi
+  call guard_fx_restore
+  EQI 0, 15
+  movdqa %xmm7, .Lgot(%rip)
+  leaq .Lgot(%rip), %rdi
+  leaq .Lv0(%rip), %rsi
+  movq $16, %rdx
+  call .Lsame
+  CHK 16
+  xorl %ecx, %ecx
+  xgetbv
+  movl %eax, %r13d
+  movl %edx, %eax
+  shlq $32, %rax
+  orq %rax, %r13
+  xorl %ebx, %ebx
+  xorl %r12d, %r12d
+# An 0xa5-filled XSAVE round trip over every legal component mask XCR0
+# enables. x87 goes on the stack as two doubles and xmm6 holds a known
+# vector, then both get wiped before the restore has to bring them back.
+.Lmasks:
+  leaq .Lcands(%rip), %rax
+  movq (%rax,%rbx,8), %r15
+  movq %r13, %rax
+  notq %rax
+  andq %r15, %rax
+  jne .Lnext
+  leaq .Lxs(%rip), %rdi
+  movl $165, %esi
+  movq %r14, %rdx
+  call .Lfill
+  movdqa .Lv0(%rip), %xmm6
+  fldl .Lx87a(%rip)
+  fldl .Lx87b(%rip)
+  leaq .Lxs(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_save
+  EQI 0, 18
+  movdqa .Lzero(%rip), %xmm6
+  fninit
+  leaq .Lxs(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_restore
+  EQI 0, 19
+  testq $1, %r15
+  je 1f
+  fstpl .Lg0(%rip)
+")
+
+  ;; Part 3 of cached-host, split only to stay under the function line cap.
+  (def- cached-host-3 () -> str
+    "  fstpl .Lg1(%rip)
+  movq .Lg0(%rip), %rax
+  EQ64 0xc002000000000000, 41
+  movq .Lg1(%rip), %rax
+  EQ64 0x3ff8000000000000, 41
+1:
+  testq $2, %r15
+  je 2f
+  movdqa %xmm6, .Lgot(%rip)
+  leaq .Lgot(%rip), %rdi
+  leaq .Lv0(%rip), %rsi
+  movq $16, %rdx
+  call .Lsame
+  CHK 22
+2:
+  incq %r12
+.Lnext:
+  incq %rbx
+  cmpq $10, %rbx
+  jne .Lmasks
+  cmpq $3, %r12
+  jae 1f
+  FAIL 23
+1:
+# Two domains preempting each other, each with its own live vector state.
+  movq $3, %r15
+  movq %r13, %rax
+  andq $7, %rax
+  cmpq $7, %rax
+  jne 2f
+  movq $7, %r15
+2:
+  leaq .LdomA(%rip), %rdi
+  movl $165, %esi
+  movq %r14, %rdx
+  call .Lfill
+  leaq .LdomB(%rip), %rdi
+  movl $165, %esi
+  movq %r14, %rdx
+  call .Lfill
+  movdqa .Lv0(%rip), %xmm7
+  leaq .LdomA(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_save
+  EQI 0, 24
+  movdqa .Lv1(%rip), %xmm7
+  leaq .LdomB(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_save
+  EQI 0, 25
+  leaq .LdomA(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_restore
+  EQI 0, 26
+  movdqa %xmm7, .Lgot(%rip)
+  leaq .Lgot(%rip), %rdi
+  leaq .Lv0(%rip), %rsi
+  movq $16, %rdx
+  call .Lsame
+  CHK 27
+  leaq .LdomB(%rip), %rdi
+  movq %r14, %rsi
+  movq %r15, %rdx
+  call guard_xs_restore
+  EQI 0, 28
+  movdqa %xmm7, .Lgot(%rip)
+  leaq .Lgot(%rip), %rdi
+  leaq .Lv1(%rip), %rsi
+  movq $16, %rdx
+  call .Lsame
+  CHK 29
+  SAY .Lok, 24
+  movq %r12, %rdi
+  call .Ldec
+  SAY .Lnl, 1
+  xorl %eax, %eax
+.Lout:
+  leaq -40(%rbp), %rsp
+  popq %r15
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+  ;; Round-to-nearest inside the leaf, the caller's exact MXCSR after it, the DAZ rule, and four direct trap cases.
+  (def fpenv-host () -> str
+    (cat (cat (c/x64-trap) (c/x64-prelude)) (fpenv-host-1) (fpenv-host-2)))
+
+  ;; Part 1 of fpenv-host, split only to stay under the function line cap.
+  (def- fpenv-host-1 () -> str
+    "
+  .bss
+  .p2align 4
+.Lsave: .skip 64
+.Lfx: .skip 512
+  .section .rodata
+.Le1: .double 1.0
+.Leps: .double 1.1102230246251568e-16
+.Lv25: .double 2.5
+.Lv35: .double 3.5
+.Lv20: .double 2.0
+.Lok: .ascii \"X64_FP_ENV_OK\\n\"
+.Ldaz: .ascii \"X64_DAZ_ROUNDTRIP_OK\\n\"
+.Lnodaz: .ascii \"X64_DAZ_UNSUPPORTED\\n\"
+  .text
+# MXCSR helpers over a stack word. The control word is the check here, so
+# the driver sets and reads it directly instead of trusting a library.
+.macro SETMX imm
+  movl $\\imm, (%rsp)
+  ldmxcsr (%rsp)
+.endm
+.macro CHKMX imm, code
+  stmxcsr (%rsp)
+  movl (%rsp), %eax
+  EQI \\imm, \\code
+.endm
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  subq $80, %rsp
+  cmpl $1, %edi
+  jle .Lnormal
+  movq 8(%rsi), %rax
+  movzbl (%rax), %eax
+  cmpl $115, %eax
+  je .Lts
+  cmpl $97, %eax
+  je .Lta
+  cmpl $102, %eax
+  je .Ltf
+  cmpl $100, %eax
+  je .Ltd
+  xorl %eax, %eax
+  jmp .Lout
+.Lts:
+  leaq .Lsave(%rip), %rdi
+  movq $23, %rsi
+  movsd .Le1(%rip), %xmm0
+  movsd .Lv20(%rip), %xmm1
+  call fpe_compute
+  jmp .Ltrapped
+.Lta:
+  leaq (.Lsave+4)(%rip), %rdi
+  movq $24, %rsi
+  movsd .Le1(%rip), %xmm0
+  movsd .Lv20(%rip), %xmm1
+  call fpe_compute
+  jmp .Ltrapped
+.Ltf:
+  movl $0x80001f80, .Lsave(%rip)
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  call fpe_leave_only
+  jmp .Ltrapped
+.Ltd:
+  movl $0x1fc0, .Lsave(%rip)
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  call fpe_leave_only
+.Ltrapped:
+  xorl %eax, %eax
+  jmp .Lout
+.Lnormal:
+# The caller runs in round-to-zero with flush-to-zero and a precision flag
+# set. 1.0 plus the epsilon below only moves in round-to-nearest, where it
+# lands exactly one ulp up, so the driver names those bits rather than
+# asking whether the answer differs from 1.0. A difference check would
+# wave a NaN through, since a NaN isn't 1.0 either. The exact MXCSR after
+# it proves the leaf gave the caller's word back, flags included.
+  SETMX 0xffa0
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  movsd .Le1(%rip), %xmm0
+  movsd .Leps(%rip), %xmm1
+  call guard_fpe_compute
+  movq %xmm0, %rax
+  EQ64 0x3ff0000000000001, 30
+  CHKMX 0xffa0, 31
+  SETMX 0xffa0
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+")
+
+  ;; Part 2 of fpenv-host, split only to stay under the function line cap.
+  (def- fpenv-host-2 () -> str
+    "  movq $3, %rdx
+  movsd .Le1(%rip), %xmm0
+  movsd .Leps(%rip), %xmm1
+  call guard_fpe_loop_barrier
+# Three round-to-nearest copies of that sum land two ulps above 3.0. Naming
+# the bits keeps this as strict as the single call above, where a bare
+# greater-than would accept any larger answer the loop invented.
+  movq %xmm0, %rax
+  EQ64 0x4008000000000002, 32
+  CHKMX 0xffa0, 33
+  SETMX 0x1f80
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  movsd .Lv25(%rip), %xmm0
+  movsd .Lv35(%rip), %xmm1
+  call guard_fpe_compute
+  movq %xmm0, %rax
+  EQ64 0x4018000000000000, 34
+  CHKMX 0x1f80, 34
+# A benign leave on its own, so its guard has a passing call to watch and
+# the trap cases above can't be the only evidence it works.
+  movl $0x1f80, .Lsave(%rip)
+  SETMX 0x7f80
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  call guard_fpe_leave_only
+  EQI 0, 37
+  CHKMX 0x1f80, 37
+# Denormals-are-zero only rounds trips where the hardware mask enables it.
+# Otherwise the suite runs the d trap case, which must refuse the word.
+  fxsave64 .Lfx(%rip)
+  movl (.Lfx+28)(%rip), %eax
+  testl $0x40, %eax
+  je 3f
+  SETMX 0x1fc0
+  leaq .Lsave(%rip), %rdi
+  movq $24, %rsi
+  movsd .Lv25(%rip), %xmm0
+  movsd .Lv35(%rip), %xmm1
+  call guard_fpe_compute
+  movq %xmm0, %rax
+  EQ64 0x4018000000000000, 38
+  CHKMX 0x1fc0, 38
+  SETMX 0x1f80
+  SAY .Ldaz, 21
+  jmp 4f
+3:
+  SAY .Lnodaz, 20
+4:
+  SAY .Lok, 14
+  xorl %eax, %eax
+.Lout:
+  movq %rbp, %rsp
+  popq %rbp
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+)

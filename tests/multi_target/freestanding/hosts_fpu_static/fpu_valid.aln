@@ -1,0 +1,1654 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/fpu_valid.aln -- Valid-program callers for FP control words and state transfers.
+;;;
+;;; Each program under test holds one leaf per buffer kind, guard form and
+;;; control-flow shape the compiler supports, and these drivers call every
+;;; one of them with a control word or a register image that makes a wrong
+;;; mode or a dropped register visible. Expected sums get computed on the
+;;; CPU in round-to-nearest first, so no constant in the driver has to be
+;;; trusted, and the transfer images get compared over their whole register
+;;; area rather than at a few sampled offsets.
+
+(module hosts_fpu_static.fpu_valid
+  (import hosts_fpu_static.common :as c)
+  (import hosts_fpu_static.guards :as g)
+  (export fpenv-valid-host fpenv-valid-guards xfer-valid-host xfer-valid-guards)
+
+  ;; Every valid FP-environment leaf, all ordinary.
+  (def fpenv-valid-guards () -> (list (list str))
+    (g/of-kind "plain" (list "v_static" "v_sub" "v_ne" "v_eq" "v_gt" "v_le" "v_stack" "v_loop" "v_branch" "v_cond" "v_nest" "v_big" "v_split" "v_dyn" "v_dynlen" "v_dynst" "v_dynst8" "v_only" "v_fret" "v_loopst" "v_mix" "v_acc" "v_bigif" "v_spill")))
+
+  ;; Transfer wrappers, plus the branch leaf itself. An AArch64 wrapper must
+  ;; keep d8..d15 while the image sets FPCR, and an x86-64 one hands back the
+  ;; image's MXCSR, so neither is plain. The branch leaf restores on one arm
+  ;; and saves on the other, so the driver also calls it directly through a
+  ;; transfer guard, which touches no FPU register between the two arms.
+  ;; local adds the three leaves only some programs have, and probe the
+  ;; cached profile the XSAVE and FXSAVE programs may run first.
+  (def xfer-valid-guards ((a64 bool) (probe bool) (local bool)) -> (list (list str))
+    (append (append (if probe (list (list "prb" "plain")) nil) (list (list "br" "xfer")))
+            (g/of-kind (if a64 "d" "xfer")
+              (append (list "w_cp" "w_cp_ne" "w_cp_sub" "w_cp_static" "w_cp_set" "w_cp_setv" "w_cp_dyn" "w_cp_stack" "w_cp_loop" "w_br" "w_cp_two")
+                      (if local (list "w_cp_local" "w_cp_big" "w_cp_blob") nil)))))
+
+  ;; The thirty FP-environment calls for one architecture.
+  (def fpenv-valid-host ((a64 bool)) -> str (if a64 (fpenv-valid-a64) (fpenv-valid-x64)))
+
+  ;; x86-64 form: round-to-zero MXCSR around every call, exact sums back.
+  (def fpenv-valid-x64 () -> str
+    (cat (cat (c/x64-trap) (c/x64-prelude)) (fpenv-valid-x64-1) (fpenv-valid-x64-2) (fpenv-valid-x64-3)))
+
+  ;; Part 1 of fpenv-valid-x64, split only to stay under the function line cap.
+  (def- fpenv-valid-x64-1 () -> str
+    "
+  .bss
+  .p2align 6
+.LA: .skip 64
+.LB: .skip 64
+.LO: .skip 64
+.Ls: .skip 8
+.Ls2: .skip 8
+.Ls3: .skip 8
+.Ls100: .skip 8
+  .section .rodata
+.Lx: .double 1.0
+.Ly: .double 1.1102230246251568e-16
+.Lneg1: .double -1.0
+.Lzero: .double 0.0
+.Ltwo: .double 2.0
+.Lok: .ascii \"FPENV_VALID_OK \"
+.Lnl: .ascii \"\\n\"
+  .text
+.macro SETMX imm
+  movl $\\imm, (%rsp)
+  ldmxcsr (%rsp)
+.endm
+# The result must match the round-to-nearest sum bit for bit, and MXCSR's
+# control bits must still be the caller's round-to-zero word. The guard
+# checks MXCSR too; this check names the call that failed.
+.macro CHKF sym, code
+  stmxcsr (%rsp)
+  movq %xmm0, %rax
+  cmpq \\sym(%rip), %rax
+  je 1f
+  FAIL \\code
+1:
+  movl (%rsp), %eax
+  xorl $0x7f80, %eax
+  andl $0xffc0, %eax
+  je 2f
+  FAIL \\code
+2:
+  SETMX 0x1f80
+  incq %r12
+.endm
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  subq $80, %rsp
+  xorl %r12d, %r12d
+# Expected sums, computed here in round-to-nearest before any mode change.
+# 1.0 plus this epsilon is exactly the sum round-to-zero would lose.
+  SETMX 0x1f80
+  movsd .Lx(%rip), %xmm0
+  addsd .Ly(%rip), %xmm0
+  movsd %xmm0, .Ls(%rip)
+  addsd .Ly(%rip), %xmm0
+  movsd %xmm0, .Ls2(%rip)
+  movsd .Ls(%rip), %xmm0
+  addsd .Ls(%rip), %xmm0
+  addsd .Ls(%rip), %xmm0
+  movsd %xmm0, .Ls3(%rip)
+  xorpd %xmm0, %xmm0
+  movsd .Ls(%rip), %xmm1
+  xorl %ebx, %ebx
+1:
+  addsd %xmm1, %xmm0
+  incq %rbx
+  cmpq $100, %rbx
+  jne 1b
+  movsd %xmm0, .Ls100(%rip)
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_static
+  CHKF .Ls, 10
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_sub
+  CHKF .Ls, 11
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_ne
+  CHKF .Ls, 12
+  leaq .LA(%rip), %rdi
+  movq $63, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+")
+
+  ;; Part 2 of fpenv-valid-x64, split only to stay under the function line cap.
+  (def- fpenv-valid-x64-2 () -> str
+    "  call guard_v_ne
+  CHKF .Lneg1, 13
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_eq
+  CHKF .Ls, 14
+  leaq .LA(%rip), %rdi
+  movq $32, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_eq
+  CHKF .Lneg1, 15
+  leaq .LA(%rip), %rdi
+  movq $24, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_gt
+  CHKF .Ls, 16
+  leaq .LA(%rip), %rdi
+  movq $23, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_gt
+  CHKF .Lneg1, 17
+  leaq .LA(%rip), %rdi
+  movq $24, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_le
+  CHKF .Ls, 18
+  leaq .LA(%rip), %rdi
+  movq $23, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_le
+  CHKF .Lneg1, 19
+  pushq $0
+  pushq $64
+  leaq .LA(%rip), %rax
+  pushq %rax
+  pushq $7
+  movq $1, %rdi
+  movq $2, %rsi
+  movq $3, %rdx
+  movq $4, %rcx
+  movq $5, %r8
+  movq $6, %r9
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  movl $0x7f80, 32(%rsp)
+  ldmxcsr 32(%rsp)
+  call guard_v_stack
+  addq $32, %rsp
+  CHKF .Ls, 20
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movq $3, %rdx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_loop
+  CHKF .Ls3, 21
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movq $0, %rdx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_loop
+  CHKF .Lzero, 22
+  movq $0, %rdi
+  leaq .LA(%rip), %rsi
+  movq $64, %rdx
+  leaq .LB(%rip), %rcx
+  movq $64, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_branch
+  CHKF .Ls, 23
+  movq $1, %rdi
+  leaq .LA(%rip), %rsi
+  movq $64, %rdx
+  leaq .LB(%rip), %rcx
+  movq $64, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+")
+
+  ;; Part 3 of fpenv-valid-x64, split only to stay under the function line cap.
+  (def- fpenv-valid-x64-3 () -> str
+    "  SETMX 0x7f80
+  call guard_v_branch
+  CHKF .Ls, 24
+  movq $0, %rdi
+  leaq .LA(%rip), %rsi
+  movq $64, %rdx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_cond
+  CHKF .Ls, 25
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_nest
+  CHKF .Ls, 26
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_big
+  CHKF .Ls, 27
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_split
+  CHKF .Ls, 28
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movq $5, %rdx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_dyn
+  CHKF .Ls, 29
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movq $2, %rdx
+  movq $24, %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_dynlen
+  CHKF .Ls, 30
+  movq $19, %rdi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_dynst
+  CHKF .Ls, 31
+  movq $57, %rdi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_dynst8
+  CHKF .Ls, 32
+  movq $0, %rdi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_only
+  CHKF .Ls, 33
+  movsd .Lx(%rip), %xmm0
+  SETMX 0x7f80
+  call guard_v_fret
+  CHKF .Ltwo, 34
+  movq $5, %rdi
+  movq $3, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_loopst
+  CHKF .Ls3, 35
+  movq $0, %rdi
+  movq $2, %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_mix
+  CHKF .Ls2, 36
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  movq $100, %rdx
+  movq $104646, %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_acc
+  CHKF .Ls100, 37
+  movq $0, %rdi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_bigif
+  CHKF .Ls, 38
+  leaq .LA(%rip), %rdi
+  movq $64, %rsi
+  leaq .LO(%rip), %rdx
+  movq $40, %rcx
+  movq $9, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  SETMX 0x7f80
+  call guard_v_spill
+  CHKF .Ls, 39
+
+  SAY .Lok, 15
+  movq %r12, %rdi
+  call .Ldec
+  SAY .Lnl, 1
+  xorl %eax, %eax
+.Lout:
+  leaq -16(%rbp), %rsp
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+  ;; AArch64 form: round-to-zero FPCR with flush-to-zero around every call.
+  (def fpenv-valid-a64 () -> str
+    (cat (cat (c/a64-trap) (c/a64-start) (c/a64-prelude)) (fpenv-valid-a64-1) (fpenv-valid-a64-2) (fpenv-valid-a64-3) (fpenv-valid-a64-4)))
+
+  ;; Part 1 of fpenv-valid-a64, split only to stay under the function line cap.
+  (def- fpenv-valid-a64-1 () -> str
+    "
+  .bss
+  .p2align 6
+.LA: .skip 64
+.LB: .skip 64
+.LO: .skip 64
+.Ls: .skip 8
+.Ls2: .skip 8
+.Ls3: .skip 8
+.Ls100: .skip 8
+  .section .rodata
+.Lx: .double 1.0
+.Ly: .double 1.1102230246251568e-16
+.Lneg1: .double -1.0
+.Lzero: .double 0.0
+.Ltwo: .double 2.0
+.Lok: .ascii \"FPENV_VALID_OK \"
+.Lnl: .ascii \"\\n\"
+  .text
+  .p2align 2
+.macro SETFPCR imm
+  ldr x9, =\\imm
+  msr fpcr, x9
+.endm
+# The result must match the round-to-nearest sum bit for bit, and FPCR must
+# come back exactly as the caller set it, flush-to-zero included.
+.macro CHKF sym, code
+  mrs x10, fpcr
+  fmov x0, d0
+  ADR x9, \\sym
+  ldr x9, [x9]
+  cmp x0, x9
+  b.eq 1f
+  FAIL \\code
+1:
+  ldr x9, =0x01c00000
+  cmp x10, x9
+  b.eq 2f
+  FAIL \\code
+2:
+  SETFPCR 0
+  add x19, x19, #1
+.endm
+.macro LDD reg, sym
+  ADR x9, \\sym
+  ldr \\reg, [x9]
+.endm
+  .globl main
+main:
+  stp x29, x30, [sp, #-80]!
+  stp x19, x20, [sp, #16]
+# The driver rewrites FPCR around every call, so the caller's word waits in
+# the frame and .Lout puts it back even when a check failed.
+  mrs x9, fpcr
+  str x9, [sp, #32]
+  mov x19, #0
+  SETFPCR 0
+  LDD d0, .Lx
+  LDD d1, .Ly
+  fadd d0, d0, d1
+  ADR x9, .Ls
+  str d0, [x9]
+  fadd d0, d0, d1
+  ADR x9, .Ls2
+  str d0, [x9]
+  LDD d0, .Ls
+  LDD d1, .Ls
+  fadd d0, d0, d1
+  fadd d0, d0, d1
+  ADR x9, .Ls3
+  str d0, [x9]
+  movi d0, #0
+  LDD d1, .Ls
+  mov x20, #0
+1:
+  fadd d0, d0, d1
+  add x20, x20, #1
+  cmp x20, #100
+  b.ne 1b
+  ADR x9, .Ls100
+  str d0, [x9]
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_static
+  CHKF .Ls, 10
+  ADR x0, .LA
+  ldr x1, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_sub
+  CHKF .Ls, 11
+  ADR x0, .LA
+  ldr x1, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_ne
+")
+
+  ;; Part 2 of fpenv-valid-a64, split only to stay under the function line cap.
+  (def- fpenv-valid-a64-2 () -> str
+    "  CHKF .Ls, 12
+  ADR x0, .LA
+  ldr x1, =63
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_ne
+  CHKF .Lneg1, 13
+  ADR x0, .LA
+  ldr x1, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_eq
+  CHKF .Ls, 14
+  ADR x0, .LA
+  ldr x1, =32
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_eq
+  CHKF .Lneg1, 15
+  ADR x0, .LA
+  ldr x1, =24
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_gt
+  CHKF .Ls, 16
+  ADR x0, .LA
+  ldr x1, =23
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_gt
+  CHKF .Lneg1, 17
+  ADR x0, .LA
+  ldr x1, =24
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_le
+  CHKF .Ls, 18
+  ADR x0, .LA
+  ldr x1, =23
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_le
+  CHKF .Lneg1, 19
+  sub sp, sp, #16
+  ldr x9, =64
+  str x9, [sp, #0]
+  ldr x0, =1
+  ldr x1, =2
+  ldr x2, =3
+  ldr x3, =4
+  ldr x4, =5
+  ldr x5, =6
+  ldr x6, =7
+  ADR x7, .LA
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_stack
+  add sp, sp, #16
+  CHKF .Ls, 20
+  ADR x0, .LA
+  ldr x1, =64
+  ldr x2, =3
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_loop
+  CHKF .Ls3, 21
+  ADR x0, .LA
+  ldr x1, =64
+  ldr x2, =0
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_loop
+  CHKF .Lzero, 22
+  ldr x0, =0
+  ADR x1, .LA
+  ldr x2, =64
+  ADR x3, .LB
+  ldr x4, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_branch
+  CHKF .Ls, 23
+  ldr x0, =1
+  ADR x1, .LA
+")
+
+  ;; Part 3 of fpenv-valid-a64, split only to stay under the function line cap.
+  (def- fpenv-valid-a64-3 () -> str
+    "  ldr x2, =64
+  ADR x3, .LB
+  ldr x4, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_branch
+  CHKF .Ls, 24
+  ldr x0, =0
+  ADR x1, .LA
+  ldr x2, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_cond
+  CHKF .Ls, 25
+  ADR x0, .LA
+  ldr x1, =64
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_nest
+  CHKF .Ls, 26
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_big
+  CHKF .Ls, 27
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_split
+  CHKF .Ls, 28
+  ADR x0, .LA
+  ldr x1, =64
+  ldr x2, =5
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_dyn
+  CHKF .Ls, 29
+  ADR x0, .LA
+  ldr x1, =64
+  ldr x2, =2
+  ldr x3, =24
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_dynlen
+  CHKF .Ls, 30
+  ldr x0, =19
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_dynst
+  CHKF .Ls, 31
+  ldr x0, =57
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_dynst8
+  CHKF .Ls, 32
+  ldr x0, =0
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_only
+  CHKF .Ls, 33
+  LDD d0, .Lx
+  SETFPCR 0x01c00000
+  bl guard_v_fret
+  CHKF .Ltwo, 34
+  ldr x0, =5
+  ldr x1, =3
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_loopst
+  CHKF .Ls3, 35
+  ldr x0, =0
+  ldr x1, =2
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_mix
+  CHKF .Ls2, 36
+  ADR x0, .LA
+  ldr x1, =64
+  ldr x2, =100
+  ldr x3, =104646
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_acc
+  CHKF .Ls100, 37
+")
+
+  ;; Part 4 of fpenv-valid-a64, split only to stay under the function line cap.
+  (def- fpenv-valid-a64-4 () -> str
+    "  ldr x0, =0
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_bigif
+  CHKF .Ls, 38
+  ADR x0, .LA
+  ldr x1, =64
+  ADR x2, .LO
+  ldr x3, =40
+  ldr x4, =9
+  LDD d0, .Lx
+  LDD d1, .Ly
+  SETFPCR 0x01c00000
+  bl guard_v_spill
+  CHKF .Ls, 39
+
+  SAY .Lok, 15
+  mov x0, x19
+  bl .Ldec
+  SAY .Lnl, 1
+  mov w0, #0
+.Lout:
+  ldr x9, [sp, #32]
+  msr fpcr, x9
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #80
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+  ;; One transfer program's driver. n is the image size the assembler sees
+  ;; as N, probe runs the cached profile first, and local adds the local,
+  ;; big-frame and embedded-blob leaves where the program has them.
+  (def xfer-valid-host ((a64 bool) (n str) (probe bool) (local bool)) -> str
+    (cat ".set N, " n "\n"
+         (if a64 (cat (c/a64-trap) (c/a64-start) (c/a64-prelude) (xfer-a64-head) (xfer-a64-calls)
+                      (if local (xfer-a64-local) "") (xfer-a64-tail))
+           (cat (c/x64-trap) (c/x64-prelude) (xfer-x64-head)
+                (if probe "  call guard_prb\n  EQI 7, 9\n" "")
+                (xfer-x64-calls) (if local (xfer-x64-local) "") (xfer-x64-tail)))))
+
+  ;; x86-64 transfer image builder and frame.
+  (def xfer-x64-head () -> str
+    "
+  .bss
+  .p2align 6
+.LA: .skip N+192
+  .p2align 6
+.LB: .skip N+192
+  .p2align 6
+.LC: .skip N+192
+  .section .rodata
+.Lx: .double 2.5
+.Ly: .double 4.0
+.Lok: .ascii \"XFER_VALID_OK \"
+.Lnl: .ascii \"\\n\"
+  .text
+# .Limage(rdi=src): a legal transfer image. The register area holds a
+# distinct byte pattern, the x87 control word and MXCSR hold their defaults,
+# and a wide enough image names components 1 and 2 in XSTATE_BV.
+.Limage:
+  pushq %rbx
+  pushq %r12
+  subq $8, %rsp
+  movq %rdi, %rbx
+  xorl %esi, %esi
+  movq $N, %rdx
+  call .Lfill
+  xorl %r12d, %r12d
+1:
+  cmpq $256, %r12
+  jae 2f
+  movq %r12, %rax
+  imulq $5, %rax
+  addq $65, %rax
+  movb %al, 160(%rbx,%r12)
+  incq %r12
+  jmp 1b
+2:
+  movw $0x37f, (%rbx)
+  movl $0x1f80, 24(%rbx)
+  .if N >= 576
+  movq $3, 512(%rbx)
+  .endif
+  addq $8, %rsp
+  popq %r12
+  popq %rbx
+  ret
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  subq $80, %rsp
+  xorl %r12d, %r12d
+")
+
+  ;; The twelve shared x86-64 transfer calls.
+  (def xfer-x64-calls () -> str
+    (cat (xfer-x64-calls-1) (xfer-x64-calls-2) (xfer-x64-calls-3)))
+
+  ;; Part 1 of xfer-x64-calls, split only to stay under the function line cap.
+  (def- xfer-x64-calls-1 () -> str
+    "  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 10
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 10
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N+64), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_ne
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 11
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 11
+  incq %r12
+  leaq .LA+64(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N+64), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N+64), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_sub
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 12
+  leaq (.LA+64+160)(%rip), %rdi
+  leaq (.LB+64+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 12
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_static
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 13
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 13
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+")
+
+  ;; Part 2 of xfer-x64-calls, split only to stay under the function line cap.
+  (def- xfer-x64-calls-2 () -> str
+    "  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_set
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 14
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 14
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movq $0x1f80, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_setv
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 15
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 15
+  incq %r12
+  leaq .LA+128(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N+192), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movq $2, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_dyn
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 16
+  leaq (.LA+128+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 16
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  pushq $0
+  pushq $(N)
+  leaq .LB(%rip), %rax
+  pushq %rax
+  pushq $(N)
+  leaq .LA(%rip), %rax
+  pushq %rax
+  pushq $7
+  movq $1, %rdi
+  movq $2, %rsi
+  movq $3, %rdx
+  movq $4, %rcx
+  movq $5, %r8
+  movq $6, %r9
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_stack
+  addq $48, %rsp
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 17
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 17
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+")
+
+  ;; Part 3 of xfer-x64-calls, split only to stay under the function line cap.
+  (def- xfer-x64-calls-3 () -> str
+    "  movq $(N), %rcx
+  movq $3, %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_loop
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 18
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 18
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  movq $0, %rdi
+  leaq .LA(%rip), %rsi
+  movq $(N), %rdx
+  leaq .LB(%rip), %rcx
+  movq $(N), %r8
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_br
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 19
+# That wrapper only took the restore arm, and it did FP work afterwards, so
+# the image evidence has to come from the leaf itself. Its transfer guard
+# touches no FPU register, and nothing but integer argument setup sits
+# between restoring A and saving what the restore left live into B. Drop
+# the save arm and B keeps its 165 fill, which this comparison catches.
+  movq $0, %rdi
+  leaq .LA(%rip), %rsi
+  movq $(N), %rdx
+  leaq .LB(%rip), %rcx
+  movq $(N), %r8
+  call guard_br
+  EQI 7, 19
+  movq $1, %rdi
+  leaq .LA(%rip), %rsi
+  movq $(N), %rdx
+  leaq .LB(%rip), %rcx
+  movq $(N), %r8
+  call guard_br
+  EQI 7, 19
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 19
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LC(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+# Two destinations, each a buffer of its own, and the driver compares the
+# source against whichever one the arm owed it. The last slice length is
+# the seventh integer argument, so it goes on the stack with eight bytes of
+# padding that keep rsp a multiple of 16 before the call.
+  movq $0, %rdi
+  leaq .LA(%rip), %rsi
+  movq $(N), %rdx
+  leaq .LB(%rip), %rcx
+  movq $(N), %r8
+  leaq .LC(%rip), %r9
+  subq $16, %rsp
+  movq $(N), (%rsp)
+  NEED16
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_two
+  addq $16, %rsp
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 20
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 20
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LC(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  movq $1, %rdi
+  leaq .LA(%rip), %rsi
+  movq $(N), %rdx
+  leaq .LB(%rip), %rcx
+  movq $(N), %r8
+  leaq .LC(%rip), %r9
+  subq $16, %rsp
+  movq $(N), (%rsp)
+  NEED16
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_two
+  addq $16, %rsp
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 21
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LC+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 21
+  incq %r12
+")
+
+  ;; Local, big-frame and embedded-blob transfers on x86-64.
+  (def xfer-x64-local () -> str
+    "  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_local
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 30
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 30
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LA(%rip), %rdi
+  movq $(N), %rsi
+  leaq .LB(%rip), %rdx
+  movq $(N), %rcx
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_big
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 31
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 31
+  incq %r12
+  leaq .LA(%rip), %rdi
+  call .Limage
+  leaq .LB(%rip), %rdi
+  movl $165, %esi
+  movq $(N+192), %rdx
+  call .Lfill
+  leaq .LB(%rip), %rdi
+  movq $(N), %rsi
+  movsd .Lx(%rip), %xmm0
+  movsd .Ly(%rip), %xmm1
+  call guard_w_cp_blob
+  movq %xmm0, %rax
+  EQ64 0x4022000000000000, 32
+  leaq (.LA+160)(%rip), %rdi
+  leaq (.LB+160)(%rip), %rsi
+  movq $256, %rdx
+  call .Lsame
+  CHK 32
+  incq %r12
+")
+
+  ;; Marker and return for the x86-64 transfer driver.
+  (def xfer-x64-tail () -> str
+    "
+  SAY .Lok, 14
+  movq %r12, %rdi
+  call .Ldec
+  SAY .Lnl, 1
+  xorl %eax, %eax
+.Lout:
+  leaq -16(%rbp), %rsp
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+  ;; AArch64 transfer image builder and frame.
+  (def xfer-a64-head () -> str
+    "
+  .bss
+  .p2align 6
+.LA: .skip N+192
+  .p2align 6
+.LB: .skip N+192
+  .p2align 6
+.LC: .skip N+192
+  .section .rodata
+.Lx: .double 2.5
+.Ly: .double 4.0
+.Lok: .ascii \"XFER_VALID_OK \"
+.Lnl: .ascii \"\\n\"
+  .text
+  .p2align 2
+.macro LDD reg, sym
+  ADR x9, \\sym
+  ldr \\reg, [x9]
+.endm
+# .Limage(x0=src): the whole 512-byte register area as a distinct byte
+# pattern, with FPCR and FPSR zero. Comparing all of it after a transfer
+# leaves no vector register unaccounted for.
+.Limage:
+  stp x29, x30, [sp, #-48]!
+  stp x19, x20, [sp, #16]
+  mov x19, x0
+  mov x1, #0
+  ldr x2, =N
+  bl .Lfill
+  mov x20, #0
+1:
+  cmp x20, #512
+  b.hs 2f
+  mov x9, #5
+  mul x9, x20, x9
+  add x9, x9, #65
+  strb w9, [x19, x20]
+  add x20, x20, #1
+  b 1b
+2:
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #48
+  ret
+  .globl main
+main:
+  stp x29, x30, [sp, #-144]!
+  stp x19, x20, [sp, #16]
+# The branch leaf below runs through a transfer guard, so its restore arm
+# replaces every vector register and FPCR for real. Main owes its caller
+# d8..d15 and the control word it arrived with, and .Lout returns both.
+  stp d8, d9, [sp, #32]
+  stp d10, d11, [sp, #48]
+  stp d12, d13, [sp, #64]
+  stp d14, d15, [sp, #80]
+  mrs x9, fpcr
+  str x9, [sp, #96]
+  mov x19, #0
+")
+
+  ;; The twelve shared AArch64 transfer calls. Each wrapper guard keeps
+  ;; d8..d15 with sentinels inside the call, so the driver doesn't look at
+  ;; those registers again out here, where the guard has already handed the
+  ;; caller's values back and a check could never fail.
+  (def xfer-a64-calls () -> str
+    (cat (xfer-a64-calls-1) (xfer-a64-calls-2) (xfer-a64-calls-3) (xfer-a64-calls-4)))
+
+  ;; Part 1 of xfer-a64-calls, split only to stay under the function line cap.
+  (def- xfer-a64-calls-1 () -> str
+    "  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp
+  fmov x0, d0
+  EQL 0x4022000000000000, 10
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 10
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N+64)
+  ADR x2, .LB
+  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_ne
+  fmov x0, d0
+  EQL 0x4022000000000000, 11
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 11
+  add x19, x19, #1
+  ADR x0, .LA
+  add x0, x0, #64
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N+64)
+  ADR x2, .LB
+  ldr x3, =(N+64)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_sub
+  fmov x0, d0
+  EQL 0x4022000000000000, 12
+  ADR x0, .LA
+  add x0, x0, #64
+  ADR x1, .LB
+  add x1, x1, #64
+  mov x2, #512
+  bl .Lsame
+  CHK 12
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+")
+
+  ;; Part 2 of xfer-a64-calls, split only to stay under the function line cap.
+  (def- xfer-a64-calls-2 () -> str
+    "  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_static
+  fmov x0, d0
+  EQL 0x4022000000000000, 13
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 13
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_set
+  fmov x0, d0
+  EQL 0x4022000000000000, 14
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 14
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  mov x4, #0
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_setv
+  fmov x0, d0
+  EQL 0x4022000000000000, 15
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 15
+  add x19, x19, #1
+  ADR x0, .LA
+  add x0, x0, #128
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N+192)
+  ADR x2, .LB
+  ldr x3, =(N)
+  ldr x4, =2
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_dyn
+  fmov x0, d0
+  EQL 0x4022000000000000, 16
+  ADR x0, .LA
+")
+
+  ;; Part 3 of xfer-a64-calls, split only to stay under the function line cap.
+  (def- xfer-a64-calls-3 () -> str
+    "  add x0, x0, #128
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 16
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  sub sp, sp, #32
+  ldr x9, =(N)
+  str x9, [sp, #0]
+  ADR x9, .LB
+  str x9, [sp, #8]
+  ldr x9, =(N)
+  str x9, [sp, #16]
+  ldr x0, =1
+  ldr x1, =2
+  ldr x2, =3
+  ldr x3, =4
+  ldr x4, =5
+  ldr x5, =6
+  ldr x6, =7
+  ADR x7, .LA
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_stack
+  add sp, sp, #32
+  fmov x0, d0
+  EQL 0x4022000000000000, 17
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 17
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  ldr x4, =3
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_loop
+  fmov x0, d0
+  EQL 0x4022000000000000, 18
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 18
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ldr x0, =0
+  ADR x1, .LA
+  ldr x2, =(N)
+  ADR x3, .LB
+  ldr x4, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_br
+  fmov x0, d0
+  EQL 0x4022000000000000, 19
+")
+
+  ;; Part 4 of xfer-a64-calls, split only to stay under the function line cap.
+  (def- xfer-a64-calls-4 () -> str
+    "# That wrapper only took the restore arm, and its guard handed d8..d15
+# back afterwards, so the image evidence has to come from the leaf itself.
+# Its transfer guard touches no FPU register, and nothing but integer
+# argument setup sits between restoring A and saving what the restore left
+# live into B. Drop the save arm and B keeps its 165 fill, which this
+# comparison catches. Main's frame holds the caller's d8..d15 and FPCR.
+  ldr x0, =0
+  ADR x1, .LA
+  ldr x2, =(N)
+  ADR x3, .LB
+  ldr x4, =(N)
+  bl guard_br
+  EQL 7, 19
+  ldr x0, =1
+  ADR x1, .LA
+  ldr x2, =(N)
+  ADR x3, .LB
+  ldr x4, =(N)
+  bl guard_br
+  EQL 7, 19
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 19
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LC
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+# Two destinations, each a buffer of its own, and the driver compares the
+# source against whichever one the arm owed it.
+  ldr x0, =0
+  ADR x1, .LA
+  ldr x2, =(N)
+  ADR x3, .LB
+  ldr x4, =(N)
+  ADR x5, .LC
+  ldr x6, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_two
+  fmov x0, d0
+  EQL 0x4022000000000000, 20
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 20
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LC
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ldr x0, =1
+  ADR x1, .LA
+  ldr x2, =(N)
+  ADR x3, .LB
+  ldr x4, =(N)
+  ADR x5, .LC
+  ldr x6, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_two
+  fmov x0, d0
+  EQL 0x4022000000000000, 21
+  ADR x0, .LA
+  ADR x1, .LC
+  mov x2, #512
+  bl .Lsame
+  CHK 21
+  add x19, x19, #1
+")
+
+  ;; Local, big-frame and embedded-blob transfers on AArch64.
+  (def xfer-a64-local () -> str
+    "  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_local
+  fmov x0, d0
+  EQL 0x4022000000000000, 30
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 30
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LA
+  ldr x1, =(N)
+  ADR x2, .LB
+  ldr x3, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_big
+  fmov x0, d0
+  EQL 0x4022000000000000, 31
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 31
+  add x19, x19, #1
+  ADR x0, .LA
+  bl .Limage
+  ADR x0, .LB
+  mov x1, #165
+  ldr x2, =(N+192)
+  bl .Lfill
+  ADR x0, .LB
+  ldr x1, =(N)
+  LDD d0, .Lx
+  LDD d1, .Ly
+  bl guard_w_cp_blob
+  fmov x0, d0
+  EQL 0x4022000000000000, 32
+  ADR x0, .LA
+  ADR x1, .LB
+  mov x2, #512
+  bl .Lsame
+  CHK 32
+  add x19, x19, #1
+")
+
+  ;; Marker and return for the AArch64 transfer driver.
+  (def xfer-a64-tail () -> str
+    "
+  SAY .Lok, 14
+  mov x0, x19
+  bl .Ldec
+  SAY .Lnl, 1
+  mov w0, #0
+.Lout:
+  ldp d8, d9, [sp, #32]
+  ldp d10, d11, [sp, #48]
+  ldp d12, d13, [sp, #64]
+  ldp d14, d15, [sp, #80]
+  ldr x9, [sp, #96]
+  msr fpcr, x9
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #144
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+)

@@ -1,0 +1,103 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/header.aln -- Pure Alien contract check for an emitted header.
+;;;
+;;; The emitted header is the one C artifact these suites still have, because
+;;; testing what --emit-header promises a C caller is the point of that
+;;; check. No C source joins it: the target compiler compiles the header
+;;; itself with -fsyntax-only, its -E -dD output shows what a caller really
+;;; gets, and this module requires the whole header to equal one exact
+;;; expected text. Exact equality matters, because a parser that picked out
+;;; the declarations it expected couldn't see a #pragma, an attribute or a
+;;; second declaration it wasn't looking for.
+;;;
+;;; Before any comment comes out, the raw bytes must already be plain ASCII
+;;; with no backslash, no trigraph opener and no control byte beyond tab and
+;;; newline. That makes C translation phases 1 and 2 the identity, so a line
+;;; splice or a trigraph can't rewrite the text between this check and the
+;;; compiler. Each comment, multi-line ones included, then becomes exactly
+;;; one space, as phase 3 says, and an unterminated comment or literal
+;;; fails instead of quietly dropping the tail.
+
+(module hosts_fpu_static.header
+  (import str :as s)
+  (export header-ok syntax-ok preprocess)
+
+  ;; Byte at i, or 0 past the end, so lookahead needs no bounds test.
+  (def- byte-at ((text str) (i i64)) -> i64
+    (if (fx< i (len text)) (byte text i) 0))
+
+  ;; True when every byte from i is printable ASCII, LF or TAB, with no
+  ;; backslash anywhere. DEL and above are out too, since the compiler's
+  ;; source charset shouldn't get a say in what the header means.
+  (def- bytes-clean-p ((text str) (i i64)) -> bool
+    (if (fx>= i (len text)) t
+      (let ((b (byte text i)))
+        (and (not (fx= b 92))
+             (or (fx= b 10) (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
+             (bytes-clean-p text (fx+ i 1))))))
+
+  ;; Copy text from i outside comments and literals, replacing each comment
+  ;; with one space. nil means a comment or literal never ended, and the
+  ;; caller fails the header rather than comparing a truncated one.
+  (def- scan-code ((text str) (i i64) (out !strbuf)) -> any
+    (if (fx>= i (len text)) out
+      (let* ((c (byte text i)) (d (byte-at text (fx+ i 1))))
+        (cond ((and (fx= c 47) (fx= d 42)) (scan-block text (fx+ i 2) (strbuf-push-byte! out 32)))
+              ((and (fx= c 47) (fx= d 47)) (scan-line text (fx+ i 2) (strbuf-push-byte! out 32)))
+              ((or (fx= c 34) (fx= c 39)) (scan-quoted text (fx+ i 1) c (strbuf-push-byte! out c)))
+              (t (scan-code text (fx+ i 1) (strbuf-push-byte! out c)))))))
+
+  ;; A block comment body from i. Newlines inside it go with the rest, since
+  ;; the one space already pushed is the whole comment in phase 3.
+  (def- scan-block ((text str) (i i64) (out !strbuf)) -> any
+    (cond ((fx>= i (len text)) nil)
+          ((and (fx= (byte text i) 42) (fx= (byte-at text (fx+ i 1)) 47)) (scan-code text (fx+ i 2) out))
+          (t (scan-block text (fx+ i 1) out))))
+
+  ;; A line comment body up to its newline, which stays in the text.
+  (def- scan-line ((text str) (i i64) (out !strbuf)) -> any
+    (if (or (fx>= i (len text)) (fx= (byte text i) 10)) (scan-code text i out)
+      (scan-line text (fx+ i 1) out)))
+
+  ;; A quoted literal copied verbatim, so comment markers inside it stay
+  ;; text. The raw-byte check already banned backslashes, so no escape can
+  ;; hide the closing quote, and a newline first means it never closed.
+  (def- scan-quoted ((text str) (i i64) (quote i64) (out !strbuf)) -> any
+    (if (fx>= i (len text)) nil
+      (let ((c (byte text i)))
+        (cond ((fx= c 10) nil)
+              ((fx= c quote) (scan-code text (fx+ i 1) (strbuf-push-byte! out c)))
+              (t (scan-quoted text (fx+ i 1) quote (strbuf-push-byte! out c)))))))
+
+  ;; Non-blank lines with whitespace runs collapsed and the ends trimmed.
+  ;; Line boundaries stay, because a directive merged onto the line above it
+  ;; is different C rather than different spacing.
+  (def- normalized-lines ((lines (list str))) -> (list str)
+    (if (null lines) nil
+      (let ((line (string-join (s/split-ws (car lines)) " ")))
+        (if (fx= (len line) 0) (normalized-lines (cdr lines))
+          (cons line (normalized-lines (cdr lines)))))))
+
+  ;; True only for a clean, fully terminated header whose entire normalized
+  ;; text equals want, with nothing before, between or after its lines.
+  (def header-ok ((text str) (want str)) -> bool
+    (and (bytes-clean-p text 0)
+         (not (s/contains text "??"))
+         (let ((out (scan-code text 0 (strbuf-new (len text)))))
+           (and (not (null out))
+                (equal (string-join (normalized-lines (s/split-lines (strbuf-to-str out))) "\n") want)))))
+
+  ;; True when the target compiler accepts the header itself as C, with the
+  ;; caller's flags (target, freestanding, standard) kept and only the
+  ;; unused-argument warning silenced, since a multi-word CC may carry
+  ;; linker flags a syntax check has no use for.
+  (def syntax-ok ((cc (list str)) (flags (list str)) (path str)) -> bool !exec
+    (fx= (at (sys-exec (append cc (append flags (list "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror"
+                                                      "-Wno-unused-command-line-argument" "-fsyntax-only" "-x" "c" path))) "") 0) 0))
+
+  ;; The compiler's own -E -dD view of the header, or "" when it refuses.
+  ;; Macro definitions stay in the output, so the include guard and anything
+  ;; a stray directive defined are there to be checked.
+  (def preprocess ((cc (list str)) (flags (list str)) (path str)) -> str !exec
+    (let ((r (sys-exec (append cc (append flags (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-command-line-argument"
+                                                      "-E" "-dD" "-x" "c" path))) "")))
+      (if (fx= (at r 0) 0) (at r 1) ""))))

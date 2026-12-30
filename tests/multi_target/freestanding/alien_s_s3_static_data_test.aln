@@ -4,7 +4,7 @@
 ;;;   1. x86-64-none (-O1/-O2/-Os, --verify-ir --allow-static-mut, which also checks the staged object): ELF64 audit
 ;;;      (.bss NOBITS WA align 4096, .data PROGBITS WA, 0 W+X sections, only R_X86_64_PC32 static references, every
 ;;;      :export STB_GLOBAL+STV_HIDDEN, module-private statics STB_LOCAL), zero-check static BCE/alignment MIR, and live
-;;;      clang links as a non-PIE executable, a `-fPIE -pie` executable, and a `-shared -Wl,-z,defs` library reached
+;;;      host links as a non-PIE executable, a `-fPIE -pie` executable, and a `-shared -Wl,-z,defs` library reached
 ;;;      only through exported leaves (plus `-static` when a static libc exists): zero-init, data initializers,
 ;;;      alignment, offset-0 -O2 stores, table-set!, call-leaf visibility, 4-thread static atomics, trap parity, and
 ;;;      a linked W^X check (no RWX PT_LOAD).
@@ -32,13 +32,25 @@
 ;;;      (under qemu) AArch64, and internal compiler errors for missing, unknown, or unpaired leaf return metadata. The
 ;;;      same module runs as a Windows program under Wine in a private prefix, never the WINEPREFIX of the caller, whose
 ;;;      server is stopped after each run and whose directory is kept when a run fails.
-;;; Missing optional tools print [SKIP] and end in PASSED-WITH-SKIPS, or fail with --no-skip or ALIEN_NO_SKIP=1. The
-;;; Windows run needs `x86_64-w64-mingw32-clang` (or ALIEN_WIN64_CC) and `wine` (or ALIEN_WINE), and ALIEN_REQUIRE_WINE=1
-;;; also makes them mandatory. Hosted CI sets CI=true and ALIEN_NO_SKIP=1 on machines without Windows tools, so there
-;;; ALIEN_NO_SKIP lets those two be skipped.
+;;; Every live caller is fixed assembly under hosts_fpu_static/, written from the System V, AAPCS64 and Windows x64
+;;; rules, so the suite contains no C at all and the compiler never sits on both sides of a call. Each exported leaf
+;;; runs through an independent register guard (callee-saved registers, the stack pointer, and MXCSR, FPCR or
+;;; d8..d15/xmm6..xmm15 where the ABI says the leaf keeps them), and planted faults lose each guarded thing in turn
+;;; to prove the guards trap. Trap cases call leaves directly, one per process.
+;;; Missing optional tools print [SKIP] and exit 0, plain and under CI=true or CI=1 alike. Only an explicit
+;;; --no-skip, ALIEN_NO_SKIP or ALIEN_STRICT_TESTS (each non-empty and not "0") makes a skip fatal. The Windows run
+;;; needs `x86_64-w64-mingw32-clang` (or ALIEN_WIN64_CC) and `wine` (or ALIEN_WINE), and ALIEN_REQUIRE_WINE also
+;;; makes those two mandatory; hosted CI sets CI=true with ALIEN_NO_SKIP on machines without them, so that pair
+;;; alone still lets the Windows run skip, while --no-skip and ALIEN_STRICT_TESTS never do.
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import hosts_fpu_static.common :as c)
+(import hosts_fpu_static.guards :as g)
+(import hosts_fpu_static.static_x64 :as sx)
+(import hosts_fpu_static.static_small :as ss)
+(import hosts_fpu_static.static_a64 :as sa)
 (import mt_test_helpers :only (wine-run))
 
 ;; Print PASS or abort immediately with a diagnostic message.
@@ -52,11 +64,26 @@
 ;; True when environment variable `n` is set, not empty and not "0".
 (def- s3-on ((n str)) -> bool !exec (let ((v (sh/getenv n))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
 
-;; Whether a missing optional tool fails the suite. `windows` means that it is Wine or the MinGW clang: only for those
-;; does hosted CI (exactly CI=true) overrule ALIEN_NO_SKIP.
+;; Whether a missing optional tool fails the suite. Only explicit signals count, never CI on its own. `windows`
+;; means Wine or the MinGW clang: ALIEN_REQUIRE_WINE makes those mandatory, while the hosted CI pair of exactly
+;; CI=true with ALIEN_NO_SKIP still lets them skip, because those machines have no Windows tools at all.
 (def- s3-strict ((windows bool)) -> bool (!io !exec)
-  (or (not (null (member "--no-skip" (sys-argv)))) (and windows (s3-on "ALIEN_REQUIRE_WINE"))
+  (or (not (null (member "--no-skip" (sys-argv)))) (s3-on "ALIEN_STRICT_TESTS")
+      (and windows (s3-on "ALIEN_REQUIRE_WINE"))
       (and (s3-on "ALIEN_NO_SKIP") (not (and windows (equal (sh/getenv "CI") "true"))))))
+
+;; Planted guard faults for one live program: every guard reached, and every guarded register or control word lost
+;; at least once. link and run carry {guards} and {exe}, so a cross linker or an emulator needs no special case. The guard
+;; module bounds every fault run, so a host without a timeout tool skips them out loud instead of running them unbounded.
+(def- s3-faults ((label str) (cc (list str)) (target str) (specs (list (list str))) (link (list str)) (run (list str)) (wd str))
+  -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (null (sh/find-timeout)) (s3-skip (cat label ": timeout not found"))
+    (let ((missed (if (equal target "x86-64") (g/check-faults-direct target specs link run wd) (g/check-faults cc target specs link run wd))))
+      (if (equal missed "") (s3-check label t) (error (cat "[FAIL] " label ": " missed))))))
+
+;; Assembler argv for freestanding AArch64 assembly, from the Clang the suite resolved.
+(def- s3-a64-as ((clang (list str))) -> (list str)
+  (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-fno-pic")))
 
 ;; Print a [SKIP], or fail when skips are not allowed.
 (def- s3-skip ((msg str)) -> bool (!io !exec) (s3-skip-as nil msg))
@@ -109,12 +136,16 @@
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (s3-check label t)))))
 
-;; Run a command expecting an exact SIGILL (x86-64 ud2) or SIGTRAP (AArch64 brk) exit with core dumps disabled.
-(def- s3-trap ((label str) (argv (list str))) -> bool (!io !exec)
-  (let* ((r (sys-exec (cons "sh" (cons "-c" (cons "ulimit -c 0; exec \"$@\"" (cons "_" argv)))) "")) (rc (at r 0)))
-    (if (or (fx= rc -4) (fx= rc 132) (fx= rc -5) (fx= rc 133))
-      (s3-check label t)
-      (error (cat "[FAIL] " label ": expected SIGILL/SIGTRAP, got rc=" (str rc) "\n" (at r 1) (at r 2))))))
+;; Run a command expecting an exact SIGILL (x86-64 ud2) or SIGTRAP (AArch64 brk) within a minute, with core dumps
+;; disabled. Only the raw signal counts, since an ordinary exit 132 or 133 looks just like a normalized trap, and a
+;; leaf that loops answers 124 rather than holding the suite. Without a timeout tool the case skips out loud.
+(def- s3-trap ((label str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((tool (sh/find-timeout)))
+    (if (null tool) (s3-skip (cat label ": timeout not found"))
+      (let* ((r (sys-exec (c/trap-argv tool argv) "")) (rc (at r 0)))
+        (if (or (fx= rc -4) (fx= rc -5))
+          (s3-check label t)
+          (error (cat "[FAIL] " label ": expected SIGILL/SIGTRAP, got rc=" (str rc) "\n" (at r 1) (at r 2))))))))
 
 ;; Little-endian readers over binary strings.
 (def- rd16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
@@ -348,121 +379,8 @@
 (def- s3-src-stateless () -> str
   "(const-table t4 (array u64 2) (5 6))\n(def g0 () -> i64 (return (table-ref t4 0)))\n(def g1 ((i i64)) -> i64 (return (+ i 1)))\n")
 
-;; ---------------------------------------------------------------------------
-;; C harnesses
-;; ---------------------------------------------------------------------------
-
-;; x86-64 glibc harness for the main module (argv[1] selects trap cases).
-(def- s3-c-x64 () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <pthread.h>\n"
-    "#define D(n,...) int64_t n(__VA_ARGS__);\n"
-    "D(page_put,int64_t,int64_t) D(page_sum,void) D(page_atomic,void) D(line_fill,int64_t) D(scratch_get,int64_t)\n"
-    "D(u8d_get,int64_t) D(u8d_set,int64_t,int64_t) D(u32t_get,int64_t) D(u32t_set,int64_t,int64_t) D(u64t_get,int64_t)\n"
-    "D(rot_get,int64_t) D(rot_len,void) D(rozero_get,int64_t) D(ctr_add,int64_t) D(ctr_get,void) D(ctr_cas,int64_t,int64_t)\n"
-    "D(ctr_or,int64_t) D(ctr_and,int64_t) D(ctr_store,int64_t) D(flags_set,int64_t) D(ucnt_add,int64_t) D(ucnt_or,int64_t)\n"
-    "D(ucnt_and,int64_t) D(ucnt_cas,int64_t,int64_t) D(ucnt_store,int64_t) D(neg_get,void) D(hid_get,void) D(call_sees_write,void)\n"
-    "D(line_sum_via_call,void) D(scratch_fill_via_call,int64_t) D(bits_or,int64_t) D(bits_and,int64_t) D(bits_get,void)\n"
-    "D(ctr_rel0,int64_t) D(neg_set,int64_t) D(page_w64,int64_t)\n"
-    "#ifndef NODATA\nextern uint8_t page[4096]; extern uint8_t line[64]; extern uint32_t flags;\n#define DCHK(c) CHK(c)\n#else\n#define DCHK(c) do{}while(0)\n#endif\n"
-    "#define CHK(c) do{ if(!(c)){ printf(\"FAIL %d %s\\n\",__LINE__,#c); return 1;} }while(0)\n"
-    "static void *thr(void *a){ (void)a; for(int i=0;i<20000;i++){ ctr_add(1); ucnt_add(1); ucnt_or(1u<<((i&7)+8)); }\n"
-    "  for(int i=0;i<2000;i++){ int64_t o; do { o = ctr_get(); } while (ctr_cas(o, o + 2) != o); } return 0; }\n"
-    "static void *thr_or(void *a){ int64_t k = (int64_t)(intptr_t)a; for(int i=0;i<20000;i++) bits_or((int64_t)(1ULL << (k*16 + (i&15)))); return 0; }\n"
-    "static void *thr_and(void *a){ int64_t k = (int64_t)(intptr_t)a; for(int i=0;i<20000;i++) bits_and((int64_t)~(1ULL << (k*16 + (i&15)))); return 0; }\n"
-    "int main(int argc, char **argv){\n"
-    "  if (argc > 1) { int k = atoi(argv[1]); if (k==1) flags_set(0x100000000LL); if (k==2) u32t_set(4,1); if (k==3) u32t_set(0,-1);\n"
-    "    if (k==4) page_put(4096,1); if (k==5) u8d_set(-1,0); if (k==6) ucnt_store(-1); if (k==7) ucnt_cas(0x100000000LL,0); if (k==8) u8d_set(0,256); return 0; }\n"
-    "  DCHK(((uintptr_t)page % 4096) == 0); DCHK(((uintptr_t)line % 64) == 0);\n"
-    "  CHK(page_sum() == 0); CHK(scratch_get(255) == 0); CHK(rozero_get(31) == 0); CHK(ctr_get() == 0);\n"
-    "  CHK(page_put(4095, 200) == 200); DCHK(page[4095] == 200); CHK(page_sum() == 200);\n"
-    "  CHK(page_atomic() == 0); CHK(page_atomic() == 1); DCHK(page[16] == 2);\n"
-    "  CHK(line_fill(3) == 64); DCHK(line[63] == 3); CHK(line_sum_via_call() == 192);\n"
-    "  CHK(scratch_fill_via_call(5) == 261); CHK(scratch_get(0) == 5);\n"
-    "  CHK(u8d_get(0) == 1); CHK(u8d_get(3) == 4); CHK(u8d_set(2, 99) == 99); CHK(u8d_get(2) == 99);\n"
-    "  CHK(u32t_get(1) == 20); CHK(u32t_get(3) == 0xFFFFFFFFLL); CHK(u32t_set(0, 0xFFFFFFFFLL) == 0xFFFFFFFFLL);\n"
-    "  CHK(u64t_get(0) == -1); CHK(u64t_get(1) == 5); CHK(rot_get(2) == 300); CHK(rot_len() == 3);\n"
-    "  DCHK(flags == 7); CHK(flags_set(0xFFFFFFFFLL) == 0xFFFFFFFFLL); DCHK(flags == 0xFFFFFFFFu);\n"
-    "  CHK(neg_get() == -5); CHK(hid_get() == 9); CHK(call_sees_write() == 100); CHK(neg_get() == 95);\n"
-    "  CHK(ctr_store(40) == 40); CHK(ctr_or(3) == 40); CHK(ctr_and(1) == 43); CHK(ctr_get() == 1); CHK(ctr_store(0) == 0);\n"
-    "  CHK(ucnt_store(0xFFFFFFFFLL) == 0xFFFFFFFFLL); CHK(ucnt_add(1) == 0xFFFFFFFFLL); CHK(ucnt_store(0) == 0);\n"
-    "  pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr, 0); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
-    "  CHK(ctr_get() == 4 * 20000 + 4 * 2000 * 2); CHK((ucnt_and(0xFF) & 0xFF) == (80000 & 0xFF));\n"
-    "  CHK(ucnt_cas(80000 & 0xFF, 7) == (80000 & 0xFF)); CHK(ucnt_store(9) == 9);\n"
-    "  for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr_or, (void *)(intptr_t)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
-    "  CHK(bits_get() == -1);\n"
-    "  for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr_and, (void *)(intptr_t)i); for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
-    "  CHK(bits_get() == 0);\n"
-    "  CHK(neg_set(-77) == 0); CHK(neg_get() == -77); CHK(ctr_rel0(123) == 0); CHK(ctr_get() == 123);\n"
-    "  CHK(page_w64(0x0102030405060708LL) == 0x0102030405060708LL); DCHK(page[0] == 8 && page[7] == 1);\n"
-    "  printf(\"S3-STATIC-OK\\n\"); return 0; }\n"))
-
-;; x86-64 glibc pthread harness for hosted Local-Exec TLS.
-(def- s3-c-tls () -> str
-  (cat
-    "#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n"
-    "int64_t tl_bump(int64_t); int64_t tl_init(void); int64_t tl_set_init(int64_t); int64_t tl_shared(void); int64_t tl_cmp(int64_t, int64_t);\n"
-    "extern __thread uint32_t tinit; static int bad = 0;\n"
-    "static void *thr(void *a){ int64_t k = (int64_t)(intptr_t)a, s = 0; if (tl_init() != 42) bad = 1;\n"
-    "  for (int i = 0; i < 10000; i++) s = tl_bump(k); if (s != 10000 * k) bad = 2;\n"
-    "  if (tl_set_init(k) != k || tinit != (uint32_t)k) bad = 3; return 0; }\n"
-    "int main(void){ pthread_t t[4]; for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, thr, (void *)(intptr_t)(i + 1));\n"
-    "  for (int i = 0; i < 4; i++) pthread_join(t[i], 0);\n"
-    "  if (tl_init() != 42) bad = 4; if (tl_bump(7) != 7) bad = 5; if (tl_shared() != 40001) bad = 6;\n"
-    "  if (tl_cmp(1, 2) != 7 || tl_cmp(2, 1) != 1007 || tl_cmp(-5, -4) != 7 || tl_cmp(3, 3) != 1007) bad = 7;\n"
-    "  printf(bad ? \"TLS-FAIL %d\\n\" : \"S3-TLS-OK\\n\", bad); return bad; }\n"))
-
-;; Freestanding AArch64 Linux harness (raw svc syscalls, clone(CLONE_SETTLS) threads, PT_TLS blocks via __ehdr_start).
-(def- s3-c-a64 () -> str
-  (cat
-    "typedef long i64; typedef unsigned long u64; typedef unsigned int u32;\n"
-    "#define D(n,...) i64 n(__VA_ARGS__);\n"
-    "D(page_put,i64,i64) D(page_sum,void) D(page_atomic,void) D(line_fill,i64) D(u32t_get,i64) D(u32t_set,i64,i64)\n"
-    "D(u64t_get,i64) D(rot_get,i64) D(ctr_add,i64) D(ctr_get,void) D(ctr_cas,i64,i64) D(ucnt_add,i64) D(ucnt_or,i64)\n"
-    "D(ucnt_and,i64) D(neg_get,void) D(call_sees_write,void) D(line_sum_via_call,void) D(flags_set,i64)\n"
-    "D(tl_bump,i64) D(tl_init,void) D(tl_set_init,i64) D(tl_shared,void) D(bits_or,i64) D(bits_and,i64) D(bits_get,void)\n"
-    "extern unsigned char page[4096]; extern unsigned char line[64];\n"
-    "static long sc(long n, long a, long b, long c, long d, long e) { register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
-    "  register long x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c; register long x3 __asm__(\"x3\") = d; register long x4 __asm__(\"x4\") = e;\n"
-    "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4) : \"memory\"); return x0; }\n"
-    "static void out(const char *s) { long n = 0; while (s[n]) n++; sc(64, 1, (long)s, n, 0, 0); }\n"
-    "static void die(int c) { sc(94, c, 0, 0, 0, 0); for (;;) {} }\n"
-    "#define CHK(x) do { if (!(x)) { out(\"A64-FAIL \" #x \"\\n\"); die(1); } } while (0)\n"
-    "typedef struct { u32 t, f; u64 off, va, pa, fsz, msz, al; } Ph; extern const char __ehdr_start[];\n"
-    "static const Ph *tls_ph(void) { const char *e = __ehdr_start; const Ph *p = (const Ph *)(e + *(const u64 *)(e + 32));\n"
-    "  int n = *(const unsigned short *)(e + 56); for (int i = 0; i < n; i++) if (p[i].t == 7) return &p[i]; return 0; }\n"
-    "static unsigned char blk[5][512] __attribute__((aligned(64)));\n"
-    "static void *tls_init(int k) { const Ph *p = tls_ph(); unsigned char *b = blk[k]; if (!p) return b;\n"
-    "  u64 al = p->al < 16 ? 16 : p->al, o = (16 + al - 1) & ~(al - 1); for (int i = 0; i < 512; i++) b[i] = 0;\n"
-    "  for (u64 i = 0; i < p->fsz; i++) b[o + i] = ((const unsigned char *)p->va)[i]; return b; }\n"
-    "static long spawn(void (*fn)(long), long arg, void *sp, void *tls, int *ctid) {\n"
-    "  register long x8 __asm__(\"x8\") = 220; register long x0 __asm__(\"x0\") = 0x2D0F00; register long x1 __asm__(\"x1\") = (long)sp;\n"
-    "  register long x2 __asm__(\"x2\") = 0; register long x3 __asm__(\"x3\") = (long)tls; register long x4 __asm__(\"x4\") = (long)ctid;\n"
-    "  register long x9 __asm__(\"x9\") = (long)fn; register long x10 __asm__(\"x10\") = arg;\n"
-    "  __asm__ volatile(\"svc 0\\n cbnz x0, 1f\\n mov x0, x10\\n blr x9\\n mov x8, #93\\n mov x0, #0\\n svc 0\\n1:\"\n"
-    "    : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x9), \"r\"(x10) : \"memory\", \"x30\"); return x0; }\n"
-    "static unsigned char stk[4][65536] __attribute__((aligned(16))); static volatile int ctid[4]; static volatile int bad;\n"
-    "static void worker(long k) { if (tl_init() != 42) bad = 1; i64 s = 0;\n"
-    "  for (int i = 0; i < 20000; i++) { ctr_add(1); ucnt_add(1); ucnt_or(1L << ((i & 7) + 8)); s = tl_bump(k); }\n"
-    "  if (s != 20000 * k) bad = 2; if (tl_set_init(k) != k) bad = 3;\n"
-    "  for (int i = 0; i < 20000; i++) bits_or((i64)(1UL << ((k - 1) * 16 + (i & 15))));\n"
-    "  for (int i = 0; i < 2000; i++) { i64 o; do { o = ctr_get(); } while (ctr_cas(o, o + 2) != o); } }\n"
-    "static void clr(long k) { for (int i = 0; i < 20000; i++) bits_and((i64)~(1UL << (k * 16 + (i & 15)))); }\n"
-    "void _start(void) {\n"
-    "  void *t0 = tls_init(4); __asm__ volatile(\"msr tpidr_el0, %0\" :: \"r\"(t0));\n"
-    "  CHK(((u64)page % 4096) == 0); CHK(((u64)line % 64) == 0); CHK(page_sum() == 0); CHK(ctr_get() == 0);\n"
-    "  CHK(page_put(4095, 200) == 200); CHK(page_sum() == 200); CHK(page_atomic() == 0); CHK(page_atomic() == 1);\n"
-    "  CHK(line_fill(3) == 64); CHK(line_sum_via_call() == 192); CHK(u32t_get(3) == 0xFFFFFFFFL); CHK(u32t_set(1, 5) == 5);\n"
-    "  CHK(u64t_get(0) == -1); CHK(rot_get(1) == 200); CHK(neg_get() == -5); CHK(call_sees_write() == 100);\n"
-    "  CHK(flags_set(0xFFFFFFFFL) == 0xFFFFFFFFL); CHK(tl_init() == 42);\n"
-    "  for (int i = 0; i < 4; i++) { ctid[i] = 1; CHK(spawn(worker, i + 1, stk[i] + 65536, tls_init(i), (int *)&ctid[i]) > 0); }\n"
-    "  for (int i = 0; i < 4; i++) while (ctid[i]) sc(98, (long)&ctid[i], 0, 1, 0, 0);\n"
-    "  CHK(bad == 0); CHK(ctr_get() == 4 * 20000 + 4 * 2000 * 2); CHK((ucnt_and(0xFF) & 0xFF) == (80000 & 0xFF));\n"
-    "  CHK(tl_init() == 42); CHK(tl_bump(7) == 7); CHK(tl_shared() == 80001); CHK(bits_get() == -1);\n"
-    "  for (int i = 0; i < 4; i++) { ctid[i] = 1; CHK(spawn(clr, i, stk[i] + 65536, tls_init(i), (int *)&ctid[i]) > 0); }\n"
-    "  for (int i = 0; i < 4; i++) while (ctid[i]) sc(98, (long)&ctid[i], 0, 1, 0, 0);\n"
-    "  CHK(bits_get() == 0);\n"
-    "  out(\"S3-A64-OK\\n\"); die(0); }\n"))
+;; The live callers live in hosts_fpu_static/ as fixed assembly. Only the Node runners for wasm stay here, since
+;; a wasm module has no native caller to write and JavaScript is how its exports get reached.
 
 ;; Node ESM runner for the wasm32-none module.
 (def- s3-node-wasm () -> str
@@ -500,8 +418,8 @@
     (s3-ok label (append (list alien "--target" tgt opt "--file" src "--out-obj" obj) extra))
     (read-file obj)))
 
-;; Section 1: x86-64-none ELF64 audit + live clang links (non-PIE, PIE, shared, static).
-(def- s3-x64-suite ((alien str) (clang (? str)) (wd str) (src str) (opt str)) -> bool (!io !fs !exec)
+;; Section 1: x86-64-none ELF64 audit + live host links (non-PIE, PIE, shared, static).
+(def- s3-x64-suite ((alien str) (cc (list str)) (wd str) (src str) (opt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((obj (cat wd "/st_x64" opt ".o")) (mir (cat wd "/st_x64" opt ".mir"))
          (b (s3-compile (cat "x86-64-none " opt " --verify-ir --allow-static-mut compile") alien "x86-64-none" opt src obj
               (list "--verify-ir" "--allow-static-mut" "--emit-mir" mir)))
@@ -520,27 +438,29 @@
     (s3-check (cat "x64 " opt " MIR carries the verified (sdata-table ...) with exact page/word rows")
       (and (s/contains mt "(sdata-table") (s/contains mt "(\"xsd_page\" \".bss\" 4096 4096 (buf rw zero export (off 0) (sym \"page\")))")
            (s/contains mt "\"xsd_ctr\" \".bss\" 8 8") (s/contains mt "(\"xsd_rot\" \".data\"") (not (s/contains mt "xbx_dr_sd_"))))
-    (if (null clang)
-      (s3-skip "x86-64 live static-storage links: clang not found")
-      (let* ((c (cat wd "/hx64.c")) (_w (write-file c (s3-c-x64)))
+    (if (null cc)
+      (s3-skip "x86-64 live static-storage links: C compiler not found")
+      (let* ((c (cat wd "/hx64.s")) (_w (write-file c (sx/x64-static-host)))
+             (nd (cat wd "/hx64_nodata.s")) (_n (write-file nd (cat ".set NODATA, 1\n" (sx/x64-static-host))))
+             (gr (g/build-guards cc "x86-64" (sx/x64-static-guards) (cat wd "/hx64_guards.o")))
              (e1 (cat wd "/hx64_nopie" opt)) (e2 (cat wd "/hx64_pie" opt)) (so (cat wd "/libst" opt ".so")) (e3 (cat wd "/hx64_so" opt)))
-        (s3-ok (cat "x64 " opt " link non-PIE executable") (list clang "-O2" "-pthread" "-no-pie" "-fno-pic" c obj "-o" e1))
+        (s3-ok (cat "x64 " opt " link non-PIE executable") (append cc (list "-O2" "-pthread" "-no-pie" "-fno-pic" c gr obj "-o" e1)))
         (s3-check (cat "x64 " opt " non-PIE: zero-init, data-init, alignment, table-set!, call-leaf, 4-thread i64/u32 xadd/cas/or/and")
           (s/contains (s3-ok (cat "x64 " opt " run non-PIE") (list e1)) "S3-STATIC-OK"))
-        (s3-ok (cat "x64 " opt " link -fPIE -pie executable") (list clang "-O2" "-pthread" "-fPIE" "-pie" c obj "-o" e2))
+        (s3-ok (cat "x64 " opt " link -fPIE -pie executable") (append cc (list "-O2" "-pthread" "-fPIE" "-pie" c gr obj "-o" e2)))
         (s3-check (cat "x64 " opt " PIE executable passes the static-storage harness") (s/contains (s3-ok (cat "x64 " opt " run PIE") (list e2)) "S3-STATIC-OK"))
-        (s3-ok (cat "x64 " opt " link -shared -Wl,-z,defs library") (list clang "-shared" "-fPIC" "-Wl,-z,defs" obj "-o" so))
-        (s3-ok (cat "x64 " opt " link executable against the shared library (leaves only)") (list clang "-O2" "-pthread" "-DNODATA" c (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" e3))
+        (s3-ok (cat "x64 " opt " link -shared -Wl,-z,defs library") (append cc (list "-shared" "-fPIC" "-Wl,-z,defs" obj "-o" so)))
+        (s3-ok (cat "x64 " opt " link executable against the shared library (leaves only)") (append cc (list "-O2" "-pthread" nd gr (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" e3)))
         (s3-check (cat "x64 " opt " shared-library statics pass the harness through exported leaves") (s/contains (s3-ok (cat "x64 " opt " run shared") (list e3)) "S3-STATIC-OK"))
         (s3-fail (cat "x64 " opt " hidden :export statics are not reachable across the DSO boundary") "page"
-          (list clang "-O2" "-pthread" c (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" (cat wd "/hx64_so_bad" opt)))
+          (append cc (list "-O2" "-pthread" c gr (cat "-L" wd) (cat "-lst" opt) (cat "-Wl,-rpath," wd) "-o" (cat wd "/hx64_so_bad" opt))))
         (s3-check (cat "x64 " opt " linked executables have no writable+executable PT_LOAD (W^X)") (and (s3-no-rwx e1) (s3-no-rwx e2)))
         (let ((lo (cat wd "/st_lnx" opt ".o")) (le (cat wd "/hx64_lnx" opt)))
           (s3-ok (cat "x86_64-linux --alien-s " opt " --verify-ir compile (offset-0 static/atomic/put-i64! stores)")
             (list alien "--alien-s" "--target" "x86_64-linux" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" lo))
-          (s3-ok (cat "x86_64-linux " opt " link") (list clang "-O2" "-pthread" c lo "-o" le))
+          (s3-ok (cat "x86_64-linux " opt " link") (append cc (list "-O2" "-pthread" c gr lo "-o" le)))
           (s3-check (cat "x86_64-linux " opt " object passes the static-storage harness") (s/contains (s3-ok (cat "x86_64-linux " opt " run") (list le)) "S3-STATIC-OK")))
-        (let ((rs (sys-exec (list clang "-O2" "-static" "-pthread" c obj "-o" (cat wd "/hx64_static" opt)) "")))
+        (let ((rs (sys-exec (append cc (list "-O2" "-static" "-pthread" c gr obj "-o" (cat wd "/hx64_static" opt))) "")))
           (if (fx= (at rs 0) 0)
             (s3-check (cat "x64 " opt " -static executable passes the harness")
               (s/contains (s3-ok "run static" (list (cat wd "/hx64_static" opt))) "S3-STATIC-OK"))
@@ -553,8 +473,12 @@
         (s3-trap (cat "x64 " opt " trap: atomic store-rel u32 -1") (list e1 "6"))
         (s3-trap (cat "x64 " opt " trap: atomic cas u32 expected 0x100000000") (list e1 "7"))
         (s3-trap (cat "x64 " opt " trap: u8 static-data value 256") (list e1 "8"))
+        (if (equal opt "-O2")
+          (s3-faults "x64 static guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+            cc "x86-64" (sx/x64-static-guards)
+            (append cc (list "-O2" "-pthread" "-no-pie" "-fno-pic" c "{guards}" obj "-o" "{exe}")) nil wd)
+          t)
         t))))
-
 ;; Section 1b: BCE/alignment facts: a constant in-bounds aligned static atomic needs no bounds/alignment check.
 (def- s3-bce-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
   (let* ((src (cat wd "/bce.aln"))
@@ -588,33 +512,43 @@
     "(def n () -> i64 (return (call-leaf loopw page)))\n"))
 
 ;; Section 1c: -O1/-O2/-Os aliasing differential (x86-64 live, AArch64 via a raw-exit qemu harness).
-(def- s3-alias-suite ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !exec)
+(def- s3-alias-suite ((alien str) (cc (list str)) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (s3-write wd "alias.aln" (s3-src-alias)))
-        (cx (s3-write wd "alias.c" "#include <stdint.h>\nint64_t f(void); int64_t k(void); int64_t m(int64_t); int64_t n(void); int64_t q(void);\nint main(void){ return !(f() == 7 && k() == 309 && m(5) == 3005 && n() == 28 && q() == 350); }\n"))
-        (ca (s3-write wd "alias_a.c" "typedef long i64; i64 f(void); i64 k(void); i64 m(i64); i64 n(void); i64 q(void);\nvoid _start(void){ long r = !(f() == 7 && k() == 309 && m(5) == 3005 && n() == 28 && q() == 350); register long x8 __asm__(\"x8\") = 94; register long x0 __asm__(\"x0\") = r; __asm__ volatile(\"svc 0\" :: \"r\"(x8), \"r\"(x0)); for(;;){} }\n")))
-    (s3-alias-opt alien clang lld qemu wd src cx ca "-O1")
-    (s3-alias-opt alien clang lld qemu wd src cx ca "-O2")
-    (s3-alias-opt alien clang lld qemu wd src cx ca "-Os")))
+        (cx (s3-write wd "alias.s" (ss/alias-host-x64)))
+        (ca (s3-write wd "alias_a.s" (ss/alias-host-a64))))
+    (s3-alias-opt alien cc clang lld qemu wd src cx ca "-O1")
+    (s3-alias-opt alien cc clang lld qemu wd src cx ca "-O2")
+    (s3-alias-opt alien cc clang lld qemu wd src cx ca "-Os")))
 ;; Compile, link, and run the aliasing module at one optimization level.
-(def- s3-alias-opt ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (cx str) (ca str) (opt str)) -> bool (!io !fs !exec)
+(def- s3-alias-opt ((alien str) (cc (list str)) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (cx str) (ca str) (opt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((ox (cat wd "/alias_x" opt ".o")) (oa (cat wd "/alias_a" opt ".o")))
     (s3-ok (cat "alias module x86-64 " opt) (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" ox))
     (s3-ok (cat "alias module aarch64 " opt) (list alien "--target" "aarch64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" oa))
-    (if (null clang)
-      (s3-skip "aliasing live runs: clang not found")
+    (if (null cc)
+      (s3-skip "aliasing live runs: C compiler not found")
       (progn
-        (s3-ok (cat "alias x86-64 link " opt) (list clang "-O2" cx ox "-o" (cat wd "/alias_x" opt)))
-        (s3-ok (cat "x86-64 " opt " static/slice aliasing (mutable + read-only views, table-set!, loop)") (list (cat wd "/alias_x" opt)))
-        (if (or (null lld) (null qemu))
-          (s3-skip "aarch64 aliasing run: ld.lld or qemu-aarch64 not found")
-          (progn
-            (s3-ok (cat "alias a64 harness " opt) (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-c" ca "-o" (cat wd "/alias_h" opt ".o")))
-            (s3-ok (cat "alias a64 link " opt) (list lld "-static" "-e" "_start" (cat wd "/alias_h" opt ".o") oa "-o" (cat wd "/alias_a" opt)))
-            (s3-ok (cat "aarch64 qemu " opt " static/slice aliasing") (list qemu (cat wd "/alias_a" opt)))))))
+        (let ((gr (g/build-guards cc "x86-64" (ss/alias-guards) (cat wd "/alias_guards.o"))))
+          (s3-ok (cat "alias x86-64 link " opt) (append cc (list "-O2" cx gr ox "-o" (cat wd "/alias_x" opt))))
+          (s3-ok (cat "x86-64 " opt " static/slice aliasing (mutable + read-only views, table-set!, loop)") (list (cat wd "/alias_x" opt)))
+          (if (equal opt "-O2")
+            (s3-faults "x86-64 alias guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+              cc "x86-64" (ss/alias-guards) (append cc (list "-O2" cx "{guards}" ox "-o" "{exe}")) nil wd)
+            t))
+        (if (or (null clang) (null lld) (null qemu))
+          (s3-skip "aarch64 aliasing run: clang, ld.lld or qemu-aarch64 not found")
+          (let* ((as (s3-a64-as clang)) (ho (cat wd "/alias_h" opt ".o"))
+                 (gr (g/build-guards as "aarch64" (ss/alias-guards) (cat wd "/alias_guards_a.o"))))
+            (s3-ok (cat "alias a64 harness " opt) (append as (list "-O2" "-c" ca "-o" ho)))
+            (s3-ok (cat "alias a64 link " opt) (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho gr oa "-o" (cat wd "/alias_a" opt)))
+            (s3-ok (cat "aarch64 qemu " opt " static/slice aliasing") (list qemu (cat wd "/alias_a" opt)))
+            (if (equal opt "-O2")
+              (s3-faults "aarch64 alias guards trap on every lost callee-saved register, d8..d15, the stack pointer and FPCR"
+                as "aarch64" (ss/alias-guards)
+                (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho "{guards}" oa "-o" "{exe}") (list qemu "{exe}") wd)
+              t)))))
     t))
-
 ;; Section 2: hosted ELF64 Local-Exec TLS (x86_64-linux).
-(def- s3-tls-suite ((alien str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+(def- s3-tls-suite ((alien str) (cc (list str)) (wd str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (cat wd "/tls.aln")) (_w (write-file src (s3-src-tls))) (obj (cat wd "/tls.o"))
          (b (s3-compile "x86_64-linux --alien-s --allow-tls --tls-model local-exec --verify-ir compile" alien "x86_64-linux" "-O2" src obj
               (list "--alien-s" "--allow-static-mut" "--allow-tls" "--tls-model" "local-exec" "--verify-ir")))
@@ -656,19 +590,21 @@
       (write-file isrc "(static-i64 tv 0 :tls)\n(def h () -> i64 (attrs isr) (return (static-get tv)))\n")
       (s3-fail "(attrs isr) leaf touching a :tls static is rejected" "cannot access :tls static"
         (list alien "--alien-s" "--target" "x86_64-linux" "-O2" "--allow-static-mut" "--allow-tls" "--file" isrc "--out-obj" (cat wd "/tls_isr.o"))))
-    (if (null clang)
-      (s3-skip "x86-64 TLS live runs: clang not found")
-      (let ((c (cat wd "/htls.c")))
-        (write-file c (s3-c-tls))
-        (s3-ok "TLS link PIE executable" (list clang "-O2" "-pthread" c obj "-o" (cat wd "/htls_pie")))
+    (if (null cc)
+      (s3-skip "x86-64 TLS live runs: C compiler not found")
+      (let* ((c (cat wd "/htls.s")) (_w (write-file c (sx/x64-tls-host)))
+             (gr (g/build-guards cc "x86-64" (sx/x64-tls-guards) (cat wd "/htls_guards.o"))))
+        (s3-ok "TLS link PIE executable" (append cc (list "-O2" "-pthread" c gr obj "-o" (cat wd "/htls_pie"))))
         (s3-check "TLS 4-pthread isolation + per-thread .tdata init (PIE)" (s/contains (s3-ok "run TLS PIE" (list (cat wd "/htls_pie"))) "S3-TLS-OK"))
-        (s3-ok "TLS link non-PIE executable" (list clang "-O2" "-pthread" "-no-pie" c obj "-o" (cat wd "/htls_np")))
+        (s3-ok "TLS link non-PIE executable" (append cc (list "-O2" "-pthread" "-no-pie" c gr obj "-o" (cat wd "/htls_np"))))
         (s3-check "TLS 4-pthread isolation (non-PIE)" (s/contains (s3-ok "run TLS non-PIE" (list (cat wd "/htls_np"))) "S3-TLS-OK"))
+        (s3-faults "x86-64 TLS guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+          cc "x86-64" (sx/x64-tls-guards) (append cc (list "-O2" "-pthread" c "{guards}" obj "-o" "{exe}")) nil wd)
         (s3-fail "TLS Local-Exec object is rejected by the linker in -shared (documented model)" ""
-          (list clang "-shared" "-fPIC" obj "-o" (cat wd "/libtls.so")))))))
+          (append cc (list "-shared" "-fPIC" obj "-o" (cat wd "/libtls.so"))))))))
 
 ;; Section 3: aarch64-none + aarch64-linux TLS, live qemu-aarch64 with raw clone(CLONE_SETTLS) threads.
-(def- s3-a64-suite ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+(def- s3-a64-suite ((alien str) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((obj (cat wd "/st_a64.o"))
          (b (s3-compile "aarch64-none -O2 --verify-ir --allow-static-mut compile" alien "aarch64-none" "-O2" src obj (list "--verify-ir" "--allow-static-mut")))
          (secs (s3-elf-secs b)) (rt (s3-elf-rel-types b secs))
@@ -686,13 +622,17 @@
       ((null lld) (s3-skip "aarch64 qemu static-storage run: ld.lld not found"))
       ((null qemu) (s3-skip "aarch64 qemu static-storage run: qemu-aarch64 not found"))
       (t
-       (let ((c (cat wd "/ha64.c")) (ho (cat wd "/ha64.o")) (exe (cat wd "/ha64")))
-         (write-file c (s3-c-a64))
-         (s3-ok "a64 freestanding harness compile" (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-c" c "-o" ho))
-         (s3-ok "a64 static link (ld.lld -static)" (list lld "-static" "-e" "_start" ho obj tobj "-o" exe))
+       (let* ((c (cat wd "/ha64.s")) (ho (cat wd "/ha64.o")) (exe (cat wd "/ha64")) (as (s3-a64-as clang))
+              (_w (write-file c (sa/a64-static-host)))
+              (gr (g/build-guards as "aarch64" (sa/a64-static-guards) (cat wd "/ha64_guards.o"))))
+         (s3-ok "a64 freestanding harness compile" (append as (list "-O2" "-c" c "-o" ho)))
+         (s3-ok "a64 static link (ld.lld -static)" (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho gr obj tobj "-o" exe))
          (s3-check "a64 linked PT_TLS p_align >= 64" (fx>= (s3-tls-palign exe) 64))
          (s3-check "a64 qemu: zero/data init, alignment, call-leaf, 4-thread i64/u32 xadd/cas/or/and, per-thread TLS isolation"
-           (s/contains (s3-ok "a64 qemu run" (list qemu exe)) "S3-A64-OK")))))))
+           (s/contains (s3-ok "a64 qemu run" (list qemu exe)) "S3-A64-OK"))
+         (s3-faults "aarch64 static guards trap on every lost callee-saved register, d8..d15, the stack pointer and FPCR"
+           as "aarch64" (sa/a64-static-guards)
+           (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho "{guards}" obj tobj "-o" "{exe}") (list qemu "{exe}") wd))))))
 
 ;; Mach-O64 sections `(seg sect align flags)` and symbols `(name type sect)`.
 (def- s3-macho ((b str)) -> (pair any any)
@@ -964,24 +904,23 @@
        "(def fd_set ((i i64) (b i64)) -> i64 (put-f64! fd i (bits->f64 b)) (return (f64->bits (load-f64 fd i))))\n"
        "(def sec_mix ((v i64)) -> i64 (put! sb 63 v) (put! ab 31 (+ v 1)) (return (+ (+ (at sb 63) (at ab 31)) (at sd 0))))\n"))
 
-;; Section 6d: f32/f64 static-data and `.bss.*` / `.data.*` / `.alien.*` sections at runtime (x86-64-none + clang).
-(def- s3-fpsec-suite ((alien str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+;; Section 6d: f32/f64 static-data and `.bss.*` / `.data.*` / `.alien.*` sections at runtime (x86-64-none, live).
+(def- s3-fpsec-suite ((alien str) (cc (list str)) (wd str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (s3-write wd "fpsec.aln" (s3-src-fpsec))) (obj (cat wd "/fpsec.o"))
          (b (s3-compile "f32/f64 static-data + custom sections compile (--allow-fp-simd --verify-ir)" alien "x86-64-none" "-O2" src obj
               (list "--allow-static-mut" "--allow-fp-simd" "--verify-ir")))
          (secs (s3-elf-secs b)) (m1 (s3-elf-sec secs ".bss.mine")) (m2 (s3-elf-sec secs ".data.mine")) (m3 (s3-elf-sec secs ".alien.zone")))
     (s3-check ".bss.mine is SHT_NOBITS WA, .data.mine SHT_PROGBITS WA, .alien.zone zero-fill SHT_NOBITS WA"
       (and (vecp m1) (fx= (at m1 1) 8) (fx= (at m1 2) 3) (vecp m2) (fx= (at m2 1) 1) (fx= (at m2 2) 3) (vecp m3) (fx= (at m3 1) 8) (fx= (at m3 2) 3)))
-    (if (null clang)
-      (s3-skip "f32/f64 + custom section live run: clang not found")
-      (let ((c (s3-write wd "fpsec.c" (cat "#include <stdint.h>\n#include <string.h>\nint64_t fd_bits(int64_t); int64_t ff_bits(int64_t); int64_t fd_set(int64_t,int64_t); int64_t sec_mix(int64_t);\n"
-                                            "static int64_t b64(double d){ int64_t r; memcpy(&r,&d,8); return r; } static int64_t b32(float f){ uint32_t r; memcpy(&r,&f,4); return r; }\n"
-                                            "int main(void){ return !(fd_bits(0)==b64(1.5) && fd_bits(1)==b64(2.25) && fd_bits(2)==b64(-3.0) && ff_bits(0)==b32(0.5f) && ff_bits(1)==b32(8.0f)\n"
-                                            "  && fd_set(1,b64(7.75))==b64(7.75) && fd_bits(1)==b64(7.75) && sec_mix(5)==(5+6+9)); }\n"))))
-        (s3-ok "f32/f64 + custom section link" (list clang "-O2" c obj "-o" (cat wd "/fpsec")))
+    (if (null cc)
+      (s3-skip "f32/f64 + custom section live run: C compiler not found")
+      (let* ((c (s3-write wd "fpsec.s" (ss/fpsec-host)))
+             (gr (g/build-guards cc "x86-64" (ss/fpsec-guards) (cat wd "/fpsec_guards.o"))))
+        (s3-ok "f32/f64 + custom section link" (append cc (list "-O2" c gr obj "-o" (cat wd "/fpsec"))))
         (s3-ok "f32/f64 static-data initializers/stores and .bss.mine/.data.mine/.alien.zone statics run" (list (cat wd "/fpsec")))
+        (s3-faults "f32/f64 section guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+          cc "x86-64" (ss/fpsec-guards) (append cc (list "-O2" c "{guards}" obj "-o" "{exe}")) nil wd)
         (s3-check "custom-section executable keeps W^X" (s3-no-rwx (cat wd "/fpsec")))))))
-
 ;; ---------------------------------------------------------------------------
 ;; Loops, slice-sub views, dynamic atomics, and interprocedural shapes across -O1/-O2/-Os on both ISAs
 ;; ---------------------------------------------------------------------------
@@ -1004,35 +943,30 @@
     "(def atom ((idx i64)) -> i64 (return (atomic-xadd-u64! b (* idx 8) 1)))\n"
     "(def atom_off ((off i64)) -> i64 (return (atomic-xadd-u64! b off 1)))\n"))
 
-;; x86-64 harness for the loop module (exit status 0 on success).
-(def- s3-c-loops () -> str
-  (cat "#include <stdint.h>\n#define D(n,...) int64_t n(__VA_ARGS__);\n"
-       "D(fwd,int64_t) D(down,int64_t) D(nest,int64_t,int64_t) D(sub,int64_t,int64_t,int64_t) D(subcall,int64_t,int64_t,int64_t)\n"
-       "D(subsum,int64_t,int64_t) D(subloop,int64_t,int64_t) D(atom,int64_t) D(atom_off,int64_t)\n"
-       "int main(void){ if (fwd(64) != 64 || fwd(65) != 0 || sub(0, 64, 63) != 1) return 1; if (down(10) != 10 || sub(5, 8, 4) != 2) return 2;\n"
-       "  if (nest(8, 8) != 2 * 10 + 54) return 3; if (subcall(60, 4, 3) != 2 || subsum(0, 10) != 21 || subloop(10, 54) != 54) return 4;\n"
-       "  if (atom(7) != 0x0101010101010101LL || atom_off(56) != 0x0101010101010102LL) return 5; return 0; }\n"))
-
-;; Compile the loop module for both ISAs at `opt` with --verify-ir (and run it live on x86-64 when clang exists).
-(def- s3-loops-opt ((alien str) (clang (? str)) (wd str) (src str) (opt str)) -> bool (!io !fs !exec)
+;; Compile the loop module for both ISAs at `opt` with --verify-ir (and run it live on x86-64 when a host compiler exists).
+(def- s3-loops-opt ((alien str) (cc (list str)) (wd str) (src str) (opt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((ox (cat wd "/loops_x" opt ".o")) (oa (cat wd "/loops_a" opt ".o")))
     (s3-ok (cat "loops/slice-sub/atomics x86-64 " opt " --verify-ir")
       (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" ox "--emit-mir" (cat wd "/loops_x" opt ".mir")))
     (s3-ok (cat "loops/slice-sub/atomics aarch64 " opt " --verify-ir")
       (list alien "--target" "aarch64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" oa "--emit-mir" (cat wd "/loops_a" opt ".mir")))
-    (if (null clang)
-      (s3-skip "loop module live run: clang not found")
-      (progn
-        (s3-ok (cat "loops x86-64 " opt " link") (list clang "-O2" (s3-write wd "loops.c" (s3-c-loops)) ox "-o" (cat wd "/loops_x" opt)))
-        (s3-ok (cat "loops x86-64 " opt " live run (fwd/down/nest/slice-sub/call/atomic results)") (list (cat wd "/loops_x" opt)))))
+    (if (null cc)
+      (s3-skip "loop module live run: C compiler not found")
+      (let* ((c (s3-write wd "loops.s" (ss/loops-host)))
+             (gr (g/build-guards cc "x86-64" (ss/loops-guards) (cat wd "/loops_guards.o"))))
+        (s3-ok (cat "loops x86-64 " opt " link") (append cc (list "-O2" c gr ox "-o" (cat wd "/loops_x" opt))))
+        (s3-ok (cat "loops x86-64 " opt " live run (fwd/down/nest/slice-sub/call/atomic results)") (list (cat wd "/loops_x" opt)))
+        (if (equal opt "-O2")
+          (s3-faults "loop guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+            cc "x86-64" (ss/loops-guards) (append cc (list "-O2" c "{guards}" ox "-o" "{exe}")) nil wd)
+          t)))
     t))
-
 ;; Loop module at every optimization level, plus forged-guard mutants of the verified MIR (one each per ISA).
-(def- s3-loops-suite ((alien str) (irv str) (clang (? str)) (wd str)) -> bool (!io !fs !exec)
+(def- s3-loops-suite ((alien str) (irv str) (cc (list str)) (wd str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (s3-write wd "loops.aln" (s3-src-loops))))
-    (s3-loops-opt alien clang wd src "-O1")
-    (s3-loops-opt alien clang wd src "-O2")
-    (s3-loops-opt alien clang wd src "-Os")
+    (s3-loops-opt alien cc wd src "-O1")
+    (s3-loops-opt alien cc wd src "-O2")
+    (s3-loops-opt alien cc wd src "-Os")
     (let* ((mx (read-file (cat wd "/loops_x-O2.mir"))) (ma (read-file (cat wd "/loops_a-O2.mir"))))
       (s3-check "x86-64 loop MIR carries the 64-element guard" (s/contains mx "(10 7 64)"))
       (s3-irv "mutant: loop guard 64 -> 65 (x86-64)" irv "x86-64-none"
@@ -1534,49 +1468,8 @@
     "  (let-mv ((a f64) (b f64)) (call-leaf pair_fp i q) (return (f64->i64 (f64* (f64+ a b) 2.0)))))\n"
     "(def read_fp0 () -> f64 (return (load-f64 fvals 0)))\n"))
 
-;; C driver checking exact results of every leaf above. One `check` body serves both targets, so x86-64 and AArch64 must
-;; return the same values; `-DMV_RAW` swaps libc for a raw AArch64 Linux `_start`. The exit code names the failed check.
-(def- s3-c-mv-scrub () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "typedef struct { int64_t a; int64_t b; } pair_t;\n"
-    "int64_t drive3(int64_t, int64_t, const uint8_t *, int64_t);\n"
-    "int64_t drive3_st(int64_t, int64_t);\n"
-    "int64_t drive2(int64_t, const uint8_t *, int64_t);\n"
-    "int64_t drive2_st(int64_t);\n"
-    "pair_t exp_mv(int64_t, int64_t, const uint8_t *, int64_t);\n"
-    "pair_t exp_direct(int64_t, int64_t, const uint8_t *, int64_t);\n"
-    "int64_t drive_mix_fp(int64_t, int64_t, const uint8_t *, int64_t);\n"
-    "int64_t drive_pair_fp(int64_t, const uint8_t *, int64_t);\n"
-    "double read_fp0(void);\n"
-    "static uint8_t buf[16];\n"
-    "static int check(void) {\n"
-    "  if (drive3(7, 5, buf, 16) != 12023) return 1;\n"
-    "  if (drive3_st(7, 5) != 12026) return 2;\n"
-    "  if (drive2(7, buf, 16) != 8023) return 3;\n"
-    "  if (drive2_st(7) != 8026) return 4;\n"
-    "#ifndef _WIN32\n"
-    "  pair_t p = exp_mv(7, 5, buf, 16);\n"
-    "  if (p.a != 17 || p.b != 27) return 5;\n"
-    "  p = exp_direct(7, 5, buf, 16);\n"
-    "  if (p.a != 17 || p.b != 23) return 9;\n"
-    "#endif\n"
-    "  if (drive_mix_fp(7, 5, buf, 16) != 290) return 6;\n"
-    "  if (drive_pair_fp(2, buf, 3) != 16) return 7;\n"
-    "  if (read_fp0() != 1.5) return 8;\n"
-    "  return 0;\n"
-    "}\n"
-    "#ifdef MV_RAW\n"
-    "static long sc(long n, long a, const char *b, long c) {\n"
-    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
-    "  register const char *x1 __asm__(\"x1\") = b; register long x2 __asm__(\"x2\") = c;\n"
-    "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\"); return x0;\n"
-    "}\n"
-    "void _start(void) { int r = check(); if (!r) sc(64, 1, \"MV-SCRUB-OK\\n\", 12); sc(94, r, 0, 0); for (;;) {} }\n"
-    "#else\n"
-    "#include <stdio.h>\n"
-    "int main(void) { int r = check(); if (!r) puts(\"MV-SCRUB-OK\"); return r; }\n"
-    "#endif\n"))
+;; The three assembly drivers in hosts_fpu_static/static_small.aln check the same exact results, each reading a
+;; pair from the lanes its ABI names. The exit code names the failed check.
 
 ;; Slice the instructions for the leaf with this exact entry label (empty if absent).
 (def- s3-mv-leaf-ir ((txt str) (label str)) -> str
@@ -1587,34 +1480,48 @@
         (if (fx< j 0) "" (sub txt i j))))))
 
 ;; Link and run the x86-64 module natively, requiring every exact result.
-(def- s3-mv-live-x64 ((cc (? str)) (wd str) (csrc str) (opt str)) -> bool (!io !exec)
+(def- s3-mv-live-x64 ((cc (list str)) (wd str) (opt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((nm (cat "mv-scrub x86-64 " opt)) (exe (cat wd "/mv_run_x64_" opt)))
     (cond
       ((not (equal (at (sys-exec '("uname" "-sm") "") 1) "Linux x86_64\n"))
        (s3-skip (cat nm " live run: Linux x86-64 host required")))
       ((null cc) (s3-skip (cat nm " live run: C compiler not found")))
       (t
-       (s3-ok (cat nm " link") (list cc "-O0" csrc (cat wd "/mv_x64_" opt ".o") "-o" exe))
-       (s3-check (cat nm " exact live result (drive3==12023 + all mv/fp checks)")
-         (equal (s3-ok (cat nm " execute") (list exe)) "MV-SCRUB-OK\n"))))))
+       (let* ((c (s3-write wd "mv_scrub.s" (ss/mv-host-x64)))
+              (gr (g/build-guards cc "x86-64" (ss/mv-guards) (cat wd "/mv_guards.o"))))
+         (s3-ok (cat nm " link") (append cc (list "-O0" c gr (cat wd "/mv_x64_" opt ".o") "-o" exe)))
+         (s3-check (cat nm " exact live result (drive3==12023 + all mv/fp checks)")
+           (equal (s3-ok (cat nm " execute") (list exe)) "MV-SCRUB-OK\n"))
+         (if (equal opt "-O2")
+           (s3-faults "mv-scrub x86-64 guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+             cc "x86-64" (ss/mv-guards)
+             (append cc (list "-O0" c "{guards}" (cat wd "/mv_x64_" opt ".o") "-o" "{exe}")) nil wd)
+           t))))))
 
 ;; Link and run the AArch64 module under qemu-aarch64, requiring the same exact results as x86-64.
-(def- s3-mv-live-a64 ((clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (csrc str) (opt str)) -> bool (!io !exec)
+(def- s3-mv-live-a64 ((clang (list str)) (lld (? str)) (qemu (? str)) (wd str) (opt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((nm (cat "mv-scrub aarch64 " opt)) (ho (cat wd "/mv_run_a64_" opt ".o")) (exe (cat wd "/mv_run_a64_" opt)))
     (cond
       ((null clang) (s3-skip (cat nm " qemu run: clang not found")))
       ((null lld) (s3-skip (cat nm " qemu run: ld.lld not found")))
       ((null qemu) (s3-skip (cat nm " qemu run: qemu-aarch64 not found")))
       (t
-       (s3-ok (cat nm " harness compile")
-         (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-pic" "-DMV_RAW" "-c" csrc "-o" ho))
-       (s3-ok (cat nm " link") (list lld "-static" "-e" "_start" ho (cat wd "/mv_a64_" opt ".o") "-o" exe))
-       (s3-check (cat nm " exact qemu result (drive2==8023 + all mv/fp checks)")
-         (equal (s3-ok (cat nm " qemu execute") (list qemu exe)) "MV-SCRUB-OK\n"))))))
+       (let* ((as (s3-a64-as clang)) (c (s3-write wd "mv_scrub_a.s" (ss/mv-host-a64)))
+              (gr (g/build-guards as "aarch64" (ss/mv-guards) (cat wd "/mv_guards_a.o"))))
+         (s3-ok (cat nm " harness compile") (append as (list "-O2" "-c" c "-o" ho)))
+         (s3-ok (cat nm " link") (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho gr (cat wd "/mv_a64_" opt ".o") "-o" exe))
+         (s3-check (cat nm " exact qemu result (drive2==8023 + all mv/fp checks)")
+           (equal (s3-ok (cat nm " qemu execute") (list qemu exe)) "MV-SCRUB-OK\n"))
+         (if (equal opt "-O2")
+           (s3-faults "mv-scrub aarch64 guards trap on every lost callee-saved register, d8..d15, the stack pointer and FPCR"
+             as "aarch64" (ss/mv-guards)
+             (list "env" "LC_ALL=C" lld "-static" "-e" "_start" ho "{guards}" (cat wd "/mv_a64_" opt ".o") "-o" "{exe}")
+             (list qemu "{exe}") wd)
+           t))))))
 
 ;; Compile and verify the multi-value static module at one opt level on both targets, then run each object.
-(def- s3-mv-scrub-one ((alien str) (cc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (csrc str) (opt str))
-  -> bool (!io !fs !exec)
+(def- s3-mv-scrub-one ((alien str) (cc (list str)) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str) (src str) (opt str))
+  -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((xobj (cat wd "/mv_x64_" opt ".o")) (xmir (cat wd "/mv_x64_" opt ".mir"))
          (aobj (cat wd "/mv_a64_" opt ".o")) (amir (cat wd "/mv_a64_" opt ".mir")))
     (s3-ok (cat "mv-scrub x86-64-linux " opt " --verify-ir")
@@ -1631,15 +1538,15 @@
         (and (or (equal opt "-Os") (fx> (len xthree) 0)) (not (s/contains xthree "(163 2 2)"))))
       (s3-check (cat "mv-scrub aarch64 " opt ": two_a64 preserves x1 if emitted")
         (and (or (equal opt "-Os") (fx> (len atwo) 0)) (not (s/contains atwo "(movz 1 0 0)")))))
-    (s3-mv-live-x64 cc wd csrc opt)
-    (s3-mv-live-a64 clang lld qemu wd csrc opt)))
+    (s3-mv-live-x64 cc wd opt)
+    (s3-mv-live-a64 clang lld qemu wd opt)))
 
 ;; The same module for Windows x64, whose public leaves return one value: its two exported pairs become private there.
 (def- s3-src-mv-win64 () -> str (s/replace-all (s3-src-mv-scrub) "(def exp_" "(def- exp_"))
 
 ;; Compile and verify the multi-value static module for Windows at `opt`, check that `three` keeps its second result, and
-;; run it against the same driver under Wine with the private prefix of directory `wdir` (nil without the Windows tools).
-(def- s3-mv-win64-one ((alien str) (win-cc (? str)) (wine (? str)) (wdir (? str)) (wd str) (src str) (csrc str) (opt str)) -> bool (!io !fs !exec)
+;; run it against the Windows driver under Wine with the private prefix of directory `wdir` (nil without the Windows tools).
+(def- s3-mv-win64-one ((alien str) (win-cc (? str)) (wine (? str)) (wdir (? str)) (wd str) (src str) (opt str)) -> bool (!io !fs !exec)
   (let ((obj (cat wd "/mv_w64_" opt ".obj")) (mir (cat wd "/mv_w64_" opt ".mir")) (exe (cat wd "/mv_w64_" opt ".exe")) (nm (cat "mv-scrub x86-64-windows " opt)))
     (s3-ok (cat nm " --verify-ir")
       (list alien "--alien-s" "--target" "x86-64-windows" "--allow-static-mut" "--allow-fp-simd" opt "--verify-ir" "--file" src "--out-obj" obj "--emit-mir" mir))
@@ -1649,20 +1556,53 @@
     (cond
       ((or (null win-cc) (null wine) (null wdir)) (s3-skip-as t (cat nm " live run: x86_64-w64-mingw32-clang or wine not found")))
       (t
-       (s3-ok (cat nm " link") (list win-cc "-O1" "-w" "-fuse-ld=lld" csrc obj "-o" exe))
-       (let ((r (wine-run wine wdir exe)))
-         (if (and (equal (at r 0) 0) (equal (at r 1) "MV-SCRUB-OK\n")) (s3-check (cat nm " exact live result") t)
-           (error (bytes-concat (list "[FAIL] " nm " live run, rc=" (str (at r 0)) ", Wine prefix kept in " wdir "\n" (str (at r 1)) (str (at r 2)))))))))))
+       (let* ((cc (c/c-env (list (str win-cc)))) (c (s3-write wd "mv_scrub_w.s" (ss/mv-host-windows)))
+              (gr (g/build-guards cc "windows" (ss/mv-guards-windows) (cat wd "/mv_guards_w.o"))))
+         (s3-ok (cat nm " link") (append cc (list "-O1" "-w" "-fuse-ld=lld" c gr obj "-o" exe)))
+         (let ((r (wine-run wine wdir exe)))
+           (if (and (equal (at r 0) 0) (equal (at r 1) "MV-SCRUB-OK\n")) (s3-check (cat nm " exact live result") t)
+             (error (bytes-concat (list "[FAIL] " nm " live run, rc=" (str (at r 0)) ", Wine prefix kept in " wdir "\n" (str (at r 1)) (str (at r 2)))))))
+         (if (equal opt "-O2") (s3-wine-faults cc wine wdir wd c obj) t))))))
 
+;; True when a Wine run died of the guard's ud2 and printed no marker. That's the Windows illegal-instruction status
+;; 0xC000001D, of which a Unix wait usually keeps only the low byte 29, and Wine may instead die of SIGILL itself
+;; when it can't deliver the exception. The driver's own failure codes run 1..8, Wine reports a missing DLL as 53 and
+;; its time limit as 124, so any other status means something else went wrong and the case proves nothing.
+(def- s3-wine-trapped ((r (list any))) -> bool
+  (and (not (null (member (at r 0) (list 29 132 -4 3221225501 -1073741795))))
+       (not (s/contains (str (at r 1)) "MV-SCRUB-OK"))))
+
+;; Planted Windows guard faults, one Wine run per case in the same private prefix. Wine's runner already bounds each
+;; run. Anything but the illegal instruction itself means a lost non-volatile register, xmm6..xmm15 included, may
+;; have gone unseen behind a broken prefix or a missing library.
+(def- s3-wine-faults ((cc (list str)) (wine str) (wdir str) (wd str) (c str) (obj str)) -> bool (!io !fs !exec)
+  (s3-wine-fault-loop cc wine wdir wd c obj (g/fault-cases "windows" (ss/mv-guards-windows))))
+
+;; The fault cases still to run under Wine.
+(def- s3-wine-fault-loop ((cc (list str)) (wine str) (wdir str) (wd str) (c str) (obj str) (cases (list (list str)))) -> bool (!io !fs !exec)
+  (if (null cases)
+    (s3-check "mv-scrub Windows guards trap on every lost non-volatile register, xmm6..xmm15, the stack pointer and MXCSR" t)
+    (let* ((src (cat wd "/guard_fault_w.s")) (gr (cat wd "/guard_fault_w.o")) (exe (cat wd "/guard_fault_w.exe")) (case (car cases)))
+      (g/write-fault-guards "windows" (ss/mv-guards-windows) case src)
+      (let ((a (sys-exec (append cc (list "-c" src "-o" gr)) "")))
+        (if (fx= (at a 0) 0) t (error (cat "[FAIL] Windows guard fault assemble:
+" (at a 1) (at a 2)))))
+      (let ((a (sys-exec (append cc (list "-O1" "-w" "-fuse-ld=lld" c gr obj "-o" exe)) "")))
+        (if (fx= (at a 0) 0) t (error (cat "[FAIL] Windows guard fault link:
+" (at a 1) (at a 2)))))
+      (let ((r (wine-run wine wdir exe)))
+        (if (s3-wine-trapped r)
+          (s3-wine-fault-loop cc wine wdir wd c obj (cdr cases))
+          (error (cat "[FAIL] guard_" (car case) " didn't die of an illegal instruction on losing " (nth 1 case) " under Wine, rc=" (str (at r 0)) "\n" (str (at r 1)) (str (at r 2)))))))))
 ;; Run the Windows module at every level. All runs share one private Wine prefix in a directory of their own, which is
 ;; removed only when every run passed. Returns nil when the live runs were skipped.
-(def- s3-mv-win64-suite ((alien str) (wd str) (csrc str)) -> bool (!io !fs !exec)
+(def- s3-mv-win64-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
   (let* ((src (s3-write wd "mv_win64.als" (s3-src-mv-win64))) (win-cc (s3-tool "ALIEN_WIN64_CC" "x86_64-w64-mingw32-clang" "")) (wine (s3-tool "ALIEN_WINE" "wine" ""))
          (live (not (or (null win-cc) (null wine)))) (wdir (if live (or (sh/mktemp-dir "alien-s-s3-wine") (error "[FAIL] cannot create a directory for the private Wine prefix")) nil)))
     (if (null wdir) nil (print (cat "Private Wine prefix, kept if a run fails: " wdir "/wineprefix")))
-    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-O1")
-    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-O2")
-    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-Os")
+    (s3-mv-win64-one alien win-cc wine wdir wd src "-O1")
+    (s3-mv-win64-one alien win-cc wine wdir wd src "-O2")
+    (s3-mv-win64-one alien win-cc wine wdir wd src "-Os")
     (if (null wdir) nil
       (progn (s3-check "mv-scrub x86-64-windows runs used the private Wine prefix" (sh/dir-p (cat wdir "/wineprefix/drive_c")))
              (s3-check "private Wine prefix removed after passing runs" (sh/rm-rf wdir))))))
@@ -1744,14 +1684,13 @@
 
 ;; Section 6k: Static-bearing multi-value return scrub E2E (-O1/-O2/-Os on x86-64, AArch64 and Windows x64) + negative
 ;; verifier kills. Returns nil when the live Windows runs were skipped.
-(def- s3-mv-scrub-suite ((alien str) (irv str) (cc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !exec)
+(def- s3-mv-scrub-suite ((alien str) (irv str) (cc (list str)) (clang (list str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (s3-write wd "mv_scrub.als" (s3-src-mv-scrub)))
-         (csrc (s3-write wd "mv_scrub.c" (s3-c-mv-scrub)))
          (win (progn
-                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O1")
-                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O2")
-                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-Os")
-                (s3-mv-win64-suite alien wd csrc))))
+                (s3-mv-scrub-one alien cc clang lld qemu wd src "-O1")
+                (s3-mv-scrub-one alien cc clang lld qemu wd src "-O2")
+                (s3-mv-scrub-one alien cc clang lld qemu wd src "-Os")
+                (s3-mv-win64-suite alien wd))))
     ;; Negative-control verifier kills on real emitted MIR: leaking static provenance in rdx (x64) / x1 (a64).
     (let* ((xm (read-file (cat wd "/mv_x64_-O2.mir")))
            (am (read-file (cat wd "/mv_a64_-O2.mir")))
@@ -1770,32 +1709,34 @@
     win))
 
 ;; Entrypoint: run every static storage suite inside a private temp dir.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  ;; Compiler resolution comes first, because a wrong CC or CLANG throws here and shouldn't leave a temp folder
+  ;; behind. Both keep every word the user gave and run under LC_ALL=C.
   (let ((alien (s3-bin "ALIEN_BIN" "build/alien"))
         (irv (s3-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
         (comp (s3-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
-        (clang (s3-tool "CLANG" "clang" "/usr/bin/clang"))
+        (cc (c/c-env (ch/cc-command)))
+        (clang (c/c-env (ch/compiler-command "CLANG" (list "clang"))))
         (lld (s3-find-lld))
         (qemu (s3-find-qemu))
         (node (s3-tool "NODE" "node" "/usr/local/bin/node")))
     (sh/with-temp-dir "alien-s-s3-static"
       (lambda (wd)
-        (let ((src (s3-write wd "st.aln" (s3-src-main)))
-              (cc (if (null clang) (s3-tool "CC" "cc" "/usr/bin/cc") clang)))
-          (s3-x64-suite alien clang wd src "-O2")
-          (s3-x64-suite alien clang wd src "-Os")
-          (s3-x64-suite alien clang wd src "-O1")
+        (let ((src (s3-write wd "st.aln" (s3-src-main))))
+          (s3-x64-suite alien cc wd src "-O2")
+          (s3-x64-suite alien cc wd src "-Os")
+          (s3-x64-suite alien cc wd src "-O1")
           (s3-bce-suite alien wd)
-          (s3-alias-suite alien clang lld qemu wd)
-          (s3-tls-suite alien clang wd)
+          (s3-alias-suite alien cc clang lld qemu wd)
+          (s3-tls-suite alien cc wd)
           (s3-a64-suite alien clang lld qemu wd src)
           (s3-macho-suite alien lld wd src)
           (s3-wasm-suite alien lld node wd)
           (s3-irv-suite alien irv wd src)
           (s3-neg-suite alien wd src)
           (s3-isr-suite alien wd)
-          (s3-fpsec-suite alien clang wd)
-          (s3-loops-suite alien irv clang wd)
+          (s3-fpsec-suite alien cc wd)
+          (s3-loops-suite alien irv cc wd)
           (s3-forge-suite alien irv wd src)
           (s3-stack-slice-suite alien wd)
           (s3-r4-precision-suite alien wd)
@@ -1805,6 +1746,6 @@
           (let ((win (s3-mv-scrub-suite alien irv cc clang lld qemu wd)))
             (s3-scrub-closed-suite comp)
             (s3-bigo-suite alien irv wd)
-            (print (if (and win (not (or (null clang) (null lld) (null qemu) (null node)))) "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED"
+            (print (if (and win (not (or (null cc) (null clang) (null lld) (null qemu) (null node)))) "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED"
                      "[PASS] Typed Alien-S module-level static storage: PASSED-WITH-SKIPS")))
           0)))))

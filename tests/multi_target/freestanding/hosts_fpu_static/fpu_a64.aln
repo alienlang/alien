@@ -1,0 +1,114 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/fpu_a64.aln -- AArch64 NEON state caller for qemu.
+;;;
+;;; The wrapper has to keep d8..d15 across a restore that overwrites them,
+;;; and its guard proves that with sentinels of its own inside the call. The
+;;; driver doesn't repeat the check afterwards, because the guard hands the
+;;; caller's registers back either way, so a second look from out here could
+;;; never fail. Then two full register images preempt each other through
+;;; the transfer leaves themselves, with no C library call in between that
+;;; could quietly fix the state up.
+
+(module hosts_fpu_static.fpu_a64
+  (import hosts_fpu_static.common :as c)
+  (export a64-fpsimd-host a64-fpsimd-guards)
+
+  ;; The save leaf reads the live registers, so its guard records d8..d15
+  ;; without touching them; the wrapper keeps d8..d15 while the image sets
+  ;; FPCR, and restore replaces the FPU state on purpose.
+  (def a64-fpsimd-guards () -> (list (list str))
+    (list (list "a64_save" "live") (list "a64_wrap_restore" "d") (list "a64_restore" "xfer")))
+
+  ;; Wrapper d8..d15 evidence plus the two-domain NEON preemption.
+  (def a64-fpsimd-host () -> str
+    (cat (cat (c/a64-trap) (c/a64-start) (c/a64-prelude)) "
+  .bss
+  .p2align 4
+.Lz: .skip 528
+.LdA: .skip 528
+.LdB: .skip 528
+.LcA: .skip 528
+.LcB: .skip 528
+  .section .rodata
+.Lok: .ascii \"A64_QEMU_D8_D15_AND_2DOM_OK\\n\"
+  .text
+  .p2align 2
+  .globl main
+main:
+  stp x29, x30, [sp, #-144]!
+  stp x19, x20, [sp, #16]
+# The restores below replace every vector register and FPCR, and main owes
+# its caller d8..d15 and the control word it arrived with, so both go into
+# the frame first and come back at .Lout, whichever check led there.
+  stp d8, d9, [sp, #32]
+  stp d10, d11, [sp, #48]
+  stp d12, d13, [sp, #64]
+  stp d14, d15, [sp, #80]
+  mrs x9, fpcr
+  str x9, [sp, #96]
+# The wrapper restores a zero image, which would wipe d8..d15. Its guard
+# loads a distinct sentinel into each one inside the call and traps unless
+# all eight come back, which is where that evidence can actually fail.
+  ADR x0, .Lz
+  mov x1, #528
+  bl guard_a64_wrap_restore
+# Two domains, each a full 512-byte register image with its own pattern.
+# Restoring A, saving it, doing the same for B and then returning to A is
+# the preemption sequence, and both images must survive it byte for byte.
+  mov x19, #0
+1:
+  cmp x19, #512
+  b.hs 2f
+  and x9, x19, #127
+  add x10, x9, #16
+  ADR x11, .LdA
+  strb w10, [x11, x19]
+  add x10, x9, #128
+  ADR x11, .LdB
+  strb w10, [x11, x19]
+  add x19, x19, #1
+  b 1b
+2:
+  ADR x0, .LdA
+  mov x1, #528
+  bl guard_a64_restore
+  ADR x0, .LcA
+  mov x1, #528
+  bl guard_a64_save
+  ADR x0, .LdB
+  mov x1, #528
+  bl guard_a64_restore
+  ADR x0, .LcB
+  mov x1, #528
+  bl guard_a64_save
+  ADR x0, .LcA
+  mov x1, #528
+  bl guard_a64_restore
+  ADR x0, .LcA
+  mov x1, #528
+  bl guard_a64_save
+  ADR x0, .LdA
+  ADR x1, .LcA
+  mov x2, #512
+  bl .Lsame
+  CHK 2
+  ADR x0, .LdB
+  ADR x1, .LcB
+  mov x2, #512
+  bl .Lsame
+  CHK 3
+  SAY .Lok, 28
+  mov w0, #0
+.Lout:
+  ldp d8, d9, [sp, #32]
+  ldp d10, d11, [sp, #48]
+  ldp d12, d13, [sp, #64]
+  ldp d14, d15, [sp, #80]
+  ldr x9, [sp, #96]
+  msr fpcr, x9
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #144
+  ret
+  .section .note.GNU-stack,\"\",%progbits
+"))
+
+)

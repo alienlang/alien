@@ -1,0 +1,304 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/common.aln -- Shared rules and assembly preludes for the FPU-state and static-data suites.
+;;;
+;;; Both suites drive the compiled modules from fixed assembly written from
+;;; the System V, AAPCS64 and Windows x64 rules, never from C and never from
+;;; Alien. That keeps the compiler on only one side of every call it checks:
+;;; a mistake it makes the same way in the caller and the callee still fails.
+;;; This module holds the skip rule both suites share, the C-locale wrapper
+;;; for every compiler or linker run, and the small assembly helpers the
+;;; drivers build on (byte fill, byte compare, a raw write and fail macros).
+
+(module hosts_fpu_static.common
+  (import sh :as sh)
+  (export strict-p c-env trap-argv x64-prelude a64-prelude x64-trap a64-trap a64-start)
+
+  ;; True only when an explicit signal makes a missing optional tool fatal:
+  ;; --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to a non-empty
+  ;; value other than "0". Plain CI=true or CI=1 never fails a skip, so a
+  ;; hosted run without qemu or Wine still prints [SKIP] and exits 0.
+  (def strict-p () -> bool (!io !exec)
+    (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+      (or (not (null (member "--no-skip" (sys-argv))))
+          (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+          (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+  ;; Compiler or linker argv under LC_ALL=C, with every user flag kept as
+  ;; given. Diagnostics the suites match on then don't depend on the locale
+  ;; of the host, and a multi-word CC keeps all of its words. The trailing
+  ;; -Wno-unused-command-line-argument rides on every compiler argv the
+  ;; suites build, so a user flag that only some steps use (an -mllvm knob
+  ;; on a link of pure assembly, say) can't turn into an error under a
+  ;; -Werror CC. GCC ignores the negated warning name it doesn't know.
+  (def c-env ((cc (list str))) -> (list str)
+    (if (null cc) nil (append (append (list "env" "LC_ALL=C") cc) (list "-Wno-unused-command-line-argument"))))
+
+  ;; Argv that runs a program expected to trap, bounded to 60 seconds by
+  ;; the timeout tool the caller resolved, with core dumps off. The caller
+  ;; decides what a missing tool means, because only it knows how its suite
+  ;; counts a skip; this helper never hands back an unbounded command.
+  ;; sys-exec on this argv keeps the raw signal status, since GNU timeout
+  ;; re-raises the signal that killed its child, while sh/exec-timeout
+  ;; would normalize SIGILL to 132 and let an ordinary exit 132 pass as a
+  ;; trap. A child that hangs answers 124 instead.
+  (def trap-argv ((tool str) (argv (list str))) -> (list str)
+    (append (list tool "-k" "2" "--" "60" "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") argv))
+
+  ;; The trap symbol an out-of-bounds leaf branches to, for the modules that
+  ;; reference it instead of defining it. ud2 gives a plain SIGILL.
+  (def x64-trap () -> str
+    ".text
+.globl rt_prim_oob
+rt_prim_oob:
+  ud2
+")
+
+  ;; AArch64 form of the trap symbol: brk gives SIGTRAP under qemu.
+  (def a64-trap () -> str
+    ".text
+.globl rt_prim_oob
+.p2align 2
+rt_prim_oob:
+  brk #1
+")
+
+  ;; A weak _start for the AArch64 drivers whose entry point is main. These
+  ;; drivers write through raw syscalls and call no library function, so a
+  ;; C library only ever supplied the entry point. The strong _start in a
+  ;; glibc crt1.o wins wherever one is linked, and a freestanding link gets
+  ;; this one instead, which keeps the AArch64 lanes running on a host that
+  ;; has qemu and a cross linker but no AArch64 glibc. The kernel hands over
+  ;; a 16-byte aligned stack, and main's status becomes the exit status.
+  (def a64-start () -> str
+    ".text
+.weak _start
+.p2align 2
+_start:
+  bl main
+  mov x8, #93
+  svc #0
+")
+
+  ;; x86-64 helpers and macros. .Lfill(rdi=dst, sil=byte, rdx=n) and
+  ;; .Lsame(rdi, rsi, rdx=n) -> eax 1/0 touch only caller-saved registers,
+  ;; and .Lwrite(rdi=ptr, rsi=n) writes to stdout with a raw syscall, so a
+  ;; driver needs no C library call to report its marker. FAIL jumps to the
+  ;; driver's own .Lout with the failure code in eax, which keeps the old
+  ;; drivers' return codes naming the check that failed.
+  (def x64-prelude () -> str
+    ".text
+.Lfill:
+  xorl %ecx, %ecx
+1:
+  cmpq %rdx, %rcx
+  jae 2f
+  movb %sil, (%rdi,%rcx)
+  incq %rcx
+  jmp 1b
+2:
+  ret
+.Lsame:
+  xorl %ecx, %ecx
+1:
+  cmpq %rdx, %rcx
+  jae 2f
+  movzbl (%rdi,%rcx), %eax
+  cmpb (%rsi,%rcx), %al
+  jne 3f
+  incq %rcx
+  jmp 1b
+2:
+  movl $1, %eax
+  ret
+3:
+  xorl %eax, %eax
+  ret
+.Lwrite:
+  movq %rsi, %rdx
+  movq %rdi, %rsi
+  movl $1, %edi
+  movl $1, %eax
+  syscall
+  ret
+# .Ldec(rdi=value): decimal digits written raw from a stack buffer.
+.Ldec:
+  subq $40, %rsp
+  leaq 32(%rsp), %rcx
+  movq %rdi, %rax
+  movq $10, %r8
+1:
+  xorl %edx, %edx
+  divq %r8
+  addl $48, %edx
+  decq %rcx
+  movb %dl, (%rcx)
+  testq %rax, %rax
+  jne 1b
+  leaq 32(%rsp), %rsi
+  subq %rcx, %rsi
+  movq %rcx, %rdi
+  call .Lwrite
+  addq $40, %rsp
+  ret
+.macro FAIL code
+  movl $\\code, %eax
+  jmp .Lout
+.endm
+# The System V rules want rsp a multiple of 16 before a call. A frame that
+# got its padding wrong usually still runs, because plenty of callees never
+# use an aligned move, so the drivers that call out of threads say it out
+# loud here instead of waiting for a library that does.
+.macro NEED16
+  testq $15, %rsp
+  je 1f
+  ud2
+1:
+.endm
+.macro EQI imm, code
+  cmpq $\\imm, %rax
+  je 1f
+  FAIL \\code
+1:
+.endm
+.macro EQ64 imm, code
+  movabsq $\\imm, %r10
+  cmpq %r10, %rax
+  je 1f
+  FAIL \\code
+1:
+.endm
+.macro CHK code
+  testq %rax, %rax
+  jne 1f
+  FAIL \\code
+1:
+.endm
+.macro SAY sym, n
+  leaq \\sym(%rip), %rdi
+  movq $\\n, %rsi
+  call .Lwrite
+.endm
+.macro C0 name
+  call guard_\\name
+.endm
+.macro C1 name, a
+  movq $\\a, %rdi
+  call guard_\\name
+.endm
+.macro C2 name, a, b
+  movq $\\a, %rdi
+  movq $\\b, %rsi
+  call guard_\\name
+.endm
+.macro C3 name, a, b, c
+  movq $\\a, %rdi
+  movq $\\b, %rsi
+  movq $\\c, %rdx
+  call guard_\\name
+.endm
+")
+
+  ;; AArch64 helpers and macros, mirroring the x86-64 ones: .Lfill and
+  ;; .Lsame over x0..x2, .Lwrite(x0=ptr, x1=n) through the write syscall,
+  ;; and EQL, which loads any 64-bit expectation from a literal so a check
+  ;; never depends on what an immediate encoding happens to reach.
+  (def a64-prelude () -> str
+    ".text
+.p2align 2
+.Lfill:
+  mov x3, #0
+1:
+  cmp x3, x2
+  b.hs 2f
+  strb w1, [x0, x3]
+  add x3, x3, #1
+  b 1b
+2:
+  ret
+.Lsame:
+  mov x3, #0
+1:
+  cmp x3, x2
+  b.hs 2f
+  ldrb w4, [x0, x3]
+  ldrb w5, [x1, x3]
+  cmp w4, w5
+  b.ne 3f
+  add x3, x3, #1
+  b 1b
+2:
+  mov x0, #1
+  ret
+3:
+  mov x0, #0
+  ret
+.Lwrite:
+  mov x2, x1
+  mov x1, x0
+  mov x0, #1
+  mov x8, #64
+  svc #0
+  ret
+# .Ldec(x0=value): decimal digits written raw from a stack buffer.
+.Ldec:
+  stp x29, x30, [sp, #-48]!
+  add x9, sp, #48
+  mov x10, #10
+1:
+  udiv x11, x0, x10
+  msub x12, x11, x10, x0
+  add x12, x12, #48
+  sub x9, x9, #1
+  strb w12, [x9]
+  mov x0, x11
+  cbnz x0, 1b
+  add x1, sp, #48
+  sub x1, x1, x9
+  mov x0, x9
+  bl .Lwrite
+  ldp x29, x30, [sp], #48
+  ret
+.macro ADR reg, sym
+  adrp \\reg, \\sym
+  add \\reg, \\reg, :lo12:\\sym
+.endm
+.macro FAIL code
+  mov w0, #\\code
+  b .Lout
+.endm
+.macro EQL imm, code
+  ldr x9, =\\imm
+  cmp x0, x9
+  b.eq 1f
+  FAIL \\code
+1:
+.endm
+.macro CHK code
+  cbnz x0, 1f
+  FAIL \\code
+1:
+.endm
+.macro SAY sym, n
+  adrp x0, \\sym
+  add x0, x0, :lo12:\\sym
+  mov x1, #\\n
+  bl .Lwrite
+.endm
+.macro C0 name
+  bl guard_\\name
+.endm
+.macro C1 name, a
+  ldr x0, =\\a
+  bl guard_\\name
+.endm
+.macro C2 name, a, b
+  ldr x0, =\\a
+  ldr x1, =\\b
+  bl guard_\\name
+.endm
+.macro C3 name, a, b, c
+  ldr x0, =\\a
+  ldr x1, =\\b
+  ldr x2, =\\c
+  bl guard_\\name
+.endm
+"))

@@ -1,0 +1,383 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/guards.aln -- Independent assembly guards for every exported leaf the suites call.
+;;;
+;;; A driver alone would notice a lost callee-saved register only if it
+;;; happened to keep a live value there, and a changed rounding mode only if
+;;; its next sum rounded differently. A guard always notices. guard_NAME
+;;; takes NAME's arguments untouched, fills every callee-saved register with
+;;; a known value, records MXCSR or FPCR where the leaf must keep it, calls
+;;; the leaf, and traps unless all of that and the stack pointer came back
+;;; intact. The trap is a signal, so nobody can mistake it for an exit code.
+;;;
+;;; Kinds say what a leaf may legitimately change, because these suites exist
+;;; to test leaves whose whole job is changing FPU state:
+;;;
+;;; - "plain": an ordinary leaf. x86-64 checks rbx, rbp, r12..r15 and the
+;;;   MXCSR control bits; AArch64 checks x19..x29, d8..d15 and FPCR;
+;;;   Windows checks rbx, rbp, rdi, rsi, r12..r15, xmm6..xmm15 and MXCSR.
+;;; - "d": an ordinary AArch64 wrapper around a transfer leaf. It must keep
+;;;   d8..d15, but the image it restores rightly sets FPCR.
+;;; - "live": an AArch64 save leaf, whose input is the live FPU state itself.
+;;;   The guard must never write d8..d15 before the call, because sentinels
+;;;   there would replace part of the very image the leaf has to save, and
+;;;   the driver would then compare the saved image against a pattern the
+;;;   guard had already destroyed. Instead the guard records the caller's
+;;;   d8..d15 and FPCR in its own frame, leaves the registers exactly as it
+;;;   found them, and checks that the leaf gave both back unchanged.
+;;; - "xfer": a transfer leaf itself, or an x86-64 wrapper of one. The FPU
+;;;   registers and control word are its output, which the driver compares
+;;;   byte for byte, so the guard holds it to the general registers only.
+;;;
+;;; check-faults then proves the guards are real: it relinks the program with
+;;; one guard losing one register after the call, once per guard and once
+;;; per guarded register or control word, and every run must die of the
+;;; guard's trap. A guard nobody calls, or one that checks the wrong thing,
+;;; turns that check red.
+
+(module hosts_fpu_static.guards
+  (import sh :as sh)
+  (import str :as s)
+  (import hosts_fpu_static.common :as c)
+  (export of-kind write-guards build-guards fault-cases write-fault-guards check-faults check-faults-direct trapped-p)
+
+  ;; Specs (name kind) for names that all share one kind.
+  (def of-kind ((kind str) (names (list str))) -> (list (list str))
+    (if (null names) nil (cons (list (car names) kind) (of-kind kind (cdr names)))))
+
+  ;; Text of (line r) for every register number r.
+  (def- lines ((regs (list i64)) (line (fn (i64) str))) -> str
+    (if (null regs) "" (cat (line (car regs)) (lines (cdr regs) line))))
+
+  ;; Sentinel for register number r, distinct per register so a guard also
+  ;; catches two registers swapped rather than merely changed.
+  (def- x64-value ((r i64)) -> str (cat "$0x5a5a0001000000" (if (fx< r 10) "0" "") (str r)))
+
+  ;; x86-64 System V guard. Argument and result registers never change here:
+  ;; the stack-argument copy goes through r10, the checks through rcx (not a
+  ;; result), and rbp holds the stack pointer, so one comparison covers
+  ;; both. A fixed 64-byte stack window is copied, so callers keep that much
+  ;; readable above their stack arguments, as every driver frame does.
+  (def- x64-guard ((name str) (kind str) (fault str)) -> str
+    (let* ((saved (list 12 13 14 15))
+           (check (lambda ((r i64) (reg str)) -> str
+                    (cat "  movabsq " (x64-value r) ", %rcx\n  cmpq %rcx, %" reg "\n  jne 1f\n"))))
+      (cat ".globl guard_" name "\nguard_" name ":\n  pushq %rbx\n  pushq %rbp\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  pushq %r" (str r) "\n")))
+           "  subq $72, %rsp\n"
+           (lines (list 0 8 16 24 32 40 48 56)
+             (lambda ((o i64)) -> str (cat "  movq " (str (fx+ o 128)) "(%rsp), %r10\n  movq %r10, " (str o) "(%rsp)\n")))
+           (if (equal kind "plain") "  stmxcsr 64(%rsp)\n" "")
+           "  movabsq " (x64-value 11) ", %rbx\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  movabsq " (x64-value r) ", %r" (str r) "\n")))
+           "  movq %rsp, %rbp\n  call " name "\n" fault "  cmpq %rsp, %rbp\n  jne 1f\n"
+           (check 11 "rbx")
+           (lines saved (lambda ((r i64)) -> str (check r (cat "r" (str r)))))
+           (if (equal kind "plain")
+             "  stmxcsr 68(%rsp)\n  movl 64(%rsp), %ecx\n  xorl 68(%rsp), %ecx\n  andl $0xffc0, %ecx\n  jne 1f\n" "")
+           "  addq $72, %rsp\n"
+           (lines (list 15 14 13 12) (lambda ((r i64)) -> str (cat "  popq %r" (str r) "\n")))
+           "  popq %rbp\n  popq %rbx\n  ret\n1:\n  ud2\n")))
+
+  ;; Loads sentinel number r into register dst.
+  (def- a64-value ((dst str) (r i64)) -> str
+    (cat "  movz " dst ", #0x5a5a, lsl #48\n  movk " dst ", #" (str r) "\n"))
+
+  ;; Stores or loads the saved pairs at x29: x19..x28 always, and the low
+  ;; halves of v8..v15 when the leaf must keep them. A transfer guard leaves
+  ;; the vector registers exactly as the leaf left them, because the next
+  ;; save in the driver has to observe the restored state.
+  (def- a64-pairs ((op str) (keep-d bool)) -> str
+    (let ((row (lambda ((bank str) (r i64) (off i64)) -> str
+                 (cat "  " op " " bank (str r) ", " bank (str (fx+ r 1)) ", [x29, #" (str off) "]\n"))))
+      (cat (lines (list 19 21 23 25 27) (lambda ((r i64)) -> str (row "x" r (fx- (fx* r 8) 136))))
+           (if keep-d (lines (list 8 10 12 14) (lambda ((r i64)) -> str (row "d" r (fx+ (fx* r 8) 32)))) ""))))
+
+  ;; Check that d-registers still hold what the guard put there, which is a
+  ;; sentinel for an ordinary guard and the caller's own recorded value for
+  ;; a "live" one. The frame keeps the caller's d8 at offset 96 and each
+  ;; register after it eight bytes on, exactly where a64-pairs stored them.
+  (def- a64-check-d ((live bool) (fprs (list i64)) (check (fn (str i64) str))) -> str
+    (lines fprs (lambda ((r i64)) -> str
+      (cat "  fmov x10, d" (str r) "\n"
+           (if live (cat "  ldr x9, [x29, #" (str (fx+ 96 (fx* (fx- r 8) 8))) "]\n  cmp x10, x9\n  b.ne 1f\n")
+             (check "x10" (fx+ r 22)))))))
+
+  ;; AArch64 guard. x29 holds the frame address during the call, and x9 and
+  ;; x10 carry neither arguments nor results. An ordinary guard loads
+  ;; sentinels 30..37 into d8..d15, while a "live" guard writes no FPU
+  ;; register at all before the call, because the leaf is about to save them.
+  (def- a64-guard ((name str) (kind str) (fault str)) -> str
+    (let* ((keep-d (not (equal kind "xfer")))
+           (live (equal kind "live"))
+           (keep-fpcr (or (equal kind "plain") live))
+           (gprs (list 19 20 21 22 23 24 25 26 27 28))
+           (fprs (list 8 9 10 11 12 13 14 15))
+           (check (lambda ((reg str) (r i64)) -> str (cat (a64-value "x9" r) "  cmp " reg ", x9\n  b.ne 1f\n"))))
+      (cat ".globl guard_" name "\n.p2align 2\nguard_" name ":\n"
+           "  stp x29, x30, [sp, #-176]!\n  mov x29, sp\n" (a64-pairs "stp" keep-d)
+           (if keep-fpcr "  mrs x9, fpcr\n  str x9, [x29, #168]\n" "")
+           "  sub sp, sp, #64\n"
+           (lines (list 0 16 32 48) (lambda ((o i64)) -> str
+             (cat "  ldp x9, x10, [x29, #" (str (fx+ o 176)) "]\n  stp x9, x10, [sp, #" (str o) "]\n")))
+           (if (and keep-d (not live))
+             (lines fprs (lambda ((r i64)) -> str (cat (a64-value "x9" (fx+ r 22)) "  fmov d" (str r) ", x9\n"))) "")
+           (lines gprs (lambda ((r i64)) -> str (a64-value (cat "x" (str r)) r)))
+           "  bl " name "\n" fault "  add x9, sp, #64\n  cmp x9, x29\n  b.ne 1f\n"
+           (lines gprs (lambda ((r i64)) -> str (check (cat "x" (str r)) r)))
+           (if keep-d (a64-check-d live fprs check) "")
+           (if keep-fpcr "  mrs x9, fpcr\n  ldr x10, [x29, #168]\n  cmp x9, x10\n  b.ne 1f\n" "")
+           ;; A live guard doesn't reload d8..d15 either. The check above
+           ;; just proved they still hold the caller's values, and an ldp of
+           ;; the low halves would zero the top of q8..q15 on the way out,
+           ;; which a following save in the driver would then record.
+           (a64-pairs "ldp" (and keep-d (not live))) "  mov sp, x29\n  ldp x29, x30, [sp], #176\n  ret\n1:\n  brk #1\n")))
+
+  ;; Windows x64 guard. The caller owns a 32-byte shadow space and the
+  ;; stack arguments above it, while rdi, rsi and xmm6..xmm15 join the
+  ;; callee-saved set. Results live in rax and xmm0, so the checks run
+  ;; through rcx and r10 and leave both alone.
+  (def- win-guard ((name str) (fault str)) -> str
+    (let* ((saved (list 12 13 14 15)) (xmms (list 6 7 8 9 10 11 12 13 14 15))
+           (check (lambda ((r i64) (reg str)) -> str
+                    (cat "  movabsq " (x64-value r) ", %rcx\n  cmpq %rcx, %" reg "\n  jne 1f\n")))
+           (xoff (lambda ((r i64)) -> i64 (fx+ 96 (fx* (fx- r 6) 16)))))
+      (cat ".globl guard_" name "\nguard_" name ":\n"
+           "  pushq %rbx\n  pushq %rbp\n  pushq %rdi\n  pushq %rsi\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  pushq %r" (str r) "\n")))
+           "  subq $280, %rsp\n"
+           (lines xmms (lambda ((r i64)) -> str (cat "  movdqa %xmm" (str r) ", " (str (xoff r)) "(%rsp)\n")))
+           (lines (list 0 8 16 24 32 40 48 56)
+             (lambda ((o i64)) -> str (cat "  movq " (str (fx+ o 384)) "(%rsp), %r10\n  movq %r10, " (str (fx+ o 32)) "(%rsp)\n")))
+           "  stmxcsr 256(%rsp)\n  movabsq " (x64-value 11) ", %rbx\n"
+           "  movabsq " (x64-value 7) ", %rdi\n  movabsq " (x64-value 6) ", %rsi\n"
+           (lines saved (lambda ((r i64)) -> str (cat "  movabsq " (x64-value r) ", %r" (str r) "\n")))
+           (lines xmms (lambda ((r i64)) -> str
+             (cat "  movabsq " (x64-value (fx+ r 30)) ", %r10\n  movq %r10, %xmm" (str r)
+                  "\n  punpcklqdq %xmm" (str r) ", %xmm" (str r) "\n")))
+           "  movq %rsp, %rbp\n  call " name "\n" fault "  cmpq %rsp, %rbp\n  jne 1f\n"
+           (check 11 "rbx") (check 7 "rdi") (check 6 "rsi")
+           (lines saved (lambda ((r i64)) -> str (check r (cat "r" (str r)))))
+           (lines xmms (lambda ((r i64)) -> str
+             (cat "  movabsq " (x64-value (fx+ r 30)) ", %rcx\n  movq %xmm" (str r) ", %r10\n  cmpq %rcx, %r10\n  jne 1f\n"
+                  "  pextrq $1, %xmm" (str r) ", %r10\n  cmpq %rcx, %r10\n  jne 1f\n")))
+           "  stmxcsr 260(%rsp)\n  movl 256(%rsp), %ecx\n  xorl 260(%rsp), %ecx\n  andl $0xffc0, %ecx\n  jne 1f\n"
+           (lines xmms (lambda ((r i64)) -> str (cat "  movdqa " (str (xoff r)) "(%rsp), %xmm" (str r) "\n")))
+           "  addq $280, %rsp\n"
+           (lines (list 15 14 13 12) (lambda ((r i64)) -> str (cat "  popq %r" (str r) "\n")))
+           "  popq %rsi\n  popq %rdi\n  popq %rbp\n  popq %rbx\n  ret\n1:\n  ud2\n")))
+
+  ;; Assembly of all guards, with fault planted after the call in guard bad.
+  (def- guards-loop ((target str) (specs (list (list str))) (bad str) (fault str)) -> str
+    (if (null specs) ""
+      (let* ((name (car (car specs))) (kind (nth 1 (car specs)))
+             (loss (if (equal name bad) fault "")))
+        (cat (cond ((equal target "x86-64") (x64-guard name kind loss))
+                   ((equal target "windows") (win-guard name loss))
+                   (t (a64-guard name kind loss)))
+             (guards-loop target (cdr specs) bad fault)))))
+
+  ;; The whole guard file for a target, with the non-executable stack note
+  ;; ELF linkers want and COFF has no use for.
+  (def- guards-text ((target str) (specs (list (list str))) (bad str) (fault str)) -> str
+    (cat ".text\n" (guards-loop target specs bad fault)
+         (if (equal target "windows") "" ".section .note.GNU-stack,\"\",%progbits\n")))
+
+  ;; Write the clean guards to path and return it.
+  (def write-guards ((target str) (specs (list (list str))) (path str)) -> str !fs
+    (progn (write-file path (guards-text target specs "" "")) path))
+
+  ;; Run one build step, raising with its diagnostics when it fails.
+  (def- step ((label str) (argv (list str))) -> bool !exec
+    (let ((r (sys-exec argv "")))
+      (if (fx= (at r 0) 0) t
+        (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
+
+  ;; Assemble the clean guards with cc into obj (cc carries any cross flags).
+  (def build-guards ((cc (list str)) (target str) (specs (list (list str))) (obj str)) -> str (!fs !exec)
+    (let ((src (cat obj ".s")))
+      (write-guards target specs src)
+      (step "assemble register guards" (append cc (list "-Wno-unused-command-line-argument" "-c" src "-o" obj)))
+      obj))
+
+  ;; One planted loss per guarded thing, as (label needs text). needs names
+  ;; the kind a guard must have for the loss to be its business: "" for all,
+  ;; "mx" and "fpcr" for a guard that keeps the control word, "d" for one
+  ;; that keeps d8..d15. A d-register loss zeroes the register, so a
+  ;; "live" guard only sees it when the driver left a nonzero value there,
+  ;; which every save in these suites does, since each one saves an image
+  ;; the driver just restored from a distinct byte pattern.
+  (def- losses ((target str)) -> (list (list str))
+    (cond
+      ((equal target "x86-64")
+       (list (list "rbx" "" "  notq %rbx\n") (list "rbp" "" "  notq %rbp\n")
+             (list "r12" "" "  notq %r12\n") (list "r13" "" "  notq %r13\n")
+             (list "r14" "" "  notq %r14\n") (list "r15" "" "  notq %r15\n")
+             (list "rsp" "" "  subq $16, %rsp\n")
+             (list "MXCSR rounding" "mx" "  stmxcsr 68(%rsp)\n  xorl $0x6000, 68(%rsp)\n  ldmxcsr 68(%rsp)\n")))
+      ((equal target "windows")
+       (append (list (list "rbx" "" "  notq %rbx\n") (list "rbp" "" "  notq %rbp\n")
+                     (list "rdi" "" "  notq %rdi\n") (list "rsi" "" "  notq %rsi\n")
+                     (list "r12" "" "  notq %r12\n") (list "r13" "" "  notq %r13\n")
+                     (list "r14" "" "  notq %r14\n") (list "r15" "" "  notq %r15\n")
+                     (list "rsp" "" "  subq $16, %rsp\n"))
+               (append (each-loss (list 6 7 8 9 10 11 12 13 14 15)
+                         (lambda ((r i64)) -> (list str)
+                           (list (cat "xmm" (str r)) "mx" (cat "  pxor %xmm" (str r) ", %xmm" (str r) "\n"))))
+                       (list (list "MXCSR rounding" "mx"
+                               "  stmxcsr 260(%rsp)\n  xorl $0x6000, 260(%rsp)\n  ldmxcsr 260(%rsp)\n")))))
+      (t (append (each-loss (list 19 20 21 22 23 24 25 26 27 28 29)
+                   (lambda ((r i64)) -> (list str)
+                     (list (cat "x" (str r)) "" (cat "  mvn x" (str r) ", x" (str r) "\n"))))
+                 (append (each-loss (list 8 9 10 11 12 13 14 15)
+                           (lambda ((r i64)) -> (list str)
+                             (list (cat "d" (str r)) "d" (cat "  fmov d" (str r) ", xzr\n"))))
+                         (list (list "sp" "" "  sub sp, sp, #16\n")
+                               (list "FPCR rounding" "fpcr" "  mrs x9, fpcr\n  eor x9, x9, #0x400000\n  msr fpcr, x9\n")))))))
+
+  ;; A loss row for every register number.
+  (def- each-loss ((regs (list i64)) (row (fn (i64) (list str)))) -> (list (list str))
+    (if (null regs) nil (cons (row (car regs)) (each-loss (cdr regs) row))))
+
+  ;; True when a guard of this kind watches what a loss needs.
+  (def- watches ((kind str) (needs str)) -> bool
+    (cond ((equal needs "") t)
+          ((equal needs "d") (not (equal kind "xfer")))
+          (t (or (equal kind "plain") (equal kind "live")))))
+
+  ;; First guard that watches needs, or "" when none in this program does.
+  (def- first-watching ((specs (list (list str))) (needs str)) -> str
+    (cond ((null specs) "")
+          ((watches (nth 1 (car specs)) needs) (car (car specs)))
+          (t (first-watching (cdr specs) needs))))
+
+  ;; The losses some guard in this program actually watches.
+  (def- applicable ((specs (list (list str))) (ls (list (list str)))) -> (list (list str))
+    (cond
+      ((null ls) nil)
+      ((equal (first-watching specs (nth 1 (car ls))) "")
+       (applicable specs (cdr ls)))
+      (t (cons (car ls) (applicable specs (cdr ls))))))
+
+  ;; Case k loses register k in guard k, both counted modulo their number,
+  ;; where a guard that doesn't watch that loss gets the first one instead.
+  ;; That pairing keeps the run count at the larger of the two lists for an
+  ;; ordinary program, which matters when each case relinks under Clang.
+  (def- paired ((specs (list (list str))) (ls (list (list str))) (k i64) (n i64)) -> (list (list str))
+    (if (fx= k n) nil
+      (let* ((spec (nth (fxmod k (length specs)) specs))
+             (loss (nth (fxmod k (length ls)) ls))
+             (use (if (watches (nth 1 spec) (nth 1 loss)) loss (car ls))))
+        (cons (list (car spec) (car use) (nth 2 use)) (paired specs ls (fx+ k 1) n)))))
+
+  ;; True when no case in cases loses label yet.
+  (def- unused-p ((cases (list (list str))) (label str)) -> bool
+    (cond ((null cases) t) ((equal (nth 1 (car cases)) label) nil) (t (unused-p (cdr cases) label))))
+
+  ;; Losses the pairing couldn't place because the guard it landed on
+  ;; doesn't watch them, each planted in a guard that does.
+  (def- missing ((specs (list (list str))) (ls (list (list str))) (cases (list (list str)))) -> (list (list str))
+    (cond
+      ((null ls) nil)
+      ((unused-p cases (car (car ls)))
+       (cons (list (first-watching specs (nth 1 (car ls))) (car (car ls)) (nth 2 (car ls)))
+             (missing specs (cdr ls) cases)))
+      (t (missing specs (cdr ls) cases))))
+
+  ;; Every fault case for a program: each guard reached, and each guarded
+  ;; register or control word lost at least once.
+  (def fault-cases ((target str) (specs (list (list str)))) -> (list (list str))
+    (let* ((ls (applicable specs (losses target)))
+           (n (if (fx> (length specs) (length ls)) (length specs) (length ls)))
+           (cases (paired specs ls 0 n)))
+      (append cases (missing specs ls cases))))
+
+  ;; Write the guards with one case's loss planted, to path.
+  (def write-fault-guards ((target str) (specs (list (list str))) (case (list str)) (path str)) -> str !fs
+    (progn (write-file path (guards-text target specs (car case) (nth 2 case))) path))
+
+  ;; argv with {guards} and {exe} replaced, so callers state their own link
+  ;; and run commands (a cross ld, an emulator) without this module knowing.
+  (def- fill ((argv (list str)) (guards str) (exe str)) -> (list str)
+    (if (null argv) nil
+      (cons (s/replace-all (s/replace-all (car argv) "{guards}" guards) "{exe}" exe)
+            (fill (cdr argv) guards exe))))
+
+  ;; True for the raw sys-exec status of a program a guard stopped: SIGILL
+  ;; from ud2, SIGTRAP from brk. An ordinary exit with 132 can't pass, and
+  ;; neither can the 124 of a run that hung until its time limit.
+  (def trapped-p ((target str) (status i64)) -> bool
+    (fx= status (if (equal target "aarch64") -5 -4)))
+
+  ;; The files of fault case k in dir, unique so links can run in parallel.
+  (def- case-path ((dir str) (k i64) (ext str)) -> str
+    (sh/path-join dir (cat "guard_fault_" (str k) ext)))
+
+  ;; Write every case's guard source before any link starts.
+  (def- write-cases ((target str) (specs (list (list str))) (dir str) (cases (list (list str))) (k i64)) -> bool !fs
+    (if (null cases) t
+      (progn (write-fault-guards target specs (car cases) (case-path dir k ".s"))
+             (write-cases target specs dir (cdr cases) (fx+ k 1)))))
+
+  ;; Parallel specs for one command per case, built by argv-for.
+  (def- case-specs ((cases (list (list str))) (k i64) (argv-for (fn (i64) (list str)))) -> (list any)
+    (if (null cases) nil
+      (cons (vec (str k) (argv-for k) nil nil 120) (case-specs (cdr cases) (fx+ k 1) argv-for))))
+
+  ;; "" when every parallel build step succeeded, else the first diagnostics.
+  (def- builds-ok ((rs (list any)) (what str)) -> str
+    (cond ((null rs) "")
+          ((fx= (at (car rs) 1) 0) (builds-ok (cdr rs) what))
+          (t (cat "faulty guards don't " what " (case " (str (at (car rs) 0)) "): " (at (car rs) 2) (at (car rs) 3)))))
+
+  ;; Build every fault program in parallel, since a Clang link costs the
+  ;; better part of a second and a program can have dozens of cases. The
+  ;; runs stay serial below, because only a direct sys-exec keeps the raw
+  ;; signal status that tells a guard trap from an ordinary exit code.
+  (def- build-cases ((cc (list str)) (target str) (specs (list (list str))) (link (list str))
+                     (dir str) (cases (list (list str)))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (write-cases target specs dir cases 0)
+    (let* ((jobs (if (fx< (sh/nproc) 8) (if (fx< (sh/nproc) 1) 1 (sh/nproc)) 8))
+           (asm (if (null cc) ""
+                  (builds-ok (sh/run-parallel jobs
+                               (case-specs cases 0 (lambda ((k i64)) -> (list str)
+                                 (append cc (list "-Wno-unused-command-line-argument" "-c"
+                                                  (case-path dir k ".s") "-o" (case-path dir k ".o"))))))
+                             "assemble"))))
+      (if (not (equal asm "")) asm
+        (builds-ok (sh/run-parallel jobs
+                     (case-specs cases 0 (lambda ((k i64)) -> (list str)
+                       (fill link (case-path dir k (if (null cc) ".s" ".o")) (case-path dir k "")))))
+                   "link"))))
+
+  ;; Run the built fault programs, returning "" or the first loss unseen.
+  ;; Every run is bounded by tool, so a guard that hangs instead of trapping
+  ;; answers 124 and fails here rather than holding the suite forever.
+  (def- check-loop ((tool str) (target str) (run (list str)) (dir str) (cases (list (list str))) (k i64)) -> str !exec
+    (if (null cases) ""
+      (let* ((exe (case-path dir k "")) (case (car cases))
+             (argv (if (null run) (list exe) (fill run exe exe)))
+             (r (sys-exec (c/trap-argv tool argv) "")))
+        (if (trapped-p target (at r 0))
+          (check-loop tool target run dir (cdr cases) (fx+ k 1))
+          (cat "guard_" (car case) " didn't trap on losing " (nth 1 case)
+               " (status " (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+
+  ;; Build, then run, every fault case of one program. Without a timeout
+  ;; tool this refuses outright, because a caller that forgot to resolve one
+  ;; first must not get unbounded fault runs as a consolation.
+  (def- check-all ((cc (list str)) (target str) (specs (list (list str))) (link (list str))
+                   (run (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let ((tool (sh/find-timeout)))
+      (if (null tool) "timeout not found, so no fault run would have a time limit"
+        (let* ((cases (fault-cases target specs)) (built (build-cases cc target specs link dir cases)))
+          (if (equal built "") (check-loop tool target run dir cases 0) built)))))
+
+  ;; Prove a program calls every guard and that no guarded register or
+  ;; control word can be lost unseen. link and run hold {guards} / {exe}.
+  (def check-faults ((cc (list str)) (target str) (specs (list (list str))) (link (list str))
+                     (run (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (if (null specs) "there is no guard to check" (check-all cc target specs link run dir)))
+  ;; check-faults for a host link, where the compiler driver assembles the
+  ;; guard source itself and each case costs one invocation rather than two.
+  (def check-faults-direct ((target str) (specs (list (list str))) (link (list str))
+                            (run (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (if (null specs) "there is no guard to check" (check-all nil target specs link run dir))))

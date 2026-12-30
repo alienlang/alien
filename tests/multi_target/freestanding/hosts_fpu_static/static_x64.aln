@@ -1,0 +1,594 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/static_x64.aln -- Hand-written x86-64 callers for the static-storage suite.
+;;;
+;;; The main driver checks zero and data initializers, alignment, table
+;;; stores and four threads of contended atomics, and it reads the exported
+;;; statics directly whenever the link lets it. With NODATA defined those
+;;; direct reads go away and the same driver reaches a shared library only
+;;; through its leaves, while the full driver must then fail to link, which
+;;; is how the suite proves the statics stay hidden. The TLS driver reads
+;;; its .tdata word through a hand-written TPOFF32, so the relocation under
+;;; test has an independent witness on the other side.
+
+(module hosts_fpu_static.static_x64
+  (import hosts_fpu_static.common :as c)
+  (import hosts_fpu_static.guards :as g)
+  (export x64-static-host x64-static-guards x64-tls-host x64-tls-guards)
+
+  ;; Every leaf the main driver calls, all ordinary.
+  (def x64-static-guards () -> (list (list str))
+    (g/of-kind "plain" (list "page_put" "page_sum" "page_atomic" "line_fill" "scratch_get" "u8d_get" "u8d_set" "u32t_get" "u32t_set" "u64t_get" "rot_get" "rot_len" "rozero_get" "ctr_add" "ctr_get" "ctr_cas" "ctr_or" "ctr_and" "ctr_store" "flags_set" "ucnt_add" "ucnt_or" "ucnt_and" "ucnt_cas" "ucnt_store" "neg_get" "hid_get" "call_sees_write" "line_sum_via_call" "scratch_fill_via_call" "bits_or" "bits_and" "bits_get" "ctr_rel0" "neg_set" "page_w64")))
+
+  ;; Every leaf the TLS driver calls, all ordinary.
+  (def x64-tls-guards () -> (list (list str))
+    (g/of-kind "plain" (list "tl_bump" "tl_init" "tl_set_init" "tl_shared" "tl_cmp")))
+
+  ;; The main static-storage driver, with one direct trap case per argv digit and return codes naming each check.
+  (def x64-static-host () -> str
+    (cat (c/x64-prelude) (x64-static-host-1) (x64-static-host-2) (x64-static-host-3) (x64-static-host-4)))
+
+  ;; Part 1 of x64-static-host, split only to stay under the function line cap.
+  (def- x64-static-host-1 () -> str
+    "
+# Four pthreads at a time, spawned by .Lrun4 below.
+  .bss
+  .p2align 3
+.Lthreads: .skip 32
+  .text
+# .Lrun4(rdi=fn, rsi=offset): run fn on four threads and join them all.
+# A negative offset gives every thread 0, otherwise thread i gets i+offset.
+# pthread_create and pthread_join must both answer 0. Four pushes and the
+# eight bytes below them leave rsp a multiple of 16 before every call, as
+# the System V rules ask, and both exits undo exactly that much.
+.Lrun4:
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  subq $8, %rsp
+  NEED16
+  movq %rdi, %rbx
+  movq %rsi, %r12
+  xorl %r13d, %r13d
+1:
+  leaq .Lthreads(%rip), %rdi
+  leaq (%rdi,%r13,8), %rdi
+  xorl %esi, %esi
+  movq %rbx, %rdx
+  cmpq $0, %r12
+  jl 2f
+  leaq (%r13,%r12), %rcx
+  jmp 3f
+2:
+  xorl %ecx, %ecx
+3:
+  call pthread_create@PLT
+  testl %eax, %eax
+  jne .Lrun4bad
+  incq %r13
+  cmpq $4, %r13
+  jne 1b
+  xorl %r13d, %r13d
+4:
+  leaq .Lthreads(%rip), %rax
+  movq (%rax,%r13,8), %rdi
+  xorl %esi, %esi
+  call pthread_join@PLT
+  testl %eax, %eax
+  jne .Lrun4bad
+  incq %r13
+  cmpq $4, %r13
+  jne 4b
+  xorl %eax, %eax
+  addq $8, %rsp
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+.Lrun4bad:
+# The failure path owes the same epilogue as the success one. Returning
+# eight bytes low would pop the padding as a register and then jump to
+# whatever the last pthread call left on the stack.
+  movl $90, %eax
+  addq $8, %rsp
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+# The contended worker: i64 and u32 fetch-adds, u32 fetch-ors over eight
+# bits, then compare-and-swap retries that only stop when each increment
+# of two really landed.
+.Lthr:
+  pushq %rbx
+  pushq %r12
+  subq $8, %rsp
+  NEED16
+  xorl %ebx, %ebx
+1:
+  C1 ctr_add, 1
+  C1 ucnt_add, 1
+  movl %ebx, %ecx
+  andl $7, %ecx
+  addl $8, %ecx
+  movq $1, %rdi
+  shlq %cl, %rdi
+  call guard_ucnt_or
+  incq %rbx
+  cmpq $20000, %rbx
+  jne 1b
+  xorl %ebx, %ebx
+2:
+  C0 ctr_get
+  movq %rax, %r12
+  movq %rax, %rdi
+  leaq 2(%rax), %rsi
+  call guard_ctr_cas
+  cmpq %r12, %rax
+  jne 2b
+  incq %rbx
+  cmpq $2000, %rbx
+  jne 2b
+  xorl %eax, %eax
+")
+
+  ;; Part 2 of x64-static-host, split only to stay under the function line cap.
+  (def- x64-static-host-2 () -> str
+    "  addq $8, %rsp
+  popq %r12
+  popq %rbx
+  ret
+# Thread k owns bits k*16..k*16+15. The or worker sets them all and the and
+# worker clears them, so together the four threads cover all 64 bits and
+# no lost atomic update can hide behind another thread's work.
+.Lthr_or:
+  movq %rdi, %rsi
+  xorl %edi, %edi
+  jmp .Lbits
+.Lthr_and:
+  movq %rdi, %rsi
+  movq $1, %rdi
+  jmp .Lbits
+.Lbits:
+# A thread starts with rsp eight bytes past a multiple of 16, so these three
+# pushes alone align it again; any padding here would misalign every call.
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  NEED16
+  movq %rdi, %r13
+  movq %rsi, %r12
+  xorl %ebx, %ebx
+1:
+  movl %ebx, %ecx
+  andl $15, %ecx
+  movq %r12, %rax
+  shlq $4, %rax
+  addq %rax, %rcx
+  movq $1, %rdi
+  shlq %cl, %rdi
+  testq %r13, %r13
+  jne 2f
+  call guard_bits_or
+  jmp 3f
+2:
+  notq %rdi
+  call guard_bits_and
+3:
+  incq %rbx
+  cmpq $20000, %rbx
+  jne 1b
+  xorl %eax, %eax
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  subq $80, %rsp
+  cmpl $1, %edi
+  jle .Lnormal
+# One trap case per process, called directly rather than through a guard,
+# so death by SIGILL can only be the leaf's own bounds or range trap.
+  movq 8(%rsi), %rax
+  movzbl (%rax), %eax
+  subl $48, %eax
+  cmpl $1, %eax
+  je .Lt1
+  cmpl $2, %eax
+  je .Lt2
+  cmpl $3, %eax
+  je .Lt3
+  cmpl $4, %eax
+  je .Lt4
+  cmpl $5, %eax
+  je .Lt5
+  cmpl $6, %eax
+  je .Lt6
+  cmpl $7, %eax
+  je .Lt7
+  cmpl $8, %eax
+  je .Lt8
+  xorl %eax, %eax
+  jmp .Lout
+.Lt1:
+  movq $0x100000000, %rdi
+  call flags_set
+  jmp .Ltrapped
+.Lt2:
+  movq $4, %rdi
+  movq $1, %rsi
+  call u32t_set
+  jmp .Ltrapped
+.Lt3:
+  xorl %edi, %edi
+  movq $-1, %rsi
+  call u32t_set
+  jmp .Ltrapped
+.Lt4:
+")
+
+  ;; Part 3 of x64-static-host, split only to stay under the function line cap.
+  (def- x64-static-host-3 () -> str
+    "  movq $4096, %rdi
+  movq $1, %rsi
+  call page_put
+  jmp .Ltrapped
+.Lt5:
+  movq $-1, %rdi
+  xorl %esi, %esi
+  call u8d_set
+  jmp .Ltrapped
+.Lt6:
+  movq $-1, %rdi
+  call ucnt_store
+  jmp .Ltrapped
+.Lt7:
+  movq $0x100000000, %rdi
+  xorl %esi, %esi
+  call ucnt_cas
+  jmp .Ltrapped
+.Lt8:
+  xorl %edi, %edi
+  movq $256, %rsi
+  call u8d_set
+.Ltrapped:
+  xorl %eax, %eax
+  jmp .Lout
+.Lnormal:
+.ifndef NODATA
+  leaq page(%rip), %rax
+  andq $4095, %rax
+  EQI 0, 10
+  leaq line(%rip), %rax
+  andq $63, %rax
+  EQI 0, 11
+.endif
+  C0 page_sum
+  EQI 0, 12
+  C1 scratch_get, 255
+  EQI 0, 13
+  C1 rozero_get, 31
+  EQI 0, 14
+  C0 ctr_get
+  EQI 0, 15
+  C2 page_put, 4095, 200
+  EQI 200, 16
+.ifndef NODATA
+  movzbl (page+4095)(%rip), %eax
+  EQI 200, 17
+.endif
+  C0 page_sum
+  EQI 200, 18
+  C0 page_atomic
+  EQI 0, 19
+  C0 page_atomic
+  EQI 1, 20
+.ifndef NODATA
+  movzbl (page+16)(%rip), %eax
+  EQI 2, 21
+.endif
+  C1 line_fill, 3
+  EQI 64, 22
+.ifndef NODATA
+  movzbl (line+63)(%rip), %eax
+  EQI 3, 23
+.endif
+  C0 line_sum_via_call
+  EQI 192, 24
+  C1 scratch_fill_via_call, 5
+  EQI 261, 25
+  C1 scratch_get, 0
+  EQI 5, 26
+  C1 u8d_get, 0
+  EQI 1, 27
+  C1 u8d_get, 3
+  EQI 4, 28
+  C2 u8d_set, 2, 99
+  EQI 99, 29
+  C1 u8d_get, 2
+  EQI 99, 30
+  C1 u32t_get, 1
+  EQI 20, 31
+  C1 u32t_get, 3
+  EQ64 0xffffffff, 32
+  C2 u32t_set, 0, 0xffffffff
+  EQ64 0xffffffff, 33
+  C1 u64t_get, 0
+  EQI -1, 34
+  C1 u64t_get, 1
+  EQI 5, 35
+  C1 rot_get, 2
+  EQI 300, 36
+  C0 rot_len
+  EQI 3, 37
+.ifndef NODATA
+  movl flags(%rip), %eax
+  EQI 7, 38
+")
+
+  ;; Part 4 of x64-static-host, split only to stay under the function line cap.
+  (def- x64-static-host-4 () -> str
+    ".endif
+  C1 flags_set, 0xffffffff
+  EQ64 0xffffffff, 39
+.ifndef NODATA
+  movl flags(%rip), %eax
+  EQ64 0xffffffff, 40
+.endif
+  C0 neg_get
+  EQI -5, 41
+  C0 hid_get
+  EQI 9, 42
+  C0 call_sees_write
+  EQI 100, 43
+  C0 neg_get
+  EQI 95, 44
+  C1 ctr_store, 40
+  EQI 40, 45
+  C1 ctr_or, 3
+  EQI 40, 46
+  C1 ctr_and, 1
+  EQI 43, 47
+  C0 ctr_get
+  EQI 1, 48
+  C1 ctr_store, 0
+  EQI 0, 49
+  C1 ucnt_store, 0xffffffff
+  EQ64 0xffffffff, 50
+  C1 ucnt_add, 1
+  EQ64 0xffffffff, 51
+  C1 ucnt_store, 0
+  EQI 0, 52
+  leaq .Lthr(%rip), %rdi
+  movq $-1, %rsi
+  call .Lrun4
+  EQI 0, 53
+  C0 ctr_get
+  EQI 96000, 54
+  C1 ucnt_and, 255
+  andq $255, %rax
+  EQI 128, 55
+  C2 ucnt_cas, 128, 7
+  EQI 128, 56
+  C1 ucnt_store, 9
+  EQI 9, 57
+  leaq .Lthr_or(%rip), %rdi
+  xorl %esi, %esi
+  call .Lrun4
+  EQI 0, 58
+  C0 bits_get
+  EQI -1, 59
+  leaq .Lthr_and(%rip), %rdi
+  xorl %esi, %esi
+  call .Lrun4
+  EQI 0, 60
+  C0 bits_get
+  EQI 0, 61
+  C1 neg_set, -77
+  EQI 0, 62
+  C0 neg_get
+  EQI -77, 63
+  C1 ctr_rel0, 123
+  EQI 0, 64
+  C0 ctr_get
+  EQI 123, 65
+  C1 page_w64, 0x0102030405060708
+  EQ64 0x0102030405060708, 66
+.ifndef NODATA
+  movzbl page(%rip), %eax
+  EQI 8, 67
+  movzbl (page+7)(%rip), %eax
+  EQI 1, 68
+.endif
+  SAY .Lok, 13
+  xorl %eax, %eax
+.Lout:
+  leaq -16(%rbp), %rsp
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+  .section .rodata
+.Lok: .ascii \"S3-STATIC-OK\\n\"
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+  ;; The Local-Exec TLS driver: four pthreads, per-thread init, and a hand-written TPOFF32 read.
+  (def x64-tls-host () -> str
+    (cat (c/x64-prelude) (x64-tls-host-1) (x64-tls-host-2)))
+
+  ;; Part 1 of x64-tls-host, split only to stay under the function line cap.
+  (def- x64-tls-host-1 () -> str
+    "
+  .bss
+  .p2align 3
+.Lthreads: .skip 32
+  .text
+# .Lrun4(rdi=fn, rsi=offset): run fn on four threads and join them all.
+# A negative offset gives every thread 0, otherwise thread i gets i+offset.
+# pthread_create and pthread_join must both answer 0. Four pushes and the
+# eight bytes below them leave rsp a multiple of 16 before every call, as
+# the System V rules ask, and both exits undo exactly that much.
+.Lrun4:
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  pushq %r14
+  subq $8, %rsp
+  NEED16
+  movq %rdi, %rbx
+  movq %rsi, %r12
+  xorl %r13d, %r13d
+1:
+  leaq .Lthreads(%rip), %rdi
+  leaq (%rdi,%r13,8), %rdi
+  xorl %esi, %esi
+  movq %rbx, %rdx
+  cmpq $0, %r12
+  jl 2f
+  leaq (%r13,%r12), %rcx
+  jmp 3f
+2:
+  xorl %ecx, %ecx
+3:
+  call pthread_create@PLT
+  testl %eax, %eax
+  jne .Lrun4bad
+  incq %r13
+  cmpq $4, %r13
+  jne 1b
+  xorl %r13d, %r13d
+4:
+  leaq .Lthreads(%rip), %rax
+  movq (%rax,%r13,8), %rdi
+  xorl %esi, %esi
+  call pthread_join@PLT
+  testl %eax, %eax
+  jne .Lrun4bad
+  incq %r13
+  cmpq $4, %r13
+  jne 4b
+  xorl %eax, %eax
+  addq $8, %rsp
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+.Lrun4bad:
+# The failure path owes the same epilogue as the success one. Returning
+# eight bytes low would pop the padding as a register and then jump to
+# whatever the last pthread call left on the stack.
+  movl $90, %eax
+  addq $8, %rsp
+  popq %r14
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+
+  .bss
+  .p2align 2
+.Lbad: .skip 4
+  .text
+# Thread k bumps only its own counter ten thousand times, then writes its
+# own .tdata word and reads that word back through the Local-Exec TPOFF32
+# relocation the driver writes by hand, not through a leaf.
+.Lthr:
+# Three pushes align a thread stack that started eight bytes off; padding
+# on top of them would leave every call below misaligned.
+  pushq %rbx
+  pushq %r12
+  pushq %r13
+  NEED16
+  movq %rdi, %r12
+  C0 tl_init
+  cmpq $42, %rax
+  je 1f
+  movl $1, .Lbad(%rip)
+1:
+  xorl %ebx, %ebx
+  xorl %r13d, %r13d
+2:
+  movq %r12, %rdi
+  call guard_tl_bump
+  movq %rax, %r13
+  incq %rbx
+  cmpq $10000, %rbx
+  jne 2b
+  movq %r12, %rax
+  imulq $10000, %rax
+  cmpq %rax, %r13
+  je 3f
+  movl $2, .Lbad(%rip)
+3:
+")
+
+  ;; Part 2 of x64-tls-host, split only to stay under the function line cap.
+  (def- x64-tls-host-2 () -> str
+    "  movq %r12, %rdi
+  call guard_tl_set_init
+  cmpq %r12, %rax
+  jne 4f
+  movq %fs:0, %rax
+  leaq tinit@tpoff(%rax), %rax
+  movl (%rax), %eax
+  cmpq %r12, %rax
+  je 5f
+4:
+  movl $3, .Lbad(%rip)
+5:
+  xorl %eax, %eax
+  popq %r13
+  popq %r12
+  popq %rbx
+  ret
+  .globl main
+main:
+  pushq %rbp
+  movq %rsp, %rbp
+  pushq %rbx
+  pushq %r12
+  subq $80, %rsp
+  leaq .Lthr(%rip), %rdi
+  movq $1, %rsi
+  call .Lrun4
+  EQI 0, 90
+  movl .Lbad(%rip), %eax
+  testl %eax, %eax
+  je 1f
+  jmp .Lout
+1:
+  C0 tl_init
+  EQI 42, 4
+  C1 tl_bump, 7
+  EQI 7, 5
+  C0 tl_shared
+  EQI 40001, 6
+  C2 tl_cmp, 1, 2
+  EQI 7, 7
+  C2 tl_cmp, 2, 1
+  EQI 1007, 7
+  C2 tl_cmp, -5, -4
+  EQI 7, 7
+  C2 tl_cmp, 3, 3
+  EQI 1007, 7
+  SAY .Lok, 10
+  xorl %eax, %eax
+.Lout:
+  leaq -16(%rbp), %rsp
+  popq %r12
+  popq %rbx
+  popq %rbp
+  ret
+  .section .rodata
+.Lok: .ascii \"S3-TLS-OK\\n\"
+  .section .note.GNU-stack,\"\",%progbits
+")
+
+)

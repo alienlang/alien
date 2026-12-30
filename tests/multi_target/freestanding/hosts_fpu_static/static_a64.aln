@@ -1,0 +1,356 @@
+;;; tests/multi_target/freestanding/hosts_fpu_static/static_a64.aln -- Freestanding AArch64 caller for statics and TLS.
+;;;
+;;; There is no C library under this driver at all, which is what makes it a
+;;; fair witness for the freestanding object: it builds each thread's TLS
+;;; block from the PT_TLS program header, spawns threads with raw
+;;; clone(CLONE_SETTLS), and waits on their tid words with futexes. Four
+;;; threads then contend on the i64 and u32 atomics while each keeps its own
+;;; TLS counter, so isolation and atomicity get checked in the same run.
+
+(module hosts_fpu_static.static_a64
+  (import hosts_fpu_static.common :as c)
+  (import hosts_fpu_static.guards :as g)
+  (export a64-static-host a64-static-guards)
+
+  ;; Every leaf the driver calls, all ordinary.
+  (def a64-static-guards () -> (list (list str))
+    (g/of-kind "plain" (list "page_put" "page_sum" "page_atomic" "line_fill" "u32t_get" "u32t_set" "u64t_get" "rot_get" "ctr_add" "ctr_get" "ctr_cas" "ucnt_add" "ucnt_or" "ucnt_and" "neg_get" "call_sees_write" "line_sum_via_call" "flags_set" "tl_bump" "tl_init" "tl_set_init" "tl_shared" "bits_or" "bits_and" "bits_get")))
+
+  ;; The raw _start: PT_TLS blocks, clone threads, contended atomics and TLS isolation.
+  (def a64-static-host () -> str
+    (cat (c/a64-prelude) (a64-static-host-1) (a64-static-host-2) (a64-static-host-3) (a64-static-host-4)))
+
+  ;; Part 1 of a64-static-host, split only to stay under the function line cap.
+  (def- a64-static-host-1 () -> str
+    "
+  .bss
+  .p2align 6
+.Lblk: .skip 2560
+  .p2align 4
+.Lstk: .skip 262144
+.Lctid: .skip 16
+.Lbad: .skip 4
+  .text
+  .p2align 2
+# .Ltls_init(x0=k) -> x0 = a fresh TLS block for thread k. The driver walks
+# the program headers itself from __ehdr_start, copies the PT_TLS file image
+# at the offset its alignment demands (after the 16-byte thread control
+# block), and zeroes the rest, which is what a C library would have done.
+.Ltls_init:
+  ADR x9, .Lblk
+  mov x10, #512
+  madd x9, x0, x10, x9
+  ADR x10, __ehdr_start
+  ldr x11, [x10, #32]
+  add x10, x10, x11
+  ADR x11, __ehdr_start
+  ldrh w11, [x11, #56]
+1:
+  cbz x11, 9f
+  ldr w12, [x10]
+  cmp w12, #7
+  b.eq 2f
+  add x10, x10, #56
+  sub x11, x11, #1
+  b 1b
+2:
+  ldr x11, [x10, #48]
+  cmp x11, #16
+  b.hs 3f
+  mov x11, #16
+3:
+  add x12, x11, #15
+  sub x13, x11, #1
+  mvn x13, x13
+  and x12, x12, x13
+  mov x13, #0
+4:
+  cmp x13, #512
+  b.hs 5f
+  strb wzr, [x9, x13]
+  add x13, x13, #1
+  b 4b
+5:
+  ldr x13, [x10, #32]
+  ldr x14, [x10, #16]
+  add x12, x9, x12
+  mov x15, #0
+6:
+  cmp x15, x13
+  b.hs 9f
+  ldrb w11, [x14, x15]
+  strb w11, [x12, x15]
+  add x15, x15, #1
+  b 6b
+9:
+  mov x0, x9
+  ret
+# .Lspawn(x0=fn, x1=arg, x2=stack, x3=tls, x4=ctid) -> x0 = tid or -errno.
+# clone shares the address space and file table, sets TPIDR_EL0 from the
+# block above, and clears the child tid word on exit so the parent can wait
+# on it with a futex. The child lands right after the svc with x0 = 0.
+.Lspawn:
+  mov x9, x0
+  mov x10, x1
+  mov x1, x2
+  mov x2, #0
+  ldr x0, =0x2d0f00
+  mov x8, #220
+  svc #0
+  cbnz x0, 1f
+  mov x0, x10
+  blr x9
+  mov x8, #93
+  mov x0, #0
+  svc #0
+1:
+  ret
+# .Lrun4(x0=fn, x1=offset): four threads, thread i getting i+offset, each
+# with its own stack and TLS block, all joined through futex waits on the
+# child tid words. Answers 0, or 90 when a clone fails.
+.Lrun4:
+  stp x29, x30, [sp, #-80]!
+  stp x19, x20, [sp, #16]
+  stp x21, x22, [sp, #32]
+  mov x19, x0
+  mov x20, x1
+  mov x21, #0
+1:
+  ADR x9, .Lctid
+")
+
+  ;; Part 2 of a64-static-host, split only to stay under the function line cap.
+  (def- a64-static-host-2 () -> str
+    "  mov w10, #1
+  str w10, [x9, x21, lsl #2]
+  mov x0, x21
+  bl .Ltls_init
+  mov x22, x0
+  mov x0, x19
+  add x1, x21, x20
+  ADR x2, .Lstk
+  add x3, x21, #1
+  ldr x4, =65536
+  madd x2, x3, x4, x2
+  mov x3, x22
+  ADR x4, .Lctid
+  add x4, x4, x21, lsl #2
+  bl .Lspawn
+  cmp x0, #0
+  b.le 8f
+  add x21, x21, #1
+  cmp x21, #4
+  b.ne 1b
+  mov x21, #0
+2:
+  ADR x9, .Lctid
+  add x9, x9, x21, lsl #2
+3:
+  ldr w10, [x9]
+  cbz w10, 4f
+  mov x0, x9
+  mov x1, #0
+  mov x2, #1
+  mov x3, #0
+  mov x4, #0
+  mov x8, #98
+  svc #0
+  b 3b
+4:
+  add x21, x21, #1
+  cmp x21, #4
+  b.ne 2b
+  mov x0, #0
+  b 9f
+8:
+  mov x0, #90
+9:
+  ldp x21, x22, [sp, #32]
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #80
+  ret
+# The contended worker, thread k = 1..4: its own TLS counter and .tdata
+# word beside i64 and u32 fetch-adds, fetch-ors, a private slice of a
+# 64-bit word, and compare-and-swap retries.
+.Lworker:
+  stp x29, x30, [sp, #-80]!
+  stp x19, x20, [sp, #16]
+  stp x21, x22, [sp, #32]
+  mov x19, x0
+  C0 tl_init
+  cmp x0, #42
+  b.eq 1f
+  ADR x9, .Lbad
+  mov w10, #1
+  str w10, [x9]
+1:
+  mov x20, #0
+  mov x21, #0
+2:
+  C1 ctr_add, 1
+  C1 ucnt_add, 1
+  and x9, x20, #7
+  add x9, x9, #8
+  mov x0, #1
+  lsl x0, x0, x9
+  bl guard_ucnt_or
+  mov x0, x19
+  bl guard_tl_bump
+  mov x21, x0
+  add x20, x20, #1
+  ldr x9, =20000
+  cmp x20, x9
+  b.ne 2b
+  ldr x9, =20000
+  mul x9, x9, x19
+  cmp x21, x9
+  b.eq 3f
+  ADR x9, .Lbad
+  mov w10, #2
+  str w10, [x9]
+3:
+  mov x0, x19
+  bl guard_tl_set_init
+  cmp x0, x19
+  b.eq 4f
+  ADR x9, .Lbad
+  mov w10, #3
+  str w10, [x9]
+")
+
+  ;; Part 3 of a64-static-host, split only to stay under the function line cap.
+  (def- a64-static-host-3 () -> str
+    "4:
+  mov x20, #0
+5:
+  and x9, x20, #15
+  sub x10, x19, #1
+  add x9, x9, x10, lsl #4
+  mov x0, #1
+  lsl x0, x0, x9
+  bl guard_bits_or
+  add x20, x20, #1
+  ldr x9, =20000
+  cmp x20, x9
+  b.ne 5b
+  mov x20, #0
+6:
+  C0 ctr_get
+  mov x22, x0
+  add x1, x0, #2
+  bl guard_ctr_cas
+  cmp x0, x22
+  b.ne 6b
+  add x20, x20, #1
+  cmp x20, #2000
+  b.ne 6b
+  ldp x21, x22, [sp, #32]
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #80
+  ret
+# Thread k clears bits k*16..k*16+15, the mirror of the or phase.
+.Lclr:
+  stp x29, x30, [sp, #-80]!
+  stp x19, x20, [sp, #16]
+  mov x19, x0
+  mov x20, #0
+1:
+  and x9, x20, #15
+  add x9, x9, x19, lsl #4
+  mov x0, #1
+  lsl x0, x0, x9
+  mvn x0, x0
+  bl guard_bits_and
+  add x20, x20, #1
+  ldr x9, =20000
+  cmp x20, x9
+  b.ne 1b
+  ldp x19, x20, [sp, #16]
+  ldp x29, x30, [sp], #80
+  ret
+  .globl _start
+_start:
+  sub sp, sp, #80
+  mov x0, #4
+  bl .Ltls_init
+  msr tpidr_el0, x0
+  ADR x0, page
+  and x0, x0, #4095
+  EQL 0, 10
+  ADR x0, line
+  and x0, x0, #63
+  EQL 0, 11
+  C0 page_sum
+  EQL 0, 12
+  C0 ctr_get
+  EQL 0, 13
+  C2 page_put, 4095, 200
+  EQL 200, 14
+  C0 page_sum
+  EQL 200, 15
+  C0 page_atomic
+  EQL 0, 16
+  C0 page_atomic
+  EQL 1, 17
+  C1 line_fill, 3
+  EQL 64, 18
+  C0 line_sum_via_call
+  EQL 192, 19
+  C1 u32t_get, 3
+  EQL 0xffffffff, 20
+  C2 u32t_set, 1, 5
+  EQL 5, 21
+  C1 u64t_get, 0
+  EQL -1, 22
+  C1 rot_get, 1
+  EQL 200, 23
+  C0 neg_get
+  EQL -5, 24
+  C0 call_sees_write
+  EQL 100, 25
+  C1 flags_set, 0xffffffff
+  EQL 0xffffffff, 26
+  C0 tl_init
+  EQL 42, 27
+  ADR x0, .Lworker
+  mov x1, #1
+  bl .Lrun4
+")
+
+  ;; Part 4 of a64-static-host, split only to stay under the function line cap.
+  (def- a64-static-host-4 () -> str
+    "  EQL 0, 28
+  ADR x9, .Lbad
+  ldr w0, [x9]
+  EQL 0, 29
+  C0 ctr_get
+  EQL 96000, 30
+  C1 ucnt_and, 255
+  and x0, x0, #255
+  EQL 128, 31
+  C0 tl_init
+  EQL 42, 32
+  C1 tl_bump, 7
+  EQL 7, 33
+  C0 tl_shared
+  EQL 80001, 34
+  C0 bits_get
+  EQL -1, 35
+  ADR x0, .Lclr
+  mov x1, #0
+  bl .Lrun4
+  EQL 0, 36
+  C0 bits_get
+  EQL 0, 37
+  SAY .Lok, 10
+  mov w0, #0
+.Lout:
+  mov x8, #94
+  svc #0
+1:
+  b 1b
+  .section .rodata
+.Lok: .ascii \"S3-A64-OK\\n\"
+")
+
+)

@@ -8,18 +8,27 @@
 ;;;   5. Edited machine code that must fail with an exact diagnostic, next to edits that must still pass
 ;;;   6. Negative compiler rejections, CT fail-closed, wasm32 & alien-lean
 ;;;   7. The checks themselves: a refusal that hangs, dies from a signal or never starts is a failure, not a pass
+;;; Every live caller is fixed assembly under hosts_fpu_static/, so this suite contains no C beyond the one emitted
+;;; header it exists to check, and the compiler never sits on both sides of a call. Exported leaves run through
+;;; independent guards that hold callee-saved registers, the stack pointer, and MXCSR, FPCR or d8..d15 where the
+;;; leaf must keep them; transfer leaves keep the general registers while the driver compares their whole FPU image.
+;;; Planted faults lose each guarded thing in turn, and trap cases call leaves directly, one per process. Missing
+;;; optional tools print [SKIP] and exit 0, plain and under CI=true or CI=1 alike; only --no-skip, ALIEN_NO_SKIP or
+;;; ALIEN_STRICT_TESTS (each non-empty and not "0") makes a skip fatal.
 
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import hosts_fpu_static.common :as c)
+(import hosts_fpu_static.guards :as g)
+(import hosts_fpu_static.header :as hdr)
+(import hosts_fpu_static.fpu_x64 :as fx)
+(import hosts_fpu_static.fpu_a64 :as fa)
+(import hosts_fpu_static.fpu_valid :as fv)
 
-;; Strict mode: a missing required tool fails instead of skipping. Only explicit --no-skip,
-;; ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS (non-empty, not "0") request strictness. Plain CI skips.
-(def- s8d-strict? () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+;; Strict mode only on an explicit signal, never on CI alone. The shared
+;; predicate in hosts_fpu_static/common.aln is the single copy of the rule.
+(def- s8d-strict? () -> bool (!io !exec) (c/strict-p))
 
 ;; Counted skip: fail closed under strict mode, else one [SKIP] line + 1.
 (def- s8d-skip ((label str) (tool str)) -> i64 (!io !exec)
@@ -31,12 +40,12 @@
 ;; honored); nil when CC is unset and no compiler sits on PATH, in which
 ;; case C-dependent checks skip (counted). CC=/bin/false resolves and then
 ;; fails loudly at the first real compile step.
-(def- s8d-cc () -> (list str) (!fs-ro !exec !try) (ch/cc-command))
+(def- s8d-cc () -> (list str) (!fs-ro !exec !try) (c/c-env (ch/cc-command)))
 
 ;; Optional Clang argv for freestanding AArch64 harnesses: $CLANG when set
 ;; (loudly invalid when unresolvable), else clang on PATH, else nil.
 (def- s8d-find-clang () -> (list str) (!fs-ro !exec !try)
-  (ch/compiler-command "CLANG" (list "clang")))
+  (c/c-env (ch/compiler-command "CLANG" (list "clang"))))
 
 ;; Effective AArch64 Clang: $CLANG when set, else clang on PATH, else the
 ;; host CC when it actually is Clang, else nil (callers skip, counted).
@@ -50,7 +59,7 @@
 (def- s8d-cc-is-clang ((cc (list str))) -> bool (!fs-ro !exec)
   (if (null cc)
     nil
-    (let ((r (sys-exec (list (car cc) "--version") "")))
+    (let ((r (sys-exec (append cc (list "--version")) "")))
       (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "clang")))))
 
 ;; Path a cross gcc reports for `name`, or "" when it can't find the file.
@@ -59,13 +68,16 @@
          (v (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
     (if (and (fx> (len v) 0) (not (equal v name)) (sh/file-p v)) v "")))
 
-;; AArch64 glibc route for the live C drivers. An explicit sysroot keeps the
-;; clang/lld link, and otherwise the cross toolchain CI installs carries
-;; its own glibc, so the suite asks aarch64-linux-gnu-gcc for crt1.o rather
-;; than demanding a variable nobody sets. "" means this host has no
-;; AArch64 glibc at all, which isn't a missing tool and can't fail strict
-;; mode on its own. Static linking wins when libc.a exists, because the
-;; binary then needs no loader path under qemu.
+;; AArch64 link route for the live assembly drivers. An explicit sysroot
+;; keeps the clang/lld link, and otherwise the cross toolchain CI installs
+;; carries its own glibc, so the suite asks aarch64-linux-gnu-gcc for crt1.o
+;; rather than demanding a variable nobody sets. Static linking wins when
+;; libc.a exists, because the binary then needs no loader path under qemu.
+;; A host with no AArch64 glibc still runs these lanes when Clang and lld
+;; are around, since the drivers use raw syscalls and carry a weak _start;
+;; skipping them there is exactly how a broken AArch64 guard once stayed
+;; invisible on a host that had qemu all along. "" is left for a host with
+;; neither route, which isn't a missing tool the strict contract names.
 (def- s8d-a64-mode () -> str (!io !fs-ro !exec !try)
   (let ((sr (sh/getenv "ALIEN_A64_SYSROOT")))
     ;; An explicit CLANG still has to be Clang, even when the cross route runs.
@@ -82,40 +94,49 @@
          (t "sysroot-gcc")))
       (t (let ((gcc (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))))
            (cond
-             ((or (null gcc) (equal (s8d-gcc-file gcc "crt1.o") "")) "")
+             ((or (null gcc) (equal (s8d-gcc-file gcc "crt1.o") ""))
+              (if (and (not (null (s8d-a64-clang))) (not (null (sh/which "ld.lld")))) "freestanding" ""))
              ((fx> (len (s8d-gcc-file gcc "libc.a")) 0) "cross-static")
              (t "cross")))))))
 
 ;; Compiler argv for an AArch64 live link in `mode`, or nil.
 (def- s8d-a64-cc ((mode str)) -> (list str) (!io !fs-ro !exec !try)
   (cond
-    ((equal mode "sysroot") (s8d-a64-clang))
+    ((or (equal mode "sysroot") (equal mode "freestanding")) (s8d-a64-clang))
     ((equal mode "sysroot-gcc")
-     (append (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))
+     (append (c/c-env (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))
              (list (cat "--sysroot=" (sh/getenv-or "ALIEN_A64_SYSROOT" "")))))
-    (t (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))))
+    (t (c/c-env (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc"))))))
 
-;; Counted skip for a host with no AArch64 glibc. Every tool the strict
-;; contract demands can still be present here, so strict mode keeps the
-;; visible skip instead of inventing a sysroot requirement.
+;; Counted skip for a host with neither an AArch64 glibc nor the Clang and
+;; lld a freestanding link wants. Every tool the strict contract demands
+;; can still be present here, so strict mode keeps the visible skip instead
+;; of inventing a sysroot requirement.
 (def- s8d-glibc-skip ((label str)) -> i64 !io
-  (print (cat "[SKIP] " label ": AArch64 glibc not installed (no ALIEN_A64_SYSROOT, cross gcc has no crt1.o)")) 1)
+  (print (cat "[SKIP] " label ": no AArch64 link route (no ALIEN_A64_SYSROOT, cross gcc has no crt1.o, and Clang with ld.lld isn't installed)")) 1)
 
-;; Link argv for C driver `cp` plus Alien object `obj` in `mode`.
-(def- s8d-a64-link ((mode str) (cc (list str)) (opt str) (cp str) (obj str) (bn str)) -> (list str) (!fs-ro !exec)
+;; Link argv for the assembly inputs (driver, guards, Alien object) in `mode`.
+;; The compiler driver only assembles and links; it compiles no C here.
+(def- s8d-a64-link ((mode str) (cc (list str)) (opt str) (inputs (list str)) (bn str)) -> (list str) (!fs-ro !exec)
   (cond
     ((equal mode "sysroot")
      (let ((sr (sh/getenv-or "ALIEN_A64_SYSROOT" "")))
-       (append cc (list "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" opt
-                        "-nostartfiles" "-nodefaultlibs"
-                        (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
-                        (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn))))
+       (append cc (append (list "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" opt
+                                "-nostartfiles" "-nodefaultlibs"
+                                (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o"))
+                          (append inputs (list (cat sr "/usr/lib64/libc.so.6") (cat sr "/usr/lib64/libc_nonshared.a")
+                                               (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn))))))
     ((equal mode "sysroot-gcc")
      (if (sh/file-p (cat (sh/getenv-or "ALIEN_A64_SYSROOT" "") "/usr/lib64/libc.a"))
-       (append cc (list opt "-static" cp obj "-o" bn))
-       (append cc (list opt cp obj "-o" bn))))
-    ((equal mode "cross-static") (append cc (list opt "-static" cp obj "-o" bn)))
-    (t (append cc (list opt cp obj "-o" bn)))))
+       (append cc (append (list opt "-static") (append inputs (list "-o" bn))))
+       (append cc (append (list opt) (append inputs (list "-o" bn))))))
+    ((equal mode "cross-static") (append cc (append (list opt "-static") (append inputs (list "-o" bn)))))
+    ;; Some Clang builds name a default interpreter even for a static link,
+    ;; and qemu would then try to load the host's loader as AArch64 code.
+    ((equal mode "freestanding")
+     (append cc (append (list "--target=aarch64-linux-gnu" "-fuse-ld=lld" opt "-nostdlib" "-static" "-Wl,--no-dynamic-linker")
+                        (append inputs (list "-o" bn)))))
+    (t (append cc (append (list opt) (append inputs (list "-o" bn)))))))
 
 ;; Qemu argv for `bn` in `mode`, adding a loader root only when one is known.
 (def- s8d-a64-run ((mode str) (qm str) (bn str)) -> (list str) (!fs-ro !exec !try)
@@ -142,6 +163,36 @@
 (def- s8d-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env)))
     (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; One direct trap case: the process must die of SIGILL itself, within a
+;; minute. An ordinary exit, a different signal or the 124 of a run that
+;; hung all fail, so a leaf that returns instead of refusing its buffer
+;; can't pass as a trap, and one that loops can't hold the suite. Without a
+;; timeout tool the case skips out loud, and strict mode won't let it.
+(def- s8d-trap ((label str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((tool (sh/find-timeout)))
+    (if (null tool) (progn (s8d-skip label "timeout") t)
+      (let ((r (sys-exec (c/trap-argv tool argv) "")))
+        (if (fx= (at r 0) -4) (s8d-check t label)
+          (error (cat "[FAIL] " label ": expected SIGILL, got status " (str (at r 0)) "\n" (at r 1) (at r 2))))))))
+
+;; Planted guard faults for one live program, linked by the compiler driver
+;; straight from the guard source so each case costs one invocation. The
+;; guard module bounds every fault run, so it wants a timeout tool resolved
+;; before any case gets built.
+(def- s8d-faults ((label str) (target str) (specs (list (list str))) (link (list str)) (run (list str)) (td str))
+  -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (null (sh/find-timeout)) (progn (s8d-skip label "timeout") t)
+    (let ((missed (g/check-faults-direct target specs link run td)))
+      (if (equal missed "") (s8d-check t label) (error (cat "[FAIL] " label ": " missed))))))
+
+;; AArch64 compiler for the emitted header, or nil. Clang brings its target
+;; flag, the cross gcc already knows, and both compile freestanding.
+(def- s8d-header-cc () -> (list str) (!io !fs-ro !exec !try)
+  (let ((clang (s8d-a64-clang)))
+    (if (not (null clang)) (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding"))
+      (let ((gcc (c/c-env (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))))
+        (if (null gcc) nil (append gcc (list "-ffreestanding")))))))
 
 ;; Time limit in seconds of one child process. A normal step takes well under one.
 (def- s8d-secs () -> i64 60)
@@ -178,13 +229,15 @@
 (def- s8d-fail ((label str) (needle str) (argv (list str))) -> bool (!io !fs-ro !exec)
   (s8d-fail-in (s8d-secs) label needle argv))
 
-;; Worker width for sh/run-parallel: ALIEN_MT_JOBS clamped to 1..4, else min(4, nproc).
+;; Worker width for sh/run-parallel: ALIEN_MT_JOBS clamped to 1..8, else min(8, nproc). The batches hold short
+;; compiler and verifier runs, and the guard faults already build eight at a time, so a wider host shouldn't wait on
+;; four of them while this suite has a three-minute budget.
 (def- s8d-jobs () -> i64 (!fs-ro !exec)
   (let ((j (sh/getenv-or "ALIEN_MT_JOBS" "")))
     (if (equal j "")
-      (let ((n (sh/nproc))) (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n)))
+      (let ((n (sh/nproc))) (cond ((fx< n 1) 1) ((fx> n 8) 8) (t n)))
       (let ((p (s/parse-int-strict j)))
-        (cond ((null p) 2) ((fx< p 1) 1) ((fx> p 4) 4) (t p))))))
+        (cond ((null p) 2) ((fx< p 1) 1) ((fx> p 8) 8) (t p))))))
 
 ;; Spec for one parallel job: label, argv, inherited env/cwd and the time limit.
 (def- s8d-spec ((secs i64) (label str) (argv (list str))) -> any
@@ -301,9 +354,9 @@
   (s8d-hung-check (xa-try (lambda () (s8d-fail-in 1 "refusal" "expected rejection" (s8d-refusal-argv "sleep 3")))) "a serial" "(rc=124)")
   (s8d-hung-loop (s8d-hung-rows) (sh/run-parallel 4 (s8d-hung-specs (s8d-hung-rows)))))
 
-;; Only run the native x86-64 ABI caller on a compatible host with its optional C compiler.
-(def- s8d-native-gcc () -> (list str) (!io !fs-ro !exec !try)
-  (let ((cc (ch/cc-command)) (arch (sys-exec (list "uname" "-m") "")))
+;; Only run the native x86-64 assembly caller on a compatible host with its optional compiler driver.
+(def- s8d-native-cc () -> (list str) (!io !fs-ro !exec !try)
+  (let ((cc (s8d-cc)) (arch (sys-exec (list "uname" "-m") "")))
     (if (and (not (null cc)) (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")) cc nil)))
 
 (def- s8d-compile-argv ((alien str) (args (list str)) (src str)) -> (list str)
@@ -376,123 +429,8 @@
       "  (return 0))"
       "")))
 
-;; C trap handler. It returns to the last `sigsetjmp`, so a trap that no check expects must end the program: it would run
-;; the same code again, trap again, and never stop.
-;; So `g_armed` is 1 only during the call that a check expects to trap, after `sigsetjmp` has saved the place to return to.
-(def- s8d-c-on-trap () -> str
-  (cat "#include <unistd.h>\nstatic volatile sig_atomic_t g_armed;\nstatic void on_trap(int sig) {\n"
-       "  static const char m[] = \"FAIL: a trap that no check expects\\n\";\n"
-       "  if (!g_armed) { (void)!write(2, m, sizeof(m) - 1); _exit(40); }\n  g_armed = 0; siglongjmp(g_jb, sig ? sig : 1);\n}"))
-
-(def- s8d-x64-cached-c-harness () -> str
-  (s8d-lines
-    (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <signal.h>"
-      "#include <setjmp.h>"
-      "#include <cpuid.h>"
-      "#include <immintrin.h>"
-      "extern int64_t probe_fpu(void);"
-      "extern int64_t fx_save(uint8_t *p, uint64_t n);"
-      "extern int64_t fx_restore(const uint8_t *p, uint64_t n);"
-      "extern int64_t xs_save(uint8_t *p, uint64_t n, uint64_t mask);"
-      "extern int64_t xs_restore(const uint8_t *p, uint64_t n, uint64_t mask);"
-      "static sigjmp_buf g_jb;"
-      (s8d-c-on-trap)
-      "void rt_prim_oob(void) { __builtin_trap(); }"
-      "static uint64_t read_xcr0(void) {"
-      "  uint32_t lo, hi;"
-      "  __asm__ volatile(\"xgetbv\" : \"=a\"(lo), \"=d\"(hi) : \"c\"(0));"
-      "  return ((uint64_t)hi << 32) | lo;"
-      "}"
-      "int main(void) {"
-      "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);"
-      "  _Alignas(64) uint8_t fxbuf[512];"
-      "  /* The leaves refuse a buffer smaller than the area of all enabled components: more than 8 KiB with AMX. */"
-      "  uint32_t ca, area, cc, cd;"
-      "  __cpuid_count(13, 0, ca, area, cc, cd);"
-      "  size_t xsn = area > 4096 ? (area + 63) & ~(size_t)63 : 4096;"
-      "  fprintf(stderr, \"XSAVE area: %u bytes\\n\", area);"
-      "  uint8_t *xsbuf = aligned_alloc(64, xsn + 64), *domA = aligned_alloc(64, xsn), *domB = aligned_alloc(64, xsn);"
-      "  if (!xsbuf || !domA || !domB) return 9;"
-      "  memset(fxbuf, 0, sizeof(fxbuf)); memset(xsbuf, 0, xsn);"
-      "  int trapped_pre = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fx_save(fxbuf, 512); g_armed = 0; } else { trapped_pre = 1; }"
-      "  if (!trapped_pre) { fprintf(stderr, \"FAIL: fx_save before probe did not trap\\n\"); return 10; }"
-      "  if (probe_fpu() != 1) { fprintf(stderr, \"FAIL: probe_fpu != 1\\n\"); return 11; }"
-      "  int trapped_short = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fx_save(fxbuf, 511); g_armed = 0; } else { trapped_short = 1; }"
-      "  if (!trapped_short) { fprintf(stderr, \"FAIL: short fx_save did not trap\\n\"); return 12; }"
-      "  int trapped_align = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fx_save(fxbuf + 8, 512); g_armed = 0; } else { trapped_align = 1; }"
-      "  if (!trapped_align) { fprintf(stderr, \"FAIL: unaligned fx_save did not trap\\n\"); return 13; }"
-      "  int trapped_xs_align = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)xs_save(xsbuf + 16, xsn, 3); g_armed = 0; } else { trapped_xs_align = 1; }"
-      "  if (!trapped_xs_align) { fprintf(stderr, \"FAIL: 16B-aligned xs_save did not trap on 64B check\\n\"); return 21; }"
-      "  __m128i v0 = _mm_set_epi32(0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00);"
-      "  __m128i v1 = _mm_set_epi32(0x22334455, 0x66778899, 0xaabbccdd, 0xeeff0011);"
-      "  __m128i zero = _mm_setzero_si128();"
-      "  __m128i got; double x87_a = 1.5, x87_b = -2.25, x87_g0 = 0, x87_g1 = 0;"
-      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v0) : \"xmm7\");"
-      "  if (fx_save(fxbuf, 512) != 0) return 14;"
-      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(zero) : \"xmm7\");"
-      "  if (fx_restore(fxbuf, 512) != 0) return 15;"
-      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
-      "  if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: xmm7 not restored\\n\"); return 16; }"
-      "  uint32_t bad_mx = 0x80001F80u;"
-      "  memcpy(fxbuf + 24, &bad_mx, 4);"
-      "  int trapped_mx = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fx_restore(fxbuf, 512); g_armed = 0; } else { trapped_mx = 1; }"
-      "  if (!trapped_mx) { fprintf(stderr, \"FAIL: forged MXCSR did not trap\\n\"); return 17; }"
-      "  /* 0xa5-filled XSAVE round trip across all legal component masks supported by XCR0 */"
-      "  uint64_t xcr0 = read_xcr0();"
-      "  uint64_t cands[] = { 1, 2, 3, 5, 6, 7, 0xE3, 0xE7, 0xE5, 0xE6 };"
-      "  int tested = 0;"
-      "  for (size_t k = 0; k < sizeof(cands)/sizeof(cands[0]); k++) {"
-      "    uint64_t m = cands[k];"
-      "    if ((m & ~xcr0) != 0) continue;"
-      "    memset(xsbuf, 0xa5, xsn);"
-      "    __asm__ volatile(\"movdqa %0, %%xmm6\" : : \"x\"(v0) : \"xmm6\");"
-      "    __asm__ volatile(\"fldl %0; fldl %1\" : : \"m\"(x87_a), \"m\"(x87_b));"
-      "    if (xs_save(xsbuf, xsn, m) != 0) return 18;"
-      "    __asm__ volatile(\"movdqa %0, %%xmm6; fninit\" : : \"x\"(zero) : \"xmm6\");"
-      "    if (xs_restore(xsbuf, xsn, m) != 0) return 19;"
-      "    if ((m & 1) != 0) {"
-      "      __asm__ volatile(\"fstpl %0; fstpl %1\" : \"=m\"(x87_g0), \"=m\"(x87_g1));"
-      "      if (x87_g0 != x87_b || x87_g1 != x87_a) { fprintf(stderr, \"FAIL: XSAVE mask 0x%llx x87 stack mismatch %g %g\\n\", (unsigned long long)m, x87_g0, x87_g1); return 41; }"
-      "    }"
-      "    if ((m & 2) != 0) {"
-      "      __asm__ volatile(\"movdqa %%xmm6, %0\" : \"=x\"(got));"
-      "      if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: 0xa5 XSAVE mask 0x%llx xmm6 mismatch\\n\", (unsigned long long)m); return 22; }"
-      "    }"
-      "    tested++;"
-      "  }"
-      "  if (tested < 3) { fprintf(stderr, \"FAIL: too few XSAVE masks tested (%d)\\n\", tested); return 23; }"
-      "  /* Two-domain preemption round trip (Domain A vs Domain B live vector state) */"
-      "  uint64_t pm = (xcr0 & 7) == 7 ? 7 : 3;"
-      "  memset(domA, 0xa5, xsn); memset(domB, 0xa5, xsn);"
-      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v0) : \"xmm7\");"
-      "  if (xs_save(domA, xsn, pm) != 0) return 24;"
-      "  __asm__ volatile(\"movdqa %0, %%xmm7\" : : \"x\"(v1) : \"xmm7\");"
-      "  if (xs_save(domB, xsn, pm) != 0) return 25;"
-      "  if (xs_restore(domA, xsn, pm) != 0) return 26;"
-      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
-      "  if (memcmp(&got, &v0, 16) != 0) { fprintf(stderr, \"FAIL: domA preempt mismatch\\n\"); return 27; }"
-      "  if (xs_restore(domB, xsn, pm) != 0) return 28;"
-      "  __asm__ volatile(\"movdqa %%xmm7, %0\" : \"=x\"(got));"
-      "  if (memcmp(&got, &v1, 16) != 0) { fprintf(stderr, \"FAIL: domB preempt mismatch\\n\"); return 29; }"
-      "  uint64_t bad_xc = (1ULL << 63);"
-      "  memcpy(xsbuf + 520, &bad_xc, 8);"
-      "  int trapped_xc = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)xs_restore(xsbuf, xsn, 3); g_armed = 0; } else { trapped_xc = 1; }"
-      "  if (!trapped_xc) { fprintf(stderr, \"FAIL: forged XCOMP_BV did not trap\\n\"); return 20; }"
-      "  printf(\"X64_CACHED_FPU_OK masks=%d\\n\", tested);"
-      "  return 0;"
-      "}"
-      "")))
+;; The cached-profile driver lives in hosts_fpu_static/fpu_x64.aln. It sets xmm6, xmm7 and the x87 stack itself,
+;; and each refusal runs as its own process calling the leaf directly.
 
 ;; (label argv) jobs for x64 cached compiles over opts, in original order.
 (def- s8d-x64-jobs ((alien str) (td str) (src str) (opts (list str)) (acc (list any))) -> (list any)
@@ -588,14 +526,24 @@
                      "xs_save hot path has 0 cpuid and 0 xgetbv")
           (s8d-check (and (not (s/contains s-xsr "cpuid")) (not (s/contains s-xsr "xgetbv")) (not (s/contains s-xsr "fxsave64")))
                      "xs_restore hot path has 0 cpuid, 0 xgetbv, 0 scratch fxsave64"))))
-    (let ((cc (s8d-native-gcc)))
+    (let ((cc (s8d-native-cc)))
       (if (null cc) (s8d-skip "x64 cached FPU live silicon" "CC")
-        (let ((cpath (cat td "/x64_cached_driver.c")) (bin (cat td "/x64_cached_driver")))
-          (bytes-write-file (s8d-x64-cached-c-harness) cpath 420)
-          (s8d-ok "x64 cached FPU C-ABI link" (append cc (list "-O2" "-no-pie" cpath obj-o2 "-o" bin)))
+        (let* ((cpath (cat td "/x64_cached_driver.s")) (bin (cat td "/x64_cached_driver"))
+               (_w (bytes-write-file (fx/cached-host) cpath 420))
+               (gr (g/write-guards "x86-64" (fx/cached-guards) (cat td "/x64_cached_guards.s"))))
+          (s8d-ok "x64 cached FPU C-ABI link" (append cc (list "-O2" "-no-pie" cpath gr obj-o2 "-o" bin)))
           (let ((run (s8d-ok "x64 cached FPU live silicon (0xa5 XSAVE + 2-domain preempt)" (list bin))))
             (s8d-check (s/contains run "X64_CACHED_FPU_OK")
-                       "x64 cached FPU live silicon reported X64_CACHED_FPU_OK")))))
+                       "x64 cached FPU live silicon reported X64_CACHED_FPU_OK"))
+          (s8d-trap "x64 cached trap: fx_save before probe" (list bin "p"))
+          (s8d-trap "x64 cached trap: short fx_save buffer" (list bin "s"))
+          (s8d-trap "x64 cached trap: unaligned fx_save buffer" (list bin "a"))
+          (s8d-trap "x64 cached trap: 16B-aligned xs_save on the 64B check" (list bin "x"))
+          (s8d-trap "x64 cached trap: forged MXCSR in the FXSAVE image" (list bin "m"))
+          (s8d-trap "x64 cached trap: forged XCOMP_BV in the XSAVE image" (list bin "c"))
+          (s8d-faults "x64 cached guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+            "x86-64" (fx/cached-guards)
+            (append cc (list "-O2" "-no-pie" cpath "{guards}" obj-o2 "-o" "{exe}")) nil td))))
     (let ((mtxt (read-file mir-o2)))
       (s8d-ok "D1: valid cached FPU MIR passes alien-ir-verify"
         (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir-o2))
@@ -658,61 +606,26 @@
        "  (let* ((s f64 (f64+ x y)) (r i64 (call-leaf a64_restore buf)))\n"
        "    (if (= r 0) (return (f64+ s x)) (return y))))\n"))
 
-(def- s8d-a64-qemu-driver () -> str
-  (s8d-lines
-    (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "extern int64_t a64_save(uint8_t *p, uint64_t n);"
-      "extern int64_t a64_restore(const uint8_t *p, uint64_t n);"
-      "extern int64_t a64_wrap_restore(const uint8_t *p, uint64_t n);"
-      "void rt_prim_oob(void) { __builtin_trap(); }"
-      "__attribute__((noinline)) static double check_d8_d15(const uint8_t *z) {"
-      "  register double r8 __asm__(\"d8\") = 5.0; register double r9 __asm__(\"d9\") = 6.25;"
-      "  register double r10 __asm__(\"d10\") = 7.5; register double r11 __asm__(\"d11\") = 8.75;"
-      "  register double r12 __asm__(\"d12\") = 9.0; register double r13 __asm__(\"d13\") = 10.25;"
-      "  register double r14 __asm__(\"d14\") = 11.5; register double r15 __asm__(\"d15\") = 12.75;"
-      "  __asm__ volatile(\"\" : \"+w\"(r8), \"+w\"(r9), \"+w\"(r10), \"+w\"(r11), \"+w\"(r12), \"+w\"(r13), \"+w\"(r14), \"+w\"(r15));"
-      "  (void)a64_wrap_restore(z, 528);"
-      "  __asm__ volatile(\"\" : \"+w\"(r8), \"+w\"(r9), \"+w\"(r10), \"+w\"(r11), \"+w\"(r12), \"+w\"(r13), \"+w\"(r14), \"+w\"(r15));"
-      "  if (r8!=5.0||r9!=6.25||r10!=7.5||r11!=8.75||r12!=9.0||r13!=10.25||r14!=11.5||r15!=12.75) return -1.0;"
-      "  return r8 + r15;"
-      "}"
-      "int main(void) {"
-      "  _Alignas(16) uint8_t z[528], dA[528], dB[528], cA[528], cB[528];"
-      "  memset(z, 0, sizeof(z)); memset(dA, 0, sizeof(dA)); memset(dB, 0, sizeof(dB));"
-      "  if (check_d8_d15(z) != 17.75) { fprintf(stderr, \"FAIL: d8..d15 clobbered\\n\"); return 1; }"
-      "  for (int i = 0; i < 512; i++) { dA[i] = (uint8_t)(0x10 + (i & 0x7f)); dB[i] = (uint8_t)(0x80 + (i & 0x7f)); }"
-      "  __asm__ volatile("
-      "    \"mov x0, %0\\n mov x1, #528\\n bl a64_restore\\n mov x0, %1\\n mov x1, #528\\n bl a64_save\\n\""
-      "    \"mov x0, %2\\n mov x1, #528\\n bl a64_restore\\n mov x0, %3\\n mov x1, #528\\n bl a64_save\\n\""
-      "    \"mov x0, %1\\n mov x1, #528\\n bl a64_restore\\n mov x0, %1\\n mov x1, #528\\n bl a64_save\\n\""
-      "    : : \"r\"(dA), \"r\"(cA), \"r\"(dB), \"r\"(cB)"
-      "    : \"x0\",\"x1\",\"x2\",\"x3\",\"x4\",\"x5\",\"x6\",\"x7\",\"x8\",\"x9\",\"x10\",\"x11\",\"x12\",\"x13\",\"x14\",\"x15\",\"x16\",\"x17\",\"x30\","
-      "      \"v0\",\"v1\",\"v2\",\"v3\",\"v4\",\"v5\",\"v6\",\"v7\",\"v8\",\"v9\",\"v10\",\"v11\",\"v12\",\"v13\",\"v14\",\"v15\","
-      "      \"v16\",\"v17\",\"v18\",\"v19\",\"v20\",\"v21\",\"v22\",\"v23\",\"v24\",\"v25\",\"v26\",\"v27\",\"v28\",\"v29\",\"v30\",\"v31\",\"memory\");"
-      "  if (memcmp(dA, cA, 512) != 0) { fprintf(stderr, \"FAIL: A64 domA mismatch\\n\"); return 2; }"
-      "  if (memcmp(dB, cB, 512) != 0) { fprintf(stderr, \"FAIL: A64 domB mismatch\\n\"); return 3; }"
-      "  printf(\"A64_QEMU_D8_D15_AND_2DOM_OK\\n\");"
-      "  return 0;"
-      "}"
-      "")))
+;; The qemu driver lives in hosts_fpu_static/fpu_a64.aln, with no C library call between the two domains.
 
-(def- s8d-test-a64-qemu ((td str) (obj str)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- s8d-test-a64-qemu ((td str) (obj str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((mode (s8d-a64-mode)) (cc (s8d-a64-cc mode)) (qm (sh/which "qemu-aarch64")))
     (cond
       ((null qm) (s8d-skip "a64 QEMU wrapper d8..d15 + 2-domain test" "qemu-aarch64"))
       ((equal mode "") (s8d-glibc-skip "a64 QEMU wrapper d8..d15 + 2-domain test"))
       ((null cc) (s8d-skip "a64 QEMU wrapper d8..d15 + 2-domain test" "clang"))
       (t
-       (let ((cp (cat td "/a64_q_drv.c")) (bn (cat td "/a64_q_drv")))
-         (bytes-write-file (s8d-a64-qemu-driver) cp 420)
+       (let* ((cp (cat td "/a64_q_drv.s")) (bn (cat td "/a64_q_drv"))
+              (_w (bytes-write-file (fa/a64-fpsimd-host) cp 420))
+              (gr (g/write-guards "aarch64" (fa/a64-fpsimd-guards) (cat td "/a64_q_guards.s"))))
          (s8d-ok (cat "a64 QEMU wrapper d8..d15 + 2-domain link (" mode ")")
-           (s8d-a64-link mode cc "-O2" cp obj bn))
+           (s8d-a64-link mode cc "-O2" (list cp gr obj) bn))
          (let ((out (s8d-ok "a64 QEMU wrapper d8..d15 + 2-domain live run" (s8d-a64-run mode (str qm) bn))))
            (s8d-check (s/contains out "A64_QEMU_D8_D15_AND_2DOM_OK")
                       "a64 QEMU reported A64_QEMU_D8_D15_AND_2DOM_OK")
+           (s8d-faults "a64 fpsimd guards trap on every lost callee-saved register, d8..d15 and the stack pointer"
+             "aarch64" (fa/a64-fpsimd-guards)
+             (s8d-a64-link mode cc "-O2" (list cp "{guards}" obj) "{exe}") (s8d-a64-run mode (str qm) "{exe}") td)
            0))))))
 
 ;; (label argv) jobs for a64 fpsimd compiles over opts, in original order.
@@ -855,69 +768,7 @@
       "  (return 0))"
       "")))
 
-(def- s8d-fpenv-c-harness () -> str
-  (s8d-lines
-    (list
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#include <signal.h>"
-      "#include <setjmp.h>"
-      "#include <xmmintrin.h>"
-      "extern double fpe_compute(uint8_t *p, uint64_t n, double a, double b);"
-      "extern double fpe_loop_barrier(uint8_t *p, uint64_t n, double a, double b, int64_t cnt);"
-      "extern int64_t fpe_leave_only(const uint8_t *p, uint64_t n);"
-      "static sigjmp_buf g_jb;"
-      (s8d-c-on-trap)
-      "void rt_prim_oob(void) { __builtin_trap(); }"
-      "int main(void) {"
-      "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);"
-      "  _Alignas(8) uint8_t save[24];"
-      "  memset(save, 0, sizeof(save));"
-      "  uint32_t orig = 0x1F80u | 0x6000u | 0x8000u | 0x0020u;"
-      "  _mm_setcsr(orig);"
-      "  double eps = 1.1102230246251568e-16;"
-      "  double r = fpe_compute(save, 24, 1.0, eps);"
-      "  uint32_t after = _mm_getcsr();"
-      "  if (r == 1.0) { fprintf(stderr, \"FAIL: fpe_compute did not run in IEEE RN mode\\n\"); return 30; }"
-      "  if (after != orig) { fprintf(stderr, \"FAIL: MXCSR not restored: got 0x%x want 0x%x\\n\", after, orig); return 31; }"
-      "  _mm_setcsr(orig);"
-      "  double rl = fpe_loop_barrier(save, 24, 1.0, eps, 3);"
-      "  uint32_t after_l = _mm_getcsr();"
-      "  if (rl <= 3.0) { fprintf(stderr, \"FAIL: -O2 hoisted/folded addsd across fp-env-enter! (rl=%.17g)\\n\", rl); return 32; }"
-      "  if (after_l != orig) { fprintf(stderr, \"FAIL: loop MXCSR not restored\\n\"); return 33; }"
-      "  _mm_setcsr(0x1F80u);"
-      "  double r2 = fpe_compute(save, 24, 2.5, 3.5);"
-      "  if (r2 != 6.0 || _mm_getcsr() != 0x1F80u) { fprintf(stderr, \"FAIL: default MXCSR fast path\\n\"); return 34; }"
-      "  int tr_short = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fpe_compute(save, 23, 1.0, 2.0); g_armed = 0; } else { tr_short = 1; }"
-      "  if (!tr_short) { fprintf(stderr, \"FAIL: 23B save did not trap\\n\"); return 35; }"
-      "  int tr_align = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fpe_compute(save + 4, 24, 1.0, 2.0); g_armed = 0; } else { tr_align = 1; }"
-      "  if (!tr_align) { fprintf(stderr, \"FAIL: unaligned save did not trap\\n\"); return 36; }"
-      "  uint32_t forged = 0x80001F80u;"
-      "  memcpy(save, &forged, 4);"
-      "  int tr_forged = 0;"
-      "  if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fpe_leave_only(save, 24); g_armed = 0; } else { tr_forged = 1; }"
-      "  if (!tr_forged) { fprintf(stderr, \"FAIL: forged MXCSR in fp-env-leave! did not trap\\n\"); return 37; }"
-      "  _Alignas(16) uint8_t fx[512] = {0};"
-      "  __asm__ volatile(\"fxsave64 %0\" : \"=m\" (fx));"
-      "  uint32_t mx_mask, daz = 0x1FC0u;"
-      "  memcpy(&mx_mask, fx + 28, 4);"
-      "  if (mx_mask & 0x40u) {"
-      "    _mm_setcsr(daz);"
-      "    if (fpe_compute(save, 24, 2.5, 3.5) != 6.0 || _mm_getcsr() != daz) return 38;"
-      "    _mm_setcsr(0x1F80u);"
-      "    puts(\"X64_DAZ_ROUNDTRIP_OK\");"
-      "  } else {"
-      "    memcpy(save, &daz, 4);"
-      "    if (sigsetjmp(g_jb, 1) == 0) { g_armed = 1; (void)fpe_leave_only(save, 24); g_armed = 0; return 39; }"
-      "    puts(\"X64_DAZ_REJECTED_OK\");"
-      "  }"
-      "  printf(\"X64_FP_ENV_OK\\n\");"
-      "  return 0;"
-      "}"
-      "")))
+;; The live FP control word driver lives in hosts_fpu_static/fpu_x64.aln.
 
 ;; (label argv) jobs for one fp-env target over opts, in original order.
 (def- s8d-fpenv-jobs-opts ((alien str) (td str) (src str) (tgt str) (opts (list str)) (acc (list any))) -> (list any)
@@ -1034,15 +885,24 @@
                      "a64 fp-env per-function FPCR/FPSR save+restore counts (6 functions)")
           (s8d-check (not (s8d-fpenv-fpcr-ok? (s8d-drop-local-fpcr od) (s8d-fpenv-rows)))
                      "a64 fp-env fault: fpe_local without its FPCR restore fails the per-function check"))))
-    (let ((cc (s8d-native-gcc)))
+    (let ((cc (s8d-native-cc)))
       (if (null cc) (s8d-skip "x64 fp-env live silicon" "CC")
-        (let ((cpath (cat td "/fpenv_driver.c")) (bin (cat td "/fpenv_driver")))
-          (bytes-write-file (s8d-fpenv-c-harness) cpath 420)
-          (s8d-ok "x64 fp-env C-ABI link" (append cc (list "-O2" "-no-pie" cpath x64-o2-obj "-o" bin)))
+        (let* ((cpath (cat td "/fpenv_driver.s")) (bin (cat td "/fpenv_driver"))
+               (_w (bytes-write-file (fx/fpenv-host) cpath 420))
+               (gr (g/write-guards "x86-64" (fx/fpenv-guards) (cat td "/fpenv_guards.s"))))
+          (s8d-ok "x64 fp-env C-ABI link" (append cc (list "-O2" "-no-pie" cpath gr x64-o2-obj "-o" bin)))
           (let ((run (s8d-ok "x64 fp-env live silicon run" (list bin))))
             (s8d-check (s/contains run "X64_FP_ENV_OK") "x64 fp-env live silicon reported X64_FP_ENV_OK")
-            (s8d-check (or (s/contains run "X64_DAZ_ROUNDTRIP_OK") (s/contains run "X64_DAZ_REJECTED_OK"))
-                       "x64 fp-env accepts DAZ only when enabled in the hardware mask")))))
+            ;; DAZ either round trips where the hardware mask enables it, or the d case must refuse the word.
+            (if (s/contains run "X64_DAZ_UNSUPPORTED") (s8d-trap "x64 fp-env trap: DAZ the hardware mask does not enable" (list bin "d")) t)
+            (s8d-check (or (s/contains run "X64_DAZ_ROUNDTRIP_OK") (s/contains run "X64_DAZ_UNSUPPORTED"))
+                       "x64 fp-env accepts DAZ only when enabled in the hardware mask"))
+          (s8d-trap "x64 fp-env trap: 23B save buffer" (list bin "s"))
+          (s8d-trap "x64 fp-env trap: unaligned save buffer" (list bin "a"))
+          (s8d-trap "x64 fp-env trap: forged MXCSR in fp-env-leave!" (list bin "f"))
+          (s8d-faults "x64 fp-env guards trap on every lost callee-saved register, the stack pointer and MXCSR"
+            "x86-64" (fx/fpenv-guards)
+            (append cc (list "-O2" "-no-pie" cpath "{guards}" x64-o2-obj "-o" "{exe}")) nil td))))
     (let* ((a-ct (cat td "/a64_ct_fpe.mir"))
            (am-raw (read-file a64-o2-mir))
            (am-ct (s/replace-all (s/replace-all am-raw "\"fpe_" "\"xfn:fpe_") "\"helper_add\"" "\"xfn:helper_add\"")))
@@ -1106,38 +966,8 @@
       "(def v_spill ((b (slice u8 mut)) (o (slice u8 mut)) (n i64) (x f64) (y f64)) -> f64 (let* ((p i64 (* n 3)) (q i64 (* n 5)) (r i64 (* n 7)) (s i64 (* n 11)) (u i64 (* n 13)) (v i64 (* n 17))) (fp-env-enter! b) (let ((j i64 0)) (while (< j (len o)) (put-u8! o j (bit-and (+ j n) 127)) (set! j (+ j 1)))) (let ((w f64 (call-leaf gf x y)) (k i64 (call-leaf gi p q))) (fp-env-leave! b) (if (!= (+ k (+ r (+ s (+ u v)))) (* n 56)) (return -1.0)) (return w))))"
       "")))
 
-;; Driver for `s8d-ok-fpenv-src`: every leaf must compute in round-to-nearest and give back the caller's control word.
-(def- s8d-ok-fpenv-drv () -> str
-  (s8d-lines
-    (list
-      "#include <stdint.h>" "#include <stdio.h>" "#include <string.h>"
-      "void rt_prim_oob(void) { __builtin_trap(); }"
-      "#if defined(__x86_64__)" "#define ALT 0x7F80u" "#define DEF 0x1F80u" "#define KEEP 0xFFC0u"
-      "static uint64_t rd(void) { uint32_t v; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(v)); return v; }"
-      "static void wr(uint64_t x) { uint32_t v = (uint32_t)x; __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(v)); }"
-      "#else" "#define ALT 0x01C00000u" "#define DEF 0u" "#define KEEP 0xFFFFFFFFu"
-      "static uint64_t rd(void) { uint64_t v; __asm__ volatile(\"mrs %0, fpcr\" : \"=r\"(v)); return v; }"
-      "static void wr(uint64_t v) { __asm__ volatile(\"msr fpcr, %0\" : : \"r\"(v)); }" "#endif"
-      "#define SL uint8_t *, int64_t" "#define DD double, double"
-      "double v_static(DD), v_sub(SL, DD), v_ne(SL, DD), v_eq(SL, DD), v_gt(SL, DD), v_le(SL, DD);"
-      "double v_stack(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, SL, DD), v_loop(SL, int64_t, DD);"
-      "double v_branch(int64_t, SL, SL, DD), v_cond(int64_t, SL, DD), v_nest(SL, DD), v_big(DD), v_split(DD), v_dyn(SL, int64_t, DD);"
-      "double v_dynlen(SL, int64_t, int64_t, DD), v_dynst(int64_t, DD), v_dynst8(int64_t, DD), v_only(int64_t, DD), v_fret(double), v_loopst(int64_t, int64_t, DD), v_mix(int64_t, int64_t, DD), v_acc(SL, int64_t, int64_t, DD), v_bigif(int64_t, DD), v_spill(SL, SL, int64_t, DD);"
-      "static int ran, bad;"
-      "#define T(call, want) do { wr(ALT); double r = (call); uint64_t c = rd(); wr(DEF); ran++; double w = (want); \\"
-      "  if (memcmp(&r, &w, 8) || ((c ^ ALT) & KEEP)) { bad = 1; fprintf(stderr, \"FAIL %s: %.17g want %.17g cr=%llx\\n\", #call, r, w, (unsigned long long)c); } } while (0)"
-      "int main(void) {"
-      "  static _Alignas(64) uint8_t a[64], b[64], o[40]; volatile double vx = 1.0, vy = 1.1102230246251568e-16; double x = vx, y = vy;"
-      ;; Volatile, so the expected sums are computed here in round-to-nearest and not moved past a mode change.
-      "  volatile double vs = x + y, vs2 = (x + y) + y, vs3 = (x + y) + (x + y) + (x + y); double s = vs, s2 = vs2, s3 = vs3;"
-      "  volatile double va = 0; int64_t want = 0; for (int i = 0; i < 100; i++) { va = va + s; for (int k = 0; k < 7; k++) if (i >> k & 1) want += i * (k + 3); } double s100 = va;"
-      "  T(v_static(x, y), s); T(v_sub(a, 64, x, y), s); T(v_ne(a, 64, x, y), s); T(v_ne(a, 63, x, y), -1.0); T(v_eq(a, 64, x, y), s); T(v_eq(a, 32, x, y), -1.0);"
-      "  T(v_gt(a, 24, x, y), s); T(v_gt(a, 23, x, y), -1.0); T(v_le(a, 24, x, y), s); T(v_le(a, 23, x, y), -1.0); T(v_stack(1, 2, 3, 4, 5, 6, 7, a, 64, x, y), s);"
-      "  T(v_loop(a, 64, 3, x, y), s3); T(v_loop(a, 64, 0, x, y), 0.0); T(v_branch(0, a, 64, b, 64, x, y), s); T(v_branch(1, a, 64, b, 64, x, y), s);"
-      "  T(v_cond(0, a, 64, x, y), s); T(v_nest(a, 64, x, y), s); T(v_big(x, y), s); T(v_split(x, y), s); T(v_dyn(a, 64, 5, x, y), s);"
-      "  T(v_dynlen(a, 64, 2, 24, x, y), s); T(v_dynst(19, x, y), s); T(v_dynst8(57, x, y), s); T(v_only(0, x, y), s); T(v_fret(x), 2.0); T(v_loopst(5, 3, x, y), s3); T(v_mix(0, 2, x, y), s2); T(v_acc(a, 64, 100, want, x, y), s100); T(v_bigif(0, x, y), s); T(v_spill(a, 64, o, 40, 9, x, y), s);"
-      "  if (!bad) printf(\"FPENV_VALID_OK %d\\n\", ran); return bad; }"
-      "")))
+;; Its driver is hosts_fpu_static/fpu_valid.aln: every leaf must compute in round-to-nearest and give back the
+;; caller's control word, which the assembly sets before each call and reads right after it.
 
 ;; Expand the placeholders for a program that writes the image's control word itself, as a constant or as `v`.
 (def- s8d-puts ((txt str) (x64 bool)) -> str
@@ -1165,49 +995,19 @@
                 (funcall mk "cp_set" two "a b" "(PUTC) (REST a M) (SAVE b M)")
                 (funcall mk "cp_setv" (cat two " (v i64)") "a b v" "(PUTV) (REST a M) (SAVE b M)")
                 (funcall mk "br" (cat "(c i64) " two) "c a b" "(if (= c 0) (REST a M) (SAVE b M))")
-                (funcall mk "cp_two" (cat "(c i64) " two) "c a b" "(REST a M) (if (= c 0) (SAVE a M) (SAVE b M))")
+                ;; The two destinations are both buffers of their own. Saving back into the image just restored would
+                ;; leave its register area exactly as it was, so no comparison from the driver could tell that arm ran.
+                (funcall mk "cp_two" (cat "(c i64) " two " (d (slice u8 mut))") "c a b d" "(REST a M) (if (= c 0) (SAVE b M) (SAVE d M))")
                 (if local (cat (funcall mk "cp_local" two "a b" "(local-buf lb SIZE) (REST a M) (SAVE lb M) (REST lb M) (SAVE b M)")
                                (funcall mk "cp_blob" "(b (slice u8 mut))" "b" "(REST (extern-blob img2) M) (SAVE b M)")
                                (funcall mk "cp_big" two "a b" "(local-buf lb 5008) (slice-sub q lb 4096 SIZE) (REST a M) (SAVE q M) (REST q M) (SAVE b M)")) ""))))
     (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s8d-puts txt (s/contains sv "x64")) "(REST " (cat "(" rs " ")) "(SAVE " (cat "(" sv " ")) " M)" (cat mask ")")) "SIZE" n)))
 
-(def- s8d-ok-xfer-drv ((n str) (probe bool) (local bool)) -> str
-  (s8d-lines
-    (list
-      "#include <stdint.h>" "#include <stdio.h>" "#include <string.h>" "void rt_prim_oob(void) { __builtin_trap(); }"
-      "#define TWO uint8_t *, int64_t, uint8_t *, int64_t" "#define DD double, double"
-      "double w_cp(TWO, DD), w_cp_ne(TWO, DD), w_cp_sub(TWO, DD), w_cp_static(TWO, DD), w_cp_set(TWO, DD), w_cp_setv(TWO, int64_t, DD), w_cp_dyn(TWO, int64_t, DD), w_cp_loop(TWO, int64_t, DD);"
-      "double w_cp_stack(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, TWO, DD), w_br(int64_t, TWO, DD), w_cp_two(int64_t, TWO, DD);"
-      "double w_cp_local(TWO, DD), w_cp_big(TWO, DD), w_cp_blob(uint8_t *, int64_t, DD); int64_t prb(void);"
-      (cat "#define N " n)
-      "#if defined(__x86_64__)" "enum { RO = 160, RN = 256, CTL = 0x1F80 };" "#else" "enum { RO = 0, RN = 512, CTL = 0 };" "#endif"
-      "static _Alignas(64) uint8_t A[N + 192], B[N + 192]; static int ran, bad;"
-      "static void image(uint8_t *p) { memset(p, 0, N); for (int i = 0; i < RN; i++) p[RO + i] = (uint8_t)(i * 5 + 0x41);"
-      "#if defined(__x86_64__)"
-      "  uint32_t mx = 0x1F80; uint16_t cw = 0x37f; uint64_t bv = 3; memcpy(p, &cw, 2); memcpy(p + 24, &mx, 4); if (N >= 576) memcpy(p + 512, &bv, 8);"
-      "#endif"
-      "}"
-      ;; AAPCS64 callers may keep d8..d15 live across an ordinary wrapper.
-      "#if defined(__aarch64__)"
-      "#define LIVE register double k8 __asm__(\"d8\") = 5.0; register double k15 __asm__(\"d15\") = 12.75; __asm__ volatile(\"\" : \"+w\"(k8), \"+w\"(k15));"
-      "#define KEPT ({ __asm__ volatile(\"\" : \"+w\"(k8), \"+w\"(k15)); k8 == 5.0 && k15 == 12.75; })"
-      "#else" "#define LIVE" "#define KEPT 1" "#endif"
-      "#define T(call, src, dst) do { image(src); memset(B, 0xa5, sizeof B); LIVE double r = (call); int k = KEPT; ran++; \\"
-      "  if (r != 9.0 || !k || memcmp((src) + RO, (dst) + RO, RN)) { bad = 1; fprintf(stderr, \"FAIL %s: r=%g kept=%d\\n\", #call, r, k); } } while (0)"
-      "int main(void) { volatile double vx = 2.5, vy = 4.0; double x = vx, y = vy;"
-      (if probe "  if (prb() != 7) { fprintf(stderr, \"FAIL: probe\\n\"); return 9; }" "")
-      "  T(w_cp(A, N, B, N, x, y), A, B); T(w_cp_ne(A, N + 64, B, N, x, y), A, B); T(w_cp_sub(A, N + 64, B, N + 64, x, y), A + 64, B + 64); T(w_cp_static(A, N, B, N, x, y), A, B); T(w_cp_set(A, N, B, N, x, y), A, B); T(w_cp_setv(A, N, B, N, CTL, x, y), A, B);"
-      "  T(w_cp_dyn(A, N + 192, B, N, 2, x, y), A + 128, B); T(w_cp_stack(1, 2, 3, 4, 5, 6, 7, A, N, B, N, x, y), A, B); T(w_cp_loop(A, N, B, N, 3, x, y), A, B);"
-      "  T(w_br(0, A, N, B, N, x, y), A, A); T(w_cp_two(0, A, N, B, N, x, y), A, A); T(w_cp_two(1, A, N, B, N, x, y), A, B);"
-      (if local "  T(w_cp_local(A, N, B, N, x, y), A, B); T(w_cp_big(A, N, B, N, x, y), A, B); T(w_cp_blob(B, N, x, y), A, B);" "")
-      "  if (!bad) printf(\"XFER_VALID_OK %d\\n\", ran); return bad; }"
-      "")))
-
-;; Link `obj` with C driver `drv` and run it on this x86-64 host or under qemu-aarch64; prints SKIP when a tool is missing.
-(def- s8d-live ((td str) (tag str) (a64 bool) (drv str) (obj str) (want str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((cp (cat td "/" tag ".c")) (bn (cat td "/" tag ".exe"))
+;; Link `obj` with assembly driver `drv` and its guards and run it on this x86-64 host or under qemu-aarch64; prints SKIP when a tool is missing.
+(def- s8d-live ((td str) (tag str) (a64 bool) (drv str) (gr str) (obj str) (want str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cp (cat td "/" tag ".s")) (bn (cat td "/" tag ".exe"))
          (mode (if a64 (s8d-a64-mode) "native"))
-         (cc (if a64 (s8d-a64-cc mode) (s8d-native-gcc)))
+         (cc (if a64 (s8d-a64-cc mode) (s8d-native-cc)))
          (qm (if a64 (sh/which "qemu-aarch64") "native")))
     (cond
       ((null qm) (s8d-skip (cat tag " live run") "qemu-aarch64"))
@@ -1216,8 +1016,8 @@
       (t (progn
            (bytes-write-file drv cp 420)
            (s8d-ok (cat tag " link")
-             (if a64 (s8d-a64-link mode cc "-O1" cp obj bn)
-               (append cc (list "-O1" "-no-pie" cp obj "-o" bn))))
+             (if a64 (s8d-a64-link mode cc "-O1" (list cp gr obj) bn)
+               (append cc (list "-O1" "-no-pie" cp gr obj "-o" bn))))
            (s8d-check (s/contains (s8d-ok (cat tag " live run") (if a64 (s8d-a64-run mode (str qm) bn) (list bn))) want) (cat tag " reported " want))
            0)))))
 
@@ -1226,7 +1026,7 @@
   (if (null opts) (reverse acc)
     (let* ((t1 (cat tag "_" (s/replace-all tgt "-" "_") (car opts)))
            (sp (cat td "/" t1 ".aln")) (obj (cat td "/" t1 ".o"))
-           (cp (cat td "/" t1 ".c")) (bn (cat td "/" t1 ".exe")))
+           (cp (cat td "/" t1 ".s")) (bn (cat td "/" t1 ".exe")))
       (s8d-valid-tuples td tag tgt (cdr opts) (cons (list t1 (car opts) sp obj cp bn) acc)))))
 
 ;; Write src to every sp.
@@ -1247,14 +1047,14 @@
                       (s8d-compile-argv alien (append (list "--target" tgt "--allow-fp-simd" "--allow-static-mut" opt "--verify-ir" "--out-obj" obj) flags) sp))))
       (s8d-valid-compile-jobs alien tgt flags (cdr tups) (cons job acc)))))
 
-;; Link jobs for valid tuples, where `mode` picks the AArch64 glibc route.
-(def- s8d-valid-link-jobs ((tups (list any)) (a64 bool) (cc (list str)) (mode str) (acc (list any))) -> (list any) (!fs-ro !exec)
+;; Link jobs for valid tuples, where `mode` picks the AArch64 link route.
+(def- s8d-valid-link-jobs ((tups (list any)) (a64 bool) (cc (list str)) (mode str) (gr str) (acc (list any))) -> (list any) (!fs-ro !exec)
   (if (null tups) (reverse acc)
     (let* ((tup (car tups)) (t1 (nth 0 tup)) (obj (nth 3 tup)) (cp (nth 4 tup)) (bn (nth 5 tup))
-           (argv (if a64 (s8d-a64-link mode cc "-O1" cp obj bn)
-                     (append cc (list "-O1" "-no-pie" cp obj "-o" bn))))
+           (argv (if a64 (s8d-a64-link mode cc "-O1" (list cp gr obj) bn)
+                     (append cc (list "-O1" "-no-pie" cp gr obj "-o" bn))))
            (job (list (cat t1 " link") argv)))
-      (s8d-valid-link-jobs (cdr tups) a64 cc mode (cons job acc)))))
+      (s8d-valid-link-jobs (cdr tups) a64 cc mode gr (cons job acc)))))
 
 ;; Run jobs for valid tuples.
 (def- s8d-valid-run-jobs ((tups (list any)) (a64 bool) (qm str) (mode str) (acc (list any))) -> (list any) (!fs-ro !exec !try)
@@ -1278,33 +1078,49 @@
              (s8d-valid-check-loop (cdr tups) (cdr crs) (cdr lrs) (cdr rrs) want)))))
 
 ;; SKIP variant: per tup check compile then live (prints SKIP, spawns nothing).
-(def- s8d-valid-skip-loop ((td str) (tups (list any)) (crs (list any)) (a64 bool) (drv str) (want str)) -> i64 (!io !fs !exec !try)
+(def- s8d-valid-skip-loop ((td str) (tups (list any)) (crs (list any)) (a64 bool) (drv str) (gr str) (want str)) -> i64 (!io !fs !exec !try)
   (if (null tups) 0
     (progn (s8d-check-ok-res (cat "valid programs " (nth 0 (car tups)) " compile + --verify-ir") (car crs))
-           (fx+ (s8d-live td (nth 0 (car tups)) a64 drv (nth 3 (car tups)) want)
-                (s8d-valid-skip-loop td (cdr tups) (cdr crs) a64 drv want)))))
+           (fx+ (s8d-live td (nth 0 (car tups)) a64 drv gr (nth 3 (car tups)) want)
+                (s8d-valid-skip-loop td (cdr tups) (cdr crs) a64 drv gr want)))))
+
+;; Planted guard faults for the -O2 build of one valid program. The other
+;; levels run the same driver and guards, so one level proves the guards
+;; are called and that each guarded register or control word can be lost.
+(def- s8d-valid-faults ((td str) (tups (list any)) (a64 bool) (cc (list str)) (mode str) (qm str) (specs (list (list str))))
+  -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tup (nth 1 tups)) (t1 (nth 0 tup)) (obj (nth 3 tup)) (cp (nth 4 tup)))
+    (s8d-faults (cat t1 " guards trap on every lost callee-saved register"
+                     (if a64 ", d8..d15, the stack pointer and FPCR where kept" ", the stack pointer and MXCSR where kept"))
+      (if a64 "aarch64" "x86-64") specs
+      (if a64 (s8d-a64-link mode cc "-O1" (list cp "{guards}" obj) "{exe}")
+        (append cc (list "-O1" "-no-pie" cp "{guards}" obj "-o" "{exe}")))
+      (if a64 (s8d-a64-run mode (str qm) "{exe}") nil) td)))
 
 ;; Compile, verify and run one valid-program source at every optimization level.
-(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (specs (list (list str))) (want str) (opts (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((tups (s8d-valid-tuples td tag tgt opts nil))
          (a64 (s/contains tgt "aarch64"))
          (mode (if a64 (s8d-a64-mode) "native"))
-         (cc (if a64 (s8d-a64-cc mode) (s8d-native-gcc)))
-         (qm (if a64 (sh/which "qemu-aarch64") "native")))
+         (cc (if a64 (s8d-a64-cc mode) (s8d-native-cc)))
+         (qm (if a64 (sh/which "qemu-aarch64") "native"))
+         (gr (g/write-guards (if a64 "aarch64" "x86-64") specs (cat td "/" tag "_" (s/replace-all tgt "-" "_") "_guards.s"))))
     (progn (s8d-valid-write-srcs tups src)
            (let ((crs (s8d-collect (s8d-valid-compile-jobs alien tgt flags tups nil))))
              (if (or (null cc) (null qm) (and a64 (equal mode "")))
-               (s8d-valid-skip-loop td tups crs a64 drv want)
+               (s8d-valid-skip-loop td tups crs a64 drv gr want)
                (progn (s8d-valid-write-drvs tups drv)
-                      (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc mode nil)))
+                      (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc mode gr nil)))
                              (rrs (s8d-collect (s8d-valid-run-jobs tups a64 qm mode nil))))
                         (s8d-valid-check-loop tups crs lrs rrs want)
+                        (s8d-valid-faults td tups a64 cc mode qm specs)
                         0)))))))
 
 (def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (s8d-valid-opts alien td "fpenv" tgt (s8d-ok-fpenv-src) flags (s8d-ok-fpenv-drv) "FPENV_VALID_OK 30" (list "-O1" "-O2" "-Os")))
+  (s8d-valid-opts alien td "fpenv" tgt (s8d-ok-fpenv-src) flags (fv/fpenv-valid-host (s/contains tgt "aarch64"))
+    (fv/fpenv-valid-guards) "FPENV_VALID_OK 30" (list "-O1" "-O2" "-Os")))
 
-;; The `n`-byte transfer image that the C driver's `image` builds, for embedding as a read-only blob.
+;; The `n`-byte transfer image that the assembly driver's image builder makes, for embedding as a read-only blob.
 (def- s8d-image ((x64 bool) (n i64) (i i64) (acc (list str))) -> str
   (if (fx>= i n) (bytes-concat (reverse acc))
     (let ((ro (if x64 160 0)) (rn (if x64 256 512)))
@@ -1319,7 +1135,9 @@
     (if local (bytes-write-file (s8d-image (s/contains tgt "x86") (if (equal n "512") 512 528) 0 nil) bp 420) nil)
     (s8d-valid-opts alien td tag tgt (s8d-ok-xfer-src (at forms 0) (at forms 1) (at forms 2) n (at forms 4) probe local)
       (if local (list "--allow-priv-isa" "--embed-blob" (cat "img2=" bp)) (list "--allow-priv-isa"))
-      (s8d-ok-xfer-drv n probe local) (if local "XFER_VALID_OK 15" "XFER_VALID_OK 12") (list "-O1" "-O2" "-Os"))))
+      (fv/xfer-valid-host (s/contains tgt "aarch64") n probe local)
+      (fv/xfer-valid-guards (s/contains tgt "aarch64") probe local)
+      (if local "XFER_VALID_OK 15" "XFER_VALID_OK 12") (list "-O1" "-O2" "-Os"))))
 
 ;; Every valid program must compile, verify and compute the right result on both architectures.
 (def- s8d-test-valid ((alien str) (td str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -1911,8 +1729,82 @@
       (s8d-check (equal (s8d-leaf-sig o "a64_restore") want) "its signature still names the transfer convention")
       (s8d-export-sigs alien td rs want (cdr cs)))))
 
+;; The exact header the exporter must emit, with comments gone and spacing
+;; normalized. Nothing may sit before, between or after these lines.
+(def- s8d-header-want () -> str
+  "#ifndef ALIEN_S_XM_A_H_H
+#define ALIEN_S_XM_A_H_H
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __cplusplus
+extern \"C\" {
+#endif
+extern const uint8_t a64_restore[];
+int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);
+#ifdef __cplusplus
+}
+#endif
+#endif")
+
+;; Header-contract faults, as (label old new). Each must turn the exact check
+;; red: a callable transfer leaf is the semantic one, and the rest cover the
+;; text a declaration parser wouldn't see plus the raw-byte rules that stop a
+;; splice, a trigraph or a control byte rewriting the header in phase 1 or 2.
+(def- s8d-header-mutants () -> (list (list str))
+  (list (list "transfer leaf declared callable" "extern const uint8_t a64_restore[];"
+              "int64_t a64_restore(const uint8_t *b_base, int64_t b_len);")
+        (list "wrapper dropped" "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);\n" "")
+        (list "extra declaration" "int64_t a64_wrap" "int64_t extra(void);\nint64_t a64_wrap")
+        (list "pragma pack" "#include <stddef.h>" "#include <stddef.h>\n#pragma pack(push, 1)")
+        (list "wrapper length unsigned" "int64_t b_len" "uint64_t b_len")
+        (list "line splice" "#define ALIEN_S_XM_A_H_H" (cat "#define ALIEN_S_XM_A_H_H " (bytes-byte 92)))
+        (list "trigraph opener" "#define ALIEN_S_XM_A_H_H" "#define ALIEN_S_XM_A_H_H ??/")
+        (list "carriage return" "#define ALIEN_S_XM_A_H_H" (cat "#define ALIEN_S_XM_A_H_H" (bytes-byte 13)))
+        (list "non-ASCII byte" "#define ALIEN_S_XM_A_H_H" (cat "#define ALIEN_S_XM_A_H_H " (bytes-byte 200)))
+        (list "unterminated comment" "int64_t a64_wrap" "/* open\nint64_t a64_wrap")
+        (list "multi-line comment hiding a pragma" "int64_t a64_wrap"
+              "/* first\n#pragma pack(push, 1)\nlast */ int64_t extra(void);\nint64_t a64_wrap")))
+
+;; Every planted header fault must fail, and its source must really be there.
+(def- s8d-header-mutant-loop ((h str) (cases (list (list str)))) -> bool !io
+  (if (null cases) t
+    (let ((case (car cases)))
+      (s8d-check (s/contains h (nth 1 case)) (cat "header mutant source present: " (car case)))
+      (s8d-check (not (hdr/header-ok (s/replace-all h (nth 1 case) (nth 2 case)) (s8d-header-want)))
+                 (cat "header mutant turns red: " (car case)))
+      (s8d-header-mutant-loop h (cdr cases)))))
+
+;; The emitted header itself, with no C source beside it. Pure Alien requires
+;; exact equality first, then the AArch64 compiler compiles the header as
+;; freestanding C99 and C11 and shows its own -E -dD view, where the guard
+;; macro and both declarations have to be the ones a caller really gets.
+(def- s8d-test-header ((td str) (hdr str) (hcc (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((h (read-file hdr)))
+    (s8d-check (s/contains h "extern const uint8_t a64_restore[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */") "C header marks the transfer leaf as not callable")
+    (s8d-check (s/contains h "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);") "C header declares the wrapper as a function")
+    (s8d-check (hdr/header-ok h (s8d-header-want)) "C header equals the exact expected header, comments and spacing aside")
+    (s8d-check (hdr/header-ok (s/replace-all h "int64_t a64_wrap" "/* first\nsecond\nlast */ int64_t a64_wrap") (s8d-header-want))
+               "a multi-line comment becomes one space and changes nothing else")
+    (s8d-header-mutant-loop h (s8d-header-mutants))
+    (if (null hcc)
+      (progn (s8d-skip "emitted header target compile" "clang or aarch64-linux-gnu-gcc") t)
+      (progn
+        (s8d-check (hdr/syntax-ok hcc (list "-std=c99") hdr) "C header compiles as freestanding C99 with the AArch64 compiler")
+        (s8d-check (hdr/syntax-ok hcc (list "-std=c11") hdr) "C header compiles as freestanding C11 with the AArch64 compiler")
+        (let ((pp (hdr/preprocess hcc (list "-std=c11") hdr)))
+          (s8d-check (and (s/contains pp "#define ALIEN_S_XM_A_H_H")
+                          (s/contains pp "extern const uint8_t a64_restore[];")
+                          (s/contains pp "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);")
+                          (not (s/contains pp "a64_restore(")))
+                     "C header -E -dD shows the guard macro and only the wrapper callable"))
+        (let ((bad (cat td "/xm_a_bad.h")))
+          (bytes-write-file (s/replace-all h "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);"
+                                           "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len) @@@;") bad 420)
+          (s8d-check (not (hdr/syntax-ok hcc (list "-std=c11") bad)) "header junk mutant turns red in the target compiler too"))
+        t))))
+
 ;; Another AArch64 module cannot import a transfer leaf as an ordinary function: `d8..d15` would be lost silently.
-(def- s8d-test-a64-import ((alien str) (td str)) -> bool (!io !fs !exec)
+(def- s8d-test-a64-import ((alien str) (td str) (hcc (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((a (cat td "/xm_a.aln")) (ao (cat td "/xm_a.o")) (hdr (cat td "/xm_a.h")) (sv (cat td "/xm_s.aln"))
          (rs "(def a64_restore ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))\n"))
     (bytes-write-file (cat rs "(def a64_wrap ((b (slice u8))) -> i64 (return (call-leaf a64_restore b)))\n") a 420)
@@ -1926,9 +1818,7 @@
       (if (null ld) (s8d-skip "cross-module transfer leaf link" "ld.lld")
         (progn (s8d-fail "linking an ordinary import of a transfer leaf fails" "undefined symbol: xa_leafsig_a64_restore_" (cons (str ld) (funcall args "a64_restore")))
                (s8d-ok "linking an import of its wrapper succeeds" (cons (str ld) (funcall args "a64_wrap"))))))
-    (let ((h (read-file hdr)))
-      (s8d-check (s/contains h "extern const uint8_t a64_restore[]; /* FPU state transfer (overwrites d8..d15; do not call from C) */") "C header marks the transfer leaf as not callable")
-      (s8d-check (s/contains h "int64_t a64_wrap(const uint8_t *b_base, int64_t b_len);") "C header declares the wrapper as a function"))
+    (s8d-test-header td hdr hcc)
     ;; A leaf that only saves changes no FP register, so its callers need neither the flag nor the d8..d15 spill.
     (bytes-write-file (cat "(def a64_save ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
                            "(def ws ((b (slice u8 mut))) -> i64 (return (call-leaf a64_save b)))\n") sv 420)
@@ -2024,13 +1914,14 @@
   (let* ((alien (s8d-bin "ALIEN_BIN" "build/alien"))
          (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
          (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
-         (cc (s8d-native-gcc))
+         (cc (s8d-native-cc))
          (od (sh/which "objdump"))
          (aod (sh/which "aarch64-linux-gnu-objdump"))
          (mode (s8d-a64-mode))
          (cl (s8d-a64-cc mode))
          (qm (sh/which "qemu-aarch64"))
          (ld (sh/which "ld.lld"))
+         (hcc (s8d-header-cc))
          (td (sh/mktemp-dir "alien-s-s3-fpu-state"))
          (res (xa-try (lambda ()
                         (s8d-test-hung-refusal)
@@ -2039,7 +1930,7 @@
                         (s8d-test-fp-env alien irv td)
                         (s8d-test-edits alien irv td)
                         (s8d-test-compiler-audit (s8d-bin "ALIEN_COMPILER_BIN" "build/alien-compiler"))
-                        (s8d-test-a64-import alien td)
+                        (s8d-test-a64-import alien td hcc)
                         (let ((s-valid (s8d-test-valid alien td)))
                           (s8d-test-negatives alien lean td)
                           s-valid)))))
@@ -2056,7 +1947,7 @@
                                                     (fx+ (if (null aod) 1 0)
                                                          (fx+ (if (null ld) 1 0)
                                                               (fx+ (if (sh/exec-p lean) 0 1)
-                                                                   (at res 1)))))))))))))
+                                                                   (fx+ (if (null hcc) 1 0) (at res 1))))))))))))))
         (print (if (fx= sk 0)
                  "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED! (0 skips)"
                  (cat "ALL S3-8D FPU STATE & FP-ENV TESTS PASSED! (" (str sk) " skips)")))
