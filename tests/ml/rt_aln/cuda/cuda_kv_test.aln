@@ -939,6 +939,10 @@
 (def- check (ctx name ok) (!io !dyn !ffi !actors)
   (if ok t (progn (print (cat "FAIL " name)) (ask ctx "test-set" (list "failed" t)) nil)))
 
+;; A value check names its own assertion and shows both values when they differ.
+(def- check-eq (ctx name got want) (!io !dyn !ffi !actors)
+  (if (equal got want) t (check ctx (cat name ", got " (format-sexp got) ", want " (format-sexp want)) nil)))
+
 ;; Dispatch and check success.
 (def- ok! (ctx verb args) (!io !dyn !ffi !actors)
   (let ((r (k/cuda-kv-try-dispatch ctx verb args)))
@@ -2247,7 +2251,10 @@
          (and (= (c/mulok 3 4 5) 60) (= (c/mulok -3 -4) -1) (= (c/mulok -3 4) -1)
               (= (c/mulok 0 -1) -1) (= (c/mulok 3037000500 3037000500) -1)
               (= (c/mulok 4294967296 2147483647) 9223372032559808512)
-              (= (c/mulok 4294967296 2147483648) -1))))
+              (= (c/mulok 4294967296 2147483648) -1)))
+  ;; The largest signed 64-bit size itself fits; only a product above it fails.
+  (check-eq main "mulok i64 maximum" (c/mulok 9223372036854775807 1) 9223372036854775807)
+  (check-eq main "mulok above i64 maximum" (c/mulok 9223372036854775807 2) -1))
 
 ;; Main test.
 (def xa-cli-main () (!io !dyn !ffi !actors)

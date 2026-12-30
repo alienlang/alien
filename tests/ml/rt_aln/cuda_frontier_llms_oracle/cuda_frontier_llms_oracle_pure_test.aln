@@ -218,7 +218,20 @@
        (check-eq "pp-fill zero" nil (g/pp-fill 0 2 4 t 2 4))
        (check-eq "pp-fill ok" '(2 1 0 0) (g/pp-fill 3 2 4 t 2 3))
        (check-eq "pp-handoff zero" nil (g/pp-handoff 0 8 128 4 20))
-       (check-eq "pp-rowpar refused" nil (g/pp-rowpar 1 12 8 2 t))))
+       (check-eq "pp-rowpar refused" nil (g/pp-rowpar 1 12 8 2 t))
+       ;; An empty shard still plans one split, as the C leaf clamps it; a negative K is refused.
+       (check-eq "pp-split k zero and negative" '(1 0)
+                 (list (g/pp-split 8192 0 108) (g/pp-split 8192 -128 108)))
+       ;; A verify width of 65536 fills exactly one chunk, and 65537 is refused.
+       (check-eq "pp-fill width 65536 and above" '((1 0 65535 262140) nil)
+                 (list (g/pp-fill 65536 65536 65536 t 2 65536)
+                       (g/pp-fill 65536 65537 131072 t 2 65536)))
+       ;; The rank sum grid stops at 1024 blocks however large the row count gets. Below the cap it comes from the
+       ;; unit count rounded up, so 1025 units take five blocks of 256 rather than four.
+       (check-eq "pp-rowpar grid cap" '(28672 7168 57344 14336 14336 134217728 8388608 1024)
+                 (g/pp-rowpar 8192 8192 28672 4 nil))
+       (check-eq "pp-rowpar grid below cap" '(28672 7168 57344 14336 14336 16400 1025 5)
+                 (g/pp-rowpar 1 8200 28672 4 nil))))
 
 ;; Prints the name of a finished part.
 (def- done ((name str) (fine bool)) -> bool !io

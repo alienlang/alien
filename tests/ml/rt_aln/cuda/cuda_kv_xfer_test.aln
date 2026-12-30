@@ -14,6 +14,10 @@
 (def- check ((name str) (condition bool)) -> i64
   (if condition 1 (error (cat "KVX assertion: " name))))
 
+;; A value check names its own assertion and shows both values when they differ.
+(def- check-eq ((name str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "KVX assertion: " name ", got " (format-sexp got) ", want " (format-sexp want)))))
+
 ;; The tape's expected op and reply are independent of the runtime request. The single serial
 ;; spans typed CUDA and transport requests. A missing last call also fails the scenario.
 (struct Row (domain sym) (op any) (reply b/Reply))
@@ -522,7 +526,15 @@
        (check "tokens/sequence" (= (l/token-bytes m 2 17 21) -1))
        (check "tokens/capacity" (= (l/token-bytes m 1 65 21) -1))
        (check "tokens/none" (= (l/token-bytes m 1 0 21) -1))
-       (check "tokens/vocabulary" (= (l/token-bytes m 1 17 1024) -1)))))
+       (check "tokens/vocabulary" (= (l/token-bytes m 1 17 1024) -1))
+       ;; Batch 64 is the widest commit the wire allows, and 65 is refused.
+       (check-eq "tokens/batch-64" (l/token-bytes (l/make-Shape 0 64 4 5 2 4 128 0 64 1024) 63 64 1023) 256)
+       (check-eq "tokens/batch-65" (l/token-bytes (l/make-Shape 0 65 4 5 2 4 128 0 64 1024) 0 64 0) -1)
+       ;; A capacity at the C int maximum still hashes, and one above it does not.
+       (check-eq "pipe/capacity-i32-max"
+                 (l/pipe-plan (l/make-Shape 0 1 4 5 2 4 128 0 2147483647 1024) 7 16 1 '("21"))
+                 '(17 2 1152942395783913545 (21)))
+       (check-eq "pipe/capacity-above-i32-max" (l/pipe-plan (l/make-Shape 0 1 4 5 2 4 128 0 2147483648 1024) 7 16 1 '("21")) nil))))
 
 ;; The smallest model, the layer and batch ceilings, and the ends of the wait clock and
 ;; the verb prefix. The wait rows try both the last start that can earn grace and the next one.
