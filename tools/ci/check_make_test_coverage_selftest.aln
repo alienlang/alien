@@ -1,0 +1,392 @@
+;;; tools/ci/check_make_test_coverage_selftest.aln -- Self-test of the coverage gate of `make test`.
+;;; One small repository passes. Each case edits some of its texts, and the gate must then report the stated problem, or still
+;;; pass where the change is harmless. The rules run as they are; only their inputs are made up. Most cases are ways to make a
+;;; test count as run when it may not be, and each of them must fail.
+
+(module check_make_test_coverage_selftest
+  (import str :as s)
+  (import devtools.ci_coverage :as hook)
+  (import make_test_coverage :as mc)
+  (import make_test_make :as mk)
+  (export run-self-test)
+
+  ;; Label, edits of the inputs, and part of the expected problem, or "" for a pass.
+  (type Case (tuple str (list (tuple str str str)) str))
+
+  ;; Six jobs, covering each form of command line that the gate reads.
+  (def- plan-text () -> str
+    (cat "(\"unit\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/a/x_test.aln\")\n"
+      "(\"prog\" (wave 1 width 8) (kind cmd dir \".\") \"timeout\" \"600\" \"build/alien-run\" \"--lib-dir\" \"lib\" \"--no-cache\" \"tests/a/test_p.aln\")\n"
+      "(\"lib-one\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/run_pkg_test.aln\" \"one\")\n"
+      "(\"part\" (wave 1 width 8) (kind cmd dir \".\") \"TARGET=aarch64\" \"build/alien-run\" \"tests/p/p1_test.aln\")\n"
+      "(\"runner\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/b/run_b.aln\")\n"
+      "(\"shell\" (wave 1 width 8) (kind cmd dir \".\") \"/bin/sh\" \"tests/c/c.sh\")\n"))
+
+  ;; The recipe line of test-d in the fixture's Makefile.
+  (def- d-line () -> str "\t@set -eu; build/alien-run tests/d/d_test.als\n")
+
+  ;; The recipe line of `test` that runs the plan.
+  (def- run-line () -> str
+    "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" CC=\"$(CC)\" MAKE=\"$(MAKE)\" build/alien-runner test\n")
+
+  ;; Synthetic Makefile for the self-test fixture.
+  (def- make-text () -> str
+    (cat "SCRIPT_CACHE_SH := :\nTIMEOUT_120 := timeout 120\nTOOL_PATH := /usr/bin\nX := 1\n.PHONY: all test\n.PHONY: test-d test-b\nall:\n\t@x\n"
+      "test: all $(DEP)\n\t@set -eu; build/alien-run check.aln\n" (run-line) "\ntest-d: all\n" (d-line)))
+
+  ;; Repository file list for the self-test fixture.
+  (def- files-text () -> str
+    (string-join (list "tests/run_pkg_test.aln" "tests/a/x_test.aln" "tests/a/test_p.aln" "tests/b/run_b.aln" "tests/b/b1_test.aln"
+                   "tests/c/c.sh" "tests/d/d_test.als" "tests/m/mod.aln" "tests/p/p1_test.aln" "tests/p/p2_test.aln"
+                   "tests/s/one_test.aln" "tests/u_test.aln") "\n"))
+
+  ;; The `optional` cover of the fixture's entries.
+  (def- opt () -> str "(optional \"docs/internals/make-test-coverage.md\")")
+
+  ;; A reason that is long enough, with a space in front.
+  (def- why () -> str " \"a reason that is long enough\"")
+
+  ;; Audited allowlist for the self-test fixture, pinning the variables of the fixture's Makefile.
+  (def- allow-text () -> str
+    (cat "(make-test-allowlist (version 1) (min-jobs 6) (make-pins \"" (mk/runtime-closure (mk/parse-makefile (make-text))) "\")\n"
+      "(entries\n(section \"two\" " (opt) (why) ")\n(domain \"m\" " (opt) (why) ")\n"
+      "(domain \"d\" (make \"test-d\")" (why) " \"tests/d/d_test.als\")\n"
+      "(domain \"p\" " (opt) (why) " \"tests/p/p2_test.aln\")\n"
+      "(file \"tests/b/b1_test.aln\" " (opt) (why) ")\n(file \"tests/s/one_test.aln\" " (opt) (why) ")\n"
+      "(file \"tests/u_test.aln\" (unwired \"u.md\")" (why) ")))\n"))
+
+  ;; The whole repository, each input as text.
+  (def- base () -> (map str str)
+    (map "plan" (plan-text) "all" "one\ntwo" "live" "one" "files" (files-text) "roots" "Makefile\nREADME.md\nsrc"
+      "mk" (make-text) "allow" (allow-text) "udoc" "Run tests/u_test.aln by hand."
+      "doc" "`tests/run_pkg_test.aln` two, `tests/m/`, tests/p/p2_test.aln tests/b/b1_test.aln, tests/s/one_test.aln"))
+
+  ;; The inputs of the gate from the texts `m`.
+  (def- inputs ((m (map str str))) -> mc/Inputs
+    (let ((ls (lambda ((key str)) -> (list str) (s/split-ws (get m key))))
+          (texts (map "docs/internals/make-test-coverage.md" (get m "doc") "u.md" (get m "udoc"))))
+      (map "plan" (get m "plan") "all" (ls "all") "live" (ls "live") "files" (ls "files") "roots" (ls "roots")
+        "mk" (get m "mk") "allow" (get m "allow") "load" (lambda ((p str)) (get-or texts p nil)))))
+
+  ;; True when any string in `xs` contains `x`.
+  (def- any-contains-p ((xs (list str)) (x str)) -> bool (and (pairp xs) (or (s/contains (car xs) x) (any-contains-p (cdr xs) x))))
+
+  ;; A case with one edit.
+  (def- one ((label str) (key str) (from str) (to str) (want str)) -> Case (vec label (list (vec key from to)) want))
+
+  ;; The command of the job `unit` replaced by `words`, which must leave its test file uncovered.
+  (def- job-case ((words str)) -> Case
+    (one (cat "a job of " words) "plan" "\"build/alien-run\" \"tests/a/x_test.aln\"" words "tests/a/x_test.aln: `make test` does not run it"))
+
+  ;; A `job-case` for each of `ws` between `pre` and `post`.
+  (def- job-cases ((pre str) (post str) (ws (list str))) -> (list Case)
+    (if (null ws) nil (cons (job-case (cat pre (car ws) post)) (job-cases pre post (cdr ws)))))
+
+  ;; Commands that only name, list, compile, narrow or hide the test file.
+  (def- executor-cases () -> (list Case)
+    (let ((f "\"tests/a/x_test.aln\""))
+      (append
+        (job-cases "" (cat " " f)
+          (list "\"echo\"" "\"true\"" "\"stat\"" "\"printf\"" "\"build/tool\"" "\"build/alien-fmt\" \"--check\""
+            "\"build/alien-run\" \"tests/a/other.aln\"" "\"build/alien-run\" \"--list\"" "\"build/alien-run\" \"--help\""
+            "\"build/alien-run\" \"--check-only\"" "\"build/alien-run\" \"--filter\" \"y\"" "\"SKIP=1\" \"build/alien-run\""
+            "\"ALIEN_TEST_VERIFIED=1\" \"build/alien-run\"" "\"ALIEN_TEST_SKIP=1\" \"build/alien-run\""
+            "\"env\" \"-i\" \"build/alien-run\"" "\"timeout\" \"0\" \"build/alien-run\""
+            "\"timeout\" \"--preserve-status\" \"5\" \"build/alien-run\"" "\"/bin/sh\" \"-c\" \"build/alien-run\""
+            "\"build/alien-run\" \"tools/sh/run-parallel\"" "\"/tmp/build/alien-run\"" "\"build/alien\" \"--file\""
+            "\"build/alien\" \"--run\" \"main\" \"--file\""))
+        (job-cases (cat "\"build/alien-run\" " f " ") ""
+          (list "\"--list\"" "\"case1\"" "\"--filter\" \"x\"" "\"tests/a/test_p.aln\"" "\"--apple\"" "\"--require-live-a64\"")))))
+
+  ;; The one job that gets a flag where the runner finds qemu-aarch64, and the job's file.
+  (def- a64-path () -> str "tests/multi_target/freestanding/alienos_target_test.aln")
+
+  ;; A case that adds that job with `tail` behind its file.
+  (def- a64-case ((label str) (tail str) (want str)) -> Case
+    (vec label (list (vec "files" "tests/u_test.aln" (cat "tests/u_test.aln\n" (a64-path)))
+                 (vec "plan" "(\"shell\"" (cat "(\"a64\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"" (a64-path) "\"" tail ")\n(\"shell\"")))
+      want))
+
+  ;; The kind and folder of a job, and the flag of a host with qemu-aarch64.
+  (def- kind-cases () -> (list Case) !dyn
+    (let* ((at-unit (lambda ((label str) (to str) (want str)) -> Case
+                      (one label "plan" "(kind cmd dir \".\") \"build/alien-run\" \"tests/a/x_test.aln\"" (cat to " \"build/alien-run\" \"tests/a/x_test.aln\"") want)))
+           (lost "tests/a/x_test.aln: `make test` does not run it")
+           (section (lambda ((label str) (to str)) -> Case
+                      (one label "plan" "(kind cmd dir \".\") \"build/alien-run\" \"tests/run_pkg_test.aln\"" (cat to " \"build/alien-run\" \"tests/run_pkg_test.aln\"")
+                        "does not run tests/run_pkg_test.aln in the checkout"))))
+      (list
+        (a64-case "a host without qemu-aarch64" "" "")
+        (a64-case "a host with qemu-aarch64" " \"--require-live-a64\"" "")
+        (a64-case "another flag on that job" " \"--no-live\"" "alienos_target_test.aln: `make test` does not run it")
+        (a64-case "the flag twice" " \"--require-live-a64\" \"--require-live-a64\"" "alienos_target_test.aln: `make test` does not run it")
+        (funcall at-unit "a job that owns a temp root" "(kind owned dir \".\")" "")
+        (funcall at-unit "a job with a temp folder behind its command" "(kind temp-cmd dir \".\")" "")
+        (funcall at-unit "a job of a check inside the runner" "(kind dup-defs dir \".\")" lost)
+        (funcall at-unit "a job in another folder" "(kind cmd dir \"tests\")" lost)
+        (funcall at-unit "a job line without its kind" "" "a line that is no job")
+        (funcall section "a section job with a temp folder" "(kind temp-cmd dir \".\")")
+        (funcall section "a section job in another folder" "(kind cmd dir \"tests\")"))))
+
+  ;; Changes to the job plan.
+  (def- plan-cases () -> (list Case)
+    (let ((unit "(\"unit\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/a/x_test.aln\")\n") (two "\"tests/run_pkg_test.aln\" \"one\""))
+      (list
+        (one "the small repository" "roots" "src" "src" "")
+        (one "safe flags, variables and a time limit" "plan" "\"build/alien-run\" \"tests/a/x_test.aln\""
+          "\"env\" \"TARGET=x\" \"--unset=ALIEN_TEST_JOBS\" \"timeout\" \"-k\" \"5\" \"10m\" \"build/alien-run\" \"--caps\" \"none\" \"-O1\" \"./tests/a/x_test.aln\"" "")
+        (one "a deleted job of a test file" "plan" unit "" "tests/a/x_test.aln: `make test` does not run it")
+        (one "a deleted job of a tool" "plan" "(\"shell\" (wave 1 width 8) (kind cmd dir \".\") \"/bin/sh\" \"tests/c/c.sh\")\n" "" "has 5 jobs, but min-jobs is 6")
+        (one "a newly covered file still listed" "plan" unit (cat unit "(\"more\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/p/p2_test.aln\")\n") "file tests/p/p2_test.aln: `make test` runs the file already")
+        (one "an empty plan" "plan" (plan-text) "\n" "list-jobs printed no job")
+        (one "a line that is no job" "plan" unit (cat unit "ready\n") "a line that is no job: ready")
+        (one "a job with variables and no command" "plan" unit (cat unit "(\"x\" (wave 1 width 8) (kind cmd dir \".\") \"TARGET=aarch64\")\n") "a line that is no job")
+        (one "two jobs with one label" "plan" "\"prog\"" "\"unit\"" "two jobs with the label unit")
+        (one "a job whose script is gone" "files" "tests/c/c.sh\n" "" "job shell runs tests/c/c.sh, which does not exist")
+        (one "a section job behind a variable that may skip" "plan" "\"build/alien-run\" \"tests/run_pkg_test.aln\"" "\"SKIP=1\" \"build/alien-run\" \"tests/run_pkg_test.aln\""
+          "tests/run_pkg_test.aln: `make test` does not run it")
+        (one "a section job with a flag" "plan" two "\"tests/run_pkg_test.aln\" \"--list-sections\" \"one\"" "must hand plain section names")
+        (one "a section job without a section" "plan" two "\"tests/run_pkg_test.aln\"" "must hand plain section names")
+        (one "a new test file" "files" "tests/a/test_p.aln" "tests/a/test_p.aln\ntests/a/new_test.aln" "tests/a/new_test.aln: `make test` does not run it")
+        (one "a new test_ prefix file" "files" "tests/a/test_p.aln" "tests/a/test_p.aln\ntests/a/test_new.als" "tests/a/test_new.als: `make test` does not run it")
+        (one "a new module beside tests" "files" "tests/a/test_p.aln" "tests/a/test_p.aln\ntests/a/util.aln" "")
+        (one "a new domain without a test file" "files" "tests/a/test_p.aln" "tests/a/test_p.aln\ntests/n/mod.aln" "tests/n/: no job of `make test` uses it")
+        (one "a section that no job selects" "all" "two" "two\nthree" "section three of tests/run_pkg_test.aln: no job of `make test` selects it")
+        (one "a runner job does not cover the files it may run" "allow" (cat "(file \"tests/b/b1_test.aln\" " (opt) (why) ")") ""
+          "tests/b/b1_test.aln: `make test` does not run it"))))
+
+  ;; Changes to the allowlist and its documents.
+  (def- entry-cases () -> (list Case)
+    (let* ((b1 (cat "(file \"tests/b/b1_test.aln\" " (opt)))
+           (with-b (vec "mk" "\ntest-d: all\n" "\ntest-b: all\n\t@build/alien-run tests/b/b1_test.aln\ntest-d: all\n")))
+      (list
+        (vec "an optional file that a target proves" (list with-b) "file tests/b/b1_test.aln: make test-b proves it")
+        (vec "an unwired file that a target proves"
+          (list with-b (vec "allow" b1 "(file \"tests/b/b1_test.aln\" (unwired \"u.md\")")) "file tests/b/b1_test.aln: make test-b proves it")
+        (vec "a file listed with the target that proves it"
+          (list with-b (vec "allow" b1 "(file \"tests/b/b1_test.aln\" (make \"test-b\")") (vec "doc" "tests/b/b1_test.aln," "")) "")
+        (one "an optional entry with another document" "allow" b1 "(file \"tests/b/b1_test.aln\" (optional \"u.md\")" "needs (make TARGET...)")
+        (one "a job cover" "allow" b1 "(file \"tests/b/b1_test.aln\" (job \"runner\")" "needs (make TARGET...)")
+        (one "a CI cover" "allow" "(make \"test-d\")" "(ci \"mt\")" "needs (make TARGET...)")
+        (one "a section cover" "allow" b1 "(file \"tests/b/b1_test.aln\" (section \"one\")" "needs (make TARGET...)")
+        (one "a target for a whole section" "allow" (cat "(section \"two\" " (opt)) "(section \"two\" (make \"test-d\")" "cannot use (make ...)")
+        (one "an optional file that the document does not name" "doc" "tests/b/b1_test.aln," "" "does not name tests/b/b1_test.aln")
+        (one "a document that names another file" "doc" "two," "two, tests/z_test.aln," "does not list as optional: tests/z_test.aln")
+        (one "an unwired document without the file" "udoc" "tests/u_test.aln" "it" "u.md does not name tests/u_test.aln")
+        (one "a document that does not exist" "allow" "\"u.md\"" "\"v.md\"" "v.md does not exist")
+        (one "a stale section entry" "live" "one" "one\ntwo" "section two: a job selects the section already")
+        (one "an entry for a lost section" "all" "one\ntwo" "one" "section two: there is no such section")
+        (one "a file entry for a lost file" "files" "tests/d/d_test.als\n" "" "file tests/d/d_test.als: there is no such file")
+        (one "a domain entry for a lost folder" "files" "tests/m/mod.aln\n" "" "domain m: tests/m/ has no Alien file")
+        (one "a fixture domain entry for a domain with tests" "files" "tests/m/mod.aln" "tests/m/mod.aln\ntests/m/m_test.aln" "domain m: tests/m/ has test files")
+        (one "a target that does not exist" "allow" "(make \"test-d\")" "(make \"test-e\")" "domain d: the Makefile has no target test-e")
+        (one "a list that does not parse" "allow" "(version 1)" "(version 1" "does not parse")
+        (one "a floor that nobody lowered" "allow" "(min-jobs 6)" "(min-jobs 7)" "has 6 jobs, but min-jobs is 7"))))
+
+  ;; The message for a changed variable that a proof relies on.
+  (def- pin-msg () -> str "a variable that the run of `make test` expands or exports, or one with a fixed reading, changed")
+
+  ;; Changes to the Makefile rule of `test`, the root and the pinned variables.
+  (def- make-cases () -> (list Case)
+    (let* ((run (run-line)) (head "test: all $(DEP)\n") (def "SCRIPT_CACHE_SH := :\n") (top "X := 1\n"))
+      (list
+        (one "GNUmakefile" "roots" "src" "src\nGNUmakefile" "GNUmakefile in the repository root")
+        (one "makefile" "roots" "src" "src\nmakefile" "makefile in the repository root")
+        (one "a renamed rule" "mk" head "test2: all $(DEP)\n" "expected one rule, found 0")
+        (one "a second rule" "mk" "test-d: all\n" "test: all\n\t@:\ntest-d: all\n" "expected one rule, found 2")
+        (one "a rule in a conditional" "mk" head (cat "ifdef CI\n" head) "a conditional surrounds")
+        (one "no run of the plan" "mk" run "" "the recipe must have this line once")
+        (one "a hidden failure" "mk" "build/alien-runner test\n" "build/alien-runner test || true\n" "could end or repeat the run")
+        (one "not phony" "mk" ".PHONY: all test\n" ".PHONY: all\n" "must be in .PHONY once")
+        (one "another shell" "mk" top "SHELL := /bin/true\n" "`SHELL := /bin/true` changes the rule")
+        (one "an included file" "mk" top "-include more.mk\n" "`-include more.mk` changes the rule")
+        (one "the cache setup changed" "mk" def "SCRIPT_CACHE_SH := exit 0\n" (pin-msg))
+        (one "the time limit redefined" "mk" top "TIMEOUT_120 := true\nX := 1\n" (pin-msg))
+        (one "the tool path redefined" "mk" top "TOOL_PATH := /tmp\nX := 1\n" (pin-msg))
+        (one "an exported skip variable" "mk" top "export ALIEN_TEST_VERIFIED := 1\nX := 1\n" (pin-msg))
+        (one "a rule from eval" "mk" top "X := 1\n$(eval test: ; @true)\n" "can define rules and variables")
+        (one "shell output in the cache setup" "mk" def "SCRIPT_CACHE_SH := $(shell cat setup)\n" "or `!=`")
+        (one "shell output in braces" "mk" def "SCRIPT_CACHE_SH := ${shell cat setup}\n" "or `!=`")
+        (one "a shell assignment" "mk" def "SCRIPT_CACHE_SH != cat setup\n" "or `!=`")
+        (one "a computed variable name" "mk" top "Y := _SH\nSCRIPT_CACHE$(Y) := exit 0\nX := 1\n" "assigns a computed name"))))
+
+  ;; For each recipe line of `ls`, a case whose test-d runs it and then gives `want`.
+  (def- line-cases ((want str) (ls (list str))) -> (list Case)
+    (if (null ls) nil (cons (one (car ls) "mk" (d-line) (cat "\t@" (car ls) "\n") want) (line-cases want (cdr ls)))))
+
+  ;; Recipe lines in front of which this gate proves nothing.
+  (def- shell-cases () -> (list Case) !dyn
+    (let* ((c "build/alien-run tests/d/d_test.als") (e (lambda ((pre str)) -> str (cat "set -eu; " pre c))))
+      (append
+        (line-cases "test-d runs none of the listed files"
+          (list (cat (funcall e "") " || true") (cat (funcall e "") " | tee out.txt") (cat (funcall e "") " | cat") (cat (funcall e "") " &")
+            (cat "set -eu; if " c "; then :; fi") (cat c "; true") (cat c " || false || true") (cat "set -eu; true || " c " && true")
+            (funcall e "! ") (cat (funcall e "! (") ")") (cat (funcall e "{ ") "; } || true") (cat (funcall e "( set +e; ") "; true )")
+            (funcall e "set +e; ") (funcall e "set +o errexit; ") (funcall e "exit 0; ") (funcall e "cd tests; ")
+            (cat (funcall e "if false; then ") "; fi") (cat (funcall e "while false; do ") "; done")
+            (cat (funcall e "for f in a; do ") "; done") (cat (funcall e "case $$X in x) ") ";; esac") (funcall e "false && ")
+            (funcall e "trap 'exit 0' EXIT; ") (funcall e "ALIEN_TEST_SKIP=1 ") (funcall e "SKIP=1 ") (funcall e "export SKIP=1; ")
+            (funcall e "export ALIEN_TEST_SKIP=1; ") (funcall e "F=a; ") (funcall e "echo ") (cat "set -eu; echo x # " c)
+            (cat "set -eu; export x=$$(" c "); true") (cat "set -eu; x=`" c "`") (cat (funcall e "") " &>/dev/null")
+            (cat (funcall e "") " </dev/null") (cat (funcall e "") " --list") (cat "set -eu; build/alien --file tests/d/d_test.als --run main")
+            "set -eu; printf '%s\\n' d_test >/dev/null | xargs -I {} build/alien-run tests/d/{}.als"
+            "set -eu; printf '%s\\n' d_test | xargs -I {} build/alien-run tests/d/{}.als </dev/null"
+            "set -eu; N='a b'; for f in \"$$N\"; do build/alien-run tests/d/d_test.als; done"))
+        (line-cases ""
+          (list (cat c " || exit 1") (cat (funcall e "") "; true") (cat (funcall e "") " 2>&1 >tests/tmp.log")
+            (funcall e "timeout -k 5 60 ") (cat c " || { echo no >&2; exit 1; }") (funcall e "export PATH=\"$$PWD/build:$$PATH\"; ")
+            (funcall e "trap 'rm -rf \"$$d\"' EXIT; ") (funcall e "command -v lean >/dev/null 2>&1 || { echo no >&2; exit 1; }; "))))))
+
+  ;; Makefile text that does not prove that make runs the recipe of test-d as read.
+  (def- make-proof-cases () -> (list Case) !dyn
+    (let* ((rule (cat "test-d: all\n" (d-line))) (want "domain d: the target test-d cannot be proven: ")
+           (same (lambda ((label str) (to str) (msg str)) -> Case (one label "mk" rule to (cat want msg))))
+           (with (lambda ((label str) (to str) (msg str)) -> Case (one label "mk" "X := 1\n" (cat to "X := 1\n") (cat want msg)))))
+      (list
+        (funcall same "a later recipe" (cat rule "test-d:\n\t@true\n") "it has more than one recipe")
+        (funcall same "a later recipe behind a define with a comment" (cat rule "define D\nx\nendef # end\ntest-d:\n\t@true\n") "it has more than one recipe")
+        (funcall same "a later recipe behind a nested define" (cat rule "define D\ndefine E\nendef\nendef\ntest-d:\n\t@true\n") "it has more than one recipe")
+        (funcall same "a double-colon rule" (cat "test-d:: all\n" (d-line)) "it has a double-colon rule")
+        (funcall with "a target-specific variable" "test-d: X := 2\n" "it has target-specific variables")
+        (funcall with "a shell of the file" "SHELL := /bin/true\n" "the Makefile sets SHELL")
+        (funcall with "ignored errors" ".IGNORE:\n" "the Makefile has .IGNORE")
+        (one "a target that is not phony" "mk" ".PHONY: test-d test-b\n" "" (cat want "it is not listed in .PHONY"))
+        (one "a shell in the recipe" "mk" (d-line) "\t@set -eu; build/alien-run tests/d/d_test.als $(shell cat x)\n" "runs a shell while make reads it")
+        (one "a shell in braces in the recipe" "mk" (d-line) "\t@set -eu; build/alien-run tests/d/d_test.als ${shell cat x}\n" "runs a shell while make reads it")
+        (one "a ?= program" "mk" (d-line) "\t@$(RUN) tests/d/d_test.als\nRUN ?= build/alien-run\n" "test-d runs none of the listed files")
+        (one "a ?= argument" "mk" (d-line) "\t@build/alien-run tests/d/d_test.als $(ARGS)\nARGS ?=\n" "test-d runs none of the listed files")
+        (one "an unassigned variable" "mk" (d-line) "\t@build/alien-run tests/d/d_test.als $(EXTRA)\n" "test-d runs none of the listed files")
+        (one "a recipe under ifdef" "mk" (d-line) (cat "ifdef NEVER\n" (d-line) "endif\n") "test-d runs none of the listed files")
+        (one "a recipe under an empty default" "mk" (d-line) (cat "ifndef FOO\n" (d-line) "endif\nFOO ?=\n") "test-d runs none of the listed files")
+        (one "a failure that make ignores" "mk" (d-line) "\t-build/alien-run tests/d/d_test.als\n" "test-d runs none of the listed files")
+        (one "a run by a prerequisite" "mk" rule (cat "test-d: test-b\n.PHONY: test-b\ntest-b: all\n" (d-line)) ""))))
+
+  ;; A case whose test-d has the recipe `to` in place of its line, and then must not count.
+  (def- bad-recipe ((label str) (to str)) -> Case (one label "mk" (d-line) to "test-d runs none of the listed files"))
+
+  ;; What make expands while it reads the file sees only the assignments above.
+  (def- order-cases () -> (list Case) !dyn
+    (let* ((run "build/alien-run tests/d/d_test.als") (rule (cat "test-d: all\n" (d-line)))
+           (deps (cat ".PHONY: test-b\ntest-b: all\n" (d-line))) (unknown "a rule has a target that this gate cannot know"))
+      (list
+        (one "a := value defined above" "mk" (d-line) (cat "\t@$(RUN)\nLATE := " run "\nRUN := $(LATE)\n") "")
+        (bad-recipe "a := value defined below" (cat "\t@$(RUN)\nRUN := $(LATE)\nLATE := " run "\n"))
+        (bad-recipe "a ::= value defined below" (cat "\t@$(RUN)\nRUN ::= $(LATE)\nLATE = " run "\n"))
+        (bad-recipe "a := value below a = in between" (cat "\t@$(RUN)\nMID = $(LATE)\nRUN := $(MID)\nLATE := " run "\n"))
+        (one "a = value defined below" "mk" (d-line) (cat "\t@$(RUN)\nRUN = $(LATE)\nLATE = " run "\n") "")
+        (one "a prerequisite defined above" "mk" rule (cat "P := test-b\ntest-d: $(P)\n" deps) "")
+        (one "a prerequisite defined below" "mk" rule (cat "test-d: $(P)\nP := test-b\n" deps) "test-d runs none of the listed files")
+        (one "a target name from a variable defined below" "mk" rule (cat rule "$(U)test-d:\n\t@true\nU := x/\n") unknown))))
+
+  ;; A target name that make cannot be shown to read with a `/`.
+  (def- slash-cases () -> (list Case) !dyn
+    (let* ((rule (cat "test-d: all\n" (d-line))) (tail "$(D)test-d:\n\t@true\n")
+           (bad (lambda ((label str) (def str)) -> Case (one label "mk" rule (cat rule def tail) "a rule has a target that this gate cannot know"))))
+      (list
+        (one "a target below a fixed folder" "mk" rule (cat rule "D := build/\n" tail) "")
+        (funcall bad "a ?= folder" "D ?= build/\n")
+        (funcall bad "a != folder" "D != /tmp/print_name\n")
+        (funcall bad "a += folder" "D += build/\n")
+        (funcall bad "an override folder" "override D := build/\n")
+        (funcall bad "a folder in a conditional" "ifeq ($(CI),1)\nD := build/\nendif\n")
+        (one "an empty folder" "mk" rule (cat rule "D :=\n" tail) "it has more than one recipe")
+        (funcall bad "two definitions of a folder" "D := build/\nD :=\n"))))
+
+  ;; The time limit, the conditionals and the further lines of `test`.
+  (def- reading-cases () -> (list Case) !dyn
+    (let* ((run "build/alien-run tests/d/d_test.als") (line (lambda ((pre str)) -> str (cat "\t@set -eu; " pre " " run "\n")))
+           (skips (lambda ((label str) (pre str)) -> Case (bad-recipe label (funcall line pre)))))
+      (list
+        (one "another time limit" "mk" (d-line) (funcall line "$(subst 120,600,$(TIMEOUT_120))") "")
+        (funcall skips "a subst that replaces the program" "$(subst timeout,true,$(TIMEOUT_120))")
+        (funcall skips "a subst with no time" "$(subst 120,0,$(TIMEOUT_120))")
+        (funcall skips "a subst that adds a word" "$(subst 120,1 true,$(TIMEOUT_120))")
+        (bad-recipe "a recipe under ifndef DARWIN_HOST" (cat "ifndef DARWIN_HOST\n" (d-line) "endif\n"))
+        (bad-recipe "a recipe under ifndef DARWIN_HOST that is set" (cat "ifndef DARWIN_HOST\n" (d-line) "endif\nDARWIN_HOST := 1\n"))
+        (bad-recipe "a recipe under else of ifdef DARWIN_HOST" (cat "ifdef DARWIN_HOST\nelse\n" (d-line) "endif\n"))
+        (one "eval in a further line of test" "mk" "build/alien-run check.aln\n" "build/alien-run check.aln\n\t@set -eu; eval \"$$X\"\n" "could end or repeat the run")
+        (one "guile in braces" "mk" "X := 1\n" "Y := ${guile 1}\nX := 1\n" "can define rules and variables")
+        (one "a file function" "mk" "X := 1\n" "$(file >more.mk,x)\nX := 1\n" "can define rules and variables")
+        (one "a file function in braces" "mk" "X := 1\n" "Y := ${file <more.mk}\nX := 1\n" "can define rules and variables")
+        (bad-recipe "a bare export of a lower-case name" (funcall line "export a;")))))
+
+  ;; Quoted and escaped `>` are arguments, and a `define` ends where GNU Make ends it.
+  (def- text-cases () -> (list Case) !dyn
+    (let* ((run "build/alien-run tests/d/d_test.als") (rule (cat "test-d: all\n" (d-line))) (two "it has more than one recipe")
+           (word (lambda ((label str) (tail str)) -> Case (bad-recipe label (cat "\t@set -eu; " run " " tail "\n"))))
+           (hidden (lambda ((label str) (to str) (msg str)) -> Case (one label "mk" rule (cat rule to) msg))))
+      (list
+        (funcall word "a double-quoted redirection" "\">\" \"--list\"")
+        (funcall word "a single-quoted redirection" "'>' --list")
+        (funcall word "an escaped redirection" "\\> --list")
+        (funcall word "a quoted redirection behind a number" "\"2>\" --list")
+        (funcall word "an input redirection" "<list")
+        (one "a quoted log file" "mk" (d-line) (cat "\t@set -eu; " run " 2>\"log\" >> out\n") "")
+        (funcall hidden "a tab define inside a define" "define D\n\tdefine E\nendef\ntest-d:\n\t@true\n" two)
+        (funcall hidden "an override define inside a define" "define D\noverride define E\nendef\ntest-d:\n\t@true\n" two)
+        (funcall hidden "a define inside a define" "define D\ndefine E\nendef\nendef\ntest-d:\n\t@true\n" two)
+        (one "a tab endef" "mk" rule (cat "define D\n\tendef\n" rule "endef\n") "test-d")
+        (one "an endef with a comment stuck to it" "mk" rule (cat "define D\nendef#\n" rule "endef\n") "test-d")
+        (one "a tab define outside a rule" "mk" "X := 1\n" "X := 1\n\tdefine D\n" "a line with a tab in front stands outside a rule")
+        (one "a private define" "mk" rule (cat "private define D\n" rule "endef\n") "test-d"))))
+
+  ;; A case whose test-d runs `$(RUN)`, with `RUN := value` above or below the line that defines the time limit.
+  (def- limit-case ((label str) (value str) (above bool) (want str)) -> Case
+    (let ((def "TIMEOUT_120 := timeout 120\n") (run (cat "RUN := " value "\n")))
+      (vec label (list (vec "mk" (d-line) "\t@$(RUN)\n") (vec "mk" def (if above (cat run def) (cat def run)))) want)))
+
+  ;; The fixed readings of the setup variables: only below their definitions, and never where their text decides.
+  (def- fixed-cases () -> (list Case) !dyn
+    (let* ((run "build/alien-run tests/d/d_test.als") (none "test-d runs none of the listed files")
+           (timed (cat "$(if $(TIMEOUT_120)," run ",true)")) (retimed (cat "$(if $(subst 120,5,$(TIMEOUT_120))," run ",true)")))
+      (list
+        (limit-case "a time limit read below its definition" timed nil "")
+        (limit-case "a time limit read above its definition" timed t none)
+        (limit-case "another time limit read below its definition" retimed nil "")
+        (limit-case "another time limit read above its definition" retimed t none)
+        (limit-case "a filter of the time limit" (cat "$(if $(filter 1,$(TIMEOUT_120))," run ",true)") nil none)
+        (limit-case "the tool path as a condition" (cat "$(if $(TOOL_PATH),true," run ")") nil none)
+        (limit-case "the cache setup as a condition" (cat "$(if $(SCRIPT_CACHE_SH),true," run ")") nil none))))
+
+  ;; Only one digit outside quotes and escapes names a file descriptor in front of `>`.
+  (def- descriptor-cases () -> (list Case) !dyn
+    (let ((word (lambda ((label str) (tail str)) -> Case (bad-recipe label (cat "\t@set -eu; build/alien-run tests/d/d_test.als " tail "\n")))))
+      (list
+        (one "a file descriptor" "mk" (d-line) "\t@set -eu; build/alien-run tests/d/d_test.als 2>/dev/null\n" "")
+        (funcall word "a double-quoted number before >" "\"2\">out")
+        (funcall word "a single-quoted number before >" "'2'>out")
+        (funcall word "an escaped number before >" "\\2>out")
+        (funcall word "a number with empty quotes before >" "2\"\">out")
+        (funcall word "a number of two digits before >" "10>out"))))
+
+  ;; Print a wrong verdict and return the new number of them.
+  (def- check ((ok bool) (what str) (fails i64)) -> i64 !io
+    (if ok fails (progn (print-err (cat "[FAIL] check_make_test_coverage self-test: " what)) (fx+ fails 1))))
+
+  ;; `m` with each edit applied, or nil when an old text is missing.
+  (def- edited ((edits (list (tuple str str str))) (m (map str str))) -> (? (map str str))
+    (if (null edits)
+      m
+      (let* ((e (car edits)) (old (get m (at e 0))))
+        (if (s/contains old (at e 1)) (edited (cdr edits) (put m (at e 0) (s/replace-all old (at e 1) (at e 2)))) nil))))
+
+  ;; Judge each case and return the number of wrong verdicts.
+  (def- run-cases ((cs (list Case)) (m (map str str)) (fails i64)) -> i64 (!io !try !dyn)
+    (if (null cs)
+      fails
+      (let* ((c (car cs)) (x (edited (at c 1) m)) (errs (if (null x) (list "an edit does not apply") (at (mc/judge (inputs x)) 1)))
+             (ok (and (not (null x)) (if (equal (at c 2) "") (null errs) (any-contains-p errs (at c 2))))))
+        (run-cases (cdr cs) m (check ok (cat (at c 0) ": got " (str errs)) fails)))))
+
+  ;; Run every case and the checks that the pre-push hook shares. Returns the number of failures.
+  (def run-self-test () -> i64 (!io !try !dyn)
+    (let* ((more (append (kind-cases) (append (order-cases) (append (slash-cases) (append (reading-cases) (append (text-cases) (append (fixed-cases) (descriptor-cases))))))))
+           (all (append (plan-cases) (append (executor-cases) (append (entry-cases)
+                  (append (make-cases) (append (shell-cases) (append (make-proof-cases) more)))))))
+           (fails (check (hook/run-self-test) "static checks of the pre-push hook" (run-cases all (base) 0)))
+           (n (fx+ (length all) 1)))
+      (if (fx= fails 0)
+        (print (cat "[PASS] check_make_test_coverage self-test: " (str n) "/" (str n) " cases passed"))
+        (print-err (cat "[FAIL] check_make_test_coverage self-test: " (str fails) " of " (str n) " cases failed")))
+      fails))
+)

@@ -1,0 +1,407 @@
+;;; tools/ci/make_test_coverage.aln -- Rules of the coverage gate of `make test`, without any input or output of its own.
+;;; tools/ci/check_make_test_coverage.aln collects the facts and prints the verdict. A command runs a test file only in the
+;;; form that make_test_plan.aln reads, and a recipe line or a target counts only as make_test_shell.aln and
+;;; make_test_make.aln prove it. The rules:
+;;;   1. Each test file (tests/**/*_test.{aln,als} or test_*.{aln,als}) is run by a job of `make test`, or
+;;;      tools/ci/make_test_allowlist.sexp lists its exact path and says what covers it instead.
+;;;   2. Each folder tests/<domain>/ with Alien files has a test file, a script that a job names, or a fixture-domain entry.
+;;;   3. Each section of `tests/run_pkg_test.aln --list-sections all` is selected by a job or has a section entry.
+;;;   4. No entry or listed path is stale: each listed item exists and `make test` does not cover it. A `(make ...)` entry
+;;;      lists files that its targets prove. An `optional` or `unwired` entry lists nothing that any target proves, and its
+;;;      document exists and names each item. The document of the optional files names no file that is not listed so.
+;;;   5. The plan has at least `min-jobs` jobs, so a job without a test file, such as a self-test of a tool, cannot vanish.
+;;;   6. The Makefile has one unconditional rule for `test` that runs build/alien-runner, no other file hides the Makefile,
+;;;      nothing generates rules, and the variables that the proofs rely on have the pinned definitions.
+
+(module make_test_coverage
+  (import str :as s)
+  (import devtools.ci_coverage :as hook)
+  (import ci_coverage :as cov)
+  (import ci_required :as req)
+  (import make_test_plan :as pl)
+  (import make_test_make :as mk)
+  (export Inputs judge)
+
+  ;; What the gate reads, by key: plan (output of list-jobs), all and live (names of every section and of the selected ones),
+  ;; files (tests/, tools/, lib/, bench/ and examples/ paths in the repository), roots (names in its root), mk (Makefile),
+  ;; allow (text of the allowlist) and load (a function from a path to its text, or nil).
+  (type Inputs (map str any))
+  ;; The facts that entries are judged against, by key: files, sections, live, run (test files that a job runs), used
+  ;; (domains that a job names a script of), make, proven (test file -> a target that proves it), docs (path -> set of its
+  ;; words, or nil) and load.
+  (type Facts (map str any))
+
+  ;; Insert every string in `xs` into `m`.
+  (def- set-of ((xs (list str)) (m (map str bool))) -> (map str bool) (if (null xs) m (set-of (cdr xs) (put m (car xs) t))))
+
+  ;; True when `p` is a test file below `tests/`, sharing the exact classifier of the allowlist parser.
+  (def- test-file-p ((p str)) -> bool (hook/test-path-p p))
+
+  ;; True when `p` is an Alien or Alien-S source file.
+  (def- alien-file-p ((p str)) -> bool (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+
+  ;; The folder of `p` directly below tests/, or "" for a file in tests/ itself or outside it.
+  (def- domain-of ((p str)) -> str
+    (if (s/starts-with p "tests/")
+      (let* ((rest (sub p 6 (len p))) (i (s/index-of rest "/"))) (if (fx< i 0) "" (sub rest 0 i)))
+      ""))
+
+  ;; A problem of the allowlist.
+  (def- in-list ((why str)) -> str (cat (hook/make-test-allowlist-path) ": " why))
+
+  ;; ===========================================================================
+  ;; Makefile
+  ;; ===========================================================================
+
+  ;; The recipe line that runs the plan. Exit 0 of `make test` means that this command ran and passed.
+  (def- test-command () -> str
+    "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" CC=\"$(CC)\" MAKE=\"$(MAKE)\" build/alien-runner test")
+
+  ;; True when a word of the recipe line `ln` is `eval`, which could run any text.
+  (def- eval-p ((ln str)) -> bool
+    (not (null (member "eval" (s/split-ws (s/replace-all (s/replace-all (s/replace-all (s/replace-all ln ";" " ") "(" " ") "{" " ") "&" " "))))))
+
+  ;; Problems of one line of the rule text of `test`. That text holds each rule that names the target, its recipe, the
+  ;; conditionals in or around it, its place in .PHONY, and every global line that changes how make runs recipes.
+  (def- rule-line-err ((ln str)) -> str
+    (cond
+      ((or (equal ln ".PHONY") (equal ln "") (equal ln (test-command)) (s/starts-with ln "test:")) "")
+      ((s/starts-with ln "in a conditional: ") (cat "a conditional surrounds `" (sub ln 18 (len ln)) "`"))
+      ((not (s/starts-with ln "\t")) (cat "`" ln "` changes the rule or how make runs it"))
+      ((not (s/starts-with ln "\t@set -eu; ")) (cat "the recipe line `" (s/trim ln) "` must start with `@set -eu; `"))
+      ((or (s/contains ln "exit") (s/contains ln "exec ") (s/contains ln "||") (s/contains ln "build/alien-runner") (eval-p ln))
+       (cat "the recipe line `" (s/trim ln) "` could end or repeat the run"))
+      (t "")))
+
+  ;; Collect Makefile recipe and directive problems across `ls`.
+  (def- rule-line-errs ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls) (reverse acc)
+      (let ((e (rule-line-err (car ls)))) (rule-line-errs (cdr ls) (if (equal e "") acc (cons (cat "Makefile: test: " e) acc))))))
+
+  ;; Count occurrences of `x` in `ls`.
+  (def- count-of ((ls (list str)) (x str) (n i64)) -> i64
+    (if (null ls) n (count-of (cdr ls) x (if (equal (car ls) x) (fx+ n 1) n))))
+
+  ;; The lines of `ls` that start with `pfx`.
+  (def- with-prefix ((ls (list str)) (pfx str)) -> (list str)
+    (cond ((null ls) nil) ((s/starts-with (car ls) pfx) (cons (car ls) (with-prefix (cdr ls) pfx))) (t (with-prefix (cdr ls) pfx))))
+
+  ;; Problems with the rule of `test` in the Makefile text `mk`: anything but one plain rule outside each conditional, which builds
+  ;; `all` first, is phony and runs `test-command` once.
+  (def- test-rule-errs ((mk str)) -> (list str)
+    (let* ((logical (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil)) (ls (s/split-lines (req/rule-text logical "test" 0 nil nil nil)))
+           (heads (with-prefix ls "test:")) (head (if (pairp heads) (car heads) "")) (need (lambda ((ok bool) (e str)) -> (list str) (if ok nil (list (cat "Makefile: test: " e))))))
+      (append (need (and (pairp heads) (null (cdr heads))) (cat "expected one rule, found " (str (length heads))))
+        (append (need (and (not (s/starts-with head "test::")) (not (null (member "all" (s/split-ws head))))) "the rule must be `test:` with the prerequisite `all`")
+          (append (need (fx= (count-of ls ".PHONY" 0) 1) "the target must be in .PHONY once, outside each conditional")
+            (append (need (fx= (count-of ls (test-command) 0) 1) (cat "the recipe must have this line once: " (s/trim (test-command))))
+              (append (need (null (with-prefix logical ".ONESHELL")) ".ONESHELL would let one recipe line hide the failure of another")
+                (rule-line-errs ls nil))))))))
+
+  ;; One problem for each root entry that GNU Make would read instead of Makefile.
+  (def- shadow-file-errs ((roots (list str))) -> (list str)
+    (cond
+      ((null roots) nil)
+      ((hook/shadow-makefile-p (car roots)) (cons (cat (car roots) " in the repository root: GNU Make reads it instead of Makefile, so `make test` could run anything") (shadow-file-errs (cdr roots))))
+      (t (shadow-file-errs (cdr roots)))))
+
+  ;; Problems of the Makefile as a whole: generated rules, a `test` that make may not run as read, and variables that the
+  ;; proofs rely on and that changed.
+  (def- integrity-errs ((mk-text str) (m mk/Makefile) (pins (list str))) -> (list str)
+    (let ((h (mk/runtime-closure m)) (e (mk/proven-err m "test")))
+      (append (append (mk/integrity-errs mk-text) (append (mk/size-errs m) (if (equal e "") nil (list (cat "Makefile: the target test cannot be proven: " e)))))
+        (append (mk/closure-shell-errs m)
+          (if (member h pins) nil
+            (list (cat "Makefile: a variable that the run of `make test` expands or exports, or one with a fixed reading, "
+                    "changed: check that it starts, hides and skips no test, then set (make-pins \"" h "\") in "
+                    (hook/make-test-allowlist-path))))))))
+
+  ;; ===========================================================================
+  ;; What the targets prove
+  ;; ===========================================================================
+
+  ;; The test files that the commands `cmds` run.
+  (def- run-files ((cmds (list (list str))) (acc (list str))) -> (list str)
+    (if (null cmds)
+      acc
+      (let ((p (pl/executed-test (car cmds)))) (run-files (cdr cmds) (if (equal p "") acc (cons p acc))))))
+
+  ;; `m` with each file of `ps` under `target`, unless it has one already.
+  (def- proved ((ps (list str)) (target str) (m (map str str))) -> (map str str)
+    (if (null ps) m (proved (cdr ps) target (if (has m (car ps)) m (put m (car ps) target)))))
+
+  ;; Each test file that the recipe of a target of `ts` proves, with that target.
+  (def- proven-files ((m mk/Makefile) (ts (list str)) (acc (map str str))) -> (map str str)
+    (if (null ts)
+      acc
+      (proven-files m (cdr ts) (proved (run-files (mk/own-commands m (car ts)) nil) (car ts) acc))))
+
+  ;; ===========================================================================
+  ;; Documents
+  ;; ===========================================================================
+
+  ;; The words of `x`, split at blanks, backticks, quotes, commas and parentheses.
+  (def- doc-words ((x str)) -> (list str)
+    (s/split-ws (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all x "`" " ") "\"" " ") "," " ") "(" " ") ")" " ")))
+
+  ;; `f` with the words of the document `path` in `docs`, as (facts . words or nil).
+  (def- with-doc ((f Facts) (path str)) -> (pair Facts any) !dyn
+    (let ((docs (get f "docs")))
+      (if (has docs path)
+        (cons f (get docs path))
+        (let* ((x (funcall (get f "load") path)) (words (if (null x) nil (set-of (doc-words x) (map)))))
+          (cons (put f "docs" (put docs path words)) words)))))
+
+  ;; The first of `items` that the words `words` do not hold, or "".
+  (def- first-absent ((words (map str bool)) (items (list str))) -> str
+    (cond ((null items) "") ((has words (car items)) (first-absent words (cdr items))) (t (car items))))
+
+  ;; The words that the document of entry `e` must hold.
+  (def- doc-items ((e hook/AllowEntry)) -> (list str)
+    (let ((kind (at e 0)) (name (at e 1)))
+      (cond
+        ((equal kind "file") (list name))
+        ((equal kind "section") (list (pl/pkg-runner) name))
+        ((null (at e 2)) (list (cat "tests/" name "/")))
+        (t (at e 2)))))
+
+  ;; The problem with the document of the `optional` or `unwired` entry `e`, as (facts . problem).
+  (def- doc-err ((f Facts) (e hook/AllowEntry)) -> (pair Facts str) !dyn
+    (let* ((doc (car (at e 4))) (r (with-doc f doc)) (words (cdr r)))
+      (if (null words)
+        (cons (car r) (cat doc " does not exist"))
+        (let ((p (first-absent words (doc-items e)))) (cons (car r) (if (equal p "") "" (cat doc " does not name " p)))))))
+
+  ;; The test paths among `ws` that no `optional` entry lists, sorted.
+  (def- unlisted-words ((ws (list str)) (listed (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null ws) (s/sort-strings acc))
+      ((and (test-file-p (car ws)) (not (has listed (car ws))) (not (equal (car ws) (pl/pkg-runner))))
+       (unlisted-words (cdr ws) listed (cons (car ws) acc)))
+      (t (unlisted-words (cdr ws) listed acc))))
+
+  ;; One problem for each test file that the document of the optional files names and no `optional` entry lists.
+  (def- sync-errs ((f Facts) (es (list hook/AllowEntry))) -> (list str) !dyn
+    (let* ((doc (hook/make-test-optional-doc)) (x (funcall (get f "load") doc)))
+      (if (null x)
+        nil
+        (prefixed (cat doc " names a file that the allowlist does not list as optional: ")
+          (unlisted-words (map-keys (set-of (doc-words x) (map))) (optional-files es (map)) nil)))))
+
+  ;; Each of `xs` behind `pfx`.
+  (def- prefixed ((pfx str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat pfx (car xs)) (prefixed pfx (cdr xs)))))
+
+  ;; The files of the `optional` entries.
+  (def- optional-files ((es (list hook/AllowEntry)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null es) m)
+      ((equal (at (car es) 3) "optional") (optional-files (cdr es) (set-of (entry-files (car es)) m)))
+      (t (optional-files (cdr es) m))))
+
+  ;; ===========================================================================
+  ;; Entries
+  ;; ===========================================================================
+
+  ;; The test files that the entry `e` lists.
+  (def- entry-files ((e hook/AllowEntry)) -> (list str)
+    (cond ((equal (at e 0) "file") (list (at e 1))) ((equal (at e 0) "domain") (at e 2)) (t nil)))
+
+  ;; Why the listed test file `p` is stale, or "", under the cover kind `by`.
+  (def- file-err ((f Facts) (by str) (p str)) -> str
+    (cond
+      ((not (has (get f "files") p)) "there is no such file")
+      ((has (get f "run") p) "`make test` runs the file already")
+      ((and (not (equal by "make")) (has (get f "proven") p))
+       (cat "make " (get (get f "proven") p) " proves it: list it with (make ...)"))
+      (t "")))
+
+  ;; One problem for each listed file of `ps` that is stale.
+  (def- file-errs ((f Facts) (by str) (ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps)
+      acc
+      (let ((why (file-err f by (car ps))))
+        (file-errs f by (cdr ps) (if (equal why "") acc (cons (in-list (cat "file " (car ps) ": " why)) acc))))))
+
+  ;; Why the section or folder entry `e` is stale, or "".
+  (def- whole-err ((f Facts) (e hook/AllowEntry)) -> str
+    (let ((kind (at e 0)) (name (at e 1)))
+      (cond
+        ((equal kind "section")
+         (cond ((not (has (get f "sections") name)) "there is no such section")
+               ((has (get f "live") name) "a job selects the section already")
+               (t "")))
+        ((equal kind "file") "")
+        ((not (has (get f "domains") name)) (cat "tests/" name "/ has no Alien file"))
+        ((pairp (at e 2)) "")
+        ((has (get f "tested") name) (cat "tests/" name "/ has test files: list them explicitly"))
+        ((has (get f "used") name) "a job of `make test` names a script of it already")
+        (t ""))))
+
+  ;; Why the target `t0` of a `(make ...)` entry cannot count, or "".
+  (def- target-err ((m mk/Makefile) (t0 str)) -> str
+    (let ((why (mk/proven-err m t0)))
+      (cond
+        ((not (mk/has-target-p m t0)) (cat "the Makefile has no target " t0))
+        ((mk/shell-text-p (mk/recipe-texts m t0)) (cat "the rule of " t0 " runs a shell while make reads it, which can write its own recipe"))
+        ((not (equal why "")) (cat "the target " t0 " cannot be proven: " why))
+        (t ""))))
+
+  ;; (run . problem) of the targets `ts`: the files that they prove, each target running one of `ps` at least.
+  (def- make-files ((m mk/Makefile) (ts (list str)) (ps (list str)) (run (map str bool))) -> (pair (map str bool) str)
+    (if (null ts)
+      (cons run "")
+      (let ((why (target-err m (car ts))))
+        (if (not (equal why ""))
+          (cons run why)
+          (let ((files (run-files (mk/target-commands m (car ts)) nil)))
+            (if (any-in-p ps (set-of files (map)))
+              (make-files m (cdr ts) ps (set-of files run))
+              (cons run (cat (car ts) " runs none of the listed files"))))))))
+
+  ;; True when a string of `xs` is in `m`.
+  (def- any-in-p ((xs (list str)) (m (map str bool))) -> bool (and (pairp xs) (or (has m (car xs)) (any-in-p (cdr xs) m))))
+
+  ;; Why the targets of the `(make ...)` entry `e` do not prove its files, or "".
+  (def- make-err ((f Facts) (e hook/AllowEntry)) -> str
+    (let* ((ps (entry-files e)) (r (make-files (get f "make") (at e 4) ps (map))))
+      (cond
+        ((not (equal (cdr r) "")) (cdr r))
+        (t (let ((p (first-unrun (car r) ps))) (if (equal p "") "" (cat "make " (string-join (at e 4) " ") " does not run " p)))))))
+
+  ;; The first of `ps` that is not in `run`, or "".
+  (def- first-unrun ((run (map str bool)) (ps (list str))) -> str
+    (cond ((null ps) "") ((has run (car ps)) (first-unrun run (cdr ps))) (t (car ps))))
+
+  ;; (facts . problems) of the entries `es`, newest problem first.
+  (def- entry-errs ((f Facts) (es (list hook/AllowEntry)) (acc (list str))) -> (pair Facts (list str)) !dyn
+    (if (null es)
+      (cons f (reverse acc))
+      (let* ((e (car es)) (stale (whole-err f e))
+             (r (cond ((not (equal stale "")) (cons f stale))
+                      ((equal (at e 3) "make") (cons f (make-err f e)))
+                      (t (doc-err f e))))
+             (acc1 (if (equal (cdr r) "") acc (cons (in-list (cat (at e 0) " " (at e 1) ": " (cdr r))) acc))))
+        (entry-errs (car r) (cdr es) (file-errs f (at e 3) (entry-files e) acc1)))))
+
+  ;; ===========================================================================
+  ;; Coverage
+  ;; ===========================================================================
+
+  ;; The test files that the jobs `jobs` run.
+  (def- job-runs ((jobs (list pl/Job)) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null jobs) m)
+      ((equal (at (car jobs) 2) "") (job-runs (cdr jobs) m))
+      (t (job-runs (cdr jobs) (put m (at (car jobs) 2) t)))))
+
+  ;; `run` with the section runner when a job hands it section names: what it then leaves out is what the sections say.
+  (def- with-pkg ((selectors (list str)) (run (map str bool))) -> (map str bool)
+    (if (null selectors) run (put run (pl/pkg-runner) t)))
+
+  ;; The words of the jobs that name a script below tests/, each with its job label.
+  (def- job-scripts ((jobs (list pl/Job)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null jobs) (reverse acc) (job-scripts (cdr jobs) (script-words (at (car jobs) 1) (at (car jobs) 0) acc))))
+
+  ;; `acc` with each word of `ws` that names a script below tests/.
+  (def- script-words ((ws (list str)) (label str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ws)
+      acc
+      (let ((p (pl/normal-path (car ws))))
+        (script-words (cdr ws) label
+          (if (and (s/starts-with p "tests/") (or (alien-file-p p) (s/ends-with p ".sh"))) (cons (cons p label) acc) acc)))))
+
+  ;; The folders of the scripts `ss`.
+  (def- script-domains ((ss (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (if (null ss) m (script-domains (cdr ss) (put m (domain-of (car (car ss))) t))))
+
+  ;; One problem for each script that a job names and the repository lacks.
+  (def- lost-scripts ((ss (list (pair str str))) (have (map str bool))) -> (list str)
+    (cond
+      ((null ss) nil)
+      ((has have (car (car ss))) (lost-scripts (cdr ss) have))
+      (t (cons (cat "job " (cdr (car ss)) " runs " (car (car ss)) ", which does not exist") (lost-scripts (cdr ss) have)))))
+
+  ;; The paths of `xs` below tests/, sorted.
+  (def- below-tests ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (s/sort-strings acc) (below-tests (cdr xs) (if (s/starts-with (car xs) "tests/") (cons (car xs) acc) acc))))
+
+  ;; The folders of the files of `files` for which `keep` holds.
+  (def- folders-of ((files (list str)) (tests-only bool) (m (map str bool))) -> (map str bool)
+    (if (null files)
+      m
+      (let* ((p (car files)) (d (domain-of p))
+             (keep (and (not (equal d "")) (if tests-only (test-file-p p) (alien-file-p p)))))
+        (folders-of (cdr files) tests-only (if keep (put m d t) m)))))
+
+  ;; Every listed test file, and every folder with a fixture entry.
+  (def- listed-files ((es (list hook/AllowEntry)) (m (map str bool))) -> (map str bool)
+    (if (null es) m (listed-files (cdr es) (set-of (entry-files (car es)) m))))
+
+  ;; Names of the entries of kind `kind`.
+  (def- names-of ((es (list hook/AllowEntry)) (kind str) (m (map str bool))) -> (map str bool)
+    (if (null es) m (names-of (cdr es) kind (if (equal (at (car es) 0) kind) (put m (at (car es) 1) t) m))))
+
+  ;; One problem for each test file of `ps` that no job runs and no entry lists.
+  (def- uncovered ((ps (list str)) (run (map str bool)) (listed (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      ((or (not (test-file-p (car ps))) (has run (car ps)) (has listed (car ps))) (uncovered (cdr ps) run listed acc))
+      (t (uncovered (cdr ps) run listed
+           (cons (cat (car ps) ": `make test` does not run it: add it to a job of `make test`, or say in " (hook/make-test-allowlist-path) " what covers it") acc)))))
+
+  ;; One problem for each folder of `ds` without a test file, a script of a job or an entry.
+  (def- domain-errs ((ds (list str)) (f Facts) (entries (map str bool))) -> (list str)
+    (cond
+      ((null ds) nil)
+      ((or (has (get f "tested") (car ds)) (has (get f "used") (car ds)) (has entries (car ds))) (domain-errs (cdr ds) f entries))
+      (t (cons (cat "tests/" (car ds) "/: no job of `make test` uses it, and it has no entry") (domain-errs (cdr ds) f entries)))))
+
+  ;; One problem for each section of `all` that neither a live job nor a section entry accounts for.
+  (def- section-errs ((all (list str)) (live (map str bool)) (listed (map str bool))) -> (list str)
+    (cond
+      ((null all) nil)
+      ((or (has live (car all)) (has listed (car all))) (section-errs (cdr all) live listed))
+      (t (cons (cat "section " (car all) " of " (pl/pkg-runner) ": no job of `make test` selects it, and it has no entry") (section-errs (cdr all) live listed)))))
+
+  ;; How many of the test files of `ps` are in `run`, and how many there are, as (run . all).
+  (def- count-tests ((ps (list str)) (run (map str bool)) (n i64) (all i64)) -> (pair i64 i64)
+    (cond
+      ((null ps) (cons n all))
+      ((not (test-file-p (car ps))) (count-tests (cdr ps) run n all))
+      (t (count-tests (cdr ps) run (if (has run (car ps)) (fx+ n 1) n) (fx+ all 1)))))
+
+  ;; Judge the facts `f` of the plan `jobs` against the allowlist: #(summary problems).
+  (def- audit ((f Facts) (jobs (list pl/Job)) (allow hook/AllowList) (all (list str))) -> (tuple str (list str)) !dyn
+    (let* ((es (at allow 1)) (files (below-tests (map-keys (get f "files")) nil)) (run (get f "run"))
+           (checked (entry-errs f es nil)) (n (length jobs)) (counts (count-tests files run 0 0))
+           (errs (append (if (fx>= n (at allow 0)) nil (list (cat "`make test` has " (str n) " jobs, but min-jobs is " (str (at allow 0)))))
+                   (append (lost-scripts (job-scripts jobs nil) (get f "files"))
+                     (append (section-errs all (get f "live") (names-of es "section" (map)))
+                       (append (domain-errs (s/sort-strings (map-keys (get f "domains"))) f (names-of es "domain" (map)))
+                         (append (uncovered files run (listed-files es (map)) nil)
+                           (append (cdr checked) (sync-errs (car checked) es)))))))))
+      (vec (cat "jobs=" (str n) ", sections=" (str (map-len (get f "live"))) "/" (str (length all)) ", test files=" (str (cdr counts))
+             " (" (str (car counts)) " run by make test, " (str (fx- (cdr counts) (car counts))) " listed), entries=" (str (length es)))
+           errs)))
+
+  ;; Judge the inputs: #(summary problems). A plan or an allowlist that does not parse is a problem too, and the summary then
+  ;; counts what was left of it.
+  (def judge ((in Inputs)) -> (tuple str (list str)) (!try !dyn)
+    (let* ((text (get in "mk")) (plan (pl/parse-jobs (get in "plan"))) (jobs (car plan)) (picked (pl/job-sections jobs))
+           (allow (hook/parse-make-test-allowlist (get in "allow"))) (m (mk/parse-makefile text))
+           (files (set-of (get in "files") (map))) (scripts (job-scripts jobs nil))
+           (f (map "files" files "sections" (set-of (get in "all") (map)) "live" (set-of (get in "live") (map))
+                "run" (with-pkg (car picked) (job-runs jobs (map))) "used" (script-domains scripts (map))
+                "domains" (folders-of (below-tests (get in "files") nil) nil (map))
+                "tested" (folders-of (below-tests (get in "files") nil) t (map))
+                "make" m "proven" (proven-files m (mk/phony-targets m) (map)) "docs" (map) "load" (get in "load")))
+           (res (audit f jobs allow (get in "all"))))
+      (vec (at res 0)
+        (append (shadow-file-errs (get in "roots"))
+          (append (test-rule-errs text)
+            (append (integrity-errs text m (at allow 3))
+              (append (cdr plan)
+                (append (cdr picked)
+                  (append (at allow 2) (at res 1))))))))))
+)

@@ -1547,6 +1547,26 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     reachable arms of the `linux-domain-suites` shard case.
   - [`tools/ci/ci_required.aln`](../tools/ci/ci_required.aln) requires `make templates-check` in
     `core-and-mt` and `make compiler-repeat-check` in `cold-bootstrap-x64`, and pins the recipes of both.
+  - [`tools/ci/check_make_test_coverage.aln`](../tools/ci/check_make_test_coverage.aln) requires `make test` to run each
+    `tests/**/*_test.{aln,als}` and `test_*.{aln,als}` file, each `tests/<domain>/` folder and each section of
+    [`tests/run_pkg_test.aln`](../tests/run_pkg_test.aln), or an audited entry in
+    [`tools/ci/make_test_allowlist.sexp`](../tools/ci/make_test_allowlist.sexp) that lists the exact path.
+    - It reads the live plan from `build/alien-runner list-jobs` and `--list-sections`, and fails when that runner is stale.
+    - It credits only direct evidence: `build/alien-run` with safe flags and the test file as its last word (or the one flag
+      that the runner adds where it finds qemu-aarch64), in a job of `make test` or in a recipe of a phony make target that
+      it can read. It follows no runner, script or compiled program, and reads no CI workflow. So a listed file may well run.
+    - A job counts only when it runs in the checkout and starts its command as it is or with a fresh temp folder behind it.
+      Each Makefile conditional is unknown, and so is a variable that make expands before the file assigns it.
+    - An entry says `(make ...)` when a target proves its files, `optional` when the gate cannot prove that anything runs
+      them ([the list](internals/make-test-coverage.md)), or `unwired` when no target or workflow is known to start them.
+    - A new uncovered test file fails closed by name, and a listed path fails as stale as soon as a job or a target proves it
+      in a way that its entry does not say, or it goes away.
+    - The scope is `tests/`; test files in `bench/` and `examples/` are outside it.
+    - It rejects `GNUmakefile` and `makefile` in the repository root, any rule for `test` other than one unconditional
+      rule that runs `build/alien-runner test`, `$(eval ...)`, computed variable names and any change of the variables that
+      its proofs rely on (pinned by `make-pins`). The pre-push hook repeats only the static checks and starts no job.
+    - `make test` runs the gate too, through
+      [`tests/tooling/runner/make_test_coverage_test.aln`](../tests/tooling/runner/make_test_coverage_test.aln).
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with Tier-3 review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).
 - **`make check-ci-perf`:** Runs
   [`tools/scripts/check_ci_perf.aln`](../tools/scripts/check_ci_perf.aln).

@@ -1,0 +1,293 @@
+;;; tools/ci/make_test_shell.aln -- The commands that a recipe line surely runs and checks, for the gate of `make test`.
+;;; The text is a recipe line after make expanded it, run by `/bin/sh` without options. Only a very small grammar is read,
+;;; one list at a time from the top: a simple command, optionally followed by `|| exit N` or `|| { echo ...; exit N; }`.
+;;; A command counts when its failure fails the line: it ends in such a `||`, or `set -e` is on, or it is the last one.
+;;; Between commands there may be `set` with `-` flags, assignments of `PATH` or of scratch names, and a `trap` that only
+;;; removes files or fails. The first construct outside this grammar ends the reading, so nothing from it or behind it
+;;; counts: there is no `&&`, pipe, loop, `if`, `case`, `!`, `&`, group, subshell, function, here-document or `cd`.
+
+(module make_test_shell
+  (import str :as s)
+  (export unknown weak env-safe-p live-commands)
+
+  ;; Stands for text that make would expand and this gate cannot know.
+  (def unknown () -> str "@?@")
+
+  ;; Stands for a `?=` default, which the environment replaces.
+  (def weak () -> str "@weak@")
+
+  ;; ===========================================================================
+  ;; The environment of a command
+  ;; ===========================================================================
+
+  ;; True for a `PATH` value that is the fixed tool path of make, which this gate reads as empty, or `$PATH` itself.
+  (def- path-value-p ((v str)) -> bool (not (null (member v (list "" "$PATH" "$PWD/build:$PATH")))))
+
+  ;; True when setting the variable `name` to `value` for a command cannot skip or filter a test. A test can fail because
+  ;; of one of these, but it runs.
+  (def env-safe-p ((name str) (value str)) -> bool
+    (if (equal name "PATH")
+      (path-value-p value)
+      (not (null (member name (list "CC" "MAKE" "TARGET" "FULL_A64_COMPILER" "ALIEN_XAO_KEY_FILE" "TMPDIR"))))))
+
+  ;; ===========================================================================
+  ;; Tokens: ("w" . word), ("o" . operator), ("r" . redirection of output) or ("x" . why), where "x" ends what can be read
+  ;; ===========================================================================
+
+  ;; Index of the first byte `b` at or after `i`, or -1.
+  (def- find-byte ((x str) (i i64) (b i64)) -> i64
+    (cond ((fx>= i (len x)) -1) ((fx= (at x i) b) i) (t (find-byte x (fx+ i 1) b))))
+
+  ;; Index of the `"` that closes a double quote whose text starts at `i`, or -1. A substitution inside it ends the reading.
+  (def- dq-end ((x str) (i i64)) -> i64
+    (if (fx>= i (len x))
+      -1
+      (let ((b (at x i)))
+        (cond
+          ((fx= b 34) i)
+          ((fx= b 92) (dq-end x (fx+ i 2)))
+          ((fx= b 96) (let ((e (find-byte x (fx+ i 1) 96))) (if (fx< e 0) -1 (dq-end x (fx+ e 1)))))
+          ((and (fx= b 36) (fx< (fx+ i 1) (len x)) (fx= (at x (fx+ i 1)) 40))
+           (let ((e (group-end x (fx+ i 2) 1 40 41))) (if (fx< e 0) -1 (dq-end x e))))
+          (t (dq-end x (fx+ i 1)))))))
+
+  ;; Index behind the `shut` that closes a bracket opened `depth` deep in front of `i`, skipping quoted text, or -1.
+  (def- group-end ((x str) (i i64) (depth i64) (open i64) (shut i64)) -> i64
+    (if (fx>= i (len x))
+      -1
+      (let ((b (at x i)))
+        (cond
+          ((fx= b 92) (group-end x (fx+ i 2) depth open shut))
+          ((or (fx= b 39) (fx= b 96))
+           (let ((e (find-byte x (fx+ i 1) b))) (if (fx< e 0) -1 (group-end x (fx+ e 1) depth open shut))))
+          ((fx= b 34) (let ((e (dq-end x (fx+ i 1)))) (if (fx< e 0) -1 (group-end x (fx+ e 1) depth open shut))))
+          ((fx= b open) (group-end x (fx+ i 1) (fx+ depth 1) open shut))
+          ((fx= b shut) (if (fx<= depth 1) (fx+ i 1) (group-end x (fx+ i 1) (fx- depth 1) open shut)))
+          (t (group-end x (fx+ i 1) depth open shut))))))
+
+  ;; The end of the quoted or bracketed text that starts at `i`, or -1 when it does not end, or 0 when `i` starts none.
+  (def- quoted-end ((x str) (i i64)) -> i64
+    (let* ((b (at x i)) (n (if (fx< (fx+ i 1) (len x)) (at x (fx+ i 1)) 0)))
+      (cond
+        ((or (fx= b 39) (fx= b 96)) (let ((e (find-byte x (fx+ i 1) b))) (if (fx< e 0) -1 (fx+ e 1))))
+        ((fx= b 34) (let ((e (dq-end x (fx+ i 1)))) (if (fx< e 0) -1 (fx+ e 1))))
+        ((and (fx= b 36) (fx= n 40)) (group-end x (fx+ i 2) 1 40 41))
+        ((and (fx= b 36) (fx= n 123)) (group-end x (fx+ i 2) 1 123 125))
+        ((and (fx= b 36) (fx= n 39)) -1)
+        (t 0))))
+
+  ;; The length and the operator at `i` of `x`, or (0 . "") for none, or (-1 . why). `&` behind `>` or `<` is a redirection.
+  (def- op-at ((x str) (i i64)) -> (pair i64 str)
+    (let* ((b (at x i)) (n (if (fx< (fx+ i 1) (len x)) (at x (fx+ i 1)) 0)) (p (if (fx> i 0) (at x (fx- i 1)) 0)))
+      (cond
+        ((fx= b 10) (cons 1 ";"))
+        ((fx= b 59) (if (fx= n 59) (cons 2 ";;") (cons 1 ";")))
+        ((fx= b 124) (if (fx= n 124) (cons 2 "||") (cons 1 "|")))
+        ((and (fx= b 38) (fx= n 38)) (cons 2 "&&"))
+        ((and (fx= b 38) (fx= n 62)) (if (or (fx= p 62) (fx= p 60)) (cons 0 "") (cons -1 "`&>`")))
+        ((and (fx= b 38) (not (fx= p 62)) (not (fx= p 60))) (cons 1 "&"))
+        ((and (fx= b 60) (fx= n 60)) (cons -1 "a here-document"))
+        ((fx= b 62) (cons (if (or (fx= n 62) (fx= n 124)) 2 1) ">"))
+        ((fx= b 40) (cons 1 "("))
+        ((fx= b 41) (cons 1 ")"))
+        (t (cons 0 "")))))
+
+  ;; `acc` with the word of the pieces `cur` (newest first) in front, when a word is open.
+  (def- push-word ((cur (list str)) (open bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if open (cons (cons "w" (string-join (reverse cur) "")) acc) acc))
+
+  ;; `acc` in front of a redirection: one digit that touches it, written without quotes or escapes, names its file descriptor
+  ;; and is no word. More digits stay a word, as some shells pass them on.
+  (def- before-redirect ((cur (list str)) (open bool) (quoted bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (and open (not quoted) (let ((w (string-join (reverse cur) ""))) (and (fx= (len w) 1) (s/digits-p w))))
+      acc
+      (push-word cur open acc)))
+
+  ;; Tokens of `x` from `i`. `cur` holds the pieces of the open word, newest first, so a long word takes linear time, and
+  ;; `quoted` says that a quote or an escape made a part of it. Only a `>` outside quotes and escapes starts a redirection, so
+  ;; a quoted one stays an argument.
+  (def- lex ((x str) (i i64) (cur (list str)) (open bool) (quoted bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx>= i (len x))
+      (reverse (push-word cur open acc))
+      (let* ((b (at x i)) (n (if (fx< (fx+ i 1) (len x)) (at x (fx+ i 1)) 0)) (q (quoted-end x i)))
+        (cond
+          ((and (fx= b 92) (fx= n 10)) (lex x (fx+ i 2) cur open quoted acc))
+          ((fx= b 92) (lex x (fx+ i 2) (cons (sub x (fx+ i 1) (if (fx< (fx+ i 1) (len x)) (fx+ i 2) (fx+ i 1))) cur) t t acc))
+          ((or (fx= b 32) (fx= b 9)) (lex x (fx+ i 1) nil nil nil (push-word cur open acc)))
+          ((and (fx= b 35) (not open)) (let ((e (find-byte x i 10))) (lex x (if (fx< e 0) (len x) e) nil nil nil acc)))
+          ((fx< q 0) (reverse (cons (cons "x" "an unbalanced quote or bracket") (push-word cur open acc))))
+          ((fx> q 0)
+           (let ((piece (if (or (fx= b 39) (fx= b 34)) (sub x (fx+ i 1) (fx- q 1)) (sub x i q))))
+             (lex x q (cons piece cur) t t acc)))
+          (t
+           (let ((op (op-at x i)))
+             (cond
+               ((fx< (car op) 0) (reverse (cons (cons "x" (cdr op)) (push-word cur open acc))))
+               ((equal (cdr op) ">") (lex x (fx+ i (car op)) nil nil nil (cons (cons "r" ">") (before-redirect cur open quoted acc))))
+               ((fx> (car op) 0) (lex x (fx+ i (car op)) nil nil nil (cons (cons "o" (cdr op)) (push-word cur open acc))))
+               (t (lex x (fx+ i 1) (cons (sub x i (fx+ i 1)) cur) t quoted acc)))))))))
+
+  ;; ===========================================================================
+  ;; Lists
+  ;; ===========================================================================
+
+  ;; True when the token `tk` is the operator `op`.
+  (def- op-p ((tk (pair str str)) (op str)) -> bool (and (equal (car tk) "o") (equal (cdr tk) op)))
+
+  ;; True when the token `tk` is the word `w`.
+  (def- word-p ((tk (pair str str)) (w str)) -> bool (and (equal (car tk) "w") (equal (cdr tk) w)))
+
+  ;; `ts` without the separators at its front.
+  (def- skip-seps ((ts (list (pair str str)))) -> (list (pair str str))
+    (if (and (pairp ts) (op-p (car ts) ";")) (skip-seps (cdr ts)) ts))
+
+  ;; The words at the front of `ts`, as (words . rest). A redirection and its target are no arguments.
+  (def- take-words ((ts (list (pair str str))) (acc (list str))) -> (pair (list str) (list (pair str str)))
+    (cond
+      ((and (pairp ts) (equal (car (car ts)) "w")) (take-words (cdr ts) (cons (cdr (car ts)) acc)))
+      ((and (pairp ts) (equal (car (car ts)) "r") (pairp (cdr ts)) (equal (car (cadr ts)) "w")) (take-words (cddr ts) acc))
+      (t (cons (reverse acc) ts))))
+
+  ;; True when `ts` is at the end of a list: nothing, or `;` or a line end.
+  (def- list-end-p ((ts (list (pair str str)))) -> bool (or (null ts) (op-p (car ts) ";")))
+
+  ;; True for `false` or `exit N` with N a literal number from 1 to 255.
+  (def- failing-words-p ((ws (list str))) -> bool
+    (and (pairp ws) (equal (car ws) "exit") (pairp (cdr ws)) (null (cddr ws))
+         (let ((n (cadr ws)))
+           (and (fx> (len n) 0) (fx<= (len n) 3) (s/digits-p n)
+                (let ((v (s/parse-int-strict n))) (and (fx> v 0) (fx< v 256)))))))
+
+  ;; The words that may stand in front of `exit N` in a failing group: they report and cannot end the script.
+  (def- report-words-p ((ws (list str))) -> bool (and (pairp ws) (not (null (member (car ws) (list "echo" "printf"))))))
+
+  ;; `ts` behind a failing group whose `{` is read: reports and then `exit N`, `;` and `}`. Nil for anything else.
+  (def- after-group ((ts (list (pair str str)))) -> (? (vec any))
+    (let* ((r (take-words ts nil)) (plain (car r)) (rest (cdr r)))
+      (cond
+        ((not (and (pairp rest) (op-p (car rest) ";"))) nil)
+        ((failing-words-p plain)
+         (let ((shut (skip-seps rest)))
+           (if (and (pairp shut) (word-p (car shut) "}")) (vec (cdr shut)) nil)))
+        ((report-words-p plain) (after-group (skip-seps rest)))
+        (t nil))))
+
+  ;; `ts` behind the failing right side of `||`, as (vec rest), or nil when it may succeed.
+  (def- after-failing ((ts (list (pair str str)))) -> (? (vec any))
+    (cond
+      ((null ts) nil)
+      ((word-p (car ts) "{")
+       (let ((r (after-group (skip-seps (cdr ts)))))
+         (if (and (not (null r)) (list-end-p (at r 0))) r nil)))
+      (t (let ((r (take-words ts nil)))
+           (if (and (failing-words-p (car r)) (list-end-p (cdr r))) (vec (cdr r)) nil)))))
+
+  ;; ===========================================================================
+  ;; Words and builtins
+  ;; ===========================================================================
+
+  ;; True for a byte of a shell variable name.
+  (def- name-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; True when each byte of `x` from `i` is one of a variable name.
+  (def- name-p ((x str) (i i64)) -> bool (or (fx>= i (len x)) (and (name-byte-p (at x i)) (name-p x (fx+ i 1)))))
+
+  ;; True when `w` is `NAME=value` with a shell variable name.
+  (def- assignment-p ((w str)) -> bool
+    (let ((i (s/index-of w "="))) (and (fx> i 0) (name-p (sub w 0 i) 0))))
+
+  ;; True when every word of `ws` is an assignment.
+  (def- all-assign-p ((ws (list str))) -> bool (or (null ws) (and (assignment-p (car ws)) (all-assign-p (cdr ws)))))
+
+  ;; True when `n` from `i` holds only lower-case letters, digits and `_`.
+  (def- lower-name-p ((n str) (i i64)) -> bool
+    (or (fx>= i (len n))
+        (let ((b (at n i)))
+          (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)) (lower-name-p n (fx+ i 1))))))
+
+  ;; True when assigning `w` cannot change what a later command runs: a scratch name in lower case, or a safe `PATH`.
+  (def- harmless-assign-p ((w str)) -> bool
+    (let ((i (s/index-of w "=")))
+      (and (fx> i 0)
+           (let ((name (sub w 0 i))) (if (equal name "PATH") (env-safe-p name (sub w (fx+ i 1) (len w))) (lower-name-p name 0))))))
+
+  ;; True when each word of `ws` is a harmless assignment.
+  (def- harmless-assigns-p ((ws (list str))) -> bool
+    (or (null ws) (and (harmless-assign-p (car ws)) (harmless-assigns-p (cdr ws)))))
+
+  ;; True for a command that only removes files.
+  (def- removes-p ((ws (list str))) -> bool
+    (and (pairp ws) (equal (car ws) "rm") (pairp (cdr ws)) (equal (cadr ws) "-rf")))
+
+  ;; `trap BODY SIGNAL...`: only a body that cannot turn a failure into a success.
+  (def- harmless-trap-p ((ws (list str))) -> bool
+    (and (pairp ws) (pairp (cdr ws))
+         (let* ((ts (lex (car ws) 0 nil nil nil nil)) (r (take-words ts nil)) (body (car r)) (sigs (cdr ws)))
+           (and (null (cdr r))
+                (or (removes-p body)
+                    (and (failing-words-p body) (null (member "EXIT" sigs)) (null (member "0" sigs))))))))
+
+  ;; True for `set` with only `-` flags that make the shell stricter.
+  (def- strict-set-p ((ws (list str))) -> bool
+    (and (pairp ws) (member (car ws) (list "-e" "-u" "-eu" "-ue" "-x" "-eux")) (or (null (cdr ws)) (strict-set-p (cdr ws)))))
+
+  ;; True when `set` with the words `ws` turns `set -e` on.
+  (def- sets-errexit-p ((ws (list str))) -> bool
+    (and (pairp ws) (or (s/contains (car ws) "e") (sets-errexit-p (cdr ws)))))
+
+  ;; Builtins and reserved words. A command that one of these starts is no plain program.
+  (def- shell-word-p ((hd str)) -> bool
+    (not (null (member hd (list "exit" "exec" "set" "export" "trap" "cd" "pushd" "popd" "eval" "." "source" "return" "break"
+                            "continue" "read" "shift" "unset" "readonly" "local" "alias" "unalias" "builtin" "command" "wait"
+                            "kill" "ulimit" "umask" "getopts" "hash" "shopt" "enable" "mapfile" "readarray" "declare" "typeset"
+                            "let" "fg" "bg" "jobs" "disown" "suspend" "logout" "times" "if" "then" "else" "elif" "fi" "while"
+                            "until" "for" "do" "done" "case" "esac" "select" "function" "coproc" "!" "[[" "{" "}" "time")))))
+
+  ;; True when `hd` is a literal word.
+  (def- literal-p ((hd str)) -> bool
+    (and (not (s/contains hd "$")) (not (s/contains hd (unknown))) (not (s/contains hd (weak))) (not (s/contains hd "`"))))
+
+  ;; `ws` behind its leading assignments, which set the environment of one command.
+  (def- after-env ((ws (list str))) -> (list str)
+    (if (and (pairp ws) (assignment-p (car ws))) (after-env (cdr ws)) ws))
+
+  ;; True for a command that runs as its own program, or `command -v NAME`, which only asks.
+  (def- plain-command-p ((ws (list str))) -> bool
+    (let* ((core (after-env ws)) (hd (if (pairp core) (car core) "")))
+      (or (and (equal hd "command") (pairp (cdr core)) (equal (cadr core) "-v"))
+          (and (not (equal hd "")) (literal-p hd) (not (shell-word-p hd))))))
+
+  ;; ===========================================================================
+  ;; Evaluation
+  ;; ===========================================================================
+
+  ;; Read the list of the words `ws`, which `rest` follows; `errexit` says that `set -e` is on. Returns (vec commands
+  ;; errexit rest), or nil when the grammar ends here. `acc` holds the commands that count so far, newest first.
+  (def- eval-list ((ws (list str)) (rest (list (pair str str))) (errexit bool) (acc (list (list str)))) -> (? (vec any))
+    (let* ((hd (if (pairp ws) (car ws) "")) (alone (list-end-p rest))
+           (guarded (and (not alone) (op-p (car rest) "||")))
+           (after (if guarded (after-failing (skip-seps (cdr rest))) nil))
+           (next (cond (alone rest) ((null after) nil) (t (at after 0)))))
+      (cond
+        ((null ws) nil)
+        ((not (or alone (not (null after)))) nil)
+        ((all-assign-p ws) (if (and alone (harmless-assigns-p ws)) (vec acc errexit next) nil))
+        ((equal hd "set") (if (and alone (strict-set-p (cdr ws))) (vec acc (or errexit (sets-errexit-p (cdr ws))) next) nil))
+        ((equal hd "export") (if (and alone (pairp (cdr ws)) (harmless-assigns-p (cdr ws))) (vec acc errexit next) nil))
+        ((equal hd "trap") (if (and alone (harmless-trap-p (cdr ws))) (vec acc errexit next) nil))
+        ((not (plain-command-p ws)) nil)
+        ((or guarded errexit (null (skip-seps next))) (vec (cons ws acc) errexit next))
+        (t (vec acc errexit next)))))
+
+  ;; Read the lists of `ts` up to the first one outside the grammar, and return the commands that count, newest first.
+  (def- eval-script ((ts0 (list (pair str str))) (errexit bool) (acc (list (list str)))) -> (list (list str))
+    (let ((ts (skip-seps ts0)))
+      (if (null ts)
+        acc
+        (let* ((r (take-words ts nil)) (step (eval-list (car r) (cdr r) errexit acc)))
+          (if (null step) acc (eval-script (at step 2) (at step 1) (at step 0)))))))
+
+  ;; The commands, each a list of words, that count in the recipe text `text`, which `/bin/sh` runs without options.
+  (def live-commands ((text str)) -> (list (list str))
+    (reverse (eval-script (lex text 0 nil nil nil nil) nil nil))))

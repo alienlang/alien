@@ -1,0 +1,198 @@
+#!/usr/bin/env -S build/alien-run --lib-dir lib
+;;; tests/tooling/runner/make_test_coverage_test.aln -- The coverage gate of `make test` as a program.
+;;; tools/ci/check_make_test_coverage.aln --self-test checks the rules on made-up texts. This test runs the whole gate: on this
+;;; checkout, and on a small one in a temp folder that is broken in one way per case. Each run happens three times: as it is,
+;;; with NO_CACHE=1 and with ALIEN_TEST_VERIFIED=1, because a shell that exports one of them must not change the verdict.
+;;; Usage: build/alien-run --lib-dir lib tests/tooling/runner/make_test_coverage_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one verdict and return the number of failures.
+(def- check ((label str) (ok bool) (more str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat ": " more))))
+  (if ok 0 1))
+
+;; Repo-relative path to the coverage gate CLI.
+(def- gate () -> str "tools/ci/check_make_test_coverage.aln")
+
+;; Run a script of the checkout dir with more environment.
+(def- run-in ((dir str) (env (list (pair str any))) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir dir env (append (list "build/alien-run" "--lib-dir" "lib") args) ""))
+
+;; The environments that every case runs in. A caller's own NO_CACHE, ALIEN_TEST_VERIFIED and QEMU_AARCH64 do not reach the
+;; first one.
+(def- envs () -> (list any)
+  (let ((base (list (cons "NO_CACHE" nil) (cons "ALIEN_TEST_VERIFIED" nil) (cons "MAKEFLAGS" nil) (cons "QEMU_AARCH64" nil))))
+    (list base (append base (list (cons "NO_CACHE" "1"))) (append base (list (cons "ALIEN_TEST_VERIFIED" "1"))))))
+
+;; The outputs of the gate in dir for each environment, as (exit status . all output).
+(def- verdicts ((dir str) (es (list any))) -> (list (pair i64 str)) !exec
+  (if (null es)
+    nil
+    (let ((r (run-in dir (car es) (list (gate))))) (cons (cons (at r 0) (cat (at r 1) (at r 2))) (verdicts dir (cdr es))))))
+
+;; True when each verdict has the exit status rc and holds want.
+(def- all-give-p ((vs (list (pair i64 str))) (rc i64) (want str)) -> bool
+  (or (null vs) (and (fx= (car (car vs)) rc) (s/contains (cdr (car vs)) want) (all-give-p (cdr vs) rc want))))
+
+;; The pin of the small Makefile's variables with a fixed reading, none of which it defines.
+(def- no-variables () -> str "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+;; The document of the small checkout's optional files and section.
+(def- doc-text () -> str "Listed: tests/run_pkg_test.aln two tests/s/one_test.aln tests/s/two_test.aln\n")
+
+;; The small checkout. Its runner prints plan.txt, both as a built program and from source, and its section runner lists sections.
+(def- small-files () -> (list (pair str str))
+  (let ((pass "0 uncovered") (why " \"a reason that is long enough\"")
+        (opt "(optional \"docs/internals/make-test-coverage.md\")"))
+    (list
+      (cons "plan.txt" "(\"unit\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/a/x_test.aln\")\n(\"part\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/p/p1_test.aln\")\n(\"lib-one\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/run_pkg_test.aln\" \"one\")\n(\"tool\" (wave 1 width 8) (kind cmd dir \".\") \"build/tool\" \"--self-test\")\n")
+      (cons "build/alien-runner" "#!/bin/sh\n[ \"$1\" = list-jobs ] && [ -z \"$ALIEN_TEST_VERIFIED$ALIEN_REPO_ROOT\" ] && cat plan.txt\n")
+      (cons "tools/xa_run_tests.aln" "(def xa-cli-main () -> i64 (!io !fs-ro) (progn (print (sub (read-file \"plan.txt\") 0 (fx- (len (read-file \"plan.txt\")) 1))) 0))\n")
+      (cons "tests/run_pkg_test.aln"
+        "(def xa-cli-main () -> i64 !io (progn (print (if (or (equal (nth 2 (sys-argv)) \"all\") (fx> (length (sys-argv)) 3)) \"one\\ntwo\" \"one\")) 0))\n")
+      (cons "Makefile"
+        (cat "all:\n\t@:\n.PHONY: all test\n.PHONY: test-p\ntest: all\n\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" CC=\"$(CC)\" MAKE=\"$(MAKE)\" build/alien-runner test\n"
+          "test-p:\n\t@build/alien-run tests/p/p2_test.aln\n"))
+      (cons "docs/internals/make-test-coverage.md" (doc-text))
+      (cons "tools/ci/make_test_allowlist.sexp"
+        (cat "(make-test-allowlist (version 1) (min-jobs 4) (make-pins \"" (no-variables) "\") (entries\n(section \"two\" " opt why ")\n"
+          "(file \"tests/s/one_test.aln\" " opt why ")\n(file \"tests/s/two_test.aln\" " opt why ")\n"
+          "(domain \"p\" (make \"test-p\")" why " \"tests/p/p2_test.aln\")))\n"))
+      (cons "tests/a/x_test.aln" pass) (cons "tests/p/p1_test.aln" pass) (cons "tests/p/p2_test.aln" pass)
+      (cons "tests/s/one_test.aln" pass) (cons "tests/s/two_test.aln" pass))))
+
+;; Write the files below dir. Returns true when all of them are there.
+(def- write-files ((dir str) (fs (list (pair str str)))) -> bool (!fs !fs-ro !exec)
+  (or (null fs)
+      (let ((p (sh/path-join dir (car (car fs))))) (and (sh/mkdir-p (sh/dirname p)) (write-file p (cdr (car fs))) (write-files dir (cdr fs))))))
+
+;; Run shell text in dir with $1 as this checkout.
+(def- shell-ok ((root str) (dir str) (text str)) -> bool !exec
+  (fx= (at (sh/exec-in-dir dir nil (list "/bin/sh" "-c" (cat "set -eu; " text) "_" root) "") 0) 0))
+
+;; Materialize the isolated small git checkout inside `dir`.
+(def- make-small ((root str) (dir str)) -> bool (!fs !fs-ro !exec)
+  (and (sh/mkdir-p dir) (write-files dir (small-files))
+       (shell-ok root dir "chmod 755 build/alien-runner; ln -s \"$1/build/alien-run\" build/alien-run; mkdir -p lib/devtools; cp \"$1\"/lib/*.aln lib/; cp \"$1/lib/devtools/ci_coverage.aln\" \"$1/lib/devtools/mod_path.aln\" lib/devtools/; cp \"$1\"/tools/ci/*.aln tools/ci/; git init -q .; printf 'build/\\nlib\\n' > .git/info/exclude")))
+
+;; Each way to break the small checkout: label, shell text, and part of the problem that the gate must report.
+(def- faults () -> (list (tuple str str str))
+  (list
+    (vec "a job deleted from the plan" "sed -i /unit/d plan.txt" "tests/a/x_test.aln: `make test` does not run it")
+    (vec "a job without a test file deleted from the plan" "sed -i /tool/d plan.txt" "has 3 jobs, but min-jobs is 4")
+    (vec "a live job lost from a domain" "sed -i s,p/p1_test,a/x_test, plan.txt" "tests/p/p1_test.aln: `make test` does not run it")
+    (vec "a new test file that nothing runs" "echo x > tests/a/new_test.aln" "tests/a/new_test.aln: `make test` does not run it")
+    (vec "a new test_ prefix file that nothing runs" "echo x > tests/a/test_new.aln" "tests/a/test_new.aln: `make test` does not run it")
+    (vec "a new test file inside a listed domain" "echo x > tests/p/new_test.aln" "tests/p/new_test.aln: `make test` does not run it")
+    (vec "a new tracked test file" "echo x > tests/a/new_test.als; git add tests" "tests/a/new_test.als: `make test` does not run it")
+    (vec "a stale section entry" "sed -i 's/\"one\")$/\"one\" \"two\")/' plan.txt" "section two: a job selects the section already")
+    (vec "a stale file inside a domain entry" "printf '(\"p2\" (wave 1 width 8) (kind cmd dir \".\") \"build/alien-run\" \"tests/p/p2_test.aln\")\\n' >> plan.txt" "file tests/p/p2_test.aln: `make test` runs the file already")
+    (vec "a deleted file still in the allowlist" "rm tests/p/p2_test.aln" "file tests/p/p2_test.aln: there is no such file")
+    (vec "an entry for a deleted folder" "rm -r tests/p; sed -i /part/d plan.txt; sed -i 's/min-jobs 4/min-jobs 3/' tools/ci/make_test_allowlist.sexp" "domain p: tests/p/ has no Alien file")
+    (vec "a missing allowlist" "rm tools/ci/make_test_allowlist.sexp" "cannot read tools/ci/make_test_allowlist.sexp")
+    (vec "an allowlist that does not parse" "echo '(' > tools/ci/make_test_allowlist.sexp" "does not parse")
+    (vec "the cache setup redefined as exit 0" "echo 'SCRIPT_CACHE_SH := exit 0' >> Makefile" "a variable that the run of `make test` expands or exports, or one with a fixed reading, changed")
+    (vec "a rule from eval" "printf 'E := test: ; @true\\n$(eval $(E))\\n' >> Makefile" "can define rules and variables")
+    (vec "a covering command in a comment" "sed -i 's,@build/alien-run tests/p/p2_test.aln,@true # tests/p/p2_test.aln,' Makefile" "test-p runs none of the listed files")
+    (vec "a covering recipe under ifdef NEVER" "sed -i 's,^test-p:,test-p:\\nifdef NEVER,' Makefile; echo endif >> Makefile" "test-p runs none of the listed files")
+    (vec "a job that only asks for help" "sed -i 's,\"build/alien-run\" \"tests/a/x_test.aln\",\"build/alien-run\" \"--help\" \"tests/a/x_test.aln\",' plan.txt" "tests/a/x_test.aln: `make test` does not run it")
+    (vec "a job that only prints the path" "sed -i 's,\"build/alien-run\" \"tests/a/x_test.aln\",\"echo\" \"tests/a/x_test.aln\",' plan.txt" "tests/a/x_test.aln: `make test` does not run it")
+    (vec "an optional file that a target proves" "printf 'test-s:\\n\\t@build/alien-run tests/s/one_test.aln\\n.PHONY: test-s\\n' >> Makefile" "file tests/s/one_test.aln: make test-s proves it")
+    (vec "an optional file that the document does not name" "sed -i 's, tests/s/one_test.aln,,' docs/internals/make-test-coverage.md" "does not name tests/s/one_test.aln")
+    (vec "a document that names an unlisted file" "echo 'tests/a/gone_test.aln' >> docs/internals/make-test-coverage.md" "does not list as optional: tests/a/gone_test.aln")
+    (vec "a job that runs in another folder" "sed -i '/unit/s,dir \".\",dir \"tests\",' plan.txt" "tests/a/x_test.aln: `make test` does not run it")
+    (vec "a GNUmakefile" "echo 'test:' > GNUmakefile" "GNUmakefile in the repository root")
+    (vec "a tracked GNUmakefile that is gone from the disk" "echo 'test:' > GNUmakefile; git add GNUmakefile; rm GNUmakefile" "GNUmakefile in the repository root")
+    (vec "an ignored makefile" "echo 'test:' > makefile; echo makefile >> .git/info/exclude" "makefile in the repository root")
+    (vec "a second rule for test" "printf 'test:\\n\\t@:\\n' >> Makefile" "Makefile: test: expected one rule, found 2")
+    (vec "a rule for test that runs nothing" "sed -i 's/alien-runner test/alien-runner deps/' Makefile" "Makefile: test: the recipe must have this line once")
+    (vec "a rule for test in a conditional" "sed -i 's/^test: all/ifdef X\\ntest: all/; s/^test-lib:/endif\\ntest-lib:/' Makefile" "Makefile: test: a conditional surrounds")
+    (vec "a stale runner" "cp plan.txt old.txt; sed -i s/plan.txt/old.txt/ build/alien-runner; sed -i /tool/d plan.txt" "build/alien-runner is stale")
+    (vec "a runner that fails" "echo 'exit 3' >> build/alien-runner" "ended with exit 3")
+    (vec "a runner source that does not compile" "echo '(' > tools/xa_run_tests.aln" "tools/xa_run_tests.aln list-jobs ended with exit")
+    (vec "a missing runner" "rm build/alien-runner" "build/alien-runner is missing")
+    (vec "a later recipe that overrides a covering one" "printf 'test-p:\\n\\t@:\\n' >> Makefile" "the target test-p cannot be proven: it has more than one recipe")
+    (vec "a covering target that is not phony" "sed -i '/^.PHONY: test-p$/d' Makefile" "the target test-p cannot be proven: it is not listed in .PHONY")
+    (vec "a failure masked by two ||" "sed -i 's,@build/alien-run tests/p/p2_test.aln,@build/alien-run tests/p/p2_test.aln || false || true,' Makefile" "test-p runs none of the listed files")
+    (vec "a negated covering command" "sed -i 's,@build/alien-run tests/p/p2_test.aln,@! (build/alien-run tests/p/p2_test.aln),' Makefile" "test-p runs none of the listed files")
+    (vec "a covering loop that may exit" "sed -i 's,@build/alien-run tests/p/p2_test.aln,@set -e; for f in p2_test; do build/alien-run tests/p/$$$$f.aln; exit 0; done,' Makefile" "test-p runs none of the listed files")
+    (vec "a covering command in an export" "sed -i 's,@build/alien-run tests/p/p2_test.aln,@set -e; export x=$$$$(build/alien-run tests/p/p2_test.aln),' Makefile" "test-p runs none of the listed files")
+    (vec "a covering xargs with a changing printf" "sed -i \"s,@build/alien-run tests/p/p2_test.aln,@set -e; printf '%s.x\\\\n' p2_test | xargs -I {} build/alien-run tests/p/{}.aln,\" Makefile" "test-p runs none of the listed files")
+    (vec "a section runner that fails" "echo '(' > tests/run_pkg_test.aln" "--list-sections all ended with exit")
+    (vec "a folder without Git" "rm -rf .git; export GIT_CEILING_DIRECTORIES=/; echo 'not a repository' > .git" "ls-files")))
+
+;; Run all fault-injection cases against fresh small checkouts under `tmp`.
+(def- fault-cases ((root str) (tmp str) (cs (list (tuple str str str))) (n i64) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs)
+    fails
+    (let* ((c (car cs)) (dir (sh/path-join tmp (cat "f" (str n)))) (ok (and (make-small root dir) (shell-ok root dir (at c 1)))) (vs (if ok (verdicts dir (envs)) nil)))
+      (fault-cases root tmp (cdr cs) (fx+ n 1)
+        (fx+ fails (check (cat "the gate fails on " (at c 0)) (and ok (all-give-p vs 1 (at c 2))) (cat "want `" (at c 2) "`, got " (str vs))))))))
+
+;; True when the outputs of all verdicts are the same.
+(def- same-p ((vs (list (pair i64 str)))) -> bool (or (null vs) (null (cdr vs)) (and (equal (car vs) (cadr vs)) (same-p (cdr vs)))))
+
+;; This checkout passes in each environment, with the same output, and the self-test passes.
+(def- live-cases ((root str)) -> i64 (!io !exec)
+  (let* ((vs (verdicts root (envs))) (st (run-in root (car (envs)) (list (gate) "--self-test"))) (bad (run-in root nil (list (gate) "--all")))
+         (odd (run-in root (list (cons "ALIEN_REPO_ROOT" "/nonexistent") (cons "MAKEFLAGS" "-n")) (list (gate))))
+         (qemu (run-in root (append (car (envs)) (list (cons "QEMU_AARCH64" "/bin/true"))) (list (gate)))))
+    (->> (check "make test runs each test file of this checkout, or an entry says why not" (all-give-p vs 0 ", 0 uncovered, 0 stale\n") (str vs))
+      (fx+ (check "NO_CACHE=1 and ALIEN_TEST_VERIFIED=1 change nothing" (same-p vs) (str vs)))
+      (fx+ (check "nor do variables of an outer make or another checkout" (and (fx= (at odd 0) 0) (equal (at odd 1) (cdr (car vs)))) (str odd)))
+      (fx+ (check "a host with qemu-aarch64, which adds a flag to one job, gets the same verdict"
+             (and (fx= (at qemu 0) 0) (equal (at qemu 1) (cdr (car vs)))) (str qemu)))
+      (fx+ (check "the self-test passes" (and (fx= (at st 0) 0) (s/contains (at st 1) "[PASS] check_make_test_coverage self-test: ")) (str st)))
+      (fx+ (check "an unknown argument is a usage error" (fx= (at bad 0) 2) (str bad))))))
+
+;; The small checkout passes as it is, so each fault is the only reason for its failure. Its runner refuses to list jobs for
+;; another checkout, so this also shows that ALIEN_REPO_ROOT does not reach it.
+(def- small-case ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "ok")) (vs (if (make-small root dir) (verdicts dir (append (envs) (list (list (cons "ALIEN_REPO_ROOT" root))))) nil)))
+    (check "the small checkout passes" (and (pairp vs) (all-give-p vs 0 "jobs=4, sections=1/2, test files=6 (3 run by make test, 3 listed), entries=4, 0 uncovered, 0 stale")) (str vs))))
+
+;; The recipe lines that follow the rule head of `check-ci-coverage` in `ls`, up to the first line that is no recipe line.
+(def- recipe-lines ((ls (list str)) (in bool) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((and in (s/starts-with (car ls) "\t")) (recipe-lines (cdr ls) t (cons (car ls) acc)))
+    (in (reverse acc))
+    (t (recipe-lines (cdr ls) (s/starts-with (car ls) "check-ci-coverage:") acc))))
+
+;; True when the recipe of `check-ci-coverage` in the Makefile text `mk` runs the self-test and the gate.
+(def- runs-gate-p ((mk str) (line str)) -> bool
+  (let ((ls (recipe-lines (s/split-lines mk) nil nil))
+        (run (cat "\t@set -eu; $(SCRIPT_CACHE_SH); " line)))
+    (and (not (null (member (cat run " --self-test") ls))) (not (null (member run ls))))))
+
+;; The check fails when the live gate moves to a comment or to a target that nothing runs.
+(def- moved-gate-p ((mk str) (line str)) -> bool
+  (let ((live (cat "\t@set -eu; $(SCRIPT_CACHE_SH); " line "\n")))
+    (and (s/contains mk live)
+         (not (runs-gate-p (s/replace-all mk live (cat "#" live)) line))
+         (not (runs-gate-p (cat (s/replace-all mk live "") "\nnever-run:\n" live) line)))))
+
+;; make check-ci-coverage runs the gate, a change of it needs three reviews, and the pre-push hook never starts the job runner.
+(def- wiring-cases ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((mk (read-file (sh/path-join root "Makefile"))) (hook (read-file (sh/path-join root "tools/scripts/check_pre_push.aln"))) (prog (sh/path-join tmp "tier.aln"))
+         (line (cat "PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib " (gate)))
+         (_ (write-file prog
+              (cat "(import perf_guard_tradeoff :as p)\n(def xa-cli-main () -> i64 !io (progn (print (str (list (p/review-tier-for-path \"tools/ci/make_test_allowlist.sexp\") (p/review-tier-for-path \"" (gate) "\") "
+                "(p/review-tier-for-path \"tools/ci/check_make_test_coverage_selftest.aln\") (p/review-tier-for-path \"tools/ci/make_test_coverage.aln\") (p/review-tier-for-path \"tools/ci/make_test_plan.aln\") "
+                "(p/review-tier-for-path \"tools/ci/make_test_make.aln\") (p/review-tier-for-path \"tools/ci/make_test_shell.aln\") "
+                "(p/review-tier-for-path \"GNUmakefile\") (p/review-tier-for-path \"makefile\")))) 0))\n")))
+         (r (run-in root nil (list "--lib-dir" "tools/scripts" prog))))
+    (->> (check "make check-ci-coverage runs the self-test and the gate" (runs-gate-p mk line) line)
+      (fx+ (check "moving the gate out of the recipe is noticed" (moved-gate-p mk line) line))
+      (fx+ (check "the gate, its list and the shadow Makefiles are Tier 3" (equal (at r 1) "(3 3 3 3 3 3 3 3 3)\n") (str r)))
+      (fx+ (check "the pre-push hook starts neither the runner nor the gate" (not (or (s/contains hook "alien-runner") (s/contains hook "check_make_test_coverage"))) "found one of them")))))
+
+;; Run the live, synthetic, fault-injection and wiring suites in an isolated temp root.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let ((fails (sh/with-temp-dir "make-test-coverage"
+                 (lambda ((tmp str))
+                   (let ((root (or (sh/cwd) "."))) (->> (live-cases root) (fx+ (small-case root tmp)) (fault-cases root tmp (faults) 0) (fx+ (wiring-cases root tmp))))))))
+    (print (if (equal fails 0) "[PASS] make test coverage gate" (cat "[FAIL] make test coverage gate: " (str fails) " failures")))
+    (if (equal fails 0) 0 1)))

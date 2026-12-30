@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS VFS, kernel-service and host adapter boundary regressions.
+;;; Usage: build/alien-run --lib-dir lib tests/os/fs/os_vfs_service_sec_test.aln
 (import os :as os)
 (import os.host :as h)
 (import os.ref :as r)

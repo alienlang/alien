@@ -260,6 +260,24 @@
     (vec "a pull request that updates the pins passes" "new d1; echo z >> a/extra.txt; X=a/extra.txt; pair; ci a" (to-pr "d1" (skip)) 0 "0 violations")
     (vec "deleting the D2 helper fails" "new m0; g rm -q tools/scripts/pre_push/check-os-d2.aln; ci a" (topic "m0") 1 "forbidden deletion of tools/scripts/pre_push/check-os-d2.aln")))
 
+;; The static rules for the coverage gate of `make test`. That gate starts programs of the checkout, so the hook must judge a push
+;; without running it: the script in these cases would print a line.
+(def- make-test-cases () -> (list any)
+  (let ((put "new m0; mkdir -p tools/ci; L=tools/ci/make_test_allowlist.sexp; S=tools/ci/check_make_test_coverage.aln; echo '(def xa-cli-main () -> i64 !io (progn (print \"GATE-RAN\") 1))' > $S; ")
+        (good "echo '(make-test-allowlist (version 1) (min-jobs 1) (make-pins) (entries))' > $L; "))
+    (list
+      (vec "a GNUmakefile fails on a topic push" "new m0; echo 'test:' > GNUmakefile; ci a" (topic "m0") 1 "forbidden root file GNUmakefile")
+      (vec "a GNUmakefile fails when staged" "g reset -q --soft HEAD^" (staged "m0") 1 "forbidden root file GNUmakefile")
+      (vec "a makefile fails on a push to main" "new m0; echo 'test:' > makefile; ci d" (to-main "m0") 1 "forbidden root file makefile")
+      (vec "removing one passes" "new m0; echo 'test:' > gnumakefile; ci a; g tag -f shadow; g rm -q gnumakefile; ci b" (topic "shadow") 0 "0 violations")
+      (vec "a makefile below the root passes" "new m0; echo 'test:' > a/makefile; ci a" (topic "m0") 0 "0 violations")
+      (vec "a good list passes and the gate does not run" (cat put good "ci a") (topic "m0") 0 "0 violations" "GATE-RAN")
+      (vec "the same when staged" "g reset -q --soft HEAD^" (staged "m0") 0 "0 violations" "GATE-RAN")
+      (vec "a list that does not parse fails" (cat put "echo '(make-test-allowlist' > $L; ci a") (topic "m0") 1 "make_test_allowlist.sexp: does not parse" "GATE-RAN")
+      (vec "a staged list with a bad entry fails" (cat put "echo '(make-test-allowlist (version 1) (min-jobs 1) (make-pins) (entries (domain \"d\")))' > $L; g add -A") (staged "m0") 1 "make_test_allowlist.sexp: expected (section" "GATE-RAN")
+      (vec "deleting the list fails" (cat put good "ci a; g tag -f listed; g rm -q $L; ci b") (topic "listed") 1 "forbidden deletion of tools/ci/make_test_allowlist.sexp")
+      (vec "deleting the gate fails" "new listed; g rm -q tools/ci/check_make_test_coverage.aln" (staged "listed") 1 "forbidden deletion of tools/ci/check_make_test_coverage.aln"))))
+
 ;; Runs banned review and provider records through real commit messages and the range gate.
 (def- fallback-cases () -> (list any)
   (let ((setup "new m0; mkdir -p src; echo '(def g () -> i64 1)' > src/g.aln; ")
@@ -1373,12 +1391,13 @@ $why\"" (to-main "m0") 0 "[OS-AUDIT-EXEMPT]")
     (vec "docs" 12 (docs-cases))
     (vec "function-size" 83 (fn-size-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
+    (vec "make-test" 11 (make-test-cases))
     (vec "ci-gate" 17 (gate-cases))
     (vec "tree-checks" 26 (hygiene-cases root))
     (vec "os-audit" 72 (os-audit-cases))
     (vec "transport" 11 (transport-cases))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 22)
+(def- group-count () -> i64 23)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)

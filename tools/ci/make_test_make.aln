@@ -1,0 +1,826 @@
+;;; tools/ci/make_test_make.aln -- What the Makefile does, for the coverage gate of `make test`.
+;;; `parse-makefile` reads variables, prerequisites and recipes. A target counts only when make surely runs its recipe: it is
+;;; a literal word of `.PHONY`, one rule gives it a recipe, that rule is no double-colon, grouped or static pattern rule, it
+;;; has no target-specific variable, and nothing in the file can change how make reads or runs rules (`include`, `SHELL`,
+;;; `.ONESHELL`, `.IGNORE`, pattern-specific variables, computed targets and such). A recipe line counts only when all of its
+;;; make text is known: a `?=` variable, a variable that the file never assigns and each conditional are unknown, because
+;;; the environment can decide them. What make expands while it reads the file (`:=`, `::=`, rule headers) sees only the
+;;; assignments above it. The setup
+;;; variables that the recipes share (`SCRIPT_CACHE_SH`, `TOOL_PATH`, `TIMEOUT_120`) have fixed readings, and their
+;;; definitions are part of the pinned closure. Expansion has a byte limit, so no Makefile can make it run without end.
+;;; `integrity-errs` refuses text that can rewrite rules (`$(eval ...)`, computed names), and `runtime-closure` is the text of
+;;; those definitions and of every variable that the recipe of `test` expands or exports, so that the allowlist can pin it.
+
+(module make_test_make
+  (import str :as s)
+  (import ci_coverage :as cov)
+  (import crypto :as crypto)
+  (import make_test_shell :as sh2)
+  (export Makefile parse-makefile proven-err has-target-p phony-targets target-commands own-commands shell-text-p recipe-texts integrity-errs
+          size-errs runtime-closure closure-shell-errs)
+
+  ;; An assignment: operator, value, condition text ("" outside conditionals), whether it is target-specific, the line, and
+  ;; its number among the assignments of the file.
+  (type Assign (tuple str str str bool str i64))
+  ;; A recipe line: its text, whether it counts, and whether it stands in a conditional.
+  (type Line (tuple str bool))
+  ;; A prerequisite text: the text, whether it stands outside each conditional, and how many assignments stand above it.
+  (type Deps (tuple str bool i64))
+  ;; Parts of a Makefile: assigns (name -> assignments), nassign (assignments read so far), limit (while text is expanded as
+  ;; make reads the file: how many assignments it sees), rules (target -> recipe lines), deps (target -> Deps),
+  ;; exports (names), use (how the text being expanded matters: "text" that the shell reads, the "test" of `$(if ...)` or the
+  ;; "content" that another function works on), costs (name -> bytes that its expansion can take), nrules
+  ;; (rules read so far), recipes (target -> numbers of the rules that give it a recipe), computed (recipe rules with a
+  ;; computed target, as (number . targets)), bad (target -> why it is not proven) and global (why no target is proven).
+  (type Makefile (map str any))
+
+  ;; ===========================================================================
+  ;; Conditionals: a stack of the texts of the open ones
+  ;; ===========================================================================
+
+  ;; True when `tr` opens a conditional.
+  (def- cond-open-p ((tr str)) -> bool
+    (or (s/starts-with tr "ifdef ") (s/starts-with tr "ifndef ") (s/starts-with tr "ifeq") (s/starts-with tr "ifneq")))
+
+  ;; The stack after the conditional line `tr`.
+  (def- cond-step ((tr str) (stack (list str))) -> (list str)
+    (cond
+      ((cond-open-p tr) (cons tr stack))
+      ((null stack) stack)
+      ((equal tr "endif") (cdr stack))
+      (t (cons (cat tr " of " (car stack)) (cdr stack)))))
+
+  ;; True when `tr` is a conditional directive.
+  (def- cond-line-p ((tr str)) -> bool
+    (or (cond-open-p tr) (equal tr "endif") (equal tr "else") (s/starts-with tr "else ")))
+
+  ;; The text of the conditionals of the stack, or "" outside each one.
+  (def- cond-text ((stack (list str))) -> str (if (null stack) "" (cat "[" (car stack) "]" (cond-text (cdr stack)))))
+
+  ;; ===========================================================================
+  ;; Lines
+  ;; ===========================================================================
+
+  ;; True when `x` ends in an odd number of backslashes.
+  (def- continued-p ((x str) (i i64) (n i64)) -> bool
+    (if (and (fx>= i 0) (fx= (at x i) 92)) (continued-p x (fx- i 1) (fx+ n 1)) (fx= (fxand n 1) 1)))
+
+  ;; Join each line that ends in a backslash with the next, keeping the line feed for the shell. `cur` holds the lines of the
+  ;; open logical line, newest first.
+  (def- join-lines ((ls (list str)) (cur (list str)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse (if (null cur) acc (cons (string-join (reverse cur) "\n") acc)))
+      (let ((ln (car ls)))
+        (if (continued-p ln (fx- (len ln) 1) 0)
+          (join-lines (cdr ls) (cons ln cur) acc)
+          (join-lines (cdr ls) nil (cons (if (null cur) ln (string-join (reverse (cons ln cur)) "\n")) acc))))))
+
+  ;; `ln` without its make comment and continuations, trimmed.
+  (def- make-text ((ln str)) -> str
+    (s/trim (s/replace-all (s/replace-all (cov/strip-unquoted-comment (s/replace-all ln "\\\n" " ")) "\t" " ") "\n" " ")))
+
+  ;; Index of the first `b` outside `$(...)` at or after `i`, or -1.
+  (def- top-index ((x str) (i i64) (depth i64) (b i64)) -> i64
+    (cond
+      ((fx>= i (len x)) -1)
+      ((or (fx= (at x i) 40) (fx= (at x i) 123)) (top-index x (fx+ i 1) (fx+ depth 1) b))
+      ((or (fx= (at x i) 41) (fx= (at x i) 125)) (top-index x (fx+ i 1) (fx- depth 1) b))
+      ((and (fx<= depth 0) (fx= (at x i) b)) i)
+      (t (top-index x (fx+ i 1) depth b))))
+
+  ;; The start of the operator that ends at the `=` at `e`.
+  (def- op-start ((x str) (e i64)) -> i64
+    (cond
+      ((fx= e 0) e)
+      ((fx= (at x (fx- e 1)) 58)
+       (if (and (fx>= e 2) (fx= (at x (fx- e 2)) 58)) (if (and (fx>= e 3) (fx= (at x (fx- e 3)) 58)) (fx- e 3) (fx- e 2)) (fx- e 1)))
+      ((or (fx= (at x (fx- e 1)) 63) (fx= (at x (fx- e 1)) 43) (fx= (at x (fx- e 1)) 33)) (fx- e 1))
+      (t e)))
+
+  ;; `x` without the words that may stand in front of a variable name.
+  (def- strip-modifiers ((x str)) -> str
+    (let ((t1 (s/trim x)))
+      (cond
+        ((s/starts-with t1 "override ") (strip-modifiers (sub t1 9 (len t1))))
+        ((s/starts-with t1 "export ") (strip-modifiers (sub t1 7 (len t1))))
+        ((s/starts-with t1 "unexport ") (strip-modifiers (sub t1 9 (len t1))))
+        ((s/starts-with t1 "private ") (strip-modifiers (sub t1 8 (len t1))))
+        (t t1))))
+
+  ;; (name op value target-specific) of an assignment line, or nil for another line.
+  (def- split-assign ((x str)) -> (list any)
+    (let ((e (top-index x 0 0 61)))
+      (if (fx< e 0)
+        nil
+        (let* ((o (op-start x e)) (lhs (sub x 0 o)) (co (top-index lhs 0 0 58))
+               (name (strip-modifiers (if (fx< co 0) lhs (sub lhs (fx+ co 1) (len lhs))))))
+          (if (or (equal name "") (s/contains name " ")) nil
+            (list name (sub x o (fx+ e 1)) (s/trim (sub x (fx+ e 1) (len x))) (fx>= co 0)
+              (exported-p (if (fx< co 0) lhs (sub lhs (fx+ co 1) (len lhs))))))))))
+
+  ;; True when the words in front of a variable name export it.
+  (def- exported-p ((lhs str)) -> bool (not (null (member "export" (s/split-ws lhs)))))
+
+  ;; ===========================================================================
+  ;; Parsing
+  ;; ===========================================================================
+
+  ;; Add an assignment of `name`, numbered in the order of the file.
+  (def- add-assign ((m Makefile) (name str) (op str) (value str) (cnd str) (own bool) (line str)) -> Makefile
+    (let ((a (vec op value cnd own line (get m "nassign"))))
+      (put (put m "nassign" (fx+ 1 (get m "nassign"))) "assigns" (put (get m "assigns") name (append (get-or (get m "assigns") name nil) (list a))))))
+
+  ;; Add a recipe line to each target of `ts`.
+  (def- add-recipe ((rules (map str (list Line))) (ts (list str)) (l Line)) -> (map str (list Line))
+    (if (null ts) rules (add-recipe (put rules (car ts) (append (get-or rules (car ts) nil) (list l))) (cdr ts) l)))
+
+  ;; Make sure that each target of `ts` is known, also without a recipe.
+  (def- add-targets ((rules (map str (list Line))) (ts (list str))) -> (map str (list Line))
+    (if (null ts) rules (add-targets (put rules (car ts) (get-or rules (car ts) nil)) (cdr ts))))
+
+  ;; Add each name of `ns` to the exports.
+  (def- add-exports ((m Makefile) (ns (list str))) -> Makefile
+    (if (null ns) m (add-exports (put m "exports" (put (get m "exports") (car ns) t)) (cdr ns))))
+
+  ;; ===========================================================================
+  ;; What keeps make from surely running a recipe
+  ;; ===========================================================================
+
+  ;; Variables that change how make reads or runs every recipe.
+  (def- global-var-p ((name str)) -> bool
+    (not (null (member name (list "SHELL" ".SHELLFLAGS" "MAKEFLAGS" "GNUMAKEFLAGS" "MFLAGS" ".RECIPEPREFIX" ".EXTRA_PREREQS")))))
+
+  ;; Special targets that change how make reads or runs every recipe.
+  (def- global-target-p ((name str)) -> bool
+    (not (null (member name (list ".ONESHELL" ".IGNORE" ".SECONDEXPANSION" ".POSIX")))))
+
+  ;; `m` with the reason `why` for which no target is proven.
+  (def- add-global ((m Makefile) (why str)) -> Makefile (put m "global" (cons why (get m "global"))))
+
+  ;; `m` with the reason `why` for which each target of `ts` is not proven.
+  (def- add-bad ((m Makefile) (ts (list str)) (why str)) -> Makefile
+    (if (null ts) m (add-bad (put m "bad" (put (get m "bad") (car ts) why)) (cdr ts) why)))
+
+  ;; True when a word of `ts` is a pattern.
+  (def- any-pattern-p ((ts (list str))) -> bool (and (pairp ts) (or (s/contains (car ts) "%") (any-pattern-p (cdr ts)))))
+
+  ;; True when a word of `ts` is a special target of `global-target-p`.
+  (def- any-global-target-p ((ts (list str))) -> bool
+    (and (pairp ts) (or (global-target-p (car ts)) (any-global-target-p (cdr ts)))))
+
+  ;; The lines of a `define` up to its `endef`, as (body . rest), read as GNU Make does: only a line without a tab in front
+  ;; whose first word is `define` or `endef` counts, so `override define` and `endef#` do neither.
+  (def- take-define ((ls (list str)) (depth i64) (acc (list str))) -> (pair str (list str))
+    (if (null ls)
+      (cons (string-join (reverse acc) "\n") nil)
+      (let* ((ws (if (s/starts-with (car ls) "\t") nil (s/split-ws (car ls)))) (hd (if (pairp ws) (car ws) "")))
+        (cond
+          ((and (equal hd "endef") (fx= depth 0)) (cons (string-join (reverse acc) "\n") (cdr ls)))
+          (t (take-define (cdr ls) (cond ((equal hd "endef") (fx- depth 1)) ((equal hd "define") (fx+ depth 1)) (t depth))
+               (cons (car ls) acc)))))))
+
+  ;; True when `tr` opens a `define`, also behind `override`, `export` and such.
+  (def- define-line-p ((tr str)) -> bool
+    (let ((x (strip-modifiers tr))) (or (equal x "define") (s/starts-with x "define "))))
+
+  ;; `name` without an assignment operator stuck to it, as in `define NAME:=`.
+  (def- define-name ((name str)) -> str
+    (let ((e (s/index-of name "="))) (if (fx< e 0) name (sub name 0 (op-start name e)))))
+
+  ;; The word behind `define` in `ws`, or "".
+  (def- word-after-define ((ws (list str))) -> str
+    (cond ((null ws) "") ((equal (car ws) "define") (if (pairp (cdr ws)) (cadr ws) "")) (t (word-after-define (cdr ws)))))
+
+  ;; Record a `define NAME` block.
+  (def- parse-define ((tr str) (ls (list str)) (stack (list str)) (m Makefile)) -> (pair Makefile (list str))
+    (let* ((ws (s/split-ws tr)) (name (define-name (word-after-define ws)))
+           (body (take-define ls 0 nil))
+           (m0 (add-assign m name "define" (car body) (cond-text stack) nil (cat tr "\n" (car body))))
+           (m1 (cond ((equal name "") (add-global m0 (cat "a define has no name: " tr)))
+                     ((global-var-p name) (add-global m0 (cat "the Makefile sets " name)))
+                     (t m0))))
+      (cons (if (exported-p tr) (add-exports m1 (list name)) m1) (cdr body))))
+
+  ;; Add the prerequisite text of a rule to each target of `ts`.
+  (def- add-deps ((m Makefile) (ts (list str)) (d Deps)) -> Makefile
+    (if (null ts)
+      m
+      (add-deps (put m "deps" (put (get m "deps") (car ts) (append (get-or (get m "deps") (car ts) nil) (list d)))) (cdr ts) d)))
+
+  ;; Note what the assignment `as` of the line `tr` in the state `state` does to the proof.
+  (def- note-assign ((m Makefile) (tr str) (as (list any))) -> Makefile
+    (let ((name (car as)))
+      (cond
+        ((global-var-p name) (add-global m (cat "the Makefile sets " name)))
+        ((not (nth 3 as)) m)
+        (t (let ((ts (cov/split-hws (sub tr 0 (top-index tr 0 0 58)))))
+             (if (any-pattern-p ts) (add-global m (cat "a pattern-specific variable is set: " tr)) (add-bad m ts "it has target-specific variables")))))))
+
+  ;; Note what the header of the rule `tr` with the targets `head` does to the proof.
+  (def- note-rule ((m Makefile) (tr str) (head (list str)) (co i64)) -> Makefile
+    (let* ((semi (top-index tr co 0 59)) (end (if (fx< semi 0) (len tr) semi))
+           (double (and (fx< (fx+ co 1) (len tr)) (fx= (at tr (fx+ co 1)) 58))))
+      (cond
+        ((any-global-target-p head) (add-global m (cat "the Makefile has " (car head))))
+        (double (add-bad m head "it has a double-colon rule"))
+        ((s/ends-with (s/trim (sub tr 0 co)) "&") (add-bad m head "it is in a grouped rule"))
+        ((fx>= (top-index (sub tr 0 end) (fx+ co 1) 0 58) 0) (add-bad m head "it is in a static pattern rule"))
+        (t m))))
+
+  ;; ===========================================================================
+  ;; Parsing a line that is no recipe and no conditional
+  ;; ===========================================================================
+
+  ;; True for a line that makes make read another file or load code.
+  (def- include-line-p ((ws (list str))) -> bool
+    (and (pairp ws) (not (null (member (car ws) (list "include" "-include" "sinclude" "load" "-load"))))))
+
+  ;; Record an assignment line.
+  (def- parse-assign-line ((tr str) (as (list any)) (stack (list str)) (m Makefile)) -> Makefile
+    (let* ((name (car as))
+           (m1 (note-assign (add-assign m name (nth 1 as) (nth 2 as) (cond-text stack) (nth 3 as) tr) tr as)))
+      (if (nth 4 as) (add-exports m1 (list name)) m1)))
+
+  ;; Record the header of a rule with the colon at `co`, as (makefile . targets).
+  (def- parse-rule ((tr str) (co i64) (stack (list str)) (m0 Makefile)) -> (pair Makefile (list str))
+    (let* ((head (cov/split-hws (cov/strip-grouped-amp (sub tr 0 co)))) (semi (top-index tr co 0 59))
+           (m (note-rule (put m0 "nrules" (fx+ 1 (get m0 "nrules"))) tr head co))
+           (m1 (put m "rules" (add-targets (get m "rules") head)))
+           (m2 (if (fx< semi 0) m1 (add-recipe-line m1 head (vec (sub tr (fx+ semi 1) (len tr)) (null stack)))))
+           (prereqs (s/trim (sub tr (fx+ co 1) (if (fx< semi 0) (len tr) semi))))
+           (m3 (if (equal prereqs "") m2 (add-deps m2 head (vec prereqs (null stack) (get m2 "nassign"))))))
+      (cons m3 head)))
+
+  ;; Record a line that is no recipe and no conditional, and return (makefile . targets of a rule or nil).
+  (def- parse-plain ((tr str) (stack (list str)) (m Makefile)) -> (pair Makefile (list str))
+    (let* ((as (split-assign tr)) (ws (s/split-ws tr)) (co (top-index tr 0 0 58)))
+      (cond
+        ((not (null as)) (cons (parse-assign-line tr as stack m) nil))
+        ((include-line-p ws)
+         (cons (add-global m (cat "the Makefile reads another file: " tr)) nil))
+        ((and (pairp ws) (equal (car ws) "export")) (cons (add-exports m (cdr ws)) nil))
+        ((and (pairp ws) (equal (car ws) "undefine"))
+         (cons (if (pairp (cdr ws)) (add-assign m (cadr ws) "undefine" "" (cond-text stack) nil tr) m) nil))
+        ((fx< co 0) (cons m nil))
+        (t (parse-rule tr co stack m)))))
+
+  ;; `m` with the number of the open rule among the recipes of each target of `ts`.
+  (def- count-recipe ((m Makefile) (ts (list str)) (n i64)) -> Makefile
+    (if (null ts)
+      m
+      (let ((old (get-or (get m "recipes") (car ts) nil)))
+        (count-recipe (if (and (pairp old) (fx= (car old) n)) m (put m "recipes" (put (get m "recipes") (car ts) (cons n old)))) (cdr ts) n))))
+
+  ;; True when a target of `ts` has a make reference.
+  (def- any-computed-p ((ts (list str))) -> bool (and (pairp ts) (or (s/contains (car ts) "$") (any-computed-p (cdr ts)))))
+
+  ;; `m` with the recipe line `l` of the open rule for the targets `ts`.
+  (def- add-recipe-line ((m Makefile) (ts (list str)) (l Line)) -> Makefile
+    (let ((m1 (put m "rules" (add-recipe (get m "rules") ts l))))
+      (count-recipe (if (any-computed-p ts) (put m1 "computed" (cons (vec (get m "nrules") ts (get m "nassign")) (get m1 "computed"))) m1)
+        ts (get m "nrules"))))
+
+  ;; Walk the logical lines. `ts` holds the targets of the open rule. Without one, make reads a line with a tab in front as
+  ;; a directive, which this gate does not follow.
+  (def- parse-loop ((ls (list str)) (stack (list str)) (ts (list str)) (m Makefile)) -> Makefile
+    (if (null ls)
+      m
+      (let* ((ln (car ls)) (tr (make-text ln)))
+        (cond
+          ((s/starts-with ln "\t")
+           (parse-loop (cdr ls) stack ts
+             (cond
+               ((pairp ts) (add-recipe-line m ts (vec (sub ln 1 (len ln)) (null stack))))
+               ((equal tr "") m)
+               (t (add-global m (cat "a line with a tab in front stands outside a rule: " tr))))))
+          ((equal tr "") (parse-loop (cdr ls) stack ts m))
+          ((cond-line-p tr) (parse-loop (cdr ls) (cond-step tr stack) ts m))
+          ((define-line-p tr)
+           (let ((r (parse-define tr (cdr ls) stack m))) (parse-loop (cdr r) stack nil (car r))))
+          (t
+           (let ((r (parse-plain tr stack m))) (parse-loop (cdr ls) stack (cdr r) (car r))))))))
+
+  ;; Count the recipe of each computed target of `cs` under its expanded names. A name that cannot be known may be any
+  ;; target; when every word of it surely holds a `/`, it may only be a phony target with a `/`.
+  (def- resolve-computed ((m Makefile) (cs (list (tuple i64 (list str) i64)))) -> Makefile
+    (if (null cs)
+      m
+      (let ((c (car cs))) (resolve-computed (resolve-target m (at c 1) (at c 0) (at c 2)) (cdr cs)))))
+
+  ;; `resolve-computed` for the targets `ts` of the rule `n`, which sees `lim` assignments.
+  (def- resolve-target ((m Makefile) (ts (list str)) (n i64) (lim i64)) -> Makefile
+    (cond
+      ((null ts) m)
+      ((not (s/contains (car ts) "$")) (resolve-target m (cdr ts) n lim))
+      (t (let ((x (if (line-fits-p m (car ts)) (expand (put m "limit" lim) (car ts) 0) (sh2/unknown))))
+           (resolve-target
+             (cond
+               ((known-p x) (count-recipe m (s/split-ws x) n))
+               ((slashed-p m (at-limit (list (car ts)) lim) (step-limit)) (add-bad m (slashed-phony m) (cat "another rule for " (car ts) " may name it")))
+               (t (add-global m (cat "a rule has a target that this gate cannot know: " (car ts)))))
+             (cdr ts) n lim)))))
+
+  ;; The words of a `.PHONY` line that hold a `/`.
+  (def- slashed-phony ((m Makefile)) -> (list str) (with-slash (dep-texts (get-or (get m "deps") ".PHONY" nil))))
+
+  ;; The words of the texts `ds` that hold a `/`.
+  (def- with-slash ((ds (list str))) -> (list str)
+    (if (null ds) nil (append (slash-words (s/split-ws (car ds))) (with-slash (cdr ds)))))
+
+  ;; The words of `ws` that hold a `/`.
+  (def- slash-words ((ws (list str))) -> (list str)
+    (cond ((null ws) nil) ((s/contains (car ws) "/") (cons (car ws) (slash-words (cdr ws)))) (t (slash-words (cdr ws)))))
+
+  ;; The texts of the prerequisites `ds`.
+  (def- dep-texts ((ds (list Deps))) -> (list str) (if (null ds) nil (cons (at (car ds) 0) (dep-texts (cdr ds)))))
+
+  ;; Most words that `slashed-p` looks at, so nested variables cannot make it run long.
+  (def- step-limit () -> i64 512)
+
+  ;; Each word of `ws` with the number of assignments `lim` that it sees.
+  (def- at-limit ((ws (list str)) (lim i64)) -> (list (pair str i64))
+    (if (null ws) nil (cons (cons (car ws) lim) (at-limit (cdr ws) lim))))
+
+  ;; True when every word of `ws` surely holds a `/` once make expanded it: it has one in front, or each word of the value
+  ;; or prefix that it starts with does.
+  (def- slashed-p ((m Makefile) (ws (list (pair str i64))) (steps i64)) -> bool
+    (cond
+      ((null ws) t)
+      ((fx<= steps 0) nil)
+      (t (let ((w (car (car ws))) (lim (cdr (car ws))))
+           (if (s/starts-with w "$(")
+             (let ((more (behind-ref m (sub w 2 (fx- (ref-end w 1 0) 1)) lim)))
+               (and (pairp more) (slashed-p m (append more (cdr ws)) (fx- steps 1))))
+             (and (s/contains (sub w 0 (let ((d (next-ref w 0))) (if (fx< d 0) (len w) d))) "/")
+                  (slashed-p m (cdr ws) (fx- steps 1))))))))
+
+  ;; The words that decide for the reference with the inner text `body`: those of the prefix of `addprefix`, or of the value
+  ;; that the one unconditional `=` or `:=` of a variable above gives. Nil when there are none, as an empty value leaves the
+  ;; rest of the word alone.
+  (def- behind-ref ((m Makefile) (body str) (lim i64)) -> (list (pair str i64))
+    (cond
+      ((s/starts-with body "addprefix ")
+       (let ((c (top-index body 0 0 44))) (if (fx> c 0) (at-limit (top-words (s/trim (sub body 10 c)) 0 0 0 nil) lim) nil)))
+      ((or (s/contains body " ") (s/contains body "$")) nil)
+      (t (let ((as (get-or (get m "assigns") body nil)))
+           (if (and (pairp as) (null (cdr as)) (fixed-assign-p (car as)) (fx< (at (car as) 5) lim))
+             (at-limit (top-words (at (car as) 1) 0 0 0 nil) (if (equal (at (car as) 0) "=") lim (at (car as) 5)))
+             nil)))))
+
+  ;; True for an assignment that surely sets the value that it says: unconditional `=`, `:=` or `::=`, for every target,
+  ;; without `override`.
+  (def- fixed-assign-p ((a Assign)) -> bool
+    (and (not (null (member (at a 0) (list "=" ":=" "::=" ":::=")))) (equal (at a 2) "") (not (at a 3)) (not (override-p (at a 4)))))
+
+  ;; The words of `x` from `i`, split at blanks outside brackets.
+  (def- top-words ((x str) (i i64) (from i64) (depth i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i (len x)) (reverse (if (fx< from i) (cons (sub x from i) acc) acc)))
+      ((or (fx= (at x i) 40) (fx= (at x i) 123)) (top-words x (fx+ i 1) from (fx+ depth 1) acc))
+      ((or (fx= (at x i) 41) (fx= (at x i) 125)) (top-words x (fx+ i 1) from (fx- depth 1) acc))
+      ((and (fx<= depth 0) (or (fx= (at x i) 32) (fx= (at x i) 9)))
+       (top-words x (fx+ i 1) (fx+ i 1) depth (if (fx< from i) (cons (sub x from i) acc) acc)))
+      (t (top-words x (fx+ i 1) from depth acc))))
+
+  ;; Variables, prerequisites and recipes of the Makefile text `mk`.
+  (def parse-makefile ((mk str)) -> Makefile
+    (let* ((m (parse-loop (join-lines (s/split-lines mk) nil nil) nil nil
+                (map "assigns" (map) "nassign" 0 "limit" 1000000000 "use" "text" "rules" (map) "deps" (map) "exports" (map) "costs" (map)
+                  "nrules" 0 "recipes" (map) "computed" nil "bad" (map) "global" nil)))
+           (m1 (put m "costs" (costs-of m (map-keys (get m "assigns")) (map)))))
+      (resolve-computed m1 (get m1 "computed"))))
+
+  ;; ===========================================================================
+  ;; Size limit
+  ;; ===========================================================================
+
+  ;; Most bytes that the expansion of one variable or recipe line may take.
+  (def- expansion-limit () -> i64 262144)
+
+  ;; `n` capped just above the limit.
+  (def- capped ((n i64)) -> i64 (if (fx> n (expansion-limit)) (fx+ (expansion-limit) 1) n))
+
+  ;; The cost of each variable of `ns`, taken once.
+  (def- costs-of ((m Makefile) (ns (list str)) (memo (map str i64))) -> (map str i64)
+    (if (null ns) memo (costs-of m (cdr ns) (cost-of m (car ns) memo (map)))))
+
+  ;; `memo` with the cost of the variable `name`: its own bytes, plus one and the cost of each reference. A variable that
+  ;; refers to itself costs more than the limit. One with several assignments is never expanded.
+  (def- cost-of ((m Makefile) (name str) (memo (map str i64)) (open (map str bool))) -> (map str i64)
+    (cond
+      ((has memo name) memo)
+      ((pairp (cdr (get-or (get m "assigns") name nil))) (put memo name 0))
+      ((has open name) (put memo name (capped (fx+ (expansion-limit) 1))))
+      (t (let* ((as (get-or (get m "assigns") name nil))
+                (texts (assign-values as nil))
+                (rs (assign-refs as nil))
+                (inner (costs-under m rs memo (put open name t))))
+           (if (has inner name) inner (put inner name (cost-sum rs inner (capped (text-bytes texts 0)))))))))
+
+  ;; `memo` with the cost of each name of `ns`, under the open names `open`.
+  (def- costs-under ((m Makefile) (ns (list str)) (memo (map str i64)) (open (map str bool))) -> (map str i64)
+    (if (null ns) memo (costs-under m (cdr ns) (cost-of m (car ns) memo open) open)))
+
+  ;; The values of the assignments `as`.
+  (def- assign-values ((as (list Assign)) (acc (list str))) -> (list str)
+    (if (null as) acc (assign-values (cdr as) (cons (at (car as) 1) acc))))
+
+  ;; The bytes of the texts `xs` added to `n`.
+  (def- text-bytes ((xs (list str)) (n i64)) -> i64 (if (null xs) n (text-bytes (cdr xs) (fx+ n (len (car xs))))))
+
+  ;; `n` plus one and the cost of each name of `rs`, capped.
+  (def- cost-sum ((rs (list str)) (costs (map str i64)) (n i64)) -> i64
+    (if (or (null rs) (fx> n (expansion-limit)))
+      (capped n)
+      (cost-sum (cdr rs) costs (fx+ n (fx+ 1 (get-or costs (car rs) 0))))))
+
+  ;; True when the expansion of the recipe line `x` stays below the limit.
+  (def- line-fits-p ((m Makefile) (x str)) -> bool
+    (fx<= (cost-sum (refs x 0 nil) (get m "costs") (capped (len x))) (expansion-limit)))
+
+  ;; One problem for each variable and recipe line whose expansion passes the limit.
+  (def size-errs ((m Makefile)) -> (list str)
+    (append (big-vars m (s/sort-strings (map-keys (get m "costs")))) (big-lines m (s/sort-strings (map-keys (get m "rules"))))))
+
+  ;; `size-errs` for the variables `ns`.
+  (def- big-vars ((m Makefile) (ns (list str))) -> (list str)
+    (cond
+      ((null ns) nil)
+      ((fx> (get (get m "costs") (car ns)) (expansion-limit))
+       (cons (cat "Makefile: " (car ns) " expands past the limit of " (str (expansion-limit)) " bytes") (big-vars m (cdr ns))))
+      (t (big-vars m (cdr ns)))))
+
+  ;; `size-errs` for the recipe lines of the targets `ts`.
+  (def- big-lines ((m Makefile) (ts (list str))) -> (list str)
+    (cond
+      ((null ts) nil)
+      ((all-fit-p m (get (get m "rules") (car ts)))  (big-lines m (cdr ts)))
+      (t (cons (cat "Makefile: a recipe line of " (car ts) " expands past the limit of " (str (expansion-limit)) " bytes") (big-lines m (cdr ts))))))
+
+  ;; True when each line of `ls` fits.
+  (def- all-fit-p ((m Makefile) (ls (list Line))) -> bool (or (null ls) (and (line-fits-p m (at (car ls) 0)) (all-fit-p m (cdr ls)))))
+
+  ;; ===========================================================================
+  ;; Expansion
+  ;; ===========================================================================
+
+  ;; Index after the bracket that closes the one open at `i`.
+  (def- ref-end ((x str) (i i64) (depth i64)) -> i64
+    (cond
+      ((fx>= i (len x)) i)
+      ((or (fx= (at x i) 40) (fx= (at x i) 123)) (ref-end x (fx+ i 1) (fx+ depth 1)))
+      ((or (fx= (at x i) 41) (fx= (at x i) 125)) (if (fx<= depth 1) (fx+ i 1) (ref-end x (fx+ i 1) (fx- depth 1))))
+      (t (ref-end x (fx+ i 1) depth))))
+
+  ;; True when the text being expanded sees each assignment of `as`, and there is one.
+  (def- all-above-p ((m Makefile) (as (list Assign))) -> bool
+    (and (pairp as) (fx< (at (car as) 5) (get m "limit")) (or (null (cdr as)) (all-above-p m (cdr as)))))
+
+  ;; The setup variables with a fixed reading: the script cache setup adds no program, the tool path only adds folders in
+  ;; front of `PATH`, and the time limit is a `timeout`. Their definitions are pinned with the closure. A reading holds only
+  ;; below the definitions, and only where it cannot change what make does: the empty readings in text for the shell, and the
+  ;; time limit also as the test of `$(if ...)`, which finds it set. `make` and the folder of the checkout have their
+  ;; built-in meaning while the file does not assign them.
+  (def- fixed-value ((m Makefile) (name str)) -> (? str)
+    (let ((as (get-or (get m "assigns") name nil)) (use (get m "use")))
+      (cond
+        ((or (equal name "SCRIPT_CACHE_SH") (equal name "TOOL_PATH")) (if (and (equal use "text") (all-above-p m as)) "" nil))
+        ((equal name "TIMEOUT_120") (if (and (not (equal use "content")) (all-above-p m as)) "timeout 1" nil))
+        ((has (get m "assigns") name) nil)
+        ((equal name "MAKE") "make")
+        ((equal name "CURDIR") ".")
+        (t nil))))
+
+  ;; The value of the variable `name`: known only for one plain assignment outside each conditional, without `override` or
+  ;; `define`, that the text being expanded sees. A `?=` default, or a name that the file never assigns, takes any value of
+  ;; the environment.
+  (def- var-value ((m Makefile) (name str) (depth i64)) -> str
+    (let ((fixed (fixed-value m name)) (as (get-or (get m "assigns") name nil)))
+      (cond
+        ((not (null fixed)) fixed)
+        ((null as) (sh2/unknown))
+        ((or (pairp (cdr as)) (fx> depth 8) (fx> (get-or (get m "costs") name 0) (expansion-limit))) (sh2/unknown))
+        (t
+         (let ((a (car as)))
+           (cond
+             ((or (not (equal (at a 2) "")) (at a 3) (override-p (at a 4)) (fx>= (at a 5) (get m "limit"))) (sh2/unknown))
+             ((equal (at a 0) "=") (expand m (at a 1) (fx+ depth 1)))
+             ((member (at a 0) (list ":=" "::=" ":::=")) (expand (put m "limit" (at a 5)) (at a 1) (fx+ depth 1)))
+             ((equal (at a 0) "?=") (sh2/weak))
+             (t (sh2/unknown))))))))
+
+  ;; True when an assignment line says `override`.
+  (def- override-p ((tr str)) -> bool
+    (let ((e (s/index-of tr "="))) (not (null (member "override" (s/split-ws (if (fx< e 0) tr (sub tr 0 e))))))))
+
+  ;; True for `subst 120,N,$(TIMEOUT_120)` with a positive number N, which gives the same `timeout` another time.
+  (def- retimed-p ((body str)) -> bool
+    (and (s/starts-with body "subst 120,") (s/ends-with body ",$(TIMEOUT_120)") (fx> (len body) 25)
+         (let ((n (sub body 10 (fx- (len body) 15)))) (and (s/digits-p n) (not (s/starts-with n "0"))))))
+
+  ;; The expansion of the reference with the inner text `body`.
+  (def- ref-value ((m Makefile) (body str) (depth i64)) -> str
+    (cond
+      ((retimed-p body) (if (equal (var-value m "TIMEOUT_120" depth) "timeout 1") "timeout 1" (sh2/unknown)))
+      ((function-p body) (function-value m body depth))
+      ((or (s/contains body " ") (s/contains body ",") (s/contains body "$")) (if (weak-ref-p m (refs (cat "$(x " body ")") 0 nil)) (sh2/weak) (sh2/unknown)))
+      (t (var-value m body depth))))
+
+  ;; True for a call of a make function that is worked out here.
+  (def- function-p ((body str)) -> bool
+    (or (s/starts-with body "if ") (s/starts-with body "filter ") (s/starts-with body "words ")
+        (s/starts-with body "strip ") (s/starts-with body "addprefix ") (s/starts-with body "addsuffix ")))
+
+  ;; The arguments of a function call, split at the commas outside `$(...)`, newest first in `acc`.
+  (def- call-args ((x str) (acc (list str))) -> (list str)
+    (let ((c (top-index x 0 0 44)))
+      (if (fx< c 0) (reverse (cons x acc)) (call-args (sub x (fx+ c 1) (len x)) (cons (sub x 0 c) acc)))))
+
+  ;; True when `x` has no text that this gate cannot know.
+  (def- known-p ((x str)) -> bool (not (or (s/contains x (sh2/unknown)) (s/contains x (sh2/weak)))))
+
+  ;; The value of the function call `body`, or unknown.
+  (def- function-value ((m Makefile) (body str) (depth i64)) -> str
+    (let* ((sp (s/index-of body " ")) (fn (sub body 0 sp)) (rest (sub body (fx+ sp 1) (len body))))
+      (cond
+        ((fx> depth 8) (sh2/unknown))
+        ((equal fn "if") (if-value m (call-args rest nil) depth))
+        ((equal fn "filter") (filter-value (put m "use" "content") (call-args rest nil) depth))
+        ((member fn (list "addprefix" "addsuffix")) (affix-value (put m "use" "content") (equal fn "addprefix") (call-args rest nil) depth))
+        (t (let ((x (expand (put m "use" "content") rest (fx+ depth 1))))
+             (cond
+               ((not (known-p x)) (sh2/unknown))
+               ((equal fn "words") (str (length (s/split-ws x))))
+               (t (string-join (s/split-ws x) " "))))))))
+
+  ;; `$(if C,T)` and `$(if C,T,E)`: only the branch that the condition picks is expanded.
+  (def- if-value ((m Makefile) (args (list str)) (depth i64)) -> str
+    (if (or (null args) (null (cdr args)) (pairp (cdr (cddr args))))
+      (sh2/unknown)
+      (let ((c (s/trim (expand (if (equal (get m "use") "content") m (put m "use" "test")) (s/trim (car args)) (fx+ depth 1)))))
+        (cond
+          ((not (known-p c)) (sh2/unknown))
+          ((not (equal c "")) (expand m (cadr args) (fx+ depth 1)))
+          ((pairp (cddr args)) (expand m (nth 2 args) (fx+ depth 1)))
+          (t "")))))
+
+  ;; `$(filter PATTERNS,TEXT)` for patterns without `%`.
+  (def- filter-value ((m Makefile) (args (list str)) (depth i64)) -> str
+    (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+      (sh2/unknown)
+      (let ((ps (expand m (car args) (fx+ depth 1))) (x (expand m (cadr args) (fx+ depth 1))))
+        (if (and (known-p ps) (known-p x) (not (s/contains ps "%")))
+          (string-join (kept (s/split-ws x) (s/split-ws ps)) " ")
+          (sh2/unknown)))))
+
+  ;; `$(addprefix AFFIX,TEXT)` when `front` holds, else `$(addsuffix AFFIX,TEXT)`.
+  (def- affix-value ((m Makefile) (front bool) (args (list str)) (depth i64)) -> str
+    (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))))
+      (sh2/unknown)
+      (let ((a (expand m (car args) (fx+ depth 1))) (x (expand m (cadr args) (fx+ depth 1))))
+        (if (and (known-p a) (known-p x)) (string-join (affixed (s/split-ws x) a front) " ") (sh2/unknown)))))
+
+  ;; Each word of `ws` with `a` in front when `front` holds, else behind.
+  (def- affixed ((ws (list str)) (a str) (front bool)) -> (list str)
+    (if (null ws) nil (cons (if front (cat a (car ws)) (cat (car ws) a)) (affixed (cdr ws) a front))))
+
+  ;; The words of `ws` that stand in `ps`.
+  (def- kept ((ws (list str)) (ps (list str))) -> (list str)
+    (cond ((null ws) nil) ((member (car ws) ps) (cons (car ws) (kept (cdr ws) ps))) (t (kept (cdr ws) ps))))
+
+  ;; Index of the first `$` at or after `i`, or -1.
+  (def- next-ref ((x str) (i i64)) -> i64
+    (cond ((fx>= i (len x)) -1) ((fx= (at x i) 36) i) (t (next-ref x (fx+ i 1)))))
+
+  ;; True when a variable of `ns` is a `?=` default.
+  (def- weak-ref-p ((m Makefile) (ns (list str))) -> bool
+    (and (pairp ns) (or (any-weak-assign-p (get-or (get m "assigns") (car ns) nil)) (weak-ref-p m (cdr ns)))))
+
+  ;; True when an assignment of `as` is `?=`.
+  (def- any-weak-assign-p ((as (list Assign))) -> bool (and (pairp as) (or (equal (at (car as) 0) "?=") (any-weak-assign-p (cdr as)))))
+
+  ;; Expand `x` from `i` the way make does before the shell sees it.
+  (def- expand-loop ((m Makefile) (x str) (i i64) (depth i64) (acc (list str))) -> str
+    (let ((d (next-ref x i)))
+      (cond
+        ((or (fx< d 0) (fx>= (fx+ d 1) (len x))) (string-join (reverse (cons (sub x i (len x)) acc)) ""))
+        (t
+         (let* ((n (at x (fx+ d 1))) (pre (sub x i d)))
+           (cond
+             ((fx= n 36) (expand-loop m x (fx+ d 2) depth (cons "$" (cons pre acc))))
+             ((or (fx= n 40) (fx= n 123))
+              (let ((e (ref-end x (fx+ d 1) 0)))
+                (expand-loop m x e depth (cons (ref-value m (sub x (fx+ d 2) (fx- e 1)) depth) (cons pre acc)))))
+             (t (expand-loop m x (fx+ d 2) depth (cons (sh2/unknown) (cons pre acc))))))))))
+
+  ;; `x` with its make references expanded.
+  (def- expand ((m Makefile) (x str) (depth i64)) -> str (expand-loop m x 0 depth nil))
+
+  ;; The commands of one recipe line. A `-` prefix ignores failures, so such a line does not count, and neither does a
+  ;; line with make text that cannot be known, which may hold any shell text.
+  (def- line-commands ((m Makefile) (l Line)) -> (list (list str))
+    (let* ((x (at l 0)) (p (prefix-end x 0)))
+      (if (or (not (at l 1)) (s/contains (sub x 0 p) "-") (not (line-fits-p m x)))
+        nil
+        (let ((text (expand m (sub x p (len x)) 0))) (if (known-p text) (sh2/live-commands text) nil)))))
+
+  ;; Index of the first byte of `x` that is no recipe prefix.
+  (def- prefix-end ((x str) (i i64)) -> i64
+    (if (and (fx< i (len x)) (let ((b (at x i))) (or (fx= b 64) (fx= b 45) (fx= b 43) (fx= b 32) (fx= b 9)))) (prefix-end x (fx+ i 1)) i))
+
+  ;; Each command of each line in `ls`, newest first in front of `acc`.
+  (def- lines-commands ((m Makefile) (ls (list Line)) (acc (list (list str)))) -> (list (list str))
+    (if (null ls) acc (lines-commands m (cdr ls) (onto (line-commands m (car ls)) acc))))
+
+  ;; `acc` with each element of `xs` in front.
+  (def- onto ((xs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (if (null xs) acc (onto (cdr xs) (cons (car xs) acc))))
+
+  ;; True when a `.PHONY` line outside each conditional names `tgt` as a literal word.
+  (def- phony-p ((m Makefile) (tgt str)) -> bool
+    (dep-named-p (get-or (get m "deps") ".PHONY" nil) tgt))
+
+  ;; True when a prerequisite text of `ds` names `tgt`.
+  (def- dep-named-p ((ds (list Deps)) (tgt str)) -> bool
+    (and (pairp ds)
+         (or (and (at (car ds) 1) (not (null (member tgt (s/split-ws (at (car ds) 0))))))
+             (dep-named-p (cdr ds) tgt))))
+
+  ;; Why make may not run the recipe of `tgt` that this gate reads, or "".
+  (def proven-err ((m Makefile) (tgt str)) -> str
+    (cond
+      ((pairp (get m "global")) (car (get m "global")))
+      ((not (phony-p m tgt)) "it is not listed in .PHONY, so make may skip its recipe")
+      ((pairp (cdr (get-or (get m "recipes") tgt nil))) "it has more than one recipe, and make runs only the last one")
+      ((has (get m "bad") tgt) (get (get m "bad") tgt))
+      (t "")))
+
+  ;; The known words of a prerequisite text that stands outside each conditional.
+  (def- dep-words ((m Makefile) (d Deps)) -> (list str)
+    (if (not (and (at d 1) (line-fits-p m (at d 0))))
+      nil
+      (s/split-ws (s/replace-all (expand (put m "limit" (at d 2)) (at d 0) 0) "|" " "))))
+
+  ;; The prerequisites of `tgt` that make surely runs with it: the phony targets.
+  (def- deps-to-run ((m Makefile) (ds (list Deps))) -> (list str)
+    (if (null ds)
+      nil
+      (append (surely-run m (dep-words m (car ds))) (deps-to-run m (cdr ds)))))
+
+  ;; The words of `ws` that name a phony target.
+  (def- surely-run ((m Makefile) (ws (list str))) -> (list str)
+    (cond
+      ((null ws) nil)
+      ((and (has (get m "rules") (car ws)) (phony-p m (car ws))) (cons (car ws) (surely-run m (cdr ws))))
+      (t (surely-run m (cdr ws)))))
+
+  ;; (commands . seen) of `tgt`: the commands of its prerequisites, then of its recipe, each target once. A target that make
+  ;; may not run as read gives nothing, and neither do its prerequisites through it.
+  (def- walk-target ((m Makefile) (tgt str) (seen (map str bool)) (acc (list (list str))))
+      -> (pair (list (list str)) (map str bool))
+    (if (or (has seen tgt) (not (equal (proven-err m tgt) "")))
+      (cons acc seen)
+      (let ((r (walk-targets m (deps-to-run m (get-or (get m "deps") tgt nil)) (put seen tgt t) acc)))
+        (cons (lines-commands m (get-or (get m "rules") tgt nil) (car r)) (cdr r)))))
+
+  ;; `walk-target` for each target of `ts`.
+  (def- walk-targets ((m Makefile) (ts (list str)) (seen (map str bool)) (acc (list (list str))))
+      -> (pair (list (list str)) (map str bool))
+    (if (null ts)
+      (cons acc seen)
+      (let ((r (walk-target m (car ts) seen acc)))
+        (walk-targets m (cdr ts) (cdr r) (car r)))))
+
+  ;; The commands that `make tgt` surely runs and checks, its prerequisites included.
+  (def target-commands ((m Makefile) (tgt str)) -> (list (list str))
+    (reverse (car (walk-target m tgt (map) nil))))
+
+  ;; The commands that the recipe of `tgt` alone surely runs and checks.
+  (def own-commands ((m Makefile) (tgt str)) -> (list (list str))
+    (if (equal (proven-err m tgt) "") (reverse (lines-commands m (get-or (get m "rules") tgt nil) nil)) nil))
+
+  ;; The targets that have a rule and stand in `.PHONY`.
+  (def phony-targets ((m Makefile)) -> (list str) (phony-of m (s/sort-strings (map-keys (get m "rules")))))
+
+  ;; The words of `ts` that `.PHONY` names.
+  (def- phony-of ((m Makefile) (ts (list str))) -> (list str)
+    (cond ((null ts) nil) ((phony-p m (car ts)) (cons (car ts) (phony-of m (cdr ts)))) (t (phony-of m (cdr ts)))))
+
+  ;; True when a rule of the file names `tgt`.
+  (def has-target-p ((m Makefile) (tgt str)) -> bool (has (get m "rules") tgt))
+
+  ;; The recipe lines of `tgt` as written, joined.
+  (def recipe-texts ((m Makefile) (tgt str)) -> str
+    (line-texts (get-or (get m "rules") tgt nil)))
+
+  ;; The text of each line.
+  (def- line-texts ((ls (list Line))) -> str (if (null ls) "" (cat (at (car ls) 0) "\n" (line-texts (cdr ls)))))
+
+  ;; ===========================================================================
+  ;; Integrity
+  ;; ===========================================================================
+
+  ;; Why the logical line `ln` can rewrite the Makefile, or "".
+  (def- line-risk ((ln str)) -> str
+    (let* ((recipe (s/starts-with ln "\t")) (x (if recipe ln (make-text ln))) (as (if recipe nil (split-assign x))))
+      (cond
+        ((any-in-p x (list "$(eval" "${eval" "$(guile" "${guile" "$(file " "${file ")) "can define rules and variables")
+        (recipe "")
+        ((and (not (null as)) (s/contains (car as) "$")) "assigns a computed name")
+        ((and (define-line-p x) (s/contains x "$")) "defines a computed name")
+        ((or (s/contains x ".RECIPEPREFIX") (s/contains x ".EXPORT_ALL_VARIABLES") (bare-export-p x)) "changes how make reads or runs recipes")
+        ((or (s/starts-with x "load ") (s/starts-with x "-load ")) "loads code into make")
+        (t ""))))
+
+  ;; True when `x` holds one of the texts `ys`.
+  (def- any-in-p ((x str) (ys (list str))) -> bool (and (pairp ys) (or (s/contains x (car ys)) (any-in-p x (cdr ys)))))
+
+  ;; True for `export` without a name, which exports every variable.
+  (def- bare-export-p ((x str)) -> bool
+    (let ((ws (s/split-ws x))) (and (not (null (member "export" ws))) (all-modifiers-p ws))))
+
+  ;; True when each word of `ws` is `export` or `override`.
+  (def- all-modifiers-p ((ws (list str))) -> bool
+    (or (null ws) (and (not (null (member (car ws) (list "export" "override")))) (all-modifiers-p (cdr ws)))))
+
+  ;; One problem for each line of `ls` that can rewrite the Makefile.
+  (def- risk-errs ((ls (list str)) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let ((why (line-risk (car ls))))
+        (risk-errs (cdr ls) (if (equal why "") acc (cons (cat "Makefile: `" (s/trim (car ls)) "` " why) acc))))))
+
+  ;; Problems of the whole text `mk`: nothing may generate rules or variable names.
+  (def integrity-errs ((mk str)) -> (list str) (risk-errs (join-lines (s/split-lines mk) nil nil) nil))
+
+  ;; ===========================================================================
+  ;; The variables that the run of `make test` depends on
+  ;; ===========================================================================
+
+  ;; Each name that `x` refers to as `$(NAME)` or `${NAME}`, also inside functions.
+  (def- refs ((x str) (i i64) (acc (list str))) -> (list str)
+    (let ((d (next-ref x i)))
+      (cond
+        ((or (fx< d 0) (fx>= (fx+ d 2) (len x))) acc)
+        ((fx= (at x (fx+ d 1)) 36) (refs x (fx+ d 2) acc))
+        ((or (fx= (at x (fx+ d 1)) 40) (fx= (at x (fx+ d 1)) 123))
+         (let ((e (name-end x (fx+ d 2)))) (refs x e (if (fx> e (fx+ d 2)) (cons (sub x (fx+ d 2) e) acc) acc))))
+        (t (refs x (fx+ d 2) acc)))))
+
+  ;; Index after the variable name at `i`.
+  (def- name-end ((x str) (i i64)) -> i64
+    (if (and (fx< i (len x)) (let ((b (at x i))) (or (cov/target-char-p b) (fx= b 46)))) (name-end x (fx+ i 1)) i))
+
+  ;; The references of each assignment of `as`.
+  (def- assign-refs ((as (list Assign)) (acc (list str))) -> (list str)
+    (if (null as) acc (assign-refs (cdr as) (refs (at (car as) 1) 0 acc))))
+
+  ;; `seen` closed over the references of the variables in `todo`.
+  (def- close-names ((m Makefile) (todo (list str)) (seen (map str bool))) -> (map str bool)
+    (cond
+      ((null todo) seen)
+      ((has seen (car todo)) (close-names m (cdr todo) seen))
+      (t (close-names m (append (assign-refs (get-or (get m "assigns") (car todo) nil) nil) (cdr todo)) (put seen (car todo) t)))))
+
+  ;; The text of each assignment of `name`, with its conditionals.
+  (def- assign-texts ((as (list Assign))) -> str
+    (if (null as) "" (cat (at (car as) 2) (at (car as) 4) "\n" (assign-texts (cdr as)))))
+
+  ;; The text of each variable of `ns`.
+  (def- names-text ((m Makefile) (ns (list str))) -> str
+    (if (null ns) "" (cat (assign-texts (get-or (get m "assigns") (car ns) nil)) (names-text m (cdr ns)))))
+
+  ;; Variables that the test programs read from their environment.
+  (def- program-vars () -> (list str) (list "ALIEN" "ALIEN_RUN" "ALIEN_BIN" "ALIEN_COMPILER"))
+
+  ;; The setup variables whose readings are fixed, so their definitions are pinned too.
+  (def- fixed-names () -> (list str) (list "SCRIPT_CACHE_SH" "TOOL_PATH" "TIMEOUT_120"))
+
+  ;; SHA-256 of the definitions of every variable that the recipe of `test` can expand or hand to the programs it starts,
+  ;; and of the setup variables with a fixed reading.
+  (def runtime-closure ((m Makefile)) -> str
+    (let* ((roots (append (refs (recipe-texts m "test") 0 nil)
+                    (append (map-keys (get m "exports")) (append (program-vars) (fixed-names)))))
+           (names (s/sort-strings (map-keys (close-names m roots (map))))))
+      (crypto/sha256-hex (names-text m names))))
+
+  ;; True when make runs a shell while it reads the text `x`.
+  (def shell-text-p ((x str)) -> bool (or (s/contains x "$(shell") (s/contains x "${shell")))
+
+  ;; True when an assignment of `as` runs a shell, by `$(shell ...)` or `!=`.
+  (def- shell-assign-p ((as (list Assign))) -> bool
+    (and (pairp as) (or (equal (at (car as) 0) "!=") (shell-text-p (at (car as) 4)) (shell-assign-p (cdr as)))))
+
+  ;; Problems of a shell that make runs for a variable that the recipe of `test` expands: its output would become recipe
+  ;; text.
+  (def closure-shell-errs ((m Makefile)) -> (list str)
+    (shell-errs m (s/sort-strings (map-keys (close-names m (refs (recipe-texts m "test") 0 nil) (map))))))
+
+  ;; One problem for each name of `ns` with a shell in a definition.
+  (def- shell-errs ((m Makefile) (ns (list str))) -> (list str)
+    (cond
+      ((null ns) nil)
+      ((shell-assign-p (get-or (get m "assigns") (car ns) nil))
+       (cons (cat "Makefile: " (car ns) " runs `$(shell ...)` or `!=`, and the recipe of `test` expands it") (shell-errs m (cdr ns))))
+      (t (shell-errs m (cdr ns)))))
+)

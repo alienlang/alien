@@ -5853,11 +5853,14 @@ test-repo-template: build/alien-compiler build/alien build/alien-run build/alien
 # Also replays a stalled package mirror against the package steps of fourteen jobs (about ten seconds, no network).
 # Also checks that the Lean shard plan runs every `verify` prerequisite and mutant slice exactly once.
 # Also runs the script of the `changes` job offline: whatever it cannot tell must route to the full matrix.
-check-ci-coverage: build/alien-run
+# Also checks that `make test` runs each test file, or that tools/ci/make_test_allowlist.sexp says what runs it instead.
+check-ci-coverage: build/alien-run build/alien-runner
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/apt_stall_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln --self-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/changes_job_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/nightly_start_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/runner/quick_db_skip_test.aln

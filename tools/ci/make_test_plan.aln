@@ -1,0 +1,185 @@
+;;; tools/ci/make_test_plan.aln -- Which test file one command surely runs, and what the jobs of `make test` run.
+;;; A command counts for a test file only in this form:
+;;;   [SAFE=value...] [env SAFE=value...] [timeout [-k TIME] TIME] build/alien-run [FLAG...] TEST_FILE
+;;; The flags cannot narrow or replace what runs, and nothing follows the file. No other program is followed: not an Alien
+;;; runner, not a script, not `build/alien --run`, which exits 0 whatever the function returns, and not a compiled program.
+;;; The jobs are read from the output of `build/alien-runner list-jobs`, one ("label" (wave ...) (kind K dir "D")
+;;; "NAME=value" ... "program" "argument" ...) line for each job, which fails `make test` when one of its commands fails. A job
+;;; counts only when it runs in the checkout itself and its kind starts the command as it is (`cmd`, `owned`) or with the
+;;; path of a fresh temp folder behind it (`temp-cmd`).
+
+(module make_test_plan
+  (import str :as s)
+  (import devtools.ci_coverage :as hook)
+  (import make_test_shell :as sh2)
+  (export Job pkg-runner test-path-p parse-jobs job-sections parse-sections executed-test normal-path)
+
+  ;; One job: its label, its words with the variables in front, the test file that it runs, or "", and its kind, or "" when it
+  ;; runs in another folder than the checkout.
+  (type Job (tuple str (list str) str str))
+
+  ;; True when `p` is a test file below tests/, as the allowlist classifies it.
+  (def test-path-p ((p str)) -> bool (hook/test-path-p p))
+
+  ;; The runner of the library sections.
+  (def pkg-runner () -> str "tests/run_pkg_test.aln")
+
+  ;; `w` without a leading `./`.
+  (def normal-path ((w str)) -> str (if (s/starts-with w "./") (normal-path (sub w 2 (len w))) w))
+
+  ;; True when `w` is a word that the shell and make pass on as it is: no variable, substitution, pattern or unknown text.
+  (def- literal-p ((w str)) -> bool
+    (and (fx> (len w) 0) (literal-from w 0)))
+
+  ;; `literal-p` from `i`.
+  (def- literal-from ((w str) (i i64)) -> bool
+    (or (fx>= i (len w))
+        (let ((b (at w i)))
+          (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+                   (fx= b 95) (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 44))
+               (literal-from w (fx+ i 1))))))
+
+  ;; ===========================================================================
+  ;; The executor grammar
+  ;; ===========================================================================
+
+  ;; True when the variable word `w` cannot skip or filter a test.
+  (def- safe-word-p ((w str)) -> bool
+    (let ((i (s/index-of w "=")))
+      (or (equal w "--unset=ALIEN_TEST_JOBS")
+          (and (fx> i 0) (sh2/env-safe-p (sub w 0 i) (sub w (fx+ i 1) (len w)))))))
+
+  ;; True when `w` is a word of the command env: NAME=value or --unset=NAME. A program has a slash or no equals sign.
+  (def- env-word-p ((w str)) -> bool
+    (let ((i (s/index-of w "="))) (or (s/starts-with w "--unset=") (and (fx> i 0) (not (s/contains (sub w 0 i) "/"))))))
+
+  ;; `words` behind its safe variables and `env`, or nil when one of them may skip a test.
+  (def- after-env ((words (list str))) -> (list str)
+    (cond
+      ((null words) nil)
+      ((env-word-p (car words)) (if (safe-word-p (car words)) (after-env (cdr words)) nil))
+      ((equal (car words) "env") (after-env (cdr words)))
+      (t words)))
+
+  ;; True for a time limit of `timeout`, such as `600` or `10m`, but not 0, which sets none.
+  (def- time-p ((w str)) -> bool
+    (let* ((n (len w)) (unit (and (fx> n 1) (member (sub w (fx- n 1) n) (list "s" "m" "h"))))
+           (digits (if unit (sub w 0 (fx- n 1)) w)))
+      (and (fx> (len digits) 0) (fx< (len digits) 10) (s/digits-p digits) (fx> (s/parse-int-strict digits) 0))))
+
+  ;; `words` behind `timeout [-k TIME] TIME`, which keeps the failure of its command, or `words` itself without `timeout`,
+  ;; or nil for another form.
+  (def- after-timeout ((words (list str))) -> (list str)
+    (cond
+      ((not (and (pairp words) (equal (car words) "timeout"))) words)
+      ((and (pairp (cdr words)) (equal (cadr words) "-k"))
+       (if (and (pairp (cddr words)) (time-p (nth 2 words)) (pairp (cdr (cddr words))) (time-p (nth 3 words))) (cddr (cddr words)) nil))
+      ((and (pairp (cdr words)) (time-p (cadr words))) (cddr words))
+      (t nil)))
+
+  ;; Flags of `build/alien-run` that take one value and cannot narrow a test.
+  (def- value-flags () -> (list str) (list "--lib-dir" "--caps" "--cache-dir" "--gc-size"))
+
+  ;; Flags of `build/alien-run` without a value that cannot narrow a test.
+  (def- switches () -> (list str)
+    (list "--strict-types" "-O0" "-O1" "-O2" "-O3" "-Os" "--no-cache" "--check-contracts"))
+
+  ;; True when `tail`, the words behind the test file `p`, cannot narrow what it runs: none, or the flag that the runner adds
+  ;; where it finds qemu-aarch64, which only makes a missing emulator fail.
+  (def- tail-ok-p ((p str) (tail (list str))) -> bool
+    (or (null tail)
+        (and (equal p "tests/multi_target/freestanding/alienos_target_test.aln") (equal tail (list "--require-live-a64")))))
+
+  ;; The test file that the words behind `build/alien-run` run: safe flags, the file, and no word that narrows it.
+  (def- run-path ((args (list str))) -> str
+    (cond
+      ((null args) "")
+      ((member (car args) (switches)) (run-path (cdr args)))
+      ((member (car args) (value-flags))
+       (if (and (pairp (cdr args)) (literal-p (cadr args))) (run-path (cddr args)) ""))
+      (t (let ((p (normal-path (car args))))
+           (if (and (literal-p (car args)) (test-path-p p) (tail-ok-p p (cdr args))) p "")))))
+
+  ;; The test file that the command `words` runs, or "".
+  (def executed-test ((words (list str))) -> str
+    (let ((ws (after-timeout (after-env words))))
+      (if (and (pairp ws) (equal (normal-path (car ws)) "build/alien-run")) (run-path (cdr ws)) "")))
+
+  ;; ===========================================================================
+  ;; The job plan
+  ;; ===========================================================================
+
+  ;; True when every element of `xs` is a string.
+  (def- strings-p ((xs any)) -> bool (or (null xs) (and (pairp xs) (stringp (car xs)) (strings-p (cdr xs)))))
+
+  ;; True when `x` is the second element of a job line: (wave N width N ...).
+  (def- wave-p ((x any)) -> bool (and (pairp x) (symbolp (car x)) (equal (str (car x)) "wave")))
+
+  ;; True when `x` is the third element of a job line: (kind K dir "D").
+  (def- kind-p ((x any)) -> bool
+    (and (pairp x) (pairp (cdr x)) (pairp (cddr x)) (pairp (cdr (cddr x))) (null (cddr (cddr x)))
+         (symbolp (car x)) (equal (str (car x)) "kind") (symbolp (cadr x)) (symbolp (nth 2 x)) (equal (str (nth 2 x)) "dir")
+         (stringp (nth 3 x))))
+
+  ;; The words behind the leading variables of `ws`.
+  (def- command-of ((ws (list str))) -> (list str) (if (and (pairp ws) (env-word-p (car ws))) (command-of (cdr ws)) ws))
+
+  ;; The job line `ln` as (label kind dir word...), or nil when `ln` is no job.
+  (def- job-words ((ln str)) -> (list str) !try
+    (let* ((r (xa-try (lambda () (parse-lisp ln))))
+           (forms (if (eq (at r 0) 'ok) (at r 1) nil))
+           (f (if (and (pairp forms) (null (cdr forms))) (car forms) nil))
+           (ok (and (pairp f) (stringp (car f)) (pairp (cdr f)) (wave-p (cadr f)) (pairp (cddr f)) (kind-p (nth 2 f))))
+           (words (if ok (cdr (cddr f)) nil)))
+      (if (and ok (strings-p words) (pairp (command-of words)))
+        (cons (car f) (cons (str (cadr (nth 2 f))) (cons (nth 3 (nth 2 f)) words)))
+        nil)))
+
+  ;; True for a kind of job whose command the runner starts, and whose failure fails the run.
+  (def- command-kind-p ((kind str)) -> bool (not (null (member kind (list "cmd" "owned" "temp-cmd")))))
+
+  ;; The job of the line that `job-words` read as `w`.
+  (def- job-of ((w (list str))) -> Job
+    (let* ((kind (if (equal (nth 2 w) ".") (cadr w) "")) (words (cdr (cddr w))))
+      (vec (car w) words (if (command-kind-p kind) (executed-test words) "") kind)))
+
+  ;; Read the lines `ls` of list-jobs, as (jobs . problems). A label must be unique.
+  (def- jobs-loop ((ls (list str)) (seen (map str bool)) (acc (list Job)) (errs (list str))) -> (pair (list Job) (list str)) !try
+    (if (null ls)
+      (cons (reverse acc) (reverse errs))
+      (let* ((ln (car ls)) (words (job-words ln)))
+        (cond
+          ((null words) (jobs-loop (cdr ls) seen acc (cons (cat "list-jobs printed a line that is no job: " ln) errs)))
+          ((has seen (car words)) (jobs-loop (cdr ls) seen acc (cons (cat "list-jobs has two jobs with the label " (car words)) errs)))
+          (t (jobs-loop (cdr ls) (put seen (car words) t) (cons (job-of words) acc) errs))))))
+
+  ;; Read the whole output of list-jobs, as (jobs . problems). No job at all is a problem.
+  (def parse-jobs ((text str)) -> (pair (list Job) (list str)) !try
+    (let ((ls (s/split-lines (s/rstrip-nl text))))
+      (if (or (null ls) (equal (s/trim text) "")) (cons nil (list "list-jobs printed no job")) (jobs-loop ls (map) nil nil))))
+
+  ;; `args` after its leading `--lib-dir DIR` pairs.
+  (def- after-lib-dirs ((args (list str))) -> (list str)
+    (if (and (pairp args) (equal (car args) "--lib-dir") (pairp (cdr args))) (after-lib-dirs (cddr args)) args))
+
+  ;; True when a word of `xs` starts with `-`.
+  (def- any-flag-p ((xs (list str))) -> bool
+    (and (pairp xs) (or (s/starts-with (car xs) "-") (any-flag-p (cdr xs)))))
+
+  ;; Selectors that the jobs hand to the section runner, as (selectors . problems). A flag such as --exclude would run less
+  ;; than its section names say, so any flag is a problem, and so is a temp folder behind the names.
+  (def job-sections ((jobs (list Job))) -> (pair (list str) (list str))
+    (if (null jobs)
+      (cons nil nil)
+      (let* ((j (car jobs)) (rest (job-sections (cdr jobs))) (ws (after-timeout (after-env (at j 1))))
+             (args (if (and (pairp ws) (equal (car ws) "build/alien-run")) (after-lib-dirs (cdr ws)) nil)))
+        (cond
+          ((not (and (pairp args) (equal (car args) (pkg-runner)))) rest)
+          ((not (member (at j 3) (list "cmd" "owned")))
+           (cons (car rest) (cons (cat "job " (at j 0) " does not run " (pkg-runner) " in the checkout with its section names alone") (cdr rest))))
+          ((or (null (cdr args)) (any-flag-p (cdr args)))
+           (cons (car rest) (cons (cat "job " (at j 0) " must hand plain section names to " (pkg-runner)) (cdr rest))))
+          (t (cons (append (cdr args) (car rest)) (cdr rest)))))))
+
+  ;; Read the output of --list-sections: one name per line.
+  (def parse-sections ((text str)) -> (list str) (s/split-ws text)))

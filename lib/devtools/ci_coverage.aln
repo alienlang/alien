@@ -1,16 +1,29 @@
 ;;; lib/devtools/ci_coverage.aln -- Hook-side policy for the fail-closed CI coverage gate.
 ;;; The audit engine lives in tools/ci/ci_coverage.aln. check_pre_push.aln must load from archives that carry only
 ;;; lib/ plus itself, so it imports only this module and runs the engine from the trusted ref.
+;;; The `make test` gate (tools/ci/check_make_test_coverage.aln) starts repository programs, so the hook never runs it. The
+;;; hook only refuses the changes that would switch it off, with the static checks here. That gate uses the same checks.
 
 (module devtools.ci_coverage
   (import sh :as sh)
   (import str :as s)
-  (export any-trigger-p gate-source-p push-deletion-errs gate-errs compile-gate merged-tree run-self-test)
+  (export AllowEntry AllowList any-trigger-p gate-source-p push-deletion-errs push-static-errs gate-errs compile-gate merged-tree
+          make-test-allowlist-path make-test-optional-doc shadow-makefile-p test-path-p parse-make-test-allowlist run-self-test)
+
+  ;; One audited gap of `make test`: kind (section, domain or file), name, explicit test files of a domain entry, then what covers
+  ;; it instead (make, optional or unwired), the arguments of that, and the reason.
+  (type AllowEntry (tuple str str (list str) str (list str) str))
+  ;; Parsed tools/ci/make_test_allowlist.sexp: the lowest allowed number of jobs, the entries, the syntax errors and the
+  ;; accepted digests of the variables that a proof of a target relies on.
+  (type AllowList (tuple i64 (list AllowEntry) (list str) (list str)))
 
   ;; Gate files whose deletion is always rejected, because losing any one of them would silently disable the audit.
   (def- protected-paths () -> (list str)
     (list "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "tools/ci/ci_coverage.aln"
-          "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln" "tools/ci/ci_nightly.aln" "lib/devtools/ci_coverage.aln"))
+          "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln" "tools/ci/ci_nightly.aln" "lib/devtools/ci_coverage.aln"
+          "tools/ci/make_test_allowlist.sexp" "tools/ci/check_make_test_coverage.aln" "tools/ci/check_make_test_coverage_selftest.aln"
+          "tools/ci/make_test_coverage.aln" "tools/ci/make_test_plan.aln" "tools/ci/make_test_make.aln" "tools/ci/make_test_shell.aln"
+          "tests/tooling/runner/make_test_coverage_test.aln"))
 
   ;; True when string `p` is an element of `xs`.
   (def- member-p ((p str) (xs (list str))) -> bool
@@ -32,22 +45,37 @@
     (and (pairp paths)
          (or (and (s/ends-with (car paths) ".aln") (or (s/starts-with (car paths) "lib/") (s/starts-with (car paths) "tools/ci/"))) (gate-source-p (cdr paths)))))
 
+  ;; True when `paths` has a source of the `make test` gate.
+  (def- make-test-source-p ((paths (list str))) -> bool
+    (and (pairp paths)
+         (or (s/starts-with (car paths) "tools/ci/make_test_") (s/starts-with (car paths) "tools/ci/check_make_test_coverage")
+             (equal (car paths) "lib/devtools/ci_coverage.aln")
+             (make-test-source-p (cdr paths)))))
+
+  ;; Build each script of `names` in the folder `td`; the first failure, or the last result.
+  (def- build-each ((run str) (td str) (names (list str)) (r (vec any))) -> (vec any) !exec
+    (if (or (null names) (not (fx= (at r 0) 0)))
+      r
+      (build-each run td (cdr names)
+        (sh/exec-timeout 120 (list (cons "ALIEN_DERIVED_CACHE" (cat td "/derived")) (cons "ALIEN_MACRO_CACHE" (cat td "/macro"))
+                                   (cons "ALIEN_MOD_CACHE" (cat td "/mod")) (cons "TMPDIR" td))
+          (list run "--build-only" "--cache-dir" (cat td "/cache") "--lib-dir" (cat td "/lib") (cat td "/" (car names))) ""))))
+
   ;; Compile, but never run, the engine of the index (`rev == ""`) or commit `rev`, from the files that the hook would take from the trusted
-  ;; ref, and prepend an error when that fails. `run` is alien-run and `env-pfx` the start of the git command. All caches and temporary
-  ;; files stay in a folder of its own, and it takes at most 120 s. Only for the pusher's own change: compiling runs its macros.
-  (def compile-gate ((run str) (env-pfx (list str)) (rev str) (errs (list str))) -> (list str) (!fs-ro !fs !exec)
+  ;; ref, and prepend an error when that fails; a change of the `make test` gate in `paths` compiles that gate too. `run` is
+  ;; alien-run and `env-pfx` the start of the git command. All caches and temporary files stay in a folder of its own, and each
+  ;; build takes at most 120 s. Only for the pusher's own change: compiling runs its macros.
+  (def compile-gate ((run str) (env-pfx (list str)) (rev str) (paths (list str)) (errs (list str))) -> (list str) (!fs-ro !fs !exec)
     (let* ((td (or (sh/mktemp-dir "prepush-gate-") "")) (in (lambda ((name str)) -> str (cat td "/" name)))
            (tree (if (equal rev "") (s/trim (at (sh/exec-cmd (list "git" "write-tree") "") 1)) rev))
            (ra (if (equal td "") (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
                  (sh/exec-cmd (append env-pfx (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" (in "gate.tar") tree "--" ":(glob)lib/*.aln" "lib/devtools" "tools/ci")) "")))
            (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" (in "gate.tar") "-C" td) "") ra))
-           (r (if (fx= (at rx 0) 0)
-                (sh/exec-timeout 120 (list (cons "ALIEN_DERIVED_CACHE" (in "derived")) (cons "ALIEN_MACRO_CACHE" (in "macro")) (cons "ALIEN_MOD_CACHE" (in "mod")) (cons "TMPDIR" td))
-                  (list run "--build-only" "--cache-dir" (in "cache") "--lib-dir" (in "lib") (in "tools/ci/check_ci_coverage.aln")) "")
-                rx))
+           (names (cons "tools/ci/check_ci_coverage.aln" (if (make-test-source-p paths) (list "tools/ci/check_make_test_coverage.aln") nil)))
+           (r (build-each run td names rx))
            (_rm (if (equal td "") nil (sh/rm-rf td))))
       (if (fx= (at r 0) 0) errs
-        (cons (cat "ci-coverage: tools/ci/check_ci_coverage.aln of this change does not compile. On main it would refuse every later push, also the one that repairs it: "
+        (cons (cat "ci-coverage: " (string-join names " or ") " of this change does not compile. On main it would refuse every later push, also the one that repairs it: "
                    (s/trim (cat (at r 1) (at r 2)))) errs))))
 
   ;; Tree of the merge of a pull request, or `head` when there are conflicts, which fail elsewhere.
@@ -64,6 +92,177 @@
   ;; Reject deletion of any CI coverage gate file, prepending the errors onto `errs`.
   (def push-deletion-errs ((dels (list str)) (errs (list str))) -> (list str)
     (push-deletion-loop (protected-paths) dels errs))
+
+  ;; The audited gaps of `make test`.
+  (def make-test-allowlist-path () -> str "tools/ci/make_test_allowlist.sexp")
+
+  ;; Lowercase the ASCII letters of `x`.
+  (def- lower-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (at x i))) (lower-loop x (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; True when `p` is, or lies below, a root entry that GNU Make reads instead of `Makefile`: `GNUmakefile` or `makefile`, in any
+  ;; letter case, because a file system may ignore the case.
+  (def shadow-makefile-p ((p str)) -> bool
+    (let* ((i (s/index-of p "/")) (top (if (fx< i 0) p (sub p 0 i))) (lo (lower-loop top 0 (len top) (strbuf-new (len top)))))
+      (or (equal lo "gnumakefile") (and (equal lo "makefile") (not (equal top "Makefile"))))))
+
+  ;; Prepend one error for each live path that would hide `Makefile` from make.
+  (def- shadow-errs ((paths (list str)) (dels (list str)) (errs (list str))) -> (list str)
+    (if (null paths)
+      errs
+      (shadow-errs (cdr paths) dels
+        (if (and (shadow-makefile-p (car paths)) (not (member-p (car paths) dels)))
+          (cons (cat "forbidden root file " (car paths) ": GNU Make reads it instead of Makefile") errs)
+          errs))))
+
+  ;; Every static rule for one push or index: no gate file goes away, nothing hides `Makefile`, and a changed allowlist of `make
+  ;; test` still parses. `text` is that allowlist in the pushed tree, or nil when Git cannot read it.
+  (def push-static-errs ((dels (list str)) (all (list str)) (text (? str)) (errs (list str))) -> (list str) !try
+    (let ((e0 (shadow-errs all dels (push-deletion-errs dels errs))) (al (make-test-allowlist-path)))
+      (cond
+        ((or (not (member-p al all)) (member-p al dels)) e0)
+        ((stringp text) (append (at (parse-make-test-allowlist text) 2) e0))
+        (t (cons (cat "cannot read " al " (fail-closed)") e0)))))
+
+  ;; ===========================================================================
+  ;; Allowlist of `make test`
+  ;; ===========================================================================
+
+  ;; True when `x` is a proper list of `n` elements.
+  (def- list-of-p ((x any) (n i64)) -> bool
+    (cond ((null x) (fx= n 0)) ((not (pairp x)) nil) (t (list-of-p (cdr x) (fx- n 1)))))
+
+  ;; True when `x` is a proper list of at least `n` elements.
+  (def- list-at-least-p ((x any) (n i64)) -> bool
+    (cond ((null x) (fx<= n 0)) ((not (pairp x)) nil) (t (list-at-least-p (cdr x) (fx- n 1)))))
+
+  ;; True when `x` is the symbol `name`.
+  (def- sym-p ((x any) (name str)) -> bool (and (symbolp x) (equal (str x) name)))
+
+  ;; True when `x` is a string of 1 or more printable ASCII bytes other than a space, a quote and a backslash.
+  (def- word-loop ((x str) (i i64)) -> bool
+    (or (fx>= i (len x))
+        (let ((b (at x i))) (and (fx> b 32) (fx< b 127) (not (fx= b 34)) (not (fx= b 92)) (word-loop x (fx+ i 1))))))
+  (def- word-p ((x any)) -> bool (and (stringp x) (fx> (len x) 0) (word-loop x 0)))
+
+  ;; The strings of `xs`, or nil when it is empty, is no proper list, or holds anything but nonempty strings.
+  (def- str-args ((xs any) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (pairp xs) (stringp (car xs)) (fx> (len (car xs)) 0)) (str-args (cdr xs) (cons (car xs) acc)))
+      (t nil)))
+
+  ;; The document that names each file of an `optional` entry.
+  (def make-test-optional-doc () -> str "docs/internals/make-test-coverage.md")
+
+  ;; What covers the gap: `(make TARGET...)`, `(optional PATH)` or `(unwired PATH)`, as (kind . arguments), or nil. An
+  ;; `optional` path is the one document of the optional files.
+  (def- parse-by ((x any)) -> (? (pair str (list str)))
+    (let* ((args (if (pairp x) (str-args (cdr x) nil) nil)) (n (length args)))
+      (cond
+        ((fx= n 0) nil)
+        ((sym-p (car x) "make") (cons "make" args))
+        ((not (fx= n 1)) nil)
+        ((sym-p (car x) "unwired") (cons "unwired" args))
+        ((and (sym-p (car x) "optional") (equal (car args) (make-test-optional-doc))) (cons "optional" args))
+        (t nil))))
+
+  ;; Basename of path `p` after its last `/`.
+  (def- base-name ((p str)) -> str
+    (let ((i (s/last-index-of p "/"))) (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
+
+  ;; True when `p` is a test file below `tests/`: `*_test.{aln,als}` or `test_*.{aln,als}`.
+  (def test-path-p ((p str)) -> bool
+    (and (s/starts-with p "tests/")
+         (or (s/ends-with p ".aln") (s/ends-with p ".als"))
+         (let ((b (base-name p)))
+           (and (fx> (len b) 9)
+                (or (s/ends-with b "_test.aln") (s/ends-with b "_test.als") (s/starts-with b "test_"))))))
+
+  ;; Parse the explicit test paths of `(domain NAME BY REASON PATH...)` as `(paths . err)`.
+  (def- parse-domain-paths ((name str) (pfx str) (xs any) (acc (list str))) -> (pair (list str) str)
+    (cond
+      ((null xs) (cons (reverse acc) ""))
+      ((not (and (word-p (car xs)) (s/starts-with (car xs) pfx) (test-path-p (car xs))))
+       (cons nil (cat "domain " name " path " (str (car xs)) " is not a test file below " pfx)))
+      (t (parse-domain-paths name pfx (cdr xs) (cons (car xs) acc)))))
+
+  ;; One entry, or the reason why `x` is none.
+  (def- parse-entry ((x any)) -> (pair (? AllowEntry) str)
+    (let* ((kind (if (and (pairp x) (symbolp (car x))) (str (car x)) "")) (dom (equal kind "domain"))
+           (ok (and (member-p kind (list "section" "domain" "file")) (if dom (list-at-least-p x 4) (list-of-p x 4)) (word-p (nth 1 x))))
+           (name (if ok (nth 1 x) "")) (by (if ok (parse-by (nth 2 x)) nil)) (why (if ok (nth 3 x) nil))
+           ;; No command can be proven to run a section or a folder as a whole.
+           (whole (or (equal kind "section") (and dom (null (cddr (cddr x))))))
+           (dp (if (and ok dom) (parse-domain-paths name (cat "tests/" name "/") (cddr (cddr x)) nil) (cons nil ""))))
+      (cond
+        ((not ok) (cons nil (cat "expected (section|file \"NAME\" BY \"REASON\") or (domain \"NAME\" BY \"REASON\" \"PATH\"...), got " (str x))))
+        ((and (equal kind "file") (not (test-path-p name))) (cons nil (cat "file " name " is no tests/**/*_test.{aln,als} or test_*.{aln,als}")))
+        ((and (not (equal kind "file")) (s/contains name "/")) (cons nil (cat kind " " name " must be a plain name")))
+        ((not (equal (cdr dp) "")) (cons nil (cdr dp)))
+        ((null by) (cons nil (cat kind " " name " needs (make TARGET...), (optional \"" (make-test-optional-doc) "\") or (unwired PATH)")))
+        ((and whole (equal (car by) "make")) (cons nil (cat kind " " name " cannot use (make ...): a target proves files, not a whole " kind)))
+        ((not (and (stringp why) (fx>= (len (s/trim why)) 20))) (cons nil (cat kind " " name " needs a reason of 20 characters or more")))
+        (t (cons (vec kind name (car dp) (car by) (cdr by) why) "")))))
+
+  ;; Record each path of `ps` in `seen` under `"file PATH"`, returning `(seen . errs)` with duplicate errors prepended.
+  (def- record-files ((ps (list str)) (seen (map str bool)) (errs (list str))) -> (pair (map str bool) (list str))
+    (if (null ps)
+      (cons seen errs)
+      (let ((k (cat "file " (car ps))))
+        (if (has seen k)
+          (record-files (cdr ps) seen (cons (cat "more than one entry for " k) errs))
+          (record-files (cdr ps) (put seen k t) errs)))))
+
+  ;; The key under which the entry `e` may appear once: a domain has one entry for each cover of its files.
+  (def- entry-key ((e AllowEntry)) -> str
+    (cat (at e 0) " " (at e 1) (if (pairp (at e 2)) (cat " " (at e 3) " " (string-join (at e 4) " ")) "")))
+
+  ;; Parse the entries `xs`. Each section, fixture domain and file path, and each cover of a domain, may appear at most once.
+  (def- parse-entries ((xs any) (seen (map str bool)) (acc (list AllowEntry)) (errs (list str))) -> (pair (list AllowEntry) (list str))
+    (cond
+      ((null xs) (cons (reverse acc) (reverse errs)))
+      ((not (pairp xs)) (cons (reverse acc) (reverse (cons "the entries are a dotted list" errs))))
+      (t
+       (let* ((r (parse-entry (car xs))) (e (car r)))
+         (if (null e)
+           (parse-entries (cdr xs) seen acc (cons (cdr r) errs))
+           (let ((key (entry-key e)))
+             (if (has seen key)
+               (parse-entries (cdr xs) seen acc (cons (cat "more than one entry for " key) errs))
+               (let ((rf (record-files (at e 2) (put seen key t) errs)))
+                 (if (eq (cdr rf) errs)
+                   (parse-entries (cdr xs) (car rf) (cons e acc) errs)
+                   (parse-entries (cdr xs) (car rf) acc (cdr rf)))))))))))
+
+  ;; True when `x` is a list headed by the symbol `name`.
+  (def- section-form-p ((x any) (name str)) -> bool (and (pairp x) (sym-p (car x) name)))
+
+  ;; `errs` with the path of the allowlist in front of each.
+  (def- in-allowlist ((errs (list str)) (acc (list str))) -> (list str)
+    (if (null errs) (reverse acc) (in-allowlist (cdr errs) (cons (cat (make-test-allowlist-path) ": " (car errs)) acc))))
+
+  ;; Parse `(make-test-allowlist (version 1) (min-jobs N) (make-pins "SHA"...) (entries ENTRY...))`, the only form of the
+  ;; file. An error leaves the good entries in the result, but no caller may pass a list with errors.
+  (def parse-make-test-allowlist ((text str)) -> AllowList !try
+    (let* ((r (xa-try (lambda () (parse-lisp text)))) (good (eq (at r 0) 'ok)) (forms (if good (at r 1) nil)) (root (if (list-of-p forms 1) (car forms) nil))
+           (shape (and (list-of-p root 5) (sym-p (car root) "make-test-allowlist") (equal (nth 1 root) (list 'version 1))
+                       (list-of-p (nth 2 root) 2) (sym-p (car (nth 2 root)) "min-jobs") (fixnump (nth 1 (nth 2 root)))
+                       (section-form-p (nth 3 root) "make-pins") (section-form-p (nth 4 root) "entries"))))
+      (cond
+        ((not good) (bad-list (cat "does not parse: " (str (at r 1)))))
+        ((not shape) (bad-list "must be one (make-test-allowlist (version 1) (min-jobs N) (make-pins ...) (entries ...))"))
+        ((fx< (nth 1 (nth 2 root)) 1) (bad-list "min-jobs must be 1 or more"))
+        (t
+         (let* ((es (parse-entries (cdr (nth 4 root)) (map) nil nil))
+                (pins (str-args (cdr (nth 3 root)) nil))
+                (pin-errs (if (equal (length pins) (length (cdr (nth 3 root)))) nil (list "make-pins holds only nonempty strings"))))
+           (vec (nth 1 (nth 2 root)) (car es) (in-allowlist (append pin-errs (cdr es)) nil) pins))))))
+
+  ;; A list that does not count, with the error `why`.
+  (def- bad-list ((why str)) -> AllowList (vec 0 nil (in-allowlist (list why) nil) nil))
 
   ;; Collect the `  - ` diagnostic lines printed by the gate CLI, newest first.
   (def- diag-loop ((lines (list str)) (acc (list str))) -> (list str)
@@ -86,9 +285,61 @@
         (t
           (list (cat "ci-coverage: trusted gate failed (exit " (str rc) "): " (s/trim (cat out "\n" err))))))))
 
+  ;; An allowlist that holds the entry text `e` alone.
+  (def- st-list ((e str)) -> str (cat "(make-test-allowlist (version 1) (min-jobs 5) (make-pins) (entries " e "))"))
+
+  ;; True when each text of `xs` has a syntax error.
+  (def- all-bad-p ((xs (list str))) -> bool !try
+    (or (null xs) (and (pairp (at (parse-make-test-allowlist (car xs)) 2)) (all-bad-p (cdr xs)))))
+
+  ;; Good and bad allowlists of `make test`.
+  (def- allowlist-self-test () -> bool !try
+    (let* ((why "\"a reason that is long enough\"") (dom (cat "(domain \"d\" (make \"test-d\" \"test-e\") " why " \"tests/d/x_test.aln\")"))
+           (opt "(optional \"docs/internals/make-test-coverage.md\")")
+           (domp (cat "(domain \"e\" " opt " " why " \"tests/e/x_test.aln\" \"tests/e/test_y.als\")"))
+           (good (parse-make-test-allowlist (st-list (cat dom " " domp " (file \"tests/a_test.als\" (unwired \"d.md\") " why ")"))))
+           (pinned (parse-make-test-allowlist (s/replace-all (st-list (cat "(section \"s\" " opt " " why ")")) "(make-pins)" "(make-pins \"ab\")"))))
+      (and (null (at good 2)) (fx= (at good 0) 5) (fx= (length (at good 1)) 3)
+           (equal (nth 0 (at good 1)) (vec "domain" "d" (list "tests/d/x_test.aln") "make" (list "test-d" "test-e") "a reason that is long enough"))
+           (equal (at (nth 1 (at good 1)) 2) (list "tests/e/x_test.aln" "tests/e/test_y.als"))
+           (null (at (parse-make-test-allowlist (st-list "")) 2))
+           (null (at pinned 2)) (equal (at pinned 3) (list "ab"))
+           (all-bad-p
+             (list "" "(" "(make-test-allowlist)" (cat (st-list "") " x") (s/replace-all (st-list "") "version 1" "version 2")
+                   (s/replace-all (st-list "") "min-jobs 5" "min-jobs 0") (s/replace-all (st-list "") "min-jobs 5" "min-jobs \"5\"") (st-list "x")
+                   (st-list ". x") (st-list (cat dom " " dom))
+                   (s/replace-all (st-list "") "(make-pins)" "(make-pins 5)") (s/replace-all (st-list "") "(make-pins) " "")
+                   (s/replace-all (st-list "") "(entries " "(runners) (entries ")
+                   (st-list (cat "(section \"s\" (make \"t\") " why ")")) (st-list (cat "(domain \"d\" (make \"t\") " why ")"))
+                   (st-list (cat "(file \"tests/a_test.aln\" (job \"j\") " why ")")) (st-list (cat "(file \"tests/a_test.aln\" (ci \"mt\") " why ")"))
+                   (st-list (cat "(file \"tests/a_test.aln\" (section \"s\") " why ")"))
+                   (st-list (cat "(file \"tests/a_test.aln\" (optional \"Makefile\") " why ")"))
+                   (st-list (cat domp " (file \"tests/e/x_test.aln\" (unwired \"d.md\") " why ")"))
+                   (st-list (cat "(domain \"e\" " opt " " why " \"tests/e/x_test.aln\" \"tests/e/x_test.aln\")"))
+                   (st-list (cat "(domain \"e\" " opt " " why " \"tests/other/x_test.aln\")"))
+                   (st-list (cat "(domain \"e\" " opt " " why " \"tests/e/helper.aln\")"))
+                   (st-list (cat "(domain \"d\" " why ")")) (st-list (cat "(domain \"d\" (make) " why " \"tests/d/x_test.aln\")"))
+                   (st-list "(domain \"d\" (unwired \"d.md\") \"short\")")
+                   (st-list (cat "(domain \"a/b\" (unwired \"d.md\") " why ")")) (st-list (cat "(domain \"a b\" (unwired \"d.md\") " why ")"))
+                   (st-list (cat "(file \"tests/a.aln\" (unwired \"d.md\") " why ")")) (st-list (cat "(file \"tests/test_.aln\" (unwired \"d.md\") " why ")"))
+                   (st-list (cat "(file \"a_test.aln\" (unwired \"d.md\") " why ")")) (st-list (cat "(topic \"d\" (unwired \"d.md\") " why ")")))))))
+
+  ;; Changes that would switch the `make test` gate off, and near misses that are fine.
+  (def- static-self-test () -> bool !try
+    (let ((al (make-test-allowlist-path)))
+      (and (null (push-static-errs nil (list "Makefile" "docs/makefile" "GNUmakefile.md" "a/GNUmakefile" "tests/a_test.aln") nil nil))
+           (fx= (len (push-static-errs nil (list "GNUmakefile" "makefile" "MAKEFILE" "gnuMakefile" "makeFile/x") nil nil)) 5)
+           (null (push-static-errs (list "GNUmakefile") (list "GNUmakefile") nil nil))
+           (null (push-static-errs nil (list al) (st-list "") nil))
+           (fx= (len (push-static-errs nil (list al) nil nil)) 1)
+           (fx= (len (push-static-errs nil (list al) "(" nil)) 1)
+           (equal (push-static-errs (list al) (list al) nil (list "x")) (list (cat "forbidden deletion of " al) "x")))))
+
   ;; Positive and negative checks of the hook-side policy. Returns t when every check holds.
-  (def run-self-test () -> bool
-    (and (any-trigger-p (list "docs/a.md" "tests/db/a.aln"))
+  (def run-self-test () -> bool !try
+    (and (allowlist-self-test)
+         (static-self-test)
+         (any-trigger-p (list "docs/a.md" "tests/db/a.aln"))
          (any-trigger-p (list "docs/a.md" "tests/db/a.als"))
          (any-trigger-p (list "tools/ci/multi-target.yml"))
          (any-trigger-p (list "Makefile"))
@@ -97,7 +348,7 @@
          (any-trigger-p (list "lib/devtools/ci_coverage.aln"))
          (not (any-trigger-p (list "docs/a.md" "lib/str.aln" "Makefile.local")))
          (null (push-deletion-errs (list "tools/ci/other.aln") nil))
-         (fx= (len (push-deletion-errs (protected-paths) nil)) 8)
+         (fx= (len (push-deletion-errs (protected-paths) nil)) 16)
          (let ((ok "[PASS] check_ci_coverage (staged): targets=1, 0 violations\n"))
            (and (null (gate-errs "staged" 0 ok ""))
                 (fx= (len (gate-errs "staged" 0 "" "")) 1)

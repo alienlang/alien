@@ -30,6 +30,7 @@
       (vec "crypto-wireless-vectors" "tests/run_crypto_wl_test.aln" nil)
       (vec "numeric-bytes-parity" "tests/run_numeric_bytes_parity.aln" nil)
       (vec "runner-suites" "tests/tooling/runner/runner_suites_test.aln" nil)
+      (vec "make-test-coverage" "tests/tooling/runner/make_test_coverage_test.aln" nil)
       (vec "tool-inputs" "tests/tooling/tool_inputs_test.aln" nil)
       (vec "core-diff-pins" "tests/tooling/core_diff_test.aln" nil)
       (vec "verify-lean-gate" "tests/tooling/verify_lean_gate_test.aln" nil)
@@ -135,14 +136,26 @@
           (want (if (eq kind 'owned) (at pay 4) "")))
       (append (if (null secs) nil (list 'limit secs)) (if (equal want "") nil (list 'want want)))))
 
-  ;; The list-jobs line of a job: ("label" (wave N width N limit N want "line") "NAME=value" ... "argv0" ...). width is how many
-  ;; jobs of wave N run at once. Paths are relative to the checkout root, and the runner self is build/alien-runner even when it
+  ;; The folder that a job runs in, relative to root, the checkout with its slash: "." for the checkout itself, which every
+  ;; kind but cmd uses.
+  (def- job-dir ((kind sym) (pay any) (root str)) -> str
+    (let ((dir (if (eq kind 'cmd) (at pay 2) nil)))
+      (cond
+        ((null dir) ".")
+        ((equal (cat (strip-slashes dir) "/") root) ".")
+        ((s/starts-with dir root) (sub dir (len root) (len dir)))
+        (t dir))))
+
+  ;; The list-jobs line of a job: ("label" (wave N width N limit N want "line") (kind K dir "D") "NAME=value" ... "argv0" ...).
+  ;; width is how many jobs of wave N run at once, K says how the runner starts the command and D where. Paths are relative
+  ;; to the checkout root, and the runner self is build/alien-runner even when it
   ;; runs from a script cache, so the lines are the same on every run.
   (def job-line ((job (tuple sym str str any)) (wave i64) (width i64) (self str) (root str)) -> str
     (let ((kind (at job 0)) (pay (at job 3)))
       (format-sexp (cons (at job 1)
                      (cons (append (list 'wave wave 'width width) (job-limits kind pay))
-                       (append (job-vars kind pay) (stable-argv (job-argv kind pay) self root)))))))
+                       (cons (list 'kind kind 'dir (job-dir kind pay root))
+                         (append (job-vars kind pay) (stable-argv (job-argv kind pay) self root))))))))
 
   ;; The temp root of one job: path, name in its parent, open folder of the parent and of the root itself. The two stay open
   ;; until the end, so no other folder can take over their device and inode numbers.

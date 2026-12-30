@@ -1,0 +1,110 @@
+#!/usr/bin/env alien-run
+;;; tools/ci/check_make_test_coverage.aln -- Fail-closed gate: `make test` runs each test file, or an audited entry says why not.
+;;; The job plan comes from `build/alien-runner list-jobs`, the command that prints what `make test` runs, and the sections from
+;;; `tests/run_pkg_test.aln --list-sections`. No runner source is read. tools/ci/make_test_coverage.aln has the rules,
+;;; and tools/ci/make_test_allowlist.sexp the audited gaps.
+;;; A stale build/alien-runner fails: it must print the same plan, byte for byte, as tools/xa_run_tests.aln run from source.
+;;; This gate starts programs of the checkout. check_pre_push.aln must not, so it only makes the static checks of
+;;; lib/devtools/ci_coverage.aln.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln [--self-test]
+
+(import sh :as sh)
+(import str :as s)
+(import devtools.ci_coverage :as hook)
+(import make_test_plan :as pl)
+(import make_test_coverage :as mc)
+(import check_make_test_coverage_selftest :as st)
+
+;; Print each problem with a bullet.
+(def- print-errs ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print-err (cat "  - " (car errs))) (print-errs (cdr errs)))))
+
+;; Report the problems and return 1.
+(def- fail ((what str) (errs (list str))) -> i64 !io
+  (print-err (cat "[FAIL] check_make_test_coverage: " what))
+  (print-errs errs))
+
+;; Run argv from the repository root. Variables that could point the runner at another checkout, mark tests as done already or
+;; pass flags of an outer make do not reach it.
+(def- run ((argv (list str))) -> (vec any) !exec
+  (sh/exec-env (list (cons "ALIEN_TEST_VERIFIED" nil) (cons "ALIEN_REPO_ROOT" nil) (cons "ALIEN_SCRIPT_PATH" nil) (cons "MAKEFLAGS" nil)) argv ""))
+
+;; Run argv for its output, as (output . problem).
+(def- output-of ((argv (list str))) -> (pair str str) !exec
+  (let ((r (run argv)))
+    (if (fx= (at r 0) 0) (cons (at r 1) "") (cons "" (cat (string-join argv " ") " ended with exit " (str (at r 0)) ": " (s/trim (at r 2)))))))
+
+;; Split NUL-terminated paths. Alien and .expected files that are gone from the disk are left out, as a deletion need not be staged.
+(def- split-paths ((x str) (i i64) (acc (list str))) -> (list str) !fs-ro
+  (let ((e (if (fx< i (len x)) (bytes-find-byte x i 0) -1)))
+    (if (fx< e 0)
+      (reverse acc)
+      (let ((p (sub x i e)))
+        (split-paths x (fx+ e 1)
+          (if (and (or (s/ends-with p ".aln") (s/ends-with p ".als") (s/ends-with p ".expected")) (not (sh/file-p p)))
+            acc
+            (cons p acc)))))))
+
+;; Paths of `spec` that Git tracks or would add, as (paths . problem).
+(def- git-paths ((specs (list str))) -> (pair (list str) str) (!fs-ro !exec)
+  (let ((r (output-of (append (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "-z" "--cached" "--others" "--exclude-standard" "--") specs))))
+    (cons (split-paths (car r) 0 nil) (cdr r))))
+
+;; The text of a file, or nil.
+(def- text-of ((path str)) -> (? str) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path))))) (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
+
+;; The plan of build/alien-runner, as (plan . problem).
+(def- live-plan () -> (pair str str) (!fs-ro !exec)
+  (let ((bin "build/alien-runner"))
+    (if (not (sh/exec-p bin))
+      (cons "" (cat bin " is missing: run `make " bin "`"))
+      (let* ((a (output-of (list bin "list-jobs"))) (b (output-of (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools" "tools/xa_run_tests.aln" "list-jobs"))))
+        (cond
+          ((not (equal (cdr a) "")) a)
+          ((not (equal (cdr b) "")) b)
+          ((not (equal (car a) (car b))) (cons "" (cat bin " is stale: it prints another plan than tools/xa_run_tests.aln. Run `make " bin "`")))
+          (t a))))))
+
+;; Names that --list-sections prints for the selectors `names`, as (names . problem).
+(def- sections-of ((names (list str))) -> (pair (list str) str) !exec
+  (if (null names)
+    (cons nil "")
+    (let ((r (output-of (append (list "build/alien-run" "--lib-dir" "lib" (pl/pkg-runner) "--list-sections") names)))) (cons (pl/parse-sections (car r)) (cdr r)))))
+
+;; The problems among `errs`, without the empty ones.
+(def- real ((errs (list str))) -> (list str)
+  (cond ((null errs) nil) ((equal (car errs) "") (real (cdr errs))) (t (cons (car errs) (real (cdr errs))))))
+
+;; Return a missing-file error when `x` is nil, or "".
+(def- no-text ((path str) (x (? str))) -> str (if (null x) (cat "cannot read " path) ""))
+
+;; Audit the checkout in the current directory.
+(def- run-audit () -> i64 (!io !fs-ro !exec !try !dyn)
+  (let* ((plan (live-plan)) (all (sections-of (list "all"))) (live (sections-of (car (pl/job-sections (car (pl/parse-jobs (car plan)))))))
+         (files (git-paths (list "tests/" "tools/" "bench/" "examples/" "lib/"))) (tracked (git-paths (list ":(glob)*"))) (disk (sys-readdir "."))
+         (mk (text-of "Makefile")) (allow (text-of (hook/make-test-allowlist-path)))
+         (bad (real (list (cdr plan) (cdr all) (cdr live) (cdr files) (cdr tracked) (if (pairp disk) "" "cannot list the repository root")
+                      (no-text "Makefile" mk) (no-text (hook/make-test-allowlist-path) allow)))))
+    (if (pairp bad)
+      (fail "cannot read the plan of `make test`" bad)
+      (let* ((in (map "plan" (car plan) "all" (car all) "live" (car live) "files" (car files) "roots" (s/uniq-sorted (s/sort-strings (append disk (car tracked))))
+                   "mk" mk "allow" allow "load" (lambda ((p str)) (text-of p))))
+             (res (mc/judge in)) (errs (at res 1)))
+        (if (pairp errs)
+          (fail (cat (str (length errs)) " violation(s) (" (at res 0) "):") errs)
+          (progn (print (cat "[PASS] check_make_test_coverage: " (at res 0) ", 0 uncovered, 0 stale")) 0))))))
+
+;; True on the one host where `make test` runs a short native plan instead of the Linux plan that the entries describe.
+(def- native-mac-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "/usr/bin/uname" "-sm") ""))) (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin arm64"))))
+
+;; CLI entrypoint for `--self-test` and the live `make test` coverage audit.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try !dyn)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args (list "--self-test")) (if (fx= (st/run-self-test) 0) 0 1))
+      ((pairp args) (print-err "usage: tools/ci/check_make_test_coverage.aln [--self-test]") 2)
+      ((native-mac-p) (print "[SKIP] check_make_test_coverage: the job plan of an Apple Silicon host is not the Linux plan") 0)
+      (t (run-audit)))))

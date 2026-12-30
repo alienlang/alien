@@ -9,7 +9,7 @@
   (import ci_coverage :as cov)
   (import crypto :as crypto)
   (import str :as s)
-  (export check-required run-self-test db-errs)
+  (export check-required rule-text run-self-test db-errs)
 
   ;; The NEON harness as a gate. It leaves the id of this run and attempt in m13-linux.ok when both of its marker lines are there.
   (def- neon-gate () -> str
@@ -266,6 +266,44 @@
           (list "test-db" "c145421e55b10ebd1ea8fac3d6df5d1b826db82281b6eccfc585f9cde28f7757")
           (list "test-acr-a64" "316c603081eed056e4a9270fd21db76a5c44c8ce055f227df76977dc746cf8b5")))
 
+  ;; Recipe lines that a required target keeps, so that deleting a live gate from it fails. Other lines may come and go.
+  (def- required-lines () -> (list (list str))
+    (let ((run "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib "))
+      (list (list "check-ci-coverage" (cat run "tools/ci/check_make_test_coverage.aln --self-test")
+                  (cat run "tools/ci/check_make_test_coverage.aln")))))
+
+  ;; True when each line of `ls` is the `.PHONY` entry, a rule head of `tgt` or a recipe line that starts with `@set -eu;`.
+  ;; Anything else, such as a conditional, a `-` prefix or a global setting, could skip a line or hide its failure.
+  (def- plain-rule-p ((ls (list str)) (tgt str)) -> bool
+    (or (null ls)
+        (and (or (equal (car ls) ".PHONY") (equal (car ls) "") (s/starts-with (car ls) "\t@set -eu; ")
+                 (and (s/starts-with (car ls) (cat tgt ":")) (not (s/starts-with (car ls) (cat tgt "::")))))
+             (plain-rule-p (cdr ls) tgt))))
+
+  ;; The number of rule heads of `tgt` in `ls`.
+  (def- head-count ((ls (list str)) (tgt str) (n i64)) -> i64
+    (if (null ls) n (head-count (cdr ls) tgt (if (s/starts-with (car ls) (cat tgt ":")) (fx+ n 1) n))))
+
+  ;; The first of `wanted` that no line of `ls` equals, or "".
+  (def- first-missing ((wanted (list str)) (ls (list str))) -> str
+    (cond ((null wanted) "") ((not (null (member (car wanted) ls))) (first-missing (cdr wanted) ls)) (t (car wanted))))
+
+  ;; One problem for each target of `reqs` whose rule in the logical Makefile lines `ls` is not plain or lacks a required line.
+  (def- line-errs ((reqs (list (list str))) (ls (list str)) (acc (list str))) -> (list str)
+    (if (null reqs)
+      (reverse acc)
+      (let* ((tgt (car (car reqs))) (rule (s/split-lines (rule-text ls tgt 0 nil nil nil))) (m (first-missing (cdr (car reqs)) rule)))
+        (line-errs (cdr reqs) ls
+          (cond
+            ((not (equal m "")) (cons (cat "Makefile: the rule of " tgt " must keep the line `" (s/trim m) "`") acc))
+            ((or (not (plain-rule-p rule tgt)) (not (fx= (head-count rule tgt 0) 1)) (pairp (lines-starting ls ".ONESHELL")))
+             (cons (cat "Makefile: " tgt " needs one rule of `@set -eu;` lines, with no conditional or setting that could skip or hide them") acc))
+            (t acc))))))
+
+  ;; The lines of `ls` that start with `pfx`.
+  (def- lines-starting ((ls (list str)) (pfx str)) -> (list str)
+    (cond ((null ls) nil) ((s/starts-with (car ls) pfx) (cons (car ls) (lines-starting (cdr ls) pfx))) (t (lines-starting (cdr ls) pfx))))
+
   ;; True when the word w is the variable name, alone or followed by something that is no letter, digit, `_` or `-`.
   (def- names-p ((w str) (name str)) -> bool
     (and (s/starts-with w name) (or (fx= (len w) (len name)) (not (cov/target-char-p (at w (len name)))))))
@@ -289,7 +327,7 @@
   ;; with its recipe and the conditionals in it, its place in `.PHONY`, and the lines of global-line-p. mine is true inside
   ;; such a rule. A rule inside a conditional gets a mark, and one inside `define` is no rule. Blank and comment lines don't
   ;; end a recipe, so they are left out.
-  (def- rule-text ((ls (list str)) (tgt str) (depth i64) (in-def bool) (mine bool) (acc (list str))) -> str
+  (def rule-text ((ls (list str)) (tgt str) (depth i64) (in-def bool) (mine bool) (acc (list str))) -> str
     (if (null ls)
       (string-join (reverse (cons "" acc)) "\n")
       (let* ((ln (car ls)) (recipe (s/starts-with ln "\t")) (clean (if recipe ln (cov/strip-unquoted-comment ln))) (tr (s/trim clean)))
@@ -344,7 +382,10 @@
 
   ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.
   (def check-required ((mk str) (yml str)) -> (list str)
-    (append (append (check-required-commands yml) (db-errs yml)) (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins))) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
+    (let ((ls (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil)))
+      (append (append (check-required-commands yml) (db-errs yml))
+        (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins)))
+          (append (recipe-errs (required-recipes) ls nil) (line-errs (required-lines) ls nil))))))
 
   ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
   (def- required-cases ((rows (list any)) (yml str) (fails i64)) -> i64 !io
@@ -563,4 +604,35 @@
       bad))
 
   ;; Self-tests of the required commands and recipes. Returns the number of failed cases.
-  (def run-self-test () -> i64 !io (fx+ (run-required-self-test) (fx+ (fx+ (mt-self-test) (start-self-test)) (run-recipe-self-test)))))
+  ;; Number of rows (label from to want) whose verdict of `line-errs` on the Makefile with `from` replaced by `to` is not want.
+  (def- line-cases ((rows (list any)) (mk str) (fails i64)) -> i64 !io
+    (if (null rows)
+      fails
+      (let* ((r (car rows)) (from (nth 1 r)) (m (cov/join-mk-cont-loop (s/split-lines (s/replace-all mk from (nth 2 r))) nil nil nil))
+             (ok (null (line-errs (required-lines) m nil))))
+        (line-cases (cdr rows) mk
+          (cov/st-assert (and (s/contains mk from) (equal ok (nth 3 r))) (cat "required line: " (nth 0 r)) fails)))))
+
+  ;; Self-test of the required lines: ways to drop, move or mask the live gate of `make test`.
+  (def- line-self-test () -> i64 !io
+    (let* ((run (cat "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\" build/alien-run --lib-dir lib tools/ci/check_make_test_coverage.aln"))
+           (live (cat run "\n")) (head "check-ci-coverage: build/alien-run\n")
+           (mk (cat ".PHONY: check-ci-coverage\n" head run " --self-test\n" live "\nother:\n\t@x\n"))
+           (rows
+             (list (list "unchanged" head head t) (list "one more step" live (cat live "\t@set -eu; more\n") t)
+                   (list "the live gate deleted" live "" nil) (list "the self-test deleted" (cat run " --self-test\n") "" nil)
+                   (list "the live gate in a comment" live (cat "#" live) nil)
+                   (list "the live gate in another target" (cat live "\nother:\n") (cat "\nother:\n" live) nil)
+                   (list "a `-` prefix" live (cat "\t-" (sub live 1 (len live))) nil)
+                   (list "a hidden failure" live (cat run " || true\n") nil)
+                   (list "a conditional" live (cat "ifdef X\n" live "endif\n") nil)
+                   (list "a second rule" head (cat head "\t@set -eu; x\n" head) nil)
+                   (list "another shell" head (cat "SHELL := /bin/true\n" head) nil)
+                   (list ".ONESHELL" head (cat ".ONESHELL:\n" head) nil)))
+           (bad (line-cases rows mk 0)) (n (str (length rows))))
+      (if (fx= bad 0) (print (cat "[PASS] required lines self-test: " n "/" n " cases passed"))
+        (print-err (cat "[FAIL] required lines self-test: " (str bad) " of " n " cases failed")))
+      bad))
+
+  (def run-self-test () -> i64 !io
+    (fx+ (fx+ (run-required-self-test) (line-self-test)) (fx+ (fx+ (mt-self-test) (start-self-test)) (run-recipe-self-test)))))

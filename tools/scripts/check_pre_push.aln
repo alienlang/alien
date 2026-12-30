@@ -1515,14 +1515,16 @@
            (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
       (cond ((and (fx= (at r 0) 0) (s/ends-with (at r 1) "[PASS] pure-moves\n")) (drop-paths files (path-set (split-nul (at r 1)) (make-map)) nil))
         (t (progn (if (fx= (at r 0) -1) nil (print (cat "[WARN] pure-moves failed, so moved files are format-checked too: " (s/trim (at r 2))))) files))))))
+;; Text of the `make test` allowlist in the index (`rev == ""`) or commit `rev`, or nil. Only static checks read it: the full gate starts repository programs, so this hook never runs it.
+(def- make-test-list-text ((rev str)) -> (? str) !exec (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat rev ":" (cicov/make-test-allowlist-path))) ""))) (if (fx= (at r 0) 0) (at r 1) nil)))
 ;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
 ;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
 ;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
 ;; if the allowlist is deleted or missing on any real Alien tree). A pull request (`pr`) may be a stranger's, so its files are only read here. Its own CI job compiles and runs its gate, without any rights.
 ;; Its path probes are root-relative; `xa-cli-main` already rejects runs outside the repo root.
 (def- run-ci-coverage-check ((trusted-sha str) (rev str) (pr bool) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
-  (let* ((e00 (cicov/push-deletion-errs del-paths errs)) (al "tools/ci/ci_test_allowlist.sexp")
-         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (pgv/cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (pgv/cov-resolve-run (or (sh/cwd) ".")) (ci-cov-archive-env) rev e00) e00)))
+  (let* ((e00 (cicov/push-static-errs del-paths all-paths (make-test-list-text rev) errs)) (al "tools/ci/ci_test_allowlist.sexp")
+         (e0 (if (and (not pr) (cicov/gate-source-p all-paths) (equal (pgv/cov-path-state trusted-sha "tools/ci/check_ci_coverage.aln") "present")) (cicov/compile-gate (pgv/cov-resolve-run (or (sh/cwd) ".")) (ci-cov-archive-env) rev all-paths e00) e00)))
     (if (not (cicov/any-trigger-p all-paths)) e0
       (let ((st (pgv/cov-path-state rev al)))
         (cond ((equal st "present") (append (run-trusted-ci-coverage trusted-sha rev) e0))
