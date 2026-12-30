@@ -480,9 +480,9 @@
              (t ""))))
         ;; 2. Proven non-stack pointer
         (t (match addr
-           ;; Constant slab offset (128-bit NEON `w=16` on normal slab memory requires 4-byte f32 alignment).
+           ;; Constant slab offset (128-bit NEON `w=16` allows 2-byte `i16x8` alignment; `f32x4` offsets are always 4-aligned).
            ((AVSlab so)
-            (let ((lo (fx+ so off)) (hi (fx+ (fx+ so off) w)) (req (if (fx= w 16) 4 w)))
+            (let ((lo (fx+ so off)) (hi (fx+ (fx+ so off) w)) (req (if (fx= w 16) 2 w)))
               (cond
                 ((or (fx< lo 0) (fx> hi sb))
                  (cat nm ": slab access [" (str lo) "," (str hi) ") out of slab bounds at #" (str pc)))
@@ -503,7 +503,7 @@
                 (t ""))))
            ;; Dynamic bounded slab span (`kind == 99` marks certified `Lparam_meta.slab_off`, alignment verified by table)
            ((AVSlabDyn mino maxo step kd)
-            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 4 w)))
+            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 2 w)))
               (cond
                 ((or (fx< lo 0) (fx> hi sb))
                  (cat nm ": dynamic slab access [" (str lo) "," (str hi) ") exceeds slab bounds at #" (str pc)))
@@ -526,7 +526,7 @@
                 (t (check-delay-hist-dyn ctx lo hi step w pc)))))
            ;; Constant `.rodata` access
            ((AVRo sym ro sz)
-            (let ((lo (fx+ ro off)) (hi (fx+ (fx+ ro off) w)) (req (if (fx= w 16) 4 w)))
+            (let ((lo (fx+ ro off)) (hi (fx+ (fx+ ro off) w)) (req (if (fx= w 16) 2 w)))
               (cond
                 ((not is-ld) (cat nm ": forbidden write to read-only .rodata '" sym "' at #" (str pc)))
                 ((or (fx< lo 0) (fx> hi sz))
@@ -536,7 +536,7 @@
                 (t ""))))
            ;; Dynamic `.rodata` access
            ((AVRoDyn sym mino maxo step sz)
-            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 4 w)))
+            (let ((lo (fx+ mino off)) (hi (fx+ (fx+ maxo off) w)) (req (if (fx= w 16) 2 w)))
               (cond
                 ((not is-ld) (cat nm ": forbidden write to read-only .rodata '" sym "' at #" (str pc)))
                 ((or (fx< lo 0) (fx> hi sz))

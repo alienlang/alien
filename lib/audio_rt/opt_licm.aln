@@ -178,21 +178,45 @@
              (nid1 (cdr pr)))
         (unroll-iters vn (fx+ k 1) n body bpfx nid1 (rev-prepend-stmts (car pr) acc)))))
 
+  ;; True when statement list `ss` stores into a scratch region in `sm` (unrolling would lose the
+  ;; `check` full-region dominance that a sweeping loop provides for later masked reads).
+  (def- has-scratch-store ((ss (list ir/Stmt)) (sm (map str bool))) -> bool
+    (if (null ss) nil
+      (let ((hit (match (car ss)
+                   ((ir/SStore _ rn _ _) (not (null (map-get sm rn))))
+                   ((ir/SIf _ th el) (or (has-scratch-store th sm) (has-scratch-store el sm)))
+                   ((or (ir/SFor _ _ b) (ir/SLoopExit _ _ _ b)) (has-scratch-store b sm))
+                   (_ nil))))
+        (or hit (has-scratch-store (cdr ss) sm)))))
+
+  ;; Map of scratch region names of kernel `k` for scratch-preserving unroll refusal.
+  (def- scratch-map ((k ir/Kernel)) -> (map str bool)
+    (scratch-map-loop (ir/kernel-regions k) (map)))
+
+  ;; Fold scratch region names into `acc`.
+  (def- scratch-map-loop ((rs (list ir/Region)) (acc (map str bool))) -> (map str bool)
+    (if (null rs) acc
+      (let ((r (car rs)))
+        (scratch-map-loop (cdr rs)
+          (if (equal (ir/region-kind r) (ir/KScratch)) (map-put acc (ir/region-name r) t) acc)))))
+
   ;; Unroll top-level small constant-trip `SFor` loops (`1 <= n <= 8`, flat, recursive expansion at most 192,
   ;; aggregate expansion budget `rem-budget >= 0`) so LICM sees static loads without risking local explosion.
+  ;; Loops that store into scratch regions are never unrolled: unrolling replaces a sweeping write
+  ;; that `check` records as a full-region fill with constant writes that do not dominate later masked reads.
   ;; Returns `(pair expanded-stmts remaining-budget)`.
-  (def- unroll-top ((ss (list ir/Stmt)) (bpfx str) (nid i64) (rem-budget i64) (acc (list ir/Stmt)))
+  (def- unroll-top ((ss (list ir/Stmt)) (bpfx str) (nid i64) (rem-budget i64) (sm (map str bool)) (acc (list ir/Stmt)))
       -> (pair (list ir/Stmt) i64)
     (if (null ss) (cons (reverse acc) rem-budget)
       (match (car ss)
         ((ir/SFor vn n body)
          (let* ((left (if (and (fx>= n 1) (fx<= n 8)) (flat-budget body 24) -1))
                 (exp-c (fx* n (fx- 24 left))))
-           (if (and (fx>= left 0) (fx<= exp-c rem-budget))
+           (if (and (fx>= left 0) (fx<= exp-c rem-budget) (not (has-scratch-store body sm)))
              (let ((ur (unroll-iters vn 0 n body bpfx nid nil)))
-               (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) (rev-prepend-stmts (car ur) acc)))
-             (unroll-top (cdr ss) bpfx nid rem-budget (cons (car ss) acc)))))
-        (other (unroll-top (cdr ss) bpfx nid rem-budget (cons other acc))))))
+               (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) sm (rev-prepend-stmts (car ur) acc)))
+             (unroll-top (cdr ss) bpfx nid rem-budget sm (cons (car ss) acc)))))
+        (other (unroll-top (cdr ss) bpfx nid rem-budget sm (cons other acc))))))
 
   ;; Collect all variable names mutated by `SSet` anywhere in `ss` into an O(1) lookup map.
   (def mutated-vars-map ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
@@ -340,6 +364,18 @@
           ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body)) (collect-binders body (map-put acc vn t)))
           (_ acc)))))
 
+  ;; Binders that appear inside a nested scope of top-level `ss` (`SIf` arms, loop counters, loop bodies).
+  ;; Hoisting an outer `SLet` whose name appears here would move it before the nested binder and make
+  ;; the split output declare the name twice, which `check` rejects.
+  (def- nested-binders ((ss (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
+    (if (null ss) acc
+      (nested-binders (cdr ss)
+        (match (car ss)
+          ((ir/SIf _ th el) (collect-binders el (collect-binders th acc)))
+          ((ir/SFor vn _ body) (collect-binders body (map-put acc vn t)))
+          ((ir/SLoopExit vn _ _ body) (collect-binders body (map-put acc vn t)))
+          (_ acc)))))
+
   ;; Apply lexical rename map `ren` to single expression `e` (exported for O(N) single-pass copy propagation).
   (def subst-ren-expr ((e ir/Expr) (ren (map str str))) -> ir/Expr
     (if (fx= (len ren) 0) e (rewrite-expr e 0 "" 0 ren)))
@@ -482,17 +518,19 @@
         (other (hoist-sub-body irm (cdr ss) inv hpfx st (cons other acc))))))
 
   ;; Partition top-level statements into `(hoisted-SLets . remaining-per-frame-stmts)` with O(1) map checks.
-  (def- partition-licm ((irm (map str bool)) (ss (list ir/Stmt)) (mut (map str bool)) (inv (map str bool))
+  ;; A name bound inside a nested scope (`nb`) is never hoisted: the hoist runs before the frame loop,
+  ;; so the inner binder would become a duplicate of the hoisted declaration for `check`.
+  (def- partition-licm ((irm (map str bool)) (nb (map str bool)) (ss (list ir/Stmt)) (mut (map str bool)) (inv (map str bool))
                        (seen (map str bool)) (hoist (list ir/Stmt)) (body (list ir/Stmt)))
       -> (pair (list ir/Stmt) (list ir/Stmt))
     (if (null ss)
       (cons (reverse hoist) (reverse body))
       (match (car ss)
         ((ir/SLet nm ty e)
-         (if (and (not (or (map-get mut nm) nil)) (not (or (map-get seen nm) nil)) (expr-inv-p irm inv e))
-           (partition-licm irm (cdr ss) mut (map-put inv nm t) (map-put seen nm t) (cons (car ss) hoist) body)
-           (partition-licm irm (cdr ss) mut (map-del inv nm) (map-put seen nm t) hoist (cons (car ss) body))))
-        (other (partition-licm irm (cdr ss) mut inv seen hoist (cons other body))))))
+         (if (and (not (or (map-get mut nm) nil)) (not (or (map-get seen nm) nil)) (not (or (map-get nb nm) nil)) (expr-inv-p irm inv e))
+           (partition-licm irm nb (cdr ss) mut (map-put inv nm t) (map-put seen nm t) (cons (car ss) hoist) body)
+           (partition-licm irm nb (cdr ss) mut (map-del inv nm) (map-put seen nm t) hoist (cons (car ss) body))))
+        (other (partition-licm irm nb (cdr ss) mut inv seen hoist (cons other body))))))
 
   ;; Collect binder names of hoisted `SLet`s into an O(1) lookup map.
   (def- hoist-names ((hs (list ir/Stmt)) (acc (map str bool))) -> (map str bool)
@@ -505,10 +543,10 @@
     (let* ((raw (ir/step-body st))
            (irm (inv-region-map (ir/kernel-regions k) (map)))
            (bpfx (fresh-prefix nil raw "%l_"))
-           (ur (unroll-top raw bpfx 0 rem-budget nil))
+           (ur (unroll-top raw bpfx 0 rem-budget (scratch-map k) nil))
            (u (car ur))
            (mut (mutated-vars-map u (map)))
-           (pr0 (partition-licm irm u mut (map) (map) nil nil))
+           (pr0 (partition-licm irm (nested-binders u (map)) u mut (map) (map) nil nil))
            (bd0 (cdr pr0))
            (bd-b (if (null (car pr0)) (map) (collect-binders bd0 (map))))
            (dd (dedup-hoist-loop (car pr0) (map) (map) bd-b nil))

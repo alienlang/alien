@@ -1,0 +1,104 @@
+;;; tests/audio_rt/opt_p21/licm_repro.aln -- minimal reproducers for fuzz-found soundness bugs.
+;;; Bug 1a: hoisted SLet shadowing an inner binder. Bug 1b: unrolled scratch write losing dominance.
+;;; Bug 2a: AArch64 rejecting unaligned i16x8.
+;;; Bug 3: x86-64 bulk blk YMM copy failing the auditor for very small blocks.
+
+(module opt_p21.licm_repro
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.check :as ck)
+  (import audio_rt.bounds :as bd)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_x64 :as ex)
+  (import audio_rt.x64_audit :as xa)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.emit_x64_vec :as vec)
+  (import opt_p21.fixtures :as fx)
+  (export test-licm-shadowing test-licm-scratch test-a64-unaligned-i16x8 test-x64-small-blk)
+
+  ;; Bug 1a: SFor i 9 with inner SLet a, plus later invariant SLet a. Hoisting the outer SLet a
+  ;; before the frame loop makes the inner SLet a a duplicate for check.
+  (def test-licm-shadowing () -> i64
+    (let* ((f32 (ir/TF32))
+           (st (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n"))
+           (raw (list (ir/SLet "acc" f32 (ir/XF32 0))
+                      (ir/SFor "i" 9 (list (ir/SLet "a" f32 (ir/XF32 1065353216))
+                                          (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "a")))))
+                      (ir/SLet "a" f32 (ir/XF32 1073741824))
+                      (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "a")))
+                      (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "acc"))
+                      (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0)))))
+           (k (ir/make-kernel "k_shadow" 16 1 1 (list 48000) 4 4 4 t 500000 (list st) (list (ir/make-step "n" (ir/SKFrame) 1 1 raw))))
+           (s (opt/step-split-licm k (car (ir/kernel-steps k))))
+           (bs (append (car s) (cdr s)))
+           (k2 (ir/make-kernel "k_shadow2" 16 1 1 (list 48000) 4 4 4 t 500000 (list st) (list (ir/make-step "n" (ir/SKFrame) 1 1 bs))))
+           (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p2 (sc/program-build k2 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (_1 (fx/need (and (null (ck/kernel-check-violations k)) (null (bd/kernel-bounds-violations k))) "shadow original must be valid"))
+           (_2 (fx/need (and (null (ck/kernel-check-violations k2)) (null (bd/kernel-bounds-violations k2))) "shadow split must be accepted by check")))
+      0))
+
+  ;; Bug 1b: first loop sweeps scratch, second loop reads it with a mask. Unrolling the first loop
+  ;; replaces the sweep with constant writes that do not dominate the masked reads for check.
+  (def test-licm-scratch () -> i64
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (sc-r (ir/make-region "sc" (ir/EI32) 4 16 (ir/KScratch) "n"))
+           (st (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n"))
+           (raw (list (ir/SLet "acc" f32 (ir/XF32 0))
+                      (ir/SFor "i" 4 (list (ir/SStore i32 "sc" (ir/IVar "i") (ir/XInt i32 7))))
+                      (ir/SFor "j" 9 (list (ir/SLet "q" f32 (ir/XF32 1065353216))
+                                          (ir/SLet "v" i32 (ir/XLoad i32 "sc" (ir/IMask 2 (ir/IVar "j"))))
+                                          (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "v"))))))
+                      (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "acc"))
+                      (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0)))))
+           (k (ir/make-kernel "k_scratch" 16 1 1 (list 48000) 4 4 4 t 500000 (list sc-r st) (list (ir/make-step "n" (ir/SKFrame) 1 1 raw))))
+           (s (opt/step-split-licm k (car (ir/kernel-steps k))))
+           (bs (append (car s) (cdr s)))
+           (k2 (ir/make-kernel "k_scratch2" 16 1 1 (list 48000) 4 4 4 t 500000 (list sc-r st) (list (ir/make-step "n" (ir/SKFrame) 1 1 bs))))
+           (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (p2 (sc/program-build k2 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (_1 (fx/need (and (null (ck/kernel-check-violations k)) (null (bd/kernel-bounds-violations k))) "scratch original must be valid"))
+           (_2 (fx/need (and (null (ck/kernel-check-violations k2)) (null (bd/kernel-bounds-violations k2))) "scratch split must be accepted by check")))
+      0))
+
+  ;; Bug 2a: 16-byte TI16x8 load at byte offset 2 via IConst 1. Slab base is 16-aligned, so byte off 2
+  ;; is the smallest unaligned i16x8 case; the AArch64 NEON auditor required 4-byte alignment.
+  (def test-a64-unaligned-i16x8 () -> i64
+    (let* ((st (ir/make-region "st" (ir/EI16) 16 16 (ir/KState) "n"))
+           (v (list (ir/SLet "x" (ir/TI16x8) (ir/XLoad (ir/TI16x8) "st" (ir/IConst 1)))
+                    (ir/SStore (ir/TI16x8) "st" (ir/IConst 1) (ir/XVar "x"))
+                    (ir/SOut 0 (ir/XF32 0))))
+           (k (ir/make-kernel "k_unaligned" 16 1 1 (list 48000) 4 4 4 t 500000 (list st) (list (ir/make-step "n" (ir/SKFrame) 1 1 v))))
+           (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (_1 (fx/need (and (null (ck/kernel-check-violations k)) (null (bd/kernel-bounds-violations k))) "unaligned i16x8 must be valid"))
+           (_2 (fx/need (res/ok-p (ea/emit-a64-elf p)) "unaligned i16x8 must emit on AArch64")))
+      0))
+
+  ;; Bug 3: bulk ring readout with very small blk size. The x86-64 bulk blk path emitted a 16-wide
+  ;; YMM copy whose dst+32 store lands at/past the slab end, though unreachable (slen <= per < 16).
+
+  (def test-x64-small-blk () -> i64
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (mk-p (lambda ((bsz i64)) -> sc/Program
+                   (let* ((regs (list (ir/make-region "ring" (ir/EF32) bsz 16 (ir/KState) "n0")
+                                       (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0")))
+                          (fr-body (list (ir/SLet "ri" i32 (ir/XLoad i32 "idx" (ir/IConst 0)))
+                                         (ir/SOut 0 (ir/XLoad f32 "ring" (ir/IClamp 0 (fx- bsz 1) (ir/IVar "ri"))))
+                                         (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+                                         (ir/SStore i32 "idx" (ir/IConst 0)
+                                                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 bsz))
+                                                                (ir/XVar "rn") (ir/XInt i32 0)))))
+                          (blk-body (list (ir/SFor "i" bsz (list (ir/SStore f32 "ring" (ir/IVar "i") (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (ir/XF32 0))))))))
+                          (k (ir/make-kernel "k_smallblk" 16 1 1 (list 48000) 4 4 4 t 16384 regs
+                               (list (ir/make-step "n0" (ir/SKBlock bsz) 1 0 blk-body)
+                                     (ir/make-step "n0" (ir/SKFrame) 0 1 fr-body)))))
+                          (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil nil nil))))
+           (p1 (funcall mk-p 1))
+           (p2 (funcall mk-p 2))
+           (p4 (funcall mk-p 4))
+           (_1 (fx/need (and (not (null (vec/try-bulk-readout p1))) (res/ok-p (ex/emit-x64-elf p1))) "bsz=1 bulk readout must emit on x86-64"))
+           (_2 (fx/need (and (not (null (vec/try-bulk-readout p2))) (res/ok-p (ex/emit-x64-elf p2))) "bsz=2 bulk readout must emit on x86-64"))
+           (_3 (fx/need (and (not (null (vec/try-bulk-readout p4))) (res/ok-p (ex/emit-x64-elf p4))) "bsz=4 bulk readout must emit on x86-64")))
+      0))
+)
