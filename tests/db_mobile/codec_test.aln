@@ -1,19 +1,129 @@
 ;;; Pure tests for lib/db_mobile/codec.aln: ADSC, ADMW, ADMM and ADRS, signed-zero and UTF-8 boundaries,
 ;;; chunk packing and checked u60 math. Prints 0, else the first failing group.
 
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
 (import step.codec_case_schema)
 (import step.codec_case_writes)
 (import step.codec_case_migrate)
 (import step.codec_case_chunks)
 (import step.codec_case_bounds)
+(import step.codec_case_kit :as kit)
 
-;; Run the listed groups, then the wire boundaries. Return 0 or the first failing group index.
+
+;; Independent reference encoder for a 3-col (int, int, str) row in ADMR Mv wire format.
+(def- ref-row-mv ((r dbt/DbRow)) -> str
+  (let* ((vs (dbt/dbrow-vals r))
+         (v0 (match (vec-ref vs 0) ((dbt/DbInt n) n) (_ 0)))
+         (v1 (match (vec-ref vs 1) ((dbt/DbInt n) n) (_ 0)))
+         (v2 (match (vec-ref vs 2) ((dbt/DbText s) s) (_ "")))
+         ((s0 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 64) 519) 768))
+         ((s1 !strbuf) (strbuf-push-u64! s0 (dbt/dbrow-pk r)))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s1 7) 3))
+         ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-byte! s2 3) v0))
+         ((s4 !strbuf) (strbuf-push-u64! (strbuf-push-byte! s3 3) v1))
+         ((s5 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! s4 5) (len v2)) v2)))
+    (strbuf-to-str s5)))
+
+;; Concatenate ref-row-mv for row r repeated 8 times to match an 8-row packed chunk.
+(def- ref-chunk-repeat-8 ((r dbt/DbRow) (i i64) (acc str)) -> str
+  (if (fx>= i 8) acc (ref-chunk-repeat-8 r (fx+ i 1) (cat acc (ref-row-mv r)))))
+
+;; Pin ADSM v2 chunks, non-finite float decode, ADSC max-int/version, ADMW OpPut tid/salt,
+;; ADMM/ADRS versions, and target-tid boundaries.
+(def- wire-codec-boundary-pins () -> bool
+  (let* ((empty (kit/ok-str (cd/adsc-encode 1 nil)))
+         (admm (kit/ok-str (cd/admm-encode t 1 empty)))
+         (adrs (kit/ok-str (cd/adrs-encode empty nil)))
+         (range-sc (dbt/make-tableschema 1 "r" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'local))
+         (range-mt (val/make-mobiletable range-sc (vec 1) (vec (val/col-limit-int-range -5 9))
+                     (val/SyncLocal) nil 0))
+         (range-raw (kit/ok-str (cd/adsc-encode 1 (list range-mt))))
+         (bad-max-raw (kit/set-b range-raw (fx- (len range-raw) 3) 64))
+         (r-f (dbt/make-dbrow 1 (vec (dbt/DbReal 1.5))))
+         (admw-f (kit/ok-str (cd/admw-encode (list (cd/OpPut 1 r-f)))))
+         (pos-inf (cat (sub admw-f 0 (fx- (len admw-f) 8)) (cat (bytes-u32 0) (bytes-u32 2146435072))))
+         (neg-inf (cat (sub admw-f 0 (fx- (len admw-f) 8)) (cat (bytes-u32 0) (bytes-u32 4293918720))))
+         (ops1 (list (cd/OpPut 1 r-f))))
+    (and ;; adsm-v2-chunks-valid-p rejects negative rem even at exact end (also covered by direct/storage_core_audit_test).
+         (cd/adsm-v2-chunks-valid-p "ab" 2 2 0)
+         (not (cd/adsm-v2-chunks-valid-p "ab" 2 2 -1))
+         ;; adsm-v2-chunks-loop rejects zero-length chunks.
+         (cd/adsm-v2-chunks-valid-p (cat (bytes-u32 1) "a") 0 5 1)
+         (not (cd/adsm-v2-chunks-valid-p (bytes-u32 0) 0 4 1))
+         ;; dec-dbval rejects +Inf and -Inf while accepting finite reals.
+         (kit/err= (cd/admw-decode admw-f) 0)
+         (kit/err= (cd/admw-decode pos-inf) 3)
+         (kit/err= (cd/admw-decode neg-inf) 3)
+         ;; dec-adsc-cols validates max-int i61 canonical high byte (offset len-3).
+         (kit/err= (cd/adsc-decode range-raw) 0)
+         (fx= (bytes-u32-at range-raw (fx- (len range-raw) 6)) 0)
+         (kit/err= (cd/adsc-decode bad-max-raw) 3)
+         ;; adsc-decode rejects schema-version 0.
+         (kit/err= (cd/adsc-decode empty) 0)
+         (kit/err= (cd/adsc-decode (kit/set-b empty 8 0)) 3)
+         ;; admw-encode rejects OpPut with tid 0.
+         (kit/err= (cd/admw-encode ops1) 0)
+         (kit/err= (cd/admw-encode (list (cd/OpPut 0 r-f))) 1)
+         ;; adml-write-frame-parts requires exact 8-byte salt.
+         (kit/err= (cd/adml-write-frame-parts "SALT0001" 1 ops1 1048576) 0)
+         (kit/err= (cd/adml-write-frame-parts "SALT00001" 1 ops1 1048576) 1)
+         (kit/err= (cd/adml-write-frame-parts "SALT001" 1 ops1 1048576) 1)
+         ;; admm-decode rejects wrong ADMM version.
+         (kit/err= (cd/admm-decode admm) 0)
+         (kit/err= (cd/admm-decode (kit/set-b admm 4 2)) 3)
+         ;; admm-decode rejects target-tid 0.
+         (kit/err= (cd/admm-decode (kit/set-b admm 12 0)) 3)
+         ;; adrs-decode rejects wrong ADRS version.
+         (kit/err= (cd/adrs-decode adrs) 0)
+         (kit/err= (cd/adrs-decode (kit/set-b adrs 4 2)) 3))))
+
+;; Pin fast-validate DbNull on PK, flush-open-cid zero-touch guard, and 3-col Mv pack upper bits.
+(def- fast-chunk-boundary-pins () -> bool
+  (let* ((npk-cols (list (dbt/make-coldef "id" 'i64 t "")))
+         (npk-lims (vec (val/col-limit-none)))
+         (r-ok (dbt/make-dbrow 7 (vec (dbt/DbInt 7))))
+         (r-null (dbt/make-dbrow 7 (vec (dbt/DbNull))))
+         (r-hi (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 562949953421312) (dbt/DbText "hi"))))
+         (r-neg (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt -1) (dbt/DbText "neg"))))
+         (fill8 (lambda ((r dbt/DbRow)) -> (vec (? dbt/DbRow))
+                  (let* ((v (vec-make 64 nil)) (v (vec-set v 0 r)) (v (vec-set v 1 r))
+                         (v (vec-set v 2 r)) (v (vec-set v 3 r)) (v (vec-set v 4 r))
+                         (v (vec-set v 5 r)) (v (vec-set v 6 r)))
+                    (vec-set v 7 r))))
+         (pc-hi (cd/pack-chunk-mv (fill8 r-hi)))
+         (pc-neg (cd/pack-chunk-mv (fill8 r-neg)))
+         ((cv1 (!vec (? dbt/DbRow))) (vec-set (vec-make 64 nil) 0 r-ok))
+         ((cv0 (!vec (? dbt/DbRow))) (vec-set (vec-make 64 nil) 0 r-ok)))
+    (and ;; fast-validate-row-enc-bytes rejects DbNull even in a nullable PK column.
+         (fx= (cd/fast-validate-row-enc-bytes npk-cols npk-lims 0 "id" 1 14 r-ok) 23)
+         (fx= (cd/fast-validate-row-enc-bytes npk-cols npk-lims 0 "id" 1 14 r-null) -1)
+         ;; flush-open-cid leaves chunks and dirty untouched when touches <= 0 (also covered by direct/logged_lows_wave_test).
+         (bind (_ c1 y1) (cd/flush-open-cid 0 cv1 t 1 1 (map) (map) nil)
+           (and (has c1 0) (equal y1 (list (cons 0 1)))))
+         (bind (_ c0 y0) (cd/flush-open-cid 0 cv0 t 1 0 (map) (map) nil)
+           (and (not (has c0 0)) (null y0)))
+         ;; 3-col (int, int, str) packed Mv fast path preserves upper 16 bits of col 1.
+         (not (null pc-hi))
+         (equal (cd/packedchunk-data pc-hi) (ref-chunk-repeat-8 r-hi 0 ""))
+         (not (null pc-neg))
+         (equal (cd/packedchunk-data pc-neg) (ref-chunk-repeat-8 r-neg 0 "")))))
+
+;; Group 12: pins for wire and fast-chunk codec.aln guards.
+(def- g-codec-guard-pins () -> bool
+  (and (wire-codec-boundary-pins) (fast-chunk-boundary-pins)))
+
+;; Run the listed groups, then wire boundaries and guard pins. Return 0 or the first failing group index.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
-  (cond ((null groups) (if (g-wire-boundaries) 0 i))
+  (cond ((null groups) (cond ((not (g-wire-boundaries)) i)
+                             ((not (g-codec-guard-pins)) (fx+ i 1))
+                             (t 0)))
         (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
         (t i)))
 
-;; Return 0 when all groups pass, else 1-based failing group index.
+;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards
                     g-admm-header-boundaries g-mutation-gaps g-l435-mutation-gaps g-boundary-mutation-gaps

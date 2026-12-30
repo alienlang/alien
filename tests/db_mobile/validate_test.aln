@@ -1,11 +1,60 @@
 ;;; Pure tests for lib/db_mobile/validate.aln (--caps none --strict-types).
 ;;; Prints 0 when every group passes, else the 1-based index of the first failing group.
 
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as v)
 (import validate_test_mods.validate_schema :only (g-names g-errors g-schema-valid g-schema-reject))
 (import validate_test_mods.validate_rows :only (g-row-valid g-row-reject g-width g-row-exact g-row-limits-and-shape))
 (import validate_test_mods.validate_fingerprint :only (g-fingerprint g-rep-bytes))
 (import validate_test_mods.validate_index :only (g-limit-and-index-precedence g-index-order g-index-and-bytes-bounds g-dups g-index-eq g-hash-index-types))
 (import validate_test_mods.validate_order :only (g-limits-mig g-col-order g-order g-fields))
+(import validate_test_mods.validate_shared :only (err-code))
+
+
+;; Build a local table with id, nidx ordered indexes on id, and extra local structs.
+(def- mk-indexed-local ((tid i64) (name str) (nidx i64) (extra i64)) -> v/MobileTable
+  (let* ((d1 (dbt/make-indexdef "ix1" "id" t))
+         (d2 (dbt/make-indexdef "ix2" "id" nil))
+         (raws (cond ((fx= nidx 0) nil) ((fx= nidx 1) (list d1)) (t (list d1 d2))))
+         (mis (cond ((fx= nidx 0) nil)
+                    ((fx= nidx 1) (list (v/make-mobileindex d1 nil 1)))
+                    (t (list (v/make-mobileindex d1 nil 1) (v/make-mobileindex d2 nil 1)))))
+         (sc (dbt/make-tableschema tid name 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) raws 'local)))
+    (v/make-mobiletable sc (vec 1) (vec (v/col-limit-none)) (v/SyncLocal) mis extra)))
+
+;; Group 22: pins for validate.aln guards (schema local-struct caps, bytes migration limit,
+;; SyncCell zero-column base width, and mig-table-ok-p col-ids length).
+(def- g-validate-guard-pins () -> bool
+  (let* ((cell-sc (dbt/make-tableschema 1 "c" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'cell))
+         (cell-tbl (v/make-mobiletable cell-sc (vec 1) (vec (v/col-limit-none)) (v/SyncCell) nil 0))
+         (bytes-col (dbt/make-coldef "b" 'bytes t ""))
+         (c-id (dbt/make-coldef "id" 'i64 nil ""))
+         (c-n (dbt/make-coldef "n" 'i64 t ""))
+         (c-m (dbt/make-coldef "m" 'i64 t ""))
+         (a-sc (dbt/make-tableschema 1 "t" 1 "id" (list c-id c-n) nil 'local))
+         (a-tbl (v/make-mobiletable a-sc (vec 1 2) (vec (v/col-limit-none) (v/col-limit-none)) (v/SyncLocal) nil 0))
+         (b-sc (dbt/make-tableschema 1 "t" 1 "id" (list c-id c-n c-m) nil 'local))
+         (b-ok (v/make-mobiletable b-sc (vec 1 2 3)
+                 (vec (v/col-limit-none) (v/col-limit-none) (v/col-limit-none)) (v/SyncLocal) nil 0))
+         (b-extra-cids (v/make-mobiletable b-sc (vec 1 2 3 4)
+                         (vec (v/col-limit-none) (v/col-limit-none) (v/col-limit-none)) (v/SyncLocal) nil 0)))
+    (and ;; schema loop checks current table nidx against rem - extra.
+         (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 0 62) (mk-indexed-local 2 "t2" 2 0)))) 0)
+         (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 0 63) (mk-indexed-local 2 "t2" 2 0)))) 22)
+         ;; schema loop adds nidx into running nstructs across tables.
+         (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 1 62) (mk-indexed-local 2 "t2" 0 1)))) 0)
+         (fx= (err-code (v/validate-schema (list (mk-indexed-local 1 "t1" 1 63) (mk-indexed-local 2 "t2" 0 1)))) 22)
+         ;; mig-col-limit-ok-p requires max-bytes on bytes columns (kind 5), not only str (kind 4).
+         (v/mig-col-limit-ok-p bytes-col (v/col-limit-bytes 8))
+         (not (v/mig-col-limit-ok-p bytes-col (v/col-limit-none)))
+         ;; SyncCell row-base-bytes clamps zero columns instead of subtracting 16 (also covered by sync/sync_power_test).
+         (fx= (v/row-base-bytes cell-tbl 1) 38)
+         (fx= (v/row-base-bytes cell-tbl 0) 38)
+         (fx= (v/row-base-bytes cell-tbl 2) 54)
+         ;; mig-table-ok-p requires exact col-ids length n + 1, not >= n + 1.
+         (v/mig-table-ok-p a-tbl b-ok 1)
+         (not (v/mig-table-ok-p a-tbl b-extra-cids 1)))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
@@ -15,4 +64,5 @@
         ((not (g-index-and-bytes-bounds)) 10) ((not (g-dups)) 11) ((not (g-width)) 12) ((not (g-row-exact)) 13)
         ((not (g-rep-bytes)) 14) ((not (g-limits-mig)) 15) ((not (g-col-order)) 16) ((not (g-order)) 17)
         ((not (g-fields)) 18) ((not (g-index-eq)) 19)
-        ((not (g-row-limits-and-shape)) 20) ((not (g-hash-index-types)) 21) (t 0)))
+        ((not (g-row-limits-and-shape)) 20) ((not (g-hash-index-types)) 21)
+        ((not (g-validate-guard-pins)) 22) (t 0)))
