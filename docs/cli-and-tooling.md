@@ -3213,8 +3213,12 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   kinds, encoded indices, and non-negative addends within the data symbol (the addend sign is checked first,
   for every data relocation); every call, global, type (including the type index of a `block`, `loop`, or
   `if` block type), and table immediate of an object must be relocated, while linked modules keep unpadded
-  type indices. No symbol may be `BINDING_WEAK` (a weak definition could be replaced by another object and a
-  weak import could resolve to null) or `WASM_SYM_EXPORTED`, defined data symbols must be `BINDING_LOCAL` or
+  type indices. The one exception is the MVP `call_indirect` reserved table byte, exactly one `0x00` byte in
+  an object that doesn't use `reference-types`, because older producers emit no table relocation for it. A
+  padded encoding, a `+reference-types` object, the `call_indirect` type index, and every other table
+  immediate still need their relocation. No symbol may be `BINDING_WEAK` (a weak definition could be
+  replaced by another object and a weak import could resolve to null) or `WASM_SYM_EXPORTED`, defined
+  data symbols must be `BINDING_LOCAL` or
   `VISIBILITY_HIDDEN`, `WASM_SEGMENT_INFO` flags must be 0 (no TLS or `WASM_SEG_FLAG_STRINGS`), and
   `WASM_SEGMENT_INFO` / `WASM_SYMBOL_TABLE` may appear only once.
 - **Static-data bounds and `.rodata` writes:** an `O(N)` abstract operand-stack pass replays every

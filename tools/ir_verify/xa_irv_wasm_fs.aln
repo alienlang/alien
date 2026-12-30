@@ -908,13 +908,14 @@
     (xwf-idx (car r) n what)
     (vec (cdr r) (vec op (car r) 0) (if (fx< kind 0) sites (xwf-site sites kind q (fx- (cdr r) q) (car r) cx)))))
 
-;; Decode `call_indirect`/`return_call_indirect` (type index, table index).
+;; Decode `call_indirect`/`return_call_indirect` (type index, table index); the table site carries `op`
+;; in its access slot, so coverage can tell a `call_indirect` table from every other table immediate.
 (def- xwf-ins-indirect ((b u8-vec) (q i64) (e i64) (op i64) (sites any) (cx vec)) -> vec
   (let* ((tr (xwf-u32 b q e)) (br (xwf-u32 b (cdr tr) e)))
     (xwf-idx (car tr) (at cx 0) "call_indirect type")
     (xwf-idx (car br) (at cx 3) "call_indirect table")
     (vec (cdr br) (vec op (car tr) (car br))
-         (xwf-site (xwf-site sites 1 q (fx- (cdr tr) q) (car tr) cx) 2 (cdr tr) (fx- (cdr br) (cdr tr)) (car br) cx))))
+         (xwf-site-mem (xwf-site sites 1 q (fx- (cdr tr) q) (car tr) cx) 2 (cdr tr) (fx- (cdr br) (cdr tr)) (car br) op nil cx))))
 
 ;; Require a single zero memory-index byte (MVP `memory.size`/`memory.grow`/bulk memory immediates).
 (def- xwf-zero-mem ((b u8-vec) (q i64) (e i64) (cx vec)) -> i64
@@ -1181,10 +1182,10 @@
            (equal nm "bulk-memory-opt") (equal nm "nontrapping-fptoint") (equal nm "call-indirect-overlong")
            (equal nm "reference-types") (equal nm "extended-const") (equal nm "tail-call")))))
 
-;; Decode `n` `target_features` entries, rejecting used features the CLI policy does not permit.
-(def- xwf-features-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (pol any)) -> i64
+;; Decode `n` `target_features` entries, rejecting unpermitted used features: `(cons next used-reference-types-p)`, where only `+`/`=` counts (never `-`).
+(def- xwf-features-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (pol any) (rf bool)) -> (pair i64 bool)
   (if (fx<= n 0)
-    p
+    (cons p rf)
     (let* ((pf (xwf-byte b p e)) (nr (xwf-name b s (fx+ p 1) e)))
       (cond
         ((not (or (fx= pf 43) (fx= pf 45) (fx= pf 61))) (xwf-die "invalid target_features prefix"))
@@ -1193,7 +1194,7 @@
                        (cond ((equal (car nr) "simd128") " (requires --allow-fp-simd)")
                              ((equal (car nr) "relaxed-simd") " (requires --wasm-feature relaxed-simd)")
                              (t "")))))
-        (t (xwf-features-loop b s (cdr nr) e (fx- n 1) pol))))))
+        (t (xwf-features-loop b s (cdr nr) e (fx- n 1) pol (or rf (and (not (fx= pf 45)) (equal (car nr) "reference-types")))))))))
 
 ;; Decode `n` `WASM_SEGMENT_INFO` entries into reversed segment names; flags must be 0 (no TLS, no
 ;; `WASM_SEG_FLAG_STRINGS` merging, no retain bits), so every segment keeps plain byte-addressed semantics.
@@ -1271,9 +1272,9 @@
        (if obj-p (put m "relocs" (cons (vec nm q e) (get m "relocs")))
          (xwf-die (cat nm " section in a module verified as --wasm-kind linked"))))
       ((equal nm "target_features")
-       (let ((c (xwf-count b q e "target_features")))
-         (xwf-end-at (xwf-features-loop b s (cdr c) e (car c) pol) e "target_features")
-         m))
+       (let* ((c (xwf-count b q e "target_features")) (r (xwf-features-loop b s (cdr c) e (car c) pol (get m "reft"))))
+         (xwf-end-at (car r) e "target_features")
+         (if (cdr r) (put m "reft" t) m)))
       ((or (xwf-str-prefix-p nm "reloc.") (xwf-str-prefix-p nm "dylink"))
        (xwf-die (cat "unsupported custom section " nm)))
       (t m))))
@@ -2867,9 +2868,12 @@
              (put (put m "covered" (fx+ (xwf-mget m "covered") (at lr 1))) "addr-fns" (at lr 2))
              pol (put seen (at r 0) t))))))))
 
-;; Count CODE sites of index kinds (call/ref.func, type, table, global) that a relocatable object must relocate.
+;; Count CODE sites of index kinds (call/ref.func, type, table, global) that a relocatable object must relocate. One exemption: the MVP `call_indirect`
+;; reserved table byte (exactly width 1, value 0, opcode 17) when the object does not use `reference-types`, since older producers emit no table relocation
+;; for it. Padded encodings, the type index, and every other table immediate still need one; a non-zero table index already failed the decoder's bound.
 (def- xwf-need-cover ((m any)) -> i64
-  (map-fold (lambda (acc k v) (if (fx<= (at v 0) 3) (fx+ acc 1) acc)) 0 (get m "sites")))
+  (map-fold (lambda (acc k v) (if (and (fx<= (at v 0) 3) (or (get m "reft") (not (and (fx= (at v 0) 2) (fx= (at v 1) 1) (fx= (at v 2) 0) (fx= (at v 3) 17))))) (fx+ acc 1) acc))
+            0 (get m "sites")))
 
 ;;; ============================================================================
 ;;; Section 11: Verification Entry Points and `--verify-wasm-fs` Mode
