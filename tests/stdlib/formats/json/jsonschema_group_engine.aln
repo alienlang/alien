@@ -1,0 +1,416 @@
+;;; tests/stdlib/formats/json/jsonschema_group_engine.aln -- Shared-binary consolidation for the
+;;; jsonschema section of tests/run_pkg_test.aln. The jsonschema, w8f, jmespath_parse_w8o
+;;; and regress suites compile the same giant jsonschema/jmespath/jsonpatch closure once per opt
+;;; level instead of once per suite. Every suite keeps exact labels, markers, modes and caps; every
+;;; mode runs in its own OS process; a failed shared build fails every dependent check. Hostile
+;;; (caps io,fs-ro), pdf compiles, a64 opt gates, WASI-strict and Wasm compact rows stay on their
+;;; existing calls, as in the html5 template. The x86-64 opt gate folds into the shared -O2 build
+;;; on Linux x86_64 with an explicit target; other hosts take a silent explicit check-only gate.
+
+(module stdlib.formats.json.jsonschema_group_engine
+  (export run-jsonschema-group-main run-jsonschema-group-w8f run-jsonschema-group-jmespath
+    run-jsonschema-group-regress)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as sj)
+
+  ;; The Alien CLI flags of a test mode (mirrors mode-flags in tests/run_pkg_test.aln).
+  (def- group-mode-flags (mode)
+    (cond
+      ((eq mode 'o1) (list "-O1"))
+      ((eq mode 'o2) (list "-O2"))
+      ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
+      (t (list "-O2" "--gc-size" "65536"))))
+
+  ;; The human-readable label of a test mode (mirrors mode-label in tests/run_pkg_test.aln).
+  (def- group-mode-label (mode)
+    (cond
+      ((eq mode 'o1) "-O1")
+      ((eq mode 'o2) "-O2")
+      ((eq mode 'o1gc) "-O1 GC64K")
+      (t "-O2 GC64K")))
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2/GC64K only).
+  (def- group-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; True only on x86_64 Linux, the one host where the x86-64 opt gate may fold into the native
+  ;; shared -O2 build. Any other host takes a silent explicit cross-target gate, so the x86-64
+  ;; verdict never comes from foreign codegen.
+  (def- group-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; The native modes of a plain row: all four in full, -O2/GC64K in fast.
+  (def- group-all-modes () -> (list sym) (!io !exec)
+    (if (group-fast-p) (list 'o2 'o2gc) (list 'o1 'o2 'o1gc 'o2gc)))
+
+  ;; The native modes of a modopt/o2opt row: -O1 pair first, then -O2 pair (matches run-modes-o2opt).
+  (def- group-all-modes-opt () -> (list sym) (!io !exec)
+    (if (group-fast-p) (list 'o2 'o2gc) (list 'o1 'o1gc 'o2 'o2gc)))
+
+  ;; Pass through child [SKIP] lines as check-exec-result does (print-skips, via skip-lines).
+  (def- js-print-skips (lines) (!io)
+    (if (null lines) nil
+      (progn
+        (if (s/contains (car lines) "[SKIP]") (print (cat "  " (s/trim (car lines)))) nil)
+        (js-print-skips (cdr lines)))))
+
+  ;; Judge one finished execution as check-exec-result does: exit 0 plus marker as substring.
+  (def- group-check ((desc str) (res (tuple i64 str str)) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (let ((out (cat (at res 1) (at res 2))))
+      (js-print-skips (s/split-lines out))
+      (if (and (fx= (at res 0) 0) (s/contains out marker))
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+        (progn (print (cat "[FAIL] " desc))
+               (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+               (cons (car tally) (fx+ (cdr tally) 1))))))
+
+  ;; Fail one check that never ran because its shared build failed, printing the build diagnostic.
+  (def- group-missing ((desc str) (build-out str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (progn (print (cat "[FAIL] " desc ": not run, the shared build failed"))
+           (if (fx> (len build-out) 0) (print (s/rstrip-nl build-out)) nil)
+           (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; The forwarding entries of one staged module.
+  (def- group-fwds ((mod str) (fns (list any)) (eff str)) -> str
+    (if (null fns) ""
+      (cat "(def " mod "_" (car fns) " () -> str " eff " (" mod "/" (car fns) "))\n"
+           (group-fwds mod (cdr fns) eff))))
+
+  ;; Stage one suite as a module of the shared program.
+  (def- group-stage-one ((repo str) (root str) (suite (list any)) (host str)) -> str (!io !fs)
+    (let* ((mod (nth 0 suite))
+           (_w (write-file (sh/path-join root (cat mod ".aln"))
+                 (cat "(module " mod " (export " (string-join (nth 2 suite) " ") ") "
+                      (read-file (sh/path-join repo (nth 1 suite))) "\n)\n"))))
+      (cat host "(import " mod " :as " mod ")\n" (group-fwds mod (nth 2 suite) (nth 3 suite)))))
+
+  ;; Stage every suite as a module and write the host importing them all.
+  (def- group-stage ((repo str) (root str) (suites (list any)) (host str)) -> str (!io !fs)
+    (if (null suites)
+      (progn (write-file (sh/path-join root "host.aln")
+               (cat host "(def main () -> str \"JSONSCHEMA_GROUP_HOST\")\n")) host)
+      (group-stage repo root (cdr suites) (group-stage-one repo root (car suites) host))))
+
+  ;; The opt_notes object of a JSON report, or nil (mirrors opt_targets.aln).
+  (def- js-report-notes ((text str))
+    (let* ((parsed (sj/decode text)) (doc (if (eq (car parsed) 'ok) (cdr parsed) nil))
+           (notes (if (mapp doc) (get doc "opt_notes") nil)))
+      (if (mapp notes) notes nil)))
+
+  ;; Index target statuses once (linear).
+  (def- js-status-index (entries (i i64) acc)
+    (if (fx>= i (len entries)) acc
+      (let ((entry (at entries i)))
+        (if (not (mapp entry)) (error "invalid opt target status")
+          (js-status-index entries (fx+ i 1) (put acc (get entry "function") (get entry "status")))))))
+
+  ;; True only when every requested target survived or was inlined.
+  (def- js-targets-present-p (targets (i i64) statuses)
+    (or (fx>= i (len targets))
+        (and (member (get statuses (at targets i)) (list "active" "inlined"))
+             (js-targets-present-p targets (fx+ i 1) statuses))))
+
+  ;; True when report is well-formed and every target survived/inlined (mirrors opt_targets survive).
+  (def- js-survive-ok ((report str)) -> bool
+    (let* ((notes (js-report-notes report))
+           (targets (if (null notes) nil (get notes "targets")))
+           (entries (if (null notes) nil (get notes "target_status"))))
+      (and (vecp targets) (fx> (len targets) 0) (vecp entries)
+           (js-targets-present-p targets 0 (js-status-index entries 0 (map))))))
+
+  ;; True when extra carries --json (the opt survive gate applies).
+  (def- js-has-json ((extra (list any))) -> bool
+    (member "--json" extra))
+
+  ;; Build the staged host at opt under caps plus extra; returns (binary ok output) with ok needing
+  ;; exit 0 plus artifact plus, for --json builds, survive of every opt target (as run-modes-o2opt).
+  ;; The target is removed before building and on failure, so followers never run a stale binary.
+  (def- group-build ((repo str) (alien str) (root str) (key str) (caps str) (opt str) (extra (list any)))
+    -> (tuple str bool str) (!io !fs !exec)
+    (let* ((bin (sh/path-join root (cat key opt)))
+           (_rm1 (sh/exec-cmd (list "/bin/rm" "-f" bin) ""))
+           (res (sh/exec-in-dir repo nil
+                  (append (list alien opt "--strict-types" "--caps" caps) (append extra
+                    (list "--lib-dir" root "--lib-dir" "lib"
+                          "--file" (sh/path-join root "host.aln") "--bin" bin))) ""))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (built (and (fx= rc 0) (sh/file-p bin)))
+           (survived (or (not (js-has-json extra)) (not (fx= rc 0)) (js-survive-ok (at res 1))))
+           (ok (and built survived))
+           (_rm2 (if ok nil (sh/exec-cmd (list "/bin/rm" "-f" bin) ""))))
+      (vec bin ok (if survived out (cat out "\nfolded opt gate: missing or shaken target, or invalid JSON report")))))
+
+  ;; Print one shared build line (the build the entries run on), passing iff the build did.
+  (def- group-build-line ((ok bool) (out str) (desc str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !exec)
+    (if ok
+      (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] " desc))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1)))))
+
+  ;; Run the remaining modes of one (label entry marker modes) row, each in its own process.
+  (def- group-modes ((repo str) (root str) (key str) (row (list any)) (modes (list any))
+                     (ok1 bool) (out1 str) (ok2 bool) (out2 str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (if (null modes) tally
+      (let* ((flags (group-mode-flags (car modes)))
+             (ok (if (equal (car flags) "-O1") ok1 ok2))
+             (out (if (equal (car flags) "-O1") out1 out2))
+             (desc (cat (nth 0 row) " " (group-mode-label (car modes))))
+             (next (if ok
+                     (group-check desc
+                       (sh/exec-in-dir repo nil
+                         (append (list (sh/path-join root (cat key (car flags))) "--call" (nth 1 row))
+                                 (cdr flags)) "")
+                       (nth 2 row) tally)
+                     (group-missing desc out tally))))
+        (group-modes repo root key row (cdr modes) ok1 out1 ok2 out2 next))))
+
+  ;; Run every row of rows on the shared binaries.
+  (def- group-runs ((repo str) (root str) (key str) (rows (list (list any)))
+                    (ok1 bool) (out1 str) (ok2 bool) (out2 str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (if (null rows) tally
+      (group-runs repo root key (cdr rows) ok1 out1 ok2 out2
+        (group-modes repo root key (car rows) (nth 3 (car rows)) ok1 out1 ok2 out2 tally))))
+
+  ;; The opt flag of each mode of modes (-O1 for o1/o1gc, -O2 otherwise).
+  (def- map-group-opt ((modes (list any))) -> (list str)
+    (if (null modes) nil
+      (cons (if (member (car modes) (list 'o1 'o1gc)) "-O1" "-O2") (map-group-opt (cdr modes)))))
+
+  ;; True when some row runs in a mode of optimization flag opt.
+  (def- group-need ((rows (list (list any))) (opt str)) -> bool
+    (cond ((null rows) nil)
+          ((member opt (map-group-opt (nth 3 (car rows)))) t)
+          (t (group-need (cdr rows) opt))))
+
+  ;; (ok . output) of the opt build carrying extra flags, or (t . "") when no row needs the level.
+  (def- group-build-ok ((repo str) (alien str) (root str) (key str) (caps str) (opt str)
+                        (extra (list any)) (need bool)) -> (pair bool str) (!io !fs !exec)
+    (if (not need) (cons t "")
+      (let ((b (group-build repo alien root key caps opt extra)))
+        (cons (at b 1) (at b 2)))))
+
+  ;; Stage the suites (plus the shared formats helper) and build shared binaries.
+  (def- group-fresh ((repo str) (alien str) (root str) (key str) (caps str)
+                     (suites (list (list any))) (rows (list (list any)))
+                     (o2extra (list any))) -> (pair (pair bool str) (pair bool str)) (!io !fs !exec)
+    (let ((_m (sh/exec-cmd (list "/bin/mkdir" "-p" root) ""))
+          (_h (write-file (sh/path-join root "formats_test_helpers.aln")
+                (read-file (sh/path-join repo "tests/stdlib/formats/formats_test_helpers.aln"))))
+          (_s (group-stage repo root suites "")))
+      (cons (group-build-ok repo alien root key caps "-O1" nil (group-need rows "-O1"))
+            (group-build-ok repo alien root key caps "-O2" o2extra (group-need rows "-O2")))))
+
+  ;; True when the shared binary of level opt is usable: unneeded, or built earlier in this run.
+  (def- group-reuse-ok ((root str) (key str) (rows (list (list any))) (opt str)) -> bool
+    (!io !fs !exec)
+    (or (not (group-need rows opt)) (sh/file-p (sh/path-join root (cat key opt)))))
+
+  ;; The four shared --caps none suites staged as modules of one program (same closure).
+  ;; Shadow stays on its original calls: its ambient top-level (def (i64-ctz a) ...) must
+  ;; shadow the builtin for the whole program, which a module wrapper would make private.
+  (def- jsonschema-suites () -> (list (list any))
+    (list (list "jsonschema_test" "tests/stdlib/formats/jsonschema_test.aln" (list "main") "")
+          (list "jsonschema_w8f_test" "tests/stdlib/formats/jsonschema_w8f_test.aln" (list "main") "")
+          (list "jmespath_parse_w8o_test" "tests/stdlib/formats/jmespath_parse_w8o_test.aln" (list "main") "")
+          (list "jsonschema_regress_test" "tests/stdlib/formats/jsonschema_regress_test.aln" (list "main") "")))
+
+  ;; The exact --opt-notes-fn selector of one target (mirrors opt_targets.aln).
+  (def- js-selector (name)
+    (cat "|" (s/replace-all (s/replace-all name "\\" "\\\\") "|" "\\|") "|"))
+
+  ;; The --opt-notes-fn flags of targets at index i (discovery order, as module-opt-flags).
+  (def- js-target-flags (targets i)
+    (if (fx>= i (len targets)) nil
+      (cons "--opt-notes-fn" (cons (js-selector (at targets i)) (js-target-flags targets (fx+ i 1))))))
+
+  ;; The discovered flags of one module file (fail-closed if unreadable or empty).
+  (def- js-discovered-one (repo alien file) (!exec)
+    (let* ((r (sh/exec-in-dir repo nil
+              (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
+                    "--lib-dir" "lib" "--file" file) ""))
+           (notes (if (fx= (at r 0) 0) (js-report-notes (at r 1)) nil))
+           (targets (if (null notes) nil (get notes "targets"))))
+      (if (or (not (fx= (at r 0) 0)) (not (vecp targets)) (not (fx> (len targets) 0)))
+        (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2)))
+        (js-target-flags targets 0))))
+
+  ;; The discovered flags of files, unioned in order (mirrors module-opt-flags).
+  (def- js-discovered-all (repo alien files) (!exec)
+    (if (null files) nil
+      (append (js-discovered-one repo alien (car files)) (js-discovered-all repo alien (cdr files)))))
+
+  ;; The explicit regress --opt-notes-fn list of run-modes-o2opt (20).
+  (def- js-regress-flags () -> (list str)
+    (list "--opt-notes-fn" "jsonschema/fd-obj-loop"
+          "--opt-notes-fn" "jsonschema/fd-plan-obj"
+          "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
+          "--opt-notes-fn" "jsonschema/fd-plan-num-f64"
+          "--opt-notes-fn" "jsonschema/fd-enum-s"
+          "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
+          "--opt-notes-fn" "jsonschema_dfa/run-class"
+          "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step"
+          "--opt-notes-fn" "jtools.jsonpatch/ident-step-1"
+          "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?"
+          "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj"
+          "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
+          "--opt-notes-fn" "query.jmespath/plan-filter-wide-i"
+          "--opt-notes-fn" "query.jmespath/plan-len-filter-2i"
+          "--opt-notes-fn" "query.jmespath/plan-sum-fx"
+          "--opt-notes-fn" "query.jmespath/plan-ext-flt"
+          "--opt-notes-fn" "query.jmespath/plan-minby-flt"
+          "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
+          "--opt-notes-fn" "query.jmespath/eval-plan"
+          "--opt-notes-fn" "query.jmespath/eval-plan-hi"))
+
+  ;; The dedup key of one selector (strip |...| for |name| vs bare name duplicates).
+  (def- js-norm-sel (sel)
+    (if (and (fx> (len sel) 1) (s/starts-with sel "|") (s/ends-with sel "|"))
+      (sub sel 1 (fx- (len sel) 1))
+      sel))
+
+  ;; Deduplicated --opt-notes-fn pairs, first occurrence wins (keep --opt-notes/--json base apart).
+  (def- js-dedup-flags (flags seen)
+    (if (or (null flags) (null (cdr flags))) nil
+      (let ((seen (if (null seen) (map) seen)) (sel (cadr flags)))
+        (if (has seen (js-norm-sel sel))
+          (js-dedup-flags (cddr flags) seen)
+          (cons "--opt-notes-fn" (cons sel (js-dedup-flags (cddr flags) (put seen (js-norm-sel sel) t))))))))
+
+  ;; Union opt gate of the shared -O2 build: dynamic modopt (with --json survive) plus regress explicit.
+  (def- js-o2opt-flags (repo alien) -> (list str) (!exec)
+    (let ((found (js-discovered-all repo alien
+                   (list "lib/document_mods/jsonschema_fast.aln" "lib/jtools/jsonpatch.aln"))))
+      (if (null found)
+        (error "module opt inventory failed: empty discovery")
+        (append (list "--opt-notes" "--json" "--fail-on-opt-fallback")
+          (js-dedup-flags (append found (js-regress-flags)) nil)))))
+
+  ;; Silent explicit x86-64 check-only gate on non-x86 hosts (base-identical flags, no new line).
+  (def- js-x86-check ((repo str) (alien str) (root str)) -> (pair bool str) (!io !exec)
+    (let* ((res (sh/exec-in-dir repo nil
+               (append (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none" "--check-only") (js-o2opt-flags repo alien) (list "--lib-dir" root "--lib-dir" "lib" "--file" (sh/path-join root "host.aln"))) ""))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (ok (and (fx= rc 0) (js-survive-ok (at res 1)))))
+      (cons ok (if ok out (cat out "\nfolded opt gate: missing or shaken target, or invalid JSON report")))))
+
+  (def- js-x86-reuse-ok ((root str)) -> bool (!io !fs !exec)
+    (let ((path (sh/path-join root "x86_gate")))
+      (if (not (sh/file-p path)) t
+        (let ((text (read-file path)))
+          (or (s/starts-with text "X86_OK\n") (s/starts-with text "X86_FOLDED_OK\n"))))))
+
+  ;; Saved shared-build diagnostic for one level (leader writes, followers print on failure).
+  (def- js-build-out ((root str) (opt str)) -> str (!io !fs !exec)
+    (let ((path (sh/path-join root (cat "build_out_" opt))))
+      (if (sh/file-p path) (read-file path) "")))
+
+  ;; Shared AArch64 -O2 key (single binary for all four suites).
+  (def- js-a64-key () -> str
+    "jsonschema_a64")
+
+  ;; The a64 binary path on the shared root.
+  (def- js-a64-bin ((root str)) -> str (!io !exec)
+    (sh/path-join root (cat (js-a64-key) "-O2")))
+
+  ;; Emit one a64 build+run pair for a suite on the shared binary. Fast skips all; missing qemu
+  ;; prints the exact base SKIP line; a failed shared build fails both lines.
+  (def- js-a64-pair ((repo str) (root str) (name str) (call str) (ok bool) (build-out str)
+                     (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (if (group-fast-p)
+      tally
+      (let ((qemu (sh/find-qemu-aarch64)))
+        (if (null qemu)
+          (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+          (let* ((t1 (group-build-line ok build-out (cat name " build aarch64 -O2") tally))
+                 (desc (cat name " aarch64 -O2 (qemu-aarch64)")))
+            (if ok
+              (group-check desc (sh/exec-in-dir repo nil (list qemu (js-a64-bin root) "--call" call) "")
+                "ALL_TESTS_PASSED" t1)
+              (group-missing desc build-out t1)))))))
+
+  ;; Build the shared a64 binary once (leader). Returns (ok . output); (t . "") when fast or qemu absent.
+  (def- js-a64-build ((repo str) (alien str) (root str)) -> (pair bool str) (!io !fs !exec)
+    (if (or (group-fast-p) (null (sh/find-qemu-aarch64)))
+      (cons t "")
+      (let ((b (group-build repo alien root (js-a64-key) "none" "-O2" (list "--target" "aarch64-linux"))))
+        (cons (at b 1) (at b 2)))))
+
+  ;; Leader: build shared native + a64 once and emit jsonschema native (modopt order) + a64.
+  (def run-jsonschema-group-main ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "jsonschema"))
+           (rows (list (list "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
+                             "jsonschema_test_main" "ALL_TESTS_PASSED" (group-all-modes-opt))))
+           (fold (group-fold-x86-p))
+           (base (js-o2opt-flags repo alien))
+           (o2extra (if fold (append (list "--target" "x86-64-linux") base) base))
+           (built (group-fresh repo alien root "jsonschema" "none" (jsonschema-suites) rows o2extra))
+           (ok1 (car (car built))) (out1 (cdr (car built))) (ok2 (car (cdr built)))
+           (out2 (cdr (cdr built)))
+           (x86 (if fold (cons ok2 out2) (js-x86-check repo alien root)))
+           (ok2f (and ok2 (car x86)))
+           (out2f (if (car x86) out2 (cat out2 (cdr x86))))
+           (_v (write-file (sh/path-join root "x86_gate")
+                 (if fold (if ok2f "X86_FOLDED_OK\n" (cat "X86_FOLDED_FAIL\n" out2f))
+                     (if (car x86) "X86_OK\n" (cat "X86_FAIL\n" (cdr x86))))))
+           ;; Non-x86 hosts run the native host opt gate (built above in o2extra) plus the
+           ;; silent explicit x86 gate; folded hosts carry the x86 gate in the -O2 build.
+           (_o1 (write-file (sh/path-join root "build_out_-O1") out1))
+           (_o2 (write-file (sh/path-join root "build_out_-O2") out2f))
+           (a64 (js-a64-build repo alien root))
+           (_a (write-file (sh/path-join root "build_out_a64") (cdr a64)))
+           (t1 (group-runs repo root "jsonschema" rows ok1 out1 ok2f out2f tally)))
+      (js-a64-pair repo root "jsonschema" "jsonschema_test_main" (car a64) (cdr a64) t1)))
+
+  ;; Follower: emit w8f native (plain order) + a64 on the leader's binaries.
+  (def run-jsonschema-group-w8f ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "jsonschema"))
+           (rows (list (list "jsonschema_w8f Wave-8F SWAR/calendar/O(1)-stack parity --strict-types --caps none"
+                             "jsonschema_w8f_test_main" "ALL_TESTS_PASSED" (group-all-modes))))
+           (n1 (group-reuse-ok root "jsonschema" rows "-O1"))
+           (n2 (and (group-reuse-ok root "jsonschema" rows "-O2") (js-x86-reuse-ok root)))
+           (nout1 (js-build-out root "-O1"))
+           (nout2 (js-build-out root "-O2"))
+           (t1 (group-runs repo root "jsonschema" rows n1 nout1 n2 nout2 tally))
+           (aok (or (group-fast-p) (sh/file-p (js-a64-bin root)))))
+      (js-a64-pair repo root "jsonschema_w8f" "jsonschema_w8f_test_main" aok (js-build-out root "a64") t1)))
+
+  ;; Follower: emit jmespath native (plain order) + a64.
+  (def run-jsonschema-group-jmespath ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "jsonschema"))
+           (rows (list (list "jmespath_parse_w8o Wave-8O SWAR/paged-lexer/register-Pratt parity --strict-types --caps none"
+                             "jmespath_parse_w8o_test_main" "ALL_TESTS_PASSED" (group-all-modes))))
+           (n1 (group-reuse-ok root "jsonschema" rows "-O1"))
+           (n2 (and (group-reuse-ok root "jsonschema" rows "-O2") (js-x86-reuse-ok root)))
+           (nout1 (js-build-out root "-O1"))
+           (nout2 (js-build-out root "-O2"))
+           (t1 (group-runs repo root "jsonschema" rows n1 nout1 n2 nout2 tally))
+           (aok (or (group-fast-p) (sh/file-p (js-a64-bin root)))))
+      (js-a64-pair repo root "jmespath_parse_w8o" "jmespath_parse_w8o_test_main" aok (js-build-out root "a64") t1)))
+
+  ;; Follower: emit regress native (modopt/o2opt order) + a64.
+  (def run-jsonschema-group-regress ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "jsonschema"))
+           (rows (list (list "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
+                             "jsonschema_regress_test_main" "ALL_TESTS_PASSED" (group-all-modes-opt))))
+           (n1 (group-reuse-ok root "jsonschema" rows "-O1"))
+           (n2 (and (group-reuse-ok root "jsonschema" rows "-O2") (js-x86-reuse-ok root)))
+           (nout1 (js-build-out root "-O1"))
+           (nout2 (js-build-out root "-O2"))
+           (t1 (group-runs repo root "jsonschema" rows n1 nout1 n2 nout2 tally))
+           (aok (or (group-fast-p) (sh/file-p (js-a64-bin root)))))
+      (js-a64-pair repo root "jsonschema_regress" "jsonschema_regress_test_main" aok (js-build-out root "a64") t1)))
+)

@@ -726,6 +726,7 @@
 (import shard_plan :as sp)
 (import testkit :as tk)
 (import stdlib.formats.markup.html5_group_engine :as hge)
+(import stdlib.formats.json.jsonschema_group_engine :as jse)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
 (def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
@@ -8143,6 +8144,13 @@
 (def- run-html5-group-r72 (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-r72 repo alien tmp tally))
 (def- run-html5-group-opt (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-opt repo alien tmp tally))
 
+;; Shared-binary jsonschema group (see tests/stdlib/formats/json/jsonschema_group_engine.aln): thin local
+;; wrappers because section specs resolve only bare helper names, not qualified module paths.
+(def- run-jsonschema-group-main (repo alien tmp tally) (!io !fs !exec) (jse/run-jsonschema-group-main repo alien tmp tally))
+(def- run-jsonschema-group-w8f (repo alien tmp tally) (!io !fs !exec) (jse/run-jsonschema-group-w8f repo alien tmp tally))
+(def- run-jsonschema-group-jmespath (repo alien tmp tally) (!io !fs !exec) (jse/run-jsonschema-group-jmespath repo alien tmp tally))
+(def- run-jsonschema-group-regress (repo alien tmp tally) (!io !fs !exec) (jse/run-jsonschema-group-regress repo alien tmp tally))
+
 ;; The bench/html5 C baseline built with -fsanitize=address,undefined and run on all three workloads (parse, 200
 ;; queries, sanitize) over a freshly generated fixture with leak detection on; [SKIP] when no compiler links a
 ;; sanitizer build.
@@ -10829,28 +10837,17 @@
       (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
         "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-arr" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
         "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
-    (rat run-modes-modopt "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none" "tests/stdlib/formats/jsonschema_test.aln" strict
-        ("lib/document_mods/jsonschema_fast.aln" "lib/jtools/jsonpatch.aln")
-        nil
-        "ALL_TESTS_PASSED")
-    (rat run-pure-a64 "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
+    (rat run-jsonschema-group-main)
     (rat run-jsonschema-wasi-strict)
-    (ra run-modes "jsonschema_w8f Wave-8F SWAR/calendar/O(1)-stack parity --strict-types --caps none"
-      "tests/stdlib/formats/jsonschema_w8f_test.aln" strict "ALL_TESTS_PASSED" all)
-    (rat run-pure-a64 "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
+    (rat run-jsonschema-group-w8f)
     (rat run-pure-wasm32-compact "jsonschema_w8f" "tests/stdlib/formats/jsonschema_w8f_test.aln")
     (ra run-modes "jsonschema_shadow ambient i64-ctz shadow safety --strict-types --caps none"
       "tests/stdlib/formats/json/jsonschema_shadow_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jsonschema_shadow" "tests/stdlib/formats/json/jsonschema_shadow_test.aln")
     (rat run-pure-wasm32-compact "jsonschema_shadow" "tests/stdlib/formats/json/jsonschema_shadow_test.aln")
-    (ra run-modes "jmespath_parse_w8o Wave-8O SWAR/paged-lexer/register-Pratt parity --strict-types --caps none"
-      "tests/stdlib/formats/jmespath_parse_w8o_test.aln" strict "ALL_TESTS_PASSED" all)
-    (rat run-pure-a64 "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
+    (rat run-jsonschema-group-jmespath)
     (rat run-pure-wasm32-compact "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
-    (rat run-modes-o2opt "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none" "tests/stdlib/formats/jsonschema_regress_test.aln" strict
-        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found" "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop" "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1" "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i" "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx" "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry" "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi")
-        "ALL_TESTS_PASSED")
-    (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
+    (rat run-jsonschema-group-regress)
     (ra run-modes "jsonschema_hostile crafted attacks + 65,000 mutants (0 raises, < 250 ms each)" "tests/stdlib/formats/jsonschema_hostile_test.aln"
       ("--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (o2 o2gc))
     (rat run-a64-file nil "[SKIP] jsonschema_hostile aarch64 -O2: qemu-aarch64 not found" "jsonschema_hostile_a64"
