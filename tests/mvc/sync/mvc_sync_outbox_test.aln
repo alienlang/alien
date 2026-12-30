@@ -163,7 +163,7 @@
       (chk "a newer version" (has-text (load-why (swap t "\"v\":1" "\"v\":2")) "unknown version"))
       (chk "values of the outbox" (and (has-text (load-why (swap t "\"user\":7" "\"user\":\"7\"")) gone) (has-text (load-why (swap t "\"next\":2" "\"next\":0")) gone) (has-text (load-why (swap t "\"max_count\":256" "\"max_count\":9999")) gone) (has-text (load-why (swap t "\"max_bytes\":262144" "\"max_bytes\":8192")) gone)))
       (chk "a change without one of its values" (and (missing t "\"hash\"" 0) (missing t "\"ver\"" 0) (missing t "\"at\"" 0) (missing t "\"body\"" 0)))
-      (chk "a held change or a rejection without one of its values" (and (has-text (load-why (swap t "\"status\":409,\"detail\":\"no ann-0001\",\"user\"" "\"status\":409,\"user\"")) "held change isn't whole") (has-text (load-why (swap t "\"status\":409,\"detail\":\"no ann-0001\"}" "\"status\":409}")) "rejection isn't whole")))
+      (chk "a held change or a rejection without one of its values" (and (has-text (load-why (swap t "\"status\":409,\"detail\":\"no ann-0001\",\"user\"" "\"status\":409,\"user\"")) "held change isn't whole") (has-text (load-why (swap (saved (reject (add (sy/sync-outbox-new 7 1) "old-0001") "old-0001")) "\"status\":409,\"detail\":\"no old-0001\"}" "\"status\":409}")) "rejection isn't whole")))
       (chk "a waiting change twice, or of another user" (let ((w (saved (ann)))) (and (has-text (load-why (swap w "ann-0002" "ann-0001")) "twice") (has-text (load-why (swap w "ann-0002" "x")) "invalid idem-key") (has-text (load-why (swap w "\"waiting\":[{\"user\":7" "\"waiting\":[{\"user\":8")) "another user"))))
       (chk "what can't be saved is an error with its key" (and (has-text (why (sy/sync-outbox-save (add-text (ann) "key-0009" (bytes-byte 255)))) "key-0009")
         (has-text (why (sy/sync-outbox-save (must (sy/sync-outbox-enqueue (ann) (sy/make-pendingmutation 7 1 "key-0008" "h" "note" 'bogus 3 1 "{}" 0))))) "key-0008")))))))
@@ -225,7 +225,8 @@
 (def- five-users ((ob sy/SyncOutbox) (id i64)) -> sy/SyncOutbox (if (fx> id 6) ob (five-users (many-rejected (sy/sync-outbox-resume ob id "") 1) (fx+ id 1))))
 (def- numbered ((gen i64)) -> bool
   (let ((x (sy/sync-outbox-resume (loaded-with (saved (add (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 gen) "ann#1")) "ann-0001")) (zeros)) 7 "ann#1"))) (and (fx> (sy/syncoutbox-session-gen x) 0) (fx= (len (sy/syncoutbox-pending x)) 1))))
-(def- all-saved-as ((ps (list (pair str str)))) -> bool (or (null ps) (and (equal (first-reason (after (reject-with (ann) "key-0001" (car (car ps))))) (cdr (car ps))) (all-saved-as (cdr ps)))))
+;; As a held change of an account, and as a rejection without an owner.
+(def- all-saved-as ((ps (list (pair str str)))) -> bool (or (null ps) (and (equal (first-reason (after (reject-with (ann) "key-0001" (car (car ps))))) (cdr (car ps))) (equal (first-reason (after (reject-with (sy/sync-outbox-new 7 1) "key-0001" (car (car ps))))) (cdr (car ps))) (all-saved-as (cdr ps)))))
 (def- limits () -> bool
   (let* ((full (sy/sync-outbox-resume (five-users (many-rejected (sy/sync-outbox-new 1 1) 1) 2) 9 "bob#2")) (none (sy/sync-outbox-resume full 9 "")) (t (saved full)) (one "{\"user\":1,\"key\":\"key-0001\",\"status\":409,\"detail\":\"x\"}") (mine (saved (many-rejected (sy/sync-outbox-new 7 1) 1))) (min -1152921504606846976)
          (low (sy/sync-outbox-resume (reject (add (sy/sync-outbox-new min 1) "old-0001") "old-0001") 8 "bob#2")) (e (cat (bytes-byte 195) (bytes-byte 169))) (cut (sub (cat "caf" e) 0 4)) (more "more rejections"))
@@ -234,10 +235,11 @@
       (chk "a text with more is an error" (and (has-text (load-why (swap t "\"away\":[" (cat "\"away\":[" one ","))) more) (has-text (load-why (swap mine "\"rejected\":[" (cat "\"rejected\":[" (swap one "\"user\":1" "\"user\":7") ","))) more)))
       (chk "a rejection of another user id among the own ones is an error" (has-text (load-why (swap (saved (reject (add (sy/sync-outbox-new 7 1) "old-0001") "old-0001")) "\"rejected\":[{\"user\":7" "\"rejected\":[{\"user\":6")) more))
       (chk "the lowest user id is one like any other" (and (equal (shown low) " +1") (equal (shown (sy/sync-outbox-resume low 9 "")) " +1") (fx= (len (sy/syncoutbox-rejected (sy/sync-outbox-resume (restart (sy/sync-outbox-resume low 9 "")) min "ann#1"))) 1)))
-      (chk "a rejection among those of others that belongs to the named user of the outbox is an error" (has-text (load-why (swap (saved (ann)) "\"away\":[" (cat "\"away\":[" (swap one "\"user\":1" "\"user\":7")))) more))
+      (chk "a rejection without an owner in the outbox of a named account: shown to its user id, as before the text was saved" (equal (rejs (sy/sync-outbox-resume (loaded-with (swap (saved (ann)) "\"away\":[" (cat "\"away\":[" (swap one "\"user\":1" "\"user\":7"))) (zeros)) 7 "ann#1")) "key-0001:409:x"))
+      (chk "a rejection of the session in the outbox of a named account is an error, since those are held changes" (has-text (load-why (swap (saved (ann)) "\"rejected\":[" (cat "\"rejected\":[" (swap one "\"user\":1" "\"user\":7")))) more))
       (chk "a session number of the app that is 0 or negative is no reason to lose the outbox" (and (numbered 0) (numbered -5)))
       (chk "only the start of a character at the very end is left out" (all-saved-as (list (cons (cat "no " (bytes-byte 255) "ok") "no ?ok") (cons (cat "a" e (bytes-byte 255) "b") "a???b") (cons (cat "a" (bytes-byte 195)) "a") (cons (cat "a" (bytes-byte 226) (bytes-byte 130)) "a") (cons (cat "a" (bytes-byte 226)) "a")
-        (cons (cat "a" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)) "a") (cons (cat "a" (bytes-byte 128)) "a?") (cons (cat "a" (bytes-byte 226) "b") "a?b") (cons (cat "a" (bytes-byte 195) (bytes-byte 195)) "a??") (cons (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "a???") (cons (bytes-byte 195) "") (cons (cat e (bytes-byte 226) (bytes-byte 130)) e))))
+        (cons (cat "a" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)) "a") (cons (cat "a" (bytes-byte 128)) "a?") (cons (cat "a" (bytes-byte 226) "b") "a?b") (cons (cat "a" (bytes-byte 195) (bytes-byte 195)) "a??") (cons (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "a???") (cons (cat "a" (bytes-byte 240) (bytes-byte 159) "x") "a??x") (cons (cat "a" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) (cat "a" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) (cons (cat "a" (bytes-byte 224) (bytes-byte 128)) "a??") (cons (cat "a" (bytes-byte 224) (bytes-byte 160)) "a") (cons (cat "a" (bytes-byte 237) (bytes-byte 160)) "a??") (cons (cat "a" (bytes-byte 237) (bytes-byte 159)) "a") (cons (cat "a" (bytes-byte 240) (bytes-byte 143)) "a??") (cons (cat "a" (bytes-byte 240) (bytes-byte 144)) "a") (cons (cat "a" (bytes-byte 244) (bytes-byte 144)) "a??") (cons (cat "a" (bytes-byte 244) (bytes-byte 143)) "a") (cons (bytes-byte 195) "") (cons (cat e (bytes-byte 226) (bytes-byte 130)) e))))
       (chk "the text of a rejection that was cut in a character, or isn't UTF-8 at all: what is saved" (let ((x (reject-with (ann) "key-0001" cut)) (y (reject-with (ann) "key-0001" (cat (bytes-byte 255) "a" e "b" (bytes-byte 255) "cdef"))) (z (reject-with (ann) "key-0001" (cat "caf" e))))
         (and (equal (first-reason x) cut) (equal (first-reason (after x)) "caf") (equal (sy/heldmutation-detail (car (sy/syncoutbox-held (restart x)))) "caf") (equal (first-reason (after y)) "?a??b?cdef") (equal (first-reason (after z)) (cat "caf" e)))))))))
 (def- away () -> bool
@@ -250,7 +252,42 @@
       (chk "a restart keeps both kinds of rejections" (and (equal (rejs (sy/sync-outbox-resume (restart bob) 7 "ann#1")) both) (equal (shown (sy/sync-outbox-resume (restart q) 8 "bob#2")) " +2") (equal (rejs (sy/sync-outbox-resume (restart q) 7 "ann#1")) both)))
       (chk "a sign-out keeps the rejections of others" (equal (shown (sy/sync-outbox-purge bob 0)) " +2"))
       (chk "the list of a named account isn't shown to another" (and (equal (rejs (sy/sync-outbox-resume (ended o) 7 "ann#1")) "ann-0001:409:no ann-0001") (equal (rejs (sy/sync-outbox-resume (ended o) 7 "eve#3")) "")))
+      (chk "of the rejections of an account, the newest 32 are listed, and all are held" (let ((x (many-rejected (must (sy/sync-outbox-set-owner (sy/sync-outbox-new 7 1) "ann#1")) 1))) (and (fx= (len (sy/syncoutbox-rejected x)) 32) (has-text (rejs x) "key-1040:409") (not (has-text (rejs x) "key-1008:409")) (fx= (len (sy/sync-outbox-user-held x)) 40))))
       (chk "the newest 32 rejections are kept, as before" (and (fx= (sy/sync-outbox-others-count many) 32) (has-text (rejs (sy/sync-outbox-resume many 7 "ann#1")) "key-1040:409")))))))
+;; The same user id signs in, the account changes, and the first one comes back. A rejection without an owner stays one through all of that, over
+;; restarts and a sign-out too. It goes only when a user who sees it dismisses it.
+(def- dismiss ((ob sy/SyncOutbox) (i i64)) -> (res/Result sy/SyncOutbox str) (sy/sync-outbox-dismiss-rejected ob (rej-at i (sy/syncoutbox-rejected ob))))
+(def- there-and-back () -> bool
+  (let* ((q (reject (reject (add (add (sy/sync-outbox-new 7 1) "old-0001") "old-0002") "old-0001") "old-0002")) (both "old-0002:409:no old-0002 old-0001:409:no old-0001") (as (lambda ((ob sy/SyncOutbox) (id i64) (name str)) -> sy/SyncOutbox (sy/sync-outbox-resume (ended ob) id name)))
+         (a (funcall as q 7 "ann#1")) (b (funcall as a 8 "bob#2")) (a2 (funcall as b 7 "ann#1")) (eve (funcall as a2 7 "eve#3")) (mine (reject (add a2 "ann-0001") "ann-0001")) (b2 (funcall as (restart mine) 8 "bob#2")) (a3 (funcall as (restart b2) 7 "ann#1")) (one (must (dismiss a3 1))) (b3 (funcall as one 8 "bob#2"))
+         (first (car (sy/syncoutbox-rejected q))))
+    (all-ok (list
+      (chk "a rejection without an owner: the same user id, another account, and back" (and (equal (rejs a) both) (equal (shown a) " +0") (equal (rejs b) "") (equal (shown b) " +2") (equal (rejs a2) both) (equal (shown a2) " +0")))
+      (chk "a second account with that user id sees it too, and after it the first one again" (and (equal (rejs eve) both) (equal (rejs (funcall as (funcall as eve 9 "") 7 "ann#1")) both)))
+      (chk "beside a rejection of the account itself, and over two restarts" (and (equal (rejs mine) (cat "ann-0001:409:no ann-0001 " both)) (equal (rejs b2) "") (equal (shown b2) " +3") (equal (rejs a3) (rejs mine))))
+      (chk "a sign-out of the account leaves it, since it is nobody's" (equal (rejs (sy/sync-outbox-resume (sy/sync-outbox-purge a2 0) 7 "ann#1")) both))
+      (chk "it goes when it is dismissed, and only that one" (and (equal (rejs one) "ann-0001:409:no ann-0001 old-0001:409:no old-0001") (equal (shown b3) " +2") (equal (rejs (funcall as b3 7 "ann#1")) (rejs one))))
+      (chk "dismissing without a sign-in, by another user id, and twice: refused" (and (has-text (why (sy/sync-outbox-dismiss-rejected (ended a) first)) "nobody is signed in") (has-text (why (sy/sync-outbox-dismiss-rejected b first)) "no such rejection") (has-text (why (sy/sync-outbox-dismiss-rejected one first)) "no such rejection")))
+      (chk "a rejection of the account itself is a held change: discard or claim it, and it is gone from the list" (and (has-text (why (dismiss mine 0)) "sync-outbox-discard-held") (equal (rejs (must (discard mine "ann-0001"))) both) (equal (rejs (must (claim mine "ann-0001"))) both)))
+      (chk "without any account it can be dismissed in its session" (and (equal (rejs (must (dismiss q 0))) "old-0001:409:no old-0001") (has-text (why (sy/sync-outbox-dismiss-rejected (ended q) first)) "nobody is signed in")))
+      (chk "an operator reads the rejections of others before he takes them out" (and (equal (rejs-loop (sy/sync-outbox-others-rejected b) "") both) (null (sy/sync-outbox-others-rejected a)) (equal (rejs-loop (sy/sync-outbox-others-rejected (ended q)) "") both) (null (sy/sync-outbox-others-rejected (car (sy/sync-outbox-remove-others b)))) (equal (rejs (car (sy/sync-outbox-remove-others a))) both)))))))
+(def- rej-at ((i i64) (xs (list sy/RejectedMutation))) -> sy/RejectedMutation (if (fx= i 0) (car xs) (rej-at (fx- i 1) (cdr xs))))
+
+;; A broken owner has one written form for its bytes. Any other is no text of this library.
+(def- one-form () -> bool
+  (let* ((text (saved (sy/sync-outbox-resume (ended (ann)) 8 "bob#2"))) (as (lambda ((x str)) -> str (load-why (swap text "\"owner\":\"ann#1\"" x)))) (wrong (lambda ((x str)) -> bool (has-text (funcall as x) "isn't whole"))) (e (lambda ((h str)) -> str (match (ac/owner-read-broken h) ((res/Ok o) (cat (if (ac/owner-broken-p o) "" "NOT BROKEN ") (ac/owner-hex o))) ((res/Err m) (cat "error: " m))))))
+    (all-ok (list
+      (chk "control: lower-case digits, two for each byte" (and (equal (funcall as "\"broken\":\"616eff\"") "") (equal (funcall e "616eff") "616eff") (equal (funcall e "") "") (equal (funcall e "616e6e2331") "616e6e2331")))
+      (chk "other digits, upper case and half a byte are errors" (and (funcall wrong "\"broken\":\"61zz\"") (funcall wrong "\"broken\":\"616\"") (funcall wrong "\"broken\":\"61FF\"") (funcall wrong "\"broken\":\"61 f\"")))
+      (chk "a name and a broken one in one change: an error" (funcall wrong "\"owner\":\"ann#1\",\"broken\":\"616e\""))
+      (chk "one byte 255 in front, as another program could have written it, is a part of the bytes" (equal (ac/owner-text (ac/owner-read (cat (bytes-byte 255) "ann#1"))) (cat (bytes-byte 255) "ann#1")))
+      (chk "what a table keeps gives the same bytes back, whatever they are" (all-stored (list (bytes-byte 255) (cat (bytes-byte 255) "ann#1") (cat "a" (bytes-byte 255)) (cat (bytes-byte 255) (bytes-byte 255)) (cat (bytes-byte 195) "x")) ))))))
+(def- all-stored ((xs (list str))) -> bool
+  (or (null xs)
+      (let* ((hex (hex-of (car xs) 0 "")) (o (must (ac/owner-read-broken hex))) (back (ac/owner-read (ac/owner-stored o))) (g (must (ac/owner-read-broken "616e6e2331"))) (g2 (ac/owner-read (ac/owner-stored g))))
+        (and (ac/owner-broken-p back) (equal (ac/owner-text back) (car xs)) (ac/owner-broken-p g2) (equal (ac/owner-text g2) "ann#1") (equal (ac/owner-stored back) (ac/owner-stored o)) (all-stored (cdr xs))))))
+(def- hex-of ((s str) (i i64) (acc str)) -> str (if (fx>= i (len s)) acc (let ((b (byte s i))) (hex-of s (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))))
+
 ;; An operator takes out what the user can't decide about, and gets it with its content.
 (def- operator () -> bool
   (let* ((old (sy/sync-outbox-resume (ended (reject (add (add (sy/sync-outbox-new 7 1) "old-0001") "old-0002") "old-0002")) 8 "bob#2")) (bob (add (reject (add old "bob-0001") "bob-0001") "bob-0002")) (r (sy/sync-outbox-remove-others bob)) (same (sy/sync-outbox-remove-others (sy/sync-outbox-resume (ended (add (sy/sync-outbox-new 7 1) "old-0001")) 7 "ann#1"))))
@@ -312,5 +349,5 @@
       (chk "without an owner a rejection is as before" (and (equal (held q0) "") (fx= (len (sy/syncoutbox-rejected q0)) 1)))))))
 
 (def main () -> i64
-  (let* ((a (same-user)) (b (other-user)) (c (unknown-user)) (d (same-key)) (e (wrong-values)) (f (restarts)) (g (away)) (k (limits)) (l (bad-names)) (h (operator)) (i (caps)) (j (rest-of-it)))
-    (if (and a b c d e f g h i j k l) 42 1)))
+  (let* ((a (same-user)) (b (other-user)) (c (unknown-user)) (d (same-key)) (e (wrong-values)) (f (restarts)) (g (away)) (k (limits)) (l (bad-names)) (h (operator)) (i (caps)) (j (rest-of-it)) (m (there-and-back)) (n (one-form)))
+    (if (and a b c d e f g h i j k l m n) 42 1)))

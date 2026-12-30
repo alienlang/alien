@@ -24,7 +24,7 @@
     sync-outbox-ack sync-outbox-quarantine sync-outbox-purge sync-callback-valid-p sync-client-revoke-atomic
     HeldMutation heldmutation-p heldmutation-id heldmutation-owner heldmutation-reason
     heldmutation-status heldmutation-detail heldmutation-mutation syncoutbox-owner syncoutbox-active syncoutbox-held
-    syncoutbox-waiting sync-outbox-user-held sync-outbox-others-count sync-outbox-set-owner sync-client-suspend
+    syncoutbox-waiting sync-outbox-user-held sync-outbox-others-count sync-outbox-others-rejected sync-outbox-dismiss-rejected sync-outbox-set-owner sync-client-suspend
     sync-outbox-resume sync-outbox-claim sync-outbox-discard-held sync-outbox-remove-others sync-outbox-save
     sync-outbox-load)
 
@@ -525,7 +525,7 @@
   ;; idem-key. owner says which account made it. reason: 'other-user (it waits for its owner), 'unknown-user or
   ;; 'rejected (then status is the HTTP status and detail the text of the server).
   (struct HeldMutation (id i64) (owner ac/Owner) (reason sym) (status i64) (detail str) (mutation PendingMutation))
-  ;; A rejection from an outbox without an owner, for another user id than the one that is signed in.
+  ;; A rejection from a session without an owner, with the user id of then.
   (struct AwayRejection (principal-id i64) (rejection RejectedMutation))
   ;; Held changes, the newest first, with their number and bytes.
   (struct HeldSet (items (list HeldMutation)) (count i64) (bytes i64))
@@ -533,8 +533,9 @@
   ;; owner is the account that made the queued changes, by a text of the server that it never gives to another account (touch.account). A user id
   ;; alone isn't enough, since a restored server gives ids out again. active is nil between the end of a session and the next
   ;; sign-in. Then the changes stay, but none is given out for sending.
-  ;; own holds the changes that owner made, others those of other and unknown accounts. next-held is the id of the next one. away has the
-  ;; rejections that the user of now must not see, rejections his own.
+  ;; own holds the changes that owner made, others those of other and unknown accounts. next-held is the id of the next one.
+  ;; rejections has those of this session, while it has no owner. away has those of earlier sessions without one. They stay there whoever signs in, and
+  ;; are only shown to an account with the same user id. With an owner a rejected change is held, and its summary comes from there.
   ;; Bounded FIFO outbox backed by a generation-tagged Okasaki two-list queue + idem-key index.
   ;; make-syncoutbox is intentionally unexported so queue invariants stay sealed.
   (struct SyncOutbox
@@ -683,10 +684,8 @@
               (syncoutbox-rejections ob) (syncoutbox-owner ob) (syncoutbox-active ob) (syncoutbox-own ob) (syncoutbox-others ob) (syncoutbox-next-held ob) (syncoutbox-away ob)))))))
 
   ;; Keep at most n leading items of xs in original order.
-  (def- take-rejected ((xs (list RejectedMutation)) (n i64) (acc (list RejectedMutation))) -> (list RejectedMutation)
-    (if (or (null xs) (fx<= n 0))
-      (reverse acc)
-      (take-rejected (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (def- (first-of a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (first-of (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
   ;; Quarantine ONE permanently rejected pending entry (400/409/410/422 or 403 forbidden) for current session-gen. An outbox with an
   ;; owner keeps the whole change as held until sync-outbox-discard-held; without one only key, status and reason are left.
@@ -696,10 +695,10 @@
             (not (has (syncoutbox-pending-map ob) idem-key)))
       ob
       (let* ((ob1 (sync-outbox-ack ob captured-gen idem-key))
-             (m (cdr (get (syncoutbox-pending-map ob) idem-key))) (own (syncoutbox-owner ob))
-             (rej (cons (make-rejectedmutation idem-key status reason) (syncoutbox-rejections ob1)))
-             (ob2 (syncoutbox-with-rejections ob1 (take-rejected rej (SYNC-REJECTED-MAX) nil))))
-        (if (ac/owner-nobody-p own) ob2 (hold-new ob2 own 'rejected status reason m)))))
+             (m (cdr (get (syncoutbox-pending-map ob) idem-key))) (own (syncoutbox-owner ob)))
+        (if (ac/owner-nobody-p own)
+          (syncoutbox-with-rejections ob1 (first-of (cons (make-rejectedmutation idem-key status reason) (syncoutbox-rejections ob1)) (SYNC-REJECTED-MAX) nil))
+          (hold-new ob1 own 'rejected status reason m)))))
 
   ;; Hold m under the next id, with the changes of the user or with those of others.
   (def- hold-new ((ob SyncOutbox) (owner ac/Owner) (reason sym) (status i64) (detail str) (m PendingMutation)) -> SyncOutbox
@@ -741,32 +740,25 @@
   ;; the queued changes they can be sent again, under the new principal-id and session-gen. Otherwise they are held: a change is
   ;; never sent for another account, nor when its owner or the new one isn't known. A name that breaks the rule of touch.account counts as none.
   (def sync-outbox-resume ((ob SyncOutbox) (principal-id i64) (name str)) -> SyncOutbox
-    (let* ((new (ac/owner-read name)) (owner (if (ac/owner-valid-p new) new (ac/owner-nobody))) (old (syncoutbox-owner ob)) (waiting (syncoutbox-waiting ob)) (ob1 (resume-rejections (emptied ob principal-id owner (held-none)) ob)))
+    (let* ((new (ac/owner-read name)) (owner (if (ac/owner-valid-p new) new (ac/owner-nobody))) (old (syncoutbox-owner ob)) (waiting (syncoutbox-waiting ob)) (ob1 (rejections-away (emptied ob principal-id owner (held-none)) ob)))
       (if (ac/owner-same-p old owner)
         (sort-held (requeue-all ob1 waiting) (syncoutbox-held ob))
         (hold-all (sort-held ob1 (syncoutbox-held ob)) waiting old))))
 
-  ;; The rejections of old in the new session ob. The owner sees his own. Those without an owner go by the rule for unknown changes: they
-  ;; are shown to somebody who is signed in under the same user id, and kept away from others. Those of another owner are held as whole changes.
-  (def- resume-rejections ((ob SyncOutbox) (old SyncOutbox)) -> SyncOutbox
-    (cond
-      ((ac/owner-same-p (syncoutbox-owner old) (syncoutbox-owner ob)) (away-for ob (syncoutbox-rejections old) (syncoutbox-away old)))
-      ((ac/owner-nobody-p (syncoutbox-owner old)) (away-for ob nil (away-all (reverse (syncoutbox-rejections old)) (syncoutbox-principal-id old) (syncoutbox-away old))))
-      (t (away-for ob nil (syncoutbox-away old)))))
+  ;; The new session ob with the rejections of old that have no owner: those of its session join the earlier ones. Those of a named account are held.
+  (def- rejections-away ((ob SyncOutbox) (old SyncOutbox)) -> SyncOutbox
+    (syncoutbox-with-away ob (first-of (away-all (reverse (syncoutbox-rejections old)) (syncoutbox-principal-id old) (syncoutbox-away old)) (AWAY-MAX) nil)))
   (def- away-all ((rs (list RejectedMutation)) (principal-id i64) (acc (list AwayRejection))) -> (list AwayRejection)
     (if (null rs) acc (away-all (cdr rs) principal-id (cons (make-awayrejection principal-id (car rs)) acc))))
-  ;; ob with the rejections mine, and those of away that its user may see. Each list keeps its newest entries.
-  (def- away-for ((ob SyncOutbox) (mine (list RejectedMutation)) (away (list AwayRejection))) -> SyncOutbox
-    (let ((named (ac/owner-valid-p (syncoutbox-owner ob))) (id (syncoutbox-principal-id ob)))
-      (syncoutbox-with-away (syncoutbox-with-rejections ob (take-rejected (append mine (if named (away-of away id nil) nil)) (SYNC-REJECTED-MAX) nil))
-        (away-rest away named id (AWAY-MAX) nil))))
-  ;; Rejections of others that an outbox keeps.
+  ;; Rejections of earlier sessions without an owner that an outbox keeps, the newest.
   (def- AWAY-MAX () -> i64 (fx* 4 (SYNC-REJECTED-MAX)))
-  (def- away-of ((as (list AwayRejection)) (id i64) (acc (list RejectedMutation))) -> (list RejectedMutation)
-    (if (null as) (reverse acc) (away-of (cdr as) id (if (fx= (awayrejection-principal-id (car as)) id) (cons (awayrejection-rejection (car as)) acc) acc))))
-  ;; The first n of as, with skip without those of the user id.
-  (def- away-rest ((as (list AwayRejection)) (skip bool) (id i64) (n i64) (acc (list AwayRejection))) -> (list AwayRejection)
-    (cond ((or (null as) (fx= n 0)) (reverse acc)) ((and skip (fx= (awayrejection-principal-id (car as)) id)) (away-rest (cdr as) skip id n acc)) (t (away-rest (cdr as) skip id (fx- n 1) (cons (car as) acc)))))
+  ;; True when the user of ob may see a: somebody with a name is signed in, under the user id of then.
+  (def- away-seen-p ((ob SyncOutbox) (a AwayRejection)) -> bool
+    (and (syncoutbox-active ob) (ac/owner-valid-p (syncoutbox-owner ob)) (fx= (awayrejection-principal-id a) (syncoutbox-principal-id ob))))
+  ;; Those of as that the user of ob may see, or the others.
+  (def- away-part ((ob SyncOutbox) (as (list AwayRejection)) (seen bool) (acc (list AwayRejection))) -> (list AwayRejection)
+    (if (null as) (reverse acc) (away-part ob (cdr as) seen (if (eq (away-seen-p ob (car as)) seen) (cons (car as) acc) acc))))
+  (def- bare ((as (list AwayRejection)) (acc (list RejectedMutation))) -> (list RejectedMutation) (if (null as) (reverse acc) (bare (cdr as) (cons (awayrejection-rejection (car as)) acc))))
 
   ;; The only rule by which the user may see, claim or discard a held change: he is signed in, and he made it, or nobody knows who did and it
   ;; was made under the same user id. The id alone isn't a proof, so the app has to ask.
@@ -775,8 +767,30 @@
          (or (ac/owner-same-p (heldmutation-owner h) (syncoutbox-owner ob))
              (and (ac/owner-nobody-p (heldmutation-owner h)) (fx= (pendingmutation-principal-id (heldmutation-mutation h)) (syncoutbox-principal-id ob))))))
 
-  ;; The rejections that the user may see, the newest first: none while nobody is signed in.
-  (def syncoutbox-rejected ((ob SyncOutbox)) -> (list RejectedMutation) (if (syncoutbox-active ob) (syncoutbox-rejections ob) nil))
+  ;; The rejections that the user may see: his own, the newest 32, and then those without an owner. None while nobody is signed in. His own are held
+  ;; changes, so they go when he claims or discards them. For the others see sync-outbox-dismiss-rejected.
+  (def syncoutbox-rejected ((ob SyncOutbox)) -> (list RejectedMutation)
+    (cond ((not (syncoutbox-active ob)) nil) ((ac/owner-nobody-p (syncoutbox-owner ob)) (syncoutbox-rejections ob))
+          (t (append (own-rejected (heldset-items (syncoutbox-own ob)) (SYNC-REJECTED-MAX) nil) (bare (away-part ob (syncoutbox-away ob) t nil) nil)))))
+  (def- own-rejected ((hs (list HeldMutation)) (n i64) (acc (list RejectedMutation))) -> (list RejectedMutation)
+    (cond ((or (null hs) (fx= n 0)) (reverse acc))
+          ((eq (heldmutation-reason (car hs)) 'rejected)
+           (own-rejected (cdr hs) (fx- n 1) (cons (make-rejectedmutation (pendingmutation-idem-key (heldmutation-mutation (car hs))) (heldmutation-status (car hs)) (heldmutation-detail (car hs))) acc)))
+          (t (own-rejected (cdr hs) n acc))))
+  ;; The user has seen r, one of syncoutbox-rejected without an owner, and doesn't need it any more.
+  (def sync-outbox-dismiss-rejected ((ob SyncOutbox) (r RejectedMutation)) -> (res/Result SyncOutbox str)
+    (let* ((none (ac/owner-nobody-p (syncoutbox-owner ob))) (mine (without-first (syncoutbox-rejections ob) r nil)) (rest (without-seen ob (syncoutbox-away ob) r nil)))
+      (cond
+        ((not (syncoutbox-active ob)) (sync-err "sync-outbox: nobody is signed in"))
+        ((and none (fx< (len mine) (len (syncoutbox-rejections ob)))) (res/Ok (syncoutbox-with-rejections ob mine)))
+        ((fx< (len rest) (len (syncoutbox-away ob))) (res/Ok (syncoutbox-with-away ob rest)))
+        ((in-rejected-p (syncoutbox-rejected ob) r) (sync-err "sync-outbox: this rejection is a held change; use sync-outbox-discard-held or sync-outbox-claim"))
+        (t (sync-err "sync-outbox: no such rejection")))))
+  (def- in-rejected-p ((rs (list RejectedMutation)) (r RejectedMutation)) -> bool (and (not (null rs)) (or (equal (car rs) r) (in-rejected-p (cdr rs) r))))
+  (def- without-first ((rs (list RejectedMutation)) (r RejectedMutation) (acc (list RejectedMutation))) -> (list RejectedMutation)
+    (cond ((null rs) (reverse acc)) ((equal (car rs) r) (append (reverse acc) (cdr rs))) (t (without-first (cdr rs) r (cons (car rs) acc)))))
+  (def- without-seen ((ob SyncOutbox) (as (list AwayRejection)) (r RejectedMutation) (acc (list AwayRejection))) -> (list AwayRejection)
+    (cond ((null as) (reverse acc)) ((and (away-seen-p ob (car as)) (equal (awayrejection-rejection (car as)) r)) (append (reverse acc) (cdr as))) (t (without-seen ob (cdr as) r (cons (car as) acc)))))
 
   ;; Queue m again under the principal and session of ob. It was counted before.
   (def- requeue ((ob SyncOutbox) (m PendingMutation)) -> SyncOutbox
@@ -809,12 +823,16 @@
   ;; The number of held changes and rejections that aren't shown to the user, all of them while nobody is signed in. The app should tell him
   ;; that there are so many. The rejections of a named account are held changes, so they count once.
   (def sync-outbox-others-count ((ob SyncOutbox)) -> i64
-    (fx+ (fx+ (len (syncoutbox-away ob)) (if (or (syncoutbox-active ob) (not (ac/owner-nobody-p (syncoutbox-owner ob)))) 0 (len (syncoutbox-rejections ob)))) (fx- (fx+ (heldset-count (syncoutbox-own ob)) (heldset-count (syncoutbox-others ob))) (len (sync-outbox-user-held ob)))))
+    (fx+ (len (sync-outbox-others-rejected ob)) (fx- (fx+ (heldset-count (syncoutbox-own ob)) (heldset-count (syncoutbox-others ob))) (len (sync-outbox-user-held ob)))))
+  ;; The rejections among them, which have no content. For an operator: never show them to the user.
+  (def sync-outbox-others-rejected ((ob SyncOutbox)) -> (list RejectedMutation)
+    (append (if (syncoutbox-active ob) nil (syncoutbox-rejections ob)) (bare (away-part ob (syncoutbox-away ob) nil nil) nil)))
 
-  ;; Take out everything that sync-outbox-others-count counts, and return the changes with their content. This frees their room for good, so
+  ;; Take out everything that sync-outbox-others-count counts, and return the changes with their content. The rejections among them go, too: read
+  ;; them with sync-outbox-others-rejected before. This frees their room for good, so
   ;; only an operator decides it, who stores or sends them somewhere. Never show them to the user.
   (def sync-outbox-remove-others ((ob SyncOutbox)) -> (pair SyncOutbox (list HeldMutation))
-    (remove-others (syncoutbox-with-own (syncoutbox-with-others (syncoutbox-with-away (if (syncoutbox-active ob) ob (syncoutbox-with-rejections ob nil)) nil) (held-none)) (held-none)) ob (syncoutbox-held ob) nil))
+    (remove-others (syncoutbox-with-own (syncoutbox-with-others (syncoutbox-with-away (if (syncoutbox-active ob) ob (syncoutbox-with-rejections ob nil)) (away-part ob (syncoutbox-away ob) t nil)) (held-none)) (held-none)) ob (syncoutbox-held ob) nil))
   ;; hs back into ob if the user of was may decide about them, the others onto out.
   (def- remove-others ((ob SyncOutbox) (was SyncOutbox) (hs (list HeldMutation)) (out (list HeldMutation))) -> (pair SyncOutbox (list HeldMutation))
     (cond
@@ -846,9 +864,10 @@
   (def- whole-chars ((s str) (cut i64)) -> str
     (let ((n (fx- (len s) cut)))
       (cond ((or (fx> cut 3) (fx< n 0)) (ascii-text s 0 (strbuf-new (len s)))) ((and (cut-char-p s n cut) (scan/valid-utf8-p (sub s 0 n))) (sub s 0 n)) (t (whole-chars s (fx+ cut 1))))))
-  ;; True when the k bytes from i to the end are the start of a longer character.
+  ;; True when the k bytes from i to the end are the start of a longer character. After four of the first bytes, only a part of the second ones is UTF-8.
   (def- cut-char-p ((s str) (i i64) (k i64)) -> bool
-    (let ((b (byte s i))) (and (fx< k (cond ((or (fx< b 194) (fx> b 244)) 0) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))) (rest-of-char-p s (fx+ i 1)))))
+    (let* ((b (byte s i)) (c (if (fx> k 1) (byte s (fx+ i 1)) 0)) (low (case b (224 160) (240 144) (else 128))) (high (case b (237 159) (244 143) (else 191))))
+      (and (fx< k (cond ((or (fx< b 194) (fx> b 244)) 0) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))) (or (fx= k 1) (and (fx>= c low) (fx<= c high))) (rest-of-char-p s (fx+ i 1)))))
   (def- rest-of-char-p ((s str) (i i64)) -> bool (or (fx>= i (len s)) (and (fx= (fxand (byte s i) 192) 128) (rest-of-char-p s (fx+ i 1)))))
   (def- ascii-text ((s str) (i i64) (sb !strbuf)) -> str
     (if (fx>= i (len s)) (strbuf-to-str sb) (ascii-text s (fx+ i 1) (strbuf-push-byte! sb (if (fx< (byte s i) 128) (byte s i) 63)))))
@@ -904,9 +923,9 @@
            (let-result ((ob2 (load-held ob1 (items-at o "held") 0)))
              (let-result ((mine (load-rejections (items-at o "rejected") 0 nil)))
                (let-result ((away (load-rejections (items-at o "away") 0 nil)))
-                 (let ((rs (away-of mine user nil)))
-                   (if (or (not (fx= (len rs) (len mine))) (fx> (len rs) (SYNC-REJECTED-MAX)) (fx> (len away) (AWAY-MAX)) (and (ac/owner-valid-p owner) (not (null (away-of away user nil))))) (load-err "more rejections than an outbox keeps, or one in the wrong list")
-                     (res/Ok (syncoutbox-with-away (syncoutbox-with-rejections ob2 rs) away))))))))))))
+                 (if (or (not (all-of-p mine user)) (fx> (len mine) (SYNC-REJECTED-MAX)) (fx> (len away) (AWAY-MAX)) (and (not (null mine)) (not (ac/owner-nobody-p owner)))) (load-err "more rejections than an outbox keeps, or one in the wrong list")
+                   (res/Ok (syncoutbox-with-away (syncoutbox-with-rejections ob2 (bare mine nil)) away)))))))))))
+  (def- all-of-p ((as (list AwayRejection)) (user i64)) -> bool (or (null as) (and (fx= (awayrejection-principal-id (car as)) user) (all-of-p (cdr as) user))))
 
   ;; A number behind saved, by a random distance r below 2^40, so never one that was used before the text was saved, whatever r is. Only near
   ;; the end of the numbers, after about a million loads or when the app has chosen such a session-gen, they start again: at 2^40, away from
@@ -919,7 +938,7 @@
   ;; The owner that owner-json wrote, or nil.
   (def- (owner-at v) ((o (map str v))) -> (? ac/Owner)
     (let ((broken (json-strict-str o "broken")) (name (json-strict-str o "owner")))
-      (cond ((has o "broken") (if (null broken) nil (ac/owner-read-broken broken))) ((null name) nil) (t (ac/owner-read name)))))
+      (cond ((has o "broken") (if (or (null broken) (has o "owner")) nil (match (ac/owner-read-broken broken) ((res/Ok x) x) ((res/Err _) nil)))) ((null name) nil) (t (ac/owner-read name)))))
   (def- (items-at v) ((o (map str v)) (k str)) -> (? (vec v)) (if (vecp (get o k)) (erase (get o k)) nil))
   (def- (load-mut v) ((o (map str v))) -> (res/Result PendingMutation str)
     (let ((user (int-at o "user")) (key (json-strict-str o "key")) (hash (json-strict-str o "hash")) (model (json-strict-str o "model")) (op (json-strict-str o "op")) (pk (int-at o "pk")) (ver (int-at o "ver")) (at-ms (int-at o "at")) (body (json-strict-str o "body")))

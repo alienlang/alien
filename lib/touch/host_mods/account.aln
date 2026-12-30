@@ -7,6 +7,7 @@
 
 (module touch.account
   (import json_scan :as scan)
+  (import result :as res)
   (export Owner OWNER-MAX OWNER-RULE owner-nobody owner-read owner-read-broken owner-nobody-p owner-valid-p owner-broken-p owner-same-p
     owner-text owner-stored owner-hex)
 
@@ -27,9 +28,12 @@
     (cond
       ((fx= (len text) 0) (OwnerNobody))
       ((and (fx<= (len text) (OWNER-MAX)) (utf8-p text)) (OwnerName text))
+      ((marked-p text) (OwnerBroken (sub text 2 (len text))))
       (t (OwnerBroken text))))
-  ;; A broken owner from owner-hex. It is broken whatever the text says.
-  (def owner-read-broken ((hex str)) -> Owner (OwnerBroken (from-hex hex 0 (strbuf-new (fx/ (len hex) 2)))))
+  ;; A broken owner from owner-hex. It is broken whatever the text says. Only what owner-hex writes is taken: two lower-case digits for each byte.
+  (def owner-read-broken ((hex str)) -> (res/Result Owner str)
+    (if (and (fx= (fxand (len hex) 1) 0) (digits-p hex 0)) (res/Ok (OwnerBroken (from-hex hex 0 (strbuf-new (fx/ (len hex) 2))))) (res/Err "a broken owner is written as two lower-case hexadecimal digits for each byte")))
+  (def- digits-p ((s str) (i i64)) -> bool (or (fx>= i (len s)) (let ((b (byte s i))) (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (digits-p s (fx+ i 1))))))
 
   (def owner-nobody-p ((o Owner)) -> bool (match o ((OwnerNobody) t) (_ nil)))
   (def owner-valid-p ((o Owner)) -> bool (match o ((OwnerName _) t) (_ nil)))
@@ -40,15 +44,17 @@
 
   ;; The name, or the bytes of a broken one, for an operator to look at. Never compare it.
   (def owner-text ((o Owner)) -> str (match o ((OwnerNobody) "") ((OwnerName s) s) ((OwnerBroken s) s)))
-  ;; What a table keeps, so that owner-read gives the same owner again. The byte 255 is in no UTF-8.
+  ;; What a table keeps, so that owner-read gives the same owner again, with the same bytes. The byte 255 is in no UTF-8. Two of them stand in front of the
+  ;; bytes of a broken owner that would be read as something else without them: a good name, nothing at all, or bytes that begin with two of them.
   (def owner-stored ((o Owner)) -> str
-    (match o ((OwnerNobody) "") ((OwnerName s) s) ((OwnerBroken s) (if (owner-broken-p (owner-read s)) s (cat (bytes-byte 255) s)))))
+    (match o ((OwnerNobody) "") ((OwnerName s) s) ((OwnerBroken s) (if (and (owner-broken-p (owner-read s)) (not (marked-p s))) s (cat (bytes-byte 255) (bytes-byte 255) s)))))
+  (def- marked-p ((s str)) -> bool (and (fx>= (len s) 2) (fx= (byte s 0) 255) (fx= (byte s 1) 255)))
   ;; The bytes of a broken owner as hexadecimal digits, for JSON.
   (def owner-hex ((o Owner)) -> str (let ((s (owner-text o))) (to-hex s 0 (strbuf-new (fx* 2 (len s))))))
 
   (def- digit ((n i64)) -> i64 (if (fx< n 10) (fx+ n 48) (fx+ n 87)))
   (def- to-hex ((s str) (i i64) (sb !strbuf)) -> str
     (if (fx>= i (len s)) (strbuf-to-str sb) (to-hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (digit (fxshr (byte s i) 4))) (digit (fxand (byte s i) 15))))))
-  (def- value ((b i64)) -> i64 (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48)) ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t 0)))
+  (def- value ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
   (def- from-hex ((s str) (i i64) (sb !strbuf)) -> str
     (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str sb) (from-hex s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (value (byte s i))) (value (byte s (fx+ i 1)))))))))

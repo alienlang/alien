@@ -496,8 +496,10 @@
             (if (not (and (fixnump seq) (stringp text) (not (has seen (erase seq)))
                           (match (st/db-snap-get (st/dbtxn-staging-snap tx) (TOUCH-TBL-OUTBOX) (erase seq)) ((res/Ok r) (not (null r))) (_ nil))))
               bad
-              (let ((owner (if (= (len (erase row)) 3) (ac/owner-read-broken (erase text)) (ac/owner-read (erase text)))))
-                (let-result ((t1 (if (ac/owner-nobody-p owner) (res/Ok tx) (put-owner tx (erase seq) owner)))) (owners-loop t1 rows (fx+ i 1) (put seen (erase seq) t))))))))))
+              (match (if (= (len (erase row)) 3) (ac/owner-read-broken (erase text)) (res/Ok (ac/owner-read (erase text))))
+               ((res/Err _) bad)
+               ((res/Ok owner)
+                (let-result ((t1 (if (ac/owner-nobody-p owner) (res/Ok tx) (put-owner tx (erase seq) owner)))) (owners-loop t1 rows (fx+ i 1) (put seen (erase seq) t)))))))))))
 
   ;; Restore a v1 snapshot into freshly initialized local tables or return a typed error.
   (def offline-hydrate-json ((tx st/DbTxn) (raw str)) -> (res/Result st/DbTxn dbt/DbErr)

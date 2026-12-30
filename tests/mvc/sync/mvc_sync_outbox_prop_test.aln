@@ -1,7 +1,8 @@
 ;;; tests/mvc/sync/mvc_sync_outbox_prop_test.aln -- Random orders of all calls of the outbox, beside a model that knows who made each change.
 ;;; Each run starts from a random saved text with changes of named, unknown and broken owners, up to the limits, and then does 60 random calls.
 ;;; After each one: a change is sent for, shown to or decided by nobody but the account that made it, or, when nobody knows who made it, one with the
-;;; same user id; nothing is lost; what is there is what the model says. A claim is only refused for a reason that the model knows, never for room.
+;;; same user id; nothing is lost; what is there is what the model says. The same holds for rejections without an owner, which go only when a user who sees them
+;;; dismisses them. A claim is only refused for a reason that the model knows, never for room.
 ;;; A failed check raises the run, the step and the call; main returns 42.
 ;;; Run with: build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/mvc/sync/mvc_sync_outbox_prop_test.aln --run main
 
@@ -16,8 +17,10 @@
 
 ;; What the model knows of a change: its text, who made it ("" nobody, "!" a broken owner, else the name), the user id of then, its idem-key, and where it is.
 (struct Know (text str) (made-by str) (user i64) (key str) (place sym))
-;; The world: the outbox, the changes that must be there, who is signed in ("" for a sign-in without a name), the user id, whether somebody is, and a counter for new texts.
-(struct World (ob sy/SyncOutbox) (ks (list Know)) (me str) (id i64) (on bool) (n i64))
+;; A rejection without an owner: key, user id of then, its text, and whether it is from this very session.
+(struct Rej (key str) (user i64) (text str) (now bool))
+;; The world: the outbox, the changes and the rejections without an owner that must be there, who is signed in ("" for a sign-in without a name), the user id, whether somebody is, and a counter for new texts.
+(struct World (ob sy/SyncOutbox) (ks (list Know)) (rj (list Rej)) (me str) (id i64) (on bool) (n i64))
 
 (def- text-of ((m sy/PendingMutation)) -> str (sy/pendingmutation-payload-json m))
 (def- find ((ks (list Know)) (text str)) -> (? Know) (cond ((null ks) nil) ((equal (know-text (car ks)) text) (car ks)) (t (find (cdr ks) text))))
@@ -25,6 +28,18 @@
 (def- named ((w World)) -> bool (and (world-on w) (fx> (len (world-me w)) 0)))
 ;; The model's own form of the rule: may the user of now see and decide this held change?
 (def- mine ((w World) (k Know)) -> bool (and (named w) (or (equal (know-made-by k) (world-me w)) (and (equal (know-made-by k) "") (fx= (know-user k) (world-id w))))))
+
+;; The same for a rejection without an owner. In a session without a name the user sees those of this session.
+(def- rej-seen ((w World) (r Rej)) -> bool (and (world-on w) (if (named w) (and (not (rej-now r)) (fx= (rej-user r) (world-id w))) (and (equal (world-me w) "") (rej-now r)))))
+(def- seen-rejs ((w World) (rs (list Rej)) (yes bool)) -> (list Rej) (cond ((null rs) nil) ((eq (rej-seen w (car rs)) yes) (cons (car rs) (seen-rejs w (cdr rs) yes))) (t (seen-rejs w (cdr rs) yes))))
+(def- not-now ((rs (list Rej))) -> (list Rej) (if (null rs) nil (cons (rej-with-now (car rs) nil) (not-now (cdr rs)))))
+(def- rej-in ((rs (list sy/RejectedMutation)) (r Rej)) -> bool (and (not (null rs)) (or (and (equal (sy/rejectedmutation-reason (car rs)) (rej-text r)) (equal (sy/rejectedmutation-idem-key (car rs)) (rej-key r))) (rej-in (cdr rs) r))))
+(def- all-in ((rs (list sy/RejectedMutation)) (es (list Rej))) -> bool (or (null es) (and (rej-in rs (car es)) (all-in rs (cdr es)))))
+(def- own-rejected ((w World) (ks (list Know)) (n i64)) -> i64 (if (null ks) n (own-rejected w (cdr ks) (if (and (named w) (eq (know-place (car ks)) 'rejected) (equal (know-made-by (car ks)) (world-me w))) (fx+ n 1) n))))
+(def- wrong-rejs ((w World)) -> str
+  (let* ((rs (sy/syncoutbox-rejected (world-ob w))) (os (sy/sync-outbox-others-rejected (world-ob w))) (seen (seen-rejs w (world-rj w) t)) (hidden (seen-rejs w (world-rj w) nil)) (own (own-rejected w (world-ks w) 0)))
+    (cond ((not (all-in rs seen)) "a rejection without an owner isn't shown") ((not (all-in os hidden)) "a hidden rejection without an owner is lost") ((not (fx= (len os) (len hidden))) "a rejection is hidden that the model doesn't hide")
+          ((not (fx= (len rs) (fx+ (len seen) (if (fx> own 32) 32 own)))) "the number of rejections that are shown is wrong") (t ""))))
 
 ;; -- The checks after each call --
 (def- all-sent ((w World) (ms (list sy/PendingMutation))) -> str
@@ -53,8 +68,8 @@
       ((not (fx= (len waiting) q)) "the number of queued changes is wrong")
       ((not (fx= (fx+ (len waiting) (len held)) all)) (cat "of " (str all) " changes " (str (fx+ (len waiting) (len held))) " are there"))
       ((not (fx= (len shown) (count-mine w (world-ks w) 0))) "the user doesn't see all of his held changes")
-      ;; Rejections of an outbox without an owner have no content and aren't in the model, so there can be more.
-      ((fx< (sy/sync-outbox-others-count ob) (fx- (len held) (len shown))) "others are counted wrong")
+      ((not (equal (wrong-rejs w) "")) (wrong-rejs w))
+      ((not (fx= (sy/sync-outbox-others-count ob) (fx+ (len (seen-rejs w (world-rj w) nil)) (fx- (len held) (len shown))))) "others are counted wrong")
       ((fx> all 64) "more than the limit") (t ""))))
 
 ;; -- The calls --
@@ -64,7 +79,7 @@
 (def- enqueue ((w World)) -> World
   (let* ((n (fx+ (world-n w) 1)) (m (change w n)) (key (sy/pendingmutation-idem-key m)) (twice (key-queued (world-ks w) key)) (full (or (fx>= (len (world-ks w)) 64) (fx>= (own-count w (world-ks w) 0) 16))))
     (match (sy/sync-outbox-enqueue (world-ob w) m)
-      ((res/Ok ob) (if (or twice full) (error "queued twice, or without room") (make-world ob (cons (make-know (text-of m) (world-me w) (world-id w) key 'queued) (world-ks w)) (world-me w) (world-id w) (world-on w) n)))
+      ((res/Ok ob) (if (or twice full) (error "queued twice, or without room") (make-world ob (cons (make-know (text-of m) (world-me w) (world-id w) key 'queued) (world-ks w)) (world-rj w) (world-me w) (world-id w) (world-on w) n)))
       ((res/Err _) (if (or twice full) (world-with-n w n) (error "a change was refused though there is room"))))))
 ;; What counts for the cap of the owner of the outbox: his queued and his held changes.
 (def- own-count ((w World) (ks (list Know)) (n i64)) -> i64
@@ -82,16 +97,16 @@
   (or (null ks) (and (or (not (eq (know-place (car ks)) 'held)) (equal me "") (not (equal (know-made-by (car ks)) me)) (key-queued all (know-key (car ks)))) (none-forgotten (cdr ks) all me))))
 (def- sign-in ((w World) (name str) (id i64)) -> World
   (let* ((bad (fx> (len name) 256)) (me (if bad "" name)) (ob (sy/sync-outbox-resume (world-ob w) id name)) (same (and (fx> (len me) 0) (equal me (world-me w)))) (ks (settle ob (hold-queued (world-ks w) same))))
-    (if (not (none-forgotten ks ks me)) (error "a held change wasn't released for its owner") (make-world ob ks me id t (world-n w)))))
+    (if (not (none-forgotten ks ks me)) (error "a held change wasn't released for its owner") (make-world ob ks (not-now (world-rj w)) me id t (world-n w)))))
 (def- suspend ((w World)) -> World
   (let ((ob (world-ob w))) (world-with-on (world-with-ob w (car (sy/sync-client-suspend ob (must (sy/sync-cursor-init "feed" 1 1)) (sy/syncoutbox-session-gen ob)))) nil)))
 (def- (nth-of a) ((xs (list a)) (i i64)) -> a (if (fx= i 0) (car xs) (nth-of (cdr xs) (fx- i 1))))
 (def- reject ((w World) (s i64)) -> World
   (let ((ms (sy/syncoutbox-waiting (world-ob w))))
     (if (null ms) w
-      (let* ((m (nth-of ms (pick s (len ms)))) (text (text-of m)) (k (find (world-ks w) text)) (ob (sy/sync-outbox-quarantine (world-ob w) (sy/syncoutbox-session-gen (world-ob w)) (sy/pendingmutation-idem-key m) 409 "no")))
+      (let* ((m (nth-of ms (pick s (len ms)))) (text (text-of m)) (k (find (world-ks w) text)) (ob (sy/sync-outbox-quarantine (world-ob w) (sy/syncoutbox-session-gen (world-ob w)) (sy/pendingmutation-idem-key m) 409 (cat "r" text))) (none (equal (world-me w) "")))
         ;; In an outbox without an owner a rejected change keeps no content, as before owners were named.
-        (world-with-ks (world-with-ob w ob) (if (null k) (world-ks w) (if (equal (world-me w) "") (drop (world-ks w) text) (cons (know-with-place k 'rejected) (drop (world-ks w) text)))))))))
+        (world-with-ks (world-with-rj (world-with-ob w ob) (if none (cons (make-rej (sy/pendingmutation-idem-key m) (world-id w) (cat "r" text) t) (world-rj w)) (world-rj w))) (if (null k) (world-ks w) (if (equal (world-me w) "") (drop (world-ks w) text) (cons (know-with-place k 'rejected) (drop (world-ks w) text)))))))))
 (def- ack ((w World) (s i64)) -> World
   (let ((ms (sy/syncoutbox-pending (world-ob w))))
     (if (null ms) w (let ((m (nth-of ms (pick s (len ms))))) (world-with-ks (world-with-ob w (sy/sync-outbox-ack (world-ob w) (sy/syncoutbox-session-gen (world-ob w)) (sy/pendingmutation-idem-key m))) (drop (world-ks w) (text-of m)))))))
@@ -112,6 +127,14 @@
           (match (sy/sync-outbox-discard-held (world-ob w) h)
             ((res/Ok ob) (if (mine w k) (world-with-ks (world-with-ob w ob) (drop (world-ks w) text)) (error (cat "discarded what isn't his: " text))))
             ((res/Err e) (if (mine w k) (error (cat "a discard was refused: " e)) w))))))))
+;; The user dismisses a rejection without an owner. Any is tried, also one that isn't shown.
+(def- drop-rej ((rs (list Rej)) (r Rej)) -> (list Rej) (cond ((null rs) nil) ((equal (rej-text (car rs)) (rej-text r)) (cdr rs)) (t (cons (car rs) (drop-rej (cdr rs) r)))))
+(def- dismiss ((w World) (s i64)) -> World
+  (if (null (world-rj w)) w
+    (let ((r (nth-of (world-rj w) (pick s (len (world-rj w))))))
+      (match (sy/sync-outbox-dismiss-rejected (world-ob w) (sy/make-rejectedmutation (rej-key r) 409 (rej-text r)))
+        ((res/Ok ob) (if (rej-seen w r) (world-with-rj (world-with-ob w ob) (drop-rej (world-rj w) r)) (error "dismissed what isn't shown")))
+        ((res/Err e) (if (rej-seen w r) (error (cat "dismissing was refused: " e)) w))))))
 (def- random8 ((s i64)) -> str (let ((a (next s))) (cat (bytes-u32 s) (bytes-u32 a))))
 ;; Save and load. An old choice hits nothing afterwards.
 (def- restart ((w World) (s i64)) -> World
@@ -119,20 +142,21 @@
     (if (or (null hs) (match (sy/sync-outbox-discard-held (sy/sync-outbox-resume ob2 (world-id w) (world-me w)) (nth-of hs (pick s (len hs)))) ((res/Ok _) nil) ((res/Err _) t))) w2 (error "a choice from before the load hits a change"))))
 (def- keep-others ((w World) (ks (list Know))) -> (list Know)
   (cond ((null ks) nil) ((or (eq (know-place (car ks)) 'queued) (and (not (equal (world-me w) "")) (not (equal (world-me w) "!")) (equal (know-made-by (car ks)) (world-me w)))) (keep-others w (cdr ks))) (t (cons (car ks) (keep-others w (cdr ks))))))
-(def- sign-out ((w World)) -> World (make-world (sy/sync-outbox-purge (world-ob w) 0) (keep-others w (world-ks w)) "" 0 t (world-n w)))
+(def- earlier ((rs (list Rej))) -> (list Rej) (cond ((null rs) nil) ((rej-now (car rs)) (earlier (cdr rs))) (t (cons (car rs) (earlier (cdr rs))))))
+(def- sign-out ((w World)) -> World (make-world (sy/sync-outbox-purge (world-ob w) 0) (keep-others w (world-ks w)) (earlier (world-rj w)) "" 0 t (world-n w)))
 (def- keep-mine ((w World) (ks (list Know))) -> (list Know)
   (cond ((null ks) nil) ((or (eq (know-place (car ks)) 'queued) (mine w (car ks))) (cons (car ks) (keep-mine w (cdr ks)))) (t (keep-mine w (cdr ks)))))
 (def- operator ((w World)) -> World
   (let ((r (sy/sync-outbox-remove-others (world-ob w))) (ks (keep-mine w (world-ks w))))
-    (if (fx= (len (cdr r)) (fx- (len (world-ks w)) (len ks))) (world-with-ks (world-with-ob w (car r)) ks) (error "an operator gets another number of changes"))))
+    (if (fx= (len (cdr r)) (fx- (len (world-ks w)) (len ks))) (world-with-rj (world-with-ks (world-with-ob w (car r)) ks) (seen-rejs w (world-rj w) t)) (error "an operator gets another number of changes"))))
 
 (def- long-name () -> str (bytes-from-tvec (u8-vec-make 300 120) 0 300))
 ;; Two accounts have the user id 7, as after a restore.
 (def- who ((i i64)) -> (pair str i64) (case i (0 (cons "ann#1" 7)) (1 (cons "bob#2" 8)) (2 (cons "eve#3" 7)) (3 (cons "" 7)) (4 (cons (long-name) 7)) (else (cons "ann#1" 9))))
-(def- call-name ((c i64)) -> str (case c (0 "enqueue") (1 "sign-in") (2 "suspend") (3 "reject") (4 "claim") (5 "discard") (6 "restart") (7 "ack") (8 "operator") (else "sign-out")))
-(def- call-of ((s i64)) -> i64 (let ((r (pick s 100))) (cond ((fx< r 34) 0) ((fx< r 50) 1) ((fx< r 55) 2) ((fx< r 65) 3) ((fx< r 81) 4) ((fx< r 87) 5) ((fx< r 94) 6) ((fx< r 97) 7) ((fx< r 98) 8) (t 9))))
+(def- call-name ((c i64)) -> str (case c (0 "enqueue") (1 "sign-in") (2 "suspend") (3 "reject") (4 "claim") (5 "discard") (6 "restart") (7 "ack") (8 "operator") (10 "dismiss") (else "sign-out")))
+(def- call-of ((s i64)) -> i64 (let ((r (pick s 100))) (cond ((fx< r 34) 0) ((fx< r 50) 1) ((fx< r 55) 2) ((fx< r 65) 3) ((fx< r 81) 4) ((fx< r 87) 5) ((fx< r 94) 6) ((fx< r 95) 7) ((fx< r 98) 10) ((fx< r 99) 8) (t 9))))
 (def- do ((w World) (c i64) (s i64)) -> World
-  (case c (0 (enqueue w)) (1 (let ((p (who (pick s 6)))) (sign-in w (car p) (cdr p)))) (2 (suspend w)) (3 (reject w s)) (4 (claim w s)) (5 (discard w s)) (6 (restart w s)) (7 (ack w s)) (8 (operator w)) (else (sign-out w))))
+  (case c (0 (enqueue w)) (1 (let ((p (who (pick s 6)))) (sign-in w (car p) (cdr p)))) (2 (suspend w)) (3 (reject w s)) (4 (claim w s)) (5 (discard w s)) (6 (restart w s)) (7 (ack w s)) (8 (operator w)) (10 (dismiss w s)) (else (sign-out w))))
 (def- steps ((w World) (run i64) (i i64) (s i64)) -> bool
   (if (fx= i 60) t
     (let* ((c (call-of s)) (w2 (do w c (next s))) (e (wrong w2)))
@@ -151,10 +175,15 @@
   (if (fx> n last) (cons acc ks)
     (let ((k (make-know (cat "{\"n\":" (str n) "}") me 7 (cat "key-" (str (fx+ 1000 (fxmod n 40)))) 'queued)))
       (waiting-texts (fx+ n 1) last me (cat acc (if (equal acc "") "" ",") "{" (change-text k n) "}") (cons k ks)))))
+;; n rejections without an owner, those of this session or of earlier ones under the user ids 7 and 8.
+(def- rej-texts ((i i64) (n i64) (now bool) (acc str) (rs (list Rej))) -> (pair str (list Rej))
+  (if (fx> i n) (cons acc rs)
+    (let ((r (make-rej (cat "old-000" (str i)) (if now 7 (fx+ 7 (fxand i 1))) (cat (if now "rn" "ra") (str i)) now)))
+      (rej-texts (fx+ i 1) n now (cat acc (if (equal acc "") "" ",") "{\"user\":" (str (rej-user r)) ",\"key\":\"" (rej-key r) "\",\"status\":409,\"detail\":\"" (rej-text r) "\"}") (cons r rs)))))
 (def- start ((s i64)) -> World
-  (let* ((me (maker s)) (q (pick (next s) 14)) (h (if (fx= (pick (next (next s)) 4) 0) (fx- 64 q) (pick (next (next (next s))) 50))) (a (waiting-texts 1 q me "" nil)) (b (held-texts (fx+ q 1) (fx+ q h) (next (next (next (next s)))) "" (cdr a)))
-         (text (cat "{\"v\":1,\"user\":7," (owner-text me s) ",\"gen\":1,\"next\":1,\"max_count\":16,\"max_bytes\":8192,\"waiting\":[" (car a) "],\"held\":[" (car b) "],\"rejected\":[],\"away\":[]}")))
-    (make-world (must (sy/sync-outbox-load text (random8 s))) (cdr b) me 7 nil (fx+ q h))))
+  (let* ((me (maker s)) (q (pick (next s) 14)) (h (if (fx= (pick (next (next s)) 4) 0) (fx- 64 q) (pick (next (next (next s))) 50))) (a (waiting-texts 1 q me "" nil)) (b (held-texts (fx+ q 1) (fx+ q h) (next (next (next (next s)))) "" (cdr a))) (c (rej-texts 1 (if (equal me "") (pick (next (fx+ s 1)) 4) 0) t "" nil)) (d (rej-texts 1 (pick (next (fx+ s 2)) 5) nil "" nil))
+         (text (cat "{\"v\":1,\"user\":7," (owner-text me s) ",\"gen\":1,\"next\":1,\"max_count\":16,\"max_bytes\":8192,\"waiting\":[" (car a) "],\"held\":[" (car b) "],\"rejected\":[" (car c) "],\"away\":[" (car d) "]}")))
+    (make-world (must (sy/sync-outbox-load text (random8 s))) (cdr b) (append (cdr c) (cdr d)) me 7 nil (fx+ q h))))
 (def- runs ((i i64) (n i64) (s i64)) -> bool
   (if (fx> i n) t
     (let* ((w (start s)) (e (wrong w)))
