@@ -278,8 +278,8 @@
          (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (dec-rescale-exact cell x sc sc)))))))
 
   ;; Parse one CSV cell, whose length the lexer has checked, according to DwColDef, enforcing symmetric DwDec64 and finite DwF32.
-  (def- parse-cell ((cd s/DwColDef) (cell str)) -> (res/Result s/DwVal s/DwErr)
-    (if (and (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
+  (def- parse-cell ((cd s/DwColDef) (cell str) (quoted bool)) -> (res/Result s/DwVal s/DwErr)
+    (if (and (not quoted) (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
       (res/Ok (s/DwValNull))
       (match (s/dwcoldef-type cd)
         (s/DwI64 (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
@@ -310,16 +310,20 @@
   (def- first-err ((cols (pvec s/DwColDef)) (st str) (sp &i64-vec) (f i64) (end i64)) -> (? s/DwErr)
     (if (fx>= f end)
       nil
-      (match (parse-cell (pvec-ref cols (fxmod f (pvec-len cols))) (span-str st (i64-vec-ref sp f)))
-        ((res/Err e) e)
-        ((res/Ok _) (first-err cols st sp (fx+ f 1) end)))))
+      (let ((x (i64-vec-ref sp f)))
+        (match (parse-cell (pvec-ref cols (fxmod f (pvec-len cols))) (span-str st x) (fx> (span-kind x) 0))
+          ((res/Err e) e)
+          ((res/Ok _) (first-err cols st sp (fx+ f 1) end))))))
 
-  ;; Is the field with span x an SQL NULL (empty, NULL or \\N) in a nullable column?
+  ;; Is st[i..i+k) one of the SQL NULL markers (empty, NULL or \\N)?
+  (def- null-text-p ((st str) (i i64) (k i64)) -> bool
+    (or (fx= k 0)
+        (and (fx= k 4) (fx= (bytes-u32-at st i) 1280070990))
+        (and (fx= k 2) (fx= (bytes-u16-at st i) 20060))))
+
+  ;; Is the field with span x an SQL NULL in a nullable column? A quoted field is present, whatever it says.
   (def- null-span-p ((st str) (x i64)) -> bool
-    (let* ((i (span-start x)) (k (fx- (span-end x) i)))
-      (or (fx= k 0)
-          (and (fx= k 4) (fx= (bytes-u32-at st i) 1280070990))
-          (and (fx= k 2) (fx= (bytes-u16-at st i) 20060)))))
+    (and (fx= (span-kind x) 0) (null-text-p st (span-start x) (fx- (span-end x) (span-start x)))))
 
   ;; Smallest fixnum: the fast cell parsers return it for any text that `parse-cell` has to judge.
   (defmacro unsure () -1152921504606846976)
@@ -369,7 +373,7 @@
   ;; Integer value of a cell of any integer or decimal column with span x, by the general parser, or nil when bad.
   ;; bool-cell handles every valid DwBool spelling directly, so DwValBool never arrives here.
   (def- slow-int ((cd s/DwColDef) (st str) (x i64)) -> (? i64)
-    (match (parse-cell cd (span-str st x))
+    (match (parse-cell cd (span-str st x) (fx> (span-kind x) 0))
       ((res/Ok (s/DwValI64 y)) y) ((res/Ok (s/DwValI32 y)) y) ((res/Ok (s/DwValDec64 y _)) y)
       (_ nil)))
 
@@ -396,7 +400,7 @@
   (def- f64-cell ((cd s/DwColDef) (st str) (x i64)) -> f64
     (let* ((neg (span-neg-p st x)) (i (span-start x)) (v (dec-fast st (if neg (fx+ i 1) i) (span-end x) 0 0 31)))
       (if (fx< v 0)
-        (match (parse-cell cd (span-str st x)) ((res/Ok (s/DwValF64 y)) y) ((res/Ok (s/DwValF32 y)) y) (_ (s/dw-f64-nan)))
+        (match (parse-cell cd (span-str st x) (fx> (span-kind x) 0)) ((res/Ok (s/DwValF64 y)) y) ((res/Ok (s/DwValF32 y)) y) (_ (s/dw-f64-nan)))
         (let* ((fd (fxand v 31)) (m (f64 (fxshr v 5))) (q (if (or (fx= fd 31) (fx= fd 0)) m (f64/ m (f64 (pow10 fd 1))))))
           (if neg (f64* q -1.0) q)))))
 
@@ -433,7 +437,7 @@
             (col-str cd st sp w (fx+ f w) nl hex (fx+ i 1) offs1 pfx sb (c/dw-valid-clear bm i n))
             ;; The text is src[a..e), either the field itself or its decoded copy.
             (let* ((raw (and (not hex) (fx< (span-kind x) 2)))
-                   (src (cond (raw st) (hex (match (parse-cell cd (span-str st x)) ((res/Ok (s/DwValBytes y)) y) (_ nil))) (t (span-str st x)))))
+                   (src (cond (raw st) (hex (match (parse-cell cd (span-str st x) (fx> (span-kind x) 0)) ((res/Ok (s/DwValBytes y)) y) (_ nil))) (t (span-str st x)))))
               (if (null src)
                 nil
                 (let ((a (if raw (span-start x) 0)) (e (if raw (span-end x) (len src))))
@@ -566,13 +570,14 @@
           (strbuf-push-byte! (strbuf-push-slice! sb st i e) 34)
           (push-doubled (strbuf-push-byte! (strbuf-push-slice! sb st i (fx+ q 1)) 34) st (fx+ q 1) e)))))
 
-  ;; Append the cell text st[i..e), quoted when it holds the delimiter, a quote or a line break. Four vector searches of a
-  ;; long cell cost less than one scan by words.
+  ;; Append the cell text st[i..e), quoted when it holds the delimiter, a quote or a line break, and when the
+  ;; present value would otherwise read back as NULL. Four vector searches of a long cell cost less than one scan.
   (def- push-cell ((sb !strbuf) (st str) (i i64) (e i64) (delim i64)) -> !strbuf
-    (if (if (fx< (fx- e i) 128)
-          (fx< (scan-stop st i e delim) e)
-          (or (fx>= (bytes-find-byte-in st i e delim) 0) (fx>= (bytes-find-byte-in st i e 34) 0)
-              (fx>= (bytes-find-byte-in st i e 10) 0) (fx>= (bytes-find-byte-in st i e 13) 0)))
+    (if (or (null-text-p st i (fx- e i))
+            (if (fx< (fx- e i) 128)
+              (fx< (scan-stop st i e delim) e)
+              (or (fx>= (bytes-find-byte-in st i e delim) 0) (fx>= (bytes-find-byte-in st i e 34) 0)
+                  (fx>= (bytes-find-byte-in st i e 10) 0) (fx>= (bytes-find-byte-in st i e 13) 0))))
       (push-doubled (strbuf-push-byte! sb 34) st i e)
       (strbuf-push-slice! sb st i e)))
 

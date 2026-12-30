@@ -10,6 +10,8 @@
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.format_core :as fc)
+(import dw.codec_csv :as csv)
+(import dw.ref_eval :as re)
 (import dw_test_helpers :as th)
 
 ;; Raise unless got equals want.
@@ -700,12 +702,47 @@
       (check-early "bad first key column" (lambda () -> str (funcall dec two)) (lambda () -> str (funcall dec last)))
       "DW_FORMAT_CORE_QUICK_OK")))
 
+;; A nullable CSV column mustn't turn present strings into NULL. Quoting carries that distinction in
+;; both directions, while the unquoted markers keep their established meaning and a quoted marker in a
+;; numeric column is a type error rather than a quiet NULL.
+(def- csv-null-markers () -> bool
+  (let* ((tb (s/dw-sbbf-make-table))
+         (schema (lambda ((ty s/DwType)) -> s/DwSchema
+                   (th/schema-or-err "csv-null" (list (s/make-dwcoldef "c" ty t)))))
+         (rows (list (s/dw-pvec-from-list (list (s/DwValStr "")))
+                     (s/dw-pvec-from-list (list (s/DwValStr "NULL")))
+                     (s/dw-pvec-from-list (list (s/DwValStr "\\N")))
+                     (s/dw-pvec-from-list (list (s/DwValNull)))))
+         (txt "\"\"\n\"NULL\"\n\"\\N\"\n\n")
+         (view (funcall schema (s/DwStrView))) (dict (funcall schema (s/DwStrDict)))
+         (built (c/dw-build-table-from-rows tb view (s/dw-pvec-from-list rows) 0))
+         (bytes-sc (funcall schema (s/DwBytes)))
+         (bytes-rows (list (s/dw-pvec-from-list (list (s/DwValBytes "")))
+                           (s/dw-pvec-from-list (list (s/DwValNull)))))
+         (bytes-tbl (c/dw-build-table-from-rows tb bytes-sc (s/dw-pvec-from-list bytes-rows) 0))
+         (ints (funcall schema (s/DwI64))))
+    (and (same "csv emitted null markers" (csv/dw-csv-emit-table built nil 44) txt)
+         (th/ensure (equal (re/dw-table->rows (th/ok-or-err (csv/dw-csv-parse-table tb view txt nil 44))) rows)
+                    "quoted strings stay present in a view column")
+         (th/ensure (equal (re/dw-table->rows (th/ok-or-err (csv/dw-csv-parse-table tb dict txt nil 44))) rows)
+                    "quoted strings stay present in a dictionary column")
+         (th/ensure (equal (re/dw-table->rows (th/ok-or-err (csv/dw-csv-parse-table tb view "\nNULL\n\\N\n" nil 44)))
+                           (list (s/dw-pvec-from-list (list (s/DwValNull)))
+                                 (s/dw-pvec-from-list (list (s/DwValNull)))
+                                 (s/dw-pvec-from-list (list (s/DwValNull)))))
+                    "unquoted markers still mean NULL")
+         (same "csv emitted empty bytes" (csv/dw-csv-emit-table bytes-tbl nil 44) "\"\"\n\n")
+         (th/ensure (equal (re/dw-table->rows (th/ok-or-err (csv/dw-csv-parse-table tb bytes-sc "\"\"\n\n" nil 44))) bytes-rows)
+                    "empty bytes stay present")
+         (th/ensure (th/err-type-p (csv/dw-csv-parse-table tb ints "\"NULL\"\n" nil 44)) "quoted numeric marker")
+         (th/ensure (res/ok-p (csv/dw-csv-parse-table tb ints "\"1\"\nNULL\n" nil 44)) "quoted number and unquoted NULL"))))
+
 ;; Entry point: raises on the first difference.
 (def main () -> bool (!io)
   (let* ((sc (all-types)) (st (stripe-of sc 2085 0)) (small (stripe-of sc 9 1)) (pk (pk-schema))
          (_a (check-stripe "stored" sc st nil 44964365562075095)) (_b (check-stripe "deflate" sc st t 17921059561205974))
          (_c (check-stripe "blooms" sc small nil 5186164235333501))
-         (_d (check-fixed-pages)) (_e (check-var-pages)) (_l (check-minus-rows (s/DwBytes))) (_m (check-minus-rows (s/DwListI64))) (_n (check-minus-rows (s/DwStrView))) (_o (check-negative-fields)) (_i (check-dicts)) (_h (check-refusals)) (_j (check-hook sc st)) (_k (check-bad-keys pk))
+         (_csv (csv-null-markers)) (_d (check-fixed-pages)) (_e (check-var-pages)) (_l (check-minus-rows (s/DwBytes))) (_m (check-minus-rows (s/DwListI64))) (_n (check-minus-rows (s/DwStrView))) (_o (check-negative-fields)) (_i (check-dicts)) (_h (check-refusals)) (_j (check-hook sc st)) (_k (check-bad-keys pk))
          (_f (check-delvec-decode pk)) (_g (check-delvec-encode pk))
          (dv (th/ok-or-err (fc/dw-delvec-encode (dels pk 0 4 (pvec-empty))))) (mf (check-manifest sc))
          (sw (th/ok-or-err (fc/dw-stripe-encode sc (stripe-of sc 3 0) nil))))
