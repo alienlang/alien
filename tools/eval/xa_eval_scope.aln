@@ -1,22 +1,18 @@
 ;;; The shared call-head scanner feeds the merged module-scope bind map behind trait-capture diagnostics.
 ;;; The evaluator never reads a `(__xa_mod_priv_meta ...)` record: only the compiler's `.xme` entry points do, and
 ;;; every other path rejects one as an internal op. The Makefile concatenates this shard with the evaluator.
-
 ;; Safe list access also used by evaluator-specific scope and trait handling.
 (def- xae-list-tail (x (n i64)) -> any (xasc-list-tail x n))
 (def xae-list-nth (x (n i64)) -> any (xasc-list-nth x n))
-
 ;; Call heads of every form in a module body.
 (def xae-mod-body-uses (body (acc xae-str-set)) -> xae-str-set
   (xasc-mod-body-uses body acc))
-
 ;; Lowercase method names of the `(trait ...)` forms in a module body, as a set.
 (def xae-mod-own-trait-methods (body (acc xae-str-set)) -> xae-str-set
   (if (not (pairp body))
     acc
     (xae-mod-own-trait-methods (cdr body)
       (if (equal (xasc-form-head (car body)) "trait") (xae-mod-spec-head-set (xae-list-tail (car body) 2) nil acc) acc))))
-
 ;; Method names a trait body declares: a signature names itself by its head, a default method by the name after
 ;; `def`, while a `:super` keyword and the supertrait spec that follows it name no method at all.
 (def xae-mod-spec-head-set (ms (skip bool) (acc xae-str-set)) -> xae-str-set
@@ -26,7 +22,6 @@
            (kw (and (symbolp x) (not (null x)) (xae-kw-name-p (str x))))
            (nm (if (or skip kw) nil (xae-trait-elem-name x))))
       (xae-mod-spec-head-set (cdr ms) kw (if (null nm) acc (put acc (string-downcase (str nm)) t))))))
-
 ;; Method name of one trait body element, or nil when it declares none.
 (def xae-trait-elem-name (x) -> any
   (cond
@@ -37,11 +32,9 @@
      (let ((hdr (xae-list-nth x 1))) (if (pairp hdr) (car hdr) hdr)))
     ((fx>= (string-find (str (car x)) "/" 0) 0) nil)
     (t (car x))))
-
 ;; Whether a symbol name is a keyword (`:super`).
 (def xae-kw-name-p ((s str)) -> bool
   (and (fx> (len s) 1) (equal (sub s 0 1) ":")))
-
 ;; Adds each name of `ks` the body calls to `acc` as `name -> "<what> in module <mname>"`, skipping its own trait
 ;; methods (`own`); `pfx` is nil for the body's own definitions and macros or the module an import binds `ks` from.
 (def xae-mod-scope-binds ((ks xae-str-list) (own xae-str-set) (uses xae-str-set) pfx (mname str) (acc xae-str-map))
@@ -54,7 +47,6 @@
         (put acc (car ks)
           (cat (if (null pfx) (cat "the definition of " (car ks)) (cat "imported " pfx "/" (car ks)))
                " in module " mname))))))
-
 ;; Adds the names each unqualified `(import ...)` clause of a module body binds and calls (`:only` names, or every
 ;; export when there is neither `:as` nor `:only`) to `acc` through `xae-mod-scope-binds`.
 (def xae-mod-import-binds (body (modmap (map str vec)) (uses xae-str-set) (mname str) (acc xae-str-map)) -> xae-str-map
@@ -70,7 +62,6 @@
                  nil
                  (map-keys (if (at opts 2) (at opts 1) (at mrec 0))))))
       (xae-mod-import-binds (cdr body) modmap uses mname (xae-mod-scope-binds ks (map) uses tname mname acc)))))
-
 ;; Every unqualified name the `(module ...)` bodies of `forms` bind and call, merged into one map
 ;; `name -> "<what> in module <m>"` for the trait-method capture checks.
 (def xae-mod-scope-binds-all (forms (modmap (map str vec)) (acc xae-str-map)) -> xae-str-map
@@ -88,7 +79,6 @@
           acc
           (xae-mod-import-binds body modmap uses mname
             (xae-mod-scope-binds (map-keys (at mrec 1)) (xae-mod-own-trait-methods body (map)) uses nil mname acc)))))))
-
 ;; First `(method . trait)` of the top-level traits of `forms` whose method name is a key of `binds`, or nil.
 (def xae-mod-trait-bind-hit (forms (binds xae-str-map)) -> any
   (if (not (pairp forms))
@@ -98,7 +88,6 @@
                   (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) binds)
                   nil)))
       (if (null hit) (xae-mod-trait-bind-hit (cdr forms) binds) hit))))
-
 ;; Rejects any top-level trait of `forms`, written or emitted by a macro wave, whose method name a module-scope
 ;; binding of `binds` takes and calls.
 (def xae-mod-chk-scope-binds (forms (binds xae-str-map)) -> bool
@@ -109,7 +98,6 @@
         t
         (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit)
                         " collides with " (get binds (car hit))))))))
-
 ;; The private `(name . owning-module)` a lowercase name resolves to in `privmap`, or nil: an impl helper is as private
 ;; as the trait it implements and a `<mod>/<fn>__xat_<suffix>` specialization as `<mod>/<fn>` (`xa-mod-priv-hit`).
 (def xae-mod-priv-hit ((low str) (privmap xae-str-map)) -> any
@@ -122,7 +110,6 @@
           ((not (null tr)) (if (fx>= (string-find tr "/" 0) 0) (xae-mod-priv-hit tr privmap) nil))
           ((and (fx> cut 0) (fx>= (string-find low "/" 0) 0)) (xae-mod-priv-hit (sub low 0 cut) privmap))
           (t nil))))))
-
 ;; Pre-macro privacy audit checking that no form (including defmacro bodies) references another module's private symbols.
 (def xae-mod-chk-all-privs-pre (forms privmap)
   (if (or (fx= (len privmap) 0) (null forms))
@@ -151,7 +138,6 @@
                     (xae-mod-chk-all-privs-pre (cdr forms) privmap)))))
         (progn (xae-mod-chk-priv-stk (list f) privmap nil)
                (xae-mod-chk-all-privs-pre (cdr forms) privmap))))))
-
 ;; Rejects a top-level `trait` (a macro-generated one included) whose name an unqualified top-level import binds,
 ;; exactly as module flattening rejects a written one (the compiler's `xa-umac-chk-trait-names`).
 (def xae-trait-chk-unqual-names (forms unqual) -> bool
@@ -166,7 +152,6 @@
       (if (null hit)
         (xae-trait-chk-unqual-names (cdr forms) unqual)
         (xae-raise (cat "Module error: top-level definition of " tn " conflicts with imported " (cdr hit)))))))
-
 ;; Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
 (def xae-mod-priv-of-fn ((fnm str))
   (let* ((low (string-downcase fnm))

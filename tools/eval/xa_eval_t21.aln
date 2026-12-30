@@ -3,7 +3,6 @@
 ;;; with exact signed 64-bit lanes and five-level error precedence, plus linear vector length
 ;;; grammar, canonicalization, budgets, anchoring, three-phase entry guards, and return guards.
 ;;; Concatenated in EVAL_MODULES after tools/eval/xa_eval_t18b.aln.
-
 ;; Classifies a value into one of the six vector families (excluding raw structs and nan-maps), or nil.
 (def- xae-t21-vecx-fam (v) -> (? sym)
   (cond
@@ -14,7 +13,6 @@
     ((i32-vecp v) 'i32)
     ((u8-vecp v) 'u8)
     (t nil)))
-
 ;; Returns the element count of a classified vector value.
 (def- xae-t21-vecx-len ((fam sym) v) -> i64
   (case fam
@@ -24,50 +22,42 @@
     (f32 (f32-vec-len v))
     (i32 (i32-vec-len v))
     (else (u8-vec-len v))))
-
 ;; Returns the runtime maximum element count enforced for a vector family.
 (def- xae-t21-vecx-max ((fam sym)) -> i64
   (case fam
     ((vec i64 f64) 33554432)
     ((f32 i32) 134217724)
     (else 268435456)))
-
 ;; Tail-recursively copies `cnt` boxed vector slots from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-vec ((dst !vec) (src vec) (s-off i64) (d-off i64) (cnt i64)) -> !vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-vec (vec-set dst d-off (vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Tail-recursively copies `cnt` i64-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-i64 ((dst !i64-vec) (src i64-vec) (s-off i64) (d-off i64) (cnt i64)) -> !i64-vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-i64 (i64-vec-set dst d-off (i64-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Tail-recursively copies `cnt` f64-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-f64 ((dst !f64-vec) (src f64-vec) (s-off i64) (d-off i64) (cnt i64)) -> !f64-vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-f64 (f64-vec-set dst d-off (f64-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Tail-recursively copies `cnt` f32-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-f32 ((dst !f32-vec) (src f32-vec) (s-off i64) (d-off i64) (cnt i64)) -> !f32-vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-f32 (f32-vec-set dst d-off (f32-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Tail-recursively copies `cnt` i32-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-i32 ((dst !i32-vec) (src i32-vec) (s-off i64) (d-off i64) (cnt i64)) -> !i32-vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-i32 (i32-vec-set dst d-off (i32-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Tail-recursively copies `cnt` u8-vec lanes from `src[s-off..]` into unique `dst[d-off..]`.
 (def- xae-t21-copy-u8 ((dst !u8-vec) (src u8-vec) (s-off i64) (d-off i64) (cnt i64)) -> !u8-vec
   (if (fx<= cnt 0)
     dst
     (xae-t21-copy-u8 (u8-vec-set dst d-off (u8-vec-ref src s-off)) src (fx+ s-off 1) (fx+ d-off 1) (fx- cnt 1))))
-
 ;; Allocates a fresh vector of `fam` containing `a[0..na)` followed by `b[0..nb)`.
 (def- xae-t21-append-fam ((fam sym) a b (na i64) (nb i64))
   (let ((tot (fx+ na nb)))
@@ -78,7 +68,6 @@
       (f32 (xae-t21-copy-f32 (xae-t21-copy-f32 (f32-vec-make tot 0.0) a 0 0 na) b 0 na nb))
       (i32 (xae-t21-copy-i32 (xae-t21-copy-i32 (i32-vec-make tot 0) a 0 0 na) b 0 na nb))
       (else (xae-t21-copy-u8 (xae-t21-copy-u8 (u8-vec-make tot 0) a 0 0 na) b 0 na nb)))))
-
 ;; Allocates a fresh vector of `fam` containing `v[0..n)` followed by validated element `x`.
 (def- xae-t21-push-fam ((fam sym) v (n i64) x)
   (let ((tot (fx+ n 1)))
@@ -89,7 +78,6 @@
       (f32 (f32-vec-set (xae-t21-copy-f32 (f32-vec-make tot 0.0) v 0 0 n) n x))
       (i32 (i32-vec-set (xae-t21-copy-i32 (i32-vec-make tot 0) v 0 0 n) n x))
       (else (u8-vec-set (xae-t21-copy-u8 (u8-vec-make tot 0) v 0 0 n) n x)))))
-
 ;; Allocates a fresh vector of `fam` containing `v[lo..lo+cnt)`.
 (def- xae-t21-sub-fam ((fam sym) v (lo i64) (cnt i64))
   (case fam
@@ -99,7 +87,6 @@
     (f32 (xae-t21-copy-f32 (f32-vec-make cnt 0.0) v lo 0 cnt))
     (i32 (xae-t21-copy-i32 (i32-vec-make cnt 0) v lo 0 cnt))
     (else (xae-t21-copy-u8 (u8-vec-make cnt 0) v lo 0 cnt))))
-
 ;; Validates an element for `vec-push` with exact compiled `<k>-set` error wording and signed 64-bit i64 lanes.
 (def- xae-t21-chk-elem ((fam sym) x)
   (case fam
@@ -122,13 +109,11 @@
        ((or (< x 0) (> x 255))
         (xae-raise "u8 element out of range (expected 0..255)"))
        (t x)))))
-
 ;; Requires a 61-bit fixnum index for slicing forms, raising Runtime type error (precedence level 2) otherwise.
 (def- xae-t21-req-fx (v) -> i64
   (if (and (numberp v) (not (f64p v)) (xae-fix61p v))
     v
     (xae-raise "Runtime type error")))
-
 ;; Builtin handler for `vec-append`: checks arg0 kind, arg1 matching family, and family size cap before copying.
 (def- xae-b-vec-append (args)
   (xae-arity2 args "vec-append")
@@ -145,7 +130,6 @@
             (if (> (+ na nb) (xae-t21-vecx-max fa))
               (xae-raise "Index out of bounds")
               (xae-t21-append-fam fa a b na nb))))))))
-
 ;; Builtin handler for `vec-push`: checks arg0 kind, element conversion, and family size cap before copying.
 (def- xae-b-vec-push (args)
   (xae-arity2 args "vec-push")
@@ -158,7 +142,6 @@
         (if (> (+ n 1) (xae-t21-vecx-max fam))
           (xae-raise "Index out of bounds")
           (xae-t21-push-fam fam v n x))))))
-
 ;; Builtin handler for `vec-sub`: checks arg0 kind, fixnum lo/hi, and 0 <= lo <= hi <= len before copying.
 (def- xae-b-vec-sub (args)
   (xae-arity3 args "vec-sub")
@@ -172,7 +155,6 @@
         (if (or (< lo 0) (< hi lo) (> hi n))
           (xae-raise "Index out of bounds")
           (xae-t21-sub-fam fam v lo (fx- hi lo)))))))
-
 ;; Builtin handler for `vec-take` and `vec-drop`: checks arg0 kind, fixnum k, and 0 <= k <= len before slicing.
 (def- xae-b-vec-take-drop ((is-take bool) (bname str) args)
   (xae-arity2 args bname)
@@ -185,7 +167,6 @@
         (if (or (< k 0) (> k n))
           (xae-raise "Index out of bounds")
           (xae-t21-sub-fam fam v (if is-take 0 k) (if is-take k (fx- n k))))))))
-
 ;; Builtin handler for `vec-tail`: checks arg0 kind and 1 <= len before returning slice [1, len).
 (def- xae-b-vec-tail (args)
   (let* ((v (xae-arity1 args "vec-tail"))
@@ -196,11 +177,9 @@
         (if (< n 1)
           (xae-raise "Index out of bounds")
           (xae-t21-sub-fam fam v 1 (fx- n 1)))))))
-
 ;; Registers the six Wave-T21 Pillar C vector builtins in-place via FBIP in the global evaluator binding map.
 (def xae-t21-reg-builtins ((m (!map sym any))) -> (!map sym any)
   (xae-reg-builtins! m '(vec-append vec-push vec-sub vec-take vec-drop vec-tail)))
-
 ;; Dispatches the six Wave-T21 Pillar C vector builtins from `xae-dispatch-pure-tail`.
 (def xae-t21-dispatch (bname arg-vals genv)
   (case bname
@@ -210,24 +189,19 @@
     (vec-take (xae-b-vec-take-drop t "vec-take" arg-vals))
     (vec-drop (xae-b-vec-take-drop nil "vec-drop" arg-vals))
     (else (xae-b-vec-tail arg-vals))))
-
 ;; Recognizes a canonical compound linear length slot `("lin" c0 ((v1 . c1) ...))`.
 (def xae-t21-vlin-p (x) -> bool
   (and (pairp x) (equal (car x) "lin")))
-
 ;; Recognizes a reader/normalizer float literal (`4.0` or `(quote 4.0)` after `xae-norm-f64-lits`).
 (def xae-t21-f64-lit-p (x) -> bool
   (or (f64p x)
       (and (pairp x) (eq (car x) 'quote) (pairp (cdr x)) (null (cddr x)) (f64p (cadr x)))))
-
 ;; Tests whether `x` is an integer literal (fixnum or BigInt, not float).
 (def- xae-t21-int-lit-p (x) -> bool
   (and (numberp x) (not (f64p x))))
-
 ;; Checks whether integer `x` lies within the signed bound `[-lim, lim]`.
 (def- xae-t21-in-bound-p (x (lim i64)) -> bool
   (and (xae-t21-int-lit-p x) (>= x (- 0 lim)) (<= x lim)))
-
 ;; Compares two strings lexicographically by byte value, returning -1, 0, or 1.
 (def- xae-t21-str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
   (cond
@@ -240,11 +214,9 @@
          ((fx< ca cb) -1)
          ((fx> ca cb) 1)
          (t (xae-t21-str-cmp-loop a b (fx+ i 1) na nb)))))))
-
 ;; Lexicographic string comparator for sorting canonical linear length variables by lowercase name.
 (def- xae-t21-str-cmp ((a str) (b str)) -> i64
   (xae-t21-str-cmp-loop a b 0 (len a) (len b)))
-
 ;; Expands a canonical slot (integer, variable string, or `("lin" c ts)`) into `(c ts)`.
 (def- xae-t21-parts (x)
   (cond
@@ -252,7 +224,6 @@
     ((xae-t21-int-lit-p x) (list x nil))
     ((stringp x) (list 0 (list (cons x 1))))
     (t nil)))
-
 ;; Inserts signed term `(v . c)` into sorted alist `ts`, merging equal keys and dropping zero terms.
 (def- xae-t21-insert ((v str) (c i64) ts acc)
   (cond
@@ -270,7 +241,6 @@
               ((not (xae-t21-in-bound-p n 1073741824)) nil)
               ((= n 0) (cons t (append (reverse acc) (cdr ts))))
               (t (cons t (append (reverse (cons (cons v n) acc)) (cdr ts))))))))))))
-
 ;; Merges all `(v . c)` terms in `xs` into sorted alist `ts`, returning nil on intermediate overflow.
 (def- xae-t21-insert-all (xs ts)
   (if (null xs)
@@ -279,21 +249,18 @@
            (c (cdr it))
            (r (if (xae-t21-in-bound-p c 1073741824) (xae-t21-insert (car it) c ts nil) nil)))
       (if (null r) nil (xae-t21-insert-all (cdr xs) (cdr r))))))
-
 ;; Checks that every term coefficient in `ts` stays within `[-lim, lim]`.
 (def- xae-t21-coeffs-in-bound-p (ts (lim i64)) -> bool
   (cond
     ((null ts) t)
     ((xae-t21-in-bound-p (cdr (car ts)) lim) (xae-t21-coeffs-in-bound-p (cdr ts) lim))
     (t nil)))
-
 ;; Collapses a canonical `(c ts)` pair to an integer or atomic variable string when possible.
 (def- xae-t21-collapse (c ts)
   (cond
     ((null ts) c)
     ((and (= c 0) (null (cdr ts)) (= (cdr (car ts)) 1)) (car (car ts)))
     (t (list "lin" c ts))))
-
 ;; Scales every coefficient in work term list `ts` by `k` under the 2^30 intermediate limit.
 (def- xae-t21-scale-terms (ts k acc)
   (if (null ts)
@@ -302,7 +269,6 @@
       (if (xae-t21-in-bound-p n 1073741824)
         (xae-t21-scale-terms (cdr ts) k (if (= n 0) acc (cons (cons (car (car ts)) n) acc)))
         nil))))
-
 ;; Adds two bounded work forms `(c ts)` under the 2^30 intermediate limit and 16-term cap.
 (def- xae-t21-work-add (a b)
   (if (and a b)
@@ -312,7 +278,6 @@
         (list c (cdr r))
         nil))
     nil))
-
 ;; Scales a bounded work form `(c ts)` by `k` under the 2^30 intermediate limit.
 (def- xae-t21-work-scale (a k)
   (if (and a (xae-t21-in-bound-p k 1073741824))
@@ -320,25 +285,20 @@
            (r (xae-t21-scale-terms (cadr a) k nil)))
       (if (and r (xae-t21-in-bound-p c 1073741824)) (list c (cdr r)) nil))
     nil))
-
 ;; Finalizes a work form into a canonical slot only when constant and coefficients lie within [-1048576, 1048576].
 (def- xae-t21-work-slot (w)
   (if (and w (xae-t21-in-bound-p (car w) 1048576) (xae-t21-coeffs-in-bound-p (cadr w) 1048576))
     (xae-t21-collapse (car w) (cadr w))
     nil))
-
 ;; Raises C7 when a declared length expression exceeds parse, variable, or canonicalization budgets.
 (def- xae-t21-budget-error (expr)
   (xae-raise (cat "Type error: length " (xae-format-sexp expr) " exceeds the length budget")))
-
 ;; Raises C1 when a declared length literal or folded constant is negative.
 (def- xae-t21-negative-error (n)
   (xae-raise (cat "Type error: length " (str n) " is negative")))
-
 ;; Pushes operand nodes onto the bounded parser scan worklist with incremented depth.
 (def- xae-t21-push-nodes (xs (depth i64) acc)
   (if (null xs) acc (xae-t21-push-nodes (cdr xs) depth (cons (cons (car xs) depth) acc))))
-
 ;; Scans a length expression for the 32-node, depth-8, and 8-distinct-variable budgets, collecting all source names.
 (def- xae-t21-scan (pending (count i64) names expr (signed bool))
   (cond
@@ -357,13 +317,11 @@
           (xae-t21-scan (xae-t21-push-nodes (cdr node) (fx+ depth 1) rem) (fx+ count 1) names expr signed))
          ((and (xae-t21-int-lit-p node) (not signed) (< node 0)) (xae-t21-negative-error node))
          (t (xae-t21-scan rem (fx+ count 1) (if (null nm) names (put names nm t)) expr signed)))))))
-
 ;; Reduces a variadic `+` sum of length subexpressions into a bounded work form.
 (def- xae-t21-parse-sum (xs w expr (signed bool))
   (if (or (null xs) (null w))
     w
     (xae-t21-parse-sum (cdr xs) (xae-t21-work-add w (xae-t21-parse-work (car xs) expr signed)) expr signed)))
-
 ;; Normalizes one compound length operator (`+`, `-`, `*`), raising exact C2/C7/C8 diagnostics on invalid forms.
 (def- xae-t21-parse-op (x expr (signed bool))
   (let* ((op (if (and (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) (xae-format-sexp (car x))))
@@ -388,7 +346,6 @@
          (t (xae-raise (cat "Type error: nonlinear length " (xae-format-sexp x)
                             ": a length may multiply a variable only by a non-negative integer literal")))))
       (t (xae-raise (cat "Type error: " op " is not a length operator; lengths use +, - and * by an integer literal"))))))
-
 ;; Parses a length subexpression into a bounded work form `(c ts)`.
 (def- xae-t21-parse-work (x expr (signed bool))
   (let ((nm (if (xae-t12-len-sym-p x) (string-downcase (str x)) nil)))
@@ -400,7 +357,6 @@
       ((and (pairp x) (xae-case-proper-p x)) (xae-t21-parse-op x expr signed))
       (t (xae-raise (cat "Type error: " (xae-format-sexp x)
                          " is not a length operator; lengths use +, - and * by an integer literal"))))))
-
 ;; Parses and canonicalizes a length expression, returning `(slot source-names)` or raising exact C1/C2/C7/C8.
 (def xae-t21-parse-data (expr (signed bool))
   (let* ((names (xae-t21-scan (list (cons expr 1)) 0 (map) expr signed))
@@ -409,7 +365,6 @@
       ((null slot) (xae-t21-budget-error expr))
       ((and (not signed) (xae-t21-int-lit-p slot) (< slot 0)) (xae-t21-negative-error slot))
       (t (list slot names)))))
-
 ;; Non-raising shape check recognizing compound linear length expressions (`+`, `-`, `*`) for type disambiguation.
 (def xae-t21-len-shape-p (x) -> bool
   (and (pairp x)
@@ -418,14 +373,12 @@
        (not (null (car x)))
        (let ((op (string-downcase (str (car x)))))
          (or (equal op "+") (equal op "-") (equal op "*")))))
-
 ;; Chunks sums with more than eight terms into deterministic right-associated seven-term groups.
 (def- xae-t21-sum-tail (xs (n i64))
   (cond
     ((null xs) nil)
     ((and (fx= n 0) (pairp (cdr xs))) (list (cons '+ (xae-t21-sum-tail xs 7))))
     (t (cons (car xs) (xae-t21-sum-tail (cdr xs) (fx- n 1))))))
-
 ;; Formats a list of summands into an atomic expression or a bounded `+` S-expression.
 (def- xae-t21-sum-tree (xs)
   (cond
@@ -433,7 +386,6 @@
     ((null (cdr xs)) (car xs))
     ((fx<= (xae-proper-list-len-loop xs 0) 8) (cons '+ xs))
     (t (cons '+ (xae-t21-sum-tail xs 7)))))
-
 ;; Collects printed terms matching `sign` (0: all signed, 1: positive, -1: negated negative).
 (def- xae-t21-print-terms (ts (sign i64) acc)
   (if (null ts)
@@ -444,7 +396,6 @@
            (k (if (fx= sign -1) (- 0 c) c)))
       (xae-t21-print-terms (cdr ts) sign
         (if (or (fx= sign 0) (> k 0)) (cons (if (= k 1) v (list '* k v)) acc) acc)))))
-
 ;; Formats a canonical length slot into grammar-valid user-facing text without negative literals.
 (def xae-t21-fmt-user (x) -> str
   (let* ((w (xae-t21-parts x))
@@ -454,20 +405,17 @@
          (ns (xae-t21-print-terms ts -1 (if (< c 0) (list (- 0 c)) nil))))
     (xae-format-sexp
       (if (null ns) (xae-t21-sum-tree ps) (list '- (xae-t21-sum-tree ps) (xae-t21-sum-tree ns))))))
-
 ;; Encodes a compound canonical slot using the uppercase `#L:` prefix unreachable by lowercased variable names.
 (def xae-t21-desc-suffix (lin) -> str
   (let* ((c (cadr lin))
          (ts (nth 2 lin))
          (xs (xae-t21-print-terms ts 0 (if (= c 0) nil (list c)))))
     (cat "#L:" (xae-format-sexp (xae-t21-sum-tree xs)))))
-
 ;; Parses a `#L:...` descriptor suffix back into its canonical compound length slot, or nil.
 (def xae-t21-desc-parse ((suf str))
   (if (and (fx>= (len suf) 3) (string-eq-at suf 0 "#L:"))
     (car (xae-t21-parse-data (car (parse-lisp (sub suf 3 (len suf)))) t))
     nil))
-
 ;; Normalizes a compound length argument of `(vec T L)` or `(<fam> L)` into its runtime descriptor.
 (def xae-t21-norm-vec-len ((kind str) expr) -> str
   (let ((slot (car (xae-t21-parse-data expr nil))))
@@ -475,20 +423,17 @@
       ((xae-t21-vlin-p slot) (cat (xae-t12-len-pfx kind) (xae-t21-desc-suffix slot)))
       ((stringp slot) (xae-t12-lenvar-pt kind (sym slot)))
       (t (cat (xae-t12-len-pfx kind) (str slot))))))
-
 ;; Validates that every source variable in a compound length (including cancelled ones) is declared in `tpset`.
 (def- xae-t21-chk-names (ns tpset texpr)
   (cond
     ((null ns) t)
     ((xae-lr-tp-p tpset (car ns)) (xae-t21-chk-names (cdr ns) tpset texpr))
     (t (xae-raise (cat "Type error: undeclared length variable " (car ns) " in " (xae-format-sexp texpr))))))
-
 ;; Validates variable scoping for an atomic or compound length slot against the enclosing header's `tpset`.
 (def xae-t21-chk-len-scope (x tpset texpr)
   (if (pairp x)
     (xae-t21-chk-names (cadr (xae-t21-parse-data x nil)) tpset texpr)
     (xae-t12-chk-lenvar-scope x tpset texpr)))
-
 ;; Extracts the base vector family head from a length-indexed descriptor prefix, or nil.
 (def- xae-t21-pfx-kind ((pt str)) -> (? str)
   (cond
@@ -499,33 +444,28 @@
     ((xae-str-pfx-p pt "i32vn:") "i32-vec")
     ((xae-str-pfx-p pt "u8vn:") "u8-vec")
     (t nil)))
-
 ;; Extracts the suffix after the first colon in a length-indexed vector descriptor.
 (def- xae-t21-pt-suffix ((pt str)) -> str
   (let ((ci (string-find pt ":" 0)))
     (if (fx>= ci 0) (sub pt (fx+ ci 1) (len pt)) "")))
-
 ;; Recognizes a non-optional compound-length vector descriptor (`vecn:#L:...`, `f64vn:#L:...`, etc.).
 (def xae-t21-vlin-pt-p (pt) -> bool
   (and (stringp pt)
        (not (null (xae-t21-pfx-kind pt)))
        (let ((suf (xae-t21-pt-suffix pt)))
          (and (fx>= (len suf) 3) (string-eq-at suf 0 "#L:")))))
-
 ;; Returns the vector family head of a plain or optional compound-length descriptor, or nil.
 (def xae-t21-vlin-pt-kind (pt) -> (? str)
   (if (not (stringp pt))
     nil
     (let ((inner (if (xae-str-pfx-p pt "opt:") (sub pt 4 (len pt)) pt)))
       (if (xae-t21-vlin-pt-p inner) (xae-t21-pfx-kind inner) nil))))
-
 ;; Recovers the canonical compound length slot from a plain or optional descriptor, or nil.
 (def xae-t21-vlin-pt-lin (pt)
   (if (not (stringp pt))
     nil
     (let ((inner (if (xae-str-pfx-p pt "opt:") (sub pt 4 (len pt)) pt)))
       (if (xae-t21-vlin-pt-p inner) (xae-t21-desc-parse (xae-t21-pt-suffix inner)) nil))))
-
 ;; Checks the runtime vector family kind for a compound-length descriptor.
 (def xae-t21-vlin-kind-ok-p ((pt str) v) -> bool
   (let ((k (xae-t21-pfx-kind pt)))
@@ -537,7 +477,6 @@
       ((equal k "i32-vec") (i32-vecp v))
       ((equal k "u8-vec") (u8-vecp v))
       (t nil))))
-
 ;; Formats a compound-length descriptor into readable user-facing type text for diagnostics.
 (def xae-t21-vlin-pt-name ((pt str)) -> str
   (let* ((k (xae-t21-pfx-kind pt))
@@ -547,11 +486,9 @@
       ((null k) pt)
       ((equal k "vec") (cat "(vec _ " ls ")"))
       (t (cat "(" k " " ls ")")))))
-
 ;; Rejects any compound length expression nested inside a record field type with exact C9 wording.
 (def xae-t21-chk-rec-field-no-lin (ft) -> bool
   (xae-t21-chk-rec-field-loop (list ft)))
-
 ;; Iterative worklist enforcing atomic-only vector lengths inside record fields.
 (def- xae-t21-chk-rec-field-loop (stk) -> bool
   (if (null stk)
@@ -572,17 +509,14 @@
                               " must be a length variable or a literal")))
              (t (xae-t21-chk-rec-field-loop (append args rem))))))
         (t (xae-t21-chk-rec-field-loop (cons (car x) (cons (cdr x) rem))))))))
-
 ;; Converts an atomic `xlen:<hd>:<var>` descriptor back into a printable type sexp for `"rec:..."` encoding.
 (def xae-t21-lenvar-to-sexp ((pt str))
   (let ((hd (xae-t12-lenvar-head pt))
         (vs (sym (xae-t12-lenvar-var pt))))
     (if (equal hd "vec") (list 'vec 'any vs) (list (sym hd) vs))))
-
 ;; Non-raising walk pushing every plausible length variable in compound `l` onto the role-check worklist.
 (def xae-t21-roles-push-len (l rem)
   (xae-t21-roles-len-loop (list l) rem))
-
 ;; Iterative leaf collector for compound length role checks in `xa_eval_t12s.aln`.
 (def- xae-t21-roles-len-loop (stk rem)
   (if (null stk)
@@ -592,7 +526,6 @@
         ((and (pairp x) (xae-case-proper-p x)) (xae-t21-roles-len-loop (append (cdr x) r) rem))
         ((xae-t12-len-sym-p x) (xae-t21-roles-len-loop r (cons (cons x t) rem)))
         (t (xae-t21-roles-len-loop r rem))))))
-
 ;; Recognizes expressions that could denote a Wave-T21 length expression for `xae-t12s-packed-sty` `<k>-make`.
 (def xae-t21-maybe-len-expr-p (x) -> bool
   (cond
@@ -603,27 +536,22 @@
            (equal h "f64-vec-len") (equal h "i64-vec-len") (equal h "f32-vec-len")
            (equal h "i32-vec-len") (equal h "u8-vec-len"))))
     (t nil)))
-
 ;; True when every coefficient and the constant of a canonical linear slot are non-negative.
 (def- xae-t21-terms-nonneg-p (ts) -> bool
   (cond
     ((null ts) t)
     ((> (cdr (car ts)) 0) (xae-t21-terms-nonneg-p (cdr ts)))
     (t nil)))
-
 ;; Tests syntactic non-negativity (`c0 >= 0` and every `ci > 0`) of a canonical compound length slot.
 (def xae-t21-nonneg-syn-p (lin) -> bool
   (let ((w (xae-t21-parts lin)))
     (and (not (null w)) (>= (car w) 0) (xae-t21-terms-nonneg-p (cadr w)))))
-
 ;; True when any parameter descriptor or the return descriptor carries a compound linear length.
 (def xae-t21-sig-has-lin-p (pts rt) -> bool
   (or (not (null (xae-t21-vlin-pt-lin rt))) (xae-t21-pts-has-lin-p pts)))
-
 ;; Checks whether any descriptor in parameter list `pts` carries a compound linear length.
 (def- xae-t21-pts-has-lin-p (pts) -> bool
   (and (pairp pts) (or (not (null (xae-t21-vlin-pt-lin (car pts)))) (xae-t21-pts-has-lin-p (cdr pts)))))
-
 ;; Extracts direct required atomic length-variable field occurrences from a non-nullable `"rec:..."` descriptor.
 (def- xae-t21-rec-field-occs ((idx i64) fields acc)
   (if (null fields)
@@ -644,7 +572,6 @@
                       (t nil))))
                  (t nil))))
       (xae-t21-rec-field-occs idx (cdr fields) (if (null vn) acc (cons (vec idx ksym vn nil) acc))))))
-
 ;; Extracts length occurrences `#(param-idx field-ksym slot optp)` for one normalized parameter descriptor.
 (def- xae-t21-pt-occs ((idx i64) pt)
   (if (not (stringp pt))
@@ -661,7 +588,6 @@
              (xae-t21-rec-field-occs idx (at (xae-t15-parse-record (car parsed)) 1) nil)
              nil)))
         (t nil)))))
-
 ;; Collects all parameter length occurrences in source order across `pts` in one linear pass.
 ;; `acc` holds the occurrences seen so far in reverse, so each parameter costs only its own occurrences.
 (def- xae-t21-collect-occs (pts (idx i64) acc)
@@ -669,7 +595,6 @@
     (reverse acc)
     (xae-t21-collect-occs (cdr pts) (fx+ idx 1)
       (xae-rev-append (xae-t21-pt-occs idx (car pts)) acc))))
-
 ;; Adds one to the mention count of each distinct variable in a compound slot's terms.
 ;; Terms are already canonical, but `seen` keeps the count per occurrence even if a slot ever repeats a name.
 (def- xae-t21-bump-terms (ts counts seen)
@@ -680,7 +605,6 @@
         (xae-t21-bump-terms (cdr ts) counts seen)
         (xae-t21-bump-terms (cdr ts)
           (put counts v (fx+ (get-or counts v 0) 1)) (cons v seen))))))
-
 ;; Counts, for every length variable, how many occurrences mention it (atomic or compound).
 ;; Anchor discovery reads this map instead of rescanning every other occurrence for each candidate.
 (def- xae-t21-mention-counts (occs counts)
@@ -692,7 +616,6 @@
           ((stringp slot) (put counts slot (fx+ (get-or counts slot 0) 1)))
           ((xae-t21-vlin-p slot) (xae-t21-bump-terms (nth 2 slot) counts nil))
           (t counts))))))
-
 ;; Pass 1 of anchor discovery: records the leftmost non-nullable atomic anchor for each variable.
 (def- xae-t21-anchor-atoms (occs amap)
   (if (null occs)
@@ -704,7 +627,6 @@
         (if (and (stringp slot) (not optp) (not (has amap slot)))
           (put amap slot (vec 'atom (at o 0) (at o 1)))
           amap)))))
-
 ;; Pass 2 of anchor discovery: installs self-anchors `c0 + k*v` (k >= 1, sole occurrence, non-nullable).
 ;; A mention count of one means this occurrence is the variable's only mention, which is exactly
 ;; what the earlier per-candidate rescan of every other occurrence established.
@@ -722,12 +644,10 @@
                (put amap (car (car ts)) (vec 'self (at o 0) (cadr slot) (cdr (car ts))))
                amap)))
       (xae-t21-anchor-selves (cdr occs) counts amap1))))
-
 ;; Builds the anchor map `var -> #(atom idx ksym) | #(self idx c0 k)` for a signature's occurrences.
 (def- xae-t21-anchor-map (occs)
   (xae-t21-anchor-selves occs (xae-t21-mention-counts occs (map))
     (xae-t21-anchor-atoms occs (map))))
-
 ;; Verifies every variable in compound slot `lin` has an anchor in `amap`, raising exact C3 otherwise.
 (def- xae-t21-chk-terms-anchored (ts lin amap) -> bool
   (if (null ts)
@@ -737,7 +657,6 @@
         (xae-t21-chk-terms-anchored (cdr ts) lin amap)
         (xae-raise (cat "Type error: length parameter " v " in " (xae-t21-fmt-user lin)
                         " has no guaranteed-present anchor; give some non-nullable parameter the length " v))))))
-
 ;; Verifies anchoring for every compound parameter occurrence in `occs`.
 (def- xae-t21-chk-occs-anchored (occs amap) -> bool
   (if (null occs)
@@ -747,7 +666,6 @@
         (xae-t21-chk-terms-anchored (nth 2 slot) slot amap)
         t)
       (xae-t21-chk-occs-anchored (cdr occs) amap))))
-
 ;; Validates at definition time that every compound length variable in `pts` or `rt` has a guaranteed anchor (C3).
 (def xae-t21-chk-sig-anchors (pts rt) -> bool
   (if (not (xae-t21-sig-has-lin-p pts rt))
@@ -759,7 +677,6 @@
       (if (not (null rlin))
         (xae-t21-chk-terms-anchored (nth 2 rlin) rlin amap)
         t))))
-
 ;; Evaluates Phase 2 anchors (`atom` reads and `self` prerequisite checks) into exact integer bindings.
 (def- xae-t21-eval-anchors-loop (ks amap (vvec vec) vmap)
   (if (null ks)
@@ -782,7 +699,6 @@
           (if (or (fx< l 0) (< l c0) (and (> k 1) (not (= (mod (- l c0) k) 0))))
             (xae-raise "Runtime type error")
             (xae-t21-eval-anchors-loop (cdr ks) amap vvec (put vmap v (/ (- l c0) k)))))))))
-
 ;; Evaluates a canonical compound length `lin` against exact integer anchor bindings `vmap` without wrapping.
 (def- xae-t21-eval-lin-terms (ts vmap acc)
   (if (null ts)
@@ -790,11 +706,9 @@
     (let* ((it (car ts))
            (av (get vmap (car it))))
       (xae-t21-eval-lin-terms (cdr ts) vmap (+ acc (* (cdr it) av))))))
-
 ;; Evaluates `c0 + sum(ci * vmap[vi])` using arbitrary-precision integer arithmetic.
 (def- xae-t21-eval-lin (lin vmap)
   (xae-t21-eval-lin-terms (nth 2 lin) vmap (cadr lin)))
-
 ;; True when compound occurrence `(idx, lin)` is the self-anchor of its sole variable in `amap`.
 (def- xae-t21-is-self-occ-p ((idx i64) lin amap) -> bool
   (let ((ts (nth 2 lin)))
@@ -802,7 +716,6 @@
       (let ((ent (get amap (car (car ts)))))
         (and (not (null ent)) (eq (at ent 0) 'self) (fx= (at ent 1) idx)))
       nil)))
-
 ;; Phase 3a: verifies every atomic length occurrence agrees with its anchor or earlier nullable peer.
 (def- xae-t21-chk-atomic-occs (occs (vvec vec) vmap seen)
   (if (null occs)
@@ -829,7 +742,6 @@
                    (xae-t21-chk-atomic-occs (cdr occs) vvec vmap seen)
                    (xae-raise "Runtime type error")))
                 (t (xae-t21-chk-atomic-occs (cdr occs) vvec vmap (put seen slot l)))))))))))
-
 ;; Phase 3b: verifies non-negativity for every compound parameter (even when nullable nil) and equality when present.
 (def- xae-t21-chk-lin-occs (occs (vvec vec) amap vmap)
   (if (null occs)
@@ -849,7 +761,6 @@
             ((not (= (xae-t12-val-len raw) exp))
              (xae-raise "Runtime type error"))
             (t (xae-t21-chk-lin-occs (cdr occs) vvec amap vmap))))))))
-
 ;; Runs Phase 2 and Phase 3 entry length guards (after Phase 1 kinds/presence), including return nonneg before body.
 (def xae-t21-check-entry-guards (pts rt vals (cname str))
   (if (not (xae-t21-sig-has-lin-p pts rt))
@@ -864,11 +775,9 @@
       (if (and (not (null rlin)) (not (xae-t21-nonneg-syn-p rlin)) (< (xae-t21-eval-lin rlin vmap) 0))
         (xae-raise "Runtime type error")
         t))))
-
 ;; Recognizes a resolved Wave-T21 runtime return-length guard descriptor `#(xae-vlin-ret kind expected optp)`.
 (def xae-t21-ret-pt-p (pt) -> bool
   (and (vecp pt) (fx= (len pt) 4) (eq (at pt 0) 'xae-vlin-ret)))
-
 ;; Checks a returned value against a resolved `#(xae-vlin-ret kind expected optp)` exact-length descriptor.
 (def xae-t21-ret-ok-p ((pt vec) v) -> bool
   (let ((kind (at pt 1))
@@ -885,7 +794,6 @@
                     ((equal kind "u8-vec") (u8-vecp v))
                     (t nil))))
         (and k-ok (= (xae-t12-val-len v) exp))))))
-
 ;; Resolves a compound or self/record-anchored atomic return length against entry arguments before body runs.
 (def xae-t21-rt-lenvar (rt pts vals)
   (if (not (xae-t21-sig-has-lin-p pts rt))

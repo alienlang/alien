@@ -5,13 +5,11 @@
 ;;; the strbuf integer and float appends run the native shared-copy builtins through xae-dispatch-strbuf, keeping their
 ;;; errors.
 ;;; EVAL_MODULES puts this shard after xa_eval_builtins.aln, whose handler macros it uses.
-
 ;; Dispatch 1-to-4-arg native word builtins after exact arity checks.
 (def- xae-w1 (args name op) (funcall op (xae-arity1 args name)))
 (def- xae-w2 (args name op) (xae-arity2 args name) (funcall op (car args) (cadr args)))
 (def- xae-w3 (args name op) (xae-arity3 args name) (funcall op (car args) (cadr args) (nth 2 args)))
 (def- xae-w4 (args name op) (xae-arity4 args name) (funcall op (car args) (cadr args) (nth 2 args) (nth 3 args)))
-
 ;; Little-endian / big-endian string word loads with exact compiled-code check order.
 (def- xae-bytes-at (args name (width i64) op)
   (xae-arity2 args name)
@@ -19,7 +17,6 @@
     (if (or (not (and (numberp off) (xae-fix61p off))) (< off 0) (> (+ off width) n))
       (xae-raise "Index out of bounds")
       (funcall op s off))))
-
 ;; Little-endian unsigned word or mask read on a u8-vec (width 2, 4, 7, or 16) with compiled check order.
 (def- xae-u8-word-at (args name (width i64) op)
   (xae-arity2 args name)
@@ -29,7 +26,6 @@
     (if (or (< off 0) (> off n) (> width (- n off)))
       (xae-raise "Index out of bounds")
       (funcall op v off))))
-
 ;; Little-endian word write or byte-compare mask on a u8-vec (width 2, 4, 7, or 16), validating bounds and fixnum val before calling native.
 (def- xae-u8-set-word (args name (width i64) op)
   (xae-arity3 args name)
@@ -40,7 +36,6 @@
       (xae-raise "Index out of bounds")
       (let ((val (xae-expect-idx (nth 2 args) name)))
         (funcall op v off val)))))
-
 ;; Validate two `u8-vec` subranges `(a aoff b boff cnt)` with compiled check order and call native `op`.
 (def- xae-u8-range2 (args name op)
   (xae-arity-exact args 5 name)
@@ -50,7 +45,6 @@
     (if (or (< ao 0) (< bo 0) (< n 0) (> ao al) (> bo bl) (> n (- al ao)) (> n (- bl bo)))
       (xae-raise "Index out of bounds")
       (funcall op a ao b bo n))))
-
 ;; Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
 (def xae-b-u8-vec-fill (args genv)
   (xae-arity4 args "u8-vec-fill")
@@ -62,7 +56,6 @@
       (xae-raise "Index out of bounds")
       (let ((b (xae-expect-idx (nth 3 args) "u8-vec-fill")))
         (u8-vec-fill d off cnt b)))))
-
 ;; Overlap-safe 16-byte SIMD byte-permute on a u8-vec (`src` and `mask` may be `u8-vec` or `str`), delegating to native.
 (def xae-b-u8-vec-swizzle16 (args genv)
   (xae-arity-exact args 6 "u8-vec-swizzle16")
@@ -79,7 +72,6 @@
             (> 16 (- dl doff)) (> 16 (- sl soff)) (> 16 (- ml moff)))
       (xae-raise "Index out of bounds")
       (u8-vec-swizzle16 d doff s soff m moff))))
-
 ;; Registers the word builtins in-place via FBIP in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m (!map sym any))) -> (!map sym any)
   (xae-reg-builtins! m
@@ -92,7 +84,6 @@
       u8-vec-copy u8-vec-fill u8-vec-eq-range u8-vec-swizzle16
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=)))
-
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
   (case bname

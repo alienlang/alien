@@ -3,9 +3,7 @@
 ;;; they feed into generic and associated-type return inference. Mirrors the native compiler's bidirectional typing
 ;;; (`src/comp/types/xa_comp_types_bipoly.aln` list projections, struct accessor return types) so both tools agree on which
 ;;; values may flow into row-polymorphic record parameters and typed record binders.
-
 ;;; T15R.1 Struct accessor registration
-
 ;; Lowercase type parameter names of a struct header `(Name a !e ...)`, or nil for a plain `Name` header.
 (def- xae-t15r-hdr-tps (hdr acc)
   (cond
@@ -13,11 +11,9 @@
     ((and (symbolp (car hdr)) (not (null (car hdr))))
      (xae-t15r-hdr-tps (cdr hdr) (cons (string-downcase (str (car hdr))) acc)))
     (t (xae-t15r-hdr-tps (cdr hdr) acc))))
-
 ;; Builds a lowercase name set from a list of strings.
 (def- xae-t15r-str-set (xs acc)
   (if (not (pairp xs)) acc (xae-t15r-str-set (cdr xs) (put acc (car xs) t))))
-
 ;; Registers `__t15_acc:<struct>-<field>` -> `#(struct tparams field-type)` in `smap` for every typed field of a raw
 ;; `(struct ...)` / `(defstruct ...)` form, so the static record audit can type accessor results.
 (def xae-t15r-reg-struct (f smap)
@@ -30,7 +26,6 @@
              (tpset (xae-t15r-str-set tps (map)))
              (fields (xae-defstruct-raw-fields (cddr f) tpset smap)))
         (xae-t15r-reg-fields fields nstr tps smap)))))
-
 ;; Walks raw struct field specs, recording each `(field T)` accessor's declared type.
 (def- xae-t15r-reg-fields (fields (nstr str) tps smap)
   (if (not (pairp fields))
@@ -40,15 +35,12 @@
         (if (and (pairp fs) (symbolp (car fs)) (not (null (car fs))) (pairp (cdr fs)))
           (put smap (sym (cat "__t15_acc:" nstr "-" (string-downcase (str (car fs))))) (vec nstr tps (cadr fs)))
           smap)))))
-
 ;;; T15R.2 Raw surface types of projections
-
 ;; True for builtin heads whose result type is a projection of a typed container argument.
 (def xae-t15r-proj-head-p ((h str)) -> bool
   (or (equal h "car") (equal h "cdr") (equal h "cadr") (equal h "cddr") (equal h "nth") (equal h "at")
       (equal h "elt") (equal h "vec-ref") (equal h "pvec-ref") (equal h "reverse") (equal h "list-head-or")
       (equal h "vec-get-or") (equal h "pvec-get-or")))
-
 ;; Expands a named type alias and strips any refinement wrapper from `ty`.
 (def- xae-t15r-unalias (ty smap)
   (let ((et (cond
@@ -59,7 +51,6 @@
     (if (and (pairp et) (xae-t12-refine-p et smap (map)))
       (xae-t15r-unalias (car et) smap)
       et)))
-
 ;; Normalizes a raw container type to `(kind . elem)` (`kind` one of "list", "vec", "pvec"), expanding a named alias
 ;; and stripping a refinement wrapper; returns nil for anything else (unknown, optional, map, or scalar types).
 (def- xae-t15r-cont-of (ty smap)
@@ -70,7 +61,6 @@
         (if (or (equal hs "list") (equal hs "vec") (equal hs "pvec"))
           (cons hs (cadr et))
           nil)))))
-
 ;; Projection of a `(pair A B)` type for `car`/`cdr`/`cadr`/`cddr`, or nil when `cty` is not a pair.
 (def- xae-t15r-pair-proj ((h str) cty smap)
   (let ((et (xae-t15r-unalias cty smap)))
@@ -84,7 +74,6 @@
         ((equal h "cddr") (xae-t15r-proj-res "cdr" (nth 2 et) smap nil))
         (t nil))
       nil)))
-
 ;; Element type of a `(tuple T0 T1 ...)` at literal integer index `idx` (negative indices count from end), or nil.
 (def- xae-t15r-tuple-proj ((h str) cty idx smap)
   (if (not (and (or (equal h "vec-ref") (equal h "at") (equal h "elt"))
@@ -98,7 +87,6 @@
                (i (if (fx< idx 0) (fx+ idx n) idx)))
           (if (and (fx>= i 0) (fx< i n)) (nth i ts) nil))
         nil))))
-
 ;; Keyword string `":k"` of a literal quoted keyword expression `':k`, or nil.
 (def- xae-t15r-lit-kw (arg)
   (if (and (pairp arg) (symbolp (car arg)) (not (null (car arg)))
@@ -107,18 +95,15 @@
     (let ((s (string-downcase (str (cadr arg)))))
       (if (and (fx> (len s) 1) (fx= (byte s 0) 58)) s nil))
     nil))
-
 ;; Finds field descriptor `#(key opt-p ty)` matching keyword `k` in parsed record fields, or nil.
 (def- xae-t15r-rec-find (flds (k str))
   (cond
     ((not (pairp flds)) nil)
     ((equal (at (car flds) 0) k) (car flds))
     (t (xae-t15r-rec-find (cdr flds) k))))
-
 ;; Wraps `ty` in `(? ty)` unless it is already an option type.
 (def- xae-t15r-wrap-opt (ty smap)
   (if (not (null (xae-t15-unwrap-opt-ty ty smap 0))) ty (list '? ty)))
-
 ;; Raw surface type for `(get|map-get|get-or|map-get-or m k [d])` on a `(record ...)` or typed `(map K V)`.
 (def xae-t15r-map-rec-read ((h str) args env ctx)
   (let* ((is-or (or (equal h "get-or") (equal h "map-get-or")))
@@ -149,7 +134,6 @@
                (t (let ((dt (xae-t15-infer-raw-ty (nth 2 args) env ctx)))
                     (if (or (null dt) (equal (xae-t15-ty-norm-str dt) (xae-t15-ty-norm-str vt))) vt nil))))))
           (t nil))))))
-
 ;; Container kind each projection head accepts: "seq" (list or vec) or exactly one of "list", "vec", "pvec".
 (def- xae-t15r-proj-kind ((h str)) -> str
   (cond
@@ -159,20 +143,16 @@
     ((or (equal h "elt") (equal h "at")) "seq")
     ((or (equal h "vec-ref") (equal h "vec-get-or")) "vec")
     (t "pvec")))
-
 ;; True when projection `h` accepts a container of kind `k`.
 (def- xae-t15r-kind-ok-p ((h str) (k str)) -> bool
   (let ((pk (xae-t15r-proj-kind h)))
     (or (equal pk k) (and (equal pk "seq") (not (equal k "pvec"))))))
-
 ;; True for heads returning the container type itself rather than an element.
 (def- xae-t15r-keep-cont-p ((h str)) -> bool
   (or (equal h "cdr") (equal h "cddr") (equal h "reverse")))
-
 ;; True for `*-get-or` heads whose literal `nil` default makes the result optional.
 (def- xae-t15r-getor-p ((h str)) -> bool
   (or (equal h "list-head-or") (equal h "vec-get-or") (equal h "pvec-get-or")))
-
 ;; Result raw type of a container projection `h` given the container's raw type `cty`: the element type for element
 ;; projections (`(? T)` for a `*-get-or` whose default `dflt-nil` is a literal nil), the list type itself for
 ;; `cdr`/`cddr`/`reverse`, or pair component projections; nil when the container type is unknown or of the wrong kind.
@@ -184,7 +164,6 @@
       ((xae-t15r-keep-cont-p h) (list 'list (cdr c)))
       ((and dflt-nil (xae-t15r-getor-p h)) (list '? (cdr c)))
       (t (cdr c)))))
-
 ;; Container argument of projection `h` (`nth` takes the index first), or nil when the arity does not fit.
 (def- xae-t15r-proj-arg (h args)
   (let ((n (xae-proper-list-len-loop args 0)))
@@ -196,14 +175,12 @@
        (car args))
       ((and (fx= n 3) (or (equal h "vec-get-or") (equal h "pvec-get-or"))) (car args))
       (t nil))))
-
 ;; True when the `*-get-or` default (the last argument) is a literal nil.
 (def- xae-t15r-dflt-nil-p (args) -> bool
   (cond
     ((not (pairp args)) nil)
     ((null (cdr args)) (null (car args)))
     (t (xae-t15r-dflt-nil-p (cdr args)))))
-
 ;; Instantiates an accessor's declared field type for a generic struct from the argument's raw type `(S T ...)`;
 ;; a monomorphic struct returns the field type unchanged and an uninstantiable generic one returns nil.
 (def- xae-t15r-acc-inst (ent aty ctx)
@@ -215,18 +192,15 @@
             (fx= (xae-proper-list-len-loop (cdr aty) 0) (xae-proper-list-len-loop tps 0)))
        (xae-t15-subst-and-proj (at ent 2) (xae-t15r-zip-map tps (cdr aty) (map)) ctx 0))
       (t nil))))
-
 ;; Zips parallel name and type lists into a substitution map.
 (def- xae-t15r-zip-map (ks vs acc)
   (if (or (not (pairp ks)) (not (pairp vs)))
     acc
     (xae-t15r-zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
-
 ;; True when raw inference has a projection rule for call head `h`: a container projection builtin or a registered
 ;; struct accessor (callers have already ruled out local bindings and user definitions of `h`).
 (def xae-t15r-raw-hook-p ((h str) smap) -> bool
   (or (xae-t15r-proj-head-p h) (not (null (get smap (sym (cat "__t15_acc:" h)))))))
-
 ;; Raw surface type of a container projection or struct accessor call, or nil when the argument type is unknown.
 (def xae-t15r-raw-hook ((h str) args env ctx)
   (let ((smap (at ctx 0)))
@@ -244,7 +218,6 @@
       ((fx= (xae-proper-list-len-loop args 0) 1)
        (xae-t15r-acc-inst (get smap (sym (cat "__t15_acc:" h))) (xae-t15-infer-raw-ty (car args) env ctx) ctx))
       (t nil))))
-
 ;; Keeps a `*-get-or` result type only when its non-nil default agrees with it (or has no inferred type); a default
 ;; of another type is the compiler's type error, so the result stays unknown rather than steering resolution.
 (def- xae-t15r-getor-agree ((h str) rt args env ctx)
@@ -252,13 +225,10 @@
     rt
     (let ((dt (xae-t15-infer-raw-ty (xae-t15r-last args) env ctx)))
       (if (or (null dt) (equal (xae-t15-ty-norm-str dt) (xae-t15-ty-norm-str rt))) rt nil))))
-
 ;;; T15R.3 Static record audit types of projections
-
 ;; True when the static audit types call head `h` by projection: it names the builtin or accessor itself.
 (def xae-t15r-static-hook-p ((h str) env ctx) -> bool
   (and (not (has env h)) (not (has (at ctx 4) h)) (xae-t15r-raw-hook-p h (at ctx 0))))
-
 ;; Static audit type of a projection call: the element (or list) of a typed container argument's static type, or the
 ;; static form of an accessor's declared field type; arguments are audited first and unknown results stay `'any`.
 (def xae-t15r-static-hook ((h str) args env ctx)
@@ -271,14 +241,12 @@
         (xae-t15r-walk-others args nil env ctx)
         (let ((rt (xae-t15-infer-raw-ty (cons (sym h) args) (get-or env '__raw_env (map)) ctx)))
           (if (null rt) 'any (xae-t15-static-ty rt (at ctx 0) (map))))))))
-
 ;; Audits every argument except the container argument `skip` (already audited by the caller).
 (def- xae-t15r-walk-others (args skip env ctx)
   (cond
     ((not (pairp args)) t)
     ((and (not (null skip)) (eq (car args) skip)) (xae-t15r-walk-others (cdr args) nil env ctx))
     (t (progn (xae-t15-rec-expr-ty (car args) env nil ctx) (xae-t15r-walk-others (cdr args) skip env ctx)))))
-
 ;; Static projection of a container descriptor `#(cont kind elem)` mirroring `xae-t15r-proj-res`.
 (def- xae-t15r-static-proj ((h str) st dflt-nil)
   (cond
@@ -287,9 +255,7 @@
     ((xae-t15r-keep-cont-p h) (if (equal (at st 1) "list") st 'any))
     ((and dflt-nil (xae-t15r-getor-p h)) (vec 'opt (at st 2)))
     (t (at st 2))))
-
 ;;; T15R.4 Structural record impl targets (compiler wording)
-
 ;; Expands type aliases at the head of `ty` without validating it (unknown names stay as written), letting the impl
 ;; variables in `ivs` shadow aliases of the same name; depth-bounded so a cyclic alias cannot loop.
 (def- xae-t15r-alias-head (ty ivs smap (d i64))
@@ -304,7 +270,6 @@
       ((not (fx= (xae-proper-list-len-loop (at al 0) 0) (xae-proper-list-len-loop args 0))) ty)
       (t (xae-t15r-alias-head (xae-t15-subst-many (at al 1) (xae-t15r-zip-map (at al 0) args (map))) ivs smap
            (fx+ d 1))))))
-
 ;; Rejects an impl whose target position is a structural record type, written directly or through an alias, with the
 ;; native compiler's exact diagnostic (`xa-trmp-chk-rec-targets`) before any other impl validation; returns `args`.
 (def xae-t15r-chk-rec-targets (args smap)
@@ -318,7 +283,6 @@
     (if (and (pairp hdr) (xae-case-proper-p hdr))
       (progn (xae-t15r-chk-rec-loop (cdr hdr) ivs smap) args)
       args)))
-
 ;; Walks the target positions for `xae-t15r-chk-rec-targets`.
 (def- xae-t15r-chk-rec-loop (tys ivs smap) -> bool
   (cond
@@ -326,25 +290,20 @@
     ((xae-t15-record-form-p (xae-t15r-alias-head (car tys) ivs smap 0))
      (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct"))
     (t (xae-t15r-chk-rec-loop (cdr tys) ivs smap))))
-
 ;;; T15R.5 Impl variables in method signatures and rigid return checks
-
 ;; Returns the audit context extended with slot 5, the variable set of the parameterized impl whose `(a (b Trait) ...)`
 ;; list is `tpdecls`, so its method signatures read those variables as type variables, shadowing same-named aliases.
 (def xae-t15r-ctx-ivs (ctx tpdecls)
   (if (null tpdecls)
     ctx
     (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (xae-t12-hdr-tps tpdecls (map)))))
-
 ;; A method's own type-parameter set merged with the enclosing impl's variables (audit context slot 5).
 (def xae-t15r-def-tpset (tpset ctx)
   (let ((ivs (vec-get-or ctx 5 (map))))
     (xae-t15r-add-keys (map-keys ivs) tpset)))
-
 ;; Adds every key of `ks` to set `m`.
 (def- xae-t15r-add-keys (ks m)
   (if (not (pairp ks)) m (xae-t15r-add-keys (cdr ks) (put m (car ks) t))))
-
 ;; Rejects a definition whose declared scalar return type `want` receives a value whose type is one of its own rigid
 ;; type variables (as the compiler's generic body check does): some tail of the body infers to a variable of `tpset`.
 (def xae-t15r-chk-rigid-ret (want body env tpset ctx) -> bool
@@ -354,7 +313,6 @@
       (if (null tv)
         t
         (xae-raise (cat "Type error: return expected " want ", got " tv))))))
-
 ;; Lowercase name of the first rigid type variable of `tpset` that a tail position of `e` (through `progn`, `let`,
 ;; `let*`, both `if` branches and every `cond` clause) has as its raw inferred type, or nil. `eb` is true while a
 ;; local binding named `else` is in scope, which makes an `(else ...)` clause an ordinary test.
@@ -377,7 +335,6 @@
       ((not (equal h "")) (xae-t15r-tv-of (xae-t15-infer-raw-ty e renv ctx) tpset))
       ((symbolp e) (xae-t15r-tv-of (xae-t15-infer-raw-ty e renv ctx) tpset))
       (t nil))))
-
 ;; Checks the tail expression of each `cond` clause for `xae-t15r-rigid-tail`, stopping after an unconditional
 ;; `(t ...)` / `(else ...)` clause: the clauses after it are dead and the compiler does not type them. An `else`
 ;; test is unconditional only while no local binding named `else` is in scope (`eb`).
@@ -391,11 +348,9 @@
         ((not (null a)) a)
         ((and (pairp (car cls)) (xae-t15r-uncond-test-p (car (car cls)) eb)) nil)
         (t (xae-t15r-rigid-cls (cdr cls) renv tpset ctx d eb))))))
-
 ;; True for a `cond` test that always holds: `t`, or `else` when no local binding named `else` shadows it.
 (def- xae-t15r-uncond-test-p (c eb) -> bool
   (or (eq c t) (and (not eb) (symbolp c) (not (null c)) (equal (string-downcase (str c)) "else"))))
-
 ;; True when a `let` / `let*` binding list (or a named `let`'s name) binds the name `else`.
 (def- xae-t15r-binds-else-p (bnds) -> bool
   (cond
@@ -403,7 +358,6 @@
     ((not (pairp bnds)) nil)
     ((xae-t15r-else-binder-p (car bnds)) t)
     (t (xae-t15r-binds-else-p (cdr bnds)))))
-
 ;; True when one binding `(else v)`, `((else T) v)` or a bare `else` names `else`.
 (def- xae-t15r-else-binder-p (b) -> bool
   (let ((lhs (if (pairp b) (car b) b)))
@@ -411,19 +365,15 @@
       ((and (pairp lhs) (symbolp (car lhs)) (not (null (car lhs)))) (equal (string-downcase (str (car lhs))) "else"))
       ((and (symbolp lhs) (not (null lhs))) (equal (string-downcase (str lhs)) "else"))
       (t nil))))
-
 ;; Lowercase name of raw type `rt` when it is a variable of `tpset`, else nil.
 (def- xae-t15r-tv-of (rt tpset)
   (if (and (symbolp rt) (not (null rt)) (has tpset (string-downcase (str rt))))
     (string-downcase (str rt))
     nil))
-
 ;; Last element of a proper list.
 (def- xae-t15r-last (xs)
   (if (pairp (cdr xs)) (xae-t15r-last (cdr xs)) (car xs)))
-
 ;;; T15R.6 Associated type name collisions (compiler wording)
-
 ;; Checks a new associated type name against the Section 3.2 namespace in the compiler's order and wording
 ;; (`xa-trat-chk-name`): builtin type, trait type parameter, declared type or alias, another trait's method or
 ;; associated type, then a duplicate in the same trait. Returns t when the name is free and raises otherwise.
@@ -445,7 +395,6 @@
     (if (equal what "")
       t
       (xae-raise (cat "Trait error: associated type " anm " of trait " tname " collides with " what)))))
-
 ;; Binder wording of the compiler's unguarded record cast diagnostic (`xa-gtrec-chk-binder-cast`) for an audit flow
 ;; context: `let binder`, `bind binder`, or `setq`.
 (def xae-t15r-binder-word ((k sym)) -> str
@@ -453,13 +402,10 @@
     ((eq k 'bind) "bind binder")
     ((eq k 'setq) "setq")
     (t "let binder")))
-
 ;; Compiler-style display of an impl's target tuple for diagnostics: the lone target as written, or the whole tuple.
 (def xae-t15r-tgt-disp (targets) -> str
   (string-downcase (xae-format-sexp (if (and (pairp targets) (null (cdr targets))) (car targets) targets))))
-
 ;;; T15R.7 Record subtyping diagnostics in compiler order
-
 ;; Rejects the first expected required key that the actual record only has as optional.
 (def xae-t15r-chk-optreq (ks a-fm e-fm) -> bool
   (cond
@@ -467,7 +413,6 @@
     ((and (has a-fm (car ks)) (not (at (get e-fm (car ks)) 0)) (at (get a-fm (car ks)) 0))
      (xae-raise (cat "Type error: optional record key " (car ks) " cannot satisfy required key " (car ks))))
     (t (xae-t15r-chk-optreq (cdr ks) a-fm e-fm))))
-
 ;; Rejects the first expected key absent from the actual record: a required one always, an optional one when the
 ;; open actual might hold it at another type.
 (def xae-t15r-chk-missing (ks a-cl a-fm e-fm) -> bool
@@ -477,9 +422,7 @@
     ((not (at (get e-fm (car ks)) 0)) (xae-raise (cat "Type error: record is missing required key " (car ks))))
     ((not a-cl) (xae-raise (cat "Type error: open record may hold key " (car ks) " at another type")))
     (t (xae-t15r-chk-missing (cdr ks) a-cl a-fm e-fm))))
-
 ;;; T15R.8 Associated type bindings naming undeclared variables (compiler wording)
-
 ;; Rejects an associated type binding that names a variable the impl cannot declare, with the compiler's wording and
 ;; walk order (`xa-trat-chk-bind-loop`): an effect variable such as `!e`, a row variable after `&open`, a symbolic
 ;; `vec` length, or a constructor head that is neither builtin nor declared (`(i64 str)`, `(Foo i64)`). A `fn`
@@ -508,7 +451,6 @@
            (t t))))
       ((xae-t15r-bind-head-ok-p h smap) (xae-t15r-chk-binding-list (cdr x) whole smap))
       (t (xae-t15r-undeclared whole (car x))))))
-
 ;; Length slot of a length-indexed vector type, as the compiler's `xa-vecn-parse` reads one: `(list N)` for
 ;; `(vec T N)` or a packed `(f64-vec N)` / `(i64-vec N)` / `(f32-vec N)` / `(i32-vec N)` / `(u8-vec N)` whose `N` is an
 ;; integer literal or a plausible length name, else nil.
@@ -520,7 +462,6 @@
             (fx= n 2) (xae-t15r-len-arg-p (cadr x)))
        (list (cadr x)))
       (t nil))))
-
 ;; True for a value that may sit in a vector length slot (`xa-vecn-len-arg-p`): an integer literal, or a symbol that
 ;; is not an effect token, a reserved builtin type name or a numeric type name.
 (def- xae-t15r-len-arg-p (x) -> bool
@@ -530,7 +471,6 @@
     (t
      (let ((s (string-downcase (str x))))
        (not (or (fx= (len s) 0) (fx= (at s 0) 33) (xae-t15r-reserved-type-name-p s)))))))
-
 ;; The compiler's reserved builtin type names (`xa-builtin-type-name-p`) plus the numeric names `num` / `number`.
 (def- xae-t15r-reserved-type-name-p ((s str)) -> bool
   (has (xae-t15r-str-set
@@ -540,18 +480,15 @@
                "or" "record" "num" "number")
          (map))
        s))
-
 ;; Raises the compiler's undeclared-variable diagnostic for associated type binding `whole`.
 (def- xae-t15r-undeclared (whole x)
   (xae-raise (cat "Type error: associated type binding " (xae-format-sexp whole) " names undeclared variable "
                   (string-downcase (if (stringp x) x (xae-format-sexp x))))))
-
 ;; Walks the elements of a compound binding type for `xae-t15r-chk-binding`.
 (def- xae-t15r-chk-binding-list (xs whole smap) -> bool
   (if (not (pairp xs))
     t
     (progn (xae-t15r-chk-binding (car xs) whole smap) (xae-t15r-chk-binding-list (cdr xs) whole smap))))
-
 ;; Walks a `(dyn spec)` associated type binding: verifies the trait exists and checks effect and `(= (A) Ty)` args.
 (def- xae-t15r-chk-binding-dyn (spec whole smap) -> bool
   (cond
@@ -566,7 +503,6 @@
          (xae-raise (cat "Type error: unknown trait " tn " in a dyn type"))
          (xae-t15r-chk-binding-dyn-args (cdr spec) whole smap))))
     (t (xae-raise (cat "Type error: malformed dyn type " (xae-format-sexp spec))))))
-
 ;; Checks effect arguments and `(= (A) Ty)` bindings inside a `(dyn (Trait ...))` associated type binding.
 (def- xae-t15r-chk-binding-dyn-args (xs whole smap) -> bool
   (if (not (pairp xs))
@@ -580,7 +516,6 @@
           ((pairp a) (xae-t15r-chk-binding-list a whole smap))
           (t (xae-t15r-chk-binding a whole smap)))
         (xae-t15r-chk-binding-dyn-args (cdr xs) whole smap)))))
-
 ;; Walks the arguments of a `record` binding type: a row variable after `&open` is undeclared, field types are walked.
 (def- xae-t15r-chk-binding-rec (xs whole smap) -> bool
   (cond
@@ -590,7 +525,6 @@
     ((pairp (car xs))
      (progn (xae-t15r-chk-binding-list (cdr (car xs)) whole smap) (xae-t15r-chk-binding-rec (cdr xs) whole smap)))
     (t (xae-t15r-chk-binding-rec (cdr xs) whole smap))))
-
 ;; True for a constructor head a binding may apply: a builtin constructor (the compiler's `xa-builtin-type-ctor-p`)
 ;; or a declared struct, data type, alias or associated type.
 (def- xae-t15r-bind-head-ok-p ((h str) smap) -> bool
@@ -598,9 +532,7 @@
       (equal h "struct") (equal h "?") (equal h "tuple") (equal h "future") (equal h "pid") (equal h "or")
       (not (null (get smap (sym (cat "__typ_decl:" h))))) (not (null (get smap (sym (cat "__trait_at:" h)))))
       (not (null (xae-lookup-alias h smap)))))
-
 ;;; T15R.9 Multi-parameter impl method signatures (compiler parity)
-
 ;; Checks each method of a Wave-T15 impl against the trait signature instantiated at the impl's targets, as the
 ;; compiler's `xa-tr-chk-params` and return check do: the trait type is alias-expanded with the trait parameters
 ;; shadowing aliases, then instantiated through `submap`, and the impl type is expanded with the impl variables `btp`
@@ -624,7 +556,6 @@
               submap btp smap t)
             t)
           (xae-t15r-chk-mp-sigs (cdr dfs) trec tname disp submap btp smap))))))
-
 ;; Checks impl parameters `ps` against trait parameter signatures `sigs` position by position.
 (def- xae-t15r-chk-mp-params (ps sigs (mlow str) (tname str) (disp str) ttps submap btp smap) -> bool
   (cond
@@ -638,7 +569,6 @@
          (cat "parameter " (string-downcase (str (car (car ps)))) " of method " mlow) "must have type" tname disp ttps
          submap btp smap nil)
        (xae-t15r-chk-mp-params (cdr ps) (cdr sigs) mlow tname disp ttps submap btp smap)))))
-
 ;; Compares one impl signature type with the instantiated trait type (effect arguments covariant, as for N = 1).
 (def- xae-t15r-chk-mp-one (actual expected (pre str) (verb str) (tname str) (disp str) ttps submap btp smap
                            (is-ret bool)) -> bool
@@ -653,7 +583,6 @@
       (if (if is-ret (xae-ty-flows-p got want smap) (xae-ty-flows-p want got smap))
         t
         (xae-raise (cat "Impl error: " pre " of trait " tname " for " disp " " verb " " (xae-format-sexp want)))))))
-
 ;; Base type of an inline refinement type `(T v pred)` (the refinement is a contract, not part of the signature the
 ;; impl checks compare, as the compiler's refinement desugaring leaves it); any other type is returned unchanged.
 (def xae-t15r-strip-refine (ty smap tpset)

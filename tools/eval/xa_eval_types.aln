@@ -27,7 +27,6 @@
              (let ((tps (xae-parse-tparams-loop (cdr hdr) low (map) nil)))
                (vec low (xae-proper-list-len-loop tps 0) tps))))))))
     (t (xae-raise "Type error: invalid type alias header"))))
-
 ;; Scans for the rightmost '/' in a qualified name to separate module prefix from local type name.
 (def xae-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xae-str-pair
   (if (fx>= i (len s))
@@ -35,32 +34,26 @@
       (cons "" s)
       (cons (sub s 0 (fx+ last 1)) (sub s (fx+ last 1) (len s))))
     (xae-split-mod-prefix-loop s (fx+ i 1) (if (fx= (at s i) 47) i last))))
-
 ;; Splits a possibly module-qualified type name into (prefix-with-slash . base-name).
 (def xae-split-mod-prefix ((s str)) -> xae-str-pair
   (xae-split-mod-prefix-loop s 0 -1))
-
 ;; Queries the registered generic type-parameter arity for a declared struct, data type, or type alias.
 (def xae-lookup-tdecl-arity ((nm str) (smap xae-sym-map))
   (let ((hit (get smap (sym (cat "__typ_decl:" nm)))))
     (if (not (null hit)) hit nil)))
-
 ;; Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type.
 (def xae-lookup-tdecl-params ((nm str) (smap xae-sym-map))
   (get smap (sym (cat "__typ_params:" nm))))
-
 ;; Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 (def xae-lookup-alias ((nm str) (smap xae-sym-map))
   (if (null (get smap '__xae_has_alias))
     nil
     (get smap (sym (cat "__typ_alias:" nm)))))
-
 ;; Collects all alias names referenced across a list of type expressions for cycle detection.
 (def xae-alias-refs-list (xs (tpset xae-str-set) (smap xae-sym-map) (acc xae-str-list)) -> xae-str-list
   (if (not (pairp xs))
     acc
     (xae-alias-refs-list (cdr xs) tpset smap (xae-alias-refs-loop (car xs) tpset smap acc))))
-
 ;; Walks a type expression collecting every referenced type alias name while ignoring bound type parameters.
 ;; A Wave-T12 singleton contributes nothing and a refinement contributes only its base: the binder is a local
 ;; binding and the predicates are ordinary value expressions, so neither names a type.
@@ -91,14 +84,12 @@
     ((pairp texpr)
      (xae-alias-refs-loop (cdr texpr) tpset smap (xae-alias-refs-loop (car texpr) tpset smap acc)))
     (t acc)))
-
 ;; Runs DFS cycle detection over a list of alias dependency names, threading the completed-node set.
 (def xae-alias-check-dfs-list ((refs xae-str-list) (visiting xae-str-set) (done xae-str-set) (smap xae-sym-map)) -> xae-str-set
   (if (null refs)
     done
     (xae-alias-check-dfs-list (cdr refs) visiting
       (xae-alias-check-dfs (car refs) visiting done smap) smap)))
-
 ;; Detects direct or mutual cycles in type alias definitions via DFS and raises a Type error on cycles.
 (def xae-alias-check-dfs ((nm str) (visiting xae-str-set) (done xae-str-set) (smap xae-sym-map)) -> xae-str-set
   (cond
@@ -114,13 +105,11 @@
                 (refs (xae-alias-refs-loop rhs tpset smap nil))
                 (done1 (xae-alias-check-dfs-list refs (put visiting nm t) done smap)))
            (put done1 nm t)))))))
-
 ;; Checks all registered type alias names in a batch for direct or mutual dependency cycles.
 (def xae-alias-check-all ((names xae-str-list) (done xae-str-set) (smap xae-sym-map)) -> xae-str-set
   (if (null names)
     done
     (xae-alias-check-all (cdr names) (xae-alias-check-dfs (car names) (map) done smap) smap)))
-
 ;; True when a closed union's member list has a non-nil member: `nil` only spells nullability, so the
 ;; all-nil `(or nil nil)` names no type and is rejected exactly as the compiler rejects it.
 (def xae-union-has-nonnil-p (xs) -> bool
@@ -128,7 +117,6 @@
     ((not (pairp xs)) nil)
     ((not (null (car xs))) t)
     (t (xae-union-has-nonnil-p (cdr xs)))))
-
 ;; Non-nil members of a closed union's member list, in order: a `nil` member only marks the union nullable, so a
 ;; type-shape test checks the other members alone (`(or nil i64)` is a type, exactly as in the compiler).
 (def xae-union-nonnil-members (xs acc) -> list
@@ -136,7 +124,6 @@
     ((not (pairp xs)) (reverse acc))
     ((null (car xs)) (xae-union-nonnil-members (cdr xs) acc))
     (t (xae-union-nonnil-members (cdr xs) (cons (car xs) acc)))))
-
 ;; Validates closed-union members: the nullable `nil` member is allowed, every other member is an ordinary
 ;; type argument (so a !unique member is rejected like any other nested uniqueness annotation).
 (def xae-validate-union-members (xs smap tpset effset)
@@ -147,7 +134,6 @@
        (if (null (car xs)) t (xae-validate-type-expr (car xs) smap tpset effset t nil))
        (xae-validate-union-members (cdr xs) smap tpset effset)))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Shape-only closed-union member check for the !-annotation pass, keeping the nullable `nil` member legal.
 (def xae-validate-union-members-shape (xs)
   (cond
@@ -157,7 +143,6 @@
        (if (null (car xs)) t (xae-validate-type-expr-bangs-in (car xs) nil nil))
        (xae-validate-union-members-shape (cdr xs))))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters (forbidding nested (values ...)).
 (def xae-validate-type-list (xs smap tpset effset intarg)
   (cond
@@ -167,7 +152,6 @@
        (xae-validate-type-expr (car xs) smap tpset effset intarg nil)
        (xae-validate-type-list (cdr xs) smap tpset effset intarg)))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Strictly validates a surface type expression: !-uniqueness, return-only (values ...), builtin/user/alias arities, fn/eff types, and scoped type params.
 (def xae-validate-type-expr (texpr smap tpset effset intarg allow-val)
   (cond
@@ -309,14 +293,12 @@
                 (t
                  (xae-raise (cat "Type error: unknown parameterized type " s))))))))))
     (t (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr))))))
-
 ;; Builds a simultaneous type-parameter substitution map pairing each formal tparam string with (expanded-type . node-size).
 (def xae-bind-tparam-sub (tps args szs acc)
   (if (or (null tps) (null args))
     acc
     (xae-bind-tparam-sub (cdr tps) (cdr args) (cdr szs)
       (put acc (car tps) (cons (car args) (car szs))))))
-
 ;; Expands all type aliases across a list of type expressions while threading expanded node sizes and the shared budget.
 (def xae-expand-type-list-in (xs smap tpset submap visiting budget eacc szacc tot-sz)
   (if (null xs)
@@ -324,7 +306,6 @@
     (bind (et sz b1) (xae-expand-type-in (car xs) smap tpset submap visiting budget)
       (xae-expand-type-list-in (cdr xs) smap tpset submap visiting b1
         (cons et eacc) (cons sz szacc) (fx+ tot-sz sz)))))
-
 ;; Substitutes effect parameters across a parenthesized effect list, splicing substituted lists and dropping `()` / `!pure`.
 (def xae-subst-eff-list (xs submap acc)
   (if (null xs)
@@ -337,7 +318,6 @@
          (xae-subst-eff-list (cdr xs) submap (xae-rev-append (reverse sv) acc)))
         (t
          (xae-subst-eff-list (cdr xs) submap (cons sv acc)))))))
-
 ;; Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause or effect list,
 ;; flattening nested capability lists and dropping pure identities (`()`, `!pure`).
 (def xae-subst-eff (eff submap)
@@ -349,7 +329,6 @@
     ((and (pairp eff) (fx>= (xae-proper-list-len-loop eff 0) 0))
      (xae-subst-eff-list eff submap nil))
     (t eff)))
-
 ;; True for one effect item the compiler's xa-fn-eff-syntax-p accepts: `!x` with no `/`, naming a capability, an
 ;; effect variable or (only when pure-ok) `!pure`, but never a `!vec`-style container sigil.
 (def xae-alias-eff-item-ok-p (x (pure-ok bool)) -> bool
@@ -361,14 +340,12 @@
                 (if (equal low "pure")
                   pure-ok
                   (or (xae-cap-name-valid-p low) (not (xae-type-fbip-base-p low)))))))))
-
 ;; True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`).
 (def xae-alias-eff-list-ok-p (xs) -> bool
   (cond
     ((null xs) t)
     ((not (pairp xs)) nil)
     (t (and (xae-alias-eff-item-ok-p (car xs) nil) (xae-alias-eff-list-ok-p (cdr xs))))))
-
 ;; Mirror of the compiler's xa-fn-eff-syntax-p: `()`, `!pure`, `!cap`, `!e`, or a proper list of `!cap`/`!e`.
 (def xae-alias-eff-syntax-p (eff) -> bool
   (cond
@@ -376,7 +353,6 @@
     ((symbolp eff) (xae-alias-eff-item-ok-p eff t))
     ((pairp eff) (xae-alias-eff-list-ok-p eff))
     (t nil)))
-
 ;; Substitutes a `(fn (A ...) R eff)` effect clause during alias expansion and, like the compiler's xa-ta-sub-eff,
 ;; rejects a substituted clause that is no longer effect syntax: `(Wrap2 !pure)` with
 ;; `(type (Wrap2 !e) (Handler (!io !e)))` leaves `(!io !pure)`, and `(Handler i64)` leaves `i64`.
@@ -385,7 +361,6 @@
     (if (or (equal se eff) (xae-alias-eff-syntax-p se))
       se
       (xae-raise "Type error: a type alias effect parameter needs an effect argument"))))
-
 ;; Substitutes effect parameters element by element inside an effect-list type argument such as `(!io !e)`, keeping
 ;; each bound value verbatim (no splicing and no `!pure` dropping), exactly as the compiler expands alias arguments.
 (def xae-subst-eff-elems (xs submap acc)
@@ -395,7 +370,6 @@
            (k (if (and (symbolp x) (not (null x)) (xae-sym-bang-p x)) (string-downcase (str x)) "")))
       (xae-subst-eff-elems (cdr xs) submap
         (cons (if (and (fx> (len k) 0) (has submap k)) (car (get submap k)) x) acc)))))
-
 ;; Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
 ;; A form whose argument list (or `fn` parameter list) is not a proper list is left unexpanded for the caller's
 ;; validation to report, so an unvalidated annotation such as `(fn i64 str)` never crashes the walker.
@@ -499,12 +473,10 @@
                           (xae-expand-type-in rhs smap (map) (xae-bind-tparam-sub tps eargs eszs (map))
                             (put visiting hs t) b1)))))))))))
         (t (values texpr 1 b0))))))
-
 ;; Entry point expanding all type aliases in a type expression under a bounded 4096-node expansion budget.
 (def xae-expand-type (texpr smap tpset submap visiting)
   (bind (et _sz _rem) (xae-expand-type-in texpr smap tpset submap visiting 4096)
     et))
-
 ;; Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
 ;; The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
 (def xae-validate-and-expand-type-opts (texpr smap tpset effset allow-val)
@@ -514,22 +486,18 @@
     (let ((et (xae-expand-type texpr smap tpset (map) (map))))
       (xae-validate-type-expr et smap tpset effset nil allow-val)
       et)))
-
 ;; Validates and expands a non-return surface type expression (forbidding top-level or nested `(values ...)`).
 (def xae-validate-and-expand-type (texpr smap tpset effset)
   (xae-validate-and-expand-type-opts texpr smap tpset effset nil))
-
 ;; Validates and expands a return-position or type-alias RHS type expression (allowing top-level `(values ...)`).
 (def xae-validate-and-expand-ret-type (texpr smap tpset effset)
   (xae-validate-and-expand-type-opts texpr smap tpset effset t))
-
 ;; Rejects an alias-expanded top-level `(values ...)` type in a parameter, binding, binder, or field annotation (a slot
 ;; holds exactly one value) with the compiler's `xa-chk-not-values-type` message; returns `et` otherwise.
 (def xae-chk-not-values-type (et)
   (if (and (pairp et) (symbolp (car et)) (equal (string-downcase (str (car et))) "values"))
     (xae-raise (cat "Type error: (values ...) is only allowed as a return type, got " (xae-format-sexp et)))
     et))
-
 ;; Validates and expands a lambda/bind parameter type annotation while rejecting top-level ! uniqueness and `(values ...)`.
 (def xae-validate-type-nobang (texpr smap tpset effset)
   (if (xae-type-has-top-bang-p texpr)
@@ -538,7 +506,6 @@
       (if (xae-type-has-top-bang-p et)
         (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
         et))))
-
 ;; Validates and expands a lambda return type annotation (allowing `(values ...)`, rejecting top-level ! uniqueness).
 (def xae-validate-ret-type-nobang (texpr smap tpset effset)
   (if (xae-type-has-top-bang-p texpr)
@@ -547,7 +514,6 @@
       (if (xae-type-has-top-bang-p et)
         (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
         et))))
-
 ;; Walks elements of a quasiquoted vector literal to validate typed annotations inside depth-0 unquote holes.
 (def xae-validate-qq-vec-types (v i n depth smap tpset effset)
   (if (fx>= i n)
@@ -555,7 +521,6 @@
     (progn
       (xae-validate-qq-types (at v i) depth smap tpset effset)
       (xae-validate-qq-vec-types v (fx+ i 1) n depth smap tpset effset))))
-
 ;; Walks quasiquote templates (lists and vectors) to validate typed annotations inside depth-0 unquote holes.
 (def xae-validate-qq-types (form depth smap tpset effset)
   (cond
@@ -579,7 +544,6 @@
           (progn
             (xae-validate-qq-types hd depth smap tpset effset)
             (xae-validate-qq-types tl depth smap tpset effset))))))))
-
 ;; Validates typed annotations across both test and body expressions of every cond clause.
 (def xae-validate-cond-types (cls smap tpset effset)
   (if (not (pairp cls))
@@ -589,7 +553,6 @@
         (xae-validate-exprs-types cl smap tpset effset)
         (xae-validate-expr-types cl smap tpset effset))
       (xae-validate-cond-types (cdr cls) smap tpset effset))))
-
 ;; Validates type annotations and initializer expressions across a let/let*/par-let binding list.
 (def xae-validate-let-bnds-types (bnds smap tpset effset)
   (if (not (pairp bnds))
@@ -603,7 +566,6 @@
           (xae-validate-expr-types (cadr b) smap tpset effset))
         t)
       (xae-validate-let-bnds-types (cdr bnds) smap tpset effset))))
-
 ;; Validates typed annotations inside case clause bodies while skipping literal datum keys.
 (def xae-validate-case-types (cls smap tpset effset)
   (if (not (pairp cls))
@@ -611,7 +573,6 @@
     (let ((cl (car cls)))
       (if (pairp cl) (xae-validate-exprs-types (cdr cl) smap tpset effset) t)
       (xae-validate-case-types (cdr cls) smap tpset effset))))
-
 ;; Validates typed annotations inside match/recv-match guards, bodies, and :after timeouts while skipping patterns.
 (def xae-validate-match-types (cls isrecv smap tpset effset)
   (if (not (pairp cls))
@@ -637,7 +598,6 @@
                (xae-validate-exprs-types rem smap tpset effset)))))
         t)
       (xae-validate-match-types (cdr cls) isrecv smap tpset effset))))
-
 ;; Recursively validates typed annotations across a list of expressions under the active function tpset and effset.
 (def xae-validate-exprs-types (exprs smap tpset effset)
   (if (not (pairp exprs))
@@ -645,7 +605,6 @@
     (progn
       (xae-validate-expr-types (car exprs) smap tpset effset)
       (xae-validate-exprs-types (cdr exprs) smap tpset effset))))
-
 ;; Walks an expression tree to enforce scoped type/effect parameter and alias validation on nested let/lambda/bind forms.
 (def xae-validate-expr-types (expr smap tpset effset)
   (if (not (pairp expr))
@@ -722,7 +681,6 @@
                  (equal hn "export"))
              t)
             (t (xae-validate-exprs-types args smap tpset effset))))))))
-
 ;; Validates typed annotations in top-level expressions (descending into top-level progn) using empty tpset and effset.
 (def xae-validate-top-types (forms smap)
   (if (null forms)
@@ -738,14 +696,12 @@
          t)
         (t (xae-validate-expr-types f smap (map) (map))))
       (xae-validate-top-types (cdr forms) smap))))
-
 ;; Lowercases a type symbol and strips any leading '!' uniqueness sigil.
 (def xae-unbang-type-str (sym)
   (let ((s (string-downcase (str sym))))
     (if (and (fx> (len s) 1) (fx= (at s 0) 33))
       (sub s 1 (len s))
       s)))
-
 ;; Checks that every element of a list is a well-formed type expression.
 (def xae-type-expr-list-p (xs smap tpset)
   (cond
@@ -753,7 +709,6 @@
     ((and (pairp xs) (xae-type-expr-p (car xs) smap tpset))
      (xae-type-expr-list-p (cdr xs) smap tpset))
     (t nil)))
-
 ;; Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types.
 (def xae-type-expr-p (expr smap tpset)
   (cond
@@ -818,7 +773,6 @@
                      (xae-targ-list-p args smap tpset))
                 (xae-t15-assoc-proj-shape-p raw-s args smap tpset)))))))
     (t nil)))
-
 ;; Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
 ;; (`!io`, `!pure`, `!e`, and on aliases `()` / `(!io !fs)`) in effect-parameter positions.
 (def xae-targ-list-p (xs smap tpset) -> bool
@@ -829,7 +783,6 @@
               (xae-type-expr-p (car xs) smap tpset)))
      (xae-targ-list-p (cdr xs) smap tpset))
     (t nil)))
-
 ;; Explicit-stack walk checking whether a return-annotation subform contains an unquoted reference to result.
 (def xae-ret-mentions-result-loop (stk)
   (if (null stk)
@@ -849,11 +802,9 @@
              (xae-ret-mentions-result-loop rem)
              (xae-ret-mentions-result-loop (cons hd (cons (cdr expr) rem))))))
         (t (xae-ret-mentions-result-loop rem))))))
-
 ;; Detects whether a return-annotation subform mentions result, distinguishing refinement predicates from type args.
 (def xae-ret-mentions-result-p (expr)
   (xae-ret-mentions-result-loop (list expr)))
-
 ;; Recognizes known refinement predicate head operators to distinguish (list (= x 999)) from invalid (vec (Bogus)).
 (def xae-ret-pred-head-p (p0)
   (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
@@ -865,12 +816,10 @@
              (equal s "eq") (equal s "equal") (equal s "null")
              (equal s "pairp") (equal s "vecp") (equal s "pvecp") (equal s "mapp")
              (equal s "numberp") (equal s "stringp") (equal s "symbolp")))))
-
 ;; True when a form is headed by the symbol `or`, which spells both a closed union type and a predicate disjunction.
 (def xae-or-head-p (p0) -> bool
   (and (pairp p0) (symbolp (car p0)) (not (null (car p0)))
        (equal (string-downcase (str (car p0))) "or")))
-
 ;; True when every member of a closed union's member list reads as a union member type: `nil` (nullability), a
 ;; nested closed union per `xae-or-type-expr-p`, or a well-formed type expression.
 (def xae-or-members-type-p (xs smap tpset) -> bool
@@ -882,7 +831,6 @@
      (and (xae-or-type-expr-p (car xs) smap tpset) (xae-or-members-type-p (cdr xs) smap tpset)))
     ((xae-type-expr-p (car xs) smap tpset) (xae-or-members-type-p (cdr xs) smap tpset))
     (t nil)))
-
 ;; True for a closed-union type expression, so a `-> (list (or i64 str))` annotation is never mistaken for a
 ;; `(T pred)` return refinement just because `or` also heads refinement predicates. As in the compiler, `nil` members
 ;; count, so an all-`nil` union such as `(or nil nil)` reads as a union type and type validation rejects it.
@@ -890,7 +838,6 @@
   (and (xae-or-head-p p0)
        (fx>= (xae-proper-list-len-loop (cdr p0) 0) 2)
        (xae-or-members-type-p (cdr p0) smap tpset)))
-
 ;; Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
 ;; refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
 ;; whose refined alias base contributes its own predicates too.
@@ -899,7 +846,6 @@
     (if (null t12)
       (xae-t12-ret-alias2 (xae-split-ret-refinement-tp rawret smap tpset) smap tpset)
       t12)))
-
 ;; Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
 ;; datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
 ;; an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
@@ -944,13 +890,11 @@
                   (t (cons t0 p0))))))))
         (t (cons t0 p0))))
     (cons rawret nil)))
-
 ;; Validates lowercase capability names against Alien's supported capability set.
 (def xae-cap-name-valid-p (low)
   (or (equal low "io") (equal low "fs-ro") (equal low "fs-rw") (equal low "fs")
       (equal low "net") (equal low "exec") (equal low "actors") (equal low "jit")
       (equal low "try") (equal low "dyn") (equal low "ffi") (equal low "trace")))
-
 ;; Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation.
 (def xae-check-one-cap (sym effset)
   (if (not (symbolp sym))
@@ -966,7 +910,6 @@
             ((xae-cap-name-valid-p low) low)
             ((has effset low-full) low-full)
             (t (xae-raise (cat "Unknown capability annotation: " raw)))))))))
-
 ;; Validates every capability or declared effect-variable symbol inside a parenthesized (!cap1 !e ...) clause.
 (def xae-check-cap-list-loop (xs effset)
   (cond
@@ -977,14 +920,12 @@
      (progn
        (xae-check-one-cap (car xs) effset)
        (xae-check-cap-list-loop (cdr xs) effset)))))
-
 ;; Validates either a single capability/effect-var symbol or a list of them on a function definition.
 (def xae-check-cap-spec (c0 effset)
   (cond
     ((symbolp c0) (progn (xae-check-one-cap c0 effset) t))
     ((pairp c0) (xae-check-cap-list-loop c0 effset))
     (t (xae-raise "Unknown capability annotation: invalid capability spec"))))
-
 ;; Consumes and validates an optional capability/effect-var specification immediately before a function's contracts/body.
 (def xae-split-defun-cap (rest effset)
   (if (and (pairp rest) (pairp (cdr rest)))
@@ -996,13 +937,11 @@
           (cdr rest))
         rest))
     rest))
-
 ;; Tail-recursively prepends reversed list elements onto a target list.
 (def (xae-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
   (if (null rxs)
     tail
     (xae-rev-append (cdr rxs) (cons (car rxs) tail))))
-
 ;; Peels leading (requires ...), (ensures ...), and (decreases ...) clauses off a function body.
 (def xae-split-contracts-loop (forms reqs-rev ens-rev decs-rev)
   (if (and (pairp forms) (pairp (cdr forms)) (pairp (car forms)) (symbolp (car (car forms))))
@@ -1020,11 +959,9 @@
            (t (xae-split-contracts-loop (cdr forms) reqs-rev ens-rev (xae-rev-append tail decs-rev)))))
         (t (vec (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms))))
     (vec (reverse reqs-rev) (reverse ens-rev) (reverse decs-rev) forms)))
-
 ;; Recognizes the &rest marker that introduces a function's rest parameter in a def/def-/lambda parameter list.
 (def xae-rest-marker-p (x) -> bool
   (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "&rest")))
-
 ;; Checks whether an alias-expanded type expression is a list type, the only annotation a typed &rest binder accepts.
 (def xae-list-type-p (texpr) -> bool
   (cond
@@ -1033,7 +970,6 @@
      (and (equal (string-downcase (str (car texpr))) "list")
           (pairp (cdr texpr)) (null (cddr texpr))))
     (t nil)))
-
 ;; Validates a typed &rest binder's annotation: !unique is rejected outright and the expanded type must stay a list type,
 ;; so the collected rest arguments always keep their (list T) representation.
 (def xae-validate-rest-type (texpr nm (who str) smap tpset effset)
@@ -1043,7 +979,6 @@
       (if (xae-list-type-p et)
         et
         (xae-raise (cat "Type error: &rest parameter annotation must be a list type (" (str nm) " in " who ")"))))))
-
 ;; Extracts the single binder that must close a parameter list after &rest, validating a typed
 ;; (xs (list T)) annotation plus, where the caller admits inline refinements as AOT does, a trailing
 ;; (xs (list T) pred) predicate; returns the binder name and that predicate (nil when unrefined).
@@ -1068,7 +1003,6 @@
          (xae-raise
            (cat "Invalid &rest parameter in " who ": expects symbol or (name (list T))"
                 (if allow-pred " or (name (list T) pred)" ""))))))))
-
 ;; Strips type annotations from parameter or field declarations while validating and expanding types in scope.
 (def xae-strip-param-types-loop (xs (who str) (smap xae-sym-map) (tpset xae-str-set) (acc xae-sym-list)) -> xae-sym-list
   (cond
@@ -1084,11 +1018,9 @@
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
     (t (xae-raise (cat who " expects proper list")))))
-
 ;; Extracts bare parameter/field symbol names from an optionally typed declaration list.
 (def xae-strip-param-types (xs (who str) (smap xae-sym-map) (tpset xae-str-set)) -> xae-sym-list
   (xae-strip-param-types-loop xs who smap tpset nil))
-
 ;; Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires;
 ;; returns #(params reqs rest-idx) where rest-idx is the 0-based fixed-param count or -1 when non-variadic.
 (def xae-parse-params-with-reqs-loop (xs who smap tpset effset pacc racc (idx i64))
@@ -1117,7 +1049,6 @@
           (xae-raise "Malformed expression: improper argument list"))
          (t (xae-raise "Invalid parameter specification")))))
     (t (xae-raise "Malformed argument list"))))
-
 ;; Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types;
 ;; returns (params . rest-idx) where rest-idx is the fixed-param count before &rest or -1 when non-variadic.
 (def xae-parse-lambda-bind-params-loop (xs who smap tpset effset seen acc (idx i64))
@@ -1150,19 +1081,15 @@
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
     (t (xae-raise (cat who " expects proper list")))))
-
 ;; Extracts validated bare binder symbol names plus the &rest fixed-param count (-1 when non-variadic) from a lambda param list.
 (def xae-parse-lambda-params-rest (xs who smap tpset effset)
   (xae-parse-lambda-bind-params-loop xs who smap tpset effset (map) nil 0))
-
 ;; Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list.
 (def xae-parse-lambda-bind-params (xs who smap tpset effset)
   (car (xae-parse-lambda-params-rest xs who smap tpset effset)))
-
 ;; Extracts parameter names, inline refinement predicates, and &rest fixed-param count from a function parameter list.
 (def xae-parse-params-with-reqs (xs who smap tpset effset)
   (xae-parse-params-with-reqs-loop xs who smap tpset effset nil nil 0))
-
 ;; Runtime type descriptors (mirror of the compiler's normalised types):
 ;;   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 ;;   "int" exact integer (fixnum or BigInt) / "num" any number (fixnum, BigInt or f64)
@@ -1173,7 +1100,6 @@
 ;; Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
 (def xae-struct-pt ((s str)) -> (pair sym sym)
   (cons (sym s) (sym (cat "__dtype:" s))))
-
 ;; Normalizes a lowercase atomic type name into the evaluator's compact runtime type descriptor.
 (def xae-norm-sym-type (s)
   (cond
@@ -1191,7 +1117,6 @@
     ((or (equal s "pvec") (equal s "map") (equal s "pid") (equal s "pair") (equal s "list") (equal s "future")) s)
     ((or (equal s "fn") (equal s "function")) "fn")
     (t (xae-struct-pt s))))
-
 ;; Normalizes an atomic type name in a program's declaration scope. An explicit user `struct` or `data`
 ;; declaration named `num` or `number` shadows the Wave-T11 numeric builtin, exactly as a `(type Num i64)`
 ;; alias already does and as the compiler and `lib/devtools/semver.aln` expect; every other name is unaffected.
@@ -1202,11 +1127,9 @@
           (not (null (get smap (sym (cat "__typ_decl:" s))))))
      (xae-struct-pt s))
     (t (xae-norm-sym-type s))))
-
 ;; Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 (def xae-str-pfx-p (s (pfx str)) -> bool
   (and (stringp s) (string-eq-at s 0 pfx)))
-
 ;; Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
 (def xae-opt-inner-pt ((pt str)) -> any
   (let ((in-s (sub pt 4 (len pt))))
@@ -1215,19 +1138,15 @@
       ((and (fx> (len in-s) 7) (equal (sub in-s 0 7) "struct:"))
        (xae-struct-pt (sub in-s 7 (len in-s))))
       (t in-s))))
-
 ;; Recognizes a closed-union (or m ...) runtime descriptor, distinct from (name . __dtype:name) struct pairs.
 (def xae-or-pt-p (pt) -> bool
   (and (pairp pt) (eq (car pt) 'or) (pairp (cdr pt))))
-
 ;; Recognizes a nullable closed-union (opt or m ...) runtime descriptor.
 (def xae-opt-pt-p (pt) -> bool
   (and (pairp pt) (eq (car pt) 'opt) (pairp (cdr pt))))
-
 ;; Recognizes either union descriptor flavour so diagnostics can print a readable expected type.
 (def xae-union-pt-p (pt) -> bool
   (or (xae-or-pt-p pt) (xae-opt-pt-p pt)))
-
 ;; Map-backed O(N) union descriptor deduplication preserving first-occurrence declaration order.
 (def- xae-pt-dedup-seen (xs seen acc)
   (if (null xs)
@@ -1236,19 +1155,15 @@
       (if (has seen x)
         (xae-pt-dedup-seen (cdr xs) seen acc)
         (xae-pt-dedup-seen (cdr xs) (put seen x t) (cons x acc))))))
-
 ;; Seed a deduplication map from an initial reversed accumulator list.
 (def- xae-pt-seed-seen (xs seen)
   (if (null xs) seen (xae-pt-seed-seen (cdr xs) (put seen (car xs) t))))
-
 ;; Deduplicates union member descriptors while preserving their declaration order.
 (def xae-pt-dedup (xs acc)
   (xae-pt-dedup-seen xs (xae-pt-seed-seen acc (map)) acc))
-
 ;; Detects a union member that imposes no runtime check, which makes the whole union unchecked.
 (def xae-pts-any-trivial-p (pts) -> bool
   (and (pairp pts) (or (xae-pt-trivial-p (car pts)) (xae-pts-any-trivial-p (cdr pts)))))
-
 ;; Normalizes a (? T) inner descriptor into the union member list, reporting the hoisted nullability separately.
 (def xae-union-add-member (nt opt acc)
   (cond
@@ -1256,7 +1171,6 @@
     ((xae-opt-pt-p nt) (cons t (xae-rev-append (cdr (cdr nt)) acc)))
     ((and (stringp nt) (xae-str-pfx-p nt "opt:")) (cons t (cons (xae-opt-inner-pt nt) acc)))
     (t (cons opt (cons nt acc)))))
-
 ;; Normalizes every closed-union member, flattening nested unions and hoisting nil/(? T) members into one optional flag.
 (def xae-norm-union-members (ms tpset smap opt acc)
   (if (null ms)
@@ -1266,7 +1180,6 @@
         (xae-norm-union-members (cdr ms) tpset smap t acc)
         (let ((pr (xae-union-add-member (xae-norm-type m tpset smap) opt acc)))
           (xae-norm-union-members (cdr ms) tpset smap (car pr) (cdr pr)))))))
-
 ;; Builds the runtime descriptor of a closed union: an unchecked 0 when any member is unchecked, the bare member when
 ;; one survives deduplication, and an (or ...) / nullable (opt or ...) descriptor otherwise.
 (def xae-norm-union-type (ms tpset smap)
@@ -1279,7 +1192,6 @@
       ((null (cdr mems)) (if opt (xae-norm-opt-type (car mems)) (car mems)))
       (opt (cons 'opt (cons 'or mems)))
       (t (cons 'or mems)))))
-
 ;; Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types.
 (def xae-norm-opt-type (inner)
   (cond
@@ -1291,7 +1203,6 @@
     ((xae-opt-pt-p inner) inner)
     ((pairp inner) (cat "opt:struct:" (str (car inner))))
     (t 0)))
-
 ;; Normalizes a surface type expression (expanding aliases, stripping !, and erasing generic type params) into a runtime descriptor.
 (def xae-norm-type (typ0 tpset smap)
   (let ((typ (xae-expand-type typ0 smap tpset (map) (map))))
@@ -1344,14 +1255,12 @@
             (get smap (sym (cat "__nt_erased:" (sub hs 1 (len hs))))))
            (t (xae-struct-pt hs)))))
       (t 0))))
-
 ;; Return-type marker of a declared `-> T`: the normalised type, or "any" for a declared type that needs no check
 ;; (any/t/nil/bool-like) so the function still truncates its result to ONE value like the compiled modes do;
 ;; `-> (values ...)` declares multiple results and keeps them (marker nil).
 ;; Recognizes a (values ...) return-type annotation so multiple return values are not truncated.
 (def xae-values-type-p (typ)
   (and (pairp typ) (symbolp (car typ)) (equal (string-downcase (str (car typ))) "values")))
-
 ;; Produces the return-type check marker for a def -> annotation, truncating 1-slot (values T) and preserving multi-slot values.
 (def xae-ret-marker (typ0 tpset smap)
   (let ((typ (xae-expand-type typ0 smap tpset (map) (map))))
@@ -1362,13 +1271,11 @@
           nil))
       (let ((nt (xae-norm-type typ tpset smap)))
         (if (equal nt 0) "any" nt)))))
-
 ;; Normalizes a list of surface return types into runtime descriptors for multi-value lambda return slot checks.
 (def xae-norm-types-list (ts tpset smap acc)
   (if (null ts)
     (reverse acc)
     (xae-norm-types-list (cdr ts) tpset smap (cons (xae-norm-type (car ts) tpset smap) acc))))
-
 ;; Produces the return-type check marker for a lambda -> annotation, matching 74277df AOT: plain normalized type
 ;; (or "any" for truncation) on single -> T and 1-slot (values T), and (mv pt0 ...) on guarded 2+-slot (values ...).
 (def xae-lam-ret-marker (typ0 tpset smap)
@@ -1387,14 +1294,12 @@
                (cons 'mv pts))))))
       (let ((nt (xae-norm-type typ tpset smap)))
         (if (equal nt 0) "any" nt)))))
-
 ;; Checks whether an integer fits in signed 64-bit two's-complement raw i64 range.
 (def xae-fix64p (v)
   (and (numberp v)
        (not (f64p v))
        (>= v -9223372036854775808)
        (<= v 9223372036854775807)))
-
 ;; Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 (def xae-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -1407,13 +1312,11 @@
             -1
             (xae-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         -1))))
-
 ;; Returns the raw-struct kind ('raw-i64 or 'raw-f64) for a struct tag symbol in smap, or nil for boxed structs and other values.
 (def xae-raw-struct-kind (tag smap)
   (if (symbolp tag)
     (get smap (sym (cat "__raw_tag:" (str tag))))
     nil))
-
 ;; Checks whether every field slot [i..nf] of a raw-i64 or raw-f64 struct vector satisfies its unboxed field representation.
 (def xae-raw-struct-fields-ok-p ((v vec) (i i64) (nf i64) (rkind sym)) -> bool
   (cond
@@ -1425,18 +1328,15 @@
      (and (f64p (at v i))
           (xae-raw-struct-fields-ok-p v (fx+ i 1) nf rkind)))
     (t t)))
-
 ;; Succeeds when a value satisfies at least one member of a closed union, mirroring the compiled union guard.
 (def xae-union-ok-p (ms v smap) -> bool
   (and (pairp ms)
        (or (xae-type-ok-p (car ms) v smap) (xae-union-ok-p (cdr ms) v smap))))
-
 ;; Collect rendered union member names in O(N) time for `xae-union-name`.
 (def- xae-union-name-parts (ms acc)
   (if (null ms)
     (reverse acc)
     (xae-union-name-parts (cdr ms) (cons (xae-type-expected-name (car ms)) acc))))
-
 ;; Joins union member names with " | " so a failed union guard can name every accepted alternative.
 (def xae-union-name (ms (acc str)) -> str
   (let ((joined (string-join (xae-union-name-parts ms nil) " | ")))
@@ -1444,7 +1344,6 @@
       ((equal acc "") joined)
       ((equal joined "") acc)
       (t (cat acc " | " joined)))))
-
 ;; Renders a normalized runtime descriptor as the readable type name used in union type-error diagnostics
 ;; ("i64 | str", "(? (i64 | str))"), falling back to the descriptor's own spelling for atomic types.
 (def xae-type-expected-name (pt) -> str
@@ -1471,7 +1370,6 @@
     ((xae-t12-lenvar-pt-p pt) (xae-t12-lenvar-name pt))
     ((stringp pt) pt)
     (t "any")))
-
 ;; Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks.
 (def xae-type-ok-p (pt v smap)
   (cond
@@ -1557,17 +1455,14 @@
             (xae-type-ok-p (xae-struct-pt (sub in-s 7 (len in-s))) v smap))
            (t (xae-type-ok-p in-s v smap))))))
     (t t)))
-
 ;; Recognizes the Wave-T12 descriptors (singleton symbol literals and length-indexed vectors) whose guard failure
 ;; names the expected and the actual type, like a union, instead of the bare "Runtime type error".
 (def xae-t12-named-pt-p (pt) -> bool
   (or (xae-str-pfx-p pt "sym:") (xae-t12-lenvar-pt-p pt)))
-
 ;; Recognizes the Wave-T11 exact-numeric descriptors (int, num and their nullable forms), whose guard failures report
 ;; "Type error: expected <name>, got <name>" like a union instead of the bare "Runtime type error".
 (def xae-exact-num-pt-p (pt) -> bool
   (or (equal pt "int") (equal pt "num") (equal pt "opt:int") (equal pt "opt:num")))
-
 ;; Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 (def xae-check-ptypes (pts vals smap cname)
   (if (or (null pts) (null vals))
@@ -1589,7 +1484,6 @@
          (xae-raise (cat "Type error: expected " (xae-type-expected-name pt)
                          ", got " (xae-type-name v))))
         (t (xae-raise "Runtime type error"))))))
-
 ;; Checks a typed lambda's arguments: any failure raises compiled code's newline-free
 ;; "Type error: lambda parameter <name> failed runtime type check".
 (def xae-check-lam-ptypes (names pts vals smap)
@@ -1598,7 +1492,6 @@
     ((xae-type-ok-p (car pts) (car vals) smap)
      (xae-check-lam-ptypes (cdr names) (cdr pts) (cdr vals) smap))
     (t (xae-raise-nonl (cat "Type error: lambda parameter " (str (car names)) " failed runtime type check")))))
-
 ;; Compiled lambdas support at most 8 return values: reject a lambda's `-> (values ...)` return type (after alias expansion)
 ;; with more slots at load time like the compiler, also in code that never runs (a def's declared type is not limited).
 (def xae-check-ret-values-arity (typ smap tpset)
@@ -1606,15 +1499,12 @@
     (if (and (xae-values-type-p x) (fx> (xae-proper-list-len-loop (cdr x) 0) 8))
       (xae-raise "values: more than 8 return values not supported")
       t)))
-
 ;; Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 (def xae-mv-pt-p (pt) -> bool
   (and (pairp pt) (eq (car pt) 'mv) (pairp (cdr pt))))
-
 ;; Recognizes a lambda single `-> T` return descriptor, whose AOT failure wording omits the expected/got detail.
 (def xae-lam-pt-p (pt) -> bool
   (and (pairp pt) (eq (car pt) xae-lam-ret-tag)))
-
 ;; Validates each slot of a multi-value lambda return, padding missing slots with nil and truncating extras to declared arity.
 (def xae-check-mv-slots (pts mvals (idx i64) smap acc)
   (if (null pts)
@@ -1624,7 +1514,6 @@
       (if (xae-type-ok-p (car pts) v smap)
         (xae-check-mv-slots (cdr pts) rest (fx+ idx 1) smap (cons v acc))
         (xae-raise-nonl (cat "Type error: lambda return slot " (str idx) " failed runtime type check"))))))
-
 ;; Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a return marker.
 (def xae-check-rets (pend v smap cname)
   (if (null pend)
@@ -1658,18 +1547,15 @@
               (xae-raise (cat "Type error: expected " (xae-type-expected-name pt)
                               ", got " (xae-type-name sv))))
              (t (xae-raise "Runtime type error")))))))))
-
 ;; Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check.
 (def xae-pt-trivial-p (pt) -> bool
   (or (null pt) (equal pt 0) (equal pt "bool")))
-
 ;; Removes existing occurrences of `pt` from a tail frame's pending return-type list for move-to-front dedup.
 (def xae-pt-remove (pt (xs list) (acc list)) -> list
   (cond
     ((null xs) (reverse acc))
     ((equal pt (car xs)) (xae-pt-remove pt (cdr xs) acc))
     (t (xae-pt-remove pt (cdr xs) (cons (car xs) acc)))))
-
 ;; Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
 ;; moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 (def xae-eval-seq-rt-d (body lenv cgenv rt cname (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -1700,7 +1586,6 @@
                           res
                           (xae-check-rets pend res (at ng1 5) cname))))
              (values res1 ng1))))))))
-
 ;; Normalizes a `&rest` binder's annotation to the packed-list runtime descriptor: `0` when unannotated and
 ;; gradual, else `"list"`. Elements are not checked one by one: a non-rest `(list T)` parameter is guarded
 ;; the same way in both engines, so checking rest elements here would make `alien-eval` reject gradual
@@ -1710,7 +1595,6 @@
     (let ((_et (xae-expand-type (cadr rp) smap tpset (map) (map))))
       "list")
     0))
-
 ;; Extracts normalized runtime type descriptors for each parameter in a function signature, mapping a &rest binder's
 ;; annotation onto the packed-list slot so descriptors stay aligned with the parsed binder names.
 (def xae-params-ptypes (xs tpset smap)
@@ -1725,11 +1609,9 @@
              (xae-norm-type (cadr (car xs)) tpset smap)
              0)
            (xae-params-ptypes (cdr xs) tpset smap)))))
-
 ;; Checks whether every parameter type descriptor is untyped (0) so call-time type checks can be skipped.
 (def xae-all-trivial-p ((pts (list any))) -> bool
   (xae-list-all-p (lambda (pt) (equal pt 0)) pts))
-
 ;; Heuristic distinguishing a single typed struct field (f T) from a list of untyped field names.
 (def xae-field-texpr-p (texpr tpset smap)
   (cond
@@ -1744,14 +1626,12 @@
            (not (null (get smap (sym (cat "__typ_decl:" low))))))))
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0) (symbolp (car texpr))) t)
     (t nil)))
-
 ;; Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
 ;; excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
 (def xae-promotable-builtin-p (sp) -> bool
   (and (xae-atomic-type-sym-p sp)
        (let ((s (string-downcase (str sp))))
          (and (not (equal s "t")) (not (equal s "nil")) (not (equal s "_"))))))
-
 ;; Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
 ;; type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
 ;; preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
@@ -1772,7 +1652,6 @@
                         (t (xae-promotable-builtin-p sp)))))
            (xae-rewrite-fields-type-promote (cdr fields) smap tpset
              (cons (if prom (list (sym fnm) sp) sp) acc))))))))
-
 ;; Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
 (def xae-promote-data-variants (vs smap tpset acc)
   (cond
@@ -1782,7 +1661,6 @@
      (xae-promote-data-variants (cdr vs) smap tpset
        (cons (cons (car (car vs)) (xae-rewrite-fields-type-promote (cdr (car vs)) smap tpset nil)) acc)))
     (t (xae-promote-data-variants (cdr vs) smap tpset (cons (car vs) acc)))))
-
 ;; Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
 ;; auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
 (def xae-defstruct-raw-fields (r2 tpset smap)
@@ -1800,7 +1678,6 @@
                  (t f0))))
             (t r2))))
     (xae-rewrite-fields-type-promote raw smap tpset nil)))
-
 ;; Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
 (def xae-field-pts (raw-fields tpset smap)
   (if (pairp raw-fields)
@@ -1809,23 +1686,18 @@
             0)
           (xae-field-pts (cdr raw-fields) tpset smap))
     nil))
-
 ;; Detects unboxed all-i64 structs (1..6 fields, non-generic) whose fields accept full 64-bit raw i64s in AOT.
 (def xae-all-i64-pts-p ((pts (list any))) -> bool
   (xae-list-all-p (lambda (pt) (equal pt 1)) pts))
-
 ;; Detects unboxed all-f64 structs (1..6 fields, non-generic) matching AOT's xa-raw-f64-struct-p.
 (def xae-all-f64-pts-p ((pts (list any))) -> bool
   (xae-list-all-p (lambda (pt) (equal pt "f64")) pts))
-
 ;; Replaces fixnum-i64 descriptors with "i64raw" descriptors for unboxed all-i64 struct constructors and updaters.
 (def xae-raw-i64-pts ((pts (list any))) -> xae-str-list
   (xae-list-map-acc (lambda (_p) "i64raw") pts nil))
-
 ;; Returns nil when all parameter descriptors are trivial so closures omit unnecessary runtime type checks.
 (def xae-opt-pts ((pts (list any))) -> (list any)
   (if (xae-all-trivial-p pts) nil pts))
-
 ;; Extracts lowercase symbol strings from a generic struct/data tparam list without raising on malformed items.
 (def xae-collect-sym-strs (xs (acc xae-str-list)) -> xae-str-list
   (cond
@@ -1833,14 +1705,12 @@
     ((and (symbolp (car xs)) (not (null (car xs))))
      (xae-collect-sym-strs (cdr xs) (cons (string-downcase (str (car xs))) acc)))
     (t (xae-collect-sym-strs (cdr xs) acc))))
-
 ;; Keeps only value type-parameter strings (excluding `!e` effect parameters) for the implicit `__all_tparams` scope.
 (def xae-filter-val-tparams ((tps xae-str-list) (acc xae-str-list)) -> xae-str-list
   (if (null tps)
     (reverse acc)
     (xae-filter-val-tparams (cdr tps)
       (if (xae-tparam-is-eff-p (car tps)) acc (cons (car tps) acc)))))
-
 ;; Records generic struct/data value type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope).
 (def xae-smap-add-all-tparams ((smap xae-sym-map) (tps xae-str-list)) -> xae-sym-map
   (let ((vtps (xae-filter-val-tparams tps nil)))
@@ -1848,7 +1718,6 @@
       smap
       (let ((cur (get-or smap '__all_tparams (map))))
         (put smap '__all_tparams (xae-tparam-set vtps cur))))))
-
 ;; The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
 ;; (`__all_tparams`). A name the program also declares as a nullary type (struct, ADT, newtype or alias) keeps its
 ;; declared meaning outside its own header in type-name positions, as in the compiler (`xa-all-tparams-type-p`), so it
@@ -1856,7 +1725,6 @@
 (def xae-implicit-tpset ((smap xae-sym-map)) -> xae-str-set
   (let ((all (get-or smap '__all_tparams (map))))
     (xae-implicit-tpset-loop (map-keys all) smap all)))
-
 ;; Moves each name of `ks` that `smap` declares as a nullary type from `acc` to its `xae-lr-key`.
 (def xae-implicit-tpset-loop (ks (smap xae-sym-map) (acc xae-str-set)) -> xae-str-set
   (cond
@@ -1864,21 +1732,17 @@
     ((equal (get smap (sym (cat "__typ_decl:" (car ks)))) 0)
      (xae-implicit-tpset-loop (cdr ks) smap (put (del acc (car ks)) (xae-lr-key (car ks)) t)))
     (t (xae-implicit-tpset-loop (cdr ks) smap acc))))
-
 ;; `tpset` key of an implicit parameter that a declared nullary type shadows in type-name positions
 ;; (`xae-implicit-tpset`); no type name can spell it, and only the length and row variable checks read it.
 (def xae-lr-key ((nm str)) -> str
   (cat " lr:" nm))
-
 ;; True when `nm` is in scope under `tpset` as a vector length or record row variable: a header or implicit
 ;; parameter, including one a declared nullary type shadows in type-name positions.
 (def xae-lr-tp-p (tpset (nm str)) -> bool
   (or (has tpset nm) (has tpset (xae-lr-key nm))))
-
 ;; Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))
-
 ;; Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins or the
 ;; `__xat_` namespace the monomorphizer reserves for impl helpers and specializations: like the compiler, any name
 ;; containing `__xat_` is refused (specialization names `<fn>__xat_<type>` included) with its diagnostic.
@@ -1893,7 +1757,6 @@
         ((defer unwind-protect)
          (xae-raise (cat "Syntax error: cannot define function named special form " (str nm))))
         (else t)))))
-
 ;; Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
 ;; `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
 ;; `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
@@ -1918,7 +1781,6 @@
                  g1)))
       (xae-defstruct-fields-loop nstr (cdr fields) (fx+ idx 1) g2 (cdr pts) (cdr cpts) rawi64
         (if (pairp fupds) (cdr fupds) nil) tsc))))
-
 ;; Mirrors the compiler's xa-mac-validate-fields with identical messages: every struct/variant field spec is a bare
 ;; symbol or a 2-element proper (field type) list with a symbol name, and field names are unique case-insensitively.
 (def xae-validate-fields (fields (pfx str) (ctx str) (seen xae-str-set)) -> bool
@@ -1935,7 +1797,6 @@
            (if (has seen fnm)
              (xae-raise (cat pfx ": duplicate field name " fnm " in " ctx))
              (xae-validate-fields (cdr fields) pfx ctx (put seen fnm t)))))))))
-
 ;; Mirrors the compiler's struct header checks: a struct may reuse neither an evaluated data type's name nor an earlier
 ;; struct's (the `__typ_decl:` prescan entries exist for every declaration, so evaluation-only markers are used).
 (def xae-chk-struct-redecl ((nstr str) smap) -> bool
@@ -1945,7 +1806,6 @@
     ((not (null (get smap (sym (cat "__stype:" nstr)))))
      (xae-raise (cat "Struct error: duplicate struct type " nstr)))
     (t t)))
-
 ;; Evaluates (struct/defstruct ...), registering metadata and binding constructor, predicate, accessors, and updaters.
 (def xae-eval-defstruct (args genv)
   (cond
@@ -2013,14 +1873,12 @@
                  g2))
            (g4 (xae-defstruct-fields-loop nstr fields 1 g3 pts cpts rawi64 fupds (xae-t12-tscope tpset))))
       (values sname g4)))))
-
 ;; Index of a string in a list of strings, or -1.
 (def xae-str-index ((s str) xs (i i64)) -> i64
   (cond
     ((not (pairp xs)) -1)
     ((equal (car xs) s) i)
     (t (xae-str-index s (cdr xs) (fx+ i 1)))))
-
 ;; Slot descriptor of one generic struct/variant field for parameterized-impl element checks: the header index k of a
 ;; bare type parameter; (list . d) / (vec . d) / (pvec . d) / (map . d) for an element (map: value) of descriptor d;
 ;; (opt . d) for `(? T)`; (pair d1 . d2); (tup d ...); or -1 for a field no constraint reaches. A `(fn ...)` field
@@ -2046,15 +1904,12 @@
             (if (xae-list-all-p (lambda (d) (equal d -1)) ds) -1 (cons 'tup ds))))
          (t -1))))
     (t -1)))
-
 ;; Wraps an element descriptor in a container descriptor, or -1 when the element is unconstrained.
 (def xae-gslot-wrap ((kind sym) d)
   (if (equal d -1) -1 (cons kind d)))
-
 ;; Descriptors of a list of type expressions.
 (def xae-gslot-descs-of (ts tparams acc)
   (if (not (pairp ts)) (reverse acc) (xae-gslot-descs-of (cdr ts) tparams (cons (xae-gslot-desc (car ts) tparams) acc))))
-
 ;; Slot descriptors of every declared field in order (an untyped field gets -1).
 (def xae-gslot-descs (fields tparams acc)
   (if (not (pairp fields))
@@ -2062,21 +1917,18 @@
     (xae-gslot-descs (cdr fields) tparams
       (cons (if (and (pairp (car fields)) (pairp (cdr (car fields)))) (xae-gslot-desc (cadr (car fields)) tparams) -1)
             acc))))
-
 ;; Per-variant slot descriptors of a generic data declaration, in variant (tag) order.
 (def xae-gslot-variants (vs tparams acc)
   (if (not (pairp vs))
     (reverse acc)
     (xae-gslot-variants (cdr vs) tparams
       (cons (if (pairp (car vs)) (xae-gslot-descs (cdr (car vs)) tparams nil) nil) acc))))
-
 ;; Computes the polynomial rolling hash over an ADT type name matching the compiler's variant tag base.
 (def xae-data-hash-loop (s i n acc)
   (if (fx>= i n)
     acc
     (xae-data-hash-loop s (fx+ i 1) n
       (mod (+ (* acc 31) (at s i)) 100000))))
-
 ;; Allocates an ADT base tag exactly like the compiler's xa-data-alloc-base-loop: the slot 1000 + 64 * hash, linearly
 ;; probing to the next slot when an earlier data type owns it, so colliding names evaluate with the compiled tags.
 (def xae-data-alloc-base-loop (h cnt smap)
@@ -2086,12 +1938,10 @@
       (if (null (get smap (sym (cat "__data_base:" (str base)))))
         base
         (xae-data-alloc-base-loop (mod (+ h 1) 100000) (fx+ cnt 1) smap)))))
-
 ;; Derives an ADT's deterministic integer base tag (1000 + hash*64, reserving a 64-tag slot per type) in declaration
 ;; order against the data types already evaluated in `smap`.
 (def xae-data-base-tag (tlow smap)
   (xae-data-alloc-base-loop (xae-data-hash-loop tlow 0 (len tlow) 7) 0 smap))
-
 ;; Defines variant-checked field accessor closures (V-f) for one ADT variant in global scope.
 (def xae-data-fields-loop (vlow fields idx nf vtag genv pts tpt)
   (if (null fields)
@@ -2109,7 +1959,6 @@
                    (list tpt) (car pts))
                  genv)))
       (xae-data-fields-loop vlow (cdr fields) (fx+ idx 1) nf vtag g1 (cdr pts) tpt))))
-
 ;; Mirrors the compiler's per-variant `data` checks in declaration order (malformed variant list, 64-variant cap, variant
 ;; spec shape, reserved nil/t/_ names, field specs) with identical messages, before duplicate-variant checks.
 (def xae-data-precheck-loop ((tstr str) variants (k i64)) -> bool
@@ -2130,7 +1979,6 @@
              (progn
                (xae-validate-fields (if (pairp v) (cdr v) nil) "Data error" (cat tstr "/" vlow) (map))
                (xae-data-precheck-loop tstr (cdr variants) (fx+ k 1))))))))))
-
 ;; Validates ADT variant declarations up front (max 64 variants, unique names, valid field types) before mutating genv.
 (def xae-data-validate-loop (tstr variants k smap seen acc tpset)
   (cond
@@ -2155,7 +2003,6 @@
                          (xae-t12-field-reqs raw-fields fields smap tpset))
                        acc)
                  tpset)))))))))
-
 ;; Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
 ;; is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
 (def xae-data-commit-loop (vspecs base-tag k genv arities-rev tpt tsc)
@@ -2190,7 +2037,6 @@
                  g2))
            (g4 (xae-data-fields-loop vlow fields 1 nf vtag g3 fpts tpt)))
       (xae-data-commit-loop (cdr vspecs) base-tag (fx+ k 1) g4 (cons nf arities-rev) tpt tsc))))
-
 ;; Evaluates (data ...), rejecting a duplicate type, allocating its tag base as the compiler does, and defining the type
 ;; predicate plus all variants.
 (def xae-eval-data (args genv)
@@ -2246,7 +2092,6 @@
                             nil g2 (str tpredsym))
                           g2))))
               (values tname g3))))))))
-
 ;; Evaluates a (type Alias Target) or (type (Alias T ...) Target) declaration as a no-op returning nil after validation.
 (def xae-eval-type (args genv)
   (if (not (fx= (xae-proper-list-len-loop args 0) 2))
@@ -2274,9 +2119,7 @@
                 (_val (xae-validate-and-expand-ret-type rhs smap1 (xae-tparam-set tparams (map))
                         (xae-tparam-set tparams (map)))))
            (values nil (xae-genv-with-structs genv smap1))))))))
-
 ;;; Wave-T15 Raw Surface Type Inference, Projection Substitution & Guard Helpers
-
 ;; Substitutes type variables in `submap` and reduces concrete associated-type projections `(Assoc T ...)`.
 (def xae-t15-subst-and-proj (texpr submap ctx (depth i64))
   (cond
@@ -2301,14 +2144,12 @@
      (cons (xae-t15-subst-and-proj (car texpr) submap ctx depth)
            (xae-t15-subst-and-proj (cdr texpr) submap ctx depth)))
     (t texpr)))
-
 ;; Applies `xae-t15-subst-and-proj` element-wise over a list of type expressions.
 (def xae-t15-subst-proj-list (xs submap ctx (depth i64) acc)
   (if (not (pairp xs))
     (reverse acc)
     (xae-t15-subst-proj-list (cdr xs) submap ctx depth
       (cons (xae-t15-subst-and-proj (car xs) submap ctx depth) acc))))
-
 ;; Applies `xae-t15-subst-and-proj` to field types of `(record ...)` / `(!record ...)` while keeping keys and `&open`.
 (def- xae-t15-subst-proj-rec-args (args submap ctx (depth i64) acc)
   (if (not (pairp args))
@@ -2326,7 +2167,6 @@
                (cons (list (car a) (cadr a) (xae-t15-subst-and-proj (nth 2 a) submap ctx depth)) acc)))
             (t (xae-t15-subst-proj-rec-args (cdr args) submap ctx depth (cons a acc)))))
         (xae-t15-subst-proj-rec-args (cdr args) submap ctx depth (cons a acc))))))
-
 ;; Raw surface type of a quoted datum, matching the native monomorphizer (`xa-tr-quote-ty`).
 (def- xae-t15-quote-raw-ty (args)
   (if (not (pairp args))
@@ -2340,7 +2180,6 @@
         ((numberp q) (if (xae-fix61p q) 'i64 nil))
         ((symbolp q) 'sym)
         (t nil)))))
-
 ;; The shared non-nil raw type of every element in `args`, or nil when empty, any element is untyped, or two disagree.
 (def- xae-t15-uniform-raw-ty (args env ctx first)
   (if (not (pairp args))
@@ -2352,7 +2191,6 @@
         ((equal (xae-t15-ty-norm-str ty) (xae-t15-ty-norm-str first))
          (xae-t15-uniform-raw-ty (cdr args) env ctx first))
         (t nil)))))
-
 ;; True when every argument in a non-empty list infers the scalar raw type `want`.
 (def- xae-t15-all-raw-ty-p (args env ctx (want str)) -> bool
   (cond
@@ -2362,7 +2200,6 @@
        (if (and (not (null ty)) (equal (xae-t15-ty-norm-str ty) want))
          (xae-t15-all-raw-ty-p (cdr args) env ctx want)
          nil)))))
-
 ;; Extends raw-type `env` across `let`/`let*`/`par-let` bindings for expression type inference.
 (def- xae-t15-infer-let-env (bnds outer cur (is-star bool) ctx)
   (if (not (pairp bnds))
@@ -2378,14 +2215,12 @@
             (let ((vn (if (and (symbolp lhs) (not (null lhs))) (string-downcase (str lhs)) "")))
               (xae-t15-infer-let-env (cdr bnds) outer
                 (if (equal vn "") cur (put cur vn (xae-t15-infer-raw-ty rhs rhs-env ctx))) is-star ctx))))))))
-
 ;; Infers the raw surface type of the last expression in a non-empty sequence.
 (def- xae-t15-infer-seq-raw-ty (es env ctx)
   (cond
     ((not (pairp es)) nil)
     ((null (cdr es)) (xae-t15-infer-raw-ty (car es) env ctx))
     (t (xae-t15-infer-seq-raw-ty (cdr es) env ctx))))
-
 ;; Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding.
 (def- xae-t15-data-vftys (fs acc)
   (if (not (pairp fs))
@@ -2393,7 +2228,6 @@
     (let ((fld (car fs)))
       (xae-t15-data-vftys (cdr fs)
         (cons (if (and (pairp fld) (pairp (cdr fld))) (cadr fld) nil) acc)))))
-
 ;; Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`.
 (def xae-t15-reg-data-form (f smap)
   (if (not (pairp (cdr f)))
@@ -2406,7 +2240,6 @@
          (let ((hi (xae-parse-type-hdr hdr "Data error")))
            (xae-t15-reg-data-vs (cddr f) (at hi 0) (at hi 2) smap)))
         (t smap)))))
-
 ;; Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`.
 (def- xae-t15-reg-data-vs (vs (dn str) tps smap)
   (if (not (pairp vs))
@@ -2427,7 +2260,6 @@
                            (sym (cat "__t15_vftys:" vn)) ftys)
                       (put smap (sym (cat "__t15_gvftys:" vn)) (vec dn tps ftys)))))))
       (xae-t15-reg-data-vs (cdr vs) dn tps sm2))))
-
 ;; Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil.
 (def xae-t15-unwrap-opt-ty (ty smap (d i64))
   (cond
@@ -2441,7 +2273,6 @@
           (equal (string-downcase (str (car ty))) "?") (pairp (cdr ty)) (null (cddr ty)))
      (cadr ty))
     (t nil)))
-
 ;; Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type.
 (def xae-t15-bind-some-env (spec env ctx)
   (if (not (pairp spec))
@@ -2451,7 +2282,6 @@
                             (null (cddr (car spec))) (pairp (cdr spec)) (null (cddr spec)))))
            (bs (if single (list spec) spec)))
       (xae-t15-bind-some-loop bs env ctx))))
-
 ;; Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`.
 (def- xae-t15-bind-some-loop (bs env ctx)
   (if (not (pairp bs))
@@ -2469,7 +2299,6 @@
                     (uty (xae-t15-unwrap-opt-ty rty (at ctx 0) 0)))
                (xae-t15-bind-some-loop (cdr bs) (put env (string-downcase (str lhs)) uty) ctx)))
             (t (xae-t15-bind-some-loop (cdr bs) env ctx))))))))
-
 ;; Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown.
 (def- xae-t15-match-variant-ftys ((hn str) scr-ty smap)
   (let ((plain (get smap (sym (cat "__t15_vftys:" hn)))))
@@ -2483,30 +2312,25 @@
                      (fx= (xae-proper-list-len-loop tps 0) (xae-proper-list-len-loop (cdr scr-ty) 0)))
               (xae-t15-subst-list (at gv 2) (xae-t21n-zip tps (cdr scr-ty) (map)) nil)
               nil)))))))
-
 ;; Maps `xae-t15-subst-many` over a list of raw field type expressions.
 (def- xae-t15-subst-list (ts bm acc)
   (if (not (pairp ts))
     (reverse acc)
     (xae-t15-subst-list (cdr ts) bm (cons (if (null (car ts)) nil (xae-t15-subst-many (car ts) bm)) acc))))
-
 ;; Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings.
 (def- xae-t15-bind-pat-zip (pats ftys env smap)
   (if (or (not (pairp pats)) (not (pairp ftys)))
     env
     (xae-t15-bind-pat-zip (cdr pats) (cdr ftys) (xae-t15-bind-pat-ty (car pats) (car ftys) env smap) smap)))
-
 ;; Binds every sub-pattern in `pats` against one uniform element type `ety`.
 (def- xae-t15-bind-pat-all (pats ety env smap)
   (if (not (pairp pats))
     env
     (xae-t15-bind-pat-all (cdr pats) ety (xae-t15-bind-pat-ty (car pats) ety env smap) smap)))
-
 ;; Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names.
 (def xae-t15-bind-pat-env (pat scr-ty env ctx)
   (let ((env0 (xae-t15-shadow-pat-vars pat env)))
     (xae-t15-bind-pat-ty pat scr-ty env0 (at ctx 0))))
-
 ;; Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`.
 (def- xae-t15-bind-pat-ty (pat scr-ty env smap)
   (cond
@@ -2549,13 +2373,11 @@
             (if (not (null ftys))
               (xae-t15-bind-pat-zip ps ftys env smap)
               env))))))))
-
 ;; True when `test` is an unshadowed `t` or `else` default `cond` clause test.
 (def- xae-t15-cond-default-p (test env) -> bool
   (and (symbolp test) (not (null test))
        (let ((s (string-downcase (str test))))
          (and (or (equal s "t") (equal s "else")) (not (has env s))))))
-
 ;; Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type.
 (def- xae-t15-infer-cond-raw-ty (cls env ctx first)
   (if (not (pairp cls))
@@ -2570,7 +2392,6 @@
             ((and (not (null first)) (not (equal (xae-t15-ty-norm-str ty) (xae-t15-ty-norm-str first)))) nil)
             ((null rem) (if (xae-t15-cond-default-p (car cl) env) ty nil))
             (t (xae-t15-infer-cond-raw-ty rem env ctx (if (null first) ty first)))))))))
-
 ;; Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`.
 (def- xae-t15-match-cl-body (cl)
   (let ((rest (cdr cl)))
@@ -2579,7 +2400,6 @@
              (pairp (cdr rest)))
       (cddr rest)
       rest)))
-
 ;; Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type.
 (def- xae-t15-infer-match-raw-ty (scr-ty cls env ctx first)
   (if (not (pairp cls))
@@ -2593,11 +2413,9 @@
             ((null ty) nil)
             ((and (not (null first)) (not (equal (xae-t15-ty-norm-str ty) (xae-t15-ty-norm-str first)))) nil)
             (t (xae-t15-infer-match-raw-ty scr-ty (cdr cls) env ctx (if (null first) ty first)))))))))
-
 ;; Joins two branch raw surface types when both are non-nil and canonically equal.
 (def- xae-t15-join-raw-ty (t1 t2)
   (if (and (not (null t1)) (not (null t2)) (equal (xae-t15-ty-norm-str t1) (xae-t15-ty-norm-str t2))) t1 nil))
-
 ;; Binds `bind`/`mv-let` variables into `env`, preferring explicit `(x T)` annotations over positional `ptys`.
 (def- xae-t15-infer-bind-env (ps ptys env)
   (cond
@@ -2611,7 +2429,6 @@
             (put env (string-downcase (str (car p))) (if (pairp (cdr p)) (cadr p) pty)))
            ((and (symbolp p) (not (null p))) (put env (string-downcase (str p)) pty))
            (t env)))))))
-
 ;; Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
 (def- xae-t15-infer-call-raw-ty ((h str) args env ctx)
   (cond
@@ -2728,7 +2545,6 @@
             ((xae-t15-all-raw-ty-p args env ctx "f64") 'f64)
             (t nil)))
          (t nil))))))
-
 ;; Infers a conservative raw surface type for an expression during trait and generic resolution.
 (def xae-t15-infer-raw-ty (e env ctx)
   (cond
@@ -2745,13 +2561,11 @@
     ((and (pairp e) (xae-case-proper-p e) (symbolp (car e)) (not (null (car e))))
      (xae-t15-infer-call-raw-ty (string-downcase (str (car e))) (cdr e) env ctx))
     (t nil)))
-
 ;; Builds a lowercase key -> field-type map from parsed record fields for order-independent matching.
 (def- xae-t15-rec-fmap-raw (flds acc)
   (if (not (pairp flds))
     acc
     (xae-t15-rec-fmap-raw (cdr flds) (put acc (at (car flds) 0) (at (car flds) 2)))))
-
 ;; Matches each field of parsed pattern record `pfs` against actual record field map `afm`.
 (def- xae-t15-match-rec-fields (pfs afm tpset smap binds)
   (if (not (pairp pfs))
@@ -2765,7 +2579,6 @@
            (if ok (xae-t15-match-rec-fields (cdr pfs) afm tpset smap b2) (values nil binds))))
         ((at pf 1) (xae-t15-match-rec-fields (cdr pfs) afm tpset smap binds))
         (t (values nil binds))))))
-
 ;; Expands non-variable, non-projection surface types for matching (stripping refinement wrappers to their base).
 (def- xae-t15-match-norm (ty tpset smap)
   (let ((et (if (or (null ty)
@@ -2775,7 +2588,6 @@
               ty
               (xae-expand-type ty smap tpset (map) (map)))))
     (if (xae-t12-refine-p et smap tpset) (car et) et)))
-
 ;; Checked type-pattern matcher binding variables in `tpset` (skipping projections and matching records by key).
 (def xae-t15-match-ty (pat act tpset smap binds)
   (cond
@@ -2809,14 +2621,12 @@
                (equal (string-downcase (str (car p))) (string-downcase (str (car a)))))
           (xae-t15-match-ty-list (cdr p) (cdr a) tpset smap binds))
          (t (values nil binds)))))))
-
 ;; Matches two lists of surface types element-wise.
 (def xae-t15-match-ty-list (ps as tpset smap binds)
   (if (not (pairp ps))
     (values t binds)
     (bind (ok b2) (xae-t15-match-ty (car ps) (car as) tpset smap binds)
       (if ok (xae-t15-match-ty-list (cdr ps) (cdr as) tpset smap b2) (values nil binds)))))
-
 ;; Strips `!` uniqueness annotations from a surface type so a runtime guard lambda passes validation cleanly.
 (def xae-t15-strip-bang-ty (texpr)
   (cond
@@ -2833,13 +2643,11 @@
          (t (cons (xae-t15-strip-bang-ty (car texpr)) (xae-t15-strip-bang-list (cdr texpr) nil))))))
     ((pairp texpr) (cons (xae-t15-strip-bang-ty (car texpr)) (xae-t15-strip-bang-ty (cdr texpr))))
     (t texpr)))
-
 ;; Maps `xae-t15-strip-bang-ty` over a list.
 (def- xae-t15-strip-bang-list (xs acc)
   (if (not (pairp xs))
     (reverse acc)
     (xae-t15-strip-bang-list (cdr xs) (cons (xae-t15-strip-bang-ty (car xs)) acc))))
-
 ;; True when `texpr` still mentions an unbound variable of `tpset` or an unreduced associated-type projection.
 (def xae-t15-has-open-ty-p (texpr tpset smap) -> bool
   (cond
@@ -2853,14 +2661,12 @@
     ((pairp texpr)
      (or (xae-t15-has-open-ty-p (car texpr) tpset smap) (xae-t15-has-open-ty-p (cdr texpr) tpset smap)))
     (t nil)))
-
 ;; Checks `xae-t15-has-open-ty-p` across a list of type expressions.
 (def- xae-t15-list-has-open-ty-p (xs tpset smap) -> bool
   (cond
     ((not (pairp xs)) nil)
     ((xae-t15-has-open-ty-p (car xs) tpset smap) t)
     (t (xae-t15-list-has-open-ty-p (cdr xs) tpset smap))))
-
 ;; True when `texpr` contains an associated-type projection or a record referencing a type variable in `tpset`.
 (def xae-t15-needs-guard-ty-p (texpr tpset smap) -> bool
   (cond
@@ -2874,7 +2680,6 @@
     ((pairp texpr)
      (or (xae-t15-needs-guard-ty-p (car texpr) tpset smap) (xae-t15-needs-guard-ty-p (cdr texpr) tpset smap)))
     (t nil)))
-
 ;; Checks `xae-t15-needs-guard-ty-p` across a list of parameter types.
 (def xae-t15-list-needs-guard-p (xs tpset smap) -> bool
   (cond

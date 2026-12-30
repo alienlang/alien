@@ -9,51 +9,40 @@
 ;;; Every inferred static type is an upper bound the compiler also reaches; anything this audit cannot type
 ;;; precisely is unknown and never rejected, so the audit cannot refuse a program the compiler accepts.
 ;;; Concatenated after xa_eval_t12.aln into build/xa_eval_all.aln; the T12 driver calls `xae-t12s-program`.
-
 ;;; Static types: construction, display and flow tests
-
 ;; Lowercase name of a non-nil symbol, or nil for every other value.
 (def xae-t12s-nm (x)
   (if (and (symbolp x) (not (null x))) (string-downcase (str x)) nil))
-
 ;; Lowercase head name of a form whose head is a non-nil symbol, else nil.
 (def xae-t12s-hd (e)
   (if (pairp e) (xae-t12s-nm (car e)) nil))
-
 ;; Tag of a static type record (`sym`, `syms`, `vn`, `bare`, `pid`, `lst`), or nil for an unknown type.
 (def xae-t12s-tag (s)
   (if (vecp s) (at s 0) nil))
-
 ;; Wraps a known inner type in a `pid` / `lst` record; an unknown inner type leaves the whole type unknown.
 (def xae-t12s-wrap (tag inner)
   (if (null inner) nil (vec tag inner)))
-
 ;; Seed a string membership map from a list of lowercase member names for O(N) set queries.
 (def- xae-t12s-str-set (xs m)
   (if (not (pairp xs)) m (xae-t12s-str-set (cdr xs) (put m (car xs) t))))
-
 ;; Map-backed O(N) helper for `xae-t12s-uniq`.
 (def- xae-t12s-uniq-seen (ms seen acc)
   (cond
     ((not (pairp ms)) (reverse acc))
     ((has seen (car ms)) (xae-t12s-uniq-seen (cdr ms) seen acc))
     (t (xae-t12s-uniq-seen (cdr ms) (put seen (car ms) t) (cons (car ms) acc)))))
-
 ;; Drops repeated member names from a singleton member list, keeping first occurrences in order.
 (def xae-t12s-uniq (ms acc)
   (xae-t12s-uniq-seen ms (xae-t12s-str-set acc (map)) acc))
-
 ;; Map-backed O(N) subset loop for `xae-t12s-subset-p`.
 (def- xae-t12s-subset-map-p (a bset) -> bool
   (cond
     ((not (pairp a)) t)
     ((has bset (car a)) (xae-t12s-subset-map-p (cdr a) bset))
     (t nil)))
-
 ;; True when every member of `a` is also a member of `b`.
 (def xae-t12s-subset-p (a b) -> bool
   (if (not (pairp a)) t (xae-t12s-subset-map-p a (xae-t12s-str-set b (map)))))
-
 ;; Length slot of a declared length-indexed type: an integer literal stays a count, a header parameter becomes its
 ;; lowercase name (a rigid length inside its own definition, a flexible one at a call site), anything else nil.
 (def xae-t12s-len-slot (x tpset)
@@ -61,13 +50,11 @@
     ((and (numberp x) (not (f64p x)) (>= x 0) (<= x 1048576)) x)
     ((and (xae-t12-len-sym-p x) (has tpset (string-downcase (str x)))) (string-downcase (str x)))
     (t nil)))
-
 ;; Length-indexed vector record #(vn kind elem-display len elem-type) for a declared `(vec T L)` / `(f64-vec L)`,
 ;; or nil when the length is unusable.
 (def xae-t12s-vn-sty ((kind str) edisp lx tpset esty)
   (let ((l (xae-t12s-len-slot lx tpset)))
     (if (null l) nil (vec 'vn kind edisp l esty))))
-
 ;; Static type of an annotation: `sym`, a closed singleton set, a length-indexed or unindexed vector, a typed
 ;; actor handle or a typed list, after resolving its outer alias layers; every other annotation is unknown (nil).
 (def xae-t12s-ety-sty (te smap tpset)
@@ -84,7 +71,6 @@
        (let ((s (xae-t12-singleton-name et))) (if (null s) nil (vec 'syms (list s)))))
       ((not (and (pairp et) (xae-case-proper-p et))) nil)
       (t (xae-t12s-ety-app et (xae-t12s-hd et) smap tpset)))))
-
 ;; Static type of a type constructor application (the parameterized half of `xae-t12s-ety-sty`).
 (def xae-t12s-ety-app (et hd smap tpset)
   (let ((args (cdr et))
@@ -102,7 +88,6 @@
       ((and (equal hd "pid") (fx= n 1)) (xae-t12s-wrap 'pid (xae-t12s-ety-sty (car args) smap tpset)))
       ((and (equal hd "list") (fx= n 1)) (xae-t12s-wrap 'lst (xae-t12s-ety-sty (car args) smap tpset)))
       (t (xae-t12e-app-sty et hd smap tpset)))))
-
 ;; Substitutes alias type parameters (lowercase name -> argument) throughout an alias body, leaving quoted
 ;; singletons untouched.
 (def xae-t12s-subst (e sub)
@@ -111,13 +96,11 @@
     ((xae-t12-quote-type-p e) e)
     ((pairp e) (cons (xae-t12s-subst (car e) sub) (xae-t12s-subst (cdr e) sub)))
     (t e)))
-
 ;; Pairs alias type parameter names with the arguments of one alias application.
 (def xae-t12s-sub-map (tps args acc)
   (if (or (not (pairp tps)) (not (pairp args)))
     acc
     (xae-t12s-sub-map (cdr tps) (cdr args) (put acc (car tps) (car args)))))
-
 ;; Resolves the outer alias layers of an annotation WITHOUT ever raising: an alias applied to the wrong number of
 ;; arguments, or a chain deeper than `depth` (a cycle), yields nil so the annotation stays unknown and the
 ;; evaluator's own validation reports it in its usual order. Non-alias heads are returned unchanged.
@@ -142,17 +125,14 @@
          (t (xae-t12s-resolve (xae-t12s-subst (at arec 1) (xae-t12s-sub-map (at arec 0) (cdr te) (map)))
                               smap tpset (fx- depth 1))))))
     (t te)))
-
 ;; Resolves every member of a type list (an unresolvable member stays nil, so the list is not all singletons).
 (def xae-t12s-resolve-all (xs smap tpset acc)
   (if (not (pairp xs))
     (reverse acc)
     (xae-t12s-resolve-all (cdr xs) smap tpset (cons (xae-t12s-resolve (car xs) smap tpset 32) acc))))
-
 ;; Static type of a surface annotation in a declaration scope (`tpset` holds the header's type parameters).
 (def xae-t12s-decl-sty (texpr smap tpset)
   (xae-t12s-ety-sty texpr smap tpset))
-
 ;; Tail-recursively push reversed elements of XS onto STK with space separators for O(N) O(1)-stack formatting.
 (def- xae-t12s-fmt-push-rev (rxs stk)
   (if (not (pairp rxs))
@@ -160,7 +140,6 @@
     (let* ((s1 (cons (cons 1 (car rxs)) stk))
            (s2 (if (pairp (cdr rxs)) (cons (cons 0 " ") s1) s1)))
       (xae-t12s-fmt-push-rev (cdr rxs) s2))))
-
 ;; Iterative O(N) chunk builder for `xae-t12s-fmt`: work items are `(0 . literal-str)` or `(1 . type-expr)`.
 (def- xae-t12s-fmt-work (stk acc) -> str
   (if (not (pairp stk))
@@ -186,58 +165,47 @@
              (xae-t12s-fmt-work
                (xae-t12s-fmt-push-rev (reverse t0) (cons (cons 0 ")") rem))
                (cons "(" acc)))))))))
-
-
 ;; True for an effect clause that constrains nothing (`!pure` or `()`), which the compiler's display omits.
 (def xae-t12s-pure-eff-p (x) -> bool
   (or (null x) (equal (xae-t12s-nm x) "!pure")))
-
 ;; Compiler-style display of a type expression: lowercase names, `'s` singletons, `()` for a `!pure` effect
 ;; argument and no effect clause on a pure `fn` type, so diagnostics read like the compiler's.
 (def xae-t12s-fmt (t0) -> str
   (xae-t12s-fmt-work (list (cons 1 t0)) nil))
-
 ;; Lazily format a `'bare` display slot (string or deferred `(vec . elem-ast)`).
 (def- xae-t12s-bare-disp (d) -> str
   (if (stringp d) d (cat "(vec " (xae-t12s-fmt (cdr d)) ")")))
-
 ;; Lazily format a `'vn` element display slot (nil, string, or deferred `(raw . elem-ast)`).
 (def- xae-t12s-vn-edisp (d)
   (cond
     ((null d) nil)
     ((stringp d) d)
     (t (xae-t12s-fmt (cdr d)))))
-
 ;; Display of one length slot: a count, a rigid parameter name, or `_` for an unbound flexible one.
 (def xae-t12s-len-disp (l) -> str
   (cond
     ((null l) "_")
     ((stringp l) l)
     (t (str l))))
-
 ;; Display of a length-indexed vector type with an explicit length slot.
 (def xae-t12s-vn-disp (s l) -> str
   (let ((ed (xae-t12s-vn-edisp (at s 2))))
     (if (null ed)
       (cat "(" (at s 1) " " (xae-t12s-len-disp l) ")")
       (cat "(" (at s 1) " " ed " " (xae-t12s-len-disp l) ")"))))
-
 ;; Display of a closed singleton member list: `'get` for one member, `(or 'get 'post)` for several.
 (def xae-t12s-syms-disp (ms) -> str
   (if (null (cdr ms))
     (cat "'" (car ms))
     (cat "(or" (xae-t12s-syms-join ms "") ")")))
-
 ;; Collect ` 'member` chunks in O(N) time for `xae-t12s-syms-join`.
 (def- xae-t12s-syms-parts (ms acc)
   (if (not (pairp ms))
     (reverse acc)
     (xae-t12s-syms-parts (cdr ms) (cons (car ms) (cons " '" acc)))))
-
 ;; Appends ` 'member` for every singleton member.
 (def xae-t12s-syms-join (ms (acc str)) -> str
   (if (not (pairp ms)) acc (cat acc (bytes-concat (xae-t12s-syms-parts ms nil)))))
-
 ;; Compiler-style display of a static type record.
 (def xae-t12s-disp (s) -> str
   (let ((tg (xae-t12s-tag s)))
@@ -249,7 +217,6 @@
       ((eq tg 'pid) (cat "(pid " (xae-t12s-disp (at s 1)) ")"))
       ((eq tg 'lst) (cat "(list " (xae-t12s-disp (at s 1)) ")"))
       (t "any"))))
-
 ;; Display of the source type when it cannot flow into closed singleton members `tms`, or nil when it flows (or
 ;; is unknown): a plain `sym` never narrows to a singleton, and a set with an extra member is refused whole.
 (def xae-t12s-sym-bad (tms s)
@@ -258,7 +225,6 @@
       ((eq tg 'sym) "sym")
       ((and (eq tg 'syms) (not (xae-t12s-subset-p (at s 1) tms))) (xae-t12s-disp s))
       (t nil))))
-
 ;; Join of two branch types: equal types stay, two singleton sets form their union, a singleton set and `sym`
 ;; widen to `sym`, and two nominal effect types of one struct (or two function references) union their effect lower
 ;; bounds, as the compiler's covariant effect join does; every other pairing is unknown.
@@ -277,7 +243,6 @@
       ((and (eq ta 'nom) (eq tb 'nom) (equal (at a 1) (at b 1))) (vec 'nom (at a 1) (xae-t12e-union (at a 2) (at b 2))))
       ((and (eq ta 'fnref) (eq tb 'fnref)) (vec 'fnref (xae-t12e-union (at a 1) (at b 1))))
       (t nil))))
-
 ;; True when a type mentions a header length parameter by name (as opposed to a literal count) anywhere.
 (def xae-t12s-has-var-p (s) -> bool
   (let ((tg (xae-t12s-tag s)))
@@ -285,14 +250,12 @@
       ((eq tg 'vn) (stringp (at s 3)))
       ((or (eq tg 'pid) (eq tg 'lst)) (xae-t12s-has-var-p (at s 1)))
       (t nil))))
-
 ;; Length-mismatch clause the compiler appends to an argument error (`length mismatch: n vs 2` when a rigid
 ;; parameter is involved, `vector length mismatch: expected 2, got 3` for two counts).
 (def xae-t12s-len-msg (want got) -> str
   (if (or (stringp want) (stringp got))
     (cat "length mismatch: " (xae-t12s-len-disp want) " vs " (xae-t12s-len-disp got))
     (cat "vector length mismatch: expected " (xae-t12s-len-disp want) ", got " (xae-t12s-len-disp got))))
-
 ;; Flow of one argument type `s` into length-indexed parameter `p` under the call's flexible length bindings.
 ;; Returns (values error-text-or-nil bindings): an unindexed vector of the same kind is refused, and a length
 ;; that disagrees with the parameter's literal or already-bound flexible length is a mismatch.
@@ -312,7 +275,6 @@
                            (xae-t12s-len-msg cur sl))
                       binds)))))
       (t (values nil binds)))))
-
 ;; Error text when a returned type `s` cannot flow into declared return type `r`, else nil. Inside its own
 ;; definition a length parameter is rigid, so only the identical length (or count) is accepted.
 (def xae-t12s-ret-bad (r s)
@@ -326,9 +288,7 @@
       ((and (eq ts 'vn) (equal (at s 1) (at r 1)) (not (equal (at s 3) (at r 3))))
        (cat "expected " (xae-t12s-disp r) ", got " (xae-t12s-disp s)))
       (t nil))))
-
 ;;; Function signatures
-
 ;; True when a parameter list is not a fixed positional list (an `&rest`-style marker or a dotted tail), so
 ;; positional argument checks are skipped for it.
 (def xae-t12s-variadic-p (ps) -> bool
@@ -337,7 +297,6 @@
     ((not (pairp ps)) t)
     ((and (symbolp (car ps)) (not (null (car ps))) (fx> (len (str (car ps))) 0) (fx= (byte (str (car ps)) 0) 38)) t)
     (t (xae-t12s-variadic-p (cdr ps)))))
-
 ;; Static types of a parameter list's annotations in positional order (nil for an untyped parameter).
 (def xae-t12s-param-stys (ps smap tpset acc)
   (if (not (pairp ps))
@@ -345,23 +304,19 @@
     (let ((p (car ps)))
       (xae-t12s-param-stys (cdr ps) smap tpset
         (cons (if (and (pairp p) (pairp (cdr p))) (xae-t12s-decl-sty (cadr p) smap tpset) nil) acc)))))
-
 ;; Declared return annotation following `->` at the head of a definition tail, or nil.
 (def xae-t12s-ret-texpr (rest)
   (if (and (pairp rest) (equal (xae-t12s-nm (car rest)) "->") (pairp (cdr rest))) (cadr rest) nil))
-
 ;; Static type of a declared return annotation. The evaluator reads a 2-element `(T pred)` whose second element
 ;; is a predicate (it mentions `result` or has a predicate head) as a return contract, not a type application,
 ;; so such an annotation is left unknown here; nil when absent.
 (def xae-t12s-ret-sty (rt smap tpset)
   (if (or (null rt) (xae-t12s-ret-contract-p rt)) nil (xae-t12s-decl-sty rt smap tpset)))
-
 ;; True for a 2-element return annotation the evaluator reads as a `(T pred)` return contract.
 (def xae-t12s-ret-contract-p (rt) -> bool
   (and (pairp rt) (fx= (xae-proper-list-len-loop rt 0) 2)
        (or (equal (xae-t12s-nm (cadr rt)) "result")
            (and (pairp (cadr rt)) (or (xae-ret-mentions-result-p (cadr rt)) (xae-ret-pred-head-p (cadr rt)))))))
-
 ;; Signature record #(tpset param-types return-type arity raw-param-annotations) of one top-level definition, or
 ;; `dup` for a definition whose parameter list is not positional.
 (def xae-t12s-sig (f smap)
@@ -375,11 +330,9 @@
            (xae-t12s-ret-sty rt smap tpset)
            (xae-proper-list-len-loop ps 0)
            (xae-t12-raw-param-tys ps nil)))))
-
 ;; True for the four function definition heads.
 (def xae-t12s-def-head-p (hn) -> bool
   (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
-
 ;; Name a definition form binds, or nil when its header is malformed.
 (def xae-t12s-def-name (f)
   (if (and (pairp (cdr f)) (pairp (cddr f)))
@@ -389,7 +342,6 @@
         ((pairp h) (xae-t12s-nm (car h)))
         (t nil)))
     nil))
-
 ;; Counts every definition name anywhere in the program (nested bodies, `impl` blocks and data included), so a
 ;; name bound more than once is never checked against one of its signatures.
 (def xae-t12s-count-defs (stk acc)
@@ -405,7 +357,6 @@
         ((and (equal (xae-t12s-hd x) "data") (pairp (cdr x)))
          (xae-t12s-count-defs rem (xae-t12s-count-variants (cddr x) acc)))
         (t (xae-t12s-count-defs (cons (car x) (cons (cdr x) rem)) acc))))))
-
 ;; Counts the constructor name of every variant of a `data` form like a definition, so a struct constructor
 ;; signature never stands in for a same-named ADT constructor.
 (def xae-t12s-count-variants (vs acc)
@@ -413,7 +364,6 @@
     acc
     (let ((nm (if (pairp (car vs)) (xae-t12s-nm (car (car vs))) (xae-t12s-nm (car vs)))))
       (xae-t12s-count-variants (cdr vs) (if (null nm) acc (put acc nm (fx+ 1 (get-or acc nm 0))))))))
-
 ;; Collects the signature of every top-level definition (inside `progn`, `module` and `__xa_mod_top` wrappers).
 (def xae-t12s-collect (forms smap counts acc)
   (if (not (pairp forms))
@@ -430,9 +380,7 @@
            (xae-t12s-collect (cdr forms) smap counts
              (put acc nm (if (fx> (get-or counts nm 0) 1) 'dup (xae-t12s-sig f smap))))))
         (t (xae-t12s-collect (cdr forms) smap counts acc))))))
-
 ;;; Expression typing
-
 ;; Context record: #(enclosing-function-name-or-nil tpset fsigs smap def-counts effmap). A nil name (top-level code) disables checks.
 (def xae-t12s-cx-fn (cx) (at cx 0))
 ;; Header type parameters in scope.
@@ -445,18 +393,15 @@
 (def xae-t12s-cx-counts (cx) (at cx 4))
 ;; Top-level function name -> lower bound on the effects its body performs (`xa_eval_t12e.aln`).
 (def xae-t12s-cx-effmap (cx) (at cx 5))
-
 ;; Usable signature of an unshadowed call head with `argc` arguments, or nil.
 (def xae-t12s-call-sig (hn args env cx)
   (if (has env hn)
     nil
     (let ((sig (get (xae-t12s-cx-sigs cx) hn)))
       (if (and (vecp sig) (fx= (at sig 3) (xae-proper-list-len-loop args 0))) sig nil))))
-
 ;; True when an unshadowed builtin head is in effect: no local binding and no user definition of that name.
 (def xae-t12s-bi-p (hn env cx) -> bool
   (and (not (has env hn)) (not (has (xae-t12s-cx-sigs cx) hn))))
-
 ;; Element count of a literal list argument (`nil`, `'(...)`, an unshadowed `(list ...)`), mirroring the
 ;; compiler's `xa-gtyp-lit-list-len`, or nil.
 (def xae-t12s-lit-list-len (x env cx)
@@ -472,21 +417,18 @@
     ((and (equal (xae-t12s-hd x) "list") (xae-case-proper-p x) (xae-t12s-bi-p "list" env cx))
      (xae-proper-list-len-loop (cdr x) 0))
     (t nil)))
-
 ;; Packed kind constructed by a 1-argument `<kind>-from-list`, or nil.
 (def xae-t12s-fromlist-kind ((hn str))
   (let ((n (len hn)))
     (if (and (fx> n 10) (equal (sub hn (fx- n 10) n) "-from-list") (xae-typed-vec-head-p (sub hn 0 (fx- n 10))))
       (sub hn 0 (fx- n 10))
       nil)))
-
 ;; Packed kind constructed by a 2-argument `<kind>-make`, or nil.
 (def xae-t12s-make-kind ((hn str))
   (let ((n (len hn)))
     (if (and (fx> n 5) (equal (sub hn (fx- n 5) n) "-make") (xae-typed-vec-head-p (sub hn 0 (fx- n 5))))
       (sub hn 0 (fx- n 5))
       nil)))
-
 ;; Packed kind of a length-preserving elementwise builtin, whose result has its first argument's length.
 (def xae-t12s-keeplen-kind ((hn str))
   (cond
@@ -494,7 +436,6 @@
     ((or (equal hn "f32-vec-add") (equal hn "f32-vec-scale")) "f32-vec")
     ((equal hn "i32-vec-add") "i32-vec")
     (t nil)))
-
 ;; Type of a packed-vector builtin result: a literal length infers `(kind N)`, a non-literal one the unindexed
 ;; kind, and an elementwise op keeps its first argument's length; nil for every other call.
 (def xae-t12s-packed-sty (hn args env cx)
@@ -516,7 +457,6 @@
        (let ((s0 (xae-t12s-sty (car args) env cx)))
          (if (and (eq (xae-t12s-tag s0) 'vn) (equal (at s0 1) kk)) (vec 'vn kk nil (at s0 3)) nil)))
       (t nil))))
-
 ;; Flexible length bindings a call establishes, ignoring mismatches (the walker reports those).
 (def xae-t12s-call-binds (pstys args env cx binds)
   (if (or (not (pairp pstys)) (not (pairp args)))
@@ -526,7 +466,6 @@
         (bind (_err b2) (xae-t12s-vn-arg p (xae-t12s-sty (car args) env cx) binds)
           (xae-t12s-call-binds (cdr pstys) (cdr args) env cx b2))
         (xae-t12s-call-binds (cdr pstys) (cdr args) env cx binds)))))
-
 ;; Result type of a call to a user definition: its declared return type, with a returned length parameter
 ;; resolved through the call's bindings; a type that still mentions a parameter is unknown, and so is a declared
 ;; `any` result (the compiler types such a call from the definition's body, not as gradual `any`).
@@ -539,7 +478,6 @@
        (let ((l (get (xae-t12s-call-binds (at sig 1) args env cx (map)) (at r 3))))
          (if (null l) nil (vec 'vn (at r 1) (at r 2) l))))
       (t nil))))
-
 ;; Common element type of a homogeneous `(list ...)` literal, or nil when any element differs or is unknown: the
 ;; compiler keeps a heterogeneous literal's element types positionally, so `car` of one is its FIRST element's
 ;; type, never a join of all of them.
@@ -548,11 +486,9 @@
     ((not (pairp xs)) acc)
     ((equal acc (xae-t12s-sty (car xs) env cx)) (xae-t12s-join-all (cdr xs) env cx acc))
     (t nil)))
-
 ;; Last element of a non-empty proper list.
 (def xae-t12s-last (xs)
   (if (pairp (cdr xs)) (xae-t12s-last (cdr xs)) (car xs)))
-
 ;; Static type of a compound expression with an unshadowed symbol head.
 (def xae-t12s-sty-form ((hn str) args env cx)
   (let ((sig (xae-t12s-call-sig hn args env cx)))
@@ -580,13 +516,11 @@
       (t
        (let ((c (xae-t12e-ctor-sty hn args env cx)))
          (if (null c) (xae-t12s-packed-sty hn args env cx) c))))))
-
 ;; True for a `cond` test that always holds: an unshadowed `t` or `else`, or a number or string literal.
 (def xae-t12s-uncond-p (c env) -> bool
   (or (numberp c) (stringp c)
       (and (or (eq c t) (equal (xae-t12s-nm c) "t") (equal (xae-t12s-nm c) "else"))
            (not (has env (xae-t12s-nm c))))))
-
 ;; Join of the returned arms of a `cond` up to its first unconditional clause, narrowing each arm by its test and
 ;; later arms by the negation of earlier ones; unknown when no unconditional clause ends it (the value may be nil).
 (def xae-t12s-cond-sty (cls env cx acc)
@@ -601,7 +535,6 @@
          ((null j) nil)
          ((xae-t12s-uncond-p (car cl) env) j)
          (t (xae-t12s-cond-sty (cdr cls) (xae-t12s-narrow (car cl) nil env cx) cx j)))))))
-
 ;; Static type of an expression under scope `env` (lowercase name -> type or nil), or nil when unknown.
 (def xae-t12s-sty (e env cx)
   (cond
@@ -616,9 +549,7 @@
     (t
      (let ((hn (xae-t12s-hd e)))
        (if (or (null hn) (has env hn)) nil (xae-t12s-sty-form hn (cdr e) env cx))))))
-
 ;;; Flow-sensitive narrowing
-
 ;; Forgets the static type of every scoped name an expression mentions (names it never binds are left alone),
 ;; the conservative fallback for a test this audit does not model: the compiler may narrow those names there.
 (def xae-t12s-drop-mentioned (stk env)
@@ -633,17 +564,14 @@
         ((pairp x) (xae-t12s-drop-mentioned (cons (car x) (cons (cdr x) rem)) env))
         ((vecp x) (xae-t12s-drop-mentioned (append (xae-vec-to-list x 0 (len x) nil) rem) env))
         (t (xae-t12s-drop-mentioned rem env))))))
-
 ;; Marks a scope as possibly unreachable: the compiler may prove a branch dead (its narrowed local becomes the
 ;; bottom type) and then accepts anything there, so every check under a marked scope is skipped. The key is a
 ;; string no source symbol can spell.
 (def xae-t12s-dead (env)
   (put env " dead" t))
-
 ;; True when a scope is marked possibly unreachable.
 (def xae-t12s-dead-p (env) -> bool
   (has env " dead"))
-
 ;; True when an expression mentions any name bound in the local scope (a parameter or binder of any type).
 (def xae-t12s-mentions-local-p (stk env) -> bool
   (if (or (not (pairp stk)) (fx= (len env) 0))
@@ -655,7 +583,6 @@
         ((pairp x) (xae-t12s-mentions-local-p (cons (car x) (cons (cdr x) rem)) env))
         ((vecp x) (xae-t12s-mentions-local-p (append (xae-vec-to-list x 0 (len x) nil) rem) env))
         (t (xae-t12s-mentions-local-p rem env))))))
-
 ;; Narrowing of a local through `(eq x 's)` / `(equal x 's)`, mirroring the compiler's `xa-sym-narrow-eq`: the
 ;; true branch keeps only `'s`, the false branch drops it from a closed set, and a plain `sym` becomes `'s` on the
 ;; true branch only. A branch the test proves unreachable is marked dead, as is either branch of a test on a local
@@ -679,26 +606,21 @@
             (let ((rest (xae-t12-drop-mem nm (at ty 1) nil)))
               (if (null rest) (xae-t12s-dead env) (put env k (vec 'syms rest)))))
            (t (put env k nil))))))))
-
 ;; Comparison builtins: their result says nothing about any argument's type, so the compiler never narrows on them.
 (def xae-t12s-cmp-head-p ((hn str)) -> bool
   (or (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=") (equal hn "=")
       (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=") (equal hn "fx=")
       (equal hn "f64<") (equal hn "f64>") (equal hn "f64<=") (equal hn "f64>=") (equal hn "f64=")))
-
 ;; True for a test the compiler cannot narrow on: a comparison, or a call to a local or user-defined function
 ;; (only builtin type predicates, `null`, equality and generated struct/ADT predicates narrow).
 (def xae-t12s-inert-test-p ((hn str) env cx) -> bool
   (or (has env hn) (has (xae-t12s-cx-sigs cx) hn) (xae-t12s-cmp-head-p hn)))
-
 ;; Collect the proper prefix of `cs` in reverse order into `acc` without crashing on improper lists.
 (def- xae-t12s-rev-prefix (cs acc)
   (if (not (pairp cs)) acc (xae-t12s-rev-prefix (cdr cs) (cons (car cs) acc))))
-
 ;; Push reversed operand list `rcs` onto `stk` tagged with polarity `pol`.
 (def- xae-t12s-push-pol (rcs (pol bool) stk)
   (if (null rcs) stk (xae-t12s-push-pol (cdr rcs) pol (cons (cons (car rcs) pol) stk))))
-
 ;; Explicit-stack worker narrowing a branch scope across `eq`/`equal`, `not`, `and`, `or`, and inert/constant tests.
 (def- xae-t12s-narrow-work (stk env cx)
   (if (or (null stk) (xae-t12s-dead-p env))
@@ -725,16 +647,13 @@
          (xae-t12s-narrow-work (xae-t12s-push-pol (xae-t12s-rev-prefix (cdr c) nil) nil rest) env cx))
         ((xae-t12s-mentions-local-p (list c) env) (xae-t12s-narrow-work rest (xae-t12s-dead env) cx))
         (t (xae-t12s-narrow-work rest env cx))))))
-
 ;; Scope of one branch of a test. `eq`/`equal` against a quoted symbol, `not`, a conjunction on its true branch
 ;; and a disjunction on its false branch are modeled; an inert test forgets the names it mentions; any other test
 ;; (a type predicate, `null`, a struct predicate, ...) that mentions a local may prove the branch dead, so the
 ;; branch is marked dead. A constant test marks its never-taken branch dead.
 (def xae-t12s-narrow (c (pol bool) env cx)
   (if (xae-t12s-dead-p env) env (xae-t12s-narrow-work (list (cons c pol)) env cx)))
-
 ;;; Scopes
-
 ;; Binds one parameter or typed binder: a bare name is unknown, `(x T ...)` takes its declared type.
 (def xae-t12s-bind-param (p env cx)
   (cond
@@ -742,13 +661,11 @@
     ((and (pairp p) (xae-t12s-nm (car p)) (pairp (cdr p)))
      (put env (xae-t12s-nm (car p)) (xae-t12s-decl-sty (cadr p) (xae-t12s-cx-smap cx) (xae-t12s-cx-tps cx))))
     (t env)))
-
 ;; Scope of a definition's parameters: as `xae-t12s-bind-params`, except that a parameter of a positional parameter
 ;; list that is untyped or declared `any` is gradual `any` (the compiler types it so; a `let` binder or a return
 ;; annotated `any` keeps its initializer's type instead), which the effect-claim checks rely on.
 (def xae-t12s-bind-def-params (ps env cx)
   (if (xae-t12s-variadic-p ps) (xae-t12s-bind-params ps env cx) (xae-t12s-bind-def-loop ps env cx)))
-
 ;; Worker of `xae-t12s-bind-def-params`.
 (def xae-t12s-bind-def-loop (ps env cx)
   (cond
@@ -758,13 +675,11 @@
           (equal (xae-t12s-nm (xae-t12s-resolve (cadr (car ps)) (xae-t12s-cx-smap cx) (xae-t12s-cx-tps cx) 32)) "any"))
      (xae-t12s-bind-def-loop (cdr ps) (put env (xae-t12s-nm (car (car ps))) (vec 'any)) cx))
     (t (xae-t12s-bind-def-loop (cdr ps) (xae-t12s-bind-param (car ps) env cx) cx))))
-
 ;; Extends a scope with every entry of a parameter or binder list.
 (def xae-t12s-bind-params (ps env cx)
   (if (not (pairp ps))
     env
     (xae-t12s-bind-params (cdr ps) (xae-t12s-bind-param (car ps) env cx) cx)))
-
 ;; Type one `let` / `let*` binding gives its name: the declared type when annotated, else the initializer's
 ;; inferred type (the compiler infers an unannotated `let` binder from its initializer).
 (def xae-t12s-bnd-ty (b ienv cx)
@@ -774,18 +689,15 @@
        (if (pairp (cdr lhs)) (xae-t12s-decl-sty (cadr lhs) (xae-t12s-cx-smap cx) (xae-t12s-cx-tps cx)) nil))
       ((pairp (cdr b)) (xae-t12s-sty (cadr b) ienv cx))
       (t nil))))
-
 ;; Name a `let` binding introduces, or nil.
 (def xae-t12s-bnd-name (b)
   (cond
     ((not (pairp b)) (xae-t12s-nm b))
     ((pairp (car b)) (xae-t12s-nm (car (car b))))
     (t (xae-t12s-nm (car b)))))
-
 ;; Scope after a `let` (parallel: initializers see `env0`) or `let*` (sequential) binding list.
 (def xae-t12s-let-env (hn bnds env cx)
   (xae-t12s-let-env-loop (equal hn "let*") bnds env env cx))
-
 ;; Accumulates `let` / `let*` bindings into `env`, typing each initializer in `env0` or the growing scope.
 (def xae-t12s-let-env-loop ((seq bool) bnds env0 env cx)
   (if (not (pairp bnds))
@@ -795,7 +707,6 @@
       (xae-t12s-let-env-loop seq (cdr bnds) env0
         (if (null nm) env (put env nm (if (pairp b) (xae-t12s-bnd-ty b (if seq env env0) cx) nil)))
         cx))))
-
 ;; Binds every symbol of a `match` pattern as an unknown local, so a pattern variable never resolves to an outer
 ;; binding or a top-level definition of the same name.
 (def xae-t12s-bind-all-syms (stk env)
@@ -808,13 +719,10 @@
         ((pairp x) (xae-t12s-bind-all-syms (cons (car x) (cons (cdr x) rem)) env))
         ((vecp x) (xae-t12s-bind-all-syms (append (xae-vec-to-list x 0 (len x) nil) rem) env))
         (t (xae-t12s-bind-all-syms rem env))))))
-
 ;;; Checks
-
 ;; Raises the compiler's `Type error in <fn>: <what>` diagnostic.
 (def xae-t12s-fail (cx (what str))
   (xae-raise (cat "Type error in " (xae-t12s-cx-fn cx) ": " what)))
-
 ;; Checks each argument of a call to a user definition against its parameter's singleton or length-indexed
 ;; type, threading the call's flexible length bindings left to right, and against its effect claims.
 (def xae-t12s-chk-args (callee pstys ptes tps args env cx binds)
@@ -842,7 +750,6 @@
          (progn
            (xae-t12e-chk-arg callee (if (pairp ptes) (car ptes) nil) tps s cx)
            (xae-t12s-chk-args callee (cdr pstys) (if (pairp ptes) (cdr ptes) nil) tps (cdr args) env cx binds)))))))
-
 ;; Checks `(send p msg)` on a typed actor handle: the protocol of `(pid T)` is invariant, so a message outside
 ;; a singleton protocol is refused wherever the handle came from.
 (def xae-t12s-chk-send (args env cx)
@@ -853,7 +760,6 @@
           t
           (xae-t12s-fail cx (cat "argument to send expected " (xae-t12s-disp (at ps 1)) ", got " bad))))
       t)))
-
 ;; Checks one call inside a definition body (top-level code is left to evaluation).
 (def xae-t12s-chk-call ((hn str) args env cx)
   (if (or (null (xae-t12s-cx-fn cx)) (xae-t12s-dead-p env))
@@ -868,7 +774,6 @@
         ((and (equal hn "apply") (xae-t12s-bi-p hn env cx) (pairp args) (pairp (cdr args)))
          (xae-t12e-chk-apply (car args) (cdr args) env cx))
         (t t)))))
-
 ;; Checks a typed `let` / `let*` binder against its initializer: a closed singleton set, and the effect claims.
 (def xae-t12s-chk-bnd (b ienv cx)
   (if (and (not (null (xae-t12s-cx-fn cx))) (not (xae-t12s-dead-p ienv)) (pairp b) (pairp (car b)) (pairp (cdr (car b))) (pairp (cdr b)))
@@ -881,7 +786,6 @@
         ((not (null ebad)) (xae-t12s-fail cx (cat "let binding " ebad)))
         (t t)))
     t))
-
 ;; Checks every returned arm of a definition body against its declared return type, descending through `if`,
 ;; `cond`, `progn`, `let` and `let*` tails with the same narrowing the walker applies.
 (def xae-t12s-chk-tail (e env cx r)
@@ -901,7 +805,6 @@
          t))
       ((equal hn "cond") (xae-t12s-chk-cond-tails (cdr e) env cx r))
       (t (xae-t12s-chk-ret-one e env cx r)))))
-
 ;; Checks the returned arm of each `cond` clause, narrowing later clauses by the negation of earlier tests.
 (def xae-t12s-chk-cond-tails (cls env cx r)
   (if (not (pairp cls))
@@ -912,7 +815,6 @@
           (xae-t12s-chk-tail (xae-t12s-last (cdr cl)) (xae-t12s-narrow (car cl) t env cx) cx r)
           (xae-t12s-chk-cond-tails (cdr cls) (xae-t12s-narrow (car cl) nil env cx) cx r))
         (xae-t12s-chk-cond-tails (cdr cls) (if (pairp cl) (xae-t12s-narrow (car cl) nil env cx) env) cx r)))))
-
 ;; Checks one returned expression against the declared return record #(type annotation).
 (def xae-t12s-chk-ret-one (e env cx r)
   (if (xae-t12s-dead-p env)
@@ -924,9 +826,7 @@
         ((not (null bad)) (xae-t12s-fail cx (cat "return " bad)))
         ((not (null ebad)) (xae-t12s-fail cx (cat "return " ebad)))
         (t t)))))
-
 ;;; Signature role check
-
 ;; Parses a length-indexed vector type `(vec T L)` / `(!vec T L)` / `(f64-vec L)` into #(kind elem len), mirroring
 ;; the compiler's `xa-vecn-parse` (the length still unvalidated), or nil.
 (def xae-t12s-vecn-parse (typ)
@@ -940,15 +840,12 @@
         ((and (equal kind "vec") (fx= n 2) (xae-t12s-len-arg-p (cadr args))) (vec kind (car args) (cadr args)))
         ((and (xae-typed-vec-head-p kind) (fx= n 1) (xae-t12s-len-arg-p (car args))) (vec kind nil (car args)))
         (t nil)))))
-
 ;; True for an integer literal, a plausible length parameter name, or a compound length form.
 (def xae-t12s-len-arg-p (x) -> bool
   (or (pairp x) (and (numberp x) (not (f64p x))) (xae-t12-len-sym-p x)))
-
 ;; Pushes a list of type arguments onto the role-scan worklist, all in value-type position.
 (def xae-t12s-roles-push-args (xs rem)
   (if (not (pairp xs)) rem (xae-t12s-roles-push-args (cdr xs) (cons (cons (car xs) nil) rem))))
-
 ;; Pushes the value type of each `(key T)` field of a record type (an `&open` row variable plays neither role).
 (def xae-t12s-rec-roles-push (items rem)
   (cond
@@ -957,7 +854,6 @@
     ((and (pairp (car items)) (xae-case-proper-p (car items)) (pairp (cdr (car items))))
      (xae-t12s-rec-roles-push (cdr items) (cons (cons (xae-t12s-last (car items)) nil) rem)))
     (t (xae-t12s-rec-roles-push (cdr items) rem))))
-
 ;; Pushes the type arguments of one type expression, tagging a vector length slot, mirroring the compiler's
 ;; `xa-vecn-roles-push`: a `(fn ...)` parameter list is a list of types, not a constructor application.
 (def xae-t12s-roles-push (typ rem)
@@ -974,7 +870,6 @@
        (xae-t12s-roles-push-args (cadr typ) (xae-t12s-roles-push-args (cddr typ) rem)))
       ((symbolp (car typ)) (xae-t12s-roles-push-args (cdr typ) rem))
       (t (xae-t12s-roles-push-args typ rem)))))
-
 ;; Worklist walk collecting the header parameters used as vector lengths (in discovery order) and as value
 ;; types; returns (values lens vals).
 (def xae-t12s-roles-loop (stk tpset lens vals)
@@ -995,7 +890,6 @@
              (xae-t12s-roles-loop rem tpset lens vals))))
         ((and (pairp typ) (xae-case-proper-p typ)) (xae-t12s-roles-loop (xae-t12s-roles-push typ rem) tpset lens vals))
         (t (xae-t12s-roles-loop rem tpset lens vals))))))
-
 ;; Signature type annotations in role-scan form: every typed parameter, then every `-> T` in the definition tail.
 (def xae-t12s-sig-types (ps rest acc)
   (cond
@@ -1008,7 +902,6 @@
     ((and (equal (xae-t12s-nm (car rest)) "->") (pairp (cdr rest)))
      (xae-t12s-sig-types nil (cddr rest) (cons (cons (cadr rest) nil) acc)))
     (t (xae-t12s-sig-types nil (cdr rest) acc))))
-
 ;; Rejects a generic header that uses one parameter as BOTH a vector length and a value type, mirroring the
 ;; compiler's `xa-vecn-chk-sig-roles`: no instantiation could satisfy both roles.
 (def xae-t12s-chk-roles ((fname str) tpset ps rest)
@@ -1020,9 +913,7 @@
           t
           (xae-raise (cat "Type error in " fname ": parameter " bad
                           " is used both as a vector length and as a value type; use two separate parameters")))))))
-
 ;;; The walker
-
 ;; Walks a list of expressions.
 (def xae-t12s-walk-list (xs env cx)
   (if (not (pairp xs))
@@ -1030,11 +921,9 @@
     (progn
       (xae-t12s-walk (car xs) env cx)
       (xae-t12s-walk-list (cdr xs) env cx))))
-
 ;; Body of a definition or `lambda` tail without its leading `-> RetType` annotation.
 (def xae-t12s-body (rest)
   (if (and (pairp rest) (equal (xae-t12s-nm (car rest)) "->") (pairp (cdr rest))) (cddr rest) rest))
-
 ;; Audits one definition: the header role check, every body form under the typed-parameter scope, and the
 ;; returned arms against the declared return type. A name defined more than once is audited under a dead scope,
 ;; since only one of its bodies is the program's (the compiler checks the definition that survives).
@@ -1058,13 +947,11 @@
         (if (and (not (null rt)) (pairp body) (not (xae-t12s-ret-contract-p rt)))
           (xae-t12s-chk-tail (xae-t12s-last body) env2 cx2 (vec (xae-t12s-ret-sty rt (xae-t12s-cx-smap cx2) tpset) rt))
           t)))))
-
 ;; Audits a `lambda` body under its binders (the enclosing definition's type parameters stay in scope).
 (def xae-t12s-walk-lambda (args env cx)
   (if (not (pairp args))
     t
     (xae-t12s-walk-list (xae-t12s-body (cdr args)) (xae-t12s-bind-params (car args) env cx) cx)))
-
 ;; Walks each binding's initializer, checking typed singleton binders, in parallel or sequential scope.
 (def xae-t12s-walk-bnds (bnds (seq bool) env0 env cx)
   (if (not (pairp bnds))
@@ -1077,7 +964,6 @@
         (xae-t12s-walk-bnds (cdr bnds) seq env0
           (if seq (xae-t12s-let-env-loop t (list b) env0 env cx) env)
           cx)))))
-
 ;; Audits `let` / `let*`: initializers, then the body under the binders' declared or inferred types.
 (def xae-t12s-walk-let ((hn str) args env cx)
   (if (not (pairp args))
@@ -1085,7 +971,6 @@
     (progn
       (xae-t12s-walk-bnds (car args) (equal hn "let*") env env cx)
       (xae-t12s-walk-list (cdr args) (xae-t12s-let-env hn (car args) env cx) cx))))
-
 ;; Audits `par-let`: initializers in the outer scope, the body with only the binders' declared types.
 (def xae-t12s-walk-par-let (args env cx)
   (if (not (pairp args))
@@ -1093,13 +978,11 @@
     (progn
       (xae-t12s-walk-bnds (car args) nil env env cx)
       (xae-t12s-walk-list (cdr args) (xae-t12s-par-env (car args) env cx) cx))))
-
 ;; Scope after a `par-let` binding list: annotated binders keep their declared type, the rest are unknown.
 (def xae-t12s-par-env (bnds env cx)
   (if (not (pairp bnds))
     env
     (xae-t12s-par-env (cdr bnds) (if (pairp (car bnds)) (xae-t12s-bind-param (car (car bnds)) env cx) env) cx)))
-
 ;; Audits `bind` / `mv-let`: the producer in the outer scope, the body under the binders.
 (def xae-t12s-walk-bind (args env cx)
   (if (not (and (pairp args) (pairp (cdr args))))
@@ -1107,18 +990,15 @@
     (progn
       (xae-t12s-walk (cadr args) env cx)
       (xae-t12s-walk-list (cddr args) (xae-t12s-bind-params (car args) env cx) cx))))
-
 ;; True when `e` is an unshadowed, non-inert `and` (for `pol = t`) or `or` (for `pol = nil`) short-circuit form.
 (def- xae-t12s-sc-match-p (e (pol bool) env cx) -> bool
   (let ((hn (xae-t12s-hd e)))
     (and (not (null hn)) (equal hn (if pol "and" "or")) (not (xae-t12s-inert-test-p hn env cx)))))
-
 ;; Audits `e` and returns its `pol`-narrowed scope in one O(N) pass without re-traversing nested `and`/`or`.
 (def- xae-t12s-walk-narrow (e (pol bool) env cx)
   (if (xae-t12s-sc-match-p e pol env cx)
     (xae-t12s-walk-sc-env (cdr e) pol env cx t)
     (progn (xae-t12s-walk e env cx) (xae-t12s-narrow e pol env cx))))
-
 ;; Walks short-circuit `and`/`or` operands once, computing the final narrowed scope only when `need-env` is true.
 (def- xae-t12s-walk-sc-env (args (pol bool) env cx (need-env bool))
   (cond
@@ -1128,7 +1008,6 @@
        (xae-t12s-walk-narrow (car args) pol env cx)
        (progn (xae-t12s-walk (car args) env cx) env)))
     (t (xae-t12s-walk-sc-env (cdr args) pol (xae-t12s-walk-narrow (car args) pol env cx) cx need-env))))
-
 ;; Audits `if` with narrowing on both branches without re-traversing nested `and`/`or` tests.
 (def xae-t12s-walk-if (args env cx)
   (if (not (pairp args))
@@ -1149,7 +1028,6 @@
          (progn (xae-t12s-walk c env cx)
                 (if has-t (xae-t12s-walk (cadr args) (xae-t12s-narrow c t env cx) cx) t)
                 (if has-f (xae-t12s-walk-list (cddr args) (xae-t12s-narrow c nil env cx) cx) t)))))))
-
 ;; Audits `cond` clauses, narrowing each body by its test and later clauses by earlier tests' negation in O(N).
 (def xae-t12s-walk-cond (cls env cx)
   (if (not (pairp cls))
@@ -1173,11 +1051,9 @@
              (progn (xae-t12s-walk test env cx)
                     (if has-b (xae-t12s-walk-list (cdr cl) (xae-t12s-narrow test t env cx) cx) t)
                     (if more (xae-t12s-walk-cond (cdr cls) (xae-t12s-narrow test nil env cx) cx) t)))))))))
-
 ;; Audits short-circuit `and` / `or` operands, narrowing each by the operands before it.
 (def xae-t12s-walk-sc (args (pol bool) env cx)
   (progn (xae-t12s-walk-sc-env args pol env cx nil) t))
-
 ;; Audits `case`: arm bodies forget the scrutinee's names (the compiler may narrow them per arm).
 (def xae-t12s-walk-case (args env cx)
   (if (not (pairp args))
@@ -1185,7 +1061,6 @@
     (progn
       (xae-t12s-walk (car args) env cx)
       (xae-t12s-walk-arms (cdr args) (xae-t12s-drop-mentioned (list (car args)) env) cx nil))))
-
 ;; Walks the bodies of `case` / `match` clauses; with `pats`, each clause's pattern symbols are bound unknown.
 (def xae-t12s-walk-arms (cls env cx (pats bool))
   (if (not (pairp cls))
@@ -1195,7 +1070,6 @@
         (xae-t12s-walk-list (cdr (car cls)) (if pats (xae-t12s-bind-all-syms (list (car (car cls))) env) env) cx)
         t)
       (xae-t12s-walk-arms (cdr cls) env cx pats))))
-
 ;; Audits `match` / `recv-match`: the scrutinee, then each arm under its pattern binders. Patterns, ADT tags and
 ;; `:when` guards narrow (and may prove an arm dead, or narrow a later arm by a failed guard) in ways this audit
 ;; does not model, so the arms are walked under a scope marked dead: nested definitions keep their role check.
@@ -1207,14 +1081,12 @@
      (progn
        (xae-t12s-walk (car args) env cx)
        (xae-t12s-walk-arms (cdr args) (xae-t12s-dead env) cx t)))))
-
 ;; Forms whose operands are data, declarations or constructs this audit does not model; they are not walked.
 (def xae-t12s-opaque-p ((hn str)) -> bool
   (or (equal hn "quote") (equal hn "quasiquote") (equal hn "__xa_vec_lit") (equal hn "->>")
       (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "trait")
       (equal hn "impl") (equal hn "export") (equal hn "import") (equal hn "defmacro")
       (equal hn "extern-c") (equal hn "export-c")))
-
 ;; Dispatches one compound form with a symbol head.
 (def xae-t12s-walk-form ((hn str) args env cx)
   (cond
@@ -1235,14 +1107,12 @@
      (progn
        (xae-t12s-walk-list args env cx)
        (xae-t12s-chk-call hn args env cx)))))
-
 ;; Walks one expression for the static singleton and length checks.
 (def xae-t12s-walk (e env cx)
   (cond
     ((not (pairp e)) t)
     ((null (xae-t12s-hd e)) (xae-t12s-walk-list e env cx))
     (t (xae-t12s-walk-form (xae-t12s-hd e) (cdr e) env cx))))
-
 ;; Runs the static singleton-symbol and length-variable checks over a whole expanded program.
 (def xae-t12s-program (forms smap0)
   (let* ((counts (xae-t12s-count-defs (list forms) (map)))

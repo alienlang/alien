@@ -8,10 +8,8 @@
 ;;; value is consumed as data (comparisons, predicates, lookups keyed by quoted probes, string builders, conditions).
 ;;; Quoted SYMBOL literals in flowing positions ((list 'f1 a), ,(quote f1)) are qualified the same way; quoted lists,
 ;;; symbols computed with sym/str and arguments are never touched.
-
 ;;; ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
 ;;; whose result reaches a macro result) can become part of an expansion ----
-
 ;; fl is t when the value of the expression may reach the macro result (the default for anything the analysis does not
 ;; positively know to be consumed as data). The only constructs that stop the flow are listed in xae-mfl-consume-p
 ;; (comparisons, predicates, arithmetic, string builders), conditions of if/cond, case keys and the key/probe
@@ -2004,14 +2002,12 @@
                 (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc))))))
         (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
           (xae-mod-enforce-privs-loop (cdr forms) privmap hasauth authcounts (cons f acc)))))))
-
 ;;; ---- Expansion-site resolution of module macro output (mirrors xa-mres-* and the sandbox walker's __xam_mr in
 ;;; src/xa_comp_mod_macro.aln) ----
 ;;; When a module macro is expanded inside its own module, each free name of its output that names one of the module's
 ;;; functions becomes `<mod>/<name>`, exactly as in code written there, whatever the importing program defines:
 ;;; special-form heads, quoted data, binders and declarations stay. Hand-written code and the output of any other
 ;;; macro are never rewritten.
-
 ;; True for an XAO prelude-mangled name `__xam_p<digit>...` (xa-mod-xam-mangled-p).
 (def xae-mres-xam-mangled-p (nm)
   (and (fx>= (len nm) 8) (equal (sub nm 0 7) "__xam_p") (let ((c (at nm 7))) (and (fx>= c 48) (fx<= c 57)))))

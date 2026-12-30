@@ -1,6 +1,5 @@
 ;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/comp/traits/xa_comp_traits.aln.
 (def xae-xat-depth-cap () 16)
-
 ;; Adds the still unseen constrained generics one instance calls to the next breadth-first frontier.
 (def xae-xat-expand-one (calls seen smap acc)
   (if (not (pairp calls))
@@ -9,14 +8,12 @@
       (if (or (has seen nm) (null (get smap (sym (cat "__xat_gcons:" nm)))))
         (xae-xat-expand-one (cdr calls) seen smap acc)
         (xae-xat-expand-one (cdr calls) (put seen nm t) smap (cons nm acc))))))
-
 ;; Expands a whole frontier into the instances it newly requires.
 (def xae-xat-expand (frontier seen smap acc)
   (if (not (pairp frontier))
     (values acc seen)
     (bind (a2 s2) (xae-xat-expand-one (get smap (sym (cat "__xat_gcalls:" (car frontier)))) seen smap acc)
       (xae-xat-expand (cdr frontier) s2 smap a2))))
-
 ;; Walks the specialization chain breadth first, failing closed past the depth cap exactly as the compiler's
 ;; instantiation worklist does (an instance already queued is memoized and never deepens the chain).
 (def xae-xat-bfs (frontier (d i64) seen smap)
@@ -27,7 +24,6 @@
     (t
      (bind (nf ns) (xae-xat-expand frontier seen smap nil)
        (xae-xat-bfs nf (fx+ d 1) ns smap)))))
-
 ;; Seeds the chain walk with the instances one def requests directly, each at depth 1.
 (def xae-xat-roots (calls seen smap acc)
   (if (not (pairp calls))
@@ -36,10 +32,8 @@
       (if (or (has seen nm) (null (get smap (sym (cat "__xat_gcons:" nm)))))
         (xae-xat-roots (cdr calls) seen smap acc)
         (xae-xat-roots (cdr calls) (put seen nm t) smap (cons nm acc))))))
-
 ;; Stores one `__xat_` registry entry in the type metadata map.
 (def xae-xat-put (smap (k str) v) (put smap (sym k) v))
-
 ;; Recognizes top-level declaration and progn forms that are audited by their own handlers rather than as bare expressions.
 (def xae-xat-decl-head-p (f) -> bool
   (and (pairp f) (symbolp (car f))
@@ -49,7 +43,6 @@
              (equal hn "trait") (equal hn "impl") (equal hn "export") (equal hn "extern-c")
              (equal hn "export-c") (equal hn "defmacro") (equal hn "progn")
              (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta")))))
-
 ;; Collects optional refinement predicates from a parameter list so load-time trait audits check them too.
 (def xae-xat-param-preds (ps acc)
   (if (not (pairp ps))
@@ -57,7 +50,6 @@
     (let ((p (car ps)))
       (xae-xat-param-preds (cdr ps)
         (if (and (pairp p) (pairp (cdr p)) (pairp (cddr p))) (cons (nth 2 p) acc) acc)))))
-
 ;; Collects type-parameter names from a raw `(name a (b Trait) !e ...)` def header into a lowercase set.
 (def xae-xat-hdr-tpset-loop (xs acc)
   (if (not (pairp xs))
@@ -70,7 +62,6 @@
           ((and (pairp x) (symbolp (car x)) (not (null (car x))) (not (xae-sym-bang-p (car x))))
            (put acc (string-downcase (str (car x))) t))
           (t acc))))))
-
 ;; Prescans one top-level `def`/`def-`/`defun`/`defun-local` signature into `smap` before evaluation,
 ;; recording every user-defined function under `__xat_fn:<name>` (and `__xat_noret:<name>` when untyped)
 ;; so user defs shadowing builtins (including forward defs) never fall back to builtin return types.
@@ -98,7 +89,6 @@
                       ""))
                (s0 (xae-xat-put smap (cat "__xat_fn:" low) rty)))
           (if has-ret s0 (xae-xat-put s0 (cat "__xat_noret:" low) t)))))))
-
 ;; Prescans all top-level user definitions (unwrapping `progn` and `__xa_mod_top`) before evaluation,
 ;; matching the compiler's `xa-tr-collect-sigs` pre-pass.
 (def xae-xat-prescan-defs (forms smap)
@@ -119,7 +109,6 @@
             ((and (equal hn "__xa_mod_top") (pairp (cdr f)) (pairp (cddr f)))
              (xae-xat-prescan-defs (cdr forms) (xae-xat-prescan-defs (list (nth 2 f)) smap)))
             (t (xae-xat-prescan-defs (cdr forms) smap))))))))
-
 ;; Records the metadata both audits read (which defs are untyped, concrete return types, and the constraints,
 ;; parameters and call edges of each constrained generic) and runs static trait/generic audits over the def just added.
 (def xae-xat-register-def ((fname sym) cns params tpset (has-ret bool) rawret reqs ens decs body genv)
@@ -148,7 +137,6 @@
                    (cat "__xat_gparams:" low) params)
                  (cat "__xat_gcalls:" low) heads))))
     (if (eq s2 smap) genv (xae-genv-with-structs genv s2))))
-
 ;; Audits one top-level `def`/`defun`/`def-`/`defun-local` form during the post-load whole-program pass.
 (def xae-xat-audit-top-def (f smap)
   (if (or (not (pairp (cdr f))) (not (pairp (cddr f))) (not (pairp (cdr (cddr f)))))
@@ -182,7 +170,6 @@
         (if (not (null (get smap '__xat_any_gen)))
           (xae-xat-roots (xae-xat-heads-all body) (map) smap nil)
           t)))))
-
 ;; Audits one top-level expanded form after all traits, impls, and constrained generics are registered.
 (def xae-xat-audit-top-form (f smap)
   (if (not (and (pairp f) (symbolp (car f))))
@@ -202,7 +189,6 @@
              (equal hn "defmacro") (equal hn "__xa_mod_priv_meta") (equal hn "__xa_type_meta"))
          t)
         (t (progn (xae-xat-audit-form f (map) smap t) t))))))
-
 ;; Post-load static trait/generic audit over all top-level forms once every trait, impl, and generic is registered.
 (def xae-xat-audit-program (forms smap)
   (if (not (pairp forms))
@@ -210,13 +196,11 @@
     (progn
       (xae-xat-audit-top-form (car forms) smap)
       (xae-xat-audit-program (cdr forms) smap))))
-
 ;; Prepends the constraint check to a constrained generic's body so every call verifies its traits first.
 (def xae-tcon-wrap-body (body tspec)
   (if (null tspec)
     body
     (cons (list '__xae_b_tcon_chk (list 'quote tspec)) body)))
-
 ;; Parses recv-match clauses and optional trailing ((:after ms) body...) timeout arm.
 (def xae-parse-recv-clauses-loop (clauses seen-after pcls after-spec)
   (if (null clauses)
@@ -239,7 +223,6 @@
              (t
               (let ((sc (xae-split-match-clause cl)))
                 (xae-parse-recv-clauses-loop (cdr clauses) nil (cons sc pcls) after-spec))))))))))
-
 ;; Detects whether any recv-match arm mentions an ADT variant to apply ADT pattern rules.
 (def xae-recv-match-adt-p (pcls smap)
   (if (null pcls)
@@ -248,7 +231,6 @@
       (if (xae-is-adt-match-p (list (list pat)) smap)
         t
         (xae-recv-match-adt-p (cdr pcls) smap)))))
-
 ;; Checks all parsed recv-match clauses up front for duplicate pattern binders and asymmetric or-patterns.
 (def xae-recv-check-pcls (pcls genv is-adt)
   (if (null pcls)
@@ -257,7 +239,6 @@
       (xae-pat-check-dups npat genv (map))
       (xae-pat-check-ors npat genv)
       (xae-recv-check-pcls (cdr pcls) genv is-adt))))
-
 ;; Walks the post-guard stash `cur` against the pre-guard FIFO envelopes `sf` (which end at the peeked envelope
 ;; `menv`) by envelope identity, returning `(sk-rev tail stolen)`: survivors of the skipped prefix stay tested.
 (def xae-recv-reconcile-prefix (sf cur menv nsk)
@@ -268,14 +249,12 @@
        (xae-recv-reconcile-prefix (cdr sf) cur menv nsk)))
     ((and (pairp cur) (eq (car cur) menv)) (values nsk (cdr cur) nil))
     (t (values nsk cur t))))
-
 ;; Reconciles the post-guard host stash against the installed `saved` envelope list (O(1) when untouched), so
 ;; duplicate `eq`/`equal` messages are never confused across nested receives, rebuilds or unwinds.
 (def xae-recv-reconcile (post saved menv sk-rev q)
   (if (eq post saved)
     (values sk-rev q nil)
     (xae-recv-reconcile-prefix saved post menv nil)))
-
 ;; Tries recv-match arms and their :when guards against one message (envelope `menv`) using unboxed depth `d`,
 ;; preserving the host TLS[65480] FIFO envelope stash across guard unwinds and threading genv updates.
 (def xae-recv-match-first-arm-d (pcls msg menv lenv genv is-adt sk-rev q q0ok (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -307,7 +286,6 @@
                          (gv (values (cons alenv body) ng nsk nq stolen nq0ok))
                          (stolen (values nil ng nsk nq t nq0ok))
                          (t (xae-recv-match-first-arm-d (cdr pcls) msg menv lenv ng is-adt nsk nq nq0ok d)))))))))))))))
-
 ;; Scans host TLS[65480] stashed envelopes, then newly arriving mailbox messages (enveloped on arrival), with depth
 ;; `d`, reusing the untouched incoming stash list on MPSC matches and keeping FIFO order across guard unwinds.
 (def xae-recv-match-loop-d (pcls is-adt deadline q sk-rev q0st has-after abody lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -342,7 +320,6 @@
                   (if (null (cdr hit)) (values nil ng2) (xae-eval-seq-d (cdr hit) (car hit) ng2 d)))
                 (let ((nq0st (if (null q0ok) q0st (cons q0 nil))))
                   (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons menv nsk)) nq0st has-after abody lenv ng2 d))))))))))
-
 ;; Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
 ;; preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 (def xae-eval-recv-match-d (clauses lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -367,7 +344,6 @@
              (abody (if has-after (cdr aspec) nil))
              (q (__xa_recv_stash_take)))
         (xae-recv-match-loop-d pcls is-adt deadline q nil (cons q t) has-after abody lenv ng1 d)))))
-
 ;; Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases.
 (def xae-mtp-shielded-bi-p ((nm str)) -> bool
   (and (fx< (string-find nm "|" 0) 0)
@@ -375,7 +351,6 @@
                "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-spawn-pgrp|proc-kill-pgrp|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-wall-seconds|sys-stat|sys-readdir|sys-lstat|sys-eaccess-x|sys-eaccess-x-status|sys-readlink|sys-getcwd|sys-getenv|sys-mkdir|sys-rename|sys-rename-noreplace|sys-rename-exchange|sys-unlink|sys-readdir-result|fd-fstat|fd-fstatat|fd-openat|fd-unlinkat|fd-fsync|fd-fchmod|fd-readdir|fd-mkdirat|fd-renameat2|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|"
                (cat "|" (cat nm "|")) 0)
              0)))
-
 ;; Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias.
 (def xae-shielded-bi-alias-name ((s str))
   (if (and (fx> (len s) 7) (fx= (at s 0) 95) (fx= (at s 1) 95))
@@ -385,7 +360,6 @@
           (if (xae-mtp-shielded-bi-p bn) bn nil))
         nil))
     nil))
-
 ;; Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 (def- xae-eval-call-slow (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let* ((s (str hd))
@@ -398,11 +372,9 @@
         (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
           (xae-dispatch-builtin-d (sym bn) arg-vals ng1 d)))
       (xae-call-fn-direct-d (xae-env-lookup hd lenv genv) args lenv genv d))))
-
 ;; Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
 (defmacro xae-hot-unshadowed-p (genv)
   `(fx= (at ,genv 16) 0))
-
 ;; Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
 (defmacro xae-hot-unary (ctx arg expr)
   (let ((args (nth 1 ctx)) (lenv (nth 2 ctx)) (genv (nth 3 ctx)) (depth (nth 4 ctx)))
@@ -410,21 +382,18 @@
        (bind (,arg ng#) (xae-eval-nt-d (car ,args) ,lenv ,genv ,depth)
          (values ,expr ng#))
        (xae-eval-call-slow ,@ctx))))
-
 ;; Binds two operands after shape validation, preserving operand order and the resulting environment.
 (defmacro xae-bind-evaluated-pair (ctx names body)
   (let ((args (nth 1 ctx)) (lenv (nth 2 ctx)) (genv (nth 3 ctx)) (depth (nth 4 ctx)))
     `(bind (,(car names) ng#) (xae-eval-nt-d (car ,args) ,lenv ,genv ,depth)
        (bind (,(cadr names) ,(nth 2 names)) (xae-eval-nt-d (cadr ,args) ,lenv ng# ,depth)
          ,body))))
-
 ;; Chooses direct evaluation only for an unshadowed builtin with exactly two operands.
 (defmacro xae-hot-binary (ctx names body)
   (let ((args (nth 1 ctx)) (genv (nth 3 ctx)))
     `(if (and (pairp ,args) (pairp (cdr ,args)) (null (cddr ,args)) (fx= (at ,genv 16) 0))
        (xae-bind-evaluated-pair ,ctx ,names ,body)
        (xae-eval-call-slow ,@ctx))))
-
 ;; Keeps native numeric fast paths specialized and falls back to the original handler for type errors.
 (defmacro xae-hot-binop (ctx op kind fallback)
   (let* ((a `lhs#)
@@ -439,17 +408,14 @@
        (if ,guard
          (values (,op ,a ,b) ,g)
          (values (,fallback (list ,a ,b) ,g) ,g)))))
-
 ;; Recognizes an explicit return annotation without consuming or normalizing its syntax.
 (def- xae-return-arrow-p (forms) -> bool
   (and (pairp forms) (symbolp (car forms)) (equal (string-downcase (str (car forms))) "->")))
-
 ;; Reads the type after an arrow while preserving the caller's missing-body diagnostic.
 (def- xae-return-type-with-body (forms (who str))
   (if (and (pairp (cdr forms)) (pairp (cddr forms)))
     (cadr forms)
     (xae-raise (cat who " -> requires return type and body"))))
-
 ;; Builds a closure from a lambda, validating its parameter and return annotations in the lexical type scope.
 (def- xae-eval-lambda-form (args lenv genv)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
@@ -472,7 +438,6 @@
            (ptypes (xae-opt-pts (xae-params-ptypes (car args) tpset smap)))
            (rt (if has-ret (xae-lam-ret-marker (car rr) tpset smap) nil)))
       (values (xae-make-lam-clo params body lenv genv ptypes rt rest-idx) genv))))
-
 ;; Defines a global function with its validated signature, contracts, and trait constraints.
 (def- xae-eval-def-form (args lenv genv)
   (if (or (not (pairp args))
@@ -531,19 +496,16 @@
            (ng0 (xae-env-define-global fname clo genv))
            (ng (xae-xat-register-def fname cns (cadr args) tpset has-ret (car rpair) reqs ens decs body ng0)))
       (values fname ng))))
-
 ;; Recognizes a plain untyped let binding with exactly one initializer.
 (defmacro xae-simple-let-binding-p (binding)
   `(let ((b# ,binding))
      (and (pairp b#) (symbolp (car b#)) (pairp (cdr b#)) (null (cddr b#)))))
-
 ;; Read a string byte directly when eligible; otherwise keep the builtin diagnostics.
 (def- xae-eval-hot-byte-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-hot-binary (hd args lenv genv d) (a b ng)
     (if (and (stringp a) (numberp b) (>= b 0) (< b (len a)))
       (values (byte a b) ng)
       (values (xae-b-byte (list a b) ng) ng))))
-
 ;; Evaluate only the selected if branch, preserving its tail position.
 (def- xae-eval-if-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (pairp args))
@@ -555,7 +517,6 @@
         (xae-eval-raw-d (cadr args) lenv ng1 d)
         (let ((rest2 (cddr args)))
           (if (pairp rest2) (xae-eval-raw-d (car rest2) lenv ng1 d) (values nil ng1)))))))
-
 ;; Fast-path unshadowed two- and three-argument addition in evaluation order.
 (def- xae-eval-hot-add-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (pairp (cdr args)) (xae-hot-unshadowed-p genv))
@@ -574,21 +535,18 @@
                (values (xae-b-add (list a b c) ng3) ng3)))))
         (t (xae-eval-call-slow hd args lenv genv d))))
     (xae-eval-call-slow hd args lenv genv d)))
-
 ;; Fast-path numeric modulo without bypassing type or zero-divisor errors.
 (def- xae-eval-hot-mod-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-hot-binary (hd args lenv genv d) (a b ng)
     (if (and (numberp a) (numberp b) (not (= b 0)))
       (values (mod a b) ng)
       (values (xae-b-mod (list a b) ng) ng))))
-
 ;; Walk a list directly for eligible fixnum indices, retaining the general fallback.
 (def- xae-eval-hot-nth-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-hot-binary (hd args lenv genv d) (idx lst ng)
     (if (and (numberp idx) (xae-fix61p idx))
       (values (if (fx< idx 0) nil (xae-nth-walk idx lst)) ng)
       (values (xae-b-nth (list idx lst) ng) ng))))
-
 ;; Compare common scalar values directly and respect the current map representation.
 (def- xae-eval-hot-equal-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-hot-binary (hd args lenv genv d) (a b ng)
@@ -596,14 +554,12 @@
       ((and (numberp a) (numberp b)) (values (= a b) ng))
       ((and (eq a b) (or (null a) (symbolp a) (stringp a))) (values t ng))
       (t (values (xae-equal-mode a b (xae-genv-plain-maps-p ng)) ng)))))
-
 ;; Use the plain-map lookup fast path only for eligible maps and environments.
 (def- xae-eval-hot-map-get-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-hot-binary (hd args lenv genv d) (m k ng)
     (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng))
       (values (get-or m k nil) ng)
       (values (xae-map-get-mode m k ng) ng))))
-
 ;; Use the plain-map update fast path without changing operand order or fallback.
 (def- xae-eval-hot-map-put-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args)))
@@ -617,14 +573,12 @@
             (values (put m k v) ng3)
             (values (xae-b-map-put (list m k v) ng3) ng3)))))
     (xae-eval-call-slow hd args lenv genv d)))
-
 ;; Tail-call an evaluated callable directly when funcall is unshadowed.
 (def- xae-eval-hot-funcall-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (xae-hot-unshadowed-p genv))
     (bind (fn ng1) (xae-eval-nt-d (car args) lenv genv d)
       (xae-call-fn-direct-d fn (cdr args) lenv ng1 d))
     (xae-eval-call-slow hd args lenv genv d)))
-
 ;; Tail-apply a callable after validating and flattening the evaluated arguments.
 (def- xae-eval-hot-apply-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (pairp (cdr args)) (xae-hot-unshadowed-p genv))
@@ -636,7 +590,6 @@
         (bind (rest-vals ng2) (xae-eval-args-d (cdr args) lenv ng1 d)
           (xae-apply-tail-d fn (xae-flatten-apply-args fn rest-vals nil 0) ng2 d))))
     (xae-eval-call-slow hd args lenv genv d)))
-
 ;; Reject execution of opaque static C callbacks and indirect C function pointer calls in the interpreter.
 (def- xae-eval-ffi-callback (hd args)
   (if (eq hd 'call-c-fn)
@@ -644,7 +597,6 @@
     (xae-raise (cat "FFI error: cannot execute ffi-callback '"
                     (if (and (pairp args) (symbolp (car args))) (str (car args)) "?")
                     "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))))
-
 ;; Fast-path one or two simple parallel bindings, keeping the body in tail position.
 (def- xae-eval-let-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
@@ -669,14 +621,12 @@
         (t
          (bind (body-env ng1) (xae-eval-let-bnds-d bnds lenv genv d lenv nil "let")
            (xae-eval-seq-d (cdr args) body-env ng1 d)))))))
-
 ;; Evaluate the parallel bindings before running their body in tail position.
 (def- xae-eval-par-let-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
     (xae-raise "Malformed par-let")
     (bind (body-env ng1) (xae-eval-par-let-bnds-d (car args) lenv genv d)
       (xae-eval-seq-d (cdr args) body-env ng1 d))))
-
 ;; Package evaluated arguments as zero, one, or multiple values.
 (def- xae-eval-values-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (bind (vals ng1) (xae-eval-args-d args lenv genv d)
@@ -684,7 +634,6 @@
       ((null vals) (values nil ng1))
       ((null (cdr vals)) (values (car vals) ng1))
       (t (values (cons xae-mv-sentinel vals) ng1)))))
-
 ;; Unpack the producer values and tail-evaluate the body with typed bindings in scope.
 (def- xae-eval-bind-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (pairp args)) (not (pairp (cdr args))) (not (pairp (cddr args))))
@@ -702,21 +651,18 @@
                (ng2 (if (and (fx= (xae-genv-hot-redef ng1) 0) (xae-any-hot-bi-p vars)) (put ng1 16 1) ng1)))
           (bind (_ok ng3) (xae-t12-check-bind-list (car args) nlenv ng2 (string-downcase (str hd)))
             (xae-eval-seq-d body nlenv ng3 d)))))))
-
 ;; Evaluate the key once, then dispatch to a matching clause in tail position.
 (def- xae-eval-case-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (pairp args))
     (xae-raise "case requires a key expression")
     (bind (kv ng1) (xae-eval-nt-d (car args) lenv genv d)
       (xae-eval-case-clauses-d kv (cdr args) lenv ng1 d))))
-
 ;; Extend the environment sequentially before tail-evaluating the body.
 (def- xae-eval-letstar-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
     (xae-raise "let* requires bindings and body")
     (bind (nlenv ng1) (xae-eval-letstar-bnds-d (car args) lenv genv d)
       (xae-eval-seq-d (cdr args) nlenv ng1 d))))
-
 ;; Allocate an evaluator cache identity and capture the deferred expression.
 (def- xae-eval-future-form (args lenv genv)
   (if (and (pairp args) (null (cdr args)))
@@ -725,7 +671,6 @@
            (ng (xae-genv-with-fcache genv (cons (fx+ fid 1) (cdr fc)))))
       (values (xae-make-future-id fid (xae-make-clo nil (list (car args)) lenv genv "<future>")) ng))
     (xae-raise "future expects 1 arg")))
-
 ;; Expand quasiquote with synchronized depth and restore the threaded depth afterwards.
 (def- xae-eval-quasiquote-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (null (cdr args)))
@@ -733,7 +678,6 @@
       (bind (v ng1) (xae-eval-qq (car args) 0 lenv g-sync)
         (values v (xae-unsync-depth genv g-sync ng1))))
     (xae-raise "quasiquote expects 1 arg")))
-
 ;; Validate pipeline steps before evaluation and keep the final step in tail position.
 (def- xae-eval-thread-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -744,14 +688,12 @@
      (let ((_chk (xae-thread-validate-steps (cdr args))))
        (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
          (xae-eval-thread-steps-d (cdr args) v0 lenv ng1 d))))))
-
 ;; Run the evaluator catch boundary with synchronized depth and restore it on return, together with the capability
 ;; context (a `return-val` may unwind out of a callee that narrowed it).
 (def- xae-eval-catch-return-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((g-sync (xae-sync-depth genv d)))
     (bind (v ng1) (xae-eval-catch args lenv g-sync)
       (values v (xae-genv-with-caps (xae-unsync-depth genv g-sync ng1) (xae-genv-caps genv))))))
-
 ;; Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 ;; name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
 ;; under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
@@ -778,19 +720,16 @@
                   nil genv (str aname) nil nil nil nil nil 0))
            (ng (xae-env-define-global aname clo genv)))
       (values aname (xae-genv-with-structs ng (xae-xat-put (xae-genv-structs ng) key sig))))))
-
 ;; The types of an extern-c parameter list `((p ty) ...)`, in order (names do not take part in a signature).
 (def xae-ffi-param-types (ps acc)
   (if (not (pairp ps))
     (reverse acc)
     (xae-ffi-param-types (cdr ps) (cons (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (cadr (car ps)) (car ps)) acc))))
-
 ;; Validate the export-c shape without executing any foreign code.
 (def- xae-eval-export-c (args genv)
   (if (not (and (pairp args) (stringp (car args)) (pairp (cdr args)) (symbolp (cadr args))))
     (xae-raise "FFI error: malformed export-c form; expected (export-c \"c_sym\" alien-fn ((p ty) ...) -> ret)")
     (values nil genv)))
-
 ;; Validate the constrained-generic check against the current environment.
 (def- xae-eval-trait-check-form (args lenv genv)
   (progn
@@ -799,7 +738,6 @@
                       nil)
       lenv genv)
     (values t genv)))
-
 ;; Validate match clauses after evaluating the scrutinee and tail-dispatch to the selected arm.
 (def- xae-eval-match-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (pairp args))
@@ -810,13 +748,11 @@
              (mode (if (xae-t18-typed-match-p cls smap) 'typed (xae-is-adt-match-p cls smap))))
         (xae-validate-match-clauses cls ng1 mode (xae-t18-lenv-tpset lenv))
         (xae-eval-match-clauses-d scrut cls lenv ng1 mode d)))))
-
 ;; Dispatch internal builtin names after evaluating operands in order.
 (def- xae-eval-internal-builtin-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
     (let ((s (str hd)))
       (xae-dispatch-builtin-d (sym (sub s 8 (len s))) arg-vals ng1 d))))
-
 ;; True iff `hd` is neither lexically shadowed in `lenv` nor globally redefined away from its builtin descriptor.
 (def- xae-unshadowed-builtin-p ((hd sym) lenv genv) -> bool
   (and (null (xae-lenv-find hd lenv))
@@ -824,7 +760,6 @@
          (and (functionp g)
               (let ((desc (funcall g)))
                 (and (vecp desc) (fx>= (len desc) 2) (eq (at desc 0) 'xae-builtin) (eq (at desc 1) hd)))))))
-
 ;; Mask a literal BigInt shift count only when `hd` still resolves to the unshadowed builtin.
 (def- xae-eval-literal-shift-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
@@ -832,7 +767,6 @@
            (xae-unshadowed-builtin-p hd lenv genv))
     (xae-eval-raw-d (list hd (car args) (mod (cadr args) 64)) lenv genv d)
     (xae-eval-call-slow hd args lenv genv d)))
-
 ;; Unshadowable internal equality fast path for `__xae_b_equal` in generated contract predicates.
 (def- xae-eval-int-equal-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-bind-evaluated-pair (nil args lenv genv d) (a b ng)
@@ -840,21 +774,18 @@
       ((and (numberp a) (numberp b)) (values (= a b) ng))
       ((and (eq a b) (or (null a) (symbolp a) (stringp a))) (values t ng))
       (t (values (xae-equal-mode a b (xae-genv-plain-maps-p ng)) ng)))))
-
 ;; Unshadowable internal map-get fast path for `__xae_b_map-get` in generated contract predicates.
 (def- xae-eval-int-map-get-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-bind-evaluated-pair (nil args lenv genv d) (m k ng)
     (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng))
       (values (get-or m k nil) ng)
       (values (xae-map-get-mode m k ng) ng))))
-
 ;; Unshadowable internal map-has fast path for `__xae_b_map-has` in generated contract predicates.
 (def- xae-eval-int-map-has-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (xae-bind-evaluated-pair (nil args lenv genv d) (m k ng)
     (if (and (mapp m) (not (xae-nan-map-p m)) (xae-genv-plain-maps-p ng) (symbolp k))
       (values (has m k) ng)
       (values (xae-map-has-eq (xae-expect-map m "map-has") k (xae-genv-plain-maps-p ng)) ng))))
-
 ;; Dense integer jump-table dispatch (codes 1..70 from `genv` slot 19) for all secondary hot builtins and special forms.
 (def- xae-eval-special-code-d ((code i64) hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (case code
@@ -956,7 +887,6 @@
        (xae-raise "defer requires at least 1 cleanup expression")
        (xae-eval-unwind-protect-d nil args lenv genv d)))
     (else (xae-eval-call-slow hd args lenv genv d))))
-
 ;; Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
 (def- xae-eval-special-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (case hd
@@ -978,7 +908,6 @@
        (if (fx= code 0)
          (xae-eval-call-slow hd args lenv genv d)
          (xae-eval-special-code-d code hd args lenv genv d))))))
-
 ;; Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form.
 (def xae-eval-and-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -989,7 +918,6 @@
        (if (null v)
          (values nil ng)
          (xae-eval-and-d (cdr args) lenv ng d))))))
-
 ;; Short-circuiting logical disjunction threading unboxed depth `d` and preserving tail position on the final form.
 (def xae-eval-or-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1000,7 +928,6 @@
        (if v
          (values v ng)
          (xae-eval-or-d (cdr args) lenv ng d))))))
-
 ;; Evaluates cond clauses sequentially with explicit unboxed depth `d` and tail-position body evaluation.
 (def xae-eval-cond-clauses-d (cls lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1018,13 +945,11 @@
                  (if (null body) (values cv ng) (xae-eval-seq-d body lenv ng d))
                  (xae-eval-cond-clauses-d (cdr cls) lenv ng d))))))))
     (t (xae-raise "Malformed cond clauses"))))
-
 ;; Converts a parsed vector literal #(e0 ...) into a proper list of elements for AOT-parity case datum lists.
 (def xae-vec-to-list ((v vec) (i i64) (n i64) (acc (list any))) -> (list any)
   (if (fx>= i n)
     (reverse acc)
     (xae-vec-to-list v (fx+ i 1) n (cons (at v i) acc))))
-
 ;; Dispatches case clauses in order with explicit unboxed depth `d` and tail-position body evaluation.
 (def xae-eval-case-clauses-d (key cls lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1050,7 +975,6 @@
                (xae-eval-seq-d cbody lenv genv d))
              (xae-eval-case-clauses-d key (cdr cls) lenv genv d))))))
     (t (xae-raise "Malformed case clauses"))))
-
 ;; Evaluates quasiquoted vector elements at nesting depth, handling ,@ splicing at depth 0.
 (def xae-eval-qq-vec-loop (v i n depth lenv genv acc) (!io !fs !net !exec !actors !jit !try)
   (if (fx>= i n)
@@ -1065,7 +989,6 @@
               (xae-eval-qq-vec-loop v (fx+ i 1) n depth lenv ng1 (append (reverse sp) acc)))))
         (bind (ev ng1) (xae-eval-qq el depth lenv genv)
           (xae-eval-qq-vec-loop v (fx+ i 1) n depth lenv ng1 (cons ev acc)))))))
-
 ;; Evaluates quasiquoted __xa_vec_lit element list at nesting depth, handling ,@ splicing at depth 0.
 (def xae-eval-qq-veclit-loop (xs depth lenv genv acc) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1083,7 +1006,6 @@
                (xae-eval-qq-veclit-loop rest depth lenv ng1 (append (reverse sp) acc)))))
          (bind (ev ng1) (xae-eval-qq el depth lenv genv)
            (xae-eval-qq-veclit-loop rest depth lenv ng1 (cons ev acc))))))))
-
 ;; Evaluates quasiquote templates tracking nesting depth for nested `, ,, and ,@ forms and vector literals.
 (def xae-eval-qq (form depth lenv genv) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1131,7 +1053,6 @@
           (bind (a ng1) (xae-eval-qq hd depth lenv genv)
             (bind (d ng2) (xae-eval-qq tl depth lenv ng1)
               (values (cons a d) ng2)))))))))
-
 ;; Rejects special forms and reserved keywords as ->> thread-last step heads for compiler parity.
 (def xae-thread-bad-head-p (hn)
   (or (equal hn "quote") (equal hn "quasiquote") (equal hn "unquote")
@@ -1149,7 +1070,6 @@
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
       (equal hn "map") (equal hn "->>")))
-
 ;; Validates that a single ->> pipeline step is a callable symbol or proper list with an allowed head.
 (def xae-thread-validate-step (step)
   (cond
@@ -1164,7 +1084,6 @@
          t
          (xae-raise (cat "Invalid ->> step: " (xae-format-sexp step))))))
     (t (xae-raise (cat "Invalid ->> step: " (xae-format-sexp step))))))
-
 ;; Validates every step in a ->> pipeline before evaluating its seed expression.
 (def xae-thread-validate-steps (steps)
   (if (null steps)
@@ -1172,7 +1091,6 @@
     (progn
       (xae-thread-validate-step (car steps))
       (xae-thread-validate-steps (cdr steps)))))
-
 ;; Rewrites one ->> step by appending the quoted prior result as its final argument.
 (def xae-thread-build-step (step val)
   (let ((_chk (xae-thread-validate-step step))
@@ -1180,14 +1098,12 @@
     (if (symbolp step)
       (list step qval)
       (append step (list qval)))))
-
 ;; Evaluates a ->> pipeline step-by-step with explicit unboxed depth `d`, preserving tail position on the final step.
 (def xae-eval-thread-steps-d (steps val lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (null (cdr steps))
     (xae-eval-raw-d (xae-thread-build-step (car steps) val) lenv genv d)
     (bind (nv ng1) (xae-eval-nt-d (xae-thread-build-step (car steps) val) lenv genv d)
       (xae-eval-thread-steps-d (cdr steps) nv lenv ng1 d))))
-
 ;; Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 (def- xae-eval-raw-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1207,11 +1123,9 @@
          (bind (fn ng1) (xae-eval-nt-d hd lenv genv d)
            (bind (arg-vals ng2) (xae-eval-args-d args lenv ng1 d)
              (xae-apply-tail-d fn arg-vals ng2 d))))))))
-
 ;; Core tail-position expression evaluator returning raw values (including multi-value envelopes) and updated genv.
 (def xae-eval-raw (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-raw-d expr lenv genv (xae-genv-depth genv)))
-
 ;; Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
 (def- xae-split-top-defer (forms racc)
   (if (null forms)
@@ -1220,7 +1134,6 @@
       (if (and (pairp f) (symbolp (car f)) (xae-top-decl-head-p (car f)))
         (cons (reverse racc) forms)
         (xae-split-top-defer (cdr forms) (cons f racc))))))
-
 (def xae-eval-top-progn (forms genv last) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((null forms) (values last genv))
@@ -1231,13 +1144,11 @@
     (t
      (bind (v ng) (xae-eval (car forms) genv)
        (xae-eval-top-progn (cdr forms) ng v)))))
-
 ;; Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
 (def xae-top-decl-head-p (hd) -> bool
   (case hd
     ((defun defun-local def def- extern-c export-c defstruct struct data trait impl) t)
     (else nil)))
-
 ;; Runs a top-level declaration (`xae-top-decl-head-p`) with its handler.
 (def- xae-eval-top-decl (hd args genv) (!io !fs !net !exec !actors !jit !try)
   (case hd
@@ -1248,14 +1159,12 @@
     (data (xae-eval-data args genv))
     (trait (xae-eval-trait args genv))
     (else (xae-eval-impl args genv))))
-
 ;; A declaration head below top level declares nothing: the compiler reads the form as a call, so a local or global
 ;; function of that name is called and an unbound head raises the compiler's own diagnostic.
 (def- xae-eval-nontop-decl-d (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (or (xae-lenv-find hd lenv) (has (xae-genv-bindings genv) hd))
     (xae-eval-call-slow hd args lenv genv d)
     (xae-raise (cat "Unbound variable: " (str hd)))))
-
 ;; Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level declarations.
 (def xae-eval (expr genv) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1274,16 +1183,13 @@
            (xae-xat-audit-form expr (map) smap nil)
            "")
          (xae-eval-nt expr nil genv))))))
-
 ;;; A borrow qualifier is static (the compiler checks its rules and erases it); alien-eval enforces no affine rules
 ;;; (as for `!`), so it validates the base type and erases `&` from every top-level and module `def` / `def-` parameter
 ;;; before the pipeline runs. A borrow type anywhere else stays and is rejected as an unknown type.
-
 ;; True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
 (def xae-t18c-bor-head-p ((s str)) -> bool
   (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
       (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec")))
-
 ;; The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
 (def xae-t18c-erase-type (ty)
   (cond
@@ -1292,7 +1198,6 @@
     ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xae-t18c-bor-head-p (string-downcase (str (car ty)))))
      (cons (sym (sub (str (car ty)) 1 (len (str (car ty))))) (cdr ty)))
     (t ty)))
-
 ;; A parameter list with the top-level type of every `(name Type ...)` parameter erased.
 (def xae-t18c-erase-params (ps acc)
   (if (not (pairp ps))
@@ -1301,11 +1206,9 @@
       (xae-t18c-erase-params (cdr ps)
         (cons (if (and (pairp p) (pairp (cdr p))) (cons (car p) (cons (xae-t18c-erase-type (car (cdr p))) (cdr (cdr p)))) p)
               acc)))))
-
 ;; Reverses `acc` in front of an (improper) tail.
 (def xae-rev-append-tail (acc tail)
   (if (null acc) tail (xae-rev-append-tail (cdr acc) (cons (car acc) tail))))
-
 ;; One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
 ;; rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
 (def xae-t18c-erase-form (f)
@@ -1317,13 +1220,11 @@
          (cons (car f) (cons (car (cdr f)) (cons (xae-t18c-erase-params (car (cdr (cdr f))) nil) (cdr (cdr (cdr f)))))))
         ((equal h "module") (cons (car f) (cons (car (cdr f)) (xae-t18c-erase-forms (cdr (cdr f)) nil))))
         (t f)))))
-
 ;; Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
 (def xae-t18c-erase-forms (forms acc)
   (if (not (pairp forms))
     (xae-rev-append-tail acc forms)
     (xae-t18c-erase-forms (cdr forms) (cons (xae-t18c-erase-form (car forms)) acc))))
-
 ;; Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
 ;; validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
 (def xae-test-t18c () (!io !fs !net !exec !actors !jit !try)

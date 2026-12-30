@@ -1,5 +1,4 @@
 ;;; 8. All 115 Builtin Handlers (113 Native Pass-6 + parse-lisp + print-err)
-
 ;; Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 (def xae-bmac-wrap-arg (expr kind bname)
   (case kind
@@ -102,9 +101,7 @@
        (if (or (not (and (numberp off#) (xae-fix61p off#))) (< off# 0) (> (+ off# ,width) n#))
          (xae-raise "Index out of bounds")
          (,op s# off#)))))
-
 ;; --- 8a. Pairs, Lists, Type Predicates & Equality ---
-
 (xae-def-b xae-b-cons "cons" cons any any)
 ;; Implements nil-tolerant car matching compiled runtime semantics (nil -> nil, non-pair -> error).
 (def xae-safe-car (x who) (cond ((null x) nil) ((pairp x) (car x)) (t (xae-raise "Expected pair"))))
@@ -443,9 +440,7 @@
   (cond ((not (pairp xs)) nil) ((xae-equal (car xs) k) xs) (t (xae-member-loop k (cdr xs)))))
 (xae-def-b xae-b-assoc "assoc" xae-assoc-loop any any)
 (xae-def-b xae-b-member "member" xae-member-loop any any)
-
 ;; --- 8b. Arbitrary-Precision Arithmetic & Comparisons ---
-
 ;; Validates that a value is an f64 float, raising a descriptive type error otherwise.
 (def xae-expect-f64 (v name) (if (f64p v) v (xae-raise (cat "expected an f64 value, got " (xae-type-name v)))))
 ;; Accumulates variadic integer addition while type-checking each operand.
@@ -505,9 +500,7 @@
 (xae-def-b xae-b-le "<=" <= int int)
 (xae-def-b xae-b-ge ">=" >= int int)
 (xae-def-b-num-cmp xae-b-num-eq "=" = f64=)
-
 ;; --- 8c. Strings & Conversions ---
-
 (xae-def-b xae-b-string-length "string-length" len str)
 (xae-def-b-ref xae-b-string-ref "string-ref" str idx len string-ref)
 (xae-def-b xae-b-substring "substring" sub str idx idx)
@@ -704,9 +697,7 @@
 ;; Delegate span validation and copy-on-write to the native shared append.
 (def- xae-b-strbuf-push-slice ((args (list any)) (genv any)) -> strbuf (xae-arity4 args "strbuf-push-slice!")
   (strbuf-push-slice! (car args) (cadr args) (nth 2 args) (nth 3 args)))
-
 ;; --- 8d. Higher-Order, I/O, Formatting & Errors ---
-
 ;; Builtin handler for funcall enforcing >=1 argument and tail-applying the target callable.
 (def xae-b-funcall (args genv) (!io !fs !net !exec !actors !jit !try)
   (if (null args) (xae-raise-arity-min "funcall" 1 0) (xae-apply-tail (car args) (cdr args) genv)))
@@ -751,9 +742,7 @@
 (def xae-b-error (args genv)
   (if (null args) (xae-raise-nonl "error")
     (let ((res (xae-fmt-print-items args nil nil))) (xae-raise-nonl (car res)))))
-
 ;; --- 8e. Flat Immutable Vectors ---
-
 ;; Builtin handler for vec constructing an immutable vector from arbitrary evaluated arguments.
 (def xae-b-vec (args genv) (apply vec args))
 ;; Returns the visible element count of a plain boxed vec or genuine raw-struct wrapper.
@@ -774,9 +763,7 @@
       nv)))
 (xae-def-b xae-b-vec-len "vec-len" xae-vec-len-val vec)
 (xae-def-b xae-b-vecp "vecp" xae-vecp any)
-
 ;; --- 8f. Persistent HAMT Maps ---
-
 (xae-def-b xae-b-make-map "make-map" map)
 ;; Shares the certified HAMT lookup between direct and first-class calls.
 ;; Uncertified programs can receive opaque raw keys even without a local raw type declaration.
@@ -892,9 +879,7 @@
 (def- xae-b-map-keys (args (genv vec)) -> (list any)
   (xae-map-keys (xae-expect-map (xae-arity1 args "map-keys") "map-keys") (xae-genv-plain-maps-p genv)))
 (xae-def-b xae-b-mapp "mapp" xae-mapp any)
-
 ;; --- 8g. Immutable Bytes ---
-
 (xae-def-b xae-b-bytes-byte "bytes-byte" bytes-byte int)
 (xae-def-b xae-b-bytes-u32 "bytes-u32" bytes-u32 int)
 (xae-def-b xae-b-bytes-u64 "bytes-u64" bytes-u64 int)
@@ -910,9 +895,7 @@
 (xae-def-b-cap xae-b-bytes-write-file "bytes-write-file" !fs bytes-write-file str str idx)
 (xae-def-b-bytes-at xae-b-bytes-u32-at "bytes-u32-at" 4 bytes-u32-at)
 (xae-def-b-bytes-at xae-b-bytes-u64-at "bytes-u64-at" 8 bytes-u64-at)
-
 ;; --- 8h. 61-Bit Fixnum & Bitwise Builtins (fx*) ---
-
 (xae-def-b xae-b-fx-add "fx+" fx+ idx idx)
 ;; Builtin handler for fx- supporting both unary negation and binary 61-bit fixnum subtraction.
 (def xae-b-fx-sub (args genv)
@@ -939,9 +922,7 @@
 (xae-def-b xae-b-fxxor "fxxor" fxxor idx idx)
 (xae-def-b xae-b-fxshl "fxshl" fxshl idx idx)
 (xae-def-b xae-b-fxshr "fxshr" fxshr idx idx)
-
 ;; --- 8i. Actors & Distributed TCP ---
-
 ;; Raises spawn's argument-list error with the improper tail's type, as both compiled runtimes report it (like apply).
 (def xae-check-spawn-args (xs)
   (cond
@@ -998,9 +979,7 @@
       (xae-raise "node-connect expects valid peer-node-id and port 1..65535")
       (let ((r (node-connect peer host port)))
         (values r (xae-genv-with-peers genv (put (xae-genv-peers genv) peer t)))))))
-
 ;; --- 8j. Module/Import Expander & In-Process JIT (xa-jit-call) ---
-
 ;; Checks whether an ASCII byte code is a valid leading identifier character (A-Z, a-z, _).
 (def xae-mod-alpha-p (c) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
 ;; Checks whether an ASCII byte code is valid inside a module/alias segment (alphanumeric, _, -).

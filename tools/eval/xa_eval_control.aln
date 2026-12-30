@@ -1,20 +1,16 @@
 ;;; 7. Core Evaluator (Full TCO, MultiVal Tail Propagation, Pure Special Forms)
-
 ;; Skip the actor-state lookup below both non-tail stack limits.
 (def xae-depth-limit-p ((d i64) (genv vec)) -> bool
   (and (fx>= d 2500) (or (fx>= d 12000) (at genv 4))))
-
 ;; Syncs unboxed depth `d` into genv slot 8 only when crossing from the fast `-d` evaluator into a cold helper.
 (def xae-sync-depth ((genv vec) (d i64)) -> vec
   (if (fx= d (xae-genv-depth genv)) genv (xae-genv-with-depth genv d)))
-
 ;; Restores original genv slot 8 after a cold helper returns `(values v ng)` from a depth-synced call.
 (def xae-unsync-depth ((genv vec) (g-sync vec) (ng vec)) -> vec
   (if (eq ng g-sync)
     genv
     (let ((d0 (xae-genv-depth genv)))
       (if (fx= d0 (xae-genv-depth ng)) ng (xae-genv-with-depth ng d0)))))
-
 ;; Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression.
 (def xae-eval-nt-raw-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (pairp expr)
@@ -22,12 +18,10 @@
       (xae-raise "Maximum recursion depth exceeded")
       (xae-eval-raw-d expr lenv genv (fx+ d 1)))
     (xae-eval-raw-d expr lenv genv d)))
-
 ;; Non-tail evaluation: bounds native recursion depth (clean LispError instead of
 ;; SIGSEGV) and isolates pending typed-return checks of the enclosing tail chain.
 (def xae-eval-nt-raw (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-nt-raw-d expr lenv genv (xae-genv-depth genv)))
-
 ;; Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 (def- xae-eval-nt-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -44,11 +38,9 @@
        (bind (v ng) (xae-eval-raw-d expr lenv genv (fx+ d 1))
          (values (xae-single-m v) ng))))
     (t (values expr genv))))
-
 ;; Evaluates atoms directly and truncates any multi-value expression result to its first value.
 (def xae-eval-nt (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-nt-d expr lenv genv (xae-genv-depth genv)))
-
 ;; Non-tail closure application from a builtin (pmap, xa-try, ...).
 (def xae-apply-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((d (xae-genv-depth genv)))
@@ -56,7 +48,6 @@
       (xae-raise "Maximum recursion depth exceeded")
       (bind (v ng) (xae-apply-tail-d fn args genv (fx+ d 1))
         (values (xae-single v) ng)))))
-
 ;; Task boundary (pmap, pmap-vec, pfold, force, par-let): like the compiled runtime's task barrier a (return-val ...) inside a task body
 ;; cannot unwind into the caller's catch-return; it raises "return-val outside catch-return" (a plain error) instead. This is a flag in
 ;; the evaluator state (not a native catch-return record, so deep pmap recursion does not use up the catch-return table): set while a
@@ -68,7 +59,6 @@
         (c0 (xae-genv-caps genv)))
     (bind (v ng) (xae-apply-tail fn args (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) 0))
       (values v (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0) c0)))))
-
 ;; Applies a parallel-task body in non-tail position under both the recursion-depth cap and task barrier.
 (def xae-apply-task-nt (fn args genv) (!io !fs !net !exec !actors !jit !try)
   (let ((d (xae-genv-depth genv)))
@@ -76,41 +66,34 @@
       (xae-raise "Maximum recursion depth exceeded")
       (bind (v ng) (xae-apply-task fn args (xae-genv-with-depth genv (fx+ d 1)))
         (values (xae-single v) (xae-genv-with-depth ng d))))))
-
 ;; Zero-alloc check whether form `el` is a `(defer ...)` statement.
 (def- xae-defer-form-p (el) -> bool
   (and (pairp el) (symbolp (car el))
        (or (eq (car el) 'defer)
            (let ((s (str (car el))))
              (and (fx= (len s) 5) (equal (string-downcase s) "defer"))))))
-
 ;; Checks whether any expression in `stk` (`(expr . qq-depth)` pairs) contains a bare escaping `return-val`.
 (def xae-up-rv-seed (xs stk)
   (if (null (pairp xs)) stk (xae-up-rv-seed (cdr xs) (cons (cons (car xs) -1) stk))))
-
 (def- xae-up-rv-push-mode (xs d stk)
   (if (null (pairp xs)) stk (xae-up-rv-push-mode (cdr xs) d (cons (cons (car xs) d) stk))))
-
 (def- xae-up-rv-let (bnds body stk)
   (if (null (pairp bnds))
     (xae-up-rv-seed body stk)
     (let* ((b (car bnds))
            (r1 (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) -1) stk) stk)))
       (xae-up-rv-let (cdr bnds) body r1))))
-
 (def- xae-up-rv-cond (cls stk)
   (if (null (pairp cls))
     stk
     (let ((cl (car cls)))
       (xae-up-rv-cond (cdr cls)
         (if (pairp cl) (cons (cons (car cl) -1) (xae-up-rv-seed (cdr cl) stk)) stk)))))
-
 (def- xae-up-rv-pat-xs (xs pstk)
   (cond
     ((null xs) pstk)
     ((pairp xs) (xae-up-rv-pat-xs (cdr xs) (cons (car xs) pstk)))
     (t (cons xs pstk))))
-
 (def- xae-up-rv-rec-items (its pstk stk)
   (if (null (pairp its))
     (xae-up-rv-pat-dflts pstk stk)
@@ -127,7 +110,6 @@
             (is-opt (xae-up-rv-rec-items (cdr its) pstk stk))
             (t (xae-up-rv-rec-items (cdr its) (cons (nth 1 it) pstk) stk))))
         (xae-up-rv-rec-items (cdr its) pstk stk)))))
-
 (def- xae-up-rv-pat-dflts (pstk stk)
   (if (null pstk)
     stk
@@ -147,7 +129,6 @@
               (xae-up-rv-pat-dflts (cons (car p) (cons (cdr p) rem)) stk))
              (t (xae-up-rv-pat-dflts (xae-up-rv-pat-xs (cdr p) rem) stk)))))
         (t (xae-up-rv-pat-dflts (xae-up-rv-pat-xs p rem) stk))))))
-
 (def- xae-up-rv-cls (cls mode stk)
   (if (null (pairp cls))
     stk
@@ -163,7 +144,6 @@
                     (equal (string-downcase (str (car hd))) ":after") (pairp (cdr hd)))
                (cons (cons (nth 1 hd) -1) s1))
               (t (xae-up-rv-pat-dflts (list hd) s1)))))))))
-
 (def- xae-up-rv-some (tl stk)
   (if (null (pairp tl))
     stk
@@ -172,7 +152,6 @@
         (xae-up-rv-let bs body stk)
         (xae-up-rv-seed body
           (if (and (pairp bs) (pairp (cdr bs))) (cons (cons (nth 1 bs) -1) stk) stk))))))
-
 (def xae-up-has-bare-rv-loop (stk) -> bool
   (if (null stk)
     nil
@@ -221,7 +200,6 @@
                   (xae-up-has-bare-rv-loop
                     (if (pairp tl) (xae-up-rv-pat-dflts (list (car tl)) (xae-up-rv-seed (cdr tl) rem)) rem)))
                  (t (xae-up-has-bare-rv-loop (xae-up-rv-push-mode tl -1 rem))))))))))))
-
 ;; Evaluates `(unwind-protect prot cln-forms...)` preserving full multi-value results, enforcing the runtime catch
 ;; barrier during cleanup on all exit paths, and re-raising traps or early `return-val` after cleanup completes.
 (def xae-eval-unwind-protect-d (prot cln-forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -266,7 +244,6 @@
              (is-ret (return-val (vec xae-ret-sentinel (at caught 1) final-g)))
              (is-ok-tr (return-val caught))
              (t (xae-raise-nonl (at tr 1))))))))))
-
 ;; Evaluates consecutive non-defer forms in `forms` until the next `(defer ...)` or end of `forms`.
 (def- xae-eval-until-defer-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -278,7 +255,6 @@
     (t
      (bind (_v ng) (xae-eval-nt-raw-d (car forms) lenv genv d)
        (xae-eval-until-defer-d (cdr forms) lenv ng d)))))
-
 ;; Tail-recursive single-cell defer-scope body stepper using O(1) non-nested host `xa-try` + `catch-return` frames.
 (def- xae-eval-defer-step-d (forms clns lenv g-cur (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -306,7 +282,6 @@
           (vec 'ret caught (at caught 2) clns))
          (is-ok-tr (vec 'sig caught g-cur clns))
          (t (vec 'trap (at tr 1) g-cur clns)))))))
-
 ;; Tail-recursive LIFO drain of one lexical scope's deferred cleanups behind a runtime catch barrier (`barrier = t`).
 (def- xae-eval-defer-drain-d (clns mode payload lenv g-base (d0 i64) c0 (a0 i64) caps0 (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (null clns)
@@ -329,7 +304,6 @@
         (is-norm (xae-eval-defer-drain-d (cdr clns) mode payload lenv (at caught 2) d0 c0 a0 caps0 d))
         (is-ok-tr (xae-eval-defer-drain-d (cdr clns) 'sig caught lenv g-base d0 c0 a0 caps0 d))
         (t (xae-eval-defer-drain-d (cdr clns) 'trap (at tr 1) lenv g-base d0 c0 a0 caps0 d))))))
-
 ;; Evaluates a lexical body sequence containing one or more flat `(defer ...)` statements using a single O(1)-depth scope cell.
 (def- xae-eval-defer-scope-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let* ((d0 (xae-genv-depth genv)) (c0 (xae-genv-chk genv)) (b0 (xae-genv-barrier genv))
@@ -350,7 +324,6 @@
       ((eq fmode 'ret) (return-val (vec xae-ret-sentinel (at fpl 1) final-g)))
       ((eq fmode 'sig) (return-val fpl))
       (t (xae-raise-nonl fpl)))))
-
 ;; Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last
 ;; form and executing block-scoped `(defer ...)` cleanups in deterministic LIFO order on all exits.
 (def xae-eval-seq-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -361,7 +334,6 @@
     (t
      (bind (_v ng) (xae-eval-nt-raw-d (car forms) lenv genv d)
        (xae-eval-seq-d (cdr forms) lenv ng d)))))
-
 ;; Evaluates call arguments left-to-right in single-value non-tail context with unboxed depth `d`.
 (def xae-eval-args-loop-d (exprs lenv genv (d i64) acc) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -370,7 +342,6 @@
      (bind (v ng) (xae-eval-nt-d (car exprs) lenv genv d)
        (xae-eval-args-loop-d (cdr exprs) lenv ng d (cons v acc))))
     (t (xae-raise "Malformed argument list"))))
-
 ;; Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
 (def- xae-eval-args-d (exprs lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -394,7 +365,6 @@
                   (t (xae-raise "Malformed argument list"))))))
            (t (xae-raise "Malformed argument list"))))))
     (t (xae-raise "Malformed argument list"))))
-
 ;; Parses a let/let* binding LHS (bare symbol or typed pair), validating any ! uniqueness annotation.
 (def xae-extract-bind-lhs (lhs)
   (cond
@@ -403,7 +373,6 @@
      (let ((_chk (xae-validate-type-expr-bangs (cadr lhs))))
        (car lhs)))
     (t nil)))
-
 ;; Bind parallel let initializers against the original lexical scope, while building
 ;; the body scope directly in reverse binding order. Duplicate names are case-insensitive.
 (def xae-eval-let-bnds-d (bnds lenv genv (d i64) (body-env xae-lenv) seen who) (!io !fs !net !exec !actors !jit !try)
@@ -438,7 +407,6 @@
                            (xae-eval-let-bnds-d rest lenv ng d next-env (put (or seen (map)) key t) who))))))))
              (xae-raise (cat "Invalid " who " binding: " (xae-format-sexp b))))))))
     (t (xae-raise (cat "Malformed " who " bindings list")))))
-
 ;; Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 (def xae-eval-letstar-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -459,7 +427,6 @@
              (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b)))))
          (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b))))))
     (t (xae-raise "Malformed let* bindings list"))))
-
 ;; Binds mv-let/bind target variables to positional multi-values, padding missing values with nil.
 (def xae-bind-mv-vars ((vars xae-sym-list) (mvals (list any)) (lenv xae-lenv)) -> xae-lenv
   (if (null vars)
@@ -467,7 +434,6 @@
     (let ((v (list-head-or mvals nil))
           (rm (if (pairp mvals) (cdr mvals) nil)))
       (xae-bind-mv-vars (cdr vars) rm (cons (cons (car vars) v) lenv)))))
-
 ;; Checks whether a case key equals any datum in a clause's datum list.
 (def xae-case-match-list (key datums)
   (cond
@@ -477,13 +443,11 @@
        t
        (xae-case-match-list key (cdr datums))))
     (t (xae-raise "Malformed case datum list"))))
-
 ;; Validates that a case clause datum list is a proper list before matching.
 (def xae-case-check-datums (ds)
   (if (xae-case-proper-p ds)
     ds
     (xae-raise "Malformed case datum list")))
-
 ;; Proper-list predicate specialized for validating case clause datum lists.
 (def xae-case-proper-p (ds)
   (cond
@@ -496,7 +460,6 @@
     ((f64p chd) t)
     ((pairp chd) (if (f64p (car chd)) t (xae-case-float-key-p (cdr chd))))
     (t nil)))
-
 ;; Recognizes unshadowed t, else, or otherwise cond tests so shadowed variables still evaluate normally.
 (def xae-cond-default-p (tst lenv genv)
   (cond
@@ -505,7 +468,6 @@
      (and (null (xae-lenv-find tst lenv))
           (not (has (xae-genv-bindings genv) tst))))
     (t nil)))
-
 ;; Preserve the task barrier for par-let and use the same parallel lexical binding rules as let; each binding runs as a
 ;; task with a fresh with-arena budget.
 (def xae-eval-par-let-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -515,7 +477,6 @@
     (bind (body-env ng) (xae-eval-let-bnds-d bnds lenv
                           (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier genv t) 0) 0) d lenv nil "par-let")
       (values body-env (xae-genv-with-caps (xae-genv-with-arena-depth (xae-genv-with-barrier ng b0) a0) c0)))))
-
 ;; Evaluates a catch-return block, clearing the task barrier inside and restoring depth/type-check/barrier/arena state on exit.
 (def xae-eval-catch (body lenv genv) (!io !fs !net !exec !actors !jit !try)
   (let* ((d0 (xae-genv-depth genv))
@@ -534,7 +495,6 @@
           (xae-genv-with-barrier (xae-genv-with-chk (xae-genv-with-depth (at caught 2) d0) c0) b0)
           a0))
       (return-val caught))))
-
 ;; Evaluates a with-arena body non-tail with explicit depth `d`, enforcing the 64-level nesting limit and restoring depth on exit.
 (def xae-eval-with-arena-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((ad (xae-genv-arena-depth genv)))
@@ -543,7 +503,6 @@
       (let ((deeper (xae-genv-with-arena-depth genv (fx+ ad 1))))
         (bind (v ng) (xae-eval-seq-d args lenv deeper d)
           (values v (if (eq ng deeper) genv (xae-genv-with-arena-depth ng ad))))))))
-
 ;; Binds positional call arguments to parameter names while enforcing exact arity.
 (def xae-bind-params-loop ((params xae-sym-list) (args (list any)) (lenv xae-lenv) fn-name (n-done i64)) -> xae-lenv
   (cond
@@ -556,7 +515,6 @@
     (t
      (xae-bind-params-loop (cdr params) (cdr args)
        (cons (cons (car params) (car args)) lenv) fn-name (fx+ n-done 1)))))
-
 ;; Splits call arguments at fixed-param count k, packing any trailing arguments into one final list
 ;; and raising a minimum-arity error when fewer than k arguments are supplied.
 (def xae-pack-rest-args-loop ((args (list any)) (k i64) (i i64) (acc (list any)) fn-name) -> (list any)
@@ -567,13 +525,11 @@
      (xae-raise-arity-min fn-name k i))
     (t
      (xae-pack-rest-args-loop (cdr args) k (fx+ i 1) (cons (car args) acc) fn-name))))
-
 ;; Packs trailing arguments of a variadic &rest call into the final positional slot after k fixed args.
 (def xae-pack-rest-args ((args (list any)) (k i64) fn-name) -> (list any)
   (if (fx= k 0)
     (list args)
     (xae-pack-rest-args-loop args k 0 nil fn-name)))
-
 ;; Identifies apply targets exempt from the 1030-argument cap: the variadic builtins (+, *, list, vec,
 ;; append, string-append, cat) and any &rest callee, whose arguments collapse into the single packed rest
 ;; slot before the call, exactly as the compiled front end packs them.
@@ -588,7 +544,6 @@
                (eq bn 'append) (eq bn 'string-append) (eq bn 'cat))))
         ((eq (at desc 0) 'xae-clo) (fx>= (vec-get-or desc 12 -1) 0))
         (t nil)))))
-
 ;; Extracts the display name of an apply target for argument-limit mismatch diagnostics.
 (def xae-callee-apply-name ((fn xae-callable)) -> str
   (let ((desc (funcall fn)))
@@ -598,7 +553,6 @@
       ((eq (at desc 0) 'xae-raw-ctor)
        (xae-arity-display-name (at desc 6)))
       (t "function"))))
-
 ;; Raises the compiled-runtime-parity error when apply exceeds 1030 arguments on a non-exempt callable.
 (def xae-raise-apply-limit (fn)
   (if (or (not (functionp fn)) (xae-futurep fn))
@@ -606,7 +560,6 @@
     (xae-raise
       (cat "Arity mismatch: apply of " (xae-callee-apply-name fn)
            " with more than 1030 arguments exceeds the apply argument limit of 1030 (only +, *, list, vec, append and string-append accept longer lists)"))))
-
 ;; Validates the final apply list argument is proper, checking the 1030-arg cap lazily only if length reaches 1031.
 (def xae-walk-apply-tail (cur (cnt i64) fn)
   (cond
@@ -619,14 +572,12 @@
            (xae-raise-apply-limit fn))
          (xae-walk-apply-tail (cdr cur) ncnt fn))))
     (t (xae-raise (cat "apply expects a proper list as its last argument, got " (xae-type-name cur))))))
-
 ;; Validates properness of an apply tail list beyond 1030 args for exempt variadic builtins.
 (def xae-walk-apply-tail-unbounded (cur (cnt i64))
   (cond
     ((null cur) cnt)
     ((pairp cur) (xae-walk-apply-tail-unbounded (cdr cur) (fx+ cnt 1)))
     (t (xae-raise (cat "apply expects a proper list as its last argument, got " (xae-type-name cur))))))
-
 ;; Flattens apply's prefix arguments with its validated final list, fast-pathing 0 and 1 prefix args.
 (def xae-flatten-apply-args (fn xs acc (npfx i64))
   (if (null (cdr xs))
@@ -642,7 +593,6 @@
         ((null (cdr acc)) (cons (car acc) last-l))
         (t (xae-rev-append acc last-l))))
     (xae-flatten-apply-args fn (cdr xs) (cons (car xs) acc) (fx+ npfx 1))))
-
 ;; Evaluates requires or ensures contract predicates under --check-contracts, raising on any falsy clause.
 (def xae-check-contract-list (exprs lenv genv kind cname) (!io !fs !net !exec !actors !jit !try)
   (if (null exprs)
@@ -652,7 +602,6 @@
         (if v
           (xae-check-contract-list (cdr exprs) lenv ng kind cname)
           (xae-raise (cat "Contract violation (" kind ") in " cname ": " (xae-format-sexp e))))))))
-
 ;; Evaluates decreases termination measures under --check-contracts, requiring non-negative integer values.
 (def xae-check-decreases-list (exprs lenv genv cname) (!io !fs !net !exec !actors !jit !try)
   (if (null exprs)
@@ -662,7 +611,6 @@
         (if (and (numberp v) (>= v 0))
           (xae-check-decreases-list (cdr exprs) lenv ng cname)
           (xae-raise (cat "Contract violation (decreases) in " cname ": " (xae-format-sexp e))))))))
-
 ;; Fast-path parameter binder for 0, 1, 2, and 3 positional args before falling back to xae-bind-params-loop.
 (def xae-bind-params-fast ((params xae-sym-list) (args (list any)) (lenv xae-lenv) fn-name) -> xae-lenv
   (cond
@@ -688,7 +636,6 @@
              (cons (cons (cadr params) (cadr args)) (cons (cons (car params) (car args)) lenv)))
        (xae-bind-params-loop params args lenv fn-name 0)))
     (t (xae-bind-params-loop params args lenv fn-name 0))))
-
 ;; Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
 (def- xae-dispatch-builtin-d ((bname sym) arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (case bname
@@ -729,7 +676,6 @@
      (let ((g-sync (xae-sync-depth genv d)))
        (bind (v ng) (xae-dispatch-builtin bname arg-vals g-sync)
          (values v (xae-unsync-depth genv g-sync ng)))))))
-
 ;; Applies an interpreted closure under its narrowed capability context: when the closure's declared capabilities
 ;; narrow the running context, the call runs in the narrowed context and the caller's is restored on return (a
 ;; non-tail frame, at most one per distinct narrowing along a call chain since contexts only shrink); otherwise it
@@ -744,14 +690,12 @@
           (xae-apply-clo-d desc arg-vals genv d)
           (bind (res ng) (xae-apply-clo-d desc arg-vals (put genv 18 nctx) d)
             (values res (put ng 18 ctx))))))))
-
 ;; Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
 (def- xae-apply-desc-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((kind (at desc 0)))
     (cond
       ((eq kind 'xae-clo) (xae-apply-clo-caps-d desc arg-vals genv d))
       (t (xae-apply-desc-other-d kind desc arg-vals genv d)))))
-
 ;; Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 (def- xae-apply-clo-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let* ((params (at desc 1))
@@ -836,7 +780,6 @@
                      (let ((ens-lenv (xae-t12-bind-ens-results res call-lenv)))
                        (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
                          (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv)))))))))))))))
-
 ;; Tail-applies a builtin, raw constructor or trait dispatcher descriptor.
 (def- xae-apply-desc-other-d (kind desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -903,25 +846,21 @@
                       (let ((_at (xae-trait-chk-arg-tys-trec trec tr m ty arg-vals smap)))
                         (xae-apply-tail-d fn arg-vals genv d))))))))))))
     (t (xae-raise "Not callable"))))
-
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
 (def- xae-apply-tail-d (fn arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (functionp fn))
     (xae-raise "Not callable")
     (xae-apply-desc-d (funcall fn) arg-vals genv d)))
-
 ;; Inlines the tail entry for a plain closure body, constructing its frame only once.
 (defmacro xae-call-plain-body (body frame genv depth)
   `(let ((body# ,body) (frame# ,frame))
      (if (and (pairp body#) (null (cdr body#)))
        (xae-eval-raw-d (car body#) frame# ,genv ,depth)
        (xae-eval-seq-d body# frame# ,genv ,depth))))
-
 ;; Evaluates argument expressions before applying a descriptor through the general call path.
 (def- xae-eval-call-args-d (desc args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (bind (arg-vals ng) (xae-eval-args-d args lenv genv d)
     (xae-apply-desc-d desc arg-vals ng d)))
-
 ;; Walks the paired formal/actual spines up to four slots before any operand is evaluated.
 (def- xae-call-plain-d (desc args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let ((params (at desc 1)) (body (at desc 2)) (clenv (at desc 3)))
@@ -966,7 +905,6 @@
                                 (cons (cons (car p3) v3)
                                   (cons (cons (car p2) v2) (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv)))) ng4 d))))))
                      (t (xae-eval-call-args-d desc args lenv genv d))))))))))))))
-
 ;; Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
 ;; hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
 (def- xae-call-typed-body-d (body frame genv (flags i64) rt cname (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -985,11 +923,9 @@
                    (xae-check-rets (list rt) res (at ng 5) cname))
                  ng))))
     (t (xae-eval-seq-rt-d body frame genv rt cname d))))
-
 ;; Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
 (defmacro xae-pt-ok-fast (pt v)
   `(or (eq ,pt 0) (and (eq ,pt 1) (fixnump ,v))))
-
 ;; Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
 ;; without allocating an argument list or calling `xae-apply-clo-d`.
 (def- xae-call-typed-d (desc args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -1035,7 +971,6 @@
                          (cons (cons (car p2) v2) (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv)))
                          ng3 flags rt cname d)))))
                 (t (xae-eval-call-args-d desc args lenv genv d)))))))))))
-
 ;; Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 (def- xae-call-fn-direct-d (fn args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (functionp fn))
@@ -1053,11 +988,9 @@
             ((fx= (fxand fl -135) 0) (xae-call-typed-d desc args lenv genv d))
             (t (xae-eval-call-args-d desc args lenv genv d))))
         (xae-eval-call-args-d desc args lenv genv d)))))
-
 ;; Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.
 (def xae-apply-tail (fn arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (xae-apply-tail-d fn arg-vals genv (xae-genv-depth genv)))
-
 ;; Matches a fixed-length (list ...) pattern element-by-element against a runtime list value.
 (def xae-match-list-elems (pats val lenv genv)
   (cond
@@ -1068,7 +1001,6 @@
        (if (null r1)
          nil
          (xae-match-list-elems (cdr pats) (cdr val) (cdr r1) genv))))))
-
 ;; Matches positional sub-patterns against vector or struct/ADT payload slots starting at a given index.
 (def xae-match-vec-elems (pats val idx n lenv genv)
   (if (fx>= idx n)
@@ -1077,29 +1009,24 @@
       (if (null r1)
         nil
         (xae-match-vec-elems (cdr pats) val (fx+ idx 1) n (cdr r1) genv)))))
-
 ;; Evaluates an (or ...) pattern left-to-right, returning bindings from the first matching alternative.
 (def xae-match-or-pats (pats val lenv genv)
   (if (null pats)
     nil
     (let ((r1 (xae-match-pat (car pats) val lenv genv)))
       (if r1 r1 (xae-match-or-pats (cdr pats) val lenv genv)))))
-
 ;; Looks up a struct descriptor in the registry with case-insensitive symbol fallback.
 (def xae-struct-lookup (s (smap xae-sym-map))
   (or (get smap s)
       (if (symbolp s) (get smap (sym (string-downcase (str s)))) nil)))
-
 ;; Looks up an ADT variant descriptor (vtag . arity) in the registry under its dedicated __dvar: namespace.
 (def xae-dvar-lookup (s (smap xae-sym-map))
   (if (symbolp s)
     (get smap (sym (cat "__dvar:" (string-downcase (str s)))))
     nil))
-
 ;; Tests whether a symbol names a registered ADT variant (stored under __dvar: so structs and variants never collide).
 (def xae-is-adt-variant-sym-p (s (smap xae-sym-map)) -> bool
   (not (null (xae-dvar-lookup s smap))))
-
 ;; Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
 (def xae-is-adt-match-p (cls (smap xae-sym-map)) -> bool
   (if (or (null cls) (not (pairp cls)))
@@ -1121,7 +1048,6 @@
                  ((xae-is-adt-variant-sym-p pat smap) t)
                  (t (xae-is-adt-match-p (cdr cls) smap)))))
             (t (xae-is-adt-match-p (cdr cls) smap))))))))
-
 ;; Normalizes a bare top-level else clause head to the non-binding wildcard _ in every match and recv-match
 ;; (top-level t only in ADT matches), like the compiler; an else nested in a pattern is an ordinary variable.
 (def xae-norm-top-pat (pat is-adt)
@@ -1129,7 +1055,6 @@
     ((and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else")) '_)
     ((and is-adt (eq pat t)) '_)
     (t pat)))
-
 ;; Finds the payload matching a constructor tag, keeping raw kinds distinct from plain vectors.
 (def- xae-pattern-payload (val tag (n i64) (smap xae-sym-map))
   (cond
@@ -1144,7 +1069,6 @@
        (if (and payload (fx= (len payload) n) (eq (at payload 0) tag)) payload nil)))
     ((and (not (xae-raw-struct-p val)) (fx= (len val) n) (equal (at val 0) tag)) val)
     (t nil)))
-
 ;; Resolves an ADT or struct pattern and checks its arity before inspecting the scrutinee.
 (def- xae-match-constructor (hd pargs val lenv genv)
   (let* ((smap (xae-genv-structs genv))
@@ -1157,7 +1081,6 @@
        (let* ((n (fx+ (cdr st) 1))
               (payload (xae-pattern-payload val (car st) n smap)))
          (if payload (xae-match-vec-elems pargs payload 1 n lenv genv) nil))))))
-
 ;; Matches a single pattern (literal, variable, wildcard, list, cons, vec, or, struct, ADT variant) against a value.
 (def xae-match-pat (pat val lenv genv)
   (cond
@@ -1222,7 +1145,6 @@
          ((xae-t18-ty-pat-p pat)
           (xae-t18-match-type pat val lenv genv))
          (t (xae-match-constructor hd pargs val lenv genv)))))))
-
 ;; Checks a sequence of sub-patterns for duplicate bound variable names.
 (def xae-pat-check-dups-list (pats genv seen)
   (cond
@@ -1231,7 +1153,6 @@
     (t
      (xae-pat-check-dups-list (cdr pats) genv
        (xae-pat-check-dups (car pats) genv seen)))))
-
 ;; Checks duplicate variables within each (or ...) alternative against the shared outer seen set.
 (def xae-pat-check-dups-or (pats genv base-seen merged-seen)
   (cond
@@ -1240,7 +1161,6 @@
     (t
      (let ((bseen (xae-pat-check-dups (car pats) genv base-seen)))
        (xae-pat-check-dups-or (cdr pats) genv base-seen (map-merge merged-seen bseen))))))
-
 ;; Rejects duplicate pattern variable bindings within a match arm for compiler parity.
 (def xae-pat-check-dups (pat genv seen)
   (cond
@@ -1266,7 +1186,6 @@
          ((xae-t18-rec-pat-p pat) (xae-t18-pat-dups-rec pat genv seen))
          ((xae-t18-ty-pat-p pat) (xae-pat-check-dups (car (xae-t18-parse-ty-pat pat)) genv seen))
          (t (xae-pat-check-dups-list pargs genv seen)))))))
-
 ;; Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
 ;; alternative), mirroring the compiler's binder-consistency rule.
 (def xae-pat-or-vars (pat genv acc)
@@ -1284,20 +1203,17 @@
     ((eq (car pat) 'or)
      (if (pairp (cdr pat)) (xae-pat-or-vars (cadr pat) genv acc) acc))
     (t (xae-pat-or-vars-list (cdr pat) genv acc))))
-
 ;; Folds xae-pat-or-vars over the sub-patterns of a compound pattern.
 (def xae-pat-or-vars-list (pats genv acc)
   (if (pairp pats)
     (xae-pat-or-vars-list (cdr pats) genv (xae-pat-or-vars (car pats) genv acc))
     acc))
-
 ;; Tests whether every key of a variable list is present in a variable map.
 (def xae-var-keys-in-p (ks m)
   (cond
     ((null ks) t)
     ((has m (car ks)) (xae-var-keys-in-p (cdr ks) m))
     (t nil)))
-
 ;; Rejects an or-pattern alternative whose bound variables differ from the first alternative's.
 (def xae-pat-check-or-alts (alts genv ref)
   (if (null alts)
@@ -1306,7 +1222,6 @@
       (if (and (fx= (len vs) (len ref)) (xae-var-keys-in-p (map-keys vs) ref))
         (xae-pat-check-or-alts (cdr alts) genv ref)
         (xae-raise "Match error: or-pattern alternatives must bind identical variables")))))
-
 ;; Validates every or-pattern nested anywhere in a match pattern (non-empty proper list, identical binders),
 ;; raising the compiler's diagnostics.
 (def xae-pat-check-ors (pat genv)
@@ -1323,7 +1238,6 @@
            (xae-pat-check-or-alts (cddr pat) genv (xae-pat-or-vars (cadr pat) genv (map))))
          t)
        (xae-pat-check-ors-list (cdr pat) genv)))))
-
 ;; Applies xae-pat-check-ors to each sub-pattern of a compound pattern.
 (def xae-pat-check-ors-list (pats genv)
   (if (pairp pats)
@@ -1331,7 +1245,6 @@
       (xae-pat-check-ors (car pats) genv)
       (xae-pat-check-ors-list (cdr pats) genv))
     t))
-
 ;; Parses a match clause into #(pat has-guard guard-expr body-forms), validating optional :when guards.
 (def xae-split-match-clause (cl)
   (if (or (not (pairp cl)) (fx< (xae-proper-list-len-loop cl 0) 0))
@@ -1347,7 +1260,6 @@
            (xae-raise "Match error: missing body after :when guard"))
           (t (vec pat t (cadr crest) (cddr crest))))
         (vec pat nil t crest)))))
-
 ;; Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
 (def xae-validate-match-clauses (cls genv is-adt tpset)
   (cond
@@ -1363,7 +1275,6 @@
        (if (and (eq is-adt t) (not (at sc 1)) (eq npat '_) (pairp (cdr cls)))
          (xae-raise "Match error: unreachable arm after wildcard")
          (xae-validate-match-clauses (cdr cls) genv is-adt tpset))))))
-
 ;; Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 (def xae-eval-match-clauses-d (scrut cls lenv genv is-adt (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
@@ -1390,7 +1301,6 @@
                   (if gv
                     (if (null body) (values nil ng) (xae-eval-seq-d body alenv ng d))
                     (xae-eval-match-clauses-d scrut (cdr cls) lenv ng is-adt d))))))))))))
-
 ;; Recognizes built-in Alien type names and reserved keywords that cannot be used as generic type parameters.
 (def xae-known-type-sym-p (sym)
   (if (not (symbolp sym))
@@ -1408,7 +1318,6 @@
           (equal s "function") (equal s "values") (equal s "future")
           (equal s "tuple") (equal s "?") (equal s "struct") (equal s "dyn")
           (equal s "data") (equal s "type") (equal s "module") (equal s "import")))))
-
 ;; Recognizes built-in atomic type names valid bare in type positions (excluding declaration keywords and non-atomic ctors).
 (def xae-atomic-type-sym-p (sym)
   (if (not (symbolp sym))
@@ -1424,7 +1333,6 @@
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
           (equal s "function") (equal s "future") (equal s "strbuf")))))
-
 ;; Built-in type names a user declaration (a trait, a trait constraint or a `(type ...)` alias) may not take.
 ;; `num` / `number` became builtin types in Wave-T11, but the compiler deliberately keeps them out of its reserved
 ;; list (`xa-numeric-type-name-p`), so any declaration may shadow them and a pre-existing `(trait (Num a) ...)` or
@@ -1433,26 +1341,21 @@
   (and (xae-known-type-sym-p sym)
        (let ((s (string-downcase (str sym))))
          (not (or (equal s "num") (equal s "number"))))))
-
 ;; Lists the container base types eligible for ! uniqueness/FBIP annotations.
 (def xae-type-fbip-base-p (s)
   (or (equal s "vec") (equal s "map") (equal s "record") (equal s "strbuf")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
-
 ;; Tests whether a symbol starts with '!' (used for capability and uniqueness type annotations).
 (def xae-sym-bang-p (x)
   (and (symbolp x) (let ((s (str x))) (and (fx> (len s) 0) (fx= (at s 0) 33)))))
-
 ;; Checks whether a surface type expression carries a top-level !-prefixed uniqueness annotation.
 (def xae-type-has-top-bang-p (texpr) -> bool
   (or (xae-sym-bang-p texpr)
       (and (pairp texpr) (xae-sym-bang-p (car texpr)))))
-
 ;; Checks whether a symbol has the syntactic shape of a single !cap/!e/!pure effect atom (length >= 2).
 (def xae-fn-eff-sym-shape-p (x) -> bool
   (and (symbolp x) (let ((s (str x))) (and (fx>= (len s) 2) (fx= (at s 0) 33)))))
-
 ;; Checks whether a non-empty list is a proper list of !-prefixed effect symbols.
 (def xae-fn-eff-list-shape-p (xs) -> bool
   (cond
@@ -1460,7 +1363,6 @@
     ((and (pairp xs) (xae-fn-eff-sym-shape-p (car xs)))
      (xae-fn-eff-list-shape-p (cdr xs)))
     (t nil)))
-
 ;; Checks whether an optional third argument to (fn (A ...) R eff) has valid effect clause syntax.
 (def xae-fn-eff-shape-p (eff) -> bool
   (cond
@@ -1468,13 +1370,11 @@
     ((xae-fn-eff-sym-shape-p eff) t)
     ((pairp eff) (xae-fn-eff-list-shape-p eff))
     (t nil)))
-
 ;; Raises a Type error when a (fn (A ...) R eff) effect clause fails basic syntactic shape validation.
 (def xae-validate-fn-eff-shape (eff)
   (if (xae-fn-eff-shape-p eff)
     t
     (xae-raise (cat "Type error: invalid fn effect specifier " (xae-format-sexp eff)))))
-
 ;; Validates every effect symbol inside a (fn (A ...) R (!cap1 !e ...)) effect list against builtin caps and effset.
 (def xae-validate-fn-eff-list (xs effset)
   (cond
@@ -1490,7 +1390,6 @@
            (if (or (xae-cap-name-valid-p base) (has effset low))
              (xae-validate-fn-eff-list (cdr xs) effset)
              (xae-raise (cat "Type error: unknown effect " low)))))))))
-
 ;; Validates a (fn (A ...) R eff) effect clause: (), !pure, a single !cap/declared !e, or a proper list of !cap/declared !e.
 (def xae-validate-fn-eff (eff effset)
   (cond
@@ -1507,7 +1406,6 @@
      (xae-validate-fn-eff-list eff effset))
     (t
      (xae-raise (cat "Type error: invalid fn effect specifier " (xae-format-sexp eff))))))
-
 ;; Validates a !-prefixed uniqueness type annotation and returns its lowercase base container name.
 (def xae-check-bang-type (typ)
   (let* ((s (if (stringp typ) typ (str typ)))
@@ -1515,7 +1413,6 @@
     (if (xae-type-fbip-base-p base)
       base
       (xae-raise "Uniqueness annotation ! only supported on vec/map/i64-vec/f64-vec/f32-vec/i32-vec/u8-vec"))))
-
 ;; Validates every type expression element in a proper type argument list with the given allow-bang policy (disallowing (values ...)).
 (def xae-validate-type-expr-list (xs allow-bang)
   (cond
@@ -1525,7 +1422,6 @@
        (xae-validate-type-expr-bangs-in (car xs) allow-bang nil)
        (xae-validate-type-expr-list (cdr xs) allow-bang)))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Validates !-uniqueness annotations (disallowing nested !), return-only (values ...), container arities, and non-type/reserved/wildcard args.
 (def xae-validate-type-expr-bangs-in (texpr allow-bang allow-val)
   (cond
@@ -1634,20 +1530,16 @@
      (if (eq allow-bang t)
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))
        (xae-raise (cat "Type error: invalid type argument " (xae-format-sexp texpr)))))))
-
 ;; Top-level entry validating !-uniqueness annotations, non-return (values ...) bans, and container type arguments.
 (def xae-validate-type-expr-bangs (texpr)
   (xae-validate-type-expr-bangs-in texpr t nil))
-
 ;; Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future, pid, or).
 (def xae-builtin-type-ctor-p (s)
   (or (equal s "vec") (equal s "pvec") (equal s "list") (equal s "map") (equal s "pair")
       (equal s "values") (equal s "fn") (equal s "function") (equal s "struct") (equal s "dyn")
       (equal s "?") (equal s "tuple") (equal s "future") (equal s "pid") (equal s "or")))
-
 ;; Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
 (def xae-vec-len-max () -> i64 1048576)
-
 ;; Classifies a length-index argument of (vec T N) / (f64-vec N): t for a usable index (an in-range integer or a
 ;; Wave-T12 length variable), nil when the argument is not an index at all (so the caller reports its own arity
 ;; error), and a range error for an out-of-bounds integer.
@@ -1660,18 +1552,15 @@
     ((and (>= x 0) (<= x (xae-vec-len-max))) t)
     (t (xae-raise (cat "Type error: " disp " length index " (str x)
                        " is out of range 0.." (str (xae-vec-len-max)))))))
-
 ;; Non-raising length-index predicate used by the shape-only type recognizers that must never abort a disambiguation.
 (def xae-vec-len-ok-p (x) -> bool
   (or (xae-t12-len-sym-p x)
       (xae-t21-len-shape-p x)
       (and (numberp x) (not (f64p x)) (>= x 0) (<= x (xae-vec-len-max)))))
-
 ;; Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).
 (def xae-typed-vec-head-p ((s str)) -> bool
   (or (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
       (equal s "i32-vec") (equal s "u8-vec")))
-
 ;; Runtime descriptor prefix of a length-indexed typed array, keyed by its unbanged head name.
 (def xae-typed-vec-pfx ((s str)) -> str
   (cond
@@ -1680,22 +1569,18 @@
     ((equal s "f32-vec") "f32vn:")
     ((equal s "i32-vec") "i32vn:")
     (t "u8vn:")))
-
 ;; True for a (vec T N) / (!vec T N) argument list, raising on an out-of-range integer index.
 (def xae-vec-len-form-p (args (n i64) (disp str)) -> bool
   (and (fx= n 2) (xae-vec-len-index-p (cadr args) disp)))
-
 ;; True for a (f64-vec N) .. (u8-vec N) argument list, raising on an out-of-range integer index.
 (def xae-typed-vec-len-form-p (args (n i64) (disp str)) -> bool
   (and (fx= n 1) (xae-vec-len-index-p (car args) disp)))
-
 ;; Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
 ;; apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
 (def xae-eff-sym-shape-p (x) -> bool
   (and (xae-sym-bang-p x)
        (let ((base (xae-unbang-type-str x)))
          (and (fx> (len base) 0) (not (xae-type-fbip-base-p base))))))
-
 ;; True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
 (def xae-eff-list-elems-shape-p (xs) -> bool
   (cond
@@ -1706,12 +1591,10 @@
             (not (equal (xae-unbang-type-str h) "pure"))
             (xae-eff-list-elems-shape-p (cdr xs)))))
     (t nil)))
-
 ;; Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
 (def xae-eff-arg-shape-p (x) -> bool
   (or (xae-eff-sym-shape-p x)
       (and (pairp x) (xae-eff-list-elems-shape-p x))))
-
 ;; Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
 (def xae-eff-list-type-arg-p (xs effset) -> bool
   (cond
@@ -1722,15 +1605,12 @@
        (and (or (xae-cap-name-valid-p base) (has effset low))
             (xae-eff-list-type-arg-p (cdr xs) effset))))
     (t nil)))
-
 ;; True for a non-empty proper list of effect symbols such as `(!io !fs)` or `(!io !e)` (shape only).
 (def xae-eff-list-shape-p (x) -> bool
   (and (pairp x) (xae-eff-list-elems-shape-p x)))
-
 ;; True when a lowercased parameter string from a declaration header is an `!e` effect parameter.
 (def xae-tparam-is-eff-p ((s str)) -> bool
   (and (fx> (len s) 1) (fx= (at s 0) 33)))
-
 ;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
 ;; a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
 (def xae-eff-type-arg-p (x effset) -> bool
@@ -1742,7 +1622,6 @@
     ((and (pairp x) (xae-eff-list-elems-shape-p x))
      (xae-eff-list-type-arg-p x effset))
     (t nil)))
-
 ;; Validates one positional argument of a user-declared parameterized type against its formal parameter kind.
 ;; Effect slots of a type alias are checked lazily, as the compiler's alias expander does: an argument is validated
 ;; only where the expanded body uses it (an unused `(Phantom i64)` is accepted, while `(Handler i64)` fails once the
@@ -1769,7 +1648,6 @@
         (xae-raise (cat "Type error: type " tname " expects an effect argument for " fp ", got " (xae-format-sexp x))))))
     (t
      (xae-validate-type-expr x smap tpset effset t nil))))
-
 ;; Validates every positional argument of a user-declared parameterized type against its formal parameters.
 (def xae-validate-targ-list-pos (xs dparams is-alias (tname str) smap tpset effset)
   (cond
@@ -1779,7 +1657,6 @@
        (xae-validate-targ-pos (car xs) (if (pairp dparams) (car dparams) nil) is-alias tname smap tpset effset)
        (xae-validate-targ-list-pos (cdr xs) (if (pairp dparams) (cdr dparams) nil) is-alias tname smap tpset effset)))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Shape-only mirror of xae-validate-targ-list-pos for the !-annotation pass, where no declaration table is known yet.
 (def xae-validate-targ-list-shape (xs)
   (cond
@@ -1791,7 +1668,6 @@
          (xae-validate-type-expr-bangs-in (car xs) nil nil))
        (xae-validate-targ-list-shape (cdr xs))))
     (t (xae-raise "Type error: malformed type argument list"))))
-
 ;; Validates and lowercases generic type parameters and !-prefixed effect parameters for struct/data/type headers,
 ;; rejecting reserved names, slashes, concrete capability binders, and duplicates.
 (def xae-parse-tparams-loop (ps nstr seen acc)
@@ -1826,7 +1702,6 @@
              (xae-raise (cat "Type error: duplicate type parameter " low " in " nstr)))
             (t
              (xae-parse-tparams-loop (cdr ps) nstr (put seen low t) (cons low acc)))))))))
-
 ;; Validates the trait names of one `(tp Trait ...)` constrained type parameter, rejecting non-symbols,
 ;; reserved type names, and repeats.
 (def xae-parse-tcon-traits (ts (nstr str) (low str) seen acc)
@@ -1840,7 +1715,6 @@
             (xae-raise (cat "Type error: duplicate trait constraint " tlow
                             " on type parameter " low " in " nstr))
             (xae-parse-tcon-traits (cdr ts) nstr low (put seen tlow t) (cons tlow acc))))))))
-
 ;; Parses one `(tp Trait ...)` constrained generic type-parameter entry of a def header into (values tp traits).
 (def xae-parse-tcon-entry (p (nstr str) seen)
   (if (or (fx< (xae-proper-list-len-loop p 0) 2) (not (symbolp (car p))) (null (car p)))
@@ -1854,7 +1728,6 @@
         ((has seen low)
          (xae-raise (cat "Type error: duplicate type parameter " low " in " nstr)))
         (t (values low (xae-parse-tcon-traits (cdr p) nstr low (map) nil)))))))
-
 ;; Validates generic type parameters, `(a Trait ...)` trait constraints, `:where` constraints, and `!`-prefixed effect
 ;; parameters in a def/defun header, returning (values tparams eparams constraints where-constraints).
 (def xae-parse-fn-tparams-loop (ps nstr seen tpacc epacc cacc)
@@ -1898,7 +1771,6 @@
               (xae-raise (cat "Type error: duplicate type parameter " low " in " nstr)))
              (t
               (xae-parse-fn-tparams-loop (cdr ps) nstr (put seen low t) (cons low tpacc) epacc cacc)))))))))
-
 ;; Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 (def xae-parse-type-hdr (hdr errpfx)
   (cond
@@ -1915,14 +1787,12 @@
          (let ((tps (xae-parse-tparams-loop (cdr hdr) nstr (map) nil)))
            (vec nstr (xae-proper-list-len-loop tps 0) tps)))))
     (t (xae-raise (cat errpfx ": expected type name")))))
-
 ;; Extracts the function or type name symbol from a plain symbol or generic (Name T ...) header, or nil if invalid.
 (def xae-def-hdr-name (hdr)
   (cond
     ((and (symbolp hdr) (not (null hdr))) hdr)
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
     (t nil)))
-
 ;; Parses a def/def-/defun/defun-local header (name or (name tp1 (tp2 Trait ...) ... !e ... [:where ...])) into
 ;; #(name-sym tparams tpset eparams effset constraints where-constraints).
 (def xae-parse-fn-hdr (hdr)
