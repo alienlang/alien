@@ -1517,9 +1517,23 @@
     (let* ((c (if (fx< cap 8) 8 cap)) (s (wb/stage-size c rows)) (k (fx/ (fx+ (gp/stage-words s) 511) 512)))
       (open-in dir (wr* (st-new c) (hx wbs) s (hx wbk) (if (fx> s 0) k 0)) sync "")))
   ;; Open the files of dir for the fresh state s0, then format or recover.
+  ;; 1 when path means the file that fd has open, 0 when it means another one or none, else -errno.
+  (def- named ((fd i64) (path str)) -> i64 (!fs-ro)
+    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 0)))
+      (cond ((not (vecp a)) a) ((not (vecp b)) (if (fx= b -2) 0 b)) ((and (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1))) 1) (t 0))))
+  ;; Lock pager.db (path), open as fd, and give (fd . the status of the lock). A vacuum renames a new file onto that name: whoever
+  ;; opened the old one before, and locks it after the vacuum has closed it, would commit into a file that is gone. So with the lock
+  ;; held the name has to mean this file still; else the one of the name is opened and locked, n times at most, and then it counts
+  ;; as locked (-11).
+  (def- lock-named ((path str) (fd i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
+    (let ((lk (if (fx>= fd 0) (fd-flock fd 6) -1)))
+      (if (or (fx< fd 0) (and (fx< lk 0) (not (fx= lk -38)))) (cons fd lk)
+        (let ((same (named fd path)))
+          (cond ((fx= same 1) (cons fd lk)) ((fx< same 0) (cons fd -5)) ((fx= n 0) (cons fd -11))
+                (t (let ((_c (fd-close fd))) (lock-named path (fd-open path 6 420) (fx- n 1)))))))))
   (def- open-in ((dir str) (s0 !i64-vec) (sync i64) (dep str)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((_d (wb/ensure-dir dir)) (dbfd (fd-open (cat dir "/pager.db") 6 420)) (wfd (fd-open (cat dir "/pager.wal") 6 420))
-           (lk (if (fx>= dbfd 0) (fd-flock dbfd 6) -1)) (lk-ok (or (fx>= lk 0) (fx= lk -38)))
+    (let* ((_d (wb/ensure-dir dir)) (path (cat dir "/pager.db")) (first (fd-open path 6 420)) (wfd (fd-open (cat dir "/pager.wal") 6 420))
+           (held (lock-named path first 8)) (dbfd (car held)) (lk (cdr held)) (lk-ok (or (fx>= lk 0) (fx= lk -38)))
            (ring (if (and (fx>= dbfd 0) (fx>= wfd 0) lk-ok) (uring-open 64) -1)) (dl (if (fx<= (len dir) 3584) (len dir) 0))
            ((s1 !i64-vec) (wr* (wb/dir-store s0 (sub dir 0 dl) 0 (rx dpath)) (hx dirlen) dl (hx dbfd) dbfd (hx walfd) wfd
                                (hx ring) (if (fx> ring 0) ring -1) (hx sync) (if (fx= sync 0) 0 1))))
