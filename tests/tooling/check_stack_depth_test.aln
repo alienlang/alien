@@ -1,6 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/check_stack_depth_test.aln -- Positive, adversarial-regression (Round 1 + Round 2 audit),
 ;;; O(V+E) scaling, real Alien `--lib --out-obj`, and portable pure-Alien objdump parity test suite.
+;;;
+;;; The C below is not a harness. The verifier has to accept and reject the code that GCC and Clang really emit, at
+;;; the optimization levels and with the stack protector and CET flags that each check names, so an Alien or
+;;; hand-assembled object in its place would only retest the synthetic tables. A configured CC gets one check of its
+;;; own, and it never stands in for the named GCC or Clang checks.
 
 (import stack_depth_x64 :as x64)
 (import stack_depth :as sd)
@@ -8,6 +13,27 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; True only in explicit strict no-skip mode (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS). Plain CI=true/CI=1 stays [SKIP] per the global CI rule.
+(def- w147-strict-mode-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; True when CC is unset, empty, or the bare default "cc" with no extra args. Make passes CC=cc, so that value and an empty CC mean "no caller-chosen compiler" rather than a bad path.
+(def- w147-cc-is-default-p () -> bool (!exec)
+  (let ((raw (sh/getenv "CC")))
+    (cond ((null raw) t)
+          ((not (stringp raw)) t)
+          ((equal (s/trim raw) "") t)
+          ((equal (s/trim raw) "cc") t)
+          (t nil))))
+
+;; CC that is unset, empty or bare "cc" with no cc/gcc/clang on PATH is absent, not a bad value: return nil via the optional resolver so the suite can [SKIP] (or fail in explicit strict mode). Any other CC that names nothing runnable errors before any temp directory exists.
+(def- w147-cc-command () -> (list str) (!fs-ro !exec !try)
+  (if (w147-cc-is-default-p) (ch/optional-cc-command) (ch/cc-command)))
 
 ;; ---- Hygienic Macros & Table Specs ----
 
@@ -85,10 +111,11 @@
         ((eq hd 'check) `(let ((st# (chk ,st ,@tl))) (st-run st# ,@rest)))
         (t `(let ((st# (,hd ,st ,@tl))) (st-run st# ,@rest)))))))
 
-;; Run `body` with `var` bound to resolved host binary `tool`, or record `[SKIP]` for each label in `skip-lbls`.
+;; Run `body` with `var` bound to the argument list of the host tool `tool`, resolved through the shared harness, or
+;; record `[SKIP]` for each label in `skip-lbls`. The tool keeps its name: a check that names GCC never runs Clang.
 (defmacro with-tool (st var tool skip-lbls &rest body)
-  `(let ((t# (sh/which ,tool)))
-     (if (or (null t#) (fx= (len t#) 0))
+  `(let ((t# (ch/compiler-command "" (list ,tool))))
+     (if (null t#)
        (skip-many ,st ,skip-lbls (cat ,tool " not found"))
        (let ((,var t#)) ,@body))))
 
@@ -106,13 +133,16 @@
       (print (cat "[FAIL] " lbl (if (fx> (len detail) 0) (cat ": " detail) "")))
       (list (at st 0) (fx+ (at st 1) 1) (at st 2)))))
 
-;; Record one skipped optional check with explicit `[SKIP]` diagnostic.
-(def- skip-chk ((st (list i64)) (lbl str) (why str)) -> (list i64) !io
-  (print (cat "[SKIP] " lbl ": " why))
-  (list (at st 0) (at st 1) (fx+ (at st 2) 1)))
+;; Record one skipped optional check with explicit `[SKIP]` diagnostic. Explicit strict no-skip mode (`--no-skip`,
+;; `ALIEN_NO_SKIP`, `ALIEN_STRICT_TESTS`) makes the missing tool a failure instead, because the checks that
+;; need GCC, Clang and objdump are the ones that prove the verifier against real compiler output. Plain CI=true stays [SKIP].
+(def- skip-chk ((st (list i64)) (lbl str) (why str)) -> (list i64) (!io !exec)
+  (if (w147-strict-mode-p)
+    (chk st lbl nil (cat why " (strict no-skip mode)"))
+    (progn (print (cat "[SKIP] " lbl ": " why)) (list (at st 0) (at st 1) (fx+ (at st 2) 1)))))
 
 ;; Record `[SKIP]` for every label in `lbls` with shared reason `why`.
-(def- skip-many ((st (list i64)) (lbls (list str)) (why str)) -> (list i64) !io
+(def- skip-many ((st (list i64)) (lbls (list str)) (why str)) -> (list i64) (!io !exec)
   (if (null lbls) st (skip-many (skip-chk st (car lbls) why) (cdr lbls) why)))
 
 ;; True when trimmed string `raw` parses as valid RFC 8259 JSON.
@@ -380,20 +410,20 @@
       (if (fx= want-rc 0) (at r 2) (at r 1)))))
 
 ;; Compile existing C file `src-p` into `obj-p` with `cc` + `flags`; invoke `on-ok` with object bytes or fail `fail-lbl`.
-(def- with-cc-obj ((st (list i64)) (cc str) (flags (list str)) (src-p str) (obj-p str)
+(def- with-cc-obj ((st (list i64)) (cc (list str)) (flags (list str)) (src-p str) (obj-p str)
                    (fail-lbl str) (on-ok (fn ((list i64) str) (list i64) !io))) -> (list i64) (!io !fs-ro !exec)
-  (let ((rc (sh/exec-cmd (append (cons cc flags) (list "-c" src-p "-o" obj-p)) "")))
+  (let ((rc (sh/exec-cmd (append cc (append flags (list "-c" src-p "-o" obj-p))) "")))
     (if (fx= (at rc 0) 0) (on-ok st (read-file obj-p)) (chk st fail-lbl nil (at rc 2)))))
 
 ;; Write C source `code` to `src-p`, compile with `cc` + `flags` to `obj-p`, and assert `chk-pass`.
-(def- cc-pass ((st (list i64)) (cc str) (flags (list str)) (src-p str) (obj-p str) (code str)
+(def- cc-pass ((st (list i64)) (cc (list str)) (flags (list str)) (src-p str) (obj-p str) (code str)
                (lbl str) (fail-lbl str) (opts sd/VerifyOpts)) -> (list i64) (!io !fs !fs-ro !exec)
   (let ((_w (write-file src-p code)))
     (with-cc-obj st cc flags src-p obj-p fail-lbl
       (lambda ((s (list i64)) (bs str)) (chk-pass s lbl bs opts)))))
 
 ;; Write C source `code` to `src-p`, compile with `cc` + `flags` to `obj-p`, and assert `chk-viol`.
-(def- cc-viol ((st (list i64)) (cc str) (flags (list str)) (src-p str) (obj-p str) (code str)
+(def- cc-viol ((st (list i64)) (cc (list str)) (flags (list str)) (src-p str) (obj-p str) (code str)
                (lbl str) (fail-lbl str) (opts sd/VerifyOpts) (sub-msg str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let ((_w (write-file src-p code)))
     (with-cc-obj st cc flags src-p obj-p fail-lbl
@@ -417,16 +447,29 @@
     (t st)))
 
 ;; Compile existing C file `src-p` to `obj-p` and assert `chk-pass`.
-(def- cc-file-pass ((st (list i64)) (cc str) (flags (list str)) (src-p str) (obj-p str)
+(def- cc-file-pass ((st (list i64)) (cc (list str)) (flags (list str)) (src-p str) (obj-p str)
                     (lbl str) (fail-lbl str) (opts sd/VerifyOpts)) -> (list i64) (!io !fs-ro !exec)
   (with-cc-obj st cc flags src-p obj-p fail-lbl
     (lambda ((s (list i64)) (bs str)) (chk-pass s lbl bs opts))))
 
 ;; Compile existing C file `src-p` to `obj-p` and run `chk-ssp-real-obj`.
-(def- cc-ssp ((st (list i64)) (cc str) (flags (list str)) (src-p str) (obj-p str)
+(def- cc-ssp ((st (list i64)) (cc (list str)) (flags (list str)) (src-p str) (obj-p str)
               (tag str) (fail-lbl str) (want-n i64) (tight i64)) -> (list i64) (!io !fs-ro !exec)
   (with-cc-obj st cc flags src-p obj-p fail-lbl
     (lambda ((s (list i64)) (bs str)) (chk-ssp-real-obj s tag bs want-n tight))))
+
+;; The two programs that more than one round compiles. Round 5 reads them plain, the Ubuntu flag matrix reads the
+;; same text again with CET and with the stack protector, and a configured CC reads the first one, so the checks
+;; compare compilers and flags over one program instead of over copies that could drift apart.
+(def- put-src () -> str
+  (cat "__attribute__((noinline)) void put(long *p, long v){*p=v;}\n"
+    "long f(long x){long y; put(&y,x); return y+1;}\n"))
+
+;; A call chain whose middle frame holds a volatile local that it passes by address.
+(def- vol-src () -> str
+  (cat "__attribute__((noinline)) int c(volatile int *p){*p=*p+1; return *p;}\n"
+    "__attribute__((noinline)) int b(int x){volatile int v=x; return c(&v);}\n"
+    "int a(int x){return b(x)+1;}\n"))
 
 ;; ---- Group 1: Positive soundness checks (high-byte regs, endbr64, align-1, shrink-wrap, Pattern B, cross-sec) ----
 
@@ -832,9 +875,9 @@
     (push-offs v (fx+ i 1) (strbuf-push-str! (strbuf-push-i64! sb (x64/x64insn-off (at v i))) "\n"))))
 
 ;; Portable pure-Alien cross-check of exact instruction boundaries against `objdump -d --insn-width=16`.
-(def- check-objdump-parity ((st (list i64)) (obj-path str) (lbl str)) -> (list i64) (!io !fs-ro !exec)
+(def- check-objdump-parity ((st (list i64)) (obj-path str) (lbl str)) -> (list i64) (!io !fs-ro !exec !try)
   (with-tool st od "objdump" (list lbl)
-    (let ((r (sh/exec-cmd (list od "-d" "--insn-width=16" obj-path) "")))
+    (let ((r (sh/exec-cmd (append od (list "-d" "--insn-width=16" obj-path)) "")))
       (if (not (fx= (at r 0) 0))
         (chk st lbl nil (cat "objdump failed rc=" (str (at r 0)) " " (at r 2)))
         (match (x64/parse-elf64-obj (read-file obj-path))
@@ -873,7 +916,7 @@
                 (s/contains (sd/format-verify-report vr-cdot) "mov %rsp from untracked register")) ""))))))
 
 ;; Compile and verify real Alien `--lib --out-obj` objects (`%gs:`, `--lib-tc=r15`, pure fast export & `c_dot`) + CLI.
-(def- run-real-tests ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-real-tests ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (st-run st
     (bind (alien-bin (sh/abs-path "build/alien")) (alien-run (sh/abs-path "build/alien-run"))
           (lib-d (sh/abs-path "lib")) (cli-scr (sh/abs-path "tools/scripts/check_stack_depth.aln"))
@@ -1132,7 +1175,7 @@
 
 ;; Round 4 usability gate: real multi-function compiled Alien `.o` libraries (`%gs`, `--lib-tc=r15`, freestanding,
 ;; Typed Alien-S) AND real `gcc -O0` `a -> b -> c` with `%rbp` frames PASS WHOLE with 0 false violations!
-(def- run-r4-real-whole ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-r4-real-whole ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (st-run st
     (bind (alien-bin (sh/abs-path "build/alien")) (d0 (vopts)) (o256 (vopts :max 256 :req t :gcyc t :entry "xfn_4"))
           (src-rec (cat tdir "/whole_rec.aln")) (obj-gs (cat tdir "/whole_rec_gs.o")) (obj-r15 (cat tdir "/whole_rec_r15.o"))
@@ -1312,7 +1355,7 @@
 
 ;; Round 5 real-compiler regressions: Alien `--lib --lib-shared-rt` WITH `(export-c ...)` (`%gs` & `--lib-tc=r15`),
 ;; `gcc -O0` `put(&y, x)` & `a -> b -> c` with `&v`, `gcc -O0` `abort()`, and `gcc -O2` red-zone leaf!
-(def- run-r5-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-r5-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (st-run st
     (bind (alien-bin (sh/abs-path "build/alien")) (tr (sd/verifyopts-with-trust-alien-rt (vopts) t))
           (src-ex (cat tdir "/exp_whole.aln")) (obj-egs (cat tdir "/exp_gs.o")) (obj-er15 (cat tdir "/exp_r15.o"))
@@ -1337,13 +1380,10 @@
         (st-run s
           (bind (f0 (list "-O0" "-fno-stack-protector")))
           (cc-pass gcc f0 (cat tdir "/put.c") (cat tdir "/put.o")
-            (cat "__attribute__((noinline)) void put(long *p, long v){*p=v;}\n"
-              "long f(long x){long y; put(&y,x); return y+1;}\n")
+            (put-src)
             "real(R5-Item1a): gcc -O0 put(&y, x) PASSES WHOLE" "real(R5-Item1a): compile put.c" (vopts :max 128))
           (cc-pass gcc f0 (cat tdir "/vol.c") (cat tdir "/vol.o")
-            (cat "__attribute__((noinline)) int c(volatile int *p){*p=*p+1; return *p;}\n"
-              "__attribute__((noinline)) int b(int x){volatile int v=x; return c(&v);}\n"
-              "int a(int x){return b(x)+1;}\n")
+            (vol-src)
             "real(R5-Item1b): gcc -O0 a -> b -> c with &v PASSES WHOLE" "real(R5-Item1b): compile vol.c" (vopts :max 128))
           (cc-viol gcc (list "-O0") (cat tdir "/ab.c") (cat tdir "/ab.o")
             "#include <stdlib.h>\nvoid a(void){abort();}\n"
@@ -1400,7 +1440,7 @@
       d0 "leave with unknown")))
 
 ;; Round 6 Sub-Pass A real-compiler regressions: Opus/Sol gcc -O1/-O2 red-zone repros + gcc/clang -O0 &local/struct-local!
-(def- run-r6-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-r6-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((rz-src (cat "long g(long x){ char buf[100]; volatile char *p = buf; "
                    "for (int i = 0; i < 100; i++) p[i] = (char)x; return p[50]; }\n"))
          (sol-src (cat "long redzone_alias(long x) { volatile long a[14]; volatile long *p = a; "
@@ -1745,7 +1785,7 @@
 
 ;; Round 7 real-compiler regressions: Fix #4 (`gcc -O0`/`clang -O0` spilled `&local` ptr) & Fix #5 (default fail-closed
 ;; on real Alien f64/9-type `--lib --lib-shared-rt` exports + CLI `--trust-alien-rt` flag)!
-(def- run-r7-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-r7-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (st-run st
     (bind (alien-run (sh/abs-path "build/alien-run")) (lib-d (sh/abs-path "lib"))
           (cli-scr (sh/abs-path "tools/scripts/check_stack_depth.aln"))
@@ -2068,7 +2108,7 @@
                (cat "len=" (str (len vs)) " dt=" (str dt))))))))))
 
 ;; Round 9 real-compiler regressions: `gcc -O0` & `clang -O0` local array `disp(%rbp,%idx,s)` (`disp < 0`) PASS!
-(def- run-r9-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-r9-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let ((arr-src "int f_arr(int i, int j) { int a[4] = {0,1,2,3}; a[i & 3] = 42; return a[j & 3]; }\n")
         (f0 (list "-O0" "-fno-stack-protector")) (d0 (vopts)))
     (st-run st
@@ -2157,16 +2197,13 @@
 
 ;; Real Ubuntu 24.04 flag matrix (`-fstack-protector-strong -fcf-protection=full -fPIE`
 ;; and `-fno-stack-protector -fcf-protection=full -fPIE`) for `put(&y, x)` and `a -> b -> c`.
-(def- run-gcc13-ssp-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- run-gcc13-ssp-real ((st (list i64)) (tdir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((cap128 (vopts :max 128))
          (f-no (list "-O0" "-fno-stack-protector" "-fcf-protection=full" "-fPIE"))
          (f-sp (list "-O0" "-fstack-protector-strong" "-fcf-protection=full" "-fPIE"))
          (pc (cat tdir "/g13_put.c")) (vc (cat tdir "/g13_vol.c"))
-         (_wp (write-file pc (cat "__attribute__((noinline)) void put(long *p, long v){*p=v;}\n"
-                               "long f(long x){long y; put(&y,x); return y+1;}\n")))
-         (_wv (write-file vc (cat "__attribute__((noinline)) int c(volatile int *p){*p=*p+1; return *p;}\n"
-                               "__attribute__((noinline)) int b(int x){volatile int v=x; return c(&v);}\n"
-                               "int a(int x){return b(x)+1;}\n"))))
+         (_wp (write-file pc (put-src)))
+         (_wv (write-file vc (vol-src))))
     (st-run st
       (with s
         (with-tool s gcc "gcc" (list "real(GCC13-CET): gcc -O0 no-ssp+CET+PIE" "real(GCC13-SSP): gcc -O0 ssp+CET+PIE")
@@ -2183,9 +2220,21 @@
             (cc-ssp clang f-sp pc (cat tdir "/g13_cl_p_sp.o") "real(GCC13-SSP-CL1a): clang put(&y,x)" "real(GCC13-SSP-CL1a): compile" 1 16)
             (cc-ssp clang f-sp vc (cat tdir "/g13_cl_v_sp.o") "real(GCC13-SSP-CL1b): clang a->b->c" "real(GCC13-SSP-CL1b): compile" 2 32)))))))
 
+;; The compiler that CC names, when the caller names one: its `-O0` object has to pass whole, and a CC that can't
+;; compile fails here instead of passing quietly because the named GCC and Clang checks still ran. It carries no
+;; byte cap, since a frame size belongs to one compiler and the named checks already hold each of theirs to one.
+;; With no CC (unset, empty or bare "cc" and no cc/gcc/clang on PATH), this is a [SKIP] or a strict failure.
+(def- run-cc-real ((st (list i64)) (tdir str) (cc (list str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (if (null cc) (skip-many st (list "real(CC): the configured C compiler -O0 put(&y, x) PASSES WHOLE" "real(CC): compile put.c with the configured CC") "C compiler not found")
+    (cc-pass st cc (list "-O0" "-fno-stack-protector") (cat tdir "/cc_put.c") (cat tdir "/cc_put.o") (put-src)
+      "real(CC): the configured C compiler -O0 put(&y, x) PASSES WHOLE" "real(CC): compile put.c with the configured CC" (vopts))))
+
 ;; Main test runner entrypoint (exit 0 iff 0 failures).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((st-syn (st-run (list 0 0 0)
+  ;; Resolving CC comes first, before any temporary directory exists, so a CC that names nothing runnable or that
+  ;; doesn't parse leaves nothing behind.
+  (let* ((cc (w147-cc-command))
+         (st-syn (st-run (list 0 0 0)
                    (run-positive) (run-neg-dec-cfg) (run-neg-dataflow-guards)
                    (run-r3-dec-elf) (run-r3-flow-guards) (run-scaling-test)
                    (run-r4-opus-a) (run-r4-opus-b) (run-r4-sol) (run-r4-scale)
@@ -2197,7 +2246,7 @@
                      (st-run st-syn
                        (run-real-tests td) (run-r4-real-whole td)
                        (run-r5-real td) (run-r6-real td) (run-r6-subpass-b-real td)
-                       (run-r7-real td) (run-r9-real td) (run-gcc13-ssp-real td)))))
+                       (run-r7-real td) (run-r9-real td) (run-gcc13-ssp-real td) (run-cc-real td cc)))))
          (pass (at st-all 0)) (fail (at st-all 1)) (skp (at st-all 2)))
     (print (cat "=== stack_depth test summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skp) " ==="))
     (if (fx= fail 0)

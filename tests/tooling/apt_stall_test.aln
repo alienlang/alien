@@ -14,8 +14,17 @@
 ;;; Usage: ./tests/tooling/apt_stall_test.aln
 
 (import crypto :as crypto)
+(import data.yaml :as yaml)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
+
+;; True only in explicit strict no-skip mode (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS). Plain CI=true/CI=1 stays [SKIP] per the global CI rule.
+(def- w147-strict-mode-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; SHA-256 of the reviewed functions, without the indentation of their first line. A new text needs a review first.
 (def- helper-pin () -> str
@@ -170,23 +179,60 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
     (let ((w (cat " " (s/replace-all (s/replace-all x "\t" " ") "bin/apt" " apt") " ")))
       (or (s/contains w " apt ") (s/contains w " apt-get ") (s/contains w "apt_install")))))
 
-;; The only text that may end a step before the functions, and only right in front of them in cold-bootstrap-x64: it proves
-;; that nothing has to be installed. A new text needs a review first, like the functions.
-(def- probe () -> str
-  (cat "          if command -v make > /dev/null \\\n"
-       "             && printf '#include <math.h>\\nint main(int c, char **v) { (void)v; return (int)floor(c / 2.0); }\\n' \\\n"
-       "                | cc -std=c11 -x c - -o /dev/null -lm; then\n"
-       "            echo \"[OK] make and a C11 compiler with libm are on the image\"\n"
-       "            exit 0\n"
-       "          fi\n"))
+;; SHA-256 of the six lines (joined with line feeds) of the only text that may end a step before the functions, and only
+;; right in front of them in cold-bootstrap-x64: it proves that nothing has to be installed. The test pins it by digest,
+;; like the functions and the checks below, so the cold-bootstrap probe that the workflow itself runs stays only in the
+;; workflow. A new text needs a review first, like the functions.
+(def- probe-pin () -> str
+  "fd2d7ccbbef036fd6470a8d6c538656fa0822c6a05d5ef041aea94574abc0eda")
 
-;; The lines from the functions on, when lines start with the lines of want and the functions follow at once, else nil.
-(def- after-probe ((lines (list str)) (want (list str))) -> (list str)
+;; The first n of lines in front of the rest, as a pair, or nil when there are fewer than n. acc has them so far, in reverse.
+(def- take-lines ((lines (list str)) (n i64) (acc (list str))) -> (? (pair (list str) (list str)))
+  (cond ((fx= n 0) (cons (reverse acc) lines)) ((null lines) nil) (t (take-lines (cdr lines) (fx- n 1) (cons (car lines) acc)))))
+
+;; The lines from the functions on, when lines start with the reviewed probe and the functions follow at once, else nil.
+;; The digest is taken only where the functions really follow six lines on, so the other lines of the job cost no hashing.
+(def- after-probe ((lines (list str))) -> (list str)
+  (let ((r (take-lines lines 6 nil)))
+    (if (and (pairp r) (pairp (cdr r)) (s/starts-with (car (cdr r)) "          # Same text in every job.")
+             (equal (crypto/sha256-hex (string-join (car r) "\n")) (probe-pin)))
+      (cdr r) nil)))
+
+;; Re-indent a decoded YAML `run` scalar line by 10 spaces (keeping empty lines empty) so the pinned SHA-256
+;; digests match the workflow file's 10-space block scalar indentation bit for bit.
+(def- indent10-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((l (car xs)))
+      (indent10-lines (cdr xs) (cons (if (equal l "") "" (cat "          " l)) acc)))))
+
+;; Scan lines of a cold-bootstrap-x64 step's `run` script for the reviewed 6-line probe right before `# Same text`.
+(def- probe-in-lines ((lines (list str))) -> (? str)
   (cond
     ((null lines) nil)
-    ((or (null want) (equal (car want) "")) (if (s/starts-with (car lines) "          # Same text in every job.") lines nil))
-    ((equal (car lines) (car want)) (after-probe (cdr lines) (cdr want)))
-    (t nil)))
+    ((pairp (after-probe lines))
+     (let ((r (take-lines lines 6 nil)))
+       (if (pairp r) (cat (string-join (car r) "\n") "\n") nil)))
+    (t (probe-in-lines (cdr lines)))))
+
+;; Walk the parsed YAML steps of cold-bootstrap-x64 to locate the reviewed probe block.
+(def- probe-in-steps ((steps (list yaml/YVal))) -> (? str)
+  (if (null steps)
+    nil
+    (let ((hit (match (yaml/yaml-get-str (car steps) "run")
+                 ((res/Some r) (probe-in-lines (indent10-lines (s/split-lines r) nil)))
+                 (_ nil))))
+      (if (stringp hit) hit (probe-in-steps (cdr steps))))))
+
+;; The reviewed probe block as the workflow has it (with a trailing line feed per line), located via the real
+;; YAML 1.2 parser (`data.yaml`) under top-level `jobs -> cold-bootstrap-x64 -> steps[*].run`.
+(def- probe ((yml str)) -> str
+  (let ((r (match (yaml/yaml-parse yml)
+             ((res/Ok doc)
+              (match (yaml/yaml-get-path doc (list "jobs" "cold-bootstrap-x64" "steps"))
+                ((res/Some (yaml/YSeq steps)) (probe-in-steps steps))
+                (_ nil)))
+             (_ nil))))
+    (if (stringp r) r (error "cold-bootstrap-x64: no reviewed probe where the changed workflows look for it"))))
 
 ;; SHA-256 of the reviewed checks in front of the functions in lean-summary, from the line after `run: |`. They end the step
 ;; with a failure when a shard is missing. A line `exit 1` alone does not prove that, for example in a condition.
@@ -212,34 +258,123 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
   (let ((w (cat " " (swap-all (swap-all x (list "\"" "'" "\\") "") (list ";" "|" "&" "(" ")" "{" "}" "`" "<" ">" "$" "\t") " ") " ")))
     (or (s/contains w " exit ") (s/contains w " exec ") (s/contains w " return "))))
 
-;; Everything wrong with the package steps in lines, in front of bad. jobs are those that still have to carry a copy. tail tells
-;; whether the step so far may ignore a failure (`soft`), may end before its copy (`quit`), has its copy (`copy`) or neither.
-(def- problems ((lines (list str)) (job str) (jobs (list str)) (tail str) (bad (list str))) -> (list str)
+;; True when a parsed YAML step map sets `continue-on-error: true`.
+(def- step-soft-p ((st yaml/YVal)) -> bool
+  (match (yaml/yaml-get st "continue-on-error")
+    ((res/Some (yaml/YBool b)) b)
+    ((res/Some (yaml/YStr v)) (equal (s/trim v) "true"))
+    (_ nil)))
+
+;; Scan lines of a single parsed step's `run` script, returning (remaining-jobs . bad-list).
+(def- step-problems ((lines (list str)) (job str) (jobs (list str)) (tail str) (bad (list str))) -> (pair (list str) (list str))
   (if (null lines)
-    (if (null jobs) (reverse bad) (reverse (cons (cat "no copy, or not in this order: " (string-join jobs " ")) bad)))
-    (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines)) (soft (s/contains x "continue-on-error: true"))
-           (skip (cond ((equal job "cold-bootstrap-x64") (let ((r (after-probe lines (s/split-lines (probe))))) (if (null r) nil (cons "" r))))
-                       ((and (equal job "lean-summary") (equal l "        run: |")) (after-checks rest nil))
-                       (t nil))))
+    (cons jobs bad)
+    (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines))
+           (skip (if (equal job "cold-bootstrap-x64")
+                   (let ((r (after-probe lines))) (if (null r) nil (cons "" r)))
+                   nil)))
       (cond
-        ((pairp skip) (problems (cdr skip) job jobs tail (if (equal (car skip) "") bad (cons (cat job ": " (car skip)) bad))))
+        ((pairp skip) (step-problems (cdr skip) job jobs tail (if (equal (car skip) "") bad (cons (cat job ": " (car skip)) bad))))
         ((s/starts-with x "# Same text in every job.")
          (let* ((r (take-copy lines (fx- (len l) (len (s/trim-left l))) nil)) (c (take-call (cdr r) "")) (h (crypto/sha256-hex (car r)))
                 (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
                            ((not (plain-words-p (car c) 0)) (cat "more than package names in: " (s/trim (car c))))
                            ((equal tail "soft") "the step may ignore a failure") ((equal tail "quit") "the step may end before the functions")
                            ((or (null jobs) (not (equal job (car jobs)))) "a copy that the list of jobs for this workflow does not name here"))))
-           (problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
-        ((or (equal x "") (s/starts-with x "#")) (problems rest job jobs tail bad))
-        ((and (s/starts-with l "  ") (not (s/starts-with l "   ")) (not (equal job (car (s/split-char x 58)))))
-         (problems lines (car (s/split-char x 58)) jobs "" bad))
+           (step-problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
+        ((or (equal x "") (s/starts-with x "#")) (step-problems rest job jobs tail bad))
         ((and (not (member job (plain-jobs))) (calls-apt-p x (list ";" "|" "&" "(" ")" "{" "}" "\"" "'" "`" "$")))
-         (problems rest job jobs tail (cons (cat job ": calls apt without the functions: " x) bad)))
-        ((and soft (equal tail "copy")) (problems rest job jobs tail (cons (cat job ": the step may ignore a failure") bad)))
-        ((or soft (and (s/starts-with x "set +e") (not (equal tail "copy")))) (problems rest job jobs "soft" bad))
-        ((s/starts-with l "      - ") (problems rest job jobs "" bad))
-        ((and (equal tail "") (ends-script-p x)) (problems rest job jobs "quit" bad))
-        (t (problems rest job jobs tail bad))))))
+         (step-problems rest job jobs tail (cons (cat job ": calls apt without the functions: " x) bad)))
+        ((and (s/starts-with x "set +e") (not (equal tail "copy"))) (step-problems rest job jobs "soft" bad))
+        ((and (equal tail "") (ends-script-p x)) (step-problems rest job jobs "quit" bad))
+        (t (step-problems rest job jobs tail bad))))))
+
+;; Scan non-comment lines of a raw string value outside `steps[*].run` (e.g. `with:`, `env:`, `shell:`, `matrix:`) for apt calls.
+(def- scan-str-apt ((where str) (lines (list str)) (bad (list str))) -> (list str)
+  (if (null lines) bad
+    (let ((x (s/trim (car lines))))
+      (if (and (not (equal x "")) (not (s/starts-with x "#"))
+               (calls-apt-p x (list ";" "|" "&" "(" ")" "{" "}" "\"" "'" "`" "$")))
+        (scan-str-apt where (cdr lines) (cons (cat where ": calls apt without the functions: " x) bad))
+        (scan-str-apt where (cdr lines) bad)))))
+
+;; Recursively scan every scalar in a parsed YAML value at any depth (never skipping nested keys such as
+;; `matrix.include[].name` or `with.name`).
+(def- scan-yval-apt ((where str) (v yaml/YVal) (bad (list str))) -> (list str)
+  (match v
+    ((yaml/YStr s) (scan-str-apt where (s/split-lines s) bad))
+    ((yaml/YSeq xs) (scan-yseq-apt where xs bad))
+    ((yaml/YMap kvs) (scan-ymap-all where kvs bad))
+    (_ bad)))
+
+(def- scan-yseq-apt ((where str) (xs (list yaml/YVal)) (bad (list str))) -> (list str)
+  (if (null xs) bad (scan-yseq-apt where (cdr xs) (scan-yval-apt where (car xs) bad))))
+
+(def- scan-ymap-all ((where str) (kvs (list (pair str yaml/YVal))) (bad (list str))) -> (list str)
+  (if (null kvs) bad
+    (scan-ymap-all where (cdr kvs) (scan-yval-apt where (cdr (car kvs)) bad))))
+
+;; Scan only the entries of a top-level, job-level, or step-level map whose keys are not in `skip-keys`
+;; (only display names at that exact level, plus the container key handled by its dedicated walker).
+(def- scan-ymap-except ((where str) (v yaml/YVal) (skip-keys (list str)) (bad (list str))) -> (list str)
+  (match v
+    ((yaml/YMap kvs) (scan-ymap-except-loop where kvs skip-keys bad))
+    (_ bad)))
+
+(def- scan-ymap-except-loop ((where str) (kvs (list (pair str yaml/YVal))) (skip-keys (list str)) (bad (list str))) -> (list str)
+  (if (null kvs) bad
+    (let ((k (car (car kvs))) (val (cdr (car kvs))))
+      (if (member k skip-keys)
+        (scan-ymap-except-loop where (cdr kvs) skip-keys bad)
+        (scan-ymap-except-loop where (cdr kvs) skip-keys (scan-yval-apt where val bad))))))
+
+;; Walk every step in a parsed job's `steps` sequence, checking `run` + `continue-on-error` AND recursively
+;; scanning every non-display-name step field (`with:`, `env:`, `shell:`, `if:`, etc.) for raw apt calls.
+(def- steps-problems ((steps (list yaml/YVal)) (job str) (jobs (list str)) (bad (list str))) -> (pair (list str) (list str))
+  (if (null steps)
+    (cons jobs bad)
+    (let* ((st (car steps))
+           (soft (step-soft-p st))
+           (bad1 (if (member job (plain-jobs)) bad (scan-ymap-except job st (list "name" "run") bad)))
+           (res (match (yaml/yaml-get-str st "run")
+                  ((res/Some r)
+                   (let* ((ls (indent10-lines (s/split-lines r) nil))
+                          (chk (if (equal job "lean-summary") (after-checks ls nil) nil)))
+                     (if (pairp chk)
+                       (step-problems (cdr chk) job jobs (if soft "soft" "")
+                                      (if (equal (car chk) "") bad1 (cons (cat job ": " (car chk)) bad1)))
+                       (step-problems ls job jobs (if soft "soft" "") bad1))))
+                  (_ (cons jobs bad1)))))
+      (steps-problems (cdr steps) job (car res) (cdr res)))))
+
+;; Walk all parsed jobs in the top-level `jobs:` YAML mapping in exact document order.
+(def- jobs-problems ((kvs (list (pair str yaml/YVal))) (jobs (list str)) (bad (list str))) -> (pair (list str) (list str))
+  (if (null kvs)
+    (cons jobs bad)
+    (let* ((job (car (car kvs)))
+           (jval (cdr (car kvs)))
+           (bad1 (if (member job (plain-jobs)) bad (scan-ymap-except job jval (list "name" "steps") bad)))
+           (res (match (yaml/yaml-get jval "steps")
+                  ((res/Some (yaml/YSeq steps)) (steps-problems steps job jobs bad1))
+                  (_ (cons jobs bad1)))))
+      (jobs-problems (cdr kvs) (car res) (cdr res)))))
+
+;; Everything wrong with the workflow YAML string `yml`: parsed with `data.yaml` so quoted scalars, block scalars,
+;; folded `run-name` blocks, and multi-line step names can never impersonate `jobs:` or a job header.
+(def- problems ((yml str) (jobs (list str))) -> (list str)
+  (match (yaml/yaml-parse yml)
+    ((res/Err e) (list (cat "invalid YAML: " e)))
+    ((res/Ok doc)
+     (let ((top-bad (scan-ymap-except "workflow" doc (list "name" "run-name" "jobs") nil)))
+       (match (yaml/yaml-get doc "jobs")
+         ((res/Some (yaml/YMap kvs))
+          (let* ((res (jobs-problems kvs jobs top-bad))
+                 (rem (car res))
+                 (bad (cdr res)))
+            (if (null rem)
+              (reverse bad)
+              (reverse (cons (cat "no copy, or not in this order: " (string-join rem " ")) bad)))))
+         (_ (reverse (cons "workflow has no jobs mapping" top-bad))))))))
 
 ;; ---- Installs beside the checkout. The text of both steps is pinned: with the whole job for linux-domain-suites and
 ;; linux-mt-suites, and as the start of the job for the others (start-pins in tools/ci/ci_required.aln). Here they only run.
@@ -396,7 +531,9 @@ echo \"$a $early $b $end$said\"
 ;; Run all cases and faults side by side. Number of failures.
 (def- check-side ((yml str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (or (null (sh/which "flock")) (null (sh/which "pgrep")) (null (sh/which "setsid")))
-    (progn (print "[SKIP] installs beside the checkout: flock, pgrep or setsid not found") 0)
+    (if (w147-strict-mode-p)
+      (progn (print-err "[FAIL] installs beside the checkout: flock, pgrep or setsid not found (strict no-skip mode)") 1)
+      (progn (print "[SKIP] installs beside the checkout: flock, pgrep or setsid not found") 0))
     (sh/with-temp-dir "apt-side"
       (lambda (dir)
         (sh/mkdir-p (cat dir "/side"))
@@ -409,10 +546,17 @@ echo \"$a $early $b $end$said\"
         (side-fails (sh/run-parallel 16 (all-jobs dir yml (side-jobs))) 0)))))
 
 ;; Jobs of `yml` with a name from `names`: `plain-jobs` holds for multi-target.yml only, where a digest pins their text.
-(def- exempt-names ((yml str) (names (list str))) -> (list str)
+(def- exempt-in-jobs ((kvs (list (pair str yaml/YVal))) (names (list str))) -> (list str)
   (cond ((null names) nil)
-        ((s/contains yml (cat "\n  " (car names) ":")) (cons (cat "nightly.yml: a job named " (car names) " would escape this check") (exempt-names yml (cdr names))))
-        (t (exempt-names yml (cdr names)))))
+        ((pairp (assoc (car names) kvs)) (cons (cat "nightly.yml: a job named " (car names) " would escape this check") (exempt-in-jobs kvs (cdr names))))
+        (t (exempt-in-jobs kvs (cdr names)))))
+(def- exempt-names ((yml str) (names (list str))) -> (list str)
+  (match (yaml/yaml-parse yml)
+    ((res/Ok doc)
+     (match (yaml/yaml-get doc "jobs")
+       ((res/Some (yaml/YMap kvs)) (exempt-in-jobs kvs names))
+       (_ nil)))
+    (_ nil)))
 
 ;; 1 when a job of `yml` with an exempted name goes unnoticed, else 0.
 (def- check-exempt ((yml str)) -> i64 !io
@@ -424,7 +568,8 @@ echo \"$a $early $b $end$said\"
 (def- workflows ((yml str)) -> (list any)
   (let* ((zstd "          apt_install zstd\n") (head "        run: |\n          # Same text") (i (string-find yml "# Same text" 0)) (j (string-find yml "make -j" i))
          (mt (string-find yml "\n  core-and-mt:\n" 0)) (pre (string-find yml "          # Same text" mt))
-         (call (lambda ((new str)) -> str (s/replace-all yml zstd (cat "          " new "\n")))) (step (lambda ((new str)) -> str (s/replace-all yml head new))))
+         (call (lambda ((new str)) -> str (s/replace-all yml zstd (cat "          " new "\n")))) (step (lambda ((new str)) -> str (s/replace-all yml head new)))
+         (pr (probe yml)))
     (list (list "versions, an architecture and a comment" (call "apt_install zstd=1.5.5-1 \\\n            libc6:arm64 # both") nil)
           (list "another step that may fail" (cat yml "\n  other:\n    steps:\n      - run: 'true'\n        continue-on-error: true\n") nil)
           (list "changed functions" (s/replace-all yml "timeout -k 5 60" "timeout -k 5 90") t) (list "a job without its copy" (cat (sub yml 0 i) (sub yml j (len yml))) t)
@@ -435,17 +580,56 @@ echo \"$a $early $b $end$said\"
           (list "exit 0 before the functions" (step "        run: |\n          exit 0\n          # Same text") t)
           (list "the same behind a condition" (step "        run: |\n          if true; then exit 0; fi\n          # Same text") t)
           (list "a probe that can not fail" (s/replace-all yml "-o /dev/null -lm; then\n            echo \"[OK] make and" "-o /dev/null -lm || true; then\n            echo \"[OK] make and") t)
-          (list "exit 0 after the probe" (s/replace-all yml (probe) (cat (probe) "          exit 0\n")) t)
-          (list "the probe twice" (s/replace-all yml (probe) (cat (probe) (probe))) t)
-          (list "the probe in other jobs" (step (cat "        run: |\n" (probe) "          # Same text")) t)
-          (list "the probe in core-and-mt alone" (cat (sub yml 0 pre) (probe) (sub yml pre (len yml))) t)
-          (list "a quoted exit before the probe" (s/replace-all yml (probe) (cat "          \"exit\" 0\n" (probe))) t)
+          (list "exit 0 after the probe" (s/replace-all yml pr (cat pr "          exit 0\n")) t)
+          (list "the probe twice" (s/replace-all yml pr (cat pr pr)) t)
+          (list "the probe in other jobs" (step (cat "        run: |\n" pr "          # Same text")) t)
+          (list "the probe in core-and-mt alone" (cat (sub yml 0 pre) pr (sub yml pre (len yml))) t)
+          (list "a quoted exit before the probe" (s/replace-all yml pr (cat "          \"exit\" 0\n" pr)) t)
           (list "an exit quoted in part" (step "        run: |\n          e'xi't 0\n          # Same text") t)
           (list "an exit with a backslash" (step "        run: |\n          \\exit 0\n          # Same text") t)
           (list "an exit with a redirection" (step "        run: |\n          exit>/dev/null\n          # Same text") t)
           (list "exec after a redirection" (step "        run: |\n          2>&1 'exec' true\n          # Same text") t)
           (list "return with a redirection" (step "        run: |\n          \"return\"</dev/null\n          # Same text") t)
-          (list "a cold job that always installs" (s/replace-all yml (probe) "") nil)
+          (list "a cold job that always installs" (s/replace-all yml pr "") nil)
+          (list "inline comment on cold-bootstrap-x64 header"
+                (let ((ym (s/replace-all yml "\n  cold-bootstrap-x64:" "\n  cold-bootstrap-x64: # header-comment")))
+                  (if (equal (probe ym) pr) ym "")) nil)
+          (list "folded scalar above jobs: mentioning cold-bootstrap-x64"
+                (let* ((has-rn (match (yaml/yaml-parse yml) ((res/Ok d) (match (yaml/yaml-get d "run-name") ((res/Some _) t) (_ nil))) (_ t)))
+                       (key (if has-rn "x-run-note" "run-name"))
+                       (ym (cat key ": >-\n  cold-bootstrap-x64: Stage-0 build\n" yml)))
+                  (if (equal (probe ym) pr) ym "")) nil)
+          (list "inline comment on jobs: header"
+                (let ((ym (if (s/contains yml "\njobs:")
+                            (s/replace-all yml "\njobs:" "\njobs: # job definitions")
+                            (cat "# jobs-comment\n" yml))))
+                  (if (equal (probe ym) pr) ym "")) nil)
+          (list "fake job blocks inside run-name above jobs:"
+                (let* ((has-rn (match (yaml/yaml-parse yml) ((res/Ok d) (match (yaml/yaml-get d "run-name") ((res/Some _) t) (_ nil))) (_ t)))
+                       (key (if has-rn "x-run-note" "run-name"))
+                       (d0 (string-find yml "\n  docs-fast:\n" 0))
+                       (c0 (string-find yml "\n  core-and-mt:\n" 0))
+                       (stolen (sub yml (fx+ d0 1) c0)))
+                  (cat key ": >-\n" stolen "\n"
+                       (sub yml 0 d0)
+                       "\n  docs-fast:\n    steps:\n      - run: 'true'\n  cold-bootstrap-x64:\n    steps:\n      - run: 'true'"
+                       (sub yml c0 (len yml)))) t)
+          (list "decoy jobs: line inside quoted run-name and decoy name: |- scalar"
+                (let* ((has-rn (match (yaml/yaml-parse yml) ((res/Ok d) (match (yaml/yaml-get d "run-name") ((res/Some _) t) (_ nil))) (_ t)))
+                       (key (if has-rn "x-run-note" "run-name"))
+                       (d0 (string-find yml "\n  docs-fast:\n" 0))
+                       (c0 (string-find yml "\n  core-and-mt:\n" 0))
+                       (stolen (sub yml (fx+ d0 1) c0)))
+                  (cat key ": \"Build\njobs:\"\nx-decoy: |-\n" stolen "\n"
+                       (sub yml 0 d0)
+                       "\n  docs-fast:\n    steps:\n      - run: 'true'\n  cold-bootstrap-x64:\n    steps:\n      - run: 'true'"
+                       (sub yml c0 (len yml)))) t)
+          (list "apt in step with.command"
+                (cat yml "\n  other-with:\n    steps:\n      - uses: nick-fields/retry@v3\n        with:\n          command: sudo apt-get install -y zstd\n") t)
+          (list "apt in step env expanded by run"
+                (cat yml "\n  other-env:\n    steps:\n      - env:\n          INSTALL: sudo apt-get install -y zstd\n        run: $INSTALL\n") t)
+          (list "apt in matrix include name"
+                (cat yml "\n  other-mat:\n    strategy:\n      matrix:\n        include:\n          - name: sudo apt-get install -y zstd\n    steps:\n      - run: echo ok\n") t)
           (list "apt in one more job" (cat yml "\n  other: # one more\n    steps:\n      - run: sudo apt install -y zstd\n") t))))
 
 ;; Scripts that go on, or end with success, after a line `exit 1`, so that the functions behind them may never run.
@@ -478,14 +662,16 @@ echo \"$a $early $b $end$said\"
             (list "checks that end with success" (s/replace-all yml checks (s/replace-all checks "exit 1" "exit 0")) t)
             (list "checks in a condition" (s/replace-all yml checks (cat "          if (\n" checks "          ); then\n")) t)
             (list "a step with checks that may fail" (s/replace-all yml "      - name: Verify bootstrap, all 30" "      - continue-on-error: true\n        name: Verify bootstrap, all 30") t)
-            (list "a comment behind the last job" (cat yml "\n# end\n") nil))
+            (list "a comment behind the last job" (cat yml "\n# end\n") nil)
+            (list "apt-get after a column-0 colon inside a quoted step name"
+                  (cat yml "\n      - name: \"Lean\nSummary: Install zstd\"\n        run: sudo apt-get install -y zstd\n") t))
       (exit-rows yml "lean-summary" end (hidden-exits)))))
 
 ;; Number of rows of workflows that are judged wrongly, where jobs carry the functions.
 (def- check-workflows ((yml str) (jobs (list str)) (rows (list any)) (fails i64)) -> i64 !io
   (if (null rows)
     fails
-    (let* ((row (car rows)) (new (nth 1 row)) (bad (pairp (problems (s/split-lines new) "" jobs "" nil))) (ok (and (not (equal new yml)) (equal bad (nth 2 row)))))
+    (let* ((row (car rows)) (new (nth 1 row)) (bad (pairp (problems new jobs))) (ok (and (not (equal new yml)) (equal bad (nth 2 row)))))
       (if ok (print (cat (if bad "[OK] reported: " "[OK] accepted: ") (car row))) (print-err (cat "[FAIL] judged wrongly: " (car row))))
       (check-workflows yml jobs (cdr rows) (if ok fails (fx+ fails 1))))))
 
@@ -503,11 +689,14 @@ echo \"$a $early $b $end$said\"
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((yml (read-file ".github/workflows/multi-target.yml")) (lean (read-file ".github/workflows/lean-verify.yml")) (nightly (read-file ".github/workflows/nightly.yml"))
-         (bad (append (problems (s/split-lines yml) "" (copy-jobs) "" nil)
-                (append (problems (s/split-lines lean) "" (lean-copy-jobs) "" nil) (append (problems (s/split-lines nightly) "" (nightly-jobs) "" nil) (exempt-names nightly (plain-jobs)))))))
+         (bad (append (problems yml (copy-jobs))
+                (append (problems lean (lean-copy-jobs)) (append (problems nightly (nightly-jobs)) (exempt-names nightly (plain-jobs)))))))
     (cond
       ((pairp bad) (print-err (cat "[FAIL] " (string-join bad "; "))) 1)
-      ((null (sh/which "bash")) (print "[SKIP] apt_stall_test: bash not found") 0)
+      ((null (sh/which "bash"))
+       (if (w147-strict-mode-p)
+         (progn (print-err "[FAIL] apt_stall_test: bash not found (strict no-skip mode)") 1)
+         (progn (print "[SKIP] apt_stall_test: bash not found") 0)))
       (t
        (let* ((i (string-find yml "# Same text" 0)) (indent (fx- i (fx+ 1 (s/last-index-of (sub yml 0 i) "\n"))))
               (text (car (take-copy (s/split-lines (sub yml (fx- i indent) (len yml))) indent nil))))

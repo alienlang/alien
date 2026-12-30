@@ -4,12 +4,40 @@
 ;;; Positive: a clean C program passes Memcheck at 65 consecutive argv sizes where, without the suppression, the loader
 ;;; false positive fails some of them. Negative: planted heap and uninitialised-value bugs still fail at such a size,
 ;;; also in functions and library constructors that carry the suppressed frame names. A planted ./valgrind never runs.
+;;;
+;;; The probe and its libraries stay C, because they're the thing under test rather than a driver around it. The
+;;; loader exists only in a dynamically linked program, the planted bugs have to sit in frames that carry the
+;;; loader's own names with nothing in between, and one constructor has to be handle_preload_list itself, called by
+;;; the real loader. Typed Alien-S refuses an exported main and any .init_array section, and an Alien library
+;;; reaches its exports through its own trampolines and initializer, so either one would change the very stacks
+;;; that the suppression is being checked against.
 ;;; Usage: ./tests/tooling/valgrind_support_test.aln
 
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 (import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
+
+;; True only in explicit strict no-skip mode (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS). Plain CI=true/CI=1 stays [SKIP] per the global CI rule.
+(def- w147-strict-mode-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+;; True when CC is unset, empty, or the bare default "cc" with no extra args. Make passes CC=cc, so that value and an empty CC mean "no caller-chosen compiler" rather than a bad path.
+(def- w147-cc-is-default-p () -> bool (!exec)
+  (let ((raw (sh/getenv "CC")))
+    (cond ((null raw) t)
+          ((not (stringp raw)) t)
+          ((equal (s/trim raw) "") t)
+          ((equal (s/trim raw) "cc") t)
+          (t nil))))
+
+;; CC that is unset, empty or bare "cc" with no cc/gcc/clang on PATH is absent, not a bad value: return nil via the optional resolver so the suite can [SKIP] (or fail in explicit strict mode). Any other CC that names nothing runnable errors before any temp directory exists.
+(def- w147-cc-command () -> (list str) (!fs-ro !exec !try)
+  (if (w147-cc-is-default-p) (ch/optional-cc-command) (ch/cc-command)))
 
 ;; One finished run: argv size, exit code, stdout, stderr, milliseconds.
 (type Run (tuple i64 i64 str str i64))
@@ -194,37 +222,42 @@
         (cons "dl_main-in-the-program" "Conditional jump or move depends on uninitialised value(s)")
         (cons "out-of-bounds-named-like-the-loader" "Invalid read of size 8")))
 
+;; One negative control: the suppressed run, in mode under the name label, must exit 99 and report the planted bug
+;; that want names. The library controls run the probe clean, since their bug is in the constructor that the loader
+;; runs before main, so the mode and the label aren't always the same word.
+(def- check-bug ((vg (list str)) (pad i64) (mode str) (label str) (want str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((r (car (sh/run-parallel 1 (list (probe-job vg mode pad))))))
+    (check (cat "planted bug still fails with the suppression: " label " (argv padding " (str pad) ")")
+           (and (fx= (at r 1) 99) (s/contains (at r 3) want)) (cat "rc=" (str (at r 1)) "\n" (at r 3)))))
+
 ;; Negative control at one argv size: each suppressed run must exit 99 and report its planted bug.
 (def- check-bugs ((vg (list str)) (pad i64) (bs (list (pair str str))) (fails i64)) -> i64 (!io !fs-ro !exec !actors !try)
-  (if (null bs)
-    fails
-    (let ((r (car (sh/run-parallel 1 (list (probe-job vg (car (car bs)) pad))))))
-      (check-bugs vg pad (cdr bs)
-                  (fx+ fails (check (cat "planted bug still fails with the suppression: " (car (car bs)) " (argv padding " (str pad) ")")
-                                    (and (fx= (at r 1) 99) (s/contains (at r 3) (cdr (car bs))))
-                                    (cat "rc=" (str (at r 1)) "\n" (at r 3))))))))
+  (if (null bs) fails
+    (check-bugs vg pad (cdr bs) (fx+ fails (check-bug vg pad (car (car bs)) (car (car bs)) (cdr (car bs)))))))
 
-;; Builds a program that loads a library called name, whose constructor has the planted bug, and checks that Memcheck
-;; still reports it. flags select the constructor of lib-src.
-(def- check-library ((vg-bin str) (cc str) (dir str) (name str) (flags (list str)) (label str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((lsrc (sh/path-join dir "library.c")) (msrc (sh/path-join dir "loads.c"))
-        (lib (sh/path-join dir name)) (exe (sh/path-join dir (cat "loads-" name))))
+;; Links the probe object against a library called name, whose constructor has the planted bug, and checks that
+;; Memcheck still reports it. flags select the constructor of lib-src. The probe in its clean mode is the program,
+;; so the suite needs no second main of its own.
+(def- check-library ((vg-bin str) (cc (list str)) (dir str) (probe-obj str) (name str) (flags (list str)) (label str))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((lsrc (sh/path-join dir "library.c")) (lib (sh/path-join dir name)) (exe (sh/path-join dir (cat "loads-" name))))
     (write-file lsrc (lib-src))
-    (write-file msrc "int main(void) { return 0; }\n")
-    (let* ((common (list cc "-std=c11" "-O0" "-g" "-fno-builtin"))
+    (let* ((common (append cc (list "-std=c11" "-O0" "-g" "-fno-builtin")))
            (b1 (sh/exec-cmd (append common (append flags (list "-fPIC" "-shared" lsrc "-o" lib))) ""))
-           (b2 (sh/exec-cmd (append common (list "-Wl,--no-as-needed" msrc lib "-o" exe)) "")))
+           (b2 (sh/exec-cmd (append common (list "-Wl,--no-as-needed" probe-obj lib "-o" exe)) "")))
       (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0)))
         (check (cat "build " name) nil (cat (at b1 2) (at b2 2)))
-        (check-bugs (vgs/valgrind-argv vg-bin dir (list "-q" "--error-exitcode=99" exe)) 0
-                    (list (cons label "Conditional jump or move depends on uninitialised value(s)")) 0)))))
+        (check-bug (vgs/valgrind-argv vg-bin dir (list "-q" "--error-exitcode=99" exe)) 0 "clean" label
+                   "Conditional jump or move depends on uninitialised value(s)")))))
 
 ;; Builds the probe and runs both controls. The 48 failing sizes of each 4,096 are consecutive, so a scan in steps of 32
-;; cannot miss them.
-(def- check-valgrind ((vg-bin str) (cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((src (sh/path-join dir "probe.c")) (exe (sh/path-join dir "probe")))
+;; cannot miss them. It compiles the probe once, to an object, and links that object alone and against each library.
+(def- check-valgrind ((vg-bin str) (cc (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((src (sh/path-join dir "probe.c")) (obj (sh/path-join dir "probe.o")) (exe (sh/path-join dir "probe")))
     (write-file src (probe-src))
-    (let ((b (sh/exec-cmd (list cc "-std=c11" "-O0" "-g" "-fno-builtin" src "-o" exe) "")))
+    (let* ((common (append cc (list "-std=c11" "-O0" "-g" "-fno-builtin")))
+           (c (sh/exec-cmd (append common (list "-c" src "-o" obj)) ""))
+           (b (if (fx= (at c 0) 0) (sh/exec-cmd (append common (list obj "-o" exe)) "") c)))
       (if (not (fx= (at b 0) 0))
         (check "build the C probe" nil (at b 2))
         (let* ((vg (vgs/valgrind-argv vg-bin dir (list "-q" "--error-exitcode=99" exe)))
@@ -233,22 +266,32 @@
                (f0 (check "unsuppressed scan: every failure is the loader false positive"
                           (null (unexpected scan t)) (describe (unexpected scan t))))
                (f1 (fx+ (check-bugs vg 0 (bugs) f0)
-                        (fx+ (check-library vg-bin cc dir "ld-linux-probe.so.2" nil "constructor-of-a-library-named-like-the-loader")
-                             (check-library vg-bin cc dir "libprobe.so" (list "-DDIRECT") "constructor-named-handle_preload_list")))))
+                        (fx+ (check-library vg-bin cc dir obj "ld-linux-probe.so.2" nil "constructor-of-a-library-named-like-the-loader")
+                             (check-library vg-bin cc dir obj "libprobe.so" (list "-DDIRECT") "constructor-named-handle_preload_list")))))
           (if (null hits)
             (progn (tk/skip! "valgrind_support loader false positive" "this host's loader does not show it") f1)
             (let ((hit (at (car hits) 0)))
               (check-bugs vg hit (bugs) (fx+ f1 (check-positive vg hit))))))))))
 
-;; Runs the text checks everywhere and the Valgrind controls where Valgrind and a C compiler exist.
+;; The controls without a tool that they need: a skip, or a failure in explicit strict no-skip mode (`--no-skip`,
+;; `ALIEN_NO_SKIP`, `ALIEN_STRICT_TESTS`). Plain CI=true stays [SKIP]. A loader that doesn't show the false positive stays a skip either
+;; way, since that's a fact about the host's glibc and not a tool that anyone can install.
+(def- controls-missing ((why str)) -> i64 (!io !exec)
+  (if (w147-strict-mode-p) (check "valgrind_support controls" nil (cat why " (strict no-skip mode)"))
+    (progn (tk/skip! "valgrind_support controls" why) 0)))
+
+;; Runs the text checks everywhere and the Valgrind controls where Valgrind and a C compiler exist. Resolving CC
+;; through the shared harness comes first, before any temporary directory exists, so a CC that names nothing
+;; runnable or that doesn't parse leaves nothing behind.
 (def- run-tests () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((fails (sh/with-temp-dir "valgrind-support"
-                 (lambda ((dir str)) -> i64
-                   (let ((f0 (fx+ (check-argv dir) (check-planted dir))) (vg (sh/which "valgrind")) (cc (or (sh/which "cc") (sh/which "gcc"))))
-                     (cond
-                       ((null vg) (tk/skip! "valgrind_support controls" "valgrind not found") f0)
-                       ((null cc) (tk/skip! "valgrind_support controls" "C compiler not found") f0)
-                       (t (fx+ f0 (check-valgrind vg cc dir)))))))))
+  (let* ((cc (w147-cc-command)) (vg (sh/which "valgrind"))
+         (fails (sh/with-temp-dir "valgrind-support"
+                  (lambda ((dir str)) -> i64
+                    (let ((f0 (fx+ (check-argv dir) (check-planted dir))))
+                      (cond
+                        ((null vg) (fx+ f0 (controls-missing "valgrind not found")))
+                        ((null cc) (fx+ f0 (controls-missing "C compiler not found")))
+                        (t (fx+ f0 (check-valgrind vg cc dir)))))))))
     (tk/finish! (fx= fails 0) "[PASS] valgrind_support_test" (cat (str fails) " check(s) failed"))))
 
 ;; Dispatch the discovery subprocess without starting another full test run.
