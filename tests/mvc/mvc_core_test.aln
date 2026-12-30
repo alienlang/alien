@@ -5,6 +5,7 @@
 (import mvc.changeset :as cs)
 (import mvc.types :as mt)
 (import mvc.params :as p)
+(import mvc.schema :as sch)
 (import mvc.view :as v)
 (import mvc.form :as f)
 (import mvc.session :as s)
@@ -88,6 +89,71 @@
       (check "JSON mismatched delimiters" (err-p (p/params-parse-json "{]")))
       (check "JSON trailing document" (err-p (p/params-parse-json "{} {}")))
       (check "JSON invalid UTF8" (err-p (p/params-parse-json (cat "\"" (bytes-byte 255) "\"")))))))
+
+;; Insertion-order oracle: (v1 ... vn) built with plain cons/reverse only (never mvc.core).
+(def- vals-up ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> i n) acc (vals-up (fx+ i 1) n (cons (cat "v" (str i)) acc))))
+(def- vals ((n i64)) -> (list str) (reverse (vals-up 1 n nil)))
+
+;; Fold rawparams-add for values v1..vn in order (production incremental pattern).
+(def- fold-add-up ((rp core/RawParams) (k str) (i i64) (n i64)) -> core/RawParams
+  (if (fx> i n) rp (fold-add-up (core/rawparams-add rp k (cat "v" (str i))) k (fx+ i 1) n)))
+(def- fold-add ((rp core/RawParams) (k str) (n i64)) -> core/RawParams (fold-add-up rp k 1 n))
+
+;; Fold rawparams-from-pairs for values v1..vn in order.
+(def- pairs-up ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx> i n) (reverse acc) (pairs-up (fx+ i 1) n (cons (cons "k" (cat "v" (str i))) acc))))
+(def- pairs ((n i64)) -> (list (pair str str)) (pairs-up 1 n nil))
+
+;; Body with n fields for one key (production dup-heavy shape).
+(def- rep-body ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-body (fx- n 1) (cat "k=v" (str n) "&" acc))))
+
+;; Newest-first RawParams storage keeps wire order through adds, from-pairs and the parsers.
+(def- rawparams-order-tests () -> bool
+  (let* ((empty (core/rawparams-empty))
+         (one (core/rawparams-add empty "k" "only"))
+         (three (fold-add empty "k" 3))
+         (inter (core/rawparams-add (core/rawparams-add (core/rawparams-add
+                (core/rawparams-add (core/rawparams-add empty "a" "a1") "b" "b1") "a" "a2") "b" "b2") "a" "a3"))
+         (many (fold-add empty "k" 256))
+         (fp (core/rawparams-from-pairs (pairs 5)))
+         (fpe (core/rawparams-from-pairs nil)))
+    (and
+      ;; Empty has no values and count 0; single keeps its only value.
+      (check "empty-nil" (null (core/rawparams-get-list empty "k")))
+      (check "empty-count" (fx= (core/rawparams-raw-count empty) 0))
+      (check "one-list" (equal (core/rawparams-get-list one "k") (list "only")))
+      ;; Three adds keep insertion order (forget-reverse returns them flipped).
+      (check "three-order" (equal (core/rawparams-get-list three "k") (list "v1" "v2" "v3")))
+      (check "three-count" (fx= (core/rawparams-raw-count three) 3))
+      ;; Interleaved keys stay independent and ordered.
+      (check "inter-a" (equal (core/rawparams-get-list inter "a") (list "a1" "a2" "a3")))
+      (check "inter-b" (equal (core/rawparams-get-list inter "b") (list "b1" "b2")))
+      (check "inter-count" (fx= (core/rawparams-raw-count inter) 5))
+      ;; 256 dup values: full order oracle plus count (at the production cap).
+      (check "many-order" (equal (core/rawparams-get-list many "k") (vals 256)))
+      (check "many-count" (fx= (core/rawparams-raw-count many) 256))
+      ;; from-pairs agrees with adds on order and count, including the empty list.
+      (check "from-pairs-order" (equal (core/rawparams-get-list fp "k") (list "v1" "v2" "v3" "v4" "v5")))
+      (check "from-pairs-count" (fx= (core/rawparams-raw-count fp) 5))
+      (check "from-pairs-empty" (and (null (core/rawparams-get-list fpe "k")) (fx= (core/rawparams-raw-count fpe) 0)))
+      ;; Strong-params permit over raw values: single permit passes its value, dup fails ambiguous.
+      (check "permit-single" (match (sch/mvc__permit one (list "k"))
+                              ((res/Ok pp) (equal (core/permitted-get pp "k") "only")) (_ nil)))
+      (check "permit-dup" (match (sch/mvc__permit three (list "k"))
+                              ((res/Err e) (eq (core/paramerr-code e) 'ambiguous-key)) (_ nil)))
+      ;; Production form parser keeps dup body order; query parser keeps the same order.
+      (check "form-order-eq" (equal (core/rawparams-get-list (ok (p/params-parse-form "k=v1&k=v2&k=v3")) "k") (list "v1" "v2" "v3")))
+      (check "query-order" (equal (core/rawparams-get-list (ok (p/params-parse-query "k=v1&k=v2&k=v3")) "k") (list "v1" "v2" "v3")))
+      ;; At-cap body order verified over all 256 fields through the production parser.
+      (check "form-at-cap-order" (equal (core/rawparams-get-list (ok (p/params-parse-form (rep-body 256 ""))) "k") (vals 256)))
+      ;; Scalar reads on many (256 dups), one and empty stay O(1) and exact (no copy of duplicates).
+      (check "scalar-many-ambiguous" (match (core/rawparams-get-scalar many "k") ((res/Err e) (eq (core/paramerr-code e) 'ambiguous-key)) (_ nil)))
+      (check "scalar-one" (match (core/rawparams-get-scalar one "k") ((res/Ok v) (equal v "only")) (_ nil)))
+      (check "scalar-empty" (match (core/rawparams-get-scalar empty "zz") ((res/Ok v) (null v)) (_ nil)))
+      ;; Distinct keys are unaffected (one value each, insertion order per key is trivial).
+      (check "distinct" (equal (core/rawparams-get-list (ok (p/params-parse-form "a=1&b=2&c=3")) "b") (list "2"))))))
 
 (def- header-tests-loop ((keys (list str))) -> bool
   (or (null keys)
@@ -1017,6 +1083,6 @@
              (null (ct-bearer-subject (list (cons "Authorization" "") kind empty))))))))
 
 (def main () -> i64
-  (if (and (params-tests) (header-method-tests) (view-tests) (session-tests) (route-tests) (redirect-accept-tests)
+  (if (and (params-tests) (rawparams-order-tests) (header-method-tests) (view-tests) (session-tests) (route-tests) (redirect-accept-tests)
         (flow-tests) (session-pipeline-tests) (rotation-tests) (rejection-tests) (bearer-tests) (sliding-tests)
         (changeset-linear-tests) (ct-tests)) 42 0))

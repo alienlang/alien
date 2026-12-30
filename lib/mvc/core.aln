@@ -48,45 +48,46 @@
   ;; Parameter rejection and normalized/permitted parameter records.
   (struct ParamErr (code sym) (field str) (msg str))
   (def param-err-msg ((e ParamErr)) -> str (cat (str (paramerr-code e)) ": " (paramerr-field e) ": " (paramerr-msg e)))
+  ;; Multi-values stored newest-first so rawparams-add is O(1); rawparams-get-list restores wire order.
+  ;; Single-value car readers (strong-params permit) stay correct because a one-element list is its own reverse.
   (struct RawParams (values (map str (list str))) (raw-count i64))
   (struct PermittedParams (values (map str str)) (multi (map str (list str))))
   (def rawparams-empty () -> RawParams (make-rawparams (map) 0))
-  (def rawparams-get-list ((rp RawParams) (k str)) -> (list str) (let ((vs (get (rawparams-values rp) k))) (if (null vs) nil vs)))
-  ;; Append value v to key k (zero append allocation when key is new).
+  ;; Values of k in wire (oldest-first) order; zero-copy for absent or single-value keys.
+  (def rawparams-get-list ((rp RawParams) (k str)) -> (list str)
+    (let ((vs (get (rawparams-values rp) k)))
+      (if (or (null vs) (null (cdr vs))) vs (reverse vs))))
+  ;; Append value v to key k in O(1) cons (values keep newest-first order for the get-list reversal).
   (def rawparams-add ((rp RawParams) (k str) (v str)) -> RawParams
     (let* ((m (rawparams-values rp)) (old (get m k)))
-      (make-rawparams (put m k (if (null old) (list v) (append old (list v)))) (fx+ (rawparams-raw-count rp) 1))))
-  ;; Reverse only the duplicated keys recorded in dups in O(N) map operations without map-keys sorting.
-  (def- rev-param-dups ((dups (list str)) (m (!map str (list str)))) -> (map str (list str))
-    (if (null dups) m
-      (let* ((k (car dups)) (vs (get m k))) (rev-param-dups (cdr dups) (if (pairp vs) (put m k (reverse vs)) m)))))
-  ;; Fold (key . value) pairs into an affine map + count in O(N) map ops; records each duplicated key once on its 2nd occurrence.
-  (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (m (!map str (list str))) (cnt i64) (dups (list str))) -> RawParams
-    (if (null ps) (make-rawparams (if (null dups) m (rev-param-dups dups m)) cnt)
+      (make-rawparams (put m k (if (null old) (list v) (cons v old))) (fx+ (rawparams-raw-count rp) 1))))
+  ;; Fold (key . value) pairs into an affine map + count in O(N) map ops (newest-first, no final reverse pass).
+  (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (m (!map str (list str))) (cnt i64)) -> RawParams
+    (if (null ps) (make-rawparams m cnt)
       (let* ((kv (car ps)) (k (car kv)) (v (cdr kv)) (old (get m k)))
-        (rawparams-from-pairs-loop (cdr ps) (put m k (if (null old) (list v) (cons v old))) (fx+ cnt 1)
-          (if (and (pairp old) (null (cdr old))) (cons k dups) dups)))))
+        (rawparams-from-pairs-loop (cdr ps) (put m k (if (null old) (list v) (cons v old))) (fx+ cnt 1)))))
   ;; RawParams from (key . value) pairs in order (skips map get on up to 4 distinct keys, preserving duplicate order).
   (def rawparams-from-pairs ((ps (list (pair str str)))) -> RawParams
     (if (null ps) (make-rawparams (map) 0)
       (let* ((kv0 (car ps)) (k0 (car kv0)) (v0 (cdr kv0)) (r1 (cdr ps)) ((m0 (!map str (list str))) (put (map) k0 (list v0))))
         (if (null r1) (make-rawparams m0 1)
           (let* ((kv1 (car r1)) (k1 (car kv1)) (v1 (cdr kv1)) (r2 (cdr r1)))
-            (if (equal k1 k0) (rawparams-from-pairs-loop r2 (put m0 k0 (cons v1 (list v0))) 2 (list k0))
+            (if (equal k1 k0) (rawparams-from-pairs-loop r2 (put m0 k0 (cons v1 (list v0))) 2)
               (let (((m1 (!map str (list str))) (put m0 k1 (list v1))))
                 (if (null r2) (make-rawparams m1 2)
                   (let* ((kv2 (car r2)) (k2 (car kv2)) (v2 (cdr kv2)) (r3 (cdr r2)))
-                    (if (or (equal k2 k0) (equal k2 k1)) (rawparams-from-pairs-loop r2 m1 2 nil)
+                    (if (or (equal k2 k0) (equal k2 k1)) (rawparams-from-pairs-loop r2 m1 2)
                       (let (((m2 (!map str (list str))) (put m1 k2 (list v2))))
                         (if (null r3) (make-rawparams m2 3)
                           (let* ((kv3 (car r3)) (k3 (car kv3)) (v3 (cdr kv3)) (r4 (cdr r3)))
-                            (if (or (equal k3 k0) (equal k3 k1) (equal k3 k2)) (rawparams-from-pairs-loop r3 m2 3 nil)
+                            (if (or (equal k3 k0) (equal k3 k1) (equal k3 k2)) (rawparams-from-pairs-loop r3 m2 3)
                               (let (((m3 (!map str (list str))) (put m2 k3 (list v3))))
-                                (if (null r4) (make-rawparams m3 4) (rawparams-from-pairs-loop r4 m3 4 nil)))))))))))))))))
+                                (if (null r4) (make-rawparams m3 4) (rawparams-from-pairs-loop r4 m3 4)))))))))))))))))
   ;; Keys in canonical order, fail-closed scalar access, and PermittedParams getters.
   (def rawparams-keys ((rp RawParams)) -> (list str) (map-keys (rawparams-values rp)))
+  ;; Scalar read in O(1): only the first two stored cells decide nil/single/ambiguous (no copy or reverse).
   (def rawparams-get-scalar ((rp RawParams) (k str)) -> (res/Result (? str) ParamErr)
-    (let ((vs (rawparams-get-list rp k)))
+    (let ((vs (get (rawparams-values rp) k)))
       (cond ((null vs) (res/Ok nil)) ((null (cdr vs)) (res/Ok (car vs)))
             (t (res/Err (make-paramerr 'ambiguous-key k "parameter supplied more than once"))))))
   (def permitted-empty () -> PermittedParams (make-permittedparams (map) (map)))

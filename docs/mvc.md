@@ -110,7 +110,7 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
 - **Zero-Dep Pure Leaf**
   - **Module**: [`core.aln`](../lib/mvc/core.aln)
   - **Effects / Caps**: `!pure` (imports ONLY `result`)
-  - **Responsibility**: shared ADTs for native, AOT mobile & Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr`
+  - **Responsibility**: shared ADTs for native, AOT mobile & Wasm: `(BeforeOutcome ctx resp)`, `FieldErr`, `(Changeset a)`, `RawParams`, `PermittedParams`, `Page`, `RouteDoc`, `RepoErr`. RawParams stores multi-values newest-first for O(1) adds, so callers wanting wire (oldest-first) order must use `rawparams-get-list`.
 - **Pure Core**
   - **Modules (schema & web)**: [`changeset.aln`](../lib/mvc/changeset.aln), [`schema.aln`](../lib/mvc/schema.aln), [`types.aln`](../lib/mvc/types.aln), [`params.aln`](../lib/mvc/params.aln), [`view.aln`](../lib/mvc/view.aln)
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
