@@ -451,8 +451,7 @@
 ;; True when email domain dom is a strictly generic internal/local host or TLD (.internal, .corp, .local, .intranet, .lan, localhost).
 (def- internal-email-domain-p ((dom str)) -> bool
   (or (pairp (member dom (list "localhost" "localhost.localdomain" "corp" "internal" "local" "intranet" "lan")))
-      (s/ends-with dom ".internal") (s/ends-with dom ".corp") (s/ends-with dom ".local")
-      (s/ends-with dom ".intranet") (s/ends-with dom ".lan")))
+      (pgt/ends-any-p dom (list ".internal" ".corp" ".local" ".intranet" ".lan"))))
 ;; Bounded O(1) (dom <= 253 B) suffix probe: true when dom or any parent domain suffix is in blocked-domain set bset.
 (def- domain-blocked-set-p ((dom str) (pos i64) (n i64) (bset (map str bool))) -> bool
   (if (or (fx>= pos n) (fx= (map-len bset) 0)) nil
