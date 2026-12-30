@@ -14,7 +14,7 @@
 ;;; Wave 16X publishes marker and manifest read outcomes and selects cacheable slots.
 ;;; Whole adapter functions live here too: the fault hook check, the effective boot id, the C string name class, the
 ;;; open descriptor count, the fresh handle, and the four directory visitors (adm_sp_s_visit_*).
-;;; Syscalls stay in adm_store_posix.c. All C11 prototypes are verbatim --emit-header lines in adm_leaf_s.h.
+;;; Syscalls stay in adm_store_posix.c. Each build writes their C11 prototypes with --emit-header.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.

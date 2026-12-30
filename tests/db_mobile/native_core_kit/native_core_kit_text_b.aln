@@ -7,10 +7,10 @@
   (import str :as s)
   (import native_core_kit_base)
   (import native_core_kit_text_a)
-  (export names-in apple-hooks-in check-private-hooks abi-headers header-errors real-c-errors check-cross check-header-kinds check-providers)
+  (export names-in private-hooks check-private-hooks abi-headers header-errors real-c-errors check-cross check-header-kinds check-providers)
 
-  ;; One shared set, collected from all headers and handed to each read: a macro of adm_leaf_s.h is refused in
-  ;; adm_types.h, and a macro of adm_leaf_s.h is no call of adm_codec_s_cpu in adm_store_posix.c. Without the set both
+  ;; One shared set, collected from all headers and handed to each read: a macro of adm_store.h is refused in
+  ;; adm_types.h, and a macro of adm_store.h is no call of adm_codec_s_cpu in adm_store_posix.c. Without the set both
   ;; read as the function they name.
   (def check-cross () -> i64 !io
     (let ((called "error: ADM_PUBLIC_PROTO(...) calls a macro, and macros are not expanded")
@@ -23,12 +23,12 @@
                 (gaps (lambda ((txt str) (sh c/Names)) -> str (string-join (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") nil (list txt) sh) "+"))))
            (verdict (and (equal (found-with used shared) called) (equal (found-with used (map)) "")
                          (equal (funcall gaps store shared) cpu) (equal (funcall gaps store (map)) ""))
-                    "a macro of adm_leaf_s.h is refused in adm_types.h and is no call in adm_store_posix.c"))))))
+                    "a macro of adm_store.h is refused in adm_types.h and is no call in adm_store_posix.c"))))))
 
   ;; The errors on the 6 targets of a folder of small headers, then those of the C source src that uses them. The text of the
   ;; private header adm_id_macro.h is own, the one of the ABI header nm is txt, and each other one declares a function.
   (def- folder-errors ((nm str) (txt str) (own str) (src str)) -> (list str)
-    (let* ((names (list "adm_id_macro.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
+    (let* ((names (list "adm_id_macro.h" "adm_core.h" "adm_store.h" "adm_types.h"))
            (txts (cons own (abi-texts (cdr names) nm txt))))
       (match (nb/shared-macros txts)
         ((r/Err e) (list e))
@@ -64,12 +64,11 @@
                            (equal (funcall gaps own) "")
                            (equal (funcall gaps (s/replace-all own "ADM_ID(x) (x)" "adm_codec_s_cpu(x) 0")) "the call of adm_codec_s_cpu in a constructor"))
                       "a macro of such a header is refused in a declaration at file scope and is no call of adm_codec_s_cpu")
-             (fx+ (clean (unguarded (list "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h")
+             (fx+ (clean (unguarded (list "adm_core.h" "adm_store.h" "adm_types.h")
                                     (cat "/* int adm_x(void); */\ntypedef int adm_t;\nstatic inline int adm_in(int a) { return a; }\n" own) nil)
                           "an ABI header whose function declarations are gone fails on all 6 targets")
                   (verdict (equal (header-errors nil nil (map))
-                                  (list "adm_types.h: not found" "adm_store.h: not found" "adm_leaf_s.h: not found"
-                                        "adm_core.h: not found"))
+                                  (list "adm_types.h: not found" "adm_store.h: not found" "adm_core.h: not found"))
                            "missing ABI headers are named"))))))
 
   ;; provider-errors and host-contract on fixed lists of functions.
@@ -98,34 +97,34 @@
   ;; The Apple hooks that header text txt declares for tgt, from the parsed declarations. Wrapping,
   ;; attributes and retyping don't change what nb/declared reports, so a hook can't drop out of
   ;; this list while its declaration still compiles. The adm_apple_s_* leaves aren't hooks.
-  (def apple-hooks-in ((e Env) (tgt str) (txt str)) -> (list str) (hook-names (names-in e tgt txt) nil))
+  (def- apple-hooks-in ((e Env) (tgt str) (txt str)) -> (list str) (hook-names (names-in e tgt txt) nil))
   (def- hook-names ((ns (list str)) (acc (list str))) -> (list str)
     (cond ((null ns) (reverse acc))
           ((and (s/starts-with (car ns) "adm_apple_") (not (s/starts-with (car ns) "adm_apple_s_")))
            (hook-names (cdr ns) (cons (car ns) acc)))
           (t (hook-names (cdr ns) acc))))
 
-  ;; Exactly the four private Apple hooks, in the sorted order nb/declared gives, on every target,
-  ;; and none of them in a public header. The count is asserted beside the names, so losing or
-  ;; gaining a hook fails even when another name takes its place in a looser check.
+  ;; The private Apple hooks, which adm_store_posix.c defines and no header declares, in the sorted order that nb/declared gives.
+  (def private-hooks () -> (list str)
+    (list "adm_apple_exclude_backup" "adm_apple_proc_available_memory" "adm_apple_read_boot_id" "adm_apple_set_protection"))
+
+  ;; Exactly those hooks in the storage adapter on every target, and none of them in a public header.
   (def check-private-hooks ((e Env)) -> i64 !io
     (clean (private-hook-errors e (nb/targets) nil)
-           "adm_leaf_s.h declares exactly 4 private Apple hooks and the public headers declare none"))
+           "adm_store_posix.c has exactly 4 private Apple hooks and the public headers declare none"))
   (def- private-hook-errors ((e Env) (tgts (list str)) (acc (list str))) -> (list str)
     (if (null tgts)
       acc
-      (let* ((tgt (car tgts)) (hooks (apple-hooks-in e tgt (env-leaf-h e)))
-             (want (list "adm_apple_exclude_backup" "adm_apple_proc_available_memory"
-                         "adm_apple_read_boot_id" "adm_apple_set_protection"))
+      (let* ((tgt (car tgts)) (hooks (apple-hooks-in e tgt (string-join (env-c-texts e) "\n")))
              (public (append (apple-hooks-in e tgt (env-store-h e))
                              (append (apple-hooks-in e tgt (env-core-h e)) (apple-hooks-in e tgt (env-types-h e))))))
         (private-hook-errors e (cdr tgts)
-          (if (and (fx= (len hooks) 4) (equal hooks want) (null public))
+          (if (and (equal hooks (private-hooks)) (null public))
             acc
             (cons (cat tgt ": private hooks " (string-join hooks ", ") ", public " (string-join public ", ")) acc))))))
 
   ;; The headers that must be there and declare adm_ functions on every target. Any other header may hold only macros or types.
-  (def abi-headers () -> (list str) (list "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
+  (def abi-headers () -> (list str) (list "adm_core.h" "adm_store.h" "adm_types.h"))
 
   ;; What is wrong with the headers names, whose texts are txts, on the 6 targets. They are read together too, so that a macro
   ;; of one header is known in the others, and each of them alone with the shared set.

@@ -1,9 +1,9 @@
-;;; Header parity and the pure Alien leaf drivers on the hosted target and freestanding AArch64.
+;;; Header types and the pure Alien leaf drivers on the hosted target and freestanding AArch64.
 ;;; The drivers themselves live in tests/db_mobile/posix_pure_drivers/. This module compiles them, links them
 ;;; with the leaf and the retired oracle leaves, and keeps the typed C header bindings, which stay in C on
 ;;; purpose: generating them from the header under test would weaken the parity check to a tautology.
 (module posix_cases.leaf
-  (export check-header-parity build-bridge build-oracles hosted-programs a64-programs c-code-lines hidden-forms)
+  (export check-header-types build-bridge build-oracles hosted-programs a64-programs c-code-lines hidden-forms)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
@@ -100,7 +100,7 @@
       ((s/starts-with (car xs) "int64_t adm_sp_s_retire(") (car xs))
       (t (retire-line (cdr xs)))))
 
-  ;; Negative control: count the hidden forms of the retire prototype that a scratch header copy still passes.
+  ;; Negative control: count the hidden forms of the retire prototype that a scratch copy of header text hdr still passes.
   (def- commented-accepted ((protos (list str)) (hdr str) (scratch str) (forms (list (list str))) (n i64)) -> i64
         (!fs !fs-ro)
     (if (null forms)
@@ -143,9 +143,9 @@
                           (m-c-sig sig 0 (strbuf-new 64)) ") = adm_sp_s_" nm ";\n"))))))))
   ;; Emit typed C11 function-pointer declarations for all 41 unique adm_sp_s_* leaves.
   (defmacro sp-ptrs (&rest rows) (m-sp-ptrs rows (m-sp-names) nil 0 (strbuf-new 2048)))
-  ;; Strict C11 TU redeclaring every leaf (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
+  ;; Strict C11 TU that binds every leaf of the emitted header, which may be included twice, to a typed function pointer.
   (def- header-tu ((hdr str)) -> str
-    (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
+    (cat "#include \"" hdr "\"\n#include \"" hdr "\"\n"
          (sp-ptrs 0 "ancestry_step" "miicici" 1 "row_push" "miiici" 2 "seq_name" "ici"
                   3 "destroy_actions" "ciicimi" 4 "name_dir_plan" "iii" 5 "pinned_fd" "ciiiii"
                   6 "rows_copy" "miciii" 7 "name_class" "ci" 8 "errno_status" "iici" 9 "comp_next" "micii"
@@ -159,32 +159,26 @@
                   37 "visit_intent" "cimimi" 38 "visit_use" "cimimi" 39 "visit_list" "cimimi"
                   40 "visit_scan" "cimimi")))
 
-  ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
-  (def check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (hdr (sh/path-join wd "pleaf_host.h"))
+  ;; Check (1): the emitted header that adm_store_posix.c includes has all 41 uncommented adm_sp_s_* prototypes, with the types
+  ;; pinned above under strict C11.
+  (def check-header-types ((wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((hdr (sh/path-join wd "adm_store_posix_leaf_s.h"))
            (protos (sp-protos hdr))
-           (leaf-h (sh/path-join core-dir "adm_leaf_s.h"))
-           (same (equal protos (sp-protos leaf-h)))
-           (loose (commented-accepted protos (read-file leaf-h) (sh/path-join wd "adm_leaf_s_neg.h")
-                                      (hidden-forms) 0))
+           (loose (commented-accepted protos (read-file hdr) (sh/path-join wd "adm_leaf_s_neg.h") (hidden-forms) 0))
            (tu (sh/path-join wd "pleaf_hdr_tu.c"))
            (_w (write-file tu (header-tu hdr)))
-           (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
-                                  "-fsyntax-only" tu) "")))
+           (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" tu) "")))
       (cond
         ((not (fx= (len protos) 41))
          (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 41 adm_sp_s_* prototypes, got "
                                 (str (len protos))))
                 1))
-        ((not same)
-         (progn (print-err "[FAIL] posix_leaf_s header: adm_leaf_s.h adm_sp_s_* lines differ from --emit-header") 1))
         ((not (fx= loose 0))
          (progn (print-err (cat "[FAIL] posix_leaf_s header: " (str loose) " hidden prototype form(s) accepted"))
                 1))
-        ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
-        (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (8 hidden forms "
-                              "rejected); strict C11 redeclaration of all 41"))
+        ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 types: " (at rc 2))) 1))
+        (t (progn (print (cat "[PASS] posix_leaf_s --emit-header: 41 prototypes (8 hidden forms rejected), "
+                              "each with its pinned strict C11 type"))
                   0)))))
 
   ;; Arguments for a hosted driver run. An AArch64 host needs its system call numbers for the fault handler.

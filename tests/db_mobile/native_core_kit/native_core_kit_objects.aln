@@ -49,7 +49,7 @@
 
   ;; Checks the objects cos of the core, which may be missing, and eos of the engine, whose first one is the engine itself.
   (def- check-objects ((e Env) (tgt str) (what str) (cos (list nb/Obj)) (eos (list nb/Obj))) -> i64 !io
-    (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (apple-hooks-in e tgt (env-leaf-h e))) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
+    (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (private-hooks)) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
            (c-core (env-c-core e))
            ;; What C provides: the adapter and the hooks, which are in adm_store_posix.c unless an object has them.
            (c (nb/by-contract "the C sources" tgt (append (missing hooks (nb/functions objs) nil) (names-in e tgt (env-store-h e)))))

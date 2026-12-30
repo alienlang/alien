@@ -123,7 +123,7 @@
 ;; Run one item by name: 0 when it passed, 1 when it was skipped, -1 when it failed.
 (def- run-item ((root str) (wd str) (cc str) (hc-obj str) (os str) (name str)) -> i64 (!io !fs !fs-ro !exec)
   (cond
-    ((equal name "abi") (passed (run-abi-check root cc)))
+    ((equal name "abi") (passed (run-abi-check root wd cc)))
     ((equal name "leaf-targets") (passed (run-leaf-s-6target-check root wd cc)))
     ((equal name "names") (passed (cs/run-core-s-name-check root wd cc hc-obj)))
     ((s/starts-with name "walk:")

@@ -41,30 +41,32 @@
         (if (equal miss "") 0 (print-err miss))
         (missed-decl-faults (cdr misses) (if (equal miss "") n (fx+ n 1))))))
 
-  ;; The checked-in headers that the declaration check reads. This suite writes no C: they are preprocessed where they live.
-  (def jni-headers () -> (list str)
-    (list "ext/db_mobile/core/adm_leaf_s.h" "ext/touch/android/am_jni_leaf_s.h"))
+  ;; The headers that the declaration check reads: the core header and mock JNI table where they live, and the generated
+  ;; headers for the two leaves and the codec.
+  (def jni-headers ((root str) (wd str)) -> (list str)
+    (list (sh/path-join root "ext/db_mobile/core/adm_core.h") (sh/path-join root "ext/touch/android/am_jni_leaf_s.h")
+          (sh/path-join wd "leaf.h") (sh/path-join wd "shell_leaf.h") (sh/path-join wd "codec.h")))
 
   ;; Jobs that preprocess them, by path.
-  (def header-jobs ((b JniBuild) (rels (list str))) -> (list (vec any))
-    (if (null rels) nil
-      (cons (job (car rels) (append (cons (JniBuild-cc b) (JniBuild-cflags b)) (list "-E" "-P" (sh/path-join (JniBuild-root b) (car rels)))))
-            (header-jobs b (cdr rels)))))
+  (def header-jobs ((b JniBuild) (hs (list str))) -> (list (vec any))
+    (if (null hs) nil
+      (cons (job (car hs) (append (cons (JniBuild-cc b) (JniBuild-cflags b)) (list "-E" "-P" (car hs))))
+            (header-jobs b (cdr hs)))))
 
   ;; The preprocessed headers in one text.
-  (def- header-text ((runs Runs) (rels (list str))) -> str
-    (if (null rels) "" (cat (at (ran runs (car rels)) 1) "\n" (header-text runs (cdr rels)))))
+  (def- header-text ((runs Runs) (hs (list str))) -> str
+    (if (null hs) "" (cat (at (ran runs (car hs)) 1) "\n" (header-text runs (cdr hs)))))
 
   ;; True when every header preprocessed. Prints the first failure.
-  (def- headers-ok? ((runs Runs) (rels (list str))) -> bool !io
-    (cond ((null rels) t)
-          ((ran-ok? runs (car rels)) (headers-ok? runs (cdr rels)))
-          (t (progn (print-err (cat "[FAIL] " (car rels) " preprocess: " (at (ran runs (car rels)) 2))) nil))))
+  (def- headers-ok? ((runs Runs) (hs (list str))) -> bool !io
+    (cond ((null hs) t)
+          ((ran-ok? runs (car hs)) (headers-ok? runs (cdr hs)))
+          (t (progn (print-err (cat "[FAIL] " (car hs) " preprocess: " (at (ran runs (car hs)) 2))) nil))))
 
   ;; The texts that decl-errors compares: the preprocessed headers, the Kotlin class, the bridge and the Alien test sources.
-  (def decl-texts ((root str) (runs Runs)) -> (list (pair str str)) !fs-ro
+  (def decl-texts ((root str) (wd str) (runs Runs)) -> (list (pair str str)) !fs-ro
     (let ((rd (lambda ((rel str)) -> str (read-file (sh/path-join root rel)))))
-      (list (cons "c" (header-text runs (jni-headers)))
+      (list (cons "c" (header-text runs (jni-headers root wd)))
             (cons "kt" (rd "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))
             (cons "bridge" (rd "ext/db_mobile/android/adm_jni.aln"))
             (cons "driver" (rd "tests/db_mobile/host/packaged_consumer_jni_driver.aln"))
@@ -75,8 +77,8 @@
   ;; bridge's exports, the bridge's core calls and the mock core with the headers, the hooks with the imports they
   ;; replace, and the 11 JNI callbacks and slot numbers with the shim and the bridge. Imports of libc, pthread and
   ;; test helpers are not checked. Then require the check to report each declaration fault.
-  (def check-jni-declarations ((root str) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))) -> i64 (!io !fs-ro)
-    (cond ((not (headers-ok? runs (jni-headers))) 1)
+  (def check-jni-declarations ((root str) (wd str) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))) -> i64 (!io !fs-ro)
+    (cond ((not (headers-ok? runs (jni-headers root wd))) 1)
           ((fx> (print-errors "adm_jni declarations"
                   (append (jc/status-errors (read-file (sh/path-join root "ext/db_mobile/core/adm_types.h"))) (decl-errors texts)
                           (jc/layout-errors (cdr (nth 0 texts)) (cdr (nth 2 texts)))) 0) 0) 1)

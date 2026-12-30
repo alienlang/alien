@@ -5,10 +5,10 @@
   (import sh :as sh)
   (import str :as s)
 
-  ;; Compile the leaf for target into wd/<name>.o with --emit-header wd/<name>.h; returns the exec result.
+  ;; Compile the leaf for target into wd/<name>.o and write the C header that the adapter includes; returns the exec result.
   (def compile-leaf ((root str) (wd str) (tgt str) (name str)) -> (tuple i64 str str) !exec
     (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                       "--emit-header" (sh/path-join wd (cat name ".h"))
+                       "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h")
                        "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                        "--out-obj" (sh/path-join wd (cat name ".o")))
                  ""))

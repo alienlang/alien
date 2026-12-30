@@ -31,7 +31,7 @@
       (or (support/first-bad (support/batch wd (append (suite "flow") (append (suite "io") cmds))))
           ;; This one reads the header that the store leaf compile writes.
           (first-failure (list (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                                     "-I" core-dir "-D_GNU_SOURCE" (cat "-include" (sh/path-join wd "flow_leaf.h"))
+                                     "-I" core-dir "-I" wd "-D_GNU_SOURCE" (cat "-include" (sh/path-join wd "flow_leaf.h"))
                                      (sh/path-join core-dir "adm_store_posix.c")))))))
 
   ;; Run cmds in order; the output of the first that fails, or nil.
@@ -67,7 +67,7 @@
   ;; Compiler prefix that builds the adapter with the renamed calls of replay suite k.
   (def- replay-cc ((root str) (wd str) (k str) (cc str) (flags (list str))) -> (list str)
     (append (list cc "-std=c11" "-O0" "-D_GNU_SOURCE" "-include" (sh/path-join wd (cat k "_hook.h"))
-                  (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                  (cat "-I" (sh/path-join root "ext/db_mobile/core")) (cat "-I" wd))
             flags))
 
   ;; Link command of replay suite k with adapter src (C source or object) and store leaf object leaf.

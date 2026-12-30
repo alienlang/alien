@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Typed Alien-S POSIX store leaf gate for Linux. Run header parity, hosted and AArch64 leaf cases,
+;;; Typed Alien-S POSIX store leaf gate for Linux. Run header types, hosted and AArch64 leaf cases,
 ;;; real-tree whitebox and guarded deletion checks, edition and open-handle replay, and field layout
 ;;; checks. The mutant gates require a passing baseline and the exact first failure for each mutant.
 ;;; Case implementations live in posix_cases/. All trees live under TMPDIR.
@@ -96,7 +96,7 @@
 (def- run-item ((c Ctx) (name str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (Ctx-root c)) (wd (Ctx-wd c)) (cc (Ctx-cc c)) (tgt (Ctx-tgt c)))
     (cond
-      ((equal name "header") (passed (leaf/check-header-parity root wd cc)))
+      ((equal name "header") (passed (leaf/check-header-types wd cc)))
       ((equal name "hosted") (run-programs c (leaf/hosted-programs root wd tgt)))
       ((equal name "aarch64") (run-programs c (leaf/a64-programs root wd)))
       ((equal name "whitebox") (run-programs c (whitebox/whitebox-programs root wd cc tgt)))

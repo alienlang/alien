@@ -83,7 +83,7 @@
   (extern-c o-log-update "adm_s_store_log_update" ((a i64) (b c-ptr) (c i64) (d i64) (e c-ptr) (f c-ptr)) -> i64)
   (extern-c o-policy "adm_s_store_policy" ((a i64) (b c-ptr) (c c-ptr)) -> i64)
 
-  ;; The shipped leaves, in adm_leaf_s.h order. These extern-c declarations aren't what the header gate
+  ;; The shipped leaves, in the order of the header. These extern-c declarations aren't what the header gate
   ;; checks, though: that gate compiles its own typed C bindings against the header, and a wrong declaration
   ;; here would only show up as a bad call at run time.
   ;; The ledger step returns an exact integer, because it may return the 64-bit maximum and that isn't a fixnum.

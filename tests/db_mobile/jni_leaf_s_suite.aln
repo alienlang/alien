@@ -608,7 +608,7 @@
          ;; live JVM run below proves the linker did not drop anything the JNI surface reaches.
          (cf (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                    "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections"
-                   (cat "-I" core-dir)))
+                   (cat "-I" core-dir) (cat "-I" wd)))
          (r8 (command-steps
                (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2"
                                       "--lib" "--function-sections" "--lib-dir" lib-dir
@@ -626,7 +626,7 @@
                                       "--out-obj" sl-o) ""))
                (r4b (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
                                        (sh/path-join core-dir "adm_store_posix_leaf_s.aln")
-                                       "--out-obj" pl-o) ""))
+                                       "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h") "--out-obj" pl-o) ""))
                (r4c (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
                                        (sh/path-join core-dir "adm_core_s.aln") "--out-obj" cs-o)
                                  ""))
@@ -932,7 +932,8 @@
 (def- leg-result ((code i64) (state (map str i64)) (unit-out str)) -> (vec any)
   (item-result (if (fx< code 0) -1 0) (fx= code 1) (if (fx> code 0) code 0) state unit-out))
 
-;; Check each compiler header as C99 and both together against the tracked C11 ABI.
+;; Check each compiler header as C99 and both together with the core's public header as C11. The packaged consumer smoke
+;; test compares the bridge with the same headers.
 (def- run-c99-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any) (!io !exec)
   (let* ((cc (get ctx "cc"))
          (flags (list cc "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"))
@@ -940,11 +941,11 @@
               (one (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr"))) ""))
               (two (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr2"))) ""))
               (r (sh/exec-cmd (append flags (list "-std=c11" (get ctx "inc-core") "-include"
-                                                  (get ctx "abi-hdr") "-include" (get ctx "hdr")
+                                                  "adm_core.h" "-include" (get ctx "hdr")
                                                   (get ctx "hdr2"))) "")))))
     (if (fx= (at r 0) 0)
       (progn
-        (print "[OK] jni_leaf_s_test (C99 headers and C11 ABI parity)")
+        (print "[OK] jni_leaf_s_test (C99 headers, and C11 beside adm_core.h)")
         (item-result 0 nil 0 state unit-out))
       (progn (print-err (cat "[FAIL] --emit-header ABI:\n" (at r 2))) (item-result -1 nil 0 state unit-out)))))
 
@@ -1131,8 +1132,7 @@
        "unit-src" (sh/path-join root "tests/db_mobile/host/jni_leaf_unit_driver.aln")
        "unit-o" (sh/path-join wd "adm_jni_leaf_unit.o")
        "unit-bin" (sh/path-join wd "adm_jni_leaf_unit_o2")
-       "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-       "abi-hdr" (sh/path-join root "ext/db_mobile/core/adm_leaf_s.h")))
+       "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
 
 ;; Entry point: run this shard's work list and compare what ran with that list.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

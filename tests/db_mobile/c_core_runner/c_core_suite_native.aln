@@ -136,7 +136,7 @@
         (let ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c") nil)
                             (append drv (append (list entry obj hc-obj) (leaf-objs wd)))))
               (link-fl (append (objs/fuzz-entry-flags (s/contains tgt "apple")) (list "-pthread" "-lm" "-ldl" "-o" exe))))
-          (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_NO_NATIVE_ENGINE")) (append srcs link-fl)) "")
+          (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir wd (list "-O1" "-g") (list "-DADM_NO_NATIVE_ENGINE")) (append srcs link-fl)) "")
                    "libfuzzer smoke link" 1 0))
         (let ((bad (run-fuzz-cases exe (fuzz-cases) 0)))
           (if (fx= bad 0)
@@ -182,7 +182,7 @@
   ;; Build both suites with use-cc and the sanitizer flags san-fl, and run the plants on them; tag names the objects.
   (def- run-planted-build ((root str) (wd str) (use-cc str) (san-fl (list str)) (hc-obj str) (tag str) (pre (list str)) (plants (list (vec any)))) -> i64
         (!io !fs-ro !exec)
-    (let* ((base (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (cons "-DADM_NO_NATIVE_ENGINE" san-fl)))
+    (let* ((base (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") wd (list "-O1" "-g") (cons "-DADM_NO_NATIVE_ENGINE" san-fl)))
            (helpers (resolve-unit-srcs root wd tag (list "adm_test_state" "c_store_conformance_engine" "planted_memory")))
            (srcs (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c") nil))
            (all (if (null helpers) nil (shared-c-objs wd tag base (append srcs (append helpers (cons hc-obj (leaf-objs wd)))) nil)))
@@ -213,11 +213,11 @@
         nil)
       (fx+ asan-bad (fx+ plain-bad vg-bad))))
 
-  ;; Check the Alien ABI table of the suites against the C headers with cc and with the sanitizing compiler.
-  (def run-abi-check ((root str) (cc str)) -> i64 (!io !fs-ro !exec)
+  ;; Check the Alien ABI table of the suites against the C headers, those in wd included, with cc and with the sanitizing compiler.
+  (def run-abi-check ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
     (let* ((san-cc (at (probe-san cc t) 0)) (dir (sh/path-join root "tests/db_mobile/c_core"))
            (r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                         (sh/path-join dir "adm_abi_check.aln") (sh/path-join root "ext/db_mobile/core") cc)
+                                         (sh/path-join dir "adm_abi_check.aln") (sh/path-join root "ext/db_mobile/core") wd cc)
                                    (if (equal san-cc cc) nil (list san-cc))) "")))
       (print (s/rstrip-nl (at r 1)))
       (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] adm_abi_check: " (at r 2))) 1)))))

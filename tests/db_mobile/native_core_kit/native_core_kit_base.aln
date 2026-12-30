@@ -5,7 +5,7 @@
   (import native_build_kit :as nb)
   (export verdict skipped clean Build Env make-build build-what build-kit build-core
           build-engine make-env env-root env-wd env-native env-has-core env-core-h
-          env-types-h env-store-h env-leaf-h env-c-texts env-c-core env-shared
+          env-types-h env-store-h env-c-texts env-c-core env-shared
           env-header-names env-header-txts flag-p absent missing)
 
   (def verdict ((ok bool) (what str)) -> i64 !io
@@ -24,7 +24,7 @@
   (struct Build (what str) (kit nb/Kit) (core (list nb/Step)) (engine (list nb/Step)))
 
   ;; Texts and paths that every target needs. shared holds the macro names of header-txts, handed to each C read.
-  (struct Env (root str) (wd str) (native str) (has-core bool) (core-h str) (types-h str) (store-h str) (leaf-h str)
+  (struct Env (root str) (wd str) (native str) (has-core bool) (core-h str) (types-h str) (store-h str)
     (c-texts (list str)) (c-core (? str)) (shared c/Names) (header-names (list str)) (header-txts (list str)))
 
   ;; True iff argv holds flag.

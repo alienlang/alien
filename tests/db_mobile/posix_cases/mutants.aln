@@ -181,7 +181,7 @@
   ;; Plain -O0 compile command of the C fixtures wd/zwb.c to obj against the adm_store_posix.c found first in dir, then in the
   ;; real core dir.
   (def- z-argv ((root str) (wd str) (cc str) (dir str) (obj str)) -> (list str)
-    (whitebox/tu-argv wd (list cc "-std=c11" "-O0") (list dir (sh/path-join root "ext/db_mobile/core")) "wb_slim" (sh/path-join wd "zwb.c") obj))
+    (whitebox/tu-argv wd (list cc "-std=c11" "-O0") (list dir (sh/path-join root "ext/db_mobile/core") wd) "wb_slim" (sh/path-join wd "zwb.c") obj))
 
   ;; The steps from adapter to program for the paths (obj . exe) in turn: compile, expose, link. Each step gets every path.
   (def- z-build ((wd str) (cc str) (compiles (list (list str))) (paths (list (pair str str)))) -> (list any) (!io !fs-ro !exec !actors !try)

@@ -73,10 +73,11 @@
   ;; Objects of the host codec and of the four Typed Alien-S modules, for the drivers of c_core_wb/.
   (def host-objs ((wd str)) -> (list str) (cons (sh/path-join wd "adm_codec_s.o") (leaf-objs wd)))
 
-  ;; Standard strict C11 compiler command prefix with -I<core-dir> and caller-provided opt/extra flags.
-  (def c11-cmd ((cc str) (core-dir str) (opt (list str)) (extra (list str))) -> (list str)
+  ;; Standard strict C11 compiler command prefix with caller-provided opt/extra flags. wd is the work directory, which holds
+  ;; the generated leaf headers.
+  (def c11-cmd ((cc str) (core-dir str) (wd str) (opt (list str)) (extra (list str))) -> (list str)
     (append (cons cc (cons "-std=c11" opt))
-            (append (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)) extra)))
+            (append (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir) (cat "-I" wd)) extra)))
 
   ;; Sanitizer flag lists and ASan/UBSan runtime environment options.
   (def- asan-flags () -> (list str)
@@ -199,7 +200,7 @@
       (if (null drv)
         1
         (let* ((san (if use-san (probe-san cc nil) (vec cc nil nil nil)))
-               (base (c11-cmd (at san 0) (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (at san 1)))
+               (base (c11-cmd (at san 0) (sh/path-join root "ext/db_mobile/core") wd (list "-O1" "-g") (at san 1)))
                (inputs (append (map-root-paths root c-rels nil) (append drv objs))))
           (c11-link-run (append base (append inputs (list "-pthread" "-lm" "-o" exe)))
                         (at san 2) (cons exe (append args (list (if (at san 3) "1" "0"))))
@@ -223,7 +224,7 @@
                (inputs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
                                                           "ext/db_mobile/core/adm_core.c") nil)
                                (append unit-srcs (cons hc-obj (leaf-objs wd)))))
-               (base-fl (c11-cmd use-cc core-dir (list "-O1" "-g")
+               (base-fl (c11-cmd use-cc core-dir wd (list "-O1" "-g")
                                  (cons "-DADM_NO_NATIVE_ENGINE" (append init-fl (append extra-defs san-fl)))))
                ;; Units without extra defines share one object per C source, so their link takes no compile-only flags.
                (link-in (if (null extra-defs) (shared-c-objs wd "c_unit" base-fl inputs nil) inputs))
@@ -261,7 +262,7 @@
         nil
         ;; The core, search and full binaries differ only in the profile object: build the C sources once.
         (let* ((c-objs (shared-c-objs wd "c_int"
-                                      (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
+                                      (c11-cmd cc core-dir wd (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
                                       (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
                                                                  "ext/db_mobile/core/adm_core.c")
                                                       nil)
@@ -277,14 +278,14 @@
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (core-obj (sh/path-join wd "r2_mmap_whitebox_core.o"))
            (wb-objs (resolve-unit-srcs root wd "r2_mmap_whitebox_suite"
                                        (list "tests/db_mobile/c_core/r2_mmap_whitebox_suite.aln" "adm_test_state" "r2_mmap_whitebox_hooks")))
-           (err (objs/expose-statics root (c11-cmd cc core-dir (list "-g") nil) (list "db_ensure_mapped_cap") core-obj)))
+           (err (objs/expose-statics root (c11-cmd cc core-dir wd (list "-g") nil) (list "db_ensure_mapped_cap") core-obj)))
       (if (or (null wb-objs) (not (null err)))
         (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test objects: " (or err "see above"))) 1)
         (let* ((exe (sh/path-join wd "r2_mmap_whitebox_test"))
                (srcs (cons (sh/path-join core-dir "adm_store_posix.c")
                            (cons core-obj
                                  (append wb-objs (append (list (sh/path-join wd "profile_core_native.o") hc-obj) (leaf-objs wd)))))))
-          (c11-link-run (append (c11-cmd cc core-dir (list "-O1" "-g") nil)
+          (c11-link-run (append (c11-cmd cc core-dir wd (list "-O1" "-g") nil)
                                 (append srcs (list "-pthread" "-lm" "-ldl" "-o" exe)))
                         nil (list exe) "r2_mmap_whitebox_test link" "r2_mmap_whitebox_test run"
                         "[PASS] r2_mmap_whitebox_test" "")))))
@@ -312,7 +313,7 @@
                  (defs (append (list "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL") ubsan-fl))
                  (link-fl (append (objs/wrap-flags '(("fdatasync" . "adm_f_fdatasync") ("fsync" . "adm_f_fsync")))
                                   (list "-rdynamic" "-pthread" "-lm" "-ldl" "-o" exe))))
-            (c11-link-run (append (c11-cmd use-cc core-dir (list "-O1" "-g") defs) (append srcs link-fl))
+            (c11-link-run (append (c11-cmd use-cc core-dir wd (list "-O1" "-g") defs) (append srcs link-fl))
                           nil (list exe) "posix_fault_crash_matrix link" "posix_fault_crash_matrix run"
                           "[PASS] posix_fault_test (381 checks, 0 failures)"
                           "[PASS] posix_fault_crash_matrix: "))))))

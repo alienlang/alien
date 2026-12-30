@@ -12,7 +12,7 @@
   (def- build-executor ((root str) (wd str) (cc str) (flags (list str))) -> bool (!io !fs !fs-ro !exec)
     (let* ((base (sh/path-join wd "persist_wipe_core"))
            (src (sh/path-join root "ext/db_mobile/core/adm_core.c"))
-           (cmd (c11-cmd cc (sh/path-join root "ext/db_mobile/core") (list "-O0" "-fno-verbose-asm")
+           (cmd (c11-cmd cc (sh/path-join root "ext/db_mobile/core") wd (list "-O0" "-fno-verbose-asm")
                         (cons "-DADM_NO_NATIVE_ENGINE" flags)))
            (oc (co/find-objcopy)))
       (if (null oc)
@@ -85,7 +85,7 @@
         (try-cmd (sh/exec-cmd cmd "") "persist wipe driver compile" 1
           (try-cmd (sh/exec-cmd (co/helper-argv root tgt "adm_test_state" state) "")
                    "persist wipe state compile" 1
-            (try-cmd (sh/exec-cmd (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") flags)
+            (try-cmd (sh/exec-cmd (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") wd (list "-O1" "-g") flags)
                                 (append (list obj state (cat base ".o")
                                               (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
                                         (append (or (spied-objs wd (or (co/find-objcopy) "objcopy")) nil) (list "-pthread" "-lm" "-o" exe)))) "")

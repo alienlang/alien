@@ -9,15 +9,28 @@
   (export check-link link-skips)
 
   ;; ---- 5. The storage adapter and a real link, on an x86-64 Linux host with a C compiler. ----
+
+  ;; The kit's command that writes the POSIX leaf and the header that the adapter includes, or false without a kit.
+  (def- leaf-argv ((k (? nb/Kit))) -> (list str) (if (null k) (list "false") (leaf-step (nb/engine-steps k))))
+  (def- leaf-step ((steps (list nb/Step))) -> (list str)
+    (cond ((null steps) (list "false"))
+          ((equal (nb/step-name (car steps)) "adm_store_posix_leaf_s") (nb/step-argv (car steps)))
+          (t (leaf-step (cdr steps)))))
+
+  ;; Compiles the adapter against that header, compares what it defines with its declarations, and links the libraries.
   (def check-link ((e Env) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((tgt "x86-64-linux") (obj (sh/path-join (env-wd e) "adm_store_posix.o"))
-           (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-c" (sh/path-join (env-root e) "ext/db_mobile/core/adm_store_posix.c") "-o" obj) "")))
+           (h (sh/exec-cmd (leaf-argv (nb/kit-for (env-root e) (env-native e) (env-wd e) tgt "core" nil)) ""))
+           (c (if (fx= (at h 0) 0)
+                (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" (cat "-I" (env-wd e)) "-c"
+                                   (sh/path-join (env-root e) "ext/db_mobile/core/adm_store_posix.c") "-o" obj) "")
+                h)))
       (if (not (fx= (at c 0) 0))
         (verdict nil (cat "compile adm_store_posix.c: " (at c 2)))
         (match (nb/read-object "adm_store_posix" tgt (or (sh/read-file-or obj "") ""))
           ((r/Err x) (verdict nil x))
           ((r/Ok o)
-           (let ((want (append (apple-hooks-in e tgt (env-leaf-h e)) (names-in e tgt (env-store-h e)))))
+           (let ((want (append (private-hooks) (names-in e tgt (env-store-h e)))))
              (fx+ (clean (missing want (nb/functions (list o)) nil) (cat "the storage adapter defines all " (str (len want)) " functions of its headers"))
                   (if (env-has-core e) (fx+ (link-one e cc obj "core" nil) (link-one e cc obj "full" t)) 0))))))))
 

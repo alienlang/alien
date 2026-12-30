@@ -48,7 +48,8 @@
             (t nil))
       (let ((rest (every-ok what show (cdr jobs) (cdr rs)))) (and ok rest)))))
 
-;; One compile job for each Alien object. A leaf takes no library directories; everything else takes all three.
+;; One compile job for each Alien object. A leaf takes no library directories; everything else takes all three. The POSIX
+;; leaf also writes the C header that the adapter includes.
 (def- compile-jobs ((root str) (wd str) (os (list (vec any)))) -> (list (vec any))
   (map1 os (lambda ((o (vec any))) -> (vec any)
              (vec (at o 0) nil
@@ -58,6 +59,7 @@
                             (list "--lib-dir" (sh/path-join root "lib")
                                   "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")
                                   "--lib-dir" (sh/path-join root "tests/db_mobile")))
+                          (if (equal (at o 0) "posix_leaf") (list "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h")) nil)
                           (list "--file" (sh/path-join root (at o 2))
                                 "--out-obj" (sh/path-join wd (cat (at o 0) ".o"))))))))
 
@@ -77,7 +79,7 @@
          (objs (paths wd (cons (at v 1) (append (if (at v 3) (list "seal") nil)
                                                 (list "codec" "core_leaf" "store_leaf" "posix_leaf" "core_s"))) ".o")))
     (append (cons (if (at v 4) (car san) cc)
-                  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core)))
+                  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core) (cat "-I" wd)))
             (if (at v 3) (list "-DADM_HAS_SEAL") nil) (if (at v 4) (cdr san) nil) (if so (list "-fPIC" "-shared") nil)
             (paths core (list "adm_store_posix" "adm_core") ".c") (if so nil (paths wd (list "state" "suite") ".o"))
             objs (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat (at v 0) (if so ".so" "")))))))

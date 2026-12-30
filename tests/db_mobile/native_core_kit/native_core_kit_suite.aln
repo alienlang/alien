@@ -4,7 +4,7 @@
 ;;;
 ;;; 1. The commands of the kit follow its rules, and its checks see planted faults in small ELF and Mach-O objects and C texts.
 ;;; The function-like macro names are collected once from all headers of ext/db_mobile/core and handed to each read, so
-;;; a macro of adm_leaf_s.h is refused in adm_types.h and is no call in adm_store_posix.c.
+;;; a macro of adm_store.h is refused in adm_types.h and is no call in adm_store_posix.c.
 ;;; 2. For every target, the objects that the commands build fit together: no name has two definitions that clash, and each
 ;;;    name of this project that one object needs is defined by another. This compares symbol tables; it is no link.
 ;;; 3. The object of the core defines exactly the functions of adm_core.h and adm_types.h that adm_core.c has, adm_host_unload
@@ -59,7 +59,7 @@
         ((r/Err e) (make-tally (verdict nil e) 0))
         ((r/Ok shared)
          (let* ((e (make-env root wd native has-core (read-file (sh/path-join dir "adm_core.h")) (read-file (sh/path-join dir "adm_types.h"))
-                          (read-file (sh/path-join dir "adm_store.h")) (read-file (sh/path-join dir "adm_leaf_s.h"))
+                          (read-file (sh/path-join dir "adm_store.h"))
                           (texts dir (nb/adapter-sources)) (sh/read-file-or (sh/path-join dir "adm_core.c") nil) shared hns hts))
              (early (fx+ (check-private-hooks e) (fx+ (check-rules e) (fx+ (check-real-c e) (fx+ (check-cross) (fx+ (check-header-kinds) (fx+ (check-text) (fx+ (check-hooks) (fx+ (check-providers) (fx+ (check-headers) (fx+ (check-elf root wd) (check-macho root wd))))))))))))
              (bs (builds e (nb/targets) "core" nil (builds e (list "x86-64-linux" "aarch64-linux-android" "aarch64-apple-ios") "full" t nil)))
