@@ -137,11 +137,10 @@
 
   ;; Strict RFC 3629 UTF-8 validation directly over slice raw[i..end) without allocating a substring.
   (def dbm-utf8-range-p ((raw str) (i i64) (end i64)) -> bool
-    (cond
-      ((or (fx< i 0) (fx< end i) (fx> end (len raw))) nil)
-      ((fx< (fx- end i) 8) (utf8-range-loop raw i end))
-      (t (let ((first (ascii-stop raw i end)))
-           (or (fx>= first end) (utf8-range-loop raw first end))))))
+    (if (or (fx< i 0) (fx< end i) (fx> end (len raw)))
+      nil
+      (let ((first (ascii-stop raw i end)))
+        (or (fx>= first end) (utf8-range-loop raw first end)))))
 
   ;; Scan short strings in place before falling back to the runtime ASCII scan for longer strings.
   (def dbm-utf8-valid-p ((s str)) -> bool

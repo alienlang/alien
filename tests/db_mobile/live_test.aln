@@ -367,8 +367,27 @@
                   (eq (lv/live-invalidate-struct subscribed 2 id) subscribed))))
          above-i32 max-u32)))
 
+;; Group 13: a delivery stores the digest of its own body, whether or not that body or another one was just checked,
+;; on the same subscription or another, and updates in the middle of the registry keep every ID in order.
+(def- g-pending-digest () -> bool
+  (let* ((r (must (fill-subs (must (lv/live-empty 4)) 4))) (dirty (lv/live-invalidate-tables r 5 (list 1)))
+         (checked (lv/reevalresult-registry (must (lv/live-reeval-check dirty 2 5 "new"))))
+         (moved (lv/live-invalidate-tables checked 6 (list 1)))
+         (same (must (lv/live-deliver checked 2 5 "new"))) (other (must (lv/live-deliver checked 2 5 "newer")))
+         (third (must (lv/live-deliver checked 3 5 "new"))) (late (must (lv/live-deliver moved 2 6 "new")))
+         (digest-is (lambda ((reg lv/LiveRegistry) (id i64) (body str)) -> bool
+                      (equal (lv/subscription-last-digest (sub-of reg id)) (sha256 body)))))
+    (and (digest-is checked 2 "v") (equal (lv/live-dirty-ids checked) (list 1 2 3 4))
+         (digest-is same 2 "new") (digest-is same 3 "v") (equal (lv/live-dirty-ids same) (list 1 3 4))
+         (digest-is other 2 "newer") (equal (lv/live-dirty-ids other) (list 1 3 4))
+         (digest-is third 3 "new") (digest-is third 2 "v") (equal (lv/live-dirty-ids third) (list 1 2 4))
+         (digest-is late 2 "new") (err= (lv/live-deliver moved 2 5 "new") 1)
+         (equal (map-keys (lv/liveregistry-subs (must (lv/live-unsubscribe same 3)))) (list 1 2 4))
+         (equal (lv/live-dirty-ids (must (lv/live-unsubscribe same 3))) (list 1 4)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
-                    g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds) 1))
+                    g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds
+                    g-pending-digest) 1))
