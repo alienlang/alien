@@ -8,7 +8,7 @@
 ;;; pager-open-wb adds a bounded write buffer, pager-nowal adds crash-atomic no-WAL ingest, and db.pager_{gap,mmap} layer gap/mmap reads.
 
 (module db.pager
-  (export pager-open pager-open-dep pager-open-held pager-id-match pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
+  (export pager-open pager-open-dep pager-open-held pager-named pager-id-match pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
     pager-crash-close pager-ix-val pager-ix-found pager-ix-err pager-ix-scan-n pager-ix-scan-key pager-ix-scan-val
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
@@ -1524,24 +1524,27 @@
   ;; lock in between.
   (def pager-open-held ((dir str) (cap i64) (sync i64) (rows i64) (dbfd i64)) -> !i64-vec (!fs !fs-ro !try)
     (let ((c (if (fx< cap 8) 8 cap))) (open-in dir (if (fx> rows 0) (new-wb c rows) (st-new c)) sync "" dbfd)))
-  ;; 1 when two files with these device and file numbers are the same one, 0 when not, -5 when a number can't say: a Windows file
+  ;; 1 when two files with these device and file numbers are the same one, 0 when not, 2 when a number can't say: a Windows file
   ;; system without file numbers gives 0, or all ones, for every file.
   (def pager-id-match ((dev-a int) (ino-a int) (dev-b int) (ino-b int)) -> i64
-    (cond ((or (unnumbered-p ino-a) (unnumbered-p ino-b)) -5) ((and (equal dev-a dev-b) (equal ino-a ino-b)) 1) (t 0)))
+    (cond ((or (unnumbered-p ino-a) (unnumbered-p ino-b)) 2) ((and (equal dev-a dev-b) (equal ino-a ino-b)) 1) (t 0)))
   (def- unnumbered-p ((n int)) -> bool (or (equal n 0) (equal n -1) (equal n 18446744073709551615)))
-  ;; 1 when path means the file that fd has open (a link is followed), 0 when it means another one or none, else -errno.
-  (def- pager-named ((fd i64) (path str)) -> i64 (!fs-ro)
+  ;; 1 when path means the file that fd has open (a link is followed), 0 when it means another one or none, 2 when this can't be
+  ;; told (no file numbers, or no stat: -38), else -errno. db.pager_vacuum renames nothing unless it gets 1.
+  (def pager-named ((fd i64) (path str)) -> i64 (!fs-ro)
     (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 0)))
-      (cond ((not (vecp a)) a) ((not (vecp b)) (if (fx= b -2) 0 b)) (t (pager-id-match (at a 0) (at a 1) (at b 0) (at b 1))))))
+      (cond ((not (vecp a)) (if (fx= a -38) 2 a)) ((not (vecp b)) (cond ((fx= b -2) 0) ((fx= b -38) 2) (t b)))
+            (t (pager-id-match (at a 0) (at a 1) (at b 0) (at b 1))))))
   ;; Lock pager.db (path), open as fd, and give (fd . the status of the lock). A vacuum renames a new file onto that name: whoever
   ;; opened the old one before, and locks it after the vacuum has closed it, would commit into a file that is gone. So with the lock
   ;; held the name has to mean this file still; else the one of the name is opened and locked, n times at most, and then it counts
-  ;; as locked (-11). Where there is no flock (-38) nothing keeps a second opener away, and this looks at the name only.
+  ;; as locked (-11). Where it can't be told (2), the file is taken as it is: no vacuum renames there. Where there is no flock (-38)
+  ;; nothing keeps a second opener away, and this looks at the name only.
   (def- lock-named ((path str) (fd i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
     (let ((lk (if (fx>= fd 0) (fd-flock fd 6) -1)))
       (if (or (fx< fd 0) (and (fx< lk 0) (not (fx= lk -38)))) (cons fd lk)
         (let ((same (pager-named fd path)))
-          (cond ((fx= same 1) (cons fd lk)) ((fx< same 0) (cons fd -5)) ((fx= n 0) (cons fd -11))
+          (cond ((or (fx= same 1) (fx= same 2)) (cons fd lk)) ((fx< same 0) (cons fd -5)) ((fx= n 0) (cons fd -11))
                 (t (let ((_c (fd-close fd))) (lock-named path (fd-open path 6 420) (fx- n 1)))))))))
   ;; Open the files of dir for the fresh state s0, then format or recover. held: -1, or the locked fd of pager.db to take over.
   ;; pager.wal belongs to whoever has the lock, so it is opened, or made, only then: of the folder that the locked file is in.

@@ -571,7 +571,8 @@
          (c (pg/pager-crash-close s)))
     (chk "a refused open makes no pager.wal" (and (fx= rc0 0) (fx= gone 0) (fx= e (pg/PG-ERR-LOCKED)) none))))
 
-;; Every look at the name fails (strace). Gone (ENOENT): the open gives up after a few times, as locked. Another error: PG-ERR-IO.
+;; Every look at the name fails (strace). Gone (ENOENT): the open gives up after a few times, as locked. No stat at all (ENOSYS): it
+;; works as it did. Another error: PG-ERR-IO.
 ;; Nothing stays open.
 (def- race-look ((root str) (self str) (err str) (want i64) (locks i64)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((dir (cat root "/race-look-" err))
@@ -580,12 +581,40 @@
     (chk (cat "an open whose look at the name says " err ": " (nth 1 r) (nth 2 r))
       (and (fx= rc0 0) (fx= (car r) 0) (traced dir "flock(.*= 0" locks) (fx>= (string-find (nth 1 r) (cat "err=" (str want) " rc=0 left=0") 0) 0)))))
 
-;; File numbers that say nothing are refused.
+;; File numbers that say nothing are told apart from the same and from another file.
 (def- id-case () -> bool !io
   (chk "file numbers: the same, another, and none that says"
     (equal (list (pg/pager-id-match 1 5 1 5) (pg/pager-id-match 1 5 1 6) (pg/pager-id-match 1 5 2 5) (pg/pager-id-match 1 0 1 0)
              (pg/pager-id-match 1 -1 1 -1) (pg/pager-id-match 1 18446744073709551615 1 18446744073709551615) (pg/pager-id-match 1 5 1 0))
-           (list 1 0 0 -5 -5 -5 -5))))
+           (list 1 0 0 2 2 2 2))))
+
+;; A file system without file numbers, made by strace, which blanks device and file number in what stat says about the paths in
+;; which (the -P of them): 0 for every file.
+(def- BLANK () -> str "-e trace=fstat,newfstatat -e inject=fstat:poke_exit=@arg2=00000000000000000000000000000000 -e inject=newfstatat:poke_exit=@arg3=00000000000000000000000000000000")
+(def- blanked ((self str) (which str) (mode str) (dir str)) -> str !exec
+  (nth 1 (sys-exec (list "/bin/sh" "-c" (cat "strace -f -qq -o \"$2.log\" " which " " (BLANK) " \"$0\" --call main -- \"$1\" \"$2\"") self mode dir) "")))
+;; An open works there as it did.
+(def- ident-open ((root str) (self str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/ident-open"))
+         (rc0 (thousand dir))
+         (out (blanked self (cat "-P '" dir "/pager.db'") "--w14-race-child" dir))
+         (rows (rows-left dir)))
+    (chk (cat "an open where no file has a number: " out "rows " (str rows)) (and (fx= rc0 0) (fx= rows 1500) (fx>= (string-find out "err=0 rc=0 left=0" 0) 0) (traced dir "poke\\|INJECTED" 2)))))
+;; A vacuum is refused, whether neither file has a number or only one: pager.db stays the same file, and there is no new one.
+(def- ident-vac ((root str) (self str) (id str) (files str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/ident-" id))
+         (rc0 (ps/pschema-close (open-t dir)))
+         (was (race-sh "stat -c %i \"$0/pager.db\" > \"$0.ino\"" (list dir)))
+         (out (blanked self files "--w14-vac-child" dir))
+         (same (race-sh "[ $(stat -c %i \"$0/pager.db\") = $(cat \"$0.ino\") ] && [ ! -e \"$0/pager.db.vac\" ]" (list dir))))
+    (chk (cat "a vacuum where " id " has no file number: " out) (and (fx= rc0 0) (fx= was 0) (fx= same 0) (fx>= (string-find out "found=0 val=6 err=0" 0) 0)))))
+(def- ident-cases ((root str) (self str)) -> bool (!io !fs !fs-ro !try !exec)
+  (if (not (fx= (car (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" "inject=fstat:poke_exit=@arg2=00" "true") "")) 0))
+    (let ((_ (print "[SKIP] w14 file systems without file numbers: this strace can't change what a call returns"))) t)
+    (let* ((old (cat "-P '" root "/ident-old/pager.db'")) (new (cat "-P '" root "/ident-new/pager.db.vac'"))
+           (both (cat "-P '" root "/ident-both/pager.db' -P '" root "/ident-both/pager.db.vac'"))
+           (a (ident-open root self)) (b (ident-vac root self "both" both)) (c (ident-vac root self "old" old)) (d (ident-vac root self "new" new)))
+      (and a b c d))))
 
 ;; All of the above; without a usable strace only what needs none.
 (def- race-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
@@ -594,8 +623,8 @@
                (fx= (car (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "true") "")) 0)))
       (let ((_ (print "[SKIP] w14 open against vacuum: strace not found or cannot trace"))) (and ids a))
       (let* ((c (race-open root self nil)) (d (race-open root self t)) (e (race-handoff root self))
-             (g (race-look root self "ENOENT" (pg/PG-ERR-LOCKED) 9)) (h (race-look root self "EACCES" (pg/PG-ERR-IO) 1)))
-        (and ids a c d e g h)))))
+             (g (race-look root self "ENOENT" (pg/PG-ERR-LOCKED) 9)) (h (race-look root self "EACCES" (pg/PG-ERR-IO) 1)) (i (race-look root self "ENOSYS" 0 1)) (j (ident-cases root self)))
+        (and ids a c d e g h i j)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. Batch encoder parity (db.pager_inline inl-encode-batch vs inl-encode-typed)
@@ -759,9 +788,9 @@
 
 ;; Callers read these codes from the state vector, so each keeps its number.
 (def- err-codes-case () -> bool !io
-  (chk "vacuum error codes are 1..5"
-    (equal (list (pv/PV-ERR-READ) (pv/PV-ERR-COUNT) (pv/PV-ERR-WRITE) (pv/PV-ERR-SWAP) (pv/PV-ERR-INJECT))
-           (list 1 2 3 4 5))))
+  (chk "vacuum error codes are 1..6"
+    (equal (list (pv/PV-ERR-READ) (pv/PV-ERR-COUNT) (pv/PV-ERR-WRITE) (pv/PV-ERR-SWAP) (pv/PV-ERR-INJECT) (pv/PV-ERR-IDENT))
+           (list 1 2 3 4 5 6))))
 
 ;; Every case of the test (the parent process).
 (def- run-all () -> i64 (!io !fs !fs-ro !exec !try)

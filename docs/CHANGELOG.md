@@ -10,6 +10,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the rows were gone at the next open. The vacuum now locks the new file before it renames it, and an open takes the file that
   has the name once it holds the lock, or is refused as locked (`PG-ERR-LOCKED`). It opens `pager.wal` only then. Where the
   system has no `flock`, nothing keeps a second opener away, as before.
+  - On a file system without file numbers (some Windows ones) a vacuum now changes nothing and returns `PV-ERR-IDENT`.
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.

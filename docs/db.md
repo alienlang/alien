@@ -567,6 +567,9 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **`pv/pager-vacuum st`**:
   - Checkpoints, streams live entries along the leaf chain into `pager.db.vac` as a freshly bulk-built tree (95% full leaves, both meta slots, zero holes), `fdatasync`s it, confirms an empty WAL, atomically renames over `pager.db`, `fsync`s the directory, and reopens with the same pool, sync flag, write buffer, and mapping (in WAL mode).
   - Returns found `1` with reclaimed bytes, or found `0` with a `PV-ERR-*` code leaving the original database open and untouched.
+  - **`PV-ERR-IDENT` on a file system without file numbers** (some Windows ones): a pager opens and works there as it did, but
+    can't be vacuumed, because an open beside the vacuum couldn't notice the new file. A vacuum by another system that shares
+    the disk and does see numbers isn't noticed either.
 - **`pv/pschema-vacuum st`**: compacts a [`db.pager_schema`](../lib/db/pager_schema.aln) table's primary rows and covering/secondary indexes in one pass while preserving schema registers, heap fd, and heap mapping (`heap.dat` is append-only).
 - **Crash contract**: `pager.db` is untouched until the atomic rename. Crashes before rename leave only an unused `pager.db.vac`; crashes after rename leave the `fdatasync`ed compact file beside an empty WAL. Failed `sys-rename` (`EIO`) rolls back to the original cleanly.
 - **Measured compaction** ([`results_pager_w11.json`](../bench/db/results/results_pager_w11.json)): a 50,000-row inline table with 80% of rows deleted shrinks from `2,478,080` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity across reopen and subsequent mutations.

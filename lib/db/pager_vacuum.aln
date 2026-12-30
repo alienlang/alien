@@ -25,7 +25,7 @@
   (export
     pager-vacuum pager-vacuum-stats pager-vacuum-at pschema-vacuum pager-vacuum-ix PV-LIVE-KEYS PV-FILE-BYTES
     PV-FILE-PAGES PV-TREE-PAGES PV-DEAD-PAGES PV-FREE-SLOTS PV-COMPACT-PAGES PV-DEAD-PCT PV-ERR-READ PV-ERR-COUNT
-    PV-ERR-WRITE PV-ERR-SWAP PV-ERR-INJECT)
+    PV-ERR-WRITE PV-ERR-SWAP PV-ERR-INJECT PV-ERR-IDENT)
 
   (import db.pager :as pg)
   (import db.pager_wb :as wb)
@@ -81,6 +81,8 @@
   (def PV-ERR-SWAP () -> i64 4)
   ;; Vacuum failure injected by pager-vacuum-at (tests of the rollback).
   (def PV-ERR-INJECT () -> i64 5)
+  ;; File numbers can't show which file pager.db and pager.db.vac are: nothing is renamed.
+  (def PV-ERR-IDENT () -> i64 6)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Reading the checkpointed file
@@ -396,8 +398,9 @@
 
   ;; Build pager.db.vac for the checkpointed, unmapped state st (shape sh, fd fd, np file pages): (0 . its fd) when it is written
   ;; and fdatasynced with the next file generation (below 2^28, see new-gen in db.pager), else (PV-ERR-* . -1), the sibling then removed. The fd
-  ;; is locked before anything is in the file and stays so: the handle behind the swap takes it over.
-  (def- build-vac ((st &i64-vec) (vac str) (sh Shape) (fd i64) (np i64) (stop i64)) -> (pair i64 i64) (!fs !fs-ro !try)
+  ;; is locked before anything is in the file and stays so: the handle behind the swap takes it over. Both files, pager.db (db) and
+  ;; the new one, have to be known by their numbers, or an open beside the vacuum couldn't notice the rename.
+  (def- build-vac ((st &i64-vec) (db str) (vac str) (sh Shape) (fd i64) (np i64) (stop i64)) -> (pair i64 i64) (!fs !fs-ro !try)
     (let* ((_u (unlink-quiet vac))
            (vfd (fd-open vac 86 420))
            (vlk (if (fx>= vfd 0) (fd-flock vfd 6) -1))
@@ -405,7 +408,8 @@
            (lsn (car lg))
            (next-gen (if (fx>= (cdr lg) 268435455) 1 (fx+ (cdr lg) 1)))
            (e0 (cond ((or (fx< vfd 0) (and (fx< vlk 0) (not (fx= vlk -38)))) (PV-ERR-WRITE)) ((fx< lsn 0) (PV-ERR-READ))
-                     ((not (fx= (shape-ents sh) (rd st (pg/pager-ix-rows)))) (PV-ERR-COUNT)) (t 0)))
+                     ((not (fx= (shape-ents sh) (rd st (pg/pager-ix-rows)))) (PV-ERR-COUNT))
+                     ((not (and (fx= (pg/pager-named fd db) 1) (fx= (pg/pager-named vfd vac) 1))) (PV-ERR-IDENT)) (t 0)))
            (e1 (if (fx= e0 0) (rd (write-tree fd np vfd sh lsn next-gen stop) 3) e0))
            (e2 (cond ((not (fx= e1 0)) e1) ((fx= stop -1) (PV-ERR-INJECT)) ((fx= (fd-fdatasync vfd) 0) 0) (t (PV-ERR-WRITE))))
            (_c (if (and (fx>= vfd 0) (not (fx= e2 0))) (fd-close vfd) 0))
@@ -450,7 +454,7 @@
                (sh (if (fx< bytes 0) nil (shape fd np (rd st (pg/pager-ix-root)) (rd st (pg/pager-ix-height)))))
                (d (wb/state-dir st))
                (same (and (fx> (len d) 0) (fx= (fsize (cat d "/pager.db")) bytes)))
-               (b (cond ((null sh) (cons (PV-ERR-READ) -1)) ((not same) (cons (PV-ERR-SWAP) -1)) (t (build-vac st (cat d "/pager.db.vac") sh fd np stop))))
+               (b (cond ((null sh) (cons (PV-ERR-READ) -1)) ((not same) (cons (PV-ERR-SWAP) -1)) (t (build-vac st (cat d "/pager.db") (cat d "/pager.db.vac") sh fd np stop))))
                ((s1 !i64-vec) (if (fx= (car b) 0) (swap st d bytes stop (cdr b)) (fail st (car b)))))
           (if mapped (mm/pager-mmap-attach s1) s1)))))
 
