@@ -732,7 +732,7 @@ The embedded database, its WAL and the single-node server don't use this replica
 
 #### The number of nodes is fixed
 
-Every node records in `raft_size.bin` how many nodes `--ports` named when it first started with this version, and refuses to start with another number. A majority counts only among these nodes. Started with a shorter list, two of five nodes would be a majority of their own, and rows that they acknowledge are gone once all run again. The ports themselves may change.
+Every node records in `raft_size.bin` how many nodes `--ports` named when it first started with this version, and refuses to start with another number. Each start writes the file again. A node that can't read or write it doesn't start. A majority counts only among these nodes. Started with a shorter list, two of five nodes would be a majority of their own, and rows that they acknowledge are gone once all run again. The ports themselves may change.
 
 - **To have another number of nodes:** there is no safe way from the old directories, also not with all nodes stopped, since a majority of the new set need not have met a majority of the old one. Start a new cluster with new directories and write the rows into it (see [Taking the rows out of a stopped cluster](#taking-the-rows-out-of-a-stopped-cluster)).
 - **If the record itself is wrong,** because the first start with this version already had the wrong list: stop the node, delete its `raft_size.bin` and start it with the right list. Compare `--ports` with that of the other nodes first.

@@ -597,11 +597,14 @@
          (cat "--ports names " (str n) " nodes, but raft_size.bin says that this directory belongs to a cluster of " (str k)
               ", and that number can't be changed. Start the node with the ports of all of them")))))
 
-  ;; Record n nodes in dir unless it has a record already; false when that can't be written.
-  (def- record-raft-size ((dir str) (n i64)) -> bool (!fs !try)
-    (match (load-raft-size dir)
-      ((res/Ok 0) (let ((body (cat "RSIZ" (dbt/enc-u32 n)))) (replace-file dir "raft_size.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 8)))))))
-      (_ t)))
+  ;; Read the record of dir again, and write it with n nodes and sync it, as a start does with the other files: a file that an
+  ;; earlier start couldn't sync may not be on the disk. "" when that has worked, else why the node mustn't run. A node runs
+  ;; only behind a record that fits and is written, so every error counts.
+  (def- renew-raft-size ((dir str) (n i64)) -> str (!fs !try)
+    (let ((why (size-fault dir n)))
+      (if (not (equal why "")) why
+        (let ((body (cat "RSIZ" (dbt/enc-u32 n))))
+          (if (replace-file dir "raft_size.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 8))))) "" "raft_size.bin can't be written")))))
 
   ;; Cut the file fd back to n bytes and sync that; negative when either fails.
   (def- cut-back ((fd i64) (n i64)) -> i64 !fs (let ((rc (fd-ftruncate fd n))) (if (fx< rc 0) rc (fd-fdatasync fd))))
@@ -1893,15 +1896,16 @@
        (match (renew-files ndir ddb meta (vec-ref lrec 0) (vec-ref lrec 1))
          ((res/Err msg) (refuse-start node-id 5 msg))
          ((res/Ok n)
-          (if (not (record-raft-size ndir (vec-len ports)))
-            (refuse-start node-id 5 "raft_size.bin can't be written")
+          (let ((unsized (renew-raft-size ndir (vec-len ports))))
+          (if (not (equal unsized ""))
+            (refuse-start node-id 5 unsized)
             (match (restore-rows ddb es)
               ((res/Err msg) (refuse-start node-id 1 msg))
               ((res/Ok ddb1)
                (let ((ns (make-nodestate node-id ports ndir ddb1 (at meta 0) (at meta 1) 'follower -1 (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
                                          (at meta 2) (at meta 3) (at meta 4) (at meta 4) (map) (map) (map) (map) n 0 0 (map) 0 0
                                          (map) (map) nil nil lose)))
-                 (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns)))))))))))))
+                 (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns))))))))))))))
 
   ;; Run one persistent TCP Raft node on 127.0.0.1:<port> in the main actor. The metadata, the log and the rows are read
   ;; and compared before anything is written, so a node that refuses to start because of what they say leaves them as they

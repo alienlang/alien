@@ -674,7 +674,19 @@
          (_w (write-file f (sub rec 0 11))) (c6 (chk "number of nodes: a file that is cut short, no start" (refuses-p c 0 "raft_size.bin corrupt or truncated")))
          (_r2 (must-sh "rm \"$1/raft_size.bin\"" (node-dir c 0)))
          (c7 (if (strace-p) (chk "number of nodes: when the file can't be written, no start" (ends-under-p c 0 (failing "write,pwrite64" "/raft_size.bin.tmp" 1) "raft_size.bin can't be written")) (progn (print "[SKIP] a failed write of raft_size.bin: strace not found or cannot trace") t))))
-    (and c1 c2 c3 c4 c5 c6 c7)))
+    (and c1 c2 c3 c4 c5 c6 c7 (count-read-faults c rec))))
+
+;; A node gets to READY only when it has read a record that fits, or has written one: an error at any read of the file ends
+;; the start. Node 0 has no record when this begins.
+(def- count-read-faults ((c Ctx) (rec str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (if (not (strace-p)) (progn (print "[SKIP] a failed read of raft_size.bin: strace not found or cannot trace") t)
+    (let* ((f (cat (node-dir c 0) "/raft_size.bin"))
+           (no (lambda ((sc str) (k i64)) -> bool (ends-under-p c 0 (failing sc "/raft_size.bin" k) "raft_size.bin read failed")))
+           (c1 (chk "number of nodes: without the file, an error at the second look for it ends the start" (and (no "openat" 2) (null (sys-stat f)))))
+           (_w (write-file f rec))
+           (c2 (chk "number of nodes: with the file, an error at the first or the second time it is opened or read ends the start" (and (no "openat" 1) (no "openat" 2) (no "pread64" 1) (no "pread64" 2))))
+           (c3 (chk "number of nodes: a failed sync of the record ends the start" (ends-under-p c 0 (failing "fdatasync" "/raft_size.bin.tmp" 1) "fdatasync of raft_size.bin.tmp failed"))))
+      (and c1 c2 c3))))
 
 ;; Longest-running cases first so the 3-worker streaming pool starts the 12.4 s critical path immediately.
 (def- priority-cases () -> (list str)
