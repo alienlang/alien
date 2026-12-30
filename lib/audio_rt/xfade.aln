@@ -124,16 +124,16 @@
   ;; Sticky-bit fold of bits 0..10 into bit 11 so `n > 2^53` rounds once to binary32.
   (def- i64->f32-s ((n i64)) -> f64
     (let ((q (fxshr n 11))) (fe/f32-round (f64* (f64 (if (fx= (fxand n 2047) 0) q (fxor q 1))) 2048.0))))
-  ;; Out-of-line exact binary32 blend for `fade-len > 2^53`; self-call keeps it cold.
-  (def- xf-blend-wide ((k i64) (fade-len i64) (ya f64) (yb f64)) -> f64
-    (if (fx< fade-len 0) (xf-blend-wide k fade-len ya yb)
-      (let ((w (fe/f32-div (if (fx<= k 9007199254740992) (fe/f32-round (f64 k)) (i64->f32-s k)) (i64->f32-s fade-len))))
-        (fe/f32-add (fe/f32-mul (fe/f32-sub 1.0 w) (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb))))))
   ;; Exact binary32 linear crossfade mix for `prog` in `0 .. fade-len - 1`; clamps outside range.
+  ;; Unsigned range checks keep ordinary fades (`fade-len <= 2^53`) on a call-free, unswitchable fast path.
   (def xf-blend-f32 ((prog i64) (fade-len i64) (ya f64) (yb f64)) -> f64
-    (cond
-      ((or (fx<= fade-len 0) (fx>= prog (fx- fade-len 1))) (fe/f32-round yb))
-      ((fx< prog 0) (fe/f32-round ya))
-      ((fx> fade-len 9007199254740992) (xf-blend-wide (fx+ prog 1) fade-len ya yb))
-      (t (let* ((w (fe/f32-div (fe/f32-round (f64 (fx+ prog 1))) (fe/f32-round (f64 fade-len)))) (omw (fe/f32-sub 1.0 w)))
-           (fe/f32-add (fe/f32-mul omw (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb))))))))
+    (let ((d (fx- fade-len 1)))
+      (cond
+        ((and (u64< (u64 d) 9007199254740992) (u64< (u64 prog) (u64 d)))
+         (let* ((w (fe/f32-div (fe/f32-round (f64 (fx+ prog 1))) (fe/f32-round (f64 fade-len)))) (omw (fe/f32-sub 1.0 w)))
+           (fe/f32-add (fe/f32-mul omw (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb)))))
+        ((or (fx<= fade-len 0) (fx>= prog d)) (fe/f32-round yb))
+        ((fx< prog 0) (fe/f32-round ya))
+        (t (let* ((k (fx+ prog 1))
+                  (w (fe/f32-div (if (fx<= k 9007199254740992) (fe/f32-round (f64 k)) (i64->f32-s k)) (i64->f32-s fade-len))))
+             (fe/f32-add (fe/f32-mul (fe/f32-sub 1.0 w) (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb)))))))))
