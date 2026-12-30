@@ -1,0 +1,2020 @@
+;;; tests/os/svc/test_os_recovery_auth_engine.aln -- when a biometric is not enough, how a recovery code is
+;;; limited and burned, and when wrong PINs wipe the device (lib/os/svc_mods/recovery_auth_engine.aln).
+;;;   Suite A: no biometrics before the first PIN unlock of a boot, and the 72 hours to the exact millisecond.
+;;;   Suite B: 3 wrong biometrics in a row.
+;;;   Suite C: lockdown, for biometrics and for notifications.
+;;;   Suite D: the PIN lockout ladder, and what does not end a lockout.
+;;;   Suite E: recovery codes: waits, the cap, single use, and the owed PIN rotation.
+;;;   Suite F: 14 and 15 wrong PINs with auto-wipe on and off, and the wiped state.
+;;;   Suite G: clocks that run backwards or give impossible times, and waits across reboots.
+;;;   Suite H: clock proof, latch on every gate, frozen waits, and precedence.
+;;;   Suite I: generations and durable state.
+;;;   Suite J: authenticated durable state.
+;;;   Suite K: credential evidence binding.
+;;;   Suite L: one serialized owner, persist before unlocking.
+;;;   Suite M: bounded inputs and trusted clock proof.
+;;;   Suite N: directed regressions.
+;;;   Suite O: stale failed acknowledgments, corrupt-without-wipe restores, and the generation ceiling.
+;;;   Suite P: envelope invalidation, durable resets, confirm-time clocks, decoder bounds, and the ceiling lock.
+;;;   Suite R: round-three regressions -- pending carries no eager unlock effects, no open session lands on
+;;;     the ceiling, and confirmation observes its own fresh proof.
+;;;   Suite S: round-four regressions -- a saturated rollback count, lock keeping the wrong-PIN count, an
+;;;     abandon onto the ceiling closing, lock at the last generation advancing, and a recovery confirmation
+;;;     refusing a bad proof.
+;;;   Suite T: round-five regressions -- one envelope at the ceiling, no rollback drop with an open
+;;;     session at the last generation, and a bad tick before recovery confirmation.
+;;;   Walk: 2,000 random steps, compared after every step with a reference model that shares no code or state
+;;;     layout with the module. Digests of the walk are pinned.
+;;; Everything between the [portable begin] and [portable end] lines is pure. The portable text compiles to
+;;; zero-import Wasm32 with the same report as native, and the report is byte-identical on x86-64 and
+;;; AArch64. Directed checks pin the stale-acknowledgment binding, the corrupt-without-wipe restore, the
+;;; generation-ceiling refusal, envelope invalidation across a reset, durable retry resets, confirm-time
+;;; clock re-checks, and restore fidelity for every retry count and flag.
+
+;; [portable begin]
+
+(import os.recovery_auth_engine :as p)
+(import crypto :as c)
+(import str :as s)
+
+;; Tally of checks: how many ran, how many failed, and the names of the failed ones.
+(struct Tally (n i64) (bad i64) (log str))
+
+;; Record one named check.
+(def- ck ((t0 Tally) (name str) (ok bool)) -> Tally
+  (make-Tally (fx+ (tally-n t0) 1) (if ok (tally-bad t0) (fx+ (tally-bad t0) 1))
+              (if ok (tally-log t0) (cat (tally-log t0) "[FAIL] " name "\n"))))
+
+;; 72 hours in milliseconds, written out here and not taken from the module.
+(def- H72 () -> i64 259200000)
+
+;; Text of recovery code number k.
+(def- code-of ((k i64)) -> str (cat "RCODE-" (str k) "-7Q2M-X9KD-41TZ"))
+
+;; Salt. Length >=16 so it meets recovery-text min; number k diversifies it.
+(def- salt-of ((k i64)) -> str (cat "test-salt-" (str k) "-00000000"))
+
+;; "1" for true and "0" for false.
+(def- b01 ((b bool)) -> str (if b "1" "0"))
+
+;; Valid BOOTTIME + OK proof at a millisecond value.
+(def- clk ((ms i64)) -> p/RaClock (p/make-raclock ms 7 0))
+
+;; Proof with an explicit clock id and status, for refusal tests.
+(def- clk-id ((ms i64) (id i64) (st i64)) -> p/RaClock (p/make-raclock ms id st))
+
+;; ---------------------------------------------------------------------------
+;; Attempts, persistence, authority, and trusted clock helpers
+;; ---------------------------------------------------------------------------
+
+;; Authority epoch used by every attempt: a fresh device. Epoch never moves in suites A to J or the walk;
+;; suites K to O move it deliberately.
+(def- epoch0 () -> i64 0)
+
+;; Authority epoch after a lock and new boot moved it.
+(def- epoch-moved () -> i64 1)
+
+;; Store key for the authenticated durable envelope. Host-held here, as the host store would hold it.
+(def- STOR-KEY () -> str "test-store-key-000000000000000000000001")
+
+;; Open an attempt of this kind and return its result.
+(def- begin ((st p/RecoveryAuthState) (now i64) (kind i64) (epoch i64)) -> p/RaResult
+  (p/ra-begin-attempt st epoch (clk now) kind))
+
+;; Submit a PIN attempt with the open attempt id. The host persists before confirming.
+(def- submit-pin ((st p/RecoveryAuthState) (now i64) (attempt i64) (ok bool) (epoch i64)) -> p/RaResult
+  (p/ra-on-pin st epoch (clk now) attempt ok))
+
+;; Submit a biometric attempt with the open attempt id.
+(def- submit-bio ((st p/RecoveryAuthState) (now i64) (attempt i64) (ok bool) (epoch i64)) -> p/RaResult
+  (p/ra-on-biometric st epoch (clk now) attempt ok))
+
+;; Submit a recovery-code attempt with the open attempt id.
+(def- submit-rec ((st p/RecoveryAuthState) (now i64) (attempt i64) (code str) (epoch i64)) -> p/RaResult
+  (p/ra-on-recovery-code st epoch (clk now) attempt code))
+
+;; Reported result of a full PIN attempt: begin, submit, persist, confirm. The confirmation code is the
+;; reported code, exactly as the single call did before attempts existed.
+(def- cpin ((st p/RecoveryAuthState) (now i64) (ok bool)) -> p/RaResult
+  (let ((b (begin st now (p/RA-ATTEMPT-PIN) (epoch0))))
+    (if (fx= (p/raresult-code b) 0)
+      (let ((s (submit-pin (p/raresult-state b) now (p/recoveryauthstate-attempt-id (p/raresult-state b)) ok (epoch0))))
+        (if (or (fx= (p/raresult-code s) 0) (fx= (p/raresult-code s) 1))
+          (p/ra-confirm-persist (p/raresult-state s) (epoch0) t (p/recoveryauthstate-pending-attempt (p/raresult-state s)) (clk now))
+          s))
+      b)))
+
+;; Reported result of a full biometric attempt, confirmed durable.
+(def- cbio ((st p/RecoveryAuthState) (now i64) (ok bool)) -> p/RaResult
+  (let ((b (begin st now (p/RA-ATTEMPT-BIOMETRIC) (epoch0))))
+    (if (fx= (p/raresult-code b) 0)
+      (let ((s (submit-bio (p/raresult-state b) now (p/recoveryauthstate-attempt-id (p/raresult-state b)) ok (epoch0))))
+        (if (or (fx= (p/raresult-code s) 0) (fx= (p/raresult-code s) 1))
+          (p/ra-confirm-persist (p/raresult-state s) (epoch0) t (p/recoveryauthstate-pending-attempt (p/raresult-state s)) (clk now))
+          s))
+      b)))
+
+;; Reported result of a full recovery-code attempt, confirmed durable.
+(def- crec ((st p/RecoveryAuthState) (now i64) (code str)) -> p/RaResult
+  (let ((b (begin st now (p/RA-ATTEMPT-RECOVERY) (epoch0))))
+    (if (fx= (p/raresult-code b) 0)
+      (let ((s (submit-rec (p/raresult-state b) now (p/recoveryauthstate-attempt-id (p/raresult-state b)) code (epoch0))))
+        (if (or (fx= (p/raresult-code s) 0) (fx= (p/raresult-code s) 1))
+          (p/ra-confirm-persist (p/raresult-state s) (epoch0) t (p/recoveryauthstate-pending-attempt (p/raresult-state s)) (clk now))
+          s))
+      b)))
+
+;; ---------------------------------------------------------------------------
+;; Short forms of module calls
+;; ---------------------------------------------------------------------------
+
+;; State after a PIN check with this outcome.
+(def- pin1 ((st p/RecoveryAuthState) (now i64) (ok bool)) -> p/RecoveryAuthState
+  (p/raresult-state (cpin st now ok)))
+
+;; State after a biometric check with this outcome.
+(def- bio1 ((st p/RecoveryAuthState) (now i64) (ok bool)) -> p/RecoveryAuthState
+  (p/raresult-state (cbio st now ok)))
+
+;; State after trying recovery code number k.
+(def- rec1 ((st p/RecoveryAuthState) (now i64) (k i64)) -> p/RecoveryAuthState
+  (p/raresult-state (crec st now (code-of k))))
+
+;; State after enrolling recovery code number k.
+(def- enroll1 ((st p/RecoveryAuthState) (k i64)) -> p/RecoveryAuthState
+  (p/raresult-state (p/ra-enroll-recovery-code st (code-of k) (salt-of k))))
+
+;; State after a stored new PIN.
+(def- rotate1 ((st p/RecoveryAuthState)) -> p/RecoveryAuthState (p/raresult-state (p/ra-on-pin-rotated st)))
+
+;; New device at time 0, unlocked with the PIN at time 1000, with recovery code 1 enrolled.
+(def- ready ((wipe bool)) -> p/RecoveryAuthState (enroll1 (pin1 (p/ra-init (clk 0) wipe) 1000 t) 1))
+
+;; Earliest time at which the running PIN lockout is over.
+(def- pin-due ((st p/RecoveryAuthState)) -> i64 (fx+ (p/recoveryauthstate-last-ms st) (p/ra-pin-wait-ms st)))
+
+;; Earliest time at which the running recovery wait is over.
+(def- rec-due ((st p/RecoveryAuthState)) -> i64 (fx+ (p/recoveryauthstate-last-ms st) (p/ra-recovery-wait-ms st)))
+
+;; State after k more wrong PINs, each entered as soon as it is allowed.
+(def- wrongs ((st p/RecoveryAuthState) (k i64)) -> p/RecoveryAuthState
+  (if (fx<= k 0) st (wrongs (pin1 st (pin-due st) nil) (fx- k 1))))
+
+;; State after k more wrong recovery codes, each tried as soon as it is allowed.
+(def- rec-wrongs ((st p/RecoveryAuthState) (k i64)) -> p/RecoveryAuthState
+  (if (fx<= k 0) st (rec-wrongs (rec1 st (rec-due st) 99) (fx- k 1))))
+
+;; True when attempt r was refused with this code and unlocked nothing.
+(def- no? ((r p/RaResult) (code i64)) -> bool
+  (and (fx= (p/raresult-code r) code) (not (p/raresult-unlocked r))))
+
+;; True when attempt r unlocked the phone with this code, into this session.
+(def- yes? ((r p/RaResult) (code i64) (session i64)) -> bool
+  (and (fx= (p/raresult-code r) code) (p/raresult-unlocked r)
+       (fx= (p/recoveryauthstate-session (p/raresult-state r)) session)))
+
+;; True when even a matching biometric at now is refused for this reason.
+(def- bio-off? ((st p/RecoveryAuthState) (now i64) (why i64)) -> bool
+  (and (no? (cbio st now t) 3) (fx= (p/raresult-code (p/ra-biometric-gate st (clk now))) 3)
+       (fx= (p/raresult-code (p/ra-strong-auth-reason st (clk now))) why)))
+
+;; True when a matching biometric at now is accepted.
+(def- bio-on? ((st p/RecoveryAuthState) (now i64)) -> bool
+  (let ((r (cbio st now t)))
+    (and (fx= (p/raresult-code r) 0) (p/raresult-unlocked r) (fx= (p/raresult-code (p/ra-strong-auth-reason st (clk now))) 0))))
+
+;; Everything a host can see of st at time now, as one line. A wiped state has no reason to show.
+(def- view ((st p/RecoveryAuthState) (now i64)) -> str
+  (cat (str (p/recoveryauthstate-session st)) "," (b01 (p/recoveryauthstate-first-unlock-done st))
+       (b01 (p/recoveryauthstate-lockdown st)) (b01 (p/recoveryauthstate-must-rotate-pin st))
+       (b01 (p/recoveryauthstate-auto-wipe-enabled st)) (b01 (p/recoveryauthstate-wipe-triggered st))
+       (b01 (p/ra-home-allowed? st)) (b01 (p/ra-notifications-allowed? st))
+       "," (str (p/recoveryauthstate-last-ms st)) "," (str (p/recoveryauthstate-total-pin-fails st))
+       "," (str (p/recoveryauthstate-biometric-fails st)) "," (str (p/recoveryauthstate-recovery-fails st))
+       "," (str (p/ra-pin-wait-ms st)) "," (str (p/ra-recovery-wait-ms st)) "," (str (p/ra-action st))
+       "," (if (p/recoveryauthstate-wipe-triggered st) "-" (str (p/raresult-code (p/ra-strong-auth-reason st (clk now)))))
+       "," (str (p/raresult-code (p/ra-pin-gate st (clk now)))) "," (str (p/raresult-code (p/ra-biometric-gate st (clk now)))) "," (str (p/raresult-code (p/ra-recovery-gate st (clk now))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite A: first unlock and 72 hours
+;; ---------------------------------------------------------------------------
+
+;; Biometrics need a PIN unlock in this boot, and stop at exactly 72 hours whatever biometrics did in between.
+(def- suite-a ((t0 Tally)) -> Tally
+  (let* ((new (p/ra-init (clk 0) nil))
+         (up (p/ra-lock (pin1 new 1000 t) (clk 2000)))
+         (last-ok (fx+ 1000 259199999))
+         (used (p/ra-lock (bio1 (p/ra-lock (bio1 up 200000000 t) (clk 200000001)) last-ok t) (clk last-ok)))
+         (again (p/ra-lock (pin1 used (fx+ 1000 (H72)) t) (clk (fx+ 1000 (H72)))))
+         (boot (p/ra-on-boot up (clk 50)))
+         (t1 (ck t0 "A a new device refuses a matching biometric" (bio-off? new 10 2)))
+         (t2 (ck t1 "A the PIN unlocks a new device" (yes? (cpin new 1000 t) 0 1)))
+         (t3 (ck t2 "A after the PIN a biometric unlocks" (yes? (cbio up 3000 t) 0 2)))
+         (t4 (ck t3 "A a biometric is accepted at 72 h - 1 ms" (bio-on? up last-ok)))
+         (t5 (ck t4 "A a biometric is refused at 72 h" (bio-off? up (fx+ 1000 (H72)) 6)))
+         (t6 (ck t5 "A biometric unlocks do not extend the 72 hours" (bio-off? used (fx+ 1000 (H72)) 6)))
+         (t7 (ck t6 "A a new PIN unlock starts new 72 hours"
+                 (and (bio-on? again (fx+ last-ok (H72))) (bio-off? again (fx+ (fx+ last-ok (H72)) 1) 6))))
+         (t8 (ck t7 "A a reboot refuses biometrics until the PIN"
+                 (and (bio-off? boot 60 2) (bio-on? (p/ra-lock (pin1 boot 70 t) (clk 80)) 90))))
+         (t9 (ck t8 "A a wrong PIN does not count as the first unlock" (bio-off? (pin1 new 1000 nil) 2000 2)))
+         (t10 (ck t9 "A a biometric leaves an open PIN session as it is"
+                  (yes? (cbio (pin1 new 1000 t) 2000 t) 0 1))))
+    (ck t10 "A notifications stay hidden on the lock screen until the first PIN unlock"
+        (and (not (p/ra-notifications-allowed? new)) (p/ra-notifications-allowed? up)
+             (not (p/ra-notifications-allowed? boot))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite B: wrong biometrics
+;; ---------------------------------------------------------------------------
+
+;; Three wrong biometrics in a row turn biometrics off, and only the PIN turns them on again.
+(def- suite-b ((t0 Tally)) -> Tally
+  (let* ((up (p/ra-lock (ready nil) (clk 2000)))
+         (two (bio1 (bio1 up 2100 nil) 2200 nil))
+         (three (bio1 two 2300 nil))
+         (reset (bio1 (bio1 (p/ra-lock (bio1 two 2300 t) (clk 2400)) 2500 nil) 2600 nil))
+         (recovered (p/ra-lock (rotate1 (rec1 three 2400 1)) (clk 2500)))
+         (t1 (ck t0 "B a wrong biometric is counted and locks"
+                 (let ((r (cbio (bio1 up 2050 t) 2100 nil)))
+                   (and (no? r 5) (fx= (p/recoveryauthstate-session (p/raresult-state r)) 0)
+                        (fx= (p/recoveryauthstate-biometric-fails (p/raresult-state r)) 1)))))
+         (t2 (ck t1 "B after 2 wrong ones a match still unlocks" (bio-on? two 2300)))
+         (t3 (ck t2 "B after 3 wrong ones a match is refused" (bio-off? three 2400 5)))
+         (t4 (ck t3 "B a match ends the run of wrong ones" (bio-on? reset 2700)))
+         (t5 (ck t4 "B waiting, locking, and refused tries do not turn biometrics on"
+                 (bio-off? (p/ra-lock (bio1 three 2400 t) (clk 9000000)) 90000000 5)))
+         (t6 (ck t5 "B a refused biometric is not counted"
+                 (fx= (p/recoveryauthstate-biometric-fails (bio1 three 2400 nil)) 3)))
+         (t7 (ck t6 "B a recovery code does not turn biometrics on" (bio-off? recovered 2600 5))))
+    (ck t7 "B the PIN turns biometrics on"
+        (bio-on? (p/ra-lock (pin1 three 2400 t) (clk 2500)) 2600))))
+
+;; ---------------------------------------------------------------------------
+;; Suite C: lockdown
+;; ---------------------------------------------------------------------------
+
+;; Lockdown locks, refuses biometrics, hides notifications, and lasts until the PIN or a recovery code.
+(def- suite-c ((t0 Tally)) -> Tally
+  (let* ((open (ready nil))
+         (down (p/ra-lockdown open (clk 2000)))
+         (after-boot (pin1 (p/ra-on-boot down (clk 5)) 10 nil))
+         (t1 (ck t0 "C before lockdown a biometric and notifications work"
+                 (let ((up (p/ra-lock open (clk 2000))))
+                   (and (bio-on? up 2100) (p/ra-notifications-allowed? up)))))
+         (t2 (ck t1 "C lockdown locks an open session"
+                 (and (fx= (p/recoveryauthstate-session down) 0) (not (p/ra-home-allowed? down)))))
+         (t3 (ck t2 "C lockdown refuses biometrics" (bio-off? down 2100 1)))
+         (t4 (ck t3 "C lockdown hides notifications" (not (p/ra-notifications-allowed? down))))
+         (t5 (ck t4 "C a wrong PIN, a biometric, and time do not end lockdown"
+                 (let ((st (bio1 (pin1 down 2100 nil) 2200 t)))
+                   (and (bio-off? st 90000000 1) (not (p/ra-notifications-allowed? st))))))
+         (t6 (ck t5 "C a reboot does not end lockdown"
+                 (and (bio-off? after-boot 20 1) (not (p/ra-notifications-allowed? after-boot)))))
+         (t7 (ck t6 "C the PIN ends lockdown"
+                 (let ((st (p/ra-lock (pin1 down 2100 t) (clk 2200))))
+                   (and (bio-on? st 2300) (p/ra-notifications-allowed? st))))))
+    (ck t7 "C a recovery code ends lockdown"
+        (let ((st (rec1 down 2100 1)))
+          (and (not (p/recoveryauthstate-lockdown st)) (not (p/ra-notifications-allowed? st))
+               (p/ra-notifications-allowed? (rotate1 st)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite D: PIN lockout
+;; ---------------------------------------------------------------------------
+
+;; Lockout required after k wrong PINs, listed one by one.
+(def- want-pin-wait ((k i64)) -> i64
+  (at (vec 0 0 0 0 0 30000 30000 30000 120000 120000 600000 600000 600000 600000 600000 600000 600000 600000) k))
+
+;; Enter wrong PIN number k and check the count and both sides of the last millisecond of its lockout.
+(def- d-ladder ((t0 Tally) (st p/RecoveryAuthState) (k i64)) -> Tally
+  (if (fx> k 17)
+    t0
+    (let* ((r (cpin st (pin-due st) nil))
+           (st1 (p/raresult-state r))
+           (wait (want-pin-wait k))
+           (end (fx+ (p/recoveryauthstate-last-ms st1) wait))
+           (t1 (ck t0 (cat "D wrong PIN " (str k) " is counted and starts its lockout")
+                   (and (no? r 4) (fx= (p/recoveryauthstate-total-pin-fails st1) k)
+                        (fx= (p/ra-pin-wait-ms st1) wait) (fx= (p/ra-pin-backoff-ms k) wait))))
+           (t2 (ck t1 (cat "D after wrong PIN " (str k) " the right PIN works only when the lockout ends")
+                   (and (or (fx= wait 0) (no? (cpin st1 (fx- end 1) t) 7))
+                        (yes? (cpin st1 end t) 0 1)))))
+      (d-ladder t2 st1 (fx+ k 1)))))
+
+;; Walk the ladder with auto-wipe off, then try everything that must not end a lockout.
+(def- suite-d ((t0 Tally)) -> Tally
+  (let* ((t1 (d-ladder t0 (ready nil) 1))
+         (five (wrongs (ready nil) 5))
+         (at1 (fx+ (p/recoveryauthstate-last-ms five) 1))
+         (due (pin-due five))
+         (bio (p/raresult-state (cbio five at1 t)))
+         (rec (rec1 five at1 1))
+         (t2 (ck t1 "D a refused PIN is not counted and does not move the deadline"
+                 (let ((st (pin1 (pin1 five at1 nil) (fx+ at1 1) t)))
+                   (and (fx= (p/recoveryauthstate-total-pin-fails st) 5) (fx= (pin-due st) due)))))
+         (t3 (ck t2 "D a biometric unlock during a lockout does not end it"
+                 (and (bio-on? five at1) (no? (cpin bio (fx- due 1) t) 7)
+                      (fx= (p/recoveryauthstate-total-pin-fails bio) 5))))
+         (t4 (ck t3 "D a recovery unlock and a rotation do not end a lockout or clear the count"
+                 (let ((st (rotate1 rec)))
+                   (and (no? (cpin st (fx- due 1) t) 7) (fx= (p/recoveryauthstate-total-pin-fails st) 5))))))
+    (ck t4 "D the right PIN clears the count and the lockout"
+        (let ((st (pin1 five due t)))
+          (and (fx= (p/recoveryauthstate-total-pin-fails st) 0) (fx= (p/ra-pin-wait-ms st) 0)
+               (fx= (p/ra-pin-wait-ms (wrongs st 4)) 0))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite E: recovery codes
+;; ---------------------------------------------------------------------------
+
+;; Try wrong code number k and check both sides of the last millisecond of its wait.
+(def- e-ladder ((t0 Tally) (st p/RecoveryAuthState) (k i64)) -> Tally
+  (if (fx> k 4)
+    t0
+    (let* ((r (crec st (rec-due st) (code-of 99)))
+           (st1 (p/raresult-state r))
+           (wait (at (vec 0 60000 300000 900000 3600000) k))
+           (end (fx+ (p/recoveryauthstate-last-ms st1) wait))
+           (t1 (ck t0 (cat "E wrong code " (str k) " starts a wait of " (str wait) " ms")
+                   (and (no? r 6) (fx= (p/recoveryauthstate-recovery-fails st1) k)
+                        (fx= (p/ra-recovery-wait-ms st1) wait) (fx= (p/ra-recovery-backoff-ms k) wait))))
+           (t2 (ck t1 (cat "E after wrong code " (str k) " the right code works only when the wait ends")
+                   (and (no? (crec st1 (fx- end 1) (code-of 1)) 8)
+                        (yes? (crec st1 end (code-of 1)) 1 3)))))
+      (e-ladder t2 st1 (fx+ k 1)))))
+
+;; The cap: after 5 wrong codes the right one is refused for good, also after a PIN unlock and a reboot.
+(def- e-cap ((t0 Tally)) -> Tally
+  (let* ((five (rec-wrongs (ready nil) 5))
+         (later (fx+ (rec-due five) 900000000))
+         (pinned (pin1 five later t))
+         (fresh (p/ra-lock (enroll1 pinned 2) (clk later)))
+         (t1 (ck t0 "E after 5 wrong codes the right one is refused for good"
+                 (no? (crec five later (code-of 1)) 9)))
+         (t2 (ck t1 "E a PIN unlock and a reboot do not give new tries"
+                 (and (no? (crec pinned later (code-of 1)) 9)
+                      (no? (crec (p/ra-on-boot five (clk 0)) later (code-of 1)) 9))))
+         (t3 (ck t2 "E wrong codes are not counted as wrong PINs"
+                 (and (fx= (p/recoveryauthstate-total-pin-fails five) 0) (fx= (p/raresult-code (p/ra-pin-gate five (clk later))) 0)))))
+    (ck t3 "E a newly enrolled code works, and the old one is wrong"
+        (and (yes? (crec fresh later (code-of 2)) 1 3)
+             (no? (crec fresh later (code-of 1)) 6)))))
+
+;; Single use: the code is burned by the unlock itself, and stays burned.
+(def- e-burn ((t0 Tally)) -> Tally
+  (let* ((up (p/ra-lock (ready nil) (clk 2000)))
+         (used (rec1 up 3000 1))
+         (oldpin (pin1 (p/ra-lock used (clk 3100)) 3200 t))
+         (done (rotate1 used))
+         (newpin (pin1 (p/ra-lock done (clk 3300)) 3400 t))
+         (replay (lambda ((st p/RecoveryAuthState) (now i64)) -> bool
+                   (no? (crec st now (code-of 1)) 11)))
+         (t1 (ck t0 "E the right code unlocks and says that a new PIN is owed"
+                 (and (yes? (crec up 3000 (code-of 1)) 1 3)
+                      (p/recoveryauthstate-must-rotate-pin used))))
+         (t2 (ck t1 "E the used code is refused at once, after a PIN, a reboot, and a year"
+                 (and (replay used 3000) (replay newpin 3500) (replay (p/ra-on-boot used (clk 0)) 10)
+                      (replay used 31536000000))))
+         (t3 (ck t2 "E while the rotation is owed nothing but the new-PIN screen is allowed"
+                 (and (not (p/ra-home-allowed? used)) (not (p/ra-notifications-allowed? used))
+                      (p/ra-home-allowed? done))))
+         (t4 (ck t3 "E while the rotation is owed biometrics are refused" (bio-off? (p/ra-lock used (clk 3100)) 3200 3)))
+         (t5 (ck t4 "E the old PIN does not settle the rotation, nor does a reboot"
+                 (and (yes? (cpin (p/ra-lock used (clk 3100)) 3200 t) 1 1) (not (p/ra-home-allowed? oldpin))
+                      (p/recoveryauthstate-must-rotate-pin (p/ra-on-boot used (clk 0))))))
+         (t6 (ck t5 "E a rotation needs an open session and an owed rotation"
+                 (and (no? (p/ra-on-pin-rotated (p/ra-lock used (clk 3100))) 13) (no? (p/ra-on-pin-rotated done) 13)
+                      (no? (p/ra-on-pin-rotated used) 0)))))
+    (ck t6 "E the burned code can't be enrolled again, but a new one can"
+        (and (no? (p/ra-enroll-recovery-code newpin (code-of 1) (salt-of 5)) 15)
+             (replay (enroll1 newpin 1) 3500)
+             (yes? (crec (enroll1 newpin 2) 3500 (code-of 2)) 1 3)))))
+
+;; Who may enroll a code, which texts are accepted, and that a first recovery unlock is not a first PIN unlock.
+(def- suite-e ((t0 Tally)) -> Tally
+  (let* ((new (p/ra-init (clk 0) nil))
+         (open (pin1 new 1000 t))
+         (s16 "0123456789abcdef")
+         (s128 (cat s16 s16 s16 s16 s16 s16 s16 s16))
+         (enroll (lambda ((st p/RecoveryAuthState) (code str) (salt str)) -> i64
+                   (p/raresult-code (p/ra-enroll-recovery-code st code salt))))
+         (cold (rotate1 (rec1 (p/ra-on-boot (ready nil) (clk 0)) 10 1)))
+         (t1 (e-burn (e-cap (e-ladder t0 (ready nil) 1))))
+         (t2 (ck t1 "E without a code every try is refused"
+                 (and (no? (crec open 2000 (code-of 1)) 10)
+                      (no? (crec open 2000 "") 10))))
+         (t3 (ck t2 "E only a PIN session may enroll a code or change auto-wipe"
+                 (let ((locked (p/ra-lock (ready nil) (clk 2000))))
+                   (and (fx= (enroll locked (code-of 3) (salt-of 3)) 13)
+                        (fx= (enroll (bio1 locked 2100 t) (code-of 3) (salt-of 3)) 13)
+                        (fx= (enroll (rec1 locked 2100 1) (code-of 3) (salt-of 3)) 13)
+                        (fx= (enroll (rotate1 (rec1 locked 2100 1)) (code-of 3) (salt-of 3)) 13)
+                        (fx= (enroll (pin1 (rec1 locked 2100 1) 2200 t) (code-of 3) (salt-of 3)) 13)
+                        (no? (p/ra-set-auto-wipe locked t) 13)
+                        (no? (p/ra-set-auto-wipe (bio1 locked 2100 t) t) 13)
+                        (not (p/recoveryauthstate-auto-wipe-enabled
+                               (p/raresult-state (p/ra-set-auto-wipe locked t))))))))
+         (t4 (ck t3 "E a code and a salt must have 16 to 128 bytes"
+                 (and (fx= (enroll open (sub s16 0 15) s16) 14) (fx= (enroll open s16 (sub s16 0 15)) 14)
+                      (fx= (enroll open (cat s128 "0") s16) 14) (fx= (enroll open s16 (cat s128 "0")) 14)
+                      (fx= (enroll open s16 s16) 0) (fx= (enroll open s128 s128) 0))))
+         (t5 (ck t4 "E a near miss, a prefix, and an empty text are wrong codes"
+                 (let ((st (ready nil)))
+                   (and (no? (crec st 2000 (cat (code-of 1) " ")) 6)
+                        (no? (crec st 2000 (sub (code-of 1) 0 16)) 6)
+                        (no? (crec st 2000 "") 6))))))
+    (ck t5 "E a recovery unlock after a reboot does not stand in for the first PIN unlock"
+        (and (p/ra-home-allowed? cold) (bio-off? (p/ra-lock cold (clk 20)) 30 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite F: wipe
+;; ---------------------------------------------------------------------------
+
+;; True when no call at time now unlocks st or changes anything a host can see.
+(def- dead? ((st p/RecoveryAuthState) (now i64)) -> bool
+  (let* ((v (view st now))
+         (same (lambda ((x p/RecoveryAuthState)) -> bool (equal (view x now) v)))
+         (stuck (lambda ((r p/RaResult)) -> bool (and (no? r 2) (same (p/raresult-state r))))))
+    (and (stuck (cpin st now t)) (stuck (cpin st now nil))
+         (stuck (cbio st now t)) (stuck (cbio st now nil))
+         (stuck (crec st now (code-of 1))) (stuck (p/ra-on-pin-rotated st))
+         (stuck (p/ra-enroll-recovery-code st (code-of 7) (salt-of 7))) (stuck (p/ra-set-auto-wipe st nil))
+         (same (p/ra-on-boot st (clk 0))) (same (p/ra-tick st (clk (fx+ now 5)))) (same (p/ra-lock st (clk now)))
+         (same (p/ra-lockdown st (clk now))))))
+
+;; Count wrong PINs to 14 and 15 with auto-wipe on and off, and through lockouts, reboots, and other unlocks.
+(def- suite-f ((t0 Tally)) -> Tally
+  (let* ((on14 (wrongs (ready t) 14))
+         (last (cpin on14 (pin-due on14) nil))
+         (dead (p/raresult-state last))
+         (off15 (wrongs (ready nil) 15))
+         (off40 (wrongs off15 25))
+         (mixed (wrongs (p/ra-on-boot (rotate1 (rec1 (wrongs (ready t) 9) 90000000 1)) (clk 7)) 5))
+         (switched (p/ra-set-auto-wipe (pin1 off40 (pin-due off40) t) t))
+         (t1 (ck t0 "F auto-wipe on: 14 wrong PINs do not wipe, and the right PIN still works"
+                 (and (fx= (p/ra-action on14) 0) (yes? (cpin on14 (pin-due on14) t) 0 1))))
+         (t2 (ck t1 "F auto-wipe on: the 15th wrong PIN triggers the wipe"
+                 (and (no? last 2) (p/recoveryauthstate-wipe-triggered dead) (fx= (p/ra-action dead) 1))))
+         (t3 (ck t2 "F a wiped state refuses everything, soon and after ten years"
+                 (and (dead? dead (p/recoveryauthstate-last-ms dead)) (dead? dead 315360000000)
+                      (dead? (p/ra-on-boot dead (clk 0)) 700000))))
+         (t4 (ck t3 "F a wiped state shows nothing"
+                 (and (not (p/ra-home-allowed? dead)) (not (p/ra-notifications-allowed? dead)))))
+         (t5 (ck t4 "F a right PIN after 14 wrong ones starts the count again"
+                 (fx= (p/ra-action (wrongs (pin1 on14 (pin-due on14) t) 14)) 0)))
+         (t6 (ck t5 "F a biometric unlock, a recovery code, a rotation, and a reboot do not start the count again"
+                 (and (fx= (p/recoveryauthstate-total-pin-fails mixed) 14) (fx= (p/ra-action mixed) 0)
+                      (fx= (p/ra-action (wrongs mixed 1)) 1)
+                      (fx= (p/ra-action (wrongs (bio1 on14 (pin-due on14) t) 1)) 1))))
+         (t7 (ck t6 "F auto-wipe off: 15 and 40 wrong PINs do not wipe, and the longest lockout stays"
+                 (and (fx= (p/ra-action off15) 0) (fx= (p/ra-pin-wait-ms off15) 600000)
+                      (fx= (p/ra-action off40) 0) (fx= (p/ra-pin-wait-ms off40) 600000)
+                      (fx= (p/recoveryauthstate-total-pin-fails off40) 40)
+                      (no? (cpin off40 (fx- (pin-due off40) 1) t) 7)
+                      (yes? (cpin off40 (pin-due off40) t) 0 1))))
+         (t8 (ck t7 "F auto-wipe turned on later starts from no wrong PINs"
+                 (let ((st (p/raresult-state switched)))
+                   (and (fx= (p/raresult-code switched) 0) (fx= (p/ra-action (wrongs st 14)) 0)
+                        (fx= (p/ra-action (wrongs st 15)) 1))))))
+    (ck t8 "F only a new state after the factory wipe works again"
+        (yes? (cpin (p/ra-init (clk 5) t) 10 t) 0 1))))
+
+;; ---------------------------------------------------------------------------
+;; Suite G: clocks and reboots
+;; ---------------------------------------------------------------------------
+
+;; Times that run backwards must not end a wait or lengthen the 72 hours, and impossible times must do nothing.
+(def- suite-g ((t0 Tally)) -> Tally
+  (let* ((up (p/ra-lock (ready nil) (clk 100000000)))
+         (back (p/ra-tick up (clk 99999999)))
+         (backpin (pin1 up 50000000 t))
+         (five (wrongs (ready nil) 5))
+         (due (pin-due five))
+         (one (rec-wrongs (ready nil) 1))
+         (rdue (rec-due one))
+         (huge 1125899906842624)
+         (t1 (ck t0 "G a biometric at an earlier time is refused"
+                 (and (no? (cbio up 99999999 t) 12)
+                      (fx= (p/raresult-code (p/ra-biometric-gate up (clk 99999999))) 12)
+                      (fx= (p/raresult-code (p/ra-strong-auth-reason up (clk 99999999))) 4))))
+         (t2 (ck t1 "G after a step back biometrics stay off when the clock is right again"
+                  (bio-off? back 100000001 4)))
+         (t3 (ck t2 "G a PIN at a right time turns them on again"
+                 (bio-on? (p/ra-lock (pin1 back 100000001 t) (clk 100000002)) 100000003)))
+         (t4 (ck t3 "G a PIN at an earlier time is refused and does not permit biometrics"
+                 (and (no? (cpin up 50000000 t) 12) (bio-off? backpin 100000000 4)
+                      (bio-off? backpin 200000000 4))))
+         (t5 (ck t4 "G a PIN lockout does not end at an earlier time, and keeps its deadline"
+                 (and (no? (cpin five 0 t) 7) (fx= (pin-due (pin1 five 0 t)) due)
+                      (no? (cpin (pin1 five 0 t) (fx- due 1) t) 7))))
+         (t6 (ck t5 "G a recovery wait does not end at an earlier time, and keeps its deadline"
+                 (and (no? (crec one 0 (code-of 1)) 8) (fx= (rec-due (rec1 one 0 1)) rdue)
+                      (no? (crec (rec1 one 0 1) (fx- rdue 1) (code-of 1)) 8))))
+         (t7 (ck t6 "G a wrong PIN at an earlier time is refused and keeps the deadline"
+                 (and (no? (cpin (p/ra-tick (wrongs (ready nil) 4) (clk 5000000)) 10 nil) 12)
+                      (fx= (pin-due (pin1 (p/ra-tick (wrongs (ready nil) 4) (clk 5000000)) 10 nil)) 5000000))))
+         (t8 (ck t7 "G a negative or huge time latches and unlocks nothing"
+                 (and (no? (cpin up -1 t) 12) (no? (cpin up huge t) 12)
+                      (no? (cbio up -1 t) 12) (no? (cbio up huge t) 12)
+                      (no? (crec up -1 (code-of 1)) 12)
+                      (no? (crec up huge (code-of 1)) 12)
+                      (p/recoveryauthstate-clock-suspect (pin1 (bio1 (rec1 up huge 1) -1 nil) huge nil))
+                      (fx= (p/recoveryauthstate-total-pin-fails (pin1 (bio1 (rec1 up huge 1) -1 nil) huge nil)) 0)
+                      (fx= (p/recoveryauthstate-biometric-fails (pin1 (bio1 (rec1 up huge 1) -1 nil) huge nil)) 0)
+                      (fx= (p/recoveryauthstate-recovery-fails (pin1 (bio1 (rec1 up huge 1) -1 nil) huge nil)) 0))))
+         (t9 (ck t8 "G locking and lockdown work at an impossible time"
+                 (and (fx= (p/recoveryauthstate-session (p/ra-lock (ready nil) (clk -1))) 0)
+                      (bio-off? (p/ra-lockdown (ready nil) (clk huge)) 2000 1))))
+         (t10 (ck t9 "G a reboot keeps what was left of a lockout, at any new clock value"
+                  (and (no? (cpin (p/ra-on-boot five (clk 0)) 29999 t) 7)
+                        (yes? (cpin (p/ra-on-boot five (clk 0)) 30000 t) 0 1)
+                       (fx= (p/ra-pin-wait-ms (p/ra-on-boot (p/ra-tick five (clk (fx- due 7))) (clk 123456789012))) 7)
+                       (fx= (p/ra-pin-wait-ms (p/ra-on-boot five (clk huge))) 30000)))))
+    (ck t10 "G a reboot keeps what was left of a recovery wait"
+        (and (no? (crec (p/ra-on-boot one (clk 0)) 59999 (code-of 1)) 8)
+             (yes? (crec (p/ra-on-boot one (clk 0)) 60000 (code-of 1)) 1 3)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite H: clock proof, latch on every gate, frozen waits, and precedence
+;; ---------------------------------------------------------------------------
+
+;; True when a PIN gate at this proof refuses with this code and latches one more rollback.
+(def- pin-refuses-latches? ((st p/RecoveryAuthState) (c p/RaClock) (code i64)) -> bool
+  (let ((g (p/ra-pin-gate st c)))
+    (and (fx= (p/raresult-code g) code)
+         (fx= (p/recoveryauthstate-rollback-count (p/raresult-state g))
+              (fx+ (p/recoveryauthstate-rollback-count st) 1))
+         (p/recoveryauthstate-clock-suspect (p/raresult-state g))
+         (fx= (p/recoveryauthstate-total-pin-fails (p/raresult-state g)) (p/recoveryauthstate-total-pin-fails st)))))
+
+;; Only BOOTTIME + OK counts, latched state is returned on every gate, waits do not age without a baseline,
+;; and wipe, lockdown, and exhaustion beat a bad clock.
+(def- suite-h ((t0 Tally)) -> Tally
+  (let* ((up (p/ra-lock (ready nil) (clk 2000)))
+         (five (wrongs (ready nil) 5))
+         (exh (rec-wrongs (ready nil) 5))
+         (down (p/ra-lockdown (ready nil) (clk 2000)))
+         (dead (wrongs (ready t) 15))
+         (frozen (p/ra-on-boot five (clk-id 0 1 0)))
+         (f-ok (p/ra-tick frozen (clk 5000)))
+         (t1 (ck t0 "H only BOOTTIME + OK is a valid proof"
+                 (and (p/ra-clock-valid? (clk 100)) (not (p/ra-clock-valid? (clk-id 100 1 0)))
+                      (not (p/ra-clock-valid? (clk-id 100 7 1))) (not (p/ra-clock-valid? (clk-id 100 7 2)))
+                      (not (p/ra-clock-valid? (clk -1))) (not (p/ra-clock-valid? (clk 1125899906842624))))))
+         (t2 (ck t1 "H CLOCK-MONOTONIC is refused and latched" (pin-refuses-latches? up (clk-id 3000 1 0) 12)))
+         (t3 (ck t2 "H CLOCK-CLAMPED is refused and latched" (pin-refuses-latches? up (clk-id 3000 7 1) 12)))
+         (t4 (ck t3 "H a regressed proof is refused and latched" (pin-refuses-latches? up (clk 500) 12)))
+         (t5 (ck t4 "H a lockout latch is kept on a lockout refusal"
+                 (pin-refuses-latches? five (clk-id (pin-due five) 1 0) 7)))
+         (t6 (ck t5 "H exhaustion beats a bad clock and keeps the latch"
+                 (let ((g (p/ra-recovery-gate exh (clk-id 900000000 1 0))))
+                   (and (fx= (p/raresult-code g) 9)
+                        (fx= (p/recoveryauthstate-rollback-count (p/raresult-state g))
+                             (fx+ (p/recoveryauthstate-rollback-count exh) 1))))))
+         (t7 (ck t6 "H lockdown beats a bad clock and keeps the latch"
+                 (let ((g (p/ra-biometric-gate down (clk-id 3000 1 0))))
+                   (and (fx= (p/raresult-code g) 3)
+                        (fx= (p/raresult-code (p/ra-strong-auth-reason down (clk-id 3000 1 0))) 1)
+                        (fx= (p/recoveryauthstate-rollback-count (p/raresult-state g))
+                             (fx+ (p/recoveryauthstate-rollback-count down) 1))))))
+         (t8 (ck t7 "H wipe beats a bad clock"
+                 (fx= (p/raresult-code (p/ra-pin-gate dead (clk-id 999999 1 0))) 2)))
+         (t9 (ck t8 "H every gate returns a latched state on a bad proof"
+                 (and (fx= (p/recoveryauthstate-rollback-count
+                             (p/raresult-state (p/ra-strong-auth-reason up (clk-id 3000 7 1))))
+                           (fx+ (p/recoveryauthstate-rollback-count up) 1))
+                      (fx= (p/recoveryauthstate-rollback-count
+                             (p/raresult-state (p/ra-recovery-gate (ready nil) (clk-id 3000 1 0))))
+                           1))))
+         (t10 (ck t9 "H a reboot with a bad proof freezes the carried wait"
+                  (and (not (p/recoveryauthstate-baseline-established frozen))
+                       (p/recoveryauthstate-clock-suspect frozen) (fx= (p/ra-pin-wait-ms frozen) 30000)
+                       (fx= (p/ra-pin-wait-ms (p/ra-tick frozen (clk-id 9000 1 0))) 30000))))
+         (t11 (ck t10 "H the first valid proof re-anchors without aging the wait"
+                  (and (p/recoveryauthstate-baseline-established f-ok) (fx= (p/ra-pin-wait-ms f-ok) 30000)
+                       (fx= (p/ra-pin-wait-ms (p/ra-tick f-ok (clk 34999))) 1)
+                       (fx= (p/ra-pin-wait-ms (p/ra-tick f-ok (clk 35000))) 0)))))
+    (ck t11 "H locking still works on a bad proof and latches"
+        (and (fx= (p/recoveryauthstate-session (p/ra-lock (ready nil) (clk-id 3000 1 0))) 0)
+             (p/recoveryauthstate-clock-suspect (p/ra-lock (ready nil) (clk-id 3000 1 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite I: generations and durable state
+;; ---------------------------------------------------------------------------
+
+;; Join fields i to n-1 of xs with pipes, for crafting a tampered durable body.
+(def- join-pipe ((xs (list str)) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    ""
+    (cat (at xs i) (if (fx< (fx+ i 1) n) (cat "|" (join-pipe xs (fx+ i 1) n)) ""))))
+
+;; MAC over a tampered body and its checksum, as the module computes it, so a tamper can carry a valid MAC
+;; and only the field checks can refuse it.
+(def- mac-of ((key str) (body str) (chk str)) -> str
+  (c/hmac-sha256-hex key (cat "OS-RA-MAC-V1|" (str (len body)) ":" body "|" chk)))
+
+;; Tamper durable record enc field ix to v with a fresh checksum and a fresh MAC.
+(def- tamper-field ((enc str) (ix i64) (v str)) -> str
+  (let* ((xs (s/split-str enc "|"))
+         (body (join-pipe (cons-at xs ix v) 0 24))
+         (chk (c/sha256-hex body)))
+    (cat body "|" chk "|" (mac-of (STOR-KEY) body chk))))
+
+;; Tamper durable record enc field ix to v with a fresh checksum but a replaced (stale) MAC.
+(def- tamper-field-mac ((enc str) (ix i64) (v str)) -> str
+  (let* ((xs (s/split-str enc "|"))
+         (body (join-pipe (cons-at xs ix v) 0 24))
+         (chk (c/sha256-hex body)))
+    (cat body "|" chk "|" "0000000000000000000000000000000000000000000000000000000000000000")))
+
+;; Replace field ix of xs with v, for tampering without moving other fields.
+(def- cons-at ((xs (list str)) (ix i64) (v str)) -> (list str)
+  (if (fx= ix 0)
+    (cons v (cdr xs))
+    (cons (car xs) (cons-at (cdr xs) (fx- ix 1) v))))
+
+;; A generation bumps only for a distinct credential, and durable records round-trip or fail closed.
+;; Keep an intact envelope but corrupt its checksum field, then re-MAC so only the checksum can refuse it.
+(def- tamper-checksum ((enc str)) -> str
+  (let* ((xs (s/split-str enc "|"))
+         (body (join-pipe xs 0 24))
+         (chk "1111111111111111111111111111111111111111111111111111111111111111")
+         (bad (if (equal chk (at xs 23)) "2222222222222222222222222222222222222222222222222222222222222222" chk)))
+    (cat body "|" bad "|" (mac-of (STOR-KEY) body bad))))
+
+;; Fill n zero bytes by repeated string doubling, so no call depth grows with n.
+;; Callers ask for more than the envelope bound, so an oversized record is refused.
+(def- fill0 ((n i64)) -> str
+  (let* ((z1 "00000000000000000000") (z2 (cat z1 z1)) (z3 (cat z2 z2)) (z4 (cat z3 z3)) (z5 (cat z4 z4))
+         (z6 (cat z5 z5)) (z7 (cat z6 z6)) (z8 (cat z7 z7)) (z9 (cat z8 z8)) (z10 (cat z9 z9))
+         (h (cat z10 z10)))
+    (if (fx> (len h) n) (sub h 0 n) h)))
+
+(def- suite-i ((t0 Tally)) -> Tally
+  (let* ((r1 (ready nil))
+         (r2 (enroll1 r1 2))
+         (five (rec-wrongs (ready nil) 5))
+         (pinned (pin1 five (rec-due five) t))
+         (same-a (p/ra-enroll-recovery-code pinned (code-of 1) (salt-of 99)))
+         (same-b (p/ra-enroll-recovery-code pinned (code-of 1) (salt-of 1)))
+         (new-c (p/ra-enroll-recovery-code pinned (code-of 2) (salt-of 2)))
+         (back (p/rarestore-state (p/ra-decode (p/ra-encode r1 (STOR-KEY)) (STOR-KEY) 0)))
+         (bad-decode (p/ra-decode (cat (sub (p/ra-encode r1 (STOR-KEY)) 0 (fx- (len (p/ra-encode r1 (STOR-KEY))) 1)) "0") (STOR-KEY) 0))
+         (t1 (ck t0 "I enrollments bump the generation"
+                 (and (fx= (p/recoveryauthstate-recovery-gen r1) 1)
+                      (fx= (p/recoveryauthstate-recovery-gen r2) 2))))
+         (t2 (ck t1 "I the exhausted code with a new salt does not reset exhaustion"
+                 (and (fx= (p/raresult-code same-a) 15) (fx= (p/recoveryauthstate-recovery-fails (p/raresult-state same-a)) 5)
+                      (fx= (p/recoveryauthstate-recovery-gen (p/raresult-state same-a)) 1))))
+         (t3 (ck t2 "I the exhausted code with its salt does not reset exhaustion"
+                 (and (fx= (p/raresult-code same-b) 15) (fx= (p/recoveryauthstate-recovery-fails (p/raresult-state same-b)) 5))))
+         (t4 (ck t3 "I a distinct code under a newer generation resets exhaustion"
+                 (and (fx= (p/raresult-code new-c) 0)
+                      (fx= (p/recoveryauthstate-recovery-fails (p/raresult-state new-c)) 0)
+                      (fx= (p/recoveryauthstate-recovery-gen (p/raresult-state new-c)) 2))))
+         (t5 (ck t4 "I durable records round-trip"
+                 (and (p/rarestore-restored (p/ra-decode (p/ra-encode r1 (STOR-KEY)) (STOR-KEY) 0))
+                      (fx= (p/recoveryauthstate-session back) 0)
+                      (not (p/recoveryauthstate-baseline-established back))
+                      (fx= (p/recoveryauthstate-record-gen back) (p/recoveryauthstate-record-gen r1))
+                      (fx= (p/recoveryauthstate-recovery-gen back) 1))))
+         (t6 (ck t5 "I corrupt and truncated records fail closed"
+                 (and (not (p/rarestore-restored bad-decode)) (fx= (p/rarestore-code bad-decode) 19)
+                      (p/recoveryauthstate-lockdown (p/rarestore-state bad-decode))
+                      (not (p/rarestore-restored (p/ra-decode (sub (p/ra-encode r1 (STOR-KEY)) 0 10) (STOR-KEY) 0)))
+                      (not (p/rarestore-restored (p/ra-decode "" (STOR-KEY) 0)))))))
+    (ck t6 "I out-of-range and non-canonical records fail closed"
+        (and (not (p/rarestore-restored (p/ra-decode (tamper-field (p/ra-encode r1 (STOR-KEY)) 14 "99") (STOR-KEY) 0)))
+             (not (p/rarestore-restored (p/ra-decode (tamper-field (p/ra-encode r1 (STOR-KEY)) 0 "OS-RA-V0") (STOR-KEY) 0)))
+             (not (p/rarestore-restored (p/ra-decode (tamper-field (p/ra-encode r1 (STOR-KEY)) 19 "07") (STOR-KEY) 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite J: authenticated durable state
+;; ---------------------------------------------------------------------------
+
+;; An intact envelope restores its policy state forcibly locked and baseline-less; a stale MAC,
+;; a wrong key, a bad checksum, or a rolled-back generation restores nothing, and a wipe record survives.
+(def- suite-j ((t0 Tally)) -> Tally
+  (let* ((r1 (ready nil))
+         (counted (wrongs (ready nil) 3))
+         (enc1 (p/ra-encode r1 (STOR-KEY)))
+         (back (p/rarestore-state (p/ra-decode enc1 (STOR-KEY) 0)))
+         (bg (p/recoveryauthstate-record-gen r1))
+         (bad-mac (p/ra-decode (tamper-field-mac enc1 1 (str (p/recoveryauthstate-recovery-gen r1))) (STOR-KEY) 0))
+         (bad-key (p/ra-decode enc1 "wrong-store-key-0000000000000000" 0))
+         (rolled-back (p/ra-decode enc1 (STOR-KEY) (fx+ bg 1)))
+         (out-of-range (p/ra-decode (tamper-field enc1 14 "99") (STOR-KEY) 0))
+         (bad-chk (p/ra-decode (tamper-checksum enc1) (STOR-KEY) 0))
+         (dead (wrongs (ready t) 15))
+         (enc-dead (p/ra-encode dead (STOR-KEY)))
+         (back-dead (p/ra-decode enc-dead (STOR-KEY) 0))
+         (corrupt-dead (p/ra-decode (tamper-field-mac enc-dead 1 "0") (STOR-KEY) 0))
+         (up (pin1 (p/ra-init (clk 0) nil) 1000 t))
+         (back-up (p/rarestore-state (p/ra-decode (p/ra-encode up (STOR-KEY)) (STOR-KEY) 0)))
+         (t1 (ck t0 "J an intact envelope restores its counters and enrollment"
+                 (and (p/rarestore-restored (p/ra-decode enc1 (STOR-KEY) 0))
+                      (fx= (p/recoveryauthstate-recovery-gen back) (p/recoveryauthstate-recovery-gen r1))
+                      (fx= (p/recoveryauthstate-recovery-gen back) 1))))
+         (t2 (ck t1 "J a restored state is locked and baseline-less but keeps its wrong counts"
+                 (let ((b3 (p/rarestore-state (p/ra-decode (p/ra-encode counted (STOR-KEY)) (STOR-KEY) 0))))
+                   (and (p/rarestore-restored (p/ra-decode (p/ra-encode counted (STOR-KEY)) (STOR-KEY) 0))
+                        (fx= (p/recoveryauthstate-session b3) 0)
+                        (not (p/recoveryauthstate-baseline-established b3))
+                        (fx= (p/recoveryauthstate-total-pin-fails b3) 3)
+                        (fx= (p/ra-action b3) 0)))))
+         (t3 (ck t2 "J an unlocked stored session is never revived from disk"
+                 (and (fx= (p/recoveryauthstate-session up) 1)
+                      (fx= (p/recoveryauthstate-session back-up) 0)
+                      (fx= (p/recoveryauthstate-attempt-id back-up) 0)
+                      (fx= (p/recoveryauthstate-pending-session back-up) 0)
+                      (not (p/recoveryauthstate-baseline-established back-up))
+                      (not (p/ra-home-allowed? back-up)))))
+         (t4 (ck t3 "J a stale MAC restores nothing and fails closed"
+                 (and (not (p/rarestore-restored bad-mac)) (fx= (p/rarestore-code bad-mac) 19)
+                      (p/recoveryauthstate-lockdown (p/rarestore-state bad-mac))
+                      (equal (p/recoveryauthstate-recovery-digest (p/rarestore-state bad-mac)) ""))))
+         (t5 (ck t4 "J a wrong key restores nothing"
+                 (and (not (p/rarestore-restored bad-key)) (fx= (p/rarestore-code bad-key) 19))))
+         (t6 (ck t5 "J a rolled-back generation restores nothing"
+                 (and (not (p/rarestore-restored rolled-back)) (fx= (p/rarestore-code rolled-back) 19))))
+         (t7 (ck t6 "J out-of-range fields with a valid envelope restore nothing"
+                 (and (not (p/rarestore-restored out-of-range)) (fx= (p/rarestore-code out-of-range) 16))))
+         (t8 (ck t7 "J a durable wipe record restores the wipe, locked"
+                 (and (p/rarestore-restored back-dead) (p/recoveryauthstate-wipe-triggered (p/rarestore-state back-dead))
+                      (fx= (p/recoveryauthstate-session (p/rarestore-state back-dead)) 0)
+                      (no? (cpin (p/rarestore-state back-dead) (p/recoveryauthstate-last-ms (p/rarestore-state back-dead)) t) 2))))
+         (t9 (ck t8 "J a corrupted wipe record fails closed and unlocks nothing"
+                 (and (not (p/rarestore-restored corrupt-dead))
+                      (fx= (p/recoveryauthstate-session (p/rarestore-state corrupt-dead)) 0)
+                      (not (p/ra-home-allowed? (p/rarestore-state corrupt-dead))))))
+         (t10 (ck t9 "J a worse checksum with a valid MAC restores nothing"
+                 (and (not (p/rarestore-restored bad-chk)) (fx= (p/rarestore-code bad-chk) 16))))
+)       (ck t10 "J a record at exactly the host floor still restores"
+        (p/rarestore-restored (p/ra-decode enc1 (STOR-KEY) bg)))))
+
+
+;; ---------------------------------------------------------------------------
+;; Suite K: credential evidence binding
+;; ---------------------------------------------------------------------------
+
+;; Stale or mismatched evidence fails closed, costs a wrong try, and never unlocks; a moved authority epoch
+;; is caught, and no attempt survives a reboot.
+(def- suite-k ((t0 Tally)) -> Tally
+  (let* ((st (ready nil))
+         (b1 (begin st 3000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (st1 (p/raresult-state b1))
+         (aid (p/recoveryauthstate-attempt-id st1))
+         (bad-id (submit-pin st1 3100 (fx+ aid 1) t (epoch0)))
+         (moved (p/ra-on-pin st1 (epoch-moved) (clk 3200) aid t))
+         (dead-gated (p/ra-pin-gate (wrongs (ready t) 15) (clk 9000)))
+         (t1 (ck t0 "K a wrong attempt id is stale and counts as a wrong PIN"
+                 (and (no? bad-id 17)
+                      (fx= (p/recoveryauthstate-total-pin-fails (p/raresult-state bad-id)) 1))))
+         (t2 (ck t1 "K a moved authority epoch is stale and counts as a wrong PIN"
+                 (and (fx= (p/raresult-code moved) 17)
+                      (fx= (p/recoveryauthstate-total-pin-fails (p/raresult-state moved)) 1))))
+)    (ck t2 "K the wipe latch outranks even a live attempt"
+        (and (fx= (p/raresult-code dead-gated) 2)
+             (fx= (p/raresult-code (p/ra-begin-attempt (wrongs (ready t) 15) (epoch0) (clk 9000) (p/RA-ATTEMPT-PIN))) 2)))))
+
+
+;; ---------------------------------------------------------------------------
+;; Suite L: one serialized owner, persist before unlocking
+;; ---------------------------------------------------------------------------
+
+;; A right try stores an unlock but does not grant it; only durable confirmation applies it. A right PIN
+;; carries its wrong-PIN reset already in the pending record, so the crash window is closed, while every
+;; other count rides untouched until confirmation. A failed persist drops the pending unlock with the
+;; pre-submit count restored, and a pending unlock fences every other attempt.
+(def- suite-l ((t0 Tally)) -> Tally
+  (let* ((st (wrongs (ready nil) 2))
+         (st-locked (p/ra-lock st (clk 3900)))
+         (b1 (begin st-locked 4000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (st1 (p/raresult-state b1))
+         (aid (p/recoveryauthstate-attempt-id st1))
+         (submit-ok (submit-pin st1 4000 aid t (epoch0)))
+         (pended (p/raresult-state submit-ok))
+         (applied (p/raresult-state (p/ra-confirm-persist pended (epoch0) t (p/recoveryauthstate-pending-attempt pended) (clk 4000))))
+         (neg-fenced (p/ra-begin-attempt pended (epoch0) (clk 4100) (p/RA-ATTEMPT-PIN)))
+         (t1 (ck t0 "L a right PIN stores no unlock until the state is durable"
+                 (and (fx= (p/raresult-code submit-ok) 0)
+                      (not (p/raresult-unlocked submit-ok))
+                      (fx= (p/recoveryauthstate-session pended) (p/RA-SESSION-LOCKED))
+                      (fx= (p/recoveryauthstate-pending-session pended) (p/RA-SESSION-PIN)))))
+         (t2 (ck t1 "L durable confirmation applies the pending unlock"
+                 (and (p/raresult-unlocked (p/ra-confirm-persist pended (epoch0) t (p/recoveryauthstate-pending-attempt pended) (clk 4000)))
+                      (fx= (p/recoveryauthstate-session applied) (p/RA-SESSION-PIN)))))
+         (t3 (ck t2 "L unpersisted confirmation keeps no unlock"
+                 (and (fx= (p/recoveryauthstate-pending-session (p/raresult-state (p/ra-confirm-persist pended (epoch0) nil (p/recoveryauthstate-pending-attempt pended) (clk 4000)))) 0)
+                      (not (p/raresult-unlocked (p/ra-confirm-persist pended (epoch0) nil (p/recoveryauthstate-pending-attempt pended) (clk 4000)))))))
+         (t4 (ck t3 "L a pending unlock fences every other attempt"
+                 (fx= (p/raresult-code neg-fenced) 18))))
+    (ck t4 "L a pending record already has the wrong-PIN reset and a skipped persist grants nothing"
+        (and (fx= (p/recoveryauthstate-total-pin-fails pended) 0)
+             (fx= (p/recoveryauthstate-session pended) 0)
+             (not (p/raresult-unlocked (p/ra-confirm-persist pended (epoch0) nil (p/recoveryauthstate-pending-attempt pended) (clk 4000))))
+             (fx= (p/recoveryauthstate-attempt-id (p/raresult-state (p/ra-confirm-persist pended (epoch0) nil (p/recoveryauthstate-pending-attempt pended) (clk 4000)))) 0)))))
+
+
+;; ---------------------------------------------------------------------------
+;; Suite M: bounded inputs and trusted clock proof
+;; ---------------------------------------------------------------------------
+
+;; Oversized recovery candidates are counted wrong codes, oversized envelopes are refused, and only a real
+;; anchored BOOTTIME + OK step unwraps to a usable proof.
+(def- suite-m ((t0 Tally)) -> Tally
+  (let* ((st (ready nil))
+         (big (cat (code-of 1) (code-of 1) (code-of 1) (code-of 1) (code-of 1) (code-of 1)))
+         (b (begin st 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (bs (p/raresult-state b))
+         (rbig (submit-rec bs 2000 (p/recoveryauthstate-attempt-id bs) big (epoch0)))
+         (enc (p/ra-encode st (STOR-KEY)))
+         (huge-rec (cat enc (fill0 8300)))
+         (from-good (p/ra-clock-from-ints 5001000 7 0))
+         (t1 (ck t0 "M an oversized recovery candidate is a counted wrong code"
+                 (and (fx> (len big) 128)
+                      (no? rbig 6)
+                      (fx= (p/recoveryauthstate-recovery-fails (p/raresult-state rbig)) 1))))
+         (t2 (ck t1 "M an oversized durable envelope is refused"
+                 (and (fx> (len huge-rec) 8192)
+                      (not (p/rarestore-restored (p/ra-decode huge-rec (STOR-KEY) 0))))))
+         (t3 (ck t2 "M a real anchored BOOTTIME + OK step unwraps to a usable proof"
+                 (and (p/ra-clock-valid? from-good)
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/ra-init from-good t) from-good)) 0)
+                      (fx= (p/raresult-code (p/ra-begin-attempt (p/ra-init from-good t) (epoch0) from-good (p/RA-ATTEMPT-PIN))) 0))))
+         (t4 (ck t3 "M a clamped status is not a trusted proof"
+                 (and (not (p/ra-clock-valid? (p/ra-clock-from-ints 2000 7 1)))
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/ra-init (p/ra-clock-from-ints 2000 7 1) t) (p/ra-clock-from-ints 2000 7 1))) 12))))
+         (t5 (ck t4 "M a wrong clock id is not a trusted proof"
+                 (and (not (p/ra-clock-valid? (p/ra-clock-from-ints 2000 1 0)))
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/ra-init (p/ra-clock-from-ints 2000 1 0) t) (p/ra-clock-from-ints 2000 1 0))) 12))))
+         (t6 (ck t5 "M an error status is not a trusted proof"
+                 (and (not (p/ra-clock-valid? (p/ra-clock-from-ints 2000 7 2)))
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/ra-init (p/ra-clock-from-ints 2000 7 2) t) (p/ra-clock-from-ints 2000 7 2))) 12))))
+         (t7 (ck t6 "M a forged timestamp is not trusted"
+                 (and (not (p/ra-clock-valid? (p/ra-clock-from-ints 123456 7 3)))
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/ra-init (p/ra-clock-from-ints 123456 7 3) t) (p/ra-clock-from-ints 123456 7 3))) 12))))
+)    (ck t7 "M the wiped latch still beats a trusted proof"
+        (fx= (p/raresult-code (p/ra-pin-gate (wrongs (ready t) 15) (p/ra-clock-from-ints 7000005 7 0))) 2))))
+
+;; Reference model. n numbers the steps, and *-n is the number of the step of the latest such event (0 for never). v is
+;; time that has really been seen to pass, over all boots, and *-v is v at an event. last is the latest clock reading.
+;; ---------------------------------------------------------------------------
+
+;; What the model remembers: event numbers, event ages, and four counts. aw is 1 when auto-wipe is on, kind is how the
+;; phone was last unlocked, code is the number of the latest recovery code.
+(struct M (n i64) (v i64) (last i64)
+  (boot-n i64) (pin-n i64) (rec-n i64) (rot-n i64) (enr-n i64) (down-n i64) (roll-n i64) (wipe-n i64)
+  (lock-n i64) (open-n i64) (kind i64) (pin-v i64) (pf i64) (pf-v i64) (rf i64) (rf-v i64) (bf i64) (aw i64) (code i64))
+
+;; Model of a new device at clock value now.
+(def- m-new ((now i64) (aw i64)) -> M (make-M 1 0 now 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 aw 0))
+
+;; True for a clock value between 0 and 2^50 - 1.
+(def- m-time? ((now i64)) -> bool (and (fx> now -1) (fx< now 1125899906842624)))
+
+;; Seen time at clock value now.
+(def- m-at ((m M) (now i64)) -> i64
+  (if (and (m-time? now) (fx> now (m-last m))) (fx+ (m-v m) (fx- now (m-last m))) (m-v m)))
+
+;; Count a step and note its clock value. An impossible value latches as a rollback, as in the module.
+(def- m-see ((m0 M) (now i64)) -> M
+  (let ((m (m-with-n m0 (fx+ (m-n m0) 1))))
+    (cond
+      ((not (m-time? now)) (m-with-roll-n m (m-n m)))
+      ((fx< now (m-last m)) (m-with-roll-n m (m-n m)))
+      (t (m-with-last (m-with-v m (m-at m now)) now)))))
+
+;; Lockout still to run at seen time v.
+(def- m-pin-left ((m M) (v i64)) -> i64
+  (let* ((k (m-pf m))
+         (end
+           (fx+ (m-pf-v m)
+             (fx* 30000
+               (cond
+                 ((fx> k 9) 20)
+                 ((fx> k 7) 4)
+                 ((fx> k 4) 1)
+                 (t 0))))))
+    (if (fx> end v) (fx- end v) 0)))
+
+;; Recovery wait still to run at seen time v.
+(def- m-rec-left ((m M) (v i64)) -> i64
+  (let ((end (fx+ (m-rf-v m) (fx* 60000 (at (vec 0 1 5 15 60 60) (m-rf m))))))
+    (if (fx> end v) (fx- end v) 0)))
+
+;; True when a recovery code was used and no rotation came after it.
+(def- m-owed? ((m M)) -> bool (fx> (m-rec-n m) (m-rot-n m)))
+
+;; True when lockdown was asked for after the latest PIN or recovery unlock.
+(def- m-down? ((m M)) -> bool (and (fx> (m-down-n m) (m-pin-n m)) (fx> (m-down-n m) (m-rec-n m))))
+
+;; True when the PIN has unlocked the phone since the latest boot.
+(def- m-warm? ((m M)) -> bool (fx> (m-pin-n m) (m-boot-n m)))
+
+;; Session by the order of the latest lock and unlock.
+(def- m-session ((m M)) -> i64 (if (fx> (m-open-n m) (m-lock-n m)) (m-kind m) 0))
+
+;; Why biometrics are refused at clock value now. Failures come before the clock, as in the module.
+(def- m-why ((m M) (now i64)) -> i64
+  (cond
+    ((m-down? m) 1)
+    ((not (m-warm? m)) 2)
+    ((m-owed? m) 3)
+    ((fx> (m-bf m) 2) 5)
+    ((or (fx>= (m-roll-n m) (m-pin-n m)) (fx< now (m-last m)) (not (m-time? now))) 4)
+    ((fx> (fx- (m-at m now) (m-pin-v m)) 259199999) 6)
+    (t 0)))
+
+;; Code for a try at clock value now: kind 0 is a PIN, 1 a biometric, 2 a recovery code. Wipe, lockouts,
+;; and exhaustion come before the clock, and a regressed clock refuses a PIN or a code that is otherwise due.
+(def- m-gate ((m M) (now i64) (kind i64)) -> i64
+  (cond
+    ((fx> (m-wipe-n m) 0) 2)
+    ((fx= kind 0)
+     (cond
+       ((fx> (m-pin-left m (m-at m now)) 0) 7)
+       ((or (not (m-time? now)) (fx< now (m-last m))) 12)
+       (t 0)))
+    ((fx= kind 1)
+     (cond
+       ((fx= (m-why m now) 0) 0)
+       ((and (fx= (m-why m now) 4) (or (not (m-time? now)) (fx< now (m-last m)))) 12)
+       (t 3)))
+    ((fx= (m-enr-n m) 0) 10)
+    ((fx> (m-rec-n m) (m-enr-n m)) 11)
+    ((fx> (m-rf m) 4) 9)
+    ((fx> (m-rec-left m (m-at m now)) 0) 8)
+    ((or (not (m-time? now)) (fx< now (m-last m))) 12)
+    (t 0)))
+
+;; The line that view must give.
+(def- m-view ((m M) (now i64)) -> str
+  (let* ((dead (fx> (m-wipe-n m) 0))
+         (ses (m-session m))
+         (calm (not (or dead (m-owed? m)))))
+    (cat (str ses) "," (b01 (m-warm? m)) (b01 (m-down? m)) (b01 (m-owed? m)) (b01 (fx= (m-aw m) 1)) (b01 dead)
+         (b01 (and calm (fx> ses 0))) (b01 (and calm (not (m-down? m)) (or (m-warm? m) (fx> ses 0))))
+         "," (str (m-last m)) "," (str (m-pf m)) "," (str (m-bf m)) "," (str (m-rf m))
+         "," (str (m-pin-left m (m-v m))) "," (str (m-rec-left m (m-v m))) "," (b01 dead)
+         "," (if dead "-" (str (m-why m now)))
+         "," (str (m-gate m now 0)) "," (str (m-gate m now 1)) "," (str (m-gate m now 2)))))
+
+;; Model and result code after a step.
+(struct MR (m M) (code i64))
+
+;; Open the phone with this kind of unlock.
+(def- m-open ((m M) (kind i64)) -> M (m-with-kind (m-with-open-n m (m-n m)) kind))
+
+;; Lock the phone.
+(def- m-shut ((m M)) -> M (m-with-lock-n m (m-n m)))
+
+;; A PIN try.
+(def- m-pin ((m0 M) (now i64) (ok bool)) -> MR
+  (let ((code (m-gate m0 now 0))
+        (m (m-see m0 now)))
+    (cond
+      ((fx> code 0) (make-MR m code))
+      (ok (make-MR (m-with-pin-v (m-with-pin-n (m-with-bf (m-with-pf (m-open m 1) 0) 0) (m-n m)) (m-v m))
+                   (if (m-owed? m) 1 0)))
+      (t
+       (let* ((k (fx+ (m-pf m) 1))
+              (m1 (m-with-pf-v (m-with-pf (m-shut m) k) (m-v m))))
+         (if (and (fx= (m-aw m) 1) (fx> k 14)) (make-MR (m-with-wipe-n m1 (m-n m)) 2) (make-MR m1 4)))))))
+
+;; A biometric try.
+(def- m-bio ((m0 M) (now i64) (ok bool)) -> MR
+  (let ((code (m-gate m0 now 1))
+        (m (m-see m0 now)))
+    (cond
+      ((fx> code 0) (make-MR m code))
+      (ok (make-MR (m-with-bf (if (fx= (m-session m) 0) (m-open m 2) m) 0) 0))
+      (t (make-MR (m-with-bf (m-shut m) (fx+ (m-bf m) 1)) 5)))))
+
+;; A try of recovery code number k.
+(def- m-rec ((m0 M) (now i64) (k i64)) -> MR
+  (let ((code (m-gate m0 now 2))
+        (m (m-see m0 now)))
+    (cond
+      ((fx> code 0) (make-MR m code))
+      ((fx= k (m-code m)) (make-MR (m-with-rf (m-with-rec-n (m-open m 3) (m-n m)) 0) 1))
+      (t (make-MR (m-with-rf-v (m-with-rf (m-shut m) (fx+ (m-rf m) 1)) (m-v m)) 6)))))
+
+;; A boot at clock value now, or at 0 when that is impossible. An impossible boot latches as well.
+(def- m-boot ((m M) (now i64)) -> M
+  (let ((m1 (m-shut (m-with-n m (fx+ (m-n m) 1)))))
+    (if (m-time? now)
+      (m-with-last (m-with-boot-n m1 (m-n m1)) now)
+      (m-with-last (m-with-roll-n (m-with-boot-n m1 (m-n m1)) (m-n m1)) 0))))
+
+;; Enroll code number k from a PIN session. The enrolled code is refused again, burned or not, so replay
+;; can never reset the exhaustion lockout.
+(def- m-enroll ((m M) (k i64)) -> MR
+  (cond
+    ((or (not (fx= (m-session m) 1)) (m-owed? m)) (make-MR m 13))
+    ((and (fx> (m-enr-n m) 0) (fx= k (m-code m))) (make-MR m 15))
+    (t (let ((m1 (m-with-n m (fx+ (m-n m) 1))))
+         (make-MR (m-with-rf (m-with-code (m-with-enr-n m1 (m-n m1)) k) 0) 0)))))
+
+;; One step of the model. The operations are numbered as in w-op.
+(def- m-op ((m M) (op i64) (now i64) (x i64)) -> MR
+  (if (fx> (m-wipe-n m) 0)
+    (make-MR (if (fx= op 14) (m-new now (fxand x 1)) m) (if (or (fx= op 14) (and (fx> op 5) (fx< op 10))) 0 2))
+    (case op
+      (0 (m-pin m now t))
+      (1 (m-pin m now nil))
+      (2 (m-bio m now t))
+      (3 (m-bio m now nil))
+      (4 (m-rec m now (m-code m)))
+      (5 (m-rec m now (fx- (m-code m) 1)))
+      (6 (make-MR (m-shut (m-see m now)) 0))
+      (7 (let ((m1 (m-shut (m-see m now)))) (make-MR (m-with-down-n m1 (m-n m1)) 0)))
+      (8 (make-MR (m-boot m now) 0))
+      (10 (if (and (m-owed? m) (fx> (m-session m) 0))
+            (let ((m1 (m-with-n m (fx+ (m-n m) 1)))) (make-MR (m-with-rot-n m1 (m-n m1)) 0))
+            (make-MR m 13)))
+      (11 (m-enroll m (fx+ (m-code m) 1)))
+      (12 (m-enroll m (m-code m)))
+      (13 (if (and (fx= (m-session m) 1) (not (m-owed? m))) (make-MR (m-with-aw m (fxand x 1)) 0) (make-MR m 13)))
+      (t (make-MR (m-see m now) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Random walk
+;; ---------------------------------------------------------------------------
+
+;; Walk state: the module, the model, the clock, the generator, disagreements, digest chain, first disagreement, and
+;; event counts. Counts 0 to 15 are result codes, 16 to 22 reasons of refused biometrics, and the rest as in w-step.
+(struct W (st p/RecoveryAuthState) (m M) (clk i64) (r i64) (bad i64) (dig str) (first str) (cov (vec i64)))
+
+;; Next value of a 32-bit xorshift generator.
+(def- rnd ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Copy v with entry i raised by one when ok holds.
+(def- bump ((v (vec i64)) (i i64) (ok bool)) -> (vec i64) (if ok (vec-set v i (fx+ (at v i) 1)) v))
+
+;; Result of a step in one shape for all operations.
+(struct D (st p/RecoveryAuthState) (code i64) (open bool))
+
+;; Shape an attempt or a change.
+(def- d-r ((r p/RaResult)) -> D (make-D (p/raresult-state r) (p/raresult-code r) (p/raresult-unlocked r)))
+
+;; Shape a step that can't be refused.
+(def- d-s ((st p/RecoveryAuthState)) -> D (make-D st 0 nil))
+
+;; One step of the module: 0-1 PIN right or wrong, 2-3 biometric right or wrong, 4-5 recovery code k or the one before,
+;; 6 lock, 7 lockdown, 8 boot, 9 time only, 10 rotated, 11-12 enroll k+1 or k, 13 auto-wipe, 14 finished factory wipe.
+(def- w-op ((st p/RecoveryAuthState) (op i64) (now i64) (x i64) (k i64)) -> D
+  (case op
+    (0 (d-r (cpin st now t)))
+    (1 (d-r (cpin st now nil)))
+    (2 (d-r (cbio st now t)))
+    (3 (d-r (cbio st now nil)))
+    (4 (d-r (crec st now (code-of k))))
+    (5 (d-r (crec st now (code-of (fx- k 1)))))
+    (6 (d-s (p/ra-lock st (clk now))))
+    (7 (d-s (p/ra-lockdown st (clk now))))
+    (8 (d-s (p/ra-on-boot st (clk now))))
+    (10 (d-r (p/ra-on-pin-rotated st)))
+    (11 (d-r (p/ra-enroll-recovery-code st (code-of (fx+ k 1)) (salt-of (fx+ k 1)))))
+    (12 (d-r (p/ra-enroll-recovery-code st (code-of k) (salt-of x))))
+    (13 (d-r (p/ra-set-auto-wipe st (fx= (fxand x 1) 1))))
+    (14 (d-s (if (p/recoveryauthstate-wipe-triggered st) (p/ra-init (clk now) (fx= (fxand x 1) 1)) (p/ra-tick st (clk now)))))
+    (t (d-s (p/ra-tick st (clk now))))))
+
+;; Pick an operation. Every 50 steps the phone changes hands: its owner, a PIN guesser, a recovery-code guesser, and
+;; somebody who tries everything. The owner ends with a PIN unlock
+;; and a new PIN if one is owed. A wiped phone is made new again now and then.
+(def- pick-op ((phase i64) (r i64)) -> i64
+  (at (case phase
+        (0 (vec 0 0 0 2 2 2 2 2 3 3 3 6 4 10 11 13))
+        (1 (vec 1 1 1 1 1 1 1 1 1 1 2 2 2 2 2 9))
+        (2 (vec 5 5 5 5 5 4 0 11 11 12 10 5 6 8 4 9))
+        (t (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 3)))
+      (fxand r 15)))
+
+;; Pick a clock value: a little later, just before or at the end of a wait or of the 72 hours, much later, earlier, or
+;; impossible. Phase 1 waits out lockouts more often.
+(def- pick-clk ((w W) (phase i64) (r i64)) -> i64
+  (let* ((m (w-m w))
+         (last (m-last m))
+         (x (fxshr r 6))
+         (how (fxand r 31))
+         (soon (fx+ (if (fx< how 3) (w-clk w) last) (mod x 2000)))
+         (old (fx+ last (fx- (fx+ (m-pin-v m) (H72)) (m-v m)))))
+    (cond
+      ((and (fx= phase 1) (fx< how 13)) (fx+ last (m-pin-left m (m-v m))))
+      ((and (fx= phase 2) (fx< how 12)) (fx+ last (m-rec-left m (m-v m))))
+      ((fx< how 18) soon)
+      ((fx= how 18) (fx+ last (m-pin-left m (m-v m))))
+      ((fx= how 19) (if (fx> (m-pin-left m (m-v m)) 0) (fx+ last (fx- (m-pin-left m (m-v m)) 1)) soon))
+      ((fx= how 20) (fx+ last (m-rec-left m (m-v m))))
+      ((fx= how 21) (if (fx> (m-rec-left m (m-v m)) 0) (fx+ last (fx- (m-rec-left m (m-v m)) 1)) soon))
+      ((fx< how 24) (fx- (if (fx> old last) old soon) (fxand how 1)))
+      ((fx< how 27) (fx+ last (mod x 7200000)))
+      ((fx< how 28) (fx+ last (mod x 200000000)))
+      ((fx= how 28) (if (fx> last 0) (fx- last (fx+ 1 (mod x (if (fx< last 3600000) last 3600000)))) 0))
+      ((fx= how 30) (if (fx< x 33554432) (fx- -1 x) (fx+ 1125899906842624 x)))
+      (t last))))
+
+;; Take one random step on both sides, compare result and view, and chain them into the digest.
+(def- w-step ((w W) (i i64)) -> W
+  (let* ((r (rnd (w-r w)))
+         (r2 (rnd r))
+         (r3 (rnd r2))
+         (phase (mod (/ i 50) 4))
+         (op (cond ((and (fx> (m-wipe-n (w-m w)) 0) (fx= (fxand r2 3) 0)) 14)
+                   ((fx= (mod i 200) 48) 0)
+                   ((fx= (mod i 200) 49) 10)
+                   (t (pick-op phase (fxshr r 9)))))
+         (now (cond ((and (fx= op 8) (fx> (fxand r2 7) 0)) (mod (fxshr r2 5) 5000000))
+                    ((fx= op 14) (fxand (fxshr r2 4) 65535))
+                    (t (pick-clk w phase (fxshr r2 2)))))
+         (m (w-m w))
+         (why (m-why m now))
+         (d (w-op (w-st w) op now (fxshr r3 8) (m-code m)))
+         (mr (m-op m op now (fxshr r3 8)))
+         (m1 (mr-m mr))
+         (got (cat (str (d-code d)) (b01 (d-open d)) " " (view (d-st d) now)))
+         (want (cat (str (mr-code mr)) (b01 (and (fx< op 6) (fx< (mr-code mr) 2))) " " (m-view m1 now)))
+         (ok (equal got want))
+         (text (cat (str i) " op=" (str op) " now=" (str now) " " got))
+         (c1 (bump (w-cov w) (d-code d) t))
+         (c2 (bump c1 (fx+ 16 why) (fx= (d-code d) 3)))
+         (c3 (bump c2 23 (and (fx= op 2) (d-open d))))
+         (c4 (bump c3 24 (and (m-time? now) (fx< now (m-last m)) (not (fx= op 8)))))
+         (c5 (bump c4 25 (fx= op 8)))
+         (c6 (bump c5 26 (and (fx= op 14) (fx> (m-wipe-n m) 0))))
+         (c7 (bump c6 27 (and (fx= (d-code d) 4) (fx> (m-pf m1) 14))))
+         (c8 (bump c7 28 (and (fx= op 2) (d-open d) (fx> (m-pin-left m1 (m-v m1)) 0)))))
+    (make-W (d-st d) m1 (if (m-time? now) now (w-clk w)) r3 (if ok (w-bad w) (fx+ (w-bad w) 1))
+            (c/sha256-hex (cat (w-dig w) "|" text))
+            (if (or ok (fx> (w-bad w) 0)) (w-first w) (cat text " want " want))
+            c8)))
+
+;; Take the steps from i up to n.
+(def- w-steps ((w W) (i i64) (n i64)) -> W (if (fx>= i n) w (w-steps (w-step w i) (fx+ i 1) n)))
+
+;; Walk before its first step.
+(def- w-start () -> W
+  (make-W (p/ra-init (clk 0) t) (m-new 0 1) 0 20261229 0 "" ""
+          (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+
+;; True when entries i to n-1 of v are all at least low.
+(def- all-least? ((v (vec i64)) (i i64) (n i64) (low i64)) -> bool
+  (or (fx>= i n) (and (fx>= (at v i) low) (all-least? v (fx+ i 1) n low))))
+
+;; Join entries i to n-1 of v with commas.
+(def- join-ints ((v (vec i64)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (join-ints v (fx+ i 1) n (cat acc (if (equal acc "") "" ",") (str (at v i))))))
+
+;; Check one quarter of the walk: no disagreement so far, and the pinned digest.
+(def- quarter ((t0 Tally) (w W) (name str) (gold str)) -> Tally
+  (ck (ck t0 (cat "walk " name " agrees with the model") (fx= (w-bad w) 0))
+      (cat "walk " name " digest, got " (w-dig w)) (equal (w-dig w) gold)))
+
+;; Digest of the walk after 500 steps.
+(def- GOLD-W1 () -> str "902a949e131c56d21dc95f2fb3bdc5b2fb342d93433d8bf884912c476ce9ec5f")
+
+;; Digest of the walk after 1,000 steps.
+(def- GOLD-W2 () -> str "c98bfb3b6e975b4de9bd61c801346e4f7542a376a600a8affc5ceb13ed158c4e")
+
+;; Digest of the walk after 1,500 steps.
+(def- GOLD-W3 () -> str "e33d079e6657344a1d6d96d60a5582d842587b7058437d28a7da2a22eea2d986")
+
+;; Digest of the walk after 2,000 steps.
+(def- GOLD-W4 () -> str "eff0bf04747d541265461d2bda036c120d875877bbb680f00b92807934de11eb")
+
+;; Run every suite and the walk. The report is what all targets must produce byte for byte.
+(def- report () -> str
+  (let* ((t1 (suite-t (suite-s (suite-r (suite-p2 (suite-p (suite-o (suite-n (suite-m (suite-l (suite-k (suite-j (suite-i (suite-h (suite-g (suite-f (suite-e (suite-d (suite-c (suite-b (suite-a (make-Tally 0 0 ""))))))))))))))))))))))
+         (w1 (w-steps (w-start) 0 500))
+         (w2 (w-steps w1 500 1000))
+         (w3 (w-steps w2 1000 1500))
+         (w4 (w-steps w3 1500 2000))
+         (t2 (quarter t1 w1 "0-500" (GOLD-W1)))
+         (t3 (quarter t2 w2 "500-1000" (GOLD-W2)))
+         (t4 (quarter t3 w3 "1000-1500" (GOLD-W3)))
+         (t5 (quarter t4 w4 "1500-2000" (GOLD-W4)))
+         (cov (w-cov w4))
+         (t6 (ck t5 "walk reached every result code, every reason except the triple-failure reason, and every other event"
+                 (and (all-least? cov 0 14 3) (all-least? cov 15 16 3) (all-least? cov 17 21 3)
+                      (all-least? cov 22 29 3)))))
+    (cat (tally-log t6)
+         "checks=" (str (tally-n t6)) " failed=" (str (tally-bad t6)) "\n"
+         "walk steps=2000 seed=20261229 disagreements=" (str (w-bad w4)) "\n"
+         (if (equal (w-first w4) "") "" (cat "first disagreement: " (w-first w4) "\n"))
+         "result codes 0..15: " (join-ints cov 0 16 "") "\n"
+         "reasons for refused biometrics 1..6: " (join-ints cov 17 23 "") "\n"
+         "biometric unlocks=" (str (at cov 23)) " during a PIN lockout=" (str (at cov 28))
+         " earlier times=" (str (at cov 24)) " boots=" (str (at cov 25)) " factory-wipes=" (str (at cov 26))
+         " wrong PINs from the 15th without a wipe=" (str (at cov 27)) "\n"
+         "digest 500=" (w-dig w1) "\ndigest 1000=" (w-dig w2) "\ndigest 1500=" (w-dig w3)
+         "\ndigest 2000=" (w-dig w4) "\n")))
+
+;; ---------------------------------------------------------------------------
+;; Suite N: directed regressions
+;; ---------------------------------------------------------------------------
+
+;; Recovery burn is durable before the unlock, restore never revives a biometric, stale trials stay
+;; restorable, the clock beats stale evidence, big integers fail closed, HMAC and the key contract hold,
+;; fail-closed stops normal authentication, and confirmation is bound to its transaction.
+(def- suite-n ((t0 Tally)) -> Tally
+  (let* ((st (ready nil))
+         (b-rec (begin st 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (s-rec (submit-rec (p/raresult-state b-rec) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-rec)) (code-of 1) (epoch0)))
+         (pend-rec (p/raresult-state s-rec))
+         (enc-pend (p/ra-encode pend-rec (STOR-KEY)))
+         (conf-rec (p/ra-confirm-persist pend-rec (epoch0) t (p/recoveryauthstate-pending-attempt pend-rec) (clk 2000)))
+         (back-pend (p/ra-decode enc-pend (STOR-KEY) (p/recoveryauthstate-record-gen pend-rec)))
+         (boot-rec (p/ra-on-boot (p/rarestore-state back-pend) (clk 3000)))
+         (again-rec (crec boot-rec 3000 (code-of 1)))
+         (pend-down-st (p/ra-lockdown (ready nil) (clk 1500)))
+         (pend-down-b (begin pend-down-st 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (pend-down-s (submit-rec (p/raresult-state pend-down-b) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state pend-down-b)) (code-of 1) (epoch0)))
+         (pend-down (p/raresult-state pend-down-s))
+         (t1 (ck t0 "N a pending recovery state already has no live code"
+                 (and (not (p/recoveryauthstate-recovery-live pend-rec))
+                      (p/recoveryauthstate-must-rotate-pin pend-rec)
+                      (p/recoveryauthstate-lockdown pend-down)
+                      (not (p/recoveryauthstate-lockdown
+                             (p/raresult-state (p/ra-confirm-persist pend-down (epoch0) t (p/recoveryauthstate-pending-attempt pend-down) (clk 2000)))))
+                      (fx= (p/recoveryauthstate-pending-session pend-rec) (p/RA-SESSION-RECOVERY)))))
+         (t2 (ck t1 "N a confirmed recovery unlock burns the code and owes a new PIN"
+                 (and (p/raresult-unlocked conf-rec) (fx= (p/raresult-code conf-rec) 1)
+                      (not (p/recoveryauthstate-recovery-live (p/raresult-state conf-rec)))
+                      (p/recoveryauthstate-must-rotate-pin (p/raresult-state conf-rec)))))
+         (t3 (ck t2 "N a crash after a confirmed recovery cannot reuse the code"
+                 (and (p/rarestore-restored back-pend)
+                      (not (p/recoveryauthstate-recovery-live (p/rarestore-state back-pend)))
+                      (fx= (p/raresult-code again-rec) 11))))
+         (encode-bio-state (pin1 (p/ra-init (clk 0) nil) 1000 t))
+         (enc-bio (p/ra-encode encode-bio-state (STOR-KEY)))
+         (back-bio (p/rarestore-state (p/ra-decode enc-bio (STOR-KEY) 0)))
+         (t4 (ck t3 "N a restore needs a fresh PIN before biometrics, even 100 days later"
+                 (and (not (p/recoveryauthstate-first-unlock-done back-bio))
+                      (fx= (p/recoveryauthstate-last-pin-unlock-ms back-bio) (p/recoveryauthstate-last-ms back-bio))
+                      (bio-off? back-bio 8640000000 2))))
+         (three-bio (bio1 (bio1 (bio1 (ready nil) 3000 nil) 3000 nil) 3000 nil))
+         (stale-bio-state (submit-bio three-bio 3100 999 nil (epoch0)))
+         (t5 (ck t4 "N stale biometrics cap at 3 and stay restorable"
+                 (and (fx= (p/recoveryauthstate-biometric-fails (p/raresult-state stale-bio-state)) 3)
+                      (p/rarestore-restored (p/ra-decode (p/ra-encode (p/raresult-state stale-bio-state) (STOR-KEY)) (STOR-KEY) 0)))))
+         (wiped-check (p/ra-tick (wrongs (ready t) 14) (clk (pin-due (wrongs (ready t) 14)))))
+         (bad-clock-stale (p/ra-on-pin wiped-check (epoch0) (clk-id 5000 1 0) 0 nil))
+         (t6 (ck t5 "N a bad clock beats stale evidence and never wipes"
+                 (and (fx= (p/raresult-code bad-clock-stale) 12)
+                      (not (p/recoveryauthstate-wipe-triggered (p/raresult-state bad-clock-stale))))))
+         (b-pin (begin (p/ra-lock (ready nil) (clk 3900)) 4000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (s-pin (submit-pin (p/raresult-state b-pin) 4000 (p/recoveryauthstate-attempt-id (p/raresult-state b-pin)) t (epoch0)))
+         (pend-pin (p/raresult-state s-pin))
+         (stale-during-pend (submit-pin pend-pin 4100 999 nil (epoch0)))
+         (t7 (ck t6 "N a pending unlock fences further submissions"
+                 (and (fx= (p/raresult-code stale-during-pend) 18)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state stale-during-pend)) (p/RA-SESSION-PIN)))))
+         (big-int-enc (tamper-field (p/ra-encode (ready nil) (STOR-KEY)) 8 "9999999999999999999"))
+         (t8 (ck t7 "N a 19 digit field fails closed without a crash"
+                 (and (not (p/rarestore-restored (p/ra-decode big-int-enc (STOR-KEY) 0)))
+                      (fx= (p/rarestore-code (p/ra-decode big-int-enc (STOR-KEY) 0)) 16))))
+         (enc-ok (p/ra-encode (ready nil) (STOR-KEY)))
+         (t9 (ck t8 "N a short store key encodes to nothing and decodes to nothing"
+                 (and (equal (p/ra-encode (ready nil) "short") "")
+                      (not (p/rarestore-restored (p/ra-decode enc-ok "short" 0))))))
+         (corrupt (p/ra-decode (tamper-field-mac enc-ok 1 "0") (STOR-KEY) 7))
+         (t10 (ck t9 "N a failed restore blocks without wiping at full counts at the floor"
+                 (and (fx= (p/rarestore-code corrupt) 19)
+                      (not (p/recoveryauthstate-wipe-triggered (p/rarestore-state corrupt)))
+                      (p/recoveryauthstate-store-corrupt (p/rarestore-state corrupt))
+                      (fx= (p/ra-action (p/rarestore-state corrupt)) 2)
+                      (fx= (p/recoveryauthstate-total-pin-fails (p/rarestore-state corrupt)) 15)
+                      (fx= (p/recoveryauthstate-biometric-fails (p/rarestore-state corrupt)) 3)
+                      (fx= (p/recoveryauthstate-recovery-fails (p/rarestore-state corrupt)) 5)
+                      (fx= (p/recoveryauthstate-record-gen (p/rarestore-state corrupt)) 7))))
+         (t11 (ck t10 "N a factory wipe starts strictly above the host floor"
+                 (and (fx= (p/recoveryauthstate-record-gen (p/ra-init-with-gen (clk 0) nil 42)) 43)
+                      (fx= (p/recoveryauthstate-record-gen (p/ra-init-with-gen (clk 0) nil 0)) 1)
+                      (fx= (p/recoveryauthstate-next-attempt (p/ra-init-with-gen (clk 0) nil 42)) 44))))
+         (late-confirm (p/ra-confirm-persist pend-pin (epoch0) t (fx+ (p/recoveryauthstate-pending-attempt pend-pin) 99) (clk 4000)))
+         (t12 (ck t11 "N a confirmation names its exact transaction"
+                 (and (fx= (p/raresult-code late-confirm) 17)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state late-confirm)) (p/RA-SESSION-PIN)))))
+         (b-bio (begin (ready nil) 2000 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (s-bio (submit-bio (p/raresult-state b-bio) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-bio)) t (epoch0)))
+         (pend-bio (p/raresult-state s-bio))
+         (latched-bio (p/ra-tick pend-bio (clk 500)))
+         (conf-bio (p/ra-confirm-persist latched-bio (epoch0) t (p/recoveryauthstate-pending-attempt latched-bio) (clk 4000)))
+         (t13 (ck t12 "N a pending biometric does not survive a rollback latch"
+                 (and (fx= (p/raresult-code conf-bio) 12)
+                      (not (p/raresult-unlocked conf-bio)))))
+         (gen0 (p/recoveryauthstate-record-gen (ready nil)))
+         (gen1 (p/recoveryauthstate-record-gen (p/ra-lock (ready nil) (clk 9000))))
+         (back-gen (p/rarestore-state (p/ra-decode (p/ra-encode (ready nil) (STOR-KEY)) (STOR-KEY) 0)))
+         (t14 (ck t13 "N record generation rises and restore derives the next attempt id"
+                 (and (fx> gen1 gen0)
+                      (fx= (p/recoveryauthstate-next-attempt back-gen) (fx+ (p/recoveryauthstate-record-gen back-gen) 1)))))
+         (ceiling-enc (tamper-field (p/ra-encode (ready nil) (STOR-KEY)) 22 "4294967295"))
+         (back-ceil (p/ra-decode ceiling-enc (STOR-KEY) 0))
+         (t15 (ck t14 "N at the generation ceiling no attempt repeats an id"
+                 (and (p/rarestore-restored back-ceil)
+                      (fx= (p/raresult-code (p/ra-begin-attempt (p/rarestore-state back-ceil) (epoch0) (clk 9000) (p/RA-ATTEMPT-PIN))) 16))))
+         (b-bio2 (begin (ready nil) 2000 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (s-bio2 (submit-bio (p/raresult-state b-bio2) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-bio2)) t (epoch0)))
+         (late-bio (p/ra-tick (p/raresult-state s-bio2) (clk 2592001000)))
+         (t16 (ck t15 "N a pending biometric does not survive a crossed 72 hour deadline"
+                 (and (fx= (p/raresult-code (p/ra-confirm-persist late-bio (epoch0) t (p/recoveryauthstate-pending-attempt late-bio) (clk 2592001000))) 3)
+                      (not (p/raresult-unlocked (p/ra-confirm-persist late-bio (epoch0) t (p/recoveryauthstate-pending-attempt late-bio) (clk 2592001000)))))))
+         (stale-bio1 (submit-bio (ready nil) 3100 999 nil (epoch0)))
+         (stale-rec1 (submit-rec (ready nil) 3100 999 (code-of 99) (epoch0)))
+         (t17 (ck t16 "N stale biometrics and stale codes are each counted once"
+                 (and (fx= (p/recoveryauthstate-biometric-fails (p/raresult-state stale-bio1)) 1)
+                      (fx= (p/raresult-code stale-bio1) 17)
+                      (fx= (p/recoveryauthstate-recovery-fails (p/raresult-state stale-rec1)) 1)
+                      (fx= (p/raresult-code stale-rec1) 17))))
+         (b-gen (begin (ready nil) 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (st-gen (p/raresult-state b-gen))
+         (gen-rot (enroll1 st-gen 2))
+         (gen-submit (submit-rec gen-rot 2100 (p/recoveryauthstate-attempt-id gen-rot) (code-of 2) (epoch0)))
+         (t18 (ck t17 "N enrollment closes the open attempt so an old recovery id is stale"
+                 (and (fx= (p/raresult-code gen-submit) 17)
+                      (fx= (p/recoveryauthstate-attempt-id gen-rot) 0))))
+         (b-kind (begin (ready nil) 2000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (kind-submit (submit-bio (p/raresult-state b-kind) 2100 (p/recoveryauthstate-attempt-id (p/raresult-state b-kind)) t (epoch0)))
+         (t19 (ck t18 "N a biometric against a PIN attempt is stale and counted"
+                 (and (fx= (p/raresult-code kind-submit) 17)
+                      (fx= (p/recoveryauthstate-biometric-fails (p/raresult-state kind-submit)) 1))))
+         (locked-pend (p/ra-lock pend-pin (clk 4200)))
+         (t20 (ck t19 "N locking clears a pending unlock"
+                 (and (fx= (p/recoveryauthstate-pending-session locked-pend) 0)
+                      (fx= (p/recoveryauthstate-pending-attempt locked-pend) 0))))
+         (enroll-pend (p/ra-enroll-recovery-code pend-pin (code-of 9) (salt-of 9)))
+         (wipe-pend (p/ra-set-auto-wipe pend-pin nil))
+         (t21 (ck t20 "N a pending unlock blocks enrollment and auto-wipe changes"
+                 (and (fx= (p/raresult-code enroll-pend) 18)
+                      (fx= (p/raresult-code wipe-pend) 18))))
+         (t22 (ck t21 "N a failed restore keeps auto-wipe on and demands a restore, not a wipe"
+                 (and (p/recoveryauthstate-auto-wipe-enabled (p/rarestore-state corrupt))
+                      (fx= (p/ra-action (p/rarestore-state corrupt)) 2))))
+         (counted (wrongs (ready nil) 3))
+         (back-counted (p/rarestore-state (p/ra-decode (p/ra-encode counted (STOR-KEY)) (STOR-KEY) 0)))
+         (t23 (ck t22 "N a restore keeps the PIN lockout deadline"
+                 (and (fx= (p/ra-pin-wait-ms back-counted) (p/ra-pin-wait-ms counted))
+                      (fx= (p/recoveryauthstate-pin-until-ms back-counted) (p/recoveryauthstate-pin-until-ms counted)))))
+         (b-after (begin (ready nil) 2000 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (down-after (p/ra-lockdown (p/raresult-state b-after) (clk 2100)))
+         (gate-submit (submit-bio down-after 2200 (p/recoveryauthstate-attempt-id down-after) t (epoch0)))
+         (t24 (ck t23 "N a biometric submit still asks its gate after lockdown"
+                 (and (fx= (p/raresult-code gate-submit) 3)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state gate-submit)) 0))))) t24))
+
+;; ---------------------------------------------------------------------------
+;; Suite O: stale failed acknowledgments, corrupt-without-wipe restores, and the generation ceiling
+;; ---------------------------------------------------------------------------
+
+;; A late durable=nil for another transaction leaves the live pending unlock alone; a failed restore never
+;; orders a wipe; and at the generation ceiling every mutation is refused without sharing a generation.
+(def- suite-o ((t0 Tally)) -> Tally
+  (let* ((st (ready nil))
+         (b1 (begin st 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (s1 (submit-rec (p/raresult-state b1) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b1)) (code-of 1) (epoch0)))
+         (pend (p/raresult-state s1))
+         (stale-nack (p/ra-confirm-persist pend (epoch-moved) nil (fx- (p/recoveryauthstate-pending-attempt pend) 1) (clk 2000)))
+         (real-ack (p/ra-confirm-persist (p/raresult-state stale-nack) (epoch0) t (p/recoveryauthstate-pending-attempt (p/raresult-state stale-nack)) (clk 2000)))
+         (b2 (begin (p/ra-lock (ready nil) (clk 3900)) 4000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (s2 (submit-pin (p/raresult-state b2) 4000 (p/recoveryauthstate-attempt-id (p/raresult-state b2)) t (epoch0)))
+         (pend2 (p/ra-lock (p/raresult-state s2) (clk 4050)))
+         (b3 (begin pend2 4100 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (s3 (submit-rec (p/raresult-state b3) 4100 (p/recoveryauthstate-attempt-id (p/raresult-state b3)) (code-of 1) (epoch0)))
+         (pend3 (p/raresult-state s3))
+         (late-nack (p/ra-confirm-persist pend3 (epoch0) nil (p/recoveryauthstate-pending-attempt (p/raresult-state s2)) (clk 4100)))
+         (enc-ok (p/ra-encode (ready nil) (STOR-KEY)))
+         (bad-key (p/ra-decode enc-ok "" 0))
+         (torn (p/ra-decode (sub enc-ok 0 (fx- (len enc-ok) 10)) (STOR-KEY) 0))
+         (above-floor (p/ra-decode enc-ok (STOR-KEY) (fx+ (p/recoveryauthstate-record-gen (ready nil)) 1)))
+         (neg-floor (p/ra-decode enc-ok (STOR-KEY) -1))
+         (badkey-enc (p/ra-encode (ready nil) "short"))
+         (short-decode (p/ra-decode "short" (STOR-KEY) 0))
+         (ceil-st (p/ra-init-with-gen (clk 0) nil (p/RA-RECORD-GEN-MAX)))
+         (ceil-begin (p/ra-begin-attempt ceil-st (epoch0) (clk 1000) (p/RA-ATTEMPT-PIN)))
+         (ceil-enc (p/ra-encode ceil-st (STOR-KEY)))
+         (ceil-back (p/ra-decode ceil-enc (STOR-KEY) 0))
+         (t1 (ck t0 "O a stale durable=nil leaves the live recovery unlock intact"
+                 (and (fx= (p/raresult-code stale-nack) 17)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state stale-nack)) (p/RA-SESSION-RECOVERY))
+                      (p/raresult-unlocked real-ack))))
+         (t2 (ck t1 "O a late write-failure for a cancelled attempt never burns a live code"
+                 (and (fx= (p/raresult-code late-nack) 17)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state late-nack)) (p/RA-SESSION-RECOVERY)))))
+         (t3 (ck t2 "O a failed restore with auto-wipe off orders no wipe"
+                 (and (fx= (p/ra-action (p/rarestore-state bad-key)) 2)
+                      (not (p/recoveryauthstate-wipe-triggered (p/rarestore-state bad-key)))
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/rarestore-state bad-key) (clk 1000))) 20))))
+         (t4 (ck t3 "O a torn write and a raised floor order no wipe"
+                 (and (fx= (p/ra-action (p/rarestore-state torn)) 2)
+                      (fx= (p/ra-action (p/rarestore-state above-floor)) 2)
+                      (fx= (p/ra-action (p/rarestore-state neg-floor)) 2))))
+         (t5 (ck t4 "O a bad key encodes to nothing and decodes without a wipe"
+                 (and (equal badkey-enc "")
+                      (fx= (p/ra-action (p/rarestore-state (p/ra-decode badkey-enc (STOR-KEY) 0))) 2))))
+         (t6 (ck t5 "O a short envelope returns RA-ERR-BAD-STATE"
+                 (fx= (p/rarestore-code short-decode) 16)))
+         (t7 (ck t6 "O at the ceiling no attempt opens and the generation never advances"
+                 (and (fx= (p/raresult-code ceil-begin) 20)
+                      (p/recoveryauthstate-store-corrupt ceil-st)
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state ceil-begin)) (p/RA-RECORD-GEN-MAX)))))
+         (t8 (ck t7 "O a ceiling record still restores and still refuses"
+                 (and (p/rarestore-restored ceil-back)
+                      (p/recoveryauthstate-store-corrupt (p/rarestore-state ceil-back))
+                      (fx= (p/raresult-code (p/ra-begin-attempt (p/rarestore-state ceil-back) (epoch0) (clk 1000) (p/RA-ATTEMPT-PIN))) 20))))
+         (t9 (ck t8 "O auto-wipe with 15 wrong PINs and no wipe latch fails closed"
+                 (let* ((st14 (wrongs (ready t) 14))
+                        (enc14 (p/ra-encode st14 (STOR-KEY)))
+                        (tampered (tamper-field enc14 12 "15")))
+                   (not (p/rarestore-restored (p/ra-decode tampered (STOR-KEY) 0))))))
+         (t10 (ck t9 "O a restore keeps every retry count and flag"
+                 (let* ((stx (wrongs (p/ra-lockdown (rec-wrongs (bio1 (ready nil) 3100 nil) 2) (clk 3200)) 5))
+                        (back (p/rarestore-state (p/ra-decode (p/ra-encode stx (STOR-KEY)) (STOR-KEY) 0))))
+                   (and (p/rarestore-restored (p/ra-decode (p/ra-encode stx (STOR-KEY)) (STOR-KEY) 0))
+                        (fx= (p/recoveryauthstate-total-pin-fails back) (p/recoveryauthstate-total-pin-fails stx))
+                        (fx= (p/recoveryauthstate-recovery-fails back) (p/recoveryauthstate-recovery-fails stx))
+                        (fx= (p/recoveryauthstate-biometric-fails back) (p/recoveryauthstate-biometric-fails stx))
+                        (fx> (p/recoveryauthstate-biometric-fails back) 0)
+                        (fx> (p/ra-pin-wait-ms back) 0)
+                        (fx> (p/ra-recovery-wait-ms back) 0)
+                        (p/recoveryauthstate-lockdown back)
+                        (fx= (p/ra-pin-wait-ms back) (p/ra-pin-wait-ms stx))
+                        (fx= (p/ra-recovery-wait-ms back) (p/ra-recovery-wait-ms stx))))))
+         (t11 (ck t10 "O a confirmation names its epoch"
+                 (and (fx= (p/raresult-code (p/ra-confirm-persist pend (epoch-moved) t (p/recoveryauthstate-pending-attempt pend) (clk 2000))) 17)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state (p/ra-confirm-persist pend (epoch-moved) t (p/recoveryauthstate-pending-attempt pend) (clk 2000)))) (p/RA-SESSION-RECOVERY)))))
+         (t12 (ck t11 "O locking drops the open attempt"
+                 (fx= (p/recoveryauthstate-attempt-id (p/ra-lock (p/raresult-state b1) (clk 2100))) 0)))
+         (t13 (ck t12 "O a submit still asks its gate"
+                 (and (fx= (p/raresult-code (p/ra-on-pin (wrongs (ready nil) 5) (epoch0) (clk 10) 0 nil)) 7)
+                      (fx= (p/raresult-code (p/ra-on-recovery-code (rec-wrongs (ready nil) 1) (epoch0) (clk 0) 0 (code-of 1))) 8))))
+         (t14 (ck t13 "O a rotation while pending is refused"
+                 (fx= (p/raresult-code (p/ra-on-pin-rotated (p/raresult-state s2))) 18)))
+         (t15 (ck t14 "O a failed persist keeps the burn"
+                 (let* ((b (begin (ready nil) 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+                        (s (submit-rec (p/raresult-state b) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b)) (code-of 1) (epoch0)))
+                        (pend-b (p/raresult-state s))
+                        (dropped (p/raresult-state (p/ra-confirm-persist pend-b (epoch0) nil (p/recoveryauthstate-pending-attempt pend-b) (clk 2000)))))
+                   (and (fx= (p/recoveryauthstate-pending-session dropped) 0)
+                        (not (p/recoveryauthstate-recovery-live dropped))
+                        (p/recoveryauthstate-must-rotate-pin dropped)))))
+         (t16 (ck t15 "O a factory wipe at the floor restores cleanly"
+                 (let* ((fresh (p/ra-init-with-gen (clk 0) nil (p/recoveryauthstate-record-gen (ready nil))))
+                        (back (p/ra-decode (p/ra-encode fresh (STOR-KEY)) (STOR-KEY) (p/recoveryauthstate-record-gen (ready nil)))))
+                   (and (p/rarestore-restored back)
+                        (yes? (cpin (p/rarestore-state back) 1000 t) 0 1)))))) t16))
+
+;; ---------------------------------------------------------------------------
+
+;; A fresh state after a reset is strictly above the old floor, so a pre-reset envelope can never decode
+;; again; a right PIN carries its wrong-PIN reset in the durable pending record; confirm re-checks the
+;; clock; the ceiling never strands an open session; and every decoder range and cross-field rule holds.
+(def- suite-p ((t0 Tally)) -> Tally
+  (let* ((old (ready nil))
+         (old-floor (p/recoveryauthstate-record-gen old))
+         (old-enc (p/ra-encode old (STOR-KEY)))
+         (fresh (p/ra-init-with-gen (clk 0) nil old-floor))
+         (fresh-enc (p/ra-encode fresh (STOR-KEY)))
+         (fresh-back (p/ra-decode fresh-enc (STOR-KEY) old-floor))
+         (stale-back (p/ra-decode old-enc (STOR-KEY) (fx+ old-floor 1)))
+         (t1 (ck t0 "P a reset state sits above the old floor and its next attempt is fresh"
+                 (and (fx= (p/recoveryauthstate-record-gen fresh) (fx+ old-floor 1))
+                      (fx= (p/recoveryauthstate-next-attempt fresh) (fx+ (fx+ old-floor 1) 1))
+                      (p/rarestore-restored fresh-back)
+                      (not (p/rarestore-restored stale-back))
+                      (fx= (p/rarestore-code stale-back) 19))))
+         (b-reset (begin fresh 2000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (t2 (ck t1 "P no pre-reset attempt id can be reused after a reset"
+                 (and (fx= (p/raresult-code b-reset) 0)
+                      (fx> (p/recoveryauthstate-attempt-id (p/raresult-state b-reset)) (p/recoveryauthstate-record-gen old)))))
+         (st14 (wrongs (ready nil) 14))
+         (due14 (pin-due st14))
+         (b14 (begin st14 due14 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (s14 (submit-pin (p/raresult-state b14) due14 (p/recoveryauthstate-attempt-id (p/raresult-state b14)) t (epoch0)))
+         (pend14 (p/raresult-state s14))
+         (pend-back14 (p/rarestore-state (p/ra-decode (p/ra-encode pend14 (STOR-KEY)) (STOR-KEY) (p/recoveryauthstate-record-gen pend14))))
+         (boot14 (p/ra-on-boot pend-back14 (clk 0)))
+         (one-more (cpin boot14 (pin-due boot14) nil))
+         (t3 (ck t2 "P a right PIN reset is durable before the unlock is exposed"
+                 (and (fx= (p/recoveryauthstate-total-pin-fails pend14) 0)
+                      (fx= (p/recoveryauthstate-total-pin-fails pend-back14) 0)
+                      (fx= (p/recoveryauthstate-total-pin-fails boot14) 0)
+                      (fx= (p/raresult-code one-more) 4)
+                      (fx= (p/ra-action (p/raresult-state one-more)) 0))))
+         (bio1-st (bio1 (ready nil) 2100 nil))
+         (b-bio-p (begin bio1-st 2200 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (bio-pend (p/raresult-state (submit-bio (p/raresult-state b-bio-p) 2200 (p/recoveryauthstate-attempt-id (p/raresult-state b-bio-p)) t (epoch0))))
+         (bio-back (p/rarestore-state (p/ra-decode (p/ra-encode bio-pend (STOR-KEY)) (STOR-KEY) (p/recoveryauthstate-record-gen bio-pend))))
+         (t4 (ck t3 "P a right biometric keeps its fails until confirmation applies the reset"
+                 (and (fx= (p/recoveryauthstate-biometric-fails bio-pend) 1)
+                      (fx= (p/recoveryauthstate-biometric-fails bio-back) 1)
+                      (fx= (p/recoveryauthstate-biometric-fails
+                             (p/raresult-state (p/ra-confirm-persist bio-pend (epoch0) t (p/recoveryauthstate-pending-attempt bio-pend) (clk 2200)))) 0))))
+         (b-pin-go (begin (p/ra-lock (ready nil) (clk 3900)) 4000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend-pin-go (p/raresult-state (submit-pin (p/raresult-state b-pin-go) 4000 (p/recoveryauthstate-attempt-id (p/raresult-state b-pin-go)) t (epoch0))))
+         (latched-pin (p/ra-tick pend-pin-go (clk-id 5000 1 0)))
+         (conf-pin-go (p/ra-confirm-persist latched-pin (epoch0) t (p/recoveryauthstate-pending-attempt latched-pin) (clk 5000)))
+         (t5 (ck t4 "P a PIN confirmation does not clear a post-submit rollback latch"
+                 (and (fx= (p/raresult-code conf-pin-go) 12)
+                      (not (p/raresult-unlocked conf-pin-go))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state conf-pin-go))
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state conf-pin-go)) 0))))
+         (latched (p/ra-tick (p/ra-lock (ready nil) (clk 5000)) (clk-id 6000 7 1)))
+         (bio-after-pin (bio-on? (p/ra-lock (pin1 latched 7000 t) (clk 8000)) 9000))
+         (t6 (ck t5 "P a fresh right PIN still clears an earlier rollback latch"
+                 (and (p/recoveryauthstate-clock-suspect latched) bio-after-pin)))
+         (t7 (ck t6 "P a fresh right PIN clears the latch boolean and keeps its count"
+                 (and (fx> (p/recoveryauthstate-rollback-count latched) 0)
+                      (yes? (cpin latched 7000 t) 0 1))))
+         (b-late-bio (begin (ready nil) 2000 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (pend-late-bio (p/raresult-state (submit-bio (p/raresult-state b-late-bio) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-late-bio)) t (epoch0))))
+         (ticked-late (p/ra-tick pend-late-bio (clk 2592001000)))
+         (t8 (ck t7 "P a biometric confirmation sees the crossed 72 hour deadline after a tick"
+                 (and (fx= (p/raresult-code (p/ra-confirm-persist ticked-late (epoch0) t (p/recoveryauthstate-pending-attempt ticked-late) (clk 2592001000))) 3)
+                      (not (p/raresult-unlocked (p/ra-confirm-persist ticked-late (epoch0) t (p/recoveryauthstate-pending-attempt ticked-late) (clk 2592001000)))))))
+         (dead (wrongs (ready t) 15))
+         (t9 (ck t8 "P wipe and corruption outrank an invalid attempt kind"
+                 (and (fx= (p/raresult-code (p/ra-begin-attempt dead (epoch0) (clk 9000) 99)) 2)
+                      (fx= (p/raresult-code (p/ra-begin-attempt (p/rarestore-state (p/ra-decode (tamper-field-mac (p/ra-encode (ready nil) (STOR-KEY)) 1 "0") (STOR-KEY) 0)) (epoch0) (clk 9000) 99)) 20))))
+         (locked-state (p/ra-lock (ready nil) (clk 5000)))
+         (t10 (ck t9 "P a confirmation with no pending unlock and a nonzero attempt is stale"
+                 (and (fx= (p/raresult-code (p/ra-confirm-persist locked-state (epoch0) t 999 (clk 5000))) 17)
+                      (fx= (p/raresult-code (p/ra-confirm-persist locked-state (epoch0) t 0 (clk 5000))) 0))))
+         (fc (p/rarestore-state (p/ra-decode (tamper-field-mac (p/ra-encode (ready nil) (STOR-KEY)) 1 "0") (STOR-KEY) 11)))
+         (fc-back (p/ra-decode (p/ra-encode fc (STOR-KEY)) (STOR-KEY) 11))
+         (t11 (ck t10 "P the fail-closed state round-trips through encode and decode"
+                 (and (p/rarestore-restored fc-back)
+                      (p/recoveryauthstate-store-corrupt (p/rarestore-state fc-back))
+                      (fx= (p/ra-action (p/rarestore-state fc-back)) 2)
+                      (fx= (p/raresult-code (p/ra-pin-gate (p/rarestore-state fc-back) (clk 12000))) 20)))))
+    t11))
+
+(def- suite-p2 ((t0 Tally)) -> Tally
+  (let* ((r1 (ready nil))
+         (enc1 (p/ra-encode r1 (STOR-KEY)))
+         (last1 (p/recoveryauthstate-last-ms r1))
+         (empty-enc (p/ra-encode (p/ra-init (clk 0) nil) (STOR-KEY)))
+         (t12 (ck t0 "P a wipe record without the auto-wipe threshold is rejected"
+                 (and (not (p/rarestore-restored (p/ra-decode (tamper-field empty-enc 7 "1") (STOR-KEY) 0)))
+                      (fx= (p/rarestore-code (p/ra-decode (tamper-field empty-enc 7 "1") (STOR-KEY) 0)) 16)
+                      (not (p/rarestore-restored (p/ra-decode (tamper-field enc1 7 "1") (STOR-KEY) 0)))
+                      (not (p/rarestore-restored
+                             (p/ra-decode (tamper-field (tamper-field (tamper-field enc1 6 "1") 12 "14") 7 "1") (STOR-KEY) 0)))
+                      (not (p/rarestore-restored
+                             (p/ra-decode (tamper-field (tamper-field enc1 23 "1") 3 "0") (STOR-KEY) 0))))))
+         (t13 (ck t12 "P wait deadlines at their upper bounds restore and one past them fail"
+                 (and (p/rarestore-restored (p/ra-decode (tamper-field enc1 10 (str (fx+ last1 600000))) (STOR-KEY) 0))
+                      (not (p/rarestore-restored (p/ra-decode (tamper-field enc1 10 (str (fx+ last1 600001))) (STOR-KEY) 0)))
+                      (p/rarestore-restored (p/ra-decode (tamper-field enc1 11 (str (fx+ last1 3600000))) (STOR-KEY) 0))
+                      (not (p/rarestore-restored (p/ra-decode (tamper-field enc1 11 (str (fx+ last1 3600001))) (STOR-KEY) 0))))))
+         (t14 (ck t13 "P a malformed digest and a last PIN time after the last reading are rejected"
+                 (and (not (p/rarestore-restored (p/ra-decode (tamper-field enc1 21 "zzzz") (STOR-KEY) 0)))
+                      (fx= (p/rarestore-code (p/ra-decode (tamper-field enc1 21 "zzzz") (STOR-KEY) 0)) 16)
+                      (not (p/rarestore-restored (p/ra-decode (tamper-field enc1 9 (str (fx+ last1 1))) (STOR-KEY) 0))))))
+         (t15 (ck t14 "P a restore keeps the owed rotation, auto-wipe, rollback latch, and its count"
+                 (let* ((stx (p/ra-tick (rec1 (ready t) 3000 1) (clk-id 9000 1 0)))
+                        (back (p/rarestore-state (p/ra-decode (p/ra-encode stx (STOR-KEY)) (STOR-KEY) 0))))
+                   (and (p/rarestore-restored (p/ra-decode (p/ra-encode stx (STOR-KEY)) (STOR-KEY) 0))
+                        (p/recoveryauthstate-must-rotate-pin back)
+                        (p/recoveryauthstate-auto-wipe-enabled back)
+                        (p/recoveryauthstate-clock-suspect back)
+                        (fx= (p/recoveryauthstate-rollback-count back) (p/recoveryauthstate-rollback-count stx))
+                        (fx> (p/recoveryauthstate-rollback-count back) 0)))))
+         (t16 (ck t15 "P a bad-clock boot keeps every count, lockdown, and owed rotation"
+                 (let* ((w3 (wrongs (p/ra-lockdown (bio1 (ready nil) 3100 nil) (clk 3200)) 3))
+                        (r1 (rec-wrongs w3 1))
+                        (due (rec-due r1))
+                        (b (begin r1 due (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+                        (stx (p/raresult-state (submit-rec (p/raresult-state b) due (p/recoveryauthstate-attempt-id (p/raresult-state b)) (code-of 1) (epoch0))))
+                        (back (p/ra-on-boot stx (clk-id 0 1 0))))
+                   (and (fx= (p/recoveryauthstate-total-pin-fails back) (p/recoveryauthstate-total-pin-fails stx))
+                        (fx= (p/recoveryauthstate-biometric-fails back) (p/recoveryauthstate-biometric-fails stx))
+                        (fx= (p/recoveryauthstate-recovery-fails back) (p/recoveryauthstate-recovery-fails stx))
+                        (fx> (p/recoveryauthstate-recovery-fails back) 0)
+                        (fx> (p/recoveryauthstate-biometric-fails back) 0)
+                        (p/recoveryauthstate-lockdown back)
+                        (p/recoveryauthstate-must-rotate-pin back)
+                        (fx> (p/recoveryauthstate-rollback-count back) (p/recoveryauthstate-rollback-count stx))
+                        (fx= (p/recoveryauthstate-record-gen back) (fx+ (p/recoveryauthstate-record-gen stx) 1))
+                        (fx= (p/recoveryauthstate-next-attempt back) (fx+ (p/recoveryauthstate-record-gen back) 1))))))
+         (one-rec (rec-wrongs (ready nil) 1))
+         (frozen-rec (p/ra-on-boot one-rec (clk-id 0 1 0)))
+         (reanchored (p/ra-tick frozen-rec (clk 5000)))
+         (t17 (ck t16 "P a carried recovery wait is preserved whole across the first valid proof"
+                 (and (fx= (p/ra-recovery-wait-ms reanchored) 60000)
+                      (fx= (p/ra-recovery-wait-ms (p/ra-tick reanchored (clk 64999))) 1)
+                      (fx= (p/ra-recovery-wait-ms (p/ra-tick reanchored (clk 65000))) 0))))
+         (b-pend-rec (begin (p/ra-lockdown (ready nil) (clk 1500)) 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (pend-rec2 (p/raresult-state (submit-rec (p/raresult-state b-pend-rec) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-pend-rec)) (code-of 1) (epoch0))))
+         (dropped-rec (p/raresult-state (p/ra-confirm-persist pend-rec2 (epoch0) nil (p/recoveryauthstate-pending-attempt pend-rec2) (clk 2000))))
+         (t18 (ck t17 "P an unconfirmed recovery keeps lockdown until confirmation"
+                 (and (p/recoveryauthstate-lockdown pend-rec2)
+                      (p/recoveryauthstate-lockdown dropped-rec)
+                      (not (p/raresult-unlocked (p/ra-confirm-persist pend-rec2 (epoch0) nil (p/recoveryauthstate-pending-attempt pend-rec2) (clk 2000)))))))
+         (t19 (ck t18 "P a ceiling state stays locked through lock, lockdown, and boot"
+                 (let* ((at-max (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (p/RA-RECORD-GEN-MAX))) (STOR-KEY) 0)))
+                        (locked (p/ra-lock at-max (clk 9000)))
+                        (downed (p/ra-lockdown at-max (clk 9000)))
+                        (booted (p/ra-on-boot at-max (clk 9000))))
+                   (and (fx= (p/recoveryauthstate-session locked) 0)
+                        (fx= (p/recoveryauthstate-session downed) 0)
+                        (not (p/ra-home-allowed? downed))
+                        (fx= (p/recoveryauthstate-session booted) 0)
+                        (equal (p/ra-encode downed (STOR-KEY)) (p/ra-encode at-max (STOR-KEY)))
+                        (fx= (p/recoveryauthstate-record-gen downed) (p/RA-RECORD-GEN-MAX))
+                        (equal (p/recoveryauthstate-lockdown downed) (p/recoveryauthstate-lockdown at-max))
+                        (fx= (p/raresult-code (p/ra-pin-gate at-max (clk 9100))) 16)
+                        (fx= (p/raresult-code (p/ra-enroll-recovery-code at-max (code-of 9) (salt-of 9))) 16)
+                        (fx= (p/raresult-code (p/ra-set-auto-wipe at-max nil)) 16)))))
+         (t20 (ck t19 "P a confirmation that would land on the ceiling terminalizes locked"
+                 (let* ((at5 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 5))) (STOR-KEY) 0)))
+                        (b (begin at5 3000 (p/RA-ATTEMPT-PIN) (epoch0)))
+                        (s (submit-pin (p/raresult-state b) 3000 (p/recoveryauthstate-attempt-id (p/raresult-state b)) t (epoch0)))
+                        (pend (p/raresult-state s))
+                        (conf (p/ra-confirm-persist pend (epoch0) t (p/recoveryauthstate-pending-attempt pend) (clk 3000))))
+                   (and (fx= (p/recoveryauthstate-record-gen pend) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                        (fx= (p/raresult-code conf) 16)
+                        (fx= (p/recoveryauthstate-session (p/raresult-state conf)) 0)
+                        (fx= (p/recoveryauthstate-record-gen (p/raresult-state conf)) (p/RA-RECORD-GEN-MAX))))))
+         (t21 (ck t20 "P a submit at the ceiling leaves the open attempt untouched"
+                 (let* ((at2 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 2))) (STOR-KEY) 0)))
+                        (b (begin at2 3000 (p/RA-ATTEMPT-PIN) (epoch0)))
+                        (st (p/raresult-state b))
+                        (sub (p/ra-on-pin st (epoch0) (clk 3100) (p/recoveryauthstate-attempt-id st) t)))
+                   (and (fx= (p/recoveryauthstate-record-gen st) (p/RA-RECORD-GEN-MAX))
+                        (fx= (p/raresult-code sub) 16)
+                        (fx= (p/recoveryauthstate-attempt-id (p/raresult-state sub)) (p/recoveryauthstate-attempt-id st))))))
+         (t22 (ck t21 "P enrollment at the credential ceiling is BAD-STATE and not REUSED"
+                 (let* ((gen-max (p/rarestore-state (p/ra-decode (tamper-field enc1 16 (str (p/RA-RECORD-GEN-MAX))) (STOR-KEY) 0)))
+                        (up (pin1 gen-max 3000 t))
+                        (at2 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 7))) (STOR-KEY) 0)))
+                        (up2 (pin1 at2 3000 t)))
+                   (and (fx= (p/raresult-code (p/ra-enroll-recovery-code up (code-of 9) (salt-of 9))) 16)
+                        (fx= (p/recoveryauthstate-record-gen up2) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                        (fx= (p/raresult-code (p/ra-enroll-recovery-code up2 (code-of 9) (salt-of 9))) 16)
+                        (fx= (p/raresult-code (p/ra-set-auto-wipe up2 nil)) 16))))))
+    (ck t22 "P a boot always raises the generation and follows it with the next attempt"
+        (let* ((st (ready nil))
+               (booted (p/ra-on-boot st (clk 5000))))
+          (and (fx= (p/recoveryauthstate-record-gen booted) (fx+ (p/recoveryauthstate-record-gen st) 1))
+               (fx= (p/recoveryauthstate-next-attempt booted) (fx+ (p/recoveryauthstate-record-gen booted) 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite R: round-three regressions -- pending carries no eager unlock effects, no open
+;; session lands on the ceiling, and confirmation observes its own fresh proof
+;; ---------------------------------------------------------------------------
+
+;; A pending PIN keeps the rollback latch and the 72 hour anchor; a failed persist drops nothing
+;; but the unlock; and a rejection after a late latch restores the wrong-PIN count.
+(def- suite-r ((t0 Tally)) -> Tally
+  (let* ((latched (p/ra-tick (p/ra-lock (ready nil) (clk 5000)) (clk-id 6000 7 1)))
+         (ba (begin latched 7000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (sa (submit-pin (p/raresult-state ba) 7000 (p/recoveryauthstate-attempt-id (p/raresult-state ba)) t (epoch0)))
+         (penda (p/raresult-state sa))
+         (nacka (p/raresult-state (p/ra-confirm-persist penda (epoch0) nil (p/recoveryauthstate-pending-attempt penda) (clk 7000))))
+         (t1 (ck t0 "R a pending PIN keeps the rollback latch and the 72 hour anchor"
+                 (and (fx= (p/raresult-code sa) 0)
+                      (p/recoveryauthstate-clock-suspect penda)
+                      (fx= (p/recoveryauthstate-last-pin-unlock-ms penda) 1000)
+                      (p/recoveryauthstate-clock-suspect nacka)
+                      (fx= (p/recoveryauthstate-last-pin-unlock-ms nacka) 1000)
+                      (bio-off? nacka 8000 4))))
+         (st14 (wrongs (ready nil) 14))
+         (due14 (pin-due st14))
+         (b14 (begin st14 due14 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (s14 (submit-pin (p/raresult-state b14) due14 (p/recoveryauthstate-attempt-id (p/raresult-state b14)) t (epoch0)))
+         (pend14 (p/raresult-state s14))
+         (nack14 (p/raresult-state (p/ra-confirm-persist pend14 (epoch0) nil (p/recoveryauthstate-pending-attempt pend14) (clk due14))))
+         (t2 (ck t1 "R a failed persist restores the pre-submit wrong-PIN count"
+                 (and (fx= (p/recoveryauthstate-total-pin-fails pend14) 0)
+                      (fx= (p/recoveryauthstate-total-pin-fails nack14) 14)
+                      (fx= (p/recoveryauthstate-pending-session nack14) 0)
+                      (not (p/raresult-unlocked (p/ra-confirm-persist pend14 (epoch0) nil (p/recoveryauthstate-pending-attempt pend14) (clk due14)))))))
+         (st2 (wrongs (ready nil) 2))
+         (b2 (begin st2 (pin-due st2) (p/RA-ATTEMPT-PIN) (epoch0)))
+         (s2 (submit-pin (p/raresult-state b2) (pin-due st2) (p/recoveryauthstate-attempt-id (p/raresult-state b2)) t (epoch0)))
+         (pend2 (p/raresult-state s2))
+         (latched2 (p/ra-tick pend2 (clk-id (fx+ (pin-due st2) 1) 1 0)))
+         (conf2 (p/ra-confirm-persist latched2 (epoch0) t (p/recoveryauthstate-pending-attempt latched2) (clk (fx+ (pin-due st2) 1))))
+         (t3 (ck t2 "R a rejection after a late latch restores the count and keeps the anchor"
+                 (and (fx= (p/raresult-code conf2) 12)
+                      (not (p/raresult-unlocked conf2))
+                      (fx= (p/recoveryauthstate-total-pin-fails (p/raresult-state conf2)) 2)
+                      (fx= (p/recoveryauthstate-last-pin-unlock-ms (p/raresult-state conf2)) 1000)
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state conf2)))))
+         (two (bio1 (bio1 (p/ra-lock (ready nil) (clk 2000)) 2100 nil) 2200 nil))
+         (bb1 (begin two 2300 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (sb1 (submit-bio (p/raresult-state bb1) 2300 (p/recoveryauthstate-attempt-id (p/raresult-state bb1)) t (epoch0)))
+         (pendb (p/raresult-state sb1))
+         (nackb (p/raresult-state (p/ra-confirm-persist pendb (epoch0) nil (p/recoveryauthstate-pending-attempt pendb) (clk 2300))))
+         (three (bio1 two 2300 nil))
+         (bp (begin three 2400 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (sp (submit-pin (p/raresult-state bp) 2400 (p/recoveryauthstate-attempt-id (p/raresult-state bp)) t (epoch0)))
+         (pendp (p/raresult-state sp))
+         (nackp (p/raresult-state (p/ra-confirm-persist pendp (epoch0) nil (p/recoveryauthstate-pending-attempt pendp) (clk 2400))))
+         (t4 (ck t3 "R a failed biometric or PIN persist keeps every biometric fail"
+                 (and (fx= (p/recoveryauthstate-biometric-fails pendb) 2)
+                      (fx= (p/recoveryauthstate-biometric-fails nackb) 2)
+                      (fx= (p/recoveryauthstate-biometric-fails pendp) 3)
+                      (fx= (p/recoveryauthstate-biometric-fails nackp) 3)
+                      (bio-off? nackp 2500 5))))
+         (r1r (ready nil))
+         (enc1r (p/ra-encode r1r (STOR-KEY)))
+         (at-max (p/rarestore-state (p/ra-decode (tamper-field enc1r 22 (str (p/RA-RECORD-GEN-MAX))) (STOR-KEY) 0)))
+         (downed (p/ra-lockdown at-max (clk 9000)))
+         (t5 (ck t4 "R lockdown at the ceiling changes nothing"
+                 (and (equal (p/ra-encode downed (STOR-KEY)) (p/ra-encode at-max (STOR-KEY)))
+                      (fx= (p/recoveryauthstate-record-gen downed) (p/RA-RECORD-GEN-MAX))
+                      (equal (p/recoveryauthstate-lockdown downed) (p/recoveryauthstate-lockdown at-max))
+                      (equal (p/ra-notifications-allowed? downed) (p/ra-notifications-allowed? at-max)))))
+         (at7 (p/rarestore-state (p/ra-decode (tamper-field enc1r 22 (str (fx- (p/RA-RECORD-GEN-MAX) 7))) (STOR-KEY) 0)))
+         (open7 (pin1 at7 3000 t))
+         (ticked7 (p/ra-tick open7 (clk 3001)))
+         (t6 (ck t5 "R an open session at the last generation freezes instead of landing on the ceiling"
+                 (and (fx= (p/recoveryauthstate-session open7) 1)
+                      (fx= (p/recoveryauthstate-record-gen open7) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-record-gen ticked7) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-session ticked7) 1)
+                      (p/ra-home-allowed? ticked7)
+                      (fx= (p/raresult-code (p/ra-begin-attempt ticked7 (epoch0) (clk 3002) (p/RA-ATTEMPT-BIOMETRIC))) 16))))
+         (at12 (p/rarestore-state (p/ra-decode (tamper-field enc1r 22 (str (fx- (p/RA-RECORD-GEN-MAX) 12))) (STOR-KEY) 0)))
+         (b5 (begin (p/ra-lock (pin1 at12 3000 t) (clk 3001)) 3001 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (s5 (submit-bio (p/raresult-state b5) 3001 (p/recoveryauthstate-attempt-id (p/raresult-state b5)) t (epoch0)))
+         (pend5 (p/raresult-state s5))
+         (conf5 (p/ra-confirm-persist pend5 (epoch0) t (p/recoveryauthstate-pending-attempt pend5) (clk 3001)))
+         (t7 (ck t6 "R a confirmation that would land on the ceiling closes locked there"
+                 (and (fx= (p/recoveryauthstate-record-gen pend5) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/raresult-code conf5) 16)
+                      (not (p/raresult-unlocked conf5))
+                      (fx= (p/recoveryauthstate-session (p/raresult-state conf5)) 0)
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state conf5)) (p/RA-RECORD-GEN-MAX))
+                      (not (p/ra-home-allowed? (p/raresult-state conf5))))))
+         (up (p/ra-lock (ready nil) (clk 1500)))
+         (bd (begin up 2000 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (sd (submit-bio (p/raresult-state bd) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state bd)) t (epoch0)))
+         (pendd (p/raresult-state sd))
+         (late (p/ra-confirm-persist pendd (epoch0) t (p/recoveryauthstate-pending-attempt pendd) (clk 259201000)))
+         (ontime (p/ra-confirm-persist pendd (epoch0) t (p/recoveryauthstate-pending-attempt pendd) (clk 2000)))
+         (t8 (ck t7 "R confirmation sees its own fresh proof past the 72 hour deadline"
+                 (and (fx= (p/raresult-code late) 3)
+                      (not (p/raresult-unlocked late))
+                      (p/raresult-unlocked ontime)
+                      (fx= (p/raresult-code ontime) 0))))
+         (bpin (begin (p/ra-lock (ready nil) (clk 3900)) 4000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (spin (submit-pin (p/raresult-state bpin) 4000 (p/recoveryauthstate-attempt-id (p/raresult-state bpin)) t (epoch0)))
+         (pendpin (p/raresult-state spin))
+         (badconf (p/ra-confirm-persist pendpin (epoch0) t (p/recoveryauthstate-pending-attempt pendpin) (clk-id 5000 1 0)))
+         (t9 (ck t8 "R a bad proof at confirmation latches and drops the PIN unlock"
+                 (and (fx= (p/raresult-code badconf) 12)
+                      (not (p/raresult-unlocked badconf))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state badconf)))))
+         (init1 (p/ra-init-with-gen (clk 0) nil (fx- (p/RA-RECORD-GEN-MAX) 1)))
+         (t10 (ck t9 "R a factory wipe one below the ceiling is fail-closed"
+                 (and (p/recoveryauthstate-store-corrupt init1)
+                      (fx= (p/ra-action init1) 2)
+                      (fx= (p/recoveryauthstate-record-gen init1) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/raresult-code (p/ra-pin-gate init1 (clk 1000))) 20)))))
+    (ck t10 "R a fresh factory wipe above a ceiling floor stays corrupt"
+        (p/recoveryauthstate-store-corrupt (p/ra-init-with-gen (clk 0) nil (p/RA-RECORD-GEN-MAX))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite S: round-four regressions -- a saturated rollback count, lock keeping the
+;; wrong-PIN count, an abandon onto the ceiling closing, lock at the last
+;; generation advancing, and a recovery confirmation refusing a bad proof
+;; ---------------------------------------------------------------------------
+
+;; A bad proof at confirmation or a bad tick after submit drops a pending PIN even at
+;; a saturated rollback count; locking keeps the wrong-PIN count; an abandon onto the
+;; ceiling closes the session; lock at the last generation advances locked; a bad proof
+;; refuses a recovery confirmation; the ceiling lock clears an open attempt; and a
+;; stale confirmation onto the ceiling still locks clear.
+(def- suite-s ((t0 Tally)) -> Tally
+  (let* ((base (p/ra-lock (ready nil) (clk 5000)))
+         (enc (p/ra-encode base (STOR-KEY)))
+         (sat (p/rarestore-state (p/ra-decode (tamper-field enc 18 "4294967295") (STOR-KEY) 0)))
+         (b1 (begin sat 6000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend1 (p/raresult-state (submit-pin (p/raresult-state b1) 6000 (p/recoveryauthstate-attempt-id (p/raresult-state b1)) t (epoch0))))
+         (bad1 (p/ra-confirm-persist pend1 (epoch0) t (p/recoveryauthstate-pending-attempt pend1) (clk-id 7000 1 0)))
+         (t1 (ck t0 "S a saturated rollback count still drops a bad confirmation"
+                 (and (fx= (p/recoveryauthstate-rollback-count pend1) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/raresult-code bad1) 12)
+                      (not (p/raresult-unlocked bad1))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state bad1))
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state bad1)) 0))))
+         (sat2 (p/rarestore-state (p/ra-decode (tamper-field enc 18 "4294967295") (STOR-KEY) 0)))
+         (b2 (begin sat2 6000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend2 (p/raresult-state (submit-pin (p/raresult-state b2) 6000 (p/recoveryauthstate-attempt-id (p/raresult-state b2)) t (epoch0))))
+         (lat2 (p/ra-tick pend2 (clk-id 7000 1 0)))
+         (conf2 (p/ra-confirm-persist lat2 (epoch0) t (p/recoveryauthstate-pending-attempt lat2) (clk 7000)))
+         (t2 (ck t1 "S a saturated count still drops after a bad tick"
+                 (and (fx= (p/raresult-code conf2) 12)
+                      (not (p/raresult-unlocked conf2))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state conf2))
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state conf2)) 0))))
+         (st14 (wrongs (ready t) 14))
+         (due (pin-due st14))
+         (b14 (begin st14 due (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend14 (p/raresult-state (submit-pin (p/raresult-state b14) due (p/recoveryauthstate-attempt-id (p/raresult-state b14)) t (epoch0))))
+         (locked14 (p/ra-lock pend14 (clk (fx+ due 10))))
+         (st14b (wrongs (ready t) 14))
+         (dueb (pin-due st14b))
+         (b14b (begin st14b dueb (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend14b (p/raresult-state (submit-pin (p/raresult-state b14b) dueb (p/recoveryauthstate-attempt-id (p/raresult-state b14b)) t (epoch0))))
+         (down14 (p/ra-lockdown pend14b (clk (fx+ dueb 10))))
+         (wipe-next (cpin locked14 (fx+ (pin-due locked14) 10) nil))
+         (t3 (ck t2 "S locking with a pending PIN keeps the wrong-PIN count"
+                 (and (fx= (p/recoveryauthstate-total-pin-fails pend14) 0)
+                      (fx= (p/recoveryauthstate-total-pin-fails locked14) 14)
+                      (fx= (p/recoveryauthstate-total-pin-fails down14) 14)
+                      (fx= (p/raresult-code wipe-next) 2)
+                      (p/recoveryauthstate-wipe-triggered (p/raresult-state wipe-next)))))
+         (r1 (ready nil))
+         (enc1 (p/ra-encode r1 (STOR-KEY)))
+         (at11 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 11))) (STOR-KEY) 0)))
+         (open11 (pin1 at11 3000 t))
+         (b-bio (begin open11 3001 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (pend-bio (p/raresult-state (submit-bio (p/raresult-state b-bio) 3001 (p/recoveryauthstate-attempt-id (p/raresult-state b-bio)) t (epoch0))))
+         (nack (p/ra-confirm-persist pend-bio (epoch0) nil (p/recoveryauthstate-pending-attempt pend-bio) (clk 3001)))
+         (t4 (ck t3 "S an abandon onto the ceiling closes the session"
+                 (and (fx= (p/recoveryauthstate-record-gen pend-bio) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-session pend-bio) 1)
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state nack)) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/recoveryauthstate-session (p/raresult-state nack)) 0)
+                      (not (p/ra-home-allowed? (p/raresult-state nack))))))
+         (at7 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 7))) (STOR-KEY) 0)))
+         (open7 (pin1 at7 3000 t))
+         (locked7 (p/ra-lock open7 (clk-id 4000 1 0)))
+         (downed7 (p/ra-lockdown open7 (clk-id 4000 1 0)))
+         (t5 (ck t4 "S lock at the last generation latches and advances locked"
+                 (and (fx= (p/recoveryauthstate-record-gen open7) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-record-gen locked7) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/recoveryauthstate-session locked7) 0)
+                      (p/recoveryauthstate-clock-suspect locked7)
+                      (fx> (p/recoveryauthstate-rollback-count locked7) 0)
+                      (fx= (p/recoveryauthstate-record-gen downed7) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-lockdown downed7)
+                      (p/recoveryauthstate-clock-suspect downed7))))
+         (b-rec (begin (ready nil) 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (pend-rec (p/raresult-state (submit-rec (p/raresult-state b-rec) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-rec)) (code-of 1) (epoch0))))
+         (bad-rec (p/ra-confirm-persist pend-rec (epoch0) t (p/recoveryauthstate-pending-attempt pend-rec) (clk-id 3000 1 0)))
+         (t6 (ck t5 "S a bad proof refuses a recovery confirmation"
+                 (and (fx= (p/raresult-code bad-rec) 12)
+                      (not (p/raresult-unlocked bad-rec))
+                      (fx= (p/recoveryauthstate-session (p/raresult-state bad-rec)) 0)
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state bad-rec))
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state bad-rec)) 0))))
+         (at2 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 2))) (STOR-KEY) 0)))
+         (b-open (begin at2 3000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (open-max (p/raresult-state b-open))
+         (locked-max (p/ra-lock open-max (clk 3100)))
+         (t7 (ck t6 "S the ceiling lock clears an open attempt"
+                 (and (fx= (p/recoveryauthstate-record-gen open-max) (p/RA-RECORD-GEN-MAX))
+                      (fx> (p/recoveryauthstate-attempt-id open-max) 0)
+                      (fx= (p/recoveryauthstate-attempt-id locked-max) 0)
+                      (fx= (p/recoveryauthstate-pending-session locked-max) 0)
+                      (fx= (p/recoveryauthstate-session locked-max) 0))))
+         (at5 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 5))) (STOR-KEY) 0)))
+         (b-pend (begin at5 3000 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend-m1 (p/raresult-state (submit-pin (p/raresult-state b-pend) 3000 (p/recoveryauthstate-attempt-id (p/raresult-state b-pend)) t (epoch0))))
+         (stale (p/ra-confirm-persist pend-m1 (epoch0) t (fx+ (p/recoveryauthstate-pending-attempt pend-m1) 99) (clk 3000)))
+         (cleared (p/ra-lock (p/raresult-state stale) (clk 3100))))
+    (ck t7 "S a stale confirmation onto the ceiling still locks clear"
+        (and (fx= (p/recoveryauthstate-record-gen pend-m1) (fx- (p/RA-RECORD-GEN-MAX) 1))
+             (fx= (p/raresult-code stale) 17)
+             (fx= (p/recoveryauthstate-record-gen (p/raresult-state stale)) (p/RA-RECORD-GEN-MAX))
+             (fx= (p/recoveryauthstate-pending-session cleared) 0)
+             (fx= (p/recoveryauthstate-session cleared) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite T: round-five regressions -- one envelope at the ceiling, no rollback drop
+;; with an open session at the last generation, and a bad tick before recovery confirmation
+;; ---------------------------------------------------------------------------
+
+;; A stale confirmation onto the ceiling restores the wrong-PIN count on that bump,
+;; so lock and lockdown at the ceiling keep the one envelope; a bad proof at the last
+;; generation with an open session always latches even with the session open; and a
+;; bad tick between a recovery submit and its valid confirmation still refuses it.
+(def- suite-t ((t0 Tally)) -> Tally
+  (let* ((st14 (wrongs (ready nil) 14))
+         (due14 (pin-due st14))
+         (enc14 (p/ra-encode st14 (STOR-KEY)))
+         (at16 (p/rarestore-state (p/ra-decode (tamper-field enc14 22 (str (fx- (p/RA-RECORD-GEN-MAX) 6))) (STOR-KEY) 0)))
+         (booted (p/ra-on-boot at16 (clk due14)))
+         (due2 (pin-due booted))
+         (b15 (begin booted due2 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend15 (p/raresult-state (submit-pin (p/raresult-state b15) due2 (p/recoveryauthstate-attempt-id (p/raresult-state b15)) t (epoch0))))
+         (stale15 (p/ra-confirm-persist pend15 (epoch0) t (fx+ (p/recoveryauthstate-pending-attempt pend15) 99) (clk due2)))
+         (stale-state (p/raresult-state stale15))
+         (lock15 (p/ra-lock stale-state (clk (fx+ due2 10))))
+         (down15 (p/ra-lockdown stale-state (clk (fx+ due2 10))))
+         (ticked15 (p/ra-tick pend15 (clk due2)))
+         (t1 (ck t0 "T a stale confirmation onto the ceiling restores the wrong-PIN count"
+                 (and (fx= (p/recoveryauthstate-record-gen pend15) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-total-pin-fails pend15) 0)
+                      (fx= (p/recoveryauthstate-attempt-epoch pend15) 14)
+                      (fx= (p/raresult-code stale15) 17)
+                      (fx= (p/recoveryauthstate-record-gen stale-state) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/recoveryauthstate-total-pin-fails stale-state) 14)
+                      (fx= (p/recoveryauthstate-pending-session stale-state) 0)
+                      (fx= (p/recoveryauthstate-session stale-state) 0)
+                      (fx= (p/recoveryauthstate-attempt-kind stale-state) 0))))
+         (t2 (ck t1 "T lock and lockdown at the ceiling keep the one envelope"
+                 (and (equal (p/ra-encode lock15 (STOR-KEY)) (p/ra-encode stale-state (STOR-KEY)))
+                      (equal (p/ra-encode down15 (STOR-KEY)) (p/ra-encode stale-state (STOR-KEY)))
+                      (fx= (p/recoveryauthstate-total-pin-fails lock15) 14)
+                      (fx= (p/recoveryauthstate-pending-session lock15) 0)
+                      (fx= (p/recoveryauthstate-attempt-kind lock15) 0)
+                      (p/rarestore-restored (p/ra-decode (p/ra-encode stale-state (STOR-KEY)) (STOR-KEY) (p/RA-RECORD-GEN-MAX)))
+                      (p/rarestore-restored (p/ra-decode (p/ra-encode lock15 (STOR-KEY)) (STOR-KEY) (p/RA-RECORD-GEN-MAX))))))
+         (r1 (ready nil))
+         (enc1 (p/ra-encode r1 (STOR-KEY)))
+         (at11 (p/rarestore-state (p/ra-decode (tamper-field enc1 22 (str (fx- (p/RA-RECORD-GEN-MAX) 11))) (STOR-KEY) 0)))
+         (open11 (pin1 at11 3000 t))
+         (b-pin2 (begin open11 3001 (p/RA-ATTEMPT-PIN) (epoch0)))
+         (pend-pin2 (p/raresult-state (submit-pin (p/raresult-state b-pin2) 3001 (p/recoveryauthstate-attempt-id (p/raresult-state b-pin2)) t (epoch0))))
+         (bad (clk-id 4000 1 0))
+         (pin-t-bad (p/ra-confirm-persist pend-pin2 (epoch0) t (p/recoveryauthstate-pending-attempt pend-pin2) bad))
+         (pin-f-bad (p/ra-confirm-persist pend-pin2 (epoch0) nil (p/recoveryauthstate-pending-attempt pend-pin2) bad))
+         (pin-stale-bad (p/ra-confirm-persist pend-pin2 (epoch0) t (fx+ (p/recoveryauthstate-pending-attempt pend-pin2) 99) bad))
+         (b-bio2 (begin open11 3001 (p/RA-ATTEMPT-BIOMETRIC) (epoch0)))
+         (pend-bio2 (p/raresult-state (submit-bio (p/raresult-state b-bio2) 3001 (p/recoveryauthstate-attempt-id (p/raresult-state b-bio2)) t (epoch0))))
+         (bio-t-bad (p/ra-confirm-persist pend-bio2 (epoch0) t (p/recoveryauthstate-pending-attempt pend-bio2) bad))
+         (bio-f-bad (p/ra-confirm-persist pend-bio2 (epoch0) nil (p/recoveryauthstate-pending-attempt pend-bio2) bad))
+         (t3 (ck t2 "T a bad PIN confirmation with an open session latches"
+                 (and (fx= (p/recoveryauthstate-record-gen pend-pin2) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-session pend-pin2) 1)
+                      (fx= (p/recoveryauthstate-pending-session pend-pin2) (p/RA-SESSION-PIN))
+                      (fx= (p/raresult-code pin-t-bad) 12)
+                      (not (p/raresult-unlocked pin-t-bad))
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state pin-t-bad)) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state pin-t-bad))
+                      (fx= (p/recoveryauthstate-rollback-count (p/raresult-state pin-t-bad)) 1)
+                      (fx= (p/recoveryauthstate-session (p/raresult-state pin-t-bad)) 0)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state pin-t-bad)) 0)
+                      (fx= (p/recoveryauthstate-attempt-kind (p/raresult-state pin-t-bad)) 0))))
+         (t4 (ck t3 "T a bad unpersisted PIN confirmation with an open session latches"
+                 (and (fx= (p/raresult-code pin-f-bad) 12)
+                      (not (p/raresult-unlocked pin-f-bad))
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state pin-f-bad)) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state pin-f-bad))
+                      (fx= (p/recoveryauthstate-rollback-count (p/raresult-state pin-f-bad)) 1)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state pin-f-bad)) 0))))
+         (t5 (ck t4 "T a stale bad PIN confirmation with an open session latches"
+                 (and (fx= (p/raresult-code pin-stale-bad) 17)
+                      (not (p/raresult-unlocked pin-stale-bad))
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state pin-stale-bad)) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state pin-stale-bad))
+                      (fx= (p/recoveryauthstate-rollback-count (p/raresult-state pin-stale-bad)) 1))))
+         (t6 (ck t5 "T a bad biometric confirmation with an open session latches"
+                 (and (fx= (p/recoveryauthstate-record-gen pend-bio2) (fx- (p/RA-RECORD-GEN-MAX) 1))
+                      (fx= (p/recoveryauthstate-session pend-bio2) 1)
+                      (fx= (p/recoveryauthstate-pending-session pend-bio2) (p/RA-SESSION-BIOMETRIC))
+                      (fx= (p/raresult-code bio-t-bad) 12)
+                      (not (p/raresult-unlocked bio-t-bad))
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state bio-t-bad)) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state bio-t-bad))
+                      (fx= (p/recoveryauthstate-rollback-count (p/raresult-state bio-t-bad)) 1)
+                      (fx= (p/recoveryauthstate-session (p/raresult-state bio-t-bad)) 0)
+                      (fx= (p/recoveryauthstate-pending-session (p/raresult-state bio-t-bad)) 0))))
+         (b-rec2 (begin (ready nil) 2000 (p/RA-ATTEMPT-RECOVERY) (epoch0)))
+         (pend-rec2 (p/raresult-state (submit-rec (p/raresult-state b-rec2) 2000 (p/recoveryauthstate-attempt-id (p/raresult-state b-rec2)) (code-of 1) (epoch0))))
+         (latched-rec (p/ra-tick pend-rec2 (clk-id 3000 1 0)))
+         (conf-rec-bad (p/ra-confirm-persist latched-rec (epoch0) t (p/recoveryauthstate-pending-attempt latched-rec) (clk 3000)))
+         (t7 (ck t6 "T a bad unpersisted biometric confirmation with an open session latches"
+                 (and (fx= (p/raresult-code bio-f-bad) 12)
+                      (not (p/raresult-unlocked bio-f-bad))
+                      (fx= (p/recoveryauthstate-record-gen (p/raresult-state bio-f-bad)) (p/RA-RECORD-GEN-MAX))
+                      (p/recoveryauthstate-clock-suspect (p/raresult-state bio-f-bad))
+                      (fx= (p/recoveryauthstate-rollback-count (p/raresult-state bio-f-bad)) 1))))
+         (t8 (ck t7 "T a valid tick onto the ceiling restores the pending count"
+                 (and (fx= (p/recoveryauthstate-record-gen ticked15) (p/RA-RECORD-GEN-MAX))
+                      (fx= (p/recoveryauthstate-total-pin-fails ticked15) 14)
+                      (fx= (p/recoveryauthstate-pending-session ticked15) 0)
+                      (fx= (p/recoveryauthstate-attempt-kind ticked15) 0)
+                      (fx= (p/recoveryauthstate-attempt-epoch ticked15) 0)))))
+    (ck t8 "T a bad tick before recovery confirmation still refuses it"
+        (and (fx= (p/raresult-code conf-rec-bad) 12)
+             (not (p/raresult-unlocked conf-rec-bad))
+             (p/recoveryauthstate-clock-suspect (p/raresult-state conf-rec-bad))
+             (fx= (p/recoveryauthstate-pending-session (p/raresult-state conf-rec-bad)) 0)
+             (fx= (p/recoveryauthstate-attempt-kind (p/raresult-state conf-rec-bad)) 0)
+             (not (p/recoveryauthstate-recovery-live (p/raresult-state conf-rec-bad)))))))
+
+;; [portable end]
+
+;; Run every suite and the walk, print the canonical report, and exit 1 on any failure. This is the
+;; script entry, so hosted --run, --out-elf, and Wasm32 builds all print the same report.
+(def xa-cli-main () -> i64 !io
+  (let* ((r (report)))
+    (progn
+      (print r)
+      (if (s/contains r " failed=0\n")
+        (progn (print "ALL_TESTS_PASSED") 0)
+        1))))

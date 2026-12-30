@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/svc/run_os_svc_wasm_test.aln -- Zero-import Wasm32 (-O2) live execution, native-vs-Wasm32
-;;; hash parity, and --caps none verification for all 11 Wave U1 + U2 headless OS libraries:
-;;;   Wave U1 (lib/os/svc_mods/): os.calendar, os.a11y, os.notifications, os.power_thermal, os.bg_job_engine, os.vt100
+;;; hash parity, and --caps none verification for all 12 Wave U1 + U2 headless OS libraries:
+;;;   Wave U1 (lib/os/svc_mods/): os.calendar, os.a11y, os.notifications, os.power_thermal, os.bg_job_engine, os.vt100, os.recovery_auth_engine
 ;;;   Wave U2 (lib/os/net_mods/, lib/os/svc_mods/): os.net_policy, os.keychain, os.vfs_cap,
 ;;;     os.pkg_sandbox, os.comms_store.
 ;;;
@@ -256,6 +256,22 @@
           "    (fx+ (len (b/bge-running st)) (len (b/bge-state-sha256 st)))))\n"
           "(def u1-hash () -> i64 (b/bge-state-hash (run-state)))\n"
           "(def u1-sha56 () -> i64 (mix56 (b/bge-state-sha256 (run-state))))\n"))
+    ((equal name "recovery_auth_engine")
+     (cat "(import os.recovery_auth_engine :as p)\n"
+          (digest-mix-src)
+          "(def- stor-key () -> str \"test-store-key-000000000000000000000001\")\n"
+          "(def- run-state () -> p/RecoveryAuthState\n"
+          "  (let* ((s0 (p/ra-init (p/make-raclock 0 7 0) t))\n"
+          "         (b (p/ra-begin-attempt s0 0 (p/make-raclock 1000 7 0) (p/RA-ATTEMPT-PIN)))\n"
+          "         (s1 (p/raresult-state b))\n"
+          "         (sub (p/ra-on-pin s1 0 (p/make-raclock 1000 7 0) (p/recoveryauthstate-attempt-id s1) t))\n"
+          "         (pend (p/raresult-state sub)))\n"
+          "    (p/raresult-state (p/ra-confirm-persist pend 0 t (p/recoveryauthstate-pending-attempt pend) (p/make-raclock 1000 7 0)))))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (p/recoveryauthstate-session st) (len (p/ra-encode st (stor-key))))))\n"
+          "(def u1-hash () -> i64 (mix56 (p/ra-encode (run-state) (stor-key))))\n"
+          "(def u1-sha56 () -> i64 (mix56 (cat \"RA|\" (p/ra-encode (run-state) (stor-key)))))\n"))
     (t
      (cat "(import os.vt100 :as vt)\n"
           (digest-mix-src)
@@ -278,6 +294,7 @@
     ((equal name "notifications") 65)
     ((equal name "power_thermal") 109)
     ((equal name "bg_job_engine") 65)
+    ((equal name "recovery_auth_engine") 192)
     ((equal name "vt100") 66)
     ((equal name "net_policy") 65)
     ((equal name "keychain") 64)
@@ -285,12 +302,13 @@
     ((equal name "pkg_sandbox") 65)
     (t 65)))
 
-;; Expected full parity line for bg_job_engine: smoke, 56-bit hash and mix56 of the SHA-256.
-;; This pins digest correctness on both targets, so a constant SHA-256 fails on native and Wasm alike.
+;; Expected full parity line for bg_job_engine and recovery_auth_engine: smoke, hash and mix56.
+;; This pins digest correctness on both targets, so a constant digest fails on native and Wasm alike.
 (def- expected-parity ((name str)) -> (? str)
-  (if (equal name "bg_job_engine")
-    "PARITY:65:60597423816191413:69922905497001438"
-    nil))
+  (cond
+    ((equal name "bg_job_engine") "PARITY:65:60597423816191413:69922905497001438")
+    ((equal name "recovery_auth_engine") "PARITY:192:45409194245648395:5475653505588916")
+    (t nil)))
 
 ;; Pure --caps none Wasm32 export-c driver source for module name.
 (def- wasm-driver-src ((name str)) -> str
@@ -400,7 +418,7 @@
                       (str lib-sz) " B, live=" (str drv-sz) " B (imports=0); Node.js " wasm-par))
           t)))))
 
-;; Run all eleven module checks inside an isolated temporary directory and clean up.
+;; Run all twelve module checks inside an isolated temporary directory and clean up.
 (def- run-all ((alien str) (node-bin (? str)) (runner-js str) (td str)
                (mods (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null mods)
@@ -409,7 +427,7 @@
       (check-one-module alien node-bin runner-js td (car mods))
       (run-all alien node-bin runner-js td (cdr mods)))))
 
-;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all eleven modules.
+;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all twelve modules.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (node-bin (find-node))
@@ -417,7 +435,7 @@
          (_ (need (stringp td) "mktemp-dir failed"))
          (runner-js (cat td "/run_wasm.js"))
          (_js (need (sh/write-atomic runner-js (node-runner-js) nil) "write runner js failed"))
-         (mods (list "calendar" "a11y" "notifications" "power_thermal" "bg_job_engine" "vt100"
+         (mods (list "calendar" "a11y" "notifications" "power_thermal" "bg_job_engine" "recovery_auth_engine" "vt100"
                      "net_policy" "keychain" "vfs_cap" "pkg_sandbox" "comms_store"))
          (r (xa-try (lambda () (run-all alien node-bin runner-js td mods))))
          (_rm (sh/rm-rf td)))

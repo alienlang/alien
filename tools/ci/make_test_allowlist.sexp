@@ -2502,6 +2502,7 @@
       "tests/os/svc/test_os_notifications.aln"
       "tests/os/svc/test_os_pkg_sandbox.aln"
       "tests/os/svc/test_os_power_thermal.aln"
+      "tests/os/svc/test_os_recovery_auth_engine.aln"
       "tests/os/svc/test_os_svc_strict_types.aln"
       "tests/os/svc/test_os_vfs_cap.aln"
       "tests/os/svc/test_os_vt100.aln"

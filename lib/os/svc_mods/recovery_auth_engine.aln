@@ -1,0 +1,1485 @@
+;;; lib/os/svc_mods/recovery_auth_engine.aln -- General UI-free strong-auth, recovery-code, and wipe engine
+;;; for lock screens. Biometrics are refused until the primary PIN has unlocked in this boot, from 72 hours
+;;; after that PIN, after 3 wrong biometrics in a row, in lockdown, while a PIN rotation is owed, and after
+;;; the clock ran backwards. A recovery code works once, ends lockdown, forces a new PIN without clearing
+;;; the wrong-PIN count or biometric limits, and after 5 wrong codes only a new code helps. With auto-wipe
+;;; on, the 15th wrong PIN since the last right one sets the wipe latch. Only ra-init and ra-init-with-gen
+;;; make a new state.
+;;;
+;;; The engine is pure and UI-free. The host supplies every clock proof as plain integers (millisecond
+;;; value, clock id, and status) and every authority epoch as a plain integer, and keeps the authenticated
+;;; envelope under a record floor that never lowers. The host owns the PIN check, the lock itself, the
+;;; wipe execution, and the persistent store; this module owns the policy around them.
+;;;
+;;; Clock proof. Only clock id 7 with status 0 counts. Other ids, error statuses, negative or huge times,
+;;; and times that regress below the latest one seen are refused with RA-ERR-CLOCK and latch the rollback
+;;; flag with a count so the host that persists the returned state cannot lose the evidence. Every gate
+;;; ticks once and returns the latched state, even when it refuses. Authority, wipe, corruption, the
+;;; generation ceiling, lockouts, and recovery exhaustion are checked before the clock, so a bad clock
+;;; never masks those refusals. After a reboot or after a restore, waits do not age until the first valid
+;;; proof establishes a boot-clock baseline: that reading re-anchors carried deadlines by the shift since
+;;; the boot origin, so the carried wait is preserved whole. Until then attempts fail closed with
+;;; RA-ERR-CLOCK, while locking still works and latches the proof failure. The host builds proofs with
+;;; make-raclock or ra-clock-from-ints from its own clock observation, so only a real anchored reading
+;;; counts; the engine never reads a clock itself.
+;;;
+;;; Attempts and durable persistence. Unlocking is a three-step owner contract, and the owner state is the
+;;; only serializer: ra-begin-attempt opens exactly one attempt bound to the live authority epoch and, for
+;;; recovery, to the exact active credential generation. ra-on-pin, ra-on-biometric, and
+;;; ra-on-recovery-code submit evidence for that attempt: a wrong attempt id, a moved authority epoch, or
+;;; a rotated credential fails closed with RA-ERR-STALE-EVIDENCE and counts as a wrong try of that kind,
+;;; so stale evidence can neither unlock nor go uncounted. A right try stores no unlock yet: it returns
+;;; unlocked nil with the pending session and the binding attempt id, epoch, and credential generation in
+;;; the state. For a recovery code the burn and the owed rotation are already in the pending state, so the
+;;; fsynced record already has no live code. Only ra-confirm-persist with the exact pending binding,
+;;; durable true, and a fresh valid proof applies the session and the lockdown and rotation boundaries,
+;;; after the host has fsynced the pending state, and it is the only step that sets unlocked. A right PIN
+;;; carries its wrong-PIN reset already in the pending state, so a crash after the fsync cannot bring
+;;; that count back before the unlock is exposed; every other retry count, the 72 hour anchor, the
+;;; lockout deadlines, and the rollback latch are carried untouched until confirmation applies them, so
+;;; an unconfirmed or rejected unlock neither drops a count, nor extends the 72 hours, nor settles a
+;;; latch. Pending unlocks are re-checked at confirmation against the ticked proof, so a later rollback
+;;; latch or a crossed 72 hour deadline drops either instead of granting it; a PIN decides latch settling
+;;; by whether the rollback count rose after the submit. The pre-submit wrong-PIN count travels in the
+;;; pending record only until confirmation, so with durable nil the pending unlock is dropped with every
+;;; retry count and the burn kept, so an unpersisted state can neither grant an unlock nor drop retry or
+;;; wipe counts. The binding is checked before the durable flag, so a late failed persistence for another
+;;; transaction returns RA-ERR-STALE-EVIDENCE and leaves the live pending unlock intact. While a pending
+;;; unlock is unconfirmed, no other attempt opens and no rotation, enrollment, or auto-wipe change applies
+;;; (RA-ERR-PENDING-PERSIST); locking cancels a pending unlock. Record generation rises on every owner
+;;; transition up to RA-RECORD-GEN-MAX; at the ceiling every state mutation is refused with
+;;; RA-ERR-BAD-STATE and the state is unchanged, so two distinct states never share a generation and
+;;; anti-rollback can never be defeated. At the ceiling the lock is already closed, so lock and lockdown
+;;; change nothing there. No transition that opens or preserves a session ever lands on the ceiling: a
+;;; tick that would land there on an open session freezes instead, a confirmation that would land there
+;;; closes to locked at the ceiling, and session-preserving attempts refuse there, so a session is never
+;;; stranded unlocked there. Attempt ids never repeat provided the host persists every begin transition.
+;;;
+;;; Durable state. ra-encode writes the canonical body, its SHA-256 checksum, and an HMAC-SHA256 over both
+;;; under a 16 to 256 byte host-held key (an invalid key encodes to the empty string); the host store also
+;;; keeps a generation floor, and the floor never lowers. ra-decode checks the record length bound, the
+;;; checksum, and the HMAC, requires the record generation to meet the floor, and validates every range,
+;;; every flag, and every cross-field consistency rule before trusting anything. A corrupt, truncated,
+;;; rolled-back, or out-of-range record restores nothing: it returns the fail-closed state at the host
+;;; floor, which blocks all authentication, has an empty recovery enrollment, and demands a restore
+;;; (RA-ACTION-RESTORE-REQUIRED) without ever setting the wipe latch. The wipe latch is set only by the
+;;; auto-wipe threshold, never by a failed restore, so a torn write, a bad key, or a raised floor can
+;;; never destroy user data. A restored state is always locked, requires a fresh PIN unlock before
+;;; biometrics, carries no open attempt, no pending unlock, no authority epoch, and no boot-clock baseline,
+;;; and derives the next attempt id from the stored generation, so no session token, old clock baseline, or
+;;; repeated attempt id is ever revived from disk; ra-on-boot re-anchors the carried waits. While ra-action
+;;; says to wipe the host must run or resume the wipe; while it says restore is required the host must not
+;;; wipe and must surface a storage-repair path that ends in ra-init-with-gen at the host floor.
+;;;
+;;; What the caller must do:
+;;;   1. Pass only proofs with clock id 7 and status 0 built from its own observation. Call ra-tick from
+;;;      time to time, because a clock that ran backwards can be noticed only if a later time was seen
+;;;      first.
+;;;   2. Open an attempt with ra-begin-attempt before comparing a PIN or a biometric, submit with the
+;;;      returned attempt id and the live authority epoch, persist the returned state durably, then confirm
+;;;      with ra-confirm-persist with the same epoch, the pending attempt id, and a fresh valid proof, so
+;;;      a crossed 72 hour deadline or a new rollback latch drops the unlock instead of granting it.
+;;;      Otherwise a power cut could undo a counted failure or bring back a burned code.
+;;;   3. On each boot, decode the stored envelope with ra-decode under the store key and floor (never trust
+;;;      raw fields), then pass the state to ra-on-boot with the boot proof and persist that state before
+;;;      opening attempts. A wait then resumes from what was left when the clock was last seen to run inside
+;;;      a valid baseline, so switching the phone off never shortens it.
+;;;   4. While ra-action says to wipe, run or resume the wipe, also after a reboot. While it says restore is
+;;;      required, do not wipe; repair the store and re-initialize with ra-init-with-gen at the host floor.
+;;;   5. Make recovery codes from a secure random source. They are hashed once, so a guessable code is weak.
+;;;
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
+
+(module os.recovery_auth_engine
+  (export
+    STRONG-AUTH-WINDOW-MS MAX-BIOMETRIC-FAILS MAX-RECOVERY-FAILS MAX-TOTAL-PIN-FAILS RA-MAX-TS-MS
+    STORE-KEY-MIN STORE-KEY-MAX
+    RECOVERY-TEXT-MIN RECOVERY-TEXT-MAX
+    RA-CLOCK-BOOTTIME RA-CLOCK-MONOTONIC RA-CLOCK-OK RA-CLOCK-CLAMPED RA-CLOCK-ERR-INVALID RA-CLOCK-ERR-WRONG-CLOCK
+    RA-ATTEMPT-PIN RA-ATTEMPT-BIOMETRIC RA-ATTEMPT-RECOVERY
+    RA-OK RA-MUST-ROTATE-PIN RA-WIPE-TRIGGERED RA-ERR-STRONG-AUTH-REQUIRED RA-ERR-WRONG-PIN RA-ERR-WRONG-BIOMETRIC
+    RA-ERR-WRONG-RECOVERY RA-ERR-PIN-LOCKED-OUT RA-ERR-RECOVERY-LOCKED-OUT RA-ERR-RECOVERY-EXHAUSTED
+    RA-ERR-RECOVERY-NONE RA-ERR-RECOVERY-BURNED RA-ERR-CLOCK RA-ERR-NOT-AUTHORIZED RA-ERR-BAD-RECOVERY-TEXT
+    RA-ERR-RECOVERY-REUSED RA-ERR-BAD-STATE RA-ERR-STALE-EVIDENCE RA-ERR-PENDING-PERSIST RA-ERR-BAD-AUTH
+    RA-ERR-STORE-CORRUPT RA-RECORD-GEN-MAX
+    RA-WHY-NONE RA-WHY-LOCKDOWN RA-WHY-BOOT RA-WHY-ROTATE-PIN RA-WHY-CLOCK RA-WHY-BIOMETRIC-FAILS RA-WHY-TIMEOUT
+    RA-ACTION-NONE RA-ACTION-WIPE-DATA-AND-KEYS RA-ACTION-RESTORE-REQUIRED
+    RA-SESSION-LOCKED RA-SESSION-PIN RA-SESSION-BIOMETRIC RA-SESSION-RECOVERY
+    RaClock make-raclock raclock-p raclock-ms raclock-clock-id raclock-status
+    RecoveryAuthState recoveryauthstate-p
+    recoveryauthstate-session recoveryauthstate-first-unlock-done recoveryauthstate-lockdown
+    recoveryauthstate-must-rotate-pin recoveryauthstate-auto-wipe-enabled recoveryauthstate-wipe-triggered
+    recoveryauthstate-last-ms recoveryauthstate-total-pin-fails recoveryauthstate-biometric-fails
+    recoveryauthstate-recovery-fails recoveryauthstate-recovery-gen recoveryauthstate-baseline-established
+    recoveryauthstate-rollback-count recoveryauthstate-clock-suspect recoveryauthstate-last-pin-unlock-ms
+    recoveryauthstate-pin-until-ms recoveryauthstate-recovery-until-ms recoveryauthstate-recovery-live
+    recoveryauthstate-recovery-salt recoveryauthstate-recovery-digest
+    recoveryauthstate-attempt-id recoveryauthstate-attempt-kind recoveryauthstate-attempt-epoch
+    recoveryauthstate-attempt-recovery-gen recoveryauthstate-pending-session
+    recoveryauthstate-pending-attempt recoveryauthstate-pending-epoch recoveryauthstate-pending-recovery-gen
+    recoveryauthstate-record-gen recoveryauthstate-next-attempt recoveryauthstate-store-corrupt
+    RaResult raresult-p raresult-state raresult-code raresult-unlocked
+    RaRestore rarestore-p rarestore-state rarestore-code rarestore-restored
+    ra-pin-backoff-ms ra-recovery-backoff-ms
+    ra-clock-valid? ra-clock-from-ints ra-init ra-init-with-gen ra-on-boot ra-tick ra-lock ra-lockdown
+    ra-pin-gate ra-biometric-gate ra-recovery-gate ra-strong-auth-reason
+    ra-begin-attempt ra-on-pin ra-on-biometric ra-on-recovery-code ra-confirm-persist
+    ra-on-pin-rotated ra-enroll-recovery-code ra-set-auto-wipe
+    ra-action ra-pin-wait-ms ra-recovery-wait-ms ra-home-allowed? ra-notifications-allowed?
+    ra-encode ra-decode ra-fail-closed)
+
+  (import ct)
+  (import crypto :as cr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Biometrics work for less than this long after a PIN unlock: 72 hours.
+  (def STRONG-AUTH-WINDOW-MS () -> i64 259200000)
+
+  ;; Wrong biometrics in a row that turn biometrics off until a PIN unlock.
+  (def MAX-BIOMETRIC-FAILS () -> i64 3)
+
+  ;; Wrong recovery codes after which the enrolled code no longer works.
+  (def MAX-RECOVERY-FAILS () -> i64 5)
+
+  ;; Wrong PINs since the last right one that trigger the wipe when auto-wipe is on.
+  (def MAX-TOTAL-PIN-FAILS () -> i64 15)
+
+  ;; Largest accepted time, 2^50 - 1 ms, so that adding a wait can't overflow.
+  (def RA-MAX-TS-MS () -> i64 1125899906842623)
+
+  ;; Largest record generation. At the ceiling every state mutation is refused with RA-ERR-BAD-STATE, so
+  ;; two distinct states never share a generation.
+  (def RA-RECORD-GEN-MAX () -> i64 4294967295)
+
+  ;; Shortest usable host store key, in bytes: 128 bits, as for every store root key.
+  (def STORE-KEY-MIN () -> i64 16)
+
+  ;; Longest usable host store key, in bytes.
+  (def STORE-KEY-MAX () -> i64 256)
+
+  ;; Shortest recovery code and salt, in bytes.
+  (def RECOVERY-TEXT-MIN () -> i64 16)
+
+  ;; Longest recovery code and salt, in bytes.
+  (def RECOVERY-TEXT-MAX () -> i64 128)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Clock proof as plain integers from the host
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linux clock id: time since boot with suspended time. The only accepted proof id.
+  (def RA-CLOCK-BOOTTIME () -> i64 7)
+
+  ;; Linux clock id: time since boot without suspended time. Refused here.
+  (def RA-CLOCK-MONOTONIC () -> i64 1)
+
+  ;; Proof status: the host observation was accepted. The only accepted proof status.
+  (def RA-CLOCK-OK () -> i64 0)
+
+  ;; Proof status: the clock went back, so the unchanged uptime was returned. Refused here.
+  (def RA-CLOCK-CLAMPED () -> i64 1)
+
+  ;; Proof status: clock reading out of range. Refused here.
+  (def RA-CLOCK-ERR-INVALID () -> i64 2)
+
+  ;; Proof status: the clock id is not the anchor clock. Refused here.
+  (def RA-CLOCK-ERR-WRONG-CLOCK () -> i64 3)
+
+  ;; Attempt kind: a PIN check from the owner state.
+  (def RA-ATTEMPT-PIN () -> i64 1)
+
+  ;; Attempt kind: a biometric check.
+  (def RA-ATTEMPT-BIOMETRIC () -> i64 2)
+
+  ;; Attempt kind: a recovery-code check.
+  (def RA-ATTEMPT-RECOVERY () -> i64 3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Result codes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result code: allowed, or done.
+  (def RA-OK () -> i64 0)
+
+  ;; Result code: the attempt unlocked the phone, but the user must choose a new PIN before anything else.
+  (def RA-MUST-ROTATE-PIN () -> i64 1)
+
+  ;; Result code: the wipe latch is set, now or earlier. Nothing will unlock this state again.
+  (def RA-WIPE-TRIGGERED () -> i64 2)
+
+  ;; Result code: biometrics are not enough now. ra-strong-auth-reason says why.
+  (def RA-ERR-STRONG-AUTH-REQUIRED () -> i64 3)
+
+  ;; Result code: wrong PIN, and it was counted.
+  (def RA-ERR-WRONG-PIN () -> i64 4)
+
+  ;; Result code: wrong biometric, and it was counted.
+  (def RA-ERR-WRONG-BIOMETRIC () -> i64 5)
+
+  ;; Result code: wrong recovery code, and it was counted.
+  (def RA-ERR-WRONG-RECOVERY () -> i64 6)
+
+  ;; Result code: a PIN lockout is running, so the PIN was not considered.
+  (def RA-ERR-PIN-LOCKED-OUT () -> i64 7)
+
+  ;; Result code: the wait after a wrong recovery code is running.
+  (def RA-ERR-RECOVERY-LOCKED-OUT () -> i64 8)
+
+  ;; Result code: too many wrong recovery codes. Only enrolling a new code helps.
+  (def RA-ERR-RECOVERY-EXHAUSTED () -> i64 9)
+
+  ;; Result code: no recovery code was ever enrolled.
+  (def RA-ERR-RECOVERY-NONE () -> i64 10)
+
+  ;; Result code: the recovery code was already used.
+  (def RA-ERR-RECOVERY-BURNED () -> i64 11)
+
+  ;; Result code: no valid BOOTTIME + OK proof, or the proof regressed. Nothing was considered.
+  (def RA-ERR-CLOCK () -> i64 12)
+
+  ;; Result code: the present session may not make this change.
+  (def RA-ERR-NOT-AUTHORIZED () -> i64 13)
+
+  ;; Result code: the new recovery code or its salt is too short or too long.
+  (def RA-ERR-BAD-RECOVERY-TEXT () -> i64 14)
+
+  ;; Result code: the new recovery code is the enrolled one or the burned one, so it cannot reset anything.
+  (def RA-ERR-RECOVERY-REUSED () -> i64 15)
+
+  ;; Result code: the durable record is corrupt, truncated, or out of range, and was not restored.
+  (def RA-ERR-BAD-STATE () -> i64 16)
+
+  ;; Result code: the attempt id, the authority epoch, or the credential generation does not match the open
+  ;; attempt. The try is counted as a wrong try of its kind and nothing unlocked.
+  (def RA-ERR-STALE-EVIDENCE () -> i64 17)
+
+  ;; Result code: a previous unlock is still waiting for its durable persistence confirmation, so no new attempt
+  ;; opens and no session change applies.
+  (def RA-ERR-PENDING-PERSIST () -> i64 18)
+
+  ;; Result code: the durable envelope failed its MAC check or fell below the host generation floor, so it was
+  ;; not restored.
+  (def RA-ERR-BAD-AUTH () -> i64 19)
+
+  ;; Result code: the store is corrupt or unrestorable, so all authentication is blocked until it is repaired.
+  (def RA-ERR-STORE-CORRUPT () -> i64 20)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Reasons, actions, and sessions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reason: biometrics are allowed.
+  (def RA-WHY-NONE () -> i64 0)
+
+  ;; Reason: the user turned on lockdown.
+  (def RA-WHY-LOCKDOWN () -> i64 1)
+
+  ;; Reason: no PIN unlock in this boot yet.
+  (def RA-WHY-BOOT () -> i64 2)
+
+  ;; Reason: a recovery code was used and the PIN has not been changed yet.
+  (def RA-WHY-ROTATE-PIN () -> i64 3)
+
+  ;; Reason: the clock ran backwards, or the proof is not a valid BOOTTIME + OK baseline.
+  (def RA-WHY-CLOCK () -> i64 4)
+
+  ;; Reason: too many wrong biometrics in a row.
+  (def RA-WHY-BIOMETRIC-FAILS () -> i64 5)
+
+  ;; Reason: the last PIN unlock is 72 hours old or older.
+  (def RA-WHY-TIMEOUT () -> i64 6)
+
+  ;; Action: nothing to do.
+  (def RA-ACTION-NONE () -> i64 0)
+
+  ;; Action: destroy user data and keys, or go on doing so.
+  (def RA-ACTION-WIPE-DATA-AND-KEYS () -> i64 1)
+
+  ;; Action: the store is corrupt and must be repaired without wiping user data.
+  (def RA-ACTION-RESTORE-REQUIRED () -> i64 2)
+
+  ;; Session: locked.
+  (def RA-SESSION-LOCKED () -> i64 0)
+
+  ;; Session: unlocked with the primary PIN. Only this session may enroll a code or change auto-wipe.
+  (def RA-SESSION-PIN () -> i64 1)
+
+  ;; Session: unlocked with a biometric.
+  (def RA-SESSION-BIOMETRIC () -> i64 2)
+
+  ;; Session: unlocked with the recovery code.
+  (def RA-SESSION-RECOVERY () -> i64 3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; State
+  ;; ---------------------------------------------------------------------------
+
+  ;; One clock proof: the millisecond value, the clock id, and the status supplied by the host.
+  (struct RaClock (ms i64) (clock-id i64) (status i64))
+
+  ;; Policy state. The constructor and the updaters stay private, so a state comes only from ra-init,
+  ;; ra-decode, ra-fail-closed, or a step. recovery-live is nil for a burned code, whose salt and digest stay
+  ;; so that it can't be enrolled again. recovery-gen counts successful enrollments and never goes back;
+  ;; baseline-established says that a valid boot-clock baseline has been seen; rollback-count latches
+  ;; every refused proof so a dropped latch is visible to the host. attempt-id is the one open attempt
+  ;; (0 for none), bound to attempt-epoch and to attempt-recovery-gen; pending-session
+  ;; holds an unconfirmed unlock (0 for none) until ra-confirm-persist applies it, bound to pending-attempt,
+  ;; pending-epoch, and pending-recovery-gen; record-gen rises on every owner transition up to RA-RECORD-GEN-MAX;
+  ;; next-attempt is the next attempt id, and ids never repeat within that ceiling. While a PIN unlock is
+  ;; pending, attempt-epoch carries the pre-submit wrong-PIN count and attempt-recovery-gen carries the
+  ;; rollback count at submit, so confirmation can restore the count and tell a settled latch from a new
+  ;; one; attempt-id stays 0 there, so no attempt is open, and these two are never encoded.
+  ;; While any unlock is pending a fresh latch sets attempt-kind to 999 until the
+  ;; pending unlock is applied or abandoned; attempt-kind is 1, 2, or 3 only while an
+  ;; attempt is open, and 0 when none is open and no latch is pending. The attempt
+  ;; fields and the pending fields are never encoded, so an encoded envelope never
+  ;; carries them.
+  (struct RecoveryAuthState
+    (session i64)
+    (first-unlock-done bool)
+    (lockdown bool)
+    (must-rotate-pin bool)
+    (clock-suspect bool)
+    (auto-wipe-enabled bool)
+    (wipe-triggered bool)
+    (last-ms i64)
+    (last-pin-unlock-ms i64)
+    (pin-until-ms i64)
+    (recovery-until-ms i64)
+    (total-pin-fails i64)
+    (biometric-fails i64)
+    (recovery-fails i64)
+    (recovery-live bool)
+    (recovery-salt str)
+    (recovery-digest str)
+    (recovery-gen i64)
+    (baseline-established bool)
+    (rollback-count i64)
+    (attempt-id i64)
+    (attempt-kind i64)
+    (attempt-epoch i64)
+    (attempt-recovery-gen i64)
+    (pending-session i64)
+    (pending-attempt i64)
+    (pending-epoch i64)
+    (pending-recovery-gen i64)
+    (record-gen i64)
+    (next-attempt i64)
+    (store-corrupt bool))
+
+  ;; Result of a step or a gate. unlocked is true only when this very call granted an unlock, which only
+  ;; ra-confirm-persist does; a right try before confirmation returns nil.
+  (struct RaResult (state RecoveryAuthState) (code i64) (unlocked bool))
+
+  ;; Result of ra-decode. restored is true only when every check passed and state is the stored state,
+  ;; forcibly locked and without any attempt, pending unlock, authority epoch, or clock baseline.
+  (struct RaRestore (state RecoveryAuthState) (code i64) (restored bool))
+
+  ;; Lockout in milliseconds after the given number of wrong PINs: the schedule of the primary PIN gate, whose longest
+  ;; step lasts for as long as no right PIN arrives.
+  (def ra-pin-backoff-ms ((fails i64)) -> i64
+    (cond
+      ((fx< fails 5) 0)
+      ((fx< fails 8) 30000)
+      ((fx< fails 10) 120000)
+      (t 600000)))
+
+  ;; Wait in milliseconds after the given number of wrong recovery codes.
+  (def ra-recovery-backoff-ms ((fails i64)) -> i64
+    (cond
+      ((fx<= fails 0) 0)
+      ((fx= fails 1) 60000)
+      ((fx= fails 2) 300000)
+      ((fx= fails 3) 900000)
+      (t 3600000)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Clock proof checks and the tick
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a BOOTTIME reading with status OK inside the accepted time range.
+  (def ra-clock-valid? ((c RaClock)) -> bool
+    (and (fx>= (raclock-ms c) 0) (fx<= (raclock-ms c) (RA-MAX-TS-MS))
+         (fx= (raclock-clock-id c) (RA-CLOCK-BOOTTIME)) (fx= (raclock-status c) (RA-CLOCK-OK))))
+
+  ;; Build a clock proof from plain integers supplied by the host. The host must pass the millisecond
+  ;; value, clock id, and status of its own anchored observation; only id 7 with status 0 is valid, and
+  ;; every other triple becomes an invalid proof that gates refuse.
+  (def ra-clock-from-ints ((ms i64) (clock-id i64) (status i64)) -> RaClock
+    (make-RaClock ms clock-id status))
+
+  ;; Raise the owner transition counter: every change to the state advances the record generation that the
+  ;; host store floor tracks, up to its ceiling and never past it.
+  ;; once the ceiling is reached every mutation is refused.
+  ;; A bump that lands exactly on the ceiling with an unconfirmed pending unlock drops it
+  ;; atomically on that bump: a pending PIN restores its pre-submit wrong-PIN count, the
+  ;; pending unlock and the open attempt are cleared, and the session is locked, so no
+  ;; ceiling state ever carries a pending unlock or an unrestored count.
+  (def- bump ((st RecoveryAuthState)) -> RecoveryAuthState
+    (if (fx>= (recoveryauthstate-record-gen st) (RA-RECORD-GEN-MAX))
+      st
+      (let ((st1 (recoveryauthstate-with-record-gen st (fx+ (recoveryauthstate-record-gen st) 1))))
+        (if (and (fx= (recoveryauthstate-record-gen st1) (RA-RECORD-GEN-MAX))
+                 (not (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED))))
+          (recoveryauthstate-with-attempt-recovery-gen
+            (recoveryauthstate-with-attempt-epoch
+              (recoveryauthstate-with-attempt-kind
+                (recoveryauthstate-with-attempt-id
+                  (recoveryauthstate-with-pending-recovery-gen
+                    (recoveryauthstate-with-pending-epoch
+                      (recoveryauthstate-with-pending-attempt
+                        (recoveryauthstate-with-pending-session
+                          (recoveryauthstate-with-session
+                            (if (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-PIN))
+                              (recoveryauthstate-with-total-pin-fails st1 (recoveryauthstate-attempt-epoch st1))
+                              st1)
+                            (RA-SESSION-LOCKED))
+                          (RA-SESSION-LOCKED))
+                        0)
+                      0)
+                    0)
+                  0)
+                0)
+              0)
+            0)
+          st1))))
+
+  ;; True when the record generation is at its ceiling. Every mutating entry point refuses at the ceiling
+  ;; with RA-ERR-BAD-STATE and the state is unchanged, so two distinct states never share a generation.
+  ;; The one exception is the terminal lock below, which only ever closes access.
+  (def- gen-at-ceiling? ((st RecoveryAuthState)) -> bool
+    (fx>= (recoveryauthstate-record-gen st) (RA-RECORD-GEN-MAX)))
+
+  ;; True when the next generation step would land on the ceiling. Any transition that opens or preserves
+  ;; a session must refuse here, so an open session is never stranded on the ceiling where lock could
+  ;; only reuse the generation. Locked terminal transitions still land on the ceiling.
+  (def- lands-at-max? ((st RecoveryAuthState)) -> bool
+    (fx>= (recoveryauthstate-record-gen st) (fx- (RA-RECORD-GEN-MAX) 1)))
+
+  ;; Clear the unconfirmed pending unlock and its binding: the unlock is dropped, never granted.
+  (def- clear-pending ((st RecoveryAuthState)) -> RecoveryAuthState
+    (recoveryauthstate-with-pending-recovery-gen
+      (recoveryauthstate-with-pending-epoch
+        (recoveryauthstate-with-pending-attempt
+          (recoveryauthstate-with-pending-session st (RA-SESSION-LOCKED)) 0) 0) 0))
+
+  ;; Bound a pending unlock to the attempt that produced it: its id, its authority epoch, and the credential
+  ;; generation it saw. A later confirmation must name this exact transaction.
+  (def- bind-pending ((st RecoveryAuthState) (session i64) (attempt i64) (epoch i64) (cred-gen i64)) -> RecoveryAuthState
+    (recoveryauthstate-with-pending-recovery-gen
+      (recoveryauthstate-with-pending-epoch
+        (recoveryauthstate-with-pending-attempt
+          (recoveryauthstate-with-pending-session st session) attempt) epoch) cred-gen))
+
+  ;; Close the open attempt, if any: it can be used no more.
+  (def- drop-attempt ((st RecoveryAuthState)) -> RecoveryAuthState
+    (recoveryauthstate-with-attempt-recovery-gen
+      (recoveryauthstate-with-attempt-epoch
+        (recoveryauthstate-with-attempt-kind
+          (recoveryauthstate-with-attempt-id st 0) 0) 0) 0))
+
+  ;; Latch one refused proof: suspect is set and the rollback count goes up, capped, so discarding the
+  ;; returned state would plainly lose counted evidence. While a pin unlock is pending the attempt kind
+  ;; carries 999 as a post-submit latch flag, even at the capped count where the count cannot rise.
+  (def- latch-rollback ((st RecoveryAuthState)) -> RecoveryAuthState
+    (bump
+      (recoveryauthstate-with-rollback-count
+        (recoveryauthstate-with-attempt-kind
+          (recoveryauthstate-with-clock-suspect st t)
+          (if (fx= (recoveryauthstate-pending-session st) (RA-SESSION-LOCKED))
+            (recoveryauthstate-attempt-kind st)
+            999))
+        (if (fx< (recoveryauthstate-rollback-count st) (RA-RECORD-GEN-MAX))
+          (fx+ (recoveryauthstate-rollback-count st) 1)
+          (recoveryauthstate-rollback-count st)))))
+
+  ;; Establish the boot-clock baseline at a valid reading: shift the carried deadlines by the shift since
+  ;; the boot origin so no carried wait ages, and mark the baseline as seen. The last PIN unlock time is an
+  ;; event, not a deadline, so it never shifts: its age keeps counting past the restore.
+  (def- establish ((st RecoveryAuthState) (ms i64)) -> RecoveryAuthState
+    (let ((delta (fx- ms (recoveryauthstate-last-ms st))))
+      (if (fx< delta 0)
+        (latch-rollback st)
+        (bump
+          (recoveryauthstate-with-baseline-established
+            (recoveryauthstate-with-last-ms
+              (recoveryauthstate-with-pin-until-ms
+                (recoveryauthstate-with-recovery-until-ms st
+                  (fx+ (recoveryauthstate-recovery-until-ms st) delta))
+                (fx+ (recoveryauthstate-pin-until-ms st) delta))
+              ms)
+            t)))))
+
+  ;; Tick with a valid proof: establish a missing baseline, refuse a regressed time, else advance.
+  (def- tick-valid ((st RecoveryAuthState) (ms i64)) -> RecoveryAuthState
+    (cond
+      ((not (recoveryauthstate-baseline-established st)) (establish st ms))
+      ((fx< ms (recoveryauthstate-last-ms st)) (latch-rollback st))
+      (t (bump (recoveryauthstate-with-last-ms st ms)))))
+
+  ;; Note the proof. An invalid or regressed proof latches the rollback flag and leaves the latest time
+  ;; in place, so waits never age from a bad reading. A wiped state never changes at all. A tick that
+  ;; would land on the ceiling with a session open freezes instead of stranding it there; locking still
+  ;; closes such a session.
+  (def ra-tick ((st RecoveryAuthState) (c RaClock)) -> RecoveryAuthState
+    (cond
+      ((recoveryauthstate-wipe-triggered st) st)
+      ((recoveryauthstate-store-corrupt st) st)
+      ((gen-at-ceiling? st) st)
+      ((and (lands-at-max? st) (not (fx= (recoveryauthstate-session st) (RA-SESSION-LOCKED)))) st)
+      ((ra-clock-valid? c) (tick-valid st (raclock-ms c)))
+      (t (latch-rollback st))))
+
+  ;; Milliseconds of st's PIN lockout that were left at the latest time seen.
+  (def ra-pin-wait-ms ((st RecoveryAuthState)) -> i64
+    (let ((left (fx- (recoveryauthstate-pin-until-ms st) (recoveryauthstate-last-ms st))))
+      (if (fx> left 0) left 0)))
+
+  ;; Milliseconds of st's recovery wait that were left at the latest time seen.
+  (def ra-recovery-wait-ms ((st RecoveryAuthState)) -> i64
+    (let ((left (fx- (recoveryauthstate-recovery-until-ms st) (recoveryauthstate-last-ms st))))
+      (if (fx> left 0) left 0)))
+
+  ;; Make the state of a new device. It has no recovery code yet, at generation 1.
+  ;; A valid proof sets the baseline at once; an invalid one latches and leaves the baseline unset.
+  (def ra-init ((c RaClock) (auto-wipe bool)) -> RecoveryAuthState
+    (if (ra-clock-valid? c)
+      (let ((t0 (raclock-ms c)))
+        (make-RecoveryAuthState (RA-SESSION-LOCKED) nil nil nil nil auto-wipe nil t0 t0 t0 t0 0 0 0 nil "" "" 0 t 0 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 1 2 nil))
+      (make-RecoveryAuthState (RA-SESSION-LOCKED) nil nil nil t auto-wipe nil 0 0 0 0 0 0 0 nil "" "" 0 nil 1 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 1 2 nil)))
+
+  ;; Make the state of a device whose factory wipe has finished, strictly above the host floor. Starting
+  ;; one generation above the floor means the fresh record is the first record at its generation, and
+  ;; persisting it raises the floor past every pre-wipe record at the old floor, so no pre-reset envelope
+  ;; can ever decode again. The next attempt id follows the fresh generation, so pre-wipe attempt ids
+  ;; are never reused. It has no recovery code yet. A valid proof sets the baseline at once; an invalid
+  ;; one latches the suspect flag with a count and leaves the baseline unset. If the floor is at or one
+  ;; below the generation ceiling the fresh generation can no longer advance, so the result is the
+  ;; fail-closed corrupt state at the ceiling and the host must rotate the store key before trusting
+  ;; any further envelope.
+  (def ra-init-with-gen ((c RaClock) (auto-wipe bool) (min-gen i64)) -> RecoveryAuthState
+    (if (fx>= min-gen (fx- (RA-RECORD-GEN-MAX) 1))
+      (make-RecoveryAuthState (RA-SESSION-LOCKED) nil t nil t t nil 0 0 0 0 (MAX-TOTAL-PIN-FAILS) (MAX-BIOMETRIC-FAILS) (MAX-RECOVERY-FAILS) nil "" "" 0 nil 1 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 (RA-RECORD-GEN-MAX) 1 t)
+      (let ((gen (if (fx< min-gen 1) 1 (fx+ min-gen 1))))
+        (if (ra-clock-valid? c)
+          (let ((t0 (raclock-ms c)))
+            (make-RecoveryAuthState (RA-SESSION-LOCKED) nil nil nil nil auto-wipe nil t0 t0 t0 t0 0 0 0 nil "" "" 0 t 0 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 gen (fx+ gen 1) nil))
+          (make-RecoveryAuthState (RA-SESSION-LOCKED) nil nil nil t auto-wipe nil 0 0 0 0 0 0 0 nil "" "" 0 nil 1 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 gen (fx+ gen 1) nil)))))
+
+  ;; Start a new boot from the stored state. A valid proof establishes the baseline at once; an invalid one
+  ;; carries the waits frozen until the first valid proof re-anchors them. Counters, lockdown, an owed
+  ;; rotation, the wipe latch, the generation, and the rollback count carry over unchanged. No attempt, no
+  ;; pending unlock, and no session survives a reboot, and a dropped pending PIN restores its pre-submit
+  ;; wrong-PIN count. The next attempt id follows the new generation, so
+  ;; attempt ids from the previous boot never repeat. At the ceiling the boot is the terminal lock: the
+  ;; session, attempt, and pending unlock are closed without advancing the generation.
+  (def ra-on-boot ((st RecoveryAuthState) (c RaClock)) -> RecoveryAuthState
+    (cond
+      ((or (recoveryauthstate-wipe-triggered st) (recoveryauthstate-store-corrupt st)) st)
+      ((gen-at-ceiling? st)
+       (recoveryauthstate-with-next-attempt
+         (drop-attempt
+           (clear-pending (recoveryauthstate-with-session st (RA-SESSION-LOCKED))))
+         (fx+ (RA-RECORD-GEN-MAX) 1)))
+      (t
+       (let ((wp (ra-pin-wait-ms st)) (wr (ra-recovery-wait-ms st))
+             (tp (if (fx= (recoveryauthstate-pending-session st) (RA-SESSION-PIN))
+                   (recoveryauthstate-attempt-epoch st)
+                   (recoveryauthstate-total-pin-fails st))))
+         (if (ra-clock-valid? c)
+           (let ((t0 (raclock-ms c)))
+             (make-RecoveryAuthState
+               (RA-SESSION-LOCKED) nil
+               (recoveryauthstate-lockdown st) (recoveryauthstate-must-rotate-pin st) nil
+               (recoveryauthstate-auto-wipe-enabled st) nil
+               t0 t0 (fx+ t0 wp) (fx+ t0 wr)
+               tp (recoveryauthstate-biometric-fails st)
+               (recoveryauthstate-recovery-fails st)
+               (recoveryauthstate-recovery-live st) (recoveryauthstate-recovery-salt st)
+               (recoveryauthstate-recovery-digest st) (recoveryauthstate-recovery-gen st) t
+               (recoveryauthstate-rollback-count st) 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+               (fx+ (recoveryauthstate-record-gen st) 1)
+               (fx+ (fx+ (recoveryauthstate-record-gen st) 1) 1) nil))
+           (make-RecoveryAuthState
+             (RA-SESSION-LOCKED) nil
+             (recoveryauthstate-lockdown st) (recoveryauthstate-must-rotate-pin st) t
+             (recoveryauthstate-auto-wipe-enabled st) nil
+             0 0 wp wr
+             tp (recoveryauthstate-biometric-fails st)
+             (recoveryauthstate-recovery-fails st)
+             (recoveryauthstate-recovery-live st) (recoveryauthstate-recovery-salt st)
+             (recoveryauthstate-recovery-digest st) (recoveryauthstate-recovery-gen st) nil
+             (if (fx< (recoveryauthstate-rollback-count st) (RA-RECORD-GEN-MAX))
+               (fx+ (recoveryauthstate-rollback-count st) 1) (recoveryauthstate-rollback-count st))
+             0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+             (fx+ (recoveryauthstate-record-gen st) 1)
+             (fx+ (fx+ (recoveryauthstate-record-gen st) 1) 1) nil))))))
+
+  ;; Lock the phone. It works with any proof, because locking must never fail, and latches a bad proof.
+  ;; Locking cancels an open attempt and an unconfirmed pending unlock, through abandon so a pending PIN
+  ;; keeps its pre-submit wrong-PIN count. The tick sees a closed session, so an open session at the last
+  ;; generation still latches and advances onto the ceiling locked. At the ceiling it only closes access
+  ;; without advancing the generation and without changing any encoded field, and no session can be open
+  ;; there, so it lands locked.
+  (def ra-lock ((st RecoveryAuthState) (c RaClock)) -> RecoveryAuthState
+    (if (gen-at-ceiling? st)
+      (drop-attempt
+        (clear-pending (recoveryauthstate-with-session st (RA-SESSION-LOCKED))))
+      (let ((st1 (ra-tick (recoveryauthstate-with-session st (RA-SESSION-LOCKED)) c)))
+        (if (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED))
+          (drop-attempt
+            (clear-pending (recoveryauthstate-with-session st1 (RA-SESSION-LOCKED))))
+          (recoveryauthstate-with-session (abandon st1) (RA-SESSION-LOCKED))))))
+
+  ;; Turn on lockdown at the user's request and lock the phone. It works with any proof, too. At the
+  ;; ceiling it changes nothing, so two distinct states never share the ceiling generation.
+  (def ra-lockdown ((st RecoveryAuthState) (c RaClock)) -> RecoveryAuthState
+    (cond
+      ((recoveryauthstate-wipe-triggered st) st)
+      ((gen-at-ceiling? st) st)
+      (t (recoveryauthstate-with-lockdown (ra-lock st c) t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Gates: may an attempt of this kind be considered now? Each gate ticks once and returns the latched
+  ;; state, so refusing never discards a rollback. Wipe, lockouts, and exhaustion come before the clock.
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when this proof was refused: invalid, baseline still unset after the tick, or regressed.
+  (def- clock-refused? ((st0 RecoveryAuthState) (st1 RecoveryAuthState) (c RaClock)) -> bool
+    (or (not (ra-clock-valid? c))
+        (not (recoveryauthstate-baseline-established st1))
+        (and (recoveryauthstate-baseline-established st0)
+             (fx< (raclock-ms c) (recoveryauthstate-last-ms st0)))))
+
+  ;; PIN verdict after the tick: what blocks it, or RA-OK. Factored so gates and attempts share it.
+  (def- pin-tail ((st0 RecoveryAuthState) (st1 RecoveryAuthState) (c RaClock)) -> i64
+    (cond
+      ((recoveryauthstate-wipe-triggered st1) (RA-WIPE-TRIGGERED))
+      ((fx> (ra-pin-wait-ms st1) 0) (RA-ERR-PIN-LOCKED-OUT))
+      ((clock-refused? st0 st1 c) (RA-ERR-CLOCK))
+      (t (RA-OK))))
+
+  ;; Say whether a PIN may be compared at this proof: RA-OK, or the code of what blocks it. A corrupt
+  ;; store and the generation ceiling refuse before the tick.
+  (def ra-pin-gate ((st RecoveryAuthState) (c RaClock)) -> RaResult
+    (cond
+      ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+      ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      (t (let ((st1 (ra-tick st c)))
+           (make-RaResult st1 (pin-tail st st1 c) nil)))))
+
+  ;; Why biometrics are refused at this proof, or RA-WHY-NONE. Non-clock reasons come first.
+  (def- reason-of ((st0 RecoveryAuthState) (st1 RecoveryAuthState) (c RaClock)) -> i64
+    (cond
+      ((recoveryauthstate-lockdown st1) (RA-WHY-LOCKDOWN))
+      ((not (recoveryauthstate-first-unlock-done st1)) (RA-WHY-BOOT))
+      ((recoveryauthstate-must-rotate-pin st1) (RA-WHY-ROTATE-PIN))
+      ((fx>= (recoveryauthstate-biometric-fails st1) (MAX-BIOMETRIC-FAILS)) (RA-WHY-BIOMETRIC-FAILS))
+      ((or (clock-refused? st0 st1 c) (recoveryauthstate-clock-suspect st1)) (RA-WHY-CLOCK))
+      ((fx>= (fx- (recoveryauthstate-last-ms st1) (recoveryauthstate-last-pin-unlock-ms st1))
+             (STRONG-AUTH-WINDOW-MS))
+       (RA-WHY-TIMEOUT))
+      (t (RA-WHY-NONE))))
+
+  ;; Say why biometrics are refused at this proof, or RA-WHY-NONE, with the latched state. The lock screen
+  ;; can show the code; the host must persist the state so the latch is never lost. A corrupt store returns
+  ;; RA-ERR-STORE-CORRUPT and the generation ceiling returns RA-ERR-BAD-STATE.
+  (def ra-strong-auth-reason ((st RecoveryAuthState) (c RaClock)) -> RaResult
+    (cond
+      ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+      ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      (t (let ((st1 (ra-tick st c)))
+           (make-RaResult st1 (reason-of st st1 c) nil)))))
+
+  ;; Biometric verdict after the tick, or RA-OK. A refused proof of this call is RA-ERR-CLOCK; a latch
+  ;; already set with a well-formed fresh proof is a policy refusal.
+  (def- bio-tail ((st0 RecoveryAuthState) (st1 RecoveryAuthState) (c RaClock)) -> i64
+    (let ((why (reason-of st0 st1 c)))
+      (cond
+        ((recoveryauthstate-wipe-triggered st1) (RA-WIPE-TRIGGERED))
+        ((fx= why (RA-WHY-NONE)) (RA-OK))
+        ((fx= why (RA-WHY-CLOCK))
+         (if (clock-refused? st0 st1 c)
+           (RA-ERR-CLOCK)
+           (RA-ERR-STRONG-AUTH-REQUIRED)))
+        (t (RA-ERR-STRONG-AUTH-REQUIRED)))))
+
+  ;; Say whether a biometric may be compared at this proof: RA-OK, or the code of what blocks it.
+  ;; A lockdown or an earlier refusal beats a bad clock; an invalid proof beats nothing else. A corrupt
+  ;; store and the generation ceiling refuse before the tick.
+  (def ra-biometric-gate ((st RecoveryAuthState) (c RaClock)) -> RaResult
+    (cond
+      ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+      ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      (t (let ((st1 (ra-tick st c)))
+           (make-RaResult st1 (bio-tail st st1 c) nil)))))
+
+  ;; Recovery verdict after the tick: what blocks it, or RA-OK. Factored so gates and attempts share it.
+  (def- rec-tail ((st0 RecoveryAuthState) (st1 RecoveryAuthState) (c RaClock)) -> i64
+    (cond
+      ((recoveryauthstate-wipe-triggered st1) (RA-WIPE-TRIGGERED))
+      ((equal (recoveryauthstate-recovery-digest st1) "") (RA-ERR-RECOVERY-NONE))
+      ((not (recoveryauthstate-recovery-live st1)) (RA-ERR-RECOVERY-BURNED))
+      ((fx>= (recoveryauthstate-recovery-fails st1) (MAX-RECOVERY-FAILS)) (RA-ERR-RECOVERY-EXHAUSTED))
+      ((fx> (ra-recovery-wait-ms st1) 0) (RA-ERR-RECOVERY-LOCKED-OUT))
+      ((clock-refused? st0 st1 c) (RA-ERR-CLOCK))
+      (t (RA-OK))))
+
+  ;; Say whether a recovery code may be compared at this proof: RA-OK, or the code of what blocks it.
+  ;; Missing, burned, or exhausted enrollments beat a bad clock; the wait beats the clock as well. A
+  ;; corrupt store and the generation ceiling refuse before the tick.
+  (def ra-recovery-gate ((st RecoveryAuthState) (c RaClock)) -> RaResult
+    (cond
+      ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+      ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      (t (let ((st1 (ra-tick st c)))
+           (make-RaResult st1 (rec-tail st st1 c) nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Attempts. Each one asks its gate whose latched state it then uses, so a caller that skipped the gate
+  ;; gains nothing and a refused attempt never loses the rollback latch. An attempt opens only when its
+  ;; gate would allow it, and binds the live authority epoch and the active credential generation.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open the one serialized attempt of this kind. It ticks once and returns the latched state; on a
+  ;; refusal nothing is opened and nothing is counted. Wipe, corruption, and the ceiling beat an invalid
+  ;; kind, so a wiped or corrupt state never answers BAD-STATE for a bad kind. A pending unlock, when one
+  ;; is unconfirmed, beats every other refusal so the owner stays serialized. An attempt that would land
+  ;; on the ceiling with a session open is refused, so the session is never stranded there.
+  (def ra-begin-attempt ((st RecoveryAuthState) (epoch i64) (c RaClock) (kind i64)) -> RaResult
+    (let* ((st1 (ra-tick st c))
+           (verdict (cond
+                      ((recoveryauthstate-wipe-triggered st1) (RA-WIPE-TRIGGERED))
+                      ((recoveryauthstate-store-corrupt st1) (RA-ERR-STORE-CORRUPT))
+                      ((gen-at-ceiling? st1) (RA-ERR-BAD-STATE))
+                      ((and (not (fx= kind (RA-ATTEMPT-PIN))) (not (fx= kind (RA-ATTEMPT-BIOMETRIC))) (not (fx= kind (RA-ATTEMPT-RECOVERY))))
+                       (RA-ERR-BAD-STATE))
+                      ((not (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED))) (RA-ERR-PENDING-PERSIST))
+                      ((and (lands-at-max? st1) (not (fx= (recoveryauthstate-session st1) (RA-SESSION-LOCKED)))) (RA-ERR-BAD-STATE))
+                      ((fx= kind (RA-ATTEMPT-PIN)) (pin-tail st st1 c))
+                      ((fx= kind (RA-ATTEMPT-BIOMETRIC)) (bio-tail st st1 c))
+                      (t (rec-tail st st1 c)))))
+      (cond
+        ((not (fx= verdict (RA-OK))) (make-RaResult st1 verdict nil))
+        ((or (fx< (recoveryauthstate-next-attempt st1) 1) (fx> (recoveryauthstate-next-attempt st1) (RA-RECORD-GEN-MAX)))
+         (make-RaResult st1 (RA-ERR-BAD-STATE) nil))
+        (t
+         (let* ((id (recoveryauthstate-next-attempt st1))
+               (next (fx+ id 1))
+               (st2 (recoveryauthstate-with-next-attempt
+                      (recoveryauthstate-with-attempt-recovery-gen
+                        (recoveryauthstate-with-attempt-epoch
+                          (recoveryauthstate-with-attempt-kind
+                            (recoveryauthstate-with-attempt-id st1 id) kind)
+                          epoch)
+                        (recoveryauthstate-recovery-gen st1))
+                      next)))
+         (make-RaResult (bump st2) (RA-OK) nil))))))
+
+  ;; True when id,kind names the open attempt whose authority epoch still matches the live epoch.
+  (def- attempt-ok? ((st RecoveryAuthState) (epoch i64) (id i64) (kind i64)) -> bool
+    (and (fx> (recoveryauthstate-attempt-id st) 0)
+         (fx= id (recoveryauthstate-attempt-id st))
+         (fx= kind (recoveryauthstate-attempt-kind st))
+         (fx= epoch (recoveryauthstate-attempt-epoch st))))
+
+  ;; Count one wrong PIN: lock, start its lockout, and with auto-wipe on set the wipe latch at the limit. A wiped state
+  ;; keeps no recovery code. The gate has passed, so no longer lockout is cut short here.
+  (def- charge-pin ((st RecoveryAuthState)) -> RecoveryAuthState
+    (let* ((n (recoveryauthstate-total-pin-fails st))
+           (fails (if (fx< n (RA-RECORD-GEN-MAX)) (fx+ n 1) n))
+           (wipe? (and (recoveryauthstate-auto-wipe-enabled st) (fx>= fails (MAX-TOTAL-PIN-FAILS)))))
+      (bump
+        (make-RecoveryAuthState
+          (RA-SESSION-LOCKED) (recoveryauthstate-first-unlock-done st)
+          (recoveryauthstate-lockdown st) (recoveryauthstate-must-rotate-pin st)
+          (recoveryauthstate-clock-suspect st) (recoveryauthstate-auto-wipe-enabled st) wipe?
+          (recoveryauthstate-last-ms st) (recoveryauthstate-last-pin-unlock-ms st)
+          (fx+ (recoveryauthstate-last-ms st) (ra-pin-backoff-ms fails))
+          (recoveryauthstate-recovery-until-ms st)
+          fails (recoveryauthstate-biometric-fails st) (recoveryauthstate-recovery-fails st)
+          (and (not wipe?) (recoveryauthstate-recovery-live st))
+          (if wipe? "" (recoveryauthstate-recovery-salt st))
+          (if wipe? "" (recoveryauthstate-recovery-digest st))
+          (recoveryauthstate-recovery-gen st) (recoveryauthstate-baseline-established st)
+          (recoveryauthstate-rollback-count st) 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+          (recoveryauthstate-record-gen st) (recoveryauthstate-next-attempt st) nil))))
+
+  ;; Result of a counted wrong PIN. A wipe triggered here beats the wrong-PIN code.
+  (def- charge-pin-res ((st RecoveryAuthState)) -> RaResult
+    (let ((st1 (charge-pin st)))
+      (make-RaResult st1 (if (recoveryauthstate-wipe-triggered st1) (RA-WIPE-TRIGGERED) (RA-ERR-WRONG-PIN)) nil)))
+
+  ;; Result of a counted wrong biometric: lock and count it, capped so the state stays restorable.
+  ;; The pending unlock is always cleared here, so a counted try can never leave a pending grant behind.
+  (def- charge-bio ((st RecoveryAuthState)) -> RaResult
+    (make-RaResult
+      (bump
+        (clear-pending
+          (drop-attempt
+            (recoveryauthstate-with-session
+              (recoveryauthstate-with-biometric-fails st
+                (if (fx>= (recoveryauthstate-biometric-fails st) (MAX-BIOMETRIC-FAILS))
+                  (recoveryauthstate-biometric-fails st)
+                  (fx+ (recoveryauthstate-biometric-fails st) 1)))
+              (RA-SESSION-LOCKED)))))
+      (RA-ERR-WRONG-BIOMETRIC) nil))
+
+  ;; Salted SHA-256 of a recovery code. Lengths keep salt and code apart, so no other pair gives the same text.
+  (def- recovery-hash ((salt str) (code str)) -> str
+    (cr/sha256-hex (cat "OS-REC-CODE-V1|" (str (len salt)) ":" salt "|" (str (len code)) ":" code)))
+
+  ;; Make the state after st with these recovery and session fields. Every use of a code ends here.
+  (def- after-recovery ((st RecoveryAuthState) (session i64) (lockdown bool) (rotate bool) (until i64) (fails i64)
+                        (live bool)) -> RecoveryAuthState
+    (make-RecoveryAuthState
+      session (recoveryauthstate-first-unlock-done st) lockdown rotate
+      (recoveryauthstate-clock-suspect st) (recoveryauthstate-auto-wipe-enabled st) nil
+      (recoveryauthstate-last-ms st) (recoveryauthstate-last-pin-unlock-ms st)
+      (recoveryauthstate-pin-until-ms st) until
+      (recoveryauthstate-total-pin-fails st) (recoveryauthstate-biometric-fails st) fails
+      live (recoveryauthstate-recovery-salt st) (recoveryauthstate-recovery-digest st)
+      (recoveryauthstate-recovery-gen st) (recoveryauthstate-baseline-established st)
+      (recoveryauthstate-rollback-count st) 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+      (recoveryauthstate-record-gen st) (recoveryauthstate-next-attempt st) nil))
+
+  ;; Result of a counted wrong recovery try: lock, count it, start its wait. Oversized candidates end here
+  ;; too, so an oversized input is a counted wrong code and never hashed.
+  (def- charge-rec ((st RecoveryAuthState)) -> RaResult
+    (let ((fails (if (fx>= (recoveryauthstate-recovery-fails st) (MAX-RECOVERY-FAILS))
+                   (recoveryauthstate-recovery-fails st)
+                   (fx+ (recoveryauthstate-recovery-fails st) 1))))
+      (make-RaResult
+        (bump
+          (after-recovery st (RA-SESSION-LOCKED)
+                          (recoveryauthstate-lockdown st) (recoveryauthstate-must-rotate-pin st)
+                          (fx+ (recoveryauthstate-last-ms st) (ra-recovery-backoff-ms fails))
+                          fails t))
+        (RA-ERR-WRONG-RECOVERY) nil)))
+
+  ;; Take the outcome of a PIN check. During a lockout even a right PIN is refused, and nothing is counted.
+  ;; The attempt id and the live authority epoch must still match the open attempt; stale evidence counts as
+  ;; a wrong PIN. A right PIN stores a pending unlock with only the wrong-PIN count already reset, so a
+  ;; crash after the host fsyncs the pending state cannot bring that count back; the biometric counts, the
+  ;; 72 hour anchor, the lockout deadlines, and the rollback latch are carried untouched. The pre-submit
+  ;; wrong-PIN count and rollback count ride in the attempt fields while pending, so confirmation can tell
+  ;; a latch that predates this submit from one that arrived after it. Only ra-confirm-persist applies the
+  ;; unlock after the host made the state durable.
+  (def ra-on-pin ((st RecoveryAuthState) (epoch i64) (c RaClock) (attempt-id i64) (pin-ok bool)) -> RaResult
+    (let ((st1 (ra-tick st c)))
+      (cond
+        ((recoveryauthstate-wipe-triggered st1) (make-RaResult (drop-attempt st1) (RA-WIPE-TRIGGERED) nil))
+        ((recoveryauthstate-store-corrupt st1) (make-RaResult (drop-attempt st1) (RA-ERR-STORE-CORRUPT) nil))
+        ((gen-at-ceiling? st1) (make-RaResult st1 (RA-ERR-BAD-STATE) nil))
+        ((not (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED)))
+         (make-RaResult st1 (RA-ERR-PENDING-PERSIST) nil))
+        ((fx> (ra-pin-wait-ms st1) 0) (make-RaResult (drop-attempt st1) (RA-ERR-PIN-LOCKED-OUT) nil))
+        ((clock-refused? st st1 c) (make-RaResult (drop-attempt st1) (RA-ERR-CLOCK) nil))
+        ((not (attempt-ok? st1 epoch attempt-id (RA-ATTEMPT-PIN)))
+         (let ((r (charge-pin-res (drop-attempt st1))))
+           (make-RaResult (raresult-state r) (if (fx= (raresult-code r) (RA-WIPE-TRIGGERED)) (RA-WIPE-TRIGGERED) (RA-ERR-STALE-EVIDENCE)) nil)))
+        (pin-ok
+         (if (and (lands-at-max? st1) (not (fx= (recoveryauthstate-session st1) (RA-SESSION-LOCKED))))
+           (make-RaResult st1 (RA-ERR-BAD-STATE) nil)
+           (make-RaResult
+             (bump
+               (recoveryauthstate-with-attempt-recovery-gen
+                 (recoveryauthstate-with-attempt-epoch
+                   (drop-attempt
+                     (bind-pending
+                       (recoveryauthstate-with-total-pin-fails st1 0)
+                       (RA-SESSION-PIN) attempt-id
+                       epoch (recoveryauthstate-recovery-gen st1)))
+                   (recoveryauthstate-total-pin-fails st1))
+                 (recoveryauthstate-rollback-count st1)))
+             (if (recoveryauthstate-must-rotate-pin st1) (RA-MUST-ROTATE-PIN) (RA-OK)) nil)))
+        (t (charge-pin-res (drop-attempt st1))))))
+
+  ;; Take the outcome of a biometric check. A match stores a pending unlock with the biometric run
+  ;; untouched, and only a persisted confirmation resets it; stale evidence counts as a wrong biometric.
+  ;; It never raises a session that is already open at confirm time, and it leaves the 72 hours and a
+  ;; PIN lockout alone.
+  (def ra-on-biometric ((st RecoveryAuthState) (epoch i64) (c RaClock) (attempt-id i64) (matched bool)) -> RaResult
+    (let ((st1 (ra-tick st c)))
+      (cond
+        ((recoveryauthstate-wipe-triggered st1) (make-RaResult (drop-attempt st1) (RA-WIPE-TRIGGERED) nil))
+        ((recoveryauthstate-store-corrupt st1) (make-RaResult (drop-attempt st1) (RA-ERR-STORE-CORRUPT) nil))
+        ((gen-at-ceiling? st1) (make-RaResult st1 (RA-ERR-BAD-STATE) nil))
+        ((not (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED)))
+         (make-RaResult st1 (RA-ERR-PENDING-PERSIST) nil))
+        ((not (fx= (bio-tail st st1 c) (RA-OK))) (make-RaResult (drop-attempt st1) (bio-tail st st1 c) nil))
+        ((not (attempt-ok? st1 epoch attempt-id (RA-ATTEMPT-BIOMETRIC)))
+         (let ((r (charge-bio (drop-attempt st1))))
+           (make-RaResult (raresult-state r) (RA-ERR-STALE-EVIDENCE) nil)))
+        (matched
+         (if (and (lands-at-max? st1) (not (fx= (recoveryauthstate-session st1) (RA-SESSION-LOCKED))))
+           (make-RaResult st1 (RA-ERR-BAD-STATE) nil)
+           (make-RaResult
+             (bump (drop-attempt
+                     (bind-pending st1 (RA-SESSION-BIOMETRIC) attempt-id
+                                   epoch (recoveryauthstate-recovery-gen st1))))
+             (RA-OK) nil)))
+        (t (charge-bio (drop-attempt st1))))))
+
+  ;; Try a recovery code. A right one stores a pending unlock that a persisted confirmation applies, and the
+  ;; burn and the owed rotation are already in the pending state, so the fsynced record has no live code.
+  ;; Lockdown and the recovery failure count end only at confirmation, so an unconfirmed pending state
+  ;; cannot silently end them. A wrong one locks and starts a longer wait. The attempt must still name
+  ;; the exact active generation.
+  (def ra-on-recovery-code ((st RecoveryAuthState) (epoch i64) (c RaClock) (attempt-id i64) (candidate str)) -> RaResult
+    (let* ((st1 (ra-tick st c)) (tail (rec-tail st st1 c)))
+      (cond
+        ((recoveryauthstate-wipe-triggered st1) (make-RaResult (drop-attempt st1) (RA-WIPE-TRIGGERED) nil))
+        ((recoveryauthstate-store-corrupt st1) (make-RaResult (drop-attempt st1) (RA-ERR-STORE-CORRUPT) nil))
+        ((gen-at-ceiling? st1) (make-RaResult st1 (RA-ERR-BAD-STATE) nil))
+        ((not (fx= (recoveryauthstate-pending-session st1) (RA-SESSION-LOCKED)))
+         (make-RaResult st1 (RA-ERR-PENDING-PERSIST) nil))
+        ((not (fx= tail (RA-OK))) (make-RaResult (drop-attempt st1) tail nil))
+        ((or (not (attempt-ok? st1 epoch attempt-id (RA-ATTEMPT-RECOVERY)))
+             (not (fx= (recoveryauthstate-attempt-recovery-gen st1) (recoveryauthstate-recovery-gen st1))))
+         (let ((r (charge-rec (drop-attempt st1))))
+           (make-RaResult (raresult-state r) (RA-ERR-STALE-EVIDENCE) nil)))
+        ((fx> (len candidate) (RECOVERY-TEXT-MAX))
+         (charge-rec (drop-attempt st1)))
+        ((ct/ct-eq (recovery-hash (recoveryauthstate-recovery-salt st1) candidate)
+                   (recoveryauthstate-recovery-digest st1))
+         (if (and (lands-at-max? st1) (not (fx= (recoveryauthstate-session st1) (RA-SESSION-LOCKED))))
+           (make-RaResult st1 (RA-ERR-BAD-STATE) nil)
+           (make-RaResult
+             (bump
+               (bind-pending
+                 (after-recovery (drop-attempt st1) (RA-SESSION-LOCKED)
+                                 (recoveryauthstate-lockdown st1) t (recoveryauthstate-last-ms st1) (recoveryauthstate-recovery-fails st1) nil)
+                 (RA-SESSION-RECOVERY) attempt-id
+                 epoch (recoveryauthstate-recovery-gen st1)))
+             (RA-MUST-ROTATE-PIN) nil)))
+        (t (charge-rec (drop-attempt st1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Durable persistence confirmation: the only step that grants an unlock
+  ;; ---------------------------------------------------------------------------
+
+  ;; Apply a confirmed PIN unlock: the only step that clears the count of wrong PINs, the biometric limits, and the
+  ;; 72 hours. A valid PIN clears the rollback latch; an owed rotation stays owed.
+  (def- apply-pin ((st RecoveryAuthState)) -> RaResult
+    (make-RaResult
+      (bump
+        (make-RecoveryAuthState
+          (RA-SESSION-PIN) t nil
+          (recoveryauthstate-must-rotate-pin st) nil
+          (recoveryauthstate-auto-wipe-enabled st) nil
+          (recoveryauthstate-last-ms st) (recoveryauthstate-last-ms st)
+          (recoveryauthstate-last-ms st) (recoveryauthstate-recovery-until-ms st)
+          0 0 (recoveryauthstate-recovery-fails st)
+          (recoveryauthstate-recovery-live st) (recoveryauthstate-recovery-salt st)
+          (recoveryauthstate-recovery-digest st) (recoveryauthstate-recovery-gen st)
+          (recoveryauthstate-baseline-established st) (recoveryauthstate-rollback-count st)
+          0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+          (recoveryauthstate-record-gen st) (recoveryauthstate-next-attempt st) nil))
+      (if (recoveryauthstate-must-rotate-pin st) (RA-MUST-ROTATE-PIN) (RA-OK)) t))
+
+  ;; Apply a confirmed biometric unlock: it ends only the run of wrong biometrics. It never raises a session
+  ;; that is already open, and it leaves the 72 hours and a PIN lockout alone.
+  (def- apply-bio ((st RecoveryAuthState)) -> RaResult
+    (let ((st2 (bump (clear-pending (recoveryauthstate-with-biometric-fails st 0)))))
+      (make-RaResult
+        (if (fx= (recoveryauthstate-session st2) (RA-SESSION-LOCKED))
+          (recoveryauthstate-with-session st2 (RA-SESSION-BIOMETRIC))
+          st2)
+        (RA-OK) t)))
+
+  ;; Apply a confirmed recovery unlock: the burn and the owed rotation are already in the pending state, so
+  ;; this ends lockdown, owes the new PIN, and opens the recovery session.
+  (def- apply-recovery ((st RecoveryAuthState)) -> RaResult
+    (make-RaResult
+      (bump
+        (after-recovery st (RA-SESSION-RECOVERY) nil t
+                        (recoveryauthstate-last-ms st) 0 nil))
+      (RA-MUST-ROTATE-PIN) t))
+
+  ;; Why a pending biometric unlock is no longer allowed at confirmation, or RA-WHY-NONE. The state is
+  ;; the freshly ticked one, so a rollback latch and a crossed 72 hour deadline are both seen.
+  (def- bio-confirm-why ((st RecoveryAuthState)) -> i64
+    (cond
+      ((recoveryauthstate-lockdown st) (RA-WHY-LOCKDOWN))
+      ((not (recoveryauthstate-first-unlock-done st)) (RA-WHY-BOOT))
+      ((recoveryauthstate-must-rotate-pin st) (RA-WHY-ROTATE-PIN))
+      ((fx>= (recoveryauthstate-biometric-fails st) (MAX-BIOMETRIC-FAILS)) (RA-WHY-BIOMETRIC-FAILS))
+      ((recoveryauthstate-clock-suspect st) (RA-WHY-CLOCK))
+      ((fx>= (fx- (recoveryauthstate-last-ms st) (recoveryauthstate-last-pin-unlock-ms st))
+             (STRONG-AUTH-WINDOW-MS))
+       (RA-WHY-TIMEOUT))
+      (t (RA-WHY-NONE))))
+
+  ;; True when attempt names the pending transaction of st under the live epoch: the id, the epoch,
+  ;; and for a recovery pending unlock the exact credential generation.
+  (def- confirm-ok? ((st RecoveryAuthState) (epoch i64) (attempt i64)) -> bool
+    (and (fx= attempt (recoveryauthstate-pending-attempt st))
+         (fx= epoch (recoveryauthstate-pending-epoch st))
+         (or (not (fx= (recoveryauthstate-pending-session st) (RA-SESSION-RECOVERY)))
+             (fx= (recoveryauthstate-pending-recovery-gen st) (recoveryauthstate-recovery-gen st)))))
+
+  ;; Abandon the pending unlock: clear it, restore the pre-submit wrong-PIN count for a PIN pending,
+  ;; close the open attempt, and raise the generation. The unlock is dropped, never granted. A bump onto
+  ;; the ceiling always closes the session, so no session is ever stranded unlocked at the ceiling.
+  (def- abandon ((st RecoveryAuthState)) -> RecoveryAuthState
+    (bump
+      (drop-attempt
+        (if (lands-at-max? st)
+          (recoveryauthstate-with-session
+            (if (fx= (recoveryauthstate-pending-session st) (RA-SESSION-PIN))
+              (recoveryauthstate-with-total-pin-fails (clear-pending st) (recoveryauthstate-attempt-epoch st))
+              (clear-pending st))
+            (RA-SESSION-LOCKED))
+          (if (fx= (recoveryauthstate-pending-session st) (RA-SESSION-PIN))
+            (recoveryauthstate-with-total-pin-fails (clear-pending st) (recoveryauthstate-attempt-epoch st))
+            (clear-pending st))))))
+
+  ;; Confirm that the pending state is durable. The fresh proof is ticked first, so rollback and the
+  ;; 72 hour deadline are observed at confirmation, not at submit. The exact binding is checked before
+  ;; the durable flag, so a late failed persistence for another transaction is stale and leaves the live
+  ;; pending unlock intact. Nothing pending with a nonzero attempt id is stale, so a host that checks
+  ;; only the code cannot mistake a late acknowledgment for an unlock. With durable true, an exact
+  ;; binding, limits still in force, and a landed generation below the ceiling the pending unlock is
+  ;; applied, and only then is unlocked true; with durable nil under the exact binding the pending
+  ;; unlock is dropped with every retry count and the burn kept. A PIN pending unlock is settled by
+  ;; whether the rollback count rose after the submit: a latch from before the submit is cleared by this
+  ;; PIN, while one from after it drops the unlock, so older evidence never clears a newer latch. A
+  ;; confirmation that would land on the ceiling closes to locked at the ceiling instead of opening a
+  ;; session there.
+  (def ra-confirm-persist ((st RecoveryAuthState) (epoch i64) (durable bool) (attempt i64) (c RaClock)) -> RaResult
+    (let ((pend (recoveryauthstate-pending-session st))
+          (ok (confirm-ok? st epoch attempt))
+          (pre-arg (recoveryauthstate-attempt-recovery-gen st))
+          (pre-999 (fx= (recoveryauthstate-attempt-kind st) 999)))
+      (cond
+        ((recoveryauthstate-wipe-triggered st) (make-RaResult st (RA-WIPE-TRIGGERED) nil))
+        ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+        ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+        ((fx= pend (RA-SESSION-LOCKED))
+         (if (fx= attempt 0)
+           (make-RaResult st (RA-OK) nil)
+           (make-RaResult st (RA-ERR-STALE-EVIDENCE) nil)))
+        (t
+         (let ((st1 (if (and (lands-at-max? st) (not (fx= (recoveryauthstate-session st) (RA-SESSION-LOCKED))))
+                      (ra-tick (recoveryauthstate-with-session st (RA-SESSION-LOCKED)) c)
+                      (ra-tick st c))))
+           (let ((bad (or pre-999 (fx= (recoveryauthstate-attempt-kind st1) 999)
+                          (clock-refused? st st1 c)))
+                 (bad-pin (or (fx= (recoveryauthstate-attempt-kind st1) 999)
+                              (fx> (recoveryauthstate-rollback-count st1) pre-arg)
+                              (clock-refused? st st1 c))))
+             (cond
+               ((not ok) (make-RaResult st1 (RA-ERR-STALE-EVIDENCE) nil))
+               ((not durable)
+                (make-RaResult (abandon st1)
+                               (if bad (RA-ERR-CLOCK) (RA-OK)) nil))
+               ((fx= pend (RA-SESSION-PIN))
+                (cond
+                  (bad-pin (make-RaResult (abandon st1) (RA-ERR-CLOCK) nil))
+                  ((lands-at-max? st1)
+                   (make-RaResult (recoveryauthstate-with-session (abandon st1) (RA-SESSION-LOCKED)) (RA-ERR-BAD-STATE) nil))
+                  ((fx> (ra-pin-wait-ms st1) 0) (make-RaResult (abandon st1) (RA-ERR-PIN-LOCKED-OUT) nil))
+                  (t (apply-pin st1))))
+               ((fx= pend (RA-SESSION-BIOMETRIC))
+                (let ((why (bio-confirm-why st1)))
+                  (if (fx= why (RA-WHY-NONE))
+                    (if (lands-at-max? st1)
+                      (make-RaResult (recoveryauthstate-with-session (abandon st1) (RA-SESSION-LOCKED)) (RA-ERR-BAD-STATE) nil)
+                      (apply-bio st1))
+                    (make-RaResult (abandon st1)
+                                   (if (fx= why (RA-WHY-CLOCK)) (RA-ERR-CLOCK) (RA-ERR-STRONG-AUTH-REQUIRED)) nil))))
+               ((fx= pend (RA-SESSION-RECOVERY))
+                (cond
+                  ((fx>= (recoveryauthstate-recovery-fails st1) (MAX-RECOVERY-FAILS))
+                   (make-RaResult (abandon st1) (RA-ERR-RECOVERY-EXHAUSTED) nil))
+                  ((fx> (ra-recovery-wait-ms st1) 0) (make-RaResult (abandon st1) (RA-ERR-RECOVERY-LOCKED-OUT) nil))
+                  (bad (make-RaResult (abandon st1) (RA-ERR-CLOCK) nil))
+                  ((lands-at-max? st1)
+                   (make-RaResult (recoveryauthstate-with-session (abandon st1) (RA-SESSION-LOCKED)) (RA-ERR-BAD-STATE) nil))
+                  (t (apply-recovery st1))))
+               (t (make-RaResult (abandon st1) (RA-OK) nil)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Changes made from an unlocked session
+  ;; ---------------------------------------------------------------------------
+
+  ;; Record that a new PIN has been stored. Only an owed rotation in an unlocked session is accepted. The count of
+  ;; wrong PINs stays until the new PIN is entered once. An unconfirmed pending unlock blocks it. A step that
+  ;; would land on the ceiling is refused, so the open session is never stranded there.
+  (def ra-on-pin-rotated ((st RecoveryAuthState)) -> RaResult
+    (cond
+      ((recoveryauthstate-wipe-triggered st) (make-RaResult st (RA-WIPE-TRIGGERED) nil))
+      ((recoveryauthstate-store-corrupt st) (make-RaResult st (RA-ERR-STORE-CORRUPT) nil))
+      ((gen-at-ceiling? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      ((not (fx= (recoveryauthstate-pending-session st) (RA-SESSION-LOCKED)))
+       (make-RaResult st (RA-ERR-PENDING-PERSIST) nil))
+      ((or (not (recoveryauthstate-must-rotate-pin st))
+           (fx= (recoveryauthstate-session st) (RA-SESSION-LOCKED)))
+       (make-RaResult st (RA-ERR-NOT-AUTHORIZED) nil))
+      ((lands-at-max? st) (make-RaResult st (RA-ERR-BAD-STATE) nil))
+      (t (make-RaResult (bump (recoveryauthstate-with-must-rotate-pin st nil)) (RA-OK) nil))))
+
+  ;; Code of what stops a change of the policy itself. It takes a PIN session with no rotation owed, so that neither a
+  ;; finger nor a found recovery code is enough. An unconfirmed pending unlock blocks it too. A step that would
+  ;; land on the ceiling is refused, so the open PIN session is never stranded there.
+  (def- change-gate ((st RecoveryAuthState)) -> i64
+    (cond
+      ((recoveryauthstate-wipe-triggered st) (RA-WIPE-TRIGGERED))
+      ((recoveryauthstate-store-corrupt st) (RA-ERR-STORE-CORRUPT))
+      ((gen-at-ceiling? st) (RA-ERR-BAD-STATE))
+      ((not (fx= (recoveryauthstate-pending-session st) (RA-SESSION-LOCKED))) (RA-ERR-PENDING-PERSIST))
+      ((or (not (fx= (recoveryauthstate-session st) (RA-SESSION-PIN))) (recoveryauthstate-must-rotate-pin st))
+       (RA-ERR-NOT-AUTHORIZED))
+      ((lands-at-max? st) (RA-ERR-BAD-STATE))
+      (t (RA-OK))))
+
+  ;; True when x has a length that a recovery code or salt may have.
+  (def- text-ok? ((x str)) -> bool
+    (and (fx>= (len x) (RECOVERY-TEXT-MIN)) (fx<= (len x) (RECOVERY-TEXT-MAX))))
+
+  ;; Replace the recovery code with a new one under a new random salt, and forget earlier wrong codes. The
+  ;; enrolled code and the burned code are both refused, so replaying the exhausted code never resets the
+  ;; exhaustion; only a distinct digest under a strictly newer generation does. Only a digest is kept.
+  (def ra-enroll-recovery-code ((st RecoveryAuthState) (code str) (salt str)) -> RaResult
+    (let ((gate (change-gate st)))
+      (cond
+        ((not (fx= gate (RA-OK))) (make-RaResult st gate nil))
+        ((not (and (text-ok? code) (text-ok? salt))) (make-RaResult st (RA-ERR-BAD-RECOVERY-TEXT) nil))
+        ((and (not (equal (recoveryauthstate-recovery-digest st) ""))
+              (or (ct/ct-eq (recovery-hash (recoveryauthstate-recovery-salt st) code)
+                            (recoveryauthstate-recovery-digest st))
+                  (ct/ct-eq (recovery-hash salt code) (recoveryauthstate-recovery-digest st))))
+         (make-RaResult st (RA-ERR-RECOVERY-REUSED) nil))
+        ((fx>= (recoveryauthstate-recovery-gen st) (RA-RECORD-GEN-MAX))
+         (make-RaResult st (RA-ERR-BAD-STATE) nil))
+        (t
+         (let ((gen (fx+ (recoveryauthstate-recovery-gen st) 1))
+               (st1 (after-recovery st (RA-SESSION-PIN) nil nil (recoveryauthstate-last-ms st) 0 t)))
+           (make-RaResult (bump
+                            (recoveryauthstate-with-recovery-gen
+                              (recoveryauthstate-with-recovery-digest
+                                (recoveryauthstate-with-recovery-salt st1 salt) (recovery-hash salt code)) gen))
+                          (RA-OK) nil))))))
+
+  ;; Turn auto-wipe on or off. A PIN session has no wrong PINs on its count, so turning it on can't wipe at once.
+  (def ra-set-auto-wipe ((st RecoveryAuthState) (enabled bool)) -> RaResult
+    (let ((gate (change-gate st)))
+      (if (fx= gate (RA-OK))
+        (make-RaResult (bump (recoveryauthstate-with-auto-wipe-enabled st enabled)) gate nil)
+        (make-RaResult st gate nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; What the host may do and show
+  ;; ---------------------------------------------------------------------------
+
+  ;; Say what the host must do now. A corrupt store demands a restore, never a wipe; the wipe stays
+  ;; demanded for as long as the wiped state exists.
+  (def ra-action ((st RecoveryAuthState)) -> i64
+    (cond
+      ((recoveryauthstate-store-corrupt st) (RA-ACTION-RESTORE-REQUIRED))
+      ((recoveryauthstate-wipe-triggered st) (RA-ACTION-WIPE-DATA-AND-KEYS))
+      (t (RA-ACTION-NONE))))
+
+  ;; True when the unlocked phone may be used. While a rotation is owed only the new-PIN screen may be shown.
+  (def ra-home-allowed? ((st RecoveryAuthState)) -> bool
+    (and (not (recoveryauthstate-wipe-triggered st))
+         (not (recoveryauthstate-store-corrupt st))
+         (not (recoveryauthstate-must-rotate-pin st))
+         (not (fx= (recoveryauthstate-session st) (RA-SESSION-LOCKED)))))
+
+  ;; True when notification content may be shown: never in lockdown, on a wiped phone, or while a rotation is owed, and
+  ;; on the lock screen only after a PIN unlock in this boot.
+  (def ra-notifications-allowed? ((st RecoveryAuthState)) -> bool
+    (and (not (recoveryauthstate-wipe-triggered st))
+         (not (recoveryauthstate-store-corrupt st))
+         (not (recoveryauthstate-lockdown st))
+         (not (recoveryauthstate-must-rotate-pin st))
+         (or (recoveryauthstate-first-unlock-done st)
+             (not (fx= (recoveryauthstate-session st) (RA-SESSION-LOCKED))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Durable state: canonical record, checksum, and MAC-authenticated fail-closed restore
+  ;; ---------------------------------------------------------------------------
+
+  ;; Nibble value of a lowercase hex digit, or -1 for any other byte.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Decode hex pairs from index i to the end into acc, or nil on the first invalid digit.
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (acc str)) -> (? str)
+    (if (fx>= i n)
+      acc
+      (let ((hi (hex-val (byte s i))) (lo (hex-val (byte s (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          nil
+          (hex-decode-loop s (fx+ i 2) n (cat acc (bytes-byte (fx+ (fx* hi 16) lo))))))))
+
+  ;; Decode lowercase hex text, or nil for an odd length or a non-hex digit.
+  (def- hex-decode-or-nil ((s str)) -> (? str)
+    (if (fx= (fxand (len s) 1) 1) nil (hex-decode-loop s 0 (len s) "")))
+
+  ;; Accumulate decimal digits of s from index i into acc, or nil on the first non-digit.
+  (def- dec-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57)) (dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) nil))))
+
+  ;; Parse a canonical decimal integer, or nil for any other spelling. The caller bounds the length, so
+  ;; the accumulation cannot overflow.
+  (def- dec-to-int ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte s 0) 45) (let ((v (dec-loop s 1 n 0))) (if (null v) nil (fx- 0 v))))
+        (t (dec-loop s 0 n 0)))))
+
+  ;; Split s into fields on single pipe bytes, in order.
+  (def- split-pipe-loop ((s str) (n i64) (pos i64) (acc (list str))) -> (list str)
+    (let ((j (bytes-find-byte s pos 124)))
+      (if (fx< j 0)
+        (reverse (cons (sub s pos n) acc))
+        (split-pipe-loop s n (fx+ j 1) (cons (sub s pos j) acc)))))
+
+  ;; Split s into fields on single pipe bytes, in order.
+  (def- split-pipe ((s str)) -> (list str) (split-pipe-loop s (len s) 0 nil))
+
+  ;; Index of the last pipe byte in s, or -1 when there is none.
+  (def- last-pipe-loop ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 124) i)
+      (t (last-pipe-loop s (fx- i 1)))))
+
+  ;; Index of the last pipe byte in s, or -1 when there is none.
+  (def- last-pipe ((s str)) -> i64 (last-pipe-loop s (fx- (len s) 1)))
+
+  ;; Conservative state for a corrupt record: locked down, no baseline, at full retry counts, and with no
+  ;; recovery enrollment, at the host floor so the state itself can be persisted again. The wipe latch is
+  ;; never set here; only the auto-wipe threshold sets it.
+  (def ra-fail-closed ((min-gen i64)) -> RecoveryAuthState
+    (make-RecoveryAuthState (RA-SESSION-LOCKED) nil t nil t t nil 0 0 0 0 (MAX-TOTAL-PIN-FAILS) (MAX-BIOMETRIC-FAILS) (MAX-RECOVERY-FAILS) nil "" "" 0 nil 1 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0 (if (fx< min-gen 0) 0 (if (fx> min-gen (RA-RECORD-GEN-MAX)) (RA-RECORD-GEN-MAX) min-gen)) 1 t))
+
+  ;; Refusal result for a corrupt record, carrying the conservative state so the host fails closed.
+  (def- bad-restore ((min-gen i64)) -> RaRestore (make-RaRestore (ra-fail-closed min-gen) (RA-ERR-BAD-STATE) nil))
+
+  ;; Refusal result for a record that failed its HMAC check or fell below the host floor: the host fails closed too.
+  (def- bad-auth ((min-gen i64)) -> RaRestore (make-RaRestore (ra-fail-closed min-gen) (RA-ERR-BAD-AUTH) nil))
+
+  ;; "1" for true and "0" for false, for the canonical record.
+  (def- bit ((b bool)) -> str (if b "1" "0"))
+
+  ;; Canonical durable body without the checksum, salt as hex so any salt bytes survive the record.
+  (def- encode-body ((st RecoveryAuthState)) -> str
+    (let ((hex (cr/hex-encode (recoveryauthstate-recovery-salt st))))
+      (cat "OS-RA-V1|" (str (recoveryauthstate-session st)) "|" (bit (recoveryauthstate-first-unlock-done st))
+           "|" (bit (recoveryauthstate-lockdown st)) "|" (bit (recoveryauthstate-must-rotate-pin st))
+           "|" (bit (recoveryauthstate-clock-suspect st)) "|" (bit (recoveryauthstate-auto-wipe-enabled st))
+           "|" (bit (recoveryauthstate-wipe-triggered st)) "|" (str (recoveryauthstate-last-ms st))
+           "|" (str (recoveryauthstate-last-pin-unlock-ms st)) "|" (str (recoveryauthstate-pin-until-ms st))
+           "|" (str (recoveryauthstate-recovery-until-ms st)) "|" (str (recoveryauthstate-total-pin-fails st))
+           "|" (str (recoveryauthstate-biometric-fails st)) "|" (str (recoveryauthstate-recovery-fails st))
+           "|" (bit (recoveryauthstate-recovery-live st)) "|" (str (recoveryauthstate-recovery-gen st))
+           "|" (bit (recoveryauthstate-baseline-established st)) "|" (str (recoveryauthstate-rollback-count st))
+           "|" (str (len hex)) "|" hex "|" (recoveryauthstate-recovery-digest st)
+           "|" (str (recoveryauthstate-record-gen st)) "|" (bit (recoveryauthstate-store-corrupt st)))))
+
+  ;; HMAC-SHA256 over the body and its checksum, under a host-held store key, as hex.
+  (def- record-mac ((key str) (body str) (chk str)) -> str
+    (cr/hmac-sha256-hex key (cat "OS-RA-MAC-V1|" (str (len body)) ":" body "|" chk)))
+
+  ;; True when key is a usable store key: 16 to 256 bytes, as for every store root key.
+  (def- key-ok? ((key str)) -> bool (and (fx>= (len key) (STORE-KEY-MIN)) (fx<= (len key) (STORE-KEY-MAX))))
+
+  ;; Encode st as the canonical durable envelope: body, SHA-256 checksum, and HMAC. The host must persist
+  ;; the envelope under a record generation floor that never lowers, before acting on st. A key outside
+  ;; 16 to 256 bytes encodes to the empty string, which decodes to nothing.
+  (def ra-encode ((st RecoveryAuthState) (key str)) -> str
+    (if (not (key-ok? key))
+      ""
+      (let* ((b (encode-body st)) (chk (cr/sha256-hex b)))
+        (cat b "|" chk "|" (record-mac key b chk)))))
+
+  ;; The integer that v is the usual text of, or -1. Printing it again shows that no other spelling passes.
+  ;; Fields longer than 18 digits are refused without parsing, so no field can overflow the fixnum.
+  (def- int-field ((xs (list str)) (i i64)) -> i64
+    (if (fx> (len (at xs i)) 18) -1
+      (let ((v (dec-to-int (at xs i))))
+        (if (or (null v) (not (equal (str v) (at xs i)))) -1 v))))
+
+  ;; 0 for "0", 1 for "1", and -1 for anything else.
+  (def- bit-field ((xs (list str)) (i i64)) -> i64
+    (cond ((equal (at xs i) "0") 0) ((equal (at xs i) "1") 1) (t -1)))
+
+  ;; True when every byte of v is a lowercase hex digit.
+  (def- lower-hex-loop ((v str) (i i64)) -> bool
+    (or (fx>= i (len v))
+        (and (let ((b (byte v i))) (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+             (lower-hex-loop v (fx+ i 1)))))
+
+  ;; True for a digest field: empty, or 64 lowercase hex digits.
+  (def- digest-ok? ((d str)) -> bool
+    (or (equal d "") (and (fx= (len d) 64) (lower-hex-loop d 0))))
+
+  ;; True when every decoded range and consistency check passes for these parsed fields.
+  (def- fields-ok? ((ses i64) (first i64) (lock i64) (rot i64) (sus i64) (awi i64) (wipe i64)
+                    (last i64) (pin-un i64) (pun i64) (run i64) (tp i64) (bf i64) (rf i64)
+                    (live i64) (gen i64) (base i64) (rb i64) (hl i64) (salt str) (dig str)
+                    (recgen i64) (corr i64)) -> bool
+    (and (fx>= ses 0)
+      (fx<= ses 3)
+      (fx>= first 0)
+      (fx<= first 1)
+      (fx>= lock 0)
+      (fx<= lock 1)
+      (fx>= rot 0)
+      (fx<= rot 1)
+      (fx>= sus 0)
+      (fx<= sus 1)
+      (fx>= awi 0)
+      (fx<= awi 1)
+      (fx>= wipe 0)
+      (fx<= wipe 1)
+      (fx>= live 0)
+      (fx<= live 1)
+      (fx>= base 0)
+      (fx<= base 1)
+      (fx>= last -1)
+      (fx<= last (RA-MAX-TS-MS))
+      (fx>= pin-un 0)
+      (fx<= pin-un last)
+      (fx<= pin-un (RA-MAX-TS-MS))
+      (fx>= pun 0)
+      (fx<= pun (fx+ last 600000))
+      (fx>= run 0)
+      (fx<= run (fx+ last 3600000))
+      (fx>= tp 0)
+      (fx<= tp (RA-RECORD-GEN-MAX))
+      (fx>= bf 0)
+      (fx<= bf (MAX-BIOMETRIC-FAILS))
+      (fx>= rf 0)
+      (fx<= rf (MAX-RECOVERY-FAILS))
+      (fx>= gen 0)
+      (fx<= gen (RA-RECORD-GEN-MAX))
+      (fx>= rb 0)
+      (fx<= rb (RA-RECORD-GEN-MAX))
+      (fx>= recgen 0)
+      (fx<= recgen (RA-RECORD-GEN-MAX))
+      (fx= (len salt) (fx/ hl 2))
+      (fx= (fxand hl 1) 0)
+      (fx>= hl 0)
+      (fx<= hl 256)
+      (or (fx= hl 0) (and (fx>= hl 32) (fx<= hl 256)))
+      (digest-ok? dig)
+      (fx>= corr 0)
+      (fx<= corr 1)
+      (or (fx= wipe 0) (and (equal dig "") (equal salt "") (fx= live 0) (fx= ses 0)))
+      (or (fx= corr 0) (fx= wipe 0))
+      (or (fx= corr 1) (not (and (fx= awi 1) (fx>= tp (MAX-TOTAL-PIN-FAILS)))) (fx= wipe 1))
+      (or (fx= wipe 0) (and (fx= awi 1) (fx>= tp (MAX-TOTAL-PIN-FAILS))))
+      (or (fx= corr 0) (fx= lock 1))
+      (or (not (equal dig "")) (equal salt ""))
+      (or (equal dig "") (and (fx>= (len salt) (RECOVERY-TEXT-MIN)) (fx<= (len salt) (RECOVERY-TEXT-MAX)) (fx>= gen 1)))
+      (or (fx= live 0) (not (equal dig "")))
+      (or (not (or (fx= ses 1) (fx= ses 2))) (fx= first 1))))
+
+  ;; Build the restored state from validated fields, in canonical field order. The stored session, the
+  ;; stored first PIN unlock, the stored clock baseline, and any stored pending unlock are never revived:
+  ;; the restore is always locked, needs a fresh PIN unlock before biometrics, and is baseline-less, and
+  ;; carries no attempt. The next attempt id follows the stored generation, so ids never repeat.
+  (def- fields-state ((ses i64) (first i64) (lock i64) (rot i64) (sus i64) (awi i64) (wipe i64)
+                      (last i64) (pin-un i64) (pun i64) (run i64) (tp i64) (bf i64) (rf i64)
+                      (live i64) (gen i64) (base i64) (rb i64) (salt str) (dig str) (recgen i64) (corr i64)) -> RecoveryAuthState
+    (make-RecoveryAuthState (RA-SESSION-LOCKED) nil (fx= lock 1) (fx= rot 1) (fx= sus 1) (fx= awi 1) (fx= wipe 1)
+      last last pun run tp bf rf (fx= live 1) salt dig gen nil rb 0 0 0 0 (RA-SESSION-LOCKED) 0 0 0
+      recgen (fx+ recgen 1) (fx= corr 1)))
+
+  ;; Validate and restore the body whose checksum and MAC already passed.
+  (def- decode-body ((body str) (min-gen i64)) -> RaRestore
+    (let ((xs (split-pipe body)))
+      (if (or (not (fx= (len xs) 24)) (not (equal (at xs 0) "OS-RA-V1")))
+        (bad-restore min-gen)
+        (decode-fields xs min-gen))))
+
+  ;; Parse the fields of a version-checked body and restore only when every check passes.
+  (def- decode-fields ((xs (list str)) (min-gen i64)) -> RaRestore
+    (let ((ses (int-field xs 1))
+          (first (bit-field xs 2))
+          (lock (bit-field xs 3))
+          (rot (bit-field xs 4))
+          (sus (bit-field xs 5))
+          (awi (bit-field xs 6))
+          (wipe (bit-field xs 7))
+          (last (int-field xs 8))
+          (pin-un (int-field xs 9))
+          (pun (int-field xs 10))
+          (run (int-field xs 11))
+          (tp (int-field xs 12))
+          (bf (int-field xs 13))
+          (rf (int-field xs 14))
+          (live (bit-field xs 15))
+          (gen (int-field xs 16))
+          (base (bit-field xs 17))
+          (rb (int-field xs 18))
+          (hl (int-field xs 19))
+          (salt-hex (at xs 20))
+          (dig (at xs 21))
+          (recgen (int-field xs 22))
+          (corr (bit-field xs 23)))
+      (cond
+        ((or (fx< ses 0) (fx< first 0) (fx< lock 0) (fx< rot 0) (fx< sus 0) (fx< awi 0) (fx< wipe 0)
+             (fx< last 0) (fx< pin-un 0) (fx< pun 0) (fx< run 0) (fx< tp 0) (fx< bf 0) (fx< rf 0)
+             (fx< live 0) (fx< gen 0) (fx< base 0) (fx< rb 0) (fx< hl 0) (fx< recgen 0) (fx< corr 0)
+             (not (fx= (len salt-hex) hl)) (not (lower-hex-loop salt-hex 0)))
+         (bad-restore min-gen))
+        ((fx< recgen min-gen) (bad-auth min-gen))
+        (t
+         (decode-salt ses first lock rot sus awi wipe last pin-un pun run tp bf rf live gen base rb hl salt-hex dig recgen corr min-gen)))))
+
+  ;; Decode the salt hex and restore only when the full field set is valid.
+  (def- decode-salt ((ses i64) (first i64) (lock i64) (rot i64) (sus i64) (awi i64) (wipe i64)
+                     (last i64) (pin-un i64) (pun i64) (run i64) (tp i64) (bf i64) (rf i64)
+                     (live i64) (gen i64) (base i64) (rb i64) (hl i64) (salt-hex str) (dig str) (recgen i64) (corr i64) (min-gen i64)) -> RaRestore
+    (let ((salt (hex-decode-or-nil salt-hex)))
+      (if (or (null salt) (not (fields-ok? ses first lock rot sus awi wipe last pin-un pun run tp bf rf live gen base rb
+                                           hl salt dig recgen corr)))
+        (bad-restore min-gen)
+        (make-RaRestore (fields-state ses first lock rot sus awi wipe last pin-un pun run tp bf rf live gen base rb salt dig recgen corr)
+                        (RA-OK) t))))
+
+  ;; Decode the durable envelope. Anything corrupt, truncated, or out of range returns RA-ERR-BAD-STATE
+  ;; with the fail-closed state at the floor. An HMAC failure or a record below the host floor returns
+  ;; RA-ERR-BAD-AUTH with the same fail-closed state; only a fully valid record is restored as stored.
+  (def ra-decode ((env str) (key str) (min-gen i64)) -> RaRestore
+    (cond
+      ((or (fx< min-gen 0) (fx> min-gen (RA-RECORD-GEN-MAX)))
+       (bad-auth (if (fx< min-gen 0) 0 (RA-RECORD-GEN-MAX))))
+      ((or (fx< (len env) 32) (fx> (len env) 8192))
+       (bad-restore min-gen))
+      ((not (key-ok? key))
+       (bad-auth min-gen))
+      (t
+       (let ((cut (last-pipe env)))
+         (if (fx< cut 0)
+           (bad-restore min-gen)
+           (let* ((rest (sub env 0 cut))
+                  (mac (sub env (fx+ cut 1) (len env)))
+                  (cut1 (last-pipe rest)))
+             (if (fx< cut1 0)
+               (bad-restore min-gen)
+               (let* ((body (sub rest 0 cut1))
+                      (chk (sub rest (fx+ cut1 1) (len rest))))
+                 (cond
+                   ((or (not (fx= (len chk) 64)) (not (fx= (len mac) 64)))
+                    (bad-restore min-gen))
+                   ((not (ct/ct-eq (cr/sha256-hex body) chk))
+                    (bad-restore min-gen))
+                   ((not (ct/ct-eq (record-mac key body chk) mac)) (bad-auth min-gen))
+                   (t (decode-body body min-gen))))))))))))
