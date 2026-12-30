@@ -130,7 +130,10 @@
       (cond
         ((fx= enc 0)
          (cond ((fx= ty 6)
-                (if (fx> k (fxshr room 2)) (r/Err "parquet: truncated PLAIN byte array")
+                (if (or (fx> k (fxshr room 2))
+                        (and (fx< k n) (fx>= n 16384) (fx< room (fxshl n 1))
+                             (not (by/plain-ok-k? (p/page-buf pg) (p/page-val-start pg) (p/page-val-end pg) k))))
+                  (r/Err "parquet: truncated PLAIN byte array")
                   (r/Ok (make-prep pg k none -1))))
                ((fx> (if (fx= ty 0) (fxshr (fx+ k 7) 3) (fx* k tw)) room) (r/Err "parquet: truncated PLAIN values"))
                (t (r/Ok (make-prep pg k none -1)))))
@@ -647,7 +650,7 @@
              (base (p/page-base pg)) (n (p/page-n pg)) (k (prep-present pr)) (dense (fx= k n)) (enc (p/page-enc pg))
              (tw (type-width ty wd)))
         (match (cond
-                 ((and (fx= enc 0) (fx= ty 6)) (by/plain-seg s q e base n defs mx dense))
+                 ((and (fx= enc 0) (fx= ty 6)) (by/plain-seg-checked s q e base n defs mx dense))
                  ((fx= enc 0) (r/Ok (by/fixed-seg s q tw base n defs mx dense)))
                  ((or (fx= enc 2) (fx= enc 8))
                   (if (null dict) (r/Err "parquet: dictionary page missing")

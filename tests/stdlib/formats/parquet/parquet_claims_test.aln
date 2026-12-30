@@ -175,6 +175,45 @@
          (f (craft (schema 6 1 nil) 6 (list n) (list (make-cchunk n 0 (page-v1 n 0 (cat def (bytes-u32 9999))) 0)))))
     (read-err-is? f "parquet: truncated PLAIN byte array")))
 
+;; Wide hybrid stream: large valid RLE run of zeros followed by one invalid bit-packed group at width >= 8.
+(def- wide-rle-bad-stream ((n i64) (wd i64)) -> str
+  (cat (w/uvar (fx* 2 (fx- n 8))) (rep (bytes-byte 0) (fxshr (fx+ wd 7) 3))
+       (w/uvar 3) (rep (bytes-byte 255) wd)))
+
+(def- wide-hybrid-one-ok? ((wd i64)) -> bool
+  (let* ((n 2000000)
+         (s (wide-rle-bad-stream n wd)))
+    (and (not (b/hybrid-scan-ok? s 0 (len s) wd 0 n))
+         (match (b/hybrid s 0 (len s) wd 0 n)
+           ((r/Err e) (equal e "parquet: malformed RLE/bit-packed data"))
+           (_ nil)))))
+
+;; Exported wide hybrid streams (widths 8, 12, 32) plus one-group width-8 probe.
+(def- wide-hybrid-claim-ok? () -> bool
+  (let ((probe (cat (w/uvar 3) (bytes-byte 1) (rep (bytes-byte 0) 7))))
+    (and (not (b/hybrid-scan-ok? probe 0 (len probe) 8 0 8))
+         (wide-hybrid-one-ok? 8)
+         (wide-hybrid-one-ok? 12)
+         (wide-hybrid-one-ok? 32))))
+
+;; Dense dictionary file with 1-entry dictionary, width 8, large RLE run + one bad bit-packed group.
+(def- wide-dict-dense-ok? () -> bool
+  (let* ((n 2000000)
+         (dict (dict-page 1 (bytes-u64 10)))
+         (idx (cat (bytes-byte 8) (wide-rle-bad-stream n 8)))
+         (f (craft (schema 2 0 nil) 2 (list n) (list (make-cchunk n 0 (cat dict (page-v1 n 8 idx)) (len dict))))))
+    (read-err-is? f "parquet: invalid dictionary indices")))
+
+;; Nullable dictionary file (1 null + 300k present) with 1-entry dictionary, width 12, RLE + one bad group.
+(def- wide-dict-nullable-ok? () -> bool
+  (let* ((k 300000) (n (fx+ k 1))
+         (def-s (cat (rle-run 1 0 nil) (rle-run k 1 nil)))
+         (def (cat (bytes-u32 (len def-s)) def-s))
+         (dict (dict-page 1 (bytes-u64 10)))
+         (idx (cat (bytes-byte 12) (wide-rle-bad-stream k 12)))
+         (f (craft (schema 2 1 nil) 2 (list n) (list (make-cchunk n 0 (cat dict (page-v1 n 8 (cat def idx))) (len dict))))))
+    (read-err-is? f "parquet: invalid dictionary indices")))
+
 (def checks-hostile () -> str
   (cond ((not (level-claim-ok?)) "FAIL: level claim")
         ((not (dict-claim-ok?)) "FAIL: dict claim")
@@ -186,6 +225,9 @@
         ((not (nullable-dict-claim-ok?)) "FAIL: nullable dict claim")
         ((not (nullable-ba-empty-ok?)) "FAIL: nullable ba empty")
         ((not (nullable-ba-badlen-ok?)) "FAIL: nullable ba badlen")
+        ((not (wide-hybrid-claim-ok?)) "FAIL: wide hybrid claim")
+        ((not (wide-dict-dense-ok?)) "FAIL: wide dict dense")
+        ((not (wide-dict-nullable-ok?)) "FAIL: wide dict nullable")
         (t "PARQUET_CLAIMS_HOSTILE_OK")))
 
 ;; Valid constant: 10M equal values from one RLE run.
