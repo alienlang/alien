@@ -100,5 +100,5 @@
                                  "checks, 24 functional checks, 2 live dev-reload sessions, 8 shipped-form and "
                                  "24 planted-leak static checks, 4 real-function and "
                                  "24 real-function planted-leak checks, 2 scan and 2 scan-live "
-                                 "reports (four rows each), and 1 mask-table check"))
+                                 "reports (four rows each), the full 6-by-256 mask table, and 29 scan boundary cases"))
                      0))))))))))

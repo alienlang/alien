@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import web_oidc_token_ct_mods.oidc_ct_common :only (verdict))
-  (import web_oidc_token_ct_mods.oidc_ct_verifier :only (verify-job make-verify-job verify-workers result-of))
+  (import web_oidc_token_ct_mods.oidc_ct_verifier :only (make-verify-job verify-workers result-of))
   (import web_oidc_token_ct_mods.oidc_ct_source_forms :only (swap-once form-of only-form))
   (import web_oidc_token_ct_mods.oidc_ct_branch_report :only (lines-of))
   (import web_oidc_token_ct_mods.oidc_ct_scan_parser :only (scan-problem))
