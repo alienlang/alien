@@ -16,7 +16,7 @@
 ;;; There is no way to leave the claim out. `self-test` and `hijack-error` send forged proofs, which Lean accepts with
 ;;; exit status 0, through the same path. `held` of refute/clean_proof.aln tries every row on clean code.
 ;;;
-;;; Callers of `write-case`: the MP4, MySQL, RESP, typed pilot, serving and launch gates, and verify_mutants.aln for
+;;; Callers of `write-case`: the MySQL, RESP, typed pilot, serving and launch gates, and verify_mutants.aln for
 ;;; equations of a table. refute/lean_claims.aln, for the checked codecs, codec, f32 and Zstd, builds its claims in the same
 ;;; way and calls `write-checked`, which runs the same audit. So does tests/alien_s/lean_mutant_gate.aln, for the vault,
 ;;; Alien-S, interlock, browser, privacy and voice allocation gates: it checks its text itself, writes the module of the

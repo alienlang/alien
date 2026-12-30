@@ -1,140 +1,287 @@
-;;; Kernel counterexamples for the MP4 production mutants. They only specialize the claim, which lean_replay.aln takes
-;;; from the theorem itself, and never infer a kill from the failure of a private helper.
+;;; Counterexamples of the mp4 fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format. A script stands only where a term
+;;; cannot say the step: it takes the forward half of an equivalence, or it names the chosen witness inputs of
+;;; M90 to M100, whose rewrite is written out here instead of cut out of the proof file at run time.
 (module mp4_refute
-  (import lean_replay :as lr)
-  (import str :as s)
-  (export case-for)
+  (export cases)
 
-  ;; Project the indicated conjunct of a specialized theorem, counting from one.
-  (def- part ((args str) (k i64)) -> str
-    (cat "(h " args ")" (s/repeat ".2" (fx- k 1)) ".1"))
+  ;; Flags, metadata, short metadata, errors and argument guards.
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "M01_flag_req_ftyp_const"
+       "(h [] 0 0 0 0 0 0 0 0 0).1")
+     (list "M02_flag_req_moov_const"
+       "(h [] 0 0 0 0 0 0 0 0 0).2.1")
+     (list "M03_flag_req_faststart_const"
+       "(h [] 0 0 0 0 0 0 0 0 0).2.2.2.2.1")
+     (list "M04_flag_req_isom_const"
+       "(h [] 0 0 0 0 0 0 0 0 0).2.2.2.2.2.1")
+     (list "M05_flags_valid_max64"
+       "(h [] 0 0 0 0 0 0 0 64 0).2.2.2.2.2.2.1")
+     (list "M06_flags_valid_min_neg1"
+       "(h [] 0 0 0 0 0 0 0 (-1) 0).2.2.2.2.2.2.1")
+     (list "M07_check_span_pos_neg1"
+       "(h [] 0 (-1) 0 0 0 0 0 0 0).2.2.2.2.2.2.2.2.1")
+     (list "M08_ascii_min_31"
+       "h [] 31 0")
+     (list "M09_ascii_max_127"
+       "h [] 127 0")
+     (list "M10_fourcc_drop_b2"
+       "h [32,32,0,32] 0 0")
+     (list "M11_fourcc_drop_b3"
+       "h [32,32,32,0] 0 0")
+     (list "M12_meta_new_len9"
+       "(h [] 2 0 0 0 0 0 0 0 0 0 0).1")
+     (list "M13_meta_rc_short9"
+       "((h (List.replicate 9 0) 2 0 0 0 0 0 0 0 0 0 0).2.2.1!).1")
+     (list "M14_meta_fail_slot1_0"
+       "((h (List.replicate 10 0) 2 0 0 0 0 0 0 0 0 0 0).2.2.2.2!).2.2.1 1!!")
+     (list "M15_meta_write_len11"
+       "((h (List.replicate 10 0) 2 0 0 0 0 0 0 0 0 0 0).2.2.2.2!).1")
+     (list "M16_short_meta_skip0"
+       "(h [] [7] 0 0 0 1 1).2.1 0!!")
+     (list "M17_short_meta_val0"
+       "(h [] [7] 0 0 0 1 1).2.1 0!!")
+     (list "M18_validate_short_len9"
+       "(h [] (List.replicate 9 7) 0 0 0 1 1).2.2")
+     (list "M19_err_msg_ok_typo"
+       "(h 0).1")
+     (list "M20_err_msg_neg1_ok"
+       "(h 0).2.2.2.2.2.2.2 (-1)!!")
+     (list "M21_err_msg_neg12_empty"
+       "(h 0).2.2.2.2.2.2.2 (-12)!!")
+     (list "M22_max_boxes_min0"
+       "(h [] [] 0 0 0 0 1).2.1")
+     (list "M23_max_boxes_65537"
+       "(h [] [] 0 0 0 65537 1).2.1")
+     (list "M24_avail_off_plus_len_X2"
+       (cat "(h "
+            "[1,0,0,0,60,109,111,111,118,0,0,0,52,116,114,97,107,0,0,0,44,109,100,105,97,0,0,0,36,109,105,110,102,0,0,0,28,115,116,98,108,0,0,0,20,115,116,99,111,0,0,0,0,0,0,0,1,0,0,0,60] "
+            "(List.replicate 10 0) 1 60 0 16 8).2.2.1!!!!!!!!!!!"))
+     (list "M25_valid_p_gt0"
+       "(h [] [] 0 0 0 1 1).2.2.2")))
 
-  ;; A nonzero slice offset separates the chunk index bound (slice length) from the absolute end.
-  (def- offset-args () -> str
-    (cat "[1,0,0,0,60,109,111,111,118,0,0,0,52,116,114,97,107,0,0,0,44,109,100,105,97,"
-         "0,0,0,36,109,105,110,102,0,0,0,28,115,116,98,108,0,0,0,20,115,116,99,111,"
-         "0,0,0,0,0,0,0,1,0,0,0,60] (List.replicate 10 0) 1 60 0 16 8"))
+  ;; Box framing, largesize, size zero, uuid, brands and the first leaf boxes.
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "M26_hdr_rem_lt8_nested_err"
+       "(h [] 0 7 0 0 false).1")
+     (list "M27_hdr_top_trail_err"
+       "(h [] 0 7 1 0 true).2.1")
+     (list "M28_hdr_bad_4cc_err"
+       "(h [] 0 8 0 0 false).2.2.2.1")
+     (list "M29_hdr_sz32_min7"
+       "(h [0,0,0,7,32,32,32,32] 0 8 0 0 false).2.2.2.2.1! rfl")
+     (list "M30_hdr_sz32_err_neg2"
+       "(h [0,0,0,7,32,32,32,32] 0 8 0 0 false).2.2.2.2.1! rfl")
+     (list "M31_hdr_rem_lt7"
+       "(h [] 0 7 0 0 false).1")
+     (list "M32_lsz_rem_lt15"
+       "(h [0,0,0,1,32,32,32,32] 0 15 0 0 false).1")
+     (list "M33_lsz_hi_err_neg2"
+       "(h [0,0,0,1,32,32,32,32,16] 0 16 0 0 false).2.1")
+     (list "M34_lsz_min15"
+       "(h [0,0,0,1,32,32,32,32,0,0,0,0,0,0,0,15] 0 16 0 0 false).2.2.1! rfl rfl!")
+     (list "M35_lsz_err_neg2"
+       "(h [0,0,0,1,32,32,32,32] 0 16 0 0 false).2.2.1! rfl rfl!")
+     (list "M36_hdr_flags_lsz_0"
+       "(h [0,0,0,1] 0 0 0 0 false).2.2.2.2.2.1")
+     (list "M37_hdr_flags_sz0_0"
+       "(h [] 0 0 0 0 false).2.2.2.2.2.2.1")
+     (list "M38_sz0_nested_err"
+       "(h [0,0,0,0,32,32,32,32] 0 8 0 0 false).1")
+     (list "M39_sz0_forbid_err"
+       "(h [0,0,0,0,32,32,32,32] 0 8 0 8 true).2.1")
+     (list "M40_lsz_uuid_forbid_err"
+       "(h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,32] 0 32 0 4 true).2.2.2.2! rfl rfl rfl!")
+     (list "M41_lsz_uuid_lt31"
+       "(h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,31] 0 31 0 0 true).2.2.2.2! rfl rfl rfl!")
+     (list "M42_std_uuid_lt23"
+       "(h [0,0,0,23,117,117,105,100] 0 23 0 0 true).2.2.2.1! rfl rfl")
+     (list "M43_std_uuid_forbid_err"
+       "(h [0,0,0,24,117,117,105,100] 0 24 0 4 true).2.2.2.1! rfl rfl")
+     (list "M44_ftyp_dup_allow"
+       "(h [] 0 8 true false).1")
+     (list "M45_ftyp_plen_err_neg3"
+       "(h [] 0 0 false false).2.1")
+     (list "M46_ftyp_req_isom_drop"
+       "((h [32,32,32,32] 0 8 false true).2.2.2.2 rfl! rfl rfl).1"
+       (cat "  have k := (k.mp (by decide +kernel)).2 rfl\n"
+            "  have ex := k.resolve_left (by decide)\n"
+            "  apply ex.elim\n"
+            "  intro n hn\n"
+            "  have k := Nat.lt_of_le_of_lt (Nat.zero_le n) hn.1\n"
+            "  revert k\n"
+            "  decide +kernel\n"))
+     (list "M47_ftyp_compat_brand_allow"
+       "((h [32,32,32,32] 0 12 false false).2.2.2.2 rfl! rfl rfl).1"
+       "  have k := (k.mp (by decide +kernel)).1 0 (by decide)\n  revert k\n  decide +kernel\n")
+     (list "M48_mvhd_v0_plen99"
+       "h (List.replicate 12 0 ++ [1]) 0 99")
+     (list "M49_mvhd_v0_ts0_allow"
+       "h [] 0 100")
+     (list "M50_mdhd_v0_plen23"
+       "h (List.replicate 12 0 ++ [1]) 0 23")))
 
-  ;; Flags, metadata post-state, argument guards, and exact errors.
-  (def- scalar ((i i64)) -> str
-    (let ((flags "[] 0 0 0 0 0 0 0 0 0") (slots " 2 0 0 0 0 0 0 0 0 0 0"))
-      (case i
-        (1 (part flags 1)) (2 (part flags 2)) (3 (part flags 5)) (4 (part flags 6))
-        (5 (part "[] 0 0 0 0 0 0 0 64 0" 7)) (6 (part "[] 0 0 0 0 0 0 0 (-1) 0" 7))
-        (7 (part "[] 0 (-1) 0 0 0 0 0 0 0" 9))
-        (8 "h [] 31 0") (9 "h [] 127 0") (10 "h [32,32,0,32] 0 0") (11 "h [32,32,32,0] 0 0")
-        (12 (part (cat "[]" slots) 1))
-        (13 (cat "(" (part (cat "(List.replicate 9 0)" slots) 3) " (by decide)).1"))
-        (14 (cat "((h (List.replicate 10 0)" slots ").2.2.2.2 (by decide)).2.2.1 1 (by decide) (by decide)"))
-        (15 (cat "((h (List.replicate 10 0)" slots ").2.2.2.2 (by decide)).1"))
-        (16 "(h [] [7] 0 0 0 1 1).2.1 0 (by decide) (by decide)")
-        (17 "(h [] [7] 0 0 0 1 1).2.1 0 (by decide) (by decide)")
-        (18 "(h [] (List.replicate 9 7) 0 0 0 1 1).2.2")
-        (19 "(h 0).1") (20 "(h 0).2.2.2.2.2.2.2 (-1) (by decide) (by decide)")
-        (21 "(h 0).2.2.2.2.2.2.2 (-12) (by decide) (by decide)")
-        (22 (part "[] [] 0 0 0 0 1" 2)) (23 (part "[] [] 0 0 0 65537 1" 2))
-        (24 (cat (part (offset-args) 3) (s/repeat " (by decide)" 11)))
-        (25 "(h [] [] 0 0 0 1 1).2.2.2") (else ""))))
+  ;; Leaf boxes, sample tables, chunk offsets, caps and the container scanners.
+  (def- cases-c () -> (list (list str))
+    (list
+     (list "M51_hdlr_bad_4cc_allow"
+       "h [] 0 24")
+     (list "M52_tkhd_v0_plen83"
+       "h [] 0 83")
+     (list "M53_tkhd_v1_plen95"
+       "h [1] 0 95")
+     (list "M54_tbl_v0_plen_err"
+       "(h [] 0 0 0 4 0).1")
+     (list "M55_stsc_entry_guard_drop"
+       "((h [0,0,0,0,0,0,0,1] 0 0 20 0 0).2.2.2.2.2.2.2.2.2.2.1.2!).1"
+       "  have k := (k.mp (by decide +kernel) 0 (by decide)).1\n  revert k\n  decide +kernel\n")
+     (list "M56_ctts_ver_len_drop"
+       "(h [2] 0 0 8 0 0).2.2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "M57_stz2_fsz4_len_drop"
+       "(h [0,0,0,0,0,0,0,4] 0 0 13 0 0).2.2.2.2.2.2.2.2.1")
+     (list "M58_stsz_plen_err"
+       "(h [] 0 0 0 0 0).2.2.2.2.1")
+     (list "M59_stsz_ssz_nz_len_le"
+       "(h [0,0,0,0,0,0,0,1] 0 0 13 0 0).2.2.2.2.2.2.2.1")
+     (list "M60_stsc_stride16"
+       "(h [0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,1,0,0,0,1] 0 0 24 0 0).2.2.2.2.2.2.2.2.2.2.1.1")
+     (list "M61_stts_stride4"
+       "(h [0,0,0,0,0,0,0,1] 0 0 16 0 0).2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "M62_stco_gt_avail"
+       "((h [0,0,0,0,0,0,0,1] 0 12 0).1.2!).1"
+       "  have k := k.mp (by decide +kernel) 0 (by decide)\n  revert k\n  decide +kernel\n")
+     (list "M63_stco_skip_stride8"
+       "((h [0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1] 0 16 1).1.2!).1"
+       "  have k := k.mp (by decide +kernel) 1 (by decide)\n  revert k\n  decide +kernel\n")
+     (list "M64_co64_gt_avail"
+       "((h [0,0,0,0,0,0,0,1] 0 16 0).2.2!).1"
+       "  have k := k.mp (by decide +kernel) 0 (by decide)\n  revert k\n  decide +kernel\n")
+     (list "M65_co64_skip_stride16"
+       "((h ([0,0,0,0,0,0,0,2] ++ List.replicate 15 0 ++ [1]) 0 24 1).2.2!).1"
+       "  have k := k.mp (by decide +kernel) 1 (by decide)\n  revert k\n  decide +kernel\n")
+     (list "M66_bump_box_max_boxes"
+       "(h (List.replicate 10 0) 1 0 0 1 0 0 0 0 0 0).2.2.1")
+     (list "M67_bump_box_max_depth"
+       "(h (List.replicate 10 0) 2 0 1 1 0 0 0 0 0 0).2.2.1")
+     (list "M68_bump_top_max_boxes"
+       "(h (List.replicate 10 0) 1 0 0 1 0 0 0 0 0 0).2.2.2.1")
+     (list "M69_bump_top_err_neg6"
+       "(h (List.replicate 10 0) 1 0 0 1 0 0 0 0 0 0).2.2.2.1")
+     (list "M70_bump_top_idx_no_inc"
+       "(h (List.replicate 10 0) 1 0 1 1 0 0 0 0 0 0).2.2.2.2")
+     (list "M71_req_mvhd_eof_drop"
+       "(h [] (List.replicate 10 0) 0 0 0 1 0 9 8 0 0 false false false).2.2.2.2.2.2.2.1")
+     (list "M72_req_tkhd_mdia_eof_drop"
+       "(h [] (List.replicate 10 0) 0 0 0 1 0 9 8 0 0 false false false).2.2.2.2.2.2.2.1")
+     (list "M73_dup_stbl_tbl_drop"
+       "(h [0,0,0,8,115,116,99,111] (List.replicate 10 0) 0 8 8 1 0 9 8 1 0 false false false).2.2.1")
+     (list "M74_seen_mvhd_prop_X3"
+       (cat "((h [0,0,0,108,109,118,104,100,0,0,0,0,0,0,0,0,0,0,0,0,1] (List.replicate 10 0) 0 108 "
+            "108 1 0 9 8 0 0 false false false).2.2.2.2.2.2.2.2.1 1!!).1"))
+     (list "M75_seen_tkhd_prop_X4"
+       (cat "((h [0,0,0,92,116,107,104,100] (List.replicate 10 0) 0 92 92 1 0 9 8 0 0 false true "
+            "false).2.2.2.2.2.2.2.2.1 1!!).2"))))
 
-  ;; Framing boundaries and brand decisions, including a missing compatible brand at index zero.
-  (def- headers ((i i64)) -> str
-    (case i
-      (26 "h [] 0 7 0 0 false") (27 "h [] 0 7 1 0 true") (28 "h [] 0 8 0 0 false")
-      (29 "h [0,0,0,7,32,32,32,32] 0 8 0 0 false") (30 "h [0,0,0,7,32,32,32,32] 0 8 0 0 false")
-      (31 "h [] 0 7 0 0 false") (32 "h [0,0,0,1,32,32,32,32] 0 15 0 0 false")
-      (33 "h [0,0,0,1,32,32,32,32,16] 0 16 0 0 false")
-      (34 "h [0,0,0,1,32,32,32,32,0,0,0,0,0,0,0,15] 0 16 0 0 false")
-      (35 "h [0,0,0,1,32,32,32,32] 0 16 0 0 false") (36 "h [0,0,0,1] 0 0 0 0 false")
-      (37 "h [] 0 0 0 0 false") (38 "h [0,0,0,0,32,32,32,32] 0 8 0 0 false")
-      (39 "h [0,0,0,0,32,32,32,32] 0 8 0 8 true")
-      (40 "h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,32] 0 32 0 4 true")
-      (41 "h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,31] 0 31 0 0 true")
-      (42 "h [0,0,0,23,117,117,105,100] 0 23 0 0 true")
-      (43 "h [0,0,0,24,117,117,105,100] 0 24 0 4 true")
-      (44 "(h [] 0 8 true false).1") (45 "(h [] 0 0 false false).2.1")
-      (46 (cat "(((h [32,32,32,32] 0 8 false true).2.2.2.2 rfl (by decide) rfl rfl).1.mp (by decide +kernel)).2 rfl"
-               "\n  have ex := k.resolve_left (by decide)\n  apply ex.elim\n  intro n hn\n"
-               "  have k := Nat.lt_of_le_of_lt (Nat.zero_le n) hn.1"))
-      (47 (cat "(((h [32,32,32,32] 0 12 false false).2.2.2.2 rfl (by decide) rfl rfl).1.mp"
-               " (by decide +kernel)).1 0 (by decide)"))
-      (48 "h (List.replicate 12 0 ++ [1]) 0 99") (49 "h [] 0 100")
-      (50 "h (List.replicate 12 0 ++ [1]) 0 23") (51 "h [] 0 24") (52 "h [] 0 83") (53 "h [1] 0 95")
-      (else "")))
+  ;; The top loop, the minimal encoder and the five concrete witnesses.
+  (def- cases-d () -> (list (list str))
+    (list
+     (list "M76_faststart_mdat_drop"
+       "(h [0,0,0,8,109,100,97,116] (List.replicate 10 0) 0 8 8 16 9 8 0).2.2.2.1")
+     (list "M77_eof_req_ftyp_isom_err"
+       "(h [] (List.replicate 10 0) 0 0 0 1 9 8 0).2.2.2.2.1")
+     (list "M78_eof_req_moov_err"
+       "(h [] (List.replicate 10 0) 0 0 0 2 9 8 0).2.2.2.2.1")
+     (list "M79_eof_end_off_sub1"
+       "(h [] (List.replicate 10 0) 0 0 0 0 9 8 0).2.2.2.2.1")
+     (list "M80_enc_size_max_plus1"
+       "(h [] [] 0 4294967288 0 0).1")
+     (list "M81_enc_size_err_neg1"
+       "(h [] [] 0 (-1) 0 0).1")
+     (list "M82_enc_check_cap_151"
+       "(h [] [] 0 0 151 0).2.1")
+     (list "M83_enc_check_wp_neg1"
+       "(h [] [] 0 0 152 (-1)).2.1")
+     (list "M84_enc_into_bad_touch"
+       "(h [] [1] 0 0 0 0).2.2.1")
+     (list "M85_zero_range_shift2"
+       "(h [1,1,1] [] 0 0 0 0 1 1!).2.1 2!!")
+     (list "M86_copy_u8_payload_shift"
+       "(h [1,1] [7] 0 0 0 0 1 1!).2.2.2.1 1!!")
+     (list "M87_enc_payload_skip_X1"
+       "((h [7] (List.replicate 153 0) 0 1 0).2.2 rfl!).1 0!!")
+     (list "M88_enc_next_track_id_0_X5"
+       "((h [] (List.replicate 152 0) 0 0 0).2.2 rfl!).2")
+     (list "M89_enc_mdat_hdr_152"
+       "(h [7] (List.replicate 156 170) 0 1 0).2.1 153!!")
+     (list "M90_enc_ftyp_brand_ison"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_encode_rt_inputs = _ from Classical.choose_spec witness_mp4_encode_rt_inputs_exists]\n"
+            "  decide +kernel\n"))
+     (list "M91_enc_moov_ts_0"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_encode_rt_inputs = _ from Classical.choose_spec witness_mp4_encode_rt_inputs_exists]\n"
+            "  decide +kernel\n"))
+     (list "M92_enc_mdat_type_free"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_encode_rt_inputs = _ from Classical.choose_spec witness_mp4_encode_rt_inputs_exists]\n"
+            "  decide +kernel\n"))
+     (list "M93_minf_stbl_flag_0"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_deep_tree_bytes = _ from Classical.choose_spec witness_mp4_deep_tree_bytes_exists]\n"
+            "  decide +kernel\n"))
+     (list "M94_trak_count_0"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_deep_tree_bytes = _ from Classical.choose_spec witness_mp4_deep_tree_bytes_exists]\n"
+            "  decide +kernel\n"))
+     (list "M95_moof_flag_0"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_v1_ext_bytes = _ from Classical.choose_spec witness_mp4_v1_ext_bytes_exists]\n"
+            "  decide +kernel\n"))
+     (list "M96_hdr_flags_uuid_0"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_v1_ext_bytes = _ from Classical.choose_spec witness_mp4_v1_ext_bytes_exists]\n"
+            "  decide +kernel\n"))
+     (list "M97_flag_bit1_inv"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_neg_1_6 = _ from Classical.choose_spec witness_mp4_neg_1_6_exists]\n"
+            "  decide +kernel\n"))
+     (list "M98_flag_bit2_inv"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_neg_1_6 = _ from Classical.choose_spec witness_mp4_neg_1_6_exists]\n"
+            "  decide +kernel\n"))
+     (list "M99_flag_bit4_inv"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_neg_7_12 = _ from Classical.choose_spec witness_mp4_neg_7_12_exists]\n"
+            "  decide +kernel\n"))
+     (list "M100_tkhd_plen4_err"
+       "h"
+       (cat "  clear h\n"
+            "  revert k\n"
+            "  rw [show witness_mp4_neg_7_12 = _ from Classical.choose_spec witness_mp4_neg_7_12_exists]\n"
+            "  decide +kernel\n"))))
 
-  ;; Select only the failing implication. In particular, do not ask Decidable to eliminate unrelated local lets.
-  (def- framing ((i i64)) -> str
-    (let* ((term (headers i)) (h (cat "(" term ")")))
-      (case i
-        (26 (cat h ".1")) (27 (cat h ".2.1")) (28 (cat h ".2.2.2.1"))
-        (29 (cat h ".2.2.2.2.1 (by decide) rfl")) (30 (cat h ".2.2.2.2.1 (by decide) rfl"))
-        (31 (cat h ".1")) (32 (cat h ".1")) (33 (cat h ".2.1"))
-        (34 (cat h ".2.2.1 (by decide) rfl rfl (by decide)"))
-        (35 (cat h ".2.2.1 (by decide) rfl rfl (by decide)"))
-        (36 (cat h ".2.2.2.2.2.1")) (37 (cat h ".2.2.2.2.2.2.1"))
-        (38 (cat h ".1")) (39 (cat h ".2.1"))
-        (40 (cat h ".2.2.2.2 (by decide) rfl rfl rfl (by decide)"))
-        (41 (cat h ".2.2.2.2 (by decide) rfl rfl rfl (by decide)"))
-        (42 (cat h ".2.2.2.1 (by decide) rfl rfl")) (43 (cat h ".2.2.2.1 (by decide) rfl rfl"))
-        (else term))))
-
-  ;; Instantiate the quantified table laws at a missing, repeated or out-of-bounds entry.
-  (def- tables ((i i64)) -> str
-    (let ((entry "[0,0,0,0,0,0,0,1") (accept " (by decide)).1.mp (by decide +kernel)"))
-      (case i
-        (54 (part "[] 0 0 0 4 0" 1))
-        (55 (cat "((" (part (cat entry "] 0 0 20 0 0") 11) ".2" accept " 0 (by decide)).1"))
-        (56 (part "[2] 0 0 8 0 0" 13)) (57 (part "[0,0,0,0,0,0,0,4] 0 0 13 0 0" 9))
-        (58 (part "[] 0 0 0 0 0" 5)) (59 (part (cat entry "] 0 0 13 0 0") 8))
-        (60 (cat (part (cat entry ",0,0,0,1,0,0,0,1,0,0,0,1] 0 0 24 0 0") 11) ".1"))
-        (61 (part (cat entry "] 0 0 16 0 0") 12))
-        (62 (cat "((h " entry "] 0 12 0).1.2" accept " 0 (by decide)"))
-        (63 (cat "((h [0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1] 0 16 1).1.2" accept " 1 (by decide)"))
-        (64 (cat "((h " entry "] 0 16 0).2.2" accept " 0 (by decide)"))
-        (65 (cat "((h ([0,0,0,0,0,0,0,2] ++ List.replicate 15 0 ++ [1]) 0 24 1).2.2" accept " 1 (by decide)"))
-        (else ""))))
-
-  ;; Distinguish guard failures from success by retaining ten writable metadata slots.
-  (def- tree ((i i64)) -> str
-    (let* ((mt "(List.replicate 10 0)") (empty (cat "[] " mt " 0 0 0 1 0 9 8 0 0 false false false"))
-           (step (cat " " mt " 0 92 92 1 0 9 8 0 0 false true false"))
-           (go " 1 (by decide) (by decide)"))
-      (case i
-        (66 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 3)) (67 (part (cat mt " 2 0 1 1 0 0 0 0 0 0") 3))
-        (68 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 4)) (69 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 4))
-        (70 (cat "(h " mt " 1 0 1 1 0 0 0 0 0 0).2.2.2.2"))
-        (71 (part empty 8)) (72 (part empty 8))
-        (73 (part (cat "[0,0,0,8,115,116,99,111] " mt " 0 8 8 1 0 9 8 1 0 false false false") 3))
-        (74 (cat "(" (part (cat "[0,0,0,108,109,118,104,100,0,0,0,0,0,0,0,0,0,0,0,0,1] " mt
-                                 " 0 108 108 1 0 9 8 0 0 false false false") 9) go ").1"))
-        (75 (cat "(" (part (cat "[0,0,0,92,116,107,104,100]" step) 9) go ").2"))
-        (76 (part (cat "[0,0,0,8,109,100,97,116] " mt " 0 8 8 16 9 8 0") 4))
-        (77 (part (cat "[] " mt " 0 0 0 1 9 8 0") 5)) (78 (part (cat "[] " mt " 0 0 0 2 9 8 0") 5))
-        (79 (part (cat "[] " mt " 0 0 0 0 9 8 0") 5)) (else ""))))
-
-  ;; Size limits, untouched output on error, payload identity and canary preservation.
-  (def- encoder ((i i64)) -> str
-    (case i
-      (80 "(h [] [] 0 4294967288 0 0).1") (81 "(h [] [] 0 (-1) 0 0).1")
-      (82 "(h [] [] 0 0 151 0).2.1") (83 "(h [] [] 0 0 152 (-1)).2.1") (84 "(h [] [1] 0 0 0 0).2.2.1")
-      (85 "(h [1,1,1] [] 0 0 0 0 1 1 (by decide)).2.1 2 (by decide) (by decide)")
-      (86 "(h [1,1] [7] 0 0 0 0 1 1 (by decide)).2.2.2.1 1 (by decide) (by decide)")
-      (87 "((h [7] (List.replicate 153 0) 0 1 0).2.2 rfl (by decide +kernel)).1 0 (by decide) (by decide)")
-      (88 "((h [] (List.replicate 152 0) 0 0 0).2.2 rfl (by decide +kernel)).2")
-      (89 "(h [7] (List.replicate 156 170) 0 1 0).2.1 153 (by decide) (by decide)") (else "")))
-
-  ;; The first line of a witness proof names the lists that its chosen buffers are equal to.
-  (def- choices ((src str) (name str)) -> str
-    (let* ((p (string-find src (cat "\ntheorem " name) 0)) (r (string-find src "\n  rw [show witness_mp4_" p)) (e (string-find src "\n" (fx+ r 1))))
-      (if (or (fx< p 0) (fx< r p) (fx< e r)) "" (sub src r e))))
-
-  ;; The claim that a mutant refutes is the type of the theorem in the proof file `src`. Without a counterexample the row
-  ;; is empty, and `write-case` refuses it.
-  (def case-for ((src str) (name str) (label str)) -> lr/Case
-    (let* ((i (int (sub label 1 (string-find label "_" 0))))
-           (term (cond ((fx<= i 25) (scalar i)) ((fx<= i 53) (framing i)) ((fx<= i 65) (tables i))
-                       ((fx<= i 79) (tree i)) (else (encoder i)))))
-      (lr/make-Case "" "Mp4CheckedProof"
-        (list (lr/make-Row name ""
-                (cond ((fx>= i 90) (cat "  revert h" (choices src name) "\n  decide +kernel"))
-                      ((equal term "") "") (else (cat "  have k := " term "\n  revert k\n  decide +kernel")))))
-        src))))
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str))
+    (append (cases-a) (append (cases-b) (append (cases-c) (cases-d))))))

@@ -272,7 +272,7 @@ That a statement is false for faulty code does not show that it is proved for th
 committed proof file, whichever faults it judges. Its text may hold no `axiom`, `sorry`, native evaluation or option such as
 `debug.skipKernelTC`. A second Lean process has the kernel check each declaration again and refuses a theorem, private or
 public, that rests on anything but the three standard axioms.
-[`clean_proof.aln`](../bench/verify/refute/clean_proof.aln) does the same for the gates of MySQL, RESP, MP4, the typed
+[`clean_proof.aln`](../bench/verify/refute/clean_proof.aln) does the same for the gates of MySQL, RESP, the typed
 pilot, recommendation serving, MXFP4, DCN, DLRM, FlashAttention launch and the databases.
 
 Counterexamples that are checked at the same time share 12 GB. A case that fails within its share runs again with fewer
@@ -288,9 +288,9 @@ PE, Snappy, SQLite and XZ) refuse a public theorem that no fault names.
 
 Nine other checked codecs (Brotli, EBML, MP4, network packets, Ogg, Parquet, PCAP, RTP/RTCP and TIFF) keep their own
 gates, and their kills are semantic: the kernel proves that the committed statement is false for the edited source, on
-one concrete input for each mutant. Eight of them share
+one concrete input for each mutant. All nine share
 [`checked_refute.aln`](../bench/verify/refute/checked_refute.aln), which hands their tables to `lean_claims.aln`. So do the
-codec, f32 and Zstd gates with their public theorems. Each of the eight also makes an edit without an effect, which no
+codec, f32 and Zstd gates with their public theorems. Each of the nine also makes an edit without an effect, which no
 counterexample may refute.
 
 The other gates that refute statements write their own proof steps. They go through
@@ -303,12 +303,10 @@ Lean process then checks the compiled statements and refutations in the kernel a
 `claim -> False`. Each Lean process may use 12 GB. A check that reaches the limit exits like a failed proof, so it counts as
 an infrastructure error. On clean code each of these gates also tries every row, which has to fail there.
 
-- These gates go through `lean_replay.aln`: MP4, MySQL, RESP, typed pilot, recommendation serving, MXFP4, DCN, DLRM and
+- These gates go through `lean_replay.aln`: MySQL, RESP, typed pilot, recommendation serving, MXFP4, DCN, DLRM and
   FlashAttention launch. The gates that use `lean_claims.aln`, and those of vault, Alien-S, interlock, browser, privacy
   and voice allocation, share its audit. All of them take the claim from the theorem in the whole proof file, try every
   counterexample on clean code, and check the whole proof file, with the files of its suite that it imports, as described above.
-- An MP4 fault needs both: the kernel refutes its statement, and Lean rejects the committed proof without running into a
-  limit. Where only a lemma of the proof fails, the runner also needs a listed call whose value the fault changes.
 - The gates of AlienDB, AlienDB Mobile, media, touch, touch kit and game take the statement from a contract file. For each
   edit, Lean has to accept that statement as the type of the theorem in the whole proof file, over the edited extraction.
   So a contract cannot speak of another function than the theorem does. A control of the AlienDB gates tries just that.

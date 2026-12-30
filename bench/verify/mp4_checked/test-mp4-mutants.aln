@@ -14,113 +14,21 @@
 ;;;    - Suite 4: deep depth-6 moov{mvhd, trak{tkhd, mdia{mdhd, hdlr, minf{stbl{...}}}}} + OOB + dup stco/co64
 ;;;    - Suite 5: targeted malformed inputs covering -1..-11, missing mvhd/tkhd/mdia, invalid stsc,
 ;;;      REQUIRE-FASTSTART (16), REQUIRE-ISOM-BRAND (32), and dirty meta hygiene
-;;; 2. Reads bench/verify/mp4_checked/mp4_roots.txt, positive-control checks unmutated
-;;;    Mp4CheckedProof.lean on Lean 4.36.0, indexes all 24 top-level public `theorem` spans
-;;;    in one single-pass O(lines) scan (stopping each span at `#print axioms `), checks
-;;;    catalog hygiene in O(M) via `(map str bool)` (duplicate-ID, duplicate-needle,
-;;;    unique-target == 24, expected-count == 100), injects 100 targeted production faults
-;;;    into temp copies of lib/mp4_checked.aln, re-extracts Mp4CheckedExtracted (--typed),
-;;;    checks result-count == mutant-count across all phases, and requires both proof rejection
-;;;    and an independent kernel refutation of the pinned public statement on every mutant.
+;;; 2. Plants each shipped-source fault, re-extracts it, and requires the kernel to refute the named public theorem
+;;;    for a concrete input from mp4_refute.aln. checked_refute.aln holds the shared runner and its controls: the
+;;;    committed proof checks on clean code, no counterexample works there, a harmless edit survives, and forged
+;;;    refutations are refused. This file also refuses two faults at the same place, which the shared catalog
+;;;    check does not ask for.
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
-(import devtools.mod_path :as mp)
-(import lean_replay :as lr)
-(import refute.clean_proof :as cp)
+(import refute.checked_refute :as ck)
 (import sh :as sh)
-(import str :as s)
 (import mp4_checked :as mc)
-(import mp4_refute :as mr)
-(import verify_mutants :as vm)
+(import mp4_refute :as rf)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(N) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/mp4_checked/mp4_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
-      (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((s str) (i i64)) -> i64
-  (if (fx>= i (len s))
-    i
-    (let ((c (byte s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end s (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans (stopping each span at `#print axioms `).
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Check the whole log, including continuation lines and diagnostics after the first error.
-(def- invalid-log? ((diag str)) -> bool
-  (let ((d (string-downcase diag)))
-    (or (s/contains d "heartbeat") (s/contains d "timeout") (s/contains d "timed out")
-        (s/contains d "recursion") (lr/over-memory? d) (s/contains d "stack overflow")
-        (s/contains d "memory limit") (s/contains d "bad_alloc") (s/contains d "abort")
-        (s/contains d "interrupted") (s/contains d "unknown module") (s/contains d "no such file")
-        (s/contains d "unexpected token") (s/contains d "unexpected identifier")
-        (s/contains d "unknown identifier") (s/contains d "declaration uses"))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (mp/locate "." (cat "lib/" f)) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. 500,000-Iteration Decorrelated Multi-Suite Property Fuzzer
+;; 1. 500,000-Iteration Decorrelated Multi-Suite Property Fuzzer
 ;; ============================================================================
 
 ;; Marsaglia xorshift32 (full period 2^32-1, strictly overflow-free inside 61-bit fixnums).
@@ -641,7 +549,7 @@
                            0))))))))))))))
 
 ;; ============================================================================
-;; 3. Target-Pinned Real-Production Mutant Catalog (100 Mutants / 24 Theorems)
+;; 2. Target-Pinned Real-Production Mutant Catalog (100 Mutants / 24 Theorems)
 ;; ============================================================================
 
 ;; Catalog A: Flags, Span, 4CC, Meta, Short-Meta, Err-Msg & Arg Guards (25 mutants: M01..M25).
@@ -966,101 +874,24 @@
           (append (mp4-mutants-b)
                   (append (mp4-mutants-c) (mp4-mutants-d)))))
 
-(def- expected-mutant-count () -> i64 100)
-(def- expected-theorem-count () -> i64 24)
-
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((ndl (nth 3 (car ms))))
-      (if (not (null (get seen ndl))) (car (car ms)) (find-dup-needle (cdr ms) (put seen ndl t))))))
-
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (uniq (count-unique-targets ms (make-map) 0))
-        (exp-thms (expected-theorem-count))
-        (dup-id (find-dup-id ms (make-map)))
-        (dup-ndl (find-dup-needle ms (make-map)))
-        (miss (find-missing-target ms thm-idx))
-        (bad-w (vm/witness-list-error (lemma-witnesses) ms nil)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] mp4 mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup-id) 0)
-       (progn (print-err (cat "[FAIL] mp4 mutants: duplicate mutant id " dup-id)) nil))
-      ((fx> (len dup-ndl) 0)
-       (progn (print-err (cat "[FAIL] mp4 mutants: duplicate needle in mutant " dup-ndl)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] mp4 mutants: target theorem not public in proof file: " miss)) nil))
-      ((not (fx= uniq exp-thms))
-       (progn (print-err (cat "[FAIL] mp4 mutants: expected " (str exp-thms) " unique theorems, found " (str uniq))) nil))
-      ((fx> (len bad-w) 0) (progn (print-err (cat "[FAIL] mp4 mutants: " bad-w)) nil))
-      (t t))))
-
-;; Mutants that break only a lemma of their target, each with a call and its right value, which the mutant must change. The call
-;; is one of a public function, or reads one element of its result.
-(def- lemma-witnesses () -> (list (list str))
-  (list
-    (list "M17_short_meta_val0" "mp4_checked_mp4_validate_into_typed [] 0 0 0 16 8 [5]" "[-1]")
-    (list "M46_ftyp_req_isom_drop"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 16, 102, 116, 121, 112, 97, 118, 105, 102, 0, 0, 0, 0] 0 16 32 16 8" "-4")
-    (list "M47_ftyp_compat_brand_allow"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 20, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 0] 0 20 0 16 8" "-4")
-    (list "M55_stsc_entry_guard_drop"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 68, 109, 111, 111, 118, 0, 0, 0, 60, 116, 114, 97, 107, 0, 0, 0, 52, 109, 100, 105, 97, 0, 0, 0, 44, 109, 105, 110, 102, 0, 0, 0, 36, 115, 116, 98, 108, 0, 0, 0, 28, 115, 116, 115, 99, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 0 68 0 16 8" "-7")
-    (list "M62_stco_gt_avail"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 60, 109, 111, 111, 118, 0, 0, 0, 52, 116, 114, 97, 107, 0, 0, 0, 44, 109, 100, 105, 97, 0, 0, 0, 36, 109, 105, 110, 102, 0, 0, 0, 28, 115, 116, 98, 108, 0, 0, 0, 20, 115, 116, 99, 111, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60] 0 60 0 16 8" "-10")
-    (list "M63_stco_skip_stride8"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 64, 109, 111, 111, 118, 0, 0, 0, 56, 116, 114, 97, 107, 0, 0, 0, 48, 109, 100, 105, 97, 0, 0, 0, 40, 109, 105, 110, 102, 0, 0, 0, 32, 115, 116, 98, 108, 0, 0, 0, 24, 115, 116, 99, 111, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0] 0 64 0 16 8" "-10")
-    (list "M64_co64_gt_avail"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 64, 109, 111, 111, 118, 0, 0, 0, 56, 116, 114, 97, 107, 0, 0, 0, 48, 109, 100, 105, 97, 0, 0, 0, 40, 109, 105, 110, 102, 0, 0, 0, 32, 115, 116, 98, 108, 0, 0, 0, 24, 99, 111, 54, 52, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 64] 0 64 0 16 8" "-10")
-    (list "M65_co64_skip_stride16"
-      "mp4_checked_mp4_validate_typed [0, 0, 0, 72, 109, 111, 111, 118, 0, 0, 0, 64, 116, 114, 97, 107, 0, 0, 0, 56, 109, 100, 105, 97, 0, 0, 0, 48, 109, 105, 110, 102, 0, 0, 0, 40, 115, 116, 98, 108, 0, 0, 0, 32, 99, 111, 54, 52, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 72, 0, 0, 0, 0, 0, 0, 0, 0] 0 72 0 16 8" "-10")
-    (list "M85_zero_range_shift2"
-      "mp4_checked_get_u8_typed (mp4_checked_mp4_encode_min_into_typed [] 0 0 (List.replicate 154 9) 0) 152" "9")
-    (list "M86_copy_u8_payload_shift" "mp4_checked_get_u8_typed (mp4_checked_mp4_encode_min_typed [7] 0 1) 152" "7")))
-
-;; Every public theorem of the proof file about shipped code needs a fault, and the message names the ones without.
-(def- each-refuted? ((path str) (proof str) (names (list str))) -> bool (!io !fs-ro !try)
-  (let ((why (cp/unrefuted path proof names))) (or (equal why "") (progn (print-err (cat "[FAIL] " why)) nil))))
-(def- targets-of ((ms (list (list str)))) -> (list str) (if (null ms) nil (cons (nth 2 (car ms)) (targets-of (cdr ms)))))
-
 ;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 3. Catalog Hygiene the Shared Runner Does Not Ask For, and Command Line
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
+;; First fault that names another file or changes the same place as an earlier one, or "". The shared runner refuses
+;; the same edit twice, a repeated id, an edit that does not match exactly once, and a public theorem without a fault.
+(def- catalog-defect ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms) ""
+    (let ((m (car ms)))
+      (cond ((not (equal (nth 1 m) "mp4_checked.aln"))
+             (cat "fault " (car m) " does not name mp4_checked.aln"))
+            ((has seen (nth 3 m)) (cat "duplicate needle in mutant " (car m)))
+            (t (catalog-defect (cdr ms) (put seen (nth 3 m) t)))))))
 
 (def- clamp-jobs ((j i64)) -> i64
   (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
 
+;; Jobs from the first `--jobs`, else from MP4_MUTANT_JOBS, else 8, always inside 1..32.
 (def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
   (cond
     ((null args)
@@ -1069,6 +900,12 @@
     ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
     (else (parse-jobs-arg (cdr args)))))
 
+;; The arguments without any `--jobs`, so the shared runner reads only the clamped number that this file appends.
+(def- without-jobs ((args (list str))) -> (list str)
+  (cond ((null args) nil)
+        ((equal (car args) "--jobs") (without-jobs (if (pairp (cdr args)) (cdr (cdr args)) nil)))
+        (t (cons (car args) (without-jobs (cdr args))))))
+
 (def- parse-fuzz-iters-arg ((args (list str))) -> i64
   (cond
     ((null args) 500000)
@@ -1076,253 +913,16 @@
      (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
     (else (parse-fuzz-iters-arg (cdr args)))))
 
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; The counterexample of each fault, by its label.
-(def- cases-of ((proof str) (ms (list (list str)))) -> (list (pair str lr/Case))
-  (if (null ms) nil
-    (cons (cons (car (car ms)) (mr/case-for proof (nth 2 (car ms)) (car (car ms)))) (cases-of proof (cdr ms)))))
-
-;; Compile the preludes and the committed extraction in `base-dir`. Then the source has to give that extraction, every
-;; public theorem has to be proved from the standard axioms, and no counterexample may work on clean code.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str) (roots str) (jobs i64)) -> bool
-    (!io !fs !fs-ro !exec !actors !try)
-  (let* ((lp (cat "LEAN_PATH=" base-dir)) (proof (sh/read-file-or proof-file ""))
-         (ext "bench/verify/mp4_checked/Mp4CheckedExtracted.lean")
-         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
-                                "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
-                                  "bench/verify/AlienTypedPrelude.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "Mp4CheckedExtracted.olean") ext) "")
-               r1))
-         (e0 (if (fx= (at r2 0) 0) "" (cat (at r2 1) (at r2 2))))
-         (e1 (if (equal e0 "") (cp/stale "lib/checked_media_mods/mp4_checked.aln" "Mp4CheckedExtracted" roots ext (sh/path-join base-dir "fresh")) e0))
-         (e2 (if (equal e1 "") (cp/problem lean-bin base-dir (sh/path-join base-dir "proof/Mp4CheckedProof.lean") proof "Mp4CheckedProof") e1))
-         (e3 (if (equal e2 "") (cp/held lean-bin base-dir (sh/path-join base-dir "held") (list "-j1") jobs (cases-of proof (mp4-mutants))) e2)))
-    (if (equal e3 "")
-      (progn (print "[PASS] positive control: the source gives the committed extraction, Mp4CheckedProof.lean is proved from the standard axioms, and no counterexample works on it") t)
-      (progn (print-err (cat "[FAIL] positive control: " e3)) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/mp4_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "mp4_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target ""))
-             (claims (lr/write-case (sh/path-join mdir "Probe.lean")
-                       (mr/case-for (sh/read-file-or "bench/verify/mp4_checked/Mp4CheckedProof.lean" "") (nth 2 m) label))))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420)
-                   (equal claims ""))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file ", or claim refused: "
-                                   claims)) nil)))))))
-
-;; Build isolated production snapshots; a missing or ambiguous edit stops the entire suite.
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean --typed extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "mp4_checked.aln"))
-           (expanded (sh/path-join mdir "Mp4CheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "Mp4CheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "Mp4CheckedExtracted.olean"))
-           (lp (vm/lean-env (cat moln ":" base-dir)))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--no-macro-cache" "--file" entry
-                                     "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "Mp4CheckedExtracted"
-                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-j1" "-R" mdir "-M" "12000" "-DwarningAsError=true" "-o" ext-oln ext-lean)
-                         lp nil 300))
-                   ((fx= phase 4)
-                    (vec label (lr/replay-file lean-bin (list "-j1") (sh/path-join mdir "Probe.lean")) lp nil 300))
-                   (else
-                    (vec label (list lean-bin "-j1" "-M" "12000" "-DwarningAsError=true" proof-file) lp nil 300)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Check probes in order against the same IDs. No proof diagnostic, even a direct one, replaces this step.
-(def- probes-ok? ((ms (list (list str))) (rs (list (tuple str i64 str str i64)))) -> bool !io
-  (cond ((null ms) (null rs)) ((null rs) nil)
-        (else
-         (let* ((r (car rs)) (out (cat (at r 2) "\n" (at r 3))))
-           (if (and (equal (caar ms) (at r 0)) (fx= (at r 1) 0) (not (invalid-log? out))
-                    (vm/check-refute-axioms-ok? out (list (cat "Mp4CheckedProof.refute_" (nth 2 (car ms))))))
-             (probes-ok? (cdr ms) (cdr rs))
-             (progn (print-err (cat "[INVALID] missing kernel refutation for " (caar ms) ": " out)) nil))))))
-
-;; Require a real rejection of the frozen proof in addition to the independent refutation of the public theorem. An error of a
-;; proof does not count when Lean ran into a limit anywhere, and a kill through a lemma needs its witness.
-(def- check-proof-kills-loop ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3))))
-      (bind ((evidence str) (problem str))
-        (vm/judge-mutant lean-bin (sh/path-join dir "base") (sh/path-join dir label) "Mp4CheckedExtracted" proof-file
-                         (vm/make-ThmSpan (car span) -1 (cdr span) -1) target-thm label (at r 1) diag (lemma-witnesses))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not (equal problem ""))
-           (progn (print-err (cat "[FAIL] mutant " label " " problem ". Target " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> kernel refutation, proof rejected)"
-                              (if (s/starts-with evidence "through a lemma") " through a lemma, with a witness" ""))) 0)))
-        (check-proof-kills-loop lean-bin dir proof-file thm-idx (cdr ms) (cdr rs)))))))
-
-(def- check-proof-kills ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop lean-bin dir proof-file thm-idx ms rs)))
-
-;; The clean proof compiles, and the kernel replay refuses forged proofs that Lean itself accepts.
-(def- controls-pass? ((lean-bin str) (base-dir str) (proof-file str) (roots str) (jobs i64)) -> bool
-    (!io !fs !fs-ro !exec !actors !try)
-  (and (build-positive-control lean-bin base-dir proof-file roots jobs)
-       (let ((e (lr/self-test lean-bin base-dir)))
-         (if (equal e "") t (progn (print-err (cat "[FAIL] " e)) nil)))))
-
-;; Execute the five phases in isolation, checking every stage before using its results.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (mp4-mutants))
-         (n-ms (length ms))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (and (validate-mutant-catalog ms thm-idx) (each-refuted? proof-file (sh/read-file-or proof-file "") (targets-of ms))))
-      1
-      (sh/with-temp-dir "mp4-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (controls-pass? lean-bin base-dir proof-file roots jobs)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated Mp4CheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let* ((spec (lambda ((phase i64))
-                                             (build-phase-specs phase dir base-dir alien alien-lean lean-bin
-                                                                roots proof-file ms)))
-                                     (refs (sh/run-parallel jobs (funcall spec 4))))
-                                (if (probes-ok? ms refs)
-                                  (check-proof-kills lean-bin dir proof-file thm-idx ms (sh/run-parallel jobs (funcall spec 3)))
-                                  1)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((and fuzz-only mutants-only) (progn (print-err "[FAIL] --fuzz-only and --mutants-only together leave nothing to run") 2))
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/mp4_checked/mp4_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "Mp4CheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/mp4_checked/Mp4CheckedProof.lean")
-              (ms (mp4-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] mp4 mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] mp4 mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] mp4 mutants: missing Mp4CheckedExtracted in mp4_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] mp4 mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production mp4 mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only] [--only ID,...]`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (fuzz-only (ck/flag? args "--fuzz-only"))
+         (mutants-only (ck/flag? args "--mutants-only")) (defect (catalog-defect (mp4-mutants) (make-map))))
+    (if (and fuzz-only mutants-only)
+      (progn (print-err "[FAIL] --fuzz-only and --mutants-only together leave nothing to run") 2)
+      (let ((fuzz-rc (if mutants-only 0 (run-fuzz-suite (parse-fuzz-iters-arg args)))))
+        (cond ((not (fx= fuzz-rc 0)) fuzz-rc) (fuzz-only 0)
+              ((not (equal defect ""))
+               (progn (print-err (cat "[FAIL] mp4 mutants: " defect)) 1))
+              (t (ck/run-gate (ck/make-Suite "mp4_checked" "Mp4Checked" 24 100 (mp4-mutants) (rf/cases)
+                                             "(def MP4-FLAG-REQUIRE-FTYP-FIRST () -> i64 (+ 0 1))")
+                   (append (without-jobs args) (list "--jobs" (str (parse-jobs-arg args)))))))))))
