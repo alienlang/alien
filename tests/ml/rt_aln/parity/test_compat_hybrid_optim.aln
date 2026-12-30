@@ -618,6 +618,53 @@
     (expect c "active lane changes" (f64< (ffi-read-f32 (p w) 0) 0.0) t)
     (expect c "zero-gradient lane keeps signaling NaN bits" (ffi-read-u32 (p w) 4) 2139095041)))
 
+;; A short gradient, a fractional restored step and unscaling without a norm round are all refused.
+;; The short gradient is a view of a full tensor, so a missing shape check reads inside that tensor.
+(def- test-optimizer-gaps ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((c (fixture-n f)) (w (tensor f 0 2)) (storage (tensor f 0 2)) (g (borrowed f 0 1 (p storage)))
+         (m (tensor f 0 2)) (v (tensor f 0 2)) (flag (tensor f 2 1))
+         (controls '("1" "0" "0" "1" "0" "1")))
+    (ffi-write-f32 (p w) 0 8.0) (ffi-write-f32 (p w) 4 4.0)
+    (ffi-write-f32 (p storage) 0 1.0) (ffi-write-f32 (p storage) 4 1.0)
+    (ffi-write-f32 (p m) 0 3.0) (ffi-write-f32 (p m) 4 5.0)
+    (ffi-write-f32 (p v) 0 7.0) (ffi-write-f32 (p v) 4 11.0)
+    (expect-error f "guarded AdamW refuses a gradient one element short"
+      (rt/verb-dispatch (fixture-reg f) (fixture-st f) "ADAMW_STEP_GUARDED"
+        (append (list (h w) (h g) (h m) (h v) (h flag)) controls)) "SHAPE_MISMATCH")
+    (expect c "short gradient leaves params and moments untouched"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p m) 0)
+            (ffi-read-f32 (p m) 4) (ffi-read-f32 (p v) 0) (ffi-read-f32 (p v) 4))
+      '(8.0 4.0 3.0 5.0 7.0 11.0))
+    (expect c "guarded AdamW accepts the full gradient"
+      (call f "ADAMW_STEP_GUARDED" (append (list (h w) (h storage) (h m) (h v) (h flag)) controls)) "")
+    (expect c "full gradient updates both lanes"
+      (list (ffi-read-f32 (p w) 0) (ffi-read-f32 (p w) 4) (ffi-read-f32 (p m) 4) (ffi-read-f32 (p v) 4))
+      '(7.5 3.5 1.0 1.0))
+    (let* ((id (str (call f "OPTIM_STATE_NEW" '("8" "2" "0.5" "7")))) (a (list id))
+           (dump (call f "OPTIM_STATE_DUMP" a)) (fields (s/split-ws dump))
+           (x (tensor f 0 1)) (y (tensor f 0 1)) (m1 (tensor f 0 1)) (v1 (tensor f 0 1))
+           (tuple (list (h x) (h y) (h m1) (h v1))))
+      ;; 3fc00000 is f32 1.5. The other fields are exactly the ones the state itself dumped.
+      (expect-error f "restore refuses a fractional step"
+        (rt/verb-dispatch (fixture-reg f) (fixture-st f) "OPTIM_STATE_RESTORE"
+          (cons id (cons "3fc00000" (cdr fields)))) "ERR_INVALID_ARG")
+      (expect c "fractional step leaves the state untouched" (call f "OPTIM_STATE_DUMP" a) dump)
+      (expect c "restore accepts the integral step it dumped" (call f "OPTIM_STATE_RESTORE" (cons id fields)) "")
+      (ffi-write-f32 (p x) 0 8.0) (ffi-write-f32 (p y) 0 1.0)
+      (ffi-write-f32 (p m1) 0 3.0) (ffi-write-f32 (p v1) 0 7.0)
+      ;; Flag 2 unscales by the GradScaler scale, so it has no meaning without flag 1 and its norm round.
+      (expect-error f "multi-step refuses unscaling without a norm round"
+        (rt/verb-dispatch (fixture-reg f) (fixture-st f) "ADAMW_MULTI_STEP"
+          (append (list id) '("1" "0" "0" "1" "0" "2" "1") tuple)) "ERR_PARSE")
+      (expect c "unscaling alone leaves buffers and state untouched"
+        (list (ffi-read-f32 (p x) 0) (ffi-read-f32 (p y) 0) (ffi-read-f32 (p m1) 0)
+              (ffi-read-f32 (p v1) 0) (call f "OPTIM_STATE_DUMP" a))
+        (list 8.0 1.0 3.0 7.0 dump))
+      (expect c "multi-step accepts the same tuple with no flags"
+        (call f "ADAMW_MULTI_STEP" (append (list id) '("1" "0" "0" "1" "0" "0" "1") tuple)) "")
+      (expect c "flagless multi-step updates the tuple"
+        (list (ffi-read-f32 (p x) 0) (ffi-read-f32 (p m1) 0) (ffi-read-f32 (p v1) 0)) '(7.5 1.0 1.0)))))
+
 ;; Expose one compiled two-output plan and one malformed one for cleanup checks.
 (def- plan-info ((count i64) (_st rt/RtState) (a (list str))) -> (pair sym any) !ffi
   (if (member (car a) '("1" "2"))
@@ -690,7 +737,8 @@
     (test-guard-packed-rows f "BF16" 8 16256 16384) (test-guard-packed-rows f "f16" 7 15360 16384)
     (test-guard-wide-row f)
     (test-guard f) (test-borrowed f) (test-aliases f) (test-state f) (test-multi f) (test-multi-controls f)
-    (test-hybrid f) (test-hybrid-history f) (test-hybrid-scalars f) (test-hybrid-zero-lane f) (test-decode f) (test-poison f)
+    (test-hybrid f) (test-hybrid-history f) (test-hybrid-scalars f) (test-hybrid-zero-lane f) (test-optimizer-gaps f)
+    (test-decode f) (test-poison f)
     (ho/compat-ho-close-all! st)
     (ho/compat-ho-close-all! st)
     (expect c "neighboring session anchors unchanged" (list (ffi-read-i64-fx raw 192) (ffi-read-i64-fx raw 296)
