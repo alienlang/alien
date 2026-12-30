@@ -325,12 +325,15 @@
         (t (init-links tok text 0 (i32-vec-make (fx* 3 (len text)) 0))))))
 
   ;; Check the slot's ownership and integer dtype before any native read or write.
+  ;; An empty borrowed tensor has no host address, but capacity checks still
+  ;; keep any actual token from reaching that null pointer.
   (def- int-slot ((r (pair sym any))) -> (pair sym any)
     (if (eq (car r) 'err)
       r
       (let* ((slot (cdr r)) (dt (rt/tensorslot-dtype slot)))
         (if (and (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64)))
-                 (not (rt/tensorslot-is-cuda slot)) (fx> (rt/tensorslot-host-ptr slot) 0))
+                 (not (rt/tensorslot-is-cuda slot))
+                 (or (fx> (rt/tensorslot-host-ptr slot) 0) (fx= (rt/tensorslot-numel slot) 0)))
           r
           (rt/err-val "ERR_DTYPE" "token IDs require a host i32 or i64 tensor")))))
 

@@ -1,0 +1,302 @@
+;;; Parser safety regressions for NPZ extra fields, shared tensor headers,
+;;; empty borrowed tokenizer tensors, and Safetensors index tensor names.
+;;; The ZIP fixtures are built byte by byte here, because a writer round trip
+;;; couldn't produce the malformed or ambiguous records that need testing.
+(import cpu.rt_iface :as rt)
+(import io.bulk_io :as bulk)
+(import io.npy :as npy)
+(import io.safetensors :as safet)
+(import io.shm :as shm)
+(import io.tokenizer_io :as tok)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-shm-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+(extern-c t-shm-unlink "shm_unlink" ((name c-str)) -> i32)
+(extern-c t-close "close" ((fd i32)) -> i32)
+(extern-c t-pwrite "pwrite" ((fd i32) (ptr c-ptr) (size u64) (offset i64)) -> i64)
+
+;; Fail with both values, so a refused case names the exact contract it broke.
+(def- check ((want any) (got any) (label str)) -> i64
+  (if (equal want got) 0 (error (cat label ": expected " (str want) ", got " (str got)))))
+
+;; Unwrap a runtime result without hiding its structured diagnostic.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Check the error code only when the operation really refused the input.
+(def- reject ((r (pair sym any)) (code str) (label str)) -> i64
+  (if (eq (car r) 'err) (check code (rt/rterr-code (cdr r)) label) (error (cat label ": unexpectedly accepted"))))
+
+;; Pin the diagnostic as well, because the guard that fired matters here.
+(def- reject-detail ((r (pair sym any)) (code str) (msg str) (label str)) -> i64
+  (reject r code label)
+  (check msg (rt/rterr-msg (cdr r)) (cat label " detail")))
+
+;; Count open descriptors around malformed archives to catch error-path leaks.
+(def- fd-count () -> i64 !fs-ro
+  (length (sys-readdir "/proc/self/fd")))
+
+;; Encode one little-endian 16-bit ZIP field.
+(def- u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; The ZIP32 word that moves a value into a ZIP64 extra field.
+(def- sentinel () -> i64 4294967295)
+
+;; Build one well-formed extra-field TLV around an exact payload.
+(def- extra ((tag i64) (payload str)) -> str
+  (cat (u16 tag) (u16 (len payload)) payload))
+
+;; Build the smallest valid stored member: one scalar unsigned byte.
+(def- scalar-npy () -> str
+  (let* ((dict "{'descr': '|u1', 'fortran_order': False, 'shape': ()}")
+         (header (cat dict (s/repeat " " (fx- 63 (len dict))) "\n")))
+    (cat (bytes-byte 147) "NUMPY" (bytes-byte 1) (bytes-byte 0) (u16 (len header)) header "x")))
+
+;; Assemble one stored ZIP entry with independently chosen local and central sizes.
+;; A descriptor turns the local CRC into the usual zero placeholder.
+(def- zip-wire ((flags i64) (local-extra str) (central-extra str) (local-cs i64) (local-us i64)
+                (central-cs i64) (central-us i64) (descriptor str)) -> str
+  (let* ((name "x.npy") (data (scalar-npy)) (size (len data)) (crc (crc32-ieee-str 0 data 0 size))
+         (local (cat (bytes-u32 67324752) (u16 45) (u16 flags) (u16 0) (u16 0) (u16 33)
+                     (bytes-u32 (if (fx= flags 0) crc 0)) (bytes-u32 local-cs) (bytes-u32 local-us)
+                     (u16 (len name)) (u16 (len local-extra)) name local-extra data descriptor))
+         (central (cat (bytes-u32 33639248) (u16 45) (u16 45) (u16 flags) (u16 0) (u16 0) (u16 33)
+                       (bytes-u32 crc) (bytes-u32 central-cs) (bytes-u32 central-us)
+                       (u16 (len name)) (u16 (len central-extra)) (u16 0) (u16 0) (u16 0)
+                       (bytes-u32 0) (bytes-u32 0) name central-extra)))
+    (cat local central (bytes-u32 101010256) (u16 0) (u16 0) (u16 1) (u16 1)
+         (bytes-u32 (len central)) (bytes-u32 (len local)) (u16 0))))
+
+;; A signed 64-bit descriptor for the scalar member.
+(def- wide-descriptor () -> str
+  (let* ((data (scalar-npy)) (size (len data)))
+    (cat (bytes-u32 134695760) (bytes-u32 (crc32-ieee-str 0 data 0 size))
+         (bytes-u64 size) (bytes-u64 size))))
+
+;; ZIP64 size words in their positional order, uncompressed first.
+(def- zip64-sizes ((us i64) (cs i64)) -> str
+  (extra 1 (cat (bytes-u64 us) (bytes-u64 cs))))
+
+;; A valid archive must list and load the same scalar, then release its tensor.
+(def- good-zip ((st rt/RtState) (path str) (wire str) (label str)) -> i64 (!ffi !fs)
+  (write-file path wire)
+  (check (list "x") (need (npy/npz-list st (list path)) (cat label " list")) (cat label " keys"))
+  (let* ((handle (need (npy/npz-load st (list path "x")) (cat label " load")))
+         (slot (need (rt/rt-tensor-get st handle) (cat label " slot"))))
+    (check "x" (ffi-read-str (rt/tensorslot-host-ptr slot) 1) (cat label " payload"))
+    (need (rt/rt-tensor-free! st handle) (cat label " free"))
+    0))
+
+;; Metadata-only listing must refuse a malformed archive just as loading does.
+(def- bad-zip ((st rt/RtState) (path str) (wire str) (label str)) -> i64 (!ffi !fs)
+  (write-file path wire)
+  (reject (npy/npz-list st (list path)) "ERR_FORMAT" (cat label " (list)"))
+  (reject (npy/npz-load st (list path "x")) "ERR_FORMAT" (cat label " (load)")))
+
+;; Cover the ZIP64 spellings real writers emit before turning to hostile extras.
+;; Local records may carry both size words for one sentinel, and a streamed
+;; record announces its wide descriptor with zero size placeholders.
+(def- test-zip-valid ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((n (len (scalar-npy))) (z (sentinel)) (ut (extra 21589 (cat (bytes-byte 1) (bytes-u32 0))))
+         (both (zip64-sizes n n)) (desc (wide-descriptor))
+         (pad1 (bytes-byte 0)) (pad3 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (name-crc (crc32-ieee-str 0 "x.npy" 0 5))
+         (upath-ok (extra 28789 (cat (bytes-byte 1) (bytes-u32 name-crc) "x.npy")))
+         (ucomm-ok (extra 25461 (cat (bytes-byte 1) (bytes-u32 0) "comment")))
+         (cd (fx+ (fx+ 30 5) n)))
+    (good-zip st path (zip-wire 0 "" "" n n n n "") "plain ZIP32")
+    (good-zip st path (zip-wire 0 ut ut n n n n "") "unrelated timestamp extras")
+    (good-zip st path (zip-wire 0 (cat ut pad1) (cat ut pad3) n n n n "") "1..3 zero padding tail bytes")
+    (good-zip st path (zip-wire 0 upath-ok upath-ok n n n n "") "matching Unicode path extra")
+    (good-zip st path (zip-wire 0 "" ucomm-ok n n n n "") "well-formed Unicode comment extra")
+    (good-zip st path (zip-wire 0 both "" z z n n "") "local ZIP64 sizes")
+    (good-zip st path (zip-wire 0 (extra 1 (bytes-u64 n)) "" n z n n "") "local uncompressed sentinel")
+    (good-zip st path (zip-wire 0 both "" n z n n "") "local size pair for one sentinel")
+    (good-zip st path (zip-wire 0 (extra 1 (bytes-u64 n)) "" z n n n "") "local compressed sentinel")
+    (good-zip st path (zip-wire 0 "" both n n z z "") "central ZIP64 sizes")
+    (good-zip st path (zip-wire 0 "" (extra 1 (bytes-u64 n)) n n n z "") "central uncompressed sentinel")
+    (let* ((w16 (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 0))) n n n z ""))
+           (w16-off (cat (sub w16 0 (fx+ cd 42)) (bytes-u32 z) (sub w16 (fx+ cd 46) (len w16)))))
+      (good-zip st path w16-off "16-byte central ZIP64 with one size and offset sentinels"))
+    (good-zip st path (zip-wire 8 (zip64-sizes 0 0) "" 0 0 n n desc) "streamed wide descriptor")
+    (good-zip st path (zip-wire 8 both "" 0 0 n n desc) "streamed sizes known up front")
+    (good-zip st path (zip-wire 0 both "" n n n n "") "eager local ZIP64 matching real sizes")
+    (good-zip st path (zip-wire 0 "" both n n n n "") "eager central ZIP64 matching real sizes")
+    (good-zip st path (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) n n z z "")
+              "24-byte central ZIP64 with matching offset")))
+
+;; Extra fields decide names and sizes in other readers, so ambiguity can't pass.
+;; Malformed TLVs, nonzero trailing bytes, duplicate ZIP64 records, mismatched
+;; Unicode paths, malformed Unicode comments, and ambiguous ZIP64 prefixes fail.
+(def- test-zip-hostile ((st rt/RtState) (path str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((n (len (scalar-npy))) (z (sentinel)) (both (zip64-sizes n n)) (desc (wide-descriptor))
+         (short (cat (u16 21589) (u16 10) "ab")) (ut (extra 21589 (bytes-byte 1)))
+         (name-crc (crc32-ieee-str 0 "x.npy" 0 5))
+         (unicode-path (extra 28789 (cat (bytes-byte 1) (bytes-u32 name-crc) "other.npy")))
+         (unicode-bad-crc (extra 28789 (cat (bytes-byte 1) (bytes-u32 0) "x.npy")))
+         (unicode-bad-ver (extra 28789 (cat (bytes-byte 2) (bytes-u32 name-crc) "x.npy")))
+         (unicode-comment-bad (extra 25461 (cat (bytes-byte 2) (bytes-u32 0) "comment")))
+         (unicode-comment-short (extra 25461 (bytes-u32 1)))
+         (before (fd-count)))
+    (bad-zip st path (zip-wire 0 short "" n n n n "") "truncated local extra TLV")
+    (bad-zip st path (zip-wire 0 "" short n n n n "") "truncated central extra TLV")
+    (bad-zip st path (zip-wire 0 (cat ut "z") "" n n n n "") "trailing local extra byte")
+    (bad-zip st path (zip-wire 0 "" (cat ut "z") n n n n "") "trailing central extra byte")
+    (bad-zip st path (zip-wire 0 (cat ut (bytes-byte 0) "z") "" n n n n "") "nonzero tail after zero pad")
+    (bad-zip st path (zip-wire 0 (cat both both) "" z z n n "") "duplicate local ZIP64 extra")
+    (bad-zip st path (zip-wire 0 "" (cat both both) n n z z "") "duplicate central ZIP64 extra")
+    (bad-zip st path (zip-wire 0 unicode-path "" n n n n "") "Unicode path override")
+    (bad-zip st path (zip-wire 0 "" unicode-path n n n n "") "central Unicode path override")
+    (bad-zip st path (zip-wire 0 unicode-bad-crc "" n n n n "") "Unicode path bad CRC")
+    (bad-zip st path (zip-wire 0 unicode-bad-ver "" n n n n "") "Unicode path bad version")
+    (bad-zip st path (zip-wire 0 "" unicode-comment-bad n n n n "") "Unicode comment bad version")
+    (bad-zip st path (zip-wire 0 "" unicode-comment-short n n n n "") "truncated Unicode comment")
+    (bad-zip st path (zip-wire 0 (zip64-sizes n (fx+ n 1)) "" n n n n "")
+             "eager local ZIP64 second word disagrees")
+    (bad-zip st path (zip-wire 0 "" (zip64-sizes n (fx+ n 1)) n n n n "")
+             "eager central ZIP64 second word disagrees")
+    (bad-zip st path (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 1))) n n z z "")
+             "24-byte central ZIP64 offset disagrees")
+    (bad-zip st path (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u32 0))) n n z z "")
+             "invalid 20-byte central ZIP64 extra")
+    (bad-zip st path (zip-wire 0 (zip64-sizes n (fx+ n 1)) "" z z n n "")
+             "sentinel local ZIP64 second word disagrees")
+    (bad-zip st path (zip-wire 0 (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) "" z z n n "")
+             "oversized local ZIP64 extra")
+    (bad-zip st path (zip-wire 0 (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) "" n n n n "")
+             "eager 24-byte local ZIP64 extra")
+    (bad-zip st path (zip-wire 0 "" (zip64-sizes n n) n n z n "")
+             "central full ZIP64 cs sentinel after real us")
+    (let* ((w (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) n n n n ""))
+           (w28 (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0) (bytes-u32 0))) n n n n ""))
+           (cd (fx+ (fx+ 30 5) n))
+           (w-off-sent (cat (sub w 0 (fx+ cd 42)) (bytes-u32 z) (sub w (fx+ cd 46) (len w))))
+           (w-disk-sent (cat (sub w28 0 (fx+ cd 34)) (u16 65535) (sub w28 (fx+ cd 36) (len w28))))
+           (w2 (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) n n z n ""))
+           (w-one-off (cat (sub w2 0 (fx+ cd 42)) (bytes-u32 z) (sub w2 (fx+ cd 46) (len w2))))
+           (w3 (zip-wire 0 "" (extra 1 (cat (bytes-u64 n) (bytes-u64 n) (bytes-u64 0))) n n n z ""))
+           (w-us-off (cat (sub w3 0 (fx+ cd 42)) (bytes-u32 z) (sub w3 (fx+ cd 46) (len w3)))))
+      (bad-zip st path w-off-sent "central full ZIP64 offset sentinel after real sizes")
+      (bad-zip st path w-one-off "central full ZIP64 offset sentinel after one real size")
+      (bad-zip st path w-us-off "central full ZIP64 us and offset sentinels with real cs")
+      (bad-zip st path w-disk-sent "central full ZIP64 28-byte disk sentinel after real fields"))
+    (bad-zip st path (zip-wire 8 (extra 1 (bytes-u64 0)) "" 0 0 n n desc) "short streamed ZIP64 extra")
+    (bad-zip st path (zip-wire 8 (zip64-sizes (fx+ n 1) (fx+ n 1)) "" 0 0 n n desc)
+             "streamed ZIP64 sizes disagree")
+    (check before (fd-count) "malformed NPZ files leak no descriptors")))
+
+;; Write one unsigned 64-bit word through a second descriptor, as a peer that ignores the lock would.
+(def- poke-shm! ((name str) (off i64) (value int)) -> i64 !ffi
+  (let* ((fd (t-shm-open name 2 0)) (buf (ffi-alloc-buf 8)))
+    (check t (fx>= fd 0) "open shared segment peer")
+    (ffi-write-u64 buf 0 value)
+    (let ((wrote (t-pwrite fd buf 8 off)))
+      (ffi-free-buf buf 8)
+      (t-close fd)
+      (check 8 wrote "poke shared header"))))
+
+;; Padding and reserved words belong to the format, even though only the live
+;; shape is needed to build a tensor. Nonzero words mean a corrupt or newer
+;; header, and import shouldn't guess what they might mean.
+(def- test-shm-header ((st rt/RtState) (name str)) -> i64 (!ffi !try)
+  (let* ((src (need (rt/rt-tensor-alloc-from-bytes! st (rt/DT-U8) (list 2 2) "abcd") "shared source"))
+         (id (str (need (shm/create-verb st (list name "4")) "create shared segment"))))
+    (need (shm/export-verb st (list id (str (rt/tensorslot-handle src)))) "publish shared tensor")
+    (let ((live (rt/rt-live-bytes st)) (peak (rt/rt-peak-bytes st)))
+      (poke-shm! name 48 7)
+      (reject-detail (shm/import-verb st (list id)) "ERR_SHAPE" "shared tensor header padding is not zero"
+                     "nonzero shape padding")
+      (check live (rt/rt-live-bytes st) "nonzero shape padding allocates no tensor")
+      (check peak (rt/rt-peak-bytes st) "nonzero shape padding keeps peak bytes")
+      (poke-shm! name 48 9223372036854775808)
+      (reject-detail (shm/import-verb st (list id)) "ERR_SHAPE" "shared tensor header padding is not zero"
+                     "high-bit-only shape padding")
+      (check live (rt/rt-live-bytes st) "high-bit-only shape padding allocates no tensor")
+      (check peak (rt/rt-peak-bytes st) "high-bit-only shape padding keeps peak bytes")
+      (poke-shm! name 48 0)
+      (poke-shm! name 120 1)
+      (reject-detail (shm/import-verb st (list id)) "ERR_SHAPE" "shared tensor header padding is not zero"
+                     "nonzero reserved header word")
+      (check live (rt/rt-live-bytes st) "nonzero reserved word allocates no tensor")
+      (check peak (rt/rt-peak-bytes st) "nonzero reserved word keeps peak bytes"))
+    (poke-shm! name 120 0)
+    (let ((slot (need (shm/import-verb st (list id)) "import repaired shared tensor")))
+      (check (list 2 2) (rt/tensorslot-shape slot) "shared shape after repair")
+      (check "abcd" (ffi-read-str (rt/tensorslot-host-ptr slot) 4) "shared payload after repair")
+      (check 8 (rt/rt-live-bytes st) "repaired shared import adds its 4 live bytes")
+      (need (rt/rt-tensor-free! st (rt/tensorslot-handle slot)) "free shared import"))
+    (need (shm/close-verb st (list id)) "close shared segment")
+    (need (shm/unlink-verb st (list name)) "unlink shared segment")
+    (need (rt/rt-tensor-free! st (rt/tensorslot-handle src)) "free shared source")
+    0))
+
+;; Route one tokenizer command through its public executor.
+(def- tcall ((ctx tok/TokenizerIo) (st rt/RtState) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo (pair sym any)) (!ffi !fs !fs-ro !try)
+  (tok/run-tokenizer-io! ctx st (bulk/make-iocommand verb args)))
+
+;; An empty borrowed tensor has no host address by design. It still holds zero
+;; token IDs perfectly well, although any real work must fail the capacity check.
+(def- test-tokenizer-empty ((st rt/RtState) (dir str)) -> i64 (!ffi !fs !fs-ro !try)
+  (let* ((vp (cat dir "/vocab.json")) (mp (cat dir "/merges.txt")))
+    (write-file vp "{\"a\":0}")
+    (write-file mp "")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (need (cdr loaded) "load tokenizer")))
+           (i32 (need (rt/rt-tensor-alloc-borrowed! st (rt/DT-I32) (list 0) 0) "empty borrowed i32"))
+           (i64s (need (rt/rt-tensor-alloc-borrowed! st (rt/DT-I64) (list 2 0 3) 0) "empty borrowed i64"))
+           (h32 (str (rt/tensorslot-handle i32))) (h64 (str (rt/tensorslot-handle i64s))))
+      (check 0 (rt/tensorslot-host-ptr i32) "empty borrowed tensor has no address")
+      (check "" (need (cdr (tcall ctx st "TOK_DECODE" (list id h32))) "decode empty i32") "empty i32 text")
+      (check "" (need (cdr (tcall ctx st "TOK_DECODE" (list id h64 "0"))) "decode empty i64") "empty i64 text")
+      (let ((out (need (cdr (tcall ctx st "TOK_ENCODE" (list id "i32" "" h32))) "encode into empty i32")))
+        (check 0 (get out "count") "empty encode count")
+        (check (rt/tensorslot-handle i32) (get out "handle") "empty encode keeps its destination"))
+      (let ((out (need (cdr (tcall ctx st "TOK_ENCODE" (list id "i64" "" h64))) "encode into empty i64")))
+        (check 0 (get out "count") "empty i64 encode count"))
+      (reject (cdr (tcall ctx st "TOK_ENCODE" (list id "i32" "a" h32))) "ERR_INVALID_ARG"
+              "one token can't fit an empty tensor")
+      (reject (cdr (tcall ctx st "TOK_DECODE" (list id h32 "1"))) "ERR_INVALID_ARG"
+              "one token can't come from an empty tensor")
+      (need (cdr (tcall ctx st "TOK_CLOSE" (list id))) "close tokenizer")
+      (need (rt/rt-tensor-free! st (rt/tensorslot-handle i32)) "free empty i32")
+      (need (rt/rt-tensor-free! st (rt/tensorslot-handle i64s)) "free empty i64")
+      0)))
+
+;; One index document naming a single shard.
+(def- index-wire ((name str)) -> str
+  (cat "{\"weight_map\":{\"" name "\":\"model.safetensors\"}}"))
+
+;; A weight map can't name a tensor that no shard header would accept. Empty
+;; names and the exact length limit stay valid, because shards allow both.
+(def- test-safetensors-index () -> i64
+  (let ((msg "tensor name is longer than 4096 bytes or holds U+0000"))
+    (need (safet/parse-st-index (index-wire "")) "empty tensor name in index")
+    (need (safet/parse-st-index (index-wire (s/repeat "a" 4096))) "largest tensor name in index")
+    (reject-detail (safet/parse-st-index (index-wire (s/repeat "a" 4097))) "ERR_INVALID_ARG" msg
+                   "oversized tensor name in index")
+    (reject-detail (safet/parse-st-index (index-wire "a\\u0000b")) "ERR_INVALID_ARG" msg
+                   "NUL in index tensor name")))
+
+;; Run every case in one state, and always remove the shared name on failure.
+(def- suite ((dir str)) -> i64 (!ffi !fs !fs-ro !io !try)
+  (let* ((st (rt/rt-state-new 1))
+         (name (cat "/alien_ml_parser_" (sub dir (fx- (len dir) 6) (len dir)))))
+    (unwind-protect
+      (progn
+        (test-zip-valid st (cat dir "/archive.npz"))
+        (test-zip-hostile st (cat dir "/archive.npz"))
+        (test-shm-header st name)
+        (test-tokenizer-empty st dir)
+        (test-safetensors-index)
+        (print "PASS parser safety: ZIP extras stay unambiguous, and empty or padded records follow their formats")
+        0)
+      (progn
+        (shm/shm-close-all! st)
+        (t-shm-unlink name)
+        (rt/rt-state-destroy! st)))))
+
+;; The runner supplies an isolated directory, which also makes the shared name unique.
+(def main () -> i64 (!ffi !fs !fs-ro !io !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_parser_safety" suite))
