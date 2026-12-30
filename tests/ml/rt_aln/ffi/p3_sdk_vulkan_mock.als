@@ -6,13 +6,14 @@
 ;;; State slots read by vkm_get:
 ;;; 0 physical devices, 1 fault stage, 2 call trace (one hex digit per stage), 3 live buffers, 4 live memories,
 ;;; 5 live maps, 6 live instances, 7 violations, 8 other live objects, 9 device scans, 10 shader modules built,
-;;; 11 bindings written, 12 push constant bytes, 13 first push constant, 14 and 15 group counts.
+;;; 11 bindings written, 12 push constant bytes, 13 first push constant, 14 and 15 group counts, 16 all push
+;;; constants w as h = h * 1000003 + w.
 ;;;
 ;;; Stages: 1 create buffer, 2 memory requirements, 3 allocate, 4 bind, 5 map, 6 unmap (as a fault: map returns
 ;;; NULL), 7 destroy buffer, 8 free memory, 9 reset descriptor pool, 10 allocate descriptor sets, 11 write
 ;;; descriptors, 12 dispatch, 13 submit, 14 wait, 15 reset fence.
 
-(static-data st (array u64 16) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) :mut)
+(static-data st (array u64 17) (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) :mut)
 ;; Byte size of each live buffer. The table is one larger than the adapter's, for its dummy buffer.
 (static-buf buf_size 32776 :align 8)
 ;; 1 for an allocated memory, 2 for a mapped one, in 64-byte cells of the arena.
@@ -282,11 +283,16 @@
   (call-leaf obj_ok pipe)
   (return 0))
 
-;; vkCmdPushConstants records the block size and its first word.
+;; vkCmdPushConstants records the block size, its first word and a hash of all words.
 (def- cmd_push ((cmd i64) (layout i64) (stages i64) (off i64) (n i64) (data i64)) -> i64
   (call-leaf obj_ok layout)
   (table-set! st 12 (bit-and n 0xffffffff))
   (table-set! st 13 (call-leaf ldw data))
+  (let ((i i64 0) (h i64 0))
+    (while (< (+ i 3) (bit-and n 0xffffffff))
+      (set! h (+ (* h 1000003) (call-leaf ldw (+ data i))))
+      (set! i (+ i 4)))
+    (table-set! st 16 h))
   (return 0))
 
 ;; vkCmdDispatch records the group counts.

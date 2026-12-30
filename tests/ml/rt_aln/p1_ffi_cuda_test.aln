@@ -442,6 +442,85 @@
 (def- all-invalid? ((rs (list any))) -> bool
   (or (null rs) (and (err? (car rs) "ERR_INVALID_ARG" "64-byte aligned") (all-invalid? (cdr rs)))))
 
+;; Pointer attributes as wide as CUDA writes them: BUFFER_ID (7) in 8 bytes with all bits set, the device ordinal (9)
+;; as the least int, and others as an unsigned int with all bits set.
+(def- attr-word ((p int) (attr i64) (dptr int)) -> i64 !ffi
+  (log! (cat "cuPointerGetAttribute(p," (str attr) "," (str dptr) ")"))
+  (case attr
+    (7 (ffi-write-u64 p 0 18446744073709551615))
+    (9 (ffi-write-i32 p 0 -2147483648))
+    (else (ffi-write-i32 p 0 -1)))
+  0)
+
+;; A device count taken from the unused word at offset 12 of the mock state, which no other mock touches.
+(def- count-word ((p int)) -> i64 !ffi
+  (ffi-write-i32 p 0 (ffi-read-i32 (st) 12))
+  0)
+
+;; The mock driver with one symbol replaced by a callback the table above cannot express.
+(def- api-with ((name str) (fp int)) -> any !ffi
+  (cdr (cu/cu-load-with (lambda (x) (if (equal x name) fp (mock-fp x))) 0 nil t)))
+
+;; 2^32 in the launch size at position i, from grid x to shared memory, is refused without a driver call.
+(def- check-launch-width ((c (vec i64)) (api any) (i i64)) -> (vec i64) (!io !ffi)
+  (if (fx= i 7) c
+    (let* ((n (lambda ((k i64)) -> i64 (if (fx= k i) 4294967296 1))) (_ (st-set! 0 0))
+           (v (cu/cu-launch-kernel api 703 (n 0) (n 1) (n 2) (n 3) (n 4) (n 5) (n 6) 9 10 11)))
+      (check-launch-width
+        (chk c (and (err? v "ERR_INVALID_ARG" "out of range") (equal (log-text) ""))
+             (cat "launch size " (str i) " one past u32: " (format-sexp v) " " (log-text)))
+        api (fx+ i 1)))))
+
+;; Limits the case rows exercise only from the inside. Each pair pins the value at the limit and the one step past
+;; it, with the exact logged call or empty log wherever a driver call decides the difference.
+(def- check-boundaries ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
+  (st-set! 0 0)
+  (let* ((v (cu/cu-mempool-set-attr api 8196 3 2147483647))
+         (c (chk c (and (equal v (cons 'ok nil)) (equal (log-text) "cuMemPoolSetAttribute(8196,3,2147483647)"))
+                 (cat "the last reuse switch takes a C int: " (format-sexp v) " " (log-text))))
+         (_1 (st-set! 0 0))
+         (v (cu/cu-mempool-set-attr api 8196 3 2147483648))
+         (c (chk c (and (err? v "ERR_INVALID_ARG" "out of range") (equal (log-text) ""))
+                 (cat "the last reuse switch refuses one past a C int: " (format-sexp v) " " (log-text))))
+         (_2 (st-set! 0 0))
+         (words (api-with "cuPointerGetAttribute" (ffi-callback attr-word ((p c-ptr) (a i32) (d u64)) -> i32)))
+         (attrs (list (cdr (cu/cu-pointer-attr words 7 7)) (cdr (cu/cu-pointer-attr words 8 7))
+                      (cdr (cu/cu-pointer-attr words 9 7)) (cdr (cu/cu-pointer-attr words 10 7))))
+         (c (chk c (equal attrs (list 18446744073709551615 4294967295 -2147483648 4294967295))
+                 (cat "only the device ordinal is signed: " (format-sexp attrs))))
+         (_3 (st-set! 906 0))
+         (c (chk c (equal (cu/cu-stream-is-capturing api 9) (cons 'ok t)) "capture status 906 means capturing"))
+         (_4 (st-set! 907 0))
+         (v (cu/cu-stream-is-capturing api 9))
+         (c (chk c (err? v "ERR_CUDA" "cuStreamIsCapturing failed: 907")
+                 (cat "capture status 907 is an error: " (format-sexp v))))
+         (rcs (list (cu/cu-err-rc (e/rt-err "ERR_CUDA" "cuX failed: 123456789"))
+                    (cu/cu-err-rc (e/rt-err "ERR_CUDA" "cuX failed: 1234567890"))))
+         (c (chk c (equal rcs '(123456789 123456789))
+                 (cat "cu-err-rc stops after nine digits: " (format-sexp rcs))))
+         (_5 (st-set! 0 0))
+         (v (cu/cu-launch-kernel api 703 1 2 4294967295 4 5 6 0 9 10 11))
+         (c (chk c (and (equal v (cons 'ok nil))
+                        (equal (log-text) "cuLaunchKernel(703,1,2,4294967295,4,5,6,0,9,10,11)"))
+                 (cat "grid z at the u32 limit: " (format-sexp v) " " (log-text))))
+         (_6 (st-set! 0 0))
+         (v (cu/cu-launch-kernel api 703 1 2 4294967296 4 5 6 0 9 10 11))
+         (c (chk c (and (err? v "ERR_INVALID_ARG" "out of range") (equal (log-text) ""))
+                 (cat "grid z one past u32: " (format-sexp v) " " (log-text))))
+         (_ (st-set! 0 0))
+         (v (cu/cu-launch-kernel api 703 4294967295 4294967294 4294967293 4294967292 4294967291 4294967290 4294967289 9 10 11))
+         (c (chk c (and (equal v (cons 'ok nil))
+                        (equal (log-text) "cuLaunchKernel(703,4294967295,4294967294,4294967293,4294967292,4294967291,4294967290,4294967289,9,10,11)"))
+                 (cat "every launch size takes a u32: " (format-sexp v) " " (log-text))))
+         (c (check-launch-width c api 0))
+         (counts (api-with "cuDeviceGetCount" (ffi-callback count-word ((p c-ptr)) -> i32)))
+         (_6a (ffi-write-i32 (st) 12 2147483647))
+         (c (chk c (equal (cu/cu-device-count counts) (cons 'ok 2147483647)) "a device count is a whole C int"))
+         (_7 (ffi-write-i32 (st) 12 1))
+         (c (chk c (cu/cu-available? counts) "one device makes the driver available"))
+         (_8 (ffi-write-i32 (st) 12 -1)))
+    (chk c (not (cu/cu-available? counts)) "a negative device count is not available")))
+
 ;; CUresults that are answers and not errors, signed attributes, error texts and cu-available?.
 (def- check-special ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
   (let* ((_0 (st-set! 600 0))
@@ -722,6 +801,7 @@
          (c (chk c (err? (cu/cu-init (cu/cu-null-api) -1) "ERR_NO_CUDA" "not loaded") "cuInit missing symbol beats bad arg"))
          (c (check-paths c))
          (c (check-tensor-map c))
+         (c (check-boundaries c api))
          (c (check-special c api))
          (c (check-leak c api))
          (c (check-fallback c))

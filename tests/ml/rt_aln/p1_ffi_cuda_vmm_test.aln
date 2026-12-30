@@ -295,7 +295,7 @@
 (def- same ((what str) (got any) (want any) (n i64)) -> i64
   (if (equal got want)
     (fx+ n 1)
-    (error (cat "p1_ffi_cuda_vmm: " what "\n  got:  " (format-sexp got) "\n  want: " (format-sexp want)))))
+    (error (cat "[FAIL] p1_ffi_cuda_vmm: " what "\n  got:  " (format-sexp got) "\n  want: " (format-sexp want)))))
 
 ;; Shows a result: a success as its value, an error as "<code>: <message>".
 (def- show ((r (pair sym any))) -> any
@@ -485,6 +485,119 @@
         (same "a refused size does not reach the driver" (var "P1_MOCK_LOG") "")
         (check-refused-sizes api (cdr xs))))))
 
+;; One field at its limit and one step past it. The accepted call must reach the driver with the exact value in its
+;; log, and the refused call must return the exact error without calling the driver at all.
+(def- edge ((api v/VmmApi) (label str) (good (fn (v/VmmApi) (pair sym any) !ffi)) (want any) (log str)
+            (bad (fn (v/VmmApi) (pair sym any) !ffi)) (msg str) (n i64)) -> i64 !ffi
+  (let* ((_1 (arm 0 4096))
+         (n1 (same (cat label " at the limit") (show (funcall good api)) (list 'ok want) n))
+         (n2 (same (cat label " reaches the driver") (var "P1_MOCK_LOG") log n1))
+         (_2 (arm 0 4096))
+         (n3 (same (cat label " one step past") (show (funcall bad api)) msg n2)))
+    (same (cat label " refusal does not call the driver") (var "P1_MOCK_LOG") "" n3)))
+
+;; Field widths and counts that the rows above exercise only with small values. A shared range check can look right
+;; while one field carries the wrong kind, so each field gets its own pair here.
+(def- check-boundaries ((api v/VmmApi) (n i64)) -> i64 !ffi
+  (let ((rank-msg "ERR_INVALID_ARG: cuTensorMapEncodeTiled: dims, strides, box and elem-strides do not agree on a rank of 1 to 5")
+        (fd-msg "ERR_INVALID_ARG: cuMemImportFromShareableHandle: needs a file descriptor or a str of 64 bytes"))
+    (->> n
+      (edge api "compression byte"
+        (lambda (a) (v/cu-mem-create a 4096 (v/make-AllocProp 0 0 255 0 0))) 4096
+        "cuMemCreate 4096 1,0,1,0,0,255,0,0,0 0"
+        (lambda (a) (v/cu-mem-create a 4096 (v/make-AllocProp 0 0 256 0 0)))
+        "ERR_INVALID_ARG: cuMemCreate: compression = 256 is out of range")
+      (edge api "allocation handle types"
+        (lambda (a) (v/cu-mem-create a 4096 (v/make-AllocProp 0 2147483647 0 0 0))) 4096
+        "cuMemCreate 4096 1,2147483647,1,0,0,0,0,0,0 0"
+        (lambda (a) (v/cu-mem-create a 4096 (v/make-AllocProp 0 2147483648 0 0 0)))
+        "ERR_INVALID_ARG: cuMemCreate: handle-types = 2147483648 is out of range")
+      (edge api "multicast device count"
+        (lambda (a) (v/cu-multicast-create a (v/make-MulticastProp 2147483647 4096 0))) 4096
+        "cuMulticastCreate 2147483647,0,4096,0,0"
+        (lambda (a) (v/cu-multicast-create a (v/make-MulticastProp 2147483648 4096 0)))
+        "ERR_INVALID_ARG: cuMulticastCreate: devices = 2147483648 is out of range")
+      (edge api "access protection"
+        (lambda (a) (v/cu-mem-set-access a 1 4096 (list (cons 2 2147483647)))) nil
+        "cuMemSetAccess 1 4096 [1,2,2147483647] 1"
+        (lambda (a) (v/cu-mem-set-access a 1 4096 (list (cons 2 2147483648))))
+        "ERR_INVALID_ARG: cuMemSetAccess: protection = 2147483648 is out of range")
+      (edge api "peer attribute"
+        (lambda (a) (v/cu-device-get-p2p-attribute a -2147483648 2 7)) 4096
+        "cuDeviceGetP2PAttribute -2147483648 2 7"
+        (lambda (a) (v/cu-device-get-p2p-attribute a -2147483649 2 7))
+        "ERR_INVALID_ARG: cuDeviceGetP2PAttribute: attr = -2147483649 is out of range")
+      (edge api "tensor map element strides"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(2147483647 1) 0 0 0 0)))
+        (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [1,1] [2147483647,1] 0 0 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(2147483648 1) 0 0 0 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: elem-strides = 2147483648 is out of range")
+      (edge api "multicast handle types"
+        (lambda (a) (v/cu-multicast-create a (v/make-MulticastProp 2 4096 2147483647))) 4096
+        "cuMulticastCreate 2,0,4096,2147483647,0"
+        (lambda (a) (v/cu-multicast-create a (v/make-MulticastProp 2 4096 2147483648)))
+        "ERR_INVALID_ARG: cuMulticastCreate: handle-types = 2147483648 is out of range")
+      (edge api "access device"
+        (lambda (a) (v/cu-mem-set-access a 1 4096 (list (cons 2147483647 3)))) nil
+        "cuMemSetAccess 1 4096 [1,2147483647,3] 1"
+        (lambda (a) (v/cu-mem-set-access a 1 4096 (list (cons 2147483648 3))))
+        "ERR_INVALID_ARG: cuMemSetAccess: device = 2147483648 is out of range")
+      (edge api "peer attribute from above"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 2147483647 2 7)) 4096
+        "cuDeviceGetP2PAttribute 2147483647 2 7"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 2147483648 2 7))
+        "ERR_INVALID_ARG: cuDeviceGetP2PAttribute: attr = 2147483648 is out of range")
+      (edge api "peer source"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 1 2147483647 7)) 4096
+        "cuDeviceGetP2PAttribute 1 2147483647 7"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 1 2147483648 7))
+        "ERR_INVALID_ARG: cuDeviceGetP2PAttribute: src = 2147483648 is out of range")
+      (edge api "peer destination"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 1 7 2147483647)) 4096
+        "cuDeviceGetP2PAttribute 1 7 2147483647"
+        (lambda (a) (v/cu-device-get-p2p-attribute a 1 7 2147483648))
+        "ERR_INVALID_ARG: cuDeviceGetP2PAttribute: dst = 2147483648 is out of range")
+      (edge api "tensor map box"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(2147483647 1) '(1 1) 0 0 0 0))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [2147483647,1] [1,1] 0 0 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(2147483648 1) '(1 1) 0 0 0 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: box = 2147483648 is out of range")
+      (edge api "tensor map dtype"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 2147483647 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 0 0))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 2147483647 2 1 [1,1] [16] [1,1] [1,1] 0 0 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 2147483648 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 0 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: dtype = 2147483648 is out of range")
+      (edge api "tensor map interleave"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 2147483647 0 0 0))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [1,1] [1,1] 2147483647 0 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 2147483648 0 0 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: interleave = 2147483648 is out of range")
+      (edge api "tensor map swizzle"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 2147483647 0 0))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [1,1] [1,1] 0 2147483647 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 2147483648 0 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: swizzle = 2147483648 is out of range")
+      (edge api "tensor map L2 promotion"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 2147483647 0))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [1,1] [1,1] 0 0 2147483647 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 2147483648 0)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: l2-promotion = 2147483648 is out of range")
+      (edge api "tensor map fill"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 0 2147483647))) (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 2 1 [1,1] [16] [1,1] [1,1] 0 0 0 2147483647"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1 1) 0 0 0 2147483648)))
+        "ERR_INVALID_ARG: cuTensorMapEncodeTiled: oob-fill = 2147483648 is out of range")
+      (edge api "imported file descriptor"
+        (lambda (a) (v/cu-mem-import-from-shareable-handle a 2147483647)) 4096
+        "cuMemImportFromShareableHandle 2147483647 1"
+        (lambda (a) (v/cu-mem-import-from-shareable-handle a 2147483648)) fd-msg)
+      (edge api "tensor map rank one"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 '(1) nil '(1) '(1) 0 0 0 0)))
+        (cat (handle64) (handle64))
+        "cuTensorMapEncodeTiled 0 0 1 1 [1] [] [1] [1] 0 0 0 0"
+        (lambda (a) (v/cu-tensor-map-encode-tiled a (v/make-TensorMap 0 1 nil nil nil nil 0 0 0 0))) rank-msg))))
+
 ;; Loading: a missing library, a library without any symbol, and a library handle of the caller.
 (def- check-open ((n i64)) -> i64 !ffi
   (let* ((none (v/cu-vmm-open "libp1-no-such-driver.so.1"))
@@ -610,7 +723,8 @@
          (_ (arm 0 (made)))
          (n3 (->> n2 (check-bad api (bad-calls)) (check-unusable api) (check-sequence api)
                   (check-large-sizes api '(1152921504606846976 2305843009213693952 18446744073709551615))
-                  (check-refused-sizes api '(18446744073709551616 1329227995784915872903807060280344576 -1)) (check-gaps api) (check-open)))
+                  (check-refused-sizes api '(18446744073709551616 1329227995784915872903807060280344576 -1))
+                  (check-gaps api) (check-boundaries api) (check-open)))
          (n3a (same "missing beats bad arg" (show (v/cu-mem-create (v/cu-vmm-from-syms (map)) 0 (v/alloc-prop 0 0)))
                     "ERR_UNSUPPORTED: cuMemCreate is not in this CUDA driver" n3))
          (n4 (sh/with-temp-dir "p1_vmm_" (lambda (dir) (check-by-value (build-by-value dir) n3a)))))

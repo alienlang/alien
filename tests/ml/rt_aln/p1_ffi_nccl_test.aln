@@ -35,14 +35,16 @@
 
 ;; Returns the borrowed C string for known statuses only after the group has closed.
 (def mock-text ((rc i64)) -> int !ffi
-  (if (and (or (fx= rc 4) (fx= rc 5)) (equal (group-state) "closed"))
+  (if (and (or (fx= rc 4) (fx= rc 5) (fx= rc 2147483647)) (equal (group-state) "closed"))
     (c-getenv "ALIEN_TEST_NCCL_TEXT") 0))
 
 ;; Checks the optional device-list pointer and writes two opaque handles.
 (def mock-init-all ((out int) (count i64) (devs int)) -> i64 !ffi
-  (if (and (fx= count 2) (not (= devs 0)) (fx= (ffi-read-i32 devs 4) 3))
-    (progn (ffi-write-ptr out 0 101) (ffi-write-ptr out 8 202) 0)
-    4))
+  (cond
+    ((and (fx= count 2147483647) (= devs 0)) (ffi-write-ptr out 0 101) 0)
+    ((and (fx= count 2) (not (= devs 0)) (fx= (ffi-read-i32 devs 4) 3))
+     (ffi-write-ptr out 0 101) (ffi-write-ptr out 8 202) 0)
+    (t 4)))
 
 ;; The two lifecycle calls recognize distinct handles so swapping them fails the test.
 (def mock-destroy ((comm int)) -> i64 (if (= comm 101) 0 4))
@@ -66,6 +68,10 @@
 ;; Verifies the signed split key and caller-supplied config pointer, including exclusion and malformed success.
 (def mock-split ((comm int) (color i64) (key i64) (out int) (config int)) -> i64 !ffi
   (cond
+    ((and (= comm 101) (fx= color 2147483647) (= key -2147483648) (= config 55))
+     (ffi-write-ptr out 0 404) 0)
+    ((and (= comm 101) (fx= color 17) (fx= key 2147483647) (= config 55))
+     (ffi-write-ptr out 0 505) 0)
     ((not (and (= comm 101) (= key -2147483648) (= config 55))) 4)
     ((fx= color 17) (ffi-write-ptr out 0 303) 0)
     ((or (fx= color -1) (fx= color 16)) 0)
@@ -83,9 +89,10 @@
 (def mock-scatter ((src int) (dst int) (count int) (dtype i64) (op i64) (comm int) (stream int)) -> i64
   (if (and (coll-args-p src dst count dtype comm stream) (fx= op 3)) 0 4))
 
-;; Verifies that broadcast forwards a root, not a reduction enum.
+;; Verifies that broadcast forwards a root, not a reduction enum. The greatest root comes with a source of its own.
 (def mock-broadcast ((src int) (dst int) (count int) (dtype i64) (root i64) (comm int) (stream int)) -> i64
-  (if (and (coll-args-p src dst count dtype comm stream) (fx= root 11)) 0 4))
+  (if (or (and (coll-args-p src dst count dtype comm stream) (fx= root 11))
+          (and (coll-args-p (- src 1) dst count dtype comm stream) (fx= root 2147483647))) 0 4))
 
 ;; Reduce puts both communicator and stream beyond the first six SysV argument registers.
 (def mock-reduce ((src int) (dst int) (count int) (dtype i64) (op i64) (root i64) (comm int) (stream int)) -> i64
@@ -110,6 +117,9 @@
 ;; Group start fails without opening a group.
 (def mock-start-fail () -> i64 4)
 
+;; Fails too, and leaves a state that is neither open nor closed, so that even an ignored call shows.
+(def mock-start-touch () -> i64 !ffi (c-setenv "ALIEN_TEST_NCCL_GROUP" "touched" 1) 4)
+
 ;; Reports a group flush error while recording that the close was attempted.
 (def mock-end-fail () -> i64 !ffi (mock-end) 5)
 
@@ -118,7 +128,7 @@
   (if (= stream 0)
     (if (and (= comm 101) (= count 18446744073709551615) (fx= dtype 0) (fx= peer 7)
              (= buf (if recv 2001 1001))) 0 4)
-    (let* ((base (if recv 8192 4096)) (index (fx+ (fx* peer 2) (if recv 1 0)))
+    (let* ((base (cond ((= stream 45) (if recv 4096 4132)) ((not recv) 4096) ((= stream 44) 4132) (t 8192))) (index (fx+ (fx* peer 2) (if recv 1 0)))
            (expected (fx+ base (fx* peer 12))))
       (if (and (equal (group-state) "open") (= count 3) (fx= dtype 7) (= expected buf) (<= 0 peer) (< peer 3)
                (fx= (ffi-read-i32 comm 0) index))
@@ -434,6 +444,56 @@
            (err-has (n/nccl-all-gather api 1001 2001 1 -1 101 0) "ERR_INVALID_ARG" "ncclAllGather")
            (err-has (n/nccl-all-gather api 1001 2001 1 9 0 0) "ERR_INVALID_ARG" "ncclAllGather")))))
 
+;; Ordinals and extents at their limits. The mocks recognize each boundary tuple and hand back a distinct
+;; handle or status, so a wrapper that narrows one step early cannot pass as a refusal one step late.
+;; no-group can't start a group, and shows any attempt.
+(def- test-boundaries ((api n/NcclApi) (no-group n/NcclApi) (cell i64)) -> nil (!io !ffi !try)
+  (check "error status at the C int limit"
+    (equal (n/nccl-error-string api 2147483647) '(ok . "callback error")))
+  (check "error status one past a C int"
+    (err-has (n/nccl-error-string api 2147483648) "ERR_INVALID_ARG" "ncclGetErrorString"))
+  (let ((out (dl/c-calloc 1 8)))
+    (check "device count at the C int limit writes its handle"
+      (and (not (fx= out 0)) (equal (n/nccl-comm-init-all api out 2147483647 0) '(ok))
+           (= (ffi-read-ptr out 0) 101)))
+    (check "device count one past a C int"
+      (err-has (n/nccl-comm-init-all api out 2147483648 0) "ERR_INVALID_ARG" "ncclCommInitAll"))
+    (dl/c-free out))
+  (check "split color at the C int limit"
+    (equal (n/nccl-comm-split api 101 2147483647 -2147483648 55) '(ok . 404)))
+  (check "split color one past a C int"
+    (err-has (n/nccl-comm-split api 101 2147483648 -2147483648 55) "ERR_INVALID_ARG" "ncclCommSplit"))
+  (check "split key at the C int limit"
+    (equal (n/nccl-comm-split api 101 17 2147483647 55) '(ok . 505)))
+  (check "split key one past a C int"
+    (err-has (n/nccl-comm-split api 101 17 2147483648 55) "ERR_INVALID_ARG" "ncclCommSplit"))
+  (check "split key one below a C int"
+    (err-has (n/nccl-comm-split api 101 17 -2147483649 55) "ERR_INVALID_ARG" "ncclCommSplit"))
+  (check "split color one below the no-color value"
+    (err-has (n/nccl-comm-split api 101 -2 -2147483648 55) "ERR_INVALID_ARG" "ncclCommSplit"))
+  (check "broadcast root at the C int limit"
+    (equal (n/nccl-broadcast api 1002 2001 4294967301 9 2147483647 101 401) '(ok)))
+  (check "broadcast root one past a C int"
+    (err-has (n/nccl-broadcast api 1001 2001 4294967301 9 2147483648 101 401) "ERR_INVALID_ARG" "ncclBroadcast"))
+  ;; Three peers of three f32 values span 36 bytes, so a destination at 4132 starts exactly where the
+  ;; source ends. Moving it one byte lower overlaps, and nothing may be submitted then.
+  (ffi-write-i32 cell 0 0)
+  (check "all-to-all buffers that only touch still submit every pair"
+    (and (equal (n/nccl-all-to-all api 4096 4132 3 7 cell 44) '(ok))
+         (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))
+  (ffi-write-i32 cell 0 0)
+  (check "all-to-all buffers overlapping by one byte submit nothing"
+    (and (err-has (n/nccl-all-to-all no-group 4096 4131 3 7 cell 44) "ERR_INVALID_ARG" "ncclAllToAll")
+         (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+  (ffi-write-i32 cell 0 0)
+  (check "all-to-all with the source right behind the destination submits every pair"
+    (and (equal (n/nccl-all-to-all api 4132 4096 3 7 cell 45) '(ok))
+         (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))
+  (ffi-write-i32 cell 0 0)
+  (check "all-to-all with the source one byte inside the destination submits nothing"
+    (and (err-has (n/nccl-all-to-all no-group 4131 4096 3 7 cell 45) "ERR_INVALID_ARG" "ncclAllToAll")
+         (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed"))))
+
 ;; Runs all native CPU checks. The exact marker is also checked by the ML runner.
 (def main () -> i64 (!io !ffi !try)
   (test-enums)
@@ -449,6 +509,8 @@
     (test-collectives api)
     (test-groups api start end cell)
     (test-gaps api)
+    (let ((touch (ffi-callback mock-start-touch () -> i32)))
+      (test-boundaries api (mock-api touch touch) cell))
     (dl/c-free cell))
   (print "P1_FFI_NCCL_TEST_PASSED")
   0)

@@ -42,7 +42,7 @@
 ;; Counts each verified assertion, including each handle allocated at capacity.
 (def- expect! ((count int) (label str) (want any) (got any)) -> any !ffi
   (if (equal want got) (ffi-write-i64 count 0 (+ (ffi-read-i64 count 0) 1))
-    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+    (error (cat "[FAIL] " label ": expected " (format-sexp want) ", got " (format-sexp got)))))
 
 ;; Fails with both streams if a prerequisite tool runs but fails.
 (def- run! ((args (list str))) -> str !exec
@@ -175,7 +175,11 @@
       (expect! count "PTX-only unaligned i64 ID below vocabulary" 1
         (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids p 1 8 2)))
       (expect! count "PTX-only unaligned i64 ID at vocabulary" 0
-        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids p 1 7 2))))
+        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids p 1 7 2)))
+      (expect! count "no embed IDs need no pointer" 1
+        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids 0 0 0 2)))
+      (expect! count "one embed ID needs a pointer" 0
+        (fxand 1 (call-c-fn (c-fn (c-ptr u32 u32 i32) -> i32) ids 0 1 8 2))))
     (expect! count "PTX-only caller never opens the loader" (if darwin 1 3) (mock-slot f 9))
     (init-case! count mtl "rt_metal_init" "" buf 112
       (if darwin "Metal backend built without generated MSL (ALIEN_ML_HAVE_GENERATED_MSL)"
@@ -361,6 +365,75 @@
     (expect! count "copy bindings, push constants and groups" '(2 36 1 1 1) (vk-packet v))
     (vk-info! count v p 4096 65568 2)))
 
+;; Copies between named buffers with the view at `desc`, for views the full table cannot express.
+(def- vk-copy-at! ((v Vk) (src int) (dst int) (desc int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> i32) (sym! (vk-lib v) "rt_vulkan_copy_strided_f32") (vk-ctx v) src dst desc))
+
+;; Writes one copy view: extents n0, n1 and n2, then source offset and strides and destination offset and strides.
+(def- vk-view! ((p int) (n (list i64)) (w (list i64))) -> any !ffi
+  (ffi-memset p 0 64)
+  (ffi-write-i32 p 0 (nth 0 n)) (ffi-write-i32 p 4 (nth 1 n)) (ffi-write-i32 p 8 (nth 2 n))
+  (ffi-write-i64 p 16 (nth 0 w)) (ffi-write-i64 p 24 (nth 1 w)) (ffi-write-i64 p 32 (nth 2 w))
+  (ffi-write-i64 p 40 (nth 3 w)) (ffi-write-i64 p 48 (nth 4 w)) (ffi-write-i64 p 56 (nth 5 w)))
+
+;; The mock's hash of push constants xs.
+(def- push-hash ((xs (list i64)) (h int)) -> int
+  (if (null xs) h (push-hash (cdr xs) (mod (+ (* h 1000003) (car xs)) 18446744073709551616))))
+;; The nine push constants of a copy. Strides of an axis with one step are sent as 0.
+(def- copy-words ((n (list i64)) (w (list i64))) -> (list i64)
+  (let ((used (lambda ((i i64) (axis i64)) -> i64 (if (fx> (nth axis n) 1) (nth i w) 0))))
+    (list (nth 0 n) (nth 1 n) (nth 2 n) (nth 0 w) (used 1 0) (used 2 1) (nth 3 w) (used 4 0) (used 5 1))))
+
+;; Checks one copy view against its status, then against what reached the driver. A refused view leaves no trace,
+;; while an accepted one runs the whole submission with all nine words of the view as push constants.
+(def- vk-view-case! ((count int) (v Vk) (p int) (label str) (src int) (dst int) (n (list i64)) (w (list i64))
+                     (status i64)) -> any !ffi
+  (vk-view! p n w)
+  (vk-stage! (vk-mock v) 0)
+  (expect! count label status (vk-copy-at! v src dst p))
+  (expect! count (cat label " trace") (if (= status 0) '(9 10 11 12 13 14 15) nil) (vk-trace v))
+  (if (= status 0)
+    (progn (expect! count (cat label " packet") (list 2 36 (nth 0 n) 1 1) (vk-packet v))
+           (expect! count (cat label " push constants") (push-hash (copy-words n w) 0) (mock-slot (vk-mock v) 16)))
+    nil))
+
+;; Adapter limits in a context of their own, because the full table leaves no slot for sized buffers. Allocation
+;; sizes near the top of u64 split into an overflow and a plain refusal, an add fills its buffers exactly, and copy
+;; views sit on the last logical element, the last non-overlapping row stride and the last plane stride.
+(def- vk-boundary! ((count int) (lib int) (mock int) (file str) (p int)) -> any !ffi
+  (let ((v (vk-open! count lib mock file p)))
+    (vk-stage! mock 0)
+    (vk-alloc! count v p 18446744073709551601 -7 0 "allocation whose alignment overflows u64")
+    (expect! count "overflowing allocation does not call driver" nil (vk-trace v))
+    (vk-alloc! count v p 18446744073709551600 -3 0 "allocation one byte below the alignment overflow")
+    (expect! count "oversized allocation does not call driver" nil (vk-trace v))
+    (each (lambda ((row any))
+      (vk-alloc! count v p (car row) 0 (cadr row) (cat "boundary buffer " (str row))))
+      '((16 4096) (16 4097) (16 4098) (64 4099) (64 4100)))
+    (vk-stage! mock 0)
+    (expect! count "add fills three 16-byte buffers exactly" 0 (vk-add! v 4096 4097 4098 4))
+    (expect! count "exact add submission order" '(9 10 11 12 13 14 15) (vk-trace v))
+    (expect! count "exact add bindings, push constants and groups" '(3 4 4 1 1) (vk-packet v))
+    (vk-stage! mock 0)
+    (expect! count "add one element past its buffers" -2 (vk-add! v 4096 4097 4098 5))
+    (expect! count "add at the element limit is a span refusal" -2 (vk-add! v 4096 4097 4098 2147483647))
+    (expect! count "add one element past the limit overflows" -7 (vk-add! v 4096 4097 4098 2147483648))
+    (expect! count "no refused add reached driver" nil (vk-trace v))
+    (vk-view-case! count v p "copy reads the last logical element" 4096 4098 '(1 1 2) '(2 0 0 0 0 0) 0)
+    (vk-view-case! count v p "copy forwards destination offset and zeroes singleton strides" 4096 4098 '(1 1 2) '(2 7 9 1 11 13) 0)
+    (vk-view-case! count v p "copy one element past the source" 4096 4098 '(1 1 2) '(3 0 0 0 0 0) -2)
+    (vk-view-case! count v p "copy rows that only touch" 4099 4100 '(1 2 2) '(0 0 2 0 0 2) 0)
+    (vk-view-case! count v p "copy rows overlapping by one" 4099 4100 '(1 2 2) '(0 0 2 0 0 1) -2)
+    (vk-view-case! count v p "copy planes that only touch" 4099 4100 '(2 1 2) '(0 2 0 0 2 0) 0)
+    (vk-view-case! count v p "copy planes overlapping by one" 4099 4100 '(2 1 2) '(0 2 0 0 1 0) -2)
+    (vk-view-case! count v p "copy planes of two rows that only touch" 4099 4100 '(2 2 2) '(0 4 2 0 4 2) 0)
+    (vk-view-case! count v p "copy planes of two rows overlapping by one" 4099 4100 '(2 2 2) '(0 4 2 0 3 2) -2)
+    ;; Three rows with a gap between them: the plane is (3 - 1) * 3 + 2 = 8 wide, not one row, two strides or 3 * 3.
+    (vk-view-case! count v p "copy planes of three rows that only touch" 4099 4100 '(2 3 2) '(0 6 2 0 8 3) 0)
+    (vk-view-case! count v p "copy planes of three rows overlapping by one" 4099 4100 '(2 3 2) '(0 6 2 0 7 3) -2)
+    (vk-info! count v p 5 176 7)
+    (vk-close! count v)))
+
 ;; A failed submit, wait or fence reset loses the context. Later calls must refuse without touching the driver.
 (def- vk-lost! ((count int) (lib int) (mock int) (file str) (p int)) -> any !ffi
   (each (lambda ((row any))
@@ -390,6 +463,7 @@
       (vk-dispatch! count v buf)
       (expect! count "full driver ownership before teardown" '(4097 4097 4097 1 49 0) (mock-live mock))
       (vk-close! count v))
+    (vk-boundary! count lib mock file buf)
     (vk-lost! count lib mock file buf)
     (expect! count "dlclose Vulkan adapter" 0 (dl-close lib))))
 
@@ -425,7 +499,14 @@
       (ffi-write-i64 q 24 9)
       (ffi-write-u8 q 32 1)
       (expect! count "Metal old handle rejected after reuse" -1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve h p 80 pk))
-      (expect! count "Metal replacement resolves" 1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 36865 p 80 pk)))
+      (expect! count "Metal replacement resolves" 1 (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 36865 p 80 pk))
+      ;; The packed layout allows a buffer word that ends exactly at the stride, and no word that crosses it.
+      ;; A set word at the live flag keeps the slot live whichever of the two offsets the helper reads.
+      (ffi-write-i64 q 32 -1)
+      (expect! count "Metal buffer word ending at the stride" 1
+        (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 36865 p 81 (+ pk 137438953472)))
+      (expect! count "Metal buffer word crossing the stride" -1
+        (call-c-fn (c-fn (i64 c-ptr i64 i64) -> i64) resolve 36865 p 81 (+ pk 141733920768))))
     (ffi-free-buf p 163840)))
 
 ;; Pins rounded capacity, first-match reuse in the live prefix, and the exact admission caps.
@@ -502,7 +583,8 @@
         (ffi-write-i64 q 0 (car row))
         (expect! count (cat "unaligned Metal embed ID " (str row)) (nth 3 row)
           (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) ids q (if (= (nth 2 row) 2) 8 4) 1 (nth 1 row) (nth 2 row))))
-        '((7 8 2 1) (7 7 2 0) (-1 8 2 0) (2500000000 3000000000 0 1) (2500000000 3000000000 1 0) (0 8 3 0))))))
+        '((7 8 2 1) (7 7 2 0) (-1 8 2 0) (2500000000 3000000000 0 1) (2500000000 3000000000 1 0) (2147483647 3000000000 1 1)
+          (2147483648 3000000000 1 0) (0 8 3 0))))))
 
 ;; One planner operation with a request whose spans are all exact: kind, four handles, four byte lengths, arguments,
 ;; then the u32 parameters and the two metadata words (nil if the planner leaves them alone). `caps` lists the
