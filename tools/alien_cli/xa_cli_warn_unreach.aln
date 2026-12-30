@@ -1236,3 +1236,267 @@
                      ",\"symbol\":" (xac-json-str (at w 1))
                      "}"))))
       (xac-warn-json-array file (cdr ws) (cons item acc)))))
+
+;; Packed sorted Unicode 16.0.0 display-width 0 and 2 ranges: `(start << 22) | (end << 1) | wbit` (wbit 0->0, 1->2).
+;; Generated directly from lib/unicode_mods/unicode.aln cp-width across U+0000..U+10FFFF (surrogates default to width 1).
+(def- xac-warn-wtab () -> vec
+  '#(62 532676926 3221227230 4844423442 5976886138 6169824126 6178212740 6190795658
+     6203378574 6442454026 6509562932 6559894584 6757027006 6912216288 7340035514 7377784264
+     7411338704 7423921626 7579110942 7587499554 7717523092 8212451168 8501858278 8577355770
+     8682213426 8703184966 8745128014 8761905242 8963231926 9193918754 9223278910 9437188612
+     9906950772 9915339384 9936310928 9986642586 10003419822 10074723014 10204746498 10452210552
+     10473182088 10523513754 10611594182 10729034748 10741617668 10989081720 11010053252 11035219088
+     11051996314 11077162146 11207185634 11228157162 11278488836 11525952888 11546924426 11572090256
+     11597256090 11685336518 11785999870 11815360002 12062824056 12075406974 12083795592 12134127258
+     12167681708 12222207686 12356425476 12616472448 12670998426 12884908032 12901685256 13136566392
+     13144955008 13178509456 13195286682 13241424044 13295950022 13425973506 13673437560 13686020478
+     13715380620 13740546458 13832821190 13958650370 14206114424 14231280264 14281611930 14369692358
+     14499715842 14805900180 14839454632 14856231852 15237913698 15250496628 15330188444 15774784866
+     15787367800 15871253916 16206798386 16328433258 16336821870 16345210482 16580091644 16643006216
+     16668172046 16697532206 16747863928 16936607628 17368621152 17389592686 17418952820 17435730044
+     17548976306 17574142144 17653833960 17725137156 17737720076 17771274522 17838383418 18253619901
+     18652079102 20791174846 24771571240 24905789030 25040006822 25174224614 25451048810 25463631738
+     25526546316 25539129254 25623015354 25815953438 26327658764 26478653778 26977776196 27007136336
+     27053273700 27082633846 28013769776 28030546998 28278011052 28286399676 28319954112 28328342724
+     28340925656 28399645944 28449977598 28655498652 28991043078 29209146984 29217535604 29242701432
+     29267867268 29439833830 29527914242 29670520650 29695686482 29708269402 29955733452 29964122066
+     29985093594 29993482210 30249334886 30291277934 30937201060 30953978304 31012698576 31058835930
+     31088196072 31104973298 31943834622 34405892126 34527527004 34762408158 35232170464 37690033719
+     37752948309 38558255065 38587615201 38600198119 40789625853 40886094891 41003535471 41104198823
+     41334885631 41381023007 41418771751 41477492035 41515240791 41594932605 41624292747 41666235805
+     41691401641 41783676373 41817230823 41829813739 41850785269 41863368187 41896922635 41917894167
+     42043723345 42194718361 42203106973 42224078507 42240855727 42500902703 42614148961 42677063551
+     46284166713 46506464929 46527436459 48247101922 48851081982 49257929726 49929018675 50042265063
+     50465890219 51472523347 51715792986 51732570237 51812262189 52181360948 52189749759 52634346079
+     52818895559 53032805064 53036999453 53217354699 53615813693 53821334671 54022719769 176697723277
+     178706795748 178727767290 178903928126 179247861218 180397101060 180413878284 180434849814 180543901772
+     180573261912 181210796426 181328237026 181458260478 181621838426 181760250530 181865108217 181999325956
+     182213235558 182225818482 182250984314 182422950858 182708163676 182741718116 182758495340 182817215622
+     182854964376 183056291064 183274394976 183282783592 183303755120 183333115262 183345698178 183526053338
+     183567996396 184570435530 184583018448 184603989978 184683704135 231592800140 231706046454 267361842687
+     269635155516 272730553374 272797662259 272864771166 272931880101 273082875085 273166761175 273800101374
+     273808490177 274475384640 274743820237 274810929142 277012939770 277965047232 278594193140 285619655686
+     285636432908 285665793054 285850342516 285879702654 286575957452 288987683406 289277090522 290627657048
+     290967395838 291277774496 291529432842 292062109698 292292796556 292527677664 292540260584 292590592258
+     292808696172 292833862004 292850639226 292871610756 292917748122 293131657732 293295235670 293320401512
+     293614002918 293668528898 293895021436 293974713240 293999879070 294402532450 294423503976 294431892590
+     294465447036 294478029954 295140730302 295157507540 295279142402 295526606456 295547577984 295706961624
+     295748904680 296063477632 296143169436 296151558048 296159946660 296222861252 296587765886 296629708936
+     296646486156 296747149500 297103665520 297133025652 297153997184 297166580102 298173213546 298215156602
+     298227739520 298349374394 298714279028 298756222074 298764610688 299217595734 299225984346 299238567274
+     299267927406 299695746618 299704135230 299716718154 299737689686 300844986478 300886929524 301969060472
+     301981643388 302002614918 302610789294 302635955126 302661120960 302799533076 303009248368 303042802812
+     303093134478 303135077548 303168631990 303374153004 303432873266 305144150124 305177704570 305207064702
+     305555192142 305655855456 305689409894 305701992812 306222086764 306259835508 306268224122 306280807050
+     306314361486 306620545826 306641517354 306649905966 308109524456 308164050434 308390542964 308432486016
+     308440874628 308541537972 330913966208 331010435242 379156873810 379219788382 389701359080 389969794668
+     392331188934 392347966164 394394787486 394663223076 395002961863 395019739080 395070070755 395137191919
+     420906998187 426271513105 463789580263 463810551799 463844106237 463856689733 465140146789 465265975973
+     465286947499 465349862095 465400194551 477400103228 477412686150 497142701658 497344028300 499722199762
+     499772531460 499848028950 500003218266 500640752776 501437671085 501840324333 508953867372 509201331416
+     509444601066 509507515656 509603984702 509629150558 515396321292 515429875760 515509567554 515543121992
+     515555704916 515996107038 516671390316 518273615196 518533662174 520681146846 521763277790 524858675628
+     525345215124 532592975881 533444419999 534245532445 534258115381 534723683333 534790792311 534992118929
+     535059227811 535126336715 535797425729 535986169451 536028112633 536325908263 536468514709 536665647015
+     536736950241 536820836329 536837613693 537139603585 537147992569 537940716155 538259483293 538280454863
+     538456615669 538569861933 538632776521 538997681311 539555523979 539874291097 539891068325 539912039855
+     539941399999 540004314585 540042063353 541031919575 541099028449 542290211445 542491538059 542537675775
+     543783384313 543850493203 543913407885 544177649081 544248952275 544320255473 549756207099 824634245115
+     3848292540414))
+
+;; Binary search `tbl` for scalar `cp`, returning 0 or 2 on match and 1 otherwise.
+(def- xac-warn-wtab-bsearch ((tbl vec) (cp i64) (lo i64) (hi i64)) -> i64
+  (if (fx> lo hi)
+    1
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (ent (at tbl mid))
+           (st (fxshr ent 22))
+           (en (fxand (fxshr ent 1) 2097151)))
+      (cond
+        ((fx< cp st) (xac-warn-wtab-bsearch tbl cp lo (fx- mid 1)))
+        ((fx> cp en) (xac-warn-wtab-bsearch tbl cp (fx+ mid 1) hi))
+        ((fx= (fxand ent 1) 1) 2)
+        (t 0)))))
+
+;; Terminal display width (0, 1, or 2) of decoded scalar `cp` (invalid byte `-1` renders as width 1).
+(def- xac-warn-cp-width ((cp i64)) -> i64
+  (cond
+    ((fx< cp 0) 1)
+    ((and (fx>= cp 32) (fx< cp 127)) 1)
+    ((fx< cp 127) 0)
+    (t (xac-warn-wtab-bsearch (xac-warn-wtab) cp 0 (fx- (vec-len (xac-warn-wtab)) 1)))))
+
+;; Decode one UTF-8 scalar at `text[i..end)` returning `(cons cp next-i)`; invalid bytes yield `(cons -1 (fx+ i 1))`.
+(def- xac-warn-utf8-dec ((text str) (i i64) (end i64)) -> (pair i64 i64)
+  (let ((b0 (at text i)))
+    (cond
+      ((fx< b0 128) (cons b0 (fx+ i 1)))
+      ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) end)
+            (fx= (fxand (at text (fx+ i 1)) 192) 128))
+       (cons (fxor (fxshl (fxand b0 31) 6) (fxand (at text (fx+ i 1)) 63)) (fx+ i 2)))
+      ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) end)
+            (fx= (fxand (at text (fx+ i 1)) 192) 128)
+            (fx= (fxand (at text (fx+ i 2)) 192) 128))
+       (let ((b1 (at text (fx+ i 1))))
+         (if (or (and (fx= b0 224) (fx< b1 160)) (and (fx= b0 237) (fx>= b1 160)))
+           (cons -1 (fx+ i 1))
+           (cons (fxor (fxshl (fxand b0 15) 12)
+                       (fxor (fxshl (fxand b1 63) 6) (fxand (at text (fx+ i 2)) 63)))
+                 (fx+ i 3)))))
+      ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) end)
+            (fx= (fxand (at text (fx+ i 1)) 192) 128)
+            (fx= (fxand (at text (fx+ i 2)) 192) 128)
+            (fx= (fxand (at text (fx+ i 3)) 192) 128))
+       (let ((b1 (at text (fx+ i 1))))
+         (if (or (and (fx= b0 240) (fx< b1 144)) (and (fx= b0 244) (fx>= b1 144)))
+           (cons -1 (fx+ i 1))
+           (cons (fxor (fxshl (fxand b0 7) 18)
+                       (fxor (fxshl (fxand b1 63) 12)
+                             (fxor (fxshl (fxand (at text (fx+ i 2)) 63) 6)
+                                   (fxand (at text (fx+ i 3)) 63))))
+                 (fx+ i 4)))))
+      (t (cons -1 (fx+ i 1))))))
+
+;; Return byte bounds `(cons start end)` of 1-based line `target` in `text`, dropping one trailing CR without copying the line.
+(def- xac-warn-line-bounds ((text str) (starts any) (target i64)) -> (pair i64 i64)
+  (if (or (fx< target 1) (fx> target (len starts)))
+    (cons 0 0)
+    (let* ((i (at starts (fx- target 1)))
+           (end (if (fx< target (len starts)) (fx- (at starts target) 1) (len text)))
+           (e2 (if (and (fx> end i) (fx= (at text (fx- end 1)) 13)) (fx- end 1) end)))
+      (cons i e2))))
+
+;; Repeat single-character string `ch` `n` times (clamped to 0..256).
+(def- xac-warn-rep ((ch str) (n i64) (acc xac-StrList)) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (xac-warn-rep ch (fx- (if (fx> n 256) 256 n) 1) (cons ch acc))))
+
+;; Snap byte offset `i` off UTF-8 continuation bytes (`0x80..0xBF`), moving forward (`fwd`=t) or backward within `[lo, hi]`.
+(def- xac-warn-utf8-snap ((text str) (lo i64) (i i64) (hi i64) (fwd bool)) -> i64
+  (if (and (if fwd (fx< i hi) (fx> i lo)) (fx< i hi) (fx= (fxand (at text i) 192) 128))
+    (xac-warn-utf8-snap text lo (if fwd (fx+ i 1) (fx- i 1)) hi fwd)
+    i))
+
+;; Scan raw `|...|` pipe-quoted token end within `lim`, respecting backslash escapes.
+(def- xac-warn-pipe-end ((src str) (i i64) (lim i64)) -> i64
+  (cond
+    ((fx>= i lim) lim)
+    ((fx= (at src i) 92) (if (fx< (fx+ i 1) lim) (xac-warn-pipe-end src (fx+ i 2) lim) lim))
+    ((fx= (at src i) 124) (fx+ i 1))
+    (t (xac-warn-pipe-end src (fx+ i 1) lim))))
+
+;; Compute raw byte end of warned token starting at `c1` within line end `le` (capped at 64 bytes past `c1`).
+(def- xac-warn-tok-end ((src str) (c1 i64) (le i64) (sym str)) -> i64
+  (let* ((nl-in-sym (string-find sym "\n" 0))
+         (cap (let ((c (fx+ c1 64))) (if (fx< c le) c le))))
+    (cond
+      ((fx>= c1 le) le)
+      ((fx= (at src c1) 124) (xac-warn-utf8-snap src c1 (xac-warn-pipe-end src (fx+ c1 1) cap) le nil))
+      (t
+       (let* ((w0 (if (fx>= nl-in-sym 0) (fx+ nl-in-sym 1) (len sym)))
+              (avail (fx- le c1))
+              (w1 (let ((r (if (fx> w0 0) w0 1))) (if (fx> r avail) avail r)))
+              (w2 (if (fx> w1 64) 64 w1)))
+         (xac-warn-utf8-snap src c1 (fx+ c1 w2) le nil))))))
+
+;; Build caret padding across `src[i..end)` by terminal display width while preserving tabs; returns `(cons pad-str vis)`.
+(def- xac-warn-caret-pad ((src str) (i i64) (end i64) (vis i64) (acc xac-StrList)) -> (pair str i64)
+  (cond
+    ((fx>= i end) (cons (bytes-concat (reverse acc)) vis))
+    ((fx= (at src i) 9)
+     (let ((step (fx- 8 (fxand vis 7))))
+       (xac-warn-caret-pad src (fx+ i 1) end (fx+ vis step) (cons "\t" acc))))
+    (t
+     (let* ((d (xac-warn-utf8-dec src i end))
+            (w (xac-warn-cp-width (car d)))
+            (sp (cond ((fx= w 0) "") ((fx= w 2) "  ") (t " "))))
+       (xac-warn-caret-pad src (cdr d) end (fx+ vis w) (if (fx= w 0) acc (cons sp acc)))))))
+
+;; Compute terminal column width of `src[i..end)` starting at visual column `vis` (tabs expand to 8-column stops).
+(def- xac-warn-span-cols ((src str) (i i64) (end i64) (vis i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i end) acc)
+    ((fx= (at src i) 9)
+     (let ((step (fx- 8 (fxand vis 7))))
+       (xac-warn-span-cols src (fx+ i 1) end (fx+ vis step) (fx+ acc step))))
+    (t
+     (let* ((d (xac-warn-utf8-dec src i end))
+            (w (xac-warn-cp-width (car d))))
+       (xac-warn-span-cols src (cdr d) end (fx+ vis w) (fx+ acc w))))))
+
+;; Window line span `[ls, le)` around token `[c1, te)` on UTF-8 boundaries, keeping displayed snippet `<= 240` bytes
+;; even when `ls` starts on an invalid continuation byte.
+(def- xac-warn-window-span ((src str) (ls i64) (le i64) (c1 i64) (te i64)) -> vec
+  (let ((n (fx- le ls)))
+    (if (fx<= n 240)
+      (vec ls le nil nil)
+      (let* ((raw-ws (cond ((fx<= (fx- te ls) 237) ls) ((fx>= c1 (fx- le 237)) (fx- le 237)) (t (fx- c1 64))))
+             (ws0 (cond ((fx< raw-ws ls) ls) ((fx> raw-ws c1) c1) (t raw-ws)))
+             (ws (if (fx> ws0 ls) (xac-warn-utf8-snap src ls ws0 c1 t) ls))
+             (raw-we (cond ((fx<= (fx- te ls) 237) (fx+ ls 237)) ((fx>= c1 (fx- le 237)) le) (t (fx+ ws 234))))
+             (we0 (cond ((fx> raw-we le) le) ((fx< raw-we te) te) (t raw-we)))
+             (we (xac-warn-utf8-snap src te we0 le nil)))
+        (vec ws we (fx> ws ls) (fx< we le))))))
+
+;; Format one warning entry into a plain line or a windowed, display-column-aligned rich diagnostic.
+(def- xac-warn-format-one ((file str) (src str) (starts any) (w vec) (plain bool)) -> str
+  (let* ((kind (at w 0)) (sym (at w 1)) (msg (at w 2))
+         (ln (at w 3)) (col (at w 4)) (lstr (str ln)) (cstr (str col)))
+    (if plain
+      (cat file ":" lstr ":" cstr ": warning[" kind "]: " msg "\n")
+      (let* ((lb (xac-warn-line-bounds src starts ln))
+             (ls (car lb)) (le (cdr lb)) (ll (fx- le ls))
+             (c0 (if (fx> col 0) (fx- col 1) 0))
+             (c1 (fx+ ls (if (fx> c0 ll) ll c0)))
+             (te (xac-warn-tok-end src c1 le sym))
+             (win (xac-warn-window-span src ls le c1 te))
+             (ws0 (at win 0)) (we0 (at win 1)) (hp (at win 2)) (ht (at win 3))
+             (shown (cat (if hp "..." "") (sub src ws0 we0) (if ht "..." "")))
+             (gw (fx+ (len lstr) 5))
+             (pr (xac-warn-caret-pad src ws0 c1 (if hp (fx+ gw 3) gw) (if hp (list "   ") nil)))
+             (sc (xac-warn-span-cols src c1 te (cdr pr) 0))
+             (cw (cond ((fx<= sc 0) 1) ((fx> sc 256) 256) (t sc))))
+        (cat "warning[" kind "]: " msg "\n"
+             "  --> " file ":" lstr ":" cstr "\n"
+             "  " lstr " | " shown "\n"
+             "  " (xac-warn-rep " " (len lstr) nil) " | "
+             (car pr) (xac-warn-rep "^" cw nil) "\n")))))
+
+;; Format located warnings into a single accumulated string using the precomputed line-start vector `starts`.
+(def- xac-warn-format-loop ((file str) (src str) (starts any) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
+  (if (null ws)
+    (bytes-concat (reverse acc))
+    (xac-warn-format-loop file src starts (cdr ws) plain
+      (cons (xac-warn-format-one file src starts (car ws) plain) acc))))
+
+;; Format located warnings as a single string (used by `--surface-map` and pure callers).
+(def xac-warn-format-text ((file str) (src str) (ws (list vec)) (plain bool) (acc xac-StrList)) -> str
+  (let ((starts (if (or plain (null ws))
+                  nil
+                  (let ((rev (xac-warn-line-starts src 0 (list 0))))
+                    (xac-warn-fill-vec (vec-make (len rev) nil) rev (fx- (len rev) 1))))))
+    (xac-warn-format-loop file src starts ws plain acc)))
+
+;; Stream formatted warnings directly to stderr in bounded 64 KiB chunks so large warning counts never exceed string limits.
+(def- xac-warn-emit-loop ((file str) (src str) (starts any) (ws (list vec)) (plain bool) (acc xac-StrList) (blen i64)) -> nil (!io !fs)
+  (cond
+    ((null ws)
+     (if (null acc) nil (xac-write-stderr (bytes-concat (reverse acc)))))
+    (t
+     (let* ((txt (xac-warn-format-one file src starts (car ws) plain))
+            (nblen (fx+ blen (len txt)))
+            (nacc (cons txt acc)))
+       (if (fx>= nblen 65536)
+         (progn
+           (xac-write-stderr (bytes-concat (reverse nacc)))
+           (xac-warn-emit-loop file src starts (cdr ws) plain nil 0))
+         (xac-warn-emit-loop file src starts (cdr ws) plain nacc nblen))))))
+
+;; Stream located warnings for `file` to stderr in rich or plain mode without buffering the full report in one string.
+(def xac-warn-emit-stderr ((file str) (src str) (ws (list vec)) (plain bool)) -> nil (!io !fs)
+  (let ((starts (if (or plain (null ws))
+                  nil
+                  (let ((rev (xac-warn-line-starts src 0 (list 0))))
+                    (xac-warn-fill-vec (vec-make (len rev) nil) rev (fx- (len rev) 1))))))
+    (xac-warn-emit-loop file src starts ws plain nil 0)))

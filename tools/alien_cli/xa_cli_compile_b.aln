@@ -936,7 +936,8 @@
                       (let ((mr (xac-surface-map-run opts "--json-warnings" raw-wj)))
                         (if (and (car mr) (fx> (len (xac-trim (cdr mr))) 0)) (xac-trim (cdr mr)) raw-wj))
                       raw-wj))
-             (wtxt (if (or (null ws) is-json (and is-efj (get opts "warn-error")))
+             (stream-p (and (not is-json) (not smap-p) (not (and is-efj (get opts "warn-error")))))
+             (wtxt (if (or (null ws) is-json stream-p (and is-efj (get opts "warn-error")))
                      ""
                      (let* ((pl (xac-diag-plain-p opts)) (wt (xac-warn-format-text file-p src ws pl nil)))
                        (if smap-p (let ((mr (xac-surface-map-run opts (if pl "--plain" "") wt))) (if (car mr) (cdr mr) wt)) wt)))))
@@ -947,10 +948,16 @@
              (is-efj (xac-efj-emit-warnings opts file-p src ws smap-p))
              (is-json
               (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}")))
+             (stream-p
+              (progn (xac-warn-emit-stderr file-p src ws (xac-diag-plain-p opts))
+                     (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n")))
              (t (progn (xac-write-stderr wtxt) (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n"))))
            (cons nil 1))
           (t
-           (if (not is-json) (xac-write-stderr wtxt) nil)
+           (cond
+             (is-json nil)
+             (stream-p (xac-warn-emit-stderr file-p src ws (xac-diag-plain-p opts)))
+             (t (xac-write-stderr wtxt)))
            (cons t (if need-wj (put opts "warn-json" wjson) opts))))))))
 
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
