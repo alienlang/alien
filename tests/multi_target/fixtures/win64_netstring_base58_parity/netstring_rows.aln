@@ -1,0 +1,163 @@
+(import netstring_checked :as ns)
+(import observe :as obs)
+
+;; Validate an interior slice and record the status and each metadata slot.
+(def- nval ((tag str) (wire str) (max-len i64) (max-payload i64) (flags i64) (slots i64))
+  -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-into src sp ep max-len max-payload flags (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Validate an SCGI header frame through the reusable scratch buffer.
+(def- sval ((tag str) (wire str)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-scgi-into src sp ep 100 100 4 4 (i64-vec-make 18 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots-10 m 0 "")))))
+
+;; Validate an SCGI header frame with explicit length budgets.
+(def- sval-caps ((tag str) (wire str) (max-len i64) (max-payload i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-scgi-into src sp ep max-len max-payload 4 4 (i64-vec-make 18 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots-10 m 0 "")))))
+
+;; Validate a multi-frame stream over an interior slice.
+(def- sval-stream ((tag str) (wire str) (max-frames i64) (flags i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-stream-into src sp ep 100 100 max-frames flags (i64-vec-make 12 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Validate a multi-frame stream with explicit length budgets.
+(def- sval-stream-caps ((tag str) (wire str) (max-len i64) (max-payload i64) (max-frames i64) (flags i64))
+  -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-stream-into src sp ep max-len max-payload max-frames flags (i64-vec-make 12 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Validate an SCGI stream over an interior slice with explicit budgets.
+(def- sval-scgi-stream-caps ((tag str) (wire str) (max-len i64) (max-payload i64) (max-frames i64) (flags i64))
+  -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (ns/netstring-validate-scgi-stream-into src sp ep max-len max-payload max-frames 4 flags (i64-vec-make 18 703))))
+    (print (cat tag "=" (str (ns/netstring-meta-rc m)) (obs/slots-10 m 0 "")))))
+
+;; Scan one frame with the streaming scanner and record its four slots.
+(def- scan ((tag str) (wire str) (max-payload i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((o !i64-vec) (ns/netstring-next-frame-into src sp ep max-payload (i64-vec-make 4 703))))
+    (print (cat tag "=" (obs/slots o 0 "")))))
+
+;; Wire length for one payload length.
+(def- ws ((tag str) (n i64)) -> nil !io
+  (print (cat tag "=" (str (ns/netstring-wire-size n)))))
+
+;; SCGI scratch length for one header budget.
+(def- sclen ((tag str) (h i64)) -> nil !io
+  (print (cat tag "=" (str (ns/netstring-scgi-meta-len h)))))
+
+;; Diagnostic for one error code.
+(def- emsg ((tag str) (rc i64)) -> nil !io
+  (print (cat tag "=" (ns/netstring-err-msg rc))))
+
+;; Emit one payload and include the destination guard bytes.
+(def- emit ((tag str) (payload str) (plen i64) (extra i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead payload "q^"))) (sp (len lead))
+         (size (ns/netstring-wire-size plen)) (cap (fx+ (fx+ 5 size) extra))
+         ((out !u8-vec) (ns/netstring-emit-into (u8-vec-make cap 165) 5 src sp plen)))
+    (print (cat tag "=" (str size) ":" (obs/buffer-hex out 0 (strbuf-new cap))))))
+
+;; Constant rows for flags and the incomplete code.
+(def- consts () -> nil !io
+  (print (cat "flag-trailing=" (str (ns/netstring-flag-allow-trailing-bytes))))
+  (print (cat "flag-empty=" (str (ns/netstring-flag-allow-empty-stream))))
+  (print (cat "flag-scgi=" (str (ns/netstring-flag-scgi-headers))))
+  (print (cat "err-incomplete=" (str (ns/netstring-err-incomplete)))))
+
+;; Wire size at digit boundaries and at the overflow cap.
+(def- sizes () -> nil !io
+  (ws "ws-zero" 0)
+  (ws "ws-one" 1)
+  (ws "ws-nine" 9)
+  (ws "ws-ten" 10)
+  (ws "ws-nine9" 99)
+  (ws "ws-hundred" 100)
+  (ws "ws-max" 1152921504606846954)
+  (ws "ws-max-plus" 1152921504606846955)
+  (ws "ws-neg" -1)
+  (sclen "scgi-len-zero" 0)
+  (sclen "scgi-len-cap" 16777211)
+  (sclen "scgi-len-over" 16777212)
+  (sclen "scgi-len-neg" -1))
+
+;; Byte and payload budgets with distinct caps.
+(def- budgets () -> nil !io
+  (nval "max-len-at" "3:abc," 6 100 0 12)
+  (nval "max-len-over" "3:abc," 5 100 0 12)
+  (nval "max-len-neg" "3:abc," -1 100 0 12)
+  (sval-caps "scgi-max-len-at" (cat "24:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ",") 28 100)
+  (sval-caps "scgi-max-len-over" (cat "24:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ",") 27 100)
+  (sval-stream-caps "stream-max-len-at" "3:abc," 6 100 2 0)
+  (sval-stream-caps "stream-max-len-over" "3:abc," 5 100 2 0)
+  (sval-scgi-stream-caps "scgi-stream-max-len-at" (cat "24:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ",") 28 100 2 4)
+  (sval-scgi-stream-caps "scgi-stream-max-len-over" (cat "24:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ",") 27 100 2 4)
+  (nval "max-payload-at" "3:abc," 100 3 0 12)
+  (nval "max-payload-over" "3:abc," 100 2 0 12)
+  (nval "max-payload-neg" "3:abc," 100 -1 0 12))
+
+;; Grammar refusals with generous budgets.
+(def- grammar () -> nil !io
+  (nval "empty-prefix" ":," 100 100 0 12)
+  (nval "leading-zero" "01:a," 100 100 0 12)
+  (nval "non-digit-plus" "+1:a," 100 100 0 12)
+  (nval "non-digit-letter" "1a:b," 100 100 0 12)
+  (nval "overflow-len" "1152921504606846976:a," 100 100 0 12)
+  (nval "missing-comma" "3:abcX" 100 100 0 12)
+  (nval "trailing" "1:a,XYZ" 100 100 0 12)
+  (nval "trailing-allowed" "1:a,XYZ" 100 100 1 12)
+  (nval "incomplete-payload" "5:abc" 100 100 0 12)
+  (nval "incomplete-prefix" "5" 100 100 0 12)
+  (nval "empty-refused" "" 100 100 0 12)
+  (nval "empty-allowed" "" 100 100 2 12)
+  (nval "flags-over" "3:abc," 100 100 8 12)
+  (nval "flags-neg" "3:abc," 100 100 -1 12)
+  (emsg "err-ok" 0)
+  (emsg "err-neg1" -1)
+  (emsg "err-neg14" -14)
+  (emsg "err-unknown" 7))
+
+;; Stream, scan and emit paths.
+(def- access () -> nil !io
+  (sval-stream "stream-ok" "3:abc,2:de," 2 0)
+  (sval-stream "stream-over" "3:abc,2:de," 1 0)
+  (sval-stream-caps "stream-max-payload-at" "1:a,3:abc," 100 3 2 0)
+  (sval-stream-caps "stream-max-payload-over" "1:a,3:abc," 100 2 2 0)
+  (scan "scan-ok" "5:hello," 100)
+  (scan "scan-incomplete" "5:ab" 100)
+  (emit "emit-ok" "abc" 3 2)
+  (emit "emit-short" "abc" 3 -1)
+  (emit "emit-neg" "abc" -1 2))
+
+;; SCGI blocks with NUL-terminated pairs.
+(def- scgi () -> nil !io
+  (sval "scgi-ok" (cat "24:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ","))
+  (sval "scgi-dup" (cat "32:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) "X" (bytes-byte 0) "1" (bytes-byte 0) "X" (bytes-byte 0) "2" (bytes-byte 0) ","))
+  (sval "scgi-missing" (cat "17:" "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) ","))
+  (sval "scgi-first" (cat "24:" "SCGI" (bytes-byte 0) "1" (bytes-byte 0) "CONTENT_LENGTH" (bytes-byte 0) "0" (bytes-byte 0) ","))
+  (sval "scgi-bad-cl" (cat "25:" "CONTENT_LENGTH" (bytes-byte 0) "01" (bytes-byte 0) "SCGI" (bytes-byte 0) "1" (bytes-byte 0) ",")))
+
+;; Print every netstring row in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (sizes)
+  (budgets)
+  (grammar)
+  (access)
+  (scgi)
+  (print "complete")
+  0)

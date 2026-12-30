@@ -1,0 +1,28 @@
+(module observe
+  (export input slots slots-10 buffer-hex)
+
+  (import str :as s)
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Allocate exactly the number of input bytes.
+  (def input ((text str)) -> u8-vec
+    (fill text 0 (u8-vec-make (len text) 0)))
+
+  ;; Show the entire metadata vector, including any slots after the record.
+  (def slots ((buf &i64-vec) (i i64) (out str)) -> str
+    (if (fx= i (i64-vec-len buf)) out
+      (slots buf (fx+ i 1) (cat out ":" (str (i64-vec-ref buf i))))))
+
+  ;; Show the entire destination, including the prefix and suffix sentinels.
+  (def buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+      (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Show only the first ten metadata slots, hiding scratch beyond the record.
+  (def slots-10 ((buf &i64-vec) (i i64) (out str)) -> str
+    (if (or (fx>= i 10) (fx>= i (i64-vec-len buf))) out
+      (slots-10 buf (fx+ i 1) (cat out ":" (str (i64-vec-ref buf i)))))))

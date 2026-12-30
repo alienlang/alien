@@ -1,0 +1,148 @@
+(import base58_checked :as b58)
+(import observe :as obs)
+
+;; Validate an interior slice and record the status and each metadata slot.
+(def- bval ((tag str) (wire str) (flags i64) (max-len i64) (slots i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (b58/b58-validate-into src sp ep flags max-len (i64-vec-make slots 703))))
+    (print (cat tag "=" (str (b58/b58-meta-rc m)) (obs/slots m 0 "")))))
+
+;; Check a decode capacity and emit the destination guard bytes.
+(def- dec ((tag str) (wire str) (flags i64) (max-len i64) (dst-len i64) (wp i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^"))) (sp (len lead)) (ep (fx+ sp (len wire)))
+         (need (b58/b58-decode-check src sp ep flags max-len dst-len wp))
+         ((dst !u8-vec) (b58/b58-decode-into src sp ep flags max-len (u8-vec-make dst-len 165) wp)))
+    (print (cat tag "=" (str need) ":" (obs/buffer-hex dst 0 (strbuf-new dst-len))))))
+
+;; Check an encode capacity and emit the destination guard bytes.
+(def- enc ((tag str) (raw str) (flags i64) (max-len i64) (dst-len i64) (wp i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead raw "q^"))) (sp (len lead)) (ep (fx+ sp (len raw)))
+         (need (b58/b58-encode-check src sp ep flags max-len dst-len wp))
+         ((dst !u8-vec) (b58/b58-encode-into src sp ep flags max-len (u8-vec-make dst-len 165) wp)))
+    (print (cat tag "=" (str need) ":" (obs/buffer-hex dst 0 (strbuf-new dst-len))))))
+
+;; Decoded upper bound for one input length.
+(def- dmax ((tag str) (n i64)) -> nil !io
+  (print (cat tag "=" (str (b58/b58-decoded-max-size n)))))
+
+;; Encoded upper bound for one raw length.
+(def- emax ((tag str) (n i64)) -> nil !io
+  (print (cat tag "=" (str (b58/b58-encoded-max-size n)))))
+
+;; Diagnostic for one error code.
+(def- emsg ((tag str) (code i64)) -> nil !io
+  (print (cat tag "=" (b58/b58-err-msg code))))
+
+;; Validate an interior slice and record the plain status code.
+(def- bcheck ((tag str) (wire str) (flags i64) (max-len i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire))))
+    (print (cat tag "=" (str (b58/b58-validate src sp ep flags max-len))))))
+
+;; Exact decoded length for one Base58 input.
+(def- dec-exact ((tag str) (wire str) (flags i64) (max-len i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead wire "q^")))
+         (sp (len lead)) (ep (fx+ sp (len wire)))
+         ((w !i64-vec) (b58/b58-decode-exact-size-into src sp ep flags max-len (i64-vec-make 16 703))))
+    (print (cat tag "=" (str (i64-vec-ref w 0))))))
+
+;; Exact encoded length for one raw input.
+(def- enc-exact ((tag str) (raw str) (flags i64) (max-len i64)) -> nil !io
+  (let* ((lead "x?!") (src (obs/input (cat lead raw "q^"))) (sp (len lead)) (ep (fx+ sp (len raw)))
+         ((w !i64-vec) (b58/b58-encode-exact-size-into src sp ep flags max-len (i64-vec-make 16 703))))
+    (print (cat tag "=" (str (i64-vec-ref w 0))))))
+
+;; Constant rows for flags and the default budget.
+(def- consts () -> nil !io
+  (print (cat "flag-none=" (str (b58/B58-FLAG-NONE))))
+  (print (cat "flag-flickr=" (str (b58/B58-FLAG-FLICKR-ALPHABET))))
+  (print (cat "flag-allow-empty=" (str (b58/B58-FLAG-ALLOW-EMPTY))))
+  (print (cat "default-max-len=" (str (b58/B58-DEFAULT-MAX-LEN)))))
+
+;; Size bounds at the fixnum cap and at small lengths.
+(def- sizes () -> nil !io
+  (dmax "dmax-zero" 0)
+  (dmax "dmax-max" 1152921504606846975)
+  (dmax "dmax-neg" -1)
+  (emax "emax-zero" 0)
+  (emax "emax-one" 1)
+  (emax "emax-neg" -1)
+  (emsg "err-ok" 0)
+  (emsg "err-neg1" -1)
+  (emsg "err-neg4" -4)
+  (emsg "err-unknown" 9))
+
+;; Grammar and budget refusals with generous room.
+(def- grammar () -> nil !io
+  (bval "ok-single" "1" 0 100 12)
+  (bval "ok-two" "2" 0 100 12)
+  (bval "ok-ones" "111" 0 100 12)
+  (bval "ok-z" "z" 0 100 12)
+  (bval "bad-zero" "0" 0 100 12)
+  (bval "bad-upper-o" "O" 0 100 12)
+  (bval "bad-lower-l" "l" 0 100 12)
+  (bval "bad-space" " " 0 100 12)
+  (bval "bad-after-good" "11z0" 0 100 12)
+  (bval "flickr-meta" "2" 1 100 12)
+  (bval "flags-over" "1" 4 100 12)
+  (bval "flags-neg" "1" -1 100 12)
+  (bval "max-len-at" "1111" 0 4 12)
+  (bval "max-len-over" "1111" 0 3 12)
+  (bcheck "val-max-len-at" "1111" 0 4)
+  (bcheck "val-max-len-over" "1111" 0 3)
+  (dec-exact "dec-exact-max-len-at" "1111" 0 4)
+  (dec-exact "dec-exact-max-len-over" "1111" 0 3)
+  (enc-exact "enc-exact-max-len-at" "1111" 0 4)
+  (enc-exact "enc-exact-max-len-over" "1111" 0 3)
+  (bval "empty-refused" "" 0 100 12)
+  (bval "empty-allowed" "" 2 100 12)
+  (bval "empty-flickr" "" 3 100 12)
+  (bcheck "val-empty-refused" "" 0 100)
+  (bcheck "val-empty-allowed" "" 2 100)
+  (dec-exact "dec-exact-empty-refused" "" 0 100)
+  (dec-exact "dec-exact-empty-allowed" "" 2 100)
+  (enc-exact "enc-exact-empty-refused" "" 0 100)
+  (enc-exact "enc-exact-empty-allowed" "" 2 100)
+  (bval "meta-short" "1" 0 100 9))
+
+;; Decode capacity and content at exact room and one byte short.
+(def- decode-rows () -> nil !io
+  (dec "dec-max-len-at" "1111" 0 4 10 0)
+  (dec "dec-max-len-over" "1111" 0 3 10 0)
+  (dec "dec-room-at" "1" 0 100 1 0)
+  (dec "dec-room-short" "1" 0 100 1 1)
+  (dec "dec-two-at" "2" 0 100 3 2)
+  (dec "dec-two-short" "2" 0 100 2 2)
+  (dec "dec-ones" "111" 0 100 5 2)
+  (dec "dec-z" "z" 0 100 4 2)
+  (dec "dec-bad" "0" 0 100 5 2)
+  (dec "dec-flickr" "2" 1 100 4 2)
+  (dec "dec-empty-refused" "" 0 100 5 2)
+  (dec "dec-empty-allowed" "" 2 100 5 2)
+  (dec "dec-long-at" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" 0 256 73 0)
+  (dec "dec-long-short" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" 0 256 72 0))
+
+;; Encode capacity and content at exact room and one byte short.
+(def- encode-rows () -> nil !io
+  (enc "enc-max-len-at" "1111" 0 4 10 0)
+  (enc "enc-max-len-over" "1111" 0 3 10 0)
+  (enc "enc-zero-byte" (bytes-byte 0) 0 100 3 1)
+  (enc "enc-one-byte" (bytes-byte 1) 0 100 2 1)
+  (enc "enc-one-short" (bytes-byte 1) 0 100 1 1)
+  (enc "enc-two-zero" (cat (bytes-byte 0) (bytes-byte 0)) 0 100 4 1)
+  (enc "enc-abc" "abc" 0 100 5 1)
+  (enc "enc-abc-short" "abc" 0 100 4 1)
+  (enc "enc-flickr" "abc" 1 100 7 1)
+  (enc "enc-empty" "" 0 100 3 1)
+  (enc "enc-empty-allowed" "" 2 100 3 1))
+
+;; Print every base58 row in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (sizes)
+  (grammar)
+  (decode-rows)
+  (encode-rows)
+  (print "complete")
+  0)
