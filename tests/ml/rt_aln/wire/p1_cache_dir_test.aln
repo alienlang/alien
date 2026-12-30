@@ -1,0 +1,2415 @@
+;;; tests/ml/rt_aln/wire/p1_cache_dir_test.aln -- Standalone security suite for wire.cache_dir.
+;;;
+;;; Host fixtures live in one private mkdtemp tree, and a sticky 1777 folder
+;;; in that tree stands in for /tmp whenever a host case passes a fallback
+;;; root explicitly. No host case names an absolute host path it could
+;;; create, and none runs a fallthrough through the environment wrapper. An
+;;; access probe can't make either shape safe, since a faccessat error on a
+;;; good TMPDIR would send the wrapper to the real per-user name and a probe
+;;; that lies about / wouldn't stop a privileged process from creating
+;;; /.cache. Those cases run only in a child that has entered a private
+;;; user and mount namespace, made every mount private, and chrooted into a
+;;; fresh tmpfs whose root it then remounts read-only, with private writable
+;;; tmpfs mounts at /tmp, /var/tmp, and /work. Inside, HOME=/,
+;;; HOME=/nonexistent, TMPDIR=/root, and the public /tmp default are real
+;;; absolute paths that still can't touch the host, whatever fault a case
+;;; meets on the way. A host that won't offer the namespaces skips those
+;;; cases by name instead, while a setup errno only earns that when it's
+;;; an explicit policy refusal: EPERM, ENOSYS, or EUSERS from unshare, or
+;;; EPERM from mount. EINVAL from unshare and any mkdir failure inside the
+;;; private root fail loudly,
+;;; since neither one says the host forbids namespaces. Every environment
+;;; setter has to return 0 before the environment wrapper may run, too. A
+;;; setenv that answers ENOMEM would otherwise leave the inherited HOME in
+;;; place, and that folder isn't a fixture this suite owns. That's also
+;;; what lets any number of copies of this suite run at once, since none of
+;;; them shares a name with another process. The private tree must be gone
+;;; at the end too.
+;;;
+;;; The mode cases pin the C validator rather than a stricter invention: 0777,
+;;; 0775, 0755, and 0720 all refuse with their modes untouched, while 0500 and
+;;; sticky 1700 still pass untouched. Planted links, files, and ACL grants
+;;; cover the other refusals, and each refused case checks that nothing was
+;;; modified or created on the way out. Six forked creators race one missing
+;;; cache, while traced children pin the EEXIST path exactly: the parent
+;;; creates a 0755 or 0775 folder at the child's mkdirat entry, after its
+;;; missing check and before the kernel runs the mkdir, so a chmod in the
+;;; loser path couldn't hide. A raced 0755 leaf and a raced link cover the
+;;; private-leaf rule the same way, and the child counts its descriptors
+;;; around the call so a failed raced open can't leak one quietly; a
+;;; descriptor directory it can't read fails the case, since -1 on both
+;;; sides proves nothing. A probe child checks every tracing capability the
+;;; cases need before they run, and a capability the kernel or a sandbox
+;;; refuses by name skips them instead of failing them. A broken probe
+;;; doesn't get that mercy. The probe child can't outlive the suite either:
+;;; right after fork it asks for SIGKILL when its parent dies and arms a
+;;; twelve-second timer that sends itself SIGKILL, and probe cleanup waits
+;;; fourteen seconds, past that timer. A ptrace stop holds an ordinary
+;;; alarm pending, but it can't hold SIGKILL, so the parent still reaps the
+;;; child itself even when every detach and every kill syscall is refused.
+;;; Neither does cleanup show mercy: a failed wait is never a reaped child,
+;;; so cleanup keeps killing and waiting, per child and on a deadline,
+;;; until the kernel hands back a terminal status, and it keeps the first
+;;; error it met even when the child is reaped in the end.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/wire/p1_cache_dir_test.aln --link-exe /tmp/p1_cache_dir_test \
+;;;          && /tmp/p1_cache_dir_test
+
+(import wire.cache_dir :as w)
+
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((old c-str) (new c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+(extern-c c-geteuid "geteuid" () -> u32)
+(extern-c c-umask "umask" ((mask u32)) -> u32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-setxattr "setxattr"
+  ((path c-str) (name c-str) (value c-ptr) (size u64) (flags i32)) -> i32)
+(extern-c c-removexattr "removexattr" ((path c-str) (name c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-opendir "opendir" ((path c-str)) -> c-ptr)
+(extern-c c-readdir "readdir" ((dir c-ptr)) -> c-ptr)
+(extern-c c-closedir "closedir" ((dir c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-ptrace "ptrace" ((req i32) (pid i32) (addr i64) (data i64)) -> i64)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-faccessat "faccessat" ((dirfd i32) (name c-str) (mode i32) (flags i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-getegid "getegid" () -> u32)
+(extern-c c-unshare "unshare" ((flags i32)) -> i32)
+(extern-c c-mount "mount"
+  ((src c-str) (target c-str) (fs c-str) (flags u64) (data c-str)) -> i32)
+(extern-c c-chroot "chroot" ((path c-str)) -> i32)
+(extern-c c-chdir "chdir" ((path c-str)) -> i32)
+(extern-c c-prctl "prctl" ((opt i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-getppid "getppid" () -> i32)
+(extern-c c-timer-create "timer_create" ((clock i32) (ev c-ptr) (tid c-ptr)) -> i32)
+(extern-c c-timer-settime "timer_settime"
+  ((tid c-ptr) (flags i32) (new c-ptr) (old c-ptr)) -> i32)
+
+(type Tally (pair i64 i64))
+
+;; Records one check, printing a verbatim failure line when the answer differs.
+(def- chk ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (if (equal got want)
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label ": got " (format-sexp got) ", want " (format-sexp want)))
+           (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Says why a case couldn't run. A skip isn't a pass, so the tally comes back as it was.
+(def- skip ((n Tally) (label str)) -> Tally !io
+  (progn (print (cat "[SKIP] " label)) n))
+
+;; This thread errno, read immediately after a failed call.
+(def- test-errno () -> i64 !ffi
+  (let ((ep (c-errno-loc)))
+    (if (ffi-ptr-null? ep) 0 (ffi-read-i32 ep 0))))
+
+;; Clears errno, which is the only way a null readdir can tell the end of a
+;; directory from a read that failed partway through it.
+(def- clear-errno () -> nil !ffi
+  (let ((ep (c-errno-loc)))
+    (progn (if (ffi-ptr-null? ep) 0 (ffi-write-i32 ep 0 0)) nil)))
+
+;; True when needle occurs in hay.
+(def- has-substr ((hay str) (needle str)) -> bool
+  (if (stringp hay) (fx>= (string-find hay needle 0) 0) nil))
+
+;; True when an error names the link, in either spelling the walk can report.
+(def- names-link-p ((err str)) -> bool
+  (or (has-substr err "symbolic") (has-substr err "Too many levels")))
+
+;; Host and stat helpers
+
+;; Machine name from struct utsname, or "" when uname fails.
+(def- machine-of () -> str !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (raw (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) nil))
+         (m (if (stringp raw) raw "")))
+    (progn (ffi-free-buf ub 1024) m)))
+
+;; True on the aarch64 stat layout.
+(def- a64-p? () -> bool !ffi
+  (let ((m (machine-of)))
+    (or (equal m "aarch64") (equal m "armv8l") (equal m "arm64"))))
+
+;; #(rc mode own ino dev) for the entry itself, never through a link.
+(def- lstat-vec ((path str)) -> (tuple i64 i64 i64 int int) !ffi
+  (let* ((a64 (a64-p?))
+         (st (ffi-alloc-buf 256))
+         (rc (c-fstatat -100 path st 256))
+         (mode (if (fx= rc 0) (ffi-read-u32 st (if a64 16 24)) 0))
+         (own (if (fx= rc 0) (ffi-read-u32 st (if a64 24 28)) 0))
+         (ino (if (fx= rc 0) (ffi-read-u64 st 8) 0))
+         (dev (if (fx= rc 0) (ffi-read-u64 st 0) 0)))
+    (progn (ffi-free-buf st 256) (vec rc mode own ino dev))))
+
+;; The mode bits mask picks out of an entry, or -1 when it isn't there.
+(def- mode-bits ((path str) (mask i64)) -> i64 !ffi
+  (let ((info (lstat-vec path)))
+    (if (fx= (at info 0) 0) (fxand (at info 1) mask) -1)))
+
+;; Permission and special bits of an entry, or -1 when it isn't there.
+(def- perm-of ((path str)) -> i64 !ffi
+  (mode-bits path 4095))
+
+;; File type bits of an entry, or -1 when it isn't there.
+(def- kind-of ((path str)) -> i64 !ffi
+  (mode-bits path 61440))
+
+;; Exact identity of an entry, so an unchanged snapshot means nothing moved or appeared.
+(def- snapshot ((path str)) -> str !ffi
+  (let ((info (lstat-vec path)))
+    (if (fx= (at info 0) 0)
+      (cat (str (at info 1)) "/" (str (at info 2)) "/" (str (at info 3)) "/" (str (at info 4)))
+      "absent")))
+
+;; True when this process can actually open path as a private leaf. The probe closes what it
+;; opened, and it asks the kernel rather than the user id, so root with and without
+;; CAP_DAC_OVERRIDE each get the answer their capabilities deserve.
+(def- leaf-openable-p ((path str)) -> bool !ffi
+  (let ((fd (c-open path (w/leaf-flags (a64-p?)) 0)))
+    (if (fx>= fd 0) (progn (c-close fd) t) nil)))
+
+;; 0 when the effective user really has mode (W_OK 2, X_OK 1) on path,
+;; otherwise the errno faccessat gave. AT_EACCESS matters here, because a
+;; user-id test would miss CAP_DAC_OVERRIDE and a real-id test would judge
+;; the wrong identity. EINTR only means a signal landed, so it retries.
+(def- eaccess-errno ((path str) (mode i64)) -> i64 !ffi
+  (let ((rc (c-faccessat -100 path mode 512)))
+    (if (fx= rc 0)
+      0
+      (let ((e (test-errno)))
+        (if (fx= e 4) (eaccess-errno path mode) e)))))
+
+;; True only when the kernel itself says the access isn't there: EACCES, or
+;; EROFS for a write on a read-only filesystem. Any other answer, such as a
+;; sandbox refusing faccessat with EPERM, doesn't prove the path is safe to
+;; aim a case at, so it doesn't count as unwritable either.
+(def- access-denied-p ((path str) (mode i64)) -> bool !ffi
+  (let ((e (eaccess-errno path mode)))
+    (or (fx= e 13) (and (fx= mode 2) (fx= e 30)))))
+
+;; Fixture helpers
+
+;; Makes a directory and forces its exact mode, whatever the umask said.
+(def- mk-mode ((path str) (mode i64)) -> nil !ffi
+  (progn (c-mkdir path mode) (c-chmod path mode) nil))
+
+;; Makes an ordinary file with an exact mode.
+(def- mk-file ((path str) (mode i64)) -> nil !ffi
+  (let ((fd (c-open path 524353 mode)))
+    (progn (if (fx>= fd 0) (c-close fd) 0) (c-chmod path mode) nil)))
+
+;; A sticky 1777 folder that stands in for /tmp as a fallback root, inside the
+;; private tree where no other process can reach it. The sticky bit matters,
+;; because it's the shape the ancestor rule has to accept in the real chain.
+(def- mk-fallback-root ((root str) (name str)) -> str !ffi
+  (let ((path (cat root "/" name)))
+    (progn (mk-mode path 1023) path)))
+
+;; #(name errno) for the next real entry an open directory stream yields. A
+;; name of "" with no errno is the end of the directory, while a name of ""
+;; with an errno is a read that failed or an entry whose name couldn't be
+;; read, and keeping the two apart is what stops a truncated count from
+;; passing as a whole one. The dot entries don't count either way. EINTR
+;; retries, since a signal says nothing about the directory.
+(def- next-entry-or-error ((dir i64)) -> (tuple str i64) !ffi
+  (let* ((d (clear-errno))
+         (ent (c-readdir dir))
+         (e (if (fx= ent 0) (test-errno) 0)))
+    (cond
+      ((fx= e 4) (next-entry-or-error dir))
+      ((fx= ent 0) (vec "" e))
+      (t
+       (let ((raw (ffi-read-cstr (+ ent 19) 256)))
+         (cond
+           ((not (stringp raw)) (vec "" 5))
+           ((equal raw "") (vec "" 5))
+           ((or (equal raw ".") (equal raw "..")) (next-entry-or-error dir))
+           (t (vec raw 0))))))))
+
+;; The next real entry name for cleanup, where an error ends the walk and the
+;; check that the tree is gone is what reports it.
+(def- next-entry ((dir i64)) -> str !ffi
+  (at (next-entry-or-error dir) 0))
+
+;; Removes every entry an open directory stream yields, depth first and never through a link.
+(def- remove-entries ((path str) (dir i64)) -> nil !ffi
+  (let ((name (next-entry dir)))
+    (if (equal name "")
+      nil
+      (progn (remove-tree (cat path "/" name))
+             (remove-entries path dir)))))
+
+;; Removes one fixture tree. Directories in the private tree get their owner bits back first, so
+;; a 0500 fixture can't block its own cleanup; links and files unlink as they are.
+(def- remove-tree ((path str)) -> nil !ffi
+  (let ((kind (kind-of path)))
+    (cond
+      ((fx< kind 0) nil)
+      ((fx= kind 16384)
+       (progn (c-chmod path 448)
+              (let ((dir (c-opendir path)))
+                (progn (if (fx= dir 0) nil (progn (remove-entries path dir) (c-closedir dir) nil))
+                       (c-rmdir path)
+                       nil))))
+      (t (progn (c-unlink path) nil)))))
+
+;; Number of entries in an open stream, or -1 when a read fails partway
+;; through it, for counting this process's descriptors.
+(def- count-entries ((dir i64) (n i64)) -> i64 !ffi
+  (let ((next (next-entry-or-error dir)))
+    (cond
+      ((not (fx= (at next 1) 0)) -1)
+      ((equal (at next 0) "") n)
+      (t (count-entries dir (fx+ n 1))))))
+
+;; Entries in one folder, or -1 when it won't open, won't read to the end, or
+;; won't close. A joined path past the length ceiling can't be stat'ed by
+;; name, so this is how a case proves a long TMPDIR stayed empty.
+(def- entries-of ((path str)) -> i64 !ffi
+  (let ((dir (c-opendir path)))
+    (if (fx= dir 0)
+      -1
+      (let* ((n (count-entries dir 0))
+             (closed (c-closedir dir)))
+        (if (fx= closed 0) n -1)))))
+
+;; Open descriptors right now, including the directory stream doing the
+;; counting, or -1 when /proc/self/fd can't be read to the end.
+(def- count-fds () -> i64 !ffi
+  (entries-of "/proc/self/fd"))
+
+;; One descriptor-leak check. Both counts have to be real counts and they
+;; have to match, because an unreadable /proc/self/fd on both sides would
+;; otherwise hand back -1 twice and pass a leak it never looked for.
+(def- chk-fds ((n Tally) (before i64) (after i64) (label str)) -> Tally !io
+  (chk n (and (fx>= before 0) (fx>= after 0) (fx= after before)) t
+       (cat label " (descriptors " (str before) " before, " (str after)
+            " after; -1 means /proc/self/fd wouldn't read)")))
+
+;; n copies of "a" added to acc, doubling the chunk so a long run stays linear.
+(def- a-run-loop ((n i64) (chunk str) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (a-run-loop (fxshr n 1) (cat chunk chunk) (cat acc chunk)))
+    (t (a-run-loop (fxshr n 1) (cat chunk chunk) acc))))
+
+;; One path component of exactly n copies of "a".
+(def- a-run ((n i64)) -> str
+  (a-run-loop n "a" ""))
+
+;; Extends path with components of at most 201 bytes until the whole spelling
+;; is exactly target bytes. Every component stays legal on its own, so only
+;; the total length can be what a case under test judges.
+(def- long-path-loop ((path str) (target i64)) -> str
+  (let ((room (fx- target (len path))))
+    (if (fx<= room 0)
+      path
+      (long-path-loop (cat path "/" (a-run (if (fx> room 202) 200 (fx- room 1))))
+                      target))))
+
+;; A path under root whose spelling is exactly target bytes.
+(def- long-path ((root str) (target i64)) -> str
+  (long-path-loop root target))
+
+;; Decimal numbers in x from i on, reversed. A run of digits is one number and
+;; everything else separates them, which is all /proc/self/uid_map holds.
+(def- numbers-loop ((x str) (i i64) (n i64) (cur i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (if (fx< cur 0) acc (cons cur acc))
+    (let ((b (byte x i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (numbers-loop x (fx+ i 1) n
+                      (if (fx< cur 0) (fx- b 48) (fx+ (fx* cur 10) (fx- b 48)))
+                      acc)
+        (numbers-loop x (fx+ i 1) n -1 (if (fx< cur 0) acc (cons cur acc)))))))
+
+;; True when uid_map text is whole lines and nothing else, with exactly
+;; three decimal fields of at most ten digits on every line and a newline
+;; ending the last one. Counting fields across the whole text wasn't
+;; enough, since "7\n7 1\n" holds three numbers in two broken lines and
+;; "7 7 1" holds three numbers in a line the kernel never finished. Here a
+;; newline is legal only after the third field of its line, and clean says
+;; the last byte read was that newline, so an empty text, a blank line, a
+;; truncated final line, and trailing bytes after the final newline all
+;; refuse. The digit cap also keeps a malformed number from overflowing
+;; before the range check below can judge it.
+(def- uid-map-text-loop ((x str) (i i64) (n i64) (fields i64) (run i64) (clean bool)) -> bool
+  (if (fx>= i n)
+    clean
+    (let ((b (byte x i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (if (fx>= run 10)
+           nil
+           (uid-map-text-loop x (fx+ i 1) n
+                              (if (fx= run 0) (fx+ fields 1) fields)
+                              (fx+ run 1) nil)))
+        ((or (fx= b 32) (fx= b 9)) (uid-map-text-loop x (fx+ i 1) n fields 0 nil))
+        ((fx= b 10)
+         (and (fx= fields 3) (uid-map-text-loop x (fx+ i 1) n 0 0 t)))
+        (t nil)))))
+
+;; True when xs is whole uid_map triples: each id fits in 32 bits, each count
+;; is positive, and neither side of a range runs past the id space.
+(def- uid-map-triples-ok ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((or (null (cdr xs)) (null (cdr (cdr xs)))) nil)
+    (t
+     (let* ((start (car xs))
+            (outside (car (cdr xs)))
+            (count (car (cdr (cdr xs)))))
+       (and (fx<= start 4294967295)
+            (fx<= outside 4294967295)
+            (fx> count 0)
+            (fx<= count 4294967296)
+            (fx<= (fx+ start count) 4294967296)
+            (fx<= (fx+ outside count) 4294967296)
+            (uid-map-triples-ok (cdr (cdr (cdr xs)))))))))
+
+;; How many users the triples map in all, so a skip needs a map of at most
+;; one user and not merely a reader that came back empty-handed.
+(def- uid-map-total-loop ((xs (list i64)) (n i64)) -> i64
+  (if (null xs)
+    n
+    (uid-map-total-loop (cdr (cdr (cdr xs))) (fx+ n (car (cdr (cdr xs)))))))
+
+;; The total above, from the start of the map.
+(def- uid-map-total ((xs (list i64))) -> i64
+  (uid-map-total-loop xs 0))
+
+;; #(fd errno) for a read-only open, retrying EINTR because a signal didn't
+;; say anything about whether the file can be read.
+(def- open-for-read ((path str)) -> (tuple i64 i64) !ffi
+  (let ((fd (c-open path 0 0)))
+    (if (fx>= fd 0)
+      (vec fd 0)
+      (let ((e (test-errno)))
+        (if (fx= e 4) (open-for-read path) (vec -1 e))))))
+
+;; #(text errno) for everything fd still holds. The loop only stops at a
+;; real end of file, since one read of a /proc file isn't promised to return
+;; all of it, and a read error keeps its errno instead of wearing the shape
+;; of an empty file.
+(def- read-to-eof ((fd i64) (buf i64) (acc (list str))) -> (tuple str i64) !ffi
+  (let ((got (c-read fd buf 4096)))
+    (cond
+      ((fx> got 0) (read-to-eof fd buf (cons (ffi-read-str buf got) acc)))
+      ((fx= got 0) (vec (bytes-concat (reverse acc)) 0))
+      (t (let ((e (test-errno)))
+           (if (fx= e 4) (read-to-eof fd buf acc) (vec "" e)))))))
+
+;; #(numbers error) for uid_map text. The shape check runs first and it
+;; judges lines, so the numbers are only collected once every line has
+;; exactly three fields and the text ends in a newline. The range check
+;; then judges the triples themselves, which keeps a well-shaped map of
+;; impossible users from passing as a real one.
+(def- uid-map-parse ((text str)) -> (tuple (list i64) str)
+  (if (not (uid-map-text-loop text 0 (len text) 0 0 nil))
+    (vec nil "the uid map isn't whole lines of exactly three decimal fields")
+    (let ((xs (reverse (numbers-loop text 0 (len text) -1 nil))))
+      (if (or (null xs) (not (uid-map-triples-ok xs)))
+        (vec nil "the uid map isn't whole ranges of users")
+        (vec xs "")))))
+
+;; #(numbers error) for one uid_map, read to the end and parsed as triples.
+;; A failed open, a failed read, and text that isn't a uid_map all come back
+;; as named errors here. They used to look exactly like a single-user map,
+;; which turned a broken host into a quiet skip.
+(def- uid-map-numbers ((path str)) -> (tuple (list i64) str) !ffi
+  (let ((opened (open-for-read path)))
+    (if (fx< (at opened 0) 0)
+      (vec nil (cat "can't open the uid map (errno " (str (at opened 1)) ")"))
+      (let* ((fd (at opened 0))
+             (buf (ffi-alloc-buf 4096))
+             (read (read-to-eof fd buf nil))
+             (result (if (not (fx= (at read 1) 0))
+                       (vec nil (cat "can't read the uid map (errno "
+                                     (str (at read 1)) ")"))
+                       (uid-map-parse (at read 0)))))
+        (progn (c-close fd) (ffi-free-buf buf 4096) result)))))
+
+;; A user in one mapped range who isn't euid, or -1 when the range can't offer
+;; one. Root only counts when allow-zero holds, because a named root entry
+;; would be a stranger test than an ordinary second user.
+(def- range-uid ((start i64) (count i64) (euid i64) (allow-zero bool)) -> i64
+  (let* ((low (if (or allow-zero (fx> start 0)) start 1))
+         (high (fx+ start count)))
+    (cond
+      ((fx>= low high) -1)
+      ((not (fx= low euid)) low)
+      ((fx< (fx+ low 1) high) (fx+ low 1))
+      (t -1))))
+
+;; A second mapped user from uid_map triples, or -1 when no range has one.
+(def- mapped-uid-loop ((xs (list i64)) (euid i64) (allow-zero bool)) -> i64
+  (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs))))
+    -1
+    (let ((found (range-uid (car xs) (car (cdr (cdr xs))) euid allow-zero)))
+      (if (fx>= found 0) found (mapped-uid-loop (cdr (cdr (cdr xs))) euid allow-zero)))))
+
+;; #(uid error) for a user this namespace maps who isn't the effective user.
+;; A single-user namespace is the case that matters: the kernel rejects a
+;; named ACL entry for anyone it doesn't map, so a fixed user number would
+;; fail the fixture rather than test the module. The uid comes back as -1
+;; with no error only after the map was read to the end and parsed as at most
+;; one user. A map of more users that still offers nobody is an inconsistency
+;; worth failing on, not a skip.
+(def- mapped-other-uid () -> (tuple i64 str) !ffi
+  (let ((read (uid-map-numbers "/proc/self/uid_map")))
+    (if (not (equal (at read 1) ""))
+      (vec -1 (at read 1))
+      (let* ((xs (at read 0))
+             (euid (c-geteuid))
+             (ordinary (mapped-uid-loop xs euid nil))
+             (found (if (fx>= ordinary 0) ordinary (mapped-uid-loop xs euid t))))
+        (cond
+          ((fx>= found 0) (vec found ""))
+          ((fx<= (uid-map-total xs) 1) (vec -1 ""))
+          (t (vec -1 "the uid map maps several users but offers no second one")))))))
+
+;; Little-endian u32 bytes for a hand-built ACL.
+(def- u32le-test ((n i64)) -> str
+  (cat (bytes-byte (fxand n 255))
+       (bytes-byte (fxand (fxshr n 8) 255))
+       (bytes-byte (fxand (fxshr n 16) 255))
+       (bytes-byte (fxand (fxshr n 24) 255))))
+
+;; One 8-byte ACL entry.
+(def- entry ((tag i64) (perm i64) (id i64)) -> str
+  (cat (bytes-byte (fxand tag 255)) (bytes-byte (fxand (fxshr tag 8) 255))
+       (bytes-byte (fxand perm 255)) (bytes-byte (fxand (fxshr perm 8) 255))
+       (u32le-test id)))
+
+;; ACL version header.
+(def- acl-ver ((v i64)) -> str
+  (u32le-test v))
+
+;; Sets one ACL xattr from built bytes, returning the syscall result.
+(def- set-acl ((path str) (nm str) (acl str)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf 64))
+         (d (ffi-write-bytes buf (len acl) acl))
+         (rc (c-setxattr path nm buf (len acl) 0)))
+    (progn (ffi-free-buf buf 64) rc)))
+
+;; Pure rules
+
+;; Flags, slashes, placement, and the mode rule, all without touching the filesystem.
+(def- t-pure ((n0 Tally)) -> Tally (!io !ffi)
+  (let* ((n (chk n0 (w/traverse-flags nil) 2818048 "traverse flags x86-64"))
+         (n (chk n (w/traverse-flags t) 2670592 "traverse flags aarch64"))
+         (n (chk n (w/leaf-flags nil) 720896 "leaf flags x86-64 no-follow"))
+         (n (chk n (w/leaf-flags t) 573440 "leaf flags aarch64 no-follow"))
+         (n (chk n (w/strip-trailing-slashes "/a/b///") "/a/b" "strip many trailing slashes"))
+         (n (chk n (w/strip-trailing-slashes "///") "/" "strip slashes keeps root"))
+         (n (chk n (w/strip-trailing-slashes "/") "/" "root stays root"))
+         (n (chk n (w/strip-trailing-slashes "") "" "empty stays empty"))
+         (n (chk n (w/strip-trailing-slashes "/a") "/a" "no trailing slash unchanged"))
+         (n (chk n (w/plain-path-p "/tmp") t "plain absolute"))
+         (n (chk n (w/plain-path-p "rel") nil "plain relative refuses"))
+         (n (chk n (w/plain-path-p "/a/../b") nil "plain traversal refuses"))
+         (n (chk n (w/plain-path-p "/a b") nil "plain space refuses"))
+         (n (chk n (w/plain-path-p (cat "/a" (bytes-byte 9) "b")) nil "plain tab refuses"))
+         (n (chk n (w/cache-target "/xdg///" "/h" "/t" 42) "/xdg/alien-ml" "target xdg slashes"))
+         (n (chk n (w/cache-target "///" "/h" "/t" 42) "/alien-ml" "target root xdg"))
+         (n (chk n (w/cache-target "rel" "/h///" "/t" 42) "/h/.cache/alien-ml"
+                 "target relative xdg"))
+         (n (chk n (w/cache-target "" "rel" "/t//" 42) "/t/alien-ml-cache-42"
+                 "target relative home"))
+         (n (chk n (w/cache-target "   " (bytes-byte 9) "/t" 42) "/t/alien-ml-cache-42"
+                 "target whitespace"))
+         (n (chk n (w/cache-target "/a/../b" "/h b" "rel" 42) "/tmp/alien-ml-cache-42"
+                 "target all bad"))
+         (n (chk n (w/cache-target "" "" "" 7) "/tmp/alien-ml-cache-7" "target empty fallback"))
+         ;; The C rule: group and other bits decide, so owner-only modes of any shape pass.
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 511) 5 5 t) "") nil "rule 0777 refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 509) 5 5 t) "") nil "rule 0775 refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 493) 5 5 t) "") nil "rule 0755 refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 464) 5 5 t) "") nil "rule 0720 refuses"))
+         (n (chk n (w/dir-refusal (fx+ 16384 448) 5 5 t) "" "rule 0700 passes"))
+         (n (chk n (w/dir-refusal (fx+ 16384 320) 5 5 t) "" "rule 0500 passes like C"))
+         (n (chk n (w/dir-refusal (fx+ 16384 960) 5 5 t) "" "rule sticky 1700 passes"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 448) 6 5 t) "") nil "rule other owner refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 448) 0 5 t) "") nil "rule root leaf refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 32768 448) 5 5 t) "") nil "rule file refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 40960 511) 5 5 t) "") nil "rule link refuses"))
+         (n (chk n (w/dir-refusal (fx+ 40960 511) 5 5 t)
+                 "a symbolic link is not followed" "rule link names the link"))
+         (n (chk n (w/dir-refusal (fx+ 16384 1023) 0 5 nil) "" "rule sticky /tmp ancestor"))
+         (n (chk n (w/dir-refusal (fx+ 16384 493) 0 5 nil) "" "rule root 0755 ancestor"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 509) 5 5 nil) "") nil
+                 "rule 0775 ancestor refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 464) 5 5 nil) "") nil
+                 "rule 0720 ancestor refuses"))
+         (n (chk n (equal (w/dir-refusal (fx+ 16384 448) 6 5 nil) "") nil
+                 "rule foreign ancestor refuses")))
+    n))
+
+;; ACL byte rules: grants refuse, a mask that strips write doesn't, and malformed lists fail closed.
+(def- t-acl-pure ((n0 Tally)) -> Tally !io
+  (let* ((owner (entry 1 7 1000))
+         (n (chk n0 (w/acl-scan (acl-ver 2)) t "acl empty list refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 99 7 0))) t "acl unknown tag refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 16 5 0) (entry 16 5 0))) t
+                 "acl double mask refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 1) owner)) t "acl bad version refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner "x")) t "acl bad length refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 2 2 99) (entry 16 5 0))) nil
+                 "acl mask strips write"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 2 2 99) (entry 16 7 0))) t
+                 "acl named user write refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 8 7 1000) (entry 16 7 0))) t
+                 "acl group write refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 4 2 0))) t
+                 "acl group object write refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 32 2 0))) t "acl other write refuses"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner (entry 32 5 0))) nil "acl other read passes"))
+         (n (chk n (w/acl-scan (cat (acl-ver 2) owner)) nil "acl owner only passes")))
+    n))
+
+;; The uid_map parser on its own. Two inputs matter most here, because a
+;; parser that only counted numbers accepted both: three numbers split
+;; across two broken lines, and three numbers in a line with no newline at
+;; the end. A map like either one could have turned a broken host into a
+;; quiet skip of the named ACL case.
+(def- t-uid-map-pure ((n0 Tally)) -> Tally !io
+  (let* ((bad "the uid map isn't whole lines of exactly three decimal fields")
+         (n (chk n0 (uid-map-parse "         0      30000          1\n         1     100000      65536\n")
+                 (vec (list 0 30000 1 1 100000 65536) "") "uid map two kernel lines parse"))
+         (n (chk n (uid-map-parse "7\t7\t1\n") (vec (list 7 7 1) "")
+                 "uid map tab separated line parses"))
+         (n (chk n (uid-map-parse "7\n7 1\n") (vec nil bad)
+                 "uid map three numbers in two broken lines refuses"))
+         (n (chk n (uid-map-parse "7 7 1") (vec nil bad)
+                 "uid map final line without a newline refuses"))
+         (n (chk n (uid-map-parse "7 7 1 9\n") (vec nil bad)
+                 "uid map four fields on a line refuses"))
+         (n (chk n (uid-map-parse "7 7 1\n\n") (vec nil bad)
+                 "uid map blank line refuses"))
+         (n (chk n (uid-map-parse "7 7 1\n ") (vec nil bad)
+                 "uid map bytes after the final newline refuse"))
+         (n (chk n (uid-map-parse "") (vec nil bad) "uid map empty text refuses"))
+         (n (chk n (uid-map-parse "7 7 1\r\n") (vec nil bad)
+                 "uid map carriage return refuses"))
+         (n (chk n (uid-map-parse "12345678901 7 1\n") (vec nil bad)
+                 "uid map eleven digit field refuses"))
+         (n (chk n (uid-map-parse "7 7 0\n")
+                 (vec nil "the uid map isn't whole ranges of users")
+                 "uid map empty range refuses")))
+    n))
+
+;; Live cache cases
+
+;; One cache folder that already stands at an exact mode: the verdict and the
+;; path must match, and the mode must not move.
+(def- t-existing-check ((n0 Tally) (xdg str) (name str) (mode i64) (want-ok bool))
+    -> Tally (!io !ffi)
+  (let* ((r (w/cache-dir xdg "" ""))
+         (n (chk n0 (equal (at r 1) "") want-ok (cat "existing " name " verdict")))
+         (n (chk n (if want-ok (at r 0) "") (if want-ok (cat xdg "/alien-ml") "")
+                 (cat "existing " name " path")))
+         (n (chk n (perm-of (cat xdg "/alien-ml")) mode
+                 (cat "existing " name " mode untouched"))))
+    n))
+
+;; One existing cache folder at an exact mode, fixture and checks together.
+(def- t-existing-one ((n0 Tally) (root str) (name str) (mode i64) (want-ok bool))
+    -> Tally (!io !ffi)
+  (let* ((xdg (cat root "/" name))
+         (d1 (mk-mode xdg 448))
+         (d2 (mk-mode (cat xdg "/alien-ml") mode)))
+    (t-existing-check n0 xdg name mode want-ok)))
+
+;; The 0100 leaf, judged by whether this process can open it rather than by its
+;; user id. Root only bypasses the read check while it holds CAP_DAC_OVERRIDE,
+;; so an id test would expect the wrong answer from a capability-poor root.
+(def- t-existing-0100 ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((xdg (cat root "/m0100"))
+         (d1 (mk-mode xdg 448))
+         (d2 (mk-mode (cat xdg "/alien-ml") 64)))
+    (t-existing-check n0 xdg "m0100" 64 (leaf-openable-p (cat xdg "/alien-ml")))))
+
+;; Every C mode case live, plus a loose folder with contents and a loose parent.
+(def- t-existing ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((n (t-existing-one n0 root "m0777" 511 nil))
+         (n (t-existing-one n root "m0775" 509 nil))
+         (n (t-existing-one n root "m0755" 493 nil))
+         (n (t-existing-one n root "m0720" 464 nil))
+         (n (t-existing-one n root "m0740" 480 nil))
+         (n (t-existing-one n root "m0700" 448 t))
+         (n (t-existing-one n root "m0500" 320 t))
+         (n (t-existing-one n root "m0600" 384 t))
+         (n (t-existing-one n root "m1700" 960 t))
+         (n (t-existing-0100 n root))
+         ;; A world-writable cache with somebody's file already inside stays exactly as found.
+         (xdg (cat root "/full0777"))
+         (d1 (mk-mode xdg 448))
+         (d2 (mk-mode (cat xdg "/alien-ml") 511))
+         (d3 (mk-file (cat xdg "/alien-ml/planted") 420))
+         (r (w/cache-dir xdg "" ""))
+         (n (chk n (equal (at r 1) "") nil "0777 cache with contents refuses"))
+         (n (chk n (perm-of (cat xdg "/alien-ml")) 511 "0777 cache with contents untouched"))
+         (n (chk n (perm-of (cat xdg "/alien-ml/planted")) 420 "planted contents untouched"))
+         ;; A group-writable parent would let others swap the leaf, so nothing gets created.
+         (px (cat root "/parent0775"))
+         (d4 (mk-mode px 509))
+         (pr (w/cache-dir px "" ""))
+         (n (chk n (equal (at pr 1) "") nil "0775 cache parent refuses"))
+         (n (chk n (perm-of px) 509 "0775 cache parent untouched"))
+         (n (chk n (perm-of (cat px "/alien-ml")) -1 "0775 parent creates nothing"))
+         ;; An ordinary 0755 home-style parent works, and only the new leaf becomes 0700.
+         (hx (cat root "/parent0755"))
+         (d5 (mk-mode hx 493))
+         (hr (w/cache-dir hx "" ""))
+         (n (chk n (at hr 1) "" "0755 parent cache succeeds"))
+         (n (chk n (perm-of hx) 493 "0755 parent untouched"))
+         (n (chk n (perm-of (at hr 0)) 448 "new leaf under 0755 is 0700")))
+    n))
+
+;; Planted links, files, and a FIFO at the leaf and at an ancestor, all left exactly as found.
+(def- t-planted ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((target (cat root "/link-target"))
+         (d1 (mk-mode target 493))
+         (d2 (mk-file (cat target "/keep") 420))
+         (xdg (cat root "/leaf-link"))
+         (d3 (mk-mode xdg 448))
+         (d4 (c-symlink target (cat xdg "/alien-ml")))
+         (r (w/cache-dir xdg "" ""))
+         (n (chk n0 (equal (at r 1) "") nil "symlink cache leaf refuses"))
+         (n (chk n (names-link-p (at r 1)) t "symlink leaf names the link"))
+         (n (chk n (kind-of (cat xdg "/alien-ml")) 40960 "symlink cache leaf stays a link"))
+         (n (chk n (perm-of target) 493 "symlink target mode untouched"))
+         (n (chk n (perm-of (cat target "/keep")) 420 "symlink target contents untouched"))
+         ;; A link to a private folder still refuses; following it safely isn't the contract.
+         (priv (cat root "/private-target"))
+         (d5 (mk-mode priv 448))
+         (x2 (cat root "/leaf-link-private"))
+         (d6 (mk-mode x2 448))
+         (d7 (c-symlink priv (cat x2 "/alien-ml")))
+         (r2 (w/cache-dir x2 "" ""))
+         (n (chk n (equal (at r2 1) "") nil "symlink to private cache refuses"))
+         (n (chk n (perm-of priv) 448 "private link target untouched"))
+         ;; Plain file and FIFO leaves.
+         (x3 (cat root "/leaf-file"))
+         (d8 (mk-mode x3 448))
+         (d9 (mk-file (cat x3 "/alien-ml") 420))
+         (r3 (w/cache-dir x3 "" ""))
+         (n (chk n (equal (at r3 1) "") nil "0644 file cache leaf refuses"))
+         (n (chk n (perm-of (cat x3 "/alien-ml")) 420 "0644 file mode untouched"))
+         (n (chk n (kind-of (cat x3 "/alien-ml")) 32768 "0644 leaf stays a file"))
+         ;; A 0600 file passes every mode bit, so only the directory check can refuse it.
+         (x3b (cat root "/leaf-file0600"))
+         (d9b (mk-mode x3b 448))
+         (d9c (mk-file (cat x3b "/alien-ml") 384))
+         (r3b (w/cache-dir x3b "" ""))
+         (n (chk n (equal (at r3b 1) "") nil "0600 file cache leaf refuses"))
+         (n (chk n (perm-of (cat x3b "/alien-ml")) 384 "0600 file mode untouched"))
+         (x4 (cat root "/leaf-fifo"))
+         (d10 (mk-mode x4 448))
+         (d11 (c-mkfifo (cat x4 "/alien-ml") 420))
+         (r4 (w/cache-dir x4 "" ""))
+         (n (chk n (equal (at r4 1) "") nil "fifo cache leaf refuses"))
+         ;; Ancestors get the same treatment, and nothing appears behind a linked parent.
+         (real (cat root "/real-parent"))
+         (d12 (mk-mode real 448))
+         (linked (cat root "/linked-parent"))
+         (d13 (c-symlink real linked))
+         (r5 (w/cache-dir linked "" ""))
+         (n (chk n (equal (at r5 1) "") nil "symlink cache ancestor refuses"))
+         (n (chk n (names-link-p (at r5 1)) t "symlink ancestor names the link"))
+         (n (chk n (perm-of real) 448 "linked ancestor target untouched"))
+         (n (chk n (perm-of (cat real "/alien-ml")) -1 "linked ancestor creates nothing"))
+         (fparent (cat root "/file-parent"))
+         (d14 (mk-file fparent 420))
+         (r6 (w/cache-dir fparent "" ""))
+         (n (chk n (equal (at r6 1) "") nil "file cache ancestor refuses"))
+         (n (chk n (perm-of fparent) 420 "file ancestor untouched")))
+    n))
+
+;; Fresh folders under a hostile umask, missing chains, and a second call that must not recreate.
+(def- t-fresh ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((old (c-umask 511))
+         (xdg (cat root "/fresh/deep/xdg"))
+         (r (w/cache-dir (cat xdg "///") "" ""))
+         (n (chk n0 (at r 1) "" "fresh cache under umask 0777 succeeds"))
+         (n (chk n (at r 0) (cat xdg "/alien-ml") "fresh cache canon has no trailing slashes"))
+         (n (chk n (perm-of (at r 0)) 448 "fresh cache 0700 under umask 0777"))
+         (n (chk n (perm-of xdg) 448 "fresh xdg 0700 under umask 0777"))
+         (n (chk n (perm-of (cat root "/fresh/deep")) 448 "fresh ancestor 0700 under umask"))
+         (n (chk n (perm-of (cat root "/fresh")) 448 "fresh top 0700 under umask"))
+         (again (w/cache-dir xdg "" ""))
+         (n (chk n (at again 0) (at r 0) "second cache call reuses folder"))
+         (n (chk n (perm-of (at r 0)) 448 "reused cache still 0700"))
+         (back (c-umask old))
+         (n (chk n (fx>= back 0) t "umask restored")))
+    n))
+
+;; A named-user write grant on a sticky parent, which passes the mode rule, so
+;; only the ACL can refuse it. The named user comes from the uid map, because
+;; a single-user namespace maps nobody a fixed number could name and the
+;; kernel rejects that fixture with EINVAL. Such a namespace skips this case
+;; alone, once its map has actually been read and parsed. A map that can't be
+;; opened, read, or parsed fails instead, as does a rejection for a user the
+;; map does name.
+(def- t-acl-access ((n0 Tally) (root str) (owner str)) -> Tally (!io !ffi)
+  (let ((mapped (mapped-other-uid)))
+    (cond
+      ((not (equal (at mapped 1) ""))
+       (chk n0 (at mapped 1) "" "acl named user: the uid map reads and parses"))
+      ((fx< (at mapped 0) 0)
+       (skip n0 "acl named user: this namespace maps no second user"))
+      (t
+       (let* ((other (at mapped 0))
+             (sticky (cat root "/acl-sticky"))
+             (d1 (mk-mode sticky 448))
+             (access (cat (acl-ver 2) owner (entry 2 7 other) (entry 4 5 0)
+                          (entry 16 7 0) (entry 32 0 0)))
+             (s1 (set-acl sticky "system.posix_acl_access" access))
+             (e1 (if (fx< s1 0) (test-errno) 0)))
+        (cond
+          ((fx= e1 95) (skip n0 "acl access live: no POSIX ACL xattr support"))
+          ((fx< s1 0) (chk n0 s1 0 "access acl fixture set"))
+          (t
+           (let* ((d2 (c-chmod sticky 1016))
+                  (n (chk n0 s1 0 "access acl fixture set"))
+                  (r (w/cache-dir sticky "" ""))
+                  (n (chk n (equal (at r 1) "") nil "named-user write acl ancestor refuses"))
+                  (n (chk n (perm-of sticky) 1016 "acl ancestor mode untouched"))
+                  (n (chk n (perm-of (cat sticky "/alien-ml")) -1
+                          "acl ancestor creates nothing"))
+                  (d3 (c-removexattr sticky "system.posix_acl_access"))
+                  (d4 (c-chmod sticky 448))
+                  (r2 (w/cache-dir sticky "" ""))
+                  (n (chk n (at r2 1) "" "cache works once access acl is gone")))
+             n))))))))
+
+;; Default group and other write on an otherwise private leaf, which the mode
+;; bits can't show. It names no user, so it runs even where the access case
+;; above has nobody to name.
+(def- t-acl-default ((n0 Tally) (root str) (owner str)) -> Tally (!io !ffi)
+  (let* ((xdg (cat root "/acl-default"))
+         (d5 (mk-mode xdg 448))
+         (d6 (mk-mode (cat xdg "/alien-ml") 448))
+         (dflt (cat (acl-ver 2) owner (entry 4 7 0) (entry 32 7 0)))
+         (s2 (set-acl (cat xdg "/alien-ml") "system.posix_acl_default" dflt))
+         (e2 (if (fx< s2 0) (test-errno) 0)))
+    (cond
+      ((fx= e2 95) (skip n0 "acl default live: no POSIX ACL xattr support"))
+      ((fx< s2 0) (chk n0 s2 0 "default acl fixture set"))
+      (t
+       (let* ((n (chk n0 s2 0 "default acl fixture set"))
+              (r3 (w/cache-dir xdg "" ""))
+              (n (chk n (equal (at r3 1) "") nil "default group other write acl refuses"))
+              (n (chk n (perm-of (cat xdg "/alien-ml")) 448 "default acl leaf untouched"))
+              (d7 (c-removexattr (cat xdg "/alien-ml") "system.posix_acl_default"))
+              (r4 (w/cache-dir xdg "" ""))
+              (n (chk n (at r4 1) "" "cache works once default acl is gone")))
+         n)))))
+
+;; Live ACL grants. Each case skips on its own when the filesystem has no
+;; POSIX ACL xattr support (EOPNOTSUPP 95), because that refusal path can't be
+;; exercised there, and neither skip takes the other case with it.
+(def- t-acl-live ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (t-acl-default (t-acl-access n0 root (entry 1 7 1000)) root (entry 1 7 1000)))
+
+;; "" when one setter returned 0, else its failure with the variable and
+;; errno named. There is no unsetenv anywhere in this suite, since an empty
+;; string is what the wrapper reads for an unset variable, so setenv is the
+;; only environment write there is to check.
+(def- set-one-env ((name str) (value str)) -> str !ffi
+  (let* ((rc (c-setenv name value 1))
+         (e (if (fx= rc 0) 0 (test-errno))))
+    (if (fx= rc 0) "" (cat "setenv " name " failed (errno " (str e) ")"))))
+
+;; Points the process environment inside the tree, with the caller's choices
+;; for each variable. The answer is "" only when every setter returned 0,
+;; and a failure stops the sequence where it happened, since a half-set
+;; environment isn't one any caller may use. That gate is the safety rule
+;; here: with XDG_CACHE_HOME unset and setenv answering ENOMEM, running the
+;; wrapper anyway would create .cache/alien-ml under the inherited real
+;; HOME, well outside the fixture. No caller runs cache-dir-from-env unless
+;; this answer is "", and each caller counts a failure at once.
+(def- set-env ((xdg str) (home str) (tmp str)) -> str !ffi
+  (let ((x (set-one-env "XDG_CACHE_HOME" xdg)))
+    (if (not (equal x ""))
+      x
+      (let ((h (set-one-env "HOME" home)))
+        (if (not (equal h "")) h (set-one-env "TMPDIR" tmp))))))
+
+;; Points every variable at a folder in the tree no case uses, under the
+;; same checked rule as every other environment write.
+(def- set-unused-env ((root str)) -> str !ffi
+  (set-env (cat root "/unused-xdg") (cat root "/unused-home") (cat root "/unused-tmp")))
+
+;; The cache chain with no XDG and a fallback root in the private tree, which
+;; is the shape every fallthrough case runs.
+(def- cache-at ((home str) (tmp str) (fb str)) -> (tuple str str) !ffi
+  (w/cache-dir-with-fallback-root "" home tmp fb))
+
+;; Host placement, including planted instances of the predictable per-user
+;; name. The environment wrapper runs on the host only for a lexically valid
+;; XDG in the tree, since a failure there is fatal and the chain can't move
+;; past it. That isn't true of HOME, however good it looks beforehand: a
+;; refused mkdir under HOME and then a refused faccessat on a good TMPDIR
+;; would take the wrapper to the real per-user folder, so every wrapper
+;; case that can fall through runs in the private namespace below. The host
+;; shapes that reach TMPDIR here pass the sticky fallback root in the tree
+;; explicitly instead, where the same faults can only land in the tree and
+;; fail the case by name. Empty strings stand for unset variables, which is
+;; what the wrapper's own reader yields for them.
+(def- t-env ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((uid (c-geteuid))
+         (leaf (cat "alien-ml-cache-" (str uid)))
+         (fbr (mk-fallback-root root "env-fallback"))
+         (set1 (set-env (cat root "/env-xdg///") (cat root "/env-home") (cat root "/env-tmp")))
+         (n (chk n0 set1 "" "env xdg environment sets"))
+         (r (if (equal set1 "") (w/cache-dir-from-env) (vec "" set1)))
+         (n (chk n (at r 0) (cat root "/env-xdg/alien-ml") "env xdg wins with slashes"))
+         (n (chk n (perm-of (cat root "/env-home")) -1 "env xdg leaves home alone"))
+         (r3 (w/cache-dir-with-fallback-root "   " "" (cat root "/env-tmp///") fbr))
+         (n (chk n (at r3 0) (cat root "/env-tmp/" leaf) "whitespace xdg falls to tmpdir"))
+         (n (chk n (perm-of (at r3 0)) 448 "tmpdir cache created 0700"))
+         (r4 (w/cache-dir-with-fallback-root "/has space" "relative"
+                                             (cat root "/env-tmp2") fbr))
+         (n (chk n (at r4 0) (cat root "/env-tmp2/" leaf) "bad xdg and home fall back"))
+         (r5 (w/cache-dir-with-fallback-root "" "" (cat root "/env-tmp3") fbr))
+         (n (chk n (at r5 0) (cat root "/env-tmp3/" leaf) "empty xdg and home fall back"))
+         (n (chk n (perm-of (cat fbr "/" leaf)) -1 "good tmpdirs leave the fallback empty"))
+         ;; The predictable name already planted loose: one descriptor decides,
+         ;; and the mode stays put. These refusals run against the same fallback
+         ;; root in the tree, so even a chain that wrongly fell through couldn't
+         ;; reach the real name.
+         (fb (cat root "/planted-fallback"))
+         (d8 (mk-mode fb 448))
+         (d9 (mk-mode (cat fb "/" leaf) 509))
+         (r6 (cache-at "" fb fbr))
+         (n (chk n (equal (at r6 1) "") nil "existing 0775 fallback refuses"))
+         (n (chk n (perm-of (cat fb "/" leaf)) 509 "existing 0775 fallback untouched"))
+         ;; The same name planted as a link and as a file.
+         (fb2 (cat root "/linked-fallback"))
+         (d11 (mk-mode fb2 448))
+         (d12 (c-symlink root (cat fb2 "/" leaf)))
+         (r7 (cache-at "" fb2 fbr))
+         (n (chk n (equal (at r7 1) "") nil "linked fallback refuses"))
+         (n (chk n (kind-of (cat fb2 "/" leaf)) 40960 "linked fallback stays a link"))
+         (fb3 (cat root "/file-fallback"))
+         (d14 (mk-mode fb3 448))
+         (d15 (mk-file (cat fb3 "/" leaf) 420))
+         (r8 (cache-at "" fb3 fbr))
+         (n (chk n (equal (at r8 1) "") nil "file fallback refuses"))
+         (n (chk n (perm-of (cat fb3 "/" leaf)) 420 "file fallback untouched"))
+         (n (chk n (perm-of (cat fbr "/" leaf)) -1 "planted leaves leave the fallback empty")))
+    n))
+
+;; The HOME shapes every user gets the same answer for: a link and two loose folders, all
+;; left as found while the per-user folder in the tree takes the cache.
+(def- t-home-common ((n0 Tally) (root str) (tmp str) (fb str) (want str)) -> Tally (!io !ffi)
+  (let* ((real (cat root "/fall-realhome"))
+         (d1 (mk-mode real 448))
+         (link (cat root "/fall-linkhome"))
+         (d2 (c-symlink real link))
+         (r3 (cache-at link tmp fb))
+         (n (chk n0 (at r3 0) want "symlinked HOME falls through"))
+         (n (chk n (at r3 1) "" "symlinked HOME falls through cleanly"))
+         (n (chk n (perm-of (cat real "/.cache/alien-ml")) -1 "symlinked HOME creates nothing"))
+         (h75 (cat root "/fall-home0775"))
+         (d3 (mk-mode h75 509))
+         (r4 (cache-at h75 tmp fb))
+         (n (chk n (at r4 0) want "0775 HOME falls through"))
+         (n (chk n (perm-of h75) 509 "0775 HOME untouched"))
+         (n (chk n (perm-of (cat h75 "/.cache")) -1 "0775 HOME creates nothing"))
+         (hc (cat root "/fall-homec"))
+         (d4 (mk-mode hc 448))
+         (c75 (cat hc "/.cache"))
+         (d5 (mk-mode c75 509))
+         (r5 (cache-at hc tmp fb))
+         (n (chk n (at r5 0) want "0775 .cache falls through"))
+         (n (chk n (perm-of c75) 509 "0775 .cache untouched"))
+         (n (chk n (perm-of (cat c75 "/alien-ml")) -1 "0775 .cache creates nothing")))
+    n))
+
+;; Unusable HOME falls through to the per-user folder. Each host case must
+;; succeed in <tmp>/alien-ml-cache-<uid> inside the private tree, with the
+;; HOME tree left as found and the fallback root still empty. HOME=/ and
+;; HOME=/nonexistent run in the private namespace below, where / is a
+;; read-only tmpfs this suite owns rather than the host root.
+(def- t-home-fallthrough ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((uid (c-geteuid))
+         (leaf (cat "alien-ml-cache-" (str uid)))
+         (tmp (cat root "/fall-tmp"))
+         (d0 (mk-mode tmp 448))
+         (fb (mk-fallback-root root "fall-fallback"))
+         (want (cat tmp "/" leaf))
+         (n (t-home-common n0 root tmp fb want)))
+    (chk n (perm-of (cat fb "/" leaf)) -1 "a good TMPDIR leaves the fallback empty")))
+
+;; One unusable TMPDIR: the cache must land in the fallback root, with no error trailing along.
+(def- t-tmpdir-one ((n0 Tally) (label str) (home str) (tmp str) (fb str) (want str))
+    -> Tally (!io !ffi)
+  (let* ((r (cache-at home tmp fb))
+         (n (chk n0 (at r 0) want label))
+         (n (chk n (at r 1) "" (cat label " cleanly"))))
+    n))
+
+;; One loose per-user leaf inside a good TMPDIR: it stays an error, the fallback
+;; doesn't quietly take its place, and its mode doesn't move.
+(def- t-bad-tmpdir-leaf ((n0 Tally) (root str) (name str) (leaf str)
+                         (mode i64) (fb str) (label str)) -> Tally (!io !ffi)
+  (let* ((valid (cat root "/" name))
+         (d1 (mk-mode valid 448))
+         (d2 (mk-mode (cat valid "/" leaf) mode))
+         (r (cache-at "" valid fb))
+         (n (chk n0 (equal (at r 1) "") nil (cat label " still refuses")))
+         (n (chk n (at r 0) "" (cat label " doesn't fall back")))
+         (n (chk n (perm-of (cat valid "/" leaf)) mode (cat label " untouched"))))
+    n))
+
+;; A bad leaf inside a good TMPDIR stays an error. The 0755 folder is the one
+;; that matters most here, because the ancestor rule accepts it happily, so
+;; only the private-leaf rule can be what refuses it. An unowned leaf can't be
+;; planted by an ordinary test process, so the pure dir-refusal rows cover
+;; another owner and a root-owned leaf, while loose folders and a link run live.
+(def- t-valid-tmpdir-bad-leaf ((n0 Tally) (root str) (leaf str) (fb str) (want str))
+    -> Tally (!io !ffi)
+  (let* ((n (t-bad-tmpdir-leaf n0 root "valid-tmp" leaf 511 fb
+                               "0777 leaf in a valid TMPDIR"))
+         (n (t-bad-tmpdir-leaf n root "valid-tmp0755" leaf 493 fb
+                               "0755 leaf in a valid TMPDIR"))
+         (valid2 (cat root "/valid-tmp2"))
+         (d3 (mk-mode valid2 448))
+         (d4 (c-symlink root (cat valid2 "/" leaf)))
+         (r2 (cache-at "" valid2 fb))
+         (n (chk n (equal (at r2 1) "") nil "linked leaf in a valid TMPDIR still refuses"))
+         (n (chk n (kind-of (cat valid2 "/" leaf)) 40960
+                 "linked leaf in a valid TMPDIR stays a link"))
+         (n (chk n (perm-of want) -1 "a refused leaf leaves the fallback empty")))
+    n))
+
+;; TMPDIR shapes the policy itself refuses, whatever the user can do with them. Nothing appears
+;; behind the link and no mode moves, because fallthrough isn't a repair.
+(def- t-tmpdir-policy ((n0 Tally) (root str) (leaf str) (home str)
+                       (label str) (fb str) (want str)) -> Tally (!io !ffi)
+  (let* ((target (cat root "/tmp-link-target"))
+         (d1 (mk-mode target 448))
+         (link (cat root "/tmp-link"))
+         (d2 (c-symlink target link))
+         (n (t-tmpdir-one n0 (cat label " symlinked TMPDIR falls through")
+                          home link fb want))
+         (n (chk n (perm-of (cat target "/" leaf)) -1
+                 "symlinked TMPDIR creates nothing behind it"))
+         (loose (cat root "/tmp0777"))
+         (d3 (mk-mode loose 511))
+         (n (t-tmpdir-one n (cat label " 0777 TMPDIR falls through") home loose fb want))
+         (n (chk n (perm-of loose) 511 "0777 TMPDIR untouched"))
+         (n (chk n (perm-of (cat loose "/" leaf)) -1 "0777 TMPDIR creates nothing"))
+         (group (cat root "/tmp0775"))
+         (d4 (mk-mode group 509))
+         (n (t-tmpdir-one n (cat label " 0775 TMPDIR falls through") home group fb want))
+         (n (chk n (perm-of group) 509 "0775 TMPDIR untouched"))
+         (n (chk n (perm-of (cat group "/" leaf)) -1 "0775 TMPDIR creates nothing"))
+         (plain (cat root "/tmp-file"))
+         (d5 (mk-file plain 420))
+         (n (t-tmpdir-one n (cat label " plain-file TMPDIR falls through")
+                          home plain fb want))
+         (n (chk n (perm-of plain) 420 "plain-file TMPDIR untouched")))
+    n))
+
+;; A private 0500 TMPDIR, which is searchable but can't accept the missing
+;; leaf. The write probe comes first because CAP_DAC_OVERRIDE lets a process
+;; write it anyway, and then the folder taking the cache is the right answer.
+(def- t-tmpdir-readonly ((n0 Tally) (root str) (leaf str) (home str)
+                         (label str) (fb str) (want str)) -> Tally (!io !ffi)
+  (let* ((readonly (cat root "/tmp0500"))
+         (d1 (mk-mode readonly 320)))
+    (if (not (access-denied-p readonly 2))
+      (skip n0 "0500 TMPDIR: this process can write it")
+      (let* ((n (t-tmpdir-one n0 (cat label " 0500 TMPDIR falls through")
+                              home readonly fb want))
+             (n (chk n (perm-of readonly) 320 "0500 TMPDIR untouched"))
+             (n (chk n (perm-of (cat readonly "/" leaf)) -1 "0500 TMPDIR creates nothing")))
+        n))))
+
+;; A private 0400 TMPDIR, which isn't searchable at all unless a capability
+;; says otherwise.
+(def- t-tmpdir-unsearchable ((n0 Tally) (root str) (home str)
+                             (label str) (fb str) (want str)) -> Tally (!io !ffi)
+  (let* ((folder (cat root "/tmp0400"))
+         (d1 (mk-mode folder 256)))
+    (if (not (access-denied-p folder 1))
+      (skip n0 "0400 TMPDIR: this process can search it")
+      (let* ((n (t-tmpdir-one n0 (cat label " 0400 TMPDIR falls through")
+                              home folder fb want))
+             (n (chk n (perm-of folder) 256 "0400 TMPDIR untouched")))
+        n))))
+
+;; TMPDIR shapes in the tree that this process can't use even though the
+;; policy doesn't refuse them on sight. Each case asks the kernel what this
+;; process can actually do and skips on its own when a capability changes
+;; the answer, because the user id wouldn't have caught that. A probe that
+;; lies here can only fail a case inside the tree; the absolute shapes
+;; (/nonexistent, /root, /) run in the private namespace below instead.
+(def- t-tmpdir-permissions ((n0 Tally) (root str) (leaf str) (home str)
+                            (label str) (fb str) (want str)) -> Tally (!io !ffi)
+  (let* ((n (t-tmpdir-readonly n0 root leaf home label fb want))
+         (n (t-tmpdir-unsearchable n root home label fb want)))
+    n))
+
+;; The fallback folder itself faces the private-leaf walk, so a 0755 folder
+;; planted at the per-user name refuses instead of being adopted, and a
+;; fallback root that isn't a plain absolute path is an error rather than a
+;; spelling the code quietly repairs.
+(def- t-fallback-planted ((n0 Tally) (root str) (leaf str)) -> Tally (!io !ffi)
+  (let* ((fb (mk-fallback-root root "planted-fallback-root"))
+         (d1 (mk-mode (cat fb "/" leaf) 493))
+         (r (cache-at "" "" fb))
+         (n (chk n0 (equal (at r 1) "") nil "0755 fallback leaf refuses"))
+         (n (chk n (at r 0) "" "0755 fallback leaf gives no path"))
+         (n (chk n (perm-of (cat fb "/" leaf)) 493 "0755 fallback leaf untouched"))
+         (bad (cache-at "" "" "relative"))
+         (n (chk n (equal (at bad 1) "") nil "relative fallback root refuses"))
+         (n (chk n (at bad 0) "" "relative fallback root gives no path")))
+    n))
+
+;; The path-length ceiling at both sides. A walk refuses 4096 bytes before it
+;; opens anything, while 4095 reaches the walk, and a TMPDIR whose joined leaf
+;; is exactly 4095 bytes takes the cache. One byte more and the same kind of
+;; TMPDIR, created and pinned by then, falls through to the fallback with its
+;; descriptor closed and nothing inside it.
+(def- t-path-length ((n0 Tally) (root str) (leaf str) (fb str) (want str))
+    -> Tally (!io !ffi)
+  (let* ((over (w/open-dir (long-path root 4096)))
+         (n (chk n0 (at over 0) "path is too long" "a 4096 byte path is too long"))
+         (missing (w/open-dir (long-path root 4095)))
+         (n (chk n (has-substr (at missing 0) "No such file") t
+                 "a 4095 byte path reaches the walk"))
+         (fds (count-fds))
+         (tmp-max (long-path root (fx- 4094 (len leaf))))
+         (r (cache-at "" tmp-max fb))
+         (n (chk n (at r 1) "" "a 4095 byte cache path succeeds"))
+         (n (chk n (len (at r 0)) 4095 "the longest cache path is 4095 bytes"))
+         (n (chk n (perm-of (at r 0)) 448 "the longest cache folder is 0700"))
+         (tmp-over (long-path root (fx- 4095 (len leaf))))
+         (r2 (cache-at "" tmp-over fb))
+         (n (chk n (at r2 0) want "a 4096 byte cache path falls through"))
+         (n (chk n (at r2 1) "" "a 4096 byte cache path falls through cleanly"))
+         (n (chk n (perm-of tmp-over) 448 "the overlong TMPDIR itself was created 0700"))
+         (n (chk n (entries-of tmp-over) 0 "the overlong TMPDIR holds no leaf")))
+    (chk-fds n fds (count-fds) "long TMPDIR cases leak no descriptors")))
+
+;; An unusable TMPDIR falls through to a sticky fallback root in the private
+;; tree, with HOME unset for every host case. Pairing these shapes with a
+;; failing HOME=/ is the namespace child's job below, where that home can't
+;; be created on the host no matter what a probe or a fault says. A refused
+;; leaf in a good TMPDIR runs before anything creates the fallback, so the
+;; empty fallback root is part of what those cases prove.
+(def- t-tmpdir-fallthrough ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((uid (c-geteuid))
+         (leaf (cat "alien-ml-cache-" (str uid)))
+         (fb (mk-fallback-root root "fallback"))
+         (want (cat fb "/" leaf))
+         (fds (count-fds))
+         (home "")
+         (label "unset HOME")
+         (n (t-valid-tmpdir-bad-leaf n0 root leaf fb want))
+         (n (t-tmpdir-one n (cat label " unset TMPDIR uses the fallback")
+                          home "" fb want))
+         (made (snapshot want))
+         (n (t-tmpdir-permissions n root leaf home label fb want))
+         (n (t-tmpdir-policy n root leaf home label fb want))
+         (n (chk n (perm-of want) 448 "the fallback cache the cases created is 0700"))
+         (n (chk n (snapshot want) made "the fallback cache comes back unchanged"))
+         (n (t-fallback-planted n root leaf))
+         (n (t-path-length n root leaf fb want)))
+    (chk-fds n fds (count-fds) "TMPDIR fallthrough leaks no descriptors")))
+
+;; The private namespace. The environment wrapper and every absolute host
+;; shape run in one child here and nowhere else, because no probe in front
+;; of those cases can make them safe on the host. A refused faccessat sends
+;; the wrapper to /tmp however good HOME and TMPDIR looked, and an access
+;; probe that lies about / doesn't stop root from creating /.cache. Inside
+;; the child, / is a read-only tmpfs and /tmp is a private one, so the same
+;; faults have nowhere on the host to land.
+
+;; Writes the rest of a buffer, retrying short writes and EINTR. The answer
+;; is 0 or the errno that stopped it.
+(def- write-all-loop ((fd i64) (buf i64) (off i64) (n i64)) -> i64 !ffi
+  (if (fx>= off n)
+    0
+    (let* ((got (c-write fd (+ buf off) (fx- n off)))
+           (e (if (fx< got 0) (test-errno) 0)))
+      (cond
+        ((fx> got 0) (write-all-loop fd buf (fx+ off got) n))
+        ((fx= e 4) (write-all-loop fd buf off n))
+        ((fx= got 0) 5)
+        (t e)))))
+
+;; Writes one whole text to a descriptor, or answers the errno that stopped it.
+(def- write-text ((fd i64) (text str)) -> i64 !ffi
+  (let* ((buf (ffi-alloc-buf (len text)))
+         (d (ffi-write-bytes buf (len text) text))
+         (e (write-all-loop fd buf 0 (len text))))
+    (progn (ffi-free-buf buf (len text)) e)))
+
+;; Writes one whole text to a file, or answers the errno that stopped it.
+;; The namespace maps under /proc/self are the files here, and the kernel
+;; wants each map in one write, which is what a single small text gives it.
+(def- write-file-text ((path str) (text str)) -> i64 !ffi
+  (let ((fd (c-open path 1 0)))
+    (if (fx< fd 0)
+      (let ((e (test-errno)))
+        (if (fx= e 4) (write-file-text path text) e))
+      (let* ((e (write-text fd text))
+             (closed (c-close fd))
+             (close-e (if (fx= closed 0) 0 (test-errno))))
+        (if (fx= e 0) close-e e)))))
+
+;; True only when an errno is an explicit kernel namespace-policy or
+;; kernel-limit refusal: EPERM (1), ENOSPC (28), ENOSYS (38), or
+;; EUSERS (87) from unshare, or EPERM from mount.
+;; The caller names the call it made rather than leaving this to guess from
+;; a capability string that can carry a fixture path. EINVAL from unshare
+;; doesn't skip, since it can just as well mean flags this suite got wrong,
+;; and a mkdir, chmod, map write, chroot, or chdir failure never skips at
+;; all. EACCES on the first mkdir in a private tmpfs root this child owns
+;; is a broken fixture, not a host that forbids namespaces, and treating it
+;; as a skip used to drop every namespace assertion with exit 0.
+(def- ns-refusal-p ((kind str) (e i64)) -> bool
+  (cond
+    ((equal kind "unshare") (or (fx= e 1) (fx= e 28) (fx= e 38) (fx= e 87)))
+    ((equal kind "mount") (fx= e 1))
+    (t nil)))
+
+;; #(state reason) for one failed setup step of the named kind, where state
+;; 1 is a named skip and state 2 is a failure the suite must not hide.
+(def- ns-failed ((kind str) (cap str) (e i64)) -> (tuple i64 str)
+  (vec (if (ns-refusal-p kind e) 1 2) (cat cap " failed (errno " (str e) ")")))
+
+;; Writes each #(path text capability) in order, stopping at the first one
+;; the kernel won't take, so no later step runs on a mapping that isn't there.
+(def- ns-write-files ((specs (list (tuple str str str)))) -> (tuple i64 str) !ffi
+  (if (null specs)
+    (vec 0 "")
+    (let* ((spec (car specs))
+           (e (write-file-text (at spec 0) (at spec 1))))
+      (if (fx= e 0) (ns-write-files (cdr specs)) (ns-failed "setup" (at spec 2) e)))))
+
+;; Enters a private user and mount namespace and maps this process to root
+;; inside it. Making every mount private comes right after unshare and
+;; before any mount of our own, since a shared parent mount would otherwise
+;; propagate the tmpfs mounts below back to the host. setgroups is denied
+;; before gid_map, as the kernel requires of an unprivileged mapper, and
+;; only this process's own effective ids are mapped. The flags are
+;; CLONE_NEWUSER|CLONE_NEWNS (268566528) and MS_REC|MS_PRIVATE (278528).
+(def- ns-enter ((uid i64) (gid i64)) -> (tuple i64 str) !ffi
+  (let* ((unshared (c-unshare 268566528))
+         (e (if (fx= unshared 0) 0 (test-errno))))
+    (if (not (fx= unshared 0))
+      (ns-failed "unshare" "unshare(CLONE_NEWUSER|CLONE_NEWNS)" e)
+      (let* ((priv (c-mount "none" "/" "" 278528 ""))
+             (priv-e (if (fx= priv 0) 0 (test-errno))))
+        (if (not (fx= priv 0))
+          (ns-failed "mount" "mount MS_REC|MS_PRIVATE on /" priv-e)
+          (let ((mapped (ns-write-files
+                          (list (vec "/proc/self/setgroups" "deny" "setgroups deny")
+                                (vec "/proc/self/gid_map" (cat "0 " (str gid) " 1\n")
+                                     "gid_map")
+                                (vec "/proc/self/uid_map" (cat "0 " (str uid) " 1\n")
+                                     "uid_map")))))
+            (cond
+              ((not (fx= (at mapped 0) 0)) mapped)
+              ((not (fx= (c-geteuid) 0))
+               (vec 2 "the namespace child isn't root after its uid map"))
+              (t (vec 0 "")))))))))
+
+;; Creates each #(path mode) under base at an exact mode, stopping at the
+;; first refusal. The modes before a mount differ from the mount's own on
+;; purpose, so the sanity check below can tell a mount that really happened
+;; from one a fault merely reported.
+(def- ns-mkdirs ((base str) (dirs (list (tuple str i64)))) -> (tuple i64 str) !ffi
+  (if (null dirs)
+    (vec 0 "")
+    (let* ((dir (car dirs))
+           (path (cat base (at dir 0)))
+           (made (c-mkdir path (at dir 1)))
+           (e (if (fx= made 0) 0 (test-errno))))
+      (if (not (fx= made 0))
+        (ns-failed "setup" (cat "creating " path " in the private root") e)
+        (let* ((moded (c-chmod path (at dir 1)))
+               (chmod-e (if (fx= moded 0) 0 (test-errno))))
+          (if (fx= moded 0)
+            (ns-mkdirs base (cdr dirs))
+            (ns-failed "setup" (cat "setting the mode of " path) chmod-e)))))))
+
+;; Mounts each #(source target fs flags data) under base in order, stopping
+;; at the first refusal so a chroot never runs on a half-built root.
+(def- ns-mounts ((base str) (specs (list (tuple str str str i64 str))))
+    -> (tuple i64 str) !ffi
+  (if (null specs)
+    (vec 0 "")
+    (let* ((spec (car specs))
+           (target (cat base (at spec 1)))
+           (rc (c-mount (at spec 0) target (at spec 2) (at spec 3) (at spec 4)))
+           (e (if (fx= rc 0) 0 (test-errno))))
+      (if (fx= rc 0)
+        (ns-mounts base (cdr specs))
+        (ns-failed "mount" (cat (if (equal (at spec 2) "tmpfs") "tmpfs mount at " "bind mount at ")
+                        target)
+                   e)))))
+
+;; Builds the private root at a mountpoint in the suite's tree: a fresh
+;; tmpfs for / itself, private tmpfs mounts at /tmp and /var/tmp with the
+;; sticky shape the ancestor rule expects, a writable /work for fixtures,
+;; and this process's own /proc/self/fd bound in, since the module reaches
+;; pinned descriptors through it and a container that masks parts of /proc
+;; won't let a new proc be mounted at all. The pid-named sentinel folder is
+;; how the child later proves the chroot really took. /dev stays empty, so
+;; no shared-memory candidate can move the public default.
+(def- ns-build-root ((base str) (sentinel str)) -> (tuple i64 str) !ffi
+  (let* ((rc (c-mount "tmpfs" base "tmpfs" 0 "mode=755"))
+         (e (if (fx= rc 0) 0 (test-errno))))
+    (if (not (fx= rc 0))
+      (ns-failed "mount" (cat "tmpfs mount at " base) e)
+      (let ((dirs (ns-mkdirs base (list (vec "/tmp" 493) (vec "/var" 493)
+                                        (vec "/var/tmp" 493) (vec "/work" 448)
+                                        (vec "/proc" 493) (vec "/proc/self" 493)
+                                        (vec "/proc/self/fd" 493) (vec "/root" 448)
+                                        (vec "/dev" 493) (vec sentinel 448)))))
+        (if (not (fx= (at dirs 0) 0))
+          dirs
+          (ns-mounts base (list (vec "tmpfs" "/tmp" "tmpfs" 0 "mode=1777")
+                                (vec "tmpfs" "/var/tmp" "tmpfs" 0 "mode=1777")
+                                (vec "tmpfs" "/work" "tmpfs" 0 "mode=755")
+                                (vec "/proc/self/fd" "/proc/self/fd" "" 4096 ""))))))))
+
+;; True when the chrooted root has exactly the shape the cases rely on. The
+;; mount modes differ from the folders under them, /.cache and /nonexistent
+;; aren't there, and the descriptor directory reads.
+(def- ns-root-shape-p () -> bool !ffi
+  (and (fx= (c-geteuid) 0)
+       (fx= (perm-of "/") 493)
+       (fx= (perm-of "/tmp") 1023)
+       (fx= (perm-of "/var/tmp") 1023)
+       (fx= (perm-of "/work") 493)
+       (fx= (perm-of "/root") 448)
+       (fx< (perm-of "/.cache") 0)
+       (fx< (perm-of "/nonexistent") 0)
+       (fx< (perm-of "/dev/shm") 0)
+       (fx>= (count-fds) 0)))
+
+;; The read-only check, run only once the sentinel has proved this / is the
+;; private one. Creating a folder there must answer EROFS; anything else
+;; means the absolute cases wouldn't mean what they claim.
+(def- ns-root-readonly () -> (tuple i64 str) !ffi
+  (let* ((rc (c-mkdir "/alien-cache-ns-write-probe" 448))
+         (e (if (fx= rc 0) 0 (test-errno))))
+    (cond
+      ((fx= rc 0) (vec 2 "the private root didn't stay read-only"))
+      ((fx= e 30) (vec 0 ""))
+      (t (vec 2 (cat "the private root write probe failed with errno " (str e)
+                     ", not EROFS"))))))
+
+;; Chroots into the built root and remounts / read-only, which leaves the
+;; tmpfs mounts underneath it writable. The sentinel check comes before
+;; anything absolute is attempted, so a chroot a fault merely reported
+;; can't send even the write probe at the host root.
+(def- ns-chroot ((base str) (sentinel str)) -> (tuple i64 str) !ffi
+  (let* ((rc (c-chroot base))
+         (e (if (fx= rc 0) 0 (test-errno))))
+    (if (not (fx= rc 0))
+      (ns-failed "setup" "chroot into the private root" e)
+      (let* ((moved (c-chdir "/"))
+             (chdir-e (if (fx= moved 0) 0 (test-errno))))
+        (cond
+          ((not (fx= moved 0)) (ns-failed "setup" "chdir to the private root" chdir-e))
+          ((not (fx= (perm-of sentinel) 448))
+           (vec 2 "the private root sentinel isn't there after chroot"))
+          (t
+           (let* ((ro (c-mount "none" "/" "" 4129 ""))
+                  (ro-e (if (fx= ro 0) 0 (test-errno))))
+             (cond
+               ((not (fx= ro 0)) (ns-failed "mount" "read-only remount of the private root" ro-e))
+               ((not (ns-root-shape-p))
+                (vec 2 "the private root doesn't have the shape the cases need"))
+               (t (ns-root-readonly))))))))))
+
+;; The whole setup, in the only order that's safe: namespace, private
+;; mounts, tmpfs root, chroot, read-only root. A step that fails runs no
+;; later step and no case at all.
+(def- ns-setup ((base str) (uid i64) (gid i64)) -> (tuple i64 str) !ffi
+  (let ((entered (ns-enter uid gid)))
+    (if (not (fx= (at entered 0) 0))
+      entered
+      (let* ((sentinel (cat "/alien-cache-ns-" (str (c-getpid))))
+             (built (ns-build-root base sentinel)))
+        (if (not (fx= (at built 0) 0)) built (ns-chroot base sentinel))))))
+
+;; Absolute HOME and TMPDIR shapes inside the private root, with HOME=/ ahead
+;; of them failing first because the root is read-only. A good TMPDIR in
+;; /work takes the HOME cases, the sticky fallback in /work takes the TMPDIR
+;; cases, and nothing appears at /, /nonexistent, or /root along the way.
+;; The policy-refused TMPDIRs run here too, since pairing them with HOME=/
+;; is exactly what the host can't do safely, and a lexically valid XDG at /
+;; stays fatal rather than falling through.
+(def- t-ns-absolute ((n0 Tally)) -> Tally (!io !ffi)
+  (let* ((leaf (cat "alien-ml-cache-" (str (c-geteuid))))
+         (tmp "/work/fall-tmp")
+         (d0 (mk-mode tmp 448))
+         (fb (mk-fallback-root "/work" "fallback"))
+         (want-tmp (cat tmp "/" leaf))
+         (want (cat fb "/" leaf))
+         (r (cache-at "/" tmp fb))
+         (n (chk n0 (at r 0) want-tmp "namespace HOME root falls through"))
+         (n (chk n (at r 1) "" "namespace HOME root falls through cleanly"))
+         (n (chk n (perm-of "/.cache") -1 "namespace HOME root creates no /.cache"))
+         (r2 (cache-at "/nonexistent" tmp fb))
+         (n (chk n (at r2 0) want-tmp "namespace HOME nonexistent falls through"))
+         (n (chk n (at r2 1) "" "namespace HOME nonexistent falls through cleanly"))
+         (n (chk n (perm-of "/nonexistent") -1 "namespace HOME nonexistent creates nothing"))
+         (n (chk n (perm-of want) -1 "namespace a good TMPDIR leaves the fallback empty"))
+         (n (t-tmpdir-one n "namespace HOME=/ unset TMPDIR uses the fallback" "/" "" fb want))
+         (made (snapshot want))
+         (n (t-tmpdir-one n "namespace HOME=/ missing TMPDIR falls through"
+                          "/" "/nonexistent" fb want))
+         (n (chk n (perm-of "/nonexistent") -1 "namespace missing TMPDIR creates nothing"))
+         (n (t-tmpdir-one n "namespace HOME=/ TMPDIR=/root falls through" "/" "/root" fb want))
+         (n (chk n (perm-of (cat "/root/" leaf)) -1 "namespace TMPDIR=/root creates nothing"))
+         (n (chk n (perm-of "/root") 448 "namespace /root untouched"))
+         (n (t-tmpdir-one n "namespace HOME=/ TMPDIR=/ falls through" "/" "/" fb want))
+         (n (chk n (perm-of (cat "/" leaf)) -1 "namespace TMPDIR=/ creates nothing"))
+         (n (t-tmpdir-policy n "/work" leaf "/" "namespace HOME=/" fb want))
+         (n (chk n (perm-of want) 448 "namespace the fallback cache is 0700"))
+         (n (chk n (snapshot want) made "namespace the fallback cache comes back unchanged"))
+         ;; The exact refusal, not merely a refusal of some kind. Both
+         ;; targets are missing under a read-only root, so the mkdir the
+         ;; walk attempts is the step that has to answer EROFS, and a
+         ;; mutant that hands back an unrelated failure for either
+         ;; absolute XDG can't pass here.
+         (x (w/cache-dir "/" "" ""))
+         (n (chk n (at x 1) "mkdir /alien-ml failed: Read-only file system"
+                 "namespace XDG=/ stays fatal"))
+         (n (chk n (at x 0) "" "namespace XDG=/ gives no path"))
+         (n (chk n (perm-of "/alien-ml") -1 "namespace XDG=/ creates nothing"))
+         (x2 (w/cache-dir "/nonexistent" "" ""))
+         (n (chk n (at x2 1) "mkdir /nonexistent/alien-ml failed: Read-only file system"
+                 "namespace XDG=/nonexistent stays fatal"))
+         (n (chk n (at x2 0) "" "namespace XDG=/nonexistent gives no path"))
+         (n (chk n (perm-of "/nonexistent") -1 "namespace XDG=/nonexistent creates nothing"))
+         (n (chk n (w/pick-base "" "") "/tmp" "namespace the public base default is /tmp"))
+         (n (chk n (w/pick-base "" "/nonexistent") "/tmp"
+                 "namespace a missing TMPDIR base falls to /tmp"))
+         (n (chk n (w/pick-base "" "/work/tmp0777") "/tmp"
+                 "namespace an unsafe TMPDIR base falls to /tmp")))
+    n))
+
+;; The environment wrapper where it can fall through, inside the private
+;; root. A relative XDG uses HOME, a HOME the read-only root refuses uses a
+;; good TMPDIR, and the public default then gets checked directly: with
+;; nothing usable in the environment the cache is /tmp/alien-ml-cache-0 at
+;; 0700, /var/tmp stays empty, and every later unusable combination comes
+;; back to that same folder unchanged. A default that moved to /var/tmp
+;; would fail the path and the empty check together. Each combination sets
+;; its environment through the checked setter and counts that answer
+;; first, so the wrapper never runs on an environment a failed setenv left
+;; behind, even in here where the folders are private.
+(def- t-ns-env ((n0 Tally)) -> Tally (!io !ffi)
+  (let* ((leaf (cat "alien-ml-cache-" (str (c-geteuid))))
+         (set1 (set-env "relative" "/work/env-home///" "/work/env-tmp"))
+         (n (chk n0 set1 "" "namespace env relative xdg environment sets"))
+         (r (if (equal set1 "") (w/cache-dir-from-env) (vec "" set1)))
+         (n (chk n (at r 0) "/work/env-home/.cache/alien-ml"
+                 "namespace env relative xdg uses home"))
+         (n (chk n (at r 1) "" "namespace env home succeeds cleanly"))
+         (n (chk n (perm-of "/work/env-home/.cache") 448 "namespace env .cache created 0700"))
+         (set2 (set-env "relative" "/" "/work/env-tmp"))
+         (n (chk n set2 "" "namespace env HOME=/ environment sets"))
+         (r2 (if (equal set2 "") (w/cache-dir-from-env) (vec "" set2)))
+         (n (chk n (at r2 0) (cat "/work/env-tmp/" leaf)
+                 "namespace env HOME=/ falls to a good TMPDIR"))
+         (n (chk n (at r2 1) "" "namespace env HOME=/ falls through cleanly"))
+         (n (chk n (perm-of "/.cache") -1 "namespace env HOME=/ creates no /.cache"))
+         (set3 (set-env "" "" ""))
+         (n (chk n set3 "" "namespace env empty environment sets"))
+         (r3 (if (equal set3 "") (w/cache-dir-from-env) (vec "" set3)))
+         (n (chk n (at r3 0) (cat "/tmp/" leaf) "namespace the public default is /tmp"))
+         (n (chk n (at r3 1) "" "namespace the public default succeeds cleanly"))
+         (n (chk n (perm-of (cat "/tmp/" leaf)) 448 "namespace the public cache is 0700"))
+         (made (snapshot (cat "/tmp/" leaf)))
+         (set4 (set-env "   " "/nonexistent" "relative"))
+         (n (chk n set4 "" "namespace env missing HOME environment sets"))
+         (r4 (if (equal set4 "") (w/cache-dir-from-env) (vec "" set4)))
+         (n (chk n (at r4 0) (cat "/tmp/" leaf)
+                 "namespace env missing HOME and relative TMPDIR use /tmp"))
+         (set5 (set-env "" "/" "/nonexistent"))
+         (n (chk n set5 "" "namespace env missing TMPDIR environment sets"))
+         (r5 (if (equal set5 "") (w/cache-dir-from-env) (vec "" set5)))
+         (n (chk n (at r5 0) (cat "/tmp/" leaf) "namespace env missing TMPDIR uses /tmp"))
+         (set6 (set-env "" "/" "/root"))
+         (n (chk n set6 "" "namespace env TMPDIR=/root environment sets"))
+         (r6 (if (equal set6 "") (w/cache-dir-from-env) (vec "" set6)))
+         (n (chk n (at r6 0) (cat "/tmp/" leaf) "namespace env TMPDIR=/root uses /tmp"))
+         (set7 (set-env "" "" "/"))
+         (n (chk n set7 "" "namespace env TMPDIR=/ environment sets"))
+         (r7 (if (equal set7 "") (w/cache-dir-from-env) (vec "" set7)))
+         (n (chk n (at r7 0) (cat "/tmp/" leaf) "namespace env TMPDIR=/ uses /tmp"))
+         (n (chk n (snapshot (cat "/tmp/" leaf)) made
+                 "namespace the public cache comes back unchanged"))
+         (n (chk n (perm-of (cat "/var/tmp/" leaf)) -1 "namespace /var/tmp holds no cache"))
+         (n (chk n (entries-of "/var/tmp") 0 "namespace /var/tmp stays empty"))
+         (n (chk n (entries-of "/tmp") 1 "namespace /tmp holds only the public cache"))
+         (n (chk n (perm-of "/nonexistent") -1 "namespace env cases create no /nonexistent"))
+         (n (chk n (perm-of "/.cache") -1 "namespace env cases create no /.cache")))
+    n))
+
+;; Every namespace case, with the child's descriptors counted around them.
+(def- t-ns-cases () -> Tally (!io !ffi)
+  (let* ((before (count-fds))
+         (n (t-ns-absolute (cons 0 0)))
+         (n (t-ns-env n)))
+    (chk-fds n before (count-fds) "namespace cases leak no descriptors")))
+
+;; Reports one protocol line to the parent and exits, or exits 72 when even
+;; the pipe won't take it.
+(def- ns-report-and-exit ((wr i64) (text str)) -> i64 !ffi
+  (let ((e (write-text wr text)))
+    (progn (c-exit-now (if (fx= e 0) 0 72)) 0)))
+
+;; The namespace child. It captures its host ids before unshare, runs no
+;; case until the whole setup has proved itself, and says "R" at that point,
+;; so the parent can tell a setup a sandbox killed from a case that died.
+;; Failure lines go to stdout as they happen; the pipe carries only the
+;; skip, the setup failure, or the final tally.
+(def- namespace-child ((base str) (wr i64)) -> i64 (!io !ffi)
+  (let* ((uid (c-geteuid))
+         (gid (c-getegid))
+         (setup (ns-setup base uid gid)))
+    (cond
+      ((fx= (at setup 0) 1) (ns-report-and-exit wr (cat "K " (at setup 1) "\n")))
+      ((not (fx= (at setup 0) 0)) (ns-report-and-exit wr (cat "F " (at setup 1) "\n")))
+      (t
+       (let ((e (write-text wr "R\n")))
+         (if (not (fx= e 0))
+           (progn (c-exit-now 72) 0)
+           (let ((n (t-ns-cases)))
+             (ns-report-and-exit wr (cat "D " (str (car n)) " " (str (cdr n)) "\n")))))))))
+
+;; Every namespace case skipped by name, for a host that won't offer the namespaces.
+(def- skip-namespace ((n0 Tally) (why str)) -> Tally !io
+  (skip (skip (skip (skip (skip n0 (cat "environment HOME fallthrough: " why))
+                          (cat "public /tmp cache and base default: " why))
+                    (cat "HOME=/ and HOME=/nonexistent: " why))
+              (cat "TMPDIR=/nonexistent, /root and /: " why))
+        (cat "HOME=/ with policy-refused TMPDIRs: " why)))
+
+;; The reason in a "K " or "F " protocol line, or "" when the text isn't
+;; exactly that line.
+(def- ns-reason ((text str) (prefix str)) -> str
+  (if (or (fx<= (len text) 3)
+          (not (equal (sub text 0 2) prefix))
+          (not (fx= (byte text (fx- (len text) 1)) 10)))
+    ""
+    (let ((reason (sub text 2 (fx- (len text) 1))))
+      (if (or (equal reason "") (has-substr reason "\n")) "" reason))))
+
+;; The tally in a finished child's report, or (-1 . -1) when the text isn't
+;; exactly the ready line and a tally line this parser can rebuild byte for
+;; byte. Rebuilding it is what keeps a truncated or padded report from
+;; counting as cases that ran.
+(def- ns-done-tally ((text str)) -> Tally
+  (let ((xs (reverse (numbers-loop text 0 (len text) -1 nil))))
+    (if (and (fx= (len xs) 2)
+             (equal text (cat "R\nD " (str (car xs)) " " (str (car (cdr xs))) "\n"))
+             (fx> (fx+ (car xs) (car (cdr xs))) 0))
+      (cons (car xs) (car (cdr xs)))
+      (cons -1 -1))))
+
+;; The parent's verdict on a reaped namespace child. A setup a sandbox
+;; killed with SIGSYS before it could say anything skips by name, the way a
+;; refused capability does. Everything else that isn't a clean exit with a
+;; whole report fails, including a child that died after the ready line.
+(def- namespace-verdict ((n0 Tally) (raw i64) (text str) (read-e i64)) -> Tally !io
+  (let* ((why-k (ns-reason text "K "))
+         (why-f (ns-reason text "F "))
+         (done (ns-done-tally text)))
+    (cond
+      ((not (fx= read-e 0))
+       (chk n0 (cat "reading the namespace report failed (errno " (str read-e) ")") ""
+            "namespace child report"))
+      ((and (fx= (death-signal raw) 31) (equal text ""))
+       (skip-namespace n0 "namespace setup was killed with SIGSYS"))
+      ((not (fx= (exit-code raw) 0))
+       (chk n0 (cat "the namespace child ended with wait status " (str raw)
+                    " and report " (format-sexp text))
+            "" "namespace child exit"))
+      ((not (equal why-k "")) (skip-namespace n0 why-k))
+      ((not (equal why-f "")) (chk n0 why-f "" "namespace setup"))
+      ((fx>= (car done) 0) (cons (fx+ (car n0) (car done)) (fx+ (cdr n0) (cdr done))))
+      (t (chk n0 (cat "malformed namespace report " (format-sexp text)) ""
+              "namespace child report")))))
+
+;; Waits for the namespace child on a deadline, then reads its small report
+;; only once the child is genuinely reaped, so the read can't block on a
+;; child cleanup couldn't finish. A wait that times out or fails still gets
+;; the child killed and reaped, with the original wait kept in the failure.
+;; The mountpoint has to be empty afterward either way, since private mounts
+;; that leaked to the host would still be standing there.
+(def- namespace-parent ((n0 Tally) (pid i64) (rd i64) (base str)) -> Tally (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 88))
+         (raw (wait-terminal pid buf (fx+ (sys-time-ns) 20000000000)))
+         (cleanup (if (fx>= raw 0) (vec t "") (kill-and-reap pid buf)))
+         (read-buf (ffi-alloc-buf 4096))
+         (read (if (at cleanup 0) (read-to-eof rd read-buf nil) (vec "" 0)))
+         (n (chk n0 (entries-of base) 0 "the namespace mountpoint is empty afterward")))
+    (progn (c-close rd)
+           (ffi-free-buf buf 88)
+           (ffi-free-buf read-buf 4096)
+           (cond
+             ((not (at cleanup 0)) (chk n (at cleanup 1) "" "namespace child cleanup"))
+             ((fx< raw 0)
+              (chk n (cat "waiting for the namespace child " (wait-problem raw)
+                          (if (equal (at cleanup 1) "")
+                            ", so it was killed and reaped"
+                            (cat ", and then " (at cleanup 1))))
+                   "" "namespace child wait"))
+             (t (namespace-verdict n raw (at read 0) (at read 1)))))))
+
+;; Runs the environment-fallback and absolute-path cases in a private user
+;; and mount namespace, or skips each one by name when this host won't offer
+;; it. The mountpoint sits in the suite's private tree, so even the tmpfs the
+;; child mounts there can't be reached by another process before the chroot.
+(def- t-namespace ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((base (cat root "/ns-root"))
+         (d0 (mk-mode base 448))
+         (fds (ffi-alloc-buf 8))
+         (pr (c-pipe fds))
+         (rd (ffi-read-i32 fds 0))
+         (wr (ffi-read-i32 fds 4)))
+    (if (not (fx= pr 0))
+      (progn (ffi-free-buf fds 8) (chk n0 nil t "namespace pipe opens"))
+      (let ((pid (c-fork)))
+        (cond
+          ((fx= pid 0)
+           (progn (c-close rd) (namespace-child base wr) n0))
+          ((fx< pid 0)
+           (progn (c-close rd) (c-close wr) (ffi-free-buf fds 8)
+                  (chk n0 nil t "namespace child forks")))
+          (t
+           (progn (c-close wr)
+                  (let ((n (namespace-parent n0 pid rd base)))
+                    (progn (ffi-free-buf fds 8) n)))))))))
+
+;; Concurrent creators
+
+;; Forks k children that all wait on the pipe, then race the same missing
+;; cache folder. The answer is #(pids bad), with one pid per child that
+;; really started, since a count alone can't say which children still owe
+;; a terminal status when a wait goes wrong.
+(def- spawn-racers ((k i64) (rd i64) (wr i64) (xdg str)) -> (tuple (list i64) i64) !ffi
+  (if (fx<= k 0)
+    (vec nil 0)
+    (let ((pid (c-fork)))
+      (cond
+        ((fx= pid 0)
+         (progn (c-close wr)
+                (let* ((buf (ffi-alloc-buf 8))
+                       (d (c-read rd buf 8))
+                       (r (w/cache-dir xdg "" "")))
+                  (c-exit-now (if (and (equal (at r 1) "") (fx= (perm-of (at r 0)) 448)) 0 3))
+                  (vec nil 0))))
+        ((fx< pid 0)
+         (let ((rest (spawn-racers (fx- k 1) rd wr xdg)))
+           (vec (at rest 0) (fx+ (at rest 1) 1))))
+        (t
+         (let ((rest (spawn-racers (fx- k 1) rd wr xdg)))
+           (vec (cons pid (at rest 0)) (at rest 1))))))))
+
+;; True when one racer exited cleanly with code 0 and no wait for it ever
+;; failed. A failed wait, EIO and ECHILD included, never counts as this
+;; child reaped and never gives its slot to another racer: the loop keeps
+;; waiting for the same pid, and on the deadline or an unexpected stop it
+;; hands that pid to cleanup, which keeps killing and waiting in turn.
+;; EINTR alone doesn't make the racer bad, since a signal says nothing
+;; about the child.
+(def- reap-racer-loop ((pid i64) (buf i64) (deadline i64) (bad-p bool))
+    -> bool (!io !ffi)
+  (let ((raw (wait-once pid buf)))
+    (cond
+      ((and (fx>= raw 0) (fx< (stop-signal raw) 0))
+       (and (not bad-p) (fx= raw 0)))
+      ((fx>= raw 0) (progn (kill-and-reap pid buf) nil))
+      ((fx>= (sys-time-ns) deadline) (progn (kill-and-reap pid buf) nil))
+      ((or (fx= raw -3) (fx= raw -1004))
+       (progn (c-usleep 100) (reap-racer-loop pid buf deadline bad-p)))
+      (t (progn (c-usleep 1000) (reap-racer-loop pid buf deadline t))))))
+
+;; Bad racers in all, reaping each pid on its own until its terminal status
+;; or a cleanup that did the same. Children that never started arrived in
+;; bad already, so this never waits for a child that doesn't exist.
+(def- reap-racers ((pids (list i64)) (bad i64) (deadline i64)) -> i64 (!io !ffi)
+  (if (null pids)
+    bad
+    (let* ((buf (ffi-alloc-buf 16))
+           (ok (reap-racer-loop (car pids) buf deadline nil)))
+      (progn (ffi-free-buf buf 16)
+             (reap-racers (cdr pids) (if ok bad (fx+ bad 1)) deadline)))))
+
+;; Six creators, one missing chain: the maker sets 0700 and the rest accept
+;; what they find. A pipe that won't open starts nobody and closes nothing,
+;; since the descriptors it didn't hand back aren't ours to close.
+(def- t-race ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((old (c-umask 18))
+         (fds (ffi-alloc-buf 8))
+         (pr (c-pipe fds))
+         (rd (ffi-read-i32 fds 0))
+         (wr (ffi-read-i32 fds 4))
+         (xdg (cat root "/race/xdg"))
+         (bad (if (fx= pr 0)
+                (let* ((spawned (spawn-racers 6 rd wr xdg))
+                       (d1 (c-close wr))
+                       (d2 (c-close rd)))
+                  (reap-racers (at spawned 0) (at spawned 1)
+                               (fx+ (sys-time-ns) 10000000000)))
+                6))
+         (back (c-umask old))
+         (n (chk n0 bad 0 "six racing creators all succeed"))
+         (n (chk n (perm-of (cat xdg "/alien-ml")) 448 "raced cache is 0700"))
+         (n (chk n (perm-of xdg) 448 "raced xdg is 0700")))
+    (progn (ffi-free-buf fds 8) n)))
+
+;; Traced EEXIST races. Timing alone can't promise the loser path, and a folder that already
+;; exists before the walk takes the ordinary existing-entry path instead, so the parent stops the
+;; child at the mkdirat whose path argument names the target. The child has seen that target
+;; missing, and the kernel hasn't created it yet. The parent creates a folder at an exact mode,
+;; or a link, and detaches, so the child's mkdir gets a genuine EEXIST and the loser path has to
+;; judge what it finds without touching it.
+
+;; One nonblocking wait for one child, never for whoever happens to be
+;; next. The answer is the raw status, -3 when the child owes no status
+;; yet, -2 for ECHILD, or -(1000 + errno) for any other failed wait,
+;; EINTR included. Keeping "nothing yet" and "the wait failed" apart is
+;; the point, since only a terminal status ever means a child was reaped.
+(def- wait-once ((pid i64) (buf i64)) -> i64 !ffi
+  (let* ((rc (c-waitpid pid buf 1))
+         (e (if (fx< rc 0) (test-errno) 0)))
+    (cond
+      ((fx= rc pid) (ffi-read-i32 buf 0))
+      ((fx= rc 0) -3)
+      ((fx= e 10) -2)
+      ((fx< rc 0) (fx- 0 (fx+ 1000 e)))
+      (t -1000))))
+
+;; A child's raw wait status, -1 on the deadline, -2 for ECHILD, or
+;; -(1000 + errno) for any other failed wait. Polling keeps a wedged trace
+;; from hanging the whole suite. EINTR retries inside the same deadline,
+;; because a signal landing mid-wait used to wear exactly the shape of a
+;; child that had vanished, and the caller then left a stopped child behind.
+;; Every other error comes back at once, since the case has to fail on it
+;; even though cleanup below will keep working until the child is reaped.
+(def- wait-raw ((pid i64) (buf i64) (deadline i64)) -> i64 (!io !ffi)
+  (let ((raw (wait-once pid buf)))
+    (if (or (fx= raw -3) (fx= raw -1004))
+      (if (fx>= (sys-time-ns) deadline)
+        -1
+        (progn (c-usleep 100) (wait-raw pid buf deadline)))
+      raw)))
+
+;; What went wrong with a wait that brought back no status, errno and all, so
+;; a failure line never has to guess whether the child vanished.
+(def- wait-problem ((raw i64)) -> str
+  (cond
+    ((fx= raw -1) "timed out")
+    ((fx= raw -2) "found no child (ECHILD, errno 10)")
+    (t (cat "failed (errno " (str (fx- (fx- 0 raw) 1000)) ")"))))
+
+;; The signal a stopped child stopped for, or -1 when the status isn't a stop.
+(def- stop-signal ((raw i64)) -> i64
+  (if (and (fx>= raw 0) (fx= (fxand raw 255) 127)) (fxshr raw 8) -1))
+
+;; An exited child's code, or -1 when the status isn't an ordinary exit.
+(def- exit-code ((raw i64)) -> i64
+  (if (and (fx>= raw 0) (fx= (fxand raw 127) 0)) (fxshr raw 8) -1))
+
+;; A child's terminal wait status, with wait-raw's negative answers kept.
+;; Callers that need the child gone use this rather than any status at all,
+;; since a stop would mean the child is still sitting there.
+(def- wait-terminal ((pid i64) (buf i64) (deadline i64)) -> i64 (!io !ffi)
+  (let ((raw (wait-raw pid buf deadline)))
+    (cond
+      ((fx< (stop-signal raw) 0) raw)
+      ((fx>= (sys-time-ns) deadline) -1)
+      (t (progn (c-usleep 100) (wait-terminal pid buf deadline))))))
+
+;; The first problem cleanup met, kept in front of later ones. A retry that
+;; works doesn't erase the error that made it necessary.
+(def- first-problem ((problem str) (next str)) -> str
+  (if (equal problem "") next problem))
+
+;; One SIGKILL for a child a wait just showed still exists, or whose wait
+;; failed for a reason other than ECHILD. A refused kill, ESRCH included,
+;; is recorded rather than believed, since the next wait is what decides
+;; whether the child is really gone.
+(def- kill-step ((pid i64) (problem str)) -> str !ffi
+  (let* ((rc (c-kill pid 9))
+         (e (if (fx= rc 0) 0 (test-errno))))
+    (if (fx= rc 0)
+      problem
+      (first-problem problem (cat "killing it failed (errno " (str e) ")")))))
+
+;; #(reaped first-problem) for cleanup on one deadline. The loop waits
+;; first on every turn, so it never signals a child an ECHILD says isn't
+;; there, and only a terminal status ends it well. An EIO or any other
+;; failed wait counts for nothing except the problem text: the loop kills
+;; the child again and waits again, which is also what a refused first
+;; SIGKILL needs, since a stopped traced child would otherwise sit there
+;; until the deadline. ECHILD gets the same bounded patience without the
+;; kill, because one lying ECHILD must not drop a live child while a real
+;; one must not get its number signalled after somebody else reuses it. A
+;; later wait that shows the child again puts the kill back in play.
+(def- kill-and-reap-loop ((pid i64) (buf i64) (deadline i64) (problem str))
+    -> (tuple bool str) (!io !ffi)
+  (let* ((raw (wait-once pid buf))
+         (seen (cond
+                 ((fx= raw -2)
+                  (first-problem problem
+                                 (cat "waiting for it " (wait-problem raw))))
+                 ((and (fx<= raw -1000) (not (fx= raw -1004)))
+                  (first-problem problem
+                                 (cat "waiting for it " (wait-problem raw))))
+                 (t problem))))
+    (cond
+      ((and (fx>= raw 0) (fx< (stop-signal raw) 0)) (vec t seen))
+      ((fx>= (sys-time-ns) deadline)
+       (vec nil (first-problem seen "reaping it timed out")))
+      ((fx= raw -2)
+       (progn (c-usleep 1000) (kill-and-reap-loop pid buf deadline seen)))
+      ((fx= raw -1004) (kill-and-reap-loop pid buf deadline seen))
+      (t
+       (let ((killed (kill-step pid seen)))
+         (progn (c-usleep 1000) (kill-and-reap-loop pid buf deadline killed)))))))
+
+;; #(reaped problem) once a child is killed and genuinely reaped within ns
+;; of now. The problem stays nonempty when any kill or wait failed along
+;; the way, so a case still fails loudly after its child is safely gone.
+;; Callers that already hold a failure can ignore the text; the probe can't,
+;; because its whole job is deciding whether tracing works here.
+(def- kill-and-reap-for ((pid i64) (buf i64) (ns i64)) -> (tuple bool str) (!io !ffi)
+  (let ((r (kill-and-reap-loop pid buf (fx+ (sys-time-ns) ns) "")))
+    (cond
+      ((equal (at r 1) "") r)
+      ((at r 0) (vec t (cat (at r 1) ", though the child was eventually reaped")))
+      (t (vec nil (cat (at r 1)
+                       ", and the child couldn't be reaped before the cleanup deadline"))))))
+
+;; The ordinary five-second cleanup, for children that carry no watchdog
+;; of their own. The probe passes a longer span instead, since its child
+;; is only guaranteed gone once that child's own timer has fired.
+(def- kill-and-reap ((pid i64) (buf i64)) -> (tuple bool str) (!io !ffi)
+  (kill-and-reap-for pid buf 5000000000))
+
+;; True at entry to mkdirat. PTRACE_GET_SYSCALL_INFO reports the operation, audit architecture,
+;; and syscall number at the same offsets on both hosts, so only the number itself differs.
+(def- mkdirat-entry? ((pid i64) (buf i64)) -> bool !ffi
+  (and (fx>= (c-ptrace 16910 pid 88 buf) 48)
+       (fx= (ffi-read-u8 buf 0) 1)
+       (let ((arch (ffi-read-u32 buf 4)) (nr (ffi-read-i64-fx buf 24)))
+         (or (and (fx= arch 3221225534) (fx= nr 258))
+             (and (fx= arch 3221225655) (fx= nr 34))))))
+
+;; True when the stopped child holds exactly name, NUL and all, at addr. Reading /proc/<pid>/mem
+;; is what lets the tracer check a syscall argument instead of assuming the first mkdirat it sees
+;; must be the target, so some unrelated mkdir in the runtime couldn't quietly weaken the case.
+(def- child-name-p ((pid i64) (addr int) (name str)) -> bool !ffi
+  (let* ((fd (c-open (cat "/proc/" (str pid) "/mem") 0 0))
+         (buf (ffi-alloc-buf 64))
+         (got (if (fx>= fd 0) (c-pread fd buf (fx+ (len name) 1) addr) -1))
+         (same (and (fx= got (fx+ (len name) 1))
+                    (equal (ffi-read-str buf (len name)) name)
+                    (fx= (ffi-read-u8 buf (len name)) 0))))
+    (progn (if (fx>= fd 0) (c-close fd) 0)
+           (ffi-free-buf buf 64)
+           same)))
+
+;; True at entry to the mkdirat for name, whose path pointer is the second syscall argument.
+(def- target-mkdirat? ((pid i64) (buf i64) (name str)) -> bool !ffi
+  (and (mkdirat-entry? pid buf)
+       (child-name-p pid (ffi-read-ptr buf 40) name)))
+
+;; The signal that killed a child, or -1 when the status isn't a death by signal.
+(def- death-signal ((raw i64)) -> i64
+  (if (and (fx>= raw 0) (not (fx= (fxand raw 127) 0)) (not (fx= (fxand raw 127) 127)))
+    (fxand raw 127)
+    -1))
+
+;; True for the errno values that mean a kernel or a sandbox won't offer a
+;; tracing capability: ENOSYS, EPERM, and EACCES. EIO deliberately isn't in
+;; this list. A child memory read gives EIO for a plain wrong address, which
+;; is a bug in this probe rather than a host that can't trace, and sharing
+;; one predicate let that bug pass as a skip. The one request where EIO does
+;; mean "too old to know this" judges it on its own further down.
+(def- tracing-refusal-p ((e i64)) -> bool
+  (or (fx= e 38) (fx= e 1) (fx= e 13)))
+
+;; #(state reason) for one refused capability, where state 1 is a named skip
+;; and state 2 is a failure the suite must not hide.
+(def- probe-refusal ((cap str) (e i64)) -> (tuple i64 str)
+  (vec (if (tracing-refusal-p e) 1 2) (cat cap " refused (errno " (str e) ")")))
+
+;; A probe failure that keeps the reason it arrived with, so a cleanup that
+;; goes wrong can't quietly replace an earlier finding or turn it into a pass.
+(def- probe-broken ((result (tuple i64 str)) (problem str)) -> (tuple i64 str)
+  (vec 2 (if (equal (at result 1) "")
+           problem
+           (cat (at result 1) ", and then " problem))))
+
+;; The probe child after a clean detach, which is expected to run to its own
+;; exit. A wait that times out or fails fails the suite here even when the
+;; kill after it works, because the traced cases end exactly this way and a
+;; probe that shrugged at it wouldn't be proving much. ECHILD goes through
+;; cleanup too, because cleanup waits before it ever kills: a real ECHILD
+;; never gets its number signalled, while one lying wait can't drop a
+;; child that's still there. Cleanup gets fourteen seconds rather than the
+;; ordinary five, because the child's twelve-second SIGKILL timer is what
+;; ends it when every kill is refused, and a deadline in front of that
+;; timer would leave the child for whoever supervises this suite.
+(def- probe-done-detached ((pid i64) (buf i64) (result (tuple i64 str)))
+    -> (tuple i64 str) (!io !ffi)
+  (let ((raw (wait-terminal pid buf (fx+ (sys-time-ns) 5000000000))))
+    (cond
+      ((fx= (exit-code raw) 0) result)
+      ((fx>= raw 0)
+       (probe-broken result
+                     (cat "the probe child ended with wait status " (str raw))))
+      (t
+       (let ((cleanup (kill-and-reap-for pid buf 14000000000)))
+         (probe-broken result
+                       (cat "waiting for the probe child " (wait-problem raw)
+                            (if (equal (at cleanup 1) "")
+                              ", so it was killed and reaped"
+                              (cat ", and then " (at cleanup 1))))))))))
+
+;; The probe child when PTRACE_DETACH wouldn't run, killed and reaped so no
+;; path here leaves one behind. Detach is a capability the raced cases need,
+;; so an otherwise clean probe judges its errno the way every other request
+;; is judged. A failed kill or reap fails outright, while a child that was
+;; already going to skip keeps the capability that refused it first. This
+;; is the path the watchdog exists for: the child sits in a ptrace stop, so
+;; persistently refused detach and kill syscalls can't move it, and only
+;; its own twelve-second SIGKILL timer ends it. Fourteen seconds of cleanup
+;; waits past that timer, which is what lets this parent reap the child
+;; itself instead of handing an orphan to a supervising subreaper.
+(def- probe-done-undetached ((pid i64) (buf i64) (result (tuple i64 str)) (e i64))
+    -> (tuple i64 str) (!io !ffi)
+  (let ((cleanup (kill-and-reap-for pid buf 14000000000)))
+    (cond
+      ((not (equal (at cleanup 1) ""))
+       (probe-broken result
+                     (cat "PTRACE_DETACH failed (errno " (str e) "), and then "
+                          (at cleanup 1))))
+      ((fx= (at result 0) 0) (probe-refusal "PTRACE_DETACH" e))
+      ((fx= (at result 0) 1) result)
+      (t (probe-broken result (cat "PTRACE_DETACH failed (errno " (str e) ")"))))))
+
+;; Detaches from the probe child, reaps it, and folds whatever cleanup did
+;; into the answer. PTRACE_DETACH runs here on every probe, so the teardown
+;; is also the probe of that request.
+(def- probe-done ((pid i64) (buf i64) (result (tuple i64 str)))
+    -> (tuple i64 str) (!io !ffi)
+  (let* ((detached (c-ptrace 17 pid 0 0))
+         (e (if (fx= detached 0) 0 (test-errno))))
+    (if (fx= detached 0)
+      (probe-done-detached pid buf result)
+      (probe-done-undetached pid buf result e))))
+
+;; Reading one byte of a stopped child's memory at addr, which is the
+;; capability the cases use for syscall arguments. Only ENOSYS, EPERM, or
+;; EACCES from the open or the read itself can skip here. EIO fails, because
+;; a wrong address gives exactly that, and a short read fails too since no
+;; errno explains it.
+(def- probe-child-mem ((pid i64) (addr int)) -> (tuple i64 str) !ffi
+  (let* ((fd (c-open (cat "/proc/" (str pid) "/mem") 0 0))
+         (open-e (if (fx< fd 0) (test-errno) 0))
+         (buf (ffi-alloc-buf 8))
+         (got (if (fx>= fd 0) (c-pread fd buf 1 addr) -1))
+         (read-e (if (and (fx>= fd 0) (fx< got 0)) (test-errno) 0))
+         (result (cond
+                   ((fx< fd 0) (probe-refusal "/proc/<pid>/mem read" open-e))
+                   ((fx< got 0) (probe-refusal "/proc/<pid>/mem read" read-e))
+                   ((fx= got 1) (vec 0 ""))
+                   (t (vec 2 "/proc/<pid>/mem read came back short")))))
+    (progn (if (fx>= fd 0) (c-close fd) 0)
+           (ffi-free-buf buf 8)
+           result)))
+
+;; A refused PTRACE_GET_SYSCALL_INFO, the one request where EIO earns a skip.
+;; A kernel older than the request answers it that way, which says nothing
+;; about the memory read below and is why the errno is judged only here.
+(def- probe-syscall-info-refusal ((e i64)) -> (tuple i64 str)
+  (if (fx= e 5)
+    (vec 1 "PTRACE_GET_SYSCALL_INFO isn't known here (EIO, errno 5)")
+    (probe-refusal "PTRACE_GET_SYSCALL_INFO" e)))
+
+;; PTRACE_GET_SYSCALL_INFO at a syscall stop, then a memory read at the
+;; instruction pointer it reports. That address is one the kernel just named,
+;; so the read tests the capability and not a guess about the child's layout.
+(def- probe-syscall-info ((pid i64) (buf i64)) -> (tuple i64 str) !ffi
+  (let* ((rc (c-ptrace 16910 pid 88 buf))
+         (e (if (fx< rc 0) (test-errno) 0)))
+    (cond
+      ((fx< rc 0) (probe-syscall-info-refusal e))
+      ((fx< rc 48) (vec 2 (cat "PTRACE_GET_SYSCALL_INFO returned " (str rc) " bytes")))
+      (t (probe-child-mem pid (ffi-read-ptr buf 8))))))
+
+;; The capabilities a stopped probe child can show: PTRACE_SETOPTIONS with
+;; PTRACE_O_TRACESYSGOOD, PTRACE_SYSCALL, PTRACE_GET_SYSCALL_INFO at that
+;; stop, a /proc/<pid>/mem read, and PTRACE_DETACH as the teardown runs.
+;; Every path that still holds the child reaps it, including a wait that
+;; claimed there was no child at all.
+(def- probe-stopped ((pid i64) (buf i64) (deadline i64)) -> (tuple i64 str) (!io !ffi)
+  (let* ((opt (c-ptrace 16896 pid 0 1))
+         (opt-e (if (fx= opt 0) 0 (test-errno))))
+    (if (not (fx= opt 0))
+      (probe-done pid buf (probe-refusal "PTRACE_SETOPTIONS" opt-e))
+      (let* ((step (c-ptrace 24 pid 0 0))
+             (step-e (if (fx= step 0) 0 (test-errno))))
+        (if (not (fx= step 0))
+          (probe-done pid buf (probe-refusal "PTRACE_SYSCALL" step-e))
+          (let ((raw (wait-raw pid buf deadline)))
+            (cond
+              ((fx< raw 0)
+               (probe-done pid buf
+                           (vec 2 (cat "waiting for a syscall stop " (wait-problem raw)))))
+              ((fx= (stop-signal raw) 133) (probe-done pid buf (probe-syscall-info pid buf)))
+              ((fx>= (stop-signal raw) 0)
+               (probe-done pid buf
+                           (vec 2 (cat "the probe child stopped for signal "
+                                       (str (stop-signal raw))))))
+              (t (vec 2 "the probe child ended before a syscall stop")))))))))
+
+;; Zeroes the eight-byte words of a buffer in [off..n), since the timer
+;; structures below go to the kernel whole and no padding byte in them may
+;; be whatever the allocator happened to hand back.
+(def- zero-buf-loop ((buf i64) (off i64) (n i64)) -> nil !ffi
+  (if (fx>= off n)
+    nil
+    (progn (ffi-write-i64 buf off 0) (zero-buf-loop buf (fx+ off 8) n))))
+
+;; 0 once this child can't outlive the suite, else the exit code that names
+;; the step that wouldn't arm. PR_SET_PDEATHSIG (1) asks the kernel for
+;; SIGKILL (9) when the parent thread dies, and the getppid check right
+;; after it closes the race where that parent died before the prctl ran. A
+;; POSIX timer then sends this process SIGKILL twelve seconds from now. The
+;; signal has to be SIGKILL rather than an alarm, because a child held in a
+;; ptrace stop keeps SIGALRM pending until a tracer resumes it, while
+;; SIGKILL ends it where it stands. Twelve seconds leaves the probe its
+;; whole ten-second deadline first, so the timer only ever decides a child
+;; cleanup couldn't move. The layouts are the 64-bit Linux ones both hosts
+;; share: a zeroed struct sigevent with SIGKILL at offset 8 and
+;; SIGEV_SIGNAL (0) at 12, the timer id at 64, and a struct itimerspec at
+;; 72 whose one-shot value is twelve seconds at offset 88. The clock is
+;; CLOCK_MONOTONIC (1), so a wall-clock step can't stretch the bound.
+(def- probe-watchdog ((parent i64)) -> i64 !ffi
+  (cond
+    ((not (fx= (c-prctl 1 9 0 0 0) 0)) 251)
+    ((not (fx= (c-getppid) parent)) 254)
+    (t
+     (let* ((buf (ffi-alloc-buf 128))
+            (d0 (zero-buf-loop buf 0 128))
+            (d1 (ffi-write-i32 buf 8 9))
+            (d2 (ffi-write-i64 buf 88 12))
+            (made (c-timer-create 1 buf (+ buf 64)))
+            (armed (if (fx= made 0)
+                     (c-timer-settime (ffi-read-ptr buf 64) 0 (+ buf 72) 0)
+                     -1)))
+       (progn (ffi-free-buf buf 128)
+              (cond
+                ((not (fx= made 0)) 252)
+                ((not (fx= armed 0)) 253)
+                (t 0)))))))
+
+;; The probe child. It arms its watchdog before anything else, since an
+;; unarmed child is exactly the one a refused detach could strand, and it
+;; runs no tracing at all when that arming fails. It then reports a refused
+;; PTRACE_TRACEME as its exit code, so the parent learns the errno and not
+;; just that something failed, and a child the kernel accepts stops itself
+;; for the rest of the probe. Errno values stop at 250 here, which keeps
+;; 251 through 254 for the watchdog steps above.
+(def- probe-tracing-child ((parent i64)) -> i64 !ffi
+  (let ((watchdog (probe-watchdog parent)))
+    (cond
+      ((not (fx= watchdog 0)) (progn (c-exit-now watchdog) 0))
+      ((fx= (c-ptrace 0 0 0 0) 0)
+       (progn (c-kill (c-getpid) 19)
+              (c-getpid)
+              (c-exit-now 0)
+              0))
+      (t
+       (let ((e (test-errno)))
+         (progn (c-exit-now (if (and (fx> e 0) (fx<= e 250)) e 250)) 0))))))
+
+;; Every tracing capability the raced cases need, checked once before they
+;; run: PTRACE_TRACEME here, then the requests and the memory read a stopped
+;; child shows, with PTRACE_DETACH probed by the teardown itself. State 0
+;; means the cases can trace, 1 names a capability this host won't offer, and
+;; 2 is a broken probe that fails the suite loudly instead of passing as a
+;; skip. A cleanup that times out or can't kill and reap its child is state 2
+;; too. A sandbox that kills the child with SIGSYS while it arms the
+;; watchdog or asks for PTRACE_TRACEME counts as a refusal, since that's
+;; the same answer in a louder form. A child
+;; that couldn't arm its watchdog fails instead, because running the probe
+;; without one is what could leave a stopped child behind.
+(def- probe-tracing () -> (tuple i64 str) (!io !ffi)
+  (let* ((parent (c-getpid))
+         (pid (c-fork))
+         (fork-e (if (fx< pid 0) (test-errno) 0)))
+    (cond
+      ((fx= pid 0) (progn (probe-tracing-child parent) (vec 2 "the probe child came back")))
+      ((fx< pid 0) (vec 2 (cat "fork for the probe child failed (errno " (str fork-e) ")")))
+      (t
+       (let* ((buf (ffi-alloc-buf 88))
+              (deadline (fx+ (sys-time-ns) 10000000000))
+              (first (wait-raw pid buf deadline))
+              (result (cond
+                        ((and (fx>= (exit-code first) 251) (fx<= (exit-code first) 254))
+                         (vec 2 (cat "the probe child couldn't arm its watchdog (exit "
+                                     (str (exit-code first)) ")")))
+                        ((fx> (exit-code first) 0)
+                         (probe-refusal "PTRACE_TRACEME" (exit-code first)))
+                        ((fx= (death-signal first) 31)
+                         (vec 1 "probe setup killed the probe child with SIGSYS"))
+                        ((fx< first 0)
+                         (probe-done pid buf
+                                     (vec 2 (cat "waiting for the probe child "
+                                                 (wait-problem first)))))
+                        ((fx= (stop-signal first) 19) (probe-stopped pid buf deadline))
+                        ((fx>= (stop-signal first) 0)
+                         (probe-done pid buf
+                                     (vec 2 (cat "the probe child stopped for signal "
+                                                 (str (stop-signal first))))))
+                        (t (vec 2 "the probe child ended before its first stop")))))
+         (progn (ffi-free-buf buf 88) result))))))
+
+;; Runs the child from syscall to syscall until the target mkdirat. The
+;; result is 0 there and -4 when the child ended first, which is the one
+;; answer that means nothing remains to reap. A timeout or a tracing
+;; failure gives -1, and every failed wait, ECHILD included, keeps its
+;; encoding, which is what tells the caller the child may still be stopped
+;; and needs cleanup.
+(def- trace-to-mkdirat ((pid i64) (buf i64) (deadline i64) (name str)) -> i64 (!io !ffi)
+  (if (or (fx>= (sys-time-ns) deadline) (fx< (c-ptrace 24 pid 0 0) 0))
+    -1
+    (let ((raw (wait-raw pid buf deadline)))
+      (cond
+        ((fx< raw 0) raw)
+        ((fx< (stop-signal raw) 0) -4)
+        ((not (fx= (stop-signal raw) 133)) -1)
+        ((target-mkdirat? pid buf name) 0)
+        (t (trace-to-mkdirat pid buf deadline name))))))
+
+;; The traced child: it stops itself, then asks for one cache folder and
+;; reports only through its exit code. The error has to match want-err
+;; exactly, which for the raced link pins the symbolic-link wording rather
+;; than any refusal that happens to occur, and a refusal must not hand back
+;; a path either. It counts its own descriptors around the call, since the
+;; parent can't see them after the child exits and a raced open that fails is
+;; exactly the path that could leak the pinned parent. Code 77 means
+;; PTRACE_TRACEME was refused after the probe had already seen it work, 5 and
+;; 6 mean /proc/self/fd wouldn't read before or after the call, 4 means the
+;; descriptor count moved, and 3 means the verdict itself was wrong. The
+;; unreadable counts get codes of their own because -1 on both sides used to
+;; compare equal and pass a leak nobody had looked for.
+(def- traced-child ((xdg str) (want-ok bool) (want-err str)) -> i64 !ffi
+  (let ((before (count-fds)))
+    (if (not (fx= (c-ptrace 0 0 0 0) 0))
+      (progn (c-exit-now 77) 0)
+      (progn (c-kill (c-getpid) 19)
+             (let* ((r (w/cache-dir xdg "" ""))
+                    (after (count-fds))
+                    (verdict (and (equal (at r 1) want-err)
+                                  (if want-ok
+                                    (equal (at r 0) (cat xdg "/alien-ml"))
+                                    (equal (at r 0) "")))))
+               (c-exit-now (cond
+                             ((fx< before 0) 5)
+                             ((fx< after 0) 6)
+                             ((not (fx= after before)) 4)
+                             (verdict 0)
+                             (t 3)))
+               0)))))
+
+;; Plants what a racing creator would have made at target: a folder at an
+;; exact mode, or a link to link-to when one is named.
+(def- plant-raced ((target str) (mode i64) (link-to str)) -> nil !ffi
+  (if (equal link-to "") (mk-mode target mode) (progn (c-symlink link-to target) nil)))
+
+;; Plants target while the child sits at mkdirat entry, then lets the mkdir
+;; run into it. The tuple is #(status child-raw was-missing), with status 0
+;; for a traced run and 2 for a trace that broke. A wait that times out or
+;; fails still gets its child killed and reaped, and the case fails on the
+;; status either way, so no stopped child can outlive the suite quietly.
+(def- finish-traced-race ((pid i64) (buf i64) (deadline i64) (target str)
+                          (name str) (mode i64) (link-to str))
+    -> (tuple i64 i64 bool) (!io !ffi)
+  (let ((trace (trace-to-mkdirat pid buf deadline name)))
+    (cond
+      ((fx= trace -4) (vec 2 trace nil))
+      ((not (fx= trace 0)) (progn (kill-and-reap pid buf) (vec 2 trace nil)))
+      (t
+       (let* ((missing (fx< (perm-of target) 0))
+              (d (plant-raced target mode link-to))
+              (detached (c-ptrace 17 pid 0 0)))
+         (if (not (fx= detached 0))
+           (progn (kill-and-reap pid buf) (vec 2 detached missing))
+           (let ((raw (wait-terminal pid buf (fx+ (sys-time-ns) 5000000000))))
+             (cond
+               ((fx>= raw 0) (vec 0 raw missing))
+               (t (progn (kill-and-reap pid buf) (vec 2 raw missing)))))))))))
+
+;; One traced race, from the child's first stop through the planted mkdir. The probe has
+;; already shown every capability working, so a tracing failure here is status 2 and fails.
+;; PTRACE_O_TRACESYSGOOD is what marks syscall stops with the extra 0x80 bit
+;; trace-to-mkdirat expects.
+(def- run-traced-race ((pid i64) (target str) (name str) (mode i64) (link-to str))
+    -> (tuple i64 i64 bool) (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 88))
+         (deadline (fx+ (sys-time-ns) 10000000000))
+         (first (wait-raw pid buf deadline))
+         (result (cond
+                   ((fx< first 0) (progn (kill-and-reap pid buf) (vec 2 first nil)))
+                   ((not (fx= (stop-signal first) 19))
+                    (progn (if (fx>= (stop-signal first) 0)
+                             (progn (kill-and-reap pid buf) nil)
+                             nil)
+                           (vec 2 first nil)))
+                   ((not (fx= (c-ptrace 16896 pid 0 1) 0))
+                    (progn (kill-and-reap pid buf) (vec 2 first nil)))
+                   (t (finish-traced-race pid buf deadline target name mode link-to)))))
+    (progn (ffi-free-buf buf 88) result)))
+
+;; One exact mode through the loser path. The target must have been missing at mkdirat entry,
+;; because that's what separates this case from an ordinary pre-existing folder, and its mode
+;; must come back untouched either way.
+(def- t-traced-race-one ((n0 Tally) (root str) (name str) (label str)
+                         (mode i64) (want-ok bool) (want-err str))
+    -> Tally (!io !ffi)
+  (let* ((parent (cat root "/" name))
+         (xdg (cat parent "/sub"))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0) (progn (traced-child xdg want-ok want-err) n0))
+      ((fx< pid 0) (chk n0 nil t (cat label " forks")))
+      (t
+       (let* ((r (run-traced-race pid parent name mode ""))
+              (n (chk n0 (at r 0) 0 (cat label " race reached mkdirat under tracing")))
+              (n (chk n (at r 2) t (cat label " was missing at mkdirat entry")))
+              (n (chk n (exit-code (at r 1)) 0 (cat label " child verdict")))
+              (n (chk n (perm-of parent) mode (cat label " unchmodded in the loser path")))
+              (n (chk n (perm-of xdg) (if want-ok 448 -1) (cat label " child folder")))
+              (n (chk n (perm-of (cat xdg "/alien-ml")) (if want-ok 448 -1)
+                      (cat label " leaf"))))
+         n)))))
+
+;; One raced leaf under an XDG folder that already stands, so the only
+;; mkdirat on offer names the leaf itself. The child's exit code carries its
+;; descriptor count as well as its verdict, which is what makes a failed
+;; raced open answer for the pinned parent it was holding.
+(def- t-traced-leaf-one ((n0 Tally) (root str) (name str) (label str)
+                         (mode i64) (link-to str) (want-err str)) -> Tally (!io !ffi)
+  (let* ((xdg (cat root "/" name))
+         (d1 (mk-mode xdg 448))
+         (leaf (cat xdg "/alien-ml"))
+         (pid (c-fork)))
+    (cond
+      ((fx= pid 0) (progn (traced-child xdg nil want-err) n0))
+      ((fx< pid 0) (chk n0 nil t (cat label " forks")))
+      (t
+       (let* ((r (run-traced-race pid leaf "alien-ml" mode link-to))
+              (n (chk n0 (at r 0) 0 (cat label " race reached mkdirat under tracing")))
+              (n (chk n (at r 2) t (cat label " was missing at mkdirat entry")))
+              (n (chk n (exit-code (at r 1)) 0
+                      (cat label " child verdict without a descriptor leak"))))
+         (if (equal link-to "")
+           (chk n (perm-of leaf) mode (cat label " unchmodded in the loser path"))
+           (let* ((n (chk n (kind-of leaf) 40960 (cat label " stays a link")))
+                  (n (chk n (perm-of link-to) 448 (cat label " target untouched"))))
+             n)))))))
+
+;; The raced leaves, which is where the private rule has to win over the
+;; ancestor one. A 0755 leaf would pass happily as an ancestor, so only the
+;; leaf rule can refuse it, and a link makes the raced open itself fail.
+(def- t-raced-leaves ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((target (cat root "/raced-leaf-target"))
+         (d1 (mk-mode target 448))
+         (n (t-traced-leaf-one
+              n0 root "raced-leaf0755" "raced 0755 leaf" 493 ""
+              (cat "unsafe folder " root "/raced-leaf0755/alien-ml"
+                   ": group or other have access to it")))
+         (n (t-traced-leaf-one
+              n root "raced-leaf-link" "raced linked leaf" 0 target
+              (cat "open " root "/raced-leaf-link/alien-ml"
+                   " failed: Too many levels of symbolic links"))))
+    n))
+
+;; Every raced case skipped by name, for a host that won't trace.
+(def- skip-raced ((n0 Tally) (why str)) -> Tally !io
+  (skip (skip (skip (skip n0 (cat "raced 0755 parent EEXIST race: " why))
+                    (cat "raced 0775 parent EEXIST race: " why))
+              (cat "raced 0755 leaf EEXIST race: " why))
+        (cat "raced linked leaf EEXIST race: " why)))
+
+;; The EEXIST loser path never chmods. A raced 0755 parent is accepted and
+;; stays 0755 while the folders the child does create land at 0700, and a
+;; raced 0775 parent refuses with nothing created under it. A chmod in the
+;; loser path would move both modes and let the 0775 case in. The raced leaves
+;; follow, since an ancestor-only pair wouldn't notice the leaf being judged
+;; by the wrong rule. A capability the probe couldn't get skips each case by
+;; name, without counting any as a pass, while a probe that broke in a way no
+;; sandbox explains fails here.
+(def- t-raced-no-chmod ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let ((probe (probe-tracing)))
+    (cond
+      ((fx= (at probe 0) 1) (skip-raced n0 (at probe 1)))
+      ((not (fx= (at probe 0) 0)) (chk n0 (at probe 1) "" "ptrace capability probe"))
+      (t
+       (let* ((old (c-umask 18))
+              (n (t-traced-race-one n0 root "raced0755" "raced 0755 parent" 493 t ""))
+              (n (t-traced-race-one
+                   n root "raced0775" "raced 0775 parent" 509 nil
+                   (cat "unsafe folder " root "/raced0775/sub/alien-ml"
+                        ": group can write to it and it has no sticky bit")))
+              (n (t-raced-leaves n root))
+              (back (c-umask old)))
+         n)))))
+
+;; Bases and plain opens
+
+;; Explicit bases, fallthrough, and normalized opens without links.
+(def- t-base ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((n (chk n0 (w/pick-base (cat root "/not-there") root) "" "pick missing explicit is empty"))
+         (n (chk n (w/pick-base "relative" root) "" "pick relative explicit is empty"))
+         (made (w/base-dir (cat root "/base/deep///") root))
+         (n (chk n (at made 1) "" "missing explicit base created"))
+         (n (chk n (at made 0) (cat root "/base/deep") "missing base canon"))
+         (n (chk n (perm-of (at made 0)) 448 "missing base 0700"))
+         (n (chk n (w/pick-base (cat root "/base/deep//") root) (cat root "/base/deep")
+                 "pick created base"))
+         ;; A home-style base already in use keeps its mode; a loose one refuses untouched.
+         (home (cat root "/base0755"))
+         (d1 (mk-mode home 493))
+         (hr (w/base-dir home root))
+         (n (chk n (at hr 0) home "existing 0755 base picked"))
+         (n (chk n (perm-of home) 493 "existing 0755 base untouched"))
+         (loose (cat root "/base0775"))
+         (d2 (mk-mode loose 509))
+         (lr (w/base-dir loose root))
+         (n (chk n (equal (at lr 1) "") nil "existing 0775 base refuses"))
+         (n (chk n (perm-of loose) 509 "existing 0775 base untouched"))
+         (linked (cat root "/base-link"))
+         (d3 (c-symlink home linked))
+         (kr (w/base-dir linked root))
+         (n (chk n (equal (at kr 1) "") nil "linked base refuses"))
+         (n (chk n (equal (at (w/base-dir "relative" root) 1) "") nil
+                 "relative base refuses outright"))
+         ;; No explicit base: an unsafe or missing TMPDIR can't be the answer, and some safe
+         ;; candidate still is. Which one wins depends on the host's shared memory, and the
+         ;; picker only opens candidates that already exist, so these host calls can't create
+         ;; anything; the namespace child is where the /tmp answer itself gets pinned.
+         (picked (w/pick-base "" loose))
+         (n (chk n (and (fx> (len picked) 0) (not (equal picked loose))) t
+                 "unsafe tmpdir falls through"))
+         (picked2 (w/pick-base "" (cat root "/not-there")))
+         (n (chk n (fx> (len picked2) 0) t "missing tmpdir falls through"))
+         (set1 (set-env "" "" root))
+         (n (chk n set1 "" "base environment sets"))
+         ;; Plain opens normalize spelling and refuse links, files, and traversal.
+         (o (w/open-dir (cat root "//base/./deep///")))
+         (n (chk n (at o 0) "" "open-dir normalized succeeds"))
+         (n (chk n (at o 2) (cat root "/base/deep") "open-dir canon"))
+         (n (chk n (w/close-dir (at o 1)) t "open-dir descriptor closes"))
+         (n (chk n (equal (at (w/open-dir linked) 0) "") nil "open-dir link refuses"))
+         (n (chk n (equal (at (w/open-dir (cat root "/base/../base")) 0) "") nil
+                 "open-dir traversal refuses"))
+         (n (chk n (equal (at (w/open-dir "relative") 0) "") nil "open-dir relative refuses"))
+         (old (c-umask 511))
+         (ur (w/base-dir (cat root "/base-umask") root))
+         (n (chk n (at ur 1) "" "base under umask 0777 succeeds"))
+         (n (chk n (perm-of (at ur 0)) 448 "base 0700 under umask 0777"))
+         (back (c-umask old)))
+    n))
+
+;; Repeats successes and refusals, which would show up as descriptor growth if any path leaked.
+(def- leak-loop ((k i64) (root str)) -> nil !ffi
+  (if (fx<= k 0)
+    nil
+    (progn (w/cache-dir (cat root "/fresh/deep/xdg") "" "")
+           (w/cache-dir (cat root "/m0775") "" "")
+           (w/cache-dir (cat root "/leaf-link") "" "")
+           (cache-at "" (cat root "/tmp0777") (cat root "/fallback"))
+           (cache-at "" (cat root "/valid-tmp0755") (cat root "/fallback"))
+           (w/base-dir (cat root "/base/deep") root)
+           (w/pick-base "" (cat root "/base0775"))
+           (leak-loop (fx- k 1) root))))
+
+;; Descriptor count across twenty rounds of every outcome.
+(def- t-leaks ((n0 Tally) (root str)) -> Tally (!io !ffi)
+  (let* ((before (count-fds))
+         (d (leak-loop 20 root))
+         (after (count-fds)))
+    (chk-fds n0 before after "no descriptors leaked")))
+
+;; Runs the whole suite in one private tree. A normal umask comes first,
+;; because an inherited umask 0777 would make even mkdtemp hand back a folder
+;; nobody can use, and the hostile-umask cases set their own where they mean it.
+(def main () -> i64 (!io !fs !fs-ro !ffi !try)
+  (let* ((d-umask (c-umask 18))
+         (tmpl (ffi-alloc-buf 256))
+         (d0 (ffi-write-bytes tmpl 27 "/tmp/alien-cache-dir-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (fx= made 0) nil (ffi-read-cstr tmpl 256)))
+         (root (if (stringp raw) raw "")))
+    (ffi-free-buf tmpl 256)
+    (if (fx= (len root) 0)
+      (progn (print "[FAIL] p1_cache_dir: temporary directory") 1)
+      (let* ((set1 (set-unused-env root))
+             (n (chk (cons 0 0) set1 "" "unused environment sets"))
+             (n (chk n (perm-of root) 448 "private tree is 0700"))
+             (n (t-pure n))
+             (n (t-acl-pure n))
+             (n (t-uid-map-pure n))
+             (n (t-existing n root))
+             (n (t-planted n root))
+             (n (t-fresh n root))
+             (n (t-acl-live n root))
+             (n (t-env n root))
+             (n (t-home-fallthrough n root))
+             (n (t-tmpdir-fallthrough n root))
+             (n (t-namespace n root))
+             (n (t-race n root))
+             (n (t-raced-no-chmod n root))
+             (n (t-base n root))
+             (n (t-leaks n root))
+             (set2 (set-unused-env root))
+             (n (chk n set2 "" "unused environment resets")))
+        (remove-tree root)
+        (let ((n (chk n (perm-of root) -1 "private tree removed")))
+          (progn (print (cat (if (fx= (cdr n) 0) "[PASS]" "[FAIL]")
+                             " p1_cache_dir: " (str (car n)) " checks passed, "
+                             (str (cdr n)) " failed"))
+                 (if (fx= (cdr n) 0) 0 1)))))))

@@ -1,0 +1,761 @@
+;;; ext/ml/rt_aln/wire/cache_dir.aln -- Secure cache and base directories for the
+;;; pure Alien ML runtime.
+;;;
+;;; Leaf validation follows C rt_setup_cache_dir in ext/ml/rt_cuda_kernels.h plus leaves: an
+;;; existing leaf must be a directory owned by the effective user with every group and other bit
+;;; clear. Existing 0777, 0775, 0755, and 0720 leaves are therefore refused, because each has group
+;;; or other bits set. A readable owner-only folder such as 0500 still passes, as it does in C. C
+;;; compares owners against getuid while this module uses geteuid, which differ only for a setuid
+;;; process. This module never changes the mode of a folder it did not create, and it rejects a
+;;; group or other write grant in either POSIX ACL as well as in the mode bits. The one mode shape
+;;; it cannot copy is a folder its owner cannot read, such as 0100, because the leaf has to be
+;;; accepted through a readable pinned descriptor and a cache nobody can read is unusable. A process
+;;; that can still read it, such as root with CAP_DAC_OVERRIDE, passes that leaf. Root without the
+;;; capability refuses it just as another user does, while C accepts it in every case.
+;;;
+;;; No component of a walk follows a symbolic link. Ancestors open with O_PATH, O_DIRECTORY,
+;;; O_NOFOLLOW, and O_CLOEXEC, which pins each inode before the next openat uses it as the parent.
+;;; The cache leaf itself is accepted through one descriptor opened with O_RDONLY, O_DIRECTORY,
+;;; O_NOFOLLOW, and O_CLOEXEC, and fstat on that same descriptor supplies the type, owner, and mode.
+;;; A symlink ancestor or leaf refuses with a symbolic link diagnostic. An open that
+;;; fails ENOTDIR is rechecked with fstatat and reported as a link when it names one. The
+;;; predictable alien-ml-cache-<uid> fallback gets the same treatment when it already exists, so a
+;;; planted link, file, or loose folder cannot pass through a separate path check. Ancestors must
+;;; belong to the effective user or root, and they must not let group or other write unless the
+;;; sticky bit is set, as /tmp does. An ACL that cannot be read refuses the walk. Only the errors
+;;; that mean no ACL can be present count as an absent ACL. Live filesystem checks require
+;;; /proc/self/fd and reject an unmapped owner of /; pure helpers do not. Cleanup attempts removal
+;;; by name under the pinned parent and can leave earlier components behind. The ACL and chmod
+;;; steps go through /proc/self/fd, the root itself must belong to the effective user or root, and
+;;; Linux has no descriptor-based rmdir. Once the descriptor closes, the returned path can resolve
+;;; to a different inode if a component is renamed or replaced.
+;;;
+;;; Creation is the sole place a mode changes. mkdirat returning 0 is this process creating the
+;;; entry, and only then does the code chmod it to 0700 through the pinned directory descriptor,
+;;; which is what makes a fresh folder usable under umask 0777. EEXIST takes the existing-entry
+;;; path with no chmod at all, including when another creator wins a race after our missing check.
+;;; Under umask 0777 a racing second creator can still briefly see "Permission denied" before
+;;; the maker chmods its new folder to 0700, because the entry exists at 0000 in between.
+;;;
+;;; Cache placement strips every trailing slash while keeping "/" itself. A lexically valid
+;;; absolute XDG_CACHE_HOME is tried first as <xdg>/alien-ml, and any live failure there is fatal.
+;;; When XDG is unset or lexically invalid, $HOME/.cache/alien-ml is tried next, and any failure
+;;; there falls through. The last candidate is alien-ml-cache-<uid> under TMPDIR. The code walks
+;;; TMPDIR on its own first, creating missing components when it can, and it never rewalks that
+;;; path by name. An unset or lexically invalid TMPDIR goes straight to /tmp. So does a TMPDIR
+;;; that cannot be used: one that's missing and uncreatable, linked, a plain file, too loose, or
+;;; not searchable, and one whose missing leaf can't be created, such as a 0500 folder or a
+;;; read-only filesystem. Any faccessat error skips a TMPDIR candidate, because the search check
+;;; only accepts an explicit success. A failed mkdirat for a missing TMPDIR leaf can trigger
+;;; fallback; failure to secure a newly created leaf is fatal. The /tmp folder then faces the full
+;;; private-leaf checks. On the per-user branch, the fallback root must be lexically valid even if
+;;; TMPDIR succeeds; it is checked on the filesystem only if selected. A leaf that
+;;; already exists inside a searchable TMPDIR keeps its verdict, though. A planted link, file,
+;;; unreadable folder, or loose folder is fatal there, because quietly moving to /tmp would hide
+;;; exactly the planting the checks exist to catch. Relative, empty, whitespace-bearing, and ".."
+;;; values don't get trimmed or repaired. Session bases use pick-base for /dev/shm, TMPDIR, and
+;;; /tmp. That picker only accepts existing folders, so a missing TMPDIR falls through for a
+;;; session base even though cache placement would have created it, and base-dir asks it once.
+;;; base-dir checks safety rather than writability, so a safe read-only existing base passes,
+;;; while an existing 0755 base that appears during the call, after the picker found nothing,
+;;; is refused by the private creation walk that follows.
+;;;
+;;; Differences from C outside the leaf mode rule:
+;;; - Placement: C uses XDG_CACHE_HOME when it starts with "/" and otherwise goes directly to
+;;;   /tmp/alien-ml-cache-<getuid>. It ignores HOME and TMPDIR entirely, so neither can fail C or
+;;;   move its cache. Alien consults both as fallthrough hints and names the folder for the
+;;;   effective user. Root makes the gap visible. With HOME=/nonexistent, C still uses /tmp, while
+;;;   Alien as root can write "/", so it creates /nonexistent/.cache/alien-ml and uses it. HOME=/
+;;;   likewise lets root create /.cache/alien-ml, and a missing TMPDIR chain root can create is
+;;;   used rather than skipped. An ordinary user can't create those chains, so the same values
+;;;   fall through instead.
+;;; - Lexical shape: C only checks the leading slash and a length bound. Spaces, control bytes,
+;;;   "..", repeated slashes, and a trailing slash therefore reach mkdir in C, with a trailing
+;;;   slash even staying in the stored double-slash spelling. Alien skips whitespace, control
+;;;   bytes, and "..", and it stores the canonical spelling of what it accepts.
+;;; - Ancestors and races: C mkdirs the XDG folder and leaf by path and then lstats the leaf, so
+;;;   the lstat does refuse a linked leaf. C doesn't check ancestor type, owner, mode, or ACLs,
+;;;   though. A 0775 XDG parent or a linked ancestor can therefore succeed in C, and a swap
+;;;   between mkdir and lstat isn't pinned. Alien verifies every ancestor and the leaf on pinned,
+;;;   no-follow descriptors, and ACL write grants refuse even when the mode bits look private.
+;;; - Creation and modes: C mkdirs one XDG level and the leaf with 0700, but the umask still
+;;;   applies and no chmod follows. Under umask 0777, C can create and then accept a 0000 leaf.
+;;;   Alien creates the full missing chain, sets 0700 only on entries its own mkdir created, and
+;;;   verifies a fresh folder exactly before it walks on. C also ignores ACLs on existing leaves.
+;;; - Session bases: C takes /dev/shm when statvfs reports at least 64 MiB free, and otherwise it
+;;;   takes any TMPDIR that starts with "/" without checking it, falling back to /tmp only when
+;;;   TMPDIR is absent or relative. A linked, missing, plain-file, or 0777 TMPDIR can therefore
+;;;   fail mkdtemp in C instead of falling through. Alien checks shared memory with statfs, then
+;;;   it requires each candidate to open as a safe existing directory, so unsafe shared memory or
+;;;   TMPDIR falls through to /tmp. An explicit base is an Alien-only choice: a missing one is
+;;;   created privately, while an unsafe existing one is refused rather than replaced.
+;;; Linux glibc on x86-64 and aarch64, because open flags, struct stat offsets, POSIX ACL xattrs,
+;;; and /proc/self/fd all come from that host.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file app.aln --link-exe app
+
+(module wire.cache_dir
+  (export plain-path-p strip-trailing-slashes cache-target dir-refusal
+          traverse-flags leaf-flags acl-scan
+          open-dir close-dir cache-dir cache-dir-with-fallback-root
+          cache-dir-from-env pick-base base-dir)
+
+  ;; Ordered path components for one walk.
+  (type StrList (list str))
+
+  ;; POSIX calls. open and openat always take a mode, which is harmless without O_CREAT.
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-openat "openat" ((dirfd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-mkdirat "mkdirat" ((dirfd i32) (name c-str) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c c-faccessat "faccessat" ((dirfd i32) (name c-str) (mode i32) (flags i32)) -> i32)
+  (extern-c c-getxattr "getxattr" ((path c-str) (name c-str) (value c-ptr) (size u64)) -> i64)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-statfs "statfs" ((path c-str) (buf c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+
+  ;; This thread's errno, read immediately after a failed call and before any cleanup can move it.
+  (def- cd-errno () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (ffi-ptr-null? ep) 0 (ffi-read-i32 ep 0))))
+
+  ;; Text for the errno values a directory walk can report.
+  (def- strerror-of ((e i64)) -> str
+    (cond
+      ((fx= e 2) "No such file or directory")
+      ((fx= e 40) "Too many levels of symbolic links")
+      ((fx= e 20) "Not a directory")
+      ((fx= e 13) "Permission denied")
+      ((fx= e 36) "File name too long")
+      ((fx= e 30) "Read-only file system")
+      ((fx= e 24) "Too many open files")
+      ((fx= e 1) "Operation not permitted")
+      ((fx= e 17) "File exists")
+      ((fx= e 28) "No space left on device")
+      ((fx= e 0) "Success")
+      (t (cat "errno " (str e)))))
+
+  ;; Paths
+
+  ;; True when b can't appear in a path here: a control byte, a space, or DEL. Whitespace of any
+  ;; kind is in that set, so environment values never need a separate whitespace rule.
+  (def- ctrl-byte-p ((b i64)) -> bool
+    (or (fx<= b 32) (fx= b 127)))
+
+  ;; True when x[i..n) holds no rejected byte.
+  (def- clean-bytes-loop ((x str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ctrl-byte-p (byte x i)) nil)
+      (t (clean-bytes-loop x (fx+ i 1) n))))
+
+  ;; True when no component of x in [i..n) is exactly ..
+  (def- dots-loop ((x str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((hit (bytes-find-byte x i 47))
+             (end (if (fx< hit 0) n hit))
+             (len (fx- end i)))
+        (cond
+          ((and (fx= len 2) (fx= (byte x i) 46) (fx= (byte x (fx+ i 1)) 46))
+           nil)
+          ((fx< hit 0) t)
+          (t (dots-loop x (fx+ end 1) n))))))
+
+  ;; Absolute path with only safe bytes and no .. component.
+  (def plain-path-p ((x str)) -> bool
+    (and (stringp x)
+         (fx> (len x) 0)
+         (fx= (byte x 0) 47)
+         (clean-bytes-loop x 0 (len x))
+         (dots-loop x 0 (len x))))
+
+  ;; End of x once trailing slashes are gone, never below one byte for a nonempty path. The scan
+  ;; moves an index and slices once, so a long run of slashes stays linear.
+  (def- strip-end ((x str) (i i64)) -> i64
+    (if (and (fx> i 1) (fx= (byte x (fx- i 1)) 47))
+      (strip-end x (fx- i 1))
+      i))
+
+  ;; x without any trailing slash, except that "/" and "///" both stay the root.
+  (def strip-trailing-slashes ((x str)) -> str
+    (if (stringp x) (sub x 0 (strip-end x (len x))) ""))
+
+  ;; End of the next component in x starting at i, or the end of x.
+  (def- comp-end ((x str) (i i64) (n i64)) -> i64
+    (let ((hit (bytes-find-byte x i 47)))
+      (if (fx< hit 0) n hit)))
+
+  ;; Splits x into components, skipping empty runs, reversed.
+  (def- split-rev ((x str) (i i64) (n i64) (acc StrList)) -> StrList
+    (cond
+      ((fx>= i n) acc)
+      ((fx= (byte x i) 47) (split-rev x (fx+ i 1) n acc))
+      (t
+       (let* ((end (comp-end x i n)) (comp (sub x i end)))
+         (if (equal comp ".")
+           (split-rev x end n acc)
+           (split-rev x end n (cons comp acc)))))))
+
+  ;; Components of an absolute path in order, without empty or . parts.
+  (def- split-comps ((x str)) -> StrList
+    (reverse (split-rev x 0 (len x) nil)))
+
+  ;; Joins comp after cur with one slash, including when cur is the root.
+  (def- join-one ((cur str) (comp str)) -> str
+    (if (equal cur "/") (cat "/" comp) (cat cur "/" comp)))
+
+  ;; Host layout
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname. Anything else takes the
+  ;; x86-64 layout, which is why the header names the two hosts this module supports.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (raw (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) nil))
+           (machine (if (stringp raw) raw "")))
+      (ffi-free-buf ub 1024)
+      (or (equal machine "aarch64")
+          (equal machine "armv8l")
+          (equal machine "arm64"))))
+
+  ;; O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, for pinning an ancestor or a new entry.
+  (def traverse-flags ((a64 bool)) -> i64
+    (if a64 2670592 2818048))
+
+  ;; O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, for accepting a private leaf.
+  (def leaf-flags ((a64 bool)) -> i64
+    (if a64 573440 720896))
+
+  ;; O_RDONLY | O_DIRECTORY | O_CLOEXEC for reopening a pinned new leaf through /proc/self/fd.
+  ;; That link names the inode the descriptor already pins, so O_NOFOLLOW would only refuse it.
+  (def- proc-flags ((a64 bool)) -> i64
+    (if a64 540672 589824))
+
+  ;; st_mode offset, differing between hosts.
+  (def- mode-off ((a64 bool)) -> i64
+    (if a64 16 24))
+
+  ;; st_uid offset, differing between hosts.
+  (def- uid-off ((a64 bool)) -> i64
+    (if a64 24 28))
+
+  ;; POSIX ACLs
+
+  ;; True when n minus 4 steps in 8s exactly to n.
+  (def- acl-len-loop ((i i64) (n i64)) -> bool
+    (cond
+      ((fx= i n) t)
+      ((fx< i n) (acl-len-loop (fx+ i 8) n))
+      (t nil)))
+
+  ;; Little-endian u16 at i in x.
+  (def- u16le ((x str) (i i64)) -> i64
+    (fx+ (byte x i) (fxshl (byte x (fx+ i 1)) 8)))
+
+  ;; Little-endian u32 at i in x.
+  (def- u32le ((x str) (i i64)) -> i64
+    (fx+ (byte x i)
+         (fx+ (fxshl (byte x (fx+ i 1)) 8)
+              (fx+ (fxshl (byte x (fx+ i 2)) 16) (fxshl (byte x (fx+ i 3)) 24)))))
+
+  ;; ACL_MASK perm in x, or -1 when the ACL has none.
+  (def- acl-mask-of ((x str) (i i64) (n i64) (found i64)) -> i64
+    (cond
+      ((fx>= i n) found)
+      ((fx= (u16le x i) 16) (u16le x (fx+ i 2)))
+      (t (acl-mask-of x (fx+ i 8) n found))))
+
+  ;; True when the effective perm of tag grants write, respecting a mask where one applies.
+  (def- acl-write-p ((tag i64) (perm i64) (mask i64)) -> bool
+    (let ((eff (if (and (fx>= mask 0) (or (fx= tag 2) (fx= tag 4) (fx= tag 8)))
+                 (fxand perm mask)
+                 perm)))
+      (fx= (fxand eff 2) 2)))
+
+  ;; True when an entry tag names someone other than the owner.
+  (def- acl-nonowner-p ((tag i64)) -> bool
+    (or (fx= tag 2) (fx= tag 4) (fx= tag 8) (fx= tag 32)))
+
+  ;; Scans ACL entries in [i..n) for a non-owner write grant.
+  (def- acl-scan-loop ((x str) (i i64) (n i64) (mask i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (acl-nonowner-p (u16le x i)))
+       (acl-scan-loop x (fx+ i 8) n mask))
+      ((acl-write-p (u16le x i) (u16le x (fx+ i 2)) mask) t)
+      (t (acl-scan-loop x (fx+ i 8) n mask))))
+
+  ;; True when tag is a known POSIX.1e tag.
+  (def- acl-known-tag-p ((tag i64)) -> bool
+    (or (fx= tag 1) (fx= tag 2) (fx= tag 4) (fx= tag 8) (fx= tag 16) (fx= tag 32)))
+
+  ;; True when every entry in [i..n) has a known tag.
+  (def- acl-tags-ok ((x str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (acl-known-tag-p (u16le x i))) nil)
+      (t (acl-tags-ok x (fx+ i 8) n))))
+
+  ;; Number of ACL_MASK entries in [i..n).
+  (def- acl-mask-count ((x str) (i i64) (n i64) (k i64)) -> i64
+    (cond
+      ((fx>= i n) k)
+      ((fx= (u16le x i) 16) (acl-mask-count x (fx+ i 8) n (fx+ k 1)))
+      (t (acl-mask-count x (fx+ i 8) n k))))
+
+  ;; True when the ACL in x is unsafe, failing closed. An empty list, a bad version or length, an
+  ;; unknown tag, and a duplicate mask all count, because none of them can be read with confidence.
+  (def acl-scan ((x str)) -> bool
+    (let ((n (if (stringp x) (len x) 0)))
+      (cond
+        ((not (stringp x)) t)
+        ((fx<= n 4) t)
+        ((not (acl-len-loop 4 n)) t)
+        ((not (fx= (u32le x 0) 2)) t)
+        ((not (acl-tags-ok x 4 n)) t)
+        ((fx> (acl-mask-count x 4 n 0) 1) t)
+        (t (acl-scan-loop x 4 n (acl-mask-of x 4 n -1))))))
+
+  ;; "" when one ACL xattr on the pinned descriptor grants no non-owner write, else the refusal.
+  ;; The read goes through /proc/self/fd, since fgetxattr on an O_PATH descriptor gives EBADF
+  ;; while getxattr on that path reaches the same pinned inode. ENODATA, EOPNOTSUPP, and ENOSYS
+  ;; mean no ACL can be present; every other error, and a length that moves, refuses the walk.
+  (def- check-one-acl ((fd i64) (nm str)) -> str !ffi
+    (let* ((proc (cat "/proc/self/fd/" (str fd)))
+           (size (c-getxattr proc nm 0 0))
+           (e (if (fx< size 0) (cd-errno) 0)))
+      (cond
+        ((fx< size 0)
+         (if (or (fx= e 61) (fx= e 95) (fx= e 38)) "" "cannot read ACL"))
+        ((or (fx< size 4) (fx> size 65536)) "bad ACL length")
+        (t
+         (let* ((buf (ffi-alloc-buf size))
+                (got (c-getxattr proc nm buf size))
+                (bad (cond
+                       ((fx< got 0) "cannot read ACL")
+                       ((not (fx= got size)) "ACL length changed")
+                       ((acl-scan (ffi-read-str buf size))
+                        "an access list gives write access to it")
+                       (t ""))))
+           (ffi-free-buf buf size)
+           bad)))))
+
+  ;; "" when neither the access nor the default ACL grants write, else the first refusal. A
+  ;; default grant matters on its own, because children created later would inherit it.
+  (def- check-acls ((fd i64)) -> str !ffi
+    (let ((a (check-one-acl fd "system.posix_acl_access")))
+      (if (equal a "") (check-one-acl fd "system.posix_acl_default") a)))
+
+  ;; Checked directories
+
+  ;; Why a directory with this mode and owner can't be used, or "" when it can. A private leaf
+  ;; follows the C validator, so group and other bits must all be clear while the owner bits stay
+  ;; the owner's business. An ancestor only has to keep other writers out, which is why a sticky
+  ;; /tmp passes and a plain group-writable parent doesn't. A symlink keeps its own diagnostic in
+  ;; this pure rule. A live walk normally sees one earlier, since O_NOFOLLOW with O_DIRECTORY
+  ;; fails a link with ENOTDIR, and fstatat then tells the walk it was a link.
+  (def dir-refusal ((mode i64) (own i64) (euid i64) (private-p bool)) -> str
+    (cond
+      ((fx= (fxand mode 61440) 40960) "a symbolic link is not followed")
+      ((not (fx= (fxand mode 61440) 16384)) "not a directory")
+      (private-p
+       (cond
+         ((not (fx= own euid)) "it belongs to another user")
+         ((not (fx= (fxand mode 63) 0)) "group or other have access to it")
+         (t "")))
+      ((and (not (fx= own euid)) (not (fx= own 0))) "it belongs to another user")
+      ((and (not (fx= (fxand mode 18) 0)) (fx= (fxand mode 512) 0))
+       (if (not (fx= (fxand mode 2) 0))
+         "everyone can write to it and it has no sticky bit"
+         "group can write to it and it has no sticky bit"))
+      (t "")))
+
+  ;; #(rc mode own ino dev errno) from fstat on one opened descriptor.
+  (def- fstat-vec ((fd i64) (a64 bool)) -> (tuple i64 i64 i64 int int i64) !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (e (if (fx= rc 0) 0 (cd-errno)))
+           (mode (if (fx= rc 0) (ffi-read-u32 st (mode-off a64)) 0))
+           (own (if (fx= rc 0) (ffi-read-u32 st (uid-off a64)) 0))
+           (ino (if (fx= rc 0) (ffi-read-u64 st 8) 0))
+           (dev (if (fx= rc 0) (ffi-read-u64 st 0) 0)))
+      (ffi-free-buf st 256)
+      (vec rc mode own ino dev e)))
+
+  ;; True when comp in the directory pinned by dirfd is itself a symbolic
+  ;; link, seen by fstatat without following it. O_NOFOLLOW plus O_DIRECTORY
+  ;; reports ENOTDIR, not ELOOP, for a link on this host, so the open error
+  ;; alone cannot tell a link from a file. Callers check this on ENOTDIR.
+  (def- symlink-at? ((dirfd i64) (comp str) (a64 bool)) -> bool !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstatat dirfd comp st 256))
+           (is-link (if (fx= rc 0)
+                      (fx= (fxand (ffi-read-u32 st (mode-off a64)) 61440) 40960)
+                      nil)))
+      (ffi-free-buf st 256)
+      is-link))
+
+  ;; "" when fd names an acceptable directory, else the refusal. Type, owner, mode, and both ACLs
+  ;; all come from this one pinned descriptor, so nothing is checked by path and then reopened.
+  (def- verify-fd ((fd i64) (a64 bool) (private-p bool)) -> str !ffi
+    (let* ((info (fstat-vec fd a64))
+           (bad (if (fx= (at info 0) 0)
+                  (dir-refusal (at info 1) (at info 2) (c-geteuid) private-p)
+                  "fstat failed")))
+      (if (equal bad "") (check-acls fd) bad)))
+
+  ;; One walk failure, closing nothing; callers close what they hold before they return it.
+  (def- walk-err ((orig str) (msg str)) -> (tuple str i64 str)
+    (vec (cat "unsafe folder " orig ": " msg) -1 ""))
+
+  ;; Continues the walk from an opened component once it verifies, or closes both descriptors.
+  (def- walk-verified ((cur i64) (fd i64) (comp str) (tail StrList) (canon str)
+                       (a64 bool) (create-p bool) (private-p bool) (this-private bool)
+                       (orig str)) -> (tuple str i64 str) !ffi
+    (let ((bad (verify-fd fd a64 this-private)))
+      (if (equal bad "")
+        (progn (c-close cur)
+               (walk fd tail (join-one canon comp) a64 create-p private-p orig))
+        (progn (c-close fd) (c-close cur) (walk-err orig bad)))))
+
+  ;; Accepts a component another creator won, through the same single no-follow descriptor and
+  ;; with no chmod, because our mkdir didn't create it and its mode isn't ours to change.
+  ;; An ENOTDIR here is a link until fstatat proves otherwise.
+  (def- walk-raced ((cur i64) (comp str) (tail StrList) (canon str)
+                    (a64 bool) (create-p bool) (private-p bool) (this-private bool)
+                    (orig str)) -> (tuple str i64 str) !ffi
+    (let* ((fd (c-openat cur comp (if this-private (leaf-flags a64) (traverse-flags a64)) 0))
+           (e (if (fx< fd 0) (cd-errno) 0)))
+      (if (fx>= fd 0)
+        (walk-verified cur fd comp tail canon a64 create-p private-p this-private orig)
+        (let ((is-link (if (fx= e 20) (symlink-at? cur comp a64) nil)))
+          (progn (c-close cur)
+                 (if is-link
+                   (vec (cat "open " orig " failed: Too many levels of symbolic links") -1 "")
+                   (vec (cat "open " orig " failed: " (strerror-of e)) -1 "")))))))
+
+  ;; "" when a folder this process created is now exactly 0700 and still the inode it pinned,
+  ;; else the refusal. A fresh folder gets checked harder than an existing one, because the mode
+  ;; was just set here and anything else means the set didn't take.
+  (def- verify-created ((fd i64) (a64 bool) (ino int) (dev int)) -> str !ffi
+    (let ((info (fstat-vec fd a64)))
+      (cond
+        ((not (fx= (at info 0) 0)) "fstat failed")
+        ((or (not (= (at info 3) ino)) (not (= (at info 4) dev))) "the new folder moved")
+        ((not (fx= (fxand (at info 1) 61440) 16384)) "not a directory")
+        ((not (fx= (at info 2) (c-geteuid))) "it belongs to another user")
+        ((not (fx= (fxand (at info 1) 4095) 448)) "the new folder is not 0700")
+        (t (check-acls fd)))))
+
+  ;; Finishes a folder our mkdirat just created: pin it, set 0700 through that descriptor, and
+  ;; verify the pinned inode before walking on. The first open is O_PATH because umask 0777 makes
+  ;; the new folder 0000, which no O_RDONLY open could read. A private leaf then reopens through
+  ;; /proc/self/fd as O_RDONLY, so the leaf is still accepted on a readable pinned descriptor.
+  (def- walk-created ((cur i64) (comp str) (tail StrList) (canon str)
+                      (a64 bool) (create-p bool) (private-p bool) (this-private bool)
+                      (orig str)) -> (tuple str i64 str) !ffi
+    (let* ((pinned (c-openat cur comp (traverse-flags a64) 0))
+           (e (if (fx< pinned 0) (cd-errno) 0)))
+      (if (fx< pinned 0)
+        (progn (c-unlinkat cur comp 512)
+               (c-close cur)
+               (vec (cat "open " orig " failed: " (strerror-of e)) -1 ""))
+        (let ((info (fstat-vec pinned a64)))
+          (if (or (not (fx= (at info 0) 0))
+                  (not (fx= (fxand (at info 1) 61440) 16384))
+                  (not (fx= (at info 2) (c-geteuid))))
+            (progn (c-close pinned) (c-close cur) (walk-err orig "the new folder is not ours"))
+            (walk-chmod-new cur pinned comp tail canon a64 create-p private-p this-private
+                            orig (at info 3) (at info 4)))))))
+
+  ;; Sets 0700 on the pinned new folder and walks on only once it verifies. Any failure removes
+  ;; the still-empty folder our mkdir made, so a failed start leaves nothing half-made behind.
+  (def- walk-chmod-new ((cur i64) (pinned i64) (comp str) (tail StrList) (canon str)
+                        (a64 bool) (create-p bool) (private-p bool) (this-private bool)
+                        (orig str) (ino int) (dev int)) -> (tuple str i64 str) !ffi
+    (let* ((proc (cat "/proc/self/fd/" (str pinned)))
+           (crc (c-chmod proc 448))
+           (e (if (fx= crc 0) 0 (cd-errno))))
+      (if (not (fx= crc 0))
+        (progn (c-close pinned)
+               (c-unlinkat cur comp 512)
+               (c-close cur)
+               (vec (cat "chmod " orig " failed: " (strerror-of e)) -1 ""))
+        (let* ((fd (if this-private (c-open proc (proc-flags a64) 0) pinned))
+               (oe (if (fx< fd 0) (cd-errno) 0)))
+          (if (fx< fd 0)
+            (progn (c-close pinned)
+                   (c-unlinkat cur comp 512)
+                   (c-close cur)
+                   (vec (cat "open " orig " failed: " (strerror-of oe)) -1 ""))
+            (progn (if this-private (c-close pinned) 0)
+                   (let ((bad (verify-created fd a64 ino dev)))
+                     (if (equal bad "")
+                       (progn (c-close cur)
+                              (walk fd tail (join-one canon comp) a64 create-p private-p orig))
+                       (progn (c-close fd)
+                              (c-unlinkat cur comp 512)
+                              (c-close cur)
+                              (walk-err orig bad))))))))))
+
+  ;; Creates one missing component, but only a mkdirat that returns 0 counts as ours. EEXIST
+  ;; means somebody else got there first, so that entry goes through the existing-entry checks.
+  ;; Any other mkdir error leaves the descriptor slot at -2 rather than -1, and that private
+  ;; marker lets a caller tell a parent that can't accept a new entry from an entry it refused.
+  (def- walk-create ((cur i64) (comp str) (tail StrList) (canon str)
+                     (a64 bool) (create-p bool) (private-p bool) (this-private bool)
+                     (orig str)) -> (tuple str i64 str) !ffi
+    (let* ((mr (c-mkdirat cur comp 448))
+           (e (if (fx= mr 0) 0 (cd-errno))))
+      (cond
+        ((fx= mr 0)
+         (walk-created cur comp tail canon a64 create-p private-p this-private orig))
+        ((fx= e 17)
+         (walk-raced cur comp tail canon a64 create-p private-p this-private orig))
+        (t (progn (c-close cur)
+                  (vec (cat "mkdir " orig " failed: " (strerror-of e)) -2 ""))))))
+
+  ;; Walks the components left in rest from cur, closing cur on every failure. A link and a
+  ;; plain file both give ENOTDIR from the O_NOFOLLOW plus O_DIRECTORY open on this host, so an
+  ;; ENOTDIR is rechecked with fstatat and reported as a link when it is one. A missing component
+  ;; is created only when create-p holds.
+  (def- walk ((cur i64) (rest StrList) (canon str) (a64 bool)
+              (create-p bool) (private-p bool) (orig str)) -> (tuple str i64 str) !ffi
+    (if (null rest)
+      (vec "" cur canon)
+      (let* ((comp (car rest))
+             (tail (cdr rest))
+             (this-private (and private-p (null tail)))
+             (fd (c-openat cur comp (if this-private (leaf-flags a64) (traverse-flags a64)) 0))
+             (e (if (fx< fd 0) (cd-errno) 0)))
+        (cond
+          ((fx>= fd 0)
+           (walk-verified cur fd comp tail canon a64 create-p private-p this-private orig))
+          ((and create-p (fx= e 2))
+           (walk-create cur comp tail canon a64 create-p private-p this-private orig))
+          (t (let ((is-link (if (fx= e 20) (symlink-at? cur comp a64) nil)))
+               (progn (c-close cur)
+                      (if is-link
+                        (vec (cat "open " orig " failed: Too many levels of symbolic links") -1 "")
+                        (vec (cat "open " orig " failed: " (strerror-of e)) -1 "")))))))))
+
+  ;; Checks the root like any other component, then walks path from it.
+  (def- walk-path ((path str) (create-p bool) (private-p bool)) -> (tuple str i64 str) !ffi
+    (cond
+      ((not (plain-path-p path))
+       (vec "path is not absolute or holds control bytes or .." -1 ""))
+      ((fx> (len path) 4095) (vec "path is too long" -1 ""))
+      (t
+       (let* ((a64 (host-aarch64?))
+              (comps (split-comps path))
+              (root-private (and private-p (null comps)))
+              (root (c-open "/" (if root-private (leaf-flags a64) (traverse-flags a64)) 0))
+              (e (if (fx< root 0) (cd-errno) 0)))
+         (if (fx< root 0)
+           (vec (cat "open " path " failed: " (strerror-of e)) -1 "")
+           (let ((bad (verify-fd root a64 root-private)))
+             (if (equal bad "")
+               (walk root comps "/" a64 create-p private-p path)
+               (progn (c-close root) (walk-err path bad)))))))))
+
+  ;; Securely walks an existing path and returns #(error dirfd canon). The caller owns dirfd on
+  ;; success and closes it with close-dir; a link anywhere in the path refuses the walk.
+  (def open-dir ((path str)) -> (tuple str i64 str) !ffi
+    (walk-path path nil nil))
+
+  ;; Closes a descriptor open-dir returned, ignoring a negative one.
+  (def close-dir ((fd i64)) -> bool !ffi
+    (if (fx< fd 0) nil (fx= (c-close fd) 0)))
+
+  ;; #(path error) for a private folder at path, creating the components that are missing and
+  ;; accepting the ones that exist without touching their modes.
+  (def- ensure-private-dir ((path str)) -> (tuple str str) !ffi
+    (let ((r (walk-path path t t)))
+      (if (equal (at r 0) "")
+        (progn (c-close (at r 1)) (vec (at r 2) ""))
+        (vec "" (at r 0)))))
+
+  ;; Cache placement
+
+  ;; An environment value worth using, or "" when it is relative, empty, or holds whitespace or
+  ;; control bytes. Trailing slashes come off first, so "///" is still the root.
+  (def- env-path ((x str)) -> str
+    (let ((clean (strip-trailing-slashes x)))
+      (if (plain-path-p clean) clean "")))
+
+  ;; The XDG cache folder for an environment value, or "" when it is not worth using.
+  (def- xdg-target ((xdg str)) -> str
+    (let ((x (env-path xdg)))
+      (if (equal x "") "" (join-one x "alien-ml"))))
+
+  ;; The $HOME/.cache cache folder, or "" when HOME is not worth using.
+  (def- home-target ((home str)) -> str
+    (let ((h (env-path home)))
+      (if (equal h "") "" (join-one (join-one h ".cache") "alien-ml"))))
+
+  ;; The per-user folder alien-ml-cache-<uid> under a lexically valid TMPDIR, or
+  ;; under /tmp when TMPDIR is unset or lexically invalid. Nothing here has touched
+  ;; the filesystem yet, so this string isn't a promise that TMPDIR can be used.
+  (def- user-target ((tmp str) (uid i64)) -> str
+    (let ((p (env-path tmp))
+          (leaf (cat "alien-ml-cache-" (str uid))))
+      (if (equal p "") (cat "/tmp/" leaf) (join-one p leaf))))
+
+  ;; True when this process can search the directory fd pins. The check asks for
+  ;; X_OK with AT_EACCESS, so it reflects the effective user, ACLs, and any
+  ;; capability the process actually holds rather than the mode bits alone.
+  (def- searchable-p ((fd i64)) -> bool !ffi
+    (fx= (c-faccessat fd "." 1 512) 0))
+
+  ;; Finishes the per-user leaf under a pinned TMPDIR, falling back only when
+  ;; that parent can't accept a missing leaf or the joined path is too long. An
+  ;; existing leaf, including one another creator plants after the missing
+  ;; check, keeps the ordinary private checks and their fatal verdict. The walk
+  ;; also owns fd from here, so every exit below has already closed it.
+  (def- ensure-user-leaf ((fd i64) (canon str) (p str) (leaf str) (fallback str))
+      -> (tuple str str) !ffi
+    (if (fx> (len (join-one canon leaf)) 4095)
+      (progn (c-close fd) (ensure-private-dir fallback))
+      (let ((r (walk fd (cons leaf nil) canon (host-aarch64?) t t (join-one p leaf))))
+        (cond
+          ((equal (at r 0) "") (progn (c-close (at r 1)) (vec (at r 2) "")))
+          ((fx= (at r 1) -2) (ensure-private-dir fallback))
+          (t (vec "" (at r 0)))))))
+
+  ;; #(path error) for the per-user cache folder, with fallback-root as the last
+  ;; resort. TMPDIR gets a walk of its own, so a TMPDIR that can't be reached,
+  ;; verified, created, or searched is known to be the problem before the leaf is
+  ;; judged at all. Those cases use the fallback root, just as an unsafe TMPDIR
+  ;; does for pick-base, and the pinned descriptor means the TMPDIR path isn't
+  ;; reopened by name in between. The fallback root gets the same lexical rule as
+  ;; every environment value, so a relative or otherwise unusable spelling is an
+  ;; error here rather than a path this code quietly repairs.
+  (def- ensure-user-dir ((tmp str) (uid i64) (fallback-root str)) -> (tuple str str) !ffi
+    (let* ((p (env-path tmp))
+           (fr (env-path fallback-root))
+           (leaf (cat "alien-ml-cache-" (str uid))))
+      (if (equal fr "")
+        (vec "" "fallback root is not absolute or holds control bytes or ..")
+        (let ((fallback (join-one fr leaf)))
+          (if (equal p "")
+            (ensure-private-dir fallback)
+            (let ((r (walk-path p t nil)))
+              (cond
+                ((not (equal (at r 0) "")) (ensure-private-dir fallback))
+                ((not (searchable-p (at r 1)))
+                 (progn (c-close (at r 1)) (ensure-private-dir fallback)))
+                (t (ensure-user-leaf (at r 1) (at r 2) p leaf fallback)))))))))
+
+  ;; The preferred cache folder for these values: a valid XDG wins, then $HOME/.cache,
+  ;; then the per-user folder under TMPDIR, and the predictable /tmp name is last.
+  ;; cache-dir applies live fallthrough on top of this order, so an unusable HOME or
+  ;; TMPDIR can still move the answer and this isn't the whole placement rule.
+  (def cache-target ((xdg str) (home str) (tmp str) (uid i64)) -> str
+    (let ((xt (xdg-target xdg))
+          (ht (home-target home)))
+      (cond
+        ((not (equal xt "")) xt)
+        ((not (equal ht "")) ht)
+        (t (user-target tmp uid)))))
+
+  ;; Validates or creates the cache folder, trying candidates in order and using
+  ;; fallback-root as the last resort. A lexically valid XDG is fatal on failure,
+  ;; while an invalid one is skipped. A $HOME candidate falls through to the
+  ;; per-user folder on any failure, and an unusable TMPDIR falls through again to
+  ;; the fallback root, so neither hint can stop the start. Only a refused leaf or
+  ;; a failing fallback folder ends that chain with an error. The root is a
+  ;; parameter so a suite can run the whole chain inside a tree it owns, because a
+  ;; shared per-user name under /tmp can't be tested without racing whoever else
+  ;; uses it; the fallback folder faces the same private-leaf walk either way.
+  (def cache-dir-with-fallback-root ((xdg str) (home str) (tmp str) (fallback-root str))
+      -> (tuple str str) !ffi
+    (let* ((uid (c-geteuid))
+           (xt (xdg-target xdg))
+           (ht (home-target home)))
+      (cond
+        ((not (equal xt "")) (ensure-private-dir xt))
+        ((not (equal ht ""))
+         (let ((hr (ensure-private-dir ht)))
+           (if (equal (at hr 1) "") hr (ensure-user-dir tmp uid fallback-root))))
+        (t (ensure-user-dir tmp uid fallback-root)))))
+
+  ;; The cache folder for these values, with /tmp as the last resort.
+  (def cache-dir ((xdg str) (home str) (tmp str)) -> (tuple str str) !ffi
+    (cache-dir-with-fallback-root xdg home tmp "/tmp"))
+
+  ;; One environment variable, or "" when it isn't set.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((value (c-getenv name)))
+      (if (ffi-ptr-null? value) "" (ffi-read-str value (c-strlen value)))))
+
+  ;; The cache folder for this process, reading each variable once so a changing environment
+  ;; can't move the answer halfway through an operation.
+  (def cache-dir-from-env () -> (tuple str str) !ffi
+    (let* ((xdg (env-str "XDG_CACHE_HOME"))
+           (home (env-str "HOME"))
+           (tmp (env-str "TMPDIR")))
+      (cache-dir xdg home tmp)))
+
+  ;; Session bases
+
+  ;; True when /dev/shm holds at least 64 MiB. The comparison divides the requirement by the
+  ;; block size instead of multiplying the available count, so a huge tmpfs can't overflow it.
+  (def- shm-room-p () -> bool !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-statfs "/dev/shm" st))
+           (bsize (if (fx= rc 0) (ffi-read-i64-fx st 8) 0))
+           (avail (if (fx= rc 0) (ffi-read-i64-fx st 32) 0)))
+      (ffi-free-buf st 256)
+      (and (fx= rc 0)
+           (fx> bsize 0)
+           (fx>= avail (fx/ (fx+ 67108864 (fx- bsize 1)) bsize)))))
+
+  ;; The canonical path when path opens as a safe existing directory, else "". One open decides
+  ;; it and the probe descriptor closes before the answer leaves.
+  (def- verified-canon ((path str)) -> str !ffi
+    (let ((r (open-dir path)))
+      (if (equal (at r 0) "")
+        (progn (c-close (at r 1)) (at r 2))
+        "")))
+
+  ;; A safe TMPDIR when there is one, and /tmp when there isn't.
+  (def- tmp-or-default ((tclean str)) -> str !ffi
+    (let ((from-tmp (if (equal tclean "") "" (verified-canon tclean))))
+      (if (equal from-tmp "") (verified-canon "/tmp") from-tmp)))
+
+  ;; The existing base to use, or "" when no candidate opens safely. An explicit base is the only
+  ;; candidate, even when it's unusable, because quietly writing sessions somewhere else would
+  ;; surprise the caller. With no base, roomy shared memory wins, an unsafe TMPDIR falls through
+  ;; to /tmp instead of failing the start, and a linked /dev/shm falls through the same way.
+  (def pick-base ((base str) (tmp str)) -> str !ffi
+    (let* ((clean (strip-trailing-slashes base))
+           (tclean (env-path tmp)))
+      (cond
+        ((not (equal clean ""))
+         (if (plain-path-p clean) (verified-canon clean) ""))
+        ((shm-room-p)
+         (let ((shm (verified-canon "/dev/shm")))
+           (if (equal shm "") (tmp-or-default tclean) shm)))
+        (t (tmp-or-default tclean)))))
+
+  ;; #(path error) for the base a session should live under. pick-base runs once here; when it
+  ;; finds nothing and the caller named a base, the missing folder gets created privately under
+  ;; verified ancestors instead of the picker being asked again. An explicit folder that exists
+  ;; but isn't safe is refused by that same creation walk, with its mode left alone.
+  (def base-dir ((base str) (tmp str)) -> (tuple str str) !ffi
+    (let* ((clean (strip-trailing-slashes base))
+           (picked (pick-base clean tmp)))
+      (cond
+        ((not (equal picked "")) (vec picked ""))
+        ((equal clean "") (vec "" "no safe base directory"))
+        ((not (plain-path-p clean))
+         (vec "" "path is not absolute or holds control bytes or .."))
+        (t (ensure-private-dir clean))))))
