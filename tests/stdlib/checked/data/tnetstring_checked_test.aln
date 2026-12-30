@@ -1,0 +1,1338 @@
+;;; Comprehensive tests for lib/checked_data_mods/tnetstring_checked.aln (strict
+;;; zero-GC DJB Netstring + Typed TNetstring framing validator, streaming cursors,
+;;; and canonical encoders; --caps none --strict-types --fail-on-opt-fallback).
+;;; Covers classic and all seven TNetstring tags, sub-buffer spans, cursor parity,
+;;; encoder round-trips, exact error codes and offsets, forged-slot probes,
+;;; max-depth and 5,000-element stress. It also pins tag bytes sitting exactly
+;;; at a slice end (never read), child length prefixes cut by a container
+;;; limit, the first bad byte of every boolean shape, and a 64,000-key dict
+;;; whose equal-length keys all share one DJB hash, which the heapsort
+;;; duplicate check handles in its ordinary worst case. Every stress fixture
+;;; is built in one pre-sized allocation, so construction stays linear.
+;;; Timing and allocation live in the package gate, not here: it drives
+;;; `early-probe`, `scale-probe` and `collide-probe` through interleaved
+;;; best-of-five pairs, and it requires an exact 0 B GC64K delta for
+;;; `gc-probe` at -O1/-O2/-Os with `gc-planted` as the allocating control.
+(import tnetstring_checked :as ns)
+
+;; Assert `got == want`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy string `s` bytes into `out` in reverse order.
+(def- str-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Fresh `u8-vec` from string `s`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
+(def- copy-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; `v` prefixed with `plen` bytes of `0xFF`.
+(def- prefixed-vec ((v &u8-vec) (plen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ plen n) 255)))
+    (copy-loop v 0 out plen 0 n)))
+
+;; String `s` prefixed with `plen` bytes of `0xFF`.
+(def- prefixed ((s str) (plen i64)) -> u8-vec
+  (prefixed-vec (str->u8 s) plen))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff `a[ap..ap+n)` equals `b[bp..bp+n)`.
+(def- slice-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((fx= (u8-vec-ref a ap) (u8-vec-ref b bp)) (slice-eq? a (fx+ ap 1) b (fx+ bp 1) (fx- n 1)))
+    (t nil)))
+
+;; Fresh affine `u8-vec` of `n` bytes each `b`.
+(def- fill-vec ((n i64) (b i64)) -> !u8-vec
+  (u8-vec-make n b))
+
+;; Fill slots `i..hi-1` of `v` with `x` (poison before every-slot asserts).
+(def- poison ((v !i64-vec) (i i64) (hi i64) (x i64)) -> !i64-vec
+  (if (fx>= i hi) v (poison (i64-vec-set v i x) (fx+ i 1) hi x)))
+
+;; Assert every item slot `0..9` exactly (H2/H4 poison checks).
+(def- check-item-all ((name str) (o &i64-vec)
+                      (tag i64) (ps i64) (pe i64) (is i64) (np i64) (rc i64)
+                      (dct i64) (lst i64) (off i64)) -> i64
+  (progn
+    (check-eq (cat name ".0") (i64-vec-ref o 0) tag)
+    (check-eq (cat name ".1") (i64-vec-ref o 1) ps)
+    (check-eq (cat name ".2") (i64-vec-ref o 2) pe)
+    (check-eq (cat name ".3") (i64-vec-ref o 3) is)
+    (check-eq (cat name ".4") (i64-vec-ref o 4) np)
+    (check-eq (cat name ".5") (i64-vec-ref o 5) rc)
+    (check-eq (cat name ".6") (i64-vec-ref o 6) dct)
+    (check-eq (cat name ".7") (i64-vec-ref o 7) lst)
+    (check-eq (cat name ".8") (i64-vec-ref o 8) rc)
+    (check-eq (cat name ".9") (i64-vec-ref o 9) off)))
+
+;; Assert every meta slot `0..9` exactly via raw reads (H4 poison checks).
+(def- check-meta-all ((name str) (m &i64-vec)
+                      (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                      (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64
+  (progn
+    (check-eq (cat name ".0") (i64-vec-ref m 0) s0)
+    (check-eq (cat name ".1") (i64-vec-ref m 1) s1)
+    (check-eq (cat name ".2") (i64-vec-ref m 2) s2)
+    (check-eq (cat name ".3") (i64-vec-ref m 3) s3)
+    (check-eq (cat name ".4") (i64-vec-ref m 4) s4)
+    (check-eq (cat name ".5") (i64-vec-ref m 5) s5)
+    (check-eq (cat name ".6") (i64-vec-ref m 6) s6)
+    (check-eq (cat name ".7") (i64-vec-ref m 7) s7)
+    (check-eq (cat name ".8") (i64-vec-ref m 8) s8)
+    (check-eq (cat name ".9") (i64-vec-ref m 9) s9)))
+
+;; Decimal digits of `n` (3 digits for `0..999`, else general via loop) in `out`.
+(def- dec-digits-t ((n i64)) -> i64
+  (cond
+    ((fx< n 10) 1)
+    ((fx< n 100) 2)
+    ((fx< n 1000) 3)
+    ((fx< n 10000) 4)
+    ((fx< n 100000) 5)
+    ((fx< n 1000000) 6)
+    (t 7)))
+
+;; Write `n` zero-padded to `w` digits right-to-left ending at `q`.
+(def- put-dec-pad ((out !u8-vec) (q i64) (n i64) (w i64)) -> !u8-vec
+  (if (fx<= w 0)
+    out
+    (put-dec-pad (u8-vec-set out q (fx+ 48 (fxmod n 10))) (fx- q 1) (fx/ n 10) (fx- w 1))))
+
+;; Key payload for dict index `i`: `k` plus 5 decimal digits (fixed 6 bytes).
+(def- key-len-t () -> i64 6)
+
+;; Write dict entry `i` (key bytes `k` + 5 digits, value `1:0#`) at `wp`.
+(def- put-dict-entry ((out !u8-vec) (wp i64) (i i64)) -> !u8-vec
+  (let* (((o !u8-vec) (u8-vec-set out wp 54))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 1) 58))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 2) 107))
+         ((o !u8-vec) (put-dec-pad o (fx+ wp 7) i 5))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 8) 44))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 9) 49))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 10) 58))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 11) 48))
+         ((o !u8-vec) (u8-vec-set o (fx+ wp 12) 35)))
+    o))
+
+;; Build payload of `n` distinct dict entries (13 bytes each) into pre-sized vec.
+;; `k` is the entry index, `pos` its byte offset (separate to keep loop total).
+(def- build-dict-payload ((out !u8-vec) (k i64) (pos i64) (n i64)) -> !u8-vec
+  (if (fx>= k n)
+    out
+    (build-dict-payload (put-dict-entry out pos k) (fx+ k 1) (fx+ pos 13) n)))
+
+;; Build dict wire for `n` distinct keys via one exact allocation (no concat).
+(def- build-dict-distinct ((n i64)) -> u8-vec
+  (let* ((payload (fx* n 13))
+         ((wire !u8-vec) (u8-vec-make (fx+ (fx+ (dec-digits-t payload) 2) payload) 0))
+         ((wire !u8-vec) (put-dec-pad wire (fx- (dec-digits-t payload) 1) payload (dec-digits-t payload)))
+         ((wire !u8-vec) (u8-vec-set wire (dec-digits-t payload) 58))
+         ((wire !u8-vec) (build-dict-payload wire 0 (fx+ (dec-digits-t payload) 1) n))
+         ((wire !u8-vec) (u8-vec-set wire (fx- (u8-vec-len wire) 1) 125)))
+    wire))
+
+;; Write the 12-byte adversarial key for `i` at `wp`. The key is six two-byte
+;; blocks, and block digit `d` (base 8, least significant first) picks
+;; `(90 + d, 237 - 33 * d)`, whose `33 * x + y` is the same for every `d`. So
+;; all 64,000 keys are distinct, equal length, and share exactly one DJB hash
+;; under every salt: the chosen input that made a hash table quadratic.
+(def- put-collide-key ((out !u8-vec) (wp i64) (i i64) (blocks i64)) -> !u8-vec
+  (if (fx<= blocks 0)
+    out
+    (let* ((d (fxmod i 8))
+           ((o !u8-vec) (u8-vec-set out wp (fx+ 90 d)))
+           ((o !u8-vec) (u8-vec-set o (fx+ wp 1) (fx- 237 (fx* d 33)))))
+      (put-collide-key o (fx+ wp 2) (fx/ i 8) (fx- blocks 1)))))
+
+;; Write colliding dict entry `k` (`12:<key>,0:~`, 19 bytes) at `pos`. With
+;; `dup` set, the last entry repeats key 0 instead of using its own key.
+(def- put-collide-entry ((out !u8-vec) (pos i64) (k i64) (n i64) (dup i64)) -> !u8-vec
+  (let* ((key (if (and (fx= dup 1) (fx= k (fx- n 1))) 0 k))
+         ((o !u8-vec) (u8-vec-set out pos 49))
+         ((o !u8-vec) (u8-vec-set o (fx+ pos 1) 50))
+         ((o !u8-vec) (u8-vec-set o (fx+ pos 2) 58))
+         ((o !u8-vec) (put-collide-key o (fx+ pos 3) key 6))
+         ((o !u8-vec) (u8-vec-set o (fx+ pos 15) 44))
+         ((o !u8-vec) (u8-vec-set o (fx+ pos 16) 48))
+         ((o !u8-vec) (u8-vec-set o (fx+ pos 17) 58)))
+    (u8-vec-set o (fx+ pos 18) 126)))
+
+;; Build `n` colliding dict entries (19 bytes each) into a pre-sized vec.
+(def- build-collide-payload ((out !u8-vec) (k i64) (pos i64) (n i64) (dup i64)) -> !u8-vec
+  (if (fx>= k n)
+    out
+    (build-collide-payload (put-collide-entry out pos k n dup) (fx+ k 1) (fx+ pos 19) n dup)))
+
+;; Build the dict wire for `n` equal-length DJB-colliding keys in one allocation.
+(def- build-dict-colliding ((n i64) (dup i64)) -> u8-vec
+  (let* ((payload (fx* n 19))
+         (dw (dec-digits-t payload))
+         ((wire !u8-vec) (u8-vec-make (fx+ (fx+ dw 2) payload) 0))
+         ((wire !u8-vec) (put-dec-pad wire (fx- dw 1) payload dw))
+         ((wire !u8-vec) (u8-vec-set wire dw 58))
+         ((wire !u8-vec) (build-collide-payload wire 0 (fx+ dw 1) n dup)))
+    (u8-vec-set wire (fx- (u8-vec-len wire) 1) 125)))
+
+;; Assert meta `[8]==rc` and `[9]==off` (offset checked only on error; success root end in [9]).
+(def- check-rc-off ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn
+    (check-eq (cat name ".rc") (ns/tnetstring-meta-rc m) rc)
+    (if (fx= rc 0) 0 (check-eq (cat name ".off") (ns/tnetstring-meta-err-offset m) off))))
+
+;; Classic single-frame validate at `start`, assert exact rc/off.
+(def- check-c-err ((name str) (s str) (start i64) (max-len i64) (max-p i64)
+                   (want-rc i64) (want-off i64)) -> i64
+  (let* ((v (prefixed s start))
+         ((m !i64-vec) (ns/netstring-validate-range v start (u8-vec-len v) max-len max-p (ns/tnetstring-meta-new))))
+    (check-rc-off name m want-rc want-off)))
+
+;; TNetstring validate at `start`, assert exact rc/off.
+(def- check-t-err ((name str) (s str) (start i64) (max-len i64) (max-depth i64) (max-items i64) (flags i64)
+                   (want-rc i64) (want-off i64)) -> i64
+  (let* ((v (prefixed s start))
+         ((m !i64-vec) (ns/tnetstring-validate-range v start (u8-vec-len v) max-len max-depth max-items flags (ns/tnetstring-work-new max-depth))))
+    (check-rc-off name m want-rc want-off)))
+
+;; Build a list wire from `elems` joined (already-encoded elements, caller sizes).
+(def- concat3 ((a &u8-vec) (b &u8-vec) (c &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a)) (nb (u8-vec-len b)) (nc (u8-vec-len c))
+         ((out !u8-vec) (u8-vec-make (fx+ na (fx+ nb nc)) 0))
+         ((out !u8-vec) (copy-loop a 0 out 0 0 na))
+         ((out !u8-vec) (copy-loop b 0 out (fx+ 0 na) 0 nb)))
+    (copy-loop c 0 out (fx+ na nb) 0 nc)))
+
+;; Nest `inner` in `depth` list wrappers (`<len>:<inner>]` each level).
+(def- nest-loop ((v &u8-vec) (depth i64)) -> u8-vec
+  (if (fx<= depth 0)
+    (copy-loop v 0 (u8-vec-make (u8-vec-len v) 0) 0 0 (u8-vec-len v))
+    (let* ((n (u8-vec-len v))
+           (wsz (fx+ (fx+ (ns/tnetstring-netstring-wire-size n) 0) 0))
+           ((wire !u8-vec) (ns/netstring-encode-into (u8-vec-make wsz 0) 0 v 0 n))
+           ((wire !u8-vec) (u8-vec-set wire (fx- (u8-vec-len wire) 1) 93)))
+      (nest-loop wire (fx- depth 1)))))
+
+;; Write `n` integer `0` elements (`1:0#` each) starting at `pos`.
+(def- put-flat-entries ((out !u8-vec) (pos i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    out
+    (let* (((o !u8-vec) (u8-vec-set out pos 49))
+           ((o !u8-vec) (u8-vec-set o (fx+ pos 1) 58))
+           ((o !u8-vec) (u8-vec-set o (fx+ pos 2) 48))
+           ((o !u8-vec) (u8-vec-set o (fx+ pos 3) 35)))
+      (put-flat-entries o (fx+ pos 4) (fx- n 1)))))
+
+;; Build a flat list of `n` integer `0` elements in one exact allocation.
+;; Each entry is written once at its final offset, so building the fixture
+;; costs O(n) rather than the O(n^2) copying that repeated concatenation did.
+(def- build-flat-list ((n i64)) -> u8-vec
+  (let* ((payload (fx* n 4))
+         (dw (dec-digits-t payload))
+         ((wire !u8-vec) (u8-vec-make (fx+ (fx+ dw 2) payload) 0))
+         ((wire !u8-vec) (put-dec-pad wire (fx- dw 1) payload dw))
+         ((wire !u8-vec) (u8-vec-set wire dw 58))
+         ((wire !u8-vec) (put-flat-entries wire (fx+ dw 1) n)))
+    (u8-vec-set wire (fx- (u8-vec-len wire) 1) 93)))
+
+;; Wrap payload `payload` bytes as a list wire by encoding payload as bytes first
+;; then swapping trailing tag is NOT valid; instead build list wire manually via
+;; classic encode of payload then fix tag (payload length unchanged, tag at end).
+(def- wrap-list ((payload &u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len payload))
+         (wsz (ns/tnetstring-netstring-wire-size n))
+         ((wire !u8-vec) (ns/netstring-encode-into (u8-vec-make wsz 0) 0 payload 0 n)))
+    (u8-vec-set wire (fx- (u8-vec-len wire) 1) 93)))
+
+;; Wrap payload as a dict wire (same framing, tag `}`).
+(def- wrap-dict ((payload &u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len payload))
+         (wsz (ns/tnetstring-netstring-wire-size n))
+         ((wire !u8-vec) (ns/netstring-encode-into (u8-vec-make wsz 0) 0 payload 0 n)))
+    (u8-vec-set wire (fx- (u8-vec-len wire) 1) 125)))
+
+;; ============================================================================
+;; 1. Constructors, tags, wire sizes, accessors (short/exact/forged)
+;; ============================================================================
+(def- test-ctors () -> i64
+  (let* (((wk !i64-vec) (ns/tnetstring-work-new 4))
+         ((it !i64-vec) (ns/tnetstring-item-new 4))
+         ((mn !i64-vec) (ns/tnetstring-meta-new))
+         ((sc !i64-vec) (ns/tnetstring-scan-new)))
+    (progn
+      (check-eq "tag-bytes" (ns/tnetstring-tag-bytes) 44)
+      (check-eq "tag-int" (ns/tnetstring-tag-int) 35)
+      (check-eq "tag-float" (ns/tnetstring-tag-float) 94)
+      (check-eq "tag-bool" (ns/tnetstring-tag-bool) 33)
+      (check-eq "tag-null" (ns/tnetstring-tag-null) 126)
+      (check-eq "tag-list" (ns/tnetstring-tag-list) 93)
+      (check-eq "tag-dict" (ns/tnetstring-tag-dict) 125)
+      (check-eq "flag-dup" (ns/tnetstring-flag-strict-no-duplicate-keys) 1)
+      (check-eq "flag-trail" (ns/tnetstring-flag-allow-trailing-bytes) 2)
+      (check-eq "work-len-0" (ns/tnetstring-work-len 0) 2059)
+      (check-eq "work-len-64" (ns/tnetstring-work-len 64) 2315)
+      (check-eq "work-len-65" (ns/tnetstring-work-len 65) -1)
+      (check-eq "work-len-neg" (ns/tnetstring-work-len -1) -1)
+      (check-eq "item-len-0" (ns/tnetstring-item-len 0) 2059)
+      (check-eq "item-len-64" (ns/tnetstring-item-len 64) 2315)
+      (check-eq "item-len-65" (ns/tnetstring-item-len 65) -1)
+      (check-eq "wk-len" (i64-vec-len wk) 2075)
+      (check-eq "it-len" (i64-vec-len it) 2075)
+      (check-eq "mn-len" (i64-vec-len mn) 10)
+      (check-eq "sc-len" (i64-vec-len sc) 4)
+      (check-eq "wl-items-4-10" (ns/tnetstring-work-len-items 4 10) 2075)
+      (check-eq "wl-items-4-neg" (ns/tnetstring-work-len-items 4 -1) -1)
+      (check-eq "il-items-4-10" (ns/tnetstring-item-len-items 4 10) 2075)
+      (check-eq "wsz-0" (ns/tnetstring-netstring-wire-size 0) 3)
+      (check-eq "wsz-9" (ns/tnetstring-netstring-wire-size 9) 12)
+      (check-eq "wsz-neg" (ns/tnetstring-netstring-wire-size -1) -1)
+      (check-eq "wsz-max" (ns/tnetstring-netstring-wire-size 1152921504606846954) 1152921504606846975)
+      (check-eq "wsz-over" (ns/tnetstring-netstring-wire-size 1152921504606846955) -1)
+      (let* ((mx (i64-vec-make 10 9223372036854775807))
+             (mn2 (i64-vec-make 10 -9223372036854775808)))
+        (progn
+          (check-eq "acc-mx-rc" (ns/tnetstring-meta-rc mx) -1)
+          (check-eq "acc-mx-off" (ns/tnetstring-meta-err-offset mx) -1)
+          (check-eq "acc-mx-cons" (ns/tnetstring-meta-consumed mx) -1)
+          (check-eq "acc-mx-items" (ns/tnetstring-meta-items mx) -1)
+          (check-eq "acc-mx-deep" (ns/tnetstring-meta-deepest mx) -1)
+          (check-eq "acc-mx-rs" (ns/tnetstring-meta-root-start mx) -1)
+          (check-eq "acc-mx-re" (ns/tnetstring-meta-root-end mx) -1)
+          (check-eq "acc-mx-rt" (ns/tnetstring-meta-root-tag mx) -1)
+          (check-eq "acc-mx-d" (ns/tnetstring-meta-dicts mx) -1)
+          (check-eq "acc-mx-l" (ns/tnetstring-meta-lists mx) -1)
+          (check-eq "acc-mn-rc" (ns/tnetstring-meta-rc mn2) -1)))
+      0)))
+
+;; ============================================================================
+;; 2. Classic DJB Netstring (validate, seq, next, encode)
+;; ============================================================================
+(def- test-classic () -> i64
+  (let* ((v0 (str->u8 "0:,"))
+         ((m0 !i64-vec) (ns/netstring-validate-range v0 0 3 100 100 (ns/tnetstring-meta-new)))
+         (v1 (str->u8 "12:hello world!,"))
+         ((m1 !i64-vec) (ns/netstring-validate-range v1 0 16 100 100 (ns/tnetstring-meta-new)))
+         ((seq !i64-vec) (ns/netstring-seq-validate-range (str->u8 "1:a,2:bc,0:,") 0 12 100 100 10 (ns/tnetstring-meta-new)))
+         ((sc !i64-vec) (ns/netstring-next-range (str->u8 "5:hello,") 0 8 100 (ns/tnetstring-scan-new))))
+    (progn
+      (check-rc-off "c0" m0 0 -1)
+      (check-eq "c0-cons" (ns/tnetstring-meta-consumed m0) 3)
+      (check-eq "c0-items" (ns/tnetstring-meta-items m0) 1)
+      (check-rc-off "c1" m1 0 -1)
+      (check-eq "c1-cons" (ns/tnetstring-meta-consumed m1) 16)
+      (check-rc-off "seq" seq 0 -1)
+      (check-eq "seq-items" (ns/tnetstring-meta-items seq) 3)
+      (check-eq "seq-cons" (ns/tnetstring-meta-consumed seq) 12)
+      (check-eq "sc-ps" (i64-vec-ref sc 0) 2)
+      (check-eq "sc-pe" (i64-vec-ref sc 1) 7)
+      (check-eq "sc-np" (i64-vec-ref sc 2) 8)
+      (check-eq "sc-rc" (i64-vec-ref sc 3) 0)
+      ;; Sub-buffer start>0 and end<len.
+      (let* ((vp (prefixed "5:hello,XXXX" 7))
+             ((mp !i64-vec) (ns/netstring-validate-range vp 7 15 8 5 (ns/tnetstring-meta-new))))
+        (check-rc-off "c-sub" mp 0 -1))
+      ;; Binary payload with NUL/colon/comma/0xFF.
+      (let* (((bin !u8-vec) (fill-vec 8 0))
+             ((bin !u8-vec) (u8-vec-set bin 1 58))
+             ((bin !u8-vec) (u8-vec-set bin 2 44))
+             ((bin !u8-vec) (u8-vec-set bin 3 255))
+             ((wire !u8-vec) (ns/netstring-encode-into (u8-vec-make (ns/tnetstring-netstring-wire-size 8) 0) 0 bin 0 8))
+             ((mb !i64-vec) (ns/netstring-validate-range wire 0 (u8-vec-len wire) 100 100 (ns/tnetstring-meta-new))))
+        (progn
+          (check-rc-off "c-bin" mb 0 -1)
+          (check-true "c-bin-eq" (slice-eq? wire 2 bin 0 8))))
+      ;; Exact errors with absolute offsets.
+      (check-c-err "c-lead00" "00:," 0 100 100 -5 0)
+      (check-c-err "c-lead01" "01:a," 3 100 100 -5 3)
+      (check-c-err "c-plus" "+1:a," 0 100 100 -6 0)
+      (check-c-err "c-minus" "-1:a," 0 100 100 -6 0)
+      (check-c-err "c-empty-len" ":," 0 100 100 -4 0)
+      (check-c-err "c-badterm" "3:abc;" 0 100 100 -9 5)
+      (check-c-err "c-trunc" "5:abc" 0 100 100 -3 5)
+      (check-c-err "c-ovf" "1152921504606846976:a," 0 100 100 -7 18)
+      (check-c-err "c-maxp" "5:hello," 0 100 4 -8 0)
+      (check-c-err "c-trailing" "1:a,extra" 0 100 100 -12 4)
+      (check-c-err "c-maxlen" "12:hello world!," 0 15 100 -2 15)
+      (check-c-err "c-empty" "" 0 100 100 -3 0)
+      (check-rc-off "c-badspan" (ns/netstring-validate-range (str->u8 "1:a,") 0 10 100 100 (ns/tnetstring-meta-new)) -1 -1)
+      (check-c-err "c-ovf2" "99999999999999999999:a," 0 100 100 -7 18)
+      ;; Seq max-frames.
+      (check-rc-off "seq-frames" (ns/netstring-seq-validate-range (str->u8 "1:a,1:b,") 0 8 100 100 1 (ns/tnetstring-meta-new)) -13 4)
+      ;; Cursor parity with validator on a stream.
+      (let* ((stream (str->u8 "0:,3:abc,2:xy,"))
+             ((o1 !i64-vec) (ns/netstring-next-range stream 0 14 100 (ns/tnetstring-scan-new)))
+             ((o2 !i64-vec) (ns/netstring-next-range stream (i64-vec-ref o1 2) 14 100 (ns/tnetstring-scan-new)))
+             ((o3 !i64-vec) (ns/netstring-next-range stream (i64-vec-ref o2 2) 14 100 (ns/tnetstring-scan-new))))
+        (progn
+          (check-eq "cur-p1" (i64-vec-ref o1 0) 2)
+          (check-eq "cur-p2" (i64-vec-ref o2 0) 5)
+          (check-eq "cur-p3" (i64-vec-ref o3 0) 11)
+          (check-eq "cur-n3" (i64-vec-ref o3 2) 14)
+          (check-eq "cur-n3-note" (i64-vec-ref o3 2) 14)))
+      ;; Encoder wp>0 with untouched guarantee on error.
+      (let* ((src (str->u8 "XXXhello world!YYY"))
+             ((dst !u8-vec) (ns/netstring-encode-into (u8-vec-make 26 170) 5 src 3 12))
+             ((bad !u8-vec) (ns/netstring-encode-into (u8-vec-make 15 170) 0 src 3 12)))
+        (progn
+          (check-true "enc-lead" (all-byte? dst 0 5 170))
+          (check-true "enc-mid" (slice-eq? dst 5 (str->u8 "12:hello world!,") 0 16))
+          (check-true "enc-trail" (all-byte? dst 21 26 170))
+          (check-true "enc-short" (all-byte? bad 0 15 170))))
+      0)))
+
+;; ============================================================================
+;; 3. TNetstring scalars (bytes, int, float, bool, null)
+;; ============================================================================
+(def- test-t-scalars () -> i64
+  (progn
+    ;; Bytes: any payload, binary, empty.
+    (check-t-err "t-bytes" "3:abc," 0 100 4 10 0 0 -1)
+    (check-t-err "t-bytes0" "0:," 0 100 4 10 0 0 -1)
+    ;; Int: 0, positive, negative, boundaries.
+    (check-t-err "t-int0" "1:0#" 0 100 4 10 0 0 -1)
+    (check-t-err "t-int123" "4:1234#" 0 100 4 10 0 0 -1)
+    (check-t-err "t-intneg" "2:-1#" 0 100 4 10 0 0 -1)
+    (check-t-err "t-intmax" "19:9223372036854775807#" 0 100 4 10 0 0 -1)
+    (check-t-err "t-intmin" "20:-9223372036854775808#" 0 100 4 10 0 0 -1)
+    (check-t-err "t-intover" "19:9223372036854775808#" 0 100 4 10 0 -11 21)
+    (check-t-err "t-intunder" "20:-9223372036854775809#" 0 100 4 10 0 -11 22)
+    (check-t-err "t-intlead0" "2:01#" 0 100 4 10 0 -10 3)
+    (check-t-err "t-intneg0" "2:-0#" 0 100 4 10 0 -10 3)
+    (check-t-err "t-intempty" "0:#" 0 100 4 10 0 -10 2)
+    (check-t-err "t-intplus" "2:+1#" 0 100 4 10 0 -10 2)
+    ;; Float: valid forms.
+    (check-t-err "t-f1" "4:3.14^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-f2" "3:0.5^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-f3" "4:-1.5^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-f4" "6:1e10.5^" 0 100 4 10 0 -10 6)
+    (check-t-err "t-f5" "4:1e10^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-f6" "5:1.5e3^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-f7" "4:1E-2^" 0 100 4 10 0 0 -1)
+    (check-t-err "t-fnan" "3:NaN^" 0 100 4 10 0 -10 2)
+    (check-t-err "t-finf" "3:Inf^" 0 100 4 10 0 -10 2)
+    (check-t-err "t-flead0" "4:01.5^" 0 100 4 10 0 -10 3)
+    (check-t-err "t-fdot" "1:.#" 0 100 4 10 0 -10 2)
+    (check-t-err "t-fdot2" "2:1.^" 0 100 4 10 0 -10 4)
+    (check-t-err "t-fplus" "4:+1.5^" 0 100 4 10 0 -10 2)
+    (check-t-err "t-fempty" "0:^" 0 100 4 10 0 -10 2)
+    ;; Bool/null.
+    (check-t-err "t-true" "4:true!" 0 100 4 10 0 0 -1)
+    (check-t-err "t-false" "5:false!" 0 100 4 10 0 0 -1)
+    (check-t-err "t-truebad" "4:True!" 0 100 4 10 0 -10 2)
+    (check-t-err "t-falsebad" "5:false!" 0 100 4 10 0 0 -1)
+    (check-t-err "t-null" "0:~" 0 100 4 10 0 0 -1)
+    (check-t-err "t-nullbad" "1:x~" 0 100 4 10 0 -10 2)
+    ;; Bad tag, truncated, max-len before syntax, bad span.
+    (check-t-err "t-badtag" "1:aX" 0 100 4 10 0 -9 3)
+    (check-t-err "t-trunc" "5:abc" 0 100 4 10 0 -3 5)
+    (check-t-err "t-maxlen" "3:abc," 0 3 4 10 0 -2 3)
+    (check-rc-off "t-badspan" (ns/tnetstring-validate-range (str->u8 "3:abc,") 0 10 100 4 10 0 (ns/tnetstring-work-new 4)) -1 -1)
+    (check-t-err "t-leadlen" "01:a," 0 100 4 10 0 -5 0)
+    ;; Sub-buffer start>0.
+    (check-t-err "t-sub" "1:0#" 5 100 4 10 0 0 -1)
+    ;; Dict key must be bytes at root level check is in containers; scalars ok.
+    0))
+
+;; ============================================================================
+;; 4. TNetstring containers (list/dict, nesting, caps, dup, iterator)
+;; ============================================================================
+(def- test-t-containers () -> i64
+  (let* ((lst (str->u8 "12:3:abc,3:def,]"))
+         ((ml !i64-vec) (ns/tnetstring-validate-range lst 0 (u8-vec-len lst) 100 4 10 0 (ns/tnetstring-work-new 4)))
+         (dct (str->u8 "12:3:key,3:val,}"))
+         ((md !i64-vec) (ns/tnetstring-validate-range dct 0 (u8-vec-len dct) 100 4 10 0 (ns/tnetstring-work-new 4)))
+         (empty-list (str->u8 "0:]"))
+         ((me !i64-vec) (ns/tnetstring-validate-range empty-list 0 3 100 4 10 0 (ns/tnetstring-work-new 4)))
+         ((it !i64-vec) (ns/tnetstring-next-item-range lst 0 (u8-vec-len lst) 4 (ns/tnetstring-item-new 4))))
+    (progn
+      (check-rc-off "t-list" ml 0 -1)
+      (check-eq "t-list-items" (ns/tnetstring-meta-items ml) 3)
+      (check-rc-off "t-dict" md 0 -1)
+      (check-eq "t-dict-items" (ns/tnetstring-meta-items md) 3)
+      (check-rc-off "t-empty-list" me 0 -1)
+      (check-eq "it-tag" (i64-vec-ref it 0) 93)
+      (check-eq "it-ps" (i64-vec-ref it 1) 3)
+      (check-eq "it-pe" (i64-vec-ref it 2) 15)
+      (check-eq "it-is" (i64-vec-ref it 3) 0)
+      (check-eq "it-np" (i64-vec-ref it 4) 16)
+      (check-eq "it-rc" (i64-vec-ref it 5) 0)
+      ;; Scalar iterator.
+      (let* ((v (str->u8 "4:true!"))
+             ((o !i64-vec) (ns/tnetstring-next-item-range v 0 7 4 (ns/tnetstring-item-new 4))))
+        (progn
+          (check-eq "it-bool-tag" (i64-vec-ref o 0) 33)
+          (check-eq "it-bool-rc" (i64-vec-ref o 5) 0)))
+      ;; Strict-fill violation and odd dict / key rule.
+      (check-t-err "t-list-trailing" "5:3:abc,X]" 0 100 4 10 0 -12 8)
+      (check-t-err "t-dict-odd" "6:3:key,}" 0 100 4 10 0 -16 8)
+      (check-t-err "t-dict-key" "8:1:0#1:0#}" 0 100 4 10 0 -16 2)
+      ;; Duplicate keys: lenient by default, strict with flag 1.
+      (let* ((dup (str->u8 "12:3:key,3:val,"))
+             (payload (concat3 dup (str->u8 "3:key,3:val,") (str->u8 "")))
+             (wire (wrap-dict dup))
+             (payload2 (concat3 (str->u8 "3:key,3:val,") (str->u8 "3:key,3:val,") (str->u8 "")))
+             (wire2 (wrap-dict payload2))
+             ((m-lenient !i64-vec) (ns/tnetstring-validate-range wire2 0 (u8-vec-len wire2) 100 4 10 0 (ns/tnetstring-work-new 4)))
+             ((m-strict !i64-vec) (ns/tnetstring-validate-range wire2 0 (u8-vec-len wire2) 100 4 10 1 (ns/tnetstring-work-new 4))))
+        (progn
+          (check-rc-off "t-dup-lenient" m-lenient 0 -1)
+          (check-rc-off "t-dup-strict" m-strict -17 15)))
+      ;; Nested depth caps: depth 64 ok, depth 65 refused, max-depth 0 scalar only.
+      (let* ((deep (str->u8 "1:0#"))
+             ((deep64 !i64-vec) (ns/tnetstring-validate-range (nest-loop deep 64) 0 (u8-vec-len (nest-loop deep 64)) 10000 64 10000 0 (ns/tnetstring-work-new 64)))
+             ((deep65 !i64-vec) (ns/tnetstring-validate-range (nest-loop deep 65) 0 (u8-vec-len (nest-loop deep 65)) 10000 64 10000 0 (ns/tnetstring-work-new 64)))
+             ((d0-scalar !i64-vec) (ns/tnetstring-validate-range (str->u8 "1:0#") 0 4 100 0 10 0 (ns/tnetstring-work-new 0)))
+             ((d0-cont !i64-vec) (ns/tnetstring-validate-range (str->u8 "0:]") 0 3 100 0 10 0 (ns/tnetstring-work-new 0)))
+             ((mi !i64-vec) (ns/tnetstring-validate-range lst 0 (u8-vec-len lst) 100 4 2 0 (ns/tnetstring-work-new 4))))
+        (progn
+          (check-rc-off "t-deep64" deep64 0 -1)
+          (check-eq "t-deep64-deep" (ns/tnetstring-meta-deepest deep64) 64)
+          (check-rc-off "t-deep65" deep65 -14 231)
+          (check-rc-off "t-d0-scalar" d0-scalar 0 -1)
+          (check-rc-off "t-d0-cont" d0-cont -14 0)
+          (check-rc-off "t-maxitems" mi -15 9)))
+      ;; 5,000-element flat list stress (linear, no deep stack).
+      (let* ((big (build-flat-list 5000))
+             ((mb !i64-vec) (ns/tnetstring-validate-range big 0 (u8-vec-len big) 100000 4 10000 0 (ns/tnetstring-work-new 4))))
+        (progn
+          (check-rc-off "t-5k" mb 0 -1)
+          (check-eq "t-5k-items" (ns/tnetstring-meta-items mb) 5001)))
+      ;; Trailing flag: strict rejects, allow-trailing accepts.
+      (let* ((trail (str->u8 "3:abc,EXTRA"))
+             ((m-strict !i64-vec) (ns/tnetstring-validate-range trail 0 (u8-vec-len trail) 100 4 10 0 (ns/tnetstring-work-new 4)))
+             ((m-allow !i64-vec) (ns/tnetstring-validate-range trail 0 (u8-vec-len trail) 100 4 10 2 (ns/tnetstring-work-new 4))))
+        (progn
+          (check-rc-off "t-trail-strict" m-strict -12 6)
+          (check-rc-off "t-trail-allow" m-allow 0 -1)))
+      ;; Iterator/validator agreement on valid nested.
+      (let* ((v (str->u8 "12:3:abc,3:def,]"))
+             ((mv !i64-vec) (ns/tnetstring-validate-range v 0 (u8-vec-len v) 100 4 10 0 (ns/tnetstring-work-new 4)))
+             ((o !i64-vec) (ns/tnetstring-next-item-range v 0 (u8-vec-len v) 4 (ns/tnetstring-item-new 4))))
+        (progn
+          (check-rc-off "agree-v" mv 0 -1)
+          (check-eq "agree-np" (i64-vec-ref o 4) (ns/tnetstring-meta-consumed mv))))
+      0)))
+
+;; ============================================================================
+;; 4b. Boundary/dup pins (H1..H4, M2, M3, M5): full slots, parity, overrun
+;; ============================================================================
+(def- test-t-bounds () -> i64
+  (progn
+    ;; H1 exact pin: 6-key dict, duplicate `e` at item start 38, strict only.
+    (check-t-err "dup42-lenient" "42:1:a,0:~1:b,0:~1:c,0:~1:d,0:~1:e,0:~1:e,0:~}" 0 1000 4 100 0 0 -1)
+    (check-t-err "dup42-strict" "42:1:a,0:~1:b,0:~1:c,0:~1:d,0:~1:e,0:~1:e,0:~}" 0 1000 4 100 1 -17 38)
+    ;; H1b: empty keys duplicate exactly (zero-length pairs sort together).
+    (check-t-err "dup-empty-strict" "12:0:,0:~0:,0:~}" 0 1000 4 100 1 -17 9)
+    ;; H1c: same key in different dicts is NOT a duplicate (separate segments).
+    (check-t-err "dup-xdict-ok" "20:7:1:k,0:~}7:1:k,0:~}]" 0 1000 4 100 1 0 -1)
+    ;; M2 child overrun: inner `3:ab` crosses outer payload end 6.
+    (check-t-err "m2-overrun" "4:3:ab]," 0 100 4 10 0 -12 6)
+    ;; M3 huge length cannot overflow (subtraction guard, -3 at end 22).
+    (check-t-err "m3-huge" "1152921504606846975:a," 0 1000000 4 10 0 -3 22)
+    ;; Classic huge with small payload budget hits the budget first (-8 at 0).
+    (check-c-err "m3-huge-classic-budget" "1152921504606846975:a," 0 1000000 1000000 -8 0)
+    ;; Classic huge without budget pressure hits truncation (-3 at 22), never -9.
+    (check-c-err "m3-huge-classic" "1152921504606846975:a," 0 1000000 1152921504606846975 -3 22)
+    ;; Bool: a proper prefix gives `pend`, while bytes past a complete word
+    ;; fail at the first extra byte rather than at the payload end.
+    (check-t-err "bool-tru" "3:tru!" 0 100 4 10 0 -10 5)
+    (check-t-err "bool-long" "6:trueee!" 0 100 4 10 0 -10 6)
+    ;; Length overflow boundary: max safe ok shape but truncated (-3), max+1 -7.
+    (check-t-err "len-max-trunc" "1152921504606846975:" 0 1000000 4 10 0 -3 20)
+    ;; H3 parity pins: item cursor must match validator exactly on malformed dicts.
+    (let* ((v1 (str->u8 "8:1:0#1:0#}"))
+           ((mv1 !i64-vec) (ns/tnetstring-validate-range v1 0 (u8-vec-len v1) 100 4 10 0 (ns/tnetstring-work-new 4)))
+           ((oi1 !i64-vec) (ns/tnetstring-next-item-range v1 0 (u8-vec-len v1) 4 (ns/tnetstring-item-new 4)))
+           (v2 (str->u8 "6:3:key,}"))
+           ((mv2 !i64-vec) (ns/tnetstring-validate-range v2 0 (u8-vec-len v2) 100 4 10 0 (ns/tnetstring-work-new 4)))
+           ((oi2 !i64-vec) (ns/tnetstring-next-item-range v2 0 (u8-vec-len v2) 4 (ns/tnetstring-item-new 4))))
+      (progn
+        (check-rc-off "h3-key-v" mv1 -16 2)
+        (check-item-all "h3-key-i" oi1 -1 -1 -1 -1 -1 -16 -1 -1 2)
+        (check-rc-off "h3-odd-v" mv2 -16 8)
+        (check-item-all "h3-odd-i" oi2 -1 -1 -1 -1 -1 -16 -1 -1 8)))
+    ;; H2 empty containers with poisoned item buffers (every slot written).
+    (let* (((o1 !i64-vec) (ns/tnetstring-next-item-range (str->u8 "0:]") 0 3 4 (poison (ns/tnetstring-item-new 4) 0 10 99999)))
+           ((o2 !i64-vec) (ns/tnetstring-next-item-range (str->u8 "0:}") 0 3 4 (poison (ns/tnetstring-item-new 4) 0 10 99999)))
+           ((o3 !i64-vec) (ns/tnetstring-next-item-range (str->u8 "0:]") 0 3 4 (poison (ns/tnetstring-item-new 4) 0 10 -777)))
+           ((o4 !i64-vec) (ns/tnetstring-next-item-range (str->u8 "0:}") 0 3 4 (poison (ns/tnetstring-item-new 4) 0 10 -777))))
+      (progn
+        (check-item-all "h2-list999" o1 93 2 2 0 3 0 0 1 -1)
+        (check-item-all "h2-dict999" o2 125 2 2 0 3 0 1 0 -1)
+        (check-item-all "h2-listm777" o3 93 2 2 0 3 0 0 1 -1)
+        (check-item-all "h2-dictm777" o4 125 2 2 0 3 0 1 0 -1)))
+    ;; Trailing bytes: validator strict fails -12 at 8, cursor streams one item then stops.
+    (let* ((v (str->u8 "5:3:abc,X]"))
+           ((mv !i64-vec) (ns/tnetstring-validate-range v 0 (u8-vec-len v) 100 4 10 0 (ns/tnetstring-work-new 4)))
+           ((oi !i64-vec) (ns/tnetstring-next-item-range v 0 (u8-vec-len v) 4 (ns/tnetstring-item-new 4)))
+           (v9 (str->u8 "4:3:ab],"))
+           ((mv9 !i64-vec) (ns/tnetstring-validate-range v9 0 (u8-vec-len v9) 100 4 10 0 (ns/tnetstring-work-new 4)))
+           ((oi9 !i64-vec) (ns/tnetstring-next-item-range v9 0 (u8-vec-len v9) 4 (ns/tnetstring-item-new 4))))
+      (progn
+        (check-rc-off "fill-v" mv -12 8)
+        (check-item-all "fill-i" oi 44 2 7 0 8 0 0 0 -1)
+        ;; M2 child overrun parity: both fail -12 at limit 6 (inside the item).
+        (check-rc-off "m2-v2" mv9 -12 6)
+        (check-item-all "m2-i2" oi9 -1 -1 -1 -1 -1 -12 -1 -1 6)))
+    ;; H4 classic full slots with poison (total payload in slot 5).
+    (let* (((m !i64-vec) (ns/netstring-validate-range (str->u8 "3:abc,") 0 6 100 100 (poison (ns/tnetstring-meta-new) 0 10 99999))))
+      (check-meta-all "h4-classic" m 6 1 3 2 5 3 0 0 0 -1))
+    (let* (((m !i64-vec) (ns/netstring-seq-validate-range (str->u8 "1:a,2:bc,0:,") 0 12 100 100 10 (poison (ns/tnetstring-meta-new) 0 10 -777))))
+      (check-meta-all "h4-seq" m 12 3 2 2 3 3 0 0 0 -1))
+    ;; H4 TNetstring full slots with poison (root 3/4/5, slot 9 = -1).
+    (let* (((m !i64-vec) (ns/tnetstring-validate-range (str->u8 "3:abc,") 0 6 100 4 10 0 (poison (ns/tnetstring-work-new 4) 0 10 99999))))
+      (check-meta-all "h4-t-scalar" m 6 1 0 2 5 44 0 0 0 -1))
+    (let* (((m !i64-vec) (ns/tnetstring-validate-range (str->u8 "12:3:abc,3:def,]") 0 16 100 4 10 0 (poison (ns/tnetstring-work-new 4) 0 10 -777))))
+      (check-meta-all "h4-t-list" m 16 3 1 3 15 93 0 1 0 -1))
+    (let* (((m !i64-vec) (ns/tnetstring-validate-range (str->u8 "12:3:key,3:val,}") 0 16 100 4 10 0 (poison (ns/tnetstring-work-new 4) 0 10 99999))))
+      (check-meta-all "h4-t-dict" m 16 3 1 3 15 125 1 0 0 -1))
+    0))
+
+;; ============================================================================
+;; 4c. Tag byte exactly at the slice end, and heapsort duplicate detection
+;; ============================================================================
+
+;; Validate the exact slice `[start, end)` of `s`, whose bytes past `end` are
+;; sentinels the validator must never read, and assert rc/off.
+(def- check-slice ((name str) (s str) (start i64) (end i64)
+                   (flags i64) (want-rc i64) (want-off i64)) -> i64
+  (let* ((v (str->u8 s))
+         ((m !i64-vec) (ns/tnetstring-validate-range v start end 1000 8 1000 flags (ns/tnetstring-work-new 8))))
+    (check-rc-off name m want-rc want-off)))
+
+;; Same slice through the item cursor, asserting every slot of the failure.
+(def- check-item-slice ((name str) (s str) (start i64) (end i64)
+                        (want-rc i64) (want-off i64)) -> i64
+  (let* ((v (str->u8 s))
+         ((o !i64-vec) (ns/tnetstring-next-item-range v start end 8 (poison (ns/tnetstring-item-new 8) 0 10 99999))))
+    (check-item-all name o -1 -1 -1 -1 -1 want-rc -1 -1 want-off)))
+
+;; A payload needs its tag byte inside the slice. Every case here ends the
+;; payload exactly at `end` (or at a container limit), with a tempting tag
+;; byte sitting just past it, and must refuse without reading that byte.
+(def- test-tag-at-end () -> i64
+  (progn
+    ;; The two exact repros: sliced tag past `end`, and a buffer that really ends.
+    (check-slice "end-sliced" "3:abc," 0 5 0 -3 5)
+    (check-item-slice "end-sliced-item" "3:abc," 0 5 -3 5)
+    (check-slice "end-exact" "3:abc" 0 5 0 -3 5)
+    (check-item-slice "end-exact-item" "3:abc" 0 5 -3 5)
+    ;; Every sentinel tag past `end` gives the same need-more answer, including
+    ;; tags that would change the verdict if they were read (`#` would be -10,
+    ;; `}` and `]` would open containers, `!` and `~` would be malformed).
+    (check-slice "end-hash" "3:abc#" 0 5 0 -3 5)
+    (check-slice "end-caret" "3:abc^" 0 5 0 -3 5)
+    (check-slice "end-bang" "3:abc!" 0 5 0 -3 5)
+    (check-slice "end-tilde" "3:abc~" 0 5 0 -3 5)
+    (check-slice "end-bracket" "3:abc]" 0 5 0 -3 5)
+    (check-slice "end-brace" "3:abc}" 0 5 0 -3 5)
+    (check-item-slice "end-hash-item" "3:abc#" 0 5 -3 5)
+    (check-item-slice "end-brace-item" "3:abc}" 0 5 -3 5)
+    ;; Empty and typed scalar payloads ending at `end`, plus a shifted slice.
+    (check-slice "end-empty" "0:," 0 2 0 -3 2)
+    (check-slice "end-empty-exact" "0:" 0 2 0 -3 2)
+    (check-slice "end-int" "1:0#" 0 3 0 -3 3)
+    (check-slice "end-bool" "4:true!" 0 6 0 -3 6)
+    (check-slice "end-null" "0:~" 0 2 0 -3 2)
+    (check-item-slice "end-empty-item" "0:," 0 2 -3 2)
+    (check-slice "end-shifted" "XX3:abc," 2 7 0 -3 7)
+    (check-item-slice "end-shifted-item" "XX3:abc," 2 7 -3 7)
+    ;; Control: the same bytes pass once the tag sits inside the slice, and a
+    ;; trailing-bytes flag does not excuse a missing tag.
+    (check-slice "end-control" "3:abc,EXTRA" 0 6 0 0 -1)
+    (check-slice "end-trail-flag" "3:abc," 0 5 2 -3 5)
+    (check-slice "end-strict-flag" "3:abc," 0 5 1 -3 5)
+    ;; Nested: root tag past `end` while the child is complete or cut short,
+    ;; the two given list slices, a dict, and two levels of list.
+    (check-slice "end-nested5" "5:3:abc]" 0 7 0 -3 7)
+    (check-slice "end-nested6" "6:3:abc,]" 0 7 0 -3 7)
+    (check-slice "end-nested-root" "6:3:abc,]" 0 8 0 -3 8)
+    (check-item-slice "end-nested-item" "6:3:abc,]" 0 8 -3 8)
+    (check-slice "end-nested-exact" "6:3:abc," 0 8 0 -3 8)
+    (check-slice "end-dict-root" "8:1:a,1:b,}" 0 10 0 -3 10)
+    (check-item-slice "end-dict-item" "8:1:a,1:b,}" 0 10 -3 10)
+    (check-slice "end-deep-root" "9:6:3:abc,]]" 0 11 0 -3 11)
+    (check-slice "end-deep-control" "9:6:3:abc,]]" 0 12 0 0 -1)
+    (check-slice "end-empty-list" "0:]" 0 2 0 -3 2)
+    (check-slice "end-empty-dict" "0:}" 0 2 0 -3 2)
+    ;; Child tag exactly at the container limit: strict fill (-12), because
+    ;; the byte there is the container's own tag and never the child's. This
+    ;; covers a first child, a later child, a dict key and a dict value.
+    (check-slice "limit-list" "5:3:abc]" 0 8 0 -12 7)
+    (check-slice "limit-dict-key" "5:3:abc}" 0 8 0 -12 7)
+    (check-slice "limit-list2" "9:1:a,3:abc]" 0 12 0 -12 11)
+    (check-slice "limit-dict-value" "9:1:a,3:abc}" 0 12 0 -12 11)
+    (check-item-slice "limit-list-item" "5:3:abc]" 0 8 -12 7)
+    ;; Classic framing keeps the same boundary in the validator, the sequence
+    ;; validator and the streaming cursor.
+    (check-rc-off "end-classic" (ns/netstring-validate-range (str->u8 "3:abc,") 0 5 100 100 (ns/tnetstring-meta-new)) -3 5)
+    (check-rc-off "end-classic-exact" (ns/netstring-validate-range (str->u8 "3:abc") 0 5 100 100 (ns/tnetstring-meta-new)) -3 5)
+    (check-rc-off "end-seq" (ns/netstring-seq-validate-range (str->u8 "1:a,3:abc,") 0 9 100 100 10 (ns/tnetstring-meta-new)) -3 9)
+    (let* (((o !i64-vec) (ns/netstring-next-range (str->u8 "3:abc,") 0 5 100 (ns/tnetstring-scan-new))))
+      (progn
+        (check-eq "end-scan-rc" (i64-vec-ref o 3) -3)
+        (check-eq "end-scan-ps" (i64-vec-ref o 0) -1)))
+    0))
+
+;; Assert the validator and the item cursor agree exactly on a failing
+;; slice, including every cursor slot, so boundary pins cannot drift apart.
+(def- check-both ((name str) (s str) (start i64) (end i64)
+                  (want-rc i64) (want-off i64)) -> i64
+  (progn
+    (check-slice (cat name "-v") s start end 0 want-rc want-off)
+    (check-item-slice (cat name "-i") s start end want-rc want-off)
+    0))
+
+;; A child's length prefix stops at its container's limit. Digits cut by the
+;; limit give -12 there, never a -6 from reading the container tag, and
+;; tempting digits, colons and payloads past the limit change nothing.
+(def- test-child-prefix-limit () -> i64
+  (progn
+    ;; Digits running right up to the limit, in a list and in a dict, alone
+    ;; and with `:ab,` sitting past the tag where a scanner that used the
+    ;; outer end would have wandered.
+    (check-both "cut-list" "2:12]" 0 5 -12 4)
+    (check-both "cut-list-sentinel" "2:12]:ab," 0 9 -12 4)
+    (check-both "cut-list-sliced" "2:12]:ab," 0 5 -12 4)
+    (check-both "cut-dict" "2:12}" 0 5 -12 4)
+    (check-both "cut-dict-sentinel" "2:12}:ab," 0 9 -12 4)
+    (check-both "cut-one-digit" "1:1]" 0 4 -12 3)
+    (check-both "cut-three-digits" "3:123]" 0 6 -12 5)
+    ;; A lone zero needs its colon, so the zero at the last container byte is
+    ;; cut too, whether it opens the container or follows a good child.
+    (check-both "cut-zero" "1:0]" 0 4 -12 3)
+    (check-both "cut-zero-later" "5:1:a,0]:~" 0 10 -12 7)
+    ;; Later children get the same bound: a second list element and a dict
+    ;; value both fail at the limit, not at the sentinel colon past it.
+    (check-both "cut-later-list" "6:1:a,12]:ab," 0 13 -12 8)
+    (check-both "cut-dict-value" "6:1:a,12}:ab," 0 13 -12 8)
+    ;; Nested containers are the sharp case, because a valid sibling with
+    ;; digits and a colon waits right past the inner tag. The inner child's
+    ;; digits still end at the inner limit.
+    (check-both "cut-nested-sibling" "9:2:12]1:a,]" 0 12 -12 6)
+    (check-both "cut-nested-dict" "8:1:a,2:12}]" 0 12 -12 10)
+    ;; The same wire shifted inside a larger buffer keeps absolute offsets.
+    (check-both "cut-shifted" "XXXX2:12]:ab," 4 13 -12 8)
+    ;; Eighteen digits that have not overflowed yet are cut at the limit,
+    ;; even though the byte past the tag is the digit that would overflow.
+    (check-both "cut-near-overflow" "18:115292150460684697]6:a," 0 26 -12 21)
+    ;; Faults whose byte sits inside the prefix keep their own code and
+    ;; offset: only a prefix that needs the byte at the limit becomes -12.
+    (check-both "cut-empty-len" "1::]" 0 4 -4 2)
+    (check-both "cut-leading-zero" "3:01:]" 0 6 -5 2)
+    (check-both "cut-bad-digit" "3:12x]" 0 6 -6 4)
+    (check-both "cut-zero-bad" "2:0x]" 0 5 -6 3)
+    (check-both "cut-overflow" "19:1152921504606846976]" 0 23 -7 21)
+    ;; A colon just inside the limit leaves no room for a payload or a tag,
+    ;; for a zero length and a nonzero length alike.
+    (check-both "cut-colon-zero" "2:0:]" 0 5 -12 4)
+    (check-both "cut-colon-one" "2:1:]" 0 5 -12 4)
+    ;; Controls: at the root those same digits really are truncated, and a
+    ;; container that does hold the whole child validates cleanly.
+    (check-both "cut-root-trunc" "12" 0 2 -3 2)
+    (check-both "cut-root-zero" "0" 0 1 -3 1)
+    (check-slice "cut-control" "4:1:a,]" 0 7 0 0 -1)
+    (check-slice "cut-control-dict" "7:1:a,0:~}" 0 10 0 0 -1)
+    ;; A duplicate key read before the cut still wins under the strict flag,
+    ;; because the cut goes through the same pending-duplicate sweep.
+    (check-slice "cut-dup-first" "13:1:a,0:~1:a,12}" 0 17 1 -17 10)
+    (check-slice "cut-dup-lenient" "13:1:a,0:~1:a,12}" 0 17 0 -12 16)
+    0))
+
+;; Boolean offsets name the first bad byte at every length. A proper prefix
+;; ends mid-token at `pend`, a complete word refuses its first extra byte,
+;; and a wrong length never hides a mismatch that came earlier.
+(def- test-bool-offsets () -> i64
+  (progn
+    ;; Length 0 and 1: empty and lone word starts end mid-token, while any
+    ;; other first byte fails where it sits.
+    (check-both "b0" "0:!" 0 3 -10 2)
+    (check-both "b1-t" "1:t!" 0 4 -10 3)
+    (check-both "b1-f" "1:f!" 0 4 -10 3)
+    (check-both "b1-x" "1:x!" 0 4 -10 2)
+    (check-both "b1-cap" "1:T!" 0 4 -10 2)
+    (check-both "b1-digit" "1:1!" 0 4 -10 2)
+    ;; Length 2 and 3: prefixes give `pend`, mismatches give their byte.
+    (check-both "b2-tr" "2:tr!" 0 5 -10 4)
+    (check-both "b2-fa" "2:fa!" 0 5 -10 4)
+    (check-both "b2-tx" "2:tx!" 0 5 -10 3)
+    (check-both "b2-fx" "2:fx!" 0 5 -10 3)
+    (check-both "b2-xx" "2:xx!" 0 5 -10 2)
+    (check-both "b3-tru" "3:tru!" 0 6 -10 5)
+    (check-both "b3-fal" "3:fal!" 0 6 -10 5)
+    (check-both "b3-trx" "3:trx!" 0 6 -10 4)
+    (check-both "b3-fax" "3:fax!" 0 6 -10 4)
+    (check-both "b3-xru" "3:xru!" 0 6 -10 2)
+    ;; Length 4 and 5: every mismatching position of both words, including
+    ;; the shapes a length-first check used to blame on the first byte.
+    (check-both "b4-cap" "4:TRUE!" 0 7 -10 2)
+    (check-both "b4-t1" "4:txue!" 0 7 -10 3)
+    (check-both "b4-t2" "4:trxe!" 0 7 -10 4)
+    (check-both "b4-t3" "4:trux!" 0 7 -10 5)
+    (check-both "b4-fals" "4:fals!" 0 7 -10 6)
+    (check-both "b4-falx" "4:falx!" 0 7 -10 5)
+    (check-both "b4-faxse" "4:faxs!" 0 7 -10 4)
+    (check-both "b5-cap" "5:FALSE!" 0 8 -10 2)
+    (check-both "b5-f1" "5:fxlse!" 0 8 -10 3)
+    (check-both "b5-f2" "5:faxse!" 0 8 -10 4)
+    (check-both "b5-f3" "5:falxe!" 0 8 -10 5)
+    (check-both "b5-f4" "5:falsx!" 0 8 -10 6)
+    (check-both "b5-truex" "5:truex!" 0 8 -10 6)
+    ;; Length 6 and beyond: the first extra byte fails, not the payload end,
+    ;; and an earlier mismatch still beats the extra bytes behind it.
+    (check-both "b6-trueee" "6:trueee!" 0 9 -10 6)
+    (check-both "b6-truebang" "6:true!!!" 0 9 -10 6)
+    (check-both "b6-falsex" "6:falsex!" 0 9 -10 7)
+    (check-both "b6-trxe" "6:trxeee!" 0 9 -10 4)
+    (check-both "b6-falsx" "6:falsxx!" 0 9 -10 6)
+    (check-both "b6-x" "6:xxxxxx!" 0 9 -10 2)
+    (check-both "b7-falsexx" "7:falsexx!" 0 10 -10 7)
+    (check-both "b7-true" "7:truexxx!" 0 10 -10 6)
+    ;; Containers and shifted slices keep the same absolute offset.
+    (check-both "b-in-list" "9:6:trueee!]" 0 12 -10 8)
+    (check-both "b-in-dict" "13:1:a,6:trueee!}" 0 17 -10 13)
+    (check-both "b-shifted" "XXX6:trueee!" 3 12 -10 9)
+    ;; Controls: the two real words still pass, alone and in a container.
+    (check-slice "b-true-ok" "4:true!" 0 7 0 0 -1)
+    (check-slice "b-false-ok" "5:false!" 0 8 0 0 -1)
+    (check-slice "b-list-ok" "15:4:true!5:false!]" 0 19 0 0 -1)
+    0))
+
+;; Heapsort duplicate detection: chosen collisions, segment ownership across
+;; nesting, earliest-repeat offsets, first failure against later errors, the
+;; exact tail capacity, and 64,000 colliding keys with and without a repeat.
+(def- test-heapsort-dups () -> i64
+  (progn
+    ;; `aa` and `b@` collide under DJB (`33*97+97 = 33*98+64`) yet differ, so
+    ;; both pass together while a real repeat of either one fails.
+    (check-t-err "collide-pair-ok" "16:2:aa,0:~2:b@,0:~}" 0 1000 4 100 1 0 -1)
+    (check-t-err "collide-pair-dup" "24:2:aa,0:~2:b@,0:~2:b@,0:~}" 0 1000 4 100 1 -17 19)
+    ;; Length orders first: prefixes of one another stay distinct, long common
+    ;; prefixes differing in the last byte stay distinct.
+    (check-t-err "dup-prefix-ok" "27:3:abc,0:~4:abcd,0:~2:ab,0:~}" 0 1000 4 100 1 0 -1)
+    (check-t-err "dup-prefix-dup" "20:4:abcd,0:~4:abce,0:~}" 0 1000 4 100 1 0 -1)
+    (check-t-err "dup-long" "20:4:abcd,0:~4:abcd,0:~}" 0 1000 4 100 1 -17 13)
+    ;; Mixed lengths must travel with their starts through every swap, and a
+    ;; 9-byte repeat pins the header width used to recover the item offset.
+    (check-t-err "dup-9byte" "37:9:123456789,0:~1:a,0:~9:123456789,0:~}" 0 1000 4 100 1 -17 25)
+    (check-t-err "dup-mixed1" "58:8:bbbbbbbb,0:~1:a,0:~6:cccccc,0:~2:bb,0:~4:dddd,0:~1:a,0:~}" 0 1000 4 100 1 -17 54)
+    (check-t-err "dup-mixed2" "64:1:a,0:~8:bbbbbbbb,0:~2:cc,0:~6:dddddd,0:~3:eee,0:~8:bbbbbbbb,0:~}" 0 1000 4 100 1 -17 53)
+    (check-t-err "dup-mixed3" "54:6:zzzzzz,0:~2:yy,0:~1:x,0:~4:wwww,0:~3:vvv,0:~2:yy,0:~}" 0 1000 4 100 1 -17 49)
+    (check-t-err "dup-mixed4" "68:10:1234567890,0:~9:aaaaaaaaa,0:~8:bbbbbbbb,0:~1:c,0:~9:aaaaaaaaa,0:~}" 0 1000 4 100 1 -17 56)
+    (check-t-err "dup-mixed-ok" "58:8:bbbbbbbb,0:~1:a,0:~6:cccccc,0:~2:bb,0:~4:dddd,0:~1:z,0:~}" 0 1000 4 100 1 0 -1)
+    ;; Two repeats: the earliest repeated key wins whichever way they sort.
+    (check-t-err "dup-earliest-ba" "28:1:b,0:~1:a,0:~1:b,0:~1:a,0:~}" 0 1000 4 100 1 -17 17)
+    (check-t-err "dup-earliest-ab" "28:1:a,0:~1:b,0:~1:a,0:~1:b,0:~}" 0 1000 4 100 1 -17 17)
+    ;; A repeat read first beats a later malformed value, odd parity, a child
+    ;; overrun and the item budget, exactly as an inline check would report it.
+    (check-t-err "dup-before-bad" "15:1:a,0:~1:a,1:x#}" 0 1000 4 100 1 -17 10)
+    (check-t-err "dup-before-odd" "11:1:a,0:~1:a,}" 0 1000 4 100 1 -17 10)
+    (check-t-err "dup-before-overrun" "18:1:a,0:~1:a,0:~5:ab}" 0 1000 4 100 1 -17 10)
+    (check-t-err "dup-before-tag" "15:1:a,0:~1:a,1:xX}" 0 1000 4 100 1 -17 10)
+    (check-t-err "dup-before-budget" "14:1:a,0:~1:a,0:~}" 0 1000 4 3 1 -17 10)
+    ;; Without the repeat, each of those later errors still speaks for itself.
+    (check-t-err "bad-alone" "15:1:a,0:~1:b,1:x#}" 0 1000 4 100 1 -10 16)
+    (check-t-err "odd-alone" "11:1:a,0:~1:b,}" 0 1000 4 100 1 -16 14)
+    ;; Segments: a parent repeat around a nested dict, an earlier parent
+    ;; repeat beating a nested one, and a nested repeat on its own.
+    (check-t-err "dup-parent-around" "21:1:a,7:1:k,0:~}1:a,0:~}" 0 1000 4 100 1 -17 17)
+    (check-t-err "dup-parent-first" "29:1:a,0:~1:a,14:1:k,0:~1:k,0:~}}" 0 1000 4 100 1 -17 10)
+    (check-t-err "dup-nested-only" "29:1:a,0:~1:b,14:1:k,0:~1:k,0:~}}" 0 1000 4 100 1 -17 24)
+    ;; An error inside a nested dict still sees disjoint segments: the parent
+    ;; key `a` and the nested key `a` are open together yet never duplicates.
+    (check-t-err "dup-open-segments" "23:1:a,15:1:a,0:~1:b,1:x#}}" 0 1000 4 100 1 -10 23)
+    ;; A forged allocated depth leaves no room for pairs, so keys refuse (-15).
+    (check-rc-off "cap-forged" (ns/tnetstring-validate-range (str->u8 "7:1:a,0:~}") 0 10 100 64 100 1 (i64-vec-set (i64-vec-make 2315 -1) 10 1000)) -15 2)
+    (check-t-err "dup-deep-ok" "21:1:a,7:1:a,0:~}1:b,0:~}" 0 1000 4 100 1 0 -1)
+    ;; Reused buffer: stale pairs from a large dict never leak into the next call.
+    (let* (((w !i64-vec) (ns/tnetstring-validate-range (str->u8 "28:1:a,0:~1:b,0:~1:c,0:~1:d,0:~}") 0 32 1000 4 100 1 (ns/tnetstring-work-new 4)))
+           ((w !i64-vec) (ns/tnetstring-validate-range (str->u8 "7:1:a,0:~}") 0 10 1000 4 100 1 w)))
+      (check-rc-off "dup-reuse" w 0 -1))
+    0))
+
+;; DJB hash of `n` bytes at `pos`, reduced modulo a prime at each step so
+;; the value stays a fixnum. Equal hashes stay equal under that reduction.
+(def- djb-hash ((buf &u8-vec) (pos i64) (n i64) (h i64)) -> i64
+  (if (fx<= n 0)
+    h
+    (djb-hash buf (fx+ pos 1) (fx- n 1) (fxmod (fx+ (fx* h 33) (u8-vec-ref buf pos)) 1000003))))
+
+;; Count colliding-fixture keys, from entry `k` on, whose DJB hash differs
+;; from `want`. Entries are 19 bytes with the 12-byte key three bytes in.
+(def- collide-hash-misses ((buf &u8-vec) (pos i64) (k i64) (want i64) (bad i64)) -> i64
+  (if (fx<= k 0)
+    bad
+    (collide-hash-misses buf (fx+ pos 19) (fx- k 1) want
+                         (if (fx= (djb-hash buf (fx+ pos 3) 12 5381) want) bad (fx+ bad 1)))))
+
+;; Capacity and scale: 1024 open keys exactly, 1025 refused, two sequential
+;; 1024-key dicts sharing every key, then 64,000 colliding keys both ways.
+(def- test-heapsort-scale () -> i64
+  (let* ((d1024 (build-dict-distinct 1024))
+         (d1025 (build-dict-distinct 1025))
+         (pair (wrap-list (concat3 d1024 d1024 (str->u8 ""))))
+         ((m1024 !i64-vec) (ns/tnetstring-validate-range d1024 0 (u8-vec-len d1024) 100000 4 10000 1 (ns/tnetstring-work-new 4)))
+         ((m1025 !i64-vec) (ns/tnetstring-validate-range d1025 0 (u8-vec-len d1025) 100000 4 10000 1 (ns/tnetstring-work-new 4)))
+         ((mpair !i64-vec) (ns/tnetstring-validate-range pair 0 (u8-vec-len pair) 100000 4 10000 1 (ns/tnetstring-work-new 4)))
+         (c64k (build-dict-colliding 64000 0))
+         (c64d (build-dict-colliding 64000 1))
+         ((mc !i64-vec) (ns/tnetstring-validate-range c64k 0 (u8-vec-len c64k) 2000000 4 200000 1 (ns/tnetstring-work-new-items 4 200000)))
+         ((md !i64-vec) (ns/tnetstring-validate-range c64d 0 (u8-vec-len c64d) 2000000 4 200000 1 (ns/tnetstring-work-new-items 4 200000)))
+         ;; The same colliding dict in a default buffer refuses at key 1025.
+         ((ms !i64-vec) (ns/tnetstring-validate-range c64k 0 (u8-vec-len c64k) 2000000 4 200000 1 (ns/tnetstring-work-new 4))))
+    (progn
+      (check-rc-off "cap-1024" m1024 0 -1)
+      (check-eq "cap-1024-items" (ns/tnetstring-meta-items m1024) 2049)
+      (check-rc-off "cap-1025" m1025 -15 13318)
+      (check-rc-off "cap-pair" mpair 0 -1)
+      (check-eq "cap-pair-dicts" (ns/tnetstring-meta-dicts mpair) 2)
+      (check-eq "cap-pair-items" (ns/tnetstring-meta-items mpair) 4099)
+      ;; 64,000 equal-length keys, one DJB hash, 1.2 MB of wire. A hash table
+      ;; probed every bucket here; heapsort does its usual `N log N` work.
+      (check-eq "collide64k-len" (u8-vec-len c64k) 1216009)
+      ;; The fixture really does collide: every one of the 64,000 keys has
+      ;; the first key's DJB hash, so no salt could have spread them out.
+      (check-eq "collide64k-one-hash" (collide-hash-misses c64k 8 64000 (djb-hash c64k 11 12 5381) 0) 0)
+      (check-rc-off "collide64k" mc 0 -1)
+      (check-eq "collide64k-items" (ns/tnetstring-meta-items mc) 128001)
+      (check-eq "collide64k-dicts" (ns/tnetstring-meta-dicts mc) 1)
+      (check-rc-off "collide64k-dup" md -17 1215989)
+      (check-rc-off "collide64k-small" ms -15 19464)
+      0)))
+
+;; ============================================================================
+;; 5. Encoders, messages, reuse, scale correctness and probe entries
+;; ============================================================================
+(def- test-encoders () -> i64
+  (let* ((src (str->u8 "hello"))
+         ((b1 !u8-vec) (ns/tnetstring-encode-bytes-into (u8-vec-make 10 170) 2 src 0 5))
+         ((i1 !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 10 170) 1 0))
+         ((i2 !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 30 170) 0 -9223372036854775808))
+         ((i3 !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 30 170) 0 9223372036854775807))
+         ((t1 !u8-vec) (ns/tnetstring-encode-bool-into (u8-vec-make 10 170) 1 t))
+         ((f1 !u8-vec) (ns/tnetstring-encode-bool-into (u8-vec-make 10 170) 0 nil))
+         ((n1 !u8-vec) (ns/tnetstring-encode-null-into (u8-vec-make 5 170) 1)))
+    (progn
+      (check-true "enc-b-lead" (all-byte? b1 0 2 170))
+      (check-true "enc-b-mid" (slice-eq? b1 2 (str->u8 "5:hello,") 0 8))
+      (check-true "enc-i0" (slice-eq? i1 1 (str->u8 "1:0#") 0 4))
+      (check-true "enc-imin" (slice-eq? i2 0 (str->u8 "20:-9223372036854775808#") 0 24))
+      (check-true "enc-imax" (slice-eq? i3 0 (str->u8 "19:9223372036854775807#") 0 23))
+      (check-true "enc-true" (slice-eq? t1 1 (str->u8 "4:true!") 0 7))
+      (check-true "enc-false" (slice-eq? f1 0 (str->u8 "5:false!") 0 8))
+      (check-true "enc-null" (slice-eq? n1 1 (str->u8 "0:~") 0 3))
+      ;; Untouched on short buffer.
+      (let (((short !u8-vec) (ns/tnetstring-encode-bool-into (u8-vec-make 6 170) 0 t)))
+        (check-true "enc-short" (all-byte? short 0 6 170)))
+      ;; Round-trip each encode through validator.
+      (progn
+        (check-rc-off "rt-b" (ns/tnetstring-validate-range b1 2 10 100 4 10 0 (ns/tnetstring-work-new 4)) 0 -1)
+        (check-rc-off "rt-i" (ns/tnetstring-validate-range i1 1 5 100 4 10 0 (ns/tnetstring-work-new 4)) 0 -1)
+        (check-rc-off "rt-t" (ns/tnetstring-validate-range t1 1 8 100 4 10 0 (ns/tnetstring-work-new 4)) 0 -1)
+        (check-rc-off "rt-n" (ns/tnetstring-validate-range n1 1 4 100 4 10 0 (ns/tnetstring-work-new 4)) 0 -1))
+      ;; Error messages for every code.
+      (check-str "msg-0" (ns/tnetstring-err-msg 0) "ok")
+      (check-str "msg-1" (ns/tnetstring-err-msg -1) "bad span, budgets, flags, or short work buffer")
+      (check-str "msg-unk" (ns/tnetstring-err-msg -99) "unknown tnetstring_checked error")
+      0)))
+
+;; ============================================================================
+;; 5b. Branch pins for every validator, cursor and emitter path
+;; ============================================================================
+
+;; Validate `payload` framed with `tag`, built by the bytes encoder so the
+;; declared length can never drift from the payload in these tables.
+(def- check-typed ((name str) (payload str) (tag i64) (rc i64) (off i64)) -> i64
+  (let* ((src (str->u8 payload))
+         (n (u8-vec-len src))
+         ((wire !u8-vec) (ns/netstring-encode-into (u8-vec-make (ns/tnetstring-netstring-wire-size n) 0) 0 src 0 n))
+         ((wire !u8-vec) (u8-vec-set wire (fx- (u8-vec-len wire) 1) tag))
+         ((m !i64-vec) (ns/tnetstring-validate-range wire 0 (u8-vec-len wire) 1000 4 100 0 (ns/tnetstring-work-new 4))))
+    (check-rc-off name m rc off)))
+
+;; Scalar grammar branches: each integer, float, boolean and null refusal.
+(def- test-scalar-branches () -> i64
+  (progn
+    (check-typed "i-dash" "-" 35 -10 3)
+    (check-typed "i-dashx" "-x" 35 -10 3)
+    (check-typed "i-x" "1x" 35 -10 3)
+    (check-typed "i-00" "00" 35 -10 3)
+    (check-typed "i-0x" "0x" 35 -10 3)
+    (check-typed "i-neg01" "-01" 35 -10 3)
+    (check-typed "i-12x" "12x" 35 -10 4)
+    (check-typed "i-space" " 1" 35 -10 2)
+    (check-typed "f-0" "0" 94 0 -1)
+    (check-typed "f-neg0" "-0" 94 0 -1)
+    (check-typed "f-0e1" "0e1" 94 0 -1)
+    (check-typed "f-cap" "1E+5" 94 0 -1)
+    (check-typed "f-full" "-0.5e-2" 94 0 -1)
+    (check-typed "f-e" "1e" 94 -10 4)
+    (check-typed "f-eplus" "1e+" 94 -10 5)
+    (check-typed "f-eplusx" "1e+x" 94 -10 5)
+    (check-typed "f-ex" "1ex" 94 -10 4)
+    (check-typed "f-frace" "1.5e" 94 -10 6)
+    (check-typed "f-fraceminus" "1.5e-" 94 -10 7)
+    (check-typed "f-fracex" "1.5ex" 94 -10 6)
+    (check-typed "f-dash" "-" 94 -10 3)
+    (check-typed "f-dashdot" "-.5" 94 -10 3)
+    (check-typed "f-dot5" ".5" 94 -10 2)
+    (check-typed "f-fracx" "1.5x" 94 -10 5)
+    (check-typed "f-expx" "1e5x" 94 -10 5)
+    (check-typed "f-00" "00.5" 94 -10 3)
+    (check-typed "f-2dot" "1..5" 94 -10 4)
+    (check-typed "f-edot" "1e5.5" 94 -10 5)
+    (check-typed "b-t0" "xrue" 33 -10 2)
+    (check-typed "b-t1" "txue" 33 -10 3)
+    (check-typed "b-t2" "trxe" 33 -10 4)
+    (check-typed "b-t3" "trux" 33 -10 5)
+    (check-typed "b-f0" "xalse" 33 -10 2)
+    (check-typed "b-f1" "fxlse" 33 -10 3)
+    (check-typed "b-f2" "faxse" 33 -10 4)
+    (check-typed "b-f3" "falxe" 33 -10 5)
+    (check-typed "b-f4" "falsx" 33 -10 6)
+    (check-typed "b-empty" "" 33 -10 2)
+    (check-typed "n-x" "x" 126 -10 2)
+    (check-typed "n-xy" "xy" 126 -10 2)
+    ;; Length prefix branches, seen through the classic validator.
+    (check-c-err "c-trailing1" "1:a,X" 0 100 100 -12 4)
+    (check-typed "f-frac-cap" "1.5E3" 94 0 -1)
+    (check-c-err "len-0x" "0x," 0 100 100 -6 1)
+    (check-c-err "len-1x" "1x:a," 0 100 100 -6 1)
+    (check-c-err "len-1" "1" 0 100 100 -3 1)
+    (check-c-err "len-0" "0" 0 100 100 -3 1)
+    (check-c-err "len-space" " 1:a," 0 100 100 -6 0)
+    (check-c-err "len-colon2" "1::," 0 100 100 0 -1)
+    0))
+
+;; Argument, buffer and budget branches plus constructor and accessor edges.
+(def- test-arg-branches () -> i64
+  (let* ((v (str->u8 "3:abc,"))
+         ((short !i64-vec) (ns/tnetstring-validate-range v 0 6 100 4 10 0 (poison (i64-vec-make 10 0) 0 10 99999)))
+         ((cshort !i64-vec) (ns/netstring-validate-range v 0 6 100 100 (poison (i64-vec-make 9 0) 0 9 99999)))
+         ((ishort !i64-vec) (ns/tnetstring-next-item-range v 0 6 4 (poison (i64-vec-make 10 0) 0 10 99999)))
+         ((sshort !i64-vec) (ns/netstring-next-range v 0 6 100 (poison (i64-vec-make 3 0) 0 3 99999))))
+    (progn
+      (check-t-err "t-empty" "" 0 100 4 10 0 -3 0)
+      (check-t-err "t-empty-shifted" "" 5 100 4 10 0 -3 5)
+      ;; Errors overwrite every meta slot, and consumed counts from `start`.
+      (let* (((m !i64-vec) (ns/tnetstring-validate-range (str->u8 "1:aX") 0 4 100 4 10 0 (poison (ns/tnetstring-work-new 4) 0 10 99999)))
+             ((n !i64-vec) (ns/tnetstring-validate-range (prefixed "3:abc," 5) 5 11 100 4 10 0 (poison (ns/tnetstring-work-new 4) 0 10 99999))))
+        (progn
+          (check-meta-all "t-error-slots" m -1 -1 -1 -1 -1 -1 -1 -1 -9 3)
+          (check-meta-all "t-shifted-slots" n 6 1 0 7 10 44 0 0 0 -1)))
+      (check-eq "short-work-0" (i64-vec-ref short 0) -1)
+      (check-eq "short-work-9" (i64-vec-ref short 9) -1)
+      (check-eq "short-meta-8" (i64-vec-ref cshort 8) -1)
+      (check-eq "short-item-5" (i64-vec-ref ishort 5) -1)
+      (check-eq "short-scan-2" (i64-vec-ref sshort 2) -1)
+      (check-eq "wl-items-1024" (ns/tnetstring-work-len-items 0 1024) 2059)
+      (check-eq "wl-items-1025" (ns/tnetstring-work-len-items 0 1025) 4107)
+      (check-eq "wl-items-big" (ns/tnetstring-work-len-items 4 8000000) 16777243)
+      (check-eq "wl-items-over" (ns/tnetstring-work-len-items 4 16777216) -1)
+      (check-eq "wl-items-over2" (ns/tnetstring-work-len-items 4 16777217) -1)
+      (check-eq "wl-items-depth65" (ns/tnetstring-work-len-items 65 10) -1)
+      (check-eq "wl-items-depthneg" (ns/tnetstring-work-len-items -1 10) -1)
+      (check-eq "work-refused" (i64-vec-len (ns/tnetstring-work-new 65)) 10)
+      (check-eq "item-refused" (i64-vec-len (ns/tnetstring-item-new -1)) 10)
+      (check-eq "items-refused" (i64-vec-len (ns/tnetstring-work-new-items 4 -1)) 10)
+      (check-eq "item-items-refused" (i64-vec-len (ns/tnetstring-item-new-items 65 10)) 10)
+      (check-eq "acc-short-rc" (ns/tnetstring-meta-rc (i64-vec-make 9 0)) -1)
+      (check-eq "acc-short-off" (ns/tnetstring-meta-err-offset (i64-vec-make 9 0)) -1)
+      (check-eq "acc-short-cons" (ns/tnetstring-meta-consumed (i64-vec-make 9 0)) -1)
+      ;; Every error code round-trips through the raw-guarded accessor.
+      (let* (((m !i64-vec) (i64-vec-make 10 -1))
+             ((m !i64-vec) (i64-vec-set m 8 -17))
+             ((m !i64-vec) (i64-vec-set m 9 12345)))
+        (progn
+          (check-eq "acc-rc17" (ns/tnetstring-meta-rc m) -17)
+          (check-eq "acc-off" (ns/tnetstring-meta-err-offset m) 12345)))
+      (check-eq "acc-rc18" (ns/tnetstring-meta-rc (i64-vec-set (i64-vec-make 10 -1) 8 -18)) -1)
+      (check-eq "acc-rc1" (ns/tnetstring-meta-rc (i64-vec-set (i64-vec-make 10 -1) 8 1)) -1)
+      ;; Bad flags, budgets and allocated depth all fail closed with -1.
+      (check-t-err "flags4" "3:abc," 0 100 4 10 4 -1 -1)
+      (check-t-err "flagsneg" "3:abc," 0 100 4 10 -1 -1 -1)
+      (check-t-err "maxitems-neg" "3:abc," 0 100 4 -1 0 -1 -1)
+      (check-t-err "maxlen-neg" "3:abc," 0 -1 4 10 0 -1 -1)
+      (check-rc-off "alloc-depth" (ns/tnetstring-validate-range v 0 6 100 4 10 0 (i64-vec-set (ns/tnetstring-work-new 8) 10 2)) -1 -1)
+      (check-rc-off "depth65" (ns/tnetstring-validate-range v 0 6 100 65 10 0 (ns/tnetstring-work-new 64)) -1 -1)
+      (check-c-err "c-maxlen-neg" "3:abc," 0 -1 100 -1 -1)
+      (check-c-err "c-maxp-neg" "3:abc," 0 100 -1 -1 -1)
+      (check-c-err "c-maxp-exact" "3:abc," 0 6 3 0 -1)
+      (check-rc-off "seq-neg" (ns/netstring-seq-validate-range v 0 6 100 100 -1 (ns/tnetstring-meta-new)) -1 -1)
+      (check-rc-off "seq-empty" (ns/netstring-seq-validate-range v 0 0 100 100 10 (ns/tnetstring-meta-new)) -3 0)
+      (check-rc-off "seq-maxlen" (ns/netstring-seq-validate-range v 0 6 5 100 10 (ns/tnetstring-meta-new)) -2 5)
+      (check-rc-off "seq-exact-frames" (ns/netstring-seq-validate-range (str->u8 "1:a,1:b,") 0 8 100 100 2 (ns/tnetstring-meta-new)) 0 -1)
+      (check-rc-off "seq-bad2" (ns/netstring-seq-validate-range (str->u8 "1:a,01:b,") 0 9 100 100 10 (ns/tnetstring-meta-new)) -5 4)
+      (check-rc-off "seq-0frames" (ns/netstring-seq-validate-range v 0 6 100 100 0 (ns/tnetstring-meta-new)) -13 0)
+      ;; Exact budgets pass: items, depth and length at their caps.
+      (check-t-err "items-exact" "12:3:abc,3:def,]" 0 16 1 3 0 0 -1)
+      (check-t-err "items-over1" "12:3:abc,3:def,]" 0 16 1 2 0 -15 9)
+      (check-t-err "depth-exact" "9:6:3:abc,]]" 0 100 2 10 0 0 -1)
+      (check-t-err "depth-over1" "9:6:3:abc,]]" 0 100 1 10 0 -14 2)
+      0)))
+
+;; Cursor and emitter branches, nested counts, and every error message.
+(def- test-cursor-emitter-branches () -> i64
+  (progn
+    ;; Nested counts in every meta slot, then the same wire as one item.
+    (let* ((v (str->u8 "20:7:1:k,0:~}7:1:k,0:~}]"))
+           ((m !i64-vec) (ns/tnetstring-validate-range v 0 24 100 4 100 1 (poison (ns/tnetstring-work-new 4) 0 10 99999)))
+           ((o !i64-vec) (ns/tnetstring-next-item-range v 0 24 4 (poison (ns/tnetstring-item-new 4) 0 10 99999))))
+      (progn
+        (check-meta-all "nested-meta" m 24 7 2 3 23 93 2 1 0 -1)
+        (check-item-all "nested-item" o 93 3 23 0 24 0 2 1 -1)))
+    ;; Cursor refusals keep the validator's code and offset in every slot.
+    (check-item-slice "cur-empty" "3:abc," 6 6 -3 6)
+    (check-item-slice "cur-badspan" "3:abc," 0 99 -1 -1)
+    (check-item-slice "cur-badtag" "1:aX" 0 4 -9 3)
+    (check-item-slice "cur-scalar" "2:01#" 0 5 -10 3)
+    (check-item-slice "cur-len" "01:a," 0 5 -5 0)
+    (check-item-slice "cur-overrun" "4:3:ab]," 0 8 -12 6)
+    (let* (((o !i64-vec) (ns/tnetstring-next-item-range (str->u8 "9:6:3:abc,]]") 0 12 1 (ns/tnetstring-item-new 4))))
+      (check-item-all "cur-depth" o -1 -1 -1 -1 -1 -14 -1 -1 2))
+    ;; Each scalar tag through the cursor with exact spans.
+    (let* (((a !i64-vec) (ns/tnetstring-next-item-range (str->u8 "2:-5#") 0 5 4 (ns/tnetstring-item-new 4)))
+           ((b !i64-vec) (ns/tnetstring-next-item-range (str->u8 "3:1.5^") 0 6 4 (ns/tnetstring-item-new 4)))
+           ((c !i64-vec) (ns/tnetstring-next-item-range (str->u8 "XX0:~") 2 5 4 (ns/tnetstring-item-new 4)))
+           ((d !i64-vec) (ns/netstring-next-range (str->u8 "01:a,") 0 5 100 (ns/tnetstring-scan-new)))
+           ((e !i64-vec) (ns/netstring-next-range (str->u8 "5:hello,") 0 8 4 (ns/tnetstring-scan-new)))
+           ((f !i64-vec) (ns/netstring-next-range (str->u8 "5:hello,") 8 8 100 (ns/tnetstring-scan-new)))
+           ((g !i64-vec) (ns/netstring-next-range (str->u8 "5:hello,") 0 99 100 (ns/tnetstring-scan-new))))
+      (progn
+        (check-item-all "cur-int" a 35 2 4 0 5 0 0 0 -1)
+        (check-item-all "cur-float" b 94 2 5 0 6 0 0 0 -1)
+        (check-item-all "cur-null" c 126 4 4 2 5 0 0 0 -1)
+        (check-eq "scan-len-rc" (i64-vec-ref d 3) -5)
+        (check-eq "scan-budget-rc" (i64-vec-ref e 3) -8)
+        (check-eq "scan-empty-rc" (i64-vec-ref f 3) -3)
+        (check-eq "scan-span-rc" (i64-vec-ref g 3) -1)))
+    ;; Emitters: sign and digit counts, exact fits, and untouched refusals.
+    (let* (((a !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 8 170) 0 -1))
+           ((b !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 8 170) 0 10))
+           ((c !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 8 170) 0 -10))
+           ((d !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 30 170) 0 9223372036854775808))
+           ((e !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 30 170) 0 -9223372036854775809))
+           ((f !u8-vec) (ns/tnetstring-encode-i64-into (u8-vec-make 4 170) 0 -1))
+           ((g !u8-vec) (ns/tnetstring-encode-null-into (u8-vec-make 3 170) 0))
+           ((h !u8-vec) (ns/tnetstring-encode-null-into (u8-vec-make 2 170) 0))
+           ((i !u8-vec) (ns/tnetstring-encode-bool-into (u8-vec-make 8 170) -1 t))
+           ((j !u8-vec) (ns/netstring-encode-into (u8-vec-make 8 170) 0 (str->u8 "abc") 1 3))
+           ((k !u8-vec) (ns/netstring-encode-into (u8-vec-make 3 170) 0 (str->u8 "") 0 0))
+           ((l !u8-vec) (ns/netstring-encode-into (u8-vec-make 14 170) 0 (str->u8 "0123456789") 0 10)))
+      (progn
+        (check-true "enc-neg1" (slice-eq? a 0 (str->u8 "2:-1#") 0 5))
+        (check-true "enc-10" (slice-eq? b 0 (str->u8 "2:10#") 0 5))
+        (check-true "enc-neg10" (slice-eq? c 0 (str->u8 "3:-10#") 0 6))
+        (check-true "enc-over" (all-byte? d 0 30 170))
+        (check-true "enc-under" (all-byte? e 0 30 170))
+        (check-true "enc-int-short" (all-byte? f 0 4 170))
+        (check-true "enc-null-exact" (slice-eq? g 0 (str->u8 "0:~") 0 3))
+        (check-true "enc-null-short" (all-byte? h 0 2 170))
+        (check-true "enc-neg-wp" (all-byte? i 0 8 170))
+        (check-true "enc-bad-src" (all-byte? j 0 8 170))
+        (check-true "enc-empty" (slice-eq? k 0 (str->u8 "0:,") 0 3))
+        (check-true "enc-true-exact" (slice-eq? (ns/tnetstring-encode-bool-into (u8-vec-make 7 170) 0 t) 0 (str->u8 "4:true!") 0 7))
+        (check-true "enc-10bytes" (slice-eq? l 0 (str->u8 "10:0123456789,") 0 14))))
+    (check-str "msg-2" (ns/tnetstring-err-msg -2) "max-len budget exceeded")
+    (check-str "msg-3" (ns/tnetstring-err-msg -3) "truncated input (need more bytes or empty)")
+    (check-str "msg-4" (ns/tnetstring-err-msg -4) "empty length prefix")
+    (check-str "msg-5" (ns/tnetstring-err-msg -5) "leading zero in length prefix")
+    (check-str "msg-6" (ns/tnetstring-err-msg -6) "invalid byte in length prefix")
+    (check-str "msg-7" (ns/tnetstring-err-msg -7) "length prefix integer overflow")
+    (check-str "msg-8" (ns/tnetstring-err-msg -8) "max-payload-len budget exceeded")
+    (check-str "msg-9" (ns/tnetstring-err-msg -9) "missing terminator or unknown tag")
+    (check-str "msg-10" (ns/tnetstring-err-msg -10) "malformed typed payload")
+    (check-str "msg-11" (ns/tnetstring-err-msg -11) "integer outside signed 64-bit range")
+    (check-str "msg-12" (ns/tnetstring-err-msg -12) "unexpected trailing bytes or strict-fill violation")
+    (check-str "msg-13" (ns/tnetstring-err-msg -13) "max-frames budget exceeded")
+    (check-str "msg-14" (ns/tnetstring-err-msg -14) "max-depth budget exceeded")
+    (check-str "msg-15" (ns/tnetstring-err-msg -15) "max-items budget exceeded")
+    (check-str "msg-16" (ns/tnetstring-err-msg -16) "malformed dictionary (key or parity)")
+    (check-str "msg-17" (ns/tnetstring-err-msg -17) "duplicate dictionary key")
+    (check-str "msg-pos" (ns/tnetstring-err-msg 3) "unknown tnetstring_checked error")
+    0))
+
+;; Correctness at scale, with no timing claims attached: a 1 MiB refusal,
+;; strict 1,000-key and 80,000-key dicts, the small-buffer refusal, and the
+;; same 80,000-key wire read back as one item. The timed versions of these
+;; shapes are the probe entries below, which the package gate measures.
+(def- test-scale-correctness () -> i64
+  (let* (((big1 !u8-vec) (fill-vec 1048576 88))
+         ((m1 !i64-vec) (ns/netstring-validate-range big1 0 1048576 1048576 100 (ns/tnetstring-meta-new)))
+         ((m2 !i64-vec) (ns/tnetstring-validate-range big1 0 1048576 1024 4 10 0 (ns/tnetstring-work-new 4)))
+         ((s1k u8-vec) (build-dict-distinct 1000))
+         ((l80k u8-vec) (build-dict-distinct 80000))
+         ((ms !i64-vec) (ns/tnetstring-validate-range s1k 0 (u8-vec-len s1k) 2000000 4 10000 1 (ns/tnetstring-work-new-items 4 10000)))
+         ((ml !i64-vec) (ns/tnetstring-validate-range l80k 0 (u8-vec-len l80k) 2000000 4 200000 1 (ns/tnetstring-work-new-items 4 200000)))
+         ((msmall !i64-vec) (ns/tnetstring-validate-range l80k 0 (u8-vec-len l80k) 2000000 4 200000 1 (ns/tnetstring-work-new 4)))
+         ((oil !i64-vec) (ns/tnetstring-next-item-range l80k 0 (u8-vec-len l80k) 4 (ns/tnetstring-item-new-items 4 200000))))
+    (progn
+      (check-eq "refuse-rc" (ns/tnetstring-meta-rc m1) -6)
+      (check-rc-off "refuse-maxlen" m2 -2 1024)
+      (check-rc-off "dict-1k-strict" ms 0 -1)
+      (check-eq "dict-1k-items" (ns/tnetstring-meta-items ms) 2001)
+      (check-rc-off "dict-80k-strict" ml 0 -1)
+      (check-eq "dict-80k-items" (ns/tnetstring-meta-items ml) 160001)
+      ;; Small 1024-pair buffer fails closed (-15) on 80k open keys.
+      (check-eq "dict-80k-smallbuf-rc" (ns/tnetstring-meta-rc msmall) -15)
+      (check-eq "dict-80k-item-rc" (i64-vec-ref oil 5) 0)
+      (check-eq "dict-80k-item-next" (i64-vec-ref oil 4) (ns/tnetstring-meta-consumed ml))
+      ;; Tiny calls keep every probe entry honest even outside the timed gate.
+      (check-eq "early-probe-3" (early-probe 3) 3)
+      (check-eq "scale-probe-10" (scale-probe 10 2) 22)
+      (check-eq "collide-probe-10" (collide-probe 10) 21)
+      0)))
+
+;; Refuse one 1 MiB buffer `n` times through a reused work buffer. The
+;; `max-len` budget speaks before any syntax scan, so the work per call does
+;; not depend on the megabyte behind it.
+(def- early-loop ((buf &u8-vec) (w !i64-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m !i64-vec) (ns/tnetstring-validate-range buf 0 1048576 1024 4 10 0 w))
+           (rc (ns/tnetstring-meta-rc m)))
+      (if (fx= rc -2)
+        (early-loop buf m (fx- n 1) (fx+ acc 1))
+        -99))))
+
+;; O(1) refusal entry for the package timing gate, which calls it 10,000
+;; times per process and caps the whole process.
+(def early-probe ((n i64)) -> i64
+  (early-loop (u8-vec-make 1048576 88) (ns/tnetstring-work-new 4) n 0))
+
+;; Validate `buf` `n` times through a reused work buffer, summing item counts
+;; so the gate can tell a real validation from a shortcut.
+(def- validate-rounds ((buf &u8-vec) (w !i64-vec) (flags i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m !i64-vec) (ns/tnetstring-validate-range buf 0 (u8-vec-len buf) 4000000 4 1000000 flags w))
+           (rc (ns/tnetstring-meta-rc m))
+           (items (ns/tnetstring-meta-items m)))
+      (if (fx= rc 0)
+        (validate-rounds buf m flags (fx- n 1) (fx+ acc items))
+        -99))))
+
+;; Accepted flat-list entry for the package timing gate. Building the list is
+;; part of the measured process, so a quadratic fixture builder would show
+;; up in the same ratio as a quadratic validator.
+(def scale-probe ((n i64) (rounds i64)) -> i64
+  (validate-rounds (build-flat-list n) (ns/tnetstring-work-new 4) 0 rounds 0))
+
+;; Colliding-key entry for the package timing gate: `n` equal-length keys that
+;; share one DJB hash, built in one allocation and checked strictly, which is
+;; the heapsort duplicate check in its ordinary worst case. A tiny repeated
+;; key goes first, so dropping the strict flag cannot pass this probe.
+(def collide-probe ((n i64)) -> i64
+  (let* ((flags 1)
+         ((w !i64-vec) (ns/tnetstring-work-new-items 4 200000))
+         ((m !i64-vec) (ns/tnetstring-validate-range (str->u8 "14:1:a,0:~1:a,0:~}") 0 18 1000 4 100 flags w))
+         (rc (ns/tnetstring-meta-rc m)))
+    (if (fx= rc -17)
+      (validate-rounds (build-dict-colliding n 0) m flags 1 0)
+      -99)))
+
+;; Allocating control, so the GC gate can prove it would see real growth.
+(def- planted-loop ((n i64) (sum i64)) -> i64
+  (if (fx<= n 0)
+    sum
+    (let ((m (i64-vec-make 6 n))) (planted-loop (fx- n 1) (fx+ sum (i64-vec-ref m 0))))))
+
+;; Only the package GC gate calls this intentional allocator.
+(def gc-planted ((n i64)) -> i64 (planted-loop n 0))
+
+;; Reuse probe spin: every zero-GC export, a strict heapsort duplicate check
+;; on a mixed-length dict in a reused tail, plus forged-wide-slot reads.
+(def- spin-loop ((src &u8-vec) (uint &u8-vec) (dict &u8-vec) (out !u8-vec) (m !i64-vec) (w !i64-vec)
+                 (sc !i64-vec) (it !i64-vec) (o2 !u8-vec) (o3 !u8-vec)
+                 (o4 !u8-vec) (o5 !u8-vec) (mx &i64-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((out !u8-vec) (ns/netstring-encode-into out 0 src 0 5))
+           ((m !i64-vec) (ns/netstring-validate-range out 0 8 100 100 m))
+           (rc1 (ns/tnetstring-meta-rc m))
+           ((m !i64-vec) (ns/netstring-seq-validate-range out 0 8 100 100 4 m))
+           (rc2 (ns/tnetstring-meta-rc m))
+           ((sc !i64-vec) (ns/netstring-next-range out 0 8 100 sc))
+           (rc3 (i64-vec-ref sc 3))
+           ((w !i64-vec) (ns/tnetstring-validate-range uint 0 7 100 4 10 0 w))
+           (rc4 (ns/tnetstring-meta-rc w))
+           ((w !i64-vec) (ns/tnetstring-validate-range dict 0 62 1000 4 100 1 w))
+           (rc6 (ns/tnetstring-meta-rc w))
+           ((it !i64-vec) (ns/tnetstring-next-item-range uint 0 7 4 it))
+           (rc5 (i64-vec-ref it 5))
+           ((o2 !u8-vec) (ns/tnetstring-encode-bytes-into o2 0 src 0 5))
+           ((o3 !u8-vec) (ns/tnetstring-encode-i64-into o3 0 7))
+           ((o4 !u8-vec) (ns/tnetstring-encode-bool-into o4 0 t))
+           ((o5 !u8-vec) (ns/tnetstring-encode-null-into o5 0))
+           (f1 (ns/tnetstring-meta-rc mx))
+           (f2 (ns/tnetstring-meta-err-offset mx))
+           (f3 (ns/tnetstring-meta-consumed mx)))
+      (if (and (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0) (fx= rc5 0) (fx= rc6 0)
+               (fx= f1 -1) (fx= f2 -1) (fx= f3 -1))
+        (spin-loop src uint dict out m w sc it o2 o3 o4 o5 mx (fx- n 1) (fx+ acc 1))
+        -1))))
+
+;; Zero-alloc reuse probe entry. Setup does not depend on `n`, exactly `n`
+;; rounds run with forged-wide-slot reads included, and the result counts
+;; those rounds from 100,000, so a probe that quietly ran none of them could
+;; not pass. The package gate can therefore require an exact 0 B GC64K delta
+;; between 0 and 9,999 rounds, whose results even share a digit count.
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (str->u8 "hello"))
+         (uint (str->u8 "4:1234#"))
+         (dict (str->u8 "58:8:bbbbbbbb,0:~1:a,0:~6:cccccc,0:~2:bb,0:~4:dddd,0:~1:z,0:~}"))
+         (mx (i64-vec-make 10 9223372036854775807)))
+    (spin-loop src uint dict (u8-vec-make 8 0)
+               (ns/tnetstring-meta-new)
+               (ns/tnetstring-work-new 4)
+               (ns/tnetstring-scan-new)
+               (ns/tnetstring-item-new 4)
+               (u8-vec-make 8 0) (u8-vec-make 8 0) (u8-vec-make 8 0) (u8-vec-make 8 0)
+               mx n 100000)))
+
+;; Entry point returning exact pass marker.
+(def main () -> str
+  (progn
+    (test-ctors)
+    (test-classic)
+    (test-t-scalars)
+    (test-t-containers)
+    (test-t-bounds)
+    (test-tag-at-end)
+    (test-child-prefix-limit)
+    (test-bool-offsets)
+    (test-heapsort-dups)
+    (test-heapsort-scale)
+    (test-encoders)
+    (test-scalar-branches)
+    (test-arg-branches)
+    (test-cursor-emitter-branches)
+    (test-scale-correctness)
+    (check-eq "gc-probe-10k" (gc-probe 10000) 110000)
+    "TNETSTRING_CHECKED_OK ALL_TESTS_PASSED"))

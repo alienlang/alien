@@ -1,0 +1,1385 @@
+;;; Pure, zero-GC strict DJB Netstring and Typed TNetstring (DJB / SCGI-style framing) wire
+;;; validators, streaming cursors, and canonical encoders (`--caps none --strict-types
+;;; --fail-on-opt-fallback`, ZERO imports, iterative explicit-stack validation with no
+;;; recursion on input, Wasm32 `--wasm-no-tail-call` safe, 0 mutable recursion).
+;;;
+;;; Classic DJB Netstring: `<len>:<payload>,` with canonical non-negative ASCII decimal
+;;; length (`0` or `[1-9][0-9]*`, no leading zeros, no sign, no whitespace, overflow
+;;; guarded at `2^60 - 1`), exact `:` delimiter, arbitrary binary payload bytes
+;;; (`0x00..0xFF`), and exact trailing `,` terminator.
+;;; Typed TNetstring: `<len>:<payload><tag>` with seven tags:
+;;;   `,` bytes (any `len` bytes), `#` integer (`0` or `-?[1-9][0-9]*`, no leading
+;;;   zeros, no `-0`, signed 64-bit range `-9223372036854775808..9223372036854775807`
+;;;   with exact boundaries), `^` float (strict decimal, no NaN/Inf, no
+;;;   leading-zero mantissa, no bare dot), `!` boolean (`"true"` len 4 or `"false"`
+;;;   len 5), `~` null (len 0), `]` list (valid TNetstring elements strictly
+;;;   filling `len` bytes), `}` dict (even number of valid TNetstring elements
+;;;   strictly filling `len` bytes where EVERY key MUST be a `,` string).
+;;; The dict strict-duplicate check is opt-in via flag 1; `max-items` also caps
+;;; key count. `max-depth` is capped at `0..64` (0 allows scalar root only).
+;;;
+;;; Duplicate policy (exact, strict `O(N log N)` worst case, zero-GC): with
+;;; flag 1 every dict key is recorded as a `(kstart, klen)` pair in the work
+;;; buffer tail, in a segment owned by its still-open dict frame (a nested
+;;; dict's segment follows its parent's keys so far, and the count rewinds
+;;; when it closes, so keys from different dicts can never meet). There is no
+;;; hash function and therefore no input, adversarial or otherwise, can force
+;;; collisions: when a dict closes, and likewise before any later failure is
+;;; reported, the validator sorts each open segment with a deterministic
+;;; in-place heapsort by `(klen, key bytes, kstart)` and makes one linear
+;;; adjacent scan for exact equality. That costs `O(N log N)` key comparisons
+;;; and `O(N)` extra scanning for every possible input, allocates exactly 0 B
+;;; (only the caller's existing tail is used), and keeps left-to-right first
+;;; failure: the offset reported for `-17` is the earliest repeated key, and
+;;; a duplicate read before a later malformed, budget, parity or truncation
+;;; error still wins over that error. The check never bypasses silently. The
+;;; tail holds 2 slots per key, so the default constructors provision 1024 key
+;;; pairs (exact for up to 1024 keys open at once along the stack, across any
+;;; number of dicts in sequence); larger strict dicts use the `-items`
+;;; constructors, whose capacity is the next power of two at least
+;;; `max(max-items, 1024)` pairs. Because the keys open at once never exceed
+;;; `max-items`, that sizing always suffices, while a key beyond the tail
+;;; capacity (or a forged tail below 1024 pairs) fails closed with `-15` at
+;;; that key. The single-item cursor validates with an explicit `max-items`
+;;; cap of `1000000` (documented item cap).
+;;;
+;;; All validators report exact left-to-right first-failure error codes and absolute
+;;; offsets in `[start, end]`; `-1` appears ONLY on bad span/argument faults (offset
+;;; `-1`), and `max-len` is checked BEFORE syntax scanning for O(1) early refusal.
+;;; Span arithmetic is overflow-safe: every `payload + length` check is a
+;;; subtraction performed BEFORE any `ps + plen` addition, so
+;;; `{1152921504606846975:a,}` cannot overflow. A payload needs its tag byte
+;;; too, so the guard is `plen >= end - ps` (equivalently `plen + 1` bytes must
+;;; fit): a payload ending exactly at `end` is truncated (`-3`), and neither
+;;; the validator nor the cursor ever reads `buf[end]`, whether the slice
+;;; hides a tag byte there or the buffer really ends. The same `>=` against a
+;;; container limit keeps a child's tag inside its parent (`-12`). A child's
+;;; length prefix gets that same container limit, never the outer `end`, so
+;;; digits that run right up to the limit never look at the container tag or
+;;; at any sibling or trailing byte beyond it. A prefix cut by the limit is a
+;;; strict-fill violation (`-12` at the limit), while a bad byte, leading
+;;; zero or overflowing digit inside the prefix keeps its own exact offset.
+;;; Booleans compare left to right against the word their first byte selects
+;;; (`t` means `true`, `f` means `false`, anything else fails at the payload
+;;; start), regardless of the declared length. The offset is therefore the
+;;; first byte that breaks the word, the first extra byte after a complete
+;;; word, or `pend` when the payload is a proper prefix that ends mid-token
+;;; (the empty payload also gives `pend`, which equals its start).
+;;; Every public slot accessor guards raw `i64-vec` slots with unboxed `u64<` raw
+;;; reads so forged wide (non-fixnum) slots return `-1` without boxing and without
+;;; allocation (verified by a 9,999-round forged-wide-slot GC64K exact 0 B probe).
+;;;
+;;; Classic work buffer (10 slots, `tnetstring-work-new` / `tnetstring-meta-new`):
+;;;   [0] consumed bytes (`next - start` on success, `-1` on error)
+;;;   [1] frame count (classic) / item count (TNetstring), `-1` on error
+;;;   [2] max payload length (classic) / deepest nesting (TNetstring), `-1` on error
+;;;   [3] first payload start (classic) / root payload start (TNetstring), `-1` on error
+;;;   [4] first payload end (classic) / root payload end (TNetstring), `-1` on error
+;;;   [5] total payload bytes (classic) / root tag byte (TNetstring), `-1` on error
+;;;   [6] dict count (TNetstring) or 0 (classic), `-1` on error
+;;;   [7] list count (TNetstring) or flags (classic 0), `-1` on error
+;;;   [8] error code (`0` ok, `-1..-17` error)
+;;;   [9] exact absolute error offset (`-1` on ok or `-1` bad args)
+;;; TNetstring validation reuses slot `10` for the allocated `max-depth`, slots
+;;; `11..` as an explicit stack of 4 slots per frame: `[limit, kind, key-base,
+;;; elem-count]` where `kind` is the container tag (`93` list, `125` dict),
+;;; `limit` is the payload end, `key-base` is the tail key count when the
+;;; frame opened (its own keys start there), and `elem-count` is completed
+;;; children in that frame. The tail from `11 + 4 * alloc-depth` to the buffer
+;;; end holds the strict-duplicate `(kstart, klen)` pairs (2 slots per key;
+;;; the count alone defines what is live, so nothing needs clearing). Required
+;;; size is `tnetstring-work-len max-depth = 11 + 4 * max-depth + 2048` (1024
+;;; key pairs, or
+;;; `-1` when refused); `tnetstring-work-len-items max-depth max-items` sizes the
+;;; table for large strict dicts. Buffers MUST come from these ctors; hand-made
+;;; buffers fail closed with `-1`.
+;;;
+;;; Classic cursor output (4 slots, `tnetstring-scan-new`):
+;;;   [0] payload start, [1] payload end, [2] next pos, [3] rc (`0` ok, `-1..-17` error).
+;;;
+;;; TNetstring item output (6 slots + work scratch + stack + key tail,
+;;; `tnetstring-item-new`): [0] tag byte (`44` bytes, `35` int, `94` float,
+;;; `33` bool, `126` null, `93` list, `125` dict), [1] payload start, [2] payload
+;;; end, [3] item start (== `pos`), [4] next pos, [5] rc, [6] dict count, [7]
+;;; list count, [8] rc mirror, [9] exact error offset (`-1` on success). EVERY
+;;; slot `0..9` is written on every call (poisoned buffers never leak stale
+;;; values). On error `[0..4]` are `-1`, `[5]`/`[8]` are the code, `[9]` the
+;;; offset. Slot `10` holds the allocated `max-depth`, slots `11..` hold the
+;;; explicit stack, and the key tail holds duplicate key pairs, so
+;;; `tnetstring-item-len max-depth = 11 + 4 * max-depth + 2048` matches
+;;; `tnetstring-work-len`; `tnetstring-item-len-items max-depth max-items` sizes
+;;; the tail for large items. Container items are validated by the validator
+;;; itself (100% parity, including empty containers).
+;;;
+;;; TNetstring flags (strict `0..3`): `1 = strict-no-duplicate-keys`,
+;;; `2 = allow-trailing-bytes` (stop after root, allow bytes to `end`).
+;;;
+;;; Error codes (`0` ok, `-1..-17` error; first failure wins, offsets absolute):
+;;;   -1  bad span, budgets, flags, or short work/item buffer (offset `-1` only here)
+;;;   -2  `max-len` exceeded (offset `start + max-len`, checked before syntax)
+;;;   -3  empty input or truncated valid prefix needing more bytes (offset `end`;
+;;;       empty `start == end` gives offset `start == end`; a child prefix cut
+;;;       by its container limit is `-12` at that limit instead)
+;;;   -4  empty length prefix `:,` (offset `pos`)
+;;;   -5  leading zero in length prefix `00:`/`01:` (offset `pos`)
+;;;   -6  invalid non-digit byte before `:` (offset first bad byte)
+;;;   -7  length prefix overflow past `2^60 - 1` (offset first bad digit)
+;;;   -8  `max-payload-len` exceeded (classic only, offset `pos`)
+;;;   -9  missing `,` terminator / unknown TNetstring tag (offset expected/tag pos)
+;;;   -10 malformed typed payload (integer/float/bool/null syntax, offset first bad
+;;;       byte, for a boolean including the first extra byte after `true`/`false`,
+;;;       or `pend` when the payload ends mid-token)
+;;;   -11 integer outside signed 64-bit range (offset first overflowing digit)
+;;;   -12 unexpected trailing bytes / container strict-fill violation, including
+;;;       a child length prefix, payload or tag cut by the limit (offset `next`
+;;;       or `limit`)
+;;;   -13 `max-frames` exceeded (classic sequence only, offset `pos`)
+;;;   -14 `max-depth` exceeded (offset item start)
+;;;   -15 `max-items` exceeded or strict key tail full (offset item start,
+;;;       counted before depth check; a short tail fails closed here, never `0`)
+;;;   -16 dict malformed (key not `,` / odd element count, offset item start/limit)
+;;;   -17 duplicate dict key under strict flag (offset duplicate key item start)
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module tnetstring_checked
+  (export netstring-validate-range netstring-seq-validate-range
+          netstring-next-range tnetstring-netstring-wire-size netstring-encode-into
+          tnetstring-validate-range tnetstring-next-item-range
+          tnetstring-encode-bytes-into tnetstring-encode-i64-into
+          tnetstring-encode-bool-into tnetstring-encode-null-into
+          tnetstring-tag-bytes tnetstring-tag-int tnetstring-tag-float
+          tnetstring-tag-bool tnetstring-tag-null tnetstring-tag-list
+          tnetstring-tag-dict tnetstring-flag-strict-no-duplicate-keys
+          tnetstring-flag-allow-trailing-bytes
+          tnetstring-work-len tnetstring-work-new tnetstring-work-len-items
+          tnetstring-work-new-items tnetstring-meta-new
+          tnetstring-scan-new tnetstring-item-len tnetstring-item-new
+          tnetstring-item-len-items tnetstring-item-new-items
+          tnetstring-meta-rc tnetstring-meta-err-offset tnetstring-meta-consumed
+          tnetstring-meta-items tnetstring-meta-deepest tnetstring-meta-root-start
+          tnetstring-meta-root-end tnetstring-meta-root-tag tnetstring-meta-dicts
+          tnetstring-meta-lists tnetstring-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Constants, bounds, raw-guarded accessors
+  ;; ============================================================================
+
+  ;; Maximum unboxed safe length (`2^60 - 1`).
+  (def- max-safe-len () -> i64 1152921504606846975)
+
+  ;; Floor of `max-safe-len / 10` for overflow-free decimal accumulation.
+  (def- max-safe-div10 () -> i64 115292150460684697)
+
+  ;; Max payload whose wire size `digits(n) + 1 + n + 1` fits in `2^60 - 1`.
+  (def- max-wire-payload () -> i64 1152921504606846954)
+
+  ;; TNetstring bytes/string tag `,`.
+  (def tnetstring-tag-bytes () -> i64 44)
+
+  ;; TNetstring integer tag `#`.
+  (def tnetstring-tag-int () -> i64 35)
+
+  ;; TNetstring float tag `^`.
+  (def tnetstring-tag-float () -> i64 94)
+
+  ;; TNetstring boolean tag `!`.
+  (def tnetstring-tag-bool () -> i64 33)
+
+  ;; TNetstring null tag `~`.
+  (def tnetstring-tag-null () -> i64 126)
+
+  ;; TNetstring list tag `]`.
+  (def tnetstring-tag-list () -> i64 93)
+
+  ;; TNetstring dict tag `}`.
+  (def tnetstring-tag-dict () -> i64 125)
+
+  ;; Reject duplicate dict keys.
+  (def tnetstring-flag-strict-no-duplicate-keys () -> i64 1)
+
+  ;; Allow bytes after the root item to `end`.
+  (def tnetstring-flag-allow-trailing-bytes () -> i64 2)
+
+  ;; True iff TNetstring `flags` is `0..3`.
+  (def- tnet-flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 3)))
+
+  ;; True iff `[pos, end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (fx>= n 0) (fx>= pos 0) (fx<= pos end) (fx<= end n)))
+
+  ;; Overflow-free span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Safe byte read, or `0` when out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte write, leaving `out` unchanged when out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Private work slot read (macro like bencode so borrows inline).
+  (defmacro get-i64 (m i)
+    `(let ((ix ,i)) (if (and (fx>= ix 0) (fx< ix (i64-vec-len ,m))) (i64-vec-ref ,m ix) -1)))
+
+  ;; Private work slot write.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Smallest power of two at least `n` (minimum 1024), or `-1` past the cap.
+  (def- pow2-ceil-loop ((n i64) (p i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) -1)
+      ((fx>= p n) p)
+      (t (pow2-ceil-loop n (fx* p 2) (fx- rem 1)))))
+
+  ;; Smallest power of two at least `n` (minimum 1024), or `-1` when refused.
+  (def- pow2-ceil ((n i64)) -> i64
+    (if (fx<= n 1024) 1024 (pow2-ceil-loop n 1024 24)))
+
+  ;; Slots needed for `max-depth` (1024-pair key tail), or `-1` when refused.
+  ;; Slot 10 stores `max-depth`, the stack starts at 11.
+  (def tnetstring-work-len ((max-depth i64)) -> i64
+    (if (or (fx< max-depth 0) (fx> max-depth 64))
+      -1
+      (fx+ (fx+ 11 (fx* max-depth 4)) 2048)))
+
+  ;; Fresh work buffer for `max-depth` (10 slots when refused).
+  ;; Up to 1024 strict keys open at once; larger needs `-items` ctors.
+  (def tnetstring-work-new ((max-depth i64)) -> !i64-vec
+    (let ((n (tnetstring-work-len max-depth)))
+      (if (fx< n 11) (i64-vec-make 10 -1) (i64-vec-set (i64-vec-make n -1) 10 max-depth))))
+
+  ;; Slots needed for `max-depth`/`max-items` (key tail sized for `max-items`).
+  ;; Total `11 + 4 * max-depth + 2 * capacity`, where capacity is the next
+  ;; power of two at least `max(max-items, 1024)`, capped at `33554432`, or `-1`.
+  (def tnetstring-work-len-items ((max-depth i64) (max-items i64)) -> i64
+    (if (or (fx< max-depth 0) (fx> max-depth 64) (fx< max-items 0) (fx> max-items 16777216))
+      -1
+      (let ((b (pow2-ceil max-items)))
+        (if (fx< b 1024)
+          -1
+          (let ((tot (fx+ (fx+ 11 (fx* max-depth 4)) (fx* b 2))))
+            (if (fx> tot 33554432) -1 tot))))))
+
+  ;; Fresh work buffer sized for large strict dicts (10 slots when refused).
+  (def tnetstring-work-new-items ((max-depth i64) (max-items i64)) -> !i64-vec
+    (let ((n (tnetstring-work-len-items max-depth max-items)))
+      (if (fx< n 11) (i64-vec-make 10 -1) (i64-vec-set (i64-vec-make n -1) 10 max-depth))))
+
+  ;; Fresh 10-slot meta buffer initialized to `-1`.
+  (def tnetstring-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Fresh 4-slot classic cursor output buffer initialized to `-1`.
+  (def tnetstring-scan-new () -> !i64-vec
+    (i64-vec-make 4 -1))
+
+  ;; Slots needed for an item output with `max-depth` frames, or `-1`.
+  ;; Slots 0..5 item, 6..9 dicts/lists/rc/offset, 10 depth, stack from 11.
+  (def tnetstring-item-len ((max-depth i64)) -> i64
+    (if (or (fx< max-depth 0) (fx> max-depth 64))
+      -1
+      (fx+ (fx+ 11 (fx* max-depth 4)) 2048)))
+
+  ;; Fresh item output buffer for `max-depth` (10 slots when refused).
+  (def tnetstring-item-new ((max-depth i64)) -> !i64-vec
+    (let ((n (tnetstring-item-len max-depth)))
+      (if (fx< n 11) (i64-vec-make 10 -1) (i64-vec-set (i64-vec-make n -1) 10 max-depth))))
+
+  ;; Slots needed for an item output with large strict dicts, or `-1`.
+  (def tnetstring-item-len-items ((max-depth i64) (max-items i64)) -> i64
+    (tnetstring-work-len-items max-depth max-items))
+
+  ;; Fresh item output buffer sized for large strict items (10 slots when refused).
+  (def tnetstring-item-new-items ((max-depth i64) (max-items i64)) -> !i64-vec
+    (tnetstring-work-new-items max-depth max-items))
+
+  ;; Non-negative slot read with unboxed `u64<` raw guard (no boxing on forged slots).
+  (def- raw-nonneg ((m &i64-vec) (slot i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (fx>= slot 0) (fx<= slot 9)
+             (u64< (i64-vec-ref m slot) 1152921504606846976))
+      (i64-vec-ref m slot)
+      -1))
+
+  ;; Error code in slot 8 (`0` ok, `-1..-17`), raw-guarded with unboxed `u64` reads.
+  (def tnetstring-meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 10)
+      -1
+      (let ((w (u64+ (i64-vec-ref m 8) 17)))
+        (if (u64< w 18)
+          (cond
+            ((u64= w 17) 0)
+            ((u64= w 16) -1)
+            ((u64= w 15) -2)
+            ((u64= w 14) -3)
+            ((u64= w 13) -4)
+            ((u64= w 12) -5)
+            ((u64= w 11) -6)
+            ((u64= w 10) -7)
+            ((u64= w 9) -8)
+            ((u64= w 8) -9)
+            ((u64= w 7) -10)
+            ((u64= w 6) -11)
+            ((u64= w 5) -12)
+            ((u64= w 4) -13)
+            ((u64= w 3) -14)
+            ((u64= w 2) -15)
+            ((u64= w 1) -16)
+            (t -17))
+          -1))))
+
+  ;; Absolute error offset in slot 9 (`-1` on ok/`-1` bad args), raw-guarded.
+  (def tnetstring-meta-err-offset ((m &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 10) -1)
+      ((u64<= (u64+ (i64-vec-ref m 9) 1) 1152921504606846976)
+       (i64-vec-ref m 9))
+      (t -1)))
+
+  ;; Consumed bytes in slot 0.
+  (def tnetstring-meta-consumed ((m &i64-vec)) -> i64
+    (raw-nonneg m 0))
+
+  ;; Item/frame count in slot 1.
+  (def tnetstring-meta-items ((m &i64-vec)) -> i64
+    (raw-nonneg m 1))
+
+  ;; Deepest nesting (TNetstring) / max payload (classic) in slot 2.
+  (def tnetstring-meta-deepest ((m &i64-vec)) -> i64
+    (raw-nonneg m 2))
+
+  ;; Root/first payload start in slot 3.
+  (def tnetstring-meta-root-start ((m &i64-vec)) -> i64
+    (raw-nonneg m 3))
+
+  ;; Root/first payload end in slot 4.
+  (def tnetstring-meta-root-end ((m &i64-vec)) -> i64
+    (raw-nonneg m 4))
+
+  ;; Root tag / total payload in slot 5.
+  (def tnetstring-meta-root-tag ((m &i64-vec)) -> i64
+    (raw-nonneg m 5))
+
+  ;; Dict count in slot 6.
+  (def tnetstring-meta-dicts ((m &i64-vec)) -> i64
+    (raw-nonneg m 6))
+
+  ;; List count in slot 7.
+  (def tnetstring-meta-lists ((m &i64-vec)) -> i64
+    (raw-nonneg m 7))
+
+  ;; Clear slots `i..i+rem` to `-1`.
+  (def- clear-loop ((v !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) v)
+      ((fx>= i (i64-vec-len v)) v)
+      (t (clear-loop (put-i64 v i -1) (fx+ i 1) (fx- rem 1)))))
+
+  ;; Clear every slot to `-1`.
+  (def- clear-short ((v !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len v)))
+      (if (fx<= n 0) v (clear-loop v 0 n))))
+
+  ;; Overwrite all 10 slots of `m` (or clear when `len < 10`).
+  (def- meta-write ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10)
+      (clear-short m)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Fail closed: slots 0..7 to `-1`, error code in [8], offset in [9].
+  (def- meta-fail ((m !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write m -1 -1 -1 -1 -1 -1 -1 -1 err off))
+
+  ;; Write all 4 slots of a classic cursor buffer (or clear when `len < 4`).
+  (def- scan-write ((out !i64-vec) (ps i64) (pe i64) (np i64) (rc i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4)
+      (clear-short out)
+      (put-i64 (put-i64 (put-i64 (put-i64 out 0 ps) 1 pe) 2 np) 3 rc)))
+
+  ;; Fail closed on classic cursor buffer.
+  (def- scan-fail ((out !i64-vec) (rc i64)) -> !i64-vec
+    (scan-write out -1 -1 -1 rc))
+
+  ;; Write all 10 item slots of a TNetstring item buffer (or clear when short).
+  ;; Slots 6..9 carry dicts/lists/rc/offset exactly like validator meta.
+  (def- item-write ((out !i64-vec) (tag i64) (ps i64) (pe i64)
+                    (is i64) (np i64) (rc i64)
+                    (dct i64) (lst i64) (off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 10)
+      (clear-short out)
+      (let* (((w1 !i64-vec) (put-i64 out 0 tag))
+             ((w2 !i64-vec) (put-i64 w1 1 ps))
+             ((w3 !i64-vec) (put-i64 w2 2 pe))
+             ((w4 !i64-vec) (put-i64 w3 3 is))
+             ((w5 !i64-vec) (put-i64 w4 4 np))
+             ((w6 !i64-vec) (put-i64 w5 5 rc))
+             ((w7 !i64-vec) (put-i64 w6 6 dct))
+             ((w8 !i64-vec) (put-i64 w7 7 lst))
+             ((w9 !i64-vec) (put-i64 w8 8 rc)))
+        (put-i64 w9 9 off))))
+
+  ;; Fail closed on TNetstring item buffer: every slot written.
+  (def- item-fail ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (item-write out -1 -1 -1 -1 -1 rc -1 -1 off))
+
+  ;; Pack error `-n` at absolute `off` as a negative `-(off * 32 + n)`.
+  (def- fault ((off i64) (n i64)) -> i64
+    (fx- (fx+ (fx* off 32) n)))
+
+  ;; Unpack a packed fault into work buffer `w` as rc/off.
+  (def- fail-packed ((w !i64-vec) (r i64)) -> !i64-vec
+    (let ((x (fx- r)))
+      (meta-fail w (fx- (fxand x 31)) (fxshr x 5))))
+
+  ;; ============================================================================
+  ;; 2. Decimal helpers and strict length-prefix scanner
+  ;; ============================================================================
+
+  ;; True iff byte `b` is an ASCII digit.
+  (def- is-digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Count base-10 digits of `n` with fuel `rem`.
+  (def- dec-digits-loop ((n i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) acc)
+      ((fx< n 10) (fx+ acc 1))
+      (t (dec-digits-loop (/ n 10) (fx+ acc 1) (fx- rem 1)))))
+
+  ;; Exact digit count for `0 <= n <= 2^60 - 1`.
+  (def- dec-digits ((n i64)) -> i64
+    (dec-digits-loop n 0 20))
+
+  ;; Scan remaining digits after a leading nonzero digit; success is payload length.
+  (def- scan-len-rest ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) (fault end 3))
+      ((fx<= rem 0) (fault end 3))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((fx= b 58) acc)
+           ((not (is-digit? b)) (fault i 6))
+           (t
+            (let ((d (fx- b 48)))
+              (if (or (fx> acc (max-safe-div10))
+                      (and (fx= acc (max-safe-div10)) (fx> d 5)))
+                (fault i 7)
+                (scan-len-rest buf (fx+ i 1) end (fx+ (fx* acc 10) d) (fx- rem 1))))))))))
+
+  ;; Strict canonical length prefix at `buf[pos..end)`; returns payload len or fault.
+  (def- parse-len ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((fx>= pos end) (fault end 3))
+      (t
+       (let ((b0 (get-u8 buf pos)))
+         (cond
+           ((fx= b0 58) (fault pos 4))
+           ((not (is-digit? b0)) (fault pos 6))
+           ((fx= b0 48)
+            (cond
+              ((fx>= (fx+ pos 1) end) (fault end 3))
+              (t
+               (let ((b1 (get-u8 buf (fx+ pos 1))))
+                 (cond
+                   ((fx= b1 58) 0)
+                   ((is-digit? b1) (fault pos 5))
+                   (t (fault (fx+ pos 1) 6)))))))
+           (t (scan-len-rest buf (fx+ pos 1) end (fx- b0 48) (fx- end (fx+ pos 1)))))))))
+
+  ;; Length prefix for one TNetstring item at `p`, bounded by `bound`. A
+  ;; container child passes its frame limit here rather than the outer `end`,
+  ;; and a prefix that would need the byte at that limit becomes a strict-fill
+  ;; fault (`-12` at the limit) instead of a truncation that read past it.
+  ;; Faults whose byte sits inside the prefix pass through unchanged.
+  (def- parse-item-len ((buf &u8-vec) (p i64) (bound i64) (child bool)) -> i64
+    (let ((r (parse-len buf p bound)))
+      (if (and child (fx< r 0) (fx= (fxand (fx- r) 31) 3))
+        (fault bound 12)
+        r)))
+
+  ;; ============================================================================
+  ;; 3. Classic DJB Netstring range validators and encoder
+  ;; ============================================================================
+
+  ;; Validate classic frame tail given `plen` at `pos`; 0 or packed fault.
+  (def- check-frame-tail ((buf &u8-vec) (pos i64) (end i64)
+                          (plen i64) (max-payload-len i64)) -> i64
+    (if (fx> plen max-payload-len)
+      (fault pos 8)
+      (let* ((d (dec-digits plen))
+             (ds (fx+ (fx+ pos d) 1)))
+        (cond
+          ((fx>= plen (fx- end ds)) (fault end 3))
+          ((not (fx= (get-u8 buf (fx+ ds plen)) 44)) (fault (fx+ ds plen) 9))
+          (t 0)))))
+
+  ;; Classic sequence loop over `buf[pos..end)` with frame/total/max accumulators.
+  (def- seq-loop ((buf &u8-vec) (start i64) (pos i64) (end i64)
+                  (max-payload-len i64) (max-frames i64)
+                  (frames i64) (fstart i64) (fend i64)
+                  (maxp i64) (totp i64)
+                  (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end)
+       (meta-write m (fx- pos start) frames maxp fstart fend totp 0 0 0 -1))
+      ((fx>= frames max-frames)
+       (meta-fail m -13 pos))
+      ((fx<= rem 0)
+       (meta-fail m -1 -1))
+      (t
+       (let ((plen (parse-len buf pos end)))
+         (if (fx< plen 0)
+           (fail-packed m plen)
+           (let ((trc (check-frame-tail buf pos end plen max-payload-len)))
+             (if (fx< trc 0)
+               (fail-packed m trc)
+               (let* ((ps (fx+ (fx+ pos (dec-digits plen)) 1))
+                      (pe (fx+ ps plen))
+                      (np (fx+ pe 1))
+                      (nfs (if (fx= frames 0) ps fstart))
+                      (nfe (if (fx= frames 0) pe fend))
+                      (nmp (if (fx> plen maxp) plen maxp))
+                      (ntp (fx+ totp plen)))
+                 (seq-loop buf start np end max-payload-len max-frames
+                           (fx+ frames 1) nfs nfe nmp ntp m (fx- rem 1))))))))))
+
+  ;; Strict single-frame DJB Netstring validator on `buf[start..end)`.
+  (def netstring-validate-range ((buf &u8-vec) (start i64) (end i64)
+                                 (max-len i64) (max-payload-len i64)
+                                 (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 10) (clear-short m))
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (fx< max-len 0) (fx< max-payload-len 0))
+       (meta-fail m -1 -1))
+      ((fx> (fx- end start) max-len)
+       (meta-fail m -2 (fx+ start max-len)))
+      ((fx= start end)
+       (meta-fail m -3 start))
+      (t
+       (let ((plen (parse-len buf start end)))
+         (if (fx< plen 0)
+           (fail-packed m plen)
+           (let ((trc (check-frame-tail buf start end plen max-payload-len)))
+             (if (fx< trc 0)
+               (fail-packed m trc)
+               (let* ((ps (fx+ (fx+ start (dec-digits plen)) 1))
+                      (pe (fx+ ps plen))
+                      (np (fx+ pe 1)))
+                 (if (fx< np end)
+                   (meta-fail m -12 np)
+                   (meta-write m (fx- np start) 1 plen ps pe plen 0 0 0 -1))))))))))
+
+  ;; Strict multi-frame DJB Netstring sequence validator on `buf[start..end)`.
+  (def netstring-seq-validate-range ((buf &u8-vec) (start i64) (end i64)
+                                     (max-len i64) (max-payload-len i64)
+                                     (max-frames i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 10) (clear-short m))
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (fx< max-len 0) (fx< max-payload-len 0) (fx< max-frames 0))
+       (meta-fail m -1 -1))
+      ((fx> (fx- end start) max-len)
+       (meta-fail m -2 (fx+ start max-len)))
+      ((fx= start end)
+       (meta-fail m -3 start))
+      (t
+       (seq-loop buf start start end max-payload-len max-frames
+                 0 -1 -1 0 0 m (fx- end start)))))
+
+  ;; Zero-GC streaming classic cursor on `buf[pos..end)`, 4 slots.
+  (def netstring-next-range ((buf &u8-vec) (pos i64) (end i64)
+                             (max-payload-len i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 4) (clear-short out))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (fx< max-payload-len 0))
+       (scan-fail out -1))
+      ((fx>= pos end)
+       (scan-fail out -3))
+      (t
+       (let ((plen (parse-len buf pos end)))
+         (if (fx< plen 0)
+           (let ((x (fx- plen)))
+             (scan-fail out (fx- (fxand x 31))))
+           (let ((trc (check-frame-tail buf pos end plen max-payload-len)))
+             (if (fx< trc 0)
+               (let ((x (fx- trc)))
+                 (scan-fail out (fx- (fxand x 31))))
+               (let* ((ps (fx+ (fx+ pos (dec-digits plen)) 1))
+                      (pe (fx+ ps plen)))
+                 (scan-write out ps pe (fx+ pe 1) 0)))))))))
+
+  ;; Overflow-checked classic wire length, or `-1` when out of range.
+  ;; Renamed from `netstring-wire-size` so zero exports clash with
+  ;; `netstring_checked` even without `:as`.
+  (def tnetstring-netstring-wire-size ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n (max-wire-payload)))
+      -1
+      (fx+ (fx+ (dec-digits n) n) 2)))
+
+  ;; Write `rem` decimal digits of `val` right-to-left ending at `out[idx]`.
+  (def- write-dec-rev ((out !u8-vec) (idx i64) (val i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) out)
+      (t
+       (write-dec-rev (put-u8 out idx (fx+ 48 (mod val 10)))
+                      (fx- idx 1) (/ val 10) (fx- rem 1)))))
+
+  ;; Copy `rem` bytes from `src[sp..)` to affine `out[wp..)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) out)
+      ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
+      (t out)))
+
+  ;; Canonical DJB encoder into `out[wp..)`; leaves `out` untouched on any error.
+  (def netstring-encode-into ((out !u8-vec) (wp i64)
+                              (src &u8-vec) (sp i64) (plen i64)) -> !u8-vec
+    (let ((sz (tnetstring-netstring-wire-size plen)))
+      (cond
+        ((fx< sz 0) out)
+        ((not (check-span (u8-vec-len src) sp plen)) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        (t
+         (let* ((d (dec-digits plen))
+                ((o1 !u8-vec) (write-dec-rev out (fx+ wp (fx- d 1)) plen d))
+                ((o2 !u8-vec) (put-u8 o1 (fx+ wp d) 58))
+                ((o3 !u8-vec) (copy-u8-span o2 (fx+ wp (fx+ d 1)) src sp plen))
+                ((o4 !u8-vec) (put-u8 o3 (fx+ wp (fx+ (fx+ d 1) plen)) 44)))
+           o4)))))
+
+  ;; ============================================================================
+  ;; 4. TNetstring scalar payload validators
+  ;; ============================================================================
+
+  ;; True iff `tag` is one of the seven TNetstring tags.
+  (def- is-tag? ((tag i64)) -> bool
+    (or (fx= tag 44) (fx= tag 35) (fx= tag 94) (fx= tag 33)
+        (fx= tag 126) (fx= tag 93) (fx= tag 125)))
+
+  ;; True iff `v * 10 + d` exceeds the int64 limit ending in `last`.
+  (def- over? ((v i64) (d i64) (last i64)) -> bool
+    (or (fx> v 922337203685477580) (and (fx= v 922337203685477580) (fx> d last))))
+
+  ;; `v * 10 + d` capped so it stays in 61 bits.
+  (def- push-digit ((v i64) (d i64)) -> i64
+    (if (fx> v 92233720368547758) 922337203685477581 (fx+ (fx* v 10) d)))
+
+  ;; Scan rest of integer digits `[i, pend)` with accumulator `acc`.
+  (def- int-scan-rest ((buf &u8-vec) (i i64) (pend i64)
+                       (acc i64) (last i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i pend) 0)
+      ((fx<= rem 0) 0)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((not (is-digit? b)) (fault i 10))
+           (t
+            (let ((d (fx- b 48)))
+              (if (over? acc d last)
+                (fault i 11)
+                (int-scan-rest buf (fx+ i 1) pend (push-digit acc d) last (fx- rem 1))))))))))
+
+  ;; Validate integer payload `[ps, pend)`; 0 or packed fault.
+  (def- int-check ((buf &u8-vec) (ps i64) (pend i64)) -> i64
+    (cond
+      ((fx>= ps pend) (fault ps 10))
+      (t
+       (let ((b0 (get-u8 buf ps)))
+         (cond
+           ((fx= b0 45)
+            (cond
+              ((fx= (fx- pend ps) 1) (fault pend 10))
+              ((fx= (get-u8 buf (fx+ ps 1)) 48) (fault (fx+ ps 1) 10))
+              ((not (and (fx>= (get-u8 buf (fx+ ps 1)) 49)
+                        (fx<= (get-u8 buf (fx+ ps 1)) 57)))
+               (fault (fx+ ps 1) 10))
+              (t
+               (int-scan-rest buf (fx+ ps 2) pend
+                              (fx- (get-u8 buf (fx+ ps 1)) 48) 8 (fx- pend (fx+ ps 2))))))
+           ((fx= b0 48)
+            (if (fx= (fx- pend ps) 1) 0 (fault (fx+ ps 1) 10)))
+           ((not (and (fx>= b0 49) (fx<= b0 57))) (fault ps 10))
+           (t
+            (int-scan-rest buf (fx+ ps 1) pend (fx- b0 48) 7 (fx- pend (fx+ ps 1)))))))))
+
+  ;; Scan fraction digits from `i`; stops at `e`/`E` (then exponent) or `pend`.
+  (def- frac-digits-loop ((buf &u8-vec) (i i64) (pend i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i pend) 0)
+      ((fx<= rem 0) 0)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((is-digit? b) (frac-digits-loop buf (fx+ i 1) pend (fx- rem 1)))
+           ((or (fx= b 101) (fx= b 69))
+            (if (fx>= (fx+ i 1) pend)
+              (fault pend 10)
+              (let ((j (fx+ i 1)))
+                (cond
+                  ((or (fx= (get-u8 buf j) 43) (fx= (get-u8 buf j) 45))
+                   (if (fx>= (fx+ j 1) pend)
+                     (fault pend 10)
+                     (exp-digits-loop buf (fx+ j 1) pend (fx- rem 1))))
+                  ((is-digit? (get-u8 buf j)) (exp-digits-loop buf j pend (fx- rem 1)))
+                  (t (fault j 10))))))
+           (t (fault i 10)))))))
+
+  ;; Scan exponent digits from `i` (at least one present) to `pend`.
+  (def- exp-digits-loop ((buf &u8-vec) (i i64) (pend i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i pend) 0)
+      ((fx<= rem 0) 0)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((is-digit? b) (exp-digits-loop buf (fx+ i 1) pend (fx- rem 1)))
+           (t (fault i 10)))))))
+
+  ;; Scan fraction/exponent tail from `i` (after mantissa digits).
+  (def- float-scan-tail ((buf &u8-vec) (i i64) (pend i64)) -> i64
+    (cond
+      ((fx>= i pend) 0)
+      ((fx= (get-u8 buf i) 46)
+       (cond
+         ((fx>= (fx+ i 1) pend) (fault pend 10))
+         ((not (is-digit? (get-u8 buf (fx+ i 1)))) (fault (fx+ i 1) 10))
+         (t (frac-digits-loop buf (fx+ i 1) pend (fx- pend (fx+ i 1))))))
+      ((or (fx= (get-u8 buf i) 101) (fx= (get-u8 buf i) 69))
+       (if (fx>= (fx+ i 1) pend)
+         (fault pend 10)
+         (let ((j (fx+ i 1)))
+           (cond
+             ((or (fx= (get-u8 buf j) 43) (fx= (get-u8 buf j) 45))
+              (if (fx>= (fx+ j 1) pend)
+                (fault pend 10)
+                (exp-digits-loop buf (fx+ j 1) pend (fx- pend (fx+ j 1)))))
+             ((is-digit? (get-u8 buf j)) (exp-digits-loop buf j pend (fx- pend j)))
+             (t (fault j 10))))))
+      (t (fault i 10))))
+
+  ;; Skip mantissa digits `[i, pend)`; returns first non-digit offset.
+  (def- float-skip-digits ((buf &u8-vec) (i i64) (pend i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i pend) pend)
+      ((fx<= rem 0) pend)
+      ((is-digit? (get-u8 buf i)) (float-skip-digits buf (fx+ i 1) pend (fx- rem 1)))
+      (t i)))
+
+  ;; Validate float payload `[ps, pend)`; 0 or packed fault (strict decimal).
+  (def- float-check ((buf &u8-vec) (ps i64) (pend i64)) -> i64
+    (cond
+      ((fx>= ps pend) (fault ps 10))
+      (t
+       (let ((s (if (fx= (get-u8 buf ps) 45) (fx+ ps 1) ps)))
+         (cond
+           ((fx>= s pend) (fault pend 10))
+           ((fx= (get-u8 buf s) 48)
+            (let ((j (fx+ s 1)))
+              (if (and (fx< j pend) (is-digit? (get-u8 buf j)))
+                (fault j 10)
+                (float-scan-tail buf j pend))))
+           ((not (and (fx>= (get-u8 buf s) 49) (fx<= (get-u8 buf s) 57)))
+            (fault s 10))
+           (t
+            (let ((j (float-skip-digits buf (fx+ s 1) pend (fx- pend s))))
+              (float-scan-tail buf j pend))))))))
+
+  ;; Validate boolean payload `[ps, pend)` left to right. The first byte
+  ;; selects the word, so the declared length never hides an earlier bad
+  ;; byte: the fault sits at the first mismatching byte, at the first extra
+  ;; byte after a complete `true`/`false`, or at `pend` for a proper prefix
+  ;; (empty included). No byte at or past `pend` is read.
+  (def- bool-check ((buf &u8-vec) (ps i64) (pend i64)) -> i64
+    (let ((n (fx- pend ps)))
+      (cond
+        ((fx<= n 0) (fault pend 10))
+        ((fx= (get-u8 buf ps) 116)
+         (cond
+           ((fx= n 1) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 1)) 114)) (fault (fx+ ps 1) 10))
+           ((fx= n 2) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 2)) 117)) (fault (fx+ ps 2) 10))
+           ((fx= n 3) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 3)) 101)) (fault (fx+ ps 3) 10))
+           ((fx= n 4) 0)
+           (t (fault (fx+ ps 4) 10))))
+        ((fx= (get-u8 buf ps) 102)
+         (cond
+           ((fx= n 1) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 1)) 97)) (fault (fx+ ps 1) 10))
+           ((fx= n 2) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 2)) 108)) (fault (fx+ ps 2) 10))
+           ((fx= n 3) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 3)) 115)) (fault (fx+ ps 3) 10))
+           ((fx= n 4) (fault pend 10))
+           ((not (fx= (get-u8 buf (fx+ ps 4)) 101)) (fault (fx+ ps 4) 10))
+           ((fx= n 5) 0)
+           (t (fault (fx+ ps 5) 10))))
+        (t (fault ps 10)))))
+
+  ;; Validate null payload `[ps, pend)`; 0 or packed fault.
+  (def- null-check ((ps i64) (pend i64)) -> i64
+    (if (fx= (fx- pend ps) 0) 0 (fault ps 10)))
+
+  ;; Dispatch scalar payload check by `tag`; containers handled by the stack loop.
+  (def- scalar-check ((buf &u8-vec) (tag i64) (ps i64) (pend i64)) -> i64
+    (cond
+      ((fx= tag 44) 0)
+      ((fx= tag 35) (int-check buf ps pend))
+      ((fx= tag 94) (float-check buf ps pend))
+      ((fx= tag 33) (bool-check buf ps pend))
+      ((fx= tag 126) (null-check ps pend))
+      (t 0)))
+
+  ;; ============================================================================
+  ;; 5. TNetstring iterative explicit-stack engine
+  ;; ============================================================================
+
+  ;; First work slot of frame `sp` (1 = outermost): `11 + 4 * (sp - 1)`.
+  ;; Slot 10 is the allocated depth, so the stack starts at 11.
+  (def- frame-base ((sp i64)) -> i64
+    (fx+ 7 (fx* sp 4)))
+
+  ;; Compare `n` bytes at `a` and `b`; 0 when equal, nonzero otherwise.
+  (def- span-diff ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) 0)
+      (t
+       (let ((d (fx- (get-u8 buf a) (get-u8 buf b))))
+         (if (fx= d 0)
+           (span-diff buf (fx+ a 1) (fx+ b 1) (fx- rem 1))
+           d)))))
+
+  ;; Duplicate key pairs live in the work tail as `(kstart, klen)`, two slots
+  ;; each. The helpers below sort one dict's segment in place and scan it once.
+  ;; No hashing happens anywhere, so chosen keys cannot collide and the worst
+  ;; case stays `O(N log N)` comparisons on every possible input.
+
+  ;; Compare key records `i` and `j` at `w[base..)` by `(klen, bytes)`.
+  (def- key-diff ((buf &u8-vec) (w &i64-vec) (base i64) (i i64) (j i64)) -> i64
+    (let* ((ai (fx+ base (fx* i 2)))
+           (bj (fx+ base (fx* j 2)))
+           (ld (fx- (get-i64 w (fx+ ai 1)) (get-i64 w (fx+ bj 1)))))
+      (if (fx= ld 0)
+        (span-diff buf (get-i64 w ai) (get-i64 w bj) (get-i64 w (fx+ ai 1)))
+        ld)))
+
+  ;; Strict weak order `(klen, bytes, kstart)`, so repeats land adjacent with
+  ;; the earliest occurrence first.
+  (def- key-before? ((buf &u8-vec) (w &i64-vec) (base i64) (i i64) (j i64)) -> bool
+    (let ((d (key-diff buf w base i j)))
+      (or (fx< d 0)
+          (and (fx= d 0)
+               (fx< (get-i64 w (fx+ base (fx* i 2)))
+                    (get-i64 w (fx+ base (fx* j 2))))))))
+
+  ;; Swap key records `i` and `j` in `w[base..)`.
+  (def- swap-keys ((w !i64-vec) (base i64) (i i64) (j i64)) -> !i64-vec
+    (let* ((a (fx+ base (fx* i 2)))
+           (b (fx+ base (fx* j 2)))
+           (as (get-i64 w a))
+           (al (get-i64 w (fx+ a 1)))
+           (bs (get-i64 w b))
+           (bl (get-i64 w (fx+ b 1))))
+      (put-i64 (put-i64 (put-i64 (put-i64 w a bs) (fx+ a 1) bl) b as) (fx+ b 1) al)))
+
+  ;; Larger child of `i` within a heap of `n` records (read-only).
+  (def- key-pick-child ((buf &u8-vec) (w &i64-vec) (base i64) (i i64) (n i64)) -> i64
+    (let ((l (fx+ (fx* i 2) 1)))
+      (if (and (fx< (fx+ l 1) n) (key-before? buf w base l (fx+ l 1)))
+        (fx+ l 1)
+        l)))
+
+  ;; Sift record `i` down the max-heap of size `n`; depth is `O(log n)`.
+  (def- key-sift ((buf &u8-vec) (base i64) (i i64) (n i64)
+                  (w !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((l (fx+ (fx* i 2) 1)))
+      (if (or (fx<= rem 0) (fx>= l n))
+        w
+        (let ((c (key-pick-child buf w base i n)))
+          (if (key-before? buf w base i c)
+            (key-sift buf base c n (swap-keys w base i c) (fx- rem 1))
+            w)))))
+
+  ;; Build a max-heap over `n` records, sifting parents `rem - 1` down to `0`.
+  (def- key-heapify ((buf &u8-vec) (base i64) (n i64)
+                     (w !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      w
+      (key-heapify buf base n (key-sift buf base (fx- rem 1) n w n) (fx- rem 1))))
+
+  ;; Move the largest record behind the heap until `rem` records are sorted.
+  (def- key-heapsort ((buf &u8-vec) (base i64) (w !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 1)
+      w
+      (key-heapsort buf base
+                    (key-sift buf base 0 (fx- rem 1) (swap-keys w base 0 (fx- rem 1)) rem)
+                    (fx- rem 1))))
+
+  ;; Sort `n` key records at `w[base..)` in place, deterministically.
+  (def- sort-keys ((buf &u8-vec) (w !i64-vec) (base i64) (n i64)) -> !i64-vec
+    (if (fx< n 2)
+      w
+      (key-heapsort buf base (key-heapify buf base n w (fx/ n 2)) n)))
+
+  ;; Item start of the key record at slot `a`: its header precedes `kstart`.
+  (def- key-item-start ((w &i64-vec) (a i64)) -> i64
+    (fx- (get-i64 w a) (fx+ (dec-digits (get-i64 w (fx+ a 1))) 1)))
+
+  ;; One linear adjacent scan of sorted records, keeping the earliest repeated
+  ;; key's item start in `best` (`-1` when every key is distinct).
+  (def- dup-scan ((buf &u8-vec) (w &i64-vec) (base i64) (best i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0)
+      best
+      (let ((p (key-item-start w (fx+ base (fx* rem 2)))))
+        (dup-scan buf w base
+                  (if (and (or (fx< best 0) (fx< p best))
+                           (fx= (key-diff buf w base (fx- rem 1) rem) 0))
+                    p
+                    best)
+                  (fx- rem 1)))))
+
+  ;; Earliest duplicate item start among `n` sorted records, or `-1`.
+  (def- segment-dup ((buf &u8-vec) (w &i64-vec) (base i64) (n i64)) -> i64
+    (if (fx< n 2) -1 (dup-scan buf w base -1 (fx- n 1))))
+
+  ;; Append key `(ks, klen)` at tail index `nkeys`. A tail below 1024 pairs,
+  ;; or one already full, fails closed with `-15` at the key item `p`.
+  (def- record-key ((w !i64-vec) (tailBase i64) (kcap i64) (nkeys i64)
+                    (ks i64) (klen i64) (p i64)) -> !i64-vec
+    (if (or (fx< kcap 1024) (fx>= nkeys kcap))
+      (meta-fail w -15 p)
+      (let ((a (fx+ tailBase (fx* nkeys 2))))
+        (put-i64 (put-i64 w a ks) (fx+ a 1) klen))))
+
+  ;; Sort and scan every open dict segment from frame `i` to `sp`, then report
+  ;; the earliest duplicate if one exists, else the packed failure that brought
+  ;; us here. Frame `i` owns keys up to the next frame's key base, or `nkeys`
+  ;; for the top frame, because a parent only resumes after its child closes.
+  (def- fail-pending-loop ((buf &u8-vec) (w !i64-vec) (tailBase i64) (sp i64)
+                           (nkeys i64) (i i64) (best i64) (packed i64)
+                           (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (fx<= rem 0) (fx> i sp))
+       (if (fx>= best 0) (meta-fail w -17 best) (fail-packed w packed)))
+      ((not (fx= (frame-kind w i) 125))
+       (fail-pending-loop buf w tailBase sp nkeys (fx+ i 1) best packed (fx- rem 1)))
+      (t
+       (let* ((kb (frame-kbase w i))
+              (ke (if (fx= i sp) nkeys (frame-kbase w (fx+ i 1))))
+              (base (fx+ tailBase (fx* kb 2)))
+              (n (fx- ke kb))
+              ((ws !i64-vec) (sort-keys buf w base n))
+              (dup (segment-dup buf ws base n)))
+         (fail-pending-loop buf ws tailBase sp nkeys (fx+ i 1)
+                            (if (and (fx>= dup 0) (or (fx< best 0) (fx< dup best)))
+                              dup
+                              best)
+                            packed (fx- rem 1))))))
+
+  ;; Report packed failure `packed`, unless a duplicate was read before it.
+  ;; This is what keeps deferred sorting exact about first failure: sorting a
+  ;; dict only at its close would otherwise let a later malformed value, an
+  ;; odd parity or a budget error win over an earlier repeated key.
+  (def- fail-pending ((buf &u8-vec) (w !i64-vec) (tailBase i64) (sp i64)
+                      (nkeys i64) (packed i64)) -> !i64-vec
+    (fail-pending-loop buf w tailBase sp nkeys 1 -1 packed sp))
+
+  ;; Stack-limit of frame `sp` in work buffer `w`.
+  (def- frame-limit ((w &i64-vec) (sp i64)) -> i64
+    (get-i64 w (frame-base sp)))
+
+  ;; Stack-kind of frame `sp`.
+  (def- frame-kind ((w &i64-vec) (sp i64)) -> i64
+    (get-i64 w (fx+ (frame-base sp) 1)))
+
+  ;; Tail key count when frame `sp` opened (its own keys start there).
+  (def- frame-kbase ((w &i64-vec) (sp i64)) -> i64
+    (get-i64 w (fx+ (frame-base sp) 2)))
+
+  ;; Stack-elem-count of frame `sp`.
+  (def- frame-ecount ((w &i64-vec) (sp i64)) -> i64
+    (get-i64 w (fx+ (frame-base sp) 3)))
+
+  ;; Push frame `sp` with `(limit, kind, kbase)` and count container totals.
+  (def- push-frame ((w !i64-vec) (sp i64) (limit i64) (kind i64) (kbase i64)) -> !i64-vec
+    (let* ((b (frame-base sp))
+           ((w1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w b limit) (fx+ b 1) kind)
+                                            (fx+ b 2) kbase) (fx+ b 3) 0))
+           (nd (get-i64 w1 6))
+           (nl (get-i64 w1 7)))
+      (if (fx= kind 125)
+        (put-i64 w1 6 (fx+ nd 1))
+        (put-i64 w1 7 (fx+ nl 1)))))
+
+  ;; Bump elem-count of frame `sp`.
+  (def- bump-frame ((w !i64-vec) (sp i64)) -> !i64-vec
+    (if (fx= sp 0)
+      w
+      (let* ((b (frame-base sp))
+             (c (get-i64 w (fx+ b 3))))
+        (put-i64 w (fx+ b 3) (fx+ c 1)))))
+
+  ;; Iterative stack loop. `st`: 0 an item is due, 1 an element is due in frame
+  ;; `sp`, 2 the root is complete. Work slots: [0] consumed on success, [1] items,
+  ;; [2] deepest, [3]/[4]/[5] root spans/tag, [6] dicts, [7] lists, [8] rc, [9] off
+  ;; (`-1` on success). Fuel `rem` bounds every advance and pop until progress ends.
+  ;; `tailBase`/`kcap` describe the key tail derived from slot 10, and `nkeys` is
+  ;; how many pairs the still-open dicts own. A closing dict sorts and scans its
+  ;; own segment, then rewinds `nkeys` to its key base for its parent.
+  (def- tnet-loop ((buf &u8-vec) (start i64) (p i64) (end i64)
+                   (sp i64) (st i64) (max-depth i64) (max-items i64)
+                   (flags i64) (tailBase i64) (kcap i64) (nkeys i64)
+                   (w !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((items (get-i64 w 1))
+           (flimit (if (fx> sp 0) (frame-limit w sp) -1))
+           (fkind (if (fx> sp 0) (frame-kind w sp) -1))
+           (fcount (if (fx> sp 0) (frame-ecount w sp) 0))
+           (fkbase (if (fx> sp 0) (frame-kbase w sp) 0)))
+      (cond
+        ((fx<= rem 0) (meta-fail w -1 -1))
+        ((fx= st 2)
+         (if (or (fx>= p end) (fx= (fxand flags 2) 2))
+           (put-i64 (put-i64 w 0 (fx- p start)) 9 -1)
+           (fail-packed w (fault p 12))))
+        ((and (fx= st 1) (fx> p flimit))
+         (fail-pending buf w tailBase sp nkeys (fault flimit 12)))
+        ((fx>= p end)
+         (fail-pending buf w tailBase sp nkeys (fault end 3)))
+        ((and (fx= st 1) (fx= p flimit))
+         (if (and (fx= fkind 125) (fx= (fxmod fcount 2) 1))
+           (fail-pending buf w tailBase sp nkeys (fault p 16))
+           (let* ((base (fx+ tailBase (fx* fkbase 2)))
+                  (n (fx- nkeys fkbase))
+                  ((ws !i64-vec)
+                   (if (fx= fkind 125) (sort-keys buf w base n) w))
+                  (dup (if (fx= fkind 125) (segment-dup buf ws base n) -1)))
+             (cond
+               ;; An ancestor may hold an even earlier repeat, so the pending
+               ;; sweep decides which duplicate gets reported.
+               ((fx>= dup 0)
+                (fail-pending buf ws tailBase sp nkeys (fault dup 17)))
+               ((fx= sp 1)
+                (tnet-loop buf start (fx+ flimit 1) end 0 2 max-depth max-items
+                           flags tailBase kcap fkbase ws (fx- rem 1)))
+               (t
+                (let ((parent (fx- sp 1)))
+                  (tnet-loop buf start (fx+ flimit 1) end parent 1 max-depth
+                             max-items flags tailBase kcap fkbase
+                             (bump-frame ws parent) (fx- rem 1))))))))
+        (t
+         ;; Children scan their length prefix against the frame limit, so
+         ;; the container tag and everything beyond it stay unread.
+         (let ((plen (parse-item-len buf p (if (fx= st 1) flimit end) (fx= st 1))))
+           (if (fx< plen 0)
+             (fail-pending buf w tailBase sp nkeys plen)
+             (let* ((d (dec-digits plen))
+                    (ps (fx+ (fx+ p d) 1)))
+               (cond
+                 ;; Container child overrun first, then truncated-to-`end`.
+                 ;; Both are subtraction guards before any `ps + plen`, and
+                 ;; both reserve the tag byte: `plen + 1` must fit, so a
+                 ;; payload ending exactly at the limit or at `end` refuses
+                 ;; here instead of reading the byte past it.
+                 ((and (fx= st 1) (fx>= plen (fx- flimit ps)))
+                  (fail-pending buf w tailBase sp nkeys (fault flimit 12)))
+                 ((fx>= plen (fx- end ps))
+                  (fail-pending buf w tailBase sp nkeys (fault end 3)))
+                 (t
+                  (let* ((pt (fx+ ps plen))
+                         (tag (get-u8 buf pt))
+                         ;; Root spans/tag are recorded before checks; errors
+                         ;; overwrite them with `-1` via meta-fail anyway.
+                         ((wr !i64-vec)
+                          (if (fx= sp 0)
+                            (put-i64 (put-i64 (put-i64 w 3 ps) 4 pt) 5 tag)
+                            w)))
+                    (cond
+                      ((not (is-tag? tag))
+                       (fail-pending buf wr tailBase sp nkeys (fault pt 9)))
+                      ((and (fx= st 1) (fx= fkind 125)
+                            (fx= (fxmod fcount 2) 0)
+                            (not (fx= tag 44)))
+                       (fail-pending buf wr tailBase sp nkeys (fault p 16)))
+                      (t
+                       (let* ((iskey (and (fx= st 1) (fx= fkind 125)
+                                          (fx= (fxmod fcount 2) 0)
+                                          (fx= (fxand flags 1) 1)))
+                              ((wh !i64-vec)
+                               (if iskey
+                                 (record-key wr tailBase kcap nkeys ps plen p)
+                                 wr))
+                              (nkeys1 (if (and iskey (fx>= (get-i64 wh 8) 0))
+                                        (fx+ nkeys 1)
+                                        nkeys)))
+                         (cond
+                           ((fx< (get-i64 wh 8) 0)
+                            (fail-pending buf wh tailBase sp nkeys (fault p 15)))
+                           ((and (not (or (fx= tag 93) (fx= tag 125)))
+                                 (fx< (scalar-check buf tag ps pt) 0))
+                            (fail-pending buf wh tailBase sp nkeys1
+                                          (scalar-check buf tag ps pt)))
+                           ((fx>= items max-items)
+                            (fail-pending buf wh tailBase sp nkeys1 (fault p 15)))
+                           (t
+                            (let ((items1 (fx+ items 1)))
+                              (cond
+                                ((or (fx= tag 93) (fx= tag 125))
+                                 (cond
+                                   ((fx>= sp max-depth)
+                                    (fail-pending buf (put-i64 wh 1 items1) tailBase
+                                                  sp nkeys1 (fault p 14)))
+                                   (t
+                                    (let* ((nsp (fx+ sp 1))
+                                           ((w2 !i64-vec)
+                                            (push-frame (put-i64 wh 1 items1) nsp pt tag nkeys1))
+                                           ((w3 !i64-vec)
+                                            (if (fx> nsp (get-i64 w2 2)) (put-i64 w2 2 nsp) w2)))
+                                      (tnet-loop buf start ps end nsp 1 max-depth
+                                                 max-items flags tailBase kcap nkeys1
+                                                 w3 (fx- rem 1))))))
+                                (t
+                                 (let* (((nsp1 !i64-vec) (bump-frame (put-i64 wh 1 items1) sp))
+                                        (nsp (if (fx= sp 0) 0 sp))
+                                        (nst (if (fx= sp 0) 2 1)))
+                                   (tnet-loop buf start (fx+ pt 1) end nsp nst max-depth
+                                              max-items flags tailBase kcap nkeys1
+                                              nsp1 (fx- rem 1)))))))))))))))))))))
+
+  ;; Shared TNetstring entry: bounds, `max-len` before syntax, then stack loop.
+  ;; Derives the key tail from slot 10; the live count starts at 0 each call,
+  ;; so a reused buffer needs no clearing and stale pairs are never read.
+  (def- tnet-validate-core ((buf &u8-vec) (start i64) (end i64)
+                            (max-len i64) (max-depth i64) (max-items i64)
+                            (flags i64) (w !i64-vec)) -> !i64-vec
+    (let ((need (tnetstring-work-len max-depth)))
+      (cond
+        ((fx< (i64-vec-len w) 11) (clear-short w))
+        ((or (fx< need 11) (fx< (i64-vec-len w) need)
+             (fx> max-depth (get-i64 w 10)))
+         (meta-fail w -1 -1))
+        ((or (not (check-bounds (u8-vec-len buf) start end))
+             (fx< max-len 0) (fx< max-items 0)
+             (not (tnet-flags-valid? flags)))
+         (meta-fail w -1 -1))
+        ((fx> (fx- end start) max-len)
+         (meta-fail w -2 (fx+ start max-len)))
+        ((fx= start end)
+         (fail-packed w (fault end 3)))
+        (t
+         (let* ((tailBase (fx+ 11 (fx* (get-i64 w 10) 4)))
+                (tailSize (fx- (i64-vec-len w) tailBase))
+                (kcap (if (fx< tailSize 0) 0 (fx/ tailSize 2)))
+                ((w0 !i64-vec) (meta-write w 0 0 0 -1 -1 -1 0 0 0 -1))
+                ((w1 !i64-vec) (tnet-loop buf start start end 0 0 max-depth max-items flags
+                                           tailBase kcap 0 w0
+                                           (fx+ (fx- end start) 65))))
+           w1)))))
+
+  ;; Strict single-root TNetstring validator on `buf[start..end)`.
+  (def tnetstring-validate-range ((buf &u8-vec) (start i64) (end i64)
+                                  (max-len i64) (max-depth i64) (max-items i64)
+                                  (flags i64) (w !i64-vec)) -> !i64-vec
+    (tnet-validate-core buf start end max-len max-depth max-items flags w))
+
+  ;; ============================================================================
+  ;; 6. TNetstring single-item iterator
+  ;; ============================================================================
+
+  ;; Zero-GC TNetstring single-item cursor on `buf[pos..end)`, item buffer + stack.
+  ;; Containers are validated by `tnetstring-validate-range` on the exact item
+  ;; span `[pos, pt+1)` (100% parity, including empty containers and malformed
+  ;; dicts), scalars by the shared scalar checker with the same packed-offset
+  ;; unpacking. Every slot `0..9` is written on every call. Documented item cap
+  ;; `max-items` is `1000000`.
+  (def tnetstring-next-item-range ((buf &u8-vec) (pos i64) (end i64)
+                                   (max-depth i64) (out !i64-vec)) -> !i64-vec
+    (let ((need (tnetstring-item-len max-depth)))
+      (cond
+        ((fx< (i64-vec-len out) 11) (clear-short out))
+        ((or (fx< need 11) (fx< (i64-vec-len out) need)
+             (fx> max-depth (get-i64 out 10))
+             (not (check-bounds (u8-vec-len buf) pos end)))
+         (item-fail out -1 -1))
+        ((fx>= pos end)
+         (item-fail out -3 end))
+        (t
+         (let ((plen (parse-len buf pos end)))
+           (if (fx< plen 0)
+             (let ((x (fx- plen)))
+               (item-fail out (fx- (fxand x 31)) (fxshr x 5)))
+             (let* ((d (dec-digits plen))
+                    (ps (fx+ (fx+ pos d) 1)))
+               (cond
+                 ;; The tag byte must sit inside `[pos, end)` too, so a
+                 ;; payload ending exactly at `end` needs more bytes.
+                 ((fx>= plen (fx- end ps)) (item-fail out -3 end))
+                 (t
+                  (let* ((pt (fx+ ps plen))
+                         (tag (get-u8 buf pt))
+                         (itemEnd (fx+ pt 1)))
+                    (cond
+                      ((not (is-tag? tag)) (item-fail out -9 pt))
+                      ((not (or (fx= tag 93) (fx= tag 125)))
+                       (let ((f (scalar-check buf tag ps pt)))
+                         (if (fx< f 0)
+                           (let ((x (fx- f)))
+                             (item-fail out (fx- (fxand x 31)) (fxshr x 5)))
+                           (item-write out tag ps pt pos itemEnd 0 0 0 -1))))
+                      (t
+                       (let* (((w1 !i64-vec)
+                               (tnetstring-validate-range buf pos itemEnd (fx- itemEnd pos)
+                                                          max-depth 1000000 0 out))
+                              (rc (tnetstring-meta-rc w1))
+                              (off (tnetstring-meta-err-offset w1))
+                              (dct (get-i64 w1 6))
+                              (lst (get-i64 w1 7)))
+                         (if (fx< rc 0)
+                           (item-fail w1 rc off)
+                           (item-write w1 tag ps pt pos itemEnd 0 dct lst -1)))))))))))))))
+
+  ;; ============================================================================
+  ;; 7. Canonical TNetstring encoders and messages
+  ;; ============================================================================
+
+  ;; Narrow an `int` known to fit in 61 bits.
+  (def- narrow ((x int)) -> i64
+    (if (fixnump x) x 0))
+
+  ;; `|n| / 10` for any 64-bit `n`.
+  (def- tenth ((n int)) -> i64
+    (narrow (if (< n 0) (u64-div (u64- 0 n) 10) (u64-div n 10))))
+
+  ;; Last decimal digit of `|n|` for any 64-bit `n`.
+  (def- last-digit ((n int)) -> i64
+    (narrow (if (< n 0) (u64-rem (u64- 0 n) 10) (u64-rem n 10))))
+
+  ;; Decimal digits of `v` plus `k` (counts none for 0).
+  (def- count-digits ((v i64) (k i64)) -> i64
+    (decreases v)
+    (if (fx<= v 0) k (count-digits (fx/ v 10) (fx+ k 1))))
+
+  ;; Write digits of `v` right-to-left ending at `q` (nothing for 0).
+  (def- put-digits ((out !u8-vec) (q i64) (v i64)) -> !u8-vec
+    (decreases v)
+    (if (fx<= v 0) out (put-digits (put-u8 out q (fx+ 48 (fxmod v 10))) (fx- q 1) (fx/ v 10))))
+
+  ;; Canonical TNetstring bytes encoder into `out[wp..)`; untouched on error.
+  (def tnetstring-encode-bytes-into ((out !u8-vec) (wp i64)
+                                     (src &u8-vec) (sp i64) (plen i64)) -> !u8-vec
+    (netstring-encode-into out wp src sp plen))
+
+  ;; Exact TNetstring integer wire size, or `-1` outside signed 64-bit range.
+  (def- tine-wire-size ((v int)) -> i64
+    (if (or (< v -9223372036854775808) (> v 9223372036854775807))
+      -1
+      (let* ((payload (fx+ (count-digits (tenth v) 1) (if (< v 0) 1 0)))
+             (hdrs (fx+ (dec-digits payload) 1)))
+        (fx+ (fx+ hdrs payload) 1))))
+
+  ;; Canonical TNetstring integer encoder into `out[wp..)`; untouched on error.
+  (def tnetstring-encode-i64-into ((out !u8-vec) (wp i64) (v int)) -> !u8-vec
+    (let ((sz (tine-wire-size v)))
+      (if (not (check-span (u8-vec-len out) wp sz))
+        out
+        (let* ((payload (fx+ (count-digits (tenth v) 1) (if (< v 0) 1 0)))
+               (hdrs (fx+ (dec-digits payload) 1))
+               (ps (fx+ wp hdrs))
+               (pend (fx+ ps payload))
+               (rest (tenth v))
+               (last (fx+ 48 (last-digit v)))
+               ((o1 !u8-vec) (write-dec-rev out (fx+ wp (fx- (fx- hdrs 1) 1)) payload (fx- hdrs 1)))
+               ((o2 !u8-vec) (put-u8 o1 (fx+ wp (fx- hdrs 1)) 58))
+               ((o3 !u8-vec) (put-u8 o2 pend 35))
+               ((o4 !u8-vec) (put-u8 o3 (fx- pend 1) last))
+               ((o5 !u8-vec) (put-digits o4 (fx- pend 2) rest)))
+          (if (< v 0) (put-u8 o5 ps 45) o5)))))
+
+  ;; Canonical TNetstring boolean encoder into `out[wp..)`; untouched on error.
+  (def tnetstring-encode-bool-into ((out !u8-vec) (wp i64) (b bool)) -> !u8-vec
+    (let ((sz (if b 7 8)))
+      (cond
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        (b
+         (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 out wp 52) (fx+ wp 1) 58) (fx+ wp 2) 116) (fx+ wp 3) 114) (fx+ wp 4) 117) (fx+ wp 5) 101) (fx+ wp 6) 33))
+        (t
+         (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 out wp 53) (fx+ wp 1) 58) (fx+ wp 2) 102) (fx+ wp 3) 97) (fx+ wp 4) 108) (fx+ wp 5) 115) (fx+ wp 6) 101) (fx+ wp 7) 33)))))
+
+  ;; Canonical TNetstring null encoder into `out[wp..)`; untouched on error.
+  (def tnetstring-encode-null-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (not (check-span (u8-vec-len out) wp 3))
+      out
+      (put-u8 (put-u8 (put-u8 out wp 48) (fx+ wp 1) 58) (fx+ wp 2) 126)))
+
+  ;; Human-readable diagnostic for error codes `0` and `-1..-17`.
+  (def tnetstring-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad span, budgets, flags, or short work buffer")
+      (-2 "max-len budget exceeded")
+      (-3 "truncated input (need more bytes or empty)")
+      (-4 "empty length prefix")
+      (-5 "leading zero in length prefix")
+      (-6 "invalid byte in length prefix")
+      (-7 "length prefix integer overflow")
+      (-8 "max-payload-len budget exceeded")
+      (-9 "missing terminator or unknown tag")
+      (-10 "malformed typed payload")
+      (-11 "integer outside signed 64-bit range")
+      (-12 "unexpected trailing bytes or strict-fill violation")
+      (-13 "max-frames budget exceeded")
+      (-14 "max-depth budget exceeded")
+      (-15 "max-items budget exceeded")
+      (-16 "malformed dictionary (key or parity)")
+      (-17 "duplicate dictionary key")
+      (else "unknown tnetstring_checked error"))))
