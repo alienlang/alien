@@ -607,65 +607,69 @@
   ;; Parallel pmap-vec Gaussian blur over RGB channels of an RgbaImg (alpha preserved).
   (def vision-gaussian-blur-rgba-par ((im RgbaImg) (sigma f64) (border BorderMode)) -> (res/Result RgbaImg str)
     (blur-rgba-par im sigma border))
-  ;; 8-wide ZMM general horizontal tap accumulator dst[doff+x] += kj * src[x+j].
-  (def- hconv-gen-acc1 ((src &f64-vec) (dst !f64-vec) (doff i64) (x i64) (cw i64) (j i64) (kj f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (let ((d (fx+ doff x)))
-        (hconv-gen-acc1 src (f64-vec-set dst d (f64+ (f64-vec-ref dst d) (f64* kj (f64-vec-ref src (fx+ x j)))))
-                        doff (fx+ x 1) cw j kj))))
-  ;; Runs 8-wide ZMM general horizontal convolution of padded row rbuf with kx[0..lx) into hbuf[doff..doff+cw).
+  ;; Seeds a general convolution row over dst[d..dend) with its first tap, src[d+o0] scaled by k0. The zero stays
+  ;; in the sum, because it turns a -0.0 product into +0.0 just as clearing the row before one tap at a time did.
+  (def- conv-gen-seed1 ((dst !f64-vec) (src &f64-vec) (d i64) (dend i64) (o0 i64) (k0 f64)) -> !f64-vec
+    (if (fx>= d dend) dst
+      (conv-gen-seed1 (f64-vec-set dst d (f64+ 0.0 (f64* k0 (f64-vec-ref src (fx+ d o0)))))
+        src (fx+ d 1) dend o0 k0)))
+  ;; Adds the next two taps of a general convolution row in one pass. The additions keep the order of two separate
+  ;; passes, so the row only saves a load and a store per pair and every lane keeps its exact value.
+  (def- conv-gen-acc2 ((dst !f64-vec) (src &f64-vec) (d i64) (dend i64)
+                       (o0 i64) (k0 f64) (o1 i64) (k1 f64)) -> !f64-vec
+    (if (fx>= d dend) dst
+      (conv-gen-acc2
+        (f64-vec-set dst d
+          (f64+ (f64+ (f64-vec-ref dst d) (f64* k0 (f64-vec-ref src (fx+ d o0))))
+                (f64* k1 (f64-vec-ref src (fx+ d o1)))))
+        src (fx+ d 1) dend o0 k0 o1 k1)))
+  ;; Adds taps j, j+2, ... of odd-length kx to a row that already holds its first tap, in pairs. Seeding that
+  ;; tap at the call site leaves an even count here, so the pairs never need a remainder.
   (def- hconv-gen-loop ((rbuf &f64-vec) (hbuf !f64-vec) (doff i64) (cw i64) (kx f64-vec) (j i64) (lx i64)) -> !f64-vec
     (if (fx>= j lx) hbuf
-      (hconv-gen-loop rbuf (hconv-gen-acc1 rbuf hbuf doff 0 cw j (f64-vec-ref kx j)) doff cw kx (fx+ j 1) lx)))
-  ;; 8-wide ZMM general vertical single-tap accumulator dst[x] += kj * hbuf[off+x].
-  (def- vconv-gen-acc1 ((hbuf &f64-vec) (dst !f64-vec) (x i64) (cw i64) (off i64) (kj f64)) -> !f64-vec
-    (if (fx>= x cw) dst
-      (vconv-gen-acc1 hbuf (f64-vec-set dst x (f64+ (f64-vec-ref dst x) (f64* kj (f64-vec-ref hbuf (fx+ off x)))))
-                      (fx+ x 1) cw off kj)))
-  ;; 8-wide ZMM general vertical convolution of row y with ky[0..ly) from ring hbuf into vrow[0..cw).
+      (hconv-gen-loop rbuf
+        (conv-gen-acc2 hbuf rbuf doff (fx+ doff cw) (fx- j doff) (f64-vec-ref kx j)
+          (fx- (fx+ j 1) doff) (f64-vec-ref kx (fx+ j 1)))
+        doff cw kx (fx+ j 2) lx)))
+  ;; Adds the paired taps of odd-length ky for row y from ring hbuf to a vrow that already holds its first tap.
   (def- vconv-gen-loop ((hbuf &f64-vec) (vrow !f64-vec) (cw i64) (y i64) (h i64) (slots i64) (zoff i64)
                         (border BorderMode) (ky f64-vec) (ry i64) (j i64) (ly i64)) -> !f64-vec
     (if (fx>= j ly) vrow
-      (let ((off (ring-row-off (fx+ y (fx- j ry)) h cw slots zoff border)))
-        (vconv-gen-loop hbuf (vconv-gen-acc1 hbuf vrow 0 cw off (f64-vec-ref ky j))
-                        cw y h slots zoff border ky ry (fx+ j 1) ly))))
-  ;; Streaming ring-buffer general separable convolution for column span [x0, x0+cw) directly into dst (zero nested arenas).
-  (def- conv-sep-ring-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (sy i64) (sy-pre i64)
-                          (all-fit bool) (slots i64) (zoff i64) (kx f64-vec) (ky f64-vec) (rx i64) (ry i64)
+      (vconv-gen-loop hbuf
+        (conv-gen-acc2 vrow hbuf 0 cw
+          (ring-row-off (fx+ y (fx- j ry)) h cw slots zoff border) (f64-vec-ref ky j)
+          (ring-row-off (fx+ y (fx- (fx+ j 1) ry)) h cw slots zoff border) (f64-vec-ref ky (fx+ j 1)))
+        cw y h slots zoff border ky ry (fx+ j 2) ly)))
+  ;; Streaming ring-buffer general separable convolution for column span [x0, x0+cw), writing directly into dst.
+  ;; Row y waits until the ring holds every source row through y+ry, so one horizontal path covers the preload
+  ;; and the steady state alike, and a radius that reaches past the image simply asks for all of its rows.
+  (def- conv-sep-ring-go ((src u8-vec) (w i64) (h i64) (x0 i64) (cw i64) (y i64) (h-next i64)
+                          (slots i64) (kx f64-vec) (ky f64-vec) (rx i64) (ry i64)
                           (border BorderMode) (rbuf !f64-vec) (hbuf !f64-vec) (vrow !f64-vec) (dst !u8-vec)) -> !u8-vec
     (cond
-      ((fx< sy sy-pre)
-       (let* ((doff (fx* (fxmod sy slots) cw))
-              ((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* sy w) w x0 cw rx border rbuf))
-              ((h0 !f64-vec) (c/fill-f64-span hbuf doff (fx+ doff cw) 0.0))
-              ((h1 !f64-vec) (hconv-gen-loop r1 h0 doff cw kx 0 (f64-vec-len kx))))
-         (conv-sep-ring-go src w h x0 cw y (fx+ sy 1) sy-pre all-fit slots zoff kx ky rx ry border r1 h1 vrow dst)))
       ((fx>= y h) dst)
+      ((fx< h-next (c/min-i64 h (fx+ (fx+ y ry) 1)))
+       (let* (((r1 !f64-vec) (c/pad-u8-row-f64 src (fx* h-next w) w x0 cw rx border rbuf))
+              (doff (fx* (fxmod h-next slots) cw))
+              ((h0 !f64-vec) (conv-gen-seed1 hbuf r1 doff (fx+ doff cw) (fx- 0 doff) (f64-vec-ref kx 0)))
+              ((h1 !f64-vec) (hconv-gen-loop r1 h0 doff cw kx 1 (f64-vec-len kx))))
+         (conv-sep-ring-go src w h x0 cw y (fx+ h-next 1) slots kx ky rx ry border r1 h1 vrow dst)))
       (t
-       (let* ((yadd (fx+ y ry))
-              (need-h (and (not all-fit) (fx< yadd h)))
-              ((r1 !f64-vec) (if need-h (c/pad-u8-row-f64 src (fx* yadd w) w x0 cw rx border rbuf) rbuf))
-              ((h1 !f64-vec) (if need-h
-                               (let* ((doff (fx* (fxmod yadd slots) cw))
-                                      ((h0 !f64-vec) (c/fill-f64-span hbuf doff (fx+ doff cw) 0.0)))
-                                 (hconv-gen-loop r1 h0 doff cw kx 0 (f64-vec-len kx)))
-                               hbuf))
-              ((v0 !f64-vec) (c/fill-f64-span vrow 0 cw 0.0))
-              ((v1 !f64-vec) (vconv-gen-loop h1 v0 cw y h slots zoff border ky ry 0 (f64-vec-len ky)))
+       (let* ((zoff (fx* slots cw))
+              ((v0 !f64-vec) (conv-gen-seed1 vrow hbuf 0 cw (ring-row-off (fx- y ry) h cw slots zoff border) (f64-vec-ref ky 0)))
+              ((v1 !f64-vec) (vconv-gen-loop hbuf v0 cw y h slots zoff border ky ry 1 (f64-vec-len ky)))
               ((v2 !f64-vec) (c/clamp-quant-row! v1 cw))
               ((d1 !u8-vec) (c/store-quant-row! dst v2 (fx+ (fx* y w) x0) cw)))
-         (conv-sep-ring-go src w h x0 cw (fx+ y 1) sy sy-pre all-fit slots zoff kx ky rx ry border r1 h1 v2 d1)))))
+         (conv-sep-ring-go src w h x0 cw (fx+ y 1) h-next slots kx ky rx ry border rbuf hbuf v2 d1)))))
   ;; Column-block loop for general separable convolution writing directly into dst (zero nested arenas).
-  (def- conv-sep-cols-go ((src u8-vec) (w i64) (h i64) (x0 i64) (step i64) (slots i64) (all-fit bool)
+  (def- conv-sep-cols-go ((src u8-vec) (w i64) (h i64) (x0 i64) (step i64) (slots i64)
                           (kx f64-vec) (ky f64-vec) (rx i64) (ry i64) (border BorderMode) (dst !u8-vec)) -> u8-vec
     (if (fx>= x0 w) dst
       (let* ((cw (c/min-i64 step (fx- w x0)))
-             (zoff (fx* slots cw))
-             (hcap (if (eq border 'zero) (fx* (fx+ slots 1) cw) zoff))
-             (sy-pre (if all-fit h (c/min-i64 h ry)))
-             ((d1 !u8-vec) (conv-sep-ring-go src w h x0 cw 0 0 sy-pre all-fit slots zoff kx ky rx ry border
+             (hcap (fx* (if (eq border 'zero) (fx+ slots 1) slots) cw))
+             ((d1 !u8-vec) (conv-sep-ring-go src w h x0 cw 0 0 slots kx ky rx ry border
                              (f64-vec-make (fx+ cw (fxshl rx 1)) 0.0) (f64-vec-make hcap 0.0) (f64-vec-make cw 0.0) dst)))
-        (conv-sep-cols-go src w h (fx+ x0 cw) step slots all-fit kx ky rx ry border d1))))
+        (conv-sep-cols-go src w h (fx+ x0 cw) step slots kx ky rx ry border d1))))
   ;; General separable 2D convolution using odd-length 1D horizontal kx and vertical ky kernels under limits.
   (def vision-convolve-sep-opts ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)
                                  (lim VisionLimits)) -> (res/Result GrayImg str)
@@ -687,7 +691,7 @@
                           (slots (if all-fit h (fx+ (fxshl ry 1) 1)))
                           (step (choose-ring-cw w slots)))
                      (res/Ok (c/make-grayimg w h
-                               (conv-sep-cols-go (c/grayimg-data g) w h 0 step slots all-fit kx ky rx ry border
+                               (conv-sep-cols-go (c/grayimg-data g) w h 0 step slots kx ky rx ry border
                                                  (u8-vec-make px 0))))))))))))))
   ;; General separable 2D convolution under default VisionLimits.
   (def vision-convolve-sep ((g GrayImg) (kx f64-vec) (ky f64-vec) (border BorderMode)) -> (res/Result GrayImg str)

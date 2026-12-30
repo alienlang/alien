@@ -5,6 +5,7 @@
   (import result :as res)
   (import png :as png)
   (import vision.vision :as vis)
+  (import vision.vision_core :as vc)
   (import media_stdlib_helpers :only (f64v-eq?))
   (import vision_mods.fixtures :only (assert! ok-gray ok-rgba ok-f64v ok-sobel near? push-u8v gen-scene gen-const
             gen-square gen-ramp-loop gen-rgba-loop))
@@ -24,6 +25,80 @@
       (assert! (vis/vision-gray-equal? g g2) "GrayImg -> image -> PNG -> GrayImg exact round-trip")
       (assert! (vis/vision-rgba-equal? rg rg2) "RgbaImg -> image -> PNG -> RgbaImg exact round-trip")
       (push-u8v sb (vis/grayimg-data g2) 0 (u8-vec-len (vis/grayimg-data g2)))))
+
+  ;; Quantizes a single f64 pixel to u8 matching vision_core clamp-quant-row! semantics.
+  (def- ref-quant-u8 ((v f64)) -> i64
+    (cond
+      ((or (not (f64= v v)) (not (f64> v 0.0))) 0)
+      ((not (f64< v 255.0)) 255)
+      (t (vc/clamp-i64 (f64->int (f64+ v 0.5)) 0 255))))
+
+  ;; Computes one horizontal tap sum for pixel (x, y) against odd-length kernel kx.
+  (def- ref-hsum ((data u8-vec) (w i64) (y i64) (x i64) (kx f64-vec) (rx i64) (j i64) (lx i64)
+                  (border vis/BorderMode) (acc f64)) -> f64
+    (if (fx>= j lx) acc
+      (let* ((sx (vc/border-idx (fx+ x (fx- j rx)) w border))
+             (px (if (fx< sx 0) 0.0 (f64 (u8-vec-ref data (fx+ (fx* y w) sx))))))
+        (ref-hsum data w y x kx rx (fx+ j 1) lx border (f64+ acc (f64* (f64-vec-ref kx j) px))))))
+
+  ;; Builds full horizontal pass f64 buffer (w*h) via scalar reference loop.
+  (def- ref-hpass ((data u8-vec) (w i64) (h i64) (kx f64-vec) (rx i64) (lx i64) (border vis/BorderMode)
+                   (y i64) (x i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= y h) out)
+      ((fx>= x w) (ref-hpass data w h kx rx lx border (fx+ y 1) 0 out))
+      (t (ref-hpass data w h kx rx lx border y (fx+ x 1)
+           (f64-vec-set out (fx+ (fx* y w) x) (ref-hsum data w y x kx rx 0 lx border 0.0))))))
+
+  ;; Computes one vertical tap sum for pixel (x, y) against odd-length kernel ky.
+  (def- ref-vsum ((hbuf f64-vec) (w i64) (h i64) (y i64) (x i64) (ky f64-vec) (ry i64) (j i64) (ly i64)
+                  (border vis/BorderMode) (acc f64)) -> f64
+    (if (fx>= j ly) acc
+      (let* ((sy (vc/border-idx (fx+ y (fx- j ry)) h border))
+             (pv (if (fx< sy 0) 0.0 (f64-vec-ref hbuf (fx+ (fx* sy w) x)))))
+        (ref-vsum hbuf w h y x ky ry (fx+ j 1) ly border (f64+ acc (f64* (f64-vec-ref ky j) pv))))))
+
+  ;; Builds quantized u8 output of naive 2-pass separable convolution.
+  (def- ref-vpass ((hbuf f64-vec) (w i64) (h i64) (ky f64-vec) (ry i64) (ly i64) (border vis/BorderMode)
+                   (y i64) (x i64) (out !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) out)
+      ((fx>= x w) (ref-vpass hbuf w h ky ry ly border (fx+ y 1) 0 out))
+      (t (ref-vpass hbuf w h ky ry ly border y (fx+ x 1)
+           (u8-vec-set out (fx+ (fx* y w) x)
+             (ref-quant-u8 (ref-vsum hbuf w h y x ky ry 0 ly border 0.0)))))))
+
+  ;; Checks vision-convolve-sep against exact naive 2-pass scalar reference.
+  (def- check-conv-sep-ref ((g vis/GrayImg) (kx f64-vec) (ky f64-vec) (border vis/BorderMode) (lbl str)) -> bool
+    (let* ((w (vis/grayimg-w g))
+           (h (vis/grayimg-h g))
+           (lx (f64-vec-len kx))
+           (ly (f64-vec-len ky))
+           (got (ok-gray (vis/vision-convolve-sep g kx ky border) lbl))
+           (hbuf (ref-hpass (vis/grayimg-data g) w h kx (fxshr lx 1) lx border 0 0 (f64-vec-make (fx* w h) 0.0)))
+           (exp-u8 (ref-vpass hbuf w h ky (fxshr ly 1) ly border 0 0 (u8-vec-make (fx* w h) 0)))
+           (exp (ok-gray (vis/vision-gray-new w h exp-u8) lbl)))
+      (assert! (vis/vision-gray-equal? got exp) lbl)))
+
+  ;; Pins asymmetric non-symmetric kernels, 1-tap degenerate axes, and radius >= dim across all border modes.
+  (def- check-conv-sep-asym () -> bool
+    (let* ((im17 (gen-scene 17 13 77))
+           (im3 (gen-scene 3 3 91))
+           (k1 (f64-vec-set (f64-vec-make 1 0.0) 0 1.0))
+           (k3 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 -0.25) 1 0.45) 2 0.80))
+           (k5 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0)
+                               0 0.05) 1 0.15) 2 0.30) 3 0.35) 4 0.15))
+           (k7 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                               (f64-vec-make 7 0.0) 0 -0.10) 1 0.12) 2 0.18) 3 0.24) 4 0.30) 5 0.16) 6 0.10))
+           (_a1 (check-conv-sep-ref im17 k5 k7 'clamp "asym 5x7 clamp"))
+           (_a2 (check-conv-sep-ref im17 k5 k7 'reflect "asym 5x7 reflect"))
+           (_a3 (check-conv-sep-ref im17 k5 k7 'zero "asym 5x7 zero"))
+           (_a4 (check-conv-sep-ref im3 k5 k7 'clamp "radius>=dim 3x3 clamp"))
+           (_a5 (check-conv-sep-ref im3 k5 k7 'reflect "radius>=dim 3x3 reflect"))
+           (_a6 (check-conv-sep-ref im3 k5 k7 'zero "radius>=dim 3x3 zero"))
+           (_a7 (check-conv-sep-ref im17 k1 k3 'clamp "1x3 asym clamp"))
+           (_a8 (check-conv-sep-ref im17 k3 k1 'zero "3x1 asym zero")))
+      t))
 
   ;; Tests Gaussian blur, convolve-sep, box blur, Sobel/Scharr, Canny, bilateral, and median + seq==par parity.
   (def test-conv ((sb !strbuf)) -> !strbuf
@@ -50,6 +125,7 @@
            (_p2 (assert! (vis/vision-gray-equal? gb-ref gb-ref-p) "gaussian reflect seq == par"))
            (_p3 (assert! (vis/vision-gray-equal? gb-zer gb-zer-p) "gaussian zero seq == par"))
            (_p4 (assert! (vis/vision-gray-equal? gb-seq gb-sep) "gaussian == convolve-sep"))
+           (_p5 (check-conv-sep-asym))
            (bx-s (ok-gray (vis/vision-box-blur sc 5 'clamp) "box-seq"))
            (bx-p (ok-gray (vis/vision-box-blur-par sc 5 'clamp) "box-par"))
            (bx-r (ok-gray (vis/vision-box-blur sc 3 'reflect) "box-ref"))
