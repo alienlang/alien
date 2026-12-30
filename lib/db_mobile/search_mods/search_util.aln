@@ -8,15 +8,15 @@
     str-cmp str-has-prefix-p binsearch-lower binsearch-prefix-end find-exact-term find-prefix-range
     utf8-cp-bytes prefix-cps sort-strs sort-i64 dedup-i64
     rem-i64 rem-str delta-inv-remove delta-inv-add seg-bump-del-adj tfs-fmask
-    take-i64 any-str-has-prefix-p str-list-eq-p str-list-bytes pks-to-set
+    take-i64 any-str-has-prefix-p str-list-eq-p str-list-bytes
     insert-bounded-ord list-len-lt-p
     int-in-range-p norms-valid-sum del-keys-ok-p ords-list-eq-set reopen-tfs-ok-p
     doc-terms-match-p reopen-dtvec-ok fold-field-tokens update-len-sums build-avglens
     QTok make-qtok qtok-text qtok-cp-len qtok-is-prefix
-    build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
-    f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
-    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end scan-tok-k56 count-ascii-toks popcount32 bitset-count
-    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc! heap-top-k64! hp-unpack-ords! build-top200-32!
+    build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range cache-est-bytes
+    sum-range-terms f64-finite-p add-pref-ord fill-terms-vec add-top200-one seg-pref12-bytes-upper
+    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end scan-tok-k56 count-ascii-toks popcount32
+    collect-stream-rows heap-top-k64! hp-unpack-ords! build-top200-32!
     merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!
     ensure-tvec-cap! ensure-i64-cap!
     cand-pos cand-lb fill-cands tab-make ord-hash cand-tab flag-ord flag-delta flag-slice read-uv read-tfs)
@@ -190,11 +190,11 @@
 
   ;; Add term `tm` into one delta pref12 bucket `pref` (if non-nil).
   (def- delta-p12-add-one ((p12 (map str (list str))) (pref (? str)) (tm str)) -> (map str (list str))
-    (if (null pref) p12 (put p12 pref (cons tm (if (has p12 pref) (get p12 pref) nil)))))
+    (if (null pref) p12 (put p12 pref (cons tm (get p12 pref)))))
 
   ;; Remove term `tm` from one delta pref12 bucket `pref` (if non-nil).
   (def- delta-p12-rem-one ((p12 (map str (list str))) (pref (? str)) (tm str)) -> (map str (list str))
-    (if (or (null pref) (not (has p12 pref)))
+    (if (null pref)
       p12
       (let ((nxt (rem-str (get p12 pref) tm nil)))
         (if (null nxt) (del p12 pref) (put p12 pref nxt)))))
@@ -205,8 +205,7 @@
     (if (null ts)
       (cons inv p12)
       (let* ((tm (car ts))
-             (old (if (has inv tm) (get inv tm) nil))
-             (nxt (rem-i64 old pos nil)))
+             (nxt (rem-i64 (get inv tm) pos nil)))
         (if (null nxt)
           (let* ((p1 (delta-p12-rem-one p12 (prefix-cps tm 1) tm))
                  (p2 (delta-p12-rem-one p1 (prefix-cps tm 2) tm)))
@@ -219,9 +218,8 @@
     (if (null ts)
       (cons inv p12)
       (let* ((tm (car ts))
-             (existed (has inv tm))
-             (old (if existed (get inv tm) nil))
-             (p12-next (if existed
+             (old (get inv tm))
+             (p12-next (if (or (not (null old)) (has inv tm))
                          p12
                          (delta-p12-add-one (delta-p12-add-one p12 (prefix-cps tm 1) tm) (prefix-cps tm 2) tm))))
         (delta-inv-add (put inv tm (cons pos old)) p12-next (cdr ts) pos))))
@@ -230,9 +228,7 @@
   (def seg-bump-del-adj ((adj (map str i64)) (ts (list str))) -> (map str i64)
     (if (null ts)
       adj
-      (let* ((tm (car ts))
-             (c (if (has adj tm) (get adj tm) 0)))
-        (seg-bump-del-adj (put adj tm (fx+ c 1)) (cdr ts)))))
+      (let ((c (get adj (car ts)))) (seg-bump-del-adj (put adj (car ts) (if (null c) 1 (fx+ c 1))) (cdr ts)))))
 
   ;; Compute field bitmask for TF vector `tfs` (100% tail-recursive).
   (def tfs-fmask ((tfs (vec i64)) (i i64) (nf i64) (mask i64)) -> i64
@@ -240,9 +236,8 @@
       mask
       (tfs-fmask tfs (fx+ i 1) nf (if (fx> (vec-ref tfs i) 0) (fxor mask (fxshl 1 i)) mask))))
 
-  ;; Take first n elements from i64 list xs (100% tail-recursive).
-  (def take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Take first n elements from i64 list xs behind the reversed acc.
+  (def take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64) (take-gen xs n acc))
 
   ;; True iff any string in `ts` starts with `pref` (100% tail-recursive).
   (def any-str-has-prefix-p ((ts (list str)) (pref str)) -> bool
@@ -263,10 +258,6 @@
   (def str-list-bytes ((xs (list str)) (acc i64)) -> i64
     (if (null xs) acc (str-list-bytes (cdr xs) (fx+ acc (fx+ 48 (len (car xs)))))))
 
-  ;; Build a membership map from PK list (100% tail-recursive).
-  (def pks-to-set ((pks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null pks) acc (pks-to-set (cdr pks) (put acc (car pks) t))))
-
   ;; Insert unique `x` into a DESCENDING list of at most `k` smallest i64s (`head` is max/ceiling!).
   ;; Returns `(values new-desc-list new-cnt)` where `new-desc-list` has length <= k (tail-recursive!).
   (def- insert-desc-uniq ((xs (list i64)) (x i64) (acc (list i64))) -> (values bool (list i64))
@@ -286,12 +277,9 @@
           ((fx>= cnt k) (cons (cdr nxt) cnt))
           (t (cons nxt (fx+ cnt 1)))))))
 
-  ;; True iff list `xs` has strictly fewer than `lim` elements (O(min(|xs|, lim)), never walks huge lists!).
+  ;; True iff xs has strictly fewer than lim items; never walks more than lim nodes.
   (def list-len-lt-p ((xs (list i64)) (lim i64)) -> bool
-    (cond
-      ((fx<= lim 0) nil)
-      ((null xs) t)
-      (t (list-len-lt-p (cdr xs) (fx- lim 1)))))
+    (cond ((fx<= lim 0) nil) ((null xs) t) (t (list-len-lt-p (cdr xs) (fx- lim 1)))))
 
   ;; Exact-int range predicate safe against untrusted BigInt container elements (returns nil instead of trapping).
   (def int-in-range-p ((n int) (lo i64) (hi i64)) -> bool (and (>= n lo) (<= n hi)))
@@ -326,7 +314,7 @@
           ((and (not bit) (not (fx= tf 0))) nil)
           (t (reopen-tfs-ok-p tfs fm (fx+ f 1) nf))))))
 
-  ;; Verify `dt` contains every distinct term in `exp` with exact cardinality (no missing/extra/duplicate terms).
+  ;; Verify exact membership and cardinality for an unordered doc-term list (100% tail-recursive).
   (def doc-terms-match-p ((dt (list str)) (exp (map str bool)) (seen (map str bool)) (cnt i64)) -> bool
     (if (null dt)
       (fx= cnt (len exp))
@@ -335,12 +323,22 @@
           nil
           (doc-terms-match-p (cdr dt) exp (put seen tm t) (fx+ cnt 1))))))
 
+  ;; A strictly descending list needs no seen map. At the first out-of-order term, check the whole list against a map.
+  (def- ordered-doc-terms-match-p ((dt (list str)) (exp (map str bool)) (prev (? str)) (all (list str)) (cnt i64)) -> bool
+    (if (null dt)
+      (fx= cnt (len exp))
+      (let ((tm (car dt)))
+        (cond
+          ((not (has exp tm)) nil)
+          ((or (null prev) (fx< (str-cmp tm prev) 0)) (ordered-doc-terms-match-p (cdr dt) exp tm all (fx+ cnt 1)))
+          (t (doc-terms-match-p all exp (map) 0))))))
+
   ;; Verify `dtvec[ord]` matches exact posting membership `ord-ts[ord]` for all `ord` in [0, nd) (tail-rec).
   (def reopen-dtvec-ok ((dtvec (vec (list str))) (ord i64) (nd i64) (ord-ts (map i64 (map str bool)))) -> bool
     (if (fx>= ord nd)
       t
-      (let ((exp (if (has ord-ts ord) (get ord-ts ord) (map))))
-        (if (not (doc-terms-match-p (vec-ref dtvec ord) exp (map) 0))
+      (let ((exp (map-get-or ord-ts ord (map))))
+        (if (not (ordered-doc-terms-match-p (vec-ref dtvec ord) exp nil (vec-ref dtvec ord) 0))
           nil
           (reopen-dtvec-ok dtvec (fx+ ord 1) nd ord-ts)))))
 
@@ -350,8 +348,8 @@
     (if (null toks)
       tm
       (let* ((tstr (sn/searchtoken-text (car toks)))
-             (oldv (if (has tm tstr) (get tm tstr) (vec-make nf 0)))
-             (newv (vec-set oldv f (fx+ (vec-ref oldv f) 1))))
+             (oldv (get tm tstr))
+             (newv (if (null oldv) (vec-set (vec-make nf 0) f 1) (vec-set oldv f (fx+ (vec-ref oldv f) 1)))))
         (fold-field-tokens (cdr toks) f nf (put tm tstr newv)))))
 
   ;; Add or subtract codec-decoded norm lengths of doc into field-len-sums (sign = +1 or -1; 100% tail-recursive).
@@ -414,7 +412,7 @@
       ((fx= (car (car sr)) seg-id) (cdr (car sr)))
       (t (lookup-seg-range (cdr sr) seg-id nt))))
 
-  ;; Count total matched terms across narrowed segment ranges `sr` (for O(1) empty-range short-circuit, tail-rec).
+  ;; Count total matched terms across narrowed segment ranges, treating empty or reversed ranges as empty.
   (def sum-range-terms ((sr (list (pair i64 (pair i64 i64)))) (acc i64)) -> i64
     (if (null sr)
       acc
@@ -433,54 +431,35 @@
   ;; True iff x is a finite f64.
   (def f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-  ;; Add ordinal `ord` into map `pm[pref]` if not already at head (since ord increases monotonically!).
+  ;; Add the next ordinal under pref, unless it is already at the head.
   (def add-pref-ord ((pm (map str (list i64))) (pref (? str)) (ord i64)) -> (map str (list i64))
     (if (null pref)
       pm
-      (let ((old (if (has pm pref) (get pm pref) nil)))
+      (let ((old (map-get-or pm pref nil)))
         (if (and (not (null old)) (fx= (car old) ord)) pm (put pm pref (cons ord old))))))
 
   ;; Fill sorted terms vector in-place via `!vec` (O(nt), 100% tail-recursive).
   (def fill-terms-vec ((ts (list str)) (i i64) (out (!vec str))) -> (vec str)
     (if (null ts) out (fill-terms-vec (cdr ts) (fx+ i 1) (vec-set out i (car ts)))))
 
-  ;; Record ord into top200 map for pref if fewer than cap entries collected (walked in static-rank order!).
+  ;; Collect the next unique ordinal in static-rank order, stopping at cap.
   (def add-top200-one ((tmap (map str (list i64))) (cmap (map str i64)) (pref (? str)) (ord i64) (cap i64))
       -> (values (map str (list i64)) (map str i64))
     (if (null pref)
       (values tmap cmap)
-      (let ((cnt (if (has cmap pref) (get cmap pref) 0)))
+      (let ((cnt (map-get-or cmap pref 0)))
         (if (fx>= cnt cap)
           (values tmap cmap)
-          (let ((old (if (has tmap pref) (get tmap pref) nil)))
+          (let ((old (map-get-or tmap pref nil)))
             (if (and (not (null old)) (fx= (car old) ord))
               (values tmap cmap)
               (values (put tmap pref (cons ord old)) (put cmap pref (fx+ cnt 1)))))))))
 
-  ;; Add one ranked doc's distinct 1-/2-cp prefixes into top200 map (100% tail-recursive).
-  (def top200-doc-terms ((ts (list str)) (ord i64) (cap i64) (tmap (map str (list i64))) (cmap (map str i64)))
-      -> (values (map str (list i64)) (map str i64))
-    (if (null ts)
-      (values tmap cmap)
-      (let ((tm (car ts)))
-        (bind (tm1 cm1) (add-top200-one tmap cmap (prefix-cps tm 1) ord cap)
-          (bind (tm2 cm2) (add-top200-one tm1 cm1 (prefix-cps tm 2) ord cap)
-            (top200-doc-terms (cdr ts) ord cap tm2 cm2))))))
-
-  ;; Reverse every list in a prefix map in-place via affine !map (100% tail-recursive).
-  (def rev-pref-map ((ks (list str)) (src (map str (list i64))) (out (!map str (list i64)))) -> (map str (list i64))
-    (if (null ks)
-      out
-      (let ((k (car ks))) (rev-pref-map (cdr ks) src (put out k (reverse (get src k)))))))
-
-  ;; Sum conservative upper-bound `ADMF` pref12 bytes across prefix keys `ks` (100% tail-recursive).
-  (def seg-pref12-bytes-upper ((ks (list str)) (pm (map str (list i64))) (tm (map str (list i64))) (acc i64))
-      -> i64
+  ;; Sum an upper bound on the bytes of the ADMF prefix index and its ordinal data.
+  (def seg-pref12-bytes-upper ((ks (list str)) (pm (map str (list i64))) (tm (map str (list i64))) (acc i64)) -> i64
     (if (null ks)
       acc
-      (let* ((k (car ks))
-             (pc (len (get pm k)))
-             (tc (if (has tm k) (len (get tm k)) 0)))
+      (let* ((k (car ks)) (pc (len (get pm k))) (tc (len (map-get-or tm k nil))))
         (seg-pref12-bytes-upper (cdr ks) pm tm (fx+ acc (fx+ 28 (fx* (fx+ pc tc) 5)))))))
 
   ;; Compute unboxed `f64-vec` average field lengths across live docs (100% tail-recursive).
@@ -536,13 +515,6 @@
   ;; Count set bits in 32-bit word `w` via hardware `i64-popcnt` (0 allocations, 1 CPU instruction).
   (def popcount32 ((w i64)) -> i64 (i64-popcnt (fxand w 4294967295)))
 
-  ;; Count total set bits across 32-bit-per-lane bitset `bs[i..nw)` (100% tail-recursive).
-  (def bitset-count ((bs i64-vec) (i i64) (nw i64) (acc i64)) -> i64
-    (if (fx>= i nw)
-      acc
-      (let ((w (i64-vec-ref bs i)))
-        (bitset-count bs (fx+ i 1) nw (if (fx= w 0) acc (fx+ acc (popcount32 w)))))))
-
   ;; Materialize `nd` streamed items from `next-doc(ord, st)` in order `[0..nd)` (100% tail-recursive).
   (def (collect-stream-rows a) ((nd i64) (st i64) (next-doc (fn (i64 i64) (pair i64 a)))
                                 (i i64) (acc (list a))) -> (list a)
@@ -550,52 +522,6 @@
       (reverse acc)
       (let ((res0 (next-doc i st)))
         (collect-stream-rows nd (car res0) next-doc (fx+ i 1) (cons (cdr res0) acc)))))
-
-  ;; Hole sift-down placing `(v0, r0)` into max-heap `hp[i..hsz)` ordered by `o2r[ord]` DESC (1 write/level, 0-alloc).
-  (def- heap-sift-hole! ((hp !i32-vec) (i i64) (hsz i64) (o2r &i32-vec) (v0 i64) (r0 i64)) -> !i32-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l hsz)
-        (i32-vec-set hp i v0)
-        (let* ((r (fx+ l 1))
-               (vl (i32-vec-ref hp l)) (rl (i32-vec-ref o2r vl))
-               (vr (if (fx< r hsz) (i32-vec-ref hp r) vl))
-               (rr (if (fx< r hsz) (i32-vec-ref o2r vr) rl))
-               (bc (if (fx> rr rl) r l))
-               (bv (if (fx> rr rl) vr vl))
-               (br (if (fx> rr rl) rr rl)))
-          (if (fx>= r0 br)
-            (i32-vec-set hp i v0)
-            (heap-sift-hole! (i32-vec-set hp i bv) bc hsz o2r v0 r0))))))
-
-  ;; Sift-down index `i` in max-heap `hp[0..hsz)` ordered by `o2r[ord]` DESC (100% static `!` FBIP).
-  (def heap-sift-down! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx>= (fx+ (fxshl i 1) 1) hsz)
-      hp
-      (let ((v0 (i32-vec-ref hp i)))
-        (heap-sift-hole! hp i hsz o2r v0 (i32-vec-ref o2r v0)))))
-
-  ;; Heapify `hp[0..hsz)` bottom-up from `i` down to `0` (100% tail-recursive).
-  (def heap-build! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx< i 0) hp (heap-build! (heap-sift-down! hp i hsz o2r) (fx- i 1) hsz o2r)))
-
-  ;; Inner top-k heap scanner keeping `hp` at param #0, borrowed `&i32-vec`, and direct hole sift-down on rare accepts.
-  (def- heap-scan-top-go! ((hp !i32-vec) (pords &i32-vec) (i i64) (hi i64) (hsz i64) (o2r &i32-vec) (top-r i64)) -> !i32-vec
-    (if (fx>= i hi)
-      hp
-      (let* ((ord (i32-vec-ref pords i))
-             (ro (i32-vec-ref o2r ord)))
-        (if (fx>= ro top-r)
-          (heap-scan-top-go! hp pords (fx+ i 1) hi hsz o2r top-r)
-          (let* (((hp1 !i32-vec) (heap-sift-hole! hp 0 hsz o2r ord ro))
-                 (ntop (i32-vec-ref o2r (i32-vec-ref hp1 0))))
-            (heap-scan-top-go! hp1 pords (fx+ i 1) hi hsz o2r ntop))))))
-
-  ;; Stream `pords[i..hi)` into max-heap `hp[0..hsz)` keeping the `hsz` smallest `o2r[ord]` values (O(1) reject!).
-  (def heap-scan-top! ((pords i32-vec) (i i64) (hi i64) (hp !i32-vec) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (if (or (fx>= i hi) (fx<= hsz 0))
-      hp
-      (let ((top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
-        (heap-scan-top-go! hp pords i hi hsz o2r top-r))))
 
   ;; Gap-insertion shift helper for Shell/insertion sort on packed 64-bit keys `hp[0..n)` (gap=1 is plain insertion sort!).
   (def- hp-gap-shift! ((hp !i64-vec) (j i64) (gap i64) (key i64)) -> !i64-vec
@@ -826,15 +752,6 @@
                                   ((h2 !i32-vec) (hp32-scan! h1 p12-pords o2r (fx+ lo tc) hi (fxor (fxshl tc 16) t1))))
                              (if (fx<= tc 128) (hp32-shell! h2 tc) (hp32-sort! h2 tc)))))))))
              (build-top200-32! (hp32-unpack! tords hp1 0 tc tlo) hp1 (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r)))))))
-
-  ;; Heapsort max-heap `hp[0..hsz)` in-place into ascending `o2r[ord]` order (100% tail-recursive).
-  (def heap-sort-asc! ((hp !i32-vec) (end i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx<= end 1)
-      hp
-      (let* ((last (fx- end 1))
-             (v0 (i32-vec-ref hp 0)) (vl (i32-vec-ref hp last))
-             ((hp1 !i32-vec) (heap-sift-down! (i32-vec-set (i32-vec-set hp 0 vl) last v0) 0 last o2r)))
-        (heap-sort-asc! hp1 last o2r))))
 
   ;; Prepend rev in reverse onto tail for generic lists (100% tail-recursive).
   (def- (rev-app-gen a) ((rev (list a)) (tail (list a))) -> (list a)
@@ -1188,15 +1105,24 @@
     (if (fx>= i hi) best (flag-slice (let ((o (i32-vec-ref po i))) (flag-ord best at o (ord-hash o))) po (fx+ i 1) hi at)))
 
   ;; Canonical u32 LEB128 varint at raw[pos..end) as `(next-pos << 32) + value`, -1 if malformed. Offsets fit: a segment is at
-  ;; most 64 MiB (100% tail-recursive).
+  ;; most 64 MiB. Callers pass 0 for the shift sh and the low bits acc of a varint; one 4-byte load covers its first two bytes
+  ;; (100% tail-recursive).
   (def read-uv ((raw ext-bytes) (pos i64) (end i64) (sh i64) (acc i64)) -> i64
-    (if (or (fx>= pos end) (fx> sh 28))
-      -1
-      (let* ((b (ext-bytes-u8-at raw pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
-        (cond
-          ((fx>= b 128) (read-uv raw (fx+ pos 1) end (fx+ sh 7) v))
-          ((or (fx> v 4294967295) (and (fx> sh 0) (fx= b 0))) -1)
-          (t (fx+ (fxshl (fx+ pos 1) 32) v))))))
+    (cond
+      ((and (fx= sh 0) (fx<= (fx+ pos 4) end))
+       (let* ((w (ext-bytes-u32-at raw pos)) (v (fxor (fxand w 127) (fxand (fxshr w 1) 16256))))
+         (cond
+           ((fx= (fxand w 128) 0) (fxor (fxshl (fx+ pos 1) 32) (fxand w 127)))
+           ((fx>= (fxand w 32768) 32768) (read-uv raw (fx+ pos 2) end 14 v))
+           ((fx< v 128) -1)
+           (t (fxor (fxshl (fx+ pos 2) 32) v)))))
+      ((or (fx>= pos end) (fx> sh 28)) -1)
+      (t
+       (let* ((b (ext-bytes-u8-at raw pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
+         (cond
+           ((fx>= b 128) (read-uv raw (fx+ pos 1) end (fx+ sh 7) v))
+           ((or (fx> v 4294967295) (and (fx> sh 0) (fx= b 0))) -1)
+           (t (fx+ (fxshl (fx+ pos 1) 32) v)))))))
 
   ;; Visit only set field bits. An empty output skips the TFs; a malformed varint returns next-pos -1.
   (def read-tfs ((raw ext-bytes) (pos i64) (end i64) (fm i64) (f i64) (out (!vec i64))) -> (values (vec i64) i64)

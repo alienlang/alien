@@ -8,7 +8,7 @@
     SearchToken searchtoken-text searchtoken-cp-len
     TokenizedQuery tokenizedquery-tokens tokenizedquery-ends-with-sep
     fold-v1-cp is-combining-mark-p is-token-cp-p
-    tokenize-text tokenize-query count-folded-cps
+    tokenize-text tokenize-query count-folded-cps utf8-valid-p
     norm-encode norm-decode
     bm25-ln bm25-idf bm25-idf-or-0 bm25-field-score bm25-score-or-0)
 
@@ -209,10 +209,7 @@
                      (let* ((m (fx- 0 r)) (e (fxshr m 2)) (k (fxand m 3)) (cnt (fx- e i)))
                        (cond
                          ((fx= k 1) (tok-loop s e sb (fx- i e) acc))
-                         ((fx= k 2)
-                          (let* (((sb2 !strbuf) (push-ascii-run! sb s i e))
-                                 (toks (cons (make-searchtoken (strbuf-to-str sb2) cnt) acc)))
-                            (tok-loop s (fx+ e 1) (strbuf-new 16) 0 toks)))
+                         ((fx= k 2) (tok-loop s (fx+ e 1) sb 0 (short-token s i e t acc)))
                          (t (tok-loop s e (push-ascii-run! sb s i e) cnt acc)))))))))
             (let* ((pk (utf8-wide-cp s i n b)) (cp (fxand pk 4194303)) (nxt (fxshr pk 22)))
               (cond
@@ -304,6 +301,9 @@
   ;; removal and step 3 fold-v1 expansions; rejects invalid UTF-8).
   (def count-folded-cps ((s str)) -> (res/Result i64 NormErr)
     (count-cps-loop s 0 (string-length s) 0))
+
+  ;; True iff s is valid UTF-8 under strict RFC 3629.
+  (def utf8-valid-p ((s str)) -> bool (match (count-folded-cps s) ((res/Ok _) t) ((res/Err _) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Integer-Exact Field-Length Norm Codec (Section 7.3)

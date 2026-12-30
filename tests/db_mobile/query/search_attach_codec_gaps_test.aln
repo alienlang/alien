@@ -1,8 +1,13 @@
 ;;; ADMD adjustment terms must obey every RFC 3629 byte boundary after CRC validation.
-;;; Each row changes one term byte; lengths, bitmap, counts and adjustment stay identical.
+;;; Each row changes one term byte; lengths, bitmap, counts and adjustment stay identical. Behind them, damaged, forged and window-sized
+;;; segments pin what every reader, validator and encoder of ADMF and ADMD accepts, refuses and returns.
 
 (import result :as res)
+(import db.types :as dbt)
+(import db_mobile.search :as srch)
 (import db_mobile.search_attach :as sa)
+(import db_mobile.search_seg :as ss)
+(import db_mobile.search_util :as su)
 
 ;; A byte list keeps both valid Unicode controls and malformed terms ASCII in this file.
 (def- term-bytes ((xs (list i64))) -> str
@@ -86,8 +91,451 @@
 (def- check-version () -> i64
   (if (and (valid-deletion-p "a" 1) (refused-deletion-p "a" 0)) 0 106))
 
-;; Require all 24 byte boundaries plus the independent header boundary in this capability-free matrix.
+;; ---------------------------------------------------------------------------
+;; Damaged ADMF and ADMD segments under a valid CRC
+;; ---------------------------------------------------------------------------
+;; Each damaged copy of a small segment goes through the full open, the fast open, the deletion decoder and attachment, and every
+;; accessor. The pinned CRCs of all results come from the byte-at-a-time readers that the windowed ones replaced, so a reader
+;; that accepts, refuses or decodes one byte differently changes them.
+
+;; Step of the generator for documents and damage.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Bits 7 and up of r modulo n.
+(def- draw ((r i64) (n i64)) -> i64 (fxmod (fxshr r 7) n))
+
+;; The string s repeated n times.
+(def- times ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (times s (fx- n 1)))))
+
+;; Terms with shared prefixes, one-letter and non-ASCII terms, and terms that are longer than a window of the dictionary.
+(def- words () -> (vec str)
+  (vec "a" "ab" "abc" "abcd" "abd" "b" "ba" "bee" "beta" (term-bytes (list 195 169 116)) (term-bytes (list 227 129 130)) "x1" "x12" "x123"
+       (cat "m" (times "xy" 9)) (cat "n" (times "yz" 11) "a") (cat "n" (times "yz" 11) "b") (cat "p" (times "u" 27)) (cat "r" (times "v" 24))
+       "om" "omega" "omicron" "zz" "to" "tau" (cat "long" (times "q" 300)) (cat "long" (times "q" 270) "z") (cat "long" (times "q" 90)) "lo" "lon"))
+
+;; n words, each followed by a space.
+(def- text ((n i64) (r i64) (acc str)) -> str
+  (if (fx<= n 0) acc (text (fx- n 1) (lcg r) (cat acc (vec-ref (words) (draw r (vec-len (words)))) " "))))
+
+;; Static rank of a row: none, small, or at either end of the integer range.
+(def- rank ((r i64)) -> dbt/DbVal
+  (case (draw r 8)
+    (0 (dbt/DbNull)) (1 (dbt/DbNull)) (2 (dbt/DbInt (dbt/DB-I61-MAX))) (3 (dbt/DbInt (dbt/DB-I61-MIN))) (t (dbt/DbInt (fxshr (draw r 40) 3)))))
+
+;; Rows i..n-1 with a rank and three texts. The keys ascend from below 0 on; every row has the word "abc" if all is set.
+(def- rows ((i i64) (n i64) (r i64) (all bool) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx>= i n)
+    (reverse acc)
+    (rows (fx+ i 1) n (lcg (lcg r)) all
+          (cons (cons (fx- (fx* i 3) 20)
+                      (vec (rank (lcg (fx+ r i))) (dbt/DbText (cat (if all "abc " "") (text (fx+ 1 (draw r 5)) (lcg r) "")))
+                           (dbt/DbText (text (draw (lcg r) 4) (fx+ r 9) "")) (dbt/DbText (if (fx= (draw r 3) 0) (times "zz " 140) "b"))))
+                acc))))
+
+;; Definition over the first nf texts. rk is 0 without a rank, 1 for an ascending and 2 for a descending one.
+(def- def-of ((nf i64) (rk i64)) -> srch/SearchDef
+  (srch/make-searchdef 3 2 (case nf (1 (vec (srch/make-fieldspec 1 1.0))) (2 (vec (srch/make-fieldspec 1 1.0) (srch/make-fieldspec 2 2.0)))
+                             (t (vec (srch/make-fieldspec 1 1.0) (srch/make-fieldspec 2 2.0) (srch/make-fieldspec 3 2.0))))
+                       (srch/make-staticrankspec (fx> rk 0) 0 (fx= rk 2))))
+
+;; Delete every step-th key.
+(def- drop-keys ((idx srch/SearchIndex) (pk i64) (end i64) (step i64)) -> srch/SearchIndex
+  (if (fx>= pk end) idx (drop-keys (srch/search-delete idx pk) (fx+ pk (fx* 3 step)) end step)))
+
+;; Encoded segment and deletions of n rows.
+(def- encoded ((n i64) (nf i64) (rk i64) (r i64) (all bool)) -> ss/PersistedSearchSeg
+  (match (srch/search-bulk-load (def-of nf rk) (rows 0 n r all nil))
+    ((res/Err _) (error "load"))
+    ((res/Ok idx)
+     (match (ss/search-index-encode-segs (drop-keys idx 1 (fx* n 3) 4)) ((res/Ok ps) (car ps)) ((res/Err _) (error "encode"))))))
+
+;; Replace the CRC of raw.
+(def- sealed ((raw str)) -> str (let ((n (fx- (len raw) 4))) (cat (sub raw 0 n) (bytes-u32 (bytes-crc32c raw 0 n)))))
+
+;; raw with the bytes of new from raw[i] on.
+(def- patch ((raw str) (i i64) (new str)) -> str (cat (sub raw 0 i) new (sub raw (fx+ i (len new)) (len raw))))
+
+;; raw with d added to the byte raw[i].
+(def- bump ((raw str) (i i64) (d i64)) -> str (patch raw i (bytes-byte (fxand (fx+ (char-code-at raw i) d) 255))))
+
+;; Varints and postings that only a strict reader refuses: 2^32, an overlong zero, an overlong gap, and gaps of two bytes in front of
+;; an empty field mask and of an unknown field.
+(def- bad-bytes () -> (vec str)
+  (vec (term-bytes (list 128 128 128 128 16)) (term-bytes (list 128 0)) (term-bytes (list 133 0 1 0)) (term-bytes (list 200 1 0 0))
+       (term-bytes (list 200 1 64 0)) (term-bytes (list 0 1 255 255 255 127))))
+
+;; Damage raw at a byte in [lo..hi), often one of the last: change a bit, step a byte, step it and one behind it in the same or the
+;; opposite direction, set a boundary value, or write one of the bad byte sequences.
+(def- damage ((raw str) (lo i64) (hi i64) (r i64)) -> str
+  (let* ((w (if (fx= (draw (lcg (fx+ r 3)) 6) 0) 3 (fx- hi lo))) (i (fx- (fx- hi 1) (draw r (if (fx> w 0) w 1)))) (q (lcg r))
+         (bad (vec-ref (bad-bytes) (draw (lcg q) 6))))
+    (case (draw q 14)
+      (0 (patch raw i (bytes-byte (fxxor (char-code-at raw i) 1)))) (1 (patch raw i (bytes-byte (fxxor (char-code-at raw i) 128))))
+      (2 (patch raw i (bytes-byte 0))) (3 (patch raw i (bytes-byte 255))) (4 (bump raw i 1)) (5 (bump raw i -1)) (6 (bump raw i 2))
+      (7 (bump (bump raw i 1) (fx- i 1) -1)) (8 (bump (bump raw i -1) (fx- i 1) 1)) (9 (bump (bump raw i 4) (fx- i 4) 4))
+      (10 (bump (bump raw i 1) (fx- i 4) 1)) (11 (patch raw i (bytes-byte (fxand r 255))))
+      (t (if (fx<= (fx+ i (len bad)) hi) (patch raw i bad) (bump raw i 1))))))
+
+;; Damage one or two bytes of a section of the segment: its header, doc table, term blocks, block index, postings, prefix index or
+;; prefix data.
+(def- damaged ((raw str) (r i64)) -> str
+  (let* ((k (draw r 7)) (lo (case k (0 8) (1 88) (2 (bytes-u32-at raw 36)) (3 (bytes-u32-at raw 40)) (4 (bytes-u32-at raw 44))
+                              (5 (bytes-u32-at raw 48)) (t (bytes-u32-at raw 52))))
+         (hi (case k (0 88) (1 (bytes-u32-at raw 36)) (2 (bytes-u32-at raw 40)) (3 (bytes-u32-at raw 44)) (4 (bytes-u32-at raw 48))
+               (5 (bytes-u32-at raw 52)) (t (fx- (len raw) 4)))) (one (damage raw lo hi (lcg r))))
+    (sealed (if (fx= (fxand r 64) 0) one (damage one lo hi (lcg (fx+ r 5)))))))
+
+;; CRC of s behind the CRC acc.
+(def- mix ((acc i64) (s str)) -> i64 (crc32c-str acc s 0 (len s)))
+
+;; Results of a term lookup.
+(def- mix-info ((acc i64) (ti (? sa/TermInfo))) -> i64
+  (mix acc (if (null ti) "-" (str (list (sa/terminfo-ord ti) (sa/terminfo-df ti) (sa/terminfo-post-off ti) (sa/terminfo-post-len ti))))))
+
+;; Every lookup by a term or a prefix.
+(def- mix-keys ((acc i64) (a sa/SearchSegAttached) (gone (map i64 bool)) (ks (list str))) -> i64
+  (if (null ks)
+    acc
+    (let* ((v (sa/searchsegattached-view a)) (k (car ks)) (r (sa/search-seg-view-prefix-range v k)))
+      (mix-keys (mix (mix-info acc (sa/search-seg-view-find-term v k))
+                     (cat (str r) (str (sa/search-seg-view-pref12-postings v k)) (str (sa/search-seg-view-pref12-top200 v k))
+                          (str (sa/mseg-take-k-exact a gone k 3)) (str (sa/mseg-take-k-prefix a gone k 5)) (str (sa/mseg-term-live-df a (map) k))
+                          (str (map-keys (sa/mseg-add-exact-pks a gone k (map))))
+                          (str (map-keys (sa/mseg-add-range-pks a gone (car r) (cdr r) (map))))))
+                a gone (cdr ks)))))
+
+;; Every dictionary entry with its postings and the TFs of doc ord.
+(def- mix-terms ((acc i64) (v sa/SearchSegView) (ti i64) (pos i64) (cnt i64) (prev str) (ord i64)) -> i64
+  (if (fx>= ti (sa/searchsegview-term-count v))
+    acc
+    (bind (info tm next n) (sa/search-seg-view-next-term v ti pos cnt prev)
+      (if (null info)
+        (mix acc (str ti))
+        (mix-terms (mix (mix-info acc info) (cat tm (str next) (str (sa/search-seg-view-posting-ords v info)) (str (sa/search-seg-view-posting-tfs v info ord))))
+                   v (fx+ ti 1) next n tm (fxmod (fx+ ord 5) (sa/searchsegview-doc-count v)))))))
+
+;; Everything that an attached segment answers, with and without docs that were deleted after it was opened.
+(def- mix-attached ((acc i64) (a sa/SearchSegAttached) (ks (list str))) -> i64
+  (let* ((v (sa/searchsegattached-view a)) (nf (sa/searchsegview-nfields v)) (tfs (sa/mseg-collect-all-tfs a (map 1 t) (map))))
+    (bind (ok1 n1 s1) (sa/mseg-reopen-stats-single a nf)
+      (bind (ok2 pks n2 s2) (sa/mseg-reopen-stats a nf (map 40 t) 3 (vec-make nf 7))
+        (let ((x (mix acc (cat (if ok1 (cat (str n1) (str s1)) "-") (if ok2 (cat (str n2) (str s2) (str (map-keys pks))) "-")
+                               (str (sa/mseg-doc-terms v 2)) (str (map-keys (sa/mseg-full-del-map a (map 1 t)))) (str (map-keys tfs))
+                               (str (get tfs 4))))))
+          (mix-terms (mix-keys (mix-keys x a (map) ks) a (map 0 t 3 t) ks) v 0 0 0 "" 1))))))
+
+;; Error code of an open or a decoder, or 0.
+(def- (code-of a) ((r (res/Result a sa/SearchSegErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sa/search-seg-err-code e))))
+
+;; All results for the segment admf with the deletions admd.
+(def- mix-segment ((acc i64) (admf str) (admd str) (ks (list str))) -> i64
+  (let* ((full (sa/search-seg-open admf)) (fast (sa/search-seg-open-view admf)) (del (sa/search-del-decode admd))
+         (x (mix acc (str (list (code-of full) (code-of fast) (code-of del))))))
+    (match fast
+      ((res/Err _) x)
+      ((res/Ok v)
+       (match del
+         ((res/Err _) x)
+         ((res/Ok d)
+          (match (sa/search-seg-attach-del v d)
+            ((res/Err _) (mix-keys (mix x "refused") (sa/make-searchsegattached v d) (map) ks))
+            ((res/Ok a) (mix-attached x a ks)))))))))
+
+;; Mix n damaged copies of p, whose first one is intact. Every sixth copy has damaged deletions instead of a damaged segment.
+(def- mix-copies ((acc i64) (p ss/PersistedSearchSeg) (n i64) (r i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((seg (ss/persistedsearchseg-seg-bytes p)) (del (ss/persistedsearchseg-del-bytes p)) (k (fxmod n 6)) (w (words)))
+      (mix-copies (mix-segment acc (if (or (fx= k 0) (fx= n 1)) seg (damaged seg r))
+                               (if (and (fx= k 0) (fx> n 1)) (sealed (damage del 8 (fx- (len del) 4) (lcg r))) del)
+                               (list "" "a" "ab" "abc" "b" "be" "lon" "zzz" "0" (vec-ref w (draw r (vec-len w))) (cat (vec-ref w 20) "a")
+                                     (sub (vec-ref w (draw (lcg r) (vec-len w))) 0 2)))
+                  p (fx- n 1) (lcg (fx+ r n))))))
+
+;; Rows: failing check, docs, fields, rank kind, seed, shared word, copies and the pinned CRC of all their results.
+(struct Corpus (code i64) (docs i64) (nf i64) (rk i64) (seed i64) (all bool) (copies i64) (crc i64))
+
+;; Small segments with much damage, and one whose postings and prefix lists are longer than a window.
+(def- corpora () -> (list Corpus)
+  (list (make-corpus 201 1 1 0 5 nil 60 1718394615) (make-corpus 202 9 1 1 11 nil 220 1608425154) (make-corpus 203 14 2 2 7 nil 260 1248891970)
+        (make-corpus 204 23 3 0 3 nil 260 2283190352) (make-corpus 205 33 3 1 29 nil 260 2259471131) (make-corpus 206 40 1 2 17 nil 260 2667653454)
+        (make-corpus 207 230 1 1 13 t 160 3677267515) (make-corpus 208 230 2 0 19 t 60 3546251468) (make-corpus 209 1900 2 2 23 t 8 3548730423)))
+
+;; Compare each corpus with its pinned CRC.
+(def- check-corpora ((xs (list Corpus))) -> i64
+  (if (null xs)
+    0
+    (let* ((c (car xs)) (p (encoded (corpus-docs c) (corpus-nf c) (corpus-rk c) (corpus-seed c) (corpus-all c))))
+      (if (fx= (mix-copies 0 p (corpus-copies c) (lcg (corpus-seed c))) (corpus-crc c)) (check-corpora (cdr xs)) (corpus-code c)))))
+
+;; ---------------------------------------------------------------------------
+;; Damage that keeps every length and sum
+;; ---------------------------------------------------------------------------
+
+;; Split byte sh-1 of entry j >= 1 of the first block from the shared prefix, which takes a byte of zero padding: the term stays the
+;; same, but it shares less than it could. pos is the offset of the entry and prev the term in front of it.
+(def- unshared ((raw str) (pos i64) (prev str)) -> str
+  (let* ((sh (char-code-at raw pos)) (bi (bytes-u32-at raw 40)))
+    (sealed (cat (sub raw 0 pos) (bytes-byte (fx- sh 1)) (bytes-byte (fx+ (char-code-at raw (fx+ pos 1)) 1)) (sub prev (fx- sh 1) sh)
+                 (sub raw (fx+ pos 2) (fx- bi 1)) (sub raw bi (len raw))))))
+
+;; Segment of n docs that have the words tms.
+(def- plain ((n i64) (tms str)) -> ss/PersistedSearchSeg
+  (match (srch/search-bulk-load (def-of 1 0) (plain-rows (fx- n 1) tms nil))
+    ((res/Err _) (error "load"))
+    ((res/Ok idx) (match (ss/search-index-encode-segs idx) ((res/Ok ps) (car ps)) ((res/Err _) (error "encode"))))))
+
+;; Rows 0..i with the text tms.
+(def- plain-rows ((i i64) (tms str) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx< i 0) acc (plain-rows (fx- i 1) tms (cons (cons i (vec (dbt/DbNull) (dbt/DbText tms))) acc))))
+
+;; Error code of the full open of raw.
+(def- open-code ((raw str)) -> i64 (code-of (sa/search-seg-open raw)))
+
+;; A shorter shared prefix, a set padding bit that is counted, and equal keys at both sides of a chunk of the doc table.
+(def- check-balanced () -> i64
+  (let* ((one (ss/persistedsearchseg-seg-bytes (plain 1 "abc abd"))) (tb (bytes-u32-at one 36)) (pos (fx+ tb (fx+ 4 (char-code-at one tb))))
+         (p (plain 9 "a")) (del (ss/persistedsearchseg-del-bytes p)) (big (ss/persistedsearchseg-seg-bytes (plain 1030 "a")))
+         (r (fx+ 88 (fx* 32 1024))) (twin (sealed (patch big r (sub big (fx- r 32) (fx- r 24))))))
+    (cond
+      ((not (fx= (open-code one) 0)) 220)
+      ((not (fx= (open-code (unshared one pos "abc")) 8)) 221)
+      ((not (fx= (code-of (sa/search-del-decode (sealed (bump (bump del 49 128) 36 1)))) 11)) 222)
+      ((not (fx= (open-code big) 0)) 223)
+      ((not (fx= (open-code twin) 7)) 224)
+      (t
+       (match (sa/search-seg-open-view twin)
+         ((res/Err _) 225)
+         ((res/Ok v)
+          (bind (ok _n _s) (sa/mseg-reopen-stats-single (sa/make-searchsegattached v (sa/make-searchdelrec 3 2 1 1030 0 "" (map))) 1)
+            (if ok 226 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Forged segments in memory
+;; ---------------------------------------------------------------------------
+
+;; Error code of encoding a segment of two docs with the terms tms, their postings and the first doc de. Deletions gone with the
+;; adjustments adj are encoded instead if there are any.
+(def- forged-code ((de srch/DocEntry) (tms (vec str)) (posts (vec (vec srch/Posting))) (gone (map i64 bool)) (adj (map str i64))) -> i64
+  (let* ((d2 (srch/make-docentry 9 nil 0 (vec 2) 2)) (pm (map "a" (list 0 1) "b" (list 0 1)))
+         (sg (srch/make-searchseg 1 (vec de d2) (vec (list "a" "b") (list "a" "b")) (map 5 0 9 1) tms posts pm pm gone adj)))
+    (if (null (map-keys gone)) (code-of (ss/search-seg-encode (def-of 1 0) sg)) (code-of (ss/search-del-encode (def-of 1 0) sg)))))
+
+;; Refusals of the encoders next to a segment that they accept.
+(def- check-forged () -> i64
+  (let* ((ok (srch/make-docentry 5 nil 0 (vec 2) 2)) (ab (vec "a" "b")) (p0 (srch/make-posting 0 1 (vec 1))) (p1 (srch/make-posting 1 1 (vec 1)))
+         (ps (vec p0 p1)) (all (vec ps ps)) (none (map)) (n0 (map)) (gone (map 1 t)) (adj (map "a" 1 "b" 1)) (both (map "a" 2 "b" 2)))
+    (cond
+      ((not (fx= (forged-code ok ab all none n0) 0)) 230)
+      ((not (fx= (forged-code (srch/make-docentry 5 nil 4 (vec 2) 2) ab all none n0) 7)) 231)
+      ((not (fx= (forged-code (srch/make-docentry 5 nil 0 (vec 2) 3) ab all none n0) 7)) 232)
+      ((not (fx= (forged-code (srch/make-docentry 9 nil 0 (vec 2) 2) ab all none n0) 7)) 233)
+      ((not (fx= (forged-code ok ab (vec ps (vec p1 p1)) none n0) 8)) 234)
+      ((not (fx= (forged-code ok ab (vec ps (vec)) none n0) 8)) 235)
+      ((not (fx= (forged-code ok (vec "b" "a") all none n0) 8)) 236)
+      ((not (fx= (forged-code ok (vec "a" "a") all none n0) 8)) 237)
+      ((not (fx= (forged-code ok ab all gone adj) 0)) 240)
+      ((not (fx= (forged-code ok ab all gone (map "a" 1)) 11)) 241)
+      ((not (fx= (forged-code ok ab all gone (map "a" 1 "b" 1 "c" 1)) 11)) 242)
+      ((not (fx= (forged-code ok ab all (map 0 t 1 t) both) 0)) 243)
+      ((not (fx= (forged-code ok ab (vec ps (vec p1 p1)) (map 0 t 1 t) both) 11)) 245)
+      ((not (fx= (forged-code ok (vec "b" "a") all gone adj) 11)) 244)
+      (t 0))))
+
+;; Repeat a byte sequence by doubling so large on-wire fixtures take linear time and space.
+(def- repeat-chunk ((s str) (n i64) (acc str)) -> str
+  (cond ((fx= n 0) acc)
+        ((fx= n 1) (cat acc s))
+        (t (repeat-chunk (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 0) acc (cat acc s))))))
+
+;; A damaged but CRC-valid segment with nb blocks of 16 terms, all pointing at the same nd postings.
+(def- overlapping-postings ((nb i64) (nd i64)) -> str
+  (let* ((tail (strbuf-to-str (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! (strbuf-new 12) nd) 0) (fx* nd 3))))
+         (entry (cat (bytes-byte 2) (bytes-byte 1) "b" tail))
+         (dict (cat (bytes-byte 3) "aaa" tail (repeat-chunk entry 15 "")))
+         (tb (fx+ 88 (fx* nd 32))) (bi (fx+ tb (fx+ (sa/pad4-len (len dict)) (len dict)))) (po (fx+ bi (fx* nb 12)))
+         (pi (fx+ po (fx* nd 3))) (pd (fx+ pi 28))
+         (hdr (cat "ADMF" (bytes-u32 1) (bytes-u32 1) (bytes-u32 0) (bytes-u32 nd) (bytes-u32 (fx* nb 16))
+                   (bytes-u32 nb) (bytes-u32 1) (bytes-u32 88) (bytes-u32 tb) (bytes-u32 bi) (bytes-u32 po) (bytes-u32 pi)
+                   (bytes-u32 pd) (bytes-u32 0) (bytes-u32 (fx+ pd 4)) (bytes-u64 3) (bytes-u64 2) (bytes-u64 1)))
+         (block (cat (bytes-u32 0) (bytes-u32 3) (bytes-u32 4097))))
+    (sealed (cat hdr (repeat-chunk (bytes-byte 0) (fx* nd 32) "") dict (repeat-chunk (bytes-byte 0) (sa/pad4-len (len dict)) "")
+                 (repeat-chunk block nb "") (repeat-chunk (term-bytes (list 0 1 1)) nd "") (repeat-chunk (bytes-byte 0) 32 "")))))
+
+;; Every referenced posting is deleted, but only the first term has an adjustment.
+(def- check-overlap ((nb i64) (nd i64) (fail i64)) -> i64
+  (match (sa/search-seg-open-view (overlapping-postings nb nd))
+    ((res/Err _) fail)
+    ((res/Ok v)
+     (let ((dr (sa/make-searchdelrec 3 2 1 nd nd (repeat-chunk (bytes-byte 255) (fxshr (fx+ nd 7) 3) "") (map "aaa" nd))))
+       (match (sa/search-seg-attach-del v dr) ((res/Err (sa/SsegBadDel)) 0) (_ (fx+ fail 1)))))))
+
+;; A forged bitmap affects materialization, but zero declared deletes leave mapped merge and reopen stats unchanged.
+(def- check-forged-del () -> i64
+  (match (sa/search-seg-open (ss/persistedsearchseg-seg-bytes (encoded 2 2 0 83 t)))
+    ((res/Err _) 291)
+    ((res/Ok v)
+     (let* ((dr (sa/make-searchdelrec 3 2 1 2 0 (bytes-byte 1) (map)))
+            (zero (sa/make-searchsegattached v (sa/make-searchdelrec 3 2 1 2 0 (bytes-byte 0) (map)))))
+       (match (sa/search-seg-attach-del v dr)
+         ((res/Err _) 292)
+         ((res/Ok forged)
+          (bind (ok n sums) (sa/mseg-reopen-stats-single zero 2)
+            (bind (fok fn fsums) (sa/mseg-reopen-stats-single forged 2)
+              (bind (mok seen mn msums) (sa/mseg-reopen-stats forged 2 (map) 0 (vec 0 0))
+                (cond
+                  ((not (and ok fok mok (fx= n 2) (fx= fn n) (fx= mn n) (fx= (len seen) 2)
+                             (equal sums fsums) (equal sums msums))) 293)
+                  ((not (equal (sa/mseg-full-del-map forged (map 1 t)) (map 1 t))) 294)
+                  (t (match (ss/search-seg-materialize v 1 dr)
+                       ((res/Err _) 295)
+                       ((res/Ok sg) (if (equal (srch/searchseg-deleted sg) (map 0 t)) 0 296))))))))))))))
+
+;; The map-based completeness check sees out-of-range ordinals in damaged postings, even when the map value is nil.
+(def- check-outside-del () -> i64
+  (let* ((raw (ss/persistedsearchseg-seg-bytes (plain 1 "aaa"))) (pos (bytes-u32-at raw 44)))
+    (match (sa/search-seg-open-view (sealed (patch raw pos (bytes-byte 1))))
+      ((res/Err _) 297)
+      ((res/Ok v)
+       (let ((adjs (map "aaa" 1)) (ks (list "aaa")))
+         (cond ((not (sa/search-seg-view-check-del-complete v (map 1 nil) adjs 1 ks)) 298)
+               ((sa/search-seg-view-check-del-complete v (map 0 t) adjs 1 ks) 299)
+               (t 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Single damaged fields
+;; ---------------------------------------------------------------------------
+
+;; First two live docs of the term "a" in the fast-opened raw, and its list as a prefix.
+(def- reads ((raw str)) -> str
+  (match (sa/search-seg-open-view raw)
+    ((res/Err e) (cat "error " (str (sa/search-seg-err-code e))))
+    ((res/Ok v)
+     (let* ((n (sa/searchsegview-doc-count v)) (a (sa/make-searchsegattached v (sa/make-searchdelrec 3 2 1 n 0 (times (bytes-byte 0) n) (map))))
+            (p (sa/search-seg-view-pref12-postings v "a")))
+       (cat (str (sa/mseg-take-k-exact a (map) "a" 2)) (if (null p) " none" (cat " " (str (len p)))))))))
+
+;; Rows: failing check, damaged segment, error code of its full open, and `reads` of it.
+(struct Field (code i64) (raw str) (open i64) (reads str))
+
+;; First row that does not match, or 0.
+(def- check-fields ((xs (list Field))) -> i64
+  (cond ((null xs) 0)
+        ((and (fx= (open-code (field-raw (car xs))) (field-open (car xs))) (equal (reads (field-raw (car xs))) (field-reads (car xs))))
+         (check-fields (cdr xs)))
+        (t (field-code (car xs)))))
+
+;; raw with one more prefix "z" that no term has: an entry of 28 bytes and lists of one doc behind the others.
+(def- grown ((raw str)) -> str
+  (let* ((pd (bytes-u32-at raw 52)) (n (len raw)) (off (fx- (fx- n 4) pd)))
+    (sealed (cat (sub raw 0 28) (bytes-u32 (fx+ (bytes-u32-at raw 28) 1)) (sub raw 32 52) (bytes-u32 (fx+ pd 28)) (sub raw 56 60)
+                 (bytes-u32 (fx+ n 30)) (sub raw 64 pd) (bytes-u32 1) "z" (times (bytes-byte 0) 7) (bytes-u32 off) (bytes-u32 1)
+                 (bytes-u32 (fx+ off 1)) (bytes-u32 1) (sub raw pd (fx- n 4)) (times (bytes-byte 0) 6)))))
+
+;; raw, whose only prefix has 8 docs, without the last one of them in both lists.
+(def- shrunk ((raw str)) -> str
+  (let ((pi (bytes-u32-at raw 48)) (pd (bytes-u32-at raw 52)))
+    (sealed (cat (sub raw 0 60) (bytes-u32 (fx- (len raw) 2)) (sub raw 64 (fx+ pi 16)) (bytes-u32 7) (bytes-u32 7) (bytes-u32 7)
+                 (sub raw pd (fx+ pd 7)) (sub raw (fx+ pd 8) (fx+ pd 15)) (sub raw (fx- (len raw) 4) (len raw))))))
+
+;; The term "a" of 300, 230 and 8 docs has postings of 3 bytes each: gap, field mask and TF. Their first ones are replaced, and
+;; docs are exchanged in the prefix lists. All docs have equal keys, so the top list has the first 200 of them in order.
+(def- fields () -> (list Field)
+  (let* ((big (ss/persistedsearchseg-seg-bytes (plain 300 "a"))) (mid (ss/persistedsearchseg-seg-bytes (plain 230 "a")))
+         (few (ss/persistedsearchseg-seg-bytes (plain 8 "a"))) (po (bytes-u32-at big 44)) (df (fx+ (bytes-u32-at big 36) 2))
+         (put-at (lambda ((xs (list i64))) -> str (sealed (patch big po (term-bytes xs))))) (pd (bytes-u32-at few 52)))
+    (list
+      (make-field 250 big 0 "(0 1) 300")
+      ;; 2^32 as a gap, an overlong one, and gaps of two bytes in front of an empty mask and of an unknown field.
+      (make-field 251 (funcall put-at (list 128 128 128 128 16 1 1 0)) 9 "nil 300")
+      (make-field 252 (funcall put-at (list 133 0 1 0)) 9 "nil 300")
+      (make-field 253 (funcall put-at (list 200 1 0 0)) 9 "nil 300")
+      (make-field 254 (funcall put-at (list 200 1 64 0)) 9 "nil 300")
+      ;; A TF above the limit of the format only fails the full open.
+      (make-field 255 (sealed (bump (patch big po (term-bytes (list 0 1 128 128 128 2))) df -1)) 9 "(0 1) 300")
+      ;; Doc 200 instead of 199 is the worst one of the top list.
+      (make-field 256 (sealed (bump mid (fx- (len mid) 6) 1)) 10 "(0 1) 230")
+      ;; A list that ends behind the last doc, a padding byte that stands in for a norm, and sections that are not aligned.
+      (make-field 257 (sealed (bump few (fx+ pd 7) 1)) 10 "(0 1) none")
+      (make-field 258 (sealed (bump (bump few (fx+ 88 27) 1) (fx+ 88 24) -1)) 7 "(0 1) 8")
+      (make-field 259 (sealed (bump (bump few 40 -1) 44 -1)) 6 "error 6")
+      ;; A prefix without a term, and one that misses a doc of its term.
+      (make-field 265 (grown few) 10 "(0 1) 8")
+      (make-field 266 (shrunk few) 10 "(0 1) 7"))))
+
+;; Every second of 8 docs has the word "b". Doc 1 takes the place of doc 0 in both lists of that prefix, but not in the postings.
+(def- check-exchange () -> i64
+  (match (srch/search-bulk-load (def-of 1 0) (list (cons 0 (vec (dbt/DbNull) (dbt/DbText "b"))) (cons 1 (vec (dbt/DbNull) (dbt/DbText "c")))
+                                                  (cons 2 (vec (dbt/DbNull) (dbt/DbText "b"))) (cons 3 (vec (dbt/DbNull) (dbt/DbText "c")))
+                                                  (cons 4 (vec (dbt/DbNull) (dbt/DbText "b"))) (cons 5 (vec (dbt/DbNull) (dbt/DbText "b")))))
+    ((res/Err _) 260)
+    ((res/Ok idx)
+     (match (ss/search-index-encode-segs idx)
+       ((res/Err _) 261)
+       ((res/Ok ps)
+        ;; The lists are 0 1 1 0 as gaps and 0 2 4 5 as they are.
+        (let* ((raw (ss/persistedsearchseg-seg-bytes (car ps))) (pd (bytes-u32-at raw 52)))
+          (cond ((not (fx= (open-code raw) 0)) 262)
+                ((not (equal (sub raw pd (fx+ pd 8)) (term-bytes (list 0 1 1 0 0 2 4 5)))) 263)
+                ((not (fx= (open-code (sealed (patch raw pd (term-bytes (list 1 0 1 0 1 2 4 5))))) 10)) 264)
+                (t 0))))))))
+
+;; Sixteen terms of n + 1 bytes with different first letters, from letter i down.
+(def- spread ((i i64) (n i64) (acc str)) -> str
+  (if (fx< i 0) acc (spread (fx- i 1) n (cat (bytes-byte (fx+ 97 i)) (times "q" n) " " acc))))
+
+;; True iff v has the terms of `spread` with their ordinals.
+(def- spread-found-p ((v sa/SearchSegView) (i i64) (n i64)) -> bool
+  (or (fx< i 0)
+      (let ((ti (sa/search-seg-view-find-term v (cat (bytes-byte (fx+ 97 i)) (times "q" n)))))
+        (and (not (null ti)) (fx= (sa/terminfo-ord ti) i) (spread-found-p v (fx- i 1) n)))))
+
+;; The windows of a dictionary block end at each offset inside of an entry for some term length up to n.
+(def- check-windows ((n i64)) -> i64
+  (if (fx<= n 0)
+    0
+    (match (sa/search-seg-open (ss/persistedsearchseg-seg-bytes (plain 1 (spread 15 n ""))))
+      ((res/Err _) 270)
+      ((res/Ok v) (if (spread-found-p v 15 n) (check-windows (fx- n 1)) 271)))))
+
+;; Cover suffixes below, at and above 4 KiB and a comparison crossing two windows before the first mismatch.
+(def- check-wide-dict ((n i64)) -> i64
+  (let* ((pref (cat "a" (repeat-chunk "q" n ""))) (a (cat pref "a")) (b (cat pref "b")) (c (cat pref "c")))
+    (match (sa/search-seg-open (ss/persistedsearchseg-seg-bytes (plain 1 (cat a " " b " " "zzz"))))
+      ((res/Err _) 301)
+      ((res/Ok v)
+       (let ((ta (sa/search-seg-view-find-term v a)) (tb (sa/search-seg-view-find-term v b)) (tz (sa/search-seg-view-find-term v "zzz")))
+         (cond ((or (null ta) (null tb) (null tz) (sa/search-seg-view-find-term v c)) 302)
+               ((not (and (fx= (sa/terminfo-ord ta) 0) (fx= (sa/terminfo-ord tb) 1) (fx= (sa/terminfo-ord tz) 2))) 303)
+               ((not (equal (sa/search-seg-view-prefix-range v pref) (cons 0 2))) 304)
+               (t 0)))))))
+
+;; A term is registered once under its prefixes, and a doc with a repeated or a missing term does not match its postings.
+(def- check-helpers () -> i64
+  (let* ((once (su/delta-inv-add (map) (map) (list "ab") 1)) (twice (su/delta-inv-add (car once) (cdr once) (list "ab") 2))
+         (docs (lambda ((ts (list str)) (want (map str bool))) -> bool (su/reopen-dtvec-ok (vec ts) 0 1 (map 0 want)))) (abc (map "a" t "b" t "c" t)))
+    (cond ((not (equal (cdr twice) (map "a" (list "ab") "ab" (list "ab")))) 280)
+          ((not (equal (car twice) (map "ab" (list 2 1)))) 281)
+          ((not (and (funcall docs (list "c" "b" "a") abc) (funcall docs (list "a" "c" "b") abc))) 282)
+          ((or (funcall docs (list "a" "b" "a") abc) (funcall docs (list "c" "c" "b") abc) (funcall docs (list "c" "b") abc)) 283)
+          (t 0))))
+
+;; First failure of the checks behind the corpora.
+(def- check-rest () -> i64
+  (let ((rs (list (check-balanced) (check-forged) (check-fields (fields)) (check-exchange) (check-windows 40) (check-helpers)
+                  (check-overlap 1 8 285) (check-forged-del) (check-outside-del)
+                  (check-wide-dict 4070) (check-wide-dict 4094) (check-wide-dict 8200)
+                  ;; 2,048 blocks * 16 terms * 65,536 deleted postings is one more than signed i32 can hold.
+                  (check-overlap 2048 65536 287))))
+    (fold-codes rs)))
+
+;; First code that is not 0, or 0.
+(def- fold-codes ((rs (list i64))) -> i64 (cond ((null rs) 0) ((fx= (car rs) 0) (fold-codes (cdr rs))) (t (car rs))))
+
+;; Require all 24 byte boundaries plus the independent header boundary in this capability-free matrix, then the damaged and forged segments.
 (def main () -> i64
   (let ((xs (boundaries)))
     (if (fx= (len xs) 24)
-      (let ((rc (check-version))) (if (fx= rc 0) (check-boundaries xs) rc)) 126)))
+      (let* ((rc (check-version)) (rb (if (fx= rc 0) (check-boundaries xs) rc)) (rd (if (fx= rb 0) (check-corpora (corpora)) rb)))
+        (if (fx= rd 0) (check-rest) rd))
+      126)))

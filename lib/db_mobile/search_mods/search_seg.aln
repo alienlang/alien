@@ -39,7 +39,6 @@
 
   (import result :as res)
   (import db.types :as dbt)
-  (import db_mobile.codec :as cd)
   (import db_mobile.segment :as seg)
   (import db_mobile.search_norm :as sn)
   (import db_mobile.search_util :as su)
@@ -143,44 +142,28 @@
   ;; True iff exact-int n lies in canonical signed 61-bit range [-2^60, 2^60 - 1].
   (def- i61-ok-p ((n int)) -> bool (su/int-in-range-p n (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
 
-  ;; Sum decoded norm lengths across norm-bytes[i..nf) (100% tail-recursive).
-  (def- sum-decoded-norms ((norms (vec i64)) (i i64) (nf i64) (acc i64)) -> i64
-    (if (fx>= i nf)
-      acc
-      (sum-decoded-norms norms (fx+ i 1) nf (fx+ acc (sn/norm-decode (vec-ref norms i))))))
-
   ;; ---------------------------------------------------------------------------
   ;; ADMF v1 Encoding (Zero-Copy Streaming CRC32C)
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate norm bytes in exact-int range [0, 255] (100% tail-recursive).
-  (def- norms-ok-p ((norms (vec i64)) (i i64) (nf i64)) -> bool
-    (if (fx>= i nf)
-      t
-      (and (su/int-in-range-p (vec-ref norms i) 0 255) (norms-ok-p norms (fx+ i 1) nf))))
-
   ;; Preflight-validate sorted document table before allocating !strbuf (100% tail-recursive).
-  (def- doc-table-ok-p ((dvec (vec srch/DocEntry)) (ord i64) (nd i64) (nf i64) (rk-has bool)
-                        (has-prev bool) (prev-pk i64)) -> bool
+  (def- doc-table-ok-p ((dvec (vec srch/DocEntry)) (ord i64) (nd i64) (nf i64) (rk-has bool) (prev-pk i64)) -> bool
     (if (fx>= ord nd)
       t
       (let* ((de (vec-ref dvec ord))
              (pk (srch/docentry-pk de))
              (hr (srch/docentry-has-rank de))
              (rv (srch/docentry-rank-val de))
-             (norms (srch/docentry-norm-bytes de))
-             (dsum (srch/docentry-decoded-sum de)))
+             (norms (srch/docentry-norm-bytes de)))
         (if (or (not (i61-ok-p pk))
-                (and has-prev (fx<= (fx+ pk 0) prev-pk))
+                (and (fx> ord 0) (fx<= (fx+ pk 0) prev-pk))
                 (and hr (not rk-has))
-                (and (not hr) (not (su/int-in-range-p rv 0 0)))
-                (not (i61-ok-p rv))
-                (not (fx= (vec-len norms) nf))
-                (not (norms-ok-p norms 0 nf)))
+                (not (if hr (i61-ok-p rv) (su/int-in-range-p rv 0 0)))
+                (not (fx= (vec-len norms) nf)))
           nil
-          (let ((sum (sum-decoded-norms norms 0 nf 0)))
-            (and (su/int-in-range-p dsum sum sum)
-                 (doc-table-ok-p dvec (fx+ ord 1) nd nf rk-has t (fx+ pk 0))))))))
+          (bind (ok sum) (su/norms-valid-sum norms 0 nf 0)
+            (and ok (su/int-in-range-p (srch/docentry-decoded-sum de) sum sum)
+                 (doc-table-ok-p dvec (fx+ ord 1) nd nf rk-has (fx+ pk 0))))))))
 
   ;; Push validated nfields norm bytes into sb (100% tail-recursive).
   (def- push-norms! ((norms (vec i64)) (i i64) (nf i64) (sb !strbuf)) -> !strbuf
@@ -193,55 +176,42 @@
       sb
       (let* ((de (vec-ref dvec ord))
              (hr (srch/docentry-has-rank de))
-             ((sb1 !strbuf) (cd/push-i61! sb (srch/docentry-pk de)))
+             ((sb1 !strbuf) (su/push-i61! sb (srch/docentry-pk de)))
              ((sb2 !strbuf) (strbuf-push-u32! sb1 (if hr 1 0)))
              ((sb3 !strbuf) (strbuf-push-u32! sb2 (srch/docentry-decoded-sum de)))
-             ((sb4 !strbuf) (cd/push-i61! sb3 (if hr (srch/docentry-rank-val de) 0)))
+             ((sb4 !strbuf) (su/push-i61! sb3 (if hr (srch/docentry-rank-val de) 0)))
              ((sb5 !strbuf) (su/push-zeros! (push-norms! (srch/docentry-norm-bytes de) 0 nf sb4) pad-n)))
         (encode-doc-table! dvec (fx+ ord 1) nd nf pad-n sb5))))
 
-  ;; Preflight-validate per-set-field TFs matching fmask with exact-int guards (100% tail-recursive).
-  (def- posting-tfs-ok-p ((tfs (vec i64)) (fmask i64) (f i64) (nf i64)) -> bool
-    (if (fx>= f nf)
-      t
-      (let* ((tf (vec-ref tfs f))
-             (bit (not (fx= (fxand fmask (fxshl 1 f)) 0))))
-        (and (if bit (su/int-in-range-p tf 1 (ADMF-MAX-TF)) (su/int-in-range-p tf 0 0))
-             (posting-tfs-ok-p tfs fmask (fx+ f 1) nf)))))
-
   ;; Preflight-validate one term's sorted `(vec Posting)` with exact-int guards (100% tail-recursive).
-  (def- term-postings-ok-p ((pv (vec srch/Posting)) (i i64) (df i64) (nd i64) (nf i64) (max-mask i64)
-                            (has-prev bool) (prev-ord i64)) -> bool
-    (if (fx>= i df)
+  (def- term-postings-ok-p ((pv (vec srch/Posting)) (i i64) (nd i64) (nf i64) (prev-ord i64)) -> bool
+    (if (fx>= i (vec-len pv))
       t
       (let* ((p (vec-ref pv i))
              (ord (srch/posting-ord p))
              (fm (srch/posting-fmask p))
              (tfs (srch/posting-tfs p)))
-        (if (or (not (su/int-in-range-p ord 0 (fx- nd 1)))
-                (and has-prev (fx<= (fx+ ord 0) prev-ord))
-                (not (su/int-in-range-p fm 1 max-mask))
-                (not (fx= (vec-len tfs) nf))
-                (not (posting-tfs-ok-p tfs (fx+ fm 0) 0 nf)))
-          nil
-          (term-postings-ok-p pv (fx+ i 1) df nd nf max-mask t (fx+ ord 0))))))
+        (and (su/int-in-range-p ord (fx+ prev-ord 1) (fx- nd 1))
+             (su/int-in-range-p fm 1 (fx- (fxshl 1 nf) 1))
+             (fx= (vec-len tfs) nf)
+             (su/reopen-tfs-ok-p tfs (fx+ fm 0) 0 nf)
+             (term-postings-ok-p pv (fx+ i 1) nd nf (fx+ ord 0))))))
 
   ;; Preflight-validate sorted terms & postings before allocating !strbuf (100% tail-recursive).
   (def- terms-and-postings-ok-p ((tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64)
-                                 (nd i64) (nf i64) (max-mask i64) (has-prev bool) (prev-tm str)) -> bool
+                                 (nd i64) (nf i64) (prev-tm str)) -> bool
     (if (fx>= ti nt)
       t
-      (let* ((tm (vec-ref tvec ti))
-             (tlen (len tm))
-             (pv (vec-ref pvec ti))
-             (df (vec-len pv)))
-        (if (or (fx<= tlen 0) (fx> tlen (ADMF-MAX-TERM-BYTES))
-                (fx< (sa/utf8-count-cps tm tlen) 1)
-                (and has-prev (fx<= (su/str-cmp tm prev-tm) 0))
-                (fx<= df 0) (fx> df nd)
-                (not (term-postings-ok-p pv 0 df nd nf max-mask nil 0)))
-          nil
-          (terms-and-postings-ok-p tvec pvec (fx+ ti 1) nt nd nf max-mask t tm)))))
+      (let* ((tm (vec-ref tvec ti)) (pv (vec-ref pvec ti)) (df (vec-len pv)))
+        (and (term-ok-p tm)
+             (fx> (su/str-cmp tm prev-tm) 0)
+             (fx> df 0) (fx<= df nd)
+             (term-postings-ok-p pv 0 nd nf -1)
+             (terms-and-postings-ok-p tvec pvec (fx+ ti 1) nt nd nf tm)))))
+
+  ;; True iff tm is a non-empty UTF-8 term within the size limit.
+  (def- term-ok-p ((tm str)) -> bool
+    (and (fx> (len tm) 0) (fx<= (len tm) (ADMF-MAX-TERM-BYTES)) (sn/utf8-valid-p tm)))
 
   ;; Push validated per-set-field (tf - 1) varints into sb (100% tail-recursive).
   (def- encode-posting-tfs! ((tfs (vec i64)) (fmask i64) (f i64) (nf i64) (sb !strbuf)) -> !strbuf
@@ -253,17 +223,15 @@
                              (su/push-uvarint! sb (fx- (vec-ref tfs f) 1))))))
 
   ;; Encode one validated term's `(vec Posting)` as delta-varints into sb (100% tail-recursive).
-  (def- encode-term-postings! ((pv (vec srch/Posting)) (i i64) (df i64) (nf i64)
-                               (has-prev bool) (prev-ord i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i df)
+  (def- encode-term-postings! ((pv (vec srch/Posting)) (i i64) (nf i64) (prev-ord i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (vec-len pv))
       sb
       (let* ((p (vec-ref pv i))
              (ord (srch/posting-ord p))
              (fm (srch/posting-fmask p))
-             (delta (if has-prev (fx- (fx- ord prev-ord) 1) ord))
-             ((sb1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb delta) fm))
+             ((sb1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb (fx- (fx- ord prev-ord) 1)) fm))
              ((sb2 !strbuf) (encode-posting-tfs! (srch/posting-tfs p) fm 0 nf sb1)))
-        (encode-term-postings! pv (fx+ i 1) df nf t ord sb2))))
+        (encode-term-postings! pv (fx+ i 1) nf ord sb2))))
 
   ;; Encode all validated terms into front-coded 16-term blocks (`s-tb`), block index (`s-bi`), and postings (`s-po`).
   (def- encode-terms-and-postings! ((tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64)
@@ -277,7 +245,7 @@
              (df (vec-len pv))
              (in-blk (fxmod ti (ADMF-BLOCK-SIZE)))
              (post-off (strbuf-len po-sb))
-             ((po-sb1 !strbuf) (encode-term-postings! pv 0 df nf nil 0 po-sb))
+             ((po-sb1 !strbuf) (encode-term-postings! pv 0 nf -1 po-sb))
              (post-len (fx- (strbuf-len po-sb1) post-off)))
         (if (fx= in-blk 0)
           (let* ((blk-off (strbuf-len tb-sb))
@@ -300,12 +268,10 @@
             (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi-sb po-sb1))))))
 
   ;; Push validated strictly ascending ordinals as delta-varints into sb (100% tail-recursive).
-  (def- push-delta-ords! ((ords (list i64)) (has-prev bool) (prev i64) (sb !strbuf)) -> !strbuf
+  (def- push-delta-ords! ((ords (list i64)) (prev i64) (sb !strbuf)) -> !strbuf
     (if (null ords)
       sb
-      (let* ((o (car ords))
-             (delta (if has-prev (fx- (fx- o prev) 1) o)))
-        (push-delta-ords! (cdr ords) t o (su/push-uvarint! sb delta)))))
+      (push-delta-ords! (cdr ords) (car ords) (su/push-uvarint! sb (fx- (fx- (car ords) prev) 1)))))
 
   ;; One list of a segment in memory with nf fields, as `search-seg-encode` writes it: the postings of its i-th term, or
   ;; the docs of its i-th prefix when that is given as pref.
@@ -321,8 +287,8 @@
                                           (sv/compactseg-fast-tf2 cs) nf lo hi -1)
                  (sv/push-delta-i32! sb (sv/compactseg-p12-post-ords cs) lo hi -1)))))
           ((null pref)
-           (let ((pv (vec-ref (srch/searchseg-postings sg) i))) (encode-term-postings! pv 0 (vec-len pv) nf nil 0 sb)))
-          (t (push-delta-ords! (get (srch/searchseg-pref12-postings sg) pref) nil 0 sb))))))
+           (encode-term-postings! (vec-ref (srch/searchseg-postings sg) i) 0 nf -1 sb))
+          (t (push-delta-ords! (get (srch/searchseg-pref12-postings sg) pref) -1 sb))))))
 
   ;; Push validated raw varint ordinals into sb (100% tail-recursive).
   (def- push-raw-ords! ((ords (list i64)) (sb !strbuf)) -> !strbuf
@@ -336,11 +302,11 @@
       (let* ((pref (car ks))
              (plen (len pref))
              (pords (get pm pref))
-             (tords (if (has tm pref) (get tm pref) nil))
+             (tords (map-get-or tm pref nil))
              (pcnt (len pords))
              (tcnt (len tords))
              (poff (strbuf-len pd-sb))
-             ((pd1 !strbuf) (push-delta-ords! pords nil 0 pd-sb))
+             ((pd1 !strbuf) (push-delta-ords! pords -1 pd-sb))
              (toff (strbuf-len pd1))
              ((pd2 !strbuf) (push-raw-ords! tords pd1))
              ((pi1 !strbuf) (strbuf-push-u32! pi-sb plen))
@@ -383,12 +349,8 @@
                (c5 (crc32c-str (if (fx= p-po 0) c4 (crc32c-str c4 hdr 56 p-po)) s-pi 0 (len s-pi)))
                (crc (crc32c-str c5 s-pd 0 (len s-pd)))
                ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) s-doc) s-tb))
-               ((o2 !strbuf) (if (fx>= p-tb 2) (strbuf-push-u16! o1 0) o1))
-               ((o2b !strbuf) (if (fx= (fxand p-tb 1) 0) o2 (strbuf-push-byte! o2 0)))
-               ((o3 !strbuf) (strbuf-push-str! (strbuf-push-str! o2b s-bi) s-po))
-               ((o4 !strbuf) (if (fx>= p-po 2) (strbuf-push-u16! o3 0) o3))
-               ((o4b !strbuf) (if (fx= (fxand p-po 1) 0) o4 (strbuf-push-byte! o4 0)))
-               ((o5 !strbuf) (strbuf-push-str! (strbuf-push-str! o4b s-pi) s-pd)))
+               ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! (su/push-zeros! o1 p-tb) s-bi) s-po))
+               ((o5 !strbuf) (strbuf-push-str! (strbuf-push-str! (su/push-zeros! o2 p-po) s-pi) s-pd)))
           (res/Ok (strbuf-to-str (strbuf-push-u32! o5 crc)))))))
 
   ;; Check the common header ranges before either compact or materialized sections are encoded.
@@ -414,7 +376,7 @@
                  (cs (srch/searchseg-compact sg)))
             (if (not (null cs))
               (let* ((nd (sv/compactseg-nd cs)) (nt (sv/compactseg-nt cs))
-                     (nb (if (fx= nt 0) 0 (fx/ (fx+ nt (fx- (ADMF-BLOCK-SIZE) 1)) (ADMF-BLOCK-SIZE))))
+                     (nb (fxshr (fx+ nt 15) 4))
                      (np12 (sv/compactseg-np12 cs))
                      (rk-match (and (equal rk-has (sv/compactseg-rk-has cs))
                                     (or (not rk-has)
@@ -431,15 +393,15 @@
                      (finish-admf-body! tid dver sid nf flags nd nt nb np12 s-doc s-tb0 s-bi s-po0 s-pi s-pd)))))
               (let* ((dvec (srch/searchseg-docs sg)) (nd (vec-len dvec))
                      (tvec (srch/searchseg-terms sg)) (pvec (srch/searchseg-postings sg)) (nt (vec-len tvec))
-                     (nb (if (fx= nt 0) 0 (fx/ (fx+ nt (fx- (ADMF-BLOCK-SIZE) 1)) (ADMF-BLOCK-SIZE))))
+                     (nb (fxshr (fx+ nt 15) 4))
                      (pm (srch/searchseg-pref12-postings sg)) (tm (srch/searchseg-pref12-top200 sg))
-                     (pks (map-keys pm)) (np12 (len pm)) (max-mask (fx- (fxshl 1 nf) 1)))
+                     (pks (map-keys pm)) (np12 (len pm)))
                 (cond
                   ((or (not (admf-encode-header-ok-p tid dver sid nd nt np12)) (not (fx= nt (vec-len pvec))))
                    (res/Err (sa/SsegBadArg)))
                   ((fx> (fx+ (ADMF-MIN-BYTES) (fx* nd stride)) (ADMF-MAX-BYTES)) (res/Err (sa/SsegTooLarge)))
-                  ((not (doc-table-ok-p dvec 0 nd nf rk-has nil 0)) (res/Err (sa/SsegBadDocTable)))
-                  ((not (terms-and-postings-ok-p tvec pvec 0 nt nd nf max-mask nil "")) (res/Err (sa/SsegBadTermDict)))
+                  ((not (doc-table-ok-p dvec 0 nd nf rk-has 0)) (res/Err (sa/SsegBadDocTable)))
+                  ((not (terms-and-postings-ok-p tvec pvec 0 nt nd nf "")) (res/Err (sa/SsegBadTermDict)))
                   ((not (srch/search-seg-pref12-ok-p sg rk)) (res/Err (sa/SsegBadPref12)))
                   (t
                    (let ((s-doc (strbuf-to-str (encode-doc-table! dvec 0 nd nf (fx- stride (fx+ 24 nf))
@@ -484,7 +446,7 @@
   ;; Find contiguous term-ordinal range (lo . hi) for prefix pref.
   (def search-seg-view-prefix-range ((v SearchSegView) (pref str)) -> (pair i64 i64)
     (sa/search-seg-view-prefix-range v pref))
-  ;; Zero-alloc streaming TF lookup for ordinal ord in term ti directly on ADMF ext-bytes.
+  ;; Streaming TF lookup for ordinal ord in term ti directly on ADMF ext-bytes.
   (def search-seg-view-posting-tfs ((v SearchSegView) (ti TermInfo) (ord i64)) -> (? (vec i64))
     (sa/search-seg-view-posting-tfs v ti ord))
   ;; Return ascending document ordinals from term ti directly from ADMF ext-bytes.
@@ -512,109 +474,59 @@
     (sa/search-seg-attached-live-df att term))
 
   ;; ---------------------------------------------------------------------------
-  ;; ADMD v1 Deletion Segment Encoder (R15-1 Zero-Allocation Completeness Check)
+  ;; ADMD v1 Deletion Segment Encoder (R15-1 Completeness Check)
   ;; ---------------------------------------------------------------------------
-
-  ;; Build exact deleted-ordinal bitmap byte at index bi from deleted map del-m (tail-rec).
-  (def- build-bitmap-byte ((del-m (map i64 bool)) (base-ord i64) (nd i64) (bit i64)
-                           (acc i64) (cnt i64)) -> (values i64 i64)
-    (let ((ord (fx+ base-ord bit)))
-      (cond
-        ((or (fx>= bit 8) (fx>= ord nd)) (values acc cnt))
-        ((has del-m ord)
-         (build-bitmap-byte del-m base-ord nd (fx+ bit 1) (fxor acc (fxshl 1 bit)) (fx+ cnt 1)))
-        (t (build-bitmap-byte del-m base-ord nd (fx+ bit 1) acc cnt)))))
-
-  ;; Push (nd + 7) / 8 bitmap bytes into sb, returning (deleted-count, bitmap-str) (100% tail-recursive).
-  (def- encode-bitmap! ((del-m (map i64 bool)) (bi i64) (nbytes i64) (nd i64) (dcnt i64) (sb !strbuf))
-      -> (values i64 str)
-    (if (fx>= bi nbytes)
-      (values dcnt (strbuf-to-str sb))
-      (bind (bv bc) (build-bitmap-byte del-m (fx* bi 8) nd 0 0 0)
-        (encode-bitmap! del-m (fx+ bi 1) nbytes nd (fx+ dcnt bc) (strbuf-push-byte! sb bv)))))
-
-  ;; Verify every key in del-m is an exact-int in [0, nd) (100% tail-recursive).
-  (def- del-keys-valid-p ((ks (list i64)) (nd i64)) -> bool
-    (or (null ks) (and (su/int-in-range-p (car ks) 0 (fx- nd 1)) (del-keys-valid-p (cdr ks) nd))))
 
   ;; Preflight-validate sorted per-term delete adjustments (adj exact-int in [1, dcnt]; tail-rec).
   (def- del-adjs-ok-p ((ks (list str)) (adj-m (map str i64)) (dcnt i64)) -> bool
-    (if (null ks)
-      t
-      (let* ((tm (car ks))
-             (tlen (len tm))
-             (adj (get adj-m tm)))
-        (if (or (fx< tlen 1) (fx> tlen (ADMF-MAX-TERM-BYTES))
-                (fx< (sa/utf8-count-cps tm tlen) 1)
-                (not (su/int-in-range-p adj 1 dcnt)))
-          nil
-          (del-adjs-ok-p (cdr ks) adj-m dcnt)))))
+    (or (null ks)
+        (and (term-ok-p (car ks)) (su/int-in-range-p (get adj-m (car ks)) 1 dcnt) (del-adjs-ok-p (cdr ks) adj-m dcnt))))
 
-  ;; Validate strictly ascending unique ordinals in pv (< nd) and count those present in del-m (tail-rec).
-  (def- count-del-pvec ((pv (vec srch/Posting)) (i i64) (df i64) (nd i64) (del-m (map i64 bool))
-                        (has-prev bool) (prev i64) (acc i64)) -> (values bool i64)
-    (if (fx>= i df)
-      (values t acc)
+  ;; Validate strictly ascending unique ordinals in pv (< nd) and count those with a bit in bm, or return -1 (tail-rec).
+  (def- count-del-pvec ((pv (vec srch/Posting)) (i i64) (nd i64) (bm str) (prev i64) (acc i64)) -> i64
+    (if (fx>= i (vec-len pv))
+      acc
       (let ((o (srch/posting-ord (vec-ref pv i))))
-        (if (or (not (su/int-in-range-p o 0 (fx- nd 1))) (and has-prev (fx<= o prev)))
-          (values nil 0)
-          (count-del-pvec pv (fx+ i 1) df nd del-m t o (if (has del-m o) (fx+ acc 1) acc))))))
-
-  ;; Verify strictly ascending tvec, ascending unique postings, and exact adj-m agreement across all terms.
-  (def- del-adjs-match-seg-p ((tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64) (nd i64)
-                              (del-m (map i64 bool)) (adj-m (map str i64)) (has-prev bool) (prev-tm str)
-                              (seen i64)) -> bool
-    (if (fx>= ti nt)
-      (fx= seen (len adj-m))
-      (let* ((tm (vec-ref tvec ti)) (pv (vec-ref pvec ti)))
-        (if (or (fx<= (len tm) 0) (and has-prev (fx<= (su/str-cmp tm prev-tm) 0)))
-          nil
-          (bind (pok dc) (count-del-pvec pv 0 (vec-len pv) nd del-m nil 0 0)
-            (let* ((has-a (has adj-m tm))
-                   (av (if has-a (fx+ (get adj-m tm) 0) 0)))
-              (if (or (not pok) (not (fx= dc av)))
-                nil
-                (del-adjs-match-seg-p tvec pvec (fx+ ti 1) nt nd del-m adj-m t tm
-                                      (if has-a (fx+ seen 1) seen)))))))))
+        (if (su/int-in-range-p o (fx+ prev 1) (fx- nd 1))
+          (count-del-pvec pv (fx+ i 1) nd bm (fx+ o 0) (if (sa/del-bit-p bm nd (fx+ o 0)) (fx+ acc 1) acc))
+          -1))))
 
   ;; Count deleted ordinals in CompactSeg posting slice [i..hi) without materializing Posting vecs (tail-rec).
-  (def- count-del-cseg-slice ((pords i32-vec) (i i64) (hi i64) (del-m (map i64 bool)) (acc i64)) -> i64
+  (def- count-del-cseg-slice ((pords i32-vec) (i i64) (hi i64) (nd i64) (bm str) (acc i64)) -> i64
     (if (fx>= i hi)
       acc
-      (count-del-cseg-slice pords (fx+ i 1) hi del-m (if (has del-m (i32-vec-ref pords i)) (fx+ acc 1) acc))))
+      (count-del-cseg-slice pords (fx+ i 1) hi nd bm (if (sa/del-bit-p bm nd (i32-vec-ref pords i)) (fx+ acc 1) acc))))
 
-  ;; Verify CompactSeg term-del-adj matches exact deleted postings without materializing postings (tail-rec).
-  (def- del-adjs-match-cseg-p ((cs sv/CompactSeg) (ti i64) (nt i64) (del-m (map i64 bool))
-                               (adj-m (map str i64)) (seen i64)) -> bool
+  ;; Verify for the terms ti..nt-1 of a segment in memory that adj-m has exactly their deleted postings, and nothing else if seen
+  ;; terms in front of them are in it. A materialized segment, which has no cs, is also checked for ascending terms and postings
+  ;; (100% tail-recursive).
+  (def- del-adjs-match-p ((cs (? sv/CompactSeg)) (tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64) (nd i64)
+                          (bm str) (adj-m (map str i64)) (prev-tm str) (seen i64)) -> bool
     (if (fx>= ti nt)
       (fx= seen (len adj-m))
-      (let* ((tm (vec-ref (sv/compactseg-terms cs) ti))
-             (po (sv/compactseg-post-off cs))
-             (dc (count-del-cseg-slice (sv/compactseg-post-ords cs) (i32-vec-ref po ti)
-                                       (i32-vec-ref po (fx+ ti 1)) del-m 0))
-             (has-a (has adj-m tm))
-             (av (if has-a (fx+ (get adj-m tm) 0) 0)))
-        (if (not (fx= dc av))
-          nil
-          (del-adjs-match-cseg-p cs (fx+ ti 1) nt del-m adj-m (if has-a (fx+ seen 1) seen))))))
+      (let* ((tm (vec-ref tvec ti))
+             (dc (cond
+                   ((not (null cs))
+                    (let ((po (sv/compactseg-post-off cs)))
+                      (count-del-cseg-slice (sv/compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) nd bm 0)))
+                   ((fx> (su/str-cmp tm prev-tm) 0) (count-del-pvec (vec-ref pvec ti) 0 nd bm -1 0))
+                   (t -1)))
+             (av (map-get-or adj-m tm -1)))
+        (and (fx= dc (if (fx< av 0) 0 (fx+ av 0)))
+             (del-adjs-match-p cs tvec pvec (fx+ ti 1) nt nd bm adj-m tm (if (fx< av 0) seen (fx+ seen 1)))))))
 
-  ;; Verify exact ADMD completeness for SegMat, SegCompact, or SegMapped (O(1) short-circuit when dcnt==0 && acnt==0;
-  ;; R15-1 zero-allocation front-coded lookup + posting sum-check on SegMapped).
-  (def- del-adjs-complete-p ((sg srch/SearchSeg) (nd i64) (del-m (map i64 bool)) (adj-m (map str i64))
-                             (dcnt i64) (aks (list str))) -> bool
+  ;; Verify exact ADMD completeness for SegMat, SegCompact, or SegMapped against the bitmap bm of dcnt deleted docs (O(1)
+  ;; short-circuit when dcnt==0 && acnt==0).
+  (def- del-adjs-complete-p ((sg srch/SearchSeg) (nd i64) (bm str) (adj-m (map str i64)) (dcnt i64) (aks (list str))) -> bool
     (if (and (fx= dcnt 0) (null aks))
       t
-      (let ((att (srch/searchseg-mapped sg))
-            (cs (srch/searchseg-compact sg)))
+      (let ((att (srch/searchseg-mapped sg)) (cs (srch/searchseg-compact sg)))
         (cond
-          ((not (null att))
-           (sa/search-seg-view-check-del-complete (sa/searchsegattached-view att) del-m adj-m dcnt aks))
-          ((not (null cs))
-           (del-adjs-match-cseg-p cs 0 (sv/compactseg-nt cs) del-m adj-m 0))
+          ((not (null att)) (sa/del-complete-p (sa/searchsegattached-view att) bm nd adj-m aks))
+          ((not (null cs)) (del-adjs-match-p cs (sv/compactseg-terms cs) (vec) 0 (sv/compactseg-nt cs) nd bm adj-m "" 0))
           (t
            (let ((tvec (srch/searchseg-terms sg)) (pvec (srch/searchseg-postings sg)))
-             (and (fx= (vec-len tvec) (vec-len pvec))
-                  (del-adjs-match-seg-p tvec pvec 0 (vec-len tvec) nd del-m adj-m nil "" 0))))))))
+             (and (fx= (vec-len tvec) (vec-len pvec)) (del-adjs-match-p nil tvec pvec 0 (vec-len tvec) nd bm adj-m "" 0))))))))
 
   ;; Push validated sorted per-term delete adjustments into sb (100% tail-recursive).
   (def- encode-del-adjs! ((ks (list str)) (adj-m (map str i64)) (sb !strbuf)) -> !strbuf
@@ -626,46 +538,44 @@
         (encode-del-adjs! (cdr ks) adj-m sb1))))
 
   ;; Encode retained segment deletion bitmap + exact per-term adjustments into ADMD v1 bytes.
-  ;; Uses O(1) searchseg-doc-count, dcnt==0 && acnt==0 short-circuit, and R15-1 zero-alloc completeness check.
+  ;; Uses O(1) searchseg-doc-count, dcnt==0 && acnt==0 short-circuit, and R15-1 completeness check.
   (def search-del-encode ((sd srch/SearchDef) (sg srch/SearchSeg)) -> (res/Result str SearchSegErr)
     (if (not (srch/search-def-valid-p sd))
       (res/Err (sa/SsegBadArg))
       (let* ((tid (srch/searchdef-tid sd)) (dver (srch/searchdef-def-version sd))
              (sid (srch/searchseg-seg-id sg)) (nd (srch/searchseg-doc-count sg))
-             (del-m (srch/searchseg-deleted sg)) (adj-m (srch/searchseg-term-del-adj sg))
-             (bbytes (fx/ (fx+ nd 7) 8)))
+             (dks (map-keys (srch/searchseg-deleted sg))) (adj-m (srch/searchseg-term-del-adj sg)))
         (if (or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (su/int-in-range-p sid 1 (U60-MAX)))
                 (fx< nd 1) (fx> nd (ADMF-MAX-DOCS))
-                (not (del-keys-valid-p (map-keys del-m) nd)))
+                (not (su/del-keys-ok-p dks nd)))
           (res/Err (sa/SsegBadDel))
-          (bind (dcnt s-bm) (encode-bitmap! del-m 0 bbytes nd 0 (strbuf-new bbytes))
-            (let* ((aks (map-keys adj-m)) (acnt (len adj-m)))
-              (if (or (and (fx= dcnt 0) (fx> acnt 0)) (fx> acnt (ADMF-MAX-TERMS))
-                      (not (del-adjs-ok-p aks adj-m dcnt))
-                      (not (del-adjs-complete-p sg nd del-m adj-m dcnt aks)))
-                (res/Err (sa/SsegBadDel))
-                (let* ((s-adj (strbuf-to-str (encode-del-adjs! aks adj-m (strbuf-new 64))))
-                       (total (fx+ (ADMD-HEADER-BYTES)
-                                   (fx+ (len s-bm) (fx+ (len s-adj) (ADMD-TRAILER-BYTES))))))
-                  (if (fx> total (ADMD-MAX-BYTES))
-                    (res/Err (sa/SsegTooLarge))
-                    (let* (((h0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMD-HEADER-BYTES)) "ADMD")
-                                                           (ADMD-VERSION)))
-                           ((h1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! h0 tid) dver)
-                                                           (fx+ sid 0)))
-                           ((h2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! h1 nd) dcnt) acnt))
-                           (hdr (strbuf-to-str (strbuf-push-u32! h2 total)))
-                           (crc (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 (ADMD-HEADER-BYTES)) s-bm 0 (len s-bm))
-                                            s-adj 0 (len s-adj)))
-                           ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) s-bm)))
-                      (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! o1 s-adj) crc)))))))))))))
+          (let ((s-bm (sa/del-bitmap dks nd)) (dcnt (len dks)) (aks (map-keys adj-m)) (acnt (len adj-m)))
+            (if (or (and (fx= dcnt 0) (fx> acnt 0)) (fx> acnt (ADMF-MAX-TERMS))
+                    (not (del-adjs-ok-p aks adj-m dcnt))
+                    (not (del-adjs-complete-p sg nd s-bm adj-m dcnt aks)))
+              (res/Err (sa/SsegBadDel))
+              (let* ((s-adj (strbuf-to-str (encode-del-adjs! aks adj-m (strbuf-new 64))))
+                     (total (fx+ (ADMD-HEADER-BYTES)
+                                 (fx+ (len s-bm) (fx+ (len s-adj) (ADMD-TRAILER-BYTES))))))
+                (if (fx> total (ADMD-MAX-BYTES))
+                  (res/Err (sa/SsegTooLarge))
+                  (let* (((h0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMD-HEADER-BYTES)) "ADMD")
+                                                         (ADMD-VERSION)))
+                         ((h1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! h0 tid) dver)
+                                                         (fx+ sid 0)))
+                         ((h2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! h1 nd) dcnt) acnt))
+                         (hdr (strbuf-to-str (strbuf-push-u32! h2 total)))
+                         (crc (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 (ADMD-HEADER-BYTES)) s-bm 0 (len s-bm))
+                                          s-adj 0 (len s-adj)))
+                         ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) s-bm)))
+                    (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! o1 s-adj) crc))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Materialization to In-Memory SearchSeg (Via SearchSegView Accessors)
   ;; ---------------------------------------------------------------------------
 
   ;; Populate doc vector and pk->ord map from validated ADMF doc table (100% tail-recursive).
-  (def- mat-docs-loop ((v SearchSegView) (ord i64) (nd i64) (dvec (!vec srch/DocEntry)) (p2o (map i64 i64)))
+  (def- mat-docs-loop ((v SearchSegView) (ord i64) (nd i64) (dvec (!vec srch/DocEntry)) (p2o (!map i64 i64)))
       -> (values (vec srch/DocEntry) (map i64 i64))
     (if (fx>= ord nd)
       (values dvec p2o)
@@ -673,12 +583,6 @@
         (if (null de)
           (values dvec p2o)
           (mat-docs-loop v (fx+ ord 1) nd (vec-set dvec ord de) (put p2o (srch/docentry-pk de) ord))))))
-
-  ;; Convert bitmap string into (map i64 bool) deleted ordinal map (100% tail-recursive).
-  (def- mat-del-map ((dr SearchDelRec) (ord i64) (nd i64) (acc (map i64 bool))) -> (map i64 bool)
-    (if (fx>= ord nd)
-      acc
-      (mat-del-map dr (fx+ ord 1) nd (if (sa/search-del-is-deleted-p dr ord) (put acc ord t) acc))))
 
   ;; Walk checked postings in dictionary order and prepend each term at its ordinal.
   (def- mat-doc-terms ((terms (vec str)) (postings (vec (vec srch/Posting))) (ti i64) (nt i64) (i i64)
@@ -734,7 +638,7 @@
 
   ;; Materialize pref12-postings and pref12-top200 maps from validated pref12-index (100% tail-recursive).
   (def- mat-pref12-loop ((v SearchSegView) (p i64) (np12 i64)
-                         (pm (map str (list i64))) (tm (map str (list i64))))
+                         (pm (!map str (list i64))) (tm (!map str (list i64))))
       -> (values (map str (list i64)) (map str (list i64)))
     (if (fx>= p np12)
       (values pm tm)
@@ -762,7 +666,7 @@
            (res/Err (sa/SsegBadDel))
            (let* ((nd (sa/searchsegview-doc-count v)) (nt (sa/searchsegview-term-count v))
                   (nf (sa/searchsegview-nfields v))
-                  (del-m (if (null dr) (map) (mat-del-map dr 0 nd (map))))
+                  (del-m (if (null dr) (map) (sa/del-rec-map dr (map))))
                   (adj-m (if (null dr) (map) (sa/searchdelrec-term-del-adj dr)))
                   (dummy-de (srch/make-docentry 0 nil 0 (vec-make nf 0) 0)))
              (bind (dvec p2o) (mat-docs-loop v 0 nd (vec-make nd dummy-de) (map))
