@@ -1,0 +1,628 @@
+(import os.boot_access :as ba)
+(import observe :as obs)
+
+;; Argument positions for os-ba-release-admit-core: 0 n, 1 thr, 2 rotating, 3 ncur, 4 thrcur, 5 kind, 6
+;; want, 7 epoch, 8 eff, 9 svn, 10 floor, 11 maxsvn, 12 cls, 13 devcls, 14 tier, 15 devtier, 16 mins1, 17
+;; s1.
+(def- rel-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-release-admit-core
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a)))))))
+
+;; A passing case for os-ba-release-admit-core; rows edit copies of it.
+(def- rel-base () -> (list i64) (list 4 2 0 0 0 1 1 5 5 10 5 20 3 3 2 2 4 6))
+
+;; A passing rotating case for os-ba-release-admit-core; rows edit copies of it.
+(def- rel-rotating () -> (list i64) (list 4 2 1 3 2 1 1 5 5 10 5 20 3 3 2 2 4 6))
+
+;; Argument positions for os-ba-update-admit-core: 0 n, 1 thr, 2 rotating, 3 ncur, 4 thrcur, 5 kind, 6
+;; want, 7 epoch, 8 eff, 9 svn, 10 floor, 11 maxsvn, 12 cls, 13 devcls, 14 tier, 15 devtier, 16 mins1, 17
+;; s1, 18 relseq, 19 runseq, 20 runsvn, 21 relschema, 22 runschema.
+(def- upd-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-update-admit-core
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a)))))))
+
+;; A passing case for os-ba-update-admit-core; rows edit copies of it.
+(def- upd-base () -> (list i64) (list 4 2 0 0 0 1 1 5 5 10 5 20 3 3 2 2 4 6 100 90 8 3 2))
+
+;; Argument positions for os-ba-slot-choice: 0 force, 1 active, 2 sta, 3 tra, 4 oka, 5 stb, 6 trb, 7 okb,
+;; 8 pref, 9 roka, 10 rokb.
+(def- choice-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (ba/os-ba-slot-choice
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a))))))
+
+;; A passing case for os-ba-slot-choice; rows edit copies of it.
+(def- choice-base () -> (list i64) (list 0 0 2 3 1 2 3 1 0 1 1))
+
+;; Argument positions for os-ba-confirm-ok: 0 st, 1 ncrit, 2 nready, 3 exits, 4 now, 5 since, 6 settle.
+(def- confirm-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-confirm-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)))))))
+
+;; A passing case for os-ba-confirm-ok; rows edit copies of it.
+(def- confirm-base () -> (list i64) (list 2 4 4 0 5000 1000 2000))
+
+;; Argument positions for os-ba-rotate-ok: 0 nold, 1 throld, 2 nnew, 3 thrnew, 4 newep, 5 hwep, 6 maxep,
+;; 7 newcls, 8 devcls, 9 bind, 10 pin.
+(def- rotate-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-rotate-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a)))))))
+
+;; A passing case for os-ba-rotate-ok; rows edit copies of it.
+(def- rotate-base () -> (list i64) (list 4 2 4 2 6 5 10 3 3 1 1))
+
+;; Argument positions for os-ba-fs-grant-ok: 0 role, 1 kind, 2 ops, 3 types, 4 sinks, 5 meta, 6 maxcls, 7
+;; ckinds, 8 cops, 9 ctypes, 10 csinks, 11 cmeta, 12 cmaxcls, 13 consentops, 14 consentsinks, 15
+;; grantedops, 16 grantedsinks, 17 untrusted.
+(def- fs-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-fs-grant-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a)))))))
+
+;; A passing case for os-ba-fs-grant-ok; rows edit copies of it.
+(def- fs-base () -> (list i64) (list 1 0 5 3 5 1 2 3 63 4095 63 3 3 0 0 0 0 0))
+
+;; A passing untrusted case for os-ba-fs-grant-ok; rows edit copies of it.
+(def- fs-untrusted () -> (list i64) (list 2 0 1 3 5 0 2 3 63 4095 63 3 3 0 0 0 0 1))
+
+;; Argument positions for os-ba-net-grant-ok: 0 rops, 1 rsinks, 2 rzones, 3 rschemes, 4 rtls, 5 rkex, 6
+;; rpmin, 7 rpmax, 8 rconns, 9 rredir, 10 rreq, 11 rresp, 12 rflow, 13 cops, 14 csinks, 15 czones, 16
+;; cschemes, 17 ctls, 18 ckex, 19 cpmin, 20 cpmax, 21 cconns, 22 credir, 23 creq, 24 cresp, 25 cflow, 26
+;; cmeta, 27 strok, 28 exact, 29 needed, 30 consented, 31 untrusted.
+(def- net-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-net-grant-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a) (nth 24 a) (nth 25 a) (nth 26 a) (nth 27 a)
+      (nth 28 a) (nth 29 a) (nth 30 a) (nth 31 a)))))))
+
+;; A passing case for os-ba-net-grant-ok; rows edit copies of it.
+(def- net-base () -> (list i64) (list 1 16 4 1 1 1 443 443 4 2 1000 2000 0 1 16 4 1 1 1 100 1000 10 5
+    10000 20000 0 1 1 1 0 0 0))
+
+;; A passing flow case for os-ba-net-grant-ok; rows edit copies of it.
+(def- net-flow () -> (list i64) (list 2 16 4 1 1 1 443 443 4 0 1000 2000 1 2 16 4 1 1 1 100 1000 10 0
+    10000 20000 1 1 1 1 0 0 0))
+
+;; Argument positions for os-ba-install-admit-core: 0 sig, 1 nstore, 2 thrstore, 3 npub, 4 thrpub, 5
+;; hasrow, 6 rowstate, 7 rowcls, 8 pin, 9 pubpres, 10 pubeq, 11 rotation, 12 appsvn, 13 appfloor, 14
+;; maxapp, 15 minos, 16 ossvn, 17 tier, 18 tiermask, 19 arch, 20 entry, 21 ceilok, 22 trust, 23 classes.
+(def- install-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-install-admit-core
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a) (nth 19 a) (nth 20 a)
+      (nth 21 a) (nth 22 a) (nth 23 a)))))))
+
+;; A passing case for os-ba-install-admit-core; rows edit copies of it.
+(def- install-base () -> (list i64) (list 1 4 2 0 0 0 0 0 0 0 0 0 10 0 20 5 10 2 4 2 3 1 2 2))
+
+;; A passing existing case for os-ba-install-admit-core; rows edit copies of it.
+(def- install-existing () -> (list i64) (list 3 4 2 4 2 1 2 2 1 1 1 0 10 5 20 5 10 2 4 2 3 1 2 2))
+
+;; Argument positions for os-ba-launch-ok: 0 digest, 1 cid, 2 signer, 3 reg, 4 appsvn, 5 appfloor, 6
+;; minos, 7 ossvn, 8 arch, 9 entry, 10 iso, 11 sip, 12 quarantined, 13 scope, 14 lock, 15 tier, 16
+;; tiermask, 17 trust, 18 classes.
+(def- launch-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-launch-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a)))))))
+
+;; A passing case for os-ba-launch-ok; rows edit copies of it.
+(def- launch-base () -> (list i64) (list 1 1 1 2 10 5 5 10 2 3 0 0 0 0 2 2 4 2 2))
+
+;; Argument positions for os-ba-ks-use-ok: 0 cls, 1 lock, 2 afu, 3 auth, 4 caller, 5 owner, 6 active, 7
+;; anc, 8 capboot, 9 liveboot, 10 capowner, 11 capgen, 12 callergen, 13 slotep, 14 liveslotep, 15
+;; classes, 16 ops, 17 reqop, 18 presence.
+(def- ks-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (obs/bool-bit
+    (ba/os-ba-ks-use-ok
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+      (nth 7 a) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (nth 12 a) (nth 13 a)
+      (nth 14 a) (nth 15 a) (nth 16 a) (nth 17 a) (nth 18 a)))))))
+
+;; A passing case for os-ba-ks-use-ok; rows edit copies of it.
+(def- ks-base () -> (list i64) (list 1 2 0 1 5 5 1 1 7 7 5 3 3 4 4 7 63 1 0))
+
+;; A passing system case for os-ba-ks-use-ok; rows edit copies of it.
+(def- ks-system () -> (list i64) (list 1 2 0 1 1 0 1 1 7 7 1 3 3 4 4 7 63 8 1))
+
+;; Argument positions for os-ba-unlock-gate: 0 fails, 1 maxf, 2 now, 3 last, 4 base, 5 cap, 6 wipe.
+(def- unlock-row ((tag str) (a (list i64))) -> nil !io
+  (print (cat tag "=" (str (ba/os-ba-unlock-gate
+      (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a))))))
+
+;; A passing case for os-ba-unlock-gate; rows edit copies of it.
+(def- unlock-base () -> (list i64) (list 2 5 10000 1000 100 10000 0))
+
+;; Show one decision row.
+(def- row ((tag str) (v i64)) -> nil !io (print (cat tag "=" (str v))))
+
+;; Pin the exported constants the decision roots rely on.
+(def- constants-rows () -> nil !io
+  (print (cat "constants-bounds=" (obs/ints (list (ba/BA-MAX-ID) (ba/BA-MAX-U32) (ba/BA-DOM-APP-BASE)
+    (ba/BA-DOM-APP-MAX) (ba/BA-ROOT-COUNT))))))
+
+;; Closed ranges, the tier ladder and release and update admission.
+(def- admission-1-rows () -> nil !io
+  (row "valid-id-negative" (obs/bool-bit (ba/os-ba-valid-id-p -1)))
+  (row "valid-id-0" (obs/bool-bit (ba/os-ba-valid-id-p 0)))
+  (row "valid-id-1" (obs/bool-bit (ba/os-ba-valid-id-p 1)))
+  (row "valid-id-2" (obs/bool-bit (ba/os-ba-valid-id-p 2)))
+  (row "valid-id-ceiling-minus-1" (obs/bool-bit (ba/os-ba-valid-id-p 4503599627370494)))
+  (row "valid-id-ceiling" (obs/bool-bit (ba/os-ba-valid-id-p 4503599627370495)))
+  (row "valid-id-over" (obs/bool-bit (ba/os-ba-valid-id-p 4503599627370496)))
+  (row "valid-ctr-negative" (obs/bool-bit (ba/os-ba-valid-ctr-p -1)))
+  (row "valid-ctr-0" (obs/bool-bit (ba/os-ba-valid-ctr-p 0)))
+  (row "valid-ctr-1" (obs/bool-bit (ba/os-ba-valid-ctr-p 1)))
+  (row "valid-ctr-ceiling" (obs/bool-bit (ba/os-ba-valid-ctr-p 4503599627370495)))
+  (row "valid-ctr-over" (obs/bool-bit (ba/os-ba-valid-ctr-p 4503599627370496)))
+  (row "tier-code-0" (ba/os-ba-tier-bit 0))
+  (row "tier-code-1" (ba/os-ba-tier-bit 1))
+  (row "tier-code-2" (ba/os-ba-tier-bit 2))
+  (row "tier-code-3" (ba/os-ba-tier-bit 3))
+  (row "tier-code-4" (ba/os-ba-tier-bit 4))
+  (row "tier-code-5" (ba/os-ba-tier-bit 5))
+  (row "tier-code-6" (ba/os-ba-tier-bit 6))
+  (row "tier-code-7" (ba/os-ba-tier-bit 7))
+  (row "tier-negative" (ba/os-ba-tier-bit -1))
+  (row "tier-huge" (ba/os-ba-tier-bit 100))
+  (rel-row "release-base" (rel-base))
+  (rel-row "release-thr-equal-n" (obs/edit (rel-base) (list 1 4)))
+  (rel-row "release-thr-over-n" (obs/edit (rel-base) (list 1 5)))
+  (rel-row "release-thr-0" (obs/edit (rel-base) (list 1 0)))
+  (rel-row "release-n-16" (obs/edit (rel-base) (list 0 16 1 8)))
+  (rel-row "release-n-17" (obs/edit (rel-base) (list 0 17)))
+  (rel-row "release-thr-9" (obs/edit (rel-base) (list 0 16 1 9)))
+  (rel-row "release-kind-mismatch" (obs/edit (rel-base) (list 5 2)))
+  (rel-row "release-kind-2" (obs/edit (rel-base) (list 5 2 6 2)))
+  (rel-row "release-kind-3" (obs/edit (rel-base) (list 5 3 6 3)))
+  (rel-row "release-epoch-mismatch" (obs/edit (rel-base) (list 7 6)))
+  (rel-row "release-svn-at-floor" (obs/edit (rel-base) (list 9 5)))
+  (rel-row "release-svn-below-floor" (obs/edit (rel-base) (list 9 4)))
+  (rel-row "release-svn-at-max" (obs/edit (rel-base) (list 9 20)))
+  (rel-row "release-svn-over-max" (obs/edit (rel-base) (list 9 21)))
+  (rel-row "release-floor-0" (obs/edit (rel-base) (list 10 0)))
+  (rel-row "release-class-mismatch" (obs/edit (rel-base) (list 12 4)))
+  (rel-row "release-tier-mismatch" (obs/edit (rel-base) (list 14 3)))
+  (rel-row "release-tier-6" (obs/edit (rel-base) (list 14 6 15 6)))
+  (rel-row "release-s1-equal" (obs/edit (rel-base) (list 17 4)))
+  (rel-row "release-s1-short" (obs/edit (rel-base) (list 17 3)))
+  (rel-row "release-stray-current" (obs/edit (rel-base) (list 3 1)))
+  (rel-row "release-epoch-ceiling" (obs/edit (rel-base) (list 7 4294967295 8 4294967295)))
+  (rel-row "release-epoch-over" (obs/edit (rel-base) (list 7 4294967296 8 4294967296)))
+  (rel-row "release-rotating" (rel-rotating))
+  (rel-row "release-rotating-current-short" (obs/edit (rel-rotating) (list 3 1)))
+  (rel-row "release-rotating-current-equal" (obs/edit (rel-rotating) (list 3 2)))
+  (rel-row "release-rotating-current-thr-0" (obs/edit (rel-rotating) (list 4 0)))
+  (upd-row "update-base" (upd-base))
+  (upd-row "update-seq-equal" (obs/edit (upd-base) (list 18 90)))
+  (upd-row "update-seq-next" (obs/edit (upd-base) (list 18 91)))
+  (upd-row "update-seq-behind" (obs/edit (upd-base) (list 18 89)))
+  (upd-row "update-svn-equal-schema-equal" (obs/edit (upd-base) (list 20 10 21 2)))
+  (upd-row "update-svn-equal-schema-bump" (obs/edit (upd-base) (list 20 10)))
+  (upd-row "update-svn-above-running" (obs/edit (upd-base) (list 20 9)))
+  (upd-row "update-svn-below-running" (obs/edit (upd-base) (list 20 11)))
+  (upd-row "update-schema-behind" (obs/edit (upd-base) (list 21 1)))
+  (upd-row "update-release-bad" (obs/edit (upd-base) (list 1 5))))
+
+;; Closed ranges, the tier ladder and release and update admission. (continued).
+(def- admission-2-rows () -> nil !io
+  (upd-row "update-seq-ceiling" (obs/edit (upd-base) (list 18 4503599627370495 19 4503599627370494)))
+  (upd-row "update-seq-over" (obs/edit (upd-base) (list 18 4503599627370496)))
+  (upd-row "update-runseq-0" (obs/edit (upd-base) (list 19 0))))
+
+;; Slot choice, health confirmation, floors and trust rotation.
+(def- slots-1-rows () -> nil !io
+  (row "bootable-pending" (obs/bool-bit (ba/os-ba-slot-bootable 1 3 1)))
+  (row "bootable-confirmed" (obs/bool-bit (ba/os-ba-slot-bootable 2 3 1)))
+  (row "bootable-empty" (obs/bool-bit (ba/os-ba-slot-bootable 0 3 1)))
+  (row "bootable-bad" (obs/bool-bit (ba/os-ba-slot-bootable 3 3 1)))
+  (row "bootable-state-4" (obs/bool-bit (ba/os-ba-slot-bootable 4 3 1)))
+  (row "bootable-state-negative" (obs/bool-bit (ba/os-ba-slot-bootable -1 3 1)))
+  (row "bootable-tries-0" (obs/bool-bit (ba/os-ba-slot-bootable 1 0 1)))
+  (row "bootable-tries-1" (obs/bool-bit (ba/os-ba-slot-bootable 1 1 1)))
+  (row "bootable-tries-7" (obs/bool-bit (ba/os-ba-slot-bootable 1 7 1)))
+  (row "bootable-tries-8" (obs/bool-bit (ba/os-ba-slot-bootable 1 8 1)))
+  (row "bootable-not-ok" (obs/bool-bit (ba/os-ba-slot-bootable 1 3 0)))
+  (row "bootable-ok-2" (obs/bool-bit (ba/os-ba-slot-bootable 1 3 2)))
+  (choice-row "choice-base" (choice-base))
+  (choice-row "choice-active-b" (obs/edit (choice-base) (list 1 1)))
+  (choice-row "choice-a-bad" (obs/edit (choice-base) (list 2 3)))
+  (choice-row "choice-b-bad-active-b" (obs/edit (choice-base) (list 1 1 5 3)))
+  (choice-row "choice-both-bad-pref-a" (obs/edit (choice-base) (list 2 3 5 3)))
+  (choice-row "choice-both-bad-pref-b" (obs/edit (choice-base) (list 2 3 5 3 8 1)))
+  (choice-row "choice-both-bad-only-b" (obs/edit (choice-base) (list 2 3 5 3 9 0)))
+  (choice-row "choice-both-bad-only-a" (obs/edit (choice-base) (list 2 3 5 3 8 1 10 0)))
+  (choice-row "choice-halt" (obs/edit (choice-base) (list 2 3 5 3 9 0 10 0)))
+  (choice-row "choice-force-recovery" (obs/edit (choice-base) (list 0 1)))
+  (choice-row "choice-force-recovery-b" (obs/edit (choice-base) (list 0 1 8 1)))
+  (choice-row "choice-force-halt" (obs/edit (choice-base) (list 0 1 9 0 10 0)))
+  (choice-row "choice-a-untried" (obs/edit (choice-base) (list 3 0)))
+  (choice-row "choice-force-2" (obs/edit (choice-base) (list 0 2)))
+  (choice-row "choice-active-2" (obs/edit (choice-base) (list 1 2)))
+  (choice-row "choice-tries-8" (obs/edit (choice-base) (list 3 8)))
+  (choice-row "choice-pref-2" (obs/edit (choice-base) (list 8 2)))
+  (choice-row "choice-rok-2" (obs/edit (choice-base) (list 9 2)))
+  (row "mark-bad-exhausted" (obs/bool-bit (ba/os-ba-slot-mark-bad 1 0 1)))
+  (row "mark-bad-failed" (obs/bool-bit (ba/os-ba-slot-mark-bad 1 3 0)))
+  (row "mark-bad-still-bootable" (obs/bool-bit (ba/os-ba-slot-mark-bad 1 3 1)))
+  (row "mark-bad-confirmed" (obs/bool-bit (ba/os-ba-slot-mark-bad 2 0 1)))
+  (row "mark-bad-empty" (obs/bool-bit (ba/os-ba-slot-mark-bad 0 0 0)))
+  (row "mark-bad-bad" (obs/bool-bit (ba/os-ba-slot-mark-bad 3 0 0)))
+  (row "mark-bad-tries-8" (obs/bool-bit (ba/os-ba-slot-mark-bad 1 8 1)))
+  (confirm-row "confirm-base" (confirm-base))
+  (confirm-row "confirm-settle-exact" (obs/edit (confirm-base) (list 4 3000)))
+  (confirm-row "confirm-settle-early" (obs/edit (confirm-base) (list 4 2999)))
+  (confirm-row "confirm-settle-late" (obs/edit (confirm-base) (list 4 3001)))
+  (confirm-row "confirm-pending" (obs/edit (confirm-base) (list 0 1)))
+  (confirm-row "confirm-bad" (obs/edit (confirm-base) (list 0 3)))
+  (confirm-row "confirm-missing-ready" (obs/edit (confirm-base) (list 2 3)))
+  (confirm-row "confirm-extra-ready" (obs/edit (confirm-base) (list 2 5)))
+  (confirm-row "confirm-exits-1" (obs/edit (confirm-base) (list 3 1)))
+  (confirm-row "confirm-ncrit-4096" (obs/edit (confirm-base) (list 1 4096 2 4096)))
+  (confirm-row "confirm-ncrit-4097" (obs/edit (confirm-base) (list 1 4097 2 4097)))
+  (confirm-row "confirm-ncrit-0" (obs/edit (confirm-base) (list 1 0 2 0)))
+  (confirm-row "confirm-settle-0" (obs/edit (confirm-base) (list 4 1000 6 0)))
+  (confirm-row "confirm-since-ahead" (obs/edit (confirm-base) (list 4 999 6 0)))
+  (confirm-row "confirm-now-0" (obs/edit (confirm-base) (list 4 0)))
+  (confirm-row "confirm-exits-over" (obs/edit (confirm-base) (list 3 65536)))
+  (row "floor-advances" (ba/os-ba-floor-next 5 1 1 10 20))
+  (row "floor-equal" (ba/os-ba-floor-next 5 1 1 5 20))
+  (row "floor-below" (ba/os-ba-floor-next 5 1 1 4 20))
+  (row "floor-one-above" (ba/os-ba-floor-next 5 1 1 6 20))
+  (row "floor-unhealthy" (ba/os-ba-floor-next 5 0 1 10 20))
+  (row "floor-readonly" (ba/os-ba-floor-next 5 1 0 10 20))
+  (row "floor-at-max" (ba/os-ba-floor-next 5 1 1 20 20)))
+
+;; Slot choice, health confirmation, floors and trust rotation. (continued).
+(def- slots-2-rows () -> nil !io
+  (row "floor-run-over-max" (ba/os-ba-floor-next 5 1 1 21 20))
+  (row "floor-floor-over-max" (ba/os-ba-floor-next 21 1 1 10 20))
+  (row "floor-floor-0" (ba/os-ba-floor-next 0 1 1 1 20))
+  (row "floor-healthy-2" (ba/os-ba-floor-next 5 2 1 10 20))
+  (row "floor-max-0" (ba/os-ba-floor-next 0 1 1 1 0))
+  (row "floor-ceiling" (ba/os-ba-floor-next 4294967294 1 1 4294967295 4294967295))
+  (rotate-row "rotate-base" (rotate-base))
+  (rotate-row "rotate-epoch-skip" (obs/edit (rotate-base) (list 4 7)))
+  (rotate-row "rotate-epoch-same" (obs/edit (rotate-base) (list 4 5)))
+  (rotate-row "rotate-epoch-at-max" (obs/edit (rotate-base) (list 4 10 5 9)))
+  (rotate-row "rotate-epoch-over-max" (obs/edit (rotate-base) (list 4 11 5 10)))
+  (rotate-row "rotate-old-short" (obs/edit (rotate-base) (list 0 1)))
+  (rotate-row "rotate-new-short" (obs/edit (rotate-base) (list 2 1)))
+  (rotate-row "rotate-old-thr-0" (obs/edit (rotate-base) (list 1 0)))
+  (rotate-row "rotate-class-mismatch" (obs/edit (rotate-base) (list 7 4)))
+  (rotate-row "rotate-unbound" (obs/edit (rotate-base) (list 9 0)))
+  (rotate-row "rotate-pin-moved" (obs/edit (rotate-base) (list 10 0)))
+  (rotate-row "rotate-epoch-1" (obs/edit (rotate-base) (list 4 2 5 1))))
+
+;; Filesystem and network grant rows against their ceilings.
+(def- grants-rows () -> nil !io
+  (fs-row "fs-base" (fs-base))
+  (fs-row "fs-kind-1" (obs/edit (fs-base) (list 1 1)))
+  (fs-row "fs-kind-outside-ceiling" (obs/edit (fs-base) (list 7 2)))
+  (fs-row "fs-ops-wider" (obs/edit (fs-base) (list 8 4)))
+  (fs-row "fs-types-wider" (obs/edit (fs-base) (list 9 2)))
+  (fs-row "fs-sinks-wider" (obs/edit (fs-base) (list 10 4)))
+  (fs-row "fs-meta-wider" (obs/edit (fs-base) (list 11 2)))
+  (fs-row "fs-class-over" (obs/edit (fs-base) (list 6 3 12 2)))
+  (fs-row "fs-class-equal" (obs/edit (fs-base) (list 6 3)))
+  (fs-row "fs-meta-bit-4" (obs/edit (fs-base) (list 5 5 11 7)))
+  (fs-row "fs-role-2-meta" (obs/edit (fs-base) (list 0 2)))
+  (fs-row "fs-types-0" (obs/edit (fs-base) (list 3 0)))
+  (fs-row "fs-types-ceiling" (obs/edit (fs-base) (list 3 4095)))
+  (fs-row "fs-ops-64" (obs/edit (fs-base) (list 2 64)))
+  (fs-row "fs-consent-ungranted" (obs/edit (fs-base) (list 13 5)))
+  (fs-row "fs-consent-granted" (obs/edit (fs-base) (list 13 5 15 5)))
+  (fs-row "fs-sink-consent-ungranted" (obs/edit (fs-base) (list 14 5)))
+  (fs-row "fs-sink-consent-granted" (obs/edit (fs-base) (list 14 5 16 5)))
+  (fs-row "fs-untrusted" (fs-untrusted))
+  (fs-row "fs-untrusted-role-1" (obs/edit (fs-untrusted) (list 0 1)))
+  (fs-row "fs-untrusted-meta" (obs/edit (fs-untrusted) (list 5 1)))
+  (fs-row "fs-untrusted-network-sink" (obs/edit (fs-untrusted) (list 4 16)))
+  (fs-row "fs-untrusted-write-op" (obs/edit (fs-untrusted) (list 2 2)))
+  (net-row "net-base" (net-base))
+  (net-row "net-untrusted" (obs/edit (net-base) (list 31 1)))
+  (net-row "net-port-at-ceiling" (obs/edit (net-base) (list 7 1000)))
+  (net-row "net-port-over" (obs/edit (net-base) (list 7 1001)))
+  (net-row "net-port-at-floor" (obs/edit (net-base) (list 6 100)))
+  (net-row "net-port-under" (obs/edit (net-base) (list 6 99)))
+  (net-row "net-port-reversed" (obs/edit (net-base) (list 6 444)))
+  (net-row "net-conns-over" (obs/edit (net-base) (list 8 11)))
+  (net-row "net-redir-over" (obs/edit (net-base) (list 9 5 22 4)))
+  (net-row "net-req-over" (obs/edit (net-base) (list 10 10001)))
+  (net-row "net-resp-over" (obs/edit (net-base) (list 11 20001)))
+  (net-row "net-tls-mismatch" (obs/edit (net-base) (list 4 2)))
+  (net-row "net-kex-mismatch" (obs/edit (net-base) (list 5 0)))
+  (net-row "net-sinks-15" (obs/edit (net-base) (list 1 15)))
+  (net-row "net-loopback-ceiling" (obs/edit (net-base) (list 15 5)))
+  (net-row "net-scheme-wider" (obs/edit (net-base) (list 3 9)))
+  (net-row "net-meta-0" (obs/edit (net-base) (list 26 0)))
+  (net-row "net-meta-3" (obs/edit (net-base) (list 26 3)))
+  (net-row "net-str-bad" (obs/edit (net-base) (list 27 0)))
+  (net-row "net-host-wildcard" (obs/edit (net-base) (list 28 0)))
+  (net-row "net-consent-missing" (obs/edit (net-base) (list 29 1)))
+  (net-row "net-consent-given" (obs/edit (net-base) (list 29 1 30 1)))
+  (net-row "net-flow-without-op" (obs/edit (net-base) (list 12 1 25 1)))
+  (net-row "net-ceil-plain-scheme-tls" (obs/edit (net-base) (list 3 8 16 8)))
+  (net-row "net-redir-6" (obs/edit (net-base) (list 9 6)))
+  (net-row "net-flow" (net-flow))
+  (net-row "net-flow-redirect" (obs/edit (net-flow) (list 9 1 22 1)))
+  (net-row "net-flow-untrusted" (obs/edit (net-flow) (list 31 1)))
+  (net-row "net-flow-method-2" (obs/edit (net-flow) (list 12 2 25 2))))
+
+;; Install admission, the launch gate and domain allocation.
+(def- install-rows () -> nil !io
+  (install-row "install-base" (install-base))
+  (install-row "install-sig-2" (obs/edit (install-base) (list 0 2)))
+  (install-row "install-sig-3" (obs/edit (install-base) (list 0 3 3 4 4 2 9 1)))
+  (install-row "install-sig-3-pub-short" (obs/edit (install-base) (list 0 3 3 1 4 2 9 1)))
+  (install-row "install-store-short" (obs/edit (install-base) (list 1 1)))
+  (install-row "install-thr-0" (obs/edit (install-base) (list 2 0)))
+  (install-row "install-trust-8" (obs/edit (install-base) (list 22 8 23 8)))
+  (install-row "install-trust-4" (obs/edit (install-base) (list 22 4 23 4)))
+  (install-row "install-class-outside" (obs/edit (install-base) (list 23 8)))
+  (install-row "install-fresh-with-floor" (obs/edit (install-base) (list 13 5)))
+  (install-row "install-fresh-with-pin" (obs/edit (install-base) (list 8 1)))
+  (install-row "install-fresh-with-rowstate" (obs/edit (install-base) (list 6 2)))
+  (install-row "install-svn-over" (obs/edit (install-base) (list 12 21)))
+  (install-row "install-svn-at-max" (obs/edit (install-base) (list 12 20)))
+  (install-row "install-os-too-old" (obs/edit (install-base) (list 16 4)))
+  (install-row "install-os-equal" (obs/edit (install-base) (list 16 5)))
+  (install-row "install-tier-outside" (obs/edit (install-base) (list 18 8)))
+  (install-row "install-arch-3" (obs/edit (install-base) (list 19 3)))
+  (install-row "install-arch-outside" (obs/edit (install-base) (list 19 4)))
+  (install-row "install-arch-16" (obs/edit (install-base) (list 19 16 20 16)))
+  (install-row "install-ceiling-bad" (obs/edit (install-base) (list 21 0)))
+  (install-row "install-pub-stray" (obs/edit (install-base) (list 9 1)))
+  (install-row "install-row" (install-existing))
+  (install-row "install-row-tombstone" (obs/edit (install-existing) (list 6 5)))
+  (install-row "install-row-removing" (obs/edit (install-existing) (list 6 3)))
+  (install-row "install-row-below-floor" (obs/edit (install-existing) (list 12 4)))
+  (install-row "install-row-at-floor" (obs/edit (install-existing) (list 12 5)))
+  (install-row "install-row-class-mismatch" (obs/edit (install-existing) (list 7 8)))
+  (install-row "install-row-pin-unequal" (obs/edit (install-existing) (list 10 0)))
+  (install-row "install-row-pin-rotated" (obs/edit (install-existing) (list 10 0 11 1)))
+  (launch-row "launch-base" (launch-base))
+  (launch-row "launch-digest-bad" (obs/edit (launch-base) (list 0 0)))
+  (launch-row "launch-cid-bad" (obs/edit (launch-base) (list 1 0)))
+  (launch-row "launch-signer-bad" (obs/edit (launch-base) (list 2 0)))
+  (launch-row "launch-reg-1" (obs/edit (launch-base) (list 3 1)))
+  (launch-row "launch-reg-5" (obs/edit (launch-base) (list 3 5)))
+  (launch-row "launch-below-floor" (obs/edit (launch-base) (list 4 4)))
+  (launch-row "launch-at-floor" (obs/edit (launch-base) (list 4 5)))
+  (launch-row "launch-os-too-old" (obs/edit (launch-base) (list 7 4)))
+  (launch-row "launch-iso-2-unverified" (obs/edit (launch-base) (list 10 2)))
+  (launch-row "launch-iso-2-verified" (obs/edit (launch-base) (list 10 2 11 1)))
+  (launch-row "launch-iso-1" (obs/edit (launch-base) (list 10 1)))
+  (launch-row "launch-quarantined" (obs/edit (launch-base) (list 12 1)))
+  (launch-row "launch-user-scope-locked" (obs/edit (launch-base) (list 13 1)))
+  (launch-row "launch-user-scope-unlocked" (obs/edit (launch-base) (list 13 1 14 1)))
+  (launch-row "launch-trust-1" (obs/edit (launch-base) (list 17 1 18 0)))
+  (launch-row "launch-trust-8" (obs/edit (launch-base) (list 17 8 18 8)))
+  (launch-row "launch-trust-4" (obs/edit (launch-base) (list 17 4 18 4)))
+  (launch-row "launch-lock-5" (obs/edit (launch-base) (list 14 5)))
+  (row "dom-alloc-first" (obs/bool-bit (ba/os-ba-dom-alloc-ok 64 63)))
+  (row "dom-alloc-next" (obs/bool-bit (ba/os-ba-dom-alloc-ok 100 99)))
+  (row "dom-alloc-same" (obs/bool-bit (ba/os-ba-dom-alloc-ok 99 99)))
+  (row "dom-alloc-skip" (obs/bool-bit (ba/os-ba-dom-alloc-ok 101 99)))
+  (row "dom-alloc-last" (obs/bool-bit (ba/os-ba-dom-alloc-ok 1048575 1048574)))
+  (row "dom-alloc-hwm-full" (obs/bool-bit (ba/os-ba-dom-alloc-ok 1048576 1048575)))
+  (row "dom-alloc-hwm-62" (obs/bool-bit (ba/os-ba-dom-alloc-ok 63 62))))
+
+;; Service lifecycle steps, restart policy, windows and backoff.
+(def- service-1-rows () -> nil !io
+  (row "svc-s0-e1" (ba/os-ba-svc-step 0 1 0))
+  (row "svc-s0-e2" (ba/os-ba-svc-step 0 2 0))
+  (row "svc-s0-e3" (ba/os-ba-svc-step 0 3 0))
+  (row "svc-s0-e4" (ba/os-ba-svc-step 0 4 0))
+  (row "svc-s0-e5" (ba/os-ba-svc-step 0 5 0))
+  (row "svc-s0-e6" (ba/os-ba-svc-step 0 6 0))
+  (row "svc-s0-e7" (ba/os-ba-svc-step 0 7 0))
+  (row "svc-s1-e1" (ba/os-ba-svc-step 1 1 0))
+  (row "svc-s1-e2" (ba/os-ba-svc-step 1 2 0))
+  (row "svc-s1-e3" (ba/os-ba-svc-step 1 3 0))
+  (row "svc-s1-e4" (ba/os-ba-svc-step 1 4 0))
+  (row "svc-s1-e5" (ba/os-ba-svc-step 1 5 0))
+  (row "svc-s1-e6" (ba/os-ba-svc-step 1 6 0))
+  (row "svc-s1-e7" (ba/os-ba-svc-step 1 7 0))
+  (row "svc-s2-e1" (ba/os-ba-svc-step 2 1 0))
+  (row "svc-s2-e2" (ba/os-ba-svc-step 2 2 0))
+  (row "svc-s2-e3" (ba/os-ba-svc-step 2 3 0))
+  (row "svc-s2-e4" (ba/os-ba-svc-step 2 4 0))
+  (row "svc-s2-e5" (ba/os-ba-svc-step 2 5 0))
+  (row "svc-s2-e6" (ba/os-ba-svc-step 2 6 0))
+  (row "svc-s2-e7" (ba/os-ba-svc-step 2 7 0))
+  (row "svc-s3-e1" (ba/os-ba-svc-step 3 1 0))
+  (row "svc-s3-e2" (ba/os-ba-svc-step 3 2 0))
+  (row "svc-s3-e3" (ba/os-ba-svc-step 3 3 0))
+  (row "svc-s3-e4" (ba/os-ba-svc-step 3 4 0))
+  (row "svc-s3-e5" (ba/os-ba-svc-step 3 5 0))
+  (row "svc-s3-e6" (ba/os-ba-svc-step 3 6 0))
+  (row "svc-s3-e7" (ba/os-ba-svc-step 3 7 0))
+  (row "svc-s4-e1" (ba/os-ba-svc-step 4 1 0))
+  (row "svc-s4-e2" (ba/os-ba-svc-step 4 2 0))
+  (row "svc-s4-e3" (ba/os-ba-svc-step 4 3 0))
+  (row "svc-s4-e4" (ba/os-ba-svc-step 4 4 0))
+  (row "svc-s4-e5" (ba/os-ba-svc-step 4 5 0))
+  (row "svc-s4-e6" (ba/os-ba-svc-step 4 6 0))
+  (row "svc-s4-e7" (ba/os-ba-svc-step 4 7 0))
+  (row "svc-s5-e1" (ba/os-ba-svc-step 5 1 0))
+  (row "svc-s5-e2" (ba/os-ba-svc-step 5 2 0))
+  (row "svc-s5-e3" (ba/os-ba-svc-step 5 3 0))
+  (row "svc-s5-e4" (ba/os-ba-svc-step 5 4 0))
+  (row "svc-s5-e5" (ba/os-ba-svc-step 5 5 0))
+  (row "svc-s5-e6" (ba/os-ba-svc-step 5 6 0))
+  (row "svc-s5-e7" (ba/os-ba-svc-step 5 7 0))
+  (row "svc-s6-e1" (ba/os-ba-svc-step 6 1 0))
+  (row "svc-s6-e2" (ba/os-ba-svc-step 6 2 0))
+  (row "svc-s6-e3" (ba/os-ba-svc-step 6 3 0))
+  (row "svc-s6-e4" (ba/os-ba-svc-step 6 4 0))
+  (row "svc-s6-e5" (ba/os-ba-svc-step 6 5 0))
+  (row "svc-s6-e6" (ba/os-ba-svc-step 6 6 0))
+  (row "svc-s6-e7" (ba/os-ba-svc-step 6 7 0))
+  (row "svc-exit-stop" (ba/os-ba-svc-step 2 3 1))
+  (row "svc-exit-quarantine" (ba/os-ba-svc-step 2 3 2))
+  (row "svc-exit-fail-system" (ba/os-ba-svc-step 2 3 3))
+  (row "svc-exit-starting-stop" (ba/os-ba-svc-step 1 3 1))
+  (row "svc-state-7" (ba/os-ba-svc-step 7 1 0))
+  (row "svc-state-negative" (ba/os-ba-svc-step -1 1 0))
+  (row "svc-event-0" (ba/os-ba-svc-step 0 0 0))
+  (row "svc-event-8" (ba/os-ba-svc-step 0 8 0))
+  (row "svc-act-4" (ba/os-ba-svc-step 2 3 4))
+  (row "svc-act-negative" (ba/os-ba-svc-step 2 3 -1))
+  (row "restart-n-2" (ba/os-ba-restart-action 1 1 0 0 2 3)))
+
+;; Service lifecycle steps, restart policy, windows and backoff. (continued).
+(def- service-2-rows () -> nil !io
+  (row "restart-n-3" (ba/os-ba-restart-action 1 1 0 0 3 3))
+  (row "restart-n-4" (ba/os-ba-restart-action 1 1 0 0 4 3))
+  (row "restart-n-1" (ba/os-ba-restart-action 1 1 0 0 1 3))
+  (row "restart-over-critical-trial" (ba/os-ba-restart-action 1 1 1 1 4 3))
+  (row "restart-over-critical" (ba/os-ba-restart-action 1 1 1 0 4 3))
+  (row "restart-over-trial" (ba/os-ba-restart-action 1 1 0 1 4 3))
+  (row "restart-integrity" (ba/os-ba-restart-action 1 4 1 1 1 3))
+  (row "restart-clean-stop" (ba/os-ba-restart-action 1 0 0 0 1 3))
+  (row "restart-clean-always" (ba/os-ba-restart-action 2 0 0 0 1 3))
+  (row "restart-clean-always-over" (ba/os-ba-restart-action 2 0 0 0 4 3))
+  (row "restart-never" (ba/os-ba-restart-action 0 1 0 0 1 3))
+  (row "restart-never-critical-trial" (ba/os-ba-restart-action 0 1 1 1 1 3))
+  (row "restart-never-clean-critical" (ba/os-ba-restart-action 0 0 1 1 1 3))
+  (row "restart-max-0" (ba/os-ba-restart-action 1 1 0 0 1 0))
+  (row "restart-max-1000" (ba/os-ba-restart-action 1 1 0 0 1000 1000))
+  (row "restart-policy-3" (ba/os-ba-restart-action 3 1 0 0 1 3))
+  (row "restart-kind-5" (ba/os-ba-restart-action 1 5 0 0 1 3))
+  (row "restart-n-0" (ba/os-ba-restart-action 1 1 0 0 0 3))
+  (row "restart-n-65536" (ba/os-ba-restart-action 1 1 0 0 65536 3))
+  (row "restart-max-1001" (ba/os-ba-restart-action 1 1 0 0 1 1001))
+  (row "win-count-inside" (ba/os-ba-win-count-next 5 1000 2999 2000))
+  (row "win-count-rolls-exact" (ba/os-ba-win-count-next 5 1000 3000 2000))
+  (row "win-count-rolls-late" (ba/os-ba-win-count-next 5 1000 3001 2000))
+  (row "win-count-unarmed" (ba/os-ba-win-count-next 5 0 100 2000))
+  (row "win-count-saturated" (ba/os-ba-win-count-next 65535 1000 1500 2000))
+  (row "win-count-saturates" (ba/os-ba-win-count-next 65534 1000 1500 2000))
+  (row "win-count-n-0" (ba/os-ba-win-count-next 0 1000 1500 2000))
+  (row "win-count-start-ahead" (ba/os-ba-win-count-next 5 2000 1000 2000))
+  (row "win-count-now-0" (ba/os-ba-win-count-next 5 0 0 2000))
+  (row "win-count-win-0" (ba/os-ba-win-count-next 5 1000 1500 0))
+  (row "win-count-n-over" (ba/os-ba-win-count-next 65536 1000 1500 2000))
+  (row "win-start-inside" (ba/os-ba-win-start-next 5 1000 2999 2000))
+  (row "win-start-rolls-exact" (ba/os-ba-win-start-next 5 1000 3000 2000))
+  (row "win-start-rolls-late" (ba/os-ba-win-start-next 5 1000 3001 2000))
+  (row "win-start-unarmed" (ba/os-ba-win-start-next 5 0 1234 2000))
+  (row "win-start-start-ahead" (ba/os-ba-win-start-next 5 2000 1000 2000))
+  (row "win-start-now-ceiling" (ba/os-ba-win-start-next 5 0 4503599627370495 2000))
+  (row "backoff-attempt-0" (ba/os-ba-backoff-ms 0 2 10000))
+  (row "backoff-attempt-1" (ba/os-ba-backoff-ms 1 2 10000))
+  (row "backoff-attempt-2" (ba/os-ba-backoff-ms 2 2 10000))
+  (row "backoff-attempt-3" (ba/os-ba-backoff-ms 3 2 10000))
+  (row "backoff-attempt-4" (ba/os-ba-backoff-ms 4 2 10000))
+  (row "backoff-attempt-5" (ba/os-ba-backoff-ms 5 2 10000))
+  (row "backoff-attempt-6" (ba/os-ba-backoff-ms 6 2 10000))
+  (row "backoff-attempt-7" (ba/os-ba-backoff-ms 7 2 10000))
+  (row "backoff-attempt-8" (ba/os-ba-backoff-ms 8 2 10000))
+  (row "backoff-attempt-9" (ba/os-ba-backoff-ms 9 2 10000))
+  (row "backoff-attempt-10" (ba/os-ba-backoff-ms 10 2 10000))
+  (row "backoff-attempt-11" (ba/os-ba-backoff-ms 11 2 10000))
+  (row "backoff-attempt-12" (ba/os-ba-backoff-ms 12 2 10000))
+  (row "backoff-cap-below" (ba/os-ba-backoff-ms 3 10 79))
+  (row "backoff-cap-exact" (ba/os-ba-backoff-ms 3 10 80))
+  (row "backoff-cap-above" (ba/os-ba-backoff-ms 3 10 81))
+  (row "backoff-base-over-cap" (ba/os-ba-backoff-ms 3 10 9))
+  (row "backoff-base-equal-cap" (ba/os-ba-backoff-ms 3 10 10))
+  (row "backoff-attempt-65535" (ba/os-ba-backoff-ms 65535 2 10000))
+  (row "backoff-attempt-65536" (ba/os-ba-backoff-ms 65536 2 10000))
+  (row "backoff-attempt-negative" (ba/os-ba-backoff-ms -1 2 10000))
+  (row "backoff-base-0" (ba/os-ba-backoff-ms 3 0 100))
+  (row "backoff-huge-base" (ba/os-ba-backoff-ms 10 4294967295 4294967295)))
+
+;; The keystore gate, unlock pre-check and freshness acceptance.
+(def- keystore-rows () -> nil !io
+  (ks-row "ks-base" (ks-base))
+  (ks-row "ks-class-2-locked-afu" (obs/edit (ks-base) (list 0 2 2 1)))
+  (ks-row "ks-class-2-before-afu" (obs/edit (ks-base) (list 0 2)))
+  (ks-row "ks-class-4-unlocked" (obs/edit (ks-base) (list 0 4 1 1)))
+  (ks-row "ks-class-4-locked" (obs/edit (ks-base) (list 0 4)))
+  (ks-row "ks-class-3" (obs/edit (ks-base) (list 0 3)))
+  (ks-row "ks-class-outside-cap" (obs/edit (ks-base) (list 15 2)))
+  (ks-row "ks-op-2" (obs/edit (ks-base) (list 17 2)))
+  (ks-row "ks-op-3" (obs/edit (ks-base) (list 17 3)))
+  (ks-row "ks-op-outside-cap" (obs/edit (ks-base) (list 16 2)))
+  (ks-row "ks-inactive" (obs/edit (ks-base) (list 6 0)))
+  (ks-row "ks-ancestor-dead" (obs/edit (ks-base) (list 7 0)))
+  (ks-row "ks-unauthenticated" (obs/edit (ks-base) (list 3 0)))
+  (ks-row "ks-boot-mismatch" (obs/edit (ks-base) (list 9 8)))
+  (ks-row "ks-cap-owner-mismatch" (obs/edit (ks-base) (list 10 6)))
+  (ks-row "ks-gen-mismatch" (obs/edit (ks-base) (list 12 4)))
+  (ks-row "ks-slot-mismatch" (obs/edit (ks-base) (list 14 5)))
+  (ks-row "ks-owner-mismatch" (obs/edit (ks-base) (list 5 6)))
+  (ks-row "ks-system-key-app" (obs/edit (ks-base) (list 5 0)))
+  (ks-row "ks-admin-op-app" (obs/edit (ks-base) (list 17 8)))
+  (ks-row "ks-reset-app" (obs/edit (ks-base) (list 17 32 18 1)))
+  (ks-row "ks-system" (ks-system))
+  (ks-row "ks-system-reset" (obs/edit (ks-system) (list 17 32)))
+  (ks-row "ks-system-reset-no-presence" (obs/edit (ks-system) (list 17 32 18 0)))
+  (ks-row "ks-system-op-16" (obs/edit (ks-system) (list 17 16)))
+  (ks-row "ks-system-caller-2-admin" (obs/edit (ks-system) (list 4 2 10 2)))
+  (ks-row "ks-system-caller-2-reset" (obs/edit (ks-system) (list 4 2 10 2 17 32)))
+  (unlock-row "unlock-base" (unlock-base))
+  (unlock-row "unlock-wait-early" (obs/edit (unlock-base) (list 2 1199)))
+  (unlock-row "unlock-wait-exact" (obs/edit (unlock-base) (list 2 1200)))
+  (unlock-row "unlock-wait-late" (obs/edit (unlock-base) (list 2 1201)))
+  (unlock-row "unlock-no-fails" (obs/edit (unlock-base) (list 0 0 3 0)))
+  (unlock-row "unlock-one-fail-early" (obs/edit (unlock-base) (list 0 1 2 1099)))
+  (unlock-row "unlock-one-fail-exact" (obs/edit (unlock-base) (list 0 1 2 1100)))
+  (unlock-row "unlock-locked-out" (obs/edit (unlock-base) (list 0 5)))
+  (unlock-row "unlock-wipe" (obs/edit (unlock-base) (list 0 5 6 1)))
+  (unlock-row "unlock-over-max" (obs/edit (unlock-base) (list 0 6)))
+  (unlock-row "unlock-below-max" (obs/edit (unlock-base) (list 0 4)))
+  (unlock-row "unlock-max-1024" (obs/edit (unlock-base) (list 1 1024)))
+  (unlock-row "unlock-max-1025" (obs/edit (unlock-base) (list 1 1025)))
+  (unlock-row "unlock-max-0" (obs/edit (unlock-base) (list 1 0)))
+  (unlock-row "unlock-fails-no-last" (obs/edit (unlock-base) (list 3 0)))
+  (unlock-row "unlock-last-ahead" (obs/edit (unlock-base) (list 3 10001)))
+  (unlock-row "unlock-capped-wait" (obs/edit (unlock-base) (list 0 4 1 9 2 1249 5 250)))
+  (unlock-row "unlock-capped-exact" (obs/edit (unlock-base) (list 0 4 1 9 2 1250 5 250)))
+  (row "fresh-in-sync" (ba/os-ba-fresh-accept 5 1 0 5))
+  (row "fresh-in-sync-unequal" (ba/os-ba-fresh-accept 5 0 0 5))
+  (row "fresh-roll-forward" (ba/os-ba-fresh-accept 6 0 1 5))
+  (row "fresh-roll-unauthorized" (ba/os-ba-fresh-accept 6 0 0 5))
+  (row "fresh-skip" (ba/os-ba-fresh-accept 7 0 1 5))
+  (row "fresh-behind" (ba/os-ba-fresh-accept 4 1 1 5))
+  (row "fresh-zero" (ba/os-ba-fresh-accept 0 1 0 0))
+  (row "fresh-ceiling-sync" (ba/os-ba-fresh-accept 4503599627370495 1 0 4503599627370495))
+  (row "fresh-ceiling-roll" (ba/os-ba-fresh-accept 4503599627370495 0 1 4503599627370494))
+  (row "fresh-rec-over" (ba/os-ba-fresh-accept 4503599627370496 0 1 4503599627370495))
+  (row "fresh-cur-2" (ba/os-ba-fresh-accept 5 2 0 5))
+  (row "fresh-negative" (ba/os-ba-fresh-accept -1 1 0 -1)))
+
+(def xa-cli-main () -> i64 !io
+  (constants-rows)
+  (admission-1-rows)
+  (admission-2-rows)
+  (slots-1-rows)
+  (slots-2-rows)
+  (grants-rows)
+  (install-rows)
+  (service-1-rows)
+  (service-2-rows)
+  (keystore-rows)
+  (print "complete")
+  0)
