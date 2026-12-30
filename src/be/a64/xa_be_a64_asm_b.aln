@@ -2454,6 +2454,11 @@
           (fxor (fxor (if (and (fx>= a 0) (fx<= a 28)) (fxshl 1 a) 0)
                   (fxor (if (and (fx>= b 0) (fx<= b 28)) (fxshl 1 b) 0) gc))
             (fxshl gc 29))))
+      (else (xa-be-a64-peep-live-ud-mid ins op bl-use)))))
+
+;; Secondary instructions of `xa-be-a64-peep-live-ud`; keeping them apart lets the frequent case dispatch directly.
+(def- xa-be-a64-peep-live-ud-mid (ins op bl-use)
+  (case op
       ((adr-ldr-x cset adr-lbl-add movn adr-lbl) (let ((d (cadr ins))) (if (and (fx>= d 0) (fx<= d 28)) (fxshl 1 (fx+ d 29)) 0)))
       ((orr-r mul add-r-lsl ldr-rx and-r eor-r csinc sub-r-lsl csinv csneg)
        (let ((a (nth 2 ins)) (b (nth 3 ins)) (d (cadr ins)))
@@ -2469,7 +2474,7 @@
       (adr-str-x
        (let ((a (cadr ins)) (b (nth 2 ins))) (fxor (if (and (fx>= a 0) (fx<= a 28)) (fxshl 1 a) 0) (if (and (fx>= b 0) (fx<= b 28)) (fxshl 1 (fx+ b 29)) 0))))
       (movk (let ((d (cadr ins))) (if (and (fx>= d 0) (fx<= d 28)) (fxor (fxshl 1 d) (fxshl 1 (fx+ d 29))) 0)))
-      (else (xa-be-a64-peep-live-ud-cold ins op bl-use)))))
+      (else (xa-be-a64-peep-live-ud-cold ins op bl-use))))
 
 ;; Check whether `ins` is a pure single-GPR-defining instruction safe to delete when its destination `0..25` is dead.
 (def xa-be-a64-peep-pure-dce-p (ins)
