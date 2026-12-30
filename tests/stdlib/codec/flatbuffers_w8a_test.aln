@@ -507,6 +507,82 @@
          (_ nil)))
       (_ nil))))
 
+;; Replaces 4 bytes at p.
+(def- patch32 ((s str) (p i64) (x int)) -> str (cat (sub s 0 p) (bytes-u32 x) (sub s (fx+ p 4) (len s))))
+
+;; True when a struct field holds exactly want.
+(def- struct-eq? ((b str) (t0 fb/Table) (id i64) (want str)) -> bool
+  (match (fb/get-struct t0 id (len want))
+    ((r/Ok p) (and (fx>= p 0) (equal (sub b p (fx+ p (len want))) want)))
+    (_ nil)))
+
+;; Pins the inline-copy widths, bucket order, fused span access and checksum inputs the fast paths rely on.
+(def- fused-paths? () -> bool
+  (let ((obj (fb/table-obj
+               (list (fb/struct-slot 12 4 (bytes-u32 12)) (fb/struct-slot 0 1 "") (fb/struct-slot 10 4 (bytes-u32 10))
+                     (fb/struct-slot 1 1 "A") (fb/i16-slot 2 131071) (fb/struct-slot 11 4 (bytes-u32 11))
+                     (fb/struct-slot 3 4 "abc") (fb/i32-slot 4 -1) (fb/struct-slot 5 4 "abcde")
+                     (fb/i64-slot 6 18446744073709551615) (fb/struct-slot 7 8 "0123456789abcdef")
+                     (fb/ref-slot 8 (fb/vec-raw 3 1 3 "abcdefghi")) (fb/ref-slot 9 (fb/vec-i64 (list 7 8)))
+                     (fb/ref-slot 13 (fb/refs-obj (list (fb/table-obj (list (fb/i32-slot 0 31))) (fb/string-obj "s"))))))))
+    (and (match (fb/finish obj)
+           ((r/Ok b)
+            (match (fb/root b 0 (len b))
+              ((r/Ok t0)
+               (let* ((sp3 (match (fb/get-vector t0 8 3) ((r/Ok v) v) (_ (error "sp3"))))
+                      (sp8 (match (fb/get-vector t0 9 8) ((r/Ok v) v) (_ (error "sp8"))))
+                      (spr (match (fb/get-vector t0 13 4) ((r/Ok v) v) (_ (error "spr"))))
+                      (p10 (match (fb/get-struct t0 10 4) ((r/Ok p) p) (_ -1)))
+                      (p11 (match (fb/get-struct t0 11 4) ((r/Ok p) p) (_ -1)))
+                      (p12 (match (fb/get-struct t0 12 4) ((r/Ok p) p) (_ -1))))
+                 (and (struct-eq? b t0 0 "") (struct-eq? b t0 1 "A") (struct-eq? b t0 3 "abc")
+                      (struct-eq? b t0 5 "abcde") (struct-eq? b t0 7 "0123456789abcdef")
+                      (match (fb/get-i16 t0 2 0) ((r/Ok v) (fx= v -1)) (_ nil))
+                      (match (fb/get-i32 t0 4 0) ((r/Ok v) (fx= v -1)) (_ nil))
+                      (match (fb/get-u64 t0 6 0) ((r/Ok v) (= v 18446744073709551615)) (_ nil))
+                      ;; Slots keep their original order inside a bucket, not slot-id order.
+                      (fx< p12 p10) (fx< p10 p11)
+                      (fx= (fb/vec-at sp3 2) (fx+ (fb/span-pos sp3) 6)) (fx= (fb/vec-at sp3 3) -1)
+                      (fx= (fb/vec-at sp3 -1) -1) (fx= (fb/vec-at sp8 1) (fx+ (fb/span-pos sp8) 8))
+                      ;; Reference access still requires 4-byte elements, however valid the span is.
+                      (err-eq? (fb/vec-table sp3 0) "fb: vector index out of range")
+                      (err-eq? (fb/vec-table sp8 0) "fb: vector index out of range")
+                      (err-eq? (fb/vec-string sp8 0) "fb: vector index out of range")
+                      (err-eq? (fb/vec-table spr 2) "fb: vector index out of range")
+                      (match (fb/vec-table spr 0) ((r/Ok u) (match (fb/get-i32 u 0 0) ((r/Ok v) (fx= v 31)) (_ nil))) (_ nil))
+                      ;; A forged width or a mutated count word, soffset or vtable word rejects cleanly.
+                      (fx= (fb/vec-at (forge-put spr 6 8) 0) -1)
+                      (fx= (fb/vec-at (forge-put spr 1 (flip-byte b (fx- (fb/span-pos spr) 4))) 0) -1)
+                      (match (fb/get-i32 (forge-put t0 1 (flip-byte b (fb/table-pos t0))) 4 0) ((r/Err _e) t) (_ nil))
+                      (match (fb/get-i32 (forge-put t0 1 (flip-byte b (fb/table-vt t0))) 4 0) ((r/Err _e) t) (_ nil))
+                      ;; Bad uoffsets in a reference vector stay reference errors, not index errors.
+                      (match (fb/root (patch32 b (fb/span-pos spr) 1) 0 (len b))
+                        ((r/Ok u) (match (fb/get-vector u 13 4) ((r/Ok v) (err-eq? (fb/vec-table v 0) "fb: table reference out of bounds")) (_ nil)))
+                        (_ nil))
+                      (match (fb/root (patch32 b (fb/span-pos spr) 4294967295) 0 (len b))
+                        ((r/Ok u) (match (fb/get-vector u 13 4) ((r/Ok v) (err-eq? (fb/vec-string v 0) "fb: string reference out of bounds")) (_ nil)))
+                        (_ nil)))))
+              (_ nil)))
+           (_ nil))
+         ;; Only 1, 2, 4 and 8 are alignments, for fields and raw vectors alike.
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 0 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 -4 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 5 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 6 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 7 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 9 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/struct-slot 0 16 "a")))) "fb: field alignment must be 1, 2, 4 or 8")
+         (err-eq? (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-raw 1 3 1 "a")))))
+           "fb: invalid vector alignment, width, count or byte length")
+         ;; Buffer growth across the initial capacity keeps nested tables and strings intact.
+         (match (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj (dup-str "g" 11)))
+                                                (fb/ref-slot 1 (fb/table-obj (list (fb/i64-slot 0 -9)))))))
+           ((r/Ok b) (match (fb/root b 0 (len b))
+                       ((r/Ok t0) (and (match (fb/get-string t0 0) ((r/Ok x) (and (not (null x)) (fx= (len x) 2048))) (_ nil))
+                                       (match (fb/get-table t0 1) ((r/Ok u) (and (not (null u)) (match (fb/get-i64 u 0 0) ((r/Ok v) (= v -9)) (_ nil)))) (_ nil))))
+                       (_ nil)))
+           (_ nil)))))
+
 ;; Runs all Wave-8A FlatBuffers checks.
 (def main () -> str
   (cond
@@ -518,4 +594,5 @@
     ((not (seal-slot-defense?)) "FAIL: slot-8/slot-7 checksum and wrong-arity callable defense")
     ((not (deep-chain?)) "FAIL: deep single-child chain")
     ((not (growth-and-stack?)) "FAIL: multi-growth and Wasm32 O(1) stack")
+    ((not (fused-paths?)) "FAIL: fused span and inline-copy paths")
     (t "ALL_TESTS_PASSED")))

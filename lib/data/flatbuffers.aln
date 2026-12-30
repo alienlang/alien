@@ -37,20 +37,18 @@
   ;; Monomorphic inline u32 load (avoids generic rt_bytes_u32_at call on raw slot loads).
   (defmacro u32-at (s p) `(let (((x# str) ,s) ((q# i64) ,p)) (bytes-u32-at x# q#)))
 
-  ;; 60-bit field-integrity checksum over a Table's fields, string length, and header words at lo/pos/vt.
-  (def- fb-tbl-chk ((s str) (lo i64) (hi i64) (pos i64) (vt i64) (vl i64) (tl i64) (w-pos i64) (w-vt i64)) -> i64
+  ;; 60-bit Table checksum (callers checked the soffset/vtable words agree with pos/vt/vtlen/tlen, so they add no bits).
+  (def- fb-tbl-chk ((s str) (lo i64) (hi i64) (pos i64) (vt i64) (vl i64) (tl i64)) -> i64
     (let* ((l0 (fx* (fxxor (fxxor (string-length s) (fxshl lo 29)) 944442357798317777) 636413621))
            (l1 (fx* (fxxor hi (fxshl pos 29)) 918273645))
            (l2 (fx* (fxxor vt (fxxor (fxshl vl 28) (fxshl tl 44))) 537918243))
-           (l3 (fx* (fxxor w-pos 712545169135839169) 829173645))
-           (l4 (fx* (fxxor w-vt 419283746519283741) 691827365))
            (l5 (fx* (fxxor (u32-at s lo) 283746519283746517) 753918247))
-           (h (fx+ (fxxor (fx+ l0 l1) (fx+ l2 l3)) (fx+ l4 l5)))
+           (h (fx+ (fxxor (fx+ l0 l1) l2) l5))
            (z (fx* (fxxor h (fxshr h 29)) 861740826105892443)))
       (fxxor z (fxshr z 29))))
 
-  ;; 60-bit field-integrity checksum over a Span's fields, string length, and header bytes at lo/pos-4/pos.
-  (def- fb-spn-chk ((s str) (lo i64) (hi i64) (pos i64) (cnt i64) (w i64) (b-hdr i64)) -> i64
+  ;; 60-bit Span checksum over its fields, string length, and bytes at lo/pos (the count word equals cnt).
+  (def- fb-spn-chk ((s str) (lo i64) (hi i64) (pos i64) (cnt i64) (w i64)) -> i64
     (let* ((b-lo (if (fx<= 4 (fx- hi lo)) (u32-at s lo) 0))
            (b-pos
              (cond
@@ -62,15 +60,13 @@
            (l2 (fx* (fxxor cnt 384756192837465193) 591827363))
            (l3 (fx* (fxxor w 519438274619283749) 783912645))
            (l4 (fx* (fxxor b-lo 612938475612938471) 729183647))
-           (l5 (fx* (fxxor b-hdr 827364519283746519) 847291635))
            (l6 (fx* (fxxor b-pos 491827364519283743) 619283749))
-           (h (fx+ (fxxor (fx+ l0 l1) (fx+ l2 l3)) (fx+ (fxxor l4 l5) l6)))
+           (h (fx+ (fxxor (fx+ l0 l1) (fx+ l2 l3)) (fx+ l4 l6)))
            (z (fx* (fxxor h (fxshr h 29)) 670197254642209051)))
       (fxxor z (fxshr z 29))))
 
   ;; Branchless signed 32-bit value at p (caller checked the extent).
-  (def- s32-at ((s str) (p i64)) -> i64
-    (fx- (fxxor (u32-at s p) 2147483648) 2147483648))
+  (defmacro s32-at (s p) `(fx- (fxxor (u32-at ,s ,p) 2147483648) 2147483648))
 
   ;; True when n elements of positive width w fit within room bytes without division on power-of-2 widths.
   (def- vec-fits? ((n i64) (room i64) (w i64)) -> bool
@@ -81,8 +77,9 @@
       ((8) (fx<= n (fxshr room 3)))
       (else (fx<= n (fx/ room w)))))
 
-  ;; Zero-read-alloc O(1) Span validation via bounds, alignment, vector-header invariants, and 60-bit checksum.
-  (def- span-raw-ok? ((sp Span)) -> bool
+  ;; Zero-read-alloc O(1) Span validation (bounds, alignment, header invariants, 60-bit checksum) fused with element
+  ;; access: mode 0 gives element i's position, mode 1 follows its 4-byte uoffset; forged/out-of-range gives -2, bad uoffset -1.
+  (def- span-elem ((sp Span) (i i64) (mode i64)) -> i64
     (if (span-p sp)
       (let ((s0 (at sp 1)) (lo0 (at sp 2)) (hi0 (at sp 3)) (pos0 (at sp 4))
             (cnt0 (at sp 5)) (w0 (at sp 6)) (sl0 (at sp 7)))
@@ -92,16 +89,22 @@
             (cond
               ((and (fx>= lo 0) (fx<= lo hi) (fx<= hi (string-length s))
                     (fx>= pos lo) (fx<= pos hi) (fx= (fxand (fx- pos lo) 3) 0)
-                    (fx>= cnt 0) (fx> w 0)
+                    (fx>= cnt 0) (fx> w 0) (fx>= i 0) (fx< i cnt)
+                    (or (fx= mode 0) (fx= w 4))
                     (vec-fits? cnt (fx- hi pos) w))
                (let ((b-hdr (if (fx<= 4 (fx- pos lo)) (u32-at s (fx- pos 4)) 0)))
-                 (and (or (and (fx= pos lo) (fx= cnt 0))
-                          (and (fx<= 4 (fx- pos lo)) (fx= b-hdr cnt)))
-                      (fx= seal (fb-spn-chk s lo hi pos cnt w b-hdr)))))
-              ((fx< (string-length s) 0) (span-raw-ok? sp))
-              (t nil)))
-          nil))
-      nil))
+                 (if (and (or (and (fx= pos lo) (fx= cnt 0))
+                              (and (fx<= 4 (fx- pos lo)) (fx= b-hdr cnt)))
+                          (fx= seal (fb-spn-chk s lo hi pos cnt w)))
+                   (if (fx= mode 0)
+                     (fx+ pos (fx* i w))
+                     (let* ((p (fx+ pos (fxshl i 2))) (off (u32-at s p)))
+                       (if (or (fx< off 4) (fx>= off (fx- hi p))) -1 (fx+ p off))))
+                   -2)))
+              ((fx< (string-length s) 0) (span-elem sp i mode))
+              (t -2)))
+          -2))
+      -2))
 
   ;; Validates the table whose soffset sits at pos: aligned table and vtable headers, non-overlapping extents.
   (def table-at ((s str) (lo i64) (hi i64) (pos i64)) -> (r/Result Table str)
@@ -118,7 +121,7 @@
                          ((or (fx< tlen 4) (fx> tlen (fx- hi pos))) (r/Err "fb: invalid table size"))
                          ((and (fx< vt (fx+ pos tlen)) (fx< pos (fx+ vt vtlen))) (r/Err "fb: vtable overlaps table"))
                          (t (r/Ok (make-table s lo hi pos vt vtlen tlen
-                                    (fb-tbl-chk s lo hi pos vt vtlen tlen w-pos hdr)))))))))))
+                                    (fb-tbl-chk s lo hi pos vt vtlen tlen)))))))))))
 
   ;; Reads the root table of the buffer occupying [lo, hi) of s (the window is checked against the string first).
   (def root ((s str) (lo i64) (hi i64)) -> (r/Result Table str)
@@ -151,7 +154,7 @@
                  (if (and (fx= (fx- pos (fx- (fxxor w-pos 2147483648) 2147483648)) vt)
                           (fx= (fxand w-vt 65535) vl)
                           (fx= (fxshr w-vt 16) tl)
-                          (fx= seal (fb-tbl-chk s lo hi pos vt vl tl w-pos w-vt)))
+                          (fx= seal (fb-tbl-chk s lo hi pos vt vl tl)))
                    (if (or (fx< id 0) (fx>= id (fxshr (fx- vl 4) 1)))
                      0
                      (let ((off (u16-at s (fx+ vt (fx+ 4 (fxshl id 1))))))
@@ -264,7 +267,7 @@
           (t (let ((n (u32-at s p)) (room (fx- (fx- hi p) 4)))
                (if (not (vec-fits? n room width)) (r/Err "fb: vector length out of bounds")
                  (let ((sp (fx+ p 4)))
-                   (r/Ok (make-span s lo hi sp n width (fb-spn-chk s lo hi sp n width n)))))))))
+                   (r/Ok (make-span s lo hi sp n width (fb-spn-chk s lo hi sp n width)))))))))
 
   ;; Reads a string body at p, checking alignment, its length and terminating NUL byte against the window and cap.
   (def- string-at ((s str) (lo i64) (hi i64) (p i64) (cap i64)) -> (r/Result str str)
@@ -291,7 +294,7 @@
       (let ((p (ref-at t0 id)))
         (cond ((fx= p 0)
                (let ((s (raw-str t0 1)) (lo (raw-i64 t0 2)) (hi (raw-i64 t0 3)))
-                 (r/Ok (make-span s lo hi lo 0 width (fb-spn-chk s lo hi lo 0 width 0)))))
+                 (r/Ok (make-span s lo hi lo 0 width (fb-spn-chk s lo hi lo 0 width)))))
               ((fx< p 0) (r/Err "fb: vector reference out of bounds"))
               (t (vector-at (raw-str t0 1) (raw-i64 t0 2) (raw-i64 t0 3) p width))))))
 
@@ -313,14 +316,10 @@
 
   ;; Position of element i, or -1 on an out-of-range index or forged Span; check before multiplying.
   (def vec-at ((v Span) (i i64)) -> i64
-    (if (and (span-raw-ok? v) (fx>= i 0) (fx< i (raw-i64 v 5)))
-      (fx+ (raw-i64 v 4) (fx* i (raw-i64 v 6))) -1))
+    (let ((p (span-elem v i 0))) (if (fx< p 0) -1 p)))
 
   ;; Follows element i of a 4-byte reference vector: returns target >= 0, -2 when out of range/forged, -1 on bad uoffset.
-  (def- vec-ref-at ((v Span) (i i64)) -> i64
-    (if (or (not (span-raw-ok? v)) (fx< i 0) (fx>= i (raw-i64 v 5)) (not (fx= (raw-i64 v 6) 4)))
-      -2
-      (follow (raw-str v 1) (raw-i64 v 3) (fx+ (raw-i64 v 4) (fxshl i 2)))))
+  (def- vec-ref-at ((v Span) (i i64)) -> i64 (span-elem v i 1))
 
   ;; Element i of a vector of tables.
   (def vec-table ((v Span) (i i64)) -> (r/Result Table str)
@@ -360,7 +359,7 @@
   (def bool-slot ((id i64) (b bool)) -> Slot (Inline id 1 (bytes-byte (if b 1 0))))
 
   ;; A 16-bit slot (low 16 bits of v).
-  (def i16-slot ((id i64) (v i64)) -> Slot (Inline id 2 (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) v))))
+  (def i16-slot ((id i64) (v i64)) -> Slot (Inline id 2 (sub (bytes-u32 v) 0 2)))
 
   ;; A 32-bit slot (low 32 bits of v).
   (def i32-slot ((id i64) (v int)) -> Slot (Inline id 4 (bytes-u32 v)))
@@ -428,10 +427,10 @@
   (def refs-obj ((items (list Fb))) -> Fb (FbRefs items))
 
   ;; Padding that makes (size + extra) a multiple of align (a power of two).
-  (def- pad-for ((size i64) (extra i64) (align i64)) -> i64 (fxand (fx- 0 (fx+ size extra)) (fx- align 1)))
+  (defmacro pad-for (size extra align) `(fxand (fx- 0 (fx+ ,size ,extra)) (fx- ,align 1)))
 
   ;; True for the alignments the builder lays out (1, 2, 4 and 8 bytes).
-  (def- align-ok? ((a i64)) -> bool (or (fx= a 1) (fx= a 2) (fx= a 4) (fx= a 8)))
+  (defmacro align-ok? (a) `(let ((x# ,a)) (and (fx> x# 0) (fx<= x# 8) (fx= (fxand x# (fx- x# 1)) 0))))
 
   ;; True when a raw vector is well formed: valid alignment, positive width, and exact byte length without division on 1/2/4/8.
   (def- vec-ok? ((width i64) (align i64) (count i64) (bytes str)) -> bool
@@ -457,10 +456,8 @@
 
   ;; Stores (sz, pos, err-code) into the 12-byte status trailer at the end of buf.
   (def- set-st! ((buf !u8-vec) (sz i64) (pos i64) (ec i64)) -> !u8-vec
-    (let* ((u (u8-vec-len buf))
-           ((b1 !u8-vec) (u8-vec-set-u32 buf (fx- u 12) sz))
-           ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx- u 8) pos)))
-      (u8-vec-set-u32 b2 (fx- u 4) ec)))
+    (let ((u (u8-vec-len buf)))
+      (u8-vec-set-u32 (u8-vec-set-u64 buf (fx- u 12) (fxor sz (fxshl pos 32))) (fx- u 4) ec)))
 
   ;; Ensures buf's payload region [0..u-12) holds at least need bytes (need <= cap), shifting the tail.
   (def- ensure-buf! ((buf !u8-vec) (sz i64) (need i64) (cap i64)) -> !u8-vec
@@ -476,16 +473,10 @@
             ((fx< sz 0) (ensure-buf! nb sz need cap))
             (t (u8-vec-copy nb (fx- ncap sz) buf (fx- bcap sz) sz)))))))
 
-  ;; Copies string bytes into buf at dst using inline word stores for common 0/1/2/4/8-byte scalar payloads.
-  (def- copy-bytes! ((buf !u8-vec) (dst i64) (b str)) -> !u8-vec
-    (let ((bl (string-length b)))
-      (case bl
-        ((0) buf)
-        ((1) (u8-vec-set buf dst (byte b 0)))
-        ((2) (u8-vec-set-u16 buf dst (u16-at b 0)))
-        ((4) (u8-vec-set-u32 buf dst (u32-at b 0)))
-        ((8) (u8-vec-set-u32 (u8-vec-set-u32 buf dst (u32-at b 0)) (fx+ dst 4) (u32-at b 4)))
-        (else (u8-vec-copy-str buf dst b)))))
+  ;; Fast path for ensure-buf! when the payload already fits.
+  (defmacro ensure! (buf sz need cap)
+    `(let* (((b# !u8-vec) ,buf) (s# ,sz) (n# ,need) (c# ,cap))
+       (if (fx<= n# (fx- (u8-vec-len b#) 12)) b# (ensure-buf! b# s# n# c#))))
 
   ;; Writes uoffset words for placed targets directly into buf[dst..).
   (def- write-ref-words! ((ps (list i64)) (at-pos i64) (dst i64) (buf !u8-vec)) -> !u8-vec
@@ -502,7 +493,7 @@
            (let* ((raw (fx+ slen 5)) (pad (pad-for sz raw 4)) (tot (fx+ raw pad)))
              (if (fx> tot (fx- cap sz)) (set-st! buf sz 0 1)
                (let* ((nsz (fx+ sz tot))
-                      ((b1 !u8-vec) (ensure-buf! buf sz nsz cap))
+                      ((b1 !u8-vec) (ensure! buf sz nsz cap))
                       (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                       ((b2 !u8-vec) (u8-vec-set-u32 b1 base slen))
                       ((b3 !u8-vec) (if (fx> slen 0) (u8-vec-copy-str b2 (fx+ base 4) s) b2)))
@@ -516,7 +507,7 @@
                 (tot (fx+ (fx+ 4 blen) pad)))
            (if (fx> tot (fx- cap sz)) (set-st! buf sz 0 1)
              (let* ((nsz (fx+ sz tot))
-                    ((b1 !u8-vec) (ensure-buf! buf sz nsz cap))
+                    ((b1 !u8-vec) (ensure! buf sz nsz cap))
                     (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                     ((b2 !u8-vec) (u8-vec-set-u32 b1 base count))
                     ((b3 !u8-vec) (if (fx> blen 0) (u8-vec-copy-str b2 (fx+ base 4) bytes) b2)))
@@ -530,7 +521,7 @@
         (let* ((body-len (fxshl n 2)) (pad (pad-for sz body-len 4)) (tot (fx+ (fx+ 4 body-len) pad)))
           (if (fx> tot (fx- cap sz)) (set-st! buf sz 0 1)
             (let* ((nsz (fx+ sz tot))
-                   ((b1 !u8-vec) (ensure-buf! buf sz nsz cap))
+                   ((b1 !u8-vec) (ensure! buf sz nsz cap))
                    (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                    ((b2 !u8-vec) (u8-vec-set-u32 b1 base n))
                    ((b3 !u8-vec) (write-ref-words! ps (fx+ sz (fx+ pad body-len)) (fx+ base 4) b2)))
@@ -553,13 +544,14 @@
             ((fx= align 4) (measure-mask-all a2 2 nil nil a1 cur seen))
             ((fx= align 2) (measure-mask-all a1 1 nil nil nil cur seen))
             (t cur))
-      (let* ((ps (car xs)) (id (raw-i64 ps 1)) (bit (fxshl 1 id))
-             (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
-             (tgt (raw-i64 ps 3))
-             (end (fx+ off (if (fx< tgt 0) (string-length (raw-str ps 2)) 4))))
-        (cond ((not (fx= (fxand seen bit) 0)) -6)
-              ((fx> end 65535) -7)
-              (t (measure-mask-all (cdr xs) align a4 a2 a1 end (fxor seen bit)))))))
+      (match (car xs)
+        ((PlacedSlot id b tgt)
+         (let* ((bit (fxshl 1 id))
+                (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
+                (end (fx+ off (if (fx< tgt 0) (string-length b) 4))))
+           (cond ((not (fx= (fxand seen bit) 0)) -6)
+                 ((fx> end 65535) -7)
+                 (t (measure-mask-all (cdr xs) align a4 a2 a1 end (fxor seen bit)))))) (_ -7))))
 
   ;; Cold Pass 1 for wide tables (60 < n <= 1024) across buckets 8->4->2->1: returns tlen >= 0, or -6 (dup) / -7 (layout).
   (def- check-big-all! ((xs (list PlacedSlot)) (align i64) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
@@ -569,13 +561,13 @@
             ((fx= align 4) (check-big-all! a2 2 nil nil a1 cur seen))
             ((fx= align 2) (check-big-all! a1 1 nil nil nil cur seen))
             (t cur))
-      (let* ((ps (car xs)) (id (raw-i64 ps 1))
-             (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
-             (tgt (raw-i64 ps 3))
-             (end (fx+ off (if (fx< tgt 0) (string-length (raw-str ps 2)) 4))))
-        (cond ((not (fx= (u8-vec-ref seen id) 0)) -6)
-              ((fx> end 65535) -7)
-              (t (check-big-all! (cdr xs) align a4 a2 a1 end (u8-vec-set seen id 1)))))))
+      (match (car xs)
+        ((PlacedSlot id b tgt)
+         (let* ((off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
+                (end (fx+ off (if (fx< tgt 0) (string-length b) 4))))
+           (cond ((not (fx= (u8-vec-ref seen id) 0)) -6)
+                 ((fx> end 65535) -7)
+                 (t (check-big-all! (cdr xs) align a4 a2 a1 end (u8-vec-set seen id 1)))))) (_ -7))))
 
   ;; Validates all four buckets and returns tlen >= 0, or negative error code (-6 dup, -7 layout).
   (def- measure-table ((r8 (list PlacedSlot)) (r4 (list PlacedSlot)) (r2 (list PlacedSlot))
@@ -592,15 +584,24 @@
             ((fx= align 4) (emit-all! a2 2 nil nil a1 cur vbase tbase tpos buf))
             ((fx= align 2) (emit-all! a1 1 nil nil nil cur vbase tbase tpos buf))
             (t buf))
-      (let* ((ps (car xs)) (id (raw-i64 ps 1))
-             (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
-             (tgt (raw-i64 ps 3))
-             (dst (fx+ tbase off))
-             ((b1 !u8-vec) (u8-vec-set-u16 buf (fx+ vbase (fxshl id 1)) off))
-             ((b2 !u8-vec) (if (fx< tgt 0)
-                             (copy-bytes! b1 dst (raw-str ps 2))
-                             (u8-vec-set-u32 b1 dst (fx- (fx- tpos off) tgt)))))
-        (emit-all! (cdr xs) align a4 a2 a1 (fx+ off (if (fx< tgt 0) (string-length (raw-str ps 2)) 4)) vbase tbase tpos b2))))
+      (match (car xs)
+        ((PlacedSlot id b tgt)
+         (let* ((off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
+                (bl (if (fx< tgt 0) (string-length b) 4))
+                (dst (fx+ tbase off))
+                ((b1 !u8-vec) (u8-vec-set-u16 buf (fx+ vbase (fxshl id 1)) off))
+                ((b2 !u8-vec) (if (fx< tgt 0)
+                                (cond ((fx= bl 4) (u8-vec-set-u32 b1 dst (u32-at b 0)))
+                                  ((fx= bl 8) (u8-vec-set-u64 b1 dst (bytes-u64-at b 0)))
+                                  ((fx= bl 1) (u8-vec-set b1 dst (byte b 0)))
+                                  ((fx= bl 2) (u8-vec-set-u16 b1 dst (u16-at b 0)))
+                                  ((fx= bl 0) b1)
+                                  (t (u8-vec-copy-str b1 dst b)))
+                                (u8-vec-set-u32 b1 dst (fx- (fx- tpos off) tgt)))))
+           (emit-all! (cdr xs) align a4 a2 a1 (fx+ off bl) vbase tbase tpos b2))) (_ buf))))
+
+  ;; Reverses a bucket, reusing nil and singleton buckets as they are.
+  (def- rev-bucket ((xs (list PlacedSlot))) -> (list PlacedSlot) (if (or (null xs) (null (cdr xs))) xs (reverse xs)))
 
   ;; Validates bucketed slots and writes [vtable][soffset][fields] directly into buf in one fused pass.
   (def- finish-table! ((buf !u8-vec) (sz i64) (cap i64)
@@ -613,14 +614,14 @@
              (let* ((pad (pad-for sz 4 4)) (tot (fx+ 8 pad)))
                (if (fx> tot (fx- cap sz)) (set-st! buf sz 0 1)
                  (let* ((nsz (fx+ sz tot))
-                        ((b1 !u8-vec) (ensure-buf! buf sz nsz cap))
+                        ((b1 !u8-vec) (ensure! buf sz nsz cap))
                         (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 base 262148) (fx+ base 4) 4)))
                    (set-st! b2 nsz (fx+ sz (fx+ pad 4)) 0)))))
-            (t (let* ((r8 (if (null a8) nil (reverse a8)))
-                      (r4 (if (null a4) nil (reverse a4)))
-                      (r2 (if (null a2) nil (reverse a2)))
-                      (r1 (if (null a1) nil (reverse a1)))
+            (t (let* ((r8 (rev-bucket a8))
+                      (r4 (rev-bucket a4))
+                      (r2 (rev-bucket a2))
+                      (r1 (rev-bucket a1))
                       (talign (if (pairp r8) 8 4))
                       (tlen (measure-table r8 r4 r2 r1 n)))
                  (if (fx< tlen 0) (set-st! buf sz 0 (fx- 0 tlen))
@@ -630,7 +631,7 @@
                      (if (fx> tot (fx- cap sz)) (set-st! buf sz 0 1)
                        (let* ((nsz (fx+ sz tot))
                               (tpos (fx+ sz (fx+ pad tlen)))
-                              ((b1 !u8-vec) (ensure-buf! buf sz nsz cap))
+                              ((b1 !u8-vec) (ensure! buf sz nsz cap))
                               (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                               (tbase (fx+ base vtlen))
                               ((b2 !u8-vec) (u8-vec-set-u32 b1 base (fxor vtlen (fxshl tlen 16))))
@@ -639,16 +640,15 @@
                          (set-st! b4 nsz tpos 0))))))))))
 
   ;; Updates packed table flags (low 12 bits = max_id+1, bit 12 = bad_align, bit 13 = bad_id) for one slot.
-  (def- upd-tfl ((tfl i64) (id i64) (bad-al bool)) -> i64
-    (let* ((cur-n (fxand tfl 4095))
-           (next-n (if (and (fx>= id 0) (fx< id 1024) (fx>= id cur-n)) (fx+ id 1) cur-n))
-           (bits (fxor (fxand tfl 12288)
-                       (fxor (if bad-al 4096 0) (if (or (fx< id 0) (fx>= id 1024)) 8192 0)))))
-      (fxor next-n bits)))
+  (defmacro upd-tfl (tfl id bad-al)
+    `(let* ((t# ,tfl) (i# ,id) (cur-n (fxand t# 4095))
+            (next-n (if (and (fx< i# 1024) (fx>= i# cur-n)) (fx+ i# 1) cur-n))
+            (bits (fxor (fxand t# 12288)
+                        (fxor (if ,bad-al 4096 0) (if (or (fx< i# 0) (fx>= i# 1024)) 8192 0)))))
+       (fxor next-n bits)))
 
   ;; True when x is a leaf Fb value (FbString or FbVec) that can be placed inline without pushing a worklist frame.
-  (def- leaf-fb? ((x Fb)) -> bool
-    (match x ((FbString _) t) ((FbVec _ _ _ _) t) (_ nil)))
+  (defmacro leaf-fb? (x) `(match ,x ((FbString _) t) ((FbVec _ _ _ _) t) (_ nil)))
 
   ;; Strictly self-tail-recursive O(1)-stack builder loop (mode: 0=Go, 1=Refs, 2=Bucket, 3=Ret) returning !u8-vec.
   ;; Places leaf FbString/FbVec targets inline inside modes 1 and 2 via non-inlined place-leaf!.
@@ -688,13 +688,12 @@
                   (place-loop buf sz cap 0 x nil nil nil nil nil nil nil 0
                     (cons (KTable id rest a8 a4 a2 a1 ntfl) stk)))))
              ((Inline id al b)
-              (let* ((ps (make-placedslot id b -1))
-                     (ntfl (upd-tfl tfl id (not (align-ok? al))))
-                     (n8 (if (fx= al 8) (cons ps a8) a8))
-                     (n4 (if (fx= al 4) (cons ps a4) a4))
-                     (n2 (if (fx= al 2) (cons ps a2) a2))
-                     (n1 (if (fx= al 1) (cons ps a1) a1)))
-                (place-loop buf sz cap 2 cur nil nil rest n8 n4 n2 n1 ntfl stk)))))))
+              (let ((ps (make-placedslot id b -1)) (ntfl (upd-tfl tfl id (not (align-ok? al)))))
+                (cond ((fx= al 4) (place-loop buf sz cap 2 cur nil nil rest a8 (cons ps a4) a2 a1 ntfl stk))
+                      ((fx= al 8) (place-loop buf sz cap 2 cur nil nil rest (cons ps a8) a4 a2 a1 ntfl stk))
+                      ((fx= al 1) (place-loop buf sz cap 2 cur nil nil rest a8 a4 a2 (cons ps a1) ntfl stk))
+                      ((fx= al 2) (place-loop buf sz cap 2 cur nil nil rest a8 a4 (cons ps a2) a1 ntfl stk))
+                      (t (place-loop buf sz cap 2 cur nil nil rest a8 a4 a2 a1 ntfl stk)))))))))
       (t (let* ((u (u8-vec-len buf)) (ec (u8-vec-u32-at buf (fx- u 4))))
            (if (or (not (fx= ec 0)) (null stk))
              buf
@@ -722,7 +721,7 @@
               (total (fx+ sz (fx+ pad 4))))
          (cond ((not (fx= ec 0)) (r/Err (bld-err ec cap)))
                ((fx> total cap) (r/Err "fb: buffer exceeds the size limit"))
-               (t (let* (((b1 !u8-vec) (ensure-buf! b0 sz total cap))
+               (t (let* (((b1 !u8-vec) (ensure! b0 sz total cap))
                          (start (fx- (fx- (u8-vec-len b1) 12) total))
                          ((b2 !u8-vec) (u8-vec-set-u32 b1 start (fx- total rpos))))
                     (r/Ok (bytes-from-tvec b2 start total)))))))
