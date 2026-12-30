@@ -1,0 +1,34 @@
+;;; tests/media/tile_suite/alloc_probe.aln -- Allocation probe for region and strip decodes of a 4:2:0 JPEG.
+;;;
+;;; Both decoders convert one pixel row per call, so a scratch buffer sized for a whole strip multiplies what they allocate.
+;;; tests/run_pkg_test.aln (run-jpeg-tile-alloc-guard) runs each case in its own process with --gc-stats and bounds ALLOC_BYTES.
+;;; Compile with `--strict-types --caps none`.
+
+(import result :as res)
+(import jpeg_enc :as je)
+(import media_frame :as mf)
+(import media_tile :as mt)
+(import jpeg_enc.common :only (make-grad-img))
+
+;; A 1024x512 4:2:0 JPEG with standard Huffman tables.
+(def- pic () -> str
+  (match (je/jpeg-encode-opts (make-grad-img 1024 512 3) (je/jpeg-enc-opts 60 'y420 nil 0 16777216))
+    ((res/Ok s) s)
+    ((res/Err e) (error (cat "tile alloc probe: " e)))))
+
+;; Decodes the whole picture as one region.
+(def tile-alloc-region () -> str
+  (match (mt/media-decode-region (pic) 0 0 1024 512 (mt/tile-default-limits))
+    ((res/Ok f) (if (fx= (u8-vec-len (mf/frame-buffer f 0)) 1572864) "JPEG_ALLOC_OK" (error "tile-alloc-region: wrong size")))
+    ((res/Err e) (error (cat "tile-alloc-region: " e)))))
+
+;; Decodes the picture in strips of 64 rows.
+(def tile-alloc-strips () -> str
+  (match (mt/media-decode-strips (pic) 64 (mt/tile-default-limits) 0
+           (lambda ((n i64) (y i64) (f mf/Frame)) -> i64 (fx+ n (u8-vec-len (mf/frame-buffer f 0)))))
+    ((res/Ok n) (if (fx= n 1572864) "JPEG_ALLOC_OK" (error "tile-alloc-strips: wrong size")))
+    ((res/Err e) (error (cat "tile-alloc-strips: " e)))))
+
+;; Runs both cases in one process (the bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (tile-alloc-region) (tile-alloc-strips))
