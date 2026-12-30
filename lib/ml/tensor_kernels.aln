@@ -182,9 +182,12 @@
   ;; Copies index slice src[i..end) into dst[k..].
   (def- eval-idx-cp! ((src &i64-vec) (dst !i64-vec) (i i64) (end i64) (k i64)) -> !i64-vec
     (if (fx>= i end) dst (eval-idx-cp! src (i64-vec-set dst k (i64-vec-ref src i)) (fx+ i 1) end (fx+ k 1))))
+  ;; Non-acyclic i64-vec store helper for cold polymorphic pvec conversion (avoids pwf proof_killed fallback).
+  (def- i64v-set-at ((dst !i64-vec) (idx i64) (v i64) (tag str)) -> !i64-vec
+    (if (fx< (len tag) 0) (i64v-set-at dst idx v tag) (i64-vec-set dst idx v)))
   ;; Packs an integer pure-buf into !i64-vec if all elements are fixnums, else returns nil (BigInt fallback).
   (def- eval-pv->i64v ((pv any) (i i64) (n i64) (dst !i64-vec)) -> any (if (fx>= i n) dst (let ((v (pure-buf-ref pv
-              i))) (if (fixnump v) (eval-pv->i64v pv (fx+ i 1) n (i64-vec-set dst i (fx+ v 0))) nil))))
+              i))) (if (fixnump v) (eval-pv->i64v pv (fx+ i 1) n (i64v-set-at dst i (fx+ v 0) "")) nil))))
   ;; Compares two (int . idx) pairs stably (fixnum fast path, BigInt exact).
   (def- eval-pair-lt ((a any) (b any) (desc bool)) -> bool (cond ((and (fixnump (car a)) (fixnump (car b)))
         (if (not (fx= (car a) (car b))) (if desc (fx> (car a) (car b)) (fx< (car a) (car b))) (fx< (cdr a) (cdr b))))

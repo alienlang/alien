@@ -939,18 +939,6 @@
   (def- listing ((tree str)) -> str !exec
     (at (sh/exec-in-dir tree nil (list "sh" "-c" "find . | sort | xargs ls -ld") "") 1))
 
-  ;; M6: make runs a recipe line that starts with + even with -n or -q, and it remakes an included file. Neither may
-  ;; touch the checkout, and the first may not run at all.
-  (def- plus-recipe-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let ((tree (sh/path-join work "plus")) (out (sh/path-join work "plus-ran")))
-      (sh/copy-tree post tree)
-      (put-file tree "Makefile" (cat "all:\n\t+touch pwned " out "\n\t@$(MAKE) again\nagain:\n\t+touch pwned2\n"
-                                     "include made.mk\nmade.mk:\n\ttouch made.mk\n"))
-      (put-file tree (ext "Makefile") (cat (sdk-makefile repo) "\n.DEFAULT:\n\t+touch pwned3 " out "\nall:\n\t+touch pwned4 " out "\n"))
-      (let* ((before (listing tree)) (r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
-        (report "M6: recipe lines with + do not run, and an included file is remade only in the scratch copy"
-                (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS]") (equal before (listing tree)) (not (sh/exists-p out))) r))))
-
   ;; The part of the real Makefile of ext/ml/moe/ that make evaluates while it parses: it runs
   ;; ../../../build/alien-run on moe_deps.aln and stops when that fails. The rules below it still name leaf files.
   (def- moe-makefile ((repo str)) -> str !fs-ro
@@ -976,37 +964,19 @@
                      "lib/devtools/mod_path.aln" "-maxdepth" "1" "-type" "f" "!" "-name" "*.md") "")))
       (s/split-lines (s/trim (at r 1)))))
 
-  ;; Runs the checker without the variables that name the tools of a Makefile. The Alien library is that of repo.
-  (def- run-no-vars ((repo str) (run-bin str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
-    (sh/exec-cmd (append (list "env" "-u" "ALIEN" "-u" "ALIEN_RUN" "-u" "ALIEN_IR_VERIFY"
-                               (cat "ALIEN_BIN=" (built repo "alien")) (cat "ALIEN_LIB_DIR=" (sh/path-join repo "lib")))
-                         (append (tool-with repo run-bin) args)) ""))
+  ;; Converts one sh/run-parallel result tuple #(label rc out err elapsed) to #(rc out err).
+  (def- par-res ((r (tuple str i64 str str i64))) -> (tuple i64 str str)
+    (vec (at r 1) (at r 2) (at r 3)))
 
-  ;; H1: Makefiles that run ../../../build/alien-run while make parses them, first with the tools that the checker uses
-  ;; and then with those in the build/ of the checkout. What they write to build/ stays out of the checkout.
-  (def- parse-tool-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tree (sh/path-join work "parse-tool")) (own (sh/path-join work "parse-own")) (args (list "--strict-post-cutover"))
-           (mk (cat "R := $(shell ../../../build/alien-run --help >/dev/null 2>&1 && touch ../../../build/made && echo ok)\n"
-                    "ifneq ($(R),ok)\n$(error build/alien-run did not run)\nendif\nall:\n")))
-      (sh/copy-tree post tree)
-      (put-real repo tree (moe-sources repo))
-      (put-same repo tree (moe-libs repo))
-      (put-file tree (ext "moe/Makefile") (moe-makefile repo))
-      (put-file tree (ext "serve/Makefile") mk)
-      (sh/copy-tree tree own)
-      (sh/mkdir-p (sh/path-join own "build"))
-      (sh/exec-cmd (list "sh" "-c" "for t in alien alien-compiler alien-run; do ln -s \"$(command -v \"$1/$t\" || command -v \"$t\")\" \"$2/build/$t\"; done"
-                         "sh" (sh/path-join repo "build") own) "")
-      (let* ((r (run-no-vars repo "" (append (list "--root" tree) args)))
-             (before (listing own)) (r2 (run-no-vars repo "" (append (list "--root" own) args))) (same (equal before (listing own)))
-             (r3 (progn (sh/exec-cmd (list "ln" "-sf" "/bin/false" (sh/path-join own "build/alien-run")) "")
-                        (run-no-vars repo (sh/path-join own "build/alien-run") (append (list "--root" own) args)))))
-        (plus (judge "H1: the real AlienMoE Makefile runs ../../../build/alien-run while it is parsed, without ALIEN_RUN" "" r)
-              (plus (report "H1: the same with the tools in the build/ of the checkout, which stays unchanged"
-                            (and (fx= (at r2 0) 0) (s/starts-with (at r2 1) "[PASS]") (equal (at r2 2) "") same) r2)
-                    (report "H1: a Makefile whose build/alien-run fails while it is parsed"
-                            (and (fx= (at r3 0) 1) (s/contains (at r3 2) "[FAIL] [MAKE-CHECK] ext/ml/moe/Makefile: ")
-                                 (s/contains (at r3 2) "[FAIL] [MAKE-CHECK] ext/ml/serve/Makefile: ")) r3))))))
+  ;; Builds an env-prefixed command argv for sh/run-parallel.
+  (def- env-cmd ((repo str) (sets (list str)) (args (list str))) -> (list str) (!fs-ro !exec)
+    (append (cons "env" sets) (append (tool-command repo) args)))
+
+  ;; Builds a no-vars command argv for sh/run-parallel.
+  (def- no-vars-cmd ((repo str) (run-bin str) (args (list str))) -> (list str) (!fs-ro !exec)
+    (append (list "env" "-u" "ALIEN" "-u" "ALIEN_RUN" "-u" "ALIEN_IR_VERIFY"
+                  (cat "ALIEN_BIN=" (built repo "alien")) (cat "ALIEN_LIB_DIR=" (sh/path-join repo "lib")))
+            (append (tool-with repo run-bin) args)))
 
   ;; Copies programs of this checkout to the folder dir, each under the name after the colon.
   (def- copy-programs ((repo str) (dir str) (names (list str))) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
@@ -1026,96 +996,7 @@
   (def- sums ((dir str)) -> str !exec
     (at (sh/exec-in-dir dir nil (list "sh" "-c" "cksum -- * && ls -l") "") 1))
 
-  ;; M1: a Makefile that overwrites ../../../build/alien-run, and the runners that the environment names, while make parses
-  ;; it. It stops unless the first write took effect, so a pass shows that a real write went to the scratch copy. The
-  ;; programs of the checkout, and those outside it that $ALIEN_RUN_BIN and $ALIEN_RUN name, keep every byte.
-  (def- overwrite-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tree (sh/path-join work "overwrite")) (build (sh/path-join tree "build")) (ext-bin (sh/path-join work "overwrite-home/bin"))
-           (progs (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:alien-run")))
-      (sh/copy-tree post tree)
-      (put-file tree (ext "serve/Makefile")
-                (cat "R := ../../../build/alien-run\n"
-                     "W := $(shell for f in $(R) \"$(ALIEN_RUN_BIN)\" \"$(ALIEN_RUN)\" \"$(ALIEN_BIN)\"; do "
-                     "if [ -f \"$$f\" ]; then chmod u+w \"$$f\"; echo broken > \"$$f\"; fi; done; cat $(R))\n"
-                     "ifneq ($(W),broken)\n$(error the write did not take effect)\nendif\nall:\n"))
-      (let* ((c1 (copy-programs repo build progs)) (c2 (tool-home repo (sh/path-join work "overwrite-home") progs))
-             (b1 (sums build)) (b2 (sums ext-bin)) (run (sh/path-join ext-bin "alien-run"))
-             (r (sh/exec-cmd (append (list "env" (cat "ALIEN_RUN=" run)) (append (tool-with repo run) (list "--root" tree "--strict-post-cutover"))) ""))
-             (same (sh/exec-cmd (list "cmp" (sh/path-join build "alien-run") (built repo "alien-run")) "")))
-        (report "M1: a Makefile that overwrites ../../../build/alien-run while it is parsed changes only the scratch copy"
-                (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS]") (equal (at r 2) "")
-                     (not (equal b1 "")) (equal b1 (sums build)) (equal b2 (sums ext-bin))
-                     (or (fx= (at same 0) 0) (not (sh/exec-p (sh/path-join repo "build/alien-run")))))
-                r))))
-
-  ;; Runs the strict checks from the folder work with a relative path in $ALIEN_RUN_BIN.
-  (def- run-renamed ((repo str) (work str) (root str)) -> (tuple i64 str str) (!fs-ro !exec)
-    (sh/exec-in-dir work nil (append (tool-with repo "renamed-home/bin/my-runner") (list "--root" root "--strict-post-cutover")) ""))
-
-  ;; L2: $ALIEN_RUN_BIN is a relative path to a runner with a name of its own. The checkout has no build/, or one with a
-  ;; broken alien-run. A Makefile finds the runner under both names.
-  (def- renamed-runner-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tree (sh/path-join work "renamed")) (own (sh/path-join work "renamed-own"))
-           (c (tool-home repo (sh/path-join work "renamed-home") (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:my-runner"))))
-      (sh/copy-tree post tree)
-      (put-file tree (ext "serve/Makefile")
-                (cat "R := $(shell cd ../../../build && ./my-runner --help >/dev/null 2>&1 && ./alien-run --help >/dev/null 2>&1 && "
-                     "cmp my-runner alien-run && \"$(ALIEN_RUN_BIN)\" --help >/dev/null 2>&1 && echo ok)\n"
-                     "ifneq ($(R),ok)\n$(error no runner in build/)\nendif\nall:\n"))
-      (sh/copy-tree tree own)
-      (sh/mkdir-p (sh/path-join own "build"))
-      (sh/exec-cmd (list "ln" "-s" "/bin/false" (sh/path-join own "build/alien-run")) "")
-      (plus (judge "L2: ALIEN_RUN_BIN is a relative path to a renamed runner" "" (if (fx= (at c 0) 0) (run-renamed repo work tree) c))
-            (judge "L2: such a runner takes the place of the alien-run in the build/ of the checkout" "" (run-renamed repo work own)))))
-
-  ;; H1: the checker writes no C source. A compiler that logs its arguments sees only the adapter as a .c file, by its
-  ;; path from the checkout or, when make runs it, from ext/ml/, and the scratch folder, which the last call lists, holds no other one.
-  (def- no-c-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((log (sh/path-join work "cc.log")) (cc (sh/path-join work "logging-cc")) (tmp (sh/path-join work "cc-tmp")))
-      (sh/mkdir-p tmp)
-      (sh/write-atomic cc (cat "#!/bin/sh\nprintf '%s\\n' \"$@\" | grep '[.]c$' >> '" log "'\nfind '" tmp "' -name '*.c' | sed 's|.*/tree/||' >> '" log
-                               "'\nexec cc \"$@\"\n") 493)
-      (let* ((r (sh/exec-cmd (append (list "env" (cat "CC=" cc) (cat "TMPDIR=" tmp)) (append (tool-command repo) (list "--root" post "--strict-post-cutover"))) ""))
-             (seen (sh/exec-cmd (list "sort" "-u" log) "")))
-        (report "H1: the only C source that is compiled or present is rt_vulkan_ops.c"
-                (and (fx= (at r 0) 0) (equal (at seen 1) (cat (ext "rt_vulkan_ops.c") "\nrt_vulkan_ops.c\n"))) (if (fx= (at r 0) 0) seen r)))))
-
-  ;; M3: strict mode wants exactly the listed runtime files, while --check-rt-aln wants the listed ones and only notes others.
-  (def- manifest-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tree (sh/path-join work "manifest")) (x1 (ext "rt_aln/cpu/new_ops.aln")) (x2 (ext "rt_aln/cpu/simd/new_simd.als"))
-           (lost (ext "rt_aln/cpu/ops.aln")) (check (list "--root" tree "--check-rt-aln")))
-      (sh/copy-tree post tree)
-      (put-discovered tree (list x1 x2))
-      (let* ((strict (run-tool repo (list "--root" tree "--strict-post-cutover"))) (r (run-tool repo check))
-             (gone (progn (sh/exec-cmd (list "rm" (sh/path-join tree lost)) "") (run-tool repo check)))
-             (hollow (progn (put-file tree lost "") (run-tool repo check))) (want (cat "[FAIL] [RETAINED-LOST] " lost " is missing or empty")))
-        (plus
-          (plus (report "M3: strict mode rejects each runtime file that is not listed, and nothing else"
-                        (and (fx= (at strict 0) 1) (not (s/contains (at strict 1) "[PASS]"))
-                             (equal (at strict 2) (cat "[FAIL] [RT-ALN-UNEXPECTED] " x1 "\n[FAIL] [RT-ALN-UNEXPECTED] " x2
-                                                       "\n[FAIL] check-ml-phase3-cutover --strict-post-cutover: 2 violation(s)\n"))) strict)
-                (report "M3: --check-rt-aln accepts the same files and names them"
-                        (and (fx= (at r 0) 0) (equal (at r 2) "") (has-line (at r 1) (cat (unlisted-note) x1)) (has-line (at r 1) (cat (unlisted-note) x2))
-                             (s/contains (at r 1) "\n[PASS] check-ml-phase3-cutover --check-rt-aln: ")) r))
-          (plus (report "M3: --check-rt-aln fails without a listed file" (and (fx= (at gone 0) 1) (has-line (at gone 2) want)) gone)
-                (report "M3: --check-rt-aln fails on an empty listed file" (and (fx= (at hollow 0) 1) (has-line (at hollow 2) want)) hollow))))))
-
-  ;; M5: scratch files outside the checked paths may be unreadable, and links there may be broken.
-  (def- scratch-file-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let ((tree (sh/path-join work "unread")))
-      (sh/copy-tree post tree)
-      (put-files tree (list (cons "scratch.tmp" "x") (cons "out/log.txt" "x") (cons "out/deep/a.txt" "x")))
-      (sh/exec-in-dir tree nil (list "sh" "-c" "ln -s nowhere out/link; chmod 000 scratch.tmp out/log.txt out/deep") "")
-      (let ((r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
-        (sh/exec-cmd (list "chmod" "-R" "u+rwX" tree) "")
-        (judge "M5: unreadable scratch files outside the checked paths" "" r))))
-
-  ;; Runs the checker with extra environment settings.
-  (def- run-env ((repo str) (sets (list str)) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
-    (sh/exec-cmd (append (cons "env" sets) (append (tool-command repo) args)) ""))
-
-  ;; A compiler that warns as clang does: clang itself, or without it a stand-in that rejects a header when nothing turns
-  ;; off the warning of a static inline function without a call.
+  ;; A compiler wrapper that rejects -fsyntax-only on headers, as Clang does for unused functions, while passing the rest to cc.
   (def- clang-like ((work str)) -> str (!fs !exec !try)
     (or (sh/which "clang")
         (let ((p (sh/path-join work "clang-like")))
@@ -1123,86 +1004,217 @@
                                   "*-fsyntax-only*.h) echo 'error: unused function' >&2; exit 1 ;;\nesac\nexec cc \"$@\"\n") 493)
           p)))
 
-  ;; Builds the libraries of a tree with make -C ext/ml sdk-adapters and CFLAGS=-fvisibility=hidden, and lists the
-  ;; functions that the Vulkan library exports.
-  (def- hidden-build ((repo str) (tree str)) -> (tuple i64 str str) (!fs-ro !exec)
-    (sh/exec-cmd (list "env" "MAKEFLAGS=" "CFLAGS=-fvisibility=hidden" "sh" "-c"
-                       (cat "make -C \"$1/ext/ml\" sdk-adapters SDK_OUT=build/hidden ALIEN=\"$2\" ALIEN_RUN=\"$3\" >&2 || exit 1\n"
-                            "s=$(nm -g -P \"$1\"/ext/ml/build/hidden/libalien_ml_vulkan.*) || exit 1\nprintf '%s\\n' \"$s\" | grep 'rt_vulkan_.* T '\nexit 0")
-                       "sh" tree (built repo "alien") (built repo "alien-run")) ""))
-
-  ;; The SDK build is that of ext/ml/Makefile, with the compiler and the flags of the caller, and nm must succeed.
-  (def- sdk-env-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((args (list "--root" post "--strict-post-cutover")) (tree (sh/path-join work "hidden")) (nm (sh/path-join work "failing-nm"))
-           (cc (clang-like work)) (spaced (sh/path-join work "a b")))
-      (sh/copy-tree post tree)
+  ;; Stages the scratch fixtures for r4-tail-suite before the single parallel wave.
+  (def- r4-tail-stage! ((repo str) (work str) (post str) (mtree str) (ptree str) (pout str) (utree str) (otree str)
+                        (clog str) (ccc str) (ctmp str) (vtree str) (mtl str) (vk str) (ftree str) (fown str) (fbad str)
+                        (rtree str) (rown str) (dbad str) (htree str) (fnm str) (spaced str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((msrc (read-file (sh/path-join post mtl))) (mfrom (string-find msrc "(def mtl_as_round_alloc " 0))
+           (mto (string-find msrc "\n\n" mfrom)) (mbody (sub msrc mfrom mto))
+           (fmk (cat "R := $(shell ../../../build/alien-run --help >/dev/null 2>&1 && touch ../../../build/made && echo ok)\n"
+                     "ifneq ($(R),ok)\n$(error build/alien-run did not run)\nendif\nall:\n")))
+      (sh/copy-tree post mtree)
+      (put-discovered mtree (list (ext "rt_aln/cpu/new_ops.aln") (ext "rt_aln/cpu/simd/new_simd.als")))
+      (sh/copy-tree post ptree)
+      (put-file ptree "Makefile" (cat "all:\n\t+touch pwned " pout "\n\t@$(MAKE) again\nagain:\n\t+touch pwned2\n"
+                                      "include made.mk\nmade.mk:\n\ttouch made.mk\n"))
+      (put-file ptree (ext "Makefile") (cat (sdk-makefile repo) "\n.DEFAULT:\n\t+touch pwned3 " pout "\nall:\n\t+touch pwned4 " pout "\n"))
+      (sh/copy-tree post utree)
+      (put-files utree (list (cons "scratch.tmp" "x") (cons "out/log.txt" "x") (cons "out/deep/a.txt" "x")))
+      (sh/exec-in-dir utree nil (list "sh" "-c" "ln -s nowhere out/link; chmod 000 scratch.tmp out/log.txt out/deep") "")
+      (sh/copy-tree post otree)
+      (put-file otree (ext "serve/Makefile")
+                (cat "R := ../../../build/alien-run\n"
+                     "W := $(shell for f in $(R) \"$(ALIEN_RUN_BIN)\" \"$(ALIEN_RUN)\" \"$(ALIEN_BIN)\"; do "
+                     "if [ -f \"$$f\" ]; then chmod u+w \"$$f\"; echo broken > \"$$f\"; fi; done; cat $(R))\n"
+                     "ifneq ($(W),broken)\n$(error the write did not take effect)\nendif\nall:\n"))
+      (sh/mkdir-p ctmp)
+      (sh/write-atomic ccc (cat "#!/bin/sh\nprintf '%s\\n' \"$@\" | grep '[.]c$' >> '" clog "'\nfind '" ctmp "' -name '*.c' | sed 's|.*/tree/||' >> '" clog
+                                "'\nexec cc \"$@\"\n") 493)
+      (sh/copy-tree post vtree)
+      (put-file vtree mtl (cat (sub msrc 0 mfrom) (sub msrc mto (len msrc))))
+      (put-file vtree vk (cat (read-file (sh/path-join post vk)) "\n" mbody "\n"))
+      (put-file vtree (ext "rt_metal_ops.m")
+                (patched vtree (ext "rt_metal_ops.m") "extern int64_t mtl_as_round_alloc(" "extern int64_t\nmtl_as_round_alloc("))
+      (sh/copy-tree post ftree)
+      (put-real repo ftree (moe-sources repo))
+      (put-same repo ftree (moe-libs repo))
+      (put-file ftree (ext "moe/Makefile") (moe-makefile repo))
+      (put-file ftree (ext "serve/Makefile") fmk)
+      (sh/copy-tree ftree fown)
+      (sh/mkdir-p (sh/path-join fown "build"))
+      (sh/exec-cmd (list "sh" "-c" "for t in alien alien-compiler alien-run; do ln -s \"$(command -v \"$1/$t\" || command -v \"$t\")\" \"$2/build/$t\"; done"
+                         "sh" (sh/path-join repo "build") fown) "")
+      (sh/copy-tree fown fbad)
+      (sh/exec-cmd (list "ln" "-sf" "/bin/false" (sh/path-join fbad "build/alien-run")) "")
+      (sh/copy-tree post rtree)
+      (put-file rtree (ext "serve/Makefile")
+                (cat "R := $(shell cd ../../../build && ./my-runner --help >/dev/null 2>&1 && ./alien-run --help >/dev/null 2>&1 && "
+                     "cmp my-runner alien-run && \"$(ALIEN_RUN_BIN)\" --help >/dev/null 2>&1 && echo ok)\n"
+                     "ifneq ($(R),ok)\n$(error no runner in build/)\nendif\nall:\n"))
+      (sh/copy-tree rtree rown)
+      (sh/mkdir-p (sh/path-join rown "build"))
+      (sh/exec-cmd (list "ln" "-s" "/bin/false" (sh/path-join rown "build/alien-run")) "")
+      (sh/copy-tree post dbad)
+      (put-file dbad (ext "rt_a.c") "1")
+      (sh/copy-tree post htree)
       (sh/mkdir-p spaced)
-      (sh/write-atomic nm "#!/bin/sh\nnm \"$@\"\nexit 3\n" 493)
-      (let ((hid (hidden-build repo tree)))
-        (plus
-          (plus (judge (cat "H1: strict mode with CC=" (sh/basename cc)) "" (run-env repo (list (cat "CC=" cc)) args))
-                (judge "H1: strict mode with a scratch folder whose path has a space" "" (run-env repo (list (cat "TMPDIR=" spaced)) args)))
-          (plus (plus (report "H2: make builds the libraries with CFLAGS=-fvisibility=hidden, and they export nothing"
-                              (and (fx= (at hid 0) 0) (equal (at hid 1) "")) hid)
-                      (judge "H2: strict mode with CFLAGS=-fvisibility=hidden"
-                             "[SDK-SYMBOLS] libalien_ml_vulkan does not define rt_vulkan_add_f32, which the "
-                             (run-env repo (list "CFLAGS=-fvisibility=hidden") args)))
-                (judge "L1: an nm that lists every symbol and then fails"
-                       (cat "[SDK-SYMBOLS] nm of " (ext "rt_aln/core/vulkan_as_helpers.als") ": exit 3") (run-env repo (list (cat "NM=" nm)) args)))))))
+      (sh/write-atomic fnm "#!/bin/sh\nnm \"$@\"\nexit 3\n" 493)
+      0))
 
-  ;; H3: a missing tool fails strict mode, and only a dry run may go on without it, never with [PASS].
-  (def- r4-tool-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((none "/nonexistent/tool") (args (list "--root" post "--strict-post-cutover"))
-           (bin (sh/path-join work "gate-alone"))
-           (b (sh/exec-cmd (list (built repo "alien") "--lib-dir" (sh/path-join repo "lib") "--file" (sh/path-join repo (tool-rel))
-                                 "--link-exe" bin) ""))
-           (bare (list "env" "-u" "ALIEN_BIN" "-u" "ALIEN_RUN_BIN" "-u" "ALIEN_SCRIPT_PATH" "PATH=/usr/bin:/bin" (cat "HOME=" work) bin))
-           (alone (sh/exec-in-dir post nil (append bare args) ""))
-           (dry (sh/exec-in-dir post nil (append bare (append args (list "--dry-run"))) ""))
-           (bad (sh/path-join work "dry-bad"))
-           (full (run-tool repo (append args (list "--dry-run")))))
-      (sh/copy-tree post bad)
-      (put-file bad (ext "rt_a.c") "1")
-      (let ((dry-bad (sh/exec-in-dir bad nil (append bare (list "--root" bad "--strict-post-cutover" "--dry-run")) "")))
+  ;; Evaluates the manifest, plus-recipe, scratch, parse-tool, overwrite, renamed-runner, no-C, and moved-helper checks.
+  (def- r4-tail-judge-trees ((repo str) (mtree str) (ptree str) (pout str) (pbefore str) (fown str) (fbefore str)
+                             (obuild str) (oext str) (b1 str) (b2 str) (c1 (tuple i64 str str)) (c2 (tuple i64 str str))
+                             (clog str) (mtl str) (vk str) (ex (list (tuple i64 str str)))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+    (let* ((x1 (ext "rt_aln/cpu/new_ops.aln")) (x2 (ext "rt_aln/cpu/simd/new_simd.als"))
+           (lost (ext "rt_aln/cpu/ops.aln")) (mchk (list "--root" mtree "--check-rt-aln"))
+           (mstrict (nth 0 ex)) (mr (nth 1 ex)) (pr (nth 2 ex)) (ur (nth 3 ex))
+           (or1 (nth 4 ex)) (ncr (nth 5 ex)) (mvr (nth 6 ex))
+           (pt1 (nth 7 ex)) (pt2 (nth 8 ex)) (pt3 (nth 9 ex)) (rr1 (nth 10 ex)) (rr2 (nth 11 ex))
+           (mgone (progn (sh/exec-cmd (list "rm" (sh/path-join mtree lost)) "") (run-tool repo mchk)))
+           (mhollow (progn (put-file mtree lost "") (run-tool repo mchk)))
+           (mwant (cat "[FAIL] [RETAINED-LOST] " lost " is missing or empty"))
+           (osame (sh/exec-cmd (list "cmp" (sh/path-join obuild "alien-run") (built repo "alien-run")) ""))
+           (nseen (sh/exec-cmd (list "sort" "-u" clog) "")))
+      (plus
         (plus
-          (plus (judge "H3: strict mode without the Alien compiler" "[TOOL-MISSING] alien not found" (run-tool repo (append args (list "--alien" none))))
-                (plus (judge "H3: strict mode without a C compiler" "[TOOL-MISSING] cc not found" (run-env repo (list (cat "CC=" none)) args))
-                      (plus (judge "H3: strict mode without make" "[TOOL-MISSING] make not found" (run-env repo (list (cat "MAKE=" none)) args))
-                            (judge "H3: strict mode without nm" "[TOOL-MISSING] nm not found" (run-env repo (list (cat "NM=" none)) args)))))
-          (plus (plus (judge "H3: strict mode where no Alien tool is installed" "[TOOL-MISSING] alien-run not found" (if (fx= (at b 0) 0) alone b))
+          (plus (report "M3: strict mode rejects each runtime file that is not listed, and nothing else"
+                        (and (fx= (at mstrict 0) 1) (not (s/contains (at mstrict 1) "[PASS]"))
+                             (equal (at mstrict 2) (cat "[FAIL] [RT-ALN-UNEXPECTED] " x1 "\n[FAIL] [RT-ALN-UNEXPECTED] " x2
+                                                       "\n[FAIL] check-ml-phase3-cutover --strict-post-cutover: 2 violation(s)\n"))) mstrict)
+                (report "M3: --check-rt-aln accepts the same files and names them"
+                        (and (fx= (at mr 0) 0) (equal (at mr 2) "") (has-line (at mr 1) (cat (unlisted-note) x1))
+                             (has-line (at mr 1) (cat (unlisted-note) x2))
+                             (s/contains (at mr 1) "\n[PASS] check-ml-phase3-cutover --check-rt-aln: ")) mr))
+          (plus (report "M3: --check-rt-aln fails without a listed file" (and (fx= (at mgone 0) 1) (has-line (at mgone 2) mwant)) mgone)
+                (report "M3: --check-rt-aln fails on an empty listed file" (and (fx= (at mhollow 0) 1) (has-line (at mhollow 2) mwant)) mhollow)))
+        (plus
+          (plus (report "M6: recipe lines with + do not run, and an included file is remade only in the scratch copy"
+                        (and (fx= (at pr 0) 0) (s/starts-with (at pr 1) "[PASS]") (equal pbefore (listing ptree)) (not (sh/exists-p pout))) pr)
+                (judge "M5: unreadable scratch files outside the checked paths" "" ur))
+          (plus
+            (plus (judge "H1: the real AlienMoE Makefile runs ../../../build/alien-run while it is parsed, without ALIEN_RUN" "" pt1)
+                  (plus (report "H1: the same with the tools in the build/ of the checkout, which stays unchanged"
+                                (and (fx= (at pt2 0) 0) (s/starts-with (at pt2 1) "[PASS]") (equal (at pt2 2) "") (equal fbefore (listing fown))) pt2)
+                        (report "H1: a Makefile whose build/alien-run fails while it is parsed"
+                                (and (fx= (at pt3 0) 1) (s/contains (at pt3 2) "[FAIL] [MAKE-CHECK] ext/ml/moe/Makefile: ")
+                                     (s/contains (at pt3 2) "[FAIL] [MAKE-CHECK] ext/ml/serve/Makefile: ")) pt3)))
+            (plus
+              (report "M1: a Makefile that overwrites ../../../build/alien-run while it is parsed changes only the scratch copy"
+                      (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at or1 0) 0) (s/starts-with (at or1 1) "[PASS]") (equal (at or1 2) "")
+                           (not (equal b1 "")) (equal b1 (sums obuild)) (equal b2 (sums oext))
+                           (or (fx= (at osame 0) 0) (not (sh/exec-p (sh/path-join repo "build/alien-run"))))) or1)
+              (plus
+                (plus (judge "L2: ALIEN_RUN_BIN is a relative path to a renamed runner" "" rr1)
+                      (judge "L2: such a runner takes the place of the alien-run in the build/ of the checkout" "" rr2))
+                (plus
+                  (report "H1: the only C source that is compiled or present is rt_vulkan_ops.c"
+                          (and (fx= (at ncr 0) 0) (equal (at nseen 1) (cat (ext "rt_vulkan_ops.c") "\nrt_vulkan_ops.c\n")))
+                          (if (fx= (at ncr 0) 0) nseen ncr))
+                  (plus (judge "H1: a Metal helper in the Vulkan source is missing in its own library, also when its declaration has two lines"
+                               (cat "[SDK-SYMBOLS] " mtl " does not define mtl_as_round_alloc, which the ") mvr)
+                        (judge "H1: and the contract of the other library does not list it"
+                               (cat "[SDK-SYMBOLS] " vk " defines mtl_as_round_alloc, which the ") mvr))))))))))
+
+  ;; Evaluates the missing-tool, dry-run, and SDK-environment checks from the tail parallel wave.
+  (def- r4-tail-judge-env ((clcc str) (ex (list (tuple i64 str str)))) -> (pair i64 i64) !io
+    (let ((tal (nth 12 ex)) (tcc (nth 13 ex)) (tmk (nth 14 ex)) (tnm (nth 15 ex))
+          (alone (nth 16 ex)) (dry (nth 17 ex)) (dry-bad (nth 18 ex)) (full (nth 19 ex))
+          (hid (nth 20 ex)) (scc (nth 21 ex)) (ssp (nth 22 ex)) (sfv (nth 23 ex)) (snm (nth 24 ex)))
+      (plus
+        (plus
+          (plus (judge "H3: strict mode without the Alien compiler" "[TOOL-MISSING] alien not found" tal)
+                (plus (judge "H3: strict mode without a C compiler" "[TOOL-MISSING] cc not found" tcc)
+                      (plus (judge "H3: strict mode without make" "[TOOL-MISSING] make not found" tmk)
+                            (judge "H3: strict mode without nm" "[TOOL-MISSING] nm not found" tnm))))
+          (plus (plus (judge "H3: strict mode where no Alien tool is installed" "[TOOL-MISSING] alien-run not found" alone)
                       (report "H3: a dry run names the skipped checks and prints no PASS"
                               (and (fx= (at dry 0) 0) (s/contains (at dry 1) "[SKIP] alien not found") (s/contains (at dry 1) "[DRY-RUN]")
                                    (not (s/contains (at dry 1) "[PASS]"))) dry))
                 (plus (judge "H3: a dry run still fails on a violation" "[LEGACY-C] 1 C files left" dry-bad)
-                      (judge "H3: a dry run with every tool runs every check" "" full)))))))
+                      (judge "H3: a dry run with every tool runs every check" "" full))))
+        (plus
+          (plus (judge (cat "H1: strict mode with CC=" (sh/basename clcc)) "" scc)
+                (judge "H1: strict mode with a scratch folder whose path has a space" "" ssp))
+          (plus (plus (report "H2: make builds the libraries with CFLAGS=-fvisibility=hidden, and they export nothing"
+                              (and (fx= (at hid 0) 0) (equal (at hid 1) "")) hid)
+                      (judge "H2: strict mode with CFLAGS=-fvisibility=hidden"
+                             "[SDK-SYMBOLS] libalien_ml_vulkan does not define rt_vulkan_add_f32, which the " sfv))
+                (judge "L1: an nm that lists every symbol and then fails"
+                       (cat "[SDK-SYMBOLS] nm of " (ext "rt_aln/core/vulkan_as_helpers.als") ": exit 3") snm))))))
 
-  ;; H1: a helper that only the Apple branch calls moves to the source of the other library, and its declaration goes on
-  ;; in a second line. Each source still compiles and both libraries still link on Linux.
-  (def- moved-helper-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((tree (sh/path-join work "moved")) (mtl (ext "rt_aln/core/metal_as_helpers.als")) (vk (ext "rt_aln/core/vulkan_as_helpers.als"))
-           (src (read-file (sh/path-join post mtl))) (from (string-find src "(def mtl_as_round_alloc " 0)) (to (string-find src "\n\n" from))
-           (body (sub src from to)))
-      (sh/copy-tree post tree)
-      (put-file tree mtl (cat (sub src 0 from) (sub src to (len src))))
-      (put-file tree vk (cat (read-file (sh/path-join post vk)) "\n" body "\n"))
-      (put-file tree (ext "rt_metal_ops.m")
-                (patched tree (ext "rt_metal_ops.m") "extern int64_t mtl_as_round_alloc(" "extern int64_t\nmtl_as_round_alloc("))
-      (let ((r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
-        (plus (judge "H1: a Metal helper in the Vulkan source is missing in its own library, also when its declaration has two lines"
-                     (cat "[SDK-SYMBOLS] " mtl " does not define mtl_as_round_alloc, which the ") r)
-              (judge "H1: and the contract of the other library does not list it"
-                     (cat "[SDK-SYMBOLS] " vk " defines mtl_as_round_alloc, which the ") r)))))
+  ;; Collects the extra-case command results from all-runs starting at offset pass-n, substituting setup errors rc/gb.
+  (def- r4-tail-extra-results ((runs (list (tuple str i64 str str i64))) (off i64) (rc (tuple i64 str str)) (gb (tuple i64 str str))
+                               (k i64) (acc (list (tuple i64 str str)))) -> (list (tuple i64 str str))
+    (if (fx= k 25) (reverse acc)
+      (let* ((raw (par-res (nth (fx+ off k) runs)))
+             (r (cond ((and (or (fx= k 10) (fx= k 11)) (not (fx= (at rc 0) 0))) rc)
+                      ((and (fx= k 16) (not (fx= (at gb 0) 0))) gb)
+                      (t raw))))
+        (r4-tail-extra-results runs off rc gb (fx+ k 1) (cons r acc)))))
 
-  ;; Runs the passing trees and the cases that look at the tree afterwards.
-  (def- r4-positives ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((runs (sh/run-parallel (sh/nproc) (passing-specs repo work post (r4-passing) 0 nil)))
-           (cases (reverse (foldl (lambda ((acc (list (vec str))) (c (pair str (list (pair str str))))) -> (list (vec str))
-                                    (cons (vec (car c) "" "" "" "") acc)) nil (r4-passing)))))
-      (plus (judge-all cases runs (cons 0 0))
-            (plus (plus (manifest-cases repo work post) (plus (plus-recipe-case repo work post) (scratch-file-case repo work post)))
-                  (plus (plus (parse-tool-cases repo work post) (overwrite-case repo work post))
-                        (plus (renamed-runner-cases repo work post) (plus (no-c-case repo work post) (moved-helper-case repo work post))))))))
-
+  ;; Runs all positive, parse-tool, renamed-runner, tool-missing, and SDK-environment checks in a single parallel wave
+  ;; so 4-core runners stay saturated without idle wave-barrier tails.
+  (def- r4-tail-suite ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((strict (list "--strict-post-cutover")) (pargs (list "--root" post "--strict-post-cutover"))
+           (progs (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:alien-run"))
+           (pass-specs (passing-specs repo work post (r4-passing) 0 nil)) (pass-n (length pass-specs))
+           (pass-cases (reverse (foldl (lambda ((acc (list (vec str))) (c (pair str (list (pair str str))))) -> (list (vec str))
+                                         (cons (vec (car c) "" "" "" "") acc)) nil (r4-passing))))
+           (mtree (sh/path-join work "manifest")) (ptree (sh/path-join work "plus")) (pout (sh/path-join work "plus-ran"))
+           (utree (sh/path-join work "unread")) (otree (sh/path-join work "overwrite"))
+           (obuild (sh/path-join otree "build")) (oext (sh/path-join work "overwrite-home/bin"))
+           (clog (sh/path-join work "cc.log")) (ccc (sh/path-join work "logging-cc")) (ctmp (sh/path-join work "cc-tmp"))
+           (vtree (sh/path-join work "moved")) (mtl (ext "rt_aln/core/metal_as_helpers.als")) (vk (ext "rt_aln/core/vulkan_as_helpers.als"))
+           (ftree (sh/path-join work "parse-tool")) (fown (sh/path-join work "parse-own")) (fbad (sh/path-join work "parse-own-bad"))
+           (rtree (sh/path-join work "renamed")) (rown (sh/path-join work "renamed-own"))
+           (none "/nonexistent/tool") (gbin (sh/path-join work "gate-alone"))
+           (gb (sh/exec-cmd (list (built repo "alien") "--lib-dir" (sh/path-join repo "lib") "--file" (sh/path-join repo (tool-rel)) "--link-exe" gbin) ""))
+           (bare (list "env" "-u" "ALIEN_BIN" "-u" "ALIEN_RUN_BIN" "-u" "ALIEN_SCRIPT_PATH" "PATH=/usr/bin:/bin" (cat "HOME=" work) gbin))
+           (dbad (sh/path-join work "dry-bad")) (htree (sh/path-join work "hidden")) (fnm (sh/path-join work "failing-nm"))
+           (clcc (clang-like work)) (spaced (sh/path-join work "a b"))
+           (hid-cmd (list "env" "MAKEFLAGS=" "CFLAGS=-fvisibility=hidden" "sh" "-c"
+                          (cat "make -C \"$1/ext/ml\" sdk-adapters SDK_OUT=build/hidden ALIEN=\"$2\" ALIEN_RUN=\"$3\" >&2 || exit 1\n"
+                               "s=$(nm -g -P \"$1\"/ext/ml/build/hidden/libalien_ml_vulkan.*) || exit 1\nprintf '%s\\n' \"$s\" | grep 'rt_vulkan_.* T '\nexit 0")
+                          "sh" htree (built repo "alien") (built repo "alien-run"))))
+      (r4-tail-stage! repo work post mtree ptree pout utree otree clog ccc ctmp vtree mtl vk ftree fown fbad rtree rown dbad htree fnm spaced)
+      (let* ((pbefore (listing ptree)) (fbefore (listing fown))
+             (c1 (copy-programs repo obuild progs)) (c2 (tool-home repo (sh/path-join work "overwrite-home") progs))
+             (rc (tool-home repo (sh/path-join work "renamed-home")
+                            (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:my-runner")))
+             (b1 (sums obuild)) (b2 (sums oext)) (orun (sh/path-join oext "alien-run"))
+             (rcmd (tool-with repo "renamed-home/bin/my-runner"))
+             (extra-specs
+               (list (vec "ep-ms" (append (tool-command repo) (list "--root" mtree "--strict-post-cutover")) nil repo nil)
+                     (vec "ep-mc" (append (tool-command repo) (list "--root" mtree "--check-rt-aln")) nil repo nil)
+                     (vec "ep-pl" (append (tool-command repo) (list "--root" ptree "--strict-post-cutover")) nil repo nil)
+                     (vec "ep-sc" (append (tool-command repo) (list "--root" utree "--strict-post-cutover")) nil repo nil)
+                     (vec "ep-ov" (append (list "env" (cat "ALIEN_RUN=" orun)) (append (tool-with repo orun) (list "--root" otree "--strict-post-cutover"))) nil repo nil)
+                     (vec "ep-nc" (append (list "env" (cat "CC=" ccc) (cat "TMPDIR=" ctmp)) (append (tool-command repo) pargs)) nil repo nil)
+                     (vec "ep-mv" (append (tool-command repo) (list "--root" vtree "--strict-post-cutover")) nil repo nil)
+                     (vec "pt-1" (no-vars-cmd repo "" (append (list "--root" ftree) strict)) nil repo nil)
+                     (vec "pt-2" (no-vars-cmd repo "" (append (list "--root" fown) strict)) nil repo nil)
+                     (vec "pt-3" (no-vars-cmd repo (sh/path-join fbad "build/alien-run") (append (list "--root" fbad) strict)) nil repo nil)
+                     (vec "ren-1" (append rcmd (list "--root" rtree "--strict-post-cutover")) nil work nil)
+                     (vec "ren-2" (append rcmd (list "--root" rown "--strict-post-cutover")) nil work nil)
+                     (vec "t-alien" (append (tool-command repo) (append pargs (list "--alien" none))) nil repo nil)
+                     (vec "t-cc" (env-cmd repo (list (cat "CC=" none)) pargs) nil repo nil)
+                     (vec "t-make" (env-cmd repo (list (cat "MAKE=" none)) pargs) nil repo nil)
+                     (vec "t-nm" (env-cmd repo (list (cat "NM=" none)) pargs) nil repo nil)
+                     (vec "t-alone" (append bare pargs) nil post nil)
+                     (vec "t-dry" (append bare (append pargs (list "--dry-run"))) nil post nil)
+                     (vec "t-dryb" (append bare (list "--root" dbad "--strict-post-cutover" "--dry-run")) nil dbad nil)
+                     (vec "t-full" (append (tool-command repo) (append pargs (list "--dry-run"))) nil repo nil)
+                     (vec "sdk-hid" hid-cmd nil repo nil)
+                     (vec "sdk-cc" (env-cmd repo (list (cat "CC=" clcc)) pargs) nil repo nil)
+                     (vec "sdk-sp" (env-cmd repo (list (cat "TMPDIR=" spaced)) pargs) nil repo nil)
+                     (vec "sdk-fv" (env-cmd repo (list "CFLAGS=-fvisibility=hidden") pargs) nil repo nil)
+                     (vec "sdk-nm" (env-cmd repo (list (cat "NM=" fnm)) pargs) nil repo nil)))
+             (all-runs (sh/run-parallel (sh/nproc) (append pass-specs extra-specs)))
+             (ex (r4-tail-extra-results all-runs pass-n rc gb 0 nil)))
+        (sh/exec-cmd (list "chmod" "-R" "u+rwX" utree) "")
+        (plus (judge-all pass-cases all-runs (cons 0 0))
+              (plus (r4-tail-judge-trees repo mtree ptree pout pbefore fown fbefore obuild oext b1 b2 c1 c2 clog mtl vk ex)
+                    (r4-tail-judge-env clcc ex))))))
   ;; Tail-folds a list.
   (def- (foldl a b) ((f (fn (a b) a)) (acc a) (xs (list b))) -> a
     (if (null xs) acc (foldl f (funcall f acc (car xs)) (cdr xs))))
@@ -1389,8 +1401,7 @@
   (def run-build-suite ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
     (let ((post (post-tree repo (sh/path-join work "post"))))
       (plus (run-cases repo work post "r4-" (r4-cases))
-            (plus (r4-positives repo work post)
-                  (plus (r4-tool-cases repo work post) (sdk-env-cases repo work post))))))
+            (r4-tail-suite repo work post))))
 
   (def- dispatch-shard ((kind sym) (repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
     (cond
