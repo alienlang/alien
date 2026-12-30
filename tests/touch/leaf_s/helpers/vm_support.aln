@@ -121,7 +121,7 @@
                                            "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
         (pins root cc triple h (offset-count cc triple h)) -1)))
 
-  ;; This header parity test stays while C callers remain: each constant, range or admission edit must fail AM_VM_PINS.
+  ;; This header parity test stays while C callers remain: each remaining constant or predicate edit must fail AM_VM_PINS.
   (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs !fs-ro)
     (if (null ms) t
       (let ((old (car (car ms))) (new (cdr (car ms))))
@@ -144,14 +144,14 @@
       (and (null (first-failing (list (list "cp" "-r" src dir))))
            (progn (write-file (sh/path-join dir "am_protocol.h") proto) (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 0))
            (proto-pins-refused dir proto cc hdr n
-             (list (cons "0, 255" "0, 256")
-                   (cons "{ 0, 65535 },\n        { 0, 2" "{ 0, 65535 },\n        { 0, 3")
-                   (cons "ZSTACK = 3,\n    AM_VIEW_TEXT = 4" "ZSTACK = 4,\n    AM_VIEW_TEXT = 3")
+             (list (cons "VIEW_NATIVE = 12" "VIEW_NATIVE = 11")
+                   (cons "KIND_COUNT_UI = 13" "KIND_COUNT_UI = 12")
+                   (cons "PROP_FOCUSED = 32" "PROP_FOCUSED = 33")
                    (cons "SWIPE = 11" "SWIPE = 10")
                    (cons "<= AM_EV_SCROLL" "<= AM_EV_NAV_POP")
-                   (cons "Z_INDEX = 9" "Z_INDEX = 99")
+                   (cons "CAP_NATIVE 32U" "CAP_NATIVE 64U")
                    (cons "EFF_LOG = 2" "EFF_LOG = 9")
-                   (cons "<= AM_PROP_IMAGE_PLACEHOLDER" "<= AM_PROP_IMAGE_URI"))))))
+                   (cons "return 0x3FU" "return 0x1FU"))))))
 
   ;; On one target the structs match, and a missing pin, a wider field and one more field in the leaf do not.
   (def- pin-target ((root str) (wd str) (cc str) (target str) (triple str)) -> bool (!exec !fs !fs-ro)

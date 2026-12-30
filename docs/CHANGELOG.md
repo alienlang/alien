@@ -52,6 +52,22 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Sole-caller closures: `am_align8`, `am_u32_to_i32`, `am_val_raw_ptr`, `am_vec_elems`, `am_vec_count` and
     `am_i64_to_u64` are gone too. See [Touch memory compatibility](internals/touch-memory-compatibility.md)
     for the exact replacement for each name and for the coverage that stayed.
+- **The Touch C protocol header now carries only native-used declarations:** `am_protocol.h` shrinks from 494 to
+  283 lines, while the wire values themselves don't change. This is a public header break for C, Objective-C and
+  C++ embedders, so code that named a retired declaration needs a small migration.
+  - The header no longer declares 117 constants with no native caller, including unused status, view, property,
+    event, presentation, alignment, form, lifecycle and gesture IDs, plus unused limits, magics and header sizes.
+    `lib/touch/proto_ids.aln` still owns every value. The Java and JavaScript mirrors don't change, but neither one
+    carries that whole registry: the JavaScript mirror, for example, does not export `AM_INPUT_TEXT`.
+  - `am_profile_prop_i32_admitted`, `am_profile_prop_str_admitted`, `am_profile_effect_admitted` and
+    `am_prop_i32_valid` are gone from C. Use the matching predicates in `touch.proto_ids`. The shipped
+    `am_core_s_prop_i32_valid` leaf covers only the property range check, while the generic effect-admission helper
+    survives only as a Phase 0 test adapter, so it isn't a shipped replacement symbol.
+  - Fifteen protocol enum typedefs are retired, so only `AmViewKind` and `AmAbortReason` still name C enum types.
+    The other remaining enums are anonymous, and fully unused enum groups aren't declared at all.
+  - Native callers in the runtime, Android bridge, iOS reconciler header, emitted C11 apps and embedded-C
+    examples keep every name they use. Tests pin all 117 retired values to the Alien registry, require their C
+    absence, and still check every property default, property range and admission boundary.
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.
@@ -97,8 +113,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - The inline `am_tree_find_prop` has no leaf symbol; scan the node's `am_tree_props` as needed.
   - The private AMST constructor and reload plan constants no longer have C names, and C keeps the
     40-byte measurement-cache slot `AmMEntry` opaque because it only reserves and clears it.
-    `ext/touch/core/am_layouts.als` still declares its fields. Public protocol enum typedefs
-    and reload flags and modes remain. See [header migration details](internals/touch-memory-compatibility.md#removed-am_runtimeh-declarations)
+    `ext/touch/core/am_layouts.als` still declares its fields. Reload flags and modes remain;
+    the protocol header bullet above covers the enum typedefs. See [header migration details](internals/touch-memory-compatibility.md#removed-am_runtimeh-declarations)
     and the [AMSD and AMST v1 wire grammar](internals/touch-internals.md#amsd-and-amst-v1-wire-grammar).
 - **The AMPK Wasm32 host adapter has no C file:** Typed Alien-S now owns the staged open protocol, validator calls,
   synchronous reader and WASI callbacks, RGB8 ingress, the 8 MiB staging buffer, and freestanding memory routines

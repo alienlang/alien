@@ -109,6 +109,7 @@ own way rather than by the old fields. `ext/touch/core/am_layouts.als` still dec
 `tests/touch/unit/test_layout_offsets.aln` pins every one of them, along with every `AmBpOp` field, against
 fixed numbers on all nine targets.
 
-Public reload flags, report modes and protocol enum typedefs are unchanged. The reload handshake declarations
-stay too, because the iOS leaf XCFramework leaves that object out of its emitted header and points its
+Public reload flags and report modes are unchanged. The protocol header does retire
+15 enum typedefs, though, leaving only `AmViewKind` and `AmAbortReason` as named C enum types, because native code
+never named the rest. The reload handshake declarations stay too, because the iOS leaf XCFramework leaves that object out of its emitted header and points its
 consumers at this one.

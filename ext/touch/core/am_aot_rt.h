@@ -94,9 +94,9 @@ typedef struct {
     int32_t flex_grow;     /* 0..4096 */
     int32_t flex_shrink;   /* 0..4096 */
     int32_t flex_basis_q4; /* -1 = auto */
-    uint8_t align_items;   /* AmAlign */
-    uint8_t justify;       /* AmJustify */
-    uint8_t align_self;    /* 255 = auto, else AmAlign */
+    uint8_t align_items;   /* alignment ID */
+    uint8_t justify;       /* justification ID */
+    uint8_t align_self;    /* 255 = auto, else alignment ID */
     uint8_t layout_flags;  /* bits[1:0]=wrap(0..2), [4:2]=align_content(0..5), [5]=rtl(0..1), [7:6]=0 */
 } AmLayoutStyle;
 

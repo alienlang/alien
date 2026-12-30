@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import touch.wasm_abi :only (wasm-abi-rows))
+(import touch.proto_ids :as p)
 (import abi_mods.layout_probe :only (emit-layouts))
 (import abi_mods.header_facts :only (expanded-macros))
 
@@ -199,12 +200,20 @@
              (if (and base shift (>= shift 0) (< shift 63)) (fxshl base shift) nil)))
           (t (s/parse-int-strict end)))))
 
-;; Accept each pinned value from an enum or an expanded macro; absence is a failure.
+;; Bridge rows with no native caller: touch.proto_ids owns the value, and C must not declare the name.
+(def- retired-value ((name str)) -> (? i64)
+  (cond ((equal name "AM_PROFILE_MAX") (p/AM-PROFILE-MAX))
+        ((equal name "AM_MAX_TREE_DEPTH") (p/AM-MAX-TREE-DEPTH))
+        ((equal name "AM_MAX_LAZY_ROWS") (p/AM-MAX-LAZY-ROWS))
+        (t nil)))
+
+;; Accept each pinned C value from an enum or an expanded macro, and each retired value only from the registry.
 (def- check-values ((rows (list (tuple str i64))) (enums (map str i64)) (pp (map str str))) -> i64 !io
   (if (null rows) 0
     (let* ((row (car rows)) (name (at row 0))
            (text (get-or pp name "")) (actual (if (equal text name) (get enums name) (macro-number text))))
-      (+ (if (equal actual (at row 1)) 0
+      (+ (if (let ((retired (retired-value name)))
+               (if retired (and (null actual) (equal retired (at row 1))) (equal actual (at row 1)))) 0
            (progn (print (cat "[FAIL] " name ": expected " (str (at row 1)) ", got " (str actual))) 1))
          (check-values (cdr rows) enums pp)))))
 

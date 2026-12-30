@@ -5,7 +5,7 @@
   (import sjson :as j)
   (import abi_mods.debug_info :as dw)
   (import abi_mods.layout_probe :as probe)
-  (export Compiler make-compiler compiler-path compiler-clang compiler-dumper look-up compile-info preprocess prototypes constant macro? macro-map expanded-macros)
+  (export Compiler make-compiler compiler-path compiler-clang compiler-dumper look-up compile-info preprocess prototypes declaration-names constant macro? macro-map expanded-macros)
 
   ;; One C compiler: its path, whether it is Clang, and the dumper for its debug info if the host has one.
   (defstruct Compiler (path str) (clang bool) (dumper (? str)))
@@ -94,14 +94,35 @@
             (t (list name (s/trim (sub sig 0 open)) (args (sub sig (+ open 1) close) nil))))))
 
   ;; A filtered Clang JSON dump is a stream of objects with unindented closing braces.
-  (def- clang-rows ((text str) (pos i64) (out (map str (list any)))) -> (map str (list any))
+  (def- clang-nodes ((text str) (pos i64) (out (list any))) -> (list any)
     (let ((start (bytes-skip-ws text pos)))
       (if (>= start (len text)) out
         (let ((end (string-find text "\n}" start)))
           (if (< end 0) (error "incomplete Clang JSON AST")
             (let ((r (j/decode (sub text start (+ end 2)))))
               (if (not (eq (car r) 'ok)) (error (cat "invalid Clang JSON AST: " (str (cdr r))))
-                (clang-rows text (+ end 2) (add-proto (clang-fn (cdr r)) out)))))))))
+                (clang-nodes text (+ end 2) (cons (cdr r) out)))))))))
+
+  ;; Index the function declarations among filtered Clang AST nodes.
+  (def- clang-rows ((nodes (list any)) (out (map str (list any)))) -> (map str (list any))
+    (if (null nodes) out (clang-rows (cdr nodes) (add-proto (clang-fn (car nodes)) out))))
+
+  ;; Index declarations by name alone, EnumConstantDecl nodes first among
+  ;; them. Their values don't matter here, so a constant can't hide behind
+  ;; an expression the checker won't parse, or behind another declaration.
+  ;; The walk follows every node's inner array, whatever the parent is, so
+  ;; a named enum's constants count just like an anonymous enum's do.
+  (def- clang-decls ((nodes (list any)) (out (map str bool))) -> (map str bool)
+    (if (null nodes) out (clang-decls (cdr nodes) (clang-decl (car nodes) out))))
+  (def- clang-decl ((node any) (out (map str bool))) -> (map str bool)
+    (let ((name (j/jget-str node "name" "")))
+      (clang-inner (j/jget-vec node "inner" (vec)) 0
+        (if (and (member (j/jget-str node "kind" "")
+                   '("EnumConstantDecl" "VarDecl" "TypedefDecl" "FunctionDecl" "RecordDecl" "EnumDecl"))
+                 (not (equal name "")))
+          (put out name t) out))))
+  (def- clang-inner ((kids (vec any)) (i i64) (out (map str bool))) -> (map str bool)
+    (if (>= i (len kids)) out (clang-inner kids (+ i 1) (clang-decl (at kids i) out))))
 
   ;; GCC -aux-info marks definitions with F and includes their parameter names.
   (def- gcc-fn ((line str)) -> any
@@ -111,7 +132,8 @@
         (let* ((decl (split-id (sub x 0 open))) (name (cdr decl)) (ty (car decl))
                (ret (cond ((s/starts-with ty "extern ") (sub ty 7 (len ty)))
                           ((s/starts-with ty "static ") (sub ty 7 (len ty))) (t ty))))
-          (if (s/starts-with name "am_") (list name ret (args (dw/between x " (" ")") defn)) nil)))))
+          (if (or (s/starts-with name "am_") (s/starts-with name "AM_"))
+            (list name ret (args (dw/between x " (" ")") defn)) nil)))))
 
   ;; Keep every declaration so the checker cannot hide a disagreeing redeclaration.
   (def- add-proto ((r any) (out (map str (list any)))) -> (map str (list any))
@@ -125,17 +147,33 @@
   (def prototypes ((c Compiler) (flags (list str)) (stem str)) -> (map str (list any)) (!exec !fs-ro)
     (if (compiler-clang c)
       (clang-rows
-        (probe/run (command (compiler-path c) flags '("-Xclang" "-ast-dump=json" "-Xclang" "-ast-dump-filter=am_" "-fsyntax-only") "/dev/null") "")
-        0 (map))
+        (clang-nodes
+          (probe/run (command (compiler-path c) flags '("-Xclang" "-ast-dump=json" "-Xclang" "-ast-dump-filter=am_" "-fsyntax-only") "/dev/null") "")
+          0 nil) (map))
       (gcc-rows (s/split-lines (read-file (cat stem ".aux"))) (map))))
 
-  ;; Read object-like macro definitions, leaving preprocessor function definitions out.
+  ;; The declaration names Clang's AST holds for `filter`, or nil for another
+  ;; compiler, whose callers have to find declarations in its debug info instead.
+  (def declaration-names ((c Compiler) (flags (list str)) (filter str)) -> (? (map str bool)) !exec
+    (if (compiler-clang c)
+      (clang-decls
+        (clang-nodes
+          (probe/run (command (compiler-path c) flags
+                       (list "-Xclang" "-ast-dump=json" "-Xclang" (cat "-ast-dump-filter=" filter) "-fsyntax-only") "/dev/null") "")
+          0 nil) (map))
+      nil))
+
+  ;; Read every macro definition by name, empty and function-like ones included,
+  ;; so presence never depends on whether a caller can parse the right side.
   (def- macros ((lines (list str)) (out (map str str))) -> (map str str)
     (if (null lines) out
-      (let* ((line (car lines)) (end (if (s/starts-with line "#define ") (string-find line " " 8) -1))
-             (name (if (< end 0) "" (sub line 8 end))))
-        (macros (cdr lines) (if (or (equal name "") (s/contains name "(")) out
-                              (put out name (s/trim (sub line (+ end 1) (len line)))))))))
+      (let* ((line (car lines))
+             (end (if (s/starts-with line "#define ")
+                    (let ((sp (string-find line " " 8))) (if (< sp 0) (len line) sp)) -1))
+             (token (if (< end 0) "" (sub line 8 end))) (paren (string-find token "(" 0))
+             (name (if (< paren 0) token (sub token 0 paren))))
+        (macros (cdr lines) (if (equal name "") out
+                              (put out name (s/trim (sub line (if (< end (len line)) (+ end 1) end) (len line)))))))))
 
   ;; Separate preprocessor evidence from enum evidence.
   (def macro-map ((cc str) (flags (list str))) -> (map str str) !exec

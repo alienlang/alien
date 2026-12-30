@@ -24,7 +24,7 @@ typedef struct {
     int64_t  clamped_scroll_q4;
 } AmVarListWindow;
 
-/* The leaf reads and writes these layouts and repeats these limits. */
+/* The leaf reads and writes these layouts and returns these codes. */
 #if defined(__STDC_VERSION__) && !defined(__cplusplus)
 #define AM_VL_PIN(T, f, off, type) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, type: 1, default: 0))
 _Static_assert(sizeof(AmVarList) == 2U * sizeof(void *) + 8U && _Alignof(AmVarList) == _Alignof(void *) &&
@@ -38,9 +38,7 @@ _Static_assert(sizeof(AmVarListWindow) == 40 && _Alignof(AmVarListWindow) == _Al
                AM_VL_PIN(AmVarListWindow, content_h_q4, 16, int64_t) &&
                AM_VL_PIN(AmVarListWindow, max_scroll_q4, 24, int64_t) &&
                AM_VL_PIN(AmVarListWindow, clamped_scroll_q4, 32, int64_t), "AmVarListWindow ABI");
-_Static_assert(AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_LAZY_OVERSCAN_MAX == 64U &&
-               AM_MAX_LAZY_ROWS == 256U && AM_MAX_LAZY_TOTAL == 16777216U && AM_OK == 0 && AM_ERR_INVALID == -1 &&
-               AM_ERR_OOM == -7 && AM_ERR_VIEWPORT_ROWS == -11, "varlist leaf constants");
+_Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OOM == -7, "varlist leaf constants");
 #undef AM_VL_PIN
 #endif
 
@@ -190,15 +188,12 @@ _Static_assert(sizeof(AmAppStats) == 32 && U(AmAppStats, tree_bytes_copied, 4) &
 #undef U
 #undef AT
 
-/* build_wasm.aln also runs AM_VM_PINS, which covers styles, node entries, property ids, tags and view kinds. */
+/* build_wasm.aln also runs AM_VM_PINS, which covers styles, node entries, the remaining property ids, tags and view kinds. */
 _Static_assert(AM_ERR_FRAME_LIMIT == -8 && AM_ERR_NO_ROW_RENDERER == -12 && AM_ERR_DUP_KEY == -13 &&
-               AM_ERR_MEASURE_LIMIT == -14 && AM_STATUS_MEASURE_PENDING == 1 && AM_TURN_MEASURE == 1 &&
-               AM_MAX_TREE_DEPTH == 256U && AM_MAX_MEASURE_BATCH == 512U && AM_MAX_MEASURE_FRAME == 4096U &&
-               AM_MAX_PRESENT_DEPTH == 8U && AM_NATIVE_CONFIG_AGG_WIDGET == 8192U && AM_NATIVE_CONFIG_AGG_LARGE == 65536U &&
-               AM_AMMQ_HDR_SIZE == 24U && AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_SHEET_TOP_MARGIN_Q4 == 864 &&
-               AM_TOGGLE_W_Q4 == 816 && AM_TOGGLE_H_Q4 == 496 && AM_TN_GEN_BUMP == 2U && AM_TN_NEW_JUMP == 4U &&
-               AM_TN_ROW == 8U && AM_TN_HAS_STAGED == 16U && AM_PRES_NAV == 1 && AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3,
-               "layout limits and codes");
+               AM_STATUS_MEASURE_PENDING == 1 && AM_TURN_MEASURE == 1 && AM_MAX_MEASURE_BATCH == 512U &&
+               AM_AMMQ_HDR_SIZE == 24U && AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_TOGGLE_W_Q4 == 816 &&
+               AM_TOGGLE_H_Q4 == 496 && AM_TN_GEN_BUMP == 2U && AM_TN_NEW_JUMP == 4U && AM_TN_ROW == 8U &&
+               AM_TN_HAS_STAGED == 16U, "layout limits and codes");
 #endif /* AM_LAYOUT_PINS */
 
 #endif /* ALIEN_TOUCH_AM_LAYOUT_V2_H */

@@ -91,6 +91,26 @@
       (native-effect "AM_EFF_NATIVE")
       (caps "AM_CAP_NONE AM_CAP_TIMER AM_CAP_LOG AM_CAP_HAPTIC AM_CAP_NET AM_CAP_STORAGE")
       (native-cap "AM_CAP_NATIVE")
+      ;; The C header carries only IDs with a real native caller, including C
+      ;; that Alien programs emit. Java and JS keep their previous, narrower groups.
+      (c-status
+        (cat "AM_OK AM_STATUS_MEASURE_PENDING AM_STATUS_PATCH_PENDING AM_ERR_INVALID AM_ERR_OVERFLOW AM_ERR_DIV_ZERO "
+             "AM_ERR_SHIFT AM_ERR_FUEL AM_ERR_STACK AM_ERR_OOM AM_ERR_FRAME_LIMIT AM_ERR_SCHEMA_MISMATCH "
+             "AM_ERR_NO_ROW_RENDERER AM_ERR_DUP_KEY AM_ERR_MEASURE_ENV AM_ERR_PENDING AM_ERR_EFFECTS_PENDING "
+             "AM_ERR_EPOCH_EXHAUSTED AM_ERR_EFFECT_CAP AM_ERR_WRONG_THREAD AM_ERR_BUSY AM_ERR_VERIFY "
+             "AM_ERR_CAP_DENIED AM_ERR_UNAVAILABLE"))
+      (c-profiles "AM_PROFILE_LEGACY_V1 AM_PROFILE_WAVE3_V1 AM_PROFILE_UI_V1")
+      (c-views "AM_VIEW_TEXT_FIELD AM_VIEW_SCROLL_VIEW AM_VIEW_LAZY_LIST AM_VIEW_KIND_COUNT AM_VIEW_NATIVE AM_VIEW_KIND_COUNT_UI")
+      (c-props
+        (cat "AM_PROP_BG_RGBA AM_PROP_FG_RGBA AM_PROP_FONT_SIZE_Q4 AM_PROP_FONT_WEIGHT AM_PROP_RADIUS_Q4 "
+             "AM_PROP_BORDER_W_Q4 AM_PROP_BORDER_RGBA AM_PROP_OPACITY_Q8 AM_PROP_CHECKED AM_PROP_ENABLED "
+             "AM_PROP_TEXT_REV AM_PROP_SCALE_Q8 AM_PROP_FOCUSED AM_PROP_TEXT AM_PROP_PLACEHOLDER AM_PROP_ASSET_ID "
+             "AM_PROP_A11Y_ROLE AM_PROP_IMAGE_URI AM_PROP_NATIVE_KIND"))
+      (c-events
+        (cat "AM_EV_VIEWPORT AM_EV_TAP AM_EV_TEXT_CHANGE AM_EV_TOGGLE AM_EV_SCROLL AM_EV_NAV_POP AM_EV_TIMER "
+             "AM_EV_EFFECT_RESULT AM_EV_KIND_MAX AM_EV_SWIPE AM_EV_REFRESH AM_EV_INSETS AM_EV_DEEP_LINK "
+             "AM_EV_KIND_MAX_WAVE3 AM_EV_PINCH AM_EV_PAN AM_EV_DOUBLE_TAP AM_EV_NATIVE_EVENT AM_EV_LIFECYCLE"))
+      (c-caps "AM_CAP_TIMER AM_CAP_LOG AM_CAP_HAPTIC AM_CAP_NET AM_CAP_STORAGE AM_CAP_NATIVE")
       (t (error (cat "Unknown protocol group: " (str key)))))))
 
 ;; Flatten groups at expansion time, preserving declaration order without a runtime lookup table.
@@ -148,37 +168,26 @@
                      (funcall self self (cdr xs) (cons (funcall entry (car xs)) acc)))))
          (body `(string-join (list ,@(funcall expand expand (id-names groups) nil)) ,sep)))
     (cond
-      (enum `(cat "typedef enum {\n" ,body ,(cat "\n} " kind ";\n")))
+      (enum `(cat ,(if (equal kind "") "enum {\n" "typedef enum {\n") ,body
+                  ,(if (equal kind "") "\n};\n" (cat "\n} " kind ";\n"))))
       ((eq kind 'java)
         `(let ((xs (list ,@(funcall expand expand (id-names groups) nil))))
            (j-decl (cdr xs) (cat "    public static final int " (car xs)))))
       ((eq kind 'js) `(cat "export const " ,body ";\n"))
       (t `(cat ,body "\n")))))
 
-;; Generate the C11 status, profile, view, prop, event, effect, and cap enums.
+;; Generate the native-used C11 status and profile IDs. Only AmViewKind
+;; below still names a C type, so the other enums stay anonymous.
 (def- gen-c-enums () -> str
-  (cat (id-block "AmStatus" status errors async-errors) "\n"
-       (id-block "AmProfile" profiles) "\n"
-       "#define AM_SHEET_TOP_MARGIN_Q4 " (n (p/AM-SHEET-TOP-MARGIN-Q4)) "\n"
-       (id-block defines limits)))
+  (cat (id-block "" c-status) "\n" (id-block "" c-profiles)))
 
-;; Generate Wave 26D form input-type, return-key, and lifecycle C enums.
-(def- gen-c-form-lifecycle-enums () -> str
-  (cat (id-block "AmInputType" inputs) "\n"
-       (id-block "AmReturnKey" returns) "\n"
-       (id-block "AmLifecycleKind" lifecycle)))
-
-;; Generate the C11 view, prop, event, effect, capability, and curve enums.
+;; Generate the native-used C11 view, prop, event, effect, and capability IDs.
 (def- gen-c-ids () -> str
-  (cat (id-block "AmViewKind" views native-view) "\n"
-       (id-block "AmPropId" scalars extra-scalars strings extra-strings) "\n"
-       (id-block "AmEventKind" events extra-events) "\n"
-       (id-block "AmEffectKind" effects native-effect) "\n"
-       (id-block "AmAnimCurve" curves) "\n"
-       (id-block "AmSheetDetent" detents) "\n"
-       (gen-c-form-lifecycle-enums) "\n"
-       (id-block "AmGestPhase" gestures) "\n"
-       (id-block defines caps native-cap)))
+  (cat (id-block "AmViewKind" c-views) "\n"
+       (id-block "" c-props) "\n"
+       (id-block "" c-events) "\n"
+       (id-block "" effects native-effect) "\n"
+       (id-block defines c-caps)))
 
 ;; Generate C11 explicit profile-admission predicates (never <= max for events).
 (def- gen-c-predicates () -> str
@@ -196,20 +205,6 @@
       ""
       "static inline bool am_profile_view_admitted(uint32_t profile, uint32_t kind) {"
       "    return kind < am_profile_view_count(profile);"
-      "}"
-      ""
-      "static inline bool am_profile_prop_i32_admitted(uint32_t profile, uint16_t prop_id) {"
-      "    if (profile == AM_PROFILE_LEGACY_V1) return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_SCROLL_CONTENT_H;"
-      "    if (profile == AM_PROFILE_WAVE3_V1)  return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_A11Y_TRAITS;"
-      "    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_BG_RGBA && prop_id <= AM_PROP_FOCUSED;"
-      "    return false;"
-      "}"
-      ""
-      "static inline bool am_profile_prop_str_admitted(uint32_t profile, uint16_t prop_id) {"
-      "    if (profile == AM_PROFILE_LEGACY_V1) return prop_id >= AM_PROP_TEXT && prop_id <= AM_PROP_TEST_ID;"
-      "    if (profile == AM_PROFILE_WAVE3_V1)  return prop_id >= AM_PROP_TEXT && prop_id <= AM_PROP_IMAGE_PLACEHOLDER;"
-      "    if (profile == AM_PROFILE_UI_V1)     return prop_id >= AM_PROP_TEXT && prop_id <= AM_PROP_NATIVE_CONFIG;"
-      "    return false;"
       "}"
       ""
       "#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)"
@@ -232,12 +227,6 @@
       "    if (profile == AM_PROFILE_LEGACY_V1) return base;"
       "    if (profile == AM_PROFILE_WAVE3_V1)  return base || w3;"
       "    if (profile == AM_PROFILE_UI_V1)     return base || w3 || uig || (ev_kind == AM_EV_NATIVE_EVENT && view_kind == AM_VIEW_NATIVE);"
-      "    return false;"
-      "}"
-      ""
-      "static inline bool am_profile_effect_admitted(uint32_t profile, uint32_t eff_kind) {"
-      "    if (profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1) return eff_kind >= AM_EFF_TIMER && eff_kind <= AM_EFF_STORAGE;"
-      "    if (profile == AM_PROFILE_UI_V1) return eff_kind >= AM_EFF_TIMER && eff_kind <= AM_EFF_NATIVE;"
       "    return false;"
       "}"
       ""

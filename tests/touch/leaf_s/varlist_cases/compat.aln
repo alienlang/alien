@@ -3,6 +3,7 @@
   (import sh :as sh)
   (import str :as s)
   (import core_layout_header :as layout)
+  (import touch.proto_ids :as p)
   (import layout_cases.support :only (need-run subdir))
   (import pure_drivers.harness :as h)
   (export header public-protos check-pins)
@@ -31,16 +32,14 @@
             (signedness "uint32_t " "int32_t " '("cap; " "count; " "first_idx;" "end_idx;"))
             (signedness "int64_t  " "uint64_t " '("window_origin_y_q4;" "content_h_q4;" "max_scroll_q4;" "clamped_scroll_q4;"))
             (list (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" ""))
-            (constants t '("AM_LAZY_ITEM_H_MIN" "15" "AM_LAZY_ITEM_H_MAX" "65537" "AM_LAZY_OVERSCAN_MAX" "65U"
-                           "AM_MAX_LAZY_ROWS" "257U" "AM_MAX_LAZY_TOTAL" "16777217U"))
-            (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_ERR_VIEWPORT_ROWS" "(-12)" "AM_OK" "1"))))
+            (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_OK" "1"))))
 
   ;; Protocol constants must be loaded before any planted overrides and before the compatibility header's pins.
   (def- pin-compile ((cc str) (hdr str) (defs str)) -> (tuple i64 str str) !exec
     (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-include" "am_protocol.h" "-fsyntax-only" "-x" "c" "-")
                  (cat defs "#include \"" hdr "\"\n")))
 
-  ;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 21 drifts.
+  ;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 15 drifts.
   (def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
     (let* ((d (subdir dir "pin-control")) (hdr (cat d "/am_layout_v2.h")))
       (write-file hdr (layout/c-live (read-file (header))))
@@ -60,11 +59,20 @@
             (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
         (run-pins (cdr cases) cc dir (+ done 1)))))
 
+  ;; Lazy limits have no native caller now, so pin their canonical Alien
+  ;; values directly. A planted change in touch.proto_ids fails here.
+  (def- check-canonical () -> bool
+    (if (and (= (p/AM-LAZY-ITEM-H-MIN) 16) (= (p/AM-LAZY-ITEM-H-MAX) 65536) (= (p/AM-LAZY-OVERSCAN-MAX) 64)
+             (= (p/AM-MAX-LAZY-ROWS) 256) (= (p/AM-MAX-LAZY-TOTAL) 16777216) (= (p/AM-ERR-VIEWPORT-ROWS) -11))
+      t (error "canonical lazy constant drift")))
+
   ;; An unmodified header must pass the same compile used by all fault cases.
   (def check-pins ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+    (check-canonical)
     (run-pin-control cc dir)
     (let ((pins (run-pins (pin-mutants) cc dir 0)))
-      (if (not (= pins 21)) (error "layout_v2 ABI pin inventory drift"))
-      (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins) "/21 drifts rejected"))
+      (if (not (= pins 15)) (error "layout_v2 ABI pin inventory drift"))
+      (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins)
+                  "/15 C drifts rejected, 6 canonical lazy constants pinned"))
       t))
 )

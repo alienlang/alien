@@ -227,6 +227,7 @@
        (fx= (p/AM-STATUS-PATCH-PENDING) 2)
        (fx= (p/AM-ERR-INVALID) -1)
        (fx= (p/AM-PROFILE-UI-V1) 2)
+       (fx= (p/AM-Q4-UNIT) 16)
        (fx= (p/AM-AMEV-HDR-SIZE) 20)
        (fx= (p/AM-AMEV-REC-HDR-SIZE) 44)
        (fx= (p/AM-AMBP-HDR-SIZE) 20)
@@ -723,7 +724,7 @@
            (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 20
                                (list "0 | uint32_t mode") "AmLiveReloadReport" nil))
              "header_check record-ok rejects wrong struct size")
-           (babi-expect (not (hdr/macros-ok m (list "#define AM_AMEV_HDR_SIZE 21U") nil))
+           (babi-expect (not (hdr/macros-ok m (list "#define AM_AMBP_HDR_SIZE 21U") nil))
              "header_check macros-ok rejects wrong macro value")
            (babi-expect (not (hdr/enum-ok e "AM_STATUS_PATCH_PENDING" 99 nil))
              "header_check enum-ok rejects wrong enum value")

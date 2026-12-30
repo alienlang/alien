@@ -5,6 +5,7 @@
   (import abi.header_check :as hdr)
   (import sh :as sh)
   (import str :as s)
+  (import touch.proto_ids :as p)
   (export build-object link source-dir sources check-abi header-dirs)
 
   ;; Where the addon's sources are.
@@ -71,7 +72,7 @@
       ("AM_VN_ARG_CHILDREN" . 4) ("AM_VN_ARG_STYLE" . 5) ("AM_VN_ARG_EXTRA" . 6) ("AM_VN_ARGC_MAX" . 7)))
   (def- engine-macros () -> (list str)
     '("#define __SIZEOF_SIZE_T__ 8" "#define __SIZEOF_INT__ 4" "#define AM_PATCH_BUF_BYTES (4U * 1024U * 1024U)"
-      "#define AM_MAX_TREE_DEPTH 256" "#define AM_NIL UINT64_C(1)" "#define AM_VN_STYLE_FIELDS 17"))
+      "#define AM_NIL UINT64_C(1)" "#define AM_VN_STYLE_FIELDS 17"))
 
   ;; The same for Node-API, and the names of the two functions that Node looks up.
   (def- node-records ((dir str)) -> (list (list str))
@@ -95,6 +96,11 @@
   ;; Print a failure when `diag` is set; returns nil.
   (def- wrong ((diag bool) (what str)) -> bool !io
     (progn (if diag (print-err (cat "[FAIL] addon ABI: " what)) nil) nil))
+
+  ;; A retired macro stays absent whatever value or expression someone gives
+  ;; it. Negating an old literal fact would wave a changed value through.
+  (def- retired-macro-ok ((diag bool) (macros str) (name str)) -> bool !io
+    (if (null (hdr/macro-rhs macros name)) t (wrong diag (cat "retired macro is back: " name))))
 
   ;; Check each record of `rows` in the compiler's layout dump.
   (def- records-ok ((diag bool) (layout str) (rows (list (list str)))) -> bool (!io !fs-ro)
@@ -228,7 +234,13 @@
                  (records-ok diag (at v 0)
                    (list (append (list "ext/touch/core/am_aot_rt.h" "AmAotVTable" "72") (vtable-facts (vtable-rows) 1))))
                  (hdr/record-ok (at v 0) "struct vtable\n" 72 (vtable-facts (vtable-rows) 2) "Vtable in am_napi_addon.als" diag)
-                 (hdr/macros-ok (at v 1) (engine-macros) diag) (enums-ok diag ast (engine-enums))
+                 (hdr/macros-ok (at v 1) (engine-macros) diag)
+                 (if (= (p/AM-MAX-TREE-DEPTH) 256) t (wrong diag "AM_MAX_TREE_DEPTH is not 256 in touch.proto_ids"))
+                 (retired-macro-ok diag (at v 1) "AM_AMEV_HDR_SIZE")
+                 (retired-macro-ok diag (at v 1) "AM_AMEV_REC_HDR_SIZE")
+                 (retired-macro-ok diag (at v 1) "AM_MAGIC_AMMQ") (retired-macro-ok diag (at v 1) "AM_Q4_UNIT")
+                 (retired-macro-ok diag (at v 1) "AM_MAX_TREE_DEPTH")
+                 (enums-ok diag ast (engine-enums))
                  (externs-ok diag ast lines (engine-prefixes))))))))
 
   ;; True when the definition of `name` in `forms` has the C function pointer type `ty`, "result (*)(parameter, ...)".

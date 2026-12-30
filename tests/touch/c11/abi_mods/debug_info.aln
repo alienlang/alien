@@ -32,7 +32,7 @@
       (let* ((name (between (get-or props "name" "") "\"" "\""))
              (ns (Info-names info)) (ks (Info-kids info)))
         (make-Info (put (Info-nodes info) id (make-Die tag props))
-          (if (and (not (equal name "")) (member tag '("typedef" "base_type" "structure_type" "enumerator")))
+          (if (and (not (equal name "")) (member tag '("typedef" "base_type" "structure_type" "enumeration_type" "union_type" "enumerator" "variable" "subprogram")))
             (put ns (cat tag ":" name) id) ns)
           (put ks parent (cons id (get-or ks parent nil)))))))
 

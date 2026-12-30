@@ -3,6 +3,7 @@
 (module tk_c_abi
   (import sh :as sh)
   (import str :as s)
+  (import touch.proto_ids :as p)
   (export check check-metadata)
 
   ;; Compiler failures must never be reported as optional-tool skips.
@@ -122,6 +123,23 @@
           (error (cat "TouchKit C11 ABI: " (car p) " prototype changed; expected " (cdr p))))
         (check-prototypes cc headers (cdr xs)))))
 
+  ;; Constants with no native caller stay absent from C debug facts, while
+  ;; touch.proto_ids must still hold the independent values named here.
+  (def- check-retired ((facts (map str str))) -> bool
+    (let ((rows (list (vec "macro" "AM_AMEV_HDR_SIZE" (p/AM-AMEV-HDR-SIZE) 20)
+                      (vec "macro" "AM_AMEV_REC_HDR_SIZE" (p/AM-AMEV-REC-HDR-SIZE) 44)
+                      (vec "enum" "AM_ERR_DISPATCH_FAILED" (p/AM-ERR-DISPATCH-FAILED) -26)
+                      (vec "enum" "AM_VIEW_BOX" (p/AM-VIEW-BOX) 0) (vec "enum" "AM_VIEW_VSTACK" (p/AM-VIEW-VSTACK) 1)
+                      (vec "enum" "AM_VIEW_BUTTON" (p/AM-VIEW-BUTTON) 5) (vec "enum" "AM_VIEW_IMAGE" (p/AM-VIEW-IMAGE) 7)
+                      (vec "enum" "AM_PROP_NATIVE_CONFIG" (p/AM-PROP-NATIVE-CONFIG) 109))))
+      (check-retired-rows facts rows)))
+  (def- check-retired-rows ((facts (map str str)) (rows (list (vec any)))) -> bool
+    (if (null rows) t
+      (let ((r (car rows)))
+        (pin (cat (at r 1) " canonical") (str (at r 2)) (str (at r 3)))
+        (pin (cat (at r 1) " retired") (get-or facts (cat (at r 0) " \"" (at r 1) "\"") "") "")
+        (check-retired-rows facts (cdr rows)))))
+
   ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
   (def- check-abi ((cc str) (headers (list str)) (lines (list str))) -> bool !exec
     (let ((facts (index-debug lines (map))))
@@ -132,14 +150,15 @@
       (check-layout facts "amevrec" 64 '(("aux_seq" . 52) ("str" . 56)))
       (check-layout facts "amslabconfig" 68 nil)
       (check-constants facts "macro"
-        '(("AM_AMEV_HDR_SIZE" . "20") ("AM_AMEV_REC_HDR_SIZE" . "44") ("AM_AMMR_HDR_SIZE" . "24")
+        '(("AM_AMMR_HDR_SIZE" . "24")
           ("AM_CAP_TIMER" . "1") ("AM_CAP_HAPTIC" . "4") ("AM_CAP_NATIVE" . "32")))
       (check-constants facts "enum"
-        '(("AM_OK" . "0") ("AM_ERR_CAP_DENIED" . "-23") ("AM_ERR_DISPATCH_FAILED" . "-26") ("AM_PROFILE_UI_V1" . "2")
-          ("AM_EV_VIEWPORT" . "1") ("AM_EV_TAP" . "2") ("AM_VIEW_BOX" . "0") ("AM_VIEW_VSTACK" . "1") ("AM_VIEW_BUTTON" . "5")
-          ("AM_VIEW_TEXT_FIELD" . "6") ("AM_VIEW_IMAGE" . "7") ("AM_VIEW_LAZY_LIST" . "9") ("AM_VIEW_NATIVE" . "12")
+        '(("AM_OK" . "0") ("AM_ERR_CAP_DENIED" . "-23") ("AM_PROFILE_UI_V1" . "2")
+          ("AM_EV_VIEWPORT" . "1") ("AM_EV_TAP" . "2") ("AM_VIEW_TEXT_FIELD" . "6")
+          ("AM_VIEW_LAZY_LIST" . "9") ("AM_VIEW_NATIVE" . "12")
           ("AM_PROP_TEXT" . "100") ("AM_PROP_PLACEHOLDER" . "101") ("AM_PROP_ASSET_ID" . "102") ("AM_PROP_A11Y_ROLE" . "104")
-          ("AM_PROP_NATIVE_KIND" . "108") ("AM_PROP_NATIVE_CONFIG" . "109")))
+          ("AM_PROP_NATIVE_KIND" . "108")))
+      (check-retired facts)
       (check-prototypes cc headers
         '(("am_app_read_effects" . "int (AmApp *, const uint8_t **, uint32_t *)")
           ("am_nsv_parse" . "int64_t (const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t *)")))))

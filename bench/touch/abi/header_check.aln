@@ -5,7 +5,7 @@
   (import abi.toolchain :as tc)
   (export check-app check-engine check-anim check-edit
           inspect-app inspect-engine inspect-anim inspect-edit dump record-key
-          compiler resolve-clang-with record-ok macros-ok enum-ok fns-ok
+          compiler resolve-clang-with record-ok macros-ok macro-rhs enum-ok fns-ok
           clock-monotonic-ok timespec-ok clockid-ok host-prototypes
           anim-slots edit-slots anim-leaves edit-leaves)
 
@@ -248,7 +248,7 @@
                  (want-int (parse-c-int want-rhs)))
             (if (null want-int)
               (not (null (member fact lines)))
-              (let* ((got-rhs (macro-rhs-lines lines (cat "#define " name " ")))
+              (let* ((got-rhs (macro-rhs-lines lines name))
                      (got-int (if (null got-rhs) nil (parse-c-int got-rhs))))
                 (and (not (null got-int)) (fx= got-int want-int)))))))))
 
@@ -265,22 +265,36 @@
   (def macros-ok ((d str) (facts (list str)) (diag bool)) -> bool !io
     (all-macros-diag (normalize (split-lines d) nil) facts diag))
 
-  ;; Check frozen wire sizes against independently preprocessed C headers.
+  ;; A retired macro stays absent whatever value or expression someone gives
+  ;; it. Negating an old literal fact would wave a changed value through.
+  (def- retired-macro-ok ((d str) (name str)) -> bool !io
+    (if (null (macro-rhs d name)) t (fail-msg t (cat "retired macro is back: " name))))
+
+  ;; Check the wire sizes that native code still uses. touch.proto_ids owns the
+  ;; five retired macros below, whose callers pin their values there.
   (def- wire ((d str)) -> bool !io
-    (macros-ok d (list "#define AM_AMEV_HDR_SIZE 20U" "#define AM_AMEV_REC_HDR_SIZE 44U"
-      "#define AM_AMBP_HDR_SIZE 20U" "#define AM_AMMQ_HDR_SIZE 24U" "#define AM_AMMR_HDR_SIZE 24U"
-      "#define AM_MAX_MEASURE_BATCH 512U" "#define AM_MAGIC_AMMQ 0x514D4D41U") t))
+    (and (macros-ok d (list "#define AM_AMBP_HDR_SIZE 20U" "#define AM_AMMQ_HDR_SIZE 24U"
+      "#define AM_AMMR_HDR_SIZE 24U" "#define AM_MAX_MEASURE_BATCH 512U") t)
+         (retired-macro-ok d "AM_AMEV_HDR_SIZE") (retired-macro-ok d "AM_AMEV_REC_HDR_SIZE")
+         (retired-macro-ok d "AM_MAGIC_AMMQ") (retired-macro-ok d "AM_Q4_UNIT")
+         (retired-macro-ok d "AM_MAX_TREE_DEPTH")))
 
-  ;; Return the normalized RHS of `#define <name> <rhs>` from `-dM -E` output, or nil.
-  (def- macro-rhs-lines ((lines (list str)) (pfx str)) -> (? str)
-    (cond
-      ((null lines) nil)
-      ((starts-with? (car lines) pfx) (trim (sub (car lines) (len pfx) (len (car lines)))))
-      (t (macro-rhs-lines (cdr lines) pfx))))
+  ;; Return the normalized text after `#define <name>` in `-dM -E` output, or
+  ;; nil only when the name isn't defined. An empty macro gives "", and a
+  ;; function-like one keeps its parameter list, so nil means absent alone.
+  (def- macro-rhs-lines ((lines (list str)) (name str)) -> (? str)
+    (if (null lines)
+      nil
+      (let* ((line (car lines)) (pfx (cat "#define " name)))
+        (cond
+          ((equal line pfx) "")
+          ((starts-with? line (cat pfx " ")) (trim (sub line (fx+ (len pfx) 1) (len line))))
+          ((starts-with? line (cat pfx "(")) (sub line (len pfx) (len line)))
+          (t (macro-rhs-lines (cdr lines) name))))))
 
-  ;; Look up `#define <name>` RHS string in preprocessed macro output.
-  (def- macro-rhs ((d str) (name str)) -> (? str)
-    (macro-rhs-lines (normalize (split-lines d) nil) (cat "#define " name " ")))
+  ;; Look up `#define <name>` by name alone in preprocessed macro output.
+  (def macro-rhs ((d str) (name str)) -> (? str)
+    (macro-rhs-lines (normalize (split-lines d) nil) name))
 
   ;; Parse integer value of `#define <name>` from preprocessed macro output.
   (def- macro-int ((d str) (name str)) -> (? i64)
@@ -867,5 +881,5 @@
                      (list "0 | uint32_t mode" "12 | uint32_t was_full_reset") "AmLiveReloadReport" t)
                    (macros-ok m (list "#define __SIZEOF_SIZE_T__ 8" "#define __SIZEOF_INT__ 4"
                                       "#define AM_RELOAD_FLAG_DIFF (1U << 0)" "#define AM_RELOAD_MODE_SAME_SCHEMA 0U"
-                                      "#define AM_Q4_UNIT 16" "#define AM_BC_MAX_BYTES (4U * 1024U * 1024U)") t)
+                                      "#define AM_BC_MAX_BYTES (4U * 1024U * 1024U)") t)
                    (fns-ok ast protos m t)))))))))

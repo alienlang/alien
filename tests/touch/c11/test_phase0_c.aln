@@ -22,8 +22,9 @@
 ;; Real C helpers built from the shipped headers alone: the driver compiles
 ;; them with -Dstatic= -Dinline= and prefixes every symbol with c_, so one
 ;; link carries both sides and each case below checks both. Helpers that later
-;; header cleanups remove (add, sub, wire stores, memcmp, codepoint count, HMAC,
-;; arena objects, fixnum decoding) have no C side and keep adapter-only coverage.
+;; header cleanups remove (add, sub, wire stores, i64 wire words, u16 writer, memcmp,
+;; codepoint count, HMAC, arena objects, fixnum decoding, retired admission and range
+;; helpers) have no C side and keep adapter-only coverage.
 (extern-c c-in-range "c_am_i_mob_in_range" ((x i64)) -> bool)
 (extern-c c-mob-mul "c_am_mob_mul" ((a i64) (b i64) (out c-ptr)) -> bool)
 (extern-c c-mob-div "c_am_mob_div_trunc" ((a i64) (b i64) (out c-ptr)) -> i32)
@@ -50,14 +51,10 @@
 (extern-c c-prof-valid "c_am_profile_valid" ((p u32)) -> bool)
 (extern-c c-prof-views "c_am_profile_view_count" ((p u32)) -> u32)
 (extern-c c-prof-view-ok "c_am_profile_view_admitted" ((p u32) (k u32)) -> bool)
-(extern-c c-prof-pi32 "c_am_profile_prop_i32_admitted" ((p u32) (id u32)) -> bool)
-(extern-c c-prof-pstr "c_am_profile_prop_str_admitted" ((p u32) (id u32)) -> bool)
 (extern-c c-prof-ev "c_am_profile_event_admitted" ((p u32) (e u32)) -> bool)
 (extern-c c-prof-bind "c_am_profile_event_bindable" ((p u32) (k u32) (e u32)) -> bool)
-(extern-c c-prof-eff "c_am_profile_effect_admitted" ((p u32) (e u32)) -> bool)
 (extern-c c-prof-caps "c_am_profile_cap_mask" ((p u32)) -> u32)
 (extern-c c-prop-def "c_am_prop_i32_default" ((id u32)) -> i32)
-(extern-c c-prop-valid "c_am_prop_i32_valid" ((id u32) (v i32)) -> bool)
 (extern-c c-arena-contains "c_am_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> bool)
 (extern-c c-val-obj "c_am_val_obj" ((c c-ptr) (v u64) (tag i32)) -> c-ptr)
 (extern-c c-val-get-str "c_am_val_get_str" ((c c-ptr) (v u64) (bytes c-ptr) (n c-ptr)) -> bool)
@@ -631,19 +628,36 @@
     (c-free buf)
     0))
 
-;; Check prop i32 valid ranges, on both sides.
+;; Check every prop i32 boundary against the shipped leaf and the canonical Alien predicate.
 (def- check-prop-ranges ((rs (list (vec i64)))) -> i64 (!io !ffi)
   (if (null rs)
-    0
+    (need! (and (not (p0 "am_prop_i32_valid" 0 0)) (not (p0 "am_prop_i32_valid" 33 0))
+                (not (p/am-prop-i32-valid-p 0 0)) (not (p/am-prop-i32-valid-p 33 0))) "prop range absent ids")
     (let* ((r (car rs)) (id (at r 0)) (lo (at r 1)) (hi (at r 2)))
-      ;; The C check comes first so the function tail below never moves.
-      (need! (and (or (fx= lo -2147483648) (not (c-prop-valid id (fx- lo 1)))) (c-prop-valid id lo)
-                  (c-prop-valid id hi) (or (fx= hi 2147483647) (not (c-prop-valid id (fx+ hi 1)))))
-             (cat "prop range C " (str id)))
       (need! (and (or (fx= lo -2147483648) (not (p0 "am_prop_i32_valid" id (fx- lo 1)))) (p0 "am_prop_i32_valid" id lo)
                   (p0 "am_prop_i32_valid" id hi) (or (fx= hi 2147483647) (not (p0 "am_prop_i32_valid" id (fx+ hi 1)))))
              (cat "prop range " (str id)))
+      (need! (and (or (fx= lo -2147483648) (not (p/am-prop-i32-valid-p id (fx- lo 1)))) (p/am-prop-i32-valid-p id lo)
+                  (p/am-prop-i32-valid-p id hi) (or (fx= hi 2147483647) (not (p/am-prop-i32-valid-p id (fx+ hi 1)))))
+             (cat "canonical prop range " (str id)))
       (check-prop-ranges (cdr rs)))))
+
+;; Exhaustively pin the retired admission helpers to independent profile bounds, for the
+;; shipped adapter tables and for touch.proto_ids itself. Profiles past UI v1 admit nothing.
+(def- check-admission-ids ((profile i64) (id i64)) -> i64 (!io !ffi)
+  (cond ((fx> profile 3) 0)
+        ((fx> id 112) (check-admission-ids (fx+ profile 1) 0))
+        (t (let* ((i32-hi (nth profile '(17 22 32 -1))) (str-hi (nth profile '(105 107 109 -1)))
+                  (want-i32 (and (fx>= id 1) (fx<= id i32-hi))) (want-str (and (fx>= id 100) (fx<= id str-hi)))
+                  (want-eff (and (fx>= id 1) (fx<= id (nth profile '(5 5 6 -1))))))
+             (need! (and (equal (p0 "am_profile_prop_i32_admitted" profile id) want-i32)
+                         (equal (p/am-profile-prop-i32-p profile id) want-i32)
+                         (equal (p0 "am_profile_prop_str_admitted" profile id) want-str)
+                         (equal (p/am-profile-prop-str-p profile id) want-str)
+                         (equal (p0 "am_profile_effect_admitted" profile id) want-eff)
+                         (equal (p/am-profile-effect-admitted-p profile id) want-eff))
+                    (cat "admission " (str profile) " " (str id)))
+             (check-admission-ids profile (fx+ id 1))))))
 
 ;; The C helper and the Alien source of truth agree for the entire uint16_t domain, including unset IDs.
 (def- check-prop-defaults ((id i64)) -> i64 (!io !ffi)
@@ -674,32 +688,21 @@
                 (p0 "am_profile_prop_i32_admitted" 1 22) (not (p0 "am_profile_prop_i32_admitted" 1 23))
                 (p0 "am_profile_prop_i32_admitted" 2 30) (p0 "am_profile_prop_i32_admitted" 2 31)
                 (p0 "am_profile_prop_i32_admitted" 2 32) (not (p0 "am_profile_prop_i32_admitted" 2 33))) "prop_i32")
-    (need! (and (c-prof-pi32 0 17) (not (c-prof-pi32 0 18))
-                (c-prof-pi32 1 22) (not (c-prof-pi32 1 23))
-                (c-prof-pi32 2 30) (c-prof-pi32 2 31)
-                (c-prof-pi32 2 32) (not (c-prof-pi32 2 33))) "prop_i32 C")
     (need! (and (not (p0 "am_profile_prop_i32_admitted" 0 (abi-const "AM_PROP_INPUT_TYPE")))
                 (not (p0 "am_profile_prop_i32_admitted" 1 (abi-const "AM_PROP_INPUT_TYPE")))
                 (not (p0 "am_profile_prop_i32_admitted" 0 (abi-const "AM_PROP_FOCUSED")))
                 (not (p0 "am_profile_prop_i32_admitted" 1 (abi-const "AM_PROP_FOCUSED")))) "input/focused")
-    (need! (and (not (c-prof-pi32 0 (abi-const "AM_PROP_INPUT_TYPE")))
-                (not (c-prof-pi32 1 (abi-const "AM_PROP_INPUT_TYPE")))
-                (not (c-prof-pi32 0 (abi-const "AM_PROP_FOCUSED")))
-                (not (c-prof-pi32 1 (abi-const "AM_PROP_FOCUSED")))) "input/focused C")
     (need! (and (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_INPUT_TYPE")) 0)
                 (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_RETURN_KEY")) 0)
                 (fx= (p0 "am_prop_i32_default" (abi-const "AM_PROP_FOCUSED")) 0) (not (p0 "am_prop_i32_valid" 33 0)))
                 "defaults")
     (need! (and (fx= (c-prop-def (abi-const "AM_PROP_INPUT_TYPE")) 0)
                 (fx= (c-prop-def (abi-const "AM_PROP_RETURN_KEY")) 0)
-                (fx= (c-prop-def (abi-const "AM_PROP_FOCUSED")) 0) (not (c-prop-valid 33 0)))
+                (fx= (c-prop-def (abi-const "AM_PROP_FOCUSED")) 0))
                 "defaults C")
     (need! (and (p0 "am_profile_prop_str_admitted" 0 105) (not (p0 "am_profile_prop_str_admitted" 0 106))
                 (p0 "am_profile_prop_str_admitted" 1 107) (not (p0 "am_profile_prop_str_admitted" 1 108))
                 (p0 "am_profile_prop_str_admitted" 2 109) (not (p0 "am_profile_prop_str_admitted" 2 110))) "prop_str")
-    (need! (and (c-prof-pstr 0 105) (not (c-prof-pstr 0 106))
-                (c-prof-pstr 1 107) (not (c-prof-pstr 1 108))
-                (c-prof-pstr 2 109) (not (c-prof-pstr 2 110))) "prop_str C")
     (need! (and (not (p0 "am_profile_event_admitted" 0 10)) (not (p0 "am_profile_event_bindable" 0 0 10))
                 (not (p0 "am_profile_event_admitted" 1 10)) (not (p0 "am_profile_event_bindable" 1 0 10))
                 (not (p0 "am_profile_event_admitted" 2 10)) (not (p0 "am_profile_event_bindable" 2 0 10))) "hole10")
@@ -722,16 +725,19 @@
                 (c-prof-bind 2 7 15) (not (c-prof-bind 1 7 15))) "bindable C")
     (need! (and (not (p0 "am_profile_effect_admitted" 0 6)) (not (p0 "am_profile_effect_admitted" 1 6))
                 (p0 "am_profile_effect_admitted" 2 6)) "eff")
-    (need! (and (not (c-prof-eff 0 6)) (not (c-prof-eff 1 6))
-                (c-prof-eff 2 6)) "eff C")
     (need! (and (fx= (p0 "am_profile_cap_mask" 0) 31) (fx= (p0 "am_profile_cap_mask" 1) 31)
                 (fx= (p0 "am_profile_cap_mask" 2) 63)) "cap_mask")
     (need! (and (fx= (c-prof-caps 0) 31) (fx= (c-prof-caps 1) 31)
                 (fx= (c-prof-caps 2) 63)) "cap_mask C")
+    (check-admission-ids 0 0)
     (check-prop-ranges
-      (list (vec 13 -2147483648 2147483647) (vec 17 0 536870911)
-            (vec 30 0 4) (vec 31 0 4) (vec 32 0 1) (vec 23 16 4096)
-            (vec 26 -5760 5760) (vec 27 0 10000) (vec 28 0 3) (vec 29 0 2)))))
+      (list (vec 1 -2147483648 2147483647) (vec 2 -2147483648 2147483647) (vec 3 16 4096) (vec 4 100 900)
+            (vec 5 0 536870911) (vec 6 0 536870911) (vec 7 -2147483648 2147483647) (vec 8 0 255)
+            (vec 9 -2147483648 2147483647) (vec 10 0 1) (vec 11 0 1) (vec 12 0 1)
+            (vec 13 -2147483648 2147483647) (vec 14 0 65535) (vec 15 0 2) (vec 16 -2147483648 2147483647)
+            (vec 17 0 536870911) (vec 18 0 2) (vec 19 0 256) (vec 20 0 1) (vec 21 0 2) (vec 22 0 7)
+            (vec 23 16 4096) (vec 24 -536870912 536870911) (vec 25 -536870912 536870911) (vec 26 -5760 5760)
+            (vec 27 0 10000) (vec 28 0 3) (vec 29 0 2) (vec 30 0 4) (vec 31 0 4) (vec 32 0 1)))))
 
 ;; (dump-ids "CONSTANT" ...): prints each as CONSTANT=value.
 (defmacro dump-ids (&rest names)

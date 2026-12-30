@@ -17,6 +17,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import touch.proto_ids :as p)
 (import studio_abi :only (abi-rows mock-enum-constants mock-macro-constants))
 
 ;; Run argv and return its stdout. A failure ends the check, so an empty dump can't pass.
@@ -181,16 +182,31 @@
 (def- enum-count ((lines (list str)) (name str)) -> i64
   (if (null lines) 0 (fx+ (if (enum-at? (car lines) name) 1 0) (enum-count (cdr lines) name))))
 
+;; Mock constants with no native caller: touch.proto_ids owns the value, and C must not declare the name.
+(def- retired-value ((name str)) -> (? i64)
+  (cond ((equal name "AM_VIEW_BOX") (p/AM-VIEW-BOX))
+        ((equal name "AM_VIEW_TEXT") (p/AM-VIEW-TEXT))
+        ((equal name "AM_PROP_SCROLL_CONTENT_H") (p/AM-PROP-SCROLL-CONTENT-H))
+        ((equal name "AM_PROP_NATIVE_CONFIG") (p/AM-PROP-NATIVE-CONFIG))
+        ((equal name "AM_EV_KIND_MAX_UI") (p/AM-EV-KIND-MAX-UI))
+        ((equal name "AM_NATIVE_KIND_MAX_BYTES") (p/AM-NATIVE-KIND-MAX-BYTES))
+        (t nil)))
+
 ;; Check each enum constant against the value clang computed for it. An implicit value, which clang prints no
 ;; ConstantExpr for, fails rather than passing unchecked.
 (def- check-enums ((rows (list (list str))) (lines (list str))) -> bool !io
   (if (null rows)
     t
-    (let* ((name (nth 0 (car rows))) (rest (enum-rest lines name)))
-      (need! (fx= (enum-count lines name) 1) (cat name " isn't one enum constant"))
-      (need! (fx>= (len rest) 3) (cat name " has no printed value"))
-      (need! (s/ends-with (nth 2 rest) (cat "value: Int " (nth 1 (car rows))))
-             (cat name " isn't " (nth 1 (car rows)) ": " (nth 2 rest)))
+    (let* ((name (nth 0 (car rows))) (rest (enum-rest lines name)) (retired (retired-value name)))
+      (if retired
+        (progn
+          (need! (fx= (enum-count lines name) 0) (cat name " is retired from C but still declared"))
+          (need! (equal (str retired) (nth 1 (car rows))) (cat name " isn't " (nth 1 (car rows)) " in touch.proto_ids")))
+        (progn
+          (need! (fx= (enum-count lines name) 1) (cat name " isn't one enum constant"))
+          (need! (fx>= (len rest) 3) (cat name " has no printed value"))
+          (need! (s/ends-with (nth 2 rest) (cat "value: Int " (nth 1 (car rows))))
+                 (cat name " isn't " (nth 1 (car rows)) ": " (nth 2 rest)))))
       (check-enums (cdr rows) lines))))
 
 ;; The body of macro name in preprocessor output, after its "#define <name> " prefix.
@@ -230,9 +246,15 @@
 (def- check-macros ((rows (list (list str))) (lines (list str))) -> bool !io
   (if (null rows)
     t
-    (let* ((name (nth 0 (car rows))) (body (strip-outer (definition-body name lines))))
-      (need! (fx= (macro-int body name) (macro-int (nth 1 (car rows)) name))
-             (cat name " isn't " (nth 1 (car rows)) ": " body))
+    (let* ((name (nth 0 (car rows))) (retired (retired-value name)))
+      (if retired
+        (progn
+          (need! (not (s/contains (string-join lines "\n") (cat "#define " name " ")))
+                 (cat name " is retired from C but still defined"))
+          (need! (fx= retired (macro-int (nth 1 (car rows)) name)) (cat name " drifted in touch.proto_ids")))
+        (let ((body (strip-outer (definition-body name lines))))
+          (need! (fx= (macro-int body name) (macro-int (nth 1 (car rows)) name))
+                 (cat name " isn't " (nth 1 (car rows)) ": " body))))
       (check-macros (cdr rows) lines))))
 
 ;; Check every struct by name, that no faulty row passes against its own struct, and the mock constants. A faulty

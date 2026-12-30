@@ -112,9 +112,9 @@ AM_JNI_LEAF_HIDDEN uint32_t am_ambs_reader_is_complete(const uint8_t *r);
 #include "am_layout_v2.h"
 _Static_assert(AM_BP_SET_PROP_I32 == 8 && AM_BP_BIND_EVENT == 11 && AM_BP_SET_FRAME == 12 && AM_BP_LIST_WINDOW == 13 &&
     AM_BP_SCROLL_TO == 14 && AM_BP_SCROLL_RESTORE == 15 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
-    AM_VIEW_SPACER == 11 && AM_VIEW_NATIVE == 12 && AM_VIEW_KIND_COUNT == 12 && AM_VIEW_KIND_COUNT_UI == 13 &&
+    AM_VIEW_NATIVE == 12 && AM_VIEW_KIND_COUNT == 12 && AM_VIEW_KIND_COUNT_UI == 13 &&
     AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_EV_TAP == 2 &&
-    AM_EV_LONG_PRESS == 3 && AM_EV_SCROLL == 6 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 && AM_EV_PINCH == 15 &&
+    AM_EV_SCROLL == 6 && AM_EV_SWIPE == 11 && AM_EV_REFRESH == 12 && AM_EV_PINCH == 15 &&
     AM_EV_DOUBLE_TAP == 17 && AM_EV_NATIVE_EVENT == 18, "AMBP plan ABI drift");
 _Static_assert(_Generic(&am_jni_s_protocol, int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
     int64_t): 1, default: 0), "am_jni_s_protocol ABI drift");
@@ -198,8 +198,8 @@ _Static_assert(sizeof(AmAnimHandle) == 4 && FIELD(AmAnimHandle, slot, 0, 2) && F
 #undef TYPED
 _Static_assert(AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_STATUS_PATCH_PENDING == 2 &&
     AM_JNI_MAX_AOT_ENTRIES == 16 && AM_JNI_AOT_NAME_MAX == 128 && AM_ERR_INVALID == -1 && AM_ERR_OOM == -7 &&
-    AM_ERR_WRONG_THREAD == -20 && AM_ERR_BUSY == -21 && AM_ERR_VERIFY == -22 && AM_ERR_PAYLOAD_TOO_LARGE == -27 &&
-    AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_PROFILE_MAX == 2 &&
+    AM_ERR_WRONG_THREAD == -20 && AM_ERR_BUSY == -21 && AM_ERR_VERIFY == -22 &&
+    AM_PROFILE_LEGACY_V1 == 0 && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 &&
     AM_PATCH_BUF_BYTES == 4194304 && AM_BC_MAX_BYTES == 4194304 && AM_VARLIST_MAX_ITEMS == 65536 &&
     AM_EFFECT_BUF_BYTES == 262144 && AM_EVENT_BUF_MAX_BYTES == 1048576 && AM_JNI_AMMR_MAX_BYTES == 6168 &&
     AM_JNI_STACK_COPY_BYTES <= AM_JNI_AMMR_MAX_BYTES && AM_META_TOKEN == 1 && AM_META_PAYLOAD_LEN == 9 &&

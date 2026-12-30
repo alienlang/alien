@@ -110,7 +110,8 @@
 (def- retired-helper? ((name str)) -> bool
   (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_arena_init"
                  "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
-                 "am_val_get_i64")))
+                 "am_val_get_i64" "am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
+                 "am_profile_effect_admitted" "am_prop_i32_valid")))
 
 ;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
 (def- codec-fns () -> (list any)
@@ -178,12 +179,90 @@
            (if (and span (> slot 0)) (fx/ (dw/byte-size info (cdr span) ptr) slot) nil)))
         (t nil)))
 
+;; Every protocol constant that no native caller uses. touch.proto_ids still owns each value below,
+;; while every C build below requires all 117 names to stay absent, including the ones no older ABI
+;; table ever queried. Scaled pin rows must agree with this inventory too.
+(def- retired-consts () -> (list any)
+  '(("AM_ERR_STATE_TOO_LARGE" nil -9) ("AM_ERR_VIEWPORT_ROWS" nil -11) ("AM_ERR_MEASURE_LIMIT" nil -14)
+      ("AM_ERR_UTF8" nil -24) ("AM_ERR_POLICY_DENIED" nil -25) ("AM_ERR_DISPATCH_FAILED" nil -26)
+      ("AM_ERR_PAYLOAD_TOO_LARGE" nil -27) ("AM_ERR_AUTH" nil -28) ("AM_ERR_RELOAD_SEQ" nil -29)
+      ("AM_ERR_CANCELLED" nil -30) ("AM_PROFILE_MAX" nil 2) ("AM_VIEW_BOX" nil 0) ("AM_VIEW_VSTACK" nil 1)
+      ("AM_VIEW_HSTACK" nil 2) ("AM_VIEW_ZSTACK" nil 3) ("AM_VIEW_TEXT" nil 4) ("AM_VIEW_BUTTON" nil 5)
+      ("AM_VIEW_IMAGE" nil 7) ("AM_VIEW_TOGGLE" nil 10) ("AM_VIEW_SPACER" nil 11) ("AM_PROP_Z_INDEX" nil 9)
+      ("AM_PROP_CLIP" nil 12) ("AM_PROP_MAX_LINES" nil 14) ("AM_PROP_TEXT_ALIGN" nil 15)
+      ("AM_PROP_FIELD_ID" nil 16) ("AM_PROP_SCROLL_CONTENT_H" nil 17) ("AM_PROP_IMAGE_FIT" nil 18)
+      ("AM_PROP_IMAGE_ASPECT_Q4" nil 19) ("AM_PROP_REFRESHING" nil 20) ("AM_PROP_NAV_TRANSITION" nil 21)
+      ("AM_PROP_A11Y_TRAITS" nil 22) ("AM_PROP_TRANSLATE_X_Q4" nil 24) ("AM_PROP_TRANSLATE_Y_Q4" nil 25)
+      ("AM_PROP_ROTATE_Q4" nil 26) ("AM_PROP_ANIM_DURATION_MS" nil 27) ("AM_PROP_ANIM_CURVE" nil 28)
+      ("AM_PROP_SHEET_DETENT" nil 29) ("AM_PROP_INPUT_TYPE" nil 30) ("AM_PROP_RETURN_KEY" nil 31)
+      ("AM_PROP_A11Y_LABEL" nil 103) ("AM_PROP_TEST_ID" nil 105) ("AM_PROP_IMAGE_PLACEHOLDER" nil 107)
+      ("AM_PROP_NATIVE_CONFIG" nil 109) ("AM_EV_LONG_PRESS" nil 3) ("AM_EV_KIND_MAX_UI" nil 18)
+      ("AM_ANIM_CURVE_LINEAR" nil 0) ("AM_ANIM_CURVE_EASE_IN_OUT" nil 1) ("AM_ANIM_CURVE_SPRING_SNAPPY" nil 2)
+      ("AM_ANIM_CURVE_SPRING_BOUNCY" nil 3) ("AM_SHEET_DETENT_LARGE" nil 0) ("AM_SHEET_DETENT_MEDIUM" nil 1)
+      ("AM_SHEET_DETENT_MEDIUM_AND_LARGE" nil 2) ("AM_INPUT_TEXT" nil 0) ("AM_INPUT_EMAIL" nil 1)
+      ("AM_INPUT_NUMBER" nil 2) ("AM_INPUT_SEARCH" nil 3) ("AM_INPUT_PASSWORD" nil 4)
+      ("AM_RETURN_DEFAULT" nil 0) ("AM_RETURN_DONE" nil 1) ("AM_RETURN_NEXT" nil 2) ("AM_RETURN_SEARCH" nil 3)
+      ("AM_RETURN_SEND" nil 4) ("AM_LIFECYCLE_FOREGROUND" nil 0) ("AM_LIFECYCLE_BACKGROUND" nil 1)
+      ("AM_LIFECYCLE_MEMORY_WARN" nil 2) ("AM_LIFECYCLE_THEME_LIGHT" nil 3) ("AM_LIFECYCLE_THEME_DARK" nil 4)
+      ("AM_GEST_PHASE_BEGIN" nil 0) ("AM_GEST_PHASE_CHANGE" nil 1) ("AM_GEST_PHASE_END" nil 2)
+      ("AM_GEST_PHASE_CANCEL" nil 3) ("AM_PRES_NAV" nil 1) ("AM_PRES_SHEET" nil 2) ("AM_PRES_ALERT" nil 3)
+      ("AM_ALIGN_START" nil 0) ("AM_ALIGN_CENTER" nil 1) ("AM_ALIGN_END" nil 2) ("AM_ALIGN_STRETCH" nil 3)
+      ("AM_JUSTIFY_START" nil 0) ("AM_JUSTIFY_CENTER" nil 1) ("AM_JUSTIFY_END" nil 2)
+      ("AM_JUSTIFY_BETWEEN" nil 3) ("AM_JUSTIFY_AROUND" nil 4) ("AM_JUSTIFY_EVENLY" nil 5)
+      ("AM_SHEET_TOP_MARGIN_Q4" nil 864) ("AM_NATIVE_KIND_MAX_BYTES" nil 64)
+      ("AM_NATIVE_CONFIG_MAX_BYTES" nil 8192) ("AM_NATIVE_CONFIG_AGG_WIDGET" nil 8192)
+      ("AM_NATIVE_CONFIG_AGG_LARGE" nil 65536) ("AM_NATIVE_EVENT_STR_MAX" nil 4096)
+      ("AM_NATIVE_EFF_SVC_MAX" nil 64) ("AM_NATIVE_EFF_BODY_MAX" nil 8192) ("AM_CAP_NONE" nil 0)
+      ("AM_Q4_UNIT" nil 16) ("AM_Q4_COORD_MIN" nil -536870912) ("AM_FLEX_WEIGHT_MAX" nil 4096)
+      ("AM_MAX_CHILDREN" nil 65536) ("AM_MAX_TREE_DEPTH" nil 256) ("AM_MAX_PRESENT_DEPTH" nil 8)
+      ("AM_MAX_LAZY_TOTAL" nil 16777216) ("AM_LAZY_ITEM_H_MIN" nil 16) ("AM_LAZY_ITEM_H_MAX" nil 65536)
+      ("AM_LAZY_OVERSCAN_MAX" nil 64) ("AM_PHYS_SCROLL_MAX_PX" nil 4194304)
+      ("AM_WINDOW_SPAN_MAX_PX" nil 2097152) ("AM_MAX_MEASURE_FRAME" nil 4096) ("AM_AMST_MAX_DEPTH" nil 64)
+      ("AM_AMST_MAX_NODES" nil 100000) ("AM_MAGIC_AMEV" nil 1447382337) ("AM_MAGIC_AMEF" nil 1178946881)
+      ("AM_MAGIC_AMMQ" nil 1364020545) ("AM_MAGIC_AMMR" nil 1380797761) ("AM_MAGIC_AMST" nil 1414745409)
+      ("AM_MAGIC_AMBC" nil 1128418625) ("AM_AMEV_HDR_SIZE" nil 20) ("AM_AMEV_REC_HDR_SIZE" nil 44)
+      ("AM_MAX_LAZY_ROWS" nil 256)))
+
+;; The retired inventory row for a constant or scaled pin name, or nil.
+(def- retired-row ((name str)) -> any (assoc (constant-name name) (retired-consts)))
+
+;; An older table's retired row can't drift from the independent inventory.
+;; check-absent owns C absence for the whole inventory, so a row here never
+;; decides whether a name gets queried.
+(def- check-retired ((r any)) -> i64 !io
+  (let* ((name (car r)) (row (retired-row name)))
+    (same (cat "retired constant inventory " name)
+          (* (nth 2 row) (if (equal name (constant-name name)) 1 256)) (nth 2 r))))
+
+;; One retired name must be absent by name alone: the -dM macro table always
+;; answers, Clang's declarations (EnumConstantDecl nodes included) answer for
+;; Clang, and the debug info answers whenever the host dumped it, GCC
+;; included. GCC's auxiliary declarations add its unused prototypes, which
+;; DWARF alone doesn't name. No value gets parsed, so an expression can't
+;; read as absent.
+(def- check-absent ((defs (map str str)) (ast (? (map str bool))) (decls (map str (list any)))
+                    (info dw/Info) (full bool) (r any)) -> i64 !io
+  (let ((name (car r)))
+    (+ (same (cat "retired C macro absent " name) nil (has defs name))
+       (same (cat "retired C prototype absent " name) nil (has decls name))
+       (if ast (same (cat "retired Clang declaration absent " name) nil (has ast name)) 0)
+       (if full
+         (+ (same (cat "retired DWARF enumerator absent " name) "" (dw/named info "enumerator" name))
+            (same (cat "retired DWARF declaration absent " name) t
+              (and (equal "" (dw/named info "variable" name)) (equal "" (dw/named info "typedef" name))
+                   (equal "" (dw/named info "structure_type" name))
+                   (equal "" (dw/named info "enumeration_type" name))
+                   (equal "" (dw/named info "union_type" name))
+                   (equal "" (dw/named info "subprogram" name)))))
+         0))))
+
 ;; Only AM_PENDING_ASYNC_MAX needs both macro and layout evidence.
 (def- check-constant ((m (map str str)) (info dw/Info) (ptr i64) (r any)) -> i64 !io
   (let* ((name (car r)) (want (nth 2 r)) (layout (layout-value info name ptr nil)))
-    (+ (if (s/starts-with name "sizeof(") 0 (same (cat "C constant " name) want (constant-value m info name)))
-       (if (or layout (s/starts-with name "sizeof(") (equal name "AM_PENDING_ASYNC_MAX"))
-         (same (cat "C layout " name) want layout) 0))))
+    (if (retired-row name) (check-retired r)
+      (+ (if (s/starts-with name "sizeof(") 0 (same (cat "C constant " name) want (constant-value m info name)))
+         (if (or layout (s/starts-with name "sizeof(") (equal name "AM_PENDING_ASYNC_MAX"))
+           (same (cat "C layout " name) want layout) 0)))))
 
 ;; Recognize the literal no-argument protocol definitions, without evaluating source text.
 (def- proto-defs ((forms (list any)) (out (map str i64))) -> (map str i64)
@@ -195,7 +274,7 @@
 
 ;; These runtime implementation limits and tags have no protocol definition.
 (def- core-only? ((name str)) -> bool
-  (member name '("AM_AMST_MAX_BYTES" "AM_AMST_MAX_DEPTH" "AM_AMST_MAX_NODES" "AM_AMST_TYPE_ID" "AM_BC_MAX_ARITY"
+  (member name '("AM_AMST_MAX_BYTES" "AM_AMST_TYPE_ID" "AM_BC_MAX_ARITY"
                  "AM_BC_MAX_BYTES" "AM_BC_MAX_CODE_WORDS" "AM_BC_MAX_CONSTS" "AM_BC_MAX_FNS" "AM_BC_MAX_LOCALS"
                  "AM_BC_MAX_STR_POOL" "AM_BC_MAX_STRS" "AM_EFFECT_BUF_BYTES" "AM_EFFECT_TYPE_ID" "AM_EVENT_FIELD_COUNT"
                  "AM_EVENT_TYPE_ID" "AM_MAX_FUEL_INSTR" "AM_MAX_WORK_UNITS" "AM_NIL" "AM_PATCH_BUF_BYTES"
@@ -235,7 +314,7 @@
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 22))
+  (cond ((eq phase 'phase0) '(2 7 42 18))
         ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
         (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
 
@@ -261,7 +340,7 @@
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
 (def- drift-rows ((phase sym) (bits i64)) -> (list any)
   (cond ((and (eq phase 'phase0) (= bits 0))
-         '((value "AM_SHEET_TOP_MARGIN_Q4" 865) (fn "am_mob_mul" i32 i64 i64 (* i64))))
+         '((value "AM_AMBP_HDR_SIZE" 21) (fn "am_mob_mul" i32 i64 i64 (* i64))))
         ((not (eq phase 'full)) nil)
         ((= bits 0)
          '((member "AmApp" "turn.token" 195520 u64) (member "AmApp" "has_tree" 193360 u8)
@@ -340,14 +419,17 @@
 (def- any-prefix? ((x str) (ps (list str))) -> bool (and (not (null ps)) (or (s/starts-with x (car ps)) (any-prefix? x (cdr ps)))))
 (def- check-kind ((m (map str str)) (r any)) -> i64 !io
   (let ((name (constant-name (car r))))
-    (if (s/starts-with name "sizeof(") 0 (same (cat "enumerator, not macro: " name) (enumerator? name) (not (h/macro? m name))))))
+    (if (or (s/starts-with name "sizeof(") (retired-row name)) 0
+      (same (cat "enumerator, not macro: " name) (enumerator? name) (not (h/macro? m name))))))
 
 ;; The facts that need no debug info: a macro's value and whether a function is declared. Its types need the typedefs.
 (def- macro-row? ((r any)) -> bool (and (not (s/starts-with (car r) "sizeof(")) (not (enumerator? (constant-name (car r))))))
 (def- macro-rows ((rows (list any))) -> (list any)
   (cond ((null rows) nil) ((macro-row? (car rows)) (cons (car rows) (macro-rows (cdr rows)))) (t (macro-rows (cdr rows)))))
 (def- check-macro ((m (map str str)) (info dw/Info) (r any)) -> i64 !io
-  (if (macro-row? r) (same (cat "C constant " (car r)) (nth 2 r) (constant-value m info (car r))) 0))
+  (cond ((retired-row (car r)) (check-retired r))
+        ((macro-row? r) (same (cat "C constant " (car r)) (nth 2 r) (constant-value m info (car r))))
+        (t 0)))
 (def- check-declared ((decls (map str (list any))) (r any)) -> i64 !io
   (same (cat "declaration of " (car r)) t (not (null (get-or decls (car r) nil)))))
 
@@ -370,6 +452,7 @@
          (pins (if (eq phase 'full) (pin-consts) nil))
          (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs pins))))
          (m (h/expanded-macros name flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
+         (defs (h/macro-map name flags)) (ast (h/declaration-names cc flags "AM_"))
          (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
          (rs (if wasm (probe/each wasm-handle-row rs) rs))
          (actual (counts rs cs fns enums))
@@ -378,6 +461,7 @@
                  (if (and wasm full)
                    (same "Wasm32 AmAnimHandle scalar type" (dw/type-by-name info "int64_t")
                          (dw/value-type info (record-id info "AmAnimHandle"))) 0)
+                 (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) rs 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-kind m r) 0)) (append cs pins) 0)
@@ -413,6 +497,9 @@
                 (types (cond ((member name '("am_mob_add" "am_mob_sub" "am_val_is_fixnum" "am_val_get_i64")) (cons 'i32 (cdr (cddr r))))
                              ((equal name "am_arena_init") '(void (* u8) (* u8) size u32))
                              ((member name '("am_arena_alloc_obj" "am_arena_alloc_obj_uninit")) '((* void) (* void) u32 u32))
+                             ((member name '("am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
+                                             "am_profile_effect_admitted")) '(i32 u32 u32))
+                             ((equal name "am_prop_i32_valid") '(i32 u32 i32))
                              (t (cddr r)))))
            (cons (cons name (cons 'phase0 types)) (adapter-rows (cdr rows)))))
         (t (adapter-rows (cdr rows)))))
@@ -429,7 +516,7 @@
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "Phase 0 adapter prototype count" 11 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 15 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
                (drift-controls "Phase 0 adapter" info 8 nil (map) decls
@@ -437,7 +524,8 @@
                    (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8))
                    (fn "am_arena_init" void (* u8) (* u8) size u8) (fn "am_wr_u32" void (* u8) u16)
                    (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
-                   (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32)))) 0)))))
+                   (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32))
+                   (fn "am_profile_prop_i32_admitted" i32 u32 u16) (fn "am_prop_i32_valid" i32 u16 i32))) 0)))))
 
 ;; The driver inventory stays independent of the emitted prototype facts.
 (def- codec-fn-names ((rows (list any))) -> (list str)
@@ -637,6 +725,6 @@
       (progn (print-err "usage: touch_abi_check.aln [--facts | --animation | --dev | --release] <cc> ...") 2)
       (sh/with-temp-dir "touch-abi"
         (lambda ((dir str)) -> i64
-          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (check-proto (nth 1 tb)) (check-ccs dir ccs tb mode)
+          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (+ (same "retired protocol constant count" 117 (len (retired-consts))) (same "unique retired constants" t (unique? (retired-consts) (map))) (check-proto (append (nth 1 tb) (retired-consts)))) (check-ccs dir ccs tb mode)
                         (if (eq mode 'all) (macro-controls dir (car ccs)) 0))))
             (if (= bad 0) 0 1)))))))
