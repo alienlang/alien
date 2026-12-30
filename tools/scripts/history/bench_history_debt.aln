@@ -627,7 +627,7 @@
     (and (pairp xs) (or (equal mid (car xs)) (str-in-list-p mid (cdr xs)))))
 
   ;; True iff mid is one of the fixed retired metrics. Nothing else gets retired treatment, so transitions and
-  ;; merged snapshots still reject a typo, while ordinary metric sections skip it as unclassified.
+  ;; merged snapshots still reject a typo, and ordinary sections skip only names that claim no bucket at all.
   (def retired-debt-metric-p ((mid str)) -> bool
     (str-in-list-p mid (retired-debt-metrics)))
 
@@ -637,6 +637,11 @@
     (and (starts-with? mid "mem.") (ends-with? mid "_kb")
          (let ((d (string-find mid "." 4)))
            (and (fx> d 4) (fx< (string-find mid "." (fx+ d 1)) 0) (fx> (fx- (len mid) d) 4)))))
+
+  ;; True iff mid claims to be an RSS metric (mem.*_kb) but doesn't have the canonical shape. Every measured
+  ;; one fails closed, because the narrower classifier would otherwise skip it silently wherever it appears.
+  (def- malformed-rss-key-p ((mid str)) -> bool
+    (and (starts-with? mid "mem.") (ends-with? mid "_kb") (not (mem-kb-key-p mid))))
 
   ;; Classifies canonical metric ID mid into one of the 6 frozen Debt-Bank bucket names, or "" if excluded.
   (def classify-debt-bucket ((mid str)) -> str
@@ -935,19 +940,22 @@
           (let* ((id0 (get ent "id"))
                  (id (if (stringp id0) id0 ""))
                  (b (if (fx> (len id) 0) (classify-replay-bucket id) "")))
-            (if (or (fx= (len b) 0)
-                    (and (equal id "mem.stage2_self.max_rss_kb") (not s2-ok)))
-              (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)
-              (let ((fv (val->finite-f64 (get ent "value"))))
-                (cond
-                  ((null fv) (cat "non-numeric or non-finite value on metric " id))
-                  ((equal b "gc_alloc")
-                   (if (f64< fv 0.0)
-                     (cat "negative value on non-negative metric " id)
-                     (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)))
-                  ((not (f64> fv 0.0))
-                   (cat "non-positive value on positive-only metric " id))
-                  (t (validate-v2-rows-loop rows (fx+ i 1) n s2-ok))))))))))
+            (cond
+              ((malformed-rss-key-p id) (cat "malformed RSS metric " id))
+              ((or (fx= (len b) 0)
+                 (and (equal id "mem.stage2_self.max_rss_kb") (not s2-ok)))
+               (validate-v2-rows-loop rows (fx+ i 1) n s2-ok))
+              (t
+               (let ((fv (val->finite-f64 (get ent "value"))))
+                 (cond
+                   ((null fv) (cat "non-numeric or non-finite value on metric " id))
+                   ((equal b "gc_alloc")
+                    (if (f64< fv 0.0)
+                      (cat "negative value on non-negative metric " id)
+                      (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)))
+                   ((not (f64> fv 0.0))
+                    (cat "non-positive value on positive-only metric " id))
+                   (t (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)))))))))))
 
   ;; Validates an alien-perf-guard-report/v2 document before --record ingestion (fail-closed).
   ;; Requires provenance (40-hex git_sha, status != ERROR, mode != quick, perf == true)
@@ -1100,18 +1108,19 @@
               r))))))
 
   ;; Extracts Debt-Bank metrics from sizes map in O(M) without sorting.
-  (def- (extract-size-items v) ((sec (map str v)) (keys (list str)) (acc (list MetricItem)))
-    -> (pair (? str) (list MetricItem))
+  (def- (extract-size-items v) ((sec (map str v)) (keys (list str)) (acc (list MetricItem))) -> (pair (? str) (list MetricItem))
     (if (null keys)
       (cons nil acc)
       (let* ((k (car keys))
              (b (classify-debt-bucket k)))
-        (if (fx= (len b) 0)
-          (extract-size-items sec (cdr keys) acc)
-          (let ((r (check-add-item k b (get sec k) acc)))
-            (if (null (car r))
-              (extract-size-items sec (cdr keys) (cdr r))
-              r))))))
+        (cond
+          ((malformed-rss-key-p k) (cons (cat "malformed RSS metric " k) nil))
+          ((fx= (len b) 0) (extract-size-items sec (cdr keys) acc))
+          (t
+           (let ((r (check-add-item k b (get sec k) acc)))
+             (if (null (car r))
+               (extract-size-items sec (cdr keys) (cdr r))
+               r)))))))
 
   ;; Extracts Debt-Bank metrics from mem map in O(M) without sorting (skipping unstable stage2 RSS when s2-ok is nil).
   ;; A retired metric is extracted too, under its replay bucket, so its value and transitions stay validated.
@@ -1123,6 +1132,7 @@
       (let* ((k (car keys))
              (b (classify-replay-bucket k)))
         (cond
+          ((malformed-rss-key-p k) (cons (cat "malformed RSS metric " k) nil))
           ((fx= (len b) 0) (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
           ((and (equal k "mem.stage2_self.max_rss_kb") (not s2-ok))
            (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
@@ -1145,20 +1155,23 @@
 
   ;; Extracts Debt-Bank gc_alloc metrics from alloc_bytes map in O(M), preferring canonical keys over short aliases.
   (def- (extract-alloc-items v) ((sec (map str v)) (keys (list str))
-                                 (seen (map str bool)) (acc (list MetricItem)))
-    -> (pair (? str) (pair (map str bool) (list MetricItem)))
+                                 (seen (map str bool)) (acc (list MetricItem))) -> (pair (? str) (pair (map str bool) (list MetricItem)))
     (if (null keys)
       (cons nil (cons seen acc))
       (let* ((k (car keys))
              (cid (normalize-alloc-key k))
              (b (classify-debt-bucket cid))
              (is-alias (and (not (equal k cid)) (has sec cid))))
-        (if (or (fx= (len b) 0) is-alias)
-          (extract-alloc-items sec (cdr keys) seen acc)
-          (let ((r (check-add-item cid b (get sec k) acc)))
-            (if (null (car r))
-              (extract-alloc-items sec (cdr keys) (put seen cid t) (cdr r))
-              (cons (car r) (cons seen nil))))))))
+        (cond
+          ((malformed-rss-key-p cid)
+           (cons (cat "malformed RSS metric " cid) (cons seen nil)))
+          ((or (fx= (len b) 0) is-alias)
+           (extract-alloc-items sec (cdr keys) seen acc))
+          (t
+           (let ((r (check-add-item cid b (get sec k) acc)))
+             (if (null (car r))
+               (extract-alloc-items sec (cdr keys) (put seen cid t) (cdr r))
+               (cons (car r) (cons seen nil)))))))))
 
   ;; Extracts and validates all Debt-Bank metrics from one record in O(M) time.
   (def- (extract-record-items v) ((rec (map str v))) -> (pair (? str) (list MetricItem))
@@ -1299,6 +1312,23 @@
            (next-pay-down (at pd0 3) (at w3 0) (at w3 4) log-enter log-exit)
            (next-pay-down (at pd0 4) (at w4 0) (at w4 4) log-enter log-exit)
            (next-pay-down (at pd0 5) (at w5 0) (at w5 4) log-enter log-exit))))
+
+  ;; Element-wise AND of two 6-bool pay_down vectors.
+  (def- pd-and ((a (vec bool)) (b (vec bool))) -> (vec bool)
+    (vec (and (at a 0) (at b 0)) (and (at a 1) (at b 1)) (and (at a 2) (at b 2))
+         (and (at a 3) (at b 3)) (and (at a 4) (at b 4)) (and (at a 5) (at b 5))))
+
+  ;; Steps both pay-down vectors together, returning #(current historical). They can't step in isolation: the
+  ;; historical scope counts a superset of the metrics, so a current bit may never outlive the historical one,
+  ;; yet an empty bucket keeps its prior bit. A cohort holding only the retired probe would therefore keep a
+  ;; disclosed current pay-down long after the probe itself fell under the exit threshold, and the writer would
+  ;; then emit a pair its own replay rejects. Capping the current vector by the historical one holds the
+  ;; invariant everywhere, and it changes nothing else, since a bucket with active metrics already has its
+  ;; drift counted in both scopes.
+  (def- step-pay-down-pair ((mstate (map str MetricState)) (cur0 (vec bool)) (hist0 (vec bool))
+                            (log-enter f64) (log-exit f64)) -> (tuple (vec bool) (vec bool))
+    (let ((hpd (step-all-pay-down mstate hist0 t log-enter log-exit)))
+      (vec (pd-and (step-all-pay-down mstate cur0 nil log-enter log-exit) hpd) hpd)))
 
   ;; Returns |x| for finite f64 x.
   (def- f64-abs ((x f64)) -> f64
@@ -2330,8 +2360,9 @@
                                       (cerr (check-bridge-complete-loop (map-keys (at old-st 0)) nm)))
                                  (if (stringp cerr)
                                    (funcall fail cerr)
-                                   (let* ((npd (step-all-pay-down nm (at old-st 1) nil log-enter log-exit))
-                                          (hpd (step-all-pay-down nm (at old-st 10) t log-enter log-exit))
+                                   (let* ((pair-pd (step-pay-down-pair nm (at old-st 1) (at old-st 10) log-enter log-exit))
+                                          (npd (at pair-pd 0))
+                                          (hpd (at pair-pd 1))
                                           (st1 (vec nm npd (at old-st 2) (at old-st 3) (at old-st 4)
                                                     (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t) hpd)))
                                      (vec nil (put cohorts ck st1) (put by-commit cmk st1)
@@ -2361,8 +2392,9 @@
                                      (w-err (if is-sroot (sroot-waiver-err rec old-act) nil)))
                                 (if (stringp w-err)
                                   (funcall fail w-err)
-                                  (let* ((npd (step-all-pay-down nm (at st-s 1) nil log-enter log-exit))
-                                         (hpd (step-all-pay-down nm (at st-s 10) t log-enter log-exit))
+                                  (let* ((pair-pd (step-pay-down-pair nm (at st-s 1) (at st-s 10) log-enter log-exit))
+                                         (npd (at pair-pd 0))
+                                         (hpd (at pair-pd 1))
                                          (st1 (vec nm npd (at acc1 1) (at acc1 2) (at acc1 3)
                                                    (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t) hpd))
                                          (ret1 (if is-sroot cohorts retired))

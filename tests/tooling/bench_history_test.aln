@@ -2105,9 +2105,9 @@
          ;; 1) Every RSS field the catalog emits, with the retired probe up 20% and mid_rss_kb worst among the rest
          (sc (pg-sc repo bin tmp "w3_ret_scope" "--report-only"
                (db-mem "" "01" "1" "H" ""
-                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10000,\"mem.deltablue_o2_x64_par.max_rss_kb\":10000,\"mem.rss_arena_stream.peak_hwm_kb\":10000,\"mem.rss_arena_stream.steady_rss_kb\":10000,\"mem.rss_arena_stream.private_dirty_kb\":10000,\"mem.rss_lib_trim.peak_hwm_kb\":10000,\"mem.rss_lib_trim.post_exit_rss_kb\":10000,\"mem.rss_lib_trim.private_dirty_kb\":10000,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10000,\"mem.rss_jpeg_12mp.mid_rss_kb\":10000,\"mem.rss_jpeg_12mp.idle_rss_kb\":10000,\"mem.rss_jpeg_12mp.private_dirty_kb\":10000,\"mem.rss_acr_churn.peak_hwm_kb\":10000,\"mem.rss_acr_churn.steady_rss_kb\":10000,\"mem.rss_acr_churn.private_dirty_kb\":10000,\"mem.max_rss_kb\":10000,\"mem..max_rss_kb\":10000}")
+                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10000,\"mem.deltablue_o2_x64_par.max_rss_kb\":10000,\"mem.rss_arena_stream.peak_hwm_kb\":10000,\"mem.rss_arena_stream.steady_rss_kb\":10000,\"mem.rss_arena_stream.private_dirty_kb\":10000,\"mem.rss_lib_trim.peak_hwm_kb\":10000,\"mem.rss_lib_trim.post_exit_rss_kb\":10000,\"mem.rss_lib_trim.private_dirty_kb\":10000,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10000,\"mem.rss_jpeg_12mp.mid_rss_kb\":10000,\"mem.rss_jpeg_12mp.idle_rss_kb\":10000,\"mem.rss_jpeg_12mp.private_dirty_kb\":10000,\"mem.rss_acr_churn.peak_hwm_kb\":10000,\"mem.rss_acr_churn.steady_rss_kb\":10000,\"mem.rss_acr_churn.private_dirty_kb\":10000}")
                (db-mem "1" "02" "2" "H" ""
-                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10100,\"mem.deltablue_o2_x64_par.max_rss_kb\":99999,\"mem.rss_arena_stream.peak_hwm_kb\":10100,\"mem.rss_arena_stream.steady_rss_kb\":10100,\"mem.rss_arena_stream.private_dirty_kb\":10100,\"mem.rss_lib_trim.peak_hwm_kb\":10100,\"mem.rss_lib_trim.post_exit_rss_kb\":12000,\"mem.rss_lib_trim.private_dirty_kb\":10100,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10100,\"mem.rss_jpeg_12mp.mid_rss_kb\":10400,\"mem.rss_jpeg_12mp.idle_rss_kb\":10300,\"mem.rss_jpeg_12mp.private_dirty_kb\":10100,\"mem.rss_acr_churn.peak_hwm_kb\":10100,\"mem.rss_acr_churn.steady_rss_kb\":10100,\"mem.rss_acr_churn.private_dirty_kb\":10100,\"mem.max_rss_kb\":99999,\"mem..max_rss_kb\":99999}")))
+                 "{\"mem.deltablue_o2_x64.max_rss_kb\":10100,\"mem.deltablue_o2_x64_par.max_rss_kb\":99999,\"mem.rss_arena_stream.peak_hwm_kb\":10100,\"mem.rss_arena_stream.steady_rss_kb\":10100,\"mem.rss_arena_stream.private_dirty_kb\":10100,\"mem.rss_lib_trim.peak_hwm_kb\":10100,\"mem.rss_lib_trim.post_exit_rss_kb\":12000,\"mem.rss_lib_trim.private_dirty_kb\":10100,\"mem.rss_jpeg_12mp.peak_hwm_kb\":10100,\"mem.rss_jpeg_12mp.mid_rss_kb\":10400,\"mem.rss_jpeg_12mp.idle_rss_kb\":10300,\"mem.rss_jpeg_12mp.private_dirty_kb\":10100,\"mem.rss_acr_churn.peak_hwm_kb\":10100,\"mem.rss_acr_churn.steady_rss_kb\":10100,\"mem.rss_acr_churn.private_dirty_kb\":10100}")))
          (obj (at sc 1)) (db (db-of sc)) (b-rss (get-db-bucket obj "peak_rss"))
          ;; 2) Direct classifier probe over all 20 catalog mem.*_kb metrics that stay, plus everything that must not
          (_cp (write-file (sh/path-join tmp "bench_history_debt.aln")
@@ -2144,7 +2144,24 @@
          (e-conf (pg-err repo bin tmp "w3_ret_tr_conf"
                    (list a (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10")) (mem2 "1100" "1000"))
                      (db-mem "2" "03" "3" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.25")) (mem2 "1100" "1000")))))
-         ;; 4) Old rows that rebase, migrate and bridge the retired probe still replay, and stay out of the bucket
+         ;; 4) Malformed RSS keys fail closed wherever a row measures one, at any value and in any section,
+         ;;    because the narrower classifier would otherwise skip them without a word
+         (e-mem0 (pg-err repo bin tmp "w3_ret_mal0"
+                   (list (db-mem "" "01" "1" "H" "" "{\"mem..max_rss_kb\":0}"))))
+         (e-mem1 (pg-err repo bin tmp "w3_ret_mal1"
+                   (list (db-mem "" "01" "1" "H" "" "{\"mem.max_rss_kb\":10000}"))))
+         (e-mem2 (pg-err repo bin tmp "w3_ret_mal2"
+                   (list (db-mem "" "01" "1" "H" "" "{\"mem.a.b.max_rss_kb\":10000}"))))
+         (e-size (pg-err repo bin tmp "w3_ret_malsz"
+                   (list (mk-db-row-ex 2 (norm-ts "2026-10" "01") "1" "live_run" "H" "w111" nil (ps1 "")
+                                       "{}" "{\"mem..max_rss_kb\":0}" "{}" "{}"))))
+         (e-alloc (pg-err repo bin tmp "w3_ret_malab"
+                    (list (mk-db-row-ex 2 (norm-ts "2026-10" "01") "1" "live_run" "H" "w111" nil (ps1 "")
+                                        "{}" "{}" "{}" "{\"mem.foo._kb\":0}"))))
+         (v2-mal (bhd/validate-v2-report-fields
+                  (cdr (j/decode (mk-v2-prov "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ""
+                                             "[{\"id\":\"mem..max_rss_kb\",\"value\":0}]")))))
+         ;; 5) Old rows that rebase, migrate and bridge the retired probe still replay, and stay out of the bucket
          (sc-rb (pg-sc repo bin tmp "w3_ret_rb" "--report-only" a
                   (db-mem "1" "02" "2" "H" (mk-trs (tr-rebase (M-RET) "r1" "1.10")) (mem2 "1320" "1000"))))
          (sc-mg (pg-sc repo bin tmp "w3_ret_mg" "--report-only" a
@@ -2175,6 +2192,13 @@
             (err-is e-op (cat "unknown transition op 'bogus' on metric " (M-RET)))
             (err-is e-unm (cat "transitions references unmeasured metric " (M-RET)))
             (err-is e-conf (cat "conflicting rebase ratio for existing (metric, rebase_id) " (M-RET) "|r1"))))
+      ("W3-88: a malformed RSS key fails closed in mem at zero and at a positive value, in sizes, in alloc_bytes and in a v2 report, each with its exact error"
+       (and (err-is e-mem0 "malformed RSS metric mem..max_rss_kb")
+            (err-is e-mem1 "malformed RSS metric mem.max_rss_kb")
+            (err-is e-mem2 "malformed RSS metric mem.a.b.max_rss_kb")
+            (err-is e-size "malformed RSS metric mem..max_rss_kb")
+            (err-is e-alloc "malformed RSS metric mem.foo._kb")
+            (equal v2-mal "malformed RSS metric mem..max_rss_kb")))
       ("W3-70: old rebase, migrate and cohort_bridge rows naming the retired probe replay cleanly and leave peak_rss to mid_rss_kb"
        (and (all-rc= 0 sc-rb sc-mg sc-cb)
             (jnear (get-db-bucket (at sc-rb 1) "peak_rss") "drift_pct" 0.0 1e-6)
@@ -2755,6 +2779,210 @@
                                                                                 (ms-hist-field (ms-pd-map nil nil)))
                                                                    ""))))) 'ok))))))
 
+;; One reachable cohort state for the writer property: peak_rss metric set (0 none, 1 retired only, 2 active
+;; only, 3 both), the two peak_rss bits a merge disclosed, where the active and retired metrics then settled
+;; (0 under the exit threshold, 1 in the hysteresis band, 2 past the entry threshold), and what the other
+;; buckets hold (0 nothing, 1 disclosed pay-down with no metric at all, 2 every bucket measured in the band,
+;; 3 ci_perf entering pay-down beside a zero-locked gc_alloc).
+(type CohortCase (tuple i64 bool bool i64 i64 i64))
+
+;; The value a drift level puts a metric at, against an eff_best of 1000.
+(def- ms-level ((n i64)) -> str (cond ((fx= n 0) "1010") ((fx= n 1) "1030") (t "1070")))
+
+;; True iff cohort case c tracks the retired probe.
+(def- ms-case-ret ((c CohortCase)) -> bool (or (fx= (at c 0) 1) (fx= (at c 0) 3)))
+
+;; True iff cohort case c tracks an active peak_rss metric.
+(def- ms-case-act ((c CohortCase)) -> bool (fx>= (at c 0) 2))
+
+;; Decodes index n into a cohort case, so one loop can walk the whole product of the dimensions above.
+(def- ms-case-of ((n i64)) -> CohortCase
+  (vec (fxmod n 4)
+       (fx= (fxmod (fx/ n 4) 2) 1)
+       (fx= (fxmod (fx/ n 8) 2) 1)
+       (fxmod (fx/ n 16) 3)
+       (fxmod (fx/ n 48) 3)
+       (fxmod (fx/ n 144) 4)))
+
+;; True iff c is a state replay can really reach. The historical vector counts a superset of the metrics, so
+;; it never drops a current bit, and it may carry peak_rss alone only where the retired probe exists. An
+;; absent metric also has no drift level, which keeps the enumeration free of duplicates.
+(def- ms-case-reachable ((c CohortCase)) -> bool
+  (and (or (not (at c 1)) (at c 2))
+       (or (ms-case-ret c) (equal (at c 1) (at c 2)))
+       (or (ms-case-act c) (fx= (at c 3) 0))
+       (or (ms-case-ret c) (fx= (at c 4) 0))))
+
+;; Every cohort case with an index under n that replay can reach.
+(def- ms-cases-to ((n i64) (acc (list CohortCase))) -> (list CohortCase)
+  (if (fx<= n 0)
+    acc
+    (let ((c (ms-case-of (fx- n 1))))
+      (ms-cases-to (fx- n 1) (if (ms-case-reachable c) (cons c acc) acc)))))
+
+;; One JSON member, or "" when on is nil.
+(def- ms-member ((on bool) (k str) (v str)) -> str (if on (cat "\"" k "\":" v) ""))
+
+;; Joins the non-empty JSON members in xs with commas.
+(def- ms-join ((xs (list str))) -> str
+  (if (null xs) "" (jcat (car xs) (ms-join (cdr xs)))))
+
+;; The metrics cohort case c tracks beyond peak_rss, as #(id workload_sha), which only the measured
+;; modifiers have. Modifier 2 measures every other bucket, while 3 keeps ci_perf and a zero-locked gc_alloc.
+(def- ms-case-extra ((c CohortCase)) -> (list (tuple str str))
+  (cond
+    ((fx= (at c 5) 2)
+     (list (vec (M-O2) "w111") (vec "size.compiler.bytes" "self")
+           (vec "size.deltablue_o2_x64.bytes" "w111") (vec (M-DB-AB) "w111")
+           (vec (M-CI) "ci.phase0_quick")))
+    ((fx= (at c 5) 3) (list (vec (M-DB-AB) "w111") (vec (M-CI) "ci.phase0_quick")))
+    (t nil)))
+
+;; Every metric c tracks, as #(id workload_sha).
+(def- ms-case-metrics ((c CohortCase)) -> (list (tuple str str))
+  (append (if (ms-case-ret c) (list (vec (M-RET) "w111")) nil)
+          (append (if (ms-case-act c) (list (vec (M-MID) "w111")) nil) (ms-case-extra c))))
+
+;; The value modifier stages give the gc_alloc metric, which is zero-locked under modifier 3.
+(def- ms-case-gc ((c CohortCase) (settled bool)) -> str
+  (cond ((fx= (at c 5) 3) "0") (settled "1030") (t "1000")))
+
+;; Builds one section of a cohort-case row. settled is nil where the branch introduces its metrics at 1000
+;; and true on the merge that puts each one where the case says it ended up.
+(def- ms-case-section ((c CohortCase) (settled bool) (which str)) -> str
+  (cat "{"
+       (cond
+         ((equal which "compile")
+          (ms-member (fx= (at c 5) 2) (M-O2) (if settled "1030" "1000")))
+         ((equal which "sizes")
+          (if (fx= (at c 5) 2)
+            (cat "\"size.compiler.bytes\":" (if settled "1030" "1000")
+                 ",\"size.deltablue_o2_x64.bytes\":" (if settled "1030" "1000"))
+            ""))
+         (t
+          (ms-join (list (ms-member (ms-case-ret c) (M-RET)
+                                    (if settled (ms-level (at c 4)) "1000"))
+                         (ms-member (ms-case-act c) (M-MID)
+                                    (if settled (ms-level (at c 3)) "1000"))
+                         (ms-member (fx>= (at c 5) 2) (M-DB-AB) (ms-case-gc c settled))))))
+       "}"))
+
+;; The ci_metrics fragment of a cohort-case row, or "" where nothing measures CI.
+(def- ms-case-ci ((c CohortCase) (settled bool)) -> str
+  (if (fx>= (at c 5) 2)
+    (cat "\"ci_metrics\":{\"" (M-CI) "\":"
+         (cond ((not settled) "1000") ((fx= (at c 5) 3) "1070") (t "1030")) "}")
+    ""))
+
+;; A six-bucket pay-down map for c, with peak_rss at peak and the other buckets as its modifier discloses them.
+(def- ms-case-pd ((c CohortCase) (peak bool)) -> str
+  (let ((other (if (or (fx= (at c 5) 1) (fx= (at c 5) 2)) "true" "false")))
+    (cat "{\"o2_compile_time\":" other ",\"compiler_size\":" other
+         ",\"o2_emitted_size\":" other ",\"peak_rss\":" (if peak "true" "false")
+         ",\"gc_alloc\":" other ",\"ci_perf\":" other "}")))
+
+;; One snapshot metric map for c, whose members come from kind: eff_best, zero_locked or workload_shas.
+(def- ms-case-snap-map ((c CohortCase) (ms (list (tuple str str))) (kind str)) -> str
+  (if (null ms)
+    ""
+    (let ((m (car ms)))
+      (jcat (cat "\"" (at m 0) "\":"
+                 (cond
+                   ((equal kind "eff_best")
+                    (if (and (equal (at m 0) (M-DB-AB)) (fx= (at c 5) 3)) "0.0" "1000.0"))
+                   ((equal kind "zero_locked")
+                    (if (and (equal (at m 0) (M-DB-AB)) (fx= (at c 5) 3)) "true" "false"))
+                   (t (cat "\"" (at m 1) "\""))))
+            (ms-case-snap-map c (cdr ms) kind)))))
+
+;; The supplied snapshot that puts a cohort into case c, disclosing both vectors exactly as the case says.
+(def- ms-case-snap ((c CohortCase)) -> str
+  (let ((ms (ms-case-metrics c)))
+    (cat "\"reconciled\":{\"eff_best\":{" (ms-case-snap-map c ms "eff_best") "}"
+         ",\"zero_locked\":{" (ms-case-snap-map c ms "zero_locked") "}"
+         ",\"workload_shas\":{" (ms-case-snap-map c ms "workload_shas") "}"
+         ",\"pay_down_mode\":" (ms-case-pd c (at c 1))
+         ",\"historical_pay_down_mode\":" (ms-case-pd c (at c 2))
+         ",\"applied_rebase_ids\":[]}")))
+
+;; One cohort-case row: commit sha on day, with parent fragment ps and extra fields more.
+(def- ms-case-row ((c CohortCase) (settled bool) (day str) (sha str) (ps str) (more str)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" "w111" nil
+                (jcat (ms-coh (ms-tc-a)) (jcat ps (jcat (ms-case-ci c settled) more)))
+                (ms-case-section c settled "compile") (ms-case-section c settled "sizes")
+                (ms-case-section c settled "mem") "{}"))
+
+;; The four rows that build case c on one side of a ledger, from the shared root 1: a branch introduces the
+;; metrics, it forks, and a supplied merge discloses the two vectors before its own row steps the hysteresis.
+;; Building the state through real replay is the point, since only then is it one replay can reach.
+(def- ms-case-rows ((c CohortCase) (ids (tuple str str str str)) (days (tuple str str str str))) -> (list str)
+  (list (ms-case-row c nil (at days 0) (at ids 0) (ps1 "1") "")
+        (ms-case-row c nil (at days 1) (at ids 1) (ps1 (at ids 0)) "")
+        (ms-case-row c nil (at days 2) (at ids 2) (ps1 (at ids 0)) "")
+        (ms-case-row c t (at days 3) (at ids 3) (ps2 (at ids 1) (at ids 2)) (ms-case-snap c))))
+
+;; An empty-metrics row, which keeps every tracked metric and bit where it was.
+(def- ms-bare-row ((day str) (sha str) (ps str) (more str)) -> str
+  (mk-db-row-ex 2 (norm-ts "2026-10" day) sha "live_run" "H" "w111" nil
+                (jcat (ms-coh (ms-tc-a)) (jcat ps more)) "{}" "{}" "{}" "{}"))
+
+;; The writer's snapshot for merging p1 and p2 onto rows, or "" when synthesis itself failed.
+(def- (ms-writer-snap v) ((rows (list str)) (p1 str) (p2 str)) -> str
+  (let ((res (bhd/synthesize-merge-reconciled (ms-decode-rows rows nil) (s40 p1) (s40 p2))))
+    (if (eq (car res) 'ok) (cat "\"reconciled\":" (j/encode (cdr res))) "")))
+
+;; One property case. The ledger builds a on one side and b on the other, asks the writer for the merge of
+;; the two, then forks that merge and asks again, so a state the writer's own merge produced gets merged
+;; too. Replay has to accept the base and both synthesized merges.
+(def- ms-check-pair ((a CohortCase) (b CohortCase)) -> bool
+  (let* ((base (append (list (ms-bare-row "01" "1" "\"parent_shas\":[]" ""))
+                       (append (ms-case-rows a (vec "2" "3" "4" "5") (vec "02" "03" "04" "05"))
+                               (ms-case-rows b (vec "6" "7" "8" "9") (vec "06" "07" "08" "09")))))
+         (snap (ms-writer-snap base "5" "9"))
+         (merged (append base (list (ms-bare-row "10" "a" (ps2 "5" "9") snap)
+                                    (ms-bare-row "11" "b" (ps1 "a") "")
+                                    (ms-bare-row "12" "c" (ps1 "a") ""))))
+         (snap2 (if (fx> (len snap) 0) (ms-writer-snap merged "b" "c") "")))
+    (and (eq (car (ms-compute base)) 'ok)
+         (fx> (len snap) 0)
+         (eq (car (ms-compute merged)) 'ok)
+         (fx> (len snap2) 0)
+         (eq (car (ms-compute (append merged (list (ms-bare-row "13" "d" (ps2 "b" "c") snap2))))) 'ok))))
+
+;; A cohort case as a check label.
+(def- ms-case-label ((c CohortCase)) -> str
+  (cat "set=" (str (at c 0)) " disclosed=(" (ms-bit (at c 1)) "," (ms-bit (at c 2))
+       ") settled=(" (str (at c 3)) "," (str (at c 4)) ") other=" (str (at c 5))))
+
+;; Runs the writer property for every case still in cs, merging each one with itself and with each
+;; representative in reps. The representatives cover the metric sets a merge can meet on the other side, so
+;; a case isn't only ever merged with a copy of itself.
+(def- ms-property ((cs (list CohortCase)) (reps (list CohortCase)) (fails (list str))) -> (list str)
+  (if (null cs)
+    fails
+    (ms-property (cdr cs) reps (ms-property-reps (car cs) (cons (car cs) reps) fails))))
+
+;; Runs the writer property for case c against every partner still in ps.
+(def- ms-property-reps ((c CohortCase) (ps (list CohortCase)) (fails (list str))) -> (list str)
+  (if (null ps)
+    fails
+    (ms-property-reps c (cdr ps)
+                      (chk (cat "writer merge replays: " (ms-case-label c) " with " (ms-case-label (car ps)))
+                           (ms-check-pair c (car ps)) fails))))
+
+;; Tests the one property the merge-state table couldn't show on its own. That table always held an active
+;; peak_rss metric, so it never reached a cohort whose current bucket is empty while its historical one
+;; isn't, which is exactly where the writer used to emit a pair replay rejects. This walks every reachable
+;; combination instead: each metric set, each pair of disclosed bits, each place the metrics can settle, and
+;; each thing the other buckets can hold.
+(bh-deftest test-debt-bank-writer-property
+  (let* ((cases (ms-cases-to 576 nil))
+         (reps (list (vec 0 nil nil 0 0 0) (vec 1 t t 0 0 0) (vec 3 nil t 1 2 2) (vec 2 t t 2 0 3)))
+         (ran (ms-property cases reps fails)))
+    (bh-checks ran
+      ("W3-87: the writer property covers every reachable cohort state, so the enumeration itself can't shrink unnoticed"
+       (fx= (length cases) 176)))))
+
 ;; Builds a v2 report rows[] array holding only the retired probe and mid_rss_kb.
 (def- ms-report-rows ((ret str) (mid str)) -> str
   (cat "[{\"id\":\"" (M-RET) "\",\"value\":" ret "},{\"id\":\"" (M-MID) "\",\"value\":" mid "}]"))
@@ -3312,6 +3540,7 @@
       test-debt-bank-retired-rss-peak-rss
       test-debt-bank-merge-snapshot-states
       test-debt-bank-merge-ci-perf
+      test-debt-bank-writer-property
       test-debt-bank-live-replay-and-merge-record
       test-w32-volatile-filter
       test-w32-r2-seal
