@@ -5,8 +5,9 @@
 (import sh :as sh)
 (import str :as s)
 (import apple.macho_audit :as ma)
+(import apple.coreaudio_abi_checks :only (check-emitter))
 (import apple.coreaudio_duplex_contract :only (check-contract))
-(import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags))
+(import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags stage-coreaudio-headers))
 (import bridges.leaf_suite_helpers :only (host-target minos cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count count-p each map-l need! in-dir))
 (import audio_rt_pool_helpers :only (SubJob Out out-of job pool-run pool-check))
 
@@ -250,8 +251,21 @@
               builds)
   0)
 
-;; Build the native gate, the FIFOs and the leaves behind them, with the headers that both C files and the contract read.
+;; Run the header contract against the leaf header that one target generates, in a directory of its own
+;; so that header wins over the host one. The shared shim's header there is still the host copy, and
+;; the contract itself decides which targets a compiler really read.
+(def- check-leaf-contract ((root str) (dir str) (src str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((own (sh/path-join dir (cat "abi-" tgt))))
+    (need! (stage-coreaudio-headers root own) "cannot generate the CoreAudio headers")
+    (checked (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags) (minos tgt)) tgt src
+                          (sh/path-join own "leaf.o")
+                          (list "--emit-header" (sh/path-join own "adsp_coreaudio_duplex_leaf_s.h"))))
+    (write-file (sh/path-join own "adsp_shim_leaf_s.h") (read-file (sh/path-join dir "adsp_shim_leaf_s.h")))
+    (check-contract cc root own)))
+
+;; Build the native gate, the FIFO leaf and the leaves behind them, with the headers that the C file and the contract read.
 (def- build-support ((root str) (target str) (dir str) (src str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (need! (stage-coreaudio-headers root dir) "cannot generate the CoreAudio headers")
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (dep-argv (lambda ((s str) (o str) (h str)) -> (list str)
                      (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2" "--allow-fp-simd") target
@@ -263,7 +277,11 @@
                (cons "native" (funcall dep-argv "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h"))
                (cons "native-core" (funcall dep-argv "ext/audio_rt/native/adsp_native_core_leaf_s.als" "native-core.o" "adsp_native_core_leaf_s.h"))))
     (build-all (list (cons "gate" (funcall c-argv "native/adsp_gate.c" "gate.o"))
-                     (cons "fifo" (funcall dep-argv "ext/audio_rt/native/adsp_fifo_leaf_s.als" "fifo.o" "adsp_fifo_leaf_s.h"))))))
+                     (cons "fifo" (funcall dep-argv "ext/audio_rt/native/adsp_fifo_leaf_s.als" "fifo.o" "adsp_fifo_leaf_s.h"))))
+    (check-leaf-contract root dir src cc "aarch64-apple-darwin")
+    (check-leaf-contract root dir src cc "x86-64-linux")
+    (print "[OK] CoreAudio generated headers match the duplex leaf headers for aarch64-apple-darwin and x86-64-linux, every field type included")
+    (check-emitter root dir cc)))
 
 ;; Drive the callback of one engine build with lists it must leave unread.
 (def- run-shell ((dir str) (cc str) (leaf str)) -> (tuple i64 str str) (!io !exec)

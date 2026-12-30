@@ -467,6 +467,7 @@
 
 ;; Pin real audio records, including a nested callback and an array of inline structs.
 (def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (not (chl-host/stage-coreaudio-headers root dir)) (error "cannot generate the CoreAudio headers"))
   (build-host-lifecycle! root dir (host-target nil))
   (check-lifecycle-declarations cc dir root (list "-std=c11" "-x" "c"))
   (or (check-auv3-dwarf root dir cc) (error "AUv3 DWARF layout mismatch"))

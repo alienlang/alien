@@ -1,0 +1,406 @@
+;;; tests/audio_rt/apple/coreaudio_abi_checks.aln -- independent checks of the CoreAudio headers that
+;;; adsp_coreaudio_abi.aln generates, shared by the core and duplex leaf suites.
+;;;
+;;; Size and offset alone can't tell a double from a uint64_t, an int from a uint32_t, or a float *
+;;; from a void *, so the C fragments below pin the exact type of every field in every generated
+;;; struct. Callback signatures get spelled out in full in the probe's own typedefs, never through
+;;; the generated headers' typedefs. The assertions take each field's address, because _Generic on
+;;; a field value drops its top-level const and volatile qualifiers and would let a const uint32_t
+;;; stand in for a uint32_t. The expected types are written here by hand and aren't derived from the
+;;; ABI tables, because a check derived from the tables would agree with any table edit. The C11
+;;; _Generic assertions live only in these test probes, so the generated public headers stay plain C
+;;; headers that C++17 can read without its standard library and inside extern "C". Nested records
+;;; such as the gate and the kernel table keep their checked-in headers, and pinning the field to
+;;; that exact struct tag is what ties them in.
+;;;
+;;; The emitter checks cover what a layout contract can't see: every contract comment of the old
+;;; checked-in headers still sitting at its own group, field or function, the Apple-only prototypes
+;;; and assertion helpers staying inside their guards, the unmangled C linkage a real C++ caller
+;;; links against, planted table faults that only the emitter's own static assertions can catch,
+;;; and the command line's refusals.
+
+(module apple.coreaudio_abi_checks
+  (export core-field-types all-field-types check-emitter)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (c-cmd each need! plant!))
+
+  ;; The one assertion shape. Taking the field's address keeps its top-level qualifiers in the
+  ;; pointer type that _Generic sees, so a const or volatile field fails instead of passing as the
+  ;; plain type. No field ever gets read. A function pointer's spelling can't take a trailing *,
+  ;; so the probe names those types itself below and the macro points at the name.
+  (def- type-macro () -> str
+    "#define CA_FIELD_TYPE(S, f, T) _Static_assert(_Generic(&((struct S *)0)->f, T *: 1, default: 0), #S \".\" #f \" has the wrong C type\")")
+
+  ;; Exact types of all 47 fields of the generated CoreAudio core header, plus the channel
+  ;; ceiling's unsigned type: comparing it with 32u would promote a plain 32 and pass, so
+  ;; _Generic checks the constant's own type instead.
+  (def core-field-types () -> str
+    (s/join-nonempty (list
+      (type-macro)
+      "_Static_assert(_Generic((ADSP_CA_MAX_CHANS), unsigned int: 1, default: 0), \"ADSP_CA_MAX_CHANS is not unsigned int\");"
+      "typedef void (*ca_expected_test_hook)(struct adsp_ca_ctx *, void *, uint32_t);"
+      (cat "typedef int (*ca_expected_create_and_start)(void *, struct adsp_ca_ctx *, uint32_t, uint32_t, "
+           "uint32_t *, uint32_t *, void **);")
+      "typedef int (*ca_expected_stop_unit)(void *, void *);"
+      "typedef int (*ca_expected_dispose_unit)(void *, void *);"
+      "CA_FIELD_TYPE(adsp_ca_buffer, num_channels, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_buffer, data_byte_size, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_buffer, data, void *);"
+      "CA_FIELD_TYPE(adsp_ca_buffer_list, num_buffers, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_buffer_list, buffers, struct adsp_ca_buffer *);"
+      "CA_FIELD_TYPE(adsp_ca_timestamp, sample_time, double);"
+      "CA_FIELD_TYPE(adsp_ca_timestamp, flags, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, gate, struct adsp_gate);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, h_max, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, speaker_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, input_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, output_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, has_validity_bus, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, sample_rate, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, vt, struct adsp_kernel_vtable);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, slab, void *);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, max_frames, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, zero_in_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, validity_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, extra_out_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, extra_out_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, last_sample_time, double);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, last_frames, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, ts_baseline_valid, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, last_frame0_gap, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, stats, struct adsp_shim_stats *);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, test_hook, ca_expected_test_hook);"
+      "CA_FIELD_TYPE(adsp_ca_ctx, test_hook_user, void *);"
+      "CA_FIELD_TYPE(adsp_ca_platform_ops, user, void *);"
+      "CA_FIELD_TYPE(adsp_ca_platform_ops, create_and_start, ca_expected_create_and_start);"
+      "CA_FIELD_TYPE(adsp_ca_platform_ops, stop_unit, ca_expected_stop_unit);"
+      "CA_FIELD_TYPE(adsp_ca_platform_ops, dispose_unit, ca_expected_dispose_unit);"
+      "CA_FIELD_TYPE(adsp_ca_manager, ops, struct adsp_ca_platform_ops);"
+      "CA_FIELD_TYPE(adsp_ca_manager, prod_gate, struct adsp_producer_gate);"
+      "CA_FIELD_TYPE(adsp_ca_manager, stats, struct adsp_shim_stats);"
+      "CA_FIELD_TYPE(adsp_ca_manager, active_ctx, struct adsp_ca_ctx *);"
+      "CA_FIELD_TYPE(adsp_ca_manager, active_unit, void *);"
+      "CA_FIELD_TYPE(adsp_ca_manager, retired_ctx, struct adsp_ca_ctx *);"
+      "CA_FIELD_TYPE(adsp_ca_manager, slab, void *);"
+      "CA_FIELD_TYPE(adsp_ca_manager, slab_bytes, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, slab_align, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, slab_mlocked, int);"
+      "CA_FIELD_TYPE(adsp_ca_manager, h_max, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, speaker_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, has_validity_bus, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, quiesce_timeout_ns, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_manager, failed, int);") "\n"))
+
+  ;; Exact types of the 32 fields that only the generated duplex header declares.
+  (def- duplex-field-types () -> str
+    (s/join-nonempty (list
+      (cat "typedef int32_t (*ca_expected_pull_capture)(void *, uint32_t, const struct adsp_ca_timestamp *, "
+           "float *const *, uint32_t);")
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, capture_pull_errors, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, far_end_underflows, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, send_drops, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, ts_discontinuities, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, valid_frames, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_stats, invalid_frames, uint64_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, gate, struct adsp_gate);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, h_max, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, cap_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, far_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, spk_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, send_chans, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, sample_rate, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, vt, struct adsp_kernel_vtable);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, slab, void *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, max_frames, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, pull_capture, ca_expected_pull_capture);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, pull_user, void *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, far_fifo, struct adsp_spsc_fifo *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, send_fifo, struct adsp_spsc_fifo *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, cap_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, far_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, far_ilv_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, val_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, send_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, send_ilv_buf, float *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, last_sample_time, double);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, last_frames, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, ts_baseline_valid, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, last_frame0_valid, uint32_t);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, stats, struct adsp_shim_stats *);"
+      "CA_FIELD_TYPE(adsp_ca_duplex_ctx, dstats, struct adsp_ca_duplex_stats *);") "\n"))
+
+  ;; All 79 generated fields, for a probe that reads the duplex header and so the core header too.
+  (def all-field-types () -> str (cat (core-field-types) "\n" (duplex-field-types)))
+
+  ;; Every comment the checked-in core header carried, anchored to the declaration it documents, so
+  ;; a comment that survives in the wrong place fails just as a lost one does.
+  (def- core-comments () -> (list str)
+    (list
+      "/* ext/audio_rt/apple/adsp_coreaudio.h -- CoreAudio (iOS RemoteIO & macOS HAL) real-time audio shim\n * (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 2.4, 8.1, 8.5, and 8.6).\n *\n * Separates the pure C11 render callback & lifecycle state machine (adsp_coreaudio_core.c, testable on Linux\n * under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the Apple AudioUnit/AVAudioSession adapter\n * (adsp_coreaudio_host_leaf_s.als, built for macOS 14+ / iOS 17+ / iOS Simulator 17+).\n */\n#ifndef ALIEN_AUDIO_RT_ADSP_COREAUDIO_H"
+      "/* CoreAudio-compatible OSStatus / action-flag / timestamp constants. */\n#define ADSP_CA_OK 0\n"
+      "#define ADSP_CA_ERR_CANNOT_DO (-10863) /* kAudioUnitErr_CannotDoInCurrentContext */"
+      "#define ADSP_CA_ERR_TOO_MANY_FRAMES (-10874) /* kAudioUnitErr_TooManyFramesToProcess */"
+      "#define ADSP_CA_ACTION_OUTPUT_IS_SILENCE (1u << 4) /* kAudioUnitRenderAction_OutputIsSilence */"
+      "#define ADSP_CA_TS_SAMPLE_TIME_VALID (1u << 0) /* kAudioTimeStampSampleTimeValid */"
+      "/* Portable AudioBuffer mirror (matches CoreAudio AudioBuffer layout on arm64/x86_64). */\nstruct adsp_ca_buffer {"
+      "/* Portable AudioBufferList view passed into adsp_ca_render_callback(). */\nstruct adsp_ca_buffer_list {"
+      "/* Portable subset of CoreAudio AudioTimeStamp needed for inferred-glitch tracking (section 2.4). */\nstruct adsp_ca_timestamp {"
+      "/* Optional callback hook for tests (e.g. pausing inside an admitted call or injecting chunk failure). */\ntypedef void (*adsp_ca_test_hook_fn)("
+      "/* Per-stream-run context holding gate + immutable validation metadata + kernel/slab pointers (section 8.6).\n * Every restart allocates a fresh adsp_ca_ctx; the old context stays alive until AudioComponentInstanceDispose\n * returns success (so stale callbacks never touch freed memory or the new slab). */\nstruct adsp_ca_ctx {"
+      "  /* Immutable stream-lifetime validation metadata (written BEFORE adsp_gate_publish_ready). */\n  uint32_t h_max;"
+      "  /* Kernel & slab state (touched ONLY while holding gate ownership bit B). */\n  struct adsp_kernel_vtable vt;"
+      "  /* Preallocated scratch arrays (sized to h_max at context creation; zero allocation on audio thread). */\n  float * zero_in_buf;"
+      "float * zero_in_buf; /* h_max zero floats for unconnected inputs. */"
+      "float * validity_buf; /* h_max floats for capture-validity bus when has_validity_bus != 0. */"
+      "float * extra_out_buf; /* (channels_out - speaker_chans) * h_max disjoint floats for non-speaker outputs. */"
+      "  /* Timestamp continuity baseline (accessed ONLY while holding gate ownership bit B). */\n  double last_sample_time;"
+      "  /* Observable diagnostic of the most recent admitted non-empty call's frame-0 gap marker (0 or 1). */\n  uint32_t last_frame0_gap;"
+      "  /* Relaxed atomic telemetry counters (shared pointer owned by manager or context). */\n  struct adsp_shim_stats * stats;"
+      "  /* Optional test hooks (NULL in production). */\n  adsp_ca_test_hook_fn test_hook;"
+      (cat "/* Platform AudioUnit operations vtable (implemented by adsp_coreaudio_host_leaf_s.als on Apple and mockable in tests). */\n"
+           "struct adsp_ca_platform_ops {")
+      (cat "/* Optional setup replay hook invoked by manager during start/restart AFTER init+prefault and BEFORE gate open. */\n"
+           "typedef int (*adsp_ca_setup_replay_fn)(")
+      (cat "/* CoreAudio stream lifecycle manager enforcing section 8.1 and section 8.6 quiescence & single-old-context cap. */\n"
+           "struct adsp_ca_manager {")
+      "retired_ctx; /* Retained ONLY while stopping/disposing; freed on dispose success. */"
+      "int failed; /* Sticky non-quiescent/failed flag disabling further restarts and slab frees. */"
+      (cat "/* Allocate and initialize one CoreAudio stream-run context (gate starts CLOSED, ready = 0). */\n"
+           "struct adsp_ca_ctx * adsp_ca_ctx_create(")
+      "/* Destroy a quiescent, disposed adsp_ca_ctx. */\nvoid adsp_ca_ctx_destroy("
+      (cat "/* Real-time CoreAudio render callback body (section 8.1 & 8.6; zero alloc, zero locks, zero ObjC).\n"
+           " * `in_opt` may be NULL when there are no external input buffers (zero-filled for inputs if kernel expects them). */\n"
+           "int32_t adsp_ca_render_callback(")
+      "/* Initialize a CoreAudio stream manager with platform ops and admission ceiling H_max. */\nvoid adsp_ca_manager_init("
+      (cat "/* Start (or restart with new rate/kernel) following section 4.2 step 7 and section 8.6 teardown order.\n"
+           " * Returns 0 on success, negative on failure (disables restarts on gate timeout or stop/dispose failure). */\n"
+           "int adsp_ca_manager_start_or_restart(")
+      (cat "/* Quiescently stop, dispose, and tear down the stream manager (leaves slab/ctx leaked only on timeout/error). */\n"
+           "int adsp_ca_manager_stop(")
+      "/* Destroy manager (frees slab only when quiescent and not in sticky failed state). */\nvoid adsp_ca_manager_destroy("
+      (cat "/* Built-in Apple CoreAudio HAL (macOS) / RemoteIO (iOS, .measurement mode) platform ops builder. */\n"
+           "int adsp_ca_apple_ops_init(")
+      "#endif /* ALIEN_AUDIO_RT_ADSP_COREAUDIO_H */"))
+
+  ;; Likewise for the duplex header, whose structs and functions the emitter now documents as well.
+  (def- duplex-comments () -> (list str)
+    (list
+      "/* ext/audio_rt/apple/adsp_coreaudio_duplex.h -- CoreAudio full-duplex capture + render engine\n * (docs/ALIEN-AUDIO-DSP-DESIGN.md section 8.5 & 8.6).\n *\n * Implements the 5-bus voice layout:\n *   Inputs:  [capture (cap_chans), far_end (far_chans), capture_validity (1)]\n *   Outputs: [speaker (spk_chans), send (send_chans)]\n * Pulls capture from RemoteIO / HAL aggregate element 1 on the same render clock, feeds far-end from a\n * preallocated lock-free SPSC FIFO, drains send into a preallocated lock-free SPSC FIFO, tracks mSampleTime\n * continuity + gate GAP markers on the capture-validity bus, and zeroes/marks failed capture pulls.\n */\n#ifndef ALIEN_AUDIO_RT_ADSP_COREAUDIO_DUPLEX_H"
+      (cat "/* Element-1 capture pull callback (wraps AudioUnitRender(unit, flags, ts, 1, frames, cap_list) on Apple). */\n"
+           "typedef int32_t (*adsp_ca_pull_capture_fn)(")
+      "  /* Immutable stream-lifetime metadata (written BEFORE adsp_gate_publish_ready). */\n  uint32_t h_max;"
+      "  /* Kernel & slab (touched ONLY while holding gate ownership bit B). */\n  struct adsp_kernel_vtable vt;"
+      "  /* Element-1 capture puller & preallocated lock-free far-end/send FIFOs. */\n  adsp_ca_pull_capture_fn pull_capture;"
+      (cat "  /* Preallocated planar/interleaved scratch buffers (sized to h_max at init; zero audio-thread alloc). */\n"
+           "  float * cap_buf;")
+      "float * cap_buf; /* cap_chans * h_max planar */"
+      "float * far_buf; /* far_chans * h_max planar */"
+      "float * far_ilv_buf; /* far_chans * h_max interleaved scratch */"
+      "float * val_buf; /* h_max capture-validity floats */"
+      "float * send_buf; /* send_chans * h_max planar */"
+      "float * send_ilv_buf; /* send_chans * h_max interleaved scratch */"
+      (cat "  /* Timestamp baseline & last frame-0 diagnostic (accessed ONLY while holding gate ownership bit B). */\n"
+           "  double last_sample_time;")
+      "#endif /* ALIEN_AUDIO_RT_ADSP_COREAUDIO_DUPLEX_H */"))
+
+  ;; Require every anchored comment in the headers staged in `dir`.
+  (def- check-comments ((dir str)) -> i64 (!io !fs-ro)
+    (let ((core (read-file (sh/path-join dir "adsp_coreaudio.h")))
+          (duplex (read-file (sh/path-join dir "adsp_coreaudio_duplex.h"))))
+      (each (lambda ((x str)) -> bool
+              (progn (need! (s/contains core x) (cat "the generated CoreAudio header lost or moved a contract comment: " x)) t))
+            (core-comments))
+      (each (lambda ((x str)) -> bool
+              (progn (need! (s/contains duplex x) (cat "the generated duplex header lost or moved a contract comment: " x)) t))
+            (duplex-comments))
+      (print (cat "[OK] CoreAudio generated headers keep all " (str (+ (len (core-comments)) (len (duplex-comments))))
+                  " original contract comments verbatim, each at its own declaration"))
+      0))
+
+  ;; Run one copy of the emitter, which needs only the checkout's library.
+  (def- run-emitter ((root str) (src str) (out str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") src out) ""))
+
+  ;; Read one C11 probe from standard input against the headers in `dir`. `platform` says whether
+  ;; the probe sees __APPLE__, rather than leaving that to whichever host runs the suite.
+  (def- c-probe ((root str) (dir str) (cc str) (platform str) (src str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (c-cmd cc (list (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")) platform
+                                 "-fsyntax-only" "-x" "c" "-")) src))
+
+  ;; A probe tail that refuses a header which leaves either assertion helper defined behind it.
+  (def- no-leaked-helpers () -> str
+    (cat "#ifdef ADSP_CA_ABI_ASSERT\n#error \"ADSP_CA_ABI_ASSERT leaked out of a generated CoreAudio header\"\n#endif\n"
+         "#ifdef ADSP_CA_ABI_ALIGNOF\n#error \"ADSP_CA_ABI_ALIGNOF leaked out of a generated CoreAudio header\"\n#endif\n"))
+
+  ;; Each generated header keeps its helpers and its platform prototypes inside their guards. The
+  ;; headers get read one at a time, because the duplex view includes the core view and its own
+  ;; #undef pair would clean up a leak from the core header. A reference to each Apple entry point
+  ;; must then fail on its own without __APPLE__, since one surviving prototype would hide behind
+  ;; the other's error in a combined probe. The same references compile with __APPLE__ defined, so
+  ;; a guard that hides the prototypes everywhere can't pass for a guard that works.
+  (def- check-header-scope ((root str) (dir str) (cc str)) -> i64 (!io !exec)
+    (each (lambda ((h str)) -> bool
+            (let ((r (c-probe root dir cc "-U__APPLE__" (cat "#include \"" h "\"\n" (no-leaked-helpers)))))
+              (progn (need! (fx= (at r 0) 0)
+                            (cat "the generated header " h " doesn't compile alone or leaks an assertion helper:\n" (at r 2)))
+                     t)))
+          (list "apple/adsp_coreaudio.h" "apple/adsp_coreaudio_duplex.h"))
+    (let ((r (c-probe root dir cc "-D__APPLE__=1"
+                      (cat "#include \"apple/adsp_coreaudio.h\"\n"
+                           "void ca_apple_refs(void) { (void)&adsp_ca_apple_ops_init; (void)&adsp_ca_apple_ops_destroy; }\n"))))
+      (need! (fx= (at r 0) 0) (cat "the Apple prototypes aren't declared with __APPLE__:\n" (at r 2))))
+    (each (lambda ((name str)) -> bool
+            (let ((r (c-probe root dir cc "-U__APPLE__"
+                              (cat "#include \"apple/adsp_coreaudio.h\"\nvoid ca_apple_ref(void) { (void)&" name "; }\n"))))
+              (progn (need! (and (not (fx= (at r 0) 0)) (s/contains (at r 2) name))
+                            (cat name " is declared without __APPLE__, so its prototype escaped the guard:\n" (at r 1) (at r 2)))
+                     t)))
+          (list "adsp_ca_apple_ops_init" "adsp_ca_apple_ops_destroy"))
+    (print "[OK] CoreAudio generated headers: assertion helpers don't leak, Apple prototypes appear only with __APPLE__")
+    0)
+
+  ;; Plant one table fault in a copy of the emitter and require the generated header to refuse to
+  ;; compile. The fault changes only what the table claims, never the C layout, so the emitter's own
+  ;; static assertion is the only thing that can notice it. Removing that assertion therefore lets
+  ;; the header compile and fails this check. The anchors avoid the fields other faults move.
+  (def- check-assertion-fault ((root str) (dir str) (cc str) (text str) (row (list str))) -> i64 (!io !fs !exec)
+    (let* ((name (car row)) (mutant (sh/path-join dir (cat name ".aln"))) (out (sh/path-join dir name)))
+      (write-file mutant (plant! (cat "the emitter assertion fault has no unique anchor: " name) text (nth 1 row) (nth 2 row)))
+      (let ((made (run-emitter root mutant out)))
+        (need! (fx= (at made 0) 0) (cat "the faulty emitter didn't run (" name "):\n" (at made 1) (at made 2))))
+      (let ((r (c-probe root out cc "-U__APPLE__" (cat "#include \"" (nth 3 row) "\"\n"))))
+        (need! (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (nth 4 row)))
+               (cat "the generated header accepted a planted table fault (" name "), so its static assertion is missing "
+                    "or doesn't cover it:\n" (at r 1) (at r 2))))))
+
+  ;; A wrong core offset, a wrong duplex offset, an alignment claim on each side of the real one,
+  ;; and a constant whose literal disagrees with its expression. The alignments go both ways (too
+  ;; small for the core context, too large for the duplex one), so neither a dropped alignof clause
+  ;; nor a one-sided comparison can stand in for the equality the emitter owes its readers.
+  (def- assertion-faults () -> (list (list str))
+    (list (list "core-offset" "(248 \"last_frame0_gap\" \"uint32_t\")" "(249 \"last_frame0_gap\" \"uint32_t\")"
+                "adsp_coreaudio.h" "struct adsp_ca_ctx drifted from adsp_coreaudio_abi.aln")
+          (list "duplex-offset" "(296 \"last_frame0_valid\" \"uint32_t\")" "(297 \"last_frame0_valid\" \"uint32_t\")"
+                "adsp_coreaudio_duplex.h" "struct adsp_ca_duplex_ctx drifted from adsp_coreaudio_abi.aln")
+          (list "core-alignment" "(\"adsp_ca_ctx\" 280 8" "(\"adsp_ca_ctx\" 280 4"
+                "adsp_coreaudio.h" "struct adsp_ca_ctx drifted from adsp_coreaudio_abi.aln")
+          (list "duplex-alignment" "(\"adsp_ca_duplex_ctx\" 320 8" "(\"adsp_ca_duplex_ctx\" 320 16"
+                "adsp_coreaudio_duplex.h" "struct adsp_ca_duplex_ctx drifted from adsp_coreaudio_abi.aln")
+          (list "constant" "(\"ADSP_CA_OK\" \"0\" 0)" "(\"ADSP_CA_OK\" \"0\" 1)"
+                "adsp_coreaudio.h" "ADSP_CA_OK drifted from adsp_coreaudio_abi.aln")))
+
+  ;; An option-like argument isn't a directory. The emitter runs inside an empty directory of its
+  ;; own, so a regression that treats --emit as a path shows up there and nowhere else.
+  (def- check-option-arg ((root str) (dir str) (src str) (arg str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" dir
+                                (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") src arg) "")))
+      (need! (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "usage: adsp_coreaudio_abi.aln")
+                  (not (sh/exists-p (sh/path-join dir arg))))
+             (cat "the emitter accepted the option-like argument " arg " or created it:\n" (at r 1) (at r 2)))))
+
+  ;; Paths the emitter can't create or write name themselves. A file where the output directory
+  ;; should be, and a directory where a header should be, fail the same way for every user.
+  (def- check-blocked-paths ((root str) (dir str) (src str)) -> i64 (!io !fs !exec)
+    (let ((afile (sh/path-join dir "a-file")) (blocked (sh/path-join dir "blocked")))
+      (write-file afile "not a directory\n")
+      (let ((r (run-emitter root src afile)))
+        (need! (and (not (fx= (at r 0) 0))
+                    (s/contains (at r 2) (cat "cannot create " (sh/path-join afile "apple"))))
+               (cat "the emitter didn't name the directory it couldn't create:\n" (at r 1) (at r 2))))
+      (need! (sh/mkdir-p (sh/path-join blocked "adsp_coreaudio.h")) "cannot block the generated header's path")
+      (let ((r (run-emitter root src blocked)))
+        (need! (and (not (fx= (at r 0) 0))
+                    (s/contains (at r 2) (cat "cannot write " (sh/path-join blocked "adsp_coreaudio.h"))))
+               (cat "the emitter didn't name the header it couldn't write:\n" (at r 1) (at r 2))))))
+
+  ;; One strict C++17 command against the staged headers, with no C++ standard library in reach
+  ;; and no __APPLE__ from the host.
+  (def- cxx-cmd ((root str) (dir str) (cxx str) (tail (list str))) -> (list str)
+    (append (list cxx "-std=c++17" "-nostdinc++" "-Wall" "-Wextra" "-Werror" "-Wold-style-cast" "-U__APPLE__"
+                  (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))) tail))
+
+  ;; Every entry point the two headers declare on every platform.
+  (def- cxx-caller-names () -> (list str)
+    (list "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_ca_render_callback" "adsp_ca_manager_init"
+          "adsp_ca_manager_start_or_restart" "adsp_ca_manager_stop" "adsp_ca_manager_destroy"
+          "adsp_ca_duplex_ctx_init" "adsp_ca_duplex_ctx_destroy" "adsp_ca_duplex_render_callback"))
+
+  ;; A C++ caller that really calls each of those entry points. Syntax alone can't see which
+  ;; language linkage a header chose, because extern "C++" reads just as cleanly as extern "C".
+  ;; The object this compiles to is where that choice shows up.
+  (def- cxx-caller-src ((includes str)) -> str
+    (cat includes
+         "void ca_generated_header_caller() {\n"
+         "  adsp_ca_ctx_create(nullptr, nullptr, 0, 0, 0, 0, nullptr);\n"
+         "  adsp_ca_ctx_destroy(nullptr);\n"
+         "  adsp_ca_render_callback(nullptr, nullptr, nullptr, 0, nullptr, nullptr);\n"
+         "  adsp_ca_manager_init(nullptr, nullptr, 0, 0, 0, 0);\n"
+         "  adsp_ca_manager_start_or_restart(nullptr, nullptr, 0, nullptr, nullptr);\n"
+         "  adsp_ca_manager_stop(nullptr);\n"
+         "  adsp_ca_manager_destroy(nullptr);\n"
+         (cat "  adsp_ca_duplex_ctx_init(nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, "
+              "nullptr, nullptr, nullptr);\n")
+         "  adsp_ca_duplex_ctx_destroy(nullptr);\n"
+         "  adsp_ca_duplex_render_callback(nullptr, nullptr, nullptr, 0, nullptr);\n"
+         "}\n"))
+
+  ;; The adsp_ca_ symbols in `nm -u` output, sorted. Each line ends with its symbol, and a mangled
+  ;; name still contains adsp_ca_, so mangling can't slip past the filter. Symbols the compiler
+  ;; owes its own toolchain aren't the headers' business and stay out.
+  (def- nm-adsp-symbols ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) (s/sort-strings acc)
+      (let* ((toks (s/split-ws (car lines))) (sym (if (null toks) "" (car (reverse toks)))))
+        (nm-adsp-symbols (cdr lines) (if (s/contains sym "adsp_ca_") (cons sym acc) acc)))))
+
+  ;; Compile the C++ caller and require its undefined adsp_ca_ symbols to be exactly the unmangled
+  ;; C names. An extern "C++" header leaves mangled names here instead, and a dropped prototype
+  ;; doesn't compile at all.
+  (def- check-cxx-linkage ((root str) (dir str) (cxx str) (includes str)) -> i64 (!io !fs-ro !exec)
+    (if-some (nm (sh/which "nm"))
+      (let ((obj (sh/path-join dir "coreaudio-abi-cxx-caller.o")))
+        (let ((r (sh/exec-cmd (cxx-cmd root dir cxx (list "-O0" "-x" "c++" "-c" "-" "-o" obj)) (cxx-caller-src includes))))
+          (need! (fx= (at r 0) 0) (cat "the C++ caller doesn't compile against the generated headers:\n" (at r 1) (at r 2))))
+        (let ((u (sh/exec-cmd (list nm "-u" obj) "")))
+          (need! (and (fx= (at u 0) 0)
+                      (equal (nm-adsp-symbols (s/split-lines (at u 1)) nil) (s/sort-strings (cxx-caller-names))))
+                 (cat "a C++ caller doesn't link against exactly the unmangled CoreAudio C names:\n" (at u 1) (at u 2))))
+        (print (cat "[OK] CoreAudio generated headers: a real C++ caller's nm -u lists exactly the "
+                    (str (len (cxx-caller-names))) " unmangled extern \"C\" names"))
+        0)
+      (progn (print "[SKIP] CoreAudio emitter (C++ caller nm -u): nm not found") 0)))
+
+  ;; The generated views stay plain C headers. A C++17 compiler reads both of them with no C++
+  ;; standard library on its include path, and again inside a caller's own extern "C" block, so a
+  ;; <type_traits> assertion in a public header can't slip through as a field type check. Neither
+  ;; reading may keep an assertion helper, and the caller check then pins the linkage itself.
+  (def- check-cxx ((root str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((includes "#include \"apple/adsp_coreaudio.h\"\n#include \"apple/adsp_coreaudio_duplex.h\"\n"))
+      (if-some (cxx (or (sh/which "g++") (sh/which "clang++")))
+        (progn
+          (each (lambda ((src str)) -> bool
+                  (let ((r (sh/exec-cmd (cxx-cmd root dir cxx (list "-fsyntax-only" "-x" "c++" "-")) src)))
+                    (progn (need! (fx= (at r 0) 0) (cat "the generated headers aren't plain C headers for C++17:\n" (at r 2))) t)))
+                (list (cat includes (no-leaked-helpers))
+                      (cat "extern \"C\" {\n" includes "}\n" (no-leaked-helpers))))
+          (print "[OK] CoreAudio generated headers: C++17 without its standard library, plain and inside extern \"C\"")
+          (check-cxx-linkage root dir cxx includes))
+        (progn (print "[SKIP] CoreAudio emitter (C++17 header probes): g++ and clang++ not found") 0))))
+
+  ;; Check the staged headers' comments, guards and C++ probes, then the emitter itself in a directory of its own.
+  (def check-emitter ((root str) (dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (check-comments dir)
+    (check-header-scope root dir cc)
+    (check-cxx root dir)
+    (let* ((own (sh/path-join dir "abi-checks"))
+           (src (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_abi.aln")))
+      (need! (sh/mkdir-p own) "cannot create the emitter checks' directory")
+      (each (lambda ((arg str)) -> bool (progn (check-option-arg root own src arg) t)) (list "--emit" "-o" "-"))
+      (check-blocked-paths root own src)
+      (let ((text (read-file src)))
+        (each (lambda ((row (list str))) -> bool (progn (check-assertion-fault root own cc text row) t))
+              (assertion-faults)))
+      (print (cat "[OK] CoreAudio emitter: option-like arguments and blocked paths refused by name, "
+                  (str (len (assertion-faults))) " planted table faults caught by its own static assertions"))
+      0))
+)

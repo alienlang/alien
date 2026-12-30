@@ -6,7 +6,7 @@
 (module audio_rt_host_helpers
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
           compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
-          check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
+          check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type stage-coreaudio-headers
           tok-at first-defined-dynsym compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags fmt-f32-line c-callee-args)
 
   (import plugin_shim.host_helpers_probe :as probe)
@@ -115,4 +115,8 @@
 
   ;; Delegate to plugin_shim/host_helpers_build.
   (def c-callee-args ((obj str) (names (list str))) -> (list str) !fs-ro
-    (builder/c-callee-args obj names)))
+    (builder/c-callee-args obj names))
+
+  ;; Delegate to plugin_shim/host_helpers_build.
+  (def stage-coreaudio-headers ((root str) (dir str)) -> bool (!io !exec)
+    (builder/stage-coreaudio-headers root dir)))

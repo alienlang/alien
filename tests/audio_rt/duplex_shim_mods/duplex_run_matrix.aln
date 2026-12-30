@@ -3,7 +3,7 @@
 (module duplex_shim_mods.duplex_run_matrix
   (export run-suite)
 
-  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf emit-aaudio-header compile-sanitizer-main))
+  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf emit-aaudio-header compile-sanitizer-main stage-coreaudio-headers))
   (import audio_rt_pool_helpers :only (pool-by-label all-passed))
   (import duplex_shim_mods.duplex_driver_src :only (write-driver-source))
   (import duplex_shim_mods.duplex_header_checks :only (check-headers))
@@ -31,7 +31,8 @@
   ;; Build the objects all modes share together with the W9 kernel of each mode, then run the host matrix and the checks
   ;; that read those objects. Returns the number of failures.
   (def run-suite ((clang str) (root str) (tmp str) (tgt str) (w9-source str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((driver-src (write-driver-source root tmp))
+    (let* ((staged (stage-coreaudio-headers root tmp))
+           (driver-src (write-driver-source root tmp))
            (san-main (compile-sanitizer-main root tgt (sh/path-join tmp "san_probe_main.o")))
            (san-cc (sanitizer-cc clang))
            (san (if (null san-main) nil (available-sanitizers san-cc tmp (list "asan_ubsan" "tsan"))))
@@ -45,7 +46,7 @@
                          (alien-jobs root tmp tgt (or driver-src "/dev/null"))
                          (list (w9-job root tmp "plain" clang nil))))
            (built (all-passed (pool-by-label "duplex_shim_test compile" jobs nil) jobs))
-           (r-host (if (or (null driver-src) (null san-main) (null aa-leaf) (not aa-header) (not built) (not (check-headers clang root tmp w9-source))) 1
+           (r-host (if (or (not staged) (null driver-src) (null san-main) (null aa-leaf) (not aa-header) (not built) (not (check-headers clang root tmp w9-source))) 1
                      (run-host-matrix clang root tmp (build-interposer clang root tmp (sh/path-join tmp "libadsp_rt_interpose.so")) instrumented)))
            (r-ndk (probe-ndk root tmp))
            (r-cxx (check-cxx17-headers root tmp))

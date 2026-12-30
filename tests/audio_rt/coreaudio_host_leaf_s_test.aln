@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
 ;;; Check the Apple CoreAudio host adapter, which is one Typed Alien-S object without a C file and a small object for each
 ;;; platform. They run against a fake SDK, the policy leaves against their old C predicates, and the declarations against
-;;; adsp_coreaudio.h and <AudioToolbox/AudioToolbox.h>.
+;;; the generated CoreAudio header and <AudioToolbox/AudioToolbox.h>.
 
 (import sh :as sh)
 (import str :as s)
@@ -10,6 +10,7 @@
 (import apple.apple_sdk_stub :only (write-apple-stub))
 (import apple.macho_audit :only (macho-globals))
 (import apple.coreaudio_host_leaf_sdk :only (contract-source source-drift c-callees policy-names sdk-value))
+(import audio_rt_host_helpers :only (stage-coreaudio-headers))
 (import apple.coreaudio_host_leaf_faults :only (fault scenario scenarios policy-faults behavior-faults device-faults contract-faults symbol-faults))
 
 ;; What every step needs: the checkout, a private directory, the C compiler and the host target.
@@ -123,10 +124,11 @@
           (list "x86-64-linux" "aarch64-apple-darwin"))
     (all-killed "symbol" (symbol-faults))))
 
-;; Compile the contract file against the public header, the leaf header in dir and an SDK.
+;; Compile the contract file against the generated header, the leaf header in dir and an SDK. The
+;; leaf header in dir comes first, so a planted one wins over the host copy beside the generated header.
 (def- contract-cmd ((c Suite) (cc (list str)) (dir str) (sdk (list str))) -> (list str)
-  (append cc (append (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir)
-                     (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt/apple") (in-tmp c "src/contract.c"))))))
+  (append cc (append (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir "-I" (suite-tmp c))
+                     (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt") (in-tmp c "src/contract.c"))))))
 
 ;; Mutated SDK aliases must fail the same contract.c, even when SDK prototypes use the aliases too.
 (def- check-sdk-type-faults ((c Suite) (cc (list str)) (fake (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -187,6 +189,7 @@
          (fake (lambda ((osx str)) -> (list str) (list "-D__APPLE__=1" (cat "-DSTUB_OSX=" osx) "-I" (in-tmp c "sdk")))))
     (if (not (equal declarations "")) (error (cat "CoreAudio host declarations: " declarations)))
     (if (not (fx= (write-apple-stub (suite-tmp c)) 0)) (error "cannot write the fake Apple SDK"))
+    (if (not (stage-coreaudio-headers (suite-root c) (suite-tmp c))) (error "cannot generate the CoreAudio headers"))
     ;; Shared stub callers need no platform selection; only the SDK contracts require STUB_OSX. The -Wundef flag and the
     ;; negative checks below pin the defined() platform guards: reverting a guard to a bare #if either warns here or
     ;; declares its subtype with no platform selected, and either failure fails this suite.

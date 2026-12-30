@@ -2,7 +2,7 @@
 
 (module plugin_shim.host_helpers_build
   (export compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
-          compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args)
+          compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args stage-coreaudio-headers)
   (import sh :as sh)
   (import str :as s)
   (import plugin_shim.host_helpers_probe :only (host-alien-target))
@@ -77,6 +77,15 @@
             (list "adsp_s_sh_aa_validate_cb:3:gpr:0" "adsp_s_sh_interleave:4:gpr:0"
                   "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_aa_stop_step:3:gpr:0"
                   "adsp_s_sh_aa_wait_rem:4:gpr:0" "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
+
+  ;; Generate the CoreAudio C views into `dir` with the production emitter, so the C shells find
+  ;; "adsp_coreaudio.h" there and drivers find apple/adsp_coreaudio_duplex.h under it. The emitter
+  ;; holds the ABI tables, and nothing it writes is checked in.
+  (def stage-coreaudio-headers ((root str) (dir str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_abi.aln") dir) "")))
+      (or (fx= (at r 0) 0)
+          (progn (print-err (cat "[FAIL] generate the CoreAudio headers:\n" (at r 1) (at r 2))) nil))))
 
   ;; The shared 14-name shim ABI allowlist for the AAudio duplex leaves, imported by compiler and audit steps alike.
   (def aa-duplex-allow () -> str

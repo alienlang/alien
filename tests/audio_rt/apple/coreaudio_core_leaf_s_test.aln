@@ -5,8 +5,9 @@
 (import str :as s)
 (import apple.core_leaf_suite)
 (import apple.core_leaf_suite :as cs)
+(import apple.coreaudio_abi_checks :only (core-field-types))
 (import apple.macho_audit :as ma)
-(import audio_rt_host_helpers :only (ca-core-leaf-flags))
+(import audio_rt_host_helpers :only (ca-core-leaf-flags stage-coreaudio-headers))
 (import bridges.leaf_suite_helpers :only (minos all-p map-l bad))
 (import bridges.core_header_pins :only (record-pins kernel-pins))
 (import bridges.core_driver_boundary :only (stray-writes))
@@ -26,7 +27,7 @@
   (list "adsp_shim_stats_init" "adsp_ca_ctx_create" "adsp_ca_ctx_destroy" "adsp_ca_render_callback"
         "adsp_ca_manager_init" "adsp_ca_manager_start_or_restart" "adsp_ca_manager_stop" "adsp_ca_manager_destroy"))
 
-;; Every offset, constant and signature the adapter driver relies on, as facts about adsp_coreaudio.h.
+;; Every offset, constant and signature the adapter driver relies on, as facts about the generated CoreAudio header.
 (def- header-pins () -> (list (list str))
   (cons
     (list "ADSP_CA_ERR_PARAM = (-50)" "ADSP_CA_ERR_CANNOT_DO = (-10863)" "ADSP_CA_ERR_TOO_MANY_FRAMES = (-10874)"
@@ -246,10 +247,64 @@
            (or (equal why "") (bad (cat "[FAIL] CoreAudio core Apple Mach-O audit: " why))))
          (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
 
+;; The generated core header beside one target's core leaf header: the exact type of every generated
+;; field, then every size and offset the leaf publishes, including the operator table it flattens into
+;; the manager and the two fields the shell never asserted. The shell can't serve as this probe,
+;; because it includes <stdlib.h> and so won't read freestanding for another target.
+(def- header-contract-src () -> str
+  (s/join-nonempty (list
+    "#include \"adsp_coreaudio.h\""
+    "#include <adsp_coreaudio_core_leaf_s.h>"
+    (core-field-types)
+    "#define CA_SIZED(T) ADSP_SIZED(ca_##T, adsp_ca_##T)"
+    "#define CA_SAME(T, f) ADSP_SAME(ca_##T, adsp_ca_##T, f)"
+    "#define CA_OP(f) ADSP_OFFSET(ca_manager, ops.f, adsp_ca_manager_OFF_##f)"
+    "_Static_assert(ADSP_LEAF_LAYOUT && CA_SIZED(buffer) && CA_SAME(buffer, num_channels) &&"
+    "  CA_SAME(buffer, data_byte_size) && CA_SAME(buffer, data) && CA_SIZED(buffer_list) &&"
+    "  CA_SAME(buffer_list, num_buffers) && CA_SAME(buffer_list, buffers) && CA_SIZED(timestamp) &&"
+    "  CA_SAME(timestamp, sample_time) && CA_SAME(timestamp, flags), \"CoreAudio callback record mismatch\");"
+    "_Static_assert(CA_SIZED(ctx) && CA_SAME(ctx, gate) && CA_SAME(ctx, h_max) && CA_SAME(ctx, speaker_chans) &&"
+    "  CA_SAME(ctx, input_chans) && CA_SAME(ctx, output_chans) && CA_SAME(ctx, has_validity_bus) &&"
+    "  CA_SAME(ctx, sample_rate) && CA_SAME(ctx, vt) && CA_SAME(ctx, slab) && CA_SAME(ctx, max_frames) &&"
+    "  CA_SAME(ctx, zero_in_buf) && CA_SAME(ctx, validity_buf) && CA_SAME(ctx, extra_out_buf) &&"
+    "  CA_SAME(ctx, extra_out_chans) && CA_SAME(ctx, last_sample_time) && CA_SAME(ctx, last_frames) &&"
+    "  CA_SAME(ctx, ts_baseline_valid) && CA_SAME(ctx, last_frame0_gap) && CA_SAME(ctx, stats) &&"
+    "  CA_SAME(ctx, test_hook) && CA_SAME(ctx, test_hook_user), \"CoreAudio context record mismatch\");"
+    "_Static_assert(CA_SIZED(manager) && CA_OP(user) && CA_OP(create_and_start) && CA_OP(stop_unit) &&"
+    "  CA_OP(dispose_unit) && CA_SAME(manager, prod_gate) && CA_SAME(manager, stats) &&"
+    "  CA_SAME(manager, active_ctx) && CA_SAME(manager, active_unit) && CA_SAME(manager, retired_ctx) &&"
+    "  CA_SAME(manager, slab) && CA_SAME(manager, slab_bytes) && CA_SAME(manager, slab_align) &&"
+    "  CA_SAME(manager, slab_mlocked) && CA_SAME(manager, h_max) && CA_SAME(manager, speaker_chans) &&"
+    "  CA_SAME(manager, has_validity_bus) && CA_SAME(manager, quiesce_timeout_ns) && CA_SAME(manager, failed),"
+    "  \"CoreAudio manager record mismatch\");"
+    "_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_CA_OK == 0 && ADSP_CA_ERR_PARAM == -50 &&"
+    "  ADSP_CA_ERR_CANNOT_DO == -10863 && ADSP_CA_ERR_TOO_MANY_FRAMES == -10874 && ADSP_CA_MAX_CHANS == 32u &&"
+    "  ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16u && ADSP_CA_TS_SAMPLE_TIME_VALID == 1u &&"
+    "  ADSP_CA_HOOK_AFTER_ADMIT == 1u && ADSP_CA_HOOK_BEFORE_EXIT == 2u && ADSP_CA_HOOK_AFTER_REJECT == 3u,"
+    "  \"CoreAudio constant mismatch\");") "\n"))
+
+;; Generate the leaf header for `tgt` in a directory of its own, so that header wins over the host one,
+;; then compile the C shell against it with the host compiler. That compares the leaf's macros and the
+;; shared shim's with the host's layout, and no more. The header contract follows as its own check,
+;; which Clang reads for `clang-tgt` when Clang is there.
+(def- check-leaf-layout ((c cs/Core) (tgt str) (clang-tgt str)) -> bool (!exec !io !fs)
+  (let ((dir (core-path c (cat "abi-" tgt))))
+    (and (sh/mkdir-p dir)
+         (compile-checked (core-root c) tgt (core-src c (core-leaf-file c)) (sh/path-join dir "leaf.o")
+                          (core-leaf-flags c)
+                          (append (minos tgt) (list "--emit-header" (sh/path-join dir "adsp_coreaudio_core_leaf_s.h"))))
+         (run-ok (append (list (core-cc c) (cat "-I" dir)) (core-flags c)
+                         (list "-Werror" "-c" (core-src c ".c") "-o" (sh/path-join dir "shell.o"))))
+         (check-header-contract c dir (header-contract-src) clang-tgt))))
+
 ;; Build the host dependencies, then run parity, the adapter and the mutants.
 (def- host-tests ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
   (let ((leaf (core-obj c (core-target c))) (shell (core-obj c "core")))
-    (and (build-core c) (audit-dso c leaf) (run-harness c "parity" shell leaf nil)
+    (and (stage-coreaudio-headers (core-root c) (core-dir c)) (build-core c)
+         (check-leaf-layout c "aarch64-apple-darwin" "arm64-apple-macos14")
+         (check-leaf-layout c "x86-64-linux" "x86_64-linux-gnu")
+         (progn (print "[OK] CoreAudio generated header matches the core leaf headers for aarch64-apple-darwin and x86-64-linux, every field type included") t)
+         (audit-dso c leaf) (run-harness c "parity" shell leaf nil)
          (run-harness c "adapter" shell leaf nil) (run-invalid-lists c nil) (guards-trap? c leaf)
          (kill-leaf c (leaf-mutations))
          (kill-leaf-by c (reading-mutations)

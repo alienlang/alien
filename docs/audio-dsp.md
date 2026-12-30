@@ -382,6 +382,9 @@ macOS object. For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64
 ```bash
 out=build/coreaudio-duplex
 mkdir -p "$out"
+# The CoreAudio ABI tables are Alien data. This writes adsp_coreaudio.h and
+# adsp_coreaudio_duplex.h into "$out" and "$out/apple"; nothing generated is checked in.
+build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_coreaudio_abi.aln "$out"
 ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_val_fill:3:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
@@ -391,6 +394,10 @@ build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir 
   --file ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als \
   --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o"
 ```
+
+Compile the CoreAudio core shell and any C caller with `-I<out> -Iext/audio_rt`. The generated views include the gate and FIFO
+headers as `"native/..."`, so they don't depend on where a build staged them, and each view asserts every
+constant, struct size, alignment and field offset from the tables.
 
 `--hidden` matters. Without it the generated header drops the hidden-visibility pragma, and a shared plugin
 grows PLT entries for leaves that should stay private. The shims include the generated headers with angle
@@ -510,12 +517,18 @@ timings are development measurements of a test tool.
   Blocks of one to four frames are slower too, and so are short partial fades of three to seven frames
   inside eight to sixteen. They add 10 to 46 ns, which comes to as much as 5x for one frame across eight
   channels.
-- **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)** provides a HAL / RemoteIO render shim and a
-  full-duplex capture and render engine (`adsp_coreaudio_duplex.h`) that pulls element 1 capture on the
+- **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*`)** provides a HAL / RemoteIO render shim and a
+  full-duplex capture and render engine that pulls element 1 capture on the
   render clock, checks `mSampleTime` continuity, and drives the capture-validity bus into `W9`.
-  The duplex engine has no C file.
+  No CoreAudio header is checked in: [`adsp_coreaudio_abi.aln`](../ext/audio_rt/apple/adsp_coreaudio_abi.aln) holds the
+  constants, layouts and prototypes as structured tables and generates both C views into a build directory,
+  with a compile-time assertion for every value. The suites' contract probes also pin the exact C type of
+  every generated field, which size and offset alone can't do, and they check the views against the macros
+  generated from the Typed Alien-S leaves. Each suite uses leaf headers generated for `aarch64-apple-darwin`
+  and for `x86-64-linux`, and Clang reads the headers for the shipped targets when it's available. The
+  duplex engine has no C file.
   [`adsp_coreaudio_duplex_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als) exports the three
-  functions of that header with default visibility. It owns setup, allocation, gate entry and exit, admission, silencing,
+  functions of the generated duplex header with default visibility. It owns setup, allocation, gate entry and exit, admission, silencing,
   bus assembly, and the capture and kernel calls, and it calls the FIFO leaf and `adsp_gate.c` for the rest. Link its
   object alongside the shared leaves, with `--emit-leaf-sigs` on the shim leaf. The channel tables are on the callback's
   stack, so a callback allocates nothing. `ADSP_USE_RT_INTERPOSE` doesn't reach the engine, because a leaf can't
@@ -537,7 +550,7 @@ timings are development measurements of a test tool.
 
   For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with `--minos 17.0`. Link both
   objects with the CoreAudio core and AudioToolbox. The adapter exports `adsp_ca_apple_ops_init` and
-  `adsp_ca_apple_ops_destroy` with default visibility, as `adsp_coreaudio.h` declares them.
+  `adsp_ca_apple_ops_destroy` with default visibility, as the generated CoreAudio header declares them.
   The host validates readback before starting the unit. The restart manager checks the returned
   status, sample rate and maximum slice after `create_and_start` and before opening the gate.
 
@@ -557,7 +570,8 @@ timings are development measurements of a test tool.
     --out-obj <out>/adsp_coreaudio_core_leaf_s.o --emit-header <out>/adsp_coreaudio_core_leaf_s.h
   ```
 
-  Replace the target and drop `--minos` for Linux. Add the generated header's directory to the C include path,
+  Replace the target and drop `--minos` for Linux. Generate the CoreAudio views into the same directory,
+  add it and `ext/audio_rt` to the C include path,
   and link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
   and no BSS. Its callback leaves allocate nothing. The shell makes three leaf calls per callback, one more
   before each kernel call and a last one that ends the loop. With a kernel that does nothing, a callback of 64

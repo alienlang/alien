@@ -72,6 +72,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   scope around the callback itself. With a trivial kernel, a 64-frame callback takes about 371 ns instead of 325 ns on
   x86-64. The suite verifies all five targets, compares every layout and
   prototype with the C headers, and drives the public functions with 21 new planted faults.
+- **The CoreAudio headers aren't checked in anymore:** [`adsp_coreaudio_abi.aln`](../ext/audio_rt/apple/adsp_coreaudio_abi.aln)
+  now generates the headers that used to be checked in as `ext/audio_rt/apple/adsp_coreaudio.h` and
+  `ext/audio_rt/apple/adsp_coreaudio_duplex.h`, from its constant, record and prototype tables.
+  The declarations, layouts and contract comments are the same as before.
+  Builds generate both views into their own output directory and compile callers with `-I<out> -Iext/audio_rt`.
+  That second flag isn't optional, because the views include the gate and FIFO headers as `native/...` rather than
+  by a path relative to wherever they were staged. [The audio guide](audio-dsp.md) shows the commands.
+  Anyone whose overlay still carries checked-in copies of the two headers should delete them, because a stale
+  copy on the include path can't follow the tables.
 - **The AAudio shim ships no checked-in public header:** [`emit_adsp_aaudio_h.aln`](../ext/audio_rt/android/emit_adsp_aaudio_h.aln)
   now writes `adsp_aaudio.h` from its constant, record and prototype tables. C11 and C++ see the same declarations,
   macros and layouts as before. An embedder generates it to `<out>/android/adsp_aaudio.h`, adds `-I<out> -I<out>/android`

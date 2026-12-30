@@ -28,7 +28,7 @@
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
 (import apple.auv3_lifecycle_abi :only (check-auv3-matrix))
-(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root))
+(import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root stage-coreaudio-headers))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
@@ -316,10 +316,11 @@
           (t (clang-field (cdr ls) field)))))
 
 ;; Check the driver offsets and the generated duplex ABI pins for one arm64 target. The C headers
-;; need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved.
+;; need only freestanding <stdint.h> and <stddef.h>, so no SDK is involved. Both shim headers are the
+;; generated ones in `dir`, named by path so the leaf headers beside them stay out of the check.
 (def- shim-layout-fault ((root str) (dir str) (clang str) (target str)) -> str !exec
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-std=c11" "-ffreestanding" "-nostdlibinc" "-Wall" "-Wextra" "-Werror"
-                              (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "apple/adsp_coreaudio.h"
+                              (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" (sh/path-join dir "apple/adsp_coreaudio.h")
                               "-include" (sh/path-join dir "android/adsp_aaudio_duplex.h") "-Xclang" "-fdump-record-layouts-complete"
                               "-fsyntax-only" "-x" "c" "/dev/null") "")))
     (if (not (fx= (at r 0) 0)) (at r 2)
@@ -618,7 +619,8 @@
 (def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((w3 (kw2/w3-synth64 t))
          (ks (list (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) w3 (kw2/w6-comp-lim t)))
-         (errs (total (list (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root dir))))
+         (staged (if (stage-coreaudio-headers root dir) 0 1))
+         (errs (total (list staged (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root dir))))
          (w3-sz (match (ea/emit-a64-parts w3)
                   ((res/Ok pts) (find-sym-size (ea/a64parts-syms pts) "adsp_w3_synth64_process"))
                   ((res/Err _) 0))))

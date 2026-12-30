@@ -2,7 +2,7 @@
 
 (module native_leaf_s_mods.cxx_coff
   (export run-cxx-header-check run-coff-switch-check)
-  (import audio_rt_host_helpers :only (emit-aaudio-header find-tool))
+  (import audio_rt_host_helpers :only (emit-aaudio-header find-tool stage-coreaudio-headers))
   (import audio_rt_pool_helpers :only (SubJob))
   (import native_leaf_s_mods.checked_jobs :only (checked-jobs))
   (import sh :as sh)
@@ -22,9 +22,10 @@
 
   ;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
   ;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
-  ;; The two generated AAudio headers are included individually, like the checked-in headers.
+  ;; The two generated AAudio headers and the generated CoreAudio duplex header are included
+  ;; individually, like the checked-in headers. They're staged in directories of their own, so the leaf headers stay out.
   (def run-cxx-header-check ((root str) (wd str)) -> i64 (!io !exec !actors !try)
-    (let* ((inc (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" wd)))
+    (let* ((inc (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "public")) (cat "-I" (sh/path-join wd "coreaudio"))))
            (headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                           "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
                           "android/adsp_aaudio.h" "android/adsp_aaudio_duplex.h"))
@@ -34,7 +35,8 @@
       (if (and (null g) (null c))
         (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1)
         (progn
-          (or (emit-aaudio-header root wd) (error "AAudio headers were not generated"))
+          (or (emit-aaudio-header root (sh/path-join wd "public")) (error "AAudio headers were not generated"))
+          (or (stage-coreaudio-headers root (sh/path-join wd "coreaudio")) (error "the CoreAudio headers were not generated"))
           (checked-jobs (append (if g (append (cxx-specs g (list "-Wold-style-cast") inc headers)
                                               (cxx-specs g (list "-Wold-style-cast" "-DADSP_USE_RT_INTERPOSE") inc hooks)) nil)
                                 (if c (append (cxx-specs c (list "-Wold-style-cast" "-Wpedantic") inc headers)

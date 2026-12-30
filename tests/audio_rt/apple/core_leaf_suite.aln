@@ -2,7 +2,7 @@
 ;;; CoreAudio and AAudio core leaf suites share (not a suite itself).
 
 (module apple.core_leaf_suite
-  (export run-ok skip compile-checked compile-checked-verify audit-elf audit-elf-imports audit-elf-public audit-dso build-core link-harness run-harness guards-trap?
+  (export run-ok skip check-header-contract compile-checked compile-checked-verify audit-elf audit-elf-imports audit-elf-public audit-dso build-core link-harness run-harness guards-trap?
           kill-leaf kill-leaf-by kill-shell run-suite run-suite-leaf Core core-root core-dir core-target core-cc core-path core-obj core-src core-flags
           core-leaf-file core-leaf-flags core-verify-flags)
   (import sh :as sh)
@@ -156,6 +156,25 @@
   (def core-flags ((c Core)) -> (list str)
     (let ((rt (sh/path-join (core-root c) "ext/audio_rt")))
       (list "-std=c11" "-O2" "-Wall" "-Wextra" (cat "-I" rt) (cat "-I" (sh/path-join rt (core-folder c))) (cat "-I" (core-dir c)))))
+
+  ;; Read one freestanding C11 header contract from standard input, first with the host compiler and
+  ;; then, separately, with Clang for `clang-tgt`. `dir` comes first on the include path, so a leaf
+  ;; header generated for one target wins over the host copy. The host run alone isn't a cross-target
+  ;; check, however many leaf headers it reads, so a missing Clang skips that half by name instead of
+  ;; letting a summary claim a target nobody compiled for.
+  (def check-header-contract ((c Core) (dir str) (src str) (clang-tgt str)) -> bool (!exec !io)
+    (let ((probe (lambda ((cc (list str))) -> bool
+                   (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffreestanding"
+                                                          (cat "-I" dir) (cat "-I" (core-dir c))
+                                                          (cat "-I" (sh/path-join (core-root c) "ext/audio_rt"))
+                                                          "-fsyntax-only" "-x" "c" "-")) (cat src "\n"))))
+                     (or (fx= (at r 0) 0)
+                         (bad (cat "[FAIL] " (core-name c) " header contract (" (s/join-nonempty cc " ") "):\n" (at r 2))))))))
+      (and (probe (list (core-cc c)))
+           (if-some (clang (find-tool "clang"))
+             (and (probe (list clang (cat "--target=" clang-tgt)))
+                  (progn (print (cat "[OK] " (core-name c) " header contract: Clang checked " clang-tgt)) t))
+             (skip (cat (core-name c) " core leaf (cross-target header contract for " clang-tgt "): clang not found"))))))
 
   ;; Build both Alien drivers with their guards, the leaves the shell calls, and the real shell and gate C. The
   ;; adapter links the production shell, never a copy, until a mutant replaces it on purpose.

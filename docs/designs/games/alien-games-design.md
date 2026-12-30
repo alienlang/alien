@@ -84,7 +84,7 @@ Unified light/dark SVG brand assets (`docs/assets/alien-games-*.svg`) + 4 playab
 ## 7. Thin Frozen Hosts, CSP Profiles & Platform Integration
 
 - **Web host (`ext/game/web/`, zero deps):** `game_{host,render_gl,render_2d,audio,mutator,mutator_worker}.mjs`; `commit_seq`-keyed audio dispatch via [`lib/audio_rt/voice_alloc.aln`](../../../lib/audio_rt/voice_alloc.aln); 3 strict CSP profiles (static showcase `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`, loopback dev, opt-in Ed25519 remote; zero `innerHTML`/`eval`).
-- **AlienOS & native mobile hosts (W5):** One-way TC1 Desktop Shell adapter (`alien_games_app.aln`); `ffi_native.aln` serve-loop linked into iOS SwiftPM+Metal+CoreAudio ([`ext/audio_rt/apple/`](../../../ext/audio_rt/apple/adsp_coreaudio.h)) and Android JNI+GLES3+AAudio/Oboe ([`ext/audio_rt/android/`](../../../ext/audio_rt/android/emit_adsp_aaudio_h.aln), 16 KiB `PT_LOAD`).
+- **AlienOS & native mobile hosts (W5):** One-way TC1 Desktop Shell adapter (`alien_games_app.aln`); `ffi_native.aln` serve-loop linked into iOS SwiftPM+Metal+CoreAudio ([`ext/audio_rt/apple/`](../../../ext/audio_rt/apple/adsp_coreaudio_abi.aln)) and Android JNI+GLES3+AAudio/Oboe ([`ext/audio_rt/android/`](../../../ext/audio_rt/android/emit_adsp_aaudio_h.aln), 16 KiB `PT_LOAD`).
 
 ---
 

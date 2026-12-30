@@ -3,7 +3,7 @@
 (module duplex_shim_mods.duplex_probes
   (export probe-ndk check-callback-relocs check-cxx17-headers)
 
-  (import audio_rt_host_helpers :only (find-tool))
+  (import audio_rt_host_helpers :only (emit-aaudio-header find-tool stage-coreaudio-headers))
   (import duplex_shim_mods.duplex_header_checks :only (duplex-headers))
   (import sh :as sh)
   (import str :as s)
@@ -57,12 +57,17 @@
                       (progn (print "[SKIP] duplex_shim_test (memcpy@PLT check): objdump not found") 0)))))
       r-plt))
 
-  ;; C++17 portability check for the FIFO and duplex headers, including the generated public AAudio headers.
+  ;; C++17 portability check for the FIFO and duplex headers, including the generated public AAudio
+  ;; and CoreAudio headers. It sees those headers in directories of their own, but not the leaf headers in `tmp`.
   (def check-cxx17-headers ((root str) (tmp str)) -> i64 (!io !exec)
     (if-some (cxx (find-tool "clang++"))
-      (let ((cr (sh/exec-cmd
+      (let* ((_aa-staged (or (emit-aaudio-header root (sh/path-join tmp "public"))
+                             (error "the AAudio headers were not generated")))
+             (_staged (or (stage-coreaudio-headers root (sh/path-join tmp "coreaudio"))
+                          (error "the CoreAudio headers were not generated")))
+             (cr (sh/exec-cmd
                   (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                (cat "-I" tmp))
+                                (cat "-I" tmp "/public") (cat "-I" tmp "/coreaudio"))
                           (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
         (if (fx= (at cr 0) 0)
           (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)

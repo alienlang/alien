@@ -1,0 +1,338 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; ext/audio_rt/apple/adsp_coreaudio_abi.aln -- the CoreAudio C ABI as structured Alien tables, and the
+;;; emitter of the two C views that the core C shell and C callers compile against.
+;;;
+;;; Run it with one output directory, for example:
+;;;   build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_coreaudio_abi.aln <out>
+;;; It writes adsp_coreaudio.h and adsp_coreaudio_duplex.h both in <out> and in <out>/apple, and nothing
+;;; generated is checked in. The flat copies serve the shells' own #include "adsp_coreaudio.h" from the
+;;; include path, and the apple/ copies serve drivers that spell -include apple/adsp_coreaudio_duplex.h;
+;;; the include guards make the two placements one header when a build reaches both. Builds also need
+;;; ext/audio_rt on the include path, because the views include "native/adsp_gate.h" (and the duplex
+;;; view "native/adsp_fifo.h") by that name rather than by a path relative to wherever they were staged.
+;;;
+;;; The tables below are the source of truth, in the shape of examples/alien_os/unified_x64/kabi_*.aln:
+;;; a constant row carries its C expression and an independent literal value, a struct row its size,
+;;; alignment and one (offset name type) row per field, and a prototype its result, name and typed
+;;; parameters. The renderer turns every size, alignment, offset and constant value into a compile-time
+;;; assertion next to the declaration, so a table edit that disagrees with the C compiler fails the
+;;; build. The suites add what these assertions can't say. Their contract probes pin the exact C type
+;;; of every generated field, because a double and a uint64_t share a size and an offset, and they
+;;; check the views against the macros generated from the Typed Alien-S leaves. Each suite uses leaf
+;;; headers generated for aarch64-apple-darwin and for x86-64-linux. Compiling those with the host
+;;; compiler isn't a cross-target check, so the suites also read the headers with Clang for the
+;;; shipped targets when Clang is there, and they say so when it isn't.
+;;;
+;;; The shapes, exactly:
+;;;   constant  (name "C expression" value "note"), where the note may be ""
+;;;   field     (offset name type "note"), where a function pointer's type is ("fn" result (parameter ...)),
+;;;             the note may be "", and a ("note" "text") row is a comment above the fields after it
+;;;   struct    (name size alignment "documentation" field ...)
+;;;   prototype (result name "documentation" (parameter ...)), and a typedef swaps name and result
+;;;   parameter (type name)
+
+(import sh :as sh)
+
+;; Concatenate (f row) over `rows` in order.
+(def- (each-row a) ((f (fn (a) str)) (rows (list a)) (acc (list str))) -> str
+  (if (null rows) (bytes-concat (reverse acc)) (each-row f (cdr rows) (cons (f (car rows)) acc))))
+
+;; One compile-time assertion. The header defines the macro for whichever language reads it, because
+;; C11 spells it _Static_assert and C++17 static_assert, and undefines it again at the end.
+(def- pin ((condition str) (what str)) -> str
+  (cat "ADSP_CA_ABI_ASSERT((" condition "), \"" what " drifted from adsp_coreaudio_abi.aln\");\n"))
+
+;; `#define NAME expression` per constant row, with the row's literal value asserted against it.
+(def- consts ((rows (list (list any)))) -> str
+  (each-row (lambda ((r (list any))) -> str
+              (cat "#define " (str (car r)) " " (str (nth 1 r))
+                   (if (or (null (cdr (cdr (cdr r)))) (equal (str (nth 3 r)) "")) "" (cat " /* " (str (nth 3 r)) " */")) "\n"
+                   (pin (cat (str (car r)) " == " (str (nth 2 r))) (str (car r)))))
+            rows nil))
+
+;; One parameter, or "void" for a prototype that takes none.
+(def- params ((rows (list (list any))) (acc (list str))) -> str
+  (cond ((null rows) (if (null acc) "void" (string-join (reverse acc) ", ")))
+        (t (params (cdr rows) (cons (cat (str (car (car rows))) " " (str (nth 1 (car rows)))) acc)))))
+
+;; A declaration of `name` with type `ty`. A plain type is its C spelling, and a ("fn" result params)
+;; list is a function pointer, whose name goes inside the parentheses.
+(def- decl ((ty any) (name str)) -> str
+  (if (pairp ty)
+    (cat (str (nth 1 ty)) " (*" name ")(" (params (nth 2 ty) nil) ")")
+    (cat (str ty) " " name)))
+
+;; The size, alignment and offset assertion of one struct row.
+(def- struct-pin ((row (list any))) -> str
+  (let ((tag (str (car row))))
+    (pin (cat "sizeof(struct " tag ") == " (str (nth 1 row)) " && ADSP_CA_ABI_ALIGNOF(struct " tag ") == " (str (nth 2 row))
+              (each-row (lambda ((f (list any))) -> str
+                          (if (equal (str (car f)) "note") ""
+                            (cat " && offsetof(struct " tag ", " (str (nth 1 f)) ") == " (str (car f)))))
+                        (cdr (cdr (cdr (cdr row)))) nil))
+         (cat "struct " tag))))
+
+;; Definitions of the struct rows, each with its documentation and its pin.
+(def- structs ((rows (list (list any)))) -> str
+  (each-row (lambda ((row (list any))) -> str
+              (cat "\n/* " (str (nth 3 row)) " */\nstruct " (str (car row)) " {\n"
+                   (each-row (lambda ((f (list any))) -> str
+                               (if (equal (str (car f)) "note") (cat "\n  /* " (str (nth 1 f)) " */\n")
+                                 (cat "  " (decl (nth 2 f) (str (nth 1 f))) ";"
+                                      (if (or (null (cdr (cdr (cdr f)))) (equal (str (nth 3 f)) "")) ""
+                                        (cat " /* " (str (nth 3 f)) " */")) "\n")))
+                             (cdr (cdr (cdr (cdr row)))) nil)
+                   "};\n" (struct-pin row)))
+            rows nil))
+
+;; One function-pointer typedef row.
+(def- fn-typedef ((row (list any))) -> str
+  (cat "\n/* " (str (nth 2 row)) " */\ntypedef " (decl (list "fn" (nth 1 row) (nth 3 row)) (str (car row))) ";\n"))
+
+;; Prototypes, each with its documentation.
+(def- protos ((rows (list (list any)))) -> str
+  (each-row (lambda ((r (list any))) -> str
+              (cat "\n/* " (str (nth 2 r)) " */\n" (str (car r)) " " (str (nth 1 r)) "(" (params (nth 3 r) nil) ");\n"))
+            rows nil))
+
+;; Forward declarations of the struct tags in `tags`.
+(def- forwards ((tags (list str))) -> str
+  (each-row (lambda ((tag str)) -> str (cat "struct " tag ";\n")) tags nil))
+
+;; An include-guarded header: its includes, then the parts inside the C linkage block. The assertion
+;; macros live only for the parts, so no build keeps them.
+(def- header ((banner str) (guard str) (includes (list str)) (parts (list str))) -> str
+  (cat "/* Generated by ext/audio_rt/apple/adsp_coreaudio_abi.aln from its ABI tables; do not edit. */\n" banner
+       "#ifndef " guard "\n#define " guard "\n\n"
+       (each-row (lambda ((i str)) -> str (cat "#include " i "\n")) includes nil)
+       "\n#ifdef __cplusplus\n"
+       "#define ADSP_CA_ABI_ASSERT(condition, message) static_assert(condition, message)\n"
+       "#define ADSP_CA_ABI_ALIGNOF(type) alignof(type)\n"
+       "extern \"C\" {\n#else\n"
+       "#define ADSP_CA_ABI_ASSERT(condition, message) _Static_assert(condition, message)\n"
+       "#define ADSP_CA_ABI_ALIGNOF(type) _Alignof(type)\n"
+       "#endif\n"
+       (bytes-concat parts)
+       "\n#undef ADSP_CA_ABI_ASSERT\n#undef ADSP_CA_ABI_ALIGNOF\n"
+       "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))
+
+;; CoreAudio-compatible OSStatus, action-flag and timestamp constants, and the channel ceiling.
+;; -10863 is kAudioUnitErr_CannotDoInCurrentContext, -10874 kAudioUnitErr_TooManyFramesToProcess,
+;; bit 4 kAudioUnitRenderAction_OutputIsSilence and bit 0 kAudioTimeStampSampleTimeValid.
+(def- core-consts () -> (list (list any))
+  '(("ADSP_CA_OK" "0" 0)
+    ("ADSP_CA_ERR_PARAM" "(-50)" -50)
+    ("ADSP_CA_ERR_CANNOT_DO" "(-10863)" -10863 "kAudioUnitErr_CannotDoInCurrentContext")
+    ("ADSP_CA_ERR_TOO_MANY_FRAMES" "(-10874)" -10874 "kAudioUnitErr_TooManyFramesToProcess")
+    ("ADSP_CA_ACTION_OUTPUT_IS_SILENCE" "(1u << 4)" 16 "kAudioUnitRenderAction_OutputIsSilence")
+    ("ADSP_CA_TS_SAMPLE_TIME_VALID" "(1u << 0)" 1 "kAudioTimeStampSampleTimeValid")
+    ("ADSP_CA_MAX_CHANS" "32u" 32)))
+
+;; The stages at which a test hook runs.
+(def- hook-consts () -> (list (list any))
+  '(("ADSP_CA_HOOK_AFTER_ADMIT" "1u" 1) ("ADSP_CA_HOOK_BEFORE_EXIT" "2u" 2)
+    ("ADSP_CA_HOOK_AFTER_REJECT" "3u" 3)))
+
+;; The buffer descriptors and timestamp that a render callback receives. The buffer matches the
+;; CoreAudio AudioBuffer layout on arm64 and x86_64, and the timestamp is the subset of AudioTimeStamp
+;; that inferred-glitch tracking needs (section 2.4 of the audio design).
+(def- callback-structs () -> (list (list any))
+  '(("adsp_ca_buffer" 16 8 "Portable AudioBuffer mirror (matches CoreAudio AudioBuffer layout on arm64/x86_64)."
+     (0 "num_channels" "uint32_t") (4 "data_byte_size" "uint32_t") (8 "data" "void *"))
+    ("adsp_ca_buffer_list" 16 8 "Portable AudioBufferList view passed into adsp_ca_render_callback()."
+     (0 "num_buffers" "uint32_t") (8 "buffers" "struct adsp_ca_buffer *"))
+    ("adsp_ca_timestamp" 16 8 "Portable subset of CoreAudio AudioTimeStamp needed for inferred-glitch tracking (section 2.4)."
+     (0 "sample_time" "double") (8 "flags" "uint32_t"))))
+
+;; One stream run. Every restart allocates a fresh context, and the old one stays alive until the unit
+;; is disposed of, so a stale callback never touches freed memory or the new slab. The stream-lifetime
+;; metadata is written before the gate is published ready, the kernel, slab and timestamp baseline are
+;; touched only while holding the gate's ownership bit, and the scratch buffers are sized to h_max when
+;; the context is created, so the audio thread allocates nothing. last_frame0_gap is the observable
+;; diagnostic of the most recent admitted non-empty call's frame-0 gap marker, stats is a shared
+;; pointer that the manager or the context owns, and the test hook is null in production.
+(def- ctx-struct () -> (list (list any))
+  '(("adsp_ca_ctx" 280 8 "Per-stream-run context holding gate + immutable validation metadata + kernel/slab pointers (section 8.6).\n * Every restart allocates a fresh adsp_ca_ctx; the old context stays alive until AudioComponentInstanceDispose\n * returns success (so stale callbacks never touch freed memory or the new slab)."
+     (0 "gate" "struct adsp_gate")
+     ("note" "Immutable stream-lifetime validation metadata (written BEFORE adsp_gate_publish_ready).")
+     (12 "h_max" "uint32_t") (16 "speaker_chans" "uint32_t") (20 "input_chans" "uint32_t")
+     (24 "output_chans" "uint32_t") (28 "has_validity_bus" "uint32_t") (32 "sample_rate" "uint32_t")
+     ("note" "Kernel & slab state (touched ONLY while holding gate ownership bit B).")
+     (40 "vt" "struct adsp_kernel_vtable") (184 "slab" "void *") (192 "max_frames" "uint32_t")
+     ("note" "Preallocated scratch arrays (sized to h_max at context creation; zero allocation on audio thread).")
+     (200 "zero_in_buf" "float *" "h_max zero floats for unconnected inputs.")
+     (208 "validity_buf" "float *" "h_max floats for capture-validity bus when has_validity_bus != 0.")
+     (216 "extra_out_buf" "float *" "(channels_out - speaker_chans) * h_max disjoint floats for non-speaker outputs.")
+     (224 "extra_out_chans" "uint32_t")
+     ("note" "Timestamp continuity baseline (accessed ONLY while holding gate ownership bit B).")
+     (232 "last_sample_time" "double") (240 "last_frames" "uint32_t") (244 "ts_baseline_valid" "uint32_t")
+     ("note" "Observable diagnostic of the most recent admitted non-empty call's frame-0 gap marker (0 or 1).")
+     (248 "last_frame0_gap" "uint32_t")
+     ("note" "Relaxed atomic telemetry counters (shared pointer owned by manager or context).")
+     (256 "stats" "struct adsp_shim_stats *")
+     ("note" "Optional test hooks (NULL in production).")
+     (264 "test_hook" "adsp_ca_test_hook_fn") (272 "test_hook_user" "void *"))))
+
+;; The platform operations, which adsp_coreaudio_host_leaf_s.als implements on Apple and tests mock.
+(def- ops-struct () -> (list (list any))
+  '(("adsp_ca_platform_ops" 32 8 "Platform AudioUnit operations vtable (implemented by adsp_coreaudio_host_leaf_s.als on Apple and mockable in tests)."
+     (0 "user" "void *")
+     (8 "create_and_start" ("fn" "int" (("void *" "user") ("struct adsp_ca_ctx *" "ctx") ("uint32_t" "sample_rate")
+                                        ("uint32_t" "h_max") ("uint32_t *" "out_eff_rate")
+                                        ("uint32_t *" "out_eff_max_slice") ("void **" "out_unit_handle"))))
+     (16 "stop_unit" ("fn" "int" (("void *" "user") ("void *" "unit_handle"))))
+     (24 "dispose_unit" ("fn" "int" (("void *" "user") ("void *" "unit_handle")))))))
+
+;; The lifecycle manager, which owns the platform ops, the producer gate, the telemetry and the slab
+;; across restarts. It keeps at most one retired context, and only while that context stops and is
+;; disposed of. Once a step fails, the sticky failed flag disables further restarts and slab frees,
+;; because a unit that wouldn't quiesce may still be holding both.
+(def- manager-struct () -> (list (list any))
+  '(("adsp_ca_manager" 208 8 "CoreAudio stream lifecycle manager enforcing section 8.1 and section 8.6 quiescence & single-old-context cap."
+     (0 "ops" "struct adsp_ca_platform_ops") (32 "prod_gate" "struct adsp_producer_gate")
+     (40 "stats" "struct adsp_shim_stats") (136 "active_ctx" "struct adsp_ca_ctx *")
+     (144 "active_unit" "void *") (152 "retired_ctx" "struct adsp_ca_ctx *" "Retained ONLY while stopping/disposing; freed on dispose success.") (160 "slab" "void *")
+     (168 "slab_bytes" "uint32_t") (172 "slab_align" "uint32_t") (176 "slab_mlocked" "int")
+     (180 "h_max" "uint32_t") (184 "speaker_chans" "uint32_t") (188 "has_validity_bus" "uint32_t")
+     (192 "quiesce_timeout_ns" "uint64_t") (200 "failed" "int" "Sticky non-quiescent/failed flag disabling further restarts and slab frees."))))
+
+;; The core shell's entry points.
+(def- core-protos () -> (list (list any))
+  '(("struct adsp_ca_ctx *" "adsp_ca_ctx_create"
+     "Allocate and initialize one CoreAudio stream-run context (gate starts CLOSED, ready = 0)."
+     (("const struct adsp_kernel_vtable *" "vt") ("void *" "slab") ("uint32_t" "sample_rate")
+      ("uint32_t" "h_max") ("uint32_t" "speaker_chans") ("uint32_t" "has_validity_bus")
+      ("struct adsp_shim_stats *" "stats")))
+    ("void" "adsp_ca_ctx_destroy" "Destroy a quiescent, disposed adsp_ca_ctx."
+     (("struct adsp_ca_ctx *" "ctx")))
+    ("int32_t" "adsp_ca_render_callback"
+     "Real-time CoreAudio render callback body (section 8.1 & 8.6; zero alloc, zero locks, zero ObjC).\n * `in_opt` may be NULL when there are no external input buffers (zero-filled for inputs if kernel expects them)."
+     (("struct adsp_ca_ctx *" "ctx") ("uint32_t *" "action_flags")
+      ("const struct adsp_ca_timestamp *" "ts") ("uint32_t" "frames")
+      ("const struct adsp_ca_buffer_list *" "in_opt") ("struct adsp_ca_buffer_list *" "io_data")))
+    ("void" "adsp_ca_manager_init" "Initialize a CoreAudio stream manager with platform ops and admission ceiling H_max."
+     (("struct adsp_ca_manager *" "mgr") ("const struct adsp_ca_platform_ops *" "ops")
+      ("uint32_t" "h_max") ("uint32_t" "speaker_chans") ("uint32_t" "has_validity_bus")
+      ("uint64_t" "quiesce_timeout_ns")))
+    ("int" "adsp_ca_manager_start_or_restart"
+     "Start (or restart with new rate/kernel) following section 4.2 step 7 and section 8.6 teardown order.\n * Returns 0 on success, negative on failure (disables restarts on gate timeout or stop/dispose failure)."
+     (("struct adsp_ca_manager *" "mgr") ("const struct adsp_kernel_vtable *" "vt")
+      ("uint32_t" "sample_rate") ("adsp_ca_setup_replay_fn" "replay") ("void *" "replay_user")))
+    ("int" "adsp_ca_manager_stop" "Quiescently stop, dispose, and tear down the stream manager (leaves slab/ctx leaked only on timeout/error)."
+     (("struct adsp_ca_manager *" "mgr")))
+    ("void" "adsp_ca_manager_destroy" "Destroy manager (frees slab only when quiescent and not in sticky failed state)."
+     (("struct adsp_ca_manager *" "mgr")))))
+
+;; The Apple host adapter's exports, which only an Apple build declares.
+(def- apple-protos () -> (list (list any))
+  '(("int" "adsp_ca_apple_ops_init"
+     "Built-in Apple CoreAudio HAL (macOS) / RemoteIO (iOS, .measurement mode) platform ops builder."
+     (("struct adsp_ca_platform_ops *" "out_ops") ("void **" "out_host_state") ("int" "use_manual_render")))
+    ("void" "adsp_ca_apple_ops_destroy" "Destroy the host state that the ops builder allocated."
+     (("void *" "host_state")))))
+
+;; The core view: it separates the render callback and lifecycle state machine of
+;; adsp_coreaudio_core.c, which Linux tests under the sanitizers, from the AudioUnit adapter in
+;; adsp_coreaudio_host_leaf_s.als.
+(def- core-header () -> str
+  (header
+    "/* ext/audio_rt/apple/adsp_coreaudio.h -- CoreAudio (iOS RemoteIO & macOS HAL) real-time audio shim\n * (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 2.4, 8.1, 8.5, and 8.6).\n *\n * Separates the pure C11 render callback & lifecycle state machine (adsp_coreaudio_core.c, testable on Linux\n * under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the Apple AudioUnit/AVAudioSession adapter\n * (adsp_coreaudio_host_leaf_s.als, built for macOS 14+ / iOS 17+ / iOS Simulator 17+).\n */\n"
+    "ALIEN_AUDIO_RT_ADSP_COREAUDIO_H"
+    (list "<stddef.h>" "<stdint.h>" "\"native/adsp_gate.h\"")
+    (list "\n/* CoreAudio-compatible OSStatus / action-flag / timestamp constants. */\n" (consts (core-consts)) (structs (callback-structs))
+          (cat "\n" (forwards (list "adsp_ca_ctx")))
+          (fn-typedef '("adsp_ca_test_hook_fn" "void"
+                        "Optional callback hook for tests (e.g. pausing inside an admitted call or injecting chunk failure)."
+                        (("struct adsp_ca_ctx *" "ctx") ("void *" "user") ("uint32_t" "stage"))))
+          (consts (hook-consts)) (structs (ctx-struct)) (structs (ops-struct))
+          (fn-typedef '("adsp_ca_setup_replay_fn" "int"
+                        "Optional setup replay hook invoked by manager during start/restart AFTER init+prefault and BEFORE gate open."
+                        (("void *" "user") ("const struct adsp_kernel_vtable *" "vt") ("void *" "slab")
+                         ("uint32_t" "sample_rate"))))
+          (structs (manager-struct)) (protos (core-protos))
+          (cat "\n#ifdef __APPLE__" (protos (apple-protos)) "\n#endif\n"))))
+
+;; The duplex counters and one duplex stream run. The scratch buffers are sized to h_max at init, so
+;; the audio thread allocates nothing: capture, far-end and send in planar form, interleaved scratch
+;; for the two FIFOs, and the capture-validity bus between them.
+(def- duplex-structs () -> (list (list any))
+  '(("adsp_ca_duplex_stats" 48 8 "Counters that only the duplex path keeps."
+     (0 "capture_pull_errors" "uint64_t") (8 "far_end_underflows" "uint64_t") (16 "send_drops" "uint64_t")
+     (24 "ts_discontinuities" "uint64_t") (32 "valid_frames" "uint64_t") (40 "invalid_frames" "uint64_t"))
+    ("adsp_ca_duplex_ctx" 320 8 "One full-duplex stream run."
+     (0 "gate" "struct adsp_gate")
+     ("note" "Immutable stream-lifetime metadata (written BEFORE adsp_gate_publish_ready).")
+     (12 "h_max" "uint32_t") (16 "cap_chans" "uint32_t") (20 "far_chans" "uint32_t")
+     (24 "spk_chans" "uint32_t") (28 "send_chans" "uint32_t") (32 "sample_rate" "uint32_t")
+     ("note" "Kernel & slab (touched ONLY while holding gate ownership bit B).")
+     (40 "vt" "struct adsp_kernel_vtable") (184 "slab" "void *") (192 "max_frames" "uint32_t")
+     ("note" "Element-1 capture puller & preallocated lock-free far-end/send FIFOs.")
+     (200 "pull_capture" "adsp_ca_pull_capture_fn") (208 "pull_user" "void *")
+     (216 "far_fifo" "struct adsp_spsc_fifo *") (224 "send_fifo" "struct adsp_spsc_fifo *")
+     ("note" "Preallocated planar/interleaved scratch buffers (sized to h_max at init; zero audio-thread alloc).")
+     (232 "cap_buf" "float *" "cap_chans * h_max planar") (240 "far_buf" "float *" "far_chans * h_max planar")
+     (248 "far_ilv_buf" "float *" "far_chans * h_max interleaved scratch")
+     (256 "val_buf" "float *" "h_max capture-validity floats") (264 "send_buf" "float *" "send_chans * h_max planar")
+     (272 "send_ilv_buf" "float *" "send_chans * h_max interleaved scratch")
+     ("note" "Timestamp baseline & last frame-0 diagnostic (accessed ONLY while holding gate ownership bit B).")
+     (280 "last_sample_time" "double") (288 "last_frames" "uint32_t") (292 "ts_baseline_valid" "uint32_t")
+     (296 "last_frame0_valid" "uint32_t") (304 "stats" "struct adsp_shim_stats *")
+     (312 "dstats" "struct adsp_ca_duplex_stats *"))))
+
+;; The duplex engine's public functions.
+(def- duplex-protos () -> (list (list any))
+  '(("int" "adsp_ca_duplex_ctx_init"
+     "Check a duplex stream against its kernel and FIFOs, then allocate its scratch."
+     (("struct adsp_ca_duplex_ctx *" "ctx") ("const struct adsp_kernel_vtable *" "vt") ("void *" "slab")
+      ("uint32_t" "sample_rate") ("uint32_t" "h_max") ("uint32_t" "cap_chans") ("uint32_t" "far_chans")
+      ("uint32_t" "spk_chans") ("uint32_t" "send_chans") ("adsp_ca_pull_capture_fn" "pull_capture")
+      ("void *" "pull_user") ("struct adsp_spsc_fifo *" "far_fifo") ("struct adsp_spsc_fifo *" "send_fifo")
+      ("struct adsp_shim_stats *" "stats") ("struct adsp_ca_duplex_stats *" "dstats")))
+    ("void" "adsp_ca_duplex_ctx_destroy" "Free the scratch and clear the context."
+     (("struct adsp_ca_duplex_ctx *" "ctx")))
+    ("int32_t" "adsp_ca_duplex_render_callback"
+     "Pull capture on the render clock, run the kernel, and drain the send bus."
+     (("struct adsp_ca_duplex_ctx *" "ctx") ("uint32_t *" "io_action_flags")
+      ("const struct adsp_ca_timestamp *" "ts") ("uint32_t" "num_frames")
+      ("struct adsp_ca_buffer_list *" "io_data")))))
+
+;; The duplex view. It drives the five-bus voice layout: capture, far-end and capture-validity in,
+;; speaker and send out, with the far-end and send buses on preallocated lock-free FIFOs.
+(def- duplex-header () -> str
+  (header
+    "/* ext/audio_rt/apple/adsp_coreaudio_duplex.h -- CoreAudio full-duplex capture + render engine\n * (docs/ALIEN-AUDIO-DSP-DESIGN.md section 8.5 & 8.6).\n *\n * Implements the 5-bus voice layout:\n *   Inputs:  [capture (cap_chans), far_end (far_chans), capture_validity (1)]\n *   Outputs: [speaker (spk_chans), send (send_chans)]\n * Pulls capture from RemoteIO / HAL aggregate element 1 on the same render clock, feeds far-end from a\n * preallocated lock-free SPSC FIFO, drains send into a preallocated lock-free SPSC FIFO, tracks mSampleTime\n * continuity + gate GAP markers on the capture-validity bus, and zeroes/marks failed capture pulls.\n */\n"
+    "ALIEN_AUDIO_RT_ADSP_COREAUDIO_DUPLEX_H"
+    (list "<stddef.h>" "<stdint.h>" "\"native/adsp_fifo.h\"" "\"native/adsp_gate.h\"" "\"adsp_coreaudio.h\"")
+    (list (fn-typedef '("adsp_ca_pull_capture_fn" "int32_t"
+                        "Element-1 capture pull callback (wraps AudioUnitRender(unit, flags, ts, 1, frames, cap_list) on Apple)."
+                        (("void *" "user") ("uint32_t" "num_frames")
+                         ("const struct adsp_ca_timestamp *" "ts") ("float *const *" "cap_planar")
+                         ("uint32_t" "cap_chans"))))
+          (structs (duplex-structs)) (protos (duplex-protos)))))
+
+;; Write one generated header, naming its path when the write fails.
+(def- write-one ((path str) (text str)) -> bool (!io !fs !try)
+  (let ((r (xa-try (lambda () -> bool (write-file path text)))))
+    (or (eq (at r 0) 'ok)
+        (progn (print-err (cat "adsp_coreaudio_abi.aln: cannot write " path ": " (str (at r 1)))) nil))))
+
+;; Write both views into `dir` and into `dir`/apple. Returns false when a directory can't be made
+;; or a write fails, and the caller or write-one names the path.
+(def- stage ((dir str)) -> bool (!io !fs !try)
+  (let ((apple (sh/path-join dir "apple")) (core (core-header)) (duplex (duplex-header)))
+    (and (or (sh/mkdir-p apple)
+             (progn (print-err (cat "adsp_coreaudio_abi.aln: cannot create " apple)) nil))
+         (write-one (sh/path-join dir "adsp_coreaudio.h") core)
+         (write-one (sh/path-join apple "adsp_coreaudio.h") core)
+         (write-one (sh/path-join dir "adsp_coreaudio_duplex.h") duplex)
+         (write-one (sh/path-join apple "adsp_coreaudio_duplex.h") duplex))))
+
+;; One output directory, and nothing else. An empty or option-like argument isn't a directory, so
+;; the emitter refuses it before it touches the filesystem. A caller that really wants a directory
+;; whose name starts with a dash can spell it with a path in front, such as ./-out.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((or (not (= (len args) 1)) (equal (car args) "") (= (byte (car args) 0) 45))
+           (print-err "usage: adsp_coreaudio_abi.aln <output-directory>") 2)
+          ((stage (car args)) 0)
+          (t 1))))

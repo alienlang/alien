@@ -25,11 +25,9 @@ ext/audio_rt/apple/adsp_auv3.m
 ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln
 ext/audio_rt/apple/adsp_auv3_render_c.c
 ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln
-ext/audio_rt/apple/adsp_coreaudio.h
 ext/audio_rt/apple/adsp_coreaudio_core.c
 ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln
 ext/audio_rt/apple/adsp_coreaudio_duplex.c
-ext/audio_rt/apple/adsp_coreaudio_duplex.h
 ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln
 ext/audio_rt/clap/adsp_clap_adapter.c
 ext/audio_rt/clap/adsp_clap_adapter.h

@@ -1,11 +1,13 @@
 ;;; tests/audio_rt/apple/coreaudio_duplex_contract.aln -- compile-time contract between the CoreAudio duplex leaf and the
-;;; public C headers. One compiler reads adsp_coreaudio_duplex.h beside the headers generated from the leaf and the shared
-;;; shim, so every record size, field offset, constant and prototype that the leaf assumes has to be the one C has.
+;;; generated C headers. One compiler reads the generated duplex view beside the headers from the leaf and the shared
+;;; shim, so every record size, field offset, field type, constant and prototype that the leaf assumes has to be the
+;;; one C has. The duplex view includes the core view, so the field types cover both generated headers.
 
 (module apple.coreaudio_duplex_contract
   (export check-contract)
   (import sh :as sh)
   (import str :as s)
+  (import apple.coreaudio_abi_checks :only (all-field-types))
   (import bridges.leaf_suite_helpers :only (c-cmd need! plant!))
 
   ;; Init takes its callback, FIFOs and counter records as plain addresses in the leaf, so its generated prototype gets
@@ -17,6 +19,7 @@
       "#include \"adsp_coreaudio_duplex_leaf_s.h\""
       "#undef adsp_ca_duplex_ctx_init"
       "#include \"adsp_shim_leaf_s.h\""
+      (all-field-types)
       "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__"
       "#error \"adsp_coreaudio_duplex requires a little-endian target\""
       "#endif"
@@ -86,8 +89,10 @@
     (if (null targets) 0
       (progn (check-one (list clang (cat "--target=" (car targets))) root dir) (check-targets clang root dir (cdr targets)))))
 
-  ;; Check the host compiler, a planted wrong constant that it must refuse, and then the five shipped targets.
-  ;; `dir` holds both generated headers.
+  ;; Check the host compiler and a planted wrong offset that it must refuse. Clang then checks the
+  ;; five shipped targets for real, because the host compiler reading a cross-target leaf header
+  ;; only compares the leaf's macros with the host's layout. Without Clang that part skips, and
+  ;; nothing here claims it ran. `dir` holds the generated CoreAudio views and both leaf headers.
   (def check-contract ((cc str) (root str) (dir str)) -> i64 (!io !fs-ro !exec)
     (check-one (list cc) root dir)
     (let ((r (agrees? (list cc) root dir
@@ -97,7 +102,7 @@
       (progn
         (check-targets clang root dir (list "x86_64-linux-gnu" "aarch64-linux-gnu" "arm64-apple-macos14" "arm64-apple-ios17"
                                             "arm64-apple-ios17-simulator"))
-        (print "[OK] CoreAudio duplex headers: every size, offset, constant and prototype agrees on five targets"))
+        (print "[OK] CoreAudio duplex headers: Clang checked every size, offset, field type, constant and prototype on five targets"))
       (print "[SKIP] coreaudio_duplex_leaf_s_test (cross-target header contract): clang not found"))
     0)
 )
