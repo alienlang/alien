@@ -1,0 +1,1121 @@
+;;; Full conformance suite for lib/checked_data_mods/tsv_checked.aln.
+;;; Pure --caps none --strict-types: grammar, flags, budgets, PG escapes, UTF-8,
+;;; metadata, both streaming iterators, cuts, unescape/emit round trips, caller
+;;; contracts, short vectors, forged slots, extremes, 5000-row stress and the
+;;; zero-GC reuse probe. No effects or imports beyond the production codec.
+(import tsv_checked :as t)
+
+;; Numeric failures identify the exact assertion for every production mutant.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Boolean assertions do not allocate on the success path.
+(def- yes! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+;; Exact string equality for wire oracles.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (yes! name (equal got want)))
+;; Copy string bytes into an affine buffer.
+(def- bytes-loop ((s str) (p i64) (o !u8-vec)) -> !u8-vec
+  (if (>= p (len s)) o (bytes-loop s (fx+ p 1) (u8-vec-set o p (byte s p)))))
+;; Convert a string oracle to wire bytes.
+(def- bytes ((s str)) -> u8-vec (bytes-loop s 0 (u8-vec-make (len s) 0)))
+;; Freeze a wire span only in the allocating test shell.
+(def- text-loop ((v &u8-vec) (p i64) (e i64) (o !strbuf)) -> str
+  (if (>= p e) (strbuf-to-str o) (text-loop v (fx+ p 1) e (strbuf-push-byte! o (u8-vec-ref v p)))))
+;; Exact wire span text, including embedded control bytes.
+(def- text ((v &u8-vec) (p i64) (e i64)) -> str (text-loop v p e (strbuf-new (fx- e p))))
+;; Fill an affine u8 buffer with one byte.
+(def- fill-u8 ((o !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (>= i n) o (fill-u8 (u8-vec-set o i b) (fx+ i 1) n b)))
+;; Fill an affine i64 buffer with one integer.
+(def- fill-i64 ((o !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+  (if (>= i n) o (fill-i64 (i64-vec-set o i v) (fx+ i 1) n v)))
+;; Copy n bytes from src[soff..) into dst[doff..).
+(def- clone-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (>= i n) dst
+    (clone-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+;; Wrap v with plen 0xFF leading and slen 0xFE trailing sentinel bytes.
+(def- wrap-vec ((v &u8-vec) (plen i64) (slen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         (total (fx+ plen (fx+ n slen)))
+         ((b0 !u8-vec) (fill-u8 (u8-vec-make total 254) 0 plen 255))
+         ((b1 !u8-vec) (clone-loop v 0 b0 plen 0 n)))
+    b1))
+;; Wrap string s with sentinels.
+(def- wrap-str ((s str) (plen i64) (slen i64)) -> u8-vec
+  (wrap-vec (bytes s) plen slen))
+;; Fresh copy of v with byte idx replaced by b.
+(def- vec-set-copy ((v &u8-vec) (idx i64) (b i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n)))
+    (u8-vec-set out idx b)))
+;; Fresh u8-vec of string s with byte idx replaced by b.
+(def- str-set-b ((s str) (idx i64) (b i64)) -> u8-vec
+  (vec-set-copy (bytes s) idx b))
+;; Small fixed vectors.
+(def- u8-1 ((b0 i64)) -> u8-vec (u8-vec-make 1 b0))
+(def- u8-2 ((b0 i64) (b1 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 2 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0)))
+    (u8-vec-set v1 1 b1)))
+(def- u8-3 ((b0 i64) (b1 i64) (b2 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 3 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1)))
+    (u8-vec-set v2 2 b2)))
+(def- u8-4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 4 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2)))
+    (u8-vec-set v3 3 b3)))
+;; True iff every byte in v[lo..hi) equals b.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond ((>= lo hi) t) ((= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b)) (t nil)))
+;; Every u8 byte of dst[0..n) must still be the 170 canary.
+(def- canary! ((name str) (v &u8-vec) (n i64)) -> i64
+  (yes! name (all-byte? v 0 n 170)))
+;; Every i64 slot of m[0..n) must equal want.
+(def- slots! ((name str) (m &i64-vec) (p i64) (e i64) (want i64)) -> i64
+  (if (>= p e) 0
+    (progn (eq! name (i64-vec-ref m p) want) (slots! name m (fx+ p 1) e want))))
+;; Generous-budget numeric validation returning rc.
+(def- vrc ((v &u8-vec) (f i64)) -> i64
+  (t/tsv-validate v 0 (u8-vec-len v) 1000000 100000 100000 f))
+;; Generous validation returning metadata slot s.
+(def- vslot ((v &u8-vec) (slot i64) (f i64)) -> i64
+  (let (((m !i64-vec) (t/tsv-validate-into v 0 (u8-vec-len v)
+                         1000000 100000 100000 f (t/tsv-meta-new))))
+    (t/tsv-meta-get m slot)))
+;; String fixture with generous budgets.
+(def- sok ((s str) (f i64)) -> i64 (vrc (bytes s) f))
+(def- soff ((s str) (f i64)) -> i64 (vslot (bytes s) 1 f))
+
+;; 1. Flags, constants and every diagnostic string.
+(def test-flags-and-diagnostics () -> i64
+  (progn
+    (eq! "flag-crlf" (t/FLAG-ALLOW-CRLF) 1)
+    (eq! "flag-nul" (t/FLAG-ALLOW-NUL) 2)
+    (eq! "flag-strict" (t/FLAG-STRICT-COLUMNS) 4)
+    (eq! "flag-pg" (t/FLAG-PG-ESCAPES) 8)
+    (eq! "flag-raw" (t/FLAG-ALLOW-RAW) 16)
+    (eq! "meta-len" (t/tsv-meta-len) 10)
+    (str! "msg-0" (t/tsv-err-msg 0) "ok")
+    (str! "msg--1" (t/tsv-err-msg -1) "bad caller arguments")
+    (str! "msg--2" (t/tsv-err-msg -2) "max-len budget exceeded")
+    (str! "msg--3" (t/tsv-err-msg -3) "invalid UTF-8")
+    (str! "msg--4" (t/tsv-err-msg -4) "NUL forbidden")
+    (str! "msg--5" (t/tsv-err-msg -5) "bad line ending")
+    (str! "msg--6" (t/tsv-err-msg -6) "column count mismatch")
+    (str! "msg--7" (t/tsv-err-msg -7) "max-rows budget exceeded")
+    (str! "msg--8" (t/tsv-err-msg -8) "max-cols budget exceeded")
+    (str! "msg--9" (t/tsv-err-msg -9) "bad PostgreSQL escape")
+    (str! "msg--10" (t/tsv-err-msg -10) "emitter wire error")
+    (str! "msg--11" (t/tsv-err-msg -11) "unknown tsv_checked error")
+    (str! "msg-42" (t/tsv-err-msg 42) "unknown tsv_checked error")
+    0))
+
+;; 2. Core grammar: empty, cells, tabs, newlines, blanks and metadata.
+(def test-basic-grammar () -> i64
+  (let* ((v (bytes "a\tb\nc\td\n"))
+         ((m !i64-vec) (t/tsv-validate-into v 0 8 100 100 100 0 (t/tsv-meta-new))))
+    (progn
+      (eq! "empty-rc" (sok "" 0) 0)
+      (eq! "empty-rows" (vslot (bytes "") 2 0) 0)
+      (eq! "empty-first" (vslot (bytes "") 3 0) 0)
+      (eq! "empty-trail" (vslot (bytes "") 9 0) 0)
+      (eq! "blank-rc" (sok "\n" 0) 0)
+      (eq! "blank-rows" (vslot (bytes "\n") 2 0) 1)
+      (eq! "blank-first" (vslot (bytes "\n") 3 0) 1)
+      (eq! "blank-total" (vslot (bytes "\n") 5 0) 1)
+      (eq! "blank-trail" (vslot (bytes "\n") 9 0) 1)
+      (eq! "blank-pg-rows" (vslot (bytes "\n") 2 8) 1)
+      (eq! "blank2-rows" (vslot (bytes "\n\n") 2 0) 2)
+      (eq! "blank2-total" (vslot (bytes "\n\n") 5 0) 2)
+      (eq! "cell-rc" (sok "a" 0) 0)
+      (eq! "cell-rows" (vslot (bytes "a") 2 0) 1)
+      (eq! "cell-first" (vslot (bytes "a") 3 0) 1)
+      (eq! "cell-total" (vslot (bytes "a") 5 0) 1)
+      (eq! "cell-trail" (vslot (bytes "a") 9 0) 0)
+      (eq! "cell-nl-rows" (vslot (bytes "a\n") 2 0) 1)
+      (eq! "cell-nl-trail" (vslot (bytes "a\n") 9 0) 1)
+      (eq! "trail-tab-cols" (vslot (bytes "a\t") 3 0) 2)
+      (eq! "trail-tab-total" (vslot (bytes "a\t") 5 0) 2)
+      (eq! "only-tab-cols" (vslot (bytes "\t") 3 0) 2)
+      (eq! "rc" (t/tsv-meta-rc m) 0)
+      (eq! "off" (t/tsv-meta-err-off m) 8)
+      (eq! "rows" (t/tsv-meta-get m 2) 2)
+      (eq! "first" (t/tsv-meta-get m 3) 2)
+      (eq! "seen" (t/tsv-meta-get m 4) 2)
+      (eq! "total" (t/tsv-meta-get m 5) 4)
+      (eq! "nulls" (t/tsv-meta-get m 6) 0)
+      (eq! "escs" (t/tsv-meta-get m 7) 0)
+      (eq! "crlf" (t/tsv-meta-get m 8) 0)
+      (eq! "trail" (t/tsv-meta-get m 9) 1)
+      (yes! "valid?" (t/tsv-valid? v 0 8 100 100 100 0))
+      (yes! "invalid?" (not (t/tsv-valid? (bytes "a\rb") 0 4 100 100 100 0)))
+      (eq! "empty-mid" (vslot (bytes "a\n\nb\n") 2 0) 3)
+      (eq! "empty-mid-total" (vslot (bytes "a\n\nb\n") 5 0) 3)
+      (eq! "empty-mid-first" (vslot (bytes "a\n\nb\n") 3 0) 1)
+      (eq! "lead-blank" (vslot (bytes "\na\n") 2 0) 2)
+      (eq! "empty-xyz" (vslot (bytes "x\n\ny\n") 2 0) 3)
+      (eq! "empty-xyz-total" (vslot (bytes "x\n\ny\n") 5 0) 3)
+      (eq! "empty-check" (sok "x\n\ny\n" 0) 0)
+      0)))
+
+;; 3. Line endings: LF default, CRLF behind flag, bare CR refused everywhere.
+(def test-line-endings () -> i64
+  (progn
+    (eq! "lf" (sok "a\nb\n" 0) 0)
+    (eq! "crlf-noflag" (sok "a\r\nb\r\n" 0) -5)
+    (eq! "crlf-noflag-off" (soff "a\r\nb\r\n" 0) 1)
+    (eq! "crlf-flag" (sok "a\r\nb\r\n" 1) 0)
+    (eq! "crlf-meta" (vslot (bytes "a\r\nb\r\n") 8 1) 1)
+    (eq! "crlf-trail" (vslot (bytes "a\r\nb\r\n") 9 1) 1)
+    (eq! "crlf-mixed" (sok "a\nb\r\n" 1) 0)
+    (eq! "crlf-mixed-crlf" (vslot (bytes "a\nb\r\n") 8 1) 1)
+    (eq! "bare-cr" (sok "a\rb\n" 0) -5)
+    (eq! "bare-cr-off" (soff "a\rb\n" 0) 1)
+    (eq! "cr-eof" (sok "a\r" 0) -5)
+    (eq! "cr-eof-off" (soff "a\r" 0) 1)
+    (eq! "cr-only" (sok "\r" 0) -5)
+    (eq! "cr-tab" (sok "a\r\tb" 0) -5)
+    (eq! "crlf-flag-cr" (sok "a\rb\r\n" 1) -5)
+    (eq! "crlf-flag-cr-off" (soff "a\rb\r\n" 1) 1)
+    (eq! "cr-in-field-pg" (sok "a\rb" 8) -5)
+    (eq! "no-trailing" (vslot (bytes "a\nb") 9 0) 0)
+    0))
+
+;; 4. NUL refusal by default, opt-in NUL, RAW opaque bytes.
+(def test-nul-and-raw () -> i64
+  (let ((nul-cell (str-set-b "a" 0 0)))
+    (progn
+      (eq! "nul-refused" (vrc nul-cell 0) -4)
+      (eq! "nul-off" (vslot nul-cell 1 0) 0)
+      (eq! "nul-mid" (sok "a\tb" 0) 0)
+      (eq! "nul-mid-refused" (vrc (str-set-b "a\tb" 2 0) 0) -4)
+      (eq! "nul-mid-off" (vslot (str-set-b "a\tb" 2 0) 1 0) 2)
+      (eq! "nul-allow" (vrc nul-cell 2) 0)
+      (eq! "nul-allow-tab" (vrc (str-set-b "a\tb" 2 0) 2) 0)
+      (eq! "nul-allow-pg" (vrc nul-cell 10) 0)
+      (eq! "raw-ff" (vrc (u8-1 255) 0) -3)
+      (eq! "raw-ff-ok" (vrc (u8-1 255) 16) 0)
+      (eq! "raw-80" (vrc (u8-1 128) 16) 0)
+      (eq! "raw-nul-still" (vrc (u8-1 0) 16) -4)
+      (eq! "raw-nul-allow" (vrc (u8-1 0) 18) 0)
+      (eq! "raw-delimits-tab" (vslot (u8-3 255 9 255) 5 16) 2)
+      (eq! "raw-delimits-lf" (vslot (u8-3 255 10 255) 2 16) 2)
+      (eq! "raw-bare-cr" (vrc (u8-3 255 13 255) 16) -5)
+      (eq! "raw-crlf" (vrc (u8-4 255 13 10 255) 17) 0)
+      (eq! "raw-pg-esc" (vrc (u8-3 255 92 116) 24) 0)
+      (eq! "raw-pg-badesc" (vrc (u8-3 255 92 113) 24) -9)
+      0)))
+
+;; 5. Strict columns: ragged refused (including empty 1-col rows), first-row memory.
+(def test-strict-columns () -> i64
+  (progn
+    (eq! "relaxed" (sok "a\tb\nc\n" 0) 0)
+    (eq! "strict" (sok "a\tb\nc\n" 4) -6)
+    (eq! "strict-off" (soff "a\tb\nc\n" 4) 4)
+    (eq! "strict-ok" (sok "a\tb\nc\td\n" 4) 0)
+    (eq! "strict-first1" (sok "a\nb\tc\n" 4) -6)
+    (eq! "strict-first1-off" (soff "a\nb\tc\n" 4) 2)
+    (eq! "strict-blank-mid" (sok "a\tb\n\nc\td\n" 4) -6)
+    (eq! "strict-blank-mid-off" (soff "a\tb\n\nc\td\n" 4) 4)
+    (eq! "strict-blank-rows" (vslot (bytes "a\tb\n\nc\td\n") 2 4) 0)
+    (eq! "strict-lead-blank" (sok "\na\tb\nc\td\n" 4) -6)
+    (eq! "strict-lead-blank-off" (soff "\na\tb\nc\td\n" 4) 1)
+    (eq! "strict-third" (sok "a\tb\nc\td\ne\n" 4) -6)
+    (eq! "strict-third-off" (soff "a\tb\nc\td\ne\n" 4) 8)
+    (eq! "strict-trail-tab" (sok "a\t\n\t\n" 4) 0)
+    (eq! "strict-1col" (sok "a\nb\nc\n" 4) 0)
+    (eq! "strict-pg" (sok "a\tb\nc\td\n" 12) 0)
+    (eq! "strict-pg-ragged" (sok "a\t\\N\nc\n" 12) -6)
+    (eq! "seen-max" (vslot (bytes "a\nb\tc\td\n") 4 0) 3)
+    (eq! "seen-first" (vslot (bytes "a\nb\tc\td\n") 3 0) 1)
+    0))
+
+;; 6. DoS budgets with exact boundaries and max-len priority.
+(def test-budgets () -> i64
+  (let ((garbage (u8-4 255 255 255 255)))
+    (progn
+      (eq! "ml-exact" (t/tsv-validate (bytes "a\tb") 0 3 3 100 100 0) 0)
+      (eq! "ml-over" (t/tsv-validate (bytes "a\tb") 0 3 2 100 100 0) -2)
+      (eq! "ml-over-off"
+        (t/tsv-meta-err-off (t/tsv-validate-into (bytes "a\tb") 0 3 2 100 100 0 (t/tsv-meta-new))) 2)
+      (eq! "ml-beats-syntax" (t/tsv-validate garbage 0 4 2 100 100 0) -2)
+      (eq! "ml-beats-nul" (t/tsv-validate (u8-2 0 0) 0 2 1 100 100 0) -2)
+      (eq! "ml-beats-cr" (t/tsv-validate (bytes "a\rb") 0 3 1 100 100 0) -2)
+      (eq! "ml-zero-empty" (t/tsv-validate (bytes "") 0 0 0 100 100 0) 0)
+      (eq! "ml-zero-one" (t/tsv-validate (bytes "a") 0 1 0 100 100 0) -2)
+      (eq! "mr-zero-row" (t/tsv-validate (bytes "a") 0 1 100 0 100 0) -7)
+      (eq! "mr-zero-empty" (t/tsv-validate (bytes "") 0 0 100 0 100 0) 0)
+      (eq! "mr-zero-blank" (t/tsv-validate (bytes "\n") 0 1 100 0 100 0) -7)
+      (eq! "mc-zero-blank" (t/tsv-validate (bytes "\n") 0 1 100 100 0 0) -8)
+      (eq! "mr-one-ok" (t/tsv-validate (bytes "a\n") 0 2 100 1 100 0) 0)
+      (eq! "mr-one-over" (t/tsv-validate (bytes "a\nb\n") 0 4 100 1 100 0) -7)
+      (eq! "mr-over-off"
+        (t/tsv-meta-err-off (t/tsv-validate-into (bytes "a\nb\n") 0 4 100 1 100 0 (t/tsv-meta-new))) 2)
+      (eq! "mc-zero-field" (t/tsv-validate (bytes "a") 0 1 100 100 0 0) -8)
+      (eq! "mc-zero-empty" (t/tsv-validate (bytes "") 0 0 100 100 0 0) 0)
+      (eq! "mc-one-ok" (t/tsv-validate (bytes "a") 0 1 100 100 1 0) 0)
+      (eq! "mc-one-tab" (t/tsv-validate (bytes "a\tb") 0 3 100 100 1 0) -8)
+      (eq! "mc-off"
+        (t/tsv-meta-err-off (t/tsv-validate-into (bytes "a\tb") 0 3 100 100 1 0 (t/tsv-meta-new))) 2)
+      (eq! "mc-two-ok" (t/tsv-validate (bytes "a\tb") 0 3 100 100 2 0) 0)
+      (eq! "extreme-ok"
+        (t/tsv-validate (bytes "a") 0 1 1152921504606846975 1152921504606846975 1152921504606846975 0) 0)
+      (eq! "neg-ml" (t/tsv-validate (bytes "a") 0 1 -1 100 100 0) -1)
+      (eq! "neg-mr" (t/tsv-validate (bytes "a") 0 1 100 -1 100 0) -1)
+      (eq! "neg-mc" (t/tsv-validate (bytes "a") 0 1 100 100 -1 0) -1)
+      0)))
+
+;; 7. PostgreSQL escapes rule by rule, with offsets and counts.
+(def test-pg-escapes () -> i64
+  (progn
+    (eq! "bs-literal" (sok "a\\b" 0) 0)
+    (eq! "bs-escs-iana" (vslot (bytes "a\\b") 7 0) 0)
+    (eq! "pg-t" (sok "a\\tb" 8) 0)
+    (eq! "pg-t-escs" (vslot (bytes "a\\tb") 7 8) 1)
+    (eq! "pg-n" (sok "a\\nb" 8) 0)
+    (eq! "pg-r" (sok "a\\rb" 8) 0)
+    (eq! "pg-bs" (sok "a\\\\b" 8) 0)
+    (eq! "pg-b" (sok "a\\bb" 8) 0)
+    (eq! "pg-f" (sok "a\\fb" 8) 0)
+    (eq! "pg-v" (sok "a\\vb" 8) 0)
+    (eq! "pg-null" (sok "\\N" 8) 0)
+    (eq! "pg-null-count" (vslot (bytes "\\N") 6 8) 1)
+    (eq! "pg-null-escs" (vslot (bytes "\\N") 7 8) 0)
+    (eq! "pg-null-tab" (sok "a\t\\N\n" 8) 0)
+    (eq! "pg-null-tab-count" (vslot (bytes "a\t\\N\n") 6 8) 1)
+    (eq! "not-null-anb" (sok "a\\Nb" 8) 0)
+    (eq! "not-null-anb-count" (vslot (bytes "a\\Nb") 6 8) 0)
+    (eq! "not-null-anb-escs" (vslot (bytes "a\\Nb") 7 8) 1)
+    (eq! "not-null-nn" (sok "\\NN" 8) 0)
+    (eq! "not-null-nn-count" (vslot (bytes "\\NN") 6 8) 0)
+    (eq! "not-null-n-only" (sok "N" 8) 0)
+    (eq! "not-null-n-count" (vslot (bytes "N") 6 8) 0)
+    (eq! "bad-q" (sok "a\\qb" 8) -9)
+    (eq! "bad-q-off" (soff "a\\qb" 8) 2)
+    (eq! "bad-0" (vrc (u8-3 92 48 120) 8) -9)
+    (eq! "lone-eof" (sok "ab\\" 8) -9)
+    (eq! "lone-eof-off" (soff "ab\\" 8) 2)
+    (eq! "lone-before-tab" (sok "a\\\tb" 8) -9)
+    (eq! "lone-before-tab-off" (soff "a\\\tb" 8) 2)
+    (eq! "lone-before-lf" (sok "a\\\nb" 8) -9)
+    (eq! "lone-before-lf-off" (soff "a\\\nb" 8) 2)
+    (eq! "lone-single-bs" (sok "\\" 8) -9)
+    (eq! "esc-across-rows" (sok "a\\tb\nc\\nd\n" 8) 0)
+    (eq! "esc-across-escs" (vslot (bytes "a\\tb\nc\\nd\n") 7 8) 2)
+    (eq! "pg-utf8" (vrc (u8-4 195 169 92 116) 8) 0)
+    0))
+
+;; 8. UTF-8 boundaries agree across validator, iterators and emitter.
+(def- check-utf8-case ((name str) (v &u8-vec) (want-ok bool)) -> i64
+  (let* ((vn (u8-vec-len v))
+         (want-rc (if want-ok 0 -3))
+         (want-sz (if want-ok vn -1)))
+    (progn
+      (eq! (cat name "-val") (vrc v 0) want-rc)
+      (eq! (cat name "-off") (vslot v 1 0) (if want-ok (u8-vec-len v) 0))
+      (eq! (cat name "-sz") (t/tsv-field-wire-size v 0 vn 0) want-sz)
+      0)))
+(def test-utf8 () -> i64
+  (progn
+    (check-utf8-case "u8-7f" (u8-1 127) t)
+    (check-utf8-case "u8-80" (u8-1 128) nil)
+    (check-utf8-case "u8-c2-80" (u8-2 194 128) t)
+    (check-utf8-case "u8-c2-7f" (u8-2 194 127) nil)
+    (check-utf8-case "u8-c0-80" (u8-2 192 128) nil)
+    (check-utf8-case "u8-df-bf" (u8-2 223 191) t)
+    (check-utf8-case "u8-e0-a0-80" (u8-3 224 160 128) t)
+    (check-utf8-case "u8-e0-9f-bf" (u8-3 224 159 191) nil)
+    (check-utf8-case "u8-ed-9f-bf" (u8-3 237 159 191) t)
+    (check-utf8-case "u8-ed-a0-80" (u8-3 237 160 128) nil)
+    (check-utf8-case "u8-f0-90-80-80" (u8-4 240 144 128 128) t)
+    (check-utf8-case "u8-f0-8f-bf-bf" (u8-4 240 143 191 191) nil)
+    (check-utf8-case "u8-f4-8f-bf-bf" (u8-4 244 143 191 191) t)
+    (check-utf8-case "u8-f4-90-80-80" (u8-4 244 144 128 128) nil)
+    (check-utf8-case "u8-f5" (u8-1 245) nil)
+    (check-utf8-case "u8-ff" (u8-1 255) nil)
+    (eq! "trunc-2" (vrc (u8-1 194) 0) -3)
+    (eq! "trunc-2-off" (vslot (u8-1 194) 1 0) 0)
+    (eq! "trunc-3" (vrc (u8-2 226 130) 0) -3)
+    (eq! "trunc-4" (vrc (u8-3 240 159 152) 0) -3)
+    (eq! "trunc-mid-row" (vrc (u8-4 97 194 98 10) 0) -3)
+    (eq! "trunc-mid-off" (vslot (u8-4 97 194 98 10) 1 0) 1)
+    (eq! "bad-cont" (vrc (u8-2 194 192) 0) -3)
+    (eq! "raw-bypass" (vrc (u8-2 194 192) 16) 0)
+    (eq! "raw-emit" (t/tsv-field-wire-size (u8-2 194 192) 0 2 16) 2)
+    (eq! "utf8-then-tab" (vrc (u8-4 195 169 9 98) 0) 0)
+    (eq! "utf8-then-tab-cols" (vslot (u8-4 195 169 9 98) 3 0) 2)
+    0))
+
+;; 9. Metadata reuse, absolute offsets and full resets for every status.
+(def test-metadata-reuse () -> i64
+  (let* ((v (bytes "a\t\\N\nb\\tc\n"))
+         ((a !i64-vec) (t/tsv-validate-into v 0 8 100 100 100 8 (t/tsv-meta-new))))
+    (progn
+      (eq! "pg-rows" (t/tsv-meta-get a 2) 2)
+      (eq! "pg-first" (t/tsv-meta-get a 3) 2)
+      (eq! "pg-seen" (t/tsv-meta-get a 4) 2)
+      (eq! "pg-total" (t/tsv-meta-get a 5) 3)
+      (eq! "pg-nulls" (t/tsv-meta-get a 6) 1)
+      (eq! "pg-escs" (t/tsv-meta-get a 7) 1)
+      (eq! "pg-rc" (t/tsv-meta-rc a) 0)
+      (let (((b !i64-vec) (t/tsv-validate-into (bytes "a\tb\nc\n") 0 5 100 100 100 4 a)))
+        (progn
+          (eq! "reuse-rc" (t/tsv-meta-rc b) -6)
+          (eq! "reuse-off" (t/tsv-meta-err-off b) 4)
+          (slots! "reuse-zero" b 2 10 0)
+          (let (((c !i64-vec) (t/tsv-validate-into (bytes "") 0 0 0 0 0 0 b)))
+            (progn
+              (eq! "empty-rc" (t/tsv-meta-rc c) 0)
+              (slots! "empty-mid" c 2 9 0)
+              (eq! "empty-off" (t/tsv-meta-err-off c) 0)
+              (let (((d !i64-vec) (t/tsv-validate-into (bytes "x") 0 1 100 100 100 0 c)))
+                (progn (eq! "recover-rows" (t/tsv-meta-get d 2) 1) (eq! "recover-rc" (t/tsv-meta-rc d) 0)))))))
+      (let* ((w (wrap-str "a\tb\nc\td\n" 3 2))
+             ((m !i64-vec) (t/tsv-validate-into w 3 11 100 100 100 0 (t/tsv-meta-new))))
+        (progn
+          (eq! "nz-rc" (t/tsv-meta-rc m) 0)
+          (eq! "nz-off" (t/tsv-meta-err-off m) 11)
+          (eq! "nz-rows" (t/tsv-meta-get m 2) 2)
+          (let (((m2 !i64-vec) (t/tsv-validate-into w 3 11 100 100 100 4 m)))
+            (progn (eq! "nz-strict" (t/tsv-meta-rc m2) 0) (eq! "nz-first" (t/tsv-meta-get m2 3) 2)))))
+      (let* ((w (wrap-str "a\tb\nc\n" 3 2))
+             ((m !i64-vec) (t/tsv-validate-into w 3 8 100 100 100 4 (t/tsv-meta-new))))
+        (progn (eq! "nz-strict-rc" (t/tsv-meta-rc m) -6) (eq! "nz-strict-off" (t/tsv-meta-err-off m) 7)))
+      0)))
+
+;; 10. Row iterator: full walks with empty 1-col rows, EOF, errors and bad cursors.
+(def test-row-iterator () -> i64
+  (let* ((v (bytes "a\tb\n\nc\td\n"))
+         ((r0 !i64-vec) (t/tsv-next-row-into v 0 9 0 0 (t/tsv-row-new))))
+    (progn
+      (eq! "r0-s" (i64-vec-ref r0 0) 0)
+      (eq! "r0-e" (i64-vec-ref r0 1) 3)
+      (eq! "r0-c" (i64-vec-ref r0 2) 2)
+      (eq! "r0-r" (i64-vec-ref r0 3) 0)
+      (eq! "r0-nul" (i64-vec-ref r0 4) 0)
+      (eq! "r0-esc" (i64-vec-ref r0 5) 0)
+      (eq! "r0-n" (i64-vec-ref r0 6) 4)
+      (eq! "r0-f" (i64-vec-ref r0 7) 0)
+      (eq! "r0-rc" (t/tsv-scan-rc r0) 0)
+      (eq! "r0-off" (i64-vec-ref r0 9) 9)
+      (let* ((np (i64-vec-ref r0 6))
+             ((r1 !i64-vec) (t/tsv-next-row-into v np 9 1 0 r0)))
+        (progn
+          (eq! "r1-empty-s" (i64-vec-ref r1 0) 4)
+          (eq! "r1-empty-e" (i64-vec-ref r1 1) 4)
+          (eq! "r1-empty-c" (i64-vec-ref r1 2) 1)
+          (eq! "r1-r" (i64-vec-ref r1 3) 1)
+          (eq! "r1-n" (i64-vec-ref r1 6) 5)
+          (eq! "r1-rc" (t/tsv-scan-rc r1) 0)
+          (let* ((np2 (i64-vec-ref r1 6))
+                 ((r2 !i64-vec) (t/tsv-next-row-into v np2 9 2 0 r1)))
+            (progn
+              (eq! "r2-s" (i64-vec-ref r2 0) 5)
+              (eq! "r2-e" (i64-vec-ref r2 1) 8)
+              (eq! "r2-c" (i64-vec-ref r2 2) 2)
+              (eq! "r2-n" (i64-vec-ref r2 6) 9)
+              (let (((r3 !i64-vec) (t/tsv-next-row-into v 9 9 3 0 r2)))
+                (progn
+                  (eq! "eof-rc" (t/tsv-scan-rc r3) 1)
+                  (eq! "eof-s0" (i64-vec-ref r3 0) -1)
+                  (eq! "eof-s1" (i64-vec-ref r3 1) -1)
+                  (eq! "eof-s2" (i64-vec-ref r3 2) -1)
+                  (eq! "eof-s6" (i64-vec-ref r3 6) -1)
+                  (eq! "eof-off" (i64-vec-ref r3 9) 9)))))))
+      (let* ((bad (bytes "a\tb\nc\rd\n"))
+             ((rb !i64-vec) (t/tsv-next-row-into bad 4 8 1 0 (t/tsv-row-new))))
+        (progn
+          (eq! "row-err-rc" (t/tsv-scan-rc rb) -5)
+          (eq! "row-err-off" (i64-vec-ref rb 9) 5)
+          (eq! "row-err-s0" (i64-vec-ref rb 0) -1)
+          (eq! "row-err-f" (i64-vec-ref rb 7) 0)))
+      (let* ((pg (bytes "a\t\\N\n"))
+             ((rp !i64-vec) (t/tsv-next-row-into pg 0 5 0 8 (t/tsv-row-new))))
+        (progn
+          (eq! "pg-row-c" (i64-vec-ref rp 2) 2)
+          (eq! "pg-row-nul" (i64-vec-ref rp 4) 0)
+          (eq! "pg-row-esc" (i64-vec-ref rp 5) 1)
+          (eq! "pg-row-n" (i64-vec-ref rp 6) 5)))
+      (let* ((cr (bytes "a\r\nb\r\n"))
+             ((rc !i64-vec) (t/tsv-next-row-into cr 0 6 0 1 (t/tsv-row-new))))
+        (progn
+          (eq! "crlf-row-e" (i64-vec-ref rc 1) 1)
+          (eq! "crlf-row-n" (i64-vec-ref rc 6) 3)
+          (eq! "crlf-row-rc" (t/tsv-scan-rc rc) 0)))
+      (let* ((un (bytes "a\tb\tc"))
+             ((ru !i64-vec) (t/tsv-next-row-into un 0 5 0 0 (t/tsv-row-new))))
+        (progn
+          (eq! "unterm-s" (i64-vec-ref ru 0) 0)
+          (eq! "unterm-e" (i64-vec-ref ru 1) 5)
+          (eq! "unterm-c" (i64-vec-ref ru 2) 3)
+          (eq! "unterm-n" (i64-vec-ref ru 6) 5)
+          (eq! "unterm-rc" (t/tsv-scan-rc ru) 0)))
+      (let* ((nul (u8-2 97 0))
+             ((rn !i64-vec) (t/tsv-next-row-into nul 0 2 0 0 (t/tsv-row-new))))
+        (progn
+          (eq! "row-nul-rc" (t/tsv-scan-rc rn) -4)
+          (eq! "row-nul-off" (i64-vec-ref rn 9) 1)))
+      (let* ((bad8 (u8-1 255))
+             ((rb8 !i64-vec) (t/tsv-next-row-into bad8 0 1 0 0 (t/tsv-row-new))))
+        (progn
+          (eq! "row-utf8-rc" (t/tsv-scan-rc rb8) -3)
+          (eq! "row-utf8-off" (i64-vec-ref rb8 9) 0)))
+      0)))
+
+;; 11. Field iterator: columns, trailing empties, NULL/escape slots, bad spans.
+(def test-field-iterator () -> i64
+  (let* ((v (bytes "a\t\t\\N\n"))
+         ((f0 !i64-vec) (t/tsv-next-field-into v 0 5 0 0 8 (t/tsv-field-new))))
+    (progn
+      (str! "f0" (text v (i64-vec-ref f0 0) (i64-vec-ref f0 1)) "a")
+      (eq! "f0-c" (i64-vec-ref f0 2) 0)
+      (eq! "f0-r" (i64-vec-ref f0 3) 0)
+      (eq! "f0-nul" (i64-vec-ref f0 4) 0)
+      (eq! "f0-esc" (i64-vec-ref f0 5) 0)
+      (eq! "f0-n" (i64-vec-ref f0 6) 2)
+      (eq! "f0-rc" (t/tsv-scan-rc f0) 0)
+      (eq! "f0-off" (i64-vec-ref f0 9) 5)
+      (let (((f1 !i64-vec) (t/tsv-next-field-into v 2 5 0 1 8 f0)))
+        (progn
+          (str! "f1-empty" (text v (i64-vec-ref f1 0) (i64-vec-ref f1 1)) "")
+          (eq! "f1-c" (i64-vec-ref f1 2) 1)
+          (eq! "f1-n" (i64-vec-ref f1 6) 3)
+          (let (((f2 !i64-vec) (t/tsv-next-field-into v 3 5 0 2 8 f1)))
+            (progn
+              (str! "f2-null" (text v (i64-vec-ref f2 0) (i64-vec-ref f2 1)) "\\N")
+              (eq! "f2-nul" (i64-vec-ref f2 4) 1)
+              (eq! "f2-esc" (i64-vec-ref f2 5) 0)
+              (eq! "f2-n" (i64-vec-ref f2 6) 5)))))
+      (let* ((w (bytes "x\\ty"))
+             ((g !i64-vec) (t/tsv-next-field-into w 0 4 0 0 8 (t/tsv-field-new))))
+        (progn
+          (eq! "g-nul" (i64-vec-ref g 4) 0)
+          (eq! "g-esc" (i64-vec-ref g 5) 1)
+          (eq! "g-n" (i64-vec-ref g 6) 4)))
+      (let* ((bad (bytes "a\nb"))
+             ((h !i64-vec) (t/tsv-next-field-into bad 0 3 0 0 0 (t/tsv-field-new))))
+        (progn
+          (eq! "lf-in-field" (t/tsv-scan-rc h) -5)
+          (eq! "lf-in-field-off" (i64-vec-ref h 9) 1)
+          (eq! "lf-in-field-s0" (i64-vec-ref h 0) -1)))
+      (let* ((esc-bad (bytes "a\\qb"))
+             ((k !i64-vec) (t/tsv-next-field-into esc-bad 0 4 0 0 8 (t/tsv-field-new))))
+        (progn
+          (eq! "esc-in-field" (t/tsv-scan-rc k) -9)
+          (eq! "esc-in-field-off" (i64-vec-ref k 9) 2)))
+      (let* ((nul (u8-2 97 0))
+             ((qn !i64-vec) (t/tsv-next-field-into nul 0 2 0 0 0 (t/tsv-field-new))))
+        (progn
+          (eq! "nul-in-field" (t/tsv-scan-rc qn) -4)
+          (eq! "nul-in-field-off" (i64-vec-ref qn 9) 1)))
+      (let* ((bad8 (u8-1 255))
+             ((qb !i64-vec) (t/tsv-next-field-into bad8 0 1 0 0 0 (t/tsv-field-new))))
+        (progn
+          (eq! "utf8-in-field" (t/tsv-scan-rc qb) -3)
+          (eq! "utf8-in-field-off" (i64-vec-ref qb 9) 0)))
+      0)))
+
+;; 12. Cut spans with live sentinels behind end and absolute offsets.
+(def- cut-check ((wire str) (s i64) (e i64) (f i64) (code i64) (off i64)) -> i64
+  (let* ((v (bytes (cat "!" (bytes-byte 255) wire "!" (bytes-byte 254))))
+         (vs (fx+ 2 s))
+         (ve (fx+ 2 e))
+         ((m !i64-vec) (t/tsv-validate-into v vs ve 1000000 100000 100000 f (t/tsv-meta-new))))
+    (progn
+      (eq! (cat "cut-rc " wire) (t/tsv-meta-rc m) code)
+      (eq! "cut-off" (t/tsv-meta-err-off m) (fx+ 2 off))
+      (eq! "cut-num" (t/tsv-validate v vs ve 1000000 100000 100000 f) code)
+      0)))
+(def test-cuts () -> i64
+  (progn
+    (cut-check "a\tb" 0 3 0 0 3)
+    (cut-check "a\tb" 0 2 0 0 2)
+    (cut-check "a\tb\nc" 0 4 0 0 4)
+    (cut-check "a\rb" 0 2 0 -5 1)
+    (cut-check "a\rb" 2 4 0 0 4)
+    (cut-check "a\r\nb" 0 2 0 -5 1)
+    (cut-check "a\r\nb" 0 3 1 0 3)
+    (cut-check "a\tb" 1 3 0 0 3)
+    (cut-check "" 0 0 0 0 0)
+    (cut-check "\n" 0 1 0 0 1)
+    (cut-check "a\\qb" 0 2 8 -9 1)
+    (cut-check "a\\qb" 3 4 8 0 4)
+    (cut-check "a\\N" 0 1 8 0 1)
+    (let* ((v (bytes (cat "!" (bytes-byte 255) "a\tb" "!" (bytes-byte 254))))
+           ((r !i64-vec) (t/tsv-next-row-into v 2 5 0 0 (t/tsv-row-new))))
+      (progn
+        (eq! "cut-row-s" (i64-vec-ref r 0) 2)
+        (eq! "cut-row-e" (i64-vec-ref r 1) 5)
+        (eq! "cut-row-rc" (t/tsv-scan-rc r) 0)
+        (let (((f !i64-vec) (t/tsv-next-field-into v 4 5 0 1 0 (t/tsv-field-new))))
+          (progn (str! "cut-field" (text v (i64-vec-ref f 0) (i64-vec-ref f 1)) "b")
+                 (eq! "cut-field-rc" (t/tsv-scan-rc f) 0)))))
+    0))
+
+;; 13. Unescaper: sizes, decodes, NULL, and untouched destinations.
+(def- unescape-text ((wire &u8-vec) (s i64) (e i64) (f i64)) -> str
+  (let* ((sz (t/tsv-unescaped-size wire s e f))
+         ((o !u8-vec) (t/tsv-unescape-field-into (u8-vec-make (fx+ sz 4) 170) 2 wire s e f)))
+    (text o 2 (fx+ 2 sz))))
+(def test-unescape () -> i64
+  (progn
+    (eq! "size-plain" (t/tsv-unescaped-size (bytes "abc") 0 3 8) 3)
+    (eq! "size-iana" (t/tsv-unescaped-size (bytes "a\\t") 0 3 0) 3)
+    (eq! "size-t" (t/tsv-unescaped-size (bytes "a\\tb") 0 4 8) 3)
+    (eq! "size-null" (t/tsv-unescaped-size (bytes "\\N") 0 2 8) 0)
+    (eq! "size-bad" (t/tsv-unescaped-size (bytes "a\\q") 0 3 8) -1)
+    (eq! "size-lone" (t/tsv-unescaped-size (bytes "ab\\") 0 3 8) -1)
+    (eq! "size-oob" (t/tsv-unescaped-size (bytes "ab") -1 2 8) -1)
+    (eq! "size-oob2" (t/tsv-unescaped-size (bytes "ab") 0 3 8) -1)
+    (eq! "size-badflags" (t/tsv-unescaped-size (bytes "ab") 0 2 32) -1)
+    (str! "dec-t" (unescape-text (bytes "a\\tb") 0 4 8) "a\tb")
+    (str! "dec-n" (unescape-text (bytes "a\\nb") 0 4 8) "a\nb")
+    (str! "dec-r" (unescape-text (bytes "a\\rb") 0 4 8) "a\rb")
+    (str! "dec-bs" (unescape-text (bytes "a\\\\b") 0 4 8) "a\\b")
+    (str! "dec-b" (unescape-text (bytes "a\\bb") 0 4 8) (cat "a" (bytes-byte 8) "b"))
+    (str! "dec-f" (unescape-text (bytes "a\\fb") 0 4 8) (cat "a" (bytes-byte 12) "b"))
+    (str! "dec-v" (unescape-text (bytes "a\\vb") 0 4 8) (cat "a" (bytes-byte 11) "b"))
+    (str! "dec-anb" (unescape-text (bytes "a\\Nb") 0 4 8) "aNb")
+    (str! "dec-null" (unescape-text (bytes "\\N") 0 2 8) "")
+    (str! "dec-verbatim" (unescape-text (bytes "a\\tb") 0 4 0) "a\\tb")
+    (str! "dec-empty" (unescape-text (bytes "") 0 0 8) "")
+    (eq! "check-ok" (t/tsv-unescape-check 8 1 (bytes "a\\tb") 0 4 8) 0)
+    (eq! "check-short" (t/tsv-unescape-check 3 1 (bytes "a\\tb") 0 4 8) -1)
+    (eq! "check-neg-wp" (t/tsv-unescape-check 8 -1 (bytes "ab") 0 2 8) -1)
+    (eq! "check-oob-wp" (t/tsv-unescape-check 8 9 (bytes "ab") 0 2 8) -1)
+    (canary! "unesc-bad-untouched"
+      (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 (bytes "a\\q") 0 3 8) 8)
+    (canary! "unesc-short-untouched"
+      (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 2 170) 0 2 170) 0 (bytes "a\\tb") 0 4 8) 2)
+    (canary! "unesc-wp-untouched"
+      (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 7 (bytes "ab") 0 2 8) 8)
+    (canary! "unesc-span-untouched"
+      (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 (bytes "ab") 0 3 8) 8)
+    (let* ((v (bytes "abcdef"))
+           ((o !u8-vec) (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 10 170) 0 10 170) 3 v 2 5 0)))
+      (progn
+        (str! "nz-copy" (text o 3 6) "cde")
+        (yes! "nz-head" (all-byte? o 0 3 170))
+        (yes! "nz-tail" (all-byte? o 6 10 170))))
+    0))
+
+;; 14. Canonical emitter: sizes, bytes, NULL, exact fit and round trips.
+(def- emit-text ((val &u8-vec) (s i64) (e i64) (f i64)) -> str
+  (let* ((sz (t/tsv-field-wire-size val s e f))
+         ((o !u8-vec) (t/tsv-emit-field-into (u8-vec-make (fx+ sz 4) 170) 2 val s e f)))
+    (text o 2 (fx+ 2 sz))))
+(def- emit-rt ((val str) (f i64)) -> i64
+  (let* ((v (bytes val))
+         (n (len val))
+         (sz (t/tsv-field-wire-size v 0 n f))
+         ((o !u8-vec) (t/tsv-emit-field-into (u8-vec-make (fx+ sz 4) 170) 1 v 0 n f))
+         (e (fx+ 1 sz))
+         ((d !i64-vec) (t/tsv-next-field-into o 1 e 0 0 f (t/tsv-field-new)))
+         (s0 (i64-vec-ref d 0))
+         (s1 (i64-vec-ref d 1))
+         (us (t/tsv-unescaped-size o s0 s1 f))
+         ((u !u8-vec) (t/tsv-unescape-field-into (u8-vec-make (fx+ us 2) 0) 0 o s0 s1 f)))
+    (progn
+      (eq! "rt-field" (t/tsv-scan-rc d) 0)
+      (eq! "rt-next" (i64-vec-ref d 6) e)
+      (str! "rt-value" (text u 0 us) val)
+      0)))
+(def test-emit () -> i64
+  (progn
+    (eq! "sz-empty" (t/tsv-field-wire-size (bytes "") 0 0 0) 0)
+    (eq! "sz-plain" (t/tsv-field-wire-size (bytes "abc") 0 3 0) 3)
+    (eq! "sz-iana-bs" (t/tsv-field-wire-size (bytes "a\\b") 0 3 0) 3)
+    (eq! "sz-pg-bs" (t/tsv-field-wire-size (bytes "a\\b") 0 3 8) 4)
+    (eq! "sz-tab-iana" (t/tsv-field-wire-size (bytes "a\tb") 0 3 0) -1)
+    (eq! "sz-tab-pg" (t/tsv-field-wire-size (bytes "a\tb") 0 3 8) 4)
+    (eq! "sz-lf-iana" (t/tsv-field-wire-size (bytes "a\nb") 0 3 0) -1)
+    (eq! "sz-lf-pg" (t/tsv-field-wire-size (bytes "a\nb") 0 3 8) 4)
+    (eq! "sz-cr-iana" (t/tsv-field-wire-size (bytes "a\rb") 0 3 0) -1)
+    (eq! "sz-cr-pg" (t/tsv-field-wire-size (bytes "a\rb") 0 3 8) 4)
+    (eq! "sz-nul" (t/tsv-field-wire-size (u8-1 0) 0 1 0) -1)
+    (eq! "sz-nul-allow" (t/tsv-field-wire-size (u8-1 0) 0 1 2) 1)
+    (eq! "sz-bad-utf8" (t/tsv-field-wire-size (u8-1 255) 0 1 0) -1)
+    (eq! "sz-bad-utf8-raw" (t/tsv-field-wire-size (u8-1 255) 0 1 16) 1)
+    (eq! "sz-oob" (t/tsv-field-wire-size (bytes "ab") 0 3 0) -1)
+    (eq! "sz-neg" (t/tsv-field-wire-size (bytes "ab") -1 2 0) -1)
+    (eq! "sz-flags" (t/tsv-field-wire-size (bytes "ab") 0 2 32) -1)
+    (str! "em-tab" (emit-text (bytes "a\tb") 0 3 8) "a\\tb")
+    (str! "em-lf" (emit-text (bytes "a\nb") 0 3 8) "a\\nb")
+    (str! "em-cr" (emit-text (bytes "a\rb") 0 3 8) "a\\rb")
+    (str! "em-bs" (emit-text (bytes "a\\b") 0 3 8) "a\\\\b")
+    (str! "em-b" (emit-text (bytes (cat "a" (bytes-byte 8) "b")) 0 3 8) "a\\bb")
+    (str! "em-f" (emit-text (bytes (cat "a" (bytes-byte 12) "b")) 0 3 8) "a\\fb")
+    (str! "em-v" (emit-text (bytes (cat "a" (bytes-byte 11) "b")) 0 3 8) "a\\vb")
+    (str! "em-plain" (emit-text (bytes "abc") 0 3 0) "abc")
+    (str! "em-n-iana" (emit-text (bytes "\\N") 0 2 0) "\\N")
+    (emit-rt "" 0)
+    (emit-rt "abc" 0)
+    (emit-rt "a\tb\nc\rd\\e" 8)
+    (emit-rt (cat "x" (bytes-byte 8) (bytes-byte 11) (bytes-byte 12)) 8)
+    (emit-rt (cat (bytes-byte 195) (bytes-byte 169)) 0)
+    (eq! "null-check" (t/tsv-emit-null-check 4 1 8) 0)
+    (eq! "null-check-exact" (t/tsv-emit-null-check 3 1 8) 0)
+    (eq! "null-check-iana" (t/tsv-emit-null-check 4 1 0) -1)
+    (eq! "null-check-short" (t/tsv-emit-null-check 2 1 8) -1)
+    (eq! "null-check-wp" (t/tsv-emit-null-check 4 5 8) -1)
+    (let (((dst !u8-vec) (t/tsv-emit-null-into (fill-u8 (u8-vec-make 5 170) 0 5 170) 2 8)))
+      (progn
+        (str! "null-wire" (text dst 2 4) "\\N")
+        (yes! "null-head" (all-byte? dst 0 2 170))
+        (yes! "null-tail" (all-byte? dst 4 5 170))))
+    (canary! "null-iana-untouched"
+      (t/tsv-emit-null-into (fill-u8 (u8-vec-make 4 170) 0 4 170) 0 0) 4)
+    (canary! "null-short-untouched"
+      (t/tsv-emit-null-into (fill-u8 (u8-vec-make 3 170) 0 3 170) 2 8) 3)
+    (canary! "emit-tab-iana-untouched"
+      (t/tsv-emit-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 (bytes "a\tb") 0 3 0) 8)
+    (canary! "emit-short-untouched"
+      (t/tsv-emit-field-into (fill-u8 (u8-vec-make 3 170) 0 3 170) 0 (bytes "abcd") 0 4 0) 3)
+    (canary! "emit-wp-untouched"
+      (t/tsv-emit-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 7 (bytes "ab") 0 2 0) 8)
+    (canary! "emit-span-untouched"
+      (t/tsv-emit-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 (bytes "ab") 1 3 0) 8)
+    (let* ((v (bytes "hi"))
+           (sz (t/tsv-field-wire-size v 0 2 0))
+           ((fit !u8-vec) (t/tsv-emit-field-into (fill-u8 (u8-vec-make 5 170) 0 5 170) 3 v 0 2 0)))
+      (progn
+        (eq! "fit-sz" sz 2)
+        (str! "fit-body" (text fit 3 5) "hi")
+        (yes! "fit-head" (all-byte? fit 0 3 170))))
+    0))
+
+;; 15. Caller contracts: every entrypoint refuses bad ranges and flags.
+(def test-bad-args () -> i64
+  (let ((v (bytes "a\tb")))
+    (progn
+      (eq! "v-neg-s" (t/tsv-validate v -1 3 100 100 100 0) -1)
+      (eq! "v-oob-e" (t/tsv-validate v 0 4 100 100 100 0) -1)
+      (eq! "v-rev" (t/tsv-validate v 2 1 100 100 100 0) -1)
+      (eq! "v-flags" (t/tsv-validate v 0 3 100 100 100 32) -1)
+      (eq! "v-flags31" (t/tsv-validate v 0 3 100 100 100 31) 0)
+      (eq! "v-negflags" (t/tsv-validate v 0 3 100 100 100 -1) -1)
+      (eq! "v-imax" (t/tsv-validate v 1152921504606846975 1152921504606846975 100 100 100 0) -1)
+      (eq! "v-imin" (t/tsv-validate v -1152921504606846976 0 100 100 100 0) -1)
+      (eq! "c-neg-s" (t/tsv-validate-check v -1 3 100 100 100 0 10) -1)
+      (eq! "c-oob" (t/tsv-validate-check v 0 4 100 100 100 0 10) -1)
+      (eq! "c-short" (t/tsv-validate-check v 0 3 100 100 100 0 9) -1)
+      (eq! "c-ok" (t/tsv-validate-check v 0 3 100 100 100 0 10) 0)
+      (eq! "into-neg-s"
+        (t/tsv-meta-rc (t/tsv-validate-into v -1 3 100 100 100 0 (fill-i64 (i64-vec-make 12 77) 0 12 77))) -1)
+      (slots! "into-untouched"
+        (t/tsv-validate-into v -1 3 100 100 100 0 (fill-i64 (i64-vec-make 12 77) 0 12 77)) 0 12 77)
+      (eq! "row-neg"
+        (t/tsv-scan-rc (t/tsv-next-row-into v -1 3 0 0 (fill-i64 (i64-vec-make 12 77) 0 12 77))) -1)
+      (slots! "row-untouched"
+        (t/tsv-next-row-into v -1 3 0 0 (fill-i64 (i64-vec-make 12 77) 0 12 77)) 0 12 77)
+      (eq! "row-rev" (t/tsv-next-row-check v 2 1 0 0 10) -1)
+      (eq! "row-negidx" (t/tsv-next-row-check v 0 3 -1 0 10) -1)
+      (eq! "row-flags" (t/tsv-next-row-check v 0 3 0 32 10) -1)
+      (eq! "row-short" (t/tsv-next-row-check v 0 3 0 0 9) -1)
+      (eq! "row-huge" (t/tsv-next-row-check v 0 3 1152921504606846975 0 10) 0)
+      (eq! "fld-neg"
+        (t/tsv-scan-rc (t/tsv-next-field-into v -1 3 0 0 0 (fill-i64 (i64-vec-make 12 77) 0 12 77))) -1)
+      (slots! "fld-untouched"
+        (t/tsv-next-field-into v -1 3 0 0 0 (fill-i64 (i64-vec-make 12 77) 0 12 77)) 0 12 77)
+      (eq! "fld-negcol" (t/tsv-next-field-check v 0 3 0 -1 0 10) -1)
+      (eq! "fld-flags" (t/tsv-next-field-check v 0 3 0 0 32 10) -1)
+      (eq! "fld-short" (t/tsv-next-field-check v 0 3 0 0 0 9) -1)
+      (eq! "us-flags" (t/tsv-unescaped-size v 0 3 32) -1)
+      (eq! "uc-flags" (t/tsv-unescape-check 8 0 v 0 3 32) -1)
+      (eq! "ec-flags" (t/tsv-emit-field-check 8 0 v 0 3 32) -1)
+      (eq! "nc-iana" (t/tsv-emit-null-check 8 0 0) -1)
+      (canary! "emit-oob-untouched"
+        (t/tsv-emit-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 v 0 4 0) 8)
+      (canary! "unesc-oob-untouched"
+        (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 v 0 4 0) 8)
+      0)))
+
+;; 16. Short vectors never lose canaries; readers fail closed.
+(def test-shorts () -> i64
+  (let ((v (bytes "a\tb")))
+    (progn
+      (eq! "meta9-rc"
+        (t/tsv-meta-rc (t/tsv-validate-into v 0 3 100 100 100 0 (fill-i64 (i64-vec-make 9 77) 0 9 77))) -1)
+      (slots! "meta9"
+        (t/tsv-validate-into v 0 3 100 100 100 0 (fill-i64 (i64-vec-make 9 77) 0 9 77)) 0 9 77)
+      (eq! "meta0-rc" (t/tsv-meta-rc (t/tsv-validate-into v 0 3 100 100 100 0 (i64-vec-make 0 0))) -1)
+      (eq! "row9-rc"
+        (t/tsv-scan-rc (t/tsv-next-row-into v 0 3 0 0 (fill-i64 (i64-vec-make 9 77) 0 9 77))) -1)
+      (slots! "row9"
+        (t/tsv-next-row-into v 0 3 0 0 (fill-i64 (i64-vec-make 9 77) 0 9 77)) 0 9 77)
+      (eq! "row0-rc" (t/tsv-scan-rc (t/tsv-next-row-into v 0 3 0 0 (i64-vec-make 0 0))) -1)
+      (eq! "fld9-rc"
+        (t/tsv-scan-rc (t/tsv-next-field-into v 0 2 0 0 0 (fill-i64 (i64-vec-make 9 77) 0 9 77))) -1)
+      (slots! "fld9"
+        (t/tsv-next-field-into v 0 2 0 0 0 (fill-i64 (i64-vec-make 9 77) 0 9 77)) 0 9 77)
+      (eq! "get-oob" (t/tsv-meta-get (t/tsv-meta-new) 10) -1)
+      (eq! "get-neg" (t/tsv-meta-get (t/tsv-meta-new) -1) -1)
+      (eq! "off-short" (t/tsv-meta-err-off (fill-i64 (i64-vec-make 9 77) 0 9 77)) -1)
+      0)))
+
+;; 17. Extreme lanes and forged status slots fail closed.
+(def- forged-meta ((slot-val int)) -> i64
+  (t/tsv-meta-rc (i64-vec-set (t/tsv-meta-new) 0 slot-val)))
+(def- forged-scan ((slot-val int)) -> i64
+  (t/tsv-scan-rc (i64-vec-set (t/tsv-row-new) 8 slot-val)))
+(def test-extremes-forged () -> i64
+  (let ((imax 1152921504606846975)
+        (imin -1152921504606846976)
+        (huge 9223372036854775807)
+        (tiny -9223372036854775808))
+    (progn
+      (eq! "forged-1" (forged-meta 1) -1)
+      (eq! "forged--11" (forged-meta -11) -1)
+      (eq! "forged-2" (forged-meta 2) -1)
+      (eq! "forged-huge" (forged-meta huge) -1)
+      (eq! "forged-tiny" (forged-meta tiny) -1)
+      (eq! "forged-imax" (forged-meta imax) -1)
+      (eq! "forged-imin" (forged-meta imin) -1)
+      (eq! "forged-ok0" (forged-meta 0) 0)
+      (eq! "forged-ok-3" (forged-meta -3) -3)
+      (eq! "forged-ok-10" (forged-meta -10) -10)
+      (eq! "scan-forged-2" (forged-scan 2) -1)
+      (eq! "scan-forged--11" (forged-scan -11) -1)
+      (eq! "scan-forged-huge" (forged-scan huge) -1)
+      (eq! "scan--10" (forged-scan -10) -10)
+      (eq! "scan-1" (forged-scan 1) 1)
+      (eq! "huge-budgets" (t/tsv-validate (bytes "a") 0 1 imax imax imax 0) 0)
+      (eq! "imax-span" (t/tsv-validate (bytes "a") imax imax 100 100 100 0) -1)
+      (eq! "imin-span" (t/tsv-validate (bytes "a") imin 0 100 100 100 0) -1)
+      0)))
+
+;; 18. Five thousand rows validate and stream on a flat tail-call stack.
+(def- build-rows ((o !u8-vec) (w i64) (n i64)) -> !u8-vec
+  (if (<= n 0) o
+    (let* (((a !u8-vec) (u8-vec-set o w 107))
+           ((b !u8-vec) (u8-vec-set a (fx+ w 1) 9))
+           ((c !u8-vec) (u8-vec-set b (fx+ w 2) 118)))
+      (build-rows (u8-vec-set c (fx+ w 3) 10) (fx+ w 4) (fx- n 1)))))
+(def- walk-rows ((v &u8-vec) (pos i64) (end i64) (row i64) (f i64) (o !i64-vec) (n i64)) -> i64
+  (if (<= n 0)
+    (eq! "stress-eof" (t/tsv-scan-rc (t/tsv-next-row-into v pos end row f o)) 1)
+    (let (((r !i64-vec) (t/tsv-next-row-into v pos end row f o)))
+      (progn
+        (eq! "stress-rc" (t/tsv-scan-rc r) 0)
+        (eq! "stress-cols" (i64-vec-ref r 2) 2)
+        (eq! "stress-row" (i64-vec-ref r 3) row)
+        (walk-rows v (i64-vec-ref r 6) end (fx+ row 1) f r (fx- n 1))))))
+(def test-stress-5000 () -> i64
+  (let* ((n 5000)
+         ((doc !u8-vec) (build-rows (u8-vec-make (fx* n 4) 0) 0 n))
+         (len (u8-vec-len doc))
+         ((m !i64-vec) (t/tsv-validate-into doc 0 len (fx* len 2) (fx+ n 1) 100 0 (t/tsv-meta-new))))
+    (progn
+      (eq! "stress-len" len 20000)
+      (eq! "stress-rc" (t/tsv-meta-rc m) 0)
+      (eq! "stress-rows" (t/tsv-meta-get m 2) 5000)
+      (eq! "stress-first" (t/tsv-meta-get m 3) 2)
+      (eq! "stress-seen" (t/tsv-meta-get m 4) 2)
+      (eq! "stress-total" (t/tsv-meta-get m 5) 10000)
+      (eq! "stress-trail" (t/tsv-meta-get m 9) 1)
+      (walk-rows doc 0 len 0 0 (t/tsv-row-new) 5000)
+      (let (((last !i64-vec) (t/tsv-next-row-into doc (fx- len 4) len 4999 0 (t/tsv-row-new))))
+        (progn
+          (eq! "last-s" (i64-vec-ref last 0) (fx- len 4))
+          (eq! "last-e" (i64-vec-ref last 1) (fx- len 1))
+          (eq! "last-c" (i64-vec-ref last 2) 2)
+          (let (((fl !i64-vec) (t/tsv-next-field-into doc (fx- len 4) (fx- len 1) 4999 0 0 (t/tsv-field-new))))
+            (progn
+              (str! "last-f0" (text doc (i64-vec-ref fl 0) (i64-vec-ref fl 1)) "k")
+              (eq! "last-f0-n" (i64-vec-ref fl 6) (fx- len 2))))))
+      0)))
+
+;; Reusable steady-state spin across validate, both iterators, unescape, emit.
+;; Per round over "a\tb\Tc\n": total 2 + unescaped 3 + wire 4 = 9, refusal -9.
+(def- spin ((good &u8-vec) (bad &u8-vec) (n i64) (acc i64) (m !i64-vec)
+            (r !i64-vec) (d !i64-vec) (u !u8-vec) (e !u8-vec)) -> i64
+  (if (<= n 0) acc
+    (let* (((m1 !i64-vec) (t/tsv-validate-into good 0 7 1000 1000 1000 8 m))
+           (tot (t/tsv-meta-get m1 5))
+           ((r1 !i64-vec) (t/tsv-next-row-into good 0 7 0 8 r))
+           ((d1 !i64-vec) (t/tsv-next-field-into good 2 6 0 1 8 d))
+           (us (t/tsv-unescaped-size good 2 6 8))
+           ((u1 !u8-vec) (t/tsv-unescape-field-into u 0 good 2 6 8))
+           (ws (t/tsv-field-wire-size u1 0 us 8))
+           ((e1 !u8-vec) (t/tsv-emit-field-into e 0 u1 0 us 8))
+           ((m2 !i64-vec) (t/tsv-validate-into bad 0 5 1000 1000 1000 8 m1))
+           (brc (t/tsv-meta-rc m2)))
+      (spin good bad (fx- n 1)
+        (fx+ acc (fx+ (fx+ tot us) (fx+ ws (fx* (fx+ brc 9) 1000000))))
+        m2 r1 d1 u1 e1))))
+;; R2 H1: trailing \N inside a longer field decodes as literal N, never NULL.
+(def test-r2-h1-ends () -> i64
+  (progn
+    (eq! "h1-a-size" (t/tsv-unescaped-size (bytes "a\\N") 0 3 8) 2)
+    (let (((o !u8-vec) (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 6 35) 0 6 35) 0 (bytes "a\\N") 0 3 8)))
+      (progn
+        (str! "h1-a" (text o 0 2) "aN")
+        (eq! "h1-a-tail" (u8-vec-ref o 2) 35)
+        (eq! "h1-a-tail2" (u8-vec-ref o 3) 35)))
+    (eq! "h1-bs-size" (t/tsv-unescaped-size (u8-4 92 92 92 78) 0 4 8) 2)
+    (let (((o !u8-vec) (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 6 35) 0 6 35) 0 (u8-4 92 92 92 78) 0 4 8)))
+      (progn
+        (str! "h1-bs" (text o 0 2) "\\N")
+        (eq! "h1-bs-tail" (u8-vec-ref o 2) 35)))
+    (eq! "h1-abc-size" (t/tsv-unescaped-size (bytes "abc\\t\\N") 0 7 8) 5)
+    (let (((o !u8-vec) (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 8 35) 0 8 35) 0 (bytes "abc\\t\\N") 0 7 8)))
+      (progn
+        (str! "h1-abc" (text o 0 5) "abc\tN")
+        (eq! "h1-abc-tail" (u8-vec-ref o 5) 35)
+        (eq! "h1-abc-l2" (u8-vec-ref o 1) 98)
+        (eq! "h1-abc-l3" (u8-vec-ref o 3) 9)))
+    (eq! "h1-null-size" (t/tsv-unescaped-size (bytes "\\N") 0 2 8) 0)
+    (let (((o !u8-vec) (t/tsv-unescape-field-into (fill-u8 (u8-vec-make 4 35) 0 4 35) 0 (bytes "\\N") 0 2 8)))
+      (progn
+        (str! "h1-null" (text o 0 0) "")
+        (yes! "h1-null-untouched" (all-byte? o 0 4 35))))
+    0))
+
+;; R2 H2: empty lines are 1-col rows; empty field plus LF round-trips.
+(def test-r2-h2-empty () -> i64
+  (let ((v (bytes "\n"))
+        ((r !i64-vec) (t/tsv-next-row-into (bytes "\n") 0 1 0 0 (t/tsv-row-new))))
+    (progn
+      (eq! "h2-nl-rc" (sok "\n" 0) 0)
+      (eq! "h2-nl-rows" (vslot v 2 0) 1)
+      (eq! "h2-nl-cols" (vslot v 3 0) 1)
+      (eq! "h2-nl-pg-rows" (vslot v 2 8) 1)
+      (eq! "h2-nl-r" (t/tsv-scan-rc r) 0)
+      (eq! "h2-nl-rs" (i64-vec-ref r 0) 0)
+      (eq! "h2-nl-re" (i64-vec-ref r 1) 0)
+      (eq! "h2-nl-rc2" (i64-vec-ref r 2) 1)
+      (eq! "h2-nl-rn" (i64-vec-ref r 6) 1)
+      (let (((eof !i64-vec) (t/tsv-next-row-into v (i64-vec-ref r 6) 1 1 0 r)))
+        (eq! "h2-nl-eof" (t/tsv-scan-rc eof) 1))
+      (let (((f !i64-vec) (t/tsv-next-field-into v 0 0 0 0 0 (t/tsv-field-new))))
+        (progn
+          (eq! "h2-nl-frc" (t/tsv-scan-rc f) 0)
+          (str! "h2-nl-f" (text v (i64-vec-ref f 0) (i64-vec-ref f 1)) "")
+          (eq! "h2-nl-fn" (i64-vec-ref f 6) 0)))
+      (eq! "h2-xyz-rows" (vslot (bytes "x\n\ny\n") 2 0) 3)
+      (let (((r0 !i64-vec) (t/tsv-next-row-into (bytes "x\n\ny\n") 0 5 0 0 (t/tsv-row-new))))
+        (progn
+          (eq! "h2-x-r0" (t/tsv-scan-rc r0) 0)
+          (let (((r1 !i64-vec) (t/tsv-next-row-into (bytes "x\n\ny\n") (i64-vec-ref r0 6) 5 1 0 r0)))
+            (progn
+              (eq! "h2-x-r1" (t/tsv-scan-rc r1) 0)
+              (eq! "h2-x-r1c" (i64-vec-ref r1 2) 1)
+              (eq! "h2-x-r1s" (i64-vec-ref r1 0) 2)
+              (eq! "h2-x-r1e" (i64-vec-ref r1 1) 2)
+              (let (((r2 !i64-vec) (t/tsv-next-row-into (bytes "x\n\ny\n") (i64-vec-ref r1 6) 5 2 0 r1)))
+                (progn
+                  (eq! "h2-x-r2" (t/tsv-scan-rc r2) 0)
+                  (eq! "h2-x-r2c" (i64-vec-ref r2 2) 1)
+                  (eq! "h2-x-r2s" (i64-vec-ref r2 0) 3))))))
+      (eq! "h2-empty-emit-sz" (t/tsv-field-wire-size (bytes "") 0 0 0) 0)
+      (eq! "h2-empty-emit-check" (t/tsv-emit-field-check 4 0 (bytes "") 0 0 0) 0)
+      (eq! "h2-empty-rt-rows" (vslot (bytes "\n") 2 0) 1)
+      0))))
+
+;; R2 M1/M2/L3/L4: flag and olen preflights, forged slots, dot marker, precedence.
+(def- forged-err ((v int)) -> i64
+  (t/tsv-meta-err-off (i64-vec-set (t/tsv-meta-new) 1 v)))
+(def- forged-get2 ((v int)) -> i64
+  (t/tsv-meta-get (i64-vec-set (t/tsv-meta-new) 2 v) 2))
+(def test-r2-m1-m2-l3 () -> i64
+  (let ((imax 1152921504606846975)
+        (imin -1152921504606846976)
+        (p60 1152921504606846976)
+        (huge 9223372036854775807)
+        (tiny -9223372036854775808))
+    (progn
+      (eq! "m1-null-40" (t/tsv-emit-null-check 8 0 40) -1)
+      (eq! "m1-null-neg1" (t/tsv-emit-null-check 8 0 -1) -1)
+      (canary! "m1-null-40-untouched"
+        (t/tsv-emit-null-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 40) 8)
+      (canary! "m1-null-neg1-untouched"
+        (t/tsv-emit-null-into (fill-u8 (u8-vec-make 8 170) 0 8 170) 0 -1) 8)
+      (eq! "l3-null-neg-olen" (t/tsv-emit-null-check -5 3 8) -1)
+      (eq! "l3-unesc-neg-olen" (t/tsv-unescape-check -5 0 (bytes "ab") 0 2 8) -1)
+      (eq! "l3-emit-neg-olen" (t/tsv-emit-field-check -5 0 (bytes "ab") 0 2 0) -1)
+      (eq! "l3-null-neg-wp" (t/tsv-emit-null-check 8 -1 8) -1)
+      (eq! "m2-err-huge" (forged-err huge) -1)
+      (eq! "m2-err-tiny" (forged-err tiny) -1)
+      (eq! "m2-err-imin" (forged-err imin) -1)
+      (eq! "m2-err-p60" (forged-err p60) -1)
+      (eq! "m2-get-huge" (forged-get2 huge) -1)
+      (eq! "m2-get-tiny" (forged-get2 tiny) -1)
+      (eq! "m2-get-imin" (forged-get2 imin) -1)
+      (eq! "m2-get-p60" (forged-get2 p60) -1)
+      (eq! "m2-err-maxok" (forged-err imax) 1152921504606846975)
+      (eq! "m2-get-maxok" (forged-get2 imax) 1152921504606846975)
+      (eq! "m2-rc-huge" (forged-meta huge) -1)
+      (eq! "m2-rc-tiny" (forged-meta tiny) -1)
+      (eq! "m2-rc-imin" (forged-meta imin) -1)
+      (eq! "m2-rc-imax" (forged-meta imax) -1)
+      (eq! "m2-rc-p60" (forged-meta p60) -1)
+      (eq! "m2-scan-huge" (forged-scan huge) -1)
+      (eq! "m2-scan-tiny" (forged-scan tiny) -1)
+      (eq! "m2-scan-imin" (forged-scan imin) -1)
+      (eq! "m2-scan-imax" (forged-scan imax) -1)
+      (eq! "m2-scan-p60" (forged-scan p60) -1)
+      (eq! "m2-err-ok" (forged-err 5) 5)
+      (eq! "m2-get-ok" (forged-get2 5) 5)
+      (eq! "m2-direct-err" (t/tsv-meta-err-off (i64-vec-make 10 9223372036854775807)) -1)
+      (eq! "m2-direct-get" (t/tsv-meta-get (i64-vec-make 10 9223372036854775807) 2) -1)
+      (eq! "l4-dot" (sok "\\." 8) -9)
+      (eq! "l4-dot-off" (soff "\\." 8) 1)
+      (eq! "l4-dot-mid" (sok "a\\.b" 8) -9)
+      (eq! "l1-precedence" (t/tsv-validate (u8-4 97 10 98 255) 0 4 100 1 100 0) -3)
+      (eq! "l1-precedence-off"
+        (t/tsv-meta-err-off (t/tsv-validate-into (u8-4 97 10 98 255) 0 4 100 1 100 0 (t/tsv-meta-new))) 3)
+      0)))
+
+;; R2 M3: the nine surviving faults, each pinned with accept and refuse sides.
+(def test-r2-m3-faults () -> i64
+  (progn
+    (eq! "m3-1-strict-crlf" (sok "a\tb\r\nc\r\n" 5) -6)
+    (eq! "m3-1-strict-crlf-off" (soff "a\tb\r\nc\r\n" 5) 5)
+    (eq! "m3-2-cols-crlf" (t/tsv-validate (bytes "a\r\n") 0 3 100 100 0 1) -8)
+    (eq! "m3-2-cols-crlf-tab" (t/tsv-validate (bytes "a\tb\r\n") 0 5 100 100 1 1) -8)
+    (eq! "m3-3-crlf-nulls" (vslot (bytes "a\r\n\\N\r\n") 6 9) 1)
+    (eq! "m3-3-crlf-escs" (vslot (bytes "a\r\n\\N\r\n") 7 9) 0)
+    (let (((r !i64-vec) (t/tsv-next-row-into (bytes "\r\n") 0 2 0 1 (t/tsv-row-new))))
+      (progn
+        (eq! "m3-4-crlf-empty-rc" (t/tsv-scan-rc r) 0)
+        (eq! "m3-4-crlf-empty-s" (i64-vec-ref r 0) 0)
+        (eq! "m3-4-crlf-empty-e" (i64-vec-ref r 1) 0)
+        (eq! "m3-4-crlf-empty-c" (i64-vec-ref r 2) 1)
+        (eq! "m3-4-crlf-empty-n" (i64-vec-ref r 6) 2)))
+    (eq! "m3-4-crlf-validator" (vslot (bytes "\r\n") 2 1) 1)
+    (let (((r !i64-vec) (t/tsv-next-row-into (u8-2 97 0) 0 2 0 2 (t/tsv-row-new))))
+      (progn
+        (eq! "m3-5-row-nul-ok" (t/tsv-scan-rc r) 0)
+        (eq! "m3-5-row-nul-s" (i64-vec-ref r 0) 0)
+        (eq! "m3-5-row-nul-e" (i64-vec-ref r 1) 2)))
+    (let (((r !i64-vec) (t/tsv-next-row-into (u8-1 255) 0 1 0 0 (t/tsv-row-new))))
+      (eq! "m3-6-row-raw-no" (t/tsv-scan-rc r) -3))
+    (let (((r !i64-vec) (t/tsv-next-row-into (u8-1 255) 0 1 0 16 (t/tsv-row-new))))
+      (eq! "m3-6-row-raw-ok" (t/tsv-scan-rc r) 0))
+    (let (((f !i64-vec) (t/tsv-next-field-into (u8-1 255) 0 1 0 0 0 (t/tsv-field-new))))
+      (eq! "m3-6-fld-raw-no" (t/tsv-scan-rc f) -3))
+    (let (((f !i64-vec) (t/tsv-next-field-into (u8-1 255) 0 1 0 0 16 (t/tsv-field-new))))
+      (eq! "m3-6-fld-raw-ok" (t/tsv-scan-rc f) 0))
+    (let (((f !i64-vec) (t/tsv-next-field-into (u8-2 97 0) 0 2 0 0 2 (t/tsv-field-new))))
+      (eq! "m3-7-fld-nul-ok" (t/tsv-scan-rc f) 0))
+    (let (((r !i64-vec) (t/tsv-next-row-into (bytes "abc\\") 0 4 0 8 (t/tsv-row-new))))
+      (progn
+        (eq! "m3-8-row-lone" (t/tsv-scan-rc r) -9)
+        (eq! "m3-8-row-lone-off" (i64-vec-ref r 9) 3)))
+    (let (((f !i64-vec) (t/tsv-next-field-into (bytes "abc\\") 0 4 0 0 8 (t/tsv-field-new))))
+      (progn
+        (eq! "m3-8-fld-lone" (t/tsv-scan-rc f) -9)
+        (eq! "m3-8-fld-lone-off" (i64-vec-ref f 9) 3)))
+    (let (((r !i64-vec) (t/tsv-next-row-into (bytes "abc\\tXYZ") 0 4 0 8 (t/tsv-row-new))))
+      (progn
+        (eq! "m3-8-row-slice" (t/tsv-scan-rc r) -9)
+        (eq! "m3-8-row-slice-off" (i64-vec-ref r 9) 3)))
+    (let (((f !i64-vec) (t/tsv-next-field-into (bytes "abc\\tXYZ") 0 4 0 0 8 (t/tsv-field-new))))
+      (progn
+        (eq! "m3-8-fld-slice" (t/tsv-scan-rc f) -9)
+        (eq! "m3-8-fld-slice-off" (i64-vec-ref f 9) 3)))
+    (eq! "m3-9-raw-pg-size" (t/tsv-field-wire-size (u8-3 255 9 255) 0 3 24) 4)
+    (str! "m3-9-raw-pg-wire" (emit-text (u8-3 255 9 255) 0 3 24) (cat (bytes-byte 255) "\\t" (bytes-byte 255)))
+    (eq! "m3-9-raw-pg-size2" (t/tsv-field-wire-size (u8-4 255 9 92 8) 0 4 24) 7)
+    (str! "m3-9-raw-pg-wire2" (emit-text (u8-4 255 9 92 8) 0 4 24) (cat (bytes-byte 255) "\\t\\\\\\b"))
+    0))
+
+;; R3: CRLF-row budgets and metadata plus negative forged slots and -8 offsets.
+(def test-r3-crlf-meta () -> i64
+  (progn
+    (eq! "r3-mr1-ok" (t/tsv-validate (bytes "a\r\n") 0 3 100 1 100 1) 0)
+    (eq! "r3-mr1-rows"
+      (t/tsv-meta-get (t/tsv-validate-into (bytes "a\r\n") 0 3 100 1 100 1 (t/tsv-meta-new)) 2) 1)
+    (eq! "r3-mr1-over" (t/tsv-validate (bytes "a\r\nb\r\n") 0 6 100 1 100 1) -7)
+    (eq! "r3-mr1-off"
+      (t/tsv-meta-err-off (t/tsv-validate-into (bytes "a\r\nb\r\n") 0 6 100 1 100 1 (t/tsv-meta-new))) 3)
+    (eq! "r3-mr2-ok" (t/tsv-validate (bytes "a\r\nb\r\n") 0 6 100 2 100 1) 0)
+    (eq! "r3-mr2-rows"
+      (t/tsv-meta-get (t/tsv-validate-into (bytes "a\r\nb\r\n") 0 6 100 2 100 1 (t/tsv-meta-new)) 2) 2)
+    (eq! "r3-mr2-over" (t/tsv-validate (bytes "a\r\nb\r\nc\r\n") 0 9 100 2 100 1) -7)
+    (eq! "r3-mr2-off"
+      (t/tsv-meta-err-off (t/tsv-validate-into (bytes "a\r\nb\r\nc\r\n") 0 9 100 2 100 1 (t/tsv-meta-new))) 6)
+    (eq! "r3-strict-ok" (sok "a\tb\r\nc\td\r\n" 5) 0)
+    (eq! "r3-strict-first" (vslot (bytes "a\tb\r\nc\td\r\n") 3 5) 2)
+    (eq! "r3-strict-seen" (vslot (bytes "a\tb\r\nc\td\r\n") 4 5) 2)
+    (eq! "r3-strict-total" (vslot (bytes "a\tb\r\nc\td\r\n") 5 5) 4)
+    (eq! "r3-strict-fewer" (sok "a\tb\r\nc\r\n" 5) -6)
+    (eq! "r3-strict-fewer-off" (soff "a\tb\r\nc\r\n" 5) 5)
+    (eq! "r3-strict-more" (sok "a\tb\r\nc\td\te\r\n" 5) -6)
+    (eq! "r3-strict-more-off" (soff "a\tb\r\nc\td\te\r\n" 5) 5)
+    (eq! "r3-crlf-rows" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 2 1) 3)
+    (eq! "r3-crlf-first" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 3 1) 1)
+    (eq! "r3-crlf-seen" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 4 1) 3)
+    (eq! "r3-crlf-total" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 5 1) 6)
+    (eq! "r3-crlf-flag" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 8 1) 1)
+    (eq! "r3-crlf-trail" (vslot (bytes "a\r\nb\tc\td\r\ne\tf\r\n") 9 1) 1)
+    (eq! "r3-pg-crlf-ok" (sok "a\\tb\r\nc\\nd\r\n" 9) 0)
+    (eq! "r3-pg-crlf-rows" (vslot (bytes "a\\tb\r\nc\\nd\r\n") 2 9) 2)
+    (eq! "r3-pg-crlf-first" (vslot (bytes "a\\tb\r\nc\\nd\r\n") 3 9) 1)
+    (eq! "r3-pg-crlf-total" (vslot (bytes "a\\tb\r\nc\\nd\r\n") 5 9) 2)
+    (eq! "r3-pg-crlf-nulls" (vslot (bytes "a\\tb\r\nc\\nd\r\n") 6 9) 0)
+    (eq! "r3-pg-crlf-escs" (vslot (bytes "a\\tb\r\nc\\nd\r\n") 7 9) 2)
+    (eq! "r3-pg-crlf-null1" (vslot (bytes "a\r\n\\N\r\n") 6 9) 1)
+    (eq! "r3-pg-crlf-esc0" (vslot (bytes "a\r\n\\N\r\n") 7 9) 0)
+    (eq! "r3-mc-crlf" (t/tsv-validate (bytes "ab\tc\r\n") 0 6 100 100 1 1) -8)
+    (eq! "r3-mc-crlf-off"
+      (t/tsv-meta-err-off (t/tsv-validate-into (bytes "ab\tc\r\n") 0 6 100 100 1 1 (t/tsv-meta-new))) 3)
+    (eq! "r3-mc-lf" (t/tsv-validate (bytes "zz\nab\tc\n") 0 8 100 100 1 0) -8)
+    (eq! "r3-mc-lf-off"
+      (t/tsv-meta-err-off (t/tsv-validate-into (bytes "zz\nab\tc\n") 0 8 100 100 1 0 (t/tsv-meta-new))) 6)
+    (eq! "r3-mc-eof" (t/tsv-validate (bytes "ab\tc") 0 4 100 100 1 0) -8)
+    (eq! "r3-mc-eof-off"
+      (t/tsv-meta-err-off (t/tsv-validate-into (bytes "ab\tc") 0 4 100 100 1 0 (t/tsv-meta-new))) 3)
+    (eq! "r3-neg-meta-1" (forged-meta -1) -1)
+    (eq! "r3-neg-meta-5" (forged-meta -5) -5)
+    (eq! "r3-neg-meta-100" (forged-meta -100) -1)
+    (eq! "r3-neg-err-1" (forged-err -1) -1)
+    (eq! "r3-neg-err-5" (forged-err -5) -1)
+    (eq! "r3-neg-err-100" (forged-err -100) -1)
+    (eq! "r3-neg-get-1" (forged-get2 -1) -1)
+    (eq! "r3-neg-get-5" (forged-get2 -5) -5)
+    (eq! "r3-neg-get-100" (forged-get2 -100) -1)
+    (eq! "r3-neg-scan-1" (forged-scan -1) -1)
+    (eq! "r3-neg-scan-5" (forged-scan -5) -5)
+    (eq! "r3-neg-scan-100" (forged-scan -100) -1)
+    0))
+
+;; Exact-output reuse probe registered in checked-codec-probes.
+(def gc-probe ((n i64)) -> i64
+  (spin (bytes "a\tb\\tc\n") (bytes "a\t\\q\n") n 0
+    (t/tsv-meta-new) (t/tsv-row-new) (t/tsv-field-new)
+    (u8-vec-make 8 0) (u8-vec-make 8 0)))
+
+;; Run every conformance, iterator, emitter and zero-alloc test.
+(def main () -> str
+  (progn
+    (test-flags-and-diagnostics)
+    (test-basic-grammar)
+    (test-line-endings)
+    (test-nul-and-raw)
+    (test-strict-columns)
+    (test-budgets)
+    (test-pg-escapes)
+    (test-utf8)
+    (test-metadata-reuse)
+    (test-row-iterator)
+    (test-field-iterator)
+    (test-cuts)
+    (test-unescape)
+    (test-emit)
+    (test-bad-args)
+    (test-shorts)
+    (test-extremes-forged)
+    (test-stress-5000)
+    (test-r2-h1-ends)
+    (test-r2-h2-empty)
+    (test-r2-m1-m2-l3)
+    (test-r2-m3-faults)
+    (test-r3-crlf-meta)
+    (eq! "gc100" (gc-probe 100) 900))
+  "TSV_CHECKED_OK ALL_TESTS_PASSED")
