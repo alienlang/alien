@@ -91,37 +91,41 @@
 
 ;;; Byte grammars.
 
-;; Share one byte loop for IDs (0), routes (1) and finding a byte (2, as its index plus one).
+;; Find a byte in a span that is not null: its index plus one, or 0. On Wasm32, checking an address takes fewer bytes
+;; than checking an index.
+(def- find ((s (ptr u8)) (n i64) (limit i64)) -> i64
+  (let ((i i64 0) (c i64 0))
+    (while (< i n)
+      (if (= (sizeof AmCodecWord) 8) (set! c (ptr-load-u8 s i))
+        (let-mv ((p (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf p8 (+ (ptr-addr s) i) 0 0 0)
+          (set! c (ptr-load-u8 p 0))))
+      (if (= c limit) (return (+ i 1)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Share one byte loop for IDs (0) and routes (1), whose letters may be capitals too.
 (def- scan ((s (ptr u8)) (n i64) (limit i64) (mode i64)) -> i64
   (if (ptr-null? s) (return 0))
-  (let ((i i64 0) (prev i64 0) (c i64 0))
-    (if (!= mode 2)
-      (progn
-        (if (or (= n 0) (> n limit)) (return 0))
-        (if (= mode 1)
-          (progn
-            (if (!= (ptr-load-u8 s 0) 47) (return 0))
-            ;; The first slash cannot be followed by another slash.
-            (set! c 47)
-            (set! i 1)))))
+  (if (or (= n 0) (> n limit)) (return 0))
+  (if (= mode 1) (if (!= (ptr-load-u8 s 0) 47) (return 0)))
+  (let ((i i64 0) (prev i64 0) (c i64 0) (fold i64 (shl mode 5)))
     (while (< i n)
       (set! prev c)
-      (set! c (ptr-load-u8 s i))
-      (if (= mode 2)
-        (if (= c limit) (return (+ i 1)))
-        (if (not (or (u<= (- c 97) 25) (u<= (- c 48) 9) (= c 95) (= c 45)
-                     (if (= mode 0) (= c 46)
-                       (or (u<= (- c 65) 25) (and (= c 47) (!= prev 47)))))) (return 0)))
+      (if (= (sizeof AmCodecWord) 8) (set! c (ptr-load-u8 s i))
+        (let-mv ((p (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf p8 (+ (ptr-addr s) i) 0 0 0)
+          (set! c (ptr-load-u8 p 0))))
+      (if (not (or (u<= (- (bit-or c fold) 97) 25) (u<= (- c 48) 9) (= c 95) (= c 45)
+                   (if (= mode 0) (= c 46) (and (= c 47) (!= prev 47))))) (return 0))
       (set! i (+ i 1)))
     ;; Only the root route may end in a slash.
-    (return (if (or (= mode 2) (and (= c 47) (!= i 1))) 0 1))))
+    (return (if (and (= c 47) (!= i 1)) 0 1))))
 
 (def am_deep_link_route_valid ((s (ptr u8)) (len u32)) -> i32
   (return (call-leaf scan s len 2048 1)))
 (def am_ascii_id_valid ((s (ptr u8)) (len u32) (max_len u32)) -> i32
   (return (call-leaf scan s len max_len 0)))
 (def am_bytes_have_nul ((s (ptr u8)) (len u32)) -> i32
-  (return (if (= (call-leaf scan s len 0 2) 0) 0 1)))
+  (return (if (or (ptr-null? s) (= (call-leaf find s len 0) 0)) 0 1)))
 
 ;; Validate one complete RFC 3629 scalar at a time, including embedded NUL. n is not negative.
 (def- utf8 ((a i64) (n i64)) -> i64
@@ -137,7 +141,7 @@
       (if (and (= (sizeof AmCodecWord) 8) (> i (- n 8)) (>= n 8))
         (let-mv ((q (ptr u64 mut)) (z (ptr u64 mut))) (call-leaf p64 (- (+ a n) 8) 0 0 0)
           (if (= (bit-and (ptr-load-u64 q 0) 0x8080808080808080) 0) (return 1))))
-      (let ((c i64 (call-leaf rd8 (+ a i))) (more i64 0) (k i64 0))
+      (let ((c i64 (call-leaf rd8 (+ a i))) (more i64 0) (end i64 0))
         (set! i (+ i 1))
         (if (>= c 128)
           (progn
@@ -145,15 +149,15 @@
             ;; surrogate nor above U+10FFFF.
             (if (u> (- c 194) 50) (return 0))
             (set! more (+ 1 (+ (if (>= c 224) 1 0) (if (>= c 240) 1 0))))
-            (if (> more (- n i)) (return 0))
+            (if (> (+ i more) n) (return 0))
             (set! c (bit-and c (shr 63 more)))
-            (while (< k more)
-              (let ((b i64 (bit-xor (call-leaf rd8 (+ (+ a i) k)) 128)))
+            (set! end (+ i more))
+            (while (< i end)
+              (let ((b i64 (bit-xor (call-leaf rd8 (+ a i)) 128)))
                 (if (> b 63) (return 0))
                 (set! c (bit-or (shl c 6) b)))
-              (set! k (+ k 1)))
-            (if (or (= (shr c (+ (* more 5) 1)) 0) (= (shr c 11) 27) (> c 1114111)) (return 0))
-            (set! i (+ i more))))))
+              (set! i (+ i 1)))
+            (if (or (= (shr c (+ (* more 5) 1)) 0) (= (shr c 11) 27) (> c 1114111)) (return 0))))))
     (return 0)))
 
 ;; The runtime's am_utf8_valid. Reject a negative length, and a null span that is not empty.
@@ -163,10 +167,10 @@
 
 ;; An effect payload is a service ID, a newline and a NUL-free UTF-8 body.
 (def am_eff_native_validate_payload ((s (ptr u8)) (len u32)) -> i32
-  (let* ((n i64 len) (body i64 (call-leaf scan s n 10 2)) (rest i64 (- n body)))
+  (let* ((n i64 len) (body i64 (if (ptr-null? s) 0 (call-leaf find s n 10))) (rest i64 (- n body)))
     (if (or (= body 0) (= (call-leaf scan s (- body 1) 64 0) 0) (> rest 8192)) (return -1))
     (let-mv ((b (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf p8 (+ (ptr-addr s) body) 0 0 0)
-      (if (!= (call-leaf scan b rest 0 2) 0) (return -1)))
+      (if (!= (call-leaf find b rest 0) 0) (return -1)))
     (return (if (= (call-leaf utf8 (+ (ptr-addr s) body) rest) 0) -24 0))))
 
 ;;; AMEV v1.
@@ -176,7 +180,7 @@
 (def- event ((w (ptr u32)) (r (ptr u32 mut)) (room i64) (profile i64)) -> i64
   (if (< room 44) (return -1))
   (let* ((head i64 (ptr-load-u32 w 0)) (kind i64 (bit-and head 255)) (n i64 (shr head 16)) (node i64 (ptr-load-u32 w 1))
-         (aux i64 (ptr-load-u32 w 10)) (mask i64 (shl 1 kind)))
+         (aux i64 (ptr-load-u32 w 10)) (mask i64 (bit-and (shl 1 kind) 4294967295)))
     (let-mv ((wq (ptr u64 mut)) (rq (ptr u64 mut))) (call-leaf p64 (ptr-addr w) (ptr-addr r) 0 0)
       ;; The record may overlap the packet. As in C, these fields are read ahead of the first store, the reserved byte behind
       ;; that of the kind, and handler_id and arg3 behind the others.
@@ -231,7 +235,8 @@
               (and (= kind 6) (or (u> a 1099511627776) (< b 0)))
               ;; The remaining range checks apply only to the named kinds.
               (and (= kind 5) (u> b 1))
-              (and (= kind 7) (!= mask 0) (u> b 7))
+              ;; Kind 7, except in the legacy profile.
+              (and (= mask 128) (u> b 7))
               (and (= kind 12) (u> (- a 1024) 536869887))
               (and (= kind 15) (or (u> (- a 16) 4080) (!= (shr (+ b 536870912) 30) 0)))
               (and (= kind 18) (or (!= (shr (+ a 2147483648) 32) 0) (> n 4096)))
@@ -252,21 +257,22 @@
   (let ((w i64 (ptr-load-u32 b 1)))
     (return (if (= (bit-and w 65535) 1) (shr w 16) -1))))
 
-(def- amev ((prof i64) (buf (ptr u32)) (len i64) (hdr (ptr u32 mut)) (recs (ptr u8 mut)) (max_recs i64)) -> i64
+(def- amev ((prof i64) (buf (ptr u32)) (len i64) (hdr (ptr u32 mut)) (recs (ptr u8 mut)) (max_recs i64)) -> i32
   (if (or (> prof 2) (ptr-null? hdr)) (return -1))
-  (let ((flags i64 (call-leaf packet buf len 0x56454d41 20 1048576)) (count i64 0) (i i64 0) (p i64 (+ (ptr-addr buf) 20))
-        (end i64 (+ (ptr-addr buf) len)))
-    (if (u> flags 3) (return -1))
+  ;; The header check of packet, with flags up to 3.
+  (if (or (ptr-null? buf) (u< len 20) (u> len 1048576) (!= (ptr-load-u32 buf 0) 0x56454d41)
+          (!= (bit-and (ptr-load-u32 buf 1) 0xfffcffff) 1)) (return -1))
+  (let ((count i64 0) (i i64 0) (p i64 (+ (ptr-addr buf) 20)) (end i64 (+ (ptr-addr buf) len)))
     ;; The header may overlap the packet, so each field is read behind the store of the one before.
     (let-mv ((h (ptr u16 mut)) (z (ptr u16 mut))) (call-leaf p16 (ptr-addr hdr) 0 0 0)
-      (ptr-put-u16! h 0 flags))
+      (ptr-put-u16! h 0 (shr (ptr-load-u32 buf 1) 16)))
     (progn
       (ptr-put-u32! hdr 1 (ptr-load-u32 buf 2))
       (ptr-put-u32! hdr 2 (ptr-load-u32 buf 3))
       (set! count (ptr-load-u32 buf 4))
       (ptr-put-u32! hdr 3 count)
-      (if (or (> count 1024) (> count max_recs) (> (* count 44) (- len 20))
-              (and (!= count 0) (ptr-null? recs))) (return -1))
+      (if (or (and (!= count 0) (ptr-null? recs)) (> count 1024) (> count max_recs)
+              (> (* count 44) (- len 20))) (return -1))
       (while (< i count)
         (let-mv ((w (ptr u32 mut)) (r (ptr u32 mut))) (call-leaf p32 p (+ (ptr-addr recs) (shl i 6)) 0 0)
           (let* ((rc i64 (call-leaf event w r (- end p) prof)) (n i64 (bit-and rc 65535)) (s i64 (+ p 44)) (kind i64 0))
@@ -275,10 +281,10 @@
             (if (!= n 0) (if (= (call-leaf utf8 s n) 0) (return -24)))
             ;; DEEP_LINK text is a route and NATIVE_EVENT text has no NUL. Looking after UTF-8 keeps its early exit.
             (if (!= rc n) (return -1))
-            (if (or (= kind 14) (= kind 18))
+            (if (>= kind 14)
               (let-mv ((text (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf p8 s 0 0 0)
-                (let ((x i64 (call-leaf scan text n (if (= kind 14) 2048 0) (if (= kind 14) 1 2))))
-                  (if (if (= kind 14) (= x 0) (!= x 0)) (return -1)))))
+                (if (or (and (= kind 14) (= (call-leaf scan text n 2048 1) 0))
+                        (and (= kind 18) (!= (call-leaf find text n 0) 0))) (return -1))))
             (set! p (+ s n))))
         (set! i (+ i 1)))
       (if (!= p end) (return -1))
@@ -286,9 +292,9 @@
 
 (def am_amev_decode_profile ((profile u32) (buf (ptr u32)) (len usize) (hdr (ptr u32 mut)) (recs (ptr u8 mut))
                              (max_recs u32)) -> i32
-  (return (call-leaf int (call-leaf amev profile buf len hdr recs max_recs))))
+  (return (call-leaf amev profile buf len hdr recs max_recs)))
 (def am_amev_decode ((buf (ptr u32)) (len usize) (hdr (ptr u32 mut)) (recs (ptr u8 mut)) (max_recs u32)) -> i32
-  (return (call-leaf int (call-leaf amev 0 buf len hdr recs max_recs))))
+  (return (call-leaf amev 0 buf len hdr recs max_recs)))
 
 ;; Host event writers. Return the bytes written, or -1 if they do not fit.
 (def am_amev_write_header ((buf (ptr u32 mut)) (cap usize) (flags u32) (view_epoch u32) (frame_seq u32)
@@ -419,9 +425,8 @@
   ;; Nulls, the length floor with its vacuous ceiling, the magic and the version, in that order.
   (if (or (ptr-null? buf) (u< len 24) (!= (ptr-load-u32 buf 0) 0x524d4d41)
           (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))
-  (let ((w1 i64 (ptr-load-u32 buf 1)))
-    (ptr-put-u16! round 0 (shr w1 16))
-    (ptr-put-u64! token 0 (bit-or (ptr-load-u32 buf 2) (shl (ptr-load-u32 buf 3) 32))))
+  (ptr-put-u16! round 0 (shr (ptr-load-u32 buf 1) 16))
+  (ptr-put-u64! token 0 (bit-or (ptr-load-u32 buf 2) (shl (ptr-load-u32 buf 3) 32)))
   (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))
   (let ((n i64 (ptr-load-u32 buf 5)))
     (ptr-put-u32! res_count 0 n)
@@ -432,11 +437,8 @@
 
 (def am_pw_begin ((w (ptr u32 mut)) (buf (ptr u8 mut)) (cap u32) (count_only u32)) -> void
   (let ((only i64 (bit-and count_only 255)))
-    (if (= (sizeof AmCodecWord) 8)
-      (progn
-        (ptr-put-u32! w 0 (bit-and (ptr-addr buf) 4294967295))
-        (ptr-put-u32! w 1 (shr (ptr-addr buf) 32)))
-      (ptr-put-u32! w 0 (bit-and (ptr-addr buf) 4294967295)))
+    (ptr-put-u32! w 0 (bit-and (ptr-addr buf) 4294967295))
+    (if (= (sizeof AmCodecWord) 8) (ptr-put-u32! w 1 (shr (ptr-addr buf) 32)))
     (ptr-put-u32! w (shr (offsetof AmPw cap) 2) cap)
     (ptr-put-u32! w (shr (offsetof AmPw len) 2) 20)
     (ptr-put-u32! w (shr (offsetof AmPw ops) 2) 0)
@@ -610,11 +612,8 @@
               (ptr-put-u64! p 0 lo)
               (ptr-put-u16! r 0 n)
               (if (< n 8)
-                (let-mv ((d (ptr u8 mut)) (from (ptr u8 mut))) (call-leaf p8 (- (+ buf end) n) (ptr-addr s) 0 0)
-                  (let ((i i64 0))
-                    (while (< i n)
-                      (ptr-put-u8! d i (ptr-load-u8 from i))
-                      (set! i (+ i 1))))
+                (progn
+                  (call-leaf copy (- (+ buf end) n) (ptr-addr s) n)
                   (return)))
               ;; As in copy: whole words, then the last one, which was loaded first and may overlap them.
               (let-mv ((d (ptr u64 mut)) (from (ptr u64 mut))) (call-leaf p64 (- (+ buf end) n) (ptr-addr s) 0 0)
@@ -683,7 +682,6 @@
 
 ;; Typed pointers to an address, for the message and for a digest.
 (def- sha-from ((addr i64)) -> (values (ptr u64) (ptr u8)) (return (values addr addr)))
-(def- sha-to ((addr i64)) -> (values (ptr u64 mut) i64) (return (values addr 0)))
 
 ;; Compress the block in the first 64 bytes of work. The schedule fills 256 bytes, and the chaining state follows it.
 ;; The rounds start at the one for byte `from` of the schedule: 0, or 248 if sha-msg only clears registers.
@@ -833,8 +831,7 @@
   (let ((x i64 0) (i i64 24))
     (while (>= i 0)
       (set! x (bswap64 (load-u64 state (bit-and i 31))))
-      (if (<= i (- out_len 8))
-        (let-mv ((o (ptr u64 mut)) (z i64)) (call-leaf sha-to (+ out i)) (ptr-put-u64! o 0 x)))
+      (if (<= i (- out_len 8)) (call-leaf wr64 (+ out i) x))
       (set! i (- i 8)))
     (if (!= wipe 0)
       (progn
@@ -860,10 +857,10 @@
       (let-mv ((b (ptr u8 mut)) (z (ptr u8 mut))) (call-leaf p8 (+ d p) 0 0 0)
         (let ((tag i64 (ptr-load-u8 b 0)))
           (set! p (+ p 1))
-          (if (!= (bit-and tag 254) 4)
+          (if (<= tag 3) (return p))
+          (if (> tag 5)
             (progn
-              (if (<= tag 3) (return p))
-              (if (and (= tag 8) (>= (- n p) 2)) (if (u< (call-leaf rd16 (+ d p)) tc) (return (+ p 2))))
+              (if (and (= tag 8) (<= (+ p 2) n)) (if (u< (call-leaf rd16 (+ d p)) tc) (return (+ p 2))))
               (return -22))))))
     (return -22)))
 
@@ -884,7 +881,8 @@
       ;; One load decides a short ASCII name.
       (if (and (= (sizeof AmCodecWord) 8) (<= k 8) (<= (+ pos 10) n))
         (if (= (bit-and (shl (ptr-load-u64 w 0) (- 64 (shl k 3))) 0x8080808080808080) 0) (return end)))
-      (return (if (= (call-leaf utf8 (+ (+ d pos) 2) k) 0) -22 end)))))
+      (if (= (call-leaf utf8 (+ (+ d pos) 2) k) 0) (return -22))
+      (return end))))
 
 ;; Walk the named types and the root of a descriptor whose count is tc. Store each type's offset unless types is 0.
 ;; Return the root's offset or AM_ERR_VERIFY.
@@ -898,7 +896,7 @@
         (if (or (< p 0) (> (+ p 2) n) (u> (- kind 6) 1)) (return -22))
         (let ((count i64 (call-leaf rd16 (+ d p))))
           (set! p (+ p 2))
-          (if (and (!= strict 0) (or (> count 255) (and (= kind 7) (= count 0)))) (return -22))
+          (if (and (!= strict 0) (or (> count 255) (< count (- kind 6)))) (return -22))
           (while (> count 0)
             (set! p (call-leaf name d n p strict))
             (if (< p 0) (return -22))
@@ -959,8 +957,8 @@
 
 ;; Record the first error of an execution context and return it.
 (def- fail ((c i64) (rc i64)) -> i64
-  (let ((trap i64 (+ c (offsetof AmExecCtx trap))))
-    (if (= (call-leaf rd32 trap) 0) (call-leaf wr32 trap rc))
+  (let-mv ((p (ptr u32 mut)) (z (ptr u32 mut))) (call-leaf p32 (+ c (offsetof AmExecCtx trap)) 0 0 0)
+    (if (= (ptr-load-u32 p 0) 0) (ptr-put-u32! p 0 (bit-and rc 4294967295)))
     (return rc)))
 
 ;; Spend work units. Running short spends them all and is AM_ERR_FUEL. The budget is signed and may be any number, so it
@@ -1060,8 +1058,8 @@
                       (if (or (!= (bit-and x 65535)
                                 (bit-or tag (shl (bit-and (ptr-load-u32 sw (shr (offsetof AmArena arena_id) 2)) 255) 8)))
                             (u> len (- (- used 8) off))) (return 0))
-                      (if (= tag 2) (return p))
                       ;; A payload below 8 bytes has no room for a struct's field count, which may lie behind the arena.
+                      (if (= tag 2) (return p))
                       (return (if (cond ((= tag 3) (= (bit-and len 7) 0))
                                         ((= tag 6) (= len 16))
                                         (t (and (>= len 8) (= len (+ (shl (ptr-load-u32 hw 3) 3) 8))))) p 0)))))))))
@@ -1085,7 +1083,7 @@
 (def am_schema_check ((desc (ptr u8)) (len u32)) -> i32
   (let-mv ((root i64) (types i64)) (call-leaf sd-walk 0 (ptr-addr desc) len 1)
     ;; Without an arena, a good descriptor with named types ends in AM_ERR_OOM.
-    (return (if (or (>= root 0) (= root -7)) 0 -22))))
+    (return (if (= root -22) -22 0))))
 
 ;; Bounded offset-only index walk for already-validated dev slot descriptors.
 (def am_sd_index ((ctx (ptr u8 mut)) (desc (ptr u8)) (desc_len u32) (out_types (ptr u32 mut))
@@ -1123,25 +1121,23 @@
 ;; Match a struct value against the named type at toff. Return the meta of its fields, or -1 if they differ. Bit 26 is
 ;; set until the first field, and until then a constructor's meta has the length of its name at bit 18.
 (def- struct-type ((p i64) (d i64) (n i64) (toff i64) (idx i64)) -> i64
-  (let-mv ((h (ptr u32 mut)) (k (ptr u8 mut))) (call-leaf p32-8 (+ p 8) (+ d toff) 0 0)
-    (let* ((tag i64 (ptr-load-u32 h 0)) (q i64 (call-leaf skip-name d (+ toff 1))) (count i64 (call-leaf rd16 (+ d q)))
-           (left i64 (bit-and tag 65535)) (meta i64 0x4030000))
-      (set! q (+ q 2))
-      (if (!= (ptr-load-u8 k 0) 6)
-        (progn
-          ;; Skip the constructors before this one.
-          (if (>= left count) (return -1))
-          (while (>= left 0)
-            (let ((at i64 q))
-              (set! q (call-leaf skip-name d q))
-              (set! count (call-leaf rd16 (+ d q)))
-              (set! meta (+ 0x4020000 (shl (- (- q at) 2) 18)))
-              (set! q (+ q 2)))
-            (if (> left 0) (set! q (call-leaf skip-fields d n q count)))
-            (set! left (- left 1)))
-          (set! left 0)))
-      (return (if (and (= left 0) (= (shr tag 16) (+ idx 1)) (= (ptr-load-u32 h 1) count))
-                (bit-or (+ meta q) (shl count 32)) -1)))))
+  (let* ((h i64 (call-leaf rd64 (+ p 8))) (q i64 (call-leaf skip-name d (+ toff 1))) (count i64 (call-leaf rd16 (+ d q)))
+         (left i64 (bit-and h 65535)) (meta i64 0x4030002))
+    (if (!= (call-leaf rd8 (+ d toff)) 6)
+      (progn
+        ;; Skip the constructors before this one.
+        (if (>= left count) (return -1))
+        (set! h (- h left))
+        (while (= n n)
+          (let ((at i64 (+ q 2)))
+            (set! q (call-leaf skip-name d at))
+            (set! count (call-leaf rd16 (+ d q)))
+            (set! meta (+ 0x4020002 (shl (- (- q at) 2) 18))))
+          (if (= left 0) (break))
+          (set! q (- (call-leaf skip-fields d n (+ q 2) count) 2))
+          (set! left (- left 1)))))
+    (return (if (= h (shl (+ (+ idx 1) (shl count 16)) 16))
+              (bit-or (+ meta q) (shl count 32)) -1))))
 
 ;; 1 if a value is of scalar type `tag`: nil, a boolean, a 59-bit integer or a string.
 (def- scalar ((c i64) (v i64) (tag i64)) -> i64
@@ -1163,7 +1159,7 @@
     (if (= tag 4) (return (values (+ (+ at 65537) (if (= v 1) 0 0x100000000)) v)))
     (if (= h 0) (set! h (call-leaf resolve c v (if (= tag 5) 3 4))))
     (if (= h 0) (return (values -1 0)))
-    (if (= tag 5) (return (values (+ (+ at 0x4000001) (shl (shr (call-leaf rd32 (+ h 4)) 3) 32)) (+ h 8))))
+    (if (= tag 5) (return (values (+ (+ at 0x4000001) (shl (call-leaf rd32 (+ h 4)) 29)) (+ h 8))))
     (set! idx (call-leaf rd16 (+ (+ d at) 1)))
     (return (values (call-leaf struct-type h d n (call-leaf rd32 (+ types (shl idx 2))) idx) (+ h 16)))))
 
@@ -1289,7 +1285,7 @@
           (if (= kids 0) (return -10))
           (set! v (call-leaf rd64 (+ kids 8)))
           (set! kids (call-leaf rd64 (+ kids 16)))
-          (if (!= kids 1) (set! meta (+ meta 0x100000000))))
+          (set! meta (+ meta (if (= kids 1) 0 0x100000000))))
         (progn
           (set! v (call-leaf rd64 kids))
           (set! kids (+ kids 8))
@@ -1636,7 +1632,7 @@
 
 ;; Open a wire STRUCT or ADT against the reference at `at`. Return the meta of its fields, their count shifted by 18,
 ;; and the position of the first, or an error in place of that.
-(def- open-wire ((s i64) (n i64) (start i64) (d i64) (dn i64) (types i64) (tc i64) (at i64) (tag i64))
+(def- open-wire ((s i64) (n i64) (start i64) (d i64) (dn i64) (types i64) (at i64) (tag i64))
   -> (values i64 i64)
   (let* ((idx i64 (call-leaf rd16 (+ (+ d at) 1))) (toff i64 (call-leaf rd32 (+ types (shl idx 2)))) (word i64 0)
          (pos i64 0))
@@ -1693,7 +1689,7 @@
            (set! pos (+ pos x)))
           ((<= tag 5) (set! new (bit-or (+ at 1) (shl (- 5 tag) 16))))
           (t
-           (let-mv ((word i64) (next i64)) (call-leaf open-wire s n pos d dn types tc at tag)
+           (let-mv ((word i64) (next i64)) (call-leaf open-wire s n pos d dn types at tag)
              (if (< next 0) (return next))
              (set! pos next)
              (set! left (bit-and (shr word 18) 255))
