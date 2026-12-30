@@ -390,9 +390,9 @@
          (fx= (su/read-uv (ext-bytes-from-str wide) 0 5 0 0) 25769803775)
          (fx= (su/read-uv (ext-bytes-from-str (cat (sub wide 0 4) (cat (bytes-byte 143) (bytes-byte 1)))) 0 6 0 0) -1))))
 
-;; Run check on the attached view of a flushed one-doc index holding text, or fail.
-(def- with-attached ((text str) (check (fn (sa/SearchSegAttached) bool))) -> bool
-  (let* ((idx (sr/search-flush-delta (mk-idx (list (cons 7 text)))))
+;; Run check on the attached view of a flushed index holding rows, or fail.
+(def- with-attached ((rows (list (pair i64 str))) (check (fn (sa/SearchSegAttached) bool))) -> bool
+  (let* ((idx (sr/search-flush-delta (mk-idx rows)))
          (seg (car (sr/search-index-segs idx))))
     (match (ss/search-seg-encode (sd1 1.0) seg)
       ((res/Err _) nil)
@@ -431,16 +431,20 @@
          (fx= (acode (sa/search-del-decode-ext (ext-bytes-from-str (sub junk 0 52)))) 3)
          (fx= (acode (sa/search-del-decode-ext (ext-bytes-from-str (sub junk 0 51)))) 2)
          ;; A doc without terms has an ordinary small price, not the corrupt over-budget one.
-         (with-attached ""
+         (with-attached (list (cons 7 ""))
            (lambda ((att sa/SearchSegAttached)) -> bool
              (bind (bytes shared longest)
                    (smg/admf-merge-price (sa/searchsegattached-view att) 1 32)
                (and (fx= bytes 40) (fx= shared 0) (fx= longest 0)))))
-         ;; Asking for no prefix hits returns none, while one hit is there to take.
-         (with-attached "alpha"
+         ;; Three docs match "a", so a page of two proves the walk spends k as it takes hits, and
+         ;; a deleted first ordinal doesn't spend it.
+         (with-attached (list (cons 7 "alpha") (cons 9 "alpine") (cons 11 "alps"))
            (lambda ((att sa/SearchSegAttached)) -> bool
              (and (null (sa/mseg-take-k-pref12 att (map) "a" 0))
-                  (equal (sa/mseg-take-k-pref12 att (map) "a" 1) (list 7))))))))
+                  (equal (sa/mseg-take-k-pref12 att (map) "a" 1) (list 7))
+                  (equal (sa/mseg-take-k-pref12 att (map) "a" 2) (list 7 9))
+                  (equal (sa/mseg-take-k-pref12 att (map) "a" 3) (list 7 9 11))
+                  (equal (sa/mseg-take-k-pref12 att (map 0 t) "a" 1) (list 9))))))))
 
 ;; Fill an i32 vector from a list, starting at index i.
 (def- i32-fill ((xs (list i64)) (i i64) (out !i32-vec)) -> !i32-vec

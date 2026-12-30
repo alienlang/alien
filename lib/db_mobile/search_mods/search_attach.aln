@@ -1320,14 +1320,14 @@
   (def- ord-pk ((v SearchSegView) (ord i64)) -> i64
     (i61-at (searchsegview-raw v) (fx+ (searchsegview-doc-table-off v) (fx* ord (doc-stride (searchsegview-nfields v))))))
 
-  ;; Live PKs of the checked ordinals: at most k of them in front of reversed `pks` when k >= 0, else all of them
-  ;; in the set `acc` (100% tail-recursive).
+  ;; Live PKs of the checked ordinals: at most k of them in front of reversed `pks` when k >= 0, which never
+  ;; touches `acc`, else all of them in `acc`. A deleted ordinal never reaches the doc table (tail-recursive).
   (def- mseg-ords-pks ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64)) (k i64)
                        (pks (list i64)) (acc (map i64 bool))) -> (values (list i64) (map i64 bool))
     (if (or (null ords) (fx= k 0))
       (values pks acc)
-      (let ((gone (mseg-is-deleted-p att ov-del (car ords)))
-            (pk (ord-pk (searchsegattached-view att) (car ords))))
+      (let* ((gone (mseg-is-deleted-p att ov-del (car ords)))
+             (pk (if gone 0 (ord-pk (searchsegattached-view att) (car ords)))))
         (mseg-ords-pks att ov-del (cdr ords) (if (or gone (fx< k 0)) k (fx- k 1))
                        (if (or gone (fx< k 0)) pks (cons pk pks))
                        (if (or gone (fx>= k 0)) acc (put acc pk t))))))
@@ -1350,8 +1350,8 @@
     (let ((ords (search-seg-view-pref12-postings (searchsegattached-view att) pref)))
       (if (null ords) acc (mseg-add-ords att ov-del ords acc))))
 
-  ;; Walk the terms [lo..hi) from entry ti <= lo of the same block on. With k >= 0 it prepends at most k live PKs per term to pks,
-  ;; else it adds all live PKs to acc; a term with a bad span has none and a damaged entry ends the walk (100% tail-recursive).
+  ;; Walk the terms [lo..hi) from entry ti <= lo of the same block on. With k >= 0 it prepends at most k live PKs per term to
+  ;; pks and never touches acc, else it adds all live PKs to acc. A bad span has none; damage ends the walk (tail-recursive).
   (def- walk-range ((att SearchSegAttached) (ov-del (map i64 bool)) (lo i64) (hi i64) (k i64) (ti i64) (pos i64) (ecnt i64)
                     (plen i64) (pks (list i64)) (acc (map i64 bool))) -> (values (list i64) (map i64 bool))
     (let ((v (searchsegattached-view att)))
@@ -1372,10 +1372,10 @@
       acc
       (bind (_pks out) (walk-range att ov-del ti hi -1 (fxand ti -16) 0 0 0 nil acc) out)))
 
-  ;; Take at most k live ascending PKs from the checked ordinals ords.
+  ;; Take at most k live ascending PKs from the checked ordinals ords; the untouched set is ov-del itself.
   (def- mseg-take-k-ords ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64)) (k i64)
                           (acc (list i64))) -> (list i64)
-    (bind (pks _acc) (mseg-ords-pks att ov-del ords (if (fx< k 0) 0 k) acc (map)) (reverse pks)))
+    (bind (pks _acc) (mseg-ords-pks att ov-del ords (if (fx< k 0) 0 k) acc ov-del) (reverse pks)))
 
   ;; Collect up to k live ascending PKs for 1/2-cp prefix pref from SegMapped.
   (def mseg-take-k-pref12 ((att SearchSegAttached) (ov-del (map i64 bool)) (pref str) (k i64)) -> (list i64)
@@ -1393,7 +1393,7 @@
     (if (fx<= k 0)
       nil
       (let* ((r (search-seg-view-prefix-range (searchsegattached-view att) pref)) (lo (car r)))
-        (bind (pks _acc) (walk-range att ov-del lo (cdr r) k (fxand lo -16) 0 0 0 nil (map))
+        (bind (pks _acc) (walk-range att ov-del lo (cdr r) k (fxand lo -16) 0 0 0 nil ov-del)
           (su/take-i64 (su/dedup-i64 (su/sort-i64 pks) nil 0 nil) k nil)))))
 
   ;; Add the ordinals below nd of the set bits in b, which is what is left of byte i-1, and in bm[i..] to acc (100% tail-recursive).

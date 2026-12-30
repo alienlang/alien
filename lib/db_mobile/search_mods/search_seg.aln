@@ -486,9 +486,9 @@
                               (if (sa/del-bit-p bm nd (fx+ o 0)) (fx+ acc 1) acc))))))
 
   ;; Verify for the terms ti..nt-1 of a segment in memory that adj-m has exactly their deleted postings, and nothing else if seen
-  ;; terms in front of them are in it. A materialized segment, which has no cs, is also checked for ascending terms and postings
-  ;; (100% tail-recursive).
-  (def- del-adjs-match-p ((cs (? sv/CompactSeg)) (tvec (vec str)) (pvec (vec (vec srch/Posting))) (ti i64) (nt i64) (nd i64)
+  ;; terms in front of them are in it. A compact segment has no pvec and reads its postings from cs, while a materialized
+  ;; one is also checked for ascending terms and postings (100% tail-recursive).
+  (def- del-adjs-match-p ((cs (? sv/CompactSeg)) (tvec (vec str)) (pvec (? (vec (vec srch/Posting)))) (ti i64) (nt i64) (nd i64)
                           (bm str) (adj-m (map str i64)) (prev-tm str) (seen i64)) -> bool
     (if (fx>= ti nt)
       (fx= seen (len adj-m))
@@ -496,8 +496,8 @@
              (dc (cond
                    ((not (null cs))
                     (let ((po (sv/compactseg-post-off cs)))
-                      (count-del-postings cs (vec) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) nd bm -1 0)))
-                   ((fx> (su/str-cmp tm prev-tm) 0) (let ((pv (vec-ref pvec ti))) (count-del-postings nil pv 0 (vec-len pv) nd bm -1 0)))
+                      (count-del-postings cs #() (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) nd bm -1 0)))
+                   ((and (not (null pvec)) (fx> (su/str-cmp tm prev-tm) 0)) (let ((pv (vec-ref pvec ti))) (count-del-postings nil pv 0 (vec-len pv) nd bm -1 0)))
                    (t -1)))
              (av (map-get-or adj-m tm -1)))
         (and (fx= dc (if (fx< av 0) 0 (fx+ av 0)))
@@ -511,7 +511,7 @@
       (let ((att (srch/searchseg-mapped sg)) (cs (srch/searchseg-compact sg)))
         (cond
           ((not (null att)) (sa/del-complete-p (sa/searchsegattached-view att) bm nd adj-m aks))
-          ((not (null cs)) (del-adjs-match-p cs (sv/compactseg-terms cs) (vec) 0 (sv/compactseg-nt cs) nd bm adj-m "" 0))
+          ((not (null cs)) (del-adjs-match-p cs (sv/compactseg-terms cs) nil 0 (sv/compactseg-nt cs) nd bm adj-m "" 0))
           (t
            (let ((tvec (srch/searchseg-terms sg)) (pvec (srch/searchseg-postings sg)))
              (and (fx= (vec-len tvec) (vec-len pvec)) (del-adjs-match-p nil tvec pvec 0 (vec-len tvec) nd bm adj-m "" 0))))))))

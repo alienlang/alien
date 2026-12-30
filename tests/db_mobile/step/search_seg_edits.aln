@@ -36,10 +36,12 @@
                                (sseg/search-seg-wrap-adms (dummy-fp) 2 owner 3 100 1 raw))))))
 
   ;; Length, magic, version and CRC guards shared by ADMF and ADMD: errors 2 to 5 give codes first to first + 3.
+  ;; A buffer with both a bad magic and a bad version reports the magic, because that check comes first.
   (def envelope-failure ((open-code (fn (str) i64)) (raw str) (short-len i64) (first i64)) -> i64
     (let ((last (fx- (len raw) 1)))
       (first-failure
         (list (cons (sub raw 0 short-len) 2) (cons (patch raw (list (b1 0 88))) 3) (cons (forge raw (list (b4 4 2))) 4)
+              (cons (forge raw (list (b1 0 88) (b4 4 2))) 3)
               (cons (patch raw (list (b1 last (fxxor (char-code-at raw last) 1)))) 5))
         (lambda ((r (pair str i64))) -> bool (fx= (open-code (car r)) (cdr r)))
         (lambda ((r (pair str i64))) -> i64 (fx+ first (fx- (cdr r) 2))))))
