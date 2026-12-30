@@ -861,7 +861,7 @@
              ((r/Err e) (r/Err e))
              ((r/Ok exts) (r/Ok (make-revtail nil (map) exts)))))))))
 
-  ;; True iff any entry in xs carries cRLReason = 8 (removeFromCRL, forbidden in non-delta CRLs per RFC 5280 §5.3.1).
+  ;; True iff any entry in xs carries cRLReason = 8 (removeFromCRL, forbidden in non-delta CRLs per RFC 5280 Section 5.3.1).
   (def- entries-has-remove-from-crl? ((xs (list CrlEntry))) -> bool
     (cond
       ((null xs) nil)
@@ -1086,8 +1086,11 @@
       ((fx< n 128) (bytes-byte n))
       ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
       ((fx< n 65536) (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))
-      (t (cat (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255))
-              (bytes-byte (fxand n 255))))))
+      ((fx< n 16777216)
+       (cat (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255))
+            (bytes-byte (fxand n 255))))
+      (t (cat (bytes-byte 132) (bytes-byte (fxshr n 24)) (bytes-byte (fxand (fxshr n 16) 255))
+              (bytes-byte (fxand (fxshr n 8) 255)) (bytes-byte (fxand n 255))))))
 
   ;; Wrap body with DER tag byte and canonical length.
   (def- der-wrap ((tag i64) (body str)) -> str (cat (bytes-byte tag) (der-len (len body)) body))
@@ -1133,27 +1136,45 @@
              (ent (der-wrap 48 (cat (der-uint ser) (der-time ru) rext))))
         (enc-rev-entries (cdr xs) (strbuf-push-str! sb ent)))))
 
-  ;; True iff every revoked entry tuple has non-negative serial, non-negative timestamp, and valid reason.
-  (def- revoked-entries-valid? ((xs (list (pair int (pair i64 i64))))) -> bool
-    (cond
-      ((null xs) t)
-      (t
-       (let ((it (car xs)))
-         (and (>= (car it) 0) (fx>= (car (cdr it)) 0)
-              (fx>= (cdr (cdr it)) -1) (fx<= (cdr (cdr it)) 10)
-              (not (fx= (cdr (cdr it)) 7)) (not (fx= (cdr (cdr it)) 8))
-              (revoked-entries-valid? (cdr xs)))))))
+  ;; True iff unix fits the RFC 5280 times this builder can encode exactly, from 1970 through
+  ;; 9999-12-31T23:59:59Z. Past that end the calendar has no date to give, so the builder must
+  ;; refuse instead of letting der-time fall back to 1970 and signing the wrong validity.
+  (def- builder-time-ok? ((unix i64)) -> bool
+    (and (fx>= unix 0) (fx<= unix 253402300799)))
+
+  ;; True iff n is a non-negative integer whose DER content, sign pad included, fits the 64-byte
+  ;; cap the parser enforces. That cap leaves 511 value bits, since a set 512th bit needs a pad.
+  (def- builder-uint-ok? ((n int)) -> bool
+    (and (>= n 0) (fx<= (xcrypto/int-bit-len n) 511)))
+
+  ;; Classify revoked entries in one pass: 0 when every serial, timestamp, and reason is valid and
+  ;; serials are unique, 1 for a malformed entry, and 2 for a duplicate serial.
+  (def- revoked-entries-status ((xs (list (pair int (pair i64 i64)))) (seen (map str bool))) -> i64
+    (if (null xs)
+      0
+      (let* ((it (car xs)) (ser (car it)) (ru (car (cdr it))) (rc (cdr (cdr it))))
+        (cond
+          ((or (not (builder-uint-ok? ser)) (not (builder-time-ok? ru))
+               (fx< rc -1) (fx> rc 10) (fx= rc 7) (fx= rc 8))
+           1)
+          ((has seen (uint->hex-lower ser)) 2)
+          (t (revoked-entries-status (cdr xs) (put seen (uint->hex-lower ser) t)))))))
 
   ;; Build a signed RFC 5280 v2 CRL using issuer's subject DN and 32-byte Ed25519 private seed.
   (def x509-crl-build-ed25519 ((issuer xext/X509Cert) (ed-seed str) (crl-num int)
                                (this-upd i64) (next-upd i64)
                                (revoked (list (pair int (pair i64 i64))))) -> (r/Result str str)
+    (let ((status (revoked-entries-status revoked (map))))
     (cond
       ((not (fx= (len ed-seed) 32)) (r/Err "x509_crl: Ed25519 seed must be 32 bytes"))
-      ((or (fx< this-upd 0) (fx< next-upd 0)) (r/Err "x509_crl: negative CRL timestamp"))
+      ((or (not (builder-time-ok? this-upd)) (not (builder-time-ok? next-upd)))
+       (r/Err "x509_crl: CRL timestamp out of range"))
       ((fx< next-upd this-upd) (r/Err "x509_crl: nextUpdate precedes thisUpdate"))
       ((< crl-num 0) (r/Err "x509_crl: negative cRLNumber"))
-      ((not (revoked-entries-valid? revoked)) (r/Err "x509_crl: invalid revoked entry serial/timestamp/reason"))
+      ((not (builder-uint-ok? crl-num)) (r/Err "x509_crl: cRLNumber exceeds 64-byte DER INTEGER cap"))
+      ((fx= status 2) (r/Err "x509_crl: duplicate revoked certificate serial"))
+      ((not (fx= status 0))
+       (r/Err "x509_crl: invalid revoked entry serial/timestamp/reason"))
       (t
        (let* ((alg (der-wrap 48 (der-wrap 6 (hx "2b6570"))))
               (iss-der (xext/x509name-raw-der (xext/x509cert-subject issuer)))
@@ -1169,7 +1190,7 @@
          (match (crypto/ed25519-sign ed-seed tbs)
            ((r/Err e) (r/Err e))
            ((r/Ok sig)
-            (r/Ok (der-wrap 48 (cat tbs alg (der-wrap 3 (cat (bytes-byte 0) sig)))))))))))
+            (r/Ok (der-wrap 48 (cat tbs alg (der-wrap 3 (cat (bytes-byte 0) sig))))))))))))
 
   ;; Encode a DER CRL into RFC 7468 PEM ("X509 CRL").
   (def x509-crl-to-pem ((der str)) -> (r/Result str str)
