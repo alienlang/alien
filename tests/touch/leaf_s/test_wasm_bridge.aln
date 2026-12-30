@@ -101,21 +101,21 @@
     (vec "wrong pending flags" "release" 0 "(shl (- 3 rc) 32)" "(shl (- 4 rc) 32)")
     (vec "exclusive list maximum" "release" 0 "(u<= count (countof AmWasmVarListStorage heights))"
          "(u< count (countof AmWasmVarListStorage heights))")
-    (vec "wrong handle generation shift" "release" 0 "(shl gen 16)" "(shl gen 15)")
+    (vec "wrong handle generation shift" "release" 0 "(shr h 16)" "(shr h 17)")
     (vec "stale tape event accepted" "dev" 0
          "(or (= n 0) (!= token (ptr-load-u64 tape (shr (offsetof AmWasmDevTape pending_token) 3))))" "(= n 0)")
     (vec "exclusive AOT capability maximum" "aot" 0 "(u> cap 4294967295)" "(u> cap 4294967294)")
     (vec "stale region reuse" "release" 1 "(u>= at end)" "(u< at end)")
     (vec "random seed dropped" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "0")
     (vec "random seed cut to its low half" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "(shl random 32)")
-    (vec "step reads bytecode buffer" "release" 2 "(c-step (static-get appw) (call-leaf am_wasm_b_input 1)"
-         "(c-step (static-get appw) (call-leaf am_wasm_b_input 0)")
-    (vec "wrong measure reply buffer" "release" 2 "(c-measures (static-get appw) x (call-leaf am_wasm_b_input 2)"
-         "(c-measures (static-get appw) x (call-leaf am_wasm_b_input 1)")
+    (vec "step reads bytecode buffer" "release" 2 "(call-leaf am_wasm_b_input (+ op 1))"
+         "(call-leaf am_wasm_b_input (if (= op 0) 0 (+ op 1)))")
+    (vec "wrong measure reply buffer" "release" 2 "(call-leaf am_wasm_b_input (+ op 1))"
+         "(call-leaf am_wasm_b_input (if (= op 1) 1 (+ op 1)))")
     (vec "wrong delta output buffer" "dev" 5 "(b-output rc 0 (b-input 0) (load-u32 scratch 0)"
          "(b-output rc 0 (b-input 1) (load-u32 scratch 0)")
-    (vec "wrong animation slot passed to encoder" "release" 4 "(s-handle (bit-and h 65535) (shr h 16))"
-         "(s-handle 0 (shr h 16))")
+    (vec "wrong animation slot passed to encoder" "release" 4 "(s-handle h)"
+         "(s-handle (bit-and h -65536))")
     (vec "shifted window overscan" "release" 4 "y vp overscan" "y vp (+ overscan 1)")
     (vec "measures admitted during patch" "release" 0 "0xf78a428885c4105" "0xf78a428885c4305")
     (vec "delta admitted without code" "dev" 0 "0xf78a428885c4105" "0xf78a628885c4105")
@@ -133,12 +133,12 @@
     (vec "wrong render-row metadata selector" "aot" 3 "(call-leaf app-meta 4)" "(call-leaf app-meta 2)")
     (vec "swapped AOT capability and row values" "aot" 3 "off n cap row))" "off n row cap))")
     (vec "signed high region" "release" 1 "(u>= at end)" "(>= (sar (shl at 32) 32) end)")
-    (vec "lost high handle bit" "release" 4 "(s-handle (bit-and h 65535) (shr h 16))"
-         "(bit-and (s-handle (bit-and h 65535) (shr h 16)) 2147483647)")
+    (vec "lost high handle bit" "release" 4 "(s-handle h)"
+         "(bit-and (s-handle h) 2147483647)")
     (vec "noncanonical cancel boolean" "release" 4 "(return (anim-cancel (static-addr anim) (len anim) p))"
          "(return (* 2 (anim-cancel (static-addr anim) (len anim) p)))")
-    (vec "dead instance exposes capacity" "release" 2 "(return (s-buffer (static-get appw) (static-addr buf) k 1))"
-         "(return (if (= (static-get appw) 0) 6168 (s-buffer (static-get appw) (static-addr buf) k 1)))")
+    (vec "dead instance exposes capacity" "release" 2 "(return (s-buffer (static-get appw) (static-addr buf) k (countof AmWasmBuffers ptrs)))"
+         "(return (if (= (static-get appw) 0) 6168 (s-buffer (static-get appw) (static-addr buf) k (countof AmWasmBuffers ptrs))))")
     (vec "reentrant metadata denied" "aot" 3 "(static-buf vt AmAotVTable :align 8)"
          "(static-buf vt AmAotVTable :align 8)\n(static-u32 active 0)")
     (vec "trap leaves stale output" "aot" 3 "(b-admit 6 0 0)" "(if (= (b-app) 0) -1 0)")

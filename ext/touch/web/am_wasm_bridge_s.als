@@ -14,6 +14,8 @@
 (static-buf buf AmWasmBuffers :align 8)
 (static-u32 appw 0)
 (static-u32 gen 0)
+;; The effects span the engine fills. Reading effects calls no app code, so it needs no frame of its own.
+(static-buf span 8 :align 8)
 
 ;; Resolve the engine-owned objects, which the engine checks by address.
 (extern-c c-tier ((tier u32)) -> (ptr u32) "am_wasm_b_slab_config")
@@ -33,13 +35,13 @@
 (extern-c c-commit ((app u32) (token i64)) -> i32 "am_app_commit")
 (extern-c c-abort ((app u32) (token i64) (reason i32)) -> i32 "am_app_abort")
 (extern-c c-recovery ((app u32) (p (ptr AmPatchEnvelope mut))) -> i32 "am_app_emit_recovery_reset")
-(extern-c c-effects ((app u32) (span (ptr u32 mut)) (n (ptr u32 mut))) -> i32 "am_app_read_effects")
+(extern-c c-effects ((app u32) (span u32) (n u32)) -> i32 "am_app_read_effects")
 (extern-c c-ack ((app u32)) -> i32 "am_app_ack_effects")
 
 ;; Policy and memory leaves.
 (extern-c s-state ((app u32)) -> i64 "am_wasm_s_state")
 (extern-c s-admit ((app u32) (o u32) (b u32) (op i64) (x i64) (y i64)) -> i64 "am_wasm_s_admit")
-(extern-c s-tier ((app u32) (profile i64) (tier i64) (mode i64)) -> i64 "am_wasm_s_tier")
+(extern-c s-tier ((app u32) (profile i64) (tier i64) (pages i64)) -> i64 "am_wasm_s_tier")
 (extern-c s-seed ((app u32) (random i64)) -> i64 "am_wasm_s_seed")
 (extern-c s-buffer ((app u32) (b u32) (k i64) (cap i64)) -> i64 "am_wasm_s_buffer")
 (extern-c s-pending ((o u32) (rc i64) (p (ptr AmPatchEnvelope)) (m (ptr AmMeasureEnvelope))) -> i64 "am_wasm_s_pending")
@@ -61,10 +63,9 @@
 ;; Zero n bytes at a Wasm32 address.
 (def am_wasm_b_clear ((addr i64) (n i64)) -> i64
   (let-mv ((p (ptr u8 mut)) (z i64)) (call-leaf as-ptr addr)
-    (let ((i i64 0))
-      (while (< i n)
-        (ptr-put-u8! p i 0)
-        (set! i (+ i 1))))
+    (while (> n 0)
+      (set! n (- n 1))
+      (ptr-put-u8! p n 0))
     (return 0)))
 
 ;; Compiler-generated copies and fills use the same out-of-line engine operations
@@ -81,7 +82,7 @@
 (def am_wasm_b_app () -> i64 (return (static-get appw)))
 (def am_wasm_b_out () -> i64 (return (static-addr out)))
 (def am_wasm_b_input ((k i64)) -> i64 (return (load-u32 buf (+ (offsetof AmWasmBuffers ptrs) (* k 4)))))
-(def am_wasm_b_cap ((k i64)) -> i64 (return (load-u32 buf (+ (offsetof AmWasmBuffers caps) (* k 4)))))
+(def am_wasm_b_cap ((k i64)) -> i64 (return (call-leaf am_wasm_b_input (+ k (countof AmWasmBuffers ptrs)))))
 
 ;; Admit an operation, preserving the old output record when the policy rejects it.
 (def am_wasm_b_admit ((op i64) (x i64) (y i64)) -> i64
@@ -101,14 +102,14 @@
 ;; the engine in the slab. A failed init leaves only its status in the output record. The host passes a random number,
 ;; whose bits seed the text hash.
 (def am_wasm_init ((profile u32) (mask u32) (tier u32) (random f64)) -> i32
-  (let ((pages i64 (s-tier (static-get appw) profile tier @WASM_MODE@)))
+  (let ((pages i64 (s-tier (static-get appw) profile tier (cond ((= @WASM_MODE@ 0) 7944983) ((= @WASM_MODE@ 1) 7223574) (t 6172182)))))
     (if (< pages 0) (return pages))
     (let* ((cfg (ptr u32) (c-tier tier))
            (c i64 (ptr-addr cfg))
            (slab i64 (c-required c))
            (bc i64 (if (= @WASM_MODE@ 2) 0 (ptr-load-u32 cfg (shr (offsetof AmSlabConfig bc_max_bytes) 2))))
            (base i64 (s-plan (static-addr buf) slab bc pages))
-           (app i64 (c-init profile mask base slab c)))
+           (app i64 (c-init profile mask (bit-and base 4294967295) slab c)))
       (if (= app 0) (return (call-leaf am_wasm_b_finish @AM_ERR_OOM@)))
       (static-set! appw app)
       (s-seed app (f64->bits random))
@@ -135,7 +136,7 @@
 (def am_wasm_instance_gen () -> u32 (return (static-get gen)))
 (def am_wasm_out_ptr () -> u32 (return (static-addr out)))
 (def am_wasm_buf_ptr ((k u32)) -> u32 (return (s-buffer (static-get appw) (static-addr buf) k 0)))
-(def am_wasm_buf_cap ((k u32)) -> u32 (return (s-buffer (static-get appw) (static-addr buf) k 1)))
+(def am_wasm_buf_cap ((k u32)) -> u32 (return (s-buffer (static-get appw) (static-addr buf) k (countof AmWasmBuffers ptrs))))
 
 ;; What the last committed frame was built from.
 (def am_wasm_committed_view_epoch () -> u32 (return (c-view-epoch (static-get appw))))
@@ -145,17 +146,18 @@
 ;; Run one of the calls that can leave an envelope pending, after the policy admits it as operation op: a step over x bytes of
 ;; events, an answer of y bytes to the measure round with token x, or the full reset, which only ever leaves a patch.
 ;; Keep outputs per call: AOT JS imports can reenter, and destroy must also recover after an import traps with the
-;; engine's busy flag still set. The dev tape sees the batch before the envelope is published.
+;; engine's busy flag still set. The dev tape sees the batch before the envelope is published. A reset reads a capacity it ignores.
 (def- turn ((op i64) (x i64) (y i64)) -> i64
   (let ((rc i64 (call-leaf am_wasm_b_admit op x y)))
     (if (!= rc 0) (return rc))
     (alloca-fixed patch AmPatchEnvelope
       (alloca-fixed meas AmMeasureEnvelope
-        (set! rc (cond ((= op 0) (c-step (static-get appw) (call-leaf am_wasm_b_input 1) x patch meas))
-                       ((= op 1) (c-measures (static-get appw) x (call-leaf am_wasm_b_input 2) y patch meas))
-                       (else (c-recovery (static-get appw) patch))))
-        (if (and (= @WASM_MODE@ 0) (= op 0)) (b-tape-stage rc (call-leaf am_wasm_b_input 1) x patch meas))
-        (return (s-pending (static-addr out) rc patch meas))))))
+        (let ((app i64 (static-get appw)) (in i64 (bit-and (call-leaf am_wasm_b_input (+ op 1)) 4294967295)))
+        (set! rc (cond ((= op 0) (c-step app in (bit-and x 4294967295) patch meas))
+                       ((= op 1) (c-measures app x in (bit-and y 4294967295) patch meas))
+                       (else (c-recovery app patch))))
+        (if (and (= @WASM_MODE@ 0) (= op 0)) (b-tape-stage rc in x patch meas))
+        (return (s-pending (static-addr out) rc patch meas)))))))
 
 ;; Run a turn over the event batch that the host staged.
 (def am_wasm_step ((n u32)) -> i32 (return (call-leaf turn 0 n 0)))
@@ -166,32 +168,25 @@
 ;; Emit the full reset a host applies when its tree and the engine's disagree.
 (def am_wasm_emit_recovery_reset () -> i32 (return (call-leaf turn 4 0 0)))
 
-;; Commit a pending patch. Only a commit that lands reaches the dev tape.
-(def am_wasm_commit ((token i64)) -> i32
-  (let ((rc i64 (call-leaf am_wasm_b_admit 2 token 0)))
+;; Commit, abort or ack after admission.
+(def- finish-op ((op i64) (token i64) (reason i64)) -> i64
+  (let ((rc i64 (call-leaf am_wasm_b_admit op token reason)))
     (if (!= rc 0) (return rc))
-    (set! rc (c-commit (static-get appw) token))
-    (if (and (= @WASM_MODE@ 0) (= rc 0)) (b-tape-commit token))
+    (let ((app i64 (static-get appw))) (set! rc (cond ((= op 2) (c-commit app token)) ((= op 3) (c-abort app token (bit-and reason 255))) (else (c-ack app)))))
+    (if (and (= @WASM_MODE@ 0) (= op 2) (= rc 0)) (b-tape-commit token))
     (return (call-leaf am_wasm_b_finish rc))))
 
-;; Roll a pending turn back for the host's reason.
-(def am_wasm_abort ((token i64) (reason u32)) -> i32
-  (let ((rc i64 (call-leaf am_wasm_b_admit 3 token reason)))
-    (if (!= rc 0) (return rc))
-    (return (call-leaf am_wasm_b_finish (c-abort (static-get appw) token reason)))))
+(def am_wasm_commit ((token i64)) -> i32 (return (call-leaf finish-op 2 token 0)))
+(def am_wasm_abort ((token i64) (reason u32)) -> i32 (return (call-leaf finish-op 3 token reason)))
 
 ;; Borrow the committed effects span until the host acknowledges it.
 (def am_wasm_read_effects () -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 5 0 0)))
     (if (!= rc 0) (return rc))
-    (alloca-fixed addr (array u32 1)
-      (alloca-fixed len (array u32 1)
-        (set! rc (c-effects (static-get appw) addr len))
-        (return (call-leaf am_wasm_b_output rc 4 (ptr-load-u32 addr 0) (ptr-load-u32 len 0)
-                           (c-code-epoch (static-get appw)) 0))))))
+    (let ((app i64 (static-get appw)))
+      (set! rc (c-effects app (static-addr span) (bit-and (+ (static-addr span) 4) 4294967295)))
+      (return (call-leaf am_wasm_b_output rc 4 (load-u32 span 0) (load-u32 span 4) (c-code-epoch app) 0)))))
 
 ;; Release the effects span, which also unblocks the next turn.
 (def am_wasm_ack_effects () -> i32
-  (let ((rc i64 (call-leaf am_wasm_b_admit 5 0 0)))
-    (if (!= rc 0) (return rc))
-    (return (call-leaf am_wasm_b_finish (c-ack (static-get appw))))))
+  (return (call-leaf finish-op 5 0 0)))

@@ -37,7 +37,7 @@
           (cap i64 (call-leaf app-meta 3)) (row i64 (call-leaf app-meta 4)))
       (set! rc (s-aot (static-addr vt) (static-addr rodata) off n cap row))
       (if (!= rc 0) (return (b-finish rc)))
-      (return (b-finish (c-register (b-app) (static-addr vt)))))))
+      (return (b-finish (c-register (bit-and (b-app) 4294967295) (static-addr vt)))))))
 
 ;; App modules pass the effect kind as i32; the core takes i64. The AOT build renames
 ;; the C definition, because this wrapper owns the exported name.

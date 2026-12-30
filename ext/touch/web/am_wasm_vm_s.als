@@ -10,8 +10,8 @@
 ;; The host reads six i64 words. A window query fills words 1..5 in place, then widens
 ;; its packed row pair into words 0 and 1.
 (static-buf vl-out AmWasmWindow :align 8)
-;; Gate and spring out-parameters, which never outlive the call that fills them.
-(static-buf spring AmSpringConfig :align 8)
+;; The spring keeps its unit mass and default epsilons. Gate scratch never outlives the call that fills it.
+(static-data spring (array f64 5) (0.0 0.0 1.0 0.01 0.01) :align 8)
 (static-buf scratch AmWasmStreamResult :align 8)
 (static-i64 tier-end 0)
 (static-u32 ambs-region 0)
@@ -19,7 +19,6 @@
 
 (extern-c b-app () -> i64 "am_wasm_b_app")
 (extern-c b-input ((k i64)) -> i64 "am_wasm_b_input")
-(extern-c b-cap ((k i64)) -> i64 "am_wasm_b_cap")
 (extern-c b-admit ((op i64) (x i64) (y i64)) -> i64 "am_wasm_b_admit")
 (extern-c b-finish ((rc i64)) -> u32 "am_wasm_b_finish")
 (extern-c b-output ((rc i64) (flags i64) (addr i64) (n i64) (m0 i64) (m1 i64)) -> i64
@@ -28,7 +27,7 @@
 
 (extern-c s-region ((slot u32) (end i64) (pages i64)) -> i64 "am_wasm_s_region")
 (extern-c s-spring-valid ((pk i64) (fmt i64)) -> i64 "am_wasm_s_spring_valid")
-(extern-c s-handle ((slot i64) (gen i64)) -> i64 "am_wasm_s_handle")
+(extern-c s-handle ((h i64)) -> i64 "am_wasm_s_handle")
 (extern-c s-varlist-valid ((app u32) (count i64)) -> i64 "am_wasm_s_varlist_valid")
 (extern-c s-window ((q u32) (rc i64)) -> i64 "am_wasm_s_window")
 (extern-c s-varlist-clear ((at i64) (end i64)) -> i64 "am_wasm_s_varlist_clear")
@@ -66,10 +65,12 @@
                    (dis u32)) -> i64 "am_prim_sheet_step")
 (extern-c c-swipe ((st i64) (ev u32) (tr i64) (rw i64) (aw i64)) -> i64 "am_prim_swipe_step")
 
+;; Start the stream gate fresh, for a new instance and for destroy.
+(def- gate-reset () -> i64 (return (c-gate-init (static-addr gate) 0 0)))
 ;; Each instance starts with a fresh stream gate and its own lazy-region floor.
 (def am_wasm_b_vm_init ((pages i64)) -> i64
   (static-set! tier-end (* pages 65536))
-  (c-gate-init (static-addr gate) 0 0)
+  (call-leaf gate-reset)
   (return 0))
 
 ;; Zero the six-word window/sticky output buffer without a byte loop.
@@ -81,7 +82,7 @@
 ;; list region a larger tier has overtaken stays untouched.
 (def am_wasm_b_vm_destroy () -> i64
   (anim-init (static-addr anim) (len anim)) (b-clear (static-addr anim-out) (len anim-out))
-  (c-gate-init (static-addr gate) 0 0)
+  (call-leaf gate-reset)
   (let ((n i64 (s-varlist-clear (static-get varlist-region) (static-get tier-end))))
     (if (!= n 0) (b-clear (static-get varlist-region) n)))
   (b-clear (static-addr varlist) (sizeof AmVarList)) (call-leaf clear-vl) (return 0))
@@ -100,11 +101,9 @@
 (def am_wasm_anim_start_spring ((nid u32) (pk u32) (fmt u32) (pos f64) (vel f64) (tgt f64) (k f64) (d f64)) -> u32
   (if (= (load-u32 anim (offsetof AmAnimEngine next_gen)) 0) (anim-init (static-addr anim) (len anim)))
   (if (= (s-spring-valid pk fmt) 0) (return 0))
-  (put-f64! spring (offsetof AmSpringConfig stiffness) k) (put-f64! spring (offsetof AmSpringConfig damping) d)
-  (put-f64! spring (offsetof AmSpringConfig mass) 1.0)
-  (put-f64! spring (offsetof AmSpringConfig pos_eps) 0.01) (put-f64! spring (offsetof AmSpringConfig vel_eps) 0.01)
+  (put-f64! spring 0 k) (put-f64! spring 1 d)
   (let ((h i64 (anim-start (static-addr anim) (len anim) nid pk fmt pos vel tgt (static-addr spring) (sizeof AmSpringConfig))))
-    (return (s-handle (bit-and h 65535) (shr h 16)))))
+    (return (s-handle h))))
 
 ;; Retarget or cancel a spring by its packed handle, whose generation keeps a stale
 ;; handle from reaching a reused slot.
@@ -128,12 +127,14 @@
 (def am_wasm_ambs_commit_direct ((ep u32) (seq u32)) -> u32
   (return (if (!= (b-app) 0) (c-gate-commit-direct (static-addr gate) ep seq) @AM_ERR_INVALID@)))
 
+;; Reserve one lazy page past the live tier.
+(def- region ((slot i64)) -> i64 (return (s-region (bit-and slot 4294967295) (static-get tier-end) 1)))
 ;; Feed one stream chunk, reserving the gate's reassembly page on first use.
 (def am_wasm_ambs_feed ((n u32)) -> u32
   (let ((rc i64 (b-admit 11 n 0)))
     (if (!= rc 0) (return rc))
     (if (= (load-u32 gate (offsetof AmAmbsHostGate dst)) 0)
-      (let ((dst i64 (s-region (static-addr ambs-region) (static-get tier-end) 1)))
+      (let ((dst i64 (call-leaf region (static-addr ambs-region))))
         (if (= dst 0) (return (b-finish @AM_ERR_OOM@)))
         (let ((span i64 (bit-or dst 281474976710656)))
           (put-u64! gate 0 span) (put-u64! gate (offsetof AmAmbsHostGate dst) span))))
@@ -157,7 +158,7 @@
 ;; Start a list in its lazy page: 4096 heights, then the Fenwick tree over them.
 (def am_wasm_varlist_init ((count u32) (h u32)) -> u32
   (if (= (s-varlist-valid (bit-and (b-app) 4294967295) count) 0) (return @AM_ERR_INVALID@))
-  (let ((pg i64 (s-region (static-addr varlist-region) (static-get tier-end) 1)))
+  (let ((pg i64 (call-leaf region (static-addr varlist-region))))
     (if (= pg 0) (return @AM_ERR_OOM@))
     (return (c-vl-init (static-addr varlist) (bit-and pg 4294967295) (bit-and (+ pg (offsetof AmWasmVarListStorage bit)) 4294967295)
                        (countof AmWasmVarListStorage heights) count 0 h))))
@@ -176,11 +177,11 @@
                                  (bit-and (+ (static-addr vl-out) (offsetof AmWasmWindow window)) 4294967295)))))
 
 ;; Pinned section header over the records the host staged in the event buffer. The
-;; coordinate limit is 2^46, as am_layout_v2.h fixes it.
+;; coordinate limit is 2^46, as am_layout_v2.h fixes it. Word 4 is the event capacity.
 (def am_wasm_prim_sticky_header ((n u32) (y i64)) -> u32
   (call-leaf clear-vl)
   (if (= (b-app) 0) (return @AM_ERR_INVALID@))
-  (return (s-sticky (bit-and (b-input 1) 4294967295) (b-cap 1) n y @AM_VARLIST_COORD_MAX@ (static-addr vl-out))))
+  (return (s-sticky (bit-and (b-input 1) 4294967295) (b-input 4) n y @AM_VARLIST_COORD_MAX@ (static-addr vl-out))))
 
 ;; Gesture reducers, which are pure functions of a packed state and an event.
 (def am_wasm_prim_pull_step ((st i64) (ev u32) (drag i64)) -> i64

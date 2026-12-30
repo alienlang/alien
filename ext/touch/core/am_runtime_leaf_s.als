@@ -134,6 +134,7 @@
       (return (if (and (= (bit-and (ptr-load-u32 cfg 6) 7) 0) (= (bit-and slots (- slots 1)) 0) (< (ptr-load-u32 cfg 9) slots))
                 1 0)))))
 
+(const-table Rows (array u8 29) (0 1 1 2 2 3 4 5 6 6 7 32 33 66 47 47 16 11 136 10 160 12 109 110 15 12 109 110 15))
 ;; Lay out the buffers behind an AmApp of size bytes, each on a 64-byte boundary, and return the size of the slab. When
 ;; s is not null, it is the cleared AmApp, and its arenas and pointers are set. skip has a bit for each row to leave out:
 ;; 0 to 5 arenas, 6 to 19 pointers from patch_buf to mcache_pool, 20 vm_regs, and per code slot 21 and 25 bc, 22 and 26
@@ -145,8 +146,7 @@
   (let ((ones usize 0xffffffffffffffff) (w i64 4) (i i64 0) (off i64 (bit-and (+ size 63) -64)))
     (if (!= (shr ones 32) 0) (set! w 8))
     (while (< i 29)
-      (let* ((row i64 (bit-and (shr (cond ((< i 8) 0x0504030202010100) ((< i 16) 0x2f2f422120070606) ((< i 24) 0x6e6d0ca00a880b10)
-                                          (t 0x0f6e6d0c0f)) (shl i 3)) 255))
+      (let* ((row i64 (table-ref Rows i))
              (unit i64 (shr row 5))
              (n i64 (ptr-load-u32 cfg (bit-and row 31))))
         (if (u<= (- unit 1) 1) (set! n (shl (shr n 3) (- 4 unit))))
@@ -158,11 +158,12 @@
               (let ((at i64 (+ (* w (if (< i 6) (* i 4) (+ i 18)))
                              (cond ((< i 20) (+ 96 (* w 4))) ((= i 20) (+ 20600 (* w 4)))
                                    (t (+ (+ (+ 192672 (* w 7)) (if (< i 25) 0 (+ 64 (* w 10)))) (if (= (bit-and i 3) 1) 0 (+ 48 (* w 3)))))))))
-                (if (= w 8) (put-u64! s at (+ base off)) (put-u32! s at (+ base off)))
-                (if (or (< i 6) (= i 24) (= i 28))
+                (slice-sub d s at 32)
+                (if (= w 8) (put-u64! d 0 (+ base off)) (put-u32! d 0 (bit-and (+ base off) 0xffffffff)))
+                (if (!= (bit-and (shr 0x1100003f i) 1) 0)
                   (progn
-                    (if (= w 8) (put-u64! s (+ at 8) n) (put-u32! s (+ at 4) n))
-                    (put-u8! s (+ at (* w 3)) (cond ((< i 5) i) ((= i 5) 6) (t 5)))))))
+                    (if (= w 8) (put-u64! d 8 n) (put-u32! d 4 (bit-and n 0xffffffff)))
+                    (put-u8! d (* w 3) (if (< i 5) i (+ 5 (if (= i 5) 1 0))))))))
             (set! off (bit-and (+ (+ off n) 63) -64)))))
       (set! i (+ i 1)))
     (return off)))

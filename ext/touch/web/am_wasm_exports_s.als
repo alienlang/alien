@@ -24,8 +24,8 @@
     (let ((st i64 (call-leaf am_wasm_s_state a)) (need i64 (bit-and (shr 0xf78a428885c4105 (* op 5)) 31)))
       (if (= (bit-and need (shl 1 st)) 0)
         (if (and (!= st 1) (u> (- op 1) 2) (< op 10)) (return (if (= op 6) @AM_ERR_BUSY@ @AM_ERR_PENDING@)))
-        (progn
-          (if (!= (bit-and (bit-and need (shr (ptr-load-u64 a (shr (offsetof AmApp unacked_effects) 3)) (* 8 (bit-and (offsetof AmApp unacked_effects) 7)))) 1) 0)
+        (let ((flags i64 (ptr-load-u64 a (shr (offsetof AmApp has_tree) 3))))
+          (if (!= (bit-and (bit-and need (shr flags (* 8 (bit-and (offsetof AmApp unacked_effects) 7)))) 1) 0)
             (return @AM_ERR_EFFECTS_PENDING@))
           (let ((events i64 (ptr-load-u32 b (+ (shr (offsetof AmWasmBuffers caps) 2) 1))))
             (if (cond
@@ -35,7 +35,7 @@
                              (and (= op 1) (u> y (ptr-load-u32 b (+ (shr (offsetof AmWasmBuffers caps) 2) 2))))
                              (and (= op 3) (u> (- y @AM_ABORT_VALIDATION@) (- @AM_ABORT_HOST_RESET@ @AM_ABORT_VALIDATION@))))))
                   ;; Recovery needs a tree, and readiness has no arguments.
-                  ((= op 4) (!= (bit-and (ptr-load-u64 a (shr (offsetof AmApp has_tree) 3)) 255) 0))
+                  ((= op 4) (!= (bit-and flags 255) 0))
                   ((= op 5) (= 0 0))
                   ;; A step and both stream feeds, of which only the second refuses an empty span.
                   ((or (= op 0) (>= op 10)) (not (or (u> x events) (and (= op 11) (= x 0)))))
@@ -50,17 +50,14 @@
                 (return 0))))))))
   (return @AM_ERR_INVALID@))
 
-;; Return a tier's page count after busy/profile/tier validation. Packed page counts for the
+;; Return a tier's page count after busy/profile/tier validation. The caller packs its mode's page counts for the
 ;; widget, compact, and feed tiers are [23, 59, 121] (dev), [22, 57, 110] (release), [22, 46, 94] (AOT).
 ;; The dev feed tier carries five extra pages so the event buffer can hold a base bytecode
 ;; plus its patch of at least 512 KiB.
-(def am_wasm_s_tier ((a (ptr u32)) (profile i64) (tier i64) (mode i64)) -> i64
+(def am_wasm_s_tier ((a (ptr u32)) (profile i64) (tier i64) (pages i64)) -> i64
   (if (not (ptr-null? a)) (return @AM_ERR_BUSY@))
   (if (or (u> profile @AM_PROFILE_MAX@) (u> tier 2)) (return @AM_ERR_INVALID@))
-  (let ((pages i64 6172182))
-    (if (= mode 1) (set! pages 7223574))
-    (if (= mode 0) (set! pages 7944983))
-    (return (bit-and (shr pages (shl tier 3)) 255))))
+  (return (bit-and (shr pages (shl tier 3)) 255)))
 
 ;; Set the first pending-token epoch above the 32-bit boundary, and fold the host's random number into the seed of the text
 ;; hash. It shares a word with the measuring environment, which is still zero.
@@ -70,10 +67,10 @@
   (return 0))
 
 ;; Read a live buffer's address or capacity. Uninitialized instances expose neither. The
-;; three capacities follow the three addresses.
+;; three capacities follow the three addresses, and cap is 0 for an address or the address count for a capacity.
 (def am_wasm_s_buffer ((a (ptr u32)) (b (ptr u32)) (k i64) (cap i64)) -> i64
   (if (or (ptr-null? a) (u>= k (countof AmWasmBuffers ptrs))) (return 0))
-  (return (ptr-load-u32 b (+ k (+ cap (shl cap 1))))))
+  (return (ptr-load-u32 b (bit-and (+ k cap) 7))))
 
 ;; Type the address of an envelope. The second word is unused.
 (def- as-words ((addr i64)) -> (values (ptr i64) i64) (return (values addr 0)))
@@ -115,7 +112,7 @@
   (if (or (u> row 1) (u> cap 4294967295) (u> off 65536) (u> n (- 65536 off))) (return @AM_ERR_INVALID@))
   (ptr-put-u32! vt (shr (offsetof AmAotVTable abi_version) 2) 1)
   (ptr-put-u32! vt (shr (offsetof AmAotVTable cap_mask) 2) cap)
-  (ptr-put-u32! vt (shr (offsetof AmAotVTable schema_desc) 2) (+ base off))
+  (ptr-put-u32! vt (shr (offsetof AmAotVTable schema_desc) 2) (bit-and (+ base off) 4294967295))
   (ptr-put-u32! vt (shr (offsetof AmAotVTable schema_desc_len) 2) n)
   (ptr-put-u32! vt (shr (offsetof AmAotVTable fn_render_row) 2) row)
   (return 0))
@@ -126,9 +123,9 @@
   (return (if (= (bit-or (shr pk 8) (shr fmt 1)) 0) 1 0)))
 
 ;; The handle's low half is the slot and the high half is its generation. Invalid handles encode as zero.
-(def am_wasm_s_handle ((slot i64) (gen i64)) -> i64
-  (if (or (u>= slot @AM_ANIM_MAX_SLOTS@) (= gen 0)) (return 0))
-  (return (bit-or slot (shl gen 16))))
+(def am_wasm_s_handle ((h i64)) -> i64
+  (if (or (u>= (bit-and h 65535) @AM_ANIM_MAX_SLOTS@) (= (shr h 16) 0)) (return 0))
+  (return h))
 
 ;; Check the list count before reserving memory.
 (def am_wasm_s_varlist_valid ((a (ptr u32)) (count i64)) -> i64
