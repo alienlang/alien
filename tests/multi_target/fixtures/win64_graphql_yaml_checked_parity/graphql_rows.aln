@@ -1,0 +1,557 @@
+;;; Print graphql_checked rows for comparison with the fixed transcript.
+(import graphql_checked :as g)
+(import observe :as o)
+
+;; Validate the span between the neighbours, showing eight slots and the two
+;; sentinels past the bracket stack.
+(def- gval ((tag str) (lead str) (wire str) (tail str) (skip bool) (depth i64)
+            (toks i64) (dirs i64) (aliases i64) (mn i64) (ms i64)) -> nil !io
+  (let* ((src (o/input (cat lead wire tail))) (pos (len lead))
+         ((m !i64-vec) (g/gql-validate-doc-into src pos (fx+ pos (len wire)) skip
+                         depth toks dirs aliases mn ms (i64-vec-make (fx+ depth 10) 703))))
+    (print (cat tag "=" (str (len wire)) "|" (str (g/gql-meta-rc m)) (o/slots m 8)
+             ":" (str (i64-vec-ref m (fx+ depth 8))) ":" (str (i64-vec-ref m (fx+ depth 9)))))))
+
+;; Validate with an explicit metadata size and show only the public slots,
+;; because the bracket stack past them is internal scratch.
+(def- gvalm ((tag str) (wire str) (skip bool) (depth i64) (toks i64) (dirs i64)
+             (aliases i64) (mn i64) (ms i64) (n i64)) -> nil !io
+  (let* ((src (o/input (cat "x?!" wire "q^")))
+         ((m !i64-vec) (g/gql-validate-doc-into src 3 (fx+ 3 (len wire)) skip
+                         depth toks dirs aliases mn ms (i64-vec-make n 703))))
+    (print (cat tag "=" (str (len wire)) "|" (str (g/gql-meta-rc m)) (o/slots m (if (fx< n 8) n 8))))))
+
+;; Show the convenience status and predicate for one span.
+(def- gconv ((tag str) (wire str) (depth i64)) -> nil !io
+  (let ((src (o/input (cat "x?!" wire "q^"))))
+    (print (cat tag "=" (str (len wire)) "|"
+             (str (g/gql-validate-doc src 3 (fx+ 3 (len wire)) depth 100 10 10 20 100)) ":"
+             (o/flag (g/gql-valid-doc? src 3 (fx+ 3 (len wire)) depth 100 10 10 20 100))))))
+
+;; Run one lexer over the span between the neighbours.
+(def- lex-row ((tag str) (lead str) (wire str) (result i64)) -> nil !io
+  (print (cat tag "=" (str (len wire)) "|" (str result))))
+
+;; Lex a name with a length cap.
+(def- lname ((tag str) (lead str) (wire str) (tail str) (cap i64)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-name (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)) cap)))
+
+;; Lex a number.
+(def- lnum ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-number (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)))))
+
+;; Lex a single-line string with a body cap.
+(def- lstr ((tag str) (lead str) (wire str) (tail str) (cap i64)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-string (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)) cap)))
+
+;; Lex a block string with a body cap.
+(def- lblk ((tag str) (lead str) (wire str) (tail str) (cap i64)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-block-string (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)) cap)))
+
+;; Lex a punctuator.
+(def- lpunct ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-punct (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)))))
+
+;; Lex a comment.
+(def- lcomment ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (lex-row tag lead wire (g/gql-lex-comment (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)))))
+
+;; Skip ignored text.
+(def- lskip ((tag str) (lead str) (wire str) (tail str) (skip bool)) -> nil !io
+  (lex-row tag lead wire (g/gql-skip-ignored (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)) skip)))
+
+;; Width of the character at the span start.
+(def- ustep ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (lex-row tag lead wire (g/gql-utf8-step (o/input (cat lead wire tail)) (len lead)
+                           (fx+ (len lead) (len wire)))))
+
+;; Whether the span holds strict UTF-8.
+(def- uvalid ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (print (cat tag "=" (str (len wire)) "|"
+           (o/flag (g/gql-utf8-valid? (o/input (cat lead wire tail)) (len lead)
+                     (fx+ (len lead) (len wire)))))))
+
+;; Whether the span opens with a BOM, and where skipping it lands.
+(def- gbom ((tag str) (lead str) (wire str) (tail str)) -> nil !io
+  (let ((src (o/input (cat lead wire tail))))
+    (print (cat tag "=" (str (len wire)) "|"
+             (o/flag (g/gql-has-bom? src (len lead) (fx+ (len lead) (len wire)))) ":"
+             (str (g/gql-skip-bom src (len lead) (fx+ (len lead) (len wire))))))))
+
+;; The five character classes for one byte.
+(def- gclass ((tag str) (b i64)) -> nil !io
+  (print (cat tag "=" (o/flag (g/gql-name-start? b)) (o/flag (g/gql-name-char? b))
+           (o/flag (g/gql-digit? b)) (o/flag (g/gql-punct-byte? b)) (o/flag (g/gql-ws-byte? b)))))
+
+;; Metadata length for one depth.
+(def- gmeta-len ((tag str) (d i64)) -> nil !io (print (cat tag "=" (str (g/gql-meta-len d)))))
+
+;; Fresh metadata as its length and public slots, for the same reason.
+(def- gmeta-new ((tag str) (d i64)) -> nil !io
+  (let (((m !i64-vec) (g/gql-meta-new d)))
+    (print (cat tag "=" (str (i64-vec-len m)) (o/slots m (if (fx< (i64-vec-len m) 8) (i64-vec-len m) 8))))))
+
+;; Status of a vector of one size.
+(def- gmeta-rc ((tag str) (n i64)) -> nil !io
+  (print (cat tag "=" (str (g/gql-meta-rc (i64-vec-make n 703))))))
+
+;; Show size, room check and the whole destination, whose bytes start at 255.
+(def- gemit ((tag str) (lead str) (wire str) (tail str) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (o/input (cat lead wire tail)))
+         ((out !u8-vec) (g/gql-emit-string-checked (u8-vec-make cap 255) wp src (len lead) (len wire))))
+    (print (cat tag "=" (str (g/gql-string-wire-size src (len lead) (len wire))) ":"
+             (str (g/gql-emit-string-check cap wp src (len lead) (len wire))) ":"
+             (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; The same emitter with an explicit source span.
+(def- gemitx ((tag str) (wire str) (sp i64) (sl i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (o/input wire))
+         ((out !u8-vec) (g/gql-emit-string-checked (u8-vec-make cap 255) wp src sp sl)))
+    (print (cat tag "=" (str (g/gql-string-wire-size src sp sl)) ":"
+             (str (g/gql-emit-string-check cap wp src sp sl)) ":"
+             (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; One diagnostic as its length and hex bytes.
+(def- gerr ((tag str) (rc i64)) -> nil !io
+  (let ((m (g/gql-err-msg rc))) (print (cat tag "=" (str (len m)) ":" (o/hex-text m)))))
+
+;; doc-ok rows.
+(def- doc-ok () -> nil !io
+  (gval "doc-simple" "x?!" "{a}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-nested" "x?!" "{user(id:1){name}}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-query" "x?!" "query Q($x:Int=3)@d{a:b}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-string" "x?!" "{a(s:\"hi\")}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-block" "x?!" "{a(s:\"\"\"x\ny\"\"\")}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-spread" "x?!" "{...F}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-inline" "x?!" "{... on T {a}}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-list-input" "x?!" "{a(x:[1,2],y:{k:1})}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-type" "x?!" "type T implements I & J {f:Int}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-scalar" "x?!" "scalar Date" "q^" t 4 100 10 10 20 100)
+  (gval "doc-union" "x?!" "union U = A | B" "q^" t 4 100 10 10 20 100)
+  (gval "doc-directive-def" "x?!" "directive @auth on FIELD" "q^" t 4 100 10 10 20 100)
+  (gval "doc-directive-args" "x?!" "directive @d(x:Int) on QUERY" "q^" t 4 100 10 10 20 100)
+  (gval "doc-schema" "x?!" "schema {query: Q}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-comment" "x?!" "# c\n{a}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-commas" "x?!" ",,{,a,,}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-number-only" "x?!" "123" "q^" t 4 100 10 10 20 100)
+  (gval "doc-empty-braces" "x?!" "{}" "q^" t 4 100 10 10 20 100))
+
+;; doc-ok-2 rows.
+(def- doc-ok-2 () -> nil !io
+  (gval "doc-colon-no-value" "x?!" "{a:}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-float" "x?!" "{a(x:1.5e3)}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-unicode-string" "x?!" (cat "{\"" (bytes-byte 195) (bytes-byte 169) "\"}") "q^" t 4 100 10 10 20 100)
+  (gval "doc-unicode-comment" "x?!" (cat "# " (bytes-byte 195) (bytes-byte 169) "\n{a}") "q^" t 4 100 10 10 20 100)
+  (gval "doc-mutation" "x?!" "mutation {m}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-fragment" "x?!" "fragment F on T {a}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-extend-type" "x?!" "extend type T {f:Int}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-enum" "x?!" "enum E {A B}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-input" "x?!" "input I {x:Int=1}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-interface" "x?!" "interface I {f:Int}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-subscription" "x?!" "subscription {s}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-description" "x?!" "\"d\" type T {f:Int}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-neg-float" "x?!" "{a(x:-1.5)}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-values" "x?!" "{a(x:true,y:null,z:ENUM)}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-alias-spaces" "x?!" "{a : b}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-punct-only" "x?!" "!" "q^" t 4 100 10 10 20 100)
+  (gval "doc-at-only" "x?!" "@" "q^" t 4 100 10 10 20 100)
+  (gval "doc-spread-only" "x?!" "..." "q^" t 4 100 10 10 20 100))
+
+;; doc-ok-3 rows.
+(def- doc-ok-3 () -> nil !io
+  (gval "doc-parens" "x?!" "(a)" "q^" t 4 100 10 10 20 100)
+  (gval "doc-brackets" "x?!" "({[]})" "q^" t 4 100 10 10 20 100)
+  (gval "doc-selection-alias" "x?!" "{f:Int}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-escape-string" "x?!" "{\"\\n\"}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-esc-quote" "x?!" "{\"a\\\"b\"}" "q^" t 4 100 10 10 20 100)
+  (gval "doc-list-type" "x?!" "type T {f:[Int!]!}" "q^" t 4 100 10 10 20 100))
+
+;; doc-caps rows.
+(def- doc-caps () -> nil !io
+  (gval "cap-depth-at" "x?!" "{{}}" "q^" t 2 100 10 10 20 100)
+  (gval "cap-depth-over" "x?!" "{{{}}}" "q^" t 2 100 10 10 20 100)
+  (gval "cap-depth-one-at" "x?!" "{a}" "q^" t 1 100 10 10 20 100)
+  (gval "cap-depth-one-over" "x?!" "{a(b:1)}" "q^" t 1 100 10 10 20 100)
+  (gval "cap-tokens-at" "x?!" "{a}" "q^" t 4 3 10 10 20 100)
+  (gval "cap-tokens-over" "x?!" "{a b}" "q^" t 4 3 10 10 20 100)
+  (gval "cap-tokens-comment" "x?!" "{a} #x" "q^" t 4 3 10 10 20 100)
+  (gval "cap-directives-at" "x?!" "{a@d}" "q^" t 4 100 1 10 20 100)
+  (gval "cap-directives-over" "x?!" "{a@d@e}" "q^" t 4 100 1 10 20 100)
+  (gval "cap-directives-zero" "x?!" "{a@d}" "q^" t 4 100 0 10 20 100)
+  (gval "cap-aliases-at" "x?!" "{a:b}" "q^" t 4 100 10 1 20 100)
+  (gval "cap-aliases-over" "x?!" "{a:b c:d}" "q^" t 4 100 10 1 20 100)
+  (gval "cap-aliases-zero" "x?!" "{a:b}" "q^" t 4 100 10 0 20 100)
+  (gval "cap-name-at" "x?!" "{abc}" "q^" t 4 100 10 10 3 100)
+  (gval "cap-name-over" "x?!" "{abcd}" "q^" t 4 100 10 10 3 100)
+  (gval "cap-string-at" "x?!" "{\"ab\"}" "q^" t 4 100 10 10 20 2)
+  (gval "cap-string-over" "x?!" "{\"abc\"}" "q^" t 4 100 10 10 20 2)
+  (gval "cap-block-at" "x?!" "\"\"\"ab\"\"\"" "q^" t 4 100 10 10 20 2))
+
+;; doc-caps-2 rows.
+(def- doc-caps-2 () -> nil !io
+  (gval "cap-block-over" "x?!" "\"\"\"abc\"\"\"" "q^" t 4 100 10 10 20 2)
+  (gval "cap-string-zero" "x?!" "\"\"" "q^" t 4 100 10 10 20 0)
+  (gval "cap-depth-zero" "x?!" "{a}" "q^" t 0 100 10 10 20 100)
+  (gval "cap-depth-huge" "x?!" "{a}" "q^" t 4097 100 10 10 20 100)
+  (gval "cap-depth-max" "x?!" "{a}" "q^" t 4096 100 10 10 20 100)
+  (gval "cap-tokens-zero" "x?!" "{a}" "q^" t 4 0 10 10 20 100)
+  (gval "cap-directives-neg" "x?!" "{a}" "q^" t 4 100 -1 10 20 100)
+  (gval "cap-aliases-neg" "x?!" "{a}" "q^" t 4 100 10 -1 20 100)
+  (gval "cap-name-zero" "x?!" "{a}" "q^" t 4 100 10 10 0 100)
+  (gval "cap-string-neg" "x?!" "{a}" "q^" t 4 100 10 10 20 -1)
+  (gvalm "meta-undersized" "{a}" t 4 100 10 10 20 100 11)
+  (gvalm "meta-exact" "{a}" t 4 100 10 10 20 100 12)
+  (gvalm "meta-short" "{a}" t 4 100 10 10 20 100 7)
+  (gvalm "meta-empty" "{a}" t 4 100 10 10 20 100 0)
+  (gmeta-len "meta-len-neg" -1)
+  (gmeta-len "meta-len-zero" 0)
+  (gmeta-len "meta-len-one" 1)
+  (gmeta-len "meta-len-max" 4096)
+  (gmeta-len "meta-len-over" 4097))
+
+;; doc-caps-3 rows.
+(def- doc-caps-3 () -> nil !io
+  (gmeta-new "meta-new-one" 1)
+  (gmeta-new "meta-new-zero" 0)
+  (gmeta-new "meta-new-over" 4097)
+  (gmeta-rc "meta-rc-short" 7)
+  (gmeta-rc "meta-rc-exact" 8))
+
+;; doc-errors rows.
+(def- doc-errors () -> nil !io
+  (gval "err-empty" "x?!" "" "q^" t 4 100 10 10 20 100)
+  (gval "err-ignored-only" "x?!" " ,#c\n\t" "q^" t 4 100 10 10 20 100)
+  (gval "err-bom-only" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)) "q^" t 4 100 10 10 20 100)
+  (gval "err-bom-only-off" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)) "q^" nil 4 100 10 10 20 100)
+  (gval "bom-start" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{a}") "q^" t 4 100 10 10 20 100)
+  (gval "bom-later" "x?!" (cat "{" (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a}") "q^" t 4 100 10 10 20 100)
+  (gval "bom-off" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{a}") "q^" nil 4 100 10 10 20 100)
+  (gval "bom-in-string" "x?!" (cat "{\"" (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "\"}") "q^" t 4 100 10 10 20 100)
+  (gval "bom-in-comment" "x?!" (cat "#" (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "\n{a}") "q^" t 4 100 10 10 20 100)
+  (gval "bom-twice" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{a}") "q^" t 4 100 10 10 20 100)
+  (gval "err-mismatch-square" "x?!" "{]" "q^" t 4 100 10 10 20 100)
+  (gval "err-mismatch-paren" "x?!" "(}" "q^" t 4 100 10 10 20 100)
+  (gval "err-unclosed" "x?!" "{a" "q^" t 4 100 10 10 20 100)
+  (gval "err-extra-close" "x?!" "}" "q^" t 4 100 10 10 20 100)
+  (gval "err-close-list" "x?!" "{a]}" "q^" t 4 100 10 10 20 100)
+  (gval "err-question" "x?!" "?" "q^" t 4 100 10 10 20 100)
+  (gval "err-dot" "x?!" "." "q^" t 4 100 10 10 20 100)
+  (gval "err-two-dots" "x?!" ".." "q^" t 4 100 10 10 20 100))
+
+;; doc-errors-2 rows.
+(def- doc-errors-2 () -> nil !io
+  (gval "err-four-dots" "x?!" "...." "q^" t 4 100 10 10 20 100)
+  (gval "err-semicolon" "x?!" "{a;}" "q^" t 4 100 10 10 20 100)
+  (gval "err-unicode-outside" "x?!" (cat (bytes-byte 195) (bytes-byte 169)) "q^" t 4 100 10 10 20 100)
+  (gval "err-bad-utf8" "x?!" (cat "{a" (bytes-byte 255) "}") "q^" t 4 100 10 10 20 100)
+  (gval "err-nul" "x?!" (cat "{a" (bytes-byte 0) "}") "q^" t 4 100 10 10 20 100)
+  (gval "err-del" "x?!" (cat "{a" (bytes-byte 127) "}") "q^" t 4 100 10 10 20 100)
+  (gval "err-control" "x?!" (cat "{a" (bytes-byte 8) "}") "q^" t 4 100 10 10 20 100)
+  (gval "err-overlong" "x?!" (cat (bytes-byte 192) (bytes-byte 128)) "q^" t 4 100 10 10 20 100)
+  (gval "err-surrogate-bytes" "x?!" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "q^" t 4 100 10 10 20 100)
+  (gval "err-above-max" "x?!" (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "q^" t 4 100 10 10 20 100)
+  (gval "err-bad-number" "x?!" "{a(x:01)}" "q^" t 4 100 10 10 20 100)
+  (gval "err-bad-string" "x?!" "{\"\\q\"}" "q^" t 4 100 10 10 20 100)
+  (gval "win-braces" "{" "{a}" "}" t 4 100 10 10 20 100)
+  (gval "win-name" "z" "a" "z" t 4 100 10 10 20 100)
+  (gval "win-unterminated" "x" "\"a" "\"" t 4 100 10 10 20 100)
+  (gval "win-truncated-utf8" "x" (cat "#" (bytes-byte 226) (bytes-byte 130)) (cat (bytes-byte 172) "\n{a}") t 4 100 10 10 20 100)
+  (gval "win-number" "9" "1" "a" t 4 100 10 10 20 100)
+  (gconv "conv-ok" "{a}" 4))
+
+;; doc-errors-3 rows.
+(def- doc-errors-3 () -> nil !io
+  (gconv "conv-bom" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "{a}") 4)
+  (gconv "conv-bad" "{]" 4)
+  (gconv "conv-empty" "" 4)
+  (gconv "conv-depth-zero" "{a}" 0)
+  (gconv "conv-depth-over" "{a}" 4097))
+
+;; lex-number rows.
+(def- lex-number () -> nil !io
+  (lnum "num-zero" "x?!" "0" "q^")
+  (lnum "num-neg-zero" "x?!" "-0" "q^")
+  (lnum "num-int" "x?!" "123" "q^")
+  (lnum "num-neg" "x?!" "-123" "q^")
+  (lnum "num-frac" "x?!" "0.5" "q^")
+  (lnum "num-exp" "x?!" "1.5e10" "q^")
+  (lnum "num-exp-capital" "x?!" "1E+10" "q^")
+  (lnum "num-exp-neg" "x?!" "1e-10" "q^")
+  (lnum "num-zero-exp" "x?!" "0e0" "q^")
+  (lnum "num-big-int" "x?!" "12345678901234567890" "q^")
+  (lnum "num-midpoint-int" "x?!" "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792" "q^")
+  (lnum "num-midpoint-minus" "x?!" "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791.0" "q^")
+  (lnum "num-1e308" "x?!" "1e308" "q^")
+  (lnum "num-max-double" "x?!" "1.7976931348623157e308" "q^")
+  (lnum "num-zero-huge-exp" "x?!" "0e999999" "q^")
+  (lnum "num-tiny" "x?!" "1e-9999" "q^")
+  (lnum "num-int-exp" "x?!" "2e3" "q^")
+  (lnum "num-midpoint" "x?!" "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792.0" "q^"))
+
+;; lex-number-2 rows.
+(def- lex-number-2 () -> nil !io
+  (lnum "num-midpoint-exp" "x?!" "1.79769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792e308" "q^")
+  (lnum "num-leading-zero" "x?!" "01" "q^")
+  (lnum "num-neg-leading-zero" "x?!" "-01" "q^")
+  (lnum "num-double-zero" "x?!" "00" "q^")
+  (lnum "num-trailing-dot" "x?!" "1." "q^")
+  (lnum "num-dot-exp" "x?!" "1.e3" "q^")
+  (lnum "num-exp-empty" "x?!" "1e" "q^")
+  (lnum "num-exp-sign" "x?!" "1e+" "q^")
+  (lnum "num-name-tail" "x?!" "1a" "q^")
+  (lnum "num-underscore" "x?!" "1_x" "q^")
+  (lnum "num-frac-name" "x?!" "1.5a" "q^")
+  (lnum "num-two-dots" "x?!" "1.5.2" "q^")
+  (lnum "num-exp-name" "x?!" "1e5a" "q^")
+  (lnum "num-exp-dot" "x?!" "1e5." "q^")
+  (lnum "num-minus" "x?!" "-" "q^")
+  (lnum "num-plus" "x?!" "+1" "q^")
+  (lnum "num-letter" "x?!" "a" "q^")
+  (lnum "num-1e309" "x?!" "1e309" "q^"))
+
+;; lex-number-3 rows.
+(def- lex-number-3 () -> nil !io
+  (lnum "num-9e308" "x?!" "9e308" "q^")
+  (lnum "num-huge-exp" "x?!" "1e1000000000" "q^")
+  (lnum "num-empty" "x?!" "" "q^")
+  (lnum "num-window" "9" "1" "a")
+  (lnum "num-window-dot" "" "1" ".5"))
+
+;; lex-string rows.
+(def- lex-string () -> nil !io
+  (lstr "str-plain" "x?!" "\"ab\"" "q^" 100)
+  (lstr "str-empty" "x?!" "\"\"" "q^" 100)
+  (lstr "str-escapes" "x?!" "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"" "q^" 100)
+  (lstr "str-u0041" "x?!" "\"\\u0041\"" "q^" 100)
+  (lstr "str-u-d7ff" "x?!" "\"\\uD7FF\"" "q^" 100)
+  (lstr "str-u-e000" "x?!" "\"\\uE000\"" "q^" 100)
+  (lstr "str-u-braced-max" "x?!" "\"\\u{10FFFF}\"" "q^" 100)
+  (lstr "str-u-braced-zero" "x?!" "\"\\u{0}\"" "q^" 100)
+  (lstr "str-u-braced-zeros" "x?!" "\"\\u{000041}\"" "q^" 100)
+  (lstr "str-u-lower" "x?!" "\"\\u00e9\"" "q^" 100)
+  (lstr "str-tab" "x?!" "\"a\tb\"" "q^" 100)
+  (lstr "str-u-d800" "x?!" "\"\\uD800\"" "q^" 100)
+  (lstr "str-u-dfff" "x?!" "\"\\uDFFF\"" "q^" 100)
+  (lstr "str-u-braced-over" "x?!" "\"\\u{110000}\"" "q^" 100)
+  (lstr "str-u-braced-empty" "x?!" "\"\\u{}\"" "q^" 100)
+  (lstr "str-u-braced-surrogate" "x?!" "\"\\u{D800}\"" "q^" 100)
+  (lstr "str-bad-escape" "x?!" "\"\\x41\"" "q^" 100)
+  (lstr "str-u-nonhex" "x?!" "\"\\u00G1\"" "q^" 100))
+
+;; lex-string-2 rows.
+(def- lex-string-2 () -> nil !io
+  (lstr "str-u-short" "x?!" "\"\\u041\"" "q^" 100)
+  (lstr "str-unterminated" "x?!" "\"ab" "q^" 100)
+  (lstr "str-raw-lf" "x?!" "\"a\nb\"" "q^" 100)
+  (lstr "str-raw-cr" "x?!" "\"a\rb\"" "q^" 100)
+  (lstr "str-escape-end" "x?!" "\"a\\" "q^" 100)
+  (lstr "str-del" "x?!" (cat "\"a" (bytes-byte 127) "\"") "q^" 100)
+  (lstr "str-nul" "x?!" (cat "\"a" (bytes-byte 0) "\"") "q^" 100)
+  (lstr "str-overlong" "x?!" (cat "\"" (bytes-byte 192) (bytes-byte 128) "\"") "q^" 100)
+  (lstr "str-surrogate" "x?!" (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\"") "q^" 100)
+  (lstr "str-above-max" "x?!" (cat "\"" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\"") "q^" 100)
+  (lstr "str-max-scalar" "x?!" (cat "\"" (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) "\"") "q^" 100)
+  (lstr "str-triple" "x?!" "\"\"\"a\"\"\"" "q^" 100)
+  (lstr "str-not-quote" "x?!" "a" "q^" 100)
+  (lstr "str-empty-span" "x?!" "" "q^" 100)
+  (lstr "str-cap-at" "x?!" "\"ab\"" "q^" 2)
+  (lstr "str-cap-over" "x?!" "\"abc\"" "q^" 2)
+  (lstr "str-cap-escape-at" "x?!" "\"\\n\"" "q^" 2)
+  (lstr "str-cap-escape-over" "x?!" "\"\\n\"" "q^" 1))
+
+;; lex-string-3 rows.
+(def- lex-string-3 () -> nil !io
+  (lstr "str-cap-unicode-over" "x?!" (cat "\"" (bytes-byte 195) (bytes-byte 169) "\"") "q^" 1)
+  (lstr "str-cap-neg" "x?!" "\"a\"" "q^" -1)
+  (lstr "str-window-quote" "x" "\"a" "\"" 100)
+  (lblk "block-plain" "x?!" "\"\"\"ab\"\"\"" "q^" 100)
+  (lblk "block-empty" "x?!" "\"\"\"\"\"\"" "q^" 100)
+  (lblk "block-escaped-quotes" "x?!" "\"\"\"a\\\"\"\"b\"\"\"" "q^" 100)
+  (lblk "block-lines" "x?!" "\"\"\"a\nb\"\"\"" "q^" 100)
+  (lblk "block-quote-inside" "x?!" "\"\"\"a\"b\"\"\"" "q^" 100)
+  (lblk "block-unterminated" "x?!" "\"\"\"a" "q^" 100)
+  (lblk "block-two-quotes" "x?!" "\"\"\"a\"\"" "q^" 100)
+  (lblk "block-not-triple" "x?!" "\"\"" "q^" 100)
+  (lblk "block-bad-utf8" "x?!" (cat "\"\"\"" (bytes-byte 255) "\"\"\"") "q^" 100)
+  (lblk "block-cap-at" "x?!" "\"\"\"ab\"\"\"" "q^" 2)
+  (lblk "block-cap-over" "x?!" "\"\"\"abc\"\"\"" "q^" 2)
+  (lblk "block-cap-escape" "x?!" "\"\"\"\\\"\"\"\"x\"\"\"" "q^" 4))
+
+;; lex-other rows.
+(def- lex-other () -> nil !io
+  (lname "name-plain" "x?!" "abc" "q^" 20)
+  (lname "name-underscore" "x?!" "_a1" "q^" 20)
+  (lname "name-capital" "x?!" "A" "q^" 20)
+  (lname "name-digit" "x?!" "1a" "q^" 20)
+  (lname "name-dash" "x?!" "ab-c" "q^" 20)
+  (lname "name-cap-at" "x?!" "abc" "q^" 3)
+  (lname "name-cap-over" "x?!" "abcd" "q^" 3)
+  (lname "name-cap-zero" "x?!" "abc" "q^" 0)
+  (lname "name-empty" "x?!" "" "q^" 20)
+  (lname "name-window" "z" "ab" "c" 20)
+  (lname "name-unicode" "x?!" (cat (bytes-byte 195) (bytes-byte 169) "a") "q^" 20)
+  (lpunct "punct-33" "x?!" "!" "q^")
+  (lpunct "punct-36" "x?!" "$" "q^")
+  (lpunct "punct-38" "x?!" "&" "q^")
+  (lpunct "punct-40" "x?!" "(" "q^")
+  (lpunct "punct-41" "x?!" ")" "q^")
+  (lpunct "punct-58" "x?!" ":" "q^")
+  (lpunct "punct-61" "x?!" "=" "q^"))
+
+;; lex-other-2 rows.
+(def- lex-other-2 () -> nil !io
+  (lpunct "punct-64" "x?!" "@" "q^")
+  (lpunct "punct-91" "x?!" "[" "q^")
+  (lpunct "punct-93" "x?!" "]" "q^")
+  (lpunct "punct-123" "x?!" "{" "q^")
+  (lpunct "punct-124" "x?!" "|" "q^")
+  (lpunct "punct-125" "x?!" "}" "q^")
+  (lpunct "punct-spread" "x?!" "..." "q^")
+  (lpunct "punct-four" "x?!" "...." "q^")
+  (lpunct "punct-two" "x?!" ".." "q^")
+  (lpunct "punct-question" "x?!" "?" "q^")
+  (lpunct "punct-comma" "x?!" "," "q^")
+  (lpunct "punct-empty" "x?!" "" "q^")
+  (lcomment "comment-lf" "x?!" "#ab\nx" "q^")
+  (lcomment "comment-end" "x?!" "#ab" "q^")
+  (lcomment "comment-cr" "x?!" "#a\rx" "q^")
+  (lcomment "comment-hash" "x?!" "#" "q^")
+  (lcomment "comment-not" "x?!" "a" "q^")
+  (lcomment "comment-bad" "x?!" (cat "#" (bytes-byte 255)) "q^"))
+
+;; lex-other-3 rows.
+(def- lex-other-3 () -> nil !io
+  (lskip "skip-mixed" "x?!" " ,#c\n a" "q^" t)
+  (lskip "skip-all" "x?!" " ,#c" "q^" t)
+  (lskip "skip-bom" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a") "q^" t)
+  (lskip "skip-bom-off" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a") "q^" nil)
+  (lskip "skip-bad-comment" "x?!" (cat "#" (bytes-byte 255) "\n") "q^" t)
+  (lskip "skip-none" "x?!" "a" "q^" t)
+  (ustep "u-a" "x?!" "A" "q^")
+  (ustep "u-tab" "x?!" "\t" "q^")
+  (ustep "u-lf" "x?!" "\n" "q^")
+  (ustep "u-cr" "x?!" "\r" "q^")
+  (ustep "u-nul" "x?!" (bytes-byte 0) "q^")
+  (ustep "u-8" "x?!" (bytes-byte 8) "q^")
+  (ustep "u-31" "x?!" (bytes-byte 31) "q^")
+  (ustep "u-32" "x?!" " " "q^")
+  (ustep "u-126" "x?!" "~" "q^")
+  (ustep "u-127" "x?!" (bytes-byte 127) "q^")
+  (ustep "u-c2" "x?!" (cat (bytes-byte 194) (bytes-byte 128)) "q^")
+  (ustep "u-c1" "x?!" (cat (bytes-byte 193) (bytes-byte 191)) "q^"))
+
+;; lex-other-4 rows.
+(def- lex-other-4 () -> nil !io
+  (ustep "u-e0-min" "x?!" (cat (bytes-byte 224) (bytes-byte 160) (bytes-byte 128)) "q^")
+  (ustep "u-e0-over" "x?!" (cat (bytes-byte 224) (bytes-byte 159) (bytes-byte 191)) "q^")
+  (ustep "u-ed-min" "x?!" (cat (bytes-byte 237) (bytes-byte 159) (bytes-byte 191)) "q^")
+  (ustep "u-ed-surrogate" "x?!" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "q^")
+  (ustep "u-f0-min" "x?!" (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "q^")
+  (ustep "u-f0-over" "x?!" (cat (bytes-byte 240) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)) "q^")
+  (ustep "u-f4-max" "x?!" (cat (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)) "q^")
+  (ustep "u-f4-over" "x?!" (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "q^")
+  (ustep "u-f5" "x?!" (cat (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128)) "q^")
+  (ustep "u-cont" "x?!" (bytes-byte 128) "q^")
+  (ustep "u-truncated" "x?!" (cat (bytes-byte 226) (bytes-byte 130)) "q^")
+  (ustep "u-bad-cont" "x?!" (cat (bytes-byte 194) "A") "q^")
+  (ustep "u-window" "x" (cat (bytes-byte 226) (bytes-byte 130)) (bytes-byte 172))
+  (uvalid "uvalid-mixed" "x?!" (cat "a" (bytes-byte 195) (bytes-byte 169) "\t") "q^")
+  (uvalid "uvalid-empty" "x?!" "" "q^")
+  (uvalid "uvalid-bad" "x?!" (cat "a" (bytes-byte 255)) "q^")
+  (uvalid "uvalid-nul" "x?!" (bytes-byte 0) "q^")
+  (gbom "bom-has" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a") "q^"))
+
+;; lex-other-5 rows.
+(def- lex-other-5 () -> nil !io
+  (gbom "bom-partial" "x?!" (cat (bytes-byte 239) (bytes-byte 187)) "q^")
+  (gbom "bom-none" "x?!" "abc" "q^")
+  (gclass "class-9" 9)
+  (gclass "class-10" 10)
+  (gclass "class-13" 13)
+  (gclass "class-32" 32)
+  (gclass "class-33" 33)
+  (gclass "class-44" 44)
+  (gclass "class-46" 46)
+  (gclass "class-47" 47)
+  (gclass "class-48" 48)
+  (gclass "class-57" 57)
+  (gclass "class-58" 58)
+  (gclass "class-64" 64)
+  (gclass "class-65" 65)
+  (gclass "class-90" 90)
+  (gclass "class-91" 91)
+  (gclass "class-94" 94))
+
+;; lex-other-6 rows.
+(def- lex-other-6 () -> nil !io
+  (gclass "class-95" 95)
+  (gclass "class-96" 96)
+  (gclass "class-97" 97)
+  (gclass "class-122" 122)
+  (gclass "class-123" 123)
+  (gclass "class-124" 124))
+
+;; emit rows.
+(def- emit () -> nil !io
+  (gemit "emit-empty" "x?!" "" "q^" 2 4)
+  (gemit "emit-empty-short" "x?!" "" "q^" 2 3)
+  (gemit "emit-ascii" "x?!" "abc/ ~" "q^" 2 12)
+  (gemit "emit-controls" "x?!" (cat (bytes-byte 0) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 43)
+  (gemit "emit-controls-short" "x?!" (cat (bytes-byte 0) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 42)
+  (gemit "emit-controls-room" "x?!" (cat (bytes-byte 0) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 45)
+  (gemit "emit-unicode" "x?!" (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) "q^" 1 12)
+  (gemit "emit-bad-utf8" "x?!" (cat "a" (bytes-byte 255)) "q^" 0 10)
+  (gemit "emit-surrogate" "x?!" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "q^" 0 10)
+  (gemit "emit-overlong" "x?!" (cat (bytes-byte 192) (bytes-byte 128)) "q^" 0 10)
+  (gemit "emit-above-max" "x?!" (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)) "q^" 0 10)
+  (gemit "emit-window" "\"\\" "a" (bytes-byte 255) 1 6)
+  (gemitx "emit-span-past" "abc" 2 2 0 8)
+  (gemitx "emit-span-neg" "abc" -1 1 0 8)
+  (gemitx "emit-len-neg" "abc" 0 -1 0 8)
+  (gemitx "emit-wp-past" "abc" 0 3 9 8)
+  (gemitx "emit-wp-neg" "abc" 0 3 -1 8)
+  (gemitx "emit-wp-end" "" 0 0 8 8))
+
+;; emit-2 rows.
+(def- emit-2 () -> nil !io
+  (gerr "err-msg--1" -1)
+  (gerr "err-msg--6" -6)
+  (gerr "err-msg--13" -13)
+  (gerr "err-msg--14" -14)
+  (gerr "err-msg-0" 0)
+  (gerr "err-msg--15" -15))
+
+;; Print the rows in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (doc-ok)
+  (doc-ok-2)
+  (doc-ok-3)
+  (doc-caps)
+  (doc-caps-2)
+  (doc-caps-3)
+  (doc-errors)
+  (doc-errors-2)
+  (doc-errors-3)
+  (lex-number)
+  (lex-number-2)
+  (lex-number-3)
+  (lex-string)
+  (lex-string-2)
+  (lex-string-3)
+  (lex-other)
+  (lex-other-2)
+  (lex-other-3)
+  (lex-other-4)
+  (lex-other-5)
+  (lex-other-6)
+  (emit)
+  (emit-2)
+  (print "complete")
+  0)

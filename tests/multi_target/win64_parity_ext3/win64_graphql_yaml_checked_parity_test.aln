@@ -1,0 +1,257 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; 337 distinct graphql_checked rows and 277 distinct yaml_checked rows, 614 in total, excluding `complete`,
+;;; with zero duplicate row keys. An independent Python oracle derived the expected values from the documented
+;;; contracts of the two modules, with zero raw-snapshot copying, and the suite compares each row at -O1 and
+;;; -O2 on Linux and Win64.
+;;; Rules held by rows:
+;;; - gql-caps: depth 0, 1, 4096 and 4097 give meta lengths 0, 9, 4104 and 0, `{a}` at max-depth 4096 gives status 3, and the sampled depth, token, directive, alias, name and string cap pairs pass at the cap and give -8, -9, -10, -11, -12 and -13 one past, in that order.
+;;; - gql-numbers: the 309-digit midpoint `(2^54 - 1) * 2^970` minus one with `.0` lexes to its end, the midpoint with `.0` gives -5, and `01`, `1.` and `1e` give -5.
+;;; - gql-text: a leading BOM sets slot 7 to 1, a later BOM leaves it 0, skipping off gives -4, `\uD7FF` and `\uE000` lex to their ends, and `\uD800` gives -6.
+;;; - yaml-caps: the sampled line, line-length, scalar, anchor, alias and depth cap pairs pass at the cap and give -4, -5, -6, -8, -9 and -7 one past, in that order, while block column 57 passes and 58 gives -7.
+;;; - yaml-flow-caps: `[&a b: 1]` passes scalar cap 4 and cap 3 gives -6, two anchors and two aliases in flow pass cap 2 and cap 1 gives -8 and -9 in that order, and `[? a]` passes depth 2 and depth 1 gives -7.
+;;; - yaml-key-caps: `&x k: v` passes anchor cap 1 and cap 0 gives -8, `*x : v` passes alias cap 1 and cap 0 gives -9, and `[[1]]: v` passes depth 3 and depth 2 gives -7.
+;;; - yaml-text: flag 1 strips a leading BOM for a payload of 5 and flag 0 gives -3, U+0085 passes, U+FFFE gives -3, a UTF-8 surrogate gives -2, and a tab at a block line start, on a quoted continuation, on a plain continuation at the parent column, or before a compact sequence entry gives -10.
+;;; - yaml-structure: `%YAML 1.2` with a marker passes and `%YAML 2.0` gives -15, a block scalar with `|0` gives -17, duplicate anchors in a block value, in flow and before a key give -14, and `[1,,2]` gives -13.
+;;; - emitters: exact capacities write the quoted bytes and one byte short gives -14 for GraphQL and -18 for YAML, leaving destinations that started at 255 untouched, while GraphQL byte 31 becomes `\u001F`, YAML byte 127 becomes `\x7F` and U+2028 becomes `\L`, and the allocating YAML emitter turns three bytes at offset 3 of `xyzabc!` into `"abc"`.
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_graphql_yaml_checked_parity")
+
+;; Fixture programs with their exact number of data rows.
+(def- programs () -> (list (pair str i64)) (list (cons "graphql_rows" 337) (cons "yaml_rows" 277)))
+
+;; The fixtures print and need no other capability.
+(def- builds ((names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds names opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Accept only exit code 0, no error output and the exact golden bytes.
+(def- accepted? ((want str) (r h/Run)) -> bool
+  (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same-bytes? want (at r 1))))
+
+;; Number of data rows: a final newline and `complete` leave two elements more.
+(def- row-count ((text str)) -> i64 (fx- (length (s/split-str text "\n")) 2))
+
+;; The gate must accept the golden and refuse a wrong value, a missing, repeated, swapped or cut row, error output and an exit code.
+(def- controls-hold? ((want str)) -> bool
+  (let* ((p (fx+ (string-find want "\n" 0) 1)) (q (fx+ (string-find want "\n" p) 1))
+         (first (sub want 0 p)) (second (sub want p q)) (rest (sub want q (len want)))
+         (bad? (lambda ((out str)) -> bool (not (accepted? want (vec 0 out ""))))))
+    (and (accepted? want (vec 0 want ""))
+         (bad? (cat first (sub second 0 (fx- (len second) 2)) "x\n" rest))
+         (bad? (cat first rest))
+         (bad? (cat first second second rest))
+         (bad? (cat second first rest))
+         (bad? (sub want 0 q))
+         (bad? "")
+         (not (accepted? want (vec 0 want "noise\n")))
+         (not (accepted? want (vec 1 want ""))))))
+
+;; Load each golden, check its row count and run the negative controls on it.
+(def- check-goldens ((st (list i64)) (dir str) (ps (list (pair str i64))) (acc (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !try)
+  (if (null ps) (cons st acc)
+    (let* ((name (car (car ps))) (want (sh/read-file-or (cat dir "/" name ".expected") ""))
+           (counted (and (s/ends-with want "\ncomplete\n") (fx= (row-count want) (cdr (car ps)))))
+           (st1 (tally3-check st (cat name " golden has " (str (cdr (car ps))) " data rows") counted))
+           (st2 (tally3-check st1 (cat name " golden refuses planted changes") (and counted (controls-hold? want) (h/tampered-ok want)))))
+      (check-goldens st2 dir (cdr ps) (put acc name want)))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries, refusing a wrong
+;; descriptor count before any names are sorted.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (if (not (fx= (len (pe/pefile-imports f)) 2))
+       (progn (print (cat "    observed import count: " (str (len (pe/pefile-imports f))))) nil)
+       (let ((names (imports (pe/pefile-imports f) 0 nil)))
+         (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+             (progn (print (cat "    observed imports: " (str names))) nil)))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; One bounded run for each build, below the Windows runner when there is one.
+(def- jobs ((env h/Env) (vars h/Vars) (runner (list str)) (secs i64) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (cons (vec vars secs (h/file-of env (car bs) ".run") (append runner (list (h/file-of env (car bs) ".exe"))))
+          (jobs env vars runner secs (cdr bs)))))
+
+;; Pass each run through the gate and show the first difference or the failure.
+(def- check-runs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (wants (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (want (get-or wants (h/title b) "")) (ok (accepted? want r)))
+      (cond (ok nil)
+        ((and (fx= (at r 0) 0) (equal (at r 2) "")) (h/same? want (at r 1)))
+        (t (print (cat "    rc=" (str (at r 0)) " " (at r 2)))))
+      (check-runs (tally3-check st (cat (h/label b) " prints the golden bytes") ok) (cdr bs) (cdr rs) wants))))
+
+;; Notes that Wine may print when it creates or updates a prefix, in both spellings of an update, plus the
+;; missing 32-bit rundll32 line a 64-bit-only Wine 9.0 prints on a fresh prefix.
+(def- prefix-notes ((prefix str)) -> (list str)
+  (list (cat "wine: created the configuration directory '" prefix "'")
+        (cat "wine: configuration in '" prefix "' has been updated.")
+        (cat "wine: configuration in L\"" prefix "\" has been updated.")
+        "wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135"))
+
+;; True when the parts between newlines are empty, or whole lines that are prefix notes and nothing after the last one.
+(def- only-notes? ((notes (list str)) (parts (list str))) -> bool
+  (cond
+    ((null (cdr parts)) (equal (car parts) ""))
+    ((null (member (car parts) notes)) nil)
+    (t (only-notes? notes (cdr parts)))))
+
+;; True when stderr holds nothing but Wine notes about this exact prefix.
+(def- prefix-init-notes? ((prefix str) (err str)) -> bool
+  (only-notes? (prefix-notes prefix) (s/split-char err "\n")))
+
+;; The prefix run must accept both update spellings and refuse other, blank, cut or foreign error text.
+(def- init-notes-ok? () -> bool
+  (let ((made "wine: created the configuration directory '/p'\n"))
+    (and (prefix-init-notes? "/p" "")
+         (prefix-init-notes? "/p" made)
+         (prefix-init-notes? "/p" (cat made "wine: configuration in '/p' has been updated.\n"))
+         (prefix-init-notes? "/p" (cat made "wine: configuration in L\"/p\" has been updated.\n"))
+         (prefix-init-notes? "/p" (cat made "wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135\n"))
+         (not (prefix-init-notes? "/p" (cat made "bad\n")))
+         (not (prefix-init-notes? "/p" (cat made "\n")))
+         (not (prefix-init-notes? "/p" (sub made 0 (fx- (len made) 1))))
+         (not (prefix-init-notes? "/p" "wine: created the configuration directory '/q'\n")))))
+
+;; Warm the Wine prefix with one dedicated run, but only when system.reg shows that Wine has not set it up yet, because the
+;; directory alone proves nothing. That run needs the exact golden bytes and only prefix notes on stderr; the measured runs
+;; below still refuse any stderr at all.
+(def- initialize-wine ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((prefix (h/env-prefix env)))
+    (if (or (equal prefix "") (sh/file-p (cat prefix "/system.reg")))
+      (tally3-check st "the Wine prefix is initialized" (not (equal prefix "")))
+      (let* ((job (vec (h/wine-vars env tools) 300 (h/file-of env b ".wine-init")
+                       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+             (r (car (h/run-files env 1 (list job))))
+             (ok (and (fx= (at r 0) 0) (prefix-init-notes? prefix (at r 2))
+                      (h/same? (get-or wants (h/title b) "") (at r 1)))))
+        (if ok nil (print (cat "    rc=" (str (at r 0)) " " (at r 2))))
+        (tally3-check st "the Wine prefix is initialized" ok)))))
+
+;; Link builds one at a time while a wrapper may still be setting up a cold
+;; prefix, stopping at the first failure. A link that exits 0 need not have
+;; created system.reg, so re-check that file after each link and return the
+;; tally with the builds that are left once it is really there.
+(def- link-cold ((st (list i64)) (env h/Env) (bs (list h/Build)) (tools h/Tools) (prefix str))
+  -> (pair (list i64) (list h/Build)) (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null bs) (fx> (nth 1 st) 0) (sh/file-p (cat prefix "/system.reg")))
+    (cons st bs)
+    (link-cold (h/link-all st env (list (car bs)) tools) env (cdr bs) tools prefix)))
+
+;; Link the Windows builds. A wrapper linker has no import libraries and may
+;; run Wine itself, so on a cold prefix its links stay serialized until
+;; system.reg exists, and only the builds left after that link beside each
+;; other. A failed link ends this at once, so no misleading import check runs
+;; on programs that were never linked, and a native linker links at full width.
+(def- link-builds ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (prefix str))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (and (null (h/tools-libs tools)) (not (equal prefix ""))
+           (not (sh/file-p (cat prefix "/system.reg"))))
+    (let* ((cold (link-cold st env bs tools prefix)) (serial (car cold)) (rest (cdr cold)))
+      (if (or (fx> (nth 1 serial) 0) (null rest)) serial (h/link-all serial env rest tools)))
+    (h/link-all st env bs tools)))
+
+;; Check what is missing before touching the prefix, and note that main has already kept such a run below the plain
+;; supervisor, with no prefix at all. A direct native linker, which has import libraries and lacks nothing,
+;; never touches Wine, so it still links and gets its import check when only Wine or its server is missing; a wrapper may
+;; start Wine, so its linking skips too. Else the suite makes the prefix before linking, then warms it before the measured runs.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (wants (map str str)))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((missing (h/missing tools)) (prefix (h/env-prefix env))
+         (link-native? (and (equal (h/tools-no-linker tools) "") (not (null (h/tools-libs tools))))))
+    (cond
+      ((and (not (equal missing "")) (not link-native?))
+       (tally3-skip st "linking and running Win64 fixtures" missing))
+      ((not (equal missing ""))
+       (let ((linked (h/link-all st env bs tools)))
+         (if (fx> (nth 1 linked) 0) linked
+           (let ((checked (check-dlls linked env bs)))
+             (if (fx> (nth 1 checked) 0) checked (tally3-skip checked "running Win64 fixtures" missing))))))
+      ((not (or (equal prefix "") (sh/mkdir-p prefix)))
+       (progn (print (cat "    cannot create Wine prefix " prefix))
+              (tally3-check st "create the Wine prefix" nil)))
+      (t (let* ((built (link-builds st env tools bs prefix))
+                (linked (if (fx> (nth 1 built) 0) built (check-dlls built env bs))))
+           (if (fx> (nth 1 linked) 0) linked
+             (let ((ready (initialize-wine linked env tools (car bs) wants))
+                   (runs (jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) 120 bs)))
+               (if (fx> (nth 1 ready) 0) ready
+                 (check-runs ready bs (h/run-files env (h/compilers) runs) wants)))))))))
+
+;; Compile the eight programs and compare each transcript directly with its golden.
+(def- compare ((st (list i64)) (env h/Env) (tools h/Tools) (dir str) (wants (map str str)))
+  -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "graphql_rows" "yaml_rows"))
+         (linux (append (builds names "-O1" nil) (builds names "-O2" nil)))
+         (win (append (builds names "-O1" t) (builds names "-O2" t)))
+         (both (append linux win))
+         (built (h/check-compiled st env both (h/compile-all env dir both))))
+    (if (fx> (nth 1 built) 0) built
+      (let ((native (check-runs built linux (h/run-files env (h/compilers) (jobs env nil nil 60 linux)) wants)))
+        (if (fx> (nth 1 native) 0) native (windows native env tools win wants))))))
+
+;; Check the goldens first, because the comparisons depend on them. The
+;; caller builds the environment: the guard's for a real Wine run, and the
+;; supervisor's, which carries no prefix, when a tool is missing.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (goldens (check-goldens (list 0 0 0) dir (programs) (map)))
+         (ready (tally3-check (car goldens) "Wine prefix initialization accepts only prefix notes" (init-notes-ok?))))
+    (if (fx> (nth 1 ready) 0) ready (compare ready env tools dir (cdr goldens)))))
+
+;; The environment of a guarded run: the guard's private prefix, or the
+;; caller's WINEPREFIX when the guard owns none.
+(def- guarded-env ((g h/Guard)) -> h/Env (!io !fs-ro !exec)
+  (let ((prefix (h/guard-prefix g)))
+    (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+      (not (equal prefix "")) (fx+ (sys-wall-seconds) 500))))
+
+;; Preflight the tools before anything is made. The harness refuses a bad
+;; argument with 2 first, an explicit bad tool name is an error there and
+;; never a skip, and a missing tool gives 1 when skips are not allowed, so a
+;; bad flag can't touch even a read-only WINEPREFIX. A permissive missing-tool
+;; run goes below h/supervised, not a bare temporary directory, so it keeps
+;; real cancellation and scratch supervision; that supervisor gives such a
+;; run no prefix, because only a complete tool set can use one, so it creates
+;; no -wine directory and calls no wineserver. Only a complete tool set
+;; enters guarded-main, which means Wine cleanup ever arms for a real Wine
+;; run alone; own-server is "" for a caller's WINEPREFIX, so the supervisor
+;; never stops a server the caller owns. The program the guard starts again
+;; still has every tool, because it exports the private prefix with its
+;; server, while a caller's prefix needs no server, so that run lands here
+;; once more and guarded-main hands it the guard it already owns.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((caller (h/parent-pid)) (args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (cond
+      ((fx>= code 0) code)
+      ((not (equal (h/missing tools) ""))
+       (h/finish (suite-name) strict
+         (h/supervised caller (suite-name) 500 tools
+           (lambda ((env h/Env)) -> (list i64) (suite env tools)))))
+      (t (h/guarded-main (suite-name) 520 (h/own-server tools)
+           (lambda ((g h/Guard)) -> i64
+             (h/finish (suite-name) strict (suite (guarded-env g) tools))))))))

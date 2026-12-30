@@ -1,0 +1,33 @@
+(module observe
+  (export input flag slots hex hex-text)
+
+  (import str :as s)
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Allocate exactly the number of input bytes.
+  (def input ((text str)) -> !u8-vec (fill text 0 (u8-vec-make (len text) 0)))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Fragments for each of the first n slots, reversed once below.
+  (def- frags ((buf &i64-vec) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) acc (frags buf (fx+ i 1) n (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+  ;; Show the first n slots with one linear join.
+  (def slots ((buf &i64-vec) (n i64)) -> str (string-join (reverse (frags buf 0 n nil)) ""))
+
+  ;; Collect the bytes of a vector from one index.
+  (def- collect ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len buf)) (strbuf-to-str out)
+      (collect buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Show a whole buffer as lowercase hex.
+  (def hex ((buf &u8-vec)) -> str (s/bytes-to-hex (collect buf 0 (strbuf-new 64))))
+
+  ;; Show a string as lowercase hex.
+  (def hex-text ((text str)) -> str (s/bytes-to-hex text)))

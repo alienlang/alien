@@ -1,0 +1,430 @@
+;;; Print yaml_checked rows for comparison with the fixed transcript.
+(import yaml_checked :as y)
+(import observe :as o)
+
+;; Validate the span between the neighbours with explicit limits.
+(def- yval ((tag str) (lead str) (wire str) (tail str) (flags i64) (d i64)
+            (lines i64) (an i64) (al i64) (sc i64) (ln i64)) -> nil !io
+  (let ((src (o/input (cat lead wire tail))) (lm (y/yaml-limits-new d lines an al sc ln)))
+    (print (cat tag "=" (str (len wire)) "|"
+             (str (y/yaml-validate src (len lead) (len wire) flags lm)) ":"
+             (o/flag (y/yaml-valid? src (len lead) (len wire) flags lm))))))
+
+;; Validate an explicit span of one buffer.
+(def- yvalx ((tag str) (wire str) (off i64) (n i64) (flags i64)) -> nil !io
+  (let ((src (o/input wire)) (lm (y/yaml-limits-default)))
+    (print (cat tag "=" (str (len wire)) "|" (str (y/yaml-validate src off n flags lm)) ":"
+             (o/flag (y/yaml-valid? src off n flags lm))))))
+
+;; Whether one limits vector is in range.
+(def- ylimits ((tag str) (d i64) (lines i64) (an i64) (al i64) (sc i64) (ln i64)) -> nil !io
+  (print (cat tag "=" (o/flag (y/yaml-limits-valid? (y/yaml-limits-new d lines an al sc ln))))))
+
+;; Whether a zeroed vector of one size is in range.
+(def- ylimits-short ((tag str) (n i64)) -> nil !io
+  (print (cat tag "=" (o/flag (y/yaml-limits-valid? (i64-vec-make n 0))))))
+
+;; The default limits with their whole vector.
+(def- ylimits-default ((tag str)) -> nil !io
+  (let (((m !i64-vec) (y/yaml-limits-default)))
+    (print (cat tag "=" (str (i64-vec-len m)) (o/slots m (i64-vec-len m))))))
+
+;; Fresh limits with their whole vector.
+(def- ylimits-new ((tag str) (d i64) (lines i64) (an i64) (al i64) (sc i64) (ln i64)) -> nil !io
+  (let (((m !i64-vec) (y/yaml-limits-new d lines an al sc ln)))
+    (print (cat tag "=" (str (i64-vec-len m)) (o/slots m (i64-vec-len m))))))
+
+;; The BOM flag value.
+(def- yflag ((tag str)) -> nil !io (print (cat tag "=" (str (y/YAML-FLAG-STRIP-BOM)))))
+
+;; Show the room check and the whole destination, whose bytes start at 255.
+(def- ycopy ((tag str) (lead str) (wire str) (tail str) (flags i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (o/input (cat lead wire tail))) (lm (y/yaml-limits-default))
+         ((out !u8-vec) (y/yaml-validate-into src (len lead) (len wire) flags lm
+                          (u8-vec-make cap 255) wp)))
+    (print (cat tag "=" (str (y/yaml-validate-check src (len lead) (len wire) flags lm cap wp))
+             ":" (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; Show size, room check and the whole destination of the scalar emitter.
+(def- yemit ((tag str) (lead str) (wire str) (tail str) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (o/input (cat lead wire tail)))
+         ((out !u8-vec) (y/yaml-emit-str-into src (len lead) (len wire) (u8-vec-make cap 255) wp)))
+    (print (cat tag "=" (str (y/yaml-str-wire-size src (len lead) (len wire))) ":"
+             (str (y/yaml-emit-str-check src (len lead) (len wire) cap wp)) ":"
+             (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; The same emitter with an explicit source span.
+(def- yemitx ((tag str) (wire str) (off i64) (n i64) (wp i64) (cap i64)) -> nil !io
+  (let* ((src (o/input wire))
+         ((out !u8-vec) (y/yaml-emit-str-into src off n (u8-vec-make cap 255) wp)))
+    (print (cat tag "=" (str (y/yaml-str-wire-size src off n)) ":"
+             (str (y/yaml-emit-str-check src off n cap wp)) ":"
+             (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; The allocating emitter, as a length and hex bytes.
+(def- yalloc ((tag str) (wire str)) -> nil !io
+  (let (((out !u8-vec) (y/yaml-emit-str-checked (o/input wire) 0 (len wire))))
+    (print (cat tag "=" (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; The allocating emitter on an explicit slice, as a length and hex bytes.
+(def- yallocx ((tag str) (wire str) (off i64) (n i64)) -> nil !io
+  (let (((out !u8-vec) (y/yaml-emit-str-checked (o/input wire) off n)))
+    (print (cat tag "=" (str (u8-vec-len out)) ":" (o/hex out)))))
+
+;; One diagnostic as its length and hex bytes.
+(def- yerr ((tag str) (rc i64)) -> nil !io
+  (let ((m (y/yaml-err-msg rc))) (print (cat tag "=" (str (len m)) ":" (o/hex-text m)))))
+
+;; doc-ok rows.
+(def- doc-ok () -> nil !io
+  (yval "doc-empty" "x?!" "" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-scalar" "x?!" "a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-no-newline" "x?!" "a" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-map" "x?!" "a: b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-seq" "x?!" "- a\n- b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-nested-map" "x?!" "a:\n  b: 1\n  c: 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-seq-at-col" "x?!" "a:\n- 1\n- 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-seq-indented" "x?!" "a:\n  - 1\n  - 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-explicit" "x?!" "? a\n: b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-explicit-only" "x?!" "? a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-seq" "x?!" "[1, 2]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-map" "x?!" "{a: 1, b: 2}\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-nested" "x?!" "[{a: [1]}]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-braceless" "x?!" "[a: 1, b]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-quoted-key" "x?!" "[? \"b\":a]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-empty-key" "x?!" "[? a]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-null-value" "x?!" "{a}\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-lines" "x?!" "[1,\n2]\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-ok-2 rows.
+(def- doc-ok-2 () -> nil !io
+  (yval "doc-flow-comment" "x?!" "[1, #c\n 2]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-double" "x?!" "\"a b\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-single" "x?!" "'it''s'\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-literal" "x?!" "a: |\n  x\n  y\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-folded" "x?!" "a: >-\n  x\n  y\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-keep" "x?!" "a: |+\n  x\n\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-indent" "x?!" "a: |2\n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-indent-one" "x?!" "a: |1\n x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-block-comment" "x?!" "a: | # c\n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-anchor" "x?!" "a: &x 1\nb: *x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag-core" "x?!" "a: !!str 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag" "x?!" "a: !t 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag-verbatim" "x?!" "!<tag:x> 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag-bare" "x?!" "! a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag-handle" "x?!" "a: !e!tag 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tag-escape" "x?!" "!t%20x 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-comment" "x?!" "#c\na # x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-directive" "x?!" "%YAML 1.2\n---\na\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-ok-3 rows.
+(def- doc-ok-3 () -> nil !io
+  (yval "doc-directive-other" "x?!" "%FOO bar\n---\na\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-directive-19" "x?!" "%YAML 1.9\n--- a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-markers" "x?!" "---\na\n...\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-marker-inline" "x?!" "--- a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-two-docs" "x?!" "a\n...\n---\nb\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-empty-doc" "x?!" "---\n...\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-crlf" "x?!" "a: 1\r\nb: 2\r\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-cr" "x?!" "a: 1\rb: 2\r" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-continuation" "x?!" "a\n b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-quoted-lines" "x?!" "a: \"x\n  y\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-seq-maps" "x?!" "- a: 1\n  b: 2\n- a: 3\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-nested-seq" "x?!" "- - 1\n  - 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-flow-key" "x?!" "[1,2]: v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-explicit-flow-key" "x?!" "? [1,2]\n: v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-quoted-key" "x?!" "\"k\": v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-single-key" "x?!" "'k': v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-anchor-key" "x?!" "&a k: v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-anchor-flow" "x?!" "a: &x [1]\nb: *x\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-ok-4 rows.
+(def- doc-ok-4 () -> nil !io
+  (yval "doc-null-values" "x?!" "a:\nb:\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-empty-item" "x?!" "- \n- 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tab-blank" "x?!" "a: 1\n\t\nb: 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tab-after-value" "x?!" "a:\t1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-deep-mix" "x?!" "a: {b: [1, {c: 2}]}\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-plain-colon" "x?!" "a: http://x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-plain-hash" "x?!" "a: b#c\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-key-only-colon" "x?!" "a:\n  b:\n    c: 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-nel" "x?!" (cat "a: " (bytes-byte 194) (bytes-byte 133) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-nbsp" "x?!" (cat "a: " (bytes-byte 194) (bytes-byte 160) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-unicode-key" "x?!" (cat (bytes-byte 195) (bytes-byte 169) ": 1\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-max-scalar-char" "x?!" (cat "a: " (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-replacement" "x?!" (cat "a: " (bytes-byte 239) (bytes-byte 191) (bytes-byte 189) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tab-continuation" "x?!" "a\n \tb\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-bom-middle" "x?!" (cat "a: " (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "\n") "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-caps rows.
+(def- doc-caps () -> nil !io
+  (yval "cap-lines-at" "x?!" "a: 1\nb: 2\n" "q^" 0 32 2 1024 1024 1000 1000)
+  (yval "cap-lines-over" "x?!" "a: 1\nb: 2\n" "q^" 0 32 1 1024 1024 1000 1000)
+  (yval "cap-lines-crlf" "x?!" "a: 1\r\nb: 2\r\n" "q^" 0 32 2 1024 1024 1000 1000)
+  (yval "cap-lines-zero-empty" "x?!" "" "q^" 0 32 0 1024 1024 1000 1000)
+  (yval "cap-lines-zero" "x?!" "a\n" "q^" 0 32 0 1024 1024 1000 1000)
+  (yval "cap-line-len-at" "x?!" "abcd\n" "q^" 0 32 1000 1024 1024 1000 4)
+  (yval "cap-line-len-over" "x?!" "abcd\n" "q^" 0 32 1000 1024 1024 1000 3)
+  (yval "cap-line-len-crlf" "x?!" "abcd\r\n" "q^" 0 32 1000 1024 1024 1000 4)
+  (yval "cap-line-len-unicode" "x?!" (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 195) (bytes-byte 169) "\n") "q^" 0 32 1000 1024 1024 1000 4)
+  (yval "cap-line-len-unicode-over" "x?!" (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 195) (bytes-byte 169) "\n") "q^" 0 32 1000 1024 1024 1000 3)
+  (yval "cap-scalar-at" "x?!" "abcd\n" "q^" 0 32 1000 1024 1024 4 1000)
+  (yval "cap-scalar-over" "x?!" "abcd\n" "q^" 0 32 1000 1024 1024 3 1000)
+  (yval "cap-scalar-quoted" "x?!" "\"ab\"\n" "q^" 0 32 1000 1024 1024 4 1000)
+  (yval "cap-scalar-quoted-over" "x?!" "\"ab\"\n" "q^" 0 32 1000 1024 1024 3 1000)
+  (yval "cap-scalar-block" "x?!" "|\n  x\n" "q^" 0 32 1000 1024 1024 6 1000)
+  (yval "cap-scalar-block-over" "x?!" "|\n  x\n" "q^" 0 32 1000 1024 1024 5 1000)
+  (yval "cap-scalar-key" "x?!" "abc: d\n" "q^" 0 32 1000 1024 1024 3 1000)
+  (yval "cap-scalar-key-over" "x?!" "abc: d\n" "q^" 0 32 1000 1024 1024 2 1000))
+
+;; doc-caps-2 rows.
+(def- doc-caps-2 () -> nil !io
+  (yval "cap-scalar-flow" "x?!" "[abcd]\n" "q^" 0 32 1000 1024 1024 4 1000)
+  (yval "cap-scalar-flow-over" "x?!" "[abcd]\n" "q^" 0 32 1000 1024 1024 3 1000)
+  (yval "cap-anchors-at" "x?!" "a: &x 1\n" "q^" 0 32 1000 1 1024 1000 1000)
+  (yval "cap-anchors-over" "x?!" "a: &x 1\nb: &y 2\n" "q^" 0 32 1000 1 1024 1000 1000)
+  (yval "cap-anchors-zero" "x?!" "a: &x 1\n" "q^" 0 32 1000 0 1024 1000 1000)
+  (yval "cap-aliases-at" "x?!" "a: &x 1\nb: *x\n" "q^" 0 32 1000 1024 1 1000 1000)
+  (yval "cap-aliases-over" "x?!" "a: &x 1\nb: *x\nc: *x\n" "q^" 0 32 1000 1024 1 1000 1000)
+  (yval "cap-aliases-zero" "x?!" "a: *x\n" "q^" 0 32 1000 1024 0 1000 1000)
+  (yval "cap-depth-flow-at" "x?!" "[[1]]\n" "q^" 0 2 1000 1024 1024 1000 1000)
+  (yval "cap-depth-flow-over" "x?!" "[[1]]\n" "q^" 0 1 1000 1024 1024 1000 1000)
+  (yval "cap-depth-block-at" "x?!" "a:\n  b:\n    c: 1\n" "q^" 0 3 1000 1024 1024 1000 1000)
+  (yval "cap-depth-block-over" "x?!" "a:\n  b:\n    c: 1\n" "q^" 0 2 1000 1024 1024 1000 1000)
+  (yval "cap-depth-mix-at" "x?!" "a: [1]\n" "q^" 0 2 1000 1024 1024 1000 1000)
+  (yval "cap-depth-mix-over" "x?!" "a: [1]\n" "q^" 0 1 1000 1024 1024 1000 1000)
+  (yval "cap-depth-58" "x?!" "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" "q^" 0 58 1000 1024 1024 1000 1000)
+  (yval "cap-depth-59" "x?!" "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" "q^" 0 58 1000 1024 1024 1000 1000)
+  (yval "cap-column-57" "x?!" "                                                         a: 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "cap-column-58" "x?!" "                                                          a: 1\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-caps-3 rows.
+(def- doc-caps-3 () -> nil !io
+  (yval "cap-braceless-depth" "x?!" "[a: 1]\n" "q^" 0 1 1000 1024 1024 1000 1000)
+  (yval "cap-braceless-at" "x?!" "[a: 1]\n" "q^" 0 2 1000 1024 1024 1000 1000)
+  (ylimits "limits-ok" 32 1000 1024 1024 1000 1000)
+  (ylimits "limits-depth-one" 1 1000 1024 1024 1000 1000)
+  (ylimits "limits-depth-58" 58 1000 1024 1024 1000 1000)
+  (ylimits "limits-depth-zero" 0 1000 1024 1024 1000 1000)
+  (ylimits "limits-depth-59" 59 1000 1024 1024 1000 1000)
+  (ylimits "limits-lines-neg" 32 -1 1024 1024 1000 1000)
+  (ylimits "limits-anchors-max" 32 1000 65535 1024 1000 1000)
+  (ylimits "limits-anchors-over" 32 1000 65536 1024 1000 1000)
+  (ylimits "limits-aliases-max" 32 1000 1024 65535 1000 1000)
+  (ylimits "limits-aliases-over" 32 1000 1024 65536 1000 1000)
+  (ylimits "limits-scalar-neg" 32 1000 1024 1024 -1 1000)
+  (ylimits "limits-line-neg" 32 1000 1024 1024 1000 -1)
+  (ylimits "limits-zeros" 1 0 0 0 0 0)
+  (ylimits-short "limits-short" 5)
+  (ylimits-short "limits-exact-zeros" 6)
+  (ylimits-default "limits-default"))
+
+;; doc-caps-4 rows.
+(def- doc-caps-4 () -> nil !io
+  (ylimits-new "limits-new" 3 4 5 6 7 8)
+  (yflag "flag-strip-bom")
+  (yval "args-flags-two" "x?!" "a\n" "q^" 2 32 1000 1024 1024 1000 1000)
+  (yval "args-flags-neg" "x?!" "a\n" "q^" -1 32 1000 1024 1024 1000 1000)
+  (yval "args-limits-bad" "x?!" "a\n" "q^" 0 59 1000 1024 1024 1000 1000)
+  (yvalx "args-span-past" "abc" 2 2 0)
+  (yvalx "args-off-neg" "abc" -1 1 0)
+  (yvalx "args-len-neg" "abc" 0 -1 0)
+  (yvalx "args-empty-end" "abc" 3 0 0)
+  (yvalx "args-middle" "xya\nz" 2 2 0))
+
+;; doc-errors rows.
+(def- doc-errors () -> nil !io
+  (yval "err-tab-indent" "x?!" "a:\n\tb: 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-after-space" "x?!" "a:\n \tb\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-root" "x?!" "\ta\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-seq" "x?!" "a:\n\t- 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-column" "x?!" "a:\n  b: 1\n c: 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-entry-after-seq" "x?!" "- a\nb\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-dedent" "x?!" "a: |\n  x\n y\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-value-indented" "x?!" "a: \"1\"\n  b: 2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-unclosed" "x?!" "[1,\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-mismatch" "x?!" "[1}\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-map-bracket" "x?!" "{a: 1]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-comma" "x?!" "[,1]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-double-comma" "x?!" "[1,,2]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-two-colons" "x?!" "[a: b: c]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-flow-map-comma" "x?!" "{,}\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-at" "x?!" "@a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-backtick" "x?!" "`a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-plain-colon" "x?!" "a: b: c\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-errors-2 rows.
+(def- doc-errors-2 () -> nil !io
+  (yval "err-property-seq" "x?!" "&a - b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-property-explicit" "x?!" "&a ? b\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-trailing-quoted" "x?!" "\"a\" x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-trailing-flow" "x?!" "[1] x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-trailing-alias" "x?!" "a: *x y\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-20" "x?!" "%YAML 2.0\n---\na\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-no-minor" "x?!" "%YAML 1\n---\na\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-junk" "x?!" "%YAML 1.2 x\n---\na\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-space" "x?!" "% \n--- a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-eof" "x?!" "%YAML 1.2\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-directive-no-marker" "x?!" "%YAML 1.2\na\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-end-junk" "x?!" "a\n... x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-dquote-unclosed" "x?!" "\"a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-squote-unclosed" "x?!" "'a\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-bad-escape" "x?!" "\"\\q\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-u-short" "x?!" "\"\\u12\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-lone-high" "x?!" "\"\\uD800\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-lone-low" "x?!" "\"\\uDC00\"\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-errors-3 rows.
+(def- doc-errors-3 () -> nil !io
+  (yval "err-big-u-over" "x?!" "\"\\U00110000\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-big-u-surrogate" "x?!" "\"\\U0000D800\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-x-nonhex" "x?!" "\"\\xGG\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-anchor-empty" "x?!" "a: &\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-anchor-twice" "x?!" "a: &x &y 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tag-twice" "x?!" "a: !t !u 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-alias-empty" "x?!" "a: * \n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tag-verbatim-empty" "x?!" "a: !<> 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tag-core-empty" "x?!" "a: !! 1\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-alias-property" "x?!" "a: &x *x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-zero" "x?!" "a: |0\n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-two-chomp" "x?!" "a: |++\n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-letter" "x?!" "a: |x\n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-blank-wide" "x?!" "a: |\n     \n  x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-block-junk" "x?!" "a: | x\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-pair" "x?!" "\"\\uD83D\\uDE00\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-x" "x?!" "\"\\x41\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-big-u" "x?!" "\"\\U0001F600\"\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-errors-4 rows.
+(def- doc-errors-4 () -> nil !io
+  (yval "esc-shorts" "x?!" "\"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\\"\\/\\\\\\N\\_\\L\\P\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-space" "x?!" "\"a\\ b\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-tab" "x?!" "\"a\\\tb\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-u-d7ff" "x?!" "\"\\uD7FF\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "esc-u-e000" "x?!" "\"\\uE000\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "bom-stripped" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a: 1\n") "q^" 1 32 1000 1024 1024 1000 1000)
+  (yval "bom-refused" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a: 1\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "bom-only" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)) "q^" 1 32 1000 1024 1024 1000 1000)
+  (yval "bom-only-refused" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)) "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "bom-twice" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a\n") "q^" 1 32 1000 1024 1024 1000 1000)
+  (yval "u-overlong" "x?!" (cat "a: " (bytes-byte 192) (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-surrogate" "x?!" (cat "a: " (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-above-max" "x?!" (cat "a: " (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-truncated" "x?!" (cat "a: " (bytes-byte 226) (bytes-byte 130) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-f5" "x?!" (cat "a: " (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-continuation" "x?!" (cat "a: " (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-nul" "x?!" (cat "a: " (bytes-byte 0) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-control" "x?!" (cat "a: " (bytes-byte 8) "\n") "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; doc-errors-5 rows.
+(def- doc-errors-5 () -> nil !io
+  (yval "u-del" "x?!" (cat "a: " (bytes-byte 127) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-c1-128" "x?!" (cat "a: " (bytes-byte 194) (bytes-byte 128) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-c1-159" "x?!" (cat "a: " (bytes-byte 194) (bytes-byte 159) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-fffe" "x?!" (cat "a: " (bytes-byte 239) (bytes-byte 191) (bytes-byte 190) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "u-ffff" "x?!" (cat "a: " (bytes-byte 239) (bytes-byte 191) (bytes-byte 191) "\n") "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-scalar" "[" "a\n" "]\n" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-flow" "x" "[1]\n" "x" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-unclosed-quote" "x" "\"a" "\"\n" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-unclosed-flow" "x" "[1" "]\n" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-truncated-utf8" "x" (cat (bytes-byte 226) (bytes-byte 130)) (cat (bytes-byte 172) "\n") 0 32 1000 1024 1024 1000 1000)
+  (yval "win-tab" "\t" "a\n" "\t" 0 32 1000 1024 1024 1000 1000)
+  (yval "win-marker" "-" "--- a\n" "x" 0 32 1000 1024 1024 1000 1000))
+
+;; flow-key-caps rows.
+(def- flow-key-caps () -> nil !io
+  (yval "cap-flow-key-len-at" "x?!" "[&a b: 1]\n" "q^" 0 32 1000 1024 1024 4 1000)
+  (yval "cap-flow-key-len-over" "x?!" "[&a b: 1]\n" "q^" 0 32 1000 1024 1024 3 1000)
+  (yval "cap-flow-anchors-at" "x?!" "[&x 1, &y 2]\n" "q^" 0 32 1000 2 1024 1000 1000)
+  (yval "cap-flow-anchors-over" "x?!" "[&x 1, &y 2]\n" "q^" 0 32 1000 1 1024 1000 1000)
+  (yval "cap-flow-aliases-at" "x?!" "[*x, *x]\n" "q^" 0 32 1000 1024 2 1000 1000)
+  (yval "cap-flow-aliases-over" "x?!" "[*x, *x]\n" "q^" 0 32 1000 1024 1 1000 1000)
+  (yval "cap-flow-explicit-at" "x?!" "[? a]\n" "q^" 0 2 1000 1024 1024 1000 1000)
+  (yval "cap-flow-explicit-over" "x?!" "[? a]\n" "q^" 0 1 1000 1024 1024 1000 1000)
+  (yval "cap-key-anchor-at" "x?!" "&x k: v\n" "q^" 0 32 1000 1 1024 1000 1000)
+  (yval "cap-key-anchor-over" "x?!" "&x k: v\n" "q^" 0 32 1000 0 1024 1000 1000)
+  (yval "cap-key-alias-at" "x?!" "*x : v\n" "q^" 0 32 1000 1024 1 1000 1000)
+  (yval "cap-key-alias-over" "x?!" "*x : v\n" "q^" 0 32 1000 1024 0 1000 1000)
+  (yval "cap-key-flow-depth-at" "x?!" "[[1]]: v\n" "q^" 0 3 1000 1024 1024 1000 1000)
+  (yval "cap-key-flow-depth-over" "x?!" "[[1]]: v\n" "q^" 0 2 1000 1024 1024 1000 1000))
+
+;; flow-key-errors rows.
+(def- flow-key-errors () -> nil !io
+  (yval "err-flow-anchor-twice" "x?!" "[&a &b 1]\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-key-anchor-twice" "x?!" "&a &b k: v\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-quoted-line" "x?!" "a: \"x\n\ty\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-quoted-line-column" "x?!" "a: \"x\ny\"\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-plain-line" "x?!" "a: b\n\tc\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "doc-tab-plain-indented" "x?!" "a: b\n \tc\n" "q^" 0 32 1000 1024 1024 1000 1000)
+  (yval "err-tab-compact-seq" "x?!" "-\t- 1\n" "q^" 0 32 1000 1024 1024 1000 1000))
+
+;; copy rows.
+(def- copy () -> nil !io
+  (ycopy "copy-exact" "x?!" "a: 1\n" "q^" 0 2 7)
+  (ycopy "copy-short" "x?!" "a: 1\n" "q^" 0 2 6)
+  (ycopy "copy-room" "x?!" "a: 1\n" "q^" 0 2 10)
+  (ycopy "copy-bom" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a: 1\n") "q^" 1 1 6)
+  (ycopy "copy-empty" "x?!" "" "q^" 0 2 4)
+  (ycopy "copy-error" "x?!" "[1\n" "q^" 0 0 8)
+  (ycopy "copy-error-short" "x?!" "[1,2,3\n" "q^" 0 0 4)
+  (ycopy "copy-bom-refused" "x?!" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a\n") "q^" 0 0 8)
+  (ycopy "copy-wp-past" "x?!" "a\n" "q^" 0 9 8))
+
+;; emit rows.
+(def- emit () -> nil !io
+  (yemit "emit-empty" "x?!" "" "q^" 2 4)
+  (yemit "emit-empty-short" "x?!" "" "q^" 2 3)
+  (yemit "emit-ascii" "x?!" "abc/ ~" "q^" 2 12)
+  (yemit "emit-controls" "x?!" (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 27) (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 35)
+  (yemit "emit-controls-short" "x?!" (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 27) (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 34)
+  (yemit "emit-controls-room" "x?!" (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 27) (bytes-byte 31) "\"\\" (bytes-byte 127) "A") "q^" 2 37)
+  (yemit "emit-special" "x?!" (cat (bytes-byte 194) (bytes-byte 133) (bytes-byte 194) (bytes-byte 160) (bytes-byte 194) (bytes-byte 128) (bytes-byte 194) (bytes-byte 159) (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) (bytes-byte 226) (bytes-byte 128) (bytes-byte 169) (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) (bytes-byte 239) (bytes-byte 191) (bytes-byte 190) (bytes-byte 239) (bytes-byte 191) (bytes-byte 191)) "q^" 1 37)
+  (yemit "emit-special-short" "x?!" (cat (bytes-byte 194) (bytes-byte 133) (bytes-byte 194) (bytes-byte 160) (bytes-byte 194) (bytes-byte 128) (bytes-byte 194) (bytes-byte 159) (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) (bytes-byte 226) (bytes-byte 128) (bytes-byte 169) (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) (bytes-byte 239) (bytes-byte 191) (bytes-byte 190) (bytes-byte 239) (bytes-byte 191) (bytes-byte 191)) "q^" 1 36)
+  (yemit "emit-unicode" "x?!" (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) "q^" 1 12)
+  (yemit "emit-bad-utf8" "x?!" (cat "a" (bytes-byte 255) (bytes-byte 255)) "q^" 0 10)
+  (yemit "emit-bad-tiny-room" "x?!" (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) "q^" 0 3)
+  (yemit "emit-surrogate" "x?!" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) "q^" 0 10)
+  (yemit "emit-overlong" "x?!" (cat (bytes-byte 192) (bytes-byte 128)) "q^" 0 10)
+  (yemit "emit-window" "\"\\" "a" (bytes-byte 255) 1 6)
+  (yemitx "emit-span-past" "abc" 2 2 0 8)
+  (yemitx "emit-span-neg" "abc" -1 1 0 8)
+  (yemitx "emit-len-neg" "abc" 0 -1 0 8)
+  (yemitx "emit-wp-past" "abc" 0 3 9 8))
+
+;; emit-2 rows.
+(def- emit-2 () -> nil !io
+  (yemitx "emit-wp-neg" "abc" 0 3 -1 8)
+  (yalloc "alloc-controls" (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 8) "\t\n" (bytes-byte 11) (bytes-byte 12) "\r" (bytes-byte 27) (bytes-byte 31) "\"\\" (bytes-byte 127) "A"))
+  (yalloc "alloc-empty" "")
+  (yalloc "alloc-special" (cat (bytes-byte 194) (bytes-byte 133) (bytes-byte 194) (bytes-byte 160) (bytes-byte 194) (bytes-byte 128) (bytes-byte 194) (bytes-byte 159) (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) (bytes-byte 226) (bytes-byte 128) (bytes-byte 169) (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) (bytes-byte 239) (bytes-byte 191) (bytes-byte 190) (bytes-byte 239) (bytes-byte 191) (bytes-byte 191)))
+  (yalloc "alloc-bad" (cat "a" (bytes-byte 255)))
+  (yallocx "alloc-span" "xyzabc!" 3 3)
+  (yerr "err-msg--1" -1)
+  (yerr "err-msg--10" -10)
+  (yerr "err-msg--18" -18)
+  (yerr "err-msg-0" 0)
+  (yerr "err-msg-5" 5)
+  (yerr "err-msg--19" -19))
+
+;; Print the rows in order and finish with the complete marker.
+(def xa-cli-main () -> i64 !io
+  (doc-ok)
+  (doc-ok-2)
+  (doc-ok-3)
+  (doc-ok-4)
+  (doc-caps)
+  (doc-caps-2)
+  (doc-caps-3)
+  (doc-caps-4)
+  (doc-errors)
+  (doc-errors-2)
+  (doc-errors-3)
+  (doc-errors-4)
+  (doc-errors-5)
+  (flow-key-caps)
+  (flow-key-errors)
+  (copy)
+  (emit)
+  (emit-2)
+  (print "complete")
+  0)
