@@ -12,6 +12,7 @@
 (import db_mobile.vector :as vc)
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
+(import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as fstep)
 (import db_mobile.row_seg_view :as rsv)
 (import db_mobile.registers :as rg)
@@ -552,6 +553,124 @@
          (not ok-poisoned-nil))))
 
 ;; ---------------------------------------------------------------------------
+;; Boundary groups for direct reads, maintenance dispatch, search fields and vectors.
+;; ---------------------------------------------------------------------------
+
+;; True when a direct range body is a list of exactly n rows.
+(def- range-count-p ((r (res/Result str i64)) (n i64)) -> bool
+  (match r ((res/Ok b) (and (fx>= (len b) 5) (fx= (bytes-u32-at b 1) n))) (_ nil)))
+
+;; A rotating checkpoint start in the six-field form, with the format override the caller names.
+(def- ckpt-rotating ((fmt i64)) -> wire/Request
+  (wire/request (pr/OP-MAINTAIN)
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 67108864) (pr/MvInt fmt)
+                    (pr/MvInt 2) (pr/MvBytes "saltCK02")))))
+
+;; Direct ranges stop at their limit and accept a single key. A checkpoint chunk can be one byte, and a
+;; one-field maintenance body still names its action.
+(def- test-local-direct-edges () -> bool
+  (let* ((cr (fx/l-call (fx/local-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltDE01" 1)))
+         (st0 (car cr))
+         (w (fx/l-call st0 (wire/write (vec (wire/note-insert -2 "a" 1) (wire/note-insert -1 "b" 2)
+                                            (wire/note-insert 1 "c" 3) (wire/note-insert 2 "d" 4)
+                                            (wire/note-insert 5 "e" 5)))))
+         (st1 (car (fx/l-call (car w) (wire/persisted 1))))
+         (ck (fx/l-call st0 (wire/checkpoint 1)))
+         (snm (fx/list-str (cdr ck) 0))
+         (sbs (fx/list-bytes (cdr ck) 1))
+         (chunk (lambda ((n i64)) (cdr (fx/l-call (car ck) (wire/request (pr/OP-CHECKPOINT-READ-CHUNK)
+                                            (pr/MvList (vec (pr/MvStr snm) (pr/MvInt 0) (pr/MvInt n)))))))))
+    (and (wire/ok (cdr w))
+         (range-count-p (loc/fast-range-body st1 1 -2 -1 1) 1)
+         (range-count-p (loc/fast-range-body st1 1 1 2 1) 1)
+         (range-count-p (loc/fast-range-body st1 1 5 5 0) 1)
+         (range-count-p (loc/fast-range-body st1 1 7 7 1) 0)
+         (wire/ok (cdr ck))
+         (equal (fx/list-bytes (chunk 1) 0) (sub sbs 0 1))
+         (fx= (fx/list-int (chunk 1) 1) (len sbs))
+         (not (fx/list-bool (chunk 1) 2))
+         (wire/status-is (chunk 0) (sc/STATUS-BAD-REQUEST))
+         ;; Action 3 alone reaches checkpoint abandonment, which has no attempt to abandon here.
+         (wire/status-is (cdr (fx/l-call st1 (wire/maintain (list 3))))
+                         (sc/status-from-eng (en/EngInvalidState)))
+         (wire/ok (cdr (fx/l-call st0 (ckpt-rotating 0))))
+         (wire/ok (cdr (fx/l-call st0 (ckpt-rotating 2))))
+         (wire/status-is (cdr (fx/l-call st0 (ckpt-rotating 3))) (sc/STATUS-BAD-REQUEST)))))
+
+;; The first row of a lazy segment prepares as a verified span, while a missing key reports not found.
+(def- test-lazy-first-row () -> bool
+  (let* ((bigA (rep-str (rep-str "a" 100 "") 80 ""))
+         (cr (fx/l-call (fx/local-state) (wire/create-iit 8192 "saltVC01")))
+         (st0 (car cr))
+         (rows (vec (iit-upsert 1 bigA) (iit-upsert 2 bigA) (iit-upsert 3 bigA)
+                    (iit-upsert 4 bigA) (iit-upsert 5 bigA) (iit-upsert 6 bigA)
+                    (iit-upsert 7 bigA) (iit-upsert 8 bigA) (iit-upsert 9 bigA)))
+         (st1 (fx/flush fx/l-call (car (fx/l-call st0 (wire/write rows))) 1))
+         (ck (fx/l-call st1 (wire/maintain (list 1 1 67108864 2))))
+         (st (open-published (fx/list-bytes (cdr ck) 4) (fx/list-str (cdr ck) 0)
+                             (fx/list-bytes (cdr ck) 1) (fx/list-bytes (cdr cr) 0)
+                             (fx/list-bytes (cdr cr) 1))))
+    (bind (nst status o0 o1) (loc/fast-get-prepare-vcache st 1 1)
+      (bind (_miss-st miss _mo0 _mo1) (loc/fast-get-prepare-vcache st 1 99)
+        (and (wire/ok (cdr ck))
+             (fx= status 0)
+             (fx> o1 o0)
+             (match (loc/fast-get-emit-span (or nst st) 1 1 status o0 o1)
+               ((res/Ok b) (fx> (len b) 8000))
+               (_ nil))
+             (fx= miss 2))))))
+
+;; Fill field specs for columns i to n, each with unit weight.
+(def- search-fields ((i i64) (n i64) (acc (!vec pr/Mv))) -> (vec pr/Mv)
+  (if (fx>= i n) acc
+    (search-fields (fx+ i 1) n (vec-set acc i (pr/MvList (vec (pr/MvInt i) (pr/MvReal 1.0)))))))
+
+;; Register search on table 1 with n fields and no static rank column.
+(def- register-n-search ((n i64)) -> wire/Request
+  (wire/request (pr/OP-MAINTAIN)
+    (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                    (pr/MvList (search-fields 0 n (vec-make n (pr/MvNull))))
+                    (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))))
+
+;; Sixteen search fields register, and a one-field action 10 body reaches the search layer itself.
+(def- test-search-field-edges () -> bool
+  (let* ((st (car (fx/s-call (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES))
+                   (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltSE01" 1))))
+         (bare (cdr (fx/s-call st (wire/maintain (list 10))))))
+    (and (wire/ok (cdr (fx/s-call st (register-n-search 16))))
+         (wire/status-is (cdr (fx/s-call st (register-n-search 17))) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is bare (sc/STATUS-BAD-REQUEST))
+         (equal (sc/mv-as-str (pr/msg-body bare)) "adms: invalid search-register args"))))
+
+;; A one-lane vector puts and searches approximately, an empty sidecar exports in the legacy format, and a
+;; native reopen can take its table from the header while still refusing a zero byte budget.
+(def- test-vector-zero-edges () -> bool
+  (let* ((f0 (car (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltVE01" 1))))
+         (w (fx/f-call f0 (wire/write (vec (wire/note-insert 1 "a" 1) (wire/note-insert 2 "b" 2)))))
+         (f1 (car (fx/f-call (car w) (wire/persisted 1))))
+         (rv (fx/f-call f1 (wire/maintain (list 20 41 2 1 4194304 1))))
+         (f2 (car rv))
+         (leer (cdr (fx/f-call f2 (wire/maintain (list 25 41)))))
+         (pv (fx/f-call f2 (wire/put-vector 41 1 (pr/MvList (vec (pr/MvReal 1.0))) 0)))
+         (f3 (car pv))
+         (q (wire/request (pr/OP-VECTOR-SEARCH)
+              (pr/MvList (vec (pr/MvInt 41) (pr/MvList (vec (pr/MvReal 1.0))) (pr/MvInt 1) (pr/MvInt 4)
+                              (pr/MvBool nil) (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0)))))
+         (by-msg (fx/dec-resp (fstep/fullstepout-resp (fstep/full-step-msg f3 (request-msg q)))))
+         (raw (fx/list-bytes (cdr (fx/f-call f3 (wire/maintain (list 25 41)))) 0))
+         (re0 (fstep/full-vec-reopen-ext f3 42 0 4194304 t "" (ext-bytes-from-str raw) t))
+         (remb (fstep/full-vec-reopen-ext f3 42 1 0 t "" (ext-bytes-from-str raw) t)))
+    (and (wire/ok (cdr rv))
+         (admv-count-p (fx/list-bytes leer 0) 0)
+         (wire/ok (cdr pv))
+         (wire/ok (cdr (fx/f-call f3 q)))
+         (wire/ok by-msg)
+         (fx= (fx/list-sublen by-msg 0) 1)
+         (fx= (bytes-u32-at (fstep/fullstepout-resp re0) 12) (sc/STATUS-OK))
+         (fx= (get-or (fstep/fullstate-vec-tids (fstep/fullstepout-state re0)) 42 0) 1)
+         (fx= (bytes-u32-at (fstep/fullstepout-resp remb) 12) (sc/STATUS-BAD-REQUEST)))))
+
+;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
@@ -569,4 +688,5 @@
   (run-groups 1 test-flushed-bounds test-manifest-failed-poisoned test-open-finishing-failed-poisoned
               test-persist-failed-lost test-sync-batch-refused
               test-new-id-seed test-fast-local-write-vcache test-vec-ids test-vec-export-cap test-checked-vec-encode
-              test-vec-reopen-import-ids test-vec-search-k-ef test-vec-poisoned-ckpt))
+              test-vec-reopen-import-ids test-vec-search-k-ef test-vec-poisoned-ckpt test-local-direct-edges test-lazy-first-row
+              test-search-field-edges test-vector-zero-edges))

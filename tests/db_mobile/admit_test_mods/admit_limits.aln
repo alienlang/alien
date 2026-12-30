@@ -4,7 +4,7 @@
   (import db.types :as dbt)
   (import db_mobile.admit :as ad)
   (import admit_test_mods.admit_kit :only (let-ok all-of err= ok= idle active frame stage))
-  (export g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps g-mutation-gaps-2)
+  (export g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps g-mutation-gaps-2 g-reclaim-zero-edges)
 
   ;; Group 5: staging queue, normal-mode loss window (exact < 1 MiB & < 256 txns, partial vs covering flush barrier,
   ;; strict stage-published/stage-flushed bounds), row count, and search delta.
@@ -218,4 +218,26 @@
            (match (ad/ledger-delete-obsolete obs 100000 nil)
              ((res/Ok x) (not (ad/storageledger-has-more-obsolete x)))
              ((res/Err _) nil)))))
+  ;; Reclamation at the exact deficit and zero free space, plus zero-size checkpoint and migration work. Deleting
+  ;; obsolete bytes that only just clear a deficit leaves no available space, and a checkpoint that costs nothing
+  ;; can still close the shortfall from the logs it drops. Abandoning an unwritten attempt with nothing on disk
+  ;; closes a shortfall through the reserve it releases alone.
+  (def g-reclaim-zero-edges () -> bool
+    (let ((exact (ad/make-storageledger 20000 0 0 0 nil 0 0 0 36 1 1 20000 nil 90000 0))
+          (under (ad/make-storageledger 20000 0 0 0 nil 0 0 0 36 1 1 19999 nil 90000 0))
+          (unwritten (active 0 0 100000 0 0 1 1 0 0 0))
+          (done (active 0 0 0 0 0 1 1 0 0 0))
+          (ck (active 0 0 10 0 0 1 1 0 0 0))
+          (hl (ad/make-heapledger 1000000 0 0 0 0 0 0 0)))
+      (and (fx= (ad/available-space exact 0) 0)
+           (fx= (ad/storage-deficit exact 0) 20000)
+           (err= (ad/admit-frame-storage exact 0 10000 0) 2)
+           (err= (ad/admit-frame-storage under 0 10000 0) 3)
+           (err= (ad/admit-frame-storage unwritten 90000 10000 0) 2)
+           (ok= (ad/admit-continue-ckpt done 0) 0)
+           (match (ad/ledger-dispatch-ckpt-step ck 0)
+             ((res/Ok x) (equal x ck))
+             ((res/Err _) nil))
+           (ok= (ad/admit-rebuild-migration hl (ad/storage-ledger-empty 0) 100000 0 0 0) 30368))))
+
 )
