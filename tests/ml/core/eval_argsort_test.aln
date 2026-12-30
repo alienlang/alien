@@ -1,0 +1,168 @@
+;;; tests/ml/core/eval_argsort_test.aln -- Regression and stability tests for pure eval-argsort.
+;;; Covers f32/f64/i32/i64 (including BigInt), NaN/Inf/signed-zero, ties, shapes, axes, and partial resume.
+(import ml.tensor :as ten)
+(import ml.tensor_kernels :as tk)
+(import ml.ops :as ops)
+
+;; Aborts test with labeled message on failure.
+(def- check! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "EVAL_ARGSORT_FAIL: " msg))))
+
+;; Quiet NaN constant without division.
+(def- qnan () -> f64 (bits->f64 9221120237041090560))
+;; Positive infinity constant.
+(def- pinf () -> f64 (bits->f64 9218868437227405312))
+;; Negative infinity constant.
+(def- ninf () -> f64 (bits->f64 18442240474082181120))
+;; Negative zero constant.
+(def- nzero () -> f64 (bits->f64 9223372036854775808))
+
+;; Builds an ascending list 0..n-1.
+(def- iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
+
+;; Builds a deterministic pseudo-random list of n fixnum i64 values with frequent ties.
+(def- rand-i64-list ((n i64) (st i64) (mod i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc
+    (let ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (rand-i64-list (fx- n 1) st1 mod (cons (fx- (fxmod st1 mod) (fxshr mod 1)) acc)))))
+
+;; Converts an i64 list to f64 values.
+(def- i64s->f64s ((xs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (i64s->f64s (cdr xs) (cons (f64 (car xs)) acc))))
+
+;; Folds an index list into a deterministic FNV-style checksum.
+(def- hash-idx ((xs (list i64)) (h i64)) -> i64
+  (if (null xs) h (hash-idx (cdr xs) (fxand (fx+ (fx* h 131) (fx+ (car xs) 17)) 1152921504606846975))))
+
+;; Runs pure t-argsort and returns its materialized index list.
+(def- argsort-list ((t0 ten/Tensor) (axis i64) (desc bool)) -> (list i64)
+  (ops/tensor-to-list (ops/ml-eval-pure (ops/t-argsort t0 axis desc))))
+
+;; Verifies float NaN, Inf, signed-zero, and tie stability for both asc and desc.
+(def- test-float-edges () -> bool
+  (let* ((vals (list 2.0 (qnan) (nzero) 0.0 (ninf) 2.0 (qnan) (pinf) -1.5 (nzero)))
+         (t64 (ten/tensor-from-f64-list '(10) vals))
+         (t32 (ten/tensor-from-f32-list '(10) vals))
+         (exp-asc '(4 8 2 3 9 0 5 7 1 6))
+         (exp-desc '(1 6 7 0 5 2 3 9 8 4)))
+    (and (check! (equal (argsort-list t64 0 nil) exp-asc) "f64 edges asc")
+         (check! (equal (argsort-list t64 0 t) exp-desc) "f64 edges desc")
+         (check! (equal (argsort-list t32 0 nil) exp-asc) "f32 edges asc")
+         (check! (equal (argsort-list t32 0 t) exp-desc) "f32 edges desc"))))
+
+;; Verifies i32/i64 fixnum stability and BigInt exact ordering.
+(def- test-int-and-bigint () -> bool
+  (let* ((vals (list 5 -3 5 0 -3 2 5 0))
+         (t32 (ten/tensor-from-i32-list '(8) vals))
+         (t64 (ten/tensor-from-i64-list '(8) vals))
+         (exp-asc '(1 4 3 7 5 0 2 6))
+         (exp-desc '(0 2 6 5 3 7 1 4))
+         (base (ten/tensor-from-i64-list '(4) '(900000000000000000 0 900000000000000000 -900000000000000000)))
+         (big (ops/t-add base base))
+         (b-asc (argsort-list big 0 nil))
+         (b-desc (argsort-list big 0 t)))
+    (and (check! (equal (argsort-list t32 0 nil) exp-asc) "i32 asc stability")
+         (check! (equal (argsort-list t32 0 t) exp-desc) "i32 desc stability")
+         (check! (equal (argsort-list t64 0 nil) exp-asc) "i64 asc stability")
+         (check! (equal (argsort-list t64 0 t) exp-desc) "i64 desc stability")
+         (check! (equal b-asc '(3 1 0 2)) "bigint asc stability")
+         (check! (equal b-desc '(0 2 1 3)) "bigint desc stability"))))
+
+;; Checks that a single-axis argsort matches exact brute-force expectation on odd/boundary lengths.
+(def- test-lengths-and-axes () -> bool
+  (let* ((a1 (ten/tensor-from-f64-list '(1) '(42.0)))
+         (a2a (ten/tensor-from-f64-list '(2) '(1.0 2.0)))
+         (a2b (ten/tensor-from-f64-list '(2) '(2.0 1.0)))
+         (a3 (ten/tensor-from-f64-list '(3) '(3.0 1.0 2.0)))
+         (m (ten/tensor-from-f64-list '(2 3) '(3.0 1.0 2.0 2.0 2.0 1.0)))
+         (t3 (ten/tensor-from-i64-list '(2 2 3) '(5 1 5 2 2 0 9 3 1 4 4 4))))
+    (and (check! (equal (argsort-list a1 0 nil) '(0)) "len 1 asc")
+         (check! (equal (argsort-list a1 0 t) '(0)) "len 1 desc")
+         (check! (equal (argsort-list a2a 0 nil) '(0 1)) "len 2 sorted asc")
+         (check! (equal (argsort-list a2b 0 nil) '(1 0)) "len 2 rev asc")
+         (check! (equal (argsort-list a2a 0 t) '(1 0)) "len 2 sorted desc")
+         (check! (equal (argsort-list a3 0 nil) '(1 2 0)) "len 3 asc")
+         (check! (equal (argsort-list m 1 nil) '(1 2 0 2 0 1)) "2d axis=1 asc")
+         (check! (equal (argsort-list m 0 nil) '(1 0 1 0 1 0)) "2d axis=0 asc")
+         (check! (equal (argsort-list m -1 t) '(0 2 1 0 1 2)) "2d axis=-1 desc")
+         (check! (equal (argsort-list t3 0 nil) '(0 0 1 0 0 0 1 1 0 1 1 1)) "3d axis=0 asc")
+         (check! (equal (argsort-list t3 1 nil) '(1 0 1 0 1 0 1 0 0 0 1 1)) "3d axis=1 asc")
+         (check! (equal (argsort-list t3 2 nil) '(1 0 2 2 0 1 2 1 0 0 1 2)) "3d axis=2 asc"))))
+
+;; Verifies boundary lengths around powers of two for exact sorted-value invariant and stability.
+(def- test-boundary-lengths ((lens (list i64))) -> bool
+  (if (null lens) t
+    (let* ((n (car lens))
+           (xs (rand-i64-list n (fx+ 17 (fx* n 31)) 11 nil))
+           (tf (ten/tensor-from-f32-list (list n) (i64s->f64s xs nil)))
+           (ti (ten/tensor-from-i64-list (list n) xs))
+           (of (argsort-list tf 0 nil))
+           (oi (argsort-list ti 0 nil))
+           (odf (argsort-list tf 0 t))
+           (odi (argsort-list ti 0 t)))
+      (and (check! (equal of oi) (cat "f32==i64 asc len=" (str n)))
+           (check! (equal odf odi) (cat "f32==i64 desc len=" (str n)))
+           (test-boundary-lengths (cdr lens))))))
+
+;; Appends an untyped value to a heterogeneous test pvec.
+(def- push-any ((p any) (x any)) -> any (pvec-push p x))
+
+;; Verifies direct eval-argsort-loop partial-resume, nil/float prefix, inr > 0, longer dst, and empty axis.
+(def- test-partial-resume () -> bool
+  (let* ((pv (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 30) 10) 20) 5) 15) 1))
+         (dst-o (push-any (push-any (push-any (push-any (push-any (push-any (pvec-empty) nil) 3.5) 7) 0) 0) 0))
+         (res-o (tk/eval-argsort-loop pv 1 2 0 1 3 'i64 nil dst-o))
+         (pv2 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 9) 30) 4) 10) 7) 20))
+         (dst-i (push-any (push-any (push-any (push-any (push-any (push-any (pvec-empty) nil) 4.25) 99) 0) 88) 0))
+         (res-i (tk/eval-argsort-loop pv2 0 1 1 2 3 'i64 nil dst-i))
+         (dst-long (push-any (push-any dst-o 11) 22))
+         (res-long (tk/eval-argsort-loop pv 1 2 0 1 3 'i64 nil dst-long))
+         (res-long0 (tk/eval-argsort-loop pv 0 2 0 1 3 'i64 nil dst-long))
+         (dst-emp (push-any (push-any (pvec-empty) nil) 9.5))
+         (res-e1 (tk/eval-argsort-loop pv 0 0 0 1 3 'i64 nil dst-emp))
+         (res-e2 (tk/eval-argsort-loop pv 0 2 0 1 0 'i64 nil dst-emp)))
+    (and (check! (and (null (pvec-ref res-o 0)) (equal (pvec-ref res-o 1) 3.5) (equal (pvec-ref res-o 2) 7)
+                      (equal (pvec-ref res-o 3) 2) (equal (pvec-ref res-o 4) 0) (equal (pvec-ref res-o 5) 1))
+                 "partial resume o>0 preserves nil/float prefix")
+         (check! (and (null (pvec-ref res-i 0)) (equal (pvec-ref res-i 1) 1) (equal (pvec-ref res-i 2) 99)
+                      (equal (pvec-ref res-i 3) 2) (equal (pvec-ref res-i 4) 88) (equal (pvec-ref res-i 5) 0))
+                 "partial resume inr>0 updates only inr..inner-1 slices")
+         (check! (and (fx= (pvec-len res-long) 8) (null (pvec-ref res-long 0)) (equal (pvec-ref res-long 1) 3.5)
+                      (equal (pvec-ref res-long 3) 2) (equal (pvec-ref res-long 4) 0) (equal (pvec-ref res-long 5) 1)
+                      (equal (pvec-ref res-long 6) 11) (equal (pvec-ref res-long 7) 22)
+                      (fx= (pvec-len res-long0) 8) (equal (pvec-ref res-long0 0) 1) (equal (pvec-ref res-long0 1) 2)
+                      (equal (pvec-ref res-long0 2) 0) (equal (pvec-ref res-long0 6) 11) (equal (pvec-ref res-long0 7) 22))
+                 "partial resume does not truncate oversized dst")
+         (check! (and (fx= (pvec-len res-e1) 2) (null (pvec-ref res-e1 0)) (equal (pvec-ref res-e1 1) 9.5)
+                      (fx= (pvec-len res-e2) 2) (null (pvec-ref res-e2 0)) (equal (pvec-ref res-e2 1) 9.5))
+                 "empty axis returns dst unchanged"))))
+
+;; Runs deterministic 64-case fuzz digest verified against the pinned base c13f71c0 golden value.
+(def- fuzz-digest ((k i64) (st i64) (h i64)) -> i64
+  (if (fx<= k 0)
+    h
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (rows (fx+ 1 (fxmod st1 5)))
+           (cols (fx+ 1 (fxmod (fxshr st1 4) 23)))
+           (axis (fxmod (fxshr st1 9) 2))
+           (desc (fx= (fxand st1 2) 0))
+           (tot (fx* rows cols))
+           (xs (rand-i64-list tot st1 (fx+ 3 (fxmod st1 13)) nil))
+           (tf (ten/tensor-from-f32-list (list rows cols) (i64s->f64s xs nil)))
+           (ti (ten/tensor-from-i64-list (list rows cols) xs)))
+      (->> h
+        (hash-idx (argsort-list tf axis desc))
+        (hash-idx (argsort-list ti axis desc))
+        (fuzz-digest (fx- k 1) st1)))))
+
+;; Entry point running all eval-argsort checks and pinning the 64-case fuzz digest against base c13f71c0.
+(def main () -> str !io
+  (let* ((_1 (test-float-edges))
+         (_2 (test-int-and-bigint))
+         (_3 (test-lengths-and-axes))
+         (_4 (test-boundary-lengths '(0 1 2 3 4 7 8 15 16 17 31 32 33 63 64 65 255 256 257)))
+         (_5 (test-partial-resume))
+         (dig (fuzz-digest 64 12345 2166136261))
+         (_6 (check! (fx= dig 824069885355912403) (cat "golden digest mismatch: got " (str dig)))))
+    (cat "EVAL_ARGSORT_OK digest=" (str dig))))

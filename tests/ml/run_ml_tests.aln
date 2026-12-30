@@ -733,7 +733,8 @@
     (run-mode-specs repo-dir alien (ml-modes)
       (ml-suites
         ("llm" "m4_model_train_test" "M4_ALL_TESTS_PASSED")
-        ("core" "m4_numerical_edges_test" "ML_NUMERICAL_EDGES_OK")))
+        ("core" "m4_numerical_edges_test" "ML_NUMERICAL_EDGES_OK")
+        ("core" "eval_argsort_test" "EVAL_ARGSORT_OK")))
     (run-marker-check repo-dir
       "100001-tensor safetensors decode -O1"
       (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/llm/m4_model_train_test.aln" "--run" "stress-main")
